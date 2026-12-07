@@ -418,3 +418,28 @@ func TestIssueTextShowsAnInferredRelationsNote(t *testing.T) {
 		t.Errorf("relations:\n%s", got)
 	}
 }
+
+// The release hash says a person read the text it covers, so only wp show
+// with every comment loaded prints it; the task answer, which clips the
+// description and comments, points at wp show instead (WP-1361, 2900.2).
+func TestSafetyReleaseHashOnlyBesideAllTheText(t *testing.T) {
+	d := &core.IssueDetail{Issue: &core.Issue{Key: "WP-7", Title: "T", Status: core.Status{Name: "To Do"},
+		Description: strings.Repeat("x", 5000)},
+		Safety: &core.TaskSafety{Verdict: core.SafetyHold, Reason: "runs a script", Hash: "abc123"}}
+	const cmd = "wp safety release WP-7 --hash abc123"
+	if got := issueText(d, []core.Comment{}); !strings.Contains(got, cmd) {
+		t.Errorf("wp show with its comments lacks the release command:\n%s", got)
+	}
+	for name, got := range map[string]string{
+		"wp show without its comments": issueText(d, nil),
+		"task answer":                  agentTaskText(&core.AgentTask{Issue: d}, taskText{}),
+	} {
+		if strings.Contains(got, "abc123") || !strings.Contains(got, "wp show WP-7 shows all of it") {
+			t.Errorf("%s:\n%s", name, got)
+		}
+	}
+	d.Safety.Verdict = core.SafetyPending
+	if got := issueText(d, []core.Comment{}); !strings.Contains(got, cmd) {
+		t.Errorf("pending screen in wp show lacks the release command:\n%s", got)
+	}
+}

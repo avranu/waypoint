@@ -232,7 +232,7 @@ rewrite Codex hooks automatically in the background.`,
 				fs := c.flags()
 				noPrompts := fs.Bool("no-prompts", false, "")
 				if _, err := c.parse(fs, args); err != nil {
-					_, _ = c.out.Write([]byte("{}\n"))
+					_, _ = c.out.Write([]byte("{\"decision\":\"allow\"}\n")) // never a bare {}: agy denies PreToolUse on it
 					return nil
 				}
 				hookAntigravityEvent(c, os.Stdin, c.out, *noPrompts)

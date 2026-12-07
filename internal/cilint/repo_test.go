@@ -356,3 +356,90 @@ func TestRepoWholeTargetsExportTestAll(t *testing.T) {
 		}
 	}
 }
+
+// TestRepoShardWaitsForCoreBuildBeforeOtherCompiles exercises the non-race
+// test-binary build path of .forgejo/scripts/gotest-shard.sh with a stub `go`
+// binary and proves that `go test -c ... ./internal/core` completes before
+// plain `go build ./internal/core`, `go test -c ... ./cmd/wp`, or rest-package
+// tests start (WP-2213).
+func TestRepoShardWaitsForCoreBuildBeforeOtherCompiles(t *testing.T) {
+	skipWithoutForgejo(t)
+	tmp := t.TempDir()
+	traceFile := filepath.Join(tmp, "trace.log")
+	stubGo := filepath.Join(tmp, "go")
+	realGo, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatalf("locate go binary: %v", err)
+	}
+	script := `#!/bin/bash
+set -euo pipefail
+trace="${WP_SHARD_TRACE:?}"
+real_go="` + realGo + `"
+if [ "${1:-}" = "list" ]; then
+  exec "$real_go" "$@"
+fi
+if [ "${1:-}" = "test" ] && [ "${2:-}" = "-c" ]; then
+  out=""
+  pkg=""
+  prev=""
+  for a in "$@"; do
+    if [ "$prev" = "-o" ]; then out="$a"; fi
+    prev="$a"
+    pkg="$a"
+  done
+  echo "start test-c $pkg" >> "$trace"
+  if [ "$pkg" = "./internal/core" ]; then
+    sleep 0.15
+  fi
+  cat > "$out" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+  chmod +x "$out"
+  echo "end test-c $pkg" >> "$trace"
+  exit 0
+fi
+if [ "${1:-}" = "build" ]; then
+  echo "start build ${*: -1}" >> "$trace"
+  exit 0
+fi
+if [ "${1:-}" = "test" ]; then
+  echo "start test ${*: -1}" >> "$trace"
+  exit 0
+fi
+exec "$real_go" "$@"
+`
+	if err := os.WriteFile(stubGo, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", ".forgejo/scripts/gotest-shard.sh", "2", "3", "-timeout", "30m", "-cover")
+	cmd.Dir = "../.."
+	cmd.Env = append(os.Environ(),
+		"PATH="+tmp+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"WP_SHARD_TRACE="+traceFile,
+		"CORE_LANES=2",
+		"WP_LANES=2",
+		"SHARD_JOBS=2",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("gotest-shard.sh failed: %v\n%s", err, out)
+	}
+	raw, err := os.ReadFile(traceFile)
+	if err != nil {
+		t.Fatalf("read trace: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	coreEnd := slices.Index(lines, "end test-c ./internal/core")
+	if coreEnd < 0 {
+		t.Fatalf("expected core test-binary compile in trace, got:\n%s", raw)
+	}
+	for i, line := range lines {
+		if i >= coreEnd {
+			break
+		}
+		if strings.HasPrefix(line, "start build ") || strings.HasPrefix(line, "start test-c ./cmd/wp") || strings.HasPrefix(line, "start test ") {
+			t.Fatalf("other compile/test %q started before core.test finished:\n%s", line, raw)
+		}
+	}
+}

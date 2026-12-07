@@ -1662,6 +1662,9 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 	if s.footprintStep(ctx, b, pr) {
 		return
 	}
+	// Ensure a verifying follow-up audit is queued (or cooling down for retry)
+	// before readiness evaluates unverified agent-fixed holds on moved heads.
+	_, verifyRetryLater := s.ensureVerifyingFollowUpAudit(ctx, pr)
 	rd, err := s.readiness(ctx, pr)
 	if err != nil {
 		if readFault(err) {
@@ -1693,6 +1696,10 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 		bg := withoutLineLocks(context.WithoutCancel(ctx))
 		s.goBG(func() { s.maybeAutoMerge(bg, pr.ID) })
 	case personal(pr, rd.Reasons) != "":
+		if verifyRetryLater && onlyAuditPersonal(pr, rd.Reasons) {
+			s.setState(ctx, b, pr, BabysitWatching, "verifying follow-up audit failed; retrying after cooldown")
+			return
+		}
 		why := personal(pr, rd.Reasons)
 		s.setState(ctx, b, pr, BabysitNeedsPerson, why)
 		s.babysitTell(ctx, b, pr, "blocked@"+pr.HeadSHA+":"+why, fmt.Sprintf("%s#%d: every review comment is dealt with and checks passed, but it can't merge: %s (%s).", pr.Repo, pr.Number, why, pr.URL))
@@ -1920,7 +1927,10 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 		return
 	}
 	what := roundWork(failed, conflict, comments, findings)
-	if n := len(b.Rounds); forced == nil && n > 0 && b.Rounds[n-1].Held.pending() && s.heldWait(ctx, b, pr, &b.Rounds[n-1]) {
+	if r := pendingHeldRound(b, pr.HeadSHA); forced == nil && r != nil && s.heldWait(ctx, b, pr, r) {
+		return
+	}
+	if r := activeHeldRound(b, pr.HeadSHA); forced == nil && r != nil && r.PushSHA != "" && kernel.SameSHA(r.PushSHA, pr.HeadSHA) && s.heldWait(ctx, b, pr, r) {
 		return
 	}
 	stuck := false
@@ -1951,7 +1961,7 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 			}
 		}
 		if !recoveringSession {
-			if n := len(b.Rounds); n > 0 && s.heldWait(ctx, b, pr, &b.Rounds[n-1]) {
+			if r := activeHeldRound(b, pr.HeadSHA); r != nil && s.heldWait(ctx, b, pr, r) {
 				return
 			}
 			if n := len(b.Rounds); n > 0 && b.Rounds[n-1].Pushed {
@@ -2347,13 +2357,37 @@ func pushedFixFor(b *Babysit, check string) *BabysitRound {
 // given and left (WP-355).
 func personal(pr *PullRequest, reasons []string) string {
 	for _, r := range reasons {
-		switch {
-		case strings.HasPrefix(r, "review gate: "), strings.HasSuffix(r, " asked for changes"), auditHoldReason(r),
-			strings.HasPrefix(r, driftStopReason), strings.HasPrefix(r, stackClosedPrefix), r == reasonDraft && pr.ArmedAt != nil && !pr.WipAuto:
+		if isPersonalReason(pr, r) {
 			return r
 		}
 	}
 	return ""
+}
+
+func isPersonalReason(pr *PullRequest, r string) bool {
+	return strings.HasPrefix(r, "review gate: ") ||
+		strings.HasSuffix(r, " asked for changes") ||
+		auditHoldReason(r) ||
+		strings.HasPrefix(r, driftStopReason) ||
+		strings.HasPrefix(r, stackClosedPrefix) ||
+		(r == reasonDraft && pr.ArmedAt != nil && !pr.WipAuto)
+}
+
+// onlyAuditPersonal reports whether every personal reason in reasons is an
+// unverified-agent-fix audit hold (no open finding, review gate, requested changes, drift stop, stack-closed, or
+// draft hold waits on a person).
+func onlyAuditPersonal(pr *PullRequest, reasons []string) bool {
+	foundAudit := false
+	for _, r := range reasons {
+		if !isPersonalReason(pr, r) {
+			continue
+		}
+		if !auditHoldReason(r) {
+			return false
+		}
+		foundAudit = true
+	}
+	return foundAudit
 }
 
 func roundWork(failed []string, conflict bool, comments, findings []string) string {

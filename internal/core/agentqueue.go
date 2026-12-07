@@ -219,7 +219,12 @@ func (s *Service) agentWorkAuto(ctx context.Context, actor *Actor, ids []string,
 			qi.reason = WaitSubtasks
 			qi.detail = fmt.Sprintf("Its sub-issues come first (%d of %d open for agents); it is handed out once they are done.", children[i.ID], i.ChildCount)
 		default:
-			if d, held := s.safetyWait(ctx, s.db.R, i); d != "" {
+			ts, err := s.IssueSafety(ctx, s.db.R, i.ID)
+			d, held := safetyDetail(i.Key, ts)
+			if err != nil {
+				d, held = "Waiting for the safety screen: "+err.Error(), false
+			}
+			if d != "" {
 				qi.reason, qi.detail, qi.held = WaitSafety, d, held
 				if !held {
 					s.queueScreen(i.ID)

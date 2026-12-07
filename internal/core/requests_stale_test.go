@@ -106,16 +106,18 @@ func TestStaleBabysitHeldRequestsAutoClose(t *testing.T) {
 		if got := be.request(req.ID); got.State != RequestOpen {
 			t.Fatalf("own push closed held request: state=%s note=%q", got.State, got.Note)
 		}
-		// Audit 2916.2 / 2917.1: CI failing on abc1234 and starting round 2 must
-		// NOT dismiss round 1's still-valid protected-file approval.
+		// Audit 2916.2 / 2917.1: CI failing on abc1234 must NOT dismiss round 1's
+		// still-valid protected-file approval. The babysit waits on that
+		// approval rather than starting round 2 on its own push (WP-2213,
+		// audit 2932.1), and the request stays open for the person.
 		be.ci("abc1234", CheckFailed)
 		be.s.Wait()
 		be.s.CheckRequestWatches(be.ctx)
-		if b := be.babysit(); len(b.Rounds) < 2 {
-			t.Fatalf("expected round 2 to start on abc1234, got %d rounds (state=%s)", len(b.Rounds), b.State)
+		if b := be.babysit(); len(b.Rounds) != 1 || b.State != BabysitNeedsPerson || !strings.Contains(b.Wait, "waits for your approval") {
+			t.Fatalf("CI failing on round 1's own push: %d rounds, state=%s wait=%q; want round 1 waiting for approval", len(b.Rounds), b.State, b.Wait)
 		}
 		if got := be.request(req.ID); got.State != RequestOpen {
-			t.Fatalf("round 2 closed round 1's valid held approval: state=%s note=%q", got.State, got.Note)
+			t.Fatalf("CI failure on the held push closed round 1's valid held approval: state=%s note=%q", got.State, got.Note)
 		}
 		// A brand-new commit pushed to the branch supersedes the held patch.
 		p := bsPR
@@ -147,6 +149,21 @@ func TestStaleBabysitHeldRequestsAutoClose(t *testing.T) {
 		got := be.request(req.ID)
 		if got.State != RequestDismissed || got.Decision != closedByWatch || !strings.Contains(got.Note, "ended") {
 			t.Fatalf("after stop babysit: state=%s decision=%q note=%q", got.State, got.Decision, got.Note)
+		}
+	})
+
+	t.Run("babysit_ended_by_restart_stays_open", func(t *testing.T) {
+		// WP-2213: a held approval on a babysit Waypoint ended on a restart is
+		// still honored, so the stale sweep must not close its request.
+		be, pr, req := openHeld(t)
+		if err := be.s.endBabysit(be.ctx, be.babysit(), be.pr(pr.Number), BabysitStopped, resumeEnded); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.s.CheckRequestWatches(be.ctx)
+		be.s.Wait()
+		if got := be.request(req.ID); got.State != RequestOpen {
+			t.Fatalf("after restart end: state=%s note=%q, want open", got.State, got.Note)
 		}
 	})
 

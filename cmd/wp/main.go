@@ -74,7 +74,7 @@ func init() {
 		runnerCmd,
 		nextCmd, batchCmd, startCmd, stageCmd, shipCmd, shotCmd, previewCmd, releaseCmd, declineCmd, claimsCmd, pauseCmd, resumeCmd, quotaGuardCmd, usageTranscriptCmd, queueCmd, agentsCmd, autopilotCmd, followupCmd,
 		reportCmd, recordCmd,
-		specCmd, defineCmd, searchCmd, briefCmd, prepCmd, codeCmd, glossaryCmd, instructionCmd, designCmd, reviewCmd, riskCmd, goalsCmd, traceCmd, graphCmd, unlinkCmd,
+		specCmd, defineCmd, searchCmd, briefCmd, prepCmd, codeCmd, glossaryCmd, instructionCmd, designCmd, reviewCmd, safetyCmd, riskCmd, goalsCmd, traceCmd, graphCmd, unlinkCmd,
 		prCmd, tidyCmd, worktreeCmd, unshippedCmd, slotCmd, testsumCmd, testCmd, benchCmd, fanoutCmd, ciCmd, codeqlCmd, auditCmd, escapesCmd, serverCmd, experimentCmd, objectiveCmd,
 		lsCmd, showCmd, newCmd, editCmd, publishCmd, draftCmd, holdCmd, mvCmd, assignCmd, unassignCmd, commentCmd, worklogCmd, attachCmd, filesCmd, linkCmd, relateCmd, rmCmd, openCmd,
 		projectCmd, envCmd, timerCmd, automationCmd, pipelineCmd,

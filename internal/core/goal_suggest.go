@@ -219,7 +219,7 @@ func (s *Service) goalSuggestInput(ctx context.Context, actor *Actor, p *Project
 	// #nosec G202 -- vis is a fixed condition; values are bound
 	rows, err = s.db.R.QueryContext(ctx, `SELECT i.id, p.key || '-' || i.number, i.title, i.description
 		FROM goal_traces gt JOIN issues i ON i.id = gt.item_id JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
-		WHERE gt.item_type = 'issue' AND gt.grounding = 'person_request' AND i.project_id = ?
+		WHERE gt.item_type = 'issue' AND gt.grounding IN ('person_request', 'person_reviewed') AND i.project_id = ?
 		AND `+vis+`
 		AND i.draft = 0 AND i.outside = 0 AND i.text_agent = '' AND coalesce(i.text_by, i.reporter_id) IS NOT NULL
 		AND (st.category NOT IN ('done', 'canceled') OR i.updated_at >= ?)

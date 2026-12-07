@@ -455,7 +455,8 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 		patience := review.createdAt + reviewAuditPatience.Milliseconds()
 		odds := s.auditLandingChance(ctx, a, job, patience, now)
-		if rv == nil && (now >= patience || odds.unlikely()) {
+		sameAsReviewer := strings.EqualFold(auditActiveModel(a), auditModelName(stakes.reviewer()))
+		if rv == nil && !sameAsReviewer && (now >= patience || odds.unlikely()) {
 			refused, err := askReviewer()
 			if err != nil {
 				return reviewPlan{}, err
@@ -482,6 +483,24 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			what = "waiting for"
 		}
 		if rv == nil {
+			if sameAsReviewer {
+				if now >= patience {
+					if promoted, waitCouncil, perr := s.promoteFinishedCouncilSibling(ctx, st, review, first, ra.at, now); perr != nil {
+						return reviewPlan{}, perr
+					} else if waitCouncil != "" {
+						return reviewPlan{wait: waitCouncil}, nil
+					} else if promoted != nil {
+						return s.planFromFindings(ctx, review, promoted, first, now)
+					}
+				}
+				// The primary audit is already running the reviewer's own model
+				// (e.g. claude/sonnet); keep waiting on it without spawning a
+				// duplicate reviewer or abandoning it for self-review at
+				// patience (reviewAuditWait and auditQueueFault bound stuck
+				// runs, matching reviewerFault for beside-it reviewers).
+				return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d (%s) before the adversarial review of %s",
+					what, who, a.ID, stakes.reviewerName(), review.label())}, nil
+			}
 			then := "a " + stakes.reviewerName() + " in a new session starts beside it"
 			wait := fmt.Sprintf("%s %s audit #%d before the adversarial review of %s; %s in %s, or sooner once the audit likely won't end by then",
 				what, who, a.ID, review.label(), then, ShortDuration(time.Duration(patience-now)*time.Millisecond))
@@ -492,6 +511,18 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 		ended := "ended first"
 		if rv.Status == AuditQueued || rv.Status == AuditRunning {
+			if sameAsReviewer {
+				if a.Status == AuditRunning && rv.Status == AuditQueued {
+					s.dropReviewer(ctx, rv)
+					return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d before the adversarial review of %s",
+						what, who, a.ID, review.label())}, nil
+				}
+				if rv.Status == AuditRunning && a.Status == AuditQueued && ours {
+					cancelAudit()
+					return reviewPlan{wait: fmt.Sprintf("waiting for %s (a new Claude Code session) of %s",
+						reviewerLabel(rv), review.label())}, nil
+				}
+			}
 			fault, err := s.reviewerFault(ctx, rv, review.createdAt, now)
 			if err != nil || fault == "" {
 				return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d and for %s (a new Claude Code session) of %s; the round uses whichever ends first",
@@ -507,8 +538,16 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d before the adversarial review of %s; %s %s, so the session reviews it itself in %s if the audit hasn't ended",
 				what, who, a.ID, review.label(), reviewerLabel(rv), ended, ShortDuration(time.Duration(patience-now)*time.Millisecond))}, nil
 		}
-		if err := note(fmt.Sprintf("%s%s audit #%d was still going when %s %s; the audit goes on as the pull request's",
-			roundAuditOutwaited, who, a.ID, reviewerLabel(rv), ended)); err != nil {
+		dupAudit := ours && rv.Status == AuditDone && (sameAsReviewer || (rv.Model != "" && strings.EqualFold(auditActiveModel(a), rv.Model)))
+		if dupAudit {
+			cancelAudit()
+		}
+		tail := "the audit goes on as the pull request's"
+		if dupAudit {
+			tail = "the duplicate audit was cancelled"
+		}
+		if err := note(fmt.Sprintf("%s%s audit #%d was still going when %s %s; %s",
+			roundAuditOutwaited, who, a.ID, reviewerLabel(rv), ended, tail)); err != nil {
 			return reviewPlan{}, err
 		}
 		return s.planByReviewer(ctx, st, review, rv, first, own, ra.at, now)
@@ -880,6 +919,24 @@ func (s *Service) reviewerFault(ctx context.Context, rv *CodeAudit, since, now i
 		since = rv.CreatedAt.UnixMilli()
 	}
 	return s.auditQueueFault(ctx, rv, job, since, now, "the "+strings.TrimSuffix(reviewerLabel(rv), fmt.Sprintf(" #%d", rv.ID))+"'s"), nil
+}
+
+// auditActiveModel returns the model name a is currently running or completed
+// with (empty when unknown).
+func auditActiveModel(a *CodeAudit) string {
+	if a == nil {
+		return ""
+	}
+	if a.Model != "" {
+		return a.Model
+	}
+	if a.Slot >= 0 && a.Slot < len(a.chain) {
+		return auditModelName(a.chain[a.Slot])
+	}
+	if a.Slot >= 0 && a.Slot < len(a.Models) {
+		return a.Models[a.Slot]
+	}
+	return ""
 }
 
 // dropReviewer cancels a reviewer the round no longer needs.

@@ -1949,7 +1949,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		}
 		if notice != "" {
 			s.tellOnce(ctx, st, WaitNothing+":"+WaitSafety+":"+notice, "Autopilot is waiting in "+key,
-				fmt.Sprintf("Autopilot can't start the next task in %s: %s. It starts one by itself once one is ready; a person's review of a task (wp review KEY, or Mark reviewed on it) releases it now.", key, why))
+				fmt.Sprintf("Autopilot can't start the next task in %s: %s. It starts one by itself once one is ready; a person who reads it (wp show KEY, or the issue page) can release the safety screen (the wp safety release command it shows, or Release safety screen) or review it (wp review KEY, or Mark reviewed).", key, why))
 		}
 		return nil
 	}

@@ -116,6 +116,18 @@ type Service struct {
 	syncMissMu sync.Mutex
 	syncMiss   map[int64]repoMiss
 
+	// verifyRetryFails tracks pre-transaction failures of verifying follow-up
+	// audit retries keyed by canonical pr-audit request key so repeated setup
+	// errors honor verifyAuditRetryCooldown and verifyAuditMaxRetries.
+	verifyRetryMu    sync.Mutex
+	verifyRetryFails map[string]verifyRetryFail
+	// verifySweepAfter is the last pull request id the verifying-retry sweep
+	// checked; its next pass resumes after it (0: from the start).
+	verifySweepAfter atomic.Int64
+	// repostNewsAfterID is the last session id repostQueuedNews checked; its
+	// next pass resumes after it (0: from the start).
+	repostNewsAfterID atomic.Int64
+
 	rnd             func() float64
 	beta            func(a, b float64) float64
 	trustSeeds      []string

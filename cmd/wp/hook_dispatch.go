@@ -136,11 +136,16 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				return
 			}
 			rep, post := c.evalGuardUnreadable(why)
+			if rep.Event == "" {
+				rep.Event = harness.EventPreToolUse
+			}
 			writeAdapterReply(stdout, adapter, rep)
 			runPostWrite(post)
 			return
 		}
-		writeAdapterReply(stdout, adapter, harness.Reply{})
+		var emptyEv harness.Event
+		harness.FillEventFromKind(adapter, &emptyEv, kind)
+		writeAdapterReply(stdout, adapter, harness.Reply{Event: emptyEv.Event, RawEvent: emptyEv.RawEvent})
 		return
 	}
 	ev, err := adapter.Decode(raw)
@@ -156,11 +161,16 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				return
 			}
 			rep, post := c.evalGuardUnreadable(why)
+			if rep.Event == "" {
+				rep.Event = harness.EventPreToolUse
+			}
 			writeAdapterReply(stdout, adapter, rep)
 			runPostWrite(post)
 			return
 		}
-		writeAdapterReply(stdout, adapter, harness.Reply{})
+		var emptyEv harness.Event
+		harness.FillEventFromKind(adapter, &emptyEv, kind)
+		writeAdapterReply(stdout, adapter, harness.Reply{Event: emptyEv.Event, RawEvent: emptyEv.RawEvent})
 		return
 	}
 	harness.FillEventFromKind(adapter, &ev, kind)
@@ -364,6 +374,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			postFns = append(postFns, guardPost)
 		}
 		if guardRep.Decision == "deny" {
+			guardRep.Event = harness.EventPreToolUse
 			guardRep.RawEvent = in.RawEvent
 			writeAdapterReply(stdout, adapter, guardRep)
 			runPostWrite(postFns...)
@@ -376,6 +387,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		if in.ToolName == harness.ToolAgent || in.ToolName == harness.ToolTask {
 			gateRep := evalHookGate(c, in)
 			if gateRep.Decision == "deny" {
+				gateRep.Event = harness.EventPreToolUse
 				gateRep.RawEvent = in.RawEvent
 				writeAdapterReply(stdout, adapter, gateRep)
 				runPostWrite(postFns...)
@@ -548,6 +560,8 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			c.detachUsageSync(in.SessionID, in.TranscriptPath)
 		}
 		runPostWrite(post)
+	default:
+		writeAdapterReply(stdout, adapter, harness.Reply{Event: ev.Event, RawEvent: ev.RawEvent})
 	}
 }
 

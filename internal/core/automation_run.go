@@ -110,7 +110,13 @@ func (s *Service) runAutomations(ctx context.Context, actor *Actor, e *Event) {
 			continue
 		}
 		if !a.Rule.Trigger.matches(e) {
-			continue
+			followup, err := s.codeRabbitFollowupDue(ctx, e, a)
+			if err != nil {
+				s.log.WarnContext(ctx, "check CodeRabbit follow-up eligibility", "automation", a.ID, "err", err)
+			}
+			if !followup {
+				continue
+			}
 		}
 		if actor != nil && actor.Automation != nil && actor.Automation.ID == a.ID {
 			continue
