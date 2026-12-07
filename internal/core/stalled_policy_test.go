@@ -375,12 +375,37 @@ func TestStalledOverrunNotifiesPromptlyAndTracksUsage(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Seed a timeout-bounded background spell and test-slot holds (one clean,
+	// one timed out with exit 124, one gave_up that should not count as a run).
+	if _, err := be.s.db.W.Exec(`INSERT INTO stalled_jobs (user_id, cli_session, task, class, started_at, quiet_from, seen_at, skipped, settled_at, settled, outcome)
+		VALUES (?, 'cli-1', 'to1', 'pytest', ?, ?, ?, 'timeout', ?, 'ended', 'self')`,
+		be.admin.User.ID, now-900_000, now-600_000, now-300_000, now-300_000); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []struct {
+		id     string
+		gaveUp int
+		exit   int
+	}{
+		{"h1", 0, 0},
+		{"h2", 0, 124},
+		{"h3", 1, 124},
+	} {
+		if _, err := be.s.db.W.Exec(`INSERT INTO slot_holds (user_id, machine, hold_id, name, class, queued_at, gave_up, exit_code, received_at)
+			VALUES (?, 'm1', ?, 'tests', 'long', ?, ?, ?, ?)`,
+			be.admin.User.ID, h.id, now-600_000, h.gaveUp, h.exit, now-600_000); err != nil {
+			t.Fatal(err)
+		}
+	}
 	usage, err := be.s.StalledUsage(be.ctx, be.admin, UsageQuery{Days: 28})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if usage.Overruns != 1 || usage.OverrunTold != 1 || usage.OverrunActed != 1 {
 		t.Errorf("usage overruns = (%d, %d, %d), want (1, 1, 1)", usage.Overruns, usage.OverrunTold, usage.OverrunActed)
+	}
+	if usage.TimeoutSkipped != 1 || usage.SlotRuns != 2 || usage.SlotTimedOut != 1 {
+		t.Errorf("usage timeouts = (skipped=%d, runs=%d, timedOut=%d), want (1, 2, 1)", usage.TimeoutSkipped, usage.SlotRuns, usage.SlotTimedOut)
 	}
 
 	// Cold session: an overrun wakes immediately when ColdWake > 0 (instead of waiting 60m).

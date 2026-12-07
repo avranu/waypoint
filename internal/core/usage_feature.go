@@ -321,6 +321,9 @@ func (s *Service) UsageFeature(ctx context.Context, actor *Actor, uq UsageQuery,
 		}
 		u.add(sk, k.hour, b)
 	}
+	if err := s.enrichFeatureUnits(ctx, sc, attr, units); err != nil {
+		return nil, err
+	}
 	o.LiveAt, o.Window, o.Who, o.MinN = msTime(at), q.Window, label, compareMinN
 	o.DaysAfter = int((max(sc.to-at, 0) + 24*hourMillis - 1) / (24 * hourMillis))
 	o.Counts = map[string]int{FeatureHad: 0, FeatureBefore: 0, FeaturePartial: 0, FeatureUnknown: 0}
@@ -348,7 +351,8 @@ func (s *Service) UsageFeature(ctx context.Context, actor *Actor, uq UsageQuery,
 		o.Tasks = append(o.Tasks, UsageFeatureTask{Key: info.key, Title: info.title, State: state, FirstAt: msTime(first), CostUSD: u.acc.cost,
 			Tokens: u.acc.in + u.acc.out + u.acc.cw5 + u.acc.cw1, ToolCalls: u.tools})
 	}
-	o.Stats = compareStats(sides, []compareMeasure{cmCost, cmTokens, cmTools, cmErrors, cmSubagents, cmSessions, cmContext, cmHitRate, cmHours})
+	o.Stats = compareStats(sides, []compareMeasure{cmCost, cmTokens, cmTools, cmErrors, cmSubagents, cmSessions, cmContext, cmHitRate, cmHours,
+		cmRunMinutes, cmUserPrompts, cmCompactions, cmColdTurns, cmStalledBG})
 	slices.SortFunc(o.Tasks, func(a, b UsageFeatureTask) int {
 		if c := a.FirstAt.Compare(b.FirstAt); c != 0 {
 			return c
@@ -358,6 +362,167 @@ func (s *Service) UsageFeature(ctx context.Context, actor *Actor, uq UsageQuery,
 	o.TaskRows = len(o.Tasks)
 	o.Tasks = o.Tasks[:min(len(o.Tasks), usageFeatureTasks)]
 	return o, nil
+}
+
+// enrichFeatureUnits fills task-level behavioral efficacy stats on units from
+// agent_runs, derived transcript facts (fact_turns, fact_compactions,
+// fact_model_calls) and stalled_jobs (WP-1158). Missing transcript facts stay
+// unmarked (hasFacts/hasCold false) so unknown sessions are never read as 0.
+func (s *Service) enrichFeatureUnits(ctx context.Context, sc *usageScope, attr *taskAttribution, units map[int64]*compareUnit) error {
+	if len(units) == 0 {
+		return nil
+	}
+	for _, u := range units {
+		u.hasStalled = true
+	}
+	// 1. Task runtime (minutes) from finished agent_runs in the window.
+	rWhere, rArgs := `r.ended_at IS NOT NULL AND r.started_at < ? AND r.ended_at >= ?`, []any{sc.to + runLead, sc.from - runGrace}
+	switch {
+	case sc.everyone:
+	case len(sc.uids) == 1:
+		rWhere, rArgs = rWhere+` AND coalesce(s.user_id, r.user_id) = ?`, append(rArgs, sc.uids[0])
+	default:
+		rWhere += ` AND 0`
+	}
+	if sc.repoFilter {
+		rWhere += ` AND (coalesce(s.repo, '') = ''`
+		if len(sc.repos) > 0 {
+			rWhere += ` OR s.repo COLLATE NOCASE IN (` + placeholders(len(sc.repos)) + `)`
+			for _, repo := range sc.repos {
+				rArgs = append(rArgs, repo)
+			}
+		}
+		rWhere += `)`
+	}
+	// #nosec G202 -- rWhere is built from fixed conditions; values are bound
+	rows, err := s.db.R.QueryContext(ctx, `SELECT r.issue_id, sum(CASE WHEN r.ended_at > r.started_at THEN r.ended_at - r.started_at ELSE 0 END) / 60000.0
+		FROM agent_runs r LEFT JOIN agent_sessions s ON s.id = r.session_id WHERE `+rWhere+` GROUP BY r.issue_id`, rArgs...)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id int64
+		var mins float64
+		if err := rows.Scan(&id, &mins); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if u := units[id]; u != nil {
+			u.runMinutes = mins
+			u.hasRunMins = true
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	userCond, userArgs := `1`, []any{}
+	switch {
+	case sc.everyone:
+	case len(sc.uids) == 1:
+		userCond, userArgs = `user_id = ?`, []any{sc.uids[0]}
+	default:
+		return nil
+	}
+	winArgs := append(append([]any{}, userArgs...), sc.from, sc.to)
+
+	// 2. User prompts from fact_turns.
+	// #nosec G202 -- userCond is a fixed condition; values are bound
+	rows, err = s.db.R.QueryContext(ctx, `SELECT machine, session, at, coalesce(origin, '') FROM fact_turns WHERE `+userCond+` AND at >= ? AND at < ?`, winArgs...)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var machine, session, origin string
+		var at int64
+		if err := rows.Scan(&machine, &session, &at, &origin); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if u := units[attr.taskOf(sessKeyAt{machine, session}, at-at%hourMillis)]; u != nil {
+			u.hasFacts = true
+			if origin == "human" {
+				u.userPrompts++
+			}
+		}
+	}
+	if err := closeRows(rows); err != nil {
+		return err
+	}
+
+	// 3. Compactions from fact_compactions.
+	// #nosec G202 -- userCond is a fixed condition; values are bound
+	rows, err = s.db.R.QueryContext(ctx, `SELECT machine, session, at FROM fact_compactions WHERE `+userCond+` AND at >= ? AND at < ?`, winArgs...)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var machine, session string
+		var at int64
+		if err := rows.Scan(&machine, &session, &at); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if u := units[attr.taskOf(sessKeyAt{machine, session}, at-at%hourMillis)]; u != nil {
+			u.hasFacts = true
+			u.compactions++
+		}
+	}
+	if err := closeRows(rows); err != nil {
+		return err
+	}
+
+	// 4. Cold-cache turns from fact_model_calls.
+	// #nosec G202 -- userCond is a fixed condition; values are bound
+	rows, err = s.db.R.QueryContext(ctx, `SELECT machine, session, at, cold_inferred FROM fact_model_calls WHERE `+userCond+` AND at >= ? AND at < ? AND cold_inferred IS NOT NULL`, winArgs...)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var machine, session string
+		var at, cold int64
+		if err := rows.Scan(&machine, &session, &at, &cold); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if u := units[attr.taskOf(sessKeyAt{machine, session}, at-at%hourMillis)]; u != nil {
+			u.hasCold = true
+			if cold == 1 {
+				u.coldTurns++
+			}
+		}
+	}
+	if err := closeRows(rows); err != nil {
+		return err
+	}
+
+	// 5. Stalled / restarted background tasks from stalled_jobs.
+	sjCond := `1`
+	if !sc.everyone {
+		sjCond = `sj.user_id = ?`
+	}
+	// #nosec G202 -- sjCond is a fixed condition; values are bound
+	rows, err = s.db.R.QueryContext(ctx, `SELECT coalesce(s.machine, ''), sj.cli_session, sj.seen_at
+		FROM stalled_jobs sj LEFT JOIN agent_sessions s ON s.id = sj.session_id
+		WHERE `+sjCond+` AND sj.seen_at >= ? AND sj.seen_at < ? AND (sj.told_at IS NOT NULL OR sj.outcome = 'acted')`, winArgs...)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var machine, session string
+		var at int64
+		if err := rows.Scan(&machine, &session, &at); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if u := units[attr.taskOf(sessKeyAt{machine, session}, at-at%hourMillis)]; u != nil {
+			u.stalledBG++
+		}
+	}
+	return closeRows(rows)
 }
 
 // TaskUsageRun is one run on a task and what it had.

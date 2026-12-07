@@ -590,18 +590,55 @@ func TestStalledTestRunOverrunWithLowCPU(t *testing.T) {
 	if len(w.settled) != 1 || w.settled[0].How != "ended" {
 		t.Errorf("settled on exit = %+v, want ended", w.settled)
 	}
+}
 
-	// Policy v2 runner talking to an older server must omit v3-only fields.
-	w2 := newStallWatcher()
-	w2.policy = 2
-	w2.lookup = w.lookup
-	var gotV2 []stalledJob
-	for i := 0; i <= 16; i++ {
-		now := m.start.Add(time.Duration(i) * time.Minute)
-		gotV2 = append(gotV2, w2.look(m.table(i, now), func(string) (os.FileInfo, error) { return m.out, nil })...)
-	}
-	if len(gotV2) != 1 || gotV2[0].Overrun || gotV2[0].ExpectedSecs != 0 || gotV2[0].ElapsedSecs != 0 {
-		t.Errorf("policy 2 emitted v3 fields: %+v", gotV2)
+// Regression test for audit #3111.2: runners talking to servers with policy < 3
+// must not trigger v3 overrun reports or suppress normal quiet-stall detection.
+func TestStalledPolicyBelow3DoesNotUseOverrun(t *testing.T) {
+	repo := "/repos/jobhunt/.git"
+	runs := []slotRunRec{{Name: "tests", Cmd: "uv run pytest -q", Repo: repo, At: 1, Secs: 300}}
+	for _, pol := range []int{0, 1, 2} {
+		t.Run(fmt.Sprintf("policy-%d", pol), func(t *testing.T) {
+			m := newStallMachine(`cd backend && wp testsum -- uv run pytest -q 2>&1 | tail -15`)
+			m.minute = func(i int, _ time.Time, _ *procEntry) []*procEntry {
+				// Active ~2% CPU for minutes 0..20, then completely quiet from minute 20 onward.
+				ticks := uint64(min(i, 20)) * 120
+				return []*procEntry{
+					{pid: 200, ppid: 100, pgrp: 100, comm: "wp", args: []string{"wp", "testsum", "--", "uv", "run", "pytest", "-q"}, cwd: "/repos/jobhunt/backend", start: ticksAt(m.boot, m.start), own: 1, cpu: 1},
+					{pid: 201, ppid: 200, pgrp: 100, comm: "pytest", args: []string{"pytest", "-q"}, cwd: "/repos/jobhunt/backend", start: ticksAt(m.boot, m.start), own: ticks, cpu: ticks},
+				}
+			}
+			w := newStallWatcher()
+			w.policy = pol
+			w.lookup = func() stallRuntimeLookup {
+				return stallRuntimeLookup{
+					runs:    runs,
+					holders: []slotHolder{{Slot: 0, Pid: 200, WD: "/repos/jobhunt/backend", Cmd: "uv run pytest -q", Since: m.start}},
+					repoOf:  func(string) string { return repo },
+				}
+			}
+			// Minutes 0..20: job is still moving past its 15m overrun threshold -> must NOT report.
+			for i := 0; i <= 20; i++ {
+				now := m.start.Add(time.Duration(i) * time.Minute)
+				if got := w.look(m.table(i, now), func(string) (os.FileInfo, error) { return m.out, nil }); len(got) != 0 {
+					t.Fatalf("policy %d minute %d: unexpected report while active: %+v", pol, i, got)
+				}
+			}
+			// Minutes 21..35: once truly quiet, normal quiet-stall detection still fires with no v3 fields.
+			var gotQuiet []stalledJob
+			for i := 21; i <= 35; i++ {
+				now := m.start.Add(time.Duration(i) * time.Minute)
+				gotQuiet = append(gotQuiet, w.look(m.table(i, now), func(string) (os.FileInfo, error) { return m.out, nil })...)
+			}
+			if len(gotQuiet) == 0 {
+				t.Fatalf("policy %d: quiet stall never fired after overrun window", pol)
+			}
+			for _, j := range gotQuiet {
+				if j.Overrun || j.ExpectedSecs != 0 || j.ElapsedSecs != 0 {
+					t.Errorf("policy %d emitted v3 fields: %+v", pol, j)
+				}
+			}
+		})
 	}
 }
 

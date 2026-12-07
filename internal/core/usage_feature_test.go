@@ -765,3 +765,89 @@ func TestUsageForTaskRunlessSessionEndsWithTheRuns(t *testing.T) {
 		t.Errorf("spend two days after the last run is in the task: cost %.4f edits %d, want %.4f and %d", late.CostUSD, late.Edits, with.CostUSD, with.Edits)
 	}
 }
+
+// Regression test for audit #3111.4 / WP-1158: UsageFeature compares
+// behavioral efficacy stats (failed tools, cache hit rate, task runtime, user
+// prompts, compactions, cold-cache turns, stalled background tasks), and leaves
+// tasks without transcript facts unmarked instead of counting them as 0.
+func TestUsageFeatureBehavioralEfficacyStats(t *testing.T) {
+	f := newFeatureEnv(t)
+	seedTask := func(hour int, ver string, runMins, errors, cacheRead, cacheWrite int64, withFacts bool, prompts, compactions, cold, stalled int) {
+		f.n++
+		i := f.issue(f.me, IssueInput{Project: f.p.Key, Title: fmt.Sprintf("Eff %d", f.n)})
+		cli := fmt.Sprintf("s%d", f.n)
+		sess := f.session(f.me, "m1", cli, 0)
+		start := f.hour(hour)
+		f.run(sess, i.ID, start, start+runMins*60_000)
+		f.mark(i.ID, featureServer, ver, featureSessionServer, ver, featureSessionWP, ver)
+		f.ingest(f.me, "c-"+cli, "m1", UsageChunk{
+			Messages: []UsageMessageRow{msg(start, cli, "acme/web", "claude-opus-5-5", "main", 3, 1000, 100, cacheWrite, 0, cacheRead)},
+			Tools:    []UsageToolRow{{Hour: start, Session: cli, Repo: "acme/web", Kind: "builtin", Tool: "Bash", Calls: 10, Errors: errors}},
+		})
+		if withFacts {
+			for p := range prompts {
+				if _, err := f.s.db.W.ExecContext(f.ctx, `INSERT INTO fact_turns (user_id, machine, session, file, gen, parser_version, uid, seq, at, thread, origin)
+					VALUES (?, 'm1', ?, 'f', 1, 1, ?, ?, ?, 'main', 'human')`, f.me.ID(), cli, fmt.Sprintf("u%d", p), p, start+1000); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Non-human turn verifies only human prompts are counted.
+			if _, err := f.s.db.W.ExecContext(f.ctx, `INSERT INTO fact_turns (user_id, machine, session, file, gen, parser_version, uid, seq, at, thread, origin)
+				VALUES (?, 'm1', ?, 'f', 1, 1, 'notif', 99, ?, 'main', 'task_notification')`, f.me.ID(), cli, start+2000); err != nil {
+				t.Fatal(err)
+			}
+			for c := range compactions {
+				if _, err := f.s.db.W.ExecContext(f.ctx, `INSERT INTO fact_compactions (user_id, machine, session, file, gen, parser_version, uid, seq, at, thread)
+					VALUES (?, 'm1', ?, 'f', 1, 1, ?, ?, ?, 'main')`, f.me.ID(), cli, fmt.Sprintf("c%d", c), c, start+3000); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Always record one warm call so hasCold=true even when cold==0.
+			if _, err := f.s.db.W.ExecContext(f.ctx, `INSERT INTO fact_model_calls (user_id, machine, session, file, gen, parser_version, uid, seq, at, thread, sidechain, cold_inferred)
+				VALUES (?, 'm1', ?, 'f', 1, 1, 'warm', 0, ?, 'main', 0, 0)`, f.me.ID(), cli, start+4000); err != nil {
+				t.Fatal(err)
+			}
+			for k := range cold {
+				if _, err := f.s.db.W.ExecContext(f.ctx, `INSERT INTO fact_model_calls (user_id, machine, session, file, gen, parser_version, uid, seq, at, thread, sidechain, cold_inferred)
+					VALUES (?, 'm1', ?, 'f', 1, 1, ?, ?, ?, 'main', 0, 1)`, f.me.ID(), cli, fmt.Sprintf("cold%d", k), k+1, start+5000); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		for s := range stalled {
+			if _, err := f.s.db.W.ExecContext(f.ctx, `INSERT INTO stalled_jobs (user_id, session_id, cli_session, task, class, started_at, quiet_from, seen_at, told_at, told_how, outcome)
+				VALUES (?, ?, ?, ?, 'pytest', ?, ?, ?, ?, 'woke', 'acted')`,
+				f.me.ID(), sess, cli, fmt.Sprintf("st%d", s), start, start, start+10_000, start+10_000); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// 5 before tasks and 5 after tasks; the 5th task on each side has no transcript facts.
+	for n := range 5 {
+		seedTask(-80+n, "v0.79.0", 30, 4, 500, 500, n < 4, 6, 2, 3, 2)
+		seedTask(-40+n, "v0.80.0", 12, 1, 900, 100, n < 4, 2, 0, 1, 0)
+	}
+	o, err := f.s.UsageFeature(f.ctx, f.me, UsageQuery{}, FeatureQuery{Ref: "0.80.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(key string, wantN int, wantBefore, wantAfter float64) {
+		t.Helper()
+		s := stat(t, o, key)
+		if s.Before.N != wantN || s.After.N != wantN || s.Before.Median != wantBefore || s.After.Median != wantAfter {
+			t.Errorf("%s = before(N=%d, med=%.2f) after(N=%d, med=%.2f), want N=%d med=%.2f -> %.2f",
+				key, s.Before.N, s.Before.Median, s.After.N, s.After.Median, wantN, wantBefore, wantAfter)
+		}
+	}
+	check("tool_errors", 5, 4, 1)
+	check("run_minutes", 5, 30, 12)
+	check("stalled_bg", 5, 2, 0)
+	// Fact-backed metrics must have N=4 (5th task had no facts, never fabricated as 0).
+	check("user_prompts", 4, 6, 2)
+	check("compactions", 4, 2, 0)
+	check("cold_turns", 4, 3, 1)
+	hr := stat(t, o, "hit_rate")
+	if hr.Before.N != 5 || hr.After.N != 5 || hr.After.Median <= hr.Before.Median {
+		t.Errorf("hit_rate = before %+v, after %+v; want higher hit rate after", hr.Before, hr.After)
+	}
+}

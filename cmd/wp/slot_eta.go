@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -84,14 +85,23 @@ func slotRepoKey() string { return slotRepoKeyIn("") }
 
 // slotRepoKeyIn is slotRepoKey for the folder dir ("": this process's).
 func slotRepoKeyIn(dir string) string {
+	return slotRepoKeyInCtx(context.Background(), dir)
+}
+
+// slotRepoKeyInCtx is slotRepoKeyIn bounded by ctx (used by hooks that must
+// stay within a short deadline, WP-1158).
+func slotRepoKeyInCtx(ctx context.Context, dir string) string {
 	args := []string{"rev-parse", "--path-format=absolute", "--git-common-dir"}
 	if dir != "" {
 		args = append([]string{"-C", dir}, args...)
 	}
-	if out, err := exec.Command("git", args...).Output(); err == nil { // #nosec G204 -- fixed arguments
+	if out, err := exec.CommandContext(ctx, "git", args...).Output(); err == nil { // #nosec G204 -- fixed arguments
 		if s := strings.TrimSpace(string(out)); s != "" {
 			return s
 		}
+	}
+	if ctx.Err() != nil {
+		return ""
 	}
 	if dir != "" {
 		return dir
@@ -113,21 +123,30 @@ func slotRunStats(recs []slotRunRec, name, cmd, repo string) (median, p95 time.D
 	return runSliceStats(secs)
 }
 
-// slotRepoRunStats is the median, 95th percentile and count of the latest
-// completed successful runs of any command in repo under slot name. Used only
-// as a conservative fallback for suggested command timeouts when a specific
-// command has no history of its own yet.
-func slotRepoRunStats(recs []slotRunRec, name, repo string) (median, p95 time.Duration, count int) {
+// slotRepoFallbackMax returns the longest completed non-narrowed run recorded
+// in repo under slot name across all retained history. Using the repo-wide
+// non-narrowed max (instead of pooling the latest 10 arbitrary/narrowed runs)
+// ensures a burst of quick targeted or narrowed runs never produces an unsafe
+// short timeout for a slower command that lacks its own history (WP-1158).
+func slotRepoFallbackMax(recs []slotRunRec, name, repo string) (time.Duration, bool) {
 	if repo == "" {
-		return 0, 0, 0
+		return 0, false
 	}
-	var secs []float64
+	var maxSecs float64
+	found := false
 	for _, r := range recs {
-		if r.Name == name && r.Repo == repo {
-			secs = append(secs, r.Secs)
+		if r.Name != name || r.Repo != repo || strings.HasSuffix(r.Cmd, narrowedMark) {
+			continue
+		}
+		if !found || r.Secs > maxSecs {
+			maxSecs = r.Secs
+			found = true
 		}
 	}
-	return runSliceStats(secs)
+	if !found {
+		return 0, false
+	}
+	return time.Duration(maxSecs * float64(time.Second)), true
 }
 
 func runSliceStats(secs []float64) (median, p95 time.Duration, count int) {
@@ -192,8 +211,8 @@ func slotCommandTimeout(dir, name, cmd, repo string) time.Duration {
 			return slotSuggestedTimeout(m, p95)
 		}
 	}
-	if m, p95, n := slotRepoRunStats(recs, name, repo); n > 0 {
-		return slotSuggestedTimeout(m, p95)
+	if maxDur, ok := slotRepoFallbackMax(recs, name, repo); ok {
+		return slotSuggestedTimeout(maxDur, maxDur)
 	}
 	return 0
 }

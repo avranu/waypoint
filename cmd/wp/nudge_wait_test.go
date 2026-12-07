@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -206,7 +208,29 @@ func TestTaskNudgeAllowsOverrunningTask(t *testing.T) {
 	})
 	cmd := "sleep 10 && tail -20 /tmp/claude-1000/p/tasks/bwsb1.output"
 	kind, text, deny := taskNudge("Bash", cmd, "", callerMain)
-	if deny || kind != "task-overrun" || !strings.Contains(text, "18 min") || !strings.Contains(text, "about 5 minutes") {
-		t.Errorf("overrunning task nudge = (%q, %q, deny=%v), want task-overrun allowed", kind, text, deny)
+	if deny || kind != "task-overrun" || !strings.Contains(text, "18 min") || !strings.Contains(text, "about 5 minutes") || !strings.Contains(text, "without sleeping") {
+		t.Errorf("overrunning sleep+tail nudge = (%q, %q, deny=%v), want task-overrun with without-sleeping hint", kind, text, deny)
+	}
+	kind, text, deny = taskNudge("Read", "", "/tmp/claude-1000/p/tasks/bwsb1.output", callerMain)
+	if deny || kind != "task-overrun" || strings.Contains(text, "without sleeping") {
+		t.Errorf("overrunning Read nudge = (%q, %q, deny=%v), want plain task-overrun", kind, text, deny)
+	}
+}
+
+// Regression test for audit #3111.3: the PreToolUse overrun check bounds /proc
+// and git subprocess work to taskOverrunBudget and fails open when expired.
+func TestTaskOverrunCheckRespectsBudget(t *testing.T) {
+	if _, err := readProcTableUntil("/proc", time.Now(), time.Now().Add(-time.Second)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("readProcTableUntil with expired deadline = %v, want context.DeadlineExceeded", err)
+	}
+	dir := t.TempDir()
+	t.Setenv("WAYPOINT_SLOT_DIR", dir)
+	zero := 0
+	appendWaitRec(dir, waitRec{Name: "tests", Repo: "/r", Cmd: "pytest", Class: slotClassLong, At: 1, Secs: 300, Exit: &zero})
+	origBudget := taskOverrunBudget
+	taskOverrunBudget = -time.Second
+	t.Cleanup(func() { taskOverrunBudget = origBudget })
+	if _, _, ok := defaultTaskOverrunCheck("/tmp/claude-1000/p/tasks/bwsb1.output"); ok {
+		t.Error("defaultTaskOverrunCheck returned ok=true after budget expired")
 	}
 }

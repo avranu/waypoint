@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"fmt"
 	"math"
 	"os"
@@ -72,6 +73,15 @@ var taskOutputRE = lazyre.New(`/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}
 // readable for this user's processes, which are the only ones that can be
 // its jobs; the rest are read for their command lines.
 func readProcTable(root string, now time.Time) (*procTable, error) {
+	return readProcTableUntil(root, now, time.Time{})
+}
+
+// readProcTableUntil is readProcTable bounded by deadline (zero: unbounded),
+// returning context.DeadlineExceeded if scanning /proc runs past it.
+func readProcTableUntil(root string, now, deadline time.Time) (*procTable, error) {
+	if !deadline.IsZero() && time.Now().After(deadline) {
+		return nil, context.DeadlineExceeded
+	}
 	boot, err := readBootTime(filepath.Join(root, "stat"))
 	if err != nil {
 		return nil, err
@@ -82,6 +92,9 @@ func readProcTable(root string, now time.Time) (*procTable, error) {
 	}
 	t := &procTable{at: now, boot: boot, procs: map[int]*procEntry{}, kids: map[int][]int{}}
 	for _, e := range ents {
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			return nil, context.DeadlineExceeded
+		}
 		pid, err := strconv.Atoi(e.Name())
 		if err != nil || pid <= 0 {
 			continue
@@ -845,10 +858,12 @@ func (w *stallWatcher) look(t *procTable, stat func(string) (os.FileInfo, error)
 					w.settle(sw, "progress")
 				}
 			case progressed(sw.prev, cur):
-				// A command already past its overrun threshold must not clear
-				// its overrun spell on low-CPU spinning or pipe heartbeats
-				// (WP-1158); only exiting settles it.
-				if !overInfo.overrun && !sw.overrun {
+				// Under policy 3+, a command already past its overrun threshold
+				// must not clear its overrun spell on low-CPU spinning or pipe
+				// heartbeats (WP-1158); only exiting settles it. Under older
+				// server policies, overrun reporting is inactive so normal
+				// progress tracking applies.
+				if w.policy < 3 || (!overInfo.overrun && !sw.overrun) {
 					sw.moved = t.at
 					if w.policy >= 2 && (sw.reported || sw.sent) {
 						w.settle(sw, "progress")
@@ -871,7 +886,7 @@ func (w *stallWatcher) look(t *procTable, stat func(string) (os.FileInfo, error)
 		if w.policy >= 2 {
 			minAge, quiet, again = stallFloor, stallFloor, !t.at.Before(sw.due)
 		}
-		isOverrun := overOK && overInfo.overrun && waiter == ""
+		isOverrun := w.policy >= 3 && overOK && overInfo.overrun && waiter == ""
 		if isOverrun {
 			if !again {
 				continue
@@ -879,7 +894,7 @@ func (w *stallWatcher) look(t *procTable, stat func(string) (os.FileInfo, error)
 		} else if !again || waiter != "" || t.at.Sub(started) < minAge || t.at.Sub(quietFrom) < quiet || t.at.Sub(cur.outMod) < quiet {
 			continue
 		}
-		r := stalledReport(t, j, sw, prevSample, cmd, started, tree, overInfo, overOK)
+		r := stalledReport(t, j, sw, prevSample, cmd, started, tree, overInfo, overOK && w.policy >= 3)
 		sw.reported = true
 		if isOverrun {
 			sw.overrun = true

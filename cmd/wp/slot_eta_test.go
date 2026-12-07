@@ -712,9 +712,10 @@ func TestSlotOverrunAndSuggestedTimeout(t *testing.T) {
 	if got := slotCommandTimeout(dir, "tests", "uv run pytest -q", "/r/jobhunt/.git"); got != 16*time.Minute {
 		t.Errorf("exact timeout = %v, want 16m", got)
 	}
-	// Unknown command in the same repo falls back to repo-level test history.
-	if got := slotCommandTimeout(dir, "tests", "uv run pytest tests/test_new.py", "/r/jobhunt/.git"); got != 16*time.Minute {
-		t.Errorf("repo fallback timeout = %v, want 16m", got)
+	// Unknown command in the same repo falls back to the repo's slowest
+	// non-narrowed run (472s -> 3*472s = 1416s -> 24m).
+	if got := slotCommandTimeout(dir, "tests", "uv run pytest tests/test_new.py", "/r/jobhunt/.git"); got != 24*time.Minute {
+		t.Errorf("repo fallback timeout = %v, want 24m", got)
 	}
 	// Repo with no history gets 0 (no invented timeout).
 	if got := slotCommandTimeout(dir, "tests", "pytest", "/r/other/.git"); got != 0 {
@@ -725,6 +726,32 @@ func TestSlotOverrunAndSuggestedTimeout(t *testing.T) {
 	}
 	if got := wrapWithTimeout("timeout 10m wp testsum -- pytest -q", 16*time.Minute); got != "timeout 10m wp testsum -- pytest -q" {
 		t.Errorf("double-wrapped timeout: %q", got)
+	}
+}
+
+// Regression test for audit #3111.1: ten quick package runs or narrowed runs
+// in a repo must not shrink the repo-level fallback timeout for an unseen
+// command below what a real full suite run takes.
+func TestSlotRepoFallbackIgnoresNarrowedAndShortBursts(t *testing.T) {
+	dir := t.TempDir()
+	zero := 0
+	repo := "/r/big/.git"
+	appendWaitRec(dir, waitRec{Name: "tests", Repo: repo, Cmd: "go test ./...", Class: slotClassLong, At: 1, Secs: 20 * 60, Exit: &zero})
+	for i := range 10 {
+		appendWaitRec(dir, waitRec{Name: "tests", Repo: repo, Cmd: "go test ./a/", Class: slotClassShort, At: int64(10 + i), Secs: 3, Exit: &zero})
+	}
+	appendWaitRec(dir, waitRec{Name: "tests", Repo: repo, Cmd: "go test ./c/" + narrowedMark, Class: slotClassShort, At: 30, Secs: 5, Exit: &zero})
+
+	// Unseen command falls back to the 20m full suite run (3*20m = 60m), not 5m.
+	if got := slotCommandTimeout(dir, "tests", "go test ./b/", repo); got != 60*time.Minute {
+		t.Errorf("repo fallback after 10 quick runs = %v, want 60m", got)
+	}
+
+	// A repo whose only recorded runs are narrowed produces no fallback timeout.
+	narrowOnly := "/r/narrow-only/.git"
+	appendWaitRec(dir, waitRec{Name: "tests", Repo: narrowOnly, Cmd: "go test ./c/" + narrowedMark, Class: slotClassShort, At: 40, Secs: 5, Exit: &zero})
+	if got := slotCommandTimeout(dir, "tests", "go test ./d/", narrowOnly); got != 0 {
+		t.Errorf("narrow-only repo fallback = %v, want 0", got)
 	}
 }
 
