@@ -163,7 +163,10 @@ export function parseSearchQuery(rawInput: string): SearchPlan {
         explicitAnd = true
         pos++
       }
+      const at = pos
       const right = parseNot()
+      // An empty operand such as "()": drop it and keep the AND chain.
+      if (!right && pos > at) continue
       if (!right) {
         if (explicitAnd && !left) left = { kind: 'term', text: tk.text, quoted: false }
         break
@@ -178,7 +181,11 @@ export function parseSearchQuery(rawInput: string): SearchPlan {
     while (pos < toks.length && toks[pos].kind === 'or') {
       const tk = toks[pos]
       pos++
+      const at = pos
       const right = parseAnd()
+      // An empty operand such as "()": drop it and keep the OR chain,
+      // so "a OR () OR b" stays "a OR b".
+      if (!right && pos > at) continue
       if (!right) {
         if (!left) left = { kind: 'term', text: tk.text, quoted: false }
         break

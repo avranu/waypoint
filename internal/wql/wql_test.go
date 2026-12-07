@@ -154,6 +154,18 @@ func TestBooleanExpressions(t *testing.T) {
 		t.Errorf("flat Terms missing keys: %+v", q.Terms)
 	}
 
+	// c8390: an empty group or empty quote drops out of the OR chain instead
+	// of ending it, so the rest is not ANDed on.
+	for _, in := range []string{`foo OR () OR bar`, `foo OR "" OR bar`, `(foo () bar) OR baz`} {
+		eq, err := Parse(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if or, ok := eq.Expr.(*OrExpr); !ok || len(or.Children) != 2 {
+			t.Errorf("Parse(%q).Expr = %#v, want a 2-way OrExpr", in, eq.Expr)
+		}
+	}
+
 	// Lowercase "or" / "and" / "not" stay plain text words, not operators.
 	q2, err := Parse(`search and filter not working`)
 	if err != nil {

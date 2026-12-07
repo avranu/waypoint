@@ -249,6 +249,26 @@ func TestMatchesTextSkipsUnmatchableTerms(t *testing.T) {
 	}
 }
 
+// c8390: an empty group drops out of its OR or AND chain instead of ending
+// it, so "a OR () OR b" is still a OR b, not a AND b.
+func TestEmptyGroupKeepsOperatorChain(t *testing.T) {
+	for _, tc := range []struct {
+		q, text string
+		want    bool
+	}{
+		{`alpha OR () OR beta`, "beta only", true},
+		{`alpha OR () OR beta`, "alpha only", true},
+		{`() OR beta`, "beta only", true},
+		{`(alpha () beta) OR gamma`, "gamma only", true},
+		{`(alpha () beta) OR gamma`, "alpha only", false},
+		{`(alpha AND () AND beta) OR gamma`, "alpha beta", true},
+	} {
+		if got := Parse(tc.q).MatchesText(tc.text); got != tc.want {
+			t.Errorf("Parse(%q).MatchesText(%q) = %v, want %v (expr %#v)", tc.q, tc.text, got, tc.want, Parse(tc.q).Expr)
+		}
+	}
+}
+
 // c8382: a pure-negation query keeps nested NOTs, so -(a -b) excludes only
 // rows with a and without b.
 func TestPureNegationKeepsNestedNot(t *testing.T) {

@@ -340,7 +340,13 @@ func (p *parser) parseOr() Node {
 			break
 		}
 		p.pos++
+		at := p.pos
 		right := p.parseAnd()
+		if right == nil && p.pos > at {
+			// An empty operand such as "()": drop it and keep the OR chain,
+			// so "a OR () OR b" stays "a OR b".
+			continue
+		}
 		if right == nil {
 			// Dangling OR while typing: if nothing preceded it, treat as literal "OR".
 			if left == nil {
@@ -369,7 +375,12 @@ func (p *parser) parseAnd() Node {
 			explicitAnd = true
 			p.pos++
 		}
+		at := p.pos
 		right := p.parseNot()
+		if right == nil && p.pos > at {
+			// An empty operand such as "()": drop it and keep the AND chain.
+			continue
+		}
 		if right == nil {
 			if explicitAnd && left == nil {
 				left = &Term{Text: tk.text}

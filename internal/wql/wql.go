@@ -482,7 +482,13 @@ func (p *exprParser) parseOr() Expr {
 			break
 		}
 		p.pos++
+		at := p.pos
 		right := p.parseAnd()
+		if right == nil && p.pos > at {
+			// An empty operand such as "()" or `""`: drop it and keep the OR
+			// chain, so "a OR () OR b" stays "a OR b".
+			continue
+		}
 		if right == nil {
 			if left == nil {
 				left = &TextExpr{Text: tk.value}
@@ -510,7 +516,12 @@ func (p *exprParser) parseAnd() Expr {
 			explicitAnd = true
 			p.pos++
 		}
+		at := p.pos
 		right := p.parseNot()
+		if right == nil && p.pos > at {
+			// An empty operand such as "()" or `""`: drop it and keep the AND chain.
+			continue
+		}
 		if right == nil {
 			if explicitAnd && left == nil {
 				left = &TextExpr{Text: tk.value}
