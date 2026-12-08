@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 const (
@@ -40,12 +42,21 @@ const (
 	delegUsageWithin = 14 * 24 * time.Hour
 )
 
-// delegArmDef is a way of working. A changed text is a new key (scouts-2),
-// tested as new; a key no longer here stays in the history and the
-// estimate, and is never drawn.
+// delegArmDef is a delegation strategy. Changing an arm's strategy is a new
+// key (scouts-2), tested as new; a key no longer here stays in the history
+// and the estimate, and is never drawn. Translating the same strategy into a
+// non-Claude harness's native subagent primitives keeps the strategy key so
+// Claude's trial history stays continuous, and records the harness column on
+// delegation_assignments so estimates can adjust for harness differences
+// (WP-2260).
 type delegArmDef struct {
 	Key, Label, Text, Round string
 }
+
+const (
+	delegAgySonnet = "claudeAgent/claude-sonnet-5-5"
+	delegAgyHaiku  = "claudeAgent/claude-haiku-5-5"
+)
 
 const delegClaims = "A worker's findings and claims are leads, not facts: check each before you act on it, and decide each one: fixed, rejected (say why in your summary), or filed (`wp new`). " +
 	"Waypoint measures the task's cost by model and how its work holds up by itself; no report is needed."
@@ -74,32 +85,28 @@ func delegArmDef0(key string) (delegArmDef, bool) {
 }
 
 // classifyDelegCLI maps an agent_sessions.cli value to a delegation harness
-// key ("claude", "antigravity", "codex", "gemini-cli", "opencode", ...).
+// key, reusing internal/harness's adapter registry for canonical names and
+// aliases (so "gemini" maps to "gemini-cli" and "agy"/"t3"/"t3code" map to
+// "antigravity"). Any unknown non-empty CLI string is preserved as a generic
+// non-Claude harness.
 func classifyDelegCLI(cli string) string {
 	s := strings.ToLower(strings.TrimSpace(cli))
-	switch s {
-	case "":
+	if s == "" {
 		return ""
-	case "claude", "claude-code":
-		return "claude"
-	case "antigravity", "agy", "t3", "t3code":
-		return "antigravity"
-	case "codex", "openai-codex":
-		return "codex"
-	case "gemini-cli", "gemini":
-		return "gemini-cli"
-	case "opencode":
-		return "opencode"
-	case "cursor":
-		return "cursor"
-	default:
-		return s
 	}
+	if a := harness.ByName(s); a != nil {
+		return a.Name()
+	}
+	return s
 }
 
 // classifyDelegAgent maps an actor.Agent or actor.AgentEnv string to a
 // delegation harness key. Returns "" when unrecognized so callers can fall
-// back to another source or default to Claude Code.
+// back to another source or default to Claude Code. Note: unlike
+// classifyDelegCLI (where CLI "gemini" is Gemini CLI), an agent/model identity
+// containing "gemini" without "gemini-cli" (e.g. MCP Gemini sessions in T3
+// Code) maps to "antigravity"; Gemini CLI shells always send AgentEnv
+// "google/gemini-cli", which matches the "gemini-cli" branch first.
 func classifyDelegAgent(agent string) string {
 	s := strings.ToLower(strings.TrimSpace(agent))
 	switch {
@@ -124,54 +131,68 @@ func classifyDelegAgent(agent string) string {
 	}
 }
 
+func delegGenericArmText(arm, subagentTool string) string {
+	switch arm {
+	case delegArmScouts:
+		return "Delegation (Waypoint's delegation trial, arm scouts): hand the reading to lightweight read-only subagents (" + subagentTool + "): " +
+			"finding where things are, reading files, logs and run output and summarizing them, running tests and reporting what failed, and a first review of slices of your diff. " +
+			"Brief each with the paths and the question and ask for file:line evidence; run independent ones in parallel. You design, edit and fix yourself. " + delegClaims
+	case delegArmManager:
+		return "Delegation (Waypoint's delegation trial, arm manager): work as the manager. Use lightweight read-only subagents (" + subagentTool + ") for searching, reading and summarizing files, logs and test output, and reviewing slices of the diff. " +
+			"Use a dedicated implementation subagent (" + subagentTool + ") for code changes: give it the plan, the files, and the tests to write first, and hand test failures and review findings back to an implementation subagent rather than fixing them yourself. " +
+			"You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. " + delegClaims
+	}
+	return ""
+}
+
+func delegGenericArmRound(arm, subagentHint string) string {
+	via := ""
+	if subagentHint != "" {
+		via = " (" + subagentHint + ")"
+	}
+	switch arm {
+	case delegArmScouts:
+		return "Delegation (arm scouts): lightweight read-only subagents" + via + " may check findings for you (one finding each, file:line evidence asked); you decide each verdict and make the fixes."
+	case delegArmManager:
+		return "Delegation (arm manager): hand the findings you judge real to an implementation subagent" + via + " to write the failing test and the fix, read its diff, and record each verdict yourself."
+	}
+	return ""
+}
+
 // delegArmText returns the initial take delegation instructions for arm,
 // adapted to harness while preserving Claude Code's exact text and arm keys
 // (WP-2260).
-func delegArmText(arm, harness string) string {
+func delegArmText(arm, h string) string {
 	d, ok := delegArmDef0(arm)
 	if !ok || arm == delegArmNone {
 		return ""
 	}
-	if harness == "" || harness == "claude" {
+	if h == "" || h == "claude" {
 		return d.Text
 	}
-	switch harness {
+	switch h {
 	case "antigravity":
 		switch arm {
 		case delegArmScouts:
 			return "Delegation (Waypoint's delegation trial, arm scouts): hand the reading to scouts instead of reading everything into your main context: " +
-				"use delegate_task to claudeAgent/claude-sonnet-5-5 explicitly instructing it to run fanout-coordinator (spawning parallel Haiku subagents, overriding the default single-agent child rule) " +
+				"use delegate_task to " + delegAgySonnet + " explicitly instructing it to run fanout-coordinator (spawning parallel Haiku subagents, overriding the default single-agent child rule) " +
 				"for multi-file searching, reading, log/test summarization, claim verification, and diff-slice checks, " +
-				"or use direct delegate_task to claudeAgent/claude-haiku-5-5 for focused read-only checks (or native invoke_subagent for same-provider checks). " +
+				"or use direct delegate_task to " + delegAgyHaiku + " for focused read-only checks (or native invoke_subagent for same-provider checks). " +
 				"Brief each with the paths and the question and ask for file:line evidence; run independent ones in parallel. You design, edit and fix yourself. " + delegClaims
 		case delegArmManager:
 			return "Delegation (Waypoint's delegation trial, arm manager): work as the manager. " +
-				"Delegate searching, reading, log/test summarization, claim verification, and diff-slice checks via delegate_task to claudeAgent/claude-sonnet-5-5 explicitly instructing it to run fanout-coordinator (spawning parallel Haiku subagents, overriding the default single-agent child rule), " +
-				"or direct delegate_task to claudeAgent/claude-haiku-5-5 (or native invoke_subagent for same-provider checks). " +
-				"Delegate code changes to a claudeAgent/claude-sonnet-5-5 implementer via delegate_task: give it the plan, the files, and the tests to write first, and send test failures and review findings back via a fresh delegate_task (not t3_thread_send) rather than fixing them yourself. " +
+				"Delegate searching, reading, log/test summarization, claim verification, and diff-slice checks via delegate_task to " + delegAgySonnet + " explicitly instructing it to run fanout-coordinator (spawning parallel Haiku subagents, overriding the default single-agent child rule), " +
+				"or direct delegate_task to " + delegAgyHaiku + " (or native invoke_subagent for same-provider checks). " +
+				"Delegate code changes to a " + delegAgySonnet + " implementer via delegate_task: give it the plan, the files, and the tests to write first, and send test failures and review findings back via a fresh delegate_task (not t3_thread_send) rather than fixing them yourself. " +
 				"You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. " + delegClaims
 		}
 	case "codex":
-		switch arm {
-		case delegArmScouts:
-			return "Delegation (Waypoint's delegation trial, arm scouts): hand the reading to lightweight read-only subagents (via spawn_agent): " +
-				"finding where things are, reading files, logs and run output and summarizing them, running tests and reporting what failed, and a first review of slices of your diff. " +
-				"Brief each with the paths and the question and ask for file:line evidence; run independent ones in parallel. You design, edit and fix yourself. " + delegClaims
-		case delegArmManager:
-			return "Delegation (Waypoint's delegation trial, arm manager): work as the manager. Use lightweight read-only subagents (via spawn_agent) for searching, reading and summarizing files, logs and test output, and reviewing slices of the diff. " +
-				"Use a dedicated implementation subagent (via spawn_agent) for code changes: give it the plan, the files, and the tests to write first, and hand test failures and review findings back to an implementation subagent rather than fixing them yourself. " +
-				"You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. " + delegClaims
+		if s := delegGenericArmText(arm, "via spawn_agent"); s != "" {
+			return s
 		}
 	default:
-		switch arm {
-		case delegArmScouts:
-			return "Delegation (Waypoint's delegation trial, arm scouts): hand the reading to lightweight read-only subagents (using your harness's subagent tool): " +
-				"finding where things are, reading files, logs and run output and summarizing them, running tests and reporting what failed, and a first review of slices of your diff. " +
-				"Brief each with the paths and the question and ask for file:line evidence; run independent ones in parallel. You design, edit and fix yourself. " + delegClaims
-		case delegArmManager:
-			return "Delegation (Waypoint's delegation trial, arm manager): work as the manager. Use lightweight read-only subagents (using your harness's subagent tool) for searching, reading and summarizing files, logs and test output, and reviewing slices of the diff. " +
-				"Use a dedicated implementation subagent for code changes: give it the plan, the files, and the tests to write first, and hand test failures and review findings back to an implementation subagent rather than fixing them yourself. " +
-				"You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. " + delegClaims
+		if s := delegGenericArmText(arm, "using your harness's subagent tool"); s != "" {
+			return s
 		}
 	}
 	return d.Text
@@ -179,35 +200,29 @@ func delegArmText(arm, harness string) string {
 
 // delegArmRound returns the review-round delegation line for arm, adapted to
 // harness while preserving Claude Code's exact text (WP-2260).
-func delegArmRound(arm, harness string) string {
+func delegArmRound(arm, h string) string {
 	d, ok := delegArmDef0(arm)
 	if !ok || arm == delegArmNone {
 		return ""
 	}
-	if harness == "" || harness == "claude" {
+	if h == "" || h == "claude" {
 		return d.Round
 	}
-	switch harness {
+	switch h {
 	case "antigravity":
 		switch arm {
 		case delegArmScouts:
-			return "Delegation (arm scouts): delegate finding checks to scouts — use delegate_task to claudeAgent/claude-sonnet-5-5 running fanout-coordinator (spawning parallel Haiku subagents), direct delegate_task to claudeAgent/claude-haiku-5-5, or native invoke_subagent (one finding each, file:line evidence asked); you decide each verdict and make the fixes."
+			return "Delegation (arm scouts): delegate finding checks to scouts — use delegate_task to " + delegAgySonnet + " running fanout-coordinator (spawning parallel Haiku subagents), direct delegate_task to " + delegAgyHaiku + ", or native invoke_subagent (one finding each, file:line evidence asked); you decide each verdict and make the fixes."
 		case delegArmManager:
-			return "Delegation (arm manager): hand the findings you judge real to a fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send) to write the failing test and the fix, read its diff, and record each verdict yourself."
+			return "Delegation (arm manager): hand the findings you judge real to a fresh delegate_task on " + delegAgySonnet + " (not t3_thread_send) to write the failing test and the fix, read its diff, and record each verdict yourself."
 		}
 	case "codex":
-		switch arm {
-		case delegArmScouts:
-			return "Delegation (arm scouts): lightweight read-only subagents (via spawn_agent) may check findings for you (one finding each, file:line evidence asked); you decide each verdict and make the fixes."
-		case delegArmManager:
-			return "Delegation (arm manager): hand the findings you judge real to an implementation subagent (via spawn_agent) to write the failing test and the fix, read its diff, and record each verdict yourself."
+		if s := delegGenericArmRound(arm, "via spawn_agent"); s != "" {
+			return s
 		}
 	default:
-		switch arm {
-		case delegArmScouts:
-			return "Delegation (arm scouts): lightweight read-only subagents may check findings for you (one finding each, file:line evidence asked); you decide each verdict and make the fixes."
-		case delegArmManager:
-			return "Delegation (arm manager): hand the findings you judge real to an implementation subagent to write the failing test and the fix, read its diff, and record each verdict yourself."
+		if s := delegGenericArmRound(arm, ""); s != "" {
+			return s
 		}
 	}
 	return d.Round
@@ -240,6 +255,7 @@ type delegRow struct {
 	issue        int64
 	key          string
 	arm, policy  string
+	harness      string
 	risk         string
 	textLen      int
 	assigned     int64
@@ -340,7 +356,7 @@ const delegIn = `(SELECT issue_id FROM delegation_assignments)`
 
 // delegRows reads every task given an arm, and what came of it.
 func (s *Service) delegRows(ctx context.Context, now time.Time) ([]*delegRow, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.issue_id, p.key || '-' || i.number, a.arm, a.policy, a.risk, a.text_len, a.assigned_at,
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.issue_id, p.key || '-' || i.number, a.arm, a.policy, a.harness, a.risk, a.text_len, a.assigned_at,
 			i.project_id, i.type, coalesce(i.resolved_at, 0), coalesce(st.category = 'done', 0)
 		FROM delegation_assignments a JOIN issues i ON i.id = a.issue_id JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
 		ORDER BY a.assigned_at, a.issue_id`)
@@ -353,7 +369,7 @@ func (s *Service) delegRows(ctx context.Context, now time.Time) ([]*delegRow, er
 	oldest := now.UnixMilli()
 	for rows.Next() {
 		r := &delegRow{severity: map[string]int{}, audit: map[string]int{}}
-		if err := rows.Scan(&r.issue, &r.key, &r.arm, &r.policy, &r.risk, &r.textLen, &r.assigned, &r.project, &r.typ, &r.resolved, &r.done); err != nil {
+		if err := rows.Scan(&r.issue, &r.key, &r.arm, &r.policy, &r.harness, &r.risk, &r.textLen, &r.assigned, &r.project, &r.typ, &r.resolved, &r.done); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -544,6 +560,7 @@ func delegObservations(o *prepOutcome, arms []string, rows []*delegRow, now time
 	projects := label(func(r *delegRow) string { return fmt.Sprint(r.project) })
 	types := label(func(r *delegRow) string { return r.typ })
 	risks := label(func(r *delegRow) string { return r.risk })
+	harnesses := label(func(r *delegRow) string { return cmp(r.harness, "claude") })
 	text := num(func(r *delegRow) float64 { return math.Log1p(float64(r.textLen)) })
 	when := num(func(r *delegRow) float64 { return float64(r.assigned) })
 	obs := make([]prepObs, n)
@@ -552,6 +569,7 @@ func delegObservations(o *prepOutcome, arms []string, rows []*delegRow, now time
 		x = append(x, projects[i]...)
 		x = append(x, types[i]...)
 		x = append(x, risks[i]...)
+		x = append(x, harnesses[i]...)
 		x = append(x, text[i], when[i])
 		load := make([]float64, len(arms))
 		if j := slices.Index(arms, r.arm); j >= 0 {
@@ -664,23 +682,34 @@ type DelegationArm struct {
 	Text   string `json:"text,omitempty"`
 }
 
-func delegationArmOut(arm, policy, harness string) *DelegationArm {
-	return &DelegationArm{Arm: arm, Policy: policy, Text: delegArmText(arm, harness)}
+func delegationArmOut(arm, policy, h string) *DelegationArm {
+	return &DelegationArm{Arm: arm, Policy: policy, Text: delegArmText(arm, h)}
+}
+
+// delegHarnessOfSessionRow resolves the harness from an agent_sessions row
+// (cli first, then agent). Both actor and review-round resolvers share this so
+// their session-level precedence always agrees.
+func (s *Service) delegHarnessOfSessionRow(ctx context.Context, q queryer, sessionID int64) string {
+	if sessionID == 0 {
+		return ""
+	}
+	var cli, agent string
+	if err := q.QueryRowContext(ctx, `SELECT coalesce(cli, ''), coalesce(agent, '') FROM agent_sessions WHERE id = ?`, sessionID).Scan(&cli, &agent); err != nil {
+		return ""
+	}
+	if h := classifyDelegCLI(cli); h != "" {
+		return h
+	}
+	return classifyDelegAgent(agent)
 }
 
 // delegHarnessForActor resolves the acting harness from the actor's session
-// row (agent_sessions.cli), AgentEnv, and Agent identity.
+// row (cli, then agent), falling back to AgentEnv and Agent identity.
 func (s *Service) delegHarnessForActor(ctx context.Context, q queryer, a *Actor) string {
-	var sessAgent string
-	if a != nil && a.Session != 0 {
-		var cli string
-		if err := q.QueryRowContext(ctx, `SELECT coalesce(cli, ''), coalesce(agent, '') FROM agent_sessions WHERE id = ?`, a.Session).Scan(&cli, &sessAgent); err == nil {
-			if h := classifyDelegCLI(cli); h != "" {
-				return h
-			}
-		}
-	}
 	if a != nil {
+		if h := s.delegHarnessOfSessionRow(ctx, q, a.Session); h != "" {
+			return h
+		}
 		if h := classifyDelegAgent(a.AgentEnv); h != "" {
 			return h
 		}
@@ -688,25 +717,14 @@ func (s *Service) delegHarnessForActor(ctx context.Context, q queryer, a *Actor)
 			return h
 		}
 	}
-	if h := classifyDelegAgent(sessAgent); h != "" {
-		return h
-	}
 	return "claude"
 }
 
 // delegHarnessForSession resolves the harness for a review round from its
 // session row, falling back to the issue's claimed_by identity.
 func (s *Service) delegHarnessForSession(ctx context.Context, q queryer, sessionID, issueID int64) string {
-	if sessionID != 0 {
-		var cli, agent string
-		if err := q.QueryRowContext(ctx, `SELECT coalesce(cli, ''), coalesce(agent, '') FROM agent_sessions WHERE id = ?`, sessionID).Scan(&cli, &agent); err == nil {
-			if h := classifyDelegCLI(cli); h != "" {
-				return h
-			}
-			if h := classifyDelegAgent(agent); h != "" {
-				return h
-			}
-		}
+	if h := s.delegHarnessOfSessionRow(ctx, q, sessionID); h != "" {
+		return h
 	}
 	if issueID != 0 {
 		var claimedBy string
@@ -720,7 +738,7 @@ func (s *Service) delegHarnessForSession(ctx context.Context, q queryer, session
 }
 
 // delegAssignmentOf is the task's arm, nil when it has none.
-func (s *Service) delegAssignmentOf(ctx context.Context, q queryer, issueID int64, harness string) (*DelegationArm, error) {
+func (s *Service) delegAssignmentOf(ctx context.Context, q queryer, issueID int64, h string) (*DelegationArm, error) {
 	var arm, policy string
 	err := q.QueryRowContext(ctx, `SELECT arm, policy FROM delegation_assignments WHERE issue_id = ?`, issueID).Scan(&arm, &policy)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -729,7 +747,7 @@ func (s *Service) delegAssignmentOf(ctx context.Context, q queryer, issueID int6
 	if err != nil {
 		return nil, err
 	}
-	return delegationArmOut(arm, policy, harness), nil
+	return delegationArmOut(arm, policy, h), nil
 }
 
 // delegUsageSeen says whether Waypoint sees the agent's usage: its
@@ -750,8 +768,8 @@ func (s *Service) delegUsageSeen(ctx context.Context, a *Actor) bool {
 // drawn the first time and kept. A task whose risk is high is given
 // nothing said; an agent whose usage isn't seen, the best arm.
 func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via string) (*DelegationArm, error) {
-	harness := s.delegHarnessForActor(ctx, s.db.R, a)
-	if got, err := s.delegAssignmentOf(ctx, s.db.R, i.ID, harness); err != nil || got != nil {
+	h := s.delegHarnessForActor(ctx, s.db.R, a)
+	if got, err := s.delegAssignmentOf(ctx, s.db.R, i.ID, h); err != nil || got != nil {
 		return got, err
 	}
 	if i.ClaimedAt == nil || s.now().Sub(*i.ClaimedAt) > delegClaimFresh {
@@ -786,23 +804,23 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 		}
 	}
 	raw, _ := json.Marshal(shares)
-	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO delegation_assignments(issue_id, arm, policy, propensity, shares, risk, text_len, via, assigned_at)
-		VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_id) DO NOTHING`,
-		i.ID, arm, policy, propensity, string(raw), risk, prepTextLen(i), via, s.nowMS()); err != nil {
+	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO delegation_assignments(issue_id, arm, policy, propensity, shares, risk, text_len, via, assigned_at, harness)
+		VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_id) DO NOTHING`,
+		i.ID, arm, policy, propensity, string(raw), risk, prepTextLen(i), via, s.nowMS(), h); err != nil {
 		return nil, err
 	}
-	return s.delegAssignmentOf(ctx, s.db.W, i.ID, harness)
+	return s.delegAssignmentOf(ctx, s.db.W, i.ID, h)
 }
 
 // delegationRoundLine is what a review round's prompt adds for the task's
 // arm ("" for none, or no arm), adapted to the round's session harness.
 func (s *Service) delegationRoundLine(ctx context.Context, issueID, sessionID int64) string {
-	harness := s.delegHarnessForSession(ctx, s.db.R, sessionID, issueID)
-	got, err := s.delegAssignmentOf(ctx, s.db.R, issueID, harness)
+	h := s.delegHarnessForSession(ctx, s.db.R, sessionID, issueID)
+	got, err := s.delegAssignmentOf(ctx, s.db.R, issueID, h)
 	if err != nil || got == nil {
 		return ""
 	}
-	return delegArmRound(got.Arm, harness)
+	return delegArmRound(got.Arm, h)
 }
 
 // DelegationArmReport is one arm's figures.

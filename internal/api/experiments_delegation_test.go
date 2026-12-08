@@ -93,4 +93,27 @@ func TestIssueArmsDelegationByHarnessHTTP(t *testing.T) {
 	if clGot.Delegation == nil || clGot.Delegation.Arm != "scouts" || !strings.Contains(clGot.Delegation.Text, "haiku-worker") {
 		t.Fatalf("claude delegation = %+v, want scouts with haiku-worker", clGot.Delegation)
 	}
+
+	// Isolated session-CLI path (3540.8): X-Waypoint-Session-CLI=antigravity
+	// wins even when X-Waypoint-Agent is anthropic/claude-code and no
+	// X-Waypoint-Agent-Env is sent.
+	isoIssue := makeIssue("CLI wins", "anthropic/claude-code", "scouts")
+	isoClient := &reqClient{
+		t:     t,
+		base:  ts.URL,
+		token: tok,
+		headers: map[string]string{
+			"X-Waypoint-Agent":       "anthropic/claude-code",
+			"X-Waypoint-Session":     "ag-cli-only-1",
+			"X-Waypoint-Session-CLI": "antigravity",
+			"X-Waypoint-Machine":     "box",
+		},
+	}
+	var isoGot core.IssueArms
+	if code := isoClient.json(http.MethodPost, "/api/v1/issues/"+isoIssue.Key+"/arms", core.IssueArmsInput{Via: "next", Delegation: true}, &isoGot); code != http.StatusOK {
+		t.Fatalf("isolated session-cli POST /arms = %d", code)
+	}
+	if isoGot.Delegation == nil || !strings.Contains(isoGot.Delegation.Text, "delegate_task") || strings.Contains(isoGot.Delegation.Text, "haiku-worker") {
+		t.Fatalf("isolated session-cli delegation = %+v, want Antigravity text", isoGot.Delegation)
+	}
 }

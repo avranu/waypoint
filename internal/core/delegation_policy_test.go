@@ -150,14 +150,24 @@ func TestDelegationRoundLine(t *testing.T) {
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); got != "" {
 		t.Errorf("no arm: %q", got)
 	}
-	e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (?, 'manager', 'thompson', 1)`, i.ID)
+	e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (?, 'scouts', 'thompson', 1)`, i.ID)
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "Haiku workers may check findings for you") {
+		t.Errorf("claude scouts: %q", got)
+	}
+	e.exec(`UPDATE delegation_assignments SET arm = 'manager' WHERE issue_id = ?`, i.ID)
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "Sonnet worker") {
 		t.Errorf("claude manager: %q", got)
 	}
+	// When sessionID is 0, delegHarnessForSession falls back to issues.claimed_by (3540.12).
+	e.exec(`UPDATE issues SET claimed_by = 'google/antigravity' WHERE id = ?`, i.ID)
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send)") {
+		t.Errorf("claimed_by fallback antigravity manager: %q", got)
+	}
+	e.exec(`UPDATE issues SET claimed_by = '' WHERE id = ?`, i.ID)
 	for _, tc := range []struct {
 		cli, agent, want string
 	}{
-		{"antigravity", "google/antigravity", "delegate_task"},
+		{"antigravity", "google/antigravity", "fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send)"},
 		{"codex", "openai/codex", "spawn_agent"},
 		{"gemini-cli", "google/gemini-cli", "implementation subagent"},
 		{"opencode", "opencode", "implementation subagent"},
@@ -322,18 +332,25 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		return i
 	}
 
-	// Claude Code keeps exact existing text and arm keys.
+	// Claude Code keeps exact existing text and arm keys (literal phrase guards
+	// in addition to table equality, 3540.11).
 	for _, tc := range []struct {
-		arm  string
-		want string
+		arm      string
+		want     string
+		literals []string
 	}{
-		{delegArmScouts, claudeScouts.Text},
-		{delegArmManager, claudeManager.Text},
+		{delegArmScouts, claudeScouts.Text, []string{"haiku-worker", "Agent tool with model haiku"}},
+		{delegArmManager, claudeManager.Text, []string{"haiku-worker", "sonnet-worker", "Agent tool with model sonnet", "SendMessage"}},
 	} {
 		i := issueWithArm(tc.arm)
 		d := e.delegation(agClaude, i, true)
 		if d == nil || d.Arm != tc.arm || d.Text != tc.want {
 			t.Errorf("claude %s: got %+v, want exact Claude text", tc.arm, d)
+		}
+		for _, lit := range tc.literals {
+			if !strings.Contains(d.Text, lit) {
+				t.Errorf("claude %s missing literal %q:\n%s", tc.arm, lit, d.Text)
+			}
 		}
 	}
 
@@ -360,7 +377,7 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		if dm == nil || dm.Arm != delegArmManager {
 			t.Fatalf("%s manager: got %+v", actor.Agent, dm)
 		}
-		for _, want := range []string{"arm manager", "delegate_task", "claudeAgent/claude-sonnet-5-5", "fanout-coordinator", "t3_thread_send"} {
+		for _, want := range []string{"arm manager", "delegate_task", "claudeAgent/claude-sonnet-5-5", "fanout-coordinator", "fresh delegate_task (not t3_thread_send)"} {
 			if !strings.Contains(dm.Text, want) {
 				t.Errorf("%s manager text missing %q:\n%s", actor.Agent, want, dm.Text)
 			}
@@ -388,6 +405,103 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 			}
 		}
 	}
+
+	// Alias and session-less AgentEnv/Agent classification paths (3540.3, 3540.10).
+	for _, tc := range []struct {
+		name      string
+		actor     *Actor
+		wantSub   string
+		forbidSub string
+	}{
+		{"gemini-cli agent-only no session", &Actor{User: e.me.User, Agent: "google/gemini-cli"}, "subagent tool", "delegate_task"},
+		{"gemini-cli AgentEnv beats model Agent", &Actor{User: e.me.User, Agent: "google/gemini-2.5-pro", AgentEnv: "google/gemini-cli"}, "subagent tool", "delegate_task"},
+		{"agy agent alias", &Actor{User: e.me.User, Agent: "agy"}, "delegate_task", "haiku-worker"},
+		{"t3-code agent alias", &Actor{User: e.me.User, Agent: "t3-code/gemini"}, "delegate_task", "haiku-worker"},
+		{"t3code agent alias", &Actor{User: e.me.User, Agent: "t3code"}, "delegate_task", "haiku-worker"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i := issueWithArm(delegArmScouts)
+			d := e.delegation(tc.actor, i, true)
+			if d == nil || !strings.Contains(d.Text, tc.wantSub) || strings.Contains(d.Text, tc.forbidSub) {
+				t.Errorf("%s: got %+v, want %q and not %q", tc.name, d, tc.wantSub, tc.forbidSub)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		cli, want string
+	}{
+		{"agy", "antigravity"},
+		{"t3", "antigravity"},
+		{"t3code", "antigravity"},
+		{"gemini", "gemini-cli"},
+		{"openai-codex", "codex"},
+	} {
+		if got := classifyDelegCLI(tc.cli); got != tc.want {
+			t.Errorf("classifyDelegCLI(%q) = %q, want %q", tc.cli, got, tc.want)
+		}
+	}
+
+	// First-draw path for a non-Claude actor (no pre-inserted row): must return
+	// adapted text on first draw AND persist harness on delegation_assignments (3540.1, 3540.9).
+	e.usageSeen()
+	var sawScouts, sawManager bool
+	for k := range 45 {
+		i := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: fmt.Sprintf("AG Draw %d", k)})
+		d := e.delegation(agAntigravity, i, true)
+		if d == nil || d.Policy != "thompson" {
+			t.Fatalf("first draw %d: %+v", k, d)
+		}
+		var storedHarness string
+		if err := e.s.db.R.QueryRow(`SELECT harness FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&storedHarness); err != nil {
+			t.Fatal(err)
+		}
+		if storedHarness != "antigravity" {
+			t.Fatalf("stored harness = %q, want antigravity", storedHarness)
+		}
+		if d.Arm == delegArmScouts {
+			sawScouts = true
+			if !strings.Contains(d.Text, "delegate_task") || strings.Contains(d.Text, "haiku-worker") {
+				t.Errorf("first-draw scouts text wrong:\n%s", d.Text)
+			}
+		}
+		if d.Arm == delegArmManager {
+			sawManager = true
+			if !strings.Contains(d.Text, "fresh delegate_task (not t3_thread_send)") || strings.Contains(d.Text, "SendMessage") {
+				t.Errorf("first-draw manager text wrong:\n%s", d.Text)
+			}
+		}
+		if sawScouts && sawManager {
+			break
+		}
+	}
+	if !sawScouts || !sawManager {
+		t.Fatalf("first-draw antigravity did not draw both arms: scouts=%v manager=%v", sawScouts, sawManager)
+	}
+
+	// Invariant: every non-none arm in delegArmDefs must render without Claude-only
+	// primitives on every non-Claude harness (3540.17).
+	for _, def := range delegArmDefs {
+		if def.Key == delegArmNone {
+			continue
+		}
+		for _, h := range []string{"antigravity", "codex", "gemini-cli", "opencode", "other-cli"} {
+			for _, pair := range []struct {
+				kind, text string
+			}{
+				{"Text", delegArmText(def.Key, h)},
+				{"Round", delegArmRound(def.Key, h)},
+			} {
+				if pair.text == "" {
+					t.Errorf("%s %s %s is empty", h, def.Key, pair.kind)
+				}
+				for _, bad := range []string{"haiku-worker", "sonnet-worker", "Sonnet worker", "Agent tool", "SendMessage"} {
+					if strings.Contains(pair.text, bad) {
+						t.Errorf("%s %s %s leaked Claude primitive %q:\n%s", h, def.Key, pair.kind, bad, pair.text)
+					}
+				}
+			}
+		}
+	}
 }
 
 // WP-2260: review rounds for an Antigravity session render Antigravity-adapted
@@ -398,7 +512,7 @@ func TestCLIPolledSessionReviewRoundUsesHarnessDelegationText(t *testing.T) {
 		wantParts []string
 	}{
 		{delegArmScouts, []string{"arm scouts", "delegate_task", "fanout-coordinator", "claudeAgent/claude-haiku-5-5"}},
-		{delegArmManager, []string{"arm manager", "delegate_task", "claudeAgent/claude-sonnet-5-5", "t3_thread_send"}},
+		{delegArmManager, []string{"arm manager", "fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send)"}},
 	} {
 		t.Run(tc.arm, func(t *testing.T) {
 			a, _, _ := firstEnv(t)

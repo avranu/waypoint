@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 // waitEnv is an agent's session whose ship was held, and a server answering
@@ -673,11 +675,12 @@ func TestHeldShipTasklessSendsBranch(t *testing.T) {
 	}
 }
 
-// WP-2260: wp ship --no-wait on a non-Claude harness (cliPolledSession) warns
-// when Waypoint hooks are not installed/enabled, because review findings will
-// not auto-deliver to an idle session.
+// WP-2260: wp ship --no-wait on a non-Claude harness detected from the shell
+// environment warns when Waypoint hooks are missing, disabled, or require
+// unverified approval, because review findings will not auto-deliver to an
+// idle session.
 func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
-	runHeldShip := func(t *testing.T, args ...string) string {
+	runHeldShipWith := func(t *testing.T, opened *openedPR, asJSON bool, args ...string) string {
 		t.Helper()
 		dir := t.TempDir()
 		for _, a := range [][]string{{"init", "-q"}, {"config", "user.email", "t@t"}, {"config", "user.name", "t"}} {
@@ -689,16 +692,13 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 		}
 		t.Chdir(dir)
 		c, out, _ := waitEnv(t, say(map[string]any{"outcome": "findings", "text": "1 finding"}))
+		c.asJSON = asJSON
 		// Let harness detection determine the agent header instead of WAYPOINT_AGENT=claude.
 		t.Setenv("WAYPOINT_AGENT", "")
 		t.Setenv("WAYPOINT_SESSION", "")
 		old := reopenPR
 		reopenPR = func(*cli, prOpenFlags) (*openedPR, []byte, error) {
-			return &openedPR{
-				key:            "WP-9",
-				Held:           "Pushed. Nothing more to run: end your turn.",
-				HeldNeedsAgent: new(bool),
-			}, []byte(`{"held":"Pushed."}`), nil
+			return opened, []byte(`{"held":"Pushed."}`), nil
 		}
 		t.Cleanup(func() { reopenPR = old })
 		fs := flag.NewFlagSet("ship", flag.ContinueOnError)
@@ -711,6 +711,14 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 			t.Fatal(err)
 		}
 		return out.String()
+	}
+	runHeldShip := func(t *testing.T, args ...string) string {
+		t.Helper()
+		return runHeldShipWith(t, &openedPR{
+			key:            "WP-9",
+			Held:           "Pushed. Nothing more to run: end your turn.",
+			HeldNeedsAgent: new(bool),
+		}, false, args...)
 	}
 
 	t.Run("antigravity without hooks warns on held ship --no-wait", func(t *testing.T) {
@@ -725,7 +733,14 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 	t.Run("antigravity with disabled hooks warns on held ship --no-wait", func(t *testing.T) {
 		t.Setenv("ANTIGRAVITY_AGENT", "1")
 		p := filepath.Join(t.TempDir(), "hooks.json")
-		if err := os.WriteFile(p, []byte(`{"waypoint":{"enabled":false}}`), 0o600); err != nil {
+		if _, err := harness.ByName("antigravity").Install(p, harness.InstallOpts{Exe: "/usr/local/bin/wp"}); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, bytes.Replace(raw, []byte(`"enabled": true`), []byte(`"enabled": false`), 1), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("WP_ANTIGRAVITY_HOOKS", p)
@@ -735,10 +750,10 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 		}
 	})
 
-	t.Run("antigravity with enabled hooks does not warn", func(t *testing.T) {
+	t.Run("antigravity with real installed hooks does not warn", func(t *testing.T) {
 		t.Setenv("ANTIGRAVITY_AGENT", "1")
 		p := filepath.Join(t.TempDir(), "hooks.json")
-		if err := os.WriteFile(p, []byte(`{"waypoint":{"enabled":true}}`), 0o600); err != nil {
+		if _, err := harness.ByName("antigravity").Install(p, harness.InstallOpts{Exe: "/usr/local/bin/wp"}); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("WP_ANTIGRAVITY_HOOKS", p)
@@ -757,6 +772,26 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 		}
 	})
 
+	t.Run("held ship needing agent or --json suppresses --no-wait notice", func(t *testing.T) {
+		t.Setenv("ANTIGRAVITY_AGENT", "1")
+		t.Setenv("WP_ANTIGRAVITY_HOOKS", filepath.Join(t.TempDir(), "missing-hooks.json"))
+		yes, no := true, false
+		for _, tc := range []struct {
+			name   string
+			opened *openedPR
+			asJSON bool
+		}{
+			{"HeldNeedsAgent true", &openedPR{key: "WP-9", Held: "Mark findings.", HeldNeedsAgent: &yes}, false},
+			{"NoticeNeedsAgent true", &openedPR{key: "WP-9", Held: "Held.", HeldNeedsAgent: &no, Notice: "Act now.", NoticeNeedsAgent: &yes}, false},
+			{"json output", &openedPR{key: "WP-9", Held: "Pushed.", HeldNeedsAgent: &no}, true},
+		} {
+			out := runHeldShipWith(t, tc.opened, tc.asJSON, "--no-wait")
+			if strings.Contains(out, "wp hook antigravity") || strings.Contains(out, "idle session") {
+				t.Errorf("%s: unexpected notice:\n%s", tc.name, out)
+			}
+		}
+	})
+
 	t.Run("antigravity without hooks warns on babysat PR --no-wait", func(t *testing.T) {
 		e := newChecksEnv(t, checksAnswer("waiting", "running"))
 		t.Setenv("WAYPOINT_AGENT", "")
@@ -767,12 +802,54 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 			t.Fatal(err)
 		}
 		out := e.out.String()
-		if !strings.Contains(out, "Notice:") || !strings.Contains(out, "wp hook antigravity") || !strings.Contains(out, "idle session") {
+		if !strings.Contains(out, "Notice:") || !strings.Contains(out, "Omit --no-wait") || !strings.Contains(out, "wp hook antigravity") || !strings.Contains(out, "idle session") {
 			t.Fatalf("expected --no-wait hook warning on babysat PR, got:\n%s", out)
 		}
 	})
 
-	t.Run("gemini-cli without hooks warns and with hooks does not", func(t *testing.T) {
+	t.Run("antigravity babysat PR with warning still warns about missing hooks without false wait advice", func(t *testing.T) {
+		e := newChecksEnv(t, checksAnswer("waiting", "running"))
+		t.Setenv("WAYPOINT_AGENT", "")
+		t.Setenv("WAYPOINT_SESSION", "")
+		t.Setenv("ANTIGRAVITY_AGENT", "1")
+		t.Setenv("WP_ANTIGRAVITY_HOOKS", filepath.Join(t.TempDir(), "missing-hooks.json"))
+		dir := t.TempDir()
+		for _, a := range [][]string{{"init", "-q"}, {"config", "user.email", "t@t"}, {"config", "user.name", "t"}} {
+			cmd := exec.Command("git", a...)
+			cmd.Dir = dir
+			if b, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v %s", a, err, b)
+			}
+		}
+		t.Chdir(dir)
+		old := reopenPR
+		reopenPR = func(*cli, prOpenFlags) (*openedPR, []byte, error) {
+			return &openedPR{
+				key:     "WP-9",
+				Warning: "extra note",
+				Pull:    &prDetail{ID: 9, Number: 5, Repo: "a/b", URL: "https://git.example/a/b/pulls/5", State: "open"},
+			}, []byte(`{}`), nil
+		}
+		t.Cleanup(func() { reopenPR = old })
+		fs := flag.NewFlagSet("ship", flag.ContinueOnError)
+		f := addPROpenFlags(fs)
+		so := addShipFlags(fs)
+		if err := fs.Parse([]string{"--no-arm", "--no-move", "--no-wait"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.c.shipWork(f, so, "", false, []string{"WP-9"}, true); err != nil {
+			t.Fatal(err)
+		}
+		out := e.out.String()
+		if !strings.Contains(out, "Notice:") || !strings.Contains(out, "wp hook antigravity") || !strings.Contains(out, "idle session") {
+			t.Fatalf("expected missing-hook notice even when why != '', got:\n%s", out)
+		}
+		if strings.Contains(out, "Omit --no-wait") {
+			t.Fatalf("must not give false 'Omit --no-wait' wait advice when why != '':\n%s", out)
+		}
+	})
+
+	t.Run("gemini-cli without hooks warns and with real installed hooks does not", func(t *testing.T) {
 		t.Setenv("GEMINI_CLI", "1")
 		p := filepath.Join(t.TempDir(), "settings.json")
 		t.Setenv("WP_GEMINI_SETTINGS", p)
@@ -780,7 +857,7 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 		if !strings.Contains(out, "Notice:") || !strings.Contains(out, "wp hook gemini") {
 			t.Fatalf("expected gemini warning, got:\n%s", out)
 		}
-		if err := os.WriteFile(p, []byte(`{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"wp hook run --harness gemini-cli --kind event"}]}]}}`), 0o600); err != nil {
+		if _, err := harness.ByName("gemini-cli").Install(p, harness.InstallOpts{Exe: "/usr/local/bin/wp"}); err != nil {
 			t.Fatal(err)
 		}
 		out2 := runHeldShip(t, "--no-wait")
@@ -789,20 +866,23 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 		}
 	})
 
-	t.Run("codex without hooks warns and with hooks does not", func(t *testing.T) {
+	t.Run("codex without hooks warns and with hooks reminds about /hooks approval", func(t *testing.T) {
 		t.Setenv("CODEX_SANDBOX", "1")
 		p := filepath.Join(t.TempDir(), "hooks.json")
 		t.Setenv("WP_CODEX_HOOKS", p)
 		out := runHeldShip(t, "--no-wait")
-		if !strings.Contains(out, "Notice:") || !strings.Contains(out, "wp hook codex") {
-			t.Fatalf("expected codex warning, got:\n%s", out)
+		if !strings.Contains(out, "Notice:") || !strings.Contains(out, "wp hook codex") || !strings.Contains(out, "/hooks") {
+			t.Fatalf("expected codex install + /hooks warning, got:\n%s", out)
 		}
-		if err := os.WriteFile(p, []byte(`{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"wp hook run --harness codex --kind event"}]}]}}`), 0o600); err != nil {
+		if _, err := harness.ByName("codex").Install(p, harness.InstallOpts{Exe: "/usr/local/bin/wp"}); err != nil {
 			t.Fatal(err)
 		}
 		out2 := runHeldShip(t, "--no-wait")
-		if strings.Contains(out2, "wp hook codex") || strings.Contains(out2, "idle session") {
-			t.Fatalf("unexpected codex warning with hooks installed:\n%s", out2)
+		if !strings.Contains(out2, "Notice:") || !strings.Contains(out2, "/hooks") || !strings.Contains(out2, "idle session") {
+			t.Fatalf("expected codex /hooks trust notice even when hooks.json is written, got:\n%s", out2)
+		}
+		if strings.Contains(out2, "wp hook codex") {
+			t.Fatalf("installed codex hooks should not tell user to run wp hook codex:\n%s", out2)
 		}
 	})
 

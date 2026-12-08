@@ -66,11 +66,12 @@ func (c *cli) canWaitShip(so shipOpts, o *openedPR) bool {
 	return !*so.noWait && !factAsks(o.HeldNeedsAgent) && (o.Notice == "" || !factAsks(o.NoticeNeedsAgent)) && !c.asJSON && c.agentHeader() != "" && c.thisSession() != "" && c.server() != "" && c.token() != ""
 }
 
-// noWaitHookNotice warns a non-Claude harness session (cliPolledSession) when
-// --no-wait is passed without that harness's Waypoint hooks installed/enabled:
-// without hooks, review findings and CI failures will not auto-deliver to an
-// idle session (WP-2260).
-func (c *cli) noWaitHookNotice(so shipOpts) string {
+// noWaitHookNotice warns a non-Claude harness detected from the shell
+// environment (which the server tracks as a CLI-polled session) when --no-wait
+// is passed without verified Waypoint hooks: without active hooks, review
+// findings and CI failures will not auto-deliver to an idle session (WP-2260).
+// canWait says whether omitting --no-wait on this ship would have waited.
+func (c *cli) noWaitHookNotice(so shipOpts, canWait bool) string {
 	if !*so.noWait || c.asJSON || c.agentHeader() == "" {
 		return ""
 	}
@@ -80,18 +81,34 @@ func (c *cli) noWaitHookNotice(so shipOpts) string {
 	}
 	a := harness.ByName(spec.Name)
 	if a == nil || !a.Caps().Hooks {
-		return fmt.Sprintf("Notice: --no-wait skips waiting, and %s has no Waypoint hooks to deliver review findings to an idle session; omit --no-wait so wp ship waits and prints findings here.", spec.Label)
+		if canWait {
+			return fmt.Sprintf("Notice: --no-wait skips waiting, and %s has no Waypoint hooks to deliver review findings to an idle session; omit --no-wait so wp ship waits and prints findings here.", spec.Label)
+		}
+		return fmt.Sprintf("Notice: %s has no Waypoint hooks to deliver review findings or CI failures to an idle session.", spec.Label)
 	}
 	home, _ := os.UserHomeDir()
 	path := a.ConfigPath(home, os.Getenv)
 	if harnessHooksEnabled(a, path) {
+		if a.Caps().RequiresHookTrust {
+			if canWait {
+				return fmt.Sprintf("Notice: --no-wait skips waiting; %s hooks are written in %s, so review findings will only auto-deliver to an idle session if you have approved them with /hooks in %s (otherwise omit --no-wait so wp ship waits and prints findings here).", a.Label(), path, a.Label())
+			}
+			return fmt.Sprintf("Notice: %s hooks are written in %s, so review findings or CI failures will only auto-deliver to an idle session if you have approved them with /hooks in %s.", a.Label(), path, a.Label())
+		}
 		return ""
 	}
 	hookArg := a.Name()
 	if hookArg == "gemini-cli" {
 		hookArg = "gemini"
 	}
-	return fmt.Sprintf("Notice: --no-wait skips waiting, and %s hooks aren't installed/enabled, so review findings will not auto-deliver to an idle session. Omit --no-wait so wp ship waits and prints findings here, or install hooks with `wp hook %s`.", a.Label(), hookArg)
+	trustNote := ""
+	if a.Caps().RequiresHookTrust {
+		trustNote = " and approve them with /hooks"
+	}
+	if canWait {
+		return fmt.Sprintf("Notice: --no-wait skips waiting, and %s hooks aren't installed/enabled, so review findings will not auto-deliver to an idle session. Omit --no-wait so wp ship waits and prints findings here, or install hooks with `wp hook %s`%s.", a.Label(), hookArg, trustNote)
+	}
+	return fmt.Sprintf("Notice: %s hooks aren't installed/enabled, so review findings or CI failures will not auto-deliver to an idle session. Install hooks with `wp hook %s`%s.", a.Label(), hookArg, trustNote)
 }
 
 func harnessHooksEnabled(a harness.Adapter, path string) bool {

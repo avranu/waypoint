@@ -345,7 +345,7 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 			return false, err
 		}
 		if !factAsks(o.HeldNeedsAgent) && (o.Notice == "" || !factAsks(o.NoticeNeedsAgent)) {
-			if n := c.noWaitHookNotice(so); n != "" {
+			if n := c.noWaitHookNotice(so, true); n != "" {
 				c.println(n)
 			}
 		}
@@ -481,8 +481,8 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 			if done, err := c.waitShipChecks(task, branch, d.ID, d.Number, strings.TrimSpace(head), so.waitLeft()); err != nil || done {
 				return false, err
 			}
-		} else if why == "" {
-			if n := c.noWaitHookNotice(so); n != "" {
+		} else {
+			if n := c.noWaitHookNotice(so, why == ""); n != "" {
 				c.println(n)
 			}
 		}
