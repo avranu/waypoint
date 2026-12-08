@@ -45,6 +45,10 @@ type messageJob struct {
 	// in one; the inbox otherwise (WP-534). Claude Code adds a long note
 	// about peers to what comes through the inbox.
 	Type bool `json:"type"`
+	// FromPerson: Body carries only a person's own words (request decisions,
+	// or a message no automation sent), not automated news or a follow-up's
+	// message (WP-1359, c8275).
+	FromPerson bool `json:"from_person,omitempty"`
 }
 
 // bgIDRE finds the id `claude --bg` prints: "backgrounded · b50893f0".
@@ -85,6 +89,9 @@ func (p *runnerProc) execSession(ctx context.Context, run *jobRun, in sessionJob
 	cmd := procCommand(ctx, cliBinaries["claude"], args...)
 	cmd.Dir = dir
 	cmd.Env = append(env, "WAYPOINT_FOLLOWUP="+strconv.FormatInt(run.id, 10))
+	if strings.TrimSpace(l.prompt) != "" {
+		cmd.Env = append(cmd.Env, startPromptSumEnv+"="+promptSum(l.prompt))
+	}
 	tail := &tailBuffer{}
 	w := &teeWriter{a: run.out, b: tail}
 	cmd.Stdout, cmd.Stderr, cmd.Stdin = w, w, nil
@@ -237,6 +244,15 @@ func (p *runnerProc) execMessage(ctx context.Context, run *jobRun, in messageJob
 	if strings.TrimSpace(in.Body) == "" {
 		return failed("no text")
 	}
+	// Do not deliver automated news to a session stopped by the quota guard:
+	// UserPromptSubmit would refuse it after the runner already reported
+	// delivered:true, losing the message (2902.2 / 2903.1). Failing the job
+	// puts the batch back in the queue until a person resumes the session.
+	if !in.FromPerson && !core.IsKeepWarmPing(in.Body) {
+		if rule := p.c.guardStopped(in.CLIID); rule != "" {
+			return failed("quota guard stopped this session (%s); holding automated message until a person resumes it", rule)
+		}
+	}
 	dir := claudeConfigDir()
 	s, err := findCCSession(dir, in.CLIID)
 	if err != nil {
@@ -255,8 +271,18 @@ func (p *runnerProc) execMessage(ctx context.Context, run *jobRun, in messageJob
 	if token == "" && inboxNeedsAuth {
 		return failed("the session published no peer key (%s), which its inbox needs here", filepath.Join(dir, "sessions", strconv.Itoa(s.PID)+".*.key"))
 	}
+	if !in.FromPerson {
+		// Unrecorded, the session's hook would take it for a person typing
+		// and lift a quota guard stop (3081.1): fail, and the batch is sent again.
+		if err := p.c.noteRunnerMessage(in.CLIID, in.Body); err != nil {
+			return failed("couldn't note the message as Waypoint's before sending it: %v", err)
+		}
+	}
 	reply, err := postInbox(ctx, s.Socket, inboxLines(token, in.Body))
 	if err != nil {
+		if !in.FromPerson {
+			p.c.unnoteRunnerMessage(in.CLIID, in.Body)
+		}
 		return failed("%v", err)
 	}
 	auth := ""
@@ -306,15 +332,29 @@ func (p *runnerProc) execTypeBody(ctx context.Context, run *jobRun, in messageJo
 	if held != nil {
 		return *held
 	}
+	if !in.FromPerson {
+		if err := p.c.noteRunnerMessage(in.CLIID, in.Body); err != nil {
+			return failed("couldn't note the message as Waypoint's before typing it: %v", err)
+		}
+	}
+	undo := func() {
+		if !in.FromPerson {
+			p.c.unnoteRunnerMessage(in.CLIID, in.Body)
+		}
+	}
 	buf := fmt.Sprintf("wp-message-%d", run.id)
 	if _, err := runTmux(ctx, socket, []byte(in.Body), "load-buffer", "-b", buf, "-"); err != nil {
+		undo()
 		return failed("the text couldn't be loaded: %v", err)
 	}
 	if _, err := runTmux(ctx, socket, nil, "paste-buffer", "-p", "-d", "-b", buf, "-t", pane); err != nil {
+		undo()
 		return failed("the text couldn't be pasted: %v", err)
 	}
 	sleepCtx(ctx, 400*time.Millisecond)
 	if _, err := runTmux(ctx, socket, nil, "send-keys", "-t", pane, "Enter"); err != nil {
+		// Keep the Posted digest: the text is already pasted into the pane, so if
+		// Enter is pressed later it must still be recognised as automation (2902.6).
 		return failed("the text was pasted and not sent (press Enter there): %v", err)
 	}
 	fmt.Fprintf(run.out, "typed %d bytes into session %s (tmux pane %s)\n", len(in.Body), in.CLIID, pane)

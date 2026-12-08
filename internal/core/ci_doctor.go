@@ -90,7 +90,7 @@ type CIBottleneck struct {
 // CIFinding is something wrong, or worth a look, and what to do about it.
 type CIFinding struct {
 	Level  string `json:"level"` // problem, warn, info
-	Kind   string `json:"kind"`  // line_stalled, front_waiting, round_long, needs_person, gave_up, main_red, main_advisories, unreliable_job, near_limit, queue_long, runners_busy, pool, host_no_progress, pool_no_progress, host_slow, job_time_limit
+	Kind   string `json:"kind"`  // line_stalled, front_waiting, round_long, needs_person, gave_up, armed_no_babysitter, green_unarmed_draft, main_red, main_advisories, unreliable_job, near_limit, queue_long, runners_busy, pool, host_no_progress, pool_no_progress, host_slow, job_time_limit
 	Repo   string `json:"repo,omitempty"`
 	PR     int    `json:"pr,omitempty"`
 	Title  string `json:"title"`
@@ -127,22 +127,23 @@ type CIDoctorPool struct {
 
 // CILine is one merge line: a base of a repo.
 type CILine struct {
-	ForgeID     int64      `json:"forge_id"`
-	Repo        string     `json:"repo"`
-	Base        string     `json:"base"`
-	Project     string     `json:"project,omitempty"`
-	Armed       int        `json:"armed"`
-	Moving      int        `json:"moving"` // with a babysit that moves it on
-	NeedsPerson []CILinePR `json:"needs_person,omitempty"`
-	Resting     int        `json:"resting,omitempty"` // out of the line, nobody asked, tried again by Waypoint (WP-930)
-	GaveUp      []CILinePR `json:"gave_up,omitempty"` // in the last day, still armed
-	Unwatched   int        `json:"unwatched"`         // armed with no babysit
-	Front       *CILinePR  `json:"front,omitempty"`
-	AtFront     int64      `json:"at_front"` // seconds since the front could start (the last merge, or its start)
-	LastMerge   *time.Time `json:"last_merge,omitempty"`
-	Merges6h    int        `json:"merges_6h"`
-	Merges24h   int        `json:"merges_24h"`
-	Merges7d    int        `json:"merges_7d"`
+	ForgeID      int64      `json:"forge_id"`
+	Repo         string     `json:"repo"`
+	Base         string     `json:"base"`
+	Project      string     `json:"project,omitempty"`
+	Armed        int        `json:"armed"`
+	Moving       int        `json:"moving"` // with a babysit that moves it on
+	NeedsPerson  []CILinePR `json:"needs_person,omitempty"`
+	Resting      int        `json:"resting,omitempty"`       // out of the line, nobody asked, tried again by Waypoint (WP-930)
+	GaveUp       []CILinePR `json:"gave_up,omitempty"`       // in the last day, still armed
+	NoBabysitter []CILinePR `json:"no_babysitter,omitempty"` // armed with no eligible babysit member or runner (WP-2220)
+	Unwatched    int        `json:"unwatched"`               // armed with no babysit
+	Front        *CILinePR  `json:"front,omitempty"`
+	AtFront      int64      `json:"at_front"` // seconds since the front could start (the last merge, or its start)
+	LastMerge    *time.Time `json:"last_merge,omitempty"`
+	Merges6h     int        `json:"merges_6h"`
+	Merges24h    int        `json:"merges_24h"`
+	Merges7d     int        `json:"merges_7d"`
 	// A merge's usual cost, seconds: the median of merges in the window.
 	PerMerge6h  int64 `json:"per_merge_6h"`
 	PerMerge24h int64 `json:"per_merge_24h"`
@@ -370,11 +371,11 @@ type CIWorkPR struct {
 // the longest chain (snapshot, pools, layout, lines, jobs, tests) fits in
 // Whole. A variable so the tests can shorten it.
 var ciDoctorBudgets = struct {
-	Whole, Snapshot, Pools, Layout, Lines, Mains, Jobs, Tests, Limits, CIWork, Runners, Timeouts time.Duration
+	Whole, Snapshot, Pools, Layout, Lines, Mains, Jobs, Tests, Limits, CIWork, Runners, Timeouts, Drafts time.Duration
 }{
 	Whole: 50 * time.Second, Snapshot: 20 * time.Second, Pools: 2 * time.Second, Layout: 3 * time.Second, Lines: 10 * time.Second,
 	Mains: 5 * time.Second, Jobs: 5 * time.Second, Tests: 10 * time.Second,
-	Limits: 10 * time.Second, CIWork: 10 * time.Second, Runners: 10 * time.Second, Timeouts: 10 * time.Second,
+	Limits: 10 * time.Second, CIWork: 10 * time.Second, Runners: 10 * time.Second, Timeouts: 10 * time.Second, Drafts: 10 * time.Second,
 }
 
 // doctorSteps times the doctor's steps and keeps what each couldn't read.
@@ -601,6 +602,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 		})
 	})
 	var timeoutFindings []CIFinding
+	var draftFindings []CIFinding
 	shown := func(c context.Context) func(int64, string) bool {
 		visible := visibleIn(c)
 		return func(forgeID int64, repo string) bool {
@@ -622,6 +624,13 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 			return err
 		})
 	})
+	side(func() {
+		t.step(s, ctx, "drafts", "the idle green draft pull requests", bud.Drafts, func(c context.Context) error {
+			var err error
+			draftFindings, err = s.doctorGreenDrafts(c, now, visibleIn(c))
+			return err
+		})
+	})
 	wg.Wait()
 	d.Findings = append(d.Findings, limits.Findings...)
 
@@ -632,6 +641,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 	slices.Sort(t.missing)
 	d.Missing = t.missing
 	extra := append(timeoutFindings, runnerFindings...)
+	extra = append(extra, draftFindings...)
 	if len(t.missing) > 0 {
 		extra = append(extra, CIFinding{Level: "warn", Kind: "doctor_partial", Title: "The doctor could not read all of CI: " + strings.Join(t.missing, "; "),
 			Detail: "What follows is what was read; what is missing is not reported as fine.", Next: "wp ci doctor, again in a minute"})
@@ -876,6 +886,13 @@ func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, n
 	if err != nil {
 		return nil, err
 	}
+	var projectID int64
+	if len(prs) > 0 {
+		projectID, err = s.attachedProject(ctx, s.db.R, ref.forge, ref.repo)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var moving []doctorPR
 	for _, p := range prs {
 		l.Armed++
@@ -894,12 +911,30 @@ func (s *Service) doctorLine(ctx context.Context, ref lineRef, project string, n
 				l.GaveUp = append(l.GaveUp, lp)
 			} else {
 				l.Unwatched++
+				if last == nil {
+					if why := s.armedBabysitMissingWhy(ctx, p, nil, projectID, project); why != "" {
+						var waitFor int64
+						if p.ArmedAt != nil {
+							waitFor = max(0, int64(now.Sub(*p.ArmedAt).Seconds()))
+						}
+						l.NoBabysitter = append(l.NoBabysitter, CILinePR{
+							Number: p.Number, Title: p.Title, URL: p.URL,
+							State: "no_babysitter", Wait: why, WaitFor: waitFor,
+							Draft: p.State == "draft", CI: p.CIState,
+						})
+					}
+				}
 			}
 			continue
 		}
 		if b.State == BabysitNeedsPerson {
 			l.NeedsPerson = append(l.NeedsPerson, linePR(p, b, now))
 			continue
+		}
+		if why := s.armedBabysitMissingWhy(ctx, p, b, projectID, project); why != "" {
+			lp := linePR(p, b, now)
+			lp.Wait = why
+			l.NoBabysitter = append(l.NoBabysitter, lp)
 		}
 		if b.State == BabysitResting {
 			l.Resting++
@@ -2080,6 +2115,17 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 			add(CIFinding{Level: "warn", Kind: "gave_up", Repo: l.Repo,
 				Title:  fmt.Sprintf("%s: Waypoint gave up on %d armed pull request%s in the last day", where, n, plural(n)),
 				Detail: strings.Join(parts, "\n"), Next: "wp pr babysit N -p " + l.Repo + " to start again once the cause is fixed"})
+		}
+		if n := len(l.NoBabysitter); n > 0 {
+			var parts []string
+			for _, p := range l.NoBabysitter {
+				parts = append(parts, fmt.Sprintf("#%d: %s", p.Number, clipLine(p.Wait, 140)))
+			}
+			proj := stdcmp.Or(l.Project, l.Repo)
+			add(CIFinding{Level: "warn", Kind: "armed_no_babysitter", Repo: l.Repo,
+				Title:  fmt.Sprintf("%s: %d armed pull request%s %s no eligible babysit member or runner", where, n, plural(n), map[bool]string{true: "has", false: "have"}[n == 1]),
+				Detail: strings.Join(parts, "\n"),
+				Next:   fmt.Sprintf("add the missing member to project %s or register a Claude Code runner for an owner; Waypoint auto-attaches on the next sweep", proj)})
 		}
 		if n := len(l.Early); n > 0 {
 			nums := make([]string, n)

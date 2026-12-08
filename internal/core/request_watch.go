@@ -11,8 +11,10 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -269,6 +271,19 @@ func autoClosedState(kind string) string {
 // told says the agent already knows (it ran the command itself); otherwise
 // its next prompt carries the closing. It reports whether it closed.
 func (s *Service) closeRequestTx(ctx context.Context, t *tx, id int64, how, note string, told bool) (bool, error) {
+	return s.finishAutoCloseTx(ctx, t, id, "", how, note, told, false)
+}
+
+// closeStaleRequestTx dismisses an open request that is no longer relevant
+// (PR merged/closed, issue done/cancelled, or superseded by a newer request,
+// WP-2209). It always sets state = dismissed and delivered_at = now so agents
+// are never woken or re-prompted, and marks stale=true on the event so
+// request_decided automations and onHeldAnswered ignore silent stale closures.
+func (s *Service) closeStaleRequestTx(ctx context.Context, t *tx, id int64, note string) (bool, error) {
+	return s.finishAutoCloseTx(ctx, t, id, RequestDismissed, closedByWatch, note, true, true)
+}
+
+func (s *Service) finishAutoCloseTx(ctx context.Context, t *tx, id int64, forceState, how, note string, told, stale bool) (bool, error) {
 	var number int
 	var kind, title, agent, key string
 	var user int64
@@ -281,7 +296,10 @@ func (s *Service) closeRequestTx(ctx context.Context, t *tx, id int64, how, note
 	if err != nil {
 		return false, err
 	}
-	state := autoClosedState(kind)
+	state := forceState
+	if state == "" {
+		state = autoClosedState(kind)
+	}
 	now := s.nowMS()
 	var delivered any
 	if told {
@@ -299,10 +317,34 @@ func (s *Service) closeRequestTx(ctx context.Context, t *tx, id int64, how, note
 	e := requestEvent(EvRequestUpdated, id, ref, number, kind, state, user, project, session, title, agent)
 	e.Data["decision"] = how
 	e.Data["note"] = note
+	entry := AuditEntry{Action: "request." + how, Category: AuditApproval, ProjectID: derefInt(ptrInt(project)), TargetType: "request", TargetID: id,
+		Target: ref + " " + title, URL: "/requests/" + ref, Detail: kernel.Excerpt(note, 200), About: agent}
+	if stale {
+		e.Data["stale"] = true
+		// Its own action, so the audit log tells stale closures (WP-2209)
+		// from other watch-driven ones without parsing the note; and Waypoint
+		// as the actor, so the periodic sweep (the system actor) is audited
+		// at all.
+		entry.Action = "request.stale"
+		entry.Actor = "Waypoint"
+	}
 	t.emit(e)
-	t.audit(AuditEntry{Action: "request." + how, Category: AuditApproval, ProjectID: derefInt(ptrInt(project)), TargetType: "request", TargetID: id,
-		Target: ref + " " + title, URL: "/requests/" + ref, Detail: excerpt(note, 200), About: agent})
+	t.audit(entry)
 	return true, nil
+}
+
+func (s *Service) closeStaleRequest(ctx context.Context, id int64, note string) bool {
+	var closed bool
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		var err error
+		closed, err = s.closeStaleRequestTx(ctx, t, id, note)
+		return err
+	})
+	if err != nil {
+		s.log.WarnContext(ctx, "close a stale request", "request", id, "err", err)
+		return false
+	}
+	return closed
 }
 
 // toolDedupe identifies a tool call: a refused call's request and a later run
@@ -374,46 +416,102 @@ func (s *Service) closeRanInSession(ctx context.Context, t *tx, x *AgentSession,
 	return nil
 }
 
+// bgCoalescer serializes background sweep nudges so a burst of events never
+// spawns overlapping full scans: at most one run is in flight, and any nudge
+// arriving while it runs collapses into a single follow-up pass.
+type bgCoalescer struct {
+	mu    sync.Mutex
+	busy  bool
+	again bool
+}
+
+func (c *bgCoalescer) trigger(spawn func(func()), fn func()) {
+	c.mu.Lock()
+	if c.busy {
+		c.again = true
+		c.mu.Unlock()
+		return
+	}
+	c.busy = true
+	c.mu.Unlock()
+	spawn(func() {
+		for {
+			fn()
+			c.mu.Lock()
+			if !c.again {
+				c.busy = false
+				c.mu.Unlock()
+				return
+			}
+			c.again = false
+			c.mu.Unlock()
+		}
+	})
+}
+
 // nudgeRequestWatches checks the conditions that need no network (a pull
-// request merged, an issue done) soon, after something changed.
+// request merged or closed, an issue done or cancelled, a babysit or line
+// request superseded) soon, after something changed.
 func (s *Service) nudgeRequestWatches() {
-	s.goBG(func() { s.checkRequestWatches(context.Background(), false) })
+	s.watchSweep.trigger(s.goBG, func() {
+		ctx := context.Background()
+		s.checkRequestWatches(ctx, false)
+		s.closeStaleRequests(ctx)
+	})
 }
 
 // CheckRequestWatches is the minute sweep: every condition of an open
 // request that is due, polled ones included.
 func (s *Service) CheckRequestWatches(ctx context.Context) {
 	s.checkRequestWatches(ctx, true)
-	s.closeStaleRequests(ctx)
+	if n := s.closeStaleRequests(ctx); n > 0 {
+		s.log.InfoContext(ctx, "closed stale requests", "count", n)
+	}
 }
 
 func (s *Service) checkRequestWatches(ctx context.Context, polls bool) {
+	const pageSize = 500
 	now := s.nowMS()
 	q := `SELECT w.id, w.request_id, w.kind, w.target, w.ref_id, w.every_sec, w.machine, w.dir, coalesce(w.run_by, 0), w.job_id, w.next_at
 		FROM request_watches w JOIN requests r ON r.id = w.request_id
-		WHERE w.satisfied_at IS NULL AND r.state = 'open' AND (w.kind IN ('pr-merged', 'issue-done') OR (? AND w.next_at <= ?)) ORDER BY w.id LIMIT 500`
-	rows, err := s.db.R.QueryContext(ctx, q, polls, now)
-	if err != nil {
-		s.log.WarnContext(ctx, "list request conditions", "err", err)
-		return
-	}
-	var list []*watchRow
-	for rows.Next() {
-		w := &watchRow{}
-		if err := rows.Scan(&w.id, &w.requestID, &w.kind, &w.target, &w.refID, &w.every, &w.machine, &w.dir, &w.runBy, &w.jobID, &w.nextAt); err != nil {
-			rows.Close()
-			s.log.WarnContext(ctx, "read a request condition", "err", err)
+		WHERE w.id > ? AND w.satisfied_at IS NULL AND r.state = 'open' AND (w.kind IN ('pr-merged', 'issue-done') OR (? AND w.next_at <= ?)) ORDER BY w.id LIMIT ?`
+	var after int64
+	for {
+		if ctx.Err() != nil {
 			return
 		}
-		list = append(list, w)
-	}
-	rows.Close()
-	for _, w := range list {
-		ok, note := s.evalWatch(ctx, w)
-		if note == "" && !ok {
-			continue
+		rows, err := s.db.R.QueryContext(ctx, q, after, polls, now, pageSize)
+		if err != nil {
+			s.log.WarnContext(ctx, "list request conditions", "err", err)
+			return
 		}
-		s.recordCheck(ctx, w, ok, note)
+		var list []*watchRow
+		for rows.Next() {
+			w := &watchRow{}
+			if err := rows.Scan(&w.id, &w.requestID, &w.kind, &w.target, &w.refID, &w.every, &w.machine, &w.dir, &w.runBy, &w.jobID, &w.nextAt); err != nil {
+				rows.Close()
+				s.log.WarnContext(ctx, "read a request condition", "err", err)
+				return
+			}
+			list = append(list, w)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			s.log.WarnContext(ctx, "read request conditions", "err", err)
+			return
+		}
+		rows.Close()
+		for _, w := range list {
+			after = w.id
+			ok, note := s.evalWatch(ctx, w)
+			if note == "" && !ok {
+				continue
+			}
+			s.recordCheck(ctx, w, ok, note)
+		}
+		if len(list) < pageSize {
+			return
+		}
 	}
 }
 
@@ -536,14 +634,44 @@ func (s *Service) recordCheck(ctx context.Context, w *watchRow, ok bool, note st
 	}
 }
 
-// closeStaleRequests closes open requests whose work has landed (WP-126):
-// the pull request for the branch the agent asked from, or for the issue it
-// asked about, has merged since. The agent can't act on a decision about
-// work that has shipped, and the person shouldn't have to click it away.
-// Only questions, permissions and file changes go moot that way: an action
-// or a command is something a person does outside the code (set a key on a
-// server, run a migration), and a merge says nothing about whether it's done.
-const closeStaleRequestsSQL = `SELECT id, repo, number FROM (
+// sessionBranchForgeMatchSQL ensures a session-branch PR match stays on the
+// request/session project's forge (or, when no project repo attachment exists,
+// requires that no other forge hosts the same owner/name repo). It is spliced
+// into queries that alias requests as r, agent_sessions as x and
+// pull_requests as pr.
+const sessionBranchForgeMatchSQL = `(
+		EXISTS (
+			SELECT 1 FROM project_repos rr
+			WHERE rr.project_id = COALESCE(r.project_id, x.project_id)
+			  AND rr.forge_id = pr.forge_id
+			  AND rr.repo = pr.repo COLLATE NOCASE
+		)
+		OR (
+			NOT EXISTS (
+				SELECT 1 FROM project_repos rr
+				WHERE rr.project_id = COALESCE(r.project_id, x.project_id)
+				  AND rr.repo = pr.repo COLLATE NOCASE
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM project_repos orr
+				WHERE orr.repo = pr.repo COLLATE NOCASE AND orr.forge_id != pr.forge_id
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM pull_requests ofp
+				WHERE ofp.repo = pr.repo COLLATE NOCASE AND ofp.forge_id != pr.forge_id
+			)
+		)
+	)`
+
+// staleSweepBatch is how many candidates one stale-sweep query reads. The
+// sweeps page by request id (id > cursor) until a short page, so the batch
+// bounds memory per query, not how many requests a sweep reaches.
+const staleSweepBatch = 200
+
+// closeStaleMergedPRsSQL finds open requests whose pull request merged after
+// they were asked: the PR linked to the request's issue, or the PR for the
+// session branch the agent asked from. Parameters: cursor id, batch size.
+const closeStaleMergedPRsSQL = `SELECT id, repo, number FROM (
 		SELECT r.id, pr.repo, pr.number
 		FROM requests r
 		JOIN external_links l ON l.issue_id = r.issue_id AND l.kind = 'pull'
@@ -558,37 +686,125 @@ const closeStaleRequestsSQL = `SELECT id, repo, number FROM (
 		WHERE r.state = 'open' AND r.kind IN ('question', 'permission', 'change') AND r.session_id IS NOT NULL
 		  AND pr.state = 'merged' AND pr.merged_at IS NOT NULL AND pr.merged_at > r.created_at
 		  AND x.branch != pr.base_ref
-	) ORDER BY id LIMIT 200`
+		  AND (pr.head_repo = '' OR pr.head_repo = pr.repo COLLATE NOCASE)
+		  AND pr.outside = 0
+		  AND ` + sessionBranchForgeMatchSQL + `
+	) WHERE id > ? ORDER BY id LIMIT ?`
 
-func (s *Service) closeStaleRequests(ctx context.Context) {
-	rows, err := s.db.R.QueryContext(ctx, closeStaleRequestsSQL)
-	if err != nil {
-		s.log.WarnContext(ctx, "find stale requests", "err", err)
-		return
+// closeStaleClosedBranchPRsSQL finds open requests from a session branch
+// whose pull request closed unmerged after they were asked, with no other
+// open PR for that branch. Parameters: cursor id, batch size.
+const closeStaleClosedBranchPRsSQL = `SELECT r.id, pr.repo, pr.number
+	FROM requests r
+	JOIN agent_sessions x ON x.id = r.session_id
+	JOIN pull_requests pr ON pr.repo = x.repo COLLATE NOCASE AND pr.head_ref = x.branch
+	WHERE r.state = 'open' AND r.kind IN ('question', 'permission', 'change') AND r.session_id IS NOT NULL
+	  AND x.branch != '' AND pr.state = 'closed' AND pr.closed_at IS NOT NULL AND pr.closed_at >= r.created_at
+	  AND x.branch != pr.base_ref
+	  AND (pr.head_repo = '' OR pr.head_repo = pr.repo COLLATE NOCASE)
+	  AND pr.outside = 0
+	  AND ` + sessionBranchForgeMatchSQL + `
+	  AND NOT EXISTS (
+	    SELECT 1 FROM pull_requests op
+	    WHERE op.forge_id = pr.forge_id AND op.repo = pr.repo COLLATE NOCASE AND op.head_ref = pr.head_ref AND op.state IN ('open', 'draft')
+	      AND (op.head_repo = '' OR op.head_repo = op.repo COLLATE NOCASE) AND op.outside = 0
+	  )
+	  AND r.id > ?
+	ORDER BY r.id LIMIT ?`
+
+// closeStaleIssuesSQL finds open requests whose issue was resolved after
+// they were asked: any kind on a cancelled issue, and questions, permissions
+// and changes on a done one. Parameters: cursor id, batch size.
+const closeStaleIssuesSQL = `SELECT r.id, p.key || '-' || i.number, st.name
+	FROM requests r
+	JOIN issues i ON i.id = r.issue_id
+	JOIN projects p ON p.id = i.project_id
+	JOIN statuses st ON st.id = i.status_id
+	WHERE r.state = 'open' AND r.issue_id IS NOT NULL
+	  AND st.category IN ('done', 'canceled')
+	  AND i.resolved_at IS NOT NULL AND i.resolved_at >= r.created_at
+	  AND (st.category = 'canceled' OR r.kind IN ('question', 'permission', 'change'))
+	  AND r.id > ?
+	ORDER BY r.id LIMIT ?`
+
+// closeStaleRequests is the periodic stale-request sweep (WP-126, WP-2209).
+// It dismisses open requests whose subject has resolved since they were
+// asked: the pull request for their issue or session branch merged, or the
+// session branch's PR closed unmerged; their issue is done or cancelled; a
+// babysit request is superseded or its babysit ended; a "Nothing is merging"
+// line moves again. On a merge or a done issue only questions, permissions
+// and file changes go moot: an action or a command is something a person does
+// outside the code, and a merge says nothing about whether it's done.
+// Requests asked after the subject resolved are left alone: they are about
+// the resolved state (say, what to do now that it merged), not stale.
+func (s *Service) closeStaleRequests(ctx context.Context) int {
+	n := 0
+	n += s.sweepStale(ctx, "merged-PR", closeStaleMergedPRsSQL, prStaleNote("Closed automatically: pull request %s#%d merged since this was asked, so it is moot."))
+	n += s.sweepStale(ctx, "closed-PR", closeStaleClosedBranchPRsSQL, prStaleNote("Closed automatically: pull request %s#%d was closed without merging, so it is moot."))
+	n += s.sweepStale(ctx, "issue", closeStaleIssuesSQL, func(rows *sql.Rows) (int64, string, error) {
+		var id int64
+		var key, status string
+		err := rows.Scan(&id, &key, &status)
+		return id, fmt.Sprintf("Closed automatically: %s is %s, so this request is no longer relevant.", key, status), err
+	})
+	n += s.closeStaleBabysitRequests(ctx)
+	n += s.expireClearedLines(ctx)
+	return n
+}
+
+// prStaleNote scans a (request id, repo, number) row into the closing note.
+func prStaleNote(noteFmt string) func(*sql.Rows) (int64, string, error) {
+	return func(rows *sql.Rows) (int64, string, error) {
+		var id int64
+		var repo string
+		var number int
+		err := rows.Scan(&id, &repo, &number)
+		return id, fmt.Sprintf(noteFmt, repo, number), err
 	}
+}
+
+// sweepStale pages through query (parameters: cursor id, batch size; its
+// first column is the request id, ascending) and closes each request it
+// finds as stale with the note scan builds. Paging by id, not re-reading the
+// first batch, means a request that fails to close never hides those after
+// it. It returns how many it closed.
+func (s *Service) sweepStale(ctx context.Context, what, query string, scan func(*sql.Rows) (int64, string, error)) int {
 	type stale struct {
-		id     int64
-		repo   string
-		number int
+		id   int64
+		note string
 	}
-	var list []stale
-	for rows.Next() {
-		var x stale
-		if err := rows.Scan(&x.id, &x.repo, &x.number); err != nil {
-			rows.Close()
-			return
-		}
-		list = append(list, x)
-	}
-	rows.Close()
-	for _, x := range list {
-		note := fmt.Sprintf("Closed automatically: pull request %s#%d merged since this was asked, so it is moot.", x.repo, x.number)
-		err := s.write(ctx, SystemActor(), func(t *tx) error {
-			_, err := s.closeRequestTx(ctx, t, x.id, closedByWatch, note, false)
-			return err
-		})
+	total := 0
+	var cursor int64
+	for {
+		rows, err := s.db.R.QueryContext(ctx, query, cursor, staleSweepBatch)
 		if err != nil {
-			s.log.WarnContext(ctx, "close a stale request", "request", x.id, "err", err)
+			s.log.WarnContext(ctx, "find stale requests", "sweep", what, "err", err)
+			return total
+		}
+		var list []stale
+		for rows.Next() {
+			id, note, err := scan(rows)
+			if err != nil {
+				rows.Close()
+				s.log.WarnContext(ctx, "read stale requests", "sweep", what, "err", err)
+				return total
+			}
+			list = append(list, stale{id, note})
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			s.log.WarnContext(ctx, "read stale requests", "sweep", what, "err", err)
+			return total
+		}
+		for _, x := range list {
+			cursor = x.id
+			if s.closeStaleRequest(ctx, x.id, x.note) {
+				total++
+			}
+		}
+		if len(list) < staleSweepBatch {
+			return total
 		}
 	}
 }

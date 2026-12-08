@@ -505,3 +505,34 @@ func TestPatchJobOnlyFromWaypoint(t *testing.T) {
 		t.Errorf("Waypoint's own: %v", err)
 	}
 }
+
+// WP-2219 with WP-2213: a round that pushes part of its work and holds a
+// protected file for a person's approval doesn't start another round on its
+// own push when CI fails there (a lockfile out of step with its manifest
+// fails CI until the held change lands): babysitting waits on the approval
+// on round 1 instead of looping to its round limit, and the approval stays
+// open for the person.
+func TestHeldApprovalStopsRoundsOnOwnPush(t *testing.T) {
+	be, _, job := protHeldEnv(t)
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
+	be.finishHeld(job, protHeldCI, false)
+	h := be.heldOf()
+	if h == nil || h.State != heldAsked {
+		t.Fatalf("held %+v", h)
+	}
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"findings": []}`
+	be.push("abc1234")
+	be.ci("abc1234", CheckFailed)
+	be.step()
+	be.step()
+	b := be.babysit()
+	if jobs := be.jobs(); len(jobs) != 1 || b.Round != 1 {
+		t.Fatalf("started another round on round 1's own push while its held change awaited approval: round=%d jobs=%v", b.Round, jobs)
+	}
+	if b.State != BabysitNeedsPerson || !strings.Contains(b.Wait, "waits for your approval") {
+		t.Fatalf("state=%q wait=%q, want waiting for the approval", b.State, b.Wait)
+	}
+	if got := be.request(h.Request); got.State != RequestOpen {
+		t.Fatalf("approval request closed: state=%s note=%q", got.State, got.Note)
+	}
+}

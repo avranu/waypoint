@@ -968,14 +968,14 @@ func TestBabysitArmedPullRequests(t *testing.T) {
 	}
 
 	forget(pr)
-	be.s.enrollArmedTroubled(be.ctx)
-	if b := latest(pr); b != nil {
-		t.Fatalf("enrolled with nothing wrong: %+v", b)
+	be.s.enrollArmedBabysits(be.ctx)
+	if b := latest(pr); b == nil || !b.Active {
+		t.Fatalf("sweep did not enroll armed PR with eligible owner/runner: %+v", b)
 	}
 	be.sg.setChecks("7777777aaaa", CommitCheck{Name: "ci / test", State: CheckFailed})
 	be.poll()
 	forget(pr)
-	be.s.enrollArmedTroubled(be.ctx)
+	be.s.enrollArmedBabysits(be.ctx)
 	if b := latest(pr); b == nil || !b.Active {
 		t.Fatalf("sweep: %+v", b)
 	}

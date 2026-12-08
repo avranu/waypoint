@@ -1,6 +1,12 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
@@ -74,4 +80,209 @@ func (c *cli) pastedPromptKey(session, prompt string) (string, bool) {
 		}
 	})
 	return key, key != ""
+}
+
+// postedMessage is one message Waypoint's runner posted to a session's inbox
+// socket or tmux pane (WP-1359): its normalized digest and timestamp.
+type postedMessage struct {
+	Sum string    `json:"sum"`
+	At  time.Time `json:"at"`
+}
+
+// postedMaxPerSession bounds the per-session list of in-flight automated
+// runner messages in state.json (same bounded-queue pattern as guardTrips);
+// postedKeep keeps them long enough for a busy session to drain its inbox.
+const (
+	postedMaxPerSession = 64
+	postedKeep          = 24 * time.Hour
+)
+
+// noteRunnerMessage records that the runner is about to deliver body to
+// session via inbox or tmux, so UserPromptSubmit does not treat it as a
+// person typing. An error means nothing was recorded: the caller must not
+// deliver body, or the hook would take it for a person's prompt and lift a
+// quota guard stop (3081.1).
+func (c *cli) noteRunnerMessage(session, body string) error {
+	if session == "" || strings.TrimSpace(body) == "" || core.IsKeepWarmPing(body) {
+		return nil
+	}
+	sum := promptSum(body)
+	return c.updateState(func(s *State) {
+		c.applyPostedTaken(s)
+		if s.Posted == nil {
+			s.Posted = map[string][]postedMessage{}
+		}
+		now := time.Now()
+		for id, list := range s.Posted {
+			kept := list[:0]
+			for _, m := range list {
+				if now.Sub(m.At) <= postedKeep {
+					kept = append(kept, m)
+				}
+			}
+			if len(kept) == 0 {
+				delete(s.Posted, id)
+			} else {
+				s.Posted[id] = kept
+			}
+		}
+		list := append(s.Posted[session], postedMessage{Sum: sum, At: now})
+		if len(list) > postedMaxPerSession {
+			list = list[len(list)-postedMaxPerSession:]
+		}
+		s.Posted[session] = list
+	})
+}
+
+// unnoteRunnerMessage removes the newest matching recorded message for session
+// after a failed delivery, so a person later typing the same text is not
+// misclassified as automation.
+func (c *cli) unnoteRunnerMessage(session, body string) {
+	if session == "" || strings.TrimSpace(body) == "" || core.IsKeepWarmPing(body) {
+		return
+	}
+	sum := promptSum(body)
+	_ = c.updateState(func(s *State) {
+		c.applyPostedTaken(s)
+		list := s.Posted[session]
+		for i := len(list) - 1; i >= 0; i-- {
+			if list[i].Sum == sum {
+				list = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(list) == 0 {
+			delete(s.Posted, session)
+		} else {
+			s.Posted[session] = list
+		}
+	})
+}
+
+// postedTaken is a runner message a prompt hook matched while the state lock
+// was busy, left as a file in postedTakenDir for the next holder of the lock
+// to use up (3081.2): the hook runs before the prompt reaches the model, so it
+// doesn't wait out a busy lock, and until the record is used up matching
+// counts the file as having used it.
+type postedTaken struct {
+	Session string    `json:"session"`
+	Sum     string    `json:"sum"`
+	At      time.Time `json:"at"`
+}
+
+func (c *cli) postedTakenDir() string { return filepath.Join(c.dir, "posted-taken") }
+
+// pendingPostedTaken lists the runner messages hooks matched and couldn't
+// use up: files are every one found (an unreadable one too, so it is
+// cleared), ts the readable ones.
+func (c *cli) pendingPostedTaken() (files []string, ts []postedTaken) {
+	if c.dir == "" {
+		return nil, nil
+	}
+	files, _ = filepath.Glob(filepath.Join(c.postedTakenDir(), "*.json"))
+	slices.Sort(files)
+	for _, f := range files {
+		var t postedTaken
+		if readJSON(f, &t) == nil {
+			ts = append(ts, t)
+		}
+	}
+	return files, ts
+}
+
+// usePosted removes the oldest of session's records matching sum, if one is
+// still kept.
+func usePosted(s *State, session, sum string, now time.Time) {
+	removed := false
+	var kept []postedMessage
+	for _, m := range s.Posted[session] {
+		if now.Sub(m.At) > postedKeep {
+			continue
+		}
+		if !removed && m.Sum == sum {
+			removed = true
+			continue
+		}
+		kept = append(kept, m)
+	}
+	if len(kept) == 0 {
+		delete(s.Posted, session)
+	} else {
+		s.Posted[session] = kept
+	}
+}
+
+// applyPostedTaken uses up the records pending postedTaken files name and
+// removes the files. It runs under the state lock, so no other holder applies
+// the same file twice.
+func (c *cli) applyPostedTaken(s *State) {
+	files, ts := c.pendingPostedTaken()
+	now := time.Now()
+	for _, t := range ts {
+		usePosted(s, t.Session, t.Sum, now)
+	}
+	for _, f := range files {
+		_ = os.Remove(f)
+	}
+}
+
+// takeRunnerMessage reports whether prompt matches a message the runner
+// posted to session and consumes that record.
+func (c *cli) takeRunnerMessage(session, prompt string) bool {
+	if session == "" {
+		return false
+	}
+	st := c.state
+	if c.dir != "" {
+		st = c.loadState()
+	}
+	if len(st.Posted[session]) == 0 {
+		return false
+	}
+	sum := promptSum(prompt)
+	now := time.Now()
+	// Records a hook already matched behind a busy lock are used up.
+	_, ts := c.pendingPostedTaken()
+	for _, t := range ts {
+		if t.Session == session {
+			usePosted(&st, session, t.Sum, now)
+		}
+	}
+	if !slices.ContainsFunc(st.Posted[session], func(m postedMessage) bool {
+		return now.Sub(m.At) <= postedKeep && m.Sum == sum
+	}) {
+		return false
+	}
+	// The unlocked read matched, so this is the runner's message whether or
+	// not the record can be used up now: behind a busy state lock, leave
+	// that to the next holder rather than hold up the prompt (c8273, 3081.2).
+	if c.updateState(func(s *State) {
+		c.applyPostedTaken(s)
+		usePosted(s, session, sum, time.Now())
+	}) != nil {
+		c.notePostedTaken(postedTaken{Session: session, Sum: sum, At: now})
+	}
+	return true
+}
+
+// notePostedTaken leaves t for the next holder of the state lock.
+func (c *cli) notePostedTaken(t postedTaken) {
+	if c.dir == "" {
+		return
+	}
+	b, err := json.Marshal(t)
+	if err != nil {
+		return
+	}
+	dir := c.postedTakenDir()
+	if os.MkdirAll(dir, 0o700) != nil {
+		return
+	}
+	name := fmt.Sprintf("%020d-%s.json", max(t.At.UnixNano(), 0), newNonce())
+	// The temporary name sits outside the glob pendingPostedTaken reads, so
+	// a reader never sees a half-written file.
+	tmp := filepath.Join(dir, ".tmp-"+name)
+	if os.WriteFile(tmp, b, 0o600) == nil {
+		_ = os.Rename(tmp, filepath.Join(dir, name))
+	}
 }

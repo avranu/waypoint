@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Activity, ChevronDown, ChevronRight, List, Search, Workflow } from 'lucide-react'
 import { q } from '@/lib/queries'
+import { useDebounced } from '@/lib/hooks'
 import { normalizeRepoSlug, verdictTone, type PipelineCheckRunRecord } from '@/lib/pipeline'
 import { Input, Select } from '@/components/ui/input'
 import { Badge, Empty, LoadError, Skeleton } from '@/components/ui/misc'
@@ -41,10 +42,10 @@ export function PipelineRunsTrace({ projectKey, repo }: Props) {
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({})
 
   const normRepo = normalizeRepoSlug(repo)
-  const trimmedQuery = queryText.trim()
+  const trimmedQuery = useDebounced(queryText.trim(), 200)
 
-  const runsQ = useQuery(
-    q.pipelineRuns(projectKey, {
+  const runsQ = useQuery({
+    ...q.pipelineRuns(projectKey, {
       repo: normRepo || undefined,
       phase: runsPhase,
       verdict: verdictFilter !== 'all' ? verdictFilter : undefined,
@@ -53,7 +54,8 @@ export function PipelineRunsTrace({ projectKey, repo }: Props) {
       // something off; exactly RUNS_TRACE_LIMIT runs is the whole list.
       limit: RUNS_TRACE_LIMIT + 1,
     }),
-  )
+    placeholderData: (prev) => prev,
+  })
 
   const truncated = (runsQ.data?.length ?? 0) > RUNS_TRACE_LIMIT
   const filtered = useMemo(() => (runsQ.data ?? []).slice(0, RUNS_TRACE_LIMIT), [runsQ.data])

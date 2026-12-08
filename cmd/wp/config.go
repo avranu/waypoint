@@ -115,6 +115,10 @@ type State struct {
 	// Prompts autopilot pasted, by the session they went to (WP-308), so
 	// its hook tells them from the person's.
 	Pasted map[string]*pastedPrompt `json:"pasted,omitempty"`
+	// Messages Waypoint's runner posted to a session's inbox or pane, by
+	// session (WP-1359), so UserPromptSubmit doesn't mistake them for a
+	// person typing and lift a quota guard stop.
+	Posted map[string][]postedMessage `json:"posted,omitempty"`
 	// Worktrees autopilot left in place and told the person about (WP-ADR57),
 	// by path and why, so it says so once.
 	WorktreesKept map[string]time.Time `json:"worktrees_kept,omitempty"`
@@ -445,8 +449,12 @@ func (c *cli) loadState() State {
 // updateState re-reads the state, applies change and saves it, under a
 // lock file so concurrent hooks and commands don't overwrite each other.
 func (c *cli) updateState(change func(*State)) error {
-	return c.updateStateWithin(5*time.Second, change)
+	return c.updateStateWithin(stateLockWait, change)
 }
+
+// stateLockWait is how long updateState waits for the state lock (a test
+// shortens it).
+var stateLockWait = 5 * time.Second
 
 // updateStateWithin is updateState waiting at most wait for the lock; wait <= 0
 // tries once.
@@ -533,13 +541,15 @@ func setBadStateAside(path string) error {
 }
 
 // lockFile takes an exclusive lock by creating path (works on every OS).
-// A lock older than staleLock is assumed abandoned by a crashed process.
+// A lock older than staleLockAge is assumed abandoned by a crashed process.
 func lockFile(path string) (func(), error) { return lockFileWithin(path, 5*time.Second) }
+
+// staleLockAge: a lock file older than this is taken over.
+const staleLockAge = 30 * time.Second
 
 // lockFileWithin is lockFile waiting at most wait; wait <= 0 tries once and
 // fails at once if the lock is held (a stale one is still taken over).
 func lockFileWithin(path string, wait time.Duration) (func(), error) {
-	const staleLock = 30 * time.Second
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
@@ -563,7 +573,7 @@ func lockFileWithin(path string, wait time.Duration) (func(), error) {
 		if !errors.Is(err, os.ErrExist) {
 			return nil, err
 		}
-		if fi, err := os.Stat(path); err == nil && time.Since(fi.ModTime()) > staleLock {
+		if fi, err := os.Stat(path); err == nil && time.Since(fi.ModTime()) > staleLockAge {
 			_ = os.Remove(path)
 			continue
 		}

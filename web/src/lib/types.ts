@@ -647,7 +647,7 @@ export interface FiledFrom {
 
 /** What the safety screen says about agent-written text before agents take it. */
 export interface TaskSafety {
-  verdict: 'pending' | 'clear' | 'hold'
+  verdict: 'pending' | 'clear' | 'hold' | 'released'
   flags?: string[]
   rules?: string[]
   /** what a person must check */
@@ -655,6 +655,11 @@ export interface TaskSafety {
   model?: string
   at: string
   current: boolean
+  /** hash of the unreviewed agent text this screen covers (WP-1361) */
+  hash?: string
+  /** the person who released the safety screen without marking the task reviewed (WP-1361) */
+  released_by?: UserRef
+  released_at?: string
 }
 
 /** One claim of an issue by an agent. */
@@ -1744,6 +1749,7 @@ export const GROUNDINGS = [
   'inferred_goal',
   'proposed_goal',
   'person_request',
+  'person_reviewed',
   'none',
 ] as const
 export type Grounding = (typeof GROUNDINGS)[number]
@@ -1794,12 +1800,58 @@ export interface TaskGoalSuggestion {
   note?: string
 }
 
-/** An open task that may serve a goal (WP-679). */
+/** An open task that may serve a goal (WP-679, WP-840). */
 export interface GoalWorkItem {
   item: KItem
   grounding?: Grounding
   score: number
   reason?: string
+  match?: string
+  issue?: Issue
+}
+
+export type SuggestMode = 'general' | 'relation' | 'parent' | 'link' | 'time' | 'queue'
+
+export interface SuggestParams {
+  q?: string
+  kinds?: string
+  mode?: SuggestMode
+  project?: string
+  hard_project?: boolean
+  subprojects?: boolean
+  source_issue?: string
+  source_type?: string
+  source_id?: number
+  rel?: string
+  subkind?: string
+  exclude?: string[]
+  prefer_types?: string[]
+  limit?: number
+  include_closed?: boolean
+  exclude_agent?: boolean
+  prefer_mine?: boolean
+  allow_cross_project?: boolean
+}
+
+export interface SuggestItem {
+  kind: 'issue' | 'design' | 'glossary' | 'page'
+  id: number
+  key?: string
+  title: string
+  project_key?: string
+  state?: string
+  sub?: string
+  score: number
+  match?: string
+  reason?: string
+  proximity?: '' | 'indirect'
+  issue?: Issue
+}
+
+export interface SuggestResult {
+  query: string
+  items: SuggestItem[]
+  matched: number
 }
 
 /** The open work likeliest to serve a goal, best first. */

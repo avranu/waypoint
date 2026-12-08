@@ -136,11 +136,16 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				return
 			}
 			rep, post := c.evalGuardUnreadable(why)
+			if rep.Event == "" {
+				rep.Event = harness.EventPreToolUse
+			}
 			writeAdapterReply(stdout, adapter, rep)
 			runPostWrite(post)
 			return
 		}
-		writeAdapterReply(stdout, adapter, harness.Reply{})
+		var emptyEv harness.Event
+		harness.FillEventFromKind(adapter, &emptyEv, kind)
+		writeAdapterReply(stdout, adapter, harness.Reply{Event: emptyEv.Event, RawEvent: emptyEv.RawEvent})
 		return
 	}
 	ev, err := adapter.Decode(raw)
@@ -156,11 +161,16 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				return
 			}
 			rep, post := c.evalGuardUnreadable(why)
+			if rep.Event == "" {
+				rep.Event = harness.EventPreToolUse
+			}
 			writeAdapterReply(stdout, adapter, rep)
 			runPostWrite(post)
 			return
 		}
-		writeAdapterReply(stdout, adapter, harness.Reply{})
+		var emptyEv harness.Event
+		harness.FillEventFromKind(adapter, &emptyEv, kind)
+		writeAdapterReply(stdout, adapter, harness.Reply{Event: emptyEv.Event, RawEvent: emptyEv.RawEvent})
 		return
 	}
 	harness.FillEventFromKind(adapter, &ev, kind)
@@ -269,8 +279,11 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			return
 		}
 		// A subagent's first prompt was written by the model that started it:
-		// no /wp command in it runs, and it isn't a person's prompt.
-		if isNewPrompt && c.isSubagentPrompt(pHash) {
+		// no /wp command in it runs, it isn't a person's prompt, and later
+		// invocations in the same subagent turn must not fetch the parent's
+		// bundle either.
+		isSubagent := pHash != "" && c.isSubagentPrompt(pHash)
+		if isNewPrompt && isSubagent {
 			c.clearHarnessContinuation(in.SessionID)
 			c.rememberHarnessTurn(in.SessionID, pHash, ev)
 			isNewPrompt = false
@@ -323,12 +336,23 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		if note := c.takeNotes(in.SessionID, in.TranscriptPath); note != "" {
 			parts = append(parts, note)
 		}
+		var bundleAck func()
+		if !isNewPrompt && !isSubagent {
+			existingLen := len(strings.Join(parts, "\n\n"))
+			var bundled string
+			bundled, bundleAck = evalHookBundle(c, in, existingLen)
+			if bundled != "" {
+				parts = append(parts, bundled)
+			}
+		}
 		rep := harness.Reply{
 			Event:    harness.EventPreInvocation,
 			RawEvent: in.RawEvent,
 			Context:  strings.Join(parts, "\n\n"),
 		}
-		writeAdapterReply(stdout, adapter, rep)
+		if writeAdapterReply(stdout, adapter, rep) && bundleAck != nil {
+			bundleAck()
+		}
 		runPostWrite(postFns...)
 
 	case harness.KindPreTool:
@@ -364,6 +388,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			postFns = append(postFns, guardPost)
 		}
 		if guardRep.Decision == "deny" {
+			guardRep.Event = harness.EventPreToolUse
 			guardRep.RawEvent = in.RawEvent
 			writeAdapterReply(stdout, adapter, guardRep)
 			runPostWrite(postFns...)
@@ -376,6 +401,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		if in.ToolName == harness.ToolAgent || in.ToolName == harness.ToolTask {
 			gateRep := evalHookGate(c, in)
 			if gateRep.Decision == "deny" {
+				gateRep.Event = harness.EventPreToolUse
 				gateRep.RawEvent = in.RawEvent
 				writeAdapterReply(stdout, adapter, gateRep)
 				runPostWrite(postFns...)
@@ -433,7 +459,15 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		}
 
 		var notes []string
-		burnRep, burnPost := evalHookBurn(c, in)
+		extraLen := 0
+		if caps.PostToolContext {
+			extraLen = c.deferredNotesLen(in.SessionID)
+		}
+		// Only fetch mid-turn bundles on PostToolUse when this harness emits
+		// PostToolContext directly; DeferredContextHook harnesses (Antigravity)
+		// fetch and ack directly on PreInvocation right before the model call,
+		// avoiding DeferredNotes eviction or DeferredStop drops.
+		burnRep, burnPost, burnAck := evalHookBurnOpts(c, in, burnHookOpts{bundle: caps.PostToolContext, extraContextLen: extraLen})
 		if burnPost != nil {
 			postFns = append(postFns, burnPost)
 		}
@@ -452,7 +486,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			notes = append(notes, burnRep.Context)
 		}
 
-		waitRep, waitAck := evalHookWait(c, in)
+		waitRep, waitAck := evalHookWaitOpts(c, in, caps.PostToolContext)
 		if waitRep.Context != "" {
 			notes = append(notes, waitRep.Context)
 		}
@@ -469,18 +503,22 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				notes = append([]string{deferred}, notes...)
 			}
 		}
-		deferredSaved := false
 		if len(notes) > 0 {
 			combined := strings.Join(notes, "\n\n")
 			if caps.PostToolContext {
 				rep.Context = combined
 			} else if caps.DeferredContextHook {
-				deferredSaved = c.addDeferredHookNote(in.SessionID, combined)
+				_ = c.addDeferredHookNote(in.SessionID, combined)
 			}
 		}
 		written := writeAdapterReply(stdout, adapter, rep)
-		if waitAck != nil && ((caps.PostToolContext && written) || deferredSaved) {
-			waitAck()
+		if caps.PostToolContext && written {
+			if burnAck != nil {
+				burnAck()
+			}
+			if waitAck != nil {
+				waitAck()
+			}
 		}
 		runPostWrite(postFns...)
 
@@ -548,6 +586,8 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			c.detachUsageSync(in.SessionID, in.TranscriptPath)
 		}
 		runPostWrite(post)
+	default:
+		writeAdapterReply(stdout, adapter, harness.Reply{Event: ev.Event, RawEvent: ev.RawEvent})
 	}
 }
 

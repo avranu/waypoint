@@ -7,7 +7,7 @@ import { useDebounced } from '@/lib/hooks'
 import type { IssueRef } from '@/lib/types'
 import { Popover, Picker, usePopover, type PickItem } from '@/components/ui/popover'
 import { TypeIcon } from '@/components/issue/icons'
-import { issuePickItem } from '@/components/issue/IssuePeek'
+import { issueSuggestPickItem } from '@/components/issue/IssuePeek'
 
 /** Pick an issue (or none) by searching. */
 export function IssuePick({
@@ -24,15 +24,21 @@ export function IssuePick({
   const p = usePopover()
   const [text, setText] = useState('')
   const debounced = useDebounced(text.trim(), 150)
-  const query = debounced || 'assignee:me is:open order:-updated'
-  usePrefetch(q.search('assignee:me is:open order:-updated', { limit: 30 }))
+  const suggestOpts = (t: string) => q.suggest({ q: t, mode: 'time', prefer_mine: true, limit: 30 })
+  usePrefetch(suggestOpts(''))
   const search = useQuery({
-    ...q.search(query, { limit: 30 }),
+    ...suggestOpts(debounced),
     enabled: p.open,
     placeholderData: (prev) => prev,
   })
   const results = search.data
-  const byKey = useMemo(() => new Map((results?.issues ?? []).map((i) => [i.key, i])), [results])
+  const byKey = useMemo(
+    () =>
+      new Map(
+        (results?.items ?? []).filter((it) => it.issue && it.key).map((it) => [it.key!, it.issue!]),
+      ),
+    [results],
+  )
   const items: PickItem<string | null>[] = [
     ...(value
       ? [
@@ -44,7 +50,7 @@ export function IssuePick({
           },
         ]
       : []),
-    ...(results?.issues ?? []).map(issuePickItem),
+    ...(results?.items ?? []).map((it) => issueSuggestPickItem(it)),
   ]
   const close = () => {
     p.close()
@@ -91,7 +97,7 @@ export function IssuePick({
               if (i) onChange({ id: i.id, key: i.key, title: i.title, type: i.type })
             }}
           />
-          {!debounced && results && results.issues.length === 0 && (
+          {!debounced && results && results.items.length === 0 && (
             <div className="px-3 pb-2 text-center text-xs text-subtle">
               Type to search all issues
             </div>

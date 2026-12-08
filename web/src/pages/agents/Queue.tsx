@@ -43,6 +43,7 @@ import {
   PinOff,
   Plus,
   Search,
+  ShieldCheck,
   UserX,
   Workflow as WorkflowIcon,
 } from 'lucide-react'
@@ -54,7 +55,7 @@ import {
   type TaskSessionPlace,
 } from '@/lib/queries'
 import { agentLabel } from '@/lib/agents'
-import { useMediaQuery } from '@/lib/hooks'
+import { useDebounced, useMediaQuery } from '@/lib/hooks'
 import { useReview } from '@/components/Provenance'
 import {
   queueQuery,
@@ -76,7 +77,9 @@ import { Badge, Empty, Section, Skeleton } from '@/components/ui/misc'
 import { MenuList, Popover, usePopover, type MenuItem } from '@/components/ui/popover'
 import { toast, toastError } from '@/components/ui/toast'
 import { HelpButton, HelpPanel, useHelp } from '@/components/ui/help'
+import { useHoverCard } from '@/components/ui/hovercard'
 import { PriorityIcon, StatusIcon } from '@/components/issue/icons'
+import { IssuePeek } from '@/components/issue/IssuePeek'
 import { PriorityPicker } from '@/components/issue/pickers'
 import { AgentChip, StepChip } from '@/components/issue/agentPickers'
 import type { HubTabProps } from './search'
@@ -834,7 +837,7 @@ const WAITS: { reason: WaitReason; title: string; about: string }[] = [
     reason: 'safety',
     title: 'Agent-written, not cleared',
     about:
-      'An agent wrote it and no person has reviewed it. The safety screen clears it, or holds it for a person: reviewing it releases it (WP-ADR10).',
+      'An agent wrote it and no person has reviewed it. The safety screen clears it, or holds it for a person: releasing the safety screen lets agents take it while keeping it unreviewed; reviewing it also releases it (WP-ADR10, WP-1361).',
   },
   {
     reason: 'step',
@@ -946,25 +949,37 @@ function WaitRow({ item: it, editable }: { item: QueueItem; editable: boolean })
     )
   else if (editable && it.reason === 'safety')
     fix = (
-      <Button
-        size="xs"
-        variant="ghost"
-        icon={<Check className="size-3" />}
-        loading={review.isPending}
-        onClick={() =>
-          review.mutate(
-            { type: 'issue', ref: i.key },
-            {
-              onSuccess: () => {
-                qc.invalidateQueries({ queryKey: ['agents'] })
-                toast(`${i.key} is reviewed: agents can take it`)
+      <span className="inline-flex flex-wrap items-center gap-1">
+        {/* Releasing needs the text read: the issue page shows it with its hash (WP-1361). */}
+        <Link
+          to="/issue/$key"
+          params={{ key: i.key }}
+          className="inline-flex items-center gap-1 px-1.5 text-xs text-muted hover:text-fg hover:underline"
+          title="Read the task to release its safety screen without marking it reviewed"
+        >
+          <ShieldCheck className="size-3" /> Read to release
+        </Link>
+        <Button
+          size="xs"
+          variant="ghost"
+          icon={<Check className="size-3" />}
+          loading={review.isPending}
+          title="Mark this task reviewed by a person (also releases its safety screen)"
+          onClick={() =>
+            review.mutate(
+              { type: 'issue', ref: i.key },
+              {
+                onSuccess: () => {
+                  qc.invalidateQueries({ queryKey: ['agents'] })
+                  toast(`${i.key} is reviewed: agents can take it`)
+                },
               },
-            },
-          )
-        }
-      >
-        Mark reviewed
-      </Button>
+            )
+          }
+        >
+          Mark reviewed
+        </Button>
+      </span>
     )
   else if (editable && it.reason === 'hold')
     fix = (
@@ -1015,7 +1030,7 @@ function WaitRow({ item: it, editable }: { item: QueueItem; editable: boolean })
       </Button>
     )
   return (
-    <li className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 sm:px-4">
+    <li className="flex flex-col gap-x-3 gap-y-1.5 px-3 py-2 sm:flex-row sm:flex-wrap sm:items-center sm:px-4">
       <div className="min-w-0 flex-1">
         <IssueTitle issue={i} />
         <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-subtle">
@@ -1088,10 +1103,19 @@ function AddWork({
     setLastSpec(spec)
     setTo(spec || 'any')
   }
-  const query = [text.trim(), 'is:open', '-is:agent'].filter(Boolean).join(' ')
+  const dq = useDebounced(text.trim(), 150)
+  const hover = useHoverCard<Issue>()
   const results = useQuery({
-    ...q.search(query, { project: project || undefined, limit: 12, order: 'updated' }),
+    ...q.suggest({
+      q: dq,
+      mode: 'queue',
+      project: project || undefined,
+      hard_project: !!project,
+      exclude_agent: true,
+      limit: 15,
+    }),
     enabled: open,
+    placeholderData: (prev) => prev,
   })
   const update = useUpdateIssue()
   const move = useQueueMove(spec, project)
@@ -1111,7 +1135,8 @@ function AddWork({
       },
     )
   }
-  const list = results.data?.issues ?? []
+  const list = (results.data?.items ?? []).flatMap((it) => (it.issue ? [it.issue] : []))
+  const searching = text.trim() !== dq || results.isPlaceholderData
   return (
     <Dialog open={open} onClose={onClose} title="Add work for agents" wide>
       <div className="space-y-3 p-4">
@@ -1122,7 +1147,7 @@ function AddWork({
               autoFocus
               value={text}
               onChange={(e) => setText(e.target.value)}
-              placeholder="Find an issue for people only…"
+              placeholder="Find an issue by code, phrase, or words…"
               aria-label="Find an issue"
               className="pl-8"
             />
@@ -1141,8 +1166,13 @@ function AddWork({
           <Switch checked={top} onChange={setTop} label="Pin to the top" /> Pin it to the top of the
           queue
         </label>
-        <ul className="max-h-[50vh] divide-y divide-line overflow-y-auto rounded-lg border border-line">
-          {results.isLoading ? (
+        <ul
+          className={clsx(
+            'max-h-[50vh] divide-y divide-line overflow-y-auto rounded-lg border border-line transition-opacity',
+            searching && 'opacity-60',
+          )}
+        >
+          {results.isLoading && !results.data ? (
             <li className="p-3">
               <Skeleton className="h-8" />
             </li>
@@ -1153,30 +1183,41 @@ function AddWork({
                 : 'No open issue is for people only here.'}
             </li>
           ) : (
-            list.map((i) => (
-              <li key={i.key} className="flex items-center gap-2 px-3 py-2">
-                <PriorityIcon priority={i.priority} className="size-3.5 shrink-0 text-muted" />
-                <span className="shrink-0 font-mono text-xs text-muted">{i.key}</span>
-                <span className="min-w-0 flex-1 truncate text-[13px]">{i.title}</span>
-                {i.status.category === 'backlog' && (
-                  <span
-                    className="text-xs text-subtle max-sm:hidden"
-                    title="Moves to To Do when delegated"
-                  >
-                    backlog
-                  </span>
-                )}
-                <Button size="xs" icon={<Plus className="size-3" />} onClick={() => add(i)}>
-                  Add
-                </Button>
-              </li>
-            ))
+            list.map((i) => {
+              const peekHandlers = hover.trigger(i)
+              return (
+                <li
+                  key={i.key}
+                  onMouseEnter={peekHandlers.onMouseEnter}
+                  onMouseLeave={peekHandlers.onMouseLeave}
+                  className="flex items-center gap-2 px-3 py-2"
+                >
+                  <PriorityIcon priority={i.priority} className="size-3.5 shrink-0 text-muted" />
+                  <span className="shrink-0 font-mono text-xs text-muted">{i.key}</span>
+                  <span className="min-w-0 flex-1 truncate text-[13px]">{i.title}</span>
+                  {i.status.category === 'backlog' && (
+                    <span
+                      className="text-xs text-subtle max-sm:hidden"
+                      title="Moves to To Do when delegated"
+                    >
+                      backlog
+                    </span>
+                  )}
+                  <Button size="xs" icon={<Plus className="size-3" />} onClick={() => add(i)}>
+                    Add
+                  </Button>
+                </li>
+              )
+            })
           )}
         </ul>
         <p className="text-xs text-subtle">
           Adding sets its <b>Agent</b> to “{to.trim() || 'any'}” and, if it’s in the backlog, moves
           it to To Do so agents can take it. {plural(list.length, 'issue')} shown.
         </p>
+        {hover.render((iss) => (
+          <IssuePeek issue={iss} />
+        ))}
       </div>
     </Dialog>
   )

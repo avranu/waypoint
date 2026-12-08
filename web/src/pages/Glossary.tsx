@@ -556,7 +556,7 @@ function EntryView({ entry: e }: { entry: GlossaryEntry }) {
         review={editable ? { type: 'glossary', ref: String(e.id) } : undefined}
         stateOnly
       />
-      <Links at={{ type: 'glossary', id: e.id }} editable={editable} />
+      <Links at={{ type: 'glossary', id: e.id }} project={e.project_key} editable={editable} />
       <Usage type="glossary" id={e.id} name={e.term} />
       <History revisions={e.history ?? []} />
       <Confirm

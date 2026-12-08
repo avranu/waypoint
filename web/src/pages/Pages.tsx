@@ -524,7 +524,7 @@ function PageView({ id }: { id: number }) {
           </ul>
         </section>
       )}
-      <Links at={{ type: 'page', id: p.id }} editable={editable} />
+      <Links at={{ type: 'page', id: p.id }} project={p.project_key} editable={editable} />
       <Usage type="page" id={p.id} name={p.title} />
       <Confirm
         open={deleting}

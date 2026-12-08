@@ -177,6 +177,11 @@ type AutopilotJob struct {
 	// Compacted: it was compacted while Grok audited it and has done
 	// nothing since, so the job doesn't compact it again (WP-761).
 	Compacted bool `json:"compacted,omitempty"`
+	// CompactMin is the minimum context tokens at which compacting before a
+	// review pays; ContextTokens is the server's last observed context size
+	// for when the transcript isn't readable or has no usage data (WP-1183).
+	CompactMin    int64 `json:"compact_min,omitempty"`
+	ContextTokens int64 `json:"context_tokens,omitempty"`
 	// Held is the work other sessions on the machine still have, so the
 	// runner's worktree sweep leaves it where it is (WP-ADR57).
 	Held []AutopilotHeld `json:"held,omitempty"`
@@ -1949,7 +1954,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		}
 		if notice != "" {
 			s.tellOnce(ctx, st, WaitNothing+":"+WaitSafety+":"+notice, "Autopilot is waiting in "+key,
-				fmt.Sprintf("Autopilot can't start the next task in %s: %s. It starts one by itself once one is ready; a person's review of a task (wp review KEY, or Mark reviewed on it) releases it now.", key, why))
+				fmt.Sprintf("Autopilot can't start the next task in %s: %s. It starts one by itself once one is ready; a person who reads it (wp show KEY, or the issue page) can release the safety screen (the wp safety release command it shows, or Release safety screen) or review it (wp review KEY, or Mark reviewed).", key, why))
 		}
 		return nil
 	}
@@ -2065,9 +2070,15 @@ func (s *Service) startReviewJob(ctx context.Context, st *stepRow, x *AgentSessi
 	}
 	s.dropReviewCompact(ctx, user, review.id)
 	compacted := s.compactedForReview(ctx, x.ID, review.id)
+	model := x.Model
+	if model == "" {
+		model = s.sessionWarmModel(ctx, st.userID, x.Machine, x.CLIID)
+	}
+	compactMin := s.reviewCompactThreshold(ctx, st.userID, model)
+	smallCtx := x.ContextTokens > 0 && x.ContextTokens < compactMin
 	text := reviewPromptText(label, prompt)
 	raw, _ := json.Marshal(AutopilotJob{CLIID: x.CLIID, Dir: x.Cwd, Done: review.key, Agent: agent, Step: st.id, ReviewOf: label,
-		Review: text, Round: review.id, Compacted: compacted})
+		Review: text, Round: review.id, Compacted: compacted, CompactMin: compactMin, ContextTokens: x.ContextTokens})
 	job, err := enqueueRunnerJob(ctx, s, &Actor{User: user}, RunnerJobInput{Kind: JobAutopilot, OwnerID: st.userID, Label: x.Machine, Input: raw,
 		Source: autopilotReviewSource, SourceID: st.id, ProjectID: st.projectID, Timeout: reviewJobTimeout})
 	if err != nil {
@@ -2076,7 +2087,7 @@ func (s *Service) startReviewJob(ctx context.Context, st *stepRow, x *AgentSessi
 	}
 	s.log.InfoContext(ctx, "review job queued", "step", st.id, "round", review.id, "job", job.ID, "session", x.ID)
 	detail := "compacting the session for the adversarial review of " + label
-	if compacted {
+	if compacted || smallCtx {
 		detail = "starting the adversarial review of " + label
 	}
 	n, err = s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, reason = '', detail = ?, next_issue = NULL, job_id = ?, updated_at = ? WHERE id = ? AND state = ?`,

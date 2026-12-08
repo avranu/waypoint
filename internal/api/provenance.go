@@ -26,6 +26,33 @@ func (s *Server) review(w http.ResponseWriter, r *http.Request) (any, error) {
 	return map[string]int{"reviewed": n}, nil
 }
 
+// releaseSafetyScreen releases an issue's safety screen without marking it
+// reviewed (WP-1361): POST /issues/{key}/safety/release. Requires either
+// expected_hash (from the issue's safety screen) or explicit force:true so
+// unseen text is never released accidentally.
+func (s *Server) releaseSafetyScreen(w http.ResponseWriter, r *http.Request) (any, error) {
+	actor := actorFrom(r)
+	if err := actor.RequirePersonDirect("releasing the safety screen"); err != nil {
+		return nil, err
+	}
+	var in struct {
+		ExpectedHash string `json:"expected_hash"`
+		Force        bool   `json:"force"`
+	}
+	if err := decodeOptional(r, &in); err != nil {
+		return nil, err
+	}
+	in.ExpectedHash = strings.TrimSpace(in.ExpectedHash)
+	if in.ExpectedHash == "" && !in.Force {
+		return nil, fmt.Errorf("%w: expected_hash (from the issue's safety screen) or force:true is required", errBadRequest)
+	}
+	released, err := s.svc.ReleaseSafetyScreen(r.Context(), actor, r.PathValue("key"), in.ExpectedHash)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]bool{"released": released}, nil
+}
+
 // risk is an object's provenance risk (WP-554): GET
 // /risk/{issue|comment|page|design|glossary|pull}/{ref}.
 func (s *Server) risk(w http.ResponseWriter, r *http.Request) (any, error) {

@@ -86,8 +86,9 @@ func TestAntigravityHookLifecycle(t *testing.T) {
 		t.Fatalf("session last prompt = %q (%v)", gotSess.LastPrompt, err)
 	}
 
-	// 3. PreToolUse with an advisory nudge (sleep-poll) returns {} (pass-through)
-	//    and queues the nudge for the next PreInvocation!
+	// 3. PreToolUse with an advisory nudge (sleep-poll) returns {"decision":"allow"}
+	//    (pass-through delegating to next hook/default policy) and queues the nudge
+	//    for the next PreInvocation!
 	out = runHarnessHook(t, newC(), "antigravity", harness.KindPreTool, map[string]any{
 		"conversationId": convID,
 		"cwd":            cwd,
@@ -98,8 +99,23 @@ func TestAntigravityHookLifecycle(t *testing.T) {
 			"args": map[string]any{"CommandLine": "while true; do sleep 30; wp pr status 1; done"},
 		},
 	}, false)
-	if strings.TrimSpace(out) != "{}" {
-		t.Fatalf("PreToolUse advisory nudge = %s, want {}", out)
+	if strings.TrimSpace(out) != `{"decision":"allow"}` {
+		t.Fatalf("PreToolUse advisory nudge = %s, want {\"decision\":\"allow\"}", out)
+	}
+
+	// 3b. PreToolUse for an unwatched tool (e.g. MCP tool) also returns {"decision":"allow"}.
+	out = runHarnessHook(t, newC(), "antigravity", harness.KindPreTool, map[string]any{
+		"conversationId": convID,
+		"cwd":            cwd,
+		"hookEventName":  "PreToolUse",
+		"toolCall": map[string]any{
+			"id":   "tc-mcp",
+			"name": "mcp_t3-code_t3_thread_list",
+			"args": map[string]any{},
+		},
+	}, false)
+	if strings.TrimSpace(out) != `{"decision":"allow"}` {
+		t.Fatalf("PreToolUse unwatched tool = %s, want {\"decision\":\"allow\"}", out)
 	}
 
 	// 4. Next PreInvocation (invocation 1, same lastUserInput) flushes the deferred nudge!
@@ -518,11 +534,75 @@ func TestAntigravityTurnBoundaries(t *testing.T) {
 		t.Errorf("disabled hooks kit check = %+v, want warn/disabled", ch)
 	}
 
-	// Unreadable non-PreTool Antigravity hooks still emit valid {} JSON.
+	// Unreadable Antigravity hooks still emit valid contract JSON:
+	// Stop emits {"decision":"allow"}, PostToolUse emits {}, and PreToolUse
+	// emits {"decision":"allow"} when guard is inactive (never {}, which agy denies).
 	var badOut bytes.Buffer
 	hookRun(c, agy, harness.KindStop, strings.NewReader("not-json"), &badOut, true)
+	if strings.TrimSpace(badOut.String()) != `{"decision":"allow"}` {
+		t.Errorf("unreadable Antigravity Stop output = %q, want {\"decision\":\"allow\"}", badOut.String())
+	}
+	badOut.Reset()
+	hookRun(c, agy, harness.KindPostTool, strings.NewReader("not-json"), &badOut, true)
 	if strings.TrimSpace(badOut.String()) != "{}" {
-		t.Errorf("unreadable Antigravity Stop output = %q, want {}", badOut.String())
+		t.Errorf("unreadable Antigravity PostTool output = %q, want {}", badOut.String())
+	}
+	// Unattended session active on c: unreadable PreToolUse fails closed with deny.
+	badOut.Reset()
+	hookRun(c, agy, harness.KindPreTool, strings.NewReader("not-json"), &badOut, true)
+	if !strings.Contains(badOut.String(), `"decision":"deny"`) {
+		t.Errorf("unreadable unattended Antigravity PreTool output = %q, want deny", badOut.String())
+	}
+	// Clean config dir (guard inactive): unreadable PreToolUse emits {"decision":"allow"}, never {}.
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	cQuiet, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badOut.Reset()
+	hookRun(cQuiet, agy, harness.KindPreTool, strings.NewReader("not-json"), &badOut, true)
+	if strings.TrimSpace(badOut.String()) != `{"decision":"allow"}` {
+		t.Errorf("unreadable inactive-guard Antigravity PreTool output = %q, want {\"decision\":\"allow\"}", badOut.String())
+	}
+	// Read-only runner jobs fail closed on unreadable PreToolUse.
+	t.Setenv(runnerReadOnlyEnv, "1")
+	badOut.Reset()
+	hookRun(cQuiet, agy, harness.KindPreTool, strings.NewReader("not-json"), &badOut, true)
+	if !strings.Contains(badOut.String(), `"decision":"deny"`) {
+		t.Errorf("unreadable read-only Antigravity PreTool output = %q, want deny", badOut.String())
+	}
+	t.Setenv(runnerReadOnlyEnv, "")
+	// Legacy Antigravity PreToolUse and Stop shims also emit required decision.
+	badOut.Reset()
+	hookAntigravityNudge(cQuiet, strings.NewReader("{}"), &badOut)
+	if strings.TrimSpace(badOut.String()) != `{"decision":"allow"}` {
+		t.Errorf("legacy hookAntigravityNudge output = %q, want {\"decision\":\"allow\"}", badOut.String())
+	}
+	badOut.Reset()
+	hookAntigravityReport(cQuiet, strings.NewReader("{}"), &badOut)
+	if strings.TrimSpace(badOut.String()) != `{"decision":"allow"}` {
+		t.Errorf("legacy hookAntigravityReport output = %q, want {\"decision\":\"allow\"}", badOut.String())
+	}
+	badOut.Reset()
+	hookAntigravitySync(cQuiet, strings.NewReader("{}"), &badOut)
+	if strings.TrimSpace(badOut.String()) != `{"decision":"allow"}` {
+		t.Errorf("legacy hookAntigravitySync output = %q, want {\"decision\":\"allow\"}", badOut.String())
+	}
+	// Regression check: unreadable PreToolUse on Claude, Gemini CLI, and Codex
+	// keeps their adapter contracts (empty for Claude/Codex, {} for Gemini).
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{"claude", ""},
+		{"codex", ""},
+		{"gemini-cli", "{}"},
+	} {
+		badOut.Reset()
+		hookRun(cQuiet, harness.ByName(tc.name), harness.KindPreTool, strings.NewReader("not-json"), &badOut, true)
+		if got := strings.TrimSpace(badOut.String()); got != tc.want {
+			t.Errorf("unreadable %s PreTool output = %q, want %q", tc.name, got, tc.want)
+		}
 	}
 
 	// A subagent's prompt, written by the model, runs no /wp exe.

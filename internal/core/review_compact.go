@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -14,18 +15,115 @@ const reviewCompactSource = "review_compact"
 // SessionStart before a review stops waiting for it.
 const reviewCompactWait = 10 * time.Minute
 
-// compactForReview queues the round's compaction, once (again only after
-// one was called off: its person used the session, WP-816). The session's warm
-// state keeps the compaction quiet and the cache pings off until the
-// review's prompt starts a turn. One Waypoint is keeping warm or has just
-// compacted is left alone.
+// reviewCompactRetry is the backoff after a transient held or failed review
+// compaction job before retrying while the audit is still waiting (WP-1183).
+const reviewCompactRetry = 2 * time.Minute
+
+// reviewCompactMaxTries caps retries per review round so a permanently
+// stuck session doesn't enqueue unbounded compaction jobs.
+const reviewCompactMaxTries = 5
+
+// reviewCompactPermanentHeld reports held reasons that cannot succeed on retry.
+func reviewCompactPermanentHeld(held string) bool {
+	return strings.Contains(held, "doesn't run inside tmux") || strings.Contains(held, "names no tmux pane")
+}
+
+// compactForReview queues the round's compaction when the session's context is
+// large enough for compaction to pay (WP-1183). Small sessions skip compaction
+// and leave warm_state clear so KeepCachesWarm can ping them if the audit runs
+// long enough to near cache expiry. Transient held or failed attempts retry
+// after reviewCompactRetry up to reviewCompactMaxTries so large sessions
+// waiting on a long audit don't sit uncompacted.
 func (s *Service) compactForReview(ctx context.Context, st *stepRow, x *AgentSession, user *User, review *roundRow) {
 	if x.CLI != "claude" {
 		return
 	}
-	var jobs int
-	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs WHERE source = ? AND source_id = ? AND state != 'cancelled'`, reviewCompactSource, review.id).Scan(&jobs); err != nil || jobs > 0 {
+	model := x.Model
+	if model == "" {
+		model = s.sessionWarmModel(ctx, st.userID, x.Machine, x.CLIID)
+	}
+	if x.ContextTokens > 0 && x.ContextTokens < s.reviewCompactThreshold(ctx, st.userID, model) {
 		return
+	}
+	now := s.nowMS()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT state, coalesce(result, ''), created_at, coalesce(finished_at, created_at)
+		FROM runner_jobs WHERE source = ? AND source_id = ? AND state != 'cancelled' ORDER BY id DESC`, reviewCompactSource, review.id)
+	if err != nil {
+		return
+	}
+	type priorJob struct {
+		state      string
+		result     string
+		createdAt  int64
+		finishedAt int64
+	}
+	var prior []priorJob
+	for rows.Next() {
+		var j priorJob
+		if err := rows.Scan(&j.state, &j.result, &j.createdAt, &j.finishedAt); err != nil {
+			_ = rows.Close()
+			return
+		}
+		prior = append(prior, j)
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return
+	}
+	for _, j := range prior {
+		if j.state == "queued" || j.state == "running" {
+			return
+		}
+	}
+	if len(prior) > 0 {
+		last := prior[0]
+		if last.state == "done" {
+			var r struct {
+				Delivered *bool  `json:"delivered"`
+				Held      string `json:"held"`
+			}
+			_ = json.Unmarshal([]byte(last.result), &r)
+			if r.Delivered == nil || *r.Delivered {
+				var curWarm string
+				var curWarmAt sql.NullInt64
+				if err := s.db.R.QueryRowContext(ctx, `SELECT warm_state, warm_at FROM agent_sessions WHERE id = ?`, x.ID).Scan(&curWarm, &curWarmAt); err != nil {
+					s.log.WarnContext(ctx, "review compaction: read warm state", "session", x.ID, "err", err)
+					return
+				}
+				// If warm_state moved off warmReview (e.g. compaction finished
+				// and a person or news took a turn) or warm_at already stamped
+				// this compaction, do not re-compact on every tick (WP-1183).
+				if curWarm != warmReview || (curWarmAt.Valid && curWarmAt.Int64 >= last.createdAt) {
+					return
+				}
+				if now-last.finishedAt < reviewCompactWait.Milliseconds() {
+					return
+				}
+				if len(prior) >= reviewCompactMaxTries {
+					return
+				}
+				// The previous /compact was typed over reviewCompactWait ago
+				// and never produced a SessionStart(compact); clear stale
+				// warmReview so we can retry (or let KeepCachesWarm act).
+				if _, err := s.db.W.ExecContext(ctx, `UPDATE agent_sessions SET warm_state = '' WHERE id = ? AND warm_state = ? AND coalesce(warm_at, 0) < ?`,
+					x.ID, warmReview, last.createdAt); err != nil {
+					s.log.WarnContext(ctx, "review compaction: clear stale warm_state", "session", x.ID, "err", err)
+					return
+				}
+			} else {
+				if reviewCompactPermanentHeld(r.Held) {
+					return
+				}
+				if now-last.finishedAt < reviewCompactRetry.Milliseconds() {
+					return
+				}
+			}
+		} else if now-last.finishedAt < reviewCompactRetry.Milliseconds() {
+			return
+		}
+		if len(prior) >= reviewCompactMaxTries {
+			return
+		}
 	}
 	res, err := s.db.W.ExecContext(ctx, `UPDATE agent_sessions SET warm_state = ? WHERE id = ? AND warm_state NOT IN (?, ?, ?, ?)`, warmReview, x.ID, warmInPing, warmCompacting, warmCompacted, warmReview)
 	if err != nil {

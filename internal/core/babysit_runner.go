@@ -28,6 +28,19 @@ func runnerHasCLI(r *Runner, cli string) bool {
 	return slices.ContainsFunc(r.CLIs, func(c RunnerCLI) bool { return c.Name == cli })
 }
 
+// ownerHasClaudeRunner reports whether ownerID has at least one registered
+// runner with Claude Code installed (WP-2220).
+func (s *Service) ownerHasClaudeRunner(ctx context.Context, ownerID int64) (bool, error) {
+	if ownerID == 0 {
+		return false, nil
+	}
+	runners, err := s.ownerRunners(ctx, ownerID)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, "claude") }), nil
+}
+
 func runnerCLIReady(r *Runner, cli string) bool {
 	return r.Online && slices.ContainsFunc(r.CLIs, func(c RunnerCLI) bool {
 		return c.Name == cli && (c.SignedIn == nil || *c.SignedIn)

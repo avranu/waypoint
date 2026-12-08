@@ -23,6 +23,7 @@ type runForge struct {
 	runs     []ActionRun
 	jobs     map[int64][]ActionJob
 	runsErr  int
+	jobsErr  map[int64]int
 
 	mu       sync.Mutex
 	paths    []string
@@ -96,6 +97,10 @@ func (g *runForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = enc.Encode(map[string]any{"workflow_runs": runs})
 	case runJobsPath.MatchString(p):
 		id, _ := strconv.ParseInt(runJobsPath.FindStringSubmatch(p)[1], 10, 64)
+		if code := g.jobsErr[id]; code != 0 {
+			http.Error(w, "no jobs", code)
+			return
+		}
 		_ = enc.Encode(g.jobs[id])
 	case jobRerunPath.MatchString(p) && r.Method == http.MethodPost:
 		id, _ := strconv.ParseInt(jobRerunPath.FindStringSubmatch(p)[1], 10, 64)
@@ -361,5 +366,216 @@ func TestCountingRuns(t *testing.T) {
 	}
 	if push := got[runGroup(r(0, "push", ""))]; push.Index != 6 {
 		t.Errorf("push: run %d, want 6 (every run skipped: the newest)", push.Index)
+	}
+}
+
+// WP-2218: Forgejo can leave downstream needs: jobs in "blocked" after an
+// upstream job fails (for example when a runner dies mid-run), keeping the
+// run's status non-terminal. When no job is actively queued or running, treat
+// the run as terminal-failed so checks, babysit and wp pr rerun recover
+// automatically instead of wedging on "1 check still running".
+func TestRunThatCountsBlockedAfterFailedUpstream(t *testing.T) {
+	const validate, gate, lint = "ci / validate (pull_request)", "ci / gate (pull_request)", "ci / lint (pull_request)"
+	sha := strings.Repeat("a", 40)
+
+	t.Run("validate failed and gate blocked settles as failed and reruns", func(t *testing.T) {
+		g := &runForge{repo: "Robin/infra"}
+		g.run(3824, 9824, "running",
+			job(1, "validate", "failure"),
+			ActionJob{ID: 2, Name: "gate", Status: "blocked", Needs: []string{"validate"}},
+		)
+		g.statuses = []fakeStatus{
+			{10, validate, "failure", "Failing after 4m", 3824, 0},
+			{11, gate, "pending", "Blocked by required conditions", 3824, 1},
+		}
+		got, cl, f := g.checks(t)
+		if st := ciState(got, 0, 1<<40); st != CIFailed {
+			t.Fatalf("ciState = %q, want %q: %+v", st, CIFailed, got)
+		}
+		if c := checkNamed(t, got, validate); c.State != CheckFailed {
+			t.Errorf("validate = %+v, want failed", c)
+		}
+		if c := checkNamed(t, got, gate); !skippedCheck(c) {
+			t.Errorf("gate = %+v, want skipped (not pending)", c)
+		}
+		res, err := cl.RerunJobs(context.Background(), f, g.repo, sha, "")
+		if err != nil || res.Active != 0 || !slices.Equal(res.Jobs, []string{"validate"}) || !slices.Equal(g.reruns, []int64{1}) {
+			t.Fatalf("RerunJobs: res=%+v err=%v reruns=%v, want validate re-run with active=0", res, err, g.reruns)
+		}
+		// Reset validate to failure and verify RetryChecks also recovers it.
+		g.jobs[9824][0].Status = "failure"
+		g.reruns = nil
+		if n, err := cl.RetryChecks(context.Background(), f, g.repo, sha); err != nil || n != 1 || !slices.Equal(g.reruns, []int64{1}) {
+			t.Fatalf("RetryChecks: n=%d err=%v reruns=%v, want 1 rerun of job 1", n, err, g.reruns)
+		}
+	})
+
+	t.Run("cancelled upstream with blocked downstream settles as failed and reruns", func(t *testing.T) {
+		g := &runForge{repo: "Robin/infra"}
+		g.run(3825, 9825, "blocked",
+			job(1, "validate", "cancelled"),
+			ActionJob{ID: 2, Name: "gate", Status: "blocked", Needs: []string{"validate"}},
+		)
+		g.statuses = []fakeStatus{
+			{10, validate, "failure", "Has been cancelled", 3825, 0},
+			{11, gate, "pending", "Blocked by required conditions", 3825, 1},
+		}
+		got, cl, f := g.checks(t)
+		if st := ciState(got, 0, 1<<40); st != CIFailed {
+			t.Fatalf("ciState = %q, want %q: %+v", st, CIFailed, got)
+		}
+		res, err := cl.RerunJobs(context.Background(), f, g.repo, sha, "")
+		if err != nil || res.Active != 0 || !slices.Equal(res.Jobs, []string{"validate"}) {
+			t.Fatalf("RerunJobs: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("sibling still running stays pending and active", func(t *testing.T) {
+		g := &runForge{repo: "Robin/infra"}
+		g.run(3826, 9826, "running",
+			job(1, "validate", "failure"),
+			job(2, "lint", "running"),
+			ActionJob{ID: 3, Name: "gate", Status: "blocked", Needs: []string{"validate", "lint"}},
+		)
+		g.statuses = []fakeStatus{
+			{10, validate, "failure", "Failing", 3826, 0},
+			{11, lint, "pending", "Has started running", 3826, 1},
+			{12, gate, "pending", "Blocked by required conditions", 3826, 2},
+		}
+		got, cl, f := g.checks(t)
+		if st := ciState(got, 0, 1<<40); st != CIPending {
+			t.Fatalf("ciState = %q, want %q while lint is running: %+v", st, CIPending, got)
+		}
+		if c := checkNamed(t, got, gate); c.State != CheckPending {
+			t.Errorf("gate = %+v, want pending while sibling runs", c)
+		}
+		res, err := cl.RerunJobs(context.Background(), f, g.repo, sha, "")
+		if err != nil || res.Active != 1 || len(res.Jobs) != 0 {
+			t.Fatalf("RerunJobs while running: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("upstream passed and downstream blocked stays pending", func(t *testing.T) {
+		g := &runForge{repo: "Robin/infra"}
+		g.run(3827, 9827, "running",
+			job(1, "validate", "success"),
+			ActionJob{ID: 2, Name: "gate", Status: "blocked", Needs: []string{"validate"}},
+		)
+		g.statuses = []fakeStatus{
+			{10, validate, "success", "Successful", 3827, 0},
+			{11, gate, "pending", "Blocked by required conditions", 3827, 1},
+		}
+		got, cl, f := g.checks(t)
+		if st := ciState(got, 0, 1<<40); st != CIPending {
+			t.Fatalf("ciState = %q, want %q when nothing failed: %+v", st, CIPending, got)
+		}
+		res, err := cl.RerunJobs(context.Background(), f, g.repo, sha, "")
+		if err != nil || res.Active != 1 || len(res.Jobs) != 0 {
+			t.Fatalf("RerunJobs when nothing failed: res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("blocked job without failed status in combined never passes", func(t *testing.T) {
+		g := &runForge{repo: "Robin/infra"}
+		g.run(3828, 9828, "running",
+			job(1, "validate", "failure"),
+			ActionJob{ID: 2, Name: "gate", Status: "blocked", Needs: []string{"validate"}},
+		)
+		// Only gate posted a status; validate never did.
+		g.statuses = []fakeStatus{
+			{11, gate, "pending", "Blocked by required conditions", 3828, 1},
+		}
+		got, _, _ := g.checks(t)
+		if st := ciState(got, 0, 1<<40); st != CIFailed {
+			t.Fatalf("ciState = %q, want %q (must never pass on failed upstream): %+v", st, CIFailed, got)
+		}
+	})
+
+	t.Run("unreadable running sibling does not block rerunning failed workflow", func(t *testing.T) {
+		g := &runForge{repo: "Robin/infra", jobsErr: map[int64]int{9830: http.StatusInternalServerError}}
+		g.run(3829, 9829, "failure", job(1, "validate", "failure"))
+		g.runs = append(g.runs, ActionRun{ID: 9830, Index: 3830, WorkflowID: "deploy.yml", Event: "pull_request", Status: "running",
+			HTMLURL: fmt.Sprintf("https://forge.test/%s/actions/runs/3830", g.repo)})
+		_, cl, f := g.checks(t)
+		res, err := cl.RerunJobs(context.Background(), f, g.repo, sha, "")
+		if err != nil || res.Active != 1 || !slices.Equal(res.Jobs, []string{"validate"}) || !slices.Equal(g.reruns, []int64{1}) {
+			t.Fatalf("RerunJobs with failing sibling jobs read: res=%+v err=%v reruns=%v", res, err, g.reruns)
+		}
+	})
+}
+
+// WP-2218 end-to-end: a pull request whose Forgejo run has validate=failure
+// and gate=blocked refreshes to ci_state=failed (unblocking babysit and
+// wp pr wait) and succeeds on RerunPullRequest instead of refusing as active.
+func TestBlockedDownstreamAfterFailureUnblocksPRWaitAndRerun(t *testing.T) {
+	const validate, gate = "ci / validate (pull_request)", "ci / gate (pull_request)"
+	be := newBabysitEnv(t)
+	pr := be.open()
+	head := strings.Repeat("8", 40)
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET head_sha = ? WHERE id = ?`, head, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	g := &runForge{repo: pr.Repo}
+	g.run(3824, 9824, "running",
+		job(1, "validate", "failure"),
+		ActionJob{ID: 2, Name: "gate", Status: "blocked", Needs: []string{"validate"}},
+	)
+	g.statuses = []fakeStatus{
+		{10, validate, "failure", "Failing after 4m", 3824, 0},
+		{11, gate, "pending", "Blocked by required conditions", 3824, 1},
+	}
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE forges SET kind = 'forgejo', base_url = ? WHERE id = ?`, srv.URL, pr.ForgeID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Forges = &httpForgeClient{http: srv.Client()}
+
+	f, err := be.s.forgeByID(be.ctx, pr.ForgeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := be.s.refreshHead(be.ctx, f, pr.Repo, head); err != nil {
+		t.Fatal(err)
+	}
+	w, err := be.s.WaitPullRequest(be.ctx, be.agent, pr.ID, PRWaitInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.CI != CIFailed || w.Verdict != PRWaitFailed || strings.Contains(w.Why, "still running") {
+		t.Fatalf("WaitPullRequest = %+v, want ci=failed verdict=failed without 'still running'", w)
+	}
+	r, err := be.s.RerunPullRequest(be.ctx, be.agent, pr.ID, "")
+	if err != nil {
+		t.Fatalf("RerunPullRequest failed: %v", err)
+	}
+	if !slices.Equal(r.Jobs, []string{"validate"}) || r.Count != 1 {
+		t.Fatalf("RerunPullRequest = %+v, want validate re-run count=1", r)
+	}
+}
+
+func TestRunTerminalFailedStatuses(t *testing.T) {
+	j := func(st ...string) []ActionJob {
+		var out []ActionJob
+		for _, s := range st {
+			out = append(out, ActionJob{Status: s})
+		}
+		return out
+	}
+	for _, c := range []struct {
+		jobs []ActionJob
+		want bool
+	}{
+		{j("failure", "blocked"), true},
+		{j("canceled", "blocked", "success"), true},
+		{j("Failure", "skipped"), true},
+		{j("failure", "waiting"), false},
+		{j("failure", "running"), false},
+		{j("blocked"), false},
+		{nil, false},
+	} {
+		if got := runTerminalFailed(c.jobs); got != c.want {
+			t.Errorf("runTerminalFailed(%+v) = %v, want %v", c.jobs, got, c.want)
+		}
 	}
 }

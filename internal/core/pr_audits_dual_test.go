@@ -1652,6 +1652,8 @@ func TestPRAuditKeyHelpers(t *testing.T) {
 		{"pr-audit:42:abc123:superseded:11", "pr-audit:42:abc123:2"},
 		{"pr-audit:42:abc123:2:superseded:12", "pr-audit:42:abc123"},
 		{"pr-audit:42:abc123:2:rerun:13", "pr-audit:42:abc123"},
+		{"pr-audit:42:abc123:verify-retry:14", "pr-audit:42:abc123:2"},
+		{"pr-audit:42:abc123:2:verify-retry:15", "pr-audit:42:abc123"},
 	} {
 		if got := prAuditPeerKeyForWake(tc[0]); got != tc[1] {
 			t.Errorf("prAuditPeerKeyForWake(%q) = %q, want %q", tc[0], got, tc[1])

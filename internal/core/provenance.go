@@ -181,6 +181,12 @@ func (s *Service) reviewIssue(ctx context.Context, t *tx, actor *Actor, kind, re
 		kind == ReviewIssue, i.ID, kind != ReviewClose, i.ID, commentID, commentID, kind != ReviewComment, i.ID).Scan(&about); err != nil {
 		return 0, err
 	}
+	var beforeScreen *screenInput
+	if kind == ReviewIssue || kind == ReviewComment {
+		if beforeScreen, err = s.screenText(ctx, t, i.ID); err != nil {
+			return 0, err
+		}
+	}
 	var closes int64
 	switch kind {
 	case ReviewIssue:
@@ -201,6 +207,33 @@ func (s *Service) reviewIssue(ctx context.Context, t *tx, actor *Actor, kind, re
 			return 0, err
 		}
 		closes = n - before
+	}
+	if kind == ReviewIssue || kind == ReviewComment {
+		afterScreen, err := s.screenText(ctx, t, i.ID)
+		if err != nil {
+			return 0, err
+		}
+		switch {
+		case afterScreen.hash == "":
+			// Nothing unreviewed remains: drop stale safety rows (keeping any
+			// template stamp reset to clear) so an old held hash can never
+			// later match as released if an agent restores that text.
+			if _, err := t.ExecContext(ctx, `DELETE FROM task_safety WHERE issue_id = ? AND template_hash = ''`, i.ID); err != nil {
+				return 0, err
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE task_safety SET text_hash = '', verdict = ?, flags = '[]', rules = '[]', reason = ?, model = '', error = '', attempts = 0, released_by = NULL, released_at = NULL, updated_at = ? WHERE issue_id = ? AND template_hash != ''`,
+				SafetyClear, templateReason, now, i.ID); err != nil {
+				return 0, err
+			}
+		case beforeScreen.hash != "" && afterScreen.hash != beforeScreen.hash:
+			// Reviewing a subset (e.g. one comment) shrinks the unreviewed set:
+			// carry forward an existing human release of the pre-review set so
+			// reviewing one comment does not re-hold the rest.
+			if _, err := t.ExecContext(ctx, `UPDATE task_safety SET text_hash = ?, updated_at = ? WHERE issue_id = ? AND text_hash = ? AND verdict = ?`,
+				afterScreen.hash, now, i.ID, beforeScreen.hash, SafetyReleased); err != nil {
+				return 0, err
+			}
+		}
 	}
 	if n > 0 {
 		t.emit(&Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key})

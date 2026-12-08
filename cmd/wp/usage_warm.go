@@ -14,9 +14,10 @@ var usageWarmCmd = &command{
 	summary: "keep-warm pings and compactions, and whether the sessions were used again",
 	about: `Each decision Waypoint made a few minutes before a session's prompt cache
 would cool, by the kind of wait it named (class): work (its own background
-work or babysits), requests (open requests, its person active), chat (its
-person was working with it), unattended (autopilot's), finished,
-clearable, unmerged (its task not merged yet: compacted from 60k), and the *_cap and requests_away variants that cool. For each:
+work or babysits), review (a pending adversarial review), requests (open
+requests, its person active), chat (its person was working with it),
+unattended (autopilot's), finished, clearable, unmerged (its task not merged
+yet: compacted from 60k), and the *_cap and requests_away variants that cool. For each:
 how many were pinged, compacted, let cool or sent batched news (changed:
 how many the evidence turned from the rule's action), and what became of
 the sessions: used within the hour a ping buys, used again at all, or

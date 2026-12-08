@@ -317,6 +317,57 @@ func (s *Server) searchAll(w http.ResponseWriter, r *http.Request) (any, error) 
 	return res, nil
 }
 
+func (s *Server) suggest(w http.ResponseWriter, r *http.Request) (any, error) {
+	var req core.SuggestRequest
+	if r.Method == http.MethodPost {
+		if err := decode(r, &req); err != nil {
+			return nil, err
+		}
+		return s.svc.Suggest(r.Context(), actorFrom(r), req)
+	}
+	v := r.URL.Query()
+	req = core.SuggestRequest{
+		Query: v.Get("q"),
+		Context: core.SuggestContext{
+			Project:            v.Get("project"),
+			HardProject:        queryBool(r, "hard_project"),
+			IncludeSubprojects: queryBool(r, "subprojects"),
+			SourceIssue:        v.Get("source_issue"),
+			SourceType:         v.Get("source_type"),
+			Mode:               v.Get("mode"),
+			RelationKind:       v.Get("rel"),
+			RelationSubkind:    v.Get("subkind"),
+		},
+		Options: core.SuggestOptions{
+			Limit:         queryInt(r, "limit", 20),
+			IncludeClosed: queryBool(r, "include_closed"),
+			ExcludeAgent:  queryBool(r, "exclude_agent"),
+			PreferMine:    queryBool(r, "prefer_mine"),
+		},
+	}
+	if id, err := strconv.ParseInt(v.Get("source_id"), 10, 64); err == nil && id > 0 {
+		req.Context.SourceID = id
+	}
+	if k := v.Get("kinds"); k != "" {
+		req.Kinds = []string{k}
+	}
+	for _, ex := range strings.Split(v.Get("exclude"), ",") {
+		if ex = strings.TrimSpace(ex); ex != "" {
+			req.Options.ExcludeKeys = append(req.Options.ExcludeKeys, ex)
+		}
+	}
+	for _, tp := range strings.Split(v.Get("prefer_types"), ",") {
+		if tp = strings.TrimSpace(tp); tp != "" {
+			req.Options.PreferTypes = append(req.Options.PreferTypes, tp)
+		}
+	}
+	if raw := strings.TrimSpace(v.Get("allow_cross_project")); raw != "" {
+		allow := queryBool(r, "allow_cross_project")
+		req.Options.AllowCrossProject = &allow
+	}
+	return s.svc.Suggest(r.Context(), actorFrom(r), req)
+}
+
 func (s *Server) agentTakeKey(w http.ResponseWriter, r *http.Request) (any, error) {
 	var in struct {
 		Agent        string `json:"agent"`
