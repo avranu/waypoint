@@ -104,7 +104,7 @@ func TestNonClaudeHookTransitionsToIdleAndDoesNotTriggerUnregisteredDrops(t *tes
 			base: ts.URL,
 			http: &http.Client{Transport: headerTransport{
 				"X-Waypoint-Agent":       "google/antigravity",
-				"X-Waypoint-Machine":     "chiron",
+				"X-Waypoint-Machine":     "runner1",
 				"X-Waypoint-Session":     sid,
 				"X-Waypoint-Session-CLI": "antigravity",
 				"X-Waypoint-Cwd":         "/work/app",
@@ -112,17 +112,17 @@ func TestNonClaudeHookTransitionsToIdleAndDoesNotTriggerUnregisteredDrops(t *tes
 			token: tok,
 		}
 		if code := hc.json("POST", "/api/v1/sessions/hook", map[string]any{"events": []map[string]any{
-			{"event": "SessionStart", "session_id": sid, "machine": "chiron", "cli": "antigravity", "cwd": "/work/app", "model": "gemini-4-neon", "at": past - 1000},
+			{"event": "SessionStart", "session_id": sid, "machine": "runner1", "cli": "antigravity", "cwd": "/work/app", "model": "gemini-4-neon", "at": past - 1000},
 		}}, nil); code != 200 {
 			t.Fatalf("SessionStart #%d: %d", i, code)
 		}
 		if code := hc.json("POST", "/api/v1/sessions/hook", map[string]any{"events": []map[string]any{
-			{"event": "Stop", "session_id": sid, "machine": "chiron", "cli": "antigravity", "cwd": "/work/app", "at": past},
+			{"event": "Stop", "session_id": sid, "machine": "runner1", "cli": "antigravity", "cwd": "/work/app", "at": past},
 		}}, nil); code != 200 {
 			t.Fatalf("Stop #%d: %d", i, code)
 		}
 		if i == 0 {
-			page, err := svc.ListAgentSessions(ctx, dev, core.AgentSessionQuery{Machine: "chiron", Limit: 10})
+			page, err := svc.ListAgentSessions(ctx, dev, core.AgentSessionQuery{Machine: "runner1", Limit: 10})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -145,7 +145,7 @@ func TestNonClaudeHookTransitionsToIdleAndDoesNotTriggerUnregisteredDrops(t *tes
 		base: ts.URL,
 		http: &http.Client{Transport: headerTransport{
 			"X-Waypoint-Agent":       "google/antigravity",
-			"X-Waypoint-Machine":     "chiron",
+			"X-Waypoint-Machine":     "runner1",
 			"X-Waypoint-Session":     "ag-fresh-write-71",
 			"X-Waypoint-Session-CLI": "antigravity",
 			"X-Waypoint-Cwd":         "/work/app",

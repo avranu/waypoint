@@ -595,7 +595,7 @@ func TestEnsureCLISessionExcludesIdleAndStaleNonClaudeSessions(t *testing.T) {
 			seen = staleAtBoundaryMS
 		}
 		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
-			VALUES (?, 'chiron', ?, 'antigravity', 'google/antigravity', '/work/app', 'working', ?, ?, 'yours')`,
+			VALUES (?, 'runner1', ?, 'antigravity', 'google/antigravity', '/work/app', 'working', ?, ?, 'yours')`,
 			a.admin.User.ID, fmt.Sprintf("ag-stale-%d", i), seen-60_000, seen); err != nil {
 			t.Fatal(err)
 		}
@@ -608,22 +608,22 @@ func TestEnsureCLISessionExcludesIdleAndStaleNonClaudeSessions(t *testing.T) {
 	for i := range 5 {
 		cid := fmt.Sprintf("ag-hook-stopped-%d", i)
 		if _, err := a.s.SessionHook(a.ctx, hookActor, []HookEvent{
-			{Event: "SessionStart", SessionID: cid, Machine: "chiron", CLI: "antigravity", Cwd: "/work/app", At: recentMS - 5000},
-			{Event: "Stop", SessionID: cid, Machine: "chiron", CLI: "antigravity", Cwd: "/work/app", At: recentMS},
+			{Event: "SessionStart", SessionID: cid, Machine: "runner1", CLI: "antigravity", Cwd: "/work/app", At: recentMS - 5000},
+			{Event: "Stop", SessionID: cid, Machine: "runner1", CLI: "antigravity", Cwd: "/work/app", At: recentMS},
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := range maxActiveCLISessionsPerUser {
 		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
-			VALUES (?, 'chiron', ?, 'antigravity', 'google/antigravity', '/work/app', 'idle', ?, ?, 'yours')`,
+			VALUES (?, 'runner1', ?, 'antigravity', 'google/antigravity', '/work/app', 'idle', ?, ?, 'yours')`,
 			a.admin.User.ID, fmt.Sprintf("ag-idle-%d", i), recentMS-60_000, recentMS); err != nil {
 			t.Fatal(err)
 		}
 	}
 	for i := range 10 {
 		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
-			VALUES (?, 'chiron', ?, 'claude', 'anthropic/claude-code', '/work/app', 'working', ?, ?, 'yours')`,
+			VALUES (?, 'runner1', ?, 'claude', 'anthropic/claude-code', '/work/app', 'working', ?, ?, 'yours')`,
 			a.admin.User.ID, fmt.Sprintf("claude-active-%d", i), nowMS, nowMS); err != nil {
 			t.Fatal(err)
 		}
@@ -632,7 +632,7 @@ func TestEnsureCLISessionExcludesIdleAndStaleNonClaudeSessions(t *testing.T) {
 	// A new Antigravity session must register cleanly and hold wp ship for
 	// pre-PR adversarial review (not hit the 64-session cap).
 	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
-	sid := a.s.EnsureCLISession(a.ctx, ag, "ag-fresh-1", "chiron", "antigravity", "/work/app")
+	sid := a.s.EnsureCLISession(a.ctx, ag, "ag-fresh-1", "runner1", "antigravity", "/work/app")
 	if sid == 0 || ag.SessionErr != "" {
 		t.Fatalf("EnsureCLISession blocked by idle/stale sessions: sid=%d err=%q", sid, ag.SessionErr)
 	}
@@ -671,7 +671,7 @@ func TestEnsureCLISessionExcludesIdleAndStaleNonClaudeSessions(t *testing.T) {
 			seen = justActiveMS
 		}
 		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
-			VALUES (?, 'chiron', ?, 'codex', 'openai/codex', '/work/app', ?, ?, ?, 'yours')`,
+			VALUES (?, 'runner1', ?, 'codex', 'openai/codex', '/work/app', ?, ?, ?, 'yours')`,
 			a.admin.User.ID, fmt.Sprintf("codex-active-%d", i), state, seen, seen); err != nil {
 			t.Fatal(err)
 		}
@@ -679,7 +679,7 @@ func TestEnsureCLISessionExcludesIdleAndStaleNonClaudeSessions(t *testing.T) {
 
 	// 65th genuinely active non-Claude session must be rejected.
 	over := &Actor{User: a.admin.User, Agent: "google/antigravity"}
-	if got := a.s.EnsureCLISession(a.ctx, over, "ag-over-active-cap", "chiron", "antigravity", "/work/app"); got != 0 {
+	if got := a.s.EnsureCLISession(a.ctx, over, "ag-over-active-cap", "runner1", "antigravity", "/work/app"); got != 0 {
 		t.Fatalf("expected 65th active non-Claude session to hit cap, got sid=%d", got)
 	}
 	if !strings.Contains(strings.ToLower(over.SessionErr), "session limit") || !strings.Contains(over.SessionErr, "30m") {
@@ -689,7 +689,7 @@ func TestEnsureCLISessionExcludesIdleAndStaleNonClaudeSessions(t *testing.T) {
 	// An already-registered session still refreshes even while at the 64-session
 	// cap (after its 5m cache expires).
 	a.setClock(now.Add(6 * time.Minute))
-	if got := a.s.EnsureCLISession(a.ctx, ag, "ag-fresh-1", "chiron", "antigravity", "/work/app"); got != sid || ag.SessionErr != "" {
+	if got := a.s.EnsureCLISession(a.ctx, ag, "ag-fresh-1", "runner1", "antigravity", "/work/app"); got != sid || ag.SessionErr != "" {
 		t.Fatalf("existing session refresh at cap failed: got=%d want=%d err=%q", got, sid, ag.SessionErr)
 	}
 
@@ -697,7 +697,7 @@ func TestEnsureCLISessionExcludesIdleAndStaleNonClaudeSessions(t *testing.T) {
 	// register again without any manual cleanup.
 	a.setClock(now.Add(sessionIdleAfter + time.Minute))
 	recovered := &Actor{User: a.admin.User, Agent: "google/antigravity"}
-	if got := a.s.EnsureCLISession(a.ctx, recovered, "ag-after-idle", "chiron", "antigravity", "/work/app"); got == 0 || recovered.SessionErr != "" {
+	if got := a.s.EnsureCLISession(a.ctx, recovered, "ag-after-idle", "runner1", "antigravity", "/work/app"); got == 0 || recovered.SessionErr != "" {
 		t.Fatalf("EnsureCLISession failed after active sessions went idle: got=%d err=%q", got, recovered.SessionErr)
 	}
 }
@@ -710,18 +710,18 @@ func TestEnsureCLISessionRevivalAndDailyCreationBounds(t *testing.T) {
 	nowMS := now.UnixMilli()
 	for i := range maxActiveCLISessionsPerUser {
 		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
-			VALUES (?, 'chiron', ?, 'codex', 'openai/codex', '/w', 'working', ?, ?, 'yours')`,
+			VALUES (?, 'runner1', ?, 'codex', 'openai/codex', '/w', 'working', ?, ?, 'yours')`,
 			a.admin.User.ID, fmt.Sprintf("active-%d", i), nowMS, nowMS); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
-		VALUES (?, 'chiron', 'idle-one', 'codex', 'openai/codex', '/w', 'idle', ?, ?, 'yours')`,
+		VALUES (?, 'runner1', 'idle-one', 'codex', 'openai/codex', '/w', 'idle', ?, ?, 'yours')`,
 		a.admin.User.ID, nowMS, nowMS); err != nil {
 		t.Fatal(err)
 	}
 	ag := &Actor{User: a.admin.User, Agent: "openai/codex"}
-	if got := a.s.EnsureCLISession(a.ctx, ag, "idle-one", "chiron", "codex", "/w"); got != 0 || !strings.Contains(ag.SessionErr, "session limit") {
+	if got := a.s.EnsureCLISession(a.ctx, ag, "idle-one", "runner1", "codex", "/w"); got != 0 || !strings.Contains(ag.SessionErr, "session limit") {
 		t.Fatalf("revival past the cap: sid=%d err=%q, want 0 and the cap notice", got, ag.SessionErr)
 	}
 	var st string
@@ -734,11 +734,11 @@ func TestEnsureCLISessionRevivalAndDailyCreationBounds(t *testing.T) {
 
 	// A read (SessionForHeader) caches the idle row's id; a write right after
 	// must still go through the cap, not reuse that lookup-only entry.
-	if got := a.s.SessionForHeader(a.ctx, a.admin.User.ID, "idle-one", "chiron"); got == 0 {
+	if got := a.s.SessionForHeader(a.ctx, a.admin.User.ID, "idle-one", "runner1"); got == 0 {
 		t.Fatal("SessionForHeader didn't find the idle row")
 	}
 	ag2 := &Actor{User: a.admin.User, Agent: "openai/codex"}
-	if got := a.s.EnsureCLISession(a.ctx, ag2, "idle-one", "chiron", "codex", "/w"); got != 0 || !strings.Contains(ag2.SessionErr, "session limit") {
+	if got := a.s.EnsureCLISession(a.ctx, ag2, "idle-one", "runner1", "codex", "/w"); got != 0 || !strings.Contains(ag2.SessionErr, "session limit") {
 		t.Fatalf("write after a cached read skipped the cap: sid=%d err=%q", got, ag2.SessionErr)
 	}
 
@@ -747,7 +747,7 @@ func TestEnsureCLISessionRevivalAndDailyCreationBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	ag3 := &Actor{User: a.admin.User, Agent: "openai/codex"}
-	if got := a.s.EnsureCLISession(a.ctx, ag3, "idle-one", "chiron", "codex", "/w"); got == 0 || ag3.SessionErr != "" {
+	if got := a.s.EnsureCLISession(a.ctx, ag3, "idle-one", "runner1", "codex", "/w"); got == 0 || ag3.SessionErr != "" {
 		t.Fatalf("revival under the cap: sid=%d err=%q", got, ag3.SessionErr)
 	}
 	if err := a.s.db.W.QueryRow(`SELECT state FROM agent_sessions WHERE cli_id = 'idle-one'`).Scan(&st); err != nil {
@@ -763,13 +763,13 @@ func TestEnsureCLISessionRevivalAndDailyCreationBounds(t *testing.T) {
 	}
 	for i := 0; i < maxCLISessionsCreatedPerDay; i++ {
 		if _, err := a.s.db.W.Exec(`INSERT OR IGNORE INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
-			VALUES (?, 'chiron', ?, 'codex', 'openai/codex', '/w', 'idle', ?, ?, 'yours')`,
+			VALUES (?, 'runner1', ?, 'codex', 'openai/codex', '/w', 'idle', ?, ?, 'yours')`,
 			a.admin.User.ID, fmt.Sprintf("bulk-%d", i), nowMS, nowMS); err != nil {
 			t.Fatal(err)
 		}
 	}
 	over := &Actor{User: a.admin.User, Agent: "openai/codex"}
-	if got := a.s.EnsureCLISession(a.ctx, over, "one-too-many", "chiron", "codex", "/w"); got != 0 || !strings.Contains(over.SessionErr, "new sessions in 24h") {
+	if got := a.s.EnsureCLISession(a.ctx, over, "one-too-many", "runner1", "codex", "/w"); got != 0 || !strings.Contains(over.SessionErr, "new sessions in 24h") {
 		t.Fatalf("daily creation bound not enforced: sid=%d err=%q", got, over.SessionErr)
 	}
 }
