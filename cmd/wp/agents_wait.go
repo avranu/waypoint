@@ -124,22 +124,22 @@ func cmdAgentsWait(c *cli, args []string) error {
 	}
 	sort.Slice(targets, func(i, j int) bool { return targets[i].Since.Before(targets[j].Since) })
 	d := waitDeps{now: time.Now, sleep: time.Sleep, seen: func() { c.noteWaitingSeen(session) }, live: func() (map[string]liveAgent, bool) {
-		var s State
-		if c.dir == "" {
-			s = c.state
-		} else if readJSON(filepath.Join(c.dir, "state.json"), &s) != nil {
+		var out map[string]liveAgent
+		if err := c.readStateErr(func(s *State) {
+			if session == "" {
+				out = map[string]liveAgent{}
+				for sid := range s.Agents {
+					for id, a := range s.liveIDs(sid, time.Now()) {
+						out[id] = a
+					}
+				}
+				return
+			}
+			out = s.liveIDs(session, time.Now())
+		}); err != nil {
 			return nil, false
 		}
-		if session == "" {
-			all := map[string]liveAgent{}
-			for sid := range s.Agents {
-				for id, a := range s.liveIDs(sid, time.Now()) {
-					all[id] = a
-				}
-			}
-			return all, true
-		}
-		return s.liveIDs(session, time.Now()), true
+		return out, true
 	}}
 	done, pending := waitForRuns(targets, *timeout, agentsWaitPoll, d)
 	for _, r := range done {
@@ -162,10 +162,12 @@ func (c *cli) settleStarts(session, agent string, st State, timeout time.Duratio
 	deadline := time.Now().Add(min(timeout, reserveTTL+agentsWaitPoll))
 	for st.pendingStarts(session, agent, time.Now()) > 0 && time.Now().Before(deadline) {
 		time.Sleep(agentsWaitPoll)
-		var s State
 		if c.dir == "" {
-			s = c.state
-		} else if readJSON(filepath.Join(c.dir, "state.json"), &s) != nil {
+			st = c.snapshotState()
+			continue
+		}
+		var s State
+		if readJSON(filepath.Join(c.dir, "state.json"), &s) != nil {
 			break
 		}
 		st = s

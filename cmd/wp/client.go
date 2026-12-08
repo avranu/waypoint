@@ -133,10 +133,10 @@ func (c *cli) sendTimeout(ctx context.Context, timeout time.Duration, method, pa
 	}
 	hc := httpClient
 	switch {
-	case timeout > 0:
-		hc = &http.Client{Timeout: timeout}
 	case c.hookTimeout > 0:
 		hc = &http.Client{Timeout: c.hookTimeout}
+	case timeout > 0:
+		hc = &http.Client{Timeout: timeout}
 	case c.longPoll > 0:
 		hc = &http.Client{Timeout: c.longPoll}
 	}

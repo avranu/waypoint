@@ -50,16 +50,13 @@ func (c *cli) isPastedPrompt(session, prompt string) bool {
 	if session == "" {
 		return false
 	}
-	var st State
-	if c.dir != "" {
-		st = c.loadState()
-	} else {
-		c.stateMu.Lock()
-		st = c.state
-		c.stateMu.Unlock()
-	}
-	p := st.Pasted[session]
-	return p != nil && p.Sum == promptSum(prompt) && time.Since(p.At) <= pastedKeep
+	sum := promptSum(prompt)
+	var matched bool
+	c.readState(func(st *State) {
+		p := st.Pasted[session]
+		matched = p != nil && p.Sum == sum && time.Since(p.At) <= pastedKeep
+	})
+	return matched
 }
 
 // pastedPromptKey: the task autopilot pasted prompt for, when prompt, sent
@@ -68,15 +65,11 @@ func (c *cli) pastedPromptKey(session, prompt string) (string, bool) {
 	if session == "" {
 		return "", false
 	}
-	var st State
-	if c.dir != "" {
-		st = c.loadState()
-	} else {
-		c.stateMu.Lock()
-		st = c.state
-		c.stateMu.Unlock()
-	}
-	if st.Pasted[session] == nil {
+	var has bool
+	c.readState(func(st *State) {
+		has = st.Pasted[session] != nil
+	})
+	if !has {
 		return "", false
 	}
 	var key string
@@ -240,29 +233,25 @@ func (c *cli) takeRunnerMessage(session, prompt string) bool {
 	if session == "" {
 		return false
 	}
-	var st State
-	if c.dir != "" {
-		st = c.loadState()
-	} else {
-		c.stateMu.Lock()
-		st = c.state
-		c.stateMu.Unlock()
-	}
-	if len(st.Posted[session]) == 0 {
-		return false
-	}
 	sum := promptSum(prompt)
 	now := time.Now()
-	// Records a hook already matched behind a busy lock are used up.
-	_, ts := c.pendingPostedTaken()
-	for _, t := range ts {
-		if t.Session == session {
-			usePosted(&st, session, t.Sum, now)
+	var matched bool
+	c.readState(func(st *State) {
+		if len(st.Posted[session]) == 0 {
+			return
 		}
-	}
-	if !slices.ContainsFunc(st.Posted[session], func(m postedMessage) bool {
-		return now.Sub(m.At) <= postedKeep && m.Sum == sum
-	}) {
+		// Records a hook already matched behind a busy lock are used up.
+		_, ts := c.pendingPostedTaken()
+		for _, t := range ts {
+			if t.Session == session {
+				usePosted(st, session, t.Sum, now)
+			}
+		}
+		matched = slices.ContainsFunc(st.Posted[session], func(m postedMessage) bool {
+			return now.Sub(m.At) <= postedKeep && m.Sum == sum
+		})
+	})
+	if !matched {
 		return false
 	}
 	// The unlocked read matched, so this is the runner's message whether or

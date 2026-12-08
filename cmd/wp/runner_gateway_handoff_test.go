@@ -628,3 +628,94 @@ func TestGatewayUploadConcurrentWithPoll(t *testing.T) {
 	cancel()
 	wg.Wait()
 }
+
+// Audit 3281.1 & 3281.2: with c.dir == "", in-memory state mutations and
+// concurrent pasted/posted/gate-queue readers must not race on State maps.
+func TestCLIStateConcurrentInMemory(t *testing.T) {
+	c := &cli{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			c.notePastedPrompt("s1", "WP-1", "hello world")
+			_ = c.noteRunnerMessage("s1", "msg body")
+			_ = c.updateState(func(s *State) {
+				if s.Agents == nil {
+					s.Agents = map[string]map[string]liveAgent{}
+				}
+				if s.Agents["s1"] == nil {
+					s.Agents["s1"] = map[string]liveAgent{}
+				}
+				s.Agents["s1"]["a1"] = liveAgent{Since: time.Now()}
+				if s.Reserved == nil {
+					s.Reserved = map[string][]reservation{}
+				}
+				s.Reserved["s1"] = []reservation{{At: time.Now()}}
+			})
+		}
+		cancel()
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for ctx.Err() == nil {
+			_ = c.isPastedPrompt("s1", "hello world")
+			_, _ = c.pastedPromptKey("s1", "hello world")
+			_ = c.takeRunnerMessage("s1", "msg body")
+		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for ctx.Err() == nil {
+			now := time.Now()
+			_, _ = c.liveCount("s1", now)
+			_ = c.chainBlocked("s1", "a1", now)
+		}
+	}()
+	wg.Wait()
+}
+
+// Audit 3281.3: cli.hookTimeout retains precedence over sendTimeout's per-call
+// upload timeout, matching the previous c.longPoll fallback order.
+func TestGatewayUploadHonorsHookTimeout(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "wp_test")
+
+	p := newTestProc(t)
+	p.c.agent = "none"
+	p.c.hookTimeout = 80 * time.Millisecond
+
+	archive, err := os.CreateTemp(t.TempDir(), "repo-*.tar.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	if _, err := archive.WriteString("fake"); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	_, err = p.gatewayUpload(context.Background(), "/api/v1/runner/jobs/1/gateway", "Audit.", archive, 4)
+	if err == nil {
+		t.Fatal("expected gatewayUpload to fail when hookTimeout expires")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("gatewayUpload took %s; hookTimeout (80ms) was ignored", elapsed)
+	}
+}

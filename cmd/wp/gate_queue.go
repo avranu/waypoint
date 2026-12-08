@@ -106,13 +106,11 @@ func (q slotQueue) run() queueResult {
 // the state lock (the file is replaced whole, never edited in place). !ok when
 // it can't be read: an unreadable table must not release a waiter.
 func (c *cli) liveCount(session string, now time.Time) (int, bool) {
-	var s State
-	if c.dir == "" {
-		s = c.state
-	} else if err := readJSON(filepath.Join(c.dir, "state.json"), &s); err != nil {
+	var n int
+	if err := c.readStateErr(func(s *State) { n = s.slotsUsed(session, now) }); err != nil {
 		return 0, false
 	}
-	return s.slotsUsed(session, now), true
+	return n, true
 }
 
 // chainBlocked says whether the slots of session are all held by caller and
@@ -122,13 +120,11 @@ func (c *cli) liveCount(session string, now time.Time) (int, bool) {
 // its Agent call returns, so it is not known while the caller runs. Read
 // without the state lock, like liveCount.
 func (c *cli) chainBlocked(session, caller string, now time.Time) bool {
-	var s State
-	if c.dir == "" {
-		s = c.state
-	} else if err := readJSON(filepath.Join(c.dir, "state.json"), &s); err != nil {
+	var blocked bool
+	if err := c.readStateErr(func(s *State) { blocked = s.onlyHeldBy(session, map[string]bool{caller: true}, now) }); err != nil {
 		return false
 	}
-	return s.onlyHeldBy(session, map[string]bool{caller: true}, now)
+	return blocked
 }
 
 // onlyHeldBy says whether every slot counted by slotsUsed is held by an agent

@@ -399,8 +399,11 @@ func writeJSON(path string, v any) error {
 
 // cli carries settings and output for one invocation.
 type cli struct {
-	dir           string
-	cfg           Config
+	dir string
+	cfg Config
+	// stateMu guards in-memory c.state for multi-goroutine *cli callers
+	// (runner, gateway, gate queue, pasted/posted helpers). Single-command
+	// CLI/hook invocations run sequentially on one goroutine.
 	stateMu       sync.Mutex
 	state         State
 	out           io.Writer
@@ -445,6 +448,51 @@ func (c *cli) loadState() State {
 		return State{}
 	}
 	return s
+}
+
+// readState invokes fn with the current State. When c.dir != "", it reads a
+// fresh snapshot from state.json; when c.dir == "", it holds c.stateMu across
+// fn so in-place map mutations in changeState cannot race with readers.
+func (c *cli) readState(fn func(*State)) {
+	if c.dir != "" {
+		st := c.loadState()
+		fn(&st)
+		return
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	fn(&c.state)
+}
+
+// readStateErr is readState that returns any state.json read/parse error
+// without invoking fn, rather than substituting an empty State.
+func (c *cli) readStateErr(fn func(*State)) error {
+	if c.dir != "" {
+		var st State
+		if err := readJSON(filepath.Join(c.dir, "state.json"), &st); err != nil {
+			return err
+		}
+		fn(&st)
+		return nil
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	fn(&c.state)
+	return nil
+}
+
+// snapshotState returns an independent deep copy of c.state under c.stateMu
+// (used when c.dir == "" and a caller needs a State value after unlocking).
+func (c *cli) snapshotState() State {
+	c.stateMu.Lock()
+	b, err := json.Marshal(c.state)
+	c.stateMu.Unlock()
+	if err != nil {
+		return State{}
+	}
+	var out State
+	_ = json.Unmarshal(b, &out)
+	return out
 }
 
 // updateState re-reads the state, applies change and saves it, under a
