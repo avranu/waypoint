@@ -32,7 +32,8 @@ import { assistantsQuery, queueAssistantAsk } from '@/lib/assistant'
 import { q, useSavePrefs, useTimer } from '@/lib/queries'
 import { useDebounced } from '@/lib/hooks'
 import { pagesQuery } from '@/lib/pages'
-import { searchAllQuery } from '@/lib/knowledge'
+import { hasFilters, searchAllQuery } from '@/lib/knowledge'
+import { filterAndRankItems, parseSearchQuery, scoreMatch } from '@/lib/searchMatch'
 import { KindIcon } from '@/components/knowledge'
 import type { Issue, SearchHit } from '@/lib/types'
 import { setTheme } from '@/lib/theme'
@@ -114,17 +115,32 @@ function Palette({
   }
   const assistants = (useQuery(assistantsQuery()).data ?? []).filter((a) => a.mine)
   const chatEnabled = useQuery(q.chatConfig()).data?.enabled ?? false
-  const search = useQuery({
-    ...q.search(debounced || 'is:open order:-updated', {
-      limit: debounced ? 30 : 8,
+  const useWQL = hasFilters(debounced)
+  const wqlSearch = useQuery({
+    ...q.search(debounced, {
+      limit: 30,
       order: 'updated',
       near,
     }),
+    enabled: useWQL,
     placeholderData: (p) => p,
   })
-  const results = search.data
+  const suggestSearch = useQuery({
+    ...q.suggest({
+      q: debounced,
+      mode: 'general',
+      project: near,
+      limit: debounced ? 30 : 8,
+    }),
+    enabled: !useWQL,
+    placeholderData: (p) => p,
+  })
+  const matchedIssues = useWQL
+    ? (wqlSearch.data?.issues ?? [])
+    : (suggestSearch.data?.items ?? []).flatMap((it) => (it.issue ? [it.issue] : []))
+  const issuePlaceholder = useWQL ? wqlSearch.isPlaceholderData : suggestSearch.isPlaceholderData
 
-  const pageText = debounced.includes(':') ? '' : debounced
+  const pageText = useWQL ? '' : debounced
   const pages = useQuery({ ...pagesQuery({ q: pageText }), enabled: !!pageText }).data
   const knowledgeQ = useQuery({
     ...searchAllQuery({ q: pageText, kinds: 'requests,pages,design,glossary', near, limit: 6 }),
@@ -134,15 +150,15 @@ function Palette({
   const knowledge = knowledgeQ.data
   const settled =
     debounced === text.trim() &&
-    !search.isPlaceholderData &&
+    !issuePlaceholder &&
     !(pageText.length > 1 && knowledgeQ.isPlaceholderData)
   const enterLater = useRef(false)
 
   const go = (to: string, params?: Record<string, string>) => () =>
     navigate({ to, params } as never)
   const items = useMemo<Item[]>(() => {
-    const t = text.trim().toLowerCase()
-    const match = (s: string) => !t || s.toLowerCase().includes(t)
+    const plan = parseSearchQuery(text)
+    const match = (s: string) => !plan.expr || scoreMatch(plan, s) >= 0
     const out: Item[] = []
     const named = new Set<string>()
     for (const h of (pageText && knowledge?.exact) || []) {
@@ -151,7 +167,7 @@ function Palette({
       named.add(key)
       out.push(matchItem(h, go))
     }
-    for (const i of results?.issues ?? []) {
+    for (const i of matchedIssues) {
       if (named.has('issue:' + i.id)) continue
       out.push({
         id: 'issue:' + i.key,
@@ -331,17 +347,19 @@ function Palette({
           ]
         : []),
     ]
-    for (const p of projects) {
-      if (match(p.name + ' ' + p.key))
-        out.push({
-          id: 'p:' + p.key,
-          group: 'Projects',
-          label: p.name,
-          text: p.name,
-          icon: <ProjectIcon icon={p.icon} color={p.color} name={p.name} size={16} />,
-          hint: <span className="text-xs text-subtle">{p.key}</span>,
-          run: go('/p/$key/board', { key: p.key }),
-        })
+    for (const p of filterAndRankItems(projects, text, (p) => ({
+      label: p.name,
+      keywords: p.key,
+    }))) {
+      out.push({
+        id: 'p:' + p.key,
+        group: 'Projects',
+        label: p.name,
+        text: p.name,
+        icon: <ProjectIcon icon={p.icon} color={p.color} name={p.name} size={16} />,
+        hint: <span className="text-xs text-subtle">{p.key}</span>,
+        run: go('/p/$key/board', { key: p.key }),
+      })
     }
     let pageCount = 0
     for (const pg of (pageText && pages) || []) {
@@ -424,19 +442,20 @@ function Palette({
         })
       }
     }
-    for (const v of views)
-      if (match(v.name))
-        out.push({
-          id: 'v:' + v.id,
-          group: 'Views',
-          label: v.name,
-          text: v.name,
-          icon: <Bookmark />,
-          run: go('/views/$id', { id: String(v.id) }),
-        })
-    for (const a of actions)
-      if (match(a.text + ' ' + (typeof a.label === 'string' ? a.label : '')))
-        out.push({ ...a, group: 'Actions' })
+    for (const v of filterAndRankItems(views, text, (v) => ({ label: v.name })))
+      out.push({
+        id: 'v:' + v.id,
+        group: 'Views',
+        label: v.name,
+        text: v.name,
+        icon: <Bookmark />,
+        run: go('/views/$id', { id: String(v.id) }),
+      })
+    for (const a of filterAndRankItems(actions, text, (a) => ({
+      label: typeof a.label === 'string' ? a.label : a.text,
+      keywords: a.text,
+    })))
+      out.push({ ...a, group: 'Actions' })
     for (const a of assistants) {
       const ask = text.trim()
       if (ask && !ask.includes(':'))
@@ -475,7 +494,7 @@ function Palette({
       )
     return out
   }, [
-    results,
+    matchedIssues,
     projects,
     views,
     pages,
