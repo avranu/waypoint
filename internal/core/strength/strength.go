@@ -1,6 +1,7 @@
-// Package strength orders the Claude models an agent can run as, so one
-// agent's verdict on another's finding can be held to the finder's strength.
-// It needs nothing from package core.
+// Package strength orders the models an agent can run as across supported
+// providers (Claude, Gemini/Antigravity, Grok, OpenAI/Codex, DeepSeek Flash),
+// so one agent's verdict on another's finding can be held to the finder's
+// strength (WP:R-569, WP-1825, WP-2228). It needs nothing from package core.
 package strength
 
 import (
@@ -14,25 +15,45 @@ import (
 // Efforts are the reasoning levels, weakest first.
 var Efforts = []string{"low", "medium", "high", "xhigh", "max"}
 
-// tiers are the families, weakest first; fable and mythos share one.
-var tiers = [][]string{{"haiku"}, {"sonnet"}, {"opus"}, {"fable", "mythos"}}
+// tiers are the ranked families, weakest first; families within a tier are
+// treated as comparable in capability (with version compared only within the
+// same provider lineage, and reasoning effort compared across any pair in the
+// same tier).
+//
+// Tier 1 (fast/small):  haiku, gemini-flash, gpt-mini, gpt-oss, grok-mini, o-mini, deepseek-flash
+// Tier 2 (mid/pro):     sonnet, gemini-carbon, gemini-argon, gemini-orchestrator, gemini-pro, grok, gpt-4
+// Tier 3 (flagship):    opus, gemini-neon, gemini-hydrogen, gpt (GPT-5+ / Codex), o-series (o3/o4)
+// Tier 4 (apex):        fable, mythos
+var tiers = [][]string{
+	{"haiku", "gemini-flash", "gpt-mini", "gpt-oss", "grok-mini", "o-mini", "deepseek-flash"},
+	{"sonnet", "gemini-carbon", "gemini-argon", "gemini-orchestrator", "gemini-pro", "grok", "gpt-4"},
+	{"opus", "gemini-neon", "gemini-hydrogen", "gpt", "o-series"},
+	{"fable", "mythos"},
+}
 
-// families are the names Parse looks for, and rank a family's place in the
-// order: both made from tiers, so a family is never in one and not the other.
-var families, rank = func() ([]string, map[string]int) {
-	var fs []string
+// claudeFamilies are the Claude model lines matched by substring.
+var claudeFamilies = []string{"haiku", "sonnet", "opus", "fable", "mythos"}
+
+// rank maps each ranked family to its 1-based tier rank, and lineage maps
+// families whose version numbers are directly comparable (e.g. fable 5.2 vs
+// mythos 5.0). Version numbers are never compared across different providers
+// (e.g. gemini 4 vs opus 5.5).
+var rank, lineage = func() (map[string]int, map[string]string) {
 	r := map[string]int{}
+	l := map[string]string{}
 	for i, tier := range tiers {
 		for _, f := range tier {
-			fs = append(fs, f)
 			r[f] = i + 1
+			l[f] = f
 		}
 	}
-	return fs, r
+	l["fable"] = "claude-apex"
+	l["mythos"] = "claude-apex"
+	return r, l
 }()
 
-// Model is what is known of a model: its family ("" when not one of the
-// Claude families), version (Major 0 when unknown) and effort ("" when
+// Model is what is known of a model: its ranked family ("" when not one of the
+// ordered families), version (Major 0 when unknown) and effort ("" when
 // unknown).
 type Model struct {
 	Name   string
@@ -43,47 +64,176 @@ type Model struct {
 }
 
 var (
-	after  = regexp.MustCompile(`^[\s._-]*(\d{1,2})(?:[\s._-](\d{1,2}))?(?:[^\d]|$)`)
-	before = regexp.MustCompile(`(\d+)[._-](\d{1,2})[\s._-]*$`)
-	// lone is a major version alone before the family (claude-3-opus).
-	dated = regexp.MustCompile(`[\s._-]\d{8}$`)
-	lone  = regexp.MustCompile(`(?:^|[^\d])(\d{1,2})[\s._-]*$`)
+	after       = regexp.MustCompile(`^[\s._-]*v?(\d{1,2})(?:[\s._-](\d{1,2}))?(?:[^\d]|$)`)
+	before      = regexp.MustCompile(`(\d+)[._-](\d{1,2})[\s._-]*$`)
+	dated       = regexp.MustCompile(`[\s._-]\d{8}$`)
+	lone        = regexp.MustCompile(`(?:^|[^\d])(\d{1,2})[\s._-]*$`)
+	bracketSuff = regexp.MustCompile(`\[[^\]]*\]$`)
+	effortSuff  = regexp.MustCompile(`(?:[\s._:-]+)(low|medium|high|xhigh|max)(?:[\s._-]+fast)?$`)
 )
 
 // Parse reads a model name ("claude-sonnet-5-5", "anthropic/claude-code
-// sonnet 5.5", "sonnet") and the effort it runs at, "" when not known.
+// sonnet 5.5", "gemini-4-neon-high", "cursor/grok-4.7-high", "gpt-5.2-codex")
+// and the effort it runs at, "" when not known. When effort is empty or
+// invalid, Parse also extracts a trailing effort suffix from the model name
+// (such as -high, -medium, -low, -xhigh, -max, optionally followed by -fast).
 func Parse(name, effort string) Model {
 	m := Model{Name: strings.TrimSpace(name)}
 	if e := strings.ToLower(strings.TrimSpace(effort)); slices.Contains(Efforts, e) {
 		m.Effort = e
 	}
 	low := strings.ToLower(m.Name)
-	at, fam := -1, ""
-	for _, f := range families {
-		if i := strings.Index(low, f); i >= 0 && (at < 0 || i < at) {
-			at, fam = i, f
+	low = strings.TrimSpace(bracketSuff.ReplaceAllString(low, ""))
+	if g := effortSuff.FindStringSubmatchIndex(low); g != nil {
+		if m.Effort == "" {
+			m.Effort = low[g[2]:g[3]]
 		}
+		low = low[:g[0]]
 	}
+	fam, at, kwLen := matchFamily(low)
 	if fam == "" {
 		return m
 	}
 	m.Family = fam
+	m.Major, m.Minor = parseVersion(low, at, kwLen)
+	// Refine version-dependent OpenAI families: gpt-4* sits in the mid tier
+	// while gpt-5+ / codex sits in the flagship tier; bare "gpt" without a
+	// version or "codex" stays unranked.
+	if fam == "gpt" {
+		switch {
+		case m.Major > 0 && m.Major < 5:
+			m.Family = "gpt-4"
+		case m.Major == 0 && !hasWord(low, "codex"):
+			m.Family = ""
+		}
+	}
+	return m
+}
+
+func matchFamily(low string) (fam string, at, kwLen int) {
+	// 1. Claude families (preserving earliest match order).
+	bestAt, bestFam := -1, ""
+	for _, f := range claudeFamilies {
+		if i := strings.Index(low, f); i >= 0 && (bestAt < 0 || i < bestAt) {
+			bestAt, bestFam = i, f
+		}
+	}
+	if bestFam != "" {
+		return bestFam, bestAt, len(bestFam)
+	}
+	// 2. Gemini / Antigravity families.
+	if i := wordIndex(low, "gemini"); i >= 0 {
+		switch {
+		case hasWord(low, "neon"):
+			return "gemini-neon", i, len("gemini")
+		case hasWord(low, "hydrogen"):
+			return "gemini-hydrogen", i, len("gemini")
+		case hasWord(low, "flash"):
+			return "gemini-flash", i, len("gemini")
+		case hasWord(low, "carbon"):
+			return "gemini-carbon", i, len("gemini")
+		case hasWord(low, "argon"):
+			return "gemini-argon", i, len("gemini")
+		case hasWord(low, "orchestrator"):
+			return "gemini-orchestrator", i, len("gemini")
+		case hasWord(low, "pro"):
+			return "gemini-pro", i, len("gemini")
+		}
+		return "", -1, 0
+	}
+	// 3. Grok families (Cursor / xAI).
+	if i := wordIndex(low, "grok"); i >= 0 {
+		if hasWord(low, "mini") {
+			return "grok-mini", i, len("grok")
+		}
+		return "grok", i, len("grok")
+	}
+	// 4. OpenAI GPT / Codex families.
+	if i := wordIndex(low, "gpt"); i >= 0 {
+		switch {
+		case hasWord(low, "oss"):
+			return "gpt-oss", i, len("gpt")
+		case hasWord(low, "mini") || hasWord(low, "nano"):
+			return "gpt-mini", i, len("gpt")
+		default:
+			return "gpt", i, len("gpt")
+		}
+	}
+	if i := wordIndex(low, "codex"); i >= 0 {
+		if hasWord(low, "mini") || hasWord(low, "nano") {
+			return "gpt-mini", i, len("codex")
+		}
+		return "gpt", i, len("codex")
+	}
+	// 5. OpenAI o-series reasoning models (word-bounded so "nemo3" won't match).
+	for _, tok := range []string{"o4", "o3", "o1"} {
+		if i := wordIndex(low, tok); i >= 0 {
+			if hasWord(low, "mini") {
+				return "o-mini", i, len(tok) - 1 // leave the digit for parseVersion
+			}
+			if tok == "o3" || tok == "o4" {
+				return "o-series", i, len(tok) - 1
+			}
+		}
+	}
+	// 6. DeepSeek Flash (the review floor bar model).
+	if i := wordIndex(low, "deepseek"); i >= 0 && hasWord(low, "flash") {
+		return "deepseek-flash", i, len("deepseek")
+	}
+	return "", -1, 0
+}
+
+func parseVersion(low string, at, kwLen int) (major, minor int) {
 	// A date after the family (claude-3-opus-20240229) isn't a version.
-	tail := low[at+len(fam):]
+	tail := low[at+kwLen:]
 	if d := dated.FindString(tail); d != "" {
 		tail = tail[:len(tail)-len(d)]
 	}
 	if g := after.FindStringSubmatch(tail); g != nil {
-		m.Major, _ = strconv.Atoi(g[1])
-		m.Minor, _ = strconv.Atoi(g[2])
-	} else if g := before.FindStringSubmatch(strings.TrimRight(low[:at], " -_.")); g != nil {
-		m.Major, _ = strconv.Atoi(g[1])
-		m.Minor, _ = strconv.Atoi(g[2])
-	} else if g := lone.FindStringSubmatch(strings.TrimRight(low[:at], " -_.")); g != nil {
-		m.Major, _ = strconv.Atoi(g[1])
+		major, _ = strconv.Atoi(g[1])
+		minor, _ = strconv.Atoi(g[2])
+		return major, minor
 	}
-	return m
+	head := strings.TrimRight(low[:at], " -_.")
+	if g := before.FindStringSubmatch(head); g != nil {
+		major, _ = strconv.Atoi(g[1])
+		minor, _ = strconv.Atoi(g[2])
+		return major, minor
+	}
+	if g := lone.FindStringSubmatch(head); g != nil {
+		major, _ = strconv.Atoi(g[1])
+	}
+	return major, minor
 }
+
+// isWordChar reports whether b is ASCII alphanumeric.
+func isWordChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+// wordIndex returns the last index where word appears in low bounded by
+// non-alphanumeric characters or string ends, or -1. Taking the last match
+// ensures provider prefixes like "gateway/deepseek/deepseek-v4.1-flash" anchor
+// version parsing on the model segment rather than the provider prefix.
+func wordIndex(low, word string) int {
+	best := -1
+	for start := 0; start <= len(low)-len(word); {
+		i := strings.Index(low[start:], word)
+		if i < 0 {
+			break
+		}
+		pos := start + i
+		leftOK := pos == 0 || !isWordChar(low[pos-1])
+		rightOK := pos+len(word) == len(low) || !isWordChar(low[pos+len(word)])
+		if leftOK && rightOK {
+			best = pos
+		}
+		start = pos + 1
+	}
+	return best
+}
+
+func hasWord(low, word string) bool { return wordIndex(low, word) >= 0 }
 
 // Known says whether the family is one of the ordered ones.
 func (m Model) Known() bool { return m.Family != "" }
@@ -119,13 +269,13 @@ const (
 	Weaker  Verdict = "weaker"
 )
 
-// Compare says whether rejecter is as strong as finder, and why. Family
-// decides first, then version, then effort; a version or effort unknown on
-// either side counts as equal for that part. Nothing is known of a model
-// outside the ordered families, so neither side gets the benefit of it: a
-// rejecter outside them is weaker, and a finder outside them (an audit run by
-// another provider, or one whose model wasn't recorded) counts as the
-// strongest family, which only that family may reject.
+// Compare says whether rejecter is as strong as finder, and why. Tier rank
+// decides first, then version (when both belong to the same lineage), then
+// effort; a version or effort unknown on either side counts as equal for that
+// part. Nothing is known of a model outside the ordered families, so neither
+// side gets the benefit of it: a rejecter outside them is weaker, and a finder
+// outside them (an unranked model, or one whose model wasn't recorded) counts
+// as the strongest tier, which only that tier may reject.
 func Compare(rejecter, finder Model) (Verdict, string) {
 	if !rejecter.Known() {
 		if rejecter.Name != "" {
@@ -146,7 +296,7 @@ func Compare(rejecter, finder Model) (Verdict, string) {
 		}
 		return AtLeast, fmt.Sprintf("%s is a stronger family than %s", rejecter.Family, finder.Family)
 	}
-	if rejecter.Major > 0 && finder.Major > 0 {
+	if lineage[rejecter.Family] == lineage[finder.Family] && rejecter.Major > 0 && finder.Major > 0 {
 		r, f := rejecter.Major*100+rejecter.Minor, finder.Major*100+finder.Minor
 		if r < f {
 			return Weaker, fmt.Sprintf("%s is an older version than %s", rejecter, finder)

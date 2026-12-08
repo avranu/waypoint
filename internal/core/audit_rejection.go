@@ -344,7 +344,18 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 			_ = rows.Close()
 		}
 	}
-	return currentVersion(strength.Parse(model, effort)), nil
+	parsed := currentVersion(strength.Parse(model, ""))
+	if effort != "" {
+		e := strings.ToLower(strings.TrimSpace(effort))
+		if eIdx := slices.Index(strength.Efforts, e); eIdx >= 0 {
+			if parsed.Effort == "" {
+				parsed.Effort = e
+			} else if pIdx := slices.Index(strength.Efforts, parsed.Effort); pIdx < 0 || eIdx < pIdx {
+				parsed.Effort = e
+			}
+		}
+	}
+	return parsed, nil
 }
 
 // auditTargetSHA returns the commit SHA an audit read (to_sha when recorded,
