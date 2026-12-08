@@ -761,12 +761,23 @@ func eventPRID(e *Event) int64 {
 }
 
 // babysitEvents are what moves a babysit on: news of its pull request.
-var babysitEvents = []string{EvPRUpdated, EvPRActivity, EvPRReview, EvPRComment, EvPRCI, EvPRReviewGate, EvBotRun, EvCodeAudit, EvExternalPRMerged, EvExternalPROpened, EvExternalPRClosed}
+var babysitEvents = []string{EvPRUpdated, EvPRActivity, EvPRReview, EvPRComment, EvPRCI, EvPRReviewGate, EvBotRun, EvCodeAudit, EvRunnerJobUpdated, EvExternalPRMerged, EvExternalPROpened, EvExternalPRClosed}
 
 // onBabysitEvent looks again at a babysat pull request an event is about.
 func (s *Service) onBabysitEvent(ctx context.Context, e *Event) {
 	if !slices.Contains(babysitEvents, e.Kind) {
 		return
+	}
+	if e.Kind == EvRunnerJobUpdated {
+		if kind, _ := e.Data["kind"].(string); kind != JobAudit {
+			return
+		}
+		if state, _ := e.Data["state"].(string); state != "running" {
+			return
+		}
+		if _, cancel := e.Data["cancel"]; cancel {
+			return
+		}
 	}
 	id := eventPRID(e)
 	if id == 0 && e.Kind == EvBotRun {
@@ -777,6 +788,11 @@ func (s *Service) onBabysitEvent(ctx context.Context, e *Event) {
 	if id == 0 && e.Kind == EvCodeAudit {
 		if audit, ok := e.Data["audit"].(int64); ok {
 			_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(pr_id, 0) FROM code_audits WHERE id = ?`, audit).Scan(&id)
+		}
+	}
+	if id == 0 && e.Kind == EvRunnerJobUpdated {
+		if job, ok := e.Data["job"].(int64); ok && job != 0 {
+			_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(pr_id, 0) FROM code_audits WHERE job_id = ?`, job).Scan(&id)
 		}
 	}
 	if id == 0 {
@@ -790,7 +806,7 @@ func (s *Service) onBabysitEvent(ctx context.Context, e *Event) {
 		s.requestPRSync(id, syncBabysit)
 		return
 	}
-	s.nudgeBabysit(id, e.Kind != EvPRCI && e.Kind != EvPRReviewGate)
+	s.nudgeBabysit(id, e.Kind != EvPRCI && e.Kind != EvPRReviewGate && e.Kind != EvRunnerJobUpdated)
 }
 
 // nudgeBabysit runs a babysit step for a pull request in the background.

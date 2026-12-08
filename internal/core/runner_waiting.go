@@ -377,8 +377,8 @@ func listJobs(nouns []string) string {
 // jobsAhead counts the queued jobs a runner of online takes before j: in
 // j's lane, urgent pull requests' rounds first, then the rounds at the front
 // of a merge line in queuedFrontRounds's order (WP-1618), every other kind
-// before audits, oldest first (claimOrder; the audits of pull requests
-// before other audits is left out).
+// before audits, then armed open-PR audits, unarmed open-PR audits, and other
+// audits, oldest first (claimOrder, WP-2229).
 func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Runner) (int, error) {
 	front, err := s.queuedFrontRounds(ctx, j.OwnerID)
 	if err != nil {
@@ -388,10 +388,10 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 	for i, f := range front {
 		place[f.id] = i
 	}
-	tier := func(audit, urgent bool, id int64) int {
+	tier := func(audit, urgent bool, auditTier int, id int64) int {
 		switch _, isFront := place[id]; {
 		case audit:
-			return 3
+			return 3 + auditTier
 		case urgent:
 			return 0
 		case isFront:
@@ -400,13 +400,14 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 		return 2
 	}
 	var urgent bool
-	// #nosec G202 -- a fixed SQL fragment; values are bound
-	if err := s.db.R.QueryRowContext(ctx, `SELECT `+urgentRoundJob+` FROM runner_jobs WHERE id = ?`, j.ID).Scan(&urgent); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	var myAuditTier int
+	// #nosec G202 -- fixed SQL fragments; values are bound
+	if err := s.db.R.QueryRowContext(ctx, `SELECT `+urgentRoundJob+`, `+auditPriorityTierSQL+` FROM runner_jobs WHERE id = ?`, j.ID).Scan(&urgent, &myAuditTier); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
 	}
-	mine := tier(j.Kind == JobAudit, urgent, j.ID)
-	// #nosec G202 -- a fixed SQL fragment; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, kind, source, label, dir, cli, target_runner_id, `+urgentRoundJob+` FROM runner_jobs
+	mine := tier(j.Kind == JobAudit, urgent, myAuditTier, j.ID)
+	// #nosec G202 -- fixed SQL fragments; values are bound
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, kind, source, label, dir, cli, target_runner_id, `+urgentRoundJob+`, `+auditPriorityTierSQL+` FROM runner_jobs
 		WHERE owner_id = ? AND state = 'queued' AND id != ? ORDER BY id LIMIT 1000`, j.OwnerID, j.ID)
 	if err != nil {
 		return 0, err
@@ -418,10 +419,11 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 		var n jobNeeds
 		var target sql.NullInt64
 		var u bool
-		if err := rows.Scan(&id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &target, &u); err != nil {
+		var aTier int
+		if err := rows.Scan(&id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &target, &u, &aTier); err != nil {
 			return 0, err
 		}
-		t := tier(n.kind == JobAudit, u, id)
+		t := tier(n.kind == JobAudit, u, aTier, id)
 		before := t < mine
 		if t == mine {
 			if t == 1 {

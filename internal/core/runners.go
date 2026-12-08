@@ -946,21 +946,31 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 // claimOrder is the queue a runner takes from, in turn: the rounds of
 // urgent pull requests (WP-686), then the rounds at the front of a merge
 // line, which claimRunnerJob takes by frontRounds, not from this list
-// (WP-1618, WP-ADR149), every kind but audits, then audits of pull
-// requests, then the other audits. Each lists its jobs oldest first; the
-// parameters are the owner, the runner, JobAudit, auditSource, the id to
-// start after and a page size.
+// (WP-1618, WP-ADR149), every kind but audits, then audits of armed open
+// pull requests, then audits of other open pull requests, then every other
+// audit (pre-PR branch audits, closed/merged PR audits, repo audits; WP-356,
+// WP-2229). Each lists its jobs oldest first; the parameters are the owner,
+// the runner, JobAudit, the id to start after and a page size.
 const claimUrgent = 0
+
+const (
+	armedOpenPRAuditWhere = `source = '` + auditSource + `' AND source_id IN (SELECT a.id FROM code_audits a JOIN pull_requests p ON p.id = a.pr_id WHERE p.state IN ('open', 'draft') AND p.superseded_at IS NULL AND p.armed_at IS NOT NULL)`
+	openPRAuditWhere      = `source = '` + auditSource + `' AND source_id IN (SELECT a.id FROM code_audits a JOIN pull_requests p ON p.id = a.pr_id WHERE p.state IN ('open', 'draft') AND p.superseded_at IS NULL AND p.armed_at IS NULL)`
+	anyOpenPRAuditWhere   = `source = '` + auditSource + `' AND source_id IN (SELECT a.id FROM code_audits a JOIN pull_requests p ON p.id = a.pr_id WHERE p.state IN ('open', 'draft') AND p.superseded_at IS NULL)`
+	auditPriorityTierSQL  = `CASE WHEN kind != '` + JobAudit + `' THEN 0 WHEN ` + armedOpenPRAuditWhere + ` THEN 0 WHEN ` + openPRAuditWhere + ` THEN 1 ELSE 2 END`
+)
 
 var claimOrder = []string{
 	claimUrgent: `SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
-		AND kind != ?3 AND ` + urgentRoundJob + ` AND id > ?5 ORDER BY id LIMIT ?6`,
+		AND kind != ?3 AND ` + urgentRoundJob + ` AND id > ?4 ORDER BY id LIMIT ?5`,
 	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
-		AND kind != ?3 AND id > ?5 ORDER BY id LIMIT ?6`,
+		AND kind != ?3 AND id > ?4 ORDER BY id LIMIT ?5`,
 	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
-		AND kind = ?3 AND source = ?4 AND source_id IN (SELECT id FROM code_audits WHERE pr_id IS NOT NULL) AND id > ?5 ORDER BY id LIMIT ?6`,
+		AND kind = ?3 AND ` + armedOpenPRAuditWhere + ` AND id > ?4 ORDER BY id LIMIT ?5`,
 	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
-		AND kind = ?3 AND NOT (source = ?4 AND source_id IN (SELECT id FROM code_audits WHERE pr_id IS NOT NULL)) AND id > ?5 ORDER BY id LIMIT ?6`,
+		AND kind = ?3 AND ` + openPRAuditWhere + ` AND id > ?4 ORDER BY id LIMIT ?5`,
+	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
+		AND kind = ?3 AND NOT (` + anyOpenPRAuditWhere + `) AND id > ?4 ORDER BY id LIMIT ?5`,
 }
 
 // jobFeatureCol is the runner feature a queued job needs beyond its kind,
@@ -984,7 +994,7 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 	}
 	gatewayFull, prepFull := inGateway >= GatewayTasksInFlight, inGateway >= GatewayTasksInFlight-prepAgentReserve
 	for after := int64(0); len(ids) < 10; {
-		rows, err := s.db.R.QueryContext(ctx, q, r.Owner.ID, r.ID, JobAudit, auditSource, after, page)
+		rows, err := s.db.R.QueryContext(ctx, q, r.Owner.ID, r.ID, JobAudit, after, page)
 		if err != nil {
 			return nil, err
 		}

@@ -1954,21 +1954,68 @@ const pairedPeerFinishedSQL = `coalesce((SELECT max(p.finished_at) FROM code_aud
 	AND ((a.request_key LIKE 'pr-audit:%' AND a.request_key NOT LIKE 'pr-audit:%:2' AND p.request_key = a.request_key || ':2')
 		OR (a.request_key LIKE 'pr-audit:%:2' AND p.request_key || ':2' = a.request_key))), 0)`
 
+// auditActiveQueueRecheck is how soon a merge wake re-checks a queued audit
+// that is holding past auditQueueWait because a runner is actively draining
+// its audit queue, so fail-open kicks in promptly if draining stops (WP-2229).
+const auditActiveQueueRecheck = 2 * time.Minute
+
+// auditActiveQueueSQL is true of a queued audit job j whose audit queue is
+// actively draining on an online runner, capped at auditWaitMax from the
+// audit's creation:
+//   - for gateway/audit jobs, another gateway/audit job is actively running on
+//     an online runner AND j's owner has an online gateway-capable runner that
+//     can take j;
+//   - for CLI audit jobs, an online runner of j's owner that can take j is
+//     actively running another audit job on the same CLI.
+//
+// Non-audit jobs (such as a babysit round on a single-slot runner) never match,
+// preserving fail-open for busy runners (WP-356, WP-2229).
+const auditActiveQueueSQL = `(coalesce(j.state, '') = 'queued' AND a.created_at > ? AND (
+	(j.cli = '` + GatewayCLI + `'
+		AND EXISTS (SELECT 1 FROM runner_jobs g JOIN runners gr ON gr.id = g.runner_id
+			WHERE g.state = 'running' AND g.kind = '` + JobAudit + `' AND g.cli = '` + GatewayCLI + `'
+			AND g.started_at > ? AND gr.last_seen_at > ?)
+		AND EXISTS (SELECT 1 FROM runners r
+			WHERE r.owner_id = j.owner_id AND r.last_seen_at > ?
+			AND (j.target_runner_id IS NULL OR j.target_runner_id = r.id)
+			AND (j.label = '' OR instr(r.labels, '"' || j.label || '"') > 0)
+			AND instr(r.features, '"` + FeatureAudit + `"') > 0
+			AND instr(r.features, '"` + FeatureGatewayAudit + `"') > 0))
+	OR (j.cli != '` + GatewayCLI + `'
+		AND EXISTS (SELECT 1 FROM runner_jobs g JOIN runners gr ON gr.id = g.runner_id
+			WHERE g.owner_id = j.owner_id AND g.state = 'running' AND g.kind = '` + JobAudit + `' AND g.cli = j.cli
+			AND g.started_at > ? AND gr.last_seen_at > ?
+			AND (j.target_runner_id IS NULL OR j.target_runner_id = gr.id)
+			AND (j.label = '' OR instr(gr.labels, '"' || j.label || '"') > 0)))
+))`
+
 // auditHoldingSQL is true of a queued or running audit a (its job j) that
 // holds its pull request: bound, in order, to the earliest start of a running
 // job, the earliest creation of an audit no runner has taken (or its paired
-// first-head audit's completion), and the earliest failure whose rerun is
-// still waited for (auditHoldingArgs).
+// first-head audit's completion), the earliest failure whose rerun is still
+// waited for, or a queued job whose audit queue is actively draining on an
+// online runner up to auditWaitMax (auditHoldingArgs).
 const auditHoldingSQL = `((j.state = 'running' AND j.started_at > ?) OR (coalesce(j.state, 'queued') = 'queued' AND max(a.created_at, ` + pairedPeerFinishedSQL + `) > ?)
-	OR EXISTS (SELECT 1 FROM json_each(a.attempts) x WHERE json_extract(x.value, '$.rerun') AND json_extract(x.value, '$.at') > ?))`
+	OR EXISTS (SELECT 1 FROM json_each(a.attempts) x WHERE json_extract(x.value, '$.rerun') AND json_extract(x.value, '$.at') > ?)
+	OR ` + auditActiveQueueSQL + `)`
 
 // auditRerunWait is how long after the failure that queued it a rerun holds
 // the pull request without a runner having taken it: its delay, then as long
 // as a new audit waits for a runner.
 const auditRerunWait = auditRetryStep + auditQueueWait
 
+func auditActiveQueueArgs(now int64) []any {
+	waitCut := now - auditWaitMax.Milliseconds()
+	onlineCut := now - runnerOnlineFor.Milliseconds()
+	return []any{waitCut, waitCut, onlineCut, onlineCut, waitCut, onlineCut}
+}
+
 func auditHoldingArgs(now int64) []any {
-	return []any{now - auditWaitMax.Milliseconds(), now - auditQueueWait.Milliseconds(), now - auditRerunWait.Milliseconds()}
+	return append([]any{
+		now - auditWaitMax.Milliseconds(),
+		now - auditQueueWait.Milliseconds(),
+		now - auditRerunWait.Milliseconds(),
+	}, auditActiveQueueArgs(now)...)
 }
 
 // auditGoing is the pull request's audit that holds the babysitter and the
@@ -2059,12 +2106,16 @@ func (s *Service) roundRunning(ctx context.Context, prID int64) (bool, error) {
 // An audit that is gone has no deadline (nil, nil); a read that failed is an
 // error, so the caller keeps a time to look again (WP-1406).
 func (s *Service) auditDeadline(ctx context.Context, id int64) (*time.Time, error) {
+	now := s.nowMS()
 	var created, peerFinished int64
 	var state string
 	var started, rerun *int64
+	var activeQueue bool
 	err := s.db.R.QueryRowContext(ctx, `SELECT a.created_at, `+pairedPeerFinishedSQL+`, coalesce(j.state, 'queued'), j.started_at,
-		(SELECT max(json_extract(x.value, '$.at')) FROM json_each(a.attempts) x WHERE json_extract(x.value, '$.rerun'))
-		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id WHERE a.id = ?`, id).Scan(&created, &peerFinished, &state, &started, &rerun)
+		(SELECT max(json_extract(x.value, '$.at')) FROM json_each(a.attempts) x WHERE json_extract(x.value, '$.rerun')),
+		coalesce(`+auditActiveQueueSQL+`, 0)
+		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id WHERE a.id = ?`,
+		append(auditActiveQueueArgs(now), id)...).Scan(&created, &peerFinished, &state, &started, &rerun, &activeQueue)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -2074,6 +2125,15 @@ func (s *Service) auditDeadline(ctx context.Context, id int64) (*time.Time, erro
 	at := time.UnixMilli(max(created, peerFinished)).Add(auditQueueWait)
 	if state == "running" && started != nil {
 		at = time.UnixMilli(*started).Add(auditWaitMax)
+	} else if activeQueue {
+		capAt := time.UnixMilli(created).Add(auditWaitMax)
+		recheck := time.UnixMilli(now).Add(auditActiveQueueRecheck)
+		if recheck.After(capAt) {
+			recheck = capAt
+		}
+		if recheck.After(at) {
+			at = recheck
+		}
 	}
 	if rerun != nil {
 		if until := time.UnixMilli(*rerun).Add(auditRerunWait); until.After(at) {
