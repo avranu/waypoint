@@ -61,16 +61,9 @@ func TestPersistenceRule(t *testing.T) {
 						}
 					}
 				}
-				step := min(next-at, 12*h)
-				if c.told < 0 {
-					step = min(step, h)
-				}
-				if int(at/c.step) >= c.fails {
-					if c.told < 0 {
-						step = h
-					} else {
-						step = 6 * h
-					}
+				step := min(next-at, h)
+				if told >= 0 {
+					step = min(next-at, 6*h)
 				}
 				if pre := c.told - 10*time.Minute; c.told > 10*time.Minute && at < pre && at+step > pre {
 					step = pre - at

@@ -416,22 +416,19 @@ func TestPrepFastPathsMatchGeneral(t *testing.T) {
 		}
 	}
 
-	// Compare sampleFlat k==2 Cholesky branch against general Cholesky on the same fit.
+	// Compare sampleFlat k==2 fast path directly against production sampleFlatGeneral on the same fit.
 	f2 := &prepFit{
 		Arms: []string{prepArmChat, prepArmAgent},
 		Mean: []float64{-0.1, 0.2},
 		Cov:  [][]float64{{0.3, 0.05}, {0.05, 0.4}},
 	}
-	got2 := f2.sampleFlat()
-	zs := prepNormals(2)
-	l00 := math.Sqrt(max(f2.Cov[0][0], 1e-12))
-	l10 := f2.Cov[1][0] / l00
-	l11 := math.Sqrt(max(f2.Cov[1][1]-l10*l10, 1e-12))
-	for n := range prepDraws {
-		w0 := f2.Mean[0] + l00*zs[2*n]
-		w1 := f2.Mean[1] + l10*zs[2*n] + l11*zs[2*n+1]
-		if got2[2*n] != w0 || got2[2*n+1] != w1 {
-			t.Fatalf("sampleFlat k==2 draw %d = [%v,%v], want [%v,%v]", n, got2[2*n], got2[2*n+1], w0, w1)
+	gotFast := f2.sampleFlat()
+	gotGen := f2.sampleFlatGeneral(prepNormals(2))
+	if !slices.Equal(gotFast, gotGen) {
+		for n := range len(gotFast) {
+			if gotFast[n] != gotGen[n] {
+				t.Fatalf("sampleFlat k==2 diverged from sampleFlatGeneral at index %d: fast=%v general=%v", n, gotFast[n], gotGen[n])
+			}
 		}
 	}
 

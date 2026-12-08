@@ -519,8 +519,8 @@ func (f *prepFit) sampleFlat() []float64 {
 		return f.draws
 	}
 	zs := prepNormals(k)
-	rows := make([]float64, prepDraws*k)
 	if k == 2 {
+		rows := make([]float64, prepDraws*2)
 		l00 := math.Sqrt(max(f.Cov[0][0], 1e-12))
 		l10 := f.Cov[1][0] / l00
 		l11 := math.Sqrt(max(f.Cov[1][1]-l10*l10, 1e-12))
@@ -533,6 +533,15 @@ func (f *prepFit) sampleFlat() []float64 {
 		f.draws = rows
 		return rows
 	}
+	f.draws = f.sampleFlatGeneral(zs)
+	return f.draws
+}
+
+// sampleFlatGeneral computes correlated posterior draws via general Cholesky
+// decomposition for any arm count k >= 1.
+func (f *prepFit) sampleFlatGeneral(zs []float64) []float64 {
+	k := len(f.Arms)
+	rows := make([]float64, prepDraws*k)
 	l := make([][]float64, k)
 	for i := range k {
 		l[i] = make([]float64, k)
@@ -558,7 +567,6 @@ func (f *prepFit) sampleFlat() []float64 {
 			rows[off+i] = v
 		}
 	}
-	f.draws = rows
 	return rows
 }
 

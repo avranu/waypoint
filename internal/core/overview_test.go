@@ -345,20 +345,35 @@ func TestAgentOverviewIsQuickOnABusyDatabase(t *testing.T) {
 	for n := 0; n < 150; n++ {
 		o.session(fmt.Sprintf("box%d", n%5), fmt.Sprintf("cli-%d", n), fmt.Sprintf("feat/b%d", n%20), "UserPromptSubmit")
 	}
-	var todoStatus int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM statuses WHERE project_id = ? ORDER BY position LIMIT 1`, o.p.ID).Scan(&todoStatus); err != nil {
+	var todoStatus, inProgStatus int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM statuses WHERE project_id = ? AND category = 'todo' ORDER BY position LIMIT 1`, o.p.ID).Scan(&todoStatus); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM statuses WHERE project_id = ? AND category = 'in_progress' ORDER BY position LIMIT 1`, o.p.ID).Scan(&inProgStatus); err != nil {
 		t.Fatal(err)
 	}
 	nowMS := o.clockNow().UnixMilli()
 	if _, err := s.db.W.ExecContext(ctx, `WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x < 300)
 		INSERT INTO issues(project_id, number, type, title, status_id, reporter_id, agent, created_at, updated_at)
-		SELECT ?, x, 'task', 'Issue ' || (x - 1), ?, ?, CASE WHEN (x - 1) % 2 = 0 THEN 'claude' ELSE '' END, ?, ? FROM n`,
-		o.p.ID, todoStatus, o.admin.ID(), nowMS, nowMS); err != nil {
+		SELECT ?, x, 'task', 'Issue ' || (x - 1), CASE WHEN x % 6 = 0 THEN ? ELSE ? END, ?, CASE WHEN (x - 1) % 2 = 0 THEN 'claude' ELSE '' END, ?, ? FROM n`,
+		o.p.ID, inProgStatus, todoStatus, o.admin.ID(), nowMS, nowMS); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO events(issue_id, kind, actor_id, created_at)
 		SELECT id, 'issue.created', ?, ? FROM issues WHERE project_id = ?`,
 		o.admin.ID(), nowMS, o.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO issue_relations(source_id, target_id, kind, created_at)
+		SELECT a.id, b.id, 'blocks', ? FROM issues a JOIN issues b ON b.project_id = a.project_id AND b.number = a.number + 1
+		WHERE a.project_id = ? AND a.number % 10 = 1`,
+		nowMS, o.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+		SELECT id, 'forgejo', 'pull', 'http://f.test/me/app/pulls/' || number, 'me/app', number, 'PR ' || number, 'open', ?
+		FROM issues WHERE project_id = ? AND status_id = ?`,
+		nowMS, o.p.ID, inProgStatus); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.AgentOverview(ctx, o.ana, OverviewQuery{Days: 30}); err != nil {
