@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
@@ -21,7 +23,7 @@ import (
 )
 
 var runnerCmd = &command{
-	name: "runner", group: "Setup", args: "[install|uninstall|status] [FLAGS]",
+	name: "runner", group: "Setup", args: "[install|uninstall|restart|status] [FLAGS]",
 	summary: "run Waypoint's jobs on this machine",
 	about: `Runs in the foreground, registers this machine and takes jobs from
 Waypoint. Only jobs you started (or a rule you own) run on your runners.
@@ -54,6 +56,7 @@ Needs wp auth login first, as you. wp runner install starts it at login
 		"wp runner --allow ~/projects",
 		"wp runner install --allow ~/projects --label gpu",
 		"wp runner --name build-box --label fast --allow /srv/ci --max-jobs 4",
+		"wp runner restart",
 		"wp runner status",
 	},
 	run: cmdRunner,
@@ -65,6 +68,12 @@ func init() {
 			examples: []string{"wp runner install --allow ~/projects", "wp runner install --max-jobs 3"}, run: cmdRunnerInstall},
 		{name: "uninstall", summary: "stop the runner and remove the login service",
 			examples: []string{"wp runner uninstall"}, run: cmdRunnerUninstall},
+		{name: "restart", summary: "restart the installed runner service without changing its settings",
+			about: `Restarts (or starts, if stopped) the already-installed Waypoint runner
+service (systemd user unit waypoint-runner.service on Linux, launchd agent
+org.waypoint.runner on macOS). Takes no service-configuration flags and never
+modifies the unit, --allow directories, or environment.`,
+			examples: []string{"wp runner restart"}, run: cmdRunnerRestart},
 		{name: "status", aliases: []string{"ls"}, summary: "show whether the runner is installed and running",
 			examples: []string{"wp runner status"}, run: cmdRunnerStatus},
 		{name: "trust-pretask", args: "[--repo OWNER/NAME] [--digest SHA256 | --all-commands] [--revoke] [--list]",
@@ -329,10 +338,53 @@ func (p *runnerProc) logf(format string, a ...any) {
 	fmt.Fprintf(p.c.out, "%s %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, a...))
 }
 
-// fatal: errors a retry won't fix (signed out, not allowed, removed).
+// fatal: errors a retry won't fix (bad request, signed out, not allowed).
+// HTTP 404 is intentionally not fatal: proxies and restarting servers can emit
+// transient 404s; confirmed runner deletion uses HTTP 410 Gone with code
+// "runner_removed" (WP-2227).
 func fatal(err error) bool {
 	var ae *apiError
-	return errors.As(err, &ae) && (ae.status == 400 || ae.status == 401 || ae.status == 403 || ae.status == 404)
+	return errors.As(err, &ae) && (ae.status == 400 || ae.status == 401 || ae.status == 403)
+}
+
+// isRunnerRemoved reports whether err carries Waypoint's explicit signal that
+// this runner row was deleted in the database (WP-2227).
+func isRunnerRemoved(err error) bool {
+	if errors.Is(err, errRunnerRemoved) {
+		return true
+	}
+	var ae *apiError
+	return errors.As(err, &ae) && (ae.status == http.StatusGone || ae.status == http.StatusNotFound) && ae.code == "runner_removed"
+}
+
+// confirmedRemoved reports whether err confirms that this runner was deleted
+// in Waypoint. Current servers answer HTTP 410 Gone with code "runner_removed".
+// For older/rolled-back servers that still return HTTP 404 with error
+// "runner not found", re-verify via GET /api/v1/runners before stopping so a
+// transient or proxy 404 never shuts the runner down (WP-2227).
+func (p *runnerProc) confirmedRemoved(ctx context.Context, err error) bool {
+	if isRunnerRemoved(err) {
+		return true
+	}
+	var ae *apiError
+	if !errors.As(err, &ae) || ae.status != http.StatusNotFound || ae.msg != "runner not found" {
+		return false
+	}
+	raw, lerr := p.c.callCtx(ctx, "GET", "/api/v1/runners", nil)
+	trimmed := bytes.TrimSpace(raw)
+	if lerr != nil || len(trimmed) == 0 || trimmed[0] != '[' {
+		return false
+	}
+	var rs []runnerInfo
+	if err := json.Unmarshal(trimmed, &rs); err != nil {
+		return false
+	}
+	for _, r := range rs {
+		if r.ID == p.id {
+			return false
+		}
+	}
+	return true
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {
@@ -620,7 +672,7 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 				err = nil
 				break
 			}
-			if errors.Is(err, errRunnerRemoved) || isNotFound(err) {
+			if p.confirmedRemoved(ctx, err) {
 				p.logf("%v. Stopping.", errRunnerRemoved)
 				err = nil
 				break

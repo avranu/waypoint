@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -444,5 +445,51 @@ func TestRunnerGatewayBodyCapIsTheJobs(t *testing.T) {
 	// Past the job's limit and the prompt's room: cut off before it is read.
 	if code, b := upload(64<<20 + core.GatewayPromptMax + 2<<20); code != 400 || !strings.Contains(b, "too large") {
 		t.Errorf("a body past the job's limit: %d %.200s", code, b)
+	}
+}
+
+// WP-2227: POST /api/v1/runner/poll returns HTTP 410 Gone with code
+// "runner_removed" when the runner row was deleted, while polling another
+// user's runner still returns plain 404 without code "runner_removed".
+func TestRunnerPollRemovedReturns410Code(t *testing.T) {
+	ts, svc := setup(t)
+	ctx := context.Background()
+	mk := func(name string, admin bool) (*core.Actor, *client) {
+		u, err := svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{Username: name, Email: name + "@example.com", Password: "correct horse battery", IsAdmin: admin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := &core.Actor{User: u}
+		tok, _, err := svc.CreateToken(ctx, a, core.TokenSpec{Name: "runner"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a, &client{t: t, base: ts.URL, http: http.DefaultClient, token: tok}
+	}
+	robin, rc := mk("robin", true)
+	_, bc := mk("bob", false)
+
+	r, err := svc.RegisterRunner(ctx, robin, core.RunnerRegistration{Name: "chiron", Hostname: "chiron", OS: "linux", Arch: "amd64", Version: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Cross-user poll stays plain 404 without runner_removed code.
+	code, raw := bc.do("POST", "/api/v1/runner/poll", map[string]any{"runner": r.ID, "wait": 0})
+	var body map[string]string
+	_ = json.Unmarshal(raw, &body)
+	if code != http.StatusNotFound || body["code"] == "runner_removed" {
+		t.Fatalf("bob polling robin's runner: %d %s", code, raw)
+	}
+
+	// Delete the runner and poll again -> 410 Gone + code "runner_removed".
+	if err := svc.DeleteRunner(ctx, robin, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	code, raw = rc.do("POST", "/api/v1/runner/poll", map[string]any{"runner": r.ID, "wait": 0})
+	body = nil
+	_ = json.Unmarshal(raw, &body)
+	if code != http.StatusGone || body["code"] != "runner_removed" || body["error"] == "" {
+		t.Fatalf("poll deleted runner: got %d %s, want 410 with code=runner_removed", code, raw)
 	}
 }

@@ -632,6 +632,99 @@ func awaitOnline(c *cli, o runnerOpts) {
 	c.println("Not online in Waypoint yet; check the logs above.")
 }
 
+func cmdRunnerRestart(c *cli, args []string) error {
+	pos, err := c.parse(c.flags(), args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return c.usage("unexpected %q", joinArgs(pos))
+	}
+	switch runtime.GOOS {
+	case "linux":
+		return restartSystemd(c)
+	case "darwin":
+		return restartLaunchd(c)
+	default:
+		return fmt.Errorf("wp runner restart isn't supported on %s", runtime.GOOS)
+	}
+}
+
+// installedRunnerName returns the installed runner's configured name, or ""
+// to fall back to machineName().
+func installedRunnerName(c *cli) string {
+	if c.state.Runner != nil && c.state.Runner.Name != "" {
+		return c.state.Runner.Name
+	}
+	if prev := installedService(); prev != nil && prev.Name != "" {
+		return prev.Name
+	}
+	return ""
+}
+
+// restartSystemd restarts (or starts, if stopped) the already-installed
+// waypoint-runner.service user unit without modifying it (WP-2227).
+func restartSystemd(c *cli) error {
+	if _, err := exec.LookPath("systemctl"); err != nil {
+		return errors.New("systemd isn't available here")
+	}
+	path, err := unitPath()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return errors.New("the runner isn't installed (run wp runner install first)")
+	} else if err != nil {
+		return err
+	}
+	ensureUserBus()
+	if out, err := sysRun("systemctl", "--user", "restart", unitName); err != nil {
+		if strings.Contains(out, "Failed to connect to bus") {
+			return fmt.Errorf("systemctl --user restart %s: %v %s\nsystemd isn't running a user session for %s here: once, sudo loginctl enable-linger %s, then run this again", unitName, err, out, currentUser(), currentUser())
+		}
+		return fmt.Errorf("systemctl --user restart %s: %v %s", unitName, err, out)
+	}
+	c.println("Restarted the runner (systemd user unit " + unitName + ").")
+	c.println("Logs:   journalctl --user -u waypoint-runner -f")
+	if c.server() != "" && c.token() != "" {
+		awaitOnline(c, runnerOpts{Name: installedRunnerName(c)})
+	}
+	return nil
+}
+
+// restartLaunchd restarts (or starts, if stopped) the already-installed
+// org.waypoint.runner launchd agent without modifying its plist (WP-2227).
+func restartLaunchd(c *cli) error {
+	path, err := plistPath()
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return errors.New("the runner isn't installed (run wp runner install first)")
+	} else if err != nil {
+		return err
+	}
+	domain := launchdDomain()
+	target := domain + "/" + launchdLabel
+	if _, err := sysRun("launchctl", "print", target); err == nil {
+		if out, err := sysRun("launchctl", "kickstart", "-k", target); err != nil {
+			return fmt.Errorf("launchctl kickstart -k %s: %v %s", target, err, out)
+		}
+	} else {
+		if out, err := sysRun("launchctl", "bootstrap", domain, path); err != nil {
+			return fmt.Errorf("launchctl bootstrap: %v %s", err, out)
+		}
+	}
+	c.println("Restarted the runner (launchd agent " + launchdLabel + ").")
+	if home, err := os.UserHomeDir(); err == nil {
+		c.println("Logs:   tail -f " + filepath.Join(home, "Library", "Logs", "waypoint-runner.log"))
+	}
+	if c.server() != "" && c.token() != "" {
+		awaitOnline(c, runnerOpts{Name: installedRunnerName(c)})
+	}
+	return nil
+}
+
 func cmdRunnerUninstall(c *cli, args []string) error {
 	pos, err := c.parse(c.flags(), args)
 	if err != nil {

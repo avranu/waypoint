@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path"
 	"slices"
 	"strings"
@@ -627,6 +628,12 @@ func launchesSession(kind string) bool {
 	return kind == JobAutopilot || kind == JobAutopilotStart || kind == JobSession
 }
 
+// ErrRunnerRemoved means a polling runner's row no longer exists in the DB
+// (it was deleted in Waypoint). Mapped to HTTP 410 Gone with code
+// "runner_removed" so runners can distinguish confirmed deletion from a
+// transient or proxy 404 (WP-2227).
+var ErrRunnerRemoved = fmt.Errorf("runner removed: %w", ErrNotFound)
+
 // Poll holds up to 30 seconds for a job this runner may take. It is also
 // the heartbeat: a runner that polled in the last 90 seconds is online.
 func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (*RunnerWork, error) {
@@ -637,7 +644,13 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 		return nil, err
 	}
 	r, err := s.runnerByID(ctx, s.db.R, in.Runner)
-	if err != nil || r.Owner.ID != actor.User.ID {
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, ErrRunnerRemoved
+		}
+		return nil, err
+	}
+	if r.Owner.ID != actor.User.ID {
 		return nil, notFound("runner")
 	}
 	if err := s.runnerSeen(ctx, actor, r, in); err != nil {
@@ -645,6 +658,9 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 	}
 	if in.CLIs != nil {
 		if r, err = s.runnerByID(ctx, s.db.R, r.ID); err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return nil, ErrRunnerRemoved
+			}
 			return nil, err
 		}
 	}
@@ -680,6 +696,9 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 		wake := s.runnerWake()
 		if !first {
 			if r, err = s.runnerByID(ctx, s.db.R, r.ID); err != nil {
+				if errors.Is(err, ErrNotFound) {
+					return nil, ErrRunnerRemoved
+				}
 				return nil, err
 			}
 			supportsStagger = slices.Contains(r.Features, FeatureStaggerDrain)
