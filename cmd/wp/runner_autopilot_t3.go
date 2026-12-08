@@ -217,14 +217,13 @@ func (p *runnerProc) execAutopilotStartT3(ctx context.Context, run *jobRun, in a
 	// T3 makes the worktree itself and the agent starts at once, so setup and the
 	// post_worktree pre-task steps can only follow the launch here; say so
 	// rather than let a gate that cannot block look as if it had passed.
-	switch {
-	case wtPath == "":
+	if wtPath == "" {
 		if hasBlockingPostWorktree(preLaunch.Plan) || fileExists(filepath.Join(root, autopilotSetupFile)) {
 			w := "T3 didn't report the worktree path, so worktree setup and post-worktree pre-task steps were skipped"
 			base.Warning = strings.TrimSpace(base.Warning + " " + w)
 			say("%s", w)
 		}
-	default:
+	} else {
 		if fileExists(filepath.Join(wtPath, autopilotSetupFile)) {
 			if w := runWorktreeSetup(ctx, run, wtPath, "", in.Agent); w != "" {
 				base.Warning = strings.TrimSpace(base.Warning + " " + w)
