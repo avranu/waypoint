@@ -145,3 +145,56 @@ func TestParseT3ThreadStart(t *testing.T) {
 		t.Fatalf("flat = (%q, %q), want (thr_2, /tmp/wt2)", id, wt)
 	}
 }
+
+// A blocking post_worktree step can't run before T3's agent starts, so the
+// T3 path holds before claiming the task or starting a thread (audit 3457.1).
+func TestExecAutopilotStartT3HoldsForBlockingPostWorktree(t *testing.T) {
+	repo := initTestGitRepo(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/pipeline/pre-task/"):
+			_, _ = w.Write([]byte(`{"project_key":"WP","issue_key":"WP-2241","blocks":[` +
+				`{"id":"deps","kind":"custom_command","label":"Install deps","phase":"post_worktree","enabled":true,"blocking":true},` +
+				`{"id":"lint","kind":"custom_command","label":"Lint","phase":"post_worktree","enabled":true}]}`))
+		case strings.HasSuffix(r.URL.Path, "/wanted"):
+			_, _ = w.Write([]byte(`{"wanted":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	origLook, origRunT3, origNext := lookPathT3, runT3, runWpNext
+	defer func() { lookPathT3, runT3, runWpNext = origLook, origRunT3, origNext }()
+	lookPathT3 = func() (string, error) { return "/usr/local/bin/t3", nil }
+	nextCalled := false
+	runWpNext = func(context.Context, string, []string, string, string) (string, error) {
+		nextCalled = true
+		return "", nil
+	}
+	var t3Calls [][]string
+	runT3 = func(_ context.Context, _ string, _ []string, _ []byte, args ...string) (string, error) {
+		t3Calls = append(t3Calls, slices.Clone(args))
+		return `{"threadId":"thr_1","worktreePath":""}`, nil
+	}
+
+	p := &runnerProc{
+		c:       &cli{dir: t.TempDir(), cfg: Config{Server: srv.URL, Token: "tok"}},
+		allowed: []string{repo},
+	}
+	run := newRun(time.Minute)
+	run.id, run.token = 42, "job_tok"
+	out := p.execAutopilotStart(context.Background(), run, autopilotJob{
+		Dir: repo, Key: "WP-2241", Title: "T3 gate", Model: "t3/antigravity/gemini-4-neon", Step: 99,
+	})
+	res, ok := out.Result.(autopilotResult)
+	if out.State != "done" || !ok || res.Outcome != "held" || res.Reason != "pre_task_blocked" {
+		t.Fatalf("outcome = %+v (%+v), want held pre_task_blocked", out, out.Result)
+	}
+	if !strings.Contains(res.Detail, "Install deps") || strings.Contains(res.Detail, "Lint") {
+		t.Errorf("detail = %q, want the blocking step named and not the advisory one", res.Detail)
+	}
+	if nextCalled || len(t3Calls) != 0 {
+		t.Errorf("wp next called = %v, t3 calls = %v; want neither before the hold", nextCalled, t3Calls)
+	}
+}

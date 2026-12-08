@@ -258,3 +258,26 @@ func TestAutopilotModelOptionsAndT3Sweep(t *testing.T) {
 		t.Fatalf("agent_sessions.issue_id = %d (err=%v), want %d", sessIssue, err, next.ID)
 	}
 }
+
+// A session's pool follows its CLI; CLIs no quota is kept for pace against
+// none, as their start does, rather than Claude Code's meter.
+func TestSessionQuotaPool(t *testing.T) {
+	for _, c := range []struct {
+		cli, model, want string
+	}{
+		{"", "", QuotaPoolClaude},
+		{"claude", "opus", QuotaPoolClaude},
+		{"antigravity", "gemini-4-neon", QuotaPoolAntigravityGemini},
+		{"antigravity", "claude-sonnet-5", QuotaPoolAntigravity3P},
+		{"codex", "gpt-5", ""},
+		{"opencode", "", ""},
+		{"cursor", "", ""},
+	} {
+		if got := sessionQuotaPool(&AgentSession{CLI: c.cli, Model: c.model}); got != c.want {
+			t.Errorf("sessionQuotaPool(%q, %q) = %q, want %q", c.cli, c.model, got, c.want)
+		}
+	}
+	if got := sessionQuotaPool(nil); got != QuotaPoolClaude {
+		t.Errorf("sessionQuotaPool(nil) = %q, want the Claude pool", got)
+	}
+}

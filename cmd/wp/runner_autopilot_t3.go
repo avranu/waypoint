@@ -163,10 +163,26 @@ func (p *runnerProc) execAutopilotStartT3(ctx context.Context, run *jobRun, in a
 	if preLaunch.Blocked {
 		return held(preLaunch.holdReason(), "%s", preLaunch.BlockReason)
 	}
+	// T3 makes the worktree and starts the agent in one call, and a started
+	// thread can't be stopped, so a blocking post_worktree step could only run
+	// once the agent is already at work and could never hold it. Hold here,
+	// before the task is claimed, rather than launch past the gate.
+	if gates := postWorktreeSteps(preLaunch.Plan, true); len(gates) > 0 {
+		return held("pre_task_blocked", "T3 starts the agent as soon as it makes the worktree, so the blocking post-worktree pre-task steps (%s) can't run first; pick a Claude Code model for this project (wp autopilot set --model claude) or make those steps non-blocking", strings.Join(gates, ", "))
+	}
 	preNotes := append([]string{}, preLaunch.Notes...)
 	if !p.stepWanted(ctx, in.Step, run.id) {
 		say("the step no longer wants this job: nothing started")
 		return outcome{State: "done", Result: autopilotResult{Outcome: "unwanted"}}
+	}
+	// Without git_sync the new worktree would branch from stale refs, as the
+	// tmux path's FetchIfNew guards against (audit 2540.14).
+	if !preLaunch.GitSynced {
+		fctx, fcancel := context.WithTimeout(ctx, fetchTimeout)
+		if _, err := tidyGit(fctx, root, "fetch", "--quiet", "origin"); err != nil {
+			say("note: fetch failed (%v); starting from the refs as they are", err)
+		}
+		fcancel()
 	}
 	worktreeBase := t3WorktreeBase(ctx, root, preLaunch.StackBase)
 	branch := t3BranchName(ctx, root, in.Key)
@@ -214,11 +230,11 @@ func (p *runnerProc) execAutopilotStartT3(ctx context.Context, run *jobRun, in a
 	}
 	threadID, wtPath := parseT3ThreadStart(out)
 	say("started T3 thread %s (%s) on branch %s from %s", cmpStr(threadID, "(unknown id)"), spec.Label, branch, worktreeBase)
-	// T3 makes the worktree itself and the agent starts at once, so setup and the
-	// post_worktree pre-task steps can only follow the launch here; say so
-	// rather than let a gate that cannot block look as if it had passed.
+	// T3 makes the worktree itself and the agent starts at once, so setup and
+	// the post_worktree pre-task steps (none of them blocking: those held the
+	// launch above) can only follow it here, alongside the agent.
 	if wtPath == "" {
-		if hasBlockingPostWorktree(preLaunch.Plan) || fileExists(filepath.Join(root, autopilotSetupFile)) {
+		if len(postWorktreeSteps(preLaunch.Plan, false)) > 0 || fileExists(filepath.Join(root, autopilotSetupFile)) {
 			w := "T3 didn't report the worktree path, so worktree setup and post-worktree pre-task steps were skipped"
 			base.Warning = strings.TrimSpace(base.Warning + " " + w)
 			say("%s", w)

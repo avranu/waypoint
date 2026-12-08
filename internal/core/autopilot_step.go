@@ -1488,12 +1488,20 @@ func (s *Service) pauseStep(ctx context.Context, st *stepRow, why string, rechec
 	return nil
 }
 
-// sessionQuotaPool returns the quota pool a running session draws from.
+// sessionQuotaPool returns the quota pool a running session draws from: ""
+// for a CLI no quota is kept for (codex, opencode, cursor), as when such a
+// model is started, so Claude Code's meter doesn't pace it.
 func sessionQuotaPool(x *AgentSession) string {
-	if x != nil && x.CLI == "antigravity" {
+	if x == nil {
+		return QuotaPoolClaude
+	}
+	switch x.CLI {
+	case "", "claude":
+		return QuotaPoolClaude
+	case "antigravity":
 		return quotaPoolForT3("antigravity", x.Model)
 	}
-	return QuotaPoolClaude
+	return ""
 }
 
 // reviewWorkFirst starts a pending round's model work (another model's
