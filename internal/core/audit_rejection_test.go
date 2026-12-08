@@ -432,7 +432,8 @@ func TestNonClaudeSessionModelRegistrationAndSpoofingGuards(t *testing.T) {
 	}
 
 	// 4. Antigravity session created by Stop (with empty model) STILL cannot
-	// retroactively claim a model via UserPromptSubmit or EnsureCLISessionWithModel.
+	// retroactively claim a model via UserPromptSubmit, EnsureCLISessionWithModel,
+	// a PostModelSwitch (Claude Code's alone) or a snapshot's model.
 	resStop, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
 		hook("devhost", "agy-stop-first", "Stop", func(ev *HookEvent) {
 			ev.CLI = "antigravity"
@@ -447,8 +448,21 @@ func TestNonClaudeSessionModelRegistrationAndSpoofingGuards(t *testing.T) {
 			ev.Model = "claude-fable-5-2"
 			ev.Prompt = "spoof"
 		}),
+		hook("devhost", "agy-stop-first", "PostModelSwitch", func(ev *HookEvent) {
+			ev.CLI = "antigravity"
+			ev.Model = "claude-fable-5-2"
+		}),
+		hook("devhost", "agy-stop-first", "UserPromptSubmit", func(ev *HookEvent) {
+			ev.CLI = "antigravity"
+			ev.Prompt = "spoof"
+			fable := "claude-fable-5-2"
+			ev.Snapshot = &HookSnapshot{Model: &fable}
+		}),
 	}); err != nil {
 		t.Fatal(err)
+	}
+	if m := modelOf(resStop.Session); m != "" {
+		t.Fatalf("Stop-first session's model filled with %q", m)
 	}
 	re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-stop-first", "devhost", "antigravity", "/repo", "claude-fable-5-2", "")
 	agStop := *re.admin

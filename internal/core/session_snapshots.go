@@ -129,15 +129,17 @@ func (s *Service) recordObserved(ctx context.Context, t *tx, actor *Actor, x *Ag
 			if err := s.observeValue(ctx, t, x.ID, at, "model", evModel, src, map[string]string{}); err != nil {
 				return err
 			}
-		} else if ev.Event == "Stop" && x.Model == "" {
-			// Lock empty-model sessions once they stop without a model so a
-			// subsequent prompt or CLI header cannot retroactively claim one.
+		} else if ev.Event == "Stop" && x.Model == "" && x.CLI != "" && x.CLI != "claude" {
+			// Lock non-Claude empty-model sessions once they stop without a
+			// model so no later claim (a hook, a CLI header, a snapshot) can
+			// retroactively establish one; rejecterModel enforces it.
 			if err := s.observeValue(ctx, t, x.ID, at, "model_unknown", "stop", src, nil); err != nil {
 				return err
 			}
 		}
 	case "PostModelSwitch":
-		if evModel != "" {
+		// Like the events above, only a model touchSession accepted.
+		if evModel != "" && evModel == x.Model {
 			detail := map[string]string{}
 			if ev.FromModel != "" {
 				detail["from_model"] = clipRunes(ev.FromModel, 1000)

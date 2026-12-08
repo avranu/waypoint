@@ -280,7 +280,15 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 				effort = je
 			}
 		}
+		locked := false
 		if model == "" {
+			// A non-Claude session that stopped before any model was known
+			// stays unknown, whatever was claimed for it later (WP-2228).
+			if locked, err = found(q.QueryRowContext(ctx, `SELECT 1 FROM session_observed WHERE session_id = ? AND kind = 'model_unknown' LIMIT 1`, actor.Session)); err != nil {
+				return strength.Model{}, err
+			}
+		}
+		if model == "" && !locked {
 			var candidates []string
 			if m := strings.TrimSpace(sessModel); m != "" {
 				candidates = append(candidates, m)

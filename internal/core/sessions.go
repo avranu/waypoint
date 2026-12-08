@@ -362,8 +362,10 @@ func (s *Service) EnsureCLISession(ctx context.Context, actor *Actor, cliID, mac
 // (model_unknown) stays unknown. Treating the header as less trustworthy than
 // a SessionStart hook would protect nothing, since a hook can open a fresh
 // session with any model, and it left sessions without hooks unranked.
-// Efforts are only recorded, and rejecterModel takes the lowest, so they
-// can't raise rank.
+// Neither channel is attested, so an agent crafting requests under its own
+// token can open a session ranked as any model, on the base branch through
+// a SessionStart hook; WP-2246 tracks attesting the model. Efforts are only
+// recorded, and rejecterModel takes the lowest, so they can't raise rank.
 func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, cliID, machine, cliName, cwd, model, effort string) int64 {
 	if actor == nil || actor.User == nil || actor.User.ID == 0 || !actor.IsAgent() {
 		return 0
@@ -1425,11 +1427,21 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 	// have registered the session before its SessionStart arrived) before any
 	// Stop without a model may update agent_sessions.model (WP-2036, WP-2228).
 	// EnsureCLISessionWithModel holds header models to the same rule. Upgrades,
-	// a SessionStart after a Stop created an empty-model row, and replayed
-	// upgrades cannot overwrite it.
+	// a SessionStart after a Stop created an empty-model row, replayed
+	// upgrades, and a non-Claude PostModelSwitch after that Stop cannot
+	// overwrite it.
 	if evModel := strings.TrimSpace(ev.Model); evModel != "" && !strings.EqualFold(evModel, "auto") && len(evModel) <= 100 && evModel != x.Model {
 		allowModel := false
+		nonClaude := x.CLI != "" && x.CLI != "claude"
 		switch {
+		case ev.Event == "PostModelSwitch" && nonClaude && x.Model == "":
+			// Only Claude Code sends PostModelSwitch, so on another harness it
+			// is a bare claim, held to the first-claim rule like the others.
+			locked, err := modelUnknownLocked(ctx, t, x.ID)
+			if err != nil {
+				return nil, false, err
+			}
+			allowModel = !locked
 		case ev.Event == "PostModelSwitch":
 			allowModel = true
 		case ev.Event == "SessionStart" && created:
@@ -1437,7 +1449,7 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		case (ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit") && x.Model != "" &&
 			weakerRejecter(currentVersion(strength.Parse(evModel, "")), currentVersion(strength.Parse(x.Model, ""))):
 			allowModel = true
-		case (ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !created)) && x.Model == "" && x.CLI != "" && x.CLI != "claude" && x.stored == SessionWorking:
+		case (ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !created)) && x.Model == "" && nonClaude && x.stored == SessionWorking:
 			locked, err := modelUnknownLocked(ctx, t, x.ID)
 			if err != nil {
 				return nil, false, err
