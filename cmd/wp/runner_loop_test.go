@@ -832,3 +832,136 @@ func TestRunnerConfirmedRemovalAndFatalExitCode(t *testing.T) {
 		}
 	})
 }
+
+// WP-2227 (3434.1-3434.3): persistent generic HTTP 404s on register, log
+// upload, and job finish are bounded so a permanent wrong base-path or proxy
+// 404 fails cleanly and frees job slots instead of looping forever.
+func TestRunnerPersistentGeneric404Bounds(t *testing.T) {
+	oldReg, oldLog, oldFin := registerRetryDelay, logRetryDelay, finishRetryDelay
+	registerRetryDelay, logRetryDelay, finishRetryDelay = 10*time.Millisecond, 10*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { registerRetryDelay, logRetryDelay, finishRetryDelay = oldReg, oldLog, oldFin })
+
+	t.Run("persistent generic 404 on register exits non-zero", func(t *testing.T) {
+		e := newEnv(t)
+		_ = e.runnerUser("robin")
+		var attempts atomic.Int32
+		front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/v1/runner/register" {
+				attempts.Add(1)
+				http.NotFound(w, r)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer front.Close()
+		t.Setenv("WAYPOINT_SERVER", front.URL)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		var out syncBuffer
+		err := runRunner(ctx, &cli{dir: e.dir, out: &out, err: &out}, runnerOpts{Name: "box", MaxJobs: 1, Once: true, PollWait: 0, NoUsageSync: true, NoPrep: true, NoAutoUpdate: true, CacheDir: t.TempDir()})
+		if err == nil {
+			t.Fatalf("persistent register 404 returned nil, want error\n%s", out.String())
+		}
+		if got := attempts.Load(); got != int32(registerNotFoundLimit) {
+			t.Errorf("register 404 attempts = %d, want %d", got, registerNotFoundLimit)
+		}
+	})
+
+	t.Run("persistent generic 404 on log upload stops log uploads so job finishes and frees slot", func(t *testing.T) {
+		e := newEnv(t)
+		me := e.runnerUser("robin")
+		dir := t.TempDir()
+		ctx := context.Background()
+		target, _ := url.Parse(e.url)
+		proxy := httputil.NewSingleHostReverseProxy(target)
+
+		if _, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", AllowedDirs: []string{dir}}); err != nil {
+			t.Fatal(err)
+		}
+		j1, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("echo hello-log", dir)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		j2, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("echo second-ran", dir)})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var j1LogAttempts atomic.Int32
+		j1LogPath := fmt.Sprintf("/api/v1/runner/jobs/%d/log", j1.ID)
+		front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == j1LogPath {
+				j1LogAttempts.Add(1)
+				http.NotFound(w, r)
+				return
+			}
+			proxy.ServeHTTP(w, r)
+		}))
+		defer front.Close()
+		t.Setenv("WAYPOINT_SERVER", front.URL)
+
+		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		var out syncBuffer
+		if err := runRunner(rctx, &cli{dir: e.dir, out: &out, err: &out}, runnerOpts{Name: "box", Allow: []string{dir}, MaxJobs: 1, Once: true, PollWait: 0, NoUsageSync: true, NoPrep: true, NoAutoUpdate: true, CacheDir: t.TempDir()}); err != nil {
+			t.Fatalf("runRunner: %v\n%s", err, out.String())
+		}
+		if got := j1LogAttempts.Load(); got != int32(logNotFoundLimit) {
+			t.Errorf("j1 log 404 attempts = %d, want %d", got, logNotFoundLimit)
+		}
+		if got1, _ := e.svc.GetRunnerJob(ctx, me, j1.ID, -1); got1.State != "done" {
+			t.Fatalf("j1 state = %s, want done (must finish rather than block forever)", got1.State)
+		}
+		if got2, _ := e.svc.GetRunnerJob(ctx, me, j2.ID, 0); got2.State != "done" || !strings.Contains(*got2.Log, "second-ran") {
+			t.Fatalf("j2 did not run on freed MaxJobs=1 slot: state=%s log=%v", got2.State, got2.Log)
+		}
+	})
+
+	t.Run("persistent generic 404 on finish drops report and frees slot for next job", func(t *testing.T) {
+		e := newEnv(t)
+		me := e.runnerUser("robin")
+		dir := t.TempDir()
+		ctx := context.Background()
+		target, _ := url.Parse(e.url)
+		proxy := httputil.NewSingleHostReverseProxy(target)
+
+		if _, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", AllowedDirs: []string{dir}}); err != nil {
+			t.Fatal(err)
+		}
+		j1, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("true", dir)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		j2, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("echo second-ran", dir)})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var j1FinishAttempts atomic.Int32
+		j1FinishPath := fmt.Sprintf("/api/v1/runner/jobs/%d/finish", j1.ID)
+		front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == j1FinishPath {
+				j1FinishAttempts.Add(1)
+				http.NotFound(w, r)
+				return
+			}
+			proxy.ServeHTTP(w, r)
+		}))
+		defer front.Close()
+		t.Setenv("WAYPOINT_SERVER", front.URL)
+
+		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		var out syncBuffer
+		if err := runRunner(rctx, &cli{dir: e.dir, out: &out, err: &out}, runnerOpts{Name: "box", Allow: []string{dir}, MaxJobs: 1, Once: true, PollWait: 0, NoUsageSync: true, NoPrep: true, NoAutoUpdate: true, CacheDir: t.TempDir()}); err != nil {
+			t.Fatalf("runRunner: %v\n%s", err, out.String())
+		}
+		if got := j1FinishAttempts.Load(); got != int32(finishNotFoundLimit) {
+			t.Errorf("j1 finish 404 attempts = %d, want %d", got, finishNotFoundLimit)
+		}
+		if got2, _ := e.svc.GetRunnerJob(ctx, me, j2.ID, 0); got2.State != "done" || !strings.Contains(*got2.Log, "second-ran") {
+			t.Fatalf("j2 did not run on freed MaxJobs=1 slot: state=%s log=%v", got2.State, got2.Log)
+		}
+	})
+}

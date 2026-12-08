@@ -1071,13 +1071,14 @@ func TestRunnerRestartSystemd(t *testing.T) {
 	var calls []string
 	var sysOut string
 	var sysErr error
-	var onRestart func()
+	var onSysRun func(cmd string)
 	oldRun, oldWait, oldLook := sysRun, onlineWait, lookPath
 	lookPath = func(file string) (string, error) { return "/usr/bin/" + file, nil }
 	sysRun = func(name string, args ...string) (string, error) {
-		calls = append(calls, name+" "+strings.Join(args, " "))
-		if sysErr == nil && onRestart != nil {
-			onRestart()
+		cmd := name + " " + strings.Join(args, " ")
+		calls = append(calls, cmd)
+		if sysErr == nil && onSysRun != nil {
+			onSysRun(cmd)
 		}
 		return sysOut, sysErr
 	}
@@ -1181,16 +1182,25 @@ func TestRunnerRestartSystemd(t *testing.T) {
 		t.Fatalf("refused runner-job calls still ran sysRun: %v", calls)
 	}
 
-	// Stale pre-restart heartbeat must NOT report "Online in Waypoint" when the
-	// restarted process never polls again, and must warn about the running job.
+	// Outgoing runner polling right before stop finishes must NOT fool the
+	// post-stop heartbeat check into reporting "Online in Waypoint" when the
+	// new process fails to register, and must warn about the running job (3434.4).
+	onSysRun = func(cmd string) {
+		if cmd == "systemctl --user stop waypoint-runner.service" {
+			time.Sleep(5 * time.Millisecond)
+			_, _ = e.svc.RunnerPoll(ctx, me, core.RunnerPoll{Runner: runner.ID, Wait: &zero})
+		}
+	}
 	out.Reset()
 	errb.Reset()
 	c = &cli{dir: e.dir, out: &out, err: &errb}
 	if err := restartSystemd(c); err != nil {
-		t.Fatalf("restartSystemd (stale heartbeat): %v\n%s", err, out.String())
+		t.Fatalf("restartSystemd (outgoing poll race): %v\n%s", err, out.String())
 	}
-	if len(calls) != 1 || calls[0] != "systemctl --user restart waypoint-runner.service" {
-		t.Errorf("calls = %v, want [systemctl --user restart waypoint-runner.service]", calls)
+	onSysRun = nil
+	wantCalls := "systemctl --user stop waypoint-runner.service|systemctl --user start waypoint-runner.service"
+	if strings.Join(calls, "|") != wantCalls {
+		t.Errorf("calls = %v, want [%s]", calls, wantCalls)
 	}
 	if gotUnit, err := os.ReadFile(unitFile); err != nil || string(gotUnit) != unit {
 		t.Errorf("unit file was modified by restart")
@@ -1199,31 +1209,33 @@ func TestRunnerRestartSystemd(t *testing.T) {
 		t.Errorf("expected running-job warning, got %q", out.String())
 	}
 	if strings.Contains(out.String(), "Online in Waypoint as chiron.") || !strings.Contains(out.String(), "Not online in Waypoint yet") {
-		t.Errorf("stale heartbeat falsely reported online: %q", out.String())
+		t.Errorf("outgoing pre-stop heartbeat falsely reported online: %q", out.String())
 	}
 
-	// Fresh post-restart heartbeat DOES report "Online in Waypoint as chiron.".
+	// Fresh post-start heartbeat DOES report "Online in Waypoint as chiron.".
 	calls = nil
-	onRestart = func() {
-		time.Sleep(5 * time.Millisecond)
-		_, _ = e.svc.RegisterRunner(ctx, me, reg)
+	onSysRun = func(cmd string) {
+		if cmd == "systemctl --user start waypoint-runner.service" {
+			time.Sleep(5 * time.Millisecond)
+			_, _ = e.svc.RegisterRunner(ctx, me, reg)
+		}
 	}
 	out.Reset()
 	if err := restartSystemd(&cli{dir: e.dir, out: &out, err: &errb}); err != nil {
 		t.Fatalf("restartSystemd (fresh heartbeat): %v\n%s", err, out.String())
 	}
-	onRestart = nil
+	onSysRun = nil
 	if !strings.Contains(out.String(), "Restarted the runner") || !strings.Contains(out.String(), "Online in Waypoint as chiron.") {
 		t.Errorf("fresh heartbeat output = %q", out.String())
 	}
 
-	// Failed pre-restart snapshot must fail CLOSED (never report a stale
-	// heartbeat as "Online in Waypoint" when the first listRunners fails, 3352.2).
+	// Failed pre-stop and post-stop status calls must warn AND fail CLOSED
+	// (never report a stale heartbeat as "Online in Waypoint", 3352.2).
 	targetURL, _ := url.Parse(e.url)
 	rp := httputil.NewSingleHostReverseProxy(targetURL)
 	var listAttempts atomic.Int32
 	flaky := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/runners" && listAttempts.Add(1) == 1 {
+		if r.URL.Path == "/api/v1/runners" && listAttempts.Add(1) <= 2 {
 			http.Error(w, "temporary outage", http.StatusBadGateway)
 			return
 		}
@@ -1233,13 +1245,13 @@ func TestRunnerRestartSystemd(t *testing.T) {
 	t.Setenv("WAYPOINT_SERVER", flaky.URL)
 	out.Reset()
 	if err := restartSystemd(&cli{dir: e.dir, out: &out, err: &errb}); err != nil {
-		t.Fatalf("restartSystemd (failed pre-restart snapshot): %v\n%s", err, out.String())
+		t.Fatalf("restartSystemd (failed status snapshot): %v\n%s", err, out.String())
 	}
 	if !strings.Contains(out.String(), "could not check Waypoint for running jobs") {
-		t.Errorf("failed pre-restart snapshot missed interruption warning: %q", out.String())
+		t.Errorf("failed status snapshot missed interruption warning: %q", out.String())
 	}
 	if strings.Contains(out.String(), "Online in Waypoint") || !strings.Contains(out.String(), "Could not verify fresh heartbeat") {
-		t.Errorf("failed pre-restart snapshot failed open: %q", out.String())
+		t.Errorf("failed status snapshot failed open: %q", out.String())
 	}
 	t.Setenv("WAYPOINT_SERVER", e.url)
 
@@ -1312,12 +1324,12 @@ func TestRunnerRestartLaunchd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Loaded agent -> launchctl print + kickstart -k with literal label.
+	// Loaded agent -> launchctl print + bootout + bootstrap with literal label.
 	target := launchdDomain() + "/org.waypoint.runner"
 	if err := restartLaunchd(c); err != nil {
 		t.Fatalf("restartLaunchd (loaded): %v", err)
 	}
-	wantLoaded := []string{"launchctl print " + target, "launchctl kickstart -k " + target}
+	wantLoaded := []string{"launchctl print " + target, "launchctl bootout " + target, "launchctl bootstrap " + launchdDomain() + " " + plistFile}
 	if strings.Join(calls, "|") != strings.Join(wantLoaded, "|") {
 		t.Errorf("loaded calls = %v, want %v", calls, wantLoaded)
 	}
@@ -1333,15 +1345,15 @@ func TestRunnerRestartLaunchd(t *testing.T) {
 		t.Errorf("unloaded calls = %v, want %v", calls, wantUnloaded)
 	}
 
-	// Error paths: kickstart failure and bootstrap failure.
+	// Error paths: bootout failure and bootstrap failure.
 	actionErr = errors.New("exit 5")
 	printLoaded = true
 	out.Reset()
-	if err := restartLaunchd(c); err == nil || !strings.Contains(err.Error(), "kickstart -k") {
-		t.Errorf("kickstart failure: got %v", err)
+	if err := restartLaunchd(c); err == nil || !strings.Contains(err.Error(), "bootout") {
+		t.Errorf("bootout failure: got %v", err)
 	}
 	if strings.Contains(out.String(), "Restarted the runner") {
-		t.Errorf("printed success despite kickstart failure: %q", out.String())
+		t.Errorf("printed success despite bootout failure: %q", out.String())
 	}
 	printLoaded = false
 	out.Reset()

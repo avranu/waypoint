@@ -409,6 +409,18 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+// Consecutive generic-404 retry caps and base retry delays (swapped in tests).
+// Transient proxy/deploy 404s recover within a few retries, while a persistent
+// generic 404 (e.g. a bad WAYPOINT_SERVER base path) fails cleanly instead of
+// wedging register, log upload, or finish slots forever (WP-2227).
+var (
+	registerNotFoundLimit = 5
+	logNotFoundLimit      = 5
+	finishNotFoundLimit   = 5
+	registerRetryDelay    = time.Second
+	finishRetryDelay      = 2 * time.Second
+)
+
 // register tells the server what this machine is, retrying while it can't
 // be reached.
 func (p *runnerProc) register(ctx context.Context) error {
@@ -420,7 +432,8 @@ func (p *runnerProc) register(ctx context.Context) error {
 		"labels": orEmpty(p.opts.Labels), "allowed_dirs": toSlash(p.allowed), "clis": p.snapshotCLIs(), "max_jobs": p.opts.MaxJobs,
 		"features": runnerFeatureList(),
 	}
-	delay := time.Second
+	delay := registerRetryDelay
+	generic404s := 0
 	for {
 		var r struct {
 			ID            int64  `json:"id"`
@@ -436,6 +449,14 @@ func (p *runnerProc) register(ctx context.Context) error {
 		}
 		if fatal(err) {
 			return err
+		}
+		if isNotFound(err) {
+			generic404s++
+			if generic404s >= registerNotFoundLimit {
+				return err
+			}
+		} else {
+			generic404s = 0
 		}
 		p.logf("Can't register with %s (%v); trying again in %s", p.c.server(), err, delay)
 		if !sleepCtx(ctx, delay) {
@@ -1452,6 +1473,7 @@ func (p *runnerProc) execute(ctx context.Context, run *jobRun, job *claimedJob) 
 
 // sendLog uploads one batch of output.
 func (p *runnerProc) sendLog(id int64) func(ctx context.Context, offset int64, text string) (bool, bool, error) {
+	generic404s := 0
 	return func(ctx context.Context, offset int64, text string) (bool, bool, error) {
 		var ack struct {
 			Cancel    bool `json:"cancel"`
@@ -1460,6 +1482,17 @@ func (p *runnerProc) sendLog(id int64) func(ctx context.Context, offset int64, t
 		err := p.c.callInto(ctx, "POST", fmt.Sprintf("/api/v1/runner/jobs/%d/log", id), map[string]any{"offset": offset, "text": text}, &ack)
 		if isJobNotFound(err) {
 			return true, true, nil
+		}
+		if isNotFound(err) {
+			generic404s++
+			if generic404s >= logNotFoundLimit {
+				p.logf("Job %d: log upload kept returning HTTP 404 (%v); stopping log uploads so the job can finish", id, err)
+				return false, true, nil
+			}
+			return false, false, err
+		}
+		if err == nil {
+			generic404s = 0
 		}
 		return ack.Cancel, ack.Truncated, err
 	}
@@ -1479,8 +1512,9 @@ func (p *runnerProc) finishCtx(ctx context.Context, id int64, o outcome) {
 	if o.Result != nil {
 		body["result"] = o.Result
 	}
-	delay := 2 * time.Second
+	delay := finishRetryDelay
 	reduced := false
+	generic404s := 0
 	for {
 		err := p.c.callInto(ctx, "POST", fmt.Sprintf("/api/v1/runner/jobs/%d/finish", id), body, nil)
 		if err == nil {
@@ -1503,6 +1537,15 @@ func (p *runnerProc) finishCtx(ctx context.Context, id int64, o outcome) {
 		if fatal(err) || isJobNotFound(err) {
 			p.logf("Job %d: the server won't take the report (%v)", id, err)
 			return
+		}
+		if isNotFound(err) {
+			generic404s++
+			if generic404s >= finishNotFoundLimit {
+				p.logf("Job %d: finish kept returning HTTP 404 (%v); dropping report to free the job slot", id, err)
+				return
+			}
+		} else {
+			generic404s = 0
 		}
 		p.logf("Job %d: can't report its end yet (%v); trying again in %s", id, err, delay)
 		if !sleepCtx(ctx, delay) {

@@ -705,12 +705,40 @@ func requireInstalled(path string) error {
 	return nil
 }
 
-// preRestartSnapshot checks Waypoint before restarting: it warns if this
-// runner currently has running jobs (which restart will interrupt) and returns
-// its pre-restart LastSeenAt along with whether the snapshot succeeded. When
-// ok is false, the caller fails closed and does not report "Online" from an
-// unverified (potentially stale) heartbeat (WP-2227).
-func preRestartSnapshot(c *cli, name string) (prevSeen *time.Time, ok bool) {
+// warnRunningBeforeRestart warns before stopping the runner if Waypoint shows
+// active jobs on this machine (or if Waypoint cannot be checked).
+func warnRunningBeforeRestart(c *cli, name string) {
+	if c.server() == "" || c.token() == "" {
+		return
+	}
+	if name == "" {
+		name = machineName()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), restartStatusTimeout)
+	rs, err := c.listRunners(ctx, false)
+	cancel()
+	if err != nil {
+		c.println("Warning: could not check Waypoint for running jobs before restarting; any running jobs on this machine will be interrupted.")
+		return
+	}
+	for _, r := range rs {
+		if r.Name == name && r.Online && r.Running > 0 {
+			it := "them"
+			if r.Running == 1 {
+				it = "it"
+			}
+			c.println(fmt.Sprintf("Warning: %s currently has %d running job%s; restarting will interrupt %s.", name, r.Running, pluralS(r.Running), it))
+			return
+		}
+	}
+}
+
+// postStopSnapshot reads this runner's LastSeenAt strictly AFTER the outgoing
+// runner process has been stopped and BEFORE the new process is started, so an
+// outgoing poll can never stamp a newer heartbeat after the baseline (WP-2227).
+// When ok is false, the caller fails closed and does not report "Online" from
+// an unverified heartbeat.
+func postStopSnapshot(c *cli, name string) (prevSeen *time.Time, ok bool) {
 	if c.server() == "" || c.token() == "" {
 		return nil, false
 	}
@@ -721,18 +749,10 @@ func preRestartSnapshot(c *cli, name string) (prevSeen *time.Time, ok bool) {
 	rs, err := c.listRunners(ctx, false)
 	cancel()
 	if err != nil {
-		c.println("Warning: could not check Waypoint for running jobs before restarting; any running jobs on this machine will be interrupted.")
 		return nil, false
 	}
 	for _, r := range rs {
 		if r.Name == name {
-			if r.Online && r.Running > 0 {
-				it := "them"
-				if r.Running == 1 {
-					it = "it"
-				}
-				c.println(fmt.Sprintf("Warning: %s currently has %d running job%s; restarting will interrupt %s.", name, r.Running, pluralS(r.Running), it))
-			}
 			return r.LastSeenAt, true
 		}
 	}
@@ -745,14 +765,16 @@ func finishRestartOnlineCheck(c *cli, name string, prevSeen *time.Time, snapshot
 	}
 	if !snapshotOK {
 		c.println()
-		c.println("Could not verify fresh heartbeat (pre-restart status check failed); run wp runner status or check the logs above.")
+		c.println("Could not verify fresh heartbeat (post-stop status check failed); run wp runner status or check the logs above.")
 		return
 	}
 	awaitOnlineAfter(c, name, prevSeen)
 }
 
 // restartSystemd restarts (or starts, if stopped) the already-installed
-// waypoint-runner.service user unit without modifying it (WP-2227).
+// waypoint-runner.service user unit without modifying it (WP-2227). It stops
+// the outgoing process synchronously, snapshots LastSeenAt, and then starts
+// the new process so the online check cannot accept an outgoing heartbeat.
 func restartSystemd(c *cli) error {
 	if _, err := lookPath("systemctl"); err != nil {
 		return errors.New("systemd isn't available here")
@@ -765,10 +787,14 @@ func restartSystemd(c *cli) error {
 		return err
 	}
 	name := installedRunnerName(c)
-	prevSeen, snapshotOK := preRestartSnapshot(c, name)
+	warnRunningBeforeRestart(c, name)
 	ensureUserBus()
-	if out, err := sysRun("systemctl", "--user", "restart", unitName); err != nil {
-		return systemdBusErr("restart "+unitName, err, out)
+	if out, err := sysRun("systemctl", "--user", "stop", unitName); err != nil {
+		return systemdBusErr("stop "+unitName, err, out)
+	}
+	prevSeen, snapshotOK := postStopSnapshot(c, name)
+	if out, err := sysRun("systemctl", "--user", "start", unitName); err != nil {
+		return systemdBusErr("start "+unitName, err, out)
 	}
 	c.println("Restarted the runner (systemd user unit " + unitName + ").")
 	c.println("Logs:   journalctl --user -u waypoint-runner -f")
@@ -778,6 +804,8 @@ func restartSystemd(c *cli) error {
 
 // restartLaunchd restarts (or starts, if stopped) the already-installed
 // org.waypoint.runner launchd agent without modifying its plist (WP-2227).
+// It boots out any loaded instance, snapshots LastSeenAt, and then bootstraps
+// the fresh instance so the online check cannot accept an outgoing heartbeat.
 func restartLaunchd(c *cli) error {
 	path, err := plistPath()
 	if err != nil {
@@ -787,17 +815,17 @@ func restartLaunchd(c *cli) error {
 		return err
 	}
 	name := installedRunnerName(c)
-	prevSeen, snapshotOK := preRestartSnapshot(c, name)
+	warnRunningBeforeRestart(c, name)
 	domain := launchdDomain()
 	target := domain + "/" + launchdLabel
 	if _, err := sysRun("launchctl", "print", target); err == nil {
-		if out, err := sysRun("launchctl", "kickstart", "-k", target); err != nil {
-			return fmt.Errorf("launchctl kickstart -k %s: %v %s", target, err, out)
+		if out, err := sysRun("launchctl", "bootout", target); err != nil {
+			return fmt.Errorf("launchctl bootout %s: %v %s", target, err, out)
 		}
-	} else {
-		if out, err := sysRun("launchctl", "bootstrap", domain, path); err != nil {
-			return fmt.Errorf("launchctl bootstrap: %v %s", err, out)
-		}
+	}
+	prevSeen, snapshotOK := postStopSnapshot(c, name)
+	if out, err := sysRun("launchctl", "bootstrap", domain, path); err != nil {
+		return fmt.Errorf("launchctl bootstrap: %v %s", err, out)
 	}
 	c.println("Restarted the runner (launchd agent " + launchdLabel + ").")
 	if home, err := os.UserHomeDir(); err == nil {

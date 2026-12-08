@@ -131,6 +131,9 @@ func (l *logSink) acked(n int, text string, truncated bool) {
 	l.mu.Unlock()
 }
 
+// logRetryDelay is the base retry backoff for failed log uploads (swapped in tests).
+var logRetryDelay = 2 * time.Second
+
 // run sends output until the sink is closed and empty, or ctx ends. send
 // returns whether the server wants the job stopped, and whether its cap was
 // reached; a failed send is tried again later (the caller backs off).
@@ -153,7 +156,7 @@ func (l *logSink) run(ctx context.Context, send func(ctx context.Context, offset
 				select {
 				case <-ctx.Done():
 					return
-				case <-time.After(min(time.Duration(failures)*2*time.Second, 30*time.Second)):
+				case <-time.After(min(time.Duration(failures)*logRetryDelay, 30*time.Second)):
 				}
 				continue
 			}
