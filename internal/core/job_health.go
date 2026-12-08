@@ -415,17 +415,25 @@ func rowsOf(ctx context.Context, q queryer, query string, args []any, row func(*
 // them told. It runs on its own timer, off the scheduler's loop, so a job
 // that holds the loop is still reported.
 func (s *Service) CheckJobHealth(ctx context.Context) {
+	s.checkSQLiteWriteLock(ctx, s.now())
 	s.saveJobHealth(ctx)
 	now := s.now()
 	running := s.jobs.jobsRunning()
 	declared := s.jobs.declared()
-	if err := s.write(ctx, SystemActor(), func(t *tx) error { return clearProblemsOver(ctx, t, now) }); err != nil {
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		if err := clearProblemsOver(ctx, t, now); err != nil {
+			return err
+		}
+		return clearStaleProblems(ctx, t, now)
+	}); err != nil {
 		if ctx.Err() == nil {
 			s.log.ErrorContext(ctx, "check job health", "err", err)
 		}
 		return
 	}
+	var toldProblems bool
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		toldProblems = false
 		over, err := problemsRecovered(ctx, t)
 		if err != nil {
 			return err
@@ -434,8 +442,19 @@ func (s *Service) CheckJobHealth(ctx context.Context) {
 		if err != nil {
 			return err
 		}
-		persistent, err := problemsToTell(ctx, t, now)
+		var persistent []string
+		var reminded []int64
+		canTell, err := s.canSendProblemNotice(ctx, t, now)
 		if err != nil {
+			return err
+		}
+		if canTell {
+			persistent, reminded, err = problemsToTell(ctx, t, now)
+			if err != nil {
+				return err
+			}
+		}
+		if err := autoAckPermanentProblems(ctx, t, now, reminded); err != nil {
 			return err
 		}
 		bad, good := append(stuck, persistent...), append(back, over...)
@@ -450,8 +469,12 @@ func (s *Service) CheckJobHealth(ctx context.Context) {
 		if n == 0 {
 			return errNoAdminToTell
 		}
+		toldProblems = len(persistent) > 0
 		return nil
 	})
+	if err == nil && toldProblems {
+		s.markProblemNoticeSent(now)
+	}
 	switch {
 	case errors.Is(err, errNoAdminToTell):
 		s.warnNoAdmin(ctx, now)
@@ -690,11 +713,11 @@ const persistentSQL = `(p.cleared_at IS NULL AND (
 		AND p.streak_count >= CASE WHEN coalesce(j.period_ms, 0) < ?2 THEN ?3 ELSE ?3 - 1 END)))`
 
 // problemsToTell marks the persistent problems the admins have not been told
-// of, or not for problemRemind, and returns them.
-func problemsToTell(ctx context.Context, t *tx, now time.Time) ([]string, error) {
-	var out []string
+// of, or not for problemRemind, and returns them along with the IDs of those
+// that received a repeat reminder.
+func problemsToTell(ctx context.Context, t *tx, now time.Time) (out []string, reminded []int64, err error) {
 	var ids []int64
-	err := rowsOf(ctx, t, `SELECT p.id, p.source, p.message, p.target, p.streak_since, p.streak_count, p.alerted_at IS NOT NULL, ?1 - p.streak_since - p.streak_away_ms - p.away_ms
+	err = rowsOf(ctx, t, `SELECT p.id, p.source, p.message, p.target, p.streak_since, p.streak_count, p.alerted_at IS NOT NULL, ?1 - p.streak_since - p.streak_away_ms - p.away_ms
 		FROM job_problems p LEFT JOIN job_health j ON j.name = p.source
 		WHERE `+persistentSQL+` AND p.acked_at IS NULL AND (p.alerted_at IS NULL OR p.alerted_at <= ?1 - ?4)
 		ORDER BY p.source, p.message, p.target`,
@@ -709,19 +732,20 @@ func problemsToTell(ctx context.Context, t *tx, now time.Time) ([]string, error)
 			l := fmt.Sprintf("#%d %s: %d× over %s", p.ID, excerpt(p.label(), 60), p.StreakCount, spanText(time.Duration(max(up, 0))*time.Millisecond))
 			if again {
 				l += ", still unacknowledged"
+				reminded = append(reminded, p.ID)
 			}
 			out = append(out, l)
 			return nil
 		})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, id := range ids {
 		if _, err := t.ExecContext(ctx, `UPDATE job_problems SET alerted_at = ? WHERE id = ?`, now.UnixMilli(), id); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return out, nil
+	return out, reminded, nil
 }
 
 // spanText is a length of time in a word: 40s, 12m, 5h, 3d.
