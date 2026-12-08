@@ -446,9 +446,10 @@ type QuotaWindow struct {
 	ResetsAt int64   `json:"resets_at"` // ms
 }
 
-// UsageQuotaInput is one status line report.
+// UsageQuotaInput is one status line or CLI quota report.
 type UsageQuotaInput struct {
 	Machine    string       `json:"machine"`
+	Pool       string       `json:"pool,omitempty"` // claude (default), antigravity:gemini, antigravity:3p
 	Session    string       `json:"session,omitempty"`
 	Model      string       `json:"model,omitempty"`
 	ContextPct float64      `json:"context_pct,omitempty"`
@@ -475,6 +476,7 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	if in.Machine == "" {
 		return invalid("machine is required")
 	}
+	pool := normalizeQuotaPool(in.Pool)
 	now := s.nowMS()
 	at := now
 	if in.At > 0 && in.At <= now+60_000 && in.At > now-int64(time.Hour/time.Millisecond) {
@@ -488,19 +490,19 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 			session := clip(in.Session, 80)
 			var lastReset int64
 			var lastPct float64
-			err := t.QueryRowContext(ctx, `SELECT resets_at, percent FROM quota_samples WHERE user_id = ? AND span = ? AND at > ? AND session = ?
-				ORDER BY at DESC, id DESC LIMIT 1`, uid, name, at-quotaKeepEvery.Milliseconds(), session).Scan(&lastReset, &lastPct)
+			err := t.QueryRowContext(ctx, `SELECT resets_at, percent FROM quota_samples WHERE user_id = ? AND pool = ? AND span = ? AND at > ? AND session = ?
+				ORDER BY at DESC, id DESC LIMIT 1`, uid, pool, name, at-quotaKeepEvery.Milliseconds(), session).Scan(&lastReset, &lastPct)
 			if err != nil && err != sql.ErrNoRows {
 				return err
 			}
 			if err == nil && lastReset == w.ResetsAt && lastPct == w.Percent {
 				continue
 			}
-			if _, err := t.ExecContext(ctx, `INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine, session, model) VALUES (?,?,?,?,?,?,?,?)`,
-				uid, at, name, w.Percent, w.ResetsAt, in.Machine, session, clip(in.Model, 100)); err != nil {
+			if _, err := t.ExecContext(ctx, `INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model) VALUES (?,?,?,?,?,?,?,?,?)`,
+				uid, at, pool, name, w.Percent, w.ResetsAt, in.Machine, session, clip(in.Model, 100)); err != nil {
 				return err
 			}
-			if name == "seven_day" {
+			if name == "seven_day" && pool == QuotaPoolClaude {
 				if err := s.checkQuotaJump(ctx, t, uid, at, w.ResetsAt); err != nil {
 					return err
 				}

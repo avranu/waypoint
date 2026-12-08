@@ -159,9 +159,10 @@ type AutopilotJob struct {
 	Worktree string `json:"worktree,omitempty"`
 	Key      string `json:"key"` // the task to start
 	Title    string `json:"title"`
-	Done     string `json:"done"`  // the task the session finished
-	Agent    string `json:"agent"` // the identity wp next takes it as
-	Step     int64  `json:"step"`  // the step, for AutopilotStepWanted
+	Done     string `json:"done"`            // the task the session finished
+	Agent    string `json:"agent"`           // the identity wp next takes it as
+	Model    string `json:"model,omitempty"` // autopilot model selection, e.g. t3/antigravity/gemini-4-neon or claude/sonnet (WP-2241)
+	Step     int64  `json:"step"`            // the step, for AutopilotStepWanted
 	// Prompt is the template of what to paste (WP-308): the project's
 	// wording, else the admins', else DefaultAutopilotPrompt. The runner
 	// fills in {key}, {title}, {done} and {next}.
@@ -1487,6 +1488,14 @@ func (s *Service) pauseStep(ctx context.Context, st *stepRow, why string, rechec
 	return nil
 }
 
+// sessionQuotaPool returns the quota pool a running session draws from.
+func sessionQuotaPool(x *AgentSession) string {
+	if x != nil && x.CLI == "antigravity" {
+		return quotaPoolForT3("antigravity", x.Model)
+	}
+	return QuotaPoolClaude
+}
+
 // reviewWorkFirst starts a pending round's model work (another model's
 // audit, the Claude reviewer) as soon as the round is due, whatever the
 // session is doing: a person's turn, a turn of its own, background work.
@@ -1512,7 +1521,7 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 	if err != nil {
 		return nil, false, err
 	}
-	m, err := s.autopilotMeter(ctx, st.userID)
+	m, err := s.autopilotMeterForPool(ctx, st.userID, sessionQuotaPool(x))
 	if err != nil {
 		return nil, false, err
 	}
@@ -1653,7 +1662,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			return s.stepUpdate(ctx, st.id, StepWaiting, hold, detail, until)
 		}
 	}
-	m, err := s.autopilotMeter(ctx, st.userID)
+	m, err := s.autopilotMeterForPool(ctx, st.userID, sessionQuotaPool(x))
 	if err != nil {
 		return err
 	}
@@ -1840,7 +1849,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		s.tellOnce(ctx, st, WaitRate, "Autopilot paused", fmt.Sprintf("Autopilot paused in %s: %s. It goes on by itself at %s.", s.projectKeyOf(ctx, st.projectID), wait, s.clock(msTime(until))))
 		return nil
 	}
-	if st.byHand || !s.spendGoesOn(ctx, st.userID) {
+	if st.byHand || !s.spendGoesOnForPool(ctx, st.userID, sessionQuotaPool(x)) {
 		if wait, reason, until, err := s.autopilotPace(ctx, s.db.R, st.userID, st.projectID, lim, now, st.byHand); err != nil {
 			return err
 		} else if wait != "" {
@@ -3037,7 +3046,13 @@ func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRo
 	}
 	limited := ""
 	if _, lim, err := s.autopilotFor(ctx, s.db.R, st.userID, st.projectID); err == nil {
-		if m, err := s.autopilotMeter(ctx, st.userID); err == nil {
+		pool := QuotaPoolClaude
+		if st.sessionID != 0 {
+			if sx, serr := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, st.sessionID), now); serr == nil {
+				pool = sessionQuotaPool(sx)
+			}
+		}
+		if m, err := s.autopilotMeterForPool(ctx, st.userID, pool); err == nil {
 			if why, _ := autopilotPaused(m, lim, s.now()); why != "" {
 				kind := pauseReason(why)
 				key := "round-paused:" + strconv.FormatInt(review.id, 10) + ":" + kind

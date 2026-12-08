@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,6 +74,9 @@ func cmdUsageSync(c *cli, args []string) error {
 		o.Out = nil
 	}
 	res, err := usageSync(c, o)
+	if !*dry {
+		syncAntigravityQuota(context.Background(), c, 0)
+	}
 	if errors.Is(err, errUsageBusy) {
 		c.println("Another wp record usage --from-transcripts is running; it will pick this up.")
 		return nil
@@ -101,6 +105,9 @@ func usageHook(c *cli, stdin io.Reader, dir string) {
 		return
 	}
 	_, _ = usageSync(c, usageSyncOptions{Hook: true, Dir: dir, Files: []string{tp}})
+	if in.AgySessionID != "" || in.AgyTranscript != "" {
+		syncAntigravityQuota(context.Background(), c, agyQuotaHookEvery)
+	}
 }
 
 func usageSyncText(r *usageSyncResult) string {

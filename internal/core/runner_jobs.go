@@ -413,7 +413,19 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		case len(in.Agent) > 200 || len(in.Title) > 2000 || strings.ContainsFunc(in.Agent+in.Title, unicode.IsControl):
 			return n, "", nil, invalid("the agent or title is too long")
 		}
-		in.Dir, n.dir, n.cli, v = dir, dir, "claude", in
+		cli := "claude"
+		if strings.TrimSpace(in.Model) != "" {
+			spec, err := ParseAutopilotModel(in.Model)
+			if err != nil {
+				return n, "", nil, err
+			}
+			in.Model = spec.Raw
+			cli = spec.CLI
+			if spec.Surface == "t3" {
+				n.feature = FeatureAutopilotT3
+			}
+		}
+		in.Dir, n.dir, n.cli, v = dir, dir, cli, in
 		title = "Autopilot: start a session for " + in.Key
 	default:
 		return n, "", nil, invalid("kind must be command, apply, agent, review, audit, session, message, autopilot or autopilot_start")

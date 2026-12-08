@@ -92,6 +92,10 @@ const FeatureAutopilot = "autopilot"
 // own in tmux, and tmux is there (WP-ADR72).
 const FeatureAutopilotStart = "autopilot_start"
 
+// FeatureAutopilotT3: the runner's wp can start a T3 Code thread for autopilot
+// (t3 CLI is installed, WP-2241).
+const FeatureAutopilotT3 = "autopilot_t3"
+
 // FeatureAudit: the runner's wp runs audit jobs, with the change's diff in
 // the prompt (WP-348), a period's start found from a time and the diff
 // limited to paths (WP-548). A wp from before WP-548 says "audit" and would
@@ -154,7 +158,7 @@ const FeatureTieredHelpers = "tiered_helpers"
 // server via want_drain / hold_drain on POST /api/v1/runner/poll (WP-2154).
 const FeatureStaggerDrain = "stagger_drain"
 
-var runnerFeatures = []string{FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain}
+var runnerFeatures = []string{FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -907,8 +911,14 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 	if n.kind == JobReview && !slices.Contains(r.Features, FeatureConfine) {
 		return false
 	}
-	if n.kind == JobAutopilotStart && !slices.Contains(r.Features, FeatureAutopilotStart) {
-		return false
+	if n.kind == JobAutopilotStart {
+		req := FeatureAutopilotStart
+		if n.feature != "" {
+			req = n.feature
+		}
+		if !slices.Contains(r.Features, req) {
+			return false
+		}
 	}
 	if n.kind == JobAutopilot && !slices.Contains(r.Features, FeatureAutopilot) {
 		return false

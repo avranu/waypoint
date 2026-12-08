@@ -243,6 +243,8 @@ POST /autopilot/sessions/{id}/start.
                                       limits off until then, a past time back on
     GET  /autopilot/review-models     what review_model can be: {modes, gateway, runners} as {value, label,
                                       note}, and the default brief (default_text, max_text) (WP-1320)
+    GET  /autopilot/models            what autopilot task model can be: {default_model, t3, tmux} as
+                                      {value, label, note, surface, quota_pool, available} (WP-2241)
     PUT  /autopilot/projects/{key} {"enabled","limits","merge","reset"}   one project's (limits it
                                       doesn't set inherit your defaults)
     POST /autopilot/steps/{id}/stop|now   stop what it was about to do with a session, or do it now

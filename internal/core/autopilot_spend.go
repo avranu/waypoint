@@ -76,8 +76,11 @@ type weekReading struct {
 	perHour   *float64
 }
 
-func (s *Service) weekReading(ctx context.Context, uid int64, now time.Time) (*weekReading, error) {
-	l, err := s.currentQuota(ctx, uid, "seven_day", now)
+func (s *Service) weekReadingForPool(ctx context.Context, uid int64, pool string, now time.Time) (*weekReading, error) {
+	if pool == "" {
+		return nil, nil
+	}
+	l, err := s.currentQuotaForPool(ctx, uid, pool, "seven_day", now)
 	if err != nil || l == nil || l.Reset <= now.UnixMilli() {
 		return nil, err
 	}
@@ -172,6 +175,10 @@ func (s *Service) spendLimits(ctx context.Context, q queryer, uid int64) (Autopi
 // spendPlan is the week's-end plan for the person now. lim is their own
 // settings (spendLimits), m what the limits read.
 func (s *Service) spendPlan(ctx context.Context, uid int64, lim AutopilotLimits, m *AutopilotMeter, now time.Time) (*SpendPlan, error) {
+	return s.spendPlanForPool(ctx, uid, lim.autopilotModelSpec().QuotaPool, lim, m, now)
+}
+
+func (s *Service) spendPlanForPool(ctx context.Context, uid int64, activePool string, lim AutopilotLimits, m *AutopilotMeter, now time.Time) (*SpendPlan, error) {
 	p := &SpendPlan{On: valueOf(lim.SpendLeft), Cap: valueOf(lim.SpendAtOnce), Started: []*SpendStart{}}
 	if !p.On {
 		return p, nil
@@ -181,12 +188,16 @@ func (s *Service) spendPlan(ctx context.Context, uid int64, lim AutopilotLimits,
 		p.Why = "the week's end is set to 0 hours, so it starts nothing"
 		return p, nil
 	}
-	r, err := s.weekReading(ctx, uid, now)
+	r, err := s.weekReadingForPool(ctx, uid, activePool, now)
 	if err != nil {
 		return nil, err
 	}
 	if r == nil {
-		p.Why = "no quota reading for this week yet: Claude Code's status line posts one while a session runs"
+		if activePool == QuotaPoolAntigravityGemini || activePool == QuotaPoolAntigravity3P {
+			p.Why = "no " + quotaPoolLabel(activePool) + " quota reading for this week yet: your runner syncs it from agy usage"
+		} else {
+			p.Why = "no quota reading for this week yet: Claude Code's status line posts one while a session runs"
+		}
 		return p, nil
 	}
 	p.ResetsAt = ptrOf(r.reset)
