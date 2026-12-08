@@ -10,11 +10,11 @@ import (
 func TestReviewPromptCarriesHistory(t *testing.T) {
 	pr := &ForgePR{Title: "Fix it"}
 	ch := reviewChunk{text: "diff"}
-	with := reviewPrompt(pr, "", "", "", "", "- core/pulls.go: a hotspot (changes a lot)\n", ch, 1, 1, strategyDiff, nil, 0)
+	with := reviewPrompt(pr, "", "", "", "", "- core/pulls.go: a hotspot (changes a lot)\n", "", ch, 1, 1, strategyDiff, nil, 0)
 	if !strings.Contains(with, "core/pulls.go: a hotspot") || !strings.Contains(with, "history says about the changed files") {
 		t.Errorf("history missing:\n%s", with)
 	}
-	if without := reviewPrompt(pr, "", "", "", "", "", ch, 1, 1, strategyDiff, nil, 0); strings.Contains(without, "history says") {
+	if without := reviewPrompt(pr, "", "", "", "", "", "", ch, 1, 1, strategyDiff, nil, 0); strings.Contains(without, "history says") {
 		t.Errorf("empty history still mentioned:\n%s", without)
 	}
 }

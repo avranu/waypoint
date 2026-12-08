@@ -640,6 +640,9 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 		if err := s.refuseDiagnoseMerge(ctx, pr); err != nil {
 			return nil, err
 		}
+		if err := s.refuseChurnMerge(ctx, actor, pr); err != nil {
+			return nil, err
+		}
 	}
 	warning := s.prClaimWarning(ctx, actor, pr.ID)
 	var notice string

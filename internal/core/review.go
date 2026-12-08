@@ -437,7 +437,7 @@ var reviewSchema = map[string]any{
 // reviewPrompt is one chunk's request. st says what code the reviewer sees
 // besides the diff; head reads a file at the pull request's head (only
 // diff+files uses it), within budget characters.
-func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history string, ch reviewChunk, part, parts int, st reviewStrategy, head func(string) string, budget int) string {
+func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history, churn string, ch reviewChunk, part, parts int, st reviewStrategy, head func(string) string, budget int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, promptTitle, untrusted(excerpt(oneLine(pr.Title), 200)))
 	if d := strings.TrimSpace(pr.Body); d != "" {
@@ -457,6 +457,9 @@ func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history strin
 	}
 	if history != "" {
 		fmt.Fprintf(&b, promptHistory, history)
+	}
+	if churn != "" {
+		fmt.Fprintf(&b, promptChurn, churn)
 	}
 	b.WriteString(promptLimit)
 	if parts > 1 {

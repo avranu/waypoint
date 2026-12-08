@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode"
 
+	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -147,6 +148,20 @@ func planRound(b *Babysit, head string, stuck bool, worst string, worstN int, wh
 		return roundPlan{rung: rungAssessor, why: fmt.Sprintf("%d rounds made no progress (the same point again, a point on the last round's own change, or nothing pushed)", stalled(b))}
 	}
 	return plan
+}
+
+// escalateForChurn promotes any routine babysitting round directly to a fresh
+// high-effort Assessor round when deterministic Layer 1 PR churn holds are
+// active (WP-2232, WP-ADR170), even when external pushes bypassed b.Rounds or
+// stalled(b) saw new counterexample SHAs as forward progress.
+func escalateForChurn(plan roundPlan, st *PRChurnStatus) roundPlan {
+	if plan.rung >= rungAssessor || st == nil || !st.HoldActive || !st.Report.Tripped {
+		return plan
+	}
+	return roundPlan{
+		rung: rungAssessor,
+		why:  fmt.Sprintf("PR churn hold tripped: %s", strings.Join(st.Report.Reasons, "; ")),
+	}
 }
 
 // raiseForLedger moves a round up the ladder once its ledger is known: the
@@ -1301,6 +1316,9 @@ func (s *Service) assessorPrompt(ctx context.Context, b *Babysit, pr *PullReques
 		"Waypoint asks its owner and it waits for their answer. A question with no `Because:` line reaches nobody.\n\n", cmp(pr.BaseRef, "its base"))
 	writeEarlyCI(&p, round)
 	s.writeIntent(ctx, &p, b, pr)
+	if churnData, err := s.loadPRChurnData(ctx, pr); err == nil && churnData != nil && churnData.status != nil && churnData.status.Report.Tripped {
+		p.WriteString(prchurn.RenderAssessorSection(churnData.status.Report, churnData.findings, pr.Number, assessorDiffBudget, untrusted))
+	}
 	// Parked carries the assessor's own words and Reply a person's (or, for
 	// a rest, check names from the forge): fenced, as writeAllRounds does.
 	if r := lastRound(b); r != nil && r.Reply != "" && !r.RestUntil.IsZero() {

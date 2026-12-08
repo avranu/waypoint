@@ -2053,6 +2053,8 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 	plan := planRound(b, pr.HeadSHA, stuck && !lastPushFailed(b), worst, worstN, what)
 	if forced != nil {
 		plan = *forced
+	} else {
+		plan = escalateForChurn(plan, s.prChurnStatus(ctx, pr))
 	}
 	if plan.rung == rungAssessor {
 		probe := BabysitRound{Checks: failed, Comments: comments, Findings: findings}

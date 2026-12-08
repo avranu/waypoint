@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
@@ -1631,6 +1632,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	history := s.codeRiskNotes(ctx, f.ID, pr.Repo, paths)
 	intent := s.reviewIntent(ctx, pr.ID)
+	churnStatus := s.prChurnStatus(ctx, pr)
 	chunks, dropped := chunkDiff(files)
 	o.dropped = dropped
 	vchain := opts.Verifier
@@ -1721,9 +1723,17 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	for n, ch := range chunks {
 		o.cut = o.cut || ch.cut
 		conversation := reviewConversationFor(earlier, sr.threads, ch.files)
+		churnText := ""
+		if churnStatus != nil && churnStatus.Report.Tripped {
+			chPaths := make([]string, len(ch.files))
+			for i, fd := range ch.files {
+				chPaths[i] = fd.path
+			}
+			churnText = prchurn.RenderReviewerSection(churnStatus.Report, chPaths)
+		}
 		prompts := make([]string, len(chains))
 		for i := range chains {
-			prompts[i] = reviewPrompt(fp, rules, opts.Focus, conversation, intent, history, ch, n+1, len(chunks), arms[i].strategy, hf.get, budget)
+			prompts[i] = reviewPrompt(fp, rules, opts.Focus, conversation, intent, history, churnText, ch, n+1, len(chunks), arms[i].strategy, hf.get, budget)
 		}
 		var answers []reviewerAnswer
 		reviewed := false

@@ -1,0 +1,690 @@
+// Package prchurn implements deterministic, zero-LLM detection of PR review
+// whack-a-mole churn and regex-on-prose heuristic churn (WP-2232, WP-ADR170).
+// It imports only the Go standard library and internal/lazyre, never package core.
+package prchurn
+
+import (
+	stdcmp "cmp"
+	"fmt"
+	"path"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Default churn detection thresholds (WP-ADR170).
+const (
+	DefaultFileChurnRounds      = 4
+	DefaultHunkChurnRounds      = 3
+	DefaultHunkHalfWindow       = 30
+	DefaultPushChurnRounds      = 10
+	DefaultHeuristicChurnRounds = 2
+)
+
+// SignalKind identifies which deterministic churn detector tripped.
+type SignalKind string
+
+const (
+	SignalFileChurn      SignalKind = "file_churn"
+	SignalHunkChurn      SignalKind = "hunk_churn"
+	SignalPushChurn      SignalKind = "push_churn"
+	SignalHeuristicChurn SignalKind = "heuristic-churn"
+)
+
+// Thresholds configures Layer 1 churn detection; zero fields take defaults.
+type Thresholds struct {
+	FileChurnRounds      int
+	HunkChurnRounds      int
+	HunkHalfWindow       int
+	PushChurnRounds      int
+	HeuristicChurnRounds int
+}
+
+// DefaultThresholds returns the ADR170 defaults.
+func DefaultThresholds() Thresholds {
+	return Thresholds{
+		FileChurnRounds:      DefaultFileChurnRounds,
+		HunkChurnRounds:      DefaultHunkChurnRounds,
+		HunkHalfWindow:       DefaultHunkHalfWindow,
+		PushChurnRounds:      DefaultPushChurnRounds,
+		HeuristicChurnRounds: DefaultHeuristicChurnRounds,
+	}
+}
+
+func (t Thresholds) withDefaults() Thresholds {
+	d := DefaultThresholds()
+	if t.FileChurnRounds <= 0 {
+		t.FileChurnRounds = d.FileChurnRounds
+	}
+	if t.HunkChurnRounds <= 0 {
+		t.HunkChurnRounds = d.HunkChurnRounds
+	}
+	if t.HunkHalfWindow <= 0 {
+		t.HunkHalfWindow = d.HunkHalfWindow
+	}
+	if t.PushChurnRounds <= 0 {
+		t.PushChurnRounds = d.PushChurnRounds
+	}
+	if t.HeuristicChurnRounds <= 0 {
+		t.HeuristicChurnRounds = d.HeuristicChurnRounds
+	}
+	return t
+}
+
+// Finding is one normalized review comment, bot finding, or code audit finding.
+type Finding struct {
+	ID       string    `json:"id,omitempty"`
+	Source   string    `json:"source,omitempty"` // review_comment, bot_finding, audit_finding
+	RoundKey string    `json:"round_key,omitempty"`
+	Path     string    `json:"path,omitempty"`
+	Line     int       `json:"line,omitempty"`
+	Symbol   string    `json:"symbol,omitempty"`
+	Severity string    `json:"severity,omitempty"`
+	Title    string    `json:"title,omitempty"`
+	Body     string    `json:"body,omitempty"`
+	State    string    `json:"state,omitempty"`
+	Author   string    `json:"author,omitempty"`
+	At       time.Time `json:"at,omitzero"`
+}
+
+// Push is one commit/push on the pull request (external or babysitter).
+type Push struct {
+	SHA     string    `json:"sha"`
+	PrevSHA string    `json:"prev_sha,omitempty"`
+	Actor   string    `json:"actor,omitempty"`
+	Source  string    `json:"source,omitempty"` // external, babysit
+	Diff    string    `json:"diff,omitempty"`
+	At      time.Time `json:"at,omitzero"`
+}
+
+// Input is the full deterministic input for analyzing churn on one PR.
+type Input struct {
+	Findings   []Finding
+	Pushes     []Push
+	Thresholds Thresholds
+}
+
+// Signal is one tripped churn condition.
+type Signal struct {
+	Kind   SignalKind `json:"kind"`
+	Path   string     `json:"path,omitempty"`
+	Detail string     `json:"detail"`
+}
+
+// HunkChurn describes a ±30-line hunk or enclosing symbol hit across rounds.
+type HunkChurn struct {
+	Path      string `json:"path"`
+	StartLine int    `json:"start_line,omitempty"`
+	EndLine   int    `json:"end_line,omitempty"`
+	Symbol    string `json:"symbol,omitempty"`
+	Rounds    int    `json:"rounds"`
+	Findings  int    `json:"findings"`
+}
+
+// RegexChurn describes a regex literal mutated by consecutive review-fix commits.
+type RegexChurn struct {
+	Path     string   `json:"path"`
+	Identity string   `json:"identity"`
+	Kind     string   `json:"kind"`
+	Rounds   int      `json:"rounds"`
+	Commits  []string `json:"commits,omitempty"`
+	LastLine int      `json:"last_line,omitempty"`
+}
+
+// FileChurn summarizes churn metrics for a single file on the PR.
+type FileChurn struct {
+	Path           string       `json:"path"`
+	Rounds         int          `json:"rounds"`
+	Findings       int          `json:"findings"`
+	RoundKeys      []string     `json:"round_keys,omitempty"`
+	HotHunks       []HunkChurn  `json:"hot_hunks,omitempty"`
+	HeuristicChurn []RegexChurn `json:"heuristic_churn,omitempty"`
+	Tripped        bool         `json:"tripped"`
+}
+
+// Diagnosis summarizes a recorded architectural diagnosis verdict for a PR.
+type Diagnosis struct {
+	ID            int64     `json:"id"`
+	HeadSHA       string    `json:"head_sha,omitempty"`
+	Verdict       string    `json:"verdict"`
+	Summary       string    `json:"summary"`
+	ByKind        string    `json:"by_kind,omitempty"`
+	ByName        string    `json:"by_name,omitempty"`
+	TrippedRounds int       `json:"tripped_rounds,omitempty"`
+	MaxFileRounds int       `json:"max_file_rounds,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// Report is the deterministic output of Analyze.
+type Report struct {
+	Tripped            bool         `json:"tripped"`
+	Reasons            []string     `json:"reasons,omitempty"`
+	Signals            []Signal     `json:"signals,omitempty"`
+	TotalFindings      int          `json:"total_findings"`
+	PushesWithFindings int          `json:"pushes_with_findings"`
+	MaxFileRounds      int          `json:"max_file_rounds"`
+	HotFiles           []FileChurn  `json:"hot_files,omitempty"`
+	HotHunks           []HunkChurn  `json:"hot_hunks,omitempty"`
+	HeuristicChurn     []RegexChurn `json:"heuristic_churn,omitempty"`
+	Thresholds         Thresholds   `json:"-"`
+}
+
+// NormalizePath cleans a repository-relative file path for churn grouping.
+func NormalizePath(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.Trim(p, "`\"'")
+	p = strings.ReplaceAll(p, "\\", "/")
+	p = strings.TrimPrefix(p, "a/")
+	p = strings.TrimPrefix(p, "b/")
+	p = strings.TrimPrefix(p, "./")
+	p = strings.TrimPrefix(p, "/")
+	if p == "" || p == "/dev/null" || p == "dev/null" {
+		return ""
+	}
+	return path.Clean(p)
+}
+
+// shaCanon maps commit SHAs (including short prefixes >= 7 chars) to a single
+// canonical lowercase hex key so findings recorded against short and full SHAs
+// of the same push never double-count as two review rounds.
+type shaCanon struct {
+	fulls []string
+}
+
+func (c *shaCanon) register(raw string) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if !isHexSHA(s) {
+		return
+	}
+	for i, existing := range c.fulls {
+		if sameSHAPrefix(existing, s) {
+			if len(s) > len(existing) {
+				c.fulls[i] = s
+			}
+			return
+		}
+	}
+	c.fulls = append(c.fulls, s)
+}
+
+func (c *shaCanon) canonical(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	if !isHexSHA(s) {
+		return s
+	}
+	for _, existing := range c.fulls {
+		if sameSHAPrefix(existing, s) {
+			return existing
+		}
+	}
+	c.fulls = append(c.fulls, s)
+	return s
+}
+
+func isHexSHA(s string) bool {
+	if len(s) < 7 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func sameSHAPrefix(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	if len(a) < 7 || len(b) < 7 {
+		return false
+	}
+	return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 7 {
+		return sha[:7]
+	}
+	return sha
+}
+
+// Analyze computes all Layer 1 deterministic churn signals with zero LLM calls.
+func Analyze(in Input) Report {
+	th := in.Thresholds.withDefaults()
+	rep := Report{Thresholds: th}
+
+	var canon shaCanon
+	pushes := make([]Push, 0, len(in.Pushes))
+	for _, p := range in.Pushes {
+		p.SHA = strings.ToLower(strings.TrimSpace(p.SHA))
+		p.PrevSHA = strings.ToLower(strings.TrimSpace(p.PrevSHA))
+		canon.register(p.SHA)
+		canon.register(p.PrevSHA)
+		pushes = append(pushes, p)
+	}
+	for _, f := range in.Findings {
+		canon.register(f.RoundKey)
+	}
+	for i := range pushes {
+		pushes[i].SHA = canon.canonical(pushes[i].SHA)
+		pushes[i].PrevSHA = canon.canonical(pushes[i].PrevSHA)
+	}
+	slices.SortStableFunc(pushes, func(a, b Push) int {
+		if !a.At.IsZero() && !b.At.IsZero() {
+			if c := a.At.Compare(b.At); c != 0 {
+				return c
+			}
+		}
+		return 0
+	})
+
+	// Build diff-derived symbol hints per (sha, path) and latest per path so
+	// findings without explicit symbols can inherit enclosing hunk symbols.
+	diffSymbolsBySHA := map[string][]hunkSymbolSpan{}
+	diffSymbolsByPath := map[string][]hunkSymbolSpan{}
+	for _, p := range pushes {
+		if strings.TrimSpace(p.Diff) == "" {
+			continue
+		}
+		for _, fd := range parseUnifiedDiff(p.Diff) {
+			for _, h := range fd.hunks {
+				if h.symbol == "" {
+					continue
+				}
+				span := hunkSymbolSpan{start: h.newStart, end: h.newStart + max(h.newCount, 1), symbol: h.symbol}
+				if p.SHA != "" {
+					key := p.SHA + "\x00" + fd.path
+					diffSymbolsBySHA[key] = append(diffSymbolsBySHA[key], span)
+				}
+				diffSymbolsByPath[fd.path] = append(diffSymbolsByPath[fd.path], span)
+			}
+		}
+	}
+
+	findings := make([]Finding, 0, len(in.Findings))
+	for _, f := range in.Findings {
+		nf := f
+		nf.Path = NormalizePath(f.Path)
+		nf.RoundKey = resolveFindingRound(&canon, nf, pushes)
+		nf.Symbol = strings.TrimSpace(nf.Symbol)
+		if nf.Symbol == "" && nf.Path != "" && nf.Line > 0 {
+			nf.Symbol = lookupSymbol(diffSymbolsBySHA[nf.RoundKey+"\x00"+nf.Path], nf.Line)
+			if nf.Symbol == "" {
+				nf.Symbol = lookupSymbol(diffSymbolsByPath[nf.Path], nf.Line)
+			}
+		}
+		findings = append(findings, nf)
+	}
+	rep.TotalFindings = len(findings)
+
+	// 1. Push-finding churn: distinct review rounds with findings on this PR.
+	prRounds := map[string]bool{}
+	type fileAgg struct {
+		path     string
+		rounds   map[string]bool
+		order    []string
+		findings []Finding
+	}
+	byFile := map[string]*fileAgg{}
+	for _, f := range findings {
+		if f.RoundKey != "" {
+			prRounds[f.RoundKey] = true
+		}
+		if f.Path == "" {
+			continue
+		}
+		fa := byFile[f.Path]
+		if fa == nil {
+			fa = &fileAgg{path: f.Path, rounds: map[string]bool{}}
+			byFile[f.Path] = fa
+		}
+		fa.findings = append(fa.findings, f)
+		if f.RoundKey != "" && !fa.rounds[f.RoundKey] {
+			fa.rounds[f.RoundKey] = true
+			fa.order = append(fa.order, f.RoundKey)
+		}
+	}
+	rep.PushesWithFindings = len(prRounds)
+
+	// 2. Heuristic / regex churn across consecutive review-fix commits.
+	regexChurn := detectHeuristicChurn(pushes, findings, th)
+	rep.HeuristicChurn = regexChurn
+	regexByFile := map[string][]RegexChurn{}
+	for _, rc := range regexChurn {
+		regexByFile[rc.Path] = append(regexByFile[rc.Path], rc)
+	}
+
+	// 3. Per-file & per-hunk/symbol churn.
+	filePaths := make([]string, 0, len(byFile)+len(regexByFile))
+	seenPath := map[string]bool{}
+	for p := range byFile {
+		seenPath[p] = true
+		filePaths = append(filePaths, p)
+	}
+	for p := range regexByFile {
+		if !seenPath[p] {
+			seenPath[p] = true
+			filePaths = append(filePaths, p)
+		}
+	}
+	slices.Sort(filePaths)
+
+	for _, p := range filePaths {
+		fa := byFile[p]
+		fc := FileChurn{Path: p}
+		if fa != nil {
+			fc.Rounds = len(fa.rounds)
+			fc.Findings = len(fa.findings)
+			fc.RoundKeys = fa.order
+			if fc.Rounds > rep.MaxFileRounds {
+				rep.MaxFileRounds = fc.Rounds
+			}
+			if fc.Rounds >= th.FileChurnRounds {
+				fc.Tripped = true
+				detail := fmt.Sprintf("%s hit in %d distinct review rounds (%d findings)", p, fc.Rounds, fc.Findings)
+				rep.Signals = append(rep.Signals, Signal{Kind: SignalFileChurn, Path: p, Detail: detail})
+				rep.Reasons = append(rep.Reasons, fmt.Sprintf("file churn: %s", detail))
+			}
+			hunks := detectHunkChurn(p, fa.findings, th)
+			if len(hunks) > 0 {
+				fc.HotHunks = hunks
+				fc.Tripped = true
+				for _, h := range hunks {
+					rep.HotHunks = append(rep.HotHunks, h)
+					loc := hunkLocation(h)
+					detail := fmt.Sprintf("%s hit in %d distinct review rounds (%d findings)", loc, h.Rounds, h.Findings)
+					rep.Signals = append(rep.Signals, Signal{Kind: SignalHunkChurn, Path: p, Detail: detail})
+					rep.Reasons = append(rep.Reasons, fmt.Sprintf("hunk churn: %s", detail))
+				}
+			}
+		}
+		if rcs := regexByFile[p]; len(rcs) > 0 {
+			fc.HeuristicChurn = rcs
+			fc.Tripped = true
+			for _, rc := range rcs {
+				detail := fmt.Sprintf("%s (%s via %s) mutated across %d review rounds", p, rc.Identity, rc.Kind, rc.Rounds)
+				rep.Signals = append(rep.Signals, Signal{Kind: SignalHeuristicChurn, Path: p, Detail: detail})
+				rep.Reasons = append(rep.Reasons, fmt.Sprintf("heuristic-churn: %s", detail))
+			}
+		}
+		if fc.Tripped {
+			rep.HotFiles = append(rep.HotFiles, fc)
+		}
+	}
+
+	if rep.PushesWithFindings >= th.PushChurnRounds {
+		detail := fmt.Sprintf("%d pushes with new findings (%d total findings)", rep.PushesWithFindings, rep.TotalFindings)
+		rep.Signals = append(rep.Signals, Signal{Kind: SignalPushChurn, Detail: detail})
+		rep.Reasons = append(rep.Reasons, fmt.Sprintf("push churn: %s", detail))
+	}
+
+	// Sort hot files hottest first: heuristic-churn first, then rounds, then findings, then path.
+	slices.SortStableFunc(rep.HotFiles, func(a, b FileChurn) int {
+		if c := stdcmp.Compare(len(b.HeuristicChurn), len(a.HeuristicChurn)); c != 0 {
+			return c
+		}
+		if c := stdcmp.Compare(b.Rounds, a.Rounds); c != 0 {
+			return c
+		}
+		if c := stdcmp.Compare(b.Findings, a.Findings); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Path, b.Path)
+	})
+
+	// If push churn tripped without any single hot file crossing file/hunk/regex thresholds,
+	// include the top churning files (with >= 2 rounds) as context in HotFiles (Tripped: false)
+	// so Layer 2/3/4 prompts still point reviewers to the busiest files.
+	if len(rep.Signals) > 0 && len(rep.HotFiles) == 0 {
+		var extras []FileChurn
+		for _, fa := range byFile {
+			if len(fa.rounds) >= 2 {
+				extras = append(extras, FileChurn{
+					Path:      fa.path,
+					Rounds:    len(fa.rounds),
+					Findings:  len(fa.findings),
+					RoundKeys: fa.order,
+				})
+			}
+		}
+		slices.SortStableFunc(extras, func(a, b FileChurn) int {
+			if c := stdcmp.Compare(b.Rounds, a.Rounds); c != 0 {
+				return c
+			}
+			if c := stdcmp.Compare(b.Findings, a.Findings); c != 0 {
+				return c
+			}
+			return strings.Compare(a.Path, b.Path)
+		})
+		if len(extras) > 5 {
+			extras = extras[:5]
+		}
+		rep.HotFiles = extras
+	}
+
+	rep.Tripped = len(rep.Signals) > 0
+	return rep
+}
+
+func resolveFindingRound(canon *shaCanon, f Finding, pushes []Push) string {
+	if rk := canon.canonical(f.RoundKey); rk != "" {
+		return rk
+	}
+	// Fall back to the latest push at or before the finding's timestamp.
+	if !f.At.IsZero() && len(pushes) > 0 {
+		best := ""
+		for _, p := range pushes {
+			if p.SHA == "" {
+				continue
+			}
+			if !p.At.IsZero() && p.At.After(f.At) {
+				break
+			}
+			best = p.SHA
+		}
+		if best != "" {
+			return best
+		}
+	}
+	// Last resort: 10-minute timestamp bucket or finding ID.
+	if !f.At.IsZero() {
+		return fmt.Sprintf("ts:%d", f.At.Unix()/600)
+	}
+	if f.ID != "" {
+		return "id:" + f.ID
+	}
+	return ""
+}
+
+type hunkSymbolSpan struct {
+	start, end int
+	symbol     string
+}
+
+func lookupSymbol(spans []hunkSymbolSpan, line int) string {
+	for _, sp := range spans {
+		if line >= sp.start-5 && line <= sp.end+5 {
+			return sp.symbol
+		}
+	}
+	return ""
+}
+
+// detectHunkChurn finds non-overlapping ±HunkHalfWindow line clusters and
+// enclosing-symbol clusters that have findings in >= HunkChurnRounds distinct
+// review rounds.
+func detectHunkChurn(filePath string, findings []Finding, th Thresholds) []HunkChurn {
+	var out []HunkChurn
+	coveredLines := make([][2]int, 0)
+
+	// A. Enclosing symbol churn (when symbol is known).
+	type symGroup struct {
+		symbol  string
+		rounds  map[string]bool
+		count   int
+		minLine int
+		maxLine int
+	}
+	bySym := map[string]*symGroup{}
+	for _, f := range findings {
+		if f.Symbol == "" || f.RoundKey == "" {
+			continue
+		}
+		g := bySym[f.Symbol]
+		if g == nil {
+			g = &symGroup{symbol: f.Symbol, rounds: map[string]bool{}, minLine: f.Line, maxLine: f.Line}
+			bySym[f.Symbol] = g
+		}
+		g.rounds[f.RoundKey] = true
+		g.count++
+		if f.Line > 0 {
+			if g.minLine == 0 || f.Line < g.minLine {
+				g.minLine = f.Line
+			}
+			if f.Line > g.maxLine {
+				g.maxLine = f.Line
+			}
+		}
+	}
+	symKeys := make([]string, 0, len(bySym))
+	for k := range bySym {
+		symKeys = append(symKeys, k)
+	}
+	slices.Sort(symKeys)
+	for _, k := range symKeys {
+		g := bySym[k]
+		if len(g.rounds) >= th.HunkChurnRounds {
+			out = append(out, HunkChurn{
+				Path:      filePath,
+				StartLine: g.minLine,
+				EndLine:   g.maxLine,
+				Symbol:    g.symbol,
+				Rounds:    len(g.rounds),
+				Findings:  g.count,
+			})
+			if g.minLine > 0 && g.maxLine > 0 {
+				coveredLines = append(coveredLines, [2]int{g.minLine, g.maxLine})
+			}
+		}
+	}
+
+	// B. Sliding-window ±HunkHalfWindow line clustering (window width = 2*HunkHalfWindow).
+	// Using a bounded width avoids single-linkage chaining across unrelated parts of a file.
+	type linePoint struct {
+		line  int
+		round string
+	}
+	var pts []linePoint
+	for _, f := range findings {
+		if f.Line > 0 && f.RoundKey != "" {
+			pts = append(pts, linePoint{line: f.Line, round: f.RoundKey})
+		}
+	}
+	if len(pts) == 0 {
+		return out
+	}
+	slices.SortStableFunc(pts, func(a, b linePoint) int {
+		if c := stdcmp.Compare(a.line, b.line); c != 0 {
+			return c
+		}
+		return strings.Compare(a.round, b.round)
+	})
+
+	maxSpan := 2 * th.HunkHalfWindow
+	used := make([]bool, len(pts))
+	for {
+		bestStart, bestEnd := -1, -1
+		bestRounds, bestCount := 0, 0
+		for i := 0; i < len(pts); i++ {
+			if used[i] {
+				continue
+			}
+			rounds := map[string]bool{}
+			count := 0
+			lastIdx := i
+			for j := i; j < len(pts); j++ {
+				if pts[j].line-pts[i].line > maxSpan {
+					break
+				}
+				if used[j] {
+					continue
+				}
+				rounds[pts[j].round] = true
+				count++
+				lastIdx = j
+			}
+			if len(rounds) >= th.HunkChurnRounds {
+				if len(rounds) > bestRounds || (len(rounds) == bestRounds && count > bestCount) {
+					bestStart, bestEnd = i, lastIdx
+					bestRounds, bestCount = len(rounds), count
+				}
+			}
+		}
+		if bestStart < 0 {
+			break
+		}
+		startLine, endLine := pts[bestStart].line, pts[bestEnd].line
+		for k := bestStart; k <= bestEnd; k++ {
+			if !used[k] && pts[k].line-pts[bestStart].line <= maxSpan {
+				used[k] = true
+			}
+		}
+		if !rangeCovered(coveredLines, startLine, endLine) {
+			out = append(out, HunkChurn{
+				Path:      filePath,
+				StartLine: startLine,
+				EndLine:   endLine,
+				Rounds:    bestRounds,
+				Findings:  bestCount,
+			})
+			coveredLines = append(coveredLines, [2]int{startLine, endLine})
+		}
+	}
+
+	slices.SortStableFunc(out, func(a, b HunkChurn) int {
+		if c := stdcmp.Compare(b.Rounds, a.Rounds); c != 0 {
+			return c
+		}
+		if c := stdcmp.Compare(b.Findings, a.Findings); c != 0 {
+			return c
+		}
+		if c := stdcmp.Compare(a.StartLine, b.StartLine); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Symbol, b.Symbol)
+	})
+	return out
+}
+
+func rangeCovered(covered [][2]int, start, end int) bool {
+	for _, c := range covered {
+		if start >= c[0]-5 && end <= c[1]+5 {
+			return true
+		}
+	}
+	return false
+}
+
+func hunkLocation(h HunkChurn) string {
+	switch {
+	case h.Symbol != "" && h.StartLine > 0 && h.EndLine > h.StartLine:
+		return fmt.Sprintf("%s:%s (L%d-%d)", h.Path, h.Symbol, h.StartLine, h.EndLine)
+	case h.Symbol != "":
+		return fmt.Sprintf("%s:%s", h.Path, h.Symbol)
+	case h.StartLine > 0 && h.EndLine > h.StartLine:
+		return fmt.Sprintf("%s:L%d-%d", h.Path, h.StartLine, h.EndLine)
+	case h.StartLine > 0:
+		return fmt.Sprintf("%s:L%d", h.Path, h.StartLine)
+	default:
+		return h.Path
+	}
+}

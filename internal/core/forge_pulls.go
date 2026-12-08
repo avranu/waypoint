@@ -98,6 +98,13 @@ type ForgeHeadPRFinder interface {
 	OpenPRsFromHead(ctx context.Context, f *Forge, repo, head string) ([]*ForgePR, error)
 }
 
+// ForgeCommitDiff reads the unified diff between two commits on a repo, for
+// deterministic PR churn / heuristic-churn analysis on external pushes
+// (WP-2232, WP-ADR170). httpForgeClient implements it.
+type ForgeCommitDiff interface {
+	CompareDiff(ctx context.Context, f *Forge, repo, base, head string) (string, error)
+}
+
 // OpenPRsFromHead is the open pull requests from branch head of repo: GitLab
 // and GitHub filter on the branch; Forgejo is paged through its open ones.
 func (c *httpForgeClient) OpenPRsFromHead(ctx context.Context, f *Forge, repo, head string) ([]*ForgePR, error) {
@@ -339,6 +346,50 @@ func (c *httpForgeClient) PRDiff(ctx context.Context, f *Forge, repo string, pr 
 		return c.glDiff(ctx, f, repo, pr.Number)
 	}
 	return c.raw(ctx, f, fmt.Sprintf("/repos/%s/pulls/%d.diff", repo, pr.Number), "text/plain", maxDiffBytes)
+}
+
+// CompareDiff reads the unified diff between base and head (or head alone when
+// base is empty), capped to maxPushDiffBytes.
+func (c *httpForgeClient) CompareDiff(ctx context.Context, f *Forge, repo, base, head string) (string, error) {
+	if head == "" {
+		return "", nil
+	}
+	switch f.Kind {
+	case "github":
+		if base != "" {
+			return c.raw(ctx, f, fmt.Sprintf("/repos/%s/compare/%s...%s", repo, url.PathEscape(base), url.PathEscape(head)), "application/vnd.github.v3.diff", maxPushDiffBytes)
+		}
+		return c.raw(ctx, f, fmt.Sprintf("/repos/%s/commits/%s", repo, url.PathEscape(head)), "application/vnd.github.v3.diff", maxPushDiffBytes)
+	case "gitlab":
+		if base != "" {
+			var res struct {
+				Diffs []struct {
+					OldPath string `json:"old_path"`
+					NewPath string `json:"new_path"`
+					Diff    string `json:"diff"`
+				} `json:"diffs"`
+			}
+			if err := c.do(ctx, f, http.MethodGet, fmt.Sprintf("%s/repository/compare?from=%s&to=%s", glProject(repo), url.QueryEscape(base), url.QueryEscape(head)), nil, &res); err != nil {
+				return "", err
+			}
+			var b strings.Builder
+			for _, d := range res.Diffs {
+				fmt.Fprintf(&b, "diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n%s\n", d.OldPath, d.NewPath, d.OldPath, d.NewPath, d.Diff)
+				if b.Len() >= maxPushDiffBytes {
+					break
+				}
+			}
+			return b.String(), nil
+		}
+		return "", nil
+	}
+	// Forgejo / Gitea
+	if base != "" {
+		if d, err := c.raw(ctx, f, fmt.Sprintf("/repos/%s/compare/%s...%s.diff", repo, url.PathEscape(base), url.PathEscape(head)), "text/plain", maxPushDiffBytes); err == nil {
+			return d, nil
+		}
+	}
+	return c.raw(ctx, f, fmt.Sprintf("/repos/%s/git/commits/%s.diff", repo, url.PathEscape(head)), "text/plain", maxPushDiffBytes)
 }
 
 // maxRepoFile bounds config and instruction files read from a repo.

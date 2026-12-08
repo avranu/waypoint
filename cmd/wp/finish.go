@@ -112,6 +112,9 @@ func cmdFinish(c *cli, args []string) error {
 		if err := c.refuseDiagnoseRound(keys); err != nil {
 			return err
 		}
+		if err := c.refuseChurnHold(f); err != nil {
+			return err
+		}
 	}
 	if !shipping && keyErr != nil {
 		return keyErr
@@ -480,6 +483,67 @@ func (c *cli) refuseDiagnoseRound(keys []string) error {
 		return nil
 	}
 	return fmt.Errorf("%s's round %d is a diagnose round: it ships no code, so there is nothing to ship yet. Record what you found with wp objective diagnose %s -f FILE; the same round then opens again as a work round, and that is the round to ship in (a person can skip the diagnosis with wp objective next %s)", key, o.Round, key, key)
+}
+
+// refuseChurnHold stops wp ship before committing or pushing when the current
+// branch's open pull request is under a deterministic PR churn hold (WP-2232).
+// Anything the server can't say is left to OpenPullRequest's server-side gate.
+func (c *cli) refuseChurnHold(f prOpenFlags) error {
+	branch, err := localGit("rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return nil
+	}
+	branch = strings.TrimSpace(branch)
+	if branch == "" || branch == "HEAD" {
+		return nil
+	}
+	sc, err := c.scopeFor(f.sf)
+	if err != nil {
+		return nil
+	}
+	project, err := sc.home()
+	if err != nil || project == "" {
+		return nil
+	}
+	raw, err := c.call("GET", "/api/v1/pulls?"+url.Values{"project": {project}, "state": {"open"}, "days": {"3650"}}.Encode(), nil)
+	if err != nil {
+		return nil
+	}
+	var list struct {
+		Pulls []struct {
+			ID      int64  `json:"id"`
+			Repo    string `json:"repo"`
+			Number  int    `json:"number"`
+			HeadRef string `json:"head_ref"`
+		} `json:"pulls"`
+	}
+	if jsonInto(raw, &list) != nil {
+		return nil
+	}
+	repo := *f.repo
+	if repo == "" {
+		repo, _ = gitRepoHere()
+	}
+	for _, p := range list.Pulls {
+		if p.HeadRef != branch || (repo != "" && !strings.EqualFold(p.Repo, repo)) {
+			continue
+		}
+		var ch struct {
+			HoldActive bool   `json:"hold_active"`
+			Banner     string `json:"banner"`
+		}
+		if err := c.do("GET", fmt.Sprintf("/api/v1/pulls/%d/churn", p.ID), nil, &ch); err != nil {
+			return nil
+		}
+		if ch.HoldActive {
+			if ch.Banner != "" {
+				return fmt.Errorf("%s", strings.TrimRight(ch.Banner, "\n"))
+			}
+			return fmt.Errorf("CHURN HOLD — ARCHITECTURAL DIAGNOSIS REQUIRED on %s#%d: record a verdict with wp pr diagnose %d --verdict rearchitect|simplify|narrow|defer|proceed -m \"...\"", p.Repo, p.Number, p.Number)
+		}
+		return nil
+	}
+	return nil
 }
 
 // offerDeferred is the stop an Opus or Fable agent's wp ship makes once for
