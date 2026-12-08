@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -469,17 +471,396 @@ func TestCIDoctorOpenIssueHintSameProjectOnly(t *testing.T) {
 		}
 	}
 
-	// Verify closed issue and prefix-only identifier do not match.
-	if got := e.s.doctorTestOpenIssue(e.ctx, e.admin, ownProj.ID, "TestClosedOnly"); got != "" {
-		t.Errorf("closed issue matched: %q", got)
+	// Verify closed (done and canceled) issues and prefix-only identifiers do not match.
+	canceledIssue, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{
+		Project: ownProj.Key, Type: "bug", Title: "Flaky in CI: TestCanceledOnly",
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := e.s.doctorTestOpenIssue(e.ctx, e.admin, ownProj.ID, "TestPrefix"); got != "" {
-		t.Errorf("prefix-only identifier matched: %q", got)
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`UPDATE issues SET status_id = (SELECT id FROM statuses WHERE project_id = ? AND category = 'canceled' LIMIT 1) WHERE id = ?`,
+		ownProj.ID, canceledIssue.ID); err != nil {
+		t.Fatal(err)
 	}
-	// Verify non-member actor sees no issues from ownProj.
+	if got, ok := e.s.doctorTestOpenIssue(e.ctx, e.admin, ownProj.ID, "TestClosedOnly"); !ok || got != "" {
+		t.Errorf("closed issue = (%q, %v), want (\"\", true)", got, ok)
+	}
+	if got, ok := e.s.doctorTestOpenIssue(e.ctx, e.admin, ownProj.ID, "TestCanceledOnly"); !ok || got != "" {
+		t.Errorf("canceled issue = (%q, %v), want (\"\", true)", got, ok)
+	}
+	if got, ok := e.s.doctorTestOpenIssue(e.ctx, e.admin, ownProj.ID, "TestPrefix"); !ok || got != "" {
+		t.Errorf("prefix-only identifier = (%q, %v), want (\"\", true)", got, ok)
+	}
+	// Verify non-member actor sees no issues from ownProj directly or via CIDoctor.
 	outsider := e.user("outsider", false)
-	if got := e.s.doctorTestOpenIssue(e.ctx, outsider, ownProj.ID, "TestTrackedTitle"); got != "" {
-		t.Errorf("unauthorized actor saw issue %q", got)
+	if got, ok := e.s.doctorTestOpenIssue(e.ctx, outsider, ownProj.ID, "TestTrackedTitle"); !ok || got != "" {
+		t.Errorf("unauthorized actor = (%q, %v), want (\"\", true)", got, ok)
+	}
+	// Attach a second project that outsider CAN view: CIDoctor picks the first
+	// attached project the actor can see (3529.18) and checks open issues there.
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`,
+		otherProj.ID, f.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.SetMember(e.ctx, e.admin, otherProj.Key, outsider.User.Username, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	e.s.ciBoard.mu.Lock()
+	e.s.ciBoard.snap.repos[0].ref.projects = append(e.s.ciBoard.snap.repos[0].ref.projects, ciProject{id: otherProj.ID, key: otherProj.Key})
+	e.s.ciBoard.mu.Unlock()
+	dOut, err := e.s.CIDoctor(e.ctx, outsider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jiOut := slices.IndexFunc(dOut.Jobs, func(j CIDoctorJob) bool { return j.Name == job })
+	if jiOut < 0 {
+		t.Fatalf("outsider missing job %s in %+v", job, dOut.Jobs)
+	}
+	if dOut.Jobs[jiOut].Project != otherProj.Key {
+		t.Errorf("outsider project = %q, want %q", dOut.Jobs[jiOut].Project, otherProj.Key)
+	}
+	if got := dOut.Jobs[jiOut].RepeatTests[0].Issue; got != "" {
+		t.Errorf("outsider leaked ownProj issue %q", got)
+	}
+	if got := dOut.Jobs[jiOut].RepeatTests[2].Issue; !strings.HasPrefix(got, otherProj.Key+"-") {
+		t.Errorf("outsider missed %s open issue, got %q", otherProj.Key, got)
+	}
+}
+
+// 3529.1, 3529.3: when open-issue lookup fails or context is canceled,
+// repeatTestsDetail must NOT falsely claim "no open issue in PROJECT".
+func TestCIDoctorOpenIssueLookupFailureNoFalseNegative(t *testing.T) {
+	e, p, _ := setupDoctorEvidenceEnv(t)
+	if _, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{
+		Project: p.Key, Type: "bug", Title: "Flaky in CI: TestCanceledCtx",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cctx, cancel := context.WithCancel(e.ctx)
+	cancel()
+	if key, ok := e.s.doctorTestOpenIssue(cctx, e.admin, p.ID, "TestCanceledCtx"); ok || key != "" {
+		t.Errorf("canceled lookup = (%q, %v), want (\"\", false)", key, ok)
+	}
+	// Render detail with an unchecked test vs a checked negative test.
+	detail := repeatTestsDetail([]CIDoctorTest{
+		{Name: "TestChecked", Fails: 4, IssueChecked: true},
+		{Name: "TestUnchecked", Fails: 3, IssueChecked: false},
+	}, p.Key)
+	if !strings.Contains(detail, "TestChecked (4 failing runs; no open issue in "+p.Key+")") {
+		t.Errorf("checked negative missing hint: %q", detail)
+	}
+	if !strings.Contains(detail, "TestUnchecked (3 failing runs)") || strings.Contains(detail, "TestUnchecked (3 failing runs; no open issue") {
+		t.Errorf("unchecked test falsely printed negative hint: %q", detail)
+	}
+}
+
+// 3529.2, 3529.6: tasks excluded by fatesOf as not the job's own (conflicted
+// stack runs, failed-after) do not count toward repeat-failing tests; and
+// OnePR stored-evidence jobs name only that PR's own failing runs.
+func TestCIDoctorExcludesNotOwnAndOnePRUnrelatedRuns(t *testing.T) {
+	e, p, f := setupDoctorEvidenceEnv(t)
+	now := e.clockNow()
+	const repo, wf = "acme/app", "ci.yml"
+
+	res, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO pull_requests(forge_id, repo, number, url, title, state, base_ref, head_ref, head_sha, author, created_at, updated_at)
+		VALUES (?, ?, 42, 'https://git.example/acme/app/pulls/42', 'PR 42', 'open', 'main', 'pr42', 'pr42sha', 'alice', ?, ?)`,
+		f.ID, repo, now.Add(-2*time.Hour).UnixMilli(), now.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prID, _ := res.LastInsertId()
+
+	// Part 1: Unreliable job with 3 passes + 2 own failures (TestOwnTwice) + 3 conflicted
+	// stack failures (TestConflictOnly) -> Runs=8, Failure=2 (unreliable), TestConflictOnly must NOT be named!
+	var tasks []ActionTask
+	for i := int64(1); i <= 3; i++ {
+		end := now.Add(-time.Duration(10-i) * time.Hour)
+		tid := 100 + i
+		sha := fmt.Sprintf("ok%d", i)
+		tasks = append(tasks, ActionTask{
+			ID: tid, RunNumber: tid, WorkflowID: wf, Name: "go-race",
+			SHA: sha, Branch: "feat", Event: "pull_request",
+			Status: "success", Started: end.Add(-5 * time.Minute), Updated: end,
+		})
+		seedDoctorTestEvidence(t, e, f.ID, repo, tid, sha, "internal/core", "TestHealthy", "pass", end)
+	}
+	for i := int64(1); i <= 2; i++ {
+		end := now.Add(-time.Duration(5-i) * time.Hour)
+		tid := 200 + i
+		sha := fmt.Sprintf("own%d", i)
+		tasks = append(tasks, ActionTask{
+			ID: tid, RunNumber: tid, WorkflowID: wf, Name: "go-race",
+			SHA: sha, Branch: "feat", Event: "pull_request",
+			Status: "failure", Started: end.Add(-5 * time.Minute), Updated: end,
+		})
+		seedDoctorTestEvidence(t, e, f.ID, repo, tid, sha, "internal/core", "TestOwnTwice", "fail", end)
+	}
+	for i := int64(1); i <= 3; i++ {
+		end := now.Add(-time.Duration(3-i) * time.Hour)
+		tid := 300 + i
+		sha := fmt.Sprintf("conf%d", i)
+		tasks = append(tasks, ActionTask{
+			ID: tid, RunNumber: tid, WorkflowID: wf, Name: "go-race",
+			SHA: sha, Branch: stackPrefix + "main/1-a", Event: "push",
+			Status: "failure", Started: end.Add(-5 * time.Minute), Updated: end,
+		})
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, created_at)
+			VALUES (?, ?, 'main', ?, 'b', '[]', 0, ?, ?, ?, ?)`,
+			f.ID, repo, prID, stackPrefix+"main/1-a", sha, stackConflict, end.Add(-time.Minute).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		seedDoctorTestEvidence(t, e, f.ID, repo, tid, sha, "internal/core", "TestConflictOnly", "fail", end)
+	}
+
+	// Part 2: OnePR job ("go-unit"): 5 passes + 2 own failures on PR #42's head
+	// (TestPR42Only) + 1 conflicted failure on another PR (TestUnrelatedPR).
+	for i := int64(1); i <= 5; i++ {
+		end := now.Add(-time.Duration(10-i) * time.Hour)
+		tid := 400 + i
+		tasks = append(tasks, ActionTask{
+			ID: tid, RunNumber: tid, WorkflowID: wf, Name: "go-unit",
+			SHA: fmt.Sprintf("upass%d", i), Branch: "feat", Event: "pull_request",
+			Status: "success", Started: end.Add(-5 * time.Minute), Updated: end,
+		})
+		seedDoctorTestEvidence(t, e, f.ID, repo, tid, fmt.Sprintf("upass%d", i), "internal/core", "TestHealthy", "pass", end)
+	}
+	for i := int64(1); i <= 2; i++ {
+		end := now.Add(-time.Duration(3-i) * time.Hour)
+		tid := 500 + i
+		tasks = append(tasks, ActionTask{
+			ID: tid, RunNumber: tid, WorkflowID: wf, Name: "go-unit",
+			SHA: "pr42sha", Branch: "pr42", Event: "pull_request",
+			Status: "failure", Started: end.Add(-5 * time.Minute), Updated: end,
+		})
+		seedDoctorTestEvidence(t, e, f.ID, repo, tid, "pr42sha", "internal/core", "TestPR42Only", "fail", end)
+	}
+	// Add a conflicted task for go-unit with TestUnrelatedPR (notOwn, not PR 42).
+	end := now.Add(-30 * time.Minute)
+	tasks = append(tasks, ActionTask{
+		ID: 599, RunNumber: 599, WorkflowID: wf, Name: "go-unit",
+		SHA: "confother", Branch: stackPrefix + "main/9-z", Event: "push",
+		Status: "failure", Started: end.Add(-5 * time.Minute), Updated: end,
+	})
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, created_at)
+		VALUES (?, ?, 'main', ?, 'b', '[]', 0, ?, 'confother', ?, ?)`,
+		f.ID, repo, prID, stackPrefix+"main/9-z", stackConflict, end.Add(-time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	seedDoctorTestEvidence(t, e, f.ID, repo, 599, "confother", "internal/core", "TestUnrelatedPR", "fail", end)
+
+	installDoctorSnapshot(e, p, f, repo, tasks)
+	d, err := e.s.CIDoctor(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenRace, seenUnit := false, false
+	for _, j := range d.Jobs {
+		switch j.Name {
+		case "go-race":
+			seenRace = true
+			if !j.Unreliable {
+				t.Fatalf("go-race = %+v, want Unreliable=true", j)
+			}
+			if len(j.Tests) != 0 || len(j.RepeatTests) != 0 {
+				t.Errorf("go-race counted conflicted notOwn tasks: Tests=%v RepeatTests=%+v", j.Tests, j.RepeatTests)
+			}
+		case "go-unit":
+			seenUnit = true
+			if j.OnePR != 42 || j.Unreliable {
+				t.Fatalf("go-unit = %+v, want OnePR=42, Unreliable=false", j)
+			}
+			if !slices.Equal(j.Tests, []string{"TestPR42Only"}) {
+				t.Errorf("go-unit Tests = %q, want [TestPR42Only]", j.Tests)
+			}
+		}
+	}
+	if !seenRace || !seenUnit {
+		t.Fatalf("expected both go-race (%v) and go-unit (%v) in %+v", seenRace, seenUnit, d.Jobs)
+	}
+}
+
+// 3529.4, 3529.9: a job with no stored evidence tasks (e.g. cancel-only) does
+// not inherit repo-wide failing tests, and two forges with identically named
+// repos do not leak stored evidence across forges.
+func TestCIDoctorNoRepoWideLeakAndCrossForgeIsolation(t *testing.T) {
+	e, p, f1 := setupDoctorEvidenceEnv(t)
+	f2, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{
+		Kind: ptr("forgejo"), Name: ptr("Forge2"), BaseURL: ptr("https://git2.example"), Token: ptr("tok2"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2, err = e.s.forgeByID(e.ctx, f2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := e.clockNow()
+	const repo, wf = "acme/app", "ci.yml"
+
+	// Forge 1 has stored evidence with TestForge1 failing 4x in go-race.
+	for i := int64(1); i <= 4; i++ {
+		seedDoctorTestEvidence(t, e, f1.ID, repo, 100+i, fmt.Sprintf("f1-%d", i), "internal/core", "TestForge1", "fail", now.Add(-time.Hour))
+	}
+	// Forge 2 has a cancel-only unreliable job (lastFail.task == 0) and no evidence.
+	d := &CIDoctor{
+		GeneratedAt: now,
+		Jobs: []CIDoctorJob{
+			{Repo: repo, Workflow: wf, Name: "cancel-only", Unreliable: true, forgeID: f2.ID},
+			{Repo: repo, Workflow: wf, Name: "no-forge", Unreliable: true},
+		},
+	}
+	hist := map[string]*ciRepoData{
+		ciRepoKey(f1.ID, repo): {ref: ciRepoRef{forge: f1, repo: repo}, hist: &ciHistory{at: now}},
+		ciRepoKey(f2.ID, repo): {ref: ciRepoRef{forge: f2, repo: repo}, hist: &ciHistory{at: now}},
+	}
+	if err := e.s.readDoctorTests(e.ctx, e.admin, nil, d, hist); err != nil {
+		t.Fatal(err)
+	}
+	for _, j := range d.Jobs {
+		if len(j.Tests) != 0 || len(j.RepeatTests) != 0 {
+			t.Errorf("job %s leaked tests from another forge/empty map: Tests=%v Repeat=%+v", j.Name, j.Tests, j.RepeatTests)
+		}
+	}
+	_ = p
+}
+
+// 3529.5: errors loading stored test evidence are surfaced in CIDoctor's
+// Missing list instead of being dropped silently.
+func TestCIDoctorEvidenceReadErrorSurfacesInMissing(t *testing.T) {
+	e, p, f := setupDoctorEvidenceEnv(t)
+	now := e.clockNow()
+	const repo, wf, job = "acme/app", "ci.yml", "go-race"
+
+	var tasks []ActionTask
+	for i := int64(1); i <= 4; i++ {
+		end := now.Add(-time.Duration(5-i) * time.Hour)
+		tasks = append(tasks, ActionTask{
+			ID: 100 + i, RunNumber: 100 + i, WorkflowID: wf, Name: job,
+			SHA: fmt.Sprintf("s%d", i), Branch: "feat", Event: "pull_request",
+			Status: "failure", Started: end.Add(-5 * time.Minute), Updated: end,
+		})
+	}
+	installDoctorSnapshot(e, p, f, repo, tasks)
+
+	if _, err := e.s.db.W.ExecContext(e.ctx, `ALTER TABLE ci_test_runs RENAME TO ci_test_runs_away`); err != nil {
+		t.Fatal(err)
+	}
+	d, err := e.s.CIDoctor(e.ctx, e.admin)
+	if _, rerr := e.s.db.W.ExecContext(context.Background(), `ALTER TABLE ci_test_runs_away RENAME TO ci_test_runs`); rerr != nil {
+		t.Fatal(rerr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(d.Missing, func(m string) bool { return strings.Contains(m, "the failing tests of the unreliable jobs") }) {
+		t.Fatalf("missing = %q, want failing tests error reported", d.Missing)
+	}
+}
+
+// 3529.10, 3529.11: duplicate test names across packages stay consistent
+// between title and detail ("and N more"), Package tie-breaks deterministically,
+// ci_jobs maps kept/non-snapshot tasks, unmapped pre-rerun tasks are counted,
+// and JSON fields marshal cleanly.
+func TestCIDoctorDuplicateNamesCiJobsUnmappedAndJSON(t *testing.T) {
+	e, p, f := setupDoctorEvidenceEnv(t)
+	now := e.clockNow()
+	const repo, wf, job = "acme/app", "ci.yml", "go-race"
+
+	var tasks []ActionTask
+	// Put only tasks 101..104 in the live snapshot.
+	for i := int64(1); i <= 4; i++ {
+		end := now.Add(-time.Duration(8-i) * time.Hour)
+		tid := 100 + i
+		sha := fmt.Sprintf("s%d", i)
+		tasks = append(tasks, ActionTask{
+			ID: tid, RunNumber: tid, WorkflowID: wf, Name: job,
+			SHA: sha, Branch: "feat", Event: "pull_request",
+			Status: "failure", Started: end.Add(-5 * time.Minute), Updated: end,
+		})
+		// TestDup fails 4x in internal/a and 4x in internal/b (Package tie-break: a before b).
+		seedDoctorTestEvidence(t, e, f.ID, repo, tid, sha, "internal/b", "TestDup", "fail", end)
+		seedDoctorTestEvidence(t, e, f.ID, repo, tid, sha, "internal/a", "TestDup", "fail", end)
+		if i <= 3 {
+			seedDoctorTestEvidence(t, e, f.ID, repo, tid, sha, "internal/c", "TestThird", "fail", end)
+		}
+	}
+	// TestFourth fails once in live task 101, once in ci_jobs-only task 201
+	// (tests ci_jobs SQL mapping), and once in unmapped pre-rerun task 301
+	// (tests keepFailedEvidence unmapped branch) -> total 3.
+	seedDoctorTestEvidence(t, e, f.ID, repo, 101, "s1", "internal/d", "TestFourth", "fail", now.Add(-7*time.Hour))
+	seedDoctorJobRow(t, e, f.ID, repo, 201, 201, wf, job, "failure", now.Add(-6*time.Hour))
+	seedDoctorTestEvidence(t, e, f.ID, repo, 201, "s201", "internal/d", "TestFourth", "fail", now.Add(-6*time.Hour))
+	seedDoctorTestEvidence(t, e, f.ID, repo, 301, "s301", "internal/d", "TestFourth", "fail", now.Add(-5*time.Hour))
+
+	installDoctorSnapshot(e, p, f, repo, tasks)
+	d, err := e.s.CIDoctor(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ji := slices.IndexFunc(d.Jobs, func(j CIDoctorJob) bool { return j.Name == job })
+	if ji < 0 {
+		t.Fatalf("missing job %s", job)
+	}
+	gotJob := d.Jobs[ji]
+	wantLabels := []string{"internal/a: TestDup", "internal/b: TestDup", "TestFourth", "TestThird"}
+	if !slices.Equal(gotJob.Tests, wantLabels) {
+		t.Fatalf("Tests = %q, want %q", gotJob.Tests, wantLabels)
+	}
+	if len(gotJob.RepeatTests) != 4 || gotJob.RepeatTests[0].Package != "internal/a" || gotJob.RepeatTests[1].Package != "internal/b" {
+		t.Fatalf("RepeatTests = %+v, want internal/a before internal/b", gotJob.RepeatTests)
+	}
+	fi := slices.IndexFunc(d.Findings, func(f CIFinding) bool { return f.Kind == "unreliable_job" })
+	if fi < 0 {
+		t.Fatalf("no unreliable_job finding in %+v", d.Findings)
+	}
+	if !strings.Contains(d.Findings[fi].Title, ": internal/a: TestDup, internal/b: TestDup, TestFourth and 1 more") {
+		t.Errorf("title = %q", d.Findings[fi].Title)
+	}
+	if !strings.Contains(d.Findings[fi].Detail, "internal/a: TestDup (4 failing runs; no open issue in APP), internal/b: TestDup (4 failing runs; no open issue in APP), TestFourth (3 failing runs; no open issue in APP) and 1 more.") {
+		t.Errorf("detail = %q", d.Findings[fi].Detail)
+	}
+	// Verify JSON marshaling of repeat_tests, project, and omitempty.
+	raw, err := json.Marshal(gotJob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"repeat_tests":[`) || !strings.Contains(string(raw), `"project":"APP"`) || !strings.Contains(string(raw), `"issue_checked":true`) {
+		t.Errorf("json = %s", raw)
+	}
+	emptyRaw, err := json.Marshal(CIDoctorJob{Repo: repo, Name: "other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(emptyRaw), `"repeat_tests"`) || strings.Contains(string(emptyRaw), `"project"`) {
+		t.Errorf("empty job json should omit repeat_tests/project: %s", emptyRaw)
+	}
+}
+
+// 3529.8: mentionsTestName respects Unicode Go identifier boundaries.
+func TestMentionsTestNameBoundaries(t *testing.T) {
+	cases := []struct {
+		text, name string
+		want       bool
+	}{
+		{"Flaky in CI: TestFoo", "TestFoo", true},
+		{"Seeing `TestFoo` fail", "TestFoo", true},
+		{"TestFoo/subtest failed", "TestFoo", true},
+		{"TestFooBar failed", "TestFoo", false},
+		{"MyTestFoo failed", "TestFoo", false},
+		{"TestFoo_2 failed", "TestFoo", false},
+		{"ÉTestFoo failed", "TestFoo", false},
+		{"TestFooÉ failed", "TestFoo", false},
+		{"«TestFoo» failed", "TestFoo", true},
+		{"", "TestFoo", false},
+		{"TestFoo", "", false},
+	}
+	for _, c := range cases {
+		if got := mentionsTestName(c.text, c.name); got != c.want {
+			t.Errorf("mentionsTestName(%q, %q) = %v, want %v", c.text, c.name, got, c.want)
+		}
 	}
 }
 
