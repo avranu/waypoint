@@ -39,7 +39,9 @@ const (
 	// keptSummaryFor: how long a summary waits for the task's next wp ship.
 	keptSummaryFor = 48 * time.Hour
 	// heldShipFor: how long a held pre-PR review branch stays remembered for
-	// a follow-up wp ship after review fixes are pushed (WP-2259).
+	// a follow-up wp ship after review fixes are pushed; longer than
+	// keptSummaryFor so a review round spanning a weekend still resolves
+	// before expiring (WP-2259).
 	heldShipFor = 7 * 24 * time.Hour
 )
 
@@ -104,6 +106,29 @@ func pruneShipEnds(s *State, now time.Time) {
 	}
 }
 
+func cwdCheckout() string {
+	wd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	return checkoutOf(wd)
+}
+
+// sameKeySet reports whether a and b contain the same non-empty set of issue
+// keys, ignoring order, case, dashes and duplicates.
+func sameKeySet(a, b []string) bool {
+	na, nb := addKeys(nil, upperKeys(a)...), addKeys(nil, upperKeys(b)...)
+	if len(na) == 0 || len(na) != len(nb) {
+		return false
+	}
+	for _, k := range na {
+		if !slices.ContainsFunc(nb, func(bk string) bool { return sameKey(bk, k) }) {
+			return false
+		}
+	}
+	return true
+}
+
 func heldShipKey(top, branch string) string {
 	top, branch = strings.TrimSpace(top), strings.TrimSpace(branch)
 	if top == "" || branch == "" {
@@ -145,12 +170,7 @@ func (c *cli) hasHeldShip(top, branch string, keys []string) bool {
 	if h == nil || time.Since(h.At) > heldShipFor {
 		return false
 	}
-	for _, k := range keys {
-		if !slices.ContainsFunc(h.Keys, func(hk string) bool { return sameKey(hk, k) }) {
-			return false
-		}
-	}
-	return true
+	return sameKeySet(h.Keys, keys)
 }
 
 // shipSession changes this session's shipEnd ("" session: nothing).

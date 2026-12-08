@@ -321,10 +321,7 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 	if err != nil {
 		return false, err
 	}
-	top := ""
-	if wd, err := os.Getwd(); err == nil {
-		top = checkoutOf(wd)
-	}
+	top := cwdCheckout()
 	heldKeys := upperKeys(keys)
 	if len(heldKeys) == 0 && o.key != "" {
 		heldKeys = []string{strings.ToUpper(o.key)}
@@ -721,7 +718,7 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 		fmt.Fprintf(c.err, "Stacked on %s: %d commits beyond %s are its; title, summary and issue use the other %d.\n", strings.Join(parents, ", "), len(all)-len(commits), base, len(commits))
 	}
 	named := branch
-	if f.finishing != "" && (commitsOverBranch(*f.base, f.finishing) || c.heldOverBranch(branch, f.finishing)) {
+	if f.finishing != "" && (commitsOverBranch(*f.base, f.finishing) || c.heldOverBranch(*f.base, branch, f.finishing)) {
 		named = ""
 	}
 	key, title, why := c.issueFor(sc, *f.issue, named, repo, commits)
