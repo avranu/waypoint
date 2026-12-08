@@ -270,6 +270,75 @@ func (s *Service) ciTestsOf(ctx context.Context, r ciRepoRef, since int64, pkg, 
 	return nil
 }
 
+const ciTestsEvidenceTasksSQL = `SELECT DISTINCT r.task_id
+	FROM ci_tests t JOIN ci_test_runs r ON r.test_id = t.id
+	WHERE t.forge_id = ? AND t.repo = ? AND r.at >= ?`
+
+const ciTestsFailedTasksSQL = `SELECT t.package, t.name, r.task_id
+	FROM ci_test_runs r INDEXED BY ci_test_runs_fail_at
+	JOIN ci_tests t ON t.id = r.test_id
+	WHERE r.outcome = 'fail' AND r.at >= ? AND t.forge_id = ? AND t.repo = ?`
+
+type ciTestFailRun struct {
+	pkg    string
+	name   string
+	taskID int64
+}
+
+// ciRepoTestEvidence holds a repo's stored test evidence over a window:
+// which tasks have any stored test results, and every failing test run.
+type ciRepoTestEvidence struct {
+	tasks map[int64]bool
+	fails []ciTestFailRun
+}
+
+// ciRepoEvidence reads a repo's stored test evidence since `since` (unix ms),
+// reusing ciTestsOf's summary check to short-circuit repos with no stored
+// evidence in the window (WP-2256).
+func (s *Service) ciRepoEvidence(ctx context.Context, r ciRepoRef, since int64) (*ciRepoTestEvidence, error) {
+	var summary CITests
+	if err := s.ciTestsOf(ctx, r, since, "", "summary", &summary); err != nil {
+		return nil, err
+	}
+	ev := &ciRepoTestEvidence{tasks: map[int64]bool{}}
+	if summary.Runs == 0 {
+		return ev, nil
+	}
+	rows, err := s.db.R.QueryContext(ctx, ciTestsEvidenceTasksSQL, r.forge.ID, r.repo, since)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var taskID int64
+		if err := rows.Scan(&taskID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ev.tasks[taskID] = true
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows, err = s.db.R.QueryContext(ctx, ciTestsFailedTasksSQL, since, r.forge.ID, r.repo)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var f ciTestFailRun
+		if err := rows.Scan(&f.pkg, &f.name, &f.taskID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ev.fails = append(ev.fails, f)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ev, nil
+}
+
 // ciFailingOf adds the tests whose newest default-branch result failed.
 func (s *Service) ciFailingOf(ctx context.Context, r ciRepoRef, since int64, base []any, out *CITests) error {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT r.test_id, t.package, t.name, r.outcome, r.at, r.sha
