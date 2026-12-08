@@ -630,8 +630,9 @@ func TestGatewayAuditNames(t *testing.T) {
 	}
 	for kind, want := range map[string]string{
 		"quota": "spent", "rate_limit": "busy", "queue_full": "busy", "unavailable": "busy", "blocked": "busy", "unreachable": "busy", "interrupted": "busy", "intake_timeout": "busy",
+		"server": "busy", "cooldown": "busy", gatewayQueuedTooLong: "busy",
 		"invalid_output": "unreadable", "timeout": "timeout", "too_late": "timeout", "not_found": "model", "permission": "model", "oom": "model",
-		"output_limit": "model", "body_too_large": "model", "server": "model", "anything-else": "model",
+		"output_limit": "model", "body_too_large": "model", "anything-else": "model",
 	} {
 		if got := gatewayOutcome(kind); got != want {
 			t.Errorf("%s = %s, want %s", kind, got, want)
@@ -2421,4 +2422,176 @@ func TestSpentCLIModelCooldownSkipsWastedRetries(t *testing.T) {
 	if c := auditComment(&CodeAudit{ID: 99}, "https://wp.example"); !strings.Contains(c, "The audit found nothing worth reporting") {
 		t.Errorf("auditComment with blank model = %q", c)
 	}
+}
+
+// Pre-PR branch audits that fail on gateway "server" (e.g. provider cooldowns)
+// or structured "cooldown" errors must enter the existing bounded busy retry
+// loop (<= 3 retries, 15/30/45m backoff, never parsing timestamps from error
+// text), while long cooldowns still fall through immediately to the next
+// available model or local claude/sonnet fallback without sleeping (WP-2234).
+func TestGatewayServerAndCooldownBusyRetryAndFallthrough(t *testing.T) {
+	t.Run("pre-PR branch audit retries server and cooldown errors with bounded 15/30/45m backoff up to 3 retries", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		box := ae.gatewayBox()
+
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Target:  "branch",
+			Ref:     "feat/wp-2234",
+			Base:    "main",
+			Models:  []string{"gateway"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Three retries with 15m, 30m, 45m backoff; free-text timestamps and
+		// multi-hour durations in the error message must never override the cap.
+		steps := []struct {
+			kind     string
+			errText  string
+			wantWait time.Duration
+		}{
+			{"server", "The audit through the gateway failed (server): provider inferx is cooling down until 09:08Z", 15 * time.Minute},
+			{"cooldown", "The audit through the gateway failed (cooldown): provider inferx cooling down until 23:59Z", 30 * time.Minute},
+			{"server", "The audit through the gateway failed (server): soonest back in 20h45m", 45 * time.Minute},
+		}
+		for i, st := range steps {
+			claim := ae.takeOn(box)
+			now := ae.clockNow()
+			ae.finish(claim.ID, "failed", map[string]any{"gateway_error": st.kind}, st.errText)
+			got := ae.audit(a.ID)
+			if got.Status != AuditQueued || got.Retries != i+1 || got.RetryAt == nil {
+				t.Fatalf("attempt %d (%s): status=%s retries=%d retryAt=%v err=%q attempts=%+v",
+					i, st.kind, got.Status, got.Retries, got.RetryAt, got.Error, got.Attempts)
+			}
+			if got.Attempts[i].Outcome != "busy" {
+				t.Fatalf("attempt %d (%s): outcome=%q, want busy", i, st.kind, got.Attempts[i].Outcome)
+			}
+			if wait := got.RetryAt.Sub(now); wait != st.wantWait {
+				t.Fatalf("attempt %d (%s): wait=%v, want %v (must stay bounded <= 45m)", i, st.kind, wait, st.wantWait)
+			}
+			ae.setClock(got.RetryAt.Add(time.Minute))
+			ae.runnerSeen(box, true)
+			ae.s.CheckAudits(ae.ctx)
+			ae.s.Wait()
+		}
+
+		// Fourth failure exhausts auditMaxRetries (3) and ends AuditFailed.
+		claim := ae.takeOn(box)
+		ae.finish(claim.ID, "failed", map[string]any{"gateway_error": "server"}, "The audit through the gateway failed (server): provider inferx is cooling down until 09:08Z")
+		got := ae.audit(a.ID)
+		if got.Status != AuditFailed || got.Retries != auditMaxRetries || !strings.Contains(got.Error, "still busy after 4 tries") {
+			t.Fatalf("after retry exhaustion: status=%s retries=%d err=%q attempts=%+v", got.Status, got.Retries, got.Error, got.Attempts)
+		}
+	})
+
+	t.Run("pre-PR branch audit recovers on retry after transient gateway cooldown", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		box := ae.gatewayBox()
+
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Target:  "branch",
+			Ref:     "feat/recover",
+			Base:    "main",
+			Models:  []string{"gateway"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		claim := ae.takeOn(box)
+		ae.finish(claim.ID, "failed", map[string]any{"gateway_error": "server"}, "gateway failed (server): provider inferx is cooling down until 09:08Z")
+		got := ae.audit(a.ID)
+		if got.Status != AuditQueued || got.Retries != 1 || got.RetryAt == nil {
+			t.Fatalf("expected queued retry, got %s retries=%d retryAt=%v", got.Status, got.Retries, got.RetryAt)
+		}
+
+		ae.setClock(got.RetryAt.Add(time.Minute))
+		ae.runnerSeen(box, true)
+		ae.s.CheckAudits(ae.ctx)
+		ae.s.Wait()
+
+		retryClaim := ae.takeOn(box)
+		ae.finish(retryClaim.ID, "done", auditResult("Clean.", gatewayFinding), "")
+		got = ae.audit(a.ID)
+		if got.Status != AuditDone || len(got.Attempts) != 2 || got.Attempts[0].Outcome != "busy" || got.Attempts[1].Outcome != "answered" {
+			t.Fatalf("after recovery: status=%s attempts=%+v", got.Status, got.Attempts)
+		}
+	})
+
+	t.Run("long cooldown falls through immediately to local claude/sonnet fallback without sleeping", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		// Runner has gateway_audit and claude (no cursor), built-in default chain, non-Claude author.
+		box := ae.runner(ae.admin, "box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "claude"}}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		})
+
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Target:  "branch",
+			Ref:     "feat/long-cooldown",
+			Base:    "main",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gwClaim := ae.takeOn(box)
+		if job := agentJobOf(t, gwClaim); job.CLI != GatewayCLI {
+			t.Fatalf("first job = %+v, want gateway", job)
+		}
+		ae.finish(gwClaim.ID, "failed", map[string]any{"gateway_error": "server"}, "gateway failed (server): soonest back in 20h45m")
+
+		// Must immediately queue claude/sonnet with no retry sleep.
+		localClaim := ae.takeOn(box)
+		if job := agentJobOf(t, localClaim); job.CLI != "claude" || job.Model != "sonnet" {
+			t.Fatalf("fallback job = %+v, want claude/sonnet", job)
+		}
+		ae.finish(localClaim.ID, "done", auditResult("Read it.", gatewayFinding), "")
+		got := ae.audit(a.ID)
+		if got.Status != AuditDone || got.Model != "claude/sonnet" || got.Retries != 0 {
+			t.Fatalf("after fallback: status=%s model=%q retries=%d attempts=%+v", got.Status, got.Model, got.Retries, got.Attempts)
+		}
+	})
+
+	t.Run("explicit chain falls through immediately from gateway cooldown to next model", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		box := ae.runner(ae.admin, "box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "claude"}}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		})
+
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key,
+			Target:  "branch",
+			Ref:     "feat/explicit-chain",
+			Base:    "main",
+			Models:  []string{"gateway", "claude/sonnet"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gwClaim := ae.takeOn(box)
+		if job := agentJobOf(t, gwClaim); job.CLI != GatewayCLI {
+			t.Fatalf("first job = %+v, want gateway", job)
+		}
+		ae.finish(gwClaim.ID, "failed", map[string]any{"gateway_error": "cooldown"}, "gateway failed (cooldown): soonest back in 20h45m")
+
+		// Must immediately advance to claude/sonnet without waiting.
+		nextClaim := ae.takeOn(box)
+		if job := agentJobOf(t, nextClaim); job.CLI != "claude" || job.Model != "sonnet" {
+			t.Fatalf("next job = %+v, want claude/sonnet", job)
+		}
+		ae.finish(nextClaim.ID, "done", auditResult("Read it.", gatewayFinding), "")
+		got := ae.audit(a.ID)
+		if got.Status != AuditDone || got.Model != "claude/sonnet" || got.Retries != 0 {
+			t.Fatalf("after fallthrough: status=%s model=%q retries=%d attempts=%+v", got.Status, got.Model, got.Retries, got.Attempts)
+		}
+	})
 }

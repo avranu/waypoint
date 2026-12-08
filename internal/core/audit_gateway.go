@@ -1201,14 +1201,15 @@ const gatewayQueueMax = 20 * time.Minute
 
 // gatewayOutcome sorts a gateway audit's failure by the kind its runner
 // reported, as auditFailureKind sorts a CLI's by its words: spent (the
-// gateway's allowance), busy (the chain may try it again later), unreadable
-// (an answer not in the findings form), timeout, or model (another model
-// may do). Never error: nothing here says the audit itself can't be done.
+// gateway's allowance), busy (the chain may try it again later, including
+// transient upstream server and provider cooldown faults — WP-2234),
+// unreadable (an answer not in the findings form), timeout, or model (another
+// model may do). Never error: nothing here says the audit itself can't be done.
 func gatewayOutcome(kind string) string {
 	switch kind {
 	case "quota":
 		return "spent"
-	case "rate_limit", "blocked", "unavailable", "queue_full", "unreachable", "interrupted", "intake_timeout", gatewayQueuedTooLong:
+	case "rate_limit", "blocked", "unavailable", "queue_full", "unreachable", "interrupted", "intake_timeout", "server", "cooldown", gatewayQueuedTooLong:
 		return "busy"
 	case "invalid_output":
 		return "unreadable"
