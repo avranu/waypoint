@@ -91,7 +91,7 @@ func Parse(name, effort string) Model {
 	}
 	low := strings.ToLower(m.Name)
 	low = strings.TrimSpace(bracketSuff.ReplaceAllString(low, ""))
-	if g := effortSuff.FindStringSubmatchIndex(low); g != nil && !(low[g[2]:g[3]] == "max" && strings.HasSuffix(low[:g[0]], "codex")) {
+	if g := effortSuff.FindStringSubmatchIndex(low); g != nil && (low[g[2]:g[3]] != "max" || !strings.HasSuffix(low[:g[0]], "codex")) {
 		// "-max" after "codex" (gpt-5.1-codex-max) is a model variant, not an effort.
 		if m.Effort == "" {
 			m.Effort = low[g[2]:g[3]]
