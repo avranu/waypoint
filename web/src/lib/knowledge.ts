@@ -123,11 +123,17 @@ export const traceQuery = (ref: string, project?: string) =>
   })
 
 /**
- * Words like `assignee:me` or `is:open`: the issue query language. A
- * project's request code (API:R-28) looks like one but is not.
+ * Words like `assignee:me` or `(label:bug OR is:open)`: the issue query language.
+ * A project's request code (API:R-28) or quoted literal ("foo:bar") is not.
  */
-export const hasFilters = (s: string) =>
-  /(^|\s)-?[a-z_]+:\S/i.test(s.replace(/(^|\s)[a-z0-9_.-]+:r-?\d+(?=\s|$)/gi, ' '))
+export const hasFilters = (s: string) => {
+  // `[^"\\]` leaves backslashes to `\\.` alone: if both alternatives could
+  // match one, a run of backslashes would backtrack exponentially (js/redos).
+  const unquoted = s.replace(/"(?:[^"\\]|\\.)*"/g, ' ')
+  return /(^|[\s(])-?[a-z_]+:[^/\s]/i.test(
+    unquoted.replace(/(^|[\s(])[a-z0-9_.-]+:r-?\d+(?=[\s)]|$)/gi, ' '),
+  )
+}
 
 export interface SearchAllParams {
   q: string

@@ -18,6 +18,7 @@ import { api, enc } from '@/lib/api'
 import { invalidateProject, q } from '@/lib/queries'
 import { useDebounced } from '@/lib/hooks'
 import { Button, IconButton } from '@/components/ui/button'
+import { useHoverCard } from '@/components/ui/hovercard'
 import { Input, Select } from '@/components/ui/input'
 import { Avatar, Badge } from '@/components/ui/misc'
 import { toastError } from '@/components/ui/toast'
@@ -25,8 +26,9 @@ import { safeUrl } from '@/lib/format'
 import { StatusIcon, TypeIcon } from './icons'
 import { FindRelated } from './FindRelated'
 import { PRBadge } from './IssueCard'
+import { IssuePeek } from './IssuePeek'
 import { relLabel } from '@/lib/relations'
-import type { IssueDetail, Relation, RelationKind } from '@/lib/types'
+import type { Issue, IssueDetail, Relation, RelationKind } from '@/lib/types'
 
 /** What a kind means, for the picker's tooltip (WP-1036). */
 const relHint: Partial<Record<RelationKind, string>> = {
@@ -270,6 +272,7 @@ function AddRelation({
   const kind = typed.kind ?? picked
   const subkind = typed.kind ? (typed.subkind ?? '') : pickedSub
   const query = typed.rest.trim()
+  const hover = useHoverCard<Issue>()
   const d = useDebounced(query, 150)
   const linked = new Set([
     issue.key,
@@ -282,10 +285,20 @@ function AddRelation({
       .map((r) => r.issue.key),
   ])
   const search = useQuery({
-    ...q.search(d || 'order:-updated', { limit: 6 + linked.size, near: issue.project_key }),
+    ...q.suggest({
+      q: d,
+      mode: 'relation',
+      project: issue.project_key,
+      source_issue: issue.key,
+      rel: kind,
+      subkind: subkind || undefined,
+      limit: 8,
+    }),
     placeholderData: (prev) => prev,
   })
-  const matches = (search.data?.issues ?? []).filter((i) => !linked.has(i.key)).slice(0, 6)
+  const matches = (search.data?.items ?? [])
+    .filter((it) => it.key && !linked.has(it.key))
+    .slice(0, 8)
   const at = Math.min(active, Math.max(0, matches.length - 1))
   const answered = d === query && !search.isFetching && !search.isPlaceholderData
   const add = (key: string) => {
@@ -309,7 +322,7 @@ function AddRelation({
     if (!waiting || !answered) return
     setWaiting(false)
     const pick = moved && matches[at] ? matches[at] : matches[0]
-    if (pick) add(pick.key)
+    if (pick?.key) add(pick.key)
   }, [waiting, answered])
   const choose = (k: RelationKind) => {
     setPicked(k)
@@ -322,10 +335,10 @@ function AddRelation({
         className="flex flex-wrap items-center gap-2"
         onSubmit={(e) => {
           e.preventDefault()
-          if (moved && matches[at]) add(matches[at].key)
+          if (moved && matches[at]?.key) add(matches[at].key)
           else if (KEY.test(query)) add(query)
           else if (!answered) setWaiting(true)
-          else if (matches[at]) add(matches[at].key)
+          else if (matches[at]?.key) add(matches[at].key)
         }}
       >
         <Select
@@ -412,30 +425,49 @@ function AddRelation({
             (text !== '' && d !== query) || search.isPlaceholderData ? 'opacity-60' : '',
           )}
         >
-          {matches.map((i, n) => (
-            <li
-              key={i.key}
-              id={`relate-${issue.key}-${i.key}`}
-              role="option"
-              aria-selected={n === at}
-              onMouseEnter={() => setActive(n)}
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => add(i.key)}
-              className={clsx(
-                'flex h-8 cursor-pointer items-center gap-2 px-2 text-[13px]',
-                n === at && 'bg-hover',
-              )}
-            >
-              <StatusIcon category={i.status.category} color={i.status.color} />
-              <TypeIcon type={i.type} />
-              <span className="min-w-0 flex-1 truncate">
-                <span className="text-subtle">{i.key}</span> {i.title}
-              </span>
-              {n === at && <CornerDownLeft className="size-3 shrink-0 text-subtle" />}
-            </li>
-          ))}
+          {matches.map((it, n) => {
+            const i = it.issue
+            const key = it.key ?? String(it.id)
+            const peekHandlers = i ? hover.trigger(i) : undefined
+            const crossProj =
+              it.project_key && it.project_key !== issue.project_key ? it.project_key : undefined
+            const meta = [crossProj, it.reason].filter(Boolean).join(' · ')
+            return (
+              <li
+                key={key}
+                id={`relate-${issue.key}-${key}`}
+                role="option"
+                aria-selected={n === at}
+                onMouseEnter={(e) => {
+                  setActive(n)
+                  peekHandlers?.onMouseEnter?.(e)
+                }}
+                onMouseLeave={peekHandlers?.onMouseLeave}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => add(key)}
+                className={clsx(
+                  'flex min-h-8 cursor-pointer items-center gap-2 px-2 py-1 text-[13px]',
+                  n === at && 'bg-hover',
+                  it.proximity === 'indirect' && 'text-muted',
+                )}
+              >
+                {i && <StatusIcon category={i.status.category} color={i.status.color} />}
+                {i && <TypeIcon type={i.type} />}
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">
+                    <span className="text-subtle">{key}</span> {it.title}
+                  </span>
+                  {meta && <span className="block truncate text-[11px] text-subtle">{meta}</span>}
+                </span>
+                {n === at && <CornerDownLeft className="size-3 shrink-0 text-subtle" />}
+              </li>
+            )
+          })}
         </ul>
       )}
+      {hover.render((iss) => (
+        <IssuePeek issue={iss} />
+      ))}
     </div>
   )
 }

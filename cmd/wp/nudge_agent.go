@@ -68,11 +68,16 @@ func testsumRun(cmd string) string {
 
 // waitHint names the wp command that waits for what the command polls, ""
 // when it shows nothing we know.
-func waitHint(cmd string, who caller) string {
+func waitHint(cmd, cwd string, who caller) string {
 	switch {
 	case reWaitTestRun.MatchString(cmd):
 		hint := "`wp testsum` and `wp slot run` queue for the slot themselves, so there is nothing to wait for before running them."
 		if run := testsumRun(cmd); run != "" {
+			if name, key, _, ok := waitETACommand(run); ok {
+				if d := slotCommandTimeoutIn(cwd, name, key); d > 0 {
+					run = wrapWithTimeout(run, d)
+				}
+			}
 			hint += " Run it as `" + run + "` and read its summary."
 		}
 		if who == callerFg {
@@ -114,12 +119,16 @@ func agentWaitFgHint(who caller) string {
 // fits what the command polls when it shows it, else the general advice for
 // the kind of caller, which for a subagent never names Monitor.
 func sleepWaitText(cmd string, who caller) string {
+	return sleepWaitTextIn(cmd, "", who)
+}
+
+func sleepWaitTextIn(cmd, cwd string, who caller) string {
 	const lead = "Sleeping before a check wastes turns"
 	text, giveUp := "", ""
 	if b := loopBoundSecs(stripHeredocs(cmd)); reLoop.MatchString(cmd) && b > 0 && b < sleepLoopMaxSecs {
 		giveUp = "That loop gives up after " + strconv.Itoa(int(b)) + "s; when the wait is longer you call it again, a turn each time"
 	}
-	if h := waitHint(cmd, who); h != "" {
+	if h := waitHint(cmd, cwd, who); h != "" {
 		text = lead + ". " + h
 	} else {
 		text = sleepWaitMainText

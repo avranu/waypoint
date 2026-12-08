@@ -71,7 +71,14 @@ func (s *Service) suggestRelations(ctx context.Context, actor *Actor, ref string
 		return nil, err
 	}
 	i := d.Issue
+	nb, err := s.computeIssueNeighborhood(ctx, actor, i.ID, "", "", true)
+	if err != nil {
+		return nil, err
+	}
 	skip := map[int64]bool{i.ID: true}
+	for id := range nb.directExcluded {
+		skip[id] = true
+	}
 	named := map[int64]bool{}
 	for _, r := range d.Relations {
 		skip[r.Issue.ID] = true
@@ -128,6 +135,38 @@ func (s *Service) suggestRelations(ctx context.Context, actor *Actor, ref string
 	}
 	src, concept := idx.vector(i.Title, i.Description), idx.meaning(i.Title, i.Description)
 	matches := idx.related(src, concept, i.ID)
+	// Filter & rank similarity matches using project affinity and 2-hop /
+	// children-of-related demotion (WP-840): prefer same-project novel tasks;
+	// cross-project similarity suggestions require a compelling match (>= simHigh
+	// or exact same normalized title); tasks closely related to already-related
+	// tasks are strongly de-prioritized below novel matches.
+	srcNorm := normalTitle(i.Title)
+	adjusted := make([]simMatch, 0, len(matches))
+	for _, m := range matches {
+		c := idx.docs[m.id]
+		if c == nil {
+			continue
+		}
+		if c.projectID != i.ProjectID && m.score < simHigh && c.title != srcNorm {
+			continue
+		}
+		adjusted = append(adjusted, m)
+	}
+	sort.SliceStable(adjusted, func(a, b int) bool {
+		scoreOf := func(m simMatch) float64 {
+			s := m.score
+			c := idx.docs[m.id]
+			if c != nil && c.projectID == i.ProjectID {
+				s += 0.15
+			}
+			if _, indirect := nb.indirectDemoted[m.id]; indirect {
+				s *= 0.45
+			}
+			return s
+		}
+		return scoreOf(adjusted[a]) > scoreOf(adjusted[b])
+	})
+	matches = adjusted
 	var probs map[int64]float64
 	if r := s.relationRanker(ctx); r != nil {
 		var pool []simMatch
@@ -142,6 +181,12 @@ func (s *Service) suggestRelations(ctx context.Context, actor *Actor, ref string
 		if ranked, p, err := s.rankMatches(ctx, r, idx, i, src, concept, pool); err != nil {
 			s.log.WarnContext(ctx, "relation ranker", "issue", i.Key, "err", err)
 		} else {
+			// Keep indirect (2-hop / child-of-related) candidates demoted below novel ones.
+			sort.SliceStable(ranked, func(a, b int) bool {
+				_, indA := nb.indirectDemoted[ranked[a].id]
+				_, indB := nb.indirectDemoted[ranked[b].id]
+				return !indA && indB
+			})
 			matches, probs = ranked, p
 		}
 	}

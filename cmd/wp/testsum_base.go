@@ -209,7 +209,11 @@ func baseText(ref, sha string, failures []testFailure, base *testResult, code in
 	if p := byVerdict[basePasses]; len(p) > 0 && p[0].Test != "" {
 		top, _, _ := strings.Cut(p[0].Test, "/")
 		again := slices.Concat([]string{"go", "test"}, buildFlags(argv), []string{"-run", "^" + regexp.QuoteMeta(top) + "$", p[0].Pkg})
-		fmt.Fprintf(&b, "\nA flake? wp testsum --repeat 20 %s", shellJoin(again))
+		suggest := "wp testsum --repeat 20 " + shellJoin(again)
+		if d := slotCommandTimeoutHere("tests", slotKeyFor("wp testsum --repeat", again)); d > 0 {
+			suggest = wrapWithTimeout(suggest, d)
+		}
+		fmt.Fprintf(&b, "\nA flake? %s", suggest)
 	}
 	return b.String()
 }
