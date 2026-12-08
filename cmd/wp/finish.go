@@ -8,6 +8,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // shipCmd is wp ship, wp done and wp finish: one command finishes a task,
@@ -228,11 +230,12 @@ func cmdFinish(c *cli, args []string) error {
 // codeToShip says whether the checkout here holds code for this finish to
 // ship: staged changes, commits no remote has, or a branch with commits of
 // its own beyond the base that has a pull request open, is named for the
-// task, has only commits whose subjects name the tasks being finished, each
-// named by one and at least one of them open (WP-665), or (with no task held)
-// is simply the branch being worked on. Any other branch with no pull request
-// open is left alone: its work may have merged already (squashed), or be
-// another's. The error is a task whose
+// task, has commits naming the tasks being finished (each named by at least
+// one commit, with no commit naming another task, and at least one task open;
+// WP-665, WP-2259), was held for a pre-PR review for these tasks with at least
+// one open, or (with no task held) is simply the branch being worked on. Any
+// other branch with no pull request open is left alone: its work may have
+// merged already (squashed), or be another's. The error is a task whose
 // commits decide it but which can't be read: open, its commits would ship;
 // finished, they have landed. Either guess does harm (a pull request for
 // merged work, or a task finished with its commits left behind), so neither
@@ -268,11 +271,20 @@ func (c *cli) codeToShip(f prOpenFlags, keys []string) (bool, error) {
 			return true, nil
 		}
 	}
-	// Every key must be some commit's: the pull request is armed under all of
-	// them, and one with no commit here has nothing in it to ship.
+	// Every key must be some commit's (without naming another task) or held from
+	// an earlier pre-PR review on this branch: the pull request is armed under
+	// all of them, and one with no commit here has nothing in it to ship.
 	matched, ok := commitsAllNameAny(base, branch, keys)
-	if ok && !slices.ContainsFunc(keys, func(k string) bool { return !slices.Contains(matched, k) }) {
-		for _, k := range matched {
+	allMatched := ok && !slices.ContainsFunc(keys, func(k string) bool { return !slices.Contains(matched, k) })
+	held := !allMatched && c.hasHeldShip(top, branch, keys) && len(commitsSince(base, stackedOn(base, branch)...)) > 0
+	if allMatched || held {
+		seen := map[string]bool{}
+		for _, k := range keys {
+			uk := strings.ToUpper(strings.TrimSpace(k))
+			if seen[uk] {
+				continue
+			}
+			seen[uk] = true
 			closed, err := c.taskClosed(k)
 			if err != nil {
 				return false, fmt.Errorf("can't tell whether %s is finished, so nothing was shipped or finished (%w); run this again, or --no-ship finishes it without its commits", k, err)
@@ -285,23 +297,26 @@ func (c *cli) codeToShip(f prOpenFlags, keys []string) (bool, error) {
 	return c.prOpenFrom(f, branch), nil
 }
 
-// commitsAllName says whether every commit this branch would ship, not one
-// it was stacked on, says in its subject that it is key's.
+// commitsAllName says whether the commits this branch would ship, not ones it
+// was stacked on, belong to key (at least one subject names key, none names
+// another task).
 func commitsAllName(base, branch, key string) bool {
 	_, ok := commitsAllNameAny(base, branch, []string{key})
 	return ok
 }
 
-// commitsAllNameAny says whether every commit this branch would ship, not one
-// it was stacked on, names at least one of keys in its subject, and returns
-// the subset of keys actually named by those commits. One matching commit among
-// unrelated ones isn't enough, and a body or merge subject only mentions a
-// task.
+// commitsAllNameAny says whether the commits this branch would ship, not ones
+// it was stacked on, belong to keys: at least one commit subject names a key
+// in keys, and no commit subject names a different task key (sharing a project
+// prefix with keys, or the key in branch). Follow-up commits whose subjects
+// omit the key (e.g. "Fix Audit #2772.1") are allowed alongside commits that
+// name it (WP-2259), while commits naming an unlisted task disqualify the
+// branch. A commit body or merge subject only mentions a task.
 func commitsAllNameAny(base, branch string, keys []string) ([]string, bool) {
 	if len(keys) == 0 {
 		return nil, false
 	}
-	args := []string{"log", "--no-merges", "--format=%s", base + "..HEAD"}
+	args := []string{"log", "--first-parent", "--no-merges", "--format=%s", base + "..HEAD"}
 	if not := stackedOn(base, branch); len(not) > 0 {
 		args = append(append(args, "--not"), not...)
 	}
@@ -322,14 +337,70 @@ func commitsAllNameAny(base, branch string, keys []string) ([]string, bool) {
 				}
 			}
 		}
-		if !commitMatched {
+		if !commitMatched && namesOtherKey(subject, keys, branch) {
 			return nil, false
 		}
+	}
+	if len(matched) == 0 {
+		return nil, false
 	}
 	return matched, true
 }
 
-// commitsOverBranch says whether the commits here all name key while the
+var keyTokenRE = lazyre.New(`(?i)[A-Z][A-Z0-9]{1,9}-[0-9]+`)
+
+// extractKeys returns all task-key-shaped tokens (PREFIX-NUM) in text that are
+// not embedded inside larger alphanumeric words, upper-cased.
+func extractKeys(text string) []string {
+	low := strings.ToLower(text)
+	var out []string
+	for _, loc := range keyTokenRE.FindAllStringIndex(low, -1) {
+		start, end := loc[0], loc[1]
+		before := start == 0 || !isAlnum(low[start-1])
+		after := end == len(low) || !isAlnum(low[end])
+		if before && after {
+			out = append(out, strings.ToUpper(low[start:end]))
+		}
+	}
+	return out
+}
+
+func keyPrefix(k string) string {
+	k = strings.ToUpper(strings.TrimSpace(k))
+	if p, _, ok := strings.Cut(k, "-"); ok {
+		return p
+	}
+	return strings.TrimRight(k, "0123456789")
+}
+
+// namesOtherKey says whether subject names a task key outside keys: any key
+// sharing a project prefix with keys or with a key in branch. Limiting to
+// those prefixes avoids mistaking technical tokens like UTF-8, HTTP-2 or
+// SHA-256 in follow-up commit subjects for unrelated tasks.
+func namesOtherKey(subject string, keys []string, branch string) bool {
+	prefixes := map[string]bool{}
+	for _, k := range keys {
+		if p := keyPrefix(k); p != "" {
+			prefixes[p] = true
+		}
+	}
+	for _, bk := range extractKeys(branch) {
+		if p := keyPrefix(bk); p != "" {
+			prefixes[p] = true
+		}
+	}
+	for _, cand := range extractKeys(subject) {
+		if !prefixes[keyPrefix(cand)] {
+			continue
+		}
+		if !slices.ContainsFunc(keys, func(k string) bool { return sameKey(k, cand) }) {
+			return true
+		}
+	}
+	return false
+}
+
+// commitsOverBranch says whether the commits here belong to key while the
 // branch is named for a different task: the commits are what ships, so they
 // say whose it is, whatever the branch was first made for (WP-665).
 func commitsOverBranch(baseFlag, key string) bool {
@@ -338,6 +409,20 @@ func commitsOverBranch(baseFlag, key string) bool {
 		return false
 	}
 	return branchKeyRE.MatchString(branch) && !namesKey(branch, key) && commitsAllName(baseRef(baseFlag), branch, key)
+}
+
+// heldOverBranch says whether this checkout has a held pre-PR review for key
+// on a branch named for a different task, so openPR links key instead of the
+// branch's old task (WP-2259).
+func (c *cli) heldOverBranch(branch, key string) bool {
+	if !branchKeyRE.MatchString(branch) || namesKey(branch, key) {
+		return false
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return false
+	}
+	return c.hasHeldShip(checkoutOf(wd), branch, []string{key})
 }
 
 // commitsLeftNotice is what a finish with nothing to ship tells the agent
@@ -360,12 +445,12 @@ func commitsLeftNotice(f prOpenFlags, keys []string) string {
 		for i, k := range keys {
 			cmds[i] = "wp pr open --issue " + k
 		}
-		return left + "no one task of these is named by the branch or every commit. If they are one of these tasks' work: " + strings.Join(cmds, " or ") + " (then wp ship " + strings.Join(keys, " ") + " finishes them all)"
+		return left + "neither the branch name nor the commits cleanly cover these tasks without naming another. If they are one of these tasks' work: " + strings.Join(cmds, " or ") + " (then wp ship " + strings.Join(keys, " ") + " finishes them all)"
 	}
 	if commitsAllName(base, branch, keys[0]) {
 		return ""
 	}
-	return left + fmt.Sprintf("neither the branch name nor every commit subject names %s. If they are that task's work: wp pr open --issue %s", keys[0], keys[0])
+	return left + fmt.Sprintf("neither the branch name nor the commits cleanly name %s without another task. If they are that task's work: wp pr open --issue %s", keys[0], keys[0])
 }
 
 // finished says whether a task is Done or canceled (false when it can't

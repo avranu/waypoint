@@ -133,6 +133,11 @@ type State struct {
 	// wp ship uses, by task key (WP-1093).
 	ShipEnds  map[string]*shipEnd     `json:"ship_ends,omitempty"`
 	Summaries map[string]*keptSummary `json:"ship_summaries,omitempty"`
+	// Branches whose wp ship was held for pre-PR review before a pull request
+	// opened, keyed by checkout+branch, so a later wp ship after pushing
+	// review fixes still recognizes the branch even if commit subjects omit
+	// the task key (WP-2259).
+	HeldShips map[string]*heldShipRecord `json:"held_ships,omitempty"`
 	// Local machine trust for custom pre-task commands, keyed by normalized
 	// repo slug ("owner/repo"). Never writable from the server or agent shells
 	// (WP-2075, C2).

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +38,9 @@ const (
 	shipBgFresh = 3 * time.Hour
 	// keptSummaryFor: how long a summary waits for the task's next wp ship.
 	keptSummaryFor = 48 * time.Hour
+	// heldShipFor: how long a held pre-PR review branch stays remembered for
+	// a follow-up wp ship after review fixes are pushed (WP-2259).
+	heldShipFor = 7 * 24 * time.Hour
 )
 
 // shipEnd is one session's state of it.
@@ -59,6 +63,14 @@ type keptSummary struct {
 	Text    string    `json:"text"`
 	At      time.Time `json:"at"`
 	Session string    `json:"session,omitempty"`
+}
+
+// heldShipRecord remembers a branch whose wp ship was held for pre-PR review
+// before a pull request opened, with the task keys it was shipped for
+// (WP-2259).
+type heldShipRecord struct {
+	Keys []string  `json:"keys"`
+	At   time.Time `json:"at"`
 }
 
 // pruneShipEnds drops what is too old to matter, so the state file doesn't
@@ -85,6 +97,60 @@ func pruneShipEnds(s *State, now time.Time) {
 			delete(s.Summaries, k)
 		}
 	}
+	for k, v := range s.HeldShips {
+		if v == nil || now.Sub(v.At) > heldShipFor {
+			delete(s.HeldShips, k)
+		}
+	}
+}
+
+func heldShipKey(top, branch string) string {
+	top, branch = strings.TrimSpace(top), strings.TrimSpace(branch)
+	if top == "" || branch == "" {
+		return ""
+	}
+	return filepath.Clean(top) + "\x00" + branch
+}
+
+func (c *cli) noteHeldShip(top, branch string, keys []string) {
+	k := heldShipKey(top, branch)
+	if k == "" || len(keys) == 0 {
+		return
+	}
+	_ = c.updateState(func(s *State) {
+		now := time.Now()
+		pruneShipEnds(s, now)
+		if s.HeldShips == nil {
+			s.HeldShips = map[string]*heldShipRecord{}
+		}
+		s.HeldShips[k] = &heldShipRecord{Keys: addKeys(nil, upperKeys(keys)...), At: now}
+	})
+}
+
+func (c *cli) clearHeldShip(top, branch string) {
+	k := heldShipKey(top, branch)
+	if k == "" || c.state.HeldShips[k] == nil {
+		return
+	}
+	_ = c.updateState(func(s *State) {
+		delete(s.HeldShips, k)
+	})
+}
+
+func (c *cli) hasHeldShip(top, branch string, keys []string) bool {
+	if len(keys) == 0 {
+		return false
+	}
+	h := c.state.HeldShips[heldShipKey(top, branch)]
+	if h == nil || time.Since(h.At) > heldShipFor {
+		return false
+	}
+	for _, k := range keys {
+		if !slices.ContainsFunc(h.Keys, func(hk string) bool { return sameKey(hk, k) }) {
+			return false
+		}
+	}
+	return true
 }
 
 // shipSession changes this session's shipEnd ("" session: nothing).
