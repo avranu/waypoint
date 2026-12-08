@@ -134,7 +134,8 @@ func (s *Service) bindOwnSessions(ctx context.Context, userID, projectID, now in
 			SELECT x.id FROM agent_sessions x
 			JOIN typed_prompts tp ON tp.session_id = x.id AND tp.kind = ? AND tp.consumed_at >= autopilot_steps.created_at
 			WHERE x.user_id = autopilot_steps.user_id AND x.worktree = 1 AND x.started_at >= autopilot_steps.created_at
-			  AND (x.project_id = autopilot_steps.project_id OR (x.project_id IS NULL AND x.issue_id = autopilot_steps.next_issue))
+			  AND (x.project_id = autopilot_steps.project_id OR (x.project_id IS NULL AND EXISTS (SELECT 1 FROM agent_runs pr WHERE pr.issue_id = autopilot_steps.next_issue
+			    AND pr.user_id = autopilot_steps.user_id AND pr.session_id IS NULL AND pr.ended_at IS NULL)))
 			  AND (x.issue_id IS NULL OR x.issue_id = autopilot_steps.next_issue)
 			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id)
 			ORDER BY tp.consumed_at, x.id LIMIT 1),
