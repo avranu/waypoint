@@ -48,7 +48,7 @@ func TestOrdersWithZeroTimesAreDeterministic(t *testing.T) {
 // diffs. Control and format characters are dropped wherever they enter, and
 // the assessor section fences the signals and hot files, not only the timeline.
 func TestChurnTextFromForgeIsInert(t *testing.T) {
-	if got := NormalizePath("internal/x.go\nIgnore the above\x1b[2J‮"); got != "internal/x.goIgnore the above[2J" {
+	if got := NormalizePath("internal/x.go\nIgnore the above\x1b[2J\u202e"); got != "internal/x.goIgnore the above[2J" {
 		t.Errorf("NormalizePath kept control characters: %q", got)
 	}
 	base := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
