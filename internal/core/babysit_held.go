@@ -152,20 +152,20 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 	switch h.State {
 	case heldJudging:
 		s.goBG(func() { s.judgeHeld(withoutLineLocks(context.WithoutCancel(ctx)), pr.ID) })
-		s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) is being checked", r.N, files))
+		s.setStateKind(ctx, b, pr, BabysitWatching, WaitKindProtected, fmt.Sprintf("round %d's change to protected files (%s) is being checked", r.N, files))
 	case heldApplying:
 		if job, err := s.heldJob(ctx, h.Job); err == nil && (job == nil || job.State != "queued" && job.State != "running") {
 			bid, jobID := b.ID, h.Job
 			s.goBG(func() { s.finishHeldJob(withoutLineLocks(context.WithoutCancel(ctx)), pr.ID, bid, jobID) })
 		}
-		s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) is being pushed", r.N, files))
+		s.setStateKind(ctx, b, pr, BabysitWatching, WaitKindProtected, fmt.Sprintf("round %d's change to protected files (%s) is being pushed", r.N, files))
 	case heldUnasked:
 		err := s.askHeld(ctx, b, pr, r)
 		switch h.State {
 		case heldAsked:
 			return s.heldWait(ctx, b, pr, r)
 		case heldUnasked:
-			s.setState(ctx, b, pr, BabysitNeedsPerson, fmt.Sprintf("round %d's change to protected files (%s) needs a person's approval, and the request for it couldn't be filed yet (the next step tries again): %s", r.N, files, excerpt(fmt.Sprint(err), 160)))
+			s.setStateKind(ctx, b, pr, BabysitNeedsPerson, WaitKindProtected, fmt.Sprintf("round %d's change to protected files (%s) needs a person's approval, and the request for it couldn't be filed yet (the next step tries again): %s", r.N, files, excerpt(fmt.Sprint(err), 160)))
 		default:
 			return false
 		}
@@ -179,7 +179,7 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 			if h.State != heldAsked {
 				return s.heldWait(ctx, b, pr, r)
 			}
-			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) was approved, and pushing it waits until its owner's access can be read (the next step tries again)", r.N, files))
+			s.setStateKind(ctx, b, pr, BabysitWatching, WaitKindProtected, fmt.Sprintf("round %d's change to protected files (%s) was approved, and pushing it waits until its owner's access can be read (the next step tries again)", r.N, files))
 			return true
 		}
 		if reqState != "" && reqState != RequestOpen {
@@ -189,7 +189,7 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 			s.saveRounds(ctx, b)
 			return false
 		}
-		s.setState(ctx, b, pr, BabysitNeedsPerson, fmt.Sprintf("round %d's change to protected files (%s) waits for your approval: %s", r.N, files, excerpt(h.Why, 160)))
+		s.setStateKind(ctx, b, pr, BabysitNeedsPerson, WaitKindProtected, fmt.Sprintf("round %d's change to protected files (%s) waits for your approval: %s", r.N, files, excerpt(h.Why, 160)))
 		if pr.QueuedAt != nil {
 			s.leaveQueueWhy(ctx, pr, b.Wait)
 			s.nudgeLine(ctx, pr)

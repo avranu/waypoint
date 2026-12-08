@@ -749,7 +749,7 @@ func (s *Service) footprintStep(ctx context.Context, b *Babysit, pr *PullRequest
 	if !asked {
 		return false
 	}
-	s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("footprint check #%d of what its rounds added (%s)", a.ID, why))
+	s.setStateKind(ctx, b, pr, BabysitWatching, WaitKindAudit, fmt.Sprintf("footprint check #%d of what its rounds added (%s)", a.ID, why))
 	return true
 }
 

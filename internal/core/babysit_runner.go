@@ -514,6 +514,22 @@ func (s *Service) strandedSessionWait(ctx context.Context, b *Babysit, pr *PullR
 	return fmt.Sprintf("round %d needs a person (no live session): %s", last.N, reason)
 }
 
+// strandedSessionWaitKind classifies a stranded session handover into
+// WaitKindRunner (recoverable runner/transient-gate unavailability) or
+// WaitKindPerson (permanent gate refusal or non-runner handover) (WP-2238).
+func (s *Service) strandedSessionWaitKind(ctx context.Context, b *Babysit, pr *PullRequest, last BabysitRound) string {
+	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" {
+		if transient {
+			return WaitKindRunner
+		}
+		return WaitKindPerson
+	}
+	if last.Recoverable || isRunnerUnavailableWhy(last.Why) {
+		return WaitKindRunner
+	}
+	return WaitKindPerson
+}
+
 // memberByForgeAuthor finds an active owner or editor of projectID matching
 // login by Waypoint username.
 func (s *Service) memberByForgeAuthor(ctx context.Context, projectID int64, login string) (int64, error) {

@@ -385,7 +385,7 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	s.nudgeLine(ctx, pr)
 	r := lastRound(b)
 	if r == nil {
-		s.setState(ctx, b, pr, BabysitNeedsPerson, parkWait+why)
+		s.setStateKind(ctx, b, pr, BabysitNeedsPerson, WaitKindPark, parkWait+why)
 		return
 	}
 	r.Parked, r.ParkSHA = why, pr.HeadSHA
@@ -422,18 +422,18 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	}
 	if len(r.WaitsOn) > 0 {
 		waits := parkWaitsText(r.WaitsOn)
-		s.setState(ctx, b, pr, BabysitNeedsPerson, parkWait+excerpt(waits+", asked already", 200))
+		s.setStateKind(ctx, b, pr, BabysitNeedsPerson, WaitKindPark, parkWait+excerpt(waits+", asked already", 200))
 		s.babysitTell(ctx, b, pr, fmt.Sprintf("parked@%d", r.N), fmt.Sprintf(
 			"%s#%d is out of the merge line: Waypoint's rounds didn't settle it (%s). It waits on %s, which asks a person already, instead of asking again; it goes on when that is closed, its failing checks pass, or a push arrives (%s).",
 			pr.Repo, pr.Number, why, waits, pr.URL))
 		return
 	}
 	if rest {
-		s.setState(ctx, b, pr, BabysitResting, restWaitText(r))
+		s.setStateKind(ctx, b, pr, BabysitResting, WaitKindPark, restWaitText(r))
 		s.log.Info("babysit rests out of the merge line", "repo", pr.Repo, "number", pr.Number, "why", why, "until", r.RestUntil)
 		return
 	}
-	s.setState(ctx, b, pr, BabysitNeedsPerson, parkWait+excerpt(question, 200))
+	s.setStateKind(ctx, b, pr, BabysitNeedsPerson, WaitKindPark, parkWait+excerpt(question, 200))
 	s.askAboutPark(ctx, b, pr, r, question)
 	s.babysitTell(ctx, b, pr, fmt.Sprintf("parked@%d", r.N), fmt.Sprintf(
 		"%s#%d is out of the merge line until its owner answers: %s (%s).", pr.Repo, pr.Number, question, pr.URL))

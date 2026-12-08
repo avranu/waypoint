@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path"
 	"slices"
 	"strings"
@@ -410,10 +411,16 @@ func (s *Service) RegisterRunner(ctx context.Context, actor *Actor, reg RunnerRe
 	clis, _ := json.Marshal(reg.CLIs)
 	features, _ := json.Marshal(reg.Features)
 	var id int64
+	var wakeNow bool
+	var seenAt int64
 	err := s.write(ctx, actor, func(t *tx) error {
+		wakeNow = false
 		now := s.nowMS()
+		seenAt = now
 		wasOnline := false
-		err := t.QueryRowContext(ctx, `SELECT id, online FROM runners WHERE owner_id = ? AND name = ?`, actor.User.ID, reg.Name).Scan(&id, &wasOnline)
+		var prevSeen sql.NullInt64
+		var prevCLIsRaw string
+		err := t.QueryRowContext(ctx, `SELECT id, online, last_seen_at, clis FROM runners WHERE owner_id = ? AND name = ?`, actor.User.ID, reg.Name).Scan(&id, &wasOnline, &prevSeen, &prevCLIsRaw)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			var n int
@@ -439,6 +446,14 @@ func (s *Service) RegisterRunner(ctx context.Context, actor *Actor, reg RunnerRe
 		}
 		if !wasOnline {
 			t.emit(runnerStatus(id, reg.Name, actor.User.ID, true))
+		} else {
+			var prevCLIs []RunnerCLI
+			_ = json.Unmarshal([]byte(prevCLIsRaw), &prevCLIs)
+			wasFresh := prevSeen.Valid && now-prevSeen.Int64 < runnerOnlineFor.Milliseconds()
+			wasClaudeReady := wasFresh && claudeReady(&Runner{Online: true, CLIs: prevCLIs})
+			if (!wasFresh || !wasClaudeReady) && claudeReady(&Runner{Online: true, CLIs: reg.CLIs}) {
+				wakeNow = true
+			}
 		}
 		return nil
 	})
@@ -448,6 +463,12 @@ func (s *Service) RegisterRunner(ctx context.Context, actor *Actor, reg RunnerRe
 	s.clearCapacity(id)
 	s.releaseDrainLease(actor.User.ID, id)
 	s.kickRunners()
+	if wakeNow {
+		ownerID, runnerID, eventKey := actor.User.ID, id, fmt.Sprintf("runner:%d:%d", id, seenAt)
+		s.goBG(func() {
+			s.wakeRunnerBabysits(withoutLineLocks(withForgeSource(context.Background(), "babysit wake")), ownerID, runnerID, eventKey)
+		})
+	}
 	return s.runnerByID(ctx, s.db.R, id)
 }
 
@@ -801,13 +822,18 @@ func (s *Service) coordinateDrain(ctx context.Context, r *Runner, wantDrain, alr
 // report and fails jobs the runner no longer knows about.
 func (s *Service) runnerSeen(ctx context.Context, actor *Actor, r *Runner, in RunnerPoll) error {
 	now := s.nowMS()
-	return s.write(ctx, actor, func(t *tx) error {
+	wasClaudeReady := claudeReady(r)
+	wakeNow := false
+	err := s.write(ctx, actor, func(t *tx) error {
+		wakeNow = false
+		newCLIs := r.CLIs
 		if in.CLIs != nil {
 			var reg RunnerRegistration
 			reg.Name, reg.CLIs = "x", *in.CLIs
 			if err := reg.clean(); err != nil {
 				return err
 			}
+			newCLIs = reg.CLIs
 			b, _ := json.Marshal(reg.CLIs)
 			if _, err := t.ExecContext(ctx, `UPDATE runners SET clis = ? WHERE id = ?`, string(b), r.ID); err != nil {
 				return err
@@ -828,6 +854,8 @@ func (s *Service) runnerSeen(ctx context.Context, actor *Actor, r *Runner, in Ru
 		}
 		if !r.online {
 			t.emit(runnerStatus(r.ID, r.Name, r.Owner.ID, true))
+		} else if (!r.Online || !wasClaudeReady) && claudeReady(&Runner{Online: true, CLIs: newCLIs}) {
+			wakeNow = true
 		}
 		if in.Running == nil {
 			return nil
@@ -855,6 +883,16 @@ func (s *Service) runnerSeen(ctx context.Context, actor *Actor, r *Runner, in Ru
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if wakeNow {
+		ownerID, runnerID, eventKey := r.Owner.ID, r.ID, fmt.Sprintf("runner:%d:%d", r.ID, now)
+		s.goBG(func() {
+			s.wakeRunnerBabysits(withoutLineLocks(withForgeSource(context.Background(), "babysit wake")), ownerID, runnerID, eventKey)
+		})
+	}
+	return nil
 }
 
 func cancelsForSQL(runnerID int64, running []int64, cutoff int64) (string, []any) {
