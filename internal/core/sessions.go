@@ -346,6 +346,10 @@ func cliPolledSession(x *AgentSession) bool {
 // and ended sessions; WP-2242).
 const maxActiveCLISessionsPerUser = 64
 
+// maxCLISessionsCreatedPerDay bounds total non-Claude rows one account can
+// create per sessionEndedAfter window, active or not.
+const maxCLISessionsCreatedPerDay = 1024
+
 // EnsureCLISession returns (creating if absent) the lightweight agent_sessions
 // row for a non-Claude agent harness identified by X-Waypoint-Session and
 // X-Waypoint-Session-CLI (WP-2021). Claude Code sessions still register via
@@ -380,16 +384,50 @@ func (s *Service) EnsureCLISession(ctx context.Context, actor *Actor, cliID, mac
 	at := now.UnixMilli()
 	agent := agentLabel(actor, cliName)
 	err := s.write(ctx, actor, func(t *tx) error {
-		if err := t.QueryRowContext(ctx, `SELECT id FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`, actor.User.ID, machine, cliID).Scan(&id); err == nil && id != 0 {
+		activeCutoff := now.Add(-sessionIdleAfter).UnixMilli()
+		countActive := func() (int, error) {
+			var n int
+			err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions WHERE user_id = ? AND cli != 'claude' AND ended_at IS NULL AND state NOT IN (?, ?) AND last_seen_at > ?`,
+				actor.User.ID, SessionIdle, SessionEnded, activeCutoff).Scan(&n)
+			return n, err
+		}
+		var curState string
+		var curEnded sql.NullInt64
+		var curSeen int64
+		if err := t.QueryRowContext(ctx, `SELECT id, state, ended_at, last_seen_at FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`, actor.User.ID, machine, cliID).Scan(&id, &curState, &curEnded, &curSeen); err == nil && id != 0 {
+			counted := !curEnded.Valid && curState != SessionIdle && curState != SessionEnded && curSeen > activeCutoff
+			if !counted {
+				// Reviving an idle/ended/stale row makes it active again, so it
+				// must fit under the cap like a new registration.
+				n, err := countActive()
+				if err != nil {
+					return err
+				}
+				if n >= maxActiveCLISessionsPerUser {
+					capHit = true
+					id = 0
+					return nil
+				}
+			}
 			_, _ = t.ExecContext(ctx, `UPDATE agent_sessions SET last_seen_at = max(last_seen_at, ?), ended_at = NULL, state = 'working' WHERE id = ?`, at, id)
 			return nil
 		}
-		var active int
-		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions WHERE user_id = ? AND cli != 'claude' AND ended_at IS NULL AND state NOT IN (?, ?) AND last_seen_at > ?`,
-			actor.User.ID, SessionIdle, SessionEnded, now.Add(-sessionIdleAfter).UnixMilli()).Scan(&active); err != nil {
+		active, err := countActive()
+		if err != nil {
 			return err
 		}
 		if active >= maxActiveCLISessionsPerUser {
+			capHit = true
+			return nil
+		}
+		// Hard bound on row creation regardless of idleness: short-lived rows
+		// stop counting as active but are never pruned.
+		var created int
+		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions WHERE user_id = ? AND cli != 'claude' AND started_at > ?`,
+			actor.User.ID, now.Add(-sessionEndedAfter).UnixMilli()).Scan(&created); err != nil {
+			return err
+		}
+		if created >= maxCLISessionsCreatedPerDay {
 			capHit = true
 			return nil
 		}

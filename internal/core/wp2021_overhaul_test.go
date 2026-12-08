@@ -701,3 +701,48 @@ func TestEnsureCLISessionExcludesIdleAndStaleNonClaudeSessions(t *testing.T) {
 		t.Fatalf("EnsureCLISession failed after active sessions went idle: got=%d err=%q", got, recovered.SessionErr)
 	}
 }
+
+// WP-2242: idle rows must not be revived past the active cap, and total row
+// creation per day stays bounded even when every row goes idle.
+func TestEnsureCLISessionRevivalAndDailyCreationBounds(t *testing.T) {
+	a, _, _ := firstEnv(t)
+	now := a.s.now()
+	nowMS := now.UnixMilli()
+	for i := range maxActiveCLISessionsPerUser {
+		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
+			VALUES (?, 'chiron', ?, 'codex', 'openai/codex', '/w', 'working', ?, ?, 'yours')`,
+			a.admin.User.ID, fmt.Sprintf("active-%d", i), nowMS, nowMS); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
+		VALUES (?, 'chiron', 'idle-one', 'codex', 'openai/codex', '/w', 'idle', ?, ?, 'yours')`,
+		a.admin.User.ID, nowMS, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	ag := &Actor{User: a.admin.User, Agent: "openai/codex"}
+	a.s.EnsureCLISession(a.ctx, ag, "idle-one", "chiron", "codex", "/w")
+	var st string
+	if err := a.s.db.W.QueryRow(`SELECT state FROM agent_sessions WHERE cli_id = 'idle-one'`).Scan(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st != "idle" {
+		t.Fatalf("idle session revived past the cap: state=%q", st)
+	}
+
+	// Daily creation bound: all rows idle, still no more than the daily limit.
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = 'idle'`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < maxCLISessionsCreatedPerDay; i++ {
+		if _, err := a.s.db.W.Exec(`INSERT OR IGNORE INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
+			VALUES (?, 'chiron', ?, 'codex', 'openai/codex', '/w', 'idle', ?, ?, 'yours')`,
+			a.admin.User.ID, fmt.Sprintf("bulk-%d", i), nowMS, nowMS); err != nil {
+			t.Fatal(err)
+		}
+	}
+	over := &Actor{User: a.admin.User, Agent: "openai/codex"}
+	if got := a.s.EnsureCLISession(a.ctx, over, "one-too-many", "chiron", "codex", "/w"); got != 0 {
+		t.Fatalf("daily creation bound not enforced: sid=%d", got)
+	}
+}
