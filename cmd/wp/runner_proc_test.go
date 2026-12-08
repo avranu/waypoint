@@ -19,7 +19,7 @@ func waitPIDDead(t *testing.T, pid int, limit time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(limit)
 	for time.Now().Before(deadline) {
-		if !processAlive(pid) {
+		if !runningProcess(pid) {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
