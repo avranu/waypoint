@@ -14,6 +14,10 @@ import (
 // may sit idle before wp ci doctor flags it (WP-2220).
 const doctorGreenDraftIdle = 2 * time.Hour
 
+// doctorUnarmedGreenIdle is how long an open, own-repo, green, clean, unarmed
+// pull request may sit idle before wp ci doctor notes it as info (WP-2240).
+const doctorUnarmedGreenIdle = 2 * time.Hour
+
 // armedBabysitMissingWhy diagnoses why an armed open/draft pull request has no
 // eligible babysit member or Claude Code runner in its project, returning an
 // actionable description naming what is missing ("" when eligible, or when the
@@ -141,7 +145,7 @@ func (s *Service) missingRunnerDetail(ctx context.Context, ownerID int64, ownerN
 var parkedDraftLabels = []string{"parked", "on-hold", "on hold", "hold", "do-not-merge", "do not merge"}
 var parkedDraftTitleMarkers = []string{"[parked]", "[on-hold]", "[on hold]", "[hold]", "[do-not-merge]", "[do not merge]"}
 
-// isExplicitlyParkedDraft reports whether a draft PR is explicitly marked
+// isExplicitlyParkedDraft reports whether a pull request is explicitly marked
 // parked or on-hold via labels, title marker, or active babysit state.
 func isExplicitlyParkedDraft(pr *PullRequest, b *Babysit) bool {
 	for _, lbl := range pr.Labels {
@@ -174,6 +178,54 @@ func (s *Service) prHasHeldIssue(ctx context.Context, pr *PullRequest, now time.
 		  AND (i.hold_until IS NULL OR i.hold_until > ? OR i.hold_when != '')`,
 		pr.URL, pr.Repo, pr.Number, now.UnixMilli()).Scan(&n)
 	return n > 0, err
+}
+
+// prHasHeldOutsideComment reports whether pr has any held outside review
+// comments awaiting a person's approval (WP-ADR14, WP-2240).
+func (s *Service) prHasHeldOutsideComment(ctx context.Context, prID int64) (bool, error) {
+	var n int
+	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM outside_pr_text WHERE pr_id = ? AND kind != 'pull' AND state = 'held'`, prID).Scan(&n)
+	return n > 0, err
+}
+
+// prCleanForDoctor reports whether pr has no merge conflict, failed/pending
+// review gate, explicit park/hold, open review comments (including held
+// outside comments), running audit, or blocking audit findings. Pure DB reads.
+func (s *Service) prCleanForDoctor(ctx context.Context, pr *PullRequest, now time.Time) (bool, error) {
+	if conflict, _ := pr.mergeState(now); conflict {
+		return false, nil
+	}
+	if sameSHA(pr.gateSHA, pr.HeadSHA) && (pr.gateOpen > 0 || pr.GateState == "failed" || pr.GateState == "pending") {
+		return false, nil
+	}
+	if pr.gateOpen > 0 && pr.GateState == "failed" {
+		return false, nil
+	}
+	b, err := s.activeBabysit(ctx, s.db.R, pr.ID)
+	if err != nil {
+		return false, err
+	}
+	if isExplicitlyParkedDraft(pr, b) {
+		return false, nil
+	}
+	if held, err := s.prHasHeldIssue(ctx, pr, now); err != nil || held {
+		return false, err
+	}
+	if comments, err := s.reviewComments(ctx, s.db.R, pr.ID); err != nil {
+		return false, err
+	} else if slices.ContainsFunc(comments, func(rc *PRReviewComment) bool { return !rc.Dealt && !rc.Gone }) {
+		return false, nil
+	}
+	if heldOutside, err := s.prHasHeldOutsideComment(ctx, pr.ID); err != nil || heldOutside {
+		return false, err
+	}
+	if _, going, err := s.auditGoingExceptFootprint(ctx, pr.ID); err != nil || going {
+		return false, err
+	}
+	if holds, _, err := s.auditHolds(ctx, pr.ID, 0); err != nil || len(holds) > 0 {
+		return false, err
+	}
+	return true, nil
 }
 
 // doctorGreenDrafts flags open draft pull requests whose checks all pass and
@@ -220,40 +272,9 @@ func (s *Service) doctorGreenDrafts(ctx context.Context, now time.Time, visible 
 		if idle <= doctorGreenDraftIdle {
 			continue
 		}
-		if conflict, _ := pr.mergeState(now); conflict {
-			continue
-		}
-		if sameSHA(pr.gateSHA, pr.HeadSHA) && (pr.gateOpen > 0 || pr.GateState == "failed" || pr.GateState == "pending") {
-			continue
-		}
-		if pr.gateOpen > 0 && pr.GateState == "failed" {
-			continue
-		}
-		b, err := s.activeBabysit(ctx, s.db.R, pr.ID)
-		if err != nil {
+		if clean, err := s.prCleanForDoctor(ctx, pr, now); err != nil {
 			return out, err
-		}
-		if isExplicitlyParkedDraft(pr, b) {
-			continue
-		}
-		if held, err := s.prHasHeldIssue(ctx, pr, now); err != nil {
-			return out, err
-		} else if held {
-			continue
-		}
-		if comments, err := s.reviewComments(ctx, s.db.R, pr.ID); err != nil {
-			return out, err
-		} else if slices.ContainsFunc(comments, func(rc *PRReviewComment) bool { return !rc.Dealt && !rc.Gone }) {
-			continue
-		}
-		if _, going, err := s.auditGoingExceptFootprint(ctx, pr.ID); err != nil {
-			return out, err
-		} else if going {
-			continue
-		}
-		if holds, _, err := s.auditHolds(ctx, pr.ID, 0); err != nil {
-			return out, err
-		} else if len(holds) > 0 {
+		} else if !clean {
 			continue
 		}
 		out = append(out, CIFinding{
@@ -267,6 +288,76 @@ func (s *Service) doctorGreenDrafts(ctx context.Context, now time.Time, visible 
 			Next: fmt.Sprintf("wp pr merge %d --when-ready (or close / label it parked or on-hold)", pr.Number),
 			URL:  pr.URL,
 			key:  fmt.Sprintf("green_unarmed_draft:%s:%d", strings.ToLower(pr.Repo), pr.Number),
+		})
+	}
+	slices.SortStableFunc(out, func(a, b CIFinding) int {
+		return stdcmp.Or(strings.Compare(strings.ToLower(a.Repo), strings.ToLower(b.Repo)), stdcmp.Compare(a.PR, b.PR))
+	})
+	return out, nil
+}
+
+// doctorUnarmedGreenPRs emits strictly read-only info findings for own-repo,
+// non-draft, unarmed pull requests whose checks pass on the current head with
+// 0 open review comments or blocking audit findings after sitting idle for at
+// least doctorUnarmedGreenIdle (>=2h). Never arms, merges, or notifies
+// (WP-2240, WP-ADR166, WP-ADR14, WP-ADR11).
+func (s *Service) doctorUnarmedGreenPRs(ctx context.Context, now time.Time, visible func(int64, string) (string, bool)) ([]CIFinding, error) {
+	// #nosec G202 -- a fixed column list; values are bound
+	rows, err := s.db.R.QueryContext(ctx, `SELECT `+prColsAs("p")+` FROM pull_requests p
+		WHERE p.state = 'open' AND p.armed_at IS NULL AND p.superseded_at IS NULL
+		  AND p.outside = 0 AND (p.head_repo = '' OR p.head_repo = p.repo COLLATE NOCASE)
+		  AND p.ci_state = ? AND p.head_sha != '' AND p.ci_sha = p.head_sha
+		ORDER BY coalesce(p.head_at, p.updated_at), p.id`, CIPassed)
+	if err != nil {
+		return nil, err
+	}
+	var prs []*PullRequest
+	for rows.Next() {
+		p, err := scanPR(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		prs = append(prs, p)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	var out []CIFinding
+	for _, pr := range prs {
+		if ctx.Err() != nil {
+			return out, ctx.Err()
+		}
+		if _, ok := visible(pr.ForgeID, pr.Repo); !ok {
+			continue
+		}
+		idleSince := pr.UpdatedAt
+		if pr.headAt != nil {
+			idleSince = *pr.headAt
+		}
+		idle := now.Sub(idleSince)
+		if idle < doctorUnarmedGreenIdle {
+			continue
+		}
+		if clean, err := s.prCleanForDoctor(ctx, pr, now); err != nil {
+			return out, err
+		} else if !clean {
+			continue
+		}
+		out = append(out, CIFinding{
+			Level: "info",
+			Kind:  "unarmed_green_pr",
+			Repo:  pr.Repo,
+			PR:    pr.Number,
+			Title: fmt.Sprintf("%s#%d is an unarmed green pull request (idle %s)", pr.Repo, pr.Number, ShortDuration(idle)),
+			Detail: fmt.Sprintf("#%d %s: checks passed on %s with 0 open review comments or blocking audit findings, idle %s and unarmed (read-only notice; never auto-armed).",
+				pr.Number, clipLine(pr.Title, 100), short(pr.HeadSHA), ShortDuration(idle)),
+			Next: fmt.Sprintf("wp pr show %d --repo %s (arm manually with wp pr merge %d --repo %s --when-ready if ready)", pr.Number, pr.Repo, pr.Number, pr.Repo),
+			URL:  pr.URL,
+			key:  fmt.Sprintf("unarmed_green_pr:%s:%d", strings.ToLower(pr.Repo), pr.Number),
 		})
 	}
 	slices.SortStableFunc(out, func(a, b CIFinding) int {

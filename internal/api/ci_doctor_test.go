@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -69,5 +70,58 @@ func TestCIDoctorTextQueuedRound(t *testing.T) {
 	}
 	if out := text("round 1: queued, waiting for the runner since 09:50 UTC (1 job ahead; job #9)"); strings.Contains(out, "round queued, waiting for the runner for") {
 		t.Errorf("the queued round is said twice in:\n%s", out)
+	}
+}
+
+// WP-2240: unarmed_green_pr renders at INFO level, preserves OK verdict, and
+// obeys --repo filtering.
+func TestCIDoctorTextUnarmedGreenPR(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	d := &core.CIDoctor{
+		GeneratedAt: now,
+		Verdict:     "ok",
+		Bottleneck:  core.CIBottleneck{Kind: "none", Summary: "Nothing: no merge line has work waiting, and the runners keep up"},
+		Findings: []core.CIFinding{
+			{
+				Level:  "info",
+				Kind:   "unarmed_green_pr",
+				Repo:   "Robin/juno",
+				PR:     42,
+				Title:  "Robin/juno#42 is an unarmed green pull request (idle 3h)",
+				Detail: "#42 Add filter: checks passed on aaaaaaa with 0 open review comments or blocking audit findings, idle 3h and unarmed (read-only notice; never auto-armed).",
+				Next:   "wp pr show 42 --repo Robin/juno (arm manually with wp pr merge 42 --repo Robin/juno --when-ready if ready)",
+			},
+			{
+				Level: "info",
+				Kind:  "unarmed_green_pr",
+				Repo:  "Robin/other",
+				PR:    99,
+				Title: "Robin/other#99 is an unarmed green pull request (idle 4h)",
+			},
+		},
+	}
+	out := ciDoctorText(d, "", false)
+	for _, want := range []string{
+		": OK\n",
+		"INFO    Robin/juno#42 is an unarmed green pull request (idle 3h)",
+		"next: wp pr show 42 --repo Robin/juno",
+		"Robin/other#99",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	filtered := ciDoctorText(d, "Robin/juno", false)
+	if !strings.Contains(filtered, "Robin/juno#42") || strings.Contains(filtered, "Robin/other#99") {
+		t.Errorf("--repo filter did not isolate unarmed_green_pr:\n%s", filtered)
+	}
+	raw, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"verdict":"ok"`, `"level":"info"`, `"kind":"unarmed_green_pr"`, `"pr":42`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("JSON missing %s: %s", want, raw)
+		}
 	}
 }
