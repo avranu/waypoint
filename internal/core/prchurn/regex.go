@@ -172,7 +172,17 @@ type regexHit struct {
 	kind     string
 	expr     string
 	line     int
+	// anon: neither a name it is assigned to nor an enclosing symbol says
+	// which regex it is. Its identity is only its kind; where it is (its
+	// place in the hunk, then how near the streak's last line it is) says
+	// the rest, since a line number moves as lines above it change.
+	anon bool
 }
+
+// anonRegexWindow is how near (in lines) an unnamed regex mutated in one
+// push must be to where an unnamed one of the same kind was last mutated to
+// continue its streak: the +/-30-line hunk window of the file and hunk rules.
+const anonRegexWindow = 30
 
 func extractRegexHit(line int, text, enclosingSymbol string) (regexHit, bool) {
 	trimmed := strings.TrimSpace(text)
@@ -202,15 +212,15 @@ func extractRegexHit(line int, text, enclosingSymbol string) (regexHit, bool) {
 			identity = id
 		}
 	}
+	anon := false
 	if identity == "" {
 		if enclosingSymbol != "" {
 			identity = enclosingSymbol + ":" + kind
 		} else {
-			bucket := (line / 30) * 30
-			identity = fmt.Sprintf("L%d:%s", bucket, kind)
+			identity, anon = kind, true
 		}
 	}
-	return regexHit{identity: identity, kind: kind, expr: expr, line: line}, true
+	return regexHit{identity: identity, kind: kind, expr: expr, line: line, anon: anon}, true
 }
 
 func isIgnoredLHS(id string) bool {
@@ -226,24 +236,62 @@ type regexMutation struct {
 	identity string
 	kind     string
 	line     int
+	// anon: an unnamed regex (regexHit.anon); oldLine is where it was
+	// before this push, which is where its streak last left it.
+	anon    bool
+	oldLine int
 }
 
 // extractCommitRegexMutations extracts regex literals that were modified
-// (removed and re-added with a different pattern) or deleted in a single commit diff.
-func extractCommitRegexMutations(diff string) (mutated []regexMutation, deleted map[string]bool) {
+// (removed and re-added with a different pattern) or deleted in a single
+// commit diff. Named ones pair by name across the file's diff; unnamed ones
+// pair within their hunk, the k-th removed of a kind with the k-th added of
+// that kind, so a hunk that shifts lines doesn't split one regex into two.
+// deleted holds named deletions by path and identity, anonDeleted the
+// unnamed ones with the line they were removed from.
+func extractCommitRegexMutations(diff string) (mutated []regexMutation, deleted map[string]bool, anonDeleted []regexMutation) {
 	deleted = map[string]bool{}
 	for _, fd := range parseUnifiedDiff(diff) {
 		remByID := map[string]regexHit{}
 		addByID := map[string]regexHit{}
 		for _, h := range fd.hunks {
+			remAnon := map[string][]regexHit{}
+			addAnon := map[string][]regexHit{}
+			var kinds []string
 			for _, dl := range h.removed {
 				if hit, ok := extractRegexHit(dl.line, dl.text, h.symbol); ok {
+					if hit.anon {
+						if remAnon[hit.kind] == nil && addAnon[hit.kind] == nil {
+							kinds = append(kinds, hit.kind)
+						}
+						remAnon[hit.kind] = append(remAnon[hit.kind], hit)
+						continue
+					}
 					remByID[hit.identity] = hit
 				}
 			}
 			for _, dl := range h.added {
 				if hit, ok := extractRegexHit(dl.line, dl.text, h.symbol); ok {
+					if hit.anon {
+						if remAnon[hit.kind] == nil && addAnon[hit.kind] == nil {
+							kinds = append(kinds, hit.kind)
+						}
+						addAnon[hit.kind] = append(addAnon[hit.kind], hit)
+						continue
+					}
 					addByID[hit.identity] = hit
+				}
+			}
+			for _, kind := range kinds {
+				rems, adds := remAnon[kind], addAnon[kind]
+				for i, rem := range rems {
+					if i >= len(adds) {
+						anonDeleted = append(anonDeleted, regexMutation{path: fd.path, identity: kind, kind: kind, anon: true, line: rem.line, oldLine: rem.line})
+						continue
+					}
+					if add := adds[i]; rem.expr != add.expr {
+						mutated = append(mutated, regexMutation{path: fd.path, identity: kind, kind: kind, line: add.line, anon: true, oldLine: rem.line})
+					}
 				}
 			}
 		}
@@ -260,6 +308,7 @@ func extractCommitRegexMutations(diff string) (mutated []regexMutation, deleted 
 					identity: id,
 					kind:     add.kind,
 					line:     add.line,
+					oldLine:  rem.line,
 				})
 			}
 		}
@@ -268,9 +317,12 @@ func extractCommitRegexMutations(diff string) (mutated []regexMutation, deleted 
 		if c := strings.Compare(a.path, b.path); c != 0 {
 			return c
 		}
-		return strings.Compare(a.identity, b.identity)
+		if c := strings.Compare(a.identity, b.identity); c != 0 {
+			return c
+		}
+		return stdcmp.Compare(a.oldLine, b.oldLine)
 	})
-	return mutated, deleted
+	return mutated, deleted, anonDeleted
 }
 
 // detectHeuristicChurn checks for consecutive review-fix commits mutating the
@@ -307,6 +359,30 @@ func detectHeuristicChurn(pushes []Push, findings []Finding, th Thresholds) []Re
 		best      RegexChurn
 	}
 	streaks := map[string]*streakState{}
+	// anonStreaks are the unnamed regexes' streaks in the order they began,
+	// so the nearest one is picked the same way every time.
+	var anonStreaks []*streakState
+	// nearestAnon is the streak of the unnamed regex of kind in path that
+	// was last left within anonRegexWindow lines of line, nearest first.
+	nearestAnon := func(path, kind string, line int) *streakState {
+		var best *streakState
+		bestDist := anonRegexWindow + 1
+		for _, st := range anonStreaks {
+			if st.path != path || st.kind != kind {
+				continue
+			}
+			if d := max(st.lastLine-line, line-st.lastLine); d < bestDist {
+				best, bestDist = st, d
+			}
+		}
+		return best
+	}
+	reset := func(st *streakState) {
+		st.rounds = map[string]bool{}
+		st.commits = nil
+		st.bestCount = 0
+		st.best = RegexChurn{}
+	}
 
 	// Walk pushes chronologically. A push P is considered a review-fix commit
 	// responding to the latest prior review round that had findings (or P.PrevSHA
@@ -334,14 +410,16 @@ func detectHeuristicChurn(pushes []Push, findings []Finding, th Thresholds) []Re
 
 	for idx, p := range pushes {
 		if strings.TrimSpace(p.Diff) != "" {
-			mutated, deleted := extractCommitRegexMutations(p.Diff)
+			mutated, deleted, anonDeleted := extractCommitRegexMutations(p.Diff)
+			// A regex removed or replaced rather than tweaked ends its streak.
 			for key := range deleted {
 				if st := streaks[key]; st != nil {
-					// Regex was removed/replaced rather than tweaked; reset active streak.
-					st.rounds = map[string]bool{}
-					st.commits = nil
-					st.bestCount = 0
-					st.best = RegexChurn{}
+					reset(st)
+				}
+			}
+			for _, d := range anonDeleted {
+				if st := nearestAnon(d.path, d.kind, d.oldLine); st != nil {
+					reset(st)
 				}
 			}
 			for _, m := range mutated {
@@ -359,16 +437,28 @@ func detectHeuristicChurn(pushes []Push, findings []Finding, th Thresholds) []Re
 					// Initial authoring commit before any review findings: not a review-fix commit.
 					continue
 				}
-				key := m.path + "\x00" + m.identity
-				st := streaks[key]
-				if st == nil {
-					st = &streakState{
-						path:     m.path,
-						identity: m.identity,
-						kind:     m.kind,
-						rounds:   map[string]bool{},
+				var st *streakState
+				if m.anon {
+					if st = nearestAnon(m.path, m.kind, m.oldLine); st == nil {
+						st = &streakState{
+							path:     m.path,
+							identity: fmt.Sprintf("L%d:%s", m.line, m.kind),
+							kind:     m.kind,
+							rounds:   map[string]bool{},
+						}
+						anonStreaks = append(anonStreaks, st)
 					}
-					streaks[key] = st
+				} else {
+					key := m.path + "\x00" + m.identity
+					if st = streaks[key]; st == nil {
+						st = &streakState{
+							path:     m.path,
+							identity: m.identity,
+							kind:     m.kind,
+							rounds:   map[string]bool{},
+						}
+						streaks[key] = st
+					}
 				}
 				st.kind = m.kind
 				st.lastLine = m.line
@@ -407,6 +497,11 @@ func detectHeuristicChurn(pushes []Push, findings []Finding, th Thresholds) []Re
 
 	var out []RegexChurn
 	for _, st := range streaks {
+		if st.bestCount >= th.HeuristicChurnRounds {
+			out = append(out, st.best)
+		}
+	}
+	for _, st := range anonStreaks {
 		if st.bestCount >= th.HeuristicChurnRounds {
 			out = append(out, st.best)
 		}
