@@ -595,7 +595,12 @@ func (s *Service) capturePRPushDiff(ctx context.Context, prID int64) {
 	rctx, cancel := context.WithTimeout(ctx, pushDiffTimeout)
 	defer cancel()
 	diff, err := cd.CompareDiff(rctx, f, pr.Repo, prevSHA, pr.HeadSHA)
-	if err != nil || strings.TrimSpace(diff) == "" {
+	if err != nil {
+		// the push is left out of heuristic-churn analysis, and the log says so
+		s.log.WarnContext(ctx, "read a PR push's diff for churn analysis", "repo", pr.Repo, "number", pr.Number, "sha", kernel.ShortSHA(pr.HeadSHA), "err", err)
+		return
+	}
+	if strings.TrimSpace(diff) == "" {
 		return
 	}
 	if err := s.RecordPRPushDiff(ctx, pr.ID, prevSHA, pr.HeadSHA, diff); err != nil {

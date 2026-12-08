@@ -384,12 +384,78 @@ func (c *httpForgeClient) CompareDiff(ctx context.Context, f *Forge, repo, base,
 		return "", nil
 	}
 	// Forgejo / Gitea
-	if base != "" {
-		if d, err := c.raw(ctx, f, fmt.Sprintf("/repos/%s/compare/%s...%s.diff", repo, url.PathEscape(base), url.PathEscape(head)), "text/plain", maxPushDiffBytes); err == nil {
-			return d, nil
+	if base == "" {
+		return c.fjCommitDiff(ctx, f, repo, head, maxPushDiffBytes)
+	}
+	return c.fjCompareDiff(ctx, f, repo, base, head)
+}
+
+// maxPushDiffCommits bounds the commits of one push whose diffs Forgejo is
+// asked for, one call each.
+const maxPushDiffCommits = 30
+
+// fjCompareDiff is CompareDiff on Forgejo and Gitea, whose API compare answers
+// in JSON only (a ".diff" suffix is read as part of the head's name and not
+// found): it lists the commits from base to head and joins their diffs,
+// oldest first, leaving out merge commits (their diff is the base's work,
+// not the push's). A push it can't read whole is an error, not the diff of
+// its last commit alone.
+func (c *httpForgeClient) fjCompareDiff(ctx context.Context, f *Forge, repo, base, head string) (string, error) {
+	var cmp struct {
+		TotalCommits int `json:"total_commits"`
+		Commits      []struct {
+			SHA     string `json:"sha"`
+			Parents []struct {
+				SHA string `json:"sha"`
+			} `json:"parents"`
+		} `json:"commits"`
+	}
+	if err := c.do(ctx, f, http.MethodGet, fmt.Sprintf("/repos/%s/compare/%s...%s", repo, url.PathEscape(base), url.PathEscape(head)), nil, &cmp); err != nil {
+		return "", fmt.Errorf("compare %s...%s: %w", short(base), short(head), err)
+	}
+	n := max(cmp.TotalCommits, len(cmp.Commits))
+	if n > maxPushDiffCommits {
+		return "", fmt.Errorf("compare %s...%s: %d commits, more than the %d whose diffs are read", short(base), short(head), n, maxPushDiffCommits)
+	}
+	if len(cmp.Commits) < cmp.TotalCommits {
+		return "", fmt.Errorf("compare %s...%s: the forge listed %d of its %d commits", short(base), short(head), len(cmp.Commits), cmp.TotalCommits)
+	}
+	// The forge lists them newest first, as git log does.
+	var b strings.Builder
+	for i := len(cmp.Commits) - 1; i >= 0; i-- {
+		cm := cmp.Commits[i]
+		if cm.SHA == "" || len(cm.Parents) > 1 {
+			continue
+		}
+		left := maxPushDiffBytes - b.Len()
+		if left <= 0 {
+			break
+		}
+		d, err := c.fjCommitDiff(ctx, f, repo, cm.SHA, int64(left))
+		if errors.Is(err, errDiffTooLarge) && b.Len() > 0 {
+			// the size cap, as RecordPRPushDiff truncates: the commits
+			// before it are kept
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(d)
+		if d != "" && !strings.HasSuffix(d, "\n") {
+			b.WriteByte('\n')
 		}
 	}
-	return c.raw(ctx, f, fmt.Sprintf("/repos/%s/git/commits/%s.diff", repo, url.PathEscape(head)), "text/plain", maxPushDiffBytes)
+	return b.String(), nil
+}
+
+// fjCommitDiff is one commit's diff against its first parent on Forgejo and
+// Gitea.
+func (c *httpForgeClient) fjCommitDiff(ctx context.Context, f *Forge, repo, sha string, limit int64) (string, error) {
+	d, err := c.raw(ctx, f, fmt.Sprintf("/repos/%s/git/commits/%s.diff", repo, url.PathEscape(sha)), "text/plain", limit)
+	if err != nil {
+		return "", fmt.Errorf("read commit %s's diff: %w", short(sha), err)
+	}
+	return d, nil
 }
 
 // maxRepoFile bounds config and instruction files read from a repo.
