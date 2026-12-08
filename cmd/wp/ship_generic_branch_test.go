@@ -159,13 +159,24 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	}
 
 	// 5. Claimed task in this checkout on t3/<hash> with NO key in any commit and
-	// NO earlier held ship -> wp ship KEY still ships via checkout claim (3535.1).
+	// NO earlier held ship -> wp ship KEY still ships via checkout claim (3535.1),
+	// including when wp take ran from a subdirectory (3544.1).
 	tClaim := task("Claimed with unkeyed commits")
 	pushedBranch("t3/claimunkeyed", "Implement change", "Fix Audit #1")
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(sub); err != nil {
+		t.Fatal(err)
+	}
 	e.wp("take", tClaim)
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
 	out = e.wp("ship", tClaim, "-m", "Ship via claim")
 	if len(fg.created) != 5 || !inReview(tClaim) || isDone(tClaim) {
-		t.Fatalf("claimed task with unkeyed commits didn't ship (%d opened, done=%v):\n%s", len(fg.created), isDone(tClaim), out)
+		t.Fatalf("claimed task from subdir with unkeyed commits didn't ship (%d opened, done=%v):\n%s", len(fg.created), isDone(tClaim), out)
 	}
 
 	// 6. Multi-key ship on generic branch with follow-up fix commit omitting both keys.
@@ -290,6 +301,45 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	if out, code := e.run("ship", heldA, "-m", "Again"); len(fg.created) != 6 || !strings.Contains(out, "already Done") {
 		t.Errorf("closed held ship re-shipped (%d opened, exit %d):\n%s", len(fg.created), code, out)
 	}
+
+	// 17. Safety (3544.2): held review on a branch named for another task must
+	// not bypass the strict rule when an unkeyed commit is pushed later.
+	heldOtherBranch := task("Held on other task branch")
+	sh(t, dir, "checkout", "-q", "main")
+	sh(t, dir, "checkout", "-q", "-b", strings.ToLower(other)+"-held")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Fix ("+heldOtherBranch+")")
+	holdNext.Store(true)
+	e.wp("ship", heldOtherBranch, "-m", "Hold on other branch")
+	holdNext.Store(false)
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Add parser")
+	sh(t, dir, "push", "-q")
+	out = e.wp("ship", heldOtherBranch, "-m", "Reviewed")
+	if len(fg.created) != 6 || !isDone(heldOtherBranch) || !strings.Contains(out, "Notice:") {
+		t.Errorf("held path hijacked another task's branch with unkeyed commit (%d opened):\n%s", len(fg.created), out)
+	}
+
+	// 18. Safety (3544.3, 3544.4): cross-project branch name and cross-project
+	// commit key (real task in another project) must both be disqualified.
+	otherProj, err := e.svc.CreateProject(ctx, me, core.ProjectInput{Name: ptr("JobHunt"), Key: ptr("JH")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jhIssue, err := e.svc.CreateIssue(ctx, me, core.IssueInput{Project: otherProj.Key, Title: "Foreign task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	crossBranch := task("Cross-project branch hijack")
+	pushedBranch(strings.ToLower(jhIssue.Key)+"-work", "Add parser", "Fix typo ("+crossBranch+")")
+	out = e.wp("ship", crossBranch, "-m", "Reviewed")
+	if len(fg.created) != 6 || !isDone(crossBranch) || !strings.Contains(out, "Notice:") {
+		t.Errorf("cross-project branch %s-work was hijacked (%d opened):\n%s", jhIssue.Key, len(fg.created), out)
+	}
+	crossCommit := task("Cross-project commit mix")
+	pushedBranch("t3/crossproj", "Fix "+jhIssue.Key+" crash", "Fix "+crossCommit+" thing")
+	out = e.wp("ship", crossCommit, "-m", "Reviewed")
+	if len(fg.created) != 6 || !isDone(crossCommit) || !strings.Contains(out, "Notice:") {
+		t.Errorf("generic branch with foreign-project task %s shipped (%d opened):\n%s", jhIssue.Key, len(fg.created), out)
+	}
 }
 
 func TestKeyTokenHelpers(t *testing.T) {
@@ -384,5 +434,16 @@ func TestHeldShipLifecycleScopingAndExpiry(t *testing.T) {
 	c.clearHeldShip("/repo/wt-a", "t3/shared")
 	if c.hasHeldShip("/repo/wt-a", "t3/shared", []string{"WP-1"}) {
 		t.Fatal("clearHeldShip did not remove held record")
+	}
+	// Write failure logs a warning on stderr instead of failing silently (3544.5).
+	badDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(badDir, "state.json"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var errBuf strings.Builder
+	cErr := &cli{dir: badDir, err: &errBuf}
+	cErr.noteHeldShip("/repo/wt-a", "t3/shared", []string{"WP-1"})
+	if !strings.Contains(errBuf.String(), "Warning: couldn't remember held ship") {
+		t.Errorf("expected warning on state write error, got %q", errBuf.String())
 	}
 }

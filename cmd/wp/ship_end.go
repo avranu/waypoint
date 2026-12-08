@@ -142,14 +142,16 @@ func (c *cli) noteHeldShip(top, branch string, keys []string) {
 	if k == "" || len(keys) == 0 {
 		return
 	}
-	_ = c.updateState(func(s *State) {
+	if err := c.updateState(func(s *State) {
 		now := time.Now()
 		pruneShipEnds(s, now)
 		if s.HeldShips == nil {
 			s.HeldShips = map[string]*heldShipRecord{}
 		}
 		s.HeldShips[k] = &heldShipRecord{Keys: addKeys(nil, upperKeys(keys)...), At: now}
-	})
+	}); err != nil && !c.asJSON && c.err != nil {
+		_, _ = fmt.Fprintf(c.err, "Warning: couldn't remember held ship for %s (%v)\n", branch, err)
+	}
 }
 
 func (c *cli) clearHeldShip(top, branch string) {

@@ -718,7 +718,7 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 		fmt.Fprintf(c.err, "Stacked on %s: %d commits beyond %s are its; title, summary and issue use the other %d.\n", strings.Join(parents, ", "), len(all)-len(commits), base, len(commits))
 	}
 	named := branch
-	if f.finishing != "" && (commitsOverBranch(*f.base, f.finishing) || c.heldOverBranch(*f.base, branch, f.finishing)) {
+	if f.finishing != "" && commitsOverBranch(*f.base, f.finishing) {
 		named = ""
 	}
 	key, title, why := c.issueFor(sc, *f.issue, named, repo, commits)
