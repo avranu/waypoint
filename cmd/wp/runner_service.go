@@ -652,10 +652,12 @@ func awaitOnlineAfter(c *cli, name string, prevSeen *time.Time) {
 
 // inRunnerChildProcess reports whether this process is running inside a
 // Waypoint runner job or runner-started session: agent/review/audit jobs set
-// WAYPOINT_RUNNER_JOB, command jobs set WAYPOINT_HEADLESS, and runner-started
-// sessions set WAYPOINT_FOLLOWUP (WP-2227).
+// WAYPOINT_RUNNER_JOB, command jobs set WAYPOINT_HEADLESS, runner-started
+// sessions set WAYPOINT_FOLLOWUP, and jobEnv/autopilotStartEnv set
+// WAYPOINT_UNATTENDED=1 on every runner job and autopilot-started session
+// (WP-2227).
 func inRunnerChildProcess() bool {
-	return os.Getenv(runnerJobEnv) != "" || os.Getenv(headlessJobEnv) != "" || os.Getenv("WAYPOINT_FOLLOWUP") != ""
+	return os.Getenv(runnerJobEnv) != "" || os.Getenv(headlessJobEnv) != "" || os.Getenv("WAYPOINT_FOLLOWUP") != "" || os.Getenv("WAYPOINT_UNATTENDED") == "1"
 }
 
 func cmdRunnerRestart(c *cli, args []string) error {

@@ -1066,6 +1066,7 @@ func TestRunnerRestartSystemd(t *testing.T) {
 	t.Setenv(runnerJobEnv, "")
 	t.Setenv(headlessJobEnv, "")
 	t.Setenv("WAYPOINT_FOLLOWUP", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "")
 
 	var calls []string
 	var sysOut string
@@ -1148,11 +1149,13 @@ func TestRunnerRestartSystemd(t *testing.T) {
 	}
 
 	// Refuses to run from inside any runner job or runner-started session
-	// (agent job, command job, or followup session) to prevent self-cancel (3352.1).
+	// (agent job, command job, followup session, or autopilot_start tmux env)
+	// to prevent self-cancel (3352.1, 3378.1).
 	for _, env := range []struct{ k, v string }{
 		{runnerJobEnv, "1"},
 		{headlessJobEnv, "1"},
 		{"WAYPOINT_FOLLOWUP", "42"},
+		{"WAYPOINT_UNATTENDED", "1"},
 	} {
 		t.Setenv(env.k, env.v)
 		if err := cmdRunnerRestart(&cli{dir: e.dir, out: &out, err: &errb}, nil); err == nil || !strings.Contains(err.Error(), "inside a runner job") {
@@ -1160,6 +1163,19 @@ func TestRunnerRestartSystemd(t *testing.T) {
 		}
 		t.Setenv(env.k, "")
 	}
+	// Verify the exact environment produced by autopilotStartEnv() triggers the guard.
+	for _, kv := range autopilotStartEnv() {
+		if k, v, ok := strings.Cut(kv, "="); ok && k == "WAYPOINT_UNATTENDED" {
+			t.Setenv(k, v)
+		}
+	}
+	if !inRunnerChildProcess() {
+		t.Fatal("inRunnerChildProcess() = false for autopilotStartEnv()")
+	}
+	if err := cmdRunnerRestart(&cli{dir: e.dir, out: &out, err: &errb}, nil); err == nil || !strings.Contains(err.Error(), "inside a runner job") {
+		t.Fatalf("autopilotStartEnv restart: got %v, want refusal", err)
+	}
+	t.Setenv("WAYPOINT_UNATTENDED", "")
 	if len(calls) != 0 {
 		t.Fatalf("refused runner-job calls still ran sysRun: %v", calls)
 	}
