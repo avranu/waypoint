@@ -536,6 +536,7 @@ func (g *goalGraph) scoped(project int64) bool {
 // it runs starts one more after it.
 type goalState struct {
 	mu                       sync.Mutex
+	recompute                sync.Mutex
 	store                    sync.Mutex
 	running                  bool
 	dirty                    bool
@@ -684,14 +685,16 @@ func (s *Service) goalsChanged() {
 // lets the matcher guess links for work that traces to no goal and, if it
 // guessed any, brings them in too. It returns how many rows changed.
 func (s *Service) RecomputeGoalTraces(ctx context.Context) (int, error) {
-	n, err := s.storeGoalTraces(ctx)
+	s.goals.recompute.Lock()
+	defer s.goals.recompute.Unlock()
+	n, hasGoals, err := s.storeGoalTraces(ctx)
 	if err != nil {
 		return n, err
 	}
-	s.goals.mu.Lock()
-	hasGoals := s.goals.hasGoals
-	s.goals.mu.Unlock()
 	if !hasGoals {
+		s.goals.mu.Lock()
+		s.goals.hasGoals, s.goals.checked = false, true
+		s.goals.mu.Unlock()
 		return n, nil
 	}
 	guessed, err := s.matchGoals(ctx)
@@ -699,24 +702,27 @@ func (s *Service) RecomputeGoalTraces(ctx context.Context) (int, error) {
 		return n, err
 	}
 	if guessed > 0 {
-		m, err := s.storeGoalTraces(ctx)
-		return n + m, err
+		var m int
+		m, hasGoals, err = s.storeGoalTraces(ctx)
+		if err != nil {
+			return n + m, err
+		}
+		n += m
 	}
+	s.goals.mu.Lock()
+	s.goals.hasGoals, s.goals.checked = hasGoals, true
+	s.goals.mu.Unlock()
 	return n, nil
 }
 
-func (s *Service) storeGoalTraces(ctx context.Context) (int, error) {
+func (s *Service) storeGoalTraces(ctx context.Context) (int, bool, error) {
 	s.goals.store.Lock()
 	defer s.goals.store.Unlock()
 	var goals int
 	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM design_notes WHERE kind = 'goal'`).Scan(&goals); err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	markChecked := func() {
-		s.goals.mu.Lock()
-		s.goals.hasGoals, s.goals.checked = goals > 0, true
-		s.goals.mu.Unlock()
-	}
+	hasGoals := goals > 0
 	type row struct {
 		project    sql.NullInt64
 		grounding  string
@@ -729,23 +735,23 @@ func (s *Service) storeGoalTraces(ctx context.Context) (int, error) {
 	old := map[gnode]row{}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT item_type, item_id, project_id, grounding, goal_id, hops, person_hops, person_touches, scoped FROM goal_traces`)
 	if err != nil {
-		return 0, err
+		return 0, hasGoals, err
 	}
 	for rows.Next() {
 		var n gnode
 		var r row
 		if err := rows.Scan(&n.typ, &n.id, &r.project, &r.grounding, &r.goal, &r.hops, &r.personHops, &r.touches, &r.scoped); err != nil {
 			rows.Close()
-			return 0, err
+			return 0, hasGoals, err
 		}
 		old[n] = r
 	}
 	rows.Close()
 	want := map[gnode]row{}
-	if goals > 0 {
+	if hasGoals {
 		g, err := loadGoalGraph(ctx, s.db.R)
 		if err != nil {
-			return 0, err
+			return 0, hasGoals, err
 		}
 		for n, t := range g.groundings() {
 			r := row{grounding: t.grounding, hops: t.hops, touches: t.touches, scoped: t.scoped}
@@ -778,11 +784,10 @@ func (s *Service) storeGoalTraces(ctx context.Context) (int, error) {
 		WHERE st.category = 'done' AND i.resolved_at IS NOT NULL
 		AND NOT EXISTS (SELECT 1 FROM goal_finished gf WHERE gf.issue_id = i.id AND gf.resolved_at = i.resolved_at)
 		AND EXISTS (SELECT 1 FROM goal_traces gt WHERE gt.item_type = 'issue' AND gt.item_id = i.id)`).Scan(&unsnapped); err != nil {
-		return 0, err
+		return 0, hasGoals, err
 	}
 	if len(put) == 0 && len(drop) == 0 && unsnapped == 0 {
-		markChecked()
-		return 0, nil
+		return 0, hasGoals, nil
 	}
 	sort.Slice(put, func(a, b int) bool { return cmpNode(put[a], put[b]) < 0 })
 	if s.goals.beforeStore != nil {
@@ -813,10 +818,7 @@ func (s *Service) storeGoalTraces(ctx context.Context) (int, error) {
 			ON CONFLICT(issue_id) DO UPDATE SET project_id = excluded.project_id, grounding = excluded.grounding, resolved_at = excluded.resolved_at`)
 		return err
 	})
-	if err == nil {
-		markChecked()
-	}
-	return len(put) + len(drop), err
+	return len(put) + len(drop), hasGoals, err
 }
 
 // goalCond is WQL goal:VALUE (WP-382): how a task traces to the goals.

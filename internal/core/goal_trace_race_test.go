@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -34,7 +35,7 @@ func TestGoalTracesStalePassLosesNoLink(t *testing.T) {
 	})
 	stale := make(chan error, 1)
 	go func() {
-		_, err := e.s.storeGoalTraces(context.WithValue(e.ctx, staleGoalPass{}, true))
+		_, _, err := e.s.storeGoalTraces(context.WithValue(e.ctx, staleGoalPass{}, true))
 		stale <- err
 	}()
 	<-held
@@ -132,5 +133,88 @@ func TestListGoalsConcurrentDoesNotServeStaleTraces(t *testing.T) {
 	}
 	if got := r2.ov.Totals[GroundPersonGoal]; got < 1 {
 		t.Fatalf("concurrent ListGoals served stale totals %v (want %s >= 1)", r2.ov.Totals, GroundPersonGoal)
+	}
+}
+
+// A concurrent ListGoals call arriving while a restart recompute is between
+// its first storeGoalTraces pass, matchGoals, and the second storeGoalTraces
+// pass must not see checked==true early and serve traces missing the guessed
+// groundings (audit 3421.1).
+func TestListGoalsConcurrentWaitsForMatchGoalsGuesses(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "Epsilon", "")
+	goal := e.goal(e.admin, p.Key, "Travellers find a route in one tap")
+	linked := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Speed up the planner"})
+	e.serve(e.admin, linked.Key, goal.ID)
+	guessed := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Find a route for travellers in one tap"})
+	e.goals(e.admin, p.Key)
+	if got := e.grounding(guessed.Key); got != GroundInferredGoal {
+		t.Fatalf("setup: guessed task = %s, want %s", got, GroundInferredGoal)
+	}
+	e.s.quiesceGoals(t)
+
+	// Simulate a restart where the inferred link and trace do not exist yet and
+	// goals are unchecked, so ListGoals runs storeGoalTraces -> matchGoals -> storeGoalTraces.
+	e.exec(`DELETE FROM knowledge_links WHERE src_type = 'issue' AND src_id = ?`, guessed.ID)
+	e.exec(`DELETE FROM goal_traces WHERE item_type = 'issue' AND item_id = ?`, guessed.ID)
+	e.s.goals.mu.Lock()
+	e.s.goals.checked = false
+	e.s.goals.mu.Unlock()
+
+	held, release := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	var releaseOnce sync.Once
+	unlock := func() { releaseOnce.Do(func() { close(release) }) }
+	e.s.goals.beforeStore = func(context.Context) {
+		// Pass 1 writes the pre-match trace; pass 2 writes the matchGoals guess.
+		if calls.Add(1) == 2 {
+			close(held)
+			<-release
+		}
+	}
+	t.Cleanup(func() {
+		unlock()
+		e.s.quiesceGoals(t)
+		e.s.goals.beforeStore = nil
+	})
+
+	type res struct {
+		ov  *GoalsOverview
+		err error
+	}
+	first := make(chan res, 1)
+	go func() {
+		ov, err := e.s.ListGoals(e.ctx, e.admin, p.Key)
+		first <- res{ov, err}
+	}()
+	select {
+	case <-held:
+	case r1 := <-first:
+		t.Fatalf("first ListGoals returned before second storeGoalTraces (calls=%d, err=%v)", calls.Load(), r1.err)
+	}
+
+	second := make(chan res, 1)
+	go func() {
+		ov, err := e.s.ListGoals(e.ctx, e.admin, p.Key)
+		second <- res{ov, err}
+	}()
+
+	var r2 res
+	select {
+	case r2 = <-second:
+		unlock()
+	case <-time.After(100 * time.Millisecond):
+		unlock()
+		r2 = <-second
+	}
+	r1 := <-first
+	if r1.err != nil {
+		t.Fatalf("first ListGoals: %v", r1.err)
+	}
+	if r2.err != nil {
+		t.Fatalf("second ListGoals: %v", r2.err)
+	}
+	if got := r2.ov.Totals[GroundInferredGoal]; got < 1 {
+		t.Fatalf("concurrent ListGoals served stale totals %v before matchGoals guesses committed (want %s >= 1)", r2.ov.Totals, GroundInferredGoal)
 	}
 }
