@@ -391,7 +391,7 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 	s.sessCache.mu.Lock()
 	e, ok := s.sessCache.m[key]
 	s.sessCache.mu.Unlock()
-	if ok && now.Before(e.until) && (model == "" || model == e.model) && (effort == "" || effort == e.effort) {
+	if ok && now.Before(e.until) && (model == "" || model == e.model || model == e.reqModel) && (effort == "" || effort == e.effort || effort == e.reqEffort) {
 		actor.SessionErr = ""
 		return e.id
 	}
@@ -501,7 +501,7 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 	if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
 		s.sessCache.m = map[string]sessionCacheEntry{}
 	}
-	s.sessCache.m[key] = sessionCacheEntry{id: id, model: recordedModel, effort: recordedEffort, until: now.Add(5 * time.Minute)}
+	s.sessCache.m[key] = sessionCacheEntry{id: id, model: recordedModel, effort: recordedEffort, reqModel: model, reqEffort: effort, until: now.Add(5 * time.Minute)}
 	s.sessCache.mu.Unlock()
 	return id
 }
@@ -515,7 +515,11 @@ type sessionCacheEntry struct {
 	id     int64
 	model  string
 	effort string
-	until  time.Time
+	// reqModel/reqEffort are the last values asked for, so a refused
+	// (non-downgrade) request is not retried against the DB on every call.
+	reqModel  string
+	reqEffort string
+	until     time.Time
 }
 
 const sessionCols = `s.id, s.user_id, s.machine, s.cli_id, s.cli, s.agent, s.model, s.cwd, s.repo, s.branch, s.worktree, s.project_id, s.issue_id,
