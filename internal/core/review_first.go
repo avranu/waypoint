@@ -774,8 +774,10 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 				if err != nil || !moved {
 					return err
 				}
-				if err := s.stopRoundStep(ctx, t, g.x.ID, id, stepWhy); err != nil {
-					return err
+				if !in.byWaypoint {
+					if err := s.stopRoundStep(ctx, t, g.x.ID, id, stepWhy); err != nil {
+						return err
+					}
 				}
 				res, err := t.ExecContext(ctx, `UPDATE review_triage SET action = ?, why = ? WHERE round_id = ?`, triageSkip, triageWhy, id)
 				if err != nil {
@@ -1402,7 +1404,7 @@ func (s *Service) heldUnshipped(ctx context.Context, st *stepRow) (why string, e
 		err = s.db.R.QueryRowContext(ctx, `SELECT r.ended_at, w.state, w.reason, p.key || '-' || i.number, coalesce(w.session_id, 0), w.issue_id FROM work_log w JOIN agent_runs r ON r.id = ?
 			JOIN issues i ON i.id = r.issue_id JOIN projects p ON p.id = i.project_id WHERE w.id = ?`, st.runID.Int64, st.reviewID.Int64).Scan(&ended, &state, &reason, &key, &sessionID, &issueID)
 	} else {
-		if bp.ShipDone || s.openPROfBranch(ctx, bp) != 0 {
+		if bp.ShipDone || bp.ShipStop != "" || s.openPROfBranch(ctx, bp) != 0 {
 			return "", nil
 		}
 		err = s.db.R.QueryRowContext(ctx, `SELECT NULL, w.state, w.reason, coalesce(`+roundBranchSQL("w")+`, ''), coalesce(w.session_id, 0), coalesce(w.issue_id, 0) FROM work_log w WHERE w.id = ? AND w.issue_id IS NULL`, st.reviewID.Int64).Scan(&ended, &state, &reason, &key, &sessionID, &issueID)

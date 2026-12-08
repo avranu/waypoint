@@ -1724,27 +1724,51 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			if cliPolled {
 				// Non-Claude CLI sessions never send a Stop hook and keep working
 				// while addressing findings delivered via AwaitShipNews. Evaluate
-				// decideRound without Idle=true so the round stays Running until
-				// the agent re-ships, the session ends, or reviewRunMax elapses.
+				// decideRound without Idle=true so the round stays Running while
+				// decideRound waits on the session or a check, and falls through to
+				// shipOwed once decideRound calls for a ship, release, finish, or
+				// settle (WP-2258).
 				in, err := s.roundInOf(ctx, review.id)
 				if err != nil {
 					return err
 				}
 				out := decideRound(in)
-				if out.Do != doEnd {
+				switch out.Do {
+				case doWait, doTell:
+					detail := "waiting for " + x.CLI + " session to address " + review.label() + "'s adversarial review findings"
+					if out.For != "" && in.Check != checkAbsent {
+						detail = "waiting on " + out.For + " for " + review.label()
+					}
+					return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, detail, now+reviewAuditRecheck.Milliseconds())
+				case doNothing:
+					if !in.Unshipped {
+						return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for "+x.CLI+" session to finish "+review.label()+"'s adversarial review", now+reviewAuditRecheck.Milliseconds())
+					}
+				case doEnd:
+					s.setRoundNow(ctx, review.id, []string{RoundRunning}, out.To, out.Why)
+					s.cancelEndedRoundNews(ctx, review.id, review)
+				case doRelease, doShip, doShipCarried, doFinish, doSettle:
+					// Fall through to shipOwed, which invokes advanceRound for
+					// the single decideRound-driven transition (WP-ADR147).
+				default:
 					return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for "+x.CLI+" session to address "+review.label()+"'s adversarial review findings", now+reviewAuditRecheck.Milliseconds())
 				}
-				s.setRoundNow(ctx, review.id, []string{RoundRunning}, out.To, out.Why)
 				break
 			}
 			out, err := s.decideIdle(ctx, review.id)
 			if err != nil {
 				return err
 			}
-			if out.Do != doEnd {
+			switch out.Do {
+			case doEnd:
+				s.setRoundNow(ctx, review.id, []string{RoundRunning}, out.To, out.Why)
+				s.cancelEndedRoundNews(ctx, review.id, review)
+			case doRelease, doShip, doShipCarried, doFinish, doSettle:
+				// Fall through to shipOwed so settled/expired checks, already-open
+				// PRs, and merged/closed PRs advance instead of looping in StepWaiting.
+			default:
 				return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting on Waypoint: "+review.label()+"'s check of its marks, then its pull request", now+autopilotRetry.Milliseconds())
 			}
-			s.setRoundNow(ctx, review.id, []string{RoundRunning}, out.To, out.Why)
 		case review.state == RoundPending && !cliPolled && !slices.Contains(r.Features, FeatureAutopilotReview):
 			s.setRoundNow(ctx, review.id, []string{RoundPending}, RoundSkipped,
 				fmt.Sprintf("the runner on %s runs a wp from before adversarial reviews: update it (wp update, then restart the runner)", x.Machine))
@@ -1779,8 +1803,14 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	}
 	if _, shipErr = s.shipOwed(ctx, st.reviewID.Int64); shipErr != nil {
 		s.log.WarnContext(ctx, "autopilot: open a reviewed pull request", "step", st.id, "err", shipErr)
-		if r, _ := roundByID(ctx, s.db.R, st.reviewID.Int64); r != nil && now-r.updatedAt < heldShipRetry.Milliseconds() {
-			return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't open "+r.label()+"'s pull request, trying again: "+forgeSaid(shipErr), now+autopilotRetry.Milliseconds())
+		if r, _ := roundByID(ctx, s.db.R, st.reviewID.Int64); r != nil {
+			since := r.updatedAt
+			if bp := roundBeforePR(ctx, s.db.R, st.reviewID.Int64); bp != nil && bp.ShipFirst > since {
+				since = bp.ShipFirst
+			}
+			if now-since < heldShipRetry.Milliseconds() {
+				return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't open "+r.label()+"'s pull request, trying again: "+forgeSaid(shipErr), now+autopilotRetry.Milliseconds())
+			}
 		}
 	}
 	if s.stepMovedOn(ctx, st) {
@@ -1807,6 +1837,12 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		return nil
 	}
 	if cliPolled {
+		if shipErr == nil && st.reviewID.Valid && s.heldCarries(ctx, st.reviewID.Int64) {
+			return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for "+x.CLI+" session's held review", now+reviewAuditRecheck.Milliseconds())
+		}
+		if shipErr != nil {
+			return s.stepUpdate(ctx, st.id, StepStopped, WaitJob, "couldn't open its pull request; Waypoint keeps retrying in the background: "+forgeSaid(shipErr), 0)
+		}
 		// Non-Claude harnesses only use autopilot steps to carry held adversarial
 		// reviews; never fall through to launch a tmux JobAutopilot next task.
 		return s.stepUpdate(ctx, st.id, StepStopped, StopYours, "CLI session finished its held review", 0)

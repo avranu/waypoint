@@ -61,6 +61,11 @@ const runHeldForReview = `EXISTS (SELECT 1 FROM work_log held WHERE held.kind = 
 
 // reviveHeldRounds gives a step back to held rounds that have none: the
 // session's Stop never reached reviewFirstAtStop, or its step went away.
+// Because autopilot_steps has UNIQUE(session_id), never clobber an active step
+// that is already carrying another review round (or starting a job) for the
+// same session, and pick up at most one pending round per session per pass
+// (oldest first) so the active round finishes cleanly before the next starts
+// (WP-2258).
 func (s *Service) reviveHeldRounds(ctx context.Context) {
 	now := s.nowMS()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id, w.session_id, coalesce(w.run_id, 0), coalesce(x.project_id, w.project_id, i.project_id, 0)
@@ -72,6 +77,8 @@ func (s *Service) reviveHeldRounds(ctx context.Context) {
 			AND ((w.run_id IS NOT NULL AND r.ended_at IS NULL AND `+movedOnAt+` = 0)
 				OR (w.run_id IS NULL AND w.issue_id IS NULL AND NOT EXISTS (SELECT 1 FROM agent_runs mv WHERE mv.session_id = w.session_id AND mv.started_at > w.created_at)))
 			AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND (st.state IN ('due', 'waiting', 'starting') OR st.updated_at > ?))
+			AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.session_id = w.session_id AND (st.state = 'starting' OR (st.state IN ('due', 'waiting') AND st.review_id IS NOT NULL)))
+		ORDER BY w.id ASC
 		LIMIT 50`, now-heldStopLost.Milliseconds(), now-heldReviveEvery.Milliseconds())
 	if err != nil {
 		return
@@ -85,18 +92,42 @@ func (s *Service) reviveHeldRounds(ctx context.Context) {
 		}
 	}
 	_ = rows.Close()
+	revived := map[int64]bool{}
 	for _, l := range list {
+		if revived[l.session] {
+			continue
+		}
 		x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, l.session), now)
 		if err != nil || (x.State == SessionWorking && !cliPolledSession(x)) {
 			continue
 		}
+		picked := false
 		if err := s.write(ctx, SystemActor(), func(t *tx) error {
-			return s.putStep(ctx, t, x, l.project, l.run, now, StepDue, "", "", now, l.round)
+			var stillPending bool
+			if err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log WHERE id = ? AND state = 'pending')`, l.round).Scan(&stillPending); err != nil || !stillPending {
+				return err
+			}
+			var busy bool
+			if err := t.QueryRowContext(ctx, `SELECT EXISTS (
+				SELECT 1 FROM autopilot_steps st
+				WHERE st.session_id = ?
+				  AND (st.state = 'starting' OR (st.state IN ('due', 'waiting') AND st.review_id IS NOT NULL))
+			)`, l.session).Scan(&busy); err != nil || busy {
+				return err
+			}
+			if err := s.putStep(ctx, t, x, l.project, l.run, now, StepDue, "", "", now, l.round); err != nil {
+				return err
+			}
+			picked = true
+			return nil
 		}); err != nil {
 			s.log.WarnContext(ctx, "autopilot: revive a held review", "round", l.round, "err", err)
 			continue
 		}
-		s.log.Info("autopilot: picked up a held review nothing was carrying", "round", l.round, "session", l.session)
+		if picked {
+			revived[l.session] = true
+			s.log.Info("autopilot: picked up a held review nothing was carrying", "round", l.round, "session", l.session)
+		}
 	}
 }
 
@@ -1061,13 +1092,9 @@ func (s *Service) roundHasFinishedAudit(ctx context.Context, roundID int64) bool
 	return exists
 }
 
-// endHeldRun finishes the run and claim of a task whose pull request is
-// out, as wp done does for one: the merge finishes the task itself.
-func (s *Service) endHeldRun(ctx context.Context, actor *Actor, issueID int64, agent string) error {
-	return s.endHeldRunWith(ctx, actor, issueID, agent, nil)
-}
-
-// endHeldRunWith is endHeldRun with more written in the same transaction.
+// endHeldRunWith finishes the run and claim of a task whose pull request is
+// out, as wp done does for one (the merge finishes the task itself), with
+// optional extra writes in the same transaction.
 func (s *Service) endHeldRunWith(ctx context.Context, actor *Actor, issueID int64, agent string, also func(t *tx) error) error {
 	return s.write(ctx, actor, func(t *tx) error {
 		if issueID != 0 {

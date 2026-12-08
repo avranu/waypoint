@@ -1,0 +1,670 @@
+package core
+
+import (
+	"database/sql"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+// cliPolledRunningEnv sets up a CLI-polled (Antigravity) session with a held
+// pre-PR review round that has already had its audit findings delivered via
+// deliverCLIReview and is now in RoundRunning with an active autopilot step.
+func cliPolledRunningEnv(t *testing.T, branch string, withTask bool) (a *apEnv, g *shipForge, ag *Actor, sid int64, task *IssueDetail, roundID, auditID int64) {
+	t.Helper()
+	a, _, g = firstEnv(t)
+	// Keep only the remote audit runner (no local tmux FeatureAutopilot runner).
+	if _, err := a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`); err != nil {
+		t.Fatal(err)
+	}
+	g.heads[branch] = shippedHead
+	ag = &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid = a.s.EnsureCLISession(a.ctx, ag, "antigravity-thr-"+branch, "laptop", "antigravity", "/work/app")
+	if sid == 0 {
+		t.Fatal("EnsureCLISession returned 0")
+	}
+	ag.Session = sid
+
+	in := OpenPRInput{
+		Project: a.p.Key, Head: branch, Title: "CLI polled " + branch, Body: "Changes.",
+		Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	}
+	if withTask {
+		task = a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Task " + branch, Agent: "google/antigravity"})
+		if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		in.Issue, in.For, in.Title = task.Key, task.Key, task.Title
+	}
+	res, err := a.s.OpenPullRequest(a.ctx, ag, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Held == "" || res.Pull != nil {
+		t.Fatalf("expected held pre-PR ship, got %+v", res)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&roundID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Queue the review audit, finish it with 1 high finding, and deliver it so
+	// the round enters RoundRunning with a queued review:<round> message.
+	a.tick(time.Second)
+	if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key LIKE ? ORDER BY id DESC LIMIT 1`, fmt.Sprintf("review-round:%d%%", roundID)).Scan(&auditID); err != nil {
+		t.Fatalf("expected review audit for round %d: %v", roundID, err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = 'Found 1 issue', to_sha = ?, finished_at = ? WHERE id = ?`,
+		shippedHead, a.s.nowMS(), auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+		VALUES (?, 1, 'Missing lock on map write', 'internal/core/cache.go', 42, 'high', 'Concurrent map write.')`, auditID); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(reviewAuditRecheck + time.Second)
+	var state string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != RoundRunning {
+		t.Fatalf("round %d state = %q after deliverCLIReview, want %q", roundID, state, RoundRunning)
+	}
+	return a, g, ag, sid, task, roundID, auditID
+}
+
+// WP-2258 Bug 1: a cliPolledSession RoundRunning past reviewRunMax+autopilotNothingRetry
+// (3h10m) must release/open the PR unarmed (ADR147/ADR166 fail-closed), carry its
+// audit findings, end the round and run, cancel stale review news, and stop the
+// autopilot step instead of looping in StepWaiting forever.
+func TestCLIPolledRoundRunningPastDeadlineReleasesUnarmed(t *testing.T) {
+	a, g, _, sid, task, roundID, auditID := cliPolledRunningEnv(t, "wp-2258-timeout", true)
+
+	// Still within the 3h10m window: must keep waiting and not open a PR yet.
+	a.tick(30 * time.Minute)
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("PR opened before deadline: %+v", created)
+	}
+	var state string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != RoundRunning {
+		t.Fatalf("within deadline, round state = %q, want %q", state, RoundRunning)
+	}
+
+	// Advance past reviewRunMax + autopilotNothingRetry (3h10m) and tick.
+	a.tick(reviewRunMax + autopilotNothingRetry)
+	a.s.Wait()
+
+	created, _, _, _ := g.snapshot()
+	if len(created) != 1 {
+		var stState, stReason, stDetail string
+		_ = a.s.db.R.QueryRow(`SELECT state, reason, detail FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stState, &stReason, &stDetail)
+		t.Fatalf("after 3h10m deadline, opened %d PRs (want 1); step=(%s,%s,%q)", len(created), stState, stReason, stDetail)
+	}
+	if !strings.Contains(created[0].Body, "left unarmed") {
+		t.Errorf("PR body should note fail-closed unarmed release, got %q", created[0].Body)
+	}
+
+	// ADR147/ADR166 fail-closed: PR must be unarmed and babysat.
+	var prID int64
+	var armedAt sql.NullInt64
+	if err := a.s.db.R.QueryRow(`SELECT id, armed_at FROM pull_requests WHERE head_ref = ? ORDER BY id DESC LIMIT 1`, "wp-2258-timeout").Scan(&prID, &armedAt); err != nil {
+		t.Fatal(err)
+	}
+	if armedAt.Valid {
+		t.Fatalf("unreported/timed-out release armed auto-merge (armed_at=%d), must fail closed", armedAt.Int64)
+	}
+	var babysat int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM babysits WHERE pr_id = ?`, prID).Scan(&babysat); err != nil {
+		t.Fatal(err)
+	}
+	if babysat != 1 {
+		t.Errorf("babysits = %d, want 1", babysat)
+	}
+
+	// Audit must be carried to the PR so undecided findings hold its review gate.
+	var carriedPR sql.NullInt64
+	if err := a.s.db.R.QueryRow(`SELECT pr_id FROM code_audits WHERE id = ?`, auditID).Scan(&carriedPR); err != nil {
+		t.Fatal(err)
+	}
+	if !carriedPR.Valid || carriedPR.Int64 != prID {
+		t.Errorf("audit %d pr_id = %v, want %d", auditID, carriedPR, prID)
+	}
+
+	// Round ended (skipped by Waypoint's ShipSkip release) with ship_done=true;
+	// run ended; task moved to In Review.
+	var reason string
+	if err := a.s.db.R.QueryRow(`SELECT state, reason FROM work_log WHERE id = ?`, roundID).Scan(&state, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if (state != RoundSkipped && state != RoundFailed) || !strings.Contains(reason, "no report came back") {
+		t.Errorf("round = (%q, %q), want (skipped/failed, containing 'no report came back')", state, reason)
+	}
+	if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp == nil || !bp.ShipDone {
+		t.Errorf("before_pr = %+v, want ShipDone=true", bp)
+	}
+	if ended, outcome := a.heldRun(); !ended.Valid || outcome != "done" {
+		t.Errorf("held run = (ended=%v, outcome=%q), want ended done", ended, outcome)
+	}
+	d, err := a.s.GetIssue(a.ctx, a.admin, task.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Status.Name != "In Review" || d.ClaimedBy != "" {
+		t.Errorf("task = (%q, claimed=%q), want In Review unclaimed", d.Status.Name, d.ClaimedBy)
+	}
+
+	// Stale review:<round> session message must be cancelled and step stopped.
+	var queued int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key = ? AND state = 'queued'`,
+		sid, fmt.Sprintf("review:%d", roundID)).Scan(&queued); err != nil {
+		t.Fatal(err)
+	}
+	if queued != 0 {
+		t.Errorf("queued review:%d session messages = %d, want 0", roundID, queued)
+	}
+	var stepState string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState); err != nil {
+		t.Fatal(err)
+	}
+	if stepState != StepStopped {
+		t.Errorf("step state = %q, want %q", stepState, StepStopped)
+	}
+}
+
+// WP-2258 Bug 1 (transient forge failure on 3h10m release): when the forge
+// returns a transient error at the 3h10m release, advanceStep must keep the
+// step waiting for heldShipRetry (using ShipFirst, not stale round updated_at)
+// and ship cleanly once the forge recovers.
+func TestCLIPolledRoundRunningPastDeadlineRetriesTransientForgeError(t *testing.T) {
+	a, g, _, sid, _, roundID, _ := cliPolledRunningEnv(t, "wp-2258-retry", true)
+	g.createErr = &forgeAPIError{status: 503, body: "upstream unavailable"}
+
+	a.tick(reviewRunMax + autopilotNothingRetry + time.Minute)
+	a.s.Wait()
+	var stepState, stepReason string
+	if err := a.s.db.R.QueryRow(`SELECT state, reason FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState, &stepReason); err != nil {
+		t.Fatal(err)
+	}
+	if stepState != StepWaiting || stepReason != WaitJob {
+		t.Fatalf("on first transient forge error, step = (%q, %q), want (%q, %q)", stepState, stepReason, StepWaiting, WaitJob)
+	}
+
+	// Forge recovers; next retry opens the PR unarmed and stops the step.
+	g.createErr = nil
+	a.tick(5 * time.Minute)
+	a.s.Wait()
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("after forge recovery, opened %d PRs, want 1", len(created))
+	}
+	var state string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != RoundSkipped && state != RoundFailed {
+		t.Errorf("round state = %q, want skipped or failed", state)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT state FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState); err != nil {
+		t.Fatal(err)
+	}
+	if stepState != StepStopped {
+		t.Errorf("step state = %q, want %q", stepState, StepStopped)
+	}
+}
+
+// WP-2258 Bug 1 (transient forge failure past heldShipRetry): if the forge stays
+// down past heldShipRetry (30m), advanceStep stops the step and shipSettledRounds
+// continues retrying the skipped/released open-run round until the forge recovers.
+func TestCLIPolledRoundRunningPastDeadlineHandsOffToShipSettledRounds(t *testing.T) {
+	a, g, _, sid, _, roundID, _ := cliPolledRunningEnv(t, "wp-2258-handoff", true)
+	g.createErr = &forgeAPIError{status: 503, body: "upstream unavailable"}
+
+	// First failure at 3h10m sets ShipFirst and keeps step waiting.
+	a.tick(reviewRunMax + autopilotNothingRetry + time.Minute)
+	a.s.Wait()
+	// Advance past heldShipRetry (30m) while forge is still down -> step stops and hands off.
+	a.setClock(a.clockNow().Add(heldShipRetry + time.Minute))
+	a.s.RunAutopilot(a.ctx)
+	a.s.Wait()
+	var stepState string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState); err != nil {
+		t.Fatal(err)
+	}
+	if stepState != StepStopped {
+		t.Fatalf("after heldShipRetry of forge 503s, step state = %q, want %q", stepState, StepStopped)
+	}
+
+	// Forge recovers; shipSettledRounds picks up the open-run round (ship_first > 0)
+	// and opens the PR unarmed.
+	g.createErr = nil
+	a.setClock(a.clockNow().Add(heldShipRetry + time.Minute))
+	a.s.shipSettledRounds(a.ctx)
+	a.s.Wait()
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("after forge recovery, shipSettledRounds opened %d PRs, want 1", len(created))
+	}
+	if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp == nil || !bp.ShipDone {
+		t.Errorf("before_pr = %+v, want ShipDone=true", bp)
+	}
+}
+
+// WP-2258 Bug 1: every non-wait decideRound outcome for a cliPolledSession in
+// RoundRunning (doShip, doShipCarried, doSettle, doFinish, doEnd) must be
+// handled by advanceStep instead of looping in StepWaiting.
+func TestCLIPolledRoundRunningNonWaitOutcomes(t *testing.T) {
+	t.Run("doShip", func(t *testing.T) {
+		a, g, _, sid, _, roundID, auditID := cliPolledRunningEnv(t, "wp-2258-doship", true)
+		now := a.s.nowMS()
+		// Reject the finding and record an agreeing mark-check audit matching shippedHead
+		// so reviewAgain has nothing left to verify in a second round and opens/arms the PR.
+		if _, err := a.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'rejected', note = 'Protected by caller mutex', decided_at = ? WHERE audit_id = ?`, now, auditID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`UPDATE work_log SET before_pr = json_set(before_pr, '$.shipped_head_sha', ?, '$.shipped_head_time', ?) WHERE id = ?`,
+			shippedHead, shippedHeadTime, roundID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, purpose, status, owner_id, request_key, session_id, created_at, finished_at, settled_at)
+			VALUES (?, 1, 'acme/app', 'branch', 'wp-2258-doship', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			a.p.ID, shippedHead, AuditCheck, AuditDone, a.admin.User.ID, fmt.Sprintf(checkAuditKey, roundID), sid, now, now, now); err != nil {
+			t.Fatal(err)
+		}
+
+		// Run only RunAutopilot (advanceStep) without shipSettledRounds to prove
+		// advanceStep itself handles doShip instead of looping in StepWaiting.
+		a.setClock(a.clockNow().Add(reviewAuditRecheck + time.Second))
+		a.s.RunAutopilot(a.ctx)
+		a.s.Wait()
+
+		if created, _, _, _ := g.snapshot(); len(created) != 1 {
+			t.Fatalf("doShip: opened %d PRs, want 1", len(created))
+		}
+		var state string
+		if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		if state != RoundDone {
+			t.Errorf("doShip: round state = %q, want %q", state, RoundDone)
+		}
+		var armedAt sql.NullInt64
+		if err := a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE head_ref = 'wp-2258-doship' ORDER BY id DESC LIMIT 1`).Scan(&armedAt); err != nil {
+			t.Fatal(err)
+		}
+		if !armedAt.Valid {
+			t.Errorf("doShip: expected reviewed PR to be armed")
+		}
+		var stepState string
+		if err := a.s.db.R.QueryRow(`SELECT state FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState); err != nil {
+			t.Fatal(err)
+		}
+		if stepState != StepStopped {
+			t.Errorf("doShip: step state = %q, want %q", stepState, StepStopped)
+		}
+	})
+
+	t.Run("doShipCarried", func(t *testing.T) {
+		a, g, _, sid, _, roundID, auditID := cliPolledRunningEnv(t, "wp-2258-carried", true)
+		now := a.s.nowMS()
+		// Lower finding to low and reject it with a failed mark-check audit (checkDidnt):
+		// below the reviewAgain second-round floor, so doShipCarried opens the PR directly
+		// with the unchecked-marks note and carries the audit to the PR.
+		if _, err := a.s.db.W.Exec(`UPDATE code_audit_findings SET severity = 'low', state = 'rejected', note = 'False positive', decided_at = ? WHERE audit_id = ?`, now, auditID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`UPDATE work_log SET before_pr = json_set(before_pr, '$.shipped_head_sha', ?, '$.shipped_head_time', ?) WHERE id = ?`,
+			shippedHead, shippedHeadTime, roundID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, purpose, status, error, owner_id, request_key, session_id, created_at, finished_at, settled_at)
+			VALUES (?, 1, 'acme/app', 'branch', 'wp-2258-carried', ?, ?, ?, 'runner timed out', ?, ?, ?, ?, ?, ?)`,
+			a.p.ID, shippedHead, AuditCheck, AuditFailed, a.admin.User.ID, fmt.Sprintf(checkAuditKey, roundID), sid, now, now, now); err != nil {
+			t.Fatal(err)
+		}
+
+		// Run only RunAutopilot (advanceStep) without shipSettledRounds.
+		a.setClock(a.clockNow().Add(reviewAuditRecheck + time.Second))
+		a.s.RunAutopilot(a.ctx)
+		a.s.Wait()
+
+		created, _, _, _ := g.snapshot()
+		if len(created) != 1 {
+			t.Fatalf("doShipCarried: opened %d PRs, want 1", len(created))
+		}
+		if !strings.Contains(created[0].Body, "didn't check") {
+			t.Errorf("doShipCarried: PR body missing unchecked-marks note: %q", created[0].Body)
+		}
+		var fNote string
+		if err := a.s.db.R.QueryRow(`SELECT note FROM code_audit_findings WHERE audit_id = ?`, auditID).Scan(&fNote); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(fNote, uncheckedNote) {
+			t.Errorf("doShipCarried: unchecked low rejection note = %q, want prefix %q", fNote, uncheckedNote)
+		}
+		var state, stepState string
+		if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.s.db.R.QueryRow(`SELECT state FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState); err != nil {
+			t.Fatal(err)
+		}
+		if state != RoundDone || stepState != StepStopped {
+			t.Errorf("doShipCarried: round=%q step=%q, want done/stopped", state, stepState)
+		}
+	})
+
+	t.Run("doSettle_task", func(t *testing.T) {
+		a, g, _, sid, _, roundID, _ := cliPolledRunningEnv(t, "wp-2258-settle", true)
+		now := a.s.nowMS()
+		// A PR on the branch existed when the round started and was merged while reviewing.
+		if _, err := a.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, url, title, state, head_ref, base_ref, head_sha, created_at, updated_at, merged_at)
+			VALUES (1, 'acme/app', 77, 'https://forge/acme/app/pulls/77', 'Already merged', 'merged', 'wp-2258-settle', 'main', ?, ?, ?, ?)`,
+			shippedHead, now-600_000, now, now); err != nil {
+			t.Fatal(err)
+		}
+
+		a.tick(reviewAuditRecheck + time.Second)
+		a.s.Wait()
+
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("doSettle: opened %d PRs, want 0", len(created))
+		}
+		var state, stepState string
+		if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.s.db.R.QueryRow(`SELECT state FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState); err != nil {
+			t.Fatal(err)
+		}
+		if state != RoundSkipped || stepState != StepStopped {
+			t.Errorf("doSettle: round=%q step=%q, want skipped/stopped", state, stepState)
+		}
+		if ended, _ := a.heldRun(); !ended.Valid {
+			t.Errorf("doSettle: held run was not ended")
+		}
+		var queued int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key = ? AND state = 'queued'`,
+			sid, fmt.Sprintf("review:%d", roundID)).Scan(&queued); err != nil {
+			t.Fatal(err)
+		}
+		if queued != 0 {
+			t.Errorf("doSettle: queued review:%d messages = %d, want 0", roundID, queued)
+		}
+	})
+
+	t.Run("doSettle_taskless", func(t *testing.T) {
+		a, g, _, sid, _, roundID, _ := cliPolledRunningEnv(t, "wp-2258-settle-tl", false)
+		now := a.s.nowMS()
+		if _, err := a.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, url, title, state, head_ref, base_ref, head_sha, created_at, updated_at, closed_at)
+			VALUES (1, 'acme/app', 78, 'https://forge/acme/app/pulls/78', 'Closed by person', 'closed', 'wp-2258-settle-tl', 'main', ?, ?, ?, ?)`,
+			shippedHead, now-600_000, now, now); err != nil {
+			t.Fatal(err)
+		}
+
+		a.tick(reviewAuditRecheck + time.Second)
+		a.s.Wait()
+
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("doSettle(taskless): opened %d PRs, want 0", len(created))
+		}
+		var state, stepState, stepReason string
+		if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.s.db.R.QueryRow(`SELECT state, reason FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState, &stepReason); err != nil {
+			t.Fatal(err)
+		}
+		if state != RoundSkipped || stepState != StepStopped || stepReason == "unshipped" {
+			t.Errorf("doSettle(taskless): round=%q step=(%q,%q), want skipped/(stopped, !=unshipped)", state, stepState, stepReason)
+		}
+	})
+
+	t.Run("doFinish", func(t *testing.T) {
+		a, g, _, sid, task, roundID, auditID := cliPolledRunningEnv(t, "wp-2258-finish", true)
+		now := a.s.nowMS()
+		// Finding decided and PR is already open & linked to the task on the branch.
+		if _, err := a.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed', note = 'Fixed', decided_at = ? WHERE audit_id = ?`, now, auditID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, url, title, state, head_ref, base_ref, head_sha, agent, created_at, updated_at)
+			VALUES (1, 'acme/app', 88, 'https://forge/acme/app/pulls/88', 'Already open', 'open', 'wp-2258-finish', 'main', ?, 'google/antigravity', ?, ?)`,
+			shippedHead, now, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`INSERT INTO external_links(issue_id, kind, repo, number, url, title, created_at)
+			VALUES (?, 'pull', 'acme/app', 88, 'https://forge/acme/app/pulls/88', 'Already open', ?)`, task.ID, now); err != nil {
+			t.Fatal(err)
+		}
+		g.listed = []*ForgePR{{Number: 88, URL: "https://forge/acme/app/pulls/88", Title: "Already open", State: "open", HeadRef: "wp-2258-finish", BaseRef: "main", HeadSHA: shippedHead}}
+
+		a.tick(reviewAuditRecheck + time.Second)
+		a.s.Wait()
+
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("doFinish: created duplicate PRs: %+v", created)
+		}
+		var state, stepState string
+		if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.s.db.R.QueryRow(`SELECT state FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState); err != nil {
+			t.Fatal(err)
+		}
+		if state != RoundDone || stepState != StepStopped {
+			t.Errorf("doFinish: round=%q step=%q, want done/stopped", state, stepState)
+		}
+		if ended, _ := a.heldRun(); !ended.Valid {
+			t.Errorf("doFinish: held run was not ended")
+		}
+	})
+
+	t.Run("doEnd", func(t *testing.T) {
+		a, g, _, sid, _, roundID, _ := cliPolledRunningEnv(t, "wp-2258-doend", true)
+		now := a.s.nowMS()
+		// Close the open run while the session is still alive and the round is running.
+		if _, err := a.s.db.W.Exec(`UPDATE agent_runs SET ended_at = ?, outcome = 'released' WHERE ended_at IS NULL`, now); err != nil {
+			t.Fatal(err)
+		}
+
+		a.tick(reviewAuditRecheck + time.Second)
+		a.s.Wait()
+
+		var state, stepState string
+		if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.s.db.R.QueryRow(`SELECT state FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState); err != nil {
+			t.Fatal(err)
+		}
+		if state != RoundInterrupted || stepState != StepStopped {
+			t.Errorf("doEnd: round=%q step=%q, want interrupted/stopped", state, stepState)
+		}
+		// Released after run ended: opens PR unarmed so work isn't stranded.
+		if created, _, _, _ := g.snapshot(); len(created) != 1 {
+			t.Fatalf("doEnd: opened %d PRs after run ended, want 1", len(created))
+		}
+		var armedAt sql.NullInt64
+		if err := a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE head_ref = 'wp-2258-doend' ORDER BY id DESC LIMIT 1`).Scan(&armedAt); err != nil {
+			t.Fatal(err)
+		}
+		if armedAt.Valid {
+			t.Errorf("doEnd: expected unarmed release after interrupted review")
+		}
+		var queued int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key = ? AND state = 'queued'`,
+			sid, fmt.Sprintf("review:%d", roundID)).Scan(&queued); err != nil {
+			t.Fatal(err)
+		}
+		if queued != 0 {
+			t.Errorf("doEnd: queued review:%d messages = %d, want 0", roundID, queued)
+		}
+	})
+}
+
+// WP-2258 Bug 2: when one session has multiple pending held review rounds
+// (e.g. taskless run=0 rounds), reviveHeldRounds must NOT clobber an active
+// autopilot_steps row carrying one round with another round, and once the
+// active round finishes, the next pending round must be picked up cleanly.
+func TestReviveHeldRoundsNoThrashingAcrossMultipleRounds(t *testing.T) {
+	a, _, g := firstEnv(t)
+	if _, err := a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`); err != nil {
+		t.Fatal(err)
+	}
+	g.heads["wp-2258-branch-a"] = shippedHead
+	g.heads["wp-2258-branch-b"] = shippedHead
+	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid := a.s.EnsureCLISession(a.ctx, ag, "antigravity-multi-round", "laptop", "antigravity", "/work/app")
+	if sid == 0 {
+		t.Fatal("EnsureCLISession returned 0")
+	}
+	ag.Session = sid
+
+	// Ship two distinct taskless branches from the same session so both rounds
+	// are pending in work_log (round2 is now on autopilot_steps, round1 has no step).
+	if res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-2258-branch-a", Title: "Branch A", Body: "A.",
+		Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	}); err != nil || res.Held == "" {
+		t.Fatalf("ship branch A = %+v, %v", res, err)
+	}
+	var round1 int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&round1); err != nil {
+		t.Fatal(err)
+	}
+
+	if res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-2258-branch-b", Title: "Branch B", Body: "B.",
+		Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	}); err != nil || res.Held == "" {
+		t.Fatalf("ship branch B = %+v, %v", res, err)
+	}
+	var round2 int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&round2); err != nil {
+		t.Fatal(err)
+	}
+	if round1 == round2 {
+		t.Fatalf("expected distinct rounds, got %d", round1)
+	}
+
+	// Advance past heldStopLost (3m) and start round2's audit so round2's step
+	// is active in StepWaiting (WaitAudit).
+	a.tick(time.Second)
+	var stepBefore stepRow
+	if err := a.s.db.R.QueryRow(`SELECT review_id, state, created_at FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepBefore.reviewID, &stepBefore.state, &stepBefore.createdAt); err != nil {
+		t.Fatal(err)
+	}
+	if stepBefore.reviewID.Int64 != round2 || stepBefore.state != StepWaiting {
+		t.Fatalf("expected active waiting step on round2=%d, got review=%d state=%q", round2, stepBefore.reviewID.Int64, stepBefore.state)
+	}
+
+	// Simulate several 60s sweepRounds ticks past heldStopLost: reviveHeldRounds
+	// must NOT clobber round2's active step with round1.
+	a.setClock(a.clockNow().Add(heldStopLost + time.Minute))
+	for i := range 3 {
+		a.s.sweepRounds(a.ctx)
+		var curReview sql.NullInt64
+		var curState string
+		var curCreated int64
+		if err := a.s.db.R.QueryRow(`SELECT review_id, state, created_at FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&curReview, &curState, &curCreated); err != nil {
+			t.Fatal(err)
+		}
+		if curReview.Int64 != round2 || curState != StepWaiting || curCreated != stepBefore.createdAt {
+			t.Fatalf("sweep %d clobbered active step on round2=%d: got review=%d state=%q created=%d (want %d)",
+				i+1, round2, curReview.Int64, curState, curCreated, stepBefore.createdAt)
+		}
+		a.setClock(a.clockNow().Add(time.Minute))
+	}
+
+	// Complete round2's audit with 0 findings so round2 ships and its step stops.
+	var audit2 int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key LIKE ? ORDER BY id DESC LIMIT 1`, fmt.Sprintf("review-round:%d%%", round2)).Scan(&audit2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = 'Clean', to_sha = ?, finished_at = ? WHERE id = ?`,
+		shippedHead, a.s.nowMS(), audit2); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(reviewAuditRecheck + time.Second)
+	a.s.Wait()
+	if created, _, _, _ := g.snapshot(); len(created) != 1 || created[0].Head != "wp-2258-branch-b" {
+		t.Fatalf("after round2 clean audit, created = %+v, want 1 PR for branch B", created)
+	}
+	var stepState string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState); err != nil {
+		t.Fatal(err)
+	}
+	if stepState != StepStopped {
+		t.Fatalf("after round2 shipped, step state = %q, want %q", stepState, StepStopped)
+	}
+
+	// On the very next sweepRounds (even 1 minute later), reviveHeldRounds must
+	// pick up round1 cleanly onto autopilot_steps.
+	a.setClock(a.clockNow().Add(time.Minute))
+	a.s.sweepRounds(a.ctx)
+	var pickedReview sql.NullInt64
+	if err := a.s.db.R.QueryRow(`SELECT review_id, state FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&pickedReview, &stepState); err != nil {
+		t.Fatal(err)
+	}
+	if pickedReview.Int64 != round1 || stepState != StepDue {
+		t.Fatalf("after round2 stopped, step = (review=%d, state=%q), want (review=%d, %q)", pickedReview.Int64, stepState, round1, StepDue)
+	}
+
+	// Round1 now runs its audit cleanly and ships branch A too.
+	a.tick(time.Second)
+	var audit1 int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key LIKE ? ORDER BY id DESC LIMIT 1`, fmt.Sprintf("review-round:%d%%", round1)).Scan(&audit1); err != nil {
+		t.Fatalf("expected audit for revived round1=%d: %v", round1, err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = 'Clean', to_sha = ?, finished_at = ? WHERE id = ?`,
+		shippedHead, a.s.nowMS(), audit1); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(reviewAuditRecheck + time.Second)
+	a.s.Wait()
+	if created, _, _, _ := g.snapshot(); len(created) != 2 {
+		t.Fatalf("after round1 clean audit, created = %+v, want 2 PRs (branch B and branch A)", created)
+	}
+}
+
+// WP-2258 Bug 2 (simultaneous orphans): when a session has no active step and
+// two orphaned pending held rounds, a single reviveHeldRounds call must pick
+// up only the oldest round (FIFO) without immediately clobbering it with the
+// second round in the same pass.
+func TestReviveHeldRoundsPicksOnePerSessionPerPass(t *testing.T) {
+	a, _, _ := firstEnv(t)
+	if _, err := a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`); err != nil {
+		t.Fatal(err)
+	}
+	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid := a.s.EnsureCLISession(a.ctx, ag, "antigravity-orphans", "laptop", "antigravity", "/work/app")
+	ag.Session = sid
+
+	for _, br := range []string{"wp-2258-orphan-1", "wp-2258-orphan-2"} {
+		if res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+			Project: a.p.Key, Head: br, Title: br, Body: "Body.",
+			Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+		}); err != nil || res.Held == "" {
+			t.Fatalf("ship %s = %+v, %v", br, res, err)
+		}
+	}
+	var round1 int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' ORDER BY id ASC LIMIT 1`).Scan(&round1); err != nil {
+		t.Fatal(err)
+	}
+	// Remove the step so both rounds are orphaned.
+	if _, err := a.s.db.W.Exec(`DELETE FROM autopilot_steps WHERE session_id = ?`, sid); err != nil {
+		t.Fatal(err)
+	}
+	a.setClock(a.clockNow().Add(heldStopLost + time.Minute))
+	a.s.reviveHeldRounds(a.ctx)
+
+	var pickedReview sql.NullInt64
+	var stepState string
+	if err := a.s.db.R.QueryRow(`SELECT review_id, state FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&pickedReview, &stepState); err != nil {
+		t.Fatal(err)
+	}
+	if pickedReview.Int64 != round1 || stepState != StepDue {
+		t.Fatalf("reviveHeldRounds picked review=%d state=%q, want oldest round=%d %q", pickedReview.Int64, stepState, round1, StepDue)
+	}
+}

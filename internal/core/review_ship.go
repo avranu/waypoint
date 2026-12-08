@@ -357,10 +357,16 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 		LEFT JOIN issues i ON i.id = w.issue_id
 		WHERE w.kind = 'review' AND w.before_pr != '' AND (
 			(w.issue_id IS NOT NULL AND w.run_id IS NOT NULL AND (
-				(r.ended_at IS NULL AND w.state IN ('pending', 'running', 'done') AND (
-					NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting'))
-					OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
-						AND c.settled_at IS NOT NULL))))
+				(r.ended_at IS NULL AND (
+					(w.state IN ('pending', 'running', 'done') AND (
+						NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting'))
+						OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
+							AND c.settled_at IS NOT NULL))))
+					OR (w.state IN ('skipped', 'failed', 'interrupted')
+						AND coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0
+						AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+						AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
+						AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')))))
 				OR (w.state IN ('skipped', 'failed', 'interrupted', 'done') AND i.resolved_at IS NULL
 					AND (r.ended_at IS NOT NULL OR x.ended_at IS NOT NULL
 						OR `+movedOnAt+` > 0)
@@ -370,10 +376,16 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 						`+movedOnAt+`) > ?
 						OR coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0))))
 			OR (w.issue_id IS NULL AND w.run_id IS NULL AND (
-				(x.ended_at IS NULL AND w.state IN ('pending', 'running', 'done') AND (
-					NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting'))
-					OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
-						AND c.settled_at IS NOT NULL))))
+				(x.ended_at IS NULL AND (
+					(w.state IN ('pending', 'running', 'done') AND (
+						NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting'))
+						OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
+							AND c.settled_at IS NOT NULL))))
+					OR (w.state IN ('skipped', 'failed', 'interrupted')
+						AND coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0
+						AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+						AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
+						AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')))))
 				OR (w.state IN ('skipped', 'failed', 'interrupted', 'done')
 					AND (x.ended_at IS NOT NULL OR EXISTS (SELECT 1 FROM agent_runs mv WHERE mv.session_id = w.session_id AND mv.started_at > w.created_at))
 					AND NOT EXISTS (SELECT 1 FROM work_log m WHERE m.kind = 'review' AND m.issue_id IS NULL AND m.session_id IS w.session_id AND m.before_pr != '' AND `+roundBranchSQL("m")+` = `+roundBranchSQL("w")+` AND m.id > w.id)

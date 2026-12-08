@@ -887,7 +887,13 @@ func (s *Service) settleRound(ctx context.Context, id int64, r *roundRow, out ro
 	if r.state == RoundPending || r.state == RoundRunning {
 		s.setRoundNow(ctx, id, []string{r.state}, RoundSkipped, out.Why)
 	}
-	return s.endHeldRun(ctx, SystemActor(), r.issueID, s.shipAgent(ctx, r, "", r.sessionID.Int64))
+	return s.endHeldRunWith(ctx, SystemActor(), r.issueID, s.shipAgent(ctx, r, "", r.sessionID.Int64), func(t *tx) error {
+		if r.issueID != 0 {
+			return nil
+		}
+		_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.ship_stop', ?) WHERE id = ? AND before_pr != '' AND coalesce(json_extract(before_pr, '$.ship_stop'), '') = ''`, out.Why, id)
+		return err
+	})
 }
 
 // advanceRound asks decideRound and does what it says for a round with a
@@ -932,6 +938,9 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 		return out, nil
 	case doSettle:
 		err = s.settleRound(ctx, id, r, out)
+		if err == nil {
+			s.cancelEndedRoundNews(ctx, id, r)
+		}
 		return out, err
 	case doReleaseAfterRunEnded:
 		unverifiedPost, uerr := s.hasUnverifiedPostCheckFix(ctx, id, in.AuditID, in.Check)
