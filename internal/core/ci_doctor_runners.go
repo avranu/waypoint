@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -11,12 +13,15 @@ import (
 )
 
 const (
-	doctorHostHistory = 72 * time.Hour
-	doctorNoProgress  = 45 * time.Minute
-	doctorSlowRuns    = 5
-	doctorSlowFactor  = 1.6
-	doctorSlowMargin  = 60.0
-	doctorTimeLimits  = 24 * time.Hour
+	doctorHostHistory     = 72 * time.Hour
+	doctorNoProgress      = 45 * time.Minute
+	doctorSlowRuns        = 5
+	doctorSlowFactor      = 1.6
+	doctorSlowMargin      = 60.0
+	doctorTimeLimits      = 24 * time.Hour
+	runnerOfflineAfter    = 30 * time.Minute
+	runnerRecentActive    = 24 * time.Hour
+	runnerJobWaitingAfter = 5 * time.Minute
 )
 
 // ciHostRun is a job a host ran, as it reported; ended is 0 while it runs,
@@ -50,20 +55,302 @@ func (s *Service) ciHostRuns(ctx context.Context, since time.Time) ([]ciHostRun,
 	return out, rows.Err()
 }
 
-// doctorRunnerFindings are the hosts that make no progress or run slow. The
-// jobs that ran out of time are their own step (timeLimitFindings), so a
-// failed read is put down to what it read.
-func (s *Service) doctorRunnerFindings(ctx context.Context, pool CIDoctorPool, now time.Time, show func(forgeID int64, repo string) bool) ([]CIFinding, error) {
+// doctorRunnerFindings are the CI hosts that make no progress or run slow,
+// plus registered agent runners that have stayed offline past
+// runnerOfflineAfter while work waits for them or they were recently active
+// (WP-2237). The jobs that ran out of time are their own step
+// (timeLimitFindings), so a failed read is put down to what it read.
+func (s *Service) doctorRunnerFindings(ctx context.Context, actor *Actor, pool CIDoctorPool, now time.Time, show func(forgeID int64, repo string) bool) ([]CIFinding, []int64, error) {
 	runs, err := s.ciHostRuns(ctx, now.Add(-doctorHostHistory))
 	if err != nil {
-		return nil, fmt.Errorf("read the hosts' runs: %w", err)
+		return nil, nil, fmt.Errorf("read the hosts' runs: %w", err)
 	}
 	hosts, err := s.ciHosts(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("read the hosts: %w", err)
+		return nil, nil, fmt.Errorf("read the hosts: %w", err)
+	}
+	offlineFindings, offlineIDs, err := s.offlineRunnerFindings(ctx, actor, now)
+	if err != nil {
+		return nil, nil, fmt.Errorf("read agent runners: %w", err)
 	}
 	out := noProgressFindings(runs, hosts, pool, now, show)
-	return append(out, slowHostFindings(runs, show)...), nil
+	out = append(out, slowHostFindings(runs, show)...)
+	out = append(out, offlineFindings...)
+	return out, offlineIDs, nil
+}
+
+func runnerOfflineFindingKey(id int64) string {
+	return fmt.Sprintf("runner_offline:%d", id)
+}
+
+func runnerOfflineFor(r *Runner, now time.Time) time.Duration {
+	if r.LastSeenAt != nil {
+		return now.Sub(*r.LastSeenAt)
+	}
+	return now.Sub(r.CreatedAt)
+}
+
+func waitingSummary(jobs, audits int) string {
+	var parts []string
+	if jobs > 0 {
+		parts = append(parts, fmt.Sprintf("%d job%s", jobs, plural(jobs)))
+	}
+	if audits > 0 {
+		parts = append(parts, fmt.Sprintf("%d audit%s", audits, plural(audits)))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// auditJobNeeds returns the runner capability requirements for a queued
+// code_audits row (starting at slot when in range, else any slot in chain).
+func auditJobNeeds(modelsJSON string, slot int) []jobNeeds {
+	var chain []AgentModel
+	if json.Unmarshal([]byte(modelsJSON), &chain) != nil || len(chain) == 0 {
+		return nil
+	}
+	start := 0
+	if slot >= 0 && slot < len(chain) {
+		start = slot
+	}
+	out := make([]jobNeeds, 0, len(chain)-start)
+	for _, m := range chain[start:] {
+		out = append(out, jobNeeds{kind: JobAudit, cli: m.CLI})
+	}
+	return out
+}
+
+// offlineRunnerFindings reports registered agent runners visible to actor that
+// have been offline for at least runnerOfflineAfter while queued jobs/audits
+// match their capabilities or they ran a job within runnerRecentActive
+// (WP-2237). It also returns all currently-offline runner IDs so SweepCIHealth
+// holds their dedupe keys until they return online.
+func (s *Service) offlineRunnerFindings(ctx context.Context, actor *Actor, now time.Time) ([]CIFinding, []int64, error) {
+	if actor == nil || actor.User == nil {
+		return nil, nil, nil
+	}
+	allRunners := actor.IsAdmin()
+	q, args := ` WHERE r.owner_id = ?`, []any{actor.User.ID}
+	if allRunners {
+		q, args = ``, nil
+	}
+	// #nosec G202 -- q is one of two fixed clauses; the owner is bound
+	rows, err := s.db.R.QueryContext(ctx, `SELECT `+runnerCols+` FROM runners r JOIN users u ON u.id = r.owner_id`+q+` ORDER BY r.owner_id, r.name COLLATE NOCASE, r.id`, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	var runners []*Runner
+	for rows.Next() {
+		r, err := s.scanRunner(rows)
+		if err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		runners = append(runners, r)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var offlineIDs []int64
+	var candidates []*Runner
+	onlineByOwner := map[int64][]*Runner{}
+	for _, r := range runners {
+		if r.LastSeenAt != nil && now.Sub(*r.LastSeenAt) < runnerOnlineFor {
+			onlineByOwner[r.Owner.ID] = append(onlineByOwner[r.Owner.ID], r)
+			continue
+		}
+		offlineIDs = append(offlineIDs, r.ID)
+		if runnerOfflineFor(r, now) >= runnerOfflineAfter {
+			candidates = append(candidates, r)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, offlineIDs, nil
+	}
+
+	// Recent job activity per runner (finished, started, or created within
+	// runnerRecentActive). Close each reader before issuing the next query so
+	// one-connection SQLite pools cannot deadlock.
+	recentCutoff := now.Add(-runnerRecentActive).UnixMilli()
+	activeQ := `SELECT runner_id, max(coalesce(finished_at, started_at, created_at)) FROM runner_jobs WHERE runner_id IS NOT NULL AND coalesce(finished_at, started_at, created_at) >= ?`
+	activeArgs := []any{recentCutoff}
+	if !allRunners {
+		activeQ += ` AND owner_id = ?`
+		activeArgs = append(activeArgs, actor.User.ID)
+	}
+	activeQ += ` GROUP BY runner_id`
+	rows, err = s.db.R.QueryContext(ctx, activeQ, activeArgs...)
+	if err != nil {
+		return nil, nil, err
+	}
+	lastActive := map[int64]time.Time{}
+	for rows.Next() {
+		var rid, at int64
+		if err := rows.Scan(&rid, &at); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		lastActive[rid] = msTime(at)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Queued runner_jobs visible to actor.
+	type queuedJob struct {
+		ownerID   int64
+		target    sql.NullInt64
+		needs     jobNeeds
+		createdAt time.Time
+	}
+	jobQ := `SELECT j.owner_id, j.kind, j.source, j.label, j.dir, j.cli, j.target_runner_id, j.created_at, ` + jobFeatureColJ + ` FROM runner_jobs j WHERE j.state = 'queued'`
+	var jobArgs []any
+	if !allRunners {
+		jobQ += ` AND j.owner_id = ?`
+		jobArgs = append(jobArgs, actor.User.ID)
+	}
+	jobQ += ` ORDER BY j.id`
+	// #nosec G202 -- fixed SQL fragments; owner is bound
+	rows, err = s.db.R.QueryContext(ctx, jobQ, jobArgs...)
+	if err != nil {
+		return nil, nil, err
+	}
+	var queuedJobs []queuedJob
+	for rows.Next() {
+		var j queuedJob
+		var created int64
+		if err := rows.Scan(&j.ownerID, &j.needs.kind, &j.needs.source, &j.needs.label, &j.needs.dir, &j.needs.cli, &j.target, &created, &j.needs.feature); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		j.createdAt = msTime(created)
+		queuedJobs = append(queuedJobs, j)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Queued code_audits not yet holding a runner_jobs row.
+	type queuedAudit struct {
+		ownerID   int64
+		needs     []jobNeeds
+		createdAt time.Time
+	}
+	auditQ := `SELECT owner_id, models, slot, created_at FROM code_audits WHERE status = 'queued' AND job_id IS NULL`
+	var auditArgs []any
+	if !allRunners {
+		auditQ += ` AND owner_id = ?`
+		auditArgs = append(auditArgs, actor.User.ID)
+	}
+	auditQ += ` ORDER BY id`
+	// #nosec G202 -- fixed SQL fragments; owner is bound
+	rows, err = s.db.R.QueryContext(ctx, auditQ, auditArgs...)
+	if err != nil {
+		return nil, nil, err
+	}
+	var queuedAudits []queuedAudit
+	for rows.Next() {
+		var a queuedAudit
+		var modelsJSON string
+		var slot int
+		var created int64
+		if err := rows.Scan(&a.ownerID, &modelsJSON, &slot, &created); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		a.needs = auditJobNeeds(modelsJSON, slot)
+		if len(a.needs) == 0 {
+			continue
+		}
+		a.createdAt = msTime(created)
+		queuedAudits = append(queuedAudits, a)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	var out []CIFinding
+	for _, r := range candidates {
+		online := onlineByOwner[r.Owner.ID]
+		waitingJobs, strandedJobs := 0, 0
+		for _, j := range queuedJobs {
+			if j.ownerID != r.Owner.ID {
+				continue
+			}
+			if (j.target.Valid && j.target.Int64 != r.ID) || !runnerCanTake(r, j.needs) {
+				continue
+			}
+			hasOnline := slices.ContainsFunc(online, func(o *Runner) bool {
+				return (!j.target.Valid || j.target.Int64 == o.ID) && runnerCanTake(o, j.needs)
+			})
+			if !hasOnline {
+				waitingJobs++
+				strandedJobs++
+			} else if now.Sub(j.createdAt) >= runnerJobWaitingAfter {
+				waitingJobs++
+			}
+		}
+		waitingAudits, strandedAudits := 0, 0
+		for _, a := range queuedAudits {
+			if a.ownerID != r.Owner.ID {
+				continue
+			}
+			matches := func(cand *Runner) bool {
+				return slices.ContainsFunc(a.needs, func(n jobNeeds) bool { return runnerCanTake(cand, n) })
+			}
+			if !matches(r) {
+				continue
+			}
+			hasOnline := slices.ContainsFunc(online, matches)
+			if !hasOnline {
+				waitingAudits++
+				strandedAudits++
+			} else if now.Sub(a.createdAt) >= runnerJobWaitingAfter {
+				waitingAudits++
+			}
+		}
+		activeAt, recentlyActive := lastActive[r.ID]
+		if waitingJobs == 0 && waitingAudits == 0 && !recentlyActive {
+			continue
+		}
+
+		offlineFor := runnerOfflineFor(r, now)
+		title := fmt.Sprintf("Agent runner %s (%s) has been offline for %s", r.Name, r.Owner.Username, ShortDuration(offlineFor))
+		if waitingJobs+waitingAudits > 0 {
+			title += fmt.Sprintf(" (%s waiting)", waitingSummary(waitingJobs, waitingAudits))
+		}
+		var detail []string
+		if waitingJobs+waitingAudits > 0 {
+			if strandedJobs+strandedAudits > 0 {
+				detail = append(detail, fmt.Sprintf("Queued work matching its capabilities (%s) has no online runner able to take it.", waitingSummary(waitingJobs, waitingAudits)))
+			} else {
+				detail = append(detail, fmt.Sprintf("Queued work matching its capabilities (%s) has been waiting for a runner.", waitingSummary(waitingJobs, waitingAudits)))
+			}
+		}
+		if recentlyActive {
+			detail = append(detail, fmt.Sprintf("Last ran a job %s ago.", ShortDuration(max(0, now.Sub(activeAt)))))
+		}
+		if r.Hostname != "" {
+			detail = append(detail, fmt.Sprintf("Host: %s.", r.Hostname))
+		}
+		out = append(out, CIFinding{
+			Level:  "problem",
+			Kind:   "runner_offline",
+			Title:  title,
+			Detail: strings.Join(detail, " "),
+			Next:   "wp runner status on that machine, or wp runner restart if its service stopped",
+			key:    runnerOfflineFindingKey(r.ID),
+		})
+	}
+	return out, offlineIDs, nil
 }
 
 // noProgressFindings: a host with jobs running where every one of them has
@@ -314,12 +601,29 @@ const (
 )
 
 // ciNotifyKinds are the findings worth a notification: a CI job or line
-// that won't move by itself, or a host that is unfit. The rest wait on the
+// that won't move by itself, a host or agent runner that is unfit/offline,
+// or a persistently red base branch (WP-838, WP-2237). The rest wait on the
 // board and `wp ci doctor`.
-var ciNotifyKinds = map[string]bool{"line_stalled": true, "host_no_progress": true, "pool_no_progress": true, "pool": true}
+var ciNotifyKinds = map[string]bool{
+	"line_stalled":     true,
+	"host_no_progress": true,
+	"pool_no_progress": true,
+	"pool":             true,
+	"runner_offline":   true,
+	"main_red":         true,
+}
+
+// autoClearCIKey reports findings whose dedupe key clears immediately once the
+// condition recovers (runner returns online or base branch turns green), rather
+// than waiting for ciNotifyEvery to elapse; their own persistence thresholds
+// prevent flap spam (WP-2237).
+func autoClearCIKey(k string) bool {
+	return strings.HasPrefix(k, ciNotifiedKey+"runner_offline:") ||
+		strings.HasPrefix(k, ciNotifiedKey+"main_red:")
+}
 
 // SweepCIHealth reads the doctor's findings on a clock and tells the admins
-// about the ones nobody would otherwise notice (WP-838).
+// about the ones nobody would otherwise notice (WP-838, WP-2237).
 func (s *Service) SweepCIHealth(ctx context.Context) {
 	admins := s.userIDsWhere(ctx, `SELECT id FROM users WHERE is_admin = 1 AND disabled = 0`)
 	if len(admins) == 0 {
@@ -335,19 +639,28 @@ func (s *Service) SweepCIHealth(ctx context.Context) {
 		return
 	}
 	// Part of CI wasn't read: findings missing from it haven't cleared, so
-	// nothing is forgotten. What was found is still told, but for the pool's
-	// findings when the forge wasn't read (WP-1851).
+	// nothing is forgotten. What was found is still told, except the forge-backed
+	// pool and main_red findings when the forge wasn't read (WP-1851, WP-2237).
 	partial := len(d.Missing) > 0
 	if partial {
 		s.log.WarnContext(ctx, "CI health: the doctor was partial", "missing", d.Missing)
 	}
 	var due []CIFinding
 	for _, f := range d.Findings {
-		if d.forgeUnread && (f.Kind == "pool" || f.Kind == "pool_no_progress") {
+		if d.forgeUnread && (f.Kind == "pool" || f.Kind == "pool_no_progress" || f.Kind == "main_red") {
 			continue
 		}
-		if f.Level == "problem" && ciNotifyKinds[f.Kind] {
+		if f.Level == "problem" && ciNotifyKinds[f.Kind] && !f.skipNotify {
 			due = append(due, f)
+		}
+	}
+	hold := map[string]bool{}
+	for _, id := range d.offlineRunners {
+		hold[ciNotifiedKey+runnerOfflineFindingKey(id)] = true
+	}
+	for _, m := range d.Mains {
+		if !m.OnlyAdvisories && (m.Status == "failure" || m.Status == "cancelled" || ciPending(m.Status)) {
+			hold[ciNotifiedKey+mainRedFindingKey(m.ForgeID, m.Repo, m.Branch)] = true
 		}
 	}
 	if hosts, err := s.ciHosts(ctx); err == nil {
@@ -361,13 +674,17 @@ func (s *Service) SweepCIHealth(ctx context.Context) {
 			}
 		}
 	}
-	s.notifyCIHealth(ctx, admins, due, !partial)
+	s.notifyCIHealthWithHold(ctx, admins, due, hold, !partial)
 }
 
 // notifyCIHealth tells the admins of each finding not told about in the last
 // ciNotifyEvery, and forgets those that have cleared; forget is false when
 // due is not the whole list.
 func (s *Service) notifyCIHealth(ctx context.Context, admins []int64, due []CIFinding, forget bool) {
+	s.notifyCIHealthWithHold(ctx, admins, due, nil, forget)
+}
+
+func (s *Service) notifyCIHealthWithHold(ctx context.Context, admins []int64, due []CIFinding, hold map[string]bool, forget bool) {
 	now := s.now()
 	last := map[string]int64{}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT key, value FROM server_settings WHERE key >= ? AND key < ?`, ciNotifiedKey, ciNotifiedKey+"\xff")
@@ -403,7 +720,14 @@ func (s *Service) notifyCIHealth(ctx context.Context, admins []int64, due []CIFi
 		return
 	}
 	for k, at := range last {
-		if !seen[k] && now.Sub(msTime(at)) >= ciNotifyEvery {
+		if seen[k] {
+			continue
+		}
+		if now.Sub(msTime(at)) >= ciNotifyEvery {
+			s.dropSetting(ctx, k)
+			continue
+		}
+		if autoClearCIKey(k) && !hold[k] {
 			s.dropSetting(ctx, k)
 		}
 	}

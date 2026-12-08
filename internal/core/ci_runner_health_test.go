@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime"
@@ -914,6 +915,536 @@ func TestBabysitTimeLimitDegradedBranchesAndBaseFault(t *testing.T) {
 		// Mixed-kind streak must not falsely claim "2 consecutive times".
 		if prompt := be.jobInput(be.jobs()[0]).Prompt; strings.Contains(prompt, "consecutive times") || !strings.Contains(prompt, "automatic re-runs are exhausted") {
 			t.Errorf("mixed-kind prompt wording wrong:\n%s", prompt)
+		}
+	})
+}
+
+// WP-2237: registered agent runners offline >= 30m produce a deterministic
+// runner_offline finding when queued jobs/audits match their capabilities or
+// they ran a job recently, scoped to the caller's visibility.
+func TestCIDoctorRunnerOfflineDetection(t *testing.T) {
+	yes := true
+	agentInput := func(cli string) json.RawMessage {
+		raw, err := json.Marshal(AgentJob{CLI: cli, Prompt: "run tests", Repo: "https://git.example.com/me/app.git"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	findOffline := func(t *testing.T, s *Service, ctx context.Context, a *Actor) []CIFinding {
+		t.Helper()
+		d, err := s.CIDoctor(ctx, a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []CIFinding
+		for _, f := range d.Findings {
+			if f.Kind == "runner_offline" {
+				out = append(out, f)
+			}
+		}
+		return out
+	}
+
+	t.Run("threshold and capability matching for queued jobs", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		chiron := be.runner(be.admin, "chiron", func(r *RunnerRegistration) {
+			r.Hostname = "chiron.home"
+			r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+			r.Features = []string{FeatureAudit}
+		})
+		codexBox := be.runner(be.admin, "codex-box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "codex", Version: "1.0", SignedIn: &yes}}
+		})
+		if _, err := be.s.EnqueueRunnerJob(be.ctx, be.admin, RunnerJobInput{
+			Kind: JobAgent, Input: agentInput("claude"), Source: "manual",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := findOffline(t, be.s, be.ctx, be.admin); len(got) != 0 {
+			t.Fatalf("online runner flagged: %+v", got)
+		}
+		be.setClock(be.clockNow().Add(runnerOfflineAfter - time.Minute))
+		if got := findOffline(t, be.s, be.ctx, be.admin); len(got) != 0 {
+			t.Fatalf("offline < 30m flagged: %+v", got)
+		}
+		be.setClock(be.clockNow().Add(time.Minute))
+		got := findOffline(t, be.s, be.ctx, be.admin)
+		if len(got) != 1 || got[0].Level != "problem" || got[0].key != runnerOfflineFindingKey(chiron.ID) ||
+			!strings.Contains(got[0].Title, "chiron") || !strings.Contains(got[0].Title, "1 job waiting") ||
+			!strings.Contains(got[0].Detail, "no online runner") || !strings.Contains(got[0].Detail, "chiron.home") {
+			t.Fatalf("want chiron runner_offline only, got: %+v", got)
+		}
+		// Targeting codex-box specifically also surfaces codex-box.
+		if _, err := be.s.EnqueueRunnerJob(be.ctx, be.admin, RunnerJobInput{
+			Kind: JobAgent, Input: agentInput("codex"), RunnerID: codexBox.ID, Source: "manual",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		got = findOffline(t, be.s, be.ctx, be.admin)
+		if len(got) != 2 {
+			t.Fatalf("want both chiron and codex-box, got: %+v", got)
+		}
+	})
+
+	t.Run("another online runner suppresses fresh queue until waiting threshold", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runner(be.admin, "chiron", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+		})
+		be.setClock(be.clockNow().Add(runnerOfflineAfter + 10*time.Minute))
+		// hyperion is online and has the same CLI; a brand-new job shouldn't flag chiron.
+		be.runner(be.admin, "hyperion", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+		})
+		if _, err := be.s.EnqueueRunnerJob(be.ctx, be.admin, RunnerJobInput{
+			Kind: JobAgent, Input: agentInput("claude"), Source: "manual",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := findOffline(t, be.s, be.ctx, be.admin); len(got) != 0 {
+			t.Fatalf("fresh job with online peer should not flag offline runner: %+v", got)
+		}
+		// Once the job waits >= runnerJobWaitingAfter while hyperion stays online, chiron is flagged.
+		be.setClock(be.clockNow().Add(runnerJobWaitingAfter))
+		be.runner(be.admin, "hyperion", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+		})
+		got := findOffline(t, be.s, be.ctx, be.admin)
+		if len(got) != 1 || !strings.Contains(got[0].Title, "chiron") || !strings.Contains(got[0].Detail, "waiting for a runner") {
+			t.Fatalf("backlog waiting >= 5m should flag chiron: %+v", got)
+		}
+	})
+
+	t.Run("queued code_audits without a job row", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		chiron := be.runner(be.admin, "chiron", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+			r.Features = []string{FeatureAudit}
+		})
+		be.runner(be.admin, "no-audit", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+		})
+		nowMS := be.clockNow().UnixMilli()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, title, prompt, models, slot, owner_id, status, created_at)
+			VALUES (?, ?, 'me/app', 'repo', 'Audit', 'check', '[{"cli":"claude","model":"opus"}]', 0, ?, 'queued', ?)`,
+			be.p.ID, be.f.ID, be.admin.User.ID, nowMS); err != nil {
+			t.Fatal(err)
+		}
+		be.setClock(be.clockNow().Add(runnerOfflineAfter + 5*time.Minute))
+		got := findOffline(t, be.s, be.ctx, be.admin)
+		if len(got) != 1 || got[0].key != runnerOfflineFindingKey(chiron.ID) || !strings.Contains(got[0].Title, "1 audit waiting") {
+			t.Fatalf("want chiron flagged for queued audit only, got: %+v", got)
+		}
+	})
+
+	t.Run("recently active without queued work vs retired runner", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		chiron := be.runner(be.admin, "chiron", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+		})
+		nowMS := be.clockNow().UnixMilli()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO runner_jobs(kind, title, input, state, owner_id, runner_id, runner_name, timeout, source, created_at, started_at, finished_at)
+			VALUES (?, 'ran job', '{}', 'done', ?, ?, 'chiron', 600, 'manual', ?, ?, ?)`,
+			JobAgent, be.admin.User.ID, chiron.ID, nowMS, nowMS, nowMS); err != nil {
+			t.Fatal(err)
+		}
+		be.setClock(be.clockNow().Add(runnerOfflineAfter + 15*time.Minute))
+		got := findOffline(t, be.s, be.ctx, be.admin)
+		if len(got) != 1 || !strings.Contains(got[0].Title, "chiron") || !strings.Contains(got[0].Detail, "Last ran a job") {
+			t.Fatalf("recently active offline runner should be flagged: %+v", got)
+		}
+		// Past runnerRecentActive with no waiting work -> retired, no finding.
+		be.setClock(be.clockNow().Add(runnerRecentActive + time.Hour))
+		if got := findOffline(t, be.s, be.ctx, be.admin); len(got) != 0 {
+			t.Fatalf("retired runner with no waiting work should not be flagged: %+v", got)
+		}
+	})
+
+	t.Run("visibility and one-reader safety", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		sam := be.user("sam", false)
+		be.runner(be.admin, "admin-box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+		})
+		samBox := be.runner(sam, "sam-box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+		})
+		if _, err := be.s.EnqueueRunnerJob(be.ctx, be.admin, RunnerJobInput{Kind: JobAgent, Input: agentInput("claude"), Source: "manual"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.EnqueueRunnerJob(be.ctx, sam, RunnerJobInput{Kind: JobAgent, Input: agentInput("claude"), Source: "manual"}); err != nil {
+			t.Fatal(err)
+		}
+		be.setClock(be.clockNow().Add(runnerOfflineAfter + 5*time.Minute))
+
+		be.s.db.R.SetMaxOpenConns(1)
+		defer be.s.db.R.SetMaxOpenConns(max(4, runtime.NumCPU()))
+		ctx, cancel := context.WithTimeout(be.ctx, 5*time.Second)
+		defer cancel()
+
+		samGot := findOffline(t, be.s, ctx, sam)
+		if len(samGot) != 1 || samGot[0].key != runnerOfflineFindingKey(samBox.ID) {
+			t.Fatalf("non-admin should see only own offline runner, got: %+v", samGot)
+		}
+		adminGot := findOffline(t, be.s, ctx, be.admin)
+		if len(adminGot) != 2 {
+			t.Fatalf("admin should see both offline runners, got: %+v", adminGot)
+		}
+	})
+}
+
+// WP-2237: SweepCIHealth notifies admins on runner_offline at most once per 6h,
+// holds the dedupe key while still offline, auto-clears immediately when the
+// runner returns online, and files zero cross-project issues.
+func TestSweepCIHealthRunnerOfflineDedupeAndAutoClear(t *testing.T) {
+	be := newBabysitEnv(t)
+	yes := true
+	chiron := be.runner(be.admin, "chiron", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+	})
+	raw, _ := json.Marshal(AgentJob{CLI: "claude", Prompt: "fix", Repo: "https://git.example.com/me/app.git"})
+	job, err := be.s.EnqueueRunnerJob(be.ctx, be.admin, RunnerJobInput{Kind: JobAgent, Input: raw, Source: "manual"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := ciNotifiedKey + runnerOfflineFindingKey(chiron.ID)
+	notifCount := func() int {
+		t.Helper()
+		var n int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM notifications WHERE kind = ? AND user_id = ?`, NotifyCI, be.admin.User.ID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	hasKey := func() bool {
+		t.Helper()
+		var n int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM server_settings WHERE key = ?`, key).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n == 1
+	}
+	var issuesBefore int
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM issues`).Scan(&issuesBefore); err != nil {
+		t.Fatal(err)
+	}
+
+	// Below 30m: no notification.
+	be.setClock(be.clockNow().Add(20 * time.Minute))
+	be.s.SweepCIHealth(be.ctx)
+	if n := notifCount(); n != 0 || hasKey() {
+		t.Fatalf("below threshold: notifs=%d hasKey=%v", n, hasKey())
+	}
+
+	// At 30m: notifies once and records key.
+	be.setClock(be.clockNow().Add(10 * time.Minute))
+	be.s.SweepCIHealth(be.ctx)
+	if n := notifCount(); n != 1 || !hasKey() {
+		t.Fatalf("at 30m: notifs=%d hasKey=%v", n, hasKey())
+	}
+
+	// 2h later (< 6h): deduped.
+	be.setClock(be.clockNow().Add(2 * time.Hour))
+	be.s.SweepCIHealth(be.ctx)
+	if n := notifCount(); n != 1 {
+		t.Fatalf("within 6h window: notifs=%d, want 1", n)
+	}
+
+	// Cancelling the job while chiron is STILL offline must hold the dedupe key so
+	// a subsequent queued job within the 6h window doesn't re-spam.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'cancelled' WHERE id = ?`, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.SweepCIHealth(be.ctx)
+	if !hasKey() {
+		t.Fatalf("dedupe key cleared while runner was still offline")
+	}
+	if _, err := be.s.EnqueueRunnerJob(be.ctx, be.admin, RunnerJobInput{Kind: JobAgent, Input: raw, Source: "manual"}); err != nil {
+		t.Fatal(err)
+	}
+	be.setClock(be.clockNow().Add(10 * time.Minute))
+	be.s.SweepCIHealth(be.ctx)
+	if n := notifCount(); n != 1 {
+		t.Fatalf("requeued job while still offline within 6h: notifs=%d, want 1", n)
+	}
+
+	// Past 6h: notifies a 2nd time.
+	be.setClock(be.clockNow().Add(ciNotifyEvery))
+	be.s.SweepCIHealth(be.ctx)
+	if n := notifCount(); n != 2 {
+		t.Fatalf("after 6h window: notifs=%d, want 2", n)
+	}
+
+	// Runner returns online: auto-clears key immediately (even < 6h since last notice).
+	be.setClock(be.clockNow().Add(5 * time.Minute))
+	be.runner(be.admin, "chiron", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+	})
+	be.s.SweepCIHealth(be.ctx)
+	if hasKey() {
+		t.Fatalf("dedupe key was not auto-cleared after runner returned online")
+	}
+
+	// New offline incident (>= 30m) notifies immediately without waiting out the prior 6h window.
+	be.setClock(be.clockNow().Add(runnerOfflineAfter + time.Minute))
+	be.s.SweepCIHealth(be.ctx)
+	if n := notifCount(); n != 3 {
+		t.Fatalf("new outage after recovery: notifs=%d, want 3", n)
+	}
+
+	// No issues filed (ADR70/ADR25/ADR82).
+	var issuesAfter int
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM issues`).Scan(&issuesAfter); err != nil {
+		t.Fatal(err)
+	}
+	if issuesAfter != issuesBefore {
+		t.Errorf("SweepCIHealth filed %d unexpected issues", issuesAfter-issuesBefore)
+	}
+}
+
+// WP-2237: persistent main_red (>= 2 consecutive failing pushes or red >= 30m)
+// notifies admins at most once per 6h, holds its key across pending pushes and
+// unread forge snapshots, and auto-clears immediately when main turns green.
+func TestMainRedPersistenceAndSweepNotifications(t *testing.T) {
+	t.Run("persistence thresholds", func(t *testing.T) {
+		now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+		eval := func(runs []ActionRun, tasks []ActionTask) (CIMain, CIFinding) {
+			t.Helper()
+			h := &ciHistory{runs: map[int64]ActionRun{}, tasks: tasks}
+			for _, r := range runs {
+				r.PrettyRef, r.Event = "main", "push"
+				h.runs[r.Index] = r
+			}
+			d := &CIDoctor{}
+			snap := &ciSnapshot{repos: []*ciRepoData{{ref: ciRepoRef{forge: &Forge{ID: 1}, repo: "Jess/openllms"}, hist: h}}}
+			doctorMains(d, snap, now, func(int64, string) (string, bool) { return "OL", true })
+			doctorFindings(d, &CIBoard{}, now)
+			if len(d.Mains) != 1 {
+				t.Fatalf("mains=%+v", d.Mains)
+			}
+			var mr CIFinding
+			for _, f := range d.Findings {
+				if f.Kind == "main_red" {
+					mr = f
+				}
+			}
+			return d.Mains[0], mr
+		}
+
+		// 1 failing push 10m ago: shown in doctor, NOT persistent yet.
+		m, f := eval([]ActionRun{
+			{Index: 1, CommitSHA: "aaa", Status: "success", Created: now.Add(-2 * time.Hour), Stopped: now.Add(-110 * time.Minute)},
+			{Index: 2, CommitSHA: "bbb", Status: "failure", Created: now.Add(-20 * time.Minute), Stopped: now.Add(-10 * time.Minute)},
+		}, nil)
+		if m.ConsecutiveRed != 1 || f.Kind != "main_red" || !f.skipNotify {
+			t.Fatalf("1 recent fail: main=%+v finding=%+v", m, f)
+		}
+
+		// 1 failing push stopped >= 30m ago: persistent.
+		m, f = eval([]ActionRun{
+			{Index: 2, CommitSHA: "bbb", Status: "failure", Created: now.Add(-45 * time.Minute), Stopped: now.Add(-30 * time.Minute)},
+		}, nil)
+		if m.ConsecutiveRed != 1 || f.Kind != "main_red" || f.skipNotify {
+			t.Fatalf("1 fail red >= 30m: main=%+v finding=%+v", m, f)
+		}
+
+		// 2 failing workflows on the SAME commit SHA 10m ago: counts as 1 push, NOT persistent.
+		m, f = eval([]ActionRun{
+			{Index: 2, CommitSHA: "bbb", WorkflowID: "ci.yml", Status: "failure", Created: now.Add(-15 * time.Minute), Stopped: now.Add(-10 * time.Minute)},
+			{Index: 3, CommitSHA: "bbb", WorkflowID: "lint.yml", Status: "failure", Created: now.Add(-12 * time.Minute), Stopped: now.Add(-8 * time.Minute)},
+		}, nil)
+		if m.ConsecutiveRed != 1 || !f.skipNotify {
+			t.Fatalf("2 workflows on same SHA: main=%+v finding=%+v", m, f)
+		}
+
+		// Failing -> green -> failing 10m ago: streak resets to 1, NOT persistent.
+		m, f = eval([]ActionRun{
+			{Index: 1, CommitSHA: "aaa", Status: "failure", Created: now.Add(-2 * time.Hour), Stopped: now.Add(-115 * time.Minute)},
+			{Index: 2, CommitSHA: "bbb", Status: "success", Created: now.Add(-1 * time.Hour), Stopped: now.Add(-55 * time.Minute)},
+			{Index: 3, CommitSHA: "ccc", Status: "failure", Created: now.Add(-15 * time.Minute), Stopped: now.Add(-10 * time.Minute)},
+		}, nil)
+		if m.ConsecutiveRed != 1 || !f.skipNotify {
+			t.Fatalf("broken streak: main=%+v finding=%+v", m, f)
+		}
+
+		// 2 consecutive failing pushes (distinct SHAs) < 30m ago: persistent immediately.
+		m, f = eval([]ActionRun{
+			{Index: 2, CommitSHA: "bbb", Status: "failure", Created: now.Add(-15 * time.Minute), Stopped: now.Add(-10 * time.Minute)},
+			{Index: 3, CommitSHA: "ccc", Status: "failure", Created: now.Add(-8 * time.Minute), Stopped: now.Add(-5 * time.Minute)},
+		}, nil)
+		if m.ConsecutiveRed != 2 || f.Kind != "main_red" || f.skipNotify ||
+			f.key != mainRedFindingKey(1, "Jess/openllms", "main") || !strings.Contains(f.Detail, "2 consecutive main push runs") {
+			t.Fatalf("2 consecutive fails: main=%+v finding=%+v", m, f)
+		}
+
+		// Advisories-only failure is NOT main_red.
+		_, f = eval([]ActionRun{
+			{Index: 2, CommitSHA: "bbb", Status: "failure", Created: now.Add(-2 * time.Hour), Stopped: now.Add(-90 * time.Minute)},
+			{Index: 3, CommitSHA: "ccc", Status: "failure", Created: now.Add(-time.Hour), Stopped: now.Add(-45 * time.Minute)},
+		}, []ActionTask{
+			{Name: advisoriesJob, RunNumber: 2, Status: "failure"},
+			{Name: advisoriesJob, RunNumber: 3, Status: "failure"},
+		})
+		if f.Kind != "" {
+			t.Fatalf("advisories-only should not emit main_red: %+v", f)
+		}
+	})
+
+	t.Run("sweep 6h dedupe, pending hold, forge unread, and auto-clear on green", func(t *testing.T) {
+		restoreDoctorBudgets(t)
+		be := newBabysitEnvOn(t, "forgejo")
+		pr := be.open()
+		if _, err := be.s.UpdateForge(be.ctx, be.admin, be.f.ID, ForgeInput{Token: ptr("tok")}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, ?, 0)`, be.p.ID, be.f.ID, pr.Repo); err != nil {
+			t.Fatal(err)
+		}
+		rf := &runsForge{actionsForge: &actionsForge{shipForge: be.sg}}
+		be.s.Forges = rf
+		key := ciNotifiedKey + mainRedFindingKey(be.f.ID, pr.Repo, "main")
+
+		notifCount := func() int {
+			t.Helper()
+			var n int
+			if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM notifications WHERE kind = ? AND user_id = ?`, NotifyCI, be.admin.User.ID).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		hasKey := func() bool {
+			t.Helper()
+			var n int
+			if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM server_settings WHERE key = ?`, key).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n == 1
+		}
+		waitBoard := func() {
+			be.s.ciBoard.mu.Lock()
+			b := be.s.ciBoard.building
+			be.s.ciBoard.mu.Unlock()
+			if b != nil {
+				<-b.done
+			}
+		}
+		refreshBoard := func() {
+			waitBoard()
+			// Clear cached board snapshot and repo history so each sweep reads updated rf.runs.
+			be.s.ciBoard.mu.Lock()
+			be.s.ciBoard.at = time.Time{}
+			be.s.ciBoard.snap = nil
+			be.s.ciBoard.history = nil
+			be.s.ciBoard.mu.Unlock()
+		}
+		var issuesBefore int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM issues`).Scan(&issuesBefore); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1 fresh failing push (< 30m): no notification.
+		now := be.clockNow()
+		rf.runs = []ActionRun{
+			{ID: 1, Index: 1, WorkflowID: "ci.yml", PrettyRef: "main", Event: "push", Status: "failure", CommitSHA: "aaa1111", Created: now.Add(-15 * time.Minute), Stopped: now.Add(-10 * time.Minute)},
+		}
+		refreshBoard()
+		be.s.SweepCIHealth(be.ctx)
+		if n := notifCount(); n != 0 || hasKey() {
+			t.Fatalf("single fresh fail: notifs=%d hasKey=%v", n, hasKey())
+		}
+
+		// 2nd consecutive failing push: notifies immediately (1).
+		rf.runs = append(rf.runs, ActionRun{
+			ID: 2, Index: 2, WorkflowID: "ci.yml", PrettyRef: "main", Event: "push", Status: "failure", CommitSHA: "bbb2222", Created: now.Add(-5 * time.Minute), Stopped: now.Add(-2 * time.Minute),
+		})
+		refreshBoard()
+		be.s.SweepCIHealth(be.ctx)
+		if n := notifCount(); n != 1 || !hasKey() {
+			t.Fatalf("2 consecutive fails: notifs=%d hasKey=%v", n, hasKey())
+		}
+
+		// 1h later, 3rd failing push: deduped within 6h (still 1).
+		be.setClock(be.clockNow().Add(time.Hour))
+		now = be.clockNow()
+		rf.runs = append(rf.runs, ActionRun{
+			ID: 3, Index: 3, WorkflowID: "ci.yml", PrettyRef: "main", Event: "push", Status: "failure", CommitSHA: "ccc3333", Created: now.Add(-5 * time.Minute), Stopped: now.Add(-2 * time.Minute),
+		})
+		refreshBoard()
+		be.s.SweepCIHealth(be.ctx)
+		if n := notifCount(); n != 1 {
+			t.Fatalf("3rd fail within 6h: notifs=%d, want 1", n)
+		}
+
+		// 4th push is currently running: key must be HELD (not cleared prematurely).
+		rf.runs = append(rf.runs, ActionRun{
+			ID: 4, Index: 4, WorkflowID: "ci.yml", PrettyRef: "main", Event: "push", Status: "running", CommitSHA: "ddd4444", Created: now.Add(-time.Minute),
+		})
+		refreshBoard()
+		be.s.SweepCIHealth(be.ctx)
+		if !hasKey() {
+			t.Fatalf("main_red key was cleared while a new push was still running")
+		}
+
+		// 4th push fails: still deduped within 6h (still 1).
+		rf.runs[len(rf.runs)-1].Status = "failure"
+		rf.runs[len(rf.runs)-1].Stopped = now
+		refreshBoard()
+		be.s.SweepCIHealth(be.ctx)
+		if n := notifCount(); n != 1 {
+			t.Fatalf("4th fail within 6h after running: notifs=%d, want 1", n)
+		}
+
+		// Past 6h: re-notifies (2).
+		be.setClock(be.clockNow().Add(ciNotifyEvery))
+		refreshBoard()
+		be.s.SweepCIHealth(be.ctx)
+		if n := notifCount(); n != 2 {
+			t.Fatalf("after 6h: notifs=%d, want 2", n)
+		}
+
+		// Forge unread (slow forge with stale snapshot): must keep key and not notify again.
+		be.setClock(be.clockNow().Add(ciNotifyEvery + time.Hour))
+		ciDoctorBudgets.Snapshot = 150 * time.Millisecond
+		be.s.Forges = &slowRuns{actionsForge: &actionsForge{shipForge: be.sg}, delay: 500 * time.Millisecond}
+		be.s.SweepCIHealth(be.ctx)
+		if n := notifCount(); n != 2 || !hasKey() {
+			t.Fatalf("unread forge: notifs=%d hasKey=%v, want 2 and true", n, hasKey())
+		}
+		waitBoard()
+		be.s.Forges = rf
+		ciDoctorBudgets.Snapshot = 20 * time.Second
+
+		// Main turns green: key is auto-cleared immediately (even < 6h since last notice).
+		now = be.clockNow()
+		rf.runs = append(rf.runs, ActionRun{
+			ID: 5, Index: 5, WorkflowID: "ci.yml", PrettyRef: "main", Event: "push", Status: "success", CommitSHA: "eee5555", Created: now.Add(-5 * time.Minute), Stopped: now.Add(-time.Minute),
+		})
+		refreshBoard()
+		be.s.SweepCIHealth(be.ctx)
+		if hasKey() {
+			t.Fatalf("main_red key was not auto-cleared when main turned green")
+		}
+
+		// New persistent failure immediately notifies (3).
+		be.setClock(be.clockNow().Add(40 * time.Minute))
+		now = be.clockNow()
+		rf.runs = append(rf.runs, ActionRun{
+			ID: 6, Index: 6, WorkflowID: "ci.yml", PrettyRef: "main", Event: "push", Status: "failure", CommitSHA: "fff6666", Created: now.Add(-35 * time.Minute), Stopped: now.Add(-31 * time.Minute),
+		})
+		refreshBoard()
+		be.s.SweepCIHealth(be.ctx)
+		if n := notifCount(); n != 3 {
+			t.Fatalf("new persistent red after recovery: notifs=%d, want 3", n)
+		}
+
+		var issuesAfter int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM issues`).Scan(&issuesAfter); err != nil {
+			t.Fatal(err)
+		}
+		if issuesAfter != issuesBefore {
+			t.Errorf("SweepCIHealth filed %d unexpected issues", issuesAfter-issuesBefore)
 		}
 	})
 }

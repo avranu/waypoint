@@ -64,6 +64,9 @@ type CIDoctor struct {
 	// forgeUnread: the forge's runs and jobs weren't read this time, so
 	// what the pool's numbers say is old or empty.
 	forgeUnread bool
+	// offlineRunners are the registered agent runner IDs currently offline;
+	// SweepCIHealth holds their dedupe keys until they return online (WP-2237).
+	offlineRunners []int64
 }
 
 // CIUrgentLane tells how to put a fix for stuck CI on the urgent lane. The
@@ -89,15 +92,16 @@ type CIBottleneck struct {
 
 // CIFinding is something wrong, or worth a look, and what to do about it.
 type CIFinding struct {
-	Level  string `json:"level"` // problem, warn, info
-	Kind   string `json:"kind"`  // line_stalled, front_waiting, round_long, needs_person, gave_up, armed_no_babysitter, green_unarmed_draft, main_red, main_advisories, unreliable_job, near_limit, queue_long, runners_busy, pool, host_no_progress, pool_no_progress, host_slow, job_time_limit
-	Repo   string `json:"repo,omitempty"`
-	PR     int    `json:"pr,omitempty"`
-	Title  string `json:"title"`
-	Detail string `json:"detail,omitempty"`
-	Next   string `json:"next,omitempty"` // the command or click that deals with it
-	URL    string `json:"url,omitempty"`
-	key    string
+	Level      string `json:"level"` // problem, warn, info
+	Kind       string `json:"kind"`  // line_stalled, front_waiting, round_long, needs_person, gave_up, armed_no_babysitter, green_unarmed_draft, main_red, main_advisories, unreliable_job, near_limit, queue_long, runners_busy, pool, host_no_progress, pool_no_progress, host_slow, job_time_limit, runner_offline
+	Repo       string `json:"repo,omitempty"`
+	PR         int    `json:"pr,omitempty"`
+	Title      string `json:"title"`
+	Detail     string `json:"detail,omitempty"`
+	Next       string `json:"next,omitempty"` // the command or click that deals with it
+	URL        string `json:"url,omitempty"`
+	key        string
+	skipNotify bool // shown in wp ci doctor, held back from SweepCIHealth until persistent (WP-2237)
 }
 
 // CIDoctorPool is how the shared runners keep up.
@@ -294,6 +298,10 @@ type CIMain struct {
 	// deploy waits for (WP-1660): the tip is released and deployed.
 	OnlyAdvisories bool `json:"only_advisories,omitempty"`
 	Runs           int  `json:"runs_24h"`
+	// ConsecutiveRed and RedSince track how long the branch has stayed
+	// persistently red across consecutive push commits (WP-2237).
+	ConsecutiveRed int        `json:"consecutive_red,omitempty"`
+	RedSince       *time.Time `json:"red_since,omitempty"`
 	// SchedAdvRun is the newest finished schedule or workflow_dispatch run of
 	// the branch, when it is newer than Run and its advisories job failed:
 	// the daily run is the one that finds a new advisory on a quiet branch
@@ -560,6 +568,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 	}
 	var limits CIDoctor
 	var runnerFindings []CIFinding
+	var offlineRunners []int64
 	side(func() { // lines first: the jobs, the CI work and the mains read them
 		t.step(s, ctx, "lines", "the merge lines", bud.Lines, func(c context.Context) error {
 			return s.doctorLines(c, d, now, visibleIn(c), hist)
@@ -613,7 +622,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 	side(func() {
 		t.step(s, ctx, "runners", "the hosts' runs", bud.Runners, func(c context.Context) error {
 			var err error
-			runnerFindings, err = s.doctorRunnerFindings(c, d.Pool, now, shown(c))
+			runnerFindings, offlineRunners, err = s.doctorRunnerFindings(c, actor, d.Pool, now, shown(c))
 			return err
 		})
 	})
@@ -632,6 +641,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 		})
 	})
 	wg.Wait()
+	d.offlineRunners = offlineRunners
 	d.Findings = append(d.Findings, limits.Findings...)
 
 	if roleErr != nil {
@@ -1873,6 +1883,7 @@ func doctorMains(d *CIDoctor, snap *ciSnapshot, now time.Time, visible func(int6
 			m := CIMain{ForgeID: r.ref.forge.ID, Repo: r.ref.repo, Branch: branch}
 			found := false
 			var sched ActionRun
+			var pushes []ActionRun
 			for _, run := range r.hist.runs {
 				if run.PrettyRef == branch && (run.Event == "schedule" || run.Event == "workflow_dispatch") &&
 					(run.Status == "success" || run.Status == "failure") && run.Index > sched.Index {
@@ -1881,6 +1892,7 @@ func doctorMains(d *CIDoctor, snap *ciSnapshot, now time.Time, visible func(int6
 				if run.Event != "push" || run.PrettyRef != branch {
 					continue
 				}
+				pushes = append(pushes, run)
 				if validTime(run.Created) && now.Sub(run.Created) < 24*time.Hour {
 					m.Runs++
 					if run.Status == "failure" || run.Status == "cancelled" {
@@ -1898,6 +1910,36 @@ func doctorMains(d *CIDoctor, snap *ciSnapshot, now time.Time, visible func(int6
 					tasks = append(tasks, k.ActionTask)
 				}
 				m.OnlyAdvisories = m.Status == "failure" && onlyAdvisoriesFailed(tasks, m.Run)
+				if (m.Status == "failure" || m.Status == "cancelled") && !m.OnlyAdvisories {
+					slices.SortFunc(pushes, func(a, b ActionRun) int { return stdcmp.Compare(b.Index, a.Index) })
+					var lastRedSHA string
+					for _, run := range pushes {
+						if run.Status == "skipped" {
+							continue
+						}
+						if run.Status == "failure" || run.Status == "cancelled" {
+							if run.Status == "failure" && onlyAdvisoriesFailed(tasks, run.Index) {
+								if run.CommitSHA == "" || run.CommitSHA != lastRedSHA {
+									break
+								}
+								continue
+							}
+							if run.CommitSHA == "" || run.CommitSHA != lastRedSHA {
+								m.ConsecutiveRed++
+								lastRedSHA = run.CommitSHA
+							}
+							if at := runRedAt(run); validTime(at) && (m.RedSince == nil || at.Before(*m.RedSince)) {
+								t := at
+								m.RedSince = &t
+							}
+							continue
+						}
+						if run.CommitSHA != "" && run.CommitSHA == lastRedSHA {
+							continue
+						}
+						break
+					}
+				}
 				if sched.Index > m.Run && slices.ContainsFunc(tasks, func(t ActionTask) bool {
 					return t.RunNumber == sched.Index && t.Name == advisoriesJob && t.Status == "failure"
 				}) {
@@ -2190,7 +2232,9 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 			add(CIFinding{Level: "problem", Kind: "main_red", Repo: m.Repo,
 				Title:  fmt.Sprintf("%s %s's latest push run #%d (%s) ended %s %s ago", m.Repo, m.Branch, m.Run, short(m.SHA), m.Status, ShortDuration(now.Sub(m.At))),
 				Detail: detail,
-				Next:   fmt.Sprintf("wp ci log --repo %s --run %d", m.Repo, m.Run), URL: m.URL})
+				Next:   fmt.Sprintf("wp ci log --repo %s --run %d", m.Repo, m.Run), URL: m.URL,
+				key:        mainRedFindingKey(m.ForgeID, m.Repo, m.Branch),
+				skipNotify: !mainRedPersistent(m, now)})
 		}
 	}
 	// Ends on a red base that no red main above carries: its latest push run
@@ -2436,10 +2480,46 @@ func onlyAdvisoriesFailed(tasks []ActionTask, run int64) bool {
 	return failed
 }
 
+const (
+	mainRedPersistAfter  = 30 * time.Minute
+	mainRedPersistPushes = 2
+)
+
+func mainRedFindingKey(forgeID int64, repo, branch string) string {
+	return fmt.Sprintf("main_red:%d:%s:%s", forgeID, strings.ToLower(repo), branch)
+}
+
+func runRedAt(r ActionRun) time.Time {
+	if validTime(r.Stopped) {
+		return r.Stopped
+	}
+	return r.Created
+}
+
+// mainRedPersistent reports whether a red base branch has stayed broken long
+// enough (>= 2 consecutive failing pushes or red >= 30m) to notify admins
+// (WP-2237).
+func mainRedPersistent(m CIMain, now time.Time) bool {
+	if m.OnlyAdvisories || (m.Status != "failure" && m.Status != "cancelled") {
+		return false
+	}
+	if m.ConsecutiveRed >= mainRedPersistPushes {
+		return true
+	}
+	since := m.At
+	if m.RedSince != nil {
+		since = *m.RedSince
+	}
+	return validTime(since) && now.Sub(since) >= mainRedPersistAfter
+}
+
 func mainRedDetail(m CIMain) string {
 	runs := fmt.Sprintf("%d of %d %s push runs in the last day failed or were cancelled.", m.Red24h, m.Runs, m.Branch)
 	if m.Runs == 0 {
 		runs = fmt.Sprintf("No %s push run in the last day: nothing has merged since.", m.Branch)
+	}
+	if m.ConsecutiveRed >= mainRedPersistPushes {
+		runs = fmt.Sprintf("%d consecutive %s push runs failed or were cancelled. %s", m.ConsecutiveRed, m.Branch, runs)
 	}
 	return runs + " Until one passes, its tip isn't released or deployed."
 }
