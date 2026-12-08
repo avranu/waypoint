@@ -537,8 +537,6 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		status, msg = statusClientClosed, "the request was cancelled"
 	case errors.As(err, &ie):
 		status, msg = http.StatusBadRequest, ie.Msg
-	case errors.Is(err, core.ErrRunnerRemoved):
-		status, msg = http.StatusGone, "runner was removed"
 	case errors.Is(err, core.ErrNotFound):
 		status, msg = http.StatusNotFound, err.Error()
 	case errors.Is(err, core.ErrUnauthorized):

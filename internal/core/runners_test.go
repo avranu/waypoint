@@ -856,18 +856,20 @@ func TestRunnerPollStaggersUpgradeDrains(t *testing.T) {
 	}
 }
 
-// WP-2227: RunnerPoll returns ErrRunnerRemoved only when the runner row was
-// genuinely deleted from the DB, never on a canceled context or another user's
-// runner.
+// WP-2227: RunnerPoll returns ErrRunnerRemoved when the runner row is absent
+// for the caller (deleted or owned by another user, keeping responses uniform
+// so IDs cannot be probed), and never masks a canceled context as ErrNotFound
+// or ErrRunnerRemoved.
 func TestRunnerPollRemovalAndCancellation(t *testing.T) {
 	e := newEnv(t)
 	bob := e.user("bob", false)
 	r := e.runner(e.admin, "chiron", nil)
 
-	// Another user polling someone else's runner gets plain ErrNotFound, not ErrRunnerRemoved.
+	// Another user polling someone else's runner gets the same ErrRunnerRemoved
+	// as a missing ID (no existence oracle).
 	zero := 0.0
-	if _, err := e.s.RunnerPoll(e.ctx, bob, RunnerPoll{Runner: r.ID, Wait: &zero}); !errors.Is(err, ErrNotFound) || errors.Is(err, ErrRunnerRemoved) {
-		t.Fatalf("other user poll: got %v, want plain ErrNotFound (not ErrRunnerRemoved)", err)
+	if _, err := e.s.RunnerPoll(e.ctx, bob, RunnerPoll{Runner: r.ID, Wait: &zero}); !errors.Is(err, ErrRunnerRemoved) || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("other user poll: got %v, want ErrRunnerRemoved (wrapping ErrNotFound)", err)
 	}
 
 	// A canceled context (e.g. server shutdown during deploy) must return

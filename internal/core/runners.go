@@ -628,11 +628,12 @@ func launchesSession(kind string) bool {
 	return kind == JobAutopilot || kind == JobAutopilotStart || kind == JobSession
 }
 
-// ErrRunnerRemoved means a polling runner's row no longer exists in the DB
-// (it was deleted in Waypoint). Mapped to HTTP 410 Gone with code
-// "runner_removed" so runners can distinguish confirmed deletion from a
-// transient or proxy 404 (WP-2227).
-var ErrRunnerRemoved = fmt.Errorf("runner removed: %w", ErrNotFound)
+// ErrRunnerRemoved means a polling runner's row does not exist for the caller
+// (deleted in Waypoint or not owned by them). Mapped to HTTP 404 with JSON
+// code "runner_removed" so current runners distinguish confirmed removal from
+// transient/proxy 404s, pre-change runners still stop on 404, and non-owners
+// cannot distinguish missing IDs from other users' runners (WP-2227).
+var ErrRunnerRemoved = fmt.Errorf("runner %w", ErrNotFound)
 
 // Poll holds up to 30 seconds for a job this runner may take. It is also
 // the heartbeat: a runner that polled in the last 90 seconds is online.
@@ -651,7 +652,7 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 		return nil, err
 	}
 	if r.Owner.ID != actor.User.ID {
-		return nil, notFound("runner")
+		return nil, ErrRunnerRemoved
 	}
 	if err := s.runnerSeen(ctx, actor, r, in); err != nil {
 		return nil, err

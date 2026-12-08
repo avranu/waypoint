@@ -1074,23 +1074,6 @@ func TestRunnerRestartSystemd(t *testing.T) {
 	onlineWait = 0
 	t.Cleanup(func() { sysRun, onlineWait = oldRun, oldWait })
 
-	// Rejects flags that could alter settings or target arbitrary units.
-	for _, bad := range [][]string{
-		{"--allow", "/tmp"},
-		{"--env", "FOO"},
-		{"--unit", "sshd.service"},
-		{"other.service"},
-	} {
-		var out, errb bytes.Buffer
-		c := &cli{out: &out, err: &errb}
-		if err := cmdRunnerRestart(c, bad); err == nil {
-			t.Errorf("wp runner restart %v succeeded, want usage error", bad)
-		}
-	}
-	if len(calls) != 0 {
-		t.Fatalf("rejected args still ran sysRun: %v", calls)
-	}
-
 	// Fails cleanly when the unit is not installed.
 	var out, errb bytes.Buffer
 	c := &cli{out: &out, err: &errb}
@@ -1101,7 +1084,8 @@ func TestRunnerRestartSystemd(t *testing.T) {
 		t.Fatalf("uninstalled restart ran sysRun: %v", calls)
 	}
 
-	// Write an installed unit and ensure restart invokes ONLY systemctl --user restart waypoint-runner.service
+	// Write an installed unit and ensure restart rejects configuration/unit flags
+	// even when installed, invokes ONLY systemctl --user restart waypoint-runner.service
 	// without touching the unit file, and checks online status when logged in.
 	e := newEnv(t)
 	me := e.runnerUser("robin")
@@ -1115,6 +1099,25 @@ func TestRunnerRestartSystemd(t *testing.T) {
 	}
 	if err := os.WriteFile(unitFile, []byte(unit), 0o644); err != nil {
 		t.Fatal(err)
+	}
+
+	for _, bad := range [][]string{
+		{"--allow", "/tmp"},
+		{"--env", "FOO"},
+		{"--unit", "sshd.service"},
+		{"other.service"},
+	} {
+		out.Reset()
+		errb.Reset()
+		c := &cli{dir: e.dir, out: &out, err: &errb}
+		if err := cmdRunnerRestart(c, bad); err == nil {
+			t.Errorf("wp runner restart %v succeeded, want usage error", bad)
+		} else if strings.Contains(err.Error(), "isn't installed") {
+			t.Errorf("wp runner restart %v failed with uninstalled error instead of flag rejection: %v", bad, err)
+		}
+	}
+	if len(calls) != 0 {
+		t.Fatalf("rejected args still ran sysRun: %v", calls)
 	}
 
 	out.Reset()

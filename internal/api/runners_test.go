@@ -448,10 +448,11 @@ func TestRunnerGatewayBodyCapIsTheJobs(t *testing.T) {
 	}
 }
 
-// WP-2227: POST /api/v1/runner/poll returns HTTP 410 Gone with code
-// "runner_removed" when the runner row was deleted, while polling another
-// user's runner still returns plain 404 without code "runner_removed".
-func TestRunnerPollRemovedReturns410Code(t *testing.T) {
+// WP-2227: POST /api/v1/runner/poll returns HTTP 404 with code "runner_removed"
+// both when the runner row was deleted and when polled by another user (uniform
+// response: preserves pre-change 404 runner shutdown and avoids an ID existence
+// oracle, while distinguishing Waypoint removal from proxy 404s).
+func TestRunnerPollRemovedReturnsCode(t *testing.T) {
 	ts, svc := setup(t)
 	ctx := context.Background()
 	mk := func(name string, admin bool) (*core.Actor, *client) {
@@ -474,22 +475,20 @@ func TestRunnerPollRemovedReturns410Code(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Cross-user poll stays plain 404 without runner_removed code.
-	code, raw := bc.do("POST", "/api/v1/runner/poll", map[string]any{"runner": r.ID, "wait": 0})
+	// Cross-user poll returns identical 404 + code "runner_removed" (no existence oracle).
+	otherCode, otherRaw := bc.do("POST", "/api/v1/runner/poll", map[string]any{"runner": r.ID, "wait": 0})
 	var body map[string]string
-	_ = json.Unmarshal(raw, &body)
-	if code != http.StatusNotFound || body["code"] == "runner_removed" {
-		t.Fatalf("bob polling robin's runner: %d %s", code, raw)
+	_ = json.Unmarshal(otherRaw, &body)
+	if otherCode != http.StatusNotFound || body["code"] != "runner_removed" || body["error"] != "runner not found" {
+		t.Fatalf("bob polling robin's runner: %d %s", otherCode, otherRaw)
 	}
 
-	// Delete the runner and poll again -> 410 Gone + code "runner_removed".
+	// Delete the runner and poll again -> identical 404 + code "runner_removed".
 	if err := svc.DeleteRunner(ctx, robin, r.ID); err != nil {
 		t.Fatal(err)
 	}
-	code, raw = rc.do("POST", "/api/v1/runner/poll", map[string]any{"runner": r.ID, "wait": 0})
-	body = nil
-	_ = json.Unmarshal(raw, &body)
-	if code != http.StatusGone || body["code"] != "runner_removed" || body["error"] == "" {
-		t.Fatalf("poll deleted runner: got %d %s, want 410 with code=runner_removed", code, raw)
+	delCode, delRaw := rc.do("POST", "/api/v1/runner/poll", map[string]any{"runner": r.ID, "wait": 0})
+	if delCode != otherCode || string(delRaw) != string(otherRaw) {
+		t.Fatalf("deleted poll (%d %s) differs from cross-user poll (%d %s)", delCode, delRaw, otherCode, otherRaw)
 	}
 }

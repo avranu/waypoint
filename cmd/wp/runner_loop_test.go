@@ -559,4 +559,47 @@ func TestRunnerConfirmedRemovalAndFatalExitCode(t *testing.T) {
 			t.Fatalf("runner did not exit on fatal 403:\n%s", out.String())
 		}
 	})
+
+	t.Run("finish 404 returns immediately and frees job slot", func(t *testing.T) {
+		e := newEnv(t)
+		me := e.runnerUser("robin")
+		dir := t.TempDir()
+		ctx := context.Background()
+		target, _ := url.Parse(e.url)
+		proxy := httputil.NewSingleHostReverseProxy(target)
+
+		var finishCalls atomic.Int32
+		front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/finish") {
+				finishCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"job not found"}`))
+				return
+			}
+			proxy.ServeHTTP(w, r)
+		}))
+		defer front.Close()
+		t.Setenv("WAYPOINT_SERVER", front.URL)
+
+		if _, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", AllowedDirs: []string{dir}}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("true", dir)}); err != nil {
+			t.Fatal(err)
+		}
+
+		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		var out syncBuffer
+		if err := runRunner(rctx, &cli{dir: e.dir, out: &out, err: &out}, runnerOpts{Name: "box", Allow: []string{dir}, MaxJobs: 1, Once: true, PollWait: 0, NoUsageSync: true, NoPrep: true, NoAutoUpdate: true, CacheDir: t.TempDir()}); err != nil {
+			t.Fatalf("runRunner: %v\n%s", err, out.String())
+		}
+		if got := finishCalls.Load(); got != 1 {
+			t.Errorf("finish calls = %d, want 1 (must not retry permanent 404)", got)
+		}
+		if !strings.Contains(out.String(), "won't take the report") {
+			t.Errorf("expected fatal report log, got:\n%s", out.String())
+		}
+	})
 }

@@ -338,11 +338,16 @@ func (p *runnerProc) logf(format string, a ...any) {
 	fmt.Fprintf(p.c.out, "%s %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, a...))
 }
 
-// fatal: errors a retry won't fix (bad request, signed out, not allowed).
-// HTTP 404 is intentionally not fatal: proxies and restarting servers can emit
-// transient 404s; confirmed runner deletion uses HTTP 410 Gone with code
-// "runner_removed" (WP-2227).
+// fatal: errors a retry won't fix (bad request, signed out, not allowed, not found).
 func fatal(err error) bool {
+	var ae *apiError
+	return errors.As(err, &ae) && (ae.status == 400 || ae.status == 401 || ae.status == 403 || ae.status == 404)
+}
+
+// pollFatal: poll errors a retry won't fix (bad request, signed out, not allowed).
+// HTTP 404 is intentionally excluded: proxies and restarting servers can emit
+// transient 404s; confirmed runner deletion uses code "runner_removed" (WP-2227).
+func pollFatal(err error) bool {
 	var ae *apiError
 	return errors.As(err, &ae) && (ae.status == 400 || ae.status == 401 || ae.status == 403)
 }
@@ -354,14 +359,14 @@ func isRunnerRemoved(err error) bool {
 		return true
 	}
 	var ae *apiError
-	return errors.As(err, &ae) && (ae.status == http.StatusGone || ae.status == http.StatusNotFound) && ae.code == "runner_removed"
+	return errors.As(err, &ae) && (ae.status == http.StatusNotFound || ae.status == http.StatusGone) && ae.code == "runner_removed"
 }
 
 // confirmedRemoved reports whether err confirms that this runner was deleted
-// in Waypoint. Current servers answer HTTP 410 Gone with code "runner_removed".
-// For older/rolled-back servers that still return HTTP 404 with error
-// "runner not found", re-verify via GET /api/v1/runners before stopping so a
-// transient or proxy 404 never shuts the runner down (WP-2227).
+// in Waypoint. Current servers answer HTTP 404 with code "runner_removed".
+// For older/rolled-back servers that return HTTP 404 with error "runner not found"
+// and no code, re-verify via GET /api/v1/runners before stopping so a transient
+// or proxy 404 never shuts the runner down (WP-2227).
 func (p *runnerProc) confirmedRemoved(ctx context.Context, err error) bool {
 	if isRunnerRemoved(err) {
 		return true
@@ -677,7 +682,7 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 				err = nil
 				break
 			}
-			if fatal(err) {
+			if pollFatal(err) {
 				break
 			}
 			p.logf("Can't reach %s (%v); trying again in %s. Running jobs carry on.", p.c.server(), err, delay)
