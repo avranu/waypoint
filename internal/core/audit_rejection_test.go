@@ -334,18 +334,50 @@ func TestNonClaudeSessionModelRegistrationAndSpoofingGuards(t *testing.T) {
 	ag := *re.admin
 	ag.Agent = "google/antigravity"
 
-	// 1. EnsureCLISessionWithModel records model + embedded effort on creation
-	// and lets gemini-4-neon-high reject grok-4.7-high.
-	sid := re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-cli-1", "devhost", "antigravity", "/repo", "gemini-4-neon-high", "")
-	if sid == 0 {
+	// 1. A session the CLI headers create gets no model from them, however
+	// strong the claim, and a later prompt hook can't fill it either: only the
+	// harness's own hooks establish a model (WP-2036, WP:R-569).
+	spoof := re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-spoof", "devhost", "antigravity", "/repo", "claude-fable-5-2", "max")
+	if spoof == 0 {
 		t.Fatal("EnsureCLISessionWithModel returned 0")
 	}
 	var stored string
-	if err := re.s.db.R.QueryRow(`SELECT model FROM agent_sessions WHERE id = ?`, sid).Scan(&stored); err != nil {
+	if err := re.s.db.R.QueryRow(`SELECT model FROM agent_sessions WHERE id = ?`, spoof).Scan(&stored); err != nil {
 		t.Fatal(err)
 	}
-	if stored != "gemini-4-neon-high" {
-		t.Fatalf("stored model = %q, want gemini-4-neon-high", stored)
+	if stored != "" {
+		t.Fatalf("header-created session stored model %q, want none", stored)
+	}
+	re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-spoof", "devhost", "antigravity", "/repo", "claude-fable-5-2", "")
+	if _, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
+		hook("devhost", "agy-spoof", "UserPromptSubmit", func(ev *HookEvent) {
+			ev.CLI = "antigravity"
+			ev.Model = "claude-fable-5-2"
+			ev.Prompt = "spoof"
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	agSpoof := ag
+	agSpoof.Session = spoof
+	if err := re.reject(&agSpoof, 1, "a.go:1"); err == nil || !strings.Contains(err.Error(), "doesn't know which model") {
+		t.Fatalf("header-claimed fable rejected grok-4.7-high: err = %v", err)
+	}
+
+	// A session its SessionStart hook created with gemini-4-neon-high ranks as
+	// that, and the CLI headers for it don't change it.
+	res0, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
+		hook("devhost", "agy-cli-1", "SessionStart", func(ev *HookEvent) {
+			ev.CLI = "antigravity"
+			ev.Model = "gemini-4-neon-high"
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-cli-1", "devhost", "antigravity", "/repo", "gemini-4-neon-high", "")
+	if sid != res0.Session {
+		t.Fatalf("EnsureCLISessionWithModel = %d, want the hook's session %d", sid, res0.Session)
 	}
 	ag.Session = sid
 	if err := re.reject(&ag, 1, "a.go:1"); err != nil {
@@ -427,6 +459,14 @@ func TestNonClaudeSessionModelRegistrationAndSpoofingGuards(t *testing.T) {
 	reOpus := newRejectionEnv(t, "claude-opus-5-5-high")
 	codex := *reOpus.admin
 	codex.Agent = "openai/codex"
+	if _, err := reOpus.s.SessionHook(reOpus.ctx, &codex, []HookEvent{
+		hook("devhost", "codex-1", "SessionStart", func(ev *HookEvent) {
+			ev.CLI = "codex"
+			ev.Model = "gpt-5.2-codex"
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	csid := reOpus.s.EnsureCLISessionWithModel(reOpus.ctx, &codex, "codex-1", "devhost", "codex", "/repo", "gpt-5.2-codex", "low")
 	codex.Session = csid
 	if err := reOpus.reject(&codex, 1, "a.go:1"); err == nil || !strings.Contains(err.Error(), "low effort is below high") {

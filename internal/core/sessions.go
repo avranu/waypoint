@@ -352,13 +352,14 @@ func (s *Service) EnsureCLISession(ctx context.Context, actor *Actor, cliID, mac
 	return s.EnsureCLISessionWithModel(ctx, actor, cliID, machine, cliName, cwd, "", "")
 }
 
-// EnsureCLISessionWithModel is EnsureCLISession with the session's observed
-// model and reasoning effort (from X-Waypoint-Model / X-Waypoint-Effort,
-// extracted by the CLI from the local harness transcript; WP-2228). New
-// sessions store the initial model and reasoning effort; existing sessions
-// only accept a weaker model (downgrade) or fill an empty model on a
-// non-Claude session before its first Stop event, preserving WP-2036's
-// anti-spoofing guarantees.
+// EnsureCLISessionWithModel is EnsureCLISession with the model and reasoning
+// effort the CLI read from the local harness transcript (X-Waypoint-Model /
+// X-Waypoint-Effort; WP-2228). The headers come from the agent's own wp
+// process, so they may only lower what a session ranks as, never establish
+// it (WP-2036, WP:R-569): a header model replaces a known model only when it
+// is weaker, and a session this call creates keeps an empty model, locked
+// with model_unknown so a later hook can't fill it either. Efforts are only
+// recorded, and rejecterModel takes the lowest, so they can't raise rank.
 func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, cliID, machine, cliName, cwd, model, effort string) int64 {
 	if actor == nil || actor.User == nil || actor.User.ID == 0 || !actor.IsAgent() {
 		return 0
@@ -401,25 +402,14 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 	at := now.UnixMilli()
 	agent := agentLabel(actor, cliName)
 	err := s.write(ctx, actor, func(t *tx) error {
-		var existingCLI, existingModel, existingState string
-		if err := t.QueryRowContext(ctx, `SELECT id, cli, model, state FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`, actor.User.ID, machine, cliID).Scan(&id, &existingCLI, &existingModel, &existingState); err == nil && id != 0 {
+		var existingCLI, existingModel string
+		if err := t.QueryRowContext(ctx, `SELECT id, cli, model FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`, actor.User.ID, machine, cliID).Scan(&id, &existingCLI, &existingModel); err == nil && id != 0 {
 			recordedModel = existingModel
 			sets := []string{"last_seen_at = max(last_seen_at, ?)", "ended_at = NULL", "state = 'working'"}
 			args := []any{at}
 			obsModel := false
-			if model != "" && model != existingModel && existingCLI != "claude" {
-				allow := false
-				switch {
-				case existingModel != "":
-					allow = weakerRejecter(currentVersion(strength.Parse(model, "")), currentVersion(strength.Parse(existingModel, "")))
-				case existingCLI != "" && existingCLI != "claude" && existingState == string(SessionWorking):
-					locked, err := found(t.QueryRowContext(ctx, `SELECT 1 FROM session_observed WHERE session_id = ? AND kind = 'model_unknown' LIMIT 1`, id))
-					if err != nil {
-						return err
-					}
-					allow = !locked
-				}
-				if allow {
+			if model != "" && model != existingModel && existingModel != "" && existingCLI != "" && existingCLI != "claude" {
+				if weakerRejecter(currentVersion(strength.Parse(model, "")), currentVersion(strength.Parse(existingModel, ""))) {
 					sets = append(sets, "model = ?")
 					args = append(args, model)
 					recordedModel = model
@@ -453,19 +443,18 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 			capHit = true
 			return nil
 		}
-		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, model, cwd, state, started_at, last_seen_at, kind, started_server, started_wp)
-			VALUES (?,?,?,?,?,?,?,'working',?,?,?, ?,?)`,
-			actor.User.ID, machine, cliID, cliName, agent, model, cwd, at, at, SessionYours, s.cfg.Version, actor.ClientVersion)
+		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind, started_server, started_wp)
+			VALUES (?,?,?,?,?,?,'working',?,?,?, ?,?)`,
+			actor.User.ID, machine, cliID, cliName, agent, cwd, at, at, SessionYours, s.cfg.Version, actor.ClientVersion)
 		if err != nil {
 			return err
 		}
 		id, _ = res.LastInsertId()
-		recordedModel = model
 		src := "cli:" + cliName
-		if model != "" {
-			if err := s.observeValue(ctx, t, id, at, "model", model, src, map[string]string{}); err != nil {
-				return err
-			}
+		// A header-created session has no model Waypoint can trust; lock it
+		// so neither this header nor a later prompt/Stop hook can claim one.
+		if err := s.observeValue(ctx, t, id, at, "model_unknown", "cli", src, nil); err != nil {
+			return err
 		}
 		if effort != "" {
 			if err := s.observeValue(ctx, t, id, at, "effort", effort, src, nil); err != nil {
@@ -475,7 +464,7 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 		}
 		t.emit(sessionEvent(EvSessionStarted, &AgentSession{
 			ID: id, userID: actor.User.ID, Machine: machine, CLIID: cliID, CLI: cliName,
-			Agent: agent, Model: model, Cwd: cwd, State: SessionWorking, Kind: SessionYours,
+			Agent: agent, Cwd: cwd, State: SessionWorking, Kind: SessionYours,
 		}, nil))
 		return nil
 	})

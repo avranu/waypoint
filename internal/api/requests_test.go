@@ -373,3 +373,39 @@ func TestCreateRequestRejectsReservedAutoToolUseID(t *testing.T) {
 		t.Fatalf("reserved auto: tool_use_ids filed requests: %d %d", code, page.Total)
 	}
 }
+
+// A non-Claude harness's hook POST carries its session headers, yet its
+// SessionStart still creates the session and records the hook's model; a
+// model claimed only in X-Waypoint-Model never becomes a session's model
+// (WP-2228, WP-2036).
+func TestNonClaudeSessionModelComesFromHooksNotHeaders(t *testing.T) {
+	e := newReqEnv(t)
+	agy := &reqClient{t: t, base: e.ts, token: e.agent.token, headers: map[string]string{
+		"X-Waypoint-Machine": "box", "X-Waypoint-Session": "agy-1", "X-Waypoint-Session-CLI": "antigravity",
+		"X-Waypoint-Model": "claude-fable-5-2",
+	}}
+	var res core.HookResult
+	if code := agy.json("POST", "/api/v1/sessions/hook", map[string]any{"events": []map[string]any{
+		{"event": "SessionStart", "session_id": "agy-1", "machine": "box", "cwd": "/work/app", "cli": "antigravity", "model": "gemini-4-neon-high"},
+	}}, &res); code != 200 || res.Session == 0 {
+		t.Fatalf("hook: %d %+v", code, res)
+	}
+	agy.headers["X-Waypoint-Session"] = "agy-2"
+	if code, b := agy.do("POST", "/api/v1/issues", map[string]any{"project": e.project.Key, "title": "Spoof", "status": "Backlog"}); code != 200 && code != 201 {
+		t.Fatalf("create issue: %d %s", code, b)
+	}
+	page, err := e.svc.ListAgentSessions(context.Background(), e.robin, core.AgentSessionQuery{Machine: "box"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	models := map[string]string{}
+	for _, s := range page.Sessions {
+		models[s.CLIID] = s.Model
+	}
+	if models["agy-1"] != "gemini-4-neon-high" {
+		t.Errorf("hook-started session model = %q, want gemini-4-neon-high", models["agy-1"])
+	}
+	if m, ok := models["agy-2"]; !ok || m != "" {
+		t.Errorf("header-created session model = %q (present %v), want an empty model", m, ok)
+	}
+}
