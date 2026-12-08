@@ -53,17 +53,24 @@ func TestDecideRoundNeverStrands(t *testing.T) {
 															if state == RoundRunning && ended && (!runOpen || (check == checkAbsent && !prOpen)) && out.Do != doEnd {
 																t.Fatalf("a running round of an ended session isn't ended: %s", name())
 															}
-															if state == RoundPending && !carried && (!runOpen || !prOpen) && out.Do != doEnd {
+															pendingAudit := (in.pendingCleanAudit() || in.pendingLiveAudit()) && (runOpen || in.endedFree())
+															if state == RoundPending && !carried && (!runOpen || !prOpen) && !pendingAudit && out.Do != doEnd {
 																t.Fatalf("a pending round nobody carries isn't ended: %s", name())
 															}
 															if waypoints && (out.Do == doNothing || out.Do == doFinish) {
 																t.Fatalf("an open run with no pull request is left alone or finished: %s", name())
 															}
-															if unshipped && !runOpen && (state == RoundPending || state == RoundRunning) && out.Do != doEnd {
+															if unshipped && !runOpen && (state == RoundPending || state == RoundRunning) && !pendingAudit && out.Do != doEnd {
 																t.Fatalf("a round of a held ship whose run ended stays %s: %s", state, name())
 															}
-															if !runOpen && (over || (state == RoundDone && in.reviewed())) && unshipped && !prOpen && out.Do != doReleaseAfterRunEnded {
-																t.Fatalf("a round the ended run left unshipped isn't named for release: %s", name())
+															if !runOpen && (over || (state == RoundDone && in.reviewed())) && unshipped && !prOpen {
+																wantDo := doReleaseAfterRunEnded
+																if in.doneCleanly() {
+																	wantDo = doShip
+																}
+																if out.Do != wantDo {
+																	t.Fatalf("a round the ended run left unshipped got do=%d, want %d: %s", out.Do, wantDo, name())
+																}
 															}
 															if out.Do == doReleaseAfterRunEnded && (runOpen || prOpen || !unshipped || (!over && state != RoundDone)) {
 																t.Fatalf("released after the run ended when it hadn't, or shipped: %s", name())
@@ -94,6 +101,9 @@ func TestDecideRoundNeverStrands(t *testing.T) {
 															}
 															if state == RoundDone && undecided > 0 && audit == AuditDone && read == readDone && (check == checkAbsent || check == checkAgreed || check == checkResolvedNoFix) && out.Do == doShip {
 																t.Fatalf("shipped clean with findings undecided: %s", name())
+															}
+															if state == RoundPending && out.Do == doShip && (!in.reviewed() || in.ReadNothing || read == readPending || read == readFailed || undecided > 0) {
+																t.Fatalf("R1 violated: pending round without clean recorded review shipped: %s", name())
 															}
 														}
 													}
@@ -188,6 +198,23 @@ func TestDecideRoundCells(t *testing.T) {
 		{"stopped while checkResolvedNoFix past wait: reports instead of stranding", roundIn{State: RoundRunning, Stopped: true, Check: checkResolvedNoFix, SinceChange: heldScreenWait}, doReport},
 		{"stopped while checkAgreed within wait: waits remaining", roundIn{State: RoundRunning, Stopped: true, Check: checkAgreed, SinceChange: time.Minute}, doWait},
 		{"stopped while checkAgreed past wait: reports instead of stranding", roundIn{State: RoundRunning, Stopped: true, Check: checkAgreed, SinceChange: heldScreenWait}, doReport},
+		// WP-2236: 0-to-do pre-PR --no-wait rounds advance through decideRound
+		// even when the run/session ended or autopilot moved on.
+		{"pending clean 0-to-do audit, run ended: ships reviewed", roundIn{State: RoundPending, Unshipped: true, Audit: AuditDone}, doShip},
+		{"pending clean 0-to-do audit, open run, uncarried: ships reviewed", roundIn{State: RoundPending, Unshipped: true, RunOpen: true, Audit: AuditDone}, doShip},
+		{"pending read-nothing audit, run ended: ends skipped, never ships", roundIn{State: RoundPending, Unshipped: true, Audit: AuditDone, ReadNothing: true}, doEnd},
+		{"pending read-nothing audit, open run, carried: waits, never ships", roundIn{State: RoundPending, Unshipped: true, RunOpen: true, Carried: true, Audit: AuditDone, ReadNothing: true}, doWait},
+		{"pending audit with unread report state, run ended: ends skipped, never ships", roundIn{State: RoundPending, Unshipped: true, Audit: AuditDone, Read: readPending}, doEnd},
+		{"pending audit with failed report read, run ended: ends skipped, never ships", roundIn{State: RoundPending, Unshipped: true, Audit: AuditDone, Read: readFailed}, doEnd},
+		{"pending audit with undecided findings, run ended: ends skipped, never ships", roundIn{State: RoundPending, Unshipped: true, Audit: AuditDone, Undecided: 1}, doEnd},
+		{"pending audit with decided findings, run ended: ends skipped, never ships", roundIn{State: RoundPending, Unshipped: true, Audit: AuditDone, Decided: 1}, doEnd},
+		{"pending clean 0-to-do audit with unsettled council, run ended: ended not shipped prematurely", roundIn{State: RoundPending, Unshipped: true, Audit: AuditDone, CouncilUnsettled: true}, doEnd},
+		{"pending live audit, run ended within limit: waits for audit", roundIn{State: RoundPending, Unshipped: true, Audit: AuditRunning, SinceStart: time.Hour}, doWait},
+		{"pending live audit, run ended past limit: ends skipped", roundIn{State: RoundPending, Unshipped: true, Audit: AuditRunning, SinceStart: reviewAuditWait + autopilotNothingRetry}, doEnd},
+		{"done clean 0-to-do audit, run ended: ships reviewed", roundIn{State: RoundDone, Read: readDone, Unshipped: true, Audit: AuditDone}, doShip},
+		{"done with undecided findings, run ended: releases unarmed", roundIn{State: RoundDone, Read: readDone, Unshipped: true, Audit: AuditDone, Undecided: 1}, doReleaseAfterRunEnded},
+		{"done with decided findings and no check, run ended: releases unarmed without skipping mark check", roundIn{State: RoundDone, Read: readDone, Unshipped: true, Audit: AuditDone, Decided: 2}, doReleaseAfterRunEnded},
+		{"done with agreed check, run ended: ships reviewed", roundIn{State: RoundDone, Read: readDone, Unshipped: true, Audit: AuditDone, Decided: 2, Check: checkAgreed}, doShip},
 	}
 	for _, c := range cases {
 		if out := decideRound(c.in); out.Do != c.do {
@@ -304,8 +331,48 @@ func TestDecideEndedRoundNeverStrands(t *testing.T) {
 						if free && out.Do != doEnd && (!unreviewed || (out.Do != doTell && out.Do != doWait)) && (state == RoundDone || (over && in.Release != "")) && out.Do != doReleaseAfterRunEnded {
 							t.Fatalf("an unshipped round of an ended run isn't released: %s", name())
 						}
-						if free && (state == RoundPending || state == RoundRunning) && out.Do != doEnd {
-							t.Fatalf("an unshipped round of an ended run keeps going: %s", name())
+						if free && (state == RoundPending || state == RoundRunning) {
+							if in.pendingLiveAudit() {
+								if out.Do != doWait {
+									t.Fatalf("an unshipped pending round with live audit didn't wait: %s", name())
+								}
+							} else if out.Do != doEnd {
+								t.Fatalf("an unshipped round of an ended run keeps going: %s", name())
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	// Verify clean 0-to-do ended rounds (Undecided=0) ship reviewed only when
+	// doneCleanly() or pendingCleanAudit() holds, always preserve the R1
+	// "no recorded review never answers a ship" invariant, and fail closed otherwise.
+	for _, state := range []string{RoundPending, RoundDone} {
+		for _, audit := range audits {
+			for _, read := range reads {
+				for _, check := range checks {
+					for _, decided := range []int{0, 1} {
+						for _, readNothing := range []bool{false, true} {
+							for _, councilUnsettled := range []bool{false, true} {
+								in := roundIn{
+									State: state, Read: read, Audit: audit, Check: check,
+									Undecided: 0, Decided: decided, ReadNothing: readNothing,
+									CouncilUnsettled: councilUnsettled, RunOpen: false, Unshipped: true,
+								}
+								out := decideRound(in)
+								n++
+								if out.Do == doShip && (!in.reviewed() || in.ReadNothing || in.Read == readPending || in.Read == readFailed) {
+									t.Fatalf("R1 violated: ended round without valid recorded review shipped: %+v -> %+v", in, out)
+								}
+								if in.pendingCleanAudit() || in.doneCleanly() {
+									if out.Do != doShip {
+										t.Fatalf("clean ended round didn't doShip: %+v -> %+v", in, out)
+									}
+								} else if out.Do == doShip {
+									t.Fatalf("unclean ended round shipped reviewed: %+v -> %+v", in, out)
+								}
+							}
 						}
 					}
 				}

@@ -1498,11 +1498,12 @@ func (s *Service) pauseStep(ctx context.Context, st *stepRow, why string, rechec
 // audit; plan is what to type, for advanceStep to take once the session is
 // free, nil when nothing was planned here.
 func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSession, review *roundRow, prompted, now int64) (plan *reviewPlan, waits bool, err error) {
-	if cliPolledSession(x) {
-		if !s.hasOnlineAuditRunner(ctx, st.userID) && !s.roundHasFinishedAudit(ctx, review.id) {
+	finishedAudit := s.roundHasFinishedAudit(ctx, review.id)
+	if cliPolledSession(x) || x.EndedAt != nil {
+		if !s.hasOnlineAuditRunner(ctx, st.userID) && !finishedAudit {
 			return nil, false, nil
 		}
-	} else {
+	} else if !finishedAudit {
 		r := s.runnerOnMachine(ctx, st.userID, x.Machine)
 		if r == nil || !r.Online || !slices.Contains(r.Features, FeatureAutopilot) || !slices.Contains(r.Features, FeatureAutopilotReview) {
 			return nil, false, nil
@@ -1516,8 +1517,10 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 	if err != nil {
 		return nil, false, err
 	}
-	if why, _ := autopilotPaused(m, lim, s.now()); why != "" && pauseReason(why) != PauseWeek {
-		return nil, false, nil
+	if !finishedAudit {
+		if why, _ := autopilotPaused(m, lim, s.now()); why != "" && pauseReason(why) != PauseWeek {
+			return nil, false, nil
+		}
 	}
 	p, err := s.planReview(ctx, st, review, now)
 	if err != nil {
@@ -1534,7 +1537,7 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 		return &p, false, nil
 	}
 	newsFirst := now-st.stopAt <= autopilotNewsWait.Milliseconds() && s.blockingNews(ctx, s.db.R, x.ID)
-	if prompted == 0 && x.State != SessionWorking && !newsFirst {
+	if prompted == 0 && x.State != SessionWorking && x.EndedAt == nil && !newsFirst {
 		if user, err := s.userByID(ctx, s.db.R, st.userID); err == nil {
 			s.compactForReview(ctx, st, x, user, review)
 		}
@@ -1552,6 +1555,29 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		return err
 	}
 	if x.EndedAt != nil {
+		// If the session exited after a held `wp ship --no-wait` while its pre-PR
+		// round is still pending, keep advancing the server-side audit via
+		// reviewWorkFirst: if it finishes 0 to do, shipOwed opens and arms the PR
+		// via decideRound; otherwise stop the step so decideRound releases it
+		// unarmed with findings carried (WP-2236, ADR147 §2, ADR166 #2).
+		if st.reviewID.Valid && roundBeforePR(ctx, s.db.R, st.reviewID.Int64) != nil {
+			pending, rerr := roundByID(ctx, s.db.R, st.reviewID.Int64)
+			if rerr != nil {
+				return rerr
+			}
+			if pending != nil && pending.state == RoundPending {
+				plan, waits, perr := s.reviewWorkFirst(ctx, st, x, pending, 0, now)
+				if perr != nil || waits {
+					return perr
+				}
+				if plan != nil && plan.done {
+					if _, serr := s.shipOwed(ctx, st.reviewID.Int64); serr != nil {
+						s.log.WarnContext(ctx, "autopilot: open a reviewed pull request after session end", "step", st.id, "round", st.reviewID.Int64, "err", serr)
+					}
+					return s.stepEndRound(ctx, st.id, st.reviewID.Int64, "ended", "the session ended")
+				}
+			}
+		}
 		return s.stepUpdate(ctx, st.id, StepStopped, "ended", "the session ended", 0)
 	}
 	if sessionLeftAlone(ctx, s.db.R, x.ID) {
@@ -1658,12 +1684,21 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		return err
 	}
 	why, recheck := autopilotPaused(m, lim, s.now())
+	pauseWhy := why
 	paceLater := why != "" && pauseReason(why) == PauseWeek && st.reviewID.Valid
 	if paceLater {
 		if live, err := roundLive(ctx, s.db.R, st.reviewID.Int64); err != nil {
 			return err
 		} else if live == "" {
 			paceLater = false
+		}
+	}
+	// A completed pre-PR round (e.g. 0-to-do audit finished by reviewWorkFirst)
+	// needs no LLM tokens to open its PR via shipOwed; never let a spend or pace
+	// limit hold back opening it (WP-2236, ADR147 §2).
+	if why != "" && !paceLater && st.reviewID.Valid && roundBeforePR(ctx, s.db.R, st.reviewID.Int64) != nil {
+		if r, rerr := roundByID(ctx, s.db.R, st.reviewID.Int64); rerr == nil && r != nil && r.state == RoundDone {
+			paceLater = true
 		}
 	}
 	if why != "" && !paceLater {
@@ -1731,10 +1766,12 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 					return err
 				}
 				out := decideRound(in)
-				if out.Do != doEnd {
+				switch out.Do {
+				case doWait, doTell:
 					return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for "+x.CLI+" session to address "+review.label()+"'s adversarial review findings", now+reviewAuditRecheck.Milliseconds())
+				case doEnd:
+					s.setRoundNow(ctx, review.id, []string{RoundRunning}, out.To, out.Why)
 				}
-				s.setRoundNow(ctx, review.id, []string{RoundRunning}, out.To, out.Why)
 				break
 			}
 			out, err := s.decideIdle(ctx, review.id)
@@ -1815,7 +1852,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		return s.stepUpdate(ctx, st.id, StepStopped, "off", "autopilot was turned off", 0)
 	}
 	if paceLater {
-		return s.pauseStep(ctx, st, why, recheck)
+		return s.pauseStep(ctx, st, pauseWhy, recheck)
 	}
 	if !st.asked {
 		if mine, err := autopilotOwns(ctx, s.db.R, x.ID); err != nil {

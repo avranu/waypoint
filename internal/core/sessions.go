@@ -1899,8 +1899,21 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		starting = 0
 		_ = t.QueryRowContext(ctx, `SELECT count(*) FROM autopilot_steps WHERE session_id = ? AND state = ?`, x.ID, StepStarting).Scan(&starting)
 		if starting == 0 {
-			if err := s.stopStep(ctx, t, x.ID, reason, why); err != nil {
-				s.log.WarnContext(ctx, "autopilot at session end", "session", x.ID, "err", err)
+			keepPendingBeforePR := false
+			if ev.EndReason != "clear" {
+				// Keep a pending before-PR review step alive after a normal session
+				// exit (e.g. `wp ship --no-wait` then exit) so advanceStep finishes
+				// the server-side audit and decideRound opens+arms on 0 to do
+				// (WP-2236, ADR147 §2).
+				_ = t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM autopilot_steps st
+					JOIN work_log w ON w.id = st.review_id
+					WHERE st.session_id = ? AND st.state IN (?, ?) AND w.kind = 'review'
+					  AND w.state = ? AND w.before_pr != '')`, x.ID, StepDue, StepWaiting, RoundPending).Scan(&keepPendingBeforePR)
+			}
+			if !keepPendingBeforePR {
+				if err := s.stopStep(ctx, t, x.ID, reason, why); err != nil {
+					s.log.WarnContext(ctx, "autopilot at session end", "session", x.ID, "err", err)
+				}
 			}
 		}
 		t.emit(sessionEvent(EvSessionEnded, x, map[string]any{"reason": ev.EndReason}))

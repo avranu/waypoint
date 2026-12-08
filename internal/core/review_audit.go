@@ -1805,11 +1805,40 @@ func (s *Service) onReviewAudit(ctx context.Context, e *Event) {
 			}
 		}
 	}
-	if _, err := s.writeRows(ctx, `UPDATE autopilot_steps SET due_at = ?, updated_at = ? WHERE state = ? AND reason = ? AND due_at > ?
+	woken, err := s.writeRows(ctx, `UPDATE autopilot_steps SET due_at = ?, updated_at = ? WHERE state = ? AND reason = ? AND due_at > ?
 		AND review_id IN (SELECT id FROM work_log WHERE kind = 'review' AND audit_id = ?
 			UNION SELECT `+reviewerRoundSQL+` FROM code_audits a WHERE a.id = ? AND a.request_key LIKE ?
-			UNION SELECT `+familyRoundSQL+` FROM code_audits a WHERE a.id = ? AND a.request_key LIKE ?)`, now, now, StepWaiting, WaitAudit, now, id, id, reviewerKeyLike, id, familyKeyLike); err != nil {
+			UNION SELECT `+familyRoundSQL+` FROM code_audits a WHERE a.id = ? AND a.request_key LIKE ?)`, now, now, StepWaiting, WaitAudit, now, id, id, reviewerKeyLike, id, familyKeyLike)
+	if err != nil {
 		s.log.WarnContext(ctx, "wake the rounds waiting on a settled audit; the sweep does", "audit", id, "err", err)
+	}
+	if woken == 0 && status == AuditDone {
+		// When no WaitAudit step was woken (e.g. session moved on, ended, or
+		// step was paused/overwritten after `wp ship --no-wait`), ask the single
+		// decider (decideRound) via advanceRound off the request path so a clean
+		// 0-to-do pre-PR round opens immediately (WP-2236, ADR147 §1, §2).
+		roundID := int64(0)
+		if !isFamilyAuditKey(reqKey) {
+			roundID = roundOfKey(reqKey)
+		}
+		if roundID == 0 {
+			_ = s.db.R.QueryRowContext(ctx, `SELECT id FROM work_log WHERE kind = 'review' AND audit_id = ? AND before_pr != '' ORDER BY id DESC LIMIT 1`, id).Scan(&roundID)
+		}
+		if roundID != 0 {
+			s.goBG(func() {
+				rctx, cancel := context.WithTimeout(context.Background(), shipBudget)
+				defer cancel()
+				in, rerr := s.roundInOf(rctx, roundID)
+				if rerr != nil || !in.Unshipped {
+					return
+				}
+				if decideRound(in).Do != doShip {
+					return
+				}
+				out, aerr := s.advanceRound(rctx, roundID)
+				s.log.InfoContext(rctx, "round advanced after review audit settled", "round", roundID, "audit", id, "do", out.Do, "why", out.Why, "err", aerr)
+			})
+		}
 	}
 }
 

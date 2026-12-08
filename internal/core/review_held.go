@@ -120,13 +120,14 @@ func (s *Service) shipReviewed(ctx context.Context, roundID int64) error {
 // a review that didn't run: the pull request then opens without it, and
 // the texts say so; "" is a review that ran.
 type shipRoundIn struct {
-	round   int64
-	session int64
-	user    *User
-	userID  int64
-	agent   string
-	why     string
-	ended   bool
+	round    int64
+	session  int64
+	user     *User
+	userID   int64
+	agent    string
+	why      string
+	ended    bool
+	runEnded bool
 }
 
 // shipRun is what one ship of a round has read and decided as it goes, so
@@ -226,14 +227,29 @@ func (s *Service) shipRead(ctx context.Context, in shipRoundIn) (*shipRun, error
 	sh.reviewed, sh.unchecked, sh.ran = reviewed, unchecked, ran
 	sh.in = in
 	if reviewed {
-		// The run must still be open: a ship of the session's own ends it,
-		// and then there is nothing left for Waypoint to do.
-		open, err := roundRunOpen(ctx, s.db.R, r.id)
-		if err != nil {
-			return nil, err
-		}
-		if !open {
-			return nil, nil
+		if in.runEnded {
+			// Re-verify under shipLocks via decideRound so a concurrent PR open,
+			// link, resolve, or takeover by another session never races with an
+			// ended-run clean ship (WP-2236, ADR147 §1, §2).
+			cur, cerr := s.roundInOf(ctx, r.id)
+			if cerr != nil {
+				return nil, cerr
+			}
+			switch decideRound(cur).Do {
+			case doShip, doShipCarried, doFinish:
+			default:
+				return nil, nil
+			}
+		} else {
+			// The run must still be open: a ship of the session's own ends it,
+			// and then there is nothing left for Waypoint to do.
+			open, err := roundRunOpen(ctx, s.db.R, r.id)
+			if err != nil {
+				return nil, err
+			}
+			if !open {
+				return nil, nil
+			}
 		}
 	}
 	title := bp.Title
@@ -898,7 +914,11 @@ func (s *Service) endRoundReviewed(ctx context.Context, r *roundRow, unchecked s
 					rejected++
 				}
 			}
-			body = fmt.Sprintf("%s's audit #%d found %s: %d fixed, %d rejected. %s", cmp(a.Model, "another model"), a.ID, plural1(found, "finding"), fixed, rejected, opened)
+			if found == 0 {
+				body = fmt.Sprintf("%s audited the change (audit #%d) and found nothing to fix. %s", cmp(a.Model, "another model"), a.ID, opened)
+			} else {
+				body = fmt.Sprintf("%s's audit #%d found %s: %d fixed, %d rejected. %s", cmp(a.Model, "another model"), a.ID, plural1(found, "finding"), fixed, rejected, opened)
+			}
 		}
 	}
 	if unchecked != "" {
@@ -906,9 +926,9 @@ func (s *Service) endRoundReviewed(ctx context.Context, r *roundRow, unchecked s
 	}
 	now := s.nowMS()
 	return s.write(ctx, SystemActor(), func(t *tx) error {
-		res, err := t.ExecContext(ctx, `UPDATE work_log SET state = 'done', body = ?, ended_at = coalesce(ended_at, ?), found = ?, fixed = ?, rejected = ?,
+		res, err := t.ExecContext(ctx, `UPDATE work_log SET state = 'done', body = ?, started_at = coalesce(started_at, ?), ended_at = coalesce(ended_at, ?), found = ?, fixed = ?, rejected = ?,
 			read_state = ?, read_by = ?, read_at = ?, updated_at = ? WHERE id = ? AND state IN ('running', 'pending')`,
-			body, now, found, fixed, rejected, readDone, readByRules, now, now, r.id)
+			body, now, now, found, fixed, rejected, readDone, readByRules, now, now, r.id)
 		if err != nil {
 			return err
 		}
