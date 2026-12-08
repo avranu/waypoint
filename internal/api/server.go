@@ -429,7 +429,8 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 		if sid := strings.TrimSpace(r.Header.Get("X-Waypoint-Session")); sid != "" && a.User != nil {
 			machine := strings.TrimSpace(r.Header.Get("X-Waypoint-Machine"))
 			cliName := strings.TrimSpace(r.Header.Get("X-Waypoint-Session-CLI"))
-			if cliName != "" && cliName != "claude" && a.IsAgent() && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if cliName != "" && cliName != "claude" && a.IsAgent() && r.Method != http.MethodGet && r.Method != http.MethodHead &&
+				r.URL.Path != "/api/v1/sessions/hook" && r.URL.Path != "/api/v1/sessions/hook/await" {
 				a.Session = s.svc.EnsureCLISession(r.Context(), a, sid, machine, cliName, strings.TrimSpace(r.Header.Get("X-Waypoint-Cwd")))
 			} else {
 				a.Session = s.svc.SessionForHeader(r.Context(), a.User.ID, sid, machine)

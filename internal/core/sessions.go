@@ -339,9 +339,11 @@ func cliPolledSession(x *AgentSession) bool {
 	return x != nil && x.CLI != "" && x.CLI != "claude"
 }
 
-// maxActiveCLISessionsPerUser bounds how many live non-Claude CLI sessions
-// one account can auto-register via EnsureCLISession (preventing unbounded
-// agent_sessions row creation from arbitrary X-Waypoint-Session headers).
+// maxActiveCLISessionsPerUser bounds how many currently active (working or
+// waiting, seen within sessionIdleAfter) non-Claude CLI sessions one account
+// can auto-register via EnsureCLISession (preventing unbounded agent_sessions
+// row creation from arbitrary X-Waypoint-Session headers while excluding idle
+// and ended sessions; WP-2242).
 const maxActiveCLISessionsPerUser = 64
 
 // EnsureCLISession returns (creating if absent) the lightweight agent_sessions
@@ -383,8 +385,8 @@ func (s *Service) EnsureCLISession(ctx context.Context, actor *Actor, cliID, mac
 			return nil
 		}
 		var active int
-		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions WHERE user_id = ? AND cli != 'claude' AND ended_at IS NULL AND last_seen_at >= ?`,
-			actor.User.ID, now.Add(-sessionEndedAfter).UnixMilli()).Scan(&active); err != nil {
+		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions WHERE user_id = ? AND cli != 'claude' AND ended_at IS NULL AND state NOT IN (?, ?) AND last_seen_at > ?`,
+			actor.User.ID, SessionIdle, SessionEnded, now.Add(-sessionIdleAfter).UnixMilli()).Scan(&active); err != nil {
 			return err
 		}
 		if active >= maxActiveCLISessionsPerUser {
@@ -413,7 +415,8 @@ func (s *Service) EnsureCLISession(ctx context.Context, actor *Actor, cliID, mac
 		case capHit:
 			s.log.WarnContext(ctx, "CLI session cap reached; session not registered",
 				"user", actor.User.ID, "cli", cliName, "machine", machine, "limit", maxActiveCLISessionsPerUser)
-			actor.SessionErr = fmt.Sprintf("active CLI session limit reached (%d in 24h); end stale sessions so pre-PR review can run", maxActiveCLISessionsPerUser)
+			actor.SessionErr = fmt.Sprintf("active CLI session limit reached (%d active in %dm); end stale sessions so pre-PR review can run",
+				maxActiveCLISessionsPerUser, int(sessionIdleAfter/time.Minute))
 		case err != nil:
 			s.log.WarnContext(ctx, "register CLI session failed",
 				"user", actor.User.ID, "cli", cliName, "machine", machine, "err", err)
