@@ -790,7 +790,7 @@ func (p *runnerProc) runPreTaskCustomCommand(ctx context.Context, dir, localRepo
 	setProcGroup(cmd)
 	killOnCancel(cmd)
 
-	err := runProc(cmd)
+	err := runIsolatedProc(ctx, cmd)
 	if err != nil {
 		verdict = blockFailVerdict(blk.Blocking)
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
