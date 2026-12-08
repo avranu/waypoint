@@ -4,8 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 // shipWaitDefault bounds the wait. shipWaitMax is the longest it may run
@@ -61,6 +64,45 @@ type shipPull struct {
 // as in shipNeedsAgent): an older server's ship doesn't wait.
 func (c *cli) canWaitShip(so shipOpts, o *openedPR) bool {
 	return !*so.noWait && !factAsks(o.HeldNeedsAgent) && (o.Notice == "" || !factAsks(o.NoticeNeedsAgent)) && !c.asJSON && c.agentHeader() != "" && c.thisSession() != "" && c.server() != "" && c.token() != ""
+}
+
+// noWaitHookNotice warns a non-Claude harness session (cliPolledSession) when
+// --no-wait is passed without that harness's Waypoint hooks installed/enabled:
+// without hooks, review findings and CI failures will not auto-deliver to an
+// idle session (WP-2260).
+func (c *cli) noWaitHookNotice(so shipOpts) string {
+	if !*so.noWait || c.asJSON || c.agentHeader() == "" {
+		return ""
+	}
+	spec := harness.Detect(os.Getenv)
+	if spec == nil || spec.Name == "" || spec.Name == "claude" {
+		return ""
+	}
+	a := harness.ByName(spec.Name)
+	if a == nil || !a.Caps().Hooks {
+		return fmt.Sprintf("Notice: --no-wait skips waiting, and %s has no Waypoint hooks to deliver review findings to an idle session; omit --no-wait so wp ship waits and prints findings here.", spec.Label)
+	}
+	home, _ := os.UserHomeDir()
+	path := a.ConfigPath(home, os.Getenv)
+	if harnessHooksEnabled(a, path) {
+		return ""
+	}
+	hookArg := a.Name()
+	if hookArg == "gemini-cli" {
+		hookArg = "gemini"
+	}
+	return fmt.Sprintf("Notice: --no-wait skips waiting, and %s hooks aren't installed/enabled, so review findings will not auto-deliver to an idle session. Omit --no-wait so wp ship waits and prints findings here, or install hooks with `wp hook %s`.", a.Label(), hookArg)
+}
+
+func harnessHooksEnabled(a harness.Adapter, path string) bool {
+	if a == nil || path == "" {
+		return false
+	}
+	if a.Name() == "antigravity" {
+		return harness.AntigravityHookEnabled(path)
+	}
+	res, err := a.Install(path, harness.InstallOpts{OnlyIfInstalled: true, KeepNoPrompts: true, DryRun: true})
+	return err == nil && res.Present && !res.Disabled
 }
 
 // Why waitShipNews returned no news.

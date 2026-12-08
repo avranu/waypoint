@@ -579,7 +579,11 @@ func (s *Service) planFromFindings(ctx context.Context, review *roundRow, a *Cod
 	switch {
 	case len(todo) > 0:
 		prompt = grokReviewPrompt(a, todo)
-		if line := s.delegationRoundLine(ctx, review.issueID); line != "" {
+		var sid int64
+		if review.sessionID.Valid {
+			sid = review.sessionID.Int64
+		}
+		if line := s.delegationRoundLine(ctx, review.issueID, sid); line != "" {
 			prompt = promptText(prompt + "\n\n" + line)
 		}
 	default:

@@ -1,0 +1,96 @@
+package api
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+
+	"git.jmann.me/claude/waypoint/internal/core"
+)
+
+// WP-2260: POST /api/v1/issues/{key}/arms adapts delegation arm text to the
+// caller's harness (via X-Waypoint-Session-CLI / X-Waypoint-Agent-Env /
+// X-Waypoint-Agent) while preserving Claude Code's text and arm keys.
+func TestIssueArmsDelegationByHarnessHTTP(t *testing.T) {
+	ts, svc, d := setupServerDB(t, nil)
+	ctx := context.Background()
+	u, err := svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{
+		Username: "robin", Email: "r@example.com", Password: "correct horse battery", IsAdmin: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	robin := &core.Actor{User: u}
+	name := "Acme"
+	p, err := svc.CreateProject(ctx, robin, core.ProjectInput{Name: &name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := svc.CreateAPIToken(ctx, robin, "cli", false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	makeIssue := func(title, claimedBy, arm string) *core.IssueDetail {
+		t.Helper()
+		iss, err := svc.CreateIssue(ctx, robin, core.IssueInput{Project: p.Key, Title: title})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.W.Exec(`UPDATE issues SET claimed_by = ?, claimed_at = ? WHERE id = ?`, claimedBy, 1_700_000_000_000, iss.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.W.Exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (?, ?, 'thompson', 1)`, iss.ID, arm); err != nil {
+			t.Fatal(err)
+		}
+		return iss
+	}
+
+	// Antigravity request with X-Waypoint-Session-CLI + X-Waypoint-Agent headers.
+	agIssue := makeIssue("AG scouts", "google/antigravity", "scouts")
+	agClient := &reqClient{
+		t:     t,
+		base:  ts.URL,
+		token: tok,
+		headers: map[string]string{
+			"X-Waypoint-Agent":       "google/antigravity",
+			"X-Waypoint-Agent-Env":   "google/antigravity",
+			"X-Waypoint-Session":     "ag-http-1",
+			"X-Waypoint-Session-CLI": "antigravity",
+			"X-Waypoint-Machine":     "box",
+		},
+	}
+	var agGot core.IssueArms
+	if code := agClient.json(http.MethodPost, "/api/v1/issues/"+agIssue.Key+"/arms", core.IssueArmsInput{Via: "next", Delegation: true}, &agGot); code != http.StatusOK {
+		t.Fatalf("antigravity POST /arms = %d", code)
+	}
+	if agGot.Delegation == nil || agGot.Delegation.Arm != "scouts" {
+		t.Fatalf("antigravity delegation = %+v", agGot.Delegation)
+	}
+	if !strings.Contains(agGot.Delegation.Text, "delegate_task") || !strings.Contains(agGot.Delegation.Text, "fanout-coordinator") {
+		t.Errorf("antigravity text missing T3 delegation primitives:\n%s", agGot.Delegation.Text)
+	}
+	if strings.Contains(agGot.Delegation.Text, "haiku-worker") || strings.Contains(agGot.Delegation.Text, "SendMessage") {
+		t.Errorf("antigravity text leaked Claude primitives:\n%s", agGot.Delegation.Text)
+	}
+
+	// Claude Code request still gets Claude's exact scouts text.
+	clIssue := makeIssue("Claude scouts", "anthropic/claude-code", "scouts")
+	clClient := &reqClient{
+		t:     t,
+		base:  ts.URL,
+		token: tok,
+		headers: map[string]string{
+			"X-Waypoint-Agent":     "anthropic/claude-code",
+			"X-Waypoint-Agent-Env": "anthropic/claude-code",
+		},
+	}
+	var clGot core.IssueArms
+	if code := clClient.json(http.MethodPost, "/api/v1/issues/"+clIssue.Key+"/arms", core.IssueArmsInput{Via: "next", Delegation: true}, &clGot); code != http.StatusOK {
+		t.Fatalf("claude POST /arms = %d", code)
+	}
+	if clGot.Delegation == nil || clGot.Delegation.Arm != "scouts" || !strings.Contains(clGot.Delegation.Text, "haiku-worker") {
+		t.Fatalf("claude delegation = %+v, want scouts with haiku-worker", clGot.Delegation)
+	}
+}

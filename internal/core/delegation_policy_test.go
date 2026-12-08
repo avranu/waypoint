@@ -142,19 +142,40 @@ func TestDelegationPolicyCache(t *testing.T) {
 	}
 }
 
-// A review round of a task with a delegation arm says the arm's way.
+// A review round of a task with a delegation arm says the arm's way, adapted
+// to the session's harness.
 func TestDelegationRoundLine(t *testing.T) {
 	e := newPolEnv(t)
 	i := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Managed"})
-	if got := e.s.delegationRoundLine(e.ctx, i.ID); got != "" {
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); got != "" {
 		t.Errorf("no arm: %q", got)
 	}
 	e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (?, 'manager', 'thompson', 1)`, i.ID)
-	if got := e.s.delegationRoundLine(e.ctx, i.ID); !strings.Contains(got, "Sonnet worker") {
-		t.Errorf("manager: %q", got)
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "Sonnet worker") {
+		t.Errorf("claude manager: %q", got)
+	}
+	for _, tc := range []struct {
+		cli, agent, want string
+	}{
+		{"antigravity", "google/antigravity", "delegate_task"},
+		{"codex", "openai/codex", "spawn_agent"},
+		{"gemini-cli", "google/gemini-cli", "implementation subagent"},
+		{"opencode", "opencode", "implementation subagent"},
+	} {
+		ag := &Actor{User: e.me.User, Agent: tc.agent}
+		sid := e.s.EnsureCLISession(e.ctx, ag, "round-"+tc.cli, "box", tc.cli, "/work/app")
+		got := e.s.delegationRoundLine(e.ctx, i.ID, sid)
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("%s manager round line missing %q: %q", tc.cli, tc.want, got)
+		}
+		for _, bad := range []string{"sonnet-worker", "Sonnet worker", "haiku-worker", "SendMessage"} {
+			if strings.Contains(got, bad) {
+				t.Errorf("%s manager round line must not contain %q: %q", tc.cli, bad, got)
+			}
+		}
 	}
 	e.exec(`UPDATE delegation_assignments SET arm = 'none' WHERE issue_id = ?`, i.ID)
-	if got := e.s.delegationRoundLine(e.ctx, i.ID); got != "" {
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); got != "" {
 		t.Errorf("none: %q", got)
 	}
 }
@@ -273,5 +294,170 @@ func TestDelegationInconclusiveAndSeverityWeighted(t *testing.T) {
 	}
 	if note := delegInconclusiveNote(19.6, -0.1, 0.2); strings.Contains(note, "n=20 < 20") || !strings.Contains(note, "n=19.6 < 20") {
 		t.Errorf("delegInconclusiveNote(19.6) = %q, want n=19.6 < 20", note)
+	}
+}
+
+// WP-2260: delegation arm text adapts to the acting harness while preserving
+// arm keys (scouts, manager) and Claude Code's exact text.
+func TestDelegationArmTextByHarness(t *testing.T) {
+	e := newPolEnv(t)
+
+	claudeScouts, _ := delegArmDef0(delegArmScouts)
+	claudeManager, _ := delegArmDef0(delegArmManager)
+
+	agClaude := agentActor(e.me, "anthropic/claude-code")
+	agAntigravity := &Actor{User: e.me.User, Agent: "google/antigravity"}
+	agAntigravity.Session = e.s.EnsureCLISession(e.ctx, agAntigravity, "ag-conv-1", "box", "antigravity", "/work/app")
+	agGeminiMCP := &Actor{User: e.me.User, Agent: "google/gemini-4-neon", MCP: true}
+	agCodex := &Actor{User: e.me.User, Agent: "openai/codex"}
+	agCodex.Session = e.s.EnsureCLISession(e.ctx, agCodex, "codex-1", "box", "codex", "/work/app")
+	agGeminiCLI := &Actor{User: e.me.User, Agent: "google/gemini-cli"}
+	agGeminiCLI.Session = e.s.EnsureCLISession(e.ctx, agGeminiCLI, "gcli-1", "box", "gemini-cli", "/work/app")
+	agOpenCode := &Actor{User: e.me.User, Agent: "opencode"}
+	agOpenCode.Session = e.s.EnsureCLISession(e.ctx, agOpenCode, "oc-1", "box", "opencode", "/work/app")
+
+	issueWithArm := func(arm string) *IssueDetail {
+		i := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Harness arm " + arm})
+		e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (?, ?, 'thompson', 1)`, i.ID, arm)
+		return i
+	}
+
+	// Claude Code keeps exact existing text and arm keys.
+	for _, tc := range []struct {
+		arm  string
+		want string
+	}{
+		{delegArmScouts, claudeScouts.Text},
+		{delegArmManager, claudeManager.Text},
+	} {
+		i := issueWithArm(tc.arm)
+		d := e.delegation(agClaude, i, true)
+		if d == nil || d.Arm != tc.arm || d.Text != tc.want {
+			t.Errorf("claude %s: got %+v, want exact Claude text", tc.arm, d)
+		}
+	}
+
+	// Antigravity (session cli=antigravity) and Gemini MCP actor (agent contains gemini).
+	for _, actor := range []*Actor{agAntigravity, agGeminiMCP} {
+		scoutsIssue := issueWithArm(delegArmScouts)
+		ds := e.delegation(actor, scoutsIssue, true)
+		if ds == nil || ds.Arm != delegArmScouts {
+			t.Fatalf("%s scouts: got %+v", actor.Agent, ds)
+		}
+		for _, want := range []string{"arm scouts", "delegate_task", "claudeAgent/claude-sonnet-5-5", "fanout-coordinator", "claudeAgent/claude-haiku-5-5", "invoke_subagent"} {
+			if !strings.Contains(ds.Text, want) {
+				t.Errorf("%s scouts text missing %q:\n%s", actor.Agent, want, ds.Text)
+			}
+		}
+		for _, bad := range []string{"haiku-worker", "sonnet-worker", "Agent tool", "SendMessage"} {
+			if strings.Contains(ds.Text, bad) {
+				t.Errorf("%s scouts text must not contain %q:\n%s", actor.Agent, bad, ds.Text)
+			}
+		}
+
+		mgrIssue := issueWithArm(delegArmManager)
+		dm := e.delegation(actor, mgrIssue, true)
+		if dm == nil || dm.Arm != delegArmManager {
+			t.Fatalf("%s manager: got %+v", actor.Agent, dm)
+		}
+		for _, want := range []string{"arm manager", "delegate_task", "claudeAgent/claude-sonnet-5-5", "fanout-coordinator", "t3_thread_send"} {
+			if !strings.Contains(dm.Text, want) {
+				t.Errorf("%s manager text missing %q:\n%s", actor.Agent, want, dm.Text)
+			}
+		}
+		for _, bad := range []string{"haiku-worker", "sonnet-worker", "Agent tool", "SendMessage"} {
+			if strings.Contains(dm.Text, bad) {
+				t.Errorf("%s manager text must not contain %q:\n%s", actor.Agent, bad, dm.Text)
+			}
+		}
+	}
+
+	// Other non-Claude harnesses (Codex, Gemini CLI, OpenCode) must never get
+	// Claude-only primitives and must keep arm keys intact.
+	for _, actor := range []*Actor{agCodex, agGeminiCLI, agOpenCode} {
+		for _, arm := range []string{delegArmScouts, delegArmManager} {
+			i := issueWithArm(arm)
+			d := e.delegation(actor, i, true)
+			if d == nil || d.Arm != arm || d.Text == "" {
+				t.Fatalf("%s %s: got %+v", actor.Agent, arm, d)
+			}
+			for _, bad := range []string{"haiku-worker", "sonnet-worker", "Agent tool", "SendMessage", "delegate_task", "t3_thread_send"} {
+				if strings.Contains(d.Text, bad) {
+					t.Errorf("%s %s text must not contain %q:\n%s", actor.Agent, arm, bad, d.Text)
+				}
+			}
+		}
+	}
+}
+
+// WP-2260: review rounds for an Antigravity session render Antigravity-adapted
+// delegation Round guidance in delivered findings, without Claude-only terms.
+func TestCLIPolledSessionReviewRoundUsesHarnessDelegationText(t *testing.T) {
+	for _, tc := range []struct {
+		arm       string
+		wantParts []string
+	}{
+		{delegArmScouts, []string{"arm scouts", "delegate_task", "fanout-coordinator", "claudeAgent/claude-haiku-5-5"}},
+		{delegArmManager, []string{"arm manager", "delegate_task", "claudeAgent/claude-sonnet-5-5", "t3_thread_send"}},
+	} {
+		t.Run(tc.arm, func(t *testing.T) {
+			a, _, _ := firstEnv(t)
+			_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+
+			ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+			sid := a.s.EnsureCLISession(a.ctx, ag, "antigravity-deleg-"+tc.arm, "laptop", "antigravity", "/work/app")
+			if sid == 0 {
+				t.Fatal("EnsureCLISession returned 0")
+			}
+			ag.Session = sid
+
+			task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Delegation round " + tc.arm, Agent: "google/antigravity"})
+			if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.db.W.Exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (?, ?, 'thompson', 1)`, task.ID, tc.arm); err != nil {
+				t.Fatal(err)
+			}
+
+			res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+				Project: a.p.Key, Head: "wp-ag-deleg-" + tc.arm, Title: task.Title, Body: "Changes.",
+				Issue: task.Key, For: task.Key, Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+			})
+			if err != nil || res.Held == "" {
+				t.Fatalf("OpenPullRequest: res=%+v err=%v", res, err)
+			}
+
+			a.tick(time.Second)
+			var auditID int64
+			if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key LIKE 'review-round:%' ORDER BY id DESC LIMIT 1`).Scan(&auditID); err != nil {
+				t.Fatalf("review audit not queued: %v", err)
+			}
+			if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = 'Found 1 issue', finished_at = ? WHERE id = ?`, a.s.nowMS(), auditID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+				VALUES (?, 1, 'Missing nil check', 'internal/core/foo.go', 42, 'high', 'Nil dereference.')`, auditID); err != nil {
+				t.Fatal(err)
+			}
+			a.tick(reviewAuditRecheck + time.Second)
+
+			news, err := a.s.AwaitShipNews(a.ctx, ag, "antigravity-deleg-"+tc.arm, "laptop", task.Key, 50*time.Millisecond)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if news.Outcome != ShipNewsFindings {
+				t.Fatalf("AwaitShipNews = %+v, want findings", news)
+			}
+			for _, want := range tc.wantParts {
+				if !strings.Contains(news.Text, want) {
+					t.Errorf("round prompt missing %q:\n%s", want, news.Text)
+				}
+			}
+			for _, bad := range []string{"haiku-worker", "sonnet-worker", "Sonnet worker", "Agent tool", "SendMessage"} {
+				if strings.Contains(news.Text, bad) {
+					t.Errorf("round prompt must not contain %q:\n%s", bad, news.Text)
+				}
+			}
+		})
 	}
 }
