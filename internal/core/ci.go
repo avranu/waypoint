@@ -298,9 +298,21 @@ func (s *Service) refreshHead(ctx context.Context, f *Forge, repo, sha string) e
 	if err != nil {
 		return err
 	}
+	hasArmedState := false
+	if state == CIPassed && len(prs) > 0 {
+		var raw string
+		if err := s.db.R.QueryRowContext(ctx, `SELECT armed_rerun_state FROM ci_heads WHERE id = ?`, headID).Scan(&raw); err == nil && raw != "" {
+			hasArmedState = true
+		}
+	}
 	for _, p := range prs {
 		if p.old != state && (state == CIPassed || state == CINone) {
 			id := p.id
+			if hasArmedState && !p.outside {
+				s.goBG(func() {
+					s.armedNoBabysitCIStep(withForgeSource(withoutLineLocks(context.WithoutCancel(ctx)), "armed ci rerun"), id)
+				})
+			}
 			s.goBG(func() { s.maybeAutoMerge(withoutLineLocks(context.WithoutCancel(ctx)), id) })
 		}
 	}
@@ -381,7 +393,7 @@ func (s *Service) PollCI(ctx context.Context) {
 // had a manual re-run stays: forgetting it would give its re-runs back
 // (WP-1661).
 func (s *Service) pruneCI(ctx context.Context) {
-	if _, err := s.db.W.ExecContext(ctx, `DELETE FROM ci_heads AS h WHERE h.seen_at < ? AND NOT (h.manual_reruns > 0 AND `+liveHeadSQL+`)`, s.nowMS()-30*24*time.Hour.Milliseconds()); err != nil {
+	if _, err := s.db.W.ExecContext(ctx, `DELETE FROM ci_heads AS h WHERE h.seen_at < ? AND NOT ((h.manual_reruns > 0 OR h.armed_reruns > 0 OR h.armed_rerun_state != '') AND `+liveHeadSQL+`)`, s.nowMS()-30*24*time.Hour.Milliseconds()); err != nil {
 		s.log.WarnContext(ctx, "best-effort write failed", "err", err)
 	}
 	if _, err := s.db.W.ExecContext(ctx, `DELETE FROM ci_job_usage WHERE started_at < ?`, s.nowMS()-ciUsageKeep.Milliseconds()); err != nil {

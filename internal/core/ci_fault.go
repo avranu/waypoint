@@ -139,10 +139,51 @@ func (f *RunnerFault) Advice() string {
 	return runnerFaultAdvice
 }
 
-// headRunnerFaults are the runner faults of the failed checks on pr's head,
+// ciServiceDefPaths are repository paths whose edits can define or break a CI
+// service container's health check (WP-1162).
+var ciServiceDefPaths = []string{
+	".forgejo/**",
+	".github/**",
+	".gitea/**",
+	".gitlab/**",
+	".gitlab-ci.yml",
+	".circleci/**",
+	".woodpecker/**",
+	".woodpecker.yml",
+	".drone.yml",
+	"**/docker-compose*.yml",
+	"**/docker-compose*.yaml",
+	"**/compose*.yml",
+	"**/compose*.yaml",
+}
+
+// hasServiceFault reports whether faults contains a CI service-container
+// health-check failure.
+func hasServiceFault(faults map[string]*RunnerFault) bool {
+	for _, f := range faults {
+		if f != nil && f.Kind == faultService {
+			return true
+		}
+	}
+	return false
+}
+
+// prTouchesServiceDef reports whether pr's diff modifies a CI workflow or
+// compose file that can define a CI service container (WP-1162).
+func (s *Service) prTouchesServiceDef(ctx context.Context, pr *PullRequest) bool {
+	if pr == nil || pr.HeadSHA == "" {
+		return false
+	}
+	s.loadPRFiles(ctx, pr)
+	return pr.filesKnown && len(protectedTouched(ciServiceDefPaths, pr.files)) > 0
+}
+
+// rawHeadRunnerFaults are the runner faults of the failed checks on pr's head,
 // by check, when every one of them failed that way (as the log Waypoint kept
-// says); nil when any failed for another reason, or has no log kept.
-func (s *Service) headRunnerFaults(ctx context.Context, pr *PullRequest) map[string]*RunnerFault {
+// says); nil when any failed for another reason, or has no log kept. Unlike
+// headRunnerFaults, it does not filter out WP-1162 self-inflicted service
+// faults.
+func (s *Service) rawHeadRunnerFaults(ctx context.Context, pr *PullRequest) map[string]*RunnerFault {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT c.name, c.log FROM ci_checks c JOIN ci_heads h ON h.id = c.head_id
 		WHERE h.forge_id = ? AND h.repo = ? COLLATE NOCASE AND h.sha = ? AND c.state = 'failed'`, pr.ForgeID, pr.Repo, pr.HeadSHA)
 	if err != nil {
@@ -172,6 +213,22 @@ func (s *Service) headRunnerFaults(ctx context.Context, pr *PullRequest) map[str
 	}
 	for _, f := range out {
 		s.nameFaultHost(ctx, pr.ForgeID, f)
+	}
+	return out
+}
+
+// headRunnerFaults are the runner faults of the failed checks on pr's head,
+// by check, when every one of them failed that way (as the log Waypoint kept
+// says); nil when any failed for another reason, has no log kept, or when a
+// service-container health failure occurs on a PR that modified CI workflow or
+// compose files (WP-1162: the PR itself may have broken the service).
+func (s *Service) headRunnerFaults(ctx context.Context, pr *PullRequest) map[string]*RunnerFault {
+	out := s.rawHeadRunnerFaults(ctx, pr)
+	if len(out) == 0 {
+		return nil
+	}
+	if hasServiceFault(out) && s.prTouchesServiceDef(ctx, pr) {
+		return nil
 	}
 	return out
 }

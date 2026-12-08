@@ -69,6 +69,22 @@ func (s *Service) rerunForFlake(ctx context.Context, b *Babysit, pr *PullRequest
 	}
 	fr := parseFlakeRerun(b.flakeRerun)
 	now := s.now()
+	if !sameSHA(fr.SHA, pr.HeadSHA) {
+		// If the head already got an armed no-babysit flake re-run before this
+		// babysit attached, adopt its marker so the babysit waits for it (and
+		// files the flake if it passes) without re-running a second time; also
+		// honor the per-head cap if already spent (WP-2239).
+		if _, armedCount, armedState, ok := s.loadArmedHeadRerun(ctx, pr.ForgeID, pr.Repo, pr.HeadSHA); ok {
+			if sameSHA(armedState.Flake.SHA, pr.HeadSHA) && !armedState.Flake.Cannot {
+				fr = armedState.Flake
+				if err := s.saveFlakeRerun(ctx, b, fr); err != nil {
+					s.log.WarnContext(ctx, "adopt armed flake re-run", "pr", pr.ID, "err", err)
+				}
+			} else if armedCount >= maxArmedHeadReruns {
+				return false
+			}
+		}
+	}
 	if fr.Cannot && sameSHA(fr.SHA, pr.HeadSHA) && !restingOn(b, pr) {
 		// The rest's "can't" spared its sweeps: before a round the forge is
 		// asked once more, since what it couldn't re-run then it may now.
@@ -350,7 +366,13 @@ func (s *Service) flakeProven(ctx context.Context, b *Babysit, pr *PullRequest) 
 // fileFlake files a flake in the project the repo is attached to: a new bug,
 // or a comment on the open one with the same title. It returns the bug's key.
 func (s *Service) fileFlake(ctx context.Context, b *Babysit, pr *PullRequest, fr flakeRerun) (string, error) {
-	if len(fr.Checks) == 0 {
+	return s.fileFlakeAs(ctx, b.ownerID, pr, fr)
+}
+
+// fileFlakeAs is fileFlake attributed to ownerID (a babysit owner, or the
+// armed PR's owner / project owner when no babysit is active).
+func (s *Service) fileFlakeAs(ctx context.Context, ownerID int64, pr *PullRequest, fr flakeRerun) (string, error) {
+	if len(fr.Checks) == 0 || ownerID == 0 {
 		return "", nil
 	}
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
@@ -360,7 +382,7 @@ func (s *Service) fileFlake(ctx context.Context, b *Babysit, pr *PullRequest, fr
 	if projectID == 0 {
 		return "", nil
 	}
-	owner, err := s.userByID(ctx, s.db.R, b.ownerID)
+	owner, err := s.userByID(ctx, s.db.R, ownerID)
 	if err != nil {
 		return "", err
 	}

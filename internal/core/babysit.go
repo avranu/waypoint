@@ -783,7 +783,13 @@ func (s *Service) onBabysitEvent(ctx context.Context, e *Event) {
 		return
 	}
 	var n int
-	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM babysits WHERE pr_id = ? AND ended_at IS NULL`, id).Scan(&n); err != nil || n == 0 {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM babysits WHERE pr_id = ? AND ended_at IS NULL`, id).Scan(&n); err != nil {
+		return
+	}
+	if n == 0 {
+		if e.Kind == EvPRCI {
+			s.goBG(func() { s.armedNoBabysitCIStep(withForgeSource(context.Background(), "armed ci rerun"), id) })
+		}
 		return
 	}
 	if isReviewNews(e) {
@@ -1088,6 +1094,7 @@ func (s *Service) CheckBabysits(ctx context.Context) {
 	}
 	ctx = withTipMemo(ctx, &s.baseGen, s.now) // a base shared by many is read once
 	s.enrollArmedBabysits(ctx)
+	s.checkArmedNoBabysitCI(ctx)
 	rows, err := s.db.R.QueryContext(ctx, `SELECT b.pr_id, coalesce(p.repo, ''), coalesce(p.number, 0)
 		FROM babysits b LEFT JOIN pull_requests p ON p.id = b.pr_id WHERE b.ended_at IS NULL ORDER BY b.updated_at LIMIT 200`)
 	if err != nil {
@@ -2355,6 +2362,7 @@ func (s *Service) waitForCancelled(ctx context.Context, b *Babysit, pr *PullRequ
 		person("Waypoint can't ask this forge to re-run them.")
 		return
 	}
+	_, armedCount, _, _ := s.loadArmedHeadRerun(ctx, pr.ForgeID, pr.Repo, pr.HeadSHA)
 	can, err := cl.CanRetryChecks(ctx, f)
 	switch {
 	case err != nil:
@@ -2363,8 +2371,8 @@ func (s *Service) waitForCancelled(ctx context.Context, b *Babysit, pr *PullRequ
 	case !can:
 		person("Waypoint can't re-run them itself: this Forgejo has no API for it.")
 		return
-	case st.n >= cancelledReruns:
-		person(fmt.Sprintf("Waypoint re-ran them %d times and they were cancelled again.", st.n))
+	case st.n+armedCount >= cancelledReruns:
+		person(fmt.Sprintf("Waypoint re-ran them %d times and they were cancelled again.", st.n+armedCount))
 		return
 	}
 	s.noteCIActive(f.ID, pr.Repo)
