@@ -420,7 +420,7 @@ func (s *Service) runAIAnswer(ctx context.Context, task string, chain []ChainMod
 			return "", "", wait
 		}
 		var be *badOutputError
-		if errors.As(err, &be) {
+		if len(attempts) == 1 && errors.As(err, &be) {
 			return "", "", invalid("the AI model's answer didn't fit: %v", be.err)
 		}
 		cause := errors.Unwrap(err)
