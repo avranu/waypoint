@@ -33,6 +33,16 @@ const (
 	// auto-cancelled by a push so newestOf skips them instead of letting them
 	// hide an earlier done audit's findings (WP-2153).
 	supersededAuditPrefix = "Superseded by push to "
+	// prMergedAuditError and prClosedAuditError are the cancellation errors on
+	// PR audits auto-cancelled when their pull request merges or closes
+	// (WP-2235), excluded alongside supersededAuditPrefix so reopening a closed
+	// PR still audits its head and does not shadow earlier done findings.
+	prMergedAuditError = "Pull request merged."
+	prClosedAuditError = "Pull request closed."
+	// autoCancelledAuditSQL matches PR audits auto-cancelled by Waypoint
+	// (superseded by push, or stopped on PR merge/close) so they neither
+	// satisfy headAudited nor shadow earlier or later finished audits.
+	autoCancelledAuditSQL = `(a.status = 'cancelled' AND (a.error LIKE '` + supersededAuditPrefix + `%' OR a.error IN ('` + prMergedAuditError + `', '` + prClosedAuditError + `')))`
 	// AuditFootprint is the purpose of the drift guard's check (WP-440):
 	// not the pull request's audit, so it neither stands in for one at a
 	// head nor hides one's findings.
@@ -78,6 +88,13 @@ func (s *Service) onPRAudit(ctx context.Context, e *Event) {
 				bg := withoutLineLocks(context.WithoutCancel(ctx))
 				s.cancelSupersededPRAudits(bg, prID)
 				s.requestVerifyingFollowUpAudit(bg, prID)
+			})
+		}
+	case (e.Kind == EvPRActivity || e.Kind == EvPRUpdated) && (e.New == "merged" || e.New == "closed"):
+		if prID := eventPRID(e); prID != 0 {
+			s.goBG(func() {
+				bg := withoutLineLocks(context.WithoutCancel(ctx))
+				s.cancelEndedPRAudits(bg, prID)
 			})
 		}
 	case e.Kind == EvCodeAudit:
@@ -930,7 +947,10 @@ func (s *Service) queuedPRAuditPeerID(ctx context.Context, reqKey string) int64 
 		return 0
 	}
 	var peerID int64
-	if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? AND status = ? AND job_id IS NULL`, peerKey, AuditQueued).Scan(&peerID) != nil {
+	if s.db.R.QueryRowContext(ctx, `SELECT a.id FROM code_audits a
+		LEFT JOIN pull_requests p ON p.id = a.pr_id
+		WHERE a.request_key = ? AND a.status = ? AND a.job_id IS NULL
+		  AND (a.pr_id IS NULL OR p.state IN ('open', 'draft'))`, peerKey, AuditQueued).Scan(&peerID) != nil {
 		return 0
 	}
 	return peerID
@@ -1297,7 +1317,7 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 		AND a.target = 'pr' AND a.paths = '[]' AND a.exclude = '[]'
 		AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
 		AND NOT `+cancelledRequeuedSQL+`
-		AND NOT (a.status = ? AND a.error LIKE ?)`, pr.ID, AuditCancelled, supersededAuditPrefix+"%")
+		AND NOT `+autoCancelledAuditSQL, pr.ID)
 	if err != nil {
 		return false, false
 	}
@@ -1506,9 +1526,9 @@ func (s *Service) headAudited(ctx context.Context, pr *PullRequest) (bool, error
 		AND a.target = 'pr' AND a.paths = '[]' AND a.exclude = '[]'
 		AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
 		AND NOT `+cancelledRequeuedSQL+`
-		AND NOT (a.status = ? AND a.error LIKE ?)
+		AND NOT `+autoCancelledAuditSQL+`
 		AND NOT (a.status IN (?, ?) AND a.request_key NOT LIKE 'pr-audit:%'
-			AND EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = a.id))`, pr.ID, AuditCancelled, supersededAuditPrefix+"%", AuditFailed, AuditLimited)
+			AND EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = a.id))`, pr.ID, AuditFailed, AuditLimited)
 	if err != nil {
 		return false, err
 	}
@@ -1944,6 +1964,54 @@ func (s *Service) cancelVerifiedSupersededPRAudit(ctx context.Context, pr *PullR
 	return true
 }
 
+// cancelEndedPRAudits deterministically cancels any queued or running audits
+// attached to a pull request once it merges or closes, freeing runner and
+// gateway audit slots (WP-2235). Queued audits are cancelled before running
+// ones so cancelling a running peer never wakes a deferred sibling, and
+// request_key is released so reopening a closed pull request still audits its
+// head cleanly without shadowing earlier done findings.
+func (s *Service) cancelEndedPRAudits(ctx context.Context, prID int64) {
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil || (pr.State != "merged" && pr.State != "closed") {
+		return
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM code_audits
+		WHERE pr_id = ? AND purpose NOT IN (?, ?) AND status IN (?, ?)
+		ORDER BY (status = ?) DESC, id`,
+		pr.ID, AuditObjective, AuditStageReview, AuditQueued, AuditRunning, AuditQueued)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "list active audits for ended pull request", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "state", pr.State, "err", err)
+		}
+		return
+	}
+	ids, err := scanIDs(rows)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read active audits for ended pull request", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "state", pr.State, "err", err)
+		}
+		return
+	}
+	for _, id := range ids {
+		cur, err := s.prByID(ctx, s.db.R, pr.ID)
+		if err != nil || (cur.State != "merged" && cur.State != "closed") {
+			return
+		}
+		why := prClosedAuditError
+		if cur.State == "merged" {
+			why = prMergedAuditError
+		}
+		jobWhy := fmt.Sprintf("Pull request #%d was %s.", cur.Number, cur.State)
+		if _, err := s.cancelAudit(ctx, SystemActor(), id, why, jobWhy, true); err != nil {
+			if !IsInvalid(err) && !errors.Is(err, ErrNotFound) {
+				s.log.WarnContext(ctx, "cancel audit for ended pull request", "repo", cur.Repo, "number", cur.Number, "pr", cur.ID, "state", cur.State, "audit", id, "err", err)
+			}
+			continue
+		}
+		s.log.InfoContext(ctx, "cancelled audit for ended pull request", "repo", cur.Repo, "number", cur.Number, "pr", cur.ID, "state", cur.State, "audit", id)
+	}
+}
+
 // pairedPeerFinishedSQL is the finished_at (or 0) of a's paired first-head
 // PR audit (pr-audit:<pr>:<sha> <-> pr-audit:<pr>:<sha>:2): when one audit of
 // a pair finishes after holding runner capacity (or after unblocking a deferred
@@ -1988,20 +2056,139 @@ func (s *Service) auditGoing(ctx context.Context, prID int64) (int64, bool) {
 
 // auditGoingErr is auditGoing, also reporting a failed read (not "no audit
 // going"), for a caller that must not start a round or merge on it (WP-748).
+// Only audits whose audited commit is in the pull request's sameChangeHeads
+// hold it, so superseded older-head audits never stall a newer head while clean
+// base-merge and renumber carries remain valid (WP-1808, WP-2095, WP-2235).
 func (s *Service) auditGoingErr(ctx context.Context, prID int64) (int64, bool, error) {
-	now := s.nowMS()
-	var id int64
-	err := s.db.R.QueryRowContext(ctx, `SELECT a.id FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
-		WHERE a.pr_id = ? AND a.status IN ('queued','running') AND `+auditHoldingSQL+`
-		ORDER BY a.id DESC LIMIT 1`,
-		append([]any{prID}, auditHoldingArgs(now)...)...).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
+	return s.auditGoingBy(ctx, prID, false)
+}
+
+func (s *Service) auditGoingBy(ctx context.Context, prID int64, notFootprint bool) (int64, bool, error) {
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if errors.Is(err, ErrNotFound) {
 		return 0, false, nil
 	}
 	if err != nil {
 		return 0, false, err
 	}
-	return id, true, nil
+	if (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
+		return 0, false, nil
+	}
+	heads, err := s.sameChangeHeads(ctx, pr)
+	if err != nil {
+		return 0, false, err
+	}
+	now := s.nowMS()
+	q := `SELECT a.id, a.target, a.ref, coalesce(a.to_sha, ''), coalesce(a.request_key, '')
+		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
+		WHERE a.pr_id = ?`
+	args := []any{prID}
+	if notFootprint {
+		q += ` AND a.purpose != ?`
+		args = append(args, AuditFootprint)
+	}
+	q += ` AND a.status IN ('queued','running') AND ` + auditHoldingSQL + ` ORDER BY a.id DESC`
+	args = append(args, auditHoldingArgs(now)...)
+	rows, err := s.db.R.QueryContext(ctx, q, args...)
+	if err != nil {
+		return 0, false, err
+	}
+	type cand struct {
+		id     int64
+		target string
+		ref    string
+		toSHA  string
+		reqKey string
+	}
+	var cands []cand
+	for rows.Next() {
+		var c cand
+		if err := rows.Scan(&c.id, &c.target, &c.ref, &c.toSHA, &c.reqKey); err != nil {
+			_ = rows.Close()
+			return 0, false, err
+		}
+		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, false, err
+	}
+	_ = rows.Close()
+	for _, c := range cands {
+		sha := strings.TrimSpace(c.toSHA)
+		if sha == "" {
+			if c.target == "branch" {
+				roundSHA, rerr := s.roundAuditHeadSHA(ctx, c.id, c.reqKey)
+				if rerr != nil {
+					return 0, false, rerr
+				}
+				if roundSHA != "" {
+					sha = roundSHA
+				} else if ref := strings.TrimSpace(c.ref); shaRE.MatchString(ref) {
+					sha = ref
+				}
+			} else {
+				sha = strings.TrimSpace(c.ref)
+			}
+		}
+		if sha != "" && slices.ContainsFunc(heads, func(h string) bool { return kernel.SameSHA(sha, h) }) {
+			return c.id, true, nil
+		}
+	}
+	return 0, false, nil
+}
+
+// roundAuditHeadSHA returns the commit SHA recorded for a branch-targeted
+// review-round audit (from work_log.before_pr), or "" when none is recorded.
+func (s *Service) roundAuditHeadSHA(ctx context.Context, auditID int64, reqKey string) (string, error) {
+	readBP := func(roundID int64) (*beforePR, error) {
+		var raw string
+		err := s.db.R.QueryRowContext(ctx, `SELECT before_pr FROM work_log WHERE id = ?`, roundID).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && raw == "") {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		var bp beforePR
+		if json.Unmarshal([]byte(raw), &bp) != nil {
+			return nil, nil
+		}
+		return &bp, nil
+	}
+	if roundID, checkSHA, isCheck := parseCheckAuditKey(reqKey); isCheck {
+		if checkSHA != "" {
+			return checkSHA, nil
+		}
+		bp, err := readBP(roundID)
+		if err != nil || bp == nil {
+			return "", err
+		}
+		if bp.ShippedHeadSHA != "" {
+			return bp.ShippedHeadSHA, nil
+		}
+		return bp.HeadSHA, nil
+	}
+	if roundID := roundOfKey(reqKey); roundID > 0 {
+		bp, err := readBP(roundID)
+		if err != nil || bp == nil {
+			return "", err
+		}
+		return bp.HeadSHA, nil
+	}
+	var raw string
+	err := s.db.R.QueryRowContext(ctx, `SELECT before_pr FROM work_log WHERE kind = 'review' AND audit_id = ? AND before_pr != '' ORDER BY id DESC LIMIT 1`, auditID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var bp beforePR
+	if json.Unmarshal([]byte(raw), &bp) != nil {
+		return "", nil
+	}
+	return bp.HeadSHA, nil
 }
 
 // auditKind names what an audit of a pull request is for, after its
@@ -2101,10 +2288,10 @@ func (s *Service) newestOf(ctx context.Context, prID int64, purpose string) (int
 	var status string
 	err := s.db.R.QueryRowContext(ctx, `SELECT a.id, a.status FROM code_audits a WHERE a.pr_id = ? AND a.purpose = ? AND a.status IN ('done','failed','limited','cancelled')
 		AND NOT `+cancelledRequeuedSQL+`
-		AND NOT (a.status = 'cancelled' AND a.error LIKE ?)
+		AND NOT `+autoCancelledAuditSQL+`
 		AND NOT ((a.status = 'cancelled' OR EXISTS (SELECT 1 FROM json_each(a.attempts) x WHERE json_extract(x.value, '$.rerun')))
 			AND EXISTS (SELECT 1 FROM code_audits n WHERE n.pr_id = a.pr_id AND n.purpose = a.purpose AND n.id > a.id AND n.status = 'done'))
-		ORDER BY coalesce(a.finished_at, a.created_at) DESC, a.id DESC LIMIT 1`, prID, purpose, supersededAuditPrefix+"%").Scan(&id, &status)
+		ORDER BY coalesce(a.finished_at, a.created_at) DESC, a.id DESC LIMIT 1`, prID, purpose).Scan(&id, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, "", nil
 	}
@@ -2185,8 +2372,8 @@ func (s *Service) newestAudits(ctx context.Context, prID int64) ([]finishedAudit
 		err = s.db.R.QueryRowContext(ctx, `SELECT a.id, a.status FROM code_audits a
 			WHERE a.pr_id = ? AND a.purpose = '' AND a.request_key = ? AND a.status IN ('done','failed','limited','cancelled')
 			AND NOT `+cancelledRequeuedSQL+`
-			AND NOT (a.status = 'cancelled' AND a.error LIKE ?)`,
-			prID, peerKey, supersededAuditPrefix+"%").Scan(&peer.id, &peer.status)
+			AND NOT `+autoCancelledAuditSQL,
+			prID, peerKey).Scan(&peer.id, &peer.status)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
