@@ -650,6 +650,14 @@ func awaitOnlineAfter(c *cli, name string, prevSeen *time.Time) {
 	c.println("Not online in Waypoint yet; check the logs above.")
 }
 
+// inRunnerChildProcess reports whether this process is running inside a
+// Waypoint runner job or runner-started session: agent/review/audit jobs set
+// WAYPOINT_RUNNER_JOB, command jobs set WAYPOINT_HEADLESS, and runner-started
+// sessions set WAYPOINT_FOLLOWUP (WP-2227).
+func inRunnerChildProcess() bool {
+	return os.Getenv(runnerJobEnv) != "" || os.Getenv(headlessJobEnv) != "" || os.Getenv("WAYPOINT_FOLLOWUP") != ""
+}
+
 func cmdRunnerRestart(c *cli, args []string) error {
 	pos, err := c.parse(c.flags(), args)
 	if err != nil {
@@ -658,7 +666,7 @@ func cmdRunnerRestart(c *cli, args []string) error {
 	if len(pos) > 0 {
 		return c.usage("unexpected %q", joinArgs(pos))
 	}
-	if os.Getenv(runnerJobEnv) != "" {
+	if inRunnerChildProcess() {
 		return errors.New("cannot run wp runner restart from inside a runner job (it would stop this job)")
 	}
 	switch runtime.GOOS {
@@ -694,17 +702,19 @@ func requireInstalled(path string) error {
 
 // preRestartSnapshot checks Waypoint before restarting: it warns if this
 // runner currently has running jobs (which restart will interrupt) and returns
-// its pre-restart LastSeenAt so awaitOnlineAfter requires a fresh heartbeat.
-func preRestartSnapshot(c *cli, name string) *time.Time {
+// its pre-restart LastSeenAt along with whether the snapshot succeeded. When
+// ok is false, the caller fails closed and does not report "Online" from an
+// unverified (potentially stale) heartbeat (WP-2227).
+func preRestartSnapshot(c *cli, name string) (prevSeen *time.Time, ok bool) {
 	if c.server() == "" || c.token() == "" {
-		return nil
+		return nil, false
 	}
 	if name == "" {
 		name = machineName()
 	}
 	rs, err := c.listRunners(context.Background(), false)
 	if err != nil {
-		return nil
+		return nil, false
 	}
 	for _, r := range rs {
 		if r.Name == name {
@@ -715,10 +725,22 @@ func preRestartSnapshot(c *cli, name string) *time.Time {
 				}
 				c.println(fmt.Sprintf("Warning: %s currently has %d running job%s; restarting will interrupt %s.", name, r.Running, pluralS(r.Running), it))
 			}
-			return r.LastSeenAt
+			return r.LastSeenAt, true
 		}
 	}
-	return nil
+	return nil, true
+}
+
+func finishRestartOnlineCheck(c *cli, name string, prevSeen *time.Time, snapshotOK bool) {
+	if c.server() == "" || c.token() == "" {
+		return
+	}
+	if !snapshotOK {
+		c.println()
+		c.println("Could not verify fresh heartbeat (pre-restart status check failed); run wp runner status or check the logs above.")
+		return
+	}
+	awaitOnlineAfter(c, name, prevSeen)
 }
 
 // restartSystemd restarts (or starts, if stopped) the already-installed
@@ -735,16 +757,14 @@ func restartSystemd(c *cli) error {
 		return err
 	}
 	name := installedRunnerName(c)
-	prevSeen := preRestartSnapshot(c, name)
+	prevSeen, snapshotOK := preRestartSnapshot(c, name)
 	ensureUserBus()
 	if out, err := sysRun("systemctl", "--user", "restart", unitName); err != nil {
 		return systemdBusErr("restart "+unitName, err, out)
 	}
 	c.println("Restarted the runner (systemd user unit " + unitName + ").")
 	c.println("Logs:   journalctl --user -u waypoint-runner -f")
-	if c.server() != "" && c.token() != "" {
-		awaitOnlineAfter(c, name, prevSeen)
-	}
+	finishRestartOnlineCheck(c, name, prevSeen, snapshotOK)
 	return nil
 }
 
@@ -759,7 +779,7 @@ func restartLaunchd(c *cli) error {
 		return err
 	}
 	name := installedRunnerName(c)
-	prevSeen := preRestartSnapshot(c, name)
+	prevSeen, snapshotOK := preRestartSnapshot(c, name)
 	domain := launchdDomain()
 	target := domain + "/" + launchdLabel
 	if _, err := sysRun("launchctl", "print", target); err == nil {
@@ -775,9 +795,7 @@ func restartLaunchd(c *cli) error {
 	if home, err := os.UserHomeDir(); err == nil {
 		c.println("Logs:   tail -f " + filepath.Join(home, "Library", "Logs", "waypoint-runner.log"))
 	}
-	if c.server() != "" && c.token() != "" {
-		awaitOnlineAfter(c, name, prevSeen)
-	}
+	finishRestartOnlineCheck(c, name, prevSeen, snapshotOK)
 	return nil
 }
 

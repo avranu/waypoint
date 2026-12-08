@@ -8,12 +8,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1059,6 +1064,8 @@ func TestRunnerRestartSystemd(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", cfg)
 	t.Setenv("XDG_RUNTIME_DIR", cfg)
 	t.Setenv(runnerJobEnv, "")
+	t.Setenv(headlessJobEnv, "")
+	t.Setenv("WAYPOINT_FOLLOWUP", "")
 
 	var calls []string
 	var sysOut string
@@ -1140,12 +1147,22 @@ func TestRunnerRestartSystemd(t *testing.T) {
 		t.Fatalf("rejected args still ran sysRun: %v", calls)
 	}
 
-	// Refuses to run from inside a Waypoint runner job (prevents self-cancel).
-	t.Setenv(runnerJobEnv, "1")
-	if err := cmdRunnerRestart(&cli{dir: e.dir, out: &out, err: &errb}, nil); err == nil || !strings.Contains(err.Error(), "inside a runner job") {
-		t.Fatalf("inside runner job: got %v, want refusal", err)
+	// Refuses to run from inside any runner job or runner-started session
+	// (agent job, command job, or followup session) to prevent self-cancel (3352.1).
+	for _, env := range []struct{ k, v string }{
+		{runnerJobEnv, "1"},
+		{headlessJobEnv, "1"},
+		{"WAYPOINT_FOLLOWUP", "42"},
+	} {
+		t.Setenv(env.k, env.v)
+		if err := cmdRunnerRestart(&cli{dir: e.dir, out: &out, err: &errb}, nil); err == nil || !strings.Contains(err.Error(), "inside a runner job") {
+			t.Fatalf("inside runner job (%s=%s): got %v, want refusal", env.k, env.v, err)
+		}
+		t.Setenv(env.k, "")
 	}
-	t.Setenv(runnerJobEnv, "")
+	if len(calls) != 0 {
+		t.Fatalf("refused runner-job calls still ran sysRun: %v", calls)
+	}
 
 	// Stale pre-restart heartbeat must NOT report "Online in Waypoint" when the
 	// restarted process never polls again, and must warn about the running job.
@@ -1182,6 +1199,29 @@ func TestRunnerRestartSystemd(t *testing.T) {
 	if !strings.Contains(out.String(), "Restarted the runner") || !strings.Contains(out.String(), "Online in Waypoint as chiron.") {
 		t.Errorf("fresh heartbeat output = %q", out.String())
 	}
+
+	// Failed pre-restart snapshot must fail CLOSED (never report a stale
+	// heartbeat as "Online in Waypoint" when the first listRunners fails, 3352.2).
+	targetURL, _ := url.Parse(e.url)
+	rp := httputil.NewSingleHostReverseProxy(targetURL)
+	var listAttempts atomic.Int32
+	flaky := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/runners" && listAttempts.Add(1) == 1 {
+			http.Error(w, "temporary outage", http.StatusBadGateway)
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	defer flaky.Close()
+	t.Setenv("WAYPOINT_SERVER", flaky.URL)
+	out.Reset()
+	if err := restartSystemd(&cli{dir: e.dir, out: &out, err: &errb}); err != nil {
+		t.Fatalf("restartSystemd (failed pre-restart snapshot): %v\n%s", err, out.String())
+	}
+	if strings.Contains(out.String(), "Online in Waypoint") || !strings.Contains(out.String(), "Could not verify fresh heartbeat") {
+		t.Errorf("failed pre-restart snapshot failed open: %q", out.String())
+	}
+	t.Setenv("WAYPOINT_SERVER", e.url)
 
 	// Error paths: generic systemctl error and bus-connection linger hint.
 	sysOut, sysErr = "Unit failed", errors.New("exit 1")
