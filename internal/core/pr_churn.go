@@ -415,10 +415,7 @@ func (s *Service) loadPRChurnPushes(ctx context.Context, prID int64) ([]prchurn.
 		out = append(out, e.push)
 	}
 	slices.SortStableFunc(out, func(a, b prchurn.Push) int {
-		if !a.At.IsZero() && !b.At.IsZero() {
-			return a.At.Compare(b.At)
-		}
-		return 0
+		return a.At.Compare(b.At)
 	})
 	return out, nil
 }
@@ -491,13 +488,14 @@ func (s *Service) RecordPRDiagnosis(ctx context.Context, actor *Actor, prID int6
 		if actor.User.ID != 0 {
 			userID = actor.User.ID
 		}
+		sessID, sessTask := t.sessionStamp(ctx)
 		if _, err := t.ExecContext(ctx, `INSERT INTO pr_churn_diagnoses(
 			pr_id, head_sha, verdict, summary, signals, hot_files, tripped_rounds, max_file_rounds,
-			by_kind, by_name, user_id, agent, created_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			by_kind, by_name, user_id, agent, created_at, session_id, session_issue_id)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			pr.ID, pr.HeadSHA, verdict, summary, string(signalsJSON), string(hotFilesJSON),
 			curData.status.Report.PushesWithFindings, curData.status.Report.MaxFileRounds,
-			byKind, byName, userID, agentName, now); err != nil {
+			byKind, byName, userID, agentName, now, sessID, sessTask); err != nil {
 			return err
 		}
 		target := fmt.Sprintf("%s#%d", pr.Repo, pr.Number)

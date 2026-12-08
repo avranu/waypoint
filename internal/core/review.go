@@ -459,7 +459,7 @@ func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history, chur
 		fmt.Fprintf(&b, promptHistory, history)
 	}
 	if churn != "" {
-		fmt.Fprintf(&b, promptChurn, churn)
+		fmt.Fprintf(&b, promptChurn, untrusted(churn))
 	}
 	b.WriteString(promptLimit)
 	if parts > 1 {

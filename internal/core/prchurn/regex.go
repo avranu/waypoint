@@ -30,7 +30,7 @@ type diffLine struct {
 }
 
 var (
-	diffHunkHeaderRE = lazyre.New(`^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,(\d+))? @@(?:\s*(.*))?$`)
+	diffHunkHeaderRE = lazyre.New(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?:\s*(.*))?$`)
 	symbolNameRE     = lazyre.New(`(?i)\b(?:func|def|function|fn|class|method|async\s+def|async\s+function)\s+(?:\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\b`)
 
 	// Regex literal constructor patterns across Go, Python, JS/TS, Rust, Java, C#, Ruby.
@@ -62,6 +62,7 @@ func parseUnifiedDiff(diff string) []parsedFileDiff {
 	var curHunk *parsedHunk
 	var oldPath string
 	oldLine, newLine := 0, 0
+	oldRem, newRem := 0, 0
 
 	flushHunk := func() {
 		if curFile != nil && curHunk != nil {
@@ -88,7 +89,8 @@ func parseUnifiedDiff(diff string) []parsedFileDiff {
 			}
 			oldPath = ""
 		case strings.HasPrefix(l, "--- ") && curHunk == nil:
-			if curFile == nil {
+			if curFile == nil || len(curFile.hunks) > 0 {
+				flushFile()
 				curFile = &parsedFileDiff{}
 			}
 			p := strings.TrimRight(strings.TrimPrefix(l, "--- "), "\t")
@@ -116,24 +118,38 @@ func parseUnifiedDiff(diff string) []parsedFileDiff {
 			flushHunk()
 			if m := diffHunkHeaderRE.FindStringSubmatch(l); m != nil {
 				os, _ := strconv.Atoi(m[1])
-				ns, _ := strconv.Atoi(m[2])
-				nc := 1
-				if m[3] != "" {
-					nc, _ = strconv.Atoi(m[3])
+				oc := 1
+				if m[2] != "" {
+					oc, _ = strconv.Atoi(m[2])
 				}
-				sym := extractHunkSymbol(m[4])
+				ns, _ := strconv.Atoi(m[3])
+				nc := 1
+				if m[4] != "" {
+					nc, _ = strconv.Atoi(m[4])
+				}
+				sym := extractHunkSymbol(m[5])
 				curHunk = &parsedHunk{oldStart: os, newStart: ns, newCount: nc, symbol: sym}
 				oldLine, newLine = os, ns
+				oldRem, newRem = oc, nc
 			}
-		case curHunk != nil && strings.HasPrefix(l, "-") && !strings.HasPrefix(l, "---"):
+		case curHunk != nil && strings.HasPrefix(l, "-"):
 			curHunk.removed = append(curHunk.removed, diffLine{line: oldLine, text: l[1:]})
 			oldLine++
-		case curHunk != nil && strings.HasPrefix(l, "+") && !strings.HasPrefix(l, "+++"):
+			oldRem--
+		case curHunk != nil && strings.HasPrefix(l, "+"):
 			curHunk.added = append(curHunk.added, diffLine{line: newLine, text: l[1:]})
 			newLine++
-		case curHunk != nil && strings.HasPrefix(l, " "):
+			newRem--
+		case curHunk != nil && (strings.HasPrefix(l, " ") || l == ""):
 			oldLine++
 			newLine++
+			oldRem--
+			newRem--
+		}
+		// A hunk header says how many lines it holds, so a "--- " or "+++ "
+		// after the last of them is the next file's header, not a changed line.
+		if curHunk != nil && oldRem <= 0 && newRem <= 0 {
+			flushHunk()
 		}
 	}
 	flushFile()
@@ -324,6 +340,8 @@ func detectHeuristicChurn(pushes []Push, findings []Finding, th Thresholds) []Re
 					// Regex was removed/replaced rather than tweaked; reset active streak.
 					st.rounds = map[string]bool{}
 					st.commits = nil
+					st.bestCount = 0
+					st.best = RegexChurn{}
 				}
 			}
 			for _, m := range mutated {

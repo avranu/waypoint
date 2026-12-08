@@ -265,8 +265,8 @@ func firstLineExcerpt(s string, maxLen int) string {
 			continue
 		}
 		line = strings.Join(strings.Fields(line), " ")
-		if len(line) > maxLen {
-			return line[:maxLen-1] + "…"
+		if r := []rune(line); len(r) > maxLen {
+			return string(r[:maxLen-1]) + "…"
 		}
 		return line
 	}

@@ -30,6 +30,8 @@ CREATE TABLE pr_churn_diagnoses (
     by_name         TEXT    NOT NULL DEFAULT '',
     user_id         INTEGER REFERENCES users(id) ON DELETE SET NULL,
     agent           TEXT    NOT NULL DEFAULT '',
-    created_at      INTEGER NOT NULL
+    created_at      INTEGER NOT NULL,
+    session_id       INTEGER REFERENCES agent_sessions(id) ON DELETE SET NULL,
+    session_issue_id INTEGER REFERENCES issues(id) ON DELETE SET NULL
 );
 CREATE INDEX pr_churn_diagnoses_pr ON pr_churn_diagnoses(pr_id, id DESC);
