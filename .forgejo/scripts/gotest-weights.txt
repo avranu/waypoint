@@ -11,6 +11,14 @@
 # TestRoundOnAUsagePauseIsBoundedAndTold, TestCLIClaimsAndPrune,
 # TestGuardPersonPromptInAutopilotAndAttachedSessions, TestCLIPROpenAndShip,
 # and systemic DB/event setup reductions).
+# A test whose subtests call t.Parallel() reports ~0s as its own Elapsed:
+# its parallel subtests finish after it. Weigh those by the wall time from the
+# test's "run" event to its "pass" (TestSessionAndServerShipsReachTheSameOutcome,
+# TestReviewAgainBeforePR, TestReviewRoundsCheckMarks, TestReviewRoundFallsBack,
+# TestReviewRoundsUnscoredLater: measured so under the -race flags on 2026-12-08).
+# Find them with `grep -n 'Parallel()' internal/core/*_test.go cmd/wp/*_test.go`.
+68 internal/core TestSessionAndServerShipsReachTheSameOutcome
+34 internal/core TestReviewAgainBeforePR
 34 internal/core TestWP2122OpenLLMsParkedConservativeRepeatMatching
 26 internal/core TestDecideRoundEveryWaitHasTimeLeft
 25 cmd/wp TestCLIPROpenAndShip
@@ -18,9 +26,11 @@
 16 internal/core TestWorkLogOneRoundPerTask
 15 cmd/wp TestRunLoopUpdatesDrainsAndRestarts
 14 internal/core TestReleaseTextsAreTrue
+14 internal/core TestReviewRoundsCheckMarks
 14 internal/core TestServerShipTransientForgeFailureEndsAtTheBound
 14 internal/core TestShipNeverStopsRetryingInSilence
 13 internal/core TestNoSecondDecisionOutsideDecideRound
+13 internal/core TestReviewRoundFallsBack
 13 internal/core TestServerShipStopsWhenAuthorityIsGone
 13 internal/core TestShipRetriedPastTheWindowAndToldOnce
 12 internal/core TestNoPromptOrdersAgentsToTakeTasks
@@ -31,6 +41,7 @@
 11 cmd/wp TestShipOnBranchNamedForAnotherTask
 11 internal/core TestHeldReviewWaitsCountFromTheTrouble
 11 internal/core TestObjectiveDiagnoseRefusals
+11 internal/core TestReviewRoundsUnscoredLater
 10 cmd/wp TestAgentJobProtectedTakesACleanMerge
 10 cmd/wp TestPrePushCheck
 10 cmd/wp TestTimedOutAgentDropsAClone
