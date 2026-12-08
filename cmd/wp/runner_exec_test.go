@@ -1163,19 +1163,20 @@ func TestRunnerRestartSystemd(t *testing.T) {
 		}
 		t.Setenv(env.k, "")
 	}
-	// Verify the exact environment produced by autopilotStartEnv() triggers the guard.
-	for _, kv := range autopilotStartEnv() {
-		if k, v, ok := strings.Cut(kv, "="); ok && k == "WAYPOINT_UNATTENDED" {
-			t.Setenv(k, v)
+	// Verify applying every variable from autopilotStartEnv() triggers the guard.
+	t.Run("autopilotStartEnv triggers guard", func(t *testing.T) {
+		for _, kv := range autopilotStartEnv() {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				t.Setenv(k, v)
+			}
 		}
-	}
-	if !inRunnerChildProcess() {
-		t.Fatal("inRunnerChildProcess() = false for autopilotStartEnv()")
-	}
-	if err := cmdRunnerRestart(&cli{dir: e.dir, out: &out, err: &errb}, nil); err == nil || !strings.Contains(err.Error(), "inside a runner job") {
-		t.Fatalf("autopilotStartEnv restart: got %v, want refusal", err)
-	}
-	t.Setenv("WAYPOINT_UNATTENDED", "")
+		if !inRunnerChildProcess() {
+			t.Fatal("inRunnerChildProcess() = false for autopilotStartEnv()")
+		}
+		if err := cmdRunnerRestart(&cli{dir: e.dir, out: &out, err: &errb}, nil); err == nil || !strings.Contains(err.Error(), "inside a runner job") {
+			t.Fatalf("autopilotStartEnv restart: got %v, want refusal", err)
+		}
+	})
 	if len(calls) != 0 {
 		t.Fatalf("refused runner-job calls still ran sysRun: %v", calls)
 	}
@@ -1233,6 +1234,9 @@ func TestRunnerRestartSystemd(t *testing.T) {
 	out.Reset()
 	if err := restartSystemd(&cli{dir: e.dir, out: &out, err: &errb}); err != nil {
 		t.Fatalf("restartSystemd (failed pre-restart snapshot): %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "could not check Waypoint for running jobs") {
+		t.Errorf("failed pre-restart snapshot missed interruption warning: %q", out.String())
 	}
 	if strings.Contains(out.String(), "Online in Waypoint") || !strings.Contains(out.String(), "Could not verify fresh heartbeat") {
 		t.Errorf("failed pre-restart snapshot failed open: %q", out.String())
@@ -1349,5 +1353,38 @@ func TestRunnerRestartLaunchd(t *testing.T) {
 	// Plist file must never be altered by restart.
 	if got, err := os.ReadFile(plistFile); err != nil || string(got) != plist {
 		t.Errorf("plist was modified by restart")
+	}
+
+	// Connected launchd restart: exercises 2+ running jobs plural warning
+	// ("2 running jobs ... interrupt them.") and stale-heartbeat check (3415.6).
+	e := newEnv(t)
+	me := e.runnerUser("robin")
+	ctx := context.Background()
+	reg := core.RunnerRegistration{Name: "macbox", Hostname: "macbox", OS: "darwin", Arch: "arm64", Version: "test", AllowedDirs: []string{"/srv"}, MaxJobs: 2}
+	r, err := e.svc.RegisterRunner(ctx, me, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := 0.0
+	for range 2 {
+		if _, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("true", "/srv")}); err != nil {
+			t.Fatal(err)
+		}
+		if w, err := e.svc.RunnerPoll(ctx, me, core.RunnerPoll{Runner: r.ID, Wait: &zero}); err != nil || w.Job == nil {
+			t.Fatalf("claim job on macbox: %v %+v", err, w)
+		}
+	}
+	printLoaded = true
+	out.Reset()
+	lc := &cli{dir: e.dir, out: &out}
+	lc.state.Runner = &runnerInstalled{Name: "macbox"}
+	if err := restartLaunchd(lc); err != nil {
+		t.Fatalf("restartLaunchd (connected): %v", err)
+	}
+	if !strings.Contains(out.String(), "Warning: macbox currently has 2 running jobs; restarting will interrupt them.") {
+		t.Errorf("expected plural running-job warning on launchd, got %q", out.String())
+	}
+	if strings.Contains(out.String(), "Online in Waypoint") || !strings.Contains(out.String(), "Not online in Waypoint yet") {
+		t.Errorf("launchd stale heartbeat failed open: %q", out.String())
 	}
 }

@@ -773,4 +773,62 @@ func TestRunnerConfirmedRemovalAndFatalExitCode(t *testing.T) {
 			t.Errorf("job state = %s, want cancelled", got.State)
 		}
 	})
+
+	// Legacy pre-WP-2227 servers return 404 {"error":"job not found"} with no
+	// code field; verify both /finish and /log still recognize the literal text.
+	t.Run("legacy codeless job not found on finish and log", func(t *testing.T) {
+		e := newEnv(t)
+		me := e.runnerUser("robin")
+		dir := t.TempDir()
+		ctx := context.Background()
+		target, _ := url.Parse(e.url)
+		proxy := httputil.NewSingleHostReverseProxy(target)
+
+		if _, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", AllowedDirs: []string{dir}}); err != nil {
+			t.Fatal(err)
+		}
+		jFinish, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("true", dir)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		jLog, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("echo start; sleep 30", dir)})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var finishCalls atomic.Int32
+		finishPath := fmt.Sprintf("/api/v1/runner/jobs/%d/finish", jFinish.ID)
+		logPath := fmt.Sprintf("/api/v1/runner/jobs/%d/log", jLog.ID)
+		front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == finishPath {
+				finishCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"job not found"}`))
+				return
+			}
+			if r.URL.Path == logPath {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"job not found"}`))
+				return
+			}
+			proxy.ServeHTTP(w, r)
+		}))
+		defer front.Close()
+		t.Setenv("WAYPOINT_SERVER", front.URL)
+
+		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		var out syncBuffer
+		if err := runRunner(rctx, &cli{dir: e.dir, out: &out, err: &out}, runnerOpts{Name: "box", Allow: []string{dir}, MaxJobs: 1, Once: true, PollWait: 0, NoUsageSync: true, NoPrep: true, NoAutoUpdate: true, CacheDir: t.TempDir()}); err != nil {
+			t.Fatalf("runRunner: %v\n%s", err, out.String())
+		}
+		if got := finishCalls.Load(); got != 1 {
+			t.Errorf("legacy finish 404 calls = %d, want 1", got)
+		}
+		if got, _ := e.svc.GetRunnerJob(ctx, me, jLog.ID, -1); got.State != "cancelled" {
+			t.Errorf("legacy log 404 job state = %s, want cancelled", got.State)
+		}
+	})
 }

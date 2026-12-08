@@ -617,13 +617,13 @@ func installLaunchd(c *cli, exe string, o runnerOpts, env map[string]string) err
 	return nil
 }
 
+// restartStatusTimeout bounds each Waypoint status check during wp runner
+// restart so a hung server cannot stall the CLI for minutes (WP-2227).
+const restartStatusTimeout = 5 * time.Second
+
 // awaitOnline waits a few seconds for the runner to show up as online.
 func awaitOnline(c *cli, o runnerOpts) {
-	name := o.Name
-	if name == "" {
-		name = machineName()
-	}
-	awaitOnlineAfter(c, name, nil)
+	awaitOnlineAfter(c, o.Name, nil)
 }
 
 // awaitOnlineAfter waits a few seconds for name to be online in Waypoint.
@@ -636,7 +636,10 @@ func awaitOnlineAfter(c *cli, name string, prevSeen *time.Time) {
 	}
 	for range 5 {
 		time.Sleep(onlineWait)
-		if rs, err := c.listRunners(context.Background(), false); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), restartStatusTimeout)
+		rs, err := c.listRunners(ctx, false)
+		cancel()
+		if err == nil {
 			for _, r := range rs {
 				if r.Name == name && r.Online && (prevSeen == nil || (r.LastSeenAt != nil && r.LastSeenAt.After(*prevSeen))) {
 					c.println()
@@ -714,8 +717,11 @@ func preRestartSnapshot(c *cli, name string) (prevSeen *time.Time, ok bool) {
 	if name == "" {
 		name = machineName()
 	}
-	rs, err := c.listRunners(context.Background(), false)
+	ctx, cancel := context.WithTimeout(context.Background(), restartStatusTimeout)
+	rs, err := c.listRunners(ctx, false)
+	cancel()
 	if err != nil {
+		c.println("Warning: could not check Waypoint for running jobs before restarting; any running jobs on this machine will be interrupted.")
 		return nil, false
 	}
 	for _, r := range rs {

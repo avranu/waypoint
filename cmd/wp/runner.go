@@ -344,7 +344,9 @@ func (p *runnerProc) logf(format string, a ...any) {
 // fatal: errors a retry won't fix (bad request, signed out, not allowed).
 // HTTP 404 is intentionally excluded across register, poll, log, and finish:
 // proxies and restarting servers can emit transient 404s; confirmed runner or
-// job absence is signalled via explicit Waypoint error codes (WP-2227).
+// job absence is handled via explicit Waypoint error codes (or code-less legacy
+// messages from pre-WP-2227 servers) in confirmedRemoved and isJobNotFound
+// (WP-2227).
 func fatal(err error) bool {
 	var ae *apiError
 	return errors.As(err, &ae) && (ae.status == 400 || ae.status == 401 || ae.status == 403)
