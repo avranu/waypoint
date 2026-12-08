@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -35,6 +36,104 @@ to tests beside changed files unless --all or WP_TEST_ALL=1 is set.`,
 
 const testsumMaxLines = 60
 const testsumMsgLines = 5
+
+// testsumBuf buffers a test command's combined stdout/stderr safely so the
+// overrun watchdog can inspect recent output without racing the child.
+type testsumBuf struct {
+	mu        sync.Mutex
+	b         bytes.Buffer
+	lastWrite time.Time
+}
+
+func (b *testsumBuf) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(p) > 0 {
+		b.lastWrite = time.Now()
+	}
+	return b.b.Write(p)
+}
+
+func (b *testsumBuf) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Bytes()
+}
+
+func (b *testsumBuf) snapshot() ([]byte, time.Time) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.b.Bytes()), b.lastWrite
+}
+
+var (
+	reGoRunLine   = lazyre.New(`^=== RUN\s+(\S+)`)
+	rePytestNode  = lazyre.New(`([\w./-]+test[\w./-]*\.py::[\w.:[\]-]+)`)
+	reFaulthandle = lazyre.New(`(?m)(?:^Timeout \([^)]+\):|^Current thread 0x[0-9a-f]+)`)
+)
+
+// testsumOverrunDetail summarizes what a stalled testsum run last produced:
+// time since last output, whether a faulthandler stack dump appeared in the
+// buffered stream, and the last started test or redacted output line (WP-1158).
+func testsumOverrunDetail(data []byte, lastWrite, now time.Time) string {
+	var parts []string
+	if lastWrite.IsZero() {
+		parts = append(parts, "no output written yet")
+	} else {
+		quiet := max(now.Sub(lastWrite).Round(time.Second), 0)
+		parts = append(parts, fmt.Sprintf("last output %s ago", quiet))
+	}
+	plain := plainOutput(data)
+	if reFaulthandle.Match(plain) {
+		parts = append(parts, "faulthandler dump seen in buffered output")
+	}
+	lastTest := lastStartedTest(data, plain)
+	if lastTest != "" {
+		parts = append(parts, "last test started: "+excerpt(lastTest, 120))
+	} else if line := lastNonEmptyLine(redactKept(string(plain))); line != "" {
+		parts = append(parts, "last line: "+excerpt(line, 120))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func lastStartedTest(raw, plain []byte) string {
+	last := ""
+	for _, l := range bytes.Split(raw, []byte("\n")) {
+		if !bytes.HasPrefix(l, []byte("{")) {
+			continue
+		}
+		var ev goStreamEvent
+		if json.Unmarshal(l, &ev) == nil && ev.Action == "run" && ev.Test != "" {
+			if ev.Package != "" {
+				last = ev.Package + "." + ev.Test
+			} else {
+				last = ev.Test
+			}
+		}
+	}
+	if last != "" {
+		return last
+	}
+	for _, l := range strings.Split(string(plain), "\n") {
+		l = strings.TrimSpace(l)
+		if m := reGoRunLine.FindStringSubmatch(l); m != nil {
+			last = m[1]
+		} else if m := rePytestNode.FindStringSubmatch(l); m != nil {
+			last = m[1]
+		}
+	}
+	return last
+}
+
+func lastNonEmptyLine(s string) string {
+	lines := strings.Split(s, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if l := strings.TrimSpace(lines[i]); l != "" {
+			return l
+		}
+	}
+	return ""
+}
 
 type testFailure struct {
 	Name string
@@ -139,7 +238,7 @@ func cmdTestsum(c *cli, args []string) error {
 		return c.testsumBase(rest, *format, *base, keep)
 	}
 	if len(rest) > 0 {
-		var buf bytes.Buffer
+		var buf testsumBuf
 		rec := newTestRunRecorder(rest)
 		note := rec.unchanged(time.Now())
 		sayUnchanged(c.err, note)
@@ -149,7 +248,13 @@ func cmdTestsum(c *cli, args []string) error {
 		code, err := c.runInSlotWith("tests", defaultSlots(), argv, &buf, &buf, rec.started, func(env []string) []string {
 			env, dropped = testEnv(env, keep)
 			return env
-		}, slotOpts{all: *all, who: "wp testsum", allCmd: "wp testsum --all --", rec: rec, nothing: &nothing})
+		}, slotOpts{
+			all: *all, who: "wp testsum", allCmd: "wp testsum --all --", rec: rec, nothing: &nothing,
+			onOverrun: func() string {
+				data, last := buf.snapshot()
+				return testsumOverrunDetail(data, last, time.Now())
+			},
+		})
 		if err != nil {
 			return err
 		}
