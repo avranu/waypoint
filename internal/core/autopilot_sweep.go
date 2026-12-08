@@ -34,21 +34,32 @@ func (s *Service) sweepAutopilot(ctx context.Context) {
 		}
 	}
 	_ = rows.Close()
-	plans := map[int64]*SpendPlan{}
+	// The plan reads one quota pool, the one the project's model draws on, so
+	// it is shared only by a person's projects on the same pool.
+	type planKey struct {
+		user int64
+		pool string
+	}
+	plans := map[planKey]*SpendPlan{}
 	for _, o := range list {
-		plan, ok := plans[o.user]
+		pool := QuotaPoolClaude
+		if _, lim, err := s.autopilotFor(ctx, s.db.R, o.user, o.project); err == nil {
+			pool = lim.autopilotModelSpec().QuotaPool
+		}
+		k := planKey{o.user, pool}
+		plan, ok := plans[k]
 		if !ok {
 			var err error
-			if plan, err = s.sweepSpendPlan(ctx, o.user); err != nil {
+			if plan, err = s.sweepSpendPlanForPool(ctx, o.user, pool); err != nil {
 				s.log.WarnContext(ctx, "autopilot sweep: the week's-end plan", "user", o.user, "err", err)
 			}
-			plans[o.user] = plan
+			plans[k] = plan
 		}
 		spent, err := s.sweepProject(ctx, o.user, o.project, plan)
 		if err != nil {
 			s.log.WarnContext(ctx, "autopilot sweep", "user", o.user, "project", o.project, "err", err)
 		}
-		if spent {
+		if spent && plan != nil {
 			plan.Start = false
 		}
 	}
@@ -123,7 +134,8 @@ func (s *Service) bindOwnSessions(ctx context.Context, userID, projectID, now in
 			SELECT x.id FROM agent_sessions x
 			JOIN typed_prompts tp ON tp.session_id = x.id AND tp.kind = ? AND tp.consumed_at >= autopilot_steps.created_at
 			WHERE x.user_id = autopilot_steps.user_id AND x.worktree = 1 AND x.started_at >= autopilot_steps.created_at
-			  AND (x.project_id = autopilot_steps.project_id OR x.project_id IS NULL)
+			  AND (x.project_id = autopilot_steps.project_id OR (x.project_id IS NULL AND x.issue_id = autopilot_steps.next_issue))
+			  AND (x.issue_id IS NULL OR x.issue_id = autopilot_steps.next_issue)
 			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id)
 			ORDER BY tp.consumed_at, x.id LIMIT 1),
 			next_session_at = coalesce(next_session_at, updated_at)

@@ -3050,6 +3050,8 @@ func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRo
 		if st.sessionID != 0 {
 			if sx, serr := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, st.sessionID), now); serr == nil {
 				pool = sessionQuotaPool(sx)
+			} else if !errors.Is(serr, sql.ErrNoRows) {
+				s.log.WarnContext(ctx, "autopilot: reading the session for its quota pool; checking the Claude pool", "step", st.id, "session", st.sessionID, "err", serr)
 			}
 		}
 		if m, err := s.autopilotMeterForPool(ctx, st.userID, pool); err == nil {

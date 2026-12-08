@@ -165,11 +165,13 @@ function PoolCard({
   limits: AutopilotLimits
   quotaOff: boolean
 }) {
-  const weekCap = quotaOff ? 0 : (pool.week_cap ?? limits.week_max ?? 0)
-  const fiveCap = quotaOff ? 0 : (pool.five_cap ?? limits.five_hour_max ?? 0)
+  // Pacing enforces only the active model's pool, so an inactive pool shows no pause threshold.
+  const enforced = !quotaOff && !!pool.active
+  const weekCap = enforced ? (pool.week_cap ?? limits.week_max ?? 0) : 0
+  const fiveCap = enforced ? (pool.five_cap ?? limits.five_hour_max ?? 0) : 0
   const weekPct = pool.week_percent
   const even = pool.week_even
-  const aheadLimit = quotaOff ? 0 : (limits.week_ahead ?? 0)
+  const aheadLimit = enforced ? (limits.week_ahead ?? 0) : 0
   const ahead = weekPct !== undefined && even !== undefined ? weekPct - even : undefined
   const paceLine = even !== undefined && aheadLimit > 0 ? even + aheadLimit : 0
   const bites = [paceLine, weekCap].filter((n) => n > 0 && n < 100)

@@ -477,6 +477,9 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 		return invalid("machine is required")
 	}
 	pool := normalizeQuotaPool(in.Pool)
+	if !knownQuotaPool(pool) {
+		return invalid("unknown quota pool %q", clip(in.Pool, 40))
+	}
 	now := s.nowMS()
 	at := now
 	if in.At > 0 && in.At <= now+60_000 && in.At > now-int64(time.Hour/time.Millisecond) {

@@ -214,9 +214,32 @@ func (p *runnerProc) execAutopilotStartT3(ctx context.Context, run *jobRun, in a
 	}
 	threadID, wtPath := parseT3ThreadStart(out)
 	say("started T3 thread %s (%s) on branch %s from %s", cmpStr(threadID, "(unknown id)"), spec.Label, branch, worktreeBase)
-	if wtPath != "" && fileExists(filepath.Join(wtPath, autopilotSetupFile)) {
-		if w := runWorktreeSetup(ctx, run, wtPath, "", in.Agent); w != "" {
+	// T3 makes the worktree itself and the agent starts at once, so setup and the
+	// post_worktree pre-task steps can only follow the launch here; say so
+	// rather than let a gate that cannot block look as if it had passed.
+	switch {
+	case wtPath == "":
+		if hasBlockingPostWorktree(preLaunch.Plan) || fileExists(filepath.Join(root, autopilotSetupFile)) {
+			w := "T3 didn't report the worktree path, so worktree setup and post-worktree pre-task steps were skipped"
 			base.Warning = strings.TrimSpace(base.Warning + " " + w)
+			say("%s", w)
+		}
+	default:
+		if fileExists(filepath.Join(wtPath, autopilotSetupFile)) {
+			if w := runWorktreeSetup(ctx, run, wtPath, "", in.Agent); w != "" {
+				base.Warning = strings.TrimSpace(base.Warning + " " + w)
+			}
+		}
+		postCtx, postCancel := context.WithTimeout(ctx, maxPreTaskPhaseBudget)
+		postOut := p.runPreTaskPostWorktree(postCtx, preLaunch.Plan, preLaunch.LocalRepo, wtPath, projKey, in.Key, "", say)
+		postCancel()
+		if w := postOut.warningText(); w != "" {
+			base.Warning = strings.TrimSpace(base.Warning + " " + w)
+		}
+		if postOut.Blocked {
+			w := "a blocking post-worktree step failed after the T3 thread had started: " + postOut.BlockReason
+			base.Warning = strings.TrimSpace(base.Warning + " " + w)
+			say("%s", w)
 		}
 	}
 	base.Outcome = "started"

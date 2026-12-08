@@ -50,6 +50,17 @@ func normalizeQuotaPool(pool string) string {
 	return out
 }
 
+// knownQuotaPool says whether pool is one of the pools quota is kept for; a
+// reporter can't make up others, each of which every meter read would query.
+func knownQuotaPool(pool string) bool {
+	for _, m := range quotaPoolOrder {
+		if m.pool == pool {
+			return true
+		}
+	}
+	return false
+}
+
 // quotaPoolLabel returns a human-readable label for a quota pool.
 func quotaPoolLabel(pool string) string {
 	p := normalizeQuotaPool(pool)
