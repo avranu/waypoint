@@ -62,6 +62,8 @@ type queueResult struct {
 	timedOut  bool
 	blocked   bool
 	abandoned bool
+	// unknown: the agent count was never readable, so live is not a count.
+	unknown bool
 }
 
 // slotQueue holds a call until live agents (and calls admitted but not yet
@@ -79,12 +81,14 @@ type slotQueue struct {
 func (q slotQueue) run() queueResult {
 	start := q.w.now()
 	n := 0
+	counted := false
 	for {
 		if q.w.gone() {
 			return queueResult{waited: q.w.now().Sub(start), live: n, abandoned: true}
 		}
 		if c, ok := q.count(); ok {
 			n = c
+			counted = true
 			if c < q.limit {
 				a, ok := q.admit()
 				if ok {
@@ -96,7 +100,7 @@ func (q slotQueue) run() queueResult {
 			}
 		}
 		if waited := q.w.now().Sub(start); waited >= q.bound {
-			return queueResult{waited: waited, live: n, timedOut: true}
+			return queueResult{waited: waited, live: n, timedOut: true, unknown: !counted}
 		}
 		q.w.sleep(q.poll)
 	}
@@ -208,6 +212,10 @@ func (c *cli) waitForSlot(session string, res reservation, limit int) queueResul
 // queueTimedOutText is what the agent is told when its start waited the whole
 // bound and went through undecided.
 func queueTimedOutText(r queueResult, limit int) string {
+	if r.unknown {
+		return fmt.Sprintf("Claude Code's state could not be read, so the number of running agents is unknown; this start waited %s. If it is refused, start it when the next one finishes, which you are told about.",
+			shortDuration(r.waited))
+	}
 	n := max(r.live, limit)
 	return fmt.Sprintf("%d agents are running, the most Claude Code runs at once; this start waited %s. If it is refused, start it when the next one finishes, which you are told about.",
 		n, shortDuration(r.waited))

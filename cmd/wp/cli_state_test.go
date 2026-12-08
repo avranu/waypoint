@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +16,7 @@ import (
 // concurrent state mutations and readers (pasted/posted, gate queue,
 // addSessionHeaders, claimAutoUpdate) must neither race nor lose writes.
 func TestCLIStateConcurrentInMemory(t *testing.T) {
+	t.Setenv("WAYPOINT_SESSION", "")
 	c := &cli{agent: "test/model"}
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -85,7 +87,9 @@ func TestCLIStateConcurrentInMemory(t *testing.T) {
 			req, _ := http.NewRequest("GET", "http://example.invalid/api/v1/me", nil)
 			req.Header.Set("Authorization", "Bearer wp_test")
 			c.addSessionHeaders(req)
-			if req.Header.Get("X-Waypoint-Session") == "sess-in-mem" {
+			if got := req.Header.Get("X-Waypoint-Session"); got != "sess-in-mem" {
+				t.Errorf("X-Waypoint-Session = %q, want sess-in-mem", got)
+			} else {
 				seenSession.Add(1)
 			}
 			c.claimAutoUpdate("v1.2.0", func(u *updateCheck) bool {
@@ -125,22 +129,20 @@ func TestCLIStateConcurrentInMemory(t *testing.T) {
 	if !c.isPastedPrompt("s1", "hello world") {
 		t.Errorf("isPastedPrompt = false after notePastedPrompt")
 	}
-	if seenPasted.Load() == 0 && seenSession.Load() == 0 {
-		// Re-check session header deterministically (in case WAYPOINT_SESSION was set in env).
-		if os.Getenv("WAYPOINT_SESSION") == "" {
-			req, _ := http.NewRequest("GET", "http://example.invalid/api/v1/me", nil)
-			req.Header.Set("Authorization", "Bearer wp_test")
-			c.addSessionHeaders(req)
-			if got := req.Header.Get("X-Waypoint-Session"); got != "sess-in-mem" {
-				t.Errorf("X-Waypoint-Session = %q, want sess-in-mem", got)
-			}
-		}
+	if seenPasted.Load() == 0 {
+		t.Errorf("isPastedPrompt never observed the pasted prompt during concurrent writes")
+	}
+	if seenSession.Load() != 100 {
+		t.Errorf("session header seen %d times, want 100", seenSession.Load())
 	}
 }
 
 // Audit 3480.1 & 3480.8: settleStarts in-memory branch (c.dir == "") uses
 // cloneState safely under concurrent updates and returns an independent copy.
 func TestSettleStartsInMemoryAndCloneState(t *testing.T) {
+	oldPoll := agentsWaitPoll
+	agentsWaitPoll = 10 * time.Millisecond
+	t.Cleanup(func() { agentsWaitPoll = oldPoll })
 	c := &cli{}
 	now := time.Now()
 	if err := c.updateState(func(s *State) {
@@ -191,5 +193,21 @@ func TestGateQueueFailClosedOnUnreadableState(t *testing.T) {
 	}
 	if c.chainBlocked("s1", "caller", now) {
 		t.Fatalf("chainBlocked on corrupt state.json = true, want false")
+	}
+}
+
+func TestQueueTimedOutTextUnreadableState(t *testing.T) {
+	got := queueTimedOutText(queueResult{waited: 4 * time.Minute, unknown: true}, 20)
+	if !strings.Contains(got, "could not be read") || strings.Contains(got, "20 agents are running") {
+		t.Fatalf("text = %q", got)
+	}
+	q := slotQueue{limit: 20, bound: time.Second, poll: time.Second,
+		w: gateWaits{now: func() func() time.Time {
+			t0 := time.Now()
+			return func() time.Time { t0 = t0.Add(time.Second); return t0 }
+		}(), sleep: func(time.Duration) {}, gone: func() bool { return false }},
+		count: func() (int, bool) { return 0, false }}
+	if r := q.run(); !r.timedOut || !r.unknown {
+		t.Fatalf("run = %+v, want timedOut and unknown", r)
 	}
 }

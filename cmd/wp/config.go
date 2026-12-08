@@ -406,7 +406,9 @@ type cli struct {
 	// helpers). In memory mode (c.dir == "") it is held across caller callbacks
 	// in changeState/readState/readStateErr, so callbacks must not re-enter
 	// state helpers or cli.send/addSessionHeaders. Single-command CLI/hook
-	// invocations run sequentially on one goroutine.
+	// invocations run sequentially on one goroutine. Only the helpers named
+	// above take it; other direct c.state readers (claims, hooks, guard, kit)
+	// run on one goroutine and must not be called concurrently with a write.
 	stateMu       sync.Mutex
 	state         State
 	out           io.Writer
