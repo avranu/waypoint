@@ -547,13 +547,23 @@ func (s *Service) RecordPRPushDiff(ctx context.Context, prID int64, prevSHA, sha
 }
 
 // onPRChurnEvent reacts in dispatch to PR pushes by capturing the commit diff
-// between the previous head SHA and the new head SHA into pr_push_diffs.
+// between the previous head SHA and the new head SHA into pr_push_diffs, and
+// to a recorded diagnosis by looking at the pull request's merge again: the
+// diagnosis lifts the churn hold an armed merge or its babysit waits on, and
+// nothing else would look until something unrelated changed.
 func (s *Service) onPRChurnEvent(ctx context.Context, e *Event) {
-	if e.Kind != EvPRActivity || e.New != "pushed" {
-		return
-	}
 	prID := eventPRID(e)
 	if prID == 0 {
+		return
+	}
+	if e.Kind == EvPRChurnDiagnosed {
+		s.goBG(func() {
+			s.maybeAutoMerge(withoutLineLocks(context.WithoutCancel(ctx)), prID)
+			s.nudgeBabysit(prID, false)
+		})
+		return
+	}
+	if e.Kind != EvPRActivity || e.New != "pushed" {
 		return
 	}
 	s.goBG(func() {
@@ -617,21 +627,36 @@ func (s *Service) refuseChurnShip(ctx context.Context, prID int64) error {
 		prchurn.BannerHeading, pr.Repo, pr.Number, strings.Join(data.status.Report.Reasons, "; "), pr.Number)
 }
 
-// refuseChurnMerge refuses an agent merge of a PR under an active churn hold;
-// a person may still merge directly (mirroring refuseDiagnoseMerge).
-func (s *Service) refuseChurnMerge(ctx context.Context, actor *Actor, pr *PullRequest) error {
-	if actor == nil || actor.AgentName() == "" {
-		return nil
-	}
-	return s.churnMergeHold(ctx, pr)
+// churnHoldPrefix starts the readiness reason of an armed pull request held
+// for review churn.
+const churnHoldPrefix = "review churn holds it until an architectural diagnosis is recorded"
+
+// churnHoldReason is the readiness reason an armed merge waits on under a
+// churn hold. It stays the same while the hold lasts (the hot files and
+// counts may change), so merge_holds keeps one hold, and it quotes nothing
+// from the forge.
+func churnHoldReason(number int) string {
+	return fmt.Sprintf("%s (wp pr diagnose %d)", churnHoldPrefix, number)
 }
 
-// churnMergeHold refuses any merge of a PR under an active churn hold. Armed
-// merges go through it whoever armed them: churn usually trips after the PR
-// was armed, as review rounds pile up, and nobody who armed it decided to
-// merge past a hold. A person can still merge by hand.
-func (s *Service) churnMergeHold(ctx context.Context, pr *PullRequest) error {
+// churnHeld says whether pr is under an active churn hold.
+func (s *Service) churnHeld(ctx context.Context, pr *PullRequest) (bool, error) {
 	if pr == nil {
+		return false, nil
+	}
+	data, err := s.loadPRChurnData(ctx, pr)
+	if err != nil {
+		return false, err
+	}
+	return data.status.HoldActive, nil
+}
+
+// refuseChurnMerge refuses an agent merge of a PR under an active churn hold;
+// a person may still merge directly (mirroring refuseDiagnoseMerge). An
+// armed merge is held by the same hold through readiness (reviewHolds),
+// whoever armed it.
+func (s *Service) refuseChurnMerge(ctx context.Context, actor *Actor, pr *PullRequest) error {
+	if actor == nil || actor.AgentName() == "" || pr == nil {
 		return nil
 	}
 	data, err := s.loadPRChurnData(ctx, pr)

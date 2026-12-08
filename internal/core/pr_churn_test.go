@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -577,9 +578,12 @@ func TestPRChurnExternalPushCapturesDiff(t *testing.T) {
 	}
 }
 
-// Audit #3386.2: churn usually trips after a PR was armed, as review rounds
-// pile up. The armed merge is then held (not failed) until an architectural
-// diagnosis is recorded, and merges on the next look once it is.
+// Audits #3386.2 and #3435.1: churn usually trips after a PR was armed, as
+// review rounds pile up. The churn hold is then a readiness hold of the armed
+// merge like any other: it is recorded in merge_holds, it takes the pull
+// request out of the merge line (unsettled) so it can't hold the line's
+// front, and it is not a failed merge. Recording the diagnosis wakes the
+// merge: nothing calls maybeAutoMerge by hand after it.
 func TestArmedMergeHeldByChurnHold(t *testing.T) {
 	se, id := armedReadyPR(t)
 	se.sg.mu.Lock()
@@ -608,23 +612,46 @@ func TestArmedMergeHeldByChurnHold(t *testing.T) {
 		t.Fatalf("expected an active churn hold, got %+v", st)
 	}
 
+	want := churnHoldReason(pr.Number)
+	rd, err := se.s.readiness(se.ctx, se.pr(5))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rd.Ready || !slices.Contains(rd.Reasons, want) {
+		t.Fatalf("readiness under a churn hold: ready %v, reasons %q; want %q", rd.Ready, rd.Reasons, want)
+	}
+	if queueable(se.pr(5), rd.Reasons) || personal(se.pr(5), rd.Reasons) != "" {
+		t.Errorf("a churn hold should neither join the line nor wait on a person: %q", rd.Reasons)
+	}
+	if why, unread := se.s.unsettled(se.ctx, se.pr(5)); why != want || unread {
+		t.Errorf("unsettled = %q, %v; want %q so the line drops it", why, unread, want)
+	}
+	// A person may still merge it directly: their readiness has no churn hold.
+	if rd, err := se.s.readinessFor(se.ctx, se.pr(5), false); err != nil || slices.Contains(rd.Reasons, want) {
+		t.Errorf("a person's direct merge is held by churn: %v %q", err, rd.Reasons)
+	}
+
 	within(t, "maybeAutoMerge", func() { se.s.maybeAutoMerge(se.ctx, id) })
 	got := se.pr(5)
 	if got.State != "open" || len(se.sg.merged()) != 0 {
 		t.Fatalf("armed PR under a churn hold merged: state %q, merged %+v", got.State, se.sg.merged())
 	}
-	if !strings.HasPrefix(got.armedNote, "held: "+prchurn.BannerHeading) {
-		t.Errorf("armed_note = %q; want a churn hold note", got.armedNote)
-	}
 	if strings.HasPrefix(got.armedNote, mergeFailedNote) {
 		t.Errorf("a churn hold is not a failed merge: %q", got.armedNote)
+	}
+	holds, err := se.s.prHolds(se.ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(holds, func(h PRHold) bool { return strings.HasPrefix(h.What, churnHoldPrefix) && h.Until == nil }) {
+		t.Errorf("merge_holds has no open churn hold: %+v", holds)
 	}
 
 	if _, err := se.s.RecordPRDiagnosis(se.ctx, se.admin, id, PRDiagnosisInput{Verdict: "simplify", Summary: "Replace the guard regexes with a parser."}); err != nil {
 		t.Fatalf("RecordPRDiagnosis: %v", err)
 	}
-	within(t, "maybeAutoMerge", func() { se.s.maybeAutoMerge(se.ctx, id) })
+	within(t, "the diagnosis's wake", se.s.Wait)
 	if len(se.sg.merged()) != 1 {
-		t.Fatalf("diagnosed PR didn't merge: %+v", se.sg.merged())
+		t.Fatalf("recording the diagnosis didn't wake the armed merge: merged %+v, note %q", se.sg.merged(), se.pr(5).armedNote)
 	}
 }
