@@ -520,12 +520,12 @@ func (f *prepFit) sampleFlat() []float64 {
 	}
 	zs := prepNormals(k)
 	if k == 2 {
-		rows := make([]float64, prepDraws*2)
+		rows := make([]float64, prepDraws*k)
 		l00 := math.Sqrt(max(f.Cov[0][0], 1e-12))
 		l10 := f.Cov[1][0] / l00
 		l11 := math.Sqrt(max(f.Cov[1][1]-l10*l10, 1e-12))
 		m0, m1 := f.Mean[0], f.Mean[1]
-		for n := 0; n < len(zs); n += 2 {
+		for n := 0; n+1 < len(zs) && n+1 < len(rows); n += 2 {
 			z0, z1 := zs[n], zs[n+1]
 			rows[n] = m0 + l00*z0
 			rows[n+1] = m1 + l10*z0 + l11*z1
