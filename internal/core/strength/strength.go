@@ -13,7 +13,7 @@ import (
 )
 
 // Efforts are the reasoning levels, weakest first.
-var Efforts = []string{"low", "medium", "high", "xhigh", "max"}
+var Efforts = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
 
 // tiers are the ranked families, weakest first; families within a tier are
 // treated as comparable in capability (with version compared only within the
@@ -47,6 +47,13 @@ var rank, lineage = func() (map[string]int, map[string]string) {
 			l[f] = f
 		}
 	}
+	// Versions are comparable within one provider, not just one family.
+	for _, f := range []string{"gemini-flash", "gemini-carbon", "gemini-argon", "gemini-orchestrator", "gemini-pro", "gemini-neon", "gemini-hydrogen"} {
+		l[f] = "gemini"
+	}
+	for _, f := range []string{"gpt-mini", "gpt-oss", "o-mini", "gpt-4", "gpt", "o-series"} {
+		l[f] = "openai"
+	}
 	l["fable"] = "claude-apex"
 	l["mythos"] = "claude-apex"
 	return r, l
@@ -69,7 +76,7 @@ var (
 	dated       = regexp.MustCompile(`[\s._-]\d{8}$`)
 	lone        = regexp.MustCompile(`(?:^|[^\d])(\d{1,2})[\s._-]*$`)
 	bracketSuff = regexp.MustCompile(`\[[^\]]*\]$`)
-	effortSuff  = regexp.MustCompile(`(?:[\s._:-]+)(low|medium|high|xhigh|max)(?:[\s._-]+fast)?$`)
+	effortSuff  = regexp.MustCompile(`(?:[\s._:-]+)(minimal|low|medium|high|xhigh|max)(?:[\s._-]+fast)?$`)
 )
 
 // Parse reads a model name ("claude-sonnet-5-5", "anthropic/claude-code
@@ -84,7 +91,8 @@ func Parse(name, effort string) Model {
 	}
 	low := strings.ToLower(m.Name)
 	low = strings.TrimSpace(bracketSuff.ReplaceAllString(low, ""))
-	if g := effortSuff.FindStringSubmatchIndex(low); g != nil {
+	if g := effortSuff.FindStringSubmatchIndex(low); g != nil && !(low[g[2]:g[3]] == "max" && strings.HasSuffix(low[:g[0]], "codex")) {
+		// "-max" after "codex" (gpt-5.1-codex-max) is a model variant, not an effort.
 		if m.Effort == "" {
 			m.Effort = low[g[2]:g[3]]
 		}
@@ -101,6 +109,8 @@ func Parse(name, effort string) Model {
 	// version or "codex" stays unranked.
 	if fam == "gpt" {
 		switch {
+		case m.Major > 0 && m.Major < 4:
+			m.Family = "gpt-mini" // gpt-3.x and older are weak models
 		case m.Major > 0 && m.Major < 5:
 			m.Family = "gpt-4"
 		case m.Major == 0 && !hasWord(low, "codex"):

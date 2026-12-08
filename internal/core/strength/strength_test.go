@@ -134,3 +134,21 @@ func TestCompareReason(t *testing.T) {
 		t.Errorf("reason %q", r)
 	}
 }
+
+func TestProviderLineageAndEdgeNames(t *testing.T) {
+	if m := Parse("gpt-5.1-codex-max", ""); m.Effort != "" || m.Family != "gpt" {
+		t.Errorf("codex-max parsed as %+v", m)
+	}
+	if m := Parse("gpt-5.2-codex", "minimal"); m.Effort != "minimal" {
+		t.Errorf("minimal effort lost: %+v", m)
+	}
+	if f := Parse("gpt-3.5-turbo", "").Family; f != "gpt-mini" {
+		t.Errorf("gpt-3.5 family = %q", f)
+	}
+	if v, _ := Compare(Parse("gemini-4-neon", ""), Parse("gemini-5-hydrogen", "")); v != Weaker {
+		t.Errorf("older gemini rejecting newer same-tier gemini: %s", v)
+	}
+	if v, _ := Compare(Parse("gpt-5.2-codex", "minimal"), Parse("claude-opus-5-5", "high")); v != Weaker {
+		t.Errorf("minimal gpt rejecting opus-high: %s", v)
+	}
+}

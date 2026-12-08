@@ -407,7 +407,7 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 			sets := []string{"last_seen_at = max(last_seen_at, ?)", "ended_at = NULL", "state = 'working'"}
 			args := []any{at}
 			obsModel := false
-			if model != "" && model != existingModel {
+			if model != "" && model != existingModel && existingCLI != "claude" {
 				allow := false
 				switch {
 				case existingModel != "":

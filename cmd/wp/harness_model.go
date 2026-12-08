@@ -54,7 +54,7 @@ func codexTranscriptOfSession(id string) string {
 	if root == "" {
 		return ""
 	}
-	suffix := id + ".jsonl"
+	suffix := "-" + id + ".jsonl" // rollout-<time>-<id>.jsonl; a bare suffix could match another session
 	var found string
 	for _, sub := range []string{"sessions", "archived_sessions"} {
 		dir := filepath.Join(root, sub)
@@ -155,8 +155,10 @@ func scanBoundedLines(path string, fn func([]byte)) {
 		if tailOff < harnessModelHeadMax {
 			tailOff = harnessModelHeadMax
 		}
-		if _, err := f.Seek(tailOff, io.SeekStart); err == nil {
-			readRange(f, harnessModelTailMax, true)
+		if _, err := f.Seek(tailOff-1, io.SeekStart); err == nil {
+			// Start one byte early: the first "line" is then either the
+			// previous line's newline (boundary) or a partial line; skip it.
+			readRange(f, harnessModelTailMax+1, true)
 		}
 	}
 }
@@ -206,7 +208,7 @@ func codexTranscriptModel(path string) (model, effort string) {
 				ReasoningEffort string `json:"reasoning_effort"`
 			} `json:"payload"`
 		}
-		if json.Unmarshal(line, &l) != nil {
+		if json.Unmarshal(line, &l) != nil || (l.Type != "turn_context" && l.Type != "session_meta") {
 			return
 		}
 		m := cleanModel(l.Model)
