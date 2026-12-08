@@ -334,51 +334,59 @@ func TestNonClaudeSessionModelRegistrationAndSpoofingGuards(t *testing.T) {
 	ag := *re.admin
 	ag.Agent = "google/antigravity"
 
-	// 1. A session the CLI headers create gets no model from them, however
-	// strong the claim, and a later prompt hook can't fill it either: only the
-	// harness's own hooks establish a model (WP-2036, WP:R-569).
-	spoof := re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-spoof", "devhost", "antigravity", "/repo", "claude-fable-5-2", "max")
-	if spoof == 0 {
+	modelOf := func(id int64) string {
+		t.Helper()
+		var m string
+		if err := re.s.db.R.QueryRow(`SELECT model FROM agent_sessions WHERE id = ?`, id).Scan(&m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	// 1. A session the CLI headers create (no hooks installed) takes the
+	// model wp read from its transcript, as a SessionStart hook's would be
+	// taken: both come from the agent's own wp (WP-2228). Once known, neither
+	// a header nor a hook can raise it (WP-2036, WP:R-569).
+	sid := re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-cli-1", "devhost", "antigravity", "/repo", "gemini-4-neon-high", "")
+	if sid == 0 {
 		t.Fatal("EnsureCLISessionWithModel returned 0")
 	}
-	var stored string
-	if err := re.s.db.R.QueryRow(`SELECT model FROM agent_sessions WHERE id = ?`, spoof).Scan(&stored); err != nil {
-		t.Fatal(err)
+	if m := modelOf(sid); m != "gemini-4-neon-high" {
+		t.Fatalf("stored model = %q, want gemini-4-neon-high", m)
 	}
-	if stored != "" {
-		t.Fatalf("header-created session stored model %q, want none", stored)
+	re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-cli-1", "devhost", "antigravity", "/repo", "claude-fable-5-2", "")
+	for _, event := range []string{"SessionStart", "UserPromptSubmit", "Stop"} {
+		if _, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
+			hook("devhost", "agy-cli-1", event, func(ev *HookEvent) {
+				ev.CLI = "antigravity"
+				ev.Model = "claude-fable-5-2"
+				ev.Prompt = "spoof"
+			}),
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-spoof", "devhost", "antigravity", "/repo", "claude-fable-5-2", "")
+	if m := modelOf(sid); m != "gemini-4-neon-high" {
+		t.Fatalf("upgrade claims raised the model to %q", m)
+	}
+
+	// The CLI headers may register a session before its SessionStart hook
+	// arrives (WP-2228, 3416.1): the hook's model then establishes it, and a
+	// later stronger header claim doesn't raise it.
+	race := re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-race", "devhost", "antigravity", "/repo", "", "")
 	if _, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
-		hook("devhost", "agy-spoof", "UserPromptSubmit", func(ev *HookEvent) {
+		hook("devhost", "agy-race", "SessionStart", func(ev *HookEvent) {
 			ev.CLI = "antigravity"
-			ev.Model = "claude-fable-5-2"
-			ev.Prompt = "spoof"
+			ev.Model = "gemini-4-carbon-high"
 		}),
 	}); err != nil {
 		t.Fatal(err)
 	}
-	agSpoof := ag
-	agSpoof.Session = spoof
-	if err := re.reject(&agSpoof, 1, "a.go:1"); err == nil || !strings.Contains(err.Error(), "doesn't know which model") {
-		t.Fatalf("header-claimed fable rejected grok-4.7-high: err = %v", err)
+	re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-race", "devhost", "antigravity", "/repo", "gemini-4-neon-high", "")
+	if m := modelOf(race); m != "gemini-4-carbon-high" {
+		t.Fatalf("header-then-SessionStart session model = %q, want gemini-4-carbon-high", m)
 	}
 
-	// A session its SessionStart hook created with gemini-4-neon-high ranks as
-	// that, and the CLI headers for it don't change it.
-	res0, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
-		hook("devhost", "agy-cli-1", "SessionStart", func(ev *HookEvent) {
-			ev.CLI = "antigravity"
-			ev.Model = "gemini-4-neon-high"
-		}),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sid := re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-cli-1", "devhost", "antigravity", "/repo", "gemini-4-neon-high", "")
-	if sid != res0.Session {
-		t.Fatalf("EnsureCLISessionWithModel = %d, want the hook's session %d", sid, res0.Session)
-	}
 	ag.Session = sid
 	if err := re.reject(&ag, 1, "a.go:1"); err != nil {
 		t.Fatalf("antigravity gemini-4-neon-high reject grok-4.7-high: %v", err)
@@ -390,18 +398,12 @@ func TestNonClaudeSessionModelRegistrationAndSpoofingGuards(t *testing.T) {
 	// 2. Downgrading via EnsureCLISessionWithModel updates model and revokes
 	// rejection authority; trying to upgrade back is refused.
 	re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-cli-1", "devhost", "antigravity", "/repo", "gemini-4-carbon-low", "")
-	if err := re.s.db.R.QueryRow(`SELECT model FROM agent_sessions WHERE id = ?`, sid).Scan(&stored); err != nil {
-		t.Fatal(err)
-	}
-	if stored != "gemini-4-carbon-low" {
-		t.Fatalf("downgraded model = %q, want gemini-4-carbon-low", stored)
+	if m := modelOf(sid); m != "gemini-4-carbon-low" {
+		t.Fatalf("downgraded model = %q, want gemini-4-carbon-low", m)
 	}
 	re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-cli-1", "devhost", "antigravity", "/repo", "gemini-4-neon-high", "")
-	if err := re.s.db.R.QueryRow(`SELECT model FROM agent_sessions WHERE id = ?`, sid).Scan(&stored); err != nil {
-		t.Fatal(err)
-	}
-	if stored != "gemini-4-carbon-low" {
-		t.Fatalf("upgrade attempt overwrote model to %q", stored)
+	if m := modelOf(sid); m != "gemini-4-carbon-low" {
+		t.Fatalf("upgrade attempt overwrote model to %q", m)
 	}
 	if err := re.reject(&ag, 2, "b.go:2"); err == nil || !strings.Contains(err.Error(), "low effort is below high") {
 		t.Fatalf("downgraded session still rejected grok-4.7-high: err = %v", err)

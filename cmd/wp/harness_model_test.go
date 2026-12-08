@@ -42,11 +42,11 @@ func writeAgyTranscript(t *testing.T, appData, convID string, models ...string) 
 }
 
 // TestAntigravityCLIAuditRejectionReportsModelAndEnforcesRank is the end-to-end
-// behavioral regression test for WP-2228: an Antigravity / T3 Code session
-// whose hooks reported its model is ranked against the finding's finder model,
-// and the model wp reads from the local transcript (X-Waypoint-Model) can only
-// lower that rank. A session only the CLI headers registered has no model
-// Waypoint trusts, however strong the header's claim (WP-2036, WP:R-569).
+// behavioral regression test for WP-2228: an Antigravity / T3 Code session,
+// even with no Waypoint hooks installed, reports the model wp reads from its
+// local transcript (X-Waypoint-Model) and is ranked against the finding's
+// finder model; once a model is known (here from a hook), the transcript's
+// can only lower it (WP-2036, WP:R-569).
 func TestAntigravityCLIAuditRejectionReportsModelAndEnforcesRank(t *testing.T) {
 	e := newEnv(t)
 	me := e.runnerUser("robin")
@@ -106,23 +106,13 @@ func TestAntigravityCLIAuditRejectionReportsModelAndEnforcesRank(t *testing.T) {
 		}
 	}
 
-	// 0. A session no hook started can't claim a model through the header,
-	// even with a transcript naming a strong one.
-	headerConv := "00000000-0000-4000-8000-000000000000"
-	writeAgyTranscript(t, appData, headerConv, "gemini-4-neon-high")
-	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", headerConv)
-	out, code := e.run("audit", "mark", "1.1", "rejected", "-m", "false positive", "--evidence", "cache.go:41 drops old keys")
-	if code == 0 || !strings.Contains(out, "doesn't know which model") {
-		t.Fatalf("header-only session should be refused (%d):\n%s", code, out)
-	}
-
-	// 1. Strong Antigravity session (gemini-4-neon-high) rejects cursor/grok-4.7-high finding.
+	// 1. Strong Antigravity session (gemini-4-neon-high), no hooks, rejects a
+	// cursor/grok-4.7-high finding.
 	neonConv := "11111111-1111-4111-8111-111111111111"
 	writeAgyTranscript(t, appData, neonConv, "gemini-4-neon-high")
-	hookStart(neonConv, "gemini-4-neon-high")
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", neonConv)
 
-	out, code = e.run("audit", "mark", "1.1", "rejected", "-m", "false positive", "--evidence", "cache.go:41 drops old keys")
+	out, code := e.run("audit", "mark", "1.1", "rejected", "-m", "false positive", "--evidence", "cache.go:41 drops old keys")
 	if code != 0 || !strings.Contains(out, "Marked 1.1 rejected") {
 		t.Fatalf("gemini-4-neon-high reject failed (%d):\n%s", code, out)
 	}
@@ -144,7 +134,6 @@ func TestAntigravityCLIAuditRejectionReportsModelAndEnforcesRank(t *testing.T) {
 	// 2. Weak Antigravity session (gemini-3.8-flash-medium) is refused against cursor/grok-4.7-high.
 	flashConv := "22222222-2222-4222-8222-222222222222"
 	writeAgyTranscript(t, appData, flashConv, "gemini-3.8-flash-medium")
-	hookStart(flashConv, "gemini-3.8-flash-medium")
 	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", flashConv)
 
 	out, code = e.run("audit", "mark", "1.2", "rejected", "-m", "false positive", "--evidence", "cache.go:50")

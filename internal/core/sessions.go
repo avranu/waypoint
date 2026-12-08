@@ -354,12 +354,16 @@ func (s *Service) EnsureCLISession(ctx context.Context, actor *Actor, cliID, mac
 
 // EnsureCLISessionWithModel is EnsureCLISession with the model and reasoning
 // effort the CLI read from the local harness transcript (X-Waypoint-Model /
-// X-Waypoint-Effort; WP-2228). The headers come from the agent's own wp
-// process, so they may only lower what a session ranks as, never establish
-// it (WP-2036, WP:R-569): a header model replaces a known model only when it
-// is weaker, and a session this call creates keeps an empty model, locked
-// with model_unknown so a later hook can't fill it either. Efforts are only
-// recorded, and rejecterModel takes the lowest, so they can't raise rank.
+// X-Waypoint-Effort; WP-2228). The headers and the hooks are both sent by
+// the agent's own wp under its own token, so they are held to one rule
+// (WP-2036, WP:R-569), the one touchSession applies to hooks: the first model
+// claimed for a session establishes it, whichever arrives first; after that a
+// claim may only lower it; and a session that stopped with no model
+// (model_unknown) stays unknown. Treating the header as less trustworthy than
+// a SessionStart hook would protect nothing, since a hook can open a fresh
+// session with any model, and it left sessions without hooks unranked.
+// Efforts are only recorded, and rejecterModel takes the lowest, so they
+// can't raise rank.
 func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, cliID, machine, cliName, cwd, model, effort string) int64 {
 	if actor == nil || actor.User == nil || actor.User.ID == 0 || !actor.IsAgent() {
 		return 0
@@ -408,8 +412,18 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 			sets := []string{"last_seen_at = max(last_seen_at, ?)", "ended_at = NULL", "state = 'working'"}
 			args := []any{at}
 			obsModel := false
-			if model != "" && model != existingModel && existingModel != "" && existingCLI != "" && existingCLI != "claude" {
-				if weakerRejecter(currentVersion(strength.Parse(model, "")), currentVersion(strength.Parse(existingModel, ""))) {
+			if model != "" && model != existingModel && existingCLI != "" && existingCLI != "claude" {
+				allow := false
+				if existingModel == "" {
+					locked, err := modelUnknownLocked(ctx, t, id)
+					if err != nil {
+						return err
+					}
+					allow = !locked
+				} else {
+					allow = weakerRejecter(currentVersion(strength.Parse(model, "")), currentVersion(strength.Parse(existingModel, "")))
+				}
+				if allow {
 					sets = append(sets, "model = ?")
 					args = append(args, model)
 					recordedModel = model
@@ -443,18 +457,19 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 			capHit = true
 			return nil
 		}
-		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind, started_server, started_wp)
-			VALUES (?,?,?,?,?,?,'working',?,?,?, ?,?)`,
-			actor.User.ID, machine, cliID, cliName, agent, cwd, at, at, SessionYours, s.cfg.Version, actor.ClientVersion)
+		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, model, cwd, state, started_at, last_seen_at, kind, started_server, started_wp)
+			VALUES (?,?,?,?,?,?,?,'working',?,?,?, ?,?)`,
+			actor.User.ID, machine, cliID, cliName, agent, model, cwd, at, at, SessionYours, s.cfg.Version, actor.ClientVersion)
 		if err != nil {
 			return err
 		}
 		id, _ = res.LastInsertId()
 		src := "cli:" + cliName
-		// A header-created session has no model Waypoint can trust; lock it
-		// so neither this header nor a later prompt/Stop hook can claim one.
-		if err := s.observeValue(ctx, t, id, at, "model_unknown", "cli", src, nil); err != nil {
-			return err
+		if model != "" {
+			if err := s.observeValue(ctx, t, id, at, "model", model, src, map[string]string{}); err != nil {
+				return err
+			}
+			recordedModel = model
 		}
 		if effort != "" {
 			if err := s.observeValue(ctx, t, id, at, "effort", effort, src, nil); err != nil {
@@ -464,7 +479,7 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 		}
 		t.emit(sessionEvent(EvSessionStarted, &AgentSession{
 			ID: id, userID: actor.User.ID, Machine: machine, CLIID: cliID, CLI: cliName,
-			Agent: agent, Cwd: cwd, State: SessionWorking, Kind: SessionYours,
+			Agent: agent, Model: model, Cwd: cwd, State: SessionWorking, Kind: SessionYours,
 		}, nil))
 		return nil
 	})
@@ -498,6 +513,13 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 type sessionCache struct {
 	mu sync.Mutex
 	m  map[string]sessionCacheEntry
+}
+
+// modelUnknownLocked reports whether the session stopped before any model was
+// recorded for it (recordObserved's model_unknown): no later claim, from a
+// hook or the CLI headers, may then fill its model (WP-2036).
+func modelUnknownLocked(ctx context.Context, t *tx, id int64) (bool, error) {
+	return found(t.QueryRowContext(ctx, `SELECT 1 FROM session_observed WHERE session_id = ? AND kind = 'model_unknown' LIMIT 1`, id))
 }
 
 type sessionCacheEntry struct {
@@ -1399,8 +1421,10 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 	// Only a brand-new session's SessionStart, a downgrade to a weaker model,
 	// PostModelSwitch, or the first model observed on a non-Claude harness
 	// (Antigravity, Gemini CLI, Codex — whose SessionStart may omit model or
-	// report "auto" before the first prompt/turn) before any prior Stop event
-	// may update agent_sessions.model (WP-2036, WP-2228). Non-model upgrades,
+	// report "auto" before the first prompt/turn, and whose CLI headers may
+	// have registered the session before its SessionStart arrived) before any
+	// Stop without a model may update agent_sessions.model (WP-2036, WP-2228).
+	// EnsureCLISessionWithModel holds header models to the same rule. Upgrades,
 	// a SessionStart after a Stop created an empty-model row, and replayed
 	// upgrades cannot overwrite it.
 	if evModel := strings.TrimSpace(ev.Model); evModel != "" && !strings.EqualFold(evModel, "auto") && len(evModel) <= 100 && evModel != x.Model {
@@ -1413,8 +1437,8 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		case (ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit") && x.Model != "" &&
 			weakerRejecter(currentVersion(strength.Parse(evModel, "")), currentVersion(strength.Parse(x.Model, ""))):
 			allowModel = true
-		case (ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !created)) && x.Model == "" && x.CLI != "" && x.CLI != "claude" && x.stored == SessionWorking:
-			locked, err := found(t.QueryRowContext(ctx, `SELECT 1 FROM session_observed WHERE session_id = ? AND kind = 'model_unknown' LIMIT 1`, x.ID))
+		case (ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !created)) && x.Model == "" && x.CLI != "" && x.CLI != "claude" && x.stored == SessionWorking:
+			locked, err := modelUnknownLocked(ctx, t, x.ID)
 			if err != nil {
 				return nil, false, err
 			}

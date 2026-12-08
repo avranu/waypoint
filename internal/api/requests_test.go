@@ -374,11 +374,10 @@ func TestCreateRequestRejectsReservedAutoToolUseID(t *testing.T) {
 	}
 }
 
-// A non-Claude harness's hook POST carries its session headers, yet its
-// SessionStart still creates the session and records the hook's model; a
-// model claimed only in X-Waypoint-Model never becomes a session's model
-// (WP-2228, WP-2036).
-func TestNonClaudeSessionModelComesFromHooksNotHeaders(t *testing.T) {
+// A non-Claude session's model comes from whichever of its hooks or its CLI
+// headers (X-Waypoint-Model, read from the transcript) first names one, and
+// after that only a weaker claim changes it (WP-2228, WP-2036).
+func TestNonClaudeSessionModelFromHooksOrHeaders(t *testing.T) {
 	e := newReqEnv(t)
 	agy := &reqClient{t: t, base: e.ts, token: e.agent.token, headers: map[string]string{
 		"X-Waypoint-Machine": "box", "X-Waypoint-Session": "agy-1", "X-Waypoint-Session-CLI": "antigravity",
@@ -391,7 +390,12 @@ func TestNonClaudeSessionModelComesFromHooksNotHeaders(t *testing.T) {
 		t.Fatalf("hook: %d %+v", code, res)
 	}
 	agy.headers["X-Waypoint-Session"] = "agy-2"
-	if code, b := agy.do("POST", "/api/v1/issues", map[string]any{"project": e.project.Key, "title": "Spoof", "status": "Backlog"}); code != 200 && code != 201 {
+	agy.headers["X-Waypoint-Model"] = "gemini-4-carbon-high"
+	if code, b := agy.do("POST", "/api/v1/issues", map[string]any{"project": e.project.Key, "title": "Header only", "status": "Backlog"}); code != 200 && code != 201 {
+		t.Fatalf("create issue: %d %s", code, b)
+	}
+	agy.headers["X-Waypoint-Model"] = "claude-fable-5-2"
+	if code, b := agy.do("POST", "/api/v1/issues", map[string]any{"project": e.project.Key, "title": "Upgrade", "status": "Backlog"}); code != 200 && code != 201 {
 		t.Fatalf("create issue: %d %s", code, b)
 	}
 	page, err := e.svc.ListAgentSessions(context.Background(), e.robin, core.AgentSessionQuery{Machine: "box"})
@@ -403,9 +407,9 @@ func TestNonClaudeSessionModelComesFromHooksNotHeaders(t *testing.T) {
 		models[s.CLIID] = s.Model
 	}
 	if models["agy-1"] != "gemini-4-neon-high" {
-		t.Errorf("hook-started session model = %q, want gemini-4-neon-high", models["agy-1"])
+		t.Errorf("hook session model = %q, want the hook's weaker gemini-4-neon-high", models["agy-1"])
 	}
-	if m, ok := models["agy-2"]; !ok || m != "" {
-		t.Errorf("header-created session model = %q (present %v), want an empty model", m, ok)
+	if models["agy-2"] != "gemini-4-carbon-high" {
+		t.Errorf("header-only session model = %q, want gemini-4-carbon-high", models["agy-2"])
 	}
 }

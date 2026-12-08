@@ -429,13 +429,10 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 		if sid := strings.TrimSpace(r.Header.Get("X-Waypoint-Session")); sid != "" && a.User != nil {
 			machine := strings.TrimSpace(r.Header.Get("X-Waypoint-Machine"))
 			cliName := strings.TrimSpace(r.Header.Get("X-Waypoint-Session-CLI"))
-			// The hook endpoints register the session from the hook body
-			// (touchSession), which is what may record its first model; the
-			// header path would create a model-locked row first (WP-2228).
 			hookPath := strings.HasPrefix(r.URL.Path, "/api/v1/sessions/hook") ||
 				strings.HasPrefix(r.URL.Path, "/api/v1/sessions/outstanding") ||
 				strings.HasPrefix(r.URL.Path, "/api/v1/sessions/bundle")
-			if cliName != "" && cliName != "claude" && a.IsAgent() && r.Method != http.MethodGet && r.Method != http.MethodHead && !hookPath {
+			if cliName != "" && cliName != "claude" && a.IsAgent() && r.Method != http.MethodGet && r.Method != http.MethodHead {
 				a.Session = s.svc.EnsureCLISessionWithModel(r.Context(), a, sid, machine, cliName,
 					strings.TrimSpace(r.Header.Get("X-Waypoint-Cwd")),
 					strings.TrimSpace(r.Header.Get("X-Waypoint-Model")),
