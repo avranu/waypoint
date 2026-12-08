@@ -372,9 +372,6 @@ func (s *Service) enrichFeatureUnits(ctx context.Context, sc *usageScope, attr *
 	if len(units) == 0 {
 		return nil
 	}
-	for _, u := range units {
-		u.hasStalled = true
-	}
 	// 1. Task runtime (minutes) from finished agent_runs in the window.
 	rWhere, rArgs := `r.ended_at IS NOT NULL AND r.started_at < ? AND r.ended_at >= ?`, []any{sc.to + runLead, sc.from - runGrace}
 	switch {
@@ -557,6 +554,14 @@ func (s *Service) enrichFeatureUnits(ctx context.Context, sc *usageScope, attr *
 		}
 		if err := closeRows(rows); err != nil {
 			return err
+		}
+	}
+	for _, u := range units {
+		for sk := range u.sessions {
+			if sk.session != "" {
+				u.hasStalled = true
+				break
+			}
 		}
 	}
 	return nil

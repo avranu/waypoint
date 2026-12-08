@@ -877,3 +877,46 @@ func TestUsageFeatureBehavioralEfficacyStats(t *testing.T) {
 		t.Errorf("expected fact_model_calls_uid index plan, got: %s", detail)
 	}
 }
+
+// Regression test for c8918: enrichFeatureUnits must leave hasStalled=false
+// whenever stalled_jobs is not queried (multi-user non-everyone scope or
+// units with no session IDs), rather than reporting unknown counts as 0.
+func TestEnrichFeatureUnitsLeavesStalledUnmarkedOnEarlyReturn(t *testing.T) {
+	f := newFeatureEnv(t)
+	sam := f.user("sam", false)
+	u := newCompareUnit()
+	u.sessions[sessKeyAt{"m1", "s1"}] = true
+	units := map[int64]*compareUnit{1: u}
+	attr := &taskAttribution{}
+
+	// Multi-user scope (len(uids) > 1, everyone=false) returns before querying stalled_jobs.
+	multi := &usageScope{uids: []int64{f.me.ID(), sam.ID()}, from: f.hour(-100), to: f.hour(0)}
+	if err := f.s.enrichFeatureUnits(f.ctx, multi, attr, units); err != nil {
+		t.Fatal(err)
+	}
+	if u.hasStalled {
+		t.Error("multi-user early return marked hasStalled=true without querying stalled_jobs")
+	}
+	if _, ok := cmStalledBG.val(u); ok {
+		t.Error("cmStalledBG reported a value when stalled_jobs was not queried")
+	}
+
+	// Empty session set also leaves hasStalled=false.
+	empty := newCompareUnit()
+	emptyUnits := map[int64]*compareUnit{2: empty}
+	single := &usageScope{uids: []int64{f.me.ID()}, from: f.hour(-100), to: f.hour(0)}
+	if err := f.s.enrichFeatureUnits(f.ctx, single, attr, emptyUnits); err != nil {
+		t.Fatal(err)
+	}
+	if empty.hasStalled {
+		t.Error("unit with no sessions marked hasStalled=true without querying stalled_jobs")
+	}
+
+	// Single-user scope with a session actually queries stalled_jobs and marks hasStalled=true.
+	if err := f.s.enrichFeatureUnits(f.ctx, single, attr, units); err != nil {
+		t.Fatal(err)
+	}
+	if !u.hasStalled {
+		t.Error("single-user scope did not mark hasStalled=true after querying stalled_jobs")
+	}
+}
