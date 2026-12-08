@@ -775,6 +775,11 @@ func (s *Service) onBabysitEvent(ctx context.Context, e *Event) {
 		if state, _ := e.Data["state"].(string); state != "running" {
 			return
 		}
+		// Only wake on runner claim events (jobUpdated sets "runner"), never on
+		// cancel requests or live log-growth updates.
+		if runnerID, _ := e.Data["runner"].(int64); runnerID == 0 {
+			return
+		}
 		if _, cancel := e.Data["cancel"]; cancel {
 			return
 		}

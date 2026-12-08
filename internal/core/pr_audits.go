@@ -1959,63 +1959,125 @@ const pairedPeerFinishedSQL = `coalesce((SELECT max(p.finished_at) FROM code_aud
 // its audit queue, so fail-open kicks in promptly if draining stops (WP-2229).
 const auditActiveQueueRecheck = 2 * time.Minute
 
-// auditActiveQueueSQL is true of a queued audit job j whose audit queue is
-// actively draining on an online runner, capped at auditWaitMax from the
-// audit's creation:
-//   - for gateway/audit jobs, another gateway/audit job is actively running on
-//     an online runner AND j's owner has an online gateway-capable runner that
-//     can take j;
-//   - for CLI audit jobs, an online runner of j's owner that can take j is
-//     actively running another audit job on the same CLI.
-//
-// Non-audit jobs (such as a babysit round on a single-slot runner) never match,
-// preserving fail-open for busy runners (WP-356, WP-2229).
-const auditActiveQueueSQL = `(coalesce(j.state, '') = 'queued' AND a.created_at > ? AND (
-	(j.cli = '` + GatewayCLI + `'
-		AND EXISTS (SELECT 1 FROM runner_jobs g JOIN runners gr ON gr.id = g.runner_id
-			WHERE g.state = 'running' AND g.kind = '` + JobAudit + `' AND g.cli = '` + GatewayCLI + `'
-			AND g.started_at > ? AND gr.last_seen_at > ?)
-		AND EXISTS (SELECT 1 FROM runners r
-			WHERE r.owner_id = j.owner_id AND r.last_seen_at > ?
-			AND (j.target_runner_id IS NULL OR j.target_runner_id = r.id)
-			AND (j.label = '' OR instr(r.labels, '"' || j.label || '"') > 0)
-			AND instr(r.features, '"` + FeatureAudit + `"') > 0
-			AND instr(r.features, '"` + FeatureGatewayAudit + `"') > 0))
-	OR (j.cli != '` + GatewayCLI + `'
-		AND EXISTS (SELECT 1 FROM runner_jobs g JOIN runners gr ON gr.id = g.runner_id
-			WHERE g.owner_id = j.owner_id AND g.state = 'running' AND g.kind = '` + JobAudit + `' AND g.cli = j.cli
-			AND g.started_at > ? AND gr.last_seen_at > ?
-			AND (j.target_runner_id IS NULL OR j.target_runner_id = gr.id)
-			AND (j.label = '' OR instr(gr.labels, '"' || j.label || '"') > 0)))
-))`
-
 // auditHoldingSQL is true of a queued or running audit a (its job j) that
 // holds its pull request: bound, in order, to the earliest start of a running
 // job, the earliest creation of an audit no runner has taken (or its paired
-// first-head audit's completion), the earliest failure whose rerun is still
-// waited for, or a queued job whose audit queue is actively draining on an
-// online runner up to auditWaitMax (auditHoldingArgs).
+// first-head audit's completion), and the earliest failure whose rerun is
+// still waited for (auditHoldingArgs). Queued jobs past auditQueueWait whose
+// audit queue is actively draining on an eligible online runner are checked
+// via auditGoingActiveQueue (WP-2229).
 const auditHoldingSQL = `((j.state = 'running' AND j.started_at > ?) OR (coalesce(j.state, 'queued') = 'queued' AND max(a.created_at, ` + pairedPeerFinishedSQL + `) > ?)
-	OR EXISTS (SELECT 1 FROM json_each(a.attempts) x WHERE json_extract(x.value, '$.rerun') AND json_extract(x.value, '$.at') > ?)
-	OR ` + auditActiveQueueSQL + `)`
+	OR EXISTS (SELECT 1 FROM json_each(a.attempts) x WHERE json_extract(x.value, '$.rerun') AND json_extract(x.value, '$.at') > ?))`
 
 // auditRerunWait is how long after the failure that queued it a rerun holds
 // the pull request without a runner having taken it: its delay, then as long
 // as a new audit waits for a runner.
 const auditRerunWait = auditRetryStep + auditQueueWait
 
-func auditActiveQueueArgs(now int64) []any {
-	waitCut := now - auditWaitMax.Milliseconds()
-	onlineCut := now - runnerOnlineFor.Milliseconds()
-	return []any{waitCut, waitCut, onlineCut, onlineCut, waitCut, onlineCut}
+func auditHoldingArgs(now int64) []any {
+	return []any{now - auditWaitMax.Milliseconds(), now - auditQueueWait.Milliseconds(), now - auditRerunWait.Milliseconds()}
 }
 
-func auditHoldingArgs(now int64) []any {
-	return append([]any{
-		now - auditWaitMax.Milliseconds(),
-		now - auditQueueWait.Milliseconds(),
-		now - auditRerunWait.Milliseconds(),
-	}, auditActiveQueueArgs(now)...)
+// auditJobQueueDraining reports whether queued audit job jobID is waiting on
+// an actively draining audit queue with an online runner that can actually
+// claim it (using runnersFor / runnerCanTake, WP-2229):
+//   - for gateway/audit jobs, an eligible runner of the job's owner is online
+//     and at least one gateway/audit job is actively running on an online
+//     runner;
+//   - for CLI audit jobs, one of the job's eligible online runners is actively
+//     running another audit job on the same CLI.
+//
+// Non-audit jobs (such as a babysit round on a single-slot runner) never
+// count, preserving fail-open for busy runners (WP-356).
+func (s *Service) auditJobQueueDraining(ctx context.Context, jobID int64) (bool, error) {
+	j, err := scanJob(s.db.R.QueryRowContext(ctx, `SELECT `+jobCols+` FROM runner_jobs j LEFT JOIN users cu ON cu.id = j.created_by WHERE j.id = ?`, jobID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if j.State != "queued" || j.Kind != JobAudit {
+		return false, nil
+	}
+	_, online, err := s.runnersFor(ctx, j)
+	if err != nil || len(online) == 0 {
+		return false, err
+	}
+	now := s.nowMS()
+	waitCut := now - auditWaitMax.Milliseconds()
+	onlineCut := now - runnerOnlineFor.Milliseconds()
+	if j.needs.cli == GatewayCLI {
+		var draining bool
+		err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM runner_jobs g JOIN runners gr ON gr.id = g.runner_id
+			WHERE g.state = 'running' AND g.kind = ? AND g.cli = ?
+				AND g.started_at > ? AND gr.last_seen_at > ?)`,
+			JobAudit, GatewayCLI, waitCut, onlineCut).Scan(&draining)
+		return draining, err
+	}
+	for _, r := range online {
+		var draining bool
+		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM runner_jobs g
+			WHERE g.runner_id = ? AND g.state = 'running' AND g.kind = ? AND g.cli = ?
+				AND g.started_at > ?)`,
+			r.ID, JobAudit, j.needs.cli, waitCut).Scan(&draining); err != nil {
+			return false, err
+		}
+		if draining {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// auditGoingActiveQueue returns the newest queued audit of prID (within
+// auditWaitMax) whose audit queue is actively draining on an eligible online
+// runner (WP-2229). When excludePurpose is non-empty, audits with that purpose
+// are skipped.
+func (s *Service) auditGoingActiveQueue(ctx context.Context, prID int64, excludePurpose string) (int64, bool, error) {
+	waitCut := s.nowMS() - auditWaitMax.Milliseconds()
+	q := `SELECT a.id, a.job_id FROM code_audits a JOIN runner_jobs j ON j.id = a.job_id
+		WHERE a.pr_id = ? AND a.status IN ('queued','running') AND j.state = 'queued' AND a.created_at > ?`
+	args := []any{prID, waitCut}
+	if excludePurpose != "" {
+		q += ` AND a.purpose != ?`
+		args = append(args, excludePurpose)
+	}
+	q += ` ORDER BY a.id DESC`
+	rows, err := s.db.R.QueryContext(ctx, q, args...)
+	if err != nil {
+		return 0, false, err
+	}
+	type cand struct {
+		auditID int64
+		jobID   int64
+	}
+	var cands []cand
+	for rows.Next() {
+		var c cand
+		if err := rows.Scan(&c.auditID, &c.jobID); err != nil {
+			_ = rows.Close()
+			return 0, false, err
+		}
+		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, false, err
+	}
+	_ = rows.Close()
+	for _, c := range cands {
+		draining, err := s.auditJobQueueDraining(ctx, c.jobID)
+		if err != nil {
+			return 0, false, err
+		}
+		if draining {
+			return c.auditID, true, nil
+		}
+	}
+	return 0, false, nil
 }
 
 // auditGoing is the pull request's audit that holds the babysitter and the
@@ -2043,7 +2105,7 @@ func (s *Service) auditGoingErr(ctx context.Context, prID int64) (int64, bool, e
 		ORDER BY a.id DESC LIMIT 1`,
 		append([]any{prID}, auditHoldingArgs(now)...)...).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, nil
+		return s.auditGoingActiveQueue(ctx, prID, "")
 	}
 	if err != nil {
 		return 0, false, err
@@ -2106,16 +2168,15 @@ func (s *Service) roundRunning(ctx context.Context, prID int64) (bool, error) {
 // An audit that is gone has no deadline (nil, nil); a read that failed is an
 // error, so the caller keeps a time to look again (WP-1406).
 func (s *Service) auditDeadline(ctx context.Context, id int64) (*time.Time, error) {
-	now := s.nowMS()
+	now := s.now()
 	var created, peerFinished int64
 	var state string
 	var started, rerun *int64
-	var activeQueue bool
+	var jobID sql.NullInt64
 	err := s.db.R.QueryRowContext(ctx, `SELECT a.created_at, `+pairedPeerFinishedSQL+`, coalesce(j.state, 'queued'), j.started_at,
 		(SELECT max(json_extract(x.value, '$.at')) FROM json_each(a.attempts) x WHERE json_extract(x.value, '$.rerun')),
-		coalesce(`+auditActiveQueueSQL+`, 0)
-		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id WHERE a.id = ?`,
-		append(auditActiveQueueArgs(now), id)...).Scan(&created, &peerFinished, &state, &started, &rerun, &activeQueue)
+		a.job_id
+		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id WHERE a.id = ?`, id).Scan(&created, &peerFinished, &state, &started, &rerun, &jobID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -2125,19 +2186,28 @@ func (s *Service) auditDeadline(ctx context.Context, id int64) (*time.Time, erro
 	at := time.UnixMilli(max(created, peerFinished)).Add(auditQueueWait)
 	if state == "running" && started != nil {
 		at = time.UnixMilli(*started).Add(auditWaitMax)
-	} else if activeQueue {
-		capAt := time.UnixMilli(created).Add(auditWaitMax)
-		recheck := time.UnixMilli(now).Add(auditActiveQueueRecheck)
-		if recheck.After(capAt) {
-			recheck = capAt
-		}
-		if recheck.After(at) {
-			at = recheck
-		}
 	}
 	if rerun != nil {
 		if until := time.UnixMilli(*rerun).Add(auditRerunWait); until.After(at) {
 			at = until
+		}
+	}
+	if state == "queued" && jobID.Valid && !at.After(now) {
+		capAt := time.UnixMilli(created).Add(auditWaitMax)
+		if capAt.After(now) {
+			draining, err := s.auditJobQueueDraining(ctx, jobID.Int64)
+			if err != nil {
+				return nil, err
+			}
+			if draining {
+				recheck := now.Add(auditActiveQueueRecheck)
+				if recheck.After(capAt) {
+					recheck = capAt
+				}
+				if recheck.After(at) {
+					at = recheck
+				}
+			}
 		}
 	}
 	return &at, nil

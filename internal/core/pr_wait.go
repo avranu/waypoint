@@ -528,7 +528,7 @@ func (s *Service) auditGoingExceptFootprint(ctx context.Context, prID int64) (in
 		ORDER BY a.id DESC LIMIT 1`,
 		append([]any{prID, AuditFootprint}, auditHoldingArgs(now)...)...).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, nil
+		return s.auditGoingActiveQueue(ctx, prID, AuditFootprint)
 	}
 	return id, err == nil, err
 }

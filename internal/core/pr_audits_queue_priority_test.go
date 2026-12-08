@@ -114,8 +114,16 @@ func TestQueuedPRAuditHoldsPastQueueWaitWhileGatewayDraining(t *testing.T) {
 		t.Fatalf("auditGoingErr with offline runner = (%d, %v, %v), want (0, false, nil)", id, stillGoing, err)
 	}
 
-	// 6. Runner online again, but active gateway audit finished (0 draining) -> fails open.
+	// 6. Runner online and gateway audit running, but runner cannot take the
+	// queued job (e.g. disallowed dir via runnerCanTake) -> fails open.
 	be.exec(fmt.Sprintf(`UPDATE runners SET last_seen_at = %d, online = 1 WHERE id = %d`, be.s.nowMS(), box.ID))
+	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET dir = '/restricted' WHERE source = 'audit' AND source_id = %d`, verifyingID))
+	if id, stillGoing, err := be.s.auditGoingErr(be.ctx, pr.ID); err != nil || stillGoing {
+		t.Fatalf("auditGoingErr when runnerCanTake rejects queued job = (%d, %v, %v), want (0, false, nil)", id, stillGoing, err)
+	}
+	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET dir = '' WHERE source = 'audit' AND source_id = %d`, verifyingID))
+
+	// 7. Runner online again, but active gateway audit finished (0 draining) -> fails open.
 	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'done', finished_at = %d WHERE id = %d`, be.s.nowMS(), activeJob.ID))
 	if id, stillGoing, err := be.s.auditGoingErr(be.ctx, pr.ID); err != nil || stillGoing {
 		t.Fatalf("auditGoingErr with no running gateway audit = (%d, %v, %v), want (0, false, nil)", id, stillGoing, err)
