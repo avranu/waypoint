@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 )
 
 var prCmd = &command{
@@ -200,7 +202,9 @@ func (d *prDetail) text() string {
 		if who == "" {
 			who = "someone"
 		}
-		fmt.Fprintf(&b, "Architectural diagnosis (%s by %s): %s\n", diag.Verdict, who, strings.Join(strings.Fields(diag.Summary), " "))
+		// Whoever recorded it wrote the summary: drop terminal escapes and
+		// bidi controls before they reach the terminal (WP-2232).
+		fmt.Fprintf(&b, "Architectural diagnosis (%s by %s): %s\n", prchurn.CleanText(diag.Verdict), prchurn.CleanText(who), prchurn.CleanText(strings.Join(strings.Fields(diag.Summary), " ")))
 	}
 	if d.Tested != "" {
 		b.WriteString(d.Tested + "\n")

@@ -71,7 +71,7 @@ func TestCLIPRChurnHoldAndDiagnose(t *testing.T) {
 	}
 
 	// 3. wp pr diagnose <N> records verdict and lifts hold.
-	diagOut := e.wp("pr", "diagnose", "3", "--verdict", "rearchitect", "-m", "Replace regex-on-prose with structured JSON schema")
+	diagOut := e.wp("pr", "diagnose", "3", "--verdict", "rearchitect", "-m", "Replace regex-on-prose with structured JSON schema\x1b]0;owned\x07\u202e")
 	if !strings.Contains(diagOut, "Recorded architectural diagnosis (rearchitect)") || !strings.Contains(diagOut, "churn hold cleared") {
 		t.Fatalf("unexpected wp pr diagnose output:\n%s", diagOut)
 	}
@@ -83,5 +83,8 @@ func TestCLIPRChurnHoldAndDiagnose(t *testing.T) {
 	}
 	if !strings.Contains(statusAfter, "Architectural diagnosis (rearchitect") {
 		t.Fatalf("expected recorded diagnosis line in wp pr status:\n%s", statusAfter)
+	}
+	if !strings.Contains(statusAfter, "structured JSON schema]0;owned\n") || strings.ContainsAny(statusAfter, "\x1b\x07\u202e") {
+		t.Fatalf("wp pr status printed the diagnosis's control characters (c9143):\n%q", statusAfter)
 	}
 }
