@@ -26,6 +26,9 @@ const (
 // onlineWait is how long install waits between looks for the runner to come online.
 var onlineWait = 2 * time.Second
 
+// lookPath finds a service manager binary (swapped in tests).
+var lookPath = exec.LookPath
+
 // sysRun runs a service manager command (swapped in tests).
 var sysRun = func(name string, args ...string) (string, error) {
 	var b bytes.Buffer
@@ -515,8 +518,15 @@ func (c *cli) ensureLogin() error {
 	return authLogin(c, nil)
 }
 
+func systemdBusErr(step string, err error, out string) error {
+	if strings.Contains(out, "Failed to connect to bus") {
+		return fmt.Errorf("systemctl --user %s: %v %s\nsystemd isn't running a user session for %s here: once, sudo loginctl enable-linger %s, then run this again", step, err, out, currentUser(), currentUser())
+	}
+	return fmt.Errorf("systemctl --user %s: %v %s", step, err, out)
+}
+
 func installSystemd(c *cli, exe string, o runnerOpts, env map[string]string) error {
-	if _, err := exec.LookPath("systemctl"); err != nil {
+	if _, err := lookPath("systemctl"); err != nil {
 		c.println("systemd isn't available here. Start the runner in a terminal that stays open (tmux, screen):")
 		c.println()
 		c.println("  " + strings.Join(append([]string{exe}, runnerArgs(o)...), " "))
@@ -543,10 +553,7 @@ func installSystemd(c *cli, exe string, o runnerOpts, env map[string]string) err
 	c.println("Wrote", path)
 	for _, step := range [][]string{{"daemon-reload"}, {"enable", "--now", unitName}, {"restart", unitName}} {
 		if out, err := sysRun("systemctl", append([]string{"--user"}, step...)...); err != nil {
-			if strings.Contains(out, "Failed to connect to bus") {
-				return fmt.Errorf("systemctl --user %s: %v %s\nsystemd isn't running a user session for %s here: once, sudo loginctl enable-linger %s, then run this again", strings.Join(step, " "), err, out, currentUser(), currentUser())
-			}
-			return fmt.Errorf("systemctl --user %s: %v %s", strings.Join(step, " "), err, out)
+			return systemdBusErr(strings.Join(step, " "), err, out)
 		}
 	}
 	c.println("Started the runner (systemd user unit " + unitName + "), and it starts at login.")
@@ -616,11 +623,22 @@ func awaitOnline(c *cli, o runnerOpts) {
 	if name == "" {
 		name = machineName()
 	}
+	awaitOnlineAfter(c, name, nil)
+}
+
+// awaitOnlineAfter waits a few seconds for name to be online in Waypoint.
+// When prevSeen is non-nil (restart), it requires a LastSeenAt strictly newer
+// than prevSeen so a stale pre-restart heartbeat never reports a crashed
+// restart as online (WP-2227).
+func awaitOnlineAfter(c *cli, name string, prevSeen *time.Time) {
+	if name == "" {
+		name = machineName()
+	}
 	for range 5 {
 		time.Sleep(onlineWait)
 		if rs, err := c.listRunners(context.Background(), false); err == nil {
 			for _, r := range rs {
-				if r.Name == name && r.Online {
+				if r.Name == name && r.Online && (prevSeen == nil || (r.LastSeenAt != nil && r.LastSeenAt.After(*prevSeen))) {
 					c.println()
 					c.println("Online in Waypoint as", name+".")
 					return
@@ -639,6 +657,9 @@ func cmdRunnerRestart(c *cli, args []string) error {
 	}
 	if len(pos) > 0 {
 		return c.usage("unexpected %q", joinArgs(pos))
+	}
+	if os.Getenv(runnerJobEnv) != "" {
+		return errors.New("cannot run wp runner restart from inside a runner job (it would stop this job)")
 	}
 	switch runtime.GOOS {
 	case "linux":
@@ -662,32 +683,67 @@ func installedRunnerName(c *cli) string {
 	return ""
 }
 
+func requireInstalled(path string) error {
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return errors.New("the runner isn't installed (run wp runner install first)")
+	} else if err != nil {
+		return err
+	}
+	return nil
+}
+
+// preRestartSnapshot checks Waypoint before restarting: it warns if this
+// runner currently has running jobs (which restart will interrupt) and returns
+// its pre-restart LastSeenAt so awaitOnlineAfter requires a fresh heartbeat.
+func preRestartSnapshot(c *cli, name string) *time.Time {
+	if c.server() == "" || c.token() == "" {
+		return nil
+	}
+	if name == "" {
+		name = machineName()
+	}
+	rs, err := c.listRunners(context.Background(), false)
+	if err != nil {
+		return nil
+	}
+	for _, r := range rs {
+		if r.Name == name {
+			if r.Online && r.Running > 0 {
+				it := "them"
+				if r.Running == 1 {
+					it = "it"
+				}
+				c.println(fmt.Sprintf("Warning: %s currently has %d running job%s; restarting will interrupt %s.", name, r.Running, pluralS(r.Running), it))
+			}
+			return r.LastSeenAt
+		}
+	}
+	return nil
+}
+
 // restartSystemd restarts (or starts, if stopped) the already-installed
 // waypoint-runner.service user unit without modifying it (WP-2227).
 func restartSystemd(c *cli) error {
-	if _, err := exec.LookPath("systemctl"); err != nil {
+	if _, err := lookPath("systemctl"); err != nil {
 		return errors.New("systemd isn't available here")
 	}
 	path, err := unitPath()
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return errors.New("the runner isn't installed (run wp runner install first)")
-	} else if err != nil {
+	if err := requireInstalled(path); err != nil {
 		return err
 	}
+	name := installedRunnerName(c)
+	prevSeen := preRestartSnapshot(c, name)
 	ensureUserBus()
 	if out, err := sysRun("systemctl", "--user", "restart", unitName); err != nil {
-		if strings.Contains(out, "Failed to connect to bus") {
-			return fmt.Errorf("systemctl --user restart %s: %v %s\nsystemd isn't running a user session for %s here: once, sudo loginctl enable-linger %s, then run this again", unitName, err, out, currentUser(), currentUser())
-		}
-		return fmt.Errorf("systemctl --user restart %s: %v %s", unitName, err, out)
+		return systemdBusErr("restart "+unitName, err, out)
 	}
 	c.println("Restarted the runner (systemd user unit " + unitName + ").")
 	c.println("Logs:   journalctl --user -u waypoint-runner -f")
 	if c.server() != "" && c.token() != "" {
-		awaitOnline(c, runnerOpts{Name: installedRunnerName(c)})
+		awaitOnlineAfter(c, name, prevSeen)
 	}
 	return nil
 }
@@ -699,11 +755,11 @@ func restartLaunchd(c *cli) error {
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		return errors.New("the runner isn't installed (run wp runner install first)")
-	} else if err != nil {
+	if err := requireInstalled(path); err != nil {
 		return err
 	}
+	name := installedRunnerName(c)
+	prevSeen := preRestartSnapshot(c, name)
 	domain := launchdDomain()
 	target := domain + "/" + launchdLabel
 	if _, err := sysRun("launchctl", "print", target); err == nil {
@@ -720,7 +776,7 @@ func restartLaunchd(c *cli) error {
 		c.println("Logs:   tail -f " + filepath.Join(home, "Library", "Logs", "waypoint-runner.log"))
 	}
 	if c.server() != "" && c.token() != "" {
-		awaitOnline(c, runnerOpts{Name: installedRunnerName(c)})
+		awaitOnlineAfter(c, name, prevSeen)
 	}
 	return nil
 }

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -374,10 +375,11 @@ func TestRunnerOnceExitsWhileMemoryIsShort(t *testing.T) {
 	}
 }
 
-// WP-2227: transient HTTP 404 responses on POST /api/v1/runner/poll (proxy 404,
-// generic JSON 404, or a stale/restarting server's "runner not found" while the
-// runner still exists in Waypoint) must be retried with backoff rather than
-// stopping the runner with exit 0.
+// WP-2227: transient HTTP 404 responses on register, poll (proxy 404, generic
+// JSON 404, or a legacy "runner not found" when GET /api/v1/runners still lists
+// the runner or returns an error/empty/non-array response), log uploads, and
+// job finish reports must be retried with backoff rather than stopping the
+// runner, cancelling the job, or dropping the outcome.
 func TestRunnerSurvivesTransientPoll404(t *testing.T) {
 	e := newEnv(t)
 	me := e.runnerUser("robin")
@@ -386,13 +388,33 @@ func TestRunnerSurvivesTransientPoll404(t *testing.T) {
 	target, _ := url.Parse(e.url)
 	proxy := httputil.NewSingleHostReverseProxy(target)
 
-	// poll404Mode: 0 = pass through, 1 = plain proxy 404, 2 = JSON 404 without code,
-	// 3 = legacy "runner not found" 404 while runner row still exists in Waypoint.
+	// failRegisterOnce verifies register() retries a transient startup 404 (3335.4).
+	var regAttempts atomic.Int32
+	// poll404Mode:
+	//   0 = pass through
+	//   1 = plain proxy 404
+	//   2 = JSON 404 without code
+	//   3 = legacy "runner not found" 404 while runner row still exists
+	//   4 = legacy "runner not found" 404 while GET /api/v1/runners returns 500
+	//   5 = legacy "runner not found" 404 while GET /api/v1/runners returns 200 empty
+	//   6 = legacy "runner not found" 404 while GET /api/v1/runners returns 200 "{}"
 	var poll404Mode atomic.Int32
 	var seen404 atomic.Int32
+	var okPolls atomic.Int32
+	var log404Once atomic.Bool
+	var log404Hits atomic.Int32
+	var finish404Once atomic.Bool
+	var finish404Hits atomic.Int32
+
 	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/runner/poll" {
+		switch {
+		case r.URL.Path == "/api/v1/runner/register" && regAttempts.Add(1) == 1:
+			http.NotFound(w, r)
+			return
+		case r.URL.Path == "/api/v1/runner/poll":
 			switch poll404Mode.Load() {
+			case 0:
+				okPolls.Add(1)
 			case 1:
 				seen404.Add(1)
 				http.NotFound(w, r)
@@ -403,13 +425,35 @@ func TestRunnerSurvivesTransientPoll404(t *testing.T) {
 				w.WriteHeader(http.StatusNotFound)
 				_, _ = w.Write([]byte(`{"error":"not found"}`))
 				return
-			case 3:
+			case 3, 4, 5, 6:
 				seen404.Add(1)
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusNotFound)
-				_, _ = w.Write([]byte(`{"error":"runner not found"}`))
+				_, _ = w.Write([]byte(`{"error":"` + core.ErrRunnerRemoved.Error() + `"}`))
 				return
 			}
+		case r.URL.Path == "/api/v1/runners":
+			switch poll404Mode.Load() {
+			case 4:
+				http.Error(w, "db busy", http.StatusInternalServerError)
+				return
+			case 5:
+				w.WriteHeader(http.StatusOK)
+				return
+			case 6:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{}`))
+				return
+			}
+		case strings.HasSuffix(r.URL.Path, "/log") && log404Once.CompareAndSwap(true, false):
+			log404Hits.Add(1)
+			http.NotFound(w, r)
+			return
+		case strings.HasSuffix(r.URL.Path, "/finish") && finish404Once.CompareAndSwap(true, false):
+			finish404Hits.Add(1)
+			http.NotFound(w, r)
+			return
 		}
 		proxy.ServeHTTP(w, r)
 	}))
@@ -423,34 +467,55 @@ func TestRunnerSurvivesTransientPoll404(t *testing.T) {
 	go func() {
 		done <- runRunner(rctx, &cli{dir: e.dir, out: &out, err: &out}, runnerOpts{Name: "chiron", Allow: []string{dir}, MaxJobs: 1, PollWait: 0.2, NoUsageSync: true, NoPrep: true, NoAutoUpdate: true, CacheDir: t.TempDir()})
 	}()
-	waitFor(t, "runner to register", 10*time.Second, func() bool {
+	waitFor(t, "runner to register after transient 404", 10*time.Second, func() bool {
 		rs, _ := e.svc.ListRunners(ctx, me, false)
 		return len(rs) == 1
 	})
+	if regAttempts.Load() < 2 {
+		t.Fatalf("expected register to retry after 404, got %d attempts", regAttempts.Load())
+	}
 
-	for _, mode := range []int32{1, 2, 3} {
+	// Each 404 mode must be hit at least twice (proving the runner received the
+	// 404, backed off, and polled again rather than exiting).
+	for _, mode := range []int32{1, 2, 3, 4, 5, 6} {
 		before := seen404.Load()
 		poll404Mode.Store(mode)
-		waitFor(t, "runner to hit transient 404", 10*time.Second, func() bool {
-			return seen404.Load() > before
+		waitFor(t, fmt.Sprintf("runner to retry transient 404 mode %d", mode), 15*time.Second, func() bool {
+			return seen404.Load() >= before+2
 		})
 		select {
 		case err := <-done:
 			t.Fatalf("runner exited on transient 404 mode %d (err=%v)\n%s", mode, err, out.String())
 		default:
 		}
+		// Wait for one clean poll so exponential backoff resets to 1s before the next mode.
+		prevOK := okPolls.Load()
+		poll404Mode.Store(0)
+		waitFor(t, fmt.Sprintf("runner to reconnect after mode %d", mode), 10*time.Second, func() bool {
+			return okPolls.Load() > prevOK
+		})
 	}
 
-	// Restore normal polling and verify the runner reconnects and runs a job.
+	// Restore normal polling, inject transient proxy 404s on both /log and /finish,
+	// and verify the job is NOT cancelled and still finishes with its full output.
 	poll404Mode.Store(0)
-	job, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("echo recovered", dir)})
+	log404Once.Store(true)
+	finish404Once.Store(true)
+	job, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("echo recovered; sleep 1; echo after-log", dir)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "runner to reconnect and finish job", 15*time.Second, func() bool {
+	waitFor(t, "runner to reconnect and finish job despite transient log/finish 404", 20*time.Second, func() bool {
 		j, _ := e.svc.GetRunnerJob(ctx, me, job.ID, -1)
 		return j.State == "done"
 	})
+	j, _ := e.svc.GetRunnerJob(ctx, me, job.ID, 0)
+	if !strings.Contains(*j.Log, "recovered\n") || !strings.Contains(*j.Log, "after-log\n") {
+		t.Errorf("job log lost across transient 404: %q", *j.Log)
+	}
+	if log404Hits.Load() != 1 || finish404Hits.Load() != 1 {
+		t.Errorf("expected 1 transient log 404 and 1 finish 404, got log=%d finish=%d", log404Hits.Load(), finish404Hits.Load())
+	}
 	if strings.Contains(out.String(), "was removed") {
 		t.Errorf("runner falsely logged removal:\n%s", out.String())
 	}
@@ -460,11 +525,63 @@ func TestRunnerSurvivesTransientPoll404(t *testing.T) {
 	}
 }
 
-// WP-2227: confirmed deletion (legacy 404 "runner not found" verified absent via
-// GET /api/v1/runners) stops cleanly with err == nil, whereas unexpected fatal
-// errors (e.g. 401 Unauthorized) return a non-nil error so systemd Restart=on-failure
-// recovers automatically.
+// WP-2227: explicit code "runner_removed" stops cleanly on its own; legacy 404
+// "runner not found" stops once verified absent via GET /api/v1/runners; fatal
+// poll errors (400/401/403) exit non-zero; permanent job-not-found on /log
+// cancels the job and on /finish returns immediately and frees the job slot.
 func TestRunnerConfirmedRemovalAndFatalExitCode(t *testing.T) {
+	t.Run("explicit runner_removed code stops cleanly without GET verification", func(t *testing.T) {
+		e := newEnv(t)
+		_ = e.runnerUser("robin")
+		dir := t.TempDir()
+		ctx := context.Background()
+		target, _ := url.Parse(e.url)
+		proxy := httputil.NewSingleHostReverseProxy(target)
+
+		var removed atomic.Bool
+		var listCalls atomic.Int32
+		front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if removed.Load() {
+				switch r.URL.Path {
+				case "/api/v1/runner/poll":
+					// Non-legacy message + explicit code: only the code branch can match.
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"error":"gone","code":"runner_removed"}`))
+					return
+				case "/api/v1/runners":
+					listCalls.Add(1)
+				}
+			}
+			proxy.ServeHTTP(w, r)
+		}))
+		defer front.Close()
+		t.Setenv("WAYPOINT_SERVER", front.URL)
+
+		rctx, stop := context.WithCancel(ctx)
+		defer stop()
+		var out syncBuffer
+		done := make(chan error, 1)
+		go func() {
+			done <- runRunner(rctx, &cli{dir: e.dir, out: &out, err: &out}, runnerOpts{Name: "box", Allow: []string{dir}, MaxJobs: 1, PollWait: 0.2, NoUsageSync: true, NoPrep: true, NoAutoUpdate: true, CacheDir: t.TempDir()})
+		}()
+		waitFor(t, "runner to register", 10*time.Second, func() bool {
+			return strings.Contains(out.String(), "is connected")
+		})
+		removed.Store(true)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("explicit runner_removed returned %v, want nil\n%s", err, out.String())
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("runner did not stop on code runner_removed:\n%s", out.String())
+		}
+		if listCalls.Load() != 0 {
+			t.Errorf("code runner_removed unnecessarily called GET /api/v1/runners (%d times)", listCalls.Load())
+		}
+	})
+
 	t.Run("legacy 404 verified absent stops cleanly", func(t *testing.T) {
 		e := newEnv(t)
 		_ = e.runnerUser("robin")
@@ -480,7 +597,7 @@ func TestRunnerConfirmedRemovalAndFatalExitCode(t *testing.T) {
 				case "/api/v1/runner/poll":
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusNotFound)
-					_, _ = w.Write([]byte(`{"error":"runner not found"}`))
+					_, _ = w.Write([]byte(`{"error":"` + core.ErrRunnerRemoved.Error() + `"}`))
 					return
 				case "/api/v1/runners":
 					w.Header().Set("Content-Type", "application/json")
@@ -518,49 +635,51 @@ func TestRunnerConfirmedRemovalAndFatalExitCode(t *testing.T) {
 		}
 	})
 
-	t.Run("fatal poll error exits non-zero", func(t *testing.T) {
-		e := newEnv(t)
-		_ = e.runnerUser("robin")
-		dir := t.TempDir()
-		ctx := context.Background()
-		target, _ := url.Parse(e.url)
-		proxy := httputil.NewSingleHostReverseProxy(target)
+	for _, status := range []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(fmt.Sprintf("fatal poll %d exits non-zero", status), func(t *testing.T) {
+			e := newEnv(t)
+			_ = e.runnerUser("robin")
+			dir := t.TempDir()
+			ctx := context.Background()
+			target, _ := url.Parse(e.url)
+			proxy := httputil.NewSingleHostReverseProxy(target)
 
-		var failAuth atomic.Bool
-		front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if failAuth.Load() && r.URL.Path == "/api/v1/runner/poll" {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusForbidden)
-				_, _ = w.Write([]byte(`{"error":"forbidden"}`))
-				return
+			var failPoll atomic.Bool
+			front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if failPoll.Load() && r.URL.Path == "/api/v1/runner/poll" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(status)
+					_, _ = w.Write([]byte(`{"error":"rejected"}`))
+					return
+				}
+				proxy.ServeHTTP(w, r)
+			}))
+			defer front.Close()
+			t.Setenv("WAYPOINT_SERVER", front.URL)
+
+			rctx, stop := context.WithCancel(ctx)
+			defer stop()
+			var out syncBuffer
+			done := make(chan error, 1)
+			go func() {
+				done <- runRunner(rctx, &cli{dir: e.dir, out: &out, err: &out}, runnerOpts{Name: "box", Allow: []string{dir}, MaxJobs: 1, PollWait: 0.2, NoUsageSync: true, NoPrep: true, NoAutoUpdate: true, CacheDir: t.TempDir()})
+			}()
+			waitFor(t, "runner to register", 10*time.Second, func() bool {
+				return strings.Contains(out.String(), "is connected")
+			})
+			failPoll.Store(true)
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Fatalf("fatal poll %d returned nil (exit 0), want non-nil error\n%s", status, out.String())
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("runner did not exit on fatal %d:\n%s", status, out.String())
 			}
-			proxy.ServeHTTP(w, r)
-		}))
-		defer front.Close()
-		t.Setenv("WAYPOINT_SERVER", front.URL)
-
-		rctx, stop := context.WithCancel(ctx)
-		defer stop()
-		var out syncBuffer
-		done := make(chan error, 1)
-		go func() {
-			done <- runRunner(rctx, &cli{dir: e.dir, out: &out, err: &out}, runnerOpts{Name: "box", Allow: []string{dir}, MaxJobs: 1, PollWait: 0.2, NoUsageSync: true, NoPrep: true, NoAutoUpdate: true, CacheDir: t.TempDir()})
-		}()
-		waitFor(t, "runner to register", 10*time.Second, func() bool {
-			return strings.Contains(out.String(), "is connected")
 		})
-		failAuth.Store(true)
-		select {
-		case err := <-done:
-			if err == nil {
-				t.Fatalf("fatal poll error returned nil (exit 0), want non-nil error\n%s", out.String())
-			}
-		case <-time.After(10 * time.Second):
-			t.Fatalf("runner did not exit on fatal 403:\n%s", out.String())
-		}
-	})
+	}
 
-	t.Run("finish 404 returns immediately and frees job slot", func(t *testing.T) {
+	t.Run("finish runner_job_not_found returns immediately and frees job slot for next job", func(t *testing.T) {
 		e := newEnv(t)
 		me := e.runnerUser("robin")
 		dir := t.TempDir()
@@ -568,13 +687,26 @@ func TestRunnerConfirmedRemovalAndFatalExitCode(t *testing.T) {
 		target, _ := url.Parse(e.url)
 		proxy := httputil.NewSingleHostReverseProxy(target)
 
-		var finishCalls atomic.Int32
+		if _, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", AllowedDirs: []string{dir}}); err != nil {
+			t.Fatal(err)
+		}
+		j1, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("true", dir)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		j2, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("echo second-ran", dir)})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var j1FinishCalls atomic.Int32
+		j1FinishPath := fmt.Sprintf("/api/v1/runner/jobs/%d/finish", j1.ID)
 		front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasSuffix(r.URL.Path, "/finish") {
-				finishCalls.Add(1)
+			if r.URL.Path == j1FinishPath {
+				j1FinishCalls.Add(1)
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusNotFound)
-				_, _ = w.Write([]byte(`{"error":"job not found"}`))
+				_, _ = w.Write([]byte(`{"error":"` + core.ErrRunnerJobNotFound.Error() + `","code":"runner_job_not_found"}`))
 				return
 			}
 			proxy.ServeHTTP(w, r)
@@ -582,24 +714,63 @@ func TestRunnerConfirmedRemovalAndFatalExitCode(t *testing.T) {
 		defer front.Close()
 		t.Setenv("WAYPOINT_SERVER", front.URL)
 
-		if _, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", AllowedDirs: []string{dir}}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("true", dir)}); err != nil {
-			t.Fatal(err)
-		}
-
 		rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		defer cancel()
 		var out syncBuffer
 		if err := runRunner(rctx, &cli{dir: e.dir, out: &out, err: &out}, runnerOpts{Name: "box", Allow: []string{dir}, MaxJobs: 1, Once: true, PollWait: 0, NoUsageSync: true, NoPrep: true, NoAutoUpdate: true, CacheDir: t.TempDir()}); err != nil {
 			t.Fatalf("runRunner: %v\n%s", err, out.String())
 		}
-		if got := finishCalls.Load(); got != 1 {
-			t.Errorf("finish calls = %d, want 1 (must not retry permanent 404)", got)
+		if got := j1FinishCalls.Load(); got != 1 {
+			t.Errorf("j1 finish calls = %d, want 1 (must not retry runner_job_not_found)", got)
+		}
+		if got2, _ := e.svc.GetRunnerJob(ctx, me, j2.ID, 0); got2.State != "done" || !strings.Contains(*got2.Log, "second-ran") {
+			t.Fatalf("second job did not run on freed MaxJobs=1 slot: state=%s log=%v\n%s", got2.State, got2.Log, out.String())
 		}
 		if !strings.Contains(out.String(), "won't take the report") {
 			t.Errorf("expected fatal report log, got:\n%s", out.String())
+		}
+	})
+
+	t.Run("log runner_job_not_found cancels running job", func(t *testing.T) {
+		e := newEnv(t)
+		me := e.runnerUser("robin")
+		dir := t.TempDir()
+		ctx := context.Background()
+		target, _ := url.Parse(e.url)
+		proxy := httputil.NewSingleHostReverseProxy(target)
+
+		if _, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", AllowedDirs: []string{dir}}); err != nil {
+			t.Fatal(err)
+		}
+		j, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("echo start; sleep 30", dir)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		logPath := fmt.Sprintf("/api/v1/runner/jobs/%d/log", j.ID)
+		front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == logPath {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"error":"` + core.ErrRunnerJobNotFound.Error() + `","code":"runner_job_not_found"}`))
+				return
+			}
+			proxy.ServeHTTP(w, r)
+		}))
+		defer front.Close()
+		t.Setenv("WAYPOINT_SERVER", front.URL)
+
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		var out syncBuffer
+		start := time.Now()
+		if err := runRunner(rctx, &cli{dir: e.dir, out: &out, err: &out}, runnerOpts{Name: "box", Allow: []string{dir}, MaxJobs: 1, Once: true, PollWait: 0, NoUsageSync: true, NoPrep: true, NoAutoUpdate: true, CacheDir: t.TempDir()}); err != nil {
+			t.Fatalf("runRunner: %v\n%s", err, out.String())
+		}
+		if time.Since(start) >= 10*time.Second {
+			t.Fatalf("job was not cancelled promptly on runner_job_not_found log 404")
+		}
+		if got, _ := e.svc.GetRunnerJob(ctx, me, j.ID, -1); got.State != "cancelled" {
+			t.Errorf("job state = %s, want cancelled", got.State)
 		}
 	})
 }

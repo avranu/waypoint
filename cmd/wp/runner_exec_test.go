@@ -1055,45 +1055,65 @@ func TestAgentJobToken(t *testing.T) {
 }
 
 func TestRunnerRestartSystemd(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("systemd is Linux")
-	}
-	if _, err := exec.LookPath("systemctl"); err != nil {
-		t.Skip("no systemctl")
-	}
 	cfg := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", cfg)
 	t.Setenv("XDG_RUNTIME_DIR", cfg)
+	t.Setenv(runnerJobEnv, "")
 
 	var calls []string
-	oldRun, oldWait := sysRun, onlineWait
+	var sysOut string
+	var sysErr error
+	var onRestart func()
+	oldRun, oldWait, oldLook := sysRun, onlineWait, lookPath
+	lookPath = func(file string) (string, error) { return "/usr/bin/" + file, nil }
 	sysRun = func(name string, args ...string) (string, error) {
 		calls = append(calls, name+" "+strings.Join(args, " "))
-		return "", nil
+		if sysErr == nil && onRestart != nil {
+			onRestart()
+		}
+		return sysOut, sysErr
 	}
 	onlineWait = 0
-	t.Cleanup(func() { sysRun, onlineWait = oldRun, oldWait })
+	t.Cleanup(func() { sysRun, onlineWait, lookPath = oldRun, oldWait, oldLook })
 
 	// Fails cleanly when the unit is not installed.
 	var out, errb bytes.Buffer
 	c := &cli{out: &out, err: &errb}
-	if err := cmdRunnerRestart(c, nil); err == nil || !strings.Contains(err.Error(), "isn't installed") {
+	if err := restartSystemd(c); err == nil || !strings.Contains(err.Error(), "isn't installed") {
 		t.Fatalf("uninstalled restart: got %v, want isn't installed", err)
 	}
 	if len(calls) != 0 {
 		t.Fatalf("uninstalled restart ran sysRun: %v", calls)
 	}
 
-	// Write an installed unit and ensure restart rejects configuration/unit flags
-	// even when installed, invokes ONLY systemctl --user restart waypoint-runner.service
-	// without touching the unit file, and checks online status when logged in.
+	// Fails cleanly when systemctl is missing.
+	lookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+	if err := restartSystemd(c); err == nil || !strings.Contains(err.Error(), "isn't available") {
+		t.Fatalf("missing systemctl: got %v, want isn't available", err)
+	}
+	lookPath = func(file string) (string, error) { return "/usr/bin/" + file, nil }
+
+	// Write an installed unit and register runner "chiron" with a running job so we
+	// test flag rejection, self-kill refusal, running-job warning, stale vs fresh
+	// heartbeat, and error paths.
 	e := newEnv(t)
 	me := e.runnerUser("robin")
-	if _, err := e.svc.RegisterRunner(context.Background(), me, core.RunnerRegistration{Name: "chiron", Hostname: "chiron", OS: "linux", Arch: "amd64", Version: "test"}); err != nil {
+	ctx := context.Background()
+	reg := core.RunnerRegistration{Name: "chiron", Hostname: "chiron", OS: "linux", Arch: "amd64", Version: "test", AllowedDirs: []string{"/srv"}}
+	runner, err := e.svc.RegisterRunner(ctx, me, reg)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("true", "/srv")}); err != nil {
+		t.Fatal(err)
+	}
+	zero := 0.0
+	if w, err := e.svc.RunnerPoll(ctx, me, core.RunnerPoll{Runner: runner.ID, Wait: &zero}); err != nil || w.Job == nil {
+		t.Fatalf("claim running job: %v %+v", err, w)
+	}
+
 	unit := systemdUnit("/usr/local/bin/wp", []string{"runner", "--name", "chiron", "--allow", "/srv"}, nil, e.url)
-	unitFile := filepath.Join(cfg, "systemd", "user", unitName)
+	unitFile := filepath.Join(cfg, "systemd", "user", "waypoint-runner.service")
 	if err := os.MkdirAll(filepath.Dir(unitFile), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1120,24 +1140,65 @@ func TestRunnerRestartSystemd(t *testing.T) {
 		t.Fatalf("rejected args still ran sysRun: %v", calls)
 	}
 
+	// Refuses to run from inside a Waypoint runner job (prevents self-cancel).
+	t.Setenv(runnerJobEnv, "1")
+	if err := cmdRunnerRestart(&cli{dir: e.dir, out: &out, err: &errb}, nil); err == nil || !strings.Contains(err.Error(), "inside a runner job") {
+		t.Fatalf("inside runner job: got %v, want refusal", err)
+	}
+	t.Setenv(runnerJobEnv, "")
+
+	// Stale pre-restart heartbeat must NOT report "Online in Waypoint" when the
+	// restarted process never polls again, and must warn about the running job.
 	out.Reset()
 	errb.Reset()
 	c = &cli{dir: e.dir, out: &out, err: &errb}
-	if err := cmdRunnerRestart(c, nil); err != nil {
-		t.Fatalf("cmdRunnerRestart: %v\n%s", err, out.String())
+	if err := restartSystemd(c); err != nil {
+		t.Fatalf("restartSystemd (stale heartbeat): %v\n%s", err, out.String())
 	}
-	if len(calls) != 1 || calls[0] != "systemctl --user restart "+unitName {
-		t.Errorf("calls = %v, want [systemctl --user restart %s]", calls, unitName)
+	if len(calls) != 1 || calls[0] != "systemctl --user restart waypoint-runner.service" {
+		t.Errorf("calls = %v, want [systemctl --user restart waypoint-runner.service]", calls)
 	}
-	gotUnit, err := os.ReadFile(unitFile)
-	if err != nil || string(gotUnit) != unit {
+	if gotUnit, err := os.ReadFile(unitFile); err != nil || string(gotUnit) != unit {
 		t.Errorf("unit file was modified by restart")
 	}
-	if !strings.Contains(out.String(), "Restarted the runner") || !strings.Contains(out.String(), "Online in Waypoint as chiron.") {
-		t.Errorf("output = %q", out.String())
+	if !strings.Contains(out.String(), "Warning: chiron currently has 1 running job") {
+		t.Errorf("expected running-job warning, got %q", out.String())
+	}
+	if strings.Contains(out.String(), "Online in Waypoint as chiron.") || !strings.Contains(out.String(), "Not online in Waypoint yet") {
+		t.Errorf("stale heartbeat falsely reported online: %q", out.String())
 	}
 
-	// Guard allows wp runner restart; help text documents the command.
+	// Fresh post-restart heartbeat DOES report "Online in Waypoint as chiron.".
+	calls = nil
+	onRestart = func() {
+		time.Sleep(5 * time.Millisecond)
+		_, _ = e.svc.RegisterRunner(ctx, me, reg)
+	}
+	out.Reset()
+	if err := restartSystemd(&cli{dir: e.dir, out: &out, err: &errb}); err != nil {
+		t.Fatalf("restartSystemd (fresh heartbeat): %v\n%s", err, out.String())
+	}
+	onRestart = nil
+	if !strings.Contains(out.String(), "Restarted the runner") || !strings.Contains(out.String(), "Online in Waypoint as chiron.") {
+		t.Errorf("fresh heartbeat output = %q", out.String())
+	}
+
+	// Error paths: generic systemctl error and bus-connection linger hint.
+	sysOut, sysErr = "Unit failed", errors.New("exit 1")
+	out.Reset()
+	if err := restartSystemd(&cli{dir: e.dir, out: &out, err: &errb}); err == nil || !strings.Contains(err.Error(), "Unit failed") {
+		t.Errorf("systemctl failure: got %v", err)
+	}
+	if strings.Contains(out.String(), "Restarted the runner") {
+		t.Errorf("printed success despite systemctl failure: %q", out.String())
+	}
+	sysOut, sysErr = "Failed to connect to bus: No medium found", errors.New("exit 1")
+	if err := restartSystemd(&cli{dir: e.dir, out: &out, err: &errb}); err == nil || !strings.Contains(err.Error(), "enable-linger") {
+		t.Errorf("bus failure: got %v, want linger hint", err)
+	}
+	sysOut, sysErr = "", nil
+
+	// Guard allows wp runner restart; help text documents literal service names & job interruption.
 	if h := wpHit([]string{"runner", "restart"}); h != nil {
 		t.Errorf("guard refused wp runner restart: %+v", h)
 	}
@@ -1145,8 +1206,8 @@ func TestRunnerRestartSystemd(t *testing.T) {
 	errb.Reset()
 	if code := run([]string{"runner", "restart", "-h"}, &out, &errb); code != 0 {
 		t.Errorf("wp runner restart -h exited %d: %s %s", code, out.String(), errb.String())
-	} else if !strings.Contains(out.String(), unitName) || !strings.Contains(out.String(), launchdLabel) {
-		t.Errorf("help text missing service names: %s", out.String())
+	} else if !strings.Contains(out.String(), "waypoint-runner.service") || !strings.Contains(out.String(), "org.waypoint.runner") || !strings.Contains(out.String(), "interrupts any jobs") {
+		t.Errorf("help text missing expected details: %s", out.String())
 	}
 }
 
@@ -1158,11 +1219,18 @@ func TestRunnerRestartLaunchd(t *testing.T) {
 
 	var calls []string
 	printLoaded := true
+	var actionErr error
 	oldRun, oldWait := sysRun, onlineWait
 	sysRun = func(name string, args ...string) (string, error) {
 		calls = append(calls, name+" "+strings.Join(args, " "))
-		if name == "launchctl" && len(args) > 0 && args[0] == "print" && !printLoaded {
-			return "Could not find service", errors.New("exit 113")
+		if name == "launchctl" && len(args) > 0 && args[0] == "print" {
+			if !printLoaded {
+				return "Could not find service", errors.New("exit 113")
+			}
+			return "", nil
+		}
+		if actionErr != nil {
+			return "launchctl failed", actionErr
 		}
 		return "", nil
 	}
@@ -1175,7 +1243,7 @@ func TestRunnerRestartLaunchd(t *testing.T) {
 		t.Fatalf("uninstalled launchd restart: got %v", err)
 	}
 
-	plistFile := filepath.Join(home, "Library", "LaunchAgents", launchdLabel+".plist")
+	plistFile := filepath.Join(home, "Library", "LaunchAgents", "org.waypoint.runner.plist")
 	if err := os.MkdirAll(filepath.Dir(plistFile), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1184,8 +1252,8 @@ func TestRunnerRestartLaunchd(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Loaded agent -> launchctl print + kickstart -k.
-	target := launchdDomain() + "/" + launchdLabel
+	// Loaded agent -> launchctl print + kickstart -k with literal label.
+	target := launchdDomain() + "/org.waypoint.runner"
 	if err := restartLaunchd(c); err != nil {
 		t.Fatalf("restartLaunchd (loaded): %v", err)
 	}
@@ -1204,6 +1272,23 @@ func TestRunnerRestartLaunchd(t *testing.T) {
 	if strings.Join(calls, "|") != strings.Join(wantUnloaded, "|") {
 		t.Errorf("unloaded calls = %v, want %v", calls, wantUnloaded)
 	}
+
+	// Error paths: kickstart failure and bootstrap failure.
+	actionErr = errors.New("exit 5")
+	printLoaded = true
+	out.Reset()
+	if err := restartLaunchd(c); err == nil || !strings.Contains(err.Error(), "kickstart -k") {
+		t.Errorf("kickstart failure: got %v", err)
+	}
+	if strings.Contains(out.String(), "Restarted the runner") {
+		t.Errorf("printed success despite kickstart failure: %q", out.String())
+	}
+	printLoaded = false
+	out.Reset()
+	if err := restartLaunchd(c); err == nil || !strings.Contains(err.Error(), "bootstrap") {
+		t.Errorf("bootstrap failure: got %v", err)
+	}
+	actionErr = nil
 
 	// Plist file must never be altered by restart.
 	if got, err := os.ReadFile(plistFile); err != nil || string(got) != plist {

@@ -479,7 +479,7 @@ func TestRunnerPollRemovedReturnsCode(t *testing.T) {
 	otherCode, otherRaw := bc.do("POST", "/api/v1/runner/poll", map[string]any{"runner": r.ID, "wait": 0})
 	var body map[string]string
 	_ = json.Unmarshal(otherRaw, &body)
-	if otherCode != http.StatusNotFound || body["code"] != "runner_removed" || body["error"] != "runner not found" {
+	if otherCode != http.StatusNotFound || body["code"] != "runner_removed" || body["error"] != core.ErrRunnerRemoved.Error() {
 		t.Fatalf("bob polling robin's runner: %d %s", otherCode, otherRaw)
 	}
 
@@ -490,5 +490,21 @@ func TestRunnerPollRemovedReturnsCode(t *testing.T) {
 	delCode, delRaw := rc.do("POST", "/api/v1/runner/poll", map[string]any{"runner": r.ID, "wait": 0})
 	if delCode != otherCode || string(delRaw) != string(otherRaw) {
 		t.Fatalf("deleted poll (%d %s) differs from cross-user poll (%d %s)", delCode, delRaw, otherCode, otherRaw)
+	}
+
+	// Missing runner job log & finish return 404 + code "runner_job_not_found".
+	for _, tc := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/api/v1/runner/jobs/999999/log", map[string]any{"offset": 0, "text": "x"}},
+		{"/api/v1/runner/jobs/999999/finish", map[string]any{"state": "done"}},
+	} {
+		code, raw := rc.do("POST", tc.path, tc.body)
+		var b map[string]string
+		_ = json.Unmarshal(raw, &b)
+		if code != http.StatusNotFound || b["code"] != "runner_job_not_found" || b["error"] != core.ErrRunnerJobNotFound.Error() {
+			t.Fatalf("%s missing job: got %d %s, want 404 code=runner_job_not_found", tc.path, code, raw)
+		}
 	}
 }

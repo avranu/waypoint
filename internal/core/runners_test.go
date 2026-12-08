@@ -900,8 +900,20 @@ func TestRunnerPollRemovalAndCancellation(t *testing.T) {
 		t.Fatal("held poll did not wake after DeleteRunner")
 	}
 
-	// A fresh poll after deletion also returns ErrRunnerRemoved.
+	// A fresh poll after deletion (with and without CLIs) also returns ErrRunnerRemoved.
 	if _, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero}); !errors.Is(err, ErrRunnerRemoved) {
 		t.Fatalf("poll after DeleteRunner: got %v, want ErrRunnerRemoved", err)
+	}
+	clis := []RunnerCLI{{Name: "claude"}}
+	if _, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero, CLIs: &clis}); !errors.Is(err, ErrRunnerRemoved) {
+		t.Fatalf("poll with CLIs after DeleteRunner: got %v, want ErrRunnerRemoved", err)
+	}
+
+	// Missing/non-owned runner job log and finish return ErrRunnerJobNotFound.
+	if _, err := e.s.AppendRunnerLog(e.ctx, e.admin, 999999, 0, "hi"); !errors.Is(err, ErrRunnerJobNotFound) || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("AppendRunnerLog missing job: got %v, want ErrRunnerJobNotFound", err)
+	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, 999999, RunnerFinish{State: "done"}); !errors.Is(err, ErrRunnerJobNotFound) || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("FinishRunnerJob missing job: got %v, want ErrRunnerJobNotFound", err)
 	}
 }

@@ -72,7 +72,10 @@ func init() {
 			about: `Restarts (or starts, if stopped) the already-installed Waypoint runner
 service (systemd user unit waypoint-runner.service on Linux, launchd agent
 org.waypoint.runner on macOS). Takes no service-configuration flags and never
-modifies the unit, --allow directories, or environment.`,
+modifies the unit, --allow directories, or environment.
+
+Restarting interrupts any jobs currently running on this machine, so wp refuses
+to run it from inside a Waypoint runner job.`,
 			examples: []string{"wp runner restart"}, run: cmdRunnerRestart},
 		{name: "status", aliases: []string{"ls"}, summary: "show whether the runner is installed and running",
 			examples: []string{"wp runner status"}, run: cmdRunnerStatus},
@@ -330,7 +333,7 @@ type pollAnswer struct {
 	HoldDrain bool `json:"hold_drain"`
 }
 
-var errRunnerRemoved = errors.New("this runner was removed in Waypoint")
+const runnerRemovedMsg = "this runner was removed in Waypoint"
 
 func (p *runnerProc) logf(format string, a ...any) {
 	p.logMu.Lock()
@@ -338,28 +341,29 @@ func (p *runnerProc) logf(format string, a ...any) {
 	fmt.Fprintf(p.c.out, "%s %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, a...))
 }
 
-// fatal: errors a retry won't fix (bad request, signed out, not allowed, not found).
+// fatal: errors a retry won't fix (bad request, signed out, not allowed).
+// HTTP 404 is intentionally excluded across register, poll, log, and finish:
+// proxies and restarting servers can emit transient 404s; confirmed runner or
+// job absence is signalled via explicit Waypoint error codes (WP-2227).
 func fatal(err error) bool {
-	var ae *apiError
-	return errors.As(err, &ae) && (ae.status == 400 || ae.status == 401 || ae.status == 403 || ae.status == 404)
-}
-
-// pollFatal: poll errors a retry won't fix (bad request, signed out, not allowed).
-// HTTP 404 is intentionally excluded: proxies and restarting servers can emit
-// transient 404s; confirmed runner deletion uses code "runner_removed" (WP-2227).
-func pollFatal(err error) bool {
 	var ae *apiError
 	return errors.As(err, &ae) && (ae.status == 400 || ae.status == 401 || ae.status == 403)
 }
 
 // isRunnerRemoved reports whether err carries Waypoint's explicit signal that
-// this runner row was deleted in the database (WP-2227).
+// this runner row is absent for the caller (WP-2227).
 func isRunnerRemoved(err error) bool {
-	if errors.Is(err, errRunnerRemoved) {
-		return true
-	}
 	var ae *apiError
-	return errors.As(err, &ae) && (ae.status == http.StatusNotFound || ae.status == http.StatusGone) && ae.code == "runner_removed"
+	return errors.As(err, &ae) && ae.status == http.StatusNotFound && ae.code == "runner_removed"
+}
+
+// isJobNotFound reports whether err confirms a runner job is absent for this
+// caller (code "runner_job_not_found", or legacy error message from pre-WP-2227
+// servers). Generic/proxy 404s return false so log uploads and finish reports
+// retry instead of cancelling jobs or dropping outcomes (WP-2227).
+func isJobNotFound(err error) bool {
+	var ae *apiError
+	return errors.As(err, &ae) && ae.status == http.StatusNotFound && (ae.code == "runner_job_not_found" || ae.msg == core.ErrRunnerJobNotFound.Error())
 }
 
 // confirmedRemoved reports whether err confirms that this runner was deleted
@@ -372,7 +376,7 @@ func (p *runnerProc) confirmedRemoved(ctx context.Context, err error) bool {
 		return true
 	}
 	var ae *apiError
-	if !errors.As(err, &ae) || ae.status != http.StatusNotFound || ae.msg != "runner not found" {
+	if !errors.As(err, &ae) || ae.status != http.StatusNotFound || ae.msg != core.ErrRunnerRemoved.Error() {
 		return false
 	}
 	raw, lerr := p.c.callCtx(ctx, "GET", "/api/v1/runners", nil)
@@ -678,11 +682,11 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 				break
 			}
 			if p.confirmedRemoved(ctx, err) {
-				p.logf("%v. Stopping.", errRunnerRemoved)
+				p.logf("%s. Stopping.", runnerRemovedMsg)
 				err = nil
 				break
 			}
-			if pollFatal(err) {
+			if fatal(err) {
 				break
 			}
 			p.logf("Can't reach %s (%v); trying again in %s. Running jobs carry on.", p.c.server(), err, delay)
@@ -1452,7 +1456,7 @@ func (p *runnerProc) sendLog(id int64) func(ctx context.Context, offset int64, t
 			Truncated bool `json:"truncated"`
 		}
 		err := p.c.callInto(ctx, "POST", fmt.Sprintf("/api/v1/runner/jobs/%d/log", id), map[string]any{"offset": offset, "text": text}, &ack)
-		if isNotFound(err) {
+		if isJobNotFound(err) {
 			return true, true, nil
 		}
 		return ack.Cancel, ack.Truncated, err
@@ -1494,7 +1498,7 @@ func (p *runnerProc) finishCtx(ctx context.Context, id int64, o outcome) {
 			p.logf("Job %d: couldn't report its end (%v); the server will expire it", id, err)
 			return
 		}
-		if fatal(err) {
+		if fatal(err) || isJobNotFound(err) {
 			p.logf("Job %d: the server won't take the report (%v)", id, err)
 			return
 		}
