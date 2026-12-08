@@ -1491,9 +1491,9 @@ func (p *runnerProc) sendLog(id int64) func(ctx context.Context, offset int64, t
 			}
 			return false, false, err
 		}
-		if err == nil {
-			generic404s = 0
-		}
+		// Any non-404 outcome (success or another error) breaks the run, so
+		// the cap counts consecutive 404s only.
+		generic404s = 0
 		return ack.Cancel, ack.Truncated, err
 	}
 }

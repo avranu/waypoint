@@ -470,7 +470,7 @@ func TestRunnerPollRemovedReturnsCode(t *testing.T) {
 	robin, rc := mk("robin", true)
 	_, bc := mk("bob", false)
 
-	r, err := svc.RegisterRunner(ctx, robin, core.RunnerRegistration{Name: "chiron", Hostname: "chiron", OS: "linux", Arch: "amd64", Version: "test"})
+	r, err := svc.RegisterRunner(ctx, robin, core.RunnerRegistration{Name: "runner1", Hostname: "runner1", OS: "linux", Arch: "amd64", Version: "test"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1102,13 +1102,13 @@ func TestRunnerRestartSystemd(t *testing.T) {
 	}
 	lookPath = func(file string) (string, error) { return "/usr/bin/" + file, nil }
 
-	// Write an installed unit and register runner "chiron" with a running job so we
+	// Write an installed unit and register runner "runner1" with a running job so we
 	// test flag rejection, self-kill refusal, running-job warning, stale vs fresh
 	// heartbeat, and error paths.
 	e := newEnv(t)
 	me := e.runnerUser("robin")
 	ctx := context.Background()
-	reg := core.RunnerRegistration{Name: "chiron", Hostname: "chiron", OS: "linux", Arch: "amd64", Version: "test", AllowedDirs: []string{"/srv"}}
+	reg := core.RunnerRegistration{Name: "runner1", Hostname: "runner1", OS: "linux", Arch: "amd64", Version: "test", AllowedDirs: []string{"/srv"}}
 	runner, err := e.svc.RegisterRunner(ctx, me, reg)
 	if err != nil {
 		t.Fatal(err)
@@ -1121,7 +1121,7 @@ func TestRunnerRestartSystemd(t *testing.T) {
 		t.Fatalf("claim running job: %v %+v", err, w)
 	}
 
-	unit := systemdUnit("/usr/local/bin/wp", []string{"runner", "--name", "chiron", "--allow", "/srv"}, nil, e.url)
+	unit := systemdUnit("/usr/local/bin/wp", []string{"runner", "--name", "runner1", "--allow", "/srv"}, nil, e.url)
 	unitFile := filepath.Join(cfg, "systemd", "user", "waypoint-runner.service")
 	if err := os.MkdirAll(filepath.Dir(unitFile), 0o755); err != nil {
 		t.Fatal(err)
@@ -1205,14 +1205,14 @@ func TestRunnerRestartSystemd(t *testing.T) {
 	if gotUnit, err := os.ReadFile(unitFile); err != nil || string(gotUnit) != unit {
 		t.Errorf("unit file was modified by restart")
 	}
-	if !strings.Contains(out.String(), "Warning: chiron currently has 1 running job") {
+	if !strings.Contains(out.String(), "Warning: runner1 currently has 1 running job") {
 		t.Errorf("expected running-job warning, got %q", out.String())
 	}
-	if strings.Contains(out.String(), "Online in Waypoint as chiron.") || !strings.Contains(out.String(), "Not online in Waypoint yet") {
+	if strings.Contains(out.String(), "Online in Waypoint as runner1.") || !strings.Contains(out.String(), "Not online in Waypoint yet") {
 		t.Errorf("outgoing pre-stop heartbeat falsely reported online: %q", out.String())
 	}
 
-	// Fresh post-start heartbeat DOES report "Online in Waypoint as chiron.".
+	// Fresh post-start heartbeat DOES report "Online in Waypoint as runner1.".
 	calls = nil
 	onSysRun = func(cmd string) {
 		if cmd == "systemctl --user start waypoint-runner.service" {
@@ -1225,7 +1225,7 @@ func TestRunnerRestartSystemd(t *testing.T) {
 		t.Fatalf("restartSystemd (fresh heartbeat): %v\n%s", err, out.String())
 	}
 	onSysRun = nil
-	if !strings.Contains(out.String(), "Restarted the runner") || !strings.Contains(out.String(), "Online in Waypoint as chiron.") {
+	if !strings.Contains(out.String(), "Restarted the runner") || !strings.Contains(out.String(), "Online in Waypoint as runner1.") {
 		t.Errorf("fresh heartbeat output = %q", out.String())
 	}
 

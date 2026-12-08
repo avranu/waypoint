@@ -863,7 +863,7 @@ func TestRunnerPollStaggersUpgradeDrains(t *testing.T) {
 func TestRunnerPollRemovalAndCancellation(t *testing.T) {
 	e := newEnv(t)
 	bob := e.user("bob", false)
-	r := e.runner(e.admin, "chiron", nil)
+	r := e.runner(e.admin, "runner1", nil)
 
 	// Another user polling someone else's runner gets the same ErrRunnerRemoved
 	// as a missing ID (no existence oracle).
