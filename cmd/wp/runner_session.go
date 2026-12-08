@@ -83,10 +83,12 @@ func (p *runnerProc) execSession(ctx context.Context, run *jobRun, in sessionJob
 			kenv = append(kenv, "WAYPOINT_SERVER="+p.c.server(), "WAYPOINT_TOKEN="+run.token)
 		}
 		l.prompt = startKickoff(ctx, dir, kenv, tasks[0], in.Title, in.Kickoff)
-		if err := p.c.noteTypedStart(ctx, l.prompt); err != nil {
-			p.logMu.Lock()
-			warnTypedStart(p.c.err, err)
-			p.logMu.Unlock()
+		if err := p.c.noteTypedStart(ctx, l.prompt); err != nil && p.c.err != nil {
+			func() {
+				p.logMu.Lock()
+				defer p.logMu.Unlock()
+				warnTypedStart(p.c.err, err)
+			}()
 		}
 	}
 	args := l.claudeArgs()
