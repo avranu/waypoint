@@ -420,7 +420,7 @@ func (s *Service) runAIAnswer(ctx context.Context, task string, chain []ChainMod
 			return "", "", wait
 		}
 		var be *badOutputError
-		if len(attempts) == 1 && errors.As(err, &be) {
+		if errors.As(err, &be) {
 			return "", "", invalid("the AI model's answer didn't fit: %v", be.err)
 		}
 		cause := errors.Unwrap(err)
@@ -459,6 +459,10 @@ func aiPublicError(err error) string {
 	var me *modelError
 	if errors.As(err, &me) {
 		return excerpt(me.Error(), 200)
+	}
+	var be *badOutputError
+	if errors.As(err, &be) {
+		return be.Error()
 	}
 	if msg := PublicError(err); msg != "could not connect" {
 		return msg

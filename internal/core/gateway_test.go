@@ -745,3 +745,232 @@ func declareGateway(s *Service, pid int64) error {
 	}
 	return s.setGatewayExtensions(context.Background(), GatewayExtensions)
 }
+
+// When a gateway route picks a model that returns bad_output (such as JSON
+// lacking a required key), runChain excludes that model and retries the route
+// so another model behind the route can answer (WP-2243).
+func TestRunChainExcludesGatewayRouteModelOnBadOutput(t *testing.T) {
+	e := newEnv(t)
+	var mu sync.Mutex
+	var seenExclude [][]string
+	type reply struct {
+		served string
+		body   string
+	}
+	var queue []reply
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var ex []string
+		if raw, ok := body["exclude"].([]any); ok {
+			for _, x := range raw {
+				if s, ok := x.(string); ok {
+					ex = append(ex, s)
+				}
+			}
+		}
+		mu.Lock()
+		seenExclude = append(seenExclude, ex)
+		rep := queue[0]
+		if len(queue) > 1 {
+			queue = queue[1:]
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if rep.served != "" {
+			w.Header().Set(servedModelHeader, rep.served)
+		}
+		content, _ := json.Marshal(rep.body)
+		_, _ = fmt.Fprintf(w, `{"model":%q,"choices":[{"message":{"content":%s}}]}`, rep.served, content)
+	}))
+	defer srv.Close()
+
+	e.s.LLM = gatewayClient()
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	pid := e.s.gatewayID(e.ctx)
+	chain := []ChainModel{{ProviderID: pid, Model: gatewayFreeRoute}}
+
+	// 1. Route picks claude-subscription/claude-haiku-5-5 -> lacks "kind";
+	// retry excludes it and gets anthropic-credits/claude-haiku-5-5 -> ok.
+	queue = []reply{
+		{served: "claude-subscription/claude-haiku-5-5", body: `{"goal":0,"reason":""}`},
+		{served: "anthropic-credits/claude-haiku-5-5", body: `{"kind":"contradicts","goal":1,"reason":"Sends data off the server."}`},
+	}
+	var ans driftAnswer
+	used, attempts, err := e.s.runChain(e.ctx, chain, driftSystem, "Check pull request", driftSchema, &ans, time.Minute)
+	if err != nil {
+		t.Fatalf("runChain failed: %v", err)
+	}
+	if used.Model != "anthropic-credits/claude-haiku-5-5" || ans.Kind != DriftContradicts || ans.Goal != 1 {
+		t.Fatalf("used=%+v ans=%+v", used, ans)
+	}
+	if len(attempts) != 2 || attempts[0].Outcome != "bad_output" || attempts[0].Model != "claude-subscription/claude-haiku-5-5" ||
+		!strings.Contains(attempts[0].Error, `got keys: goal, reason`) || attempts[1].Outcome != "ok" {
+		t.Fatalf("attempts = %+v", attempts)
+	}
+	if len(seenExclude) != 2 || len(seenExclude[0]) != 0 || !slices.Equal(seenExclude[1], []string{"claude-subscription/claude-haiku-5-5"}) {
+		t.Fatalf("seenExclude = %v", seenExclude)
+	}
+
+	// 2. Bounded retries: 3 distinct bad models fail after maxBadOutputRouteRetries+1
+	// attempts, and runAI reports the schema error (not "could not reach it").
+	mu.Lock()
+	seenExclude = nil
+	queue = []reply{
+		{served: "m1", body: `{}`},
+		{served: "m2", body: `{"goal":0}`},
+		{served: "m3", body: `{"reason":""}`},
+		{served: "m4", body: `{"kind":"none","goal":0,"reason":""}`},
+	}
+	mu.Unlock()
+	_, err = e.s.runAI(e.ctx, "task_safety", driftSystem, "Check pull request", driftSchema, &ans)
+	if err == nil || !strings.Contains(err.Error(), `answer didn't fit`) || !strings.Contains(err.Error(), `lacks "kind"`) {
+		t.Fatalf("bounded failure err = %v", err)
+	}
+	if len(seenExclude) != maxBadOutputRouteRetries+1 {
+		t.Fatalf("expected %d attempts, got %d (%v)", maxBadOutputRouteRetries+1, len(seenExclude), seenExclude)
+	}
+
+	// 3. If a gateway ignores exclude and serves the same model again, stop
+	// immediately instead of retrying the same model repeatedly.
+	mu.Lock()
+	seenExclude = nil
+	queue = []reply{
+		{served: "sticky/model", body: `{}`},
+		{served: "sticky/model", body: `{}`},
+	}
+	mu.Unlock()
+	_, attempts, err = e.s.runChain(e.ctx, chain, driftSystem, "Check pull request", driftSchema, &ans, time.Minute)
+	if err == nil || len(attempts) != 2 {
+		t.Fatalf("sticky model: attempts=%d err=%v", len(attempts), err)
+	}
+}
+
+// A single non-route model (or gateway without exclude) gets one retry with a
+// schema reminder on bad_output, recovering from a transient schema slip on
+// structured tasks like plan stories (WP-2243).
+func TestRunChainRetriesSingleModelOnceOnBadOutput(t *testing.T) {
+	e := newEnv(t)
+	var mu sync.Mutex
+	var systems []string
+	answers := []string{
+		`{"i_want":"fast builds","so_that":"people ship sooner","points":["a","b"]}`,
+		`{"as_a":"project owner","i_want":"fast builds","so_that":"people ship sooner","points":["a","b"]}`,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct {
+				Role, Content string
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		for _, m := range body.Messages {
+			if m.Role == "system" {
+				systems = append(systems, m.Content)
+			}
+		}
+		ans := answers[0]
+		if len(answers) > 1 {
+			answers = answers[1:]
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		content, _ := json.Marshal(ans)
+		_, _ = fmt.Fprintf(w, `{"model":"my-model","choices":[{"message":{"content":%s}}]}`, content)
+	}))
+	defer srv.Close()
+
+	e.s.LLM = gatewayClient()
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Model: "my-model"}); err != nil {
+		t.Fatal(err)
+	}
+	var ans storyAnswer
+	_, err := e.s.runAI(e.ctx, "automation", storySystem, "Plan text", storySchema, &ans)
+	if err != nil {
+		t.Fatalf("single-model retry failed: %v", err)
+	}
+	if ans.AsA != "project owner" || len(systems) != 2 || !strings.Contains(systems[1], `lacks "as_a"`) {
+		t.Fatalf("ans=%+v systems=%d retrySystem=%q", ans, len(systems), systems[len(systems)-1])
+	}
+}
+
+// Single-key wrapper objects such as {"result": {...}} are unwrapped only when
+// the inner object satisfies the full schema; missing required fields are never
+// defaulted (WP-2243).
+func TestRunChainUnwrapsSingleKeyWrapperObject(t *testing.T) {
+	e := newEnv(t)
+	llm := &fakeLLM{answer: `{"result":{"kind":"contradicts","goal":1,"reason":"Sends data to a third party."}}`}
+	e.s.LLM = llm
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	var ans driftAnswer
+	if _, err := e.s.runAI(e.ctx, "task_safety", driftSystem, "Check pull request", driftSchema, &ans); err != nil {
+		t.Fatalf("wrapped drift answer rejected: %v", err)
+	}
+	if ans.Kind != DriftContradicts || ans.Goal != 1 {
+		t.Fatalf("unwrapped drift answer = %+v", ans)
+	}
+
+	// Inner object still lacking "kind" must be rejected, never defaulted to "none".
+	llm.set(`{"result":{"goal":1,"reason":"Sends data to a third party."}}`)
+	ans = driftAnswer{}
+	if _, err := e.s.runAI(e.ctx, "task_safety", driftSystem, "Check pull request", driftSchema, &ans); err == nil {
+		t.Fatalf("wrapped answer lacking kind was accepted: %+v", ans)
+	}
+	// Bare object lacking "kind" must also be rejected.
+	llm.set(`{"goal":0,"reason":""}`)
+	if _, err := e.s.runAI(e.ctx, "task_safety", driftSystem, "Check pull request", driftSchema, &ans); err == nil {
+		t.Fatalf("bare answer lacking kind was accepted: %+v", ans)
+	}
+}
+
+func TestExtractJSONHandlesProseBracesAndFences(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+		fail bool
+	}{
+		{
+			name: "prose with code braces before fenced json",
+			in:   "The PR updates `struct { x int }` in foo.go.\n\n```json\n{\"kind\":\"none\",\"goal\":0,\"reason\":\"\"}\n```",
+			want: `{"kind":"none","goal":0,"reason":""}`,
+		},
+		{
+			name: "prose with earlier json snippet before final object",
+			in:   "The change adds `{\"debug\":true}` to tests, no drift.\n\n{\"kind\":\"none\",\"goal\":0,\"reason\":\"\"}",
+			want: `{"kind":"none","goal":0,"reason":""}`,
+		},
+		{
+			name: "json string containing triple backticks",
+			in:   "Answer:\n{\"kind\":\"none\",\"goal\":0,\"reason\":\"code ``` block\"}",
+			want: "{\"kind\":\"none\",\"goal\":0,\"reason\":\"code ``` block\"}",
+		},
+		{
+			name: "truncated review json left for salvage",
+			in:   `{"findings":[{"claim":"one"},{"cl`,
+			fail: true,
+		},
+		{
+			name: "plain prose without json",
+			in:   "Everything looks fine.",
+			fail: true,
+		},
+	}
+	for _, tc := range cases {
+		got, err := extractJSON(tc.in)
+		if tc.fail {
+			if err == nil {
+				t.Errorf("%s: got %s, want error", tc.name, got)
+			}
+			continue
+		}
+		if err != nil || string(got) != tc.want {
+			t.Errorf("%s: got (%s, %v), want %s", tc.name, got, err, tc.want)
+		}
+	}
+}
