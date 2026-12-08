@@ -42,6 +42,13 @@ const (
 	// evidenceKeep is how long test results and coverage files are kept;
 	// per package coverage and the suppression ledger stay.
 	evidenceKeep = 30 * 24 * time.Hour
+	// evidenceTestBatch bounds how many test results one keepTestRuns write
+	// transaction inserts so large CI shards yield the single SQLite writer
+	// between chunks instead of stalling concurrent API writes (WP-2247).
+	// 90 rows × 10 parameters stays under SQLite's conservative 999-param bound.
+	evidenceTestBatch = 90
+	// evidenceCoverPkgBatch bounds rows per multi-row INSERT into ci_coverage_pkgs.
+	evidenceCoverPkgBatch = 100
 )
 
 // Evidence verdicts in ci_jobs.evidence.
@@ -370,66 +377,186 @@ func (s *Service) keepFailedEvidence(ctx context.Context, f *Forge, repo, sha st
 
 // keepEvidence stores one job's evidence: its tests' results, its coverage
 // merged into the commit's, and (a scan of the default branch) the
-// suppression ledger.
+// suppression ledger. Each part is idempotent and keeps its SQLite write
+// transactions short with CPU-heavy work off-lock so concurrent writers
+// are never starved (WP-2247).
 func (s *Service) keepEvidence(ctx context.Context, forgeID int64, repo string, j evidenceJob, p *testevidence.Payload) error {
-	tx, err := s.db.W.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if err := keepTestRuns(ctx, tx, forgeID, repo, j, p.Tests); err != nil {
+	if err := s.keepTestRuns(ctx, forgeID, repo, j, p.Tests); err != nil {
 		return err
 	}
 	if p.Cover != nil {
-		if err := mergeCoverage(ctx, tx, forgeID, repo, j, p); err != nil {
+		if err := s.mergeCoverage(ctx, forgeID, repo, j, p); err != nil {
 			return err
 		}
 	}
 	if p.ScannedSuppressions && j.onDefault {
-		if err := keepSuppressions(ctx, tx, forgeID, repo, j, p.Suppressions); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-func keepTestRuns(ctx context.Context, tx *sql.Tx, forgeID int64, repo string, j evidenceJob, tests []testevidence.Test) error {
-	for _, t := range tests {
-		if t.Name == "" || (t.Outcome != testevidence.Pass && t.Outcome != testevidence.Fail && t.Outcome != testevidence.Skip) {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO ci_tests(forge_id, repo, package, name) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`,
-			forgeID, repo, t.Package, t.Name); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO ci_test_runs(test_id, task_id, sha, ref, event, tier, on_default, outcome, ms, at)
-			SELECT id, ?, ?, ?, ?, ?, ?, ?, ?, ? FROM ci_tests WHERE forge_id = ? AND repo = ? AND package = ? AND name = ?
-			ON CONFLICT(test_id, task_id) DO UPDATE SET outcome = excluded.outcome, ms = excluded.ms`,
-			j.task, j.sha, j.ref, j.event, j.tier, j.onDefault, t.Outcome, max(t.Ms, 0), j.at, forgeID, repo, t.Package, t.Name); err != nil {
+		if err := s.keepSuppressions(ctx, forgeID, repo, j, p.Suppressions); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// mergeCoverage adds a shard's coverage to its commit's: a block ran if any
-// shard ran it. The shards test the same tree, so a file's blocks are the
-// same in each; a file whose blocks differ takes the newer.
-func mergeCoverage(ctx context.Context, tx *sql.Tx, forgeID int64, repo string, j evidenceJob, p *testevidence.Payload) error {
-	var blob []byte
-	var shards string
-	err := tx.QueryRowContext(ctx, `SELECT files, shards FROM ci_coverage WHERE forge_id = ? AND repo = ? AND sha = ?`, forgeID, repo, j.sha).Scan(&blob, &shards)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if err == nil && len(blob) == 0 {
+type testKey struct{ pkg, name string }
+
+// filterValidTests drops malformed entries and keeps the last result for any
+// duplicate (package, name) in the same job, matching ON CONFLICT(test_id, task_id)
+// DO UPDATE semantics without redundant writes.
+func filterValidTests(tests []testevidence.Test) []testevidence.Test {
+	if len(tests) == 0 {
 		return nil
 	}
-	byPath := map[string]testevidence.File{}
-	if len(blob) > 0 {
-		old, err := unzipFiles(blob)
-		if err != nil {
+	valid := make([]testevidence.Test, 0, len(tests))
+	seen := make(map[testKey]int, len(tests))
+	for _, t := range tests {
+		if t.Name == "" || (t.Outcome != testevidence.Pass && t.Outcome != testevidence.Fail && t.Outcome != testevidence.Skip) {
+			continue
+		}
+		k := testKey{pkg: t.Package, name: t.Name}
+		if idx, ok := seen[k]; ok {
+			valid[idx] = t
+			continue
+		}
+		seen[k] = len(valid)
+		valid = append(valid, t)
+	}
+	return valid
+}
+
+func (s *Service) keepTestRuns(ctx context.Context, forgeID int64, repo string, j evidenceJob, tests []testevidence.Test) error {
+	valid := filterValidTests(tests)
+	if len(valid) == 0 {
+		return nil
+	}
+	for start := 0; start < len(valid); start += evidenceTestBatch {
+		if err := ctx.Err(); err != nil {
 			return err
+		}
+		batch := valid[start:min(start+evidenceTestBatch, len(valid))]
+		if err := s.keepTestRunsBatch(ctx, forgeID, repo, j, batch); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// keepTestRunsBatch resolves ci_tests IDs and upserts one bounded chunk of
+// ci_test_runs inside a single short write transaction. Resolving IDs inside
+// the chunk transaction prevents stale-ID/rowid-reuse races with pruneCIEvidence.
+func (s *Service) keepTestRunsBatch(ctx context.Context, forgeID int64, repo string, j evidenceJob, batch []testevidence.Test) error {
+	tx, err := s.db.W.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	findStmt, err := tx.PrepareContext(ctx, `SELECT id FROM ci_tests WHERE forge_id = ? AND repo = ? AND package = ? AND name = ?`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = findStmt.Close() }()
+
+	var insStmt *sql.Stmt
+	defer func() {
+		if insStmt != nil {
+			_ = insStmt.Close()
+		}
+	}()
+
+	ids := make([]int64, len(batch))
+	for i, t := range batch {
+		var id int64
+		err := findStmt.QueryRowContext(ctx, forgeID, repo, t.Package, t.Name).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			if insStmt == nil {
+				insStmt, err = tx.PrepareContext(ctx, `INSERT INTO ci_tests(forge_id, repo, package, name) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`)
+				if err != nil {
+					return err
+				}
+			}
+			res, err := insStmt.ExecContext(ctx, forgeID, repo, t.Package, t.Name)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 1 {
+				id, err = res.LastInsertId()
+			} else {
+				err = findStmt.QueryRowContext(ctx, forgeID, repo, t.Package, t.Name).Scan(&id)
+			}
+			if err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
+		ids[i] = id
+	}
+
+	if err := insertTestRunsBatch(ctx, tx, ids, j, batch); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func insertTestRunsBatch(ctx context.Context, tx *sql.Tx, ids []int64, j evidenceJob, batch []testevidence.Test) error {
+	var b strings.Builder
+	b.Grow(160 + len(batch)*24)
+	b.WriteString(`INSERT INTO ci_test_runs(test_id, task_id, sha, ref, event, tier, on_default, outcome, ms, at) VALUES `)
+	args := make([]any, 0, len(batch)*10)
+	for i, t := range batch {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(`(?,?,?,?,?,?,?,?,?,?)`)
+		args = append(args, ids[i], j.task, j.sha, j.ref, j.event, j.tier, j.onDefault, t.Outcome, max(t.Ms, 0), j.at)
+	}
+	b.WriteString(` ON CONFLICT(test_id, task_id) DO UPDATE SET outcome = excluded.outcome, ms = excluded.ms`)
+	_, err := tx.ExecContext(ctx, b.String(), args...)
+	return err
+}
+
+type coverageSnapshot struct {
+	existed bool
+	blob    []byte
+	shards  string
+}
+
+type coveragePkgRow struct {
+	pkg     string
+	stmts   int
+	covered int
+}
+
+type mergedCoverage struct {
+	blob     []byte
+	shards   string
+	complete bool
+	stmts    int
+	covered  int
+	pkgs     []coveragePkgRow
+}
+
+func readCoverageSnapshot(ctx context.Context, q rowQuerier, forgeID int64, repo, sha string) (coverageSnapshot, error) {
+	var blob []byte
+	var shards string
+	err := q.QueryRowContext(ctx, `SELECT files, shards FROM ci_coverage WHERE forge_id = ? AND repo = ? AND sha = ?`, forgeID, repo, sha).Scan(&blob, &shards)
+	if errors.Is(err, sql.ErrNoRows) {
+		return coverageSnapshot{}, nil
+	}
+	if err != nil {
+		return coverageSnapshot{}, err
+	}
+	return coverageSnapshot{existed: true, blob: blob, shards: shards}, nil
+}
+
+// computeMergedCoverage performs all CPU-heavy coverage work (gunzip, bitmap
+// OR merge, sorting, gzip recompression, and per-package totals) off-lock.
+func computeMergedCoverage(snap coverageSnapshot, p *testevidence.Payload) (mergedCoverage, error) {
+	byPath := map[string]testevidence.File{}
+	if len(snap.blob) > 0 {
+		old, err := unzipFiles(snap.blob)
+		if err != nil {
+			return mergedCoverage{}, err
 		}
 		for _, f := range old {
 			byPath[f.Path] = f
@@ -450,44 +577,133 @@ func mergeCoverage(ctx context.Context, tx *sql.Tx, forgeID int64, repo string, 
 		files = append(files, f)
 	}
 	slices.SortFunc(files, func(a, b testevidence.File) int { return strings.Compare(a.Path, b.Path) })
-	blob, err = zipFiles(files)
+	blob, err := zipFiles(files)
 	if err != nil {
-		return err
+		return mergedCoverage{}, err
 	}
 	shard := p.Shard
 	if shard == "" {
 		shard = "?"
 	}
-	set := strings.FieldsFunc(shards, func(r rune) bool { return r == ',' })
+	set := strings.FieldsFunc(snap.shards, func(r rune) bool { return r == ',' })
 	if !slices.Contains(set, shard) {
 		set = append(set, shard)
 	}
 	slices.Sort(set)
-	pkgs := map[string][2]int{}
+	pkgsMap := map[string][2]int{}
 	var stmts, covered int
 	for _, f := range files {
 		t, c := f.Statements()
 		stmts += t
 		covered += c
 		d := path.Dir(f.Path)
-		n := pkgs[d]
-		pkgs[d] = [2]int{n[0] + t, n[1] + c}
+		n := pkgsMap[d]
+		pkgsMap[d] = [2]int{n[0] + t, n[1] + c}
 	}
+	pkgs := make([]coveragePkgRow, 0, len(pkgsMap))
+	for d, n := range pkgsMap {
+		pkgs = append(pkgs, coveragePkgRow{pkg: d, stmts: n[0], covered: n[1]})
+	}
+	slices.SortFunc(pkgs, func(a, b coveragePkgRow) int { return strings.Compare(a.pkg, b.pkg) })
+	return mergedCoverage{
+		blob:     blob,
+		shards:   strings.Join(set, ","),
+		complete: shardsComplete(set),
+		stmts:    stmts,
+		covered:  covered,
+		pkgs:     pkgs,
+	}, nil
+}
+
+// mergeCoverage adds a shard's coverage to its commit's: a block ran if any
+// shard ran it. The shards test the same tree, so a file's blocks are the
+// same in each; a file whose blocks differ takes the newer.
+//
+// Decompression, merging, and recompression happen outside the SQLite write
+// transaction using optimistic concurrency control: if another shard commits
+// while we compute off-lock, we re-merge against the fresh snapshot and retry.
+func (s *Service) mergeCoverage(ctx context.Context, forgeID int64, repo string, j evidenceJob, p *testevidence.Payload) error {
+	snap, err := readCoverageSnapshot(ctx, s.db.R, forgeID, repo, j.sha)
+	if err != nil {
+		return err
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if snap.existed && len(snap.blob) == 0 {
+			return nil
+		}
+		merged, err := computeMergedCoverage(snap, p)
+		if err != nil {
+			return err
+		}
+		next, committed, err := s.commitMergedCoverage(ctx, forgeID, repo, j, snap, merged)
+		if err != nil {
+			return err
+		}
+		if committed {
+			return nil
+		}
+		snap = next
+	}
+}
+
+func (s *Service) commitMergedCoverage(ctx context.Context, forgeID int64, repo string, j evidenceJob, expected coverageSnapshot, merged mergedCoverage) (coverageSnapshot, bool, error) {
+	tx, err := s.db.W.BeginTx(ctx, nil)
+	if err != nil {
+		return coverageSnapshot{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	cur, err := readCoverageSnapshot(ctx, tx, forgeID, repo, j.sha)
+	if err != nil {
+		return coverageSnapshot{}, false, err
+	}
+	if cur.existed && len(cur.blob) == 0 {
+		// Pruned while we computed off-lock; keep files NULL.
+		return cur, true, nil
+	}
+	if cur.existed != expected.existed || cur.shards != expected.shards || !bytes.Equal(cur.blob, expected.blob) {
+		return cur, false, nil
+	}
+
 	if _, err := tx.ExecContext(ctx, `INSERT INTO ci_coverage(forge_id, repo, sha, ref, event, on_default, shards, complete, files, stmts, covered, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(forge_id, repo, sha) DO UPDATE SET ref = CASE WHEN ci_coverage.on_default THEN ci_coverage.ref ELSE excluded.ref END,
 			event = CASE WHEN ci_coverage.on_default THEN ci_coverage.event ELSE excluded.event END,
 			on_default = max(ci_coverage.on_default, excluded.on_default), shards = excluded.shards, complete = excluded.complete,
-			files = excluded.files, stmts = excluded.stmts, covered = excluded.covered, updated_at = excluded.updated_at`,
-		forgeID, repo, j.sha, j.ref, j.event, j.onDefault, strings.Join(set, ","), shardsComplete(set), blob, stmts, covered, j.at); err != nil {
-		return err
+			files = excluded.files, stmts = excluded.stmts, covered = excluded.covered, updated_at = max(ci_coverage.updated_at, excluded.updated_at)`,
+		forgeID, repo, j.sha, j.ref, j.event, j.onDefault, merged.shards, merged.complete, merged.blob, merged.stmts, merged.covered, j.at); err != nil {
+		return coverageSnapshot{}, false, err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM ci_coverage_pkgs WHERE forge_id = ? AND repo = ? AND sha = ?`, forgeID, repo, j.sha); err != nil {
-		return err
+		return coverageSnapshot{}, false, err
 	}
-	for d, n := range pkgs {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO ci_coverage_pkgs(forge_id, repo, sha, package, stmts, covered) VALUES (?, ?, ?, ?, ?, ?)`,
-			forgeID, repo, j.sha, d, n[0], n[1]); err != nil {
+	if err := insertCoveragePkgsBatch(ctx, tx, forgeID, repo, j.sha, merged.pkgs); err != nil {
+		return coverageSnapshot{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return coverageSnapshot{}, false, err
+	}
+	return coverageSnapshot{}, true, nil
+}
+
+func insertCoveragePkgsBatch(ctx context.Context, tx *sql.Tx, forgeID int64, repo, sha string, pkgs []coveragePkgRow) error {
+	for start := 0; start < len(pkgs); start += evidenceCoverPkgBatch {
+		chunk := pkgs[start:min(start+evidenceCoverPkgBatch, len(pkgs))]
+		var b strings.Builder
+		b.Grow(100 + len(chunk)*16)
+		b.WriteString(`INSERT INTO ci_coverage_pkgs(forge_id, repo, sha, package, stmts, covered) VALUES `)
+		args := make([]any, 0, len(chunk)*6)
+		for i, p := range chunk {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(`(?,?,?,?,?,?)`)
+			args = append(args, forgeID, repo, sha, p.pkg, p.stmts, p.covered)
+		}
+		if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
 			return err
 		}
 	}
@@ -538,15 +754,46 @@ func unzipFiles(blob []byte) ([]testevidence.File, error) {
 	return files, nil
 }
 
+type preparedSuppression struct {
+	fp, kind, rules, path string
+	line                  int
+	code, reason          string
+}
+
 // keepSuppressions updates the ledger from a scan of the default branch:
 // what the scan has is current (and new if unseen), what it lacks is gone.
 // A scan is dated by its run's creation, the push, not by when its job
 // ended: an older commit's job (or its re-run) that ends after a newer
 // commit's has the older tree, and is only counted.
-func keepSuppressions(ctx context.Context, tx *sql.Tx, forgeID int64, repo string, j evidenceJob, sups []testevidence.Suppression) error {
+func (s *Service) keepSuppressions(ctx context.Context, forgeID int64, repo string, j evidenceJob, sups []testevidence.Suppression) error {
 	if j.pushed > 0 {
 		j.at = j.pushed
 	}
+	prepared := make([]preparedSuppression, len(sups))
+	seen := make(map[string]int, len(sups))
+	for i, sp := range sups {
+		fp := suppressionFingerprint(sp)
+		seen[fp]++
+		if n := seen[fp]; n > 1 {
+			fp += "-" + strconv.Itoa(n)
+		}
+		prepared[i] = preparedSuppression{
+			fp:     fp,
+			kind:   sp.Kind,
+			rules:  strings.Join(sp.Rules, ","),
+			path:   sp.Path,
+			line:   sp.Line,
+			code:   truncateBytes(sp.Code, 300),
+			reason: truncateBytes(sp.Reason, 500),
+		}
+	}
+
+	tx, err := s.db.W.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var newest sql.NullInt64
 	if err := tx.QueryRowContext(ctx, `SELECT max(at) FROM ci_suppression_scans WHERE forge_id = ? AND repo = ?`, forgeID, repo).Scan(&newest); err != nil {
 		return err
@@ -556,27 +803,29 @@ func keepSuppressions(ctx context.Context, tx *sql.Tx, forgeID int64, repo strin
 		return err
 	}
 	if newest.Valid && j.at < newest.Int64 {
-		return nil
+		return tx.Commit()
 	}
-	seen := map[string]int{}
-	for _, sp := range sups {
-		fp := suppressionFingerprint(sp)
-		seen[fp]++
-		if n := seen[fp]; n > 1 {
-			fp += "-" + strconv.Itoa(n)
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO ci_suppressions(forge_id, repo, fingerprint, kind, rules, path, line, code, reason, first_sha, first_at, last_sha, last_at)
+	if len(prepared) > 0 {
+		stmt, err := tx.PrepareContext(ctx, `INSERT INTO ci_suppressions(forge_id, repo, fingerprint, kind, rules, path, line, code, reason, first_sha, first_at, last_sha, last_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(forge_id, repo, fingerprint) DO UPDATE SET line = excluded.line, reason = excluded.reason,
-				last_sha = excluded.last_sha, last_at = excluded.last_at, gone_at = NULL`,
-			forgeID, repo, fp, sp.Kind, strings.Join(sp.Rules, ","), sp.Path, sp.Line, truncateBytes(sp.Code, 300), truncateBytes(sp.Reason, 500),
-			j.sha, j.at, j.sha, j.at); err != nil {
+				last_sha = excluded.last_sha, last_at = excluded.last_at, gone_at = NULL`)
+		if err != nil {
 			return err
 		}
+		defer func() { _ = stmt.Close() }()
+		for _, sp := range prepared {
+			if _, err := stmt.ExecContext(ctx, forgeID, repo, sp.fp, sp.kind, sp.rules, sp.path, sp.line, sp.code, sp.reason,
+				j.sha, j.at, j.sha, j.at); err != nil {
+				return err
+			}
+		}
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE ci_suppressions SET gone_at = ? WHERE forge_id = ? AND repo = ? AND gone_at IS NULL AND last_at < ?`,
-		j.at, forgeID, repo, j.at)
-	return err
+	if _, err := tx.ExecContext(ctx, `UPDATE ci_suppressions SET gone_at = ? WHERE forge_id = ? AND repo = ? AND gone_at IS NULL AND last_at < ?`,
+		j.at, forgeID, repo, j.at); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // suppressionFingerprint names a suppression by what it suppresses, not

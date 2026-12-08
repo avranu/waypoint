@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -197,6 +199,13 @@ func taskNudge(tool, cmd, path string, who caller) (kind, text string, deny bool
 		if !heldOpen(file) {
 			continue
 		}
+		if elapsed, expected, over := taskOverrunCheck(file); over {
+			msg := fmt.Sprintf("Background task %s has been running for %s (typical %s); it may be stalled.", id, minutes(elapsed), approxDur(max(expected, time.Second)))
+			if tool == "Bash" && reSleep.MatchString(cmd) {
+				msg = fmt.Sprintf("Background task %s has been running for %s (typical %s); it may be stalled — inspect it directly without sleeping.", id, minutes(elapsed), approxDur(max(expected, time.Second)))
+			}
+			return "task-overrun", msg, false
+		}
 		switch who {
 		case callerBg:
 			if tool == "Bash" && reSleep.MatchString(cmd) {
@@ -216,6 +225,77 @@ func taskNudge(tool, cmd, path string, who caller) (kind, text string, deny bool
 		return "task-poll", "Background task " + id + " is still running; Claude Code tells you when it exits, so reading its output again is polling.", false
 	}
 	return
+}
+
+// taskOverrunBudget bounds the overrun check inside PreToolUse hooks so it
+// never threatens hookNudgeTimeout (2s); on expiry it fails open (WP-1158).
+var taskOverrunBudget = 300 * time.Millisecond
+
+// taskOverrunCheck reports whether the live background task writing to file has
+// already exceeded its historical expected runtime (WP-1158), so the poll hook
+// allows inspecting it instead of blocking or scolding the agent.
+var taskOverrunCheck = defaultTaskOverrunCheck
+
+func defaultTaskOverrunCheck(file string) (elapsed, expected time.Duration, ok bool) {
+	if runtime.GOOS != "linux" {
+		return 0, 0, false
+	}
+	dir, err := slotDir()
+	if err != nil {
+		return 0, 0, false
+	}
+	runs := slotRuns(dir)
+	if len(runs) == 0 {
+		return 0, 0, false
+	}
+	deadline := time.Now().Add(taskOverrunBudget)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	tb, err := readProcTableUntil("/proc", time.Now(), deadline)
+	if err != nil || ctx.Err() != nil {
+		return 0, 0, false
+	}
+	rt := stallRuntimeLookup{
+		runs:    runs,
+		holders: slotHolders(dir, "tests"),
+		repoOf:  func(d string) string { return slotRepoKeyInCtx(ctx, d) },
+	}
+	want := filepath.Clean(file)
+	holderByPID := map[int]*slotHolder{}
+	for i := range rt.holders {
+		if rt.holders[i].Pid > 0 {
+			holderByPID[rt.holders[i].Pid] = &rt.holders[i]
+		}
+	}
+	for _, j := range findJobs(tb) {
+		if ctx.Err() != nil {
+			return 0, 0, false
+		}
+		if filepath.Clean(j.out) != want {
+			continue
+		}
+		cmd, okCmd := jobCommand(j.root)
+		if !okCmd {
+			return 0, 0, false
+		}
+		tree := tb.subtree(j.root.pid)
+		var holder *slotHolder
+		for _, p := range tree {
+			if h := holderByPID[p.pid]; h != nil {
+				holder = h
+				break
+			}
+			if wpWaiter(p) != "" && len(tb.kids[p.pid]) == 0 && holderByPID[p.pid] == nil {
+				return 0, 0, false
+			}
+		}
+		info, found := jobOverrun(tb, j, cmd, tb.startedAt(j.root), tree, holder, &rt)
+		if ctx.Err() == nil && found && info.overrun {
+			return info.elapsed, info.expected, true
+		}
+		return 0, 0, false
+	}
+	return 0, 0, false
 }
 
 // heldOpen says whether a process of this user has file open, from the fds

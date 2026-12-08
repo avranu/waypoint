@@ -171,6 +171,12 @@ func (c *cli) brief(key, question, db string, budget int, compact bool) (string,
 	if err != nil {
 		return "", nil, err
 	}
+	if dir, serr := slotDir(); serr == nil {
+		repo := slotRepoKey()
+		cb.TestCmd = func(cmd string) string {
+			return wrapWithTimeout(cmd, slotCommandTimeout(dir, "tests", cmd, repo))
+		}
+	}
 	left := max(budget-used, 600)
 	code := ix.RenderBrief(cb, left)
 	switch {

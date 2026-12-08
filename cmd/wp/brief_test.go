@@ -112,3 +112,28 @@ func TestBriefListsALinkedAndNamedNoteOnce(t *testing.T) {
 		}
 	}
 }
+
+// When test-slot history exists for the repository, wp brief wraps suggested
+// test commands with an appropriate timeout (WP-1158).
+func TestBriefSuggestedTestIncludesHistoryTimeout(t *testing.T) {
+	repoDir := codeRepo(t)
+	commitFiles(t, repoDir, map[string]string{
+		"core/merge_test.go": "package core\n\nimport \"testing\"\n\nfunc TestMergeReady(t *testing.T) {}\n",
+	})
+	t.Chdir(repoDir)
+	slotDirPath := t.TempDir()
+	t.Setenv("WAYPOINT_SLOT_DIR", slotDirPath)
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", "http://127.0.0.1:1")
+	zero := 0
+	appendWaitRec(slotDirPath, waitRec{
+		Name: "tests", Repo: slotRepoKey(), Cmd: "go test ./core/", Class: slotClassLong, At: 1, Secs: 300, Exit: &zero,
+	})
+	var o, e strings.Builder
+	if c := run([]string{"brief", "where is MergeReady decided?"}, &o, &e); c != 0 {
+		t.Fatalf("exit %d\n%s%s", c, o.String(), e.String())
+	}
+	if !strings.Contains(o.String(), "(timeout 15m go test ./core/)") {
+		t.Errorf("brief Tests line lacks history-based timeout:\n%s", o.String())
+	}
+}
