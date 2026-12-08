@@ -837,9 +837,57 @@ func TestRunnerConfirmedRemovalAndFatalExitCode(t *testing.T) {
 // upload, and job finish are bounded so a permanent wrong base-path or proxy
 // 404 fails cleanly and frees job slots instead of looping forever.
 func TestRunnerPersistentGeneric404Bounds(t *testing.T) {
-	oldReg, oldLog, oldFin := registerRetryDelay, logRetryDelay, finishRetryDelay
-	registerRetryDelay, logRetryDelay, finishRetryDelay = 10*time.Millisecond, 10*time.Millisecond, 10*time.Millisecond
-	t.Cleanup(func() { registerRetryDelay, logRetryDelay, finishRetryDelay = oldReg, oldLog, oldFin })
+	oldReg, oldLog, oldFin, oldAfter := registerRetryDelay, logRetryDelay, finishRetryDelay, notFoundGiveUpAfter
+	registerRetryDelay, logRetryDelay, finishRetryDelay, notFoundGiveUpAfter = 10*time.Millisecond, 10*time.Millisecond, 10*time.Millisecond, 0
+	t.Cleanup(func() {
+		registerRetryDelay, logRetryDelay, finishRetryDelay, notFoundGiveUpAfter = oldReg, oldLog, oldFin, oldAfter
+	})
+
+	// 3505.1: a run of generic log 404s longer than the cap while the job is
+	// still running only delays its output; once the server answers again,
+	// everything written before and after the run is uploaded.
+	t.Run("generic 404 run on log upload mid-job loses no output", func(t *testing.T) {
+		e := newEnv(t)
+		me := e.runnerUser("robin")
+		dir := t.TempDir()
+		ctx := context.Background()
+		target, _ := url.Parse(e.url)
+		proxy := httputil.NewSingleHostReverseProxy(target)
+
+		if _, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", AllowedDirs: []string{dir}}); err != nil {
+			t.Fatal(err)
+		}
+		j, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("echo before-run; sleep 3; echo after-run", dir)})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		var logAttempts atomic.Int32
+		logPath := fmt.Sprintf("/api/v1/runner/jobs/%d/log", j.ID)
+		front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == logPath && logAttempts.Add(1) <= int32(logNotFoundLimit+3) {
+				http.NotFound(w, r)
+				return
+			}
+			proxy.ServeHTTP(w, r)
+		}))
+		defer front.Close()
+		t.Setenv("WAYPOINT_SERVER", front.URL)
+
+		rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		var out syncBuffer
+		if err := runRunner(rctx, &cli{dir: e.dir, out: &out, err: &out}, runnerOpts{Name: "box", Allow: []string{dir}, MaxJobs: 1, Once: true, PollWait: 0, NoUsageSync: true, NoPrep: true, NoAutoUpdate: true, CacheDir: t.TempDir()}); err != nil {
+			t.Fatalf("runRunner: %v\n%s", err, out.String())
+		}
+		got, _ := e.svc.GetRunnerJob(ctx, me, j.ID, 0)
+		if got.State != "done" || got.Log == nil || !strings.Contains(*got.Log, "before-run") || !strings.Contains(*got.Log, "after-run") {
+			t.Fatalf("job after a mid-job 404 run: state=%s log=%v\n%s", got.State, got.Log, out.String())
+		}
+		if strings.Contains(out.String(), "wasn't uploaded") {
+			t.Errorf("runner gave up on the log mid-job:\n%s", out.String())
+		}
+	})
 
 	t.Run("persistent generic 404 on register exits non-zero", func(t *testing.T) {
 		e := newEnv(t)
@@ -964,4 +1012,35 @@ func TestRunnerPersistentGeneric404Bounds(t *testing.T) {
 			t.Fatalf("j2 did not run on freed MaxJobs=1 slot: state=%s log=%v", got2.State, got2.Log)
 		}
 	})
+}
+
+// 3505.1: a run of generic 404s gives up only once it has lasted both the
+// attempt cap and notFoundGiveUpAfter, and any other outcome starts it over.
+func TestNotFoundRunNeedsCountAndTime(t *testing.T) {
+	old := notFoundGiveUpAfter
+	t.Cleanup(func() { notFoundGiveUpAfter = old })
+
+	notFoundGiveUpAfter = time.Hour
+	var r notFoundRun
+	for i := range 20 {
+		if r.hit(5) {
+			t.Fatalf("gave up after %d quick 404s; a short run must be waited out", i+1)
+		}
+	}
+
+	notFoundGiveUpAfter = 20 * time.Millisecond
+	r.reset()
+	for i := range 4 {
+		if r.hit(5) {
+			t.Fatalf("gave up after %d 404s, below the cap", i+1)
+		}
+	}
+	time.Sleep(30 * time.Millisecond)
+	if !r.hit(5) {
+		t.Fatal("didn't give up once the run reached both the cap and the window")
+	}
+	r.reset()
+	if r.hit(5) {
+		t.Fatal("reset didn't start a new run")
+	}
 }

@@ -1291,23 +1291,46 @@ func TestRunnerRestartLaunchd(t *testing.T) {
 
 	var calls []string
 	printLoaded := true
-	var actionErr error
-	oldRun, oldWait := sysRun, onlineWait
+	// unloadLag: how many prints after a bootout still find the agent loaded
+	// (launchd finishing the unload); -1 means bootout never unloads it.
+	unloadLag, lagLeft := 0, 0
+	var actionErr, bootoutErr error
+	oldRun, oldWait, oldUnloadWait, oldUnloadPoll := sysRun, onlineWait, launchdUnloadWait, launchdUnloadPoll
 	sysRun = func(name string, args ...string) (string, error) {
 		calls = append(calls, name+" "+strings.Join(args, " "))
 		if name == "launchctl" && len(args) > 0 && args[0] == "print" {
+			if printLoaded && lagLeft > 0 {
+				lagLeft--
+				if lagLeft == 0 {
+					printLoaded = false
+				}
+				return "", nil
+			}
 			if !printLoaded {
 				return "Could not find service", errors.New("exit 113")
 			}
 			return "", nil
+		}
+		if name == "launchctl" && len(args) > 0 && args[0] == "bootout" {
+			switch {
+			case unloadLag == 0 && actionErr == nil:
+				printLoaded = false
+			case unloadLag > 0:
+				lagLeft = unloadLag
+			}
+			if bootoutErr != nil {
+				return "Boot-out failed: 36: Operation now in progress", bootoutErr
+			}
 		}
 		if actionErr != nil {
 			return "launchctl failed", actionErr
 		}
 		return "", nil
 	}
-	onlineWait = 0
-	t.Cleanup(func() { sysRun, onlineWait = oldRun, oldWait })
+	onlineWait, launchdUnloadWait, launchdUnloadPoll = 0, 50*time.Millisecond, time.Millisecond
+	t.Cleanup(func() {
+		sysRun, onlineWait, launchdUnloadWait, launchdUnloadPoll = oldRun, oldWait, oldUnloadWait, oldUnloadPoll
+	})
 
 	var out bytes.Buffer
 	c := &cli{out: &out}
@@ -1329,10 +1352,23 @@ func TestRunnerRestartLaunchd(t *testing.T) {
 	if err := restartLaunchd(c); err != nil {
 		t.Fatalf("restartLaunchd (loaded): %v", err)
 	}
-	wantLoaded := []string{"launchctl print " + target, "launchctl bootout " + target, "launchctl bootstrap " + launchdDomain() + " " + plistFile}
+	wantLoaded := []string{"launchctl print " + target, "launchctl bootout " + target, "launchctl print " + target, "launchctl bootstrap " + launchdDomain() + " " + plistFile}
 	if strings.Join(calls, "|") != strings.Join(wantLoaded, "|") {
 		t.Errorf("loaded calls = %v, want %v", calls, wantLoaded)
 	}
+
+	// 3505.2: bootout returns "in progress" while launchd is still unloading
+	// the agent; restart waits for the unload before bootstrapping.
+	calls = nil
+	printLoaded, unloadLag, bootoutErr = true, 2, errors.New("exit 36")
+	if err := restartLaunchd(c); err != nil {
+		t.Fatalf("restartLaunchd (slow unload): %v", err)
+	}
+	wantSlow := []string{"launchctl print " + target, "launchctl bootout " + target, "launchctl print " + target, "launchctl print " + target, "launchctl print " + target, "launchctl bootstrap " + launchdDomain() + " " + plistFile}
+	if strings.Join(calls, "|") != strings.Join(wantSlow, "|") {
+		t.Errorf("slow unload calls = %v, want %v", calls, wantSlow)
+	}
+	unloadLag, bootoutErr = 0, nil
 
 	// Unloaded agent -> launchctl print + bootstrap.
 	calls = nil
@@ -1355,6 +1391,17 @@ func TestRunnerRestartLaunchd(t *testing.T) {
 	if strings.Contains(out.String(), "Restarted the runner") {
 		t.Errorf("printed success despite bootout failure: %q", out.String())
 	}
+	actionErr, unloadLag = nil, -1
+	calls = nil
+	if err := restartLaunchd(c); err == nil || !strings.Contains(err.Error(), "still loaded") {
+		t.Errorf("agent never unloading: got %v", err)
+	}
+	for _, call := range calls {
+		if strings.Contains(call, "bootstrap") {
+			t.Errorf("bootstrapped while the old agent was still loaded: %v", calls)
+		}
+	}
+	actionErr, unloadLag = errors.New("exit 5"), 0
 	printLoaded = false
 	out.Reset()
 	if err := restartLaunchd(c); err == nil || !strings.Contains(err.Error(), "bootstrap") {

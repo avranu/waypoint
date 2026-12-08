@@ -410,16 +410,38 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 }
 
 // Consecutive generic-404 retry caps and base retry delays (swapped in tests).
-// Transient proxy/deploy 404s recover within a few retries, while a persistent
-// generic 404 (e.g. a bad WAYPOINT_SERVER base path) fails cleanly instead of
-// wedging register, log upload, or finish slots forever (WP-2227).
+// A run of generic 404s gives up only once it has lasted both the attempt cap
+// and notFoundGiveUpAfter: a deploy or proxy blip (the WP-2227 outage) is
+// waited out and loses nothing, while a persistent generic 404 (e.g. a bad
+// WAYPOINT_SERVER base path) still fails cleanly instead of wedging register,
+// log upload, or finish slots forever.
 var (
 	registerNotFoundLimit = 5
 	logNotFoundLimit      = 5
 	finishNotFoundLimit   = 5
+	notFoundGiveUpAfter   = 5 * time.Minute
 	registerRetryDelay    = time.Second
 	finishRetryDelay      = 2 * time.Second
 )
+
+// notFoundRun tracks a run of consecutive generic 404s; any other outcome
+// should end it with reset.
+type notFoundRun struct {
+	n     int
+	since time.Time
+}
+
+// hit records one more generic 404 and reports whether the run is long
+// enough, in attempts and in time, to give up.
+func (r *notFoundRun) hit(limit int) bool {
+	if r.n == 0 {
+		r.since = time.Now()
+	}
+	r.n++
+	return r.n >= limit && time.Since(r.since) >= notFoundGiveUpAfter
+}
+
+func (r *notFoundRun) reset() { r.n = 0 }
 
 // register tells the server what this machine is, retrying while it can't
 // be reached.
@@ -433,7 +455,7 @@ func (p *runnerProc) register(ctx context.Context) error {
 		"features": runnerFeatureList(),
 	}
 	delay := registerRetryDelay
-	generic404s := 0
+	var generic404s notFoundRun
 	for {
 		var r struct {
 			ID            int64  `json:"id"`
@@ -450,13 +472,10 @@ func (p *runnerProc) register(ctx context.Context) error {
 		if fatal(err) {
 			return err
 		}
-		if isNotFound(err) {
-			generic404s++
-			if generic404s >= registerNotFoundLimit {
-				return err
-			}
-		} else {
-			generic404s = 0
+		if !isNotFound(err) {
+			generic404s.reset()
+		} else if generic404s.hit(registerNotFoundLimit) {
+			return err
 		}
 		p.logf("Can't register with %s (%v); trying again in %s", p.c.server(), err, delay)
 		if !sleepCtx(ctx, delay) {
@@ -1385,7 +1404,7 @@ func (p *runnerProc) runJob(ctx context.Context, aj *activeJob, job *claimedJob)
 	logs.Add(1)
 	go func() {
 		defer logs.Done()
-		sink.run(p.reportCtx, p.sendLog(job.ID), func() { p.cancelJob(job.ID) })
+		sink.run(p.reportCtx, p.sendLog(job.ID, sink), func() { p.cancelJob(job.ID) })
 	}()
 	o := p.execute(ctx, run, job)
 	if o.handoff {
@@ -1471,9 +1490,12 @@ func (p *runnerProc) execute(ctx context.Context, run *jobRun, job *claimedJob) 
 	return failed("this runner doesn't know jobs of kind %q (update wp)", job.Kind)
 }
 
-// sendLog uploads one batch of output.
-func (p *runnerProc) sendLog(id int64) func(ctx context.Context, offset int64, text string) (bool, bool, error) {
-	generic404s := 0
+// sendLog uploads one batch of the sink's output. A generic 404 is retried
+// like any other failure, keeping the output buffered; only once the job has
+// ended (the sink is closed, so the drain holds up finish and the job slot)
+// does a long enough run of them give up on the rest of the log.
+func (p *runnerProc) sendLog(id int64, sink *logSink) func(ctx context.Context, offset int64, text string) (bool, bool, error) {
+	var generic404s notFoundRun
 	return func(ctx context.Context, offset int64, text string) (bool, bool, error) {
 		var ack struct {
 			Cancel    bool `json:"cancel"`
@@ -1484,16 +1506,15 @@ func (p *runnerProc) sendLog(id int64) func(ctx context.Context, offset int64, t
 			return true, true, nil
 		}
 		if isNotFound(err) {
-			generic404s++
-			if generic404s >= logNotFoundLimit {
-				p.logf("Job %d: log upload kept returning HTTP 404 (%v); stopping log uploads so the job can finish", id, err)
+			if generic404s.hit(logNotFoundLimit) && sink.isClosed() {
+				p.logf("Job %d: log upload kept returning HTTP 404 (%v); the rest of its output wasn't uploaded, so the job can finish", id, err)
 				return false, true, nil
 			}
 			return false, false, err
 		}
 		// Any non-404 outcome (success or another error) breaks the run, so
 		// the cap counts consecutive 404s only.
-		generic404s = 0
+		generic404s.reset()
 		return ack.Cancel, ack.Truncated, err
 	}
 }
@@ -1514,7 +1535,7 @@ func (p *runnerProc) finishCtx(ctx context.Context, id int64, o outcome) {
 	}
 	delay := finishRetryDelay
 	reduced := false
-	generic404s := 0
+	var generic404s notFoundRun
 	for {
 		err := p.c.callInto(ctx, "POST", fmt.Sprintf("/api/v1/runner/jobs/%d/finish", id), body, nil)
 		if err == nil {
@@ -1538,14 +1559,11 @@ func (p *runnerProc) finishCtx(ctx context.Context, id int64, o outcome) {
 			p.logf("Job %d: the server won't take the report (%v)", id, err)
 			return
 		}
-		if isNotFound(err) {
-			generic404s++
-			if generic404s >= finishNotFoundLimit {
-				p.logf("Job %d: finish kept returning HTTP 404 (%v); dropping report to free the job slot", id, err)
-				return
-			}
-		} else {
-			generic404s = 0
+		if !isNotFound(err) {
+			generic404s.reset()
+		} else if generic404s.hit(finishNotFoundLimit) {
+			p.logf("Job %d: finish kept returning HTTP 404 (%v); dropping report to free the job slot", id, err)
+			return
 		}
 		p.logf("Job %d: can't report its end yet (%v); trying again in %s", id, err, delay)
 		if !sleepCtx(ctx, delay) {

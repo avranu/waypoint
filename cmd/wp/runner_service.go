@@ -802,6 +802,28 @@ func restartSystemd(c *cli) error {
 	return nil
 }
 
+// How long restart waits for launchd to finish unloading the outgoing agent
+// after bootout, and how often it looks (swapped in tests).
+var (
+	launchdUnloadWait = 30 * time.Second
+	launchdUnloadPoll = 250 * time.Millisecond
+)
+
+// waitLaunchdUnloaded reports whether target is no longer loaded, waiting up
+// to launchdUnloadWait for launchd to finish unloading it.
+func waitLaunchdUnloaded(target string) bool {
+	deadline := time.Now().Add(launchdUnloadWait)
+	for {
+		if _, err := sysRun("launchctl", "print", target); err != nil {
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(launchdUnloadPoll)
+	}
+}
+
 // restartLaunchd restarts (or starts, if stopped) the already-installed
 // org.waypoint.runner launchd agent without modifying its plist (WP-2227).
 // It boots out any loaded instance, snapshots LastSeenAt, and then bootstraps
@@ -819,8 +841,15 @@ func restartLaunchd(c *cli) error {
 	domain := launchdDomain()
 	target := domain + "/" + launchdLabel
 	if _, err := sysRun("launchctl", "print", target); err == nil {
-		if out, err := sysRun("launchctl", "bootout", target); err != nil {
-			return fmt.Errorf("launchctl bootout %s: %v %s", target, err, out)
+		// bootout can return (sometimes with error 36, "Operation now in
+		// progress") while launchd is still stopping the agent, e.g. one
+		// with a running job; bootstrap fails until it has gone.
+		out, err := sysRun("launchctl", "bootout", target)
+		if !waitLaunchdUnloaded(target) {
+			if err != nil {
+				return fmt.Errorf("launchctl bootout %s: %v %s", target, err, out)
+			}
+			return fmt.Errorf("launchd agent %s was still loaded %s after bootout", target, launchdUnloadWait)
 		}
 	}
 	prevSeen, snapshotOK := postStopSnapshot(c, name)

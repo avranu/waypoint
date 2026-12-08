@@ -97,6 +97,13 @@ func (l *logSink) close() {
 	}
 }
 
+// isClosed reports whether close was called: the job has ended.
+func (l *logSink) isClosed() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.closed
+}
+
 // chunk takes the next piece to send.
 func (l *logSink) chunk() (offset int64, text string, n int, closed bool) {
 	l.mu.Lock()
