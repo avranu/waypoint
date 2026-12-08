@@ -22,6 +22,9 @@ func TestOpenOddPathAndBackup(t *testing.T) {
 	} else if err := fresh.Close(); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	d, err := Open(ctx, path)
 	if err != nil {
 		t.Fatal(err)
@@ -29,6 +32,16 @@ func TestOpenOddPathAndBackup(t *testing.T) {
 	defer d.Close()
 	if _, err := d.W.ExecContext(ctx, `CREATE TABLE t(x)`); err != nil {
 		t.Fatal(err)
+	}
+	base := filepath.Base(path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), base) {
+			t.Fatalf("unexpected sibling file %q beside %q (URI escaping broken)", entry.Name(), base)
+		}
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("database not at the given path: %v", err)

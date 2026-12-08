@@ -613,7 +613,11 @@ func (s *Service) onGoalEvent(e *Event) {
 		if err := s.db.R.QueryRowContext(s.bgCtx, `SELECT EXISTS(SELECT 1 FROM design_notes WHERE kind = 'goal') OR EXISTS(SELECT 1 FROM goal_traces)`).Scan(&any); err == nil {
 			s.goals.mu.Lock()
 			if !s.goals.checked {
-				s.goals.hasGoals, s.goals.checked = any, true
+				if !any {
+					s.goals.hasGoals, s.goals.checked = false, true
+				} else {
+					s.goals.hasGoals = true
+				}
 			}
 			has = s.goals.hasGoals
 			s.goals.mu.Unlock()
