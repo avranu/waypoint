@@ -712,9 +712,11 @@ func (s *Service) storeGoalTraces(ctx context.Context) (int, error) {
 	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM design_notes WHERE kind = 'goal'`).Scan(&goals); err != nil {
 		return 0, err
 	}
-	s.goals.mu.Lock()
-	s.goals.hasGoals, s.goals.checked = goals > 0, true
-	s.goals.mu.Unlock()
+	markChecked := func() {
+		s.goals.mu.Lock()
+		s.goals.hasGoals, s.goals.checked = goals > 0, true
+		s.goals.mu.Unlock()
+	}
 	type row struct {
 		project    sql.NullInt64
 		grounding  string
@@ -779,6 +781,7 @@ func (s *Service) storeGoalTraces(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	if len(put) == 0 && len(drop) == 0 && unsnapped == 0 {
+		markChecked()
 		return 0, nil
 	}
 	sort.Slice(put, func(a, b int) bool { return cmpNode(put[a], put[b]) < 0 })
@@ -810,6 +813,9 @@ func (s *Service) storeGoalTraces(ctx context.Context) (int, error) {
 			ON CONFLICT(issue_id) DO UPDATE SET project_id = excluded.project_id, grounding = excluded.grounding, resolved_at = excluded.resolved_at`)
 		return err
 	})
+	if err == nil {
+		markChecked()
+	}
 	return len(put) + len(drop), err
 }
 
