@@ -721,13 +721,40 @@ func TestEnsureCLISessionRevivalAndDailyCreationBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	ag := &Actor{User: a.admin.User, Agent: "openai/codex"}
-	a.s.EnsureCLISession(a.ctx, ag, "idle-one", "chiron", "codex", "/w")
+	if got := a.s.EnsureCLISession(a.ctx, ag, "idle-one", "chiron", "codex", "/w"); got != 0 || !strings.Contains(ag.SessionErr, "session limit") {
+		t.Fatalf("revival past the cap: sid=%d err=%q, want 0 and the cap notice", got, ag.SessionErr)
+	}
 	var st string
 	if err := a.s.db.W.QueryRow(`SELECT state FROM agent_sessions WHERE cli_id = 'idle-one'`).Scan(&st); err != nil {
 		t.Fatal(err)
 	}
 	if st != "idle" {
 		t.Fatalf("idle session revived past the cap: state=%q", st)
+	}
+
+	// A read (SessionForHeader) caches the idle row's id; a write right after
+	// must still go through the cap, not reuse that lookup-only entry.
+	if got := a.s.SessionForHeader(a.ctx, a.admin.User.ID, "idle-one", "chiron"); got == 0 {
+		t.Fatal("SessionForHeader didn't find the idle row")
+	}
+	ag2 := &Actor{User: a.admin.User, Agent: "openai/codex"}
+	if got := a.s.EnsureCLISession(a.ctx, ag2, "idle-one", "chiron", "codex", "/w"); got != 0 || !strings.Contains(ag2.SessionErr, "session limit") {
+		t.Fatalf("write after a cached read skipped the cap: sid=%d err=%q", got, ag2.SessionErr)
+	}
+
+	// Below the cap the same idle row is revived and its id returned.
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = 'idle' WHERE cli_id = 'active-0'`); err != nil {
+		t.Fatal(err)
+	}
+	ag3 := &Actor{User: a.admin.User, Agent: "openai/codex"}
+	if got := a.s.EnsureCLISession(a.ctx, ag3, "idle-one", "chiron", "codex", "/w"); got == 0 || ag3.SessionErr != "" {
+		t.Fatalf("revival under the cap: sid=%d err=%q", got, ag3.SessionErr)
+	}
+	if err := a.s.db.W.QueryRow(`SELECT state FROM agent_sessions WHERE cli_id = 'idle-one'`).Scan(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st != "working" {
+		t.Fatalf("idle session under the cap not revived: state=%q", st)
 	}
 
 	// Daily creation bound: all rows idle, still no more than the daily limit.
@@ -742,7 +769,7 @@ func TestEnsureCLISessionRevivalAndDailyCreationBounds(t *testing.T) {
 		}
 	}
 	over := &Actor{User: a.admin.User, Agent: "openai/codex"}
-	if got := a.s.EnsureCLISession(a.ctx, over, "one-too-many", "chiron", "codex", "/w"); got != 0 {
-		t.Fatalf("daily creation bound not enforced: sid=%d", got)
+	if got := a.s.EnsureCLISession(a.ctx, over, "one-too-many", "chiron", "codex", "/w"); got != 0 || !strings.Contains(over.SessionErr, "new sessions in 24h") {
+		t.Fatalf("daily creation bound not enforced: sid=%d err=%q", got, over.SessionErr)
 	}
 }
