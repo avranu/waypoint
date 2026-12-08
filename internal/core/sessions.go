@@ -1427,29 +1427,27 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 	// have registered the session before its SessionStart arrived) before any
 	// Stop without a model may update agent_sessions.model (WP-2036, WP-2228).
 	// EnsureCLISessionWithModel holds header models to the same rule. Upgrades,
-	// a SessionStart after a Stop created an empty-model row, replayed
-	// upgrades, and a non-Claude PostModelSwitch after that Stop cannot
-	// overwrite it.
+	// a SessionStart after a Stop created an empty-model row, and replayed
+	// upgrades cannot overwrite it.
+	//
+	// Only Claude Code sends PostModelSwitch, so on another harness it is a
+	// bare claim (bareSwitch), held to the rule CLI headers follow: the first
+	// model unless the session stopped without one, after that only a
+	// downgrade.
 	if evModel := strings.TrimSpace(ev.Model); evModel != "" && !strings.EqualFold(evModel, "auto") && len(evModel) <= 100 && evModel != x.Model {
 		allowModel := false
 		nonClaude := x.CLI != "" && x.CLI != "claude"
+		bareSwitch := ev.Event == "PostModelSwitch" && nonClaude
+		claim := ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || bareSwitch
 		switch {
-		case ev.Event == "PostModelSwitch" && nonClaude && x.Model == "":
-			// Only Claude Code sends PostModelSwitch, so on another harness it
-			// is a bare claim, held to the first-claim rule like the others.
-			locked, err := modelUnknownLocked(ctx, t, x.ID)
-			if err != nil {
-				return nil, false, err
-			}
-			allowModel = !locked
-		case ev.Event == "PostModelSwitch":
+		case ev.Event == "PostModelSwitch" && !nonClaude:
 			allowModel = true
 		case ev.Event == "SessionStart" && created:
 			allowModel = true
-		case (ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit") && x.Model != "" &&
+		case claim && x.Model != "" &&
 			weakerRejecter(currentVersion(strength.Parse(evModel, "")), currentVersion(strength.Parse(x.Model, ""))):
 			allowModel = true
-		case (ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !created)) && x.Model == "" && nonClaude && x.stored == SessionWorking:
+		case x.Model == "" && nonClaude && (bareSwitch || (claim || (ev.Event == "Stop" && !created)) && x.stored == SessionWorking):
 			locked, err := modelUnknownLocked(ctx, t, x.ID)
 			if err != nil {
 				return nil, false, err

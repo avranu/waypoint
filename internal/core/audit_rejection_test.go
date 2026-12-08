@@ -405,6 +405,23 @@ func TestNonClaudeSessionModelRegistrationAndSpoofingGuards(t *testing.T) {
 	if m := modelOf(sid); m != "gemini-4-carbon-low" {
 		t.Fatalf("upgrade attempt overwrote model to %q", m)
 	}
+	// A PostModelSwitch (Claude Code's alone) is held to the same rule on
+	// another harness: it can't raise a known model.
+	switchTo := func(model string) {
+		t.Helper()
+		if _, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
+			hook("devhost", "agy-cli-1", "PostModelSwitch", func(ev *HookEvent) {
+				ev.CLI = "antigravity"
+				ev.Model = model
+			}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	switchTo("claude-fable-5-2")
+	if m := modelOf(sid); m != "gemini-4-carbon-low" {
+		t.Fatalf("PostModelSwitch upgrade overwrote model to %q", m)
+	}
 	if err := re.reject(&ag, 2, "b.go:2"); err == nil || !strings.Contains(err.Error(), "low effort is below high") {
 		t.Fatalf("downgraded session still rejected grok-4.7-high: err = %v", err)
 	}
