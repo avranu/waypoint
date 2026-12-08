@@ -1132,7 +1132,7 @@ func (s *Service) CreateIssue(ctx context.Context, actor *Actor, in IssueInput) 
 			}
 		}
 		sc := ScanMentions(in.Title + "\n" + in.Description)
-		needMentions := len(sc.Keys) > 0 || len(sc.Codes) > 0 || len(sc.Designs) > 0 || len(sc.Links) > 0
+		needMentions := sc.any()
 		if !needMentions && strings.TrimSpace(in.Description) != "" {
 			if idx, err := s.glossaryWords(ctx, t); err != nil || len(idx.first) > 0 {
 				needMentions = true

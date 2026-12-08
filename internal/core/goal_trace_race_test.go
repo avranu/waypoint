@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -162,14 +161,16 @@ func TestListGoalsConcurrentWaitsForMatchGoalsGuesses(t *testing.T) {
 	e.s.goals.mu.Unlock()
 
 	held, release := make(chan struct{}), make(chan struct{})
-	var calls atomic.Int32
-	var releaseOnce sync.Once
+	var holdOnce, releaseOnce sync.Once
 	unlock := func() { releaseOnce.Do(func() { close(release) }) }
 	e.s.goals.beforeStore = func(context.Context) {
-		// Pass 1 writes the pre-match trace; pass 2 writes the matchGoals guess.
-		if calls.Add(1) == 2 {
-			close(held)
-			<-release
+		// Hold the store pass that runs after matchGoals inserted the inferred link.
+		var inferred bool
+		if err := e.s.db.R.QueryRow(`SELECT EXISTS(SELECT 1 FROM knowledge_links WHERE src_type = 'issue' AND src_id = ? AND basis = ?)`, guessed.ID, linkBasisInferred).Scan(&inferred); err == nil && inferred {
+			holdOnce.Do(func() {
+				close(held)
+				<-release
+			})
 		}
 	}
 	t.Cleanup(func() {
@@ -190,7 +191,7 @@ func TestListGoalsConcurrentWaitsForMatchGoalsGuesses(t *testing.T) {
 	select {
 	case <-held:
 	case r1 := <-first:
-		t.Fatalf("first ListGoals returned before second storeGoalTraces (calls=%d, err=%v)", calls.Load(), r1.err)
+		t.Fatalf("first ListGoals returned before post-matchGoals storeGoalTraces (err=%v)", r1.err)
 	}
 
 	second := make(chan res, 1)
@@ -216,5 +217,62 @@ func TestListGoalsConcurrentWaitsForMatchGoalsGuesses(t *testing.T) {
 	}
 	if got := r2.ov.Totals[GroundInferredGoal]; got < 1 {
 		t.Fatalf("concurrent ListGoals served stale totals %v before matchGoals guesses committed (want %s >= 1)", r2.ov.Totals, GroundInferredGoal)
+	}
+}
+
+// RecomputeGoalTraces marks checked=true/hasGoals=false on a DB with no goals,
+// and leaves checked=false when the post-matchGoals store pass fails (audit 3449.9).
+func TestRecomputeGoalTracesNoGoalsAndSecondStoreFailure(t *testing.T) {
+	// No-goals branch sets checked=true and hasGoals=false.
+	e := newEnv(t)
+	e.s.goals.mu.Lock()
+	e.s.goals.checked = false
+	e.s.goals.hasGoals = true
+	e.s.goals.mu.Unlock()
+	if _, err := e.s.RecomputeGoalTraces(e.ctx); err != nil {
+		t.Fatalf("RecomputeGoalTraces with no goals: %v", err)
+	}
+	e.s.goals.mu.Lock()
+	checked, hasGoals := e.s.goals.checked, e.s.goals.hasGoals
+	e.s.goals.mu.Unlock()
+	if !checked || hasGoals {
+		t.Fatalf("no-goals state: checked=%v hasGoals=%v, want true/false", checked, hasGoals)
+	}
+
+	// Post-matchGoals second store failure leaves checked=false.
+	p := e.project(e.admin, "Epsilon", "")
+	goal := e.goal(e.admin, p.Key, "Travellers find a route in one tap")
+	linked := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Speed up the planner"})
+	e.serve(e.admin, linked.Key, goal.ID)
+	guessed := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Find a route for travellers in one tap"})
+	e.goals(e.admin, p.Key)
+	e.s.quiesceGoals(t)
+
+	e.exec(`DELETE FROM knowledge_links WHERE src_type = 'issue' AND src_id = ?`, guessed.ID)
+	e.exec(`DELETE FROM goal_traces WHERE item_type = 'issue' AND item_id = ?`, guessed.ID)
+	e.s.goals.mu.Lock()
+	e.s.goals.checked = false
+	e.s.goals.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(e.ctx)
+	defer cancel()
+	e.s.goals.beforeStore = func(context.Context) {
+		var inferred bool
+		if err := e.s.db.R.QueryRow(`SELECT EXISTS(SELECT 1 FROM knowledge_links WHERE src_type = 'issue' AND src_id = ? AND basis = ?)`, guessed.ID, linkBasisInferred).Scan(&inferred); err == nil && inferred {
+			cancel()
+		}
+	}
+	t.Cleanup(func() {
+		e.s.quiesceGoals(t)
+		e.s.goals.beforeStore = nil
+	})
+	if _, err := e.s.RecomputeGoalTraces(ctx); err == nil {
+		t.Fatal("expected RecomputeGoalTraces error when post-matchGoals store ctx is canceled")
+	}
+	e.s.goals.mu.Lock()
+	checked = e.s.goals.checked
+	e.s.goals.mu.Unlock()
+	if checked {
+		t.Fatal("s.goals.checked became true despite post-matchGoals store failure")
 	}
 }

@@ -58,7 +58,7 @@ func (c *cli) saveGuard(raw json.RawMessage) {
 		return
 	}
 	if path := c.pausePath(); path != "" {
-		if unlock, err := lockFileWithin(path+".lock", burnLockWait); err == nil {
+		if unlock, err := lockFileWithin(path+".lock", quotaStateLockWait); err == nil {
 			defer unlock()
 		}
 	}
@@ -513,7 +513,7 @@ func (c *cli) queueGuardTrip(t guardTrip) {
 	if path == "" {
 		return
 	}
-	unlock, err := lockFileWithin(path+".lock", burnLockWait)
+	unlock, err := lockFileWithin(path+".lock", quotaStateLockWait)
 	if err != nil {
 		return
 	}
@@ -533,7 +533,7 @@ func (c *cli) takeGuardTrips() (trips []guardTrip, putBack func()) {
 	if path == "" {
 		return nil, func() {}
 	}
-	unlock, err := lockFileWithin(path+".lock", burnLockWait)
+	unlock, err := lockFileWithin(path+".lock", quotaStateLockWait)
 	if err != nil {
 		return nil, func() {}
 	}

@@ -40,6 +40,11 @@ type MentionScan struct {
 	Links   []string
 }
 
+// any reports whether the scan found any explicit mention target.
+func (sc MentionScan) any() bool {
+	return len(sc.Keys) > 0 || len(sc.Codes) > 0 || len(sc.Designs) > 0 || len(sc.Links) > 0
+}
+
 // ScanMentions finds the issue keys, page codes and [[wikilinks]] in
 // markdown, once each, ignoring code and URLs. Keys and codes are upper
 // case, as people write them in prose.

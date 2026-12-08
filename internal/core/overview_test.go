@@ -356,6 +356,11 @@ func TestAgentOverviewIsQuickOnABusyDatabase(t *testing.T) {
 		o.p.ID, todoStatus, o.admin.ID(), nowMS, nowMS); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO events(issue_id, kind, actor_id, created_at)
+		SELECT id, 'issue.created', ?, ? FROM issues WHERE project_id = ?`,
+		o.admin.ID(), nowMS, o.p.ID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.AgentOverview(ctx, o.ana, OverviewQuery{Days: 30}); err != nil {
 		t.Fatal(err)
 	}

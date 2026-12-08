@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -694,5 +696,43 @@ func TestMigrationsKeepAddedColumns(t *testing.T) {
 	sort.Strings(lost)
 	if len(lost) > 0 {
 		t.Errorf("columns a migration added that the final schema lacks (a rebuild left them behind; carry them, or drop them by name):\n  %s", strings.Join(lost, "\n  "))
+	}
+}
+
+func TestDSNModePragmas(t *testing.T) {
+	pragmas := func(dsn string) []string {
+		t.Helper()
+		_, raw, ok := strings.Cut(dsn, "?")
+		if !ok {
+			t.Fatalf("DSN lacks query string: %s", dsn)
+		}
+		q, err := url.ParseQuery(raw)
+		if err != nil {
+			t.Fatalf("parse query %q: %v", raw, err)
+		}
+		return q["_pragma"]
+	}
+	ro := pragmas(dsnMode("/tmp/test.db", true, false))
+	for _, want := range []string{"busy_timeout(10000)", "query_only(1)"} {
+		if !slices.Contains(ro, want) {
+			t.Errorf("read-only DSN missing pragma %q: %v", want, ro)
+		}
+	}
+	for _, p := range ro {
+		for _, forbid := range []string{"journal_mode", "foreign_keys", "synchronous"} {
+			if strings.HasPrefix(p, forbid) {
+				t.Errorf("read-only DSN should omit writer pragma %q: %v", p, ro)
+			}
+		}
+	}
+	rw := pragmas(dsnMode("/tmp/test.db", false, false))
+	for _, want := range []string{"busy_timeout(10000)", "journal_mode(WAL)", "foreign_keys(1)", "synchronous(NORMAL)"} {
+		if !slices.Contains(rw, want) {
+			t.Errorf("read-write DSN missing pragma %q: %v", want, rw)
+		}
+	}
+	rwTest := pragmas(dsnMode("/tmp/test.db", false, true))
+	if !slices.Contains(rwTest, "synchronous(OFF)") {
+		t.Errorf("testMode DSN missing synchronous(OFF): %v", rwTest)
 	}
 }

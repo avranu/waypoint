@@ -533,11 +533,12 @@ func (g *goalGraph) scoped(project int64) bool {
 }
 
 // goalState coalesces recomputes: one runs at a time, and a change while
-// it runs starts one more after it.
+// it runs starts one more after it. Lock order (when more than one is held):
+// recompute -> store -> mu.
 type goalState struct {
-	mu                       sync.Mutex
-	recompute                sync.Mutex
-	store                    sync.Mutex
+	mu                       sync.Mutex // guards state flags, idle channels, and timers below
+	recompute                sync.Mutex // serializes full RecomputeGoalTraces (store -> matchGoals -> store)
+	store                    sync.Mutex // serializes storeGoalTraces reads/writes against goal_traces
 	running                  bool
 	dirty                    bool
 	hasGoals                 bool
