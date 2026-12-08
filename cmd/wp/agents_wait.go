@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -162,12 +161,8 @@ func (c *cli) settleStarts(session, agent string, st State, timeout time.Duratio
 	deadline := time.Now().Add(min(timeout, reserveTTL+agentsWaitPoll))
 	for st.pendingStarts(session, agent, time.Now()) > 0 && time.Now().Before(deadline) {
 		time.Sleep(agentsWaitPoll)
-		if c.dir == "" {
-			st = c.snapshotState()
-			continue
-		}
-		var s State
-		if readJSON(filepath.Join(c.dir, "state.json"), &s) != nil {
+		s, err := c.cloneState()
+		if err != nil {
 			break
 		}
 		st = s

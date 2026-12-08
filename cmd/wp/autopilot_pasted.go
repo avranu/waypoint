@@ -233,25 +233,27 @@ func (c *cli) takeRunnerMessage(session, prompt string) bool {
 	if session == "" {
 		return false
 	}
+	var msgs []postedMessage
+	c.readState(func(st *State) {
+		msgs = slices.Clone(st.Posted[session])
+	})
+	if len(msgs) == 0 {
+		return false
+	}
 	sum := promptSum(prompt)
 	now := time.Now()
-	var matched bool
-	c.readState(func(st *State) {
-		if len(st.Posted[session]) == 0 {
-			return
+	// Records a hook already matched behind a busy lock are used up on a local
+	// copy so the readState callback stays read-only in every mode.
+	tmp := State{Posted: map[string][]postedMessage{session: msgs}}
+	_, ts := c.pendingPostedTaken()
+	for _, t := range ts {
+		if t.Session == session {
+			usePosted(&tmp, session, t.Sum, now)
 		}
-		// Records a hook already matched behind a busy lock are used up.
-		_, ts := c.pendingPostedTaken()
-		for _, t := range ts {
-			if t.Session == session {
-				usePosted(st, session, t.Sum, now)
-			}
-		}
-		matched = slices.ContainsFunc(st.Posted[session], func(m postedMessage) bool {
-			return now.Sub(m.At) <= postedKeep && m.Sum == sum
-		})
-	})
-	if !matched {
+	}
+	if !slices.ContainsFunc(tmp.Posted[session], func(m postedMessage) bool {
+		return now.Sub(m.At) <= postedKeep && m.Sum == sum
+	}) {
 		return false
 	}
 	// The unlocked read matched, so this is the runner's message whether or

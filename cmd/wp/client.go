@@ -121,7 +121,8 @@ func (c *cli) send(ctx context.Context, method, path, contentType string, rd io.
 }
 
 // sendTimeout is send with an explicit per-request HTTP timeout, without
-// mutating or copying c, so concurrent runner goroutines can share *cli.
+// copying c or mutating timeout fields (only c.sawVersion is updated
+// atomically), so concurrent runner goroutines can share *cli.
 func (c *cli) sendTimeout(ctx context.Context, timeout time.Duration, method, path, contentType string, rd io.Reader) ([]byte, error) {
 	server := c.server()
 	if server == "" {

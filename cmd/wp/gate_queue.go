@@ -103,8 +103,9 @@ func (q slotQueue) run() queueResult {
 }
 
 // liveCount reads the agents counted against the limit for session without
-// the state lock (the file is replaced whole, never edited in place). !ok when
-// it can't be read: an unreadable table must not release a waiter.
+// the state file lock (the file is replaced whole, never edited in place;
+// in memory mode, readStateErr holds stateMu). !ok when it can't be read:
+// an unreadable table must not release a waiter.
 func (c *cli) liveCount(session string, now time.Time) (int, bool) {
 	var n int
 	if err := c.readStateErr(func(s *State) { n = s.slotsUsed(session, now) }); err != nil {
@@ -118,7 +119,7 @@ func (c *cli) liveCount(session string, now time.Time) (int, bool) {
 // it cannot free its own slot, and nothing else is running or about to start.
 // The chain is the caller alone: a foreground parent is recorded only when
 // its Agent call returns, so it is not known while the caller runs. Read
-// without the state lock, like liveCount.
+// without the state file lock (taking stateMu in memory mode), like liveCount.
 func (c *cli) chainBlocked(session, caller string, now time.Time) bool {
 	var blocked bool
 	if err := c.readStateErr(func(s *State) { blocked = s.onlyHeldBy(session, map[string]bool{caller: true}, now) }); err != nil {
