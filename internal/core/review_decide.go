@@ -94,6 +94,9 @@ type roundIn struct {
 	Own, HandedOver bool
 	AuditID, OwnID  int64
 	Decisions       int
+	// CouncilUnsettled is true when a round launched multi-model council
+	// sibling audits that have not settled onto the primary audit yet.
+	CouncilUnsettled bool
 	// ShipOpens asks the one question reviewAgain used to answer from its own
 	// reads: a ship (the session's, or the server's) is about to open the
 	// round's pull request, so is the round reviewed?
@@ -157,6 +160,56 @@ const (
 // cancelled, ran over its limit or read nothing is no review.
 func (in roundIn) reviewed() bool {
 	return in.Own || in.HandedOver || in.Decisions > 0 || (in.Audit == AuditDone && !in.ReadNothing)
+}
+
+// pendingCleanAudit reports whether a pending pre-PR round's audit has already
+// finished cleanly with 0 findings (0 to do, 0 decided) and no unsettled
+// council siblings, so Waypoint needs nothing from the session to open and arm
+// its pull request (WP-2236, ADR147 §2).
+func (in roundIn) pendingCleanAudit() bool {
+	return in.State == RoundPending && in.Unshipped && !in.PROpen && !in.PRGone &&
+		in.Audit == AuditDone && !in.ReadNothing && in.Undecided == 0 && in.Decided == 0 &&
+		in.Check == checkAbsent && !in.CouncilUnsettled
+}
+
+// pendingLiveAudit reports whether a pending pre-PR round has a review audit
+// currently queued or running within reviewAuditWait + autopilotNothingRetry,
+// so an ended run or session (e.g. `wp ship --no-wait` followed by exit) waits
+// for the audit to finish instead of skipping it prematurely (WP-2236, ADR147 §2).
+func (in roundIn) pendingLiveAudit() bool {
+	return in.State == RoundPending && in.Unshipped && !in.PROpen && !in.PRGone &&
+		(in.Audit == AuditQueued || in.Audit == AuditRunning) &&
+		in.SinceStart < reviewAuditWait+autopilotNothingRetry
+}
+
+// endedFree reports whether a round whose run ended has no settlement guard
+// leaving it alone (used to gate pending audit waiting/shipping in endOf).
+func (in roundIn) endedFree() bool {
+	return in.Unshipped && !in.Halted && !in.PROpen && !in.PRGone && !in.Linked &&
+		!in.Resolved && !in.Superseded && !in.Newer && !in.Taken && !in.ShipSpent &&
+		in.SinceEnd <= strandedShipWindow
+}
+
+// doneCleanly reports whether a RoundDone round has a finished review with
+// nothing undecided, its report read, and either zero findings or verified
+// marks, so Waypoint ships it as reviewed (enforcing ADR147 §4 SHA check and
+// pin) even after its run or session ended (WP-2236, ADR147 §2, §4).
+func (in roundIn) doneCleanly() bool {
+	if in.State != RoundDone || in.HandedOver || !in.reviewed() || in.Undecided > 0 {
+		return false
+	}
+	if in.Read == readFailed || in.Read == readPending {
+		return false
+	}
+	switch in.Check {
+	case checkAgreed, checkResolvedNoFix:
+		return true
+	case checkAbsent:
+		// Zero-finding audits need no mark check; rounds with decided findings
+		// require a recorded decision or agreed check before arming after run end.
+		return (in.Decided == 0 && in.Audit == AuditDone && !in.ReadNothing) || in.Decisions > 0
+	}
+	return false
 }
 
 // noReviewAnswer answers for a round with no review (ok) and says nothing (not
@@ -226,6 +279,8 @@ const strandedShipWindow = 24 * time.Hour
 func endOf(in roundIn) (roundOut, bool) {
 	switch {
 	case in.State == RoundRunning && in.RunOpen && in.Check != checkAbsent:
+		return roundOut{}, false
+	case (in.pendingCleanAudit() || in.pendingLiveAudit()) && (in.RunOpen || in.endedFree()):
 		return roundOut{}, false
 	case in.Unshipped && !in.RunOpen && in.State == RoundPending:
 		return roundOut{Do: doEnd, To: RoundSkipped, Why: "the run ended before the review started"}, true
@@ -360,6 +415,12 @@ func decideRound(in roundIn) roundOut {
 		}
 		return roundOut{Do: doWait, For: "the review's report", Until: left(reviewRunMax+autopilotNothingRetry, in.SinceStart)}
 	case RoundPending:
+		if in.pendingCleanAudit() {
+			return roundOut{Do: doShip}
+		}
+		if in.pendingLiveAudit() {
+			return roundOut{Do: doWait, For: "the review's audit", Until: left(reviewAuditWait+autopilotNothingRetry, in.SinceStart)}
+		}
 		if in.SinceChange >= heldScreenWait {
 			return roundOut{Do: doRelease, Why: "the review didn't finish"}
 		}
@@ -419,9 +480,19 @@ func decideEnded(in roundIn) roundOut {
 		return left("it ended longer ago than Waypoint keeps trying")
 	}
 	switch in.State {
+	case RoundPending:
+		if in.pendingCleanAudit() {
+			return roundOut{Do: doShip}
+		}
+		if in.pendingLiveAudit() {
+			return roundOut{Do: doWait, For: "the review's audit", Until: max(reviewAuditWait+autopilotNothingRetry-in.SinceStart, 0)}
+		}
 	case RoundDone:
 		if out, ok := noReviewAnswer(in); ok {
 			return out
+		}
+		if in.doneCleanly() {
+			return roundOut{Do: doShip}
 		}
 		return roundOut{Do: doReleaseAfterRunEnded, Why: "its adversarial review finished and the run ended before its pull request opened"}
 	case RoundFailed, RoundSkipped, RoundInterrupted:
@@ -634,7 +705,9 @@ func (s *Service) reviewFacts(ctx context.Context, id int64, in *roundIn) error 
 	var own, chosen int64
 	var note string
 	if err := s.db.R.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM review_again_decisions WHERE round_id = w.id), w.audit_note,
-			coalesce(`+againOwnSQL+`, 0), coalesce(`+againReviewerSQL+`, 0) FROM work_log w WHERE w.id = ?`, id).Scan(&in.Decisions, &note, &own, &chosen); err != nil {
+			coalesce(`+againOwnSQL+`, 0), coalesce(`+againReviewerSQL+`, 0),
+			w.council_settled_at IS NULL AND EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key LIKE ?)
+		FROM work_log w WHERE w.id = ?`, roundFamilyPrefix(id), id).Scan(&in.Decisions, &note, &own, &chosen, &in.CouncilUnsettled); err != nil {
 		return err
 	}
 	in.OwnID, in.Own = own, own != 0
@@ -665,6 +738,20 @@ func (s *Service) reviewFacts(ctx context.Context, id int64, in *roundIn) error 
 			return err
 		}
 		if aid == in.AuditID {
+			for range 8 {
+				if a.Status != AuditCancelled || a.RequeuedAs == nil {
+					break
+				}
+				next, nerr := s.auditRow(ctx, *a.RequeuedAs)
+				if nerr != nil {
+					if errors.Is(nerr, ErrNotFound) {
+						break
+					}
+					return nerr
+				}
+				a = next
+				in.AuditID = a.ID
+			}
 			in.Audit = a.Status
 		}
 		if a.Status != AuditDone {
@@ -948,7 +1035,7 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 			err = s.releaseEnded(ctx, id, out)
 		}
 	case doShip, doShipCarried, doFinish:
-		err = s.shipReviewed(ctx, id)
+		err = s.shipRound(ctx, shipRoundIn{round: id, runEnded: !in.RunOpen})
 	case doRelease:
 		unverifiedPost, uerr := s.hasUnverifiedPostCheckFix(ctx, id, in.AuditID, in.Check)
 		if uerr != nil {

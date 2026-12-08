@@ -32,7 +32,7 @@ func (s *Service) shipAuthority(ctx context.Context, r *roundRow, bp *beforePR, 
 		return nil, in.user.Username + " is deactivated", nil
 	}
 	session := in.session
-	if in.ended {
+	if in.ended || in.runEnded {
 		session = 0
 	}
 	actor := &Actor{User: in.user, Agent: in.agent, Session: session}
