@@ -1,0 +1,504 @@
+package core
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/stages"
+)
+
+func TestCIDoctorStrandedAudits(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	now := be.clockNow()
+	ms := func(d time.Duration) int64 { return now.Add(d).UnixMilli() }
+
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, ?, 0)`,
+		be.p.ID, be.f.ID, "me/app"); err != nil {
+		t.Fatal(err)
+	}
+
+	mkSession := func(cliID, state, branch string, seenAge time.Duration, ended bool) int64 {
+		t.Helper()
+		var endedAt any
+		if ended {
+			endedAt = ms(-seenAge)
+		}
+		var id int64
+		if err := be.s.db.W.QueryRowContext(be.ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, repo, branch, state, started_at, last_seen_at, ended_at)
+			VALUES (?, 'dev', ?, 'antigravity', 'google/antigravity', 'me/app', ?, ?, ?, ?, ?) RETURNING id`,
+			be.admin.User.ID, cliID, branch, state, ms(-3*time.Hour), ms(-seenAge), endedAt).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	type auditSpec struct {
+		target     string
+		ref        string
+		prID       int64
+		prNumber   int
+		status     string
+		purpose    string
+		requestKey string
+		sessionID  int64
+		finished   time.Duration // negative age from now
+		toSHA      string
+	}
+	mkAudit := func(sp auditSpec) int64 {
+		t.Helper()
+		var prID any
+		if sp.prID != 0 {
+			prID = sp.prID
+		}
+		var sessID any
+		if sp.sessionID != 0 {
+			sessID = sp.sessionID
+		}
+		created := ms(sp.finished - 5*time.Minute)
+		finished := ms(sp.finished)
+		var id int64
+		if err := be.s.db.W.QueryRowContext(be.ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, pr_id, pr_number, title, status, purpose, request_key, owner_id, session_id, to_sha, created_at, finished_at)
+			VALUES (?, ?, 'me/app', ?, ?, 'main', ?, ?, 'audit', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+			be.p.ID, be.f.ID, sp.target, sp.ref, prID, sp.prNumber, sp.status, sp.purpose, sp.requestKey,
+			be.admin.User.ID, sessID, sp.toSHA, created, finished).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	addFinding := func(auditID int64, ordinal int, severity, state string, issueID int64) {
+		t.Helper()
+		var iss any
+		if issueID != 0 {
+			iss = issueID
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state, issue_id)
+			VALUES (?, ?, 'finding', 'a.go', 10, ?, 'details', ?, ?)`,
+			auditID, ordinal, severity, state, iss); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mkPR := func(num int, branch, state, headSHA string, closedAge time.Duration, superseded bool) int64 {
+		t.Helper()
+		var mergedAt, closedAt, supAt any
+		if state == "merged" {
+			mergedAt = ms(-closedAge)
+		}
+		if state == "closed" {
+			closedAt = ms(-closedAge)
+		}
+		if superseded {
+			supAt = ms(-closedAge)
+		}
+		var id int64
+		if err := be.s.db.W.QueryRowContext(be.ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, url, state, head_ref, head_sha, base_ref, created_at, updated_at, merged_at, closed_at, superseded_at)
+			VALUES (?, 'me/app', ?, ?, ?, ?, ?, ?, 'main', ?, ?, ?, ?, ?) RETURNING id`,
+			be.f.ID, num, fmt.Sprintf("PR #%d", num), fmt.Sprintf("https://git.example/me/app/pulls/%d", num),
+			state, branch, headSHA, ms(-3*time.Hour), ms(-closedAge), mergedAt, closedAt, supAt).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	mkReviewRound := func(issueID, sessionID, auditID int64, state, reason string) int64 {
+		t.Helper()
+		var iss, sess, aud any
+		if issueID != 0 {
+			iss = issueID
+		}
+		if sessionID != 0 {
+			sess = sessionID
+		}
+		if auditID != 0 {
+			aud = auditID
+		}
+		var id int64
+		if err := be.s.db.W.QueryRowContext(be.ctx, `INSERT INTO work_log(issue_id, project_id, kind, state, session_id, audit_id, reason, before_pr, created_at, updated_at)
+			VALUES (?, ?, 'review', ?, ?, ?, ?, '{"repo":"me/app","branch":"feat"}', ?, ?) RETURNING id`,
+			iss, be.p.ID, state, sess, aud, reason, ms(-2*time.Hour), ms(-time.Hour)).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+
+	// --- INCLUSIONS ---
+
+	// 1. Pre-PR review round audit whose owning CLI session exited 45m ago, 2 to_do findings -> MUST flag.
+	sessExited := mkSession("cli-exited", SessionEnded, "feat-stranded-round", 45*time.Minute, true)
+	roundIss, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Stranded pre-PR task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	round1 := mkReviewRound(roundIss.ID, sessExited, 0, RoundRunning, "")
+	wantRoundAudit := mkAudit(auditSpec{
+		target: "branch", ref: "feat-stranded-round", status: AuditDone, purpose: AuditReview,
+		requestKey: fmt.Sprintf(reviewAuditKey, round1), finished: -45 * time.Minute,
+	})
+	addFinding(wantRoundAudit, 1, "high", "open", 0)
+	addFinding(wantRoundAudit, 2, "medium", "confirmed", 0)
+	addFinding(wantRoundAudit, 3, "low", "fixed", 0)
+	// Same-round council sibling with higher ID and 0 findings must NOT supersede wantRoundAudit.
+	_ = mkAudit(auditSpec{
+		target: "branch", ref: "feat-stranded-round", status: AuditDone, purpose: AuditReview,
+		requestKey: fmt.Sprintf(reviewerAuditKey, round1), finished: -40 * time.Minute,
+	})
+
+	// 2. Manual branch audit at exact 30m idle boundary with no owning session -> MUST flag.
+	wantManualExact30m := mkAudit(auditSpec{
+		target: "branch", ref: "feat-manual-30m", status: AuditDone, finished: -30 * time.Minute,
+	})
+	addFinding(wantManualExact30m, 1, "medium", "open", 0)
+	// A newer failed audit on the same branch must NOT supersede wantManualExact30m.
+	_ = mkAudit(auditSpec{
+		target: "branch", ref: "feat-manual-30m", status: AuditFailed, finished: -20 * time.Minute,
+	})
+
+	// 3. Active stage_review audit (non-diff Plan stage in revising state) with exited session -> MUST flag.
+	stageIss, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Plan stage task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessStageExited := mkSession("cli-stage-exited", SessionEnded, "", 50*time.Minute, true)
+	var stageRunID int64
+	if err := be.s.db.W.QueryRowContext(be.ctx, `INSERT INTO structured_stage_runs(project_id, issue_id, repo, stage_index, stage_id, stage_name, state, session_id, updated_at)
+		VALUES (?, ?, 'me/app', 0, 'plan', '1. Plan', ?, ?, ?) RETURNING id`,
+		be.p.ID, stageIss.ID, stages.StateRevising, sessStageExited, ms(-50*time.Minute)).Scan(&stageRunID); err != nil {
+		t.Fatal(err)
+	}
+	wantStageAudit := mkAudit(auditSpec{
+		target: "repo", status: AuditDone, purpose: AuditStageReview,
+		requestKey: fmt.Sprintf("stage-review:%d:r1:a1:%d", stageRunID, ms(-50*time.Minute)),
+		finished:   -45 * time.Minute,
+	})
+	addFinding(wantStageAudit, 1, "high", "open", 0)
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE structured_stage_runs SET audit_id = ? WHERE id = ?`, wantStageAudit, stageRunID); err != nil {
+		t.Fatal(err)
+	}
+
+	// --- EXCLUSIONS ---
+
+	// E1. Active owning session < 30m ago (10m) -> MUST NOT flag.
+	sessActive := mkSession("cli-active", SessionWorking, "feat-active-sess", 10*time.Minute, false)
+	exclActiveSess := mkAudit(auditSpec{
+		target: "branch", ref: "feat-active-sess", status: AuditDone, sessionID: sessActive, finished: -45 * time.Minute,
+	})
+	addFinding(exclActiveSess, 1, "high", "open", 0)
+
+	// E2. Owning session last_seen > 30m ago, but actively polling via shipWaits -> MUST NOT flag.
+	sessPolling := mkSession("cli-polling", SessionWaiting, "feat-polling", 45*time.Minute, false)
+	endWait := be.s.openShipWait(sessPolling, 999)
+	t.Cleanup(endWait)
+	exclPolling := mkAudit(auditSpec{
+		target: "branch", ref: "feat-polling", status: AuditDone, sessionID: sessPolling, finished: -45 * time.Minute,
+	})
+	addFinding(exclPolling, 1, "high", "open", 0)
+
+	// E3. Owning session last_seen > 30m ago, but received a poll delivery < 30m ago -> MUST NOT flag.
+	sessDelivered := mkSession("cli-delivered", SessionWaiting, "feat-delivered", 45*time.Minute, false)
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO session_messages(session_id, body, step_key, state, created_at, delivered_at)
+		VALUES (?, 'findings', 'review:1', 'delivered', ?, ?)`,
+		sessDelivered, ms(-40*time.Minute), ms(-10*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	exclDelivered := mkAudit(auditSpec{
+		target: "branch", ref: "feat-delivered", status: AuditDone, sessionID: sessDelivered, finished: -45 * time.Minute,
+	})
+	addFinding(exclDelivered, 1, "high", "open", 0)
+
+	// E4. Audit finished < 30m ago (20m) even with exited session -> MUST NOT flag.
+	exclRecentFinish := mkAudit(auditSpec{
+		target: "branch", ref: "feat-recent-finish", status: AuditDone, sessionID: sessExited, finished: -20 * time.Minute,
+	})
+	addFinding(exclRecentFinish, 1, "high", "open", 0)
+
+	// E5. 0 to_do findings: (a) zero findings, (b) all fixed/rejected, (c) medium confirmed+filed -> MUST NOT flag.
+	_ = mkAudit(auditSpec{
+		target: "branch", ref: "feat-zero-findings", status: AuditDone, finished: -60 * time.Minute,
+	})
+	exclAllDecided := mkAudit(auditSpec{
+		target: "branch", ref: "feat-all-decided", status: AuditDone, finished: -60 * time.Minute,
+	})
+	addFinding(exclAllDecided, 1, "high", "fixed", 0)
+	addFinding(exclAllDecided, 2, "medium", "rejected", 0)
+	filedIss, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Follow-up"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	exclFiled := mkAudit(auditSpec{
+		target: "branch", ref: "feat-filed-only", status: AuditDone, finished: -60 * time.Minute,
+	})
+	addFinding(exclFiled, 1, "medium", "confirmed", filedIss.ID)
+
+	// E6. Merged PR (by pr_id AND by branch head_ref) -> MUST NOT flag.
+	mergedPR1 := mkPR(201, "feat-merged-prid", "merged", "aaa1111", 20*time.Minute, false)
+	exclMergedByID := mkAudit(auditSpec{
+		target: "branch", ref: "feat-merged-prid", prID: mergedPR1, prNumber: 201, status: AuditDone, finished: -60 * time.Minute,
+	})
+	addFinding(exclMergedByID, 1, "high", "open", 0)
+
+	_ = mkPR(202, "feat-merged-branch", "merged", "bbb2222", 20*time.Minute, false)
+	exclMergedByBranch := mkAudit(auditSpec{
+		target: "branch", ref: "feat-merged-branch", status: AuditDone, finished: -60 * time.Minute,
+	})
+	addFinding(exclMergedByBranch, 1, "high", "open", 0)
+
+	// E7. Closed PR (by pr_id AND by branch head_ref) and superseded PR -> MUST NOT flag.
+	closedPR := mkPR(203, "feat-closed-prid", "closed", "ccc3333", 20*time.Minute, false)
+	exclClosedByID := mkAudit(auditSpec{
+		target: "branch", ref: "feat-closed-prid", prID: closedPR, prNumber: 203, status: AuditDone, finished: -60 * time.Minute,
+	})
+	addFinding(exclClosedByID, 1, "high", "open", 0)
+
+	_ = mkPR(204, "feat-closed-branch", "closed", "ddd4444", 20*time.Minute, false)
+	exclClosedByBranch := mkAudit(auditSpec{
+		target: "branch", ref: "feat-closed-branch", status: AuditDone, finished: -60 * time.Minute,
+	})
+	addFinding(exclClosedByBranch, 1, "high", "open", 0)
+
+	supPR := mkPR(205, "feat-superseded-pr", "open", "eee5555", 20*time.Minute, true)
+	exclSupPR := mkAudit(auditSpec{
+		target: "branch", ref: "feat-superseded-pr", prID: supPR, prNumber: 205, status: AuditDone, finished: -60 * time.Minute,
+	})
+	addFinding(exclSupPR, 1, "high", "open", 0)
+
+	// E8. Superseded by newer audit: (a) newer done branch audit, (b) newer running branch audit, (c) newer PR audit on same branch.
+	exclSupByDone := mkAudit(auditSpec{
+		target: "branch", ref: "feat-sup-done", status: AuditDone, finished: -90 * time.Minute,
+	})
+	addFinding(exclSupByDone, 1, "high", "open", 0)
+	_ = mkAudit(auditSpec{
+		target: "branch", ref: "feat-sup-done", status: AuditDone, finished: -40 * time.Minute,
+	})
+
+	exclSupByRunning := mkAudit(auditSpec{
+		target: "branch", ref: "feat-sup-running", status: AuditDone, finished: -90 * time.Minute,
+	})
+	addFinding(exclSupByRunning, 1, "high", "open", 0)
+	_ = mkAudit(auditSpec{
+		target: "branch", ref: "feat-sup-running", status: AuditRunning, finished: -5 * time.Minute,
+	})
+
+	openPRForSup := mkPR(206, "feat-sup-praudit", "open", "fff6666", 10*time.Minute, false)
+	exclSupByPRAudit := mkAudit(auditSpec{
+		target: "branch", ref: "feat-sup-praudit", status: AuditDone, finished: -90 * time.Minute,
+	})
+	addFinding(exclSupByPRAudit, 1, "high", "open", 0)
+	_ = mkAudit(auditSpec{
+		target: "pr", prID: openPRForSup, prNumber: 206, status: AuditDone, finished: -40 * time.Minute,
+	})
+
+	// E9. Cancelled / failed / limited / queued / running audits -> MUST NOT flag.
+	for _, st := range []string{AuditCancelled, AuditFailed, AuditLimited, AuditQueued, AuditRunning} {
+		id := mkAudit(auditSpec{
+			target: "branch", ref: "feat-status-" + st, status: st, finished: -60 * time.Minute,
+		})
+		addFinding(id, 1, "high", "open", 0)
+	}
+
+	// E10. Non-pre-PR / non-branch audits (regular PR audit, repo audit, footprint, objective) -> MUST NOT flag.
+	openPRPlain := mkPR(207, "feat-pr-only", "open", "1117777", 60*time.Minute, false)
+	for _, sp := range []auditSpec{
+		{target: "pr", prID: openPRPlain, prNumber: 207, status: AuditDone, finished: -60 * time.Minute},
+		{target: "repo", status: AuditDone, finished: -60 * time.Minute},
+		{target: "branch", ref: "feat-footprint", status: AuditDone, purpose: AuditFootprint, finished: -60 * time.Minute},
+		{target: "branch", ref: "feat-objective", status: AuditDone, purpose: AuditObjective, finished: -60 * time.Minute},
+	} {
+		id := mkAudit(sp)
+		addFinding(id, 1, "high", "open", 0)
+	}
+
+	// E11. Completed structured stage (state='done') -> MUST NOT flag.
+	var doneStageID int64
+	if err := be.s.db.W.QueryRowContext(be.ctx, `INSERT INTO structured_stage_runs(project_id, issue_id, repo, stage_index, stage_id, stage_name, state, session_id, updated_at)
+		VALUES (?, ?, 'me/app', 1, 'implement', '2. Implement', ?, ?, ?) RETURNING id`,
+		be.p.ID, stageIss.ID, stages.StateDone, sessStageExited, ms(-50*time.Minute)).Scan(&doneStageID); err != nil {
+		t.Fatal(err)
+	}
+	exclDoneStage := mkAudit(auditSpec{
+		target: "repo", status: AuditDone, purpose: AuditStageReview,
+		requestKey: fmt.Sprintf("stage-review:%d:r1:a1:%d", doneStageID, ms(-50*time.Minute)),
+		finished:   -45 * time.Minute,
+	})
+	addFinding(exclDoneStage, 1, "high", "open", 0)
+
+	// E12. Skipped review round -> MUST NOT flag (and must not supersede wantRoundAudit on roundIss either).
+	skippedRound := mkReviewRound(roundIss.ID, sessExited, 0, RoundSkipped, roundCancelledBy+"admin")
+	exclSkippedRound := mkAudit(auditSpec{
+		target: "branch", ref: "feat-skipped-round", status: AuditDone, purpose: AuditReview,
+		requestKey: fmt.Sprintf(reviewAuditKey, skippedRound), finished: -60 * time.Minute,
+	})
+	addFinding(exclSkippedRound, 1, "high", "open", 0)
+
+	// E13. Newer non-skipped review round on same issue -> supersedes older round audit -> MUST NOT flag.
+	supRoundIss, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Superseded round task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldRound := mkReviewRound(supRoundIss.ID, sessExited, 0, RoundRunning, "")
+	exclSupByNewerRound := mkAudit(auditSpec{
+		target: "branch", ref: "feat-old-round", status: AuditDone, purpose: AuditReview,
+		requestKey: fmt.Sprintf(reviewAuditKey, oldRound), finished: -90 * time.Minute,
+	})
+	addFinding(exclSupByNewerRound, 1, "high", "open", 0)
+	newRound := mkReviewRound(supRoundIss.ID, sessExited, 0, RoundRunning, "")
+	// Newer round has 0 to_do findings, so neither old nor new should be flagged.
+	_ = mkAudit(auditSpec{
+		target: "branch", ref: "feat-new-round", status: AuditDone, purpose: AuditReview,
+		requestKey: fmt.Sprintf(reviewAuditKey, newRound), finished: -40 * time.Minute,
+	})
+
+	// E14. Another live session working on the same branch (< 30m) -> MUST NOT flag.
+	_ = mkSession("cli-branch-live", SessionWorking, "feat-other-live-sess", 5*time.Minute, false)
+	exclOtherLiveSess := mkAudit(auditSpec{
+		target: "branch", ref: "feat-other-live-sess", status: AuditDone, sessionID: sessExited, finished: -50 * time.Minute,
+	})
+	addFinding(exclOtherLiveSess, 1, "high", "open", 0)
+
+	// E15. Open PR with active moving babysit -> MUST NOT flag.
+	openBabysatPR := mkPR(208, "feat-babysat-pr", "open", "2228888", 60*time.Minute, false)
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO babysits(pr_id, owner_id, state, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?)`, openBabysatPR, be.admin.User.ID, BabysitWatching, ms(-60*time.Minute), ms(-5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	exclBabysatPR := mkAudit(auditSpec{
+		target: "branch", ref: "feat-babysat-pr", prID: openBabysatPR, prNumber: 208, status: AuditDone, finished: -50 * time.Minute,
+	})
+	addFinding(exclBabysatPR, 1, "high", "open", 0)
+
+	// E16. Resolved issue on review round -> MUST NOT flag.
+	resolvedIss, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Resolved task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE issues SET resolved_at = ? WHERE id = ?`, ms(-20*time.Minute), resolvedIss.ID); err != nil {
+		t.Fatal(err)
+	}
+	resolvedRound := mkReviewRound(resolvedIss.ID, sessExited, 0, RoundRunning, "")
+	exclResolvedIss := mkAudit(auditSpec{
+		target: "branch", ref: "feat-resolved-iss", status: AuditDone, purpose: AuditReview,
+		requestKey: fmt.Sprintf(reviewAuditKey, resolvedRound), finished: -50 * time.Minute,
+	})
+	addFinding(exclResolvedIss, 1, "high", "open", 0)
+
+	// E17. Newer stage_review audit for the same stage -> supersedes older stage audit -> MUST NOT flag.
+	supStageIss, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Superseded stage task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var supStageID int64
+	if err := be.s.db.W.QueryRowContext(be.ctx, `INSERT INTO structured_stage_runs(project_id, issue_id, repo, stage_index, stage_id, stage_name, state, session_id, updated_at)
+		VALUES (?, ?, 'me/app', 0, 'plan', '1. Plan', ?, ?, ?) RETURNING id`,
+		be.p.ID, supStageIss.ID, stages.StateRevising, sessStageExited, ms(-50*time.Minute)).Scan(&supStageID); err != nil {
+		t.Fatal(err)
+	}
+	exclSupStage := mkAudit(auditSpec{
+		target: "repo", status: AuditDone, purpose: AuditStageReview,
+		requestKey: fmt.Sprintf("stage-review:%d:r1:a1:%d", supStageID, ms(-90*time.Minute)),
+		finished:   -80 * time.Minute,
+	})
+	addFinding(exclSupStage, 1, "high", "open", 0)
+	_ = mkAudit(auditSpec{
+		target: "repo", status: AuditDone, purpose: AuditStageReview,
+		requestKey: fmt.Sprintf("stage-review:%d:r2:a1:%d", supStageID, ms(-40*time.Minute)),
+		finished:   -35 * time.Minute,
+	})
+
+	// Snapshot side-effect tables before calling CIDoctor to assert strictly read-only behavior.
+	countRows := func(table string) int {
+		t.Helper()
+		var n int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM `+table).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	jobsBefore := countRows("runner_jobs")
+	msgsBefore := countRows("session_messages")
+	notifsBefore := countRows("notifications")
+	auditsBefore := countRows("code_audits")
+
+	doc, err := be.s.CIDoctor(be.ctx, be.admin)
+	if err != nil {
+		t.Fatalf("CIDoctor: %v", err)
+	}
+
+	// Hard guardrail: strictly read-only, no ciNotifyKinds entry, no verdict escalation.
+	if ciNotifyKinds["stranded_audit"] {
+		t.Errorf("stranded_audit must NOT be in ciNotifyKinds")
+	}
+	if doc.Verdict != "ok" {
+		t.Errorf("verdict = %q, want ok (info-only stranded_audit must not escalate verdict)", doc.Verdict)
+	}
+	if got := countRows("runner_jobs"); got != jobsBefore {
+		t.Errorf("runner_jobs changed from %d to %d; doctor must be strictly read-only", jobsBefore, got)
+	}
+	if got := countRows("session_messages"); got != msgsBefore {
+		t.Errorf("session_messages changed from %d to %d; doctor must be strictly read-only", msgsBefore, got)
+	}
+	if got := countRows("notifications"); got != notifsBefore {
+		t.Errorf("notifications changed from %d to %d; doctor must be strictly read-only", notifsBefore, got)
+	}
+	if got := countRows("code_audits"); got != auditsBefore {
+		t.Errorf("code_audits changed from %d to %d; doctor must be strictly read-only", auditsBefore, got)
+	}
+
+	var got []CIFinding
+	for _, f := range doc.Findings {
+		if f.Kind == "stranded_audit" {
+			got = append(got, f)
+		}
+	}
+	wantIDs := []int64{wantRoundAudit, wantManualExact30m, wantStageAudit}
+	if len(got) != len(wantIDs) {
+		t.Fatalf("got %d stranded_audit findings, want %d (%v):\n%+v", len(got), len(wantIDs), wantIDs, got)
+	}
+	for i, id := range wantIDs {
+		f := got[i]
+		if f.Level != "info" {
+			t.Errorf("finding %d level = %q, want info", id, f.Level)
+		}
+		if f.Repo != "me/app" {
+			t.Errorf("finding %d repo = %q, want me/app", id, f.Repo)
+		}
+		wantNext := fmt.Sprintf("wp audit show %d", id)
+		if f.Next != wantNext {
+			t.Errorf("finding %d next = %q, want %q", id, f.Next, wantNext)
+		}
+		if !strings.Contains(f.Title, fmt.Sprintf("audit #%d", id)) {
+			t.Errorf("finding %d title = %q, want audit #%d", id, f.Title, id)
+		}
+	}
+	if !strings.Contains(got[0].Detail, "2 of 3 findings still to do") {
+		t.Errorf("round audit detail = %q, want 2 of 3 findings still to do", got[0].Detail)
+	}
+	if !strings.Contains(got[0].Detail, roundIss.Key) {
+		t.Errorf("round audit detail = %q, want issue key %s", got[0].Detail, roundIss.Key)
+	}
+
+	// Visibility: a user without project membership must not see stranded_audit findings.
+	outsider := be.user("outsider", false)
+	outDoc, err := be.s.CIDoctor(be.ctx, outsider)
+	if err != nil {
+		t.Fatalf("CIDoctor outsider: %v", err)
+	}
+	if slices.ContainsFunc(outDoc.Findings, func(f CIFinding) bool { return f.Kind == "stranded_audit" }) {
+		t.Errorf("outsider should not see project's stranded_audit findings: %+v", outDoc.Findings)
+	}
+}
+
+func TestCIDoctorStrandedAuditsBudgetMiss(t *testing.T) {
+	restoreDoctorBudgets(t)
+	be := newBabysitEnvOn(t, "forgejo")
+	ciDoctorBudgets.Audits = time.Nanosecond
+	d, err := be.s.CIDoctor(be.ctx, be.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(d.Missing, func(m string) bool { return strings.Contains(m, "the stranded pre-PR audits") }) {
+		t.Fatalf("missing = %q, want 'the stranded pre-PR audits'", d.Missing)
+	}
+}
