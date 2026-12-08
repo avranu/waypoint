@@ -82,6 +82,7 @@ type ServerStatus struct {
 type ProblemNoise struct {
 	WindowDays int  `json:"window_days"`
 	Acked      int  `json:"acked"`
+	AutoAcked  int  `json:"auto_acked,omitempty"`
 	Open       int  `json:"open"`
 	Reopen     bool `json:"reopen"`
 }

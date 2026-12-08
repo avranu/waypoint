@@ -420,26 +420,37 @@ func (s *Service) CheckJobHealth(ctx context.Context) {
 	now := s.now()
 	running := s.jobs.jobsRunning()
 	declared := s.jobs.declared()
+	var staleCleared int64
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		staleCleared = 0
 		if err := clearProblemsOver(ctx, t, now); err != nil {
 			return err
 		}
-		return clearStaleProblems(ctx, t, now)
+		var err error
+		staleCleared, err = clearStaleProblems(ctx, t, now)
+		return err
 	}); err != nil {
 		if ctx.Err() == nil {
 			s.log.ErrorContext(ctx, "check job health", "err", err)
 		}
 		return
 	}
+	if staleCleared > 0 {
+		s.log.InfoContext(ctx, "job health: auto-cleared stale non-persistent problems", "count", staleCleared)
+	}
 	var toldProblems bool
+	var autoAcked, autoUnacked int
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
-		toldProblems = false
+		toldProblems, autoAcked, autoUnacked = false, 0, 0
 		over, err := problemsRecovered(ctx, t)
 		if err != nil {
 			return err
 		}
 		stuck, back, err := s.jobsStuck(ctx, t, now, running, declared)
 		if err != nil {
+			return err
+		}
+		if autoUnacked, err = unackChangedAutoAckedProblems(ctx, t); err != nil {
 			return err
 		}
 		var persistent []string
@@ -454,7 +465,7 @@ func (s *Service) CheckJobHealth(ctx context.Context) {
 				return err
 			}
 		}
-		if err := autoAckPermanentProblems(ctx, t, now, reminded); err != nil {
+		if autoAcked, err = autoAckPermanentProblems(ctx, t, now, reminded); err != nil {
 			return err
 		}
 		bad, good := append(stuck, persistent...), append(back, over...)
@@ -472,8 +483,16 @@ func (s *Service) CheckJobHealth(ctx context.Context) {
 		toldProblems = len(persistent) > 0
 		return nil
 	})
-	if err == nil && toldProblems {
-		s.markProblemNoticeSent(now)
+	if err == nil {
+		if toldProblems {
+			s.markProblemNoticeSent(now)
+		}
+		if autoAcked > 0 {
+			s.log.InfoContext(ctx, "job health: auto-acked permanent problems", "count", autoAcked)
+		}
+		if autoUnacked > 0 {
+			s.log.InfoContext(ctx, "job health: lifted auto-ack after error class changed", "count", autoUnacked)
+		}
 	}
 	switch {
 	case errors.Is(err, errNoAdminToTell):
