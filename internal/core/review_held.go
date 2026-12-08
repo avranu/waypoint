@@ -571,16 +571,28 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		sum := bp.Summary
 		sumPtr = &sum
 	}
+	quotaSkipped, retroKey := s.roundQuotaSkipInfo(ctx, r.id)
 	in2 := OpenPRInput{
 		Project: bp.Project, Repo: bp.Repo, Head: bp.Branch, Base: base, StackedOn: stackedOn,
 		HeadSHA: headSHA, HeadTime: headTime, Message: msgPtr, Summary: sumPtr,
 		Title: title, Draft: bp.Draft, Ready: bp.Ready, Urgent: bp.Urgent,
 		Issue: r.key, For: r.key, Also: bp.Also, noSweep: true, byWaypoint: true, holdOnly: sh.holdOnly, BodyInputs: bp.BodyInputs,
 	}
+	if quotaSkipped {
+		// Strictly zero tokens when shipping a low-quota skipped round (WP-1081).
+		in2.BodyInputs = nil
+	}
 	if reviewed {
 		in2.Review, in2.Body = ShipAuto, body
 		if unchecked != "" {
 			in2.Body = strings.TrimSpace(body + "\n\n" + uncheckedLines(unchecked).Body)
+		}
+		if quotaSkipped {
+			note := "Pre-PR adversarial review was skipped because OpenLLMs failed while Claude Code quota was nearing exhaustion."
+			if retroKey != "" {
+				note += " Retrospective adversarial review queued as " + retroKey + " (held until quota resets)."
+			}
+			in2.Body = strings.TrimSpace(in2.Body + "\n\n" + note)
 		}
 	} else {
 		in2.Review, in2.Reason = ShipSkip, in.why
@@ -613,7 +625,7 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		return true, s.startOverAfterMove(ctx, r, in, bp, "", sh.holdHead)
 	}
 	sh.pin = s.reviewedHead(ctx, r, bp)
-	if reviewed && res.Pull != nil && res.Held == "" && res.Stopped == "" && (sh.pin == "" || !sameSHA(res.Pull.HeadSHA, sh.pin)) {
+	if reviewed && res.Pull != nil && res.Held == "" && res.Stopped == "" && (!quotaSkipped || sh.pin != "") && (sh.pin == "" || !sameSHA(res.Pull.HeadSHA, sh.pin)) {
 		return true, s.startOverAfterMove(ctx, r, in, bp, fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number), "")
 	}
 	if res.Stopped != "" && res.Pull != nil {
@@ -717,12 +729,19 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 					comment = fmt.Sprintf("The adversarial review's findings weren't given to the session before this pull request: %s. Waypoint opened %s so the task doesn't sit unshipped; CI and the review gate still apply.%s", in.why, pr.URL, panel)
 				}
 				if reviewed {
-					comment = fmt.Sprintf("The adversarial review left nothing for the session to do, so Waypoint opened %s; CI and the review gate still apply.", pr.URL)
-					if res.Existing {
-						comment = fmt.Sprintf("The adversarial review left nothing for the session to do; %s was already open, so Waypoint moved the task on; CI and the review gate still apply.", pr.URL)
-					}
-					if unchecked != "" {
-						comment = uncheckedLines(unchecked).Comment(pr.URL, res.Existing)
+					if quotaSkipped, retroKey := s.roundQuotaSkipInfo(ctx, r.id); quotaSkipped {
+						comment = fmt.Sprintf("Skipped pre-PR Claude fallback adversarial review because Claude quota was nearing exhaustion, so Waypoint opened %s; CI and the review gate still apply.", pr.URL)
+						if retroKey != "" {
+							comment = fmt.Sprintf("Skipped pre-PR Claude fallback adversarial review because Claude quota was nearing exhaustion, so Waypoint opened %s and queued retrospective review %s for after quota resets; CI and the review gate still apply.", pr.URL, retroKey)
+						}
+					} else {
+						comment = fmt.Sprintf("The adversarial review left nothing for the session to do, so Waypoint opened %s; CI and the review gate still apply.", pr.URL)
+						if res.Existing {
+							comment = fmt.Sprintf("The adversarial review left nothing for the session to do; %s was already open, so Waypoint moved the task on; CI and the review gate still apply.", pr.URL)
+						}
+						if unchecked != "" {
+							comment = uncheckedLines(unchecked).Comment(pr.URL, res.Existing)
+						}
 					}
 				}
 				if _, err := s.UpdateIssue(ctx, actor, r.key, IssuePatch{Status: &next, ViaLink: pr.URL, Comment: comment}); err != nil {
@@ -752,6 +771,9 @@ func (s *Service) shipRecord(ctx context.Context, sh *shipRun) error {
 		if err := s.endRoundReviewed(ctx, r, unchecked, res.Existing); err != nil {
 			return err
 		}
+	}
+	if res != nil && res.Pull != nil {
+		s.linkQuotaSkipPR(ctx, actor, r.id, res.Pull)
 	}
 	head, text, _ := s.shipWords(ctx, sh)
 	return s.endHeldRunWith(ctx, actor, r.issueID, in.agent, func(t *tx) error {

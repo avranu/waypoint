@@ -163,7 +163,7 @@ func (s *Service) roundBehind(ctx context.Context, roundID, headTime int64, head
 			return false, nil
 		}
 		a, err = s.auditRow(ctx, ra.id)
-	case ra.note == reviewBySession || strings.Contains(ra.note, stakesNoClaude):
+	case ra.note == reviewBySession || strings.Contains(ra.note, stakesNoClaude) || strings.Contains(ra.note, quotaSkippedNote):
 		return false, nil
 	default:
 		a, err = s.roundReviewer(ctx, roundID)
@@ -297,6 +297,9 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 		return own, nil
 	}
+	if ra.note != "" && rv == nil && strings.Contains(ra.note, quotaSkippedNote) {
+		return reviewPlan{done: true}, nil
+	}
 	if ra.note != "" && rv == nil && strings.Contains(ra.note, stakesNoClaude) {
 		return s.planHandedOver(ctx, review, ra.id, first, now)
 	}
@@ -329,7 +332,28 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			s.log.Info("review round: cancel its audit", "audit", ra.id, "err", err)
 		}
 	}
+	fallbackTrigger := func(why string) string {
+		low := strings.ToLower(why)
+		switch {
+		case strings.Contains(low, "no other model could audit") || strings.Contains(low, "no open pull request"):
+			return QuotaTriggerOpenLLMsRefused
+		case strings.Contains(low, "found nothing to read"):
+			return QuotaTriggerOpenLLMsEmpty
+		case strings.Contains(low, "took longer than"):
+			return QuotaTriggerOpenLLMsTimeout
+		default:
+			return QuotaTriggerOpenLLMsFailed
+		}
+	}
 	fallback := func(why string, cancel bool) (reviewPlan, error) {
+		if plan, skipped, qerr := s.maybeQuotaSkipReview(ctx, st, review, first, fallbackTrigger(why), why, now); qerr != nil {
+			return reviewPlan{}, qerr
+		} else if skipped {
+			if cancel {
+				cancelAudit()
+			}
+			return plan, nil
+		}
 		refused, err := askReviewer()
 		if err != nil {
 			return reviewPlan{}, err
@@ -457,18 +481,24 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		odds := s.auditLandingChance(ctx, a, job, patience, now)
 		sameAsReviewer := strings.EqualFold(auditActiveModel(a), auditModelName(stakes.reviewer()))
 		if rv == nil && !sameAsReviewer && (now >= patience || odds.unlikely()) {
+			if promoted, waitCouncil, perr := s.promoteFinishedCouncilSibling(ctx, st, review, first, ra.at, now); perr != nil {
+				return reviewPlan{}, perr
+			} else if waitCouncil != "" {
+				return reviewPlan{wait: waitCouncil}, nil
+			} else if promoted != nil {
+				return s.planFromFindings(ctx, review, promoted, first, now)
+			}
+			slowWhy := fmt.Sprintf("%s audit #%d %s", upperFirst(who), a.ID, odds.late(now, patience))
+			if plan, skipped, qerr := s.maybeQuotaSkipReview(ctx, st, review, first, QuotaTriggerOpenLLMsTimeout, slowWhy, now); qerr != nil {
+				return reviewPlan{}, qerr
+			} else if skipped {
+				return plan, nil
+			}
 			refused, err := askReviewer()
 			if err != nil {
 				return reviewPlan{}, err
 			}
 			if refused != "" {
-				if promoted, waitCouncil, perr := s.promoteFinishedCouncilSibling(ctx, st, review, first, ra.at, now); perr != nil {
-					return reviewPlan{}, perr
-				} else if waitCouncil != "" {
-					return reviewPlan{wait: waitCouncil}, nil
-				} else if promoted != nil {
-					return s.planFromFindings(ctx, review, promoted, first, now)
-				}
 				if err := note(fmt.Sprintf("%s%s audit #%d %s; %s, so the session reviews it, and the audit goes on as the pull request's",
 					roundAuditOutwaited, who, a.ID, odds.late(now, patience), refused)); err != nil {
 					return reviewPlan{}, err
@@ -667,6 +697,11 @@ func (s *Service) planByReviewer(ctx context.Context, st *stepRow, review *round
 		}
 		s.log.Info("review round: its Claude review can't go on", "round", review.id, "reviewer", rv.ID, "why", fault)
 		s.dropReviewer(ctx, rv)
+		if plan, skipped, qerr := s.maybeQuotaSkipReview(ctx, st, review, first, QuotaTriggerReviewAudit, "Claude reviewer fault: "+fault, now); qerr != nil {
+			return reviewPlan{}, qerr
+		} else if skipped {
+			return plan, nil
+		}
 		return tryPromote(s.ownWithPanel(ctx, review, own))
 	case AuditDone:
 		if err := s.loadFindings(ctx, rv); err != nil {
@@ -681,6 +716,27 @@ func (s *Service) planByReviewer(ctx context.Context, st *stepRow, review *round
 			return tryPromote(own)
 		}
 		return s.planFromFindings(ctx, review, rv, first, now)
+	}
+	if rv != nil && rv.Status == AuditLimited {
+		repo, branch, headSHA, pr, rerr := s.roundRepoContext(ctx, review, first)
+		if rerr != nil {
+			s.log.WarnContext(ctx, "review round: read repo context for mid-turn quota exhaustion", "round", review.id, "err", rerr)
+		}
+		detail := fmt.Sprintf("%s hit a Claude usage limit mid-turn", reviewerLabel(rv))
+		if rv.Error != "" {
+			detail += ": " + excerpt(rv.Error, 200)
+		}
+		var resetMS int64
+		if t, ok := limitResetIn(rv.Error, s.now()); ok {
+			resetMS = t.UnixMilli()
+		}
+		s.recordMidTurnQuotaExhaustion(ctx, st.userID, st.projectID, review.issueID, review.id, prIDOf(pr), review.sessionID.Int64,
+			repo, branch, headSHA, QuotaTriggerReviewAudit, "", detail, resetMS)
+	}
+	if plan, skipped, qerr := s.maybeQuotaSkipReview(ctx, st, review, first, QuotaTriggerReviewAudit, "Claude reviewer did not complete", now); qerr != nil {
+		return reviewPlan{}, qerr
+	} else if skipped {
+		return plan, nil
 	}
 	return tryPromote(s.ownWithPanel(ctx, review, own))
 }

@@ -358,6 +358,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/worklog/stats", a(s.workLogStats))
 	mux.HandleFunc("GET /api/v1/worklog/triage", a(s.reviewTriageStats))
 	mux.HandleFunc("GET /api/v1/worklog/stakes", a(s.reviewStakesStats))
+	mux.HandleFunc("GET /api/v1/worklog/quota-skips", a(s.reviewQuotaStats))
 	mux.HandleFunc("POST /api/v1/projects/{key}/test-evidence", a(s.recordTestEvidence))
 
 	mux.HandleFunc("GET /api/v1/stages/active", a(s.activeStageWorktrees))
@@ -1452,6 +1453,8 @@ func (s *Server) updateRepo(w http.ResponseWriter, r *http.Request) (any, error)
 		GateSeverity *string `json:"gate_severity"`
 		// Delete merged branches on the forge (WP-140).
 		DeleteMergedBranches *bool `json:"delete_merged_branches"`
+		// Skip Claude fallback review when quota is low and queue retro review (WP-1081).
+		SkipReviewOnLowQuota *bool `json:"skip_review_on_low_quota"`
 		// Merge automatically and the merge rules (WP-133).
 		AutoMerge         *bool     `json:"auto_merge"`
 		AutoMergeInto     *string   `json:"auto_merge_into"`
@@ -1472,6 +1475,11 @@ func (s *Server) updateRepo(w http.ResponseWriter, r *http.Request) (any, error)
 	}
 	if in.DeleteMergedBranches != nil {
 		if err := s.svc.SetRepoBranchCleanup(r.Context(), actorFrom(r), r.PathValue("key"), id, *in.DeleteMergedBranches); err != nil {
+			return nil, err
+		}
+	}
+	if in.SkipReviewOnLowQuota != nil {
+		if err := s.svc.SetRepoLowQuotaReviewSkip(r.Context(), actorFrom(r), r.PathValue("key"), id, *in.SkipReviewOnLowQuota); err != nil {
 			return nil, err
 		}
 	}
@@ -1998,6 +2006,10 @@ func (s *Server) reviewTriageStats(w http.ResponseWriter, r *http.Request) (any,
 
 func (s *Server) reviewStakesStats(w http.ResponseWriter, r *http.Request) (any, error) {
 	return s.svc.GetReviewStakesStats(r.Context(), actorFrom(r), r.URL.Query().Get("project"), queryIntIn(r, "days", 14, 1, 365), queryBool(r, "rows"))
+}
+
+func (s *Server) reviewQuotaStats(w http.ResponseWriter, r *http.Request) (any, error) {
+	return s.svc.GetReviewQuotaStats(r.Context(), actorFrom(r), r.URL.Query().Get("project"), queryIntIn(r, "days", 30, 1, 365), queryBool(r, "rows"))
 }
 
 func (s *Server) issueTime(w http.ResponseWriter, r *http.Request) (any, error) {

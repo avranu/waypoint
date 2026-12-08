@@ -69,6 +69,13 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		return true
 	}
 	s.log.Info("babysit round hit a usage limit; not counted", "babysit", b.ID, "round", r.N, "job", jobID, "until", until, "err", excerpt(msg, 200))
+	var prRepo, prBranch string
+	_ = s.db.R.QueryRowContext(ctx, `SELECT repo, head_ref FROM pull_requests WHERE id = ?`, b.PRID).Scan(&prRepo, &prBranch)
+	var resetMS int64
+	if known {
+		resetMS = until.UnixMilli()
+	}
+	s.recordMidTurnQuotaExhaustion(ctx, b.ownerID, b.ownerProject, 0, 0, b.PRID, b.sessionID, prRepo, prBranch, b.RoundSHA, QuotaTriggerBabysitRound, "", excerpt(msg, 300), resetMS)
 	return true
 }
 

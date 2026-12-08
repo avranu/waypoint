@@ -1137,7 +1137,10 @@ steers or clears one in effect.
     GET /branches?project=KEY        branches pushed in the last 30 days that no merged or closed pull request
                                      has finished: {repo, branch, head_sha, pushed_at, pusher, ci, pr{id,number,
                                      state,gate,armed}}
-    PATCH /projects/{key}/repos/{id} {review_gate: bool, gate_severity: "P0".."P3"|critical..low} (owners)
+    PATCH /projects/{key}/repos/{id} {review_gate: bool, gate_severity: "P0".."P3"|critical..low, skip_review_on_low_quota: bool} (owners)
+    GET /worklog/quota-skips?project=KEY&days=30&rows=1
+                                     low-quota adversarial review skips, disabled-repo fallbacks, and mid-turn
+                                     quota exhaustion impact metrics (WP-1081)
     PATCH /projects/{key}/repos/{id} {auto_merge: bool, required_checks: [..], review_wait_minutes: 0..1440,
                                      quiet_minutes: 0..1440, external_reviewers: [login|context],
                                      line_candidates: bool (the merge line tests on a candidate branch)} (owners;

@@ -1517,7 +1517,10 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 		return nil, false, err
 	}
 	if why, _ := autopilotPaused(m, lim, s.now()); why != "" && pauseReason(why) != PauseWeek {
-		return nil, false, nil
+		r := pauseReason(why)
+		if (r != PauseFiveHour && r != PauseWeekMax) || !s.roundCanQuotaSkip(ctx, st, review, m, lim, now) {
+			return nil, false, nil
+		}
 	}
 	p, err := s.planReview(ctx, st, review, now)
 	if err != nil {
@@ -1572,6 +1575,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		return s.stepUpdate(ctx, st.id, StepStopped, "prompted", "you prompted the session", 0)
 	}
 	var early *reviewPlan
+	roundDoneEarly := false
 	if pending != nil {
 		plan, waits, err := s.reviewWorkFirst(ctx, st, x, pending, prompted, now)
 		if err != nil || waits {
@@ -1579,6 +1583,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		}
 		early = plan
 		if plan != nil && plan.done {
+			roundDoneEarly = true
 			pending, early = nil, nil
 			if prompted != 0 {
 				if _, err := s.shipOwed(ctx, st.reviewID.Int64); err != nil {
@@ -1667,6 +1672,11 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		}
 	}
 	if why != "" && !paceLater {
+		if roundDoneEarly && st.reviewID.Valid {
+			if _, err := s.shipOwed(ctx, st.reviewID.Int64); err != nil {
+				s.log.WarnContext(ctx, "autopilot: open a reviewed pull request before quota pause", "step", st.id, "err", err)
+			}
+		}
 		return s.pauseStep(ctx, st, why, recheck)
 	}
 	r := s.runnerOnMachine(ctx, st.userID, x.Machine)

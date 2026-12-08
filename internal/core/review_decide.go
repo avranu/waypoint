@@ -91,9 +91,9 @@ type roundIn struct {
 	// pull request's and holds the merge (stakesNoClaude), Decisions how many
 	// review-again decisions the round has. A pull request opens only on a
 	// review that read something, or one handed over (reviewed).
-	Own, HandedOver bool
-	AuditID, OwnID  int64
-	Decisions       int
+	Own, HandedOver, QuotaSkipped bool
+	AuditID, OwnID                int64
+	Decisions                     int
 	// ShipOpens asks the one question reviewAgain used to answer from its own
 	// reads: a ship (the session's, or the server's) is about to open the
 	// round's pull request, so is the round reviewed?
@@ -156,7 +156,7 @@ const (
 // (it passed this very question). An audit that failed, was
 // cancelled, ran over its limit or read nothing is no review.
 func (in roundIn) reviewed() bool {
-	return in.Own || in.HandedOver || in.Decisions > 0 || (in.Audit == AuditDone && !in.ReadNothing)
+	return in.Own || in.HandedOver || in.QuotaSkipped || in.Decisions > 0 || (in.Audit == AuditDone && !in.ReadNothing)
 }
 
 // noReviewAnswer answers for a round with no review (ok) and says nothing (not
@@ -650,6 +650,7 @@ func (s *Service) reviewFacts(ctx context.Context, id int64, in *roundIn) error 
 		}
 	}
 	in.HandedOver = in.AuditID == 0 && strings.Contains(note, stakesNoClaude)
+	in.QuotaSkipped = in.AuditID == 0 && strings.Contains(note, quotaSkippedNote)
 	ids := []int64{in.AuditID}
 	seen := map[int64]bool{}
 	for _, aid := range ids {

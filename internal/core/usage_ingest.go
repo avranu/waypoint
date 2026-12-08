@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"git.jmann.me/claude/waypoint/internal/core/quota"
 )
 
 // UsageMessageRow counts assistant messages in one hour of one session.
@@ -480,12 +482,22 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	if in.At > 0 && in.At <= now+60_000 && in.At > now-int64(time.Hour/time.Millisecond) {
 		at = in.At
 	}
-	return s.write(ctx, actor, func(t *tx) error {
+	type exhaustedHit struct {
+		span     string
+		pct      float64
+		resetsAt int64
+		session  string
+	}
+	var hits []exhaustedHit
+	err = s.write(ctx, actor, func(t *tx) error {
 		for name, w := range map[string]*QuotaWindow{"five_hour": in.FiveHour, "seven_day": in.SevenDay} {
 			if w == nil || w.Percent < 0 || w.Percent > 1000 || w.ResetsAt <= 0 {
 				continue
 			}
 			session := clip(in.Session, 80)
+			if w.Percent >= quota.ExhaustedPct && session != "" {
+				hits = append(hits, exhaustedHit{span: name, pct: w.Percent, resetsAt: w.ResetsAt, session: session})
+			}
 			var lastReset int64
 			var lastPct float64
 			err := t.QueryRowContext(ctx, `SELECT resets_at, percent FROM quota_samples WHERE user_id = ? AND span = ? AND at > ? AND session = ?
@@ -510,4 +522,11 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 			ON CONFLICT(user_id, machine) DO UPDATE SET last_status_at = excluded.last_status_at`, uid, in.Machine, now)
 		return err
 	})
+	if err != nil {
+		return err
+	}
+	for _, h := range hits {
+		s.noteSessionMidTurnQuotaExhaustion(ctx, uid, h.span, h.pct, h.resetsAt, in.Machine, h.session)
+	}
+	return nil
 }

@@ -64,6 +64,14 @@ var qualityStakesCmd = &command{
 	run:      cmdWorklogStakes,
 }
 
+var qualityQuotaSkipsCmd = &command{
+	name: "quota-skips", args: "[-p PROJECT] [--days N] [--rows]",
+	summary:  "low-quota review skips, retro reviews, and mid-turn exhaustion impact",
+	about:    "Low-quota adversarial review skips, disabled-repo fallbacks, and mid-turn Claude quota exhaustion impact over the last --days (30). --rows with --json adds every event.",
+	examples: []string{"wp report quality quota-skips --days 30", "wp report quality quota-skips -p WP --rows --json"},
+	run:      cmdWorklogQuotaSkips,
+}
+
 // notBuilt is a report named by WP-ADR164 that does not exist yet: one line
 // naming what to run instead, and exit 2.
 func notBuilt(name, instead string) *command {
