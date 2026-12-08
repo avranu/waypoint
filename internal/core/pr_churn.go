@@ -620,7 +620,18 @@ func (s *Service) refuseChurnShip(ctx context.Context, prID int64) error {
 // refuseChurnMerge refuses an agent merge of a PR under an active churn hold;
 // a person may still merge directly (mirroring refuseDiagnoseMerge).
 func (s *Service) refuseChurnMerge(ctx context.Context, actor *Actor, pr *PullRequest) error {
-	if actor == nil || actor.AgentName() == "" || pr == nil {
+	if actor == nil || actor.AgentName() == "" {
+		return nil
+	}
+	return s.churnMergeHold(ctx, pr)
+}
+
+// churnMergeHold refuses any merge of a PR under an active churn hold. Armed
+// merges go through it whoever armed them: churn usually trips after the PR
+// was armed, as review rounds pile up, and nobody who armed it decided to
+// merge past a hold. A person can still merge by hand.
+func (s *Service) churnMergeHold(ctx context.Context, pr *PullRequest) error {
+	if pr == nil {
 		return nil
 	}
 	data, err := s.loadPRChurnData(ctx, pr)

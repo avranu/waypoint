@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Default churn detection thresholds (WP-ADR170).
@@ -170,8 +171,11 @@ type Report struct {
 }
 
 // NormalizePath cleans a repository-relative file path for churn grouping.
+// Paths come from forge review comments and PR diffs, so control and format
+// characters (newlines, terminal escapes, bidi overrides) are dropped: the
+// path is printed in prompts, banners and refusals.
 func NormalizePath(p string) string {
-	p = strings.TrimSpace(p)
+	p = strings.TrimSpace(CleanText(p))
 	p = strings.Trim(p, "`\"'")
 	p = strings.ReplaceAll(p, "\\", "/")
 	p = strings.TrimPrefix(p, "a/")
@@ -182,6 +186,18 @@ func NormalizePath(p string) string {
 		return ""
 	}
 	return path.Clean(p)
+}
+
+// CleanText drops control and format characters (newlines, terminal escape
+// sequences, bidi overrides) from text taken from review comments and diffs,
+// so a path or symbol prints as one inert line wherever churn is reported.
+func CleanText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // shaCanon maps commit SHAs (including short prefixes >= 7 chars) to a single
@@ -257,6 +273,11 @@ func shortSHA(sha string) string {
 	return sha
 }
 
+// pushOrder orders pushes oldest first. time.Time.Compare puts a zero
+// (unknown) time before every real one, so this is a strict weak ordering;
+// a stable sort keeps the caller's order among equal times.
+func pushOrder(a, b Push) int { return a.At.Compare(b.At) }
+
 // Analyze computes all Layer 1 deterministic churn signals with zero LLM calls.
 func Analyze(in Input) Report {
 	th := in.Thresholds.withDefaults()
@@ -278,14 +299,7 @@ func Analyze(in Input) Report {
 		pushes[i].SHA = canon.canonical(pushes[i].SHA)
 		pushes[i].PrevSHA = canon.canonical(pushes[i].PrevSHA)
 	}
-	slices.SortStableFunc(pushes, func(a, b Push) int {
-		if !a.At.IsZero() && !b.At.IsZero() {
-			if c := a.At.Compare(b.At); c != 0 {
-				return c
-			}
-		}
-		return 0
-	})
+	slices.SortStableFunc(pushes, pushOrder)
 
 	// Build diff-derived symbol hints per (sha, path) and latest per path so
 	// findings without explicit symbols can inherit enclosing hunk symbols.
@@ -315,7 +329,7 @@ func Analyze(in Input) Report {
 		nf := f
 		nf.Path = NormalizePath(f.Path)
 		nf.RoundKey = resolveFindingRound(&canon, nf, pushes)
-		nf.Symbol = strings.TrimSpace(nf.Symbol)
+		nf.Symbol = strings.TrimSpace(CleanText(nf.Symbol))
 		if nf.Symbol == "" && nf.Path != "" && nf.Line > 0 {
 			nf.Symbol = lookupSymbol(diffSymbolsBySHA[nf.RoundKey+"\x00"+nf.Path], nf.Line)
 			if nf.Symbol == "" {

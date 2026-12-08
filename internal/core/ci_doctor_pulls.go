@@ -304,7 +304,11 @@ func (s *Service) doctorPRChurn(ctx context.Context, visible func(int64, string)
 		return nil, err
 	}
 
+	// One pull request whose history can't be read leaves only itself out:
+	// the others' holds are still listed, and the step says how many it missed.
 	var out []CIFinding
+	var unread int
+	var firstErr error
 	for _, pr := range prs {
 		if ctx.Err() != nil {
 			return out, ctx.Err()
@@ -314,7 +318,15 @@ func (s *Service) doctorPRChurn(ctx context.Context, visible func(int64, string)
 		}
 		data, err := s.loadPRChurnData(ctx, pr)
 		if err != nil {
-			return out, err
+			if ctx.Err() != nil {
+				return out, ctx.Err()
+			}
+			s.log.WarnContext(ctx, "ci doctor: read a pull request's review churn", "repo", pr.Repo, "number", pr.Number, "err", err)
+			unread++
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		if !data.status.HoldActive || !data.status.Report.Tripped {
 			continue
@@ -335,5 +347,8 @@ func (s *Service) doctorPRChurn(ctx context.Context, visible func(int64, string)
 	slices.SortStableFunc(out, func(a, b CIFinding) int {
 		return stdcmp.Or(strings.Compare(strings.ToLower(a.Repo), strings.ToLower(b.Repo)), stdcmp.Compare(a.PR, b.PR))
 	})
+	if unread > 0 {
+		return out, fmt.Errorf("%d pull request(s) couldn't be read: %w", unread, firstErr)
+	}
 	return out, nil
 }

@@ -127,7 +127,7 @@ func parseUnifiedDiff(diff string) []parsedFileDiff {
 				if m[4] != "" {
 					nc, _ = strconv.Atoi(m[4])
 				}
-				sym := extractHunkSymbol(m[5])
+				sym := strings.TrimSpace(CleanText(extractHunkSymbol(m[5])))
 				curHunk = &parsedHunk{oldStart: os, newStart: ns, newCount: nc, symbol: sym}
 				oldLine, newLine = os, ns
 				oldRem, newRem = oc, nc

@@ -40,7 +40,9 @@ func RenderBanner(repo string, number int, r Report, holdActive bool) string {
 }
 
 // RenderReviewerSection builds the Layer 3 churn-awareness section injected into
-// Waypoint's automated PR review and PR audit prompts. diffPaths optionally
+// Waypoint's automated PR review and PR audit prompts. It quotes paths and
+// regexes from review comments and diffs, so callers put it in an untrusted
+// fence (promptChurn). diffPaths optionally
 // restricts the hot-file summary to files touched in the current review chunk;
 // when nil/empty, all hot files on the PR are included.
 func RenderReviewerSection(r Report, diffPaths []string) string {
@@ -101,16 +103,20 @@ func RenderAssessorSection(r Report, findings []Finding, number int, maxTimeline
 	b.WriteString("## ARCHITECTURAL CHURN ESCALATION\n\n")
 	fmt.Fprintf(&b, "Deterministic churn detection tripped on PR #%d (%d findings across %d review rounds). Routine symptom-patching rounds have been halted.\n",
 		number, r.TotalFindings, r.PushesWithFindings)
-	b.WriteString("Tripped signals:\n")
+	// The signals and hot files name paths, symbols and regexes taken from
+	// review comments and diffs, so they are fenced like the timeline below.
+	var sig strings.Builder
+	sig.WriteString("Tripped signals:\n")
 	for _, reason := range r.Reasons {
-		fmt.Fprintf(&b, "- %s\n", reason)
+		fmt.Fprintf(&sig, "- %s\n", reason)
 	}
 	if len(r.HotFiles) > 0 {
-		b.WriteString("\nHot files:\n")
+		sig.WriteString("\nHot files:\n")
 		for _, hf := range r.HotFiles {
-			fmt.Fprintf(&b, "- %s\n", formatHotFileLine(hf))
+			fmt.Fprintf(&sig, "- %s\n", formatHotFileLine(hf))
 		}
 	}
+	fmt.Fprintf(&b, "What tripped (data computed by Waypoint from earlier findings and diffs, which quote untrusted text):\n<untrusted>\n%s</untrusted>\n", fence(sig.String()))
 	b.WriteString("\nArchitectural diagnosis mandate:\n")
 	b.WriteString("- Do NOT apply another incremental symptom patch or add one more regex branch/counterexample to a churning heuristic.\n")
 	b.WriteString("- Explicitly evaluate whether this subsystem is using the wrong tool or abstraction (e.g., regex parsing natural-language prose, brittle keyword lists, or re-verifying LLM output with ad-hoc regexes).\n")
@@ -131,14 +137,7 @@ func RenderAssessorSection(r Report, findings []Finding, number int, maxTimeline
 			timeline = append(timeline, nf)
 		}
 	}
-	slices.SortStableFunc(timeline, func(a, b Finding) int {
-		if !a.At.IsZero() && !b.At.IsZero() {
-			if c := a.At.Compare(b.At); c != 0 {
-				return c
-			}
-		}
-		return strings.Compare(a.ID, b.ID)
-	})
+	slices.SortStableFunc(timeline, timelineOrder)
 	if len(timeline) > 0 {
 		var tl strings.Builder
 		shown := 0
@@ -178,6 +177,16 @@ func RenderAssessorSection(r Report, findings []Finding, number int, maxTimeline
 		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+// timelineOrder orders findings oldest first, then by ID. A zero (unknown)
+// time sorts before every real one, as time.Time.Compare has it, so this is
+// a strict weak ordering.
+func timelineOrder(a, b Finding) int {
+	if c := a.At.Compare(b.At); c != 0 {
+		return c
+	}
+	return strings.Compare(a.ID, b.ID)
 }
 
 // DoctorSummary formats a deterministic Layer 4 finding for wp ci doctor.
@@ -264,7 +273,7 @@ func firstLineExcerpt(s string, maxLen int) string {
 		if line == "" {
 			continue
 		}
-		line = strings.Join(strings.Fields(line), " ")
+		line = strings.Join(strings.Fields(CleanText(line)), " ")
 		if r := []rune(line); len(r) > maxLen {
 			return string(r[:maxLen-1]) + "…"
 		}

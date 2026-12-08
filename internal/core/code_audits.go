@@ -707,7 +707,8 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		if known != nil && in.purpose == "" {
 			if ch := s.prChurnStatus(ctx, known); ch != nil && ch.Report.Tripped {
 				if sec := prchurn.RenderReviewerSection(ch.Report, nil); sec != "" {
-					prContext += "\n\n" + strings.TrimRight(sec, "\n")
+					// fenced as the review prompt fences it: it quotes paths and regexes from review comments and diffs
+					prContext += "\n" + strings.TrimRight(fmt.Sprintf(promptChurn, untrusted(sec)), "\n")
 				}
 			}
 		}

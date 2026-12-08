@@ -376,6 +376,12 @@ func TestPRChurnAwareAutomatedReviewerPrompts(t *testing.T) {
 			t.Errorf("PR code audit prompt missing %q:\n%s", want, prep.audit.prompt)
 		}
 	}
+	// The churn section quotes paths and regexes from review comments and
+	// diffs, so the audit prompt fences it as the review prompt does (#3386.1).
+	fence := "The pull request's review churn (data computed by Waypoint from earlier findings and diffs, which quote untrusted text; its policy lines are Waypoint's own):\n<untrusted>\nPR review churn alert"
+	if !strings.Contains(prep.audit.prompt, fence) {
+		t.Errorf("PR code audit prompt doesn't fence the churn section:\n%s", prep.audit.prompt)
+	}
 
 	// 3. Normal non-churning PR gets no churn alert noise in its audit prompt.
 	fp2 := bsPR
@@ -568,5 +574,57 @@ func TestPRChurnExternalPushCapturesDiff(t *testing.T) {
 	}
 	if !st.HoldActive || len(st.Report.HeuristicChurn) != 1 || st.Report.HeuristicChurn[0].Identity != "salaryRE" {
 		t.Fatalf("expected heuristic-churn across external + babysit push, got %+v", st)
+	}
+}
+
+// Audit #3386.2: churn usually trips after a PR was armed, as review rounds
+// pile up. The armed merge is then held (not failed) until an architectural
+// diagnosis is recorded, and merges on the next look once it is.
+func TestArmedMergeHeldByChurnHold(t *testing.T) {
+	se, id := armedReadyPR(t)
+	se.sg.mu.Lock()
+	se.sg.mergeErr = nil
+	se.sg.mu.Unlock()
+	pr := se.pr(5)
+	start := se.s.now().Add(-2 * time.Hour)
+	for round := 1; round <= 4; round++ {
+		sha := fmt.Sprintf("ccc%04d111", round)
+		at := start.Add(time.Duration(round*10) * time.Minute)
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`INSERT INTO pr_events(pr_id, kind, actor, bot, sha, ext_id, created_at) VALUES (?,?,?,?,?,?,?)`,
+			pr.ID, "pushed", "agent", 0, sha, "pushed:"+sha, at.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		fat := at.Add(time.Minute).UnixMilli()
+		if _, err := se.s.db.W.ExecContext(se.ctx,
+			`INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, path, line, sha, body, verdict, created_at, updated_at, seen_at)
+			 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			pr.ID, "inline", fmt.Sprintf("armed-churn-%d", round), "coderabbitai", 1, "internal/app/guard.go", 10*round, sha,
+			fmt.Sprintf("guard misses case %d", round), VerdictFixed, fat, fat, fat); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st := se.s.prChurnStatus(se.ctx, pr); st == nil || !st.HoldActive {
+		t.Fatalf("expected an active churn hold, got %+v", st)
+	}
+
+	within(t, "maybeAutoMerge", func() { se.s.maybeAutoMerge(se.ctx, id) })
+	got := se.pr(5)
+	if got.State != "open" || len(se.sg.merged()) != 0 {
+		t.Fatalf("armed PR under a churn hold merged: state %q, merged %+v", got.State, se.sg.merged())
+	}
+	if !strings.HasPrefix(got.armedNote, "held: "+prchurn.BannerHeading) {
+		t.Errorf("armed_note = %q; want a churn hold note", got.armedNote)
+	}
+	if strings.HasPrefix(got.armedNote, mergeFailedNote) {
+		t.Errorf("a churn hold is not a failed merge: %q", got.armedNote)
+	}
+
+	if _, err := se.s.RecordPRDiagnosis(se.ctx, se.admin, id, PRDiagnosisInput{Verdict: "simplify", Summary: "Replace the guard regexes with a parser."}); err != nil {
+		t.Fatalf("RecordPRDiagnosis: %v", err)
+	}
+	within(t, "maybeAutoMerge", func() { se.s.maybeAutoMerge(se.ctx, id) })
+	if len(se.sg.merged()) != 1 {
+		t.Fatalf("diagnosed PR didn't merge: %+v", se.sg.merged())
 	}
 }

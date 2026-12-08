@@ -910,6 +910,16 @@ func (s *Service) maybeAutoMerge(ctx context.Context, prID int64) {
 	if !rd.Ready {
 		return
 	}
+	// A churn hold holds the armed merge, not fails it: once an architectural
+	// diagnosis is recorded the next look merges it (WP-2232).
+	if err := s.churnMergeHold(ctx, pr); err != nil {
+		if IsInvalid(err) {
+			s.armNote(ctx, pr.ID, "held: "+err.Error())
+			return
+		}
+		s.armedMergeUnread(ctx, pr, "read whether an armed pull request is under a churn hold", "whether it is under a churn hold couldn't be read", err)
+		return
+	}
 	actor, how := SystemActor(), "armed with the automerge label"
 	switch {
 	case pr.ArmedAgent == mergeSettingAgent:
