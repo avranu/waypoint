@@ -350,6 +350,7 @@ func scanIDs(rows *sql.Rows) ([]int64, error) {
 func (s *Service) shipSettledRounds(ctx context.Context) {
 	now := s.nowMS()
 	since := now - strandedShipWindow.Milliseconds()
+	giveUpMS := shipGiveUp.Milliseconds()
 	// #nosec G202 -- constant SQL fragments
 	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id FROM work_log w
 		JOIN agent_sessions x ON x.id = w.session_id
@@ -377,6 +378,10 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 						OR `+movedOnAt+` > 0)
 					AND w.id = (SELECT max(m.id) FROM work_log m WHERE m.kind = 'review' AND m.issue_id = w.issue_id)
 					AND NOT EXISTS (SELECT 1 FROM external_links l WHERE l.issue_id = w.issue_id AND l.kind = 'pull')
+					AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
+					AND (coalesce(json_extract(w.before_pr, '$.ship_first'), 0) = 0
+						OR coalesce(json_extract(w.before_pr, '$.ship_next'), 0) <= ?
+						OR ? - coalesce(json_extract(w.before_pr, '$.ship_first'), 0) >= ?)
 					AND (max(w.updated_at, coalesce(r.ended_at, 0), coalesce(x.ended_at, 0), `+heldRunEnd+`,
 						`+movedOnAt+`) > ?
 						OR coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0))))
@@ -400,11 +405,17 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 					AND (x.ended_at IS NOT NULL OR EXISTS (SELECT 1 FROM agent_runs mv WHERE mv.session_id = w.session_id AND mv.started_at > w.created_at))
 					AND NOT EXISTS (SELECT 1 FROM work_log m WHERE m.kind = 'review' AND m.issue_id IS NULL AND m.session_id IS w.session_id AND m.before_pr != '' AND `+roundBranchSQL("m")+` = `+roundBranchSQL("w")+` AND m.id > w.id)
 					AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+					AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
+					AND (coalesce(json_extract(w.before_pr, '$.ship_first'), 0) = 0
+						OR coalesce(json_extract(w.before_pr, '$.ship_next'), 0) <= ?
+						OR ? - coalesce(json_extract(w.before_pr, '$.ship_first'), 0) >= ?)
 					AND (max(w.updated_at, coalesce(x.ended_at, 0)) > ?
 						OR coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0)))))
 		ORDER BY w.id DESC LIMIT 50`,
-		roundReplaced, roundRestarted, reviewInterruptsMax, roundCancelledBy+"%", roundReplaced, roundRestarted, now, now, shipGiveUp.Milliseconds(), since,
-		roundReplaced, roundRestarted, reviewInterruptsMax, roundCancelledBy+"%", roundReplaced, roundRestarted, now, now, shipGiveUp.Milliseconds(), since)
+		roundReplaced, roundRestarted, reviewInterruptsMax, roundCancelledBy+"%", roundReplaced, roundRestarted, now, now, giveUpMS,
+		now, now, giveUpMS, since,
+		roundReplaced, roundRestarted, reviewInterruptsMax, roundCancelledBy+"%", roundReplaced, roundRestarted, now, now, giveUpMS,
+		now, now, giveUpMS, since)
 	if err != nil {
 		s.log.WarnContext(ctx, "rounds due a ship of Waypoint's", "err", err)
 		return

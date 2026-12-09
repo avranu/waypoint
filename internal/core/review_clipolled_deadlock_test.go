@@ -918,6 +918,44 @@ func TestHeldReleaseStopsStartingStepAfterOpen(t *testing.T) {
 			t.Errorf("unrelated round's StepStarting step was modified: state=%q review=%d, want starting/%d", stepState, gotReview.Int64, otherRound)
 		}
 	})
+
+	// Audit #3622.2 / #3598.11: when the round is already RoundFailed (so
+	// skipRound does not run in reviewFirstOnce), shipRecord's stopReviewCompact
+	// cancels the queued review-compact job and stops the StepStarting step.
+	t.Run("shipRecord_cancels_compact_when_skipRound_not_called", func(t *testing.T) {
+		a, g, _, sid, _, roundID, _ := cliPolledRunningEnv(t, "wp-2258-shiprecord-compact", true)
+		now := a.s.nowMS()
+		if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ?, ended_at = ?, reason = 'prior failure' WHERE id = ?`, RoundFailed, now, roundID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`UPDATE autopilot_steps SET state = ?, job_id = 42 WHERE session_id = ?`, StepStarting, sid); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`INSERT INTO runner_jobs(kind, owner_id, label, input, timeout, state, source, source_id, created_at)
+			VALUES (?, ?, 'box', '{}', 300, 'queued', ?, ?, ?)`,
+			JobMessage, a.admin.User.ID, reviewCompactSource, roundID, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.s.shipRound(a.ctx, shipRoundIn{round: roundID, why: "no report came back"}); err != nil {
+			t.Fatal(err)
+		}
+		if created, _, _, _ := g.snapshot(); len(created) != 1 {
+			t.Fatalf("opened %d PRs, want 1", len(created))
+		}
+		var stepState, stepReason, compactState string
+		if err := a.s.db.R.QueryRow(`SELECT state, reason FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState, &stepReason); err != nil {
+			t.Fatal(err)
+		}
+		if stepState != StepStopped || stepReason != "shipped" {
+			t.Errorf("step = (%q, %q), want (%q, %q)", stepState, stepReason, StepStopped, "shipped")
+		}
+		if err := a.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE source = ? AND source_id = ?`, reviewCompactSource, roundID).Scan(&compactState); err != nil {
+			t.Fatal(err)
+		}
+		if compactState != "cancelled" {
+			t.Errorf("queued review-compact job state = %q, want 'cancelled' via shipRecord", compactState)
+		}
+	})
 }
 
 // WP-2258 (Audit #3552.2 & #3552.17): reviveHeldRounds must NOT clobber a
@@ -1043,14 +1081,36 @@ func TestCLIPolledEndedRunForgeOutageStopsWithBackgroundRetry(t *testing.T) {
 		t.Fatalf("step = (%q, %q, %q), want (%q, %q, containing background retry)", stepState, stepReason, stepDetail, StepStopped, StopYours)
 	}
 
-	// Forge recovers: shipSettledRounds opens the PR cleanly.
+	// Audit #3622.1 / #3598.3: fill the table with 55 newer ended-session rounds
+	// that are either halted (ship_stop != '') or not yet due (ship_next > now).
+	// None may consume LIMIT 50 slots and starve this older due ended-run round.
 	g.createErr = nil
 	bp = roundBeforePR(a.ctx, a.s.db.R, roundID)
-	a.setClock(time.UnixMilli(bp.ShipNext).Add(time.Second))
+	dueAt := time.UnixMilli(bp.ShipNext).Add(time.Second)
+	futureNext := dueAt.Add(time.Hour).UnixMilli()
+	endedSess := a.s.EnsureCLISession(a.ctx, &Actor{User: a.admin.User, Agent: "google/antigravity"}, "antigravity-ended-filler", "laptop", "antigravity", "/work/app")
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET ended_at = ? WHERE id = ?`, dueAt.UnixMilli()-1000, endedSess); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 55 {
+		bpJSON := fmt.Sprintf(`{"project":%q,"head":"wp-2258-filler-%d","title":"Filler","ship_first":%d,"ship_next":%d}`, a.p.Key, i, dueAt.UnixMilli()-5000, futureNext)
+		if i%2 == 0 {
+			bpJSON = fmt.Sprintf(`{"project":%q,"head":"wp-2258-filler-%d","title":"Filler","ship_first":%d,"ship_stop":"gave up"}`, a.p.Key, i, dueAt.UnixMilli()-5000)
+		}
+		if _, err := a.s.db.W.Exec(`INSERT INTO work_log(kind, session_id, state, reason, before_pr, created_at, updated_at, ended_at)
+			VALUES ('review', ?, 'failed', 'no report came back', ?, ?, ?, ?)`,
+			endedSess, bpJSON, dueAt.UnixMilli()-6000, dueAt.UnixMilli()-1000, dueAt.UnixMilli()-1000); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Forge recovers: shipSettledRounds skips all 55 newer halted/not-yet-due
+	// rounds and opens the older due ended-run PR cleanly.
+	a.setClock(dueAt)
 	a.s.shipSettledRounds(a.ctx)
 	a.s.Wait()
-	if created, _, _, _ := g.snapshot(); len(created) != 1 {
-		t.Fatalf("after recovery, shipSettledRounds opened %d PRs, want 1", len(created))
+	if created, _, _, _ := g.snapshot(); len(created) != 1 || created[0].Head != "wp-2258-ended-outage" {
+		t.Fatalf("after recovery, shipSettledRounds opened %+v, want 1 PR for wp-2258-ended-outage", created)
 	}
 }
 
