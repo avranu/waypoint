@@ -215,7 +215,8 @@ type subagentLaunch struct {
 const (
 	subagentLaunchMax    = 50
 	subagentLaunchAge    = time.Hour
-	subagentLaunchPrompt = 4000 // core keeps no more of a review's prompt (ownReviewPromptMax)
+	subagentRunningAge   = 24 * time.Hour // a bound subagent that has not stopped is kept this long
+	subagentLaunchPrompt = 4000           // core keeps no more of a review's prompt (ownReviewPromptMax)
 )
 
 // noteSubagentLaunches keeps the prompt digests of an invoke_subagent call's
@@ -253,11 +254,14 @@ func (c *cli) noteSubagentLaunches(parent string, launches []harness.SubagentLau
 			kept = kept[len(kept)-subagentLaunchMax:]
 		}
 		s.SubagentLaunches = kept
-		for k := range s.SubagentPrompts {
-			if len(s.SubagentPrompts) <= 50 {
-				break
+		for len(s.SubagentPrompts) > 50 {
+			oldest, oldestAt := "", time.Time{}
+			for k, at := range s.SubagentPrompts {
+				if oldest == "" || at.Before(oldestAt) {
+					oldest, oldestAt = k, at
+				}
 			}
-			delete(s.SubagentPrompts, k)
+			delete(s.SubagentPrompts, oldest)
 		}
 	})
 }
@@ -301,7 +305,7 @@ func (c *cli) subagentOf(sess string) *subagentLaunch {
 		return nil
 	}
 	for _, l := range c.loadState().SubagentLaunches {
-		if l.Session == sess && time.Since(l.At) <= subagentLaunchAge {
+		if l.Session == sess && time.Since(l.At) <= subagentRunningAge {
 			cp := l
 			return &cp
 		}
