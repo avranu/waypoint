@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -577,12 +576,11 @@ func (s *Service) executeTranscriptQualityReview(ctx context.Context, prep *tran
 		} else {
 			answered = true
 			servedModel = strings.TrimSpace(used.Model)
-			rawAns, _ := json.Marshal(ans)
-			parsed, perr := transcriptreview.ParseReviewResponse(rawAns)
-			if perr == nil && parsed != nil {
-				providerHasExclude := prep.gwExcludeID != 0 && used.ProviderID == prep.gwExcludeID
-				findings, familyDegraded = filterCrossFamilyFindings(parsed.Findings, prep.authorFam, servedModel, providerHasExclude)
-			}
+			// runChain already decoded the answer against the schema; it is
+			// normalized here, not re-marshalled and parsed again (c9442).
+			parsed := transcriptreview.NormalizeReview(ans)
+			providerHasExclude := prep.gwExcludeID != 0 && used.ProviderID == prep.gwExcludeID
+			findings, familyDegraded = filterCrossFamilyFindings(parsed.Findings, prep.authorFam, servedModel, providerHasExclude)
 		}
 	}
 

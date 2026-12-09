@@ -118,13 +118,20 @@ func BuildReviewPrompt(taskKey, taskTitle, taskDesc, authorClaims, diffSummary s
 	return b.String()
 }
 
-// ParseReviewResponse parses and validates a model's JSON answer, dropping
-// malformed or unknown-category entries and normalizing severities.
+// ParseReviewResponse parses a model's raw JSON answer and normalizes it
+// (NormalizeReview).
 func ParseReviewResponse(raw []byte) (*ReviewResult, error) {
 	var res ReviewResult
 	if err := json.Unmarshal(raw, &res); err != nil {
 		return nil, fmt.Errorf("parse transcript review response: %w", err)
 	}
+	res = NormalizeReview(res)
+	return &res, nil
+}
+
+// NormalizeReview validates an already-decoded answer, dropping malformed or
+// unknown-category entries and normalizing severities. It cannot fail.
+func NormalizeReview(res ReviewResult) ReviewResult {
 	res.Summary = clipRunes(strings.TrimSpace(res.Summary), 1000)
 	valid := make([]Finding, 0, len(res.Findings))
 	for _, f := range res.Findings {
@@ -150,7 +157,7 @@ func ParseReviewResponse(raw []byte) (*ReviewResult, error) {
 		}
 	}
 	res.Findings = valid
-	return &res, nil
+	return res
 }
 
 // DeterministicTDDFinding builds a fallback finding when deterministic analysis
