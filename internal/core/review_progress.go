@@ -237,15 +237,16 @@ func (s *Service) auditProgress(ctx context.Context, auditID int64, alt string, 
 		lines = append(lines, "  Earlier tries: "+strings.Join(said, ", ")+".")
 	}
 	var j struct {
+		ownerID            int64
 		state, cli, runner string
 		created            int64
 		started            sql.NullInt64
 		logSize            int64
 		runnerSeen         sql.NullInt64
 	}
-	hasJob := a.jobID.Valid && q.QueryRowContext(ctx, `SELECT j.state, j.cli, j.runner_name, j.created_at, j.started_at, j.log_size, r.last_seen_at
+	hasJob := a.jobID.Valid && q.QueryRowContext(ctx, `SELECT j.owner_id, j.state, j.cli, j.runner_name, j.created_at, j.started_at, j.log_size, r.last_seen_at
 		FROM runner_jobs j LEFT JOIN runners r ON r.id = j.runner_id WHERE j.id = ?`, a.jobID.Int64).
-		Scan(&j.state, &j.cli, &j.runner, &j.created, &j.started, &j.logSize, &j.runnerSeen) == nil
+		Scan(&j.ownerID, &j.state, &j.cli, &j.runner, &j.created, &j.started, &j.logSize, &j.runnerSeen) == nil
 	runs := durationsOf(ctx, q, `SELECT started_at, finished_at FROM runner_jobs WHERE kind = ? AND source != ? AND state = 'done' AND started_at IS NOT NULL
 		AND finished_at > ? AND (? = '' OR cli = ?) ORDER BY id DESC LIMIT 40`, JobAudit, prepAgentSource, now-reviewStatsSpan.Milliseconds(), j.cli, j.cli)
 	name := fmt.Sprintf("Audit #%d", auditID)
@@ -260,7 +261,20 @@ func (s *Service) auditProgress(ctx context.Context, auditID int64, alt string, 
 		since := a.created
 		if hasJob {
 			since = j.created
-			_ = q.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs WHERE kind = ? AND source != ? AND cli = ? AND state = 'queued' AND id < ?`, JobAudit, prepAgentSource, j.cli, a.jobID.Int64).Scan(&ahead)
+			var urgent, prAudit bool
+			// #nosec G202 -- fixed SQL fragments; values are bound
+			_ = q.QueryRowContext(ctx, `SELECT `+urgentAuditJob+`, `+prAuditJob+` FROM runner_jobs WHERE id = ?`, a.jobID.Int64).Scan(&urgent, &prAudit)
+			switch {
+			case urgent:
+				// #nosec G202 -- fixed SQL fragment; values are bound
+				_ = q.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs WHERE owner_id = ? AND state = 'queued' AND kind = ? AND source != ? AND cli = ? AND `+urgentAuditJob+` AND id < ?`, j.ownerID, JobAudit, prepAgentSource, j.cli, a.jobID.Int64).Scan(&ahead)
+			case prAudit:
+				// #nosec G202 -- fixed SQL fragments; values are bound
+				_ = q.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs WHERE owner_id = ? AND state = 'queued' AND kind = ? AND source != ? AND cli = ? AND id != ? AND (`+urgentAuditJob+` OR (`+prAuditJob+` AND id < ?))`, j.ownerID, JobAudit, prepAgentSource, j.cli, a.jobID.Int64, a.jobID.Int64).Scan(&ahead)
+			default:
+				// #nosec G202 -- fixed SQL fragments; values are bound
+				_ = q.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs WHERE owner_id = ? AND state = 'queued' AND kind = ? AND source != ? AND cli = ? AND id != ? AND (`+urgentAuditJob+` OR `+prAuditJob+` OR id < ?)`, j.ownerID, JobAudit, prepAgentSource, j.cli, a.jobID.Int64, a.jobID.Int64).Scan(&ahead)
+			}
 			if j.cli == GatewayCLI {
 				var rerr error
 				running, rerr = s.gatewayRunning(ctx)

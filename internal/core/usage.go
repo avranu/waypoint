@@ -181,7 +181,7 @@ func (s *Service) recordMentions(ctx context.Context, t *tx, src mentionSource) 
 		idx, err := s.glossaryWords(ctx, t)
 		if err != nil {
 			s.log.WarnContext(ctx, "read glossary words", "err", err)
-		} else {
+		} else if len(idx.first) > 0 {
 			var chain []int64
 			if src.project != nil {
 				var rerr error
@@ -296,6 +296,13 @@ func (s *Service) glossaryWords(ctx context.Context, q queryer) (*termIndex, err
 	idx := s.terms.idx
 	s.terms.mu.Unlock()
 	if idx != nil && idx.key == key {
+		return idx, nil
+	}
+	if n == 0 {
+		idx = &termIndex{key: key, first: map[string][]*termWord{}, sense: map[int64]map[string]int{}}
+		s.terms.mu.Lock()
+		s.terms.idx = idx
+		s.terms.mu.Unlock()
 		return idx, nil
 	}
 	rows, err := q.QueryContext(ctx, `SELECT id, coalesce(project_id, 0), term, aliases, avoid, definition FROM glossary`)

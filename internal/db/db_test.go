@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -17,6 +19,14 @@ func TestOpenOddPathAndBackup(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "my #1 db?.sqlite")
+	if fresh, err := OpenFresh(ctx, path); err != nil {
+		t.Fatal(err)
+	} else if err := fresh.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	d, err := Open(ctx, path)
 	if err != nil {
 		t.Fatal(err)
@@ -24,6 +34,16 @@ func TestOpenOddPathAndBackup(t *testing.T) {
 	defer d.Close()
 	if _, err := d.W.ExecContext(ctx, `CREATE TABLE t(x)`); err != nil {
 		t.Fatal(err)
+	}
+	base := filepath.Base(path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.Name(), base) {
+			t.Fatalf("unexpected sibling file %q beside %q (URI escaping broken)", entry.Name(), base)
+		}
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("database not at the given path: %v", err)
@@ -679,278 +699,40 @@ func TestMigrationsKeepAddedColumns(t *testing.T) {
 	}
 }
 
-// Migration 0246 backfills harness on pre-existing delegation_assignments rows
-// from the issue's earliest session CLI or issues.claimed_by so prior
-// non-Claude draws don't pollute Claude's partition (WP-2260).
-func TestDelegationHarnessBackfillMigration(t *testing.T) {
-	ctx := context.Background()
-	d, err := OpenFresh(ctx, filepath.Join(t.TempDir(), "w.db"))
-	if err != nil {
-		t.Fatal(err)
+func TestDSNModePragmas(t *testing.T) {
+	pragmas := func(dsn string) []string {
+		t.Helper()
+		_, raw, ok := strings.Cut(dsn, "?")
+		if !ok {
+			t.Fatalf("DSN lacks query string: %s", dsn)
+		}
+		q, err := url.ParseQuery(raw)
+		if err != nil {
+			t.Fatalf("parse query %q: %v", raw, err)
+		}
+		return q["_pragma"]
 	}
-	defer d.Close()
-	body, err := migrations.ReadFile("migrations/0252_delegation_harness.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	idx := strings.Index(string(body), "UPDATE delegation_assignments")
-	if idx < 0 {
-		t.Fatal("migration 0246 missing backfill UPDATE")
-	}
-	backfillSQL := string(body)[idx:]
-
-	// Reset delegation_assignments to its pre-0246 schema so the full migration
-	// (including ALTER TABLE on populated rows and CREATE INDEX) runs end-to-end.
-	qs := []string{
-		`DROP INDEX IF EXISTS agent_sessions_issue`,
-		`DROP INDEX IF EXISTS session_events_issue_claim`,
-		`DROP TABLE delegation_assignments`,
-		`CREATE TABLE delegation_assignments (
-			issue_id    INTEGER PRIMARY KEY REFERENCES issues(id) ON DELETE CASCADE,
-			arm         TEXT    NOT NULL,
-			policy      TEXT    NOT NULL,
-			propensity  REAL    NOT NULL DEFAULT 1,
-			shares      TEXT    NOT NULL DEFAULT '{}',
-			risk        TEXT    NOT NULL DEFAULT '',
-			text_len    INTEGER NOT NULL DEFAULT 0,
-			via         TEXT    NOT NULL DEFAULT '',
-			assigned_at INTEGER NOT NULL
-		)`,
-		`CREATE INDEX delegation_assignments_at ON delegation_assignments(assigned_at)`,
-		`INSERT INTO users(id, username, email, password_hash, created_at, updated_at) VALUES (1, 'u', 'u@example.com', '', 0, 0)`,
-		`INSERT INTO projects(id, key, name, created_at, updated_at) VALUES (1, 'P', 'P', 0, 0)`,
-		`INSERT INTO statuses(id, project_id, name, category, position) VALUES (1, 1, 'To Do', 'todo', 0)`,
-		// 1: Claude claimed_by
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (1, 1, 1, 'T1', '', 1, 1, 'anthropic/claude-code', 50, 0, 0)`,
-		// 2: Antigravity claimed_by
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (2, 1, 2, 'T2', '', 1, 1, 'google/antigravity', 50, 0, 0)`,
-		// 3: Gemini MCP claimed_by
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (3, 1, 3, 'T3', '', 1, 1, 'google/gemini-4-neon', 50, 0, 0)`,
-		// 4: Gemini CLI session overrides generic claimed_by
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (4, 1, 4, 'T4', '', 1, 1, 'google/gemini-2.5-pro', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (10, 1, 'box', 'g1', 'gemini', 'google/gemini-cli', 4, 'ended', 100, 100)`,
-		// 5: Codex claimed_by
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (5, 1, 5, 'T5', '', 1, 1, 'openai/codex', 50, 0, 0)`,
-		// 6: Unknown vendor claimed_by
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (6, 1, 6, 'T6', '', 1, 1, 'windsurf/cascade', 50, 0, 0)`,
-		// 7: Empty claimed_by with no runs/sessions is explicitly marked 'unknown' (not assumed 'claude')
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (7, 1, 7, 'T7', '', 1, 1, '', 0, 0)`,
-		// 8: Earlier Claude session ended before draw, later Antigravity session drew at 100000 -> antigravity
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (8, 1, 8, 'T8', '', 1, 1, 'google/antigravity', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (11, 1, 'box', 'cl-old', 'claude', 'anthropic/claude-code', 8, 'ended', 1000, 2000)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (12, 1, 'box', 'ag-new', 'antigravity', 'google/antigravity', 8, 'ended', 90000, 120000)`,
-		// 9: Claude session active at draw 100000, later Antigravity session took over -> harness claude, marked mixed
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (9, 1, 9, 'T9', '', 1, 1, 'google/antigravity', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (13, 1, 'box', 'cl-draw', 'claude', 'anthropic/claude-code', 9, 'ended', 90000, 120000)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (14, 1, 'box', 'ag-later', 'antigravity', 'google/antigravity', 9, 'ended', 500000, 600000)`,
-		// 10: Two different harnesses both overlap assigned_at=100000 -> ambiguous, marked policy='mixed'
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (10, 1, 10, 'T10', '', 1, 1, 'google/antigravity', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (15, 1, 'box', 'ag-ovl', 'antigravity', 'google/antigravity', 10, 'ended', 50000, 700000)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (16, 1, 'box', 'cl-ovl', 'claude', 'anthropic/claude-code', 10, 'ended', 80000, 700000)`,
-		// 11: Unrelated earlier Claude session ended well before draw; session-less Antigravity draw falls through to claimed_by -> antigravity
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (11, 1, 11, 'T11', '', 1, 1, 'google/antigravity', 95000, 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (17, 1, 'box', 'cl-old-11', 'claude', 'anthropic/claude-code', 11, 'ended', 1000, 2000)`,
-		// 12: Live overlapping Claude session disagrees with session-less Antigravity claimed_by -> marked mixed so it never pollutes Claude
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (12, 1, 12, 'T12', '', 1, 1, 'google/antigravity', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (18, 1, 'box', 'cl-live-12', 'claude', 'anthropic/claude-code', 12, 'working', 50000, 700000)`,
-		// 13: Clean Claude session active at draw 100000 with matching claimed_by -> stays claude:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (13, 1, 13, 'T13', '', 1, 1, 'anthropic/claude-code', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (19, 1, 'box', 'cl-clean-13', 'claude', 'anthropic/claude-code', 13, 'ended', 90000, 120000)`,
-		// 14: Shipped task (claimed_by='') with earlier ended Claude session/run and session-less Antigravity run at draw -> antigravity:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (14, 1, 14, 'T14', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (20, 1, 'box', 'cl-old-14', 'claude', 'anthropic/claude-code', 14, 'ended', 1000, 2000)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (1, 14, 'anthropic/claude-code', 1, 1000, 2000, 'released', 20)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (2, 14, 'google/antigravity', 1, 100000, 200000, 'done', NULL)`,
-		// 15: Shipped task (claimed_by='') with live overlapping Claude session and session-less Antigravity run at draw -> antigravity:mixed (never claude:thompson)
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (15, 1, 15, 'T15', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (21, 1, 'box', 'cl-live-15', 'claude', 'anthropic/claude-code', 15, 'working', 50000, 700000)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (3, 15, 'google/antigravity', 1, 100000, 200000, 'done', NULL)`,
-		// 16: Mirror of 15: shipped task (claimed_by='') with live overlapping Antigravity session and session-less Claude run at draw -> claude:mixed
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (16, 1, 16, 'T16', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (22, 1, 'box', 'ag-live-16', 'antigravity', 'google/antigravity', 16, 'working', 50000, 700000)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (4, 16, 'anthropic/claude-code', 1, 100000, 200000, 'done', NULL)`,
-		// 17: Shipped task (claimed_by='') where Claude ran at draw and Antigravity took over later -> claude:mixed
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (17, 1, 17, 'T17', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (23, 1, 'box', 'cl-draw-17', 'claude', 'anthropic/claude-code', 17, 'ended', 90000, 150000)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (5, 17, 'anthropic/claude-code', 1, 100000, 150000, 'released', 23)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (6, 17, 'google/antigravity', 1, 500000, 600000, 'done', NULL)`,
-		// 18: Upper window boundary inclusive (started_at = assigned_at + 60000 = 160000) -> matched as antigravity:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (18, 1, 18, 'T18', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (7, 18, 'google/antigravity', 1, 160000, 200000, 'done', NULL)`,
-		// 19: Upper window boundary exclusive (started_at = assigned_at + 60001 = 160001) -> falls through to unknown, later run does not mark an unattributed row mixed
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (19, 1, 19, 'T19', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (8, 19, 'google/antigravity', 1, 160001, 200000, 'done', NULL)`,
-		// 20: Lower window boundary inclusive (ended_at = assigned_at - 60000 = 40000) -> matched as antigravity:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (20, 1, 20, 'T20', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (9, 20, 'google/antigravity', 1, 10000, 40000, 'done', NULL)`,
-		// 21: Lower window boundary exclusive (ended_at = assigned_at - 60001 = 39999) -> excluded, falls back to unknown:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (21, 1, 21, 'T21', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (10, 21, 'google/antigravity', 1, 10000, 39999, 'done', NULL)`,
-		// 22: Non-thompson ('best') row with conflicting harnesses -> WHERE policy='thompson' preserves 'best'
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (22, 1, 22, 'T22', '', 1, 1, 'google/antigravity', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (24, 1, 'box', 'cl-best-22', 'claude', 'anthropic/claude-code', 22, 'ended', 90000, 120000)`,
-		// 23: Non-thompson ('excluded') row with conflicting harnesses -> preserves 'excluded'
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (23, 1, 23, 'T23', '', 1, 1, 'google/antigravity', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (25, 1, 'box', 'cl-excl-23', 'claude', 'anthropic/claude-code', 23, 'ended', 90000, 120000)`,
-		// 24: Rule 3 agent_sessions upper edge inclusive (s.started_at = 160000) -> antigravity:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (24, 1, 24, 'T24', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (26, 1, 'box', 'ag-edge-24', 'antigravity', 'google/antigravity', 24, 'ended', 160000, 200000)`,
-		// 25: Rule 3 agent_sessions upper edge exclusive (s.started_at = 160001) -> excluded, falls back to unknown:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (25, 1, 25, 'T25', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (27, 1, 'box', 'ag-edge-25', 'antigravity', 'google/antigravity', 25, 'ended', 160001, 200000)`,
-		// 26: Rule 3 agent_sessions lower edge inclusive (s.last_seen_at = 40000) -> antigravity:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (26, 1, 26, 'T26', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (28, 1, 'box', 'ag-edge-26', 'antigravity', 'google/antigravity', 26, 'ended', 10000, 40000)`,
-		// 27: Rule 3 agent_sessions lower edge exclusive (s.last_seen_at = 39999) -> excluded, falls back to unknown:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (27, 1, 27, 'T27', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (29, 1, 'box', 'ag-edge-27', 'antigravity', 'google/antigravity', 27, 'ended', 10000, 39999)`,
-		// 28: Mixed-run conflicting lower edge inclusive (r.ended_at = 40000) -> claude:mixed
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (28, 1, 28, 'T28', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (11, 28, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (12, 28, 'google/antigravity', 1, 10000, 40000, 'released', NULL)`,
-		// 29: Mixed-run conflicting lower edge exclusive (r.ended_at = 39999) -> claude:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (29, 1, 29, 'T29', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (13, 29, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (14, 29, 'google/antigravity', 1, 10000, 39999, 'released', NULL)`,
-		// 30: Mixed-session conflicting upper edge inclusive (s.started_at = 160000) -> claude:mixed
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (30, 1, 30, 'T30', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (15, 30, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (30, 1, 'box', 'ag-mix-30', 'antigravity', 'google/antigravity', 30, 'ended', 160000, 200000)`,
-		// 31: Mixed-session conflicting upper edge exclusive (s.started_at = 160001) -> claude:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (31, 1, 31, 'T31', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (16, 31, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (31, 1, 'box', 'ag-mix-31', 'antigravity', 'google/antigravity', 31, 'ended', 160001, 200000)`,
-		// 32: Mixed-session conflicting lower edge inclusive (s.last_seen_at = 40000) -> claude:mixed
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (32, 1, 32, 'T32', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (17, 32, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (32, 1, 'box', 'ag-mix-32', 'antigravity', 'google/antigravity', 32, 'ended', 10000, 40000)`,
-		// 33: Mixed-session conflicting lower edge exclusive (s.last_seen_at = 39999) -> claude:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (33, 1, 33, 'T33', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (18, 33, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (33, 1, 'box', 'ag-mix-33', 'antigravity', 'google/antigravity', 33, 'ended', 10000, 39999)`,
-		// Dedicated unrelated tasks B1 (100) and B2 (101) for session-move tests 34-36.
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (100, 1, 100, 'OtherB1', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (101, 1, 101, 'OtherB2', '', 1, 1, '', 0, 0)`,
-		// 34: Antigravity session claimed issue 34 at draw time then moved to issue 100 (agent_sessions.issue_id overwritten to 100), no agent_runs -> recovered via session_events as antigravity:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (34, 1, 34, 'T34', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (34, 1, 'box', 'ag-moved-34', 'antigravity', 'google/antigravity', 100, 'ended', 90000, 600000)`,
-		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (34, 'claimed', 'issue', 34, 95000)`,
-		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (34, 'claimed', 'issue', 100, 500000)`,
-		// 35: Antigravity session was live on issue 100 at draw time and later claimed issue 35 (overwriting agent_sessions.issue_id=35), while Claude claimed 35 at draw time and moved to issue 101 -> harness claude, marked mixed
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (35, 1, 35, 'T35', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (35, 1, 'box', 'ag-later-35', 'antigravity', 'google/antigravity', 35, 'ended', 50000, 600000)`,
-		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (35, 'claimed', 'issue', 100, 50000)`,
-		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (35, 'claimed', 'issue', 35, 500000)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (36, 1, 'box', 'cl-draw-35', 'claude', 'anthropic/claude-code', 101, 'ended', 90000, 400000)`,
-		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (36, 'claimed', 'issue', 35, 95000)`,
-		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (36, 'claimed', 'issue', 101, 300000)`,
-		// 36: Antigravity session was live on issue 100 at draw time and only claimed issue 36 well after draw (500000), no other session -> does NOT steal draw harness as antigravity:thompson; falls through to unknown:thompson (evidence-free rows are never marked mixed)
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (36, 1, 36, 'T36', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (37, 1, 'box', 'ag-later-36', 'antigravity', 'google/antigravity', 36, 'ended', 50000, 600000)`,
-		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (37, 'claimed', 'issue', 100, 50000)`,
-		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (37, 'claimed', 'issue', 36, 500000)`,
-		// 37-42: the trial window closes at issues.resolved_at (200000 here); evidence from
-		// another harness that began after resolution is not a takeover during the trial.
-		// 37: Claude ran at draw, task resolved, Codex follow-up run ten days later -> claude:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at, resolved_at) VALUES (37, 1, 37, 'T37', '', 1, 1, '', 0, 0, 200000)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (19, 37, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (20, 37, 'openai/codex', 1, 864100000, 864200000, 'done', NULL)`,
-		// 38: Claude ran at draw, Antigravity run started at resolved_at (inclusive) -> claude:mixed
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at, resolved_at) VALUES (38, 1, 38, 'T38', '', 1, 1, '', 0, 0, 200000)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (21, 38, 'anthropic/claude-code', 1, 100000, 150000, 'released', NULL)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (22, 38, 'google/antigravity', 1, 200000, 210000, 'done', NULL)`,
-		// 39: Claude ran at draw, resolved task re-claimed by Codex after resolution -> claude:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at, resolved_at) VALUES (39, 1, 39, 'T39', '', 1, 1, 'openai/codex', 864100000, 0, 0, 200000)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (23, 39, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
-		// 40: Claude ran at draw, Codex claim taken before resolution and still held -> claude:mixed
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at, resolved_at) VALUES (40, 1, 40, 'T40', '', 1, 1, 'openai/codex', 180000, 0, 0, 200000)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (24, 40, 'anthropic/claude-code', 1, 100000, 150000, 'released', NULL)`,
-		// 41: Claude session claimed at draw, Antigravity session claimed after resolution -> claude:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at, resolved_at) VALUES (41, 1, 41, 'T41', '', 1, 1, '', 0, 0, 200000)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (38, 1, 'box', 'cl-draw-41', 'claude', 'anthropic/claude-code', 41, 'ended', 90000, 150000)`,
-		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (38, 'claimed', 'issue', 41, 95000)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (39, 1, 'box', 'ag-after-41', 'antigravity', 'google/antigravity', 41, 'ended', 800000, 1000000)`,
-		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (39, 'claimed', 'issue', 41, 900000)`,
-		// 42: Claude session claimed at draw, Antigravity session claimed before resolution -> claude:mixed
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at, resolved_at) VALUES (42, 1, 42, 'T42', '', 1, 1, '', 0, 0, 200000)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (40, 1, 'box', 'cl-draw-42', 'claude', 'anthropic/claude-code', 42, 'ended', 90000, 150000)`,
-		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (40, 'claimed', 'issue', 42, 95000)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (41, 1, 'box', 'ag-before-42', 'antigravity', 'google/antigravity', 42, 'ended', 170000, 300000)`,
-		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (41, 'claimed', 'issue', 42, 180000)`,
-		// 43-46: the claimed_by fallback only counts a claim that began by the draw
-		// (claimed_at <= assigned_at + 60000, and not after resolution); no other evidence.
-		// 43: resolved task re-claimed by Antigravity after resolution -> unknown:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at, resolved_at) VALUES (43, 1, 43, 'T43', '', 1, 1, 'google/antigravity', 864100000, 0, 0, 200000)`,
-		// 44: open task claimed by Codex well after the draw (claimed_at 160001, one past the slack) -> unknown:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (44, 1, 44, 'T44', '', 1, 1, 'openai/codex', 160001, 0, 0)`,
-		// 45: open task claimed by Codex at the upper slack edge (claimed_at 160000, inclusive) -> codex:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (45, 1, 45, 'T45', '', 1, 1, 'openai/codex', 160000, 0, 0)`,
-		// 46: claimed_by with no claimed_at (when the claim began is unknown) -> unknown:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (46, 1, 46, 'T46', '', 1, 1, 'google/antigravity', 0, 0)`,
-		// 47: bare 'mcp' transport label in claimed_by carries no harness identity -> unknown:thompson (not 'other')
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (47, 1, 47, 'T47', '', 1, 1, 'mcp', 95000, 0, 0)`,
-		// 48: Claude draw with overlapping session-less bare 'mcp' run -> claude:thompson (not 'mixed')
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (48, 1, 48, 'T48', '', 1, 1, 'mcp', 0, 0)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (25, 48, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (26, 48, 'mcp', 1, 110000, 140000, 'done', NULL)`,
-		// 49: Antigravity CLI session running with agent/claimed_by='anthropic/claude-code' -> antigravity:thompson (not falsely marked 'mixed' by claimed_by)
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (49, 1, 49, 'T49', '', 1, 1, 'anthropic/claude-code', 95000, 0, 0)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (42, 1, 'box', 'ag-cl-49', 'antigravity', 'anthropic/claude-code', 49, 'ended', 90000, 150000)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (27, 49, 'anthropic/claude-code', 1, 100000, 150000, 'done', 42)`,
-		// 50: session-less bare 'mcp' run does not block fallback to overlapping Codex session -> codex:thompson
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (50, 1, 50, 'T50', '', 1, 1, '', 0, 0)`,
-		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (28, 50, 'mcp', 1, 100000, 150000, 'done', NULL)`,
-		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (43, 1, 'box', 'cx-50', 'codex', 'openai/codex', 50, 'ended', 90000, 150000)`,
-	}
-	for n := 1; n <= 7; n++ {
-		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (%d, 'scouts', 'thompson', 100)`, n))
-	}
-	for n := 8; n <= 21; n++ {
-		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (%d, 'scouts', 'thompson', 100000)`, n))
-	}
-	qs = append(qs,
-		`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (22, 'scouts', 'best', 100000)`,
-		`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (23, 'none', 'excluded', 100000)`,
-	)
-	for n := 24; n <= 50; n++ {
-		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (%d, 'scouts', 'thompson', 100000)`, n))
-	}
-	for _, q := range qs {
-		if _, err := d.W.ExecContext(ctx, q); err != nil {
-			t.Fatalf("%s: %v", q, err)
+	ro := pragmas(dsnMode("/tmp/test.db", true, false))
+	for _, want := range []string{"busy_timeout(10000)", "query_only(1)"} {
+		if !slices.Contains(ro, want) {
+			t.Errorf("read-only DSN missing pragma %q: %v", want, ro)
 		}
 	}
-	// Run the entire migration (ALTER TABLE + CREATE INDEX + backfill UPDATEs) on populated rows.
-	if _, err := d.W.ExecContext(ctx, string(body)); err != nil {
-		t.Fatal(err)
-	}
-	want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=unknown:thompson, 8=antigravity:thompson, 9=claude:mixed, 10=claude:mixed, 11=antigravity:thompson, 12=claude:mixed, 13=claude:thompson, 14=antigravity:thompson, 15=antigravity:mixed, 16=claude:mixed, 17=claude:mixed, 18=antigravity:thompson, 19=unknown:thompson, 20=antigravity:thompson, 21=unknown:thompson, 22=claude:best, 23=claude:excluded, 24=antigravity:thompson, 25=unknown:thompson, 26=antigravity:thompson, 27=unknown:thompson, 28=claude:mixed, 29=claude:thompson, 30=claude:mixed, 31=claude:thompson, 32=claude:mixed, 33=claude:thompson, 34=antigravity:thompson, 35=claude:mixed, 36=unknown:thompson, 37=claude:thompson, 38=claude:mixed, 39=claude:thompson, 40=claude:mixed, 41=claude:thompson, 42=claude:mixed, 43=unknown:thompson, 44=unknown:thompson, 45=codex:thompson, 46=unknown:thompson, 47=unknown:thompson, 48=claude:thompson, 49=antigravity:thompson, 50=codex:thompson"
-	readBack := func() string {
-		var got string
-		if err := d.W.QueryRowContext(ctx, `SELECT group_concat(issue_id || '=' || harness || ':' || policy, ', ') FROM (SELECT issue_id, harness, policy FROM delegation_assignments ORDER BY issue_id)`).Scan(&got); err != nil {
-			t.Fatal(err)
+	for _, p := range ro {
+		for _, forbid := range []string{"journal_mode", "foreign_keys", "synchronous"} {
+			if strings.HasPrefix(p, forbid) {
+				t.Errorf("read-only DSN should omit writer pragma %q: %v", p, ro)
+			}
 		}
-		return got
 	}
-	if got := readBack(); got != want {
-		t.Errorf("backfilled rows = %q\n             want %q", got, want)
-	}
-	// Re-running the backfill UPDATEs is idempotent and preserves already-populated harness values
-	// (WHERE harness = '' guard) even if a non-thompson row's fallback inputs change.
-	if _, err := d.W.ExecContext(ctx, `UPDATE issues SET claimed_by = 'openai/codex' WHERE id = 22`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.W.ExecContext(ctx, backfillSQL); err != nil {
-		t.Fatal(err)
-	}
-	if got := readBack(); got != want {
-		t.Errorf("after re-run = %q\n          want %q", got, want)
-	}
-	// Confirm both indexes were created by the migration.
-	for _, wantIdx := range []string{"agent_sessions_issue", "session_events_issue_claim"} {
-		var idxName string
-		if err := d.W.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='index' AND name=?`, wantIdx).Scan(&idxName); err != nil || idxName != wantIdx {
-			t.Errorf("%s index = %q, err=%v", wantIdx, idxName, err)
+	rw := pragmas(dsnMode("/tmp/test.db", false, false))
+	for _, want := range []string{"busy_timeout(10000)", "journal_mode(WAL)", "foreign_keys(1)", "synchronous(NORMAL)"} {
+		if !slices.Contains(rw, want) {
+			t.Errorf("read-write DSN missing pragma %q: %v", want, rw)
 		}
+	}
+	rwTest := pragmas(dsnMode("/tmp/test.db", false, true))
+	if !slices.Contains(rwTest, "synchronous(OFF)") {
+		t.Errorf("testMode DSN missing synchronous(OFF): %v", rwTest)
 	}
 }

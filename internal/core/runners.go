@@ -12,9 +12,9 @@ import (
 	"time"
 	"unicode"
 
-	"git.jmann.me/claude/waypoint/internal/sandbox"
-
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/sandbox"
 )
 
 const (
@@ -92,6 +92,10 @@ const FeatureAutopilot = "autopilot"
 // own in tmux, and tmux is there (WP-ADR72).
 const FeatureAutopilotStart = "autopilot_start"
 
+// FeatureAutopilotT3: the runner's wp can start a T3 Code thread for autopilot
+// (t3 CLI is installed, WP-2241).
+const FeatureAutopilotT3 = "autopilot_t3"
+
 // FeatureAudit: the runner's wp runs audit jobs, with the change's diff in
 // the prompt (WP-348), a period's start found from a time and the diff
 // limited to paths (WP-548). A wp from before WP-548 says "audit" and would
@@ -154,7 +158,7 @@ const FeatureTieredHelpers = "tiered_helpers"
 // server via want_drain / hold_drain on POST /api/v1/runner/poll (WP-2154).
 const FeatureStaggerDrain = "stagger_drain"
 
-var runnerFeatures = []string{FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain}
+var runnerFeatures = []string{FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -627,6 +631,30 @@ func launchesSession(kind string) bool {
 	return kind == JobAutopilot || kind == JobAutopilotStart || kind == JobSession
 }
 
+// ErrRunnerRemoved means a polling runner's row does not exist for the caller
+// (deleted in Waypoint or not owned by them). Mapped to HTTP 404 with JSON
+// code "runner_removed" so current runners distinguish confirmed removal from
+// transient/proxy 404s, pre-change runners still stop on 404, and non-owners
+// cannot distinguish missing IDs from other users' runners (WP-2227).
+var ErrRunnerRemoved = kernel.NotFound("runner")
+
+// pollRunnerByID loads a polling runner owned by ownerID, mapping a missing or
+// foreign row to ErrRunnerRemoved while letting transient DB/context errors
+// propagate untouched (WP-2227).
+func (s *Service) pollRunnerByID(ctx context.Context, id, ownerID int64) (*Runner, error) {
+	r, err := s.runnerByID(ctx, s.db.R, id)
+	if err != nil {
+		if errors.Is(err, kernel.ErrNotFound) {
+			return nil, ErrRunnerRemoved
+		}
+		return nil, err
+	}
+	if r.Owner.ID != ownerID {
+		return nil, ErrRunnerRemoved
+	}
+	return r, nil
+}
+
 // Poll holds up to 30 seconds for a job this runner may take. It is also
 // the heartbeat: a runner that polled in the last 90 seconds is online.
 func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (*RunnerWork, error) {
@@ -636,15 +664,15 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 	if err := runnerActor(actor); err != nil {
 		return nil, err
 	}
-	r, err := s.runnerByID(ctx, s.db.R, in.Runner)
-	if err != nil || r.Owner.ID != actor.User.ID {
-		return nil, notFound("runner")
+	r, err := s.pollRunnerByID(ctx, in.Runner, actor.User.ID)
+	if err != nil {
+		return nil, err
 	}
 	if err := s.runnerSeen(ctx, actor, r, in); err != nil {
 		return nil, err
 	}
 	if in.CLIs != nil {
-		if r, err = s.runnerByID(ctx, s.db.R, r.ID); err != nil {
+		if r, err = s.pollRunnerByID(ctx, r.ID, actor.User.ID); err != nil {
 			return nil, err
 		}
 	}
@@ -679,7 +707,7 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 	for first := true; ; first = false {
 		wake := s.runnerWake()
 		if !first {
-			if r, err = s.runnerByID(ctx, s.db.R, r.ID); err != nil {
+			if r, err = s.pollRunnerByID(ctx, r.ID, actor.User.ID); err != nil {
 				return nil, err
 			}
 			supportsStagger = slices.Contains(r.Features, FeatureStaggerDrain)
@@ -907,8 +935,14 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 	if n.kind == JobReview && !slices.Contains(r.Features, FeatureConfine) {
 		return false
 	}
-	if n.kind == JobAutopilotStart && !slices.Contains(r.Features, FeatureAutopilotStart) {
-		return false
+	if n.kind == JobAutopilotStart {
+		req := FeatureAutopilotStart
+		if n.feature != "" {
+			req = n.feature
+		}
+		if !slices.Contains(r.Features, req) {
+			return false
+		}
 	}
 	if n.kind == JobAutopilot && !slices.Contains(r.Features, FeatureAutopilot) {
 		return false
@@ -943,18 +977,18 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 	return true
 }
 
-// claimOrder is the queue a runner takes from, in turn: the rounds of
-// urgent pull requests (WP-686), then the rounds at the front of a merge
-// line, which claimRunnerJob takes by frontRounds, not from this list
-// (WP-1618, WP-ADR149), every kind but audits, then audits of pull
-// requests, then the other audits. Each lists its jobs oldest first; the
-// parameters are the owner, the runner, JobAudit, auditSource, the id to
-// start after and a page size.
+// claimOrder is the queue a runner takes from, in turn: the rounds and audits
+// of urgent pull requests and urgent pre-PR tasks/branches (WP-686, WP-2287),
+// then the rounds at the front of a merge line, which claimRunnerJob takes by
+// frontRounds, not from this list (WP-1618, WP-ADR149), every non-audit kind,
+// then non-urgent audits of pull requests, then the other audits. Each lists
+// its jobs oldest first; the parameters are the owner, the runner, JobAudit,
+// auditSource, the id to start after and a page size.
 const claimUrgent = 0
 
 var claimOrder = []string{
 	claimUrgent: `SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
-		AND kind != ?3 AND ` + urgentRoundJob + ` AND id > ?5 ORDER BY id LIMIT ?6`,
+		AND ` + urgentJob + ` AND id > ?5 ORDER BY id LIMIT ?6`,
 	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
 		AND kind != ?3 AND id > ?5 ORDER BY id LIMIT ?6`,
 	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
@@ -1079,11 +1113,12 @@ func (s *Service) frontRounds(ctx context.Context, r *Runner, lanes []string) ([
 }
 
 // claimRunnerJob takes the oldest queued job of the runner's owner that
-// this runner may run, atomically. The round of an urgent pull request
-// goes first, then the round of a pull request at the front of its merge
+// this runner may run, atomically. Rounds and audits of urgent pull requests
+// (and audits of urgent pre-PR tasks/branches, WP-2287) go first, then the
+// round of a pull request at the front of its merge
 // line, the line served least recently first (frontRounds): a round of a
 // pull request further back must not hold up the one the line waits for
-// (WP-1618, WP-ADR149). Audits come after every other kind, and
+// (WP-1618, WP-ADR149). Non-urgent audits come after every other kind, and
 // an audit of a pull request before other audits: those are background
 // reads, and a batch of them queued at once would otherwise hold the runner
 // for hours while babysit rounds, autopilot steps, sessions and the audit a

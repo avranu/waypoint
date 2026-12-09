@@ -14,6 +14,8 @@ func (s *Server) babysitRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/pulls/{id}/babysit", a(s.startBabysit))
 	mux.HandleFunc("DELETE /api/v1/pulls/{id}/babysit", a(s.stopBabysit))
 	mux.HandleFunc("GET /api/v1/pulls/{id}/todo", a(s.pullTodo))
+	mux.HandleFunc("GET /api/v1/pulls/{id}/churn", a(s.pullChurn))
+	mux.HandleFunc("POST /api/v1/pulls/{id}/diagnose", a(s.diagnosePull))
 	mux.HandleFunc("GET /api/v1/babysit/rounds", a(s.babysitRounds))
 	mux.HandleFunc("POST /api/v1/review-comments/ack", a(s.ackComments))
 	mux.HandleFunc("POST /api/v1/review-comments/fixed", a(s.fixedComments))
@@ -61,6 +63,26 @@ func (s *Server) pullTodo(w http.ResponseWriter, r *http.Request) (any, error) {
 		return nil, err
 	}
 	return s.svc.PRWorkPacket(r.Context(), actorFrom(r), id)
+}
+
+func (s *Server) pullChurn(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	return s.svc.PRChurn(r.Context(), actorFrom(r), id)
+}
+
+func (s *Server) diagnosePull(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	var in core.PRDiagnosisInput
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	return s.svc.RecordPRDiagnosis(r.Context(), actorFrom(r), id, in)
 }
 
 func (s *Server) ackComments(w http.ResponseWriter, r *http.Request) (any, error) {

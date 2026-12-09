@@ -3,6 +3,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -444,5 +445,66 @@ func TestRunnerGatewayBodyCapIsTheJobs(t *testing.T) {
 	// Past the job's limit and the prompt's room: cut off before it is read.
 	if code, b := upload(64<<20 + core.GatewayPromptMax + 2<<20); code != 400 || !strings.Contains(b, "too large") {
 		t.Errorf("a body past the job's limit: %d %.200s", code, b)
+	}
+}
+
+// WP-2227: POST /api/v1/runner/poll returns HTTP 404 with code "runner_removed"
+// both when the runner row was deleted and when polled by another user (uniform
+// response: preserves pre-change 404 runner shutdown and avoids an ID existence
+// oracle, while distinguishing Waypoint removal from proxy 404s).
+func TestRunnerPollRemovedReturnsCode(t *testing.T) {
+	ts, svc := setup(t)
+	ctx := context.Background()
+	mk := func(name string, admin bool) (*core.Actor, *client) {
+		u, err := svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{Username: name, Email: name + "@example.com", Password: "correct horse battery", IsAdmin: admin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := &core.Actor{User: u}
+		tok, _, err := svc.CreateToken(ctx, a, core.TokenSpec{Name: "runner"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a, &client{t: t, base: ts.URL, http: http.DefaultClient, token: tok}
+	}
+	robin, rc := mk("robin", true)
+	_, bc := mk("bob", false)
+
+	r, err := svc.RegisterRunner(ctx, robin, core.RunnerRegistration{Name: "runner1", Hostname: "runner1", OS: "linux", Arch: "amd64", Version: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Cross-user poll returns identical 404 + code "runner_removed" (no existence oracle).
+	otherCode, otherRaw := bc.do("POST", "/api/v1/runner/poll", map[string]any{"runner": r.ID, "wait": 0})
+	var body map[string]string
+	_ = json.Unmarshal(otherRaw, &body)
+	if otherCode != http.StatusNotFound || body["code"] != "runner_removed" || body["error"] != core.ErrRunnerRemoved.Error() {
+		t.Fatalf("bob polling robin's runner: %d %s", otherCode, otherRaw)
+	}
+
+	// Delete the runner and poll again -> identical 404 + code "runner_removed".
+	if err := svc.DeleteRunner(ctx, robin, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	delCode, delRaw := rc.do("POST", "/api/v1/runner/poll", map[string]any{"runner": r.ID, "wait": 0})
+	if delCode != otherCode || string(delRaw) != string(otherRaw) {
+		t.Fatalf("deleted poll (%d %s) differs from cross-user poll (%d %s)", delCode, delRaw, otherCode, otherRaw)
+	}
+
+	// Missing runner job log & finish return 404 + code "runner_job_not_found".
+	for _, tc := range []struct {
+		path string
+		body map[string]any
+	}{
+		{"/api/v1/runner/jobs/999999/log", map[string]any{"offset": 0, "text": "x"}},
+		{"/api/v1/runner/jobs/999999/finish", map[string]any{"state": "done"}},
+	} {
+		code, raw := rc.do("POST", tc.path, tc.body)
+		var b map[string]string
+		_ = json.Unmarshal(raw, &b)
+		if code != http.StatusNotFound || b["code"] != "runner_job_not_found" || b["error"] != core.ErrRunnerJobNotFound.Error() {
+			t.Fatalf("%s missing job: got %d %s, want 404 code=runner_job_not_found", tc.path, code, raw)
+		}
 	}
 }

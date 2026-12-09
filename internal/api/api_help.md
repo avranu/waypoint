@@ -243,6 +243,8 @@ POST /autopilot/sessions/{id}/start.
                                       limits off until then, a past time back on
     GET  /autopilot/review-models     what review_model can be: {modes, gateway, runners} as {value, label,
                                       note}, and the default brief (default_text, max_text) (WP-1320)
+    GET  /autopilot/models            what autopilot task model can be: {default_model, t3, tmux} as
+                                      {value, label, note, surface, quota_pool, available} (WP-2241)
     PUT  /autopilot/projects/{key} {"enabled","limits","merge","reset"}   one project's (limits it
                                       doesn't set inherit your defaults)
     POST /autopilot/steps/{id}/stop|now   stop what it was about to do with a session, or do it now
@@ -1201,9 +1203,10 @@ an agent). Only the owner's work runs on a runner. Jobs: `command`, `apply`, `ag
     POST /runner/poll            {runner, running[ids], free, clis?, wait?}
                                   → {job, cancel[ids], server_version}
         held up to 30 s for a job this runner may take (claimed atomically; in this order:
-        the rounds of ci-urgent pull requests, then the round of the pull request at the
-        front of each merge line, the line served least recently first, then every other
-        kind oldest first, then audits); also the
+        the rounds and audits of ci-urgent pull requests and audits of ci-urgent pre-PR
+        tasks/branches, then the round of the pull request at the front of each merge line,
+        the line served least recently first, then every other non-audit kind oldest first,
+        then non-urgent pull request audits, then other audits); also the
         heartbeat: polled in the last 90 s = online. job = {id, kind, title, input, timeout,
         token?}: token is the job's own agent token (autopilot, and agent jobs that may run
         commands), deleted when the job ends; never hand the runner's token to a job;
@@ -1212,11 +1215,16 @@ an agent). Only the owner's work runs on a runner. Jobs: `command`, `apply`, `ag
         that it doesn't list in running are failed as lost. server_version is the server's
         version: a runner on a release build that differs replaces its binary at once
         (/cli/wp-OS-ARCH, checked against /cli/SHA256SUMS), restarts on it when no job
-        is running, and takes no new jobs after waiting 15 minutes for that
+        is running, and takes no new jobs after waiting 15 minutes for that.
+        404 {"error":"runner not found","code":"runner_removed"} when the runner row was
+        deleted or belongs to another user (distinguished from proxy 404s)
     POST /runner/jobs/{id}/log   {offset, text} → {size, cancel, truncated}
         append output; offset (bytes) makes a resent chunk harmless; 1 MB kept per job;
-        cancel true = stop the job
+        cancel true = stop the job; 404 {"error":"job not found","code":"runner_job_not_found"}
+        when the job is absent or belongs to another user
     POST /runner/jobs/{id}/finish  {state: done|failed|cancelled, exit_code, result, error}
+        404 {"error":"job not found","code":"runner_job_not_found"} when the job is absent
+        or belongs to another user
     POST /runner/jobs/{id}/gateway  multipart/form-data: prompt (text), repo (the checkout as
         .tar.gz, up to the gateway's limit: 20 MiB, or what its key says; a proxy in front
         of Waypoint should allow that plus about 2 MB) → the task. An audit job whose model is gateway/…: Waypoint

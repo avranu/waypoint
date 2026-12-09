@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -186,6 +187,52 @@ func checkAnswer(schema map[string]any, raw json.RawMessage) error {
 	return checkValue(sch, v, "the answer")
 }
 
+// unwrapAnswer unwraps a single-key wrapper object (such as {"result": {...}})
+// when the raw answer didn't fit schema directly, the wrapper key is not a
+// declared property of schema, and the inner object passes checkAnswer.
+func unwrapAnswer(schema map[string]any, raw json.RawMessage) (json.RawMessage, bool) {
+	if schema == nil {
+		return nil, false
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil || len(m) != 1 {
+		return nil, false
+	}
+	props, _ := schema["properties"].(map[string]any)
+	for k, inner := range m {
+		if _, declared := props[k]; declared {
+			return nil, false
+		}
+		trimmed := bytes.TrimSpace(inner)
+		if !bytes.HasPrefix(trimmed, []byte("{")) {
+			return nil, false
+		}
+		if checkAnswer(schema, trimmed) == nil {
+			return trimmed, true
+		}
+	}
+	return nil, false
+}
+
+// objectKeysDetail names the keys present in a rejected JSON object (never its
+// values), so bad_output logs show what shape the model returned.
+func objectKeysDetail(val map[string]any) string {
+	if len(val) == 0 {
+		return " (got empty object)"
+	}
+	keys := make([]string, 0, len(val))
+	for k := range val {
+		keys = append(keys, excerpt(k, 40))
+	}
+	slices.Sort(keys)
+	suffix := ""
+	if len(keys) > 8 {
+		keys = keys[:8]
+		suffix = ", …"
+	}
+	return " (got keys: " + strings.Join(keys, ", ") + suffix + ")"
+}
+
 // answerMayOmit names properties a model may leave out of an answer
 // although the schema lists them as required: strict structured output
 // needs every property in required, but a model on plain JSON mode that
@@ -237,7 +284,7 @@ func checkValue(schema, v any, at string) error {
 		for _, r := range req {
 			if name, _ := r.(string); name != "" {
 				if _, has := val[name]; !has && !answerMayOmit[name] && !nullable(sch, name) {
-					return fmt.Errorf("%s lacks %q", at, name)
+					return fmt.Errorf("%s lacks %q%s", at, name, objectKeysDetail(val))
 				}
 			}
 		}
@@ -300,6 +347,10 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 	var attempts []ModelAttempt
 	var last error
 	var spent *aiWaitError
+	routeBatch := -1
+	var routeExcluded []string
+	sameModelRetried := -1
+	retryNote := ""
 	for i := 0; i < len(chain); i++ {
 		cm := chain[i]
 		if err := ctx.Err(); err != nil {
@@ -366,9 +417,21 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 		}
 		asked := append([]string{model}, fallbacks...)
 		names := strings.Join(asked, ",")
+		if at[0] != routeBatch {
+			routeBatch = at[0]
+			routeExcluded = nil
+		}
+		retrying := len(routeExcluded) > 0 || sameModelRetried == at[0]
+		callSystem := system
+		if retryNote != "" {
+			callSystem = system + retryNote
+			retryNote = ""
+		}
 		if p.ID == gwID {
 			if w := s.askParked(p.ID, names, priorityOf(ctx)); w != nil && (!isReask(ctx) || priorityOf(ctx) == prioritySurplus) {
-				attempts = append(attempts, unresolved...)
+				if !retrying {
+					attempts = append(attempts, unresolved...)
+				}
 				attempts = append(attempts, ModelAttempt{Model: model, Outcome: "rate_limit", Error: w.Error()})
 				last, spent = w, w
 				continue
@@ -394,23 +457,34 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 		}
 		if exID == 0 || p.ID != exID {
 			cctx = withoutGatewayExclude(cctx)
+		} else if len(routeExcluded) > 0 {
+			cctx = withGatewayExcludeExact(cctx, routeExcluded)
 		}
 		var raw json.RawMessage
 		var served string
 		if useTools {
-			raw, served, err = tl.CompleteWithTools(withNoToolSystem(cctx, system), p, model, fallbacks, cmp(tc.toolSystem, system), prompt, schema, tc.tools, tc.exec)
+			raw, served, err = tl.CompleteWithTools(withNoToolSystem(cctx, callSystem), p, model, fallbacks, cmp(tc.toolSystem, callSystem), prompt, schema, tc.tools, tc.exec)
 		} else if len(fallbacks) > 0 {
-			raw, served, err = gw.CompleteWithFallbacks(cctx, p, model, fallbacks, system, prompt, schema)
+			raw, served, err = gw.CompleteWithFallbacks(cctx, p, model, fallbacks, callSystem, prompt, schema)
 		} else {
-			raw, served, err = s.LLM.Complete(cctx, p, model, system, prompt, schema)
+			raw, served, err = s.LLM.Complete(cctx, p, model, callSystem, prompt, schema)
 		}
 		cancel()
-		attempts = append(attempts, unresolved...)
+		if !retrying {
+			attempts = append(attempts, unresolved...)
+		}
 		if err == nil {
 			if verr := checkAnswer(schema, raw); verr != nil {
-				err = &badOutputError{verr}
-			} else if uerr := json.Unmarshal(raw, out); uerr != nil {
-				err = &badOutputError{uerr}
+				if inner, ok := unwrapAnswer(schema, raw); ok {
+					raw = inner
+				} else {
+					err = &badOutputError{verr}
+				}
+			}
+			if err == nil {
+				if uerr := json.Unmarshal(raw, out); uerr != nil {
+					err = &badOutputError{uerr}
+				}
 			}
 		}
 		if served != "" {
@@ -456,9 +530,24 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 			}
 			s.log.WarnContext(ctx, "model failed; trying the next", "model", model, "outcome", a.Outcome, "err", err)
 			var be *badOutputError
-			if k := slices.Index(asked, served); errors.As(err, &be) && k >= 0 && len(fallbacks) > 0 {
-				i = at[k]
-				continue
+			if errors.As(err, &be) {
+				if k := slices.Index(asked, served); k >= 0 && len(fallbacks) > 0 {
+					i = at[k]
+					continue
+				}
+				if exID != 0 && p.ID == exID && served != "" && !slices.Contains(asked, served) &&
+					len(routeExcluded) < maxBadOutputRouteRetries &&
+					!slices.Contains(routeExcluded, served) && !slices.Contains(gatewayExcludeOf(ctx), served) {
+					routeExcluded = append(routeExcluded, served)
+					i = at[0] - 1
+					continue
+				}
+				if !useTools && len(routeExcluded) == 0 && i+1 == len(chain) && sameModelRetried != at[0] {
+					sameModelRetried = at[0]
+					retryNote = "\nYour previous reply did not match the required JSON schema (" + be.err.Error() + "). Reply with only a raw JSON object containing every required key at the top level."
+					i = at[0] - 1
+					continue
+				}
 			}
 			if len(fallbacks) > 0 && p.ID == gwID && (a.Outcome == "quota" || a.Outcome == "rate_limit" || a.Outcome == "server" || a.Outcome == "unavailable") {
 				for i+1 < len(chain) && chain[i+1].CLI == "" && chain[i+1].ProviderID == p.ID && !chain[i+1].Paid {
@@ -492,6 +581,10 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 // maxCallsPerRequest bounds the time one chain request may take, in
 // multiples of the per-call timeout, however many fallbacks it names.
 const maxCallsPerRequest = 3
+
+// maxBadOutputRouteRetries bounds how many route-chosen models a gateway route
+// entry excludes and retries after bad_output (WP-2243).
+const maxBadOutputRouteRetries = 2
 
 // attemptSummary says in a few words how a pass of models failed, e.g.
 // "rate limited (3), server errors (2)". It names outcomes and counts only,

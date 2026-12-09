@@ -28,6 +28,7 @@ type autopilotJob struct {
 	Title    string `json:"title"`
 	Done     string `json:"done"`
 	Agent    string `json:"agent"`
+	Model    string `json:"model,omitempty"`
 	Step     int64  `json:"step"`
 	// Prompt is the template to paste (WP-308), core.AutopilotJob's; empty
 	// from a server that sends none: defaultAutopilotPrompt.

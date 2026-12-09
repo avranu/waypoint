@@ -2900,6 +2900,7 @@ func (s *Service) expireChecks(ctx context.Context) {
 			s.log.WarnContext(ctx, "cancel a round's check past its patience", "audit", id, "err", err)
 		}
 	}
+	s.reviveHeldRounds(ctx)
 	s.shipSettledRounds(ctx)
 }
 
@@ -3202,6 +3203,9 @@ func nextRoundBeforePR(bp beforePR, prev *beforePR, byWaypoint bool, auditHead, 
 			next.Draft, next.Ready = prev.Draft, prev.Ready
 		}
 		next.Urgent = next.Urgent || prev.Urgent
+		if next.PRID == 0 {
+			next.PRID = prev.PRID
+		}
 		if next.Asked == "" {
 			next.Asked = prev.Asked
 		}

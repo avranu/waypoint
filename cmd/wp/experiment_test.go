@@ -13,6 +13,7 @@ import (
 // arm: the next_brief experiment's "none" prints no brief.
 func TestNextDoesTheBriefArm(t *testing.T) {
 	s := newSessionEnv(t)
+	t.Setenv("WP_NO_BRIEF", "")
 	t.Setenv("WP_TASK", "")
 	t.Setenv("CLAUDECODE", "")
 	commitFiles(t, s.repo, map[string]string{"core/merge.go": briefMergeGo, "README.md": "# App\n"})

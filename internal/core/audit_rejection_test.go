@@ -285,19 +285,225 @@ func TestHelperPanelFindingCountsAsHaikus(t *testing.T) {
 	}
 }
 
-// Nothing is known of a finder outside the ordered families (an audit of
-// another provider), so it counts as the strongest family (WP-1825).
+// Nothing is known of a finder outside the ordered families, so it counts as
+// the strongest family (WP-1825, WP-2228).
 func TestOtherFamilyFindingTakesTheStrongestFamily(t *testing.T) {
-	re := newRejectionEnv(t, "cursor/grok-4.7-high")
+	re := newRejectionEnv(t, "opencode/muse-spark-1.3")
 	err := re.reject(re.session("claude-opus-5-5", "max"), 1, "a.go:1")
 	if err == nil || !strings.Contains(err.Error(), "only fable or mythos may reject") {
-		t.Fatalf("opus against grok's finding: %v", err)
+		t.Fatalf("opus against unranked finding: %v", err)
 	}
 	if err := re.reject(re.session("claude-fable-5-2", ""), 1, "a.go:1"); err != nil {
 		t.Fatal(err)
 	}
 	if f := re.finding(1); !strings.HasPrefix(f.DecidedStrength, "at_least: ") {
 		t.Errorf("strength = %q", f.DecidedStrength)
+	}
+}
+
+func TestRankedNonClaudeModelsEnforceStrengthAndEffort(t *testing.T) {
+	re := newRejectionEnv(t, "cursor/grok-4.7-high")
+	// gemini-4-neon-high (Tier 3) can reject grok-4.7-high (Tier 2).
+	if err := re.reject(re.session("gemini-4-neon-high", ""), 1, "a.go:1"); err != nil {
+		t.Fatalf("gemini-4-neon-high against grok-4.7-high: %v", err)
+	}
+	if f := re.finding(1); f.DecidedModel != "gemini-4-neon-high" || f.DecidedEffort != "high" {
+		t.Errorf("finding 1 = %+v", f)
+	}
+	// gemini-4-carbon-low (Tier 2, low) cannot reject grok-4.7-high (Tier 2, high).
+	if err := re.reject(re.session("gemini-4-carbon-low", ""), 2, "b.go:2"); err == nil || !strings.Contains(err.Error(), "low effort is below high") {
+		t.Fatalf("gemini-4-carbon-low against grok-4.7-high: err = %v", err)
+	}
+	// gemini-3.8-flash-high (Tier 1) cannot reject grok-4.7-high (Tier 2).
+	if err := re.reject(re.session("gemini-3.8-flash-high", ""), 2, "b.go:2"); err == nil || !strings.Contains(err.Error(), "weaker family") {
+		t.Fatalf("gemini-3.8-flash-high against grok-4.7-high: err = %v", err)
+	}
+	// gpt-5.2-codex (Tier 3) can reject grok-4.7-high (Tier 2).
+	if err := re.reject(re.session("gpt-5.2-codex", ""), 2, "b.go:2"); err != nil {
+		t.Fatalf("gpt-5.2-codex against grok-4.7-high: %v", err)
+	}
+	// Embedded weaker effort in model name is not overridden by a stronger observed effort.
+	lowWithHighObs := re.session("gemini-4-carbon-low", "high")
+	if err := re.reject(lowWithHighObs, 3, "c.go:3"); err == nil || !strings.Contains(err.Error(), "low effort is below high") {
+		t.Fatalf("gemini-4-carbon-low with high observed effort bypassed effort check: err = %v", err)
+	}
+}
+
+func TestNonClaudeSessionModelRegistrationAndSpoofingGuards(t *testing.T) {
+	re := newRejectionEnv(t, "cursor/grok-4.7-high")
+	ag := *re.admin
+	ag.Agent = "google/antigravity"
+
+	modelOf := func(id int64) string {
+		t.Helper()
+		var m string
+		if err := re.s.db.R.QueryRow(`SELECT model FROM agent_sessions WHERE id = ?`, id).Scan(&m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	// 1. A session the CLI headers create (no hooks installed) takes the
+	// model wp read from its transcript, as a SessionStart hook's would be
+	// taken: both come from the agent's own wp (WP-2228). Once known, neither
+	// a header nor a hook can raise it (WP-2036, WP:R-569).
+	sid := re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-cli-1", "devhost", "antigravity", "/repo", "gemini-4-neon-high", "")
+	if sid == 0 {
+		t.Fatal("EnsureCLISessionWithModel returned 0")
+	}
+	if m := modelOf(sid); m != "gemini-4-neon-high" {
+		t.Fatalf("stored model = %q, want gemini-4-neon-high", m)
+	}
+	re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-cli-1", "devhost", "antigravity", "/repo", "claude-fable-5-2", "")
+	for _, event := range []string{"SessionStart", "UserPromptSubmit", "Stop"} {
+		if _, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
+			hook("devhost", "agy-cli-1", event, func(ev *HookEvent) {
+				ev.CLI = "antigravity"
+				ev.Model = "claude-fable-5-2"
+				ev.Prompt = "spoof"
+			}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if m := modelOf(sid); m != "gemini-4-neon-high" {
+		t.Fatalf("upgrade claims raised the model to %q", m)
+	}
+
+	// The CLI headers may register a session before its SessionStart hook
+	// arrives (WP-2228, 3416.1): the hook's model then establishes it, and a
+	// later stronger header claim doesn't raise it.
+	race := re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-race", "devhost", "antigravity", "/repo", "", "")
+	if _, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
+		hook("devhost", "agy-race", "SessionStart", func(ev *HookEvent) {
+			ev.CLI = "antigravity"
+			ev.Model = "gemini-4-carbon-high"
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-race", "devhost", "antigravity", "/repo", "gemini-4-neon-high", "")
+	if m := modelOf(race); m != "gemini-4-carbon-high" {
+		t.Fatalf("header-then-SessionStart session model = %q, want gemini-4-carbon-high", m)
+	}
+
+	ag.Session = sid
+	if err := re.reject(&ag, 1, "a.go:1"); err != nil {
+		t.Fatalf("antigravity gemini-4-neon-high reject grok-4.7-high: %v", err)
+	}
+	if f := re.finding(1); f.DecidedModel != "gemini-4-neon-high" || f.DecidedEffort != "high" {
+		t.Errorf("finding 1 = %+v", f)
+	}
+
+	// 2. Downgrading via EnsureCLISessionWithModel updates model and revokes
+	// rejection authority; trying to upgrade back is refused.
+	re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-cli-1", "devhost", "antigravity", "/repo", "gemini-4-carbon-low", "")
+	if m := modelOf(sid); m != "gemini-4-carbon-low" {
+		t.Fatalf("downgraded model = %q, want gemini-4-carbon-low", m)
+	}
+	re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-cli-1", "devhost", "antigravity", "/repo", "gemini-4-neon-high", "")
+	if m := modelOf(sid); m != "gemini-4-carbon-low" {
+		t.Fatalf("upgrade attempt overwrote model to %q", m)
+	}
+	// A PostModelSwitch (Claude Code's alone) is held to the same rule on
+	// another harness: it can't raise a known model.
+	switchTo := func(model string) {
+		t.Helper()
+		if _, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
+			hook("devhost", "agy-cli-1", "PostModelSwitch", func(ev *HookEvent) {
+				ev.CLI = "antigravity"
+				ev.Model = model
+			}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	switchTo("claude-fable-5-2")
+	if m := modelOf(sid); m != "gemini-4-carbon-low" {
+		t.Fatalf("PostModelSwitch upgrade overwrote model to %q", m)
+	}
+	if err := re.reject(&ag, 2, "b.go:2"); err == nil || !strings.Contains(err.Error(), "low effort is below high") {
+		t.Fatalf("downgraded session still rejected grok-4.7-high: err = %v", err)
+	}
+
+	// 3. Antigravity SessionStart with "auto" (empty) followed by UserPromptSubmit
+	// (PreInvocation) fills the initial model once and records effort.
+	res, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
+		hook("devhost", "agy-hook-1", "SessionStart", func(ev *HookEvent) {
+			ev.CLI = "antigravity"
+			ev.Model = "auto"
+		}),
+		hook("devhost", "agy-hook-1", "UserPromptSubmit", func(ev *HookEvent) {
+			ev.CLI = "antigravity"
+			ev.Model = "gemini-4-neon-high"
+			ev.Prompt = "check findings"
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agHook := *re.admin
+	agHook.Agent, agHook.Session = "google/antigravity", res.Session
+	if err := re.reject(&agHook, 2, "b.go:2"); err != nil {
+		t.Fatalf("antigravity hook SessionStart(auto)->UserPromptSubmit(neon-high) reject: %v", err)
+	}
+
+	// 4. Antigravity session created by Stop (with empty model) STILL cannot
+	// retroactively claim a model via UserPromptSubmit, EnsureCLISessionWithModel,
+	// a PostModelSwitch (Claude Code's alone) or a snapshot's model.
+	resStop, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
+		hook("devhost", "agy-stop-first", "Stop", func(ev *HookEvent) {
+			ev.CLI = "antigravity"
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
+		hook("devhost", "agy-stop-first", "UserPromptSubmit", func(ev *HookEvent) {
+			ev.CLI = "antigravity"
+			ev.Model = "claude-fable-5-2"
+			ev.Prompt = "spoof"
+		}),
+		hook("devhost", "agy-stop-first", "PostModelSwitch", func(ev *HookEvent) {
+			ev.CLI = "antigravity"
+			ev.Model = "claude-fable-5-2"
+		}),
+		hook("devhost", "agy-stop-first", "UserPromptSubmit", func(ev *HookEvent) {
+			ev.CLI = "antigravity"
+			ev.Prompt = "spoof"
+			fable := "claude-fable-5-2"
+			ev.Snapshot = &HookSnapshot{Model: &fable}
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if m := modelOf(resStop.Session); m != "" {
+		t.Fatalf("Stop-first session's model filled with %q", m)
+	}
+	re.s.EnsureCLISessionWithModel(re.ctx, &ag, "agy-stop-first", "devhost", "antigravity", "/repo", "claude-fable-5-2", "")
+	agStop := *re.admin
+	agStop.Agent, agStop.Session = "google/antigravity", resStop.Session
+	if err := re.reject(&agStop, 3, "c.go:3"); err == nil || !strings.Contains(err.Error(), "doesn't know which model") {
+		t.Fatalf("Stop-first antigravity session spoofed model: err = %v", err)
+	}
+
+	// 5. Codex session with explicit effort records effort separately and enforces it.
+	reOpus := newRejectionEnv(t, "claude-opus-5-5-high")
+	codex := *reOpus.admin
+	codex.Agent = "openai/codex"
+	if _, err := reOpus.s.SessionHook(reOpus.ctx, &codex, []HookEvent{
+		hook("devhost", "codex-1", "SessionStart", func(ev *HookEvent) {
+			ev.CLI = "codex"
+			ev.Model = "gpt-5.2-codex"
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	csid := reOpus.s.EnsureCLISessionWithModel(reOpus.ctx, &codex, "codex-1", "devhost", "codex", "/repo", "gpt-5.2-codex", "low")
+	codex.Session = csid
+	if err := reOpus.reject(&codex, 1, "a.go:1"); err == nil || !strings.Contains(err.Error(), "low effort is below high") {
+		t.Fatalf("codex gpt-5.2-codex (low) against opus-5-5-high: err = %v", err)
 	}
 }
 

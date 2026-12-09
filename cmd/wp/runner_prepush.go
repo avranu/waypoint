@@ -60,7 +60,7 @@ func runPrePush(ctx context.Context, run *jobRun, work string, env []string) pre
 	var tail tailBuffer
 	w := &teeWriter{a: run.out, b: &tail}
 	cmd.Stdout, cmd.Stderr = w, w
-	err := runProc(cmd)
+	err := runIsolatedProc(cctx, cmd)
 	r := prePushRun{ran: true, output: tail.String()}
 	var exit *exec.ExitError
 	switch {
@@ -199,7 +199,7 @@ func (p *runnerProc) prePushFix(run *jobRun, in agentJob, path, work string, env
 		}
 		var stderrTail tailBuffer
 		cmd.Stderr = &teeWriter{a: run.out, b: &stderrTail}
-		runErr := runProc(cmd)
+		runErr := runIsolatedProc(ctx, cmd)
 		if lw, ok := cmd.Stdout.(*lineWriter); ok {
 			lw.flush() // the driver reads its answer from the lines
 		}

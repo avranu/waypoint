@@ -14,6 +14,12 @@ import (
 func newSweepEnv(t *testing.T) *apEnv {
 	a := newAPEnv(t)
 	a.personsOwn()
+	if _, err := a.s.SetAutopilot(a.ctx, a.admin, "", AutopilotSettingInput{
+		Limits: AutopilotLimits{Model: ptrOf("claude")},
+		Merge:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	a.runner(a.admin, "box", func(r *RunnerRegistration) {
 		r.Features = []string{FeatureAutopilot, FeatureAutopilotStart}
 		r.CLIs = []RunnerCLI{{Name: "claude"}}
