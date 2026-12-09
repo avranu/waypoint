@@ -884,7 +884,9 @@ func TestCIDoctorLogFallbackWhenPassingHasEvidenceButFailingDoesNot(t *testing.T
 		})
 	}
 	// Job 2 (OnePR #77): 4 passing runs with stored pass rows + 2 failing runs
-	// on PR #77 with NO stored rows. Latest failing task 206 has a log naming TestOnePRLog.
+	// on PR #77 where earlier failing task 205 HAS a stored fail row (TestOld)
+	// but latest failing task 206 has NO stored rows and a log naming TestOnePRLog
+	// (3571.1: must fall back to 206's log, not return stale TestOld).
 	for i := int64(1); i <= 4; i++ {
 		end := now.Add(-time.Duration(8-i) * time.Hour)
 		tid := 200 + i
@@ -903,6 +905,9 @@ func TestCIDoctorLogFallbackWhenPassingHasEvidenceButFailingDoesNot(t *testing.T
 			SHA: "pr77sha", Branch: "pr77", Event: "pull_request",
 			Status: "failure", Started: end.Add(-5 * time.Minute), Updated: end,
 		})
+		if i == 5 {
+			seedDoctorTestEvidence(t, e, f.ID, repo, tid, "pr77sha", "internal/core", "TestOld", "fail", end)
+		}
 	}
 
 	logs := &doctorLogForge{

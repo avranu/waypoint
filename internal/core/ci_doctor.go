@@ -1559,7 +1559,15 @@ func (s *Service) readDoctorTests(ctx context.Context, actor *Actor, cl jobLogRe
 				}
 				res = append(res, re)
 			}
-			if hasEvidence {
+			// For OnePR jobs, use stored evidence only when the latest own
+			// failure itself has stored rows (otherwise fall through to read
+			// its log, preserving WP-586). For unreliable jobs, use stored
+			// evidence across the window whenever the job has any.
+			useEvidence := hasEvidence
+			if j.OnePR > 0 {
+				useEvidence = lfHasEvidence
+			}
+			if useEvidence {
 				minFails := doctorRepeatTestMin
 				if j.OnePR > 0 {
 					minFails = 1
@@ -1788,9 +1796,10 @@ func doctorRepeatTests(res []*doctorRepoEvidence, j *CIDoctorJob, jobKey string,
 	onePROnly := j.OnePR > 0
 	var allowTasks map[doctorTaskKey]bool
 	if onePROnly {
-		allowTasks = j.ownFailTasks
-		if len(allowTasks) == 0 && j.lastFail.task != 0 && j.lastFail.forge != 0 {
+		if j.lastFail.task != 0 && j.lastFail.forge != 0 {
 			allowTasks = map[doctorTaskKey]bool{{forge: j.lastFail.forge, task: j.lastFail.task}: true}
+		} else {
+			allowTasks = j.ownFailTasks
 		}
 		if len(allowTasks) == 0 {
 			return nil
