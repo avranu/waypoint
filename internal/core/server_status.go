@@ -78,9 +78,10 @@ type ServerStatus struct {
 }
 
 // ProblemNoise is WP-ADR139's "Reopen when" signal: whether human-acknowledged
-// problems (Acked) outnumber open unacknowledged ones (Open) over the last
-// WindowDays days. AutoAcked reports system auto-acks separately so auto-triage
-// alone cannot trigger Reopen.
+// problems (Acked) outnumber open non-human-acknowledged problems
+// (Open + AutoAcked) over the last WindowDays days. Keeping active system
+// auto-acks (AutoAcked) in the non-human-acked denominator ensures auto-triage
+// moving an open row into AutoAcked cannot flip Reopen without human action.
 type ProblemNoise struct {
 	WindowDays int  `json:"window_days"`
 	Acked      int  `json:"acked"`

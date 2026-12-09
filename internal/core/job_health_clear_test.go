@@ -721,27 +721,32 @@ func TestServerStatusADR139ProblemNoise(t *testing.T) {
 		ms(45*24*time.Hour), ms(45*24*time.Hour), ms(45*24*time.Hour), ms(44*24*time.Hour), e.admin.User.ID)
 	checkNoise(1, 0, 2, false)
 
-	// Add 2 system auto-acked open problems -> AutoAcked=2, but Acked (human
-	// acks) stays 1 and Reopen stays false (3594.1: auto-triage alone cannot
-	// trigger Reopen).
-	e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, acked_at, ack_reason)
-		VALUES ('sync', 'err', 'auto-1', 'warn', ?, ?, 5, ?, 5, ?, ?),
-		       ('sync', 'err', 'auto-2', 'warn', ?, ?, 5, ?, 5, ?, ?)`,
-		ms(10*24*time.Hour), ms(time.Hour), ms(10*24*time.Hour), ms(time.Hour), autoAckPermanentReason,
-		ms(10*24*time.Hour), ms(time.Hour), ms(10*24*time.Hour), ms(time.Hour), autoAckPermanentReason)
-	checkNoise(1, 2, 2, false)
-
 	// Add 1 more human-acked open problem -> 2 human acked vs 2 open -> equal, Reopen=false.
 	e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, acked_at, acked_by, ack_reason)
 		VALUES ('sync', 'err', 'acked-2', 'warn', ?, ?, 5, ?, 5, ?, ?, 'known')`,
 		ms(10*24*time.Hour), ms(time.Hour), ms(10*24*time.Hour), ms(time.Hour), e.admin.User.ID)
-	checkNoise(2, 2, 2, false)
+	checkNoise(2, 0, 2, false)
 
-	// Add a 3rd human-acked problem cleared 5 days ago (inside 30d window): 3 > 2 -> Reopen=true.
+	// Regression test for 3648.1 (3594.1): auto-acking one of the 2 open rows
+	// moves it from Open (2 -> 1) to AutoAcked (0 -> 1); Open + AutoAcked stays
+	// 2, so Reopen MUST remain false without any human action.
+	e.exec(`UPDATE job_problems SET acked_at = ?, acked_by = NULL, ack_reason = ? WHERE target = 'open-2'`,
+		ms(time.Minute), autoAckPermanentReason)
+	checkNoise(2, 1, 1, false)
+
+	// A cleared system auto-ack is excluded from AutoAcked so old cleared
+	// auto-acks cannot suppress Reopen.
+	e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, cleared_at, acked_at, ack_reason)
+		VALUES ('sync', 'err', 'auto-cleared', 'warn', ?, ?, 5, ?, 5, ?, ?, ?)`,
+		ms(15*24*time.Hour), ms(5*24*time.Hour), ms(15*24*time.Hour), ms(4*24*time.Hour), ms(10*24*time.Hour), autoAckPermanentReason)
+	checkNoise(2, 1, 1, false)
+
+	// Add a 3rd human-acked problem cleared 5 days ago (inside 30d window):
+	// 3 > (1 open + 1 active auto-acked) -> Reopen=true.
 	e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, cleared_at, acked_at, acked_by, ack_reason)
 		VALUES ('sync', 'err', 'acked-3', 'warn', ?, ?, 5, ?, 5, ?, ?, ?, 'known')`,
 		ms(15*24*time.Hour), ms(5*24*time.Hour), ms(15*24*time.Hour), ms(4*24*time.Hour), ms(10*24*time.Hour), e.admin.User.ID)
-	st := checkNoise(3, 2, 2, true)
+	st := checkNoise(3, 1, 1, true)
 
 	// Verify JSON serialization exposes the expected problem_noise fields (3525.14).
 	raw, err := json.Marshal(st)
@@ -760,14 +765,14 @@ func TestServerStatusADR139ProblemNoise(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if decoded.ProblemNoise.WindowDays != 30 || decoded.ProblemNoise.Acked != 3 || decoded.ProblemNoise.AutoAcked != 2 || decoded.ProblemNoise.Open != 2 || !decoded.ProblemNoise.Reopen {
+	if decoded.ProblemNoise.WindowDays != 30 || decoded.ProblemNoise.Acked != 3 || decoded.ProblemNoise.AutoAcked != 1 || decoded.ProblemNoise.Open != 1 || !decoded.ProblemNoise.Reopen {
 		t.Errorf("JSON problem_noise = %+v", decoded.ProblemNoise)
 	}
 
-	// Age acked-3 outside the 30-day window: back to 2 human acked vs 2 open -> Reopen=false.
+	// Age acked-3 outside the 30-day window: back to 2 human acked vs (1 open + 1 auto-acked) -> Reopen=false.
 	e.exec(`UPDATE job_problems SET first_at = ?, last_at = ?, streak_since = ?, cleared_at = ?, acked_at = ? WHERE target = 'acked-3'`,
 		ms(45*24*time.Hour), ms(35*24*time.Hour), ms(45*24*time.Hour), ms(34*24*time.Hour), ms(40*24*time.Hour))
-	checkNoise(2, 2, 2, false)
+	checkNoise(2, 1, 1, false)
 }
 
 // Persistent-problem admin notices are rate-limited to at most once per 6h,

@@ -611,20 +611,22 @@ func (s *Service) markProblemNoticeSent(now time.Time) {
 // problemNoise evaluates WP-ADR139's "Reopen when" signal over the last 30
 // days directly from job_problems (no new tables or baseline stores). Acked
 // counts human-acknowledged problems (acked_by IS NOT NULL) active or acked in
-// the 30-day window; AutoAcked reports system auto-acks separately so
-// auto-triage alone cannot flip Reopen. Open counts open unacknowledged rows
-// active in the 30-day window.
+// the 30-day window. Open counts open unacknowledged rows and AutoAcked counts
+// open system auto-acked rows (cleared_at IS NULL AND acked_by IS NULL) active
+// in the 30-day window. Reopen compares Acked > Open + AutoAcked so moving a
+// row from Open to AutoAcked via auto-triage leaves Open + AutoAcked invariant
+// and can never flip Reopen without a human acknowledgement.
 func (s *Service) problemNoise(ctx context.Context, now time.Time) (ProblemNoise, error) {
 	cutoff := now.Add(-problemNoiseWindow).UnixMilli()
 	out := ProblemNoise{WindowDays: int(problemNoiseWindow / (24 * time.Hour))}
 	err := s.db.R.QueryRowContext(ctx, `SELECT
 		coalesce(sum(acked_at IS NOT NULL AND acked_by IS NOT NULL AND (last_at >= ?1 OR acked_at >= ?1)), 0),
-		coalesce(sum(acked_at IS NOT NULL AND acked_by IS NULL AND (last_at >= ?1 OR acked_at >= ?1)), 0),
+		coalesce(sum(cleared_at IS NULL AND acked_at IS NOT NULL AND acked_by IS NULL AND last_at >= ?1), 0),
 		coalesce(sum(cleared_at IS NULL AND acked_at IS NULL AND last_at >= ?1), 0)
 		FROM job_problems`, cutoff).Scan(&out.Acked, &out.AutoAcked, &out.Open)
 	if err != nil {
 		return out, err
 	}
-	out.Reopen = out.Acked > out.Open
+	out.Reopen = out.Acked > out.Open+out.AutoAcked
 	return out, nil
 }
