@@ -1859,11 +1859,14 @@ func (s *Service) branchUnarmedBlock(ctx context.Context, repo, branch string, p
 	if strings.TrimSpace(repo) == "" || strings.TrimSpace(branch) == "" {
 		return 0, 0, "", nil
 	}
-	var arm string
+	var arm, quotaUnreviewed string
 	var uncheckedPost int
+	var roundCreatedAt int64
 	err = s.db.R.QueryRowContext(ctx, `SELECT w.id, coalesce(d.arm, ''),
 			coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.cap_blocking') END, 0),
-			coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.unchecked_post_check') END, 0)
+			coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.unchecked_post_check') END, 0),
+			coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.quota_unreviewed') END, ''),
+			w.created_at
 		FROM work_log w
 		LEFT JOIN review_again_decisions d ON d.round_id = w.id
 		WHERE w.kind = 'review' AND w.before_pr != ''
@@ -1873,8 +1876,9 @@ func (s *Service) branchUnarmedBlock(ctx context.Context, repo, branch string, p
 			AND (
 				(d.round_id IS NOT NULL AND d.arm NOT IN (?, ?))
 				OR coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.unchecked_post_check') END, 0) != 0
+				OR coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.quota_unreviewed') END, '') != ''
 			)
-		ORDER BY w.id DESC LIMIT 1`, repo, branch, AgainReview, AgainProbe).Scan(&roundID, &arm, &blocking, &uncheckedPost)
+		ORDER BY w.id DESC LIMIT 1`, repo, branch, AgainReview, AgainProbe).Scan(&roundID, &arm, &blocking, &uncheckedPost, &quotaUnreviewed, &roundCreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, 0, "", nil
 	}
@@ -1882,7 +1886,7 @@ func (s *Service) branchUnarmedBlock(ctx context.Context, repo, branch string, p
 		return 0, 0, "", err
 	}
 	capBlocked := arm == AgainCap && blocking > 0
-	if !capBlocked && uncheckedPost == 0 {
+	if !capBlocked && uncheckedPost == 0 && quotaUnreviewed == "" {
 		return 0, 0, "", nil
 	}
 	// A later clean review round (done, zero findings, no decision row) lifts
@@ -1919,10 +1923,25 @@ func (s *Service) branchUnarmedBlock(ctx context.Context, repo, branch string, p
 			}
 		}
 	}
+	// A quota_unreviewed round (e.g., review_model=session skip or an auditless
+	// quota release) may have no attached audit row; lift the block once a PR
+	// for the same repo/branch merged at or after the round was created.
+	if quotaUnreviewed != "" && !capBlocked && uncheckedPost == 0 {
+		var mergedID int64
+		if qerr := s.db.R.QueryRowContext(ctx, `SELECT id FROM pull_requests
+			WHERE id != ? AND lower(repo) = lower(?) AND head_ref = ?
+				AND state = 'merged' AND updated_at >= ?
+			LIMIT 1`, prID, repo, branch, roundCreatedAt).Scan(&mergedID); qerr == nil && mergedID != 0 {
+			return 0, 0, "", nil
+		}
+	}
 	if capBlocked {
 		return roundID, blocking, fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing", plural1(blocking, "critical or high finding")), nil
 	}
-	return roundID, 0, "the follow-up mark check on the post-fix commit could not run", nil
+	if uncheckedPost != 0 {
+		return roundID, 0, "the follow-up mark check on the post-fix commit could not run", nil
+	}
+	return roundID, 0, "the pre-PR adversarial review did not run due to a usage limit (" + quotaUnreviewed + ")", nil
 }
 
 // branchCapBlockingRound checks whether the newest decided before-PR review

@@ -15,6 +15,7 @@ export interface SessionReview {
     | 'starting'
     | 'running'
     | 'waiting'
+    | 'paused'
     | 'failed'
     | 'skipped'
     | 'interrupted'
@@ -28,9 +29,13 @@ export function reviewFaulted(r: SessionReview): boolean {
   return r.stage === 'failed' || r.stage === 'interrupted'
 }
 
+export function reviewPaused(r: SessionReview): boolean {
+  return r.stage === 'paused'
+}
+
 /** Still under way, so it has a running clock. */
 export function reviewLive(r: SessionReview): boolean {
-  return !reviewFaulted(r) && r.stage !== 'skipped'
+  return !reviewFaulted(r) && !reviewPaused(r) && r.stage !== 'skipped'
 }
 
 /** Something is really working on it, not waiting its turn. */

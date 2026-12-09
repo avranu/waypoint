@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -485,7 +486,9 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	if in.At > 0 && in.At <= now+60_000 && in.At > now-int64(time.Hour/time.Millisecond) {
 		at = in.At
 	}
-	return s.write(ctx, actor, func(t *tx) error {
+	inserted := false
+	err = s.write(ctx, actor, func(t *tx) error {
+		inserted = false
 		for name, w := range map[string]*QuotaWindow{"five_hour": in.FiveHour, "seven_day": in.SevenDay} {
 			if w == nil || w.Percent < 0 || w.Percent > 1000 || w.ResetsAt <= 0 {
 				continue
@@ -505,6 +508,7 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 				uid, at, pool, name, w.Percent, w.ResetsAt, in.Machine, session, clip(in.Model, 100)); err != nil {
 				return err
 			}
+			inserted = true
 			if name == "seven_day" && pool == QuotaPoolClaude {
 				if err := s.checkQuotaJump(ctx, t, uid, at, w.ResetsAt); err != nil {
 					return err
@@ -515,4 +519,104 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 			ON CONFLICT(user_id, machine) DO UPDATE SET last_status_at = excluded.last_status_at`, uid, in.Machine, now)
 		return err
 	})
+	if err == nil && inserted {
+		s.wakeQuotaPausedSteps(ctx, uid, pool)
+	}
+	return err
+}
+
+// wakeQuotaPausedSteps re-evaluates quota-paused autopilot steps for uid when a
+// fresh quota reading arrives for pool, so an early reset or lower reading wakes
+// paused steps promptly without polling every 15 minutes (WP-1380).
+func (s *Service) wakeQuotaPausedSteps(ctx context.Context, uid int64, pool string) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT st.id, st.project_id, coalesce(st.session_id, 0), coalesce(st.review_id, 0), coalesce(w.state, ''), st.asked, st.due_at
+		FROM autopilot_steps st
+		LEFT JOIN work_log w ON w.id = st.review_id
+		WHERE st.user_id = ? AND st.state = ? AND st.reason IN (?, ?, ?)`,
+		uid, StepWaiting, PauseWeek, PauseWeekMax, PauseFiveHour)
+	if err != nil {
+		s.log.WarnContext(ctx, "quota wake: read waiting steps", "user", uid, "err", err)
+		return
+	}
+	type waitingStep struct {
+		id, projectID, sessionID, reviewID, dueAt int64
+		reviewState                               string
+		asked                                     bool
+	}
+	var list []waitingStep
+	for rows.Next() {
+		var w waitingStep
+		if err := rows.Scan(&w.id, &w.projectID, &w.sessionID, &w.reviewID, &w.reviewState, &w.asked, &w.dueAt); err != nil {
+			s.log.WarnContext(ctx, "quota wake: scan waiting step", "user", uid, "err", err)
+			continue
+		}
+		list = append(list, w)
+	}
+	if err := rows.Err(); err != nil {
+		s.log.WarnContext(ctx, "quota wake: iterate waiting steps", "user", uid, "err", err)
+	}
+	_ = rows.Close()
+	if len(list) == 0 {
+		return
+	}
+	now := s.now()
+	nowMS := now.UnixMilli()
+	m, err := s.autopilotMeterForPool(ctx, uid, pool)
+	if err != nil {
+		s.log.WarnContext(ctx, "quota wake: read pool meter", "user", uid, "pool", pool, "err", err)
+		return
+	}
+	for _, w := range list {
+		var sx *AgentSession
+		var stepPool string
+		if w.sessionID != 0 {
+			loaded, serr := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, w.sessionID), nowMS)
+			if serr != nil {
+				if !errors.Is(serr, sql.ErrNoRows) {
+					s.log.WarnContext(ctx, "quota wake: read session", "step", w.id, "session", w.sessionID, "err", serr)
+				}
+				continue
+			}
+			sx = loaded
+			stepPool = sessionQuotaPool(sx)
+		} else {
+			_, lim, lerr := s.autopilotFor(ctx, s.db.R, uid, w.projectID)
+			if lerr != nil {
+				continue
+			}
+			stepPool = lim.autopilotModelSpec().QuotaPool
+		}
+		if stepPool != pool {
+			continue
+		}
+		on, lim, err := s.autopilotFor(ctx, s.db.R, uid, w.projectID)
+		if err != nil {
+			continue
+		}
+		why, recheck := autopilotPaused(m, lim, now)
+		target := nowMS
+		if why != "" {
+			if w.reviewID != 0 && w.reviewState == RoundPending {
+				st := &stepRow{id: w.id, userID: uid, projectID: w.projectID, sessionID: w.sessionID, asked: w.asked}
+				if !s.reviewPromptBlocked(ctx, st, sx, on, m, why) {
+					why = ""
+				}
+			}
+		}
+		if why != "" {
+			if recheck.IsZero() {
+				continue
+			}
+			if stale := quotaSampleStaleAt(m, pauseReason(why)); !stale.IsZero() && stale.Before(recheck) {
+				recheck = maxTime(stale, now.Add(time.Minute))
+			}
+			target = recheck.UnixMilli()
+			if target >= w.dueAt-time.Minute.Milliseconds() {
+				continue
+			}
+		}
+		s.writeLogged(ctx, "quota wake: reschedule paused step",
+			`UPDATE autopilot_steps SET due_at = ?, updated_at = ? WHERE id = ? AND state = ? AND reason IN (?, ?, ?)`,
+			target, nowMS, w.id, StepWaiting, PauseWeek, PauseWeekMax, PauseFiveHour)
+	}
 }

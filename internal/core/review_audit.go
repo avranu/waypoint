@@ -307,9 +307,13 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		_, err := s.writeRows(ctx, `UPDATE work_log SET audit_note = ?, updated_at = ? WHERE id = ? AND audit_note = ''`, clipText(why, 300), s.nowMS(), review.id)
 		return err
 	}
+	claudeQuotaWhy := s.claudeReviewerQuotaBlocked(ctx, st.userID, st.projectID)
 	askReviewer := func() (refused string, err error) {
 		if rv != nil {
 			return "", nil
+		}
+		if claudeQuotaWhy != "" {
+			return "no Claude review could be started: Claude quota is paused (" + claudeQuotaWhy + ")", nil
 		}
 		_, err = s.auditForRound(ctx, st, review, first, reviewerAuditKey)
 		if errors.As(err, &auditRefused{}) || errors.Is(err, errNoRoundPR) {
@@ -415,7 +419,11 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 	if err != nil {
 		return reviewPlan{}, err
 	}
-	tried := a.targetFamily == "" && a.Weakest == stakes.barFor(reviewOtherAuditKey) && !slices.ContainsFunc(auditModelNames(s.defaultAuditChain(ctx)), func(m string) bool { return !slices.Contains(a.Models, m) })
+	otherBar := stakes.barFor(reviewOtherAuditKey)
+	if otherBar != "" && claudeQuotaWhy != "" {
+		otherBar = reviewFloorBar
+	}
+	tried := a.targetFamily == "" && a.Weakest == otherBar && !slices.ContainsFunc(auditModelNames(s.defaultAuditChain(ctx)), func(m string) bool { return !slices.Contains(a.Models, m) })
 	who := reviewAuditWho(a)
 	switch a.Status {
 	case AuditDone:
@@ -453,15 +461,28 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		} else if why := s.auditQueueFault(ctx, a, job, ra.at, now, who); why != "" {
 			return another(why, ours, tried)
 		}
-		patience := review.createdAt + reviewAuditPatience.Milliseconds()
+		patienceBase := review.createdAt
+		if claudeQuotaWhy != "" && ra.alt != "" && ra.at > patienceBase {
+			patienceBase = ra.at
+		}
+		patience := patienceBase + reviewAuditPatience.Milliseconds()
 		odds := s.auditLandingChance(ctx, a, job, patience, now)
 		sameAsReviewer := strings.EqualFold(auditActiveModel(a), auditModelName(stakes.reviewer()))
-		if rv == nil && !sameAsReviewer && (now >= patience || odds.unlikely()) {
+		// When Claude quota is paused and there is no off-Claude :other route left,
+		// do not bail out early on odds.unlikely(): let the running audit have its
+		// full patience window instead of dropping it seconds after launch.
+		hasOffClaudeOther := claudeQuotaWhy != "" && otherBar == reviewFloorBar && a.Weakest != reviewFloorBar && ra.alt == ""
+		skipUnlikely := claudeQuotaWhy != "" && !hasOffClaudeOther
+		if rv == nil && !sameAsReviewer && (now >= patience || (!skipUnlikely && odds.unlikely())) {
 			refused, err := askReviewer()
 			if err != nil {
 				return reviewPlan{}, err
 			}
 			if refused != "" {
+				if claudeQuotaWhy != "" && otherBar == reviewFloorBar && a.Weakest != reviewFloorBar && ra.alt == "" {
+					return another(fmt.Sprintf("%s audit #%d %s while Claude quota is paused; trying an off-Claude audit at the floor bar",
+						upperFirst(who), a.ID, odds.late(now, patience)), false, false)
+				}
 				if promoted, waitCouncil, perr := s.promoteFinishedCouncilSibling(ctx, st, review, first, ra.at, now); perr != nil {
 					return reviewPlan{}, perr
 				} else if waitCouncil != "" {
@@ -906,19 +927,70 @@ func (s *Service) writePanelReview(ctx context.Context, review *roundRow, text s
 }
 
 // reviewerFault is why the round stops waiting for its reviewer ("" while
-// it waits): no runner that could take it for reviewAuditQueueWait, counted
+// it waits): if a runner is actively running the reviewer job, bound it by
+// reviewAuditWait from when the job started (matching the primary audit path
+// rather than misclassifying an active run as "between attempts" after 1h);
+// otherwise no runner that could take it for reviewAuditQueueWait, counted
 // from the round's start (since) while its job is queued, so a reviewer
-// whose runners were gone all along doesn't wait that long again. Its
-// job's own time limit ends one that runs too long.
+// whose runners were gone all along doesn't wait that long again.
 func (s *Service) reviewerFault(ctx context.Context, rv *CodeAudit, since, now int64) (string, error) {
 	job, err := s.auditJobInfo(ctx, rv)
 	if err != nil {
 		return "", err
 	}
+	if rv.Status == AuditRunning && job != nil && job.State == "running" {
+		started := rv.CreatedAt.UnixMilli()
+		if job.StartedAt != nil {
+			started = job.StartedAt.UnixMilli()
+		}
+		if now-started > reviewAuditWait.Milliseconds() {
+			return fmt.Sprintf("%s took longer than %s", reviewerLabel(rv), plural1(int(reviewAuditWait.Hours()), "hour")), nil
+		}
+		return "", nil
+	}
 	if job == nil || job.State != "queued" {
 		since = rv.CreatedAt.UnixMilli()
 	}
 	return s.auditQueueFault(ctx, rv, job, since, now, "the "+strings.TrimSuffix(reviewerLabel(rv), fmt.Sprintf(" #%d", rv.ID))+"'s"), nil
+}
+
+// claudeReviewerQuotaBlocked returns the active pause reason when Claude
+// Code's own quota pool is blocked by a runaway pause, 100% exhaustion, or a
+// long (>30m) ceiling pause — so review rounds prefer an off-Claude OpenLLMs
+// audit at reviewFloorBar instead of spawning a Claude Code audit session
+// (WP-1380). Brief (<=30m) pauses or ahead-of-pace limits return "" so a
+// round does not permanently write off Claude over a transient wait.
+func (s *Service) claudeReviewerQuotaBlocked(ctx context.Context, userID, projectID int64) string {
+	_, lim, err := s.autopilotFor(ctx, s.db.R, userID, projectID)
+	if err != nil {
+		return ""
+	}
+	m, err := s.autopilotMeterForPool(ctx, userID, QuotaPoolClaude)
+	if err != nil {
+		return ""
+	}
+	now := s.now()
+	why, recheck := autopilotPaused(m, lim, now)
+	if why == "" || pauseReason(why) == PauseWeek {
+		return ""
+	}
+	if isRunawayPause(pauseReason(why)) || quotaExhausted(m, why) || (!recheck.IsZero() && recheck.Sub(now) > maxReviewQuotaWait) {
+		return why
+	}
+	return ""
+}
+
+// withoutClaudeModels strips Claude CLI models from chain when Claude quota is
+// blocked so off-Claude audits never draw from the paused Claude pool.
+func withoutClaudeModels(chain []AgentModel) []AgentModel {
+	out := make([]AgentModel, 0, len(chain))
+	for _, m := range chain {
+		if strings.EqualFold(m.CLI, "claude") {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 // auditActiveModel returns the model name a is currently running or completed
@@ -1296,7 +1368,11 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	if err != nil {
 		return 0, err
 	}
+	claudeQuotaWhy := s.claudeReviewerQuotaBlocked(ctx, st.userID, st.projectID)
 	bar := stakes.barFor(key)
+	if key == reviewOtherAuditKey && bar != "" && claudeQuotaWhy != "" {
+		bar = reviewFloorBar
+	}
 	if key != reviewerAuditKey {
 		s.log.Info("review round: its audit's stakes", "round", review.id, "stakes", cmp(stakes.tier, StakesUnknown), "rule", StakesRule,
 			"weakest", bar, "why", stakes.why, "key", fmt.Sprintf(key, review.id))
@@ -1330,8 +1406,21 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 			_, _, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, repo, model, nil)
 		}
 	}
+	filterOffClaude := func() error {
+		if key == reviewerAuditKey || claudeQuotaWhy == "" {
+			return nil
+		}
+		in.chain = withoutClaudeModels(in.chain)
+		if len(in.chain) == 0 {
+			return auditRefused{fmt.Errorf("claude quota is paused (%s)", claudeQuotaWhy)}
+		}
+		return nil
+	}
 	if b != nil {
 		applyCouncilPrimary(b.Repo)
+		if err := filterOffClaude(); err != nil {
+			return 0, err
+		}
 		in.Project, in.Repo, in.Target, in.Ref, in.Base = b.Project, b.Repo, "branch", b.Branch, b.Base
 		return s.requestRoundAudit(ctx, review, in)
 	}
@@ -1348,6 +1437,9 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 		}
 	}
 	applyCouncilPrimary(pr.Repo)
+	if err := filterOffClaude(); err != nil {
+		return 0, err
+	}
 	in.PRID = pr.ID
 	return s.requestRoundAudit(ctx, review, in)
 }

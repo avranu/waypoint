@@ -1,0 +1,725 @@
+package core
+
+import (
+	"database/sql"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Reproduces the production outage where interactive Antigravity sessions
+// (autopilot OFF, Antigravity Gemini weekly quota at 98% vs 90% autopilot
+// week_max, Claude Code healthy at 63%) froze after wp ship with zero
+// pre-PR adversarial reviews starting or delivering findings.
+func TestInteractiveAntigravityReviewRunsPastWeekMax(t *testing.T) {
+	t.Run("delivers findings via AwaitShipNews", func(t *testing.T) {
+		a, _, g := firstEnv(t)
+		_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+		if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+			Enabled: ptrOf(false),
+			Merge:   true,
+			Limits:  AutopilotLimits{Review: ptrOf(true)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Antigravity Gemini pool at 98% (over 90% week_max, resets in 3 days);
+		// Claude Code pool healthy at 63%.
+		now := a.clockNow()
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolAntigravityGemini, "seven_day", 98.0, now.Add(3*24*time.Hour).UnixMilli(), "laptop")
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 63.0, now.Add(3*24*time.Hour).UnixMilli(), "laptop")
+
+		ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+		sid := a.s.EnsureCLISession(a.ctx, ag, "antigravity-thr_98", "laptop", "antigravity", "/work/app")
+		ag.Session = sid
+		a.exec2(`UPDATE agent_sessions SET model = 'gemini-4-neon' WHERE id = ?`, sid)
+
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Interactive ship under week_max", Agent: "google/antigravity"})
+		if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+			Project: a.p.Key, Head: "wp-ag-weekmax", Title: task.Title, Body: "Changes.",
+			Issue: task.Key, For: task.Key, Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Held == "" || res.Pull != nil {
+			t.Fatalf("expected held pre-PR review, got res=%+v", res)
+		}
+
+		// Advancing autopilot must immediately queue the off-quota audit, never
+		// pause the step in week_max.
+		a.tick(time.Second)
+		var auditID int64
+		if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key LIKE 'review-round:%' ORDER BY id DESC LIMIT 1`).Scan(&auditID); err != nil {
+			t.Fatalf("off-quota review audit was NOT queued under week_max: %v", err)
+		}
+
+		// Finish the audit with 1 finding; interactive session (< 100%) must
+		// receive findings via AwaitShipNews immediately.
+		a.exec2(`UPDATE code_audits SET status = 'done', model = 'claude/sonnet', summary = 'Found 1 bug', finished_at = ? WHERE id = ?`, a.s.nowMS(), auditID)
+		a.exec2(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+			VALUES (?, 1, 'Nil deref on empty config', 'internal/core/cfg.go', 42, 'high', 'Panics when nil.')`, auditID)
+
+		a.tick(reviewAuditRecheck + time.Second)
+		news, err := a.s.AwaitShipNews(a.ctx, ag, "antigravity-thr_98", "laptop", task.Key, 50*time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if news.Outcome != ShipNewsFindings || !strings.Contains(news.Text, "Nil deref on empty config") {
+			t.Fatalf("AwaitShipNews = %+v, want findings delivered to interactive session under 98%% week_max", news)
+		}
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("PR opened before findings addressed: %+v", created)
+		}
+	})
+
+	t.Run("zero findings opens PR immediately under week_max", func(t *testing.T) {
+		a, _, g := firstEnv(t)
+		_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+		now := a.clockNow()
+		// Even with autopilot ON and week_max at 99%, an audit with 0 findings
+		// spends zero session tokens and must open the PR immediately.
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolAntigravityGemini, "seven_day", 99.0, now.Add(3*24*time.Hour).UnixMilli(), "laptop")
+
+		ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+		sid := a.s.EnsureCLISession(a.ctx, ag, "antigravity-thr_clean", "laptop", "antigravity", "/work/app")
+		ag.Session = sid
+		a.exec2(`UPDATE agent_sessions SET model = 'gemini-4-neon' WHERE id = ?`, sid)
+
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Clean ship under week_max", Agent: "google/antigravity"})
+		if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+			Project: a.p.Key, Head: "wp-ag-clean", Title: task.Title, Body: "Clean.",
+			Issue: task.Key, For: task.Key, Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+		})
+		if err != nil || res.Held == "" {
+			t.Fatalf("OpenPullRequest = %+v, %v", res, err)
+		}
+
+		a.tick(time.Second)
+		var auditID int64
+		if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key LIKE 'review-round:%' ORDER BY id DESC LIMIT 1`).Scan(&auditID); err != nil {
+			t.Fatalf("audit not queued: %v", err)
+		}
+		a.exec2(`UPDATE code_audits SET status = 'done', model = 'claude/sonnet', summary = 'Clean', finished_at = ? WHERE id = ?`, a.s.nowMS(), auditID)
+
+		a.tick(reviewAuditRecheck + time.Second)
+		a.s.Wait()
+		if created, _, _, _ := g.snapshot(); len(created) != 1 {
+			t.Fatalf("PR did not open after 0-finding audit under week_max: created=%d", len(created))
+		}
+	})
+}
+
+// Autopilot-owned session whose quota pool is past week_max with >30m until
+// clear: off-quota audit still runs, and when findings arrive (needing a
+// session prompt that is blocked >30m), Waypoint releases the round, opens the
+// PR immediately, and carries the audit findings to the PR's review gate.
+func TestAutopilotOwnedSessionLongQuotaPauseReleasesAndCarriesFindings(t *testing.T) {
+	a, box, g := firstEnv(t)
+	now := a.clockNow()
+	// Mark session as autopilot-owned (so week_max applies to prompting it)
+	// and put Claude weekly quota at 98% with reset 3 days away (>30m wait).
+	a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 98.0, now.Add(3*24*time.Hour).UnixMilli(), "box")
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Autopilot task under week_max", Agent: "claude"})
+	a.take(task.Key, SessionHint{})
+	res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-auto-weekmax"; in.Title = task.Title })
+	if err != nil || res.Held == "" {
+		t.Fatalf("OpenPullRequest = %+v, %v", res, err)
+	}
+	a.stopWith("Waiting for review.")
+	roundID := a.step().reviewID.Int64
+
+	// Off-quota audit must start immediately despite week_max.
+	a.tick(61 * time.Second)
+	ra, au := a.roundAuditRow(roundID)
+	if ra.id == 0 || au == nil {
+		t.Fatalf("off-quota audit did not start under week_max: ra=%+v au=%+v step=%+v", ra, au, a.step())
+	}
+
+	// Finish the off-quota audit with 1 finding.
+	a.endAudit(box, "done", "Missing bounds check")
+	a.tick(reviewAuditRecheck + time.Second)
+	a.s.Wait()
+
+	// Must NOT freeze for 26h or type into the quota-paused session: instead
+	// release immediately, open the PR, and carry the finding to the PR.
+	if len(a.jobs) != 0 {
+		t.Fatalf("prompted quota-paused autopilot session: jobs=%+v", a.jobs)
+	}
+	var roundState, roundReason string
+	if err := a.s.db.R.QueryRow(`SELECT state, reason FROM work_log WHERE id = ?`, roundID).Scan(&roundState, &roundReason); err != nil {
+		t.Fatal(err)
+	}
+	if roundState != RoundFailed || !strings.Contains(roundReason, "usage limit") {
+		t.Fatalf("round = (%q, %q), want RoundFailed with usage limit reason", roundState, roundReason)
+	}
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("PR did not open on >30m quota pause release: created=%d", len(created))
+	}
+	var prID sql.NullInt64
+	if err := a.s.db.R.QueryRow(`SELECT pr_id FROM code_audits WHERE id = ?`, ra.id).Scan(&prID); err != nil || !prID.Valid || prID.Int64 == 0 {
+		t.Fatalf("audit #%d findings not carried to opened PR: pr_id=%+v err=%v", ra.id, prID, err)
+	}
+}
+
+// Interactive session whose quota is literally 100% exhausted (reset >30m away)
+// still gets an off-quota audit, and if findings exist, opens the PR carrying
+// findings instead of stalling wp ship for 90 minutes.
+func TestExhaustedInteractiveSessionReleasesOnLongQuotaPause(t *testing.T) {
+	a, _, g := firstEnv(t)
+	_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+	if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+		Enabled: ptrOf(false),
+		Merge:   true,
+		Limits:  AutopilotLimits{Review: ptrOf(true)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := a.clockNow()
+	a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		a.admin.User.ID, now.UnixMilli(), QuotaPoolAntigravityGemini, "seven_day", 100.0, now.Add(3*24*time.Hour).UnixMilli(), "laptop")
+
+	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid := a.s.EnsureCLISession(a.ctx, ag, "antigravity-thr_100", "laptop", "antigravity", "/work/app")
+	ag.Session = sid
+	a.exec2(`UPDATE agent_sessions SET model = 'gemini-4-neon' WHERE id = ?`, sid)
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Exhausted interactive ship", Agent: "google/antigravity"})
+	if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-ag-100", Title: task.Title, Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || res.Held == "" {
+		t.Fatalf("OpenPullRequest = %+v, %v", res, err)
+	}
+
+	a.tick(time.Second)
+	var auditID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key LIKE 'review-round:%' ORDER BY id DESC LIMIT 1`).Scan(&auditID); err != nil {
+		t.Fatalf("off-quota audit not queued at 100%%: %v", err)
+	}
+	a.exec2(`UPDATE code_audits SET status = 'done', model = 'claude/sonnet', summary = 'Found 1 bug', finished_at = ? WHERE id = ?`, a.s.nowMS(), auditID)
+	a.exec2(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+		VALUES (?, 1, 'Leaked descriptor', 'internal/core/io.go', 12, 'high', 'Never closed.')`, auditID)
+
+	a.tick(reviewAuditRecheck + time.Second)
+	a.s.Wait()
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("expected PR opened when session is 100%% exhausted: created=%d", len(created))
+	}
+	news, err := a.s.AwaitShipNews(a.ctx, ag, "antigravity-thr_100", "laptop", task.Key, 50*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if news.Outcome != ShipNewsPull {
+		t.Fatalf("AwaitShipNews = %+v, want ShipNewsPull after quota release", news)
+	}
+}
+
+// When review_model=session (no off-quota audit possible) and a quota limit
+// blocks the session for >30m, wp ship submits the PR immediately with an
+// honest notice instead of holding and promising a review.
+func TestSessionOnlyReviewSkipsImmediatelyOnLongQuotaPause(t *testing.T) {
+	a, _, g := firstEnv(t)
+	if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+		Enabled: ptrOf(true),
+		Merge:   true,
+		Limits:  AutopilotLimits{Review: ptrOf(true), ReviewModel: ptrOf(ReviewModelSession)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := a.clockNow()
+	a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 98.0, now.Add(3*24*time.Hour).UnixMilli(), "box")
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Session-only under week_max", Agent: "claude"})
+	a.take(task.Key, SessionHint{})
+	res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-session-only"; in.Title = task.Title })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Held != "" || res.Pull == nil {
+		t.Fatalf("expected immediate PR submission without hold, got res=%+v", res)
+	}
+	if !strings.Contains(res.Notice, "submitted to ship now") {
+		t.Fatalf("notice = %q, want honest immediate-ship notice", res.Notice)
+	}
+	if res.UnarmedReason == "" {
+		t.Fatalf("expected fail-closed UnarmedReason on quota-skipped session-only PR, got empty")
+	}
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("PR not opened: created=%d", len(created))
+	}
+
+	// Re-shipping the SAME branch (e.g. after a CI fix) must STILL stay unarmed
+	// because before_pr.quota_unreviewed persists in branchUnarmedBlock.
+	resSame, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-session-only"; in.Title = task.Title })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resSame.UnarmedReason == "" {
+		t.Fatalf("second wp ship on same unreviewed branch cleared UnarmedReason (got empty)")
+	}
+
+	// Once quota drops back under the limit, a subsequent ship on a new branch
+	// for the task is still held for review (the quota skip does not permanently
+	// suppress future reviews).
+	a.setClock(now.Add(2 * time.Hour))
+	a.exec2(`UPDATE runners SET last_seen_at = ?`, a.clockNow().UnixMilli())
+	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+		Machine:  "box",
+		Pool:     QuotaPoolClaude,
+		Session:  "s-recover",
+		SevenDay: &QuotaWindow{Percent: 20, ResetsAt: now.Add(7 * 24 * time.Hour).UnixMilli()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	task2 := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Session-only after recovery", Agent: "claude"})
+	a.take(task2.Key, SessionHint{})
+	res2, err := a.ship(task2.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-session-only-2"; in.Title = task2.Title })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Held == "" || res2.Pull != nil {
+		t.Fatalf("after quota cleared, expected ship to hold for review, got res=%+v", res2)
+	}
+}
+
+// quotaPaused computes the exact time a limit clears (ramp crossing, reset, or
+// even-pace catch-up) instead of polling every 15 minutes, and RecordQuota
+// wakes paused steps immediately when a lower reading arrives.
+func TestQuotaPausedExactClearTimeAndRecordQuotaWake(t *testing.T) {
+	now := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
+	lim := waypointAutopilotDefaults() // week_max=90, five_hour_max=90, week_ahead=15, week_end_hours=12
+
+	// week_max at 95% with reset 72h away: ramp starts at +48h (24h before
+	// reset), reaches 95% halfway through the 12h ramp (+54h) + 1m margin.
+	reset := now.Add(72 * time.Hour)
+	m := &AutopilotMeter{
+		WeekPercent:  ptrOf(95.0),
+		WeekEven:     ptrOf(57.0),
+		WeekResetsAt: ptrOf(reset),
+	}
+	why, recheck := quotaPaused(m, lim, now)
+	if pauseReason(why) != PauseWeekMax {
+		t.Fatalf("why = %q, want week_max", why)
+	}
+	want := now.Add(54*time.Hour + time.Minute)
+	if recheck.Sub(want).Abs() > time.Second {
+		t.Fatalf("week_max recheck = %v, want %v (exact ramp crossing, not 15m poll)", recheck, want)
+	}
+
+	// week_max at 100% cannot be cleared by ramp: schedules for reset + 1m.
+	m.WeekPercent = ptrOf(100.0)
+	_, recheck100 := quotaPaused(m, lim, now)
+	if recheck100 != reset.Add(time.Minute) {
+		t.Fatalf("100%% week_max recheck = %v, want %v", recheck100, reset.Add(time.Minute))
+	}
+
+	// five_hour at 95% with 5h reset in 2h: schedules for 5h reset + 1m (not 15m).
+	fiveReset := now.Add(2 * time.Hour)
+	m5 := &AutopilotMeter{
+		FiveHour:     ptrOf(95.0),
+		FiveResetsAt: ptrOf(fiveReset),
+		WeekResetsAt: ptrOf(reset),
+	}
+	why5, recheck5 := quotaPaused(m5, lim, now)
+	if pauseReason(why5) != PauseFiveHour || recheck5 != fiveReset.Add(time.Minute) {
+		t.Fatalf("five_hour = (%q, %v), want (%s, %v)", why5, recheck5, PauseFiveHour, fiveReset.Add(time.Minute))
+	}
+
+	// RecordQuota wakes a step waiting on week_max when a fresh lower reading arrives.
+	a := reviewAPEnv(t)
+	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Wake test", Agent: "claude"})
+	a.linkPR(first.ID, 7, "aaa")
+	a.finish(first.Key)
+	cur := a.clockNow()
+	farReset := cur.Add(72 * time.Hour)
+	a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		a.admin.User.ID, cur.UnixMilli(), QuotaPoolClaude, "seven_day", 98.0, farReset.UnixMilli(), "box")
+	a.stopWith("Done.")
+	// Put a waiting step paused on week_max with due_at days away.
+	farDue := cur.Add(50 * time.Hour).UnixMilli()
+	a.exec2(`UPDATE autopilot_steps SET state = ?, reason = ?, detail = 'paused: week_max', due_at = ? WHERE id = ?`,
+		StepWaiting, PauseWeekMax, farDue, a.step().id)
+
+	// Fresh quota reading drops to 10% (early reset): RecordQuota must pull due_at to now.
+	a.setClock(cur.Add(2 * time.Minute))
+	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+		Machine:  "box",
+		Pool:     QuotaPoolClaude,
+		Session:  "s-wake",
+		SevenDay: &QuotaWindow{Percent: 10, ResetsAt: cur.Add(7 * 24 * time.Hour).UnixMilli()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if st := a.step(); st.dueAt > a.clockNow().UnixMilli() {
+		t.Fatalf("RecordQuota did not wake week_max step: due_at=%d now=%d", st.dueAt, a.clockNow().UnixMilli())
+	}
+}
+
+// Reproduces the production bug where reviewerFault passed an actively running
+// Claude reviewer job (queued 55m, running 10m) into auditQueueFault and killed
+// it at 1 hour as "still between attempts 1 hour after the last one".
+func TestReviewerFaultDoesNotKillActivelyRunningClaudeAudit(t *testing.T) {
+	a, _, _ := firstEnv(t)
+	now := a.clockNow()
+	created := now.Add(-65 * time.Minute)
+	started := now.Add(-10 * time.Minute)
+
+	var forgeID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM forges ORDER BY id LIMIT 1`).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	jobRes, err := a.s.db.W.Exec(`INSERT INTO runner_jobs(kind, owner_id, state, input, timeout, created_at, started_at)
+		VALUES (?, ?, 'running', '{}', 2700, ?, ?)`, JobAudit, a.admin.User.ID, created.UnixMilli(), started.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID, _ := jobRes.LastInsertId()
+	audRes, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, models, job_id, purpose, owner_id, created_at)
+		VALUES (?, ?, 'acme/app', 'branch', 'feat', ?, '[{"cli":"claude","model":"sonnet"}]', ?, ?, ?, ?)`,
+		a.p.ID, forgeID, AuditRunning, jobID, AuditReview, a.admin.User.ID, created.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditID, _ := audRes.LastInsertId()
+
+	rv, err := a.s.auditRow(a.ctx, auditID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fault, err := a.s.reviewerFault(a.ctx, rv, created.UnixMilli(), now.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fault != "" {
+		t.Fatalf("reviewerFault killed an actively running Claude review (running only 10m): %q", fault)
+	}
+
+	// Once running longer than reviewAuditWait, reviewerFault must time it out.
+	tooLong := started.Add(reviewAuditWait + time.Minute)
+	fault, err = a.s.reviewerFault(a.ctx, rv, created.UnixMilli(), tooLong.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(fault, "took longer than") {
+		t.Fatalf("reviewerFault after reviewAuditWait = %q, want timeout", fault)
+	}
+}
+
+// High-stakes review round when Claude Code's quota pool is paused on week_max:
+// when the high-stakes audit fails, Waypoint falls back to an off-Claude
+// OpenLLMs audit at reviewFloorBar instead of spawning a Claude Sonnet review.
+func TestClaudeReviewerQuotaFallbackToOffClaudeFloorBar(t *testing.T) {
+	a, box := auditAPEnv(t)
+	now := a.clockNow()
+	a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 98.0, now.Add(3*24*time.Hour).UnixMilli(), "box")
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "High stakes auth change", Agent: "claude", Priority: "urgent"})
+	a.finish(task.Key)
+	a.grokPR(task.ID, 7, "aaa")
+	a.stopWith("Shipped as #7.")
+	roundID := a.step().reviewID.Int64
+	a.exec2(`UPDATE agent_sessions SET model = 'claude-opus-5-5' WHERE id = ?`, a.session)
+	a.exec2(`INSERT INTO review_triage(round_id, issue_id, project_id, repo, head, rule, action, features, created_at)
+		VALUES (?, ?, ?, 'acme/app', 'aaa', 'floor:sensitive_path', 'review', '{"files":1,"added":40,"sensitive":["internal/auth/login.go"]}', 0)`,
+		roundID, task.ID, a.p.ID)
+
+	a.tick(61 * time.Second)
+	ra, au := a.roundAuditRow(roundID)
+	if ra.id == 0 || au == nil || au.Weakest != trustedAuditBar {
+		t.Fatalf("primary high-stakes audit = %+v (ra=%+v), want weakest=%q", au, ra, trustedAuditBar)
+	}
+	// Fail the primary audit at trustedAuditBar.
+	a.endAudit(box, "failed")
+	a.tick(time.Second)
+
+	// Must NOT have started a Claude Code reviewer (:sonnet), and MUST have
+	// started the off-Claude fallback (:other) at reviewFloorBar.
+	var sonnetCount int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)+":sonnet").Scan(&sonnetCount); err != nil {
+		t.Fatal(err)
+	}
+	if sonnetCount != 0 {
+		t.Fatalf("spawned %d Claude reviewer audits while Claude quota was paused on week_max", sonnetCount)
+	}
+	var otherWeakest string
+	if err := a.s.db.R.QueryRow(`SELECT weakest FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)+":other").Scan(&otherWeakest); err != nil {
+		t.Fatalf("expected off-Claude :other audit at floor bar: %v", err)
+	}
+	if otherWeakest != reviewFloorBar {
+		t.Fatalf(":other audit weakest = %q, want %q", otherWeakest, reviewFloorBar)
+	}
+}
+
+// A round already in RoundRunning (findings already delivered) must NEVER be
+// overwritten into StepWaiting(week_max) when quota crosses week_max.
+func TestRunningRoundNeverPausedByWeekMax(t *testing.T) {
+	a, _, _, _, _, roundID, _ := cliPolledRunningEnv(t, "wp-running-weekmax", true)
+	now := a.clockNow()
+	a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		a.admin.User.ID, now.UnixMilli(), QuotaPoolAntigravityGemini, "seven_day", 98.0, now.Add(3*24*time.Hour).UnixMilli(), "laptop")
+	a.exec2(`UPDATE agent_sessions SET model = 'gemini-4-neon' WHERE id = (SELECT session_id FROM work_log WHERE id = ?)`, roundID)
+
+	a.tick(reviewAuditRecheck + time.Second)
+	var state, reason string
+	if err := a.s.db.R.QueryRow(`SELECT state, reason FROM autopilot_steps WHERE review_id = ? ORDER BY id DESC LIMIT 1`, roundID).Scan(&state, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if reason == PauseWeekMax {
+		t.Fatalf("RoundRunning step was overwritten to week_max: state=%q reason=%q", state, reason)
+	}
+}
+
+// reviewStage reports quota-paused steps as "paused" (not "waiting" with a
+// ticking blue progress clock).
+func TestReviewStagePaused(t *testing.T) {
+	for _, reason := range []string{PauseWeekMax, PauseFiveHour, PauseHourly, PauseGuard, PauseWeek} {
+		stage, label, detail := reviewStage(RoundPending, "", StepWaiting, reason, "paused: quota", "", "")
+		if stage != "paused" || label != "Review paused" || detail != "paused: quota" {
+			t.Errorf("reason=%s: got (%q, %q, %q), want (paused, Review paused, paused: quota)", reason, stage, label, detail)
+		}
+	}
+}
+
+// Regression tests for adversarial review findings:
+//  1. Slow high-stakes audit past 1h patience while Claude quota is paused starts
+//     the off-Claude :other floor-bar audit and WAITS on it (never abandons at 0ms).
+//  2. Post-PR rounds under long quota pauses stay paused rather than being failed.
+//  3. Five-hour 92% + weekly 100% still surfaces 100% exhaustion for interactive sessions.
+//  4. Named claude/* audit model is not launched while Claude quota is paused >30m.
+//  5. pauseStep caps sleep at quota.Fresh staleness so steps wake when readings expire.
+//  6. SessionWorking Claude session releases held PR on >30m quota block once audit finishes.
+//  7. wakeQuotaPausedSteps handles NULL session_id and wakes interactive 100%->95% drops.
+func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
+	t.Run("slow high-stakes past patience waits on off-Claude floor audit", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		now := a.clockNow()
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 98.0, now.Add(3*24*time.Hour).UnixMilli(), "box")
+
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Slow high stakes", Agent: "claude", Priority: "urgent"})
+		a.finish(task.Key)
+		a.grokPR(task.ID, 7, "aaa")
+		a.stopWith("Shipped as #7.")
+		roundID := a.step().reviewID.Int64
+		a.exec2(`UPDATE agent_sessions SET model = 'claude-opus-5-5' WHERE id = ?`, a.session)
+		a.exec2(`INSERT INTO review_triage(round_id, issue_id, project_id, repo, head, rule, action, features, created_at)
+			VALUES (?, ?, ?, 'acme/app', 'aaa', 'floor:sensitive_path', 'review', '{"files":1,"added":40,"sensitive":["internal/auth/login.go"]}', 0)`,
+			roundID, task.ID, a.p.ID)
+
+		a.tick(61 * time.Second)
+		firstRA, _ := a.roundAuditRow(roundID)
+		if firstRA.id == 0 {
+			t.Fatal("primary audit did not start")
+		}
+		// Advance past 1h patience while primary audit is still running (keep quota sample fresh).
+		a.setClock(a.clockNow().Add(reviewAuditPatience + time.Minute))
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, a.clockNow().UnixMilli(), QuotaPoolClaude, "seven_day", 98.0, now.Add(3*24*time.Hour).UnixMilli(), "box")
+		a.tick(time.Second)
+
+		secondRA, au := a.roundAuditRow(roundID)
+		if secondRA.id == firstRA.id || au == nil || au.Weakest != reviewFloorBar {
+			t.Fatalf("expected off-Claude :other audit at floor bar, got ra=%+v au=%+v", secondRA, au)
+		}
+		if secondRA.note != "" {
+			t.Fatalf("newly created :other audit was abandoned immediately with audit_note=%q", secondRA.note)
+		}
+		if st := a.step(); st.state != StepWaiting || st.reason != WaitAudit {
+			t.Fatalf("step = %+v, want StepWaiting(WaitAudit) waiting for :other audit", st)
+		}
+	})
+
+	t.Run("post-PR round stays paused under long week_max instead of failing", func(t *testing.T) {
+		a, box := auditAPEnv(t)
+		now := a.clockNow()
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 98.0, now.Add(3*24*time.Hour).UnixMilli(), "box")
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Post-PR review", Agent: "claude"})
+		a.finish(task.Key)
+		a.grokPR(task.ID, 7, "aaa")
+		a.stopWith("Shipped as #7.")
+		roundID := a.step().reviewID.Int64
+
+		a.tick(61 * time.Second)
+		a.endAudit(box, "done", "Missing check")
+		a.tick(reviewAuditRecheck + time.Second)
+
+		if r := a.round(roundID); r.state != RoundPending {
+			t.Fatalf("post-PR round state = %q, want RoundPending (must not discard post-PR review)", r.state)
+		}
+		st := a.step()
+		if st.state != StepWaiting || st.reason != PauseWeekMax {
+			t.Fatalf("step = %+v, want StepWaiting(week_max)", st)
+		}
+		// Must cap due_at at quota sample staleness (~6h), not sleep 54h.
+		maxWake := now.Add(6*time.Hour + 5*time.Minute).UnixMilli()
+		if st.dueAt > maxWake {
+			t.Fatalf("pauseStep due_at=%d exceeds quota.Fresh cap %d", st.dueAt, maxWake)
+		}
+	})
+
+	t.Run("five-hour 92% does not mask 100% weekly exhaustion", func(t *testing.T) {
+		now := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
+		lim := waypointAutopilotDefaults()
+		m := &AutopilotMeter{
+			FiveHour:     ptrOf(92.0),
+			FiveResetsAt: ptrOf(now.Add(20 * time.Minute)),
+			WeekPercent:  ptrOf(100.0),
+			WeekEven:     ptrOf(57.0),
+			WeekResetsAt: ptrOf(now.Add(72 * time.Hour)),
+		}
+		why, recheck := quotaPaused(m, lim, now)
+		if pauseReason(why) != PauseWeekMax {
+			t.Fatalf("why = %q, want PauseWeekMax for 100%% week", why)
+		}
+		if recheck.Sub(now) <= maxReviewQuotaWait {
+			t.Fatalf("recheck = %v, want >30m (weekly reset), not 20m five-hour reset", recheck)
+		}
+		if !quotaExhausted(m, why) {
+			t.Fatalf("quotaExhausted = false for 100%% week")
+		}
+	})
+
+	t.Run("named claude model is blocked when Claude quota is paused >30m", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+			Merge:  true,
+			Limits: AutopilotLimits{Review: ptrOf(true), ReviewModel: ptrOf("claude/opus")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		now := a.clockNow()
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 100.0, now.Add(3*24*time.Hour).UnixMilli(), "box")
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Named claude audit", Agent: "claude"})
+		a.finish(task.Key)
+		a.grokPR(task.ID, 7, "aaa")
+		a.stopWith("Shipped as #7.")
+		a.tick(61 * time.Second)
+		var claudeAudits int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE models LIKE '%claude%'`).Scan(&claudeAudits); err != nil {
+			t.Fatal(err)
+		}
+		if claudeAudits != 0 {
+			t.Fatalf("started %d claude/* audits while Claude quota was 100%% exhausted", claudeAudits)
+		}
+	})
+
+	t.Run("SessionWorking Claude session waiting in wp ship releases on >30m quota block", func(t *testing.T) {
+		a, box, g := firstEnv(t)
+		now := a.clockNow()
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 98.0, now.Add(3*24*time.Hour).UnixMilli(), "box")
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Claude working wp ship", Agent: "claude"})
+		a.take(task.Key, SessionHint{})
+		res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-claude-working"; in.Title = task.Title })
+		if err != nil || res.Held == "" {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		// Keep session SessionWorking (no Stop hook yet — simulating blocking wp ship).
+		a.exec2(`UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionWorking, a.session)
+		a.tick(time.Second)
+		a.endAudit(box, "done", "Null check missing")
+		a.tick(reviewAuditRecheck + time.Second)
+		a.s.Wait()
+		if created, _, _, _ := g.snapshot(); len(created) != 1 {
+			t.Fatalf("PR did not open while Claude session was SessionWorking in wp ship: created=%d", len(created))
+		}
+	})
+
+	t.Run("wakeQuotaPausedSteps handles NULL session_id and 100%->95% interactive drop", func(t *testing.T) {
+		a, _, _ := firstEnv(t)
+		if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+			Enabled: ptrOf(false),
+			Merge:   true,
+			Limits:  AutopilotLimits{Review: ptrOf(true)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cur := a.clockNow()
+		farDue := cur.Add(5 * time.Hour).UnixMilli()
+		// Insert an own-start waiting step with NULL session_id (must not fail scan).
+		a.exec2(`INSERT INTO autopilot_steps(user_id, project_id, session_id, stop_at, state, reason, detail, due_at, created_at, updated_at)
+			VALUES (?, ?, NULL, ?, ?, ?, 'paused: week_max', ?, ?, ?)`,
+			a.admin.User.ID, a.p.ID, cur.UnixMilli(), StepWaiting, PauseWeekMax, farDue, cur.UnixMilli(), cur.UnixMilli())
+		// Also create an interactive held-review step paused at 100% week_max.
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Drop 100 to 95", Agent: "claude"})
+		a.take(task.Key, SessionHint{})
+		res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-drop95"; in.Title = task.Title })
+		if err != nil || res.Held == "" {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		reviewStepID := a.step().id
+		a.exec2(`UPDATE autopilot_steps SET state = ?, reason = ?, detail = 'paused: 100%', due_at = ? WHERE id = ?`,
+			StepWaiting, PauseWeekMax, farDue, reviewStepID)
+
+		// Fresh reading drops from 100% to 95% (still > 90% week_max, but < 100% so interactive review is now unblocked).
+		a.setClock(cur.Add(2 * time.Minute))
+		if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+			Machine:  "box",
+			Pool:     QuotaPoolClaude,
+			Session:  "s-drop95",
+			SevenDay: &QuotaWindow{Percent: 95, ResetsAt: cur.Add(3 * 24 * time.Hour).UnixMilli()},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var due int64
+		if err := a.s.db.R.QueryRow(`SELECT due_at FROM autopilot_steps WHERE id = ?`, reviewStepID).Scan(&due); err != nil {
+			t.Fatal(err)
+		}
+		if due > a.clockNow().UnixMilli() {
+			t.Fatalf("interactive review step did not wake on 100%%->95%% drop: due_at=%d now=%d", due, a.clockNow().UnixMilli())
+		}
+	})
+
+	t.Run("quota_unreviewed holds re-ship until PR merges then lifts for reused branch", func(t *testing.T) {
+		a, _, _ := firstEnv(t)
+		if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+			Merge:  true,
+			Limits: AutopilotLimits{Review: ptrOf(true), ReviewModel: ptrOf(ReviewModelSession)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		now := a.clockNow()
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "five_hour", 96.0, now.Add(2*time.Hour).UnixMilli(), "box")
+
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Re-ship and reuse branch", Agent: "claude"})
+		a.take(task.Key, SessionHint{})
+		res1, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-reuse-quota"; in.Title = task.Title })
+		if err != nil || res1.Pull == nil || res1.UnarmedReason == "" {
+			t.Fatalf("first ship = %+v, %v (expected open unarmed PR)", res1, err)
+		}
+		// Re-ship of the same open branch must remain unarmed.
+		res2, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-reuse-quota"; in.Title = task.Title })
+		if err != nil || !res2.Existing || res2.UnarmedReason == "" {
+			t.Fatalf("re-ship of open PR = %+v, %v (expected Existing=true and UnarmedReason!=empty)", res2, err)
+		}
+
+		// Merge PR #1; reusing the branch name on a later PR lifts the old quota_unreviewed block.
+		a.setClock(now.Add(10 * time.Minute))
+		a.exec2(`UPDATE pull_requests SET state = 'merged', updated_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), res1.Pull.ID)
+		rID, _, why, err := a.s.branchUnarmedBlock(a.ctx, res1.Pull.Repo, "wp-reuse-quota", 0)
+		if err != nil || rID != 0 || why != "" {
+			t.Fatalf("branchUnarmedBlock after PR merge = (%d, %q, %v), want lifted", rID, why, err)
+		}
+	})
+}

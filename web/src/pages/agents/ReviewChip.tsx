@@ -1,6 +1,12 @@
 import { clock } from '@/lib/format'
 import { useTick } from '@/lib/hooks'
-import { reviewFaulted, reviewLive, reviewWorking, type SessionReview } from '@/lib/sessions'
+import {
+  reviewFaulted,
+  reviewLive,
+  reviewPaused,
+  reviewWorking,
+  type SessionReview,
+} from '@/lib/sessions'
 
 function ReviewClock({ since }: { since: string }) {
   useTick(1000)
@@ -12,7 +18,7 @@ function ReviewClock({ since }: { since: string }) {
 }
 
 function chipColor(r: SessionReview): string {
-  if (reviewFaulted(r)) return 'bg-warn/15 text-warn'
+  if (reviewFaulted(r) || reviewPaused(r)) return 'bg-warn/15 text-warn'
   if (reviewWorking(r)) return 'bg-info text-info-fg'
   if (reviewLive(r)) return 'bg-info/15 text-info'
   return 'bg-sunken text-muted'
@@ -50,7 +56,11 @@ export function ReviewChip({
     >
       {chip}
       {review.detail && (
-        <span className={reviewFaulted(review) ? 'text-warn' : 'text-muted'}>{review.detail}</span>
+        <span
+          className={reviewFaulted(review) || reviewPaused(review) ? 'text-warn' : 'text-muted'}
+        >
+          {review.detail}
+        </span>
       )}
     </span>
   )

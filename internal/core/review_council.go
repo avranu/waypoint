@@ -351,6 +351,17 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 	}
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
 
+	claudeQuotaWhy := s.claudeReviewerQuotaBlocked(ctx, st.userID, st.projectID)
+	filterCouncilChain := func(chain []AgentModel) ([]AgentModel, bool) {
+		if claudeQuotaWhy != "" {
+			chain = withoutClaudeModels(chain)
+		}
+		if len(chain) == 0 {
+			return nil, false
+		}
+		return chain, chain[0].CLI == GatewayCLI
+	}
+
 	off := false
 	for _, rawFam := range mm.Families {
 		fam := strings.ToLower(strings.TrimSpace(rawFam))
@@ -378,7 +389,8 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 				if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, floorKey).Scan(&floorID) == nil && floorID > 0 {
 					continue
 				}
-				chain, usesGW := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
+				rawChain, _ := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
+				chain, usesGW := filterCouncilChain(rawChain)
 				if len(chain) == 0 {
 					continue
 				}
@@ -403,7 +415,8 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 			continue
 		}
 
-		chain, usesGW := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
+		rawChain, _ := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
+		chain, usesGW := filterCouncilChain(rawChain)
 		if len(chain) == 0 {
 			continue
 		}
@@ -488,6 +501,7 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 		maxGW = GatewayTasksInFlight
 	}
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
+	claudeQuotaWhy := s.claudeReviewerQuotaBlocked(ctx, st.userID, st.projectID)
 
 	var out []missingCouncilFamily
 	for _, rawFam := range mm.Families {
@@ -500,9 +514,18 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 		if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, key).Scan(&exID) == nil && exID > 0 {
 			continue
 		}
-		chain, usesGW := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
+		rawChain, usesGW := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
+		chain := rawChain
+		claudeFiltered := false
+		if claudeQuotaWhy != "" {
+			chain = withoutClaudeModels(rawChain)
+			claudeFiltered = len(rawChain) > 0 && len(chain) == 0
+			usesGW = len(chain) > 0 && chain[0].CLI == GatewayCLI
+		}
 		var reason string
 		switch {
+		case claudeFiltered:
+			reason = fmt.Sprintf("%s council audit skipped: claude quota paused (%s)", fam, claudeQuotaWhy)
 		case len(chain) == 0:
 			reason = fmt.Sprintf("%s council audit skipped: no runnable model target", fam)
 		case usesGW:
