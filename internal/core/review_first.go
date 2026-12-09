@@ -793,7 +793,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 						return err
 					}
 					if starting {
-						if err := s.stopStep(ctx, t, g.x.ID, "working", stepWhy); err != nil {
+						if err := s.stopStep(ctx, t, g.x.ID, "shipped", stepWhy); err != nil {
 							return err
 						}
 					}

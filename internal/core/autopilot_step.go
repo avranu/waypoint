@@ -1759,6 +1759,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 				if cliPolled && !in.Unshipped {
 					return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for "+x.CLI+" session to finish "+review.label()+"'s adversarial review", now+reviewAuditRecheck.Milliseconds())
 				}
+				return waitStep()
 			case doEnd:
 				s.endRunningStepRound(ctx, review, out)
 			case doRelease, doShip, doShipCarried, doFinish, doSettle, doReleaseAfterRunEnded, doHold:

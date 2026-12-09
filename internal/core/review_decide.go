@@ -299,6 +299,9 @@ func decideRound(in roundIn) roundOut {
 	if in.RunOpen && in.Unshipped && in.PRGone && !in.PROpen {
 		return roundOut{Do: doSettle, Why: "its pull request was merged or closed while the review was under way"}
 	}
+	if in.Halted && in.Unshipped && !in.PROpen {
+		return roundOut{Do: doNothing, Settled: "Waypoint stopped shipping it and told a person"}
+	}
 	if !in.RunOpen {
 		if out, ok := endOf(in); ok {
 			return out
