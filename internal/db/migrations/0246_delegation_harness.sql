@@ -3,8 +3,9 @@
 -- history shows which variant was served (WP-2260).
 ALTER TABLE delegation_assignments ADD COLUMN harness TEXT NOT NULL DEFAULT '';
 
--- Backfill pre-existing rows from the issue's earliest session CLI or
--- issues.claimed_by so prior non-Claude draws don't pollute Claude's partition.
+-- Backfill pre-existing rows from the session active at assigned_at (or, when
+-- none existed at draw time, issues.claimed_by) so prior non-Claude draws don't
+-- pollute Claude's partition even when an earlier session used another harness.
 UPDATE delegation_assignments
 SET harness = coalesce(
     (
@@ -17,8 +18,13 @@ SET harness = coalesce(
             ELSE NULL
         END
         FROM agent_sessions s
-        WHERE s.issue_id = delegation_assignments.issue_id AND trim(coalesce(s.cli, '')) != ''
-        ORDER BY s.started_at ASC, s.id ASC
+        WHERE s.issue_id = delegation_assignments.issue_id
+          AND trim(coalesce(s.cli, '')) != ''
+          AND s.started_at <= delegation_assignments.assigned_at + 60000
+        ORDER BY
+            CASE WHEN s.last_seen_at >= delegation_assignments.assigned_at - 60000 THEN 0 ELSE 1 END,
+            s.started_at DESC,
+            s.id DESC
         LIMIT 1
     ),
     (

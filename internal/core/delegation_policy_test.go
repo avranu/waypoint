@@ -164,10 +164,11 @@ func TestDelegationRoundLine(t *testing.T) {
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send)") {
 		t.Errorf("claimed_by fallback antigravity manager: %q", got)
 	}
-	// Mismatched harness (including legacy harness='') returns "" and marks thompson row 'mixed'.
+	// Mismatched harness (including legacy harness='') marks thompson row 'mixed'
+	// and still renders the reviewing session's own harness round line.
 	e.exec(`UPDATE delegation_assignments SET harness = '', policy = 'thompson' WHERE issue_id = ?`, i.ID)
-	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); got != "" {
-		t.Errorf("legacy '' row in antigravity round = %q, want empty", got)
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send)") {
+		t.Errorf("legacy '' row in antigravity round = %q, want antigravity round line", got)
 	}
 	var polAfterMismatch string
 	if err := e.s.db.R.QueryRow(`SELECT policy FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&polAfterMismatch); err != nil || polAfterMismatch != "mixed" {
@@ -705,7 +706,8 @@ func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
 		t.Fatalf("initial draw policy = %q, want thompson", drawn.Policy)
 	}
 
-	// Antigravity takes over the same task.
+	// Antigravity takes over the same task: marks policy='mixed', keeps the
+	// original draw harness ('claude') without flipping, and renders Antigravity text.
 	taken := e.delegation(ag, i, true)
 	if taken == nil || taken.Arm != drawn.Arm || taken.Policy != "mixed" {
 		t.Fatalf("cross-harness takeover = %+v, want arm=%s policy=mixed", taken, drawn.Arm)
@@ -717,47 +719,45 @@ func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
 	if err := e.s.db.R.QueryRow(`SELECT policy, harness FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&storedPolicy, &storedHarness); err != nil {
 		t.Fatal(err)
 	}
-	if storedPolicy != "mixed" || storedHarness != "antigravity" {
-		t.Fatalf("stored row = (policy=%q, harness=%q), want (mixed, antigravity)", storedPolicy, storedHarness)
+	if storedPolicy != "mixed" || storedHarness != "claude" {
+		t.Fatalf("stored row = (policy=%q, harness=%q), want (mixed, claude)", storedPolicy, storedHarness)
 	}
-	// DB-backed DelegationPolicy routes stored harness rows into ByHarness and
-	// reports the takeover under Mixed (not high-risk Excluded) with 0 Drawn.
+	// DB-backed DelegationPolicy keeps the mixed row out of Drawn and Excluded
+	// while reporting Mixed=1, and routes a clean Antigravity draw into ByHarness.
+	agClean := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Clean AG draw"})
+	if d := e.delegation(ag, agClean, true); d == nil || d.Policy != "thompson" {
+		t.Fatalf("clean AG draw = %+v", d)
+	}
 	e.s.delegPol = nil
 	rep, err := e.s.DelegationPolicy(e.ctx, e.admin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	agRep := rep.ByHarness["antigravity"]
-	if agRep == nil {
-		t.Fatalf("expected DB-backed ByHarness[antigravity] report: %+v", rep)
+	if rep.Mixed != 1 || rep.Excluded != 0 {
+		t.Errorf("claude report Mixed=%d Excluded=%d, want Mixed=1 Excluded=0", rep.Mixed, rep.Excluded)
 	}
-	if agRep.Mixed != 1 || agRep.Excluded != 0 {
-		t.Errorf("antigravity report Mixed=%d Excluded=%d, want Mixed=1 Excluded=0", agRep.Mixed, agRep.Excluded)
-	}
-	for _, a := range agRep.Arms {
-		if a.Drawn != 0 {
-			t.Errorf("mixed row should not count as Drawn in %s: %+v", a.Arm, a)
-		}
+	if rep.ByHarness["antigravity"] == nil || rep.ByHarness["antigravity"].Given != 1 {
+		t.Fatalf("expected DB-backed ByHarness[antigravity] with 1 clean draw: %+v", rep.ByHarness)
 	}
 	if !strings.Contains(rep.String(), "1 mixed-harness") {
 		t.Errorf("report String() missing mixed-harness count:\n%s", rep.String())
 	}
 
-	// Review round on the Antigravity session matches the updated stored harness.
-	if line := e.s.delegationRoundLine(e.ctx, i.ID, ag.Session); !strings.Contains(line, "delegate_task") {
-		t.Errorf("antigravity round line after takeover = %q, want delegate_task", line)
-	}
-	// Review round on a Claude session (mismatched harness) returns empty.
-	res, err := e.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, state, started_at, last_seen_at) VALUES (?, 'box', 'cl-mismatch-1', 'claude', 'anthropic/claude-code', 'working', 1, 1)`, e.me.User.ID)
+	// Alternating harnesses under the same task keep original harness='claude'
+	// and neither session loses its own harness's review-round line.
+	res, err := e.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, state, started_at, last_seen_at) VALUES (?, 'box', 'cl-alt-1', 'claude', 'anthropic/claude-code', 'working', 1, 1)`, e.me.User.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	clSID, _ := res.LastInsertId()
-	if line := e.s.delegationRoundLine(e.ctx, i.ID, clSID); line != "" {
-		t.Errorf("mismatched claude round line = %q, want empty", line)
+	if line := e.s.delegationRoundLine(e.ctx, i.ID, ag.Session); !strings.Contains(line, "delegate_task") {
+		t.Errorf("antigravity round line after takeover = %q, want delegate_task", line)
+	}
+	if line := e.s.delegationRoundLine(e.ctx, i.ID, clSID); !strings.Contains(line, "Haiku workers") && !strings.Contains(line, "Sonnet worker") {
+		t.Errorf("claude round line after alternating harness = %q, want Claude round line", line)
 	}
 
-	// Reverse takeover (antigravity back to claude) stays 'mixed' and updates harness to 'claude'.
+	// Reverse takeover (antigravity back to claude) stays 'mixed' and keeps original harness.
 	back := e.delegation(cl, i, true)
 	if back == nil || back.Policy != "mixed" || !strings.Contains(back.Text, "haiku-worker") {
 		t.Fatalf("reverse takeover = %+v, want mixed with Claude text", back)
@@ -769,7 +769,7 @@ func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
 		t.Fatalf("after reverse takeover = (policy=%q, harness=%q), want (mixed, claude)", storedPolicy, storedHarness)
 	}
 
-	// Takeover of a 'best' row updates harness while preserving policy 'best'.
+	// Takeover of a 'best' row preserves policy 'best' and adapts text.
 	bestIss := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Best row takeover"})
 	e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (?, 'scouts', 'best', 1, 'claude')`, bestIss.ID)
 	bestTaken := e.delegation(ag, bestIss, true)

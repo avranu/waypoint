@@ -812,25 +812,21 @@ func (s *Service) delegUsageSeen(ctx context.Context, a *Actor) bool {
 // delegationArm is the task's way of working for an agent taking it,
 // drawn the first time and kept. A task whose risk is high is given
 // nothing said; an agent whose usage isn't seen, the best arm. If a task
-// drawn on one harness is later taken over by another harness, the stored row
-// records the new harness and marks a thompson row 'mixed' so per-harness
-// estimates never mix treatments without inflating high-risk exclusions
-// (WP-2260).
+// drawn on one harness is later accessed by another harness, the stored row
+// keeps its original draw harness (never flipping on alternating calls) and
+// marks a thompson row 'mixed' so per-harness estimates never mix treatments
+// without inflating high-risk exclusions (WP-2260).
 func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via string) (*DelegationArm, error) {
 	h := s.delegHarnessForActor(ctx, s.db.R, a)
 	if got, storedHarness, err := s.delegAssignmentOf(ctx, s.db.R, i.ID, h); err != nil || got != nil {
 		if err != nil {
 			return nil, err
 		}
-		if cmp(storedHarness, "claude") != h {
-			if _, uerr := s.db.W.ExecContext(ctx, `UPDATE delegation_assignments
-				SET harness = ?, policy = CASE WHEN policy = 'thompson' THEN 'mixed' ELSE policy END
-				WHERE issue_id = ?`, h, i.ID); uerr != nil {
+		if cmp(storedHarness, "claude") != h && got.Policy == "thompson" {
+			if _, uerr := s.db.W.ExecContext(ctx, `UPDATE delegation_assignments SET policy = 'mixed' WHERE issue_id = ? AND policy = 'thompson'`, i.ID); uerr != nil {
 				return nil, uerr
 			}
-			if got.Policy == "thompson" {
-				got.Policy = "mixed"
-			}
+			got.Policy = "mixed"
 		}
 		return got, nil
 	}
@@ -877,21 +873,19 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 }
 
 // delegationRoundLine is what a review round's prompt adds for the task's
-// arm ("" for none, no arm, or a session harness that differs from the
-// assignment's recorded harness). On a harness mismatch, a thompson row is
-// also marked 'mixed' so cross-harness work is not attributed to the original
-// harness's partition.
+// arm ("" for none or no arm), adapted to the reviewing session's harness.
+// When the reviewing session's harness differs from the stored draw harness, a
+// thompson row is marked 'mixed' so cross-harness work is never attributed to
+// the original harness's partition, while still giving the reviewing session
+// its own harness's round instructions.
 func (s *Service) delegationRoundLine(ctx context.Context, issueID, sessionID int64) string {
 	h := s.delegHarnessForSession(ctx, s.db.R, sessionID, issueID)
 	got, storedHarness, err := s.delegAssignmentOf(ctx, s.db.R, issueID, h)
 	if err != nil || got == nil {
 		return ""
 	}
-	if cmp(storedHarness, "claude") != h {
-		if got.Policy == "thompson" {
-			_, _ = s.db.W.ExecContext(ctx, `UPDATE delegation_assignments SET policy = 'mixed' WHERE issue_id = ? AND policy = 'thompson'`, issueID)
-		}
-		return ""
+	if cmp(storedHarness, "claude") != h && got.Policy == "thompson" {
+		_, _ = s.db.W.ExecContext(ctx, `UPDATE delegation_assignments SET policy = 'mixed' WHERE issue_id = ? AND policy = 'thompson'`, issueID)
 	}
 	return delegArmRound(got.Arm, h)
 }
