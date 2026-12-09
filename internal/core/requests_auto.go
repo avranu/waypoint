@@ -53,9 +53,10 @@ var (
 	// after an ACP <user_request> tag (including after excerpt collapses newlines).
 	t3AgentPromptRE = lazyre.New(`(?m)(?:^|<user_request>\s*)\[T3 Code: the agent in T3 thread "[^"]+" sent this message, not the user\.\]`)
 
-	// readOnlyRolePromptRE matches a read-only reviewer persona brief at the
-	// start of a line or sentence (not inside quotes discussing the phrase).
-	readOnlyRolePromptRE = lazyre.New(`(?im)(?:^|[.!?]\s+)(?:[-*+•]\s+)?\*{0,2}you are (?:(?:an?|strictly|solely|purely|adversarial|independent|code|running|operating|in)\b[\s,]+){0,3}read[- ]?only\b`)
+	// readOnlyRolePromptRE matches a read-only reviewer/auditor/subagent persona
+	// brief (including .claude/agents/adversarial-review.md's opening), without
+	// matching interactive human instructions like "You are read-only for this session."
+	readOnlyRolePromptRE = lazyre.New(`(?im)(?:^|[.!?]\s+)(?:[-*+•]\s+)?\*{0,2}(?:break what you are given\.\s+you are read[- ]?only\b|you are (?:(?:an?|strictly|solely|purely|adversarial|independent|code|pr)\b[\s,]+){0,3}read[- ]?only\s+(?:(?:code|pr|pull\s+request|adversarial)\s+)?(?:review(?:er)?|audit(?:or)?|subagent)\b)`)
 
 	// reviewAgentTypeRE matches dedicated read-only reviewer agent types
 	// (e.g. `claude --agent adversarial-review`), without matching general

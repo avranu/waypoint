@@ -39,11 +39,18 @@ var (
 	needsColonRE = lazyre.New(`(?i)\bneeds? your (?:decision|call|approval|input)\s*:`)
 	// Reply-seeking imperatives directly addressed to a person.
 	replyImperativeRE = lazyre.New(`(?i)^(?:please\s+)?(?:say the word|reply with|tell me)\b`)
-	// Action-verb imperatives ("Approve it if you want…", "Confirm before I merge.")
-	// must address the person or name the agent-human interaction; bare checklist
-	// and verification steps ("Confirm by settling…", "Pick a unique key.") are not asks.
-	actionImperativeRE = lazyre.New(`(?i)^(?:please\s+)?(?:approve|confirm|decide|choose|pick)\b`)
+	// Polite action imperatives ("Please approve the PR.", "Please decide.").
+	pleaseActionRE = lazyre.New(`(?i)^please\s+(?:approve|confirm|decide|choose|pick)\b`)
+	// Bare action-verb imperatives ("Approve it if you want…", "Confirm before I merge.",
+	// "Choose option A or B.") require either a person cue, a non-conditional approve ask,
+	// or explicit choice phrasing; bare verification/checklist steps ("Confirm by settling…",
+	// "Pick a unique key.") are not asks.
+	actionImperativeRE = lazyre.New(`(?i)^(?:approve|confirm|decide|choose|pick)\b`)
+	approveAskRE       = lazyre.New(`(?i)^approve\b`)
+	approvePolicyRE    = lazyre.New(`(?i)^approve\s+(?:only\s+)?(?:after|when|if|once)\b`)
+	choiceAskRE        = lazyre.New(`(?i)^(?:decide\s+between|choose\s+(?:between|option|one)|pick\s+(?:between|option|one))\b`)
 	confirmHowRE       = lazyre.New(`(?i)^(?:please\s+)?confirm\s+(?:by|via|using)\b`)
+	agentReplyCueRE    = lazyre.New(`(?:\bI(?:['’](?:d|ll|m|ve))?\b|(?i:\b(?:me|my|reply(?:ing)?|respond(?:ing)?|comment(?:ing)?)\b))`)
 	personCueRE        = lazyre.New(`(?:(?i:\b(?:you(?:['’](?:d|ll|re|ve))?|your|me|my)\b)|\bI(?:['’](?:d|ll|m|ve))?\b)`)
 	// "let me know if you hit a problem" is a courtesy, not a decision.
 	courtesyRE = lazyre.New(`(?i)let me know (?:if|whether) (?:you|anything|there|something|it|this|that)\b.{0,40}\b(?:see|hit|run into|notice|encounter|find|have (?:any|a)|problems?|issues?|questions?|trouble|breaks?|fails?|wrong|else|more)\b`)
@@ -167,19 +174,26 @@ func isAsk(u qUnit) bool {
 	if waitingRE.MatchString(plain) && !notWaitingRE.MatchString(plain) {
 		return true
 	}
-	if decisionRE.MatchString(plain) || headRE.MatchString(plain) || needsColonRE.MatchString(plain) {
+	if decisionRE.MatchString(plain) || headRE.MatchString(plain) || needsColonRE.MatchString(plain) || replyImperativeRE.MatchString(plain) {
 		return true
 	}
 	if !u.endOfRun {
 		return false
 	}
-	if replyImperativeRE.MatchString(plain) {
-		return true
-	}
-	if !actionImperativeRE.MatchString(plain) || confirmHowRE.MatchString(plain) {
+	prose := inlineCodeRE.ReplaceAllString(plain, "")
+	if confirmHowRE.MatchString(plain) && !agentReplyCueRE.MatchString(prose) {
 		return false
 	}
-	return personCueRE.MatchString(inlineCodeRE.ReplaceAllString(plain, ""))
+	if pleaseActionRE.MatchString(plain) {
+		return true
+	}
+	if !actionImperativeRE.MatchString(plain) {
+		return false
+	}
+	if personCueRE.MatchString(prose) || choiceAskRE.MatchString(plain) {
+		return true
+	}
+	return approveAskRE.MatchString(plain) && !approvePolicyRE.MatchString(plain)
 }
 
 // splitSentences cuts text after . ! or ? that is followed by a space.

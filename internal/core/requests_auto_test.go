@@ -497,7 +497,7 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
 		ag := agentActor(r.ana, "anthropic/claude-code")
 
-		longReview := strings.Repeat("Context sentence about the diff. ", 25) + "You are read-only, and you are not here to help it succeed."
+		longReview := strings.Repeat("Context sentence about the diff. ", 25) + "Break what you are given. You are read-only, and you are not here to help it succeed."
 		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
 			hook("box", "ro-1", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = longReview }),
 			hook("box", "ro-1", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
@@ -506,6 +506,21 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		}
 		if got := r.requests("all"); len(got) != 0 {
 			t.Fatalf("read-only persona prompt filed %d requests: %+v", len(got), got[0])
+		}
+
+		// A human telling an interactive session to stay read-only still gets
+		// legitimate questions filed.
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "hum-ro", "UserPromptSubmit", func(h *HookEvent) {
+				h.Prompt = "Investigate why CI fails. You are read-only for this session."
+			}),
+			hook("box", "hum-ro", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.requests("open"); len(got) != 1 {
+			t.Fatalf("interactive read-only human session filed %d requests, want 1", len(got))
 		}
 
 		// A normal human turn woken by a background task notification still files.
@@ -529,8 +544,8 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if got := r.requests("open"); len(got) != 1 {
-			t.Fatalf("human turn after task-notification filed %d requests, want 1", len(got))
+		if got := r.requests("open"); len(got) != 2 {
+			t.Fatalf("human turn after task-notification filed %d requests, want 2", len(got))
 		}
 	})
 
@@ -663,7 +678,7 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		}
 		for i, prompt := range []string{
 			"You are an adversarial, read-only reviewer. Inspect the diff.",
-			"You are running in read-only mode. Do not edit files.",
+			"Break what you are given. You are read-only, and you are not here to help it succeed.",
 			"**You are a read-only code reviewer.**",
 		} {
 			sid := "pers-" + string(rune('a'+i))

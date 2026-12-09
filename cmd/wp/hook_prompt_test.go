@@ -167,4 +167,9 @@ func TestHookNoPromptsFlagsDelegatedAndReadOnlyWithoutLeakingText(t *testing.T) 
 	if ev.Prompt != "" || !ev.PromptWithheld || ev.NonHumanPrompt {
 		t.Fatalf("regular human --no-prompts: %+v", ev)
 	}
+
+	ev = promptEvent(t, ds, "Investigate why CI fails. You are read-only for this session.", true)
+	if ev.Prompt != "" || !ev.PromptWithheld || ev.NonHumanPrompt {
+		t.Fatalf("interactive read-only human --no-prompts: %+v", ev)
+	}
 }
