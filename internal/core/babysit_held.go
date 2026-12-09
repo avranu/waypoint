@@ -326,7 +326,8 @@ type heldVerdict struct {
 }
 
 // settle turns the check's answer into the verdict, failing closed: "allow"
-// only for a change that can't weaken CI and is in scope, "escalate_policy"
+// only for a change that can't weaken CI, is in scope and had its claims
+// checked, "split_ci" only for one that can't weaken CI, "escalate_policy"
 // only with its claims checked, and anything else it can't stand behind is
 // "reject". Nothing it can't stand behind reaches a person.
 func (a heldAnswer) settle(model string) heldVerdict {
@@ -344,7 +345,11 @@ func (a heldAnswer) settle(model string) heldVerdict {
 			v.decision = heldSplitCI
 		}
 	case heldSplitCI:
-		v.decision = heldSplitCI
+		// A split files the change for an agent to work from, so one that
+		// could weaken CI is turned back instead.
+		if !a.Weakens {
+			v.decision = heldSplitCI
+		}
 	case heldEscalate:
 		if a.ClaimsVerified {
 			v.decision = heldEscalate
@@ -732,10 +737,11 @@ func heldCIBody(repo string, files []string) string {
 }
 
 // heldCISighting is one sighting of a shared CI fix: where it was found, and
-// the check's diagnosis and the round's proposed change, fenced.
+// the check's diagnosis and the round's proposed change, fenced. The agent
+// chose the file names, so they are quoted as code.
 func heldCISighting(pr *PullRequest, r *BabysitRound, v heldVerdict) string {
 	var c strings.Builder
-	fmt.Fprintf(&c, "Seen on %s#%d (%s): babysitting round %d on %s changed %s.", pr.Repo, pr.Number, pr.URL, r.N, kernel.ShortSHA(r.SHA), strings.Join(r.Held.Files, ", "))
+	fmt.Fprintf(&c, "Seen on %s#%d (%s): babysitting round %d on %s changed %s.", pr.Repo, pr.Number, pr.URL, r.N, kernel.ShortSHA(r.SHA), faultCode(untrusted(strings.Join(r.Held.Files, ", "))))
 	if len(r.Checks) > 0 {
 		c.WriteString("\n\nFailing checks:\n<untrusted>\n" + untrusted(strings.Join(r.Checks, ", ")) + "\n</untrusted>")
 	}

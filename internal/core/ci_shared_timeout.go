@@ -404,7 +404,9 @@ func (s *Service) waitOnSharedTimeout(ctx context.Context, b *Babysit, pr *PullR
 			}
 			// Filing failed: leave it untold so the next step files again.
 			b.told = ""
-			_ = s.setBabysit(ctx, b, map[string]any{"told": ""})
+			if err := s.setBabysit(ctx, b, map[string]any{"told": ""}); err != nil {
+				s.log.WarnContext(ctx, "forget a shared CI failure's report", "babysit", b.ID, "err", err)
+			}
 		} else {
 			b.told = key
 		}
