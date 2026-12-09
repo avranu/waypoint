@@ -97,7 +97,15 @@ type strandedAuditRow struct {
 //
 // Strictly read-only: never wakes sessions, spawns runner jobs, injects
 // prompts, or escalates to notifications/ciNotifyKinds.
-func (s *Service) doctorStrandedAudits(ctx context.Context, actor *Actor, now time.Time) ([]CIFinding, error) {
+func (s *Service) doctorStrandedAudits(ctx context.Context, actor *Actor, now time.Time) (out []CIFinding, _ error) {
+	// cands is ordered by audit id, so stable-sorting by repo keeps numeric audit
+	// id order within each repo. Deferred so partial results (timeout, error
+	// returns) are ordered too.
+	defer func() {
+		slices.SortStableFunc(out, func(a, b CIFinding) int {
+			return strings.Compare(strings.ToLower(a.Repo), strings.ToLower(b.Repo))
+		})
+	}()
 	sinceMS := now.Add(-doctorStrandedAuditWindow).UnixMilli()
 	cutoffMS := now.Add(-doctorStrandedAuditIdle).UnixMilli()
 
@@ -140,7 +148,6 @@ func (s *Service) doctorStrandedAudits(ctx context.Context, actor *Actor, now ti
 	}
 
 	projVis := map[int64]bool{}
-	var out []CIFinding
 	for _, a := range cands {
 		if ctx.Err() != nil {
 			return out, ctx.Err()
@@ -286,11 +293,6 @@ func (s *Service) doctorStrandedAudits(ctx context.Context, actor *Actor, now ti
 		})
 	}
 
-	// cands is ordered by audit id, so stable-sorting by repo keeps numeric audit
-	// id order within each repo.
-	slices.SortStableFunc(out, func(a, b CIFinding) int {
-		return strings.Compare(strings.ToLower(a.Repo), strings.ToLower(b.Repo))
-	})
 	return out, nil
 }
 
