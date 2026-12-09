@@ -214,6 +214,11 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	fctx, cancel := context.WithTimeout(forgePatient(ctx), openPRBudget)
 	defer cancel()
 	existing := s.openFrom(ctx, fctx, pick, in.Head)
+	if existing != 0 {
+		if err := s.refuseChurnShip(ctx, existing); err != nil {
+			return nil, err
+		}
+	}
 	alreadyOpen := existing != 0
 	task := cmp(in.For, in.Issue)
 	detRep, err := s.evalShipDeterministic(ctx, actor, p.ID, pick.Repo, task, in.Head, in.HeadSHA, in.Change, true)

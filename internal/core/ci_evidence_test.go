@@ -3,10 +3,14 @@ package core
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/db"
 	"git.jmann.me/claude/waypoint/internal/testevidence"
 )
 
@@ -411,5 +415,553 @@ func TestCIEvidenceKindProbe(t *testing.T) {
 	}
 	if d := evidenceProbeAfter(evidenceMisses+40, evidenceMisses); d != evidenceReprobe {
 		t.Errorf("after many: wait %v, want %v", d, evidenceReprobe)
+	}
+}
+
+func setupEvidenceRepo(t *testing.T) (*env, *Forge) {
+	t.Helper()
+	e := newEnv(t)
+	e.setClock(time.Date(2026, 11, 7, 12, 0, 0, 0, time.UTC))
+	p := e.project(e.admin, "Alpha", "kanban")
+	a, _, _ := newAPIFake(t, "forgejo")
+	f, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: ptr("forgejo"), Name: ptr("Forge"), BaseURL: ptr(a.srv.URL), Token: ptr("tok")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`, p.ID, f.ID); err != nil {
+		t.Fatal(err)
+	}
+	return e, f
+}
+
+// Concurrent CI shards reporting coverage for the same commit (including
+// same-shard re-runs with additional hit bits and mixed default/PR metadata)
+// must merge via optimistic CAS without losing any shard or hit bit (WP-2247).
+func TestKeepEvidenceConcurrentCoverageMerge(t *testing.T) {
+	e, f := setupEvidenceRepo(t)
+	now := e.clockNow().UnixMilli()
+
+	const numShards = 8
+	const numPkgs = 4
+	const filesPerPkg = 5
+	// Each file has 16 blocks (2 bytes): bits 0..7 are owned by shards 1..8,
+	// bits 8..9 are owned by two concurrent same-shard reruns (shards 1/8 and 2/8).
+	stmts := make([]int, 16)
+	for i := range stmts {
+		stmts[i] = i + 1
+	}
+	makeCover := func(hit0, hit1 byte) []testevidence.File {
+		files := make([]testevidence.File, 0, numPkgs*filesPerPkg)
+		for p := range numPkgs {
+			for fi := range filesPerPkg {
+				files = append(files, testevidence.File{
+					Path:  fmt.Sprintf("internal/pkg%d/f%d.go", p, fi),
+					Stmts: slices.Clone(stmts),
+					Hit:   []byte{hit0, hit1},
+				})
+			}
+		}
+		return files
+	}
+
+	type req struct {
+		job     evidenceJob
+		payload *testevidence.Payload
+	}
+	var reqs []req
+	for i := range numShards {
+		onDef := i == 3
+		ref, ev := "feature", "pull_request"
+		if onDef {
+			ref, ev = "main", "push"
+		}
+		reqs = append(reqs, req{
+			job: evidenceJob{
+				task:      int64(100 + i),
+				sha:       "beef1111",
+				ref:       ref,
+				event:     ev,
+				at:        now + int64(i),
+				onDefault: onDef,
+			},
+			payload: &testevidence.Payload{
+				V:     1,
+				Shard: fmt.Sprintf("%d/%d", i+1, numShards),
+				Cover: makeCover(1<<uint(i), 0),
+			},
+		})
+	}
+	// Two concurrent reruns reusing existing shard labels ("1/8" and "2/8")
+	// but adding new hit bits in byte 1 — verifies CAS checks blob contents,
+	// not just the shards string.
+	for i := range 2 {
+		reqs = append(reqs, req{
+			job: evidenceJob{
+				task:  int64(200 + i),
+				sha:   "beef1111",
+				ref:   "feature",
+				event: "pull_request",
+				at:    now + 50 + int64(i),
+			},
+			payload: &testevidence.Payload{
+				V:     1,
+				Shard: fmt.Sprintf("%d/%d", i+1, numShards),
+				Cover: makeCover(0, 1<<uint(i)),
+			},
+		})
+	}
+
+	start := make(chan struct{})
+	errs := make([]error, len(reqs))
+	var wg sync.WaitGroup
+	for idx, r := range reqs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			errs[idx] = e.s.keepEvidence(e.ctx, f.ID, "acme/app", r.job, r.payload)
+		}()
+	}
+	close(start)
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("goroutine %d: keepEvidence failed: %v", i, err)
+		}
+	}
+
+	// Expected totals: bits 0..9 set out of 16 blocks -> stmts 1..10 covered (sum=55) out of 1..16 (sum=136) per file.
+	wantFileStmts := 136
+	wantFileCovered := 55
+	wantTotalStmts := numPkgs * filesPerPkg * wantFileStmts
+	wantTotalCovered := numPkgs * filesPerPkg * wantFileCovered
+
+	checkCov := func(label string) {
+		t.Helper()
+		cov, err := e.s.CICoverage(e.ctx, e.admin, CICoverageInput{Repo: "acme/app", SHA: "beef1111"})
+		if err != nil {
+			t.Fatalf("%s: CICoverage: %v", label, err)
+		}
+		if !cov.Complete || !cov.OnDefault || cov.Ref != "main" {
+			t.Errorf("%s: complete=%v onDefault=%v ref=%q, want true, true, main", label, cov.Complete, cov.OnDefault, cov.Ref)
+		}
+		if cov.At.UnixMilli() != now+51 {
+			t.Errorf("%s: updated_at=%d, want %d (monotonic max across concurrent shards)", label, cov.At.UnixMilli(), now+51)
+		}
+		if len(cov.Shards) != numShards {
+			t.Errorf("%s: shards=%v, want %d shards", label, cov.Shards, numShards)
+		}
+		if cov.Stmts != wantTotalStmts || cov.Covered != wantTotalCovered {
+			t.Errorf("%s: covered %d/%d, want %d/%d", label, cov.Covered, cov.Stmts, wantTotalCovered, wantTotalStmts)
+		}
+		if len(cov.Rows) != numPkgs {
+			t.Fatalf("%s: pkg rows = %d, want %d", label, len(cov.Rows), numPkgs)
+		}
+		for _, row := range cov.Rows {
+			if row.Stmts != filesPerPkg*wantFileStmts || row.Covered != filesPerPkg*wantFileCovered {
+				t.Errorf("%s: pkg %s = %d/%d, want %d/%d", label, row.Path, row.Covered, row.Stmts, filesPerPkg*wantFileCovered, filesPerPkg*wantFileStmts)
+			}
+		}
+	}
+	checkCov("after concurrent merge")
+
+	// Re-ingesting the same shard payload must be completely idempotent.
+	if err := e.s.keepEvidence(e.ctx, f.ID, "acme/app", reqs[0].job, reqs[0].payload); err != nil {
+		t.Fatalf("idempotent re-ingest: %v", err)
+	}
+	checkCov("after idempotent replay")
+}
+
+// Once pruneCIEvidence clears ci_coverage.files, neither a subsequent merge
+// nor an in-flight merge whose commit lands after pruning may overwrite the
+// pruned row (WP-2247).
+func TestKeepEvidenceCoveragePrunedMidMerge(t *testing.T) {
+	e, f := setupEvidenceRepo(t)
+	now := e.clockNow().UnixMilli()
+	j1 := evidenceJob{task: 1, sha: "pruned11", ref: "main", event: "push", at: now, onDefault: true}
+	p1 := &testevidence.Payload{
+		V:     1,
+		Shard: "1/2",
+		Cover: []testevidence.File{{Path: "internal/x/a.go", Stmts: []int{2, 3}, Hit: []byte{1}}},
+	}
+	if err := e.s.keepEvidence(e.ctx, f.ID, "acme/app", j1, p1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an in-flight merge that read the snapshot before pruneCIEvidence ran.
+	snap, err := readCoverageSnapshot(e.ctx, e.s.db.R, f.ID, "acme/app", "pruned11")
+	if err != nil {
+		t.Fatal(err)
+	}
+	j2 := evidenceJob{task: 2, sha: "pruned11", ref: "main", event: "push", at: now + 1, onDefault: true}
+	p2 := &testevidence.Payload{
+		V:     1,
+		Shard: "2/2",
+		Cover: []testevidence.File{{Path: "internal/x/a.go", Stmts: []int{2, 3}, Hit: []byte{2}}},
+	}
+	merged, err := computeMergedCoverage(snap, p2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Prune the files blob while the merge is in flight.
+	e.setClock(e.clockNow().Add(31 * 24 * time.Hour))
+	e.s.pruneCIEvidence(e.ctx)
+
+	_, committed, err := e.s.commitMergedCoverage(e.ctx, f.ID, "acme/app", j2, snap, merged)
+	if err != nil {
+		t.Fatalf("commitMergedCoverage after prune: %v", err)
+	}
+	if !committed {
+		t.Fatal("commitMergedCoverage returned committed=false for pruned row, want true (no-op)")
+	}
+
+	// Also verify a fresh keepEvidence call sees the pruned row and leaves it untouched.
+	if err := e.s.keepEvidence(e.ctx, f.ID, "acme/app", j2, p2); err != nil {
+		t.Fatalf("keepEvidence after prune: %v", err)
+	}
+	var blob []byte
+	var shards string
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT files, shards FROM ci_coverage WHERE forge_id = ? AND repo = ? AND sha = ?`, f.ID, "acme/app", "pruned11").Scan(&blob, &shards); err != nil {
+		t.Fatal(err)
+	}
+	if len(blob) != 0 || shards != "1/2" {
+		t.Errorf("after prune: len(blob)=%d shards=%q, want 0 and 1/2", len(blob), shards)
+	}
+}
+
+// Large test payloads span multiple bounded write transactions, deduplicate
+// repeated (package, name) entries (last wins), ignore malformed entries,
+// support idempotent re-ingestion, and stay safe under concurrent writers
+// and concurrent pruning (WP-2247).
+func TestKeepEvidenceLargeTestRunBatchingAndIdempotency(t *testing.T) {
+	e, f := setupEvidenceRepo(t)
+	now := e.clockNow().UnixMilli()
+
+	const distinct = evidenceTestBatch*2 + 37 // spans 3 chunks
+	tests := make([]testevidence.Test, 0, distinct+4)
+	for i := range distinct {
+		outcome := testevidence.Pass
+		ms := int64(i + 1)
+		if i == 0 {
+			ms = -5 // negative ms should clamp to 0
+		}
+		if i%17 == 0 {
+			outcome = testevidence.Skip
+		}
+		tests = append(tests, testevidence.Test{
+			Package: fmt.Sprintf("internal/p%d", i%5),
+			Name:    fmt.Sprintf("TestCase%03d", i),
+			Outcome: outcome,
+			Ms:      ms,
+		})
+	}
+	// Malformed entries must be skipped.
+	tests = append(tests,
+		testevidence.Test{Package: "internal/p0", Name: "", Outcome: testevidence.Pass, Ms: 1},
+		testevidence.Test{Package: "internal/p0", Name: "TestBadOutcome", Outcome: "unknown", Ms: 1},
+	)
+	// Duplicate entry for TestCase001: later outcome/ms must win.
+	tests = append(tests, testevidence.Test{
+		Package: "internal/p1",
+		Name:    "TestCase001",
+		Outcome: testevidence.Fail,
+		Ms:      777,
+	})
+
+	j := evidenceJob{task: 500, sha: "batch111", ref: "main", event: "push", at: now, onDefault: true}
+	if err := e.s.keepEvidence(e.ctx, f.ID, "acme/app", j, &testevidence.Payload{V: 1, Tests: tests}); err != nil {
+		t.Fatalf("keepEvidence: %v", err)
+	}
+
+	var testCount, runCount int
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT (SELECT count(*) FROM ci_tests), (SELECT count(*) FROM ci_test_runs)`).Scan(&testCount, &runCount); err != nil {
+		t.Fatal(err)
+	}
+	if testCount != distinct || runCount != distinct {
+		t.Fatalf("counts = (%d tests, %d runs), want (%d, %d)", testCount, runCount, distinct, distinct)
+	}
+
+	var dupOutcome string
+	var dupMs int64
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT r.outcome, r.ms FROM ci_test_runs r JOIN ci_tests t ON t.id = r.test_id WHERE t.package = 'internal/p1' AND t.name = 'TestCase001' AND r.task_id = 500`).Scan(&dupOutcome, &dupMs); err != nil {
+		t.Fatal(err)
+	}
+	if dupOutcome != testevidence.Fail || dupMs != 777 {
+		t.Errorf("duplicate test = (%q, %d), want (fail, 777)", dupOutcome, dupMs)
+	}
+	var clampedMs int64
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT r.ms FROM ci_test_runs r JOIN ci_tests t ON t.id = r.test_id WHERE t.package = 'internal/p0' AND t.name = 'TestCase000' AND r.task_id = 500`).Scan(&clampedMs); err != nil {
+		t.Fatal(err)
+	}
+	if clampedMs != 0 {
+		t.Errorf("negative ms stored as %d, want 0", clampedMs)
+	}
+
+	// Idempotent re-ingest with updated outcome/ms updates existing rows without duplicates.
+	if err := e.s.keepEvidence(e.ctx, f.ID, "acme/app", j, &testevidence.Payload{
+		V:     1,
+		Tests: []testevidence.Test{{Package: "internal/p1", Name: "TestCase001", Outcome: testevidence.Pass, Ms: 12}},
+	}); err != nil {
+		t.Fatalf("idempotent re-ingest: %v", err)
+	}
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT r.outcome, r.ms FROM ci_test_runs r JOIN ci_tests t ON t.id = r.test_id WHERE t.package = 'internal/p1' AND t.name = 'TestCase001' AND r.task_id = 500`).Scan(&dupOutcome, &dupMs); err != nil {
+		t.Fatal(err)
+	}
+	if dupOutcome != testevidence.Pass || dupMs != 12 {
+		t.Errorf("after re-ingest = (%q, %d), want (pass, 12)", dupOutcome, dupMs)
+	}
+
+	// Seed expired (>30d old) ci_tests and ci_test_runs rows—both expired-only
+	// names and names overlapping with the concurrent workers below—so
+	// pruneCIEvidence actively executes DELETE FROM ci_tests (and rowid reuse)
+	// while keepTestRunsBatch runs concurrently.
+	expiredAt := e.clockNow().Add(-35 * 24 * time.Hour).UnixMilli()
+	expiredTests := make([]testevidence.Test, 0, 40)
+	for i := range 20 {
+		expiredTests = append(expiredTests,
+			testevidence.Test{Package: fmt.Sprintf("internal/p%d", i%5), Name: fmt.Sprintf("TestExpired%03d", i), Outcome: testevidence.Pass, Ms: 1},
+			testevidence.Test{Package: fmt.Sprintf("internal/p%d", i%5), Name: fmt.Sprintf("TestConcurrent%03d", i), Outcome: testevidence.Pass, Ms: 1},
+		)
+	}
+	if err := e.s.keepEvidence(e.ctx, f.ID, "acme/app", evidenceJob{task: 599, sha: "dead0001", ref: "main", event: "push", at: expiredAt, onDefault: true}, &testevidence.Payload{V: 1, Tests: expiredTests}); err != nil {
+		t.Fatalf("seed expired tests: %v", err)
+	}
+
+	// Concurrent keepEvidence calls across overlapping test names alongside
+	// pruneCIEvidence must succeed cleanly with no foreign-key or lock errors.
+	const workers = 4
+	start := make(chan struct{})
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			wt := make([]testevidence.Test, 0, evidenceTestBatch+20)
+			for i := range evidenceTestBatch + 20 {
+				wt = append(wt, testevidence.Test{
+					Package: fmt.Sprintf("internal/p%d", i%5),
+					Name:    fmt.Sprintf("TestConcurrent%03d", i+w*10),
+					Outcome: testevidence.Pass,
+					Ms:      int64(i + 1),
+				})
+			}
+			wj := evidenceJob{task: int64(600 + w), sha: "batch222", ref: "main", event: "push", at: now, onDefault: true}
+			errs[w] = e.s.keepEvidence(e.ctx, f.ID, "acme/app", wj, &testevidence.Payload{V: 1, Tests: wt})
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 3 {
+			e.s.pruneCIEvidence(e.ctx)
+		}
+	}()
+	close(start)
+	wg.Wait()
+	for w, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent worker %d: %v", w, err)
+		}
+	}
+	var concurrentRuns, expiredLeft int
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM ci_test_runs WHERE task_id >= 600 AND task_id < ?`, 600+workers).Scan(&concurrentRuns); err != nil {
+		t.Fatal(err)
+	}
+	if want := workers * (evidenceTestBatch + 20); concurrentRuns != want {
+		t.Errorf("concurrent runs = %d, want %d", concurrentRuns, want)
+	}
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM ci_tests WHERE name LIKE 'TestExpired%'`).Scan(&expiredLeft); err != nil {
+		t.Fatal(err)
+	}
+	if expiredLeft != 0 {
+		t.Errorf("expired-only ci_tests remaining after concurrent prune = %d, want 0", expiredLeft)
+	}
+}
+
+// Large keepEvidence calls must split into multiple short write transactions
+// (chunked test runs + off-lock coverage merge + suppressions) and yield the
+// single SQLite write connection between them so concurrent API writers
+// interleave instead of stalling behind one monolithic transaction (WP-2247).
+func TestKeepEvidenceYieldsWriteLockToConcurrentWriters(t *testing.T) {
+	// Capture every write transaction and write statement via db.SetSlowHandler
+	// so assertions on transaction splitting and interleaving are deterministic
+	// and independent of host CPU speed or ambient WAYPOINT_SLOW_STATEMENT.
+	t.Setenv("WAYPOINT_SLOW_STATEMENT", "1ns")
+	e, f := setupEvidenceRepo(t)
+	now := e.clockNow().UnixMilli()
+
+	const numTests = evidenceTestBatch*6 + 15 // 7 chunks
+	makeTests := func(offset int) []testevidence.Test {
+		out := make([]testevidence.Test, numTests)
+		for i := range numTests {
+			out[i] = testevidence.Test{
+				Package: fmt.Sprintf("internal/pkg%d", i%10),
+				Name:    fmt.Sprintf("TestLarge%04d", i+offset),
+				Outcome: testevidence.Pass,
+				Ms:      int64(i%50 + 1),
+			}
+		}
+		return out
+	}
+	makeCover := func(hit byte) []testevidence.File {
+		stmts := make([]int, 128)
+		for i := range stmts {
+			stmts[i] = 2
+		}
+		files := make([]testevidence.File, 60)
+		for i := range files {
+			h := make([]byte, 16)
+			for j := range h {
+				h[j] = hit
+			}
+			files[i] = testevidence.File{
+				Path:  fmt.Sprintf("internal/pkg%d/file%02d.go", i%10, i),
+				Stmts: stmts,
+				Hit:   h,
+			}
+		}
+		return files
+	}
+	sups := make([]testevidence.Suppression, 30)
+	for i := range sups {
+		sups[i] = testevidence.Suppression{
+			Kind:   testevidence.NoLint,
+			Rules:  []string{"gosec"},
+			Path:   fmt.Sprintf("internal/pkg%d/file%02d.go", i%10, i),
+			Line:   i + 10,
+			Code:   fmt.Sprintf("x := %d", i),
+			Reason: "intentional",
+		}
+	}
+
+	// Pre-build both shard payloads before measuring so the concurrent writer
+	// cannot accumulate writes during payload construction.
+	type shardWork struct {
+		job     evidenceJob
+		payload *testevidence.Payload
+	}
+	shards := []shardWork{
+		{
+			job: evidenceJob{task: 901, sha: "cafe1111", ref: "main", event: "push", at: now + 1, onDefault: true},
+			payload: &testevidence.Payload{
+				V:                   1,
+				Shard:               "1/2",
+				Tests:               makeTests(0),
+				Cover:               makeCover(1),
+				Suppressions:        sups,
+				ScannedSuppressions: true,
+			},
+		},
+		{
+			job: evidenceJob{task: 902, sha: "cafe1111", ref: "main", event: "push", at: now + 2, onDefault: true},
+			payload: &testevidence.Payload{
+				V:     1,
+				Shard: "2/2",
+				Tests: makeTests(numTests),
+				Cover: makeCover(2),
+			},
+		},
+	}
+
+	// Observe the exact ordering of keepEvidence write-tx commits vs probe writes.
+	var (
+		mu                   sync.Mutex
+		recording            bool
+		keepTxCount          int
+		probesAfterFirstTx   int
+		probesBetweenKeepTxs int
+	)
+	e.s.db.SetSlowHandler(func(ss db.SlowStatement) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !recording {
+			return
+		}
+		switch {
+		case ss.Tx && strings.Contains(ss.Caller, "ci_evidence.go"):
+			keepTxCount++
+			if keepTxCount > 1 && probesAfterFirstTx > 0 {
+				probesBetweenKeepTxs += probesAfterFirstTx
+				probesAfterFirstTx = 0
+			}
+		case !ss.Tx && ss.Pool == "write" && strings.Contains(ss.Query, "wp2247_probe"):
+			if keepTxCount > 0 {
+				probesAfterFirstTx++
+			}
+		}
+	})
+	defer e.s.db.SetSlowHandler(nil)
+
+	// Start a concurrent writer simulating API writes (/api/v1/sessions/hook,
+	// /api/v1/ci/report) contending for s.db.W while keepEvidence ingests shard 1.
+	stop := make(chan struct{})
+	ready := make(chan struct{})
+	var readyOnce sync.Once
+	markReady := func() { readyOnce.Do(func() { close(ready) }) }
+	var writeErr atomic.Value
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer markReady()
+		var n int64
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			n++
+			if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO server_settings(key, value) VALUES ('wp2247_probe', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, fmt.Sprintf("%d", n)); err != nil {
+				writeErr.Store(err)
+				return
+			}
+			if n == 1 {
+				markReady()
+			}
+		}
+	}()
+	<-ready
+
+	// Measure a single keepEvidence call: 7 test chunks + 1 coverage commit + 1 suppression commit = 9 write txs.
+	mu.Lock()
+	recording = true
+	mu.Unlock()
+	err := e.s.keepEvidence(e.ctx, f.ID, "acme/app", shards[0].job, shards[0].payload)
+	mu.Lock()
+	recording = false
+	gotTxs := keepTxCount
+	gotInterleaved := probesBetweenKeepTxs
+	mu.Unlock()
+	close(stop)
+	wg.Wait()
+
+	if err != nil {
+		t.Fatalf("shard 1 keepEvidence: %v", err)
+	}
+	if errVal := writeErr.Load(); errVal != nil {
+		t.Fatalf("concurrent writer failed: %v", errVal)
+	}
+	if gotTxs != 9 {
+		t.Errorf("single keepEvidence call used %d write transactions, want 9 (7 test chunks + 1 coverage + 1 suppressions)", gotTxs)
+	}
+	if gotInterleaved < 1 {
+		t.Errorf("concurrent writer completed %d writes strictly between keepEvidence transactions, want >= 1", gotInterleaved)
+	}
+
+	// Merge shard 2 as well (decompressing + merging shard 1's blob off-lock) and verify complete coverage.
+	if err := e.s.keepEvidence(e.ctx, f.ID, "acme/app", shards[1].job, shards[1].payload); err != nil {
+		t.Fatalf("shard 2 keepEvidence: %v", err)
+	}
+	cov, err := e.s.CICoverage(e.ctx, e.admin, CICoverageInput{Repo: "acme/app", SHA: "cafe1111"})
+	if err != nil {
+		t.Fatalf("CICoverage: %v", err)
+	}
+	if !cov.Complete || cov.Stmts != 60*128*2 {
+		t.Errorf("coverage = %+v, want complete with %d stmts", cov, 60*128*2)
 	}
 }

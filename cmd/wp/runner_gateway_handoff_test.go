@@ -325,6 +325,8 @@ func TestGatewayAuditHandoffGuardsAndInterruptedResend(t *testing.T) {
 		panelDone := make(chan struct{})
 		hx := &helperEnv{run: run, pj: &panelJob{done: panelDone, cancel: func() {}, runs: []helperRun{{Check: "sec", State: "done"}}}}
 
+		// Before the poller starts: its requests read version (User-Agent).
+		setVersion(t, "v1.1.0")
 		var wg sync.WaitGroup
 		wg.Add(1)
 		var out outcome
@@ -343,7 +345,6 @@ func TestGatewayAuditHandoffGuardsAndInterruptedResend(t *testing.T) {
 			_, asked, _ := relay.counts()
 			return asked >= 2
 		})
-		setVersion(t, "v1.1.0")
 		if !p.hasBlockingJobs("v1.2.0") {
 			t.Fatal("in-flight panel must keep gateway job blocking restart")
 		}
