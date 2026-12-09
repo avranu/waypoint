@@ -127,6 +127,8 @@ func TestTidyAllDiscoverAndDeduplicate(t *testing.T) {
 
 	// repoC discovered only via state.Tidy.
 	repoC := newTidyRepoAt(t, filepath.Join(home, "standalone", "gamma"), filepath.Join(origins, "gamma.git"))
+	// repoD recorded in state, under the temp dir and outside HOME: still swept.
+	repoD := newTidyRepoAt(t, filepath.Join(base, "elsewhere", "delta"), filepath.Join(origins, "delta.git"))
 
 	// Hidden harness dir ~/.claude and third-party tool dir ~/.oh-my-zsh and
 	// ~/Downloads: must NOT be walked even when ~/.claude or ~ is allowed.
@@ -152,6 +154,7 @@ func TestTidyAllDiscoverAndDeduplicate(t *testing.T) {
 			Tidy: map[string]*tidyCache{
 				filepath.Join(repoA.repo, ".git"):      {At: time.Now(), Removable: 1},
 				filepath.Join(repoC.repo, ".git"):      {At: time.Now(), Removable: 0},
+				filepath.Join(repoD.repo, ".git"):      {At: time.Now(), Removable: 0},
 				filepath.Join(runnerCacheRepo, ".git"): {At: time.Now(), Removable: 0},
 				"/nonexistent/deleted/.git":            {At: time.Now(), Removable: 0},
 			},
@@ -171,7 +174,7 @@ func TestTidyAllDiscoverAndDeduplicate(t *testing.T) {
 		roots = append(roots, r.Root)
 		byRoot[r.Root] = r
 	}
-	want := []string{repoB.repo, repoA.repo, tidyReal(bareWithWT), repoC.repo}
+	want := []string{repoB.repo, repoA.repo, tidyReal(bareWithWT), repoC.repo, repoD.repo}
 	slices.Sort(want)
 	if !slices.Equal(roots, want) {
 		t.Fatalf("discovered repos =\n  %v\nwant:\n  %v", roots, want)

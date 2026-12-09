@@ -190,7 +190,6 @@ type tidyRepoCollector struct {
 	notes     []string
 	skipCache string
 	home      string
-	tmpDir    string
 }
 
 type tidyAddOpts struct {
@@ -236,15 +235,10 @@ func newTidyRepoCollector() *tidyRepoCollector {
 	if cache, err := os.UserCacheDir(); err == nil && cache != "" {
 		skipCache = tidyReal(filepath.Join(cache, "waypoint", "runner"))
 	}
-	tmpDir := ""
-	if t := os.TempDir(); t != "" {
-		tmpDir = tidyReal(t)
-	}
 	return &tidyRepoCollector{
 		seen:      map[string]bool{},
 		skipCache: skipCache,
 		home:      home,
-		tmpDir:    tmpDir,
 	}
 }
 
@@ -517,18 +511,6 @@ func isHomeHiddenDir(dir, home string) bool {
 	return strings.HasPrefix(first, ".")
 }
 
-func isEphemeralTmp(dir, home, tmpDir string) bool {
-	if tmpDir == "" || !tidyInside(dir, tmpDir) {
-		return false
-	}
-	// Tests commonly place fake HOME directories under t.TempDir(); keep paths
-	// inside home so test fixtures work naturally.
-	if home != "" && tidyInside(dir, home) {
-		return false
-	}
-	return true
-}
-
 func expandHomeDir(d, home string) string {
 	if home == "" {
 		return d
@@ -645,9 +627,6 @@ func tidyDiscoverRepos(ctx context.Context, c *cli, cwd string, explicitDirs []s
 			}
 			real := tidyReal(p)
 			if rc.skipCache != "" && tidyInside(real, rc.skipCache) {
-				return
-			}
-			if isEphemeralTmp(real, rc.home, rc.tmpDir) {
 				return
 			}
 			rc.addPath(ctx, real, wtOpts)
