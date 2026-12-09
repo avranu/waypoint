@@ -722,4 +722,34 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 			t.Fatalf("branchUnarmedBlock after PR merge = (%d, %q, %v), want lifted", rID, why, err)
 		}
 	})
+
+	t.Run("newer quota_unreviewed round never hides an older standing AgainCap block", func(t *testing.T) {
+		a, _, _ := firstEnv(t)
+		now := a.clockNow().UnixMilli()
+		repo := "owner/repo"
+		branch := "wp-cap-vs-quota"
+		// Insert an older round decided AgainCap with 2 standing critical/high defects.
+		r1, err := a.s.db.W.Exec(`INSERT INTO work_log(kind, state, before_pr, created_at, updated_at)
+			VALUES ('review', 'done', ?, ?, ?)`,
+			`{"repo":"owner/repo","branch":"wp-cap-vs-quota","cap_blocking":2}`, now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		capRoundID, _ := r1.LastInsertId()
+		a.exec2(`INSERT INTO review_again_decisions(round_id, arm, created_at) VALUES (?, ?, ?)`,
+			capRoundID, AgainCap, now)
+
+		// Insert a newer quota_unreviewed round on the same (repo, branch).
+		a.exec2(`INSERT INTO work_log(kind, state, before_pr, created_at, updated_at)
+			VALUES ('review', 'skipped', ?, ?, ?)`,
+			`{"repo":"owner/repo","branch":"wp-cap-vs-quota","quota_unreviewed":"five_hour paused"}`, now+1000, now+1000)
+
+		gotID, blk, why, err := a.s.branchUnarmedBlock(a.ctx, repo, branch, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotID != capRoundID || blk != 2 || !strings.Contains(why, "round cap") {
+			t.Fatalf("branchUnarmedBlock = (%d, %d, %q), want cap round %d with blocking=2", gotID, blk, why, capRoundID)
+		}
+	})
 }
