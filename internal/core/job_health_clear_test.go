@@ -33,7 +33,7 @@ func TestIsPermanentProblem(t *testing.T) {
 		want              bool
 	}{
 		{"http 404", "repo sync failed", `repo=Assistant/Tools err="GET /api/v1/repos/Assistant/Tools/issues: HTTP 404 Not Found"`, true},
-		{"404 not found", "repo sync failed", `repo=UrbanLens/android err="404 Not Found"`, true},
+		{"404 not found", "repo sync failed", `repo=Acme/android err="404 Not Found"`, true},
 		{"err=404", "repo sync failed", `repo=acme/app err=404`, true},
 		{"status=404", "repo sync failed", `repo=acme/app status=404`, true},
 		{"http 410 gone", "repo sync failed", `repo=acme/gone err="GET /repos/acme/gone: HTTP 410 Gone"`, true},
@@ -376,7 +376,7 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 	emitAll := func() {
 		e.runJob("forge sync", time.Hour, func(ctx context.Context) {
 			e.s.log.WarnContext(ctx, "repo sync failed", "repo", "Assistant/Tools", "err", errors.New("GET /api/v1/repos/Assistant/Tools/issues: HTTP 404 Not Found"))
-			e.s.log.WarnContext(ctx, "repo sync failed", "repo", "UrbanLens/android", "err", errors.New("GET /repos/UrbanLens/android: HTTP 410 Gone"))
+			e.s.log.WarnContext(ctx, "repo sync failed", "repo", "Acme/android", "err", errors.New("GET /repos/Acme/android: HTTP 410 Gone"))
 			e.s.log.WarnContext(ctx, "repo sync failed", "repo", "acme/flaky", "err", errors.New("HTTP 500 Internal Server Error"))
 			e.s.log.WarnContext(ctx, "repo sync failed", "err", errors.New("HTTP 404 Not Found")) // no target
 		})
@@ -401,7 +401,7 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 		emitAll()
 		e.s.CheckJobHealth(e.ctx)
 	}
-	for _, tgt := range []string{"Assistant/Tools", "UrbanLens/android"} {
+	for _, tgt := range []string{"Assistant/Tools", "Acme/android"} {
 		if p := e.problemOf("forge sync", "repo sync failed", tgt); p == nil || p.AckedAt != nil {
 			t.Fatalf("auto-acked too early for %s: %+v", tgt, p)
 		}
@@ -427,7 +427,7 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 	e.pass(2 * time.Hour)     // t = 196h (past 8d streak AND past 7d reminder, inside cooldown)
 	emitAll()
 	e.s.CheckJobHealth(e.ctx)
-	for _, tgt := range []string{"Assistant/Tools", "UrbanLens/android"} {
+	for _, tgt := range []string{"Assistant/Tools", "Acme/android"} {
 		if p := e.problemOf("forge sync", "repo sync failed", tgt); p == nil || p.AckedAt != nil {
 			t.Fatalf("3525.4: auto-acked %s while 7-day reminder was withheld by cooldown: %+v", tgt, p)
 		}
@@ -442,7 +442,7 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 	if len(notices) != 3 || !strings.Contains(notices[2], "still unacknowledged") {
 		t.Fatalf("expected 7d reminder notice #3 before auto-ack, got %v", notices)
 	}
-	for _, tgt := range []string{"Assistant/Tools", "UrbanLens/android"} {
+	for _, tgt := range []string{"Assistant/Tools", "Acme/android"} {
 		p := e.problemOf("forge sync", "repo sync failed", tgt)
 		if p == nil || p.AckedAt == nil || p.AckedBy != "" || p.AckReason != autoAckPermanentReason || p.ClearedAt != nil {
 			t.Errorf("expected auto-acked open problem for %s, got %+v", tgt, p)
@@ -476,19 +476,19 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 	// Regression test for 3525.6: if a person explicitly unacks an auto-acked
 	// permanent problem, subsequent CheckJobHealth runs must keep it unacked
 	// for the rest of the streak.
-	urban := e.problemOf("forge sync", "repo sync failed", "UrbanLens/android")
+	urban := e.problemOf("forge sync", "repo sync failed", "Acme/android")
 	if urban == nil || urban.AckedAt == nil {
-		t.Fatalf("expected UrbanLens/android auto-acked: %+v", urban)
+		t.Fatalf("expected Acme/android auto-acked: %+v", urban)
 	}
 	if _, err := e.s.AckJobProblem(e.ctx, e.admin, urban.ID, ""); err != nil {
 		t.Fatal(err)
 	}
 	e.pass(time.Hour)
 	e.runJob("forge sync", time.Hour, func(ctx context.Context) {
-		e.s.log.WarnContext(ctx, "repo sync failed", "repo", "UrbanLens/android", "err", errors.New("GET /repos/UrbanLens/android: HTTP 410 Gone"))
+		e.s.log.WarnContext(ctx, "repo sync failed", "repo", "Acme/android", "err", errors.New("GET /repos/Acme/android: HTTP 410 Gone"))
 	})
 	e.s.CheckJobHealth(e.ctx)
-	if p := e.problemOf("forge sync", "repo sync failed", "UrbanLens/android"); p == nil || p.AckedAt != nil {
+	if p := e.problemOf("forge sync", "repo sync failed", "Acme/android"); p == nil || p.AckedAt != nil {
 		t.Errorf("3525.6: human unack was reversed by next CheckJobHealth: %+v", p)
 	}
 

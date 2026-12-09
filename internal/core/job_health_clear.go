@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -13,6 +12,7 @@ import (
 	"weak"
 
 	"git.jmann.me/claude/waypoint/internal/db"
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 const (
@@ -332,8 +332,8 @@ var (
 	// well as bare 5xx/429/408/499 status codes while excluding key=value
 	// attributes (id=500), URL path segments (/502/, /502:), and dotted
 	// versions (503.1), yet still matching sentence-final codes (... 503.).
-	reTransientStatus = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])(?:http\s+(?:5\d\d|429|401|403|408|499)|status[=:\s]+(?:5\d\d|429|401|403|408|499)|err(?:or)?="?(?:5\d\d|429|401|403|408|499)(?:"|\b))(?:$|[^0-9])|(?i)(?:^|[^0-9a-z_=/.-])(?:5\d\d|429|408|499)(?:$|\.(?:$|[^0-9a-z_])|[^0-9a-z_/.-])`)
-	rePermanentStatus = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])(?:http\s+404|http\s+410|status[=:\s]+404|status[=:\s]+410|404\s+not\s+found|410\s+gone|err(?:or)?="?404(?:"|\b)|err(?:or)?="?410(?:"|\b))(?:$|[^0-9])`)
+	reTransientStatus = lazyre.New(`(?i)(?:^|[^0-9a-z])(?:http\s+(?:5\d\d|429|401|403|408|499)|status[=:\s]+(?:5\d\d|429|401|403|408|499)|err(?:or)?="?(?:5\d\d|429|401|403|408|499)(?:"|\b))(?:$|[^0-9])|(?i)(?:^|[^0-9a-z_=/.-])(?:5\d\d|429|408|499)(?:$|\.(?:$|[^0-9a-z_])|[^0-9a-z_/.-])`)
+	rePermanentStatus = lazyre.New(`(?i)(?:^|[^0-9a-z])(?:http\s+404|http\s+410|status[=:\s]+404|status[=:\s]+410|404\s+not\s+found|410\s+gone|err(?:or)?="?404(?:"|\b)|err(?:or)?="?410(?:"|\b))(?:$|[^0-9])`)
 )
 
 var transientErrorPhrases = []string{
