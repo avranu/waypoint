@@ -403,7 +403,7 @@ func (s *Service) RunCell(ctx context.Context, actor *Actor, ref string, n int, 
 		return nil, invalid("a command can be at most 8000 characters")
 	}
 	var runID int64
-	var dir, machine string
+	var cellDir, machine, sessCwd, sessRepo string
 	err = s.write(ctx, actor, func(t *tx) error {
 		r, err := s.loadRequestsTx(ctx, t, actor, id)
 		if err != nil {
@@ -424,7 +424,7 @@ func (s *Service) RunCell(ctx context.Context, actor *Actor, ref string, n int, 
 		}
 		var cellID int64
 		var orig string
-		err = t.QueryRowContext(ctx, `SELECT id, command, dir, machine FROM request_cells WHERE request_id = ? AND n = ?`, r.ID, n).Scan(&cellID, &orig, &dir, &machine)
+		err = t.QueryRowContext(ctx, `SELECT id, command, dir, machine FROM request_cells WHERE request_id = ? AND n = ?`, r.ID, n).Scan(&cellID, &orig, &cellDir, &machine)
 		if errors.Is(err, sql.ErrNoRows) {
 			return notFound("command " + strconv.Itoa(n))
 		}
@@ -434,8 +434,11 @@ func (s *Service) RunCell(ctx context.Context, actor *Actor, ref string, n int, 
 		if command == "" {
 			command = orig
 		}
-		if dir == "" && r.sessionID.Valid {
-			_ = t.QueryRowContext(ctx, `SELECT cwd FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&dir)
+		if r.sessionID.Valid {
+			_ = t.QueryRowContext(ctx, `SELECT cwd, repo FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&sessCwd, &sessRepo)
+		}
+		if sessRepo == "" && r.projectID.Valid {
+			sessRepo = s.projectSingleRepo(ctx, t, r.projectID.Int64)
 		}
 		res, err := t.ExecContext(ctx, `INSERT INTO request_cell_runs(cell_id, command, state, run_by, created_at) VALUES (?,?,'queued',?,?)`, cellID, command, actor.ID(), s.nowMS())
 		if err != nil {
@@ -447,9 +450,17 @@ func (s *Service) RunCell(ctx context.Context, actor *Actor, ref string, n int, 
 	if err != nil {
 		return nil, err
 	}
-	in := CommandJob{Command: command, Dir: dir}
-	b, _ := json.Marshal(in)
-	job, err := enqueueRunnerJob(ctx, s, actor, RunnerJobInput{Kind: JobCommand, OwnerID: actor.ID(), Label: machine, Input: b, Source: "request_cell", SourceID: runID})
+	dir, runnerID, err := s.resolveCommandDir(ctx, actor.ID(), machine, cellDir, sessCwd, sessRepo)
+	var job *RunnerJob
+	if err == nil {
+		in := CommandJob{Command: command, Dir: dir}
+		b, _ := json.Marshal(in)
+		jobIn := RunnerJobInput{Kind: JobCommand, OwnerID: actor.ID(), Label: machine, Input: b, Source: "request_cell", SourceID: runID}
+		if machine == "" && runnerID != 0 {
+			jobIn.RunnerID = runnerID
+		}
+		job, err = enqueueRunnerJob(ctx, s, actor, jobIn)
+	}
 	if err != nil {
 		msg := "The runner couldn't take the job: " + err.Error()
 		if errors.Is(err, ErrNoRunner) {
@@ -464,6 +475,198 @@ func (s *Service) RunCell(ctx context.Context, actor *Actor, ref string, n int, 
 	}
 	s.publishRequestID(ctx, id, "ran")
 	return s.GetRequest(ctx, actor, strconv.FormatInt(id, 10), 0)
+}
+
+// projectSingleRepo returns the repository attached to projectID when the
+// project has exactly one, or "" otherwise.
+func (s *Service) projectSingleRepo(ctx context.Context, q queryer, projectID int64) string {
+	rows, err := q.QueryContext(ctx, `SELECT repo FROM project_repos WHERE project_id = ? ORDER BY id LIMIT 2`, projectID)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	var repos []string
+	for rows.Next() {
+		var repo string
+		if rows.Scan(&repo) == nil {
+			repos = append(repos, repo)
+		}
+	}
+	if len(repos) == 1 {
+		return repos[0]
+	}
+	return ""
+}
+
+// resolveCommandDir picks the absolute working directory (and, when a fallback
+// runner was chosen, that runner's ID) for a command cell or cmd-ok watch run
+// by ownerID (WP-2279).
+//
+// Explicit non-ephemeral absolute directories are kept as-is so the runner's
+// --allow policy still enforces them. Relative directories are resolved under a
+// non-ephemeral session cwd or a runner-allowed checkout of sessRepo. Ephemeral
+// runner job worktrees (…/work/job<id>-<rand>) are never used as the command's
+// working directory: we fall back to a persistent repo checkout on that machine
+// allowed by the runner, an allowed directory matching the repo name, or (when
+// no relative subdirectory was requested) the runner's first allowed base dir.
+func (s *Service) resolveCommandDir(ctx context.Context, ownerID int64, machine, cellDir, sessCwd, sessRepo string) (string, int64, error) {
+	cellDir = strings.TrimSpace(cellDir)
+	if cellDir != "" && (strings.HasPrefix(cellDir, "/") || winDrive.MatchString(cellDir)) {
+		c, ok := cleanDir(cellDir)
+		if !ok {
+			return "", 0, invalid("directory %q must be an absolute path without '..'", cellDir)
+		}
+		if rel, eph := splitRunnerWorkdir(c); eph {
+			// Legacy request rows created before early validation may hold an
+			// ephemeral runner worktree in cell.Dir; preserve any subdirectory
+			// beneath the job root and resolve against a persistent checkout.
+			cellDir = rel
+		} else {
+			return c, 0, nil
+		}
+	}
+	if cellDir != "" {
+		rel, err := CleanCellDir(cellDir)
+		if err != nil {
+			return "", 0, err
+		}
+		cellDir = rel
+	}
+	if sessCwd != "" && !IsRunnerWorkdir(sessCwd) {
+		if base, ok := cleanDir(sessCwd); ok {
+			return joinCleanDir(base, cellDir), 0, nil
+		}
+	}
+	if machine != "" {
+		rn := s.runnerOnMachine(ctx, ownerID, machine)
+		if rn == nil {
+			return "", 0, ErrNoRunner
+		}
+		if len(rn.AllowedDirs) == 0 {
+			return "", 0, invalid("runner %s allows no directories (start the runner with --allow)", rn.Name)
+		}
+		repoDir := s.findAllowedRepoDir(ctx, ownerID, rn.Name, sessRepo, rn.AllowedDirs)
+		if cellDir != "" {
+			if repoDir == "" {
+				return "", 0, invalid("no allowed checkout of %s was found on %s to run in %q; pass an absolute --dir or run it manually", cmp(sessRepo, "the repository"), rn.Name, cellDir)
+			}
+			return joinCleanDir(repoDir, cellDir), rn.ID, nil
+		}
+		if repoDir != "" {
+			return repoDir, rn.ID, nil
+		}
+		return rn.AllowedDirs[0], rn.ID, nil
+	}
+	all, err := s.ownerRunners(ctx, ownerID)
+	if err != nil {
+		return "", 0, err
+	}
+	if len(all) == 0 {
+		return "", 0, ErrNoRunner
+	}
+	type cand struct {
+		rn      *Runner
+		dir     string
+		hasRepo bool
+	}
+	var best *cand
+	anyAllowed := false
+	for _, r := range all {
+		if len(r.AllowedDirs) == 0 {
+			continue
+		}
+		anyAllowed = true
+		repoDir := s.findAllowedRepoDir(ctx, ownerID, r.Name, sessRepo, r.AllowedDirs)
+		if cellDir != "" && repoDir == "" {
+			continue
+		}
+		dir := repoDir
+		if dir == "" {
+			dir = r.AllowedDirs[0]
+		} else if cellDir != "" {
+			dir = joinCleanDir(dir, cellDir)
+		}
+		c := &cand{rn: r, dir: dir, hasRepo: repoDir != ""}
+		if best == nil || (c.rn.Online != best.rn.Online && c.rn.Online) ||
+			(c.rn.Online == best.rn.Online && c.hasRepo && !best.hasRepo) {
+			best = c
+		}
+	}
+	if best != nil {
+		return best.dir, best.rn.ID, nil
+	}
+	if !anyAllowed {
+		return "", 0, invalid("runner %s allows no directories (start the runner with --allow)", all[0].Name)
+	}
+	return "", 0, invalid("no allowed checkout of %s was found on any runner to run in %q; pass an absolute --dir or run it manually", cmp(sessRepo, "the repository"), cellDir)
+}
+
+// repoRootFromSubdir trims a clean directory sitting inside a checkout back up
+// to the path segment matching repoName (e.g. /srv/repos/ImageInn/web ->
+// /srv/repos/ImageInn), returning "" when no non-root segment matches.
+func repoRootFromSubdir(c, repoName string) string {
+	if repoName == "" {
+		return ""
+	}
+	parts := strings.Split(c, "/")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if strings.EqualFold(parts[i], repoName) {
+			root := strings.Join(parts[:i+1], "/")
+			if rc, ok := cleanDir(root); ok && !isRootDir(rc) {
+				return rc
+			}
+		}
+	}
+	return ""
+}
+
+// findAllowedRepoDir finds a persistent, runner-allowed checkout directory for
+// repo on machine: first a non-worktree, non-ephemeral session of ownerID for
+// that repo (trimmed to the repo root segment when the session ran in a
+// subdirectory), then an allowed directory whose base name matches the repo
+// name, then any allowed non-worktree session for that repo on that machine.
+func (s *Service) findAllowedRepoDir(ctx context.Context, ownerID int64, machine, repo string, allowedDirs []string) string {
+	repo = strings.TrimSpace(repo)
+	if repo == "" || len(allowedDirs) == 0 {
+		return ""
+	}
+	repoName := repo
+	if i := strings.LastIndex(repo, "/"); i >= 0 {
+		repoName = repo[i+1:]
+	}
+	var firstAllowed string
+	if machine != "" {
+		rows, err := s.db.R.QueryContext(ctx, `SELECT cwd FROM agent_sessions
+			WHERE user_id = ? AND lower(machine) = lower(?) AND lower(repo) = lower(?) AND worktree = 0 AND cwd != ''
+			ORDER BY last_seen_at DESC LIMIT 20`, ownerID, machine, repo)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var cwd string
+				if rows.Scan(&cwd) != nil {
+					continue
+				}
+				c, ok := cleanDir(cwd)
+				if !ok || IsRunnerWorkdir(c) {
+					continue
+				}
+				if root := repoRootFromSubdir(c, repoName); root != "" && dirAllowed(root, allowedDirs) {
+					return root
+				}
+				if dirAllowed(c, allowedDirs) && firstAllowed == "" {
+					firstAllowed = c
+				}
+			}
+		}
+	}
+	if repoName != "" {
+		for _, d := range allowedDirs {
+			if strings.EqualFold(path.Base(d), repoName) {
+				return d
+			}
+		}
+	}
+	return firstAllowed
 }
 
 // requestJobFinished handles a finished runner job that was started for a

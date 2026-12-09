@@ -1165,3 +1165,50 @@ func TestRequestChangeModes(t *testing.T) {
 		t.Errorf("partly unchanged: %d %s", code, out)
 	}
 }
+
+func TestRequestRunEphemeralRunnerWorkdir(t *testing.T) {
+	s := newSessionEnv(t)
+	s.asAgent()
+	ctx := context.Background()
+
+	// Reject explicit ephemeral runner job worktree paths before filing.
+	ephemeral := "/home/claude/.cache/waypoint/runner/work/job12517-2063317048"
+	if out, code := s.run("request", "run", "docker pull codeql-job:2.27.2-2", "--dir", ephemeral); code == 0 || !strings.Contains(out, "ephemeral runner job worktree") {
+		t.Fatalf("explicit ephemeral --dir should fail early: code=%d out=%s", code, out)
+	}
+	if out, code := s.run("request", "run", "make migrate", "--dir", ephemeral+"/db"); code == 0 || !strings.Contains(out, "ephemeral runner job worktree") {
+		t.Fatalf("explicit ephemeral subdir --dir should fail early: code=%d out=%s", code, out)
+	}
+	if out, code := s.run("request", "run", "ls", "--dir", "../etc"); code == 0 || !strings.Contains(out, "..") {
+		t.Fatalf("traversal --dir should fail early: code=%d out=%s", code, out)
+	}
+	if out, code := s.run("request", "run", "ls", "--dir", `./C:/Users/a/waypoint/runner/work/job1-2`); code == 0 {
+		t.Fatalf("./C: drive bypass --dir should fail early: code=%d out=%s", code, out)
+	}
+
+	// Inside a runner job with a custom cache path (WAYPOINT_RUNNER_JOB=1),
+	// passing the current worktree (or a non-existent subdir through a symlink)
+	// as --dir is rejected, while omitting --dir succeeds without persisting cwd.
+	t.Setenv(runnerJobEnv, "1")
+	t.Chdir(s.repo)
+	if out, code := s.run("request", "run", "docker pull codeql-job:2.27.2-2", "--dir", s.repo); code == 0 || !strings.Contains(out, "ephemeral worktree") {
+		t.Fatalf("WAYPOINT_RUNNER_JOB --dir <worktree> should fail early: code=%d out=%s", code, out)
+	}
+	linkParent := filepath.Join(t.TempDir(), "link-repo")
+	if err := os.Symlink(s.repo, linkParent); err == nil {
+		if out, code := s.run("request", "run", "make test", "--dir", filepath.Join(linkParent, "nonexistent-sub")); code == 0 || !strings.Contains(out, "ephemeral worktree") {
+			t.Fatalf("WAYPOINT_RUNNER_JOB --dir <symlink/nonexistent-sub> should fail early: code=%d out=%s", code, out)
+		}
+	}
+	out := s.wp("request", "run", "docker pull codeql-job:2.27.2-2", "-d", "need CodeQL image")
+	if !strings.Contains(out, "Filed ") {
+		t.Fatalf("omitting --dir in runner job should succeed: %s", out)
+	}
+	page, err := s.svc.ListRequests(ctx, s.me, core.RequestQuery{Kind: "command"})
+	if err != nil || len(page.Requests) != 1 || len(page.Requests[0].Cells) != 1 {
+		t.Fatalf("requests: %+v %v", page, err)
+	}
+	if got := page.Requests[0].Cells[0].Dir; got != "" {
+		t.Fatalf("persisted cell dir = %q, want empty", got)
+	}
+}

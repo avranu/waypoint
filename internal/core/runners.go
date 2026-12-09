@@ -260,6 +260,77 @@ func dirAllowed(dir string, allowed []string) bool {
 	return slices.ContainsFunc(allowed, func(a string) bool { return dirInside(dir, a) })
 }
 
+// isRunnerJobSeg reports whether seg is an ephemeral runner job worktree
+// directory name created by os.MkdirTemp(…, "job<id>-") or "job<id>-obj-".
+func isRunnerJobSeg(seg string) bool {
+	if len(seg) < 6 || !strings.EqualFold(seg[:3], "job") {
+		return false
+	}
+	id, tail, ok := strings.Cut(seg[3:], "-")
+	if !ok || !allDigitsASCII(id) {
+		return false
+	}
+	if len(tail) >= 4 && strings.EqualFold(tail[:4], "obj-") {
+		tail = tail[4:]
+	}
+	return allDigitsASCII(tail)
+}
+
+func allDigitsASCII(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// splitRunnerWorkdir reports whether dir is, or sits inside, an ephemeral
+// runner job worktree (…/work/job<id>-<rand> or …/work/job<id>-obj-<rand>,
+// covering both default …/waypoint/runner/work/ and custom
+// WAYPOINT_RUNNER_CACHE/work/ paths). When true, rel is any subdirectory path
+// beneath the job worktree root.
+func splitRunnerWorkdir(dir string) (rel string, ok bool) {
+	c, valid := cleanDir(dir)
+	if !valid {
+		return "", false
+	}
+	parts := strings.Split(c, "/")
+	for i := 0; i+1 < len(parts); i++ {
+		if strings.EqualFold(parts[i], "work") && isRunnerJobSeg(parts[i+1]) {
+			if i+2 < len(parts) {
+				return strings.Join(parts[i+2:], "/"), true
+			}
+			return "", true
+		}
+	}
+	return "", false
+}
+
+// IsRunnerWorkdir reports whether dir is, or sits inside, an ephemeral runner
+// job worktree (…/work/job<id>-<rand> or …/work/job<id>-obj-<rand>). Those
+// checkouts are removed when the runner job ends and are never runner --allow
+// roots, so command requests must not require running in them.
+func IsRunnerWorkdir(dir string) bool {
+	_, ok := splitRunnerWorkdir(dir)
+	return ok
+}
+
+// joinCleanDir joins a clean absolute directory (from cleanDir) and a clean
+// relative subdirectory (no leading slash, no "..").
+func joinCleanDir(base, rel string) string {
+	if rel == "" || rel == "." {
+		return base
+	}
+	if strings.HasSuffix(base, "/") {
+		return base + rel
+	}
+	return base + "/" + rel
+}
+
 var labelRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,39}$`)
 
 func cleanWord(s string, n int) string {

@@ -715,7 +715,25 @@ func (s *Service) fillRequests(ctx context.Context, actor *Actor, full bool, lis
 		}
 	}
 	if full && !actor.IsAgent() {
+		directPerson := actor.ID() != 0 && actor.ActsAsPerson()
 		for _, r := range list {
+			if directPerson && r.CanDecide && len(r.Cells) > 0 {
+				var sessCwd, repo string
+				if r.Session != nil {
+					sessCwd, repo = r.Session.Cwd, r.Session.Repo
+				}
+				if repo == "" && r.projectID.Valid {
+					repo = s.projectSingleRepo(ctx, s.db.R, r.projectID.Int64)
+				}
+				ephSess := IsRunnerWorkdir(sessCwd)
+				for _, c := range r.Cells {
+					if ephSess || IsRunnerWorkdir(c.Dir) || (sessCwd == "" && c.Dir == "") {
+						if d, _, rerr := s.resolveCommandDir(ctx, actor.ID(), c.Machine, c.Dir, sessCwd, repo); rerr == nil {
+							c.Dir = d
+						}
+					}
+				}
+			}
 			if r.Refused, err = s.refusalsBefore(ctx, actor, r); err != nil {
 				return err
 			}
@@ -1256,9 +1274,65 @@ func checkCells(in []CellInput) ([]CellInput, error) {
 		if len(c.Command) > 8000 || len(c.Dir) > 1000 {
 			return nil, invalid("a command can be at most 8000 characters and its directory 1000")
 		}
+		dir, err := CleanCellDir(c.Dir)
+		if err != nil {
+			return nil, err
+		}
+		c.Dir = dir
 		out = append(out, c)
 	}
 	return out, nil
+}
+
+func hasWinDrivePrefix(s string) bool {
+	return len(s) >= 2 && s[1] == ':' && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z'))
+}
+
+// CleanCellDir validates and normalizes a command cell's directory at request
+// creation time (WP-2279). Empty (or ".") defaults to the session/runner
+// directory when run. Relative subdirectories (like "db") stay relative and are
+// resolved when run. Absolute paths must be clean and must not point into an
+// ephemeral runner job worktree.
+func CleanCellDir(raw string) (string, error) {
+	d := strings.TrimSpace(raw)
+	if d == "" {
+		return "", nil
+	}
+	if len(d) > 512 {
+		return "", invalid("directory can be at most 512 characters")
+	}
+	if strings.ContainsAny(d, "\x00\r\n") {
+		return "", invalid("directory %q contains invalid characters", raw)
+	}
+	if strings.HasPrefix(d, "/") || winDrive.MatchString(d) {
+		c, ok := cleanDir(d)
+		if !ok {
+			return "", invalid("directory %q must be a clean path without '..'", raw)
+		}
+		if IsRunnerWorkdir(c) {
+			return "", invalid("directory %q is an ephemeral runner job worktree that is removed when the job ends; omit --dir or pass an allowed directory", raw)
+		}
+		return c, nil
+	}
+	if strings.HasPrefix(d, `\`) || hasWinDrivePrefix(d) {
+		return "", invalid("directory %q must be a clean path without '..'", raw)
+	}
+	rel := strings.ReplaceAll(d, `\`, "/")
+	for _, seg := range strings.Split(rel, "/") {
+		if seg == ".." {
+			return "", invalid("directory %q must not contain '..'", raw)
+		}
+	}
+	c := path.Clean(rel)
+	if c == "." {
+		return "", nil
+	}
+	// Re-check after path.Clean so inputs like "./C:/foo" or "./C:rel" cannot
+	// turn into absolute or drive-relative paths.
+	if strings.HasPrefix(c, "/") || hasWinDrivePrefix(c) {
+		return "", invalid("directory %q must be a clean path without '..'", raw)
+	}
+	return c, nil
 }
 
 // cleanRepoPath validates a path relative to the repo root.
