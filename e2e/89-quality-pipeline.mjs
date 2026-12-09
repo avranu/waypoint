@@ -13,6 +13,15 @@ const errors = [];
 const fail = (m) => (console.log("FAIL", m), errors.push(m));
 const ok = (c, m) => (c ? console.log("ok  ", m) : fail(m));
 const H = { "X-Waypoint-Client": "web" };
+// The request can leave before React commits the pending state, so wait for
+// the controls to turn disabled (the request stays held meanwhile).
+const turnDisabled = (...locators) =>
+  Promise.all(
+    locators.map((l) => l.and(l.page().locator(":disabled")).waitFor()),
+  ).then(
+    () => true,
+    () => false,
+  );
 
 const browser = await chromium.launch();
 try {
@@ -262,7 +271,7 @@ try {
     await page.getByRole("button", { name: "Save override" }).click();
     await sent;
     ok(
-      (await expanded.isDisabled()) && (await scopeSelect.isDisabled()),
+      await turnDisabled(expanded, scopeSelect),
       `form controls and scope selector are disabled while saving (${tag})`,
     );
     release();
@@ -305,9 +314,7 @@ try {
     await page.getByRole("button", { name: "Reset override" }).click();
     await deleted;
     ok(
-      (await expanded.isDisabled()) &&
-        (await quality.isDisabled()) &&
-        (await scopeSelect.isDisabled()),
+      await turnDisabled(expanded, quality, scopeSelect),
       `form controls and scope selector are disabled while resetting (${tag})`,
     );
     releaseReset();
