@@ -726,6 +726,10 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (9, 1, 9, 'T9', '', 1, 1, 'google/antigravity', 0, 0)`,
 		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (13, 1, 'box', 'cl-draw', 'claude', 'anthropic/claude-code', 9, 'ended', 90000, 120000)`,
 		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (14, 1, 'box', 'ag-later', 'antigravity', 'google/antigravity', 9, 'ended', 500000, 600000)`,
+		// 10: Two different harnesses both overlap assigned_at=100000 -> ambiguous, marked policy='mixed'
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (10, 1, 10, 'T10', '', 1, 1, 'google/antigravity', 0, 0)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (15, 1, 'box', 'ag-ovl', 'antigravity', 'google/antigravity', 10, 'ended', 50000, 700000)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (16, 1, 'box', 'cl-ovl', 'claude', 'anthropic/claude-code', 10, 'ended', 80000, 700000)`,
 	}
 	for n := 1; n <= 7; n++ {
 		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (%d, 'scouts', 'thompson', 100, '')`, n))
@@ -733,6 +737,7 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 	qs = append(qs,
 		`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (8, 'scouts', 'thompson', 100000, '')`,
 		`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (9, 'scouts', 'thompson', 100000, '')`,
+		`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (10, 'scouts', 'thompson', 100000, '')`,
 	)
 	for _, q := range qs {
 		if _, err := d.W.ExecContext(ctx, q); err != nil {
@@ -743,10 +748,10 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got string
-	if err := d.W.QueryRowContext(ctx, `SELECT group_concat(issue_id || '=' || harness, ', ') FROM (SELECT issue_id, harness FROM delegation_assignments ORDER BY issue_id)`).Scan(&got); err != nil {
+	if err := d.W.QueryRowContext(ctx, `SELECT group_concat(issue_id || '=' || harness || ':' || policy, ', ') FROM (SELECT issue_id, harness, policy FROM delegation_assignments ORDER BY issue_id)`).Scan(&got); err != nil {
 		t.Fatal(err)
 	}
-	if want := "1=claude, 2=antigravity, 3=antigravity, 4=gemini-cli, 5=codex, 6=other, 7=claude, 8=antigravity, 9=claude"; got != want {
-		t.Errorf("backfilled harnesses = %q\n                  want %q", got, want)
+	if want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=claude:thompson, 8=antigravity:thompson, 9=claude:thompson, 10=claude:mixed"; got != want {
+		t.Errorf("backfilled rows = %q\n             want %q", got, want)
 	}
 }

@@ -49,3 +49,24 @@ SET harness = coalesce(
     'claude'
 )
 WHERE harness = '';
+
+-- If multiple distinct harnesses had sessions overlapping assigned_at on the
+-- same issue, the pre-migration drawer is ambiguous: mark thompson rows 'mixed'
+-- so neither harness's estimate is polluted.
+UPDATE delegation_assignments
+SET policy = 'mixed'
+WHERE policy = 'thompson'
+  AND (
+    SELECT count(DISTINCT CASE
+        WHEN lower(trim(s.cli)) IN ('claude', 'claude-code') THEN 'claude'
+        WHEN lower(trim(s.cli)) IN ('antigravity', 'agy', 't3', 't3code') THEN 'antigravity'
+        WHEN lower(trim(s.cli)) IN ('gemini-cli', 'gemini') THEN 'gemini-cli'
+        WHEN lower(trim(s.cli)) IN ('codex', 'openai-codex') THEN 'codex'
+        ELSE lower(trim(s.cli))
+    END)
+    FROM agent_sessions s
+    WHERE s.issue_id = delegation_assignments.issue_id
+      AND trim(coalesce(s.cli, '')) != ''
+      AND s.started_at <= delegation_assignments.assigned_at + 60000
+      AND s.last_seen_at >= delegation_assignments.assigned_at - 60000
+  ) > 1;

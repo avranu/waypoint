@@ -776,4 +776,31 @@ func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
 	if bestTaken == nil || bestTaken.Policy != "best" || !strings.Contains(bestTaken.Text, "delegate_task") {
 		t.Fatalf("best row takeover = %+v, want policy=best with antigravity text", bestTaken)
 	}
+
+	// Concurrent first-draw conflict across harnesses: atomic ON CONFLICT DO UPDATE
+	// marks a thompson row 'mixed' when a second harness loses the INSERT race.
+	raceIss := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Concurrent harness draw"})
+	e.exec(`UPDATE issues SET claimed_by = 'google/gemini-2.5-pro', claimed_at = ? WHERE id = ?`, e.s.nowMS(), raceIss.ID)
+	a1 := &Actor{User: e.me.User, Agent: "google/gemini-2.5-pro", AgentEnv: "google/gemini-cli"}
+	a2 := &Actor{User: e.me.User, Agent: "google/gemini-2.5-pro"}
+	doneCh := make(chan error, 2)
+	go func() {
+		_, err := e.s.IssueArms(e.ctx, a1, raceIss.Key, IssueArmsInput{Via: "next", Delegation: true})
+		doneCh <- err
+	}()
+	go func() {
+		_, err := e.s.IssueArms(e.ctx, a2, raceIss.Key, IssueArmsInput{Via: "next", Delegation: true})
+		doneCh <- err
+	}()
+	for range 2 {
+		if err := <-doneCh; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.s.db.R.QueryRow(`SELECT policy FROM delegation_assignments WHERE issue_id = ?`, raceIss.ID).Scan(&storedPolicy); err != nil {
+		t.Fatal(err)
+	}
+	if storedPolicy != "mixed" {
+		t.Fatalf("concurrent cross-harness draw policy = %q, want mixed", storedPolicy)
+	}
 }

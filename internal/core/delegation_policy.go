@@ -864,7 +864,9 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 	}
 	raw, _ := json.Marshal(shares)
 	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO delegation_assignments(issue_id, arm, policy, propensity, shares, risk, text_len, via, assigned_at, harness)
-		VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_id) DO NOTHING`,
+		VALUES (?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(issue_id) DO UPDATE SET
+			policy = CASE WHEN delegation_assignments.policy = 'thompson' AND coalesce(nullif(delegation_assignments.harness, ''), 'claude') != excluded.harness THEN 'mixed' ELSE delegation_assignments.policy END`,
 		i.ID, arm, policy, propensity, string(raw), risk, prepTextLen(i), via, s.nowMS(), h); err != nil {
 		return nil, err
 	}
