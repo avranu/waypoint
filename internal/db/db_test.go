@@ -777,7 +777,7 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		// 18: Upper window boundary inclusive (started_at = assigned_at + 60000 = 160000) -> matched as antigravity:thompson
 		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (18, 1, 18, 'T18', '', 1, 1, '', 0, 0)`,
 		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (7, 18, 'google/antigravity', 1, 160000, 200000, 'done', NULL)`,
-		// 19: Upper window boundary exclusive (started_at = assigned_at + 60001 = 160001) -> falls through to unknown, later run marks mixed
+		// 19: Upper window boundary exclusive (started_at = assigned_at + 60001 = 160001) -> falls through to unknown, later run does not mark an unattributed row mixed
 		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (19, 1, 19, 'T19', '', 1, 1, '', 0, 0)`,
 		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (8, 19, 'google/antigravity', 1, 160001, 200000, 'done', NULL)`,
 		// 20: Lower window boundary inclusive (ended_at = assigned_at - 60000 = 40000) -> matched as antigravity:thompson
@@ -844,7 +844,7 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (36, 1, 'box', 'cl-draw-35', 'claude', 'anthropic/claude-code', 101, 'ended', 90000, 400000)`,
 		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (36, 'claimed', 'issue', 35, 95000)`,
 		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (36, 'claimed', 'issue', 101, 300000)`,
-		// 36: Antigravity session was live on issue 100 at draw time and only claimed issue 36 well after draw (500000), no other session -> does NOT steal draw harness as antigravity:thompson; falls through to unknown and marks mixed
+		// 36: Antigravity session was live on issue 100 at draw time and only claimed issue 36 well after draw (500000), no other session -> does NOT steal draw harness as antigravity:thompson; falls through to unknown:thompson (evidence-free rows are never marked mixed)
 		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (36, 1, 36, 'T36', '', 1, 1, '', 0, 0)`,
 		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (37, 1, 'box', 'ag-later-36', 'antigravity', 'google/antigravity', 36, 'ended', 50000, 600000)`,
 		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (37, 'claimed', 'issue', 100, 50000)`,
@@ -872,7 +872,7 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 	if _, err := d.W.ExecContext(ctx, string(body)); err != nil {
 		t.Fatal(err)
 	}
-	want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=unknown:thompson, 8=antigravity:thompson, 9=claude:mixed, 10=claude:mixed, 11=antigravity:thompson, 12=claude:mixed, 13=claude:thompson, 14=antigravity:thompson, 15=antigravity:mixed, 16=claude:mixed, 17=claude:mixed, 18=antigravity:thompson, 19=unknown:mixed, 20=antigravity:thompson, 21=unknown:thompson, 22=claude:best, 23=claude:excluded, 24=antigravity:thompson, 25=unknown:thompson, 26=antigravity:thompson, 27=unknown:thompson, 28=claude:mixed, 29=claude:thompson, 30=claude:mixed, 31=claude:thompson, 32=claude:mixed, 33=claude:thompson, 34=antigravity:thompson, 35=claude:mixed, 36=unknown:mixed"
+	want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=unknown:thompson, 8=antigravity:thompson, 9=claude:mixed, 10=claude:mixed, 11=antigravity:thompson, 12=claude:mixed, 13=claude:thompson, 14=antigravity:thompson, 15=antigravity:mixed, 16=claude:mixed, 17=claude:mixed, 18=antigravity:thompson, 19=unknown:thompson, 20=antigravity:thompson, 21=unknown:thompson, 22=claude:best, 23=claude:excluded, 24=antigravity:thompson, 25=unknown:thompson, 26=antigravity:thompson, 27=unknown:thompson, 28=claude:mixed, 29=claude:thompson, 30=claude:mixed, 31=claude:thompson, 32=claude:mixed, 33=claude:thompson, 34=antigravity:thompson, 35=claude:mixed, 36=unknown:thompson"
 	readBack := func() string {
 		var got string
 		if err := d.W.QueryRowContext(ctx, `SELECT group_concat(issue_id || '=' || harness || ':' || policy, ', ') FROM (SELECT issue_id, harness, policy FROM delegation_assignments ORDER BY issue_id)`).Scan(&got); err != nil {

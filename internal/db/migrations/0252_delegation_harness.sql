@@ -143,6 +143,7 @@ WHERE harness = '';
 UPDATE delegation_assignments
 SET policy = 'mixed'
 WHERE policy = 'thompson'
+  AND harness != 'unknown'
   AND (
     EXISTS (
         SELECT 1

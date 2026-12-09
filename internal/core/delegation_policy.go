@@ -127,7 +127,7 @@ func classifyDelegAgent(agent string) string {
 	case strings.Contains(s, "claude") || strings.Contains(s, "anthropic"):
 		return "claude"
 	default:
-		return "other"
+		return ""
 	}
 }
 
@@ -769,6 +769,11 @@ func (s *Service) delegHarnessForActor(ctx context.Context, q queryer, a *Actor)
 		}
 		if h := classifyDelegAgent(a.Agent); h != "" {
 			return h, nil
+		}
+		// The caller itself is a named agent we do not recognize: treat it as
+		// a generic non-Claude harness rather than assuming Claude Code.
+		if strings.TrimSpace(a.Agent) != "" {
+			return "other", nil
 		}
 	}
 	return "claude", nil

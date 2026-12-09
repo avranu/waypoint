@@ -659,7 +659,7 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 			round := e.s.delegationRoundLine(e.ctx, i.ID, tc.actor.Session)
 			if def.Key == delegArmNone {
 				if d == nil || d.Text != "" || round != "" {
-					t.Errorf("%s none arm: Text=%q Round=%q, want both empty", tc.harness, d.Text, round)
+					t.Errorf("%s none arm: delegation=%+v Round=%q, want both empty", tc.harness, d, round)
 				}
 				continue
 			}
