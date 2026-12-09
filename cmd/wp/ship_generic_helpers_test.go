@@ -265,3 +265,17 @@ func TestWaitHeldShipEndedClearsHeldRecord(t *testing.T) {
 		t.Fatal("waitHeldShip ended-with-pull did not clear held record")
 	}
 }
+
+func TestShipWorkWaitReopenClearsHeldRecord(t *testing.T) {
+	c, _, _ := waitEnv(t, waitingAnswer(), say(map[string]any{"outcome": "pull", "text": "Waypoint shipped it: PR 5", "pull": map[string]any{"number": 5}}))
+	branch := "t3/reopen-clear"
+	held := &openedPR{Held: "HELD-TEXT", HeldNeedsAgent: new(bool), branch: branch}
+	opened := &openedPR{Pull: &prDetail{Number: 5, Repo: "a/b", URL: "https://git.example/a/b/pulls/5"}, branch: branch}
+	if _, err := shipWorkHeld(t, c, held, opened); err != nil {
+		t.Fatal(err)
+	}
+	c2, _ := newCLI(new(bytes.Buffer), new(bytes.Buffer))
+	if c2.hasHeldShip(cwdCheckout(), branch, []string{"WP-9"}) {
+		t.Fatal("shipWork post-wait reopen did not clear held record")
+	}
+}
