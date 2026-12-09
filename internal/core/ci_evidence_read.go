@@ -293,17 +293,10 @@ type ciRepoTestEvidence struct {
 }
 
 // ciRepoEvidence reads a repo's stored test evidence since `since` (unix ms),
-// reusing ciTestsOf's summary check to short-circuit repos with no stored
-// evidence in the window (WP-2256).
+// querying the covering task index once and skipping ciTestsFailedTasksSQL
+// when the repo has no stored test runs in the window (WP-2256).
 func (s *Service) ciRepoEvidence(ctx context.Context, r ciRepoRef, since int64) (*ciRepoTestEvidence, error) {
-	var summary CITests
-	if err := s.ciTestsOf(ctx, r, since, "", "summary", &summary); err != nil {
-		return nil, err
-	}
 	ev := &ciRepoTestEvidence{tasks: map[int64]bool{}}
-	if summary.Runs == 0 {
-		return ev, nil
-	}
 	rows, err := s.db.R.QueryContext(ctx, ciTestsEvidenceTasksSQL, r.forge.ID, r.repo, since)
 	if err != nil {
 		return nil, err
@@ -319,6 +312,9 @@ func (s *Service) ciRepoEvidence(ctx context.Context, r ciRepoRef, since int64) 
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	if len(ev.tasks) == 0 {
+		return ev, nil
 	}
 	rows, err = s.db.R.QueryContext(ctx, ciTestsFailedTasksSQL, since, r.forge.ID, r.repo)
 	if err != nil {
