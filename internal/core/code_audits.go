@@ -16,6 +16,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
+	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 )
 
 const (
@@ -702,6 +703,14 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		}
 		if in.ledger != "" {
 			prContext += "\n\n" + in.ledger
+		}
+		if known != nil && in.purpose == "" {
+			if ch := s.prChurnStatus(ctx, known); ch != nil && ch.Report.Tripped {
+				if sec := prchurn.RenderReviewerSection(ch.Report, nil); sec != "" {
+					// fenced as the review prompt fences it: it quotes paths and regexes from review comments and diffs
+					prContext += "\n" + strings.TrimRight(fmt.Sprintf(promptChurn, untrusted(sec)), "\n")
+				}
+			}
 		}
 	case "branch":
 		a.Ref, a.Base = strings.TrimSpace(in.Ref), strings.TrimSpace(in.Base)

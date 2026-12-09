@@ -371,11 +371,11 @@ type CIWorkPR struct {
 // the longest chain (snapshot, pools, layout, lines, jobs, tests) fits in
 // Whole. A variable so the tests can shorten it.
 var ciDoctorBudgets = struct {
-	Whole, Snapshot, Pools, Layout, Lines, Mains, Jobs, Tests, Limits, CIWork, Runners, Timeouts, Drafts time.Duration
+	Whole, Snapshot, Pools, Layout, Lines, Mains, Jobs, Tests, Limits, CIWork, Runners, Timeouts, Drafts, Churn time.Duration
 }{
 	Whole: 50 * time.Second, Snapshot: 20 * time.Second, Pools: 2 * time.Second, Layout: 3 * time.Second, Lines: 10 * time.Second,
 	Mains: 5 * time.Second, Jobs: 5 * time.Second, Tests: 10 * time.Second,
-	Limits: 10 * time.Second, CIWork: 10 * time.Second, Runners: 10 * time.Second, Timeouts: 10 * time.Second, Drafts: 10 * time.Second,
+	Limits: 10 * time.Second, CIWork: 10 * time.Second, Runners: 10 * time.Second, Timeouts: 10 * time.Second, Drafts: 10 * time.Second, Churn: 10 * time.Second,
 }
 
 // doctorSteps times the doctor's steps and keeps what each couldn't read.
@@ -603,6 +603,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 	})
 	var timeoutFindings []CIFinding
 	var draftFindings []CIFinding
+	var churnFindings []CIFinding
 	shown := func(c context.Context) func(int64, string) bool {
 		visible := visibleIn(c)
 		return func(forgeID int64, repo string) bool {
@@ -631,6 +632,13 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 			return err
 		})
 	})
+	side(func() {
+		t.step(s, ctx, "churn", "pull requests in review churn", bud.Churn, func(c context.Context) error {
+			var err error
+			churnFindings, err = s.doctorPRChurn(c, visibleIn(c))
+			return err
+		})
+	})
 	wg.Wait()
 	d.Findings = append(d.Findings, limits.Findings...)
 
@@ -642,6 +650,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 	d.Missing = t.missing
 	extra := append(timeoutFindings, runnerFindings...)
 	extra = append(extra, draftFindings...)
+	extra = append(extra, churnFindings...)
 	if len(t.missing) > 0 {
 		extra = append(extra, CIFinding{Level: "warn", Kind: "doctor_partial", Title: "The doctor could not read all of CI: " + strings.Join(t.missing, "; "),
 			Detail: "What follows is what was read; what is missing is not reported as fine.", Next: "wp ci doctor, again in a minute"})

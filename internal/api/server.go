@@ -429,14 +429,18 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 		if sid := strings.TrimSpace(r.Header.Get("X-Waypoint-Session")); sid != "" && a.User != nil {
 			machine := strings.TrimSpace(r.Header.Get("X-Waypoint-Machine"))
 			cliName := strings.TrimSpace(r.Header.Get("X-Waypoint-Session-CLI"))
+			hookPath := strings.HasPrefix(r.URL.Path, "/api/v1/sessions/hook") ||
+				strings.HasPrefix(r.URL.Path, "/api/v1/sessions/outstanding") ||
+				strings.HasPrefix(r.URL.Path, "/api/v1/sessions/bundle")
 			if cliName != "" && cliName != "claude" && a.IsAgent() && r.Method != http.MethodGet && r.Method != http.MethodHead {
-				a.Session = s.svc.EnsureCLISession(r.Context(), a, sid, machine, cliName, strings.TrimSpace(r.Header.Get("X-Waypoint-Cwd")))
+				a.Session = s.svc.EnsureCLISessionWithModel(r.Context(), a, sid, machine, cliName,
+					strings.TrimSpace(r.Header.Get("X-Waypoint-Cwd")),
+					strings.TrimSpace(r.Header.Get("X-Waypoint-Model")),
+					strings.TrimSpace(r.Header.Get("X-Waypoint-Effort")))
 			} else {
 				a.Session = s.svc.SessionForHeader(r.Context(), a.User.ID, sid, machine)
 			}
-			if a.Session == 0 && r.Method != http.MethodGet && r.Method != http.MethodHead && !strings.HasPrefix(r.URL.Path, "/api/v1/sessions/hook") &&
-				!strings.HasPrefix(r.URL.Path, "/api/v1/sessions/outstanding") &&
-				!strings.HasPrefix(r.URL.Path, "/api/v1/sessions/bundle") {
+			if a.Session == 0 && r.Method != http.MethodGet && r.Method != http.MethodHead && !hookPath {
 				if n := noteFrom(r); n != nil {
 					n.unregistered = &unregisteredWrite{user: a.User.ID, machine: machine}
 				}

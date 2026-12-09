@@ -85,6 +85,7 @@ type antigravityWire struct {
 	TranscriptPath        string   `json:"transcriptPath"`
 	ArtifactDirectoryPath string   `json:"artifactDirectoryPath"`
 	ModelName             string   `json:"modelName"`
+	Model                 string   `json:"model"`
 	LastUserInput         string   `json:"lastUserInput"`
 	HookEventName         string   `json:"hookEventName"`
 	Cwd                   string   `json:"cwd"`
@@ -123,6 +124,9 @@ func (antigravityAdapter) Decode(raw []byte) (Event, error) {
 		cwd = antigravityWorkspacePath(w.WorkspacePaths[0])
 	}
 	model := strings.TrimSpace(w.ModelName)
+	if model == "" {
+		model = strings.TrimSpace(w.Model)
+	}
 	if strings.EqualFold(model, "auto") {
 		model = ""
 	}
