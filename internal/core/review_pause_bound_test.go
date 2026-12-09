@@ -30,8 +30,8 @@ func TestRoundOnAUsagePauseIsBoundedAndTold(t *testing.T) {
 			a.stopWith("Waiting for the review.")
 			id := a.step().reviewID.Int64
 			c.set(a)
-			for range 60 {
-				a.tickAll(30 * time.Minute)
+			for range 12 {
+				a.tickAll(150 * time.Minute)
 			}
 			a.s.Wait()
 			if st := a.round(id).state; st == RoundPending {
