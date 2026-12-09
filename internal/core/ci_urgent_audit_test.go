@@ -515,3 +515,41 @@ func TestClaimUrgentQueryPlanAvoidsTableScans(t *testing.T) {
 		}
 	}
 }
+
+// A before_pr that carries a pr_id of a PR that has since closed (as
+// nextRoundBeforePR copies it into a later round) falls back to the round's own
+// urgent flag instead of reading the dead PR's label.
+func TestUrgentAuditClosedCarriedPRFallsBackToFlag(t *testing.T) {
+	e := newEnv(t)
+	yes := true
+	e.runner(e.admin, "worker", func(reg *RunnerRegistration) {
+		reg.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+		reg.Features = []string{FeatureAudit, FeatureLightLane}
+	})
+	p := e.project(e.admin, "App", "")
+	f := e.forge("forgejo", "https://git.example.com", false)
+	closedPR := e.armedPR(f.ID, "acme/app", 20, 3, "[]")
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE pull_requests SET state = 'closed' WHERE id = ?`, closedPR.pr); err != nil {
+		t.Fatal(err)
+	}
+	now := e.s.nowMS()
+	mk := func(urgent string) int64 {
+		aid, job := e.auditJob(p.ID, f.ID, sql.NullInt64{}, AuditReview, "", "claude")
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO work_log(issue_id, project_id, kind, state, audit_id, before_pr, created_at, updated_at)
+			VALUES (NULL, ?, 'review', 'running', ?, ?, ?, ?)`,
+			p.ID, aid, `{"repo":"acme/app","branch":"b","pr_id":`+itoa64(closedPR.pr)+urgent+`}`, now, now); err != nil {
+			t.Fatal(err)
+		}
+		return job.ID
+	}
+	urgentID, plainID := mk(`,"urgent":true`), mk("")
+	for id, want := range map[int64]bool{urgentID: true, plainID: false} {
+		var got bool
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT `+urgentAuditJob+` FROM runner_jobs WHERE id = ?`, id).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("job %d urgent = %v, want %v", id, got, want)
+		}
+	}
+}

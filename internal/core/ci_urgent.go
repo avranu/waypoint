@@ -81,15 +81,16 @@ const (
 // urgentWorkLog is SQL true when work_log row w is an urgent review round:
 // when before_pr records an existing PR (pr_id > 0), only that PR's live
 // open/draft ci-urgent label counts (so held wp ship rounds on existing PRs
-// follow both `wp pr urgent` and `wp pr urgent --off`); otherwise, before a PR
-// opens, either before_pr.urgent is JSON true or w.issue_id carries ci-urgent.
+// follow both `wp pr urgent` and `wp pr urgent --off`); otherwise (no PR, or
+// the recorded one is closed or merged, as carried into a later round by
+// nextRoundBeforePR), either before_pr.urgent is JSON true or w.issue_id carries ci-urgent.
 // json_extract stays strictly inside the THEN branch of CASE WHEN json_valid
 // because SQLite does not guarantee short-circuit evaluation of AND operands.
 const urgentWorkLog = `(CASE` +
 	` WHEN w.before_pr != '' AND json_valid(w.before_pr) THEN` +
 	` (CASE` +
-	` WHEN coalesce(json_extract(w.before_pr, '$.pr_id'), 0) > 0` +
-	` THEN EXISTS (SELECT 1 FROM pull_requests p WHERE p.id = CAST(json_extract(w.before_pr, '$.pr_id') AS INTEGER) AND p.state IN ('open', 'draft') AND ` + urgentPR + `)` +
+	` WHEN coalesce(json_extract(w.before_pr, '$.pr_id'), 0) > 0 AND EXISTS (SELECT 1 FROM pull_requests p WHERE p.id = CAST(json_extract(w.before_pr, '$.pr_id') AS INTEGER) AND p.state IN ('open', 'draft'))` +
+	` THEN EXISTS (SELECT 1 FROM pull_requests p WHERE p.id = CAST(json_extract(w.before_pr, '$.pr_id') AS INTEGER) AND ` + urgentPR + `)` +
 	` ELSE json_extract(w.before_pr, '$.urgent') = 1 OR (w.issue_id IS NOT NULL AND ` + urgentTaskWorkLog + `)` +
 	` END)` +
 	` ELSE (w.issue_id IS NOT NULL AND ` + urgentTaskWorkLog + `)` +
