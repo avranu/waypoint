@@ -699,7 +699,23 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 	}
 	backfillSQL := string(body)[idx:]
 
+	// Reset delegation_assignments to its pre-0246 schema so the full migration
+	// (including ALTER TABLE on populated rows and CREATE INDEX) runs end-to-end.
 	qs := []string{
+		`DROP INDEX IF EXISTS agent_sessions_issue`,
+		`DROP TABLE delegation_assignments`,
+		`CREATE TABLE delegation_assignments (
+			issue_id    INTEGER PRIMARY KEY REFERENCES issues(id) ON DELETE CASCADE,
+			arm         TEXT    NOT NULL,
+			policy      TEXT    NOT NULL,
+			propensity  REAL    NOT NULL DEFAULT 1,
+			shares      TEXT    NOT NULL DEFAULT '{}',
+			risk        TEXT    NOT NULL DEFAULT '',
+			text_len    INTEGER NOT NULL DEFAULT 0,
+			via         TEXT    NOT NULL DEFAULT '',
+			assigned_at INTEGER NOT NULL
+		)`,
+		`CREATE INDEX delegation_assignments_at ON delegation_assignments(assigned_at)`,
 		`INSERT INTO users(id, username, email, password_hash, created_at, updated_at) VALUES (1, 'u', 'u@example.com', '', 0, 0)`,
 		`INSERT INTO projects(id, key, name, created_at, updated_at) VALUES (1, 'P', 'P', 0, 0)`,
 		`INSERT INTO statuses(id, project_id, name, category, position) VALUES (1, 1, 'To Do', 'todo', 0)`,
@@ -757,26 +773,69 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (23, 1, 'box', 'cl-draw-17', 'claude', 'anthropic/claude-code', 17, 'ended', 90000, 150000)`,
 		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (5, 17, 'anthropic/claude-code', 1, 100000, 150000, 'released', 23)`,
 		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (6, 17, 'google/antigravity', 1, 500000, 600000, 'done', NULL)`,
+		// 18: Upper window boundary inclusive (started_at = assigned_at + 60000 = 160000) -> matched as antigravity:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (18, 1, 18, 'T18', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (7, 18, 'google/antigravity', 1, 160000, 200000, 'done', NULL)`,
+		// 19: Upper window boundary exclusive (started_at = assigned_at + 60001 = 160001) -> falls through to claude, later run marks mixed
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (19, 1, 19, 'T19', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (8, 19, 'google/antigravity', 1, 160001, 200000, 'done', NULL)`,
+		// 20: Lower window boundary inclusive (ended_at = assigned_at - 60000 = 40000) -> matched as antigravity:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (20, 1, 20, 'T20', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (9, 20, 'google/antigravity', 1, 10000, 40000, 'done', NULL)`,
+		// 21: Lower window boundary exclusive (ended_at = assigned_at - 60001 = 39999) -> excluded, falls back to claude:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (21, 1, 21, 'T21', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (10, 21, 'google/antigravity', 1, 10000, 39999, 'done', NULL)`,
+		// 22: Non-thompson ('best') row with conflicting harnesses -> WHERE policy='thompson' preserves 'best'
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (22, 1, 22, 'T22', '', 1, 1, 'google/antigravity', 0, 0)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (24, 1, 'box', 'cl-best-22', 'claude', 'anthropic/claude-code', 22, 'ended', 90000, 120000)`,
+		// 23: Non-thompson ('excluded') row with conflicting harnesses -> preserves 'excluded'
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (23, 1, 23, 'T23', '', 1, 1, 'google/antigravity', 0, 0)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (25, 1, 'box', 'cl-excl-23', 'claude', 'anthropic/claude-code', 23, 'ended', 90000, 120000)`,
 	}
 	for n := 1; n <= 7; n++ {
-		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (%d, 'scouts', 'thompson', 100, '')`, n))
+		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (%d, 'scouts', 'thompson', 100)`, n))
 	}
-	for n := 8; n <= 17; n++ {
-		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (%d, 'scouts', 'thompson', 100000, '')`, n))
+	for n := 8; n <= 21; n++ {
+		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (%d, 'scouts', 'thompson', 100000)`, n))
 	}
+	qs = append(qs,
+		`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (22, 'scouts', 'best', 100000)`,
+		`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (23, 'none', 'excluded', 100000)`,
+	)
 	for _, q := range qs {
 		if _, err := d.W.ExecContext(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
+	// Run the entire migration (ALTER TABLE + CREATE INDEX + backfill UPDATEs) on populated rows.
+	if _, err := d.W.ExecContext(ctx, string(body)); err != nil {
+		t.Fatal(err)
+	}
+	want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=claude:thompson, 8=antigravity:thompson, 9=claude:mixed, 10=claude:mixed, 11=antigravity:thompson, 12=claude:mixed, 13=claude:thompson, 14=antigravity:thompson, 15=antigravity:mixed, 16=claude:mixed, 17=claude:mixed, 18=antigravity:thompson, 19=claude:mixed, 20=antigravity:thompson, 21=claude:thompson, 22=claude:best, 23=claude:excluded"
+	readBack := func() string {
+		var got string
+		if err := d.W.QueryRowContext(ctx, `SELECT group_concat(issue_id || '=' || harness || ':' || policy, ', ') FROM (SELECT issue_id, harness, policy FROM delegation_assignments ORDER BY issue_id)`).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	if got := readBack(); got != want {
+		t.Errorf("backfilled rows = %q\n             want %q", got, want)
+	}
+	// Re-running the backfill UPDATEs is idempotent and preserves already-populated harness values
+	// (WHERE harness = '' guard) even if a non-thompson row's fallback inputs change.
+	if _, err := d.W.ExecContext(ctx, `UPDATE issues SET claimed_by = 'openai/codex' WHERE id = 22`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.W.ExecContext(ctx, backfillSQL); err != nil {
 		t.Fatal(err)
 	}
-	var got string
-	if err := d.W.QueryRowContext(ctx, `SELECT group_concat(issue_id || '=' || harness || ':' || policy, ', ') FROM (SELECT issue_id, harness, policy FROM delegation_assignments ORDER BY issue_id)`).Scan(&got); err != nil {
-		t.Fatal(err)
+	if got := readBack(); got != want {
+		t.Errorf("after re-run = %q\n          want %q", got, want)
 	}
-	if want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=claude:thompson, 8=antigravity:thompson, 9=claude:mixed, 10=claude:mixed, 11=antigravity:thompson, 12=claude:mixed, 13=claude:thompson, 14=antigravity:thompson, 15=antigravity:mixed, 16=claude:mixed, 17=claude:mixed"; got != want {
-		t.Errorf("backfilled rows = %q\n             want %q", got, want)
+	// Confirm the index was created by the migration.
+	var idxName string
+	if err := d.W.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='index' AND name='agent_sessions_issue'`).Scan(&idxName); err != nil || idxName != "agent_sessions_issue" {
+		t.Errorf("agent_sessions_issue index = %q, err=%v", idxName, err)
 	}
 }

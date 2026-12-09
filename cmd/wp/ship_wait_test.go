@@ -956,6 +956,17 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 		}
 	})
 
+	t.Run("codex with empty config path treats hooks as not installed", func(t *testing.T) {
+		t.Setenv("CODEX_SANDBOX", "1")
+		t.Setenv("HOME", "")
+		t.Setenv("CODEX_HOME", "")
+		t.Setenv("WP_CODEX_HOOKS", "")
+		out := runHeldShip(t, "--no-wait")
+		if !strings.Contains(out, "Notice:") || !strings.Contains(out, "wp hook codex") || !strings.Contains(out, "idle session") {
+			t.Fatalf("expected codex warning when config path is empty, got:\n%s", out)
+		}
+	})
+
 	t.Run("opencode warns without hooks", func(t *testing.T) {
 		t.Setenv("OPENCODE", "1")
 		out := runHeldShip(t, "--no-wait")

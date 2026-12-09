@@ -3,9 +3,15 @@
 -- history shows which variant was served (WP-2260).
 ALTER TABLE delegation_assignments ADD COLUMN harness TEXT NOT NULL DEFAULT '';
 
+-- Index agent_sessions(issue_id) so the backfill's per-issue session lookups
+-- (and future session lookups by issue) avoid full-table scans.
+CREATE INDEX IF NOT EXISTS agent_sessions_issue ON agent_sessions(issue_id) WHERE issue_id IS NOT NULL;
+
 -- Backfill pre-existing rows from durable draw-time evidence so prior
 -- non-Claude draws don't pollute Claude's partition even after shipping or
--- releasing clears issues.claimed_by:
+-- releasing clears issues.claimed_by. The ±60000 ms (60 s) slack around
+-- assigned_at accommodates clock skew and the brief gap between claimIssueTx /
+-- session heartbeat writes and IssueArms drawing the delegation arm:
 --   1. agent_runs covering assigned_at (joining agent_sessions for session-backed
 --      runs, falling back to agent_runs.agent for session-less runs),
 --   2. agent_sessions covering assigned_at when no run row covers draw time,

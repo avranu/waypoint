@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -73,13 +74,16 @@ func TestDelegationDraws(t *testing.T) {
 		if (d.Arm == delegArmNone) != (d.Text == "") {
 			t.Errorf("%s's text: %q", d.Arm, d.Text)
 		}
-		if again := e.delegation(e.ag, i, true); again == nil || again.Arm != d.Arm {
+		if again := e.delegation(e.ag, i, true); again == nil || again.Arm != d.Arm || again.Policy != "thompson" {
 			t.Errorf("kept: %+v then %+v", d, again)
 		}
 		if k == 0 {
-			var shares string
-			if err := e.s.db.R.QueryRow(`SELECT shares FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&shares); err != nil {
+			var shares, storedPolicy, storedHarness string
+			if err := e.s.db.R.QueryRow(`SELECT shares, policy, harness FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&shares, &storedPolicy, &storedHarness); err != nil {
 				t.Fatal(err)
+			}
+			if storedPolicy != "thompson" || storedHarness != "claude" {
+				t.Errorf("same-harness repeat mutated row: policy=%q harness=%q, want (thompson, claude)", storedPolicy, storedHarness)
 			}
 			var m map[string]float64
 			if json.Unmarshal([]byte(shares), &m) != nil || len(m) != 3 || math.Abs(m[delegArmNone]+m[delegArmScouts]+m[delegArmManager]-1) > 0.01 {
@@ -151,13 +155,49 @@ func TestDelegationRoundLine(t *testing.T) {
 		t.Errorf("no arm: %q", got)
 	}
 	e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (?, 'scouts', 'thompson', 1)`, i.ID)
-	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "Haiku workers may check findings for you") {
-		t.Errorf("claude scouts: %q", got)
+	wantClaudeScouts := "Delegation (arm scouts): Haiku workers may check findings for you (one finding each, file:line evidence asked); you decide each verdict and make the fixes."
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); got != wantClaudeScouts {
+		t.Errorf("claude scouts =\n%q\nwant:\n%q", got, wantClaudeScouts)
 	}
 	e.exec(`UPDATE delegation_assignments SET arm = 'manager' WHERE issue_id = ?`, i.ID)
-	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "Sonnet worker") {
-		t.Errorf("claude manager: %q", got)
+	wantClaudeManager := "Delegation (arm manager): hand the findings you judge real to your Sonnet worker (or a new sonnet-worker) to write the failing test and the fix, read its diff, and record each verdict yourself."
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); got != wantClaudeManager {
+		t.Errorf("claude manager =\n%q\nwant:\n%q", got, wantClaudeManager)
 	}
+	// Session-less review round after ship clears claimed_by: must NOT guess
+	// "claude", must keep policy='thompson', and must render Antigravity text
+	// (both via agent_runs fallback and via stored draw harness when no run exists).
+	e.exec(`UPDATE issues SET claimed_by = '' WHERE id = ?`, i.ID)
+	e.exec(`UPDATE delegation_assignments SET harness = 'antigravity', policy = 'thompson' WHERE issue_id = ?`, i.ID)
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send)") || strings.Contains(got, "Sonnet worker") {
+		t.Errorf("cleared-claim session-less antigravity round (no run) = %q", got)
+	}
+	var polAfterCleared string
+	if err := e.s.db.R.QueryRow(`SELECT policy FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&polAfterCleared); err != nil || polAfterCleared != "thompson" {
+		t.Errorf("cleared-claim session-less round mutated policy = %q (%v), want thompson", polAfterCleared, err)
+	}
+	e.exec(`INSERT INTO agent_runs(issue_id, agent, user_id, started_at, ended_at, outcome) VALUES (?, 'google/antigravity', ?, 1, 2, 'done')`, i.ID, e.me.User.ID)
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send)") || strings.Contains(got, "Sonnet worker") {
+		t.Errorf("cleared-claim session-less antigravity round (with run) = %q", got)
+	}
+	if err := e.s.db.R.QueryRow(`SELECT policy FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&polAfterCleared); err != nil || polAfterCleared != "thompson" {
+		t.Errorf("cleared-claim session-less round (with run) mutated policy = %q (%v), want thompson", polAfterCleared, err)
+	}
+	// Transient DB read failure (cancelled context) on a nonzero session must
+	// not fall through to "claude" or flip a non-Claude thompson row to 'mixed'.
+	gone, cancel := context.WithCancel(e.ctx)
+	cancel()
+	if got := e.s.delegationRoundLine(gone, i.ID, 999); got != "" {
+		t.Errorf("cancelled round line = %q, want empty", got)
+	}
+	if err := e.s.db.R.QueryRow(`SELECT policy FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&polAfterCleared); err != nil || polAfterCleared != "thompson" {
+		t.Errorf("cancelled round mutated policy = %q (%v), want thompson", polAfterCleared, err)
+	}
+	if _, err := e.s.delegationArm(gone, &Actor{User: e.me.User, Agent: "google/antigravity", Session: 999}, i.Issue, "next"); err == nil {
+		t.Error("delegationArm with cancelled context on nonzero session should return error, not fall through to claude")
+	}
+	e.exec(`DELETE FROM agent_runs WHERE issue_id = ?`, i.ID)
+
 	// When sessionID is 0, delegHarnessForSession falls back to issues.claimed_by.
 	e.exec(`UPDATE issues SET claimed_by = 'google/antigravity' WHERE id = ?`, i.ID)
 	e.exec(`UPDATE delegation_assignments SET harness = 'antigravity' WHERE issue_id = ?`, i.ID)
@@ -562,15 +602,39 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		t.Fatalf("first-draw antigravity did not draw both arms: scouts=%v manager=%v", sawScouts, sawManager)
 	}
 
-	// Invariant through the public IssueArms and delegationRoundLine surfaces:
-	// every non-none arm in delegArmDefs must render without Claude-only
-	// primitives on every non-Claude harness.
+	// First-draw storage checks for unknown vendor ('other') and unknown CLI
+	// ('other-cli' derived from the session row, not pre-inserted).
 	agOther := &Actor{User: e.me.User, Agent: "other/agent"}
 	agOther.Session = e.s.EnsureCLISession(e.ctx, agOther, "other-1", "box", "other-cli", "/work/app")
+	for _, tc := range []struct {
+		name        string
+		actor       *Actor
+		wantHarness string
+	}{
+		{"unknown vendor windsurf", &Actor{User: e.me.User, Agent: "windsurf/cascade"}, "other"},
+		{"unknown vendor openai gpt-5", &Actor{User: e.me.User, Agent: "openai/gpt-5"}, "other"},
+		{"unknown cli session", agOther, "other-cli"},
+	} {
+		t.Run("stored_"+tc.name, func(t *testing.T) {
+			i := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Store " + tc.name})
+			d := e.delegation(tc.actor, i, true)
+			if d == nil || d.Policy != "thompson" {
+				t.Fatalf("%s: got %+v", tc.name, d)
+			}
+			var gotHarness string
+			if err := e.s.db.R.QueryRow(`SELECT harness FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&gotHarness); err != nil {
+				t.Fatal(err)
+			}
+			if gotHarness != tc.wantHarness {
+				t.Errorf("%s stored harness = %q, want %q", tc.name, gotHarness, tc.wantHarness)
+			}
+		})
+	}
+
+	// Invariant through the public IssueArms and delegationRoundLine surfaces:
+	// delegArmNone returns empty Text and Round on every non-Claude harness, and
+	// every non-none arm in delegArmDefs renders without Claude-only primitives.
 	for _, def := range delegArmDefs {
-		if def.Key == delegArmNone {
-			continue
-		}
 		for _, tc := range []struct {
 			harness string
 			actor   *Actor
@@ -585,6 +649,12 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 			e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (?, ?, 'thompson', 1, ?)`, i.ID, def.Key, tc.harness)
 			d := e.delegation(tc.actor, i, true)
 			round := e.s.delegationRoundLine(e.ctx, i.ID, tc.actor.Session)
+			if def.Key == delegArmNone {
+				if d == nil || d.Text != "" || round != "" {
+					t.Errorf("%s none arm: Text=%q Round=%q, want both empty", tc.harness, d.Text, round)
+				}
+				continue
+			}
 			for _, pair := range []struct {
 				kind, text string
 			}{
@@ -752,6 +822,75 @@ func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
 	if !strings.Contains(rep.String(), "1 mixed-harness") {
 		t.Errorf("report String() missing mixed-harness count:\n%s", rep.String())
 	}
+	// JSON serialization of mixed and by_harness (present when populated, omitted on Claude-only clean report).
+	rawRep, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var repJSON map[string]any
+	if err := json.Unmarshal(rawRep, &repJSON); err != nil {
+		t.Fatal(err)
+	}
+	if repJSON["mixed"] != float64(1) {
+		t.Errorf("JSON mixed = %v, want 1 (%s)", repJSON["mixed"], string(rawRep))
+	}
+	if bh, ok := repJSON["by_harness"].(map[string]any); !ok || bh["antigravity"] == nil {
+		t.Errorf("JSON by_harness missing antigravity: %s", string(rawRep))
+	}
+	claudeOnlyRep := delegPolicyFrom(delegRowsOf(delegArmScouts, 3, 2, e.clockNow(), true), e.clockNow()).report(e.clockNow())
+	rawClaudeOnly, err := json.Marshal(claudeOnlyRep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claudeOnlyJSON map[string]any
+	if err := json.Unmarshal(rawClaudeOnly, &claudeOnlyJSON); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasBH := claudeOnlyJSON["by_harness"]; hasBH {
+		t.Errorf("Claude-only JSON must omit by_harness: %s", string(rawClaudeOnly))
+	}
+	if _, hasMixed := claudeOnlyJSON["mixed"]; hasMixed {
+		t.Errorf("Claude-only JSON with 0 mixed must omit mixed: %s", string(rawClaudeOnly))
+	}
+
+	// Resolved mixed row with extreme cost is excluded from pol.measured,
+	// per-arm Measured, and fitted Effect (fails if policy != 'thompson' filter is removed).
+	now := e.clockNow()
+	baseRows := append(delegRowsOf(delegArmNone, 12, 4, now, true), delegRowsOf(delegArmScouts, 12, 4, now, true)...)
+	basePol := delegPolicyFrom(baseRows, now)
+	baseRep := basePol.report(now)
+	mixedOutlier := delegRowsOf(delegArmScouts, 1, 5000, now, true)[0]
+	mixedOutlier.policy = "mixed"
+	withMixedPol := delegPolicyFrom(append(slices.Clone(baseRows), mixedOutlier), now)
+	withMixedRep := withMixedPol.report(now)
+	if withMixedPol.measured != basePol.measured || withMixedRep.Mixed != 1 {
+		t.Errorf("resolved mixed row changed measured=%d (base %d) or Mixed=%d", withMixedPol.measured, basePol.measured, withMixedRep.Mixed)
+	}
+	var baseScouts, mixedScouts, thompScouts DelegationArmReport
+	for _, a := range baseRep.Arms {
+		if a.Arm == delegArmScouts {
+			baseScouts = a
+		}
+	}
+	for _, a := range withMixedRep.Arms {
+		if a.Arm == delegArmScouts {
+			mixedScouts = a
+		}
+	}
+	if mixedScouts.Measured != baseScouts.Measured || math.Abs(mixedScouts.Effect-baseScouts.Effect) > 1e-9 {
+		t.Errorf("resolved mixed row contaminated scouts estimate: got %+v, base %+v", mixedScouts, baseScouts)
+	}
+	thompOutlier := *mixedOutlier
+	thompOutlier.policy = "thompson"
+	withThompPol := delegPolicyFrom(append(slices.Clone(baseRows), &thompOutlier), now)
+	for _, a := range withThompPol.report(now).Arms {
+		if a.Arm == delegArmScouts {
+			thompScouts = a
+		}
+	}
+	if thompScouts.Measured != baseScouts.Measured+1 || math.Abs(thompScouts.Effect-baseScouts.Effect) < 0.05 {
+		t.Errorf("control thompson outlier should shift Measured/Effect: got %+v, base %+v", thompScouts, baseScouts)
+	}
 
 	// Alternating harnesses under the same task keep original harness='claude'
 	// and neither session loses its own harness's review-round line.
@@ -760,11 +899,11 @@ func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
 		t.Fatal(err)
 	}
 	clSID, _ := res.LastInsertId()
-	if line := e.s.delegationRoundLine(e.ctx, i.ID, ag.Session); !strings.Contains(line, "delegate_task") {
-		t.Errorf("antigravity round line after takeover = %q, want delegate_task", line)
+	if line := e.s.delegationRoundLine(e.ctx, i.ID, ag.Session); line != delegArmRound(drawn.Arm, "antigravity") {
+		t.Errorf("antigravity round line after takeover =\n%q\nwant:\n%q", line, delegArmRound(drawn.Arm, "antigravity"))
 	}
-	if line := e.s.delegationRoundLine(e.ctx, i.ID, clSID); !strings.Contains(line, "Haiku workers") && !strings.Contains(line, "Sonnet worker") {
-		t.Errorf("claude round line after alternating harness = %q, want Claude round line", line)
+	if line := e.s.delegationRoundLine(e.ctx, i.ID, clSID); line != delegArmRound(drawn.Arm, "claude") {
+		t.Errorf("claude round line after alternating harness =\n%q\nwant:\n%q", line, delegArmRound(drawn.Arm, "claude"))
 	}
 
 	// Reverse takeover (antigravity back to claude) stays 'mixed' and keeps original harness.
@@ -779,6 +918,59 @@ func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
 		t.Fatalf("after reverse takeover = (policy=%q, harness=%q), want (mixed, claude)", storedPolicy, storedHarness)
 	}
 
+	// Repeated and concurrent cross-harness reads on an existing row stay idempotent
+	// (policy='mixed', harness unchanged, each caller gets its own harness text).
+	readStart := make(chan struct{})
+	readErrs := make(chan error, 6)
+	for n := range 3 {
+		go func(k int) {
+			<-readStart
+			d, err := e.s.delegationArm(e.ctx, ag, i.Issue, "next")
+			if err != nil {
+				readErrs <- err
+				return
+			}
+			if d == nil || d.Arm != drawn.Arm || d.Policy != "mixed" || !strings.Contains(d.Text, "delegate_task") {
+				readErrs <- fmt.Errorf("ag concurrent read %d: %+v", k, d)
+				return
+			}
+			if line := e.s.delegationRoundLine(e.ctx, i.ID, ag.Session); line != delegArmRound(drawn.Arm, "antigravity") {
+				readErrs <- fmt.Errorf("ag concurrent round %d: %q", k, line)
+				return
+			}
+			readErrs <- nil
+		}(n)
+		go func(k int) {
+			<-readStart
+			d, err := e.s.delegationArm(e.ctx, cl, i.Issue, "next")
+			if err != nil {
+				readErrs <- err
+				return
+			}
+			if d == nil || d.Arm != drawn.Arm || d.Policy != "mixed" || !strings.Contains(d.Text, "haiku-worker") {
+				readErrs <- fmt.Errorf("cl concurrent read %d: %+v", k, d)
+				return
+			}
+			if line := e.s.delegationRoundLine(e.ctx, i.ID, clSID); line != delegArmRound(drawn.Arm, "claude") {
+				readErrs <- fmt.Errorf("cl concurrent round %d: %q", k, line)
+				return
+			}
+			readErrs <- nil
+		}(n)
+	}
+	close(readStart)
+	for range 6 {
+		if err := <-readErrs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.s.db.R.QueryRow(`SELECT policy, harness FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&storedPolicy, &storedHarness); err != nil {
+		t.Fatal(err)
+	}
+	if storedPolicy != "mixed" || storedHarness != "claude" {
+		t.Fatalf("after concurrent cross-harness reads = (policy=%q, harness=%q), want (mixed, claude)", storedPolicy, storedHarness)
+	}
+
 	// Takeover of a 'best' row preserves policy 'best' and adapts text.
 	bestIss := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Best row takeover"})
 	e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (?, 'scouts', 'best', 1, 'claude')`, bestIss.ID)
@@ -788,29 +980,59 @@ func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
 	}
 
 	// Concurrent first-draw conflict across harnesses: atomic ON CONFLICT DO UPDATE
-	// marks a thompson row 'mixed' when a second harness loses the INSERT race.
-	raceIss := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Concurrent harness draw"})
-	e.exec(`UPDATE issues SET claimed_by = 'google/gemini-2.5-pro', claimed_at = ? WHERE id = ?`, e.s.nowMS(), raceIss.ID)
+	// marks a thompson row 'mixed' when a second harness loses the INSERT race, and
+	// both callers receive non-nil results for the same arm adapted to their harness.
 	a1 := &Actor{User: e.me.User, Agent: "google/gemini-2.5-pro", AgentEnv: "google/gemini-cli"}
 	a2 := &Actor{User: e.me.User, Agent: "google/gemini-2.5-pro"}
-	doneCh := make(chan error, 2)
-	go func() {
-		_, err := e.s.IssueArms(e.ctx, a1, raceIss.Key, IssueArmsInput{Via: "next", Delegation: true})
-		doneCh <- err
-	}()
-	go func() {
-		_, err := e.s.IssueArms(e.ctx, a2, raceIss.Key, IssueArmsInput{Via: "next", Delegation: true})
-		doneCh <- err
-	}()
-	for range 2 {
-		if err := <-doneCh; err != nil {
+	type raceRes struct {
+		who string
+		out *IssueArms
+		err error
+	}
+	for iter := range 5 {
+		raceIss := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: fmt.Sprintf("Concurrent harness draw %d", iter)})
+		e.exec(`UPDATE issues SET claimed_by = 'google/gemini-2.5-pro', claimed_at = ? WHERE id = ?`, e.s.nowMS(), raceIss.ID)
+		e.s.delegPol = nil
+		raceStart := make(chan struct{})
+		raceCh := make(chan raceRes, 2)
+		go func() {
+			<-raceStart
+			out, err := e.s.IssueArms(e.ctx, a1, raceIss.Key, IssueArmsInput{Via: "next", Delegation: true})
+			raceCh <- raceRes{"gemini-cli", out, err}
+		}()
+		go func() {
+			<-raceStart
+			out, err := e.s.IssueArms(e.ctx, a2, raceIss.Key, IssueArmsInput{Via: "next", Delegation: true})
+			raceCh <- raceRes{"antigravity", out, err}
+		}()
+		close(raceStart)
+		gotRace := map[string]*DelegationArm{}
+		for range 2 {
+			r := <-raceCh
+			if r.err != nil {
+				t.Fatalf("iter %d %s concurrent IssueArms: %v", iter, r.who, r.err)
+			}
+			if r.out == nil || r.out.Delegation == nil {
+				t.Fatalf("iter %d %s concurrent IssueArms returned nil Delegation: %+v", iter, r.who, r.out)
+			}
+			gotRace[r.who] = r.out.Delegation
+		}
+		if gotRace["gemini-cli"].Arm != gotRace["antigravity"].Arm {
+			t.Fatalf("iter %d concurrent draw returned mismatched arms: %+v vs %+v", iter, gotRace["gemini-cli"], gotRace["antigravity"])
+		}
+		if gotRace["gemini-cli"].Arm != delegArmNone {
+			if strings.Contains(gotRace["gemini-cli"].Text, "delegate_task") {
+				t.Errorf("iter %d gemini-cli got antigravity text:\n%s", iter, gotRace["gemini-cli"].Text)
+			}
+			if !strings.Contains(gotRace["antigravity"].Text, "delegate_task") {
+				t.Errorf("iter %d antigravity missing delegate_task:\n%s", iter, gotRace["antigravity"].Text)
+			}
+		}
+		if err := e.s.db.R.QueryRow(`SELECT policy FROM delegation_assignments WHERE issue_id = ?`, raceIss.ID).Scan(&storedPolicy); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := e.s.db.R.QueryRow(`SELECT policy FROM delegation_assignments WHERE issue_id = ?`, raceIss.ID).Scan(&storedPolicy); err != nil {
-		t.Fatal(err)
-	}
-	if storedPolicy != "mixed" {
-		t.Fatalf("concurrent cross-harness draw policy = %q, want mixed", storedPolicy)
+		if storedPolicy != "mixed" {
+			t.Fatalf("iter %d concurrent cross-harness draw policy = %q, want mixed", iter, storedPolicy)
+		}
 	}
 }

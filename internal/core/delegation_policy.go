@@ -733,53 +733,89 @@ func delegationArmOut(arm, policy, h string) *DelegationArm {
 
 // delegHarnessOfSessionRow resolves the harness from an agent_sessions row
 // (cli first, then agent). Both actor and review-round resolvers share this so
-// their session-level precedence always agrees.
-func (s *Service) delegHarnessOfSessionRow(ctx context.Context, q queryer, sessionID int64) string {
+// their session-level precedence always agrees. Non-ErrNoRows read errors are
+// returned so callers never misclassify a transient DB failure as "claude".
+func (s *Service) delegHarnessOfSessionRow(ctx context.Context, q queryer, sessionID int64) (string, error) {
 	if sessionID == 0 {
-		return ""
+		return "", nil
 	}
 	var cli, agent string
-	if err := q.QueryRowContext(ctx, `SELECT coalesce(cli, ''), coalesce(agent, '') FROM agent_sessions WHERE id = ?`, sessionID).Scan(&cli, &agent); err != nil {
-		return ""
+	err := q.QueryRowContext(ctx, `SELECT coalesce(cli, ''), coalesce(agent, '') FROM agent_sessions WHERE id = ?`, sessionID).Scan(&cli, &agent)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
 	}
 	if h := classifyDelegCLI(cli); h != "" {
-		return h
+		return h, nil
 	}
-	return classifyDelegAgent(agent)
+	return classifyDelegAgent(agent), nil
 }
 
 // delegHarnessForActor resolves the acting harness from the actor's session
 // row (cli, then agent), falling back to AgentEnv and Agent identity.
-func (s *Service) delegHarnessForActor(ctx context.Context, q queryer, a *Actor) string {
+func (s *Service) delegHarnessForActor(ctx context.Context, q queryer, a *Actor) (string, error) {
 	if a != nil {
-		if h := s.delegHarnessOfSessionRow(ctx, q, a.Session); h != "" {
-			return h
+		h, err := s.delegHarnessOfSessionRow(ctx, q, a.Session)
+		if err != nil {
+			return "", err
+		}
+		if h != "" {
+			return h, nil
 		}
 		if h := classifyDelegAgent(a.AgentEnv); h != "" {
-			return h
+			return h, nil
 		}
 		if h := classifyDelegAgent(a.Agent); h != "" {
-			return h
+			return h, nil
 		}
 	}
-	return "claude"
+	return "claude", nil
 }
 
 // delegHarnessForSession resolves the harness for a review round from its
-// session row, falling back to the issue's claimed_by identity.
-func (s *Service) delegHarnessForSession(ctx context.Context, q queryer, sessionID, issueID int64) string {
-	if h := s.delegHarnessOfSessionRow(ctx, q, sessionID); h != "" {
-		return h
+// session row, falling back to the issue's claimed_by identity and then to the
+// latest agent_runs row (for session-less rounds after shipping clears
+// claimed_by). Returns "" when no positive evidence identifies the caller's
+// harness, so callers can fall back to the task's stored draw harness without
+// mislabeling non-Claude rows as 'mixed'.
+func (s *Service) delegHarnessForSession(ctx context.Context, q queryer, sessionID, issueID int64) (string, error) {
+	h, err := s.delegHarnessOfSessionRow(ctx, q, sessionID)
+	if err != nil {
+		return "", err
+	}
+	if h != "" {
+		return h, nil
 	}
 	if issueID != 0 {
 		var claimedBy string
-		if err := q.QueryRowContext(ctx, `SELECT coalesce(claimed_by, '') FROM issues WHERE id = ?`, issueID).Scan(&claimedBy); err == nil {
+		err := q.QueryRowContext(ctx, `SELECT coalesce(claimed_by, '') FROM issues WHERE id = ?`, issueID).Scan(&claimedBy)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+		if err == nil {
 			if h := classifyDelegAgent(claimedBy); h != "" {
-				return h
+				return h, nil
+			}
+		}
+		var runCLI, runAgent string
+		err = q.QueryRowContext(ctx, `SELECT coalesce(s.cli, ''), coalesce(r.agent, '')
+			FROM agent_runs r LEFT JOIN agent_sessions s ON s.id = r.session_id
+			WHERE r.issue_id = ? ORDER BY r.id DESC LIMIT 1`, issueID).Scan(&runCLI, &runAgent)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+		if err == nil {
+			if h := classifyDelegCLI(runCLI); h != "" {
+				return h, nil
+			}
+			if h := classifyDelegAgent(runAgent); h != "" {
+				return h, nil
 			}
 		}
 	}
-	return "claude"
+	return "", nil
 }
 
 // delegAssignmentOf is the task's arm and stored harness, nil when it has none.
@@ -817,7 +853,10 @@ func (s *Service) delegUsageSeen(ctx context.Context, a *Actor) bool {
 // marks a thompson row 'mixed' so per-harness estimates never mix treatments
 // without inflating high-risk exclusions (WP-2260).
 func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via string) (*DelegationArm, error) {
-	h := s.delegHarnessForActor(ctx, s.db.R, a)
+	h, err := s.delegHarnessForActor(ctx, s.db.R, a)
+	if err != nil {
+		return nil, err
+	}
 	if got, storedHarness, err := s.delegAssignmentOf(ctx, s.db.R, i.ID, h); err != nil || got != nil {
 		if err != nil {
 			return nil, err
@@ -876,18 +915,30 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 
 // delegationRoundLine is what a review round's prompt adds for the task's
 // arm ("" for none or no arm), adapted to the reviewing session's harness.
-// When the reviewing session's harness differs from the stored draw harness, a
-// thompson row is marked 'mixed' so cross-harness work is never attributed to
-// the original harness's partition, while still giving the reviewing session
-// its own harness's round instructions.
+// When positive evidence identifies a reviewing harness different from the
+// stored draw harness, a thompson row is marked 'mixed' so cross-harness work
+// is never attributed to the original harness's partition, while still giving
+// the reviewing session its own harness's round instructions. When no positive
+// evidence identifies the reviewing harness (or its lookup fails), the task's
+// stored draw harness is rendered without mutating policy.
 func (s *Service) delegationRoundLine(ctx context.Context, issueID, sessionID int64) string {
-	h := s.delegHarnessForSession(ctx, s.db.R, sessionID, issueID)
-	got, storedHarness, err := s.delegAssignmentOf(ctx, s.db.R, issueID, h)
+	h, err := s.delegHarnessForSession(ctx, s.db.R, sessionID, issueID)
+	if err != nil {
+		s.log.WarnContext(ctx, "delegation: resolve review-round harness", "issue", issueID, "session", sessionID, "err", err)
+		h = ""
+	}
+	got, storedHarness, err := s.delegAssignmentOf(ctx, s.db.R, issueID, cmp(h, "claude"))
 	if err != nil || got == nil {
 		return ""
 	}
-	if cmp(storedHarness, "claude") != h && got.Policy == "thompson" {
-		_, _ = s.db.W.ExecContext(ctx, `UPDATE delegation_assignments SET policy = 'mixed' WHERE issue_id = ? AND policy = 'thompson'`, issueID)
+	stored := cmp(storedHarness, "claude")
+	if h == "" {
+		return delegArmRound(got.Arm, stored)
+	}
+	if stored != h && got.Policy == "thompson" {
+		if _, uerr := s.db.W.ExecContext(ctx, `UPDATE delegation_assignments SET policy = 'mixed' WHERE issue_id = ? AND policy = 'thompson'`, issueID); uerr != nil {
+			s.log.WarnContext(ctx, "delegation: mark mixed on review round", "issue", issueID, "err", uerr)
+		}
 	}
 	return delegArmRound(got.Arm, h)
 }
