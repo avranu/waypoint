@@ -456,7 +456,7 @@ func (s *Service) strandedAuditPRDoneOrActive(ctx context.Context, a strandedAud
 		if m.state == "merged" || m.state == "closed" || m.superseded {
 			// Skip an older closed/merged PR from a prior reuse of the same
 			// branch name when the audit clearly ran later on a different commit.
-			if m.endedMS > 0 && m.endedMS < a.createdAt && !(a.toSHA != "" && m.headSHA != "" && kernel.SameSHA(m.headSHA, a.toSHA)) {
+			if m.endedMS > 0 && m.endedMS < a.createdAt && (a.toSHA == "" || m.headSHA == "" || !kernel.SameSHA(m.headSHA, a.toSHA)) {
 				continue
 			}
 			hasClosedOrMerged = true
