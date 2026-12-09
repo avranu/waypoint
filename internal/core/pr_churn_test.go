@@ -663,7 +663,7 @@ func TestArmedMergeHeldByChurnHold(t *testing.T) {
 
 // WP-2289: When a babysat armed PR (open or draft) has green CI, an active
 // Layer 1 churn hold, and only a late minor review comment (like c9441 P2 on
-// Jess/waypoint#755 after round 1), babysitStep must dispatch an Assessor round
+// me/app#755 after round 1), babysitStep must dispatch an Assessor round
 // carrying the late comment and churn timeline rather than deadlocking in
 // BabysitWatching.
 func TestPRChurnBabysitStepDispatchesAssessorWithGreenCIAndLateComment(t *testing.T) {
@@ -1075,5 +1075,40 @@ func TestPRChurnPersonMarkedNeedsPersonWaitsForPerson(t *testing.T) {
 	}
 	if b.State != BabysitNeedsPerson || !strings.Contains(b.Wait, ref) {
 		t.Fatalf("expected BabysitNeedsPerson citing %s, got state=%q wait=%q", ref, b.State, b.Wait)
+	}
+}
+
+// A churn diagnosis doesn't answer the question an assessor parked a
+// churn-held PR to ask a person (WP-2289).
+func TestPRChurnDiagnosisLeavesParkedQuestionOpen(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+
+	seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-2*time.Hour))
+	be.push(pr.HeadSHA)
+	be.ci(pr.HeadSHA, CheckSuccess)
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+	jobs := be.jobs()
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 Assessor job, got %d", len(jobs))
+	}
+	be.finishWith(jobs[0], false, "Question: Should empty rows be exported?\nBecause: it is the product owner's call.")
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+	if b := be.babysit(); b.State != BabysitNeedsPerson || b.Rounds[len(b.Rounds)-1].ParkedChurn {
+		t.Fatalf("expected a park for a person, got state=%q wait=%q", b.State, b.Wait)
+	}
+
+	if _, err := be.s.RecordPRDiagnosis(be.ctx, be.admin, pr.ID, PRDiagnosisInput{Verdict: "simplify", Summary: "Use a parser."}); err != nil {
+		t.Fatalf("RecordPRDiagnosis: %v", err)
+	}
+	be.s.CheckBabysits(be.ctx)
+	within(t, "diagnosis wake", be.s.Wait)
+	b := be.babysit()
+	if r := b.Rounds[len(b.Rounds)-1]; r.Reply != "" || b.State != BabysitNeedsPerson {
+		t.Fatalf("the diagnosis answered the question: state=%q reply=%q", b.State, r.Reply)
 	}
 }

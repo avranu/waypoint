@@ -433,11 +433,12 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 		}
 	}
 	r.ParkedChecks = slices.Clone(failed)
-	r.ParkedChurn = parkedChurn
 	r.WaitsOn = s.namedRequests(ctx, pr, question+"\n"+r.Answer)
 	if len(r.WaitsOn) == 0 {
 		r.WaitsOn = s.sharedWaits(ctx, pr, failed)
 	}
+	// A diagnosis answers neither a person's question nor a request.
+	r.ParkedChurn = parkedChurn && len(r.WaitsOn) == 0 && !asksPerson(r)
 	if r.Pushed && r.PushSHA != "" && sameSHA(r.SHA, pr.HeadSHA) {
 		r.ParkSHA = r.PushSHA
 	}
@@ -1126,8 +1127,8 @@ func (s *Service) parkChecksPassed(ctx context.Context, pr *PullRequest, r *Baby
 		map[bool]string{true: "it", false: "them"}[len(r.ParkedChecks) == 1])
 }
 
-// parkChurnCleared is the reply when a park over an active PR churn hold alone
-// has been cleared by an architectural diagnosis, else "" (WP-2289).
+// parkChurnCleared is the reply when the active PR churn hold that alone a
+// park was over is no longer active, else "" (WP-2289).
 func (s *Service) parkChurnCleared(ctx context.Context, pr *PullRequest, r *BabysitRound) string {
 	if !r.ParkedChurn {
 		return ""
@@ -1135,7 +1136,7 @@ func (s *Service) parkChurnCleared(ctx context.Context, pr *PullRequest, r *Baby
 	if held, err := s.churnHeld(ctx, pr); err != nil || held {
 		return ""
 	}
-	return "The PR churn hold it was parked over was cleared by an architectural diagnosis."
+	return "The PR churn hold it was parked over is no longer active."
 }
 
 // checksPassed: every one of names passed on the pull request's head ("checks"

@@ -1755,6 +1755,8 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 			s.setState(ctx, b, pr, BabysitWatching, "waiting to join the merge line for "+cmp(pr.BaseRef, "its base")+": "+why)
 			return
 		}
+		// A lifted park, such as one a churn diagnosis ended (WP-2289),
+		// leaves its state behind: nothing here waits any more.
 		if b.State == BabysitResting || b.State == BabysitNeedsPerson {
 			s.setState(ctx, b, pr, BabysitWatching, "in the merge line for "+cmp(pr.BaseRef, "its base"))
 		}
