@@ -43,6 +43,8 @@ func TestIsOpaqueBranch(t *testing.T) {
 		{"codex/89eb73d0", true},
 		{"", true},
 		{"---", true},
+		{"claude/happy-turing-1a2b3c", true},
+		{"codex/task-1a2b3c", true},
 
 		// Descriptive non-opaque branch names.
 		{"fix-redirect", false},
@@ -61,6 +63,8 @@ func TestIsOpaqueBranch(t *testing.T) {
 		{"no-key-9", false},
 		{"stack-child", false},
 		{"feat/v2-api", false},
+		{"feat/add-cafe-2", false},
+		{"fix/dead-beef-1", false},
 	}
 	for _, tc := range cases {
 		if got := IsOpaqueBranch(tc.branch); got != tc.opaque {

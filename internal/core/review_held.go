@@ -258,17 +258,10 @@ func (s *Service) shipRead(ctx context.Context, in shipRoundIn) (*shipRun, error
 	return sh, nil
 }
 
-// hasShipPlaceholders reports whether s contains unfilled wp ship --summary
-// template placeholders ({task}, {pr}, {url}) that must not appear verbatim
-// in a pull request title.
-func hasShipPlaceholders(s string) bool {
-	return strings.Contains(s, "{task}") || strings.Contains(s, "{pr}") || strings.Contains(s, "{url}")
-}
-
 // fallbackTasklessTitle chooses a pull request title for a taskless held review
 // round whose beforePR.Title is empty (WP-2286): prefer the first line of
-// bp.Message, then bp.BodyInputs.Message, then bp.Summary (when it has no
-// unfilled {task}/{pr}/{url} placeholders), then the first meaningful commit
+// bp.Message, then bp.BodyInputs.Message, then (never bp.Summary, which is
+// a reply to the person, not a title) the first meaningful commit
 // subject on opaque or single-commit branches, then a humanized non-opaque
 // branch name, and only finally raw bp.Branch.
 func fallbackTasklessTitle(bp *beforePR) string {
@@ -282,9 +275,6 @@ func fallbackTasklessTitle(bp *beforePR) string {
 		if t := prtitle.FirstTitleLine(bp.BodyInputs.Message); t != "" {
 			return t
 		}
-	}
-	if t := prtitle.FirstTitleLine(bp.Summary); t != "" && !hasShipPlaceholders(t) {
-		return t
 	}
 	if bp.BodyInputs != nil && len(bp.BodyInputs.Commits) > 0 {
 		if len(bp.BodyInputs.Commits) == 1 || prtitle.IsOpaqueBranch(bp.Branch) {

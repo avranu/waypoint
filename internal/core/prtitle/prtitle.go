@@ -84,10 +84,37 @@ func IsOpaqueBranch(branch string) bool {
 	}
 	// Hyphen/underscore-separated hex segments (e.g. UUIDs, t3 worktree IDs):
 	// require at least one digit and >= 8 hex chars total.
-	if isHexishToken(leaf, 8, true) {
+	if isHexishToken(leaf, 8, true) && segmentsLookGenerated(leaf) {
 		return true
 	}
+	// Generated name ending in a mixed letter+digit hex token, e.g.
+	// claude/happy-turing-1a2b3c or codex/task-1a2b3c.
+	if i := strings.LastIndexAny(leaf, "-_"); i >= 0 {
+		last := leaf[i+1:]
+		if len(last) >= 6 && isPureHex(last) && hasDigit(last) && !isAllDigits(last) {
+			return true
+		}
+	}
 	return false
+}
+
+// segmentsLookGenerated reports whether every -/_ separated segment of a
+// hexish leaf is a digit run or a hex token of >= 4 chars, with at least one
+// such hex token containing a digit (so "add-cafe-2" stays descriptive).
+func segmentsLookGenerated(leaf string) bool {
+	anyDigitHex := false
+	for _, seg := range strings.FieldsFunc(leaf, func(r rune) bool { return r == '-' || r == '_' }) {
+		switch {
+		case isAllDigits(seg):
+		case len(seg) >= 4 && isPureHex(seg):
+			if hasDigit(seg) {
+				anyDigitHex = true
+			}
+		default:
+			return false
+		}
+	}
+	return anyDigitHex
 }
 
 // isGeneratedSuffix matches a generated ID-like suffix after a prefix such as

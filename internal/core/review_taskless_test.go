@@ -726,10 +726,13 @@ func TestTasklessHeldShipTitleFallback(t *testing.T) {
 			wantTitle: "Add job deduplication",
 		},
 		{
-			name:      "falls back to summary when message is empty",
-			branch:    "t3/56e88f6b",
-			summary:   "Fixed retry backoff on transient 503s.\n\nTests pass.",
-			wantTitle: "Fixed retry backoff on transient 503s.",
+			name:    "ignores reply-style summary and uses commit subject",
+			branch:  "t3/56e88f6b",
+			summary: "Done, ready for you.",
+			bodyInputs: &PRBodyInputs{
+				Commits: []string{"Fix retry backoff", "Add test"},
+			},
+			wantTitle: "Fix retry backoff",
 		},
 		{
 			name:    "skips placeholder summary and uses first meaningful commit subject",
