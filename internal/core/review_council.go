@@ -708,6 +708,48 @@ func (s *Service) promoteFinishedCouncilSibling(ctx context.Context, st *stepRow
 	return chosen, "", nil
 }
 
+// settleOrphanCouncil settles an unsettled multi-model council on a pending
+// pre-PR round that has no active autopilot_steps row carrying it (e.g. after
+// the session moved on or its step stopped on `wp ship --no-wait`), so
+// council_settled_at is stamped and sibling findings are merged onto the
+// primary audit before decideRound decides doShip vs doRelease (WP-2236).
+func (s *Service) settleOrphanCouncil(ctx context.Context, roundID int64) {
+	var activeStep bool
+	_ = s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM autopilot_steps
+		WHERE review_id = ? AND (state IN (?, ?) OR (state = ? AND reason NOT IN ('hourly', 'week', 'week_max', 'five_hour', 'quota_guard'))))`,
+		roundID, StepDue, StepStarting, StepWaiting).Scan(&activeStep)
+	if activeStep {
+		return
+	}
+	r, err := roundByID(ctx, s.db.R, roundID)
+	if err != nil || r == nil || r.state != RoundPending {
+		return
+	}
+	bp := roundBeforePR(ctx, s.db.R, roundID)
+	if bp == nil {
+		return
+	}
+	aid, err := s.effectiveRoundAuditID(ctx, s.db.R, roundID)
+	if err != nil || aid == 0 {
+		return
+	}
+	primary, err := s.auditRow(ctx, aid)
+	if err != nil || primary == nil || primary.Status != AuditDone || primary.readNothing() {
+		return
+	}
+	if err := s.loadFindings(ctx, primary); err != nil {
+		return
+	}
+	ra, err := s.roundAuditOf(ctx, roundID)
+	if err != nil {
+		return
+	}
+	st := &stepRow{userID: primary.ownerID, projectID: primary.projectID, sessionID: r.sessionID.Int64}
+	if _, serr := s.settleCouncilSiblings(ctx, st, r, bp, primary, ra.at, s.nowMS()); serr != nil {
+		s.log.WarnContext(ctx, "review round: settle orphan council siblings", "round", roundID, "err", serr)
+	}
+}
+
 // settleCouncilSiblings coordinates completion of multi-model council sibling
 // audits for a review round. While siblings are still queued/running or
 // deferred within patience, it returns a wait message. Once settled (or past

@@ -353,8 +353,11 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 	now := s.nowMS()
 	since := now - strandedShipWindow.Milliseconds()
 	giveUpMS := shipGiveUp.Milliseconds()
+	liveWaitCutoff := now - (reviewAuditWait + autopilotNothingRetry).Milliseconds()
 	const pausedReasons = `'hourly', 'week', 'week_max', 'five_hour', 'quota_guard'`
 	const pausedStep = `EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state = 'waiting' AND st.reason IN (` + pausedReasons + `))`
+	const doneAuditSQL = `EXISTS (SELECT 1 FROM code_audits c WHERE (c.id = w.audit_id OR c.id = (SELECT r0.requeued_as FROM code_audits r0 WHERE r0.id = w.audit_id) OR c.request_key IN ('review-round:' || w.id, 'review-round:' || w.id || ':sonnet', 'review-round:' || w.id || ':other')) AND c.status = 'done')`
+	const liveAuditSQL = `EXISTS (SELECT 1 FROM code_audits ca WHERE (ca.id = w.audit_id OR ca.id = (SELECT r0.requeued_as FROM code_audits r0 WHERE r0.id = w.audit_id) OR ca.request_key IN ('review-round:' || w.id, 'review-round:' || w.id || ':sonnet', 'review-round:' || w.id || ':other') OR ca.request_key LIKE 'review-round:' || w.id || ':family:%') AND ca.status IN ('queued', 'running'))`
 	// #nosec G202 -- constant SQL fragments
 	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id, `+pausedStep+` FROM work_log w
 		JOIN agent_sessions x ON x.id = w.session_id
@@ -366,11 +369,12 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 					(coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
 						AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
 						AND ((w.state IN ('running', 'done') AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')))
-							OR (w.state = 'pending' AND NOT `+fmt.Sprintf(sessionStepBusySQL, "w.session_id")+`)
+							OR (w.state = 'pending' AND (NOT `+fmt.Sprintf(sessionStepBusySQL, "w.session_id")+`
+								OR (NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')) AND `+doneAuditSQL+`)))
 							OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
 								AND c.settled_at IS NOT NULL))
 							OR (w.state = 'done' AND `+pausedStep+`)
-							OR (w.state = 'pending' AND `+pausedStep+` AND EXISTS (SELECT 1 FROM code_audits c WHERE (c.id = w.audit_id OR c.request_key = 'review-round:' || w.id) AND c.status = 'done'))))
+							OR (w.state = 'pending' AND `+pausedStep+` AND `+doneAuditSQL+`)))
 					OR ((w.state IN ('skipped', 'failed')
 							OR (w.state = 'interrupted' AND (SELECT count(*) FROM work_log ci WHERE ci.kind = 'review' AND ci.session_id = w.session_id AND ci.issue_id = w.issue_id AND ci.state = 'interrupted' AND coalesce(ci.reason, '') NOT IN (?, ?)) >= ?))
 						AND coalesce(w.reason, '') NOT LIKE ?
@@ -381,6 +385,7 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 						AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
 						AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')))))
 				OR (w.state IN ('pending', 'skipped', 'failed', 'interrupted', 'done') AND i.resolved_at IS NULL
+					AND (w.state != 'pending' OR NOT `+liveAuditSQL+` OR w.created_at <= ?)
 					AND (r.ended_at IS NOT NULL OR x.ended_at IS NOT NULL
 						OR `+movedOnAt+` > 0)
 					AND w.id = (SELECT max(m.id) FROM work_log m WHERE m.kind = 'review' AND m.issue_id = w.issue_id)
@@ -397,11 +402,12 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 					(coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
 						AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
 						AND ((w.state IN ('running', 'done') AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')))
-							OR (w.state = 'pending' AND NOT `+fmt.Sprintf(sessionStepBusySQL, "w.session_id")+`)
+							OR (w.state = 'pending' AND (NOT `+fmt.Sprintf(sessionStepBusySQL, "w.session_id")+`
+								OR (NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')) AND `+doneAuditSQL+`)))
 							OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
 								AND c.settled_at IS NOT NULL))
 							OR (w.state = 'done' AND `+pausedStep+`)
-							OR (w.state = 'pending' AND `+pausedStep+` AND EXISTS (SELECT 1 FROM code_audits c WHERE (c.id = w.audit_id OR c.request_key = 'review-round:' || w.id) AND c.status = 'done'))))
+							OR (w.state = 'pending' AND `+pausedStep+` AND `+doneAuditSQL+`)))
 					OR ((w.state IN ('skipped', 'failed')
 							OR (w.state = 'interrupted' AND (SELECT count(*) FROM work_log ci WHERE ci.kind = 'review' AND ci.session_id = w.session_id AND ci.issue_id IS NULL AND ci.before_pr != '' AND `+roundBranchSQL("ci")+` = `+roundBranchSQL("w")+` AND ci.state = 'interrupted' AND coalesce(ci.reason, '') NOT IN (?, ?)) >= ?))
 						AND coalesce(w.reason, '') NOT LIKE ?
@@ -412,6 +418,7 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 						AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
 						AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')))))
 				OR (w.state IN ('pending', 'skipped', 'failed', 'interrupted', 'done')
+					AND (w.state != 'pending' OR NOT `+liveAuditSQL+` OR w.created_at <= ?)
 					AND (x.ended_at IS NOT NULL OR EXISTS (SELECT 1 FROM agent_runs mv WHERE mv.session_id = w.session_id AND mv.started_at > w.created_at))
 					AND NOT EXISTS (SELECT 1 FROM work_log m WHERE m.kind = 'review' AND m.issue_id IS NULL AND m.session_id IS w.session_id AND m.before_pr != '' AND `+roundBranchSQL("m")+` = `+roundBranchSQL("w")+` AND m.id > w.id)
 					AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
@@ -423,9 +430,9 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 						OR coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0)))))
 		ORDER BY coalesce(json_extract(w.before_pr, '$.ship_next'), 0) > ?, w.id DESC LIMIT 50`,
 		roundReplaced, roundRestarted, reviewInterruptsMax, roundCancelledBy+"%", roundReplaced, roundRestarted, now,
-		now, now, giveUpMS, since,
+		liveWaitCutoff, now, now, giveUpMS, since,
 		roundReplaced, roundRestarted, reviewInterruptsMax, roundCancelledBy+"%", roundReplaced, roundRestarted, now,
-		now, now, giveUpMS, since,
+		liveWaitCutoff, now, now, giveUpMS, since,
 		now)
 	if err != nil {
 		s.log.WarnContext(ctx, "rounds due a ship of Waypoint's", "err", err)
@@ -461,12 +468,28 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 		if err != nil {
 			continue
 		}
+		if in.State == RoundPending && in.Unshipped && in.CouncilUnsettled {
+			s.settleOrphanCouncil(ctx, id)
+			in, err = s.roundInOf(ctx, id)
+			if err != nil {
+				continue
+			}
+		}
 		out := decideRound(in)
-		// When a live limit-paused step still owns this open-run round, only
-		// ship clean 0-to-do rounds (zero LLM tokens needed); never release it
-		// early at heldScreenWait and break roundLimitWait (24h) patience.
-		if cand.pausedStep && in.RunOpen && out.Do != doShip {
-			continue
+		// When a live limit-paused step (or another busy step on the same
+		// session) owns this open-run round, only ship clean 0-to-do rounds
+		// (zero LLM tokens needed); never release unreviewed rounds early at
+		// heldScreenWait and break roundLimitWait (24h) or WP-2258 busy-step
+		// protection.
+		if (cand.pausedStep || (in.State == RoundPending && !in.Carried)) && in.RunOpen && out.Do != doShip {
+			if cand.pausedStep {
+				continue
+			}
+			var busy bool
+			// #nosec G202 -- constant SQL fragment
+			if s.db.R.QueryRowContext(ctx, `SELECT `+fmt.Sprintf(sessionStepBusySQL, "?"), r.sessionID.Int64).Scan(&busy) == nil && busy {
+				continue
+			}
 		}
 		if out.Do == doNothing && out.Settled == takenWhy {
 			s.noteTaken(ctx, id)

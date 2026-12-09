@@ -748,3 +748,181 @@ func TestNoWaitEndedSessionWithDecidedFindingsFailsClosedUnarmed(t *testing.T) {
 		t.Fatalf("RoundDone with decided findings after session/run exit was armed without reviewAgain (violates ADR166 #2)")
 	}
 }
+
+// WP-2236: when a session moves on to another task after `wp ship --no-wait`
+// (overwriting its autopilot_steps row) and a multi-model council sibling
+// finishes 0 to do after the primary audit, settleOrphanCouncil stamps
+// council_settled_at and decideRound opens and arms the PR pinned without
+// stranding for 5 hours.
+func TestNoWaitCouncilSettlesAndOpensPinnedAfterSessionMovedOn(t *testing.T) {
+	const reviewedSHA = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	branch := "t3/council-moved-on"
+	a, box, g, ag, task1 := cliNoWaitEnv(t, branch, reviewedSHA)
+
+	if _, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: branch, Base: "main", Title: task1.Title, Body: "Changes.",
+		Issue: task1.Key, For: task1.Key, Review: ShipAuto,
+		HeadSHA: reviewedSHA, HeadTime: shippedHeadTime,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(time.Second)
+	var roundID, auditID int64
+	if err := a.s.db.R.QueryRow(`SELECT id, coalesce(audit_id, 0) FROM work_log WHERE kind = 'review' AND issue_id = ? ORDER BY id DESC LIMIT 1`, task1.ID).Scan(&roundID, &auditID); err != nil {
+		t.Fatal(err)
+	}
+	now := a.clockNow().UnixMilli()
+	// Add a running multi-model council sibling for roundID.
+	res, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, to_sha, status, model, request_key, purpose, owner_id, created_at)
+		SELECT project_id, forge_id, repo, target, ref, base, ?, ?, 'claude/sonnet', ?, purpose, owner_id, ?
+		FROM code_audits WHERE id = ?`,
+		reviewedSHA, AuditRunning, fmt.Sprintf("review-round:%d:family:claude", roundID), now, auditID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Session moves on to a second task (clearing the autopilot_steps row for roundID).
+	task2 := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Second council task", Agent: "google/antigravity"})
+	if _, err := a.s.AgentTake(a.ctx, ag, task2.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`DELETE FROM autopilot_steps WHERE review_id = ?`, roundID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Primary finishes 0 to do while sibling is still running: must wait, not open yet.
+	finishAuditAtSHA(t, a, box, reviewedSHA)
+	a.s.sweepRounds(a.ctx)
+	a.s.Wait()
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("opened %d PRs while council sibling still running, want 0", len(created))
+	}
+
+	// Now sibling finishes 0 to do; sweepRounds settles orphan council and opens+arms pinned.
+	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = ?, attempts = '[{"model":"claude/sonnet","outcome":"answered"}]', summary = 'Clean sibling', finished_at = ?, settled_at = ? WHERE id = ?`,
+		AuditDone, now+1000, now+1000, sibID); err != nil {
+		t.Fatal(err)
+	}
+	a.s.sweepRounds(a.ctx)
+	a.s.Wait()
+
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		in, _ := a.s.roundInOf(a.ctx, roundID)
+		t.Fatalf("opened %d PRs after council settled, want 1 (round=%+v in=%+v out=%+v)", len(created), a.round(roundID), in, decideRound(in))
+	}
+	pr, err := a.s.prByID(a.ctx, a.s.db.R, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pr.ArmedAt == nil || pr.HeadSHA != reviewedSHA {
+		t.Fatalf("PR armed=%v head_sha=%q, want armed pinned to %q", pr.ArmedAt != nil, pr.HeadSHA, reviewedSHA)
+	}
+}
+
+// WP-2236: when a session exits before its pending `--no-wait` audit queues
+// and the task is resolved before advanceStep ticks, advanceStep must consult
+// decideRound's settlement guards and stop the step without launching an audit.
+func TestNoWaitEndedSessionSkipsAuditLaunchForResolvedTask(t *testing.T) {
+	const reviewedSHA = "cccccccccccccccccccccccccccccccccccccccc"
+	branch := "t3/resolved-after-exit"
+	a, _, _, ag, task := cliNoWaitEnv(t, branch, reviewedSHA)
+
+	if _, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: branch, Base: "main", Title: task.Title, Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipAuto,
+		HeadSHA: reviewedSHA, HeadTime: shippedHeadTime,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.SessionHook(a.ctx, a.admin, []HookEvent{
+		hook("laptop", "antigravity-nowait-"+branch, "SessionEnd", func(h *HookEvent) { h.EndReason = "prompt_input_exit" }),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Resolve the task before advanceStep ticks.
+	if _, err := a.s.db.W.Exec(`UPDATE issues SET resolved_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), task.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	a.tick(time.Second)
+	a.s.Wait()
+
+	var audits int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM code_audits`).Scan(&audits); err != nil {
+		t.Fatal(err)
+	}
+	if audits != 0 {
+		t.Fatalf("launched %d audits for resolved task after session exit, want 0", audits)
+	}
+}
+
+// WP-2236: a requeued audit (work_log.audit_id cancelled -> requeued_as active/done
+// with empty request_key) is recognized by roundHasLiveAudit/roundHasFinishedAudit
+// even under an hourly spend pause and opens+arms pinned to its ToSHA.
+func TestNoWaitRequeuedAuditSurvivesSpendPauseAndOpensPinned(t *testing.T) {
+	const reviewedSHA = "dddddddddddddddddddddddddddddddddddddddd"
+	branch := "t3/requeued-under-pause"
+	a, _, g, ag, task := cliNoWaitEnv(t, branch, reviewedSHA)
+
+	if _, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: branch, Base: "main", Title: task.Title, Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipAuto,
+		HeadSHA: reviewedSHA, HeadTime: shippedHeadTime,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(time.Second)
+	var roundID, auditID int64
+	if err := a.s.db.R.QueryRow(`SELECT id, coalesce(audit_id, 0) FROM work_log WHERE kind = 'review' AND issue_id = ? ORDER BY id DESC LIMIT 1`, task.ID).Scan(&roundID, &auditID); err != nil {
+		t.Fatal(err)
+	}
+	// Requeue auditID -> requeuedID (request_key = '') finished 0 to do, then trigger hourly spend pause.
+	now := a.clockNow().UnixMilli()
+	res, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, to_sha, status, model, attempts, summary, request_key, purpose, owner_id, created_at, finished_at, settled_at)
+		SELECT project_id, forge_id, repo, target, ref, base, ?, ?, 'cursor/grok-4.7-high', '[{"model":"cursor/grok-4.7-high","outcome":"answered"}]', 'Clean requeued', '', purpose, owner_id, ?, ?, ?
+		FROM code_audits WHERE id = ?`,
+		reviewedSHA, AuditDone, now, now, now, auditID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requeuedID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = ?, requeued_as = ? WHERE id = ?`, AuditCancelled, requeuedID, auditID); err != nil {
+		t.Fatal(err)
+	}
+	lowCap := 0.01
+	if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+		Limits: AutopilotLimits{MaxHourlyUSD: &lowCap}, Merge: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hour := a.clockNow().UnixMilli() - a.clockNow().UnixMilli()%3_600_000
+	if _, err := a.s.db.W.Exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
+		a.admin.User.ID, hour, "laptop", "s", "", "claude-opus-5-5", 5_000_000); err != nil {
+		t.Fatal(err)
+	}
+
+	if !a.s.roundHasFinishedAudit(a.ctx, roundID) {
+		t.Fatalf("roundHasFinishedAudit(%d) = false for requeued finished audit", roundID)
+	}
+	a.tick(reviewAuditRecheck + time.Second)
+	a.s.shipSettledRounds(a.ctx)
+	a.s.Wait()
+
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("opened %d PRs for requeued audit under spend pause, want 1", len(created))
+	}
+	pr, err := a.s.prByID(a.ctx, a.s.db.R, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pr.ArmedAt == nil || pr.HeadSHA != reviewedSHA {
+		t.Fatalf("PR armed=%v head_sha=%q, want armed pinned to %q", pr.ArmedAt != nil, pr.HeadSHA, reviewedSHA)
+	}
+}

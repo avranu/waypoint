@@ -1574,25 +1574,47 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	}
 	if x.EndedAt != nil {
 		// If the session exited after a held `wp ship --no-wait` while its pre-PR
-		// round is still pending, keep advancing the server-side audit via
-		// reviewWorkFirst: if it finishes 0 to do, shipOwed opens and arms the PR
-		// via decideRound; otherwise stop the step so decideRound releases it
-		// unarmed with findings carried (WP-2236, ADR147 §2, ADR166 #2).
+		// round is still pending, consult decideRound's settlement guards first
+		// so we never queue LLM audits for resolved, taken, halted, or already-PR'd
+		// tasks; otherwise keep advancing the server-side audit via reviewWorkFirst
+		// (WP-2236, ADR147 §2, ADR166 #2).
 		if st.reviewID.Valid && roundBeforePR(ctx, s.db.R, st.reviewID.Int64) != nil {
 			pending, rerr := roundByID(ctx, s.db.R, st.reviewID.Int64)
 			if rerr != nil {
 				return rerr
 			}
 			if pending != nil && pending.state == RoundPending {
+				in, ierr := s.roundInOf(ctx, st.reviewID.Int64)
+				if ierr != nil {
+					return ierr
+				}
+				settled := in.Halted || in.PROpen || in.PRGone || in.Resolved || in.Linked || in.Taken || in.Newer || in.Superseded || (!in.RunOpen && !in.endedFree())
+				if settled {
+					if out := decideRound(in); out.Do == doFinish || out.Do == doSettle {
+						if _, serr := s.shipOwed(ctx, st.reviewID.Int64); serr != nil {
+							s.log.WarnContext(ctx, "autopilot: settle held pull request after session end", "step", st.id, "round", st.reviewID.Int64, "err", serr)
+						}
+					}
+					return s.stepUpdate(ctx, st.id, StepStopped, "ended", "the session ended", 0)
+				}
 				plan, waits, perr := s.reviewWorkFirst(ctx, st, x, pending, 0, now)
 				if perr != nil || waits {
 					return perr
 				}
-				if plan == nil && now-pending.createdAt < heldNoRunnerWait.Milliseconds() {
-					// Transient offline audit runner or spend pause before the
-					// audit could queue: keep waiting up to heldNoRunnerWait
-					// rather than immediately skipping the round (WP-2236).
-					return s.stepUpdate(ctx, st.id, StepWaiting, WaitRunner, "waiting to start adversarial review of "+pending.label()+" after session exit", now+autopilotNothingRetry.Milliseconds())
+				if plan == nil {
+					// Distinguish spend/pace pause from transient offline audit
+					// runner so an open-run spend pause preserves roundLimitWait
+					// rather than stopping at heldNoRunnerWait (WP-2236).
+					if _, lim, lerr := s.autopilotFor(ctx, s.db.R, st.userID, st.projectID); lerr == nil {
+						if m, merr := s.autopilotMeterForPool(ctx, st.userID, sessionQuotaPool(x)); merr == nil {
+							if pwhy, precheck := autopilotPaused(m, lim, s.now()); pwhy != "" && pauseReason(pwhy) != PauseWeek {
+								return s.pauseStep(ctx, st, pwhy, precheck)
+							}
+						}
+					}
+					if now-pending.createdAt < heldNoRunnerWait.Milliseconds() {
+						return s.stepUpdate(ctx, st.id, StepWaiting, WaitRunner, "waiting to start adversarial review of "+pending.label()+" after session exit", now+autopilotNothingRetry.Milliseconds())
+					}
 				}
 				if plan != nil && plan.done {
 					if _, serr := s.shipOwed(ctx, st.reviewID.Int64); serr != nil {
@@ -1718,8 +1740,9 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		}
 	}
 	// A completed pre-PR round (e.g. 0-to-do audit finished by reviewWorkFirst)
-	// needs no LLM tokens to open its PR via shipOwed; never let a spend or pace
-	// limit hold back opening it (WP-2236, ADR147 §2).
+	// needs no LLM tokens to open its PR via shipOwed; deliberately override any
+	// pause reason (not just PauseWeek) so opening isn't blocked, then pause
+	// before any next-task launch below (WP-2236, ADR147 §2).
 	if why != "" && !paceLater && st.reviewID.Valid && roundBeforePR(ctx, s.db.R, st.reviewID.Int64) != nil {
 		if r, rerr := roundByID(ctx, s.db.R, st.reviewID.Int64); rerr == nil && r != nil && r.state == RoundDone {
 			paceLater = true
@@ -1908,6 +1931,9 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		return s.stepUpdate(ctx, st.id, StepStopped, "off", "autopilot was turned off", 0)
 	}
 	if paceLater {
+		if s.stepMovedOn(ctx, st) {
+			return nil
+		}
 		return s.pauseStep(ctx, st, pauseWhy, recheck)
 	}
 	if !st.asked {

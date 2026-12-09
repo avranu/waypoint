@@ -1006,6 +1006,13 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 	if err != nil {
 		return roundOut{}, err
 	}
+	if in.State == RoundPending && in.Unshipped && in.CouncilUnsettled {
+		s.settleOrphanCouncil(ctx, id)
+		in, err = s.roundInOf(ctx, id)
+		if err != nil {
+			return roundOut{}, err
+		}
+	}
 	out := decideRound(in)
 	if out.Do == doNothing && out.Settled == takenWhy {
 		s.noteTaken(ctx, id)

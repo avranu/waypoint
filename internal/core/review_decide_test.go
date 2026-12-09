@@ -287,9 +287,11 @@ func TestDecideEndedRoundNeverStrands(t *testing.T) {
 	audits := []string{"", AuditQueued, AuditRunning, AuditDone, AuditFailed}
 	checks := []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkResolvedNoFix, checkResolvedFixed, checkDidnt}
 	n := 0
-	// With RunOpen=false, decideRound delegates to endOf and decideEnded, which
-	// do not inspect Read or Check. Sweep the full 11-bit flag space once and
-	// explicitly verify invariance across Read x Check below.
+	// With RunOpen=false and Undecided=1, decideRound delegates to endOf and
+	// decideEnded without inspecting Read or Check. Sweep the full 11-bit flag
+	// space once and explicitly verify Read x Check invariance below (while the
+	// Undecided=0 sweep below exercises Read and Check gating in pendingCleanAudit
+	// and doneCleanly).
 	for _, state := range states {
 		for _, audit := range audits {
 			for _, since := range []time.Duration{0, 48 * time.Hour} {

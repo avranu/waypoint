@@ -1842,11 +1842,9 @@ func (s *Service) onReviewAudit(ctx context.Context, e *Event) {
 		// step was paused/overwritten after `wp ship --no-wait`), ask the single
 		// decider (decideRound) via advanceRound off the request path so a clean
 		// 0-to-do pre-PR round opens immediately without racing an active
-		// non-paused step (WP-2236, ADR147 §1, §2).
-		roundID := int64(0)
-		if !isFamilyAuditKey(reqKey) {
-			roundID = roundOfKey(reqKey)
-		}
+		// non-paused step (WP-2236, ADR147 §1, §2). Resolves both primary and
+		// multi-model council sibling (:family:) keys.
+		roundID := roundOfKey(reqKey)
 		if roundID == 0 {
 			_ = s.db.R.QueryRowContext(ctx, `SELECT id FROM work_log WHERE kind = 'review' AND audit_id = ? AND before_pr != '' ORDER BY id DESC LIMIT 1`, id).Scan(&roundID)
 		}
@@ -1865,6 +1863,13 @@ func (s *Service) onReviewAudit(ctx context.Context, e *Event) {
 					in, rerr := s.roundInOf(rctx, roundID)
 					if rerr != nil || !in.Unshipped {
 						return
+					}
+					if in.State == RoundPending && in.CouncilUnsettled {
+						s.settleOrphanCouncil(rctx, roundID)
+						in, rerr = s.roundInOf(rctx, roundID)
+						if rerr != nil || !in.Unshipped {
+							return
+						}
 					}
 					if decideRound(in).Do != doShip {
 						return
