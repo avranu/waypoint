@@ -339,10 +339,23 @@ func cliPolledSession(x *AgentSession) bool {
 	return x != nil && x.CLI != "" && x.CLI != "claude"
 }
 
-// maxActiveCLISessionsPerUser bounds how many live non-Claude CLI sessions
-// one account can auto-register via EnsureCLISession (preventing unbounded
-// agent_sessions row creation from arbitrary X-Waypoint-Session headers).
+// maxActiveCLISessionsPerUser bounds how many currently active (working or
+// waiting, seen within sessionIdleAfter) non-Claude CLI sessions one account
+// can have when EnsureCLISession registers or revives one from an
+// X-Waypoint-Session header on an API write, excluding idle and ended
+// sessions (WP-2242). It guards that header path only: hooks (touchSession)
+// are how a session reports itself, Claude's and others' alike, and are not
+// capped, so the active count can pass this when hooks say sessions work.
 const maxActiveCLISessionsPerUser = 64
+
+// maxCLISessionsCreatedPerDay bounds how many non-Claude rows EnsureCLISession
+// may create from headers for one account per sessionEndedAfter window,
+// active or not. Rows hooks created don't count (agent_sessions.via_header).
+const maxCLISessionsCreatedPerDay = 1024
+
+// activeCapErr is the notice when maxActiveCLISessionsPerUser refuses a call.
+var activeCapErr = fmt.Sprintf("active CLI session limit reached (%d active in %dm); end stale sessions so pre-PR review can run",
+	maxActiveCLISessionsPerUser, int(sessionIdleAfter/time.Minute))
 
 // EnsureCLISession returns (creating if absent) the lightweight agent_sessions
 // row for a non-Claude agent harness identified by X-Waypoint-Session and
@@ -398,18 +411,46 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 	s.sessCache.mu.Lock()
 	e, ok := s.sessCache.m[key]
 	s.sessCache.mu.Unlock()
-	if ok && now.Before(e.until) && (model == "" || model == e.model || model == e.reqModel) && (effort == "" || effort == e.effort || effort == e.reqEffort) {
+	if ok && e.ensured && now.Before(e.until) && (model == "" || model == e.model || model == e.reqModel) && (effort == "" || effort == e.effort || effort == e.reqEffort) {
 		actor.SessionErr = ""
 		return e.id
 	}
 	var id int64
+	// capErr is the refusal shown to the caller when a cap stops the call;
+	// existed says the row was there before, so a failure here is not an
+	// insert race SessionForHeader could recover from.
+	var capErr string
 	var recordedModel, recordedEffort string
-	var capHit bool
+	var existed bool
 	at := now.UnixMilli()
 	agent := agentLabel(actor, cliName)
 	err := s.write(ctx, actor, func(t *tx) error {
-		var existingCLI, existingModel string
-		if err := t.QueryRowContext(ctx, `SELECT id, cli, model FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`, actor.User.ID, machine, cliID).Scan(&id, &existingCLI, &existingModel); err == nil && id != 0 {
+		activeCutoff := now.Add(-sessionIdleAfter).UnixMilli()
+		countActive := func() (int, error) {
+			var n int
+			err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions WHERE user_id = ? AND cli != 'claude' AND ended_at IS NULL AND state NOT IN (?, ?) AND last_seen_at > ?`,
+				actor.User.ID, SessionIdle, SessionEnded, activeCutoff).Scan(&n)
+			return n, err
+		}
+		var curState, existingCLI, existingModel string
+		var curEnded sql.NullInt64
+		var curSeen int64
+		if err := t.QueryRowContext(ctx, `SELECT id, state, ended_at, last_seen_at, cli, model FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`, actor.User.ID, machine, cliID).Scan(&id, &curState, &curEnded, &curSeen, &existingCLI, &existingModel); err == nil && id != 0 {
+			existed = true
+			counted := !curEnded.Valid && curState != SessionIdle && curState != SessionEnded && curSeen > activeCutoff
+			if !counted {
+				// Reviving an idle/ended/stale row makes it active again, so it
+				// must fit under the cap like a new registration.
+				n, err := countActive()
+				if err != nil {
+					return err
+				}
+				if n >= maxActiveCLISessionsPerUser {
+					capErr = activeCapErr
+					id = 0
+					return nil
+				}
+			}
 			recordedModel = existingModel
 			sets := []string{"last_seen_at = max(last_seen_at, ?)", "ended_at = NULL", "state = 'working'"}
 			args := []any{at}
@@ -450,17 +491,28 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 			}
 			return nil
 		}
-		var active int
-		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions WHERE user_id = ? AND cli != 'claude' AND ended_at IS NULL AND last_seen_at >= ?`,
-			actor.User.ID, now.Add(-sessionEndedAfter).UnixMilli()).Scan(&active); err != nil {
+		active, err := countActive()
+		if err != nil {
 			return err
 		}
 		if active >= maxActiveCLISessionsPerUser {
-			capHit = true
+			capErr = activeCapErr
 			return nil
 		}
-		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, model, cwd, state, started_at, last_seen_at, kind, started_server, started_wp)
-			VALUES (?,?,?,?,?,?,?,'working',?,?,?, ?,?)`,
+		// Hard bound on header-registered rows regardless of idleness:
+		// short-lived rows stop counting as active but are never pruned. Rows
+		// hooks created are real sessions and don't count (via_header = 0).
+		var created int
+		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions WHERE user_id = ? AND via_header = 1 AND cli != 'claude' AND started_at > ?`,
+			actor.User.ID, now.Add(-sessionEndedAfter).UnixMilli()).Scan(&created); err != nil {
+			return err
+		}
+		if created >= maxCLISessionsCreatedPerDay {
+			capErr = fmt.Sprintf("CLI session limit reached (%d new sessions in 24h); reuse a session id so pre-PR review can run", maxCLISessionsCreatedPerDay)
+			return nil
+		}
+		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, model, cwd, state, started_at, last_seen_at, kind, started_server, started_wp, via_header)
+			VALUES (?,?,?,?,?,?,?,'working',?,?,?, ?,?, 1)`,
 			actor.User.ID, machine, cliID, cliName, agent, model, cwd, at, at, SessionYours, s.cfg.Version, actor.ClientVersion)
 		if err != nil {
 			return err
@@ -486,15 +538,21 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 		return nil
 	})
 	if err != nil || id == 0 {
-		if existing := s.SessionForHeader(ctx, actor.User.ID, cliID, machine); existing != 0 {
-			actor.SessionErr = ""
-			return existing
+		// Only a failed insert can be a lost race with a concurrent insert of
+		// the same row. A cap refusal (of a new row or of reviving an idle
+		// one) must not be undone by handing back the existing id, nor may an
+		// error while cap-checking an existing row (WP-2242).
+		if capErr == "" && !existed {
+			if existing := s.SessionForHeader(ctx, actor.User.ID, cliID, machine); existing != 0 {
+				actor.SessionErr = ""
+				return existing
+			}
 		}
 		switch {
-		case capHit:
+		case capErr != "":
 			s.log.WarnContext(ctx, "CLI session cap reached; session not registered",
-				"user", actor.User.ID, "cli", cliName, "machine", machine, "limit", maxActiveCLISessionsPerUser)
-			actor.SessionErr = fmt.Sprintf("active CLI session limit reached (%d in 24h); end stale sessions so pre-PR review can run", maxActiveCLISessionsPerUser)
+				"user", actor.User.ID, "cli", cliName, "machine", machine, "limit", maxActiveCLISessionsPerUser, "reason", capErr)
+			actor.SessionErr = capErr
 		case err != nil:
 			s.log.WarnContext(ctx, "register CLI session failed",
 				"user", actor.User.ID, "cli", cliName, "machine", machine, "err", err)
@@ -507,7 +565,7 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 	if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
 		s.sessCache.m = map[string]sessionCacheEntry{}
 	}
-	s.sessCache.m[key] = sessionCacheEntry{id: id, model: recordedModel, effort: recordedEffort, reqModel: model, reqEffort: effort, until: now.Add(5 * time.Minute)}
+	s.sessCache.m[key] = sessionCacheEntry{id: id, model: recordedModel, effort: recordedEffort, reqModel: model, reqEffort: effort, until: now.Add(5 * time.Minute), ensured: true}
 	s.sessCache.mu.Unlock()
 	return id
 }
@@ -533,6 +591,10 @@ type sessionCacheEntry struct {
 	reqModel  string
 	reqEffort string
 	until     time.Time
+	// ensured: EnsureCLISession registered or revived the row under the
+	// active cap. A lookup-only entry from SessionForHeader may name an idle
+	// row, so EnsureCLISession must not short-circuit on it (WP-2242).
+	ensured bool
 }
 
 const sessionCols = `s.id, s.user_id, s.machine, s.cli_id, s.cli, s.agent, s.model, s.cwd, s.repo, s.branch, s.worktree, s.project_id, s.issue_id,

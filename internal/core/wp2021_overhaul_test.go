@@ -522,7 +522,7 @@ func TestCLIPolledSessionGetsAdversarialReviewWithoutTmux(t *testing.T) {
 	}
 }
 
-// WP-2191: when EnsureCLISession returns 0 because the 64-active-session/24h
+// WP-2191: when EnsureCLISession returns 0 because the 64-active-session/30m
 // cap is hit, gateForBranch / OpenPullRequest must not silently bypass pre-PR
 // review with an empty notice as if the caller were a human.
 func TestEnsureCLISessionCapWarnsInsteadOfSilentBypass(t *testing.T) {
@@ -569,5 +569,243 @@ func TestEnsureCLISessionCapWarnsInsteadOfSilentBypass(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(res2.Notice), "session limit") {
 		t.Fatalf("ShipReview on CLI session cap did not report session limit: res=%+v", res2)
+	}
+}
+
+// WP-2242: idle/stale non-Claude CLI sessions within 24h (either quiet for >=
+// sessionIdleAfter [30m] or stopped into state='idle') must NOT count against
+// maxActiveCLISessionsPerUser, while genuinely active (working/waiting within
+// 30m) non-Claude sessions still enforce the 64-session concurrency bound.
+func TestEnsureCLISessionExcludesIdleAndStaleNonClaudeSessions(t *testing.T) {
+	a, _, g := firstEnv(t)
+	_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+
+	now := a.s.now()
+	nowMS := now.UnixMilli()
+	staleAtBoundaryMS := now.Add(-sessionIdleAfter).UnixMilli()
+	staleWithin24hMS := now.Add(-45 * time.Minute).UnixMilli()
+	recentMS := now.Add(-2 * time.Minute).UnixMilli()
+
+	// 1. Seed >64 stale non-Claude sessions within 24h (ended_at IS NULL,
+	// state='working', last_seen_at <= now - sessionIdleAfter), including one
+	// right at the exact 30m boundary.
+	for i := range maxActiveCLISessionsPerUser + 6 {
+		seen := staleWithin24hMS
+		if i == 0 {
+			seen = staleAtBoundaryMS
+		}
+		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
+			VALUES (?, 'runner1', ?, 'antigravity', 'google/antigravity', '/work/app', 'working', ?, ?, 'yours')`,
+			a.admin.User.ID, fmt.Sprintf("ag-stale-%d", i), seen-60_000, seen); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 2. Also seed >64 recently stopped (state='idle', ended_at IS NULL,
+	// last_seen_at within 30m) non-Claude sessions via SessionHook (Stop) and DB
+	// rows, plus ended and Claude sessions.
+	hookActor := agentActor(a.admin, "google/antigravity")
+	for i := range 5 {
+		cid := fmt.Sprintf("ag-hook-stopped-%d", i)
+		if _, err := a.s.SessionHook(a.ctx, hookActor, []HookEvent{
+			{Event: "SessionStart", SessionID: cid, Machine: "runner1", CLI: "antigravity", Cwd: "/work/app", At: recentMS - 5000},
+			{Event: "Stop", SessionID: cid, Machine: "runner1", CLI: "antigravity", Cwd: "/work/app", At: recentMS},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range maxActiveCLISessionsPerUser {
+		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
+			VALUES (?, 'runner1', ?, 'antigravity', 'google/antigravity', '/work/app', 'idle', ?, ?, 'yours')`,
+			a.admin.User.ID, fmt.Sprintf("ag-idle-%d", i), recentMS-60_000, recentMS); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 10 {
+		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
+			VALUES (?, 'runner1', ?, 'claude', 'anthropic/claude-code', '/work/app', 'working', ?, ?, 'yours')`,
+			a.admin.User.ID, fmt.Sprintf("claude-active-%d", i), nowMS, nowMS); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A new Antigravity session must register cleanly and hold wp ship for
+	// pre-PR adversarial review (not hit the 64-session cap).
+	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid := a.s.EnsureCLISession(a.ctx, ag, "ag-fresh-1", "runner1", "antigravity", "/work/app")
+	if sid == 0 || ag.SessionErr != "" {
+		t.Fatalf("EnsureCLISession blocked by idle/stale sessions: sid=%d err=%q", sid, ag.SessionErr)
+	}
+	ag.Session = sid
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Ship with idle history", Agent: "google/antigravity"})
+	if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-idle-cap-branch", Title: task.Title, Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Held == "" || res.Pull != nil {
+		t.Fatalf("expected ship to be held for adversarial review, got res=%+v", res)
+	}
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("PR opened before adversarial review: %+v", created)
+	}
+
+	// 3. Genuinely active (working/waiting, last_seen_at > now - sessionIdleAfter)
+	// non-Claude sessions must still enforce the 64-session cap. We already have
+	// 1 active session ("ag-fresh-1"); add 63 more (mix of working and waiting,
+	// including one 1ms inside the 30m window) to reach exactly 64.
+	justActiveMS := now.Add(-sessionIdleAfter).UnixMilli() + 1
+	for i := range maxActiveCLISessionsPerUser - 1 {
+		state := SessionWorking
+		seen := nowMS
+		if i%2 == 1 {
+			state = SessionWaiting
+		}
+		if i == 0 {
+			seen = justActiveMS
+		}
+		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
+			VALUES (?, 'runner1', ?, 'codex', 'openai/codex', '/work/app', ?, ?, ?, 'yours')`,
+			a.admin.User.ID, fmt.Sprintf("codex-active-%d", i), state, seen, seen); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 65th genuinely active non-Claude session must be rejected.
+	over := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	if got := a.s.EnsureCLISession(a.ctx, over, "ag-over-active-cap", "runner1", "antigravity", "/work/app"); got != 0 {
+		t.Fatalf("expected 65th active non-Claude session to hit cap, got sid=%d", got)
+	}
+	if !strings.Contains(strings.ToLower(over.SessionErr), "session limit") || !strings.Contains(over.SessionErr, "30m") {
+		t.Fatalf("SessionErr = %q, want active session limit mentioning 30m", over.SessionErr)
+	}
+
+	// An already-registered session still refreshes even while at the 64-session
+	// cap (after its 5m cache expires).
+	a.setClock(now.Add(6 * time.Minute))
+	if got := a.s.EnsureCLISession(a.ctx, ag, "ag-fresh-1", "runner1", "antigravity", "/work/app"); got != sid || ag.SessionErr != "" {
+		t.Fatalf("existing session refresh at cap failed: got=%d want=%d err=%q", got, sid, ag.SessionErr)
+	}
+
+	// Once the 63 active sessions age past sessionIdleAfter (30m), new sessions
+	// register again without any manual cleanup.
+	a.setClock(now.Add(sessionIdleAfter + time.Minute))
+	recovered := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	if got := a.s.EnsureCLISession(a.ctx, recovered, "ag-after-idle", "runner1", "antigravity", "/work/app"); got == 0 || recovered.SessionErr != "" {
+		t.Fatalf("EnsureCLISession failed after active sessions went idle: got=%d err=%q", got, recovered.SessionErr)
+	}
+}
+
+// WP-2242: idle rows must not be revived past the active cap, and rows
+// registered from headers stay bounded per day even when every row goes idle,
+// while sessions hooks created don't count against that bound.
+func TestEnsureCLISessionRevivalAndDailyCreationBounds(t *testing.T) {
+	a, _, _ := firstEnv(t)
+	now := a.s.now()
+	nowMS := now.UnixMilli()
+	for i := range maxActiveCLISessionsPerUser {
+		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
+			VALUES (?, 'runner1', ?, 'codex', 'openai/codex', '/w', 'working', ?, ?, 'yours')`,
+			a.admin.User.ID, fmt.Sprintf("active-%d", i), nowMS, nowMS); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
+		VALUES (?, 'runner1', 'idle-one', 'codex', 'openai/codex', '/w', 'idle', ?, ?, 'yours')`,
+		a.admin.User.ID, nowMS, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	ag := &Actor{User: a.admin.User, Agent: "openai/codex"}
+	if got := a.s.EnsureCLISession(a.ctx, ag, "idle-one", "runner1", "codex", "/w"); got != 0 || !strings.Contains(ag.SessionErr, "session limit") {
+		t.Fatalf("revival past the cap: sid=%d err=%q, want 0 and the cap notice", got, ag.SessionErr)
+	}
+	var st string
+	if err := a.s.db.W.QueryRow(`SELECT state FROM agent_sessions WHERE cli_id = 'idle-one'`).Scan(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st != "idle" {
+		t.Fatalf("idle session revived past the cap: state=%q", st)
+	}
+
+	// A read (SessionForHeader) caches the idle row's id; a write right after
+	// must still go through the cap, not reuse that lookup-only entry.
+	if got := a.s.SessionForHeader(a.ctx, a.admin.User.ID, "idle-one", "runner1"); got == 0 {
+		t.Fatal("SessionForHeader didn't find the idle row")
+	}
+	ag2 := &Actor{User: a.admin.User, Agent: "openai/codex"}
+	if got := a.s.EnsureCLISession(a.ctx, ag2, "idle-one", "runner1", "codex", "/w"); got != 0 || !strings.Contains(ag2.SessionErr, "session limit") {
+		t.Fatalf("write after a cached read skipped the cap: sid=%d err=%q", got, ag2.SessionErr)
+	}
+
+	// Below the cap the same idle row is revived and its id returned.
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = 'idle' WHERE cli_id = 'active-0'`); err != nil {
+		t.Fatal(err)
+	}
+	ag3 := &Actor{User: a.admin.User, Agent: "openai/codex"}
+	if got := a.s.EnsureCLISession(a.ctx, ag3, "idle-one", "runner1", "codex", "/w"); got == 0 || ag3.SessionErr != "" {
+		t.Fatalf("revival under the cap: sid=%d err=%q", got, ag3.SessionErr)
+	}
+	if err := a.s.db.W.QueryRow(`SELECT state FROM agent_sessions WHERE cli_id = 'idle-one'`).Scan(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st != "working" {
+		t.Fatalf("idle session under the cap not revived: state=%q", st)
+	}
+
+	// Daily creation bound: all rows idle, still no more than the daily limit
+	// of header-registered rows. Rows hooks created are real sessions and
+	// must not use it up (audit 3516.2): flood it with hook-made sessions.
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = 'idle'`); err != nil {
+		t.Fatal(err)
+	}
+	hookActor := agentActor(a.admin, "openai/codex")
+	for b := 0; b < maxCLISessionsCreatedPerDay; b += 200 {
+		var evs []HookEvent
+		for i := b; i < min(b+200, maxCLISessionsCreatedPerDay); i++ {
+			evs = append(evs, HookEvent{Event: "SessionStart", SessionID: fmt.Sprintf("hook-%d", i), Machine: "runner1", CLI: "codex", Cwd: "/w"})
+		}
+		if _, err := a.s.SessionHook(a.ctx, hookActor, evs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Let the hook sessions go stale so only the daily bound is in play.
+	a.setClock(now.Add(sessionIdleAfter + time.Minute))
+	fresh := &Actor{User: a.admin.User, Agent: "openai/codex"}
+	if got := a.s.EnsureCLISession(a.ctx, fresh, "after-hook-flood", "runner1", "codex", "/w"); got == 0 || fresh.SessionErr != "" {
+		t.Fatalf("hook-created rows used up the daily bound: sid=%d err=%q", got, fresh.SessionErr)
+	}
+	var viaHeader int
+	if err := a.s.db.W.QueryRow(`SELECT via_header FROM agent_sessions WHERE cli_id = 'after-hook-flood'`).Scan(&viaHeader); err != nil {
+		t.Fatal(err)
+	}
+	if viaHeader != 1 {
+		t.Fatalf("header-registered row not marked: via_header=%d", viaHeader)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = 'idle'`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < maxCLISessionsCreatedPerDay-2; i++ {
+		if _, err := a.s.db.W.Exec(`INSERT OR IGNORE INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind, via_header)
+			VALUES (?, 'runner1', ?, 'codex', 'openai/codex', '/w', 'idle', ?, ?, 'yours', 1)`,
+			a.admin.User.ID, fmt.Sprintf("bulk-%d", i), nowMS, nowMS); err != nil {
+			t.Fatal(err)
+		}
+	}
+	last := &Actor{User: a.admin.User, Agent: "openai/codex"}
+	if got := a.s.EnsureCLISession(a.ctx, last, "last-one", "runner1", "codex", "/w"); got == 0 || last.SessionErr != "" {
+		t.Fatalf("header registration under the daily bound refused: sid=%d err=%q", got, last.SessionErr)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = 'idle' WHERE cli_id = 'last-one'`); err != nil {
+		t.Fatal(err)
+	}
+	over := &Actor{User: a.admin.User, Agent: "openai/codex"}
+	if got := a.s.EnsureCLISession(a.ctx, over, "one-too-many", "runner1", "codex", "/w"); got != 0 || !strings.Contains(over.SessionErr, "new sessions in 24h") {
+		t.Fatalf("daily creation bound not enforced: sid=%d err=%q", got, over.SessionErr)
 	}
 }
