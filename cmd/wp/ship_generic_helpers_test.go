@@ -76,6 +76,16 @@ func TestKeyTokenHelpers(t *testing.T) {
 		t.Error("sameKeySet must reject a strict subset")
 	}
 
+	if got := namesKey("Ébar-12 cleanup", "BAR-12"); got {
+		t.Error("namesKey should reject non-ASCII letter prefix Ébar-12")
+	}
+	if got := namesKey("WP-10é cleanup", "WP-10"); got {
+		t.Error("namesKey should reject non-ASCII letter suffix WP-10é")
+	}
+	if got := namesKey("Fix (WP-10)", "WP-10"); !got {
+		t.Error("namesKey should match bounded (WP-10)")
+	}
+
 	// branchNamesOtherTaskWith distinguishes technical tokens (isForeign=false)
 	// from real cross-project tasks (isForeign=true).
 	isForeign := func(k string) (bool, error) { return k == "JH-12", nil }
@@ -124,33 +134,37 @@ func TestCheckoutClaimsKeysGuards(t *testing.T) {
 		state: State{
 			Claims: map[string]*claim{
 				"/repo/wt-a/sub": {Key: "WP-1", Checked: true, Top: "/repo/wt-a", Branch: "t3/work-a", ClaimedAt: now},
-				"/repo/wt-b":     {Key: "WP-2", Also: []string{"WP-3"}, Checked: true, Top: "/repo/wt-b", Branch: "main", ClaimedAt: now},
+				"/repo/wt-b":     {Key: "WP-2", Also: []string{"WP-3"}, Checked: true, Top: "/repo/wt-b", Branch: "t3/multi", ClaimedAt: now},
+				"/repo/wt-main":  {Key: "WP-5", Checked: true, Top: "/repo/wt-main", Branch: "main", ClaimedAt: now},
 				"/repo/wt-stale": {Key: "WP-4", Checked: true, Top: "/repo/wt-stale", Branch: "t3/stale", ClaimedAt: now.Add(-claimMaxAge - time.Minute)},
 			},
 		},
 	}
 	// Exact match in same checkout + same branch (including subdir claim).
-	if !c.checkoutClaimsKeys("/repo/wt-a", "origin/main", "t3/work-a", []string{"WP-1"}) {
+	if !c.checkoutClaimsKeys("/repo/wt-a", "t3/work-a", []string{"WP-1"}) {
 		t.Error("expected match for fresh subdir claim on same branch")
 	}
 	// Switched branch rejects leftover claim from another feature branch.
-	if c.checkoutClaimsKeys("/repo/wt-a", "origin/main", "t3/other", []string{"WP-1"}) {
+	if c.checkoutClaimsKeys("/repo/wt-a", "t3/other", []string{"WP-1"}) {
 		t.Error("claim from t3/work-a must not match switched branch t3/other")
 	}
-	// Claim taken on default branch ("main") still matches a newly created feature branch.
-	if !c.checkoutClaimsKeys("/repo/wt-b", "origin/main", "t3/multi", []string{"WP-2", "WP-3"}) {
-		t.Error("multi-key claim taken on main should match new feature branch")
+	// Claim taken on default branch ("main") must not match an unrelated later branch.
+	if c.checkoutClaimsKeys("/repo/wt-main", "t3/unrelated", []string{"WP-5"}) {
+		t.Error("claim taken on main must not match a different branch")
 	}
-	// Subset of multi-key claim must not match.
-	if c.checkoutClaimsKeys("/repo/wt-b", "origin/main", "t3/multi", []string{"WP-2"}) {
+	// Multi-key claim on the same branch matches exact set, rejects subset.
+	if !c.checkoutClaimsKeys("/repo/wt-b", "t3/multi", []string{"WP-2", "WP-3"}) {
+		t.Error("multi-key claim on same branch should match exact key set")
+	}
+	if c.checkoutClaimsKeys("/repo/wt-b", "t3/multi", []string{"WP-2"}) {
 		t.Error("subset of multi-key claim must not match")
 	}
 	// Different worktree must not match.
-	if c.checkoutClaimsKeys("/repo/wt-c", "origin/main", "t3/work-a", []string{"WP-1"}) {
+	if c.checkoutClaimsKeys("/repo/wt-c", "t3/work-a", []string{"WP-1"}) {
 		t.Error("claim in wt-a must not match wt-c")
 	}
 	// Stale claim (> claimMaxAge) must not match.
-	if c.checkoutClaimsKeys("/repo/wt-stale", "origin/main", "t3/stale", []string{"WP-4"}) {
+	if c.checkoutClaimsKeys("/repo/wt-stale", "t3/stale", []string{"WP-4"}) {
 		t.Error("stale claim (>7d) must not match")
 	}
 }
@@ -216,9 +230,10 @@ func TestWaitHeldShipEndedClearsHeldRecord(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	tempRepo(t)
 	top := cwdCheckout()
 	if top == "" {
-		t.Skip("not in a git checkout")
+		t.Fatal("tempRepo did not enter a git checkout")
 	}
 	var out bytes.Buffer
 	c := &cli{

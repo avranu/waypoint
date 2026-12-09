@@ -310,7 +310,7 @@ func (c *cli) codeToShip(f prOpenFlags, keys []string) (bool, error) {
 			}
 		}
 		held := !allMatched && !otherBranch && !otherTask && c.hasHeldShip(top, branch, keys)
-		claimed := !allMatched && !held && !otherBranch && !otherTask && c.checkoutClaimsKeys(top, base, branch, keys)
+		claimed := !allMatched && !held && !otherBranch && !otherTask && c.checkoutClaimsKeys(top, branch, keys)
 		if allMatched || held || claimed {
 			seen := map[string]bool{}
 			for _, k := range keys {
@@ -351,13 +351,14 @@ func (c *cli) isRealTask(cand string) (bool, error) {
 }
 
 // ownCommitSubjects lists the subjects of non-merge commits on HEAD beyond
-// base that do not belong to any branch HEAD is stacked on. Merge commits are
-// excluded (--no-merges) while merged-in side-branch commits remain visible so
-// another task's branch merged into HEAD cannot bypass the other-task check
+// base that do not belong to any stacked parent branch on HEAD's first-parent
+// line. Merge commits are excluded (--no-merges) while merged-in side-branch
+// commits (including pushed side branches merged with --no-ff) remain visible
+// so another task's branch merged into HEAD cannot bypass the other-task check
 // (WP-665, WP-2259).
 func ownCommitSubjects(base, branch string) []string {
 	args := []string{"log", "--no-merges", "--format=%s", base + "..HEAD"}
-	if not := stackedOn(base, branch); len(not) > 0 {
+	if not := firstParentStacked(base, branch); len(not) > 0 {
 		args = append(append(args, "--not"), not...)
 	}
 	out, err := localGit(args...)
@@ -365,6 +366,32 @@ func ownCommitSubjects(base, branch string) []string {
 		return nil
 	}
 	return strings.Split(strings.TrimSpace(out), "\n")
+}
+
+// firstParentStacked filters stackedOn(base, branch) to refs whose tip lies on
+// HEAD's --first-parent line (true stacked parents), excluding pushed side
+// branches that were merged into HEAD via a second parent (WP-2259).
+func firstParentStacked(base, branch string) []string {
+	refs := stackedOn(base, branch)
+	if len(refs) == 0 {
+		return nil
+	}
+	out, err := localGit("rev-list", "--first-parent", "HEAD")
+	if err != nil {
+		return refs
+	}
+	line := map[string]bool{}
+	for _, h := range strings.Fields(out) {
+		line[h] = true
+	}
+	var outRefs []string
+	for _, r := range refs {
+		tip, err := localGit("rev-parse", "-q", "--verify", r+"^{commit}")
+		if err == nil && line[strings.TrimSpace(tip)] {
+			outRefs = append(outRefs, r)
+		}
+	}
+	return outRefs
 }
 
 // branchNamesOtherTaskWith says whether branch carries a task key outside
@@ -484,13 +511,11 @@ func subjectsNameOtherKeyWith(subjects []string, keys []string, branch string, i
 
 // checkoutClaimsKeys reports whether this git checkout (including claims taken
 // in any subdirectory of top) holds a fresh claim (within claimMaxAge) for the
-// exact set of keys that matches branch (taken on branch, on base's default
-// branch before switching, or without a recorded branch).
-func (c *cli) checkoutClaimsKeys(top, base, branch string, keys []string) bool {
+// exact set of keys taken on this branch (or without a recorded branch).
+func (c *cli) checkoutClaimsKeys(top, branch string, keys []string) bool {
 	if top == "" || len(keys) == 0 {
 		return false
 	}
-	baseBranch := strings.TrimPrefix(base, "origin/")
 	var claimed []string
 	for dir, cl := range c.state.Claims {
 		if cl == nil || cl.top(dir) != top {
@@ -499,7 +524,7 @@ func (c *cli) checkoutClaimsKeys(top, base, branch string, keys []string) bool {
 		if !cl.ClaimedAt.IsZero() && time.Since(cl.ClaimedAt) > claimMaxAge {
 			continue
 		}
-		if cl.Branch != "" && cl.Branch != branch && cl.Branch != baseBranch {
+		if cl.Branch != "" && cl.Branch != branch {
 			return false
 		}
 		claimed = addKeys(claimed, cl.keys()...)
@@ -511,25 +536,30 @@ func (c *cli) checkoutClaimsKeys(top, base, branch string, keys []string) bool {
 // as branchKeyRE (cmd/wp/pr_open.go) and internal/core/projects.go keyRE.
 var keyTokenRE = lazyre.New(`(?i)[A-Z][A-Z0-9]{1,9}-[0-9]+`)
 
+// hasUnicodeWordBounds reports whether s[start:end] is bounded on both sides
+// by non-letter, non-digit Unicode runes.
+func hasUnicodeWordBounds(s string, start, end int) bool {
+	before := start == 0
+	if !before {
+		r, _ := utf8.DecodeLastRuneInString(s[:start])
+		before = !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}
+	after := end == len(s)
+	if !after {
+		r, _ := utf8.DecodeRuneInString(s[end:])
+		after = !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	}
+	return before && after
+}
+
 // extractKeys returns all task-key-shaped tokens (PREFIX-NUM) in text bounded
 // by non-letter, non-digit Unicode runes, upper-cased.
 func extractKeys(text string) []string {
 	low := strings.ToLower(text)
 	var out []string
 	for _, loc := range keyTokenRE.FindAllStringIndex(low, -1) {
-		start, end := loc[0], loc[1]
-		before := start == 0
-		if !before {
-			r, _ := utf8.DecodeLastRuneInString(low[:start])
-			before = !unicode.IsLetter(r) && !unicode.IsDigit(r)
-		}
-		after := end == len(low)
-		if !after {
-			r, _ := utf8.DecodeRuneInString(low[end:])
-			after = !unicode.IsLetter(r) && !unicode.IsDigit(r)
-		}
-		if before && after {
-			out = append(out, strings.ToUpper(low[start:end]))
+		if hasUnicodeWordBounds(low, loc[0], loc[1]) {
+			out = append(out, strings.ToUpper(low[loc[0]:loc[1]]))
 		}
 	}
 	return out
@@ -591,14 +621,22 @@ func commitsOverBranch(baseFlag, key string) bool {
 }
 
 // commitsLeftNotice is what a finish with nothing to ship tells the agent
-// when the branch here does have commits of its own: they might be the
-// task's under a subject that doesn't say so. They can't be shipped unasked,
-// since they may be another task's. "" when there are none to mention.
+// when the branch here (or a detached HEAD) does have commits of its own: they
+// might be the task's under a subject that doesn't say so. They can't be
+// shipped unasked, since they may be another task's (or detached). "" when
+// there are none to mention.
 func (c *cli) commitsLeftNotice(f prOpenFlags, keys []string) string {
 	branch, err := localGit("rev-parse", "--abbrev-ref", "HEAD")
 	base := baseRef(*f.base)
-	if err != nil || branch == "" || branch == "HEAD" || base == "" || strings.TrimPrefix(base, "origin/") == branch || len(keys) == 0 {
+	if err != nil || branch == "" || base == "" || strings.TrimPrefix(base, "origin/") == branch || len(keys) == 0 {
 		return ""
+	}
+	if branch == "HEAD" {
+		own := commitsSince(base)
+		if len(own) == 0 {
+			return ""
+		}
+		return fmt.Sprintf("detached HEAD has %s beyond %s with no branch or pull request, not shipped because HEAD is detached. If they are %s's work: git switch -c <branch> && wp pr open --issue %s", plural1(len(own), "commit"), base, keys[0], keys[0])
 	}
 	own := commitsSince(base, stackedOn(base, branch)...)
 	if len(own) == 0 {
@@ -641,14 +679,13 @@ func (c *cli) taskClosed(key string) (bool, error) {
 }
 
 // namesKey says whether a branch name or commit subject names an issue:
-// wp-608-x, feature/WP-608 and "Fix it (WP-608)" do; wp-6080 does not.
+// wp-608-x, feature/WP-608 and "Fix it (WP-608)" do; wp-6080, xwp-608, and
+// Éwp-608 do not.
 func namesKey(text, key string) bool {
 	b, k := strings.ToLower(text), strings.ToLower(key)
 	for i := strings.Index(b, k); i >= 0; {
 		end := i + len(k)
-		before := i == 0 || !isAlnum(b[i-1])
-		after := end == len(b) || b[end] < '0' || b[end] > '9'
-		if before && after {
+		if hasUnicodeWordBounds(b, i, end) {
 			return true
 		}
 		j := strings.Index(b[end:], k)
@@ -658,10 +695,6 @@ func namesKey(text, key string) bool {
 		i = end + j
 	}
 	return false
-}
-
-func isAlnum(ch byte) bool {
-	return ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9'
 }
 
 // prOpenFrom says whether a pull request is open from the branch here in

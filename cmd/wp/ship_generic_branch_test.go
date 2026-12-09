@@ -271,19 +271,20 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 		t.Errorf("mixed branch shipped (+%d opened):\n%s", openedSince(before), out)
 	}
 
-	// 12. Safety: merging a side branch (--no-ff) whose commit names another task
-	// must disqualify the branch from shipping under this task.
+	// 12. Safety: merging a pushed side branch (--no-ff) whose commit names
+	// another task must disqualify the branch from shipping under this task.
 	before = len(fg.created)
 	mergedOther := task("Merged side branch with other task")
 	pushedBranch("t3/mergedother", "My work ("+mergedOther+")")
 	sh(t, dir, "checkout", "-q", "-b", "side-other", "main")
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Fix redirect ("+other+")")
+	sh(t, dir, "push", "-q", "-u", "origin", "side-other")
 	sh(t, dir, "checkout", "-q", "t3/mergedother")
 	sh(t, dir, "merge", "-q", "--no-ff", "-m", "Merge side-other", "side-other")
 	sh(t, dir, "push", "-q")
 	out = e.wp("ship", mergedOther, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(mergedOther) || !strings.Contains(out, "Notice:") {
-		t.Errorf("branch with merged-in other-task commit shipped (+%d opened):\n%s", openedSince(before), out)
+		t.Errorf("branch with merged-in pushed other-task commit shipped (+%d opened):\n%s", openedSince(before), out)
 	}
 
 	// 13. Safety: --no-ship still finishes without shipping or printing Notice.
@@ -396,5 +397,16 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	out = e.wp("ship", crossCommit, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(crossCommit) || !strings.Contains(out, "Notice:") {
 		t.Errorf("generic branch with foreign-project task %s shipped (+%d opened):\n%s", jhIssue.Key, openedSince(before), out)
+	}
+
+	// 20. Safety: detached HEAD with pushed commits beyond base emits a Notice
+	// instead of closing silently.
+	before = len(fg.created)
+	detached := task("Detached HEAD notice")
+	pushedBranch("t3/detached-src", "Work ("+detached+")")
+	sh(t, dir, "checkout", "-q", "--detach", "HEAD")
+	out = e.wp("ship", detached, "-m", "Reviewed")
+	if openedSince(before) != 0 || !isDone(detached) || !strings.Contains(out, "detached HEAD") {
+		t.Errorf("detached HEAD closed without notice (+%d opened):\n%s", openedSince(before), out)
 	}
 }
