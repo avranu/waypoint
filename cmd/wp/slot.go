@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -295,11 +296,47 @@ func slotHeld(name string) bool {
 	return false
 }
 
+// wrapSyncWriter wraps non-file writers in syncWriter so an overrun warning
+// goroutine can safely share them with a running child without replacing an
+// *os.File (which is already concurrency-safe and must keep direct fd
+// inheritance for isatty(2) and detached grandchildren, WP-1158).
+func wrapSyncWriter(w io.Writer) io.Writer {
+	if w == nil {
+		return nil
+	}
+	if _, ok := w.(*os.File); ok {
+		return w
+	}
+	if _, ok := w.(*syncWriter); ok {
+		return w
+	}
+	return &syncWriter{w: w}
+}
+
+// syncWriter serializes concurrent writes to a shared io.Writer (e.g. a
+// running command's stderr and the slot overrun watchdog).
+type syncWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
+}
+
 // runInSlotDo holds a slot of NAME while do runs, and records the hold and
 // (when do exits 0) the run's time under cmd, the key its history is kept by
 // ("" when this process tree already held the slot). started is called once
 // the slot is held, before do.
 func (c *cli) runInSlotDo(name string, n int, run slotRun, cmd string, started func(), do func(ctx context.Context, env []string) (int, error)) (int, error) {
+	return c.runInSlotDoWith(name, n, run, cmd, started, nil, do)
+}
+
+// runInSlotDoWith is runInSlotDo with an optional overrun diagnostic callback
+// invoked if the command runs past its historical overrun threshold (WP-1158).
+func (c *cli) runInSlotDoWith(name string, n int, run slotRun, cmd string, started func(), onOverrun func() string, do func(ctx context.Context, env []string) (int, error)) (int, error) {
 	ctx, stop := signal.NotifyContext(context.Background(), slotStopSignals...)
 	defer stop()
 	bound, _ := slotBoundKind()
@@ -315,16 +352,60 @@ func (c *cli) runInSlotDo(name string, n int, run slotRun, cmd string, started f
 	env, setExit := taken.env, taken.setExit
 	ran.set = taken.setBound
 	defer taken.release()
+	origErr := c.err
+	if sw := wrapSyncWriter(origErr); sw != origErr {
+		c.err = sw
+		defer func() { c.err = origErr }()
+	}
+	errOut := c.err
+	var warnAfter, median, p95 time.Duration
+	var runs int
 	dir, derr := slotDir()
 	if cmd != "" && derr == nil {
-		if note := slotRunningNote(dir, name, cmd); note != "" {
-			_, _ = fmt.Fprintln(c.err, note)
+		median, p95, runs = slotRunStats(slotRuns(dir), name, cmd, slotRepoKey())
+		if runs > 0 {
+			if note := slotETAMessage(name, false, 0, median, false); note != "" {
+				_, _ = fmt.Fprintln(errOut, note)
+			}
+			warnAfter = slotOverrunThreshold(median, p95)
 		}
 	}
 	if started != nil {
 		started()
 	}
+	var stopOverrun func()
+	if runs > 0 && warnAfter > 0 {
+		runStart := time.Now()
+		done := make(chan struct{})
+		exited := make(chan struct{})
+		go func() {
+			defer close(exited)
+			t := time.NewTimer(warnAfter)
+			defer t.Stop()
+			select {
+			case <-done:
+				return
+			case <-t.C:
+			}
+			elapsed := time.Since(runStart).Round(time.Second)
+			msg := fmt.Sprintf("wp slot: %s has been running for %s (typical %s, p95 %s across %s); it may be stalled.",
+				excerpt(cmd, 120), elapsed, approxDur(max(median, time.Second)), approxDur(max(p95, time.Second)), plural1(runs, "run"))
+			if onOverrun != nil {
+				if detail := strings.TrimSpace(onOverrun()); detail != "" {
+					msg += "\n  " + detail
+				}
+			}
+			_, _ = fmt.Fprintln(errOut, msg)
+		}()
+		stopOverrun = func() {
+			close(done)
+			<-exited
+		}
+	}
 	code, err := do(ctx, env)
+	if stopOverrun != nil {
+		stopOverrun()
+	}
 	if ran.kind != "" {
 		taken.setBound(ran.kind)
 	}

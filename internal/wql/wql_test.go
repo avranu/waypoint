@@ -2,6 +2,7 @@ package wql
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -122,6 +123,107 @@ func TestManualOrder(t *testing.T) {
 		}
 		if got := p.ManualOrder(); got != want {
 			t.Errorf("%q: ManualOrder() = %v, want %v", q, got, want)
+		}
+	}
+}
+
+func TestBooleanExpressions(t *testing.T) {
+	q, err := Parse(`is:open (label:bug OR priority:>=high) ("A/B test" OR signup) -mobile`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, ok := q.Expr.(*AndExpr)
+	if !ok || len(root.Children) != 4 {
+		t.Fatalf("expected 4-way AndExpr, got %#v", q.Expr)
+	}
+	if _, ok := root.Children[1].(*OrExpr); !ok {
+		t.Errorf("expected OrExpr for filter group, got %#v", root.Children[1])
+	}
+	textOr, ok := root.Children[2].(*OrExpr)
+	if !ok || len(textOr.Children) != 2 {
+		t.Fatalf("expected 2-way OrExpr for text group, got %#v", root.Children[2])
+	}
+	ab, ok := textOr.Children[0].(*TextExpr)
+	if !ok || ab.Text != "A/B test" || !ab.Quoted {
+		t.Errorf("expected quoted A/B test, got %#v", textOr.Children[0])
+	}
+	if _, ok := root.Children[3].(*NotExpr); !ok {
+		t.Errorf("expected NotExpr for -mobile, got %#v", root.Children[3])
+	}
+	if !q.Has("is") || !q.Has("label") || !q.Has("priority") {
+		t.Errorf("flat Terms missing keys: %+v", q.Terms)
+	}
+
+	// c8390: an empty group or empty quote drops out of the OR chain instead
+	// of ending it, so the rest is not ANDed on.
+	for _, in := range []string{`foo OR () OR bar`, `foo OR "" OR bar`, `(foo () bar) OR baz`} {
+		eq, err := Parse(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if or, ok := eq.Expr.(*OrExpr); !ok || len(or.Children) != 2 {
+			t.Errorf("Parse(%q).Expr = %#v, want a 2-way OrExpr", in, eq.Expr)
+		}
+	}
+
+	// Lowercase "or" / "and" / "not" stay plain text words, not operators.
+	q2, err := Parse(`search and filter not working`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(q2.Text, " "); got != "search and filter not working" {
+		t.Errorf("lowercase words altered: %q", got)
+	}
+
+	// Unbalanced parens and dangling operators never error while typing and keep parsed terms.
+	for _, tc := range []struct {
+		in       string
+		wantText []string
+	}{
+		{`(login OR`, []string{"login"}},
+		{`login AND`, []string{"login"}},
+		{`NOT`, []string{"NOT"}},
+		{`((foo`, []string{"foo"}},
+		{`foo))`, []string{"foo"}},
+		{`-(a OR b`, []string{"-a", "-b"}},
+	} {
+		parsed, err := Parse(tc.in)
+		if err != nil {
+			t.Errorf("forgiving parse failed on %q: %v", tc.in, err)
+			continue
+		}
+		if parsed.Expr == nil || !slices.Equal(parsed.Text, tc.wantText) {
+			t.Errorf("forgiving parse(%q) expr=%v text=%v, want non-nil expr and text=%v", tc.in, parsed.Expr, parsed.Text, tc.wantText)
+		}
+	}
+}
+
+// c8594: Removing negated filter terms or filter groups must also remove their
+// negation so RawText never attaches `-` or `NOT` to a following text word.
+func TestRawTextDropsNegatedFilterGroups(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{`-(type:bug) login`, `login`},
+		{`NOT type:bug login`, `login`},
+		{`NOT (type:bug OR type:epic) login`, `login`},
+		{`-(type:bug) OR login`, `login`},
+		{`-(type:bug) -mobile`, `-mobile`},
+		{`-(type:bug) "A/B test"`, `"A/B test"`},
+		{`-(login OR type:bug)`, `-login`},
+		{`-(login OR signup) type:bug`, `-(login OR signup)`},
+		{`type:bug AND (login OR signup) -mobile`, `(login OR signup) -mobile`},
+		{`-(type:bug)`, ``},
+		{`NOT type:bug`, ``},
+		{`"a\\b \"c\"" type:bug`, `"a\\b \"c\""`},
+	} {
+		q, err := Parse(tc.in)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", tc.in, err)
+		}
+		if q.RawText != tc.want {
+			t.Errorf("c8594: Parse(%q).RawText = %q, want %q", tc.in, q.RawText, tc.want)
 		}
 	}
 }

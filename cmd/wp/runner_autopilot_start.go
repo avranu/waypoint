@@ -114,11 +114,15 @@ func (p *runnerProc) reapInterruptedStarts(ctx context.Context) {
 }
 
 // runnerFeatureList is what this wp can do. "autopilot_start" needs tmux on
-// the machine, so autopilot picks a runner that can start a session.
+// the machine, "autopilot_t3" needs the t3 CLI, so autopilot picks a runner
+// that can start the requested session kind.
 func runnerFeatureList() []string {
 	out := []string{core.FeatureWorkClock, "confine", "autopilot", "audit", "audit-scope", "autopilot_review", "request_lane", "message_lane", "gateway_agent", "gateway_lane", "task_kickoff", core.FeatureAgentLane, core.FeatureLightLane, core.FeatureTieredHelpers, core.FeatureStaggerDrain}
 	if _, err := exec.LookPath("tmux"); err == nil {
 		out = append(out, "autopilot_start")
+	}
+	if _, err := exec.LookPath("t3"); err == nil {
+		out = append(out, core.FeatureAutopilotT3)
 	}
 	if objectiveFeature() {
 		out = append(out, core.FeatureObjective)
@@ -142,6 +146,17 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 	}
 	if !keyRE.MatchString(in.Key) {
 		return failed("bad task key %q", in.Key)
+	}
+	var tmuxModel string
+	if strings.TrimSpace(in.Model) != "" {
+		spec, err := core.ParseAutopilotModel(in.Model)
+		if err != nil {
+			return failed("bad autopilot model %q: %v", in.Model, err)
+		}
+		if spec.Surface == "t3" {
+			return p.execAutopilotStartT3(ctx, run, in, dir, spec)
+		}
+		tmuxModel = spec.Model
 	}
 	if _, err := exec.LookPath("tmux"); err != nil {
 		return held("no_tmux", "%v", errNoTmux)
@@ -253,7 +268,11 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 	args = append(args, autopilotStartEnv()...)
 	args = append(args, set.env()...)
 	args = append(args, claudeOnPath("claude"))
-	args = append(args, set.applyTo([]string{"--worktree", name})...)
+	claudeArgs := set.applyTo([]string{"--worktree", name})
+	if tmuxModel != "" {
+		claudeArgs = append(claudeArgs, "--model", tmuxModel)
+	}
+	args = append(args, claudeArgs...)
 	args = append(args, "--settings", unattendedSettings)
 	out, err := launchTmux(ctx, args...)
 	if err != nil {

@@ -636,6 +636,8 @@ type PRDetail struct {
 	// MergeAfter: the pull requests it merges after (WP-912), those whoever
 	// asks may see.
 	MergeAfter []PRMergeWait `json:"merge_after,omitempty"`
+	// Churn: deterministic review-churn status and diagnosis hold (WP-2232, WP-ADR170).
+	Churn *PRChurnStatus `json:"churn,omitempty"`
 }
 
 const maxTimeline = 300
@@ -731,6 +733,9 @@ func (s *Service) GetPullRequest(ctx context.Context, actor *Actor, id int64) (*
 	if pr, err := s.prByID(ctx, s.db.R, id); err == nil {
 		if d.Shipping, err = s.prShipping(ctx, actor, pr); err != nil {
 			return nil, err
+		}
+		if ch := s.prChurnStatus(ctx, pr); ch != nil && (ch.HoldActive || ch.Report.Tripped || ch.LatestDiagnosis != nil) {
+			d.Churn = ch
 		}
 	}
 	d.LeftOpen = s.leftOpen(ctx, id)

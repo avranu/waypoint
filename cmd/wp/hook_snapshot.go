@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 )
 
 const (
@@ -339,6 +341,8 @@ func (b *snapshotBuilder) fromPayload(hookSrc string) {
 		b.sn.Effort, b.src["effort"] = sp(in.effortLevel()), hookSrc
 	case in.effortPresent():
 		b.missing("effort", hookSrc+" had an effort field in an unrecognised shape (expected {\"level\": string})")
+	case in.Model != "" && strength.Parse(in.Model, "").Effort != "":
+		b.sn.Effort, b.src["effort"] = sp(strength.Parse(in.Model, "").Effort), hookSrc+":model"
 	default:
 		b.missing("effort", hookSrc+" carries no effort")
 	}

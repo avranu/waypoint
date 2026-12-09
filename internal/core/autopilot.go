@@ -142,6 +142,10 @@ type AutopilotLimits struct {
 	// week's quota up by its reset (autopilot_spend.go).
 	SpendLeft   *bool `json:"spend_left,omitempty"`
 	SpendAtOnce *int  `json:"spend_at_once,omitempty"`
+
+	// Model chooses which harness/model picks up autopilot's own tasks (WP-2241):
+	// e.g. "t3/antigravity/gemini-4-neon" (default), "claude", "claude/sonnet".
+	Model *string `json:"model,omitempty"`
 }
 
 // over lays o's set fields over l.
@@ -173,6 +177,7 @@ func (l AutopilotLimits) over(o AutopilotLimits) AutopilotLimits {
 	lay(&l.Days, o.Days)
 	lay(&l.SpendLeft, o.SpendLeft)
 	lay(&l.SpendAtOnce, o.SpendAtOnce)
+	lay(&l.Model, o.Model)
 	return l
 }
 
@@ -192,7 +197,7 @@ func waypointAutopilotDefaults() AutopilotLimits {
 		ReviewText: ptrOf(""), ReviewModel: ptrOf(ReviewModelAuto),
 		MinPriority: ptrOf(""), DueWithinDays: ptrOf(0), Approved: ptrOf(false), Planned: ptrOf(false), Query: ptrOf(""),
 		PerHour: ptrOf(DefaultAutopilotPerHour), PerDay: ptrOf(0), SpacingMinutes: ptrOf(0), AtOnce: ptrOf(DefaultAutopilotAtOnce), MergeWaitHours: ptrOf(DefaultAutopilotMergeWaitHours),
-		Hours: ptrOf(""), Days: ptrOf(""), SpendLeft: ptrOf(false), SpendAtOnce: ptrOf(DefaultSpendAtOnce)}
+		Hours: ptrOf(""), Days: ptrOf(""), SpendLeft: ptrOf(false), SpendAtOnce: ptrOf(DefaultSpendAtOnce), Model: ptrOf(DefaultAutopilotModel)}
 }
 
 // reviewPrompt is the review round's prompt under these limits.
@@ -238,6 +243,11 @@ func (l AutopilotLimits) validate() error {
 	}
 	if err := l.validateReviewProfile(); err != nil {
 		return err
+	}
+	if l.Model != nil && strings.TrimSpace(*l.Model) != "" {
+		if _, err := ParseAutopilotModel(*l.Model); err != nil {
+			return err
+		}
 	}
 	if l.SpendAtOnce != nil && (*l.SpendAtOnce < 1 || *l.SpendAtOnce > 20) {
 		return invalid("spend_at_once must be 1-20")
@@ -293,9 +303,31 @@ type AutopilotOverview struct {
 	Spend *SpendPlan `json:"spend"`
 }
 
+// AutopilotQuotaPool is one provider quota pool's readings (Claude Code,
+// Antigravity Gemini, Antigravity Claude & GPT, WP-2241).
+type AutopilotQuotaPool struct {
+	Pool          string     `json:"pool"`
+	Label         string     `json:"label"`
+	Active        bool       `json:"active,omitempty"`
+	WeekPercent   *float64   `json:"week_percent,omitempty"`
+	WeekEven      *float64   `json:"week_even,omitempty"`
+	WeekResetsAt  *time.Time `json:"week_resets_at,omitempty"`
+	WeekReset     *time.Time `json:"week_reset_at,omitempty"`
+	WeekResetWas  *float64   `json:"week_reset_was,omitempty"`
+	WeekCap       *float64   `json:"week_cap,omitempty"`
+	FiveCap       *float64   `json:"five_cap,omitempty"`
+	FiveHour      *float64   `json:"five_hour_percent,omitempty"`
+	FiveResetsAt  *time.Time `json:"five_hour_resets_at,omitempty"`
+	QuotaSampled  *time.Time `json:"quota_sampled_at,omitempty"`
+	QuotaUnknown  bool       `json:"quota_unknown,omitempty"`
+	PausedBecause string     `json:"paused_because,omitempty"`
+	QuotaHeld     string     `json:"quota_held,omitempty"`
+}
+
 // AutopilotMeter is what the limits read now.
 type AutopilotMeter struct {
 	HourlyUSD    float64    `json:"hourly_usd"`
+	ActivePool   string     `json:"active_pool,omitempty"`
 	WeekPercent  *float64   `json:"week_percent,omitempty"`
 	WeekEven     *float64   `json:"week_even,omitempty"`
 	WeekResetsAt *time.Time `json:"week_resets_at,omitempty"`
@@ -319,6 +351,11 @@ type AutopilotMeter struct {
 	// holds while the quota limits are off too, and lifts by wp report usage guard
 	// lift or turning the guard off.
 	GuardHold *GuardHold `json:"guard_hold,omitempty"`
+	// Multi-pool quota readings and combined pacing across pools with fresh readings (WP-2241).
+	Pools               []*AutopilotQuotaPool `json:"pools,omitempty"`
+	CombinedWeekPercent *float64              `json:"combined_week_percent,omitempty"`
+	CombinedWeekEven    *float64              `json:"combined_week_even,omitempty"`
+	CombinedPoolCount   int                   `json:"combined_pool_count,omitempty"`
 }
 
 // autopilotQuotaOffMax is how long the quota limits can be turned off for
@@ -418,24 +455,52 @@ func (s *Service) AutopilotOverview(ctx context.Context, a *Actor) (*AutopilotOv
 		}
 		o.Projects = append(o.Projects, ap)
 	}
-	m, err := s.autopilotMeter(ctx, uid)
+	activePool := o.Effective.autopilotModelSpec().QuotaPool
+	m, err := s.autopilotMeterForPool(ctx, uid, activePool)
 	if err != nil {
 		return nil, err
 	}
-	if why, _ := autopilotPaused(m, o.Effective, s.now()); why != "" {
+	now := s.now()
+	for _, p := range m.Pools {
+		pm := &AutopilotMeter{
+			WeekPercent:   p.WeekPercent,
+			WeekEven:      p.WeekEven,
+			WeekResetsAt:  p.WeekResetsAt,
+			WeekReset:     p.WeekReset,
+			WeekResetWas:  p.WeekResetWas,
+			FiveHour:      p.FiveHour,
+			FiveResetsAt:  p.FiveResetsAt,
+			QuotaOffUntil: m.QuotaOffUntil,
+		}
+		if c := weekCap(pm, o.Effective, now); c > 0 {
+			p.WeekCap = ptrOf(math.Round(c*10) / 10)
+		}
+		if c := weekEndRamp(valueOf(o.Effective.FiveHourMax), pm, o.Effective, now); c > 0 {
+			p.FiveCap = ptrOf(math.Round(c*10) / 10)
+		}
+		if p.Pool != activePool {
+			continue
+		}
+		if m.QuotaOffUntil != nil {
+			p.QuotaHeld, _ = quotaPaused(pm, o.Effective, now)
+		} else {
+			p.PausedBecause, _ = quotaPaused(pm, o.Effective, now)
+		}
+	}
+	if why, _ := autopilotPaused(m, o.Effective, now); why != "" {
 		m.PausedBecause = why
 	}
 	if m.QuotaOffUntil != nil {
-		m.QuotaHeld, _ = quotaPaused(m, o.Effective, s.now())
+		m.QuotaHeld, _ = quotaPaused(m, o.Effective, now)
 	}
-	if c := weekCap(m, o.Effective, s.now()); c > 0 {
+	if c := weekCap(m, o.Effective, now); c > 0 {
 		m.WeekCap = ptrOf(math.Round(c*10) / 10)
 	}
-	if c := weekEndRamp(valueOf(o.Effective.FiveHourMax), m, o.Effective, s.now()); c > 0 {
+	if c := weekEndRamp(valueOf(o.Effective.FiveHourMax), m, o.Effective, now); c > 0 {
 		m.FiveCap = ptrOf(math.Round(c*10) / 10)
 	}
 	o.Meter = m
-	if o.Spend, err = s.spendPlan(ctx, uid, o.Effective, m, s.now()); err != nil {
+	if o.Spend, err = s.spendPlan(ctx, uid, o.Effective, m, now); err != nil {
 		return nil, err
 	}
 	limit, limitArgs := taskSummariesFor(a)
@@ -677,10 +742,17 @@ func (s *Service) TurnOffAutopilot(ctx context.Context, a *Actor) (*AutopilotOve
 	return s.AutopilotOverview(ctx, a)
 }
 
-// autopilotMeter reads what the limits look at for the person.
+// autopilotMeter reads what the limits look at for the person (Claude Code pool).
 func (s *Service) autopilotMeter(ctx context.Context, uid int64) (*AutopilotMeter, error) {
+	return s.autopilotMeterForPool(ctx, uid, QuotaPoolClaude)
+}
+
+// autopilotMeterForPool reads all available quota pools for the person and
+// populates the top-level fields from activePool (empty means no quota pool
+// applies to the selected model, e.g. an external provider without pool limits).
+func (s *Service) autopilotMeterForPool(ctx context.Context, uid int64, activePool string) (*AutopilotMeter, error) {
 	now := s.now()
-	m := &AutopilotMeter{MeasuredAt: now}
+	m := &AutopilotMeter{MeasuredAt: now, ActivePool: activePool}
 	usd, err := s.lastHourSpend(ctx, uid, now)
 	if err != nil {
 		return nil, err
@@ -693,32 +765,100 @@ func (s *Service) autopilotMeter(ctx context.Context, uid int64) (*AutopilotMete
 	if off > now.UnixMilli() {
 		m.QuotaOffUntil = ptrOf(msTime(off))
 	}
-	m.GuardHold = s.guardHoldFor(ctx, uid)
-	week, err := s.currentQuota(ctx, uid, "seven_day", now)
+	if activePool == QuotaPoolClaude {
+		m.GuardHold = s.guardHoldFor(ctx, uid)
+	}
+	seenPools, err := s.quotaPoolsForUser(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	poolNames := []string{QuotaPoolClaude, QuotaPoolAntigravityGemini}
+	addPool := func(name string) {
+		if name == "" {
+			return
+		}
+		for _, existing := range poolNames {
+			if existing == name {
+				return
+			}
+		}
+		poolNames = append(poolNames, name)
+	}
+	addPool(activePool)
+	for _, p := range seenPools {
+		addPool(p)
+	}
+	var sumWeek, sumEven float64
+	combinedCount := 0
+	var active *AutopilotQuotaPool
+	for _, name := range poolNames {
+		p, err := s.readQuotaPool(ctx, uid, name, now)
+		if err != nil {
+			return nil, err
+		}
+		if name == activePool {
+			p.Active = true
+			active = p
+		}
+		// Keep primary pools (Claude Code, Antigravity Gemini), the active pool,
+		// and any extra pool that currently has a fresh reading.
+		if name == QuotaPoolClaude || name == QuotaPoolAntigravityGemini || p.Active || !p.QuotaUnknown || p.FiveHour != nil {
+			m.Pools = append(m.Pools, p)
+		}
+		if p.WeekPercent != nil && p.WeekEven != nil {
+			sumWeek += *p.WeekPercent
+			sumEven += *p.WeekEven
+			combinedCount++
+		}
+	}
+	if combinedCount > 0 {
+		m.CombinedPoolCount = combinedCount
+		m.CombinedWeekPercent = ptrOf(math.Round((sumWeek/float64(combinedCount))*10) / 10)
+		m.CombinedWeekEven = ptrOf(math.Round((sumEven/float64(combinedCount))*10) / 10)
+	}
+	if active != nil {
+		m.WeekPercent = active.WeekPercent
+		m.WeekEven = active.WeekEven
+		m.WeekResetsAt = active.WeekResetsAt
+		m.WeekReset = active.WeekReset
+		m.WeekResetWas = active.WeekResetWas
+		m.FiveHour = active.FiveHour
+		m.FiveResetsAt = active.FiveResetsAt
+		m.QuotaSampled = active.QuotaSampled
+		m.QuotaUnknown = active.QuotaUnknown
+	} else {
+		m.QuotaUnknown = true
+	}
+	return m, nil
+}
+
+func (s *Service) readQuotaPool(ctx context.Context, uid int64, pool string, now time.Time) (*AutopilotQuotaPool, error) {
+	p := &AutopilotQuotaPool{Pool: pool, Label: quotaPoolLabel(pool)}
+	week, err := s.currentQuotaForPool(ctx, uid, pool, "seven_day", now)
 	if err != nil {
 		return nil, err
 	}
 	if week != nil && week.Reset > now.UnixMilli() && now.Sub(msTime(week.SeenAt)) < quota.Fresh {
 		k := week.Last()
 		even := week.Even(k.From, week.SeenAt)
-		m.WeekPercent, m.WeekEven, m.WeekResetsAt, m.QuotaSampled = ptrOf(k.Pct), ptrOf(math.Round(even*10)/10), ptrOf(msTime(week.Reset)), ptrOf(msTime(week.SeenAt))
+		p.WeekPercent, p.WeekEven, p.WeekResetsAt, p.QuotaSampled = ptrOf(k.Pct), ptrOf(math.Round(even*10)/10), ptrOf(msTime(week.Reset)), ptrOf(msTime(week.SeenAt))
 		// The even pace runs from the week's last allowance reset when there
 		// was one; say when, and from what level (WP-1881).
 		if rs := quotaResetsOf(week); len(rs) > 0 {
 			last := rs[len(rs)-1]
-			m.WeekReset, m.WeekResetWas = &last.At, &last.WasPercent
+			p.WeekReset, p.WeekResetWas = &last.At, &last.WasPercent
 		}
 	} else {
-		m.QuotaUnknown = true
+		p.QuotaUnknown = true
 	}
-	five, err := s.currentQuota(ctx, uid, "five_hour", now)
+	five, err := s.currentQuotaForPool(ctx, uid, pool, "five_hour", now)
 	if err != nil {
 		return nil, err
 	}
 	if five != nil && five.Reset > now.UnixMilli() && now.Sub(msTime(five.SeenAt)) < 5*time.Hour {
-		m.FiveHour, m.FiveResetsAt = ptrOf(five.Last().Pct), ptrOf(msTime(five.Reset))
+		p.FiveHour, p.FiveResetsAt = ptrOf(five.Last().Pct), ptrOf(msTime(five.Reset))
 	}
-	return m, nil
+	return p, nil
 }
 
 // lastHourSpend is the person's spend over the last 60 minutes at list

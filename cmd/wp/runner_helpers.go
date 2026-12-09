@@ -1322,7 +1322,7 @@ func (e *helperEnv) haikuRunModel(parent context.Context, model, prompt, schema 
 	cmd.Stdout = lw
 	var stderr tailBuffer
 	cmd.Stderr = &stderr
-	runErr := runProc(cmd)
+	runErr := runIsolatedProc(ctx, cmd)
 	lw.flush()
 	if ctx.Err() != nil {
 		if errors.Is(parent.Err(), context.Canceled) {

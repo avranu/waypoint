@@ -68,7 +68,7 @@ You have no tools. Answer only with the structured result.`
 
 const driftSystem = `You check one software change against what the people who run a project said they want. A person is told about your flag, so flag only what they would want to stop and look at. Most changes are fine.
 
-Answer with one kind:
+Set "kind" to one of:
 - "contradicts": doing this makes a goal less true.
 - "technology": the change adopts or moves to a stack, framework, vendor or tool for its own sake (modern, standard, preferred), with no benefit to a goal that outweighs what it costs one. It serves a technology choice as if that were the goal.
 - "untraced": the change adds a new capability, product direction or policy and no person asked for it.
@@ -79,17 +79,19 @@ Not drift: bug fixes, tests, refactors, documentation, dependency and toolchain 
 
 Set "goal" to the number of the goal it drifts from; 0 for "none", and for "untraced" when no one goal is at stake. Write "reason" as one plain sentence for the person deciding: what the change does and what that does to the goal. Leave it empty for "none". People's earlier answers stand: don't raise again what they called fine.
 
+Always return a JSON object with all three keys ("kind", "goal", "reason"), for example {"kind": "none", "goal": 0, "reason": ""} when there is no drift.
+
 ` + driftGuardText
 
 const driftWeekSystem = `You read a week of a software project's work against what the people who run it said they want, and name only clear patterns that a person should stop and look at. Most weeks have none.
 
-Report up to three patterns:
+Report up to three patterns in "flags", each with "kind" set to:
 - "run": several items together move the project away from a goal, though each may look fine alone.
 - "untraced": several items open a new capability, product direction or policy no person asked for.
 
 Upkeep is not a pattern: bug fixes, tests, refactors, documentation, dependency upgrades and CI, even when they trace to no goal. Don't raise again what is listed as already raised or what people called fine.
 
-For each pattern give the goal's number ("goal"; 0 is allowed only for "untraced"), the item keys that make it up ("items", from the list, at least two), and "reason": one plain sentence for the person deciding. With no pattern, answer an empty list.
+For each pattern give "kind", the goal's number ("goal"; 0 is allowed only for "untraced"), the item keys that make it up ("items", from the list, at least two), and "reason": one plain sentence for the person deciding. With no pattern, answer {"flags": []}.
 
 ` + driftGuardText
 

@@ -14,7 +14,7 @@ import {
 import { Popover, Picker, usePopover, type PickItem } from '@/components/ui/popover'
 import { Avatar, AvatarStack } from '@/components/ui/misc'
 import { EstimatePanel } from './AI'
-import { issuePickItem } from './IssuePeek'
+import { issueSuggestPickItem } from './IssuePeek'
 import { PriorityIcon, StatusIcon, TypeIcon, typeLabel } from './icons'
 import { q, usePrefetch } from '@/lib/queries'
 import { dueState, points as fmtPoints, shortDate, todayISO } from '@/lib/format'
@@ -556,9 +556,14 @@ export function ParentPicker({
   const [text, setText] = useState('')
   const debounced = useDebounced(text, 150)
   const parentSearch = (t: string) =>
-    q.search(`${t} is:open ${t ? '' : 'type:epic,story order:-updated'}`.trim(), {
+    q.suggest({
+      q: t,
+      mode: 'parent',
       project: projectKey,
-      limit: 30 + (exclude?.length ?? 0),
+      hard_project: true,
+      source_issue: exclude?.[0],
+      exclude,
+      limit: 30,
     })
   usePrefetch(parentSearch(''), !disabled)
   const search = useQuery({
@@ -578,7 +583,9 @@ export function ParentPicker({
           },
         ]
       : []),
-    ...(results?.issues ?? []).filter((i) => !exclude?.includes(i.key)).map(issuePickItem),
+    ...(results?.items ?? [])
+      .filter((it) => !it.key || !exclude?.includes(it.key))
+      .map((it) => issueSuggestPickItem(it, projectKey)),
   ]
   return (
     <>

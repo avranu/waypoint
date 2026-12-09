@@ -325,8 +325,7 @@ func TestGatewayAuditHandoffGuardsAndInterruptedResend(t *testing.T) {
 		panelDone := make(chan struct{})
 		hx := &helperEnv{run: run, pj: &panelJob{done: panelDone, cancel: func() {}, runs: []helperRun{{Check: "sec", State: "done"}}}}
 
-		// Set version before starting runGatewayPoll so its HTTP User-Agent
-		// header reads don't race with setVersion mutating the global.
+		// Before the poller starts: its requests read version (User-Agent).
 		setVersion(t, "v1.1.0")
 		var wg sync.WaitGroup
 		wg.Add(1)

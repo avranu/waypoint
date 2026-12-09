@@ -61,6 +61,16 @@ type compareUnit struct {
 	calls, ctx               int64
 	hours                    map[int64]bool
 	sessions                 map[sessKeyAt]bool
+	// Behavioral efficacy measures populated by UsageFeature (WP-1158).
+	runMinutes  float64
+	hasRunMins  bool
+	userPrompts int64
+	compactions int64
+	hasFacts    bool
+	coldTurns   int64
+	hasCold     bool
+	stalledBG   int64
+	hasStalled  bool
 }
 
 func newCompareUnit() *compareUnit {
@@ -108,6 +118,21 @@ var (
 			return 0, false
 		}
 		return *t.HitRate, true
+	}}
+	cmRunMinutes = compareMeasure{"run_minutes", "Task runtime (min)", "count", func(u *compareUnit) (float64, bool) {
+		return u.runMinutes, u.hasRunMins
+	}}
+	cmUserPrompts = compareMeasure{"user_prompts", "User prompts", "count", func(u *compareUnit) (float64, bool) {
+		return float64(u.userPrompts), u.hasFacts
+	}}
+	cmCompactions = compareMeasure{"compactions", "Compactions", "count", func(u *compareUnit) (float64, bool) {
+		return float64(u.compactions), u.hasFacts
+	}}
+	cmColdTurns = compareMeasure{"cold_turns", "Cold-cache turns", "count", func(u *compareUnit) (float64, bool) {
+		return float64(u.coldTurns), u.hasCold
+	}}
+	cmStalledBG = compareMeasure{"stalled_bg", "Stalled/restarted bg tasks", "count", func(u *compareUnit) (float64, bool) {
+		return float64(u.stalledBG), u.hasStalled
 	}}
 )
 

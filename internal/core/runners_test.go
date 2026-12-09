@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -852,5 +853,67 @@ func TestRunnerPollStaggersUpgradeDrains(t *testing.T) {
 	e.s.CheckRunners(e.ctx)
 	if w := e.poll(e.admin, runner2, RunnerPoll{WantDrain: true}); w.HoldDrain {
 		t.Fatalf("surviving runner should drain once draining peer went offline: %+v", w)
+	}
+}
+
+// WP-2227: RunnerPoll returns ErrRunnerRemoved when the runner row is absent
+// for the caller (deleted or owned by another user, keeping responses uniform
+// so IDs cannot be probed), and never masks a canceled context as ErrNotFound
+// or ErrRunnerRemoved.
+func TestRunnerPollRemovalAndCancellation(t *testing.T) {
+	e := newEnv(t)
+	bob := e.user("bob", false)
+	r := e.runner(e.admin, "runner1", nil)
+
+	// Another user polling someone else's runner gets the same ErrRunnerRemoved
+	// as a missing ID (no existence oracle).
+	zero := 0.0
+	if _, err := e.s.RunnerPoll(e.ctx, bob, RunnerPoll{Runner: r.ID, Wait: &zero}); !errors.Is(err, ErrRunnerRemoved) || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("other user poll: got %v, want ErrRunnerRemoved (wrapping ErrNotFound)", err)
+	}
+
+	// A canceled context (e.g. server shutdown during deploy) must return
+	// context.Canceled rather than being masked as ErrNotFound / ErrRunnerRemoved.
+	cctx, cancel := context.WithCancel(e.ctx)
+	cancel()
+	if _, err := e.s.RunnerPoll(cctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero}); !errors.Is(err, context.Canceled) || errors.Is(err, ErrNotFound) || errors.Is(err, ErrRunnerRemoved) {
+		t.Fatalf("canceled poll: got %v, want context.Canceled (never ErrNotFound/ErrRunnerRemoved)", err)
+	}
+
+	// Deleting a runner while a held poll is waiting wakes the poll and returns ErrRunnerRemoved.
+	longWait := 10.0
+	pollErr := make(chan error, 1)
+	go func() {
+		_, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &longWait})
+		pollErr <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if err := e.s.DeleteRunner(e.ctx, e.admin, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-pollErr:
+		if !errors.Is(err, ErrRunnerRemoved) {
+			t.Fatalf("woken poll after DeleteRunner: got %v, want ErrRunnerRemoved", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("held poll did not wake after DeleteRunner")
+	}
+
+	// A fresh poll after deletion (with and without CLIs) also returns ErrRunnerRemoved.
+	if _, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero}); !errors.Is(err, ErrRunnerRemoved) {
+		t.Fatalf("poll after DeleteRunner: got %v, want ErrRunnerRemoved", err)
+	}
+	clis := []RunnerCLI{{Name: "claude"}}
+	if _, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero, CLIs: &clis}); !errors.Is(err, ErrRunnerRemoved) {
+		t.Fatalf("poll with CLIs after DeleteRunner: got %v, want ErrRunnerRemoved", err)
+	}
+
+	// Missing/non-owned runner job log and finish return ErrRunnerJobNotFound.
+	if _, err := e.s.AppendRunnerLog(e.ctx, e.admin, 999999, 0, "hi"); !errors.Is(err, ErrRunnerJobNotFound) || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("AppendRunnerLog missing job: got %v, want ErrRunnerJobNotFound", err)
+	}
+	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, 999999, RunnerFinish{State: "done"}); !errors.Is(err, ErrRunnerJobNotFound) || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("FinishRunnerJob missing job: got %v, want ErrRunnerJobNotFound", err)
 	}
 }

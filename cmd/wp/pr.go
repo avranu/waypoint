@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 )
 
 var prCmd = &command{
@@ -56,6 +58,7 @@ func init() {
 		prUrgentCmd,
 		prAfterCmd,
 		prSupersedeCmd,
+		prDiagnoseCmd,
 		{name: "dismiss", args: "FINDING|ID... -m NOTE [--evidence TEXT]", summary: "dismiss a finding or comment so it stops blocking (281, AUDIT.N like 12.1, or c14)",
 			examples: []string{`wp pr dismiss 281 282 c14 -m "the caller validates it"`, `wp pr dismiss 12.1 -m "the caller holds the lock" --evidence "internal/x.go:40 takes the lock before the call"`}, run: cmdPRDismiss},
 		{name: "reopen", args: "FINDING|ID...", summary: "reopen a dismissed or resolved finding or comment (280, AUDIT.N like 12.1, or c12)",
@@ -76,6 +79,7 @@ type prDetail struct {
 	FixProof string `json:"fix_proof"`
 	// MergeAfter: the pull requests it merges after (WP-912).
 	MergeAfter     []prMergeWait    `json:"merge_after"`
+	Churn          *prChurnStatus   `json:"churn"`
 	WipAuto        bool             `json:"wip_auto"`
 	Urgent         bool             `json:"urgent"`
 	SupersededAt   string           `json:"superseded_at"`
@@ -163,6 +167,17 @@ type prDetail struct {
 	} `json:"shipping"`
 }
 
+// prChurnStatus is the deterministic churn status rendered by wp pr status / show (WP-2232).
+type prChurnStatus struct {
+	HoldActive      bool   `json:"hold_active"`
+	Banner          string `json:"banner"`
+	LatestDiagnosis *struct {
+		Verdict string `json:"verdict"`
+		Summary string `json:"summary"`
+		ByName  string `json:"by_name"`
+	} `json:"latest_diagnosis"`
+}
+
 // prCheck is one check on a pull request's head.
 type prCheck struct {
 	Name        string `json:"name"`
@@ -175,8 +190,22 @@ var severityP = map[string]string{"critical": "P0", "high": "P1", "medium": "P2"
 
 func (d *prDetail) text() string {
 	var b strings.Builder
+	if d.Churn != nil && d.Churn.HoldActive && d.Churn.Banner != "" {
+		b.WriteString(d.Churn.Banner)
+		b.WriteString("\n")
+	}
 	fmt.Fprintf(&b, "%s#%d  %s  [%s]\n%s\n", d.Repo, d.Number, d.Title, d.State, d.URL)
 	fmt.Fprintf(&b, "%s ← %s, by %s\n", d.BaseRef, d.HeadRef, d.Author)
+	if d.Churn != nil && !d.Churn.HoldActive && d.Churn.LatestDiagnosis != nil {
+		diag := d.Churn.LatestDiagnosis
+		who := diag.ByName
+		if who == "" {
+			who = "someone"
+		}
+		// Whoever recorded it wrote the summary: drop terminal escapes and
+		// bidi controls before they reach the terminal (WP-2232).
+		fmt.Fprintf(&b, "Architectural diagnosis (%s by %s): %s\n", prchurn.CleanText(diag.Verdict), prchurn.CleanText(who), prchurn.CleanText(strings.Join(strings.Fields(diag.Summary), " ")))
+	}
 	if d.Tested != "" {
 		b.WriteString(d.Tested + "\n")
 	}

@@ -409,27 +409,30 @@ type cli struct {
 	// invocations run sequentially on one goroutine. Only the helpers named
 	// above take it; other direct c.state readers (claims, hooks, guard, kit)
 	// run on one goroutine and must not be called concurrently with a write.
-	stateMu       sync.Mutex
-	state         State
-	out           io.Writer
-	err           io.Writer
-	asJSON        bool
-	agent         string
-	cur           *command
-	fs            *flag.FlagSet
-	legacy        string       // an old name's note, led into the next help shown
-	sawVersion    atomic.Value // string: the X-Waypoint-Version of the latest answer
-	session       string
-	hookTimeout   time.Duration
-	hookLimit     time.Duration
-	longPoll      time.Duration
-	wholeBody     int64 // when set, send's size limit, and a longer answer fails
-	contextTokens int64
-	claims        string
-	noOwnWorktree bool
-	takenKeys     []string
-	delegation    string
-	sandboxed     *bool
+	stateMu          sync.Mutex
+	state            State
+	out              io.Writer
+	err              io.Writer
+	asJSON           bool
+	agent            string
+	cur              *command
+	fs               *flag.FlagSet
+	legacy           string       // an old name's note, led into the next help shown
+	sawVersion       atomic.Value // string: the X-Waypoint-Version of the latest answer
+	session          string
+	hookTimeout      time.Duration
+	hookLimit        time.Duration
+	longPoll         time.Duration
+	wholeBody        int64 // when set, send's size limit, and a longer answer fails
+	contextTokens    int64
+	claims           string
+	noOwnWorktree    bool
+	takenKeys        []string
+	delegation       string
+	sandboxed        *bool
+	harnessModelKey  string
+	harnessModelVal  string
+	harnessEffortVal string
 }
 
 func newCLI(out, errw io.Writer) (*cli, error) {
