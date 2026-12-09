@@ -977,18 +977,18 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 	return true
 }
 
-// claimOrder is the queue a runner takes from, in turn: the rounds of
-// urgent pull requests (WP-686), then the rounds at the front of a merge
-// line, which claimRunnerJob takes by frontRounds, not from this list
-// (WP-1618, WP-ADR149), every kind but audits, then audits of pull
-// requests, then the other audits. Each lists its jobs oldest first; the
-// parameters are the owner, the runner, JobAudit, auditSource, the id to
-// start after and a page size.
+// claimOrder is the queue a runner takes from, in turn: the rounds and audits
+// of urgent pull requests and urgent pre-PR tasks/branches (WP-686, WP-2287),
+// then the rounds at the front of a merge line, which claimRunnerJob takes by
+// frontRounds, not from this list (WP-1618, WP-ADR149), every non-audit kind,
+// then non-urgent audits of pull requests, then the other audits. Each lists
+// its jobs oldest first; the parameters are the owner, the runner, JobAudit,
+// auditSource, the id to start after and a page size.
 const claimUrgent = 0
 
 var claimOrder = []string{
 	claimUrgent: `SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
-		AND kind != ?3 AND ` + urgentRoundJob + ` AND id > ?5 ORDER BY id LIMIT ?6`,
+		AND ` + urgentJob + ` AND id > ?5 ORDER BY id LIMIT ?6`,
 	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
 		AND kind != ?3 AND id > ?5 ORDER BY id LIMIT ?6`,
 	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
@@ -1113,11 +1113,12 @@ func (s *Service) frontRounds(ctx context.Context, r *Runner, lanes []string) ([
 }
 
 // claimRunnerJob takes the oldest queued job of the runner's owner that
-// this runner may run, atomically. The round of an urgent pull request
-// goes first, then the round of a pull request at the front of its merge
+// this runner may run, atomically. Rounds and audits of urgent pull requests
+// (and audits of urgent pre-PR tasks/branches, WP-2287) go first, then the
+// round of a pull request at the front of its merge
 // line, the line served least recently first (frontRounds): a round of a
 // pull request further back must not hold up the one the line waits for
-// (WP-1618, WP-ADR149). Audits come after every other kind, and
+// (WP-1618, WP-ADR149). Non-urgent audits come after every other kind, and
 // an audit of a pull request before other audits: those are background
 // reads, and a batch of them queued at once would otherwise hold the runner
 // for hours while babysit rounds, autopilot steps, sessions and the audit a
