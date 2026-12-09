@@ -295,14 +295,15 @@ func unlockHeld(ctx context.Context, dir, common, path string, judged *string) (
 	return "", nil
 }
 
-// relock puts back a lock unlockStale removed, when what was to follow it
-// (removing the worktree) failed. The caller holds the reclaim lock.
-func relock(ctx context.Context, dir, path, reason string) {
+// relockArgs is the git command that puts back a lock unlockStale removed,
+// when what was to follow it (removing the worktree) failed. The caller holds
+// the reclaim lock.
+func relockArgs(path, reason string) []string {
 	args := []string{"worktree", "lock"}
 	if reason != "" {
 		args = append(args, "--reason", reason)
 	}
-	_, _ = tidyGit(ctx, dir, append(args, path)...)
+	return append(args, path)
 }
 
 // lockedFor is what reclaimTask found for a task.

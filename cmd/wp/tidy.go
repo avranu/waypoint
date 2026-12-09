@@ -702,28 +702,44 @@ func tidyGitUnkilled(ctx context.Context, dir string, wait time.Duration, args .
 	return strings.TrimRight(string(out), "\n"), nil
 }
 
+// errTidyGitNotStarted is a git command tidyApply didn't start because its
+// deadline had passed.
+var errTidyGitNotStarted = errors.New("not started")
+
 // tidyApply removes the removable rows. It never touches anything else, and
-// re-reads a branch's tip right before deleting it. ctx's deadline stops it
-// starting more work and stops it waiting on a git command, but never kills
-// one (see tidyGitUnkilled); the small lock reads and writes around a removal
-// are interrupted with SIGTERM at worst, which git cleans up after.
+// re-reads a branch's tip right before deleting it. Every wait in it ends at
+// ctx's deadline: past it no git command is started (but the one putting back
+// a lock it took off), none is waited for, and none is killed (see
+// tidyGitUnkilled); the small lock reads and unlocks before a removal are
+// interrupted with SIGTERM at worst, which git cleans up after.
 func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
 	// stalled is set once a git command was left running: the repository is
 	// mid-change, so nothing more is started in it.
 	stalled := ""
-	g := func(args ...string) (string, error) {
+	run := func(args ...string) (string, error) {
 		out, err := tidyGitUnkilled(ctx, dir, tidyApplyOpTimeout, args...)
 		if errors.Is(err, errTidyGitStillRunning) {
 			stalled = "git " + strings.Join(args[:min(2, len(args))], " ")
 		}
 		return out, err
 	}
-	lockCtx := func(base context.Context) (context.Context, context.CancelFunc) {
-		return context.WithTimeout(base, tidyApplyOpTimeout)
+	g := func(args ...string) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", fmt.Errorf("git %s: %w (%v)", args[0], errTidyGitNotStarted, err)
+		}
+		return run(args...)
+	}
+	// stopped is an error that says nothing about the repository: git was
+	// left running or never started.
+	stopped := func(err error) bool {
+		return errors.Is(err, errTidyGitStillRunning) || errors.Is(err, errTidyGitNotStarted)
+	}
+	lockCtx := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(ctx, tidyApplyOpTimeout)
 	}
 	deleteBranch := func(r *tidyRow) string {
 		tip, err := g("rev-parse", "--verify", "-q", "refs/heads/"+r.Branch)
-		if errors.Is(err, errTidyGitStillRunning) {
+		if stopped(err) {
 			return "kept: " + err.Error()
 		}
 		if err != nil || tip != r.Tip {
@@ -753,7 +769,7 @@ func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
 				continue
 			}
 			if r.staleLock != "" {
-				opCtx, cancel := lockCtx(ctx)
+				opCtx, cancel := lockCtx()
 				_, err := unlockJudged(opCtx, dir, r.Path, r.staleLock)
 				cancel()
 				if err != nil {
@@ -765,7 +781,7 @@ func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
 		case r.Kind == "worktree":
 			release := func() {}
 			if r.staleLock != "" {
-				opCtx, cancel := lockCtx(ctx)
+				opCtx, cancel := lockCtx()
 				rel, common, err := holdReclaim(opCtx, dir)
 				if err == nil {
 					_, err = unlockHeld(opCtx, dir, common, r.Path, &r.staleLock)
@@ -782,16 +798,20 @@ func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
 			}
 			if _, err := g("worktree", "remove", r.Path); err != nil {
 				if r.staleLock != "" && !errors.Is(err, errTidyGitStillRunning) {
-					// Put the lock back even past the deadline: it is what keeps
-					// the worktree safe from the next sweep.
-					opCtx, cancel := lockCtx(context.WithoutCancel(ctx))
-					relock(opCtx, dir, r.Path, r.staleLock)
-					cancel()
+					// Put the lock back: it is what keeps the worktree safe from
+					// the next sweep. It is started even past the deadline, and
+					// like every other git here waited for only until then and
+					// never killed, so git finishes writing it on its own.
+					_, _ = run(relockArgs(r.Path, r.staleLock)...)
 				}
 				release()
-				r.Action = "failed: " + err.Error()
-				if errors.Is(err, errTidyGitStillRunning) {
-					r.Action += "; run wp tidy again once it has finished"
+				switch {
+				case errors.Is(err, errTidyGitNotStarted):
+					r.Action = "kept: " + err.Error()
+				case errors.Is(err, errTidyGitStillRunning):
+					r.Action = "failed: " + err.Error() + "; run wp tidy again once it has finished"
+				default:
+					r.Action = "failed: " + err.Error()
 				}
 				continue
 			}
