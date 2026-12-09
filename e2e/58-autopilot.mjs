@@ -165,13 +165,20 @@ async function run(width, scheme, n) {
     const qdb = new DatabaseSync(`${process.env.DIR}/wp.db`);
     qdb.exec("PRAGMA busy_timeout = 5000");
     const uid = qdb.prepare("SELECT id FROM users WHERE username = 'robin'").get().id;
-    qdb.prepare("INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine, session, model) VALUES (?,?,?,?,?,?,?,?)")
-      .run(uid, Date.now(), "seven_day", 91, Date.now() + 3 * 24 * 3600_000, "devhost", "", "claude-opus-5-5");
+    qdb.prepare("INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model) VALUES (?,?,?,?,?,?,?,?,?)")
+      .run(uid, Date.now(), "claude", "seven_day", 31, Date.now() + 3 * 24 * 3600_000, "devhost", "", "claude-opus-5-5");
+    qdb.prepare("INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model) VALUES (?,?,?,?,?,?,?,?,?)")
+      .run(uid, Date.now(), "antigravity:gemini", "seven_day", 91, Date.now() + 3 * 24 * 3600_000, "devhost", "agy-usage", "");
+    qdb.prepare("INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model) VALUES (?,?,?,?,?,?,?,?,?)")
+      .run(uid, Date.now(), "antigravity:gemini", "five_hour", 46, Date.now() + 2 * 3600_000, "devhost", "agy-usage", "");
     qdb.close();
     await page.reload();
+    await page.getByTestId("combined-quota-card").waitFor();
+    ok(/2 pools/.test(await page.getByTestId("combined-quota-card").innerText()), `${tag} combined weekly pace factors in both Claude and Antigravity Gemini pools`);
+    ok((await page.getByTestId("quota-pool-claude").count()) === 1 && (await page.getByTestId("quota-pool-antigravity:gemini").count()) === 1, `${tag} both Claude Code and Antigravity Gemini pool cards render`);
     const banner = page.locator('section[aria-label="Readings"] [role=status]');
     await banner.getByText("Autopilot is paused:").waitFor();
-    ok(/week's quota is at 91%/.test(await banner.innerText()), `${tag} the week's quota pauses it`);
+    ok(/week's quota is at 91%/.test(await banner.innerText()), `${tag} the active pool's week quota pauses it`);
     await banner.getByRole("button", { name: "Turn quota limits off" }).click();
     ok((await page.getByRole("menuitem", { name: /Until the week resets/ }).count()) === 1, `${tag} the quota limits can be off until the week resets`);
     await shot("quota-off-menu");
@@ -187,6 +194,24 @@ async function run(width, scheme, n) {
     await banner.getByRole("button", { name: "Turn back on" }).click();
     await banner.getByText("Autopilot is paused:").waitFor();
     ok(true, `${tag} turning them back on pauses it again`);
+
+    // Switching the task model from Gemini 4 Neon (via T3) to Claude Code switches the active pool
+    // and unpauses because Claude Code's pool is at 31%.
+    await page.getByRole("combobox", { name: "Autopilot task model", exact: true }).click();
+    await page.getByRole("option", { name: /^Claude Code \(default model\)/ }).click();
+    await page.waitForFunction(async (b) => {
+      const ov = await (await fetch(b + "/api/v1/autopilot")).json();
+      return ov.effective.model === "claude" && ov.meter.active_pool === "claude" && !ov.meter.paused_because;
+    }, base);
+    ok(true, `${tag} switching task model switches the active quota pool and unpauses`);
+    await page.getByRole("combobox", { name: "Autopilot task model", exact: true }).click();
+    await page.getByRole("option", { name: /^Gemini 4 Neon/ }).click();
+    await page.waitForFunction(async (b) => {
+      const ov = await (await fetch(b + "/api/v1/autopilot")).json();
+      return ov.effective.model === "t3/antigravity/gemini-4-neon" && ov.meter.active_pool === "antigravity:gemini";
+    }, base);
+    ok(true, `${tag} switching back to Gemini 4 Neon via T3 persists`);
+
     const qdb2 = new DatabaseSync(`${process.env.DIR}/wp.db`);
     qdb2.exec("PRAGMA busy_timeout = 5000");
     qdb2.exec("DELETE FROM quota_samples");

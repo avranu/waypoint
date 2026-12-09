@@ -21,7 +21,9 @@ type UsageQuotaPoint struct {
 // UsageQuotaWindow is one window (five hours, seven days) as last seen,
 // with where it is heading.
 type UsageQuotaWindow struct {
-	Span      string     `json:"span"` // five_hour, seven_day
+	Pool      string     `json:"pool,omitempty"`       // claude, antigravity:gemini, antigravity:3p
+	PoolLabel string     `json:"pool_label,omitempty"` // Claude Code, Antigravity · Gemini, …
+	Span      string     `json:"span"`                 // five_hour, seven_day
 	Label     string     `json:"label"`
 	Seconds   int64      `json:"seconds"` // the window's length
 	Percent   float64    `json:"percent"`
@@ -93,46 +95,56 @@ func (s *Service) usageQuota(ctx context.Context, sc *usageScope, days int) (*Us
 	}
 	uid := sc.uids[0]
 	now := time.UnixMilli(s.nowMS())
+	pools, err := s.quotaPoolsForUser(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
+	if len(pools) == 0 {
+		return nil, nil
+	}
 	q := &UsageQuota{Windows: []UsageQuotaWindow{}}
-	for _, sp := range quotaSpans {
-		var w UsageQuotaWindow
-		var latest int64
-		err := s.db.R.QueryRowContext(ctx, `SELECT machine, at FROM quota_samples WHERE user_id = ? AND span = ? ORDER BY at DESC, id DESC LIMIT 1`, uid, sp.span).Scan(&w.Machine, &latest)
-		if err == sql.ErrNoRows {
-			continue
+	for _, pool := range pools {
+		for _, sp := range quotaSpans {
+			var w UsageQuotaWindow
+			var latest int64
+			err := s.db.R.QueryRowContext(ctx, `SELECT machine, at FROM quota_samples WHERE user_id = ? AND pool = ? AND span = ? ORDER BY at DESC, id DESC LIMIT 1`, uid, pool, sp.span).Scan(&w.Machine, &latest)
+			if err == sql.ErrNoRows {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			since := now.Add(-time.Duration(days) * 24 * time.Hour)
+			if sp.span == "five_hour" {
+				since = now.Add(-48 * time.Hour)
+			}
+			since = since.Add(-sp.length / 4)
+			// Whole windows: the history's first, the ones the rate reads, and
+			// the latest however long ago it was.
+			load := minTime(minTime(since, now.Add(-sp.length-sp.lookback)), msTime(latest)).Add(-sp.length)
+			lines, err := quotaLinesForPool(ctx, s.db.R, uid, pool, sp.span, load.UnixMilli(), math.MaxInt64)
+			if err != nil {
+				return nil, err
+			}
+			if len(lines) == 0 {
+				continue
+			}
+			cur := lines[len(lines)-1]
+			first := len(lines) - 1
+			for first > 0 && lines[first-1].Reset > cur.Start-sp.lookback.Milliseconds() {
+				first--
+			}
+			w.Pool, w.PoolLabel = pool, quotaPoolLabel(pool)
+			w.Span, w.Label, w.Seconds = sp.span, sp.label, int64(sp.length/time.Second)
+			w.Percent, w.SampledAt, w.ResetsAt = cur.Last().Pct, msTime(cur.SeenAt), msTime(cur.Reset)
+			w.Status, w.Projected, w.RunsOutAt, w.Even = quotaPace(now, w.SampledAt, lines[first:], sp.halfLife)
+			w.PacedFrom, w.Resets = msTime(cur.Last().From), []time.Time{}
+			for _, at := range cur.Resets() {
+				w.Resets = append(w.Resets, msTime(at))
+			}
+			w.History = quotaHistory(lines, since.UnixMilli())
+			q.Windows = append(q.Windows, w)
 		}
-		if err != nil {
-			return nil, err
-		}
-		since := now.Add(-time.Duration(days) * 24 * time.Hour)
-		if sp.span == "five_hour" {
-			since = now.Add(-48 * time.Hour)
-		}
-		since = since.Add(-sp.length / 4)
-		// Whole windows: the history's first, the ones the rate reads, and
-		// the latest however long ago it was.
-		load := minTime(minTime(since, now.Add(-sp.length-sp.lookback)), msTime(latest)).Add(-sp.length)
-		lines, err := quotaLines(ctx, s.db.R, uid, sp.span, load.UnixMilli(), math.MaxInt64)
-		if err != nil {
-			return nil, err
-		}
-		if len(lines) == 0 {
-			continue
-		}
-		cur := lines[len(lines)-1]
-		first := len(lines) - 1
-		for first > 0 && lines[first-1].Reset > cur.Start-sp.lookback.Milliseconds() {
-			first--
-		}
-		w.Span, w.Label, w.Seconds = sp.span, sp.label, int64(sp.length/time.Second)
-		w.Percent, w.SampledAt, w.ResetsAt = cur.Last().Pct, msTime(cur.SeenAt), msTime(cur.Reset)
-		w.Status, w.Projected, w.RunsOutAt, w.Even = quotaPace(now, w.SampledAt, lines[first:], sp.halfLife)
-		w.PacedFrom, w.Resets = msTime(cur.Last().From), []time.Time{}
-		for _, at := range cur.Resets() {
-			w.Resets = append(w.Resets, msTime(at))
-		}
-		w.History = quotaHistory(lines, since.UnixMilli())
-		q.Windows = append(q.Windows, w)
 	}
 	if len(q.Windows) == 0 {
 		return nil, nil

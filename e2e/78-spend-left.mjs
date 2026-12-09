@@ -26,10 +26,10 @@ function readings() {
   const now = Date.now();
   const reset = now + 8 * 3600_000;
   const ins = db.prepare(
-    "INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine, session, model) VALUES (?,?,?,?,?,?,?,?)",
+    "INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model) VALUES (?,?,?,?,?,?,?,?,?)",
   );
-  ins.run(uid, now - 3600_000, "seven_day", 50, reset, "devhost", "", "claude-opus-5-5");
-  ins.run(uid, now, "seven_day", 52, reset, "devhost", "", "claude-opus-5-5");
+  ins.run(uid, now - 3600_000, "claude", "seven_day", 50, reset, "devhost", "", "claude-opus-5-5");
+  ins.run(uid, now, "claude", "seven_day", 52, reset, "devhost", "", "claude-opus-5-5");
   db.close();
 }
 
@@ -61,6 +61,9 @@ async function run(width, scheme) {
   await page.getByRole("button", { name: "Sign in" }).click();
   await page.waitForURL(base + "/");
   await api("PUT", "/autopilot", { limits: {}, reset: true });
+  // The readings are Claude Code's; Autopilot's default model (Gemini via T3)
+  // plans against the Antigravity pool, so pick Claude Code (WP-2241).
+  await api("PUT", "/autopilot", { limits: { model: "claude" }, merge: true });
   readings();
 
   await page.goto(`${base}/agents?tab=autopilot`);
