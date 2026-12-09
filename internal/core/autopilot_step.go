@@ -1494,7 +1494,8 @@ func (s *Service) pauseStep(ctx context.Context, st *stepRow, why string, rechec
 // It asks only what advanceStep would ask later: a runner of the person's
 // that types reviews on the session's machine, and no limit but the week's
 // pace (the hourly cost, the quota guard, the week's and five-hour
-// ceilings still hold it there). It says whether the step now waits on the
+// ceilings still hold it there, except that a round whose audit already
+// failed may skip for low quota through the last two, starting nothing). It says whether the step now waits on the
 // audit; plan is what to type, for advanceStep to take once the session is
 // free, nil when nothing was planned here.
 func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSession, review *roundRow, prompted, now int64) (plan *reviewPlan, waits bool, err error) {
@@ -1516,20 +1517,26 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 	if err != nil {
 		return nil, false, err
 	}
-	quotaPaused := false
+	planCtx := ctx
+	skipOnly := false
 	if why, _ := autopilotPaused(m, lim, s.now()); why != "" && pauseReason(why) != PauseWeek {
 		r := pauseReason(why)
 		if (r != PauseFiveHour && r != PauseWeekMax) || !s.roundCanQuotaSkip(ctx, st, review, m, lim, now) {
 			return nil, false, nil
 		}
-		quotaPaused = true
+		// Through the pause only to skip for low quota: nothing new starts.
+		skipOnly, planCtx = true, withQuotaSkipOnly(ctx)
 	}
-	p, err := s.planReview(ctx, st, review, now)
+	p, err := s.planReview(planCtx, st, review, now)
 	if err != nil {
 		return nil, false, err
 	}
 	if p.settled {
 		return nil, true, s.stepUpdate(ctx, st.id, StepWaiting, WaitAudit, roundSettledWait(review), now)
+	}
+	if skipOnly && !p.done {
+		// Not skipped: the pause holds the round, with nothing started.
+		return nil, false, nil
 	}
 	if p.done {
 		if user, err := s.userByID(ctx, s.db.R, st.userID); err == nil {
@@ -1542,7 +1549,7 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 		return &p, false, nil
 	}
 	newsFirst := now-st.stopAt <= autopilotNewsWait.Milliseconds() && s.blockingNews(ctx, s.db.R, x.ID)
-	if !quotaPaused && prompted == 0 && x.State != SessionWorking && !newsFirst {
+	if prompted == 0 && x.State != SessionWorking && !newsFirst {
 		if user, err := s.userByID(ctx, s.db.R, st.userID); err == nil {
 			s.compactForReview(ctx, st, x, user, review)
 		}

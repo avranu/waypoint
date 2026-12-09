@@ -586,6 +586,7 @@ func (s *Service) AddProjectRepo(ctx context.Context, actor *Actor, projectRef s
 		return nil, invalid("repo must look like owner/name")
 	}
 	var id int64
+	var skipLowQuota bool
 	err = s.write(ctx, actor, func(t *tx) error {
 		if _, err := t.ExecContext(ctx, `INSERT INTO project_repos(project_id, forge_id, repo, sync_issues, created_at, hook_state) VALUES (?,?,?,?,?,?)
 			ON CONFLICT(project_id, forge_id, repo) DO UPDATE SET sync_issues = excluded.sync_issues, hook_state = excluded.hook_state, hook_note = ''`,
@@ -595,7 +596,7 @@ func (s *Service) AddProjectRepo(ctx context.Context, actor *Actor, projectRef s
 		if _, err := t.ExecContext(ctx, `DELETE FROM forge_repo_ignores WHERE forge_id = ? AND repo = ?`, f.ID, repo); err != nil {
 			return err
 		}
-		if err := t.QueryRowContext(ctx, `SELECT id FROM project_repos WHERE project_id = ? AND forge_id = ? AND repo = ?`, p.ID, f.ID, repo).Scan(&id); err != nil {
+		if err := t.QueryRowContext(ctx, `SELECT id, skip_review_on_low_quota FROM project_repos WHERE project_id = ? AND forge_id = ? AND repo = ?`, p.ID, f.ID, repo).Scan(&id, &skipLowQuota); err != nil {
 			return err
 		}
 		t.emit(withHint(&Event{Kind: EvRepoHook, ProjectID: p.ID}, &repoHookJob{install: id}))
@@ -619,7 +620,7 @@ func (s *Service) AddProjectRepo(ctx context.Context, actor *Actor, projectRef s
 		})
 	}
 	pol := MergePolicy{AutoMerge: true, RequiredChecks: []string{}, ReviewWaitMinutes: defaultReviewWait, QuietMinutes: defaultQuiet, ExternalReviewers: []string{}}
-	return &ProjectRepo{ID: id, ForgeID: f.ID, ForgeName: f.Name, Repo: repo, SyncIssues: syncIssues, SkipReviewOnLowQuota: true, HookState: hookPending, MergePolicy: pol}, nil
+	return &ProjectRepo{ID: id, ForgeID: f.ID, ForgeName: f.Name, Repo: repo, SyncIssues: syncIssues, SkipReviewOnLowQuota: skipLowQuota, HookState: hookPending, MergePolicy: pol}, nil
 }
 
 // UpdateProjectRepo switches issue sync or comment posting for an attached repo.

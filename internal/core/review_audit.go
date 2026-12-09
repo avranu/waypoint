@@ -358,6 +358,9 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			}
 			return plan, nil
 		}
+		if quotaSkipOnly(ctx) {
+			return reviewPlan{wait: quotaSkipOnlyWait}, nil
+		}
 		refused, err := askReviewer()
 		if err != nil {
 			return reviewPlan{}, err
@@ -374,7 +377,8 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		return s.planByReviewer(ctx, st, review, rv, first, own, ra.at, now)
 	}
 	another := func(why string, cancel, tried bool) (reviewPlan, error) {
-		if ra.alt != "" || tried {
+		// Paused for quota, the round may only skip: no fresh audit (WP-1363).
+		if ra.alt != "" || tried || quotaSkipOnly(ctx) {
 			return fallback(why, cancel)
 		}
 		id, err := s.auditForRound(ctx, st, review, first, reviewOtherAuditKey)
@@ -412,7 +416,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 		ra.id, ra.at = id, now
 		// Launch multi-model council sibling audits in parallel when configured (WP-2067).
-		if now < councilPatience(review.createdAt, ra.at) {
+		if now < councilPatience(review.createdAt, ra.at) && !quotaSkipOnly(ctx) {
 			s.ensureCouncilSiblings(ctx, st, review, first, id, now)
 		}
 	}
@@ -462,7 +466,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		return s.planFromFindings(ctx, review, a, first, now)
 	case AuditQueued, AuditRunning:
 		// Relaunch any deferred or floor-retryable council siblings while waiting (WP-2067 H11).
-		if now < councilPatience(review.createdAt, ra.at) {
+		if now < councilPatience(review.createdAt, ra.at) && !quotaSkipOnly(ctx) {
 			s.ensureCouncilSiblings(ctx, st, review, first, a.ID, now)
 		}
 		running := a.Status == AuditRunning && a.JobState == "running"
@@ -506,6 +510,9 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 				return reviewPlan{}, qerr
 			} else if skipped {
 				return plan, nil
+			}
+			if quotaSkipOnly(ctx) {
+				return reviewPlan{wait: quotaSkipOnlyWait}, nil
 			}
 			refused, err := askReviewer()
 			if err != nil {

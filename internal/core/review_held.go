@@ -743,6 +743,9 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 						if sh.retroKey != "" {
 							comment = fmt.Sprintf("Skipped pre-PR Claude fallback adversarial review because Claude quota was nearing exhaustion, so Waypoint opened %s (left unarmed) and queued retrospective review %s for after quota resets; CI and the review gate still apply.", pr.URL, sh.retroKey)
 						}
+						if unchecked != "" {
+							comment += " " + uncheckedLines(unchecked).EndReason
+						}
 					} else {
 						comment = fmt.Sprintf("The adversarial review left nothing for the session to do, so Waypoint opened %s; CI and the review gate still apply.", pr.URL)
 						if res.Existing {

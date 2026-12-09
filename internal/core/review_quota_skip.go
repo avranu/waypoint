@@ -114,8 +114,18 @@ func (s *Service) roundQuotaDecision(ctx context.Context, uid, projectID int64) 
 	if err != nil {
 		return quota.ExhaustionDecision{}, nil, err
 	}
-	dec := quota.NearExhaustion(quota.ExhaustionInput{
-		Now:          s.now(),
+	return lowQuotaDecision(m, lim, s.now()), m, nil
+}
+
+// lowQuotaDecision is quota.NearExhaustion for the meter, except that it is
+// never low while the person has turned the quota limits off: they asked
+// that quota not hold work back, as autopilotPaused does.
+func lowQuotaDecision(m *AutopilotMeter, lim AutopilotLimits, now time.Time) quota.ExhaustionDecision {
+	if m.QuotaOffUntil != nil && m.QuotaOffUntil.After(now) {
+		return quota.ExhaustionDecision{}
+	}
+	return quota.NearExhaustion(quota.ExhaustionInput{
+		Now:          now,
 		FiveHourPct:  m.FiveHour,
 		FiveResetsAt: m.FiveResetsAt,
 		WeekPct:      m.WeekPercent,
@@ -124,7 +134,6 @@ func (s *Service) roundQuotaDecision(ctx context.Context, uid, projectID int64) 
 		WeekMax:      valueOf(lim.WeekMax),
 		WeekEndHours: valueOf(lim.WeekEndHours),
 	})
-	return dec, m, nil
 }
 
 // roundRepoContext resolves the repository, branch, head SHA, and open PR (if
@@ -145,6 +154,24 @@ func (s *Service) roundRepoContext(ctx context.Context, review *roundRow, first 
 	return "", review.branch, "", nil, nil
 }
 
+// quotaSkipOnlyKey marks a planReview run that reviewWorkFirst let past a
+// five-hour or week-max pause only so the round can skip for low quota: it
+// must not start an audit, a council sibling or a Claude reviewer (WP-1363).
+type quotaSkipOnlyKey struct{}
+
+// quotaSkipOnlyWait is the plan of a quota-skip-only run that did not skip;
+// reviewWorkFirst drops it and the step stays paused.
+const quotaSkipOnlyWait = "paused for quota; the round waits for it to come back"
+
+func withQuotaSkipOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, quotaSkipOnlyKey{}, true)
+}
+
+func quotaSkipOnly(ctx context.Context) bool {
+	on, _ := ctx.Value(quotaSkipOnlyKey{}).(bool)
+	return on
+}
+
 // roundCanQuotaSkip reports whether a pending round whose OpenLLMs audit was
 // already started has reached a terminal fallback point while Claude quota is
 // nearing exhaustion and the repo allows skipping. Used by reviewWorkFirst so
@@ -152,17 +179,7 @@ func (s *Service) roundRepoContext(ctx context.Context, review *roundRow, first 
 // can still skip and ship with zero tokens without violating WP-1363's rule
 // that fresh audits don't start when paused.
 func (s *Service) roundCanQuotaSkip(ctx context.Context, st *stepRow, review *roundRow, m *AutopilotMeter, lim AutopilotLimits, now int64) bool {
-	dec := quota.NearExhaustion(quota.ExhaustionInput{
-		Now:          s.now(),
-		FiveHourPct:  m.FiveHour,
-		FiveResetsAt: m.FiveResetsAt,
-		WeekPct:      m.WeekPercent,
-		WeekResetsAt: m.WeekResetsAt,
-		FiveHourMax:  valueOf(lim.FiveHourMax),
-		WeekMax:      valueOf(lim.WeekMax),
-		WeekEndHours: valueOf(lim.WeekEndHours),
-	})
-	if !dec.Low {
+	if !lowQuotaDecision(m, lim, s.now()).Low {
 		return false
 	}
 	ra, err := s.roundAuditOf(ctx, review.id)

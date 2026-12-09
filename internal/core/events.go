@@ -61,7 +61,7 @@ var persistedKinds = []string{
 	EvProjectMember,
 	"pipeline.pretask.ran", "pipeline.pretask.custom_command",
 	EvIssueStep,
-	EvReviewQuotaSkipped,
+	EvReviewQuotaSkipped, EvQuotaExhaustedMidTurn,
 }
 
 // pullRef names a pull request on a forge.

@@ -254,6 +254,62 @@ func TestLowQuotaSkipAfterAuditStartedAndQuotaCrossesCap(t *testing.T) {
 	}
 }
 
+// TestLowQuotaSkipPausedRoundStartsNothingWhenSkipFails: a round let through a
+// five-hour pause only to skip for low quota (c9416, audit 3254.15) that cannot
+// write its skip starts no Claude reviewer, fresh audit or council sibling
+// while paused: the round stays pending and waits for quota.
+func TestLowQuotaSkipPausedRoundStartsNothingWhenSkipFails(t *testing.T) {
+	a, box := auditAPEnv(t)
+	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Paused and cannot skip", Agent: "claude"})
+	a.finish(first.Key)
+	a.grokPR(first.ID, 7, "ddd444")
+	a.stopWith("Shipped as #7.")
+	roundID := a.step().reviewID.Int64
+	a.tick(61 * time.Second)
+	if ra, _ := a.roundAuditRow(roundID); ra.id == 0 {
+		t.Fatalf("expected OpenLLMs audit to start while quota was healthy")
+	}
+	var audits int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM code_audits`).Scan(&audits); err != nil {
+		t.Fatal(err)
+	}
+	// Over the 90% five-hour cap: autopilot is paused.
+	fiveReset := a.clockNow().Add(3 * time.Hour).UTC().Truncate(time.Second)
+	if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+		a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 93.0, fiveReset.UnixMilli(), "box"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`CREATE TRIGGER fail_skip BEFORE INSERT ON issues
+		WHEN NEW.title LIKE 'Retrospective adversarial review:%'
+		BEGIN SELECT RAISE(ABORT, 'retro refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	a.endAudit(box, "failed")
+	a.tick(reviewAuditRecheck + time.Second)
+	a.tick(reviewAuditRecheck + time.Second)
+
+	if r := a.round(roundID); r.state != RoundPending {
+		t.Fatalf("round state = %q, want pending while paused", r.state)
+	}
+	if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv != nil {
+		t.Fatalf("Claude reviewer started while paused for quota: %+v err=%v", rv, err)
+	}
+	var after int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM code_audits`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != audits {
+		t.Fatalf("audits %d -> %d: a fresh audit started while paused for quota", audits, after)
+	}
+	var skipRows int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE round_id = ? AND strategy = ?`, roundID, QuotaStrategySkipped).Scan(&skipRows); err != nil {
+		t.Fatal(err)
+	}
+	if skipRows != 0 {
+		t.Fatalf("skipped_low_quota rows = %d, want 0", skipRows)
+	}
+}
+
 // TestReviewQuotaStatsImpactAndMidTurnExhaustion verifies all telemetry and
 // impact metrics requested by WP-1081: automatic PR review comments, Claude
 // tokens/cost/quota points spent fixing them, retrospective review findings &
@@ -383,19 +439,31 @@ func TestReviewQuotaStatsImpactAndMidTurnExhaustion(t *testing.T) {
 		a.admin.User.ID, postHour, "box", "post-sess-1", "acme/app", "claude-sonnet-4-6", "main", 80000, 15000); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, project_id, kind, state, found, fixed, rejected, created_at, updated_at, ended_at)
-		VALUES (?, ?, 'review', 'done', 4, 3, 1, ?, ?, ?)`, orig.ID, a.p.ID, postHour, postHour, postHour); err != nil {
+	// Post-reset reviews are the exhausted user's: another user's review in
+	// the same project and window is not counted.
+	if _, err := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, project_id, user_id, kind, state, found, fixed, rejected, created_at, updated_at, ended_at)
+		VALUES (?, ?, ?, 'review', 'done', 4, 3, 1, ?, ?, ?), (?, ?, NULL, 'review', 'done', 9, 9, 0, ?, ?, ?)`,
+		orig.ID, a.p.ID, a.admin.User.ID, postHour, postHour, postHour,
+		orig.ID, a.p.ID, postHour, postHour, postHour); err != nil {
 		t.Fatal(err)
 	}
-	var c1ID int64
+	var c1ID, c2ID int64
 	if err := a.s.db.R.QueryRow(`SELECT id FROM review_comments WHERE ext_id = 'c1'`).Scan(&c1ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.s.db.W.Exec(`INSERT INTO review_comment_events(comment_id, pr_id, verdict, by_kind, created_at) VALUES (?,?,?,?,?),(?,?,?,?,?)`,
-		c1ID, prID, "fixed", "babysitter", postHour,
-		c1ID, prID, "rejected", "babysitter", postHour+1000); err != nil {
+	if err := a.s.db.R.QueryRow(`SELECT id FROM review_comments WHERE ext_id = 'c2'`).Scan(&c2ID); err != nil {
 		t.Fatal(err)
 	}
+	// c1 is fixed then rejected: one comment, counted by its last verdict.
+	if _, err := a.s.db.W.Exec(`INSERT INTO review_comment_events(comment_id, pr_id, verdict, by_kind, created_at) VALUES (?,?,?,?,?),(?,?,?,?,?),(?,?,?,?,?)`,
+		c1ID, prID, "fixed", "babysitter", postHour,
+		c1ID, prID, "rejected", "babysitter", postHour+1000,
+		c2ID, prID, "fixed", "babysitter", postHour+2000); err != nil {
+		t.Fatal(err)
+	}
+	// A second exhaustion in the same episode (another trigger, same reset)
+	// shares its post-reset windows: they are summed once.
+	a.s.recordMidTurnQuotaExhaustion(a.ctx, a.admin.User.ID, a.p.ID, 0, 0, 0, 0, "acme/app", "wp-42", "", QuotaTriggerBabysitRound, "five_hour", "babysit round hit the limit", resetTime.UnixMilli())
 
 	// Advance clock past reset so post-reset window is measured.
 	a.setClock(resetTime.Add(6 * time.Hour))
@@ -417,8 +485,9 @@ func TestReviewQuotaStatsImpactAndMidTurnExhaustion(t *testing.T) {
 	if stats.Skipped.RetroFindings != 3 || stats.Skipped.RetroFindingsFixed != 2 || stats.Skipped.RetroFixTokens != 25000 || stats.Skipped.RetroFixCostUSD <= 0 {
 		t.Fatalf("retro metrics = %+v, want findings=3 fixed=2 tokens=25000 cost>0", stats.Skipped)
 	}
-	// Verify mid-turn exhaustion bucket metrics (deduped to 1 event).
-	if stats.MidTurnExhausted.Events != 1 || stats.MidTurnExhausted.ByTrigger[QuotaTriggerSessionTurn] != 1 {
+	// Verify mid-turn exhaustion bucket metrics (the repeated session sample
+	// deduped to 1 event, plus the babysit one).
+	if stats.MidTurnExhausted.Events != 2 || stats.MidTurnExhausted.ByTrigger[QuotaTriggerSessionTurn] != 1 || stats.MidTurnExhausted.ByTrigger[QuotaTriggerBabysitRound] != 1 {
 		t.Fatalf("mid-turn exhaustion = %+v", stats.MidTurnExhausted)
 	}
 	if stats.MidTurnExhausted.PreExhaustionTokens != 60000 || stats.MidTurnExhausted.PostResetTokens != 95000 {
@@ -427,7 +496,7 @@ func TestReviewQuotaStatsImpactAndMidTurnExhaustion(t *testing.T) {
 	if stats.MidTurnExhausted.PostResetReviewFixed != 3 || stats.MidTurnExhausted.PostResetReviewRejected != 1 {
 		t.Fatalf("post-reset review efficacy = %+v", stats.MidTurnExhausted)
 	}
-	if stats.MidTurnExhausted.PostResetPRCommentsFixed != 1 || stats.MidTurnExhausted.PostResetPRCommentsRejected != 1 {
+	if stats.MidTurnExhausted.PostResetPRComments != 2 || stats.MidTurnExhausted.PostResetPRCommentsFixed != 1 || stats.MidTurnExhausted.PostResetPRCommentsRejected != 1 {
 		t.Fatalf("post-reset PR comment efficacy = %+v", stats.MidTurnExhausted)
 	}
 	// Efficacy = (3 + 1) / (3 + 1 + 1 + 1) = 4/6 = 66.7%.
@@ -1484,4 +1553,26 @@ func TestPRHeadQuotaSkippedBoundedWithoutReset(t *testing.T) {
 	check(true)
 	a.setClock(now.Add(73 * time.Hour))
 	check(false)
+}
+
+// TestLowQuotaDecisionOffWhileQuotaLimitsOff: a person who turned the quota
+// limits off asked that quota not hold work back, so the review is not
+// skipped for it, as autopilotPaused does not pause.
+func TestLowQuotaDecisionOffWhileQuotaLimitsOff(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	five, resets := 97.0, now.Add(time.Hour)
+	m := &AutopilotMeter{FiveHour: &five, FiveResetsAt: &resets}
+	if !lowQuotaDecision(m, AutopilotLimits{}, now).Low {
+		t.Fatal("97% five-hour quota should be low")
+	}
+	off := now.Add(time.Hour)
+	m.QuotaOffUntil = &off
+	if dec := lowQuotaDecision(m, AutopilotLimits{}, now); dec.Low {
+		t.Fatalf("quota limits off until %s, decision = %+v, want not low", off, dec)
+	}
+	past := now.Add(-time.Minute)
+	m.QuotaOffUntil = &past
+	if !lowQuotaDecision(m, AutopilotLimits{}, now).Low {
+		t.Fatal("quota limits back on: 97% should be low again")
+	}
 }
