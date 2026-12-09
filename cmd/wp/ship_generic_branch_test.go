@@ -87,6 +87,14 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 		}
 		sh(t, dir, "push", "-q", "-u", "origin", name)
 	}
+	wp := func(args ...string) string {
+		t.Helper()
+		out, code := e.run(args...)
+		if code != 0 {
+			t.Errorf("wp %v failed (exit %d):\n%s", args, code, out)
+		}
+		return out
+	}
 	prNum := func(out string) int {
 		t.Helper()
 		m := regexp.MustCompile(`waypoint#(\d+)|(?m)^PR (\d+)\b`).FindStringSubmatch(out)
@@ -103,10 +111,10 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 		if n == 0 {
 			return ""
 		}
-		return e.wp("pr", "show", strconv.Itoa(n))
+		return wp("pr", "show", strconv.Itoa(n))
 	}
-	inReview := func(key string) bool { return strings.Contains(e.wp("show", key), "[In Review]") }
-	isDone := func(key string) bool { return strings.Contains(e.wp("show", key), "[Done]") }
+	inReview := func(key string) bool { return strings.Contains(wp("show", key), "[In Review]") }
+	isDone := func(key string) bool { return strings.Contains(wp("show", key), "[Done]") }
 	openedSince := func(before int) int { return len(fg.created) - before }
 	hasHeldEntry := func(branch string) bool {
 		var st struct {
@@ -126,7 +134,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	before := len(fg.created)
 	t1 := task("Generic branch follow-up fix")
 	pushedBranch("t3/5d7325cd", "Implement feature ("+t1+")", "Fix Audit #2772.1")
-	out := e.wp("ship", t1, "-m", "Ship after review")
+	out := wp("ship", t1, "-m", "Ship after review")
 	if openedSince(before) != 1 || !inReview(t1) || isDone(t1) {
 		t.Errorf("t3/<hash> with follow-up commit didn't ship (+%d opened, done=%v):\n%s", openedSince(before), isDone(t1), out)
 	} else if links := prLinks(out); links != "" && !strings.Contains(links, t1) {
@@ -138,7 +146,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	before = len(fg.created)
 	t2 := task("Technical tokens in follow-up")
 	pushedBranch("t3/tech-tokens", "Add encoder ("+t2+")", "Fix UTF-8 and SHA-256 edge case for HTTP-2 non-0 exit")
-	out = e.wp("ship", t2, "-m", "Ship it")
+	out = wp("ship", t2, "-m", "Ship it")
 	if openedSince(before) != 1 || !inReview(t2) {
 		t.Errorf("technical dash-number tokens blocked ship (+%d opened):\n%s", openedSince(before), out)
 	}
@@ -147,8 +155,8 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	before = len(fg.created)
 	t3 := task("Claimed on generic branch")
 	pushedBranch("t3/claim999", "Add widget ("+t3+")", "Address review feedback")
-	e.wp("take", t3)
-	out = e.wp("ship", "-m", "Ship claimed")
+	wp("take", t3)
+	out = wp("ship", "-m", "Ship claimed")
 	if openedSince(before) != 1 || !inReview(t3) {
 		t.Errorf("claimed task on t3/<hash> didn't ship (+%d opened):\n%s", openedSince(before), out)
 	} else if links := prLinks(out); links != "" && !strings.Contains(links, t3) {
@@ -164,7 +172,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	sh(t, dir, "checkout", "-q", "-b", "t3/heldonly")
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Implement change without key")
 	holdNext.Store(true)
-	out = e.wp("ship", t4, "-m", "First ship")
+	out = wp("ship", t4, "-m", "First ship")
 	holdNext.Store(false)
 	if !strings.Contains(out, "Waypoint reviews") || openedSince(before) != 0 {
 		t.Errorf("first ship wasn't held (+%d opened):\n%s", openedSince(before), out)
@@ -174,7 +182,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	}
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Fix Audit #2772.1")
 	sh(t, dir, "push", "-q")
-	out = e.wp("ship", t4, "-m", "Final ship")
+	out = wp("ship", t4, "-m", "Final ship")
 	if openedSince(before) != 1 || !inReview(t4) || isDone(t4) {
 		t.Errorf("held branch with no key in commits didn't ship (+%d opened, done=%v):\n%s", openedSince(before), isDone(t4), out)
 	} else if links := prLinks(out); links != "" && !strings.Contains(links, t4) {
@@ -196,9 +204,11 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	}
 	t.Run("take-in-subdir", func(t *testing.T) {
 		t.Chdir(sub)
-		e.wp("take", tClaim)
+		if out, code := e.run("take", tClaim); code != 0 {
+			t.Errorf("wp take %s in subdir failed (exit %d):\n%s", tClaim, code, out)
+		}
 	})
-	out = e.wp("ship", tClaim, "-m", "Ship via claim")
+	out = wp("ship", tClaim, "-m", "Ship via claim")
 	if openedSince(before) != 1 || !inReview(tClaim) || isDone(tClaim) {
 		t.Errorf("claimed task from subdir with unkeyed commits didn't ship (+%d opened, done=%v):\n%s", openedSince(before), isDone(tClaim), out)
 	}
@@ -207,7 +217,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	before = len(fg.created)
 	mk1, mk2 := task("Multi one"), task("Multi two")
 	pushedBranch("t3/multikey", "First part ("+mk1+")", "Second part ("+mk2+")", "Fix Audit #2772.2")
-	out = e.wp("ship", mk1, mk2, "-m", "Ship both")
+	out = wp("ship", mk1, mk2, "-m", "Ship both")
 	if openedSince(before) != 1 || !inReview(mk1) || !inReview(mk2) {
 		t.Errorf("multi-key with follow-up commit didn't ship (+%d opened):\n%s", openedSince(before), out)
 	}
@@ -218,7 +228,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	before = len(fg.created)
 	hijack := task("Attempted hijack")
 	pushedBranch(strings.ToLower(other)+"-work", "Add parser", "Add tests", "Fix typo ("+hijack+")")
-	out = e.wp("ship", hijack, "-m", "Reviewed")
+	out = wp("ship", hijack, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(hijack) || !strings.Contains(out, "wp pr open --issue "+hijack) {
 		t.Errorf("branch named for %s was hijacked by %s (+%d opened):\n%s", other, hijack, openedSince(before), out)
 	}
@@ -229,9 +239,9 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	before = len(fg.created)
 	switched := task("Claimed on branch A, switched to B")
 	pushedBranch("t3/branch-a", "Work A")
-	e.wp("take", switched)
+	wp("take", switched)
 	pushedBranch("t3/branch-b", "Squashed old work")
-	out = e.wp("ship", switched, "-m", "Reviewed")
+	out = wp("ship", switched, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(switched) || !strings.Contains(out, "Notice:") {
 		t.Errorf("switched-branch claim shipped unrelated branch (+%d opened):\n%s", openedSince(before), out)
 	}
@@ -239,8 +249,8 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	before = len(fg.created)
 	claimOtherBranch := task("Claimed on other task's branch")
 	pushedBranch(strings.ToLower(other)+"-claimed", "Other unkeyed work")
-	e.wp("take", claimOtherBranch)
-	out = e.wp("ship", claimOtherBranch, "-m", "Reviewed")
+	wp("take", claimOtherBranch)
+	out = wp("ship", claimOtherBranch, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(claimOtherBranch) || !strings.Contains(out, "Notice:") {
 		t.Errorf("claim on another task's branch shipped (+%d opened):\n%s", openedSince(before), out)
 	}
@@ -248,8 +258,8 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	before = len(fg.created)
 	claimOtherCommit := task("Claimed with foreign commit")
 	pushedBranch("t3/claim-foreign", "Fix ("+other+")")
-	e.wp("take", claimOtherCommit)
-	out = e.wp("ship", claimOtherCommit, "-m", "Reviewed")
+	wp("take", claimOtherCommit)
+	out = wp("ship", claimOtherCommit, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(claimOtherCommit) || !strings.Contains(out, "Notice:") {
 		t.Errorf("claim with foreign-task commit shipped (+%d opened):\n%s", openedSince(before), out)
 	}
@@ -259,7 +269,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	before = len(fg.created)
 	closedTask := task("Already closed")
 	pushedBranch("t3/closed1", "The work ("+closedTask+")", "Fix audit")
-	e.wp("ship", closedTask, "-m", "Done already", "--no-ship")
+	wp("ship", closedTask, "-m", "Done already", "--no-ship")
 	if out, code := e.run("ship", closedTask, "-m", "Again"); openedSince(before) != 0 || !strings.Contains(out, "already Done") {
 		t.Errorf("closed task re-shipped (+%d opened, exit %d):\n%s", openedSince(before), code, out)
 	}
@@ -268,7 +278,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	before = len(fg.created)
 	unrelated := task("Unrelated review")
 	pushedBranch("t3/unrelated", "Work for ("+other+")", "Fix typo")
-	out = e.wp("ship", unrelated, "-m", "Reviewed")
+	out = wp("ship", unrelated, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(unrelated) || !strings.Contains(out, "Notice:") {
 		t.Errorf("unrelated branch shipped (+%d opened, done=%v):\n%s", openedSince(before), isDone(unrelated), out)
 	}
@@ -278,7 +288,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	before = len(fg.created)
 	mixed := task("Mixed on generic branch")
 	pushedBranch("t3/mixed", "Add parser ("+other+")", "Fix redirect ("+mixed+")")
-	out = e.wp("ship", mixed, "-m", "Reviewed")
+	out = wp("ship", mixed, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(mixed) || !strings.Contains(out, "wp pr open --issue "+mixed) {
 		t.Errorf("mixed branch shipped (+%d opened):\n%s", openedSince(before), out)
 	}
@@ -293,7 +303,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	sh(t, dir, "checkout", "-q", "t3/mergedother")
 	sh(t, dir, "merge", "-q", "--no-ff", "-m", "Merge side-other", "side-other")
 	sh(t, dir, "push", "-q")
-	out = e.wp("ship", mergedOther, "-m", "Reviewed")
+	out = wp("ship", mergedOther, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(mergedOther) || !strings.Contains(out, "Notice:") {
 		t.Errorf("branch with merged-in other-task commit shipped (+%d opened):\n%s", openedSince(before), out)
 	}
@@ -302,7 +312,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	before = len(fg.created)
 	noShip := task("Explicit no-ship")
 	pushedBranch("t3/noship", "Implement ("+noShip+")", "Fix audit")
-	out = e.wp("ship", noShip, "-m", "Not this task's", "--no-ship")
+	out = wp("ship", noShip, "-m", "Not this task's", "--no-ship")
 	if openedSince(before) != 0 || !isDone(noShip) || strings.Contains(out, "Notice:") {
 		t.Errorf("--no-ship behaved unexpectedly (+%d opened, done=%v):\n%s", openedSince(before), isDone(noShip), out)
 	}
@@ -312,7 +322,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	before = len(fg.created)
 	part1, part2 := task("Partial one"), task("Partial two")
 	pushedBranch("t3/partial", "Implement ("+part1+")", "Fix audit")
-	out = e.wp("done", part1, part2, "-m", "Reviewed")
+	out = wp("done", part1, part2, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(part1) || !isDone(part2) || !strings.Contains(out, "Notice:") {
 		t.Errorf("partial multi-key shipped (+%d opened):\n%s", openedSince(before), out)
 	}
@@ -325,11 +335,11 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	sh(t, dir, "checkout", "-q", "-b", "t3/heldmixed")
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Initial work")
 	holdNext.Store(true)
-	e.wp("ship", heldMixed, "-m", "Hold it")
+	wp("ship", heldMixed, "-m", "Hold it")
 	holdNext.Store(false)
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Unrelated fix ("+other+")")
 	sh(t, dir, "push", "-q")
-	out = e.wp("ship", heldMixed, "-m", "Reviewed")
+	out = wp("ship", heldMixed, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(heldMixed) || !strings.Contains(out, "Notice:") {
 		t.Errorf("held branch contaminated by %s shipped (+%d opened):\n%s", other, openedSince(before), out)
 	}
@@ -342,9 +352,9 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	sh(t, dir, "checkout", "-q", "-b", "t3/heldsubset")
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Shared work without keys")
 	holdNext.Store(true)
-	e.wp("ship", hs1, hs2, "-m", "Hold both")
+	wp("ship", hs1, hs2, "-m", "Hold both")
 	holdNext.Store(false)
-	out = e.wp("ship", hs1, "-m", "Reviewed only one")
+	out = wp("ship", hs1, "-m", "Reviewed only one")
 	if openedSince(before) != 0 || !isDone(hs1) || !strings.Contains(out, "Notice:") {
 		t.Errorf("subset of multi-key held ship shipped (+%d opened):\n%s", openedSince(before), out)
 	}
@@ -357,13 +367,13 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	sh(t, dir, "checkout", "-q", "-b", "t3/heldother")
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Work with no key")
 	holdNext.Store(true)
-	e.wp("ship", heldA, "-m", "Hold A")
+	wp("ship", heldA, "-m", "Hold A")
 	holdNext.Store(false)
-	out = e.wp("ship", heldOther, "-m", "Reviewed other")
+	out = wp("ship", heldOther, "-m", "Reviewed other")
 	if openedSince(before) != 0 || !isDone(heldOther) {
 		t.Errorf("held ship for %s shipped different task %s (+%d opened):\n%s", heldA, heldOther, openedSince(before), out)
 	}
-	e.wp("ship", heldA, "-m", "Close A", "--no-ship")
+	wp("ship", heldA, "-m", "Close A", "--no-ship")
 	if out, code := e.run("ship", heldA, "-m", "Again"); openedSince(before) != 0 || !strings.Contains(out, "already Done") {
 		t.Errorf("closed held ship re-shipped (+%d opened, exit %d):\n%s", openedSince(before), code, out)
 	}
@@ -376,11 +386,11 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	sh(t, dir, "checkout", "-q", "-b", strings.ToLower(other)+"-held")
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Fix ("+heldOtherBranch+")")
 	holdNext.Store(true)
-	e.wp("ship", heldOtherBranch, "-m", "Hold on other branch")
+	wp("ship", heldOtherBranch, "-m", "Hold on other branch")
 	holdNext.Store(false)
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Add parser")
 	sh(t, dir, "push", "-q")
-	out = e.wp("ship", heldOtherBranch, "-m", "Reviewed")
+	out = wp("ship", heldOtherBranch, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(heldOtherBranch) || !strings.Contains(out, "Notice:") {
 		t.Errorf("held path hijacked another task's branch with unkeyed commit (+%d opened):\n%s", openedSince(before), out)
 	}
@@ -398,14 +408,14 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	before = len(fg.created)
 	crossBranch := task("Cross-project branch hijack")
 	pushedBranch(strings.ToLower(jhIssue.Key)+"-work", "Add parser", "Fix typo ("+crossBranch+")")
-	out = e.wp("ship", crossBranch, "-m", "Reviewed")
+	out = wp("ship", crossBranch, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(crossBranch) || !strings.Contains(out, "Notice:") {
 		t.Errorf("cross-project branch %s-work was hijacked (+%d opened):\n%s", jhIssue.Key, openedSince(before), out)
 	}
 	before = len(fg.created)
 	crossCommit := task("Cross-project commit mix")
 	pushedBranch("t3/crossproj", "Fix "+jhIssue.Key+" crash", "Fix "+crossCommit+" thing")
-	out = e.wp("ship", crossCommit, "-m", "Reviewed")
+	out = wp("ship", crossCommit, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(crossCommit) || !strings.Contains(out, "Notice:") {
 		t.Errorf("generic branch with foreign-project task %s shipped (+%d opened):\n%s", jhIssue.Key, openedSince(before), out)
 	}
@@ -416,7 +426,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	detached := task("Detached HEAD notice")
 	pushedBranch("t3/detached-src", "Work ("+detached+")")
 	sh(t, dir, "checkout", "-q", "--detach", "HEAD")
-	out = e.wp("ship", detached, "-m", "Reviewed")
+	out = wp("ship", detached, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(detached) || !strings.Contains(out, "detached HEAD") {
 		t.Errorf("detached HEAD closed without notice (+%d opened):\n%s", openedSince(before), out)
 	}
@@ -426,7 +436,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	before = len(fg.created)
 	closedClaim := task("Closed claimed task")
 	pushedBranch("t3/closedclaim", "Unkeyed work")
-	e.wp("take", closedClaim)
+	wp("take", closedClaim)
 	if _, err := e.svc.UpdateIssue(ctx, me, closedClaim, core.IssuePatch{Status: ptr("Done")}); err != nil {
 		t.Fatal(err)
 	}
@@ -441,14 +451,16 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Child work ("+stackedChild+")")
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Fix Audit #1")
 	sh(t, dir, "push", "-q", "-u", "origin", "t3/stack-child")
-	out = e.wp("ship", stackedChild, "-m", "Ship stacked child")
+	out = wp("ship", stackedChild, "-m", "Ship stacked child")
 	if openedSince(before) != 1 || !inReview(stackedChild) {
 		t.Errorf("stacked child on generic branch didn't ship (+%d opened):\n%s", openedSince(before), out)
 	}
 
-	// 22. Safety (3609.1 / 3596.4): a PUSHED --no-ff merged side branch naming
-	// another task must still disqualify the branch, while a stacked parent
-	// updated via --no-ff merge remains excluded and ships cleanly.
+	// 22. Safety (3609.1 / 3620.1 / 3596.4): a PUSHED --no-ff merged side branch
+	// naming another task must still disqualify the branch — both when forked
+	// from main and when forked from one of this branch's own commits — while a
+	// stacked parent with an open PR updated via --no-ff merge remains excluded
+	// and ships cleanly.
 	before = len(fg.created)
 	pushedSideTask := task("Pushed side branch merge")
 	pushedBranch("t3/pushed-side", "Side task work ("+other+")")
@@ -456,24 +468,44 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	sh(t, dir, "merge", "-q", "--no-ff", "-m", "Merge origin/t3/pushed-side", "origin/t3/pushed-side")
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Fix Audit #1")
 	sh(t, dir, "push", "-q")
-	out = e.wp("ship", pushedSideTask, "-m", "Reviewed")
+	out = wp("ship", pushedSideTask, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(pushedSideTask) || !strings.Contains(out, "Notice:") {
 		t.Errorf("pushed --no-ff merged side branch naming %s was hidden (+%d opened):\n%s", other, openedSince(before), out)
 	}
 
 	before = len(fg.created)
+	forkedSideTask := task("Pushed side branch forked from own commit")
+	sh(t, dir, "checkout", "-q", "main")
+	sh(t, dir, "checkout", "-q", "-b", "t3/forked-host")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Implement base")
+	sh(t, dir, "checkout", "-q", "-b", "t3/side-from-host")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Side work ("+other+")")
+	sh(t, dir, "push", "-q", "-u", "origin", "t3/side-from-host")
+	sh(t, dir, "checkout", "-q", "t3/forked-host")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Fix ("+forkedSideTask+")")
+	sh(t, dir, "merge", "-q", "--no-ff", "-m", "Merge origin/t3/side-from-host", "origin/t3/side-from-host")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Fix audit")
+	sh(t, dir, "push", "-q", "-u", "origin", "t3/forked-host")
+	out = wp("ship", forkedSideTask, "-m", "Reviewed")
+	if openedSince(before) != 0 || !isDone(forkedSideTask) || !strings.Contains(out, "Notice:") {
+		t.Errorf("side branch forked from own commit and merged --no-ff naming %s was hidden (+%d opened):\n%s", other, openedSince(before), out)
+	}
+
+	stackedParentTask := task("Stacked parent with open PR")
 	stackedMergedParent := task("Stacked child with --no-ff parent update")
-	pushedBranch("t3/stack-p2", "Parent v1 ("+other+")")
+	pushedBranch("t3/stack-p2", "Parent v1 ("+stackedParentTask+")")
+	wp("ship", stackedParentTask, "-m", "Open parent PR")
 	sh(t, dir, "checkout", "-q", "-b", "t3/stack-c2")
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Child work ("+stackedMergedParent+")")
 	sh(t, dir, "checkout", "-q", "t3/stack-p2")
-	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Parent v2 ("+other+")")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Parent v2 ("+stackedParentTask+")")
 	sh(t, dir, "push", "-q")
 	sh(t, dir, "checkout", "-q", "t3/stack-c2")
 	sh(t, dir, "merge", "-q", "--no-ff", "-m", "Merge updated parent", "origin/t3/stack-p2")
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Fix Audit #2")
 	sh(t, dir, "push", "-q", "-u", "origin", "t3/stack-c2")
-	out = e.wp("ship", stackedMergedParent, "-m", "Ship stacked child after parent merge")
+	before = len(fg.created)
+	out = wp("ship", stackedMergedParent, "-m", "Ship stacked child after parent merge")
 	if openedSince(before) != 1 || !inReview(stackedMergedParent) {
 		t.Errorf("stacked child after --no-ff parent update didn't ship (+%d opened):\n%s", openedSince(before), out)
 	}
@@ -484,7 +516,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	before = len(fg.created)
 	hiddenForeignBranch := task("Invisible foreign branch guard")
 	pushedBranch("sec-42-work", "Add parser", "Fix typo ("+hiddenForeignBranch+")")
-	out = e.wp("ship", hiddenForeignBranch, "-m", "Reviewed")
+	out = wp("ship", hiddenForeignBranch, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(hiddenForeignBranch) || !strings.Contains(out, "Notice:") {
 		t.Errorf("invisible foreign-project branch sec-42-work was hijacked (+%d opened):\n%s", openedSince(before), out)
 	}
@@ -507,7 +539,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	tSquash := task("Squash-merged generic branch")
 	pushedBranch("t3/squashed", "Implement ("+tSquash+")", "Fix typo")
 	before = len(fg.created)
-	out = e.wp("ship", tSquash, "-m", "First ship")
+	out = wp("ship", tSquash, "-m", "First ship")
 	squashPR := prNum(out)
 	if openedSince(before) != 1 || squashPR == 0 {
 		t.Errorf("initial ship of t3/squashed failed (+%d opened, pr=%d):\n%s", openedSince(before), squashPR, out)
@@ -548,7 +580,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 		t.Errorf("expected %s to remain open after pr_merged automation disabled", tSquash)
 	}
 	before = len(fg.created)
-	out = e.wp("ship", tSquash, "-m", "Already squash-merged")
+	out = wp("ship", tSquash, "-m", "Already squash-merged")
 	if openedSince(before) != 0 || !isDone(tSquash) {
 		t.Errorf("squash-merged generic branch re-opened a duplicate PR (+%d opened, done=%v):\n%s", openedSince(before), isDone(tSquash), out)
 	}
@@ -559,9 +591,54 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Follow-up after squash ("+tSquash+")")
 	sh(t, dir, "push", "-q")
 	before = len(fg.created)
-	out = e.wp("ship", tSquash, "-m", "Follow-up")
+	out = wp("ship", tSquash, "-m", "Follow-up")
 	if openedSince(before) != 1 {
 		t.Errorf("new commit after squash-merge didn't ship (+%d opened):\n%s", openedSince(before), out)
+	}
+	// Rebased/amended history not descending from the merged head_sha also still ships (3620.2).
+	tRebased := task("Rebased after squash-merge")
+	pushedBranch("t3/squashed-rebased", "Implement ("+tRebased+")", "Fix typo")
+	before = len(fg.created)
+	out = wp("ship", tRebased, "-m", "Initial ship")
+	rebasedPR := prNum(out)
+	if openedSince(before) != 1 || rebasedPR == 0 {
+		t.Errorf("initial ship of t3/squashed-rebased failed (+%d opened, pr=%d):\n%s", openedSince(before), rebasedPR, out)
+	}
+	oldHeadSHA, err := localGit("rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldHeadSHA = strings.TrimSpace(oldHeadSHA)
+	payload2, _ := json.Marshal(map[string]any{
+		"action":     "closed",
+		"repository": map[string]any{"full_name": "robin/waypoint"},
+		"pull_request": map[string]any{
+			"number":   rebasedPR,
+			"title":    "Rebased after squash-merge",
+			"state":    "closed",
+			"merged":   true,
+			"html_url": base + "/robin/waypoint/pulls/" + strconv.Itoa(rebasedPR),
+			"user":     map[string]string{"login": "robin"},
+			"head":     map[string]string{"ref": "t3/squashed-rebased", "sha": oldHeadSHA},
+			"base":     map[string]string{"ref": "main"},
+		},
+	})
+	mac2 := hmac.New(sha256.New, []byte(secret))
+	mac2.Write(payload2)
+	wh2 := http.Header{}
+	wh2.Set("X-Forgejo-Event", "pull_request")
+	wh2.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac2.Sum(nil)))
+	if err := e.svc.HandleForgeWebhook(ctx, f.ID, wh2, payload2); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.Wait()
+	sh(t, dir, "reset", "-q", "--hard", "main")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Rebased rework ("+tRebased+")")
+	sh(t, dir, "push", "-q", "--force", "origin", "t3/squashed-rebased")
+	before = len(fg.created)
+	out = wp("ship", tRebased, "-m", "Ship rebased work")
+	if openedSince(before) != 1 || isDone(tRebased) {
+		t.Errorf("rebased history not descending from merged head_sha failed to ship (+%d opened, done=%v):\n%s", openedSince(before), isDone(tRebased), out)
 	}
 
 	// 25. Safety (3609.4 / 3596.1a): taking A then B on the same generic branch
@@ -569,8 +646,8 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	// silently close B Done without a PR), and ship B cleanly once A is closed.
 	sameA, sameB := task("Same-branch carry A"), task("Same-branch carry B")
 	pushedBranch("t3/same-carry", "Unkeyed implementation")
-	e.wp("take", sameA)
-	e.wp("take", sameB)
+	wp("take", sameA)
+	wp("take", sameB)
 	before = len(fg.created)
 	if out, code := e.run("ship", sameB, "-m", "Ship B"); code == 0 || openedSince(before) != 0 || isDone(sameB) || !strings.Contains(out, "open claims") {
 		t.Errorf("same-branch multi-claim with open %s should fail closed (exit %d, +%d opened, done=%v):\n%s", sameA, code, openedSince(before), isDone(sameB), out)
@@ -579,7 +656,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 		t.Fatal(err)
 	}
 	before = len(fg.created)
-	out = e.wp("ship", sameB, "-m", "Ship B after A done")
+	out = wp("ship", sameB, "-m", "Ship B after A done")
 	if openedSince(before) != 1 || !inReview(sameB) || isDone(sameB) {
 		t.Errorf("same-branch carry should ship %s once %s is closed (+%d opened, done=%v):\n%s", sameB, sameA, openedSince(before), isDone(sameB), out)
 	}

@@ -279,7 +279,7 @@ func (c *cli) codeToShip(f prOpenFlags, keys []string) (bool, error) {
 	// Every key must be some commit's, held from an earlier pre-PR review on a
 	// generic branch, or claimed in this checkout on a generic branch — and no
 	// unmatched commit may name another task.
-	subjects := ownCommitSubjects(base, branch)
+	subjects := c.ownCommitSubjects(f, base, branch)
 	if len(subjects) > 0 {
 		foreignCache := map[string]bool{}
 		isForeign := func(cand string) (bool, error) {
@@ -371,13 +371,17 @@ func (c *cli) isRealTask(cand string) (bool, error) {
 	return true, nil
 }
 
-// stackedParentsOnLine filters stackedOn(base, branch) to refs that share at
-// least one non-base commit with HEAD's first-parent line. Genuine stacked
-// parents — both linear stacks and stacked parents later updated via --no-ff
-// merge — share their fork commit on HEAD's first-parent chain; an unrelated
-// pushed side branch merged with --no-ff shares only commits in base, so its
-// commits remain visible to ownCommitSubjects (WP-2259).
-func stackedParentsOnLine(base, branch string) []string {
+// stackedParentsOnLineWith filters stackedOn(base, branch) to genuine stacked
+// parents:
+//   - Any ref whose tip itself sits on HEAD's first-parent line (linear stack).
+//   - Any ref that has an open pull request in this repo AND shares at least
+//     one non-base commit with HEAD's first-parent line (a stacked parent PR
+//     later updated via --no-ff merge, which openPR uses as the PR's base).
+//
+// Merged-in side branches without an open PR — whether forked from base or
+// from one of this branch's own commits — are NOT excluded, so their commits
+// remain visible to the other-task check (WP-2259).
+func stackedParentsOnLineWith(base, branch string, openBranches func() map[string]bool) []string {
 	refs := stackedOn(base, branch)
 	if len(refs) == 0 {
 		return nil
@@ -390,8 +394,23 @@ func stackedParentsOnLine(base, branch string) []string {
 	for _, h := range strings.Fields(fpOut) {
 		onLine[h] = true
 	}
+	var open map[string]bool
 	var kept []string
 	for _, r := range refs {
+		if tip, err := localGit("rev-parse", "-q", "--verify", r+"^{commit}"); err == nil && onLine[strings.TrimSpace(tip)] {
+			kept = append(kept, r)
+			continue
+		}
+		if openBranches == nil {
+			continue
+		}
+		if open == nil {
+			open = openBranches()
+		}
+		name := strings.TrimPrefix(strings.TrimPrefix(r, "origin/"), "refs/heads/")
+		if !open[name] {
+			continue
+		}
 		out, err := localGit("rev-list", base+".."+r)
 		if err != nil {
 			continue
@@ -406,14 +425,29 @@ func stackedParentsOnLine(base, branch string) []string {
 	return kept
 }
 
+func (c *cli) stackedParentsOnLine(f prOpenFlags, base, branch string) []string {
+	return stackedParentsOnLineWith(base, branch, func() map[string]bool {
+		return c.openPRBranches(f)
+	})
+}
+
 // ownCommitSubjects lists the subjects of non-merge commits on HEAD beyond
-// base that do not belong to any stacked parent branch on HEAD's first-parent
-// lineage. Merge commits are excluded (--no-merges) while merged-in side-branch
-// commits (pushed or unpushed) remain visible so they cannot bypass the
-// other-task check (WP-665, WP-2259).
+// base that do not belong to any stacked parent branch. Merge commits are
+// excluded (--no-merges) while merged-in side-branch commits remain visible so
+// they cannot bypass the other-task check (WP-665, WP-2259).
 func ownCommitSubjects(base, branch string) []string {
+	return ownCommitSubjectsWith(base, branch, nil)
+}
+
+func (c *cli) ownCommitSubjects(f prOpenFlags, base, branch string) []string {
+	return ownCommitSubjectsWith(base, branch, func() map[string]bool {
+		return c.openPRBranches(f)
+	})
+}
+
+func ownCommitSubjectsWith(base, branch string, openBranches func() map[string]bool) []string {
 	args := []string{"log", "--no-merges", "--format=%s", base + "..HEAD"}
-	if not := stackedParentsOnLine(base, branch); len(not) > 0 {
+	if not := stackedParentsOnLineWith(base, branch, openBranches); len(not) > 0 {
 		args = append(append(args, "--not"), not...)
 	}
 	out, err := localGit(args...)
@@ -695,7 +729,7 @@ func (c *cli) commitsLeftNotice(f prOpenFlags, keys []string) string {
 		}
 		return fmt.Sprintf("detached HEAD has %s beyond %s with no branch or pull request, not shipped because HEAD is detached. If they are %s's work: git switch -c <branch> && wp pr open --issue %s", plural1(len(own), "commit"), base, keys[0], keys[0])
 	}
-	own := commitsSince(base, stackedParentsOnLine(base, branch)...)
+	own := commitsSince(base, c.stackedParentsOnLine(f, base, branch)...)
 	if len(own) == 0 {
 		return ""
 	}
@@ -710,7 +744,7 @@ func (c *cli) commitsLeftNotice(f prOpenFlags, keys []string) string {
 		}
 		return left + "neither the branch name nor the commits cleanly cover these tasks without naming another. If they are one of these tasks' work: " + strings.Join(cmds, " or ") + " (then wp ship " + strings.Join(keys, " ") + " finishes them all)"
 	}
-	subjects := ownCommitSubjects(base, branch)
+	subjects := c.ownCommitSubjects(f, base, branch)
 	if _, ok, err := matchCommitSubjectsWith(subjects, branch, keys[:1], c.isRealTask); err == nil && ok {
 		return ""
 	}
@@ -783,21 +817,25 @@ func namesKey(text, key string) bool {
 	return false
 }
 
-// prOpenFrom says whether a pull request is open from the branch here in
-// this repo's project. A failed lookup says no: finishing then leaves the
-// branch as it is, and wp ship -m with a staged change still ships.
-func (c *cli) prOpenFrom(f prOpenFlags, branch string) bool {
+// openPRBranches lists the head branch names of open pull requests in this
+// repo's project. A failed lookup returns an empty map so finishing leaves the
+// branch as it is and wp ship -m with a staged change still ships.
+func (c *cli) openPRBranches(f prOpenFlags) map[string]bool {
+	out := map[string]bool{}
+	if c == nil || c.server() == "" {
+		return out
+	}
 	sc, err := c.scopeFor(f.sf)
 	if err != nil {
-		return false
+		return out
 	}
 	project, err := sc.home()
 	if err != nil || project == "" {
-		return false
+		return out
 	}
 	raw, err := c.call("GET", "/api/v1/pulls?"+url.Values{"project": {project}, "state": {"open"}, "days": {"3650"}}.Encode(), nil)
 	if err != nil {
-		return false
+		return out
 	}
 	var list struct {
 		Pulls []struct {
@@ -806,24 +844,35 @@ func (c *cli) prOpenFrom(f prOpenFlags, branch string) bool {
 		} `json:"pulls"`
 	}
 	if jsonInto(raw, &list) != nil {
-		return false
+		return out
 	}
-	repo := *f.repo
+	repo := ""
+	if f.repo != nil {
+		repo = *f.repo
+	}
 	if repo == "" {
 		repo, _ = gitRepoHere()
 	}
 	for _, p := range list.Pulls {
-		if p.HeadRef == branch && (repo == "" || strings.EqualFold(p.Repo, repo)) {
-			return true
+		if repo == "" || strings.EqualFold(p.Repo, repo) {
+			out[p.HeadRef] = true
 		}
 	}
-	return false
+	return out
+}
+
+// prOpenFrom says whether a pull request is open from the branch here in
+// this repo's project.
+func (c *cli) prOpenFrom(f prOpenFlags, branch string) bool {
+	return c.openPRBranches(f)[branch]
 }
 
 // prMergedFrom says whether this branch already had a pull request merged in
-// this repo's project at or ahead of the current HEAD (so a squash-merged
-// generic branch whose task is still open is not re-shipped as a duplicate PR,
-// while new commits added on top of the merged head_sha still ship; WP-2259).
+// this repo's project whose recorded head_sha equals or contains the current
+// HEAD (so a squash-merged generic branch sitting at or behind the merged head
+// is not re-shipped as a duplicate PR, while both new commits added on top and
+// rebased/amended histories not descending into the merged head still ship;
+// WP-2259).
 func (c *cli) prMergedFrom(f prOpenFlags, branch string) (bool, error) {
 	if c == nil || c.server() == "" {
 		return false, nil
@@ -863,12 +912,12 @@ func (c *cli) prMergedFrom(f prOpenFlags, branch string) (bool, error) {
 		if p.HeadRef != branch || (repo != "" && !strings.EqualFold(p.Repo, repo)) {
 			continue
 		}
-		if p.HeadSHA != "" && headSHA != "" && !shaPrefixMatch(headSHA, p.HeadSHA) {
-			if _, err := localGit("merge-base", "--is-ancestor", p.HeadSHA, "HEAD"); err == nil {
-				continue
-			}
+		if p.HeadSHA == "" || headSHA == "" || shaPrefixMatch(headSHA, p.HeadSHA) {
+			return true, nil
 		}
-		return true, nil
+		if _, err := localGit("merge-base", "--is-ancestor", "HEAD", p.HeadSHA); err == nil {
+			return true, nil
+		}
 	}
 	return false, nil
 }
