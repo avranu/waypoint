@@ -13,6 +13,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
 )
 
@@ -82,17 +83,30 @@ func (s *Service) onPRAudit(ctx context.Context, e *Event) {
 		}
 	case e.Kind == EvCodeAudit:
 		ended := e.Field == "" && e.Old != e.New && slices.Contains([]string{AuditDone, AuditFailed, AuditLimited, AuditCancelled}, e.New)
-		if e.Field != "findings" && !ended {
+		if e.Field != "findings" && e.Field != "pr" && !ended {
 			return
 		}
 		id, _ := e.Data["audit"].(int64)
 		var prID int64
 		var handed bool
-		var reqKey string
+		var reqKey, purpose string
 		if id == 0 || s.db.R.QueryRowContext(ctx, `SELECT coalesce(pr_id, 0), purpose = '' AND request_key NOT LIKE 'pr-audit:%'
 				AND EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = code_audits.id),
-				coalesce(request_key, '')
-			FROM code_audits WHERE id = ?`, id).Scan(&prID, &handed, &reqKey) != nil || prID == 0 {
+				coalesce(request_key, ''), purpose
+			FROM code_audits WHERE id = ?`, id).Scan(&prID, &handed, &reqKey, &purpose) != nil {
+			return
+		}
+		if prID == 0 {
+			if (ended && e.New == AuditDone) || e.Field == "findings" {
+				if matchPRs := s.matchingOpenPRsForAudit(ctx, id); len(matchPRs) > 0 {
+					s.goBG(func() {
+						bg := withoutLineLocks(context.WithoutCancel(ctx))
+						for _, mID := range matchPRs {
+							s.maybeAutoMerge(bg, mID)
+						}
+					})
+				}
+			}
 			return
 		}
 		if ended && handed && (e.New == AuditFailed || e.New == AuditLimited) && e.ProjectID != 0 {
@@ -105,7 +119,7 @@ func (s *Service) onPRAudit(ctx context.Context, e *Event) {
 			if ended {
 				s.wakePRAuditPeerSync(bg, reqKey)
 			}
-			if e.Field == "findings" {
+			if e.Field == "findings" || e.Field == "pr" || (ended && (purpose != "" || (e.New != AuditFailed && e.New != AuditLimited))) {
 				s.requestVerifyingFollowUpAudit(bg, prID)
 			}
 			s.maybeAutoMerge(bg, prID)
@@ -142,7 +156,18 @@ func (s *Service) requestPRAudit(ctx context.Context, prID int64) {
 	}
 	if !pr.Outside && (pr.State == "open" || pr.State == "draft") && pr.HeadSHA != "" {
 		if conflict, checking := pr.mergeState(s.now()); conflict || checking {
+			shouldDefer := false
 			if on, err := s.auditsWanted(ctx, pr); err == nil && on {
+				shouldDefer = true
+			} else if needed, _, uerr := s.unverifiedFollowUpInfo(ctx, pr); uerr == nil && needed {
+				if active, aerr := s.projectActiveForPR(ctx, pr); aerr == nil && active &&
+					(pr.headRepo == "" || strings.EqualFold(pr.headRepo, pr.Repo)) {
+					if owner, oerr := s.babysitOwnerErr(ctx, pr); oerr == nil && owner != 0 {
+						shouldDefer = true
+					}
+				}
+			}
+			if shouldDefer {
 				if read, err := s.headAudited(ctx, pr); err == nil && !read {
 					s.putSetting(ctx, prAuditDeferredKey(pr.ID), "1")
 					if checking {
@@ -155,6 +180,7 @@ func (s *Service) requestPRAudit(ctx context.Context, prID int64) {
 	}
 	s.clearPRAuditDeferred(ctx, pr.ID)
 	s.askHeadAudit(ctx, pr)
+	s.ensureVerifyingFollowUpAudit(ctx, pr)
 }
 
 // auditOwed is who runs the audit pr's head owes and nobody has asked for yet
@@ -165,6 +191,14 @@ func (s *Service) requestPRAudit(ctx context.Context, prID int64) {
 // must never wait for an audit nobody will create (WP-1852). A read that
 // fails is an error: whether one is owed isn't known.
 func (s *Service) auditOwed(ctx context.Context, pr *PullRequest) (int64, error) {
+	return s.auditOwedOpt(ctx, pr, true)
+}
+
+// auditOwedOpt is auditOwed, optionally bypassing the project AuditPRs switch
+// (while still requiring an unarchived project) when Waypoint's own review
+// gate requires a verifying follow-up audit for an agent-marked fix on a
+// carried or PR audit (WP-2274).
+func (s *Service) auditOwedOpt(ctx context.Context, pr *PullRequest, requireAuditPRs bool) (int64, error) {
 	if pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
 		return 0, nil
 	}
@@ -174,13 +208,48 @@ func (s *Service) auditOwed(ctx context.Context, pr *PullRequest) (int64, error)
 	if conflict, checking := pr.mergeState(s.now()); conflict || checking {
 		return 0, nil
 	}
-	if on, err := s.auditsWanted(ctx, pr); err != nil || !on {
-		return 0, err
+	if requireAuditPRs {
+		if on, err := s.auditsWanted(ctx, pr); err != nil || !on {
+			return 0, err
+		}
+	} else {
+		if active, err := s.projectActiveForPR(ctx, pr); err != nil || !active {
+			return 0, err
+		}
 	}
 	if read, err := s.headAudited(ctx, pr); err != nil || read {
 		return 0, err
 	}
 	return s.babysitOwnerErr(ctx, pr) // 0: not a member's, the runner gate would refuse it
+}
+
+// projectActiveForPR reports whether at least one unarchived project hears of
+// pr (attachedProject or botProjects).
+func (s *Service) projectActiveForPR(ctx context.Context, pr *PullRequest) (bool, error) {
+	first, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
+	if err != nil {
+		return false, err
+	}
+	ids, err := s.botProjects(ctx, pr.ForgeID, pr.Repo)
+	if err != nil {
+		return false, err
+	}
+	for _, id := range append(ids, first) {
+		if id == 0 {
+			continue
+		}
+		p, err := s.projectByID(ctx, s.db.R, id)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if !p.Archived {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // auditsWanted: AuditPRs is on, unarchived, in a project that hears of pr's
@@ -294,7 +363,11 @@ func isPRAuditSecondKey(key string) bool {
 // full audits from different families are inserted atomically side by side
 // (WP-1938, WP-2037). Later heads get a single follow-up audit.
 func (s *Service) requestHeadAudit(ctx context.Context, pr *PullRequest) (bool, error) {
-	owner, err := s.auditOwed(ctx, pr)
+	return s.requestHeadAuditOpt(ctx, pr, false, 0)
+}
+
+func (s *Service) requestHeadAuditOpt(ctx context.Context, pr *PullRequest, forceVerifying bool, minCreatedAt int64) (bool, error) {
+	owner, err := s.auditOwedOpt(ctx, pr, !forceVerifying)
 	if err != nil || owner == 0 {
 		return false, err
 	}
@@ -309,13 +382,14 @@ func (s *Service) requestHeadAudit(ctx context.Context, pr *PullRequest) (bool, 
 		return false, err
 	}
 	firstIn := AuditInput{
-		PRID:       pr.ID,
-		Via:        "system",
-		owner:      owner,
-		head:       pr.HeadSHA,
-		ledger:     ledger,
-		over:       over,
-		requestKey: fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA)),
+		PRID:         pr.ID,
+		Via:          "system",
+		owner:        owner,
+		head:         pr.HeadSHA,
+		ledger:       ledger,
+		over:         over,
+		requestKey:   fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA)),
+		minCreatedAt: minCreatedAt,
 	}
 	var projectID int64
 	if pid, perr := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); perr == nil {
@@ -329,7 +403,15 @@ func (s *Service) requestHeadAudit(ctx context.Context, pr *PullRequest) (bool, 
 	}
 	var secondIn *AuditInput
 	if over == "" {
-		firstIn, secondIn = s.planFirstHeadPRAudits(ctx, pr, owner, firstIn, mm, hasMM)
+		planPair := true
+		if forceVerifying {
+			if on, aerr := s.auditsWanted(ctx, pr); aerr != nil || !on {
+				planPair = false
+			}
+		}
+		if planPair {
+			firstIn, secondIn = s.planFirstHeadPRAudits(ctx, pr, owner, firstIn, mm, hasMM)
+		}
 	}
 	prep1, existing1, err := s.prepareAudit(ctx, SystemActor(), firstIn)
 	if err != nil {
@@ -988,20 +1070,21 @@ func (s *Service) requestVerifyingFollowUpAudit(ctx context.Context, prID int64)
 	_, _ = s.ensureVerifyingFollowUpAudit(ctx, pr)
 }
 
-// unverifiedFollowUpNeeded reports whether pr currently has an agent-marked
+// unverifiedFollowUpInfo reports whether pr currently has an agent-marked
 // "fixed" merge-holding finding on an earlier head (not the current head) that
-// still lacks a verifying follow-up audit.
-func (s *Service) unverifiedFollowUpNeeded(ctx context.Context, pr *PullRequest) (bool, error) {
+// still lacks a verifying follow-up audit, and the latest decided_at (unix ms)
+// among those unverified findings.
+func (s *Service) unverifiedFollowUpInfo(ctx context.Context, pr *PullRequest) (needed bool, maxDecidedAt int64, err error) {
 	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
-		return false, nil
+		return false, 0, nil
 	}
 	newest, err := s.newestAudits(ctx, pr.ID)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	carried, err := s.carriedAudits(ctx, pr.ID)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	seen := map[int64]bool{}
 	var ids []int64
@@ -1022,11 +1105,11 @@ func (s *Service) unverifiedFollowUpNeeded(ctx context.Context, pr *PullRequest)
 			WHERE pr_id = ? AND purpose = '' AND status = ?
 			ORDER BY coalesce(finished_at, created_at) DESC, id DESC LIMIT 2`, pr.ID, AuditDone)
 		if qerr != nil {
-			return false, qerr
+			return false, 0, qerr
 		}
 		prevDone, serr := scanIDs(rows)
 		if serr != nil {
-			return false, serr
+			return false, 0, serr
 		}
 		for _, did := range prevDone {
 			if !seen[did] {
@@ -1043,9 +1126,9 @@ func (s *Service) unverifiedFollowUpNeeded(ctx context.Context, pr *PullRequest)
 	}
 	for _, id := range ids {
 		check := s.isCheckAudit(ctx, id)
-		unverified, err := s.unverifiedAgentFixes(ctx, pr, id, false, check)
+		unverified, decidedMax, err := s.unverifiedAgentFixDetails(ctx, pr, id, false, check)
 		if err != nil {
-			return false, err
+			return false, 0, err
 		}
 		if len(unverified) == 0 {
 			continue
@@ -1055,66 +1138,144 @@ func (s *Service) unverifiedFollowUpNeeded(ctx context.Context, pr *PullRequest)
 			if errors.Is(err, sql.ErrNoRows) {
 				continue
 			}
-			return false, err
+			return false, 0, err
 		}
 		if auditedSHA := auditTargetSHA(toSHA, ref); auditedSHA != "" {
 			stillAtAudited, err := s.auditCoversPRHead(ctx, s.db.R, pr, auditedSHA)
 			if err != nil {
-				return false, err
+				return false, 0, err
 			}
 			if stillAtAudited {
 				continue
 			}
 		}
-		return true, nil
+		needed = true
+		if decidedMax > maxDecidedAt {
+			maxDecidedAt = decidedMax
+		}
 	}
-	return false, nil
+	if pr.ArmedAt == nil {
+		if postNeeded, postAfter, perr := s.uncheckedPostCheckNeedsAudit(ctx, pr); perr != nil {
+			return false, 0, perr
+		} else if postNeeded {
+			needed = true
+			if postAfter > maxDecidedAt {
+				maxDecidedAt = postAfter
+			}
+		}
+	}
+	return needed, maxDecidedAt, nil
+}
+
+type verifyAuditState struct {
+	started    bool
+	waiting    bool
+	retryLater bool
 }
 
 // ensureVerifyingFollowUpAudit ensures a verifying follow-up audit is queued
 // when pr is held by an agent-marked fix on an earlier head. It works for
-// drafts and unarmed pull requests alike (not only pull requests that already
-// passed queueable), and retries a failed or quota-limited verifying audit on
-// the current head after verifyAuditRetryCooldown (up to verifyAuditMaxRetries
-// retries). waiting reports that an audit is now queued/running; retryLater
-// reports that a failed/limited attempt is cooling down for automatic retry.
+// drafts, unarmed pull requests, and projects with AuditPRs off alike (WP-2274),
+// and retries a failed or quota-limited verifying audit on the current head
+// after verifyAuditRetryCooldown (up to verifyAuditMaxRetries retries).
+// waiting reports that a qualifying verifying audit is now queued/running
+// within auditWaitMax; retryLater reports that a failed/limited attempt is
+// cooling down for automatic retry.
 func (s *Service) ensureVerifyingFollowUpAudit(ctx context.Context, pr *PullRequest) (waiting bool, retryLater bool) {
+	st := s.ensureVerifyingFollowUpAuditState(ctx, pr)
+	return st.waiting, st.retryLater
+}
+
+func (s *Service) ensureVerifyingFollowUpAuditState(ctx context.Context, pr *PullRequest) verifyAuditState {
 	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
-		return false, false
+		return verifyAuditState{}
 	}
-	if going, _, err := s.auditGoingErr(ctx, pr.ID); err != nil || going != 0 {
-		return going != 0, false
-	}
-	needed, err := s.unverifiedFollowUpNeeded(ctx, pr)
+	needed, maxDecidedAt, err := s.unverifiedFollowUpInfo(ctx, pr)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read whether a pull request needs a verifying follow-up audit", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
 		}
-		return false, false
+		return verifyAuditState{}
 	}
 	if !needed {
-		return false, false
+		return verifyAuditState{}
+	}
+	if active, err := s.verifyingAuditActive(ctx, pr, maxDecidedAt); err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read active verifying follow-up audits", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
+		}
+		return verifyAuditState{}
+	} else if active {
+		return verifyAuditState{waiting: true}
 	}
 	if conflict, checking := pr.mergeState(s.now()); conflict || checking {
-		if on, err := s.auditsWanted(ctx, pr); err == nil && on {
-			if read, err := s.headAudited(ctx, pr); err == nil && !read {
-				s.putSetting(ctx, prAuditDeferredKey(pr.ID), "1")
-				if checking {
-					s.scheduleMergeRecheck(ctx, pr.ID)
+		if pr.headRepo == "" || strings.EqualFold(pr.headRepo, pr.Repo) {
+			if active, aerr := s.projectActiveForPR(ctx, pr); aerr == nil && active {
+				if owner, oerr := s.babysitOwnerErr(ctx, pr); oerr == nil && owner != 0 {
+					if read, err := s.headAudited(ctx, pr); err == nil && !read {
+						s.putSetting(ctx, prAuditDeferredKey(pr.ID), "1")
+						if checking {
+							s.scheduleMergeRecheck(ctx, pr.ID)
+						}
+					}
 				}
 			}
 		}
-		return false, false
+		return verifyAuditState{}
 	}
-	if ok, err := s.requestHeadAudit(ctx, pr); err != nil {
+	minCreatedAt := int64(0)
+	if maxDecidedAt > 0 {
+		minCreatedAt = maxDecidedAt + 1
+	}
+	if ok, err := s.requestHeadAuditOpt(ctx, pr, true, minCreatedAt); err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "request verifying follow-up audit", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
 		}
-		return false, false
+		return verifyAuditState{}
 	} else if ok {
-		return true, false
+		return verifyAuditState{started: true, waiting: true}
 	}
-	return s.retryFailedVerifyingAudit(ctx, pr)
+	return s.retryFailedVerifyingAudit(ctx, pr, maxDecidedAt)
+}
+
+// verifyingAuditActive reports whether a qualifying full PR audit on pr's
+// current head (sameChangeHeads) created strictly after maxDecidedAt is
+// currently queued or running within auditWaitMax.
+func (s *Service) verifyingAuditActive(ctx context.Context, pr *PullRequest, maxDecidedAt int64) (bool, error) {
+	heads, err := s.sameChangeHeads(ctx, pr)
+	if err != nil {
+		return false, err
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.ref, a.model, a.created_at, coalesce(j.started_at, 0)
+		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
+		WHERE a.pr_id = ? AND a.purpose = '' AND a.status IN (?, ?)
+			AND a.target = 'pr' AND a.model != ? AND a.instructions IN ('', ?)
+			AND a.paths = '[]' AND a.exclude = '[]' AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
+		ORDER BY a.id DESC`,
+		pr.ID, AuditQueued, AuditRunning, ownReportModel, DefaultAuditInstructions)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	nowMS := s.nowMS()
+	for rows.Next() {
+		var ref, model string
+		var createdAt, startedAt int64
+		if err := rows.Scan(&ref, &model, &createdAt, &startedAt); err != nil {
+			return false, err
+		}
+		if !prVerifierModelQualifies(model) {
+			continue
+		}
+		if !slices.ContainsFunc(heads, func(h string) bool { return kernel.SameSHA(ref, h) }) {
+			continue
+		}
+		anchor := max(createdAt, startedAt)
+		if createdAt > maxDecidedAt && nowMS-anchor < auditWaitMax.Milliseconds() {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 type verifyRetryFail struct {
@@ -1187,18 +1348,33 @@ const verifySweepScanMax = 50
 func (s *Service) sweepVerifyingFollowUpAudits(ctx context.Context) {
 	cutoff := s.nowMS() - verifyAuditRetryCooldown.Milliseconds()
 	after := s.verifySweepAfter.Load()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT p.id FROM pull_requests p
-		JOIN code_audits a ON a.pr_id = p.id
+	rows, err := s.db.R.QueryContext(ctx, `SELECT p.id FROM pull_requests p
 		WHERE p.id > ? AND p.state IN ('open', 'draft') AND p.outside = 0 AND p.superseded_at IS NULL AND p.head_sha != ''
-			AND a.purpose = '' AND a.status IN (?, ?)
-			AND a.request_key = 'pr-audit:' || p.id || ':' || lower(p.head_sha)
-			AND coalesce(a.finished_at, a.created_at) <= ?
-			AND (SELECT count(*) FROM code_audits r
-				WHERE r.pr_id = p.id AND r.request_key LIKE a.request_key || ':verify-retry:%') < ?
-			AND EXISTS (SELECT 1 FROM code_audits d JOIN code_audit_findings f ON f.audit_id = d.id
-				WHERE d.pr_id = p.id AND f.state = 'fixed')
+			AND (coalesce(p.head_repo, '') = '' OR lower(p.head_repo) = lower(p.repo))
+			AND (
+				(
+					EXISTS (SELECT 1 FROM code_audits d JOIN code_audit_findings f ON f.audit_id = d.id
+						WHERE d.pr_id = p.id AND f.state = 'fixed' AND f.decided_by IS NULL)
+					AND EXISTS (SELECT 1 FROM code_audits a
+						WHERE a.pr_id = p.id AND a.purpose = '' AND a.status IN (?, ?)
+							AND a.request_key = 'pr-audit:' || p.id || ':' || lower(p.head_sha)
+							AND coalesce(a.finished_at, a.created_at) <= ?
+							AND (SELECT count(*) FROM code_audits r
+								WHERE r.pr_id = p.id AND r.request_key LIKE a.request_key || ':verify-retry:%') < ?)
+				)
+				OR (
+					NOT EXISTS (SELECT 1 FROM code_audits c
+						WHERE c.pr_id = p.id AND c.purpose = ''
+							AND c.request_key = 'pr-audit:' || p.id || ':' || lower(p.head_sha))
+					AND EXISTS (SELECT 1 FROM code_audits d JOIN code_audit_findings f ON f.audit_id = d.id
+						WHERE d.pr_id = p.id AND d.purpose = '' AND d.status = ?
+							AND f.state = 'fixed' AND f.decided_by IS NULL
+							AND (f.severity IN ('critical', 'high') OR d.request_key LIKE 'review-round:%:check%')
+							AND lower(coalesce(nullif(d.to_sha, ''), d.ref)) != lower(p.head_sha))
+				)
+			)
 		ORDER BY p.id ASC LIMIT ?`,
-		after, AuditFailed, AuditLimited, cutoff, verifyAuditMaxRetries, verifySweepScanMax)
+		after, AuditFailed, AuditLimited, cutoff, verifyAuditMaxRetries, AuditDone, verifySweepScanMax)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "list failed verifying follow-up audits to retry", "err", err)
@@ -1238,7 +1414,7 @@ func (s *Service) sweepVerifyingFollowUpAudits(ctx context.Context) {
 		if going, _, err := s.auditGoingErr(ctx, pr.ID); err != nil || going != 0 {
 			continue
 		}
-		if waiting, _ := s.ensureVerifyingFollowUpAudit(ctx, pr); waiting {
+		if st := s.ensureVerifyingFollowUpAuditState(ctx, pr); st.started {
 			started++
 		}
 	}
@@ -1273,49 +1449,63 @@ func (s *Service) verifyingAuditRetriesExhausted(ctx context.Context, pr *PullRe
 
 // retryFailedVerifyingAudit retries a failed or quota-limited canonical
 // pr-audit on pr.HeadSHA when an earlier audit's agent-marked fix still waits
-// for verification, bounded by verifyAuditRetryCooldown and
-// verifyAuditMaxRetries.
-func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest) (waiting bool, retryLater bool) {
+// for verification (even when AuditPRs is off, WP-2274), bounded by
+// verifyAuditRetryCooldown and verifyAuditMaxRetries. When a qualifying
+// verifying audit is still queued or running within auditWaitMax, it returns
+// waiting=true so babysitStep keeps watching instead of parking in needs_person.
+func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest, maxDecidedAt int64) verifyAuditState {
 	if pr.headRepo != "" && !strings.EqualFold(pr.headRepo, pr.Repo) {
-		return false, false
+		return verifyAuditState{}
 	}
-	on, err := s.auditsWanted(ctx, pr)
-	if err != nil || !on {
-		return false, false
+	if active, err := s.projectActiveForPR(ctx, pr); err != nil || !active {
+		return verifyAuditState{}
 	}
 	owner, err := s.babysitOwnerErr(ctx, pr)
 	if err != nil || owner == 0 {
-		return false, false
+		return verifyAuditState{}
 	}
 	heads, err := s.sameChangeHeads(ctx, pr)
 	if err != nil {
-		return false, false
+		return verifyAuditState{}
 	}
 	// Only retry when no done, active, or plain-cancelled full PR audit already
 	// covers this head's change.
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.ref, a.status FROM code_audits a WHERE a.pr_id = ? AND a.purpose = ''
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.ref, a.status, a.created_at, coalesce(j.started_at, 0), a.model, a.instructions
+		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
+		WHERE a.pr_id = ? AND a.purpose = ''
 		AND a.target = 'pr' AND a.paths = '[]' AND a.exclude = '[]'
 		AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
 		AND NOT `+cancelledRequeuedSQL+`
-		AND NOT (a.status = ? AND a.error LIKE ?)`, pr.ID, AuditCancelled, supersededAuditPrefix+"%")
+		AND NOT (a.status = ? AND a.error LIKE ?)
+		ORDER BY a.id DESC`, pr.ID, AuditCancelled, supersededAuditPrefix+"%")
 	if err != nil {
-		return false, false
+		return verifyAuditState{}
 	}
+	nowMS := s.nowMS()
+	hasNonFailed := false
+	hasActiveVerifier := false
 	for rows.Next() {
-		var ref, st string
-		if err := rows.Scan(&ref, &st); err != nil {
+		var ref, st, model, instructions string
+		var createdAt, startedAt int64
+		if err := rows.Scan(&ref, &st, &createdAt, &startedAt, &model, &instructions); err != nil {
 			_ = rows.Close()
 			if readFault(err) {
 				s.log.WarnContext(ctx, "scan pull request audits before verifying retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
 			}
-			return false, false
+			return verifyAuditState{}
 		}
 		if !slices.ContainsFunc(heads, func(h string) bool { return kernel.SameSHA(ref, h) }) {
 			continue
 		}
 		if st != AuditFailed && st != AuditLimited {
-			_ = rows.Close()
-			return st == AuditQueued || st == AuditRunning, false
+			hasNonFailed = true
+			if (st == AuditQueued || st == AuditRunning) && model != ownReportModel &&
+				(instructions == "" || instructions == DefaultAuditInstructions) {
+				anchor := max(createdAt, startedAt)
+				if createdAt > maxDecidedAt && nowMS-anchor < auditWaitMax.Milliseconds() {
+					hasActiveVerifier = true
+				}
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -1323,9 +1513,12 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read pull request audits before verifying retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
 		}
-		return false, false
+		return verifyAuditState{}
 	}
 	_ = rows.Close()
+	if hasNonFailed {
+		return verifyAuditState{waiting: hasActiveVerifier}
+	}
 
 	baseKey := fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA))
 	var failedID, finishedAt int64
@@ -1334,12 +1527,12 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 		WHERE request_key = ? AND pr_id = ? AND purpose = '' AND status IN (?, ?)`,
 		baseKey, pr.ID, AuditFailed, AuditLimited).Scan(&failedID, &failedStatus, &finishedAt)
 	if err != nil {
-		return false, false
+		return verifyAuditState{}
 	}
 	var priorRetries int
 	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM code_audits WHERE pr_id = ? AND request_key LIKE ?`,
 		pr.ID, baseKey+":verify-retry:%").Scan(&priorRetries); err != nil {
-		return false, false
+		return verifyAuditState{}
 	}
 	fail := s.getVerifyRetryFail(baseKey)
 	totalRetries := priorRetries + fail.count
@@ -1347,11 +1540,11 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 		if s.markVerifyRetryExhaustedLogged(baseKey) {
 			s.log.InfoContext(ctx, "verifying follow-up audit retries exhausted", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "status", failedStatus, "retries", totalRetries)
 		}
-		return false, false
+		return verifyAuditState{}
 	}
 	lastAttemptAt := max(finishedAt, fail.lastAt)
 	if s.nowMS()-lastAttemptAt < verifyAuditRetryCooldown.Milliseconds() {
-		return false, true
+		return verifyAuditState{retryLater: true}
 	}
 
 	failed, err := s.auditRow(ctx, failedID)
@@ -1360,19 +1553,23 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 			s.log.WarnContext(ctx, "read failed verifying audit for retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
 		}
 		s.noteVerifyRetryFail(baseKey)
-		return false, false
+		return verifyAuditState{}
 	}
 	ledger, err := s.auditLedger(ctx, pr)
 	if err != nil {
 		s.log.WarnContext(ctx, "build ledger for verifying follow-up audit retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
 		s.noteVerifyRetryFail(baseKey)
-		return false, false
+		return verifyAuditState{}
 	}
 	over, err := s.auditedBefore(ctx, pr)
 	if err != nil {
 		s.log.WarnContext(ctx, "read prior audited head for verifying follow-up audit retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
 		s.noteVerifyRetryFail(baseKey)
-		return false, false
+		return verifyAuditState{}
+	}
+	minCreatedAt := int64(0)
+	if maxDecidedAt > 0 {
+		minCreatedAt = maxDecidedAt + 1
 	}
 	in := AuditInput{
 		PRID:               pr.ID,
@@ -1386,6 +1583,7 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 		weakest:            failed.Weakest,
 		targetFamily:       failed.targetFamily,
 		noOpenLLMsFeedback: failed.noOpenLLMsFeedback,
+		minCreatedAt:       minCreatedAt,
 	}
 	if len(failed.chain) > 0 && (failed.targetFamily != "" || !s.isDefaultAuditModels(ctx, askedModels(failed))) {
 		in.chain = slices.Clone(failed.chain)
@@ -1401,17 +1599,17 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 	if err != nil {
 		s.log.WarnContext(ctx, "prepare verifying follow-up audit retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
 		s.noteVerifyRetryFail(baseKey)
-		return false, false
+		return verifyAuditState{}
 	}
 	if existing != nil || prep == nil {
-		return false, false
+		return verifyAuditState{}
 	}
 
 	unlock := s.auditLocks.lock(failedID)
 	cur, err := s.auditRow(ctx, failedID)
 	if err != nil || cur.requestKey != baseKey || (cur.Status != AuditFailed && cur.Status != AuditLimited) {
 		unlock()
-		return false, false
+		return verifyAuditState{}
 	}
 	var newID int64
 	var inserted bool
@@ -1453,16 +1651,16 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 	if err != nil {
 		s.log.WarnContext(ctx, "retry verifying follow-up audit", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
 		s.noteVerifyRetryFail(baseKey)
-		return false, false
+		return verifyAuditState{}
 	}
 	if inserted {
 		s.clearVerifyRetryFail(baseKey)
 		s.clearPRAuditDeferred(ctx, pr.ID)
 		s.noteAuditHeadDiff(ctx, pr)
 		s.log.InfoContext(ctx, "retrying verifying follow-up audit", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "replaced", failedID, "audit", newID, "attempt", totalRetries+1)
-		return true, false
+		return verifyAuditState{started: true, waiting: true}
 	}
-	return false, false
+	return verifyAuditState{}
 }
 
 // prAuthorModel names what wrote a pull request's change, for keeping its
@@ -2385,6 +2583,147 @@ func (s *Service) auditRoundWork(ctx context.Context, b *Babysit, prID int64) []
 	return out
 }
 
+type verifierAudit struct {
+	id        int64
+	createdAt int64
+	sha       string
+}
+
+// branchVerifierModelQualifies reports whether a non-PR branch audit's model
+// meets the bar to verify an agent-marked fix: never empty, never ownReport,
+// and never a weaker fast/small tier model (e.g. haiku) outside the LLM gateway
+// (which enforces its own audit floor, ADR143).
+func branchVerifierModelQualifies(model string) bool {
+	model = strings.TrimSpace(model)
+	if model == "" || model == ownReportModel {
+		return false
+	}
+	if strings.HasPrefix(model, GatewayCLI+"/") {
+		return true
+	}
+	vm := strength.Parse(model, "")
+	if vm.Known() {
+		if verdict, _ := strength.Compare(vm, strength.Parse("sonnet", "")); verdict == strength.Weaker {
+			return false
+		}
+	}
+	return true
+}
+
+// prVerifierModelQualifies applies the same model floor to PR-attached
+// verifying audits, while still allowing empty model strings on legacy or
+// default-chain PR audits.
+func prVerifierModelQualifies(model string) bool {
+	if strings.TrimSpace(model) == "" {
+		return true
+	}
+	return branchVerifierModelQualifies(model)
+}
+
+// branchVerifierAudits returns completed full adversarial audits (pr_id IS NULL)
+// on the same forge/repo/base that cover pr's current head diff (sameChangeHeads)
+// with default instructions, full coverage, a qualifying reviewer model, and no
+// standing critical/high findings (including unconfirmed agent rejections) of
+// their own (WP-2274).
+func (s *Service) branchVerifierAudits(ctx context.Context, pr *PullRequest, afterID int64, excludeSHAs []string) ([]verifierAudit, error) {
+	if pr == nil || pr.HeadSHA == "" || pr.Repo == "" || pr.BaseRef == "" {
+		return nil, nil
+	}
+	heads, err := s.sameChangeHeads(ctx, pr)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.created_at, a.to_sha, a.model, a.attempts FROM code_audits a
+		WHERE a.pr_id IS NULL AND a.forge_id = ? AND lower(a.repo) = lower(?) AND a.id > ?
+			AND a.status = ? AND a.purpose = '' AND a.target IN ('branch', 'pr')
+			AND a.model != '' AND a.model != ? AND a.instructions IN ('', ?)
+			AND a.paths = '[]' AND a.exclude = '[]' AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
+			AND a.to_sha != '' AND a.base = ?
+			AND NOT EXISTS (
+				SELECT 1 FROM code_audit_findings f
+				WHERE f.audit_id = a.id AND f.severity IN ('critical', 'high')
+					AND (f.state IN ('open', 'confirmed')
+						OR (f.state IN ('fixed', 'rejected') AND f.decided_by IS NULL AND f.verdict != ?))
+			)`,
+		pr.ForgeID, pr.Repo, afterID, AuditDone, ownReportModel, DefaultAuditInstructions, pr.BaseRef, VerdictRefuted)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []verifierAudit
+	for rows.Next() {
+		var v verifierAudit
+		var toSHA, model, attemptsJSON string
+		if err := rows.Scan(&v.id, &v.createdAt, &toSHA, &model, &attemptsJSON); err != nil {
+			return nil, err
+		}
+		if !branchVerifierModelQualifies(model) {
+			continue
+		}
+		if attemptsJSON != "" {
+			var va CodeAudit
+			if json.Unmarshal([]byte(attemptsJSON), &va.Attempts) == nil && va.readNothing() {
+				continue
+			}
+		}
+		vSHA := strings.TrimSpace(toSHA)
+		if vSHA == "" || !slices.ContainsFunc(heads, func(h string) bool { return kernel.SameSHA(vSHA, h) }) {
+			continue
+		}
+		if slices.ContainsFunc(excludeSHAs, func(ex string) bool { return ex != "" && kernel.SameSHA(vSHA, ex) }) {
+			continue
+		}
+		v.sha = vSHA
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// matchingOpenPRsForAudit returns open/draft PR IDs on the same forge/repo/base
+// whose current head (or sameChangeHeads) matches a completed qualifying non-PR
+// branch audit's to_sha, so finishing a branch audit (or resolving its findings)
+// wakes parked babysits and armed merges immediately (WP-2274).
+func (s *Service) matchingOpenPRsForAudit(ctx context.Context, auditID int64) []int64 {
+	var forgeID int64
+	var repo, base, toSHA, model, instructions string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT forge_id, repo, base, to_sha, model, instructions
+		FROM code_audits
+		WHERE id = ? AND pr_id IS NULL AND status = ? AND purpose = '' AND target IN ('branch', 'pr')
+			AND paths = '[]' AND exclude = '[]' AND min_severity = '' AND focus = '[]' AND max_findings = 0`,
+		auditID, AuditDone).
+		Scan(&forgeID, &repo, &base, &toSHA, &model, &instructions); err != nil {
+		return nil
+	}
+	toSHA = strings.TrimSpace(toSHA)
+	base = strings.TrimSpace(base)
+	if toSHA == "" || base == "" || !branchVerifierModelQualifies(model) || (instructions != "" && instructions != DefaultAuditInstructions) {
+		return nil
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM pull_requests
+		WHERE forge_id = ? AND lower(repo) = lower(?) AND state IN ('open', 'draft')
+			AND outside = 0 AND superseded_at IS NULL AND head_sha != ''
+			AND base_ref = ?`, forgeID, repo, base)
+	if err != nil {
+		return nil
+	}
+	cands, err := scanIDs(rows)
+	if err != nil {
+		return nil
+	}
+	var out []int64
+	for _, prID := range cands {
+		pr, perr := s.prByID(ctx, s.db.R, prID)
+		if perr != nil {
+			continue
+		}
+		heads, herr := s.sameChangeHeads(ctx, pr)
+		if herr == nil && slices.ContainsFunc(heads, func(h string) bool { return kernel.SameSHA(toSHA, h) }) {
+			out = append(out, prID)
+		}
+	}
+	return out
+}
+
 // unverifiedAgentFixes returns the IDs of merge-holding findings of auditID
 // that an agent marked fixed without a person confirming or a follow-up check
 // verifying the fix (WP-2036).
@@ -2396,19 +2735,24 @@ func (s *Service) auditRoundWork(ctx context.Context, b *Babysit, prID int64) []
 // completed audit/check (so an empty commit or trivial edit cannot clear the
 // merge gate before a follow-up audit reads the new head).
 func (s *Service) unverifiedAgentFixes(ctx context.Context, pr *PullRequest, auditID int64, footprint, check bool) ([]string, error) {
+	ids, _, err := s.unverifiedAgentFixDetails(ctx, pr, auditID, footprint, check)
+	return ids, err
+}
+
+func (s *Service) unverifiedAgentFixDetails(ctx context.Context, pr *PullRequest, auditID int64, footprint, check bool) ([]string, int64, error) {
 	if pr == nil || pr.HeadSHA == "" {
-		return nil, nil
+		return nil, 0, nil
 	}
 	var key, ref, toSHA string
 	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(request_key, ''), ref, to_sha FROM code_audits WHERE id = ?`, auditID).Scan(&key, &ref, &toSHA); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
+			return nil, 0, nil
 		}
-		return nil, err
+		return nil, 0, err
 	}
 	a := &CodeAudit{ID: auditID}
 	if err := s.loadFindings(ctx, a); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var agentFixed []CodeAuditFinding
 	for _, f := range a.Findings {
@@ -2417,11 +2761,15 @@ func (s *Service) unverifiedAgentFixes(ctx context.Context, pr *PullRequest, aud
 		}
 	}
 	if len(agentFixed) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 	allIDs := make([]string, len(agentFixed))
+	var allMaxDecided int64
 	for i, f := range agentFixed {
 		allIDs[i] = f.ID
+		if f.At != nil && f.At.UnixMilli() > allMaxDecided {
+			allMaxDecided = f.At.UnixMilli()
+		}
 	}
 	auditedSHA := auditTargetSHA(toSHA, ref)
 	stillAtAudited := false
@@ -2429,37 +2777,50 @@ func (s *Service) unverifiedAgentFixes(ctx context.Context, pr *PullRequest, aud
 		var err error
 		stillAtAudited, err = s.auditCoversPRHead(ctx, s.db.R, pr, auditedSHA)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	if footprint {
 		if !stillAtAudited {
-			return nil, nil
+			return nil, 0, nil
 		}
-		return allIDs, nil
+		return allIDs, allMaxDecided, nil
 	}
 	// If the PR hasn't moved past the audited commit at all, an agent's fix is
 	// never verified regardless of older audits.
 	if stillAtAudited {
-		return allIDs, nil
+		return allIDs, allMaxDecided, nil
 	}
 	// Otherwise the PR moved to a new head; collect completed follow-up audits
-	// on this PR (excluding any that only audited the same old head) and, for a
-	// carried review-round audit, that round's completed mark-check audit. Each
-	// agent-marked finding is verified only by an audit created strictly after
-	// that finding's decided_at (WP-2036).
+	// on this PR (excluding any that only audited the same old head), qualifying
+	// completed full branch audits covering the PR's post-fix head (WP-2274),
+	// and, for a carried review-round audit, that round's completed mark-check
+	// audit. Each agent-marked finding is verified only by an audit created
+	// strictly after that finding's decided_at (WP-2036).
 	var verifiers []int64
-	rows, err := s.db.R.QueryContext(ctx, `SELECT created_at, ref, to_sha, attempts FROM code_audits
-		WHERE pr_id = ? AND id > ? AND purpose = '' AND status = ? AND paths = '[]' AND exclude = '[]'`, pr.ID, auditID, AuditDone)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT created_at, ref, to_sha, model, attempts FROM code_audits a
+		WHERE a.pr_id = ? AND a.id > ? AND a.purpose = '' AND a.status = ? AND a.target IN ('pr', 'branch')
+			AND a.model != ? AND a.instructions IN ('', ?)
+			AND a.paths = '[]' AND a.exclude = '[]' AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
+			AND NOT EXISTS (
+				SELECT 1 FROM code_audit_findings f
+				WHERE f.audit_id = a.id AND f.severity IN ('critical', 'high')
+					AND (f.state IN ('open', 'confirmed')
+						OR (f.state = 'fixed' AND f.decided_by IS NULL))
+			)`,
+		pr.ID, auditID, AuditDone, ownReportModel, DefaultAuditInstructions)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var createdAt int64
-		var vRef, vToSHA, attemptsJSON string
-		if err := rows.Scan(&createdAt, &vRef, &vToSHA, &attemptsJSON); err != nil {
-			return nil, err
+		var vRef, vToSHA, model, attemptsJSON string
+		if err := rows.Scan(&createdAt, &vRef, &vToSHA, &model, &attemptsJSON); err != nil {
+			return nil, 0, err
+		}
+		if !prVerifierModelQualifies(model) {
+			continue
 		}
 		if attemptsJSON != "" {
 			var va CodeAudit
@@ -2467,26 +2828,42 @@ func (s *Service) unverifiedAgentFixes(ctx context.Context, pr *PullRequest, aud
 				continue
 			}
 		}
-		if vSHA := auditTargetSHA(vToSHA, vRef); auditedSHA != "" && vSHA != "" && kernel.SameSHA(vSHA, auditedSHA) {
+		vSHA := auditTargetSHA(vToSHA, vRef)
+		if vSHA == "" {
+			continue
+		}
+		if auditedSHA != "" && kernel.SameSHA(vSHA, auditedSHA) {
 			continue
 		}
 		verifiers = append(verifiers, createdAt)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+	var excludeSHAs []string
+	if auditedSHA != "" {
+		excludeSHAs = []string{auditedSHA}
+	}
+	branchVerifiers, err := s.branchVerifierAudits(ctx, pr, auditID, excludeSHAs)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, bv := range branchVerifiers {
+		verifiers = append(verifiers, bv.createdAt)
 	}
 	if round := roundOfKey(key); round > 0 && !check {
 		var checkCreated int64
 		err := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits
 			WHERE request_key = ? AND status = ?`, fmt.Sprintf(checkAuditKey, round), AuditDone).Scan(&checkCreated)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
+			return nil, 0, err
 		}
 		if err == nil {
 			verifiers = append(verifiers, checkCreated)
 		}
 	}
 	var ids []string
+	var maxDecided int64
 	for _, f := range agentFixed {
 		var decidedAt int64
 		if f.At != nil {
@@ -2494,9 +2871,12 @@ func (s *Service) unverifiedAgentFixes(ctx context.Context, pr *PullRequest, aud
 		}
 		if !slices.ContainsFunc(verifiers, func(createdAt int64) bool { return createdAt > decidedAt }) {
 			ids = append(ids, f.ID)
+			if decidedAt > maxDecided {
+				maxDecided = decidedAt
+			}
 		}
 	}
-	return ids, nil
+	return ids, maxDecided, nil
 }
 
 // auditHolds are the reasons the newest finished audit holds a pull request,
