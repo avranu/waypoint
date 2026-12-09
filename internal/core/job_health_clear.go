@@ -294,7 +294,7 @@ var (
 	// well as bare 5xx/429/408/499 status codes (excluding key=value attributes
 	// such as id=500 or number=502 by disallowing '=' immediately before bare
 	// codes).
-	reTransientStatus = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])(?:http\s+(?:5\d\d|429|401|403|408|499)|status[=:\s]+(?:5\d\d|429|401|403|408|499)|err(?:or)?="?(?:5\d\d|429|401|403|408|499)(?:"|\b))(?:$|[^0-9])|(?i)(?:^|[^0-9a-z_=])(?:50[0-4]|507|508|511|429|408|499)(?:$|[^0-9a-z_])`)
+	reTransientStatus = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])(?:http\s+(?:5\d\d|429|401|403|408|499)|status[=:\s]+(?:5\d\d|429|401|403|408|499)|err(?:or)?="?(?:5\d\d|429|401|403|408|499)(?:"|\b))(?:$|[^0-9])|(?i)(?:^|[^0-9a-z_=])(?:5\d\d|429|408|499)(?:$|[^0-9a-z_])`)
 	rePermanentStatus = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])(?:http\s+404|http\s+410|status[=:\s]+404|status[=:\s]+410|404\s+not\s+found|410\s+gone|err(?:or)?="?404(?:"|\b)|err(?:or)?="?410(?:"|\b))(?:$|[^0-9])`)
 )
 

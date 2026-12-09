@@ -42,6 +42,7 @@ func TestIsPermanentProblem(t *testing.T) {
 		{"http 500", "repo sync failed", `repo=acme/app err="HTTP 500 Internal Server Error"`, false},
 		{"http 500 quoting 404", "repo sync failed", `repo=acme/app err="HTTP 500 Internal Server Error: upstream returned 404 Not Found"`, false},
 		{"bare 500 quoting 404", "repo sync failed", `repo=acme/app err="upstream returned 500: 404 Not Found"`, false},
+		{"bare 505 quoting 404", "repo sync failed", `repo=acme/app err="505: 404 Not Found"`, false},
 		{"benign id=500 with 404", "repo sync failed", `repo=Assistant/Tools id=500 err="HTTP 404 Not Found"`, true},
 		{"http 502 quoting 404", "repo sync failed", `repo=acme/app err="HTTP 502 Bad Gateway (404 Not Found)"`, false},
 		{"timeout quoting 404", "repo sync failed", `repo=acme/app err="context deadline exceeded checking 404 Not Found"`, false},
