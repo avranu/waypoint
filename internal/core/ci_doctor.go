@@ -1500,9 +1500,14 @@ type doctorRepoEvidence struct {
 	ev               *ciRepoTestEvidence
 	taskJob          map[int64]string
 	jobsWithEvidence map[string]bool
-	projectID        int64
-	projectKey       string
-	issueCache       map[string]string
+	// keptFails are the window's failed tasks the forge no longer lists,
+	// read from ci_jobs (as the board's kept jobs are): the board counts them
+	// in a job's Failure, but fatesOf, which reads only the listed tasks,
+	// can't put them in ownFailTasks.
+	keptFails  map[int64]bool
+	projectID  int64
+	projectKey string
+	issueCache map[string]string
 }
 
 func (s *Service) readDoctorTests(ctx context.Context, actor *Actor, cl jobLogReader, d *CIDoctor, hist map[string]*ciRepoData) error {
@@ -1695,6 +1700,7 @@ func (s *Service) loadDoctorRepoEvidence(ctx context.Context, actor *Actor, r *c
 		ev:               ev,
 		taskJob:          map[int64]string{},
 		jobsWithEvidence: map[string]bool{},
+		keptFails:        map[int64]bool{},
 		issueCache:       map[string]string{},
 	}
 	if r.hist != nil {
@@ -1726,7 +1732,14 @@ func (s *Service) loadDoctorRepoEvidence(ctx context.Context, actor *Actor, r *c
 	}
 	var readErr error
 	if len(ev.tasks) > 0 {
-		rows, err := s.db.R.QueryContext(ctx, `SELECT task_id, workflow, name FROM ci_jobs
+		var listed map[int64]bool
+		if r.hist != nil {
+			listed = make(map[int64]bool, len(r.hist.tasks))
+			for _, t := range r.hist.tasks {
+				listed[t.ID] = true
+			}
+		}
+		rows, err := s.db.R.QueryContext(ctx, `SELECT task_id, workflow, name, status FROM ci_jobs
 			WHERE forge_id = ? AND repo = ? AND started_at >= ? AND ended_at >= ?`,
 			r.ref.forge.ID, r.ref.repo, since.Add(-ciTaskLongest).UnixMilli(), since.UnixMilli())
 		if err != nil {
@@ -1734,13 +1747,16 @@ func (s *Service) loadDoctorRepoEvidence(ctx context.Context, actor *Actor, r *c
 		}
 		for rows.Next() {
 			var taskID int64
-			var workflow, name string
-			if err := rows.Scan(&taskID, &workflow, &name); err != nil {
+			var workflow, name, status string
+			if err := rows.Scan(&taskID, &workflow, &name, &status); err != nil {
 				rows.Close()
 				return nil, err
 			}
 			if re.taskJob[taskID] == "" {
 				re.taskJob[taskID] = ciJobKey(r.ref.repo, workflow, name)
+			}
+			if status == "failure" && !listed[taskID] {
+				re.keptFails[taskID] = true
 			}
 		}
 		rowsErr := rows.Err()
@@ -1788,9 +1804,12 @@ func (s *Service) loadDoctorRepoEvidence(ctx context.Context, actor *Actor, r *c
 // doctorRepeatTests aggregates failing test runs for jobKey from stored
 // evidence across the job's forge(s), filtering to tests with at least
 // minFails distinct failing runs and sorting by failure frequency descending.
-// Only tasks mapped to jobKey are counted (unmapped tasks are never guessed),
-// tasks excluded by fatesOf as not the job's own (conflicted stacks,
-// failed-after) are excluded, and OnePR jobs count only the pull request's
+// Only the job's own failures are counted, the runs its Failure counts:
+// fatesOf's ownFailTasks, or a failure the forge no longer lists that is
+// mapped to jobKey (unmapped tasks are never guessed). A passing, cancelled
+// or not-own task (conflicted stack, failed-after) that stored failing rows
+// (a test rerun that passed, a run stopped after a test failed) is not one
+// of the job's failing runs. OnePR jobs count only the pull request's
 // latest own failure (lastFail), the run whose log WP-586 names: earlier own
 // failures may be of tests the pull request has since fixed.
 // readDoctorTests calls it for OnePR jobs only once lastFail has stored
@@ -1814,14 +1833,11 @@ func doctorRepeatTests(res []*doctorRepoEvidence, j *CIDoctorJob, jobKey string,
 		}
 		for _, f := range re.ev.fails {
 			tk := doctorTaskKey{forge: re.forgeID, task: f.taskID}
-			if j.notOwnTasks[tk] {
-				continue
-			}
 			if onePROnly {
 				if !allowTasks[tk] {
 					continue
 				}
-			} else if re.taskJob[f.taskID] != jobKey {
+			} else if !j.ownFailTasks[tk] && (!re.keptFails[f.taskID] || re.taskJob[f.taskID] != jobKey || j.notOwnTasks[tk]) {
 				continue
 			}
 			k := testKey{pkg: f.pkg, name: f.name}

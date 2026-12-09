@@ -1332,3 +1332,169 @@ func TestCIDoctorStoredEvidenceQueryPlans(t *testing.T) {
 	}
 	t.Run("with_analyze", checkAll)
 }
+
+// 3699.2: an unreliable job's repeat-failing tests count only its own failing
+// runs, the runs its Failure counts. Cancelled runs and passing runs (a test
+// rerun that passed) can store failing rows, but they aren't failing runs; a
+// failure the forge no longer lists, kept in ci_jobs, still is.
+func TestCIDoctorRepeatTestsCountOnlyOwnFailures(t *testing.T) {
+	e, p, f := setupDoctorEvidenceEnv(t)
+	now := e.clockNow()
+	const repo, wf, job = "acme/app", "ci.yml", "go-race"
+
+	var tasks []ActionTask
+	add := func(id int64, status string, ago time.Duration) (int64, string, time.Time) {
+		end := now.Add(-ago)
+		sha := fmt.Sprintf("s%d", id)
+		tasks = append(tasks, ActionTask{
+			ID: id, RunNumber: id, WorkflowID: wf, Name: job,
+			SHA: sha, Branch: "feat", Event: "pull_request",
+			Status: status, Started: end.Add(-5 * time.Minute), Updated: end,
+		})
+		return id, sha, end
+	}
+	for i := int64(1); i <= 3; i++ {
+		id, sha, end := add(100+i, "success", time.Duration(20-i)*time.Hour)
+		seedDoctorTestEvidence(t, e, f.ID, repo, id, sha, "internal/core", "TestHealthy", "pass", end)
+	}
+	// Passing runs whose rerun of a failed test passed.
+	for i := int64(1); i <= 3; i++ {
+		id, sha, end := add(200+i, "success", time.Duration(16-i)*time.Hour)
+		seedDoctorTestEvidence(t, e, f.ID, repo, id, sha, "internal/core", "TestRerunPassed", "fail", end)
+	}
+	// Cancelled runs that stored a failing test before they were stopped.
+	for i := int64(1); i <= 3; i++ {
+		id, sha, end := add(300+i, "cancelled", time.Duration(12-i)*time.Hour)
+		seedDoctorTestEvidence(t, e, f.ID, repo, id, sha, "internal/core", "TestCancelledOnly", "fail", end)
+	}
+	// Own failures: two the forge lists, one only kept in ci_jobs.
+	for i := int64(1); i <= 2; i++ {
+		id, sha, end := add(400+i, "failure", time.Duration(8-i)*time.Hour)
+		seedDoctorTestEvidence(t, e, f.ID, repo, id, sha, "internal/core", "TestOwnFlake", "fail", end)
+	}
+	installDoctorSnapshot(e, p, f, repo, tasks)
+	keptEnd := now.Add(-18 * time.Hour)
+	seedDoctorJobRow(t, e, f.ID, repo, 500, 500, wf, job, "failure", keptEnd)
+	seedDoctorTestEvidence(t, e, f.ID, repo, 500, "sha500", "internal/core", "TestOwnFlake", "fail", keptEnd)
+	e.s.ciBoard.mu.Lock()
+	e.s.ciBoard.snap.repos[0].hist.kept = []ciKeptJob{{ActionTask: ActionTask{
+		ID: 500, RunNumber: 500, WorkflowID: wf, Name: job, SHA: "sha500", Branch: "feat", Event: "pull_request",
+		Status: "failure", Started: keptEnd.Add(-5 * time.Minute), Created: keptEnd.Add(-5 * time.Minute), Updated: keptEnd,
+	}}}
+	e.s.ciBoard.mu.Unlock()
+	e.s.Forges = &doctorTestForge{doctorLogForge: &doctorLogForge{}}
+
+	d, err := e.s.CIDoctor(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ji := slices.IndexFunc(d.Jobs, func(j CIDoctorJob) bool { return j.Name == job })
+	if ji < 0 {
+		t.Fatalf("no %s job in %+v", job, d.Jobs)
+	}
+	j := d.Jobs[ji]
+	if !j.Unreliable || j.Failure != 3 {
+		t.Fatalf("%s = %+v, want unreliable with 3 failures", job, j)
+	}
+	if !slices.Equal(j.Tests, []string{"TestOwnFlake"}) {
+		t.Errorf("Tests = %q, want [TestOwnFlake]: cancelled and passing runs aren't failing runs", j.Tests)
+	}
+	if len(j.RepeatTests) != 1 || j.RepeatTests[0].Fails != 3 {
+		t.Errorf("RepeatTests = %+v, want TestOwnFlake with 3 failing runs", j.RepeatTests)
+	}
+}
+
+// 3699.1: a job whose repo has the same name on two forges takes stored
+// evidence only from the forges the viewer can see: doctorJobs builds a job's
+// forges from the visible repos alone.
+func TestCIDoctorEvidenceOnlyFromVisibleForges(t *testing.T) {
+	e, pa, f1 := setupDoctorEvidenceEnv(t)
+	pb := e.project(e.admin, "Hidden", "kanban")
+	f2, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{
+		Kind: ptr("forgejo"), Name: ptr("Forge2"), BaseURL: ptr("https://git2.example"), Token: ptr("tok2"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2, err = e.s.forgeByID(e.ctx, f2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const repo, wf = "acme/app", "ci.yml"
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, ?, 0)`,
+		pb.ID, f2.ID, repo); err != nil {
+		t.Fatal(err)
+	}
+	viewer := e.user("vera", false)
+	if err := e.s.SetMember(e.ctx, e.admin, pa.Key, "vera", "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	now := e.clockNow()
+	var f1Tasks, f2Tasks []ActionTask
+	for i := int64(1); i <= 4; i++ {
+		end := now.Add(-time.Duration(6-i) * time.Hour)
+		f1Tasks = append(f1Tasks, ActionTask{
+			ID: 100 + i, RunNumber: 100 + i, WorkflowID: wf, Name: "go-race",
+			SHA: fmt.Sprintf("a%d", i), Branch: "feat", Event: "pull_request",
+			Status: "failure", Started: end.Add(-5 * time.Minute), Updated: end,
+		})
+		seedDoctorTestEvidence(t, e, f1.ID, repo, 100+i, fmt.Sprintf("a%d", i), "internal/core", "TestVisible", "fail", end)
+		f2Tasks = append(f2Tasks, ActionTask{
+			ID: 200 + i, RunNumber: 200 + i, WorkflowID: wf, Name: "go-race",
+			SHA: fmt.Sprintf("b%d", i), Branch: "feat", Event: "pull_request",
+			Status: "failure", Started: end.Add(-5 * time.Minute), Updated: end,
+		})
+		seedDoctorTestEvidence(t, e, f2.ID, repo, 200+i, fmt.Sprintf("b%d", i), "internal/core", "TestHiddenForge", "fail", end)
+	}
+	makeRepo := func(fg *Forge, p *Project, ts []ActionTask) *ciRepoData {
+		runs := map[int64]ActionRun{}
+		for _, tk := range ts {
+			runs[tk.RunNumber] = ActionRun{
+				ID: tk.RunNumber, Index: tk.RunNumber, WorkflowID: tk.WorkflowID,
+				PrettyRef: tk.Branch, Event: tk.Event, Status: tk.Status,
+				CommitSHA: tk.SHA, Created: tk.Started.Add(-time.Minute),
+			}
+		}
+		return &ciRepoData{
+			ref:  ciRepoRef{forge: fg, repo: repo, projects: []ciProject{{id: p.ID, key: p.Key}}},
+			hist: &ciHistory{at: now, tasks: ts, runs: runs},
+		}
+	}
+	e.s.Forges = &doctorTestForge{doctorLogForge: &doctorLogForge{}}
+	e.s.ciBoard.mu.Lock()
+	e.s.ciBoard.snap = &ciSnapshot{
+		at:      now,
+		repos:   []*ciRepoData{makeRepo(f1, pa, f1Tasks), makeRepo(f2, pb, f2Tasks)},
+		runners: map[int64]ciRunners{},
+		prs:     map[string]CIPRRef{},
+	}
+	e.s.ciBoard.at = now
+	e.s.ciBoard.mu.Unlock()
+
+	for _, tc := range []struct {
+		who   string
+		actor *Actor
+		want  []string
+	}{
+		{"viewer of the first forge's project", viewer, []string{"TestVisible"}},
+		{"admin", e.admin, []string{"TestHiddenForge", "TestVisible"}},
+	} {
+		d, err := e.s.CIDoctor(e.ctx, tc.actor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ji := slices.IndexFunc(d.Jobs, func(j CIDoctorJob) bool { return j.Name == "go-race" })
+		if ji < 0 {
+			t.Fatalf("%s: no go-race job in %+v", tc.who, d.Jobs)
+		}
+		if got := d.Jobs[ji].Tests; !slices.Equal(got, tc.want) {
+			t.Errorf("%s: Tests = %q, want %q", tc.who, got, tc.want)
+		}
+		for _, fnd := range d.Findings {
+			if tc.actor == viewer && strings.Contains(fnd.Title+fnd.Detail, "TestHiddenForge") {
+				t.Errorf("%s: finding names the hidden forge's test: %+v", tc.who, fnd)
+			}
+		}
+	}
+}
