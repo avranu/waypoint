@@ -583,6 +583,9 @@ func (s *Service) planFromFindings(ctx context.Context, review *roundRow, a *Cod
 		if review.sessionID.Valid {
 			sid = review.sessionID.Int64
 		}
+		if err := s.recordDelegationRoundHarness(ctx, review.issueID, sid); err != nil {
+			s.log.WarnContext(ctx, "delegation: record review-round harness", "issue", review.issueID, "session", sid, "err", err)
+		}
 		if line := s.delegationRoundLine(ctx, review.issueID, sid); line != "" {
 			prompt = promptText(prompt + "\n\n" + line)
 		}

@@ -791,6 +791,42 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		// 23: Non-thompson ('excluded') row with conflicting harnesses -> preserves 'excluded'
 		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (23, 1, 23, 'T23', '', 1, 1, 'google/antigravity', 0, 0)`,
 		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (25, 1, 'box', 'cl-excl-23', 'claude', 'anthropic/claude-code', 23, 'ended', 90000, 120000)`,
+		// 24: Rule 2 agent_sessions upper edge inclusive (s.started_at = 160000) -> antigravity:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (24, 1, 24, 'T24', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (26, 1, 'box', 'ag-edge-24', 'antigravity', 'google/antigravity', 24, 'ended', 160000, 200000)`,
+		// 25: Rule 2 agent_sessions upper edge exclusive (s.started_at = 160001) -> excluded, falls back to claude:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (25, 1, 25, 'T25', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (27, 1, 'box', 'ag-edge-25', 'antigravity', 'google/antigravity', 25, 'ended', 160001, 200000)`,
+		// 26: Rule 2 agent_sessions lower edge inclusive (s.last_seen_at = 40000) -> antigravity:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (26, 1, 26, 'T26', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (28, 1, 'box', 'ag-edge-26', 'antigravity', 'google/antigravity', 26, 'ended', 10000, 40000)`,
+		// 27: Rule 2 agent_sessions lower edge exclusive (s.last_seen_at = 39999) -> excluded, falls back to claude:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (27, 1, 27, 'T27', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (29, 1, 'box', 'ag-edge-27', 'antigravity', 'google/antigravity', 27, 'ended', 10000, 39999)`,
+		// 28: Mixed-run conflicting lower edge inclusive (r.ended_at = 40000) -> claude:mixed
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (28, 1, 28, 'T28', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (11, 28, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (12, 28, 'google/antigravity', 1, 10000, 40000, 'released', NULL)`,
+		// 29: Mixed-run conflicting lower edge exclusive (r.ended_at = 39999) -> claude:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (29, 1, 29, 'T29', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (13, 29, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (14, 29, 'google/antigravity', 1, 10000, 39999, 'released', NULL)`,
+		// 30: Mixed-session conflicting upper edge inclusive (s.started_at = 160000) -> claude:mixed
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (30, 1, 30, 'T30', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (15, 30, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (30, 1, 'box', 'ag-mix-30', 'antigravity', 'google/antigravity', 30, 'ended', 160000, 200000)`,
+		// 31: Mixed-session conflicting upper edge exclusive (s.started_at = 160001) -> claude:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (31, 1, 31, 'T31', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (16, 31, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (31, 1, 'box', 'ag-mix-31', 'antigravity', 'google/antigravity', 31, 'ended', 160001, 200000)`,
+		// 32: Mixed-session conflicting lower edge inclusive (s.last_seen_at = 40000) -> claude:mixed
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (32, 1, 32, 'T32', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (17, 32, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (32, 1, 'box', 'ag-mix-32', 'antigravity', 'google/antigravity', 32, 'ended', 10000, 40000)`,
+		// 33: Mixed-session conflicting lower edge exclusive (s.last_seen_at = 39999) -> claude:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (33, 1, 33, 'T33', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (18, 33, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (33, 1, 'box', 'ag-mix-33', 'antigravity', 'google/antigravity', 33, 'ended', 10000, 39999)`,
 	}
 	for n := 1; n <= 7; n++ {
 		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (%d, 'scouts', 'thompson', 100)`, n))
@@ -802,6 +838,9 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (22, 'scouts', 'best', 100000)`,
 		`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (23, 'none', 'excluded', 100000)`,
 	)
+	for n := 24; n <= 33; n++ {
+		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (%d, 'scouts', 'thompson', 100000)`, n))
+	}
 	for _, q := range qs {
 		if _, err := d.W.ExecContext(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
@@ -811,7 +850,7 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 	if _, err := d.W.ExecContext(ctx, string(body)); err != nil {
 		t.Fatal(err)
 	}
-	want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=claude:thompson, 8=antigravity:thompson, 9=claude:mixed, 10=claude:mixed, 11=antigravity:thompson, 12=claude:mixed, 13=claude:thompson, 14=antigravity:thompson, 15=antigravity:mixed, 16=claude:mixed, 17=claude:mixed, 18=antigravity:thompson, 19=claude:mixed, 20=antigravity:thompson, 21=claude:thompson, 22=claude:best, 23=claude:excluded"
+	want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=claude:thompson, 8=antigravity:thompson, 9=claude:mixed, 10=claude:mixed, 11=antigravity:thompson, 12=claude:mixed, 13=claude:thompson, 14=antigravity:thompson, 15=antigravity:mixed, 16=claude:mixed, 17=claude:mixed, 18=antigravity:thompson, 19=claude:mixed, 20=antigravity:thompson, 21=claude:thompson, 22=claude:best, 23=claude:excluded, 24=antigravity:thompson, 25=claude:thompson, 26=antigravity:thompson, 27=claude:thompson, 28=claude:mixed, 29=claude:thompson, 30=claude:mixed, 31=claude:thompson, 32=claude:mixed, 33=claude:thompson"
 	readBack := func() string {
 		var got string
 		if err := d.W.QueryRowContext(ctx, `SELECT group_concat(issue_id || '=' || harness || ':' || policy, ', ') FROM (SELECT issue_id, harness, policy FROM delegation_assignments ORDER BY issue_id)`).Scan(&got); err != nil {

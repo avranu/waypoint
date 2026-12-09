@@ -845,6 +845,35 @@ func (s *Service) delegUsageSeen(ctx context.Context, a *Actor) bool {
 	return ok
 }
 
+// markDelegationMixed transitions a thompson assignment to 'mixed' through
+// Service.write and emits an event when the row actually changes, so
+// cross-harness takeovers never mutate outside Service.write.
+func (s *Service) markDelegationMixed(ctx context.Context, actor *Actor, issueID int64, storedHarness, callerHarness string) error {
+	if actor == nil {
+		actor = SystemActor()
+	}
+	return s.write(ctx, actor, func(t *tx) error {
+		res, err := t.ExecContext(ctx, `UPDATE delegation_assignments SET policy = 'mixed' WHERE issue_id = ? AND policy = 'thompson'`, issueID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			var projectID int64
+			_ = t.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, issueID).Scan(&projectID)
+			t.emit(&Event{
+				Kind:      "delegation.mixed",
+				ProjectID: projectID,
+				IssueID:   issueID,
+				Field:     "policy",
+				Old:       "thompson",
+				New:       "mixed",
+				Data:      map[string]any{"stored_harness": storedHarness, "caller_harness": callerHarness},
+			})
+		}
+		return nil
+	})
+}
+
 // delegationArm is the task's way of working for an agent taking it,
 // drawn the first time and kept. A task whose risk is high is given
 // nothing said; an agent whose usage isn't seen, the best arm. If a task
@@ -861,8 +890,8 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 		if err != nil {
 			return nil, err
 		}
-		if cmp(storedHarness, "claude") != h && got.Policy == "thompson" {
-			if _, uerr := s.db.W.ExecContext(ctx, `UPDATE delegation_assignments SET policy = 'mixed' WHERE issue_id = ? AND policy = 'thompson'`, i.ID); uerr != nil {
+		if stored := cmp(storedHarness, "claude"); stored != h && got.Policy == "thompson" {
+			if uerr := s.markDelegationMixed(ctx, a, i.ID, stored, h); uerr != nil {
 				return nil, uerr
 			}
 			got.Policy = "mixed"
@@ -913,14 +942,10 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 	return got, err
 }
 
-// delegationRoundLine is what a review round's prompt adds for the task's
-// arm ("" for none or no arm), adapted to the reviewing session's harness.
-// When positive evidence identifies a reviewing harness different from the
-// stored draw harness, a thompson row is marked 'mixed' so cross-harness work
-// is never attributed to the original harness's partition, while still giving
-// the reviewing session its own harness's round instructions. When no positive
-// evidence identifies the reviewing harness (or its lookup fails), the task's
-// stored draw harness is rendered without mutating policy.
+// delegationRoundLine is a pure read of what a review round's prompt adds for
+// the task's arm ("" for none or no arm), adapted to the reviewing session's
+// harness. When no positive evidence identifies the reviewing harness (or its
+// lookup fails), the task's stored draw harness is rendered.
 func (s *Service) delegationRoundLine(ctx context.Context, issueID, sessionID int64) string {
 	h, err := s.delegHarnessForSession(ctx, s.db.R, sessionID, issueID)
 	if err != nil {
@@ -931,16 +956,30 @@ func (s *Service) delegationRoundLine(ctx context.Context, issueID, sessionID in
 	if err != nil || got == nil {
 		return ""
 	}
-	stored := cmp(storedHarness, "claude")
 	if h == "" {
-		return delegArmRound(got.Arm, stored)
-	}
-	if stored != h && got.Policy == "thompson" {
-		if _, uerr := s.db.W.ExecContext(ctx, `UPDATE delegation_assignments SET policy = 'mixed' WHERE issue_id = ? AND policy = 'thompson'`, issueID); uerr != nil {
-			s.log.WarnContext(ctx, "delegation: mark mixed on review round", "issue", issueID, "err", uerr)
-		}
+		return delegArmRound(got.Arm, cmp(storedHarness, "claude"))
 	}
 	return delegArmRound(got.Arm, h)
+}
+
+// recordDelegationRoundHarness marks a thompson assignment 'mixed' via
+// Service.write when positive evidence shows a review round is running on a
+// different harness than the original draw. Called from planFromFindings
+// alongside setRoundPrompt so prompt reads stay side-effect free.
+func (s *Service) recordDelegationRoundHarness(ctx context.Context, issueID, sessionID int64) error {
+	h, err := s.delegHarnessForSession(ctx, s.db.R, sessionID, issueID)
+	if err != nil || h == "" {
+		return err
+	}
+	got, storedHarness, err := s.delegAssignmentOf(ctx, s.db.R, issueID, h)
+	if err != nil || got == nil {
+		return err
+	}
+	stored := cmp(storedHarness, "claude")
+	if stored != h && got.Policy == "thompson" {
+		return s.markDelegationMixed(ctx, SystemActor(), issueID, stored, h)
+	}
+	return nil
 }
 
 // DelegationArmReport is one arm's figures.

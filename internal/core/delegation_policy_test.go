@@ -204,11 +204,19 @@ func TestDelegationRoundLine(t *testing.T) {
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send)") {
 		t.Errorf("claimed_by fallback antigravity manager: %q", got)
 	}
-	// Mismatched harness (including legacy harness='') marks thompson row 'mixed'
-	// and still renders the reviewing session's own harness round line.
+	// delegationRoundLine is a pure read (does not mutate policy); calling
+	// recordDelegationRoundHarness marks a mismatched thompson row 'mixed' via
+	// Service.write while still rendering the reviewing session's round line.
 	e.exec(`UPDATE delegation_assignments SET harness = '', policy = 'thompson' WHERE issue_id = ?`, i.ID)
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send)") {
 		t.Errorf("legacy '' row in antigravity round = %q, want antigravity round line", got)
+	}
+	var polAfterRead string
+	if err := e.s.db.R.QueryRow(`SELECT policy FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&polAfterRead); err != nil || polAfterRead != "thompson" {
+		t.Errorf("pure-read delegationRoundLine mutated policy = %q (%v), want thompson", polAfterRead, err)
+	}
+	if err := e.s.recordDelegationRoundHarness(e.ctx, i.ID, 0); err != nil {
+		t.Fatalf("recordDelegationRoundHarness: %v", err)
 	}
 	var polAfterMismatch string
 	if err := e.s.db.R.QueryRow(`SELECT policy FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&polAfterMismatch); err != nil || polAfterMismatch != "mixed" {
