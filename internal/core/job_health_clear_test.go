@@ -304,14 +304,26 @@ func TestSQLiteWriteLockWaitRatioRecorded(t *testing.T) {
 		return e.s.db.W.Stats().WaitDuration - before
 	}
 
-	// Boundary 1 (3550.2, 3628.4): wait below the 500ms floor (~300ms over
-	// 500ms elapsed -> ratio ~0.60 >= 0.25, blocked only by the 500ms floor,
-	// with 200ms margin against host load).
-	dw := contend(300 * time.Millisecond)
-	if dw >= sqliteWriteLockMinWait {
-		t.Fatalf("host overslept 300ms hold past 500ms floor: wait=%s", dw)
+	// Boundary 1 (3550.2, 3628.4, 3639.2): wait below the 500ms floor with
+	// elapsed derived from the measured wait delta (elapsed = 2*dw -> exact
+	// ratio 0.50 >= 0.25, blocked only by the 500ms floor). A 25ms hold leaves
+	// ~475ms of headroom, and any host stall >= 500ms is absorbed at ratio 0.20
+	// (< 0.25) and retried so load spikes cannot flake this boundary.
+	var dw time.Duration
+	for range 3 {
+		dw = contend(25 * time.Millisecond)
+		if dw > 0 && dw < sqliteWriteLockMinWait {
+			break
+		}
+		if dw >= sqliteWriteLockMinWait {
+			e.pass(dw * 5) // ratio 0.20 < 0.25: absorbs the stalled sample without firing
+			e.s.CheckJobHealth(e.ctx)
+		}
 	}
-	e.pass(500 * time.Millisecond)
+	if dw <= 0 || dw >= sqliteWriteLockMinWait {
+		t.Fatalf("could not observe wait in (0, 500ms) after 3 attempts: last=%s", dw)
+	}
+	e.pass(dw * 2)
 	e.s.CheckJobHealth(e.ctx)
 	if p := e.problemOf(sourceSQLite, sqliteWriteLockWaitMsg, "writer"); p != nil {
 		t.Fatalf("wait below 500ms floor fired: %+v", p)
