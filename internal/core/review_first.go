@@ -782,8 +782,29 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 				if err != nil || !moved {
 					return err
 				}
-				if err := s.stopRoundStep(ctx, t, g.x.ID, id, stepWhy); err != nil {
-					return err
+				if !in.byWaypoint {
+					if err := s.stopRoundStep(ctx, t, g.x.ID, id, stepWhy); err != nil {
+						return err
+					}
+				} else if g.x != nil {
+					// When Waypoint releases a held round (shipRound), leave due/waiting
+					// steps intact until CreatePR succeeds so transient forge errors can
+					// retry from advanceStep, but immediately cancel any queued compact
+					// job and stop any StepStarting review job so it cannot type a prompt
+					// for a round just marked Skipped (WP-2258).
+					if err := s.stopReviewCompact(ctx, t, g.x.ID, id); err != nil {
+						return err
+					}
+					var starting bool
+					if err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM autopilot_steps WHERE session_id = ? AND review_id = ? AND state = ?)`,
+						g.x.ID, id, StepStarting).Scan(&starting); err != nil {
+						return err
+					}
+					if starting {
+						if err := s.stopStep(ctx, t, g.x.ID, "shipped", stepWhy); err != nil {
+							return err
+						}
+					}
 				}
 				res, err := t.ExecContext(ctx, `UPDATE review_triage SET action = ?, why = ? WHERE round_id = ?`, triageSkip, triageWhy, id)
 				if err != nil {
@@ -1413,7 +1434,15 @@ func (s *Service) heldUnshipped(ctx context.Context, st *stepRow) (why string, e
 		if bp.ShipDone || s.openPROfBranch(ctx, bp) != 0 {
 			return "", nil
 		}
-		err = s.db.R.QueryRowContext(ctx, `SELECT NULL, w.state, w.reason, coalesce(`+roundBranchSQL("w")+`, ''), coalesce(w.session_id, 0), coalesce(w.issue_id, 0) FROM work_log w WHERE w.id = ? AND w.issue_id IS NULL`, st.reviewID.Int64).Scan(&ended, &state, &reason, &key, &sessionID, &issueID)
+		var created int64
+		err = s.db.R.QueryRowContext(ctx, `SELECT NULL, w.state, w.reason, coalesce(`+roundBranchSQL("w")+`, ''), coalesce(w.session_id, 0), coalesce(w.issue_id, 0), w.created_at FROM work_log w WHERE w.id = ? AND w.issue_id IS NULL`, st.reviewID.Int64).Scan(&ended, &state, &reason, &key, &sessionID, &issueID, &created)
+		if err == nil {
+			if gone, gerr := roundPRGone(ctx, s.db.R, bp, created); gerr != nil {
+				return "", gerr
+			} else if gone {
+				return "", nil
+			}
+		}
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil

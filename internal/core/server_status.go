@@ -48,7 +48,11 @@ type ServerStatus struct {
 	Problems           []JobProblem `json:"problems"`
 	ProblemsOpen       int          `json:"problems_open"`
 	ProblemsPersistent int          `json:"problems_persistent"`
-	Queues             []QueueDepth `json:"queues"`
+	// ProblemNoise is WP-ADR139's "Reopen when" signal over the last 30 days:
+	// when acknowledged problems outnumber open unacknowledged ones, alerting
+	// has become noise and the rules should be revisited (WP-2254).
+	ProblemNoise ProblemNoise `json:"problem_noise"`
+	Queues       []QueueDepth `json:"queues"`
 	// Collectors is what runners and hourly jobs collect, as the last hourly
 	// check found it (WP-999).
 	Collectors []CollectorHealth `json:"collectors"`
@@ -71,6 +75,19 @@ type ServerStatus struct {
 	// LogFiles is the log on disk (WP-893): from when, how many bytes, how
 	// many days kept. Absent when the log is kept in memory only.
 	LogFiles *LogFiles `json:"log_files,omitempty"`
+}
+
+// ProblemNoise is WP-ADR139's "Reopen when" signal: whether human-acknowledged
+// problems (Acked) outnumber open non-human-acknowledged problems
+// (Open + AutoAcked) over the last WindowDays days. Keeping active system
+// auto-acks (AutoAcked) in the non-human-acked denominator ensures auto-triage
+// moving an open row into AutoAcked cannot flip Reopen without human action.
+type ProblemNoise struct {
+	WindowDays int  `json:"window_days"`
+	Acked      int  `json:"acked"`
+	AutoAcked  int  `json:"auto_acked,omitempty"`
+	Open       int  `json:"open"`
+	Reopen     bool `json:"reopen"`
 }
 
 // LogFiles is what the server keeps of its log on disk.
@@ -148,6 +165,9 @@ func (s *Service) ServerStatus(ctx context.Context, actor *Actor) (*ServerStatus
 		FROM job_problems p LEFT JOIN job_health j ON j.name = p.source WHERE p.cleared_at IS NULL`,
 		now.UnixMilli(), problemHold.Milliseconds(), problemMinCount).Scan(&out.ProblemsOpen, &out.ProblemsPersistent); err != nil {
 		return nil, fmt.Errorf("problems: %w", err)
+	}
+	if out.ProblemNoise, err = s.problemNoise(ctx, now); err != nil {
+		return nil, fmt.Errorf("problem noise: %w", err)
 	}
 	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(max(name), ''), count(*) FROM schema_migrations`).Scan(&out.Migration, &out.Migrations); err != nil {
 		return nil, err
