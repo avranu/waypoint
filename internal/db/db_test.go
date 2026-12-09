@@ -689,7 +689,7 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer d.Close()
-	body, err := migrations.ReadFile("migrations/0246_delegation_harness.sql")
+	body, err := migrations.ReadFile("migrations/0252_delegation_harness.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
