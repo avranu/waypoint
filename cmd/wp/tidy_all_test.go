@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -940,4 +942,81 @@ func TestFastGitCommonDir(t *testing.T) {
 func jsonQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+// A git command tidyApply stops waiting for (its deadline passed) must never
+// be killed: a `git worktree remove` cut off mid-run leaves a half-deleted
+// checkout. tidyApply returns at the deadline, reports the row, starts nothing
+// more in the repository, and the removal still finishes on its own.
+func TestTidyApplyNeverKillsInFlightRemove(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script as git")
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("no git")
+	}
+	f := newTidyFixture(t)
+	f.merge(t, "done-a")
+	f.merge(t, "done-b")
+	wtA := f.worktree(t, "wt-a", "done-a")
+	wtB := f.worktree(t, "wt-b", "done-b")
+	rep := scanTidy(t, f.repo, nil, later())
+	if rep.row(t, "worktree", "wt-a").Verdict != tidyRemovable || rep.row(t, "worktree", "wt-b").Verdict != tidyRemovable {
+		t.Fatalf("fixture worktrees not removable: %+v", rep.Rows)
+	}
+
+	// A git whose `worktree remove` takes 2s, much longer than the deadline.
+	bin := t.TempDir()
+	script := "#!/bin/sh\nif [ \"$1\" = -C ] && [ \"$3\" = worktree ] && [ \"$4\" = remove ]; then sleep 2; fi\nexec '" + realGit + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil { // #nosec G306 -- test helper script must be executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	tidyApply(ctx, f.repo, rep, tidyOpts{worktrees: true, branches: true})
+	if el := time.Since(start); el > 1500*time.Millisecond {
+		t.Errorf("tidyApply took %s past its 300ms deadline: it waited on the in-flight removal", el)
+	}
+
+	var stalledPath string
+	for _, r := range rep.Rows {
+		if r.Verdict != tidyRemovable {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(r.Action, "failed: git worktree: ") && strings.Contains(r.Action, "still running"):
+			if stalledPath != "" {
+				t.Errorf("two removals started after the first stalled: %+v", rep.Rows)
+			}
+			stalledPath = r.Path
+		case strings.HasPrefix(r.Action, "kept: "):
+		default:
+			t.Errorf("%s Action=%q, want kept after the stall", r.name(), r.Action)
+		}
+	}
+	if stalledPath != wtA && stalledPath != wtB {
+		t.Fatalf("no row reported the in-flight removal: %+v", rep.Rows)
+	}
+	other := map[string]string{wtA: wtB, wtB: wtA}[stalledPath]
+
+	// The removal goes on and completes: nothing is left half-deleted.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		list := tgit(t, f.repo, "worktree", "list", "--porcelain")
+		_, statErr := os.Stat(stalledPath)
+		if os.IsNotExist(statErr) && !strings.Contains(list, stalledPath) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("in-flight removal of %s never finished (killed?): stat=%v\n%s", stalledPath, statErr, list)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("worktree %s was removed after the stall: %v", other, err)
+	}
 }

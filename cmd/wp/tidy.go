@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -159,7 +162,11 @@ func tidyGit(ctx context.Context, dir string, args ...string) (string, error) {
 func tidyGitEnv(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...) // #nosec G204 G702 -- fixed git subcommands; dir is the user's repo
 	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0"), env...)
-	cmd.WaitDelay = 2 * time.Second
+	// Cancelled, git gets SIGTERM first, as on Ctrl-C, so it removes the
+	// lock files it holds (packed-refs.lock, index.lock, ref locks); a SIGKILL
+	// would leave them behind and block later git commands in the repository.
+	cmd.Cancel = func() error { return tidyInterrupt(cmd.Process) }
+	cmd.WaitDelay = 5 * time.Second
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
@@ -169,6 +176,15 @@ func tidyGitEnv(ctx context.Context, dir string, env []string, args ...string) (
 		return "", fmt.Errorf("git %s: %w", args[0], err)
 	}
 	return strings.TrimRight(out.String(), "\n"), nil
+}
+
+// tidyInterrupt asks a cancelled git to stop the way Ctrl-C does (SIGTERM),
+// so it cleans up its lock files; Windows has no such signal, so it kills.
+func tidyInterrupt(p *os.Process) error {
+	if runtime.GOOS == "windows" {
+		return p.Kill()
+	}
+	return p.Signal(syscall.SIGTERM)
 }
 
 // tidyWorktree is one entry of git worktree list.
@@ -629,23 +645,88 @@ func (c *cli) tidyPulls(repo, state string) ([]tidyPR, error) {
 	return list.Pulls, nil
 }
 
-// tidyApplyOpTimeout bounds a single git command inside tidyApply so one hung
-// checkout/mount cannot stall a sweep indefinitely while still letting a
-// healthy in-flight worktree removal finish cleanly if the outer apply deadline
-// expires mid-operation.
-const tidyApplyOpTimeout = 2 * time.Minute
+// tidyApplyOpTimeout is how long tidyApply waits for one git command before it
+// stops waiting. It never kills the command: a `git worktree remove` cut off
+// mid-run leaves a half-deleted checkout and a killed ref update can leave a
+// stale lock file, so a command still running then is left to finish on its
+// own and the rest of that repository is kept for the next run. (A variable for
+// tests.)
+var tidyApplyOpTimeout = 2 * time.Minute
+
+// errTidyGitStillRunning is a git command tidyApply stopped waiting for; it was
+// not killed and goes on in the background.
+var errTidyGitStillRunning = errors.New("still running; left to finish on its own")
+
+// tidyGitUnkilled runs git in dir and waits until it exits, wait passes or ctx
+// is done, whichever comes first. It never signals git: if git is still running
+// when wp stops waiting it carries on by itself (its output goes to files, not
+// pipes, so it can't die of a closed pipe) and the error wraps
+// errTidyGitStillRunning.
+func tidyGitUnkilled(ctx context.Context, dir string, wait time.Duration, args ...string) (string, error) {
+	outF, err := os.CreateTemp("", "wp-tidy-out-*")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = outF.Close(); _ = os.Remove(outF.Name()) }()
+	errF, err := os.CreateTemp("", "wp-tidy-err-*")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = errF.Close(); _ = os.Remove(errF.Name()) }()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...) // #nosec G204 G702 -- fixed git subcommands; dir is the user's repo
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0")
+	cmd.Stdout, cmd.Stderr = outF, errF
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("git %s: %w", args[0], err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	var runErr error
+	select {
+	case runErr = <-done:
+	case <-timer.C:
+		return "", fmt.Errorf("git %s: %w (waited %s)", args[0], errTidyGitStillRunning, wait)
+	case <-ctx.Done():
+		return "", fmt.Errorf("git %s: %w (%v)", args[0], errTidyGitStillRunning, ctx.Err())
+	}
+	out, _ := os.ReadFile(outF.Name())  // #nosec G304 -- our own temp file
+	errb, _ := os.ReadFile(errF.Name()) // #nosec G304 -- our own temp file
+	if runErr != nil {
+		if msg := strings.TrimSpace(string(errb)); msg != "" {
+			return "", fmt.Errorf("git %s: %s", args[0], msg)
+		}
+		return "", fmt.Errorf("git %s: %w", args[0], runErr)
+	}
+	return strings.TrimRight(string(out), "\n"), nil
+}
 
 // tidyApply removes the removable rows. It never touches anything else, and
-// re-reads a branch's tip right before deleting it.
+// re-reads a branch's tip right before deleting it. ctx's deadline stops it
+// starting more work and stops it waiting on a git command, but never kills
+// one (see tidyGitUnkilled); the small lock reads and writes around a removal
+// are interrupted with SIGTERM at worst, which git cleans up after.
 func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
-	opBase := context.WithoutCancel(ctx)
+	// stalled is set once a git command was left running: the repository is
+	// mid-change, so nothing more is started in it.
+	stalled := ""
 	g := func(args ...string) (string, error) {
-		opCtx, cancel := context.WithTimeout(opBase, tidyApplyOpTimeout)
-		defer cancel()
-		return tidyGit(opCtx, dir, args...)
+		out, err := tidyGitUnkilled(ctx, dir, tidyApplyOpTimeout, args...)
+		if errors.Is(err, errTidyGitStillRunning) {
+			stalled = "git " + strings.Join(args[:min(2, len(args))], " ")
+		}
+		return out, err
+	}
+	lockCtx := func(base context.Context) (context.Context, context.CancelFunc) {
+		return context.WithTimeout(base, tidyApplyOpTimeout)
 	}
 	deleteBranch := func(r *tidyRow) string {
-		if tip, err := g("rev-parse", "--verify", "-q", "refs/heads/"+r.Branch); err != nil || tip != r.Tip {
+		tip, err := g("rev-parse", "--verify", "-q", "refs/heads/"+r.Branch)
+		if errors.Is(err, errTidyGitStillRunning) {
+			return "kept: " + err.Error()
+		}
+		if err != nil || tip != r.Tip {
 			return "kept: the branch moved since the scan"
 		}
 		if _, err := g("branch", "-D", "--", r.Branch); err != nil {
@@ -658,6 +739,10 @@ func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
 		if r.Verdict != tidyRemovable {
 			continue
 		}
+		if stalled != "" {
+			r.Action = "kept: an earlier " + stalled + " in this repository is still running"
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			r.Action = "kept: " + err.Error()
 			continue
@@ -668,7 +753,7 @@ func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
 				continue
 			}
 			if r.staleLock != "" {
-				opCtx, cancel := context.WithTimeout(opBase, tidyApplyOpTimeout)
+				opCtx, cancel := lockCtx(ctx)
 				_, err := unlockJudged(opCtx, dir, r.Path, r.staleLock)
 				cancel()
 				if err != nil {
@@ -680,7 +765,7 @@ func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
 		case r.Kind == "worktree":
 			release := func() {}
 			if r.staleLock != "" {
-				opCtx, cancel := context.WithTimeout(opBase, tidyApplyOpTimeout)
+				opCtx, cancel := lockCtx(ctx)
 				rel, common, err := holdReclaim(opCtx, dir)
 				if err == nil {
 					_, err = unlockHeld(opCtx, dir, common, r.Path, &r.staleLock)
@@ -696,13 +781,18 @@ func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
 				release = rel
 			}
 			if _, err := g("worktree", "remove", r.Path); err != nil {
-				if r.staleLock != "" {
-					opCtx, cancel := context.WithTimeout(opBase, tidyApplyOpTimeout)
+				if r.staleLock != "" && !errors.Is(err, errTidyGitStillRunning) {
+					// Put the lock back even past the deadline: it is what keeps
+					// the worktree safe from the next sweep.
+					opCtx, cancel := lockCtx(context.WithoutCancel(ctx))
 					relock(opCtx, dir, r.Path, r.staleLock)
 					cancel()
 				}
 				release()
 				r.Action = "failed: " + err.Error()
+				if errors.Is(err, errTidyGitStillRunning) {
+					r.Action += "; run wp tidy again once it has finished"
+				}
 				continue
 			}
 			release()
@@ -715,9 +805,15 @@ func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
 		}
 	}
 	if !o.noPrune {
-		if err := ctx.Err(); err != nil {
+		keep := ""
+		if stalled != "" {
+			keep = "an earlier " + stalled + " in this repository is still running"
+		} else if err := ctx.Err(); err != nil {
+			keep = err.Error()
+		}
+		if keep != "" {
 			for _, r := range prunedRows {
-				r.Action = "kept: " + err.Error()
+				r.Action = "kept: " + keep
 			}
 		} else if _, err := g("worktree", "prune"); err != nil {
 			for _, r := range prunedRows {
