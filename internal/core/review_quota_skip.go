@@ -428,6 +428,18 @@ func (s *Service) createRetroReviewTask(ctx context.Context, projectID, userID i
 	if projectID == 0 {
 		return 0, "", invalid("retrospective review task requires a project")
 	}
+	// A previous attempt may have created the task before recording
+	// retro_issue_id on review_quota_events; reuse it instead of duplicating.
+	marker := retroRoundMarker(review.id)
+	var prevID int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM issues WHERE project_id = ? AND description LIKE ? ORDER BY id LIMIT 1`,
+		projectID, "%"+marker+"%").Scan(&prevID); err == nil && prevID != 0 {
+		if key := s.issueKeyByID(ctx, prevID); key != "" {
+			return prevID, key, nil
+		}
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, "", err
+	}
 	owner, err := s.userByID(ctx, s.db.R, userID)
 	if err != nil {
 		return 0, "", err
@@ -470,6 +482,7 @@ func (s *Service) createRetroReviewTask(ctx context.Context, projectID, userID i
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Pre-ship adversarial review was skipped automatically because %s while Claude Code quota was nearing exhaustion (WP-1081).\n\n", quotaSkipTriggerPhrase(trigger))
+	b.WriteString(marker + "\n")
 	if review.key != "" && allPlain([]string{review.key}) {
 		fmt.Fprintf(&b, "- Original task: %s\n", review.key)
 	}
@@ -539,6 +552,12 @@ func (s *Service) createRetroReviewTask(ctx context.Context, projectID, userID i
 		}
 	}
 	return made.ID, made.Key, nil
+}
+
+// retroRoundMarker tags a retrospective review task with the review round it
+// was created for, so a retried skip finds it instead of filing a second one.
+func retroRoundMarker(roundID int64) string {
+	return fmt.Sprintf("<!-- wp-quota-skip-round:%d -->", roundID)
 }
 
 // linkQuotaSkipPR records the newly opened PR on any review_quota_events row
