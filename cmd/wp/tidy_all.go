@@ -32,12 +32,14 @@ const (
 	// tidyAllScanTimeout bounds scanning a single repository so one wedged
 	// checkout cannot hang the entire sweep.
 	tidyAllScanTimeout = 5 * time.Minute
-	// tidyAllApplyTimeout gives --apply its own generous budget per repository,
-	// separate from scanning, so large worktree removals are not starved.
-	tidyAllApplyTimeout = 10 * time.Minute
 	// tidyAllFetchTimeout bounds git fetch --prune per repository.
 	tidyAllFetchTimeout = 30 * time.Second
 )
+
+// tidyAllApplyTimeout gives --apply its own generous budget per repository,
+// separate from scanning, so large worktree removals are not starved. (A
+// variable for tests.)
+var tidyAllApplyTimeout = 10 * time.Minute
 
 type tidyAllOpts struct {
 	apply     bool

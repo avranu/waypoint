@@ -390,6 +390,14 @@ func TestTidyAllDryRunAndApply(t *testing.T) {
 			t.Errorf("dry-run removed %s: %v", p, err)
 		}
 	}
+	for repo, brs := range map[string][]string{alpha.repo: {"done-br", "done-wt"}, beta.repo: {"beta-wt-done", "sq-beta"}} {
+		have := "\n" + tgit(t, repo, "branch", "--format=%(refname:short)") + "\n"
+		for _, b := range brs {
+			if !strings.Contains(have, "\n"+b+"\n") {
+				t.Errorf("dry-run deleted branch %s in %s:%s", b, repo, have)
+			}
+		}
+	}
 
 	// 2. Dry-run JSON output.
 	var dryJSON tidyAllReport
@@ -441,6 +449,20 @@ func TestTidyAllDryRunAndApply(t *testing.T) {
 	}
 	if !strings.Contains(betaBranches, "\nmain\n") {
 		t.Errorf("beta main was deleted:%s", betaBranches)
+	}
+
+	// A second sweep finds nothing left to remove and leaves the kept alone.
+	again := mustTidyWP(t, "tidy", "--all", "--apply")
+	if !strings.Contains(again, "Total across 3 repositories: 0 removed") {
+		t.Errorf("second --all --apply:\n%s", again)
+	}
+	for _, p := range []string{wtAlphaDirty, wtAlphaLocked} {
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("second sweep removed kept worktree %s: %v", p, err)
+		}
+	}
+	if b := "\n" + tgit(t, alpha.repo, "branch", "--format=%(refname:short)") + "\n"; b != alphaBranches {
+		t.Errorf("second sweep changed alpha's branches:%s\nwas:%s", b, alphaBranches)
 	}
 
 	// 4. Not logged in emits one sweep-level note (not repeated per repo),
@@ -1258,5 +1280,61 @@ func TestTidyAllApplySummaryCountsKept(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("summary missing %q:\n%s", want, out)
 		}
+	}
+}
+
+// A sweep whose apply deadline passes while a removal is still running says
+// so for that repository and exits 1; the removal goes on and completes.
+func TestTidyAllApplyDeadline(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script as git")
+	}
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("no git")
+	}
+	useLaterTidyClock(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	projects := filepath.Join(base, "projects")
+	r := newTidyRepoAt(t, filepath.Join(projects, "slow"), filepath.Join(base, "origins", "slow.git"))
+	r.merge(t, "done")
+	wt := filepath.Join(projects, "slow-wt")
+	tgit(t, r.repo, "worktree", "add", "-q", wt, "done")
+
+	bin := t.TempDir()
+	script := "#!/bin/sh\nif [ \"$1\" = -C ] && [ \"$3\" = worktree ] && [ \"$4\" = remove ]; then sleep 2; fi\nexec '" + realGit + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil { // #nosec G306 -- test helper script must be executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", "")
+	t.Setenv("WAYPOINT_TOKEN", "")
+	t.Chdir(base)
+	old := tidyAllApplyTimeout
+	tidyAllApplyTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { tidyAllApplyTimeout = old })
+
+	out, errb, code := runTidyWP(t, "tidy", "--all", "--apply", projects)
+	if code != 1 {
+		t.Errorf("exit %d, want 1\n%s%s", code, out, errb)
+	}
+	for _, want := range []string{"error: apply timed out", "still running; left to finish on its own", "1 failed", "1 error"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if _, err := os.Stat(wt); os.IsNotExist(err) && !strings.Contains(tgit(t, r.repo, "worktree", "list"), wt) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the in-flight removal of %s never finished", wt)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }
