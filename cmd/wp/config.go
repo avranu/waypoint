@@ -166,6 +166,10 @@ type claim struct {
 	// any repo. An older claim has neither; its checkout is looked up (WP-162).
 	Checked bool   `json:"checked,omitempty"`
 	Top     string `json:"top,omitempty"`
+	// Branch is the git branch checked out when the task was taken, so a
+	// leftover claim does not match commits after switching to an unrelated
+	// branch (WP-2259).
+	Branch string `json:"branch,omitempty"`
 	// Session is the agent session that took it, so wp done finds it from
 	// another directory of that session (a worktree) too (WP-242).
 	Session string `json:"session,omitempty"`

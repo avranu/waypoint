@@ -39,10 +39,10 @@ const (
 	// keptSummaryFor: how long a summary waits for the task's next wp ship.
 	keptSummaryFor = 48 * time.Hour
 	// heldShipFor: how long a held pre-PR review branch stays remembered for
-	// a follow-up wp ship after review fixes are pushed; longer than
-	// keptSummaryFor so a review round spanning a weekend still resolves
-	// before expiring (WP-2259).
-	heldShipFor = 7 * 24 * time.Hour
+	// a follow-up wp ship after review fixes are pushed; matches claimMaxAge
+	// (7 days, claims.go) so held review state expires alongside stale claims
+	// (WP-2259).
+	heldShipFor = claimMaxAge
 )
 
 // shipEnd is one session's state of it.
@@ -159,9 +159,11 @@ func (c *cli) clearHeldShip(top, branch string) {
 	if k == "" || c.state.HeldShips[k] == nil {
 		return
 	}
-	_ = c.updateState(func(s *State) {
+	if err := c.updateState(func(s *State) {
 		delete(s.HeldShips, k)
-	})
+	}); err != nil && !c.asJSON && c.err != nil {
+		_, _ = fmt.Fprintf(c.err, "Warning: couldn't clear held ship for %s (%v)\n", branch, err)
+	}
 }
 
 func (c *cli) hasHeldShip(top, branch string, keys []string) bool {

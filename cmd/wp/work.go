@@ -269,7 +269,11 @@ func (c *cli) rememberClaim(keys ...string) {
 		return
 	}
 	if dir, err := os.Getwd(); err == nil {
-		cl := &claim{Key: keys[0], Agent: c.agentID(), Identity: c.agentHeader(), ClaimedAt: time.Now().UTC(), Checked: true, Top: checkoutOf(dir), Session: c.sessionID()}
+		branch := ""
+		if b, err := localGit("rev-parse", "--abbrev-ref", "HEAD"); err == nil && b != "" && b != "HEAD" {
+			branch = b
+		}
+		cl := &claim{Key: keys[0], Agent: c.agentID(), Identity: c.agentHeader(), ClaimedAt: time.Now().UTC(), Checked: true, Top: checkoutOf(dir), Branch: branch, Session: c.sessionID()}
 		_ = c.updateState(func(s *State) {
 			if s.Claims == nil {
 				s.Claims = map[string]*claim{}

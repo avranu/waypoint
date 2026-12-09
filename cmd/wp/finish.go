@@ -4,10 +4,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
@@ -279,7 +281,6 @@ func (c *cli) codeToShip(f prOpenFlags, keys []string) (bool, error) {
 	// unmatched commit may name another task.
 	subjects := ownCommitSubjects(base, branch)
 	if len(subjects) > 0 {
-		otherBranch := branchNamesOtherTask(branch, keys)
 		foreignCache := map[string]bool{}
 		isForeign := func(cand string) (bool, error) {
 			if v, ok := foreignCache[cand]; ok {
@@ -291,6 +292,10 @@ func (c *cli) codeToShip(f prOpenFlags, keys []string) (bool, error) {
 			}
 			foreignCache[cand] = v
 			return v, nil
+		}
+		otherBranch, err := branchNamesOtherTaskWith(branch, keys, isForeign)
+		if err != nil {
+			return false, err
 		}
 		matched, ok, err := matchCommitSubjectsWith(subjects, branch, keys, isForeign)
 		if err != nil {
@@ -305,7 +310,7 @@ func (c *cli) codeToShip(f prOpenFlags, keys []string) (bool, error) {
 			}
 		}
 		held := !allMatched && !otherBranch && !otherTask && c.hasHeldShip(top, branch, keys)
-		claimed := !allMatched && !held && !otherBranch && !otherTask && c.checkoutClaimsKeys(top, keys)
+		claimed := !allMatched && !held && !otherBranch && !otherTask && c.checkoutClaimsKeys(top, base, branch, keys)
 		if allMatched || held || claimed {
 			seen := map[string]bool{}
 			for _, k := range keys {
@@ -327,9 +332,11 @@ func (c *cli) codeToShip(f prOpenFlags, keys []string) (bool, error) {
 	return c.prOpenFrom(f, branch), nil
 }
 
-// isRealTask reports whether cand exists as a task on the server, so
-// foreign-project task keys (e.g. JH-12) disqualify a branch while technical
-// dash-number tokens (e.g. UTF-8, HTTP-2, SHA-256) do not (WP-2259).
+// isRealTask reports whether cand exists as a task visible to this caller on
+// the server, so foreign-project task keys (e.g. JH-12) disqualify a branch
+// while technical dash-number tokens (e.g. UTF-8, HTTP-2, SHA-256) do not
+// (WP-2259). Any non-404 error (including 403 when a token lacks issues:read)
+// fails closed rather than guessing.
 func (c *cli) isRealTask(cand string) (bool, error) {
 	if c == nil || c.server() == "" {
 		return false, nil
@@ -337,10 +344,6 @@ func (c *cli) isRealTask(cand string) (bool, error) {
 	if _, err := c.call("GET", "/api/v1/issues/"+esc(cand), nil); err != nil {
 		if isNotFound(err) {
 			return false, nil
-		}
-		var ae *apiError
-		if errors.As(err, &ae) && ae.status == http.StatusForbidden {
-			return true, nil
 		}
 		return false, fmt.Errorf("can't tell whether %s is another task, so nothing was shipped or finished (%w); run this again, or --no-ship finishes without these commits", cand, err)
 	}
@@ -364,17 +367,32 @@ func ownCommitSubjects(base, branch string) []string {
 	return strings.Split(strings.TrimSpace(out), "\n")
 }
 
-// branchNamesOtherTask says whether branch carries any task-key token outside
-// keys (matching both same-project and cross-project branch names like
-// wp-1-work or jh-12-work, while returning false for generic branches like
-// t3/<hash>, misc-work, or fix-cap).
-func branchNamesOtherTask(branch string, keys []string) bool {
-	for _, bk := range extractKeys(branch) {
-		if !slices.ContainsFunc(keys, func(k string) bool { return sameKey(k, bk) }) {
-			return true
+// branchNamesOtherTaskWith says whether branch carries a task key outside
+// keys. Any key sharing a project prefix with keys counts immediately; a token
+// with another prefix counts when isForeign confirms it is a real task (so
+// cross-project branch names like jh-12-work stay strict while technical
+// branch names like t3/fix-utf-8 remain generic). When isForeign is nil, any
+// extracted key outside keys counts.
+func branchNamesOtherTaskWith(branch string, keys []string, isForeign func(string) (bool, error)) (bool, error) {
+	prefixes := map[string]bool{}
+	for _, k := range keys {
+		if p := keyPrefix(k); p != "" {
+			prefixes[p] = true
 		}
 	}
-	return false
+	for _, bk := range extractKeys(branch) {
+		if slices.ContainsFunc(keys, func(k string) bool { return sameKey(k, bk) }) {
+			continue
+		}
+		if prefixes[keyPrefix(bk)] || isForeign == nil {
+			return true, nil
+		}
+		other, err := isForeign(bk)
+		if err != nil || other {
+			return other, err
+		}
+	}
+	return false, nil
 }
 
 // commitsAllName says whether the commits this branch would ship, not ones it
@@ -409,7 +427,10 @@ func matchCommitSubjectsWith(subjects []string, branch string, keys []string, is
 	if len(keys) == 0 || len(subjects) == 0 {
 		return nil, false, nil
 	}
-	strict := branchNamesOtherTask(branch, keys)
+	strict, err := branchNamesOtherTaskWith(branch, keys, isForeign)
+	if err != nil {
+		return nil, false, err
+	}
 	seen := map[string]bool{}
 	var matched []string
 	for _, subject := range subjects {
@@ -462,31 +483,51 @@ func subjectsNameOtherKeyWith(subjects []string, keys []string, branch string, i
 }
 
 // checkoutClaimsKeys reports whether this git checkout (including claims taken
-// in any subdirectory of top) holds the exact set of keys.
-func (c *cli) checkoutClaimsKeys(top string, keys []string) bool {
+// in any subdirectory of top) holds a fresh claim (within claimMaxAge) for the
+// exact set of keys that matches branch (taken on branch, on base's default
+// branch before switching, or without a recorded branch).
+func (c *cli) checkoutClaimsKeys(top, base, branch string, keys []string) bool {
 	if top == "" || len(keys) == 0 {
 		return false
 	}
+	baseBranch := strings.TrimPrefix(base, "origin/")
 	var claimed []string
 	for dir, cl := range c.state.Claims {
-		if cl != nil && cl.top(dir) == top {
-			claimed = addKeys(claimed, cl.keys()...)
+		if cl == nil || cl.top(dir) != top {
+			continue
 		}
+		if !cl.ClaimedAt.IsZero() && time.Since(cl.ClaimedAt) > claimMaxAge {
+			continue
+		}
+		if cl.Branch != "" && cl.Branch != branch && cl.Branch != baseBranch {
+			return false
+		}
+		claimed = addKeys(claimed, cl.keys()...)
 	}
 	return sameKeySet(claimed, keys)
 }
 
+// keyTokenRE matches the same 2..10-char project prefix + issue number shape
+// as branchKeyRE (cmd/wp/pr_open.go) and internal/core/projects.go keyRE.
 var keyTokenRE = lazyre.New(`(?i)[A-Z][A-Z0-9]{1,9}-[0-9]+`)
 
-// extractKeys returns all task-key-shaped tokens (PREFIX-NUM) in text that are
-// not embedded inside larger alphanumeric words, upper-cased.
+// extractKeys returns all task-key-shaped tokens (PREFIX-NUM) in text bounded
+// by non-letter, non-digit Unicode runes, upper-cased.
 func extractKeys(text string) []string {
 	low := strings.ToLower(text)
 	var out []string
 	for _, loc := range keyTokenRE.FindAllStringIndex(low, -1) {
 		start, end := loc[0], loc[1]
-		before := start == 0 || !isAlnum(low[start-1])
-		after := end == len(low) || !isAlnum(low[end])
+		before := start == 0
+		if !before {
+			r, _ := utf8.DecodeLastRuneInString(low[:start])
+			before = !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		}
+		after := end == len(low)
+		if !after {
+			r, _ := utf8.DecodeRuneInString(low[end:])
+			after = !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		}
 		if before && after {
 			out = append(out, strings.ToUpper(low[start:end]))
 		}
@@ -502,13 +543,6 @@ func keyPrefix(k string) string {
 	return strings.TrimRight(k, "0123456789")
 }
 
-// namesOtherKey says whether subject names a task key outside keys sharing a
-// project prefix with keys or with a key in branch.
-func namesOtherKey(subject string, keys []string, branch string) bool {
-	other, _ := namesOtherKeyWith(subject, keys, branch, nil)
-	return other
-}
-
 // namesOtherKeyWith checks whether subject names a task key outside keys: any
 // key sharing a project prefix with keys or branch always counts; a token with
 // another prefix counts when isForeign confirms it is a real task on the
@@ -521,9 +555,11 @@ func namesOtherKeyWith(subject string, keys []string, branch string, isForeign f
 			prefixes[p] = true
 		}
 	}
-	for _, bk := range extractKeys(branch) {
-		if p := keyPrefix(bk); p != "" {
-			prefixes[p] = true
+	if isForeign == nil {
+		for _, bk := range extractKeys(branch) {
+			if p := keyPrefix(bk); p != "" {
+				prefixes[p] = true
+			}
 		}
 	}
 	for _, cand := range extractKeys(subject) {
