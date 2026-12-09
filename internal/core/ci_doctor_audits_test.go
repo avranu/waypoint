@@ -179,7 +179,31 @@ func TestCIDoctorStrandedAudits(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// 4. Reused branch name: older PR closed 2h ago, audit (no to_sha) created later -> MUST flag.
+	_ = mkPR(808, "feat-reused", "closed", "9998888", 2*time.Hour, false)
+	wantReused := mkAudit(auditSpec{
+		target: "branch", ref: "feat-reused", status: AuditDone, finished: -50 * time.Minute,
+	})
+	addFinding(wantReused, 1, "high", "open", 0)
+
 	// --- EXCLUSIONS ---
+
+	// E0a. Audit handed over to an open PR (target stays 'branch', pr_id set) -> MUST NOT flag.
+	handedPR := mkPR(809, "feat-handed", "open", "7776666", 60*time.Minute, false)
+	exclHanded := mkAudit(auditSpec{
+		target: "branch", ref: "feat-handed", prID: handedPR, prNumber: 809, status: AuditDone, finished: -60 * time.Minute,
+	})
+	addFinding(exclHanded, 1, "high", "open", 0)
+
+	// E0b. Ended owner, but a different session on the branch (last_seen 45m) holds a ship wait -> MUST NOT flag.
+	sessOwnerGone := mkSession("cli-owner-gone", SessionEnded, "feat-other-poll", 60*time.Minute, true)
+	sessOtherPoll := mkSession("cli-other-poll", SessionWaiting, "feat-other-poll", 45*time.Minute, false)
+	endOtherWait := be.s.openShipWait(sessOtherPoll, 998)
+	t.Cleanup(endOtherWait)
+	exclOtherPoll := mkAudit(auditSpec{
+		target: "branch", ref: "feat-other-poll", status: AuditDone, sessionID: sessOwnerGone, finished: -60 * time.Minute,
+	})
+	addFinding(exclOtherPoll, 1, "high", "open", 0)
 
 	// E1. Active owning session < 30m ago (10m) -> MUST NOT flag.
 	sessActive := mkSession("cli-active", SessionWorking, "feat-active-sess", 10*time.Minute, false)
@@ -452,7 +476,7 @@ func TestCIDoctorStrandedAudits(t *testing.T) {
 			got = append(got, f)
 		}
 	}
-	wantIDs := []int64{wantRoundAudit, wantManualExact30m, wantStageAudit}
+	wantIDs := []int64{wantRoundAudit, wantManualExact30m, wantStageAudit, wantReused}
 	if len(got) != len(wantIDs) {
 		t.Fatalf("got %d stranded_audit findings, want %d (%v):\n%+v", len(got), len(wantIDs), wantIDs, got)
 	}

@@ -118,6 +118,7 @@ func (s *Service) doctorStrandedAudits(ctx context.Context, actor *Actor, now ti
 		FROM code_audits a
 		WHERE a.status = ?
 		  AND a.requeued_as IS NULL
+		  AND a.pr_id IS NULL
 		  AND a.purpose NOT IN (?, ?)
 		  AND (a.target = 'branch' OR (a.purpose IN (?, ?, ?) AND a.pr_id IS NULL))
 		  AND coalesce(a.finished_at, a.created_at) >= ?
@@ -455,7 +456,7 @@ func (s *Service) strandedAuditPRDoneOrActive(ctx context.Context, a strandedAud
 		if m.state == "merged" || m.state == "closed" || m.superseded {
 			// Skip an older closed/merged PR from a prior reuse of the same
 			// branch name when the audit clearly ran later on a different commit.
-			if m.endedMS > 0 && m.endedMS < a.createdAt && a.toSHA != "" && m.headSHA != "" && !kernel.SameSHA(m.headSHA, a.toSHA) {
+			if m.endedMS > 0 && m.endedMS < a.createdAt && !(a.toSHA != "" && m.headSHA != "" && kernel.SameSHA(m.headSHA, a.toSHA)) {
 				continue
 			}
 			hasClosedOrMerged = true
@@ -631,31 +632,27 @@ func (s *Service) strandedAuditSessionIdle(ctx context.Context, a strandedAuditR
 	}
 
 	// Also exclude if another live session has picked up the same branch or issue
-	// within the idle threshold.
-	cutoffMS := now.Add(-doctorStrandedAuditIdle).UnixMilli()
+	// within the idle threshold (last_seen, delivered ship news, or held ship wait).
 	if branch != "" {
-		var live int
-		err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions
-			WHERE ended_at IS NULL AND state != ? AND last_seen_at > ?
-			  AND repo = ? COLLATE NOCASE AND branch = ?`,
-			SessionEnded, cutoffMS, a.repo, branch).Scan(&live)
+		live, err := s.strandedAuditLiveSession(ctx, `SELECT id, last_seen_at FROM agent_sessions
+			WHERE ended_at IS NULL AND state != ? AND repo = ? COLLATE NOCASE AND branch = ?`, now,
+			SessionEnded, a.repo, branch)
 		if err != nil {
 			return time.Time{}, false, "", err
 		}
-		if live > 0 {
+		if live {
 			return time.Time{}, true, "", nil
 		}
 	}
 	if issueID != 0 {
-		var live int
-		err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions x
-			WHERE x.ended_at IS NULL AND x.state != ? AND x.last_seen_at > ?
-			  AND (x.issue_id = ? OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = x.id AND r.issue_id = ? AND r.ended_at IS NULL))`,
-			SessionEnded, cutoffMS, issueID, issueID).Scan(&live)
+		live, err := s.strandedAuditLiveSession(ctx, `SELECT x.id, x.last_seen_at FROM agent_sessions x
+			WHERE x.ended_at IS NULL AND x.state != ?
+			  AND (x.issue_id = ? OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = x.id AND r.issue_id = ? AND r.ended_at IS NULL))`, now,
+			SessionEnded, issueID, issueID)
 		if err != nil {
 			return time.Time{}, false, "", err
 		}
-		if live > 0 {
+		if live {
 			return time.Time{}, true, "", nil
 		}
 	}
@@ -670,4 +667,43 @@ func (s *Service) strandedAuditSessionIdle(ctx context.Context, a strandedAuditR
 	default:
 		return idleSince, false, "no owning session activity recorded", nil
 	}
+}
+
+// strandedAuditLiveSession runs a query returning (session id, last_seen_at) and
+// reports whether any session is polling (held ship wait) or was active or
+// delivered ship news within doctorStrandedAuditIdle.
+func (s *Service) strandedAuditLiveSession(ctx context.Context, query string, now time.Time, args ...any) (bool, error) {
+	rows, err := s.db.R.QueryContext(ctx, query, args...)
+	if err != nil {
+		return false, err
+	}
+	type sess struct{ id, seen int64 }
+	var list []sess
+	for rows.Next() {
+		var x sess
+		if err := rows.Scan(&x.id, &x.seen); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		list = append(list, x)
+	}
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return false, err
+	}
+	cutoffMS := now.Add(-doctorStrandedAuditIdle).UnixMilli()
+	for _, x := range list {
+		if x.seen > cutoffMS || s.shipWaits.anyHeld(x.id, now) {
+			return true, nil
+		}
+		var delivered sql.NullInt64
+		if err := s.db.R.QueryRowContext(ctx, `SELECT max(delivered_at) FROM session_messages WHERE session_id = ? AND delivered_at IS NOT NULL`, x.id).Scan(&delivered); err != nil {
+			return false, err
+		}
+		if delivered.Valid && delivered.Int64 > cutoffMS {
+			return true, nil
+		}
+	}
+	return false, nil
 }
