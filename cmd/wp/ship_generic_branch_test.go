@@ -514,9 +514,12 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 		t.Errorf("stacked child after --no-ff parent update didn't ship (+%d opened):\n%s", openedSince(before), out)
 	}
 
-	// 23. Safety (3609.2 / 3596.5): a branch named for a foreign task the caller
-	// cannot see (404, e.g. RoleNone project SEC-42) must stay strict so an
-	// unkeyed commit cannot ship it under another task.
+	// 23. Safety (3609.2 / 3596.5): a branch named for a task the server answers
+	// 404 for must stay strict so an unkeyed commit cannot ship it under another
+	// task. SEC-42 doesn't exist here; the server answers a task in a project the
+	// caller has no role in with the same 404, so the CLI can't tell the two
+	// apart and this covers both. (A RoleNone project can't be set up in this
+	// test: its user is an admin.)
 	before = len(fg.created)
 	hiddenForeignBranch := task("Invisible foreign branch guard")
 	pushedBranch("sec-42-work", "Add parser", "Fix typo ("+hiddenForeignBranch+")")

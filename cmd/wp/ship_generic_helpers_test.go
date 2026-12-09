@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -508,31 +509,54 @@ func TestBranchPullLookupsFailClosed(t *testing.T) {
 	}
 }
 
-// A checkout with no remote and no --repo still has its branch's pull requests
-// looked up, in any repo, so a plain wp ship of an unkeyed branch there neither
-// fails nor finishes its task with the commits left behind, and a merged pull
-// request counts only when its head is this HEAD's history (3831.1).
+// A checkout with no remote and no --repo can't tell its repo, so its branch's
+// pull requests are looked up in any repo for the one question where a wrong
+// yes is safe (is one open: the commits then go to wp pr open), and never for
+// the one where it isn't (was one merged: the task would finish with its
+// commits left behind). A plain wp ship of an unkeyed branch there still
+// neither fails nor ships (3831.1); a same-named branch merged in another repo,
+// even at a descendant of this HEAD (a fork, mirror or second clone), doesn't
+// make this checkout's commits look merged (3914.1); and a full list of open
+// pull requests from the branch answers "open" rather than failing (3914.2).
 func TestCodeToShipWithNoRemote(t *testing.T) {
 	tempRepo(t)
 	t.Setenv("WAYPOINT_PROJECT", "")
 	gitDo(t, "checkout", "-q", "-b", "feature")
 	gitDo(t, "commit", "-q", "--allow-empty", "-m", "Tidy up")
 	head := gitDo(t, "rev-parse", "HEAD")
+	gitDo(t, "commit", "-q", "--allow-empty", "-m", "Later work elsewhere")
+	descendant := gitDo(t, "rev-parse", "HEAD")
+	gitDo(t, "reset", "-q", "--hard", head)
 	var mode atomic.Value
 	mode.Store("")
+	var mergedAsked atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
+		if r.URL.Path == "/api/v1/issues/WP-1" {
+			_, _ = w.Write([]byte(`{"key":"WP-1","status":{"category":"in_progress"}}`))
+			return
+		}
 		if r.URL.Path != "/api/v1/pulls" || q.Has("repo") || q.Get("head") != "feature" {
 			http.Error(w, `{"error":"unexpected query"}`, http.StatusBadRequest)
 			return
 		}
+		if q.Get("state") == "merged" {
+			mergedAsked.Store(true)
+		}
+		m := mode.Load().(string)
 		switch {
-		case mode.Load().(string) == "open" && q.Get("state") == "open":
+		case m == "open" && q.Get("state") == "open":
 			_, _ = w.Write([]byte(`{"pulls":[{"repo":"me/app","head_ref":"feature"}]}`))
-		case mode.Load().(string) == "merged-here" && q.Get("state") == "merged":
-			_, _ = w.Write([]byte(`{"pulls":[{"repo":"me/app","head_ref":"feature","head_sha":"` + head + `"}]}`))
-		case mode.Load().(string) == "merged-elsewhere" && q.Get("state") == "merged":
-			_, _ = w.Write([]byte(`{"pulls":[{"repo":"me/other","head_ref":"feature","head_sha":"0123456789abcdef0123456789abcdef01234567"}]}`))
+		case m == "open-full" && q.Get("state") == "open":
+			rows := make([]string, prMaxList)
+			for i := range rows {
+				rows[i] = `{"repo":"me/fork` + strconv.Itoa(i) + `","head_ref":"feature"}`
+			}
+			_, _ = w.Write([]byte(`{"pulls":[` + strings.Join(rows, ",") + `]}`))
+		case m == "merged-descendant" && q.Get("state") == "merged":
+			_, _ = w.Write([]byte(`{"pulls":[{"repo":"me/other","head_ref":"feature","head_sha":"` + descendant + `"}]}`))
+		case m == "merged-here" && q.Get("state") == "merged":
+			_, _ = w.Write([]byte(`{"pulls":[{"repo":"me/other","head_ref":"feature","head_sha":"` + head + `"}]}`))
 		default:
 			_, _ = w.Write([]byte(`{"pulls":[]}`))
 		}
@@ -548,12 +572,30 @@ func TestCodeToShipWithNoRemote(t *testing.T) {
 	if ship, err := c.codeToShip(f, []string{"WP-1"}); err != nil || !ship {
 		t.Errorf("no remote, open pull request from the branch: want it shipped, got %v, %v", ship, err)
 	}
-	mode.Store("merged-here")
-	if merged, err := c.prMergedFrom(f, "feature"); err != nil || !merged {
-		t.Errorf("no remote, merged at HEAD: want merged, got %v, %v", merged, err)
+	mode.Store("open-full")
+	if open, err := c.prOpenFrom(f, "feature"); err != nil || !open {
+		t.Errorf("no remote, a full list of open pull requests from the branch: want open, got %v, %v", open, err)
 	}
-	mode.Store("merged-elsewhere")
-	if merged, err := c.prMergedFrom(f, "feature"); err != nil || merged {
-		t.Errorf("no remote, another repo's merge not in this history: want not merged, got %v, %v", merged, err)
+	for _, m := range []string{"merged-here", "merged-descendant"} {
+		mode.Store(m)
+		mergedAsked.Store(false)
+		if merged, err := c.prMergedFrom(f, "feature"); err != nil || merged {
+			t.Errorf("%s: no remote, so no merge is this checkout's: want not merged, got %v, %v", m, merged, err)
+		}
+		if mergedAsked.Load() {
+			t.Errorf("%s: no remote, so merged pull requests shouldn't be asked for in any repo", m)
+		}
+	}
+
+	// The audit's case end to end: a commit naming the task, the task open,
+	// and another repo's same-named branch merged at a descendant of HEAD.
+	gitDo(t, "commit", "-q", "--allow-empty", "-m", "Fix it (WP-1)")
+	head = gitDo(t, "rev-parse", "HEAD")
+	gitDo(t, "commit", "-q", "--allow-empty", "-m", "Later work elsewhere")
+	descendant = gitDo(t, "rev-parse", "HEAD")
+	gitDo(t, "reset", "-q", "--hard", head)
+	mode.Store("merged-descendant")
+	if ship, err := c.codeToShip(f, []string{"WP-1"}); err != nil || !ship {
+		t.Errorf("no remote, task's commits, another repo's merge: want them shipped, got %v, %v", ship, err)
 	}
 }

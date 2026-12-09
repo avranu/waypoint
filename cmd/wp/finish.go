@@ -886,27 +886,39 @@ type branchPull struct {
 	HeadSHA string `json:"head_sha"`
 }
 
-// branchPulls lists the pull requests from branch in this repo in state
-// (open or merged), whatever their age: the server's head filter has no
-// period. The repo is the one --repo names, else this checkout's remote. With
-// neither (no remote, or one that names no owner/name) it is the branch's pull
-// requests in any repo, within the project -p or the environment picks when
-// there is one, as before WP-2259: an open one only sends the commits to wp pr
-// open, which needs the repo anyway, and prMergedFrom counts a merged one only
-// when its head is this HEAD's history. A lookup that fails or comes back as
-// long as the server's list goes is an error: whether the branch has a pull
-// request decides between shipping it and finishing without one, and either
-// guess can leave work unshipped or ship it twice (WP-2259). No server: none.
-func (c *cli) branchPulls(f prOpenFlags, branch, state string) ([]branchPull, error) {
-	if c == nil || c.server() == "" {
-		return nil, nil
-	}
-	repo := ""
+// The two questions wp ship asks about a branch's pull requests are wrong in
+// opposite directions, so they take a checkout whose repo can't be told
+// differently (WP-2259):
+//   - prOpenFrom: a wrong "open" only sends the commits on to wp pr open,
+//     which ships them or stops for want of a repo. With no repo it asks about
+//     the branch in any repo (within the project, when one is known).
+//   - prMergedFrom: a wrong "merged" leaves the commits unshipped while the
+//     task finishes Done, the outcome WP-2259 exists to stop. Only a merge in
+//     this repo counts: HEAD's ancestry can't tell a fork, mirror or second
+//     clone apart, so with no repo nothing counts as merged.
+
+// pullRepo is the repo a branch here opens pull requests in: the one --repo
+// names, else this checkout's remote; "" when neither tells (no remote, or
+// one that names no owner/name).
+func pullRepo(f prOpenFlags) string {
 	if f.repo != nil {
-		repo = strings.TrimSpace(*f.repo)
+		if r := strings.TrimSpace(*f.repo); r != "" {
+			return r
+		}
 	}
-	if repo == "" {
-		repo, _ = gitRepoHere()
+	r, _ := gitRepoHere()
+	return r
+}
+
+// branchPulls lists the pull requests from branch in state (open or merged)
+// whatever their age, the server's head filter having no period: in repo, or
+// in any repo within the project -p or the environment picks when repo is "".
+// full says the list came back as long as the server's goes, so one may be
+// missing. A lookup that fails is an error, as is one it can't read. No
+// server: none.
+func (c *cli) branchPulls(f prOpenFlags, branch, state, repo string) (pulls []branchPull, full bool, err error) {
+	if c == nil || c.server() == "" {
+		return nil, false, nil
 	}
 	q := url.Values{"head": {branch}, "state": {state}, "days": {"366"}}
 	if repo != "" {
@@ -918,30 +930,42 @@ func (c *cli) branchPulls(f prOpenFlags, branch, state string) ([]branchPull, er
 	}
 	raw, err := c.call("GET", "/api/v1/pulls?"+q.Encode(), nil)
 	if err != nil {
-		return nil, fmt.Errorf("can't tell whether %s has a %s pull request, so nothing was shipped or finished (%w); run this again, or --no-ship finishes without these commits", branch, state, err)
+		return nil, false, fmt.Errorf("can't tell whether %s has a %s pull request, so nothing was shipped or finished (%w); run this again, or --no-ship finishes without these commits", branch, state, err)
 	}
 	var list struct {
 		Pulls []branchPull `json:"pulls"`
 	}
 	if err := jsonInto(raw, &list); err != nil {
-		return nil, fmt.Errorf("can't read %s pull requests for %s, so nothing was shipped or finished (%w); run this again, or --no-ship finishes without these commits", state, branch, err)
+		return nil, false, fmt.Errorf("can't read %s pull requests for %s, so nothing was shipped or finished (%w); run this again, or --no-ship finishes without these commits", state, branch, err)
 	}
-	if len(list.Pulls) >= prMaxList {
-		return nil, fmt.Errorf("the server listed %d %s pull requests for %s, its most, so one from this branch may be missing; nothing was shipped or finished (update the Waypoint server, or --no-ship finishes without these commits)", len(list.Pulls), state, branch)
-	}
-	var out []branchPull
 	for _, p := range list.Pulls {
 		if p.HeadRef == branch && (repo == "" || strings.EqualFold(p.Repo, repo)) {
-			out = append(out, p)
+			pulls = append(pulls, p)
 		}
 	}
-	return out, nil
+	return pulls, len(list.Pulls) >= prMaxList, nil
 }
 
-// prOpenFrom says whether a pull request is open from branch in this repo.
+// prListFull is the error for a list of pull requests that may have left out
+// the one deciding whether the branch ships.
+func prListFull(branch, state string) error {
+	return fmt.Errorf("the server listed %d %s pull requests for %s, its most, so one from this branch may be missing; nothing was shipped or finished (update the Waypoint server, or --no-ship finishes without these commits)", prMaxList, state, branch)
+}
+
+// prOpenFrom says whether a pull request is open from branch in this repo, or
+// in any repo when this checkout's can't be told (see above). Any one listed
+// answers it, however long the list; a full list with none is an error.
 func (c *cli) prOpenFrom(f prOpenFlags, branch string) (bool, error) {
-	pulls, err := c.branchPulls(f, branch, "open")
-	return len(pulls) > 0, err
+	pulls, full, err := c.branchPulls(f, branch, "open", pullRepo(f))
+	switch {
+	case err != nil:
+		return false, err
+	case len(pulls) > 0:
+		return true, nil
+	case full:
+		return false, prListFull(branch, "open")
+	}
+	return false, nil
 }
 
 // prMergedFrom says whether this branch already had a pull request merged in
@@ -951,10 +975,21 @@ func (c *cli) prOpenFrom(f prOpenFlags, branch string) (bool, error) {
 // rebased/amended histories not descending into the merged head still ship;
 // WP-2259). A merged pull request with no head recorded proves nothing about
 // this HEAD (a reused name like "work"), and a HEAD it can't read is an error.
+// With no repo to ask about, none was merged (see above).
 func (c *cli) prMergedFrom(f prOpenFlags, branch string) (bool, error) {
-	pulls, err := c.branchPulls(f, branch, "merged")
-	if err != nil || len(pulls) == 0 {
+	repo := pullRepo(f)
+	if repo == "" {
+		return false, nil
+	}
+	pulls, full, err := c.branchPulls(f, branch, "merged", repo)
+	if err != nil {
 		return false, err
+	}
+	if full {
+		return false, prListFull(branch, "merged")
+	}
+	if len(pulls) == 0 {
+		return false, nil
 	}
 	headSHA, err := localGit("rev-parse", "HEAD")
 	headSHA = strings.TrimSpace(headSHA)
