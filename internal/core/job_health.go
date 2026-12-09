@@ -423,12 +423,11 @@ func (s *Service) CheckJobHealth(ctx context.Context) {
 	var staleCleared int64
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		staleCleared = 0
-		if err := clearProblemsOver(ctx, t, now); err != nil {
+		var err error
+		if staleCleared, err = clearStaleProblems(ctx, t, now); err != nil {
 			return err
 		}
-		var err error
-		staleCleared, err = clearStaleProblems(ctx, t, now)
-		return err
+		return clearProblemsOver(ctx, t, now)
 	}); err != nil {
 		if ctx.Err() == nil {
 			s.log.ErrorContext(ctx, "check job health", "err", err)
@@ -440,8 +439,11 @@ func (s *Service) CheckJobHealth(ctx context.Context) {
 	}
 	var toldProblems bool
 	var autoAcked, autoUnacked int
+	var deferredLastMS int64
+	var deferredRemaining time.Duration
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
 		toldProblems, autoAcked, autoUnacked = false, 0, 0
+		deferredLastMS, deferredRemaining = 0, 0
 		over, err := problemsRecovered(ctx, t)
 		if err != nil {
 			return err
@@ -455,7 +457,7 @@ func (s *Service) CheckJobHealth(ctx context.Context) {
 		}
 		var persistent []string
 		var reminded []int64
-		canTell, err := s.canSendProblemNotice(ctx, t, now)
+		canTell, remaining, lastMS, err := s.canSendProblemNotice(ctx, t, now)
 		if err != nil {
 			return err
 		}
@@ -463,6 +465,14 @@ func (s *Service) CheckJobHealth(ctx context.Context) {
 			persistent, reminded, err = problemsToTell(ctx, t, now)
 			if err != nil {
 				return err
+			}
+		} else {
+			pending, err := hasPendingPersistentProblems(ctx, t, now)
+			if err != nil {
+				return err
+			}
+			if pending {
+				deferredLastMS, deferredRemaining = lastMS, remaining
 			}
 		}
 		if autoAcked, err = autoAckPermanentProblems(ctx, t, now, reminded); err != nil {
@@ -486,6 +496,9 @@ func (s *Service) CheckJobHealth(ctx context.Context) {
 	if err == nil {
 		if toldProblems {
 			s.markProblemNoticeSent(now)
+		}
+		if deferredRemaining > 0 {
+			s.logNoticeDeferralOnce(ctx, deferredLastMS, deferredRemaining)
 		}
 		if autoAcked > 0 {
 			s.log.InfoContext(ctx, "job health: auto-acked permanent problems", "count", autoAcked)
@@ -531,10 +544,15 @@ func (s *Service) warnNoAdmin(ctx context.Context, now time.Time) {
 // does not count as quiet (away_ms): a problem told of before a long stop is
 // still open after it.
 func clearProblemsOver(ctx context.Context, t *tx, now time.Time) error {
+	// #nosec G202 -- problemPeriodGapSQL is a package constant
 	_, err := t.ExecContext(ctx, `UPDATE job_problems SET cleared_at = ?1
 		WHERE cleared_at IS NULL
-		AND last_at + away_ms < ?1 - max(?2, 4 * coalesce((SELECT period_ms FROM job_health j WHERE j.name = job_problems.source), 0))
-		AND NOT EXISTS (SELECT 1 FROM job_health j WHERE j.name = job_problems.source AND j.period_ms = 0)`,
+		AND id IN (
+			SELECT p.id FROM job_problems p LEFT JOIN job_health j ON j.name = p.source
+			WHERE p.cleared_at IS NULL
+			AND p.last_at + p.away_ms < ?1 - max(?2, `+problemPeriodGapSQL+`)
+			AND (j.name IS NULL OR j.period_ms != 0)
+		)`,
 		now.UnixMilli(), problemGap.Milliseconds())
 	return err
 }

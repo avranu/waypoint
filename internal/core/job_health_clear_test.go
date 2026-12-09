@@ -1,9 +1,11 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +41,8 @@ func TestIsPermanentProblem(t *testing.T) {
 		{"repository not found", "repo sync failed", `repo=acme/missing err="repository not found"`, true},
 		{"http 500", "repo sync failed", `repo=acme/app err="HTTP 500 Internal Server Error"`, false},
 		{"http 500 quoting 404", "repo sync failed", `repo=acme/app err="HTTP 500 Internal Server Error: upstream returned 404 Not Found"`, false},
+		{"bare 500 quoting 404", "repo sync failed", `repo=acme/app err="upstream returned 500: 404 Not Found"`, false},
+		{"benign id=500 with 404", "repo sync failed", `repo=Assistant/Tools id=500 err="HTTP 404 Not Found"`, true},
 		{"http 502 quoting 404", "repo sync failed", `repo=acme/app err="HTTP 502 Bad Gateway (404 Not Found)"`, false},
 		{"timeout quoting 404", "repo sync failed", `repo=acme/app err="context deadline exceeded checking 404 Not Found"`, false},
 		{"http 502", "repo sync failed", `repo=acme/app err="HTTP 502 Bad Gateway"`, false},
@@ -388,12 +392,27 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 		t.Errorf("3525.6: human unack was reversed by next CheckJobHealth: %+v", p)
 	}
 
-	// Pre-existing permanent 404 streak already reminded on a prior pass
-	// (alerted_at >= 7d into streak) auto-acks immediately on upgrade.
+	// Pre-existing permanent 404 streak that ALREADY received a 7-day reminder
+	// notification auto-acks immediately on upgrade; one whose first alert
+	// landed 7d into the streak (e.g., weekly job) with its 7d reminder due and
+	// withheld by cooldown must NOT be auto-acked early (3561.1).
 	now := e.clockNow()
 	e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, detail, alerted_at)
 		VALUES ('forge sync', 'repo sync failed', 'legacy/missing', 'warn', ?, ?, 512, ?, 512, 'repo=legacy/missing err="HTTP 404 Not Found"', ?)`,
 		now.Add(-15*24*time.Hour).UnixMilli(), now.UnixMilli(), now.Add(-15*24*time.Hour).UnixMilli(), now.Add(-2*24*time.Hour).UnixMilli())
+	legacy := e.problemOf("forge sync", "repo sync failed", "legacy/missing")
+	if legacy == nil {
+		t.Fatal("missing legacy/missing row")
+	}
+	e.exec(`INSERT INTO notifications(user_id, kind, title, body, created_at) VALUES (?, ?, 'reminder', ?, ?)`,
+		e.admin.User.ID, NotifyJobs, "Going wrong: #"+strings.TrimSpace(e.one(`SELECT id FROM job_problems WHERE target = 'legacy/missing'`))+" forge sync: repo sync failed (legacy/missing): 500× over 13d, still unacknowledged.", now.Add(-2*24*time.Hour).UnixMilli())
+
+	// 3561.1: weekly job with first alert at S+7d (never reminded yet) and
+	// reminder now due at S+14d while blocked by a fresh 6h cooldown must NOT
+	// be auto-acked until the reminder actually sends.
+	e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, detail, alerted_at)
+		VALUES ('weekly-404', 'repo sync failed', 'weekly/missing', 'warn', ?, ?, 3, ?, 3, 'repo=weekly/missing err="HTTP 404 Not Found"', ?)`,
+		now.Add(-14*24*time.Hour).UnixMilli(), now.UnixMilli(), now.Add(-14*24*time.Hour).UnixMilli(), now.Add(-7*24*time.Hour).UnixMilli())
 	// Never-alerted permanent 404 past 7d must NOT be auto-acked (3525.24).
 	e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, detail, alerted_at)
 		VALUES ('forge sync', 'repo sync failed', 'never/alerted', 'warn', ?, ?, 100, ?, 100, 'repo=never/alerted err="HTTP 404 Not Found"', NULL)`,
@@ -403,9 +422,14 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 		VALUES ('forge sync', 'repo sync failed', 'down/repo', 'warn', ?, ?, 10, ?, 10, ?, 'repo=down/repo err="HTTP 404 Not Found"', ?)`,
 		now.Add(-15*24*time.Hour).UnixMilli(), now.UnixMilli(), now.Add(-15*24*time.Hour).UnixMilli(), (12 * 24 * time.Hour).Milliseconds(), now.Add(-2*24*time.Hour).UnixMilli())
 
+	// Trigger CheckJobHealth while inside the 6h cooldown (1h after the
+	// Assistant/Tools lifted-ack notice above).
 	e.s.CheckJobHealth(e.ctx)
 	if p := e.problemOf("forge sync", "repo sync failed", "legacy/missing"); p == nil || p.AckedAt == nil || p.ClearedAt != nil {
-		t.Errorf("pre-existing permanent 404 not auto-acked: %+v", p)
+		t.Errorf("pre-existing reminded permanent 404 not auto-acked: %+v", p)
+	}
+	if p := e.problemOf("weekly-404", "repo sync failed", "weekly/missing"); p == nil || p.AckedAt != nil || p.ClearedAt != nil {
+		t.Errorf("3561.1: weekly permanent 404 was auto-acked before its 7d reminder fired: %+v", p)
 	}
 	if p := e.problemOf("forge sync", "repo sync failed", "never/alerted"); p == nil || p.AckedAt != nil || p.ClearedAt != nil {
 		t.Errorf("3525.24: never-alerted permanent 404 should not be auto-acked: %+v", p)
@@ -682,6 +706,46 @@ func TestAdminProblemNoticeRateLimitedToSixHours(t *testing.T) {
 	s3.CheckJobHealth(e.ctx)
 	if got = e.serverNotices(e.admin); len(got) != 5 || !strings.Contains(got[4], "boot b failed") {
 		t.Fatalf("expected boot-b notice after cooldown elapsed, got %v", got)
+	}
+}
+
+// Stale non-persistent clears and cooldown deferrals emit INFO-level log lines
+// at the server's default log level (3561.4, 3561.5).
+func TestJobHealthObservabilityLogs(t *testing.T) {
+	e := newEnv(t)
+	var buf bytes.Buffer
+	e.s.log = slog.New(&sourceHandler{ledger: e.s.jobs, next: slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})})
+	e.s.started = e.clockNow()
+	e.s.jobs.declare("sync", time.Hour, "")
+	e.s.jobs.declare("boot-1", 0, "boot-1")
+	e.s.jobs.declare("boot-2", 0, "boot-2")
+
+	// Non-persistent warning that goes quiet past problemGap -> stale clear logs INFO.
+	e.runJob("sync", time.Hour, func(ctx context.Context) {
+		e.s.log.WarnContext(ctx, "one-off warning", "repo", "acme/stale", "err", errors.New("timeout"))
+	})
+	e.s.CheckJobHealth(e.ctx)
+	e.pass(problemGap + time.Hour)
+	e.s.CheckJobHealth(e.ctx)
+	if !strings.Contains(buf.String(), "job health: auto-cleared stale non-persistent problems") {
+		t.Errorf("expected INFO log for stale non-persistent clear, got:\n%s", buf.String())
+	}
+
+	// Startup problem 1 alerts, then startup problem 2 is deferred by 6h cooldown -> logs INFO once.
+	buf.Reset()
+	e.runJob("boot-1", 0, func(ctx context.Context) {
+		e.s.log.WarnContext(ctx, "boot one", "project", "WP", "err", errors.New("boom"))
+	})
+	e.s.CheckJobHealth(e.ctx)
+	e.pass(time.Hour)
+	e.runJob("boot-2", 0, func(ctx context.Context) {
+		e.s.log.WarnContext(ctx, "boot two", "project", "WP", "err", errors.New("boom"))
+	})
+	e.s.CheckJobHealth(e.ctx)
+	e.pass(time.Minute)
+	e.s.CheckJobHealth(e.ctx)
+	if n := strings.Count(buf.String(), "job health: persistent problem notice deferred by cooldown"); n != 1 {
+		t.Errorf("expected exactly 1 INFO deferral log for the cooldown window, got %d:\n%s", n, buf.String())
 	}
 }
 
