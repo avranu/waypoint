@@ -23,7 +23,7 @@ func TestAPIQuotaReviewSkipToggleAndStats(t *testing.T) {
 	web := &client{t: t, base: ts.URL, http: &http.Client{Jar: jar}, web: true}
 
 	if code := web.json("POST", "/api/v1/auth/invite/"+tok, map[string]any{
-		"username": "jess", "email": "jess@example.com", "password": "correct horse battery",
+		"username": "robin", "email": "robin@example.com", "password": "correct horse battery",
 	}, nil); code != 200 {
 		t.Fatalf("accept invite: %d", code)
 	}
