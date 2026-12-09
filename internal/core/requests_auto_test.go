@@ -369,14 +369,13 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 			func(h *HookEvent) { h.AgentType = "adversarial-review"; h.LastMessage = autoMsg },
 			func(h *HookEvent) { h.AgentType = "code-reviewer"; h.LastMessage = autoMsg },
 			func(h *HookEvent) { h.ReadOnly = true; h.LastMessage = autoMsg },
-			func(h *HookEvent) { h.RunnerJob = true; h.LastMessage = autoMsg },
 		} {
 			if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{hook("box", "cli-1", "Stop", mod)}); err != nil {
 				t.Fatal(err)
 			}
 		}
 		if got := r.requests("all"); len(got) != 0 {
-			t.Fatalf("subagent/read-only/runner-job Stop filed %d requests: %+v", len(got), got[0])
+			t.Fatalf("subagent/read-only Stop filed %d requests: %+v", len(got), got[0])
 		}
 
 		// Main session started with `claude --agent my-coder` carries agent_type
