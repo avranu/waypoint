@@ -629,6 +629,12 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		return true, s.startOverAfterMove(ctx, r, in, bp, "", sh.holdHead)
 	}
 	sh.pin = s.reviewedHead(ctx, r, bp)
+	if sh.pin == "" && sh.quotaSkipped {
+		// A skipped round has no audit to pin; the head its skip named is the
+		// one its note and retrospective task describe, so a later push still
+		// starts the round over.
+		sh.pin = s.roundQuotaSkipHead(ctx, r.id)
+	}
 	if reviewed && res.Pull != nil && res.Held == "" && res.Stopped == "" && (!sh.quotaSkipped || sh.pin != "") && (sh.pin == "" || !sameSHA(res.Pull.HeadSHA, sh.pin)) {
 		return true, s.startOverAfterMove(ctx, r, in, bp, fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number), "")
 	}

@@ -481,15 +481,24 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		odds := s.auditLandingChance(ctx, a, job, patience, now)
 		sameAsReviewer := strings.EqualFold(auditActiveModel(a), auditModelName(stakes.reviewer()))
 		if rv == nil && !sameAsReviewer && (now >= patience || odds.unlikely()) {
-			if promoted, waitCouncil, perr := s.promoteFinishedCouncilSibling(ctx, st, review, first, ra.at, now); perr != nil {
-				return reviewPlan{}, perr
-			} else if waitCouncil != "" {
-				return reviewPlan{wait: waitCouncil}, nil
-			} else if promoted != nil {
-				return s.planFromFindings(ctx, review, promoted, first, now)
+			// A finished council sibling stands in only where the old flow
+			// used one: when no Claude reviewer can start, or (as the skip's
+			// beforeSkip) when low quota would otherwise drop the review.
+			promoteSibling := func() (reviewPlan, bool, error) {
+				promoted, waitCouncil, perr := s.promoteFinishedCouncilSibling(ctx, st, review, first, ra.at, now)
+				switch {
+				case perr != nil:
+					return reviewPlan{}, false, perr
+				case waitCouncil != "":
+					return reviewPlan{wait: waitCouncil}, true, nil
+				case promoted != nil:
+					plan, err := s.planFromFindings(ctx, review, promoted, first, now)
+					return plan, true, err
+				}
+				return reviewPlan{}, false, nil
 			}
 			slowWhy := fmt.Sprintf("%s audit #%d %s", upperFirst(who), a.ID, odds.late(now, patience))
-			if plan, skipped, qerr := s.maybeQuotaSkipReview(ctx, st, review, first, QuotaTriggerOpenLLMsTimeout, slowWhy, now); qerr != nil {
+			if plan, skipped, qerr := s.maybeQuotaSkipReviewAfter(ctx, st, review, first, QuotaTriggerOpenLLMsTimeout, slowWhy, now, promoteSibling); qerr != nil {
 				return reviewPlan{}, qerr
 			} else if skipped {
 				return plan, nil
@@ -499,6 +508,9 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 				return reviewPlan{}, err
 			}
 			if refused != "" {
+				if plan, done, perr := promoteSibling(); perr != nil || done {
+					return plan, perr
+				}
 				if err := note(fmt.Sprintf("%s%s audit #%d %s; %s, so the session reviews it, and the audit goes on as the pull request's",
 					roundAuditOutwaited, who, a.ID, odds.late(now, patience), refused)); err != nil {
 					return reviewPlan{}, err

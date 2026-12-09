@@ -253,6 +253,14 @@ func (s *Service) resolveQuotaProjectID(ctx context.Context, projectID, issueID 
 // it records a not_employed_repo_off telemetry row and returns handled=false so
 // the normal Claude fallback proceeds and its exhaustion impact can be tracked.
 func (s *Service) maybeQuotaSkipReview(ctx context.Context, st *stepRow, review *roundRow, first *beforePR, trigger, openllmsErr string, now int64) (reviewPlan, bool, error) {
+	return s.maybeQuotaSkipReviewAfter(ctx, st, review, first, trigger, openllmsErr, now, nil)
+}
+
+// maybeQuotaSkipReviewAfter is maybeQuotaSkipReview with beforeSkip, which runs
+// only once the round is certain to be skipped and can hand back another plan
+// (handled=true) in its place, so a caller's alternative to the Claude fallback
+// is tried only where the skip would otherwise drop the review.
+func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, review *roundRow, first *beforePR, trigger, openllmsErr string, now int64, beforeSkip func() (reviewPlan, bool, error)) (reviewPlan, bool, error) {
 	dec, meter, err := s.roundQuotaDecision(ctx, st.userID, st.projectID)
 	if err != nil || !dec.Low {
 		return reviewPlan{}, false, err
@@ -295,6 +303,11 @@ func (s *Service) maybeQuotaSkipReview(ctx context.Context, st *stepRow, review 
 	if projectID == 0 {
 		s.log.WarnContext(ctx, "review quota skip: cannot queue retro task without project", "round", review.id, "repo", repo)
 		return reviewPlan{}, false, nil
+	}
+	if beforeSkip != nil {
+		if plan, handled, err := beforeSkip(); err != nil || handled {
+			return plan, handled, err
+		}
 	}
 
 	unlock := s.auditLocks.lock(quotaSkipLockBase - review.id)
@@ -639,6 +652,18 @@ func (s *Service) roundQuotaSkipInfo(ctx context.Context, roundID int64) (skippe
 		retroKey = s.issueKeyByID(ctx, retroID.Int64)
 	}
 	return true, retroKey, trigger
+}
+
+// roundQuotaSkipHead is the head commit roundID's low-quota skip was decided
+// on, or "" when none was recorded.
+func (s *Service) roundQuotaSkipHead(ctx context.Context, roundID int64) string {
+	var head string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT head_sha FROM review_quota_events
+		WHERE round_id = ? AND strategy = ? AND head_sha != '' ORDER BY id DESC LIMIT 1`,
+		roundID, QuotaStrategySkipped).Scan(&head); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		s.log.WarnContext(ctx, "review quota skip: read skipped head", "round", roundID, "err", err)
+	}
+	return head
 }
 
 // prHeadQuotaSkipped reports whether pr's current head was intentionally
