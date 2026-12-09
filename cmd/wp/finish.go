@@ -509,9 +509,11 @@ func (c *cli) checkoutClaimsKeys(top, branch string, keys []string) bool {
 	return sameKeySet(claimed, keys)
 }
 
-// keyTokenRE matches the same 2..10-char project prefix + issue number shape
-// as branchKeyRE (cmd/wp/pr_open.go) and internal/core/projects.go keyRE.
-var keyTokenRE = lazyre.New(`(?i)[A-Z][A-Z0-9]{1,9}-[0-9]+`)
+// keyTokenRE matches the same 2..10-char ASCII project prefix + issue number
+// shape as branchKeyRE (cmd/wp/pr_open.go) and internal/core/projects.go
+// keyRE, without (?i) so Unicode case-folding (e.g. U+017F ſ, U+212A K) never
+// matches.
+var keyTokenRE = lazyre.New(`[A-Za-z][A-Za-z0-9]{1,9}-[0-9]+`)
 
 // hasUnicodeWordBounds reports whether s[start:end] is bounded on both sides
 // by non-letter, non-digit Unicode runes.
@@ -532,11 +534,10 @@ func hasUnicodeWordBounds(s string, start, end int) bool {
 // extractKeys returns all task-key-shaped tokens (PREFIX-NUM) in text bounded
 // by non-letter, non-digit Unicode runes, upper-cased.
 func extractKeys(text string) []string {
-	low := strings.ToLower(text)
 	var out []string
-	for _, loc := range keyTokenRE.FindAllStringIndex(low, -1) {
-		if hasUnicodeWordBounds(low, loc[0], loc[1]) {
-			out = append(out, strings.ToUpper(low[loc[0]:loc[1]]))
+	for _, loc := range keyTokenRE.FindAllStringIndex(text, -1) {
+		if hasUnicodeWordBounds(text, loc[0], loc[1]) {
+			out = append(out, strings.ToUpper(text[loc[0]:loc[1]]))
 		}
 	}
 	return out

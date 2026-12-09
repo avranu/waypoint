@@ -25,6 +25,8 @@ func TestKeyTokenHelpers(t *testing.T) {
 		{"WP-10a", nil},
 		{"ÉWP-10", nil},
 		{"WP-10é", nil},
+		{"ſp-10", nil},
+		{"\u212aP-10", nil},
 		{"t3/5d7325cd", nil},
 		{"Fix WP-ADR151", nil},
 		{"Fix UTF-8 and SHA-256 non-0", []string{"UTF-8", "SHA-256", "NON-0"}},
@@ -138,9 +140,14 @@ func TestCheckoutClaimsKeysGuards(t *testing.T) {
 				"/repo/wt-b":      {Key: "WP-2", Also: []string{"WP-3"}, Checked: true, Top: "/repo/wt-b", Branch: "t3/multi", ClaimedAt: now},
 				"/repo/wt-main":   {Key: "WP-5", Checked: true, Top: "/repo/wt-main", Branch: "main", ClaimedAt: now},
 				"/repo/wt-legacy": {Key: "WP-7", Checked: true, Top: "/repo/wt-legacy", Branch: "", ClaimedAt: now},
+				"/repo/wt-fresh":  {Key: "WP-8", Checked: true, Top: "/repo/wt-fresh", Branch: "t3/fresh", ClaimedAt: now.Add(-(6*24*time.Hour + 23*time.Hour))},
 				"/repo/wt-stale":  {Key: "WP-4", Checked: true, Top: "/repo/wt-stale", Branch: "t3/stale", ClaimedAt: now.Add(-claimMaxAge - time.Minute)},
 			},
 		},
+	}
+	// Fresh claim just inside claimMaxAge (6d23h) still matches (3596.12).
+	if !c.checkoutClaimsKeys("/repo/wt-fresh", "t3/fresh", []string{"WP-8"}) {
+		t.Error("claim just inside 7-day window should still match")
 	}
 	// Exact match in same checkout + same branch (including subdir claim),
 	// even when another directory in the same checkout holds a claim for another branch (3573.2).
@@ -267,15 +274,50 @@ func TestWaitHeldShipEndedClearsHeldRecord(t *testing.T) {
 }
 
 func TestShipWorkWaitReopenClearsHeldRecord(t *testing.T) {
-	c, _, _ := waitEnv(t, waitingAnswer(), say(map[string]any{"outcome": "pull", "text": "Waypoint shipped it: PR 5", "pull": map[string]any{"number": 5}}))
 	branch := "t3/reopen-clear"
+	var sawHeldDuringWait bool
+	checkHeld := func(w http.ResponseWriter) {
+		cMid, _ := newCLI(new(bytes.Buffer), new(bytes.Buffer))
+		sawHeldDuringWait = cMid.hasHeldShip(cwdCheckout(), branch, []string{"WP-9"})
+		say(map[string]any{"outcome": "pull", "text": "Waypoint shipped it: PR 5", "pull": map[string]any{"number": 5}})(w)
+	}
+	c, _, _ := waitEnv(t, waitingAnswer(), checkHeld)
 	held := &openedPR{Held: "HELD-TEXT", HeldNeedsAgent: new(bool), branch: branch}
 	opened := &openedPR{Pull: &prDetail{Number: 5, Repo: "a/b", URL: "https://git.example/a/b/pulls/5"}, branch: branch}
 	if _, err := shipWorkHeld(t, c, held, opened); err != nil {
 		t.Fatal(err)
 	}
+	if !sawHeldDuringWait {
+		t.Fatal("precondition failed: held record was not saved before post-wait reopen")
+	}
 	c2, _ := newCLI(new(bytes.Buffer), new(bytes.Buffer))
 	if c2.hasHeldShip(cwdCheckout(), branch, []string{"WP-9"}) {
 		t.Fatal("shipWork post-wait reopen did not clear held record")
+	}
+}
+
+func TestShipWorkFindingsKeepsHeldRecord(t *testing.T) {
+	c, _, _ := waitEnv(t, waitingAnswer(), say(map[string]any{"outcome": "findings", "text": "Audit: 1 finding"}))
+	branch := "t3/findings-keep"
+	held := &openedPR{Held: "HELD-TEXT", HeldNeedsAgent: new(bool), branch: branch}
+	if _, err := shipWorkHeld(t, c, held); err != nil {
+		t.Fatal(err)
+	}
+	c2, _ := newCLI(new(bytes.Buffer), new(bytes.Buffer))
+	if !c2.hasHeldShip(cwdCheckout(), branch, []string{"WP-9"}) {
+		t.Fatal("held record was cleared on findings outcome instead of surviving")
+	}
+}
+
+func TestRememberClaimDoesNotCarryOldBranchKeys(t *testing.T) {
+	root := tempRepo(t)
+	gitDo(t, "checkout", "-q", "-b", "t3/branch-one")
+	c := &cli{dir: t.TempDir()}
+	c.rememberClaim("WP-1")
+	gitDo(t, "checkout", "-q", "-b", "t3/branch-two")
+	c.rememberClaim("WP-2")
+	_, cl := c.state.claimFor(root)
+	if cl == nil || cl.Branch != "t3/branch-two" || !slices.Equal(cl.keys(), []string{"WP-2"}) {
+		t.Fatalf("claim after branch switch = %+v, want only WP-2 on t3/branch-two", cl)
 	}
 }

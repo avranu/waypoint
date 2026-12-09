@@ -279,7 +279,7 @@ func (c *cli) rememberClaim(keys ...string) {
 				s.Claims = map[string]*claim{}
 			}
 			also := keys[1:]
-			if old := s.Claims[dir]; old != nil {
+			if old := s.Claims[dir]; old != nil && old.Branch == branch {
 				also = addKeys(also, old.keys()...)
 			}
 			cl.Also = slices.DeleteFunc(also, func(k string) bool { return sameKey(k, cl.Key) })

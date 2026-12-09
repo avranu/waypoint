@@ -408,4 +408,29 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	if openedSince(before) != 0 || !isDone(detached) || !strings.Contains(out, "detached HEAD") {
 		t.Errorf("detached HEAD closed without notice (+%d opened):\n%s", openedSince(before), out)
 	}
+
+	// 21. Safety: closed-task guard on the claimed path (3596.11) and stacked
+	// child branch ignoring its pushed parent's commits (3596.10).
+	before = len(fg.created)
+	closedClaim := task("Closed claimed task")
+	pushedBranch("t3/closedclaim", "Unkeyed work")
+	e.wp("take", closedClaim)
+	if _, err := e.svc.UpdateIssue(ctx, me, closedClaim, core.IssuePatch{Status: ptr("Done")}); err != nil {
+		t.Fatal(err)
+	}
+	if out, code := e.run("ship", closedClaim, "-m", "Again"); openedSince(before) != 0 || !strings.Contains(out, "already Done") {
+		t.Errorf("closed claimed task re-shipped (+%d opened, exit %d):\n%s", openedSince(before), code, out)
+	}
+
+	before = len(fg.created)
+	stackedChild := task("Stacked child on generic branch")
+	pushedBranch("t3/stack-parent", "Parent work ("+other+")")
+	sh(t, dir, "checkout", "-q", "-b", "t3/stack-child")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Child work ("+stackedChild+")")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Fix Audit #1")
+	sh(t, dir, "push", "-q", "-u", "origin", "t3/stack-child")
+	out = e.wp("ship", stackedChild, "-m", "Ship stacked child")
+	if openedSince(before) != 1 || !inReview(stackedChild) {
+		t.Errorf("stacked child on generic branch didn't ship (+%d opened):\n%s", openedSince(before), out)
+	}
 }
