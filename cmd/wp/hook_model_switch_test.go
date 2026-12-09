@@ -445,7 +445,7 @@ func TestHarnessModelSwitchCodexSubagentsIgnored(t *testing.T) {
 	if entry := c.loadState().SessionModels["codex-sub"]; entry == nil || entry.Model != "gpt-6" {
 		t.Fatalf("subagent changed parent baseline to %+v", entry)
 	}
-	send(harness.KindPostTool, "PostToolUse", "gpt-6-high", "")
+	send(harness.KindPostTool, "PostToolUse", "gpt-6-mini", "")
 	if n := len(rec.switches()); n != 1 {
 		t.Fatalf("switch of parent session sent %d events, want 1", n)
 	}
@@ -453,15 +453,19 @@ func TestHarnessModelSwitchCodexSubagentsIgnored(t *testing.T) {
 
 // TestHarnessModelSwitchDetachesForSyncHarnessAndSurvivesSlowServer verifies
 // that synchronous harnesses (!caps.AsyncHooks) detach PostModelSwitch emission
-// via `wp hook model-switch` so a slow/hanging server never blocks the hook from
-// exiting, that `hookModelSwitch` delivers the payload cleanly (propagating
-// noPrompts, permission_mode, effort, transcript_path), and that an unreachable
-// server under inline fallback preserves the reply and queues in the outbox.
+// via `wp hook model-switch` so a slow/hanging server never receives inline HTTP
+// or blocks the hook from exiting, that `hookModelSwitch` delivers the payload
+// cleanly (propagating noPrompts, permission_mode, effort, transcript_path), and
+// that an unreachable server under inline fallback preserves the reply and
+// queues in the outbox.
 func TestHarnessModelSwitchDetachesForSyncHarnessAndSurvivesSlowServer(t *testing.T) {
-	// Part 1: Detached dispatch against a slow server returns immediately.
+	// Part 1: Detached dispatch against a slow server returns immediately
+	// without contacting the slow server inline.
 	slowUnblock := make(chan struct{})
 	defer close(slowUnblock)
+	var slowSrvRequests atomic.Int32
 	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		slowSrvRequests.Add(1)
 		select {
 		case <-slowUnblock:
 		case <-req.Context().Done():
@@ -521,6 +525,9 @@ func TestHarnessModelSwitchDetachesForSyncHarnessAndSurvivesSlowServer(t *testin
 	}
 	if detachedCalls.Load() != 1 {
 		t.Fatalf("detachedCalls = %d, want 1", detachedCalls.Load())
+	}
+	if slowSrvRequests.Load() != 0 {
+		t.Fatalf("slowSrvRequests = %d, want 0 (detach must bypass inline HTTP)", slowSrvRequests.Load())
 	}
 	if strings.Join(detachedArgs, " ") != "hook model-switch" {
 		t.Fatalf("detached args = %v, want [hook model-switch]", detachedArgs)
@@ -692,5 +699,253 @@ func TestHarnessModelSwitchSessionStartSemanticsAndLRUCap(t *testing.T) {
 	wg.Wait()
 	if winners.Load() != 1 {
 		t.Fatalf("concurrent switch winners = %d, want 1", winners.Load())
+	}
+}
+
+// TestHarnessModelSwitchLargeTranscriptDoesNotRevertToStaleHead verifies that
+// when a >4 MiB transcript has >1 MiB of trailing tool output with no model
+// line, the latest-model lookup returns empty and preserves the current
+// baseline rather than falling back to the session's earliest model at the
+// head of the file (preventing false ping-pong switches on Codex/Antigravity).
+func TestHarnessModelSwitchLargeTranscriptDoesNotRevertToStaleHead(t *testing.T) {
+	rec := &switchRecorder{}
+	e := newEnvServing(t, nil, rec.wrap)
+	e.runnerUser("robin")
+	t.Setenv("WAYPOINT_MACHINE", "codex-big")
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+	cwd := t.TempDir()
+
+	// Build a >6 MiB Codex transcript: fable at byte 0, 4.5 MiB padding,
+	// haiku mid-file, then >1.5 MiB of trailing tool output after haiku.
+	transcript := filepath.Join(t.TempDir(), "rollout-big.jsonl")
+	padLine := `{"type":"event_msg","payload":"` + strings.Repeat("x", 1000) + `"}` + "\n"
+	var buf bytes.Buffer
+	buf.WriteString(`{"type":"turn_context","payload":{"model":"claude-fable-5-2","effort":"high"}}` + "\n")
+	for range 4500 {
+		buf.WriteString(padLine)
+	}
+	buf.WriteString(`{"type":"turn_context","payload":{"model":"claude-haiku-5-5","effort":"low"}}` + "\n")
+	if err := os.WriteFile(transcript, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Baseline on the latest model currently at the tail (claude-haiku-5-5).
+	runHarnessHook(t, c, "codex", harness.KindEvent, map[string]any{
+		"session_id": "codex-big-1", "cwd": cwd, "hook_event_name": "UserPromptSubmit",
+		"prompt": "work", "transcript_path": transcript,
+	}, false)
+	if entry := c.loadState().SessionModels["codex-big-1"]; entry == nil || entry.Model != "claude-haiku-5-5" {
+		t.Fatalf("baseline = %+v, want claude-haiku-5-5", entry)
+	}
+
+	// Append >1.5 MiB of tool output so the haiku turn_context falls out of the
+	// 1 MiB tail window, while fable sits at byte 0 (head).
+	f, err := os.OpenFile(transcript, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 1600 {
+		if _, err := f.WriteString(padLine); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+	}
+	_ = f.Close()
+
+	// Stop must NOT fall back to fable at the head and emit a false switch.
+	runHarnessHook(t, c, "codex", harness.KindStop, map[string]any{
+		"session_id": "codex-big-1", "cwd": cwd, "hook_event_name": "Stop",
+		"transcript_path": transcript, "last_assistant_message": "done",
+	}, false)
+	if n := len(rec.switches()); n != 0 {
+		t.Fatalf("Stop after >1 MiB output emitted %d false switch(es): %v", n, rec.switches())
+	}
+	if entry := c.loadState().SessionModels["codex-big-1"]; entry == nil || entry.Model != "claude-haiku-5-5" {
+		t.Fatalf("baseline after >1 MiB output = %+v, want claude-haiku-5-5", entry)
+	}
+
+	// Weakest-model lookup (harnessSessionModel) still scans head+tail and sees haiku.
+	if m, _ := codexTranscriptModel(transcript); m != "claude-haiku-5-5" && m != "claude-fable-5-2" {
+		t.Fatalf("codexTranscriptModel = %q, want non-empty", m)
+	}
+
+	// Boundary & CRLF direct checks for latest-model tail scanning:
+	// 1) Exact boundary at tailOff (line starts right at size - harnessModelTailMax) with CRLF.
+	crlfFile := filepath.Join(t.TempDir(), "crlf-boundary.jsonl")
+	targetLine := `{"type":"turn_context","payload":{"model":"gpt-5.2-codex","effort":"medium"}}` + "\r\n"
+	fill := strings.Repeat("y", 1024) + "\r\n"
+	// Build a file > harnessModelTailMax where targetLine begins exactly at size - harnessModelTailMax.
+	var tailBuf bytes.Buffer
+	tailBuf.WriteString(targetLine)
+	for tailBuf.Len() < harnessModelTailMax {
+		rem := harnessModelTailMax - tailBuf.Len()
+		if rem >= len(fill) {
+			tailBuf.WriteString(fill)
+		} else if rem >= 2 {
+			tailBuf.WriteString(strings.Repeat("z", rem-2) + "\r\n")
+		} else {
+			tailBuf.WriteString("\n")
+		}
+	}
+	var fullBuf bytes.Buffer
+	fullBuf.WriteString(`{"type":"turn_context","payload":{"model":"claude-fable-5-2","effort":"high"}}` + "\r\n")
+	fullBuf.WriteString(strings.Repeat("a", 2048) + "\r\n")
+	fullBuf.Write(tailBuf.Bytes())
+	if err := os.WriteFile(crlfFile, fullBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if m, eff := codexTranscriptLatestModel(crlfFile); m != "gpt-5.2-codex" || eff != "medium" {
+		t.Fatalf("exact tail boundary CRLF = (%q, %q), want (gpt-5.2-codex, medium)", m, eff)
+	}
+}
+
+// TestHarnessModelSwitchEffortSuffixNoPingPong verifies that alternating between
+// a bare wire modelName ("gemini-4-neon") and an effort-suffixed transcript
+// model ("gemini-4-neon-high") does not emit spurious PostModelSwitch events,
+// while a real effort change ("gemini-4-neon-high" -> "gemini-4-neon-low") or
+// variant change ("gpt-5.1-codex" -> "gpt-5.1-codex-max") still emits one.
+func TestHarnessModelSwitchEffortSuffixNoPingPong(t *testing.T) {
+	rec := &switchRecorder{}
+	e := newEnvServing(t, nil, rec.wrap)
+	e.runnerUser("robin")
+	t.Setenv("WAYPOINT_MACHINE", "agy-effort")
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+	cwd := t.TempDir()
+
+	tr := filepath.Join(t.TempDir(), "transcript.jsonl")
+	writeTr := func(model string) {
+		line := fmt.Sprintf(`{"step_index":1,"type":"PLANNER_RESPONSE","model":%q}`+"\n", model)
+		if err := os.WriteFile(tr, []byte(line), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeTr("gemini-4-neon-high")
+
+	c, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// SessionStart reports bare wire model "gemini-4-neon".
+	runHarnessHook(t, c, "antigravity", harness.KindEvent, map[string]any{
+		"conversationId": "conv-eff", "cwd": cwd, "modelName": "gemini-4-neon", "transcriptPath": tr,
+	}, false)
+	// PreInvocation reports "auto", falling back to transcript "gemini-4-neon-high":
+	// must silently refine baseline without emitting a false switch.
+	runHarnessHook(t, c, "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": "conv-eff", "cwd": cwd, "hookEventName": "PreInvocation",
+		"modelName": "auto", "lastUserInput": "check", "transcriptPath": tr,
+	}, false)
+	// PostToolUse reports bare wire "gemini-4-neon" again: must keep richer baseline
+	// ("gemini-4-neon-high") and emit 0 switches.
+	runHarnessHook(t, c, "antigravity", harness.KindPostTool, map[string]any{
+		"conversationId": "conv-eff", "cwd": cwd, "hookEventName": "PostToolUse",
+		"modelName": "gemini-4-neon", "transcriptPath": tr,
+		"toolCall": map[string]any{"id": "tc-1", "name": "run_command", "args": map[string]any{"CommandLine": "echo hi"}},
+	}, false)
+	if n := len(rec.switches()); n != 0 {
+		t.Fatalf("bare<->effort-suffixed wire/transcript alternation emitted %d spurious switches: %v", n, rec.switches())
+	}
+	if entry := c.loadState().SessionModels["conv-eff"]; entry == nil || entry.Model != "gemini-4-neon-high" {
+		t.Fatalf("refined baseline = %+v, want gemini-4-neon-high", entry)
+	}
+
+	// Real effort downgrade in transcript (high -> low) MUST emit PostModelSwitch.
+	writeTr("gemini-4-neon-low")
+	runHarnessHook(t, c, "antigravity", harness.KindStop, map[string]any{
+		"conversationId": "conv-eff", "cwd": cwd, "hookEventName": "Stop",
+		"modelName": "auto", "transcriptPath": tr,
+	}, false)
+	sw := rec.switches()
+	if len(sw) != 1 || sw[0]["from_model"] != "gemini-4-neon-high" || sw[0]["model"] != "gemini-4-neon-low" {
+		t.Fatalf("real effort downgrade switches = %v, want 1 (high -> low)", sw)
+	}
+
+	// Model variant "-max" after "codex" is NOT an effort suffix: gpt-5.1-codex -> gpt-5.1-codex-max switches.
+	runHarnessHook(t, c, "gemini-cli", harness.KindEvent, map[string]any{
+		"session_id": "var-1", "cwd": cwd, "hook_event_name": "BeforeAgent", "model": "gpt-5.1-codex", "prompt": "hi",
+	}, false)
+	runHarnessHook(t, c, "gemini-cli", harness.KindPostTool, map[string]any{
+		"session_id": "var-1", "cwd": cwd, "hook_event_name": "AfterTool", "model": "gpt-5.1-codex-max", "tool_name": "run_shell_command",
+	}, false)
+	sw = rec.switches()
+	if len(sw) != 2 || sw[1]["from_model"] != "gpt-5.1-codex" || sw[1]["model"] != "gpt-5.1-codex-max" {
+		t.Fatalf("codex-max variant switches = %v, want 2nd switch gpt-5.1-codex -> gpt-5.1-codex-max", sw)
+	}
+}
+
+// TestHarnessModelSwitchTrueLRUAndSubagentState verifies throttled LRU
+// timestamp refreshes keep active long-lived sessions from being evicted ahead
+// of newer idle sessions, subagent session TTL/cap eviction, and backward
+// compatibility when loading legacy state.json without the new fields.
+func TestHarnessModelSwitchTrueLRUAndSubagentState(t *testing.T) {
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	oldNow := hookNow
+	curNow := base
+	hookNow = func() time.Time { return curNow }
+	t.Cleanup(func() { hookNow = oldNow })
+
+	c, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Legacy state.json without session_models / subagent_sessions loads cleanly.
+	if err := os.WriteFile(filepath.Join(c.dir, "state.json"), []byte(`{"session_roots":{"old":"\/tmp"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if st := c.loadState(); st.SessionRoots["old"] != "/tmp" || len(st.SessionModels) != 0 {
+		t.Fatalf("legacy state.json load = %+v", st)
+	}
+
+	// 2. Active long-lived session ("active-0") starts first, is touched after
+	// modelTouchInterval, and must survive 50 newer idle sessions while the
+	// oldest untouched idle session ("idle-1") is evicted.
+	c.observeHarnessModel("active-0", "gemini-4-neon", true, false)
+	for i := 1; i <= harnessStateCap-1; i++ {
+		curNow = base.Add(time.Duration(i) * time.Second)
+		c.observeHarnessModel(fmt.Sprintf("idle-%03d", i), "gemini-4-neon", true, false)
+	}
+	// Advance 15 minutes and re-observe same model on active-0.
+	curNow = base.Add(15 * time.Minute)
+	if _, switched := c.observeHarnessModel("active-0", "gemini-4-neon", false, false); switched {
+		t.Fatal("same-model LRU touch emitted spurious switch")
+	}
+	// Insert 2 more sessions past cap: idle-001 and idle-002 should evict, active-0 must stay.
+	curNow = curNow.Add(time.Second)
+	c.observeHarnessModel("newer-1", "gemini-4-neon", true, false)
+	curNow = curNow.Add(time.Second)
+	c.observeHarnessModel("newer-2", "gemini-4-neon", true, false)
+	st := c.loadState()
+	if _, ok := st.SessionModels["active-0"]; !ok {
+		t.Fatal("active long-lived session active-0 was evicted despite recent activity")
+	}
+	if _, ok := st.SessionModels["idle-001"]; ok {
+		t.Fatal("oldest idle session idle-001 should have been evicted")
+	}
+
+	// 3. markSubagentSession / isSubagentSession cap and 4h TTL expiry.
+	curNow = base
+	for i := range harnessStateCap + 3 {
+		curNow = base.Add(time.Duration(i) * time.Minute)
+		c.markSubagentSession(fmt.Sprintf("sub-%03d", i))
+	}
+	if got := len(c.loadState().SubagentSessions); got != harnessStateCap {
+		t.Fatalf("SubagentSessions len = %d, want %d", got, harnessStateCap)
+	}
+	if c.isSubagentSession("sub-000") {
+		t.Fatal("oldest subagent sub-000 should have been evicted past cap")
+	}
+	lastSub := fmt.Sprintf("sub-%03d", harnessStateCap+2)
+	if !c.isSubagentSession(lastSub) {
+		t.Fatalf("newest subagent %s should be active", lastSub)
+	}
+	curNow = curNow.Add(subagentSessionTTL + time.Second)
+	if c.isSubagentSession(lastSub) {
+		t.Fatalf("subagent %s should expire after subagentSessionTTL", lastSub)
 	}
 }

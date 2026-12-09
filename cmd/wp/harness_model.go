@@ -174,11 +174,12 @@ func scanBoundedLines(path string, fn func([]byte)) {
 	}
 }
 
-// scanTailThenHead scans the trailing harnessModelTailMax bytes of path first
-// (or the entire file when smaller). If found() is still false and the file
-// exceeds harnessModelTailMax, it falls back to scanning up to
-// harnessModelHeadMax bytes from the start.
-func scanTailThenHead(path string, fn func([]byte), found func() bool) {
+// scanTailOnly scans the trailing harnessModelTailMax bytes of path (or the
+// entire file when smaller). Unlike scanBoundedLines, it never falls back to
+// the start of the file: callers asking for the *latest* model must not mistake
+// an early session model for the active one when recent tool output exceeds
+// harnessModelTailMax.
+func scanTailOnly(path string, fn func([]byte)) {
 	f, err := os.Open(path) // #nosec G304 G703 -- local harness transcript path
 	if err != nil {
 		return
@@ -195,12 +196,6 @@ func scanTailThenHead(path string, fn func([]byte), found func() bool) {
 	tailOff := fi.Size() - harnessModelTailMax
 	if _, err := f.Seek(tailOff-1, io.SeekStart); err == nil {
 		readBoundedRange(f, harnessModelTailMax+1, true, fn)
-	}
-	if found() {
-		return
-	}
-	if _, err := f.Seek(0, io.SeekStart); err == nil {
-		readBoundedRange(f, harnessModelHeadMax, false, fn)
 	}
 }
 
@@ -232,14 +227,14 @@ func antigravityTranscriptModel(path string) string {
 }
 
 // antigravityTranscriptLatestModel reads the most recently recorded
-// PLANNER_RESPONSE model name from an Antigravity transcript.
+// PLANNER_RESPONSE model name from the tail of an Antigravity transcript.
 func antigravityTranscriptLatestModel(path string) string {
 	var latest string
-	scanTailThenHead(path, func(line []byte) {
+	scanTailOnly(path, func(line []byte) {
 		if m := parseAntigravityModelLine(line); m != "" {
 			latest = m
 		}
-	}, func() bool { return latest != "" })
+	})
 	return latest
 }
 
@@ -295,9 +290,9 @@ func codexTranscriptModel(path string) (model, effort string) {
 }
 
 // codexTranscriptLatestModel extracts the most recently recorded model and
-// effort from a Codex rollout JSONL transcript.
+// effort from the tail of a Codex rollout JSONL transcript.
 func codexTranscriptLatestModel(path string) (model, effort string) {
-	scanTailThenHead(path, func(line []byte) {
+	scanTailOnly(path, func(line []byte) {
 		m, e, ok := parseCodexModelLine(line)
 		if !ok {
 			return
@@ -311,7 +306,7 @@ func codexTranscriptLatestModel(path string) (model, effort string) {
 		} else if e != "" && model != "" {
 			effort = e
 		}
-	}, func() bool { return model != "" })
+	})
 	return model, effort
 }
 

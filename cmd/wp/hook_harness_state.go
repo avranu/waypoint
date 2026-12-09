@@ -637,7 +637,38 @@ type harnessModelState struct {
 	UpdatedAt time.Time `json:"updated_at,omitzero"`
 }
 
-const subagentSessionTTL = 4 * time.Hour
+const (
+	subagentSessionTTL = 4 * time.Hour
+	// modelTouchInterval throttles LRU timestamp refreshes for steady-state
+	// sessions so active long-lived sessions are not evicted ahead of idle ones
+	// without rewriting state.json on every hook call.
+	modelTouchInterval = 10 * time.Minute
+)
+
+// sameObservedModel compares two normalized model strings to avoid spurious
+// ping-pong switches when one source omits an effort suffix (e.g. Antigravity
+// wire "gemini-4-neon" vs transcript "gemini-4-neon-high"). It returns
+// same=true when the base model matches and at least one side omits effort
+// (or both share the same effort), preferring the more specific effort-bearing
+// string in keep. Genuine effort changes ("gemini-4-neon-high" -> "gemini-4-neon-low")
+// and model/variant changes ("gpt-5.1-codex" -> "gpt-5.1-codex-max") return same=false.
+func sameObservedModel(prev, next string) (same bool, keep string) {
+	if prev == next {
+		return true, prev
+	}
+	prevBase, prevEff := strength.SplitEffort(prev)
+	nextBase, nextEff := strength.SplitEffort(next)
+	if prevBase != nextBase {
+		return false, next
+	}
+	if prevEff != "" && nextEff != "" && prevEff != nextEff {
+		return false, next
+	}
+	if prevEff == "" && nextEff != "" {
+		return true, next
+	}
+	return true, prev
+}
 
 // markSubagentSession records an Antigravity native subagent conversation ID
 // (identified via SubagentPrompts on PreInvocation) and removes any SessionModels
@@ -726,24 +757,39 @@ func (c *cli) observeHarnessModel(sessionID, model string, reset, preserveOnEmpt
 		}
 		return "", false
 	}
-	if cur := c.loadState().SessionModels[sessionID]; cur != nil && cur.Model == model {
-		return "", false
-	}
 	now := hookNow()
-	err := c.updateStateWithin(500*time.Millisecond, func(s *State) {
-		var prev string
-		if cur := s.SessionModels[sessionID]; cur != nil {
-			prev = cur.Model
+	if !reset {
+		if cur := c.loadState().SessionModels[sessionID]; cur != nil {
+			if same, keep := sameObservedModel(cur.Model, model); same && keep == cur.Model && now.Sub(cur.UpdatedAt) < modelTouchInterval {
+				return "", false
+			}
 		}
-		if prev == model {
-			return
+	}
+	err := c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		cur := s.SessionModels[sessionID]
+		var prev string
+		if cur != nil {
+			prev = cur.Model
 		}
 		if s.SessionModels == nil {
 			s.SessionModels = map[string]*harnessModelState{}
 		}
-		s.SessionModels[sessionID] = &harnessModelState{Model: model, UpdatedAt: now}
-		if prev != "" && !reset {
+		if reset {
+			if prev == model && cur != nil && now.Sub(cur.UpdatedAt) < modelTouchInterval {
+				return
+			}
+			s.SessionModels[sessionID] = &harnessModelState{Model: model, UpdatedAt: now}
+		} else if prev != "" {
+			if same, keep := sameObservedModel(prev, model); same {
+				if keep != prev || cur == nil || now.Sub(cur.UpdatedAt) >= modelTouchInterval {
+					s.SessionModels[sessionID] = &harnessModelState{Model: keep, UpdatedAt: now}
+				}
+				return
+			}
+			s.SessionModels[sessionID] = &harnessModelState{Model: model, UpdatedAt: now}
 			from, switched = prev, true
+		} else {
+			s.SessionModels[sessionID] = &harnessModelState{Model: model, UpdatedAt: now}
 		}
 		for len(s.SessionModels) > harnessStateCap {
 			delete(s.SessionModels, oldestModelSession(s.SessionModels, sessionID))
