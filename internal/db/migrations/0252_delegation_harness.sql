@@ -140,6 +140,11 @@ WHERE harness = '';
 -- row (without claim events), or non-empty issues.claimed_by on the same issue
 -- points to a different harness than the backfilled harness (excluding a
 -- generic Gemini model name claimed inside a gemini-cli session).
+-- "Later" ends when the task resolved: the trial's outcome window closes at
+-- issues.resolved_at (cleared on reopening), so a run, claim event or current
+-- claim that began after resolution (a follow-up, a post-merge review, a
+-- re-claim of a closed task) is not a takeover during the trial and never
+-- drops a clean row from the per-harness estimates.
 UPDATE delegation_assignments
 SET policy = 'mixed'
 WHERE policy = 'thompson'
@@ -151,6 +156,9 @@ WHERE policy = 'thompson'
         LEFT JOIN agent_sessions s ON s.id = r.session_id
         WHERE r.issue_id = delegation_assignments.issue_id
           AND coalesce(r.ended_at, 9223372036854775807) >= delegation_assignments.assigned_at - 60000
+          AND r.started_at <= coalesce(
+              (SELECT i.resolved_at FROM issues i WHERE i.id = delegation_assignments.issue_id),
+              9223372036854775807)
           AND (trim(coalesce(s.cli, '')) != '' OR trim(coalesce(r.agent, '')) != '')
           AND NOT (
               delegation_assignments.harness = 'gemini-cli'
@@ -197,6 +205,9 @@ WHERE policy = 'thompson'
           AND e.ref_id = delegation_assignments.issue_id
           AND trim(coalesce(s.cli, '')) != ''
           AND s.last_seen_at >= delegation_assignments.assigned_at - 60000
+          AND e.created_at <= coalesce(
+              (SELECT i.resolved_at FROM issues i WHERE i.id = delegation_assignments.issue_id),
+              9223372036854775807)
           AND NOT EXISTS (
               SELECT 1
               FROM session_events e2
@@ -246,6 +257,7 @@ WHERE policy = 'thompson'
         FROM issues i
         WHERE i.id = delegation_assignments.issue_id
           AND trim(coalesce(i.claimed_by, '')) != ''
+          AND (i.resolved_at IS NULL OR (i.claimed_at IS NOT NULL AND i.claimed_at <= i.resolved_at))
           AND NOT (
               delegation_assignments.harness = 'gemini-cli'
               AND lower(i.claimed_by) LIKE '%gemini%'

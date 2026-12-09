@@ -852,17 +852,24 @@ func (s *Service) delegUsageSeen(ctx context.Context, a *Actor) bool {
 
 // markDelegationMixed transitions a thompson assignment to 'mixed' through
 // Service.write and emits an event when the row actually changes, so
-// cross-harness takeovers never mutate outside Service.write.
-func (s *Service) markDelegationMixed(ctx context.Context, actor *Actor, issueID int64, storedHarness, callerHarness string) error {
+// cross-harness takeovers never mutate outside Service.write. A resolved task's
+// trial window is closed (its outcome is measured up to resolved_at), so a
+// later access from another harness (a follow-up claim, a post-resolution
+// review round) is not a takeover and leaves the row alone; reopening clears
+// resolved_at. It reports whether the row changed.
+func (s *Service) markDelegationMixed(ctx context.Context, actor *Actor, issueID int64, storedHarness, callerHarness string) (bool, error) {
 	if actor == nil {
 		actor = SystemActor()
 	}
-	return s.write(ctx, actor, func(t *tx) error {
-		res, err := t.ExecContext(ctx, `UPDATE delegation_assignments SET policy = 'mixed' WHERE issue_id = ? AND policy = 'thompson'`, issueID)
+	changed := false
+	err := s.write(ctx, actor, func(t *tx) error {
+		res, err := t.ExecContext(ctx, `UPDATE delegation_assignments SET policy = 'mixed' WHERE issue_id = ? AND policy = 'thompson'
+			AND NOT EXISTS (SELECT 1 FROM issues WHERE id = delegation_assignments.issue_id AND resolved_at IS NOT NULL)`, issueID)
 		if err != nil {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
+			changed = true
 			var projectID int64
 			_ = t.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, issueID).Scan(&projectID)
 			t.emit(&Event{
@@ -877,6 +884,7 @@ func (s *Service) markDelegationMixed(ctx context.Context, actor *Actor, issueID
 		}
 		return nil
 	})
+	return changed, err
 }
 
 // delegationArm is the task's way of working for an agent taking it,
@@ -896,10 +904,15 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 			return nil, err
 		}
 		if stored := cmp(storedHarness, "claude"); stored != "unknown" && stored != h && got.Policy == "thompson" {
-			if uerr := s.markDelegationMixed(ctx, a, i.ID, stored, h); uerr != nil {
+			changed, uerr := s.markDelegationMixed(ctx, a, i.ID, stored, h)
+			if uerr != nil {
 				return nil, uerr
 			}
-			got.Policy = "mixed"
+			if changed {
+				got.Policy = "mixed"
+			} else if got, _, err = s.delegAssignmentOf(ctx, s.db.R, i.ID, h); err != nil {
+				return nil, err
+			}
 		}
 		return got, nil
 	}
@@ -1007,7 +1020,8 @@ func (s *Service) recordDelegationRoundHarness(ctx context.Context, issueID, ses
 	}
 	stored := cmp(storedHarness, "claude")
 	if stored != "unknown" && stored != h && got.Policy == "thompson" {
-		return s.markDelegationMixed(ctx, SystemActor(), issueID, stored, h)
+		_, err := s.markDelegationMixed(ctx, SystemActor(), issueID, stored, h)
+		return err
 	}
 	return nil
 }

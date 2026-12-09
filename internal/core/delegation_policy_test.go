@@ -1012,6 +1012,29 @@ func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
 		t.Fatalf("unknown row after accesses = (policy=%q, harness=%q), want (thompson, unknown)", storedPolicy, storedHarness)
 	}
 
+	// A resolved task's trial window is closed: a later claim or review round
+	// from another harness is not a takeover and keeps the Claude row
+	// ('thompson', 'claude'); once reopened, the same access marks it 'mixed'.
+	doneIss := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Resolved Claude row"})
+	e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (?, 'scouts', 'thompson', 1, 'claude')`, doneIss.ID)
+	e.exec(`UPDATE issues SET resolved_at = ? WHERE id = ?`, e.s.nowMS(), doneIss.ID)
+	if d := e.delegation(ag, doneIss, true); d == nil || d.Policy != "thompson" || !strings.Contains(d.Text, "delegate_task") {
+		t.Fatalf("antigravity access to resolved claude row = %+v, want policy=thompson with Antigravity text", d)
+	}
+	if err := e.s.recordDelegationRoundHarness(e.ctx, doneIss.ID, ag.Session); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.db.R.QueryRow(`SELECT policy, harness FROM delegation_assignments WHERE issue_id = ?`, doneIss.ID).Scan(&storedPolicy, &storedHarness); err != nil {
+		t.Fatal(err)
+	}
+	if storedPolicy != "thompson" || storedHarness != "claude" {
+		t.Fatalf("resolved claude row after antigravity accesses = (policy=%q, harness=%q), want (thompson, claude)", storedPolicy, storedHarness)
+	}
+	e.exec(`UPDATE issues SET resolved_at = NULL WHERE id = ?`, doneIss.ID)
+	if d := e.delegation(ag, doneIss, true); d == nil || d.Policy != "mixed" {
+		t.Fatalf("antigravity access to reopened claude row = %+v, want policy=mixed", d)
+	}
+
 	// Concurrent first-draw conflict across harnesses: atomic ON CONFLICT DO UPDATE
 	// marks a thompson row 'mixed' when a second harness loses the INSERT race, and
 	// both callers receive non-nil results for the same arm adapted to their harness.

@@ -849,6 +849,34 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (37, 1, 'box', 'ag-later-36', 'antigravity', 'google/antigravity', 36, 'ended', 50000, 600000)`,
 		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (37, 'claimed', 'issue', 100, 50000)`,
 		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (37, 'claimed', 'issue', 36, 500000)`,
+		// 37-42: the trial window closes at issues.resolved_at (200000 here); evidence from
+		// another harness that began after resolution is not a takeover during the trial.
+		// 37: Claude ran at draw, task resolved, Codex follow-up run ten days later -> claude:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at, resolved_at) VALUES (37, 1, 37, 'T37', '', 1, 1, '', 0, 0, 200000)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (19, 37, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (20, 37, 'openai/codex', 1, 864100000, 864200000, 'done', NULL)`,
+		// 38: Claude ran at draw, Antigravity run started at resolved_at (inclusive) -> claude:mixed
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at, resolved_at) VALUES (38, 1, 38, 'T38', '', 1, 1, '', 0, 0, 200000)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (21, 38, 'anthropic/claude-code', 1, 100000, 150000, 'released', NULL)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (22, 38, 'google/antigravity', 1, 200000, 210000, 'done', NULL)`,
+		// 39: Claude ran at draw, resolved task re-claimed by Codex after resolution -> claude:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at, resolved_at) VALUES (39, 1, 39, 'T39', '', 1, 1, 'openai/codex', 864100000, 0, 0, 200000)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (23, 39, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
+		// 40: Claude ran at draw, Codex claim taken before resolution and still held -> claude:mixed
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at, resolved_at) VALUES (40, 1, 40, 'T40', '', 1, 1, 'openai/codex', 180000, 0, 0, 200000)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (24, 40, 'anthropic/claude-code', 1, 100000, 150000, 'released', NULL)`,
+		// 41: Claude session claimed at draw, Antigravity session claimed after resolution -> claude:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at, resolved_at) VALUES (41, 1, 41, 'T41', '', 1, 1, '', 0, 0, 200000)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (38, 1, 'box', 'cl-draw-41', 'claude', 'anthropic/claude-code', 41, 'ended', 90000, 150000)`,
+		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (38, 'claimed', 'issue', 41, 95000)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (39, 1, 'box', 'ag-after-41', 'antigravity', 'google/antigravity', 41, 'ended', 800000, 1000000)`,
+		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (39, 'claimed', 'issue', 41, 900000)`,
+		// 42: Claude session claimed at draw, Antigravity session claimed before resolution -> claude:mixed
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at, resolved_at) VALUES (42, 1, 42, 'T42', '', 1, 1, '', 0, 0, 200000)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (40, 1, 'box', 'cl-draw-42', 'claude', 'anthropic/claude-code', 42, 'ended', 90000, 150000)`,
+		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (40, 'claimed', 'issue', 42, 95000)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (41, 1, 'box', 'ag-before-42', 'antigravity', 'google/antigravity', 42, 'ended', 170000, 300000)`,
+		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (41, 'claimed', 'issue', 42, 180000)`,
 	}
 	for n := 1; n <= 7; n++ {
 		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (%d, 'scouts', 'thompson', 100)`, n))
@@ -860,7 +888,7 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (22, 'scouts', 'best', 100000)`,
 		`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (23, 'none', 'excluded', 100000)`,
 	)
-	for n := 24; n <= 36; n++ {
+	for n := 24; n <= 42; n++ {
 		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (%d, 'scouts', 'thompson', 100000)`, n))
 	}
 	for _, q := range qs {
@@ -872,7 +900,7 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 	if _, err := d.W.ExecContext(ctx, string(body)); err != nil {
 		t.Fatal(err)
 	}
-	want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=unknown:thompson, 8=antigravity:thompson, 9=claude:mixed, 10=claude:mixed, 11=antigravity:thompson, 12=claude:mixed, 13=claude:thompson, 14=antigravity:thompson, 15=antigravity:mixed, 16=claude:mixed, 17=claude:mixed, 18=antigravity:thompson, 19=unknown:thompson, 20=antigravity:thompson, 21=unknown:thompson, 22=claude:best, 23=claude:excluded, 24=antigravity:thompson, 25=unknown:thompson, 26=antigravity:thompson, 27=unknown:thompson, 28=claude:mixed, 29=claude:thompson, 30=claude:mixed, 31=claude:thompson, 32=claude:mixed, 33=claude:thompson, 34=antigravity:thompson, 35=claude:mixed, 36=unknown:thompson"
+	want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=unknown:thompson, 8=antigravity:thompson, 9=claude:mixed, 10=claude:mixed, 11=antigravity:thompson, 12=claude:mixed, 13=claude:thompson, 14=antigravity:thompson, 15=antigravity:mixed, 16=claude:mixed, 17=claude:mixed, 18=antigravity:thompson, 19=unknown:thompson, 20=antigravity:thompson, 21=unknown:thompson, 22=claude:best, 23=claude:excluded, 24=antigravity:thompson, 25=unknown:thompson, 26=antigravity:thompson, 27=unknown:thompson, 28=claude:mixed, 29=claude:thompson, 30=claude:mixed, 31=claude:thompson, 32=claude:mixed, 33=claude:thompson, 34=antigravity:thompson, 35=claude:mixed, 36=unknown:thompson, 37=claude:thompson, 38=claude:mixed, 39=claude:thompson, 40=claude:mixed, 41=claude:thompson, 42=claude:mixed"
 	readBack := func() string {
 		var got string
 		if err := d.W.QueryRowContext(ctx, `SELECT group_concat(issue_id || '=' || harness || ':' || policy, ', ') FROM (SELECT issue_id, harness, policy FROM delegation_assignments ORDER BY issue_id)`).Scan(&got); err != nil {
