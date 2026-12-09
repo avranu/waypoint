@@ -844,6 +844,7 @@ func TestParseDate(t *testing.T) {
 	cases := map[string]string{
 		"today": "2026-10-07", "tomorrow": "2026-10-08", "+3d": "2026-10-10", "2w": "2026-10-21",
 		"-1d": "2026-10-06", "friday": "2026-10-09", "wed": "2026-10-14", "2026-12-25": "2026-12-25", "eom": "2026-10-31",
+		"1900-01-01": "1900-01-01", "9999-12-31": "9999-12-31",
 	}
 	for in, want := range cases {
 		got, err := ParseDate(in, now)
@@ -858,15 +859,28 @@ func TestParseDate(t *testing.T) {
 	}
 	e := newEnv(t)
 	p := e.project(e.admin, "Dates", "")
+	if _, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{Project: p.Key, Title: "Bad due on create", DueDate: "0002-12-25"}); err == nil {
+		t.Fatalf("CreateIssue accepted out-of-range due date 0002-12-25")
+	}
 	iss := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Due year validation"})
 	if _, err := e.s.UpdateIssue(e.ctx, e.admin, iss.Key, IssuePatch{DueDate: Some("0002-12-25")}); err == nil {
 		t.Fatalf("UpdateIssue accepted out-of-range due date 0002-12-25")
 	}
-	if got, err := e.s.GetIssue(e.ctx, e.admin, iss.Key); err != nil || got.DueDate != nil {
-		t.Fatalf("GetIssue after rejected due date = %v, %v; want nil", deref(got.DueDate), err)
+	if _, err := e.s.UpdateIssue(e.ctx, e.admin, iss.Key, IssuePatch{StartDate: Some("0020-12-25")}); err == nil {
+		t.Fatalf("UpdateIssue accepted out-of-range start date 0020-12-25")
+	}
+	got, err := e.s.GetIssue(e.ctx, e.admin, iss.Key)
+	if err != nil {
+		t.Fatalf("GetIssue after rejected dates: %v", err)
+	}
+	if got.DueDate != nil || got.StartDate != nil {
+		t.Fatalf("GetIssue after rejected dates = due:%v start:%v; want nil", deref(got.DueDate), deref(got.StartDate))
 	}
 	if _, err := e.s.UpdateIssue(e.ctx, e.admin, iss.Key, IssuePatch{DueDate: Some("2026-12-25")}); err != nil {
 		t.Fatalf("UpdateIssue valid due date: %v", err)
+	}
+	if _, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: "due:0002-01-01"}); err == nil || !strings.Contains(err.Error(), "out of range") {
+		t.Fatalf("Search due:0002-01-01 err = %v; want out of range error", err)
 	}
 }
 

@@ -688,43 +688,46 @@ export function DatePicker({
     p.close()
   }
 
-  const currentDraft = () => (inputRef.current ? inputRef.current.value : draft)
-
-  const commitIfValid = () => {
+  const commitDraftAndClose = () => {
     if (!dirtyRef.current) {
       closeAndReset()
       return
     }
-    const cur = currentDraft()
+    const input = inputRef.current
+    const cur = input?.value ?? ''
+    const badInput = !!input?.validity.badInput
     dirtyRef.current = false
-    if (cur !== (value ?? '') && isValidDateISO(cur)) {
+    if (!cur) {
+      if (!badInput && value !== null) onChange(null)
+    } else if (cur !== (value ?? '') && isValidDateISO(cur)) {
       onChange(cur)
     }
     closeAndReset()
   }
 
-  const handleClose = (reason?: PopoverCloseReason) => {
+  const onPopoverClose = (reason?: PopoverCloseReason) => {
     if (reason === 'escape') {
       closeAndReset()
       return
     }
-    commitIfValid()
+    commitDraftAndClose()
   }
 
   const handleToggle = () => {
-    if (p.open) commitIfValid()
+    if (p.open) commitDraftAndClose()
     else openPicker()
   }
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault()
     e.stopPropagation()
-    const badInput = !!inputRef.current?.validity.badInput
-    const cur = currentDraft()
+    const input = inputRef.current
+    const badInput = !!input?.validity.badInput
+    const cur = input?.value ?? ''
     if (!cur) {
       if (badInput) {
         setError('Enter a valid date.')
-        inputRef.current?.focus()
+        input?.focus()
         return
       }
       if (value !== null) onChange(null)
@@ -733,7 +736,7 @@ export function DatePicker({
     }
     if (!isValidDateISO(cur)) {
       setError('Enter a 4-digit year (1900–9999).')
-      inputRef.current?.focus()
+      input?.focus()
       return
     }
     if (cur !== value) onChange(cur)
@@ -768,7 +771,7 @@ export function DatePicker({
           {value ? shortDate(value) : unsetText(variant, placeholder)}
         </span>
       </PropButton>
-      <Popover open={p.open} onClose={handleClose} anchor={p.anchor}>
+      <Popover open={p.open} onClose={onPopoverClose} anchor={p.anchor}>
         <div className="flex w-full flex-col gap-1 p-1 sm:w-64">
           <form onSubmit={handleSubmit} noValidate className="flex items-center gap-1">
             <Input

@@ -2,12 +2,14 @@
 // never loses focus or closes the popover on the first year digit, never saves
 // intermediate nonsense years (0002/0020/0202), commits valid dates on Enter /
 // Save / outside-click / anchor-toggle, rejects invalid/incomplete dates with
-// accessible inline errors, cancels on Escape, clears cleanly, and works in
-// CreateIssue without submitting the parent dialog at both 1440px and 390px.
+// accessible inline errors, cancels valid edits on Escape, clears via Clear /
+// Enter / outside-click, skips no-op writes, and works inside CreateIssue
+// without submitting the parent dialog at both 1440px and 390px.
 // Needs user robin (run 01-signup-flow first).
 import { chromium } from "playwright";
 import fs from "node:fs";
 import { looks } from "./looks.mjs";
+import { isValidDateISO } from "../web/src/lib/format.ts";
 
 const [base, out] = process.argv.slice(2);
 fs.mkdirSync(out, { recursive: true });
@@ -15,6 +17,25 @@ const errors = [];
 const fail = (m) => (console.log("FAIL", m), errors.push(m));
 const ok = (c, m) => (c ? console.log("ok  ", m) : fail(m));
 const H = { "X-Waypoint-Client": "web" };
+
+// Unit assertions for client-side date validation boundaries and calendar rules.
+for (const valid of ["1900-01-01", "2024-02-29", "2026-12-25", "9999-12-31"]) {
+  ok(isValidDateISO(valid), `isValidDateISO accepts ${valid}`);
+}
+for (const invalid of [
+  "",
+  "0002-12-25",
+  "0020-12-25",
+  "0202-12-25",
+  "1899-12-31",
+  "2026-02-29",
+  "2026-02-30",
+  "2026-13-01",
+  "20260-01-01",
+  "not-a-date",
+]) {
+  ok(!isValidDateISO(invalid), `isValidDateISO rejects ${JSON.stringify(invalid)}`);
+}
 
 const browser = await chromium.launch();
 
@@ -42,7 +63,6 @@ async function run(width, scheme) {
     locale: "en-US",
   });
   const page = await ctx.newPage();
-  page.setDefaultTimeout(20000);
   page.on("pageerror", (e) => fail(`${tag} pageerror: ${e.message}`));
   page.on(
     "console",
@@ -77,7 +97,7 @@ async function run(width, scheme) {
   });
 
   // Track every PATCH payload sent for this issue so we can prove no
-  // intermediate nonsense year (e.g. 0002-12-25) is ever transmitted.
+  // intermediate nonsense year (e.g. 0002-12-25) or redundant write is sent.
   const patchedDates = [];
   page.on("request", (req) => {
     if (req.method() === "PATCH" && req.url().includes(`/api/v1/issues/${issue.key}`)) {
@@ -200,7 +220,16 @@ async function run(width, scheme) {
     `${tag}: Save button saved due_date=2027-12-25 (got ${afterSave2.due_date})`,
   );
 
-  // 3. Invalid partial year (0002) cannot be submitted via Save or Enter; aria-describedby links alert; Escape cancels.
+  // Clicking Save with an unchanged date closes cleanly and sends no PATCH.
+  patchedDates.length = 0;
+  await openDuePicker(page);
+  await input.waitFor();
+  await page.locator("[data-popover]").getByRole("button", { name: "Save" }).click();
+  await input.waitFor({ state: "detached" });
+  ok(patchedDates.length === 0, `${tag}: Save on unchanged date sends no PATCH`);
+
+  // 3. Invalid partial year (0002) cannot be submitted via Save or Enter; aria-describedby links alert;
+  //    Escape on a VALID edited draft (2031) cancels without saving.
   patchedDates.length = 0;
   await openDuePicker(page);
   await input.waitFor();
@@ -217,15 +246,23 @@ async function run(width, scheme) {
     return !!id && document.getElementById(id)?.getAttribute("role") === "alert";
   });
   ok(describedMatch, `${tag}: invalid input aria-describedby points to alert message`);
-  ok(patchedDates.length === 0, `${tag}: submitting partial year 0002 sends no PATCH`);
+  await page.keyboard.press("Enter");
+  ok(await input.isVisible(), `${tag}: pressing Enter with partial year 0002 keeps popover open`);
+  ok(patchedDates.length === 0, `${tag}: submitting partial year 0002 via Save/Enter sends no PATCH`);
   await page.screenshot({ path: `${out}/date-invalid-${width}-${scheme}.png` });
 
+  // Finish typing a valid year (2031) and press Escape: must cancel without saving.
+  await input.focus();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.type("2031");
+  ok((await input.inputValue()) === "2031-12-25", `${tag}: valid edit ready before Escape`);
   await page.keyboard.press("Escape");
   await input.waitFor({ state: "detached" });
   const afterCancel = await api("GET", `/issues/${issue.key}`);
   ok(
-    afterCancel.due_date === "2027-12-25",
-    `${tag}: Escape discarded invalid draft and preserved 2027-12-25 (got ${afterCancel.due_date})`,
+    patchedDates.length === 0 && afterCancel.due_date === "2027-12-25",
+    `${tag}: Escape discarded valid draft 2031-12-25 and preserved 2027-12-25 (sent=${JSON.stringify(patchedDates)}, saved=${afterCancel.due_date})`,
   );
 
   // 4. Typing a valid year (2028) and clicking outside commits cleanly;
@@ -357,7 +394,43 @@ async function run(width, scheme) {
     `${tag}: Tomorrow preset saved valid due_date (${afterQuick.due_date})`,
   );
 
-  // 7. Clearing all 3 date segments with Backspace + Enter clears the due date.
+  // 7. Clearing all 3 date segments with Backspace + outside-click clears the due date.
+  await openDuePicker(page);
+  await input.waitFor();
+  await input.focus();
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Backspace");
+  const clearOutsideResp = page.waitForResponse(
+    (r) =>
+      r.request().method() === "PATCH" &&
+      r.url().includes(`/api/v1/issues/${issue.key}`) &&
+      r.ok(),
+  );
+  await clickOutside(page, desktop);
+  await clearOutsideResp;
+  await input.waitFor({ state: "detached" });
+  const afterOutsideClear = await api("GET", `/issues/${issue.key}`);
+  ok(
+    afterOutsideClear.due_date === null,
+    `${tag}: clearing all segments + outside-click cleared due_date (got ${afterOutsideClear.due_date})`,
+  );
+
+  // 8. Re-set via Tomorrow, then clear all 3 segments + Enter.
+  await openDuePicker(page);
+  await input.waitFor();
+  const quickResp2 = page.waitForResponse(
+    (r) =>
+      r.request().method() === "PATCH" &&
+      r.url().includes(`/api/v1/issues/${issue.key}`) &&
+      r.ok(),
+  );
+  await page.locator("[data-popover]").getByRole("button", { name: /Tomorrow/ }).click();
+  await quickResp2;
+  await input.waitFor({ state: "detached" });
+
   await openDuePicker(page);
   await input.waitFor();
   await input.focus();
@@ -380,6 +453,23 @@ async function run(width, scheme) {
     afterKeyClear.due_date === null,
     `${tag}: clearing all segments + Enter cleared due_date (got ${afterKeyClear.due_date})`,
   );
+
+  // 9. CreateIssue dialog's DatePicker: Enter commits the date without closing/submitting the dialog.
+  await page.keyboard.press("c");
+  const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
+  await dialog.getByLabel("Issue title").fill("Draft with manual due date");
+  await dialog.locator('button[title="Due"]').click();
+  await input.waitFor();
+  if (!desktop) await input.focus();
+  await page.keyboard.type("06152026");
+  ok((await input.inputValue()) === "2026-06-15", `${tag}: CreateIssue DatePicker typed 2026-06-15`);
+  await page.keyboard.press("Enter");
+  await input.waitFor({ state: "detached" });
+  ok(await dialog.isVisible(), `${tag}: CreateIssue dialog stays open after DatePicker Enter`);
+  const pillText = (await dialog.locator('button[title="Due"]').textContent())?.trim() ?? "";
+  ok(/Jun 15/.test(pillText), `${tag}: CreateIssue Due pill shows Jun 15 (got ${pillText})`);
+  await page.keyboard.press("Escape");
 
   await ctx.close();
 }
