@@ -627,3 +627,73 @@ func (c *cli) detachUsageSync(sessionID, transcriptPath string) {
 	})
 	detachWP(payload, nil, "usage", "sync", "--hook")
 }
+
+// observeHarnessModel records the model a non-Claude harness's hook reports
+// for its session. reset (SessionStart) takes it as the session's baseline.
+// Otherwise it returns the model it replaced when that differs from this one,
+// which the caller sends as a PostModelSwitch: the first model seen for a
+// session is a baseline, not a switch, and so is an empty or "auto" one,
+// which says nothing about what the session runs (WP-2283). The comparison
+// happens inside the state lock, so two hooks racing on one change send it
+// once.
+func (c *cli) observeHarnessModel(sessionID, model string, reset bool) (from string, switched bool) {
+	model = strings.TrimSpace(model)
+	if sessionID == "" || c.dir == "" || model == "" || strings.EqualFold(model, "auto") {
+		return "", false
+	}
+	if prev, ok := c.loadState().SessionModels[sessionID]; ok && prev == model {
+		return "", false
+	}
+	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		prev := s.SessionModels[sessionID]
+		if prev == model {
+			return
+		}
+		if s.SessionModels == nil {
+			s.SessionModels = map[string]string{}
+		}
+		s.SessionModels[sessionID] = model
+		if prev != "" && !reset {
+			from, switched = prev, true
+		}
+		for k := range s.SessionModels {
+			if len(s.SessionModels) <= harnessStateCap {
+				break
+			}
+			if k != sessionID {
+				delete(s.SessionModels, k)
+			}
+		}
+	})
+	return from, switched
+}
+
+func (c *cli) clearHarnessModel(sessionID string) {
+	if sessionID == "" || c.dir == "" {
+		return
+	}
+	if _, ok := c.loadState().SessionModels[sessionID]; !ok {
+		return
+	}
+	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		delete(s.SessionModels, sessionID)
+	})
+}
+
+// sendModelSwitch sends the PostModelSwitch observeHarnessModel found. It runs
+// once the hook has answered, so a slow or unreachable server never delays or
+// changes the reply; a failed send is queued like any other event.
+func (c *cli) sendModelSwitch(in hookEventInput, from string) {
+	sw := hookEventInput{
+		Harness:       in.Harness,
+		SessionID:     in.SessionID,
+		Cwd:           in.Cwd,
+		HookEventName: "PostModelSwitch",
+		RawEvent:      "PostModelSwitch",
+		Source:        "inferred",
+		FromModel:     from,
+		ToModel:       in.Model,
+		Model:         in.Model,
+	}
+	evalHookEvent(c, sw, false)
+}

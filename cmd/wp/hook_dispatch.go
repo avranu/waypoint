@@ -180,6 +180,15 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 	if adapter.Name() == "antigravity" && in.TranscriptPath != "" {
 		in.TranscriptPath = canonicalAntigravityUsagePath(in.TranscriptPath)
 	}
+	// A harness with no PostModelSwitch hook shows a switch only as another
+	// model on its next hook (WP-2283). The send follows the reply.
+	if adapter.Name() != "claude" && in.AgentID == "" {
+		if kind == harness.KindSessionEnd || in.HookEventName == harness.EventSessionEnd {
+			c.clearHarnessModel(in.SessionID)
+		} else if from, ok := c.observeHarnessModel(in.SessionID, in.Model, in.HookEventName == harness.EventSessionStart); ok {
+			defer c.sendModelSwitch(in, from)
+		}
+	}
 	caps := adapter.Caps()
 	if c.agent == "" {
 		if _, set := c.explicitAgent(); !set {
