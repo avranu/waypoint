@@ -890,7 +890,7 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 		if err != nil {
 			return nil, err
 		}
-		if stored := cmp(storedHarness, "claude"); stored != h && got.Policy == "thompson" {
+		if stored := cmp(storedHarness, "claude"); stored != "unknown" && stored != h && got.Policy == "thompson" {
 			if uerr := s.markDelegationMixed(ctx, a, i.ID, stored, h); uerr != nil {
 				return nil, uerr
 			}
@@ -941,12 +941,12 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 		if _, err := t.ExecContext(ctx, `INSERT INTO delegation_assignments(issue_id, arm, policy, propensity, shares, risk, text_len, via, assigned_at, harness)
 			VALUES (?,?,?,?,?,?,?,?,?,?)
 			ON CONFLICT(issue_id) DO UPDATE SET
-				policy = CASE WHEN delegation_assignments.policy = 'thompson' AND coalesce(nullif(delegation_assignments.harness, ''), 'claude') != excluded.harness THEN 'mixed' ELSE delegation_assignments.policy END`,
+				policy = CASE WHEN delegation_assignments.policy = 'thompson' AND delegation_assignments.harness != 'unknown' AND coalesce(nullif(delegation_assignments.harness, ''), 'claude') != excluded.harness THEN 'mixed' ELSE delegation_assignments.policy END`,
 			i.ID, arm, policy, propensity, string(raw), risk, prepTextLen(i), via, s.nowMS(), h); err != nil {
 			return err
 		}
 		if prevErr == nil && prevPolicy == "thompson" {
-			if stored := cmp(prevHarness, "claude"); stored != h {
+			if stored := cmp(prevHarness, "claude"); stored != "unknown" && stored != h {
 				t.emit(&Event{
 					Kind:      "delegation.mixed",
 					ProjectID: i.ProjectID,
@@ -1001,7 +1001,7 @@ func (s *Service) recordDelegationRoundHarness(ctx context.Context, issueID, ses
 		return err
 	}
 	stored := cmp(storedHarness, "claude")
-	if stored != h && got.Policy == "thompson" {
+	if stored != "unknown" && stored != h && got.Policy == "thompson" {
 		return s.markDelegationMixed(ctx, SystemActor(), issueID, stored, h)
 	}
 	return nil

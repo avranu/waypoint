@@ -987,6 +987,31 @@ func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
 		t.Fatalf("best row takeover = %+v, want policy=best with antigravity text", bestTaken)
 	}
 
+	// Evidence-free backfilled row (harness='unknown') is NOT misrecorded as a
+	// cross-harness takeover when Claude or Antigravity touches it via IssueArms
+	// or recordDelegationRoundHarness; it stays ('thompson', 'unknown'), still
+	// renders the caller's harness text, and stays out of Claude's partition.
+	unkIss := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Unknown harness row"})
+	e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (?, 'scouts', 'thompson', 1, 'unknown')`, unkIss.ID)
+	if d := e.delegation(cl, unkIss, true); d == nil || d.Policy != "thompson" || !strings.Contains(d.Text, "haiku-worker") {
+		t.Fatalf("claude access to unknown row = %+v, want policy=thompson with Claude text", d)
+	}
+	if err := e.s.recordDelegationRoundHarness(e.ctx, unkIss.ID, clSID); err != nil {
+		t.Fatal(err)
+	}
+	if d := e.delegation(ag, unkIss, true); d == nil || d.Policy != "thompson" || !strings.Contains(d.Text, "delegate_task") {
+		t.Fatalf("antigravity access to unknown row = %+v, want policy=thompson with Antigravity text", d)
+	}
+	if err := e.s.recordDelegationRoundHarness(e.ctx, unkIss.ID, ag.Session); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.db.R.QueryRow(`SELECT policy, harness FROM delegation_assignments WHERE issue_id = ?`, unkIss.ID).Scan(&storedPolicy, &storedHarness); err != nil {
+		t.Fatal(err)
+	}
+	if storedPolicy != "thompson" || storedHarness != "unknown" {
+		t.Fatalf("unknown row after accesses = (policy=%q, harness=%q), want (thompson, unknown)", storedPolicy, storedHarness)
+	}
+
 	// Concurrent first-draw conflict across harnesses: atomic ON CONFLICT DO UPDATE
 	// marks a thompson row 'mixed' when a second harness loses the INSERT race, and
 	// both callers receive non-nil results for the same arm adapted to their harness.
