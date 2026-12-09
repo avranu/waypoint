@@ -190,6 +190,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 	switch kind {
 	case harness.KindEvent:
 		var slashRep harness.Reply
+		var modelPost func()
 		if in.HookEventName == harness.EventSessionStart {
 			if filepath.IsAbs(in.Cwd) {
 				c.rememberSessionRoot(in.SessionID, in.Cwd)
@@ -201,6 +202,10 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				c.clearHarnessPrompt(in.SessionID)
 				c.clearHarnessContinuation(in.SessionID)
 			}
+			c.baselineHarnessHookModel(adapter, in)
+		}
+		if in.HookEventName == harness.EventSessionEnd {
+			c.clearHarnessModel(in.SessionID)
 		}
 		if in.HookEventName == harness.EventUserPromptSubmit {
 			// Codex fires UserPromptSubmit for spawned subagents with agent_id
@@ -214,15 +219,18 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			if filepath.IsAbs(in.Cwd) {
 				c.rememberSessionRoot(in.SessionID, in.Cwd)
 			}
+			modelPost = c.observeHarnessHookModel(adapter, in, caps, true, noPrompts)
 			// Do not mistake a Stop-hook continuation prompt (re-injected by
 			// Gemini CLI or Codex) for a human typing a new prompt.
 			if c.consumeMatchingContinuation(in.SessionID, promptDigest(in.Prompt)) {
 				writeAdapterReply(stdout, adapter, harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent})
+				runPostWrite(modelPost)
 				return
 			}
 			slashRep = evalHookSlash(c, in)
 			if slashRep.StopTurn {
 				writeAdapterReply(stdout, adapter, slashRep)
+				runPostWrite(modelPost)
 				return
 			}
 			c.resumeTaskClock(in.SessionID, in.Cwd, in.Prompt)
@@ -236,7 +244,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			}
 		}
 		writeAdapterReply(stdout, adapter, rep)
-		runPostWrite(post)
+		runPostWrite(post, modelPost)
 
 	case harness.KindPreInvocation:
 		// Antigravity fires PreInvocation before every model call in a turn.
@@ -283,6 +291,11 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		// invocations in the same subagent turn must not fetch the parent's
 		// bundle either.
 		isSubagent := pHash != "" && c.isSubagentPrompt(pHash)
+		if isSubagent {
+			c.markSubagentSession(in.SessionID)
+		} else if modelPost := c.observeHarnessHookModel(adapter, in, caps, true, noPrompts); modelPost != nil {
+			postFns = append(postFns, modelPost)
+		}
 		if isNewPrompt && isSubagent {
 			c.clearHarnessContinuation(in.SessionID)
 			c.rememberHarnessTurn(in.SessionID, pHash, ev)
@@ -300,6 +313,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				c.markHarnessTurnEnded(in.SessionID)
 				slashRep.Event = harness.EventPreInvocation
 				writeAdapterReply(stdout, adapter, slashRep)
+				runPostWrite(postFns...)
 				return
 			}
 			c.resumeTaskClock(in.SessionID, in.Cwd, in.Prompt)
@@ -383,6 +397,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		if adapter.Name() == "antigravity" && ev.RawToolName == "invoke_subagent" {
 			c.noteSubagentPrompts(harness.AntigravitySubagentPrompts(ev.RawToolInput))
 		}
+		if modelPost := c.observeHarnessHookModel(adapter, in, caps, false, noPrompts); modelPost != nil {
+			postFns = append(postFns, modelPost)
+		}
 		guardRep, guardPost := evalHookGuard(c, in)
 		if guardPost != nil {
 			postFns = append(postFns, guardPost)
@@ -448,6 +465,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			c.touchHarnessPrompt(in.SessionID)
 		}
 		var postFns []func()
+		if modelPost := c.observeHarnessHookModel(adapter, in, caps, false, noPrompts); modelPost != nil {
+			postFns = append(postFns, modelPost)
+		}
 		if in.ToolName == harness.ToolRead {
 			c.keepScreenshot(in)
 		}
@@ -539,6 +559,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				bgArmed = c.setBackgroundContinuation(in.SessionID, h)
 			}
 		}
+		modelPost := c.observeHarnessHookModel(adapter, in, caps, true, noPrompts)
 		rep, post := evalHookEvent(c, in, noPrompts)
 		// The turn is over: a stop wp ship left for it has nothing to end.
 		_ = c.takeDeferredStop(in.SessionID)
@@ -571,7 +592,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		if !caps.AsyncHooks {
 			c.detachUsageSync(in.SessionID, in.TranscriptPath)
 		}
-		runPostWrite(post)
+		runPostWrite(post, modelPost)
 		c.refreshHarnessHooks(adapter)
 
 	case harness.KindSessionEnd:
@@ -579,6 +600,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		// report's requests, which run on in a process of their own.
 		c.clearHarnessPrompt(in.SessionID)
 		c.clearHarnessContinuation(in.SessionID)
+		c.clearHarnessModel(in.SessionID)
 		rep, post := evalHookEvent(c, in, noPrompts)
 		writeAdapterReply(stdout, adapter, rep)
 		c.reportTaskUsageAfter(in, caps)

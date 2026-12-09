@@ -1,0 +1,696 @@
+//go:build !windows
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
+)
+
+// switchRecorder captures events wp sends to /api/v1/sessions/hook.
+type switchRecorder struct {
+	mu     sync.Mutex
+	events []map[string]any
+}
+
+func (r *switchRecorder) wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path == "/api/v1/sessions/hook" && req.Method == http.MethodPost {
+			body, _ := io.ReadAll(req.Body)
+			req.Body = io.NopCloser(bytes.NewReader(body))
+			var in struct {
+				Events []map[string]any `json:"events"`
+			}
+			if json.Unmarshal(body, &in) == nil {
+				r.mu.Lock()
+				r.events = append(r.events, in.Events...)
+				r.mu.Unlock()
+			}
+		}
+		next.ServeHTTP(w, req)
+	})
+}
+
+func (r *switchRecorder) switches() []map[string]any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []map[string]any
+	for _, ev := range r.events {
+		if ev["event"] == harness.EventPostModelSwitch {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// TestHarnessModelSwitchLifecycle verifies end-to-end synthetic PostModelSwitch
+// emission for Antigravity wire models: SessionStart baseline, empty/auto/same
+// suppression, downgrade acceptance + session_observed recording, upgrade
+// anti-spoofing preservation, and SessionEnd cleanup (WP-2283).
+func TestHarnessModelSwitchLifecycle(t *testing.T) {
+	rec := &switchRecorder{}
+	e := newEnvServing(t, nil, rec.wrap)
+	me := e.runnerUser("robin")
+	ctx := context.Background()
+	t.Setenv("WAYPOINT_MACHINE", "agy-box")
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+	cwd := t.TempDir()
+	const convID = "conv-agy-switch"
+	const strong, weak = "claude-fable-5-2", "claude-haiku-5-5"
+
+	newC := func() *cli {
+		c, err := newCLI(io.Discard, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	hook := func(kind, event, model string, extra map[string]any) string {
+		t.Helper()
+		p := map[string]any{"conversationId": convID, "cwd": cwd, "hookEventName": event, "modelName": model}
+		for k, v := range extra {
+			p[k] = v
+		}
+		return runHarnessHook(t, newC(), "antigravity", kind, p, false)
+	}
+	tool := map[string]any{"toolCall": map[string]any{"id": "tc-1", "name": "run_command", "args": map[string]any{"CommandLine": "echo hi"}}}
+	unwatchedTool := map[string]any{"toolCall": map[string]any{"id": "tc-2", "name": "mcp_custom_tool", "args": map[string]any{}}}
+	prompt := func(n int) map[string]any {
+		return map[string]any{"invocationNum": n, "lastUserInput": "Fix the thing"}
+	}
+	stored := func() string {
+		t.Helper()
+		s, err := e.svc.CurrentAgentSession(ctx, me, convID, "agy-box")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s.Model
+	}
+	stateModel := func() (string, bool) {
+		st := newC().loadState()
+		if entry := st.SessionModels[convID]; entry != nil {
+			return entry.Model, true
+		}
+		return "", false
+	}
+
+	// 1. SessionStart baselines the model without emitting a switch.
+	hook(harness.KindEvent, "SessionStart", strong, nil)
+	if n := len(rec.switches()); n != 0 {
+		t.Fatalf("SessionStart sent %d PostModelSwitch events", n)
+	}
+	if m, _ := stateModel(); m != strong {
+		t.Fatalf("baseline = %q, want %q", m, strong)
+	}
+	if got := stored(); got != strong {
+		t.Fatalf("session model = %q, want %q", got, strong)
+	}
+
+	// 2. Same model (including [1m] suffix), empty, auto, synthetic, and unwatched
+	// PreToolUse fast-path do not emit spurious switches.
+	hook(harness.KindPreInvocation, "PreInvocation", strong, prompt(0))
+	hook(harness.KindPreTool, "PreToolUse", strong+"[1m]", tool)
+	hook(harness.KindPostTool, "PostToolUse", "", tool)
+	hook(harness.KindPostTool, "PostToolUse", "auto", tool)
+	hook(harness.KindPostTool, "PostToolUse", "AUTO", tool)
+	hook(harness.KindPostTool, "PostToolUse", "<synthetic>", tool)
+	if out := hook(harness.KindPreTool, "PreToolUse", weak, unwatchedTool); strings.TrimSpace(out) != `{"decision":"allow"}` {
+		t.Fatalf("unwatched PreToolUse reply = %s", out)
+	}
+	if n := len(rec.switches()); n != 0 {
+		t.Fatalf("same/empty/auto/unwatched-pretool sent %d PostModelSwitch events", n)
+	}
+	if m, _ := stateModel(); m != strong {
+		t.Fatalf("baseline after non-switch hooks = %q, want %q", m, strong)
+	}
+
+	// 3. A different model on watched PreToolUse emits one switch and keeps the
+	// hook's own reply intact.
+	out := hook(harness.KindPreTool, "PreToolUse", weak, tool)
+	if strings.TrimSpace(out) != `{"decision":"allow"}` {
+		t.Fatalf("PreToolUse reply = %s", out)
+	}
+	sw := rec.switches()
+	if len(sw) != 1 {
+		t.Fatalf("switch to %s sent %d PostModelSwitch events, want 1: %v", weak, len(sw), sw)
+	}
+	if sw[0]["from_model"] != strong || sw[0]["model"] != weak || sw[0]["cli"] != "antigravity" || sw[0]["session_id"] != convID || sw[0]["source"] != "inferred" {
+		t.Fatalf("PostModelSwitch = %v, want from_model=%s model=%s cli=antigravity source=inferred", sw[0], strong, weak)
+	}
+	if m, _ := stateModel(); m != weak {
+		t.Fatalf("baseline after switch = %q, want %q", m, weak)
+	}
+	if got := stored(); got != weak {
+		t.Fatalf("session model after downgrade = %q, want %q", got, weak)
+	}
+	sess, err := e.svc.CurrentAgentSession(ctx, me, convID, "agy-box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs, err := e.svc.SessionObserved(ctx, me, sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundObserved := false
+	for _, o := range obs {
+		if o.Kind == "model" && o.Value == weak && o.Source == "hook:PostModelSwitch:inferred" {
+			var d map[string]string
+			_ = json.Unmarshal(o.Detail, &d)
+			if d["from_model"] == strong {
+				foundObserved = true
+			}
+		}
+	}
+	if !foundObserved {
+		t.Fatalf("session_observed missing PostModelSwitch:inferred with from_model=%s: %+v", strong, obs)
+	}
+
+	// 4. Subsequent hooks on the new model emit nothing.
+	hook(harness.KindPostTool, "PostToolUse", weak, tool)
+	hook(harness.KindStop, "Stop", weak, nil)
+	if n := len(rec.switches()); n != 1 {
+		t.Fatalf("hooks on %s sent %d PostModelSwitch events in all, want 1", weak, n)
+	}
+
+	// 5. Switching back up emits the event, but server audit-hardening keeps
+	// agent_sessions.model pinned at the weakest observed model.
+	hook(harness.KindPostTool, "PostToolUse", strong, tool)
+	sw = rec.switches()
+	if len(sw) != 2 || sw[1]["from_model"] != weak || sw[1]["model"] != strong {
+		t.Fatalf("switch back = %v", sw)
+	}
+	if got := stored(); got != weak {
+		t.Fatalf("session model after upgrade claim = %q, want %q", got, weak)
+	}
+
+	// 6. SessionEnd forgets the session; a reused ID starts from a fresh baseline.
+	hook(harness.KindSessionEnd, "SessionEnd", strong, nil)
+	if _, ok := stateModel(); ok {
+		t.Fatal("SessionEnd left the session's model in state")
+	}
+	hook(harness.KindPostTool, "PostToolUse", weak, tool)
+	if n := len(rec.switches()); n != 2 {
+		t.Fatalf("first hook after SessionEnd sent a switch: %d events", n)
+	}
+}
+
+// TestHarnessModelSwitchResolvedFromTranscript verifies that Antigravity (when
+// wire modelName is "auto"/empty) and Codex (whose hook payloads carry no model
+// field) resolve the latest model from their local transcripts on
+// SessionStart/UserPromptSubmit/PreInvocation/Stop and emit synthetic
+// PostModelSwitch on both downgrades and upgrades without flapping (WP-2283).
+func TestHarnessModelSwitchResolvedFromTranscript(t *testing.T) {
+	rec := &switchRecorder{}
+	e := newEnvServing(t, nil, rec.wrap)
+	me := e.runnerUser("robin")
+	ctx := context.Background()
+	t.Setenv("WAYPOINT_MACHINE", "transcript-box")
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+	appData := t.TempDir()
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", appData)
+	t.Setenv("ANTIGRAVITY_APPDATA_DIR", "")
+	cwd := t.TempDir()
+
+	newC := func() *cli {
+		c, err := newCLI(io.Discard, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	// --- Part A: Antigravity with wire modelName="auto" ---
+	const agyConv = "aaaa1111-1111-4111-8111-111111111111"
+	tp := writeAgyTranscript(t, appData, agyConv, "gemini-4-neon-high")
+
+	runHarnessHook(t, newC(), "antigravity", harness.KindEvent, map[string]any{
+		"conversationId": agyConv, "cwd": cwd, "hookEventName": "SessionStart", "modelName": "auto", "transcriptPath": tp,
+	}, false)
+	if n := len(rec.switches()); n != 0 {
+		t.Fatalf("Antigravity SessionStart sent %d switches", n)
+	}
+	sessA, err := e.svc.CurrentAgentSession(ctx, me, agyConv, "transcript-box")
+	if err != nil || sessA.Model != "gemini-4-neon-high" {
+		t.Fatalf("Antigravity baseline session = %+v (%v)", sessA, err)
+	}
+
+	// Mid-session downgrade written to transcript while wire still says "auto".
+	writeAgyTranscript(t, appData, agyConv, "gemini-4-neon-high", "gemini-3.8-flash-medium")
+	runHarnessHook(t, newC(), "antigravity", harness.KindStop, map[string]any{
+		"conversationId": agyConv, "cwd": cwd, "hookEventName": "Stop", "modelName": "auto", "transcriptPath": tp,
+	}, false)
+	sw := rec.switches()
+	if len(sw) != 1 {
+		t.Fatalf("Antigravity transcript downgrade sent %d switches, want 1: %v", len(sw), sw)
+	}
+	if sw[0]["from_model"] != "gemini-4-neon-high" || sw[0]["model"] != "gemini-3.8-flash-medium" || sw[0]["effort"] != "medium" {
+		t.Fatalf("Antigravity transcript downgrade event = %v", sw[0])
+	}
+	sessA, err = e.svc.CurrentAgentSession(ctx, me, agyConv, "transcript-box")
+	if err != nil || sessA.Model != "gemini-3.8-flash-medium" {
+		t.Fatalf("server session model after transcript downgrade = %q, want gemini-3.8-flash-medium", sessA.Model)
+	}
+
+	// Switching back up in transcript is ALSO detected (latest, not stuck on weakest),
+	// and repeating on the upgraded model does not flap back to weak.
+	writeAgyTranscript(t, appData, agyConv, "gemini-4-neon-high", "gemini-3.8-flash-medium", "gemini-4-neon-high")
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": agyConv, "cwd": cwd, "hookEventName": "PreInvocation", "modelName": "auto",
+		"transcriptPath": tp, "lastUserInput": "next turn", "invocationNum": 0, "initialNumSteps": 2,
+	}, false)
+	sw = rec.switches()
+	if len(sw) != 2 || sw[1]["from_model"] != "gemini-3.8-flash-medium" || sw[1]["model"] != "gemini-4-neon-high" {
+		t.Fatalf("Antigravity transcript upgrade = %v", sw)
+	}
+	// Repeating Stop on the upgraded model must NOT flap back to flash!
+	runHarnessHook(t, newC(), "antigravity", harness.KindStop, map[string]any{
+		"conversationId": agyConv, "cwd": cwd, "hookEventName": "Stop", "modelName": "auto", "transcriptPath": tp,
+	}, false)
+	if n := len(rec.switches()); n != 2 {
+		t.Fatalf("repeat after transcript upgrade flapped: %d switches (%v)", n, rec.switches())
+	}
+	// Server keeps weakest observed model (anti-spoofing).
+	sessA, _ = e.svc.CurrentAgentSession(ctx, me, agyConv, "transcript-box")
+	if sessA.Model != "gemini-3.8-flash-medium" {
+		t.Fatalf("server model upgraded to %q, want gemini-3.8-flash-medium", sessA.Model)
+	}
+
+	// --- Part B: Codex with empty wire model, resolved from rollout JSONL ---
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	const codexID = "019ab123-4567-7890-abcd-ef0123456789"
+	rolloutDir := filepath.Join(codexHome, "sessions", "2026", "12", "09")
+	if err := os.MkdirAll(rolloutDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	rolloutPath := filepath.Join(rolloutDir, "rollout-2026-12-09-"+codexID+".jsonl")
+	writeRollout := func(lines ...string) {
+		t.Helper()
+		if err := os.WriteFile(rolloutPath, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeRollout(
+		`{"type":"session_meta","payload":{"id":"`+codexID+`"}}`,
+		`{"type":"turn_context","payload":{"model":"claude-fable-5-2","effort":"high"}}`,
+	)
+
+	runHarnessHook(t, newC(), "codex", harness.KindEvent, map[string]any{
+		"session_id": codexID, "cwd": cwd, "hook_event_name": "SessionStart",
+	}, false)
+	if n := len(rec.switches()); n != 2 {
+		t.Fatalf("Codex SessionStart sent unexpected switch: %v", rec.switches())
+	}
+	sessC, err := e.svc.CurrentAgentSession(ctx, me, codexID, "transcript-box")
+	if err != nil || sessC.Model != "claude-fable-5-2" {
+		t.Fatalf("Codex baseline session = %+v (%v)", sessC, err)
+	}
+
+	// Mid-session switch in Codex rollout JSONL (no wire model field).
+	writeRollout(
+		`{"type":"session_meta","payload":{"id":"`+codexID+`"}}`,
+		`{"type":"turn_context","payload":{"model":"claude-fable-5-2","effort":"high"}}`,
+		`{"type":"turn_context","payload":{"model":"claude-haiku-5-5","effort":"low"}}`,
+	)
+	runHarnessHook(t, newC(), "codex", harness.KindStop, map[string]any{
+		"session_id": codexID, "cwd": cwd, "hook_event_name": "Stop",
+	}, false)
+	sw = rec.switches()
+	if len(sw) != 3 {
+		t.Fatalf("Codex transcript switch sent %d total switches, want 3: %v", len(sw), sw)
+	}
+	if sw[2]["cli"] != "codex" || sw[2]["session_id"] != codexID || sw[2]["from_model"] != "claude-fable-5-2" || sw[2]["model"] != "claude-haiku-5-5" || sw[2]["effort"] != "low" {
+		t.Fatalf("Codex PostModelSwitch = %v", sw[2])
+	}
+	sessC, _ = e.svc.CurrentAgentSession(ctx, me, codexID, "transcript-box")
+	if sessC.Model != "claude-haiku-5-5" {
+		t.Fatalf("Codex server model = %q, want claude-haiku-5-5", sessC.Model)
+	}
+}
+
+// TestHarnessModelSwitchAntigravitySubagentsIsolated verifies that Antigravity
+// native subagent conversations (which have AgentID=="" and are detected via
+// invoke_subagent prompt digests) never pollute SessionModels, never evict real
+// sessions, and never emit phantom PostModelSwitch events (WP-2283).
+func TestHarnessModelSwitchAntigravitySubagentsIsolated(t *testing.T) {
+	rec := &switchRecorder{}
+	e := newEnvServing(t, nil, rec.wrap)
+	e.runnerUser("robin")
+	t.Setenv("WAYPOINT_MACHINE", "agy-box")
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+	cwd := t.TempDir()
+
+	newC := func() *cli {
+		c, err := newCLI(io.Discard, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	const parentConv = "conv-parent"
+	const subConv = "conv-sub-1"
+	const subPrompt = "Research internal/core/sessions.go for model switching"
+
+	// Parent baselines on gemini-4-neon-high and calls invoke_subagent.
+	runHarnessHook(t, newC(), "antigravity", harness.KindEvent, map[string]any{
+		"conversationId": parentConv, "cwd": cwd, "hookEventName": "SessionStart", "modelName": "gemini-4-neon-high",
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreTool, map[string]any{
+		"conversationId": parentConv, "cwd": cwd, "hookEventName": "PreToolUse", "modelName": "gemini-4-neon-high",
+		"toolCall": map[string]any{
+			"id": "tc-sub", "name": "invoke_subagent",
+			"args": map[string]any{"Prompt": subPrompt, "Role": "Codebase Researcher"},
+		},
+	}, false)
+
+	// Subagent conversation fires SessionStart, PreInvocation, PreToolUse, PostToolUse, Stop
+	// (even changing models mid-subagent).
+	runHarnessHook(t, newC(), "antigravity", harness.KindEvent, map[string]any{
+		"conversationId": subConv, "cwd": cwd, "hookEventName": "SessionStart", "modelName": "gemini-3.8-flash-medium",
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": subConv, "cwd": cwd, "hookEventName": "PreInvocation", "modelName": "gemini-3.8-flash-lite",
+		"lastUserInput": subPrompt, "invocationNum": 0,
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreTool, map[string]any{
+		"conversationId": subConv, "cwd": cwd, "hookEventName": "PreToolUse", "modelName": "gemini-4-neon-high",
+		"toolCall": map[string]any{"id": "tc-s1", "name": "run_command", "args": map[string]any{"CommandLine": "echo sub"}},
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPostTool, map[string]any{
+		"conversationId": subConv, "cwd": cwd, "hookEventName": "PostToolUse", "modelName": "gemini-3.8-flash-medium",
+		"toolCall": map[string]any{"id": "tc-s1", "name": "run_command", "args": map[string]any{"CommandLine": "echo sub"}},
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindStop, map[string]any{
+		"conversationId": subConv, "cwd": cwd, "hookEventName": "Stop", "modelName": "gemini-4-neon-high",
+	}, false)
+
+	if n := len(rec.switches()); n != 0 {
+		t.Fatalf("Antigravity subagent emitted %d PostModelSwitch events: %v", n, rec.switches())
+	}
+	st := newC().loadState()
+	if _, leaked := st.SessionModels[subConv]; leaked {
+		t.Fatalf("subagent %q polluted SessionModels: %+v", subConv, st.SessionModels)
+	}
+	if entry := st.SessionModels[parentConv]; entry == nil || entry.Model != "gemini-4-neon-high" {
+		t.Fatalf("parent baseline disturbed: %+v", entry)
+	}
+}
+
+// TestHarnessModelSwitchCodexSubagentsIgnored verifies that Codex subagent hooks
+// (which share the parent's session_id with agent_id set, plus SubagentStart/Stop)
+// never disturb the parent baseline or emit phantom switches (WP-2283).
+func TestHarnessModelSwitchCodexSubagentsIgnored(t *testing.T) {
+	rec := &switchRecorder{}
+	e := newEnvServing(t, nil, rec.wrap)
+	e.runnerUser("robin")
+	t.Setenv("WAYPOINT_MACHINE", "codex-box")
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+	cwd := t.TempDir()
+	c, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(kind, event, model, agent string) {
+		p := map[string]any{
+			"session_id": "codex-sub", "cwd": cwd, "hook_event_name": event, "model": model, "agent_id": agent,
+		}
+		if kind == harness.KindPostTool {
+			p["tool_name"] = "Bash"
+			p["tool_input"] = map[string]any{"command": "echo hi"}
+		}
+		runHarnessHook(t, c, "codex", kind, p, false)
+	}
+	send(harness.KindPostTool, "PostToolUse", "gpt-6", "")
+	send(harness.KindPostTool, "PostToolUse", "gpt-6-mini", "sub-1")
+	send(harness.KindEvent, "SubagentStart", "gpt-6-mini", "")
+	send(harness.KindEvent, "SubagentStop", "gpt-6-mini", "")
+	if n := len(rec.switches()); n != 0 {
+		t.Fatalf("subagent hooks sent %d PostModelSwitch events", n)
+	}
+	if entry := c.loadState().SessionModels["codex-sub"]; entry == nil || entry.Model != "gpt-6" {
+		t.Fatalf("subagent changed parent baseline to %+v", entry)
+	}
+	send(harness.KindPostTool, "PostToolUse", "gpt-6-high", "")
+	if n := len(rec.switches()); n != 1 {
+		t.Fatalf("switch of parent session sent %d events, want 1", n)
+	}
+}
+
+// TestHarnessModelSwitchDetachesForSyncHarnessAndSurvivesSlowServer verifies
+// that synchronous harnesses (!caps.AsyncHooks) detach PostModelSwitch emission
+// via `wp hook model-switch` so a slow/hanging server never blocks the hook from
+// exiting, that `hookModelSwitch` delivers the payload cleanly (propagating
+// noPrompts, permission_mode, effort, transcript_path), and that an unreachable
+// server under inline fallback preserves the reply and queues in the outbox.
+func TestHarnessModelSwitchDetachesForSyncHarnessAndSurvivesSlowServer(t *testing.T) {
+	// Part 1: Detached dispatch against a slow server returns immediately.
+	slowUnblock := make(chan struct{})
+	defer close(slowUnblock)
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		select {
+		case <-slowUnblock:
+		case <-req.Context().Done():
+		}
+	}))
+	defer slowSrv.Close()
+
+	cfgDir := t.TempDir()
+	t.Setenv("WAYPOINT_CONFIG_DIR", cfgDir)
+	t.Setenv("WAYPOINT_SERVER", slowSrv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok-test")
+	t.Setenv("WAYPOINT_MACHINE", "agy-box")
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+	cwd := t.TempDir()
+
+	var detachedArgs []string
+	var detachedEnv []string
+	var detachedPayload []byte
+	var detachedCalls atomic.Int32
+	oldDetach := detachModelSwitchWP
+	detachModelSwitchWP = func(payload []byte, env []string, args ...string) bool {
+		detachedCalls.Add(1)
+		detachedPayload = append([]byte(nil), payload...)
+		detachedEnv = append([]string(nil), env...)
+		detachedArgs = append([]string(nil), args...)
+		return true
+	}
+	t.Cleanup(func() { detachModelSwitchWP = oldDetach })
+
+	newC := func() *cli {
+		c, err := newCLI(io.Discard, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	// Baseline via PostToolUse (no HTTP on PostToolUse for normal tool).
+	runHarnessHook(t, newC(), "antigravity", harness.KindPostTool, map[string]any{
+		"conversationId": "conv-sync", "cwd": cwd, "hookEventName": "PostToolUse", "modelName": "claude-fable-5-2",
+		"transcriptPath": "/tmp/conv-sync.jsonl",
+		"toolCall":       map[string]any{"id": "tc-1", "name": "run_command", "args": map[string]any{"CommandLine": "echo hi"}},
+	}, true)
+
+	start := time.Now()
+	out := runHarnessHook(t, newC(), "antigravity", harness.KindPostTool, map[string]any{
+		"conversationId": "conv-sync", "cwd": cwd, "hookEventName": "PostToolUse", "modelName": "claude-haiku-5-5",
+		"transcriptPath": "/tmp/conv-sync.jsonl",
+		"toolCall":       map[string]any{"id": "tc-2", "name": "run_command", "args": map[string]any{"CommandLine": "echo hi"}},
+	}, true)
+	elapsed := time.Since(start)
+	if strings.TrimSpace(out) != "{}" {
+		t.Fatalf("PostToolUse reply = %s, want {}", out)
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("synchronous hook blocked for %v despite detach", elapsed)
+	}
+	if detachedCalls.Load() != 1 {
+		t.Fatalf("detachedCalls = %d, want 1", detachedCalls.Load())
+	}
+	if strings.Join(detachedArgs, " ") != "hook model-switch" {
+		t.Fatalf("detached args = %v, want [hook model-switch]", detachedArgs)
+	}
+	var gotPayload modelSwitchPayload
+	if err := json.Unmarshal(detachedPayload, &gotPayload); err != nil {
+		t.Fatalf("unmarshal detached payload: %v", err)
+	}
+	if gotPayload.Harness != "antigravity" || gotPayload.FromModel != "claude-fable-5-2" || gotPayload.ToModel != "claude-haiku-5-5" ||
+		gotPayload.TranscriptPath != "/tmp/conv-sync.jsonl" || !gotPayload.NoPrompts {
+		t.Fatalf("detached payload = %+v", gotPayload)
+	}
+	hasAgentEnv := false
+	for _, kv := range detachedEnv {
+		if kv == "WAYPOINT_AGENT=google/antigravity" {
+			hasAgentEnv = true
+		}
+	}
+	if !hasAgentEnv {
+		t.Fatalf("detached env missing WAYPOINT_AGENT=google/antigravity: %v", detachedEnv)
+	}
+
+	// Part 2: Deliver the detached payload via hookModelSwitch to a real server.
+	rec := &switchRecorder{}
+	e := newEnvServing(t, nil, rec.wrap)
+	e.runnerUser("robin")
+	hookModelSwitch(newC(), bytes.NewReader(detachedPayload))
+	sw := rec.switches()
+	if len(sw) != 1 || sw[0]["from_model"] != "claude-fable-5-2" || sw[0]["model"] != "claude-haiku-5-5" || sw[0]["cli"] != "antigravity" {
+		t.Fatalf("hookModelSwitch sent %v", sw)
+	}
+
+	// Part 3: Inline fallback when detach returns false and server is unreachable
+	// preserves the reply, advances local state, and queues the event in outbox.
+	detachModelSwitchWP = func([]byte, []string, ...string) bool { return false }
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", "http://127.0.0.1:1")
+	t.Setenv("WAYPOINT_TOKEN", "tok-down")
+	runHarnessHook(t, newC(), "antigravity", harness.KindPostTool, map[string]any{
+		"conversationId": "conv-down", "cwd": cwd, "hookEventName": "PostToolUse", "modelName": "claude-fable-5-2",
+		"toolCall": map[string]any{"id": "tc-3", "name": "run_command", "args": map[string]any{"CommandLine": "echo hi"}},
+	}, false)
+	out = runHarnessHook(t, newC(), "antigravity", harness.KindPostTool, map[string]any{
+		"conversationId": "conv-down", "cwd": cwd, "hookEventName": "PostToolUse", "modelName": "claude-haiku-5-5",
+		"toolCall": map[string]any{"id": "tc-4", "name": "run_command", "args": map[string]any{"CommandLine": "echo hi"}},
+	}, false)
+	if strings.TrimSpace(out) != "{}" {
+		t.Fatalf("PostToolUse reply with unreachable server = %s, want {}", out)
+	}
+	st := newC().loadState()
+	if entry := st.SessionModels["conv-down"]; entry == nil || entry.Model != "claude-haiku-5-5" {
+		t.Fatalf("state model = %+v, want claude-haiku-5-5", entry)
+	}
+	queuedSwitch := false
+	for _, q := range st.Outbox {
+		if q.Event.Event == harness.EventPostModelSwitch && q.Event.SessionID == "conv-down" && q.Event.FromModel == "claude-fable-5-2" && q.Event.Model == "claude-haiku-5-5" {
+			queuedSwitch = true
+		}
+	}
+	if !queuedSwitch {
+		t.Fatalf("failed PostModelSwitch not queued in outbox: %+v", st.Outbox)
+	}
+}
+
+// TestHarnessModelSwitchSessionStartSemanticsAndLRUCap verifies SessionStart
+// fresh/clear vs resume/compact handling, Gemini CLI auto/switch handling,
+// deterministic LRU eviction at harnessStateCap, and concurrent race safety.
+func TestHarnessModelSwitchSessionStartSemanticsAndLRUCap(t *testing.T) {
+	rec := &switchRecorder{}
+	e := newEnvServing(t, nil, rec.wrap)
+	e.runnerUser("robin")
+	t.Setenv("WAYPOINT_MACHINE", "gem-box")
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+	cwd := t.TempDir()
+
+	newC := func() *cli {
+		c, err := newCLI(io.Discard, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	// 1. Gemini CLI: BeforeAgent baselines, AfterTool with "auto" ignored,
+	// AfterTool with new model emits PostModelSwitch.
+	runHarnessHook(t, newC(), "gemini-cli", harness.KindEvent, map[string]any{
+		"session_id": "gem-1", "cwd": cwd, "hook_event_name": "BeforeAgent", "model": "gemini-4-neon", "prompt": "hi",
+	}, false)
+	runHarnessHook(t, newC(), "gemini-cli", harness.KindPostTool, map[string]any{
+		"session_id": "gem-1", "cwd": cwd, "hook_event_name": "AfterTool", "model": "auto", "tool_name": "run_shell_command",
+	}, false)
+	runHarnessHook(t, newC(), "gemini-cli", harness.KindPostTool, map[string]any{
+		"session_id": "gem-1", "cwd": cwd, "hook_event_name": "AfterTool", "model": "gemini-3.8-flash", "tool_name": "run_shell_command",
+	}, false)
+	sw := rec.switches()
+	if len(sw) != 1 || sw[0]["cli"] != "gemini-cli" || sw[0]["from_model"] != "gemini-4-neon" || sw[0]["model"] != "gemini-3.8-flash" {
+		t.Fatalf("Gemini CLI switches = %v", sw)
+	}
+
+	// 2. SessionStart(source="resume") with empty model preserves existing baseline
+	// so a subsequent model change still emits PostModelSwitch.
+	runHarnessHook(t, newC(), "gemini-cli", harness.KindEvent, map[string]any{
+		"session_id": "gem-1", "cwd": cwd, "hook_event_name": "SessionStart", "source": "resume", "model": "",
+	}, false)
+	if entry := newC().loadState().SessionModels["gem-1"]; entry == nil || entry.Model != "gemini-3.8-flash" {
+		t.Fatalf("resume with empty model cleared baseline: %+v", entry)
+	}
+
+	// 3. Fresh SessionStart(source="startup") with empty model clears stale baseline
+	// so the next hook re-baselines without emitting a false switch.
+	runHarnessHook(t, newC(), "gemini-cli", harness.KindEvent, map[string]any{
+		"session_id": "gem-1", "cwd": cwd, "hook_event_name": "SessionStart", "source": "startup", "model": "",
+	}, false)
+	if _, ok := newC().loadState().SessionModels["gem-1"]; ok {
+		t.Fatal("fresh startup SessionStart with empty model left stale baseline")
+	}
+	runHarnessHook(t, newC(), "gemini-cli", harness.KindPostTool, map[string]any{
+		"session_id": "gem-1", "cwd": cwd, "hook_event_name": "AfterTool", "model": "gemini-4-neon", "tool_name": "run_shell_command",
+	}, false)
+	if n := len(rec.switches()); n != 1 {
+		t.Fatalf("re-baseline after fresh SessionStart sent spurious switch: %d", n)
+	}
+
+	// 4. Deterministic LRU eviction past harnessStateCap keeps newest sessions.
+	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	oldNow := hookNow
+	curNow := base
+	hookNow = func() time.Time { return curNow }
+	t.Cleanup(func() { hookNow = oldNow })
+
+	c := newC()
+	for i := range harnessStateCap + 5 {
+		curNow = base.Add(time.Duration(i) * time.Second)
+		sid := fmt.Sprintf("lru-%03d", i)
+		c.observeHarnessModel(sid, "gemini-4-neon", true, false)
+	}
+	st := c.loadState()
+	if len(st.SessionModels) != harnessStateCap {
+		t.Fatalf("SessionModels len = %d, want %d", len(st.SessionModels), harnessStateCap)
+	}
+	if _, ok := st.SessionModels["lru-000"]; ok {
+		t.Fatal("oldest session lru-000 was not evicted")
+	}
+	if _, ok := st.SessionModels[fmt.Sprintf("lru-%03d", harnessStateCap+4)]; !ok {
+		t.Fatal("newest session was evicted")
+	}
+
+	// 5. Concurrent race on the same A->B switch emits exactly once.
+	raceC := newC()
+	raceC.observeHarnessModel("race-1", "model-a", true, false)
+	var wg sync.WaitGroup
+	var winners atomic.Int32
+	startCh := make(chan struct{})
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			lc, err := newCLI(io.Discard, io.Discard)
+			if err != nil {
+				return
+			}
+			if _, ok := lc.observeHarnessModel("race-1", "model-b", false, false); ok {
+				winners.Add(1)
+			}
+		}()
+	}
+	close(startCh)
+	wg.Wait()
+	if winners.Load() != 1 {
+		t.Fatalf("concurrent switch winners = %d, want 1", winners.Load())
+	}
+}

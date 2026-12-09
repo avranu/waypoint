@@ -225,6 +225,11 @@ rewrite Codex hooks automatically in the background.`,
 			run:      hookAllCmd},
 		{name: "run", hidden: true, summary: "unified hook runner (run by non-Claude harnesses)",
 			run: hookRunCmd},
+		{name: "model-switch", hidden: true, summary: "send an inferred PostModelSwitch for a non-Claude harness (WP-2283)",
+			run: func(c *cli, _ []string) error {
+				hookModelSwitch(c, os.Stdin)
+				return nil
+			}},
 		// Legacy Antigravity hook subcommands kept as forwarding shims into the
 		// unified hook runner until existing hooks.json files refresh.
 		{name: "antigravity-event", hidden: true, summary: "legacy Antigravity session hook shim",

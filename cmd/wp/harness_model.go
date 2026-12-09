@@ -120,11 +120,38 @@ func pickWeakerEffort(cur, cand string) string {
 	return cur
 }
 
+// normalizeObservedModel strips context-window suffixes and whitespace and
+// drops empty, "auto", or synthetic placeholder model strings.
+func normalizeObservedModel(m string) string {
+	m = cleanModel(m)
+	if m == "" || strings.EqualFold(m, "auto") || strings.HasPrefix(m, "<") {
+		return ""
+	}
+	return m
+}
+
+func readBoundedRange(r io.Reader, limit int64, skipFirst bool, fn func([]byte)) {
+	br := bufio.NewReaderSize(io.LimitReader(r, limit), 64<<10)
+	first := true
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			if !first || !skipFirst {
+				fn(line)
+			}
+			first = false
+		}
+		if err != nil {
+			break
+		}
+	}
+}
+
 // scanBoundedLines visits JSONL lines from path: up to harnessModelHeadMax bytes
 // from the start, plus the trailing harnessModelTailMax bytes when the file is
 // larger so mid-session model changes are still observed.
 func scanBoundedLines(path string, fn func([]byte)) {
-	f, err := os.Open(path) // #nosec G304 -- local harness transcript path
+	f, err := os.Open(path) // #nosec G304 G703 -- local harness transcript path
 	if err != nil {
 		return
 	}
@@ -133,23 +160,7 @@ func scanBoundedLines(path string, fn func([]byte)) {
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
 		return
 	}
-	readRange := func(r io.Reader, limit int64, skipFirst bool) {
-		br := bufio.NewReaderSize(io.LimitReader(r, limit), 64<<10)
-		first := true
-		for {
-			line, err := br.ReadBytes('\n')
-			if len(line) > 0 {
-				if !first || !skipFirst {
-					fn(line)
-				}
-				first = false
-			}
-			if err != nil {
-				break
-			}
-		}
-	}
-	readRange(f, harnessModelHeadMax, false)
+	readBoundedRange(f, harnessModelHeadMax, false, fn)
 	if fi.Size() > harnessModelHeadMax {
 		tailOff := fi.Size() - harnessModelTailMax
 		if tailOff < harnessModelHeadMax {
@@ -158,9 +169,53 @@ func scanBoundedLines(path string, fn func([]byte)) {
 		if _, err := f.Seek(tailOff-1, io.SeekStart); err == nil {
 			// Start one byte early: the first "line" is then either the
 			// previous line's newline (boundary) or a partial line; skip it.
-			readRange(f, harnessModelTailMax+1, true)
+			readBoundedRange(f, harnessModelTailMax+1, true, fn)
 		}
 	}
+}
+
+// scanTailThenHead scans the trailing harnessModelTailMax bytes of path first
+// (or the entire file when smaller). If found() is still false and the file
+// exceeds harnessModelTailMax, it falls back to scanning up to
+// harnessModelHeadMax bytes from the start.
+func scanTailThenHead(path string, fn func([]byte), found func() bool) {
+	f, err := os.Open(path) // #nosec G304 G703 -- local harness transcript path
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+		return
+	}
+	if fi.Size() <= harnessModelTailMax {
+		readBoundedRange(f, harnessModelTailMax, false, fn)
+		return
+	}
+	tailOff := fi.Size() - harnessModelTailMax
+	if _, err := f.Seek(tailOff-1, io.SeekStart); err == nil {
+		readBoundedRange(f, harnessModelTailMax+1, true, fn)
+	}
+	if found() {
+		return
+	}
+	if _, err := f.Seek(0, io.SeekStart); err == nil {
+		readBoundedRange(f, harnessModelHeadMax, false, fn)
+	}
+}
+
+func parseAntigravityModelLine(line []byte) string {
+	if !bytes.Contains(line, markAgyPlannerResponse) || !bytes.Contains(line, markJSONModel) {
+		return ""
+	}
+	var l struct {
+		Type  string `json:"type"`
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(line, &l) != nil || l.Type != "PLANNER_RESPONSE" {
+		return ""
+	}
+	return normalizeObservedModel(l.Model)
 }
 
 // antigravityTranscriptModel reads PLANNER_RESPONSE model names from an
@@ -169,59 +224,67 @@ func scanBoundedLines(path string, fn func([]byte)) {
 func antigravityTranscriptModel(path string) string {
 	var weakest string
 	scanBoundedLines(path, func(line []byte) {
-		if !bytes.Contains(line, markAgyPlannerResponse) || !bytes.Contains(line, markJSONModel) {
-			return
+		if m := parseAntigravityModelLine(line); m != "" {
+			weakest = pickWeakerModel(weakest, m)
 		}
-		var l struct {
-			Type  string `json:"type"`
-			Model string `json:"model"`
-		}
-		if json.Unmarshal(line, &l) != nil || l.Type != "PLANNER_RESPONSE" {
-			return
-		}
-		m := cleanModel(l.Model)
-		if m == "" || strings.EqualFold(m, "auto") || strings.HasPrefix(m, "<") {
-			return
-		}
-		weakest = pickWeakerModel(weakest, m)
 	})
 	return weakest
+}
+
+// antigravityTranscriptLatestModel reads the most recently recorded
+// PLANNER_RESPONSE model name from an Antigravity transcript.
+func antigravityTranscriptLatestModel(path string) string {
+	var latest string
+	scanTailThenHead(path, func(line []byte) {
+		if m := parseAntigravityModelLine(line); m != "" {
+			latest = m
+		}
+	}, func() bool { return latest != "" })
+	return latest
+}
+
+func parseCodexModelLine(line []byte) (model, effort string, ok bool) {
+	if !bytes.Contains(line, markJSONModel) {
+		return "", "", false
+	}
+	if !bytes.Contains(line, markCodexContext) && !bytes.Contains(line, markCodexMeta) {
+		return "", "", false
+	}
+	var l struct {
+		Type    string `json:"type"`
+		Model   string `json:"model"`
+		Effort  string `json:"effort"`
+		Payload *struct {
+			Model           string `json:"model"`
+			Effort          string `json:"effort"`
+			ReasoningEffort string `json:"reasoning_effort"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(line, &l) != nil || (l.Type != "turn_context" && l.Type != "session_meta") {
+		return "", "", false
+	}
+	m := normalizeObservedModel(l.Model)
+	e := strings.TrimSpace(l.Effort)
+	if l.Payload != nil {
+		if m == "" {
+			m = normalizeObservedModel(l.Payload.Model)
+		}
+		if e == "" {
+			e = strings.TrimSpace(cmpStr(l.Payload.Effort, l.Payload.ReasoningEffort))
+		}
+	}
+	return m, e, m != "" || e != ""
 }
 
 // codexTranscriptModel extracts the weakest model and effort recorded in a
 // Codex rollout JSONL transcript (turn_context / session_meta lines).
 func codexTranscriptModel(path string) (model, effort string) {
 	scanBoundedLines(path, func(line []byte) {
-		if !bytes.Contains(line, markJSONModel) {
+		m, e, ok := parseCodexModelLine(line)
+		if !ok {
 			return
 		}
-		if !bytes.Contains(line, markCodexContext) && !bytes.Contains(line, markCodexMeta) {
-			return
-		}
-		var l struct {
-			Type    string `json:"type"`
-			Model   string `json:"model"`
-			Effort  string `json:"effort"`
-			Payload *struct {
-				Model           string `json:"model"`
-				Effort          string `json:"effort"`
-				ReasoningEffort string `json:"reasoning_effort"`
-			} `json:"payload"`
-		}
-		if json.Unmarshal(line, &l) != nil || (l.Type != "turn_context" && l.Type != "session_meta") {
-			return
-		}
-		m := cleanModel(l.Model)
-		e := l.Effort
-		if l.Payload != nil {
-			if m == "" {
-				m = cleanModel(l.Payload.Model)
-			}
-			if e == "" {
-				e = cmpStr(l.Payload.Effort, l.Payload.ReasoningEffort)
-			}
-		}
-		if m != "" && !strings.EqualFold(m, "auto") && !strings.HasPrefix(m, "<") {
+		if m != "" {
 			model = pickWeakerModel(model, m)
 		}
 		if e != "" {
@@ -231,27 +294,72 @@ func codexTranscriptModel(path string) (model, effort string) {
 	return model, effort
 }
 
-// harnessSessionModel extracts the active session's model and effort from the
-// local harness transcript when the harness did not pass them directly.
-func harnessSessionModel(cliName, sessionID, transcriptPath string) (model, effort string) {
+// codexTranscriptLatestModel extracts the most recently recorded model and
+// effort from a Codex rollout JSONL transcript.
+func codexTranscriptLatestModel(path string) (model, effort string) {
+	scanTailThenHead(path, func(line []byte) {
+		m, e, ok := parseCodexModelLine(line)
+		if !ok {
+			return
+		}
+		if m != "" {
+			if m != model {
+				model, effort = m, e
+			} else if e != "" {
+				effort = e
+			}
+		} else if e != "" && model != "" {
+			effort = e
+		}
+	}, func() bool { return model != "" })
+	return model, effort
+}
+
+func harnessTranscriptPath(cliName, sessionID, transcriptPath string) string {
 	switch cliName {
 	case "antigravity":
 		p := strings.TrimSpace(transcriptPath)
 		if p != "" {
-			p = canonicalAntigravityUsagePath(p)
-		} else {
-			p = antigravityTranscriptOfSession(sessionID)
+			return canonicalAntigravityUsagePath(p)
 		}
-		if p != "" {
-			model = antigravityTranscriptModel(p)
-		}
+		return antigravityTranscriptOfSession(sessionID)
 	case "codex":
 		p := strings.TrimSpace(transcriptPath)
-		if p == "" {
-			p = codexTranscriptOfSession(sessionID)
-		}
 		if p != "" {
+			return p
+		}
+		return codexTranscriptOfSession(sessionID)
+	}
+	return ""
+}
+
+// harnessSessionModel extracts the active session's weakest model and effort
+// from the local harness transcript when the harness did not pass them directly
+// (preserving WP-2228 audit rejection authority hardening).
+func harnessSessionModel(cliName, sessionID, transcriptPath string) (model, effort string) {
+	if p := harnessTranscriptPath(cliName, sessionID, transcriptPath); p != "" {
+		switch cliName {
+		case "antigravity":
+			model = antigravityTranscriptModel(p)
+		case "codex":
 			model, effort = codexTranscriptModel(p)
+		}
+	}
+	if effort == "" && model != "" {
+		effort = strength.Parse(model, "").Effort
+	}
+	return model, effort
+}
+
+// harnessLatestModel extracts the most recently observed model and effort from
+// the local harness transcript for mid-session model switch detection (WP-2283).
+func harnessLatestModel(cliName, sessionID, transcriptPath string) (model, effort string) {
+	if p := harnessTranscriptPath(cliName, sessionID, transcriptPath); p != "" {
+		switch cliName {
+		case "antigravity":
+			model = antigravityTranscriptLatestModel(p)
+		case "codex":
+			model, effort = codexTranscriptLatestModel(p)
 		}
 	}
 	if effort == "" && model != "" {
