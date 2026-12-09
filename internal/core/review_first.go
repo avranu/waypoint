@@ -45,6 +45,10 @@ type beforePR struct {
 	Draft  bool     `json:"draft,omitempty"`
 	Ready  bool     `json:"ready,omitempty"`
 	Urgent bool     `json:"urgent,omitempty"`
+	// PRID is the already-open pull request when wp ship scheduled this review
+	// round against an existing PR (existingPR != 0), so urgent audit queueing
+	// follows that PR's live ci-urgent label (WP-2287).
+	PRID int64 `json:"pr_id,omitempty"`
 	// Message is the ship's -m, which wp ship posts on the task once the
 	// pull request opens, and Summary its --summary (the reply to the
 	// person, with {task} {pr} {url} still unfilled): the newest ship's
@@ -193,6 +197,9 @@ func (s *Service) refreshBeforePR(ctx context.Context, actor *Actor, id int64, f
 		// --urgent from any ship of the round holds, as nextRoundBeforePR
 		// carries it: a later ship that leaves it out doesn't take it back.
 		next.Urgent = next.Urgent || fresh.Urgent
+		if fresh.PRID != 0 {
+			next.PRID = fresh.PRID
+		}
 		if message != nil {
 			next.Message = *message
 		}
@@ -658,11 +665,12 @@ func (s *Service) ReviewsFirst(ctx context.Context, actor *Actor, task string) b
 
 // reviewFirst decides what wp ship's intent (in.Review) does about the
 // task's adversarial review as its pull request is about to open, or, when
-// existing, is already open. open: go on with the pull request; else held
+// existingPR != 0, is already open. open: go on with the pull request; else held
 // is what to tell the agent, the branch pushed and no pull request opened.
 // notice goes before either: what happened that the intent didn't say, and
 // how to get the other thing.
-func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in OpenPRInput, repo, head, base string, existing bool) (open bool, held, notice string, err error) {
+func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in OpenPRInput, repo, head, base string, existingPR int64) (open bool, held, notice string, err error) {
+	existing := existingPR != 0
 	intent := kernel.FirstNonEmpty(in.Review, ShipAuto)
 	if intent == ShipPR {
 		intent = ShipAuto
@@ -730,7 +738,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		bpPaths = tf.Paths
 		bpDomains = tf.Domains
 	}
-	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA, Paths: bpPaths, Domains: bpDomains}
+	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, PRID: existingPR, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA, Paths: bpPaths, Domains: bpDomains}
 	wait := fmt.Sprintf("Pushed %s. Waypoint reviews %s before its pull request and opens the pull request itself when the review leaves nothing for you to do; findings that need you come to this session. Nothing more to run: end your turn.", head, g.label())
 	if existing {
 		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends; findings that need you come to this session. Nothing more to run: end your turn.", head, g.label())

@@ -64,10 +64,71 @@ func (s *Service) urgentFromLink(ctx context.Context, e *Event) {
 // ci-urgent. Labels are a JSON array of strings; LIKE ignores case.
 const urgentPR = `p.labels LIKE '%"` + CIUrgentLabel + `"%'`
 
-// urgentRoundJob is SQL true for a runner_jobs row that is a round of a
-// babysit, still going, of an urgent pull request.
-const urgentRoundJob = `(source = '` + babysitSource + `' AND source_id IN (SELECT b.id FROM babysits b JOIN pull_requests p ON p.id = b.pr_id
-	WHERE b.ended_at IS NULL AND ` + urgentPR + `))`
+// urgentRoundJob is SQL true for a runner_jobs row (table runner_jobs, no alias)
+// that is a round of a babysit, still going, of an urgent pull request.
+// Correlated EXISTS probes babysits and pull_requests by primary key instead of
+// scanning pull_requests on every runner poll.
+const urgentRoundJob = `(kind != '` + JobAudit + `' AND source = '` + babysitSource + `' AND EXISTS (SELECT 1 FROM babysits b JOIN pull_requests p ON p.id = b.pr_id
+	WHERE b.id = runner_jobs.source_id AND b.ended_at IS NULL AND ` + urgentPR + `))`
+
+// urgentTaskWorkLog and urgentTaskStage are SQL true when w.issue_id or
+// ssr.issue_id carries the ci-urgent label (labels.name is COLLATE NOCASE).
+const (
+	urgentTaskWorkLog = `EXISTS (SELECT 1 FROM issue_labels il JOIN labels l ON l.id = il.label_id WHERE il.issue_id = w.issue_id AND l.name = '` + CIUrgentLabel + `' COLLATE NOCASE)`
+	urgentTaskStage   = `EXISTS (SELECT 1 FROM issue_labels il JOIN labels l ON l.id = il.label_id WHERE il.issue_id = ssr.issue_id AND l.name = '` + CIUrgentLabel + `' COLLATE NOCASE)`
+)
+
+// urgentWorkLog is SQL true when work_log row w is an urgent review round:
+// when before_pr records an existing PR (pr_id > 0), only that PR's live
+// open/draft ci-urgent label counts (so held wp ship rounds on existing PRs
+// follow both `wp pr urgent` and `wp pr urgent --off`); otherwise, before a PR
+// opens, either before_pr.urgent is JSON true or w.issue_id carries ci-urgent.
+// json_extract stays strictly inside the THEN branch of CASE WHEN json_valid
+// because SQLite does not guarantee short-circuit evaluation of AND operands.
+const urgentWorkLog = `(CASE` +
+	` WHEN w.before_pr != '' AND json_valid(w.before_pr) THEN` +
+	` (CASE` +
+	` WHEN coalesce(json_extract(w.before_pr, '$.pr_id'), 0) > 0` +
+	` THEN EXISTS (SELECT 1 FROM pull_requests p WHERE p.id = CAST(json_extract(w.before_pr, '$.pr_id') AS INTEGER) AND p.state IN ('open', 'draft') AND ` + urgentPR + `)` +
+	` ELSE json_extract(w.before_pr, '$.urgent') = 1 OR (w.issue_id IS NOT NULL AND ` + urgentTaskWorkLog + `)` +
+	` END)` +
+	` ELSE (w.issue_id IS NOT NULL AND ` + urgentTaskWorkLog + `)` +
+	` END)`
+
+// urgentAuditJob is SQL true for a runner_jobs row (table runner_jobs, no alias)
+// that is a code audit for an open/draft ci-urgent pull request (regular,
+// footprint, verifying, or review audit) or, when a.pr_id IS NULL, for a
+// ci-urgent review round (pre-PR shipped with --urgent / for a ci-urgent task,
+// or held on an existing ci-urgent PR via before_pr.pr_id, including
+// council/check sibling audits) or a structured stage review of a ci-urgent
+// task (matched by both ssr.audit_id and stage-review:<id>: request_key to
+// cover the brief window before UpdateStage writes audit_id, WP-2287). When
+// a.pr_id is set, only the pull request's own label counts so
+// `wp pr urgent N --off` and outside pull requests are respected.
+const urgentAuditJob = `(kind = '` + JobAudit + `' AND source = '` + auditSource + `' AND EXISTS (` +
+	`SELECT 1 FROM code_audits a WHERE a.id = runner_jobs.source_id AND (` +
+	`(a.pr_id IS NOT NULL AND EXISTS (SELECT 1 FROM pull_requests p WHERE p.id = a.pr_id AND p.state IN ('open', 'draft') AND ` + urgentPR + `))` +
+	` OR (a.pr_id IS NULL AND (` +
+	`EXISTS (SELECT 1 FROM work_log w WHERE w.audit_id = a.id AND w.kind = 'review' AND ` + urgentWorkLog + `)` +
+	` OR (a.request_key LIKE 'review-round:%' AND EXISTS (` +
+	`SELECT 1 FROM work_log w WHERE w.id = CAST(substr(a.request_key, 14) AS INTEGER) AND w.kind = 'review'` +
+	` AND (a.request_key = 'review-round:' || w.id OR a.request_key LIKE 'review-round:' || w.id || ':%')` +
+	` AND ` + urgentWorkLog + `))` +
+	` OR EXISTS (SELECT 1 FROM structured_stage_runs ssr WHERE ssr.audit_id = a.id AND ` + urgentTaskStage + `)` +
+	` OR (a.request_key LIKE 'stage-review:%' AND EXISTS (` +
+	`SELECT 1 FROM structured_stage_runs ssr WHERE ssr.id = CAST(substr(a.request_key, 14) AS INTEGER)` +
+	` AND a.request_key LIKE 'stage-review:' || ssr.id || ':%'` +
+	` AND ` + urgentTaskStage + `))` +
+	`)))))`
+
+// urgentJob is SQL true for any runner_jobs row (table runner_jobs, no alias)
+// that belongs to the urgent claim tier: urgent pull requests' babysit rounds
+// and urgent pull requests' / pre-PR tasks' audits (WP-686, WP-2287).
+const urgentJob = `(` + urgentRoundJob + ` OR ` + urgentAuditJob + `)`
+
+// prAuditJob is SQL true for a runner_jobs row (table runner_jobs, no alias)
+// that is a code audit attached to a pull request, matching claimOrder[2].
+const prAuditJob = `(kind = '` + JobAudit + `' AND source = '` + auditSource + `' AND EXISTS (SELECT 1 FROM code_audits a WHERE a.id = runner_jobs.source_id AND a.pr_id IS NOT NULL))`
 
 // earlyCI is what a round sent before CI finished is told about it.
 type earlyCI struct {
