@@ -1513,3 +1513,107 @@ func TestEndedRunShipGiveUpSelectedBeforeFutureShipNext(t *testing.T) {
 		t.Fatalf("before_pr = %+v, want ShipStop recorded via shipGiveUp arm before future ShipNext", bp)
 	}
 }
+
+// Audit #3740.1: open-run Done rounds whose ship is backing off (ship_next in
+// the future) are selected by shipSettledRounds' running/done arm and then
+// skipped by shipDue; 55 newer ones must not fill the LIMIT 50 window ahead of
+// an older round whose next try is due.
+func TestShipSettledRoundsDueRoundNotCrowdedByBackingOffDoneRounds(t *testing.T) {
+	a, g, _, sid, _, roundID, _ := cliPolledRunningEnv(t, "wp-2258-crowded", true)
+	g.createErr = &forgeAPIError{status: 503, body: "upstream unavailable"}
+	a.tick(reviewRunMax + autopilotNothingRetry + time.Minute)
+	a.s.Wait()
+	a.setClock(a.clockNow().Add(heldShipRetry + time.Minute))
+	a.s.RunAutopilot(a.ctx)
+	a.s.Wait()
+	var stepState string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState); err != nil {
+		t.Fatal(err)
+	}
+	if stepState != StepStopped {
+		t.Fatalf("after heldShipRetry of forge 503s, step state = %q, want %q", stepState, StepStopped)
+	}
+	g.createErr = nil
+	a.setClock(a.clockNow().Add(heldShipRetry + time.Minute))
+	if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp == nil || bp.ShipFirst == 0 || bp.ShipNext > a.s.nowMS() {
+		t.Fatalf("before_pr = %+v, want a failed ship whose next try is due", bp)
+	}
+
+	now := a.s.nowMS()
+	for i := range 55 {
+		bpJSON := fmt.Sprintf(`{"project":%q,"head":"wp-2258-done-filler-%d","title":"DoneFiller","ship_first":%d,"ship_next":%d}`,
+			a.p.Key, i, now, now+time.Hour.Milliseconds())
+		if _, err := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, project_id, run_id, kind, state, session_id, user_id, agent, before_pr, created_at, updated_at)
+			SELECT issue_id, project_id, run_id, 'review', 'done', session_id, user_id, agent, ?, ?, ? FROM work_log WHERE id = ?`,
+			bpJSON, now-30_000, now-30_000, roundID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.s.shipSettledRounds(a.ctx)
+	a.s.Wait()
+	if created, _, _, _ := g.snapshot(); len(created) != 1 || created[0].Head != "wp-2258-crowded" {
+		t.Fatalf("behind 55 backing-off done rounds, shipSettledRounds opened %+v, want 1 PR for wp-2258-crowded", created)
+	}
+}
+
+// Audit #3740.2: pending held rounds on Claude sessions at work in a turn are
+// skipped by reviveHeldRounds; 55 older ones must not fill its oldest-first
+// LIMIT 50 window ahead of a newer round on an idle CLI session.
+func TestReviveHeldRoundsNotStarvedByWorkingClaudeSessions(t *testing.T) {
+	a, _, _ := firstEnv(t)
+	if _, err := a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`); err != nil {
+		t.Fatal(err)
+	}
+	created := a.s.nowMS()
+	for i := range 55 {
+		res, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, state, started_at, last_seen_at)
+			VALUES (?, 'laptop', ?, 'claude', ?, ?, ?)`, a.admin.User.ID, fmt.Sprintf("claude-busy-%d", i), SessionWorking, created, created)
+		if err != nil {
+			t.Fatal(err)
+		}
+		busy, _ := res.LastInsertId()
+		bpJSON := fmt.Sprintf(`{"project":%q,"head":"wp-2258-busy-%d","title":"Busy"}`, a.p.Key, i)
+		if _, err := a.s.db.W.Exec(`INSERT INTO work_log(project_id, kind, state, session_id, user_id, agent, before_pr, created_at, updated_at)
+			VALUES (?, 'review', 'pending', ?, ?, 'anthropic/claude', ?, ?, ?)`, a.p.ID, busy, a.admin.User.ID, bpJSON, created, created); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid := a.s.EnsureCLISession(a.ctx, ag, "antigravity-starved", "laptop", "antigravity", "/work/app")
+	ag.Session = sid
+	if res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-2258-starved", Title: "Starved", Body: "Body.",
+		Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	}); err != nil || res.Held == "" {
+		t.Fatalf("ship = %+v, %v", res, err)
+	}
+	var round int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' AND session_id = ?`, sid).Scan(&round); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`DELETE FROM autopilot_steps WHERE session_id = ?`, sid); err != nil {
+		t.Fatal(err)
+	}
+	a.setClock(a.clockNow().Add(heldStopLost + time.Minute))
+	// The Claude sessions are still at work in their turns.
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET last_seen_at = ? WHERE cli = 'claude' AND cli_id LIKE 'claude-busy-%'`, a.s.nowMS()); err != nil {
+		t.Fatal(err)
+	}
+	a.s.reviveHeldRounds(a.ctx)
+
+	var picked sql.NullInt64
+	if err := a.s.db.R.QueryRow(`SELECT review_id FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&picked); err != nil {
+		t.Fatalf("no step revived for round %d behind 55 working Claude sessions' rounds: %v", round, err)
+	}
+	if picked.Int64 != round {
+		t.Fatalf("revived step carries review %d, want %d", picked.Int64, round)
+	}
+	var claudeSteps int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM autopilot_steps st JOIN agent_sessions x ON x.id = st.session_id WHERE x.cli_id LIKE 'claude-busy-%'`).Scan(&claudeSteps); err != nil {
+		t.Fatal(err)
+	}
+	if claudeSteps != 0 {
+		t.Fatalf("reviveHeldRounds gave %d working Claude sessions a step, want 0", claudeSteps)
+	}
+}

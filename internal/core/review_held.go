@@ -67,7 +67,10 @@ const sessionStepBusySQL = `EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.se
 // Because autopilot_steps has UNIQUE(session_id), never clobber any live step
 // (due, waiting, or starting) already on the session, and pick up at most one
 // pending round per session per pass (oldest first) so the active step finishes
-// cleanly before the next held round is revived (WP-2258).
+// cleanly before the next held round is revived (WP-2258). A Claude session
+// at work in a turn is left out in the query, not only in the loop, so its
+// rounds can't fill the oldest-first window ahead of rounds that can be
+// revived (audit #3740.2).
 func (s *Service) reviveHeldRounds(ctx context.Context) {
 	now := s.nowMS()
 	// #nosec G202 -- constant SQL fragments with fixed column alias
@@ -81,8 +84,9 @@ func (s *Service) reviveHeldRounds(ctx context.Context) {
 				OR (w.run_id IS NULL AND w.issue_id IS NULL AND NOT EXISTS (SELECT 1 FROM agent_runs mv WHERE mv.session_id = w.session_id AND mv.started_at > w.created_at)))
 			AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND (st.state IN ('due', 'waiting', 'starting') OR st.updated_at > ?))
 			AND NOT `+fmt.Sprintf(sessionStepBusySQL, "w.session_id")+`
+			AND NOT (x.state = ? AND x.last_seen_at > ? AND coalesce(x.cli, '') IN ('', 'claude'))
 		ORDER BY w.id ASC
-		LIMIT 50`, now-heldStopLost.Milliseconds(), now-heldReviveEvery.Milliseconds())
+		LIMIT 50`, now-heldStopLost.Milliseconds(), now-heldReviveEvery.Milliseconds(), SessionWorking, now-sessionIdleAfter.Milliseconds())
 	if err != nil {
 		return
 	}

@@ -346,7 +346,9 @@ func scanIDs(rows *sql.Rows) ([]int64, error) {
 // heldShipRetry, for as long as it takes: the round waits on Waypoint, not
 // on anyone, so it is never given up on. The person is told once, with the
 // error, when it has failed for heldShipRetry. A round the step carries is
-// its step's (advanceStep), unless the step has stopped.
+// its step's (advanceStep), unless the step has stopped. Rounds whose next
+// try is due come first in the window, so rounds still backing off can't
+// crowd them out of it (audit #3740.1).
 func (s *Service) shipSettledRounds(ctx context.Context) {
 	now := s.nowMS()
 	since := now - strandedShipWindow.Milliseconds()
@@ -413,11 +415,12 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 						OR ? - coalesce(json_extract(w.before_pr, '$.ship_first'), 0) >= ?)
 					AND (max(w.updated_at, coalesce(x.ended_at, 0)) > ?
 						OR coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0)))))
-		ORDER BY w.id DESC LIMIT 50`,
+		ORDER BY coalesce(json_extract(w.before_pr, '$.ship_next'), 0) > ?, w.id DESC LIMIT 50`,
 		roundReplaced, roundRestarted, reviewInterruptsMax, roundCancelledBy+"%", roundReplaced, roundRestarted, now,
 		now, now, giveUpMS, since,
 		roundReplaced, roundRestarted, reviewInterruptsMax, roundCancelledBy+"%", roundReplaced, roundRestarted, now,
-		now, now, giveUpMS, since)
+		now, now, giveUpMS, since,
+		now)
 	if err != nil {
 		s.log.WarnContext(ctx, "rounds due a ship of Waypoint's", "err", err)
 		return
