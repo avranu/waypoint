@@ -601,6 +601,52 @@ func TestCLIPolledRoundRunningNonWaitOutcomes(t *testing.T) {
 		}
 	})
 
+	// Audit #3633.1 / #3598.9: a post-PR (!in.Unshipped) cliPolled RoundRunning
+	// round whose agent run has ended returns doNothing via decideEnded;
+	// advanceStep must keep it StepWaiting ("waiting for <cli> session to
+	// finish ... adversarial review") until the session finishes or the
+	// reviewRunMax + autopilotNothingRetry deadline triggers doEnd.
+	t.Run("doNothing_post_PR_waits_for_session_to_finish", func(t *testing.T) {
+		a, _, _, sid, _, roundID, _ := cliPolledRunningEnv(t, "wp-2258-post-pr-donothing", true)
+		now := a.s.nowMS()
+		// Clear before_pr (!in.Unshipped) and end the agent run while keeping
+		// the CLI session alive so decideRound hits decideEnded -> doNothing.
+		if _, err := a.s.db.W.Exec(`UPDATE work_log SET before_pr = '' WHERE id = ?`, roundID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`UPDATE agent_runs SET ended_at = ?, outcome = 'done' WHERE ended_at IS NULL`, now); err != nil {
+			t.Fatal(err)
+		}
+		a.tick(reviewAuditRecheck + time.Second)
+		var stepState, stepDetail, roundState string
+		if err := a.s.db.R.QueryRow(`SELECT state, detail FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState, &stepDetail); err != nil {
+			t.Fatal(err)
+		}
+		if stepState != StepWaiting || !strings.Contains(stepDetail, "waiting for antigravity session to finish") {
+			t.Fatalf("post-PR cliPolled doNothing: step = (%q, %q), want (%q, containing 'waiting for antigravity session to finish')", stepState, stepDetail, StepWaiting)
+		}
+		if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&roundState); err != nil {
+			t.Fatal(err)
+		}
+		if roundState != RoundRunning {
+			t.Fatalf("post-PR cliPolled doNothing: round state = %q, want %q", roundState, RoundRunning)
+		}
+		// Crossing reviewRunMax + autopilotNothingRetry hits endOf -> doEnd.
+		a.tick(reviewRunMax + autopilotNothingRetry + time.Minute)
+		if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&roundState); err != nil {
+			t.Fatal(err)
+		}
+		if roundState != RoundFailed {
+			t.Errorf("post-PR cliPolled past deadline: round state = %q, want %q", roundState, RoundFailed)
+		}
+		if err := a.s.db.R.QueryRow(`SELECT state FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState); err != nil {
+			t.Fatal(err)
+		}
+		if stepState != StepStopped {
+			t.Errorf("post-PR cliPolled past deadline: step state = %q, want %q", stepState, StepStopped)
+		}
+	})
+
 	t.Run("doFinish", func(t *testing.T) {
 		a, g, _, sid, task, roundID, auditID := cliPolledRunningEnv(t, "wp-2258-finish", true)
 		now := a.s.nowMS()
