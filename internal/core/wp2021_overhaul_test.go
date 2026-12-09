@@ -702,8 +702,9 @@ func TestEnsureCLISessionExcludesIdleAndStaleNonClaudeSessions(t *testing.T) {
 	}
 }
 
-// WP-2242: idle rows must not be revived past the active cap, and total row
-// creation per day stays bounded even when every row goes idle.
+// WP-2242: idle rows must not be revived past the active cap, and rows
+// registered from headers stay bounded per day even when every row goes idle,
+// while sessions hooks created don't count against that bound.
 func TestEnsureCLISessionRevivalAndDailyCreationBounds(t *testing.T) {
 	a, _, _ := firstEnv(t)
 	now := a.s.now()
@@ -757,16 +758,51 @@ func TestEnsureCLISessionRevivalAndDailyCreationBounds(t *testing.T) {
 		t.Fatalf("idle session under the cap not revived: state=%q", st)
 	}
 
-	// Daily creation bound: all rows idle, still no more than the daily limit.
+	// Daily creation bound: all rows idle, still no more than the daily limit
+	// of header-registered rows. Rows hooks created are real sessions and
+	// must not use it up (audit 3516.2): flood it with hook-made sessions.
 	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = 'idle'`); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < maxCLISessionsCreatedPerDay; i++ {
-		if _, err := a.s.db.W.Exec(`INSERT OR IGNORE INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
-			VALUES (?, 'runner1', ?, 'codex', 'openai/codex', '/w', 'idle', ?, ?, 'yours')`,
+	hookActor := agentActor(a.admin, "openai/codex")
+	for b := 0; b < maxCLISessionsCreatedPerDay; b += 200 {
+		var evs []HookEvent
+		for i := b; i < min(b+200, maxCLISessionsCreatedPerDay); i++ {
+			evs = append(evs, HookEvent{Event: "SessionStart", SessionID: fmt.Sprintf("hook-%d", i), Machine: "runner1", CLI: "codex", Cwd: "/w"})
+		}
+		if _, err := a.s.SessionHook(a.ctx, hookActor, evs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Let the hook sessions go stale so only the daily bound is in play.
+	a.setClock(now.Add(sessionIdleAfter + time.Minute))
+	fresh := &Actor{User: a.admin.User, Agent: "openai/codex"}
+	if got := a.s.EnsureCLISession(a.ctx, fresh, "after-hook-flood", "runner1", "codex", "/w"); got == 0 || fresh.SessionErr != "" {
+		t.Fatalf("hook-created rows used up the daily bound: sid=%d err=%q", got, fresh.SessionErr)
+	}
+	var viaHeader int
+	if err := a.s.db.W.QueryRow(`SELECT via_header FROM agent_sessions WHERE cli_id = 'after-hook-flood'`).Scan(&viaHeader); err != nil {
+		t.Fatal(err)
+	}
+	if viaHeader != 1 {
+		t.Fatalf("header-registered row not marked: via_header=%d", viaHeader)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = 'idle'`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < maxCLISessionsCreatedPerDay-2; i++ {
+		if _, err := a.s.db.W.Exec(`INSERT OR IGNORE INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind, via_header)
+			VALUES (?, 'runner1', ?, 'codex', 'openai/codex', '/w', 'idle', ?, ?, 'yours', 1)`,
 			a.admin.User.ID, fmt.Sprintf("bulk-%d", i), nowMS, nowMS); err != nil {
 			t.Fatal(err)
 		}
+	}
+	last := &Actor{User: a.admin.User, Agent: "openai/codex"}
+	if got := a.s.EnsureCLISession(a.ctx, last, "last-one", "runner1", "codex", "/w"); got == 0 || last.SessionErr != "" {
+		t.Fatalf("header registration under the daily bound refused: sid=%d err=%q", got, last.SessionErr)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = 'idle' WHERE cli_id = 'last-one'`); err != nil {
+		t.Fatal(err)
 	}
 	over := &Actor{User: a.admin.User, Agent: "openai/codex"}
 	if got := a.s.EnsureCLISession(a.ctx, over, "one-too-many", "runner1", "codex", "/w"); got != 0 || !strings.Contains(over.SessionErr, "new sessions in 24h") {

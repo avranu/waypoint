@@ -341,13 +341,16 @@ func cliPolledSession(x *AgentSession) bool {
 
 // maxActiveCLISessionsPerUser bounds how many currently active (working or
 // waiting, seen within sessionIdleAfter) non-Claude CLI sessions one account
-// can auto-register via EnsureCLISession (preventing unbounded agent_sessions
-// row creation from arbitrary X-Waypoint-Session headers while excluding idle
-// and ended sessions; WP-2242).
+// can have when EnsureCLISession registers or revives one from an
+// X-Waypoint-Session header on an API write, excluding idle and ended
+// sessions (WP-2242). It guards that header path only: hooks (touchSession)
+// are how a session reports itself, Claude's and others' alike, and are not
+// capped, so the active count can pass this when hooks say sessions work.
 const maxActiveCLISessionsPerUser = 64
 
-// maxCLISessionsCreatedPerDay bounds total non-Claude rows one account can
-// create per sessionEndedAfter window, active or not.
+// maxCLISessionsCreatedPerDay bounds how many non-Claude rows EnsureCLISession
+// may create from headers for one account per sessionEndedAfter window,
+// active or not. Rows hooks created don't count (agent_sessions.via_header).
 const maxCLISessionsCreatedPerDay = 1024
 
 // activeCapErr is the notice when maxActiveCLISessionsPerUser refuses a call.
@@ -429,10 +432,11 @@ func (s *Service) EnsureCLISession(ctx context.Context, actor *Actor, cliID, mac
 			capErr = activeCapErr
 			return nil
 		}
-		// Hard bound on row creation regardless of idleness: short-lived rows
-		// stop counting as active but are never pruned.
+		// Hard bound on header-registered rows regardless of idleness:
+		// short-lived rows stop counting as active but are never pruned. Rows
+		// hooks created are real sessions and don't count (via_header = 0).
 		var created int
-		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions WHERE user_id = ? AND cli != 'claude' AND started_at > ?`,
+		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_sessions WHERE user_id = ? AND via_header = 1 AND cli != 'claude' AND started_at > ?`,
 			actor.User.ID, now.Add(-sessionEndedAfter).UnixMilli()).Scan(&created); err != nil {
 			return err
 		}
@@ -440,8 +444,8 @@ func (s *Service) EnsureCLISession(ctx context.Context, actor *Actor, cliID, mac
 			capErr = fmt.Sprintf("CLI session limit reached (%d new sessions in 24h); reuse a session id so pre-PR review can run", maxCLISessionsCreatedPerDay)
 			return nil
 		}
-		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind, started_server, started_wp)
-			VALUES (?,?,?,?,?,?,'working',?,?,?, ?,?)`,
+		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind, started_server, started_wp, via_header)
+			VALUES (?,?,?,?,?,?,'working',?,?,?, ?,?, 1)`,
 			actor.User.ID, machine, cliID, cliName, agent, cwd, at, at, SessionYours, s.cfg.Version, actor.ClientVersion)
 		if err != nil {
 			return err
