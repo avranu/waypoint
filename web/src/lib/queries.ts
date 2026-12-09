@@ -81,6 +81,7 @@ import type { Delivery } from './delivery'
 import type { CatchUp } from './catch-up'
 import type { Dashboard, DashboardAll } from './dashboard'
 import type {
+  AutopilotModelOptions,
   AutopilotOverview,
   LimitsInput,
   ReviewModelOptions,
@@ -459,6 +460,13 @@ export const q = {
     queryOptions({
       queryKey: ['autopilot', 'review-models'],
       queryFn: () => api.get<ReviewModelOptions>('/autopilot/review-models'),
+      staleTime: 5 * MIN,
+    }),
+  /** Which models can pick up autopilot tasks (WP-2241). */
+  autopilotModels: () =>
+    queryOptions({
+      queryKey: ['autopilot', 'models'],
+      queryFn: () => api.get<AutopilotModelOptions>('/autopilot/models'),
       staleTime: 5 * MIN,
     }),
   /** Autopilot's wording as a project uses it, with what it inherits. */

@@ -435,6 +435,9 @@ func TestAutopilotLimits(t *testing.T) {
 // says what the quota would have paused for.
 func TestAutopilotQuotaLimitsOff(t *testing.T) {
 	a := newAPEnv(t)
+	if _, err := a.s.SetAutopilot(a.ctx, a.admin, "", AutopilotSettingInput{Merge: true, Limits: AutopilotLimits{Model: ptrOf("claude")}}); err != nil {
+		t.Fatal(err)
+	}
 	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude"})
 	a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Second", Agent: "claude"})
 	a.finish(first.Key)
