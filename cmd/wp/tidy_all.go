@@ -193,7 +193,12 @@ type tidyRepoCollector struct {
 }
 
 type tidyAddOpts struct {
+	// skipRunnerCache leaves out repositories in Waypoint's runner cache: other
+	// jobs run in their worktrees, and the runner sweeps those itself.
 	skipRunnerCache bool
+	// noteRunnerCache says so in a note (for the current directory, where the
+	// skip is a surprise).
+	noteRunnerCache bool
 	keepBrokenDir   bool
 	// walkWorktreeRoot disables skipping directory names like "target" or
 	// "dist" when walking ~/.t3/worktrees/<project>/<worktree>, where the
@@ -348,6 +353,9 @@ func (rc *tidyRepoCollector) addPath(ctx context.Context, p string, opts tidyAdd
 		return
 	}
 	if opts.skipRunnerCache && rc.skipCache != "" && tidyInside(common, rc.skipCache) {
+		if opts.noteRunnerCache {
+			rc.notes = append(rc.notes, fmt.Sprintf("skipped %s: it is a clone in Waypoint's runner cache, whose job worktrees the runner sweeps itself; pass it to wp tidy --all to sweep it anyway", common))
+		}
 		return
 	}
 	key := tidyPathKey(common)
@@ -445,10 +453,33 @@ func (rc *tidyRepoCollector) walkRoot(ctx context.Context, root string, maxDepth
 		rc.addPath(ctx, root, opts)
 		return
 	}
+	// What the walk passed over without looking, said in a note per root
+	// rather than dropped silently.
+	var deep, unread []string
+	var unreadErr error
+	defer func() {
+		switch len(deep) {
+		case 0:
+		case 1:
+			rc.notes = append(rc.notes, fmt.Sprintf("skipped %s: it is more than %d folders below %s; pass it to wp tidy --all to sweep it", deep[0], maxDepth, root))
+		default:
+			rc.notes = append(rc.notes, fmt.Sprintf("skipped %d repositories more than %d folders below %s (%s, …); pass them to wp tidy --all to sweep them", len(deep), maxDepth, root, deep[0]))
+		}
+		if len(unread) > 0 {
+			rc.notes = append(rc.notes, fmt.Sprintf("couldn't read %s below %s, so any repository in it wasn't swept (%s: %v)",
+				plural1(len(unread), "folder"), root, unread[0], unreadErr))
+		}
+	}()
 	// #nosec G703 -- walking local project roots configured or passed by the user
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if d != nil && d.IsDir() {
+				if !errors.Is(err, fs.ErrNotExist) {
+					if len(unread) == 0 {
+						unreadErr = err
+					}
+					unread = append(unread, path)
+				}
 				return filepath.SkipDir
 			}
 			return nil
@@ -456,6 +487,9 @@ func (rc *tidyRepoCollector) walkRoot(ctx context.Context, root string, maxDepth
 		depth := walkRelDepth(root, path)
 		if depth > maxDepth {
 			if d.IsDir() {
+				if _, gerr := os.Lstat(filepath.Join(path, ".git")); gerr == nil || isBareGitDir(path) { // #nosec G703 -- checking .git in walked local root
+					deep = append(deep, path)
+				}
 				return filepath.SkipDir
 			}
 			return nil
@@ -491,7 +525,9 @@ func (rc *tidyRepoCollector) walkRoot(ctx context.Context, root string, maxDepth
 		}
 		if path != root && !opts.walkWorktreeRoot {
 			switch d.Name() {
-			case "node_modules", ".cache", ".venv", "venv", "__pycache__", "vendor", "dist", "target":
+			// The folders wp kit sync --all (findCheckouts) passes over, so
+			// both commands find the same repositories under a root.
+			case "node_modules", ".cache", ".venv", "venv", "vendor", "target":
 				return filepath.SkipDir
 			}
 		}
@@ -552,7 +588,7 @@ func tidyDiscoverRepos(ctx context.Context, c *cli, cwd string, explicitDirs []s
 
 	// 1. Current working directory (if inside a git repo).
 	if cwd != "" {
-		rc.addPath(ctx, cwd, tidyAddOpts{})
+		rc.addPath(ctx, cwd, tidyAddOpts{skipRunnerCache: true, noteRunnerCache: true})
 	}
 
 	// 2. Waypoint runner allowed project roots (WAYPOINT_RUNNER_ALLOW overrides
@@ -581,10 +617,18 @@ func tidyDiscoverRepos(ctx context.Context, c *cli, cwd string, explicitDirs []s
 			}
 			real := tidyReal(abs)
 			rkey := tidyPathKey(real)
-			if seenRoots[rkey] || !dirExists(real) || filepath.Dir(real) == real {
+			if seenRoots[rkey] {
 				continue
 			}
 			seenRoots[rkey] = true
+			if !dirExists(real) {
+				rc.notes = append(rc.notes, fmt.Sprintf("skipped the runner's allowed folder %s: no such folder", raw))
+				continue
+			}
+			if filepath.Dir(real) == real {
+				rc.notes = append(rc.notes, fmt.Sprintf("skipped the runner's allowed folder %s: it is the whole disk", raw))
+				continue
+			}
 			if rc.skipCache != "" && tidyInside(real, rc.skipCache) {
 				continue
 			}

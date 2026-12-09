@@ -190,10 +190,103 @@ func TestTidyAllDiscoverAndDeduplicate(t *testing.T) {
 	// and ~/Downloads must still be skipped.
 	t.Setenv("WAYPOINT_RUNNER_ALLOW", "~")
 	gotHome, _ := tidyDiscoverRepos(context.Background(), &cli{}, "", nil)
+	var homeRoots []string
 	for _, r := range gotHome {
+		homeRoots = append(homeRoots, r.Root)
 		if strings.Contains(r.Root, ".oh-my-zsh") || strings.Contains(r.Root, ".claude") || strings.Contains(r.Root, "Downloads") {
 			t.Errorf("walking ~ leaked non-project repo: %s", r.Root)
 		}
+	}
+	for _, want := range []string{repoA.repo, repoB.repo, repoC.repo} {
+		if !slices.Contains(homeRoots, want) {
+			t.Errorf("walking ~ missed %s: got %v", want, homeRoots)
+		}
+	}
+}
+
+// Discovery says what it passed over instead of dropping it silently: the
+// runner's cache clone a job worktree belongs to, an allowed folder that is
+// gone, a repository below the depth limit, a folder it couldn't read.
+func TestTidyAllDiscoveryNotesWhatItPassesOver(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(base, "home")
+	cacheHome := filepath.Join(base, "cache")
+	origins := filepath.Join(base, "origins")
+	for _, d := range []string{home, cacheHome, origins} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", cacheHome)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
+
+	// A runner job worktree of the runner's bare cache clone, with a sibling
+	// job's worktree the sweep must leave to the runner.
+	cache := filepath.Join(cacheHome, "waypoint", "runner", "forge", "o", "r.git")
+	src := newTidyRepoAt(t, filepath.Join(base, "src"), filepath.Join(origins, "r.git"))
+	tgit(t, base, "clone", "-q", "--bare", src.origin, cache)
+	job := filepath.Join(cacheHome, "waypoint", "runner", "work", "job1")
+	tgit(t, cache, "worktree", "add", "-q", job, "-b", "job1", "main")
+	tgit(t, cache, "worktree", "add", "-q", filepath.Join(cacheHome, "waypoint", "runner", "work", "job2"), "-b", "job2", "main")
+
+	projects := filepath.Join(home, "projects")
+	atLimit := newTidyRepoAt(t, filepath.Join(projects, "a", "b", "c", "atlimit"), filepath.Join(origins, "atlimit.git"))
+	deep := newTidyRepoAt(t, filepath.Join(projects, "a", "b", "c", "d", "deep"), filepath.Join(origins, "deep.git"))
+	inDist := newTidyRepoAt(t, filepath.Join(projects, "dist", "shipped"), filepath.Join(origins, "shipped.git"))
+	locked := filepath.Join(projects, "locked")
+	if err := os.MkdirAll(locked, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o750) }) // #nosec G302 -- restoring a test folder
+	_, statErr := os.ReadDir(locked)
+	canRead := statErr == nil // root reads anything
+
+	gone := filepath.Join(base, "gone")
+	t.Setenv("WAYPOINT_RUNNER_ALLOW", strings.Join([]string{projects, gone}, string(os.PathListSeparator)))
+	got, notes := tidyDiscoverRepos(context.Background(), &cli{}, job, nil)
+	var roots []string
+	for _, r := range got {
+		roots = append(roots, r.Root)
+	}
+	want := []string{atLimit.repo, inDist.repo}
+	slices.Sort(want)
+	if !slices.Equal(roots, want) {
+		t.Errorf("discovered repos =\n  %v\nwant:\n  %v", roots, want)
+	}
+	all := strings.Join(notes, "\n")
+	for _, n := range []string{
+		"skipped " + tidyReal(cache) + ": it is a clone in Waypoint's runner cache",
+		"skipped the runner's allowed folder " + gone + ": no such folder",
+		"skipped " + deep.repo + ": it is more than 4 folders below " + projects,
+	} {
+		if !strings.Contains(all, n) {
+			t.Errorf("notes lack %q:\n%s", n, all)
+		}
+	}
+	if !canRead && !strings.Contains(all, "couldn't read 1 folder below "+projects+", so any repository in it wasn't swept ("+locked) {
+		t.Errorf("notes lack the unreadable folder:\n%s", all)
+	}
+
+	// Without WAYPOINT_RUNNER_ALLOW the runner's configured folders are walked;
+	// with it, they aren't.
+	t.Setenv("WAYPOINT_RUNNER_ALLOW", "")
+	other := newTidyRepoAt(t, filepath.Join(base, "other", "o1"), filepath.Join(origins, "o1.git"))
+	c := &cli{state: State{Runner: &runnerInstalled{Allow: []string{filepath.Join(base, "other")}}}}
+	got, _ = tidyDiscoverRepos(context.Background(), c, "", nil)
+	if len(got) != 1 || got[0].Root != other.repo {
+		t.Errorf("with Runner.Allow, discovered %+v, want only %s", got, other.repo)
+	}
+	t.Setenv("WAYPOINT_RUNNER_ALLOW", projects)
+	got, _ = tidyDiscoverRepos(context.Background(), c, "", nil)
+	if slices.ContainsFunc(got, func(r tidyDiscoveredRepo) bool { return r.Root == other.repo }) {
+		t.Errorf("WAYPOINT_RUNNER_ALLOW didn't override Runner.Allow: %+v", got)
 	}
 }
 

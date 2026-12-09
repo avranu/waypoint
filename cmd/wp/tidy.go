@@ -75,9 +75,13 @@ recorded in it on this machine has ended; its branch stays.
 
 Only reads until --apply: it fetches --prune, removes removable worktrees
 (never --force) and deletes their branches. Remote branches are never touched.
---all sweeps every local project repository (or repositories under DIRs),
-deduplicated by git common directory, dry-run by default and removing with
---apply; per-repo errors are reported without aborting the sweep.
+--all sweeps the local repositories wp can find (or those under DIRs):
+the current one, those up to 4 folders below the runner's allowed folders
+(else Claude Code's work folders), those of ~/.t3/worktrees, and those
+recorded in Waypoint's state on this machine; not the runner's own cache.
+Each is swept once (by git common directory), dry-run by default and
+removing with --apply; what it passed over and per-repo errors are noted
+without aborting the sweep. Pass DIRs for repositories elsewhere.
 --remote lists the forge's branches Waypoint's daily sweep deletes or keeps.
 --explain BRANCH lists every rule for it.`,
 	examples: []string{"wp tidy --apply", "wp tidy --all", "wp tidy --all --apply", "wp tidy --explain wp-12-calmer-ui", "wp tidy --remote"},
