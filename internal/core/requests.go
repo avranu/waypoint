@@ -725,9 +725,12 @@ func (s *Service) fillRequests(ctx context.Context, actor *Actor, full bool, lis
 				if repo == "" && r.projectID.Valid {
 					repo = s.projectSingleRepo(ctx, s.db.R, r.projectID.Int64)
 				}
-				ephSess := IsRunnerWorkdir(sessCwd)
+				_, customSess := splitCustomCacheWorkdir(sessCwd)
 				for _, c := range r.Cells {
-					if ephSess || IsRunnerWorkdir(c.Dir) || (sessCwd == "" && c.Dir == "") {
+					_, customCell := splitCustomCacheWorkdir(c.Dir)
+					ephSess := IsRunnerWorkdir(sessCwd) || (customSess && !s.dirAllowedOnTarget(ctx, actor.ID(), c.Machine, sessCwd))
+					ephCell := IsRunnerWorkdir(c.Dir) || (customCell && !s.dirAllowedOnTarget(ctx, actor.ID(), c.Machine, c.Dir))
+					if ephSess || ephCell || (sessCwd == "" && c.Dir == "") {
 						if d, _, rerr := s.resolveCommandDir(ctx, actor.ID(), c.Machine, c.Dir, sessCwd, repo); rerr == nil {
 							c.Dir = d
 						}

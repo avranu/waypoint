@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -521,6 +522,8 @@ func (s *Service) resolveCommandDir(ctx context.Context, ownerID int64, machine,
 			// ephemeral runner worktree in cell.Dir; preserve any subdirectory
 			// beneath the job root and resolve against a persistent checkout.
 			cellDir = rel
+		} else if rel, custom := splitCustomCacheWorkdir(c); custom && !s.dirAllowedOnTarget(ctx, ownerID, machine, c) {
+			cellDir = rel
 		} else {
 			return c, 0, nil
 		}
@@ -534,7 +537,10 @@ func (s *Service) resolveCommandDir(ctx context.Context, ownerID int64, machine,
 	}
 	if sessCwd != "" && !IsRunnerWorkdir(sessCwd) {
 		if base, ok := cleanDir(sessCwd); ok {
-			return joinCleanDir(base, cellDir), 0, nil
+			_, custom := splitCustomCacheWorkdir(base)
+			if !custom || s.dirAllowedOnTarget(ctx, ownerID, machine, base) {
+				return joinCleanDir(base, cellDir), 0, nil
+			}
 		}
 	}
 	if machine != "" {
@@ -599,6 +605,22 @@ func (s *Service) resolveCommandDir(ctx context.Context, ownerID int64, machine,
 		return "", 0, invalid("runner %s allows no directories (start the runner with --allow)", all[0].Name)
 	}
 	return "", 0, invalid("no allowed checkout of %s was found on any runner to run in %q; pass an absolute --dir or run it manually", cmp(sessRepo, "the repository"), cellDir)
+}
+
+// dirAllowedOnTarget reports whether dir is allowed by ownerID's target runner
+// on machine (or any of ownerID's runners when machine is empty). Used to
+// distinguish a real user directory shaped like …/work/job<id>-<num> inside an
+// allowed root from an unallowed custom WAYPOINT_RUNNER_CACHE worktree.
+func (s *Service) dirAllowedOnTarget(ctx context.Context, ownerID int64, machine, dir string) bool {
+	if machine != "" {
+		rn := s.runnerOnMachine(ctx, ownerID, machine)
+		return rn != nil && dirAllowed(dir, rn.AllowedDirs)
+	}
+	all, err := s.ownerRunners(ctx, ownerID)
+	if err != nil {
+		return false
+	}
+	return slices.ContainsFunc(all, func(r *Runner) bool { return dirAllowed(dir, r.AllowedDirs) })
 }
 
 // repoRootFromSubdir trims a clean directory sitting inside a checkout back up

@@ -288,12 +288,33 @@ func allDigitsASCII(s string) bool {
 	return true
 }
 
-// splitRunnerWorkdir reports whether dir is, or sits inside, an ephemeral
-// runner job worktree (…/work/job<id>-<rand> or …/work/job<id>-obj-<rand>,
-// covering both default …/waypoint/runner/work/ and custom
-// WAYPOINT_RUNNER_CACHE/work/ paths). When true, rel is any subdirectory path
+// splitRunnerWorkdir reports whether dir is, or sits inside, a standard
+// ephemeral runner job worktree (…/runner/work/job<id>-<rand> or
+// …/runner/work/job<id>-obj-<rand>). When true, rel is any subdirectory path
 // beneath the job worktree root.
 func splitRunnerWorkdir(dir string) (rel string, ok bool) {
+	c, valid := cleanDir(dir)
+	if !valid {
+		return "", false
+	}
+	parts := strings.Split(c, "/")
+	for i := 0; i+2 < len(parts); i++ {
+		if strings.EqualFold(parts[i], "runner") && strings.EqualFold(parts[i+1], "work") && isRunnerJobSeg(parts[i+2]) {
+			if i+3 < len(parts) {
+				return strings.Join(parts[i+3:], "/"), true
+			}
+			return "", true
+		}
+	}
+	return "", false
+}
+
+// splitCustomCacheWorkdir matches a custom WAYPOINT_RUNNER_CACHE worktree
+// (…/work/job<id>-<rand> or …/work/job<id>-obj-<rand>) that has no "runner/"
+// parent segment. Callers must only treat this as ephemeral when the path is
+// not allowed by the target runner, so persistent user directories such as
+// ~/work/job24-2026 inside an allowed root are never misclassified.
+func splitCustomCacheWorkdir(dir string) (rel string, ok bool) {
 	c, valid := cleanDir(dir)
 	if !valid {
 		return "", false
@@ -310,10 +331,11 @@ func splitRunnerWorkdir(dir string) (rel string, ok bool) {
 	return "", false
 }
 
-// IsRunnerWorkdir reports whether dir is, or sits inside, an ephemeral runner
-// job worktree (…/work/job<id>-<rand> or …/work/job<id>-obj-<rand>). Those
-// checkouts are removed when the runner job ends and are never runner --allow
-// roots, so command requests must not require running in them.
+// IsRunnerWorkdir reports whether dir is, or sits inside, a standard ephemeral
+// runner job worktree (…/runner/work/job<id>-<rand> or
+// …/runner/work/job<id>-obj-<rand>). Those checkouts are removed when the
+// runner job ends and are never runner --allow roots, so command requests must
+// not require running in them.
 func IsRunnerWorkdir(dir string) bool {
 	_, ok := splitRunnerWorkdir(dir)
 	return ok

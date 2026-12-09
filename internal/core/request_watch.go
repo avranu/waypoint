@@ -145,7 +145,8 @@ func (s *Service) checkWatch(ctx context.Context, t *tx, actor *Actor, sess *Age
 			return nil, invalid("cmd-ok runs on the machine of the request's session; this request has none")
 		}
 		dir := sess.Cwd
-		if IsRunnerWorkdir(dir) {
+		_, custom := splitCustomCacheWorkdir(dir)
+		if IsRunnerWorkdir(dir) || (custom && !s.dirAllowedOnTarget(ctx, actor.ID(), sess.Machine, dir)) {
 			repo := sess.Repo
 			if repo == "" && sess.projectID.Valid {
 				repo = s.projectSingleRepo(ctx, t, sess.projectID.Int64)
@@ -584,7 +585,8 @@ func (s *Service) pollCommand(ctx context.Context, w *watchRow) (bool, string) {
 		}
 	}
 	dir := w.dir
-	if IsRunnerWorkdir(dir) {
+	_, custom := splitCustomCacheWorkdir(dir)
+	if IsRunnerWorkdir(dir) || (custom && !s.dirAllowedOnTarget(ctx, w.runBy, w.machine, dir)) {
 		var repo string
 		var projID sql.NullInt64
 		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(s.repo, ''), r.project_id FROM requests r LEFT JOIN agent_sessions s ON s.id = r.session_id WHERE r.id = ?`, w.requestID).Scan(&repo, &projID)
