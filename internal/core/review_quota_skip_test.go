@@ -56,7 +56,9 @@ func TestLowQuotaSkipZeroTokensAndRetroTask(t *testing.T) {
 
 	// Zero tokens: no ai_calls, no Claude reviewer spawned, no review prompt job typed.
 	var aiCallsAfter int
-	_ = a.s.db.R.QueryRow(`SELECT count(*) FROM ai_calls`).Scan(&aiCallsAfter)
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM ai_calls`).Scan(&aiCallsAfter); err != nil {
+		t.Fatalf("count ai_calls: %v", err)
+	}
 	if aiCallsAfter != aiCallsBefore {
 		t.Fatalf("expected zero LLM ai_calls during low-quota skip, got %d", aiCallsAfter-aiCallsBefore)
 	}
@@ -237,7 +239,7 @@ func TestLowQuotaSkipAfterAuditStartedAndQuotaCrossesCap(t *testing.T) {
 	if r := a.round(roundID); r.state != RoundDone {
 		t.Fatalf("round state = %q, want %q (step=%+v)", r.state, RoundDone, a.step())
 	}
-	if rv, _ := a.s.roundReviewer(a.ctx, roundID); rv != nil {
+	if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv != nil {
 		t.Fatalf("unexpected Claude reviewer %+v", rv)
 	}
 	stats, err := a.s.GetReviewQuotaStats(a.ctx, a.admin, a.p.Key, 30, true)
@@ -471,7 +473,7 @@ func TestLowQuotaSkipShipsBeforePRAndLinksRetroTask(t *testing.T) {
 	if r := e.round(roundID); r.state != RoundDone {
 		t.Fatalf("round = %+v, want done", r)
 	}
-	if rv, _ := e.s.roundReviewer(e.ctx, roundID); rv != nil {
+	if rv, err := e.s.roundReviewer(e.ctx, roundID); err != nil || rv != nil {
 		t.Fatalf("unexpected Claude reviewer %+v", rv)
 	}
 

@@ -277,6 +277,7 @@ func (s *Service) GetReviewQuotaStats(ctx context.Context, actor *Actor, project
 
 	now := s.nowMS()
 	privateSkipped := false
+	seenPR := map[int64]bool{}
 	for _, ev := range events {
 		canSeeUsage := actor.IsAdmin() || ev.userID == actor.ID()
 		if !canSeeUsage {
@@ -284,7 +285,10 @@ func (s *Service) GetReviewQuotaStats(ctx context.Context, actor *Actor, project
 		}
 
 		// 1. Automatic PR review comments & babysit Claude cost/quota.
-		if ev.row.PRID != 0 {
+		// PR-level metrics are attributed to one event per PR so several rounds
+		// on the same PR do not multiply them.
+		if ev.row.PRID != 0 && !seenPR[ev.row.PRID] {
+			seenPR[ev.row.PRID] = true
 			if err := s.quotaEventPRMetrics(ctx, ev.row.PRID, ev.userID, canSeeUsage, book, &ev.row); err != nil {
 				return nil, err
 			}
@@ -408,6 +412,7 @@ func (s *Service) quotaEventPRMetrics(ctx context.Context, prID, userID int64, c
 	}
 	var jobIDs []int64
 	ownerID := userID
+	ownerMismatch := false
 	for rows.Next() {
 		var rnd int
 		var raw string
@@ -417,8 +422,8 @@ func (s *Service) quotaEventPRMetrics(ctx context.Context, prID, userID int64, c
 			return err
 		}
 		out.PRFixRounds += rnd
-		if oid != 0 {
-			ownerID = oid
+		if oid != 0 && oid != userID {
+			ownerMismatch = true
 		}
 		var list []BabysitRound
 		if json.Unmarshal([]byte(raw), &list) == nil {
@@ -432,7 +437,9 @@ func (s *Service) quotaEventPRMetrics(ctx context.Context, prID, userID int64, c
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err
 	}
-	if !canSeeUsage || len(jobIDs) == 0 {
+	// canSeeUsage was checked for the event's user; never read another
+	// babysit owner's usage on that basis.
+	if !canSeeUsage || ownerMismatch || len(jobIDs) == 0 {
 		return nil
 	}
 	args := make([]any, len(jobIDs))

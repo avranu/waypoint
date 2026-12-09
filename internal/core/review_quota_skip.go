@@ -201,6 +201,10 @@ func (s *Service) roundCanQuotaSkip(ctx context.Context, st *stepRow, review *ro
 // it records a not_employed_repo_off telemetry row and returns handled=false so
 // the normal Claude fallback proceeds and its exhaustion impact can be tracked.
 func (s *Service) maybeQuotaSkipReview(ctx context.Context, st *stepRow, review *roundRow, first *beforePR, trigger, openllmsErr string, now int64) (reviewPlan, bool, error) {
+	if st.projectID == 0 {
+		// No project to file a retrospective task in: never drop the review.
+		return reviewPlan{}, false, nil
+	}
 	dec, meter, err := s.roundQuotaDecision(ctx, st.userID, st.projectID)
 	if err != nil || !dec.Low {
 		return reviewPlan{}, false, err
@@ -326,7 +330,19 @@ func (s *Service) maybeQuotaSkipReview(ctx context.Context, st *stepRow, review 
 // the writer actor and trusted templates skip LLM safety screening).
 func (s *Service) createRetroReviewTask(ctx context.Context, st *stepRow, review *roundRow, repo, branch, headSHA string, pr *PullRequest, stakesTier, openllmsErr string, dec quota.ExhaustionDecision) (int64, string, error) {
 	if st.projectID == 0 {
-		return 0, "", nil
+		return 0, "", errors.New("review quota skip: no project for retrospective review task")
+	}
+	// A previous attempt may have created the task but failed to record the
+	// skip; reuse it instead of filing a duplicate.
+	marker := retroRoundMarker(review.id)
+	var prevID int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM issues WHERE project_id = ? AND description LIKE ? ORDER BY id LIMIT 1`,
+		st.projectID, "%"+marker+"%").Scan(&prevID); err == nil && prevID != 0 {
+		if key := s.issueKeyByID(ctx, prevID); key != "" {
+			return prevID, key, nil
+		}
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, "", err
 	}
 	owner, err := s.userByID(ctx, s.db.R, st.userID)
 	if err != nil {
@@ -366,7 +382,8 @@ func (s *Service) createRetroReviewTask(ctx context.Context, st *stepRow, review
 	}
 
 	var b strings.Builder
-	b.WriteString("Pre-ship adversarial review was skipped automatically because OpenLLMs failed to run while Claude Code quota was nearing exhaustion (WP-1081).\n\n")
+	b.WriteString("Pre-ship adversarial review was skipped automatically because the review could not run on OpenLLMs while Claude Code quota was nearing exhaustion (WP-1081).\n\n")
+	b.WriteString(marker + "\n")
 	if review.key != "" {
 		fmt.Fprintf(&b, "- Original task: %s\n", review.key)
 	}
@@ -437,6 +454,12 @@ func (s *Service) createRetroReviewTask(ctx context.Context, st *stepRow, review
 	return made.ID, made.Key, nil
 }
 
+// retroRoundMarker tags a retrospective review task with the review round it
+// was created for, so a retried skip finds it instead of filing a second one.
+func retroRoundMarker(roundID int64) string {
+	return fmt.Sprintf("<!-- wp-quota-skip-round:%d -->", roundID)
+}
+
 // linkQuotaSkipPR records the newly opened PR on any review_quota_events row
 // for roundID and links the PR onto the retrospective adversarial review task
 // so PR review comments, babysit fix cost, and retro review findings stay
@@ -485,20 +508,20 @@ func (s *Service) linkQuotaSkipPR(ctx context.Context, actor *Actor, roundID int
 
 // roundQuotaSkipInfo returns whether roundID was skipped for low Claude quota
 // and the key of the retrospective review task created for it (if any).
-func (s *Service) roundQuotaSkipInfo(ctx context.Context, roundID int64) (skipped bool, retroKey string) {
+func (s *Service) roundQuotaSkipInfo(ctx context.Context, roundID int64) (skipped bool, retroKey, trigger string) {
 	if roundID == 0 {
-		return false, ""
+		return false, "", ""
 	}
 	var retroID sql.NullInt64
-	err := s.db.R.QueryRowContext(ctx, `SELECT retro_issue_id FROM review_quota_events WHERE round_id = ? AND strategy = ? LIMIT 1`,
-		roundID, QuotaStrategySkipped).Scan(&retroID)
+	err := s.db.R.QueryRowContext(ctx, `SELECT retro_issue_id, trigger_source FROM review_quota_events WHERE round_id = ? AND strategy = ? LIMIT 1`,
+		roundID, QuotaStrategySkipped).Scan(&retroID, &trigger)
 	if err != nil {
-		return false, ""
+		return false, "", ""
 	}
 	if retroID.Valid && retroID.Int64 != 0 {
 		retroKey = s.issueKeyByID(ctx, retroID.Int64)
 	}
-	return true, retroKey
+	return true, retroKey, trigger
 }
 
 type quotaReviewEventIn struct {
@@ -547,7 +570,7 @@ func (s *Service) recordQuotaReviewEvent(ctx context.Context, in quotaReviewEven
 		weekResets = nullTimePtrMS(in.meter.WeekResetsAt)
 	}
 	return s.write(ctx, SystemActor(), func(t *tx) error {
-		_, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO review_quota_events(
+		res, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO review_quota_events(
 				project_id, issue_id, round_id, pr_id, retro_issue_id, session_id, user_id,
 				repo, branch, head_sha, stakes_tier, strategy, trigger_source, reason, openllms_error,
 				quota_window, five_hour_pct, five_hour_resets, week_pct, week_even_pct, week_resets,
@@ -562,7 +585,7 @@ func (s *Service) recordQuotaReviewEvent(ctx context.Context, in quotaReviewEven
 		if err != nil {
 			return err
 		}
-		if in.exhaustedMidTurn {
+		if n, _ := res.RowsAffected(); in.exhaustedMidTurn && n > 0 {
 			t.emit(&Event{
 				Kind:      EvQuotaExhaustedMidTurn,
 				ProjectID: in.projectID,
@@ -665,14 +688,15 @@ func (s *Service) recordMidTurnQuotaExhaustion(ctx context.Context, userID, proj
 		}
 	}
 
-	// Deduplicate non-round mid-turn exhaustion events per (user, trigger, session/pr, reset_at).
-	if roundID == 0 {
+	// Deduplicate mid-turn exhaustion events per (user, trigger, round, session/pr, reset_at).
+	{
 		var exists int
 		if s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM review_quota_events
 			WHERE user_id = ? AND strategy = ? AND trigger_source = ?
+				AND coalesce(round_id, 0) = ?
 				AND coalesce(session_id, 0) = ? AND coalesce(pr_id, 0) = ?
 				AND ((? != 0 AND reset_at = ?) OR (? = 0 AND created_at > ?))`,
-			userID, QuotaStrategyMidTurnExhausted, trigger, sessionID, prID,
+			userID, QuotaStrategyMidTurnExhausted, trigger, roundID, sessionID, prID,
 			resetAt, resetAt, resetAt, now-time.Hour.Milliseconds()).Scan(&exists) == nil && exists > 0 {
 			return
 		}
@@ -759,7 +783,7 @@ func (s *Service) issueKeyByID(ctx context.Context, id int64) string {
 
 func quotaSkipRoundBody(openllmsErr string, dec quota.ExhaustionDecision, retroKey string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Skipped Claude fallback adversarial review because %s after OpenLLMs could not run (%s).", dec.Reason, clipText(openllmsErr, 200))
+	fmt.Fprintf(&b, "Skipped Claude fallback adversarial review because %s after the preceding review attempt could not run (%s).", dec.Reason, clipText(openllmsErr, 200))
 	if retroKey != "" {
 		fmt.Fprintf(&b, " Queued retrospective adversarial review task %s", retroKey)
 		if !dec.ResetAt.IsZero() {

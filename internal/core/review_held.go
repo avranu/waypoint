@@ -571,7 +571,7 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		sum := bp.Summary
 		sumPtr = &sum
 	}
-	quotaSkipped, retroKey := s.roundQuotaSkipInfo(ctx, r.id)
+	quotaSkipped, retroKey, skipTrigger := s.roundQuotaSkipInfo(ctx, r.id)
 	in2 := OpenPRInput{
 		Project: bp.Project, Repo: bp.Repo, Head: bp.Branch, Base: base, StackedOn: stackedOn,
 		HeadSHA: headSHA, HeadTime: headTime, Message: msgPtr, Summary: sumPtr,
@@ -588,7 +588,11 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 			in2.Body = strings.TrimSpace(body + "\n\n" + uncheckedLines(unchecked).Body)
 		}
 		if quotaSkipped {
-			note := "Pre-PR adversarial review was skipped because OpenLLMs failed while Claude Code quota was nearing exhaustion."
+			cause := "OpenLLMs failed"
+			if skipTrigger == QuotaTriggerReviewAudit {
+				cause = "the Claude reviewer did not complete"
+			}
+			note := "Pre-PR adversarial review was skipped because " + cause + " while Claude Code quota was nearing exhaustion."
 			if retroKey != "" {
 				note += " Retrospective adversarial review queued as " + retroKey + " (held until quota resets)."
 			}
@@ -729,7 +733,7 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 					comment = fmt.Sprintf("The adversarial review's findings weren't given to the session before this pull request: %s. Waypoint opened %s so the task doesn't sit unshipped; CI and the review gate still apply.%s", in.why, pr.URL, panel)
 				}
 				if reviewed {
-					if quotaSkipped, retroKey := s.roundQuotaSkipInfo(ctx, r.id); quotaSkipped {
+					if quotaSkipped, retroKey, _ := s.roundQuotaSkipInfo(ctx, r.id); quotaSkipped {
 						comment = fmt.Sprintf("Skipped pre-PR Claude fallback adversarial review because Claude quota was nearing exhaustion, so Waypoint opened %s; CI and the review gate still apply.", pr.URL)
 						if retroKey != "" {
 							comment = fmt.Sprintf("Skipped pre-PR Claude fallback adversarial review because Claude quota was nearing exhaustion, so Waypoint opened %s and queued retrospective review %s for after quota resets; CI and the review gate still apply.", pr.URL, retroKey)
