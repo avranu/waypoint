@@ -1724,8 +1724,9 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			// Non-Claude CLI sessions never send a Stop hook and keep working
 			// while addressing findings delivered via AwaitShipNews, so evaluate
 			// decideRound without Idle=true; Claude sessions evaluate decideIdle.
-			// Both wait while decideRound waits on the session or a check, and
-			// fall through to shipOwed once decideRound calls for a ship, release,
+			// Both wait while decideRound waits on the session or a check (and
+			// cliPolled also waits on doNothing for post-PR rounds), and fall
+			// through to shipOwed once decideRound calls for a ship, release,
 			// finish, settle, or end (WP-2258, WP-ADR147).
 			var in roundIn
 			var out roundOut

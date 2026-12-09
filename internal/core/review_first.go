@@ -775,11 +775,27 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 					return err
 				}
 				if !in.byWaypoint {
-					// When Waypoint releases a held round (shipRound), shipRecord
-					// cleans up any compact/starting step after CreatePR succeeds
-					// so transient forge errors can retry from advanceStep.
 					if err := s.stopRoundStep(ctx, t, g.x.ID, id, stepWhy); err != nil {
 						return err
+					}
+				} else if g.x != nil {
+					// When Waypoint releases a held round (shipRound), leave due/waiting
+					// steps intact until CreatePR succeeds so transient forge errors can
+					// retry from advanceStep, but immediately cancel any queued compact
+					// job and stop any StepStarting review job so it cannot type a prompt
+					// for a round just marked Skipped (WP-2258).
+					if err := s.stopReviewCompact(ctx, t, g.x.ID, id); err != nil {
+						return err
+					}
+					var starting bool
+					if err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM autopilot_steps WHERE session_id = ? AND review_id = ? AND state = ?)`,
+						g.x.ID, id, StepStarting).Scan(&starting); err != nil {
+						return err
+					}
+					if starting {
+						if err := s.stopStep(ctx, t, g.x.ID, "working", stepWhy); err != nil {
+							return err
+						}
 					}
 				}
 				res, err := t.ExecContext(ctx, `UPDATE review_triage SET action = ?, why = ? WHERE round_id = ?`, triageSkip, triageWhy, id)

@@ -787,20 +787,30 @@ func (s *Service) shipRecord(ctx context.Context, sh *shipRun) error {
 	head, text, _ := s.shipWords(ctx, sh)
 	return s.endHeldRunWith(ctx, actor, r.issueID, in.agent, func(t *tx) error {
 		if !reviewed && in.session != 0 {
-			// Cancel any queued review-compact job and stop any in-flight
-			// StepStarting review job on this round now that the PR has opened
-			// (leaving due/waiting steps intact so advanceStep can move on).
+			// Cancel any queued review-compact job, stop any StepStarting review
+			// job on this round, and for CLI-polled sessions (which never move on
+			// to a next task in autopilot) stop the round's due/waiting step in
+			// the same write so it ends immediately as "shipped" (leaving non-CLI
+			// due/waiting steps intact so Claude autopilot can pick the next task).
 			if err := s.stopReviewCompact(ctx, t, in.session, r.id); err != nil {
 				return err
 			}
-			var starting bool
-			if err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM autopilot_steps WHERE session_id = ? AND review_id = ? AND state = ?)`,
-				in.session, r.id, StepStarting).Scan(&starting); err != nil {
+			var stepState string
+			if err := t.QueryRowContext(ctx, `SELECT state FROM autopilot_steps WHERE session_id = ? AND review_id = ? AND state IN (?, ?, ?)`,
+				in.session, r.id, StepDue, StepWaiting, StepStarting).Scan(&stepState); err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			if starting {
-				if err := s.stopStep(ctx, t, in.session, "shipped", "Waypoint opened the pull request without the adversarial review"); err != nil {
-					return err
+			if stepState != "" {
+				stopIt := stepState == StepStarting
+				if !stopIt {
+					if sx, serr := scanSession(t.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, in.session), s.nowMS()); serr == nil && cliPolledSession(sx) {
+						stopIt = true
+					}
+				}
+				if stopIt {
+					if err := s.stopStep(ctx, t, in.session, "shipped", "Waypoint opened the pull request without the adversarial review"); err != nil {
+						return err
+					}
 				}
 			}
 		}

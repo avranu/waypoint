@@ -367,6 +367,8 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 						AND coalesce(w.reason, '') NOT LIKE ?
 						AND coalesce(w.reason, '') NOT IN (?, ?)
 						AND coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0
+						AND (coalesce(json_extract(w.before_pr, '$.ship_next'), 0) <= ?
+							OR ? - coalesce(json_extract(w.before_pr, '$.ship_first'), 0) >= ?)
 						AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
 						AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
 						AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')))))
@@ -389,6 +391,8 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 						AND coalesce(w.reason, '') NOT LIKE ?
 						AND coalesce(w.reason, '') NOT IN (?, ?)
 						AND coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0
+						AND (coalesce(json_extract(w.before_pr, '$.ship_next'), 0) <= ?
+							OR ? - coalesce(json_extract(w.before_pr, '$.ship_first'), 0) >= ?)
 						AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
 						AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
 						AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')))))
@@ -399,8 +403,8 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 					AND (max(w.updated_at, coalesce(x.ended_at, 0)) > ?
 						OR coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0)))))
 		ORDER BY w.id DESC LIMIT 50`,
-		roundReplaced, roundRestarted, reviewInterruptsMax, roundCancelledBy+"%", roundReplaced, roundRestarted, since,
-		roundReplaced, roundRestarted, reviewInterruptsMax, roundCancelledBy+"%", roundReplaced, roundRestarted, since)
+		roundReplaced, roundRestarted, reviewInterruptsMax, roundCancelledBy+"%", roundReplaced, roundRestarted, now, now, shipGiveUp.Milliseconds(), since,
+		roundReplaced, roundRestarted, reviewInterruptsMax, roundCancelledBy+"%", roundReplaced, roundRestarted, now, now, shipGiveUp.Milliseconds(), since)
 	if err != nil {
 		s.log.WarnContext(ctx, "rounds due a ship of Waypoint's", "err", err)
 		return
