@@ -11,7 +11,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
@@ -716,28 +715,7 @@ func (s *Service) fillRequests(ctx context.Context, actor *Actor, full bool, lis
 		}
 	}
 	if full && !actor.IsAgent() {
-		directPerson := actor.ID() != 0 && actor.ActsAsPerson()
 		for _, r := range list {
-			if directPerson && r.CanDecide && len(r.Cells) > 0 {
-				var sessCwd, repo string
-				if r.Session != nil {
-					sessCwd, repo = r.Session.Cwd, r.Session.Repo
-				}
-				repo = s.requestRepo(ctx, s.db.R, repo, r.projectID)
-				sessCwdClean, _ := cleanDir(sessCwd)
-				for _, c := range r.Cells {
-					cellClean, _ := cleanDir(c.Dir)
-					ephSess := sessCwdClean != "" && s.commandDirAvoided(ctx, actor.ID(), c.Machine, sessCwdClean)
-					ephCell := cellClean != "" && s.commandDirAvoided(ctx, actor.ID(), c.Machine, cellClean)
-					if ephSess || ephCell || (sessCwd == "" && c.Dir == "") {
-						// A preview: RunCell resolves again when it runs, and a
-						// failure here shows the stored dir (RunCell reports why).
-						if d, _, rerr := s.resolveCommandDir(ctx, actor.ID(), c.Machine, c.Dir, sessCwd, repo); rerr == nil {
-							c.Dir = d
-						}
-					}
-				}
-			}
 			if r.Refused, err = s.refusalsBefore(ctx, actor, r); err != nil {
 				return err
 			}
@@ -1159,14 +1137,6 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 		machine = sess.Machine
 	}
 	for n, c := range cells {
-		// The CLI refuses an --dir inside the job worktree it runs in; refuse
-		// one inside the session's custom-cache job worktree here too, so the
-		// server holds the same line for every client (3839.10).
-		if sess != nil && c.Dir != "" {
-			if _, eph := s.unallowedSessionJobDir(ctx, actor.ID(), machine, c.Dir, sess.Cwd); eph {
-				return 0, false, kernel.Invalid("directory %q is inside this runner job's worktree, which is removed when the job ends; omit --dir or pass an allowed directory", c.Dir)
-			}
-		}
 		if _, err := t.ExecContext(ctx, `INSERT INTO request_cells(request_id, n, command, dir, machine) VALUES (?,?,?,?,?)`, id, n+1, c.Command, c.Dir, machine); err != nil {
 			return 0, false, err
 		}
@@ -1283,71 +1253,12 @@ func checkCells(in []CellInput) ([]CellInput, error) {
 		if c.Command == "" {
 			return nil, invalid("a command can't be empty")
 		}
-		if len(c.Command) > 8000 {
-			return nil, kernel.Invalid("a command can be at most 8000 characters")
+		if len(c.Command) > 8000 || len(c.Dir) > 1000 {
+			return nil, invalid("a command can be at most 8000 characters and its directory 1000")
 		}
-		dir, err := CleanCellDir(c.Dir)
-		if err != nil {
-			return nil, err
-		}
-		c.Dir = dir
 		out = append(out, c)
 	}
 	return out, nil
-}
-
-func hasWinDrivePrefix(s string) bool {
-	return len(s) >= 2 && s[1] == ':' && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z'))
-}
-
-// CleanCellDir validates and normalizes a command cell's directory at request
-// creation time (WP-2279). Empty (or ".") defaults to the session/runner
-// directory when run. Relative subdirectories (like "db") stay relative and are
-// resolved when run. Absolute paths must be clean and must not point into an
-// ephemeral runner job worktree.
-func CleanCellDir(raw string) (string, error) {
-	d := strings.TrimSpace(raw)
-	if d == "" {
-		return "", nil
-	}
-	if len(d) > maxCellDir {
-		// A runner job takes no longer directory (cleanDir), so no request may
-		// hold one it could never run (3881.3).
-		return "", kernel.Invalid("directory can be at most %d characters", maxCellDir)
-	}
-	if strings.ContainsAny(d, "\x00\r\n") || !utf8.ValidString(d) {
-		// Invalid UTF-8 would reach the runner as U+FFFD, a different path.
-		return "", kernel.Invalid("directory %q contains invalid characters", raw)
-	}
-	if strings.HasPrefix(d, "/") || winDrive.MatchString(d) {
-		c, ok := cleanDir(d)
-		if !ok {
-			return "", kernel.Invalid("directory %q must be a clean path without '..'", raw)
-		}
-		if IsRunnerWorkdir(c) {
-			return "", kernel.Invalid("directory %q is an ephemeral runner job worktree that is removed when the job ends; omit --dir or pass an allowed directory", raw)
-		}
-		return c, nil
-	}
-	if strings.HasPrefix(d, `\`) || hasWinDrivePrefix(d) {
-		return "", kernel.Invalid("directory %q must be a clean path without '..'", raw)
-	}
-	rel := strings.ReplaceAll(d, `\`, "/")
-	for _, seg := range strings.Split(rel, "/") {
-		if seg == ".." {
-			return "", kernel.Invalid("directory %q must not contain '..'", raw)
-		}
-	}
-	c := path.Clean(rel)
-	if c == "." {
-		return "", nil
-	}
-	// Re-check after path.Clean so inputs like "./C:/foo" or "./C:rel" cannot
-	// turn into absolute or drive-relative paths.
-	if strings.HasPrefix(c, "/") || hasWinDrivePrefix(c) {
-		return "", kernel.Invalid("directory %q must be a clean path without '..'", raw)
-	}
-	return c, nil
 }
 
 // cleanRepoPath validates a path relative to the repo root.

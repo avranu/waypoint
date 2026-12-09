@@ -16,7 +16,6 @@ import (
 
 	"encoding/json"
 
-	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
 )
 
@@ -490,7 +489,7 @@ func requestCells(c *cli, args []string, kind, name string) error {
 	sf := addScopeFlags(fs)
 	var cmds multiFlag
 	fs.Var(&cmds, "cmd", "a `COMMAND` (repeat for several)")
-	dir := fs.String("dir", "", "the `DIR` to run them in (default: the session's; from a runner job, the runner's checkout of the repo)")
+	dir := fs.String("dir", "", "the `DIR` to run them in (default: the session's)")
 	details := fs.String("d", "", "why (`MARKDOWN`)")
 	title := fs.String("title", "", "a shorter `TITLE`")
 	issue := fs.String("issue", "", "the `ISSUE` it is about")
@@ -515,13 +514,9 @@ func requestCells(c *cli, args []string, kind, name string) error {
 		}
 		t = cmpStr(*title, shortTitle(joinArgs(pos)))
 	}
-	cellDir, err := validateRequestDir(*dir)
-	if err != nil {
-		return err
-	}
 	var cells []map[string]string
 	for _, cm := range cmds {
-		cells = append(cells, map[string]string{"command": cm, "dir": cellDir})
+		cells = append(cells, map[string]string{"command": cm, "dir": *dir})
 	}
 	body := map[string]any{"kind": kind, "title": t, "body": *details, "cells": cells}
 	if p := c.requestProject(sf); p != "" {
@@ -535,57 +530,6 @@ func requestCells(c *cli, args []string, kind, name string) error {
 		return err
 	}
 	return c.fileRequest(body)
-}
-
-// validateRequestDir checks --dir for `wp request run` / `wp request todo`
-// before filing (WP-2279): delegates canonical path and ephemeral worktree
-// checks to core.CleanCellDir, and when WAYPOINT_RUNNER_JOB is set also rejects
-// any absolute path inside the current runner job worktree.
-func validateRequestDir(raw string) (string, error) {
-	c, err := core.CleanCellDir(raw)
-	if err != nil {
-		return "", err
-	}
-	if c != "" && os.Getenv(runnerJobEnv) != "" && (filepath.IsAbs(c) || strings.HasPrefix(c, "/")) && isInsideCurrentJobWorktree(c) {
-		return "", fmt.Errorf("--dir %q is inside this runner job's ephemeral worktree, which is removed when the job ends; omit --dir or pass an allowed directory", raw)
-	}
-	return c, nil
-}
-
-func isInsideCurrentJobWorktree(absDir string) bool {
-	root, err := gitOutput("", "rev-parse", "--show-toplevel")
-	if err != nil || root == "" {
-		root, _ = os.Getwd()
-	}
-	if root == "" {
-		return false
-	}
-	canon := func(p string) string {
-		p = filepath.Clean(filepath.FromSlash(p))
-		if r, err := filepath.EvalSymlinks(p); err == nil {
-			return r
-		}
-		// Walk up to the nearest existing ancestor so symlinked prefixes
-		// (e.g. /var -> /private/var on macOS) match even for a non-existent
-		// subdirectory inside the worktree.
-		cur := p
-		var tail []string
-		for {
-			parent := filepath.Dir(cur)
-			if parent == cur {
-				return p
-			}
-			tail = append(tail, filepath.Base(cur))
-			cur = parent
-			if r, err := filepath.EvalSymlinks(cur); err == nil {
-				for i := len(tail) - 1; i >= 0; i-- {
-					r = filepath.Join(r, tail[i])
-				}
-				return r
-			}
-		}
-	}
-	return inside(canon(absDir), canon(root))
 }
 
 // changeFile is one file of a change request.
