@@ -19,7 +19,9 @@ CREATE INDEX IF NOT EXISTS session_events_issue_claim ON session_events(ref_id, 
 --   2. session_events (immutable kind='claimed', ref_type='issue') active at
 --      assigned_at (handles sessions that later moved to another issue),
 --   3. agent_sessions covering assigned_at for sessions without claim events,
---   4. issues.claimed_by when still set, else 'claude'.
+--   4. issues.claimed_by when still set, else 'unknown' (explicitly recording
+--      evidence-free rows as unattributed so they never silently pollute
+--      Claude's partition).
 UPDATE delegation_assignments
 SET harness = coalesce(
     (
@@ -112,7 +114,7 @@ SET harness = coalesce(
     ),
     (
         SELECT CASE
-            WHEN trim(coalesce(i.claimed_by, '')) = '' THEN 'claude'
+            WHEN trim(coalesce(i.claimed_by, '')) = '' THEN NULL
             WHEN lower(trim(i.claimed_by)) = 'agy'
                 OR lower(i.claimed_by) LIKE '%antigravity%'
                 OR lower(i.claimed_by) LIKE '%t3code%'
@@ -129,7 +131,7 @@ SET harness = coalesce(
         FROM issues i
         WHERE i.id = delegation_assignments.issue_id
     ),
-    'claude'
+    'unknown'
 )
 WHERE harness = '';
 
