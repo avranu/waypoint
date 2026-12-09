@@ -444,6 +444,13 @@ func (s *Service) requestHeadAuditOpt(ctx context.Context, pr *PullRequest, forc
 			}
 			s.clearPRAuditDeferred(ctx, pr.ID)
 			s.noteAuditHeadDiff(ctx, pr)
+			if forceVerifying {
+				// Nothing new was created: let ensureVerifyingFollowUpAuditState
+				// evaluate whether the existing row is an active qualifying
+				// verifier or a failed/non-qualifying audit so a done weak-model
+				// canonical audit never causes an indefinite waiting loop.
+				return false, nil
+			}
 			return true, nil
 		}
 		return false, nil
@@ -453,6 +460,7 @@ func (s *Service) requestHeadAuditOpt(ctx context.Context, pr *PullRequest, forc
 		prep2 = preparePairedSecondAudit(prep1, *secondIn)
 	}
 	var ref string
+	inserted := false
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		var existingRef string
 		qerr := t.QueryRowContext(ctx, `SELECT ref FROM code_audits WHERE request_key = ?`, prep1.requestKey).Scan(&existingRef)
@@ -476,6 +484,7 @@ func (s *Service) requestHeadAuditOpt(ctx context.Context, pr *PullRequest, forc
 		if _, err := s.insertAuditTx(ctx, t, prep1); err != nil {
 			return err
 		}
+		inserted = true
 		ref = prep1.audit.Ref
 		if prep2 != nil {
 			var dup int64
@@ -496,6 +505,9 @@ func (s *Service) requestHeadAuditOpt(ctx context.Context, pr *PullRequest, forc
 	if sameSHA(ref, pr.HeadSHA) {
 		s.clearPRAuditDeferred(ctx, pr.ID)
 		s.noteAuditHeadDiff(ctx, pr)
+		if forceVerifying && !inserted {
+			return false, nil
+		}
 		return true, nil
 	}
 	return false, nil
@@ -1411,9 +1423,6 @@ func (s *Service) sweepVerifyingFollowUpAudits(ctx context.Context) {
 		if _, _, exhausted := s.verifyingAuditRetriesExhausted(ctx, pr); exhausted {
 			continue
 		}
-		if going, _, err := s.auditGoingErr(ctx, pr.ID); err != nil || going != 0 {
-			continue
-		}
 		if st := s.ensureVerifyingFollowUpAuditState(ctx, pr); st.started {
 			started++
 		}
@@ -1497,10 +1506,12 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 		if !slices.ContainsFunc(heads, func(h string) bool { return kernel.SameSHA(ref, h) }) {
 			continue
 		}
+		if !prVerifierModelQualifies(model) || (instructions != "" && instructions != DefaultAuditInstructions) {
+			continue
+		}
 		if st != AuditFailed && st != AuditLimited {
 			hasNonFailed = true
-			if (st == AuditQueued || st == AuditRunning) && model != ownReportModel &&
-				(instructions == "" || instructions == DefaultAuditInstructions) {
+			if st == AuditQueued || st == AuditRunning {
 				anchor := max(createdAt, startedAt)
 				if createdAt > maxDecidedAt && nowMS-anchor < auditWaitMax.Milliseconds() {
 					hasActiveVerifier = true
@@ -1700,21 +1711,25 @@ func (s *Service) headAudited(ctx context.Context, pr *PullRequest) (bool, error
 	if err != nil {
 		return false, err
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.ref FROM code_audits a WHERE a.pr_id = ? AND a.purpose = ''
-		AND a.target = 'pr' AND a.paths = '[]' AND a.exclude = '[]'
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.ref, a.model FROM code_audits a WHERE a.pr_id = ? AND a.purpose = ''
+		AND a.target = 'pr' AND a.model != ? AND a.instructions IN ('', ?)
+		AND a.paths = '[]' AND a.exclude = '[]'
 		AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
 		AND NOT `+cancelledRequeuedSQL+`
 		AND NOT (a.status = ? AND a.error LIKE ?)
 		AND NOT (a.status IN (?, ?) AND a.request_key NOT LIKE 'pr-audit:%'
-			AND EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = a.id))`, pr.ID, AuditCancelled, supersededAuditPrefix+"%", AuditFailed, AuditLimited)
+			AND EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = a.id))`, pr.ID, ownReportModel, DefaultAuditInstructions, AuditCancelled, supersededAuditPrefix+"%", AuditFailed, AuditLimited)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var ref string
-		if err := rows.Scan(&ref); err != nil {
+		var ref, model string
+		if err := rows.Scan(&ref, &model); err != nil {
 			return false, err
+		}
+		if !prVerifierModelQualifies(model) {
+			continue
 		}
 		if slices.ContainsFunc(heads, func(h string) bool { return sameSHA(ref, h) }) {
 			return true, nil
@@ -2806,9 +2821,9 @@ func (s *Service) unverifiedAgentFixDetails(ctx context.Context, pr *PullRequest
 				SELECT 1 FROM code_audit_findings f
 				WHERE f.audit_id = a.id AND f.severity IN ('critical', 'high')
 					AND (f.state IN ('open', 'confirmed')
-						OR (f.state = 'fixed' AND f.decided_by IS NULL))
+						OR (f.state IN ('fixed', 'rejected') AND f.decided_by IS NULL AND f.verdict != ?))
 			)`,
-		pr.ID, auditID, AuditDone, ownReportModel, DefaultAuditInstructions)
+		pr.ID, auditID, AuditDone, ownReportModel, DefaultAuditInstructions, VerdictRefuted)
 	if err != nil {
 		return nil, 0, err
 	}

@@ -134,6 +134,36 @@ func TestBranchAuditOnPostFixHeadVerifiesCarriedAgentFixes(t *testing.T) {
 			t.Fatalf("non-qualifying PR audit (%s) falsely verified fix: %q", tc.name, r)
 		}
 	}
+	// 8b. PR-attached audit with an unconfirmed agent-rejected high finding must NOT verify.
+	rejPRRes, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, pr_id, pr_number, status, model, instructions, owner_id, purpose, created_at, finished_at)
+		VALUES (?, ?, ?, 'pr', '8a45f38aaaa', '8a45f38aaaa', ?, 7, 'done', 'claude/sonnet', ?, ?, '', ?, ?)`,
+		be.p.ID, pr.ForgeID, pr.Repo, pr.ID, DefaultAuditInstructions, be.admin.User.ID, ts, ts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejPRID, _ := rejPRRes.LastInsertId()
+	be.exec(fmt.Sprintf(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state, decided_by, verdict)
+		VALUES (%d, 1, 'Agent-rejected high', 'a.go', 10, 'high', 'p', 'rejected', NULL, 'confirmed')`, rejPRID))
+	if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent") {
+		t.Fatalf("PR audit with unconfirmed agent-rejected high finding falsely verified fix: %q", r)
+	}
+
+	// 8c. Those non-qualifying PR audits (haiku / custom instructions) on the head
+	// must NOT satisfy headAudited or block queueing the canonical verifying audit!
+	// Remove rejPRID (which was a full sonnet audit with rejected high) so only
+	// the haiku/custom-instructions/scoped PR audits remain on 8a45f38aaaa.
+	be.exec(fmt.Sprintf(`DELETE FROM code_audits WHERE id = %d`, rejPRID))
+	if read, err := be.s.headAudited(be.ctx, be.pr(7)); err != nil || read {
+		t.Fatalf("non-qualifying PR audits falsely satisfied headAudited: read=%v err=%v", read, err)
+	}
+	// And if the canonical pr-audit:<id>:<head> row itself already finished on a
+	// weak model (e.g. claude/haiku), ensureVerifyingFollowUpAuditState must NOT
+	// falsely report started/waiting (preventing an infinite BabysitWatching loop).
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET request_key = '%s' WHERE pr_id = %d AND model = 'claude/haiku'`,
+		fmt.Sprintf(prAuditKey, pr.ID, "8a45f38aaaa"), pr.ID))
+	if st := be.s.ensureVerifyingFollowUpAuditState(be.ctx, be.pr(7)); st.started || st.waiting {
+		t.Fatalf("done weak-model canonical audit falsely reported %+v (would loop in watching)", st)
+	}
 
 	// 9. Qualifying completed full adversarial branch audit on 8a45f38aaaa against main
 	// with 0 critical/high findings MUST verify 1.1 & 1.2 and clear the hold!
