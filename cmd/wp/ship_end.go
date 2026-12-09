@@ -156,9 +156,11 @@ func (c *cli) noteHeldShip(top, branch string, keys []string) {
 
 func (c *cli) clearHeldShip(top, branch string) {
 	k := heldShipKey(top, branch)
-	if k == "" || c.state.HeldShips[k] == nil {
+	if k == "" {
 		return
 	}
+	// No check of c.state first: another wp process may have recorded the
+	// hold after this one loaded state, so the delete runs on the re-read.
 	if err := c.updateState(func(s *State) {
 		delete(s.HeldShips, k)
 	}); err != nil && !c.asJSON && c.err != nil {

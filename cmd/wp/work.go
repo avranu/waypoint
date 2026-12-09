@@ -263,7 +263,9 @@ func (c *cli) heldHere() string {
 // rememberClaim notes the tasks taken in this directory, the one handed
 // out first. Best effort: it lets `wp done` here omit the key, and the
 // Claude Code hook charge this directory's sessions to the task. One taken
-// before here and not finished stays, so wp done then asks which.
+// before here on the same branch and not finished stays, so wp done then
+// asks which; a branch switch starts the claim afresh, so the old branch's
+// task doesn't own the new branch's commits (WP-2259).
 func (c *cli) rememberClaim(keys ...string) {
 	if len(keys) == 0 || keys[0] == "" {
 		return
