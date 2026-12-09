@@ -1040,3 +1040,83 @@ func TestMidTurnExhaustionRepeatedCallsEmitOnce(t *testing.T) {
 		t.Fatalf("mid_turn rows: round=%d babysit=%d, want 1 each", plainRows, babysitRows)
 	}
 }
+
+// TestReviewQuotaStatsOverlappingPostResetWindows seeds two exhaustion events
+// on one PR whose resets are five hours apart, so their 24h post-reset windows
+// overlap. Comment events and review rounds in the overlap count once in the
+// summary, the ones only the later window covers still count, and each row
+// keeps its own full window.
+func TestReviewQuotaStatsOverlappingPostResetWindows(t *testing.T) {
+	a, _ := auditAPEnv(t)
+	orig := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Overlap", Agent: "claude"})
+	a.grokPR(orig.ID, 97, "eee777")
+	var prID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = 97`).Scan(&prID); err != nil {
+		t.Fatal(err)
+	}
+	now := a.clockNow().UTC().Truncate(time.Hour)
+	a.setClock(now)
+	reset1 := now.Add(1 * time.Hour)
+	reset2 := now.Add(6 * time.Hour)
+	for i, reset := range []time.Time{reset1, reset2} {
+		at := reset.Add(-30 * time.Minute).UnixMilli()
+		if _, err := a.s.db.W.Exec(`INSERT INTO review_quota_events(
+				project_id, pr_id, user_id, repo, strategy, trigger_source, quota_window,
+				reset_at, exhausted_mid_turn, exhausted_at, created_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+			a.p.ID, prID, a.admin.User.ID, "acme/app", QuotaStrategyMidTurnExhausted, QuotaTriggerBabysitRound, "five_hour",
+			reset.UnixMilli(), 1, at, at+int64(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var commentID int64
+	if err := a.s.db.W.QueryRow(`INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, verdict, created_at, updated_at, seen_at)
+		VALUES (?,?,?,?,?,?,?,?,?) RETURNING id`, prID, "inline", "ov1", "bot", 1, "fixed", now.UnixMilli(), now.UnixMilli(), now.UnixMilli()).Scan(&commentID); err != nil {
+		t.Fatal(err)
+	}
+	// Overlap (in both windows): one fixed, one rejected. Only in the later window: one fixed.
+	for _, c := range []struct {
+		verdict string
+		at      time.Time
+	}{
+		{"fixed", reset2.Add(time.Hour)},
+		{"rejected", reset2.Add(2 * time.Hour)},
+		{"fixed", reset1.Add(26 * time.Hour)},
+	} {
+		if _, err := a.s.db.W.Exec(`INSERT INTO review_comment_events(comment_id, pr_id, verdict, by_kind, created_at) VALUES (?,?,?,?,?)`,
+			commentID, prID, c.verdict, "babysitter", c.at.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One review round ending in the overlap, one only in the later window.
+	for _, end := range []time.Time{reset2.Add(time.Hour), reset1.Add(26 * time.Hour)} {
+		if _, err := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, project_id, kind, state, found, fixed, rejected, created_at, updated_at, ended_at)
+			VALUES (?, ?, 'review', 'done', 2, 1, 1, ?, ?, ?)`, orig.ID, a.p.ID, end.UnixMilli(), end.UnixMilli(), end.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.setClock(now.Add(48 * time.Hour))
+
+	stats, err := a.s.GetReviewQuotaStats(a.ctx, a.admin, a.p.Key, 30, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := stats.MidTurnExhausted
+	if m.Events != 2 || m.PostResetPRComments != 3 || m.PostResetPRCommentsFixed != 2 || m.PostResetPRCommentsRejected != 1 {
+		t.Fatalf("PR comment efficacy not counted once per comment event: %+v", m)
+	}
+	if m.PostResetReviewFindings != 4 || m.PostResetReviewFixed != 2 || m.PostResetReviewRejected != 2 {
+		t.Fatalf("review efficacy not counted once per round: %+v", m)
+	}
+	if len(stats.Rows) != 2 {
+		t.Fatalf("rows = %d, want 2", len(stats.Rows))
+	}
+	var perRow []int
+	for _, r := range stats.Rows {
+		perRow = append(perRow, r.PostResetPRComments)
+	}
+	// Rows are newest first: the later window sees all three, the earlier two.
+	if fmt.Sprint(perRow) != "[3 2]" {
+		t.Fatalf("per-event PR comments = %v, want [3 2]", perRow)
+	}
+}

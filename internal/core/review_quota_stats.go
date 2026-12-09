@@ -298,22 +298,7 @@ func (s *Service) GetReviewQuotaStats(ctx context.Context, actor *Actor, project
 	skippedSeen := stratSeen{prs: map[int64]bool{}, retros: map[int64]bool{}}
 	notEmployedSeen := stratSeen{prs: map[int64]bool{}, retros: map[int64]bool{}}
 
-	type usageWinKey struct {
-		uid         int64
-		resetBucket int64
-	}
-	type revWinKey struct {
-		projectID   int64
-		resetBucket int64
-	}
-	type prWinKey struct {
-		prID        int64
-		repo        string
-		resetBucket int64
-	}
-	seenUsageWin := map[usageWinKey]bool{}
-	seenRevWin := map[revWinKey]bool{}
-	seenPRWin := map[prWinKey]bool{}
+	exSeen := newExhaustionSeen()
 
 	now := s.nowMS()
 	privateSkipped := false
@@ -346,11 +331,10 @@ func (s *Service) GetReviewQuotaStats(ctx context.Context, actor *Actor, project
 		}
 
 		// 3. Mid-turn exhaustion post-reset token usage & review/comment efficacy.
-		var exResetAt int64
+		// The summary takes each usage hour, review round and comment event
+		// once, however many events' windows cover it.
 		if ev.row.ExhaustedMidTurn {
-			var err error
-			exResetAt, err = s.quotaEventExhaustionMetrics(ctx, ev.userID, ev.projectID, ev.row.PRID, ev.row.Repo, ev.row.At, ev.row.ExhaustedAt, ev.row.ResetAt, now, canSeeEvUsage, book, &ev.row)
-			if err != nil {
+			if err := s.quotaEventExhaustionMetrics(ctx, ev.userID, ev.projectID, ev.row.PRID, ev.row.Repo, ev.row.At, ev.row.ExhaustedAt, ev.row.ResetAt, now, canSeeEvUsage, book, &ev.row, exSeen, &out.MidTurnExhausted); err != nil {
 				return nil, err
 			}
 		}
@@ -380,27 +364,10 @@ func (s *Service) GetReviewQuotaStats(ctx context.Context, actor *Actor, project
 			accumulateQuotaStrategy(&out.NotEmployed, &ev.row, addPR, addRetro, ev.retroDone)
 		}
 		if ev.row.ExhaustedMidTurn || ev.row.Strategy == QuotaStrategyMidTurnExhausted {
-			resetBucket := exResetAt / 3_600_000
-			uk := usageWinKey{uid: ev.userID, resetBucket: resetBucket}
-			addUsage := !seenUsageWin[uk]
-			seenUsageWin[uk] = true
-
-			rk := revWinKey{projectID: ev.projectID, resetBucket: resetBucket}
-			addRev := ev.projectID != 0 && !seenRevWin[rk]
-			if addRev {
-				seenRevWin[rk] = true
+			out.MidTurnExhausted.Events++
+			if ev.row.TriggerSource != "" {
+				out.MidTurnExhausted.ByTrigger[ev.row.TriggerSource]++
 			}
-
-			pk := prWinKey{prID: ev.row.PRID, resetBucket: resetBucket}
-			if ev.row.PRID == 0 {
-				pk.repo = strings.ToLower(ev.row.Repo)
-			}
-			addPRComments := (ev.row.PRID != 0 || ev.row.Repo != "") && !seenPRWin[pk]
-			if addPRComments {
-				seenPRWin[pk] = true
-			}
-
-			accumulateQuotaExhaustion(&out.MidTurnExhausted, &ev.row, addUsage, addRev, addPRComments)
 		}
 
 		if withRows {
@@ -473,27 +440,26 @@ func roundQuotaStrategyCosts(dst *QuotaStrategySummary) {
 	dst.RetroFixCostUSD = math.Round(dst.RetroFixCostUSD*10000) / 10000
 }
 
-func accumulateQuotaExhaustion(dst *QuotaExhaustionSummary, r *ReviewQuotaEventRow, addUsage, addRev, addPRComments bool) {
-	dst.Events++
-	if r.TriggerSource != "" {
-		dst.ByTrigger[r.TriggerSource]++
+// exhaustionSeen holds the ids of the rows already added to the mid-turn
+// exhaustion summary. Events on one PR, project or user can have overlapping
+// pre/post-reset windows; keying the summary by row id counts each usage hour,
+// review round and comment event once without dropping the parts of a later
+// window that don't overlap.
+type exhaustionSeen struct {
+	pre, post, reviews, comments map[int64]bool
+}
+
+func newExhaustionSeen() *exhaustionSeen {
+	return &exhaustionSeen{pre: map[int64]bool{}, post: map[int64]bool{}, reviews: map[int64]bool{}, comments: map[int64]bool{}}
+}
+
+// firstSight marks id seen and reports whether it was new.
+func firstSight(seen map[int64]bool, id int64) bool {
+	if seen[id] {
+		return false
 	}
-	if addUsage {
-		dst.PreExhaustionTokens += r.PreExhaustionTokens
-		dst.PreExhaustionCostUSD += r.PreExhaustionCostUSD
-		dst.PostResetTokens += r.PostResetTokens
-		dst.PostResetCostUSD += r.PostResetCostUSD
-	}
-	if addRev {
-		dst.PostResetReviewFindings += r.PostResetReviewFindings
-		dst.PostResetReviewFixed += r.PostResetReviewFixed
-		dst.PostResetReviewRejected += r.PostResetReviewRejected
-	}
-	if addPRComments {
-		dst.PostResetPRComments += r.PostResetPRComments
-		dst.PostResetPRCommentsFixed += r.PostResetPRCommentsFixed
-		dst.PostResetPRCommentsRejected += r.PostResetPRCommentsRejected
-	}
+	seen[id] = true
+	return true
 }
 
 // quotaEventPRMetrics computes automatic PR review comment counts and Claude
@@ -726,8 +692,8 @@ func (s *Service) quotaEventRetroMetrics(ctx context.Context, actor *Actor, retr
 
 // quotaEventExhaustionMetrics measures pre-exhaustion vs post-reset Claude
 // token usage and post-reset review/comment efficacy after a mid-turn quota
-// exhaustion event. Returns the effective reset timestamp used for windowing.
-func (s *Service) quotaEventExhaustionMetrics(ctx context.Context, userID, projectID, prID int64, repo string, createdAt int64, exhaustedAt, resetAt *int64, now int64, canSeeUsage bool, book *priceBook, out *ReviewQuotaEventRow) (int64, error) {
+// exhaustion event into out, and adds the rows not yet in seen to sum.
+func (s *Service) quotaEventExhaustionMetrics(ctx context.Context, userID, projectID, prID int64, repo string, createdAt int64, exhaustedAt, resetAt *int64, now int64, canSeeUsage bool, book *priceBook, out *ReviewQuotaEventRow, seen *exhaustionSeen, sum *QuotaExhaustionSummary) error {
 	exAt := createdAt
 	if exhaustedAt != nil && *exhaustedAt > 0 {
 		exAt = *exhaustedAt
@@ -748,63 +714,111 @@ func (s *Service) quotaEventExhaustionMetrics(ctx context.Context, userID, proje
 			preEnd = postStartHour
 		}
 		if preEnd > exAt-win5h {
-			preTok, preCost, err := s.claudeWindowUsage(ctx, userID, repo, exAt-win5h, preEnd, book)
+			all, fresh, err := s.claudeWindowUsage(ctx, userID, repo, exAt-win5h, preEnd, book, seen.pre)
 			if err != nil {
-				return resAt, err
+				return err
 			}
-			out.PreExhaustionTokens = preTok
-			out.PreExhaustionCostUSD = math.Round(preCost*10000) / 10000
+			out.PreExhaustionTokens = all.tokens
+			out.PreExhaustionCostUSD = math.Round(all.cost*10000) / 10000
+			sum.PreExhaustionTokens += fresh.tokens
+			sum.PreExhaustionCostUSD += fresh.cost
 		}
 
 		if now >= resAt {
-			postTok, postCost, err := s.claudeWindowUsage(ctx, userID, repo, postStartHour, resAt+win5h, book)
+			all, fresh, err := s.claudeWindowUsage(ctx, userID, repo, postStartHour, resAt+win5h, book, seen.post)
 			if err != nil {
-				return resAt, err
+				return err
 			}
-			out.PostResetTokens = postTok
-			out.PostResetCostUSD = math.Round(postCost*10000) / 10000
+			out.PostResetTokens = all.tokens
+			out.PostResetCostUSD = math.Round(all.cost*10000) / 10000
+			sum.PostResetTokens += fresh.tokens
+			sum.PostResetCostUSD += fresh.cost
 		}
 	}
 	if now < resAt {
-		return resAt, nil
+		return nil
 	}
 
 	// Post-reset review efficacy within 24h after quota reset.
 	if projectID != 0 {
-		if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(sum(w.found), 0), coalesce(sum(w.fixed), 0), coalesce(sum(w.rejected), 0)
+		rows, err := s.db.R.QueryContext(ctx, `SELECT w.id, w.found, w.fixed, w.rejected
 			FROM work_log w LEFT JOIN issues i ON i.id = w.issue_id
 			WHERE w.kind = 'review' AND coalesce(w.project_id, i.project_id) = ?
 				AND w.ended_at IS NOT NULL AND w.ended_at >= ? AND w.ended_at < ?`,
-			projectID, resAt, resAt+win24h).
-			Scan(&out.PostResetReviewFindings, &out.PostResetReviewFixed, &out.PostResetReviewRejected); err != nil {
-			return resAt, err
+			projectID, resAt, resAt+win24h)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id int64
+			var found, fixed, rejected int
+			if err := rows.Scan(&id, &found, &fixed, &rejected); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			out.PostResetReviewFindings += found
+			out.PostResetReviewFixed += fixed
+			out.PostResetReviewRejected += rejected
+			if firstSight(seen.reviews, id) {
+				sum.PostResetReviewFindings += found
+				sum.PostResetReviewFixed += fixed
+				sum.PostResetReviewRejected += rejected
+			}
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
 		}
 	}
 
 	// Post-reset PR comment efficacy within 24h after quota reset.
-	if prID != 0 {
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*),
-				coalesce(sum(CASE WHEN e.verdict IN ('fixed', 'verified', 'accepted') THEN 1 ELSE 0 END), 0),
-				coalesce(sum(CASE WHEN e.verdict IN ('rejected', 'dismissed') THEN 1 ELSE 0 END), 0)
-			FROM review_comment_events e
+	var rows *sql.Rows
+	var err error
+	switch {
+	case prID != 0:
+		rows, err = s.db.R.QueryContext(ctx, `SELECT e.id, e.verdict FROM review_comment_events e
 			WHERE e.pr_id = ? AND e.created_at >= ? AND e.created_at < ?`,
-			prID, resAt, resAt+win24h).
-			Scan(&out.PostResetPRComments, &out.PostResetPRCommentsFixed, &out.PostResetPRCommentsRejected); err != nil {
-			return resAt, err
-		}
-	} else if repo != "" {
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*),
-				coalesce(sum(CASE WHEN e.verdict IN ('fixed', 'verified', 'accepted') THEN 1 ELSE 0 END), 0),
-				coalesce(sum(CASE WHEN e.verdict IN ('rejected', 'dismissed') THEN 1 ELSE 0 END), 0)
-			FROM review_comment_events e
+			prID, resAt, resAt+win24h)
+	case repo != "":
+		rows, err = s.db.R.QueryContext(ctx, `SELECT e.id, e.verdict FROM review_comment_events e
 			JOIN pull_requests pr ON pr.id = e.pr_id
 			WHERE pr.repo = ? COLLATE NOCASE AND e.created_at >= ? AND e.created_at < ?`,
-			repo, resAt, resAt+win24h).
-			Scan(&out.PostResetPRComments, &out.PostResetPRCommentsFixed, &out.PostResetPRCommentsRejected); err != nil {
-			return resAt, err
+			repo, resAt, resAt+win24h)
+	default:
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id int64
+		var verdict string
+		if err := rows.Scan(&id, &verdict); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		var fixed, rejected int
+		switch verdict {
+		case "fixed", "verified", "accepted":
+			fixed = 1
+		case "rejected", "dismissed":
+			rejected = 1
+		}
+		out.PostResetPRComments++
+		out.PostResetPRCommentsFixed += fixed
+		out.PostResetPRCommentsRejected += rejected
+		if firstSight(seen.comments, id) {
+			sum.PostResetPRComments++
+			sum.PostResetPRCommentsFixed += fixed
+			sum.PostResetPRCommentsRejected += rejected
 		}
 	}
-	return resAt, nil
+	return errors.Join(rows.Err(), rows.Close())
+}
+
+// windowUsage is the Claude tokens and USD cost in a usage window.
+type windowUsage struct {
+	tokens int64
+	cost   float64
 }
 
 func (s *Service) claudeSessionUsage(ctx context.Context, uid int64, cliSession string, book *priceBook) (tokens int64, costUSD float64, err error) {
@@ -831,40 +845,49 @@ func (s *Service) claudeSessionUsage(ctx context.Context, uid int64, cliSession 
 	return tokens, costUSD, rows.Err()
 }
 
-func (s *Service) claudeWindowUsage(ctx context.Context, uid int64, repo string, fromMS, toMS int64, book *priceBook) (tokens int64, costUSD float64, err error) {
+// claudeWindowUsage sums uid's Claude usage hours in [fromMS, toMS) into all,
+// and the hours not yet in seen (marking them) into fresh.
+func (s *Service) claudeWindowUsage(ctx context.Context, uid int64, repo string, fromMS, toMS int64, book *priceBook, seen map[int64]bool) (all, fresh windowUsage, err error) {
 	fromHour := hourStart(fromMS)
 	if fromHour >= toMS {
-		return 0, 0, nil
+		return all, fresh, nil
 	}
 	var rows *sql.Rows
 	if repo != "" {
-		rows, err = s.db.R.QueryContext(ctx, `SELECT model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
-			FROM usage_hours WHERE user_id = ? AND (repo = '' OR repo = ? COLLATE NOCASE) AND hour >= ? AND hour < ? GROUP BY model`,
+		rows, err = s.db.R.QueryContext(ctx, `SELECT id, model, input, output, cache_write_5m, cache_write_1h, cache_read
+			FROM usage_hours WHERE user_id = ? AND (repo = '' OR repo = ? COLLATE NOCASE) AND hour >= ? AND hour < ?`,
 			uid, repo, fromHour, toMS)
 	} else {
-		rows, err = s.db.R.QueryContext(ctx, `SELECT model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
-			FROM usage_hours WHERE user_id = ? AND hour >= ? AND hour < ? GROUP BY model`,
+		rows, err = s.db.R.QueryContext(ctx, `SELECT id, model, input, output, cache_write_5m, cache_write_1h, cache_read
+			FROM usage_hours WHERE user_id = ? AND hour >= ? AND hour < ?`,
 			uid, fromHour, toMS)
 	}
 	if err != nil {
-		return 0, 0, err
+		return all, fresh, err
 	}
 	defer rows.Close()
 	for rows.Next() {
+		var id int64
 		var model string
 		var in, out, cw5, cw1, cr int64
-		if err := rows.Scan(&model, &in, &out, &cw5, &cw1, &cr); err != nil {
-			return 0, 0, err
+		if err := rows.Scan(&id, &model, &in, &out, &cw5, &cw1, &cr); err != nil {
+			return all, fresh, err
 		}
 		if !isClaudeModel(model) {
 			continue
 		}
-		tokens += in + out + cw5 + cw1 + cr
+		u := windowUsage{tokens: in + out + cw5 + cw1 + cr}
 		if p, ok := book.find(model); ok {
-			costUSD += p.Cost(in, out, cw5, cw1, cr)
+			u.cost = p.Cost(in, out, cw5, cw1, cr)
+		}
+		all.tokens += u.tokens
+		all.cost += u.cost
+		if firstSight(seen, id) {
+			fresh.tokens += u.tokens
+			fresh.cost += u.cost
 		}
 	}
-	return tokens, costUSD, rows.Err()
+	return all, fresh, rows.Err()
 }
 
 // quotaDeltaInInterval estimates five-hour Claude quota percentage points
