@@ -6,7 +6,12 @@ import (
 	"strings"
 )
 
-const maxTimelineEntries = 40
+const (
+	maxTimelineEntries = 40
+	// timelineHead entries of a long timeline are kept from its start; the
+	// rest of maxTimelineEntries come from its end, where the green phase is.
+	timelineHead = 15
+)
 
 // failureModeCues indicate the agent explicitly reasoned about verifying that a
 // test fails before/without the fix (Jess's "what would make this fail" and
@@ -62,9 +67,13 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 	seenFail := false
 	seenCodeEditAfterFail := false
 	seenGreenAfterCodeFix := false
+	var timeline []string
 
 	for i, ev := range events {
 		switch ev.Kind {
+		case KindOmitted:
+			out.OmittedEvents += ev.Omitted
+			timeline = append(timeline, fmt.Sprintf("[%d] … %d event(s) omitted from the middle of the session", ev.Seq, ev.Omitted))
 		case KindReasoning:
 			if !out.ConsideredFailureMode && mentionsFailureMode(ev.Text) {
 				out.ConsideredFailureMode = true
@@ -86,9 +95,7 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 				if ev.File != "" && !strings.HasPrefix(ev.File, "<shell:") && !slices.Contains(out.CodeFiles, ev.File) {
 					out.CodeFiles = append(out.CodeFiles, ev.File)
 				}
-				if len(out.Timeline) < maxTimelineEntries {
-					out.Timeline = append(out.Timeline, fmt.Sprintf("[%d] Edit %s (code)", ev.Seq, ev.File))
-				}
+				timeline = append(timeline, fmt.Sprintf("[%d] Edit %s (code)", ev.Seq, ev.File))
 			case "test":
 				out.TestEdits++
 				if firstTestEdit < 0 {
@@ -97,9 +104,7 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 				if ev.File != "" && !slices.Contains(out.TestFiles, ev.File) {
 					out.TestFiles = append(out.TestFiles, ev.File)
 				}
-				if len(out.Timeline) < maxTimelineEntries {
-					out.Timeline = append(out.Timeline, fmt.Sprintf("[%d] Edit %s (test)", ev.Seq, ev.File))
-				}
+				timeline = append(timeline, fmt.Sprintf("[%d] Edit %s (test)", ev.Seq, ev.File))
 			}
 		case KindTestRun:
 			out.TestRuns++
@@ -111,38 +116,42 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 				if firstTestEdit >= 0 && !isTestSyntaxError(ev.FailedBy) {
 					seenFail = true
 				}
-				if len(out.Timeline) < maxTimelineEntries {
-					detail := "FAIL"
-					if ev.FailedBy != "" {
-						detail += " (" + ev.FailedBy + ")"
-					}
-					out.Timeline = append(out.Timeline, fmt.Sprintf("[%d] Test: %s -> %s", ev.Seq, ev.Command, detail))
+				detail := "FAIL"
+				if ev.FailedBy != "" {
+					detail += " (" + ev.FailedBy + ")"
 				}
+				timeline = append(timeline, fmt.Sprintf("[%d] Test: %s -> %s", ev.Seq, ev.Command, detail))
 			} else {
 				out.PassedTestRuns++
 				lastPass = i
 				if seenCodeEditAfterFail {
 					seenGreenAfterCodeFix = true
 				}
-				if len(out.Timeline) < maxTimelineEntries {
-					out.Timeline = append(out.Timeline, fmt.Sprintf("[%d] Test: %s -> PASS", ev.Seq, ev.Command))
-				}
+				timeline = append(timeline, fmt.Sprintf("[%d] Test: %s -> PASS", ev.Seq, ev.Command))
 			}
 		}
 	}
 
+	out.Timeline = clipTimeline(timeline)
 	out.TestEditedBeforeCode = firstTestEdit >= 0 && (firstCodeEdit < 0 || firstTestEdit < firstCodeEdit)
 	passedAfterFinalEdit := lastPass > lastCodeEdit
 	out.RedBeforeGreen = seenGreenAfterCodeFix && passedAfterFinalEdit
 
 	switch {
-	case out.CodeEdits == 0:
+	case out.CodeEdits == 0 && out.OmittedEvents == 0:
 		out.Status = StatusNoCodeChanges
 		out.Summary = "No production code edits observed in the session transcript."
 	case out.RedBeforeGreen:
 		out.Status = StatusVerifiedTDD
 		out.Summary = fmt.Sprintf("Observed red-before-green TDD (%d failing test run(s) before %d passing run(s); %d code edit(s), %d test edit(s)).",
 			out.FailedTestRuns, out.PassedTestRuns, out.CodeEdits, out.TestEdits)
+	case out.OmittedEvents > 0:
+		// The parser kept the session's start and end but dropped its middle
+		// (PR #756, c9417); a red phase may be in what was dropped, so the
+		// absence of one proves nothing.
+		out.Status = StatusUnavailable
+		out.Summary = fmt.Sprintf("No red-before-green cycle in the parsed events, but %d event(s) were omitted from the middle of a long session, so TDD can't be judged.",
+			out.OmittedEvents)
 	case out.TestRuns == 0:
 		out.Status = StatusNoTestsRun
 		out.Summary = fmt.Sprintf("Production code was edited (%d edit(s) across %d file(s)) with no test command execution observed in the session transcript.",
@@ -157,6 +166,21 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 			out.CodeEdits, out.TestRuns, out.PassedTestRuns, out.FailedTestRuns)
 	}
 	return out
+}
+
+// clipTimeline keeps a long timeline's first timelineHead entries and its
+// last ones, up to maxTimelineEntries with a line saying how many were cut,
+// so the end of a session, where its green phase is, stays visible.
+func clipTimeline(lines []string) []string {
+	if len(lines) <= maxTimelineEntries {
+		return lines
+	}
+	tail := maxTimelineEntries - timelineHead - 1
+	cut := len(lines) - timelineHead - tail
+	out := make([]string, 0, maxTimelineEntries)
+	out = append(out, lines[:timelineHead]...)
+	out = append(out, fmt.Sprintf("… %d timeline entries not shown …", cut))
+	return append(out, lines[len(lines)-tail:]...)
 }
 
 func mentionsFailureMode(text string) bool {

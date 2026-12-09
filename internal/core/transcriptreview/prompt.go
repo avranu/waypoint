@@ -3,6 +3,7 @@ package transcriptreview
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -169,8 +170,14 @@ func DeterministicTDDFinding(tdd TDDAnalysis) *Finding {
 	}
 	evidence := tdd.Summary
 	if len(tdd.Timeline) > 0 {
-		limit := min(len(tdd.Timeline), 8)
-		evidence += "\nTimeline:\n- " + strings.Join(tdd.Timeline[:limit], "\n- ")
+		// The start and the end: the end is where a missing green phase or an
+		// edit after the last pass shows (PR #756, c9417).
+		excerpt := tdd.Timeline
+		if len(excerpt) > 8 {
+			excerpt = append(slices.Clone(excerpt[:3]), "…")
+			excerpt = append(excerpt, tdd.Timeline[len(tdd.Timeline)-5:]...)
+		}
+		evidence += "\nTimeline:\n- " + strings.Join(excerpt, "\n- ")
 	}
 	severity := "medium"
 	problem := tdd.Summary + " Verify what would make the new/changed tests fail and confirm they fail without the production fix."

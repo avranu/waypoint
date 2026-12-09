@@ -4,7 +4,9 @@
 // budgeted, prompt-injection-safe digests and cross-family LLM review prompts
 // for Waypoint's adversarial review loop (WP-1936).
 //
-// It imports only the Go standard library (WP-ADR151).
+// It imports the Go standard library and internal/transcript, whose shell
+// recognizer finds the files a shell command writes (WP-ADR151 forbids only
+// importing internal/core).
 package transcriptreview
 
 // Deterministic TDD statuses produced by AnalyzeTDD.
@@ -34,17 +36,21 @@ const (
 	KindCommand   EventKind = "command"
 	KindReasoning EventKind = "reasoning"
 	KindToolError EventKind = "tool_error"
+	// KindOmitted stands where edit/test events were left out of a session
+	// too long to keep whole; Text says how many (see maxEditTestEvents).
+	KindOmitted EventKind = "omitted"
 )
 
 // Event is one normalized chronological event parsed from a raw transcript stream.
 type Event struct {
 	Seq      int
 	AtMS     int64     // Unix ms; 0 when unknown
-	Kind     EventKind // edit, test_run, command, reasoning, tool_error
+	Kind     EventKind // edit, test_run, command, reasoning, tool_error, omitted
 	File     string    // file path for edits (repo-relative or basename)
 	FileKind string    // "code", "test", "docs", "config"
 	Command  string    // shell command for test_run/command/tool_error
 	Failed   bool      // true when a test run or tool command failed
+	Omitted  int       // for KindOmitted: how many edit/test events are left out here
 	FailedBy string    // brief reason/marker when Failed is true
 	Text     string    // reasoning/assistant excerpt or error excerpt
 	Source   string    // harness format ("claude", "antigravity", "codex", "opencode")
@@ -60,20 +66,23 @@ type ParseOptions struct {
 // TDDAnalysis is the deterministic result of inspecting the chronological
 // edit and test-execution timeline in a session transcript.
 type TDDAnalysis struct {
-	Status                string   `json:"status"`
-	HasTranscript         bool     `json:"has_transcript"`
-	CodeEdits             int      `json:"code_edits"`
-	TestEdits             int      `json:"test_edits"`
-	TestRuns              int      `json:"test_runs"`
-	FailedTestRuns        int      `json:"failed_test_runs"`
-	PassedTestRuns        int      `json:"passed_test_runs"`
-	RedBeforeGreen        bool     `json:"red_before_green"`
-	TestEditedBeforeCode  bool     `json:"test_edited_before_code"`
-	ConsideredFailureMode bool     `json:"considered_failure_mode"`
-	CodeFiles             []string `json:"code_files,omitempty"`
-	TestFiles             []string `json:"test_files,omitempty"`
-	Timeline              []string `json:"timeline,omitempty"`
-	Summary               string   `json:"summary"`
+	Status                string `json:"status"`
+	HasTranscript         bool   `json:"has_transcript"`
+	CodeEdits             int    `json:"code_edits"`
+	TestEdits             int    `json:"test_edits"`
+	TestRuns              int    `json:"test_runs"`
+	FailedTestRuns        int    `json:"failed_test_runs"`
+	PassedTestRuns        int    `json:"passed_test_runs"`
+	RedBeforeGreen        bool   `json:"red_before_green"`
+	TestEditedBeforeCode  bool   `json:"test_edited_before_code"`
+	ConsideredFailureMode bool   `json:"considered_failure_mode"`
+	// OmittedEvents counts the edit/test events of a session too long to keep
+	// whole: its start and end are kept, and this many from the middle are not.
+	OmittedEvents int      `json:"omitted_events,omitempty"`
+	CodeFiles     []string `json:"code_files,omitempty"`
+	TestFiles     []string `json:"test_files,omitempty"`
+	Timeline      []string `json:"timeline,omitempty"`
+	Summary       string   `json:"summary"`
 }
 
 // Digest holds the structured, sanitized transcript summary passed to a
