@@ -703,6 +703,7 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 	// (including ALTER TABLE on populated rows and CREATE INDEX) runs end-to-end.
 	qs := []string{
 		`DROP INDEX IF EXISTS agent_sessions_issue`,
+		`DROP INDEX IF EXISTS session_events_issue_claim`,
 		`DROP TABLE delegation_assignments`,
 		`CREATE TABLE delegation_assignments (
 			issue_id    INTEGER PRIMARY KEY REFERENCES issues(id) ON DELETE CASCADE,
@@ -827,6 +828,27 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (33, 1, 33, 'T33', '', 1, 1, '', 0, 0)`,
 		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (18, 33, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
 		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (33, 1, 'box', 'ag-mix-33', 'antigravity', 'google/antigravity', 33, 'ended', 10000, 39999)`,
+		// Dedicated unrelated tasks B1 (100) and B2 (101) for session-move tests 34-36.
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (100, 1, 100, 'OtherB1', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (101, 1, 101, 'OtherB2', '', 1, 1, '', 0, 0)`,
+		// 34: Antigravity session claimed issue 34 at draw time then moved to issue 100 (agent_sessions.issue_id overwritten to 100), no agent_runs -> recovered via session_events as antigravity:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (34, 1, 34, 'T34', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (34, 1, 'box', 'ag-moved-34', 'antigravity', 'google/antigravity', 100, 'ended', 90000, 600000)`,
+		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (34, 'claimed', 'issue', 34, 95000)`,
+		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (34, 'claimed', 'issue', 100, 500000)`,
+		// 35: Antigravity session was live on issue 100 at draw time and later claimed issue 35 (overwriting agent_sessions.issue_id=35), while Claude claimed 35 at draw time and moved to issue 101 -> harness claude, marked mixed
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (35, 1, 35, 'T35', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (35, 1, 'box', 'ag-later-35', 'antigravity', 'google/antigravity', 35, 'ended', 50000, 600000)`,
+		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (35, 'claimed', 'issue', 100, 50000)`,
+		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (35, 'claimed', 'issue', 35, 500000)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (36, 1, 'box', 'cl-draw-35', 'claude', 'anthropic/claude-code', 101, 'ended', 90000, 400000)`,
+		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (36, 'claimed', 'issue', 35, 95000)`,
+		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (36, 'claimed', 'issue', 101, 300000)`,
+		// 36: Antigravity session was live on issue 100 at draw time and only claimed issue 36 well after draw (500000), no other session -> does NOT steal draw harness as antigravity:thompson; falls through to claude and marks mixed
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (36, 1, 36, 'T36', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (37, 1, 'box', 'ag-later-36', 'antigravity', 'google/antigravity', 36, 'ended', 50000, 600000)`,
+		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (37, 'claimed', 'issue', 100, 50000)`,
+		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (37, 'claimed', 'issue', 36, 500000)`,
 	}
 	for n := 1; n <= 7; n++ {
 		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (%d, 'scouts', 'thompson', 100)`, n))
@@ -838,7 +860,7 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (22, 'scouts', 'best', 100000)`,
 		`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (23, 'none', 'excluded', 100000)`,
 	)
-	for n := 24; n <= 33; n++ {
+	for n := 24; n <= 36; n++ {
 		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (%d, 'scouts', 'thompson', 100000)`, n))
 	}
 	for _, q := range qs {
@@ -850,7 +872,7 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 	if _, err := d.W.ExecContext(ctx, string(body)); err != nil {
 		t.Fatal(err)
 	}
-	want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=claude:thompson, 8=antigravity:thompson, 9=claude:mixed, 10=claude:mixed, 11=antigravity:thompson, 12=claude:mixed, 13=claude:thompson, 14=antigravity:thompson, 15=antigravity:mixed, 16=claude:mixed, 17=claude:mixed, 18=antigravity:thompson, 19=claude:mixed, 20=antigravity:thompson, 21=claude:thompson, 22=claude:best, 23=claude:excluded, 24=antigravity:thompson, 25=claude:thompson, 26=antigravity:thompson, 27=claude:thompson, 28=claude:mixed, 29=claude:thompson, 30=claude:mixed, 31=claude:thompson, 32=claude:mixed, 33=claude:thompson"
+	want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=claude:thompson, 8=antigravity:thompson, 9=claude:mixed, 10=claude:mixed, 11=antigravity:thompson, 12=claude:mixed, 13=claude:thompson, 14=antigravity:thompson, 15=antigravity:mixed, 16=claude:mixed, 17=claude:mixed, 18=antigravity:thompson, 19=claude:mixed, 20=antigravity:thompson, 21=claude:thompson, 22=claude:best, 23=claude:excluded, 24=antigravity:thompson, 25=claude:thompson, 26=antigravity:thompson, 27=claude:thompson, 28=claude:mixed, 29=claude:thompson, 30=claude:mixed, 31=claude:thompson, 32=claude:mixed, 33=claude:thompson, 34=antigravity:thompson, 35=claude:mixed, 36=claude:mixed"
 	readBack := func() string {
 		var got string
 		if err := d.W.QueryRowContext(ctx, `SELECT group_concat(issue_id || '=' || harness || ':' || policy, ', ') FROM (SELECT issue_id, harness, policy FROM delegation_assignments ORDER BY issue_id)`).Scan(&got); err != nil {
@@ -872,9 +894,11 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 	if got := readBack(); got != want {
 		t.Errorf("after re-run = %q\n          want %q", got, want)
 	}
-	// Confirm the index was created by the migration.
-	var idxName string
-	if err := d.W.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='index' AND name='agent_sessions_issue'`).Scan(&idxName); err != nil || idxName != "agent_sessions_issue" {
-		t.Errorf("agent_sessions_issue index = %q, err=%v", idxName, err)
+	// Confirm both indexes were created by the migration.
+	for _, wantIdx := range []string{"agent_sessions_issue", "session_events_issue_claim"} {
+		var idxName string
+		if err := d.W.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type='index' AND name=?`, wantIdx).Scan(&idxName); err != nil || idxName != wantIdx {
+			t.Errorf("%s index = %q, err=%v", wantIdx, idxName, err)
+		}
 	}
 }

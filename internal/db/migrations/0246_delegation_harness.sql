@@ -3,19 +3,23 @@
 -- history shows which variant was served (WP-2260).
 ALTER TABLE delegation_assignments ADD COLUMN harness TEXT NOT NULL DEFAULT '';
 
--- Index agent_sessions(issue_id) so the backfill's per-issue session lookups
--- (and future session lookups by issue) avoid full-table scans.
+-- Index agent_sessions(issue_id) and issue-claim session_events so the
+-- backfill's per-issue lookups (and future queries) avoid full-table scans.
 CREATE INDEX IF NOT EXISTS agent_sessions_issue ON agent_sessions(issue_id) WHERE issue_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS session_events_issue_claim ON session_events(ref_id, created_at) WHERE ref_type = 'issue' AND kind = 'claimed';
 
 -- Backfill pre-existing rows from durable draw-time evidence so prior
 -- non-Claude draws don't pollute Claude's partition even after shipping or
--- releasing clears issues.claimed_by. The ±60000 ms (60 s) slack around
--- assigned_at accommodates clock skew and the brief gap between claimIssueTx /
--- session heartbeat writes and IssueArms drawing the delegation arm:
---   1. agent_runs covering assigned_at (joining agent_sessions for session-backed
---      runs, falling back to agent_runs.agent for session-less runs),
---   2. agent_sessions covering assigned_at when no run row covers draw time,
---   3. issues.claimed_by when still set, else 'claude'.
+-- releasing clears issues.claimed_by or a session later moves to another task.
+-- The ±60000 ms (60 s) slack around assigned_at accommodates clock skew and
+-- the brief gap between claimIssueTx / session writes and IssueArms drawing
+-- the delegation arm:
+--   1. agent_runs covering assigned_at (immutable issue_id/session_id; joins
+--      agent_sessions for session-backed runs, falls back to agent_runs.agent),
+--   2. session_events (immutable kind='claimed', ref_type='issue') active at
+--      assigned_at (handles sessions that later moved to another issue),
+--   3. agent_sessions covering assigned_at for sessions without claim events,
+--   4. issues.claimed_by when still set, else 'claude'.
 UPDATE delegation_assignments
 SET harness = coalesce(
     (
@@ -62,11 +66,47 @@ SET harness = coalesce(
             WHEN lower(trim(s.cli)) IN ('codex', 'openai-codex') THEN 'codex'
             ELSE lower(trim(s.cli))
         END
+        FROM session_events e
+        JOIN agent_sessions s ON s.id = e.session_id
+        WHERE e.kind = 'claimed'
+          AND e.ref_type = 'issue'
+          AND e.ref_id = delegation_assignments.issue_id
+          AND trim(coalesce(s.cli, '')) != ''
+          AND e.created_at <= delegation_assignments.assigned_at + 60000
+          AND s.last_seen_at >= delegation_assignments.assigned_at - 60000
+          AND NOT EXISTS (
+              SELECT 1
+              FROM session_events e2
+              WHERE e2.session_id = e.session_id
+                AND e2.kind = 'claimed'
+                AND e2.ref_type = 'issue'
+                AND e2.ref_id != e.ref_id
+                AND e2.created_at > e.created_at
+                AND e2.created_at < delegation_assignments.assigned_at - 60000
+          )
+        ORDER BY abs(e.created_at - delegation_assignments.assigned_at) ASC, e.id DESC
+        LIMIT 1
+    ),
+    (
+        SELECT CASE
+            WHEN lower(trim(s.cli)) IN ('claude', 'claude-code') THEN 'claude'
+            WHEN lower(trim(s.cli)) IN ('antigravity', 'agy', 't3', 't3code') THEN 'antigravity'
+            WHEN lower(trim(s.cli)) IN ('gemini-cli', 'gemini') THEN 'gemini-cli'
+            WHEN lower(trim(s.cli)) IN ('codex', 'openai-codex') THEN 'codex'
+            ELSE lower(trim(s.cli))
+        END
         FROM agent_sessions s
         WHERE s.issue_id = delegation_assignments.issue_id
           AND trim(coalesce(s.cli, '')) != ''
           AND s.started_at <= delegation_assignments.assigned_at + 60000
           AND s.last_seen_at >= delegation_assignments.assigned_at - 60000
+          AND NOT EXISTS (
+              SELECT 1
+              FROM session_events e
+              WHERE e.session_id = s.id
+                AND e.kind = 'claimed'
+                AND e.ref_type = 'issue'
+          )
         ORDER BY abs(s.started_at - delegation_assignments.assigned_at) ASC, s.id DESC
         LIMIT 1
     ),
@@ -94,9 +134,10 @@ SET harness = coalesce(
 WHERE harness = '';
 
 -- Mark pre-existing thompson rows 'mixed' whenever any overlapping or later
--- agent_runs row, overlapping agent_sessions row, or non-empty issues.claimed_by
--- on the same issue points to a different harness than the backfilled harness
--- (excluding a generic Gemini model name claimed inside a gemini-cli session).
+-- agent_runs row, issue-claim session_events row, overlapping agent_sessions
+-- row (without claim events), or non-empty issues.claimed_by on the same issue
+-- points to a different harness than the backfilled harness (excluding a
+-- generic Gemini model name claimed inside a gemini-cli session).
 UPDATE delegation_assignments
 SET policy = 'mixed'
 WHERE policy = 'thompson'
@@ -146,11 +187,47 @@ WHERE policy = 'thompson'
     )
     OR EXISTS (
         SELECT 1
+        FROM session_events e
+        JOIN agent_sessions s ON s.id = e.session_id
+        WHERE e.kind = 'claimed'
+          AND e.ref_type = 'issue'
+          AND e.ref_id = delegation_assignments.issue_id
+          AND trim(coalesce(s.cli, '')) != ''
+          AND s.last_seen_at >= delegation_assignments.assigned_at - 60000
+          AND NOT EXISTS (
+              SELECT 1
+              FROM session_events e2
+              WHERE e2.session_id = e.session_id
+                AND e2.kind = 'claimed'
+                AND e2.ref_type = 'issue'
+                AND e2.ref_id != e.ref_id
+                AND e2.created_at > e.created_at
+                AND e2.created_at < delegation_assignments.assigned_at - 60000
+          )
+          AND (
+              CASE
+                  WHEN lower(trim(s.cli)) IN ('claude', 'claude-code') THEN 'claude'
+                  WHEN lower(trim(s.cli)) IN ('antigravity', 'agy', 't3', 't3code') THEN 'antigravity'
+                  WHEN lower(trim(s.cli)) IN ('gemini-cli', 'gemini') THEN 'gemini-cli'
+                  WHEN lower(trim(s.cli)) IN ('codex', 'openai-codex') THEN 'codex'
+                  ELSE lower(trim(s.cli))
+              END
+          ) != delegation_assignments.harness
+    )
+    OR EXISTS (
+        SELECT 1
         FROM agent_sessions s
         WHERE s.issue_id = delegation_assignments.issue_id
           AND trim(coalesce(s.cli, '')) != ''
           AND s.started_at <= delegation_assignments.assigned_at + 60000
           AND s.last_seen_at >= delegation_assignments.assigned_at - 60000
+          AND NOT EXISTS (
+              SELECT 1
+              FROM session_events e
+              WHERE e.session_id = s.id
+                AND e.kind = 'claimed'
+                AND e.ref_type = 'issue'
+          )
           AND (
               CASE
                   WHEN lower(trim(s.cli)) IN ('claude', 'claude-code') THEN 'claude'
