@@ -897,41 +897,107 @@ func (s *Service) CreateIssue(ctx context.Context, actor *Actor, in IssueInput) 
 		}
 		return s.GetIssue(ctx, actor, d.Key)
 	}
+	prep, err := s.prepareIssue(actor, &in, holdUntil)
+	if err != nil {
+		return nil, err
+	}
+	var id int64
+	err = s.write(ctx, actor, func(t *tx) error {
+		var err error
+		id, _, err = s.insertIssue(ctx, t, actor, &in, prep)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if in.Draft && actor.HidesDrafts() {
+		i, err := s.issueByID(ctx, s.db.R, id, false)
+		if err != nil {
+			return nil, err
+		}
+		return &IssueDetail{Issue: i}, nil
+	}
+	return s.GetIssue(ctx, actor, itoa64(id))
+}
+
+// createIssueIn files an issue inside a write the caller already holds, so
+// the issue commits or rolls back with the caller's other rows. It takes what
+// CreateIssue takes except a template, and the events it emits carry the
+// write's actor, which should be actor.
+func (s *Service) createIssueIn(ctx context.Context, t *tx, actor *Actor, in IssueInput) (id int64, key string, err error) {
+	if err := actor.CanWrite(); err != nil {
+		return 0, "", err
+	}
+	if in.Template != "" {
+		return 0, "", invalid("a template can't be filed inside another write")
+	}
+	if in.Agent != "" {
+		if err := needDelegate(actor, &in.Agent); err != nil {
+			return 0, "", err
+		}
+	}
+	var holdUntil *int64
+	if in.Hold != nil {
+		if holdUntil, err = s.holdUntil(actor, in.Hold.Until); err != nil {
+			return 0, "", err
+		}
+	}
+	prep, err := s.prepareIssue(actor, &in, holdUntil)
+	if err != nil {
+		return 0, "", err
+	}
+	return s.insertIssue(ctx, t, actor, &in, prep)
+}
+
+// issuePrep is what prepareIssue worked out from an issue's input before
+// its write.
+type issuePrep struct {
+	holdUntil *int64
+	prio      int
+	delegated bool
+}
+
+// prepareIssue checks and normalizes in for insertIssue.
+func (s *Service) prepareIssue(actor *Actor, in *IssueInput, holdUntil *int64) (issuePrep, error) {
 	in.Title = strings.TrimSpace(in.Title)
 	if in.Title == "" {
-		return nil, invalid("title is required")
+		return issuePrep{}, invalid("title is required")
 	}
 	if utf8.RuneCountInString(in.Title) > maxTitleLen {
 		in.Title, in.Description = splitTitle(in.Title, in.Description, true)
 		in.TitleIsText = true
 	}
 	if len(in.Description) > maxDescriptionLen {
-		return nil, invalid("description is too long")
+		return issuePrep{}, invalid("description is too long")
 	}
 	if in.Type == "" {
 		in.Type = "task"
 	}
 	in.Type = strings.ToLower(in.Type)
 	if !slices.Contains(issueTypes, in.Type) {
-		return nil, invalid("type must be one of %s", strings.Join(issueTypes, ", "))
+		return issuePrep{}, invalid("type must be one of %s", strings.Join(issueTypes, ", "))
 	}
 	prio, err := parsePriorityAny(in.Priority)
 	if err != nil {
-		return nil, err
+		return issuePrep{}, err
 	}
 	if in.Category, err = checkIssueCategory(in.Category); err != nil {
-		return nil, err
+		return issuePrep{}, err
 	}
 	said := strings.TrimSpace(in.Agent) != ""
 	if in.Agent, err = checkAgentSpec(in.Agent); err != nil {
-		return nil, err
+		return issuePrep{}, err
 	}
 	if !said && actor.Agent != "" {
 		in.Agent = actor.Agent
 	}
-	delegated := agentDelegated(in.Agent) && said
-	var id int64
-	err = s.write(ctx, actor, func(t *tx) error {
+	return issuePrep{holdUntil: holdUntil, prio: prio, delegated: agentDelegated(in.Agent) && said}, nil
+}
+
+// insertIssue writes the issue prepareIssue checked, in t.
+func (s *Service) insertIssue(ctx context.Context, t *tx, actor *Actor, in *IssueInput, prep issuePrep) (id int64, key string, err error) {
+	holdUntil, prio, delegated := prep.holdUntil, prep.prio, prep.delegated
+	err = func() error {
 		var parent *Issue
 		var p *Project
 		if in.Parent != "" {
@@ -1098,7 +1164,7 @@ func (s *Service) CreateIssue(ctx context.Context, actor *Actor, in IssueInput) 
 				return err
 			}
 		}
-		key := fmt.Sprintf("%s-%d", p.Key, number)
+		key = fmt.Sprintf("%s-%d", p.Key, number)
 		if err := recordWritten(ctx, t, id, p.ID); err != nil {
 			return err
 		}
@@ -1144,18 +1210,11 @@ func (s *Service) CreateIssue(ctx context.Context, actor *Actor, in IssueInput) 
 			}
 		}
 		return s.reindex(ctx, t, id)
-	})
+	}()
 	if err != nil {
-		return nil, err
+		return 0, "", err
 	}
-	if in.Draft && actor.HidesDrafts() {
-		i, err := s.issueByID(ctx, s.db.R, id, false)
-		if err != nil {
-			return nil, err
-		}
-		return &IssueDetail{Issue: i}, nil
-	}
-	return s.GetIssue(ctx, actor, itoa64(id))
+	return id, key, nil
 }
 
 func (s *Service) statusByID(ctx context.Context, q queryer, id int64) (*Status, error) {

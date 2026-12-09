@@ -1528,6 +1528,9 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 	if err != nil {
 		return nil, false, err
 	}
+	if p.settled {
+		return nil, true, s.stepUpdate(ctx, st.id, StepWaiting, WaitAudit, roundSettledWait(review), now)
+	}
 	if p.done {
 		if user, err := s.userByID(ctx, s.db.R, st.userID); err == nil {
 			s.dropReviewCompact(ctx, user, review.id)
@@ -1545,6 +1548,13 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 		}
 	}
 	return nil, true, s.stepUpdate(ctx, st.id, StepWaiting, WaitAudit, p.wait, now+reviewAuditRecheck.Milliseconds())
+}
+
+// roundSettledWait is the wait of a step whose round another path settled
+// while it was being planned: due at once, the next pass reads the round
+// afresh and goes on as for any round no longer pending.
+func roundSettledWait(review *roundRow) string {
+	return review.label() + "'s adversarial review was settled while Waypoint planned it; looking at it again"
 }
 
 // advanceStep looks at a due step: still the person's to move on, within
@@ -1768,6 +1778,8 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 				return err
 			}
 			switch {
+			case plan.settled:
+				return s.stepUpdate(ctx, st.id, StepWaiting, WaitAudit, roundSettledWait(review), now)
 			case plan.wait != "":
 				if !cliPolled {
 					s.compactForReview(ctx, st, x, user, review)

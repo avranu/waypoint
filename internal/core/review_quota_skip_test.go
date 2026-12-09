@@ -1121,6 +1121,71 @@ func TestReviewQuotaStatsOverlappingPostResetWindows(t *testing.T) {
 	}
 }
 
+// TestReviewQuotaStatsRepoWideCommentsStayInProject (c9415): an exhaustion
+// event with a repository but no PR counts the post-reset comment verdicts of
+// that repository's PRs as its own project links it, not those of a
+// same-named repository on another forge, and an event with no project counts
+// no repository-wide comments at all.
+func TestReviewQuotaStatsRepoWideCommentsStayInProject(t *testing.T) {
+	a, _ := auditAPEnv(t)
+	orig := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Repo-wide", Agent: "claude"})
+	a.grokPR(orig.ID, 96, "fff969")
+	var ownPR int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = 96`).Scan(&ownPR); err != nil {
+		t.Fatal(err)
+	}
+	now := a.clockNow().UTC().Truncate(time.Hour)
+	a.setClock(now)
+	var otherForge, otherPR int64
+	if err := a.s.db.W.QueryRow(`INSERT INTO forges(name, kind, base_url, created_at) VALUES ('elsewhere', 'forgejo', 'https://git.elsewhere.test', ?) RETURNING id`,
+		now.UnixMilli()).Scan(&otherForge); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.db.W.QueryRow(`INSERT INTO pull_requests(forge_id, repo, number, url, state, created_at, updated_at)
+		VALUES (?, 'acme/app', 5, 'u', 'open', 0, 0) RETURNING id`, otherForge).Scan(&otherPR); err != nil {
+		t.Fatal(err)
+	}
+	reset := now.Add(time.Hour)
+	for _, pid := range []any{a.p.ID, nil} {
+		at := reset.Add(-30 * time.Minute).UnixMilli()
+		if _, err := a.s.db.W.Exec(`INSERT INTO review_quota_events(
+				project_id, user_id, repo, strategy, trigger_source, quota_window,
+				reset_at, exhausted_mid_turn, exhausted_at, created_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?)`,
+			pid, a.admin.User.ID, "acme/app", QuotaStrategyMidTurnExhausted, QuotaTriggerSessionTurn, "five_hour",
+			reset.UnixMilli(), 1, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, pr := range []int64{ownPR, otherPR} {
+		var commentID int64
+		if err := a.s.db.W.QueryRow(`INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, verdict, created_at, updated_at, seen_at)
+			VALUES (?,?,?,?,?,?,?,?,?) RETURNING id`, pr, "inline", fmt.Sprintf("rw%d", i), "bot", 1, "fixed", now.UnixMilli(), now.UnixMilli(), now.UnixMilli()).Scan(&commentID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`INSERT INTO review_comment_events(comment_id, pr_id, verdict, by_kind, created_at) VALUES (?,?,?,?,?)`,
+			commentID, pr, "fixed", "babysitter", reset.Add(time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.setClock(now.Add(48 * time.Hour))
+
+	stats, err := a.s.GetReviewQuotaStats(a.ctx, a.admin, "", 30, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := stats.MidTurnExhausted; m.Events != 2 || m.PostResetPRComments != 1 || m.PostResetPRCommentsFixed != 1 {
+		t.Fatalf("post-reset PR comments = %d (fixed %d) over %d events, want only the project's own 1", m.PostResetPRComments, m.PostResetPRCommentsFixed, m.Events)
+	}
+	var perRow []string
+	for _, r := range stats.Rows {
+		perRow = append(perRow, fmt.Sprintf("%s:%d", r.ProjectKey, r.PostResetPRComments))
+	}
+	if want := fmt.Sprintf("[%s:1 :0]", a.p.Key); fmt.Sprint(perRow) != want && fmt.Sprint(perRow) != fmt.Sprintf("[:0 %s:1]", a.p.Key) {
+		t.Fatalf("per-event PR comments = %v, want %s", perRow, want)
+	}
+}
+
 // TestLowQuotaSkipHeadMovedBeforeShipStartsOver pushes a commit after the
 // round is scheduled on one head but before its skipped review ships. The
 // skipped round has no audit, so its reviewed head is the scheduled one (the
@@ -1165,60 +1230,80 @@ func TestLowQuotaSkipHeadMovedBeforeShipStartsOver(t *testing.T) {
 	}
 }
 
-// TestLowQuotaSkipRetroTaskFailsFallsBackToClaude makes filing the
-// retrospective task fail (audit 3668.1). The round must not be skipped: no
-// skipped_low_quota row is left behind to count a skip or hold back the PR's
-// audit, and the Claude fallback review starts as it would without WP-1081.
+// TestLowQuotaSkipRetroTaskFailsFallsBackToClaude makes the skip's write
+// fail, once where the retrospective task is filed (audit 3668.1) and once
+// where the skipped_low_quota row is written after it (audit 3872.1). The
+// round must not be skipped: no skipped_low_quota row is left behind to count
+// a skip or hold back the PR's audit, no retrospective task is left behind
+// for a round that was not skipped, and the Claude fallback review starts as
+// it would without WP-1081.
 func TestLowQuotaSkipRetroTaskFailsFallsBackToClaude(t *testing.T) {
-	a, box := auditAPEnv(t)
-	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Retro cannot be filed", Agent: "claude"})
-	a.finish(first.Key)
-	a.grokPR(first.ID, 7, "fff111")
-	if _, err := a.s.db.W.Exec(`CREATE TRIGGER fail_retro BEFORE INSERT ON issues
-		WHEN NEW.title LIKE 'Retrospective adversarial review:%'
-		BEGIN SELECT RAISE(ABORT, 'retro refused'); END`); err != nil {
-		t.Fatal(err)
-	}
-	fiveReset := a.clockNow().Add(2 * time.Hour).UTC().Truncate(time.Second)
-	if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
-		a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 87.0, fiveReset.UnixMilli(), "box"); err != nil {
-		t.Fatal(err)
-	}
-	a.stopWith("Ready to ship.")
-	roundID := a.step().reviewID.Int64
-	a.tick(61 * time.Second)
-	a.endAudit(box, "failed")
-	a.tick(reviewAuditRecheck + time.Second)
-	a.tick(reviewAuditRecheck + time.Second)
+	for _, tc := range []struct {
+		name, trigger string
+	}{
+		{"retro task refused", `CREATE TRIGGER fail_skip BEFORE INSERT ON issues
+			WHEN NEW.title LIKE 'Retrospective adversarial review:%'
+			BEGIN SELECT RAISE(ABORT, 'retro refused'); END`},
+		{"skip row refused", `CREATE TRIGGER fail_skip BEFORE INSERT ON review_quota_events
+			WHEN NEW.strategy = 'skipped_low_quota'
+			BEGIN SELECT RAISE(ABORT, 'skip row refused'); END`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, box := auditAPEnv(t)
+			first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Retro cannot be filed", Agent: "claude"})
+			a.finish(first.Key)
+			a.grokPR(first.ID, 7, "fff111")
+			if _, err := a.s.db.W.Exec(tc.trigger); err != nil {
+				t.Fatal(err)
+			}
+			fiveReset := a.clockNow().Add(2 * time.Hour).UTC().Truncate(time.Second)
+			if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+				a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 87.0, fiveReset.UnixMilli(), "box"); err != nil {
+				t.Fatal(err)
+			}
+			a.stopWith("Ready to ship.")
+			roundID := a.step().reviewID.Int64
+			a.tick(61 * time.Second)
+			a.endAudit(box, "failed")
+			a.tick(reviewAuditRecheck + time.Second)
+			a.tick(reviewAuditRecheck + time.Second)
 
-	var skipRows int
-	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE round_id = ? AND strategy = ?`, roundID, QuotaStrategySkipped).Scan(&skipRows); err != nil {
-		t.Fatal(err)
-	}
-	if skipRows != 0 {
-		t.Fatalf("skipped_low_quota rows = %d, want 0 when no retro task could be filed", skipRows)
-	}
-	if ra, _ := a.roundAuditRow(roundID); strings.Contains(ra.note, quotaSkippedNote) {
-		t.Fatalf("round marked quota-skipped: %q", ra.note)
-	}
-	if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv == nil {
-		t.Fatalf("expected the Claude fallback reviewer, rv=%+v err=%v", rv, err)
-	}
-	pr := &PullRequest{Repo: "acme/app", HeadRef: "wp-7", HeadSHA: "fff111"}
-	if err := a.s.db.R.QueryRow(`SELECT id, repo, head_ref FROM pull_requests WHERE number = 7`).Scan(&pr.ID, &pr.Repo, &pr.HeadRef); err != nil {
-		t.Fatal(err)
-	}
-	if skipped, err := a.s.prHeadQuotaSkipped(a.ctx, pr); err != nil || skipped {
-		t.Fatalf("prHeadQuotaSkipped = %v, %v; want false", skipped, err)
+			var skipRows, retros int
+			if err := a.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE round_id = ? AND strategy = ?`, roundID, QuotaStrategySkipped).Scan(&skipRows); err != nil {
+				t.Fatal(err)
+			}
+			if skipRows != 0 {
+				t.Fatalf("skipped_low_quota rows = %d, want 0 when the skip could not be written", skipRows)
+			}
+			if err := a.s.db.R.QueryRow(`SELECT count(*) FROM issues WHERE description LIKE ?`, "%"+retroRoundMarker(roundID)+"%").Scan(&retros); err != nil {
+				t.Fatal(err)
+			}
+			if retros != 0 {
+				t.Fatalf("retro tasks for round = %d, want 0 when the skip could not be written", retros)
+			}
+			if ra, _ := a.roundAuditRow(roundID); strings.Contains(ra.note, quotaSkippedNote) {
+				t.Fatalf("round marked quota-skipped: %q", ra.note)
+			}
+			if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv == nil {
+				t.Fatalf("expected the Claude fallback reviewer, rv=%+v err=%v", rv, err)
+			}
+			pr := &PullRequest{Repo: "acme/app", HeadRef: "wp-7", HeadSHA: "fff111"}
+			if err := a.s.db.R.QueryRow(`SELECT id, repo, head_ref FROM pull_requests WHERE number = 7`).Scan(&pr.ID, &pr.Repo, &pr.HeadRef); err != nil {
+				t.Fatal(err)
+			}
+			if skipped, err := a.s.prHeadQuotaSkipped(a.ctx, pr); err != nil || skipped {
+				t.Fatalf("prHeadQuotaSkipped = %v, %v; want false", skipped, err)
+			}
+		})
 	}
 }
 
-// TestLowQuotaSkipRoundSettledElsewhereWithdrawsRetroTask settles the round
-// after the skip's pending check and before its guarded write (a trigger
-// fires when the retro task is filed). Nothing was skipped, so no
-// skipped_low_quota row is written and the retro task filed for it is
-// withdrawn rather than left to review a round that was not skipped.
-func TestLowQuotaSkipRoundSettledElsewhereWithdrawsRetroTask(t *testing.T) {
+// TestLowQuotaSkipRoundSettledElsewhere plans a round the step read as
+// pending after another path has interrupted it (audit 3872.2, c9406): the
+// skip writes nothing (no skipped_low_quota row, no retrospective task), the
+// round keeps the state that path gave it, and the step looks at the round
+// again instead of ending it as reviewed.
+func TestLowQuotaSkipRoundSettledElsewhere(t *testing.T) {
 	a, box := auditAPEnv(t)
 	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Settled under the skip", Agent: "claude"})
 	a.finish(first.Key)
@@ -1230,15 +1315,39 @@ func TestLowQuotaSkipRoundSettledElsewhereWithdrawsRetroTask(t *testing.T) {
 	}
 	a.stopWith("Ready to ship.")
 	roundID := a.step().reviewID.Int64
-	if _, err := a.s.db.W.Exec(fmt.Sprintf(`CREATE TRIGGER settle_round AFTER INSERT ON issues
-		WHEN NEW.title LIKE 'Retrospective adversarial review:%%'
-		BEGIN UPDATE work_log SET state = 'done' WHERE id = %d AND state = 'pending'; END`, roundID)); err != nil {
-		t.Fatal(err)
-	}
 	a.tick(61 * time.Second)
 	a.endAudit(box, "failed")
-	a.tick(reviewAuditRecheck + time.Second)
 	a.s.Wait()
+	a.setClock(a.clockNow().Add(reviewAuditRecheck + time.Second))
+	if _, err := a.s.db.W.Exec(`UPDATE runners SET last_seen_at = ?`, a.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	// What the step read: the round still pending.
+	stale := a.round(roundID)
+	if stale.state != RoundPending {
+		t.Fatalf("round = %s, want pending before the race", stale.state)
+	}
+	st := a.step()
+	x, err := scanSession(a.s.db.R.QueryRow(`SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, st.sessionID), a.clockNow().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another path settles it before the skip's write.
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundInterrupted, roundID); err != nil {
+		t.Fatal(err)
+	}
+
+	plan, waits, err := a.s.reviewWorkFirst(a.ctx, st, x, stale, 0, a.clockNow().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan != nil || !waits {
+		t.Fatalf("reviewWorkFirst = %+v, waits=%v; want no plan and the step waiting to look again", plan, waits)
+	}
+	if got := a.step(); got.state != StepWaiting || !strings.Contains(got.detail, "settled while Waypoint planned it") {
+		t.Fatalf("step = %s (%s: %s), want waiting to look at the round again", got.state, got.reason, got.detail)
+	}
 
 	var skipRows, retros int
 	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE round_id = ? AND strategy = ?`, roundID, QuotaStrategySkipped).Scan(&skipRows); err != nil {
@@ -1251,10 +1360,18 @@ func TestLowQuotaSkipRoundSettledElsewhereWithdrawsRetroTask(t *testing.T) {
 		t.Fatal(err)
 	}
 	if retros != 0 {
-		t.Fatalf("retro tasks for round = %d, want 0 (withdrawn)", retros)
+		t.Fatalf("retro tasks for round = %d, want 0", retros)
+	}
+	if r := a.round(roundID); r.state != RoundInterrupted {
+		t.Fatalf("round = %s, want it left %s", r.state, RoundInterrupted)
 	}
 	if ra, _ := a.roundAuditRow(roundID); strings.Contains(ra.note, quotaSkippedNote) {
 		t.Fatalf("round marked quota-skipped: %q", ra.note)
+	}
+
+	a.tick(time.Second)
+	if got := a.step(); got.reason == "reviewed" {
+		t.Fatalf("step ended as reviewed for an interrupted round: %s (%s)", got.detail, got.state)
 	}
 }
 

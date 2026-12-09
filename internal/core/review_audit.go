@@ -69,6 +69,10 @@ type reviewPlan struct {
 	prompt string
 	wait   string
 	done   bool
+	// settled: the round left pending while it was being planned, by a path
+	// other than the plan's own; nothing was planned, and what the round is
+	// now (done, interrupted, restarted) is for the step to read again.
+	settled bool
 }
 
 // roundAudit is a round's link to its audit.
@@ -349,7 +353,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		if plan, skipped, qerr := s.maybeQuotaSkipReview(ctx, st, review, first, fallbackTrigger(why), why, now); qerr != nil {
 			return reviewPlan{}, qerr
 		} else if skipped {
-			if cancel {
+			if cancel && !plan.settled {
 				cancelAudit()
 			}
 			return plan, nil

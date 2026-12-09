@@ -27,10 +27,6 @@ const (
 	// without spending tokens.
 	quotaSkippedNote = "skipped for low Claude quota"
 
-	// quotaSkipLockBase offsets per-round lock keys in Service.auditLocks away
-	// from positive audit IDs, negative round IDs, and prAuditPairLockBase.
-	quotaSkipLockBase int64 = -(1 << 42)
-
 	// review_quota_events.strategy values.
 	QuotaStrategySkipped          = "skipped_low_quota"
 	QuotaStrategyNotEmployed      = "not_employed_repo_off"
@@ -310,56 +306,57 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 		}
 	}
 
-	unlock := s.auditLocks.lock(quotaSkipLockBase - review.id)
-	defer unlock()
-
-	// The skipped_low_quota row is written in the same transaction that closes
-	// the round, so it exists only for a round that was really skipped. Its own
-	// (round_id, strategy) slot keeps it apart from a mid_turn_exhausted row the
-	// round's Claude reviewer may already have recorded: both happened.
-	var pending bool
-	if err := s.db.R.QueryRowContext(ctx, `SELECT state = 'pending' FROM work_log WHERE id = ?`, review.id).Scan(&pending); err != nil {
-		return reviewPlan{}, false, err
-	}
-	if !pending {
-		// Another pass already settled the round under this lock.
-		return reviewPlan{done: true}, true, nil
-	}
-
-	// File the retrospective task before skipping: a skip without one would
-	// drop the review. createRetroReviewTask finds a task an earlier attempt
-	// filed for this round (its marker), so a failed write below is retried
-	// without a duplicate. If no task can be filed, the round is not skipped and
-	// the Claude fallback runs as it would without WP-1081.
-	retroID, retroKey, err := s.createRetroReviewTask(ctx, projectID, st.userID, review, repo, branch, headSHA, pr, stakesTier, trigger, dec, meter)
+	// The retrospective task, the skipped_low_quota row and the round's close
+	// are one transaction: a skip is recorded only with the task that makes up
+	// for it, and a task is filed only for a round that really was skipped. If
+	// the round left pending first, or anything fails, none of it is written.
+	// The skipped_low_quota row's own (round_id, strategy) slot keeps it apart
+	// from a mid_turn_exhausted row the round's Claude reviewer may already have
+	// recorded: both happened.
+	writer, in, err := s.retroReviewTaskInput(ctx, projectID, st.userID, review, repo, branch, headSHA, pr, stakesTier, trigger, dec, meter)
 	if err != nil {
 		s.log.WarnContext(ctx, "review quota skip: cannot queue retrospective review task; using Claude fallback", "round", review.id, "err", err)
 		return reviewPlan{}, false, nil
 	}
-
 	var resetMS *int64
 	if !dec.ResetAt.IsZero() {
 		ms := dec.ResetAt.UnixMilli()
 		resetMS = &ms
 	}
 	noteText := clipText(fmt.Sprintf("%s: %s; %s", quotaSkippedNote, dec.Reason, openllmsErr), 300)
-	body := quotaSkipRoundBody(trigger, openllmsErr, dec, retroKey)
 
-	var settledElsewhere bool
-	err = s.write(ctx, SystemActor(), func(t *tx) error {
-		settledElsewhere = false
+	var retroID int64
+	var retroKey string
+	// The write's actor is the retro task's writer, so EvIssueCreated carries
+	// an actor without PermAIUse and spends no tokens.
+	err = s.write(ctx, writer, func(t *tx) error {
+		var pending bool
+		if err := t.QueryRowContext(ctx, `SELECT state = 'pending' FROM work_log WHERE id = ?`, review.id).Scan(&pending); err != nil {
+			return err
+		}
+		if !pending {
+			return errRoundSettled
+		}
+		var err error
+		if retroID, retroKey, err = s.createIssueIn(ctx, t, writer, in); err != nil {
+			return fmt.Errorf("file retrospective review task: %w", err)
+		}
+		if review.key != "" {
+			if err := s.relateRetroTask(ctx, t, writer, retroKey, review.key); err != nil {
+				return err
+			}
+		}
 		res, err := t.ExecContext(ctx, `UPDATE work_log SET audit_note = ?, state = 'done', body = ?, started_at = ?, ended_at = ?,
 				found = 0, fixed = 0, rejected = 0, items = '[]', read_state = ?, read_by = ?, read_at = ?, updated_at = ?
 			WHERE id = ? AND state = 'pending'`,
-			noteText, body, now, now, readDone, readByRules, now, now, review.id)
+			noteText, quotaSkipRoundBody(trigger, openllmsErr, dec, retroKey), now, now, readDone, readByRules, now, now, review.id)
 		if err != nil {
 			return err
 		}
 		if n, err := res.RowsAffected(); err != nil {
 			return err
 		} else if n == 0 {
-			settledElsewhere = true
-			return nil
+			return errRoundSettled
 		}
 		if _, err := t.ExecContext(ctx, `INSERT INTO review_quota_events(
 				project_id, issue_id, round_id, pr_id, retro_issue_id, session_id, user_id,
@@ -393,23 +390,27 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 		})
 		return nil
 	})
-	if err != nil {
-		return reviewPlan{}, false, err
-	}
-	if settledElsewhere {
-		// A path outside this lock settled the round between the pending check
-		// and the guarded write, so nothing was skipped: no skip row, and the
-		// retrospective task filed for it would review a round that ran.
-		s.withdrawOrphanRetroTask(ctx, review.id, retroID, retroKey)
-		return reviewPlan{done: true}, true, nil
+	switch {
+	case errors.Is(err, errRoundSettled):
+		// Another path settled the round after planReview read it as pending.
+		// Nothing was written; what the round is now is for the step to read.
+		return reviewPlan{settled: true}, true, nil
+	case err != nil:
+		s.log.WarnContext(ctx, "review quota skip: cannot record the skip with its retrospective task; using Claude fallback", "round", review.id, "err", err)
+		return reviewPlan{}, false, nil
 	}
 	s.log.Info("review round: skipped Claude fallback for low quota and queued retro review",
 		"round", review.id, "task", review.label(), "retro", retroKey, "window", dec.Window, "reset_at", dec.ResetAt)
 	return reviewPlan{done: true}, true, nil
 }
 
-// createRetroReviewTask creates the retrospective adversarial review task held
-// atomically until Claude quota resets, using strictly zero LLM tokens:
+// errRoundSettled rolls back a low-quota skip whose round is no longer
+// pending.
+var errRoundSettled = errors.New("review round is no longer pending")
+
+// retroReviewTaskInput builds the retrospective adversarial review task, held
+// until Claude quota resets, and the actor that files it, using strictly zero
+// LLM tokens:
 //   - PermAIUse is withheld from the writer actor (no auto-estimate/auto-title).
 //   - Title and description contain only Waypoint-controlled fields (no external
 //     model/runner error text or unvalidated branch names), so template: true is
@@ -418,29 +419,17 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 //     as issue creation (no unheld claim race).
 //   - The original PR is NOT attached via AddLink so default PR automations
 //     never move or close the retro task when the original PR opens or merges.
-func (s *Service) createRetroReviewTask(ctx context.Context, projectID, userID int64, review *roundRow, repo, branch, headSHA string, pr *PullRequest, stakesTier, trigger string, dec quota.ExhaustionDecision, meter *AutopilotMeter) (int64, string, error) {
+func (s *Service) retroReviewTaskInput(ctx context.Context, projectID, userID int64, review *roundRow, repo, branch, headSHA string, pr *PullRequest, stakesTier, trigger string, dec quota.ExhaustionDecision, meter *AutopilotMeter) (*Actor, IssueInput, error) {
 	if projectID == 0 {
-		return 0, "", invalid("retrospective review task requires a project")
-	}
-	// A previous attempt may have created the task before recording
-	// retro_issue_id on review_quota_events; reuse it instead of duplicating.
-	marker := retroRoundMarker(review.id)
-	var prevID int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM issues WHERE project_id = ? AND description LIKE ? ORDER BY id LIMIT 1`,
-		projectID, "%"+marker+"%").Scan(&prevID); err == nil && prevID != 0 {
-		if key := s.issueKeyByID(ctx, prevID); key != "" {
-			return prevID, key, nil
-		}
-	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return 0, "", err
+		return nil, IssueInput{}, invalid("retrospective review task requires a project")
 	}
 	owner, err := s.userByID(ctx, s.db.R, userID)
 	if err != nil {
-		return 0, "", err
+		return nil, IssueInput{}, err
 	}
 	// Withhold PermAIUse so EvIssueCreated triggers neither autoEstimate nor
 	// autoTitle (strictly zero tokens).
-	writer := Actor{
+	writer := &Actor{
 		User:      owner,
 		TextAgent: "waypoint",
 		Permissions: kernel.PermissionSet{
@@ -476,7 +465,7 @@ func (s *Service) createRetroReviewTask(ctx context.Context, projectID, userID i
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Pre-ship adversarial review was skipped automatically because %s while Claude Code quota was nearing exhaustion (WP-1081).\n\n", quotaSkipTriggerPhrase(trigger))
-	b.WriteString(marker + "\n")
+	b.WriteString(retroRoundMarker(review.id) + "\n")
 	if review.key != "" && allPlain([]string{review.key}) {
 		fmt.Fprintf(&b, "- Original task: %s\n", review.key)
 	}
@@ -527,7 +516,7 @@ func (s *Service) createRetroReviewTask(ctx context.Context, projectID, userID i
 		}
 	}
 
-	made, err := s.CreateIssue(ctx, &writer, IssueInput{
+	return writer, IssueInput{
 		Project:     itoa64(projectID),
 		Type:        "task",
 		Agent:       "claude",
@@ -536,42 +525,30 @@ func (s *Service) createRetroReviewTask(ctx context.Context, projectID, userID i
 		Description: b.String(),
 		Hold:        hold,
 		template:    true,
-	})
-	if err != nil {
-		return 0, "", err
-	}
-	if review.key != "" {
-		if rerr := s.AddRelation(ctx, &writer, made.Key, "follows", review.key); rerr != nil {
-			s.log.WarnContext(ctx, "review quota skip: relate retro task to original issue", "retro", made.Key, "orig", review.key, "err", rerr)
-		}
-	}
-	return made.ID, made.Key, nil
+	}, nil
 }
 
-// withdrawOrphanRetroTask deletes the retrospective task filed for a round
-// that was settled elsewhere before it could be skipped. It leaves the task
-// alone once any skip row points at it or someone has started or closed it.
-func (s *Service) withdrawOrphanRetroTask(ctx context.Context, roundID, retroID int64, retroKey string) {
-	var untouched bool
-	err := s.db.R.QueryRowContext(ctx, `SELECT st.category IN (?, ?)
-			AND NOT EXISTS (SELECT 1 FROM review_quota_events e WHERE e.retro_issue_id = i.id)
-		FROM issues i JOIN statuses st ON st.id = i.status_id WHERE i.id = ?`,
-		CatBacklog, CatTodo, retroID).Scan(&untouched)
-	if err != nil || !untouched {
-		s.log.InfoContext(ctx, "review quota skip: round settled elsewhere before skip; keeping its retro task",
-			"round", roundID, "retro", retroKey, "err", err)
-		return
+// relateRetroTask records that the retrospective task follows the task whose
+// round was skipped, in the skip's transaction. An original that is gone or
+// out of the owner's sight is left unrelated.
+func (s *Service) relateRetroTask(ctx context.Context, t *tx, actor *Actor, retroKey, origKey string) error {
+	retro, _, err := s.getIssueFor(ctx, t, actor, retroKey, RoleEditor, false)
+	if err != nil {
+		return err
 	}
-	if err := s.DeleteIssue(ctx, SystemActor(), retroKey, false); err != nil {
-		s.log.WarnContext(ctx, "review quota skip: withdraw orphan retro task", "round", roundID, "retro", retroKey, "err", err)
-		return
+	orig, _, err := s.getIssueFor(ctx, t, actor, origKey, RoleViewer, false)
+	if missingOrDenied(err) {
+		s.log.WarnContext(ctx, "review quota skip: original task gone; retro task left unrelated", "retro", retroKey, "orig", origKey)
+		return nil
+	} else if err != nil {
+		return err
 	}
-	s.log.InfoContext(ctx, "review quota skip: round settled elsewhere before skip; withdrew its retro task",
-		"round", roundID, "retro", retroKey)
+	_, err = s.relate(ctx, t, actor, retro, orig, "follows", "", nil)
+	return err
 }
 
 // retroRoundMarker tags a retrospective review task with the review round it
-// was created for, so a retried skip finds it instead of filing a second one.
+// was filed for.
 func retroRoundMarker(roundID int64) string {
 	return fmt.Sprintf("<!-- wp-quota-skip-round:%d -->", roundID)
 }
