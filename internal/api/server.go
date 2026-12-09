@@ -432,7 +432,8 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 			hookPath := strings.HasPrefix(r.URL.Path, "/api/v1/sessions/hook") ||
 				strings.HasPrefix(r.URL.Path, "/api/v1/sessions/outstanding") ||
 				strings.HasPrefix(r.URL.Path, "/api/v1/sessions/bundle")
-			if cliName != "" && cliName != "claude" && a.IsAgent() && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if cliName != "" && cliName != "claude" && a.IsAgent() && r.Method != http.MethodGet && r.Method != http.MethodHead &&
+				r.URL.Path != "/api/v1/sessions/hook" && r.URL.Path != "/api/v1/sessions/hook/await" {
 				a.Session = s.svc.EnsureCLISessionWithModel(r.Context(), a, sid, machine, cliName,
 					strings.TrimSpace(r.Header.Get("X-Waypoint-Cwd")),
 					strings.TrimSpace(r.Header.Get("X-Waypoint-Model")),
