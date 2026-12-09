@@ -660,3 +660,420 @@ func TestArmedMergeHeldByChurnHold(t *testing.T) {
 		t.Fatalf("recording the diagnosis didn't wake the armed merge: merged %+v, note %q", se.sg.merged(), se.pr(5).armedNote)
 	}
 }
+
+// WP-2289: When a babysat armed PR (open or draft) has green CI, an active
+// Layer 1 churn hold, and only a late minor review comment (like c9441 P2 on
+// Jess/waypoint#755 after round 1), babysitStep must dispatch an Assessor round
+// carrying the late comment and churn timeline rather than deadlocking in
+// BabysitWatching.
+func TestPRChurnBabysitStepDispatchesAssessorWithGreenCIAndLateComment(t *testing.T) {
+	for _, state := range []string{"open", "draft"} {
+		t.Run(state, func(t *testing.T) {
+			be := newBabysitEnv(t)
+			be.runnerOnline()
+			pr := be.open()
+			if pr.ArmedAt == nil {
+				t.Fatal("expected armed PR in babysit test env")
+			}
+			be.start(pr)
+
+			// Seed 4 rounds of churn on extract.go + a prior round 1 that
+			// carried comments so commentRoundsSince(b) is non-zero (putting
+			// subsequent P2/medium bot findings into late via lateMinor).
+			start := be.clockNow().Add(-2 * time.Hour)
+			seedJobHunt376Churn(t, be, pr, 4, start)
+			r1At := start.Add(5 * time.Minute)
+			roundsJSON, _ := json.Marshal([]BabysitRound{{
+				N:        1,
+				SHA:      "aaa0001111",
+				At:       r1At,
+				EndedAt:  r1At.Add(2 * time.Minute),
+				Comments: []string{"c1"},
+				To:       "runner",
+				Outcome:  "pushed 1 commit",
+				Pushed:   true,
+				PushSHA:  pr.HeadSHA,
+			}})
+			if _, err := be.s.db.W.ExecContext(be.ctx,
+				`UPDATE babysits SET round = 1, round_sha = ?, head_sha = ?, rounds = ? WHERE pr_id = ? AND ended_at IS NULL`,
+				"aaa0001111", pr.HeadSHA, string(roundsJSON), pr.ID); err != nil {
+				t.Fatal(err)
+			}
+			// Push the churned head through the real webhook/review path so CI
+			// and bot review state settle on pr.HeadSHA.
+			be.push(pr.HeadSHA)
+			if state == "draft" {
+				if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET state = 'draft', wip_auto = 1 WHERE id = ?`, pr.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			// Post a late P2 medium bot comment (mirroring c9441 on #755).
+			lateAt := be.clockNow().Add(-time.Minute).UnixMilli()
+			if _, err := be.s.db.W.ExecContext(be.ctx,
+				`INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, path, line, sha, body, verdict, created_at, updated_at, seen_at)
+				 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				pr.ID, "inline", "c9441-sim", "waypoint", 1,
+				"internal/application/extract.go", 44, pr.HeadSHA,
+				"**P2** medium · fallback disagrees with session resolver",
+				VerdictSeen, lateAt, lateAt, lateAt); err != nil {
+				t.Fatal(err)
+			}
+			lateRef := be.comment("c9441-sim").Ref
+
+			// CI is green on the current head; step via CheckBabysits (public Service method).
+			be.ci(pr.HeadSHA, CheckSuccess)
+			be.s.CheckBabysits(be.ctx)
+			be.s.Wait()
+
+			b := be.babysit()
+			jobs := be.jobs()
+			if len(jobs) != 1 {
+				t.Fatalf("expected 1 Assessor job dispatched for active churn hold, got %d (state=%q wait=%q)", len(jobs), b.State, b.Wait)
+			}
+			if b.State != BabysitWorking {
+				t.Fatalf("expected BabysitWorking, got state=%q wait=%q", b.State, b.Wait)
+			}
+			last := b.Rounds[len(b.Rounds)-1]
+			if !last.Assessor || last.Model != escalateModel || last.Effort != assessorEffort {
+				t.Fatalf("expected high-effort Assessor round, got assessor=%v model=%q effort=%q", last.Assessor, last.Model, last.Effort)
+			}
+			if !slices.Contains(last.Comments, lateRef) {
+				t.Errorf("expected late comment %s to ride along in Assessor round comments, got %v", lateRef, last.Comments)
+			}
+			in := be.jobInput(jobs[0])
+			for _, want := range []string{
+				"ARCHITECTURAL CHURN ESCALATION",
+				"internal/application/extract.go",
+				"wp pr diagnose 7",
+				lateRef,
+			} {
+				if !strings.Contains(in.Prompt, want) {
+					t.Errorf("assessor prompt missing %q:\n%s", want, in.Prompt)
+				}
+			}
+
+			// If the Assessor finishes without pushing or diagnosing, it must
+			// park as a churn-only rest (ParkedChurn=true despite open late
+			// minor) and unpark cleanly once a diagnosis is recorded.
+			be.finish(jobs[0], false)
+			be.s.CheckBabysits(be.ctx)
+			be.s.Wait()
+			b = be.babysit()
+			if b.State != BabysitResting {
+				t.Fatalf("expected BabysitResting after unresolved Assessor round, got state=%q wait=%q", b.State, b.Wait)
+			}
+			if !b.Rounds[len(b.Rounds)-1].ParkedChurn {
+				t.Fatalf("expected ParkedChurn=true when only late minor %s remains, got %+v", lateRef, b.Rounds[len(b.Rounds)-1])
+			}
+			if _, err := be.s.RecordPRDiagnosis(be.ctx, be.admin, pr.ID, PRDiagnosisInput{
+				Verdict: "proceed",
+				Summary: "Architecture reviewed; proceed with current structure.",
+			}); err != nil {
+				t.Fatalf("RecordPRDiagnosis: %v", err)
+			}
+			within(t, "diagnosis unpark with late minor", be.s.Wait)
+			if b := be.babysit(); b.State == BabysitResting {
+				t.Fatalf("expected diagnosis to lift churn-only rest despite open late minor %s, still resting: %q", lateRef, b.Wait)
+			}
+		})
+	}
+}
+
+// WP-2289: When a babysat armed PR has green CI, an active churn hold, and ZERO
+// open comments (empty work packet), CheckBabysits dispatches one Assessor
+// round, parks/rests via assessorBlocked if the Assessor doesn't clear the hold
+// (never looping), and lifts the rest + merges once RecordPRDiagnosis is called.
+func TestPRChurnBabysitStepEmptyPacketAndRestingCapAndDiagnosisUnpark(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+
+	start := be.clockNow().Add(-2 * time.Hour)
+	seedJobHunt376Churn(t, be, pr, 4, start)
+	be.push(pr.HeadSHA)
+
+	// Mark CI green on the churn-held head (all comments from seedJobHunt376Churn
+	// are already VerdictFixed, so the work packet has zero open comments).
+	be.ci(pr.HeadSHA, CheckSuccess)
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+
+	jobs := be.jobs()
+	if len(jobs) != 1 {
+		b := be.babysit()
+		t.Fatalf("expected 1 Assessor job dispatched even with empty work packet, got %d (state=%q wait=%q)", len(jobs), b.State, b.Wait)
+	}
+	b := be.babysit()
+	if !b.Rounds[0].Assessor || b.Rounds[0].Effort != assessorEffort {
+		t.Fatalf("expected high-effort Assessor round, got %+v", b.Rounds[0])
+	}
+	in := be.jobInput(jobs[0])
+	if !strings.Contains(in.Prompt, "ARCHITECTURAL CHURN ESCALATION") || !strings.Contains(in.Prompt, "wp pr diagnose 7") {
+		t.Errorf("assessor prompt missing churn escalation guidance:\n%s", in.Prompt)
+	}
+
+	// Assessor ends without pushing and without recording a diagnosis:
+	// assessorBlocked must park it into BabysitResting rather than looping.
+	be.finish(jobs[0], false)
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+	b = be.babysit()
+	if b.State != BabysitResting {
+		t.Fatalf("expected BabysitResting after unresolved Assessor round, got state=%q wait=%q", b.State, b.Wait)
+	}
+	if len(be.jobs()) != 1 {
+		t.Fatalf("expected no duplicate Assessor job while resting, got %d jobs", len(be.jobs()))
+	}
+
+	// Another sweep while resting must stay resting and never dispatch another job.
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+	if len(be.jobs()) != 1 || be.babysit().State != BabysitResting {
+		t.Fatalf("babysit looped while resting: jobs=%d state=%q wait=%q", len(be.jobs()), be.babysit().State, be.babysit().Wait)
+	}
+
+	// Recording an architectural diagnosis must lift the churn-only rest and let
+	// the armed PR merge automatically.
+	if _, err := be.s.RecordPRDiagnosis(be.ctx, be.admin, pr.ID, PRDiagnosisInput{
+		Verdict: "simplify",
+		Summary: "Replaced regex chain with structured extraction.",
+	}); err != nil {
+		t.Fatalf("RecordPRDiagnosis: %v", err)
+	}
+	within(t, "diagnosis unpark and merge", be.s.Wait)
+	if len(be.sg.merged()) != 1 {
+		b = be.babysit()
+		t.Fatalf("expected armed PR to unpark and merge after diagnosis, merged=%v state=%q wait=%q", be.sg.merged(), b.State, b.Wait)
+	}
+}
+
+// WP-2289: Even when an active churn hold would trigger a churn-only Assessor
+// round, babysitting still defers to an active live session working on the PR.
+func TestPRChurnBabysitStepDefersToLiveSession(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+
+	start := be.clockNow().Add(-2 * time.Hour)
+	seedJobHunt376Churn(t, be, pr, 4, start)
+	be.push(pr.HeadSHA)
+
+	// Mark an active working session on the PR's branch.
+	if _, err := be.s.db.W.ExecContext(be.ctx,
+		`UPDATE agent_sessions SET state = 'working', repo = ?, branch = ?, title = 'Diagnosing churn', last_seen_at = ? WHERE id = ?`,
+		pr.Repo, pr.HeadRef, be.clockNow().UnixMilli(), be.agent.Session); err != nil {
+		t.Fatal(err)
+	}
+
+	be.ci(pr.HeadSHA, CheckSuccess)
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+
+	b := be.babysit()
+	if len(be.jobs()) != 0 {
+		t.Fatalf("expected 0 jobs while live session is active on branch, got %d", len(be.jobs()))
+	}
+	if b.State != BabysitWatching || !strings.HasPrefix(b.Wait, liveSessionWaitPrefix) {
+		t.Fatalf("expected live-session deferral wait, got state=%q wait=%q", b.State, b.Wait)
+	}
+}
+
+// WP-2289: If a churn-only Assessor pushes a new head without recording
+// `wp pr diagnose`, assessorBlockedFor parks on the new head rather than
+// burning 2nd/3rd 90-minute high-effort Opus rounds on the same unresolved hold.
+func TestPRChurnBabysitStepAssessorPushWithoutDiagnosisParks(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+
+	start := be.clockNow().Add(-2 * time.Hour)
+	seedJobHunt376Churn(t, be, pr, 4, start)
+	be.push(pr.HeadSHA)
+	be.ci(pr.HeadSHA, CheckSuccess)
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+
+	jobs := be.jobs()
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 Assessor job, got %d", len(jobs))
+	}
+	// Assessor pushes a new head without calling RecordPRDiagnosis.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runner_jobs SET state = 'running' WHERE id = ?`, jobs[0]); err != nil {
+		t.Fatal(err)
+	}
+	be.push("bbb0001111")
+	be.finish(jobs[0], true)
+	be.ci("bbb0001111", CheckSuccess)
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+
+	b := be.babysit()
+	if len(be.jobs()) != 1 {
+		t.Fatalf("expected assessorBlockedFor to park instead of dispatching a 2nd Assessor round on new head, got %d jobs", len(be.jobs()))
+	}
+	if b.State != BabysitResting {
+		t.Fatalf("expected BabysitResting after Assessor pushed without diagnosing, got state=%q wait=%q", b.State, b.Wait)
+	}
+
+	// Advancing past restFirst (1h) wakes restOver for a 2nd Assessor round; if
+	// it also fails to clear the hold, sameRests doubles the next rest to 2h.
+	be.setClock(be.clockNow().Add(restFirst + time.Minute))
+	be.runnerOnline()
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+	jobs = be.jobs()
+	if len(jobs) != 2 {
+		t.Fatalf("expected 2nd Assessor round after restFirst expired, got %d (state=%q wait=%q)", len(jobs), be.babysit().State, be.babysit().Wait)
+	}
+	be.finish(jobs[1], false)
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+	b = be.babysit()
+	if b.State != BabysitResting {
+		t.Fatalf("expected BabysitResting after 2nd unresolved Assessor round, got state=%q wait=%q", b.State, b.Wait)
+	}
+	last := b.Rounds[len(b.Rounds)-1]
+	if got := last.RestUntil.Sub(last.RestedAt); got != 2*restFirst {
+		t.Fatalf("expected doubled rest length %v on repeated churn rest, got %v", 2*restFirst, got)
+	}
+}
+
+// WP-2289: Unarmed babysat PRs have no readiness churn hold (a person can merge
+// them directly), so green CI with no open work lands in BabysitReady without
+// dispatching a churn-only Assessor round.
+func TestPRChurnBabysitStepUnarmedPRStaysReady(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+	be.disarm(pr.Number)
+
+	start := be.clockNow().Add(-2 * time.Hour)
+	seedJobHunt376Churn(t, be, pr, 4, start)
+	be.push(pr.HeadSHA)
+	be.ci(pr.HeadSHA, CheckSuccess)
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+
+	b := be.babysit()
+	if len(be.jobs()) != 0 {
+		t.Fatalf("expected 0 Assessor jobs on unarmed PR with green CI and no open work, got %d", len(be.jobs()))
+	}
+	if b.State != BabysitReady {
+		t.Fatalf("expected BabysitReady on unarmed PR, got state=%q wait=%q", b.State, b.Wait)
+	}
+}
+
+// WP-2289: When a churn-held PR parks with a real blocking review comment,
+// ParkedOn is preserved so settling the comment + recording a diagnosis lifts
+// the park immediately instead of staying stuck in BabysitResting.
+func TestPRChurnMixedBlockingCommentParkLiftsWhenSettled(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+
+	start := be.clockNow().Add(-2 * time.Hour)
+	seedJobHunt376Churn(t, be, pr, 4, start)
+	be.push(pr.HeadSHA)
+
+	// Open human review comment on the current head (blocking, not late).
+	be.sg.setNotes(PRNote{
+		ID:     "human-block-1",
+		Kind:   "comment",
+		Author: "carol",
+		Body:   "Please drop the fallback branch altogether.",
+		At:     be.clockNow(),
+	})
+	be.step()
+	blockRef := be.comment("human-block-1").Ref
+
+	be.ci(pr.HeadSHA, CheckSuccess)
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+
+	jobs := be.jobs()
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 Assessor job for churn + blocking comment, got %d", len(jobs))
+	}
+	// Assessor fails to settle either; parkBabysit keeps ParkedOn=[blockRef].
+	be.finish(jobs[0], false)
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+	b := be.babysit()
+	if b.State != BabysitResting {
+		t.Fatalf("expected BabysitResting, got state=%q wait=%q", b.State, b.Wait)
+	}
+	last := b.Rounds[len(b.Rounds)-1]
+	if last.ParkedChurn || !slices.Contains(last.ParkedOn, blockRef) {
+		t.Fatalf("expected ParkedChurn=false and ParkedOn containing %s, got parkedChurn=%v parkedOn=%v", blockRef, last.ParkedChurn, last.ParkedOn)
+	}
+
+	// Settle both the comment and the churn hold: park must lift immediately and merge.
+	if _, err := be.s.RecordPRDiagnosis(be.ctx, be.admin, pr.ID, PRDiagnosisInput{
+		Verdict: "simplify",
+		Summary: "Removed fallback branch.",
+	}); err != nil {
+		t.Fatalf("RecordPRDiagnosis: %v", err)
+	}
+	if _, err := be.s.AckReviewComments(be.ctx, be.admin, AckInput{
+		IDs:     []string{blockRef},
+		Verdict: VerdictRejected,
+		Note:    "Handled as part of simplification.",
+	}); err != nil {
+		t.Fatalf("AckReviewComments: %v", err)
+	}
+	be.s.CheckBabysits(be.ctx)
+	within(t, "mixed park lift and merge", be.s.Wait)
+	if len(be.sg.merged()) != 1 {
+		b = be.babysit()
+		t.Fatalf("expected PR to unpark and merge once both comment and churn hold settled, merged=%v state=%q wait=%q", be.sg.merged(), b.State, b.Wait)
+	}
+}
+
+// WP-2289: When the only open work on an armed churn-held PR is a comment a
+// person explicitly marked VerdictNeedsPerson, babysitting waits for the person
+// in BabysitNeedsPerson instead of burning churn-only Assessor rounds past it.
+func TestPRChurnPersonMarkedNeedsPersonWaitsForPerson(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+
+	start := be.clockNow().Add(-2 * time.Hour)
+	seedJobHunt376Churn(t, be, pr, 4, start)
+	be.push(pr.HeadSHA)
+
+	be.sg.setNotes(PRNote{
+		ID:     "person-call-1",
+		Kind:   "comment",
+		Author: "carol",
+		Body:   "Should we expose this flag publicly?",
+		At:     be.clockNow(),
+	})
+	be.step()
+	ref := be.comment("person-call-1").Ref
+	if _, err := be.s.AckReviewComments(be.ctx, be.admin, AckInput{
+		IDs:     []string{ref},
+		Verdict: VerdictNeedsPerson,
+		Note:    "Product decision needed.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	be.ci(pr.HeadSHA, CheckSuccess)
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+
+	b := be.babysit()
+	if len(be.jobs()) != 0 {
+		t.Fatalf("expected 0 Assessor jobs while waiting on person-marked needs_person comment, got %d", len(be.jobs()))
+	}
+	if b.State != BabysitNeedsPerson || !strings.Contains(b.Wait, ref) {
+		t.Fatalf("expected BabysitNeedsPerson citing %s, got state=%q wait=%q", ref, b.State, b.Wait)
+	}
+}

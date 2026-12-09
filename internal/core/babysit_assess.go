@@ -206,6 +206,10 @@ func answeredSince(b *Babysit, n int) bool {
 // per unresolved item, at most babysitMaxAssessors between a person's
 // answers, and past the cap one per answer.
 func assessorBlocked(b *Babysit, head string, round *BabysitRound) string {
+	return assessorBlockedFor(b, head, round, nil)
+}
+
+func assessorBlockedFor(b *Babysit, head string, round *BabysitRound, churn *PRChurnStatus) string {
 	since := sinceAnswer(b)
 	var assessors []BabysitRound
 	for _, r := range since {
@@ -239,6 +243,11 @@ func assessorBlocked(b *Babysit, head string, round *BabysitRound) string {
 		}
 		if len(again) > 0 {
 			return fmt.Sprintf("%s still open after the assessor's round %d", joinAnd(again), a.N)
+		}
+		if a.ChurnHold && round.ChurnHold && len(round.Checks) == 0 && !round.Conflict && len(round.Comments) == 0 && len(round.Findings) == 0 {
+			if churn == nil || churn.LatestDiagnosis == nil || !churn.LatestDiagnosis.CreatedAt.After(a.At) {
+				return fmt.Sprintf("PR churn hold still active after the assessor's round %d", a.N)
+			}
 		}
 	}
 	switch {
@@ -392,9 +401,20 @@ func (s *Service) heldComments(ctx context.Context, b *Babysit, pr *PullRequest)
 // an open request, or another pull request parked over the same check waits
 // on one, it waits on that instead, and its closing is the answer.
 func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, why, question string, failed []string, conflict bool, comments, findings []string) {
-	about := parkSubject(failed, conflict, comments, findings)
+	churn := s.prChurnStatus(ctx, pr)
+	churnHold := churn != nil && churn.HoldActive && churn.Report.Tripped
 	roundFailed := failed
 	openComments, openFindings := s.unsettledParkWork(ctx, pr, comments, findings)
+	parkedChurn := false
+	if churnHold && len(roundFailed) == 0 && !conflict && len(openFindings) == 0 {
+		if undealt, uerr := s.undealtComments(ctx, pr); uerr == nil && len(undealt) == 0 {
+			parkedChurn = true
+		}
+	}
+	about := parkSubject(failed, conflict, comments, findings)
+	if parkedChurn {
+		about = nil
+	}
 	failed = parkLifts(failed, conflict, openComments, openFindings)
 	s.leaveQueueWhy(ctx, pr, why)
 	s.nudgeLine(ctx, pr)
@@ -406,13 +426,14 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	r.Parked, r.ParkSHA = why, pr.HeadSHA
 	r.ParkedOn = s.stillOpen(ctx, pr, about)
 	r.ParkNamed = nil
-	if !conflict && !namesAny(why, roundFailed) {
+	if !conflict && !namesAny(why, roundFailed) && !parkedChurn {
 		r.ParkNamed = namedIn(why, append(slices.Clone(comments), findings...))
 		if open, ok := s.openAmong(ctx, pr, r.ParkNamed); ok {
 			r.ParkNamed = open
 		}
 	}
 	r.ParkedChecks = slices.Clone(failed)
+	r.ParkedChurn = parkedChurn
 	r.WaitsOn = s.namedRequests(ctx, pr, question+"\n"+r.Answer)
 	if len(r.WaitsOn) == 0 {
 		r.WaitsOn = s.sharedWaits(ctx, pr, failed)
@@ -462,7 +483,11 @@ func blocker(r *BabysitRound) string {
 		slices.Sort(x)
 		return strings.Join(x, ",")
 	}
-	return fmt.Sprintf("%s|%t|%s|%s", sorted(r.Checks), r.Conflict, sorted(r.Comments), sorted(r.Findings))
+	base := fmt.Sprintf("%s|%t|%s|%s", sorted(r.Checks), r.Conflict, sorted(r.Comments), sorted(r.Findings))
+	if r.ChurnHold {
+		return base + "|churn"
+	}
+	return base
 }
 
 // sameRests counts the rests before the latest round's that were over the
@@ -1003,6 +1028,9 @@ func (s *Service) settledWhileParked(ctx context.Context, b *Babysit, pr *PullRe
 		reply = s.parkChecksPassed(ctx, pr, r)
 	}
 	if reply == "" {
+		reply = s.parkChurnCleared(ctx, pr, r)
+	}
+	if reply == "" {
 		reply = s.parkWaitsClosed(ctx, r)
 	}
 	if reply == "" {
@@ -1096,6 +1124,18 @@ func (s *Service) parkChecksPassed(ctx context.Context, pr *PullRequest, r *Baby
 	return fmt.Sprintf("The failing %s it was parked over (%s) passed on the same head (%s) with no push: what failed %s was outside the code, and it has been put right. Nobody needs to answer the question.",
 		map[bool]string{true: "check", false: "checks"}[len(r.ParkedChecks) == 1], joinAnd(r.ParkedChecks), shortSHA(pr.HeadSHA),
 		map[bool]string{true: "it", false: "them"}[len(r.ParkedChecks) == 1])
+}
+
+// parkChurnCleared is the reply when a park over an active PR churn hold alone
+// has been cleared by an architectural diagnosis, else "" (WP-2289).
+func (s *Service) parkChurnCleared(ctx context.Context, pr *PullRequest, r *BabysitRound) string {
+	if !r.ParkedChurn {
+		return ""
+	}
+	if held, err := s.churnHeld(ctx, pr); err != nil || held {
+		return ""
+	}
+	return "The PR churn hold it was parked over was cleared by an architectural diagnosis."
 }
 
 // checksPassed: every one of names passed on the pull request's head ("checks"
@@ -1436,7 +1476,8 @@ func writeAllRounds(p *strings.Builder, b *Babysit) {
 		if r.To == "session" && r.Why != "" {
 			w.WriteString("Why it was handed to a person: " + r.Why + "\n")
 		}
-		fmt.Fprintf(&w, "Given %s; %s.\n", cmp(roundWork(r.Checks, r.Conflict, r.Comments, r.Findings), "nothing"), cmp(r.Outcome, "no outcome"))
+		given := roundWorkWithChurn(r.Checks, r.Conflict, r.Comments, r.Findings, r.ChurnHold)
+		fmt.Fprintf(&w, "Given %s; %s.\n", cmp(given, "nothing"), cmp(r.Outcome, "no outcome"))
 		if withDiff[r.N] {
 			w.WriteString("```diff\n" + strings.TrimRight(r.Diff, "\n") + "\n```\n")
 		} else if r.Diff != "" {
