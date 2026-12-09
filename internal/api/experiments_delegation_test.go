@@ -75,6 +75,24 @@ func TestIssueArmsDelegationByHarnessHTTP(t *testing.T) {
 		t.Errorf("antigravity text leaked Claude primitives:\n%s", agGot.Delegation.Text)
 	}
 
+	// Antigravity manager arm directs code changes to Gemini 4 Neon (not Claude Sonnet)
+	// while still referencing Claude Sonnet for fanout-coordinator scouts.
+	agMgrIssue := makeIssue("AG manager", "google/antigravity", "manager")
+	var agMgrGot core.IssueArms
+	if code := agClient.json(http.MethodPost, "/api/v1/issues/"+agMgrIssue.Key+"/arms", core.IssueArmsInput{Via: "next", Delegation: true}, &agMgrGot); code != http.StatusOK {
+		t.Fatalf("antigravity manager POST /arms = %d", code)
+	}
+	if agMgrGot.Delegation == nil || agMgrGot.Delegation.Arm != "manager" {
+		t.Fatalf("antigravity manager delegation = %+v", agMgrGot.Delegation)
+	}
+	if !strings.Contains(agMgrGot.Delegation.Text, "fanout-coordinator") || !strings.Contains(agMgrGot.Delegation.Text, "claudeAgent/claude-sonnet-5-5") {
+		t.Errorf("antigravity manager text missing fanout-coordinator scout guidance:\n%s", agMgrGot.Delegation.Text)
+	}
+	_, implSection, hasImpl := strings.Cut(agMgrGot.Delegation.Text, "Delegate code changes")
+	if !hasImpl || !strings.Contains(implSection, "antigravity/gemini-4-neon") || !strings.Contains(implSection, `model: "inherit"`) || strings.Contains(implSection, "claudeAgent/claude-sonnet-5-5") {
+		t.Errorf("antigravity manager code-changes section wrong:\n%s", agMgrGot.Delegation.Text)
+	}
+
 	// Claude Code request still gets Claude's exact scouts text.
 	clIssue := makeIssue("Claude scouts", "anthropic/claude-code", "scouts")
 	clClient := &reqClient{

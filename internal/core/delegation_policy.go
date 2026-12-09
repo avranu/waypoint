@@ -56,6 +56,7 @@ type delegArmDef struct {
 const (
 	delegAgySonnet = "claudeAgent/claude-sonnet-5-5"
 	delegAgyHaiku  = "claudeAgent/claude-haiku-5-5"
+	delegAgyNeon   = "antigravity/gemini-4-neon"
 )
 
 const delegClaims = "A worker's findings and claims are leads, not facts: check each before you act on it, and decide each one: fixed, rejected (say why in your summary), or filed (`wp new`). " +
@@ -182,8 +183,8 @@ func delegArmText(arm, h string) string {
 		case delegArmManager:
 			return "Delegation (Waypoint's delegation trial, arm manager): work as the manager. " +
 				"Delegate searching, reading, log/test summarization, claim verification, and diff-slice checks via delegate_task to " + delegAgySonnet + " explicitly instructing it to run fanout-coordinator (spawning parallel Haiku subagents, overriding the default single-agent child rule), " +
-				"or direct delegate_task to " + delegAgyHaiku + " (or native invoke_subagent for same-provider checks). " +
-				"Delegate code changes to a " + delegAgySonnet + " implementer via delegate_task: give it the plan, the files, and the tests to write first, and send test failures and review findings back via a fresh delegate_task (not t3_thread_send) rather than fixing them yourself. " +
+				"or direct delegate_task to " + delegAgyHaiku + " (or native invoke_subagent for same-provider checks); reserve " + delegAgySonnet + " strictly for fanout-coordinator research/verification and adversarial reviews. " +
+				"Delegate code changes to a Gemini 4 Neon implementer (native invoke_subagent with model: \"inherit\", or a fresh delegate_task to " + delegAgyNeon + "): give it the plan, the files, and the tests to write first, and send test failures and review findings back via native invoke_subagent or a fresh delegate_task to " + delegAgyNeon + " (not t3_thread_send) rather than fixing them yourself. " +
 				"You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. " + delegClaims
 		}
 	case "codex":
@@ -214,7 +215,7 @@ func delegArmRound(arm, h string) string {
 		case delegArmScouts:
 			return "Delegation (arm scouts): delegate finding checks to scouts — use delegate_task to " + delegAgySonnet + " running fanout-coordinator (spawning parallel Haiku subagents), direct delegate_task to " + delegAgyHaiku + ", or native invoke_subagent (one finding each, file:line evidence asked); you decide each verdict and make the fixes."
 		case delegArmManager:
-			return "Delegation (arm manager): hand the findings you judge real to a fresh delegate_task on " + delegAgySonnet + " (not t3_thread_send) to write the failing test and the fix, read its diff, and record each verdict yourself."
+			return "Delegation (arm manager): hand the findings you judge real to a Gemini 4 Neon implementer (native invoke_subagent with model: \"inherit\", or a fresh delegate_task to " + delegAgyNeon + ", not t3_thread_send) to write the failing test and the fix, read its diff, and record each verdict yourself."
 		}
 	case "codex":
 		if s := delegGenericArmRound(arm, "via spawn_agent"); s != "" {
@@ -988,7 +989,8 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 // delegationRoundLine is a pure read of what a review round's prompt adds for
 // the task's arm ("" for none or no arm), adapted to the reviewing session's
 // harness. When no positive evidence identifies the reviewing harness (or its
-// lookup fails), the task's stored draw harness is rendered.
+// lookup fails), the task's stored draw harness is rendered, defaulting
+// unattributed rows ("" or "unknown") to Claude Code.
 func (s *Service) delegationRoundLine(ctx context.Context, issueID, sessionID int64) string {
 	h, err := s.delegHarnessForSession(ctx, s.db.R, sessionID, issueID)
 	if err != nil {
@@ -1000,7 +1002,10 @@ func (s *Service) delegationRoundLine(ctx context.Context, issueID, sessionID in
 		return ""
 	}
 	if h == "" {
-		return delegArmRound(got.Arm, cmp(storedHarness, "claude"))
+		if storedHarness == "" || storedHarness == "unknown" {
+			return delegArmRound(got.Arm, "claude")
+		}
+		return delegArmRound(got.Arm, storedHarness)
 	}
 	return delegArmRound(got.Arm, h)
 }

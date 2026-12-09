@@ -166,10 +166,12 @@ func TestDelegationRoundLine(t *testing.T) {
 	}
 	// Session-less review round after ship clears claimed_by: must NOT guess
 	// "claude", must keep policy='thompson', and must render Antigravity text
-	// (both via agent_runs fallback and via stored draw harness when no run exists).
+	// directing fixes to Gemini 4 Neon (not Claude Sonnet) both via agent_runs
+	// fallback and via stored draw harness when no run exists.
+	const wantAgyMgrRound = `Gemini 4 Neon implementer (native invoke_subagent with model: "inherit", or a fresh delegate_task to antigravity/gemini-4-neon, not t3_thread_send)`
 	e.exec(`UPDATE issues SET claimed_by = '' WHERE id = ?`, i.ID)
 	e.exec(`UPDATE delegation_assignments SET harness = 'antigravity', policy = 'thompson' WHERE issue_id = ?`, i.ID)
-	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send)") || strings.Contains(got, "Sonnet worker") {
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, wantAgyMgrRound) || strings.Contains(got, "claudeAgent/claude-sonnet-5-5") || strings.Contains(got, "Sonnet worker") {
 		t.Errorf("cleared-claim session-less antigravity round (no run) = %q", got)
 	}
 	var polAfterCleared string
@@ -177,7 +179,7 @@ func TestDelegationRoundLine(t *testing.T) {
 		t.Errorf("cleared-claim session-less round mutated policy = %q (%v), want thompson", polAfterCleared, err)
 	}
 	e.exec(`INSERT INTO agent_runs(issue_id, agent, user_id, started_at, ended_at, outcome) VALUES (?, 'google/antigravity', ?, 1, 2, 'done')`, i.ID, e.me.User.ID)
-	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send)") || strings.Contains(got, "Sonnet worker") {
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, wantAgyMgrRound) || strings.Contains(got, "claudeAgent/claude-sonnet-5-5") || strings.Contains(got, "Sonnet worker") {
 		t.Errorf("cleared-claim session-less antigravity round (with run) = %q", got)
 	}
 	if err := e.s.db.R.QueryRow(`SELECT policy FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&polAfterCleared); err != nil || polAfterCleared != "thompson" {
@@ -198,17 +200,24 @@ func TestDelegationRoundLine(t *testing.T) {
 	}
 	e.exec(`DELETE FROM agent_runs WHERE issue_id = ?`, i.ID)
 
+	// Evidence-free backfilled row (harness='unknown') with no reviewing harness
+	// evidence must default to Claude text rather than generic non-Claude text.
+	e.exec(`UPDATE delegation_assignments SET harness = 'unknown', policy = 'thompson' WHERE issue_id = ?`, i.ID)
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); got != wantClaudeManager {
+		t.Errorf("unknown row with no harness evidence =\n%q\nwant:\n%q", got, wantClaudeManager)
+	}
+
 	// When sessionID is 0, delegHarnessForSession falls back to issues.claimed_by.
 	e.exec(`UPDATE issues SET claimed_by = 'google/antigravity' WHERE id = ?`, i.ID)
 	e.exec(`UPDATE delegation_assignments SET harness = 'antigravity' WHERE issue_id = ?`, i.ID)
-	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send)") {
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, wantAgyMgrRound) || strings.Contains(got, "claudeAgent/claude-sonnet-5-5") {
 		t.Errorf("claimed_by fallback antigravity manager: %q", got)
 	}
 	// delegationRoundLine is a pure read (does not mutate policy); calling
 	// recordDelegationRoundHarness marks a mismatched thompson row 'mixed' via
 	// Service.write while still rendering the reviewing session's round line.
 	e.exec(`UPDATE delegation_assignments SET harness = '', policy = 'thompson' WHERE issue_id = ?`, i.ID)
-	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send)") {
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, wantAgyMgrRound) || strings.Contains(got, "claudeAgent/claude-sonnet-5-5") {
 		t.Errorf("legacy '' row in antigravity round = %q, want antigravity round line", got)
 	}
 	var polAfterRead string
@@ -227,7 +236,7 @@ func TestDelegationRoundLine(t *testing.T) {
 	for _, tc := range []struct {
 		cli, agent, want string
 	}{
-		{"antigravity", "google/antigravity", "fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send)"},
+		{"antigravity", "google/antigravity", wantAgyMgrRound},
 		{"codex", "openai/codex", "spawn_agent"},
 		{"gemini-cli", "google/gemini-cli", "implementation subagent"},
 		{"opencode", "opencode", "implementation subagent"},
@@ -239,11 +248,18 @@ func TestDelegationRoundLine(t *testing.T) {
 		if !strings.Contains(got, tc.want) {
 			t.Errorf("%s manager round line missing %q: %q", tc.cli, tc.want, got)
 		}
-		for _, bad := range []string{"sonnet-worker", "Sonnet worker", "haiku-worker", "SendMessage"} {
+		for _, bad := range []string{"sonnet-worker", "Sonnet worker", "haiku-worker", "SendMessage", "claudeAgent/claude-sonnet-5-5"} {
 			if strings.Contains(got, bad) {
 				t.Errorf("%s manager round line must not contain %q: %q", tc.cli, bad, got)
 			}
 		}
+	}
+	// A live Antigravity session on an 'unknown' row still renders Antigravity text.
+	agLive := &Actor{User: e.me.User, Agent: "google/antigravity"}
+	agLiveSID := e.s.EnsureCLISession(e.ctx, agLive, "round-unknown-ag", "box", "antigravity", "/work/app")
+	e.exec(`UPDATE delegation_assignments SET harness = 'unknown', policy = 'thompson' WHERE issue_id = ?`, i.ID)
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, agLiveSID); !strings.Contains(got, wantAgyMgrRound) || strings.Contains(got, "claudeAgent/claude-sonnet-5-5") {
+		t.Errorf("unknown row with antigravity session = %q", got)
 	}
 	e.exec(`UPDATE delegation_assignments SET arm = 'none', harness = '' WHERE issue_id = ?`, i.ID)
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); got != "" {
@@ -500,9 +516,28 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		if dm == nil || dm.Arm != delegArmManager {
 			t.Fatalf("%s manager: got %+v", actor.Agent, dm)
 		}
-		for _, want := range []string{"arm manager", "delegate_task", "claudeAgent/claude-sonnet-5-5", "fanout-coordinator", "fresh delegate_task (not t3_thread_send)"} {
+		for _, want := range []string{
+			"arm manager",
+			"delegate_task",
+			"claudeAgent/claude-sonnet-5-5",
+			"fanout-coordinator",
+			"antigravity/gemini-4-neon",
+			`native invoke_subagent with model: "inherit"`,
+			"fresh delegate_task to antigravity/gemini-4-neon (not t3_thread_send)",
+		} {
 			if !strings.Contains(dm.Text, want) {
 				t.Errorf("%s manager text missing %q:\n%s", actor.Agent, want, dm.Text)
+			}
+		}
+		_, implSection, hasImpl := strings.Cut(dm.Text, "Delegate code changes")
+		if !hasImpl {
+			t.Errorf("%s manager text missing code-changes directive:\n%s", actor.Agent, dm.Text)
+		} else {
+			if !strings.Contains(implSection, "antigravity/gemini-4-neon") || !strings.Contains(implSection, `model: "inherit"`) {
+				t.Errorf("%s manager code-changes section must direct implementation to Gemini 4 Neon:\n%s", actor.Agent, implSection)
+			}
+			if strings.Contains(implSection, "claudeAgent/claude-sonnet-5-5") {
+				t.Errorf("%s manager code-changes section must not direct code changes to claudeAgent/claude-sonnet-5-5:\n%s", actor.Agent, implSection)
 			}
 		}
 		for _, bad := range []string{"haiku-worker", "sonnet-worker", "Agent tool", "SendMessage"} {
@@ -598,7 +633,7 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		}
 		if d.Arm == delegArmManager {
 			sawManager = true
-			if !strings.Contains(d.Text, "fresh delegate_task (not t3_thread_send)") || strings.Contains(d.Text, "SendMessage") {
+			if !strings.Contains(d.Text, "fresh delegate_task to antigravity/gemini-4-neon (not t3_thread_send)") || !strings.Contains(d.Text, `native invoke_subagent with model: "inherit"`) || strings.Contains(d.Text, "SendMessage") {
 				t.Errorf("first-draw manager text wrong:\n%s", d.Text)
 			}
 		}
@@ -692,9 +727,10 @@ func TestCLIPolledSessionReviewRoundUsesHarnessDelegationText(t *testing.T) {
 	for _, tc := range []struct {
 		arm       string
 		wantParts []string
+		forbid    []string
 	}{
-		{delegArmScouts, []string{"arm scouts", "delegate_task", "fanout-coordinator", "claudeAgent/claude-haiku-5-5"}},
-		{delegArmManager, []string{"arm manager", "fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send)"}},
+		{delegArmScouts, []string{"arm scouts", "delegate_task", "fanout-coordinator", "claudeAgent/claude-haiku-5-5"}, nil},
+		{delegArmManager, []string{"arm manager", `native invoke_subagent with model: "inherit"`, "fresh delegate_task to antigravity/gemini-4-neon, not t3_thread_send"}, []string{"claudeAgent/claude-sonnet-5-5"}},
 	} {
 		t.Run(tc.arm, func(t *testing.T) {
 			a, _, _ := firstEnv(t)
@@ -749,7 +785,7 @@ func TestCLIPolledSessionReviewRoundUsesHarnessDelegationText(t *testing.T) {
 					t.Errorf("round prompt missing %q:\n%s", want, news.Text)
 				}
 			}
-			for _, bad := range []string{"haiku-worker", "sonnet-worker", "Sonnet worker", "Agent tool", "SendMessage"} {
+			for _, bad := range append([]string{"haiku-worker", "sonnet-worker", "Sonnet worker", "Agent tool", "SendMessage"}, tc.forbid...) {
 				if strings.Contains(news.Text, bad) {
 					t.Errorf("round prompt must not contain %q:\n%s", bad, news.Text)
 				}
