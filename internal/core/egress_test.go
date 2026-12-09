@@ -99,21 +99,18 @@ func TestWebhookDeliveryAndEgress(t *testing.T) {
 func TestEgressStreamClient(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/slow-headers" {
-			time.Sleep(1500 * time.Millisecond)
+			time.Sleep(300 * time.Millisecond)
 		}
 		w.WriteHeader(200)
 		w.(http.Flusher).Flush()
 		for range 3 {
-			time.Sleep(300 * time.Millisecond)
+			time.Sleep(100 * time.Millisecond)
 			io.WriteString(w, "chunk\n")
 			w.(http.Flusher).Flush()
 		}
 	}))
 	defer srv.Close()
-	// Margins are wide so a loaded CI machine can't miss the immediate
-	// headers: the body (900ms) outlasts the header limit (750ms), late
-	// headers (1.5s) don't, and the context deadline (300ms) cuts the body.
-	c := EgressPolicy{AllowLoopback: true}.streamClient(750 * time.Millisecond)
+	c := EgressPolicy{AllowLoopback: true}.streamClient(150 * time.Millisecond)
 	if c.Timeout != 0 {
 		t.Errorf("Timeout = %v, want none", c.Timeout)
 	}
@@ -133,7 +130,7 @@ func TestEgressStreamClient(t *testing.T) {
 	if _, err := get(context.Background(), "/slow-headers"); err == nil {
 		t.Error("late headers were waited for")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 	if _, err := get(ctx, "/"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("past the deadline: %v", err)
