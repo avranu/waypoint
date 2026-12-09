@@ -2900,6 +2900,7 @@ func (s *Service) expireChecks(ctx context.Context) {
 			s.log.WarnContext(ctx, "cancel a round's check past its patience", "audit", id, "err", err)
 		}
 	}
+	s.reviveHeldRounds(ctx)
 	s.shipSettledRounds(ctx)
 }
 
