@@ -345,7 +345,9 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 	noteText := clipText(fmt.Sprintf("%s: %s; %s", quotaSkippedNote, dec.Reason, openllmsErr), 300)
 	body := quotaSkipRoundBody(trigger, openllmsErr, dec, retroKey)
 
+	var settledElsewhere bool
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
+		settledElsewhere = false
 		res, err := t.ExecContext(ctx, `UPDATE work_log SET audit_note = ?, state = 'done', body = ?, started_at = ?, ended_at = ?,
 				found = 0, fixed = 0, rejected = 0, items = '[]', read_state = ?, read_by = ?, read_at = ?, updated_at = ?
 			WHERE id = ? AND state = 'pending'`,
@@ -353,7 +355,10 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			settledElsewhere = true
 			return nil
 		}
 		if _, err := t.ExecContext(ctx, `INSERT INTO review_quota_events(
@@ -390,6 +395,13 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 	})
 	if err != nil {
 		return reviewPlan{}, false, err
+	}
+	if settledElsewhere {
+		// A path outside this lock settled the round between the pending check
+		// and the guarded write, so nothing was skipped: no skip row, and the
+		// retrospective task filed for it would review a round that ran.
+		s.withdrawOrphanRetroTask(ctx, review.id, retroID, retroKey)
+		return reviewPlan{done: true}, true, nil
 	}
 	s.log.Info("review round: skipped Claude fallback for low quota and queued retro review",
 		"round", review.id, "task", review.label(), "retro", retroKey, "window", dec.Window, "reset_at", dec.ResetAt)
@@ -534,6 +546,28 @@ func (s *Service) createRetroReviewTask(ctx context.Context, projectID, userID i
 		}
 	}
 	return made.ID, made.Key, nil
+}
+
+// withdrawOrphanRetroTask deletes the retrospective task filed for a round
+// that was settled elsewhere before it could be skipped. It leaves the task
+// alone once any skip row points at it or someone has started or closed it.
+func (s *Service) withdrawOrphanRetroTask(ctx context.Context, roundID, retroID int64, retroKey string) {
+	var untouched bool
+	err := s.db.R.QueryRowContext(ctx, `SELECT st.category IN (?, ?)
+			AND NOT EXISTS (SELECT 1 FROM review_quota_events e WHERE e.retro_issue_id = i.id)
+		FROM issues i JOIN statuses st ON st.id = i.status_id WHERE i.id = ?`,
+		CatBacklog, CatTodo, retroID).Scan(&untouched)
+	if err != nil || !untouched {
+		s.log.InfoContext(ctx, "review quota skip: round settled elsewhere before skip; keeping its retro task",
+			"round", roundID, "retro", retroKey, "err", err)
+		return
+	}
+	if err := s.DeleteIssue(ctx, SystemActor(), retroKey, false); err != nil {
+		s.log.WarnContext(ctx, "review quota skip: withdraw orphan retro task", "round", roundID, "retro", retroKey, "err", err)
+		return
+	}
+	s.log.InfoContext(ctx, "review quota skip: round settled elsewhere before skip; withdrew its retro task",
+		"round", roundID, "retro", retroKey)
 }
 
 // retroRoundMarker tags a retrospective review task with the review round it

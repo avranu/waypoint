@@ -1213,6 +1213,51 @@ func TestLowQuotaSkipRetroTaskFailsFallsBackToClaude(t *testing.T) {
 	}
 }
 
+// TestLowQuotaSkipRoundSettledElsewhereWithdrawsRetroTask settles the round
+// after the skip's pending check and before its guarded write (a trigger
+// fires when the retro task is filed). Nothing was skipped, so no
+// skipped_low_quota row is written and the retro task filed for it is
+// withdrawn rather than left to review a round that was not skipped.
+func TestLowQuotaSkipRoundSettledElsewhereWithdrawsRetroTask(t *testing.T) {
+	a, box := auditAPEnv(t)
+	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Settled under the skip", Agent: "claude"})
+	a.finish(first.Key)
+	a.grokPR(first.ID, 7, "fff333")
+	fiveReset := a.clockNow().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+		a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 87.0, fiveReset.UnixMilli(), "box"); err != nil {
+		t.Fatal(err)
+	}
+	a.stopWith("Ready to ship.")
+	roundID := a.step().reviewID.Int64
+	if _, err := a.s.db.W.Exec(fmt.Sprintf(`CREATE TRIGGER settle_round AFTER INSERT ON issues
+		WHEN NEW.title LIKE 'Retrospective adversarial review:%%'
+		BEGIN UPDATE work_log SET state = 'done' WHERE id = %d AND state = 'pending'; END`, roundID)); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(61 * time.Second)
+	a.endAudit(box, "failed")
+	a.tick(reviewAuditRecheck + time.Second)
+	a.s.Wait()
+
+	var skipRows, retros int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE round_id = ? AND strategy = ?`, roundID, QuotaStrategySkipped).Scan(&skipRows); err != nil {
+		t.Fatal(err)
+	}
+	if skipRows != 0 {
+		t.Fatalf("skipped_low_quota rows = %d, want 0 for a round settled elsewhere", skipRows)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM issues WHERE description LIKE ?`, "%"+retroRoundMarker(roundID)+"%").Scan(&retros); err != nil {
+		t.Fatal(err)
+	}
+	if retros != 0 {
+		t.Fatalf("retro tasks for round = %d, want 0 (withdrawn)", retros)
+	}
+	if ra, _ := a.roundAuditRow(roundID); strings.Contains(ra.note, quotaSkippedNote) {
+		t.Fatalf("round marked quota-skipped: %q", ra.note)
+	}
+}
+
 // TestLowQuotaSkipAfterClaudeReviewerLimitedCountsAsSkip: a Claude reviewer
 // that stops at a usage limit records mid-turn exhaustion, and the skip that
 // follows at low quota is recorded as its own skipped_low_quota row with the
