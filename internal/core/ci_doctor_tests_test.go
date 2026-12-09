@@ -850,6 +850,14 @@ func TestCIDoctorDuplicateNamesCiJobsUnmappedAndJSON(t *testing.T) {
 // latest failing task (for unreliable_job or OnePR) has no stored rows in
 // ci_test_runs, readDoctorTests falls back to reading that failing task's log.
 func TestCIDoctorLogFallbackWhenPassingHasEvidenceButFailingDoesNot(t *testing.T) {
+	t.Run("latest failures unrecorded", func(t *testing.T) { testCIDoctorLogFallback(t, false) })
+	// 3578.1: the latest failures have passing rows but no failing row
+	// (partial recording, a timeout after some tests passed): their stored
+	// rows don't say what failed, so their logs are still read.
+	t.Run("latest failures with passing rows only", func(t *testing.T) { testCIDoctorLogFallback(t, true) })
+}
+
+func testCIDoctorLogFallback(t *testing.T, latestPassRows bool) {
 	e, p, f := setupDoctorEvidenceEnv(t)
 	now := e.clockNow()
 	const repo, wf = "acme/app", "ci.yml"
@@ -882,6 +890,9 @@ func TestCIDoctorLogFallbackWhenPassingHasEvidenceButFailingDoesNot(t *testing.T
 			SHA: fmt.Sprintf("f%d", i), Branch: "feat", Event: "pull_request",
 			Status: "failure", Started: end.Add(-5 * time.Minute), Updated: end,
 		})
+		if latestPassRows && i == 4 {
+			seedDoctorTestEvidence(t, e, f.ID, repo, tid, fmt.Sprintf("f%d", i), "internal/core", "TestHealthy", "pass", end)
+		}
 	}
 	// Job 2 (OnePR #77): 4 passing runs with stored pass rows + 2 failing runs
 	// on PR #77 where earlier failing task 205 HAS a stored fail row (TestOld)
@@ -907,6 +918,9 @@ func TestCIDoctorLogFallbackWhenPassingHasEvidenceButFailingDoesNot(t *testing.T
 		})
 		if i == 5 {
 			seedDoctorTestEvidence(t, e, f.ID, repo, tid, "pr77sha", "internal/core", "TestOld", "fail", end)
+		}
+		if latestPassRows && i == 6 {
+			seedDoctorTestEvidence(t, e, f.ID, repo, tid, "pr77sha", "internal/core", "TestHealthy", "pass", end)
 		}
 	}
 
@@ -1200,7 +1214,10 @@ func TestCIDoctorOnePRAndCancelUnreliable(t *testing.T) {
 			t.Errorf("%s job_fails_with_pr missing TestPR88: %+v", name, d.Findings)
 		}
 		unIdx := slices.IndexFunc(d.Findings, func(f CIFinding) bool { return f.Kind == "unreliable_job" && strings.Contains(f.Title, name) })
-		if unIdx < 0 || strings.Contains(d.Findings[unIdx].Title, "TestPR88") || strings.Contains(d.Findings[unIdx].Detail, "Repeat failures") {
+		if unIdx < 0 {
+			t.Fatalf("%s has no unreliable_job finding: %+v", name, d.Findings)
+		}
+		if strings.Contains(d.Findings[unIdx].Title, "TestPR88") || strings.Contains(d.Findings[unIdx].Detail, "Repeat failures") {
 			t.Errorf("%s unreliable_job should not blame PR #88 test: %+v", name, d.Findings[unIdx])
 		}
 	}

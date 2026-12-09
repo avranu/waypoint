@@ -331,8 +331,8 @@ type CIDoctorJob struct {
 	LastBad int64 `json:"last_bad_run,omitempty"`
 	// Tests are the job's failing tests: for unreliable jobs with stored test
 	// evidence, repeat-failing tests (>= 3 own failing runs in the window,
-	// most frequent first, WP-2256); for OnePR jobs with stored evidence, the
-	// failing tests of that pull request's own failing runs; otherwise, the
+	// most frequent first, WP-2256); for OnePR jobs whose latest own failure
+	// has stored failing rows, that failure's failing tests; otherwise, the
 	// failing tests LastBad's log names.
 	Tests []string `json:"tests,omitempty"`
 	// RepeatTests is the stored-evidence detail behind Tests for unreliable
@@ -1531,7 +1531,7 @@ func (s *Service) readDoctorTests(ctx context.Context, actor *Actor, cl jobLogRe
 		if !now.IsZero() && s.db != nil && s.db.R != nil && len(fids) > 0 {
 			var res []*doctorRepoEvidence
 			var jk string
-			var hasEvidence, lfHasEvidence bool
+			var hasEvidence, lfHasFails bool
 			for _, fid := range fids {
 				rk := ciRepoKey(fid, j.Repo)
 				r := hist[rk]
@@ -1554,18 +1554,21 @@ func (s *Service) readDoctorTests(ctx context.Context, actor *Actor, cl jobLogRe
 				if re.jobsWithEvidence[jk] {
 					hasEvidence = true
 				}
-				if lf.task != 0 && lf.forge == fid && re.ev.tasks[lf.task] {
-					lfHasEvidence = true
+				// Only a stored failing row says what the latest failure
+				// was: a task with passing rows alone (partial recording, a
+				// timeout after some tests passed) still needs its log.
+				if lf.task != 0 && lf.forge == fid && re.ev.failTasks[lf.task] {
+					lfHasFails = true
 				}
 				res = append(res, re)
 			}
 			// For OnePR jobs, use stored evidence only when the latest own
-			// failure itself has stored rows (otherwise fall through to read
-			// its log, preserving WP-586). For unreliable jobs, use stored
-			// evidence across the window whenever the job has any.
+			// failure itself has stored failing rows (otherwise fall through
+			// to read its log, preserving WP-586). For unreliable jobs, use
+			// stored evidence across the window whenever the job has any.
 			useEvidence := hasEvidence
 			if j.OnePR > 0 {
-				useEvidence = lfHasEvidence
+				useEvidence = lfHasFails
 			}
 			if useEvidence {
 				minFails := doctorRepeatTestMin
@@ -1615,9 +1618,9 @@ func (s *Service) readDoctorTests(ctx context.Context, actor *Actor, cl jobLogRe
 					}
 					continue
 				}
-				// Stored evidence already covers the latest failing task (so
-				// < 3 filtering is authoritative); skip raw log fallback.
-				if lfHasEvidence {
+				// Stored failing rows already cover the latest failing task
+				// (so < 3 filtering is authoritative); skip raw log fallback.
+				if lfHasFails {
 					continue
 				}
 			}
@@ -1787,8 +1790,11 @@ func (s *Service) loadDoctorRepoEvidence(ctx context.Context, actor *Actor, r *c
 // minFails distinct failing runs and sorting by failure frequency descending.
 // Only tasks mapped to jobKey are counted (unmapped tasks are never guessed),
 // tasks excluded by fatesOf as not the job's own (conflicted stacks,
-// failed-after) are excluded, and OnePR jobs count only that PR's own failing
-// tasks.
+// failed-after) are excluded, and OnePR jobs count only the pull request's
+// latest own failure (lastFail), the run whose log WP-586 names: earlier own
+// failures may be of tests the pull request has since fixed.
+// readDoctorTests calls it for OnePR jobs only once lastFail has stored
+// failing rows.
 func doctorRepeatTests(res []*doctorRepoEvidence, j *CIDoctorJob, jobKey string, minFails int) []CIDoctorTest {
 	if len(res) == 0 {
 		return nil
@@ -1796,14 +1802,10 @@ func doctorRepeatTests(res []*doctorRepoEvidence, j *CIDoctorJob, jobKey string,
 	onePROnly := j.OnePR > 0
 	var allowTasks map[doctorTaskKey]bool
 	if onePROnly {
-		if j.lastFail.task != 0 && j.lastFail.forge != 0 {
-			allowTasks = map[doctorTaskKey]bool{{forge: j.lastFail.forge, task: j.lastFail.task}: true}
-		} else {
-			allowTasks = j.ownFailTasks
-		}
-		if len(allowTasks) == 0 {
+		if j.lastFail.task == 0 || j.lastFail.forge == 0 {
 			return nil
 		}
+		allowTasks = map[doctorTaskKey]bool{{forge: j.lastFail.forge, task: j.lastFail.task}: true}
 	}
 	counts := map[testKey]map[doctorTaskKey]bool{}
 	for _, re := range res {

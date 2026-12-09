@@ -286,17 +286,21 @@ type ciTestFailRun struct {
 }
 
 // ciRepoTestEvidence holds a repo's stored test evidence over a window:
-// which tasks have any stored test results, and every failing test run.
+// which tasks have any stored test results, which have a stored failing
+// result, and every failing test run. A task with only passing rows (partial
+// recording, or a timeout after some tests passed) is in tasks but not
+// failTasks: its stored rows don't say what failed.
 type ciRepoTestEvidence struct {
-	tasks map[int64]bool
-	fails []ciTestFailRun
+	tasks     map[int64]bool
+	failTasks map[int64]bool
+	fails     []ciTestFailRun
 }
 
 // ciRepoEvidence reads a repo's stored test evidence since `since` (unix ms),
 // querying the covering task index once and skipping ciTestsFailedTasksSQL
 // when the repo has no stored test runs in the window (WP-2256).
 func (s *Service) ciRepoEvidence(ctx context.Context, r ciRepoRef, since int64) (*ciRepoTestEvidence, error) {
-	ev := &ciRepoTestEvidence{tasks: map[int64]bool{}}
+	ev := &ciRepoTestEvidence{tasks: map[int64]bool{}, failTasks: map[int64]bool{}}
 	rows, err := s.db.R.QueryContext(ctx, ciTestsEvidenceTasksSQL, r.forge.ID, r.repo, since)
 	if err != nil {
 		return nil, err
@@ -327,6 +331,7 @@ func (s *Service) ciRepoEvidence(ctx context.Context, r ciRepoRef, since int64) 
 			return nil, err
 		}
 		ev.fails = append(ev.fails, f)
+		ev.failTasks[f.taskID] = true
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
