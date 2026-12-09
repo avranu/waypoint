@@ -7,6 +7,7 @@ import {
   ChevronDown,
   CirclePause,
   CircleSlash,
+  Cpu,
   FastForward,
   Hand,
   Hourglass,
@@ -23,15 +24,18 @@ import {
 } from 'lucide-react'
 import {
   autopilotQuery,
+  q,
   useAutopilotStep,
   useSetAutopilot,
   useTurnOffAutopilot,
   useStartAutopilotSession,
 } from '@/lib/queries'
 import {
+  autopilotModelLabel,
   openSessionBrief,
   stepBrief,
   stepLive,
+  type AutopilotModelOptions,
   type AutopilotOpenSession,
   type AutopilotOverview,
   type AutopilotProject,
@@ -43,7 +47,7 @@ import { relativeTime, plural } from '@/lib/format'
 import { AppLink } from '@/components/AppLink'
 import { IconButton } from '@/components/ui/button'
 import { Explainer } from '@/components/ui/help'
-import { Switch } from '@/components/ui/input'
+import { Select, Switch } from '@/components/ui/input'
 import { Badge, Empty, Section, Skeleton } from '@/components/ui/misc'
 import { toastError } from '@/components/ui/toast'
 import { Activity } from '@/components/autopilot/Activity'
@@ -66,6 +70,7 @@ export function useNow(active: boolean) {
 
 export function AutopilotTab({ filters }: HubTabProps) {
   const { data, isLoading, error } = useQuery({ ...autopilotQuery(), refetchInterval: 20_000 })
+  const models = useQuery(q.autopilotModels()).data
   const project = filters.project
   const [settings, setSettings] = useState<string | null>(null)
   const projects = useMemo(
@@ -94,6 +99,7 @@ export function AutopilotTab({ filters }: HubTabProps) {
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-end gap-2">
+        <ModelPicker data={data} models={models} />
         <SpendToggle data={data} />
         <IconButton
           label="Autopilot settings"
@@ -105,22 +111,22 @@ export function AutopilotTab({ filters }: HubTabProps) {
       </div>
       <Explainer id="autopilot" label="How autopilot works">
         <p>
-          <b>Autopilot</b> works through the queue in sessions of its own. In a project you turned
-          it on for, your runner starts Claude Code sessions in <b>tmux</b> on a machine where it is
-          online, each on the next task; when one has finished its task, Waypoint waits a minute
-          (the grace), then restarts it on the next. Your own sessions are left alone: one you
-          started, or typed in, is never cleared or restarted, though the review its ship asked for
-          still runs in it. <b>Start next task</b> hands one of yours to autopilot. Typing{' '}
-          <b>keep</b> or <b>/keep</b> in an autopilot session during the grace keeps it, with no
-          turn.
+          <b>Autopilot</b> works through the queue in sessions of its own. Pick which model picks up
+          tasks above (or per project in settings): a <b>T3 Code</b> thread (such as Gemini 4 Neon)
+          or <b>Claude Code</b> in <b>tmux</b> on a machine where your runner is online. Your own
+          sessions are left alone: one you started, or typed in, is never cleared or restarted,
+          though the review its ship asked for still runs in it. <b>Start next task</b> hands one of
+          yours to autopilot. Typing <b>keep</b> or <b>/keep</b> in an autopilot tmux session during
+          the grace keeps it, with no turn.
         </p>
         <p className="mt-1.5">
-          <b>Limits</b> pause it, and it resumes by itself: the last hour’s spend at list price, the
-          week’s quota running ahead of an even pace or past a ceiling, and the five-hour window
-          past its ceiling. While a quota limit pauses it you can turn the quota limits off for a
-          while; the hourly one still holds. <b>Merge wait</b> decides whether the next task waits
-          for the session’s unmerged pull request: only a task that builds on it (auto), always, or
-          never. Every finished task leaves a <b>summary</b> to read below.
+          <b>Limits</b> track quota across both <b>Claude Code</b> and <b>Antigravity / Gemini</b>,
+          showing each pool and their combined weekly pace, and pause autopilot on the active
+          model’s quota pool as well as the last hour’s spend at list price. While a quota limit
+          pauses it you can turn the quota limits off for a while; the hourly one still holds.{' '}
+          <b>Merge wait</b> decides whether the next task waits for the session’s unmerged pull
+          request: only a task that builds on it (auto), always, or never. Every finished task
+          leaves a <b>summary</b> to read below.
         </p>
         <p className="mt-1.5">
           <b>Use what’s left</b> spends the week’s quota before it resets: over the week’s last
@@ -136,6 +142,7 @@ export function AutopilotTab({ filters }: HubTabProps) {
         <Summaries project={project} unreviewed={data.unreviewed} className="order-2 xl:order-1" />
         <ProjectsSection
           projects={projects}
+          models={models}
           onAnywhere={(data.projects ?? []).filter((p) => p.enabled).length}
           now={now}
           onSettings={setSettings}
@@ -153,14 +160,73 @@ export function AutopilotTab({ filters }: HubTabProps) {
   )
 }
 
+function ModelPicker({
+  data,
+  models,
+}: {
+  data: AutopilotOverview
+  models?: AutopilotModelOptions
+}) {
+  const set = useSetAutopilot()
+  const current = data.effective.model || models?.default_model || 't3/antigravity/gemini-4-neon'
+  const known = !!models && [...models.t3, ...models.tmux].some((m) => m.value === current)
+  return (
+    <div
+      className="inline-flex h-8 max-w-full items-center gap-1.5 rounded-lg border border-line bg-panel pl-2.5 pr-1 text-[13px]"
+      title="Default model that picks up autopilot tasks (can also be overridden per project in settings)"
+    >
+      <Cpu className="size-3.5 shrink-0 text-muted" />
+      <span className="hidden text-muted sm:inline">Model</span>
+      <Select
+        id="autopilot-model-picker"
+        aria-label="Autopilot task model"
+        value={current}
+        disabled={set.isPending}
+        onChange={(e) =>
+          void set
+            .mutateAsync({ limits: { model: e.target.value }, merge: true })
+            .catch((err) => toastError(err))
+        }
+        className="!h-6 !border-0 !bg-transparent !py-0 !pl-1 !pr-2 text-[13px] font-medium focus:!ring-0"
+      >
+        {models ? (
+          <>
+            <optgroup label="Via T3 Code">
+              {models.t3.map((m) => (
+                <option key={m.value} value={m.value}>
+                  {m.label}
+                  {!m.available ? ' (no runner ready)' : ''}
+                </option>
+              ))}
+            </optgroup>
+            <optgroup label="Claude Code (tmux)">
+              {models.tmux.map((m) => (
+                <option key={m.value} value={m.value}>
+                  {m.label}
+                  {!m.available ? ' (no runner ready)' : ''}
+                </option>
+              ))}
+            </optgroup>
+            {!known && <option value={current}>{current}</option>}
+          </>
+        ) : (
+          <option value={current}>{autopilotModelLabel(current, models)}</option>
+        )}
+      </Select>
+    </div>
+  )
+}
+
 function ProjectsSection({
   projects,
+  models,
   onAnywhere,
   now,
   onSettings,
   className,
 }: {
   projects: AutopilotProject[]
+  models?: AutopilotModelOptions
   /** projects with autopilot on, counting those a project filter hides */
   onAnywhere: number
   now: number
@@ -202,7 +268,13 @@ function ProjectsSection({
       ) : (
         <ul className="divide-y divide-line">
           {projects.map((p) => (
-            <ProjectRow key={p.project_id} p={p} now={now} onSettings={onSettings} />
+            <ProjectRow
+              key={p.project_id}
+              p={p}
+              models={models}
+              now={now}
+              onSettings={onSettings}
+            />
           ))}
         </ul>
       )}
@@ -235,10 +307,12 @@ function ToneIcon({ tone }: { tone: RowTone }) {
 /** The project's own page and the Agents list share this row; the gear opens the settings dialog. */
 export function ProjectRow({
   p,
+  models,
   now,
   onSettings,
 }: {
   p: AutopilotProject
+  models?: AutopilotModelOptions
   now: number
   onSettings: (scope: string) => void
 }) {
@@ -256,6 +330,14 @@ export function ProjectRow({
           <span className={clsx('truncate text-[13px]', !p.enabled && 'text-muted')}>
             {p.project_name}
           </span>
+          {p.enabled && p.limits.model && (
+            <Badge
+              title={`Task model: ${autopilotModelLabel(p.limits.model, models)}`}
+              className="shrink-0"
+            >
+              {autopilotModelLabel(p.limits.model, models)}
+            </Badge>
+          )}
           {p.enabled && p.criteria && (
             <Badge title={`Only tasks ${p.criteria}`} className="shrink-0">
               criteria

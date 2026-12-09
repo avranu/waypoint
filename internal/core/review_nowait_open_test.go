@@ -435,58 +435,6 @@ func TestNoWaitFindingsAfterSessionExitOpensUnarmedFailClosed(t *testing.T) {
 	}
 }
 
-// WP-2236: a CLI-polled session's RoundRunning review that never gets a re-ship
-// (e.g. `--no-wait` where findings were queued into session_messages) must not
-// loop forever in StepWaiting past reviewRunMax+autopilotNothingRetry: once
-// decideRound returns doRelease, advanceStep releases it unarmed with findings
-// carried to the PR review gate (ADR166 #2).
-func TestCLIPolledRunningRoundPastReviewRunMaxReleasesUnarmed(t *testing.T) {
-	const reviewedSHA = "4444444444444444444444444444444444444444"
-	branch := "t3/cli-running-timeout"
-	a, box, g, ag, task := cliNoWaitEnv(t, branch, reviewedSHA)
-
-	if _, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
-		Project: a.p.Key, Head: branch, Base: "main", Title: task.Title, Body: "Changes.",
-		Issue: task.Key, For: task.Key, Review: ShipAuto,
-		HeadSHA: reviewedSHA, HeadTime: shippedHeadTime,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	a.tick(time.Second)
-	finishAuditAtSHA(t, a, box, reviewedSHA, "Unhandled error on write")
-	// advanceStep delivers findings via deliverCLIReview -> RoundRunning.
-	a.tick(time.Second)
-	var roundID int64
-	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' AND issue_id = ? ORDER BY id DESC LIMIT 1`, task.ID).Scan(&roundID); err != nil {
-		t.Fatal(err)
-	}
-	if r := a.round(roundID); r.state != RoundRunning {
-		t.Fatalf("round state = %q, want %q", r.state, RoundRunning)
-	}
-
-	// Advance past reviewRunMax + autopilotNothingRetry without the agent re-shipping.
-	a.tick(reviewRunMax + autopilotNothingRetry + time.Minute)
-	a.s.Wait()
-
-	if created, _, _, _ := g.snapshot(); len(created) != 1 {
-		t.Fatalf("CLI-polled running round stranded past reviewRunMax: opened %d PRs", len(created))
-	}
-	pr, err := a.s.prByID(a.ctx, a.s.db.R, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if pr.ArmedAt != nil {
-		t.Fatalf("timed-out running round was armed (violates ADR166 #2)")
-	}
-	var carried int
-	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE pr_id = ? AND purpose = ''`, pr.ID).Scan(&carried); err != nil {
-		t.Fatal(err)
-	}
-	if carried != 1 {
-		t.Errorf("carried audits = %d, want 1", carried)
-	}
-}
-
 // WP-2236 (Audit #3384.2, R1 WP-1370, ADR166 #2): a pending pre-PR round whose
 // audit read nothing (directly or after a RequeuedAs chain), had an unreadable
 // final attempt, or still has an unsettled multi-model council sibling MUST

@@ -36,6 +36,8 @@ func init() {
 			run: cmdAutopilotSet},
 		{name: "reviewer", args: "[--brief]", summary: "who can review a round (for --review-model), or --brief: the default reviewer's brief, to edit for --review-text-file",
 			examples: []string{"wp autopilot reviewer", "wp autopilot reviewer --brief > brief.md"}, run: cmdAutopilotReviewer},
+		{name: "models", args: "", summary: "list selectable models for autopilot tasks (for --model)",
+			examples: []string{"wp autopilot models"}, run: cmdAutopilotModels},
 		{name: "summaries", args: "[--all] [-p PROJECT] [--limit N]", summary: "what agents said after finishing their tasks: the ones you haven't read, or --all",
 			examples: []string{"wp autopilot summaries", "wp autopilot summaries --all -p APP"}, run: cmdAutopilotSummaries},
 		{name: "reviewed", args: "ID… | --all [-p PROJECT]", summary: "mark summaries read (--unread: unread again)", examples: []string{"wp autopilot reviewed 12 13", "wp autopilot reviewed --all"}, run: cmdAutopilotReviewed},
@@ -78,6 +80,8 @@ type apLimits struct {
 	// Use what's left at the week's end (WP-262): your defaults only.
 	SpendLeft   *bool `json:"spend_left,omitempty"`
 	SpendAtOnce *int  `json:"spend_at_once,omitempty"`
+	// Model: who picks up autopilot's own tasks (WP-2241).
+	Model *string `json:"model,omitempty"`
 }
 
 // apSpend is the week's-end plan (WP-262).
@@ -127,13 +131,26 @@ type apOverview struct {
 		Steps      []apStep `json:"steps"`
 	} `json:"projects"`
 	Meter struct {
-		HourlyUSD     float64  `json:"hourly_usd"`
-		WeekPercent   *float64 `json:"week_percent"`
-		WeekEven      *float64 `json:"week_even"`
-		WeekCap       *float64 `json:"week_cap"`
-		FiveHour      *float64 `json:"five_hour_percent"`
-		QuotaUnknown  bool     `json:"quota_unknown"`
-		PausedBecause string   `json:"paused_because"`
+		HourlyUSD           float64  `json:"hourly_usd"`
+		ActivePool          string   `json:"active_pool"`
+		WeekPercent         *float64 `json:"week_percent"`
+		WeekEven            *float64 `json:"week_even"`
+		WeekCap             *float64 `json:"week_cap"`
+		FiveHour            *float64 `json:"five_hour_percent"`
+		QuotaUnknown        bool     `json:"quota_unknown"`
+		PausedBecause       string   `json:"paused_because"`
+		CombinedWeekPercent *float64 `json:"combined_week_percent"`
+		CombinedWeekEven    *float64 `json:"combined_week_even"`
+		CombinedPoolCount   int      `json:"combined_pool_count"`
+		Pools               []struct {
+			Pool        string   `json:"pool"`
+			Label       string   `json:"label"`
+			Active      bool     `json:"active"`
+			WeekPercent *float64 `json:"week_percent"`
+			WeekEven    *float64 `json:"week_even"`
+			WeekCap     *float64 `json:"week_cap"`
+			FiveHour    *float64 `json:"five_hour_percent"`
+		} `json:"pools"`
 	} `json:"meter"`
 	Unreviewed int      `json:"unreviewed"`
 	Spend      *apSpend `json:"spend"`
@@ -178,8 +195,12 @@ func (l apLimits) String() string {
 	if l.Deferred != nil && !*l.Deferred {
 		review += " · deferred off"
 	}
-	return fmt.Sprintf("hourly $%s · week +%s ahead, max %s, 100%% for the last %s · five hours %s · merge %s · grace %ds · review %s",
-		strings.TrimSuffix(f(l.MaxHourlyUSD, ""), ""), f(l.WeekAhead, " pts"), f(l.WeekMax, "%"), f(l.WeekEndHours, " h"), f(l.FiveHourMax, "%"), merge, grace, review)
+	model := ""
+	if l.Model != nil && strings.TrimSpace(*l.Model) != "" {
+		model = "model " + *l.Model + " · "
+	}
+	return fmt.Sprintf("%shourly $%s · week +%s ahead, max %s, 100%% for the last %s · five hours %s · merge %s · grace %ds · review %s",
+		model, strings.TrimSuffix(f(l.MaxHourlyUSD, ""), ""), f(l.WeekAhead, " pts"), f(l.WeekMax, "%"), f(l.WeekEndHours, " h"), f(l.FiveHourMax, "%"), merge, grace, review)
 }
 
 func cmdAutopilot(c *cli, args []string) error {
@@ -208,7 +229,9 @@ func autopilotText(o *apOverview) string {
 	var b strings.Builder
 	m := o.Meter
 	fmt.Fprintf(&b, "Last hour: $%.2f", m.HourlyUSD)
-	if m.WeekPercent != nil && m.WeekEven != nil {
+	if m.CombinedPoolCount >= 2 && m.CombinedWeekPercent != nil && m.CombinedWeekEven != nil {
+		fmt.Fprintf(&b, " · combined week %.0f%% across %d pools (even pace %.0f%%)", *m.CombinedWeekPercent, m.CombinedPoolCount, *m.CombinedWeekEven)
+	} else if m.WeekPercent != nil && m.WeekEven != nil {
 		fmt.Fprintf(&b, " · week %.0f%% (even pace %.0f%%", *m.WeekPercent, *m.WeekEven)
 		if m.WeekCap != nil {
 			fmt.Fprintf(&b, ", pauses at %.0f%%", *m.WeekCap)
@@ -217,10 +240,32 @@ func autopilotText(o *apOverview) string {
 	} else if m.QuotaUnknown {
 		b.WriteString(" · week: no recent quota reading")
 	}
-	if m.FiveHour != nil {
+	if m.CombinedPoolCount < 2 && m.FiveHour != nil {
 		fmt.Fprintf(&b, " · five hours %.0f%%", *m.FiveHour)
 	}
 	b.WriteString("\n")
+	if len(m.Pools) > 0 {
+		for _, p := range m.Pools {
+			mark := "  "
+			if p.Active {
+				mark = "* "
+			}
+			fmt.Fprintf(&b, "%s%s:", mark, p.Label)
+			if p.WeekPercent != nil && p.WeekEven != nil {
+				fmt.Fprintf(&b, " week %.0f%% (even %.0f%%", *p.WeekPercent, *p.WeekEven)
+				if p.WeekCap != nil {
+					fmt.Fprintf(&b, ", cap %.0f%%", *p.WeekCap)
+				}
+				b.WriteString(")")
+			} else {
+				b.WriteString(" week –")
+			}
+			if p.FiveHour != nil {
+				fmt.Fprintf(&b, " · 5h %.0f%%", *p.FiveHour)
+			}
+			b.WriteString("\n")
+		}
+	}
 	if m.PausedBecause != "" {
 		fmt.Fprintf(&b, "Paused by your defaults now: %s.\n", m.PausedBecause)
 	}
@@ -391,6 +436,7 @@ func cmdAutopilotSet(c *cli, args []string) error {
 	days := fs.String("days", "", "only start tasks on these days: `mon-fri`, sat,sun (all: off)")
 	spendLeft := fs.String("spend-left", "", "`on`: over the week's last --week-end hours, start sessions past --at-once so the week's quota is used by its reset; off (with --defaults)")
 	spendAtOnce := fs.Int("spend-at-once", 0, "while it uses what's left, run at most `N` autopilot sessions across your projects (1-20, default 3; with --defaults)")
+	model := fs.String("model", "", "which model picks up autopilot tasks: `t3/antigravity/gemini-4-neon`, claude, claude/sonnet, … (wp autopilot models lists them)")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -455,6 +501,8 @@ func cmdAutopilotSet(c *cli, args []string) error {
 			lim["spend_left"] = *spendLeft == "on"
 		case "spend-at-once":
 			lim["spend_at_once"] = *spendAtOnce
+		case "model":
+			lim["model"] = *model
 		}
 	})
 	for name, v := range map[string]string{"approved": *approved, "planned": *planned, "spend-left": *spendLeft, "deferred": *deferred} {
@@ -476,7 +524,7 @@ func cmdAutopilotSet(c *cli, args []string) error {
 		lim["review_text"] = text
 	}
 	if len(lim) == 0 && !*reset {
-		return c.usage("set what? limits (--max-hourly, --week-ahead, --week-max, --week-end, --five-hour, --merge, --merge-wait, --grace, --deferred, --review, --review-prompt, --review-skip, --review-text-file, --review-model), " +
+		return c.usage("set what? limits (--model, --max-hourly, --week-ahead, --week-max, --week-end, --five-hour, --merge, --merge-wait, --grace, --deferred, --review, --review-prompt, --review-skip, --review-text-file, --review-model), " +
 			"which tasks (--priority, --due-within, --approved, --planned, --query), pace (--per-hour, --per-day, --spacing, --at-once, --hours, --days), " +
 			"the week's end (--defaults --spend-left, --spend-at-once) or --reset")
 	}
@@ -569,6 +617,57 @@ func cmdAutopilotReviewer(c *cli, args []string) error {
 		group("Behind the LLM gateway", o.Gateway, "no gateway set up")
 		group("On your runners", o.Runners, "no signed-in coding-agent CLI on your runners")
 		fmt.Fprintf(&b, "Set one: wp autopilot set --defaults --review-model VALUE (any cli/model works). The reviewer's brief: wp autopilot reviewer --brief > brief.md, edit it, wp autopilot set --defaults --review-text-file brief.md (at most %d characters).", o.MaxText)
+		return b.String()
+	})
+}
+
+// cmdAutopilotModels lists what --model takes for autopilot's own sessions (WP-2241).
+func cmdAutopilotModels(c *cli, args []string) error {
+	fs := c.flags()
+	pos, err := c.parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return c.usage("unexpected %q", joinArgs(pos))
+	}
+	raw, err := c.call("GET", "/api/v1/autopilot/models", nil)
+	if err != nil {
+		return err
+	}
+	return c.emit(raw, func() string {
+		type option struct {
+			Value     string `json:"value"`
+			Label     string `json:"label"`
+			Note      string `json:"note"`
+			Available bool   `json:"available"`
+		}
+		var o struct {
+			DefaultModel string   `json:"default_model"`
+			T3           []option `json:"t3"`
+			Tmux         []option `json:"tmux"`
+		}
+		if json.Unmarshal(raw, &o) != nil {
+			return string(raw)
+		}
+		var b strings.Builder
+		group := func(name string, opts []option) {
+			fmt.Fprintf(&b, "%s:\n", name)
+			for _, x := range opts {
+				avail := "no runner ready"
+				if x.Available {
+					avail = "ready"
+				}
+				def := ""
+				if x.Value == o.DefaultModel {
+					def = " [default]"
+				}
+				fmt.Fprintf(&b, "  %-42s %s (%s · %s)%s\n", x.Value, x.Label, x.Note, avail, def)
+			}
+		}
+		group("Via T3 Code", o.T3)
+		group("Claude Code (tmux)", o.Tmux)
+		b.WriteString("Set one: wp autopilot set --defaults --model VALUE (or -p PROJECT --model VALUE).")
 		return b.String()
 	})
 }

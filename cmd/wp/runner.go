@@ -1290,6 +1290,7 @@ func (p *runnerProc) syncUsage(ctx context.Context) {
 				}
 			}
 		}
+		syncAntigravityQuota(ctx, p.c, 0)
 		if !sleepCtx(ctx, every) {
 			return
 		}
