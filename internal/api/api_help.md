@@ -1212,11 +1212,16 @@ an agent). Only the owner's work runs on a runner. Jobs: `command`, `apply`, `ag
         that it doesn't list in running are failed as lost. server_version is the server's
         version: a runner on a release build that differs replaces its binary at once
         (/cli/wp-OS-ARCH, checked against /cli/SHA256SUMS), restarts on it when no job
-        is running, and takes no new jobs after waiting 15 minutes for that
+        is running, and takes no new jobs after waiting 15 minutes for that.
+        404 {"error":"runner not found","code":"runner_removed"} when the runner row was
+        deleted or belongs to another user (distinguished from proxy 404s)
     POST /runner/jobs/{id}/log   {offset, text} → {size, cancel, truncated}
         append output; offset (bytes) makes a resent chunk harmless; 1 MB kept per job;
-        cancel true = stop the job
+        cancel true = stop the job; 404 {"error":"job not found","code":"runner_job_not_found"}
+        when the job is absent or belongs to another user
     POST /runner/jobs/{id}/finish  {state: done|failed|cancelled, exit_code, result, error}
+        404 {"error":"job not found","code":"runner_job_not_found"} when the job is absent
+        or belongs to another user
     POST /runner/jobs/{id}/gateway  multipart/form-data: prompt (text), repo (the checkout as
         .tar.gz, up to the gateway's limit: 20 MiB, or what its key says; a proxy in front
         of Waypoint should allow that plus about 2 MB) → the task. An audit job whose model is gateway/…: Waypoint

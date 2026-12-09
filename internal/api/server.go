@@ -542,6 +542,8 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		status, msg = statusClientClosed, "the request was cancelled"
 	case errors.As(err, &ie):
 		status, msg = http.StatusBadRequest, ie.Msg
+	case errors.Is(err, core.ErrRunnerRemoved), errors.Is(err, core.ErrRunnerJobNotFound):
+		status, msg = http.StatusNotFound, err.Error()
 	case errors.Is(err, core.ErrNotFound):
 		status, msg = http.StatusNotFound, err.Error()
 	case errors.Is(err, core.ErrUnauthorized):
@@ -574,6 +576,10 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	}
 	body := map[string]string{"error": msg}
 	switch {
+	case errors.Is(err, core.ErrRunnerRemoved):
+		body["code"] = "runner_removed"
+	case errors.Is(err, core.ErrRunnerJobNotFound):
+		body["code"] = "runner_job_not_found"
 	case errors.Is(err, core.ErrReauth):
 		body["code"] = "reauth"
 	case errors.Is(err, core.ErrTranscriptQuota), errors.Is(err, core.ErrTranscriptDiskLow):

@@ -12,6 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -839,11 +840,17 @@ func (s *Service) ListRunnerJobs(ctx context.Context, actor *Actor, f RunnerJobF
 	return out, rows.Err()
 }
 
+// ErrRunnerJobNotFound means the runner job does not exist for the caller.
+// Mapped to HTTP 404 with code "runner_job_not_found" so runner log uploads
+// and finish reports can distinguish a gone job from a transient proxy 404
+// (WP-2227).
+var ErrRunnerJobNotFound = kernel.NotFound("job")
+
 // runnerJobFor loads a job a runner reports on, which must be the caller's.
 func (s *Service) runnerJobFor(ctx context.Context, q queryer, actor *Actor, id int64) (owner int64, state string, size int64, cancel bool, kind string, err error) {
 	err = q.QueryRowContext(ctx, `SELECT owner_id, state, log_size, cancel_requested, kind FROM runner_jobs WHERE id = ?`, id).Scan(&owner, &state, &size, &cancel, &kind)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && owner != actor.User.ID) {
-		return 0, "", 0, false, "", notFound("job")
+		return 0, "", 0, false, "", ErrRunnerJobNotFound
 	}
 	return
 }
