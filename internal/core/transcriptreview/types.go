@@ -50,10 +50,14 @@ type Event struct {
 	FileKind string    // "code", "test", "docs", "config"
 	Command  string    // shell command for test_run/command/tool_error
 	Failed   bool      // true when a test run or tool command failed
-	Omitted  int       // for KindOmitted: how many edit/test events are left out here
-	FailedBy string    // brief reason/marker when Failed is true
-	Text     string    // reasoning/assistant excerpt or error excerpt
-	Source   string    // harness format ("claude", "antigravity", "codex", "opencode")
+	// Unsettled marks a test run whose result the transcript never showed
+	// (none arrived, or the call gave way in the bounded pending table): its
+	// outcome is unknown, so it is neither red nor green.
+	Unsettled bool
+	Omitted   int    // for KindOmitted: how many edit/test events are left out here
+	FailedBy  string // brief reason/marker when Failed is true
+	Text      string // reasoning/assistant excerpt or error excerpt
+	Source    string // harness format ("claude", "antigravity", "codex", "opencode")
 }
 
 // ParseOptions scopes streaming transcript parsing to an optional time window.
@@ -66,16 +70,18 @@ type ParseOptions struct {
 // TDDAnalysis is the deterministic result of inspecting the chronological
 // edit and test-execution timeline in a session transcript.
 type TDDAnalysis struct {
-	Status                string `json:"status"`
-	HasTranscript         bool   `json:"has_transcript"`
-	CodeEdits             int    `json:"code_edits"`
-	TestEdits             int    `json:"test_edits"`
-	TestRuns              int    `json:"test_runs"`
-	FailedTestRuns        int    `json:"failed_test_runs"`
-	PassedTestRuns        int    `json:"passed_test_runs"`
-	RedBeforeGreen        bool   `json:"red_before_green"`
-	TestEditedBeforeCode  bool   `json:"test_edited_before_code"`
-	ConsideredFailureMode bool   `json:"considered_failure_mode"`
+	Status         string `json:"status"`
+	HasTranscript  bool   `json:"has_transcript"`
+	CodeEdits      int    `json:"code_edits"`
+	TestEdits      int    `json:"test_edits"`
+	TestRuns       int    `json:"test_runs"`
+	FailedTestRuns int    `json:"failed_test_runs"`
+	PassedTestRuns int    `json:"passed_test_runs"`
+	// UnsettledTestRuns counts test runs with no result in the transcript.
+	UnsettledTestRuns     int  `json:"unsettled_test_runs,omitempty"`
+	RedBeforeGreen        bool `json:"red_before_green"`
+	TestEditedBeforeCode  bool `json:"test_edited_before_code"`
+	ConsideredFailureMode bool `json:"considered_failure_mode"`
 	// OmittedEvents counts the edit/test events of a session too long to keep
 	// whole: its start and end are kept, and this many from the middle are not.
 	OmittedEvents int      `json:"omitted_events,omitempty"`

@@ -23,7 +23,7 @@ const (
 	maxErrorRunes        = 300
 	maxEditTestEvents    = 4000 // kept edit/test events: the session's first maxHeadEditTest, then its latest
 	maxHeadEditTest      = 1000
-	maxPendingCommands   = 256
+	maxPendingCalls      = 256
 	maxHeadReasoning     = 16
 	maxMiddleSignalTurns = 80
 	maxTailReasoning     = 32
@@ -64,11 +64,10 @@ var (
 func ParseEvents(r io.Reader, opts ParseOptions) ([]Event, error) {
 	br := bufio.NewReaderSize(r, 64<<10)
 	p := &streamParser{
-		opts:            opts,
-		pendingTools:    map[string][]*Event{},
-		pendingCommands: map[string]Event{},
-		seenAgySteps:    map[int]bool{},
-		ocMsgRoles:      map[string]string{},
+		opts:         opts,
+		pending:      newPendingCalls(),
+		seenAgySteps: map[int]bool{},
+		ocMsgRoles:   map[string]string{},
 	}
 	for {
 		line, err := readBoundedLine(br, maxParseLineBytes)
@@ -129,21 +128,19 @@ type streamParser struct {
 	// Edits and test runs: the first maxHeadEditTest, then a sliding tail of
 	// the latest; omittedCore counts those that slid out of the tail. They are
 	// pointers so a pending result can still settle one wherever it is kept.
-	headCore        []*Event
-	tailCore        []*Event
-	omittedCore     int
-	toolErrors      []Event // bounded sliding tail of failed non-test shell commands
-	headReason      []Event
-	midReason       []Event
-	tailReason      []Event
-	pendingTools    map[string][]*Event // tool_use_id / call_id -> its edit/test events
-	pendingCommands map[string]Event    // tool_use_id / call_id -> in-flight plain shell command
-	seenAgySteps    map[int]bool
-	ocMsgRoles      map[string]string // opencode message_id -> role
-	agyPending      *Event            // active Antigravity test command
-	agyPendingCmd   *Event            // active Antigravity plain shell command
-	cwd             string            // the session's working directory, when its records say
-	shell           transcript.ShellSession
+	headCore     []*Event
+	tailCore     []*Event
+	omittedCore  int
+	toolErrors   []Event // bounded sliding tail of failed non-test shell commands
+	headReason   []Event
+	midReason    []Event
+	tailReason   []Event
+	pending      pendingCalls // tool_use_id / call_id -> the call awaiting its result
+	seenAgySteps map[int]bool
+	ocMsgRoles   map[string]string // opencode message_id -> role
+	agyActive    *pendingCall      // the Antigravity command awaiting its COMMAND_STATUS
+	cwd          string            // the session's working directory, when its records say
+	shell        transcript.ShellSession
 }
 
 func (p *streamParser) effectiveAt(atMS int64) int64 {
@@ -225,6 +222,10 @@ func (p *streamParser) addToolError(ev Event) {
 }
 
 func (p *streamParser) finalize() []Event {
+	// Calls whose results never came are unknown, not passed.
+	p.pending.drain()
+	settleUnknown(p.agyActive)
+	p.agyActive = nil
 	// Merge core events, recent failed commands, and retained reasoning events
 	// back into chronological Seq order.
 	all := make([]Event, 0, len(p.headCore)+len(p.tailCore)+1+len(p.toolErrors)+len(p.headReason)+len(p.midReason)+len(p.tailReason))
@@ -387,7 +388,7 @@ func (p *streamParser) parseAntigravity(env rawEnvelope) {
 	at := p.effectiveAt(parseTimestampMS(firstNonEmpty(env.CreatedAt, env.Timestamp)))
 	// Always handle terminal COMMAND_STATUS for pending commands even near window boundary.
 	isCmdStatus := env.Type == "COMMAND_STATUS" || env.ExitCode != nil || strings.EqualFold(env.Status, "ERROR") || env.Error != ""
-	if isCmdStatus && (p.agyPending != nil || p.agyPendingCmd != nil) {
+	if isCmdStatus && p.agyActive != nil {
 		st := strings.ToUpper(strings.TrimSpace(env.Status))
 		terminal := st == "DONE" || st == "ERROR" || st == "FAILED" || st == "CANCELLED" || st == "COMPLETED" || env.ExitCode != nil || env.Error != ""
 		if terminal {
@@ -399,23 +400,8 @@ func (p *streamParser) parseAntigravity(env rawEnvelope) {
 				// does (audit 3780.11).
 				failed = outputIndicatesFailure(outText, env.ExitCode != nil)
 			}
-			if p.agyPending != nil {
-				if failed {
-					p.agyPending.Failed = true
-					p.agyPending.FailedBy = failureSummary(outText, env.ExitCode)
-				}
-				p.agyPending = nil
-			} else if p.agyPendingCmd != nil {
-				if failed {
-					ev := *p.agyPendingCmd
-					ev.Kind = KindToolError
-					ev.Failed = true
-					ev.FailedBy = failureSummary(outText, env.ExitCode)
-					ev.Text = clipRunes(outText, maxErrorRunes)
-					p.addToolError(ev)
-				}
-				p.agyPendingCmd = nil
-			}
+			p.settle(p.agyActive, failed, failureSummary(outText, env.ExitCode), outText)
+			p.agyActive = nil
 		}
 		if env.Type == "COMMAND_STATUS" {
 			return
@@ -443,10 +429,17 @@ func (p *streamParser) parseAntigravity(env rawEnvelope) {
 	for _, tc := range env.ToolCalls {
 		rawArgs, _ := json.Marshal(tc.Args)
 		core, cmd := p.recordToolUse("antigravity", at, "", tc.Name, rawArgs, true)
+		var next *pendingCall
 		if n := len(core); n > 0 && core[n-1].Kind == KindTestRun {
-			p.agyPending, p.agyPendingCmd = core[n-1], nil
+			next = &pendingCall{core: core[n-1:]}
 		} else if cmd != nil {
-			p.agyPending, p.agyPendingCmd = nil, cmd
+			next = &pendingCall{cmd: cmd}
+		}
+		if next != nil {
+			// Antigravity reports one command at a time: one started before
+			// the last reported has no status of its own and stays unknown.
+			settleUnknown(p.agyActive)
+			p.agyActive = next
 		}
 	}
 }
@@ -552,22 +545,13 @@ func (p *streamParser) parseOpenCode(env rawEnvelope) {
 		// failure is settled here, plain shell commands included (PR #756).
 		core, cmd := p.recordToolUse("opencode", at, "", part.Tool, part.State.Input, false)
 		outText := strings.TrimSpace(firstNonEmpty(part.State.Error, part.State.Output))
-		failed := strings.EqualFold(part.State.Status, "error") || strings.EqualFold(part.State.Status, "failed") || part.State.Error != "" || outputIndicatesFailure(outText, false)
-		if !failed {
+		if st := strings.ToLower(strings.TrimSpace(part.State.Status)); st == "pending" || st == "running" {
+			// A part saved before its tool finished holds no result.
+			settleUnknown(&pendingCall{core: core})
 			return
 		}
-		for _, ev := range core {
-			ev.Failed = true
-			ev.FailedBy = failureSummary(outText, nil)
-		}
-		if cmd != nil {
-			ev := *cmd
-			ev.Kind = KindToolError
-			ev.Failed = true
-			ev.FailedBy = failureSummary(outText, nil)
-			ev.Text = clipRunes(outText, maxErrorRunes)
-			p.addToolError(ev)
-		}
+		failed := strings.EqualFold(part.State.Status, "error") || strings.EqualFold(part.State.Status, "failed") || part.State.Error != "" || outputIndicatesFailure(outText, false)
+		p.settle(&pendingCall{core: core, cmd: cmd}, failed, failureSummary(outText, nil), outText)
 	}
 }
 
@@ -575,7 +559,7 @@ func (p *streamParser) parseOpenCode(env rawEnvelope) {
 // in order; cmd is a plain shell command (no edit, no test run) that has no
 // call id to settle it by, for the caller to settle from the result it holds
 // (Antigravity's next COMMAND_STATUS, OpenCode's part). A plain command with
-// a call id waits in pendingCommands instead.
+// a call id waits in the pending-call table instead.
 func (p *streamParser) recordToolUse(source string, atMS int64, callID, toolName string, rawInput json.RawMessage, unquoteAgy bool) (core []*Event, cmd *Event) {
 	norm := strings.ToLower(strings.TrimSpace(toolName))
 	var input map[string]any
@@ -589,7 +573,7 @@ func (p *streamParser) recordToolUse(source string, atMS int64, callID, toolName
 	}
 	pend := func() {
 		if callID != "" && len(core) > 0 {
-			p.pendingTools[callID] = core
+			p.pending.add(&pendingCall{id: callID, core: core})
 		}
 	}
 
@@ -650,7 +634,7 @@ func (p *streamParser) recordToolUse(source string, atMS int64, callID, toolName
 		// as done, since the failure is the tests'.
 		if e := p.addCore(Event{AtMS: atMS, Kind: KindTestRun, Command: clipped, Source: source}); e != nil {
 			if callID != "" {
-				p.pendingTools[callID] = []*Event{e}
+				p.pending.add(&pendingCall{id: callID, core: []*Event{e}})
 			}
 			return append(edits, e), nil
 		}
@@ -672,10 +656,7 @@ func (p *streamParser) recordToolUse(source string, atMS int64, callID, toolName
 	if callID == "" {
 		return nil, &ev
 	}
-	if len(p.pendingCommands) >= maxPendingCommands {
-		clear(p.pendingCommands)
-	}
-	p.pendingCommands[callID] = ev
+	p.pending.add(&pendingCall{id: callID, cmd: &ev})
 	return nil, nil
 }
 
@@ -740,37 +721,32 @@ func (p *streamParser) applyToolResult(callID string, isErr, explicitExitKnown b
 	if callID == "" {
 		return
 	}
-	if cmdEv, ok := p.pendingCommands[callID]; ok {
-		delete(p.pendingCommands, callID)
-		failed := isErr
-		if !failed {
-			failed = outputIndicatesFailure(text, explicitExitKnown)
-		}
-		if failed {
-			cmdEv.Kind = KindToolError
-			cmdEv.Failed = true
-			cmdEv.FailedBy = failureSummary(text, nil)
-			cmdEv.Text = clipRunes(strings.TrimSpace(text), maxErrorRunes)
-			p.addToolError(cmdEv)
-		}
+	c, ok := p.pending.take(callID)
+	if !ok {
 		return
 	}
-	events, ok := p.pendingTools[callID]
-	if !ok || len(events) == 0 {
+	failed := isErr || outputIndicatesFailure(text, explicitExitKnown)
+	p.settle(c, failed, failureSummary(text, nil), text)
+}
+
+// settle records a call's result, the one way every harness does: a failed
+// call marks its edit/test events failed, and a failed plain command becomes
+// a tool error. A call that didn't fail leaves its events as made and passed.
+func (p *streamParser) settle(c *pendingCall, failed bool, summary, text string) {
+	if c == nil || !failed {
 		return
 	}
-	delete(p.pendingTools, callID)
-	failed := isErr
-	if !failed {
-		failed = outputIndicatesFailure(text, explicitExitKnown)
-	}
-	if !failed {
-		return
-	}
-	sum := failureSummary(text, nil)
-	for _, ev := range events {
+	for _, ev := range c.core {
 		ev.Failed = true
-		ev.FailedBy = sum
+		ev.FailedBy = summary
+	}
+	if c.cmd != nil {
+		ev := *c.cmd
+		ev.Kind = KindToolError
+		ev.Failed = true
+		ev.FailedBy = summary
+		ev.Text = clipRunes(strings.TrimSpace(text), maxErrorRunes)
+		p.addToolError(ev)
 	}
 }
 

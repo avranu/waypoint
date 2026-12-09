@@ -108,6 +108,12 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 			}
 		case KindTestRun:
 			out.TestRuns++
+			if ev.Unsettled {
+				// No result in the transcript: neither red nor green.
+				out.UnsettledTestRuns++
+				timeline = append(timeline, fmt.Sprintf("[%d] Test: %s -> no result", ev.Seq, ev.Command))
+				continue
+			}
 			if ev.Failed {
 				out.FailedTestRuns++
 				// Only count a failing test run as a red phase once a test file
@@ -152,6 +158,12 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 		out.Status = StatusUnavailable
 		out.Summary = fmt.Sprintf("No red-before-green cycle in the parsed events, but %d event(s) were omitted from the middle of a long session, so TDD can't be judged.",
 			out.OmittedEvents)
+	case out.UnsettledTestRuns > 0:
+		// A run the transcript holds no result for may have been the red or
+		// the green phase, so the absence of a cycle proves nothing.
+		out.Status = StatusUnavailable
+		out.Summary = fmt.Sprintf("No red-before-green cycle in the parsed events, but %d test run(s) have no result in the transcript, so TDD can't be judged.",
+			out.UnsettledTestRuns)
 	case out.TestRuns == 0:
 		out.Status = StatusNoTestsRun
 		out.Summary = fmt.Sprintf("Production code was edited (%d edit(s) across %d file(s)) with no test command execution observed in the session transcript.",

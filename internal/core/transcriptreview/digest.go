@@ -52,9 +52,9 @@ func BuildDigest(events []Event, tdd TDDAnalysis, maxBytes int) Digest {
 func renderDigest(events []Event, tdd TDDAnalysis, maxBytes int) string {
 	// 1. Header + timeline section.
 	var headSec strings.Builder
-	fmt.Fprintf(&headSec, "TDD status: %s\nSummary: %s\nCounts: code_edits=%d, test_edits=%d, test_runs=%d (failed=%d, passed=%d), test_edited_before_code=%t, red_before_green=%t, considered_failure_mode=%t\n",
+	fmt.Fprintf(&headSec, "TDD status: %s\nSummary: %s\nCounts: code_edits=%d, test_edits=%d, test_runs=%d (failed=%d, passed=%d, no_result=%d), test_edited_before_code=%t, red_before_green=%t, considered_failure_mode=%t\n",
 		tdd.Status, sanitizeText(tdd.Summary),
-		tdd.CodeEdits, tdd.TestEdits, tdd.TestRuns, tdd.FailedTestRuns, tdd.PassedTestRuns,
+		tdd.CodeEdits, tdd.TestEdits, tdd.TestRuns, tdd.FailedTestRuns, tdd.PassedTestRuns, tdd.UnsettledTestRuns,
 		tdd.TestEditedBeforeCode, tdd.RedBeforeGreen, tdd.ConsideredFailureMode)
 	if len(tdd.Timeline) > 0 {
 		headSec.WriteString("\nEdit & test timeline:\n")

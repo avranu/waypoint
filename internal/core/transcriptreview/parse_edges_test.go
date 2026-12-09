@@ -211,3 +211,92 @@ func TestDeterministicTDDFinding_ExcerptShowsTheEnd(t *testing.T) {
 		t.Errorf("excerpt should keep the first and the last timeline entries; got %q", f.Evidence)
 	}
 }
+
+// claudeUse is a Claude Code tool call with no result (yet).
+func claudeUse(id string, sec int, tool, inputJSON string) string {
+	return fmt.Sprintf(`{"type":"assistant","timestamp":"2026-12-09T08:%02d:%02dZ","cwd":"/repo","message":{"content":[{"type":"tool_use","id":%q,"name":%q,"input":%s}]}}`, sec/60%60, sec%60, id, tool, inputJSON) + "\n"
+}
+
+// claudeResult is the result of Claude Code tool call id.
+func claudeResult(id string, sec int, isErr bool, result string) string {
+	return fmt.Sprintf(`{"type":"user","timestamp":"2026-12-09T08:%02d:%02dZ","cwd":"/repo","message":{"content":[{"type":"tool_result","tool_use_id":%q,"is_error":%t,"content":%q}]}}`, sec/60%60, sec%60, id, isErr, result) + "\n"
+}
+
+// PR #756 c9443: a test run whose result never arrives is unknown, not a
+// pass; read as a pass it makes a green phase nobody saw.
+func TestAnalyzeTDD_TestRunWithNoResultIsNotGreen(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(claudeCall("e1", 0, "Edit", `{"file_path":"internal/core/auth_test.go"}`, false, "ok"))
+	b.WriteString(claudeCall("t1", 1, "Bash", bashInput("go test ./internal/core"), true, "--- FAIL: TestAuth"))
+	b.WriteString(claudeCall("e2", 2, "Edit", `{"file_path":"internal/core/auth.go"}`, false, "ok"))
+	b.WriteString(claudeUse("t2", 3, "Bash", bashInput("go test ./internal/core")))
+	ev, err := ParseEvents(strings.NewReader(b.String()), ParseOptions{})
+	if err != nil {
+		t.Fatalf("ParseEvents: %v", err)
+	}
+	res := AnalyzeTDD(ev)
+	if res.Status != StatusUnavailable || res.PassedTestRuns != 0 || res.UnsettledTestRuns != 1 || !strings.Contains(res.Summary, "no result") {
+		t.Fatalf("a run with no result must be neither red nor green, and TDD can't be judged; got %+v", res)
+	}
+}
+
+// An Antigravity test run the next command replaces before its
+// COMMAND_STATUS arrives is unknown too, not a pass.
+func TestAnalyzeTDD_AntigravityReplacedRunIsNotGreen(t *testing.T) {
+	jsonl := strings.Join([]string{
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-09T08:00:00Z","tool_calls":[{"name":"write_to_file","args":{"TargetFile":"internal/core/auth_test.go"}}]}`,
+		`{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-09T08:00:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"go test ./internal/core"}}]}`,
+		`{"step_index":3,"type":"COMMAND_STATUS","created_at":"2026-12-09T08:00:02Z","status":"ERROR","output":"--- FAIL: TestAuth","exit_code":1}`,
+		`{"step_index":4,"type":"PLANNER_RESPONSE","created_at":"2026-12-09T08:00:03Z","tool_calls":[{"name":"replace_file_content","args":{"TargetFile":"internal/core/auth.go"}}]}`,
+		`{"step_index":5,"type":"PLANNER_RESPONSE","created_at":"2026-12-09T08:00:04Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"go test ./internal/core"}},{"name":"run_command","args":{"CommandLine":"ls"}}]}`,
+	}, "\n")
+	ev, err := ParseEvents(strings.NewReader(jsonl), ParseOptions{SourceHint: "antigravity"})
+	if err != nil {
+		t.Fatalf("ParseEvents: %v", err)
+	}
+	if res := AnalyzeTDD(ev); res.Status != StatusUnavailable || res.PassedTestRuns != 0 || res.UnsettledTestRuns != 1 {
+		t.Fatalf("a replaced run with no status must be neither red nor green; got %+v", res)
+	}
+}
+
+// PR #756 c9443: when the pending-call table is full, only the oldest call
+// gives way; a command still in flight keeps its failure.
+func TestParseEvents_FullPendingTableKeepsInFlightFailure(t *testing.T) {
+	var b strings.Builder
+	for i := 0; i < maxPendingCalls-10; i++ {
+		b.WriteString(claudeUse(fmt.Sprintf("leak%d", i), 0, "Bash", bashInput("ls")))
+	}
+	b.WriteString(claudeUse("lint", 1, "Bash", bashInput("make lint")))
+	for i := 0; i < 20; i++ {
+		b.WriteString(claudeUse(fmt.Sprintf("late%d", i), 2, "Bash", bashInput("ls")))
+	}
+	b.WriteString(claudeResult("lint", 3, true, "golangci-lint: 3 issues"))
+	ev, err := ParseEvents(strings.NewReader(b.String()), ParseOptions{})
+	if err != nil {
+		t.Fatalf("ParseEvents: %v", err)
+	}
+	for _, e := range ev {
+		if e.Kind == KindToolError && e.Command == "make lint" {
+			return
+		}
+	}
+	t.Fatalf("the in-flight make lint failure was lost when the pending table filled: %+v", ev)
+}
+
+// Test runs share the one bounded pending table: a run still in flight when
+// many calls leak keeps its result.
+func TestParseEvents_FullPendingTableKeepsInFlightTestRun(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(claudeCall("e1", 0, "Edit", `{"file_path":"internal/core/auth_test.go"}`, false, "ok"))
+	b.WriteString(claudeUse("t1", 1, "Bash", bashInput("go test ./internal/core")))
+	for i := 0; i < 3*maxPendingCalls; i++ {
+		b.WriteString(claudeUse(fmt.Sprintf("leak%d", i), 2, "Bash", bashInput("ls")))
+	}
+	ev, err := ParseEvents(strings.NewReader(b.String()), ParseOptions{})
+	if err != nil {
+		t.Fatalf("ParseEvents: %v", err)
+	}
+	if res := AnalyzeTDD(ev); res.UnsettledTestRuns != 1 || res.PassedTestRuns != 0 {
+		t.Fatalf("an evicted run must be unsettled, not a pass; got %+v", res)
+	}
+}
