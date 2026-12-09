@@ -125,6 +125,7 @@ func (s *Service) checkSQLiteWriteLock(ctx context.Context, now time.Time) {
 		target, caller string
 		hold, longest  time.Duration
 		count          int
+		isAvg          bool
 	}
 	type waitFinding struct {
 		ratio      float64
@@ -167,8 +168,10 @@ func (s *Service) checkSQLiteWriteLock(ctx context.Context, now time.Time) {
 				continue
 			}
 			hold := c.Longest
+			isAvg := false
 			if c.Longest <= prev.Longest {
 				hold = avgDelta
+				isAvg = true
 			}
 			// If the slow handler is already installed and this hold reached
 			// slowThreshold, pendingHolds already captured it individually.
@@ -181,6 +184,7 @@ func (s *Service) checkSQLiteWriteLock(ctx context.Context, now time.Time) {
 				hold:    hold,
 				longest: c.Longest,
 				count:   c.Count,
+				isAvg:   isAvg,
 			})
 		}
 		if !st.hooked {
@@ -255,10 +259,14 @@ func (s *Service) checkSQLiteWriteLock(ctx context.Context, now time.Time) {
 	}
 	logCtx := WithLogSource(ctx, sourceSQLite)
 	for _, f := range holds {
+		holdKey := "hold"
+		if f.isAvg {
+			holdKey = "avg_hold"
+		}
 		s.log.WarnContext(logCtx, sqliteWriteLockHoldMsg,
 			"job", f.target,
 			"caller", f.caller,
-			"hold", f.hold.Round(time.Millisecond).String(),
+			holdKey, f.hold.Round(time.Millisecond).String(),
 			"longest", f.longest.Round(time.Millisecond).String(),
 			"count", f.count)
 	}

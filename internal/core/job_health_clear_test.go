@@ -186,30 +186,77 @@ func TestSQLiteWriteLockHoldRecordedAndRecovers(t *testing.T) {
 	}
 }
 
-// Pre-hook SlowCallers branch catches a >2s write transaction that completed
-// before the first CheckJobHealth call installs the slow handler (3594.13).
+// SlowCallers branches: pre-hook capture on first check, WAYPOINT_SLOW_STATEMENT=0
+// timing-off notice, and WAYPOINT_SLOW_STATEMENT=4s (>2s) delta + avg_hold fallback
+// (3594.13, 3606.1, 3606.3).
 func TestSQLiteWriteLockPreHookSlowCallers(t *testing.T) {
-	e := newEnv(t)
-	e.quietLog()
-	e.s.started = e.clockNow()
+	t.Run("pre-hook default threshold", func(t *testing.T) {
+		e := newEnv(t)
+		e.quietLog()
+		e.s.started = e.clockNow()
 
-	// Run a >2s write tx BEFORE CheckJobHealth has ever been called.
-	if err := holdWriteTxForTest(e.ctx, e.s, 2100*time.Millisecond); err != nil {
-		t.Fatal(err)
-	}
-	e.pass(time.Minute)
-	e.s.CheckJobHealth(e.ctx)
+		// Run a >2s write tx BEFORE CheckJobHealth has ever been called.
+		if err := holdWriteTxForTest(e.ctx, e.s, 2100*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		e.pass(time.Minute)
+		e.s.CheckJobHealth(e.ctx)
 
-	ps, err := e.s.JobProblems(e.ctx, e.admin, JobProblemQuery{All: true, Source: sourceSQLite})
-	if err != nil || len(ps) != 1 || ps[0].Message != sqliteWriteLockHoldMsg || ps[0].Count != 1 {
-		t.Fatalf("pre-hook SlowCallers branch did not capture >2s hold: %+v %v", ps, err)
-	}
-	// Next check must not double-count.
-	e.pass(time.Minute)
-	e.s.CheckJobHealth(e.ctx)
-	if p := e.problemOf(sourceSQLite, sqliteWriteLockHoldMsg, ps[0].Target); p == nil || p.Count != 1 {
-		t.Fatalf("pre-hook hold double-counted: %+v", p)
-	}
+		ps, err := e.s.JobProblems(e.ctx, e.admin, JobProblemQuery{All: true, Source: sourceSQLite})
+		if err != nil || len(ps) != 1 || ps[0].Message != sqliteWriteLockHoldMsg || ps[0].Count != 1 {
+			t.Fatalf("pre-hook SlowCallers branch did not capture >2s hold: %+v %v", ps, err)
+		}
+		// Next check must not double-count.
+		e.pass(time.Minute)
+		e.s.CheckJobHealth(e.ctx)
+		if p := e.problemOf(sourceSQLite, sqliteWriteLockHoldMsg, ps[0].Target); p == nil || p.Count != 1 {
+			t.Fatalf("pre-hook hold double-counted: %+v", p)
+		}
+	})
+
+	t.Run("WAYPOINT_SLOW_STATEMENT=0 logs once", func(t *testing.T) {
+		t.Setenv("WAYPOINT_SLOW_STATEMENT", "0")
+		e := newEnv(t)
+		var buf bytes.Buffer
+		e.s.log = slog.New(&sourceHandler{ledger: e.s.jobs, next: slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})})
+		e.s.started = e.clockNow()
+		e.s.CheckJobHealth(e.ctx)
+		e.pass(time.Minute)
+		e.s.CheckJobHealth(e.ctx)
+		if n := strings.Count(buf.String(), "SQLite write-lock hold detection disabled"); n != 1 {
+			t.Errorf("expected 1 timing-off INFO log, got %d:\n%s", n, buf.String())
+		}
+	})
+
+	t.Run("WAYPOINT_SLOW_STATEMENT=4s uses SlowCallers delta and avg_hold", func(t *testing.T) {
+		t.Setenv("WAYPOINT_SLOW_STATEMENT", "4s")
+		e := newEnv(t)
+		e.quietLog()
+		e.s.started = e.clockNow()
+		e.s.CheckJobHealth(e.ctx) // installs hook at 4s; SlowCallers covers (2s, 4s)
+
+		// First hold (2.3s) in (2s, 4s) sets peak Longest via SlowCallers delta.
+		if err := holdWriteTxForTest(e.ctx, e.s, 2300*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		e.pass(time.Minute)
+		e.s.CheckJobHealth(e.ctx)
+		ps, err := e.s.JobProblems(e.ctx, e.admin, JobProblemQuery{All: true, Source: sourceSQLite})
+		if err != nil || len(ps) != 1 || ps[0].Count != 1 || !strings.Contains(ps[0].Detail, "hold=") {
+			t.Fatalf("first (2s,4s) hold: %+v %v", ps, err)
+		}
+
+		// Second hold (2.1s < 2.3s peak) takes the avgDelta branch and logs avg_hold=.
+		if err := holdWriteTxForTest(e.ctx, e.s, 2100*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+		e.pass(time.Minute)
+		e.s.CheckJobHealth(e.ctx)
+		p := e.problemOf(sourceSQLite, sqliteWriteLockHoldMsg, ps[0].Target)
+		if p == nil || p.Count != 2 || !strings.Contains(p.Detail, "avg_hold=") {
+			t.Fatalf("second (2s,4s) hold should record avg_hold= and count 2, got %+v", p)
+		}
+	})
 }
 
 // Sustained high SQLite writer wait ratio records a structured WARN problem
@@ -831,8 +878,9 @@ func TestJobHealthObservabilityLogs(t *testing.T) {
 	}
 }
 
-// Concurrent CheckJobHealth, ServerStatus, and contending database writes must
-// succeed without errors or data races (3525.14, 3594.15).
+// Concurrent CheckJobHealth, ServerStatus, >2s slow write holds, and contending
+// database writes must succeed without errors or data races, record the slow
+// hold finding, and respect notice cadence (3525.14, 3594.15, 3606.4).
 func TestCheckJobHealthConcurrentWithWrites(t *testing.T) {
 	e := newEnv(t)
 	e.quietLog()
@@ -841,17 +889,28 @@ func TestCheckJobHealthConcurrentWithWrites(t *testing.T) {
 
 	var wg sync.WaitGroup
 	errs := make(chan error, 128)
-	for range 4 {
+
+	// One goroutine holds a >2s write transaction to exercise the slow-handler
+	// pendingHolds path and writer contention concurrently with CheckJobHealth.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := holdWriteTxForTest(e.ctx, e.s, 2100*time.Millisecond); err != nil {
+			errs <- err
+		}
+	}()
+
+	for range 3 {
 		wg.Add(3)
 		go func() {
 			defer wg.Done()
-			for range 8 {
+			for range 6 {
 				e.s.CheckJobHealth(e.ctx)
 			}
 		}()
 		go func() {
 			defer wg.Done()
-			for range 8 {
+			for range 6 {
 				st, err := e.s.ServerStatus(e.ctx, e.admin)
 				if err != nil {
 					errs <- err
@@ -862,7 +921,7 @@ func TestCheckJobHealthConcurrentWithWrites(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			for range 8 {
+			for range 6 {
 				if err := e.s.write(e.ctx, SystemActor(), func(t *tx) error {
 					time.Sleep(5 * time.Millisecond)
 					var one int
@@ -877,5 +936,24 @@ func TestCheckJobHealthConcurrentWithWrites(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Errorf("concurrent operation failed: %v", err)
+	}
+
+	e.pass(time.Minute)
+	e.s.CheckJobHealth(e.ctx)
+	ps, err := e.s.JobProblems(e.ctx, e.admin, JobProblemQuery{All: true, Source: sourceSQLite})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundHold := false
+	for _, p := range ps {
+		if p.Message == sqliteWriteLockHoldMsg && p.Count >= 1 {
+			foundHold = true
+		}
+	}
+	if !foundHold {
+		t.Errorf("expected concurrent >2s write hold to be recorded, got %+v", ps)
+	}
+	if notices := e.serverNotices(e.admin); len(notices) != 0 {
+		t.Errorf("single hold within 24h should not alert admins, got %v", notices)
 	}
 }
