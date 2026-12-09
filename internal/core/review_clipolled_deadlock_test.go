@@ -269,9 +269,20 @@ func TestCLIPolledRoundRunningPastDeadlineHandsOffToShipSettledRounds(t *testing
 		t.Fatalf("shipSettledRounds shipped a round with ship_stop set: %+v", created)
 	}
 
-	// Clear ship_stop and verify positive case: shipSettledRounds picks up the
+	// Negative exclusion: an open-run RoundInterrupted round with fewer than
+	// reviewInterruptsMax interrupts (askAgain=true, doHold) must NOT be selected.
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = 'interrupted', before_pr = json_remove(before_pr, '$.ship_stop') WHERE id = ?`, roundID); err != nil {
+		t.Fatal(err)
+	}
+	a.s.shipSettledRounds(a.ctx)
+	a.s.Wait()
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("shipSettledRounds shipped an askAgain interrupted round: %+v", created)
+	}
+
+	// Restore RoundSkipped and verify positive case: shipSettledRounds picks up the
 	// open-run RoundSkipped row (ship_first > 0) and opens the PR unarmed.
-	if _, err := a.s.db.W.Exec(`UPDATE work_log SET before_pr = json_remove(before_pr, '$.ship_stop') WHERE id = ?`, roundID); err != nil {
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = 'skipped' WHERE id = ?`, roundID); err != nil {
 		t.Fatal(err)
 	}
 	a.s.shipSettledRounds(a.ctx)

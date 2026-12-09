@@ -362,7 +362,8 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 						NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting'))
 						OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
 							AND c.settled_at IS NOT NULL))))
-					OR (w.state IN ('skipped', 'failed', 'interrupted')
+					OR ((w.state IN ('skipped', 'failed')
+							OR (w.state = 'interrupted' AND (SELECT count(*) FROM work_log ci WHERE ci.kind = 'review' AND ci.session_id = w.session_id AND ci.issue_id = w.issue_id AND ci.state = 'interrupted' AND coalesce(ci.reason, '') NOT IN (?, ?)) >= ?))
 						AND coalesce(w.reason, '') NOT LIKE ?
 						AND coalesce(w.reason, '') NOT IN (?, ?)
 						AND coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0
@@ -383,7 +384,8 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 						NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting'))
 						OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
 							AND c.settled_at IS NOT NULL))))
-					OR (w.state IN ('skipped', 'failed', 'interrupted')
+					OR ((w.state IN ('skipped', 'failed')
+							OR (w.state = 'interrupted' AND (SELECT count(*) FROM work_log ci WHERE ci.kind = 'review' AND ci.session_id = w.session_id AND ci.issue_id IS NULL AND ci.before_pr != '' AND `+roundBranchSQL("ci")+` = `+roundBranchSQL("w")+` AND ci.state = 'interrupted' AND coalesce(ci.reason, '') NOT IN (?, ?)) >= ?))
 						AND coalesce(w.reason, '') NOT LIKE ?
 						AND coalesce(w.reason, '') NOT IN (?, ?)
 						AND coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0
@@ -396,7 +398,9 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 					AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
 					AND (max(w.updated_at, coalesce(x.ended_at, 0)) > ?
 						OR coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0)))))
-		ORDER BY w.id DESC LIMIT 50`, roundCancelledBy+"%", roundReplaced, roundRestarted, since, roundCancelledBy+"%", roundReplaced, roundRestarted, since)
+		ORDER BY w.id DESC LIMIT 50`,
+		roundReplaced, roundRestarted, reviewInterruptsMax, roundCancelledBy+"%", roundReplaced, roundRestarted, since,
+		roundReplaced, roundRestarted, reviewInterruptsMax, roundCancelledBy+"%", roundReplaced, roundRestarted, since)
 	if err != nil {
 		s.log.WarnContext(ctx, "rounds due a ship of Waypoint's", "err", err)
 		return
