@@ -1,0 +1,169 @@
+package transcriptreview
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+)
+
+const maxTimelineEntries = 40
+
+// failureModeCues indicate the agent explicitly reasoned about verifying that a
+// test fails before/without the fix (Jess's "what would make this fail" and
+// "does it fail" signal).
+var failureModeCues = []string{
+	"fail without",
+	"fails without",
+	"failing without",
+	"without the fix",
+	"before the fix",
+	"what would make this fail",
+	"what would make it fail",
+	"does it fail",
+	"verify it fails",
+	"verify that it fails",
+	"confirm it fails",
+	"confirm that it fails",
+	"failing test first",
+	"write a failing test",
+	"red phase",
+	"red-before-green",
+	"red before green",
+	"reproduce the bug",
+	"reproduce the failure",
+	"fails before",
+}
+
+// AnalyzeTDD deterministically evaluates a normalized transcript event stream
+// to determine whether TDD (red-before-green / fail-without-fix) was employed.
+//
+// A valid red-before-green cycle requires:
+//  1. A failing test run followed by a production code edit and then a passing
+//     test run (proving the code change turned a red test green — not an
+//     unrelated pre-edit failure or a test-only syntax error), AND
+//  2. At least one passing test run AFTER the final production code edit.
+func AnalyzeTDD(events []Event) TDDAnalysis {
+	if len(events) == 0 {
+		return TDDAnalysis{
+			Status:        StatusUnavailable,
+			HasTranscript: false,
+			Summary:       "No archived session transcript events available.",
+		}
+	}
+
+	out := TDDAnalysis{
+		HasTranscript: true,
+	}
+
+	firstCodeEdit := -1
+	lastCodeEdit := -1
+	firstTestEdit := -1
+	lastPass := -1
+	seenFail := false
+	seenCodeEditAfterFail := false
+	seenGreenAfterCodeFix := false
+
+	for i, ev := range events {
+		switch ev.Kind {
+		case KindReasoning:
+			if !out.ConsideredFailureMode && mentionsFailureMode(ev.Text) {
+				out.ConsideredFailureMode = true
+			}
+		case KindEdit:
+			if ev.Failed {
+				continue
+			}
+			switch ev.FileKind {
+			case "code":
+				out.CodeEdits++
+				if firstCodeEdit < 0 {
+					firstCodeEdit = i
+				}
+				lastCodeEdit = i
+				if seenFail {
+					seenCodeEditAfterFail = true
+				}
+				if ev.File != "" && !slices.Contains(out.CodeFiles, ev.File) {
+					out.CodeFiles = append(out.CodeFiles, ev.File)
+				}
+				if len(out.Timeline) < maxTimelineEntries {
+					out.Timeline = append(out.Timeline, fmt.Sprintf("[%d] Edit %s (code)", ev.Seq, ev.File))
+				}
+			case "test":
+				out.TestEdits++
+				if firstTestEdit < 0 {
+					firstTestEdit = i
+				}
+				if ev.File != "" && !slices.Contains(out.TestFiles, ev.File) {
+					out.TestFiles = append(out.TestFiles, ev.File)
+				}
+				if len(out.Timeline) < maxTimelineEntries {
+					out.Timeline = append(out.Timeline, fmt.Sprintf("[%d] Edit %s (test)", ev.Seq, ev.File))
+				}
+			}
+		case KindTestRun:
+			out.TestRuns++
+			if ev.Failed {
+				out.FailedTestRuns++
+				// Only count a failing test run as a red phase once some edit
+				// (test or code) has occurred, or when followed by a code fix.
+				if firstTestEdit >= 0 || firstCodeEdit >= 0 {
+					seenFail = true
+				}
+				if len(out.Timeline) < maxTimelineEntries {
+					detail := "FAIL"
+					if ev.FailedBy != "" {
+						detail += " (" + ev.FailedBy + ")"
+					}
+					out.Timeline = append(out.Timeline, fmt.Sprintf("[%d] Test: %s -> %s", ev.Seq, ev.Command, detail))
+				}
+			} else {
+				out.PassedTestRuns++
+				lastPass = i
+				if seenCodeEditAfterFail {
+					seenGreenAfterCodeFix = true
+				}
+				if len(out.Timeline) < maxTimelineEntries {
+					out.Timeline = append(out.Timeline, fmt.Sprintf("[%d] Test: %s -> PASS", ev.Seq, ev.Command))
+				}
+			}
+		}
+	}
+
+	out.TestEditedBeforeCode = firstTestEdit >= 0 && (firstCodeEdit < 0 || firstTestEdit < firstCodeEdit)
+	passedAfterFinalEdit := lastPass > lastCodeEdit
+	out.RedBeforeGreen = seenGreenAfterCodeFix && passedAfterFinalEdit
+
+	switch {
+	case out.CodeEdits == 0:
+		out.Status = StatusNoCodeChanges
+		out.Summary = "No production code edits observed in the session transcript."
+	case out.RedBeforeGreen:
+		out.Status = StatusVerifiedTDD
+		out.Summary = fmt.Sprintf("Observed red-before-green TDD (%d failing test run(s) before %d passing run(s); %d code edit(s), %d test edit(s)).",
+			out.FailedTestRuns, out.PassedTestRuns, out.CodeEdits, out.TestEdits)
+	case out.TestRuns == 0:
+		out.Status = StatusNoTestsRun
+		out.Summary = fmt.Sprintf("Production code was edited (%d edit(s) across %d file(s)) with no test command execution observed in the session transcript.",
+			out.CodeEdits, len(out.CodeFiles))
+	case !passedAfterFinalEdit:
+		out.Status = StatusNoRedPhase
+		out.Summary = fmt.Sprintf("Production code was edited (%d edit(s)) after the last passing test run; no post-edit green verification after a red phase was observed.",
+			out.CodeEdits)
+	default:
+		out.Status = StatusNoRedPhase
+		out.Summary = fmt.Sprintf("Production code was edited (%d edit(s)) and tests ran (%d run(s), %d passed, %d failed), but no red-before-green cycle (failing test -> code fix -> passing test) was observed.",
+			out.CodeEdits, out.TestRuns, out.PassedTestRuns, out.FailedTestRuns)
+	}
+	return out
+}
+
+func mentionsFailureMode(text string) bool {
+	low := strings.ToLower(text)
+	for _, cue := range failureModeCues {
+		if strings.Contains(low, cue) {
+			return true
+		}
+	}
+	return false
+}

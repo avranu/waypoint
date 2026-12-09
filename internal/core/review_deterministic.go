@@ -126,6 +126,9 @@ func (s *Service) evalShipDeterministic(ctx context.Context, actor *Actor, proje
 		return nil, fmt.Errorf("read test evidence for pre-ship gate: %w", err)
 	}
 	detIn.TestEvidence = ev
+	if actor.Automation == nil && actor.RunnerJob == 0 && actor.Scope == nil {
+		detIn.TranscriptTDD = s.shipTranscriptTDDSnapshot(ctx, actor, issueID)
+	}
 
 	rep := pipeline.EvalDeterministic(cfg, detIn)
 

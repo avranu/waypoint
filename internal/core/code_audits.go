@@ -1417,8 +1417,17 @@ func (s *Service) auditJobFinished(ctx context.Context, e *Event) {
 // settleAudit reads a finished job into its audit: the findings, or the
 // next model to try, or a retry later, or the end.
 func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
+	s.settleAuditMode(ctx, id, jobID, true)
+}
+
+func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTranscriptReview bool) {
 	unlock := s.auditLocks.lock(id)
-	defer unlock()
+	locked := true
+	defer func() {
+		if locked {
+			unlock()
+		}
+	}()
 	a, err := s.auditRow(ctx, id)
 	if err != nil || a.Status != AuditRunning || a.JobID == nil || *a.JobID != jobID {
 		return
@@ -1461,6 +1470,28 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 		found, err := doneAuditAnswer(j.Result, a.HelperRuns)
 		a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
 		if err == nil {
+			mainRaised := found.raised
+			if allowTranscriptReview {
+				if prep, release := s.prepareTranscriptQualityReview(ctx, a); prep != nil {
+					// Run outbound cross-family LLM call completely unlocked so
+					// CancelAudit, CheckAudits, and runner claims never stall.
+					unlock()
+					locked = false
+					trOut := s.executeTranscriptQualityReview(ctx, prep)
+					release()
+					unlock = s.auditLocks.lock(id)
+					locked = true
+					cur, cerr := s.auditRow(ctx, id)
+					if cerr != nil || cur.Status != AuditRunning || cur.JobID == nil || *cur.JobID != jobID {
+						return
+					}
+					a = cur
+					a.readRange(j.Result)
+					a.HelperRuns = helperRunsOf(j.Result)
+					a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
+					mergeTranscriptQualityOutcome(a, found, trOut)
+				}
+			}
 			raised := found.raised
 			att.Outcome = "answered"
 			a.Attempts = append(a.Attempts, att)
@@ -1472,7 +1503,7 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 			found.Summary = summaryWithNote(found.Summary, found.keepNote(a, raised))
 			a.Model, a.Summary = auditModelName(m), found.Summary
 			if m.CLI == GatewayCLI {
-				a.Model = s.gatewayAuditAnswered(ctx, jobID, m, raised)
+				a.Model = s.gatewayAuditAnswered(ctx, jobID, m, mainRaised)
 			}
 			if t, ok := j.Result["tokens"].(map[string]any); ok {
 				a.Tokens = t
@@ -2536,7 +2567,11 @@ func writeAuditFinding(b *strings.Builder, f CodeAuditFinding) {
 		fmt.Fprintf(b, "- Found by: %s\n", src)
 	}
 	if f.Verdict != "" {
-		fmt.Fprintf(b, "- Checked against the code by Claude Haiku: %s%s\n", f.Verdict, noteSuffix(untrusted(f.VerdictNote)))
+		if isTranscriptQualityFinding(f) {
+			fmt.Fprintf(b, "- Verified by cross-family transcript review: %s%s\n", f.Verdict, noteSuffix(untrusted(f.VerdictNote)))
+		} else {
+			fmt.Fprintf(b, "- Checked against the code by Claude Haiku: %s%s\n", f.Verdict, noteSuffix(untrusted(f.VerdictNote)))
+		}
 	}
 	b.WriteString("\n")
 }

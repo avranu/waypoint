@@ -32,6 +32,23 @@ type TestEvidenceSnapshot struct {
 	HasRunOnSHA bool
 }
 
+// TranscriptTDDSnapshot is the server's deterministic TDD analysis derived from
+// the authoring session's archived transcript (WP-1936).
+type TranscriptTDDSnapshot struct {
+	Status                string // unavailable | no_code_changes | verified_tdd | no_red_phase | no_tests_run
+	HasTranscript         bool
+	CodeEdits             int
+	TestEdits             int
+	TestRuns              int
+	FailedTestRuns        int
+	PassedTestRuns        int
+	RedBeforeGreen        bool
+	TestEditedBeforeCode  bool
+	ConsideredFailureMode bool
+	CodeFiles             []string
+	Summary               string
+}
+
 // DeterministicInput is everything the zero-token pre-ship gates evaluate.
 type DeterministicInput struct {
 	Diff           string
@@ -43,6 +60,7 @@ type DeterministicInput struct {
 	IssueKey       string
 	Screenshots    []ScreenshotInfo
 	TestEvidence   *TestEvidenceSnapshot
+	TranscriptTDD  *TranscriptTDDSnapshot
 	WorkStartedAt  time.Time
 	IssueCreatedAt time.Time
 }
@@ -673,6 +691,9 @@ func EvalDeterministic(cfg Config, in DeterministicInput) DeterministicReport {
 	// 5. Test coverage delta check (default: warn)
 	record(evalTestCoverageDeltaCheck(modeOf("test_coverage_delta", ModeWarn), prof))
 
+	// 6. Transcript TDD check (default: warn; skips cleanly when no archived transcript is available)
+	record(evalTDDTranscriptCheck(modeOf("tdd_transcript", ModeWarn), prof, in))
+
 	return rep
 }
 
@@ -981,5 +1002,88 @@ func evalTestCoverageDeltaCheck(mode string, prof DiffProfile) DeterministicResu
 		Verdict:    VerdictPass,
 		Summary:    fmt.Sprintf("small code change (%d added lines)", prof.AddedCodeLines),
 		DurationMS: time.Since(start).Milliseconds(),
+	}
+}
+
+func evalTDDTranscriptCheck(mode string, prof DiffProfile, in DeterministicInput) DeterministicResult {
+	if mode == ModeOff {
+		return DeterministicResult{Check: "tdd_transcript", Mode: mode, Verdict: VerdictSkipped, Summary: "disabled by pipeline config"}
+	}
+	start := time.Now()
+	if !prof.Unknown && len(prof.CodeFiles) == 0 {
+		return DeterministicResult{
+			Check:      "tdd_transcript",
+			Mode:       mode,
+			Verdict:    VerdictPass,
+			Summary:    "no production code files changed",
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+	snap := in.TranscriptTDD
+	if snap == nil || !snap.HasTranscript || snap.Status == "" || snap.Status == "unavailable" {
+		return DeterministicResult{
+			Check:      "tdd_transcript",
+			Mode:       mode,
+			Verdict:    VerdictSkipped,
+			Summary:    "no archived session transcript available",
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+	switch snap.Status {
+	case "no_code_changes":
+		if len(prof.CodeFiles) > 0 {
+			return DeterministicResult{
+				Check:      "tdd_transcript",
+				Mode:       mode,
+				Verdict:    VerdictSkipped,
+				Summary:    "production code changed outside observed transcript window",
+				DurationMS: time.Since(start).Milliseconds(),
+			}
+		}
+		return DeterministicResult{
+			Check:      "tdd_transcript",
+			Mode:       mode,
+			Verdict:    VerdictPass,
+			Summary:    "no production code edits observed in transcript",
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	case "verified_tdd":
+		summary := snap.Summary
+		if summary == "" {
+			summary = fmt.Sprintf("red-before-green TDD observed (%d failed, %d passed test runs)", snap.FailedTestRuns, snap.PassedTestRuns)
+		}
+		return DeterministicResult{
+			Check:      "tdd_transcript",
+			Mode:       mode,
+			Verdict:    VerdictPass,
+			Summary:    summary,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	case "no_tests_run":
+		msg := snap.Summary
+		if msg == "" {
+			msg = "Production code was edited with no test execution observed in the session transcript"
+		}
+		target := ""
+		if len(snap.CodeFiles) > 0 {
+			target = snap.CodeFiles[0]
+		} else if len(prof.CodeFiles) > 0 {
+			target = prof.CodeFiles[0]
+		}
+		f := []DeterministicFinding{{Check: "tdd_transcript", Path: target, Rule: "no_tests_in_transcript", Message: msg}}
+		return applyGateMode("tdd_transcript", mode, f, msg, time.Since(start))
+	default: // no_red_phase
+		msg := snap.Summary
+		if msg == "" {
+			msg = "No failing test run (red phase) observed in the session transcript before tests passed; verify tests fail without the fix"
+		}
+		target := ""
+		if len(snap.CodeFiles) > 0 {
+			target = snap.CodeFiles[0]
+		} else if len(prof.CodeFiles) > 0 {
+			target = prof.CodeFiles[0]
+		}
+		f := []DeterministicFinding{{Check: "tdd_transcript", Path: target, Rule: "no_red_before_green", Message: msg}}
+		return applyGateMode("tdd_transcript", mode, f, msg, time.Since(start))
 	}
 }
