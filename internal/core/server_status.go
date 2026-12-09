@@ -77,8 +77,10 @@ type ServerStatus struct {
 	LogFiles *LogFiles `json:"log_files,omitempty"`
 }
 
-// ProblemNoise is WP-ADR139's "Reopen when" signal: whether acknowledged
-// problems outnumber open unacknowledged ones over the last WindowDays days.
+// ProblemNoise is WP-ADR139's "Reopen when" signal: whether human-acknowledged
+// problems (Acked) outnumber open unacknowledged ones (Open) over the last
+// WindowDays days. AutoAcked reports system auto-acks separately so auto-triage
+// alone cannot trigger Reopen.
 type ProblemNoise struct {
 	WindowDays int  `json:"window_days"`
 	Acked      int  `json:"acked"`

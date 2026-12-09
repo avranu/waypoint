@@ -25,13 +25,16 @@ const (
 	sqliteWriteLockWaitMsg = "write lock wait ratio exceeded threshold"
 
 	// sqliteWriteLockHoldThreshold is the single write transaction duration
-	// above which a write-lock hold problem is recorded.
+	// above which a write-lock hold problem is recorded: 2s sits well above
+	// ordinary sub-100ms writes and well below the 10s slow-request threshold
+	// and WP-2247's 18.67s write-lock stalls (WP-2254).
 	sqliteWriteLockHoldThreshold = 2 * time.Second
 	// sqliteWriteLockWaitRatio is the cumulative waiter-seconds per wall-clock
 	// second (mean writer-queue depth across concurrent waiting goroutines; can
 	// exceed 1.0 when multiple goroutines block on the single writer at once)
-	// above which contention is recorded, gated by sqliteWriteLockMinWait so
-	// tiny intervals do not fire on noise.
+	// above which contention is recorded. 0.25 flags sustained queueing across
+	// a check interval while ignoring occasional brief writer handoffs; gated
+	// by sqliteWriteLockMinWait (500ms) so tiny intervals do not fire on noise.
 	sqliteWriteLockWaitRatio = 0.25
 	sqliteWriteLockMinWait   = 500 * time.Millisecond
 
@@ -39,7 +42,7 @@ const (
 	// unchanged target) must recur unchanged before CheckJobHealth auto-acks it.
 	problemAutoAckAfter = 7 * 24 * time.Hour
 	// problemNoiseWindow is the 30-day window for WP-ADR139's "Reopen when"
-	// signal (acknowledged problems outnumbering open ones over a month).
+	// signal (human-acknowledged problems outnumbering open ones over a month).
 	problemNoiseWindow = 30 * 24 * time.Hour
 	// adminNoticeCooldown rate-limits persistent-problem admin digests to at
 	// most once per 6 hours (WP-2254).
@@ -64,7 +67,9 @@ type pendingWriteHold struct {
 type jobHealthState struct {
 	mu                  sync.Mutex
 	hooked              bool
+	loggedTimingOff     bool
 	pendingHolds        []pendingWriteHold
+	droppedHolds        int
 	writeTx             map[string]db.CallerTotal
 	hasWait             bool
 	lastWaitAt          time.Time
@@ -102,12 +107,13 @@ func healthStateOf(l *jobLedger) *jobHealthState {
 // persistence, admin digests, and quiet-gap recovery (WP-2254).
 //
 // Whenever db.Slow() > 0 (default 1s), this installs a db.SetSlowHandler
-// wrapper once per Service so every individual write transaction above both 2s
-// and db.Slow() is captured regardless of earlier peak holds or the 500-caller
-// SlowCallers cap. When WAYPOINT_SLOW_STATEMENT is configured above 2s (outside
-// internal/core's scope), SlowCallers supplements the (2s, db.Slow()] gap on a
-// best-effort delta basis, and also catches holds completed before the first
-// check.
+// wrapper once per Service so individual write transactions above both 2s and
+// db.Slow() are buffered (up to maxProblemsPerSource per check interval, with
+// overflow counted and logged) regardless of earlier peak holds or the
+// 500-caller SlowCallers cap. When WAYPOINT_SLOW_STATEMENT is configured above
+// 2s (tracked in WP-2264 for internal/db/timed.go), SlowCallers supplements
+// the (2s, db.Slow()] band on a best-effort basis and also catches holds
+// completed before the first check.
 func (s *Service) checkSQLiteWriteLock(ctx context.Context, now time.Time) {
 	if s.db == nil || s.db.W == nil || s.jobs == nil || s.jobs.stopping.Load() {
 		return
@@ -128,13 +134,19 @@ func (s *Service) checkSQLiteWriteLock(ctx context.Context, now time.Time) {
 		totalWait  time.Duration
 	}
 	var holds []holdFinding
+	var droppedHolds int
+	var logTimingOff bool
 	var wait *waitFinding
 
 	slowThreshold := s.db.Slow()
 	hookCoversAll := slowThreshold > 0 && slowThreshold <= sqliteWriteLockHoldThreshold
 
 	st.mu.Lock()
-	if !st.hooked || !hookCoversAll {
+	if slowThreshold == 0 && !st.loggedTimingOff {
+		st.loggedTimingOff = true
+		logTimingOff = true
+	}
+	if slowThreshold > 0 && (!st.hooked || !hookCoversAll) {
 		// Catch any >2s write transactions that completed before the slow
 		// handler was installed, or in the (2s, slowThreshold] band if
 		// WAYPOINT_SLOW_STATEMENT was explicitly raised above 2s.
@@ -160,7 +172,7 @@ func (s *Service) checkSQLiteWriteLock(ctx context.Context, now time.Time) {
 			}
 			// If the slow handler is already installed and this hold reached
 			// slowThreshold, pendingHolds already captured it individually.
-			if st.hooked && slowThreshold > 0 && hold >= slowThreshold {
+			if st.hooked && hold >= slowThreshold {
 				continue
 			}
 			holds = append(holds, holdFinding{
@@ -171,7 +183,7 @@ func (s *Service) checkSQLiteWriteLock(ctx context.Context, now time.Time) {
 				count:   c.Count,
 			})
 		}
-		if !st.hooked && slowThreshold > 0 {
+		if !st.hooked {
 			st.hooked = true
 			s.db.SetSlowHandler(func(ss db.SlowStatement) {
 				s.log.Info(ss.String())
@@ -184,6 +196,8 @@ func (s *Service) checkSQLiteWriteLock(ctx context.Context, now time.Time) {
 						caller:   ss.Caller,
 						duration: ss.Duration,
 					})
+				} else {
+					st.droppedHolds++
 				}
 				st.mu.Unlock()
 			})
@@ -200,6 +214,10 @@ func (s *Service) checkSQLiteWriteLock(ctx context.Context, now time.Time) {
 			})
 		}
 		st.pendingHolds = st.pendingHolds[:0]
+	}
+	if st.droppedHolds > 0 {
+		droppedHolds = st.droppedHolds
+		st.droppedHolds = 0
 	}
 
 	var elapsed time.Duration
@@ -232,6 +250,9 @@ func (s *Service) checkSQLiteWriteLock(ctx context.Context, now time.Time) {
 	}
 	st.mu.Unlock()
 
+	if logTimingOff {
+		s.log.InfoContext(ctx, "job health: SQLite write-lock hold detection disabled (WAYPOINT_SLOW_STATEMENT=0)")
+	}
 	logCtx := WithLogSource(ctx, sourceSQLite)
 	for _, f := range holds {
 		s.log.WarnContext(logCtx, sqliteWriteLockHoldMsg,
@@ -240,6 +261,11 @@ func (s *Service) checkSQLiteWriteLock(ctx context.Context, now time.Time) {
 			"hold", f.hold.Round(time.Millisecond).String(),
 			"longest", f.longest.Round(time.Millisecond).String(),
 			"count", f.count)
+	}
+	if droppedHolds > 0 {
+		s.log.WarnContext(logCtx, "write lock hold buffer overflow",
+			"table", "writer",
+			"dropped", droppedHolds)
 	}
 	if wait != nil {
 		s.log.WarnContext(logCtx, sqliteWriteLockWaitMsg,
@@ -269,8 +295,10 @@ func sqliteCallerTarget(caller string) string {
 // past max(problemGap, 4*period) (excluding downtime). It runs before
 // clearProblemsOver so stale non-persistent clears are counted and logged
 // separately from recovered persistent problems while sharing the same
-// retention gap, and it NEVER clears any persistent problem—whether
-// acknowledged or unacknowledged.
+// retention gap. Stale triage NEVER clears any persistent problem (whether
+// acknowledged or unacknowledged); periodic persistent problems are only
+// cleared by clearProblemsOver once they actually stop recurring for the full
+// recovery gap and announce recovery to admins (WP-ADR139).
 func clearStaleProblems(ctx context.Context, t *tx, now time.Time) (int64, error) {
 	// #nosec G202 -- persistentSQL and problemPeriodGapSQL are package constants
 	res, err := t.ExecContext(ctx, `UPDATE job_problems SET cleared_at = ?1
@@ -291,10 +319,9 @@ func clearStaleProblems(ctx context.Context, t *tx, now time.Time) (int64, error
 
 var (
 	// reTransientStatus matches explicit HTTP/status/err transient codes as
-	// well as bare 5xx/429/408/499 status codes (excluding key=value attributes
-	// such as id=500 or number=502 by disallowing '=' immediately before bare
-	// codes).
-	reTransientStatus = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])(?:http\s+(?:5\d\d|429|401|403|408|499)|status[=:\s]+(?:5\d\d|429|401|403|408|499)|err(?:or)?="?(?:5\d\d|429|401|403|408|499)(?:"|\b))(?:$|[^0-9])|(?i)(?:^|[^0-9a-z_=])(?:5\d\d|429|408|499)(?:$|[^0-9a-z_])`)
+	// well as bare 5xx/429/408/499 status codes while excluding key=value
+	// attributes (id=500) and URL path/version segments (/502/, /502:, v500.1).
+	reTransientStatus = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])(?:http\s+(?:5\d\d|429|401|403|408|499)|status[=:\s]+(?:5\d\d|429|401|403|408|499)|err(?:or)?="?(?:5\d\d|429|401|403|408|499)(?:"|\b))(?:$|[^0-9])|(?i)(?:^|[^0-9a-z_=/.-])(?:5\d\d|429|408|499)(?:$|[^0-9a-z_/.-])`)
 	rePermanentStatus = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])(?:http\s+404|http\s+410|status[=:\s]+404|status[=:\s]+410|404\s+not\s+found|410\s+gone|err(?:or)?="?404(?:"|\b)|err(?:or)?="?410(?:"|\b))(?:$|[^0-9])`)
 )
 
@@ -391,12 +418,36 @@ func unackChangedAutoAckedProblems(ctx context.Context, t *tx) (int, error) {
 	return len(ids), nil
 }
 
+// digestBodyHasReminder reports whether a jobDigest body contains a
+// "still unacknowledged" reminder specifically on the entry for problem id
+// (not on a different problem in the same '; '-joined digest).
+func digestBodyHasReminder(body string, id int64) bool {
+	const prefix = "Going wrong: "
+	rest, ok := strings.CutPrefix(body, prefix)
+	if !ok {
+		return false
+	}
+	if cut, _, found := strings.Cut(rest, ". `wp server problems`"); found {
+		rest = cut
+	} else if cut, _, found := strings.Cut(rest, ". "); found {
+		rest = cut
+	}
+	want := fmt.Sprintf("#%d ", id)
+	for entry := range strings.SplitSeq(rest, "; ") {
+		entry = strings.TrimSpace(entry)
+		if strings.HasPrefix(entry, want) && strings.Contains(entry, "still unacknowledged") {
+			return true
+		}
+	}
+	return false
+}
+
 // autoAckPermanentProblems auto-acknowledges open, unacknowledged permanent
 // errors (e.g., permanent 404 on an unchanged target) that have already
 // delivered their 7-day reminder and have continued recurring unchanged for
 // more than 7 days of server uptime. It never sets cleared_at—the row stays
-// open and acknowledged so WP-ADR139's noise ratio tracks it accurately—and
-// never overrides an explicit human unack recorded during the current streak.
+// open and acknowledged—and never overrides an explicit human unack recorded
+// during the current streak.
 func autoAckPermanentProblems(ctx context.Context, t *tx, now time.Time, reminded []int64) (int, error) {
 	nowMS := now.UnixMilli()
 	afterMS := problemAutoAckAfter.Milliseconds()
@@ -430,16 +481,24 @@ func autoAckPermanentProblems(ctx context.Context, t *tx, now time.Time, reminde
 			}
 			if !slices.Contains(reminded, id) {
 				// Never auto-ack when a reminder is currently due (withheld by
-				// cooldown) or when no 7-day reminder has ever been sent for
-				// this streak.
+				// cooldown) or when no 7-day reminder has ever been shown for
+				// this specific problem in this streak.
 				if nowMS-alertedAt >= problemRemind.Milliseconds() {
 					return nil
 				}
 				var hasReminder bool
-				if err := t.QueryRowContext(ctx, `SELECT EXISTS (
-					SELECT 1 FROM notifications
-					WHERE kind = ? AND created_at >= ? AND body LIKE ?
-				)`, NotifyJobs, streakSince, fmt.Sprintf("%%#%d %%still unacknowledged%%", id)).Scan(&hasReminder); err != nil {
+				if err := rowsOf(ctx, t, `SELECT body FROM notifications
+					WHERE kind = ? AND created_at >= ? AND body LIKE ?`,
+					[]any{NotifyJobs, streakSince, fmt.Sprintf("%%#%d %%", id)}, func(nr *sql.Rows) error {
+						var body string
+						if err := nr.Scan(&body); err != nil {
+							return err
+						}
+						if digestBodyHasReminder(body, id) {
+							hasReminder = true
+						}
+						return nil
+					}); err != nil {
 					return err
 				}
 				if !hasReminder {
@@ -464,9 +523,7 @@ func autoAckPermanentProblems(ctx context.Context, t *tx, now time.Time, reminde
 // canSendProblemNotice enforces the 6-hour rate limit on persistent-problem
 // admin notices across in-memory state, persisted job_problems.alerted_at, and
 // persisted notifications (so recovery + restart does not drop the cooldown).
-// When deferred and at least one persistent problem is waiting, it returns
-// remaining > 0 and lastMS so the caller can log once per cooldown window at
-// INFO level.
+// Stuck, silent, and recovery digests remain immediate per WP-ADR139 tests.
 func (s *Service) canSendProblemNotice(ctx context.Context, t *tx, now time.Time) (ok bool, remaining time.Duration, lastMS int64, err error) {
 	if s.jobs != nil {
 		st := healthStateOf(s.jobs)
@@ -536,14 +593,16 @@ func (s *Service) markProblemNoticeSent(now time.Time) {
 }
 
 // problemNoise evaluates WP-ADR139's "Reopen when" signal over the last 30
-// days directly from job_problems (no new tables or baseline stores). Both
-// acknowledged and open counts are bounded to rows active or acknowledged
-// within the 30-day window.
+// days directly from job_problems (no new tables or baseline stores). Acked
+// counts human-acknowledged problems (acked_by IS NOT NULL) active or acked in
+// the 30-day window; AutoAcked reports system auto-acks separately so
+// auto-triage alone cannot flip Reopen. Open counts open unacknowledged rows
+// active in the 30-day window.
 func (s *Service) problemNoise(ctx context.Context, now time.Time) (ProblemNoise, error) {
 	cutoff := now.Add(-problemNoiseWindow).UnixMilli()
 	out := ProblemNoise{WindowDays: int(problemNoiseWindow / (24 * time.Hour))}
 	err := s.db.R.QueryRowContext(ctx, `SELECT
-		coalesce(sum(acked_at IS NOT NULL AND (last_at >= ?1 OR acked_at >= ?1)), 0),
+		coalesce(sum(acked_at IS NOT NULL AND acked_by IS NOT NULL AND (last_at >= ?1 OR acked_at >= ?1)), 0),
 		coalesce(sum(acked_at IS NOT NULL AND acked_by IS NULL AND (last_at >= ?1 OR acked_at >= ?1)), 0),
 		coalesce(sum(cleared_at IS NULL AND acked_at IS NULL AND last_at >= ?1), 0)
 		FROM job_problems`, cutoff).Scan(&out.Acked, &out.AutoAcked, &out.Open)

@@ -456,7 +456,7 @@ func (s *Service) CheckJobHealth(ctx context.Context) {
 			return err
 		}
 		var persistent []string
-		var reminded []int64
+		var reminded []remindedProblem
 		canTell, remaining, lastMS, err := s.canSendProblemNotice(ctx, t, now)
 		if err != nil {
 			return err
@@ -475,7 +475,14 @@ func (s *Service) CheckJobHealth(ctx context.Context) {
 				deferredLastMS, deferredRemaining = lastMS, remaining
 			}
 		}
-		if autoAcked, err = autoAckPermanentProblems(ctx, t, now, reminded); err != nil {
+		shownSlots := max(jobDigestMaxItems-len(stuck), 0)
+		var shownReminded []int64
+		for _, r := range reminded {
+			if r.idx < shownSlots {
+				shownReminded = append(shownReminded, r.id)
+			}
+		}
+		if autoAcked, err = autoAckPermanentProblems(ctx, t, now, shownReminded); err != nil {
 			return err
 		}
 		bad, good := append(stuck, persistent...), append(back, over...)
@@ -749,10 +756,18 @@ const persistentSQL = `(p.cleared_at IS NULL AND (
 		AND p.last_at - p.streak_since - p.streak_away_ms >= max(?2, coalesce(j.period_ms, 0)) / 2
 		AND p.streak_count >= CASE WHEN coalesce(j.period_ms, 0) < ?2 THEN ?3 ELSE ?3 - 1 END)))`
 
+// remindedProblem records the index in problemsToTell's output slice and ID
+// of a problem receiving a repeat reminder so CheckJobHealth only auto-acks
+// items whose reminder line is actually displayed in jobDigest.
+type remindedProblem struct {
+	idx int
+	id  int64
+}
+
 // problemsToTell marks the persistent problems the admins have not been told
-// of, or not for problemRemind, and returns them along with the IDs of those
-// that received a repeat reminder.
-func problemsToTell(ctx context.Context, t *tx, now time.Time) (out []string, reminded []int64, err error) {
+// of, or not for problemRemind, and returns them along with the problems that
+// received a repeat reminder.
+func problemsToTell(ctx context.Context, t *tx, now time.Time) (out []string, reminded []remindedProblem, err error) {
 	var ids []int64
 	err = rowsOf(ctx, t, `SELECT p.id, p.source, p.message, p.target, p.streak_since, p.streak_count, p.alerted_at IS NOT NULL, ?1 - p.streak_since - p.streak_away_ms - p.away_ms
 		FROM job_problems p LEFT JOIN job_health j ON j.name = p.source
@@ -769,7 +784,7 @@ func problemsToTell(ctx context.Context, t *tx, now time.Time) (out []string, re
 			l := fmt.Sprintf("#%d %s: %d× over %s", p.ID, excerpt(p.label(), 60), p.StreakCount, spanText(time.Duration(max(up, 0))*time.Millisecond))
 			if again {
 				l += ", still unacknowledged"
-				reminded = append(reminded, p.ID)
+				reminded = append(reminded, remindedProblem{idx: len(out), id: p.ID})
 			}
 			out = append(out, l)
 			return nil
@@ -801,10 +816,14 @@ func spanText(d time.Duration) string {
 	return fmt.Sprintf("%dd", int(d.Hours())/24)
 }
 
+// jobDigestMaxItems is how many entries jobDigest lists before summarizing the
+// rest as "and N more".
+const jobDigestMaxItems = 4
+
 // jobDigest words the one notification. A notification's body is kept as
 // one line (excerpt), so the lists are sentences, the worst first.
 func jobDigest(bad, good []string) (title, body string) {
-	const most = 4
+	const most = jobDigestMaxItems
 	list := func(lines []string) string {
 		short := make([]string, 0, most+1)
 		for i, l := range lines {
@@ -1016,8 +1035,10 @@ func (s *Service) jobProblems(ctx context.Context, q JobProblemQuery, id int64) 
 // AckJobProblem records that an admin knows of a problem and why it is
 // expected: it stays listed and is not told again, unless it stops for
 // ackQuiet and comes back. An empty reason takes the acknowledgement back.
-// A person's to say: an agent that could acknowledge would silence the
-// alert about its own failures.
+// Manual acknowledgement through AckJobProblem is a person's direct act: an
+// agent that could acknowledge would silence the alert about its own failures.
+// (System auto-triage in autoAckPermanentProblems only auto-acks recurring
+// permanent missing-target errors past 7d with acked_by = NULL.)
 func (s *Service) AckJobProblem(ctx context.Context, a *Actor, id int64, reason string) (*JobProblem, error) {
 	if err := canReadServer(a); err != nil {
 		return nil, err

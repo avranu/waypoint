@@ -44,6 +44,8 @@ func TestIsPermanentProblem(t *testing.T) {
 		{"bare 500 quoting 404", "repo sync failed", `repo=acme/app err="upstream returned 500: 404 Not Found"`, false},
 		{"bare 505 quoting 404", "repo sync failed", `repo=acme/app err="505: 404 Not Found"`, false},
 		{"benign id=500 with 404", "repo sync failed", `repo=Assistant/Tools id=500 err="HTTP 404 Not Found"`, true},
+		{"url path /502/ with 404", "repo sync failed", `repo=acme/app err="GET /repos/acme/502/issues: HTTP 404 Not Found"`, true},
+		{"url path /502: with 404", "repo sync failed", `repo=acme/app err="GET /api/v1/502: HTTP 404 Not Found"`, true},
 		{"http 502 quoting 404", "repo sync failed", `repo=acme/app err="HTTP 502 Bad Gateway (404 Not Found)"`, false},
 		{"timeout quoting 404", "repo sync failed", `repo=acme/app err="context deadline exceeded checking 404 Not Found"`, false},
 		{"http 502", "repo sync failed", `repo=acme/app err="HTTP 502 Bad Gateway"`, false},
@@ -181,6 +183,32 @@ func TestSQLiteWriteLockHoldRecordedAndRecovers(t *testing.T) {
 	got = e.problemOf(sourceSQLite, sqliteWriteLockHoldMsg, holdProb.Target)
 	if got == nil || got.ClearedAt == nil {
 		t.Fatalf("write-lock hold problem did not recover after quiet gap: %+v", got)
+	}
+}
+
+// Pre-hook SlowCallers branch catches a >2s write transaction that completed
+// before the first CheckJobHealth call installs the slow handler (3594.13).
+func TestSQLiteWriteLockPreHookSlowCallers(t *testing.T) {
+	e := newEnv(t)
+	e.quietLog()
+	e.s.started = e.clockNow()
+
+	// Run a >2s write tx BEFORE CheckJobHealth has ever been called.
+	if err := holdWriteTxForTest(e.ctx, e.s, 2100*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	e.pass(time.Minute)
+	e.s.CheckJobHealth(e.ctx)
+
+	ps, err := e.s.JobProblems(e.ctx, e.admin, JobProblemQuery{All: true, Source: sourceSQLite})
+	if err != nil || len(ps) != 1 || ps[0].Message != sqliteWriteLockHoldMsg || ps[0].Count != 1 {
+		t.Fatalf("pre-hook SlowCallers branch did not capture >2s hold: %+v %v", ps, err)
+	}
+	// Next check must not double-count.
+	e.pass(time.Minute)
+	e.s.CheckJobHealth(e.ctx)
+	if p := e.problemOf(sourceSQLite, sqliteWriteLockHoldMsg, ps[0].Target); p == nil || p.Count != 1 {
+		t.Fatalf("pre-hook hold double-counted: %+v", p)
 	}
 }
 
@@ -408,6 +436,16 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 	e.exec(`INSERT INTO notifications(user_id, kind, title, body, created_at) VALUES (?, ?, 'reminder', ?, ?)`,
 		e.admin.User.ID, NotifyJobs, "Going wrong: #"+strings.TrimSpace(e.one(`SELECT id FROM job_problems WHERE target = 'legacy/missing'`))+" forge sync: repo sync failed (legacy/missing): 500× over 13d, still unacknowledged.", now.Add(-2*24*time.Hour).UnixMilli())
 
+	// 3594.2: a digest where #id is on its first alert while a DIFFERENT
+	// problem (#999) carries "still unacknowledged" must NOT satisfy
+	// hasReminder for #id.
+	e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, detail, alerted_at)
+		VALUES ('forge sync', 'repo sync failed', 'combined/digest', 'warn', ?, ?, 10, ?, 10, 'repo=combined/digest err="HTTP 404 Not Found"', ?)`,
+		now.Add(-8*24*time.Hour).UnixMilli(), now.UnixMilli(), now.Add(-8*24*time.Hour).UnixMilli(), now.Add(-6*24*time.Hour).UnixMilli())
+	combinedID := strings.TrimSpace(e.one(`SELECT id FROM job_problems WHERE target = 'combined/digest'`))
+	e.exec(`INSERT INTO notifications(user_id, kind, title, body, created_at) VALUES (?, ?, 'digest', ?, ?)`,
+		e.admin.User.ID, NotifyJobs, "Going wrong: #"+combinedID+" forge sync: repo sync failed (combined/digest): 3× over 1d; #999 other: boom: 9× over 8d, still unacknowledged. `wp server problems`", now.Add(-6*24*time.Hour).UnixMilli())
+
 	// 3561.1: weekly job with first alert at S+7d (never reminded yet) and
 	// reminder now due at S+14d while blocked by a fresh 6h cooldown must NOT
 	// be auto-acked until the reminder actually sends.
@@ -418,16 +456,24 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 	e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, detail, alerted_at)
 		VALUES ('forge sync', 'repo sync failed', 'never/alerted', 'warn', ?, ?, 100, ?, 100, 'repo=never/alerted err="HTTP 404 Not Found"', NULL)`,
 		now.Add(-15*24*time.Hour).UnixMilli(), now.UnixMilli(), now.Add(-15*24*time.Hour).UnixMilli())
-	// Downtime inside a streak does not count toward the 7-day auto-ack window.
+	// Downtime inside a streak does not count toward the 7-day auto-ack window
+	// (3594.14: include a valid reminder notification so ONLY streak_away_ms
+	// blocks auto-ack).
 	e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, streak_away_ms, detail, alerted_at)
 		VALUES ('forge sync', 'repo sync failed', 'down/repo', 'warn', ?, ?, 10, ?, 10, ?, 'repo=down/repo err="HTTP 404 Not Found"', ?)`,
 		now.Add(-15*24*time.Hour).UnixMilli(), now.UnixMilli(), now.Add(-15*24*time.Hour).UnixMilli(), (12 * 24 * time.Hour).Milliseconds(), now.Add(-2*24*time.Hour).UnixMilli())
+	downID := strings.TrimSpace(e.one(`SELECT id FROM job_problems WHERE target = 'down/repo'`))
+	e.exec(`INSERT INTO notifications(user_id, kind, title, body, created_at) VALUES (?, ?, 'reminder', ?, ?)`,
+		e.admin.User.ID, NotifyJobs, "Going wrong: #"+downID+" forge sync: repo sync failed (down/repo): 10× over 3d, still unacknowledged. `wp server problems`", now.Add(-2*24*time.Hour).UnixMilli())
 
 	// Trigger CheckJobHealth while inside the 6h cooldown (1h after the
 	// Assistant/Tools lifted-ack notice above).
 	e.s.CheckJobHealth(e.ctx)
 	if p := e.problemOf("forge sync", "repo sync failed", "legacy/missing"); p == nil || p.AckedAt == nil || p.ClearedAt != nil {
 		t.Errorf("pre-existing reminded permanent 404 not auto-acked: %+v", p)
+	}
+	if p := e.problemOf("forge sync", "repo sync failed", "combined/digest"); p == nil || p.AckedAt != nil || p.ClearedAt != nil {
+		t.Errorf("3594.2: combined-digest reminder for another problem falsely auto-acked combined/digest: %+v", p)
 	}
 	if p := e.problemOf("weekly-404", "repo sync failed", "weekly/missing"); p == nil || p.AckedAt != nil || p.ClearedAt != nil {
 		t.Errorf("3561.1: weekly permanent 404 was auto-acked before its 7d reminder fired: %+v", p)
@@ -436,14 +482,39 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 		t.Errorf("3525.24: never-alerted permanent 404 should not be auto-acked: %+v", p)
 	}
 	if p := e.problemOf("forge sync", "repo sync failed", "down/repo"); p == nil || p.AckedAt != nil || p.ClearedAt != nil {
-		t.Errorf("downtime-inflated 404 should not be auto-acked: %+v", p)
+		t.Errorf("3594.14: downtime-inflated 404 should not be auto-acked even with reminder: %+v", p)
+	}
+
+	// Regression test for 3594.8: when more than jobDigestMaxItems (4)
+	// permanent 404s are due for a 7d reminder simultaneously, only the 4
+	// displayed in the digest are auto-acked; the 5th (cut by "and N more")
+	// stays unacked until its own reminder line is shown.
+	e2 := newEnv(t)
+	e2.quietLog()
+	e2.s.started = e2.clockNow()
+	tNow := e2.clockNow()
+	for _, tgt := range []string{"org/r1", "org/r2", "org/r3", "org/r4", "org/r5"} {
+		e2.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, detail, alerted_at)
+			VALUES ('forge sync', 'repo sync failed', ?, 'warn', ?, ?, 20, ?, 20, 'err="HTTP 404 Not Found"', ?)`,
+			tgt, tNow.Add(-10*24*time.Hour).UnixMilli(), tNow.UnixMilli(), tNow.Add(-10*24*time.Hour).UnixMilli(), tNow.Add(-8*24*time.Hour).UnixMilli())
+	}
+	e2.s.CheckJobHealth(e2.ctx)
+	for _, tgt := range []string{"org/r1", "org/r2", "org/r3", "org/r4"} {
+		if p := e2.problemOf("forge sync", "repo sync failed", tgt); p == nil || p.AckedAt == nil {
+			t.Errorf("3594.8: displayed reminder %s was not auto-acked: %+v", tgt, p)
+		}
+	}
+	if p := e2.problemOf("forge sync", "repo sync failed", "org/r5"); p == nil || p.AckedAt != nil {
+		t.Errorf("3594.8: truncated 5th reminder org/r5 should not be auto-acked when not shown in digest: %+v", p)
 	}
 }
 
-// Stale non-persistent entries past retention (max(7d, 4*period)) are
-// auto-cleared, slow jobs failing up to 21d apart (inside 4*7d = 28d) still
-// reach persistence (3550.1), and unacknowledged persistent problems (periodic
-// or startup) are NEVER auto-cleared.
+// Stale non-persistent entries quiet past max(problemGap, 4*period) are
+// auto-cleared by clearStaleProblems, slow jobs failing up to 21d apart
+// (inside 4*7d = 28d) still reach persistence (3550.1), and stale triage NEVER
+// clears active unacknowledged persistent problems (periodic or startup);
+// quiet-gap recovery clearing of periodic persistent problems happens only in
+// clearProblemsOver once the failure stops recurring (3594.3, 3594.4).
 func TestClearStaleNonPersistentNeverClearsUnackedPersistent(t *testing.T) {
 	e := newEnv(t)
 	e.quietLog()
@@ -569,17 +640,27 @@ func TestServerStatusADR139ProblemNoise(t *testing.T) {
 		ms(45*24*time.Hour), ms(45*24*time.Hour), ms(45*24*time.Hour), ms(44*24*time.Hour), e.admin.User.ID)
 	checkNoise(1, 0, 2, false)
 
-	// Add 1 auto-acked open problem -> 2 acked (1 auto) vs 2 open -> equal, Reopen=false.
+	// Add 2 system auto-acked open problems -> AutoAcked=2, but Acked (human
+	// acks) stays 1 and Reopen stays false (3594.1: auto-triage alone cannot
+	// trigger Reopen).
 	e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, acked_at, ack_reason)
-		VALUES ('sync', 'err', 'acked-2', 'warn', ?, ?, 5, ?, 5, ?, ?)`,
+		VALUES ('sync', 'err', 'auto-1', 'warn', ?, ?, 5, ?, 5, ?, ?),
+		       ('sync', 'err', 'auto-2', 'warn', ?, ?, 5, ?, 5, ?, ?)`,
+		ms(10*24*time.Hour), ms(time.Hour), ms(10*24*time.Hour), ms(time.Hour), autoAckPermanentReason,
 		ms(10*24*time.Hour), ms(time.Hour), ms(10*24*time.Hour), ms(time.Hour), autoAckPermanentReason)
-	checkNoise(2, 1, 2, false)
+	checkNoise(1, 2, 2, false)
+
+	// Add 1 more human-acked open problem -> 2 human acked vs 2 open -> equal, Reopen=false.
+	e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, acked_at, acked_by, ack_reason)
+		VALUES ('sync', 'err', 'acked-2', 'warn', ?, ?, 5, ?, 5, ?, ?, 'known')`,
+		ms(10*24*time.Hour), ms(time.Hour), ms(10*24*time.Hour), ms(time.Hour), e.admin.User.ID)
+	checkNoise(2, 2, 2, false)
 
 	// Add a 3rd human-acked problem cleared 5 days ago (inside 30d window): 3 > 2 -> Reopen=true.
 	e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, cleared_at, acked_at, acked_by, ack_reason)
 		VALUES ('sync', 'err', 'acked-3', 'warn', ?, ?, 5, ?, 5, ?, ?, ?, 'known')`,
 		ms(15*24*time.Hour), ms(5*24*time.Hour), ms(15*24*time.Hour), ms(4*24*time.Hour), ms(10*24*time.Hour), e.admin.User.ID)
-	st := checkNoise(3, 1, 2, true)
+	st := checkNoise(3, 2, 2, true)
 
 	// Verify JSON serialization exposes the expected problem_noise fields (3525.14).
 	raw, err := json.Marshal(st)
@@ -598,14 +679,14 @@ func TestServerStatusADR139ProblemNoise(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if decoded.ProblemNoise.WindowDays != 30 || decoded.ProblemNoise.Acked != 3 || decoded.ProblemNoise.AutoAcked != 1 || decoded.ProblemNoise.Open != 2 || !decoded.ProblemNoise.Reopen {
+	if decoded.ProblemNoise.WindowDays != 30 || decoded.ProblemNoise.Acked != 3 || decoded.ProblemNoise.AutoAcked != 2 || decoded.ProblemNoise.Open != 2 || !decoded.ProblemNoise.Reopen {
 		t.Errorf("JSON problem_noise = %+v", decoded.ProblemNoise)
 	}
 
-	// Age acked-3 outside the 30-day window: back to 2 vs 2 -> Reopen=false.
+	// Age acked-3 outside the 30-day window: back to 2 human acked vs 2 open -> Reopen=false.
 	e.exec(`UPDATE job_problems SET first_at = ?, last_at = ?, streak_since = ?, cleared_at = ?, acked_at = ? WHERE target = 'acked-3'`,
 		ms(45*24*time.Hour), ms(35*24*time.Hour), ms(45*24*time.Hour), ms(34*24*time.Hour), ms(40*24*time.Hour))
-	checkNoise(2, 1, 2, false)
+	checkNoise(2, 2, 2, false)
 }
 
 // Persistent-problem admin notices are rate-limited to at most once per 6h,
@@ -750,7 +831,8 @@ func TestJobHealthObservabilityLogs(t *testing.T) {
 	}
 }
 
-// Concurrent CheckJobHealth, ServerStatus, and database writes must be race-free (3525.14).
+// Concurrent CheckJobHealth, ServerStatus, and contending database writes must
+// succeed without errors or data races (3525.14, 3594.15).
 func TestCheckJobHealthConcurrentWithWrites(t *testing.T) {
 	e := newEnv(t)
 	e.quietLog()
@@ -758,31 +840,42 @@ func TestCheckJobHealthConcurrentWithWrites(t *testing.T) {
 	e.s.CheckJobHealth(e.ctx)
 
 	var wg sync.WaitGroup
+	errs := make(chan error, 128)
 	for range 4 {
-		wg.Add(1)
+		wg.Add(3)
 		go func() {
 			defer wg.Done()
-			for range 10 {
+			for range 8 {
 				e.s.CheckJobHealth(e.ctx)
 			}
 		}()
-		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for range 10 {
-				_, _ = e.s.ServerStatus(e.ctx, e.admin)
+			for range 8 {
+				st, err := e.s.ServerStatus(e.ctx, e.admin)
+				if err != nil {
+					errs <- err
+				} else if st.ProblemNoise.WindowDays != 30 {
+					errs <- errors.New("unexpected ProblemNoise.WindowDays")
+				}
 			}
 		}()
-		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for range 10 {
-				_ = e.s.write(e.ctx, SystemActor(), func(t *tx) error {
+			for range 8 {
+				if err := e.s.write(e.ctx, SystemActor(), func(t *tx) error {
+					time.Sleep(5 * time.Millisecond)
 					var one int
 					return t.QueryRowContext(e.ctx, `SELECT 1`).Scan(&one)
-				})
+				}); err != nil {
+					errs <- err
+				}
 			}
 		}()
 	}
 	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("concurrent operation failed: %v", err)
+	}
 }
