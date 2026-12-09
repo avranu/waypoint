@@ -671,10 +671,19 @@ func TestCrossFamilyTranscriptReviewFailsClosedOnUnknownAuthorAndIgnoresUnredact
 	if err != nil {
 		t.Fatalf("PreflightShip unredacted: %v", err)
 	}
-	for _, r := range pre.Results {
-		if r.Check == "tdd_transcript" && r.Verdict != pipeline.VerdictSkipped {
-			t.Fatalf("unredacted transcript must be ignored (tdd_transcript verdict=%q, want skipped; summary=%q)", r.Verdict, r.Summary)
+	// The gate must be there and skipped: a missing gate would pass a loop
+	// that only checks the results it finds (PR #756 review).
+	unredGate := -1
+	for i, r := range pre.Results {
+		if r.Check == "tdd_transcript" {
+			unredGate = i
 		}
+	}
+	if unredGate < 0 {
+		t.Fatalf("tdd_transcript result missing from PreflightShip on an unredacted transcript: %+v", pre.Results)
+	}
+	if r := pre.Results[unredGate]; r.Verdict != pipeline.VerdictSkipped {
+		t.Fatalf("unredacted transcript must be ignored (tdd_transcript verdict=%q, want skipped; summary=%q)", r.Verdict, r.Summary)
 	}
 
 	// Part 2: Unknown author model family must fail closed (0 LLM calls, state='skipped' when TDD passed).
@@ -874,16 +883,27 @@ func TestTranscriptReviewAudit3780Regressions(t *testing.T) {
 
 	// 5. 3780.12: reviewHealthIssues uses server-side guidance (not Haiku) and skips second-read confirmation alarm.
 	probs := reviewHealthIssues(nil, nil, []AgainHelperStat{{
+		// Above healthMinRuns/healthMinLeads, so a Haiku check with these
+		// counts would raise both the doesn't-run and rarely-confirmed alarms.
 		Check:    transcriptQualityCheckName,
-		Runs:     10,
-		Skipped:  8,
-		Answered: 10,
-		Raised:   20,
+		Runs:     healthMinRuns + 10,
+		Skipped:  healthMinRuns,
+		Answered: healthMinRuns + 10,
+		Raised:   healthMinLeads * 2,
 	}}, nil)
+	// Most runs skipped must raise the server-side alarm; without it the
+	// loop below would pass on no issues at all (PR #756 review).
+	serverSideAlarm := false
 	for _, pr := range probs {
 		if strings.Contains(pr.title, "Haiku") || strings.Contains(pr.title, "rarely confirmed") {
 			t.Fatalf("transcript_quality health alarm must not claim Haiku or rarely-confirmed second read: %+v", pr)
 		}
+		if strings.Contains(pr.title, "server-side check "+transcriptQualityCheckName) {
+			serverSideAlarm = true
+		}
+	}
+	if !serverSideAlarm {
+		t.Fatalf("reviewHealthIssues raised no server-side transcript_quality alarm for most runs skipped: %+v", probs)
 	}
 
 	// 6. 3780.29: evalShipDeterministic(..., true) records tdd_transcript VerdictSkipped in quality_check_runs.

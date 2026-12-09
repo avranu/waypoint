@@ -556,6 +556,10 @@ func (s *Service) executeTranscriptQualityReview(ctx context.Context, prep *tran
 	var servedModel string
 	var runErr error
 	var familyDegraded bool
+	// answered, not servedModel, says the cross-family model ran: a provider
+	// routed with the author family excluded may answer without naming the
+	// model it served, and its findings still count (PR #756 review).
+	answered := false
 
 	if len(chain) > 0 {
 		diffSummary := strings.Join(prep.diffFiles, "\n")
@@ -579,6 +583,7 @@ func (s *Service) executeTranscriptQualityReview(ctx context.Context, prep *tran
 			runErr = err
 			s.log.WarnContext(ctx, "cross-family transcript quality review failed", "audit", prep.auditID, "round", prep.roundID, "err", err)
 		} else {
+			answered = true
 			servedModel = strings.TrimSpace(used.Model)
 			rawAns, _ := json.Marshal(ans)
 			parsed, perr := transcriptreview.ParseReviewResponse(rawAns)
@@ -617,7 +622,7 @@ func (s *Service) executeTranscriptQualityReview(ctx context.Context, prep *tran
 	}
 
 	// Deterministic TDD fallback when no cross-family LLM answered.
-	if servedModel == "" {
+	if !answered {
 		if det := transcriptreview.DeterministicTDDFinding(digest.TDD); det != nil {
 			note := "no separate-family model configured; deterministic TDD check only"
 			if runErr != nil {
