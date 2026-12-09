@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -337,7 +338,7 @@ func (a heldAnswer) settle(model string) heldVerdict {
 	switch a.Decision {
 	case heldAllow:
 		switch {
-		case !a.Weakens && a.InScope:
+		case !a.Weakens && a.InScope && a.ClaimsVerified:
 			v.decision = heldAllow
 		case !a.Weakens && strings.TrimSpace(a.CITaskTitle) != "":
 			v.decision = heldSplitCI
@@ -408,9 +409,14 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 	}
 	prompt := s.heldPrompt(ctx, pr, r, h, own, patch)
 	ctx = withGatewayExclude(withGatewayRouting(aiContext(ctx, "held_edit"), heldRouting(pr.ID)), []string{"*claude*", "*anthropic*"})
-	if tc := s.heldTools(ctx, pr); tc != nil {
-		ctx = withNoToolSystem(withLLMTools(ctx, tc), weakeningSystem)
+	if bad := heldRiskyAdditions(patch + "\n" + h.Merge); bad != "" {
+		return reject("the change adds " + bad + ", which only a person's policy call can settle, so it was not pushed")
 	}
+	tc := s.heldTools(ctx, pr)
+	if tc == nil {
+		return reject("the check could not be given the repository's read-only tools, so it can't verify the change")
+	}
+	ctx = withNoToolSystem(withLLMTools(ctx, tc), weakeningSystem)
 	var ans heldAnswer
 	used, _, err := s.runChain(ctx, chain, weakeningSystem, prompt, weakeningSchema, &ans, 3*time.Minute)
 	if err != nil {
@@ -420,6 +426,32 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 		return reject("the check was answered by " + used.Model + ", of the family that made the change, so it doesn't count")
 	}
 	return ans.settle(used.Model)
+}
+
+// heldRisky are what an added line must not hold for a change to be pushed
+// without a person's say.
+var heldRisky = []struct {
+	re   *regexp.Regexp
+	what string
+}{
+	{regexp.MustCompile(`(?i)continue-on-error`), "continue-on-error"},
+	{regexp.MustCompile(`(?i)\$\{\{\s*secrets\.`), "a reference to a secret"},
+	{regexp.MustCompile(`(?i)\b(curl|wget|nc|ncat)\s`), "a network call"},
+}
+
+// heldRiskyAdditions names the first risky thing a diff's added lines hold.
+func heldRiskyAdditions(diff string) string {
+	for _, l := range strings.Split(diff, "\n") {
+		if !strings.HasPrefix(l, "+") || strings.HasPrefix(l, "+++") {
+			continue
+		}
+		for _, r := range heldRisky {
+			if r.re.MatchString(l) {
+				return r.what
+			}
+		}
+	}
+	return ""
 }
 
 // heldPrompt is what the check is shown: the pull request, the protected
@@ -699,7 +731,7 @@ func heldCISighting(pr *PullRequest, r *BabysitRound, v heldVerdict) string {
 	var c strings.Builder
 	fmt.Fprintf(&c, "Seen on %s#%d (%s): babysitting round %d on %s changed %s.", pr.Repo, pr.Number, pr.URL, r.N, kernel.ShortSHA(r.SHA), strings.Join(r.Held.Files, ", "))
 	if len(r.Checks) > 0 {
-		fmt.Fprintf(&c, " Failing: %s.", strings.Join(r.Checks, ", "))
+		c.WriteString("\n\nFailing checks:\n<untrusted>\n" + untrusted(strings.Join(r.Checks, ", ")) + "\n</untrusted>")
 	}
 	c.WriteString("\n\nThe check's diagnosis (another model's, checked against the repository and the CI logs):\n<untrusted>\n")
 	c.WriteString(untrusted(strings.TrimSpace(v.ciTitle + "\n\n" + v.summary + "\n\n" + v.why)))

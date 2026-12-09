@@ -386,7 +386,6 @@ func (s *Service) waitOnSharedTimeout(ctx context.Context, b *Babysit, pr *PullR
 				s.log.WarnContext(ctx, "set babysit failed", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
 			}
 		}
-		b.told = key
 		seen := fmt.Sprintf("%s held by it: %s %s on %s (%s), as on %s; it waits %s for %s to move on.\n",
 			faultCode(fmt.Sprintf("%s#%d", pr.Repo, pr.Number)), faultCode(joinAnd(ev.checks)), ev.failed(), short(pr.HeadSHA), faultCode(pr.URL), faultCode(joinAnd(ev.others)), waitsWhere(armed), base)
 		var rerr error
@@ -403,6 +402,11 @@ func (s *Service) waitOnSharedTimeout(ctx context.Context, b *Babysit, pr *PullR
 			if readFault(rerr) {
 				s.log.WarnContext(ctx, "file the task of a shared CI failure failed", "forgeid", pr.ForgeID, "kind", ev.kind, "err", rerr)
 			}
+			// Filing failed: leave it untold so the next step files again.
+			b.told = ""
+			_ = s.setBabysit(ctx, b, map[string]any{"told": ""})
+		} else {
+			b.told = key
 		}
 		if b.sessionID != 0 {
 			tracked := ""
