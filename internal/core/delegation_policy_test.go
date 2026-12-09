@@ -663,6 +663,10 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 				}
 				continue
 			}
+			if d == nil {
+				t.Errorf("%s %s: no delegation returned", tc.harness, def.Key)
+				continue
+			}
 			for _, pair := range []struct {
 				kind, text string
 			}{
