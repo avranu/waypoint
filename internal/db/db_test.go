@@ -739,11 +739,29 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		// 13: Clean Claude session active at draw 100000 with matching claimed_by -> stays claude:thompson
 		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (13, 1, 13, 'T13', '', 1, 1, 'anthropic/claude-code', 0, 0)`,
 		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (19, 1, 'box', 'cl-clean-13', 'claude', 'anthropic/claude-code', 13, 'ended', 90000, 120000)`,
+		// 14: Shipped task (claimed_by='') with earlier ended Claude session/run and session-less Antigravity run at draw -> antigravity:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (14, 1, 14, 'T14', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (20, 1, 'box', 'cl-old-14', 'claude', 'anthropic/claude-code', 14, 'ended', 1000, 2000)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (1, 14, 'anthropic/claude-code', 1, 1000, 2000, 'released', 20)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (2, 14, 'google/antigravity', 1, 100000, 200000, 'done', NULL)`,
+		// 15: Shipped task (claimed_by='') with live overlapping Claude session and session-less Antigravity run at draw -> antigravity:mixed (never claude:thompson)
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (15, 1, 15, 'T15', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (21, 1, 'box', 'cl-live-15', 'claude', 'anthropic/claude-code', 15, 'working', 50000, 700000)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (3, 15, 'google/antigravity', 1, 100000, 200000, 'done', NULL)`,
+		// 16: Mirror of 15: shipped task (claimed_by='') with live overlapping Antigravity session and session-less Claude run at draw -> claude:mixed
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (16, 1, 16, 'T16', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (22, 1, 'box', 'ag-live-16', 'antigravity', 'google/antigravity', 16, 'working', 50000, 700000)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (4, 16, 'anthropic/claude-code', 1, 100000, 200000, 'done', NULL)`,
+		// 17: Shipped task (claimed_by='') where Claude ran at draw and Antigravity took over later -> claude:mixed
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (17, 1, 17, 'T17', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (23, 1, 'box', 'cl-draw-17', 'claude', 'anthropic/claude-code', 17, 'ended', 90000, 150000)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (5, 17, 'anthropic/claude-code', 1, 100000, 150000, 'released', 23)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (6, 17, 'google/antigravity', 1, 500000, 600000, 'done', NULL)`,
 	}
 	for n := 1; n <= 7; n++ {
 		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (%d, 'scouts', 'thompson', 100, '')`, n))
 	}
-	for n := 8; n <= 13; n++ {
+	for n := 8; n <= 17; n++ {
 		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (%d, 'scouts', 'thompson', 100000, '')`, n))
 	}
 	for _, q := range qs {
@@ -758,7 +776,7 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 	if err := d.W.QueryRowContext(ctx, `SELECT group_concat(issue_id || '=' || harness || ':' || policy, ', ') FROM (SELECT issue_id, harness, policy FROM delegation_assignments ORDER BY issue_id)`).Scan(&got); err != nil {
 		t.Fatal(err)
 	}
-	if want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=claude:thompson, 8=antigravity:thompson, 9=claude:mixed, 10=claude:mixed, 11=antigravity:thompson, 12=claude:mixed, 13=claude:thompson"; got != want {
+	if want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=claude:thompson, 8=antigravity:thompson, 9=claude:mixed, 10=claude:mixed, 11=antigravity:thompson, 12=claude:mixed, 13=claude:thompson, 14=antigravity:thompson, 15=antigravity:mixed, 16=claude:mixed, 17=claude:mixed"; got != want {
 		t.Errorf("backfilled rows = %q\n             want %q", got, want)
 	}
 }
