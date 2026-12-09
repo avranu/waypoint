@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -944,5 +945,98 @@ doneDrain:
 	}
 	if babysitEx != 0 {
 		t.Fatalf("expected 0 Claude exhaustion events for codex babysit limit, got %d", babysitEx)
+	}
+}
+
+// TestMidTurnExhaustionRepeatedCallsEmitOnce drives every shape the mid-turn
+// recorder is called with (a round that already has a not_employed_repo_off
+// row, a round without one, and a PR-only babysit call) several times each,
+// as repeated planReview passes and status-line samples do, and checks each
+// shape writes one row and emits EvQuotaExhaustedMidTurn once.
+func TestMidTurnExhaustionRepeatedCallsEmitOnce(t *testing.T) {
+	a, _ := auditAPEnv(t)
+	orig := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Repeated exhaustion", Agent: "claude"})
+	a.grokPR(orig.ID, 98, "ddd888")
+	var prID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = 98`).Scan(&prID); err != nil {
+		t.Fatal(err)
+	}
+	now := a.clockNow().UTC().Truncate(time.Minute)
+	a.setClock(now)
+	nowMS := now.UnixMilli()
+	resetMS := now.Add(2 * time.Hour).UnixMilli()
+
+	newRound := func() int64 {
+		t.Helper()
+		res, err := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, project_id, kind, state, created_at, updated_at)
+			VALUES (?, ?, 'review', 'running', ?, ?)`, orig.ID, a.p.ID, nowMS, nowMS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		return id
+	}
+	offRound := newRound()
+	if _, err := a.s.db.W.Exec(`INSERT INTO review_quota_events(project_id, issue_id, round_id, user_id, strategy, trigger_source, created_at)
+		VALUES (?,?,?,?,?,?,?)`, a.p.ID, orig.ID, offRound, a.admin.User.ID, QuotaStrategyNotEmployed, QuotaTriggerOpenLLMsFailed, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	plainRound := newRound()
+
+	sub := a.s.Hub.Subscribe(a.admin.User.ID)
+	defer a.s.Hub.Unsubscribe(sub)
+
+	for i := 0; i < 3; i++ {
+		at := nowMS + int64(i)*time.Minute.Milliseconds()
+		a.s.recordMidTurnQuotaExhaustionAt(a.ctx, a.admin.User.ID, a.p.ID, orig.ID, offRound, prID, 0,
+			"acme/app", "wp-98", "ddd888", QuotaTriggerReviewAudit, "", "limit", resetMS, at)
+		a.s.recordMidTurnQuotaExhaustionAt(a.ctx, a.admin.User.ID, a.p.ID, orig.ID, plainRound, prID, 0,
+			"acme/app", "wp-98", "ddd888", QuotaTriggerReviewAudit, "", "limit", resetMS, at)
+		a.s.recordMidTurnQuotaExhaustionAt(a.ctx, a.admin.User.ID, a.p.ID, 0, 0, prID, 0,
+			"acme/app", "wp-98", "ddd888", QuotaTriggerBabysitRound, "", "limit", resetMS, at)
+	}
+	a.s.Wait()
+
+	emitted := map[string]int{}
+	for done := false; !done; {
+		select {
+		case e := <-sub.C:
+			if e.Kind != EvQuotaExhaustedMidTurn {
+				continue
+			}
+			key := e.New
+			if rid, _ := e.Data["round_id"].(int64); rid != 0 {
+				key = fmt.Sprintf("round:%d", rid)
+			}
+			emitted[key]++
+		default:
+			done = true
+		}
+	}
+	want := map[string]int{
+		fmt.Sprintf("round:%d", offRound):   1,
+		fmt.Sprintf("round:%d", plainRound): 1,
+		QuotaTriggerBabysitRound:            1,
+	}
+	if fmt.Sprint(emitted) != fmt.Sprint(want) {
+		t.Fatalf("EvQuotaExhaustedMidTurn per caller = %v, want %v", emitted, want)
+	}
+
+	var offRows, offExhausted int
+	if err := a.s.db.R.QueryRow(`SELECT count(*), coalesce(sum(exhausted_mid_turn), 0) FROM review_quota_events WHERE round_id = ?`, offRound).Scan(&offRows, &offExhausted); err != nil {
+		t.Fatal(err)
+	}
+	if offRows != 1 || offExhausted != 1 {
+		t.Fatalf("repo-off round: rows=%d exhausted=%d, want the one not_employed row marked exhausted", offRows, offExhausted)
+	}
+	var plainRows, babysitRows int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE round_id = ? AND strategy = ?`, plainRound, QuotaStrategyMidTurnExhausted).Scan(&plainRows); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE trigger_source = ?`, QuotaTriggerBabysitRound).Scan(&babysitRows); err != nil {
+		t.Fatal(err)
+	}
+	if plainRows != 1 || babysitRows != 1 {
+		t.Fatalf("mid_turn rows: round=%d babysit=%d, want 1 each", plainRows, babysitRows)
 	}
 }
