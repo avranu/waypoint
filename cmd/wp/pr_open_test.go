@@ -907,3 +907,139 @@ func TestReviewIntentPR(t *testing.T) {
 		}
 	}
 }
+
+// Multi-commit taskless branches with opaque generated names (t3/<hex>, pure
+// hex hashes, worktree-*, agent-*) must never fall back to humanBranch and
+// title the PR with a raw hash; prefer -m or the first meaningful non-merge
+// commit subject while keeping humanBranch for descriptive branches (WP-2286).
+func TestCLIPROpenOpaqueBranchTitle(t *testing.T) {
+	e := newEnv(t)
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	for _, k := range []string{"GIT_AUTHOR", "GIT_COMMITTER"} {
+		t.Setenv(k+"_NAME", "T")
+		t.Setenv(k+"_EMAIL", "t@example.com")
+	}
+	me := e.login()
+	ctx := context.Background()
+	fg := &openForge{}
+	e.svc.Forges = fg
+	kind, base, token := "forgejo", "https://git.example.com", "tok"
+	f, err := e.svc.CreateForge(ctx, me, core.ForgeInput{Kind: &kind, BaseURL: &base, Token: &token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgePeople(t, e, me, f)
+	p, err := e.svc.CreateProject(ctx, me, core.ProjectInput{Name: ptr("JobHunt")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.AddProjectRepo(ctx, me, p.Key, f.ID, "assistant/jobhunt", false); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.Wait()
+
+	bare := filepath.Join(t.TempDir(), "origin.git")
+	sh(t, "", "init", "-q", "--bare", bare)
+	dir := gitRepo(t, "git@git.example.com:assistant/jobhunt.git")
+	sh(t, dir, "config", "url."+bare+".pushInsteadOf", "git@git.example.com:assistant/jobhunt.git")
+	sh(t, dir, "checkout", "-q", "-b", "main")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "initial")
+	sh(t, dir, "push", "-q", "origin", "main")
+
+	lastCreated := func() core.NewPR {
+		t.Helper()
+		fg.mu.Lock()
+		defer fg.mu.Unlock()
+		if len(fg.created) == 0 {
+			t.Fatal("no PR created")
+		}
+		return fg.created[len(fg.created)-1]
+	}
+
+	// 1. Multi-commit t3/<hex> without -m or --title uses first meaningful commit subject.
+	sh(t, dir, "checkout", "-q", "-b", "t3/89eb73d0", "main")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Add job deduplication")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Add dedup unit tests")
+	e.wp("pr", "open")
+	if got := lastCreated().Title; got != "Add job deduplication" {
+		t.Errorf("t3/89eb73d0 multi-commit title = %q, want %q", got, "Add job deduplication")
+	}
+
+	// 2. Multi-commit t3/<hex> with a leading git merge commit using a custom
+	// message (exercises %P parent-count detection independently of subject
+	// heuristics) and a wip commit skips both.
+	sh(t, dir, "checkout", "-q", "-b", "side-sync", "main")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Side work")
+	sh(t, dir, "checkout", "-q", "-b", "t3/9cf9b276", "main")
+	sh(t, dir, "merge", "-q", "--no-ff", "-m", "Sync main", "side-sync")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "wip")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Fix scraper retry backoff")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Fix lint")
+	e.wp("pr", "open")
+	if got := lastCreated().Title; got != "Fix scraper retry backoff" {
+		t.Errorf("t3/9cf9b276 merge+wip title = %q, want %q", got, "Fix scraper retry backoff")
+	}
+
+	// 3. Multi-commit t3/<hex> shipped with -m uses the first line of -m.
+	sh(t, dir, "checkout", "-q", "-b", "t3/56e88f6b", "main")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Draft salary parser")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Handle currency symbols")
+	e.wp("ship", "--no-check", "-m", "Parse salary ranges cleanly\n\nSupports USD and EUR formats.")
+	if got := lastCreated().Title; got != "Parse salary ranges cleanly" {
+		t.Errorf("t3/56e88f6b ship -m title = %q, want %q", got, "Parse salary ranges cleanly")
+	}
+
+	// 4. Single-commit wip branch shipped with -m honors -m instead of titling "wip".
+	sh(t, dir, "checkout", "-q", "-b", "t3/1234abcd", "main")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "wip")
+	e.wp("ship", "--no-check", "-m", "Harden webhook parser")
+	if got := lastCreated().Title; got != "Harden webhook parser" {
+		t.Errorf("single wip commit ship -m title = %q, want %q", got, "Harden webhook parser")
+	}
+
+	// 5. Other opaque generated branch shapes (pure hex, worktree-*, agent-*).
+	for _, tc := range []struct {
+		branch string
+		subj   string
+	}{
+		{"4f479820", "Normalize company names"},
+		{"worktree-abc123", "Cache search responses"},
+		{"agent-a1b2c3d4", "Prevent duplicate alerts"},
+	} {
+		sh(t, dir, "checkout", "-q", "-b", tc.branch, "main")
+		sh(t, dir, "commit", "-q", "--allow-empty", "-m", tc.subj)
+		sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Follow-up polish")
+		e.wp("pr", "open")
+		if got := lastCreated().Title; got != tc.subj {
+			t.Errorf("%s multi-commit title = %q, want %q", tc.branch, got, tc.subj)
+		}
+	}
+
+	// 6. Descriptive non-opaque multi-commit branches (including namespaced
+	// agent-* leaves like feat/agent-dashboard) still humanize the branch name.
+	for _, tc := range []struct {
+		branch string
+		want   string
+	}{
+		{"feat/add-dark-mode", "Add dark mode"},
+		{"feat/agent-dashboard", "Agent dashboard"},
+	} {
+		sh(t, dir, "checkout", "-q", "-b", tc.branch, "main")
+		sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Part one on "+tc.branch)
+		sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Part two on "+tc.branch)
+		e.wp("pr", "open")
+		if got := lastCreated().Title; got != tc.want {
+			t.Errorf("%s multi-commit title = %q, want %q", tc.branch, got, tc.want)
+		}
+	}
+
+	// 7. Explicit --title still overrides on an opaque branch.
+	sh(t, dir, "checkout", "-q", "-b", "t3/deadbeef", "main")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Commit one")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Commit two")
+	e.wp("pr", "open", "--title", "Explicit PR title")
+	if got := lastCreated().Title; got != "Explicit PR title" {
+		t.Errorf("explicit --title on opaque branch = %q, want %q", got, "Explicit PR title")
+	}
+}

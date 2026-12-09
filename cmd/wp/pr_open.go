@@ -18,6 +18,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/codeindex"
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/core/prtitle"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -713,10 +714,7 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 		text = title
 	}
 	if text == "" {
-		text = commits[0].subject
-		if len(commits) > 1 {
-			text = humanBranch(branch)
-		}
+		text = defaultPRTitle(branch, f.summary, commits)
 	}
 	if !*f.noPush {
 		c.mergeBaseIfForkedTwice(base)
@@ -1004,7 +1002,10 @@ var (
 	prOpenSleep   = time.Sleep
 )
 
-type commitInfo struct{ subject, body string }
+type commitInfo struct {
+	subject, body string
+	merge         bool
+}
 
 func localGit(args ...string) (string, error) {
 	cmd := exec.Command("git", args...) // #nosec G204 G702 -- fixed git subcommands; values are arguments, not a shell
@@ -1061,7 +1062,7 @@ func baseRef(flag string) string {
 // fetched since don't exclude, and their keys aren't this change's issue
 // (WP-487: #206's commits named WP-418 and it was linked to #219).
 func commitsSince(base string, not ...string) []commitInfo {
-	args := []string{"log", "--first-parent", "--reverse", "--format=%s%x1f%b%x1e", base + "..HEAD"}
+	args := []string{"log", "--first-parent", "--reverse", "--format=%P%x1f%s%x1f%b%x1e", base + "..HEAD"}
 	if len(not) > 0 {
 		args = append(append(args, "--not"), not...)
 	}
@@ -1075,8 +1076,16 @@ func commitsSince(base string, not ...string) []commitInfo {
 		if rec == "" {
 			continue
 		}
-		subj, body, _ := strings.Cut(rec, "\x1f")
-		cs = append(cs, commitInfo{strings.TrimSpace(subj), strings.TrimSpace(body)})
+		parents, rest, ok := strings.Cut(rec, "\x1f")
+		if !ok {
+			continue
+		}
+		subj, body, _ := strings.Cut(rest, "\x1f")
+		cs = append(cs, commitInfo{
+			subject: strings.TrimSpace(subj),
+			body:    strings.TrimSpace(body),
+			merge:   len(strings.Fields(parents)) > 1,
+		})
 	}
 	return cs
 }
@@ -1320,14 +1329,53 @@ func (c *cli) issueFor(sc *scope, flag, branch, repo string, commits []commitInf
 
 func isClosedCategory(cat string) bool { return cat == "done" || cat == "canceled" }
 
-func humanBranch(b string) string {
-	b = b[strings.LastIndex(b, "/")+1:]
-	b = strings.NewReplacer("-", " ", "_", " ").Replace(b)
-	if b == "" {
-		return "Changes"
+// defaultPRTitle chooses a pull request title when --title is omitted and no
+// issue is linked (WP-2286). For multi-commit branches with opaque generated
+// names (e.g. t3/<hex>, pure hex hashes, worktree-*, agent-*), prefer the
+// first line of -m (msg) or the first meaningful non-merge commit subject
+// rather than turning the opaque branch name into the title.
+func defaultPRTitle(branch, msg string, commits []commitInfo) string {
+	firstMeaningful := func() string {
+		fallback := ""
+		for _, cm := range commits {
+			subj := prtitle.FirstTitleLine(cm.subject)
+			if subj == "" {
+				continue
+			}
+			if fallback == "" {
+				fallback = subj
+			}
+			if !cm.merge && !prtitle.IsNoiseCommitSubject(subj) {
+				return subj
+			}
+		}
+		return fallback
 	}
-	r := []rune(b)
-	return strings.ToUpper(string(r[:1])) + string(r[1:])
+	if len(commits) == 1 {
+		subj := prtitle.FirstTitleLine(commits[0].subject)
+		if subj != "" && !commits[0].merge && !prtitle.IsNoiseCommitSubject(subj) {
+			return subj
+		}
+		if t := prtitle.FirstTitleLine(msg); t != "" {
+			return t
+		}
+		if subj != "" {
+			return subj
+		}
+	}
+	if len(commits) > 1 && !prtitle.IsOpaqueBranch(branch) {
+		return prtitle.HumanBranch(branch)
+	}
+	if t := prtitle.FirstTitleLine(msg); t != "" {
+		return t
+	}
+	if t := firstMeaningful(); t != "" {
+		return t
+	}
+	if !prtitle.IsOpaqueBranch(branch) {
+		return prtitle.HumanBranch(branch)
+	}
+	return "Changes"
 }
 
 const defaultPRBody = `## Summary

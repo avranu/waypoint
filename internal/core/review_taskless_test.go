@@ -704,3 +704,122 @@ func TestTasklessSkipReviewDoesNotSweepOtherRepoOrProject(t *testing.T) {
 		t.Errorf("other-repo step = %q, %v (want %q)", docsStep, err, StepDue)
 	}
 }
+
+// Server-side ship of a taskless held review round with an empty stored
+// beforePR.Title must not fall back straight to an opaque branch name like
+// t3/89eb73d0 when Message, Summary, commit subjects, or a descriptive branch
+// name are available (WP-2286).
+func TestTasklessHeldShipTitleFallback(t *testing.T) {
+	cases := []struct {
+		name       string
+		branch     string
+		message    string
+		summary    string
+		bodyInputs *PRBodyInputs
+		wantTitle  string
+	}{
+		{
+			name:      "prefers first line of message on opaque branch",
+			branch:    "t3/89eb73d0",
+			message:   "Add job deduplication\n\nNormalizes URLs before insert.",
+			summary:   "Shipped deduplication.",
+			wantTitle: "Add job deduplication",
+		},
+		{
+			name:      "falls back to summary when message is empty",
+			branch:    "t3/56e88f6b",
+			summary:   "Fixed retry backoff on transient 503s.\n\nTests pass.",
+			wantTitle: "Fixed retry backoff on transient 503s.",
+		},
+		{
+			name:    "skips placeholder summary and uses first meaningful commit subject",
+			branch:  "t3/9cf9b276",
+			summary: "{task} shipped in PR #{pr} ({url}): fixed parser timeout.",
+			bodyInputs: &PRBodyInputs{
+				Summary: "- Merge branch 'main'\n- Fix parser timeout",
+				Commits: []string{
+					"Merge branch 'main' into t3/9cf9b276",
+					"Fix parser timeout\n\nBound HTTP client timeout.",
+					"Add timeout regression test",
+				},
+			},
+			wantTitle: "Fix parser timeout",
+		},
+		{
+			name:      "humanizes descriptive non-opaque branch when no message or summary",
+			branch:    "feat/add-salary-filter",
+			wantTitle: "Add salary filter",
+		},
+		{
+			name:      "falls back to raw branch only when opaque and no other context exists",
+			branch:    "t3/4f479820",
+			wantTitle: "t3/4f479820",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, box, g := firstEnv(t)
+			if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+				Merge:  true,
+				Limits: AutopilotLimits{Review: ptrOf(true), SpacingMinutes: ptrOf(120)},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			a.setClock(a.clockNow().Add(time.Minute))
+
+			res, err := a.ship("", ShipAuto, func(in *OpenPRInput) {
+				in.Head = tc.branch
+				in.Title = "placeholder-cleared-below"
+				if tc.message != "" {
+					m := tc.message
+					in.Message = &m
+				}
+				if tc.summary != "" {
+					s := tc.summary
+					in.Summary = &s
+				}
+				in.BodyInputs = tc.bodyInputs
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Held == "" || len(g.created) != 0 {
+				t.Fatalf("expected held round, got %+v (created %d)", res, len(g.created))
+			}
+
+			// Simulate a stored held round whose before_pr.title is empty
+			// (the exact failure path at review_held.go:239-248).
+			var roundID int64
+			var raw string
+			if err := a.s.db.R.QueryRow(`SELECT id, before_pr FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&roundID, &raw); err != nil {
+				t.Fatal(err)
+			}
+			var bp beforePR
+			if err := json.Unmarshal([]byte(raw), &bp); err != nil {
+				t.Fatal(err)
+			}
+			bp.Title = ""
+			patched, err := json.Marshal(bp)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.db.W.Exec(`UPDATE work_log SET before_pr = ? WHERE id = ?`, string(patched), roundID); err != nil {
+				t.Fatal(err)
+			}
+
+			a.stopWith("Pushed " + tc.branch + "; waiting for review.")
+			a.tick(61 * time.Second)
+			a.endAudit(box, "done")
+			a.tick(time.Second)
+			a.s.Wait()
+
+			if len(g.created) != 1 {
+				t.Fatalf("opened %d PRs, want 1", len(g.created))
+			}
+			if got := g.created[0].Title; got != tc.wantTitle {
+				t.Errorf("PR title = %q, want %q", got, tc.wantTitle)
+			}
+		})
+	}
+}

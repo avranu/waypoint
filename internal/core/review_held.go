@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/prtitle"
 )
 
 // A review held before its pull request (WP-688, WP-ADR60) holds up a
@@ -236,14 +238,14 @@ func (s *Service) shipRead(ctx context.Context, in shipRoundIn) (*shipRun, error
 			return nil, nil
 		}
 	}
-	title := bp.Title
-	if strings.TrimSpace(title) == "" {
+	title := strings.TrimSpace(bp.Title)
+	if title == "" {
 		if r.issueID != 0 {
 			if err := s.db.R.QueryRowContext(ctx, `SELECT title FROM issues WHERE id = ?`, r.issueID).Scan(&title); err != nil {
 				return nil, err
 			}
 		} else {
-			title = bp.Branch
+			title = fallbackTasklessTitle(bp)
 		}
 	}
 	sh.title = title
@@ -254,6 +256,50 @@ func (s *Service) shipRead(ctx context.Context, in shipRoundIn) (*shipRun, error
 		}
 	}
 	return sh, nil
+}
+
+// hasShipPlaceholders reports whether s contains unfilled wp ship --summary
+// template placeholders ({task}, {pr}, {url}) that must not appear verbatim
+// in a pull request title.
+func hasShipPlaceholders(s string) bool {
+	return strings.Contains(s, "{task}") || strings.Contains(s, "{pr}") || strings.Contains(s, "{url}")
+}
+
+// fallbackTasklessTitle chooses a pull request title for a taskless held review
+// round whose beforePR.Title is empty (WP-2286): prefer the first line of
+// bp.Message, then bp.BodyInputs.Message, then bp.Summary (when it has no
+// unfilled {task}/{pr}/{url} placeholders), then the first meaningful commit
+// subject on opaque or single-commit branches, then a humanized non-opaque
+// branch name, and only finally raw bp.Branch.
+func fallbackTasklessTitle(bp *beforePR) string {
+	if bp == nil {
+		return "Changes"
+	}
+	if t := prtitle.FirstTitleLine(bp.Message); t != "" {
+		return t
+	}
+	if bp.BodyInputs != nil {
+		if t := prtitle.FirstTitleLine(bp.BodyInputs.Message); t != "" {
+			return t
+		}
+	}
+	if t := prtitle.FirstTitleLine(bp.Summary); t != "" && !hasShipPlaceholders(t) {
+		return t
+	}
+	if bp.BodyInputs != nil && len(bp.BodyInputs.Commits) > 0 {
+		if len(bp.BodyInputs.Commits) == 1 || prtitle.IsOpaqueBranch(bp.Branch) {
+			if t := prtitle.FirstCommitTitle(bp.BodyInputs.Commits); t != "" {
+				return t
+			}
+		}
+	}
+	if !prtitle.IsOpaqueBranch(bp.Branch) {
+		return prtitle.HumanBranch(bp.Branch)
+	}
+	if b := strings.TrimSpace(bp.Branch); b != "" {
+		return b
+	}
+	return "Changes"
 }
 
 // shipAuthorize finds who the ship acts as and refuses what Waypoint may
