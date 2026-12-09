@@ -36,6 +36,9 @@ func ParseDate(v string, now time.Time) (*string, error) {
 	}
 	day := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
 	out := func(t time.Time) (*string, error) {
+		if y := t.Year(); y < 1900 || y > 9999 {
+			return nil, invalid("year %d is out of range (use a 4-digit year from 1900 to 9999)", y)
+		}
 		s := t.Format(dateLayout)
 		return &s, nil
 	}

@@ -851,6 +851,23 @@ func TestParseDate(t *testing.T) {
 			t.Errorf("ParseDate(%q) = %v %v, want %s", in, got, err, want)
 		}
 	}
+	for _, bad := range []string{"0002-12-25", "0020-12-25", "0202-12-25", "1899-12-31", "+9000y", "20260-01-01"} {
+		if got, err := ParseDate(bad, now); err == nil {
+			t.Errorf("ParseDate(%q) = %v, want error for out-of-range year", bad, deref(got))
+		}
+	}
+	e := newEnv(t)
+	p := e.project(e.admin, "Dates", "")
+	iss := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Due year validation"})
+	if _, err := e.s.UpdateIssue(e.ctx, e.admin, iss.Key, IssuePatch{DueDate: Some("0002-12-25")}); err == nil {
+		t.Fatalf("UpdateIssue accepted out-of-range due date 0002-12-25")
+	}
+	if got, err := e.s.GetIssue(e.ctx, e.admin, iss.Key); err != nil || got.DueDate != nil {
+		t.Fatalf("GetIssue after rejected due date = %v, %v; want nil", deref(got.DueDate), err)
+	}
+	if _, err := e.s.UpdateIssue(e.ctx, e.admin, iss.Key, IssuePatch{DueDate: Some("2026-12-25")}); err != nil {
+		t.Fatalf("UpdateIssue valid due date: %v", err)
+	}
 }
 
 func TestAutomationBudget(t *testing.T) {

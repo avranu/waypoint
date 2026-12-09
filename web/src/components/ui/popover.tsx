@@ -19,9 +19,11 @@ import { filterAndRankItems } from '@/lib/searchMatch'
 import { useEscapeLayer } from './layers'
 import { useHoverCard } from './hovercard'
 
+export type PopoverCloseReason = 'escape' | 'outside'
+
 interface PopoverProps {
   open: boolean
-  onClose: () => void
+  onClose: (reason?: PopoverCloseReason) => void
   anchor: RefObject<HTMLElement | null>
   children: ReactNode
   className?: string
@@ -46,7 +48,7 @@ export function Popover({
   const mobile = useMediaQuery('(max-width: 639px)')
   const depth = useContext(PopoverDepth)
   useEscapeLayer(open, () => {
-    onClose()
+    onClose('escape')
     anchor.current?.focus()
   })
 
@@ -99,7 +101,7 @@ export function Popover({
         )
         if (level > depth) return
       }
-      onClose()
+      onClose('outside')
     }
     document.addEventListener('pointerdown', onDown, true)
     return () => document.removeEventListener('pointerdown', onDown, true)
@@ -110,7 +112,7 @@ export function Popover({
     return createPortal(
       <PopoverDepth.Provider value={depth + 1}>
         <PopoverSized.Provider value={false}>
-          <div className="fixed inset-0 z-[60] bg-black/40" onClick={onClose} />
+          <div className="fixed inset-0 z-[60] bg-black/40" onClick={() => onClose('outside')} />
           <div
             ref={ref}
             data-popover={depth + 1}
