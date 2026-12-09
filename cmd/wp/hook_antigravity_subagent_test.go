@@ -412,7 +412,7 @@ func TestAntigravityInheritModelResolvesParentNeverLiteralInherit(t *testing.T) 
 	e.preInvocationModel("sub-explicit", "", "quick scan", false)
 	starts = e.posted("SubagentStart")
 	if len(starts) != 3 || starts[2]["agent_model"] != "flash" {
-		t.Fatalf("explicit launch model = %v, want flash", starts[2])
+		t.Fatalf("explicit launch model = %v, want flash", starts)
 	}
 }
 
@@ -1035,5 +1035,86 @@ func TestAntigravityDeniedInvokeDoesNotDeferSessionStart(t *testing.T) {
 	e.run(harness.KindEvent, map[string]any{"conversationId": "main-after-deny", "hookEventName": "SessionStart", "cwd": "/tmp"}, false)
 	if got := e.posted("SessionStart"); len(got) != 1 || got[0]["session_id"] != "main-after-deny" {
 		t.Fatalf("denied invoke_subagent deferred SessionStart: %v", got)
+	}
+}
+
+func TestAntigravityGrandchildSendMessageHandbackToDirectCaller(t *testing.T) {
+	e := newAgyEnv(t)
+	e.invoke("parent", map[string]any{"TypeName": "explorer", "Prompt": "coordinate review"})
+	e.preInvocation("sub-1", "coordinate review", false)
+
+	// Nested subagent sub-1 invokes grandchild adversarial-review sub-2.
+	e.invoke("sub-1", map[string]any{
+		"TypeName": "adversarial-review", "Role": "Adversarial review", "Prompt": "grandchild audit",
+	})
+	e.preInvocation("sub-2", "grandchild audit", false)
+
+	// sub-2 hands back its report via send_message to its direct caller (sub-1),
+	// followed by a brief closing status line.
+	fullPath := filepath.Join(t.TempDir(), "transcript_full.jsonl")
+	wantHandback := "1. Grandchild finding sent directly to sub-1."
+	body := agyPlannerLine(1, "gemini-4-neon-high", "", []map[string]any{
+		{"name": "send_message", "args": map[string]any{"Recipient": "sub-1", "Message": wantHandback}},
+	}) + agyPlannerLine(2, "gemini-4-neon-high", "Done.", nil)
+	if err := os.WriteFile(fullPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.stop("sub-2", fullPath, true)
+	stops := e.posted("SubagentStop")
+	if len(stops) != 1 || stops[0]["session_id"] != "parent" || stops[0]["agent_report"] != wantHandback {
+		t.Fatalf("grandchild send_message SubagentStop = %v, want report %q on parent", stops, wantHandback)
+	}
+}
+
+func TestAntigravityTrailingToolAfterSendMessageKeepsHandback(t *testing.T) {
+	e := newAgyEnv(t)
+	e.invoke("parent", map[string]any{"TypeName": "adversarial-review", "Role": "Adversarial review", "Prompt": "review with checklist"})
+	e.preInvocation("sub-trail", "review with checklist", false)
+
+	// Step 1 writes an early status message; Step 2 sends the full review via
+	// send_message; Step 3 calls a trailing housekeeping tool (update_steps)
+	// with no new text. Step 1's stale status must NOT replace Step 2's report.
+	fullPath := filepath.Join(t.TempDir(), "transcript_full.jsonl")
+	wantHandback := "1. Critical race in hook_dispatch.go:205."
+	body := agyPlannerLine(1, "gemini-4-neon-high", "Starting review of the diff.", nil) +
+		agyPlannerLine(2, "gemini-4-neon-high", "", []map[string]any{
+			{"name": "send_message", "args": map[string]any{"Recipient": "parent", "Message": wantHandback}},
+		}) +
+		agyPlannerLine(3, "gemini-4-neon-high", "", []map[string]any{
+			{"name": "update_steps", "args": map[string]any{"steps": []any{}}},
+		})
+	if err := os.WriteFile(fullPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.stop("sub-trail", fullPath, true)
+	stops := e.posted("SubagentStop")
+	if len(stops) != 1 || stops[0]["agent_report"] != wantHandback {
+		t.Fatalf("trailing tool after send_message replaced handback: %v, want %q", stops, wantHandback)
+	}
+}
+
+func TestAntigravitySymlinkTranscriptIgnored(t *testing.T) {
+	e := newAgyEnv(t)
+	secretFile := filepath.Join(t.TempDir(), "secret.jsonl")
+	if err := os.WriteFile(secretFile, []byte(agyPlannerLine(1, "gemini-4-neon-high", "SECRET-FILE-DATA", nil)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Sibling transcript_full.jsonl is a symlink: must fall back to regular compact file.
+	dir := t.TempDir()
+	compactPath := filepath.Join(dir, "transcript.jsonl")
+	fullLink := filepath.Join(dir, "transcript_full.jsonl")
+	if err := os.WriteFile(compactPath, []byte(agyPlannerLine(1, "gemini-4-neon-high", "Regular compact report.", nil)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretFile, fullLink); err != nil {
+		t.Fatal(err)
+	}
+	e.invoke("parent", map[string]any{"TypeName": "adversarial-review", "Role": "Adversarial review", "Prompt": "symlink check"})
+	e.preInvocation("sub-sym", "symlink check", false)
+	e.stop("sub-sym", compactPath, true)
+	stops := e.posted("SubagentStop")
+	if len(stops) != 1 || stops[0]["agent_report"] != "Regular compact report." {
+		t.Fatalf("symlinked transcript_full.jsonl was followed: %v", stops)
 	}
 }

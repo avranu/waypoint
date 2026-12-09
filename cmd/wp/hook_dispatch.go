@@ -341,6 +341,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		var flushedSessionCtx string
 		if !isSubagent && adapter.Name() == "antigravity" {
 			if pending := c.takePendingSessionStart(in.SessionID); pending != nil {
+				if pending.Cwd == "" {
+					pending.Cwd = in.Cwd
+				}
 				if pending.Model == "" {
 					pending.Model = in.Model
 				}
@@ -465,8 +468,10 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		// Code's contract so unattended guards, AskUserQuestion, and nested
 		// invoke_subagent calls inherit the top-level session boundary.
 		toolIn := in
+		var callerLaunch *subagentLaunch
 		if adapter.Name() == "antigravity" {
 			if l := c.subagentOf(in.SessionID); l != nil && l.Parent != "" {
+				callerLaunch = l
 				toolIn.SessionID = c.subagentRootParent(l.Parent)
 				toolIn.AgentID = in.SessionID
 			}
@@ -509,7 +514,10 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			if parentModel == "" {
 				parentModel, _ = harnessSessionModel("antigravity", in.SessionID, in.TranscriptPath)
 			}
-			c.noteSubagentLaunches(toolIn.SessionID, parentModel, harness.AntigravitySubagentLaunches(ev.RawToolInput))
+			if parentModel == "" && callerLaunch != nil {
+				parentModel = resolveAntigravitySubagentModel("", callerLaunch.Model, callerLaunch.ParentModel, callerLaunch.Parent)
+			}
+			c.noteSubagentLaunches(toolIn.SessionID, in.SessionID, parentModel, harness.AntigravitySubagentLaunches(ev.RawToolInput))
 		}
 
 		if in.ToolName == harness.ToolBash || in.ToolName == harness.ToolRead || in.ToolName == harness.ToolMonitor {

@@ -67,8 +67,8 @@ type hookEventInput struct {
 	AgentTranscript string          `json:"agent_transcript_path"` // SubagentStop
 	// What an Antigravity subagent was started as, for the SubagentStop wp
 	// makes of its last Stop (WP-2282); never on a wire payload.
-	SubagentDesc, SubagentPrompt, SubagentModel, SubagentParentModel string `json:"-"`
-	SubagentIsReview                                                 bool   `json:"-"`
+	SubagentCaller, SubagentDesc, SubagentPrompt, SubagentModel, SubagentParentModel string `json:"-"`
+	SubagentIsReview                                                                 bool   `json:"-"`
 	// What the session runs with (WP-1468). Observed in live 2.1.330 payloads
 	// for SessionStart, UserPromptSubmit, Stop and tool events; PostCompact,
 	// ConfigChange, InstructionsLoaded and PostModelSwitch and their fields are

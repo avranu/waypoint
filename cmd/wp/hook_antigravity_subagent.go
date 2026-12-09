@@ -76,7 +76,11 @@ func (c *cli) isKnownAntigravitySubagent(in hookEventInput) bool {
 // subagent conversation in (its first PreInvocation) to the parent session and
 // returns the agent instructions the server answered with ("" when none).
 func subagentStarted(c *cli, in hookEventInput, l *subagentLaunch, noPrompts bool) string {
-	model := resolveAntigravitySubagentModel(in.Model, l.Model, l.ParentModel, l.Parent)
+	obsModel := concreteSubagentModel(in.Model)
+	if obsModel == "" && in.TranscriptPath != "" {
+		obsModel, _ = harnessSessionModel("antigravity", in.SessionID, in.TranscriptPath)
+	}
+	model := resolveAntigravitySubagentModel(obsModel, l.Model, l.ParentModel, l.Parent)
 	rep, _ := evalHookEvent(c, hookEventInput{
 		Harness:       in.Harness,
 		RawEvent:      harness.EventSubagentStart,
@@ -95,6 +99,7 @@ func subagentStarted(c *cli, in hookEventInput, l *subagentLaunch, noPrompts boo
 // hook exits immediately without waiting on HTTP or transcript I/O.
 type antigravitySubagentStopPayload struct {
 	Parent         string `json:"parent"`
+	Caller         string `json:"caller,omitempty"`
 	Cwd            string `json:"cwd,omitempty"`
 	AgentID        string `json:"agent_id"`
 	AgentType      string `json:"agent_type,omitempty"`
@@ -119,6 +124,7 @@ func (p antigravitySubagentStopPayload) hookEventInput() hookEventInput {
 		AgentType:           p.AgentType,
 		AgentTranscript:     p.TranscriptPath,
 		Model:               p.Model,
+		SubagentCaller:      p.Caller,
 		SubagentDesc:        p.SubagentDesc,
 		SubagentPrompt:      p.SubagentPrompt,
 		SubagentModel:       p.SubagentModel,
@@ -146,6 +152,7 @@ func subagentStopped(c *cli, adapter harness.Adapter, in hookEventInput, ev harn
 	if l := c.finishSubagent(in.SessionID); l != nil {
 		p := antigravitySubagentStopPayload{
 			Parent:         l.Parent,
+			Caller:         l.Caller,
 			Cwd:            in.Cwd,
 			AgentID:        in.SessionID,
 			AgentType:      l.Type,
@@ -240,7 +247,7 @@ func antigravityOwnReview(in hookEventInput, ev *sessionEvent, noPrompts bool) {
 	}
 	var t subagentRead
 	if tp != "" {
-		t = readAntigravitySubagent(tp, in.SessionID)
+		t = readAntigravitySubagent(tp, in.SessionID, in.SubagentCaller)
 	}
 	report := firstNonEmpty(t.handback, t.lastText)
 	if report == "" {
@@ -255,32 +262,52 @@ func antigravityOwnReview(in hookEventInput, ev *sessionEvent, noPrompts bool) {
 	}
 }
 
+const antigravitySubagentTranscriptMax = 32 << 20
+
 // readAntigravitySubagent reads an Antigravity subagent's transcript (preferring
 // sibling transcript_full.jsonl over compact transcript.jsonl): the model that
-// ran it, its final send_message handback to parentID, and its last
+// ran it, its final send_message handback to parentID/callerID, and its last
 // PLANNER_RESPONSE content text.
-func readAntigravitySubagent(path, parentID string) subagentRead {
+func readAntigravitySubagent(path, parentID, callerID string) subagentRead {
 	var out subagentRead
 	if !filepath.IsAbs(path) {
 		return out
 	}
 	path = antigravityFullTranscriptPath(path)
-	fi, err := os.Lstat(path)
-	if err != nil || !fi.Mode().IsRegular() {
-		return out
-	}
-	f, err := os.Open(path) // #nosec G304 -- validated regular file path of this subagent's transcript
+	f, err := openRegularTranscript(path)
 	if err != nil {
 		return out
 	}
 	defer func() { _ = f.Close() }()
+	// Bound total bytes scanned on huge transcripts by reading the tail where
+	// the final report and send_message handback live.
+	var r io.Reader = f
+	skipFirst := false
+	if fi, err := f.Stat(); err == nil && fi.Size() > antigravitySubagentTranscriptMax {
+		tailOff := fi.Size() - antigravitySubagentTranscriptMax
+		if _, err := f.Seek(tailOff-1, io.SeekStart); err == nil {
+			r = io.LimitReader(f, antigravitySubagentTranscriptMax+1)
+			skipFirst = true
+		}
+	}
 	// transcript_full.jsonl stores native JSON strings in tool_calls[].args;
 	// only compact transcript.jsonl wraps string args in an extra JSON string.
 	compactQuoted := filepath.Base(path) != "transcript_full.jsonl"
 	handbackFresh := false
-	rd := bufio.NewReader(f)
+	textAfterHandback := false
+	first := true
+	rd := bufio.NewReader(r)
 	for {
 		raw, rerr := rd.ReadBytes('\n')
+		if first {
+			first = false
+			if skipFirst {
+				if rerr != nil {
+					return out
+				}
+				continue
+			}
+		}
 		if len(bytes.TrimSpace(raw)) > 0 && isAntigravityTranscriptLine(raw) {
 			var l struct {
 				Type      string `json:"type"`
@@ -295,11 +322,13 @@ func readAntigravitySubagent(path, parentID string) subagentRead {
 				if m := concreteSubagentModel(l.Model); m != "" {
 					out.model = pickWeakerModel(out.model, m)
 				}
+				stepHasText := false
 				if text := strings.TrimSpace(l.Content); text != "" {
 					out.lastText = text
+					stepHasText = true
 				}
+				sentToParent := false
 				if len(l.ToolCalls) > 0 {
-					sentToParent := false
 					for _, tc := range l.ToolCalls {
 						if tc.Name != "send_message" {
 							continue
@@ -309,14 +338,20 @@ func readAntigravitySubagent(path, parentID string) subagentRead {
 							continue
 						}
 						recip := strings.TrimSpace(agyToolArg(tc.Args, compactQuoted, "Recipient", "recipient"))
-						if parentID != "" && recip != "" && harness.SanitizeSessionID(recip) != parentID && !strings.EqualFold(recip, "parent") {
-							continue
+						if recip != "" && !strings.EqualFold(recip, "parent") {
+							sRecip := harness.SanitizeSessionID(recip)
+							matchesParent := parentID != "" && sRecip == parentID
+							matchesCaller := callerID != "" && sRecip == callerID
+							if (parentID != "" || callerID != "") && !matchesParent && !matchesCaller {
+								continue
+							}
 						}
 						out.handback = msg
 						sentToParent = true
 					}
 					if sentToParent {
 						handbackFresh = true
+						textAfterHandback = false
 					} else {
 						// Further tool work happened after an earlier send_message
 						// (e.g., an early status update); prefer later final content
@@ -324,10 +359,13 @@ func readAntigravitySubagent(path, parentID string) subagentRead {
 						handbackFresh = false
 					}
 				}
+				if stepHasText && !sentToParent && out.handback != "" {
+					textAfterHandback = true
+				}
 			}
 		}
 		if rerr != nil {
-			if !handbackFresh && out.lastText != "" {
+			if !handbackFresh && textAfterHandback && out.lastText != "" {
 				out.handback = ""
 			}
 			return out
@@ -396,5 +434,9 @@ func loadAntigravityParentID(brainDir, id string) string {
 	if err := db.QueryRow(`SELECT coalesce(parent_conversation_id,'') FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`, id).Scan(&parent); err != nil {
 		return ""
 	}
-	return strings.TrimSpace(parent)
+	parent = strings.TrimSpace(parent)
+	if parent == "" {
+		return ""
+	}
+	return harness.SanitizeSessionID(parent)
 }

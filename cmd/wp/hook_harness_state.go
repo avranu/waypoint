@@ -169,7 +169,7 @@ func (c *cli) noteSubagentPrompts(prompts []string) {
 	if len(prompts) == 0 || c.dir == "" {
 		return
 	}
-	now := time.Now()
+	now := hookNow()
 	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
 		if s.SubagentPrompts == nil {
 			s.SubagentPrompts = map[string]time.Time{}
@@ -195,6 +195,7 @@ func (c *cli) noteSubagentPrompts(prompts []string) {
 type subagentLaunch struct {
 	Digest      string    `json:"digest"`
 	Parent      string    `json:"parent"`
+	Caller      string    `json:"caller,omitempty"`
 	ParentModel string    `json:"parent_model,omitempty"`
 	Type        string    `json:"type,omitempty"`
 	Model       string    `json:"model,omitempty"`
@@ -314,9 +315,12 @@ func evictOldestSubagentPrompts(m map[string]time.Time, limit int) {
 // noteSubagentLaunches keeps the prompt digests of an invoke_subagent call's
 // subagents (isSubagentPrompt) and what the call said about each, for
 // bindSubagent.
-func (c *cli) noteSubagentLaunches(parent, parentModel string, launches []harness.SubagentLaunch) {
+func (c *cli) noteSubagentLaunches(parent, caller, parentModel string, launches []harness.SubagentLaunch) {
 	if parent == "" || len(launches) == 0 || c.dir == "" {
 		return
+	}
+	if caller == parent {
+		caller = ""
 	}
 	now := hookNow()
 	parentModel = concreteSubagentModel(parentModel)
@@ -346,6 +350,7 @@ func (c *cli) noteSubagentLaunches(parent, parentModel string, launches []harnes
 			kept = append(kept, subagentLaunch{
 				Digest:      d,
 				Parent:      parent,
+				Caller:      caller,
 				ParentModel: parentModel,
 				Type:        l.Type,
 				Model:       l.Model,
