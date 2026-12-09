@@ -55,6 +55,12 @@ type shipPull struct {
 	State  string `json:"state"`
 }
 
+// canWaitEnv reports whether this invocation has the non-JSON agent session
+// and server credentials required to wait on ship news or CI checks.
+func (c *cli) canWaitEnv() bool {
+	return !c.asJSON && c.agentHeader() != "" && c.thisSession() != "" && c.server() != "" && c.token() != ""
+}
+
 // canWaitShip: the same conditions under which endTurnAfterShip may write a
 // marker (an agent's ship, in a session with Waypoint's hooks), the wait
 // wasn't switched off, and neither the held answer nor a notice with it asks
@@ -62,10 +68,6 @@ type shipPull struct {
 // the agent's to act on now, and nothing would come while it waited. A notice
 // from a server that omits notice_needs_agent counts as asking (fail closed,
 // as in shipNeedsAgent): an older server's ship doesn't wait.
-func (c *cli) canWaitEnv() bool {
-	return !c.asJSON && c.agentHeader() != "" && c.thisSession() != "" && c.server() != "" && c.token() != ""
-}
-
 func (c *cli) canWaitShip(so shipOpts, o *openedPR) bool {
 	return !*so.noWait && !factAsks(o.HeldNeedsAgent) && (o.Notice == "" || !factAsks(o.NoticeNeedsAgent)) && c.canWaitEnv()
 }

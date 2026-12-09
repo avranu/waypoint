@@ -94,9 +94,9 @@ func TestIssueArmsDelegationByHarnessHTTP(t *testing.T) {
 		t.Fatalf("claude delegation = %+v, want scouts with haiku-worker", clGot.Delegation)
 	}
 
-	// Isolated session-CLI path (3540.8): X-Waypoint-Session-CLI=antigravity
-	// wins even when X-Waypoint-Agent is anthropic/claude-code and no
-	// X-Waypoint-Agent-Env is sent.
+	// Isolated session-CLI path: X-Waypoint-Session-CLI=antigravity wins even
+	// when X-Waypoint-Agent is anthropic/claude-code and no X-Waypoint-Agent-Env
+	// is sent.
 	isoIssue := makeIssue("CLI wins", "anthropic/claude-code", "scouts")
 	isoClient := &reqClient{
 		t:     t,

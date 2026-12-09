@@ -127,7 +127,7 @@ func classifyDelegAgent(agent string) string {
 	case strings.Contains(s, "claude") || strings.Contains(s, "anthropic"):
 		return "claude"
 	default:
-		return ""
+		return "other"
 	}
 }
 
@@ -723,7 +723,7 @@ func delegDraw(issueID int64) float64 {
 // DelegationArm is the way of working a task was given.
 type DelegationArm struct {
 	Arm    string `json:"arm"`
-	Policy string `json:"policy"` // thompson, best, excluded
+	Policy string `json:"policy"` // thompson, best, excluded, mixed
 	Text   string `json:"text,omitempty"`
 }
 
@@ -813,8 +813,9 @@ func (s *Service) delegUsageSeen(ctx context.Context, a *Actor) bool {
 // drawn the first time and kept. A task whose risk is high is given
 // nothing said; an agent whose usage isn't seen, the best arm. If a task
 // drawn on one harness is later taken over by another harness, the stored row
-// records the new harness and is marked excluded from thompson estimates so
-// per-harness partitions never mix treatments (WP-2260).
+// records the new harness and marks a thompson row 'mixed' so per-harness
+// estimates never mix treatments without inflating high-risk exclusions
+// (WP-2260).
 func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via string) (*DelegationArm, error) {
 	h := s.delegHarnessForActor(ctx, s.db.R, a)
 	if got, storedHarness, err := s.delegAssignmentOf(ctx, s.db.R, i.ID, h); err != nil || got != nil {
@@ -823,12 +824,12 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 		}
 		if cmp(storedHarness, "claude") != h {
 			if _, uerr := s.db.W.ExecContext(ctx, `UPDATE delegation_assignments
-				SET harness = ?, policy = CASE WHEN policy = 'thompson' THEN 'excluded' ELSE policy END
+				SET harness = ?, policy = CASE WHEN policy = 'thompson' THEN 'mixed' ELSE policy END
 				WHERE issue_id = ?`, h, i.ID); uerr != nil {
 				return nil, uerr
 			}
 			if got.Policy == "thompson" {
-				got.Policy = "excluded"
+				got.Policy = "mixed"
 			}
 		}
 		return got, nil
@@ -877,12 +878,19 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 
 // delegationRoundLine is what a review round's prompt adds for the task's
 // arm ("" for none, no arm, or a session harness that differs from the
-// assignment's recorded harness so mismatched instructions are never mixed
-// into another harness's partition).
+// assignment's recorded harness). On a harness mismatch, a thompson row is
+// also marked 'mixed' so cross-harness work is not attributed to the original
+// harness's partition.
 func (s *Service) delegationRoundLine(ctx context.Context, issueID, sessionID int64) string {
 	h := s.delegHarnessForSession(ctx, s.db.R, sessionID, issueID)
 	got, storedHarness, err := s.delegAssignmentOf(ctx, s.db.R, issueID, h)
-	if err != nil || got == nil || cmp(storedHarness, "claude") != h {
+	if err != nil || got == nil {
+		return ""
+	}
+	if cmp(storedHarness, "claude") != h {
+		if got.Policy == "thompson" {
+			_, _ = s.db.W.ExecContext(ctx, `UPDATE delegation_assignments SET policy = 'mixed' WHERE issue_id = ? AND policy = 'thompson'`, issueID)
+		}
 		return ""
 	}
 	return delegArmRound(got.Arm, h)
@@ -952,9 +960,10 @@ type DelegationGuard struct {
 type DelegationReport struct {
 	At        time.Time                    `json:"at"`
 	Outcome   string                       `json:"outcome"`
-	Given     int                          `json:"given"`    // tasks given an arm
-	Excluded  int                          `json:"excluded"` // high risk: nothing said
-	Best      int                          `json:"best"`     // usage not seen: the best arm
+	Given     int                          `json:"given"`           // tasks given an arm
+	Excluded  int                          `json:"excluded"`        // high risk: nothing said
+	Best      int                          `json:"best"`            // usage not seen: the best arm
+	Mixed     int                          `json:"mixed,omitempty"` // cross-harness takeover: kept out of estimates
 	Spread    float64                      `json:"spread"`
 	Arms      []DelegationArmReport        `json:"arms"`
 	Guards    []DelegationGuard            `json:"guards"`
@@ -987,6 +996,8 @@ func (p *delegPolicy) report(now time.Time) *DelegationReport {
 			rep.Excluded++
 		case "best":
 			rep.Best++
+		case "mixed":
+			rep.Mixed++
 		case "thompson":
 			drawn[r.arm] = append(drawn[r.arm], r)
 		}
@@ -1113,7 +1124,11 @@ func delegFigures(rows []*delegRow, now time.Time) DelegationFigures {
 func (r *DelegationReport) String() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "How agents are told to delegate (WP-1262), decided on %s, as of %s:\n", r.Outcome, r.At.Format("2006-01-02 15:04"))
-	fmt.Fprintf(&b, "  %d tasks given an arm: %d excluded (high risk: nothing said), %d the best arm (usage not seen); the rest drawn.\n", r.Given, r.Excluded, r.Best)
+	mixed := ""
+	if r.Mixed > 0 {
+		mixed = fmt.Sprintf(", %d mixed-harness", r.Mixed)
+	}
+	fmt.Fprintf(&b, "  %d tasks given an arm: %d excluded (high risk: nothing said), %d the best arm (usage not seen)%s; the rest drawn.\n", r.Given, r.Excluded, r.Best, mixed)
 	if r.Spread > 0 {
 		fmt.Fprintf(&b, "  One task's cost varies by a factor of %.1f once covariates are out.\n", math.Exp(r.Spread))
 	}

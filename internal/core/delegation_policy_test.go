@@ -158,17 +158,22 @@ func TestDelegationRoundLine(t *testing.T) {
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "Sonnet worker") {
 		t.Errorf("claude manager: %q", got)
 	}
-	// When sessionID is 0, delegHarnessForSession falls back to issues.claimed_by (3540.12).
+	// When sessionID is 0, delegHarnessForSession falls back to issues.claimed_by.
 	e.exec(`UPDATE issues SET claimed_by = 'google/antigravity' WHERE id = ?`, i.ID)
 	e.exec(`UPDATE delegation_assignments SET harness = 'antigravity' WHERE issue_id = ?`, i.ID)
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send)") {
 		t.Errorf("claimed_by fallback antigravity manager: %q", got)
 	}
-	// Mismatched harness between stored assignment and round session returns "" (3569.1).
-	e.exec(`UPDATE delegation_assignments SET harness = 'claude' WHERE issue_id = ?`, i.ID)
+	// Mismatched harness (including legacy harness='') returns "" and marks thompson row 'mixed'.
+	e.exec(`UPDATE delegation_assignments SET harness = '', policy = 'thompson' WHERE issue_id = ?`, i.ID)
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); got != "" {
-		t.Errorf("mismatched harness round line = %q, want empty", got)
+		t.Errorf("legacy '' row in antigravity round = %q, want empty", got)
 	}
+	var polAfterMismatch string
+	if err := e.s.db.R.QueryRow(`SELECT policy FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&polAfterMismatch); err != nil || polAfterMismatch != "mixed" {
+		t.Errorf("mismatched round policy = %q (%v), want mixed", polAfterMismatch, err)
+	}
+	e.exec(`UPDATE delegation_assignments SET policy = 'thompson' WHERE issue_id = ?`, i.ID)
 	e.exec(`UPDATE issues SET claimed_by = '' WHERE id = ?`, i.ID)
 	for _, tc := range []struct {
 		cli, agent, want string
@@ -246,7 +251,7 @@ func TestDelegationPolicyLearns(t *testing.T) {
 	}
 }
 
-// WP-2260 / 3556.1: per-harness delegation policies never pool arm effects,
+// WP-2260: per-harness delegation policies never pool arm effects,
 // drawn/measured counts, guard blocks, or Thompson shares across harnesses
 // while keeping scouts/manager strategy keys intact.
 func TestDelegationPolicyIsolatesHarnesses(t *testing.T) {
@@ -378,9 +383,6 @@ func TestDelegationInconclusiveAndSeverityWeighted(t *testing.T) {
 func TestDelegationArmTextByHarness(t *testing.T) {
 	e := newPolEnv(t)
 
-	claudeScouts, _ := delegArmDef0(delegArmScouts)
-	claudeManager, _ := delegArmDef0(delegArmManager)
-
 	agClaude := agentActor(e.me, "anthropic/claude-code")
 	agAntigravity := &Actor{User: e.me.User, Agent: "google/antigravity"}
 	agAntigravity.Session = e.s.EnsureCLISession(e.ctx, agAntigravity, "ag-conv-1", "box", "antigravity", "/work/app")
@@ -398,25 +400,31 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		return i
 	}
 
-	// Claude Code keeps exact existing text and arm keys (literal phrase guards
-	// in addition to table equality, 3540.11).
+	// Claude Code keeps exact existing text and arm keys (independent literal
+	// constants so edits to delegArmDefs cannot slip past the test).
+	const (
+		wantClaudeScouts = "Delegation (Waypoint's delegation trial, arm scouts): hand the reading to Haiku subagents (the haiku-worker agent type, or the Agent tool with model haiku): " +
+			"finding where things are, reading files, logs and run output and summarizing them, running tests and reporting what failed, and a first review of slices of your diff. " +
+			"Brief each with the paths and the question and ask for file:line evidence; run independent ones in parallel. You design, edit and fix yourself. " +
+			"A worker's findings and claims are leads, not facts: check each before you act on it, and decide each one: fixed, rejected (say why in your summary), or filed (`wp new`). " +
+			"Waypoint measures the task's cost by model and how its work holds up by itself; no report is needed."
+		wantClaudeManager = "Delegation (Waypoint's delegation trial, arm manager): work as the manager. Haiku subagents (the haiku-worker agent type, or the Agent tool with model haiku) do the searching, reading and summarizing of files, logs and test output, and review slices of the diff. " +
+			"One Sonnet subagent (sonnet-worker, or the Agent tool with model sonnet) implements: give it the plan, the files, and the tests to write first, and send what tests and reviews find back to the same worker (SendMessage) rather than fixing it yourself. " +
+			"You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. " +
+			"A worker's findings and claims are leads, not facts: check each before you act on it, and decide each one: fixed, rejected (say why in your summary), or filed (`wp new`). " +
+			"Waypoint measures the task's cost by model and how its work holds up by itself; no report is needed."
+	)
 	for _, tc := range []struct {
-		arm      string
-		want     string
-		literals []string
+		arm  string
+		want string
 	}{
-		{delegArmScouts, claudeScouts.Text, []string{"haiku-worker", "Agent tool with model haiku"}},
-		{delegArmManager, claudeManager.Text, []string{"haiku-worker", "sonnet-worker", "Agent tool with model sonnet", "SendMessage"}},
+		{delegArmScouts, wantClaudeScouts},
+		{delegArmManager, wantClaudeManager},
 	} {
 		i := issueWithArm(tc.arm)
 		d := e.delegation(agClaude, i, true)
 		if d == nil || d.Arm != tc.arm || d.Text != tc.want {
 			t.Errorf("claude %s: got %+v, want exact Claude text", tc.arm, d)
-		}
-		for _, lit := range tc.literals {
-			if !strings.Contains(d.Text, lit) {
-				t.Errorf("claude %s missing literal %q:\n%s", tc.arm, lit, d.Text)
-			}
 		}
 	}
 
@@ -455,32 +463,41 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		}
 	}
 
-	// Other non-Claude harnesses (Codex, Gemini CLI, OpenCode) must never get
-	// Claude-only primitives and must keep arm keys intact.
-	for _, actor := range []*Actor{agCodex, agGeminiCLI, agOpenCode} {
+	// Other non-Claude harnesses (Codex, Gemini CLI, OpenCode) must name their
+	// own subagent mechanism, never leak Claude primitives, and keep arm keys intact.
+	for _, tc := range []struct {
+		actor   *Actor
+		wantSub string
+	}{
+		{agCodex, "via spawn_agent"},
+		{agGeminiCLI, "using your harness's subagent tool"},
+		{agOpenCode, "using your harness's subagent tool"},
+	} {
 		for _, arm := range []string{delegArmScouts, delegArmManager} {
 			i := issueWithArm(arm)
-			d := e.delegation(actor, i, true)
-			if d == nil || d.Arm != arm || d.Text == "" {
-				t.Fatalf("%s %s: got %+v", actor.Agent, arm, d)
+			d := e.delegation(tc.actor, i, true)
+			if d == nil || d.Arm != arm || !strings.Contains(d.Text, tc.wantSub) {
+				t.Fatalf("%s %s: got %+v, want %q", tc.actor.Agent, arm, d, tc.wantSub)
 			}
 			for _, bad := range []string{"haiku-worker", "sonnet-worker", "Agent tool", "SendMessage", "delegate_task", "t3_thread_send"} {
 				if strings.Contains(d.Text, bad) {
-					t.Errorf("%s %s text must not contain %q:\n%s", actor.Agent, arm, bad, d.Text)
+					t.Errorf("%s %s text must not contain %q:\n%s", tc.actor.Agent, arm, bad, d.Text)
 				}
 			}
 		}
 	}
 
-	// Alias and session-less AgentEnv/Agent classification paths (3540.3, 3540.10).
+	// Alias, unknown-vendor, and session-less AgentEnv/Agent classification paths.
 	for _, tc := range []struct {
 		name      string
 		actor     *Actor
 		wantSub   string
 		forbidSub string
 	}{
-		{"gemini-cli agent-only no session", &Actor{User: e.me.User, Agent: "google/gemini-cli"}, "subagent tool", "delegate_task"},
-		{"gemini-cli AgentEnv beats model Agent", &Actor{User: e.me.User, Agent: "google/gemini-2.5-pro", AgentEnv: "google/gemini-cli"}, "subagent tool", "delegate_task"},
+		{"gemini-cli agent-only no session", &Actor{User: e.me.User, Agent: "google/gemini-cli"}, "using your harness's subagent tool", "delegate_task"},
+		{"gemini-cli AgentEnv beats model Agent", &Actor{User: e.me.User, Agent: "google/gemini-2.5-pro", AgentEnv: "google/gemini-cli"}, "using your harness's subagent tool", "delegate_task"},
+		{"unknown vendor gets generic non-claude text", &Actor{User: e.me.User, Agent: "windsurf/cascade"}, "using your harness's subagent tool", "haiku-worker"},
+		{"openai gpt model gets generic non-claude text", &Actor{User: e.me.User, Agent: "openai/gpt-5"}, "using your harness's subagent tool", "haiku-worker"},
 		{"agy agent alias", &Actor{User: e.me.User, Agent: "agy"}, "delegate_task", "haiku-worker"},
 		{"t3-code agent alias", &Actor{User: e.me.User, Agent: "t3-code/gemini"}, "delegate_task", "haiku-worker"},
 		{"t3code agent alias", &Actor{User: e.me.User, Agent: "t3code"}, "delegate_task", "haiku-worker"},
@@ -508,7 +525,7 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 	}
 
 	// First-draw path for a non-Claude actor (no pre-inserted row): must return
-	// adapted text on first draw AND persist harness on delegation_assignments (3540.1, 3540.9).
+	// adapted text on first draw AND persist harness on delegation_assignments.
 	e.usageSeen()
 	var sawScouts, sawManager bool
 	for k := range 45 {
@@ -544,25 +561,41 @@ func TestDelegationArmTextByHarness(t *testing.T) {
 		t.Fatalf("first-draw antigravity did not draw both arms: scouts=%v manager=%v", sawScouts, sawManager)
 	}
 
-	// Invariant: every non-none arm in delegArmDefs must render without Claude-only
-	// primitives on every non-Claude harness (3540.17).
+	// Invariant through the public IssueArms and delegationRoundLine surfaces:
+	// every non-none arm in delegArmDefs must render without Claude-only
+	// primitives on every non-Claude harness.
+	agOther := &Actor{User: e.me.User, Agent: "other/agent"}
+	agOther.Session = e.s.EnsureCLISession(e.ctx, agOther, "other-1", "box", "other-cli", "/work/app")
 	for _, def := range delegArmDefs {
 		if def.Key == delegArmNone {
 			continue
 		}
-		for _, h := range []string{"antigravity", "codex", "gemini-cli", "opencode", "other-cli"} {
+		for _, tc := range []struct {
+			harness string
+			actor   *Actor
+		}{
+			{"antigravity", agAntigravity},
+			{"codex", agCodex},
+			{"gemini-cli", agGeminiCLI},
+			{"opencode", agOpenCode},
+			{"other-cli", agOther},
+		} {
+			i := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: tc.harness + " " + def.Key})
+			e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (?, ?, 'thompson', 1, ?)`, i.ID, def.Key, tc.harness)
+			d := e.delegation(tc.actor, i, true)
+			round := e.s.delegationRoundLine(e.ctx, i.ID, tc.actor.Session)
 			for _, pair := range []struct {
 				kind, text string
 			}{
-				{"Text", delegArmText(def.Key, h)},
-				{"Round", delegArmRound(def.Key, h)},
+				{"Text", d.Text},
+				{"Round", round},
 			} {
 				if pair.text == "" {
-					t.Errorf("%s %s %s is empty", h, def.Key, pair.kind)
+					t.Errorf("%s %s %s is empty", tc.harness, def.Key, pair.kind)
 				}
 				for _, bad := range []string{"haiku-worker", "sonnet-worker", "Sonnet worker", "Agent tool", "SendMessage"} {
 					if strings.Contains(pair.text, bad) {
-						t.Errorf("%s %s %s leaked Claude primitive %q:\n%s", h, def.Key, pair.kind, bad, pair.text)
+						t.Errorf("%s %s %s leaked Claude primitive %q:\n%s", tc.harness, def.Key, pair.kind, bad, pair.text)
 					}
 				}
 			}
@@ -642,9 +675,11 @@ func TestCLIPolledSessionReviewRoundUsesHarnessDelegationText(t *testing.T) {
 	}
 }
 
-// WP-2260 / 3569.1: when a task drawn on one harness is taken over by another
-// harness, delegationArm updates the recorded harness and excludes the task
-// from thompson estimates so per-harness partitions never mix treatments.
+// WP-2260: when a task drawn on one harness is taken over by another harness,
+// delegationArm updates the recorded harness and marks thompson rows 'mixed'
+// (not high-risk 'excluded') so per-harness estimates never mix treatments.
+// Also verifies DB-backed DelegationPolicy partitioning and reverse / best-row
+// takeovers.
 func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
 	e := newPolEnv(t)
 	e.usageSeen()
@@ -652,7 +687,7 @@ func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
 	ag := &Actor{User: e.me.User, Agent: "google/antigravity"}
 	ag.Session = e.s.EnsureCLISession(e.ctx, ag, "ag-takeover-1", "box", "antigravity", "/work/app")
 
-	// Find a task drawn as scouts or manager on Claude first.
+	// Find a task drawn as scouts or manager on Claude first, plus one clean Antigravity draw.
 	var i *IssueDetail
 	var drawn *DelegationArm
 	for k := range 30 {
@@ -672,8 +707,8 @@ func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
 
 	// Antigravity takes over the same task.
 	taken := e.delegation(ag, i, true)
-	if taken == nil || taken.Arm != drawn.Arm || taken.Policy != "excluded" {
-		t.Fatalf("cross-harness takeover = %+v, want arm=%s policy=excluded", taken, drawn.Arm)
+	if taken == nil || taken.Arm != drawn.Arm || taken.Policy != "mixed" {
+		t.Fatalf("cross-harness takeover = %+v, want arm=%s policy=mixed", taken, drawn.Arm)
 	}
 	if !strings.Contains(taken.Text, "delegate_task") || strings.Contains(taken.Text, "haiku-worker") {
 		t.Fatalf("takeover text not adapted for antigravity:\n%s", taken.Text)
@@ -682,9 +717,32 @@ func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
 	if err := e.s.db.R.QueryRow(`SELECT policy, harness FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&storedPolicy, &storedHarness); err != nil {
 		t.Fatal(err)
 	}
-	if storedPolicy != "excluded" || storedHarness != "antigravity" {
-		t.Fatalf("stored row = (policy=%q, harness=%q), want (excluded, antigravity)", storedPolicy, storedHarness)
+	if storedPolicy != "mixed" || storedHarness != "antigravity" {
+		t.Fatalf("stored row = (policy=%q, harness=%q), want (mixed, antigravity)", storedPolicy, storedHarness)
 	}
+	// DB-backed DelegationPolicy routes stored harness rows into ByHarness and
+	// reports the takeover under Mixed (not high-risk Excluded) with 0 Drawn.
+	e.s.delegPol = nil
+	rep, err := e.s.DelegationPolicy(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agRep := rep.ByHarness["antigravity"]
+	if agRep == nil {
+		t.Fatalf("expected DB-backed ByHarness[antigravity] report: %+v", rep)
+	}
+	if agRep.Mixed != 1 || agRep.Excluded != 0 {
+		t.Errorf("antigravity report Mixed=%d Excluded=%d, want Mixed=1 Excluded=0", agRep.Mixed, agRep.Excluded)
+	}
+	for _, a := range agRep.Arms {
+		if a.Drawn != 0 {
+			t.Errorf("mixed row should not count as Drawn in %s: %+v", a.Arm, a)
+		}
+	}
+	if !strings.Contains(rep.String(), "1 mixed-harness") {
+		t.Errorf("report String() missing mixed-harness count:\n%s", rep.String())
+	}
+
 	// Review round on the Antigravity session matches the updated stored harness.
 	if line := e.s.delegationRoundLine(e.ctx, i.ID, ag.Session); !strings.Contains(line, "delegate_task") {
 		t.Errorf("antigravity round line after takeover = %q, want delegate_task", line)
@@ -697,5 +755,25 @@ func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
 	clSID, _ := res.LastInsertId()
 	if line := e.s.delegationRoundLine(e.ctx, i.ID, clSID); line != "" {
 		t.Errorf("mismatched claude round line = %q, want empty", line)
+	}
+
+	// Reverse takeover (antigravity back to claude) stays 'mixed' and updates harness to 'claude'.
+	back := e.delegation(cl, i, true)
+	if back == nil || back.Policy != "mixed" || !strings.Contains(back.Text, "haiku-worker") {
+		t.Fatalf("reverse takeover = %+v, want mixed with Claude text", back)
+	}
+	if err := e.s.db.R.QueryRow(`SELECT policy, harness FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&storedPolicy, &storedHarness); err != nil {
+		t.Fatal(err)
+	}
+	if storedPolicy != "mixed" || storedHarness != "claude" {
+		t.Fatalf("after reverse takeover = (policy=%q, harness=%q), want (mixed, claude)", storedPolicy, storedHarness)
+	}
+
+	// Takeover of a 'best' row updates harness while preserving policy 'best'.
+	bestIss := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Best row takeover"})
+	e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (?, 'scouts', 'best', 1, 'claude')`, bestIss.ID)
+	bestTaken := e.delegation(ag, bestIss, true)
+	if bestTaken == nil || bestTaken.Policy != "best" || !strings.Contains(bestTaken.Text, "delegate_task") {
+		t.Fatalf("best row takeover = %+v, want policy=best with antigravity text", bestTaken)
 	}
 }

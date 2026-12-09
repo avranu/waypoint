@@ -678,3 +678,63 @@ func TestMigrationsKeepAddedColumns(t *testing.T) {
 		t.Errorf("columns a migration added that the final schema lacks (a rebuild left them behind; carry them, or drop them by name):\n  %s", strings.Join(lost, "\n  "))
 	}
 }
+
+// Migration 0246 backfills harness on pre-existing delegation_assignments rows
+// from the issue's earliest session CLI or issues.claimed_by so prior
+// non-Claude draws don't pollute Claude's partition (WP-2260).
+func TestDelegationHarnessBackfillMigration(t *testing.T) {
+	ctx := context.Background()
+	d, err := OpenFresh(ctx, filepath.Join(t.TempDir(), "w.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	body, err := migrations.ReadFile("migrations/0246_delegation_harness.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := strings.Index(string(body), "UPDATE delegation_assignments")
+	if idx < 0 {
+		t.Fatal("migration 0246 missing backfill UPDATE")
+	}
+	backfillSQL := string(body)[idx:]
+
+	qs := []string{
+		`INSERT INTO users(id, username, email, password_hash, created_at, updated_at) VALUES (1, 'u', 'u@example.com', '', 0, 0)`,
+		`INSERT INTO projects(id, key, name, created_at, updated_at) VALUES (1, 'P', 'P', 0, 0)`,
+		`INSERT INTO statuses(id, project_id, name, category, position) VALUES (1, 1, 'To Do', 'todo', 0)`,
+		// 1: Claude claimed_by
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (1, 1, 1, 'T1', '', 1, 1, 'anthropic/claude-code', 0, 0)`,
+		// 2: Antigravity claimed_by
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (2, 1, 2, 'T2', '', 1, 1, 'google/antigravity', 0, 0)`,
+		// 3: Gemini MCP claimed_by
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (3, 1, 3, 'T3', '', 1, 1, 'google/gemini-4-neon', 0, 0)`,
+		// 4: Gemini CLI session overrides generic claimed_by
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (4, 1, 4, 'T4', '', 1, 1, 'google/gemini-2.5-pro', 0, 0)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (10, 1, 'box', 'g1', 'gemini', 'google/gemini-cli', 4, 'ended', 100, 100)`,
+		// 5: Codex claimed_by
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (5, 1, 5, 'T5', '', 1, 1, 'openai/codex', 0, 0)`,
+		// 6: Unknown vendor claimed_by
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (6, 1, 6, 'T6', '', 1, 1, 'windsurf/cascade', 0, 0)`,
+		// 7: Empty claimed_by defaults to claude
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (7, 1, 7, 'T7', '', 1, 1, '', 0, 0)`,
+	}
+	for n := 1; n <= 7; n++ {
+		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (%d, 'scouts', 'thompson', 100, '')`, n))
+	}
+	for _, q := range qs {
+		if _, err := d.W.ExecContext(ctx, q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if _, err := d.W.ExecContext(ctx, backfillSQL); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := d.W.QueryRowContext(ctx, `SELECT group_concat(issue_id || '=' || harness, ', ') FROM (SELECT issue_id, harness FROM delegation_assignments ORDER BY issue_id)`).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if want := "1=claude, 2=antigravity, 3=antigravity, 4=gemini-cli, 5=codex, 6=other, 7=claude"; got != want {
+		t.Errorf("backfilled harnesses = %q\n                  want %q", got, want)
+	}
+}

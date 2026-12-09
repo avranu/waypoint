@@ -730,21 +730,66 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 		}
 	})
 
-	t.Run("antigravity without hooks omits wait advice when canWaitEnv is false", func(t *testing.T) {
+	t.Run("antigravity without hooks omits wait advice when canWaitEnv is false on held ship", func(t *testing.T) {
 		t.Setenv("ANTIGRAVITY_AGENT", "1")
 		t.Setenv("WP_ANTIGRAVITY_HOOKS", filepath.Join(t.TempDir(), "missing-hooks.json"))
+		dir := t.TempDir()
+		for _, a := range [][]string{{"init", "-q"}, {"config", "user.email", "t@t"}, {"config", "user.name", "t"}} {
+			cmd := exec.Command("git", a...)
+			cmd.Dir = dir
+			if b, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v %s", a, err, b)
+			}
+		}
+		t.Chdir(dir)
 		c, out, _ := waitEnv(t, say(map[string]any{"outcome": "findings", "text": "1 finding"}))
 		t.Setenv("WAYPOINT_AGENT", "")
 		t.Setenv("WAYPOINT_SESSION", "")
 		t.Setenv("WAYPOINT_TOKEN", "")
-		noWait := true
-		so := shipOpts{noWait: &noWait}
-		got := c.noWaitHookNotice(so, true)
+		old := reopenPR
+		reopenPR = func(*cli, prOpenFlags) (*openedPR, []byte, error) {
+			return &openedPR{
+				key:            "WP-9",
+				Held:           "Pushed. Nothing more to run: end your turn.",
+				HeldNeedsAgent: new(bool),
+			}, []byte(`{"held":"Pushed."}`), nil
+		}
+		t.Cleanup(func() { reopenPR = old })
+		fs := flag.NewFlagSet("ship", flag.ContinueOnError)
+		f := addPROpenFlags(fs)
+		so := addShipFlags(fs)
+		if err := fs.Parse([]string{"--no-wait"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.shipWork(f, so, "", false, []string{"WP-9"}, true); err != nil {
+			t.Fatal(err)
+		}
+		got := out.String()
 		if !strings.Contains(got, "Notice:") || !strings.Contains(got, "wp hook antigravity") || !strings.Contains(got, "idle session") {
-			t.Fatalf("expected hook warning when canWaitEnv is false, got %q (buf=%q)", got, out.String())
+			t.Fatalf("expected hook warning via shipWork when canWaitEnv is false, got:\n%s", got)
 		}
 		if strings.Contains(got, "Omit --no-wait") {
-			t.Fatalf("must not advise omitting --no-wait when canWaitEnv is false: %q", got)
+			t.Fatalf("must not advise omitting --no-wait when canWaitEnv is false:\n%s", got)
+		}
+	})
+
+	t.Run("antigravity malformed or non-object hooks file warns on --no-wait", func(t *testing.T) {
+		t.Setenv("ANTIGRAVITY_AGENT", "1")
+		for _, tc := range []struct {
+			name, body string
+		}{
+			{"invalid JSON", `{not valid json`},
+			{"non-object waypoint entry", `{"waypoint":true}`},
+		} {
+			p := filepath.Join(t.TempDir(), "hooks.json")
+			if err := os.WriteFile(p, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("WP_ANTIGRAVITY_HOOKS", p)
+			out := runHeldShip(t, "--no-wait")
+			if !strings.Contains(out, "Notice:") || !strings.Contains(out, "wp hook antigravity") {
+				t.Errorf("%s: expected --no-wait hook warning, got:\n%s", tc.name, out)
+			}
 		}
 	})
 
@@ -785,6 +830,9 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 		t.Setenv("ANTIGRAVITY_AGENT", "1")
 		t.Setenv("WP_ANTIGRAVITY_HOOKS", filepath.Join(t.TempDir(), "missing-hooks.json"))
 		out := runHeldShip(t)
+		if !strings.Contains(out, "1 finding") {
+			t.Fatalf("expected waited findings output, got:\n%s", out)
+		}
 		if strings.Contains(out, "wp hook antigravity") || strings.Contains(out, "idle session") {
 			t.Fatalf("unexpected warning when waiting:\n%s", out)
 		}
@@ -798,12 +846,16 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 			name   string
 			opened *openedPR
 			asJSON bool
+			want   string
 		}{
-			{"HeldNeedsAgent true", &openedPR{key: "WP-9", Held: "Mark findings.", HeldNeedsAgent: &yes}, false},
-			{"NoticeNeedsAgent true", &openedPR{key: "WP-9", Held: "Held.", HeldNeedsAgent: &no, Notice: "Act now.", NoticeNeedsAgent: &yes}, false},
-			{"json output", &openedPR{key: "WP-9", Held: "Pushed.", HeldNeedsAgent: &no}, true},
+			{"HeldNeedsAgent true", &openedPR{key: "WP-9", Held: "Mark findings.", HeldNeedsAgent: &yes}, false, "Mark findings."},
+			{"NoticeNeedsAgent true", &openedPR{key: "WP-9", Held: "Held.", HeldNeedsAgent: &no, Notice: "Act now.", NoticeNeedsAgent: &yes}, false, "Act now."},
+			{"json output", &openedPR{key: "WP-9", Held: "Pushed.", HeldNeedsAgent: &no}, true, `"held": "Pushed."`},
 		} {
 			out := runHeldShipWith(t, tc.opened, tc.asJSON, "--no-wait")
+			if !strings.Contains(out, tc.want) {
+				t.Errorf("%s: missing expected output %q:\n%s", tc.name, tc.want, out)
+			}
 			if strings.Contains(out, "wp hook antigravity") || strings.Contains(out, "idle session") {
 				t.Errorf("%s: unexpected notice:\n%s", tc.name, out)
 			}
@@ -915,8 +967,30 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 	t.Run("claude code does not get non-claude hook warning", func(t *testing.T) {
 		t.Setenv("CLAUDECODE", "1")
 		out := runHeldShip(t, "--no-wait")
+		if !strings.Contains(out, "Pushed. Nothing more to run") {
+			t.Fatalf("expected held output on claude code, got:\n%s", out)
+		}
 		if strings.Contains(out, "idle session") {
 			t.Fatalf("unexpected warning on claude code:\n%s", out)
+		}
+	})
+
+	t.Run("babysat PR omits wait advice when canWaitEnv is false", func(t *testing.T) {
+		e := newChecksEnv(t, checksAnswer("waiting", "running"))
+		t.Setenv("WAYPOINT_AGENT", "")
+		t.Setenv("WAYPOINT_SESSION", "")
+		t.Setenv("WAYPOINT_TOKEN", "")
+		t.Setenv("ANTIGRAVITY_AGENT", "1")
+		t.Setenv("WP_ANTIGRAVITY_HOOKS", filepath.Join(t.TempDir(), "missing-hooks.json"))
+		if err := e.ship(t, "--no-wait"); err != nil {
+			t.Fatal(err)
+		}
+		out := e.out.String()
+		if !strings.Contains(out, "Notice:") || !strings.Contains(out, "wp hook antigravity") || !strings.Contains(out, "idle session") {
+			t.Fatalf("expected missing-hook notice on babysat PR with canWaitEnv=false, got:\n%s", out)
+		}
+		if strings.Contains(out, "Omit --no-wait") {
+			t.Fatalf("must not give false 'Omit --no-wait' wait advice when canWaitEnv is false:\n%s", out)
 		}
 	})
 }
