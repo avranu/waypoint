@@ -64,6 +64,9 @@ type tidyAllRepoReport struct {
 	Error   string      `json:"error,omitempty"`
 	Removed int         `json:"removed,omitempty"`
 	Failed  int         `json:"failed,omitempty"`
+	// Kept counts removable rows --apply left in place (the branch moved, a
+	// live lock, the deadline, a git command still running).
+	Kept int `json:"kept,omitempty"`
 }
 
 // tidyAllTotals aggregates counts across all swept repositories.
@@ -73,6 +76,7 @@ type tidyAllTotals struct {
 	Counts  map[string]int `json:"counts"`
 	Removed int            `json:"removed,omitempty"`
 	Failed  int            `json:"failed,omitempty"`
+	Kept    int            `json:"kept,omitempty"`
 }
 
 // tidyAllReport is the full output of wp tidy --all.
@@ -723,9 +727,9 @@ func tidyHasMirrorFetchRefspec(ctx context.Context, dir string) bool {
 	return false
 }
 
-func tidyApplyOutcome(rep *tidyReport) (removed, failed int) {
+func tidyApplyOutcome(rep *tidyReport) (removed, failed, kept int) {
 	if rep == nil {
-		return 0, 0
+		return 0, 0, 0
 	}
 	for _, r := range rep.Rows {
 		if r.Verdict != tidyRemovable || r.Action == "" {
@@ -735,8 +739,9 @@ func tidyApplyOutcome(rep *tidyReport) (removed, failed int) {
 		case strings.HasPrefix(r.Action, "failed:"):
 			failed++
 		case strings.HasPrefix(r.Action, "kept:"):
-			// Safely skipped due to a concurrent change (e.g. moved branch or
-			// live lock), not a failure.
+			// Safely left in place (a moved branch, a live lock, the
+			// deadline): not a failure, but not done either.
+			kept++
 		default:
 			removed++
 			if strings.Contains(r.Action, "branch failed:") {
@@ -744,7 +749,7 @@ func tidyApplyOutcome(rep *tidyReport) (removed, failed int) {
 			}
 		}
 	}
-	return removed, failed
+	return removed, failed, kept
 }
 
 func isTransportErr(err error) bool {
@@ -905,9 +910,10 @@ func (c *cli) cmdTidyAll(dirs []string, o tidyAllOpts) error {
 		if o.apply {
 			actx, acancel := context.WithTimeout(ctx, tidyAllApplyTimeout)
 			tidyApply(actx, target.ScanDir, rep, scanOpts)
-			rr.Removed, rr.Failed = tidyApplyOutcome(rep)
+			rr.Removed, rr.Failed, rr.Kept = tidyApplyOutcome(rep)
 			res.Totals.Removed += rr.Removed
 			res.Totals.Failed += rr.Failed
+			res.Totals.Kept += rr.Kept
 			applyErr = actx.Err()
 			acancel()
 			if applyErr != nil {
@@ -953,16 +959,7 @@ func pluralRepo(n int) string {
 func tidyAllRepoCounts(rr *tidyAllRepoReport, applied bool) string {
 	var parts []string
 	if applied {
-		switch {
-		case rr.Removed > 0 && rr.Failed > 0:
-			parts = append(parts, fmt.Sprintf("%d removed", rr.Removed), fmt.Sprintf("%d failed", rr.Failed))
-		case rr.Removed > 0:
-			parts = append(parts, fmt.Sprintf("%d removed", rr.Removed))
-		case rr.Failed > 0:
-			parts = append(parts, fmt.Sprintf("%d failed", rr.Failed))
-		default:
-			parts = append(parts, "0 removable")
-		}
+		parts = tidyApplyCounts(rr.Removed, rr.Kept, rr.Failed)
 	} else {
 		parts = append(parts, fmt.Sprintf("%d removable", rr.Report.Counts[tidyRemovable]))
 	}
@@ -972,6 +969,19 @@ func tidyAllRepoCounts(rr *tidyAllRepoReport, applied bool) string {
 		}
 	}
 	return strings.Join(parts, ", ")
+}
+
+// tidyApplyCounts is what --apply did: removed always, and the removable rows
+// it left (kept) or couldn't remove (failed) when there are any.
+func tidyApplyCounts(removed, kept, failed int) []string {
+	parts := []string{fmt.Sprintf("%d removed", removed)}
+	if kept > 0 {
+		parts = append(parts, fmt.Sprintf("%d removable left in place", kept))
+	}
+	if failed > 0 {
+		parts = append(parts, fmt.Sprintf("%d failed", failed))
+	}
+	return parts
 }
 
 // tidyAllText formats the per-repo and aggregate summary for wp tidy --all.
@@ -1041,10 +1051,7 @@ func tidyAllText(res *tidyAllReport, verbose bool, applyCmd string) string {
 	t := res.Totals
 	var totalParts []string
 	if res.Applied {
-		totalParts = append(totalParts, fmt.Sprintf("%d removed", t.Removed))
-		if t.Failed > 0 {
-			totalParts = append(totalParts, fmt.Sprintf("%d failed", t.Failed))
-		}
+		totalParts = tidyApplyCounts(t.Removed, t.Kept, t.Failed)
 	} else {
 		totalParts = append(totalParts, fmt.Sprintf("%d removable", t.Counts[tidyRemovable]))
 	}

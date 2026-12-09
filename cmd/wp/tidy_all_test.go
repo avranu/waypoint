@@ -1060,3 +1060,25 @@ func TestTidyAllExplicitDirSkipsRepoOutside(t *testing.T) {
 		t.Errorf("worktree survived a sweep of its own repository's folder")
 	}
 }
+
+// Removable rows --apply left in place must show in the summary, not vanish
+// into "0 removable".
+func TestTidyAllApplySummaryCountsKept(t *testing.T) {
+	rep := &tidyReport{Counts: map[string]int{tidyRemovable: 3}, Default: "main", Rows: []*tidyRow{
+		{Kind: "branch", Branch: "a", Verdict: tidyRemovable, Action: "kept: the branch moved since the scan"},
+		{Kind: "branch", Branch: "b", Verdict: tidyRemovable, Action: "kept: context deadline exceeded"},
+		{Kind: "branch", Branch: "c", Verdict: tidyRemovable, Action: "deleted"},
+	}}
+	rr := &tidyAllRepoReport{Root: "/r", Report: rep}
+	rr.Removed, rr.Failed, rr.Kept = tidyApplyOutcome(rep)
+	if rr.Removed != 1 || rr.Failed != 0 || rr.Kept != 2 {
+		t.Fatalf("outcome = %d removed, %d failed, %d kept; want 1, 0, 2", rr.Removed, rr.Failed, rr.Kept)
+	}
+	res := &tidyAllReport{Applied: true, Repos: []*tidyAllRepoReport{rr}, Totals: tidyAllTotals{Repos: 1, Counts: rep.Counts, Removed: 1, Kept: 2}}
+	out := tidyAllText(res, false, "")
+	for _, want := range []string{"1 removed, 2 removable left in place (default branch: main)", "Total across 1 repository: 1 removed, 2 removable left in place"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("summary missing %q:\n%s", want, out)
+		}
+	}
+}
