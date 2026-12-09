@@ -736,6 +736,16 @@ func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
 	if rep.Mixed != 1 || rep.Excluded != 0 {
 		t.Errorf("claude report Mixed=%d Excluded=%d, want Mixed=1 Excluded=0", rep.Mixed, rep.Excluded)
 	}
+	var drawnSum int
+	for _, a := range rep.Arms {
+		drawnSum += a.Drawn
+		if a.Arm == drawn.Arm && a.Drawn != 0 {
+			t.Errorf("mixed row for %s should not count as Drawn: %+v", drawn.Arm, a)
+		}
+	}
+	if wantDrawn := rep.Given - rep.Excluded - rep.Best - rep.Mixed; drawnSum != wantDrawn {
+		t.Errorf("claude Drawn sum = %d, want %d (Given=%d Mixed=%d)", drawnSum, wantDrawn, rep.Given, rep.Mixed)
+	}
 	if rep.ByHarness["antigravity"] == nil || rep.ByHarness["antigravity"].Given != 1 {
 		t.Fatalf("expected DB-backed ByHarness[antigravity] with 1 clean draw: %+v", rep.ByHarness)
 	}

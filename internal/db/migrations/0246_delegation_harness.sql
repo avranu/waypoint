@@ -21,10 +21,8 @@ SET harness = coalesce(
         WHERE s.issue_id = delegation_assignments.issue_id
           AND trim(coalesce(s.cli, '')) != ''
           AND s.started_at <= delegation_assignments.assigned_at + 60000
-        ORDER BY
-            CASE WHEN s.last_seen_at >= delegation_assignments.assigned_at - 60000 THEN 0 ELSE 1 END,
-            s.started_at DESC,
-            s.id DESC
+          AND s.last_seen_at >= delegation_assignments.assigned_at - 60000
+        ORDER BY s.started_at DESC, s.id DESC
         LIMIT 1
     ),
     (
