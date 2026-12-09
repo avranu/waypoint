@@ -164,7 +164,7 @@ func TestTidyAllDiscoverAndDeduplicate(t *testing.T) {
 		},
 	}
 
-	got := tidyDiscoverRepos(context.Background(), c, wtA1, nil)
+	got, _ := tidyDiscoverRepos(context.Background(), c, wtA1, nil)
 	byRoot := map[string]tidyDiscoveredRepo{}
 	var roots []string
 	for _, r := range got {
@@ -186,7 +186,7 @@ func TestTidyAllDiscoverAndDeduplicate(t *testing.T) {
 	// When WAYPOINT_RUNNER_ALLOW is "~", hidden dot-dirs (.oh-my-zsh, .claude)
 	// and ~/Downloads must still be skipped.
 	t.Setenv("WAYPOINT_RUNNER_ALLOW", "~")
-	gotHome := tidyDiscoverRepos(context.Background(), &cli{}, "", nil)
+	gotHome, _ := tidyDiscoverRepos(context.Background(), &cli{}, "", nil)
 	for _, r := range gotHome {
 		if strings.Contains(r.Root, ".oh-my-zsh") || strings.Contains(r.Root, ".claude") || strings.Contains(r.Root, "Downloads") {
 			t.Errorf("walking ~ leaked non-project repo: %s", r.Root)
@@ -674,7 +674,7 @@ func TestTidyAllBuildNamedRepos(t *testing.T) {
 	}
 	tgit(t, distRepo.repo, "worktree", "add", "-q", filepath.Join(t3Dist, "t3-1"), "d1")
 
-	got := tidyDiscoverRepos(context.Background(), &cli{}, "", nil)
+	got, _ := tidyDiscoverRepos(context.Background(), &cli{}, "", nil)
 	var roots []string
 	for _, r := range got {
 		roots = append(roots, r.Root)
@@ -736,7 +736,7 @@ func TestTidyAllMissingMainCheckout(t *testing.T) {
 	t.Setenv("WAYPOINT_TOKEN", "")
 	t.Chdir(base)
 
-	discovered := tidyDiscoverRepos(context.Background(), &cli{}, "", nil)
+	discovered, _ := tidyDiscoverRepos(context.Background(), &cli{}, "", nil)
 	if len(discovered) != 1 || discovered[0].ScanDir != tidyReal(sepGit) {
 		t.Fatalf("discovered = %+v, want ScanDir=%s", discovered, tidyReal(sepGit))
 	}
@@ -1018,5 +1018,45 @@ func TestTidyApplyNeverKillsInFlightRemove(t *testing.T) {
 	}
 	if _, err := os.Stat(other); err != nil {
 		t.Errorf("worktree %s was removed after the stall: %v", other, err)
+	}
+}
+
+// With explicit DIRs, a linked worktree inside them must not pull in its
+// repository when that repository's main checkout is elsewhere: sweeping it
+// would remove worktrees and branches outside the folders given.
+func TestTidyAllExplicitDirSkipsRepoOutside(t *testing.T) {
+	useLaterTidyClock(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newTidyRepoAt(t, filepath.Join(base, "a", "R"), filepath.Join(base, "origins", "R.git"))
+	r.merge(t, "merged")
+	merged := filepath.Join(base, "a", "wt-merged")
+	tgit(t, r.repo, "worktree", "add", "-q", merged, "merged")
+	scratch := filepath.Join(base, "b")
+	if err := os.MkdirAll(scratch, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(scratch, "link")
+	tgit(t, r.repo, "worktree", "add", "-q", "-b", "link", link, "main")
+
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", "")
+	t.Setenv("WAYPOINT_TOKEN", "")
+	t.Chdir(base)
+
+	out := mustTidyWP(t, "tidy", "--all", "--apply", scratch)
+	if _, err := os.Stat(merged); err != nil {
+		t.Errorf("worktree outside %s was removed: %v\n%s", scratch, err, out)
+	}
+	if !strings.Contains(out, "skipped "+r.repo) || !strings.Contains(out, "pass "+r.repo+" to sweep it") {
+		t.Errorf("no note naming the skipped repository:\n%s", out)
+	}
+
+	// Naming the repository's checkout sweeps it.
+	mustTidyWP(t, "tidy", "--all", "--apply", filepath.Join(base, "a"))
+	if _, err := os.Stat(merged); err == nil {
+		t.Errorf("worktree survived a sweep of its own repository's folder")
 	}
 }

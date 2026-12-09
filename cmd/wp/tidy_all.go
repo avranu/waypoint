@@ -183,6 +183,7 @@ func tidyCurrentCheckout(ctx context.Context, cwd string) tidyHere {
 type tidyRepoCollector struct {
 	seen      map[string]bool
 	repos     []tidyDiscoveredRepo
+	notes     []string
 	skipCache string
 	home      string
 	tmpDir    string
@@ -195,6 +196,31 @@ type tidyAddOpts struct {
 	// "dist" when walking ~/.t3/worktrees/<project>/<worktree>, where the
 	// directory name is a project name rather than a build output folder.
 	walkWorktreeRoot bool
+	// within, when set, are the folders wp tidy --all was given: a repository
+	// is swept only if its main checkout (or bare directory) is in one of
+	// them, the path found is that checkout itself (a symlink to it), or the
+	// path found is one of the folders (naming a checkout names its repository,
+	// as plain wp tidy run there does). A linked worktree inside them whose
+	// repository lives elsewhere is noted and skipped, since sweeping would
+	// remove that repository's worktrees and branches outside the folders.
+	within []string
+}
+
+// outside reports whether root is outside every folder in within, and found
+// (the path discovery came across) is neither root itself nor one of them.
+func (o tidyAddOpts) outside(root, found string) bool {
+	if len(o.within) == 0 {
+		return false
+	}
+	found = tidyReal(found)
+	if tidySamePath(found, root) {
+		return false
+	}
+	return !slices.ContainsFunc(o.within, func(d string) bool { return tidyInside(root, d) || tidySamePath(found, d) })
+}
+
+func (rc *tidyRepoCollector) skipOutside(root, found string) {
+	rc.notes = append(rc.notes, fmt.Sprintf("skipped %s: only its worktree %s is in the folders given; pass %s to sweep it", root, tidyReal(found), root))
 }
 
 func newTidyRepoCollector() *tidyRepoCollector {
@@ -356,6 +382,10 @@ func (rc *tidyRepoCollector) addPath(ctx context.Context, p string, opts tidyAdd
 	}
 	if !wts[0].bare {
 		root := tidyReal(wts[0].path)
+		if opts.outside(root, p) {
+			rc.skipOutside(root, p)
+			return
+		}
 		scanDir := root
 		infoDir := root
 		if !dirExists(scanDir) {
@@ -385,6 +415,10 @@ func (rc *tidyRepoCollector) addPath(ctx context.Context, p string, opts tidyAdd
 		return
 	}
 	bareRoot := tidyReal(wts[0].path)
+	if opts.outside(bareRoot, p) {
+		rc.skipOutside(bareRoot, p)
+		return
+	}
 	rc.repos = append(rc.repos, tidyDiscoveredRepo{
 		CommonDir: common,
 		Root:      bareRoot,
@@ -506,22 +540,25 @@ func expandHomeDir(d, home string) string {
 
 // tidyDiscoverRepos finds local project clones and deduplicates them by
 // resolved --git-common-dir. When explicitDirs is non-empty, only repositories
-// at or below those directories are discovered.
-func tidyDiscoverRepos(ctx context.Context, c *cli, cwd string, explicitDirs []string) []tidyDiscoveredRepo {
+// whose main checkout is at or below those directories are discovered; notes
+// name the ones skipped because only a worktree of theirs was there.
+func tidyDiscoverRepos(ctx context.Context, c *cli, cwd string, explicitDirs []string) ([]tidyDiscoveredRepo, []string) {
 	rc := newTidyRepoCollector()
 
 	if len(explicitDirs) > 0 {
 		opts := tidyAddOpts{keepBrokenDir: true}
 		for _, d := range explicitDirs {
-			d = expandHomeDir(d, rc.home)
-			abs, err := filepath.Abs(d)
+			abs, err := filepath.Abs(expandHomeDir(d, rc.home))
 			if err != nil {
 				continue
 			}
-			rc.walkRoot(ctx, tidyReal(abs), tidyAllWalkDepth, opts)
+			opts.within = append(opts.within, tidyReal(abs))
+		}
+		for _, d := range opts.within {
+			rc.walkRoot(ctx, d, tidyAllWalkDepth, opts)
 		}
 		sort.Slice(rc.repos, func(i, j int) bool { return rc.repos[i].Root < rc.repos[j].Root })
-		return rc.repos
+		return rc.repos, rc.notes
 	}
 
 	autoOpts := tidyAddOpts{skipRunnerCache: true, keepBrokenDir: true}
@@ -626,7 +663,7 @@ func tidyDiscoverRepos(ctx context.Context, c *cli, cwd string, explicitDirs []s
 	}
 
 	sort.Slice(rc.repos, func(i, j int) bool { return rc.repos[i].Root < rc.repos[j].Root })
-	return rc.repos
+	return rc.repos, rc.notes
 }
 
 func tidyMapKeys[V any](m map[string]V) []string {
@@ -758,7 +795,7 @@ func (c *cli) cmdTidyAll(dirs []string, o tidyAllOpts) error {
 	ctx := context.Background()
 	cwd, _ := os.Getwd()
 	here := tidyCurrentCheckout(ctx, cwd)
-	repos := tidyDiscoverRepos(ctx, c, cwd, dirs)
+	repos, discoverNotes := tidyDiscoverRepos(ctx, c, cwd, dirs)
 
 	activeStage := c.tidyActiveStage()
 
@@ -769,6 +806,7 @@ func (c *cli) cmdTidyAll(dirs []string, o tidyAllOpts) error {
 			Repos:  len(repos),
 			Counts: map[string]int{},
 		},
+		Notes: discoverNotes,
 	}
 
 	loggedIn := c.server() != "" && c.token() != ""
@@ -939,7 +977,11 @@ func tidyAllRepoCounts(rr *tidyAllRepoReport, applied bool) string {
 // tidyAllText formats the per-repo and aggregate summary for wp tidy --all.
 func tidyAllText(res *tidyAllReport, verbose bool, applyCmd string) string {
 	if len(res.Repos) == 0 {
-		return "No local git repositories found."
+		msg := "No local git repositories found."
+		for _, n := range res.Notes {
+			msg += "\nnote: " + n
+		}
+		return msg
 	}
 	var b strings.Builder
 	for _, rr := range res.Repos {
