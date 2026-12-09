@@ -76,7 +76,7 @@ func TestEvalTDDTranscriptGate(t *testing.T) {
 		}
 	})
 
-	t.Run("warns by default and blocks in block mode when no red phase observed", func(t *testing.T) {
+	t.Run("warns by default, and in block mode too, when no red phase observed", func(t *testing.T) {
 		in := DeterministicInput{
 			Paths: []string{"internal/core/auth.go", "internal/core/auth_test.go"},
 			TranscriptTDD: &TranscriptTDDSnapshot{
@@ -99,12 +99,14 @@ func TestEvalTDDTranscriptGate(t *testing.T) {
 		blockCfg.Deterministic["tdd_transcript"] = DeterministicConfig{Mode: ModeBlock}
 		repBlock := EvalDeterministic(blockCfg, in)
 		resBlock := findDetResult(t, repBlock, "tdd_transcript")
-		if resBlock.Verdict != VerdictFail || !repBlock.Blocked {
-			t.Fatalf("block mode should fail and block; got verdict=%q blocked=%v", resBlock.Verdict, repBlock.Blocked)
+		// The check is advisory: a heuristic reading of one transcript
+		// never fails a ship, even set to block (audit 3855.1).
+		if resBlock.Verdict != VerdictWarn || repBlock.Blocked || resBlock.Blocked {
+			t.Fatalf("block mode must only warn; got verdict=%q blocked=%v", resBlock.Verdict, repBlock.Blocked)
 		}
 	})
 
-	t.Run("warns and blocks when production code changed with no_tests_run", func(t *testing.T) {
+	t.Run("warns when production code changed with no_tests_run", func(t *testing.T) {
 		in := DeterministicInput{
 			Paths: []string{"internal/core/auth.go"},
 			TranscriptTDD: &TranscriptTDDSnapshot{

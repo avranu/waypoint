@@ -70,26 +70,16 @@ func (s *Service) shipTranscriptTDDSnapshot(ctx context.Context, actor *Actor, i
 	}
 }
 
+// resolveActorTranscriptSession is the shipping session itself, and only
+// that: the ship gate judges whoever ships. Guessing (the latest session for
+// the issue, or a trace) can pick one that only ran the tests while the code
+// and its red phase were in another (audit 3855.1), so with no session of its
+// own the gate skips.
 func (s *Service) resolveActorTranscriptSession(ctx context.Context, actor *Actor, issueID int64) *transcriptSessionRef {
-	if actor == nil || actor.User == nil {
+	if actor == nil || actor.User == nil || actor.Session <= 0 {
 		return nil
 	}
-	userID := actor.User.ID
-	if actor.Session > 0 {
-		if ref := s.sessionRefByID(ctx, actor.Session, userID, issueID, 0); ref != nil {
-			return ref
-		}
-	}
-	if issueID > 0 {
-		var sessID int64
-		if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions WHERE user_id = ? AND issue_id = ? ORDER BY last_seen_at DESC, id DESC LIMIT 1`, userID, issueID).Scan(&sessID); err == nil && sessID > 0 {
-			if ref := s.sessionRefByID(ctx, sessID, userID, issueID, 0); ref != nil {
-				return ref
-			}
-		}
-		return s.traceSessionRef(ctx, userID, issueID)
-	}
-	return nil
+	return s.sessionRefByID(ctx, actor.Session, actor.User.ID, issueID, 0)
 }
 
 func (s *Service) resolveRoundTranscriptSession(ctx context.Context, review *roundRow) *transcriptSessionRef {

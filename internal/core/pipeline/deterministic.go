@@ -1005,9 +1005,16 @@ func evalTestCoverageDeltaCheck(mode string, prof DiffProfile) DeterministicResu
 	}
 }
 
+// evalTDDTranscriptCheck is advisory: its verdict rests on a heuristic
+// reading of one session's transcript, so block mode warns rather than fail
+// a ship (WP-1936). The cross-family transcript review raises missing TDD as
+// an adversarial-review finding, where it is fixed or answered.
 func evalTDDTranscriptCheck(mode string, prof DiffProfile, in DeterministicInput) DeterministicResult {
 	if mode == ModeOff {
 		return DeterministicResult{Check: "tdd_transcript", Mode: mode, Verdict: VerdictSkipped, Summary: "disabled by pipeline config"}
+	}
+	if mode == ModeBlock {
+		mode = ModeWarn
 	}
 	start := time.Now()
 	if !prof.Unknown && len(prof.CodeFiles) == 0 {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -917,5 +918,73 @@ func TestTranscriptReviewAudit3780Regressions(t *testing.T) {
 	}
 	if skipVerdict != pipeline.VerdictSkipped {
 		t.Fatalf("recorded tdd_transcript verdict = %q, want skipped", skipVerdict)
+	}
+}
+
+// Audit 3855.1: with no session of its own, the ship gate must not guess
+// one. The latest session for the issue may only have run the tests, while
+// the code and its red phase were in an earlier one.
+func TestShipTDDGateJudgesOnlyTheShippingSession(t *testing.T) {
+	e := newEnv(t)
+	e.s.cfg.TranscriptDir = t.TempDir()
+	p := e.project(e.admin, "TDS", "kanban")
+	f, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: str("forgejo"), BaseURL: str("https://git.example.test")})
+	if err != nil {
+		t.Fatalf("CreateForge: %v", err)
+	}
+	if _, err := e.s.AddProjectRepo(e.ctx, e.admin, p.Key, f.ID, "org/app", false); err != nil {
+		t.Fatalf("AddProjectRepo: %v", err)
+	}
+	iss, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{Project: p.Key, Title: "Fix auth check"})
+	if err != nil {
+		t.Fatalf("CreateIssue: %v", err)
+	}
+	now := e.s.nowMS()
+	for i, cliID := range []string{"sess-wrote-it", "sess-ran-tests"} {
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO agent_sessions(user_id, cli, cli_id, machine, cwd, model, state, issue_id, started_at, last_seen_at)
+			VALUES (?, 'claude', ?, 'devbox', '/repo', 'claude-opus-5-5', 'working', ?, ?, ?)`,
+			e.admin.ID(), cliID, iss.ID, now+int64(i), now+int64(i)); err != nil {
+			t.Fatalf("insert session %s: %v", cliID, err)
+		}
+	}
+	line := func(sec int, role, content string) string {
+		return fmt.Sprintf(`{"type":%q,"timestamp":"2026-12-09T08:00:%02dZ","message":{"content":[%s]}}`, role, sec, content)
+	}
+	use := func(id, tool, input string) string {
+		return fmt.Sprintf(`{"type":"tool_use","id":%q,"name":%q,"input":%s}`, id, tool, input)
+	}
+	result := func(id string, isErr bool, out string) string {
+		return fmt.Sprintf(`{"type":"tool_result","tool_use_id":%q,"is_error":%t,"content":%q}`, id, isErr, out)
+	}
+	ingestTestTranscript(t, e, e.admin, "devbox", "sess-wrote-it", "main", "main", strings.Join([]string{
+		line(0, "assistant", use("a1", "Edit", `{"file_path":"internal/core/auth_test.go"}`)), line(1, "user", result("a1", false, "ok")),
+		line(2, "assistant", use("a2", "Bash", `{"command":"go test ./internal/core"}`)), line(3, "user", result("a2", true, "--- FAIL: TestAuth")),
+		line(4, "assistant", use("a3", "Edit", `{"file_path":"internal/core/auth.go"}`)), line(5, "user", result("a3", false, "ok")),
+		line(6, "assistant", use("a4", "Bash", `{"command":"go test ./internal/core"}`)), line(7, "user", result("a4", false, "ok")),
+	}, "\n"))
+	ingestTestTranscript(t, e, e.admin, "devbox", "sess-ran-tests", "main", "main", strings.Join([]string{
+		line(10, "assistant", use("b1", "Edit", `{"file_path":"internal/core/auth.go"}`)), line(11, "user", result("b1", false, "ok")),
+		line(12, "assistant", use("b2", "Bash", `{"command":"go test ./internal/core"}`)), line(13, "user", result("b2", false, "ok")),
+	}, "\n"))
+
+	pre, err := e.s.PreflightShip(e.ctx, e.admin, PreflightShipInput{
+		Project: p.Key, Repo: "org/app", Head: "feat/auth", Issue: iss.Key,
+		Change: &ChangeFacts{Numstat: "10\t2\tinternal/core/auth.go\n20\t0\tinternal/core/auth_test.go\n"},
+	})
+	if err != nil {
+		t.Fatalf("PreflightShip: %v", err)
+	}
+	found := false
+	for _, r := range pre.Results {
+		if r.Check != "tdd_transcript" {
+			continue
+		}
+		found = true
+		if r.Verdict != pipeline.VerdictSkipped {
+			t.Fatalf("a ship with no session of its own was judged on a guessed session: verdict=%q summary=%q", r.Verdict, r.Summary)
+		}
+	}
+	if !found {
+		t.Fatalf("tdd_transcript result missing from PreflightShip: %+v", pre.Results)
 	}
 }

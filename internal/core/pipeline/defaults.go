@@ -208,7 +208,7 @@ func KnownDeterministicChecks() []DeterministicMeta {
 		{ID: "test_coverage_delta", Label: "Test Coverage Delta", DefaultMode: ModeWarn,
 			Description: "Flags new production files or substantial code additions shipped without accompanying test file changes."},
 		{ID: "tdd_transcript", Label: "Transcript TDD Check", DefaultMode: ModeWarn,
-			Description: "Checks the archived session transcript for a failing test run (red phase) before tests passed when production code changed."},
+			Description: "Checks the shipping session's archived transcript for a failing test run (red phase) before tests passed when production code changed. Advisory: it warns, and never blocks a ship."},
 	}
 }
 
