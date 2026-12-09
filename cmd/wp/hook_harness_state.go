@@ -639,6 +639,10 @@ type harnessModelState struct {
 
 const (
 	subagentSessionTTL = 4 * time.Hour
+	// sessionModelTTL expires dormant SessionModels entries when a harness
+	// (such as standalone Antigravity) never fires SessionEnd. Active sessions
+	// stay fresh via modelTouchInterval refreshes.
+	sessionModelTTL = 24 * time.Hour
 	// modelTouchInterval throttles LRU timestamp refreshes for steady-state
 	// sessions so active long-lived sessions are not evicted ahead of idle ones
 	// without rewriting state.json on every hook call.
@@ -759,29 +763,34 @@ func (c *cli) observeHarnessModel(sessionID, model string, reset, preserveOnEmpt
 	}
 	now := hookNow()
 	if !reset {
-		if cur := c.loadState().SessionModels[sessionID]; cur != nil {
-			if same, keep := sameObservedModel(cur.Model, model); same && keep == cur.Model && now.Sub(cur.UpdatedAt) < modelTouchInterval {
+		if cur := c.loadState().SessionModels[sessionID]; cur != nil && (cur.UpdatedAt.IsZero() || now.Sub(cur.UpdatedAt) <= sessionModelTTL) {
+			if same, keep := sameObservedModel(cur.Model, model); same && keep == cur.Model && !cur.UpdatedAt.IsZero() && now.Sub(cur.UpdatedAt) < modelTouchInterval {
 				return "", false
 			}
 		}
 	}
 	err := c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		if s.SessionModels == nil {
+			s.SessionModels = map[string]*harnessModelState{}
+		}
+		for k, v := range s.SessionModels {
+			if v == nil || (!v.UpdatedAt.IsZero() && now.Sub(v.UpdatedAt) > sessionModelTTL) {
+				delete(s.SessionModels, k)
+			}
+		}
 		cur := s.SessionModels[sessionID]
 		var prev string
 		if cur != nil {
 			prev = cur.Model
 		}
-		if s.SessionModels == nil {
-			s.SessionModels = map[string]*harnessModelState{}
-		}
 		if reset {
-			if prev == model && cur != nil && now.Sub(cur.UpdatedAt) < modelTouchInterval {
+			if prev == model && cur != nil && !cur.UpdatedAt.IsZero() && now.Sub(cur.UpdatedAt) < modelTouchInterval {
 				return
 			}
 			s.SessionModels[sessionID] = &harnessModelState{Model: model, UpdatedAt: now}
 		} else if prev != "" {
 			if same, keep := sameObservedModel(prev, model); same {
-				if keep != prev || cur == nil || now.Sub(cur.UpdatedAt) >= modelTouchInterval {
+				if keep != prev || cur == nil || cur.UpdatedAt.IsZero() || now.Sub(cur.UpdatedAt) >= modelTouchInterval {
 					s.SessionModels[sessionID] = &harnessModelState{Model: keep, UpdatedAt: now}
 				}
 				return

@@ -928,6 +928,17 @@ func TestHarnessModelSwitchTrueLRUAndSubagentState(t *testing.T) {
 		t.Fatal("oldest idle session idle-001 should have been evicted")
 	}
 
+	// 2b. Dormant session past sessionModelTTL (24h, e.g. standalone Antigravity
+	// with no SessionEnd hook) expires cleanly and re-baselines without emitting
+	// a spurious switch.
+	curNow = curNow.Add(sessionModelTTL + time.Minute)
+	if from, switched := c.observeHarnessModel("active-0", "gemini-4-carbon", false, false); switched {
+		t.Fatalf("expired dormant session emitted spurious switch from %q", from)
+	}
+	if entry := c.loadState().SessionModels["active-0"]; entry == nil || entry.Model != "gemini-4-carbon" {
+		t.Fatalf("re-baselined expired session = %+v, want gemini-4-carbon", entry)
+	}
+
 	// 3. markSubagentSession / isSubagentSession cap and 4h TTL expiry.
 	curNow = base
 	for i := range harnessStateCap + 3 {
