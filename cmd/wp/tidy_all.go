@@ -191,6 +191,10 @@ type tidyRepoCollector struct {
 type tidyAddOpts struct {
 	skipRunnerCache bool
 	keepBrokenDir   bool
+	// walkWorktreeRoot disables skipping directory names like "target" or
+	// "dist" when walking ~/.t3/worktrees/<project>/<worktree>, where the
+	// directory name is a project name rather than a build output folder.
+	walkWorktreeRoot bool
 }
 
 func newTidyRepoCollector() *tidyRepoCollector {
@@ -434,22 +438,30 @@ func (rc *tidyRepoCollector) walkRoot(ctx context.Context, root string, maxDepth
 			return nil
 		}
 		if path != root {
-			switch d.Name() {
-			case ".git", "node_modules", ".cache", ".venv", "venv", "__pycache__", "vendor", "dist", "target", ".claude":
+			// Always skip .git and .claude internals before inspecting them;
+			// also skip top-level dot-directories and non-project folders when
+			// walking $HOME itself (e.g. WAYPOINT_RUNNER_ALLOW=~ or wp tidy --all ~).
+			if d.Name() == ".git" || d.Name() == ".claude" {
 				return filepath.SkipDir
 			}
-			// If walking $HOME itself (e.g. WAYPOINT_RUNNER_ALLOW=~ or wp tidy --all ~),
-			// skip top-level dot-directories (.oh-my-zsh, .nvm, .cargo, .local, ...)
-			// and non-project home folders (Downloads, Desktop, Library, ...).
 			if rc.home != "" && tidySamePath(filepath.Dir(path), rc.home) {
 				if strings.HasPrefix(d.Name(), ".") || homeSkip[strings.ToLower(d.Name())] {
 					return filepath.SkipDir
 				}
 			}
 		}
+		// Check whether path is itself a git repo before skipping build-artifact
+		// directory names, so a project clone named e.g. "target" or "dist" is
+		// still discovered while non-repo build folders are skipped.
 		if _, gerr := os.Lstat(filepath.Join(path, ".git")); gerr == nil || isBareGitDir(path) { // #nosec G703 -- checking .git in walked local root
 			rc.addPath(ctx, path, opts)
 			return filepath.SkipDir
+		}
+		if path != root && !opts.walkWorktreeRoot {
+			switch d.Name() {
+			case "node_modules", ".cache", ".venv", "venv", "__pycache__", "vendor", "dist", "target":
+				return filepath.SkipDir
+			}
 		}
 		return nil
 	})
@@ -579,7 +591,9 @@ func tidyDiscoverRepos(ctx context.Context, c *cli, cwd string, explicitDirs []s
 	// 3. Common worktree roots (~/.t3/worktrees/*) resolved back to their main
 	// repository common-dir.
 	if t3Worktrees != "" && dirExists(t3Worktrees) {
-		rc.walkRoot(ctx, t3Worktrees, tidyAllWorktreesWalkDepth, wtOpts)
+		t3Opts := wtOpts
+		t3Opts.walkWorktreeRoot = true
+		rc.walkRoot(ctx, t3Worktrees, tidyAllWorktreesWalkDepth, t3Opts)
 	}
 
 	// 4. Repositories previously recorded in Waypoint's local state.

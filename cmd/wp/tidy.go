@@ -629,14 +629,21 @@ func (c *cli) tidyPulls(repo, state string) ([]tidyPR, error) {
 	return list.Pulls, nil
 }
 
+// tidyApplyOpTimeout bounds a single git command inside tidyApply so one hung
+// checkout/mount cannot stall a sweep indefinitely while still letting a
+// healthy in-flight worktree removal finish cleanly if the outer apply deadline
+// expires mid-operation.
+const tidyApplyOpTimeout = 2 * time.Minute
+
 // tidyApply removes the removable rows. It never touches anything else, and
 // re-reads a branch's tip right before deleting it.
 func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
-	// Once an individual destructive git call (worktree remove / branch -D) has
-	// started, do not SIGKILL it mid-flight on deadline expiry; check ctx.Err()
-	// between rows instead so worktrees are never left half-removed.
-	opCtx := context.WithoutCancel(ctx)
-	g := func(args ...string) (string, error) { return tidyGit(opCtx, dir, args...) }
+	opBase := context.WithoutCancel(ctx)
+	g := func(args ...string) (string, error) {
+		opCtx, cancel := context.WithTimeout(opBase, tidyApplyOpTimeout)
+		defer cancel()
+		return tidyGit(opCtx, dir, args...)
+	}
 	deleteBranch := func(r *tidyRow) string {
 		if tip, err := g("rev-parse", "--verify", "-q", "refs/heads/"+r.Branch); err != nil || tip != r.Tip {
 			return "kept: the branch moved since the scan"
@@ -661,7 +668,10 @@ func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
 				continue
 			}
 			if r.staleLock != "" {
-				if _, err := unlockJudged(opCtx, dir, r.Path, r.staleLock); err != nil {
+				opCtx, cancel := context.WithTimeout(opBase, tidyApplyOpTimeout)
+				_, err := unlockJudged(opCtx, dir, r.Path, r.staleLock)
+				cancel()
+				if err != nil {
 					r.Action = "kept: " + err.Error()
 					continue
 				}
@@ -670,10 +680,12 @@ func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
 		case r.Kind == "worktree":
 			release := func() {}
 			if r.staleLock != "" {
+				opCtx, cancel := context.WithTimeout(opBase, tidyApplyOpTimeout)
 				rel, common, err := holdReclaim(opCtx, dir)
 				if err == nil {
 					_, err = unlockHeld(opCtx, dir, common, r.Path, &r.staleLock)
 				}
+				cancel()
 				if err != nil {
 					if rel != nil {
 						rel()
@@ -685,7 +697,9 @@ func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
 			}
 			if _, err := g("worktree", "remove", r.Path); err != nil {
 				if r.staleLock != "" {
+					opCtx, cancel := context.WithTimeout(opBase, tidyApplyOpTimeout)
 					relock(opCtx, dir, r.Path, r.staleLock)
+					cancel()
 				}
 				release()
 				r.Action = "failed: " + err.Error()
@@ -760,9 +774,12 @@ func cmdTidy(c *cli, args []string) error {
 	}
 	ctx := context.Background()
 	o := tidyOpts{worktrees: !*brOnly, branches: !*wtOnly, now: tidyNow(), sessionEnded: c.tidySessionEnded(), activeStage: c.tidyActiveStage()}
+	var fetchNotes []string
 	if *apply {
-		if _, err := tidyGit(ctx, dir, "fetch", "--prune", "--quiet"); err != nil {
-			c.println("note: fetch --prune failed (" + err.Error() + "); judging by the refs as they are")
+		if tidyHasMirrorFetchRefspec(ctx, dir) {
+			fetchNotes = append(fetchNotes, "skipped fetch --prune (mirror-refspec repository); judging by local refs as they are")
+		} else if _, err := tidyGit(ctx, dir, "fetch", "--prune", "--quiet"); err != nil {
+			fetchNotes = append(fetchNotes, "fetch --prune failed ("+err.Error()+"); judging by the refs as they are")
 		}
 	}
 	repo, _, _ := gitInfo(dir)
@@ -772,6 +789,9 @@ func cmdTidy(c *cli, args []string) error {
 		return err
 	}
 	rep.Repo = repo
+	if len(fetchNotes) > 0 {
+		rep.Notes = append(fetchNotes, rep.Notes...)
+	}
 	if perr != nil {
 		rep.Notes = append(rep.Notes, "Waypoint's merged pull requests unavailable ("+perr.Error()+"): squash and rebase merges aren't recognised")
 	}

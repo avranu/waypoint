@@ -619,6 +619,69 @@ func TestTidyAllBareMirrorSafety(t *testing.T) {
 	if strings.Contains(branches, "\nmerged-wt\n") {
 		t.Errorf("merged-wt branch survived --apply:%s", branches)
 	}
+
+	// Single-repo `wp tidy --apply` must apply the exact same mirror-refspec
+	// fetch guard so unpushed local branches are never pruned.
+	single := newTidyRepoAt(t, filepath.Join(base, "single-mirror"), filepath.Join(origins, "single-mirror.git"))
+	tgit(t, single.repo, "config", "remote.origin.fetch", "+refs/heads/*:refs/heads/*")
+	tgit(t, single.repo, "checkout", "-q", "-b", "single-localonly", "main")
+	tcommit(t, single.repo, "local.txt")
+	tgit(t, single.repo, "checkout", "-q", "main")
+	t.Chdir(single.repo)
+	singleOut := mustTidyWP(t, "tidy", "--apply")
+	if !strings.Contains(singleOut, "skipped fetch --prune") {
+		t.Errorf("single-repo mirror apply missing skipped fetch note:\n%s", singleOut)
+	}
+	if !strings.Contains("\n"+tgit(t, single.repo, "branch", "--format=%(refname:short)")+"\n", "\nsingle-localonly\n") {
+		t.Errorf("single-repo wp tidy --apply pruned unpushed branch on mirror refspec")
+	}
+}
+
+// A project clone named like a build folder ("target") or a ~/.t3/worktrees
+// project folder named "dist" is still discovered, while non-repo build folders
+// are still skipped.
+func TestTidyAllBuildNamedRepos(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(base, "home")
+	projects := filepath.Join(home, "projects")
+	origins := filepath.Join(base, "origins")
+	for _, d := range []string{home, projects, origins} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "cache"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
+	t.Setenv("WAYPOINT_RUNNER_ALLOW", projects)
+
+	// Project clone literally named "target".
+	targetRepo := newTidyRepoAt(t, filepath.Join(projects, "target"), filepath.Join(origins, "target.git"))
+	// Non-repo build folder "vendor" containing a nested git repo must be skipped.
+	nonRepoVendor := filepath.Join(projects, "vendor", "dep")
+	newTidyRepoAt(t, nonRepoVendor, filepath.Join(origins, "dep.git"))
+	// Project named "dist" discovered via ~/.t3/worktrees/dist/t3-1.
+	distRepo := newTidyRepoAt(t, filepath.Join(home, "other", "dist"), filepath.Join(origins, "dist.git"))
+	tgit(t, distRepo.repo, "branch", "d1", "main")
+	t3Dist := filepath.Join(home, ".t3", "worktrees", "dist")
+	if err := os.MkdirAll(t3Dist, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	tgit(t, distRepo.repo, "worktree", "add", "-q", filepath.Join(t3Dist, "t3-1"), "d1")
+
+	got := tidyDiscoverRepos(context.Background(), &cli{}, "", nil)
+	var roots []string
+	for _, r := range got {
+		roots = append(roots, r.Root)
+	}
+	want := []string{distRepo.repo, targetRepo.repo}
+	slices.Sort(want)
+	if !slices.Equal(roots, want) {
+		t.Fatalf("discovered = %v, want %v", roots, want)
+	}
 }
 
 // A repo whose main checkout is gone (--separate-git-dir) uses commonDir as
