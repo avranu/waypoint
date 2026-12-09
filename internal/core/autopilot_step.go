@@ -1721,53 +1721,49 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			s.dropReviewCompact(ctx, user, review.id)
 			s.unwarmReview(ctx, x.ID)
 		case review.state == RoundRunning:
+			// Non-Claude CLI sessions never send a Stop hook and keep working
+			// while addressing findings delivered via AwaitShipNews, so evaluate
+			// decideRound without Idle=true; Claude sessions evaluate decideIdle.
+			// Both wait while decideRound waits on the session or a check, and
+			// fall through to shipOwed once decideRound calls for a ship, release,
+			// finish, settle, or end (WP-2258, WP-ADR147).
+			var in roundIn
+			var out roundOut
 			if cliPolled {
-				// Non-Claude CLI sessions never send a Stop hook and keep working
-				// while addressing findings delivered via AwaitShipNews. Evaluate
-				// decideRound without Idle=true so the round stays Running while
-				// decideRound waits on the session or a check, and falls through to
-				// shipOwed once decideRound calls for a ship, release, finish, or
-				// settle (WP-2258).
-				in, err := s.roundInOf(ctx, review.id)
+				in, err = s.roundInOf(ctx, review.id)
 				if err != nil {
 					return err
 				}
-				out := decideRound(in)
-				switch out.Do {
-				case doWait, doTell:
+				out = decideRound(in)
+			} else {
+				out, err = s.decideIdle(ctx, review.id)
+				if err != nil {
+					return err
+				}
+			}
+			waitStep := func() error {
+				if cliPolled {
 					detail := "waiting for " + x.CLI + " session to address " + review.label() + "'s adversarial review findings"
 					if out.For != "" && in.Check != checkAbsent {
 						detail = "waiting on " + out.For + " for " + review.label()
 					}
 					return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, detail, now+reviewAuditRecheck.Milliseconds())
-				case doNothing:
-					if !in.Unshipped {
-						return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for "+x.CLI+" session to finish "+review.label()+"'s adversarial review", now+reviewAuditRecheck.Milliseconds())
-					}
-				case doEnd:
-					s.setRoundNow(ctx, review.id, []string{RoundRunning}, out.To, out.Why)
-					s.cancelEndedRoundNews(ctx, review.id, review)
-				case doRelease, doShip, doShipCarried, doFinish, doSettle:
-					// Fall through to shipOwed, which invokes advanceRound for
-					// the single decideRound-driven transition (WP-ADR147).
-				default:
-					return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for "+x.CLI+" session to address "+review.label()+"'s adversarial review findings", now+reviewAuditRecheck.Milliseconds())
 				}
-				break
-			}
-			out, err := s.decideIdle(ctx, review.id)
-			if err != nil {
-				return err
+				return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting on Waypoint: "+review.label()+"'s check of its marks, then its pull request", now+autopilotRetry.Milliseconds())
 			}
 			switch out.Do {
+			case doWait, doTell:
+				return waitStep()
+			case doNothing:
+				if cliPolled && !in.Unshipped {
+					return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for "+x.CLI+" session to finish "+review.label()+"'s adversarial review", now+reviewAuditRecheck.Milliseconds())
+				}
 			case doEnd:
-				s.setRoundNow(ctx, review.id, []string{RoundRunning}, out.To, out.Why)
-				s.cancelEndedRoundNews(ctx, review.id, review)
-			case doRelease, doShip, doShipCarried, doFinish, doSettle:
-				// Fall through to shipOwed so settled/expired checks, already-open
-				// PRs, and merged/closed PRs advance instead of looping in StepWaiting.
+				s.endRunningStepRound(ctx, review, out)
+			case doRelease, doShip, doShipCarried, doFinish, doSettle, doReleaseAfterRunEnded, doHold:
+				// Fall through to shipOwed / heldUnshipped.
 			default:
-				return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting on Waypoint: "+review.label()+"'s check of its marks, then its pull request", now+autopilotRetry.Milliseconds())
+				return waitStep()
 			}
 		case review.state == RoundPending && !cliPolled && !slices.Contains(r.Features, FeatureAutopilotReview):
 			s.setRoundNow(ctx, review.id, []string{RoundPending}, RoundSkipped,
@@ -1805,7 +1801,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		s.log.WarnContext(ctx, "autopilot: open a reviewed pull request", "step", st.id, "err", shipErr)
 		if r, _ := roundByID(ctx, s.db.R, st.reviewID.Int64); r != nil {
 			since := r.updatedAt
-			if bp := roundBeforePR(ctx, s.db.R, st.reviewID.Int64); bp != nil && bp.ShipFirst > since {
+			if bp := roundBeforePR(ctx, s.db.R, st.reviewID.Int64); bp != nil && bp.ShipFirst > 0 {
 				since = bp.ShipFirst
 			}
 			if now-since < heldShipRetry.Milliseconds() {
@@ -1841,7 +1837,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for "+x.CLI+" session's held review", now+reviewAuditRecheck.Milliseconds())
 		}
 		if shipErr != nil {
-			return s.stepUpdate(ctx, st.id, StepStopped, WaitJob, "couldn't open its pull request; Waypoint keeps retrying in the background: "+forgeSaid(shipErr), 0)
+			return s.stepUpdate(ctx, st.id, StepStopped, StopYours, "couldn't open its pull request; Waypoint keeps retrying in the background: "+forgeSaid(shipErr), 0)
 		}
 		// Non-Claude harnesses only use autopilot steps to carry held adversarial
 		// reviews; never fall through to launch a tmux JobAutopilot next task.
@@ -3134,6 +3130,21 @@ func (s *Service) roundPROpen(ctx context.Context, round int64) string {
 		return ""
 	}
 	return fmt.Sprintf("%s#%d", repo, n)
+}
+
+// endRunningStepRound ends a RoundRunning round for advanceStep when
+// decideRound/decideIdle returns doEnd, matching advanceRound's shipEnds
+// give-up handling when a server-side ship had already started failing.
+func (s *Service) endRunningStepRound(ctx context.Context, review *roundRow, out roundOut) {
+	if bp := roundBeforePR(ctx, s.db.R, review.id); bp != nil && bp.ShipFirst != 0 && bp.ShipStop == "" {
+		why := cmp(bp.ShipErr, "its last try left no error")
+		if s.shipEnds(ctx, review.id, errors.New(why), true) {
+			s.cancelEndedRoundNews(ctx, review.id, review)
+			return
+		}
+	}
+	s.setRoundNow(ctx, review.id, []string{RoundRunning}, out.To, out.Why)
+	s.cancelEndedRoundNews(ctx, review.id, review)
 }
 
 // writeLogged is a write whose failure is logged, not returned: a step's

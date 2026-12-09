@@ -59,15 +59,18 @@ const (
 const runHeldForReview = `EXISTS (SELECT 1 FROM work_log held WHERE held.kind = 'review' AND held.run_id = agent_runs.id
 	AND held.before_pr != '' AND held.state IN ('pending', 'running'))`
 
+// sessionStepBusySQL is true when sessionRef already has a live autopilot step.
+const sessionStepBusySQL = `EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.session_id = %s AND st.state IN ('due', 'waiting', 'starting'))`
+
 // reviveHeldRounds gives a step back to held rounds that have none: the
 // session's Stop never reached reviewFirstAtStop, or its step went away.
-// Because autopilot_steps has UNIQUE(session_id), never clobber an active step
-// that is already carrying another review round (or starting a job) for the
-// same session, and pick up at most one pending round per session per pass
-// (oldest first) so the active round finishes cleanly before the next starts
-// (WP-2258).
+// Because autopilot_steps has UNIQUE(session_id), never clobber any live step
+// (due, waiting, or starting) already on the session, and pick up at most one
+// pending round per session per pass (oldest first) so the active step finishes
+// cleanly before the next held round is revived (WP-2258).
 func (s *Service) reviveHeldRounds(ctx context.Context) {
 	now := s.nowMS()
+	// #nosec G202 -- constant SQL fragments with fixed column alias
 	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id, w.session_id, coalesce(w.run_id, 0), coalesce(x.project_id, w.project_id, i.project_id, 0)
 		FROM work_log w
 		JOIN agent_sessions x ON x.id = w.session_id
@@ -77,7 +80,7 @@ func (s *Service) reviveHeldRounds(ctx context.Context) {
 			AND ((w.run_id IS NOT NULL AND r.ended_at IS NULL AND `+movedOnAt+` = 0)
 				OR (w.run_id IS NULL AND w.issue_id IS NULL AND NOT EXISTS (SELECT 1 FROM agent_runs mv WHERE mv.session_id = w.session_id AND mv.started_at > w.created_at)))
 			AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND (st.state IN ('due', 'waiting', 'starting') OR st.updated_at > ?))
-			AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.session_id = w.session_id AND (st.state = 'starting' OR (st.state IN ('due', 'waiting') AND st.review_id IS NOT NULL)))
+			AND NOT `+fmt.Sprintf(sessionStepBusySQL, "w.session_id")+`
 		ORDER BY w.id ASC
 		LIMIT 50`, now-heldStopLost.Milliseconds(), now-heldReviveEvery.Milliseconds())
 	if err != nil {
@@ -108,11 +111,8 @@ func (s *Service) reviveHeldRounds(ctx context.Context) {
 				return err
 			}
 			var busy bool
-			if err := t.QueryRowContext(ctx, `SELECT EXISTS (
-				SELECT 1 FROM autopilot_steps st
-				WHERE st.session_id = ?
-				  AND (st.state = 'starting' OR (st.state IN ('due', 'waiting') AND st.review_id IS NOT NULL))
-			)`, l.session).Scan(&busy); err != nil || busy {
+			// #nosec G202 -- constant SQL fragment with ? placeholder
+			if err := t.QueryRowContext(ctx, `SELECT `+fmt.Sprintf(sessionStepBusySQL, "?"), l.session).Scan(&busy); err != nil || busy {
 				return err
 			}
 			if err := s.putStep(ctx, t, x, l.project, l.run, now, StepDue, "", "", now, l.round); err != nil {
@@ -786,6 +786,24 @@ func (s *Service) shipRecord(ctx context.Context, sh *shipRun) error {
 	}
 	head, text, _ := s.shipWords(ctx, sh)
 	return s.endHeldRunWith(ctx, actor, r.issueID, in.agent, func(t *tx) error {
+		if !reviewed && in.session != 0 {
+			// Cancel any queued review-compact job and stop any in-flight
+			// StepStarting review job on this round now that the PR has opened
+			// (leaving due/waiting steps intact so advanceStep can move on).
+			if err := s.stopReviewCompact(ctx, t, in.session, r.id); err != nil {
+				return err
+			}
+			var starting bool
+			if err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM autopilot_steps WHERE session_id = ? AND review_id = ? AND state = ?)`,
+				in.session, r.id, StepStarting).Scan(&starting); err != nil {
+				return err
+			}
+			if starting {
+				if err := s.stopStep(ctx, t, in.session, "shipped", "Waypoint opened the pull request without the adversarial review"); err != nil {
+					return err
+				}
+			}
+		}
 		res, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.ship_done', json('true')) WHERE id = ? AND before_pr != '' AND coalesce(json_extract(before_pr, '$.ship_done'), 0) = 0`, r.id)
 		if err != nil {
 			return err

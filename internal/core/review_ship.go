@@ -363,6 +363,8 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 						OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
 							AND c.settled_at IS NOT NULL))))
 					OR (w.state IN ('skipped', 'failed', 'interrupted')
+						AND coalesce(w.reason, '') NOT LIKE ?
+						AND coalesce(w.reason, '') NOT IN (?, ?)
 						AND coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0
 						AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
 						AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
@@ -382,6 +384,8 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 						OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
 							AND c.settled_at IS NOT NULL))))
 					OR (w.state IN ('skipped', 'failed', 'interrupted')
+						AND coalesce(w.reason, '') NOT LIKE ?
+						AND coalesce(w.reason, '') NOT IN (?, ?)
 						AND coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0
 						AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
 						AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
@@ -392,7 +396,7 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 					AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
 					AND (max(w.updated_at, coalesce(x.ended_at, 0)) > ?
 						OR coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0)))))
-		ORDER BY w.id DESC LIMIT 50`, since, since)
+		ORDER BY w.id DESC LIMIT 50`, roundCancelledBy+"%", roundReplaced, roundRestarted, since, roundCancelledBy+"%", roundReplaced, roundRestarted, since)
 	if err != nil {
 		s.log.WarnContext(ctx, "rounds due a ship of Waypoint's", "err", err)
 		return

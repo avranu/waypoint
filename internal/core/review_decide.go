@@ -879,7 +879,9 @@ func (s *Service) releaseEnded(ctx context.Context, id int64, out roundOut) erro
 }
 
 // settleRound ends a round whose pull request was merged or closed while the
-// run was open (doSettle), and the run with it: nothing is opened.
+// run was open (doSettle), and the run with it: nothing is opened. It also
+// clears any prior ship_first retry marker so shipSettledRounds does not
+// re-select the settled round.
 func (s *Service) settleRound(ctx context.Context, id int64, r *roundRow, out roundOut) error {
 	if r == nil {
 		return nil
@@ -888,10 +890,7 @@ func (s *Service) settleRound(ctx context.Context, id int64, r *roundRow, out ro
 		s.setRoundNow(ctx, id, []string{r.state}, RoundSkipped, out.Why)
 	}
 	return s.endHeldRunWith(ctx, SystemActor(), r.issueID, s.shipAgent(ctx, r, "", r.sessionID.Int64), func(t *tx) error {
-		if r.issueID != 0 {
-			return nil
-		}
-		_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.ship_stop', ?) WHERE id = ? AND before_pr != '' AND coalesce(json_extract(before_pr, '$.ship_stop'), '') = ''`, out.Why, id)
+		_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_remove(before_pr, '$.ship_first') WHERE id = ? AND before_pr != '' AND coalesce(json_extract(before_pr, '$.ship_first'), 0) > 0`, id)
 		return err
 	})
 }
