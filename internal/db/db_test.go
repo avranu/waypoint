@@ -887,6 +887,20 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (45, 1, 45, 'T45', '', 1, 1, 'openai/codex', 160000, 0, 0)`,
 		// 46: claimed_by with no claimed_at (when the claim began is unknown) -> unknown:thompson
 		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (46, 1, 46, 'T46', '', 1, 1, 'google/antigravity', 0, 0)`,
+		// 47: bare 'mcp' transport label in claimed_by carries no harness identity -> unknown:thompson (not 'other')
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (47, 1, 47, 'T47', '', 1, 1, 'mcp', 95000, 0, 0)`,
+		// 48: Claude draw with overlapping session-less bare 'mcp' run -> claude:thompson (not 'mixed')
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (48, 1, 48, 'T48', '', 1, 1, 'mcp', 0, 0)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (25, 48, 'anthropic/claude-code', 1, 100000, 150000, 'done', NULL)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (26, 48, 'mcp', 1, 110000, 140000, 'done', NULL)`,
+		// 49: Antigravity CLI session running with agent/claimed_by='anthropic/claude-code' -> antigravity:thompson (not falsely marked 'mixed' by claimed_by)
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (49, 1, 49, 'T49', '', 1, 1, 'anthropic/claude-code', 95000, 0, 0)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (42, 1, 'box', 'ag-cl-49', 'antigravity', 'anthropic/claude-code', 49, 'ended', 90000, 150000)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (27, 49, 'anthropic/claude-code', 1, 100000, 150000, 'done', 42)`,
+		// 50: session-less bare 'mcp' run does not block fallback to overlapping Codex session -> codex:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (50, 1, 50, 'T50', '', 1, 1, '', 0, 0)`,
+		`INSERT INTO agent_runs(id, issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (28, 50, 'mcp', 1, 100000, 150000, 'done', NULL)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (43, 1, 'box', 'cx-50', 'codex', 'openai/codex', 50, 'ended', 90000, 150000)`,
 	}
 	for n := 1; n <= 7; n++ {
 		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (%d, 'scouts', 'thompson', 100)`, n))
@@ -898,7 +912,7 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (22, 'scouts', 'best', 100000)`,
 		`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (23, 'none', 'excluded', 100000)`,
 	)
-	for n := 24; n <= 46; n++ {
+	for n := 24; n <= 50; n++ {
 		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (%d, 'scouts', 'thompson', 100000)`, n))
 	}
 	for _, q := range qs {
@@ -910,7 +924,7 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 	if _, err := d.W.ExecContext(ctx, string(body)); err != nil {
 		t.Fatal(err)
 	}
-	want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=unknown:thompson, 8=antigravity:thompson, 9=claude:mixed, 10=claude:mixed, 11=antigravity:thompson, 12=claude:mixed, 13=claude:thompson, 14=antigravity:thompson, 15=antigravity:mixed, 16=claude:mixed, 17=claude:mixed, 18=antigravity:thompson, 19=unknown:thompson, 20=antigravity:thompson, 21=unknown:thompson, 22=claude:best, 23=claude:excluded, 24=antigravity:thompson, 25=unknown:thompson, 26=antigravity:thompson, 27=unknown:thompson, 28=claude:mixed, 29=claude:thompson, 30=claude:mixed, 31=claude:thompson, 32=claude:mixed, 33=claude:thompson, 34=antigravity:thompson, 35=claude:mixed, 36=unknown:thompson, 37=claude:thompson, 38=claude:mixed, 39=claude:thompson, 40=claude:mixed, 41=claude:thompson, 42=claude:mixed, 43=unknown:thompson, 44=unknown:thompson, 45=codex:thompson, 46=unknown:thompson"
+	want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=unknown:thompson, 8=antigravity:thompson, 9=claude:mixed, 10=claude:mixed, 11=antigravity:thompson, 12=claude:mixed, 13=claude:thompson, 14=antigravity:thompson, 15=antigravity:mixed, 16=claude:mixed, 17=claude:mixed, 18=antigravity:thompson, 19=unknown:thompson, 20=antigravity:thompson, 21=unknown:thompson, 22=claude:best, 23=claude:excluded, 24=antigravity:thompson, 25=unknown:thompson, 26=antigravity:thompson, 27=unknown:thompson, 28=claude:mixed, 29=claude:thompson, 30=claude:mixed, 31=claude:thompson, 32=claude:mixed, 33=claude:thompson, 34=antigravity:thompson, 35=claude:mixed, 36=unknown:thompson, 37=claude:thompson, 38=claude:mixed, 39=claude:thompson, 40=claude:mixed, 41=claude:thompson, 42=claude:mixed, 43=unknown:thompson, 44=unknown:thompson, 45=codex:thompson, 46=unknown:thompson, 47=unknown:thompson, 48=claude:thompson, 49=antigravity:thompson, 50=codex:thompson"
 	readBack := func() string {
 		var got string
 		if err := d.W.QueryRowContext(ctx, `SELECT group_concat(issue_id || '=' || harness || ':' || policy, ', ') FROM (SELECT issue_id, harness, policy FROM delegation_assignments ORDER BY issue_id)`).Scan(&got); err != nil {

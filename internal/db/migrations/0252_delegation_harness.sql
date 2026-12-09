@@ -28,7 +28,7 @@ UPDATE delegation_assignments
 SET harness = coalesce(
     (
         SELECT CASE
-            WHEN trim(coalesce(s.cli, '')) != '' THEN
+            WHEN trim(coalesce(s.cli, '')) != '' AND lower(trim(s.cli)) != 'unknown' THEN
                 CASE
                     WHEN lower(trim(s.cli)) IN ('claude', 'claude-code') THEN 'claude'
                     WHEN lower(trim(s.cli)) IN ('antigravity', 'agy', 't3', 't3code') THEN 'antigravity'
@@ -36,7 +36,7 @@ SET harness = coalesce(
                     WHEN lower(trim(s.cli)) IN ('codex', 'openai-codex') THEN 'codex'
                     ELSE lower(trim(s.cli))
                 END
-            WHEN trim(coalesce(r.agent, '')) != '' THEN
+            WHEN trim(coalesce(r.agent, '')) != '' AND lower(trim(r.agent)) != 'mcp' THEN
                 CASE
                     WHEN lower(trim(r.agent)) = 'agy'
                         OR lower(r.agent) LIKE '%antigravity%'
@@ -58,7 +58,10 @@ SET harness = coalesce(
         WHERE r.issue_id = delegation_assignments.issue_id
           AND r.started_at <= delegation_assignments.assigned_at + 60000
           AND coalesce(r.ended_at, 9223372036854775807) >= delegation_assignments.assigned_at - 60000
-          AND (trim(coalesce(s.cli, '')) != '' OR trim(coalesce(r.agent, '')) != '')
+          AND (
+              (trim(coalesce(s.cli, '')) != '' AND lower(trim(s.cli)) != 'unknown')
+              OR (trim(coalesce(r.agent, '')) != '' AND lower(trim(r.agent)) != 'mcp')
+          )
         ORDER BY abs(r.started_at - delegation_assignments.assigned_at) ASC, r.id DESC
         LIMIT 1
     ),
@@ -76,6 +79,7 @@ SET harness = coalesce(
           AND e.ref_type = 'issue'
           AND e.ref_id = delegation_assignments.issue_id
           AND trim(coalesce(s.cli, '')) != ''
+          AND lower(trim(s.cli)) != 'unknown'
           AND e.created_at <= delegation_assignments.assigned_at + 60000
           AND s.last_seen_at >= delegation_assignments.assigned_at - 60000
           AND NOT EXISTS (
@@ -102,6 +106,7 @@ SET harness = coalesce(
         FROM agent_sessions s
         WHERE s.issue_id = delegation_assignments.issue_id
           AND trim(coalesce(s.cli, '')) != ''
+          AND lower(trim(s.cli)) != 'unknown'
           AND s.started_at <= delegation_assignments.assigned_at + 60000
           AND s.last_seen_at >= delegation_assignments.assigned_at - 60000
           AND NOT EXISTS (
@@ -116,7 +121,7 @@ SET harness = coalesce(
     ),
     (
         SELECT CASE
-            WHEN trim(coalesce(i.claimed_by, '')) = '' THEN NULL
+            WHEN trim(coalesce(i.claimed_by, '')) = '' OR lower(trim(i.claimed_by)) = 'mcp' THEN NULL
             WHEN lower(trim(i.claimed_by)) = 'agy'
                 OR lower(i.claimed_by) LIKE '%antigravity%'
                 OR lower(i.claimed_by) LIKE '%t3code%'
@@ -144,7 +149,9 @@ WHERE harness = '';
 -- agent_runs row, issue-claim session_events row, overlapping agent_sessions
 -- row (without claim events), or non-empty issues.claimed_by on the same issue
 -- points to a different harness than the backfilled harness (excluding a
--- generic Gemini model name claimed inside a gemini-cli session).
+-- generic Gemini model name claimed inside a gemini-cli session, or a claim
+-- whose agent identity belongs to a session/run already attributed to the draw
+-- harness via s.cli).
 -- "Later" ends when the task resolved: the trial's outcome window closes at
 -- issues.resolved_at (cleared on reopening), so a run, claim event or current
 -- claim that began after resolution (a follow-up, a post-merge review, a
@@ -164,10 +171,13 @@ WHERE policy = 'thompson'
           AND r.started_at <= coalesce(
               (SELECT i.resolved_at FROM issues i WHERE i.id = delegation_assignments.issue_id),
               9223372036854775807)
-          AND (trim(coalesce(s.cli, '')) != '' OR trim(coalesce(r.agent, '')) != '')
+          AND (
+              (trim(coalesce(s.cli, '')) != '' AND lower(trim(s.cli)) != 'unknown')
+              OR (trim(coalesce(r.agent, '')) != '' AND lower(trim(r.agent)) != 'mcp')
+          )
           AND NOT (
               delegation_assignments.harness = 'gemini-cli'
-              AND trim(coalesce(s.cli, '')) = ''
+              AND (trim(coalesce(s.cli, '')) = '' OR lower(trim(s.cli)) = 'unknown')
               AND lower(r.agent) LIKE '%gemini%'
               AND lower(r.agent) NOT LIKE '%antigravity%'
               AND lower(r.agent) NOT LIKE '%t3code%'
@@ -175,7 +185,7 @@ WHERE policy = 'thompson'
           )
           AND (
               CASE
-                  WHEN trim(coalesce(s.cli, '')) != '' THEN
+                  WHEN trim(coalesce(s.cli, '')) != '' AND lower(trim(s.cli)) != 'unknown' THEN
                       CASE
                           WHEN lower(trim(s.cli)) IN ('claude', 'claude-code') THEN 'claude'
                           WHEN lower(trim(s.cli)) IN ('antigravity', 'agy', 't3', 't3code') THEN 'antigravity'
@@ -209,6 +219,7 @@ WHERE policy = 'thompson'
           AND e.ref_type = 'issue'
           AND e.ref_id = delegation_assignments.issue_id
           AND trim(coalesce(s.cli, '')) != ''
+          AND lower(trim(s.cli)) != 'unknown'
           AND s.last_seen_at >= delegation_assignments.assigned_at - 60000
           AND e.created_at <= coalesce(
               (SELECT i.resolved_at FROM issues i WHERE i.id = delegation_assignments.issue_id),
@@ -238,6 +249,7 @@ WHERE policy = 'thompson'
         FROM agent_sessions s
         WHERE s.issue_id = delegation_assignments.issue_id
           AND trim(coalesce(s.cli, '')) != ''
+          AND lower(trim(s.cli)) != 'unknown'
           AND s.started_at <= delegation_assignments.assigned_at + 60000
           AND s.last_seen_at >= delegation_assignments.assigned_at - 60000
           AND NOT EXISTS (
@@ -262,6 +274,7 @@ WHERE policy = 'thompson'
         FROM issues i
         WHERE i.id = delegation_assignments.issue_id
           AND trim(coalesce(i.claimed_by, '')) != ''
+          AND lower(trim(i.claimed_by)) != 'mcp'
           AND (i.resolved_at IS NULL OR (i.claimed_at IS NOT NULL AND i.claimed_at <= i.resolved_at))
           AND NOT (
               delegation_assignments.harness = 'gemini-cli'
@@ -269,6 +282,45 @@ WHERE policy = 'thompson'
               AND lower(i.claimed_by) NOT LIKE '%antigravity%'
               AND lower(i.claimed_by) NOT LIKE '%t3code%'
               AND lower(i.claimed_by) NOT LIKE '%t3-code%'
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM agent_runs r
+              JOIN agent_sessions s ON s.id = r.session_id
+              WHERE r.issue_id = i.id
+                AND coalesce(r.ended_at, 9223372036854775807) >= delegation_assignments.assigned_at - 60000
+                AND r.started_at <= coalesce(i.resolved_at, 9223372036854775807)
+                AND lower(trim(coalesce(r.agent, ''))) = lower(trim(i.claimed_by))
+                AND trim(coalesce(s.cli, '')) != ''
+                AND lower(trim(s.cli)) != 'unknown'
+                AND (
+                    CASE
+                        WHEN lower(trim(s.cli)) IN ('claude', 'claude-code') THEN 'claude'
+                        WHEN lower(trim(s.cli)) IN ('antigravity', 'agy', 't3', 't3code') THEN 'antigravity'
+                        WHEN lower(trim(s.cli)) IN ('gemini-cli', 'gemini') THEN 'gemini-cli'
+                        WHEN lower(trim(s.cli)) IN ('codex', 'openai-codex') THEN 'codex'
+                        ELSE lower(trim(s.cli))
+                    END
+                ) = delegation_assignments.harness
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM agent_sessions s
+              WHERE s.issue_id = i.id
+                AND s.started_at <= delegation_assignments.assigned_at + 60000
+                AND s.last_seen_at >= delegation_assignments.assigned_at - 60000
+                AND lower(trim(coalesce(s.agent, ''))) = lower(trim(i.claimed_by))
+                AND trim(coalesce(s.cli, '')) != ''
+                AND lower(trim(s.cli)) != 'unknown'
+                AND (
+                    CASE
+                        WHEN lower(trim(s.cli)) IN ('claude', 'claude-code') THEN 'claude'
+                        WHEN lower(trim(s.cli)) IN ('antigravity', 'agy', 't3', 't3code') THEN 'antigravity'
+                        WHEN lower(trim(s.cli)) IN ('gemini-cli', 'gemini') THEN 'gemini-cli'
+                        WHEN lower(trim(s.cli)) IN ('codex', 'openai-codex') THEN 'codex'
+                        ELSE lower(trim(s.cli))
+                    END
+                ) = delegation_assignments.harness
           )
           AND (
               CASE

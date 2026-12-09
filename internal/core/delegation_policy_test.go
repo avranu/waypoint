@@ -261,6 +261,66 @@ func TestDelegationRoundLine(t *testing.T) {
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, agLiveSID); !strings.Contains(got, wantAgyMgrRound) || strings.Contains(got, "claudeAgent/claude-sonnet-5-5") {
 		t.Errorf("unknown row with antigravity session = %q", got)
 	}
+
+	// Session-less review round when claimed_by matches latest agent_runs.agent:
+	// session CLI (s.cli) takes precedence over claimed_by's model/agent name,
+	// so gemini-cli+gemini-2.5-pro and antigravity+claude-code keep their draw
+	// harness and are not falsely flipped to 'mixed'.
+	gcliRunSID := e.s.EnsureCLISession(e.ctx, &Actor{User: e.me.User, Agent: "google/gemini-2.5-pro"}, "round-gcli-run", "box", "gemini-cli", "/work/app")
+	e.exec(`DELETE FROM agent_runs WHERE issue_id = ?`, i.ID)
+	e.exec(`INSERT INTO agent_runs(issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (?, 'google/gemini-2.5-pro', ?, 1, 2, 'done', ?)`, i.ID, e.me.User.ID, gcliRunSID)
+	e.exec(`UPDATE issues SET claimed_by = 'google/gemini-2.5-pro' WHERE id = ?`, i.ID)
+	e.exec(`UPDATE delegation_assignments SET harness = 'gemini-cli', policy = 'thompson' WHERE issue_id = ?`, i.ID)
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "implementation subagent") || strings.Contains(got, "delegate_task") {
+		t.Errorf("session-less gemini-cli round with gemini-2.5-pro claim = %q, want generic gemini-cli round", got)
+	}
+	if err := e.s.recordDelegationRoundHarness(e.ctx, i.ID, 0); err != nil {
+		t.Fatalf("recordDelegationRoundHarness gemini-cli: %v", err)
+	}
+	if err := e.s.db.R.QueryRow(`SELECT policy FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&polAfterRead); err != nil || polAfterRead != "thompson" {
+		t.Errorf("gemini-cli session-less round mutated policy = %q (%v), want thompson", polAfterRead, err)
+	}
+
+	// Antigravity session running anthropic/claude-code keeps 'antigravity'.
+	agClRunSID := e.s.EnsureCLISession(e.ctx, &Actor{User: e.me.User, Agent: "anthropic/claude-code"}, "round-ag-cl-run", "box", "antigravity", "/work/app")
+	e.exec(`INSERT INTO agent_runs(issue_id, agent, user_id, started_at, ended_at, outcome, session_id) VALUES (?, 'anthropic/claude-code', ?, 3, 4, 'done', ?)`, i.ID, e.me.User.ID, agClRunSID)
+	e.exec(`UPDATE issues SET claimed_by = 'anthropic/claude-code' WHERE id = ?`, i.ID)
+	e.exec(`UPDATE delegation_assignments SET harness = 'antigravity', policy = 'thompson' WHERE issue_id = ?`, i.ID)
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, wantAgyMgrRound) || strings.Contains(got, "Sonnet worker") {
+		t.Errorf("session-less antigravity round with claude-code claim = %q, want antigravity round", got)
+	}
+	if err := e.s.recordDelegationRoundHarness(e.ctx, i.ID, 0); err != nil {
+		t.Fatalf("recordDelegationRoundHarness antigravity: %v", err)
+	}
+	if err := e.s.db.R.QueryRow(`SELECT policy FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&polAfterRead); err != nil || polAfterRead != "thompson" {
+		t.Errorf("antigravity session-less round mutated policy = %q (%v), want thompson", polAfterRead, err)
+	}
+
+	// Contrast: when claimed_by is a newer claim by a DIFFERENT agent without a
+	// matching run yet, claimed_by still wins over the stale run's CLI.
+	e.exec(`UPDATE issues SET claimed_by = 'openai/codex' WHERE id = ?`, i.ID)
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "spawn_agent") {
+		t.Errorf("newer codex claim without run = %q, want codex spawn_agent round", got)
+	}
+	if err := e.s.recordDelegationRoundHarness(e.ctx, i.ID, 0); err != nil {
+		t.Fatalf("recordDelegationRoundHarness newer codex claim: %v", err)
+	}
+	if err := e.s.db.R.QueryRow(`SELECT policy FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&polAfterRead); err != nil || polAfterRead != "mixed" {
+		t.Errorf("newer codex claim policy = %q (%v), want mixed", polAfterRead, err)
+	}
+	e.exec(`DELETE FROM agent_runs WHERE issue_id = ?`, i.ID)
+	e.exec(`UPDATE issues SET claimed_by = '' WHERE id = ?`, i.ID)
+
+	// Session with cli="unknown" must not short-circuit agent fallback.
+	if got := classifyDelegCLI("unknown"); got != "" {
+		t.Errorf("classifyDelegCLI(\"unknown\") = %q, want empty", got)
+	}
+	unkCLISID := e.s.EnsureCLISession(e.ctx, &Actor{User: e.me.User, Agent: "openai/codex"}, "round-unk-cli", "box", "unknown", "/work/app")
+	e.exec(`UPDATE delegation_assignments SET harness = 'codex', policy = 'thompson' WHERE issue_id = ?`, i.ID)
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, unkCLISID); !strings.Contains(got, "spawn_agent") {
+		t.Errorf("session with cli=unknown should fall through to session agent codex: %q", got)
+	}
+
 	e.exec(`UPDATE delegation_assignments SET arm = 'none', harness = '' WHERE issue_id = ?`, i.ID)
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); got != "" {
 		t.Errorf("none: %q", got)
@@ -1130,5 +1190,142 @@ func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
 		if storedPolicy != "mixed" {
 			t.Fatalf("iter %d concurrent cross-harness draw policy = %q, want mixed", iter, storedPolicy)
 		}
+	}
+}
+
+// WP-2260 (c9441): an evidence-free caller (no session row, no AgentEnv, no
+// harness-identifying Agent — e.g. a bare MCP caller or "mcp" transport label)
+// must never mark an attributed non-Claude thompson row 'mixed', must render
+// the stored draw harness's guidance (matching delegationRoundLine), and on a
+// first draw must record harness='unknown' rather than polluting Claude's
+// partition.
+func TestDelegationEvidenceFreeActorDoesNotMarkMixed(t *testing.T) {
+	e := newPolEnv(t)
+	e.usageSeen()
+
+	bareMCP := &Actor{User: e.me.User, MCP: true}
+	mcpNamed := &Actor{User: e.me.User, Agent: "mcp"}
+
+	// 1. Existing codex/cursor thompson rows accessed by evidence-free callers
+	// stay ('thompson', storedHarness) and render the stored harness's text.
+	for _, tc := range []struct {
+		harness string
+		wantSub string
+	}{
+		{"codex", "via spawn_agent"},
+		{"cursor", "using your harness's subagent tool"},
+	} {
+		for _, caller := range []*Actor{bareMCP, mcpNamed} {
+			iss := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "No-id caller on " + tc.harness})
+			e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (?, 'scouts', 'thompson', 1, ?)`, iss.ID, tc.harness)
+			got := e.delegation(caller, iss, true)
+			if got == nil || got.Arm != delegArmScouts || got.Policy != "thompson" {
+				t.Fatalf("caller %+v on %s row: got %+v, want arm=scouts policy=thompson", caller, tc.harness, got)
+			}
+			if !strings.Contains(got.Text, tc.wantSub) || strings.Contains(got.Text, "haiku-worker") {
+				t.Errorf("caller %+v on %s row text = %q, want %q and no haiku-worker", caller, tc.harness, got.Text, tc.wantSub)
+			}
+			var storedPolicy, storedHarness string
+			if err := e.s.db.R.QueryRow(`SELECT policy, harness FROM delegation_assignments WHERE issue_id = ?`, iss.ID).Scan(&storedPolicy, &storedHarness); err != nil {
+				t.Fatal(err)
+			}
+			if storedPolicy != "thompson" || storedHarness != tc.harness {
+				t.Fatalf("caller %+v mutated %s row to (%q, %q), want (thompson, %q)", caller, tc.harness, storedPolicy, storedHarness, tc.harness)
+			}
+		}
+	}
+
+	// 2. First draw by an evidence-free MCP caller stores harness='unknown',
+	// stays out of Claude's partition, renders Claude default text for non-none
+	// arms, and is not marked 'mixed' when a known harness later accesses it.
+	var firstUnk *IssueDetail
+	for k := range 45 {
+		iss := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: fmt.Sprintf("Bare MCP draw %d", k)})
+		d := e.delegation(bareMCP, iss, true)
+		if d == nil || d.Policy != "thompson" {
+			t.Fatalf("bare MCP draw %d: %+v", k, d)
+		}
+		var storedHarness string
+		if err := e.s.db.R.QueryRow(`SELECT harness FROM delegation_assignments WHERE issue_id = ?`, iss.ID).Scan(&storedHarness); err != nil {
+			t.Fatal(err)
+		}
+		if storedHarness != "unknown" {
+			t.Fatalf("bare MCP draw %d stored harness = %q, want unknown", k, storedHarness)
+		}
+		if d.Arm != delegArmNone {
+			if !strings.Contains(d.Text, "haiku-worker") {
+				t.Errorf("bare MCP draw %d non-none arm should default to Claude text:\n%s", k, d.Text)
+			}
+			firstUnk = iss
+			break
+		}
+	}
+	if firstUnk == nil {
+		t.Fatal("bare MCP did not draw a non-none arm")
+	}
+	e.s.delegPol = nil
+	rep, err := e.s.DelegationPolicy(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Given != 0 {
+		t.Errorf("claude report should not include evidence-free 'unknown' draws: Given=%d", rep.Given)
+	}
+	if rep.ByHarness["unknown"] == nil || rep.ByHarness["unknown"].Given == 0 {
+		t.Errorf("expected ByHarness[unknown] to hold evidence-free draws: %+v", rep.ByHarness)
+	}
+	ag := &Actor{User: e.me.User, Agent: "google/antigravity"}
+	if d := e.delegation(ag, firstUnk, true); d == nil || d.Policy != "thompson" || !strings.Contains(d.Text, "delegate_task") {
+		t.Fatalf("antigravity access to bare-MCP-drawn row = %+v, want policy=thompson with antigravity text", d)
+	}
+
+	// 3. Concurrent first-draw race between a positive-harness caller (codex)
+	// and an evidence-free caller (bare MCP) through public IssueArms must never
+	// mark the row 'mixed', regardless of who wins the INSERT.
+	codexMCP := &Actor{User: e.me.User, MCP: true, AgentEnv: "openai/codex"}
+	type raceOut struct {
+		who string
+		out *IssueArms
+		err error
+	}
+	for iter := range 5 {
+		raceIss := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: fmt.Sprintf("Race codex vs bare MCP %d", iter)})
+		e.exec(`UPDATE issues SET claimed_by = 'mcp', claimed_at = ? WHERE id = ?`, e.s.nowMS(), raceIss.ID)
+		e.s.delegPol = nil
+		start := make(chan struct{})
+		ch := make(chan raceOut, 2)
+		go func() {
+			<-start
+			out, err := e.s.IssueArms(e.ctx, codexMCP, raceIss.Key, IssueArmsInput{Via: "next", Delegation: true})
+			ch <- raceOut{"codex", out, err}
+		}()
+		go func() {
+			<-start
+			out, err := e.s.IssueArms(e.ctx, bareMCP, raceIss.Key, IssueArmsInput{Via: "next", Delegation: true})
+			ch <- raceOut{"bare-mcp", out, err}
+		}()
+		close(start)
+		for range 2 {
+			r := <-ch
+			if r.err != nil || r.out == nil || r.out.Delegation == nil {
+				t.Fatalf("iter %d %s IssueArms: out=%+v err=%v", iter, r.who, r.out, r.err)
+			}
+		}
+		var storedPolicy string
+		if err := e.s.db.R.QueryRow(`SELECT policy FROM delegation_assignments WHERE issue_id = ?`, raceIss.ID).Scan(&storedPolicy); err != nil {
+			t.Fatal(err)
+		}
+		if storedPolicy != "thompson" {
+			t.Fatalf("iter %d codex vs bare-MCP race policy = %q, want thompson", iter, storedPolicy)
+		}
+	}
+
+	// 4. Unrecognized AgentEnv-only caller (without Agent) resolves to "other"
+	// and renders generic non-Claude text rather than Claude-only tool names.
+	unknownEnv := &Actor{User: e.me.User, MCP: true, AgentEnv: "windsurf/cascade"}
+	envIss := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Unknown AgentEnv only"})
+	e.exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (?, 'scouts', 'thompson', 1, 'other')`, envIss.ID)
+	if d := e.delegation(unknownEnv, envIss, true); d == nil || d.Policy != "thompson" || !strings.Contains(d.Text, "using your harness's subagent tool") || strings.Contains(d.Text, "haiku-worker") {
+		t.Fatalf("unknown AgentEnv-only caller = %+v, want generic non-Claude text", d)
 	}
 }
