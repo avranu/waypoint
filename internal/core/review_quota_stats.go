@@ -38,12 +38,15 @@ type QuotaStrategySummary struct {
 	PRFixTokens           int64   `json:"pr_fix_tokens"`
 	PRFixCostUSD          float64 `json:"pr_fix_cost_usd"`
 	PRFixQuotaPoints      float64 `json:"pr_fix_quota_points"`
-	RetroTasksQueued      int     `json:"retro_tasks_queued"`
-	RetroTasksDone        int     `json:"retro_tasks_done"`
-	RetroFindings         int     `json:"retro_findings"`
-	RetroFindingsFixed    int     `json:"retro_findings_fixed"`
-	RetroFixTokens        int64   `json:"retro_fix_tokens"`
-	RetroFixCostUSD       float64 `json:"retro_fix_cost_usd"`
+	// PRFixQuotaUnmeasured counts fix jobs no quota samples covered: their
+	// quota points are not in PRFixQuotaPoints.
+	PRFixQuotaUnmeasured int     `json:"pr_fix_quota_unmeasured"`
+	RetroTasksQueued     int     `json:"retro_tasks_queued"`
+	RetroTasksDone       int     `json:"retro_tasks_done"`
+	RetroFindings        int     `json:"retro_findings"`
+	RetroFindingsFixed   int     `json:"retro_findings_fixed"`
+	RetroFixTokens       int64   `json:"retro_fix_tokens"`
+	RetroFixCostUSD      float64 `json:"retro_fix_cost_usd"`
 }
 
 // QuotaExhaustionSummary aggregates mid-turn Claude quota exhaustion episodes
@@ -101,6 +104,7 @@ type ReviewQuotaEventRow struct {
 	PRFixTokens                 int64   `json:"pr_fix_tokens"`
 	PRFixCostUSD                float64 `json:"pr_fix_cost_usd"`
 	PRFixQuotaPoints            float64 `json:"pr_fix_quota_points"`
+	PRFixQuotaUnmeasured        int     `json:"pr_fix_quota_unmeasured,omitempty"`
 	RetroFindings               int     `json:"retro_findings"`
 	RetroFindingsFixed          int     `json:"retro_findings_fixed"`
 	RetroFixTokens              int64   `json:"retro_fix_tokens"`
@@ -331,7 +335,7 @@ func (s *Service) GetReviewQuotaStats(ctx context.Context, actor *Actor, project
 		}
 
 		// 3. Mid-turn exhaustion post-reset token usage & review/comment efficacy.
-		// The summary takes each usage hour, review round and comment event
+		// The summary takes each usage hour, review round and PR comment
 		// once, however many events' windows cover it.
 		if ev.row.ExhaustedMidTurn {
 			if err := s.quotaEventExhaustionMetrics(ctx, ev.userID, ev.projectID, ev.row.PRID, ev.row.Repo, ev.row.At, ev.row.ExhaustedAt, ev.row.ResetAt, now, canSeeEvUsage, book, &ev.row, exSeen, &out.MidTurnExhausted); err != nil {
@@ -421,6 +425,7 @@ func accumulateQuotaStrategy(dst *QuotaStrategySummary, r *ReviewQuotaEventRow, 
 		dst.PRFixTokens += r.PRFixTokens
 		dst.PRFixCostUSD += r.PRFixCostUSD
 		dst.PRFixQuotaPoints += r.PRFixQuotaPoints
+		dst.PRFixQuotaUnmeasured += r.PRFixQuotaUnmeasured
 	}
 	if addRetro {
 		dst.RetroTasksQueued++
@@ -443,7 +448,7 @@ func roundQuotaStrategyCosts(dst *QuotaStrategySummary) {
 // exhaustionSeen holds the ids of the rows already added to the mid-turn
 // exhaustion summary. Events on one PR, project or user can have overlapping
 // pre/post-reset windows; keying the summary by row id counts each usage hour,
-// review round and comment event once without dropping the parts of a later
+// review round and PR comment once without dropping the parts of a later
 // window that don't overlap.
 type exhaustionSeen struct {
 	pre, post, reviews, comments map[int64]bool
@@ -581,8 +586,10 @@ func (s *Service) quotaEventPRMetrics(ctx context.Context, actor *Actor, prID, f
 	bySess := map[sessKey]*sessTotals{}
 	var sessOrder []sessKey
 	for _, sp := range spans {
-		if sp.start > 0 && sp.end > sp.start {
-			out.PRFixQuotaPoints += s.quotaDeltaInInterval(ctx, sp.ownerID, sp.start, sp.end)
+		if pts, ok := s.quotaDeltaInInterval(ctx, sp.ownerID, sp.start, sp.end); ok {
+			out.PRFixQuotaPoints += pts
+		} else {
+			out.PRFixQuotaUnmeasured++
 		}
 		if sp.sess == "" {
 			out.PRFixTokens += sp.tokens
@@ -739,13 +746,14 @@ func (s *Service) quotaEventExhaustionMetrics(ctx context.Context, userID, proje
 		return nil
 	}
 
-	// Post-reset review efficacy within 24h after quota reset.
+	// Post-reset review efficacy within 24h after quota reset: the reviews of
+	// the user whose quota ran out, in the project where it did (3254.9).
 	if projectID != 0 {
 		rows, err := s.db.R.QueryContext(ctx, `SELECT w.id, w.found, w.fixed, w.rejected
 			FROM work_log w LEFT JOIN issues i ON i.id = w.issue_id
-			WHERE w.kind = 'review' AND coalesce(w.project_id, i.project_id) = ?
+			WHERE w.kind = 'review' AND coalesce(w.project_id, i.project_id) = ? AND w.user_id = ?
 				AND w.ended_at IS NOT NULL AND w.ended_at >= ? AND w.ended_at < ?`,
-			projectID, resAt, resAt+win24h)
+			projectID, userID, resAt, resAt+win24h)
 		if err != nil {
 			return err
 		}
@@ -774,21 +782,30 @@ func (s *Service) quotaEventExhaustionMetrics(ctx context.Context, userID, proje
 	// own PR, else the PRs of its repository as the event's project links it.
 	// A repository name alone reaches other projects' pull requests (on this
 	// forge or another), which the viewer was never checked against, so an
-	// event without a project counts no repository-wide comments.
+	// event without a project counts no repository-wide comments. Each comment
+	// counts once, by the last verdict it was given in the window (3254.4):
+	// review_comment_events has a row per verdict change.
 	var rows *sql.Rows
 	var err error
 	switch {
 	case prID != 0:
-		rows, err = s.db.R.QueryContext(ctx, `SELECT e.id, e.verdict FROM review_comment_events e
-			WHERE e.pr_id = ? AND e.created_at >= ? AND e.created_at < ?`,
+		rows, err = s.db.R.QueryContext(ctx, `SELECT comment_id, verdict FROM (
+				SELECT e.comment_id, e.verdict,
+					row_number() OVER (PARTITION BY e.comment_id ORDER BY e.created_at DESC, e.id DESC) AS n
+				FROM review_comment_events e
+				WHERE e.pr_id = ? AND e.created_at >= ? AND e.created_at < ?)
+			WHERE n = 1`,
 			prID, resAt, resAt+win24h)
 	case repo != "" && projectID != 0:
-		rows, err = s.db.R.QueryContext(ctx, `SELECT e.id, e.verdict FROM review_comment_events e
-			JOIN pull_requests pr ON pr.id = e.pr_id
-			WHERE pr.repo = ? COLLATE NOCASE
-				AND EXISTS (SELECT 1 FROM project_repos r
-					WHERE r.project_id = ? AND r.forge_id = pr.forge_id AND r.repo = pr.repo COLLATE NOCASE)
-				AND e.created_at >= ? AND e.created_at < ?`,
+		rows, err = s.db.R.QueryContext(ctx, `SELECT comment_id, verdict FROM (
+				SELECT e.comment_id, e.verdict,
+					row_number() OVER (PARTITION BY e.comment_id ORDER BY e.created_at DESC, e.id DESC) AS n
+				FROM review_comment_events e JOIN pull_requests pr ON pr.id = e.pr_id
+				WHERE pr.repo = ? COLLATE NOCASE
+					AND EXISTS (SELECT 1 FROM project_repos r
+						WHERE r.project_id = ? AND r.forge_id = pr.forge_id AND r.repo = pr.repo COLLATE NOCASE)
+					AND e.created_at >= ? AND e.created_at < ?)
+			WHERE n = 1`,
 			repo, projectID, resAt, resAt+win24h)
 	default:
 		return nil
@@ -898,25 +915,31 @@ func (s *Service) claudeWindowUsage(ctx context.Context, uid int64, repo string,
 }
 
 // quotaDeltaInInterval estimates five-hour Claude quota percentage points
-// consumed between startMS and endMS for uid, clamped at >= 0 (returns 0 if no
-// samples in the same reset window cover it).
-func (s *Service) quotaDeltaInInterval(ctx context.Context, uid, startMS, endMS int64) float64 {
+// consumed between startMS and endMS for uid, clamped at >= 0. ok is false
+// when no samples in one reset window cover the interval: unmeasured, not 0.
+func (s *Service) quotaDeltaInInterval(ctx context.Context, uid, startMS, endMS int64) (pts float64, ok bool) {
+	if startMS <= 0 || endMS <= startMS {
+		return 0, false
+	}
 	var firstPct, lastPct float64
 	var firstReset int64
 	err1 := s.db.R.QueryRowContext(ctx, `SELECT percent, resets_at FROM quota_samples
 		WHERE user_id = ? AND span = 'five_hour' AND at <= ? AND at >= ? ORDER BY at DESC, id DESC LIMIT 1`,
 		uid, startMS+5*60_000, startMS-30*60_000).Scan(&firstPct, &firstReset)
 	if err1 != nil {
-		return 0
+		return 0, false
 	}
 	err2 := s.db.R.QueryRowContext(ctx, `SELECT percent FROM quota_samples
 		WHERE user_id = ? AND span = 'five_hour' AND resets_at = ? AND at >= ? AND at <= ?
 		ORDER BY abs(at - ?) ASC, id DESC LIMIT 1`,
 		uid, firstReset, startMS, endMS+15*60_000, endMS).Scan(&lastPct)
-	if err2 != nil || lastPct <= firstPct {
-		return 0
+	if err2 != nil {
+		return 0, false
 	}
-	return lastPct - firstPct
+	if lastPct <= firstPct {
+		return 0, true
+	}
+	return lastPct - firstPct, true
 }
 
 func isClaudeModel(model string) bool {

@@ -50,6 +50,7 @@ func cmdWorklogQuotaSkips(c *cli, args []string) error {
 			PRFixTokens           int64   `json:"pr_fix_tokens"`
 			PRFixCostUSD          float64 `json:"pr_fix_cost_usd"`
 			PRFixQuotaPoints      float64 `json:"pr_fix_quota_points"`
+			PRFixQuotaUnmeasured  int     `json:"pr_fix_quota_unmeasured"`
 			RetroTasksQueued      int     `json:"retro_tasks_queued"`
 			RetroTasksDone        int     `json:"retro_tasks_done"`
 			RetroFindings         int     `json:"retro_findings"`
@@ -87,6 +88,9 @@ func cmdWorklogQuotaSkips(c *cli, args []string) error {
 			st.Skipped.Events, st.Skipped.WithPR, st.Skipped.PRBotComments, st.Skipped.PRBotCommentsFixed, st.Skipped.PRBotCommentsRejected,
 			st.Skipped.PRFixRounds, st.Skipped.PRFixCostUSD, st.Skipped.PRFixQuotaPoints,
 			st.Skipped.RetroTasksDone, st.Skipped.RetroTasksQueued, st.Skipped.RetroFindings, st.Skipped.RetroFindingsFixed, st.Skipped.RetroFixCostUSD)
+		if st.Skipped.PRFixQuotaUnmeasured > 0 {
+			fmt.Fprintf(&b, "    (quota pts leave out %d fix jobs no quota samples covered)\n", st.Skipped.PRFixQuotaUnmeasured)
+		}
 		fmt.Fprintf(&b, "  Not employed (repo off): %d events (%d exhausted mid-turn), %d PRs, %d bot comments (%d fixed), $%.2f fix cost\n",
 			st.NotEmployed.Events, st.NotEmployed.ExhaustedMidTurn, st.NotEmployed.WithPR, st.NotEmployed.PRBotComments, st.NotEmployed.PRBotCommentsFixed, st.NotEmployed.PRFixCostUSD)
 		eff := "n/a"
