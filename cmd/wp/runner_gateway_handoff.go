@@ -264,6 +264,7 @@ func (p *runnerProc) cleanupWorktree(bare, work string) {
 	if work == "" {
 		return
 	}
+	reapWorkdirProcs(work)
 	bg := context.Background()
 	if bare != "" {
 		_, _ = p.git(bg, bare, "worktree", "remove", "--force", work)

@@ -154,7 +154,7 @@ func runLockfileCheck(ctx context.Context, run *jobRun, dir string, env []string
 	if run != nil && run.out != nil {
 		fmt.Fprintf(run.out, "Verifying lockfile %s (%s %s)\n", rel, bin, strings.Join(args, " "))
 	}
-	if err := runProc(cmd); err != nil {
+	if err := runIsolatedProc(cctx, cmd); err != nil {
 		if cerr := cctx.Err(); cerr != nil {
 			return fmt.Errorf("lockfile check for %s (%s %s) didn't finish: %w", rel, bin, strings.Join(args, " "), cerr)
 		}
