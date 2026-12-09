@@ -59,7 +59,7 @@ func TestIsPermanentProblem(t *testing.T) {
 		{"deadline exceeded", "repo sync failed", `repo=acme/app err="context deadline exceeded"`, false},
 		{"id 4040 not 404", "repo sync failed", `repo=acme/app id=4040 err="timeout"`, false},
 		{"count 404 not http", "repo sync failed", `repo=acme/app count=404 err="disk full"`, false},
-		{"decimal 4.04s", sqliteWriteLockHoldMsg, `caller=core.(*Service).keepEvidence hold=4.04s`, false},
+		{"decimal 4.04s", sqliteWriteLockHoldMsg, `caller=core.(*Service).keepEvidence tx_dur=4.04s`, false},
 	}
 	for _, tc := range cases {
 		if got := isPermanentProblem(tc.msg, tc.detail); got != tc.want {
@@ -132,7 +132,7 @@ func TestSQLiteWriteLockHoldRecordedAndRecovers(t *testing.T) {
 	if holdProb.Target == "" || strings.Contains(holdProb.Target, ".go:") {
 		t.Errorf("target should be stable function name without file:line, got %q", holdProb.Target)
 	}
-	if !strings.Contains(holdProb.Detail, "hold=") || !strings.Contains(holdProb.Detail, "caller=") || holdProb.Count != 1 {
+	if !strings.Contains(holdProb.Detail, "tx_dur=") || !strings.Contains(holdProb.Detail, "caller=") || holdProb.Count != 1 {
 		t.Errorf("unexpected hold problem: %+v", holdProb)
 	}
 
@@ -190,7 +190,7 @@ func TestSQLiteWriteLockHoldRecordedAndRecovers(t *testing.T) {
 }
 
 // SlowCallers branches: pre-hook capture on first check, WAYPOINT_SLOW_STATEMENT=0
-// timing-off notice, and WAYPOINT_SLOW_STATEMENT=4s (>2s) delta + avg_hold fallback
+// timing-off notice, and WAYPOINT_SLOW_STATEMENT=4s (>2s) delta + avg_tx_dur fallback
 // (3594.13, 3606.1, 3606.3).
 func TestSQLiteWriteLockPreHookSlowCallers(t *testing.T) {
 	t.Run("pre-hook default threshold", func(t *testing.T) {
@@ -231,7 +231,7 @@ func TestSQLiteWriteLockPreHookSlowCallers(t *testing.T) {
 		}
 	})
 
-	t.Run("WAYPOINT_SLOW_STATEMENT=4s uses SlowCallers delta and avg_hold", func(t *testing.T) {
+	t.Run("WAYPOINT_SLOW_STATEMENT=4s uses SlowCallers delta and avg_tx_dur", func(t *testing.T) {
 		t.Setenv("WAYPOINT_SLOW_STATEMENT", "4s")
 		e := newEnv(t)
 		e.quietLog()
@@ -245,19 +245,19 @@ func TestSQLiteWriteLockPreHookSlowCallers(t *testing.T) {
 		e.pass(time.Minute)
 		e.s.CheckJobHealth(e.ctx)
 		ps, err := e.s.JobProblems(e.ctx, e.admin, JobProblemQuery{All: true, Source: sourceSQLite})
-		if err != nil || len(ps) != 1 || ps[0].Count != 1 || !strings.Contains(ps[0].Detail, "hold=") {
+		if err != nil || len(ps) != 1 || ps[0].Count != 1 || !strings.Contains(ps[0].Detail, "tx_dur=") {
 			t.Fatalf("first (2s,4s) hold: %+v %v", ps, err)
 		}
 
-		// Second hold (2.1s < 2.3s peak) takes the avgDelta branch and logs avg_hold=.
+		// Second hold (2.1s < 2.3s peak) takes the avgDelta branch and logs avg_tx_dur=.
 		if err := holdWriteTxForTest(e.ctx, e.s, 2100*time.Millisecond); err != nil {
 			t.Fatal(err)
 		}
 		e.pass(time.Minute)
 		e.s.CheckJobHealth(e.ctx)
 		p := e.problemOf(sourceSQLite, sqliteWriteLockHoldMsg, ps[0].Target)
-		if p == nil || p.Count != 2 || !strings.Contains(p.Detail, "avg_hold=") {
-			t.Fatalf("second (2s,4s) hold should record avg_hold= and count 2, got %+v", p)
+		if p == nil || p.Count != 2 || !strings.Contains(p.Detail, "avg_tx_dur=") {
+			t.Fatalf("second (2s,4s) hold should record avg_tx_dur= and count 2, got %+v", p)
 		}
 	})
 }
@@ -271,8 +271,9 @@ func TestSQLiteWriteLockWaitRatioRecorded(t *testing.T) {
 	e.s.started = e.clockNow()
 	e.s.CheckJobHealth(e.ctx)
 
-	contend := func(hold time.Duration) {
+	contend := func(hold time.Duration) time.Duration {
 		t.Helper()
+		before := e.s.db.W.Stats().WaitDuration
 		held := make(chan struct{})
 		errs := make(chan error, 2)
 		var wg sync.WaitGroup
@@ -300,30 +301,38 @@ func TestSQLiteWriteLockWaitRatioRecorded(t *testing.T) {
 				t.Fatalf("contending write failed: %v", err)
 			}
 		}
+		return e.s.db.W.Stats().WaitDuration - before
 	}
 
-	// Boundary 1 (3550.2): wait below the 500ms floor (~380ms over 500ms
-	// elapsed -> ratio ~0.76 >= 0.25, blocked only by the 500ms floor).
-	contend(380 * time.Millisecond)
+	// Boundary 1 (3550.2, 3628.4): wait below the 500ms floor (~300ms over
+	// 500ms elapsed -> ratio ~0.60 >= 0.25, blocked only by the 500ms floor,
+	// with 200ms margin against host load).
+	dw := contend(300 * time.Millisecond)
+	if dw >= sqliteWriteLockMinWait {
+		t.Fatalf("host overslept 300ms hold past 500ms floor: wait=%s", dw)
+	}
 	e.pass(500 * time.Millisecond)
 	e.s.CheckJobHealth(e.ctx)
 	if p := e.problemOf(sourceSQLite, sqliteWriteLockWaitMsg, "writer"); p != nil {
 		t.Fatalf("wait below 500ms floor fired: %+v", p)
 	}
 
-	// Boundary 2 (3550.2): wait above 500ms floor (~650ms) over a 3s interval
-	// (ratio ~0.21 < 0.25 threshold) must not fire.
-	contend(650 * time.Millisecond)
-	e.pass(3 * time.Second)
+	// Boundary 2 (3550.2, 3628.4): wait above 500ms floor (~650ms) with
+	// elapsed computed from the measured wait delta so ratio = 1/4.33 ≈ 0.23 < 0.25
+	// regardless of host load.
+	dw = contend(650 * time.Millisecond)
+	if dw < sqliteWriteLockMinWait {
+		t.Fatalf("expected wait >= 500ms, got %s", dw)
+	}
+	e.pass(dw*4 + dw/3)
 	e.s.CheckJobHealth(e.ctx)
 	if p := e.problemOf(sourceSQLite, sqliteWriteLockWaitMsg, "writer"); p != nil {
 		t.Fatalf("wait below 0.25 ratio fired: %+v", p)
 	}
 
-	// Above both thresholds (3550.2): ~650ms wait over 2.1s elapsed
-	// (ratio ~0.30 >= 0.25 threshold).
-	contend(650 * time.Millisecond)
-	e.pass(2100 * time.Millisecond)
+	// Above both thresholds (3550.2, 3628.4): elapsed = 3 * dw -> ratio = 0.33 >= 0.25.
+	dw = contend(650 * time.Millisecond)
+	e.pass(dw * 3)
 	e.s.CheckJobHealth(e.ctx)
 	p := e.problemOf(sourceSQLite, sqliteWriteLockWaitMsg, "writer")
 	if p == nil || p.Count != 1 || !strings.Contains(p.Detail, "wait_ratio=") {
@@ -559,6 +568,13 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 	}
 	if p := e2.problemOf("forge sync", "repo sync failed", "org/r5"); p == nil || p.AckedAt != nil {
 		t.Errorf("3619.1: truncated 5th reminder org/r5 should not be auto-acked via notice-history fallback when truncated in this pass: %+v", p)
+	}
+	// Regression test for 3628.1: a subsequent CheckJobHealth run 1 minute later
+	// must ALSO keep org/r5 unacked (the older reminder predates alerted_at).
+	e2.pass(time.Minute)
+	e2.s.CheckJobHealth(e2.ctx)
+	if p := e2.problemOf("forge sync", "repo sync failed", "org/r5"); p == nil || p.AckedAt != nil {
+		t.Errorf("3628.1: truncated 5th reminder org/r5 was auto-acked on the next CheckJobHealth run via stale history: %+v", p)
 	}
 }
 

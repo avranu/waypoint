@@ -261,14 +261,14 @@ func (s *Service) checkSQLiteWriteLock(ctx context.Context, now time.Time) {
 	}
 	logCtx := WithLogSource(ctx, sourceSQLite)
 	for _, f := range holds {
-		holdKey := "hold"
+		durKey := "tx_dur"
 		if f.isAvg {
-			holdKey = "avg_hold"
+			durKey = "avg_tx_dur"
 		}
 		s.log.WarnContext(logCtx, sqliteWriteLockHoldMsg,
 			"job", f.target,
 			"caller", f.caller,
-			holdKey, f.hold.Round(time.Millisecond).String(),
+			durKey, f.hold.Round(time.Millisecond).String(),
 			"longest", f.longest.Round(time.Millisecond).String(),
 			"count", f.count)
 	}
@@ -463,7 +463,7 @@ func autoAckPermanentProblems(ctx context.Context, t *tx, now time.Time, reminde
 	nowMS := now.UnixMilli()
 	afterMS := problemAutoAckAfter.Milliseconds()
 	var ids []int64
-	err := rowsOf(ctx, t, `SELECT p.id, p.message, p.detail, p.alerted_at, p.streak_since
+	err := rowsOf(ctx, t, `SELECT p.id, p.message, p.detail, p.alerted_at
 		FROM job_problems p
 		WHERE p.cleared_at IS NULL
 		AND p.acked_at IS NULL
@@ -482,9 +482,9 @@ func autoAckPermanentProblems(ctx context.Context, t *tx, now time.Time, reminde
 		)
 		ORDER BY p.id`,
 		[]any{nowMS, sourceSQLite, problemMinCount, afterMS}, func(rows *sql.Rows) error {
-			var id, alertedAt, streakSince int64
+			var id, alertedAt int64
 			var msg, detail string
-			if err := rows.Scan(&id, &msg, &detail, &alertedAt, &streakSince); err != nil {
+			if err := rows.Scan(&id, &msg, &detail, &alertedAt); err != nil {
 				return err
 			}
 			if !isPermanentProblem(msg, detail) {
@@ -505,7 +505,7 @@ func autoAckPermanentProblems(ctx context.Context, t *tx, now time.Time, reminde
 				var hasReminder bool
 				if err := rowsOf(ctx, t, `SELECT body FROM notifications
 					WHERE kind = ? AND created_at >= ? AND body LIKE ?`,
-					[]any{NotifyJobs, streakSince, fmt.Sprintf("%%#%d %%", id)}, func(nr *sql.Rows) error {
+					[]any{NotifyJobs, alertedAt, fmt.Sprintf("%%#%d %%", id)}, func(nr *sql.Rows) error {
 						var body string
 						if err := nr.Scan(&body); err != nil {
 							return err
