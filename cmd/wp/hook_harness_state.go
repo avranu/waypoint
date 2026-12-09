@@ -193,6 +193,142 @@ func (c *cli) noteSubagentPrompts(prompts []string) {
 	})
 }
 
+// subagentLaunch is one Antigravity subagent a session started. Antigravity
+// has no SubagentStart or SubagentStop hook, so wp makes them: the launch is
+// kept at PreToolUse(invoke_subagent), bound to the subagent's conversation at
+// its first PreInvocation, and finished at that conversation's last Stop.
+type subagentLaunch struct {
+	Digest      string    `json:"digest"`
+	Parent      string    `json:"parent"`
+	Type        string    `json:"type,omitempty"`
+	Model       string    `json:"model,omitempty"`
+	Description string    `json:"description,omitempty"`
+	At          time.Time `json:"at"`
+	// Set when the subagent's conversation starts (the prompt and noPrompts
+	// are those of that PreInvocation) and when it ends.
+	Session   string `json:"session,omitempty"`
+	Prompt    string `json:"prompt,omitempty"`
+	NoPrompts bool   `json:"no_prompts,omitempty"`
+	Stopped   bool   `json:"stopped,omitempty"`
+}
+
+const (
+	subagentLaunchMax    = 50
+	subagentLaunchAge    = time.Hour
+	subagentLaunchPrompt = 4000 // core keeps no more of a review's prompt (ownReviewPromptMax)
+)
+
+// noteSubagentLaunches keeps the prompt digests of an invoke_subagent call's
+// subagents (isSubagentPrompt) and what the call said about each, for
+// bindSubagent.
+func (c *cli) noteSubagentLaunches(parent string, launches []harness.SubagentLaunch) {
+	if len(launches) == 0 || c.dir == "" {
+		return
+	}
+	now := time.Now()
+	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		if s.SubagentPrompts == nil {
+			s.SubagentPrompts = map[string]time.Time{}
+		}
+		for k, at := range s.SubagentPrompts {
+			if now.Sub(at) > time.Hour {
+				delete(s.SubagentPrompts, k)
+			}
+		}
+		kept := s.SubagentLaunches[:0:0]
+		for _, l := range s.SubagentLaunches {
+			if now.Sub(l.At) <= subagentLaunchAge {
+				kept = append(kept, l)
+			}
+		}
+		for _, l := range launches {
+			d := promptDigest(l.Prompt)
+			if d == "" {
+				continue
+			}
+			s.SubagentPrompts[d] = now
+			kept = append(kept, subagentLaunch{Digest: d, Parent: parent, Type: l.Type, Model: l.Model, Description: l.Description, At: now})
+		}
+		if len(kept) > subagentLaunchMax {
+			kept = kept[len(kept)-subagentLaunchMax:]
+		}
+		s.SubagentLaunches = kept
+		for k := range s.SubagentPrompts {
+			if len(s.SubagentPrompts) <= 50 {
+				break
+			}
+			delete(s.SubagentPrompts, k)
+		}
+	})
+}
+
+// bindSubagent ties the conversation sess to the oldest launch not yet bound
+// whose prompt has this digest, once: a later call for the same conversation
+// returns nothing. The prompt (cut) is kept for the review's record unless
+// noPrompts.
+func (c *cli) bindSubagent(sess, digest, prompt string, noPrompts bool) *subagentLaunch {
+	if sess == "" || digest == "" || c.dir == "" {
+		return nil
+	}
+	var out *subagentLaunch
+	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		for _, l := range s.SubagentLaunches {
+			if l.Session == sess {
+				return
+			}
+		}
+		for i := range s.SubagentLaunches {
+			l := &s.SubagentLaunches[i]
+			if l.Digest != digest || l.Session != "" || time.Since(l.At) > subagentLaunchAge {
+				continue
+			}
+			l.Session, l.NoPrompts = sess, noPrompts
+			if !noPrompts {
+				l.Prompt = truncateUTF8(strings.TrimSpace(prompt), subagentLaunchPrompt)
+			}
+			cp := *l
+			out = &cp
+			return
+		}
+	})
+	return out
+}
+
+// subagentOf is the launch bound to the conversation sess, nil when sess is
+// not a subagent wp has seen start.
+func (c *cli) subagentOf(sess string) *subagentLaunch {
+	if sess == "" {
+		return nil
+	}
+	for _, l := range c.loadState().SubagentLaunches {
+		if l.Session == sess && time.Since(l.At) <= subagentLaunchAge {
+			cp := l
+			return &cp
+		}
+	}
+	return nil
+}
+
+// finishSubagent marks the launch bound to sess stopped and returns it; nil
+// when there is none or it already was, so a Stop that fires twice reports
+// once.
+func (c *cli) finishSubagent(sess string) *subagentLaunch {
+	var out *subagentLaunch
+	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		for i := range s.SubagentLaunches {
+			l := &s.SubagentLaunches[i]
+			if l.Session != sess || l.Stopped {
+				continue
+			}
+			l.Stopped = true
+			cp := *l
+			out = &cp
+			return
+		}
+	})
+	return out
+}
+
 // isSubagentPrompt says whether digest is a prompt handed to a subagent in
 // the last hour. It stays known for later calls in the subagent's own turns.
 func (c *cli) isSubagentPrompt(digest string) bool {

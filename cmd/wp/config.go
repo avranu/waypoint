@@ -81,6 +81,11 @@ type State struct {
 	// session handed its subagents, so a subagent conversation's first
 	// prompt, which its model wrote, is not taken for a person's.
 	SubagentPrompts map[string]time.Time `json:"subagent_prompts,omitempty"`
+	// SubagentLaunches are the invoke_subagent calls behind those digests:
+	// who started each subagent and as what, until its first PreInvocation
+	// binds the conversation to it and its Stop reports it to the parent
+	// (WP-2282). Newest last, at most subagentLaunchMax, an hour old.
+	SubagentLaunches []subagentLaunch `json:"subagent_launches,omitempty"`
 	// SessionRoots records the initial session working directory per session ID
 	// so harnesses that put per-call workdir in PreToolUse cwd (Codex) cannot
 	// move the guard's repository boundary.

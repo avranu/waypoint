@@ -65,6 +65,9 @@ type hookEventInput struct {
 	AgentID         string          `json:"agent_id"`
 	AgentType       string          `json:"agent_type"`
 	AgentTranscript string          `json:"agent_transcript_path"` // SubagentStop
+	// What an Antigravity subagent was started as, for the SubagentStop wp
+	// makes of its last Stop (WP-2282); never on a wire payload.
+	SubagentDesc, SubagentPrompt, SubagentModel string `json:"-"`
 	// What the session runs with (WP-1468). Observed in live 2.1.330 payloads
 	// for SessionStart, UserPromptSubmit, Stop and tool events; PostCompact,
 	// ConfigChange, InstructionsLoaded and PostModelSwitch and their fields are
@@ -729,6 +732,11 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			ownReview(in, &ev, noPrompts)
 		} else {
 			ev.AgentModel = c.subagentModel(in)
+			if cliName == "antigravity" {
+				// Its agents have no definition files; the model is what the
+				// subagent's own hook says it runs on (never guessed).
+				ev.AgentModel = in.Model
+			}
 		}
 	case "SessionEnd":
 		ev.EndReason = in.Reason

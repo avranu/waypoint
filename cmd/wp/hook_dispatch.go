@@ -191,6 +191,12 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 	case harness.KindEvent:
 		var slashRep harness.Reply
 		if in.HookEventName == harness.EventSessionStart {
+			// A subagent's conversation is no session of its own: it is reported on
+			// its parent's (WP-2282), and its instructions come with that SubagentStart.
+			if adapter.Name() == "antigravity" && (c.subagentOf(in.SessionID) != nil || antigravityParentOf(in.SessionID) != "") {
+				writeAdapterReply(stdout, adapter, harness.Reply{Event: harness.EventSessionStart, RawEvent: in.RawEvent})
+				return
+			}
 			if filepath.IsAbs(in.Cwd) {
 				c.rememberSessionRoot(in.SessionID, in.Cwd)
 			}
@@ -287,6 +293,14 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			c.clearHarnessContinuation(in.SessionID)
 			c.rememberHarnessTurn(in.SessionID, pHash, ev)
 			isNewPrompt = false
+			// Antigravity has no SubagentStart hook: this first call is it. The
+			// parent session gets the event, and the subagent the agent
+			// instructions the server answers with (ADR146).
+			if l := c.bindSubagent(in.SessionID, pHash, in.Prompt, noPrompts); l != nil {
+				if text := subagentStarted(c, in, l, noPrompts); text != "" {
+					parts = append(parts, truncateUTF8(text, maxSessionContext))
+				}
+			}
 		}
 		if isNewPrompt {
 			// The pending continuation is dropped only once this prompt
@@ -381,7 +395,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		var postFns []func()
 
 		if adapter.Name() == "antigravity" && ev.RawToolName == "invoke_subagent" {
-			c.noteSubagentPrompts(harness.AntigravitySubagentPrompts(ev.RawToolInput))
+			c.noteSubagentLaunches(in.SessionID, harness.AntigravitySubagentLaunches(ev.RawToolInput))
 		}
 		guardRep, guardPost := evalHookGuard(c, in)
 		if guardPost != nil {
@@ -523,6 +537,10 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		runPostWrite(postFns...)
 
 	case harness.KindStop:
+		if adapter.Name() == "antigravity" && c.subagentOf(in.SessionID) != nil {
+			subagentStopped(c, adapter, in, ev, stdout, noPrompts)
+			return
+		}
 		// The event and the reply come first, the usage report after: it
 		// makes requests of its own, and a slow server must not cost the
 		// turn's end or its continuation (Audit 2460.13, 2501.6).
