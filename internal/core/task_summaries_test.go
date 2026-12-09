@@ -134,6 +134,77 @@ func TestTaskSummariesAndUnfiledAsks(t *testing.T) {
 	}
 }
 
+func TestTaskSummarySkipsAutoFilingOnSubagentAndDelegatedStops(t *testing.T) {
+	t.Run("subagent stop neither overwrites summary nor files summary asks", func(t *testing.T) {
+		te := newTaskEnv(t, "")
+		p := te.project(te.admin, "App", "")
+		a := te.issue(te.admin, IssueInput{Project: p.Key, Title: "First", Agent: "claude"})
+		if _, err := te.s.AgentTake(te.ctx, te.ag, a.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := te.s.AgentDone(te.ctx, te.ag, a.Key, AgentDoneInput{}); err != nil {
+			t.Fatal(err)
+		}
+		te.setClock(te.clockNow().Add(time.Minute))
+		if _, err := te.s.SessionHook(te.ctx, te.ag, []HookEvent{
+			hook("box", te.cli, "Stop", func(h *HookEvent) {
+				h.AgentID = "sub-1"
+				h.LastMessage = "Review report.\n\n## Open questions\n- Should we dedupe concurrent runs?"
+			}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		page, err := te.s.TaskSummaries(te.ctx, te.admin, TaskSummaryQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Summaries) != 0 {
+			t.Fatalf("subagent Stop recorded task summary: %+v", page.Summaries)
+		}
+		var autoCount int
+		if err := te.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE source = ?`, requestAuto).Scan(&autoCount); err != nil {
+			t.Fatal(err)
+		}
+		if autoCount != 0 {
+			t.Fatalf("subagent Stop auto-filed %d requests via summary asks", autoCount)
+		}
+	})
+
+	t.Run("delegated turn after AgentDone does not auto-file summary asks", func(t *testing.T) {
+		te := newTaskEnv(t, "")
+		p := te.project(te.admin, "App", "")
+		a := te.issue(te.admin, IssueInput{Project: p.Key, Title: "Delegated", Agent: "claude"})
+		if _, err := te.s.SessionHook(te.ctx, te.ag, []HookEvent{
+			hook("box", te.cli, "UserPromptSubmit", func(h *HookEvent) {
+				h.Prompt = `[T3 Code: the agent in T3 thread "31c33355-1851-45ba-ae58-941464e206dc" sent this message, not the user.]` + "\n\nFix " + a.Key
+			}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := te.s.AgentTake(te.ctx, te.ag, a.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := te.s.AgentDone(te.ctx, te.ag, a.Key, AgentDoneInput{}); err != nil {
+			t.Fatal(err)
+		}
+		te.setClock(te.clockNow().Add(time.Minute))
+		if _, err := te.s.SessionHook(te.ctx, te.ag, []HookEvent{
+			hook("box", te.cli, "Stop", func(h *HookEvent) {
+				h.LastMessage = "Shipped " + a.Key + ".\n\nWaiting on you:\n- Rotate the forge token before Friday"
+			}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var autoCount int
+		if err := te.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE source = ?`, requestAuto).Scan(&autoCount); err != nil {
+			t.Fatal(err)
+		}
+		if autoCount != 0 {
+			t.Fatalf("delegated turn auto-filed %d requests via summary asks", autoCount)
+		}
+	})
+}
+
 // stopWithSummary finishes a task and reports a Stop whose last message is msg.
 func stopWithSummary(t *testing.T, te *taskEnv, msg string) {
 	t.Helper()

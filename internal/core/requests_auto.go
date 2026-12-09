@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -37,7 +38,102 @@ func turnBoundary(ctx context.Context, t *tx, sessionID, at int64) (start int64,
 	return start, true, err
 }
 
-var wordRE = lazyre.New(`[\p{L}\p{N}]+`)
+var (
+	wordRE = lazyre.New(`[\p{L}\p{N}]+`)
+
+	// reviewSessionTitleRE matches sessions titled specifically as a dedicated
+	// adversarial/read-only review or reviewer (e.g. "Adversarial review WP-1936
+	// (Claude Sonnet 5.5)", "WP-1936 Adversarial review", "Read-only audit of
+	// WP-1936", "Code reviewer for WP-2280"), without matching implementation
+	// sessions like "Code review findings fixes" or "WP-12: Code review of auth".
+	reviewSessionTitleRE = lazyre.New(`(?i)^(?:\[?[A-Z][A-Z0-9]{0,9}-\d+\]?(?:\s*[:—–-]\s*|\s+))?(?:read[- ]?only\s+(?:(?:adversarial|code|pr|pull\s+request)\s+)?(?:review(?:er)?|audit(?:or)?)|adversarial\s+(?:(?:code|pr|pull\s+request)\s+)?(?:review(?:er)?|audit(?:or)?)|(?:code|pr|pull\s+request)\s+reviewer)\b`)
+
+	// t3AgentPromptRE matches T3 Code's header for prompts sent by another
+	// agent thread rather than a human user, either at prompt start or right
+	// after an ACP <user_request> tag (including after excerpt collapses newlines).
+	t3AgentPromptRE = lazyre.New(`(?m)(?:^|<user_request>\s*)\[T3 Code: the agent in T3 thread "[^"]+" sent this message, not the user\.\]`)
+
+	// readOnlyRolePromptRE matches a read-only reviewer persona brief at the
+	// start of a line or sentence (not inside quotes discussing the phrase).
+	readOnlyRolePromptRE = lazyre.New(`(?im)(?:^|[.!?]\s+)(?:[-*+•]\s+)?\*{0,2}you are (?:(?:an?|strictly|solely|purely|adversarial|independent|code|running|operating|in)\b[\s,]+){0,3}read[- ]?only\b`)
+
+	// reviewAgentTypeRE matches dedicated read-only reviewer agent types
+	// (e.g. `claude --agent adversarial-review`), without matching general
+	// custom coding agents passed via `--agent <name>`.
+	reviewAgentTypeRE = lazyre.New(`(?i)^(?:adversarial[- ]?(?:review(?:er)?|audit(?:or)?)|(?:read[- ]?only[- ]?)?(?:code|pr)[ -]?reviewer)$`)
+)
+
+func parsePromptEventData(detail, rawData string) (text string, nonHuman bool) {
+	if rawData != "" && rawData != "{}" {
+		var d struct {
+			Text     string `json:"text"`
+			NonHuman bool   `json:"non_human"`
+		}
+		if json.Unmarshal([]byte(rawData), &d) == nil {
+			nonHuman = d.NonHuman
+			if d.Text != "" {
+				return d.Text, nonHuman
+			}
+		}
+	}
+	return detail, nonHuman
+}
+
+// IsDelegatedOrReadOnlyPrompt reports whether a prompt carries an agent-to-agent
+// delegation header or a read-only reviewer persona brief rather than a human's
+// interactive request. Shared with cmd/wp so --no-prompts can flag withheld
+// prompts locally without sending prompt text.
+func IsDelegatedOrReadOnlyPrompt(text string) bool {
+	p := strings.TrimSpace(pasteText(text))
+	if p == "" {
+		return false
+	}
+	return t3AgentPromptRE.MatchString(p) || readOnlyRolePromptRE.MatchString(p)
+}
+
+func isReviewAgentType(agentType string) bool {
+	return reviewAgentTypeRE.MatchString(strings.TrimSpace(agentType))
+}
+
+// nonHumanTurn reports whether this Stop belongs to a subagent, headless or
+// read-only runner job, dedicated review session, or delegated/read-only review
+// turn whose closing text is not addressed to a human user.
+func (s *Service) nonHumanTurn(ctx context.Context, t *tx, x *AgentSession, ev *HookEvent, at int64) (bool, error) {
+	if ev != nil && (ev.AgentID != "" || isReviewAgentType(ev.AgentType) || ev.ReadOnly || ev.RunnerJob) {
+		return true, nil
+	}
+	if reviewSessionTitleRE.MatchString(strings.TrimSpace(x.Title)) {
+		return true, nil
+	}
+	rows, err := t.QueryContext(ctx, `SELECT detail, typed_kind, data FROM session_events WHERE session_id = ? AND kind = 'prompt' AND created_at <= ? ORDER BY created_at DESC, id DESC LIMIT 100`, x.ID, at)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+	sawPrompt := false
+	for rows.Next() {
+		var detail, typed, rawData string
+		if err := rows.Scan(&detail, &typed, &rawData); err != nil {
+			return false, err
+		}
+		sawPrompt = true
+		text, nonHuman := parsePromptEventData(detail, rawData)
+		if typed == TypedKeepWarm || typed == TypedCompact || typed == TypedExit || isHarnessPrompt(pasteText(text)) {
+			continue
+		}
+		if typed == TypedReview || nonHuman {
+			return true, nil
+		}
+		return IsDelegatedOrReadOnlyPrompt(text), nil
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if !sawPrompt && x.LastPrompt != "" {
+		return IsDelegatedOrReadOnlyPrompt(x.LastPrompt), nil
+	}
+	return false, nil
+}
 
 // similarTitles: the same question, restated (token Jaccard >= 0.6).
 func similarTitles(a, b string) bool {
@@ -59,15 +155,24 @@ func similarTitles(a, b string) bool {
 	return union > 0 && float64(inter)/float64(union) >= 0.6
 }
 
-// autoFileQuestion files the question msg ends on, unless the agent asked
-// something in this turn already (a request of its own, or AskUserQuestion),
-// an earlier Stop of the turn did, or the session has the same question open
-// or decided (or expired) within a day: agents restate what is still open
-// every turn.
-func (s *Service) autoFileQuestion(ctx context.Context, t *tx, actor *Actor, x *AgentSession, msg string, at int64) error {
+// autoFileQuestion files the question msg ends on, unless the turn belongs to
+// a subagent, read-only/headless runner job, or review session, the agent
+// asked something in this turn already (a request of its own, or
+// AskUserQuestion), an earlier Stop of the turn did, or the session has the
+// same question open or decided (or expired) within a day: agents restate what
+// is still open every turn.
+func (s *Service) autoFileQuestion(ctx context.Context, t *tx, actor *Actor, x *AgentSession, ev *HookEvent, at int64) error {
+	msg := ""
+	if ev != nil {
+		msg = ev.LastMessage
+	}
 	title, ok := trailingQuestion(msg)
 	if !ok {
 		return nil
+	}
+	skip, err := s.nonHumanTurn(ctx, t, x, ev, at)
+	if err != nil || skip {
+		return err
 	}
 	start, exclusive, err := turnBoundary(ctx, t, x.ID, at)
 	if err != nil {

@@ -41,8 +41,11 @@ type TaskSummary struct {
 // the session finished last, when it finished one and took nothing since.
 // Later Stops of the agent's own replace it; once a person has prompted the
 // session after the task, the summary stays as it was.
-func (s *Service) recordTaskSummary(ctx context.Context, t *tx, actor *Actor, x *AgentSession, msg string, at int64) error {
-	msg = strings.TrimSpace(msg)
+func (s *Service) recordTaskSummary(ctx context.Context, t *tx, actor *Actor, x *AgentSession, ev *HookEvent, at int64) error {
+	if ev == nil || ev.AgentID != "" || ev.ReadOnly {
+		return nil
+	}
+	msg := strings.TrimSpace(ev.LastMessage)
 	if msg == "" {
 		return nil
 	}
@@ -112,6 +115,10 @@ func (s *Service) recordTaskSummary(ctx context.Context, t *tx, actor *Actor, x 
 	}
 	if same != 0 {
 		_, err := t.ExecContext(ctx, `UPDATE task_summaries SET request_id = ? WHERE id = ?`, same, id)
+		return err
+	}
+	skip, err := s.nonHumanTurn(ctx, t, x, ev, at)
+	if err != nil || skip {
 		return err
 	}
 	return s.fileSummaryAsks(ctx, t, actor, x, id, key, asks, at)

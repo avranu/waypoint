@@ -81,3 +81,90 @@ func TestStopPendingRedactsAndHonoursNoPrompts(t *testing.T) {
 		t.Errorf("under --no-prompts: %+v", p)
 	}
 }
+
+func TestStopHookForwardsSubagentAndRunnerFlags(t *testing.T) {
+	dropEnv(t)
+	ds := &dropServer{}
+	ds.start(t)
+	sendStop := func(extra map[string]any) sessionEvent {
+		t.Helper()
+		b, _ := json.Marshal(in("s-stop", "Stop", t.TempDir(), extra))
+		var out bytes.Buffer
+		c, err := newCLI(&out, &out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ds.mu.Lock()
+		n := len(ds.calls)
+		ds.mu.Unlock()
+		hookClaudeEvent(c, bytes.NewReader(b), &out, false)
+		ds.mu.Lock()
+		defer ds.mu.Unlock()
+		for _, call := range ds.calls[n:] {
+			for _, e := range call {
+				if e.Event == "Stop" {
+					return e
+				}
+			}
+		}
+		t.Fatalf("no Stop reached the server (%d calls)", len(ds.calls))
+		return sessionEvent{}
+	}
+
+	t.Setenv(runnerReadOnlyEnv, "")
+	t.Setenv(runnerJobEnv, "")
+	t.Setenv(slotWaitsEnv, "")
+	t.Setenv(headlessJobEnv, "")
+	ev := sendStop(map[string]any{"last_assistant_message": "Should I deploy?"})
+	if ev.AgentID != "" || ev.AgentType != "" || ev.ReadOnly || ev.RunnerJob {
+		t.Fatalf("plain Stop: %+v", ev)
+	}
+
+	ev = sendStop(map[string]any{"last_assistant_message": "Should I deploy?", "agent_id": "a1", "agent_type": "adversarial-review"})
+	if ev.AgentID != "a1" || ev.AgentType != "adversarial-review" {
+		t.Fatalf("subagent Stop lost agent identity: %+v", ev)
+	}
+
+	t.Setenv(runnerReadOnlyEnv, "1")
+	ev = sendStop(map[string]any{"last_assistant_message": "Should I deploy?"})
+	if !ev.ReadOnly || ev.RunnerJob {
+		t.Fatalf("read-only env Stop: ReadOnly=%v RunnerJob=%v, want true/false", ev.ReadOnly, ev.RunnerJob)
+	}
+	t.Setenv(runnerReadOnlyEnv, "")
+
+	t.Setenv(runnerJobEnv, "1")
+	ev = sendStop(map[string]any{"last_assistant_message": "Should I deploy?"})
+	if ev.ReadOnly || !ev.RunnerJob {
+		t.Fatalf("runner-job env Stop: ReadOnly=%v RunnerJob=%v, want false/true", ev.ReadOnly, ev.RunnerJob)
+	}
+	t.Setenv(runnerJobEnv, "")
+
+	t.Setenv(headlessJobEnv, "1")
+	ev = sendStop(map[string]any{"last_assistant_message": "Should I deploy?"})
+	if ev.ReadOnly || !ev.RunnerJob {
+		t.Fatalf("headless env Stop: ReadOnly=%v RunnerJob=%v, want false/true", ev.ReadOnly, ev.RunnerJob)
+	}
+}
+
+func TestHookNoPromptsFlagsDelegatedAndReadOnlyWithoutLeakingText(t *testing.T) {
+	dropEnv(t)
+	ds := &dropServer{}
+	ds.start(t)
+
+	delegated := `[T3 Code: the agent in T3 thread "31c33355-1851-45ba-ae58-941464e206dc" sent this message, not the user.]` + "\n\nsecret prompt"
+	ev := promptEvent(t, ds, delegated, true)
+	if ev.Prompt != "" || !ev.PromptWithheld || !ev.NonHumanPrompt {
+		t.Fatalf("delegated --no-prompts: %+v", ev)
+	}
+
+	persona := "Break what you are given. You are read-only, secret details."
+	ev = promptEvent(t, ds, persona, true)
+	if ev.Prompt != "" || !ev.PromptWithheld || !ev.NonHumanPrompt {
+		t.Fatalf("read-only persona --no-prompts: %+v", ev)
+	}
+
+	ev = promptEvent(t, ds, "my regular secret question", true)
+	if ev.Prompt != "" || !ev.PromptWithheld || ev.NonHumanPrompt {
+		t.Fatalf("regular human --no-prompts: %+v", ev)
+	}
+}

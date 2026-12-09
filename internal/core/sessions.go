@@ -141,7 +141,10 @@ type HookEvent struct {
 	Prompt string `json:"prompt,omitempty"` // UserPromptSubmit (omitted with --no-prompts)
 	// PromptWithheld: a typed prompt whose text the CLI left out (--no-prompts).
 	// It is recorded as a prompt with no text and counted (WP-1470).
-	PromptWithheld bool   `json:"prompt_withheld,omitempty"`
+	PromptWithheld bool `json:"prompt_withheld,omitempty"`
+	// NonHumanPrompt: UserPromptSubmit under --no-prompts whose withheld text
+	// matched a delegated agent header or read-only reviewer persona locally.
+	NonHumanPrompt bool   `json:"non_human_prompt,omitempty"`
 	Title          string `json:"title,omitempty"`
 
 	NotificationType string `json:"notification_type,omitempty"`
@@ -150,6 +153,8 @@ type HookEvent struct {
 	LastMessage    string `json:"last_message,omitempty"` // Stop: the agent's final message
 	StopHookActive bool   `json:"stop_hook_active,omitempty"`
 	GuardStopped   bool   `json:"guard_stopped,omitempty"` // Stop: client quota-guard holds the session stopped until a person types
+	ReadOnly       bool   `json:"read_only,omitempty"`     // Stop: read-only runner job (WAYPOINT_RUNNER_READ_ONLY)
+	RunnerJob      bool   `json:"runner_job,omitempty"`    // Stop: headless runner job where no person can type (WAYPOINT_RUNNER_JOB / WAYPOINT_SLOT_WAITS / WAYPOINT_HEADLESS)
 	InputTokens    int64  `json:"input_tokens,omitempty"`  // running totals for the session
 	OutputTokens   int64  `json:"output_tokens,omitempty"`
 
@@ -1715,7 +1720,11 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 			}
 		}
 		if ev.Prompt == "" && ev.PromptWithheld {
-			if err := s.sessionTimeline(ctx, t, x.ID, at, "prompt", "", 0, "", "", PromptWithheldLine, x.projectID, map[string]any{"withheld": true}); err != nil {
+			data := map[string]any{"withheld": true}
+			if ev.NonHumanPrompt {
+				data["non_human"] = true
+			}
+			if err := s.sessionTimeline(ctx, t, x.ID, at, "prompt", "", 0, "", "", PromptWithheldLine, x.projectID, data); err != nil {
 				return err
 			}
 			if err := s.addDrop(ctx, t, actor, cmp(x.Machine, "unknown"), DropPromptTextWithheld, "UserPromptSubmit", 1, at); err != nil {
@@ -1730,10 +1739,10 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 			if err := s.sessionTimeline(ctx, t, x.ID, at, "prompt", "", 0, "", "", excerpt(ev.Prompt, sessionPromptLine), x.projectID, data); err != nil {
 				return err
 			}
-			if ev.typed != "" {
-				if _, err := t.ExecContext(ctx, `UPDATE session_events SET typed_kind = ? WHERE id = (SELECT max(id) FROM session_events WHERE session_id = ? AND kind = 'prompt')`, ev.typed, x.ID); err != nil {
-					return err
-				}
+		}
+		if ev.typed != "" && (ev.Prompt != "" || ev.PromptWithheld) {
+			if _, err := t.ExecContext(ctx, `UPDATE session_events SET typed_kind = ? WHERE id = (SELECT max(id) FROM session_events WHERE session_id = ? AND kind = 'prompt')`, ev.typed, x.ID); err != nil {
+				return err
 			}
 		}
 		if err := s.noteNamedRefs(ctx, t, x, ev.Prompt, at); err != nil {
@@ -1820,10 +1829,10 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		if err := s.statementsAtStop(ctx, t, x, ev.LastMessage, at); err != nil {
 			s.log.WarnContext(ctx, "claim check", "session", x.ID, "err", err)
 		}
-		if err := s.autoFileQuestion(ctx, t, actor, x, ev.LastMessage, at); err != nil {
+		if err := s.autoFileQuestion(ctx, t, actor, x, ev, at); err != nil {
 			return err
 		}
-		if err := s.recordTaskSummary(ctx, t, actor, x, ev.LastMessage, at); err != nil {
+		if err := s.recordTaskSummary(ctx, t, actor, x, ev, at); err != nil {
 			s.log.WarnContext(ctx, "task summary", "session", x.ID, "err", err)
 		}
 		res, err := t.ExecContext(ctx, `DELETE FROM session_events WHERE session_id = ? AND kind != ? AND id < (SELECT id FROM session_events WHERE session_id = ? AND kind != ? ORDER BY id DESC LIMIT 1 OFFSET ?)`,

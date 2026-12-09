@@ -37,8 +37,14 @@ var (
 	followRE = lazyre.New(`(?i)^(?:once|until|when|then|otherwise|meanwhile|in the meantime|i['’]ll|i will|after)\b`)
 	// "needs your decision: …" anywhere is a request to decide.
 	needsColonRE = lazyre.New(`(?i)\bneeds? your (?:decision|call|approval|input)\s*:`)
-	// Imperative asks: "Approve X, or tell me to skip it."
-	imperativeRE = lazyre.New(`(?i)^(?:please\s+)?(?:approve|confirm|decide|choose|pick|say the word|reply with|tell me)\b`)
+	// Reply-seeking imperatives directly addressed to a person.
+	replyImperativeRE = lazyre.New(`(?i)^(?:please\s+)?(?:say the word|reply with|tell me)\b`)
+	// Action-verb imperatives ("Approve it if you want…", "Confirm before I merge.")
+	// must address the person or name the agent-human interaction; bare checklist
+	// and verification steps ("Confirm by settling…", "Pick a unique key.") are not asks.
+	actionImperativeRE = lazyre.New(`(?i)^(?:please\s+)?(?:approve|confirm|decide|choose|pick)\b`)
+	confirmHowRE       = lazyre.New(`(?i)^(?:please\s+)?confirm\s+(?:by|via|using)\b`)
+	personCueRE        = lazyre.New(`(?:(?i:\b(?:you(?:['’](?:d|ll|re|ve))?|your|me|my)\b)|\bI(?:['’](?:d|ll|m|ve))?\b)`)
 	// "let me know if you hit a problem" is a courtesy, not a decision.
 	courtesyRE = lazyre.New(`(?i)let me know (?:if|whether) (?:you|anything|there|something|it|this|that)\b.{0,40}\b(?:see|hit|run into|notice|encounter|find|have (?:any|a)|problems?|issues?|questions?|trouble|breaks?|fails?|wrong|else|more)\b`)
 )
@@ -161,7 +167,19 @@ func isAsk(u qUnit) bool {
 	if waitingRE.MatchString(plain) && !notWaitingRE.MatchString(plain) {
 		return true
 	}
-	return decisionRE.MatchString(plain) || headRE.MatchString(plain) || needsColonRE.MatchString(plain) || imperativeRE.MatchString(plain)
+	if decisionRE.MatchString(plain) || headRE.MatchString(plain) || needsColonRE.MatchString(plain) {
+		return true
+	}
+	if !u.endOfRun {
+		return false
+	}
+	if replyImperativeRE.MatchString(plain) {
+		return true
+	}
+	if !actionImperativeRE.MatchString(plain) || confirmHowRE.MatchString(plain) {
+		return false
+	}
+	return personCueRE.MatchString(inlineCodeRE.ReplaceAllString(plain, ""))
 }
 
 // splitSentences cuts text after . ! or ? that is followed by a space.

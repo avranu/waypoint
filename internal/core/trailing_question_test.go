@@ -52,6 +52,27 @@ func TestTrailingQuestion(t *testing.T) {
 		{"nothing waiting", "Nothing is waiting on you. I'll start the next phase now.", ""},
 		{"ui name", "Not built yet: \"PRs requesting your review\" in Waiting on you.", ""},
 		{"question far above", "Should I? Yes.\n\nShipped it, PR 12 is merged.\n\nNothing else is pending.", ""},
+
+		{"wp-r-650 confirm by", "**13. Concurrent same-round duplicate helper runs.** `settleRoundSiblings` can reach `runTranscriptQualityReview` for several sibling audits in the same round. This one is plausible but not reproduced. Confirm by settling two siblings concurrently and counting runs.\n\n## Not verified\n- The `ship_transcript_test.go` tests were not run.\n- The `prAuditAtHead` interaction was not checked.", ""},
+		{"confirm by with you", "This race is plausible. Confirm by settling two siblings concurrently so you see only one run.", ""},
+		{"confirm with command", "The lock looks safe. Confirm with `go test -race ./internal/core`.", ""},
+		{"confirm that checklist", "Fix applied.\n\n- Confirm that the migration applies cleanly on an empty database.", ""},
+		{"choose checklist", "Recommendation: choose a monotonic clock.\n\nChoose a deterministic tie-breaker for equal timestamps.", ""},
+		{"pick checklist", "Pick a unique key per round and check.", ""},
+		{"decide checklist", "Decide whether to fail open or closed before adding another table.", ""},
+		{"approve checklist", "Approve only after checking that the token scope is validated.", ""},
+		{"confirm roman numeral i", "Confirm that (i) the lock is held and (ii) no duplicate row is written.", ""},
+		{"confirm inline code i", "Confirm `i` is bounded by `len(s)` before indexing.", ""},
+		{"confirm inline code me", "Confirm `me` is non-nil before calling the handler.", ""},
+		{"imperative mid paragraph", "Approve it if you want those numbers. I already ran the dry run and shipped the fix.", ""},
+		{"confirm with person cue", "Migration is ready.\n\nPlease confirm whether you want me to drop the legacy column.", "Please confirm whether you want me to drop the legacy column."},
+		{"confirm before i", "Patch is staged. Confirm before I merge it.", "Confirm before I merge it."},
+		{"confirm with me", "Diff is ready. Confirm with me before I merge.", "Confirm with me before I merge."},
+		{"confirm on your end", "Deployed to staging. Please confirm on your end that staging looks right.", "Please confirm on your end that staging looks right."},
+		{"confirm in thread", "Migration is ready. Please confirm in this thread whether I should drop the table.", "Please confirm in this thread whether I should drop the table."},
+		{"pick with person cue", "Two layouts work here. Pick whichever you prefer and I'll wire it up.", "Pick whichever you prefer and I'll wire it up."},
+		{"reply with", "Ready to deploy.\n\nReply with the target environment.", "Reply with the target environment."},
+		{"say the word", "I verified it locally. Say the word and I'll roll it to staging.", "Say the word and I'll roll it to staging."},
 	}
 	for _, c := range cases {
 		got, ok := trailingQuestion(c.msg)
