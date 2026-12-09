@@ -264,6 +264,7 @@ func (p *runnerProc) cleanupWorktree(bare, work string) {
 	if work == "" {
 		return
 	}
+	reapWorkdirProcs(work)
 	bg := context.Background()
 	if bare != "" {
 		_, _ = p.git(bg, bare, "worktree", "remove", "--force", work)
@@ -362,7 +363,7 @@ func (p *runnerProc) runResumedGatewayJob(ctx context.Context, aj *activeJob, cp
 	logs.Add(1)
 	go func() {
 		defer logs.Done()
-		sink.run(p.reportCtx, p.sendLog(job.ID), func() { p.cancelJob(job.ID) })
+		sink.run(p.reportCtx, p.sendLog(job.ID, sink), func() { p.cancelJob(job.ID) })
 	}()
 
 	o := p.safeExecResumedGatewayAudit(ctx, run, cp)

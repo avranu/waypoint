@@ -4,6 +4,7 @@ import clsx from 'clsx'
 import { Undo2 } from 'lucide-react'
 import { q } from '@/lib/queries'
 import {
+  autopilotModelLabel,
   MAX_CRITERIA_QUERY,
   MAX_REVIEW_PROMPT,
   MAX_REVIEW_TEXT,
@@ -30,6 +31,8 @@ export const saveFailed = (e: unknown) => {
 type Tri = '' | 'on' | 'off'
 
 interface LimitsDraft {
+  /** '' inherits */
+  model: string
   max_hourly_usd: string
   week_ahead: string
   week_max: string
@@ -82,6 +85,7 @@ type NumKey =
 const tri = (b: boolean | undefined): Tri => (b === undefined ? '' : b ? 'on' : 'off')
 
 const draftOf = (l: AutopilotLimits): LimitsDraft => ({
+  model: l.model ?? '',
   max_hourly_usd: l.max_hourly_usd?.toString() ?? '',
   week_ahead: l.week_ahead?.toString() ?? '',
   week_max: l.week_max?.toString() ?? '',
@@ -145,6 +149,7 @@ function limitsOf(d: LimitsDraft): { limits: AutopilotLimits; error?: string } {
     num('spacing_minutes', 'Spacing', 1440, true) ??
     num('at_once', 'Sessions at once', 20, true) ??
     num('merge_wait_hours', 'Longest merge wait', 168, true, 1)
+  if (d.model) limits.model = d.model
   if (d.merge) limits.merge = d.merge
   if (d.deferred) limits.deferred = d.deferred === 'on'
   if (d.review) limits.review = d.review === 'on'
@@ -259,6 +264,9 @@ export function LimitsForm({
     },
   )
   const reviewers = useQuery(q.reviewModels()).data
+  const taskModels = useQuery(q.autopilotModels()).data
+  const knownTaskModel =
+    !!taskModels && [...taskModels.t3, ...taskModels.tmux].some((m) => m.value === draft.model)
   const builtin = draft.review_builtin === 'on'
   const shownBrief = (!builtin && inherit.review_text) || reviewers?.default_text || ''
   const set = (k: keyof LimitsDraft) => (e: { target: { value: string } }) => {
@@ -321,6 +329,43 @@ export function LimitsForm({
       onKeyDown={(e) => e.key === 'Enter' && e.target instanceof HTMLInputElement && flush()}
       onSubmit={(e) => e.preventDefault()}
     >
+      <Field
+        label="Task model"
+        hint="Which model and launcher picks up autopilot tasks: a T3 Code thread (e.g. Gemini 4 Neon) or Claude Code in tmux. Autopilot’s quota pacing enforces the active model’s pool."
+      >
+        <Select
+          id={`${idPrefix}-model`}
+          value={draft.model}
+          onChange={set('model')}
+          aria-label="Task model"
+        >
+          <option value="">{`Inherit (${autopilotModelLabel(inherit.model, taskModels)})`}</option>
+          {taskModels && (
+            <>
+              <optgroup label="Via T3 Code">
+                {taskModels.t3.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                    {o.note ? ` — ${o.note}` : ''}
+                    {!o.available ? ' (no runner ready)' : ''}
+                  </option>
+                ))}
+              </optgroup>
+              <optgroup label="Claude Code (tmux)">
+                {taskModels.tmux.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                    {!o.available ? ' (no runner ready)' : ''}
+                  </option>
+                ))}
+              </optgroup>
+            </>
+          )}
+          {draft.model && !knownTaskModel && (
+            <option value={draft.model}>{autopilotModelLabel(draft.model, taskModels)}</option>
+          )}
+        </Select>
+      </Field>
       <div className="grid grid-cols-2 gap-3">
         {field(
           'max_hourly_usd',

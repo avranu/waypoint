@@ -135,6 +135,7 @@ func (s *Service) subscriptionPlan() subscriptionPlan {
 					}
 				}},
 				{"prAudit", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onPRAudit(ctx, e) }},
+				{"prChurn", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onPRChurnEvent(ctx, e) }},
 				{"babysitEvent", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onBabysitEvent(ctx, e) }},
 				{"parkAnswered", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onParkAnswered(ctx, e) }},
 				{"heldAnswered", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onHeldAnswered(ctx, e) }},

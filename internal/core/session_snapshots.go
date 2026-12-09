@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 )
 
 const (
@@ -118,17 +120,26 @@ func (s *Service) recordObserved(ctx context.Context, t *tx, actor *Actor, x *Ag
 	if ev.Source != "" {
 		src += ":" + ev.Source
 	}
+	evModel := strings.TrimSpace(ev.Model)
 	switch ev.Event {
-	case "SessionStart":
-		// Record only when touchSession accepted the initial model (WP-2036),
-		// not a replayed SessionStart trying to overwrite an existing one.
-		if ev.Model != "" && ev.Model == x.Model {
-			if err := s.observeValue(ctx, t, x.ID, at, "model", ev.Model, src, map[string]string{}); err != nil {
+	case "SessionStart", "UserPromptSubmit", "Stop":
+		// Record only when touchSession accepted the model (WP-2036, WP-2228),
+		// not a replayed or spoofed event trying to overwrite an existing one.
+		if evModel != "" && evModel == x.Model {
+			if err := s.observeValue(ctx, t, x.ID, at, "model", evModel, src, map[string]string{}); err != nil {
+				return err
+			}
+		} else if ev.Event == "Stop" && x.Model == "" && x.CLI != "" && x.CLI != "claude" {
+			// Lock non-Claude empty-model sessions once they stop without a
+			// model so no later claim (a hook, a CLI header, a snapshot) can
+			// retroactively establish one; rejecterModel enforces it.
+			if err := s.observeValue(ctx, t, x.ID, at, "model_unknown", "stop", src, nil); err != nil {
 				return err
 			}
 		}
 	case "PostModelSwitch":
-		if ev.Model != "" {
+		// Like the events above, only a model touchSession accepted.
+		if evModel != "" && evModel == x.Model {
 			detail := map[string]string{}
 			if ev.FromModel != "" {
 				detail["from_model"] = clipRunes(ev.FromModel, 1000)
@@ -136,7 +147,7 @@ func (s *Service) recordObserved(ctx context.Context, t *tx, actor *Actor, x *Ag
 			if ev.RequestedModel != "" {
 				detail["requested_model"] = clipRunes(ev.RequestedModel, 1000)
 			}
-			if err := s.observeValue(ctx, t, x.ID, at, "model", ev.Model, src, detail); err != nil {
+			if err := s.observeValue(ctx, t, x.ID, at, "model", evModel, src, detail); err != nil {
 				return err
 			}
 		}
@@ -146,8 +157,12 @@ func (s *Service) recordObserved(ctx context.Context, t *tx, actor *Actor, x *Ag
 			return err
 		}
 	}
-	if ev.Effort != "" {
-		if err := s.observeValue(ctx, t, x.ID, at, "effort", ev.Effort, src, nil); err != nil {
+	eff := ev.Effort
+	if eff == "" && evModel != "" && evModel == x.Model {
+		eff = strength.Parse(evModel, "").Effort
+	}
+	if eff != "" {
+		if err := s.observeValue(ctx, t, x.ID, at, "effort", eff, src, nil); err != nil {
 			return err
 		}
 	}
@@ -421,7 +436,7 @@ func (s *Service) SessionObserved(ctx context.Context, actor *Actor, sessionID i
 	if err := s.ownSession(ctx, actor, sessionID); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT at, kind, value, prev, source, detail FROM session_observed WHERE session_id = ? ORDER BY at, id`, sessionID)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT at, kind, value, prev, source, detail FROM session_observed WHERE session_id = ? AND kind != 'model_unknown' ORDER BY at, id`, sessionID)
 	if err != nil {
 		return nil, err
 	}

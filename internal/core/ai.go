@@ -460,6 +460,10 @@ func aiPublicError(err error) string {
 	if errors.As(err, &me) {
 		return excerpt(me.Error(), 200)
 	}
+	var be *badOutputError
+	if errors.As(err, &be) {
+		return be.Error()
+	}
 	if msg := PublicError(err); msg != "could not connect" {
 		return msg
 	}
