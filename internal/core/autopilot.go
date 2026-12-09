@@ -478,6 +478,9 @@ func (s *Service) AutopilotOverview(ctx context.Context, a *Actor) (*AutopilotOv
 		if c := weekEndRamp(valueOf(o.Effective.FiveHourMax), pm, o.Effective, now); c > 0 {
 			p.FiveCap = ptrOf(math.Round(c*10) / 10)
 		}
+		if p.Pool != activePool {
+			continue
+		}
 		if m.QuotaOffUntil != nil {
 			p.QuotaHeld, _ = quotaPaused(pm, o.Effective, now)
 		} else {
@@ -762,7 +765,7 @@ func (s *Service) autopilotMeterForPool(ctx context.Context, uid int64, activePo
 	if off > now.UnixMilli() {
 		m.QuotaOffUntil = ptrOf(msTime(off))
 	}
-	if activePool == "" || activePool == QuotaPoolClaude {
+	if activePool == QuotaPoolClaude {
 		m.GuardHold = s.guardHoldFor(ctx, uid)
 	}
 	seenPools, err := s.quotaPoolsForUser(ctx, uid)
