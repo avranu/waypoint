@@ -19,9 +19,11 @@ CREATE INDEX IF NOT EXISTS session_events_issue_claim ON session_events(ref_id, 
 --   2. session_events (immutable kind='claimed', ref_type='issue') active at
 --      assigned_at (handles sessions that later moved to another issue),
 --   3. agent_sessions covering assigned_at for sessions without claim events,
---   4. issues.claimed_by when still set, else 'unknown' (explicitly recording
---      evidence-free rows as unattributed so they never silently pollute
---      Claude's partition).
+--   4. issues.claimed_by when still set and that claim began by the draw
+--      (claimed_at within the slack of assigned_at, and not after
+--      resolution), so a later re-claim never lends its harness to an older
+--      draw; else 'unknown' (explicitly recording evidence-free rows as
+--      unattributed so they never silently pollute Claude's partition).
 UPDATE delegation_assignments
 SET harness = coalesce(
     (
@@ -130,6 +132,9 @@ SET harness = coalesce(
         END
         FROM issues i
         WHERE i.id = delegation_assignments.issue_id
+          AND i.claimed_at IS NOT NULL
+          AND i.claimed_at <= delegation_assignments.assigned_at + 60000
+          AND (i.resolved_at IS NULL OR i.claimed_at <= i.resolved_at)
     ),
     'unknown'
 )

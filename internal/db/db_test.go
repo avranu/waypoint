@@ -721,18 +721,18 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		`INSERT INTO projects(id, key, name, created_at, updated_at) VALUES (1, 'P', 'P', 0, 0)`,
 		`INSERT INTO statuses(id, project_id, name, category, position) VALUES (1, 1, 'To Do', 'todo', 0)`,
 		// 1: Claude claimed_by
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (1, 1, 1, 'T1', '', 1, 1, 'anthropic/claude-code', 0, 0)`,
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (1, 1, 1, 'T1', '', 1, 1, 'anthropic/claude-code', 50, 0, 0)`,
 		// 2: Antigravity claimed_by
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (2, 1, 2, 'T2', '', 1, 1, 'google/antigravity', 0, 0)`,
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (2, 1, 2, 'T2', '', 1, 1, 'google/antigravity', 50, 0, 0)`,
 		// 3: Gemini MCP claimed_by
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (3, 1, 3, 'T3', '', 1, 1, 'google/gemini-4-neon', 0, 0)`,
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (3, 1, 3, 'T3', '', 1, 1, 'google/gemini-4-neon', 50, 0, 0)`,
 		// 4: Gemini CLI session overrides generic claimed_by
 		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (4, 1, 4, 'T4', '', 1, 1, 'google/gemini-2.5-pro', 0, 0)`,
 		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (10, 1, 'box', 'g1', 'gemini', 'google/gemini-cli', 4, 'ended', 100, 100)`,
 		// 5: Codex claimed_by
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (5, 1, 5, 'T5', '', 1, 1, 'openai/codex', 0, 0)`,
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (5, 1, 5, 'T5', '', 1, 1, 'openai/codex', 50, 0, 0)`,
 		// 6: Unknown vendor claimed_by
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (6, 1, 6, 'T6', '', 1, 1, 'windsurf/cascade', 0, 0)`,
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (6, 1, 6, 'T6', '', 1, 1, 'windsurf/cascade', 50, 0, 0)`,
 		// 7: Empty claimed_by with no runs/sessions is explicitly marked 'unknown' (not assumed 'claude')
 		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (7, 1, 7, 'T7', '', 1, 1, '', 0, 0)`,
 		// 8: Earlier Claude session ended before draw, later Antigravity session drew at 100000 -> antigravity
@@ -748,7 +748,7 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (15, 1, 'box', 'ag-ovl', 'antigravity', 'google/antigravity', 10, 'ended', 50000, 700000)`,
 		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (16, 1, 'box', 'cl-ovl', 'claude', 'anthropic/claude-code', 10, 'ended', 80000, 700000)`,
 		// 11: Unrelated earlier Claude session ended well before draw; session-less Antigravity draw falls through to claimed_by -> antigravity
-		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (11, 1, 11, 'T11', '', 1, 1, 'google/antigravity', 0, 0)`,
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (11, 1, 11, 'T11', '', 1, 1, 'google/antigravity', 95000, 0, 0)`,
 		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (17, 1, 'box', 'cl-old-11', 'claude', 'anthropic/claude-code', 11, 'ended', 1000, 2000)`,
 		// 12: Live overlapping Claude session disagrees with session-less Antigravity claimed_by -> marked mixed so it never pollutes Claude
 		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (12, 1, 12, 'T12', '', 1, 1, 'google/antigravity', 0, 0)`,
@@ -877,6 +877,16 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (40, 'claimed', 'issue', 42, 95000)`,
 		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, cli, agent, issue_id, state, started_at, last_seen_at) VALUES (41, 1, 'box', 'ag-before-42', 'antigravity', 'google/antigravity', 42, 'ended', 170000, 300000)`,
 		`INSERT INTO session_events(session_id, kind, ref_type, ref_id, created_at) VALUES (41, 'claimed', 'issue', 42, 180000)`,
+		// 43-46: the claimed_by fallback only counts a claim that began by the draw
+		// (claimed_at <= assigned_at + 60000, and not after resolution); no other evidence.
+		// 43: resolved task re-claimed by Antigravity after resolution -> unknown:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at, resolved_at) VALUES (43, 1, 43, 'T43', '', 1, 1, 'google/antigravity', 864100000, 0, 0, 200000)`,
+		// 44: open task claimed by Codex well after the draw (claimed_at 160001, one past the slack) -> unknown:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (44, 1, 44, 'T44', '', 1, 1, 'openai/codex', 160001, 0, 0)`,
+		// 45: open task claimed by Codex at the upper slack edge (claimed_at 160000, inclusive) -> codex:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, claimed_at, created_at, updated_at) VALUES (45, 1, 45, 'T45', '', 1, 1, 'openai/codex', 160000, 0, 0)`,
+		// 46: claimed_by with no claimed_at (when the claim began is unknown) -> unknown:thompson
+		`INSERT INTO issues(id, project_id, number, title, description, status_id, reporter_id, claimed_by, created_at, updated_at) VALUES (46, 1, 46, 'T46', '', 1, 1, 'google/antigravity', 0, 0)`,
 	}
 	for n := 1; n <= 7; n++ {
 		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (%d, 'scouts', 'thompson', 100)`, n))
@@ -888,7 +898,7 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 		`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (22, 'scouts', 'best', 100000)`,
 		`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (23, 'none', 'excluded', 100000)`,
 	)
-	for n := 24; n <= 42; n++ {
+	for n := 24; n <= 46; n++ {
 		qs = append(qs, fmt.Sprintf(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (%d, 'scouts', 'thompson', 100000)`, n))
 	}
 	for _, q := range qs {
@@ -900,7 +910,7 @@ func TestDelegationHarnessBackfillMigration(t *testing.T) {
 	if _, err := d.W.ExecContext(ctx, string(body)); err != nil {
 		t.Fatal(err)
 	}
-	want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=unknown:thompson, 8=antigravity:thompson, 9=claude:mixed, 10=claude:mixed, 11=antigravity:thompson, 12=claude:mixed, 13=claude:thompson, 14=antigravity:thompson, 15=antigravity:mixed, 16=claude:mixed, 17=claude:mixed, 18=antigravity:thompson, 19=unknown:thompson, 20=antigravity:thompson, 21=unknown:thompson, 22=claude:best, 23=claude:excluded, 24=antigravity:thompson, 25=unknown:thompson, 26=antigravity:thompson, 27=unknown:thompson, 28=claude:mixed, 29=claude:thompson, 30=claude:mixed, 31=claude:thompson, 32=claude:mixed, 33=claude:thompson, 34=antigravity:thompson, 35=claude:mixed, 36=unknown:thompson, 37=claude:thompson, 38=claude:mixed, 39=claude:thompson, 40=claude:mixed, 41=claude:thompson, 42=claude:mixed"
+	want := "1=claude:thompson, 2=antigravity:thompson, 3=antigravity:thompson, 4=gemini-cli:thompson, 5=codex:thompson, 6=other:thompson, 7=unknown:thompson, 8=antigravity:thompson, 9=claude:mixed, 10=claude:mixed, 11=antigravity:thompson, 12=claude:mixed, 13=claude:thompson, 14=antigravity:thompson, 15=antigravity:mixed, 16=claude:mixed, 17=claude:mixed, 18=antigravity:thompson, 19=unknown:thompson, 20=antigravity:thompson, 21=unknown:thompson, 22=claude:best, 23=claude:excluded, 24=antigravity:thompson, 25=unknown:thompson, 26=antigravity:thompson, 27=unknown:thompson, 28=claude:mixed, 29=claude:thompson, 30=claude:mixed, 31=claude:thompson, 32=claude:mixed, 33=claude:thompson, 34=antigravity:thompson, 35=claude:mixed, 36=unknown:thompson, 37=claude:thompson, 38=claude:mixed, 39=claude:thompson, 40=claude:mixed, 41=claude:thompson, 42=claude:mixed, 43=unknown:thompson, 44=unknown:thompson, 45=codex:thompson, 46=unknown:thompson"
 	readBack := func() string {
 		var got string
 		if err := d.W.QueryRowContext(ctx, `SELECT group_concat(issue_id || '=' || harness || ':' || policy, ', ') FROM (SELECT issue_id, harness, policy FROM delegation_assignments ORDER BY issue_id)`).Scan(&got); err != nil {
