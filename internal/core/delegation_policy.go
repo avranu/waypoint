@@ -283,16 +283,42 @@ type delegGuardFit struct {
 	tasks int
 }
 
-// delegPolicy is the estimate as last worked out.
+// delegPolicy is the estimate as last worked out. Claude Code's estimate is
+// the root policy; non-Claude harnesses with rows are fitted separately under
+// byHarness so different harness treatments are never pooled (WP-2260).
 type delegPolicy struct {
-	at       time.Time
-	arms     []string
-	primary  *prepMix
-	guards   []delegGuardFit
-	blocked  map[string]string
-	rows     []*delegRow
-	measured int
-	byArm    map[string]int
+	at        time.Time
+	arms      []string
+	primary   *prepMix
+	guards    []delegGuardFit
+	blocked   map[string]string
+	rows      []*delegRow
+	measured  int
+	byArm     map[string]int
+	byHarness map[string]*delegPolicy
+}
+
+func delegRowHarness(r *delegRow) string {
+	return cmp(r.harness, "claude")
+}
+
+// forHarness returns the isolated estimate for harness h (a prior-only policy
+// when h has no drawn tasks yet).
+func (p *delegPolicy) forHarness(h string) *delegPolicy {
+	h = cmp(h, "claude")
+	if p != nil && p.byHarness != nil {
+		if sub := p.byHarness[h]; sub != nil {
+			return sub
+		}
+	}
+	if h == "claude" && p != nil {
+		return p
+	}
+	at := time.Time{}
+	if p != nil {
+		at = p.at
+	}
+	return delegPolicyFit(nil, at)
 }
 
 // delegPolicyNow is the estimate, worked out again when older than
@@ -560,7 +586,6 @@ func delegObservations(o *prepOutcome, arms []string, rows []*delegRow, now time
 	projects := label(func(r *delegRow) string { return fmt.Sprint(r.project) })
 	types := label(func(r *delegRow) string { return r.typ })
 	risks := label(func(r *delegRow) string { return r.risk })
-	harnesses := label(func(r *delegRow) string { return cmp(r.harness, "claude") })
 	text := num(func(r *delegRow) float64 { return math.Log1p(float64(r.textLen)) })
 	when := num(func(r *delegRow) float64 { return float64(r.assigned) })
 	obs := make([]prepObs, n)
@@ -569,7 +594,6 @@ func delegObservations(o *prepOutcome, arms []string, rows []*delegRow, now time
 		x = append(x, projects[i]...)
 		x = append(x, types[i]...)
 		x = append(x, risks[i]...)
-		x = append(x, harnesses[i]...)
 		x = append(x, text[i], when[i])
 		load := make([]float64, len(arms))
 		if j := slices.Index(arms, r.arm); j >= 0 {
@@ -590,8 +614,29 @@ func (s *Service) delegPolicyCompute(ctx context.Context, now time.Time) (*deleg
 	return delegPolicyFrom(rows, now), nil
 }
 
-// delegPolicyFrom is the estimate from rows (apart, for tests).
+// delegPolicyFrom builds isolated per-harness estimates from rows (apart, for
+// tests). Claude Code's estimate is returned at the root, and any non-Claude
+// harness with drawn rows gets its own entry in byHarness so per-arm effects,
+// guards, counts and Thompson draws never pool different harness instructions.
 func delegPolicyFrom(rows []*delegRow, now time.Time) *delegPolicy {
+	groups := map[string][]*delegRow{}
+	for _, r := range rows {
+		h := delegRowHarness(r)
+		groups[h] = append(groups[h], r)
+	}
+	pol := delegPolicyFit(groups["claude"], now)
+	pol.byHarness = map[string]*delegPolicy{"claude": pol}
+	for h, hrows := range groups {
+		if h == "claude" {
+			continue
+		}
+		pol.byHarness[h] = delegPolicyFit(hrows, now)
+	}
+	return pol
+}
+
+// delegPolicyFit fits one harness's rows on their own.
+func delegPolicyFit(rows []*delegRow, now time.Time) *delegPolicy {
 	pol := &delegPolicy{at: now, blocked: map[string]string{}, rows: rows, byArm: map[string]int{}}
 	for _, d := range delegArmDefs {
 		if d.Key != delegArmNone {
@@ -790,8 +835,9 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 		if err != nil {
 			return nil, err
 		}
-		names, loads := pol.candidates(false)
-		pb := pol.primary.pBest(loads)
+		hpol := pol.forHarness(h)
+		names, loads := hpol.candidates(false)
+		pb := hpol.primary.pBest(loads)
 		sh := prepShares(pb, nil)
 		for n, name := range names {
 			shares[name] = math.Round(sh[n]*1e4) / 1e4
@@ -800,7 +846,7 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 			at := prepPick(sh, delegDraw(i.ID))
 			arm, policy, propensity = names[at], "thompson", sh[at]
 		} else {
-			arm, policy = names[pol.best(names, pb)], "best"
+			arm, policy = names[hpol.best(names, pb)], "best"
 		}
 	}
 	raw, _ := json.Marshal(shares)
@@ -885,14 +931,15 @@ type DelegationGuard struct {
 
 // DelegationReport is the delegation policy and what came of it.
 type DelegationReport struct {
-	At       time.Time             `json:"at"`
-	Outcome  string                `json:"outcome"`
-	Given    int                   `json:"given"`    // tasks given an arm
-	Excluded int                   `json:"excluded"` // high risk: nothing said
-	Best     int                   `json:"best"`     // usage not seen: the best arm
-	Spread   float64               `json:"spread"`
-	Arms     []DelegationArmReport `json:"arms"`
-	Guards   []DelegationGuard     `json:"guards"`
+	At        time.Time                    `json:"at"`
+	Outcome   string                       `json:"outcome"`
+	Given     int                          `json:"given"`    // tasks given an arm
+	Excluded  int                          `json:"excluded"` // high risk: nothing said
+	Best      int                          `json:"best"`     // usage not seen: the best arm
+	Spread    float64                      `json:"spread"`
+	Arms      []DelegationArmReport        `json:"arms"`
+	Guards    []DelegationGuard            `json:"guards"`
+	ByHarness map[string]*DelegationReport `json:"by_harness,omitempty"`
 }
 
 // DelegationPolicy reports the policy (wp report behavior delegation): every
@@ -968,6 +1015,15 @@ func (p *delegPolicy) report(now time.Time) *DelegationReport {
 			rep.Guards = append(rep.Guards, DelegationGuard{Guard: g.Key, Label: g.Label, Arm: arm, N: n,
 				Lo: lo, Hi: hi, Text: prepEffectText(&o, mean, lo, hi), Worse: worse, Inconclusive: inconclusive})
 		}
+	}
+	for h, sub := range p.byHarness {
+		if h == "claude" || sub == nil || sub == p {
+			continue
+		}
+		if rep.ByHarness == nil {
+			rep.ByHarness = map[string]*DelegationReport{}
+		}
+		rep.ByHarness[h] = sub.report(now)
 	}
 	return rep
 }
@@ -1079,6 +1135,16 @@ func (r *DelegationReport) String() string {
 				continue
 			}
 			fmt.Fprintf(&b, "    %-8s %-65s %s, worse with probability %.2f (%.0f tasks)\n", g.Arm, g.Label, g.Text, g.Worse, g.N)
+		}
+	}
+	if len(r.ByHarness) > 0 {
+		harnesses := make([]string, 0, len(r.ByHarness))
+		for h := range r.ByHarness {
+			harnesses = append(harnesses, h)
+		}
+		slices.Sort(harnesses)
+		for _, h := range harnesses {
+			fmt.Fprintf(&b, "\n--- Harness: %s ---\n%s", h, r.ByHarness[h].String())
 		}
 	}
 	return b.String()

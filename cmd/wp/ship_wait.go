@@ -62,19 +62,25 @@ type shipPull struct {
 // the agent's to act on now, and nothing would come while it waited. A notice
 // from a server that omits notice_needs_agent counts as asking (fail closed,
 // as in shipNeedsAgent): an older server's ship doesn't wait.
+func (c *cli) canWaitEnv() bool {
+	return !c.asJSON && c.agentHeader() != "" && c.thisSession() != "" && c.server() != "" && c.token() != ""
+}
+
 func (c *cli) canWaitShip(so shipOpts, o *openedPR) bool {
-	return !*so.noWait && !factAsks(o.HeldNeedsAgent) && (o.Notice == "" || !factAsks(o.NoticeNeedsAgent)) && !c.asJSON && c.agentHeader() != "" && c.thisSession() != "" && c.server() != "" && c.token() != ""
+	return !*so.noWait && !factAsks(o.HeldNeedsAgent) && (o.Notice == "" || !factAsks(o.NoticeNeedsAgent)) && c.canWaitEnv()
 }
 
 // noWaitHookNotice warns a non-Claude harness detected from the shell
 // environment (which the server tracks as a CLI-polled session) when --no-wait
 // is passed without verified Waypoint hooks: without active hooks, review
 // findings and CI failures will not auto-deliver to an idle session (WP-2260).
-// canWait says whether omitting --no-wait on this ship would have waited.
+// canWait says whether the ship's own wait gates (aside from --no-wait and
+// canWaitEnv) would allow waiting.
 func (c *cli) noWaitHookNotice(so shipOpts, canWait bool) string {
 	if !*so.noWait || c.asJSON || c.agentHeader() == "" {
 		return ""
 	}
+	canWait = canWait && c.canWaitEnv()
 	spec := harness.Detect(os.Getenv)
 	if spec == nil || spec.Name == "" || spec.Name == "claude" {
 		return ""
@@ -313,7 +319,7 @@ func (c *cli) shipChecksOnce(task, branch string, pull int64, head string, hold,
 func (c *cli) canWaitChecks(so shipOpts, o *openedPR, babysat bool, why string) bool {
 	// shipWork has already returned for --json by the time it asks; the term
 	// is kept so the predicate states the whole rule on its own.
-	return babysat && why == "" && !*so.noWait && !c.asJSON && c.agentHeader() != "" && c.thisSession() != "" && c.server() != "" && c.token() != ""
+	return babysat && why == "" && !*so.noWait && c.canWaitEnv()
 }
 
 // olderServer: the answer of a server that predates the wait for checks: no

@@ -725,8 +725,26 @@ func TestShipNoWaitWarnsWithoutHarnessHooks(t *testing.T) {
 		t.Setenv("ANTIGRAVITY_AGENT", "1")
 		t.Setenv("WP_ANTIGRAVITY_HOOKS", filepath.Join(t.TempDir(), "missing-hooks.json"))
 		out := runHeldShip(t, "--no-wait")
-		if !strings.Contains(out, "Notice:") || !strings.Contains(out, "wp hook antigravity") || !strings.Contains(out, "idle session") {
-			t.Fatalf("expected --no-wait hook warning, got:\n%s", out)
+		if !strings.Contains(out, "Notice:") || !strings.Contains(out, "Omit --no-wait") || !strings.Contains(out, "wp hook antigravity") || !strings.Contains(out, "idle session") {
+			t.Fatalf("expected --no-wait hook warning with wait advice, got:\n%s", out)
+		}
+	})
+
+	t.Run("antigravity without hooks omits wait advice when canWaitEnv is false", func(t *testing.T) {
+		t.Setenv("ANTIGRAVITY_AGENT", "1")
+		t.Setenv("WP_ANTIGRAVITY_HOOKS", filepath.Join(t.TempDir(), "missing-hooks.json"))
+		c, out, _ := waitEnv(t, say(map[string]any{"outcome": "findings", "text": "1 finding"}))
+		t.Setenv("WAYPOINT_AGENT", "")
+		t.Setenv("WAYPOINT_SESSION", "")
+		t.Setenv("WAYPOINT_TOKEN", "")
+		noWait := true
+		so := shipOpts{noWait: &noWait}
+		got := c.noWaitHookNotice(so, true)
+		if !strings.Contains(got, "Notice:") || !strings.Contains(got, "wp hook antigravity") || !strings.Contains(got, "idle session") {
+			t.Fatalf("expected hook warning when canWaitEnv is false, got %q (buf=%q)", got, out.String())
+		}
+		if strings.Contains(got, "Omit --no-wait") {
+			t.Fatalf("must not advise omitting --no-wait when canWaitEnv is false: %q", got)
 		}
 	})
 

@@ -239,6 +239,65 @@ func TestDelegationPolicyLearns(t *testing.T) {
 	}
 }
 
+// WP-2260 / 3556.1: per-harness delegation policies never pool arm effects,
+// drawn/measured counts, guard blocks, or Thompson shares across harnesses
+// while keeping scouts/manager strategy keys intact.
+func TestDelegationPolicyIsolatesHarnesses(t *testing.T) {
+	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
+	withHarness := func(rows []*delegRow, h string) []*delegRow {
+		for _, r := range rows {
+			r.harness = h
+		}
+		return rows
+	}
+	var rows []*delegRow
+	// Claude: manager is cheap and finishes cleanly -> wins share, never blocked.
+	rows = append(rows, withHarness(delegRowsOf(delegArmNone, 40, 4, now, true), "")...)
+	rows = append(rows, withHarness(delegRowsOf(delegArmManager, 40, 1, now, true), "claude")...)
+	// Antigravity: manager never finishes -> blocked on Antigravity ONLY.
+	rows = append(rows, withHarness(delegRowsOf(delegArmNone, 40, 4, now, true), "antigravity")...)
+	rows = append(rows, withHarness(delegRowsOf(delegArmManager, 40, 1, now, false), "antigravity")...)
+
+	pol := delegPolicyFrom(rows, now)
+	clPol := pol.forHarness("claude")
+	agPol := pol.forHarness("antigravity")
+	cxPol := pol.forHarness("codex")
+
+	if clPol.blocked[delegArmManager] != "" {
+		t.Fatalf("claude manager wrongly blocked by antigravity rows: %q", clPol.blocked[delegArmManager])
+	}
+	if !strings.Contains(agPol.blocked[delegArmManager], "not done in 14 days") {
+		t.Fatalf("antigravity manager should be blocked: %v", agPol.blocked)
+	}
+	if cxPol.blocked[delegArmManager] != "" || cxPol.measured != 0 {
+		t.Fatalf("codex prior policy contaminated: blocked=%v measured=%d", cxPol.blocked, cxPol.measured)
+	}
+
+	rep := pol.report(now)
+	armMap := func(r *DelegationReport) map[string]DelegationArmReport {
+		m := map[string]DelegationArmReport{}
+		for _, a := range r.Arms {
+			m[a.Arm] = a
+		}
+		return m
+	}
+	clArms := armMap(rep)
+	if clArms[delegArmManager].Share < 0.9 || clArms[delegArmManager].Measured != 40 || clArms[delegArmManager].Done != 40 {
+		t.Errorf("claude report contaminated: %+v", clArms[delegArmManager])
+	}
+	agRep := rep.ByHarness["antigravity"]
+	if agRep == nil {
+		t.Fatalf("missing antigravity ByHarness report: %+v", rep.ByHarness)
+	}
+	agArms := armMap(agRep)
+	if agArms[delegArmManager].Share != 0 || agArms[delegArmManager].Measured != 40 || agArms[delegArmManager].Done != 0 {
+		t.Errorf("antigravity report wrong: %+v", agArms[delegArmManager])
+	}
+	if txt := rep.String(); !strings.Contains(txt, "--- Harness: antigravity ---") {
+		t.Errorf("report String() missing antigravity section:\n%s", txt)
+	}
+}
+
 // Only drawn tasks are evidence, and only once their outcome is final.
 func TestDelegationValues(t *testing.T) {
 	now := time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)
