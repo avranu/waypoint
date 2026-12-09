@@ -1,0 +1,1014 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/codeindex"
+)
+
+const (
+	// tidyAllWalkDepth bounds how far below a project root wp tidy --all looks
+	// for git repositories.
+	tidyAllWalkDepth = 4
+	// tidyAllWorktreesWalkDepth bounds how far below ~/.t3/worktrees wp tidy
+	// --all looks for linked worktrees (<project>/<worktree>).
+	tidyAllWorktreesWalkDepth = 2
+	// tidyAllProbeTimeout bounds per-path git discovery commands so one wedged
+	// mount or checkout cannot hang discovery.
+	tidyAllProbeTimeout = 10 * time.Second
+	// tidyAllScanTimeout bounds scanning a single repository so one wedged
+	// checkout cannot hang the entire sweep.
+	tidyAllScanTimeout = 5 * time.Minute
+	// tidyAllApplyTimeout gives --apply its own generous budget per repository,
+	// separate from scanning, so large worktree removals are not starved.
+	tidyAllApplyTimeout = 10 * time.Minute
+	// tidyAllFetchTimeout bounds git fetch --prune per repository.
+	tidyAllFetchTimeout = 30 * time.Second
+)
+
+type tidyAllOpts struct {
+	apply     bool
+	worktrees bool
+	branches  bool
+	verbose   bool
+}
+
+// tidyDiscoveredRepo is one deduplicated local git repository to sweep.
+type tidyDiscoveredRepo struct {
+	CommonDir string // canonical resolved --git-common-dir (dedup key)
+	Root      string // canonical main checkout path (or bare repo dir)
+	ScanDir   string // directory to run git commands in
+	InfoDir   string // checkout or repo dir for remote/slug inspection
+	Bare      bool
+}
+
+// tidyAllRepoReport is one repository's outcome in a wp tidy --all sweep.
+type tidyAllRepoReport struct {
+	Root    string      `json:"root"`
+	Repo    string      `json:"repo,omitempty"`
+	Common  string      `json:"common_dir,omitempty"`
+	Report  *tidyReport `json:"report,omitempty"`
+	Error   string      `json:"error,omitempty"`
+	Removed int         `json:"removed,omitempty"`
+	Failed  int         `json:"failed,omitempty"`
+}
+
+// tidyAllTotals aggregates counts across all swept repositories.
+type tidyAllTotals struct {
+	Repos   int            `json:"repos"`
+	Errors  int            `json:"errors"`
+	Counts  map[string]int `json:"counts"`
+	Removed int            `json:"removed,omitempty"`
+	Failed  int            `json:"failed,omitempty"`
+}
+
+// tidyAllReport is the full output of wp tidy --all.
+type tidyAllReport struct {
+	Applied bool                 `json:"applied"`
+	Repos   []*tidyAllRepoReport `json:"repos"`
+	Totals  tidyAllTotals        `json:"totals"`
+	Notes   []string             `json:"notes,omitempty"`
+}
+
+// tidyHere records the caller's actual git checkout (if cwd is inside one) so
+// multi-repo sweeps always protect the worktree and branch the caller is in.
+type tidyHere struct {
+	common string
+	top    string
+	cwd    string
+	branch string
+}
+
+// tidyPathKey normalizes a resolved path for map/equality comparison, folding
+// case on case-insensitive OSes (macOS and Windows).
+func tidyPathKey(p string) string {
+	p = filepath.Clean(p)
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		return strings.ToLower(p)
+	}
+	return p
+}
+
+// tidySamePath reports whether a and b refer to the same directory/file,
+// handling case-insensitive filesystems and hard links via os.SameFile.
+func tidySamePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b || tidyPathKey(a) == tidyPathKey(b) {
+		return true
+	}
+	fa, errA := os.Stat(a) // #nosec G703 -- comparing resolved local worktree paths
+	fb, errB := os.Stat(b) // #nosec G703 -- comparing resolved local worktree paths
+	if errA == nil && errB == nil {
+		return os.SameFile(fa, fb)
+	}
+	return false
+}
+
+// tidyInside reports whether path is dir or below it, folding case on
+// case-insensitive OSes.
+func tidyInside(path, dir string) bool {
+	if path == "" || dir == "" {
+		return false
+	}
+	return inside(tidyPathKey(path), tidyPathKey(dir))
+}
+
+// tidyGitCommonDir returns the canonical absolute --git-common-dir for dir,
+// falling back to older git (<2.31) without --path-format=absolute.
+func tidyGitCommonDir(ctx context.Context, dir string) (string, error) {
+	out, err := tidyGit(ctx, dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err == nil && out != "" {
+		return tidyReal(out), nil
+	}
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	out, err = tidyGit(ctx, dir, "rev-parse", "--git-common-dir")
+	if err != nil || out == "" {
+		return "", err
+	}
+	if !filepath.IsAbs(out) {
+		out = filepath.Join(dir, out)
+	}
+	return tidyReal(out), nil
+}
+
+func tidyCurrentCheckout(ctx context.Context, cwd string) tidyHere {
+	if cwd == "" {
+		return tidyHere{}
+	}
+	here := tidyHere{cwd: tidyReal(cwd)}
+	pctx, cancel := context.WithTimeout(ctx, tidyAllProbeTimeout)
+	defer cancel()
+
+	if top, err := tidyGit(pctx, cwd, "rev-parse", "--show-toplevel"); err == nil && top != "" {
+		here.top = tidyReal(top)
+	} else if gd, err := tidyGit(pctx, cwd, "rev-parse", "--absolute-git-dir"); err == nil && gd != "" {
+		// If cwd is inside <common>/worktrees/<name>, git writes a "gitdir"
+		// file there pointing back to <worktree>/.git.
+		if b, rerr := os.ReadFile(filepath.Join(gd, "gitdir")); rerr == nil { // #nosec G304 G703 -- reading git's own worktree gitdir pointer
+			wtDotGit := strings.TrimSpace(string(b))
+			if wtDotGit != "" {
+				if !filepath.IsAbs(wtDotGit) {
+					wtDotGit = filepath.Join(gd, wtDotGit)
+				}
+				here.top = tidyReal(filepath.Dir(wtDotGit))
+			}
+		}
+	}
+	if common, err := tidyGitCommonDir(pctx, cwd); err == nil && common != "" {
+		here.common = common
+	}
+	if here.top != "" {
+		here.branch, _ = tidyGit(pctx, here.top, "symbolic-ref", "-q", "--short", "HEAD")
+	}
+	return here
+}
+
+type tidyRepoCollector struct {
+	seen      map[string]bool
+	repos     []tidyDiscoveredRepo
+	skipCache string
+	home      string
+	tmpDir    string
+}
+
+type tidyAddOpts struct {
+	skipRunnerCache bool
+	keepBrokenDir   bool
+}
+
+func newTidyRepoCollector() *tidyRepoCollector {
+	home, _ := os.UserHomeDir()
+	if home != "" {
+		home = tidyReal(home)
+	}
+	skipCache := ""
+	if cache, err := os.UserCacheDir(); err == nil && cache != "" {
+		skipCache = tidyReal(filepath.Join(cache, "waypoint", "runner"))
+	}
+	tmpDir := ""
+	if t := os.TempDir(); t != "" {
+		tmpDir = tidyReal(t)
+	}
+	return &tidyRepoCollector{
+		seen:      map[string]bool{},
+		skipCache: skipCache,
+		home:      home,
+		tmpDir:    tmpDir,
+	}
+}
+
+// isBareGitDir reports whether dir looks like a bare git repository directory
+// (HEAD file plus objects/ and refs/ directories).
+func isBareGitDir(dir string) bool {
+	fi, err := os.Stat(filepath.Join(dir, "HEAD")) // #nosec G703 -- checking candidate local git dir
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	return dirExists(filepath.Join(dir, "objects")) && dirExists(filepath.Join(dir, "refs"))
+}
+
+// fastGitCommonDir inspects dir/.git without spawning git for standard
+// checkouts and linked worktrees. Returns a normalized path key when certain
+// and "" otherwise so the caller falls back to git rev-parse.
+func fastGitCommonDir(dir string) string {
+	dotGit := filepath.Join(dir, ".git")
+	fi, err := os.Lstat(dotGit) // #nosec G703 -- inspecting discovered local checkout
+	if err != nil {
+		return ""
+	}
+	if fi.IsDir() {
+		if _, err := os.Stat(filepath.Join(dotGit, "HEAD")); err == nil { // #nosec G703 -- checking .git/HEAD inside local checkout
+			return tidyPathKey(tidyReal(dotGit))
+		}
+		return ""
+	}
+	if !fi.Mode().IsRegular() {
+		return ""
+	}
+	f, err := os.Open(dotGit) // #nosec G304 G703 -- reading .git gitfile inside discovered local worktree
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	buf, err := io.ReadAll(io.LimitReader(f, 4096))
+	if err != nil {
+		return ""
+	}
+	line, _, _ := strings.Cut(string(buf), "\n")
+	gd, ok := strings.CutPrefix(strings.TrimSpace(line), "gitdir:")
+	if !ok {
+		return ""
+	}
+	gd = strings.TrimSpace(gd)
+	if !filepath.IsAbs(gd) {
+		return ""
+	}
+	wtDir := filepath.Dir(gd)
+	if filepath.Base(wtDir) != "worktrees" {
+		return ""
+	}
+	if _, err := os.Stat(filepath.Join(gd, "commondir")); err != nil { // #nosec G703 -- verifying git worktree admin dir
+		return ""
+	}
+	return tidyPathKey(tidyReal(filepath.Dir(wtDir)))
+}
+
+func (rc *tidyRepoCollector) addPath(ctx context.Context, p string, opts tidyAddOpts) {
+	if p == "" {
+		return
+	}
+	fi, err := os.Stat(p) // #nosec G703 -- checking candidate local repository path
+	if err != nil || !fi.IsDir() {
+		return
+	}
+	// State entries (e.g. c.state.Tidy) store --git-common-dir paths like
+	// /repo/.git; prefer the parent checkout when present, falling back to p
+	// if p itself is a standalone git dir named .git.
+	orig := p
+	if filepath.Base(p) == ".git" && dirExists(filepath.Dir(p)) {
+		p = filepath.Dir(p)
+	}
+	if fast := fastGitCommonDir(p); fast != "" && rc.seen[fast] {
+		return
+	}
+	pctx, cancel := context.WithTimeout(ctx, tidyAllProbeTimeout)
+	defer cancel()
+
+	common, err := tidyGitCommonDir(pctx, p)
+	if (err != nil || common == "") && p != orig {
+		p = orig
+		common, err = tidyGitCommonDir(pctx, p)
+	}
+	if err != nil || common == "" {
+		// If a walked directory has a .git directory of its own that git cannot
+		// parse (corrupt/unreadable), still include it so the sweep reports a
+		// per-repo error instead of silently hiding it.
+		if opts.keepBrokenDir {
+			dotGit := filepath.Join(p, ".git")
+			if gfi, gerr := os.Lstat(dotGit); gerr == nil && gfi.IsDir() { // #nosec G703 -- checking broken .git dir
+				commonPath := tidyReal(dotGit)
+				key := tidyPathKey(commonPath)
+				if !rc.seen[key] {
+					rc.seen[key] = true
+					realP := tidyReal(p)
+					rc.repos = append(rc.repos, tidyDiscoveredRepo{
+						CommonDir: commonPath,
+						Root:      realP,
+						ScanDir:   realP,
+						InfoDir:   realP,
+					})
+				}
+			}
+		}
+		return
+	}
+	if opts.skipRunnerCache && rc.skipCache != "" && tidyInside(common, rc.skipCache) {
+		return
+	}
+	key := tidyPathKey(common)
+	if rc.seen[key] {
+		return
+	}
+	rc.seen[key] = true
+
+	wtOut, err := tidyGit(pctx, p, "worktree", "list", "--porcelain")
+	if err != nil {
+		realP := tidyReal(p)
+		rc.repos = append(rc.repos, tidyDiscoveredRepo{
+			CommonDir: common,
+			Root:      realP,
+			ScanDir:   realP,
+			InfoDir:   realP,
+		})
+		return
+	}
+	wts := parseWorktrees(wtOut)
+	if len(wts) == 0 {
+		realP := tidyReal(p)
+		rc.repos = append(rc.repos, tidyDiscoveredRepo{
+			CommonDir: common,
+			Root:      realP,
+			ScanDir:   realP,
+			InfoDir:   realP,
+		})
+		return
+	}
+	if !wts[0].bare {
+		root := tidyReal(wts[0].path)
+		scanDir := root
+		infoDir := root
+		if !dirExists(scanDir) {
+			// Main checkout is missing (e.g. moved --separate-git-dir repo):
+			// run git in the common dir so tidyApply never deletes its own ScanDir.
+			scanDir = common
+			infoDir = tidyReal(p)
+		}
+		rc.repos = append(rc.repos, tidyDiscoveredRepo{
+			CommonDir: common,
+			Root:      root,
+			ScanDir:   scanDir,
+			InfoDir:   infoDir,
+		})
+		return
+	}
+	// Bare repository: only include if it has at least one existing non-bare
+	// linked worktree (skip pure bare mirrors like origin.git).
+	infoDir := ""
+	for _, w := range wts[1:] {
+		if !w.bare && !w.prunable && dirExists(w.path) {
+			infoDir = tidyReal(w.path)
+			break
+		}
+	}
+	if infoDir == "" {
+		return
+	}
+	bareRoot := tidyReal(wts[0].path)
+	rc.repos = append(rc.repos, tidyDiscoveredRepo{
+		CommonDir: common,
+		Root:      bareRoot,
+		ScanDir:   bareRoot,
+		InfoDir:   infoDir,
+		Bare:      true,
+	})
+}
+
+func walkRelDepth(root, path string) int {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == "." {
+		return 0
+	}
+	return strings.Count(rel, string(filepath.Separator)) + 1
+}
+
+func (rc *tidyRepoCollector) walkRoot(ctx context.Context, root string, maxDepth int, opts tidyAddOpts) {
+	root = tidyReal(root)
+	if !dirExists(root) {
+		return
+	}
+	// If root itself is a git repo (regular, linked worktree, or bare), handle
+	// it directly without descending into its source tree or git objects.
+	if _, err := os.Lstat(filepath.Join(root, ".git")); err == nil || isBareGitDir(root) { // #nosec G703 -- checking root/.git
+		rc.addPath(ctx, root, opts)
+		return
+	}
+	// #nosec G703 -- walking local project roots configured or passed by the user
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		depth := walkRelDepth(root, path)
+		if depth > maxDepth {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Type()&fs.ModeSymlink != 0 && !strings.HasPrefix(d.Name(), ".") {
+			if _, serr := os.Stat(filepath.Join(path, ".git")); serr == nil || isBareGitDir(path) { // #nosec G703 -- checking symlinked local project checkout
+				rc.addPath(ctx, path, opts)
+			}
+			return nil
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		if path != root {
+			switch d.Name() {
+			case ".git", "node_modules", ".cache", ".venv", "venv", "__pycache__", "vendor", "dist", "target", ".claude":
+				return filepath.SkipDir
+			}
+			// If walking $HOME itself (e.g. WAYPOINT_RUNNER_ALLOW=~ or wp tidy --all ~),
+			// skip top-level dot-directories (.oh-my-zsh, .nvm, .cargo, .local, ...)
+			// and non-project home folders (Downloads, Desktop, Library, ...).
+			if rc.home != "" && tidySamePath(filepath.Dir(path), rc.home) {
+				if strings.HasPrefix(d.Name(), ".") || homeSkip[strings.ToLower(d.Name())] {
+					return filepath.SkipDir
+				}
+			}
+		}
+		if _, gerr := os.Lstat(filepath.Join(path, ".git")); gerr == nil || isBareGitDir(path) { // #nosec G703 -- checking .git in walked local root
+			rc.addPath(ctx, path, opts)
+			return filepath.SkipDir
+		}
+		return nil
+	})
+}
+
+func isHomeHiddenDir(dir, home string) bool {
+	if home == "" || !tidyInside(dir, home) {
+		return false
+	}
+	rel, err := filepath.Rel(tidyPathKey(home), tidyPathKey(dir))
+	if err != nil || rel == "." {
+		return false
+	}
+	first := strings.Split(rel, string(filepath.Separator))[0]
+	return strings.HasPrefix(first, ".")
+}
+
+func isEphemeralTmp(dir, home, tmpDir string) bool {
+	if tmpDir == "" || !tidyInside(dir, tmpDir) {
+		return false
+	}
+	// Tests commonly place fake HOME directories under t.TempDir(); keep paths
+	// inside home so test fixtures work naturally.
+	if home != "" && tidyInside(dir, home) {
+		return false
+	}
+	return true
+}
+
+func expandHomeDir(d, home string) string {
+	if home == "" {
+		return d
+	}
+	if d == "~" {
+		return home
+	}
+	if strings.HasPrefix(d, "~/") || strings.HasPrefix(d, `~\`) {
+		return filepath.Join(home, d[2:])
+	}
+	return d
+}
+
+// tidyDiscoverRepos finds local project clones and deduplicates them by
+// resolved --git-common-dir. When explicitDirs is non-empty, only repositories
+// at or below those directories are discovered.
+func tidyDiscoverRepos(ctx context.Context, c *cli, cwd string, explicitDirs []string) []tidyDiscoveredRepo {
+	rc := newTidyRepoCollector()
+
+	if len(explicitDirs) > 0 {
+		opts := tidyAddOpts{keepBrokenDir: true}
+		for _, d := range explicitDirs {
+			d = expandHomeDir(d, rc.home)
+			abs, err := filepath.Abs(d)
+			if err != nil {
+				continue
+			}
+			rc.walkRoot(ctx, tidyReal(abs), tidyAllWalkDepth, opts)
+		}
+		sort.Slice(rc.repos, func(i, j int) bool { return rc.repos[i].Root < rc.repos[j].Root })
+		return rc.repos
+	}
+
+	autoOpts := tidyAddOpts{skipRunnerCache: true, keepBrokenDir: true}
+	wtOpts := tidyAddOpts{skipRunnerCache: true}
+
+	// 1. Current working directory (if inside a git repo).
+	if cwd != "" {
+		rc.addPath(ctx, cwd, tidyAddOpts{})
+	}
+
+	// 2. Waypoint runner allowed project roots (WAYPOINT_RUNNER_ALLOW overrides
+	// c.state.Runner.Allow, matching wp kit sync --all), falling back to Claude
+	// Code work roots when no project root is configured/walked.
+	var allowRoots []string
+	if env := os.Getenv("WAYPOINT_RUNNER_ALLOW"); env != "" {
+		allowRoots = filepath.SplitList(env)
+	} else if c != nil && c.state.Runner != nil {
+		allowRoots = c.state.Runner.Allow
+	}
+	t3Worktrees := ""
+	if rc.home != "" {
+		t3Worktrees = tidyReal(filepath.Join(rc.home, ".t3", "worktrees"))
+	}
+	walkedAnyAllow := false
+	if len(allowRoots) > 0 {
+		seenRoots := map[string]bool{}
+		for _, raw := range allowRoots {
+			if raw == "" {
+				continue
+			}
+			abs, err := filepath.Abs(expandHomeDir(raw, rc.home))
+			if err != nil {
+				continue
+			}
+			real := tidyReal(abs)
+			rkey := tidyPathKey(real)
+			if seenRoots[rkey] || !dirExists(real) || filepath.Dir(real) == real {
+				continue
+			}
+			seenRoots[rkey] = true
+			if rc.skipCache != "" && tidyInside(real, rc.skipCache) {
+				continue
+			}
+			// Handled specifically in step 3 at depth 2 with worktree rules.
+			if t3Worktrees != "" && tidyInside(real, t3Worktrees) {
+				continue
+			}
+			// Skip walking hidden harness config dirs under $HOME (e.g. ~/.claude,
+			// ~/.gemini/config) which can hold tens of thousands of session files
+			// and temporary plugin caches rather than project clones.
+			if isHomeHiddenDir(real, rc.home) {
+				if _, err := os.Lstat(filepath.Join(real, ".git")); err == nil { // #nosec G703 -- checking direct repo at allowed dir
+					rc.addPath(ctx, real, wtOpts)
+				}
+				continue
+			}
+			walkedAnyAllow = true
+			rc.walkRoot(ctx, real, tidyAllWalkDepth, autoOpts)
+		}
+	}
+	if !walkedAnyAllow && rc.home != "" {
+		for _, r := range claudeWorkRoots(claudeDir(""), rc.home) {
+			rc.walkRoot(ctx, r, tidyAllWalkDepth, autoOpts)
+		}
+	}
+
+	// 3. Common worktree roots (~/.t3/worktrees/*) resolved back to their main
+	// repository common-dir.
+	if t3Worktrees != "" && dirExists(t3Worktrees) {
+		rc.walkRoot(ctx, t3Worktrees, tidyAllWorktreesWalkDepth, wtOpts)
+	}
+
+	// 4. Repositories previously recorded in Waypoint's local state.
+	if c != nil {
+		addState := func(p string) {
+			if p == "" || !filepath.IsAbs(p) || !dirExists(p) {
+				return
+			}
+			real := tidyReal(p)
+			if rc.skipCache != "" && tidyInside(real, rc.skipCache) {
+				return
+			}
+			if isEphemeralTmp(real, rc.home, rc.tmpDir) {
+				return
+			}
+			rc.addPath(ctx, real, wtOpts)
+		}
+		for _, k := range tidyMapKeys(c.state.Tidy) {
+			addState(k)
+		}
+		for _, k := range tidyMapKeys(c.state.Claims) {
+			addState(k)
+			if cl := c.state.Claims[k]; cl != nil && cl.Top != "" {
+				addState(cl.Top)
+			}
+		}
+		for _, k := range tidyMapKeys(c.state.Kit) {
+			addState(k)
+		}
+	}
+
+	sort.Slice(rc.repos, func(i, j int) bool { return rc.repos[i].Root < rc.repos[j].Root })
+	return rc.repos
+}
+
+func tidyMapKeys[V any](m map[string]V) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// tidyRepoSlug reads the repository's owner/name slug from its git remote
+// using a context-bounded git call (works on both regular and bare repos).
+func tidyRepoSlug(ctx context.Context, dir string) string {
+	remote, err := tidyGit(ctx, dir, "remote", "get-url", "origin")
+	if err != nil || remote == "" {
+		if out, rerr := tidyGit(ctx, dir, "remote"); rerr == nil {
+			if first := strings.Fields(out); len(first) > 0 && codeindex.CheckRef(first[0]) == nil {
+				remote, _ = tidyGit(ctx, dir, "remote", "get-url", first[0])
+			}
+		}
+	}
+	if remote == "" {
+		return ""
+	}
+	if r, err := repoFromRemote(remote); err == nil {
+		return r
+	}
+	return ""
+}
+
+// tidyHasMirrorFetchRefspec reports whether any configured remote.*.fetch
+// refspec writes directly into refs/heads/ (mirror-style refspec where
+// `git fetch --prune` would delete unpushed local branches).
+func tidyHasMirrorFetchRefspec(ctx context.Context, dir string) bool {
+	out, err := tidyGit(ctx, dir, "config", "--get-regexp", `^remote\..*\.fetch$`)
+	if err != nil || out == "" {
+		return false
+	}
+	for _, line := range strings.Split(out, "\n") {
+		_, spec, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if !ok {
+			continue
+		}
+		_, dst, hasColon := strings.Cut(strings.TrimSpace(spec), ":")
+		if !hasColon {
+			continue
+		}
+		dst = strings.TrimSpace(dst)
+		if dst == "refs/heads/*" || strings.HasPrefix(dst, "refs/heads/") || dst == "refs/*" {
+			return true
+		}
+	}
+	return false
+}
+
+func tidyApplyOutcome(rep *tidyReport) (removed, failed int) {
+	if rep == nil {
+		return 0, 0
+	}
+	for _, r := range rep.Rows {
+		if r.Verdict != tidyRemovable || r.Action == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(r.Action, "failed:"):
+			failed++
+		case strings.HasPrefix(r.Action, "kept:"):
+			// Safely skipped due to a concurrent change (e.g. moved branch or
+			// live lock), not a failure.
+		default:
+			removed++
+			if strings.Contains(r.Action, "branch failed:") {
+				failed++
+			}
+		}
+	}
+	return removed, failed
+}
+
+func isTransportErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne)
+}
+
+func tidyAllApplyHint(dirs []string, o tidyAllOpts) string {
+	parts := []string{"wp", "tidy", "--all", "--apply"}
+	if o.worktrees && !o.branches {
+		parts = append(parts, "--worktrees-only")
+	} else if o.branches && !o.worktrees {
+		parts = append(parts, "--branches-only")
+	}
+	if slices.ContainsFunc(dirs, func(d string) bool { return strings.HasPrefix(d, "-") }) {
+		parts = append(parts, "--")
+	}
+	for _, d := range dirs {
+		if strings.ContainsAny(d, " \t\n\r'\"\\$`!&|;()<>*?[]{}#") {
+			parts = append(parts, "'"+strings.ReplaceAll(d, "'", `'\''`)+"'")
+		} else {
+			parts = append(parts, d)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func (c *cli) cmdTidyAll(dirs []string, o tidyAllOpts) error {
+	home, _ := os.UserHomeDir()
+	for _, d := range dirs {
+		expanded := expandHomeDir(d, home)
+		if !dirExists(expanded) {
+			return c.usage("wp tidy --all: no folder %s", d)
+		}
+		if abs, err := filepath.Abs(expanded); err == nil {
+			if real := tidyReal(abs); filepath.Dir(real) == real {
+				return c.usage("wp tidy --all: %s is the whole disk; pass a projects folder instead", d)
+			}
+		}
+	}
+	ctx := context.Background()
+	cwd, _ := os.Getwd()
+	here := tidyCurrentCheckout(ctx, cwd)
+	repos := tidyDiscoverRepos(ctx, c, cwd, dirs)
+
+	activeStage := c.tidyActiveStage()
+
+	res := &tidyAllReport{
+		Applied: o.apply,
+		Repos:   make([]*tidyAllRepoReport, 0, len(repos)),
+		Totals: tidyAllTotals{
+			Repos:  len(repos),
+			Counts: map[string]int{},
+		},
+	}
+
+	loggedIn := c.server() != "" && c.token() != ""
+	var globalPRErr error
+	if !loggedIn {
+		globalPRErr = errors.New("not logged in to Waypoint")
+		if len(repos) > 0 {
+			res.Notes = append(res.Notes, "Waypoint's merged pull requests unavailable (not logged in to Waypoint): squash and rebase merges aren't recognised")
+		}
+	}
+
+	type prEntry struct {
+		prs []tidyPR
+		err error
+	}
+	prCache := map[string]prEntry{}
+	mergedFor := func(slug string) ([]tidyPR, error, bool) {
+		if globalPRErr != nil {
+			return nil, globalPRErr, true
+		}
+		if slug == "" {
+			return nil, errors.New("the repo has no remote Waypoint can match"), false
+		}
+		key := strings.ToLower(slug)
+		if hit, ok := prCache[key]; ok {
+			return hit.prs, hit.err, false
+		}
+		prs, err := c.tidyMergedPRs(slug)
+		if isTransportErr(err) {
+			globalPRErr = err
+			res.Notes = append(res.Notes, "Waypoint's merged pull requests unavailable ("+err.Error()+"): squash and rebase merges aren't recognised")
+			return nil, err, true
+		}
+		prCache[key] = prEntry{prs: prs, err: err}
+		return prs, err, false
+	}
+
+	for _, target := range repos {
+		rr := &tidyAllRepoReport{
+			Root:   target.Root,
+			Common: target.CommonDir,
+		}
+		sctx, scancel := context.WithTimeout(ctx, tidyAllScanTimeout)
+		var notes []string
+		if o.apply {
+			if target.Bare || tidyHasMirrorFetchRefspec(sctx, target.ScanDir) {
+				notes = append(notes, "skipped fetch --prune (bare or mirror-refspec repository); judging by local refs as they are")
+			} else {
+				fctx, fcancel := context.WithTimeout(sctx, tidyAllFetchTimeout)
+				if _, err := tidyGit(fctx, target.ScanDir, "fetch", "--prune", "--quiet"); err != nil {
+					notes = append(notes, "fetch --prune failed ("+err.Error()+"); judging by the refs as they are")
+				}
+				fcancel()
+			}
+		}
+
+		slug := tidyRepoSlug(sctx, target.InfoDir)
+		rr.Repo = slug
+		merged, perr, globalNote := mergedFor(slug)
+
+		// Capture tidyNow per repo after fetch --prune so worktrees created
+		// while earlier repos fetched never get a negative reflog age, and
+		// refresh procCwds lazily per repo via a fresh tidySessionEnded closure.
+		scanOpts := tidyOpts{
+			worktrees:    o.worktrees,
+			branches:     o.branches,
+			now:          tidyNow(),
+			sessionEnded: c.tidySessionEnded(),
+			activeStage:  activeStage,
+			hereChecked:  true,
+			hereTop:      here.top,
+			hereCwd:      here.cwd,
+		}
+		if here.common != "" && tidySamePath(here.common, target.CommonDir) {
+			scanOpts.hereBranch = here.branch
+		}
+
+		rep, err := tidyScan(sctx, target.ScanDir, merged, scanOpts)
+		if err != nil {
+			scancel()
+			rr.Error = err.Error()
+			res.Totals.Errors++
+			res.Repos = append(res.Repos, rr)
+			continue
+		}
+		rep.Repo = slug
+		if len(notes) > 0 {
+			rep.Notes = append(notes, rep.Notes...)
+		}
+		if perr != nil && !globalNote {
+			rep.Notes = append(rep.Notes, "Waypoint's merged pull requests unavailable ("+perr.Error()+"): squash and rebase merges aren't recognised")
+		}
+		scancel()
+
+		var applyErr error
+		if o.apply {
+			actx, acancel := context.WithTimeout(ctx, tidyAllApplyTimeout)
+			tidyApply(actx, target.ScanDir, rep, scanOpts)
+			rr.Removed, rr.Failed = tidyApplyOutcome(rep)
+			res.Totals.Removed += rr.Removed
+			res.Totals.Failed += rr.Failed
+			applyErr = actx.Err()
+			acancel()
+			if applyErr != nil {
+				rr.Error = "apply timed out: " + applyErr.Error()
+				res.Totals.Errors++
+			}
+		}
+		if !target.Bare && applyErr == nil {
+			bctx, bcancel := context.WithTimeout(ctx, tidyAllProbeTimeout)
+			if n := worktreesBeside(bctx, target.ScanDir, rep); n > 0 {
+				rep.Notes = append(rep.Notes, fmt.Sprintf("%d kept worktree(s) sit beside the main checkout: `wp worktree move` puts them under .claude/worktrees/ with their work (WP-563)", n))
+			}
+			bcancel()
+		}
+
+		rr.Report = rep
+		for k, v := range rep.Counts {
+			res.Totals.Counts[k] += v
+		}
+		res.Repos = append(res.Repos, rr)
+	}
+
+	if c.asJSON {
+		if err := c.emitValue(res); err != nil {
+			return err
+		}
+	} else {
+		c.println(tidyAllText(res, o.verbose, tidyAllApplyHint(dirs, o)))
+	}
+	if res.Totals.Errors > 0 || res.Totals.Failed > 0 {
+		return exitCode(1)
+	}
+	return nil
+}
+
+func pluralRepo(n int) string {
+	if n == 1 {
+		return "1 repository"
+	}
+	return fmt.Sprintf("%d repositories", n)
+}
+
+func tidyAllRepoCounts(rr *tidyAllRepoReport, applied bool) string {
+	var parts []string
+	if applied {
+		switch {
+		case rr.Removed > 0 && rr.Failed > 0:
+			parts = append(parts, fmt.Sprintf("%d removed", rr.Removed), fmt.Sprintf("%d failed", rr.Failed))
+		case rr.Removed > 0:
+			parts = append(parts, fmt.Sprintf("%d removed", rr.Removed))
+		case rr.Failed > 0:
+			parts = append(parts, fmt.Sprintf("%d failed", rr.Failed))
+		default:
+			parts = append(parts, "0 removable")
+		}
+	} else {
+		parts = append(parts, fmt.Sprintf("%d removable", rr.Report.Counts[tidyRemovable]))
+	}
+	for _, v := range []string{tidyKeep, tidyStale, tidyProtected} {
+		if n := rr.Report.Counts[v]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", n, v))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// tidyAllText formats the per-repo and aggregate summary for wp tidy --all.
+func tidyAllText(res *tidyAllReport, verbose bool, applyCmd string) string {
+	if len(res.Repos) == 0 {
+		return "No local git repositories found."
+	}
+	var b strings.Builder
+	for _, rr := range res.Repos {
+		label := rr.Root
+		if rr.Repo != "" {
+			label = rr.Repo + " (" + rr.Root + ")"
+		}
+		if rr.Error != "" && rr.Report == nil {
+			fmt.Fprintf(&b, "%s: error: %s\n", label, rr.Error)
+			continue
+		}
+		rep := rr.Report
+		var showRows []*tidyRow
+		if verbose {
+			showRows = rep.Rows
+		} else {
+			for _, r := range rep.Rows {
+				if r.Verdict == tidyRemovable {
+					showRows = append(showRows, r)
+				}
+			}
+		}
+		counts := tidyAllRepoCounts(rr, res.Applied)
+		if !verbose && len(showRows) == 0 && len(rep.Notes) == 0 && rr.Error == "" {
+			fmt.Fprintf(&b, "%s: %s (default branch: %s)\n", label, counts, rep.Default)
+			continue
+		}
+		b.WriteString(label + "\n")
+		displayed := showRows
+		if !verbose && !res.Applied && len(displayed) > tidyRowCap {
+			displayed = displayed[:tidyRowCap]
+		}
+		w := 0
+		for _, r := range displayed {
+			w = max(w, len(r.name()))
+		}
+		w = min(w, 60)
+		for _, r := range displayed {
+			fmt.Fprintf(&b, "  %-9s %-8s %-*s  %s", strings.ToUpper(r.Verdict), r.Kind, w, r.name(), r.Reason)
+			if r.Action != "" {
+				fmt.Fprintf(&b, "  -> %s", r.Action)
+			}
+			b.WriteString("\n")
+		}
+		if len(displayed) < len(showRows) {
+			fmt.Fprintf(&b, "  +%d more (-v)\n", len(showRows)-len(displayed))
+		}
+		fmt.Fprintf(&b, "  %s (default branch: %s)\n", counts, rep.Default)
+		if rr.Error != "" {
+			b.WriteString("  error: " + rr.Error + "\n")
+		}
+		for _, n := range rep.Notes {
+			b.WriteString("  note: " + n + "\n")
+		}
+	}
+
+	t := res.Totals
+	var totalParts []string
+	if res.Applied {
+		totalParts = append(totalParts, fmt.Sprintf("%d removed", t.Removed))
+		if t.Failed > 0 {
+			totalParts = append(totalParts, fmt.Sprintf("%d failed", t.Failed))
+		}
+	} else {
+		totalParts = append(totalParts, fmt.Sprintf("%d removable", t.Counts[tidyRemovable]))
+	}
+	for _, v := range []string{tidyKeep, tidyStale, tidyProtected} {
+		if n := t.Counts[v]; n > 0 {
+			totalParts = append(totalParts, fmt.Sprintf("%d %s", n, v))
+		}
+	}
+	if t.Errors > 0 {
+		totalParts = append(totalParts, plural1(t.Errors, "error"))
+	}
+	fmt.Fprintf(&b, "\nTotal across %s: %s.\n", pluralRepo(t.Repos), strings.Join(totalParts, ", "))
+	for _, n := range res.Notes {
+		b.WriteString("note: " + n + "\n")
+	}
+	if !res.Applied && t.Counts[tidyRemovable] > 0 {
+		if applyCmd == "" {
+			applyCmd = "wp tidy --all --apply"
+		}
+		b.WriteString("Remove the removable ones: " + applyCmd + "\n")
+	}
+	return strings.TrimRight(b.String(), "\n")
+}
