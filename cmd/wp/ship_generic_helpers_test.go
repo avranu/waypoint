@@ -133,16 +133,22 @@ func TestCheckoutClaimsKeysGuards(t *testing.T) {
 	c := &cli{
 		state: State{
 			Claims: map[string]*claim{
-				"/repo/wt-a/sub": {Key: "WP-1", Checked: true, Top: "/repo/wt-a", Branch: "t3/work-a", ClaimedAt: now},
-				"/repo/wt-b":     {Key: "WP-2", Also: []string{"WP-3"}, Checked: true, Top: "/repo/wt-b", Branch: "t3/multi", ClaimedAt: now},
-				"/repo/wt-main":  {Key: "WP-5", Checked: true, Top: "/repo/wt-main", Branch: "main", ClaimedAt: now},
-				"/repo/wt-stale": {Key: "WP-4", Checked: true, Top: "/repo/wt-stale", Branch: "t3/stale", ClaimedAt: now.Add(-claimMaxAge - time.Minute)},
+				"/repo/wt-a/sub":  {Key: "WP-1", Checked: true, Top: "/repo/wt-a", Branch: "t3/work-a", ClaimedAt: now},
+				"/repo/wt-a":      {Key: "WP-6", Checked: true, Top: "/repo/wt-a", Branch: "t3/work-b", ClaimedAt: now},
+				"/repo/wt-b":      {Key: "WP-2", Also: []string{"WP-3"}, Checked: true, Top: "/repo/wt-b", Branch: "t3/multi", ClaimedAt: now},
+				"/repo/wt-main":   {Key: "WP-5", Checked: true, Top: "/repo/wt-main", Branch: "main", ClaimedAt: now},
+				"/repo/wt-legacy": {Key: "WP-7", Checked: true, Top: "/repo/wt-legacy", Branch: "", ClaimedAt: now},
+				"/repo/wt-stale":  {Key: "WP-4", Checked: true, Top: "/repo/wt-stale", Branch: "t3/stale", ClaimedAt: now.Add(-claimMaxAge - time.Minute)},
 			},
 		},
 	}
-	// Exact match in same checkout + same branch (including subdir claim).
+	// Exact match in same checkout + same branch (including subdir claim),
+	// even when another directory in the same checkout holds a claim for another branch (3573.2).
 	if !c.checkoutClaimsKeys("/repo/wt-a", "t3/work-a", []string{"WP-1"}) {
-		t.Error("expected match for fresh subdir claim on same branch")
+		t.Error("expected match for fresh subdir claim on same branch despite claim on another branch")
+	}
+	if !c.checkoutClaimsKeys("/repo/wt-a", "t3/work-b", []string{"WP-6"}) {
+		t.Error("expected match for root claim on t3/work-b despite subdir claim on t3/work-a")
 	}
 	// Switched branch rejects leftover claim from another feature branch.
 	if c.checkoutClaimsKeys("/repo/wt-a", "t3/other", []string{"WP-1"}) {
@@ -151,6 +157,10 @@ func TestCheckoutClaimsKeysGuards(t *testing.T) {
 	// Claim taken on default branch ("main") must not match an unrelated later branch.
 	if c.checkoutClaimsKeys("/repo/wt-main", "t3/unrelated", []string{"WP-5"}) {
 		t.Error("claim taken on main must not match a different branch")
+	}
+	// Legacy claim with empty Branch must not match arbitrary branches (3573.1).
+	if c.checkoutClaimsKeys("/repo/wt-legacy", "t3/anything", []string{"WP-7"}) {
+		t.Error("claim with empty Branch must not match later branches")
 	}
 	// Multi-key claim on the same branch matches exact set, rejects subset.
 	if !c.checkoutClaimsKeys("/repo/wt-b", "t3/multi", []string{"WP-2", "WP-3"}) {

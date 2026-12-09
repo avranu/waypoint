@@ -333,10 +333,12 @@ func (c *cli) codeToShip(f prOpenFlags, keys []string) (bool, error) {
 }
 
 // isRealTask reports whether cand exists as a task visible to this caller on
-// the server, so foreign-project task keys (e.g. JH-12) disqualify a branch
-// while technical dash-number tokens (e.g. UTF-8, HTTP-2, SHA-256) do not
-// (WP-2259). Any non-404 error (including 403 when a token lacks issues:read)
-// fails closed rather than guessing.
+// the server, so visible foreign-project task keys (e.g. JH-12) disqualify a
+// branch while technical dash-number tokens (e.g. UTF-8, HTTP-2, SHA-256) do
+// not (WP-2259). Tasks in projects where the caller has RoleNone return 404 by
+// design (internal/core/issues.go) and cannot be distinguished from absent
+// keys client-side. Any non-404 error (including 403 when a token lacks
+// issues:read) fails closed rather than guessing.
 func (c *cli) isRealTask(cand string) (bool, error) {
 	if c == nil || c.server() == "" {
 		return false, nil
@@ -351,14 +353,14 @@ func (c *cli) isRealTask(cand string) (bool, error) {
 }
 
 // ownCommitSubjects lists the subjects of non-merge commits on HEAD beyond
-// base that do not belong to any stacked parent branch on HEAD's first-parent
-// line. Merge commits are excluded (--no-merges) while merged-in side-branch
-// commits (including pushed side branches merged with --no-ff) remain visible
-// so another task's branch merged into HEAD cannot bypass the other-task check
-// (WP-665, WP-2259).
+// base that do not belong to any branch HEAD is stacked on (matching openPR's
+// stackedOn exclusion in cmd/wp/pr_open.go, where stacked parent branches
+// become the pull request's base instead of shipping into main). Merge commits
+// are excluded (--no-merges) while unpushed merged-in side-branch commits
+// remain visible so they cannot bypass the other-task check (WP-665, WP-2259).
 func ownCommitSubjects(base, branch string) []string {
 	args := []string{"log", "--no-merges", "--format=%s", base + "..HEAD"}
-	if not := firstParentStacked(base, branch); len(not) > 0 {
+	if not := stackedOn(base, branch); len(not) > 0 {
 		args = append(append(args, "--not"), not...)
 	}
 	out, err := localGit(args...)
@@ -366,32 +368,6 @@ func ownCommitSubjects(base, branch string) []string {
 		return nil
 	}
 	return strings.Split(strings.TrimSpace(out), "\n")
-}
-
-// firstParentStacked filters stackedOn(base, branch) to refs whose tip lies on
-// HEAD's --first-parent line (true stacked parents), excluding pushed side
-// branches that were merged into HEAD via a second parent (WP-2259).
-func firstParentStacked(base, branch string) []string {
-	refs := stackedOn(base, branch)
-	if len(refs) == 0 {
-		return nil
-	}
-	out, err := localGit("rev-list", "--first-parent", "HEAD")
-	if err != nil {
-		return refs
-	}
-	line := map[string]bool{}
-	for _, h := range strings.Fields(out) {
-		line[h] = true
-	}
-	var outRefs []string
-	for _, r := range refs {
-		tip, err := localGit("rev-parse", "-q", "--verify", r+"^{commit}")
-		if err == nil && line[strings.TrimSpace(tip)] {
-			outRefs = append(outRefs, r)
-		}
-	}
-	return outRefs
 }
 
 // branchNamesOtherTaskWith says whether branch carries a task key outside
@@ -510,10 +486,11 @@ func subjectsNameOtherKeyWith(subjects []string, keys []string, branch string, i
 }
 
 // checkoutClaimsKeys reports whether this git checkout (including claims taken
-// in any subdirectory of top) holds a fresh claim (within claimMaxAge) for the
-// exact set of keys taken on this branch (or without a recorded branch).
+// in any subdirectory of top) holds fresh claims (within claimMaxAge) recorded
+// on this exact branch whose combined keys equal keys. Claims recorded on
+// other branches or without a recorded branch are ignored.
 func (c *cli) checkoutClaimsKeys(top, branch string, keys []string) bool {
-	if top == "" || len(keys) == 0 {
+	if top == "" || branch == "" || len(keys) == 0 {
 		return false
 	}
 	var claimed []string
@@ -524,8 +501,8 @@ func (c *cli) checkoutClaimsKeys(top, branch string, keys []string) bool {
 		if !cl.ClaimedAt.IsZero() && time.Since(cl.ClaimedAt) > claimMaxAge {
 			continue
 		}
-		if cl.Branch != "" && cl.Branch != branch {
-			return false
+		if cl.Branch != branch {
+			continue
 		}
 		claimed = addKeys(claimed, cl.keys()...)
 	}

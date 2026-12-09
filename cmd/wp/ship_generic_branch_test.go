@@ -271,20 +271,19 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 		t.Errorf("mixed branch shipped (+%d opened):\n%s", openedSince(before), out)
 	}
 
-	// 12. Safety: merging a pushed side branch (--no-ff) whose commit names
+	// 12. Safety: merging an unpushed side branch (--no-ff) whose commit names
 	// another task must disqualify the branch from shipping under this task.
 	before = len(fg.created)
 	mergedOther := task("Merged side branch with other task")
 	pushedBranch("t3/mergedother", "My work ("+mergedOther+")")
 	sh(t, dir, "checkout", "-q", "-b", "side-other", "main")
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Fix redirect ("+other+")")
-	sh(t, dir, "push", "-q", "-u", "origin", "side-other")
 	sh(t, dir, "checkout", "-q", "t3/mergedother")
 	sh(t, dir, "merge", "-q", "--no-ff", "-m", "Merge side-other", "side-other")
 	sh(t, dir, "push", "-q")
 	out = e.wp("ship", mergedOther, "-m", "Reviewed")
 	if openedSince(before) != 0 || !isDone(mergedOther) || !strings.Contains(out, "Notice:") {
-		t.Errorf("branch with merged-in pushed other-task commit shipped (+%d opened):\n%s", openedSince(before), out)
+		t.Errorf("branch with merged-in other-task commit shipped (+%d opened):\n%s", openedSince(before), out)
 	}
 
 	// 13. Safety: --no-ship still finishes without shipping or printing Notice.
