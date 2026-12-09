@@ -256,10 +256,10 @@ func sqliteCallerTarget(caller string) string {
 }
 
 // clearStaleProblems auto-clears non-persistent open job_problems entries past
-// retention (max(7d, 2*period + problemGap), excluding server downtime). Using
-// two periods plus problemGap lets slow jobs that fail every first or second
-// run still reach persistence, while clearing one-off stale entries faster than
-// the 4*period recovery gap used for persistent problems. It NEVER clears any
+// retention (max(7d, 4*period), excluding server downtime). Respecting the full
+// 4*period quiet gap ensures slow jobs (e.g., weekly jobs failing up to 21d
+// apart) can still reach persistence per WP-ADR139, while guaranteeing any
+// stale non-persistent entry past retention is cleared. It NEVER clears any
 // persistent problem—whether acknowledged or unacknowledged.
 func clearStaleProblems(ctx context.Context, t *tx, now time.Time) (int64, error) {
 	// #nosec G202 -- persistentSQL is a package constant
@@ -269,10 +269,10 @@ func clearStaleProblems(ctx context.Context, t *tx, now time.Time) (int64, error
 			SELECT p.id FROM job_problems p LEFT JOIN job_health j ON j.name = p.source
 			WHERE p.cleared_at IS NULL
 			AND NOT (`+persistentSQL+`)
-			AND p.last_at + p.away_ms < ?1 - max(?4, 2 * coalesce(j.period_ms, 0) + ?5)
+			AND p.last_at + p.away_ms < ?1 - max(?4, 4 * coalesce(j.period_ms, 0))
 		)`,
 		now.UnixMilli(), problemHold.Milliseconds(), problemMinCount,
-		staleNonPersistentRetention.Milliseconds(), problemGap.Milliseconds())
+		staleNonPersistentRetention.Milliseconds())
 	if err != nil {
 		return 0, err
 	}

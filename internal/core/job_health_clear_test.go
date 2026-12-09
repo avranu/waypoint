@@ -86,14 +86,16 @@ func TestSQLiteWriteLockHoldRecordedAndRecovers(t *testing.T) {
 		t.Fatalf("baseline sqlite problems: %+v %v", ps, err)
 	}
 
-	// Boundary: a sub-2s write transaction must NOT record a hold problem.
-	if err := holdWriteTxForTest(e.ctx, e.s, 150*time.Millisecond); err != nil {
+	// Boundary (3550.2): a 1.6s write transaction (above the 1s slow-statement
+	// log threshold, below the 2s write-lock hold threshold) must NOT record a
+	// hold problem.
+	if err := holdWriteTxForTest(e.ctx, e.s, 1600*time.Millisecond); err != nil {
 		t.Fatal(err)
 	}
 	e.pass(time.Minute)
 	e.s.CheckJobHealth(e.ctx)
 	if ps, err := e.s.JobProblems(e.ctx, e.admin, JobProblemQuery{All: true, Source: sourceSQLite}); err != nil || len(ps) != 0 {
-		t.Fatalf("sub-2s write recorded a hold problem: %+v %v", ps, err)
+		t.Fatalf("1.6s write recorded a hold problem: %+v %v", ps, err)
 	}
 
 	// Hold #1: 2.4s write transaction -> recorded with count 1.
@@ -217,25 +219,28 @@ func TestSQLiteWriteLockWaitRatioRecorded(t *testing.T) {
 		}
 	}
 
-	// Boundary 1: wait below the 500ms floor (200ms over 500ms elapsed) must not fire.
-	contend(200 * time.Millisecond)
+	// Boundary 1 (3550.2): wait below the 500ms floor (~380ms over 500ms
+	// elapsed -> ratio ~0.76 >= 0.25, blocked only by the 500ms floor).
+	contend(380 * time.Millisecond)
 	e.pass(500 * time.Millisecond)
 	e.s.CheckJobHealth(e.ctx)
 	if p := e.problemOf(sourceSQLite, sqliteWriteLockWaitMsg, "writer"); p != nil {
 		t.Fatalf("wait below 500ms floor fired: %+v", p)
 	}
 
-	// Boundary 2: wait >= 500ms (650ms) over a 10s interval (ratio ~0.065 < 0.25) must not fire.
+	// Boundary 2 (3550.2): wait above 500ms floor (~650ms) over a 3s interval
+	// (ratio ~0.21 < 0.25 threshold) must not fire.
 	contend(650 * time.Millisecond)
-	e.pass(10 * time.Second)
+	e.pass(3 * time.Second)
 	e.s.CheckJobHealth(e.ctx)
 	if p := e.problemOf(sourceSQLite, sqliteWriteLockWaitMsg, "writer"); p != nil {
 		t.Fatalf("wait below 0.25 ratio fired: %+v", p)
 	}
 
-	// Above both thresholds: ~750ms wait over 1s elapsed (ratio ~0.75 >= 0.25).
-	contend(750 * time.Millisecond)
-	e.pass(time.Second)
+	// Above both thresholds (3550.2): ~650ms wait over 2.1s elapsed
+	// (ratio ~0.30 >= 0.25 threshold).
+	contend(650 * time.Millisecond)
+	e.pass(2100 * time.Millisecond)
 	e.s.CheckJobHealth(e.ctx)
 	p := e.problemOf(sourceSQLite, sqliteWriteLockWaitMsg, "writer")
 	if p == nil || p.Count != 1 || !strings.Contains(p.Detail, "wait_ratio=") {
@@ -410,10 +415,10 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 	}
 }
 
-// Stale non-persistent entries past retention (max(7d, 2*period+problemGap))
-// are auto-cleared, slow jobs failing every second run can still reach
-// persistence (3525.7), and unacknowledged persistent problems (periodic or
-// startup) are NEVER auto-cleared.
+// Stale non-persistent entries past retention (max(7d, 4*period)) are
+// auto-cleared, slow jobs failing up to 21d apart (inside 4*7d = 28d) still
+// reach persistence (3550.1), and unacknowledged persistent problems (periodic
+// or startup) are NEVER auto-cleared.
 func TestClearStaleNonPersistentNeverClearsUnackedPersistent(t *testing.T) {
 	e := newEnv(t)
 	e.quietLog()
@@ -423,10 +428,10 @@ func TestClearStaleNonPersistentNeverClearsUnackedPersistent(t *testing.T) {
 	e.s.jobs.declare("backfill", 0, "backfill")
 
 	// Weekly job warning #1 (one-off flake that never repeats) and warning #2
-	// (fails again 14d later, testing 3525.7).
+	// (fails again 21d later, inside 4*7d=28d, testing 3550.1).
 	e.runJob("weekly", 7*24*time.Hour, func(ctx context.Context) {
 		e.s.log.WarnContext(ctx, "weekly hiccup", "repo", "acme/one", "err", errors.New("timeout"))
-		e.s.log.WarnContext(ctx, "weekly biweekly", "repo", "acme/two", "err", errors.New("timeout"))
+		e.s.log.WarnContext(ctx, "weekly sparse", "repo", "acme/two", "err", errors.New("timeout"))
 	})
 	// Startup job warning: immediately persistent, unacknowledged.
 	e.runJob("backfill", 0, func(ctx context.Context) {
@@ -438,28 +443,28 @@ func TestClearStaleNonPersistentNeverClearsUnackedPersistent(t *testing.T) {
 	})
 	e.s.CheckJobHealth(e.ctx)
 
-	// Advance 14 days while keeping "sync" recurring; on day 14 "weekly biweekly"
-	// fails a second time and must still become persistent (3525.7).
-	for range 28 {
+	// Advance 21 days while keeping "sync" recurring; on day 21 "weekly sparse"
+	// fails a second time and must still become persistent (3550.1).
+	for range 42 {
 		e.pass(12 * time.Hour)
 		e.runJob("sync", time.Hour, func(ctx context.Context) {
 			e.s.log.WarnContext(ctx, "sync failed", "repo", "acme/live", "err", errors.New("500"))
 		})
 		e.s.CheckJobHealth(e.ctx)
 	}
-	if p := e.problemOf("weekly", "weekly biweekly", "acme/two"); p == nil || p.ClearedAt != nil {
-		t.Fatalf("3525.7: weekly problem cleared before second run at 14d: %+v", p)
+	if p := e.problemOf("weekly", "weekly sparse", "acme/two"); p == nil || p.ClearedAt != nil {
+		t.Fatalf("3550.1: weekly problem cleared before second run at 21d: %+v", p)
 	}
 	e.runJob("weekly", 7*24*time.Hour, func(ctx context.Context) {
-		e.s.log.WarnContext(ctx, "weekly biweekly", "repo", "acme/two", "err", errors.New("timeout"))
+		e.s.log.WarnContext(ctx, "weekly sparse", "repo", "acme/two", "err", errors.New("timeout"))
 	})
 	e.s.CheckJobHealth(e.ctx)
-	if p := e.problemOf("weekly", "weekly biweekly", "acme/two"); p == nil || !p.Persistent {
-		t.Errorf("3525.7: weekly job failing 14d apart did not reach persistence: %+v", p)
+	if p := e.problemOf("weekly", "weekly sparse", "acme/two"); p == nil || !p.Persistent {
+		t.Errorf("3550.1: weekly job failing 21d apart did not reach persistence: %+v", p)
 	}
 
-	// Advance 2 more days (total 16d > 2*7d + 25h = 15d 1h, well before 4*7d = 28d).
-	for range 4 {
+	// Advance 8 more days (total 29d > 4*7d = 28d).
+	for range 16 {
 		e.pass(12 * time.Hour)
 		e.runJob("sync", time.Hour, func(ctx context.Context) {
 			e.s.log.WarnContext(ctx, "sync failed", "repo", "acme/live", "err", errors.New("500"))
@@ -467,7 +472,7 @@ func TestClearStaleNonPersistentNeverClearsUnackedPersistent(t *testing.T) {
 		e.s.CheckJobHealth(e.ctx)
 	}
 
-	// Non-persistent stale one-off weekly entry must now be auto-cleared.
+	// Non-persistent stale one-off weekly entry past 28d must be auto-cleared.
 	if p := e.problemOf("weekly", "weekly hiccup", "acme/one"); p == nil || p.ClearedAt == nil {
 		t.Errorf("stale non-persistent entry was not auto-cleared: %+v", p)
 	}
@@ -476,16 +481,17 @@ func TestClearStaleNonPersistentNeverClearsUnackedPersistent(t *testing.T) {
 		t.Errorf("unacked persistent periodic problem was cleared or acked: %+v", p)
 	}
 	// Persistent unacknowledged startup problem must NEVER be auto-cleared, even
-	// after 16 days with no new occurrences.
+	// after 29 days with no new occurrences.
 	if p := e.problemOf("backfill", "backfill failed", "WP"); p == nil || !p.Persistent || p.AckedAt != nil || p.ClearedAt != nil {
 		t.Errorf("unacked persistent startup problem was cleared or acked: %+v", p)
 	}
 
-	// Downtime does not make a non-persistent weekly entry stale.
+	// Non-persistent entry for a non-job source older than 7d is auto-cleared
+	// directly by clearStaleProblems; downtime keeps it open.
 	now := e.clockNow()
 	e.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, away_ms)
 		VALUES ('weekly', 'weekly with downtime', 'acme/three', 'warn', ?, ?, 1, ?, 1, ?)`,
-		now.Add(-20*24*time.Hour).UnixMilli(), now.Add(-20*24*time.Hour).UnixMilli(), now.Add(-20*24*time.Hour).UnixMilli(), (10 * 24 * time.Hour).Milliseconds())
+		now.Add(-30*24*time.Hour).UnixMilli(), now.Add(-30*24*time.Hour).UnixMilli(), now.Add(-30*24*time.Hour).UnixMilli(), (10 * 24 * time.Hour).Milliseconds())
 	e.s.CheckJobHealth(e.ctx)
 	if p := e.problemOf("weekly", "weekly with downtime", "acme/three"); p == nil || p.ClearedAt != nil {
 		t.Errorf("non-persistent entry with downtime was cleared prematurely: %+v", p)
