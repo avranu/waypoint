@@ -20,8 +20,10 @@ const (
 	// writer pool contention (WP-2254).
 	sourceSQLite = "sqlite"
 	// sqliteWriteLockHoldMsg and sqliteWriteLockWaitMsg are constant problem
-	// messages (WP-ADR139 item 14).
-	sqliteWriteLockHoldMsg = "write transaction held lock too long"
+	// messages (WP-ADR139 item 14). sqliteWriteLockHoldMsg covers the full
+	// timed write-transaction span (BeginTx through Commit/Rollback, including
+	// any SQLite BEGIN IMMEDIATE lock wait).
+	sqliteWriteLockHoldMsg = "write transaction held or waited on lock too long"
 	sqliteWriteLockWaitMsg = "write lock wait ratio exceeded threshold"
 
 	// sqliteWriteLockHoldThreshold is the single write transaction duration
@@ -328,8 +330,9 @@ func clearStaleProblems(ctx context.Context, t *tx, now time.Time) (int64, error
 var (
 	// reTransientStatus matches explicit HTTP/status/err transient codes as
 	// well as bare 5xx/429/408/499 status codes while excluding key=value
-	// attributes (id=500) and URL path/version segments (/502/, /502:, v500.1).
-	reTransientStatus = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])(?:http\s+(?:5\d\d|429|401|403|408|499)|status[=:\s]+(?:5\d\d|429|401|403|408|499)|err(?:or)?="?(?:5\d\d|429|401|403|408|499)(?:"|\b))(?:$|[^0-9])|(?i)(?:^|[^0-9a-z_=/.-])(?:5\d\d|429|408|499)(?:$|[^0-9a-z_/.-])`)
+	// attributes (id=500), URL path segments (/502/, /502:), and dotted
+	// versions (503.1), yet still matching sentence-final codes (... 503.).
+	reTransientStatus = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])(?:http\s+(?:5\d\d|429|401|403|408|499)|status[=:\s]+(?:5\d\d|429|401|403|408|499)|err(?:or)?="?(?:5\d\d|429|401|403|408|499)(?:"|\b))(?:$|[^0-9])|(?i)(?:^|[^0-9a-z_=/.-])(?:5\d\d|429|408|499)(?:$|\.(?:$|[^0-9a-z_])|[^0-9a-z_/.-])`)
 	rePermanentStatus = regexp.MustCompile(`(?i)(?:^|[^0-9a-z])(?:http\s+404|http\s+410|status[=:\s]+404|status[=:\s]+410|404\s+not\s+found|410\s+gone|err(?:or)?="?404(?:"|\b)|err(?:or)?="?410(?:"|\b))(?:$|[^0-9])`)
 )
 
@@ -456,7 +459,7 @@ func digestBodyHasReminder(body string, id int64) bool {
 // more than 7 days of server uptime. It never sets cleared_at—the row stays
 // open and acknowledged—and never overrides an explicit human unack recorded
 // during the current streak.
-func autoAckPermanentProblems(ctx context.Context, t *tx, now time.Time, reminded []int64) (int, error) {
+func autoAckPermanentProblems(ctx context.Context, t *tx, now time.Time, reminded, truncatedReminded []int64) (int, error) {
 	nowMS := now.UnixMilli()
 	afterMS := problemAutoAckAfter.Milliseconds()
 	var ids []int64
@@ -485,6 +488,11 @@ func autoAckPermanentProblems(ctx context.Context, t *tx, now time.Time, reminde
 				return err
 			}
 			if !isPermanentProblem(msg, detail) {
+				return nil
+			}
+			if slices.Contains(truncatedReminded, id) {
+				// Current reminder was truncated into "and N more" in this
+				// pass; do not fall through to an earlier notice-history match.
 				return nil
 			}
 			if !slices.Contains(reminded, id) {

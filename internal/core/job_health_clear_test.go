@@ -43,6 +43,9 @@ func TestIsPermanentProblem(t *testing.T) {
 		{"http 500 quoting 404", "repo sync failed", `repo=acme/app err="HTTP 500 Internal Server Error: upstream returned 404 Not Found"`, false},
 		{"bare 500 quoting 404", "repo sync failed", `repo=acme/app err="upstream returned 500: 404 Not Found"`, false},
 		{"bare 505 quoting 404", "repo sync failed", `repo=acme/app err="505: 404 Not Found"`, false},
+		{"sentence-final 503 quoting 404", "repo sync failed", `repo=acme/app err="upstream returned 503. 404 Not Found"`, false},
+		{"trailing period 503 at end", "repo sync failed", `repo=acme/app err="404 Not Found after upstream 503."`, false},
+		{"dotted version 503.1 with 404", "repo sync failed", `repo=acme/app err="release 503.1: HTTP 404 Not Found"`, true},
 		{"benign id=500 with 404", "repo sync failed", `repo=Assistant/Tools id=500 err="HTTP 404 Not Found"`, true},
 		{"url path /502/ with 404", "repo sync failed", `repo=acme/app err="GET /repos/acme/502/issues: HTTP 404 Not Found"`, true},
 		{"url path /502: with 404", "repo sync failed", `repo=acme/app err="GET /api/v1/502: HTTP 404 Not Found"`, true},
@@ -532,10 +535,10 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 		t.Errorf("3594.14: downtime-inflated 404 should not be auto-acked even with reminder: %+v", p)
 	}
 
-	// Regression test for 3594.8: when more than jobDigestMaxItems (4)
+	// Regression test for 3594.8 & 3619.1: when more than jobDigestMaxItems (4)
 	// permanent 404s are due for a 7d reminder simultaneously, only the 4
 	// displayed in the digest are auto-acked; the 5th (cut by "and N more")
-	// stays unacked until its own reminder line is shown.
+	// stays unacked even if an earlier reminder notification existed in history.
 	e2 := newEnv(t)
 	e2.quietLog()
 	e2.s.started = e2.clockNow()
@@ -543,8 +546,11 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 	for _, tgt := range []string{"org/r1", "org/r2", "org/r3", "org/r4", "org/r5"} {
 		e2.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count, detail, alerted_at)
 			VALUES ('forge sync', 'repo sync failed', ?, 'warn', ?, ?, 20, ?, 20, 'err="HTTP 404 Not Found"', ?)`,
-			tgt, tNow.Add(-10*24*time.Hour).UnixMilli(), tNow.UnixMilli(), tNow.Add(-10*24*time.Hour).UnixMilli(), tNow.Add(-8*24*time.Hour).UnixMilli())
+			tgt, tNow.Add(-15*24*time.Hour).UnixMilli(), tNow.UnixMilli(), tNow.Add(-15*24*time.Hour).UnixMilli(), tNow.Add(-8*24*time.Hour).UnixMilli())
 	}
+	r5ID := strings.TrimSpace(e2.one(`SELECT id FROM job_problems WHERE target = 'org/r5'`))
+	e2.exec(`INSERT INTO notifications(user_id, kind, title, body, created_at) VALUES (?, ?, 'old reminder', ?, ?)`,
+		e2.admin.User.ID, NotifyJobs, "Going wrong: #"+r5ID+" forge sync: repo sync failed (org/r5): 10× over 8d, still unacknowledged. `wp server problems`", tNow.Add(-8*24*time.Hour).UnixMilli())
 	e2.s.CheckJobHealth(e2.ctx)
 	for _, tgt := range []string{"org/r1", "org/r2", "org/r3", "org/r4"} {
 		if p := e2.problemOf("forge sync", "repo sync failed", tgt); p == nil || p.AckedAt == nil {
@@ -552,7 +558,7 @@ func TestAutoAckPermanentErrorRules(t *testing.T) {
 		}
 	}
 	if p := e2.problemOf("forge sync", "repo sync failed", "org/r5"); p == nil || p.AckedAt != nil {
-		t.Errorf("3594.8: truncated 5th reminder org/r5 should not be auto-acked when not shown in digest: %+v", p)
+		t.Errorf("3619.1: truncated 5th reminder org/r5 should not be auto-acked via notice-history fallback when truncated in this pass: %+v", p)
 	}
 }
 

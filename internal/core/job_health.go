@@ -476,13 +476,15 @@ func (s *Service) CheckJobHealth(ctx context.Context) {
 			}
 		}
 		shownSlots := max(jobDigestMaxItems-len(stuck), 0)
-		var shownReminded []int64
+		var shownReminded, truncatedReminded []int64
 		for _, r := range reminded {
 			if r.idx < shownSlots {
 				shownReminded = append(shownReminded, r.id)
+			} else {
+				truncatedReminded = append(truncatedReminded, r.id)
 			}
 		}
-		if autoAcked, err = autoAckPermanentProblems(ctx, t, now, shownReminded); err != nil {
+		if autoAcked, err = autoAckPermanentProblems(ctx, t, now, shownReminded, truncatedReminded); err != nil {
 			return err
 		}
 		bad, good := append(stuck, persistent...), append(back, over...)
