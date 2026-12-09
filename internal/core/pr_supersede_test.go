@@ -413,3 +413,420 @@ func TestSupersedeGuardsAgainstReviewBypassLabelRearmAgentScopeAndCycles(t *test
 		t.Errorf("superseded-cancelled bot_run satisfied reviewerReports after unsupersede: missing=%v", missing)
 	}
 }
+
+type whoAmICloseForge struct {
+	*closeForge
+	mainLogin string
+	botLogin  string
+}
+
+func (f *whoAmICloseForge) TokenLogin(_ context.Context, fg *Forge) (string, error) {
+	if fg.token == "bot-tok" {
+		return f.botLogin, nil
+	}
+	return f.mainLogin, nil
+}
+
+// WP-2278: Agents (including AgentEnv, Session, MCP, Permissions, Automation)
+// may supersede unattributed (pr.Agent == "") in-repo PRs authored by:
+//   - admin-configured forge agent accounts (forge_people user_id NULL),
+//   - Waypoint's own non-person forge token accounts (main or bot token),
+//   - strictly trusted non-person bot logins (*[bot] or exact knownBots),
+//   - shared-account (person_only = 0) worktree branches (worktree-*, t3/*)
+//     backed by an already-merged same-repo replacement with the exact same HeadSHA,
+//
+// while genuine human PRs, unlisted -bot/prefix lookalikes, mirrors, spoofed
+// effectiveAuthor bodies, forks, unknown headRepo, missing forgeAuthor, and
+// unrelated replacements stay protected.
+func TestSupersedePullRequestAgentAuthoredBotAndManagedBranchRules(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	cf := &whoAmICloseForge{
+		closeForge: &closeForge{shipForge: be.sg},
+		mainLogin:  "sam",
+		botLogin:   "waypoint-svc",
+	}
+	be.s.Forges = cf
+
+	// Attach a second repo on the same forge to test cross-repo replacements.
+	if _, err := be.s.AddProjectRepo(be.ctx, be.admin, be.p.Key, be.f.ID, "me/other", false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Configure realistic forge_people entries:
+	// - sam: person-only human login (also mainLogin for token test)
+	// - someone-bot: person-only human login ending in "-bot" (WP-947)
+	// - shared: person login agents may also write as (person_only = 0)
+	// - claude: admin-configured forge agent account (user_id NULL)
+	// - mirror: mirror account listed as agent to verify D14 mirror guard wins
+	if _, err := be.s.SetForgePeople(be.ctx, be.admin, be.f.ID, []ForgePersonInput{
+		{Login: "sam", User: be.admin.User.Username, PersonOnly: true},
+		{Login: "someone-bot", User: be.admin.User.Username, PersonOnly: true},
+		{Login: "shared", User: be.admin.User.Username, PersonOnly: false},
+		{Login: "claude", Agent: true},
+		{Login: "mirror", Agent: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	record := func(repo string, fp ForgePR) *PullRequest {
+		t.Helper()
+		if fp.HeadRepo == "" {
+			fp.HeadRepo = repo
+		}
+		if fp.BaseRef == "" {
+			fp.BaseRef = "main"
+		}
+		if fp.State == "" {
+			fp.State = "open"
+		}
+		be.sg.setPR(be.f, repo, fp, sampleDiff)
+		pr, err := be.s.recordPR(be.ctx, be.f, repo, &fp, false)
+		if err != nil {
+			t.Fatalf("recordPR %s#%d: %v", repo, fp.Number, err)
+		}
+		return pr
+	}
+
+	// Same-repo replacements (#416 merged, #414 open) and cross-repo merged replacement (me/other#50).
+	repMerged := record("me/app", ForgePR{
+		Number: 416, Title: "Merged fix", Author: "claude", HeadRef: "fix-v2", HeadSHA: "4164164aaaa", State: "merged",
+		Body: "Generated with [Claude Code](https://claude.com/claude-code)",
+	})
+	repOpen := record("me/app", ForgePR{
+		Number: 414, Title: "Unrelated open PR", Author: "claude", HeadRef: "other-work", HeadSHA: "4144144aaaa", State: "open",
+		Body: "Generated with [Claude Code](https://claude.com/claude-code)",
+	})
+	repCrossMerged := record("me/other", ForgePR{
+		Number: 50, Title: "Cross-repo merged replacement", Author: "claude", HeadRef: "cross-fix", HeadSHA: "4164164aaaa", State: "merged",
+	})
+
+	// 1. Admin-configured forge agent account ("claude", user_id NULL) with empty pr.Agent
+	// (mirrors Assistant/JobHunt#415 replaced by merged #416).
+	prClaude := record("me/app", ForgePR{
+		Number: 415, Title: "Obsolete duplicate", Author: "claude", HeadRef: "fix-v1", HeadSHA: "4154154aaaa", Body: "No trailer here.",
+	})
+	if prClaude.Agent != "" {
+		t.Fatalf("expected empty pr.Agent for #415, got %q", prClaude.Agent)
+	}
+	res, err := be.s.SupersedePullRequest(be.ctx, be.agent, prClaude.ID, SupersedePRInput{
+		By:   []SupersedeTarget{{Number: repMerged.Number}},
+		Note: "duplicate of merged #416",
+	})
+	if err != nil {
+		t.Fatalf("agent supersede on configured forge agent account PR #415 failed: %v", err)
+	}
+	if !res.Closed || !res.Commented || res.PR == nil || res.PR.SupersededAt == nil {
+		t.Fatalf("unexpected result for #415: %+v", res)
+	}
+	if be.agent.Agent == "" {
+		t.Fatal("test invariant: expected non-empty be.agent.Agent")
+	}
+	var auditActor, auditAction string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT action, agent FROM audit_log WHERE target_type = 'pr' AND target_id = ? AND action = 'pr.supersede' ORDER BY id DESC LIMIT 1`, prClaude.ID).Scan(&auditAction, &auditActor); err != nil {
+		t.Fatalf("missing audit_log entry for #415 supersede: %v", err)
+	}
+	if auditActor != be.agent.Agent {
+		t.Errorf("audit_log agent = %q, want %q", auditActor, be.agent.Agent)
+	}
+	// Agent still cannot clear superseded state after an agent-authorized supersede.
+	if _, err := be.s.UnsupersedePullRequest(be.ctx, be.agent, prClaude.ID); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("agent UnsupersedePullRequest after #415 supersede: got %v, want ErrForbidden", err)
+	}
+
+	// 2. Strictly trusted non-person bot logins ("renovate[bot]" and exact "dependabot",
+	// approved from outside so agents can see them) with empty pr.Agent.
+	for _, tc := range []struct {
+		num   int
+		login string
+	}{
+		{417, "renovate[bot]"},
+		{431, "dependabot"},
+	} {
+		p := record("me/app", ForgePR{
+			Number: tc.num, Title: "chore(deps): bump", Author: tc.login, HeadRef: "deps/bump", HeadSHA: "4174174aaaa",
+		})
+		if !p.Outside {
+			t.Fatalf("expected %s PR #%d to start outside", tc.login, tc.num)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET outside = 0 WHERE id = ?`, p.ID); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := be.s.SupersedePullRequest(be.ctx, be.agent, p.ID, SupersedePRInput{
+			By: []SupersedeTarget{{Number: repMerged.Number}}, KeepOpen: true,
+		}); err != nil || res.PR == nil || res.PR.SupersededAt == nil {
+			t.Fatalf("agent supersede on trusted bot login %q PR #%d failed: res=%+v err=%v", tc.login, tc.num, res, err)
+		}
+	}
+
+	// 3. Forge token accounts:
+	// 3a. Main token owned by a mapped person ("sam") with no bot token: DENIED.
+	prMainTokPerson := record("me/app", ForgePR{
+		Number: 418, Title: "Personal PR by token owner", Author: "sam", HeadRef: "sam-change", HeadSHA: "4184184aaaa",
+	})
+	if _, err := be.s.SupersedePullRequest(be.ctx, be.agent, prMainTokPerson.ID, SupersedePRInput{
+		By: []SupersedeTarget{{Number: repMerged.Number}}, KeepOpen: true,
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("person-mapped main token PR should be forbidden: got %v", err)
+	}
+	// 3b. Dedicated botToken owned by non-person login ("waypoint-svc"): ALLOWED.
+	if _, err := be.s.UpdateForge(be.ctx, be.admin, be.f.ID, ForgeInput{BotToken: str("bot-tok")}); err != nil {
+		t.Fatal(err)
+	}
+	if be.f, err = be.s.forgeByID(be.ctx, be.f.ID); err != nil {
+		t.Fatal(err)
+	}
+	prDedicatedBot := record("me/app", ForgePR{
+		Number: 419, Title: "Automated rescue PR", Author: "waypoint-svc", HeadRef: "rescue-branch", HeadSHA: "4194194aaaa",
+	})
+	if _, err := be.s.SupersedePullRequest(be.ctx, be.agent, prDedicatedBot.ID, SupersedePRInput{
+		By: []SupersedeTarget{{Number: repMerged.Number}}, KeepOpen: true,
+	}); err != nil {
+		t.Fatalf("agent supersede on dedicated bot token PR #419 failed: %v", err)
+	}
+
+	// 3c. Unlisted main-token service account ("claude-main", not in forge_people,
+	// no separate botToken; openedByWaypoint makes it non-outside): ALLOWED.
+	cf.mainLogin = "claude-main"
+	if _, err := be.s.UpdateForge(be.ctx, be.admin, be.f.ID, ForgeInput{Token: str("tok-main-2"), BotToken: str("")}); err != nil {
+		t.Fatal(err)
+	}
+	if be.f, err = be.s.forgeByID(be.ctx, be.f.ID); err != nil {
+		t.Fatal(err)
+	}
+	prUnlistedMainTok := record("me/app", ForgePR{
+		Number: 432, Title: "Unlisted main-token bot PR", Author: "claude-main", HeadRef: "fix-432", HeadSHA: "4324324aaaa",
+	})
+	if prUnlistedMainTok.Outside {
+		t.Fatalf("expected unlisted main-token bot PR to be non-outside via prVoice.isBot")
+	}
+	if _, err := be.s.SupersedePullRequest(be.ctx, be.agent, prUnlistedMainTok.ID, SupersedePRInput{
+		By: []SupersedeTarget{{Number: repMerged.Number}}, KeepOpen: true,
+	}); err != nil {
+		t.Fatalf("agent supersede on unlisted main-token PR #432 failed: %v", err)
+	}
+
+	// 4. Shared account (person_only = 0) on an unambiguous worktree branch (t3/*, worktree-*)
+	// is allowed ONLY when backed by an already-merged same-repo PR with the EXACT same HeadSHA.
+	prSharedT3 := record("me/app", ForgePR{
+		Number: 420, Title: "T3 worktree duplicate", Author: "shared", HeadRef: "t3/156990ed", HeadSHA: repMerged.HeadSHA,
+	})
+	// Unrelated open PR -> DENIED.
+	if _, err := be.s.SupersedePullRequest(be.ctx, be.agent, prSharedT3.ID, SupersedePRInput{
+		By: []SupersedeTarget{{Number: repOpen.Number}}, KeepOpen: true,
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("shared-account t3/* with unrelated open PR: got %v, want ErrForbidden", err)
+	}
+	// Cross-repo merged PR (even with same HeadSHA) -> DENIED.
+	if _, err := be.s.SupersedePullRequest(be.ctx, be.agent, prSharedT3.ID, SupersedePRInput{
+		By: []SupersedeTarget{{Repo: repCrossMerged.Repo, Number: repCrossMerged.Number}}, KeepOpen: true,
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("shared-account t3/* with cross-repo merged PR: got %v, want ErrForbidden", err)
+	}
+	// Same-repo merged PR with exact same HeadSHA -> ALLOWED.
+	if _, err := be.s.SupersedePullRequest(be.ctx, be.agent, prSharedT3.ID, SupersedePRInput{
+		By: []SupersedeTarget{{Number: repMerged.Number}}, KeepOpen: true,
+	}); err != nil {
+		t.Fatalf("shared-account t3/* exact merged duplicate failed: %v", err)
+	}
+	// Also accepts refs/heads/ prefix and mixed case on worktree-*.
+	prSharedWT := record("me/app", ForgePR{
+		Number: 421, Title: "Worktree duplicate", Author: "shared", HeadRef: "refs/heads/Worktree-WP-2278", HeadSHA: repMerged.HeadSHA,
+	})
+	if _, err := be.s.SupersedePullRequest(be.ctx, be.agent, prSharedWT.ID, SupersedePRInput{
+		By: []SupersedeTarget{{Number: repMerged.Number}}, KeepOpen: true,
+	}); err != nil {
+		t.Fatalf("shared-account refs/heads/Worktree-* exact merged duplicate failed: %v", err)
+	}
+	// Shared-account t3/* with DIFFERENT HeadSHA than merged replacement -> DENIED.
+	prSharedT3DiffSHA := record("me/app", ForgePR{
+		Number: 433, Title: "Human PR on t3 branch with distinct commits", Author: "shared", HeadRef: "t3/human-work", HeadSHA: "4334334aaaa",
+	})
+
+	// 5. Security guards: ALL of the following MUST be rejected with ErrForbidden and zero side effects.
+	prPersonOnlyWT := record("me/app", ForgePR{
+		Number: 422, Title: "Human on worktree branch", Author: "sam", HeadRef: "worktree-wp-99", HeadSHA: repMerged.HeadSHA,
+	})
+	prHumanDashBot := record("me/app", ForgePR{
+		Number: 423, Title: "Human with -bot username", Author: "someone-bot", HeadRef: "feature-x", HeadSHA: "4234234aaaa",
+	})
+	prSharedHumanBranch := record("me/app", ForgePR{
+		Number: 424, Title: "Shared account manual branch", Author: "shared", HeadRef: "fix-login", HeadSHA: repMerged.HeadSHA,
+	})
+	prSharedClaudePrefix := record("me/app", ForgePR{
+		Number: 434, Title: "Shared account claude/ feature branch", Author: "shared", HeadRef: "claude/my-idea", HeadSHA: repMerged.HeadSHA,
+	})
+	prSharedBarePrefix := record("me/app", ForgePR{
+		Number: 435, Title: "Shared account bare t3/ prefix", Author: "shared", HeadRef: "t3/", HeadSHA: repMerged.HeadSHA,
+	})
+	// Mirror PRs (both with pr.Agent == "" and with pr.Agent != "" from a Claude Code trailer).
+	prMirror := record("me/app", ForgePR{
+		Number: 425, Title: "Mirrored GitHub PR", Author: "mirror", HeadRef: "t3/mirrored", HeadSHA: repMerged.HeadSHA,
+		Body: "_Opened on GitHub by **sam** as #12._\n\nHuman work.",
+	})
+	prMirrorWithTrailer := record("me/app", ForgePR{
+		Number: 436, Title: "Mirrored GitHub PR with trailer", Author: "mirror", HeadRef: "t3/mirrored-2", HeadSHA: repMerged.HeadSHA,
+		Body: "_Opened on GitHub by **sam** as #14._\n\nGenerated with [Claude Code](https://claude.com/claude-code)",
+	})
+	prMirrorPlain := record("me/app", ForgePR{
+		Number: 430, Title: "Plain mirror account PR", Author: "mirror", HeadRef: "mirror-sync", HeadSHA: "4304304aaaa",
+		Body: "Synced PR.",
+	})
+	// Spoofed effectiveAuthor body (both without and with pr.Agent trailer).
+	prSpoofBody := record("me/app", ForgePR{
+		Number: 426, Title: "Spoofed effective author", Author: "sam", HeadRef: "spoof", HeadSHA: "4264264aaaa",
+		Body: "_Opened on GitHub by **claude** as #13._\n\nSpoofed.",
+	})
+	prSpoofBodyWithTrailer := record("me/app", ForgePR{
+		Number: 437, Title: "Spoofed effective author with trailer", Author: "sam", HeadRef: "spoof-2", HeadSHA: "4374374aaaa",
+		Body: "_Opened on GitHub by **claude** as #15._\n\nGenerated with [Claude Code](https://claude.com/claude-code)",
+	})
+	// Fork PRs (both without and with pr.Agent trailer).
+	prFork := record("me/app", ForgePR{
+		Number: 427, Title: "Fork bot PR", Author: "renovate[bot]", HeadRef: "t3/forked", HeadRepo: "stranger/app", HeadSHA: repMerged.HeadSHA,
+	})
+	prForkWithTrailer := record("me/app", ForgePR{
+		Number: 438, Title: "Fork PR with trailer", Author: "sam", HeadRef: "fork-agent", HeadRepo: "stranger/app", HeadSHA: "4384384aaaa",
+		Body: "Generated with [Claude Code](https://claude.com/claude-code)",
+	})
+	// Unknown headRepo ("", e.g. deleted fork) on an inferred agent-account PR.
+	prUnknownHeadRepo := record("me/app", ForgePR{
+		Number: 439, Title: "Deleted-fork PR", Author: "claude", HeadRef: "t3/deleted-fork", HeadSHA: repMerged.HeadSHA,
+	})
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET head_repo = '' WHERE id = ?`, prUnknownHeadRepo.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Missing forge_author on an inferred PR (even if author is "claude").
+	prEmptyForgeAuthor := record("me/app", ForgePR{
+		Number: 440, Title: "Missing forge_author PR", Author: "claude", HeadRef: "fix-440", HeadSHA: "4404404aaaa",
+	})
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET forge_author = '' WHERE id = ?`, prEmptyForgeAuthor.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Approved unlisted bot-lookalike logins (WP-947: evil-bot, renovate-x) and non-bot stranger.
+	prEvilBot := record("me/app", ForgePR{
+		Number: 441, Title: "Unlisted -bot stranger", Author: "evil-bot", HeadRef: "evil", HeadSHA: "4414414aaaa",
+	})
+	prRenovatePrefix := record("me/app", ForgePR{
+		Number: 442, Title: "Unlisted renovate-x stranger", Author: "renovate-x", HeadRef: "evil-2", HeadSHA: "4424424aaaa",
+	})
+	prStranger := record("me/app", ForgePR{
+		Number: 428, Title: "Approved outside contributor PR", Author: "external-dev", HeadRef: "worktree-contrib", HeadSHA: repMerged.HeadSHA,
+	})
+	for _, p := range []*PullRequest{prMirror, prMirrorWithTrailer, prSpoofBody, prSpoofBodyWithTrailer, prFork, prEvilBot, prRenovatePrefix, prStranger} {
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET outside = 0 WHERE id = ?`, p.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Human PR linked to the same Waypoint issue as merged agent PR #416 via external_links.
+	issue, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Shared issue"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prHumanLinked := record("me/app", ForgePR{
+		Number: 429, Title: "Human PR on same issue", Author: "sam", HeadRef: "sam-part-2", HeadSHA: "4294294aaaa",
+		URL: "https://git.example.com/me/app/pulls/429",
+	})
+	for _, p := range []*PullRequest{repMerged, prHumanLinked} {
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO external_links(issue_id, provider, kind, url, repo, number, state, created_at, created_agent)
+			VALUES (?, 'forgejo', 'pull', ?, ?, ?, ?, 1, ?)`,
+			issue.ID, cmp(p.URL, "https://git.example.com/me/app/pulls/"+itoa(p.Number)), p.Repo, p.Number, p.State, be.agent.Agent); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	denied := []struct {
+		name   string
+		target *PullRequest
+	}{
+		{"person_only worktree branch exact SHA", prPersonOnlyWT},
+		{"person_only -bot login", prHumanDashBot},
+		{"shared account normal branch", prSharedHumanBranch},
+		{"shared account t3 branch different SHA", prSharedT3DiffSHA},
+		{"shared account claude/ feature branch", prSharedClaudePrefix},
+		{"shared account bare t3/ prefix", prSharedBarePrefix},
+		{"mirror account PR", prMirror},
+		{"mirror account PR with agent trailer", prMirrorWithTrailer},
+		{"plain mirror account PR", prMirrorPlain},
+		{"spoofed effectiveAuthor body", prSpoofBody},
+		{"spoofed effectiveAuthor body with agent trailer", prSpoofBodyWithTrailer},
+		{"fork PR with bot/agent branch", prFork},
+		{"fork PR with agent trailer", prForkWithTrailer},
+		{"unknown empty headRepo on agent account", prUnknownHeadRepo},
+		{"empty forge_author on agent account", prEmptyForgeAuthor},
+		{"approved unlisted evil-bot (WP-947)", prEvilBot},
+		{"approved unlisted renovate-x (WP-947)", prRenovatePrefix},
+		{"approved unlisted stranger PR", prStranger},
+		{"human PR linked to shared issue", prHumanLinked},
+	}
+	closedBefore := len(cf.closedNumbers())
+	for _, tc := range denied {
+		t.Run("deny/"+tc.name, func(t *testing.T) {
+			if _, err := be.s.SupersedePullRequest(be.ctx, be.agent, tc.target.ID, SupersedePRInput{
+				By: []SupersedeTarget{{Number: repMerged.Number}},
+			}); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("agent supersede on %s: got %v, want ErrForbidden", tc.name, err)
+			}
+			if cur := be.pr(tc.target.Number); cur.SupersededAt != nil {
+				t.Fatalf("denied supersede mutated superseded_at on #%d", tc.target.Number)
+			}
+		})
+	}
+	if got := len(cf.closedNumbers()); got != closedBefore {
+		t.Fatalf("denied supersedes called ClosePR: closed count grew from %d to %d", closedBefore, got)
+	}
+
+	// 6. Error precedence: categorically forbidden PR returns ErrForbidden BEFORE
+	// validating empty/unknown --by.
+	if _, err := be.s.SupersedePullRequest(be.ctx, be.agent, prHumanLinked.ID, SupersedePRInput{}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("forbidden PR with empty By: got %v, want ErrForbidden", err)
+	}
+	if _, err := be.s.SupersedePullRequest(be.ctx, be.agent, prHumanLinked.ID, SupersedePRInput{
+		By: []SupersedeTarget{{Number: 99999}},
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("forbidden PR with unknown By: got %v, want ErrForbidden", err)
+	}
+
+	// 7. All WritesAsAgent actors (AgentEnv, Session, MCP, Permissions, Automation)
+	// are held to the same supersede and unsupersede restrictions as named agents.
+	envActor := *be.admin
+	envActor.AgentEnv = "claude-code"
+	sessActor := *be.admin
+	sessActor.Session = be.agent.Session
+	mcpActor := *be.admin
+	mcpActor.MCP = true
+	permActor := *be.admin
+	permActor.Permissions = PermissionSet{PermPullsWrite: true}
+	autoActor := *be.admin
+	autoActor.Automation = &AutomationRef{ID: 1, Name: "auto"}
+	for _, tc := range []struct {
+		name  string
+		actor *Actor
+	}{
+		{"AgentEnv", &envActor},
+		{"Session", &sessActor},
+		{"MCP", &mcpActor},
+		{"Permissions", &permActor},
+		{"Automation", &autoActor},
+	} {
+		t.Run("writesAsAgent/"+tc.name, func(t *testing.T) {
+			if _, err := be.s.SupersedePullRequest(be.ctx, tc.actor, prHumanLinked.ID, SupersedePRInput{
+				By: []SupersedeTarget{{Number: repMerged.Number}}, KeepOpen: true,
+			}); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("%s superseded human PR: got %v, want ErrForbidden", tc.name, err)
+			}
+			if _, err := be.s.UnsupersedePullRequest(be.ctx, tc.actor, prClaude.ID); !errors.Is(err, ErrForbidden) {
+				t.Fatalf("%s cleared superseded PR: got %v, want ErrForbidden", tc.name, err)
+			}
+		})
+	}
+
+	// 8. Contrast: a person acting directly CAN still supersede human PRs and clear superseded state.
+	if _, err := be.s.SupersedePullRequest(be.ctx, be.admin, prHumanLinked.ID, SupersedePRInput{
+		By: []SupersedeTarget{{Number: repMerged.Number}}, KeepOpen: true,
+	}); err != nil {
+		t.Fatalf("person supersede on human PR failed: %v", err)
+	}
+	if _, err := be.s.UnsupersedePullRequest(be.ctx, be.admin, prHumanLinked.ID); err != nil {
+		t.Fatalf("person UnsupersedePullRequest failed: %v", err)
+	}
+}
