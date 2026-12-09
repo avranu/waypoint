@@ -193,11 +193,12 @@ func (s *Service) spendPlanForPool(ctx context.Context, uid int64, activePool st
 		return nil, err
 	}
 	if r == nil {
-		if activePool == QuotaPoolAntigravityGemini || activePool == QuotaPoolAntigravity3P {
+		switch activePool {
+		case QuotaPoolAntigravityGemini, QuotaPoolAntigravity3P:
 			p.Why = "no " + quotaPoolLabel(activePool) + " quota reading for this week yet: your runner syncs it from agy usage"
-		} else if activePool == "" {
+		case "":
 			p.Why = "no quota is kept for this model, so the week's end starts nothing"
-		} else {
+		default:
 			p.Why = "no quota reading for this week yet: Claude Code's status line posts one while a session runs"
 		}
 		return p, nil
