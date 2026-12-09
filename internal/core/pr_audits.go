@@ -180,6 +180,9 @@ func (s *Service) auditOwed(ctx context.Context, pr *PullRequest) (int64, error)
 	if read, err := s.headAudited(ctx, pr); err != nil || read {
 		return 0, err
 	}
+	if skipped, err := s.prHeadQuotaSkipped(ctx, pr); err != nil || skipped {
+		return 0, err
+	}
 	return s.babysitOwnerErr(ctx, pr) // 0: not a member's, the runner gate would refuse it
 }
 

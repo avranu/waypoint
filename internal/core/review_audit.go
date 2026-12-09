@@ -297,7 +297,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 		return own, nil
 	}
-	if ra.note != "" && rv == nil && strings.Contains(ra.note, quotaSkippedNote) {
+	if ra.note != "" && strings.Contains(ra.note, quotaSkippedNote) {
 		return reviewPlan{done: true}, nil
 	}
 	if ra.note != "" && rv == nil && strings.Contains(ra.note, stakesNoClaude) {
@@ -588,6 +588,22 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			if cursorSpent(a) {
 				why += " (the Cursor plan's pool)"
 			}
+			if isClaudeModel(auditActiveModel(a)) {
+				repo, branch, headSHA, pr, rerr := s.roundRepoContext(ctx, review, first)
+				if rerr != nil {
+					s.log.WarnContext(ctx, "review round: read repo context for Claude audit mid-turn exhaustion", "round", review.id, "err", rerr)
+				}
+				var resetMS int64
+				if t, ok := limitResetIn(a.Error, s.now()); ok {
+					resetMS = t.UnixMilli()
+				}
+				detail := why
+				if a.Error != "" {
+					detail += ": " + excerpt(a.Error, 200)
+				}
+				s.recordMidTurnQuotaExhaustion(ctx, st.userID, st.projectID, review.issueID, review.id, prIDOf(pr), review.sessionID.Int64,
+					repo, branch, headSHA, QuotaTriggerReviewAudit, "", detail, resetMS)
+			}
 		}
 		if a.Error != "" {
 			why += ": " + excerpt(a.Error, 200)
@@ -697,12 +713,19 @@ func (s *Service) planByReviewer(ctx context.Context, st *stepRow, review *round
 		}
 		s.log.Info("review round: its Claude review can't go on", "round", review.id, "reviewer", rv.ID, "why", fault)
 		s.dropReviewer(ctx, rv)
+		if promoted, waitCouncil, perr := s.promoteFinishedCouncilSibling(ctx, st, review, first, roundAuditAt, now); perr != nil {
+			return reviewPlan{}, perr
+		} else if waitCouncil != "" {
+			return reviewPlan{wait: waitCouncil}, nil
+		} else if promoted != nil {
+			return s.planFromFindings(ctx, review, promoted, first, now)
+		}
 		if plan, skipped, qerr := s.maybeQuotaSkipReview(ctx, st, review, first, QuotaTriggerReviewAudit, "Claude reviewer fault: "+fault, now); qerr != nil {
 			return reviewPlan{}, qerr
 		} else if skipped {
 			return plan, nil
 		}
-		return tryPromote(s.ownWithPanel(ctx, review, own))
+		return s.ownWithPanel(ctx, review, own), nil
 	case AuditDone:
 		if err := s.loadFindings(ctx, rv); err != nil {
 			return reviewPlan{}, err
@@ -733,12 +756,19 @@ func (s *Service) planByReviewer(ctx context.Context, st *stepRow, review *round
 		s.recordMidTurnQuotaExhaustion(ctx, st.userID, st.projectID, review.issueID, review.id, prIDOf(pr), review.sessionID.Int64,
 			repo, branch, headSHA, QuotaTriggerReviewAudit, "", detail, resetMS)
 	}
+	if promoted, waitCouncil, perr := s.promoteFinishedCouncilSibling(ctx, st, review, first, roundAuditAt, now); perr != nil {
+		return reviewPlan{}, perr
+	} else if waitCouncil != "" {
+		return reviewPlan{wait: waitCouncil}, nil
+	} else if promoted != nil {
+		return s.planFromFindings(ctx, review, promoted, first, now)
+	}
 	if plan, skipped, qerr := s.maybeQuotaSkipReview(ctx, st, review, first, QuotaTriggerReviewAudit, "Claude reviewer did not complete", now); qerr != nil {
 		return reviewPlan{}, qerr
 	} else if skipped {
 		return plan, nil
 	}
-	return tryPromote(s.ownWithPanel(ctx, review, own))
+	return s.ownWithPanel(ctx, review, own), nil
 }
 
 // ownReviewPanel is the reason of an own-review row Waypoint wrote of the

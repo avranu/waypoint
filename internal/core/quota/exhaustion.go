@@ -64,7 +64,7 @@ func NearExhaustion(in ExhaustionInput) ExhaustionDecision {
 	var reasons []string
 	var fiveLow, weekLow bool
 
-	if in.FiveHourPct != nil && *in.FiveHourPct >= fiveThresh {
+	if in.FiveHourPct != nil && *in.FiveHourPct >= fiveThresh && (in.FiveResetsAt == nil || in.FiveResetsAt.After(in.Now)) {
 		fiveLow = true
 		part := fmt.Sprintf("five-hour Claude quota is at %.0f%% (threshold %.0f%%)", *in.FiveHourPct, fiveThresh)
 		if in.FiveResetsAt != nil && in.FiveResetsAt.After(in.Now) {
@@ -75,7 +75,7 @@ func NearExhaustion(in ExhaustionInput) ExhaustionDecision {
 		}
 		reasons = append(reasons, part)
 	}
-	if in.WeekPct != nil && *in.WeekPct >= weekThresh {
+	if in.WeekPct != nil && *in.WeekPct >= weekThresh && (in.WeekResetsAt == nil || in.WeekResetsAt.After(in.Now)) {
 		weekLow = true
 		part := fmt.Sprintf("weekly Claude quota is at %.0f%% (threshold %.0f%%)", *in.WeekPct, weekThresh)
 		if in.WeekResetsAt != nil && in.WeekResetsAt.After(in.Now) {

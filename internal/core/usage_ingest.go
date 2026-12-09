@@ -488,16 +488,20 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 		resetsAt int64
 		session  string
 	}
-	var hits []exhaustedHit
+	var hit *exhaustedHit
 	err = s.write(ctx, actor, func(t *tx) error {
-		for name, w := range map[string]*QuotaWindow{"five_hour": in.FiveHour, "seven_day": in.SevenDay} {
+		for _, item := range []struct {
+			name string
+			w    *QuotaWindow
+		}{
+			{"five_hour", in.FiveHour},
+			{"seven_day", in.SevenDay},
+		} {
+			name, w := item.name, item.w
 			if w == nil || w.Percent < 0 || w.Percent > 1000 || w.ResetsAt <= 0 {
 				continue
 			}
 			session := clip(in.Session, 80)
-			if w.Percent >= quota.ExhaustedPct && session != "" {
-				hits = append(hits, exhaustedHit{span: name, pct: w.Percent, resetsAt: w.ResetsAt, session: session})
-			}
 			var lastReset int64
 			var lastPct float64
 			err := t.QueryRowContext(ctx, `SELECT resets_at, percent FROM quota_samples WHERE user_id = ? AND span = ? AND at > ? AND session = ?
@@ -517,6 +521,21 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 					return err
 				}
 			}
+			if w.Percent >= quota.ExhaustedPct && w.ResetsAt > now && session != "" {
+				if hit == nil {
+					hit = &exhaustedHit{span: name, pct: w.Percent, resetsAt: w.ResetsAt, session: session}
+				} else {
+					if hit.span != name {
+						hit.span = "both"
+					}
+					if w.Percent > hit.pct {
+						hit.pct = w.Percent
+					}
+					if w.ResetsAt > hit.resetsAt {
+						hit.resetsAt = w.ResetsAt
+					}
+				}
+			}
 		}
 		_, err := t.ExecContext(ctx, `INSERT INTO usage_machines(user_id, machine, last_status_at) VALUES (?,?,?)
 			ON CONFLICT(user_id, machine) DO UPDATE SET last_status_at = excluded.last_status_at`, uid, in.Machine, now)
@@ -525,8 +544,13 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	if err != nil {
 		return err
 	}
-	for _, h := range hits {
-		s.noteSessionMidTurnQuotaExhaustion(ctx, uid, h.span, h.pct, h.resetsAt, in.Machine, h.session)
+	if hit != nil {
+		h := *hit
+		machine := in.Machine
+		bg := context.WithoutCancel(ctx)
+		s.goBG(func() {
+			s.noteSessionMidTurnQuotaExhaustion(bg, uid, h.span, h.pct, h.resetsAt, at, machine, h.session)
+		})
 	}
 	return nil
 }

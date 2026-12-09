@@ -1516,11 +1516,13 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 	if err != nil {
 		return nil, false, err
 	}
+	quotaPaused := false
 	if why, _ := autopilotPaused(m, lim, s.now()); why != "" && pauseReason(why) != PauseWeek {
 		r := pauseReason(why)
 		if (r != PauseFiveHour && r != PauseWeekMax) || !s.roundCanQuotaSkip(ctx, st, review, m, lim, now) {
 			return nil, false, nil
 		}
+		quotaPaused = true
 	}
 	p, err := s.planReview(ctx, st, review, now)
 	if err != nil {
@@ -1537,7 +1539,7 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 		return &p, false, nil
 	}
 	newsFirst := now-st.stopAt <= autopilotNewsWait.Milliseconds() && s.blockingNews(ctx, s.db.R, x.ID)
-	if prompted == 0 && x.State != SessionWorking && !newsFirst {
+	if !quotaPaused && prompted == 0 && x.State != SessionWorking && !newsFirst {
 		if user, err := s.userByID(ctx, s.db.R, st.userID); err == nil {
 			s.compactForReview(ctx, st, x, user, review)
 		}

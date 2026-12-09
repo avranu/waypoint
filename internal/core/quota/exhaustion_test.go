@@ -95,4 +95,16 @@ func TestNearExhaustion(t *testing.T) {
 			t.Fatalf("at 96%% near week end: got %+v, want low", atCutoff)
 		}
 	})
+
+	t.Run("expired reset timestamps are ignored", func(t *testing.T) {
+		expired := now.Add(-time.Minute)
+		got := NearExhaustion(ExhaustionInput{
+			Now: now, FiveHourPct: f64(99), FiveResetsAt: &expired,
+			WeekPct: f64(99), WeekResetsAt: &expired,
+			FiveHourMax: 90, WeekMax: 90, WeekEndHours: 12,
+		})
+		if got.Low || got.Window != "" || !got.ResetAt.IsZero() {
+			t.Fatalf("expired windows should not trigger: got %+v", got)
+		}
+	})
 }
