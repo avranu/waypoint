@@ -585,8 +585,12 @@ func TestNoWaitPendingReadNothingOrUnansweredNeverShips(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if out := decideRound(in); out.Do == doShip {
+			out := decideRound(in)
+			if out.Do == doShip {
 				t.Fatalf("%s: decideRound returned doShip on %+v (violates R1 / ADR166 #2)", tc.name, in)
+			}
+			if tc.name == "unsettled council sibling" && out.Do != doWait {
+				t.Fatalf("%s: decideRound returned %+v, want doWait while council sibling runs", tc.name, out)
 			}
 			if _, err := a.s.advanceRound(a.ctx, roundID); err != nil {
 				t.Fatal(err)
@@ -595,6 +599,204 @@ func TestNoWaitPendingReadNothingOrUnansweredNeverShips(t *testing.T) {
 			if created, _, _, _ := g.snapshot(); len(created) != 0 {
 				t.Fatalf("%s: opened %d PRs, want 0", tc.name, len(created))
 			}
+			if tc.name == "unsettled council sibling" && a.round(roundID).state != RoundPending {
+				t.Fatalf("%s: round state = %q, want %q (must not skip while council sibling runs)", tc.name, a.round(roundID).state, RoundPending)
+			}
 		})
+	}
+}
+
+// WP-2236 (ADR147 §4): when a pending pre-PR round's primary audit is cancelled
+// and requeued_as a replacement audit that finishes 0 to do, effectiveRoundAuditID,
+// reviewedHead, and reviewFacts all resolve the replacement audit and pin to its ToSHA.
+func TestNoWaitRequeuedCleanAuditOpensAndPinsToReplacementSHA(t *testing.T) {
+	const oldSHA = "6666666666666666666666666666666666666666"
+	const replacementSHA = "7777777777777777777777777777777777777777"
+	branch := "t3/requeued-clean-audit"
+	a, _, g, ag, task := cliNoWaitEnv(t, branch, oldSHA)
+
+	if _, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: branch, Base: "main", Title: task.Title, Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipAuto,
+		HeadSHA: oldSHA, HeadTime: shippedHeadTime,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(time.Second)
+	var roundID, auditID int64
+	if err := a.s.db.R.QueryRow(`SELECT id, coalesce(audit_id, 0) FROM work_log WHERE kind = 'review' AND issue_id = ? ORDER BY id DESC LIMIT 1`, task.ID).Scan(&roundID, &auditID); err != nil {
+		t.Fatal(err)
+	}
+	// End the run, advance branch to replacementSHA, cancel A1 with requeued_as -> A2 (done at replacementSHA).
+	now := a.clockNow().UnixMilli()
+	if _, err := a.s.db.W.Exec(`UPDATE agent_runs SET ended_at = ?, outcome = 'expired' WHERE issue_id = ? AND ended_at IS NULL`, now, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	g.sm.Lock()
+	g.tips[branch] = replacementSHA
+	g.heads[branch] = replacementSHA
+	g.sm.Unlock()
+	res, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, to_sha, status, model, attempts, summary, request_key, purpose, owner_id, created_at, finished_at, settled_at)
+		SELECT project_id, forge_id, repo, target, ref, base, ?, ?, 'cursor/grok-4.7-high', '[{"model":"cursor/grok-4.7-high","outcome":"answered"}]', 'Clean requeued audit', '', purpose, owner_id, ?, ?, ?
+		FROM code_audits WHERE id = ?`,
+		replacementSHA, AuditDone, now, now, now, auditID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requeuedID, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = ?, requeued_as = ? WHERE id = ?`, AuditCancelled, requeuedID, auditID); err != nil {
+		t.Fatal(err)
+	}
+
+	a.s.sweepRounds(a.ctx)
+	a.s.Wait()
+
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("opened %d PRs after requeued clean audit, want 1", len(created))
+	}
+	pr, err := a.s.prByID(a.ctx, a.s.db.R, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pr.ArmedAt == nil || pr.HeadSHA != replacementSHA {
+		t.Fatalf("PR armed=%v head_sha=%q, want armed pinned to replacement SHA %q", pr.ArmedAt != nil, pr.HeadSHA, replacementSHA)
+	}
+}
+
+// WP-2236: a limit-paused RoundPending round whose audit has NOT finished must
+// NOT be released prematurely at heldScreenWait (2h) by shipSettledRounds;
+// roundLimitWait (24h) patience is preserved.
+func TestNoWaitLimitPausedPendingWithoutFinishedAuditPreservesRoundLimitWait(t *testing.T) {
+	const reviewedSHA = "8888888888888888888888888888888888888888"
+	branch := "t3/limit-paused-pending"
+	a, _, g, ag, task := cliNoWaitEnv(t, branch, reviewedSHA)
+	lowCap := 0.01
+	if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+		Limits: AutopilotLimits{MaxHourlyUSD: &lowCap}, Merge: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hour := a.clockNow().UnixMilli() - a.clockNow().UnixMilli()%3_600_000
+	if _, err := a.s.db.W.Exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
+		a.admin.User.ID, hour, "laptop", "s", "", "claude-opus-5-5", 5_000_000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: branch, Base: "main", Title: task.Title, Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipAuto,
+		HeadSHA: reviewedSHA, HeadTime: shippedHeadTime,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Put step into hourly pause without starting an audit, then advance past heldScreenWait (2h).
+	a.tick(time.Second)
+	a.clock = a.clock.Add(heldScreenWait + 10*time.Minute)
+	a.s.shipSettledRounds(a.ctx)
+	a.s.Wait()
+
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("limit-paused pending round without finished audit released at 2h: opened %d PRs, want 0", len(created))
+	}
+}
+
+// WP-2236: a taskless `--no-wait` ship whose session exits before the audit
+// queues must survive an intervening sweepRounds tick and still open and arm
+// pinned once its audit finishes 0 to do.
+func TestNoWaitTasklessExitBeforeQueueSurvivesSweepAndOpensPinned(t *testing.T) {
+	const reviewedSHA = "9999999999999999999999999999999999999999"
+	branch := "t3/taskless-exit-before-queue"
+	a, box, g, ag, _ := cliNoWaitEnv(t, branch, reviewedSHA)
+
+	if _, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: branch, Base: "main", Title: "Taskless fix", Body: "Changes.",
+		Review: ShipAuto, HeadSHA: reviewedSHA, HeadTime: shippedHeadTime,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Session exits BEFORE advanceStep queues the audit.
+	if _, err := a.s.SessionHook(a.ctx, a.admin, []HookEvent{
+		hook("laptop", "antigravity-nowait-"+branch, "SessionEnd", func(h *HookEvent) { h.EndReason = "prompt_input_exit" }),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Intervening sweepRounds must NOT skip the pending round while its step is alive.
+	a.s.sweepRounds(a.ctx)
+	var state string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != RoundPending {
+		t.Fatalf("taskless round state after sweepRounds before queue = %q, want %q", state, RoundPending)
+	}
+	// Now advanceStep queues the audit, audit finishes 0 to do, PR opens and arms pinned.
+	a.tick(time.Second)
+	finishAuditAtSHA(t, a, box, reviewedSHA)
+	a.tick(time.Second)
+	a.s.Wait()
+
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("opened %d PRs for taskless --no-wait exit, want 1", len(created))
+	}
+	pr, err := a.s.prByID(a.ctx, a.s.db.R, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pr.ArmedAt == nil || pr.HeadSHA != reviewedSHA {
+		t.Fatalf("taskless PR armed=%v head_sha=%q, want armed pinned to %q", pr.ArmedAt != nil, pr.HeadSHA, reviewedSHA)
+	}
+}
+
+// WP-2236 (ADR166 #2): a RoundDone round with decided findings after session
+// exit MUST NOT bypass reviewAgain to arm; it opens fail-closed UNARMED.
+func TestNoWaitEndedSessionWithDecidedFindingsFailsClosedUnarmed(t *testing.T) {
+	const reviewedSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	branch := "t3/decided-findings-exited"
+	a, box, g, ag, task := cliNoWaitEnv(t, branch, reviewedSHA)
+
+	if _, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: branch, Base: "main", Title: task.Title, Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipAuto,
+		HeadSHA: reviewedSHA, HeadTime: shippedHeadTime,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(time.Second)
+	finishAuditAtSHA(t, a, box, reviewedSHA, "Critical race in merge queue")
+	// Mark the finding fixed (Decided=1, Undecided=0), mark round done, end session+run.
+	var roundID, auditID int64
+	if err := a.s.db.R.QueryRow(`SELECT id, coalesce(audit_id, 0) FROM work_log WHERE kind = 'review' AND issue_id = ? ORDER BY id DESC LIMIT 1`, task.ID).Scan(&roundID, &auditID); err != nil {
+		t.Fatal(err)
+	}
+	now := a.clockNow().UnixMilli()
+	if _, err := a.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed', decided_at = ? WHERE audit_id = ?`, now, auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ?, read_state = ?, ended_at = ? WHERE id = ?`, RoundDone, readDone, now, roundID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.SessionHook(a.ctx, a.admin, []HookEvent{
+		hook("laptop", "antigravity-nowait-"+branch, "SessionEnd", func(h *HookEvent) { h.EndReason = "prompt_input_exit" }),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_runs SET ended_at = ?, outcome = 'expired' WHERE issue_id = ? AND ended_at IS NULL`, now, task.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	a.s.sweepRounds(a.ctx)
+	a.s.Wait()
+
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("opened %d PRs, want 1 unarmed failover PR", len(created))
+	}
+	pr, err := a.s.prByID(a.ctx, a.s.db.R, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pr.ArmedAt != nil {
+		t.Fatalf("RoundDone with decided findings after session/run exit was armed without reviewAgain (violates ADR166 #2)")
 	}
 }

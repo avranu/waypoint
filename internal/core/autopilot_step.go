@@ -1499,11 +1499,12 @@ func (s *Service) pauseStep(ctx context.Context, st *stepRow, why string, rechec
 // free, nil when nothing was planned here.
 func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSession, review *roundRow, prompted, now int64) (plan *reviewPlan, waits bool, err error) {
 	finishedAudit := s.roundHasFinishedAudit(ctx, review.id)
+	hasAudit := finishedAudit || s.roundHasLiveAudit(ctx, review.id)
 	if cliPolledSession(x) || x.EndedAt != nil {
-		if !s.hasOnlineAuditRunner(ctx, st.userID) && !finishedAudit {
+		if !s.hasOnlineAuditRunner(ctx, st.userID) && !hasAudit {
 			return nil, false, nil
 		}
-	} else if !finishedAudit {
+	} else if !hasAudit {
 		r := s.runnerOnMachine(ctx, st.userID, x.Machine)
 		if r == nil || !r.Online || !slices.Contains(r.Features, FeatureAutopilot) || !slices.Contains(r.Features, FeatureAutopilotReview) {
 			return nil, false, nil
@@ -1517,7 +1518,7 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 	if err != nil {
 		return nil, false, err
 	}
-	if !finishedAudit {
+	if !hasAudit {
 		if why, _ := autopilotPaused(m, lim, s.now()); why != "" && pauseReason(why) != PauseWeek {
 			return nil, false, nil
 		}
@@ -1569,6 +1570,12 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 				plan, waits, perr := s.reviewWorkFirst(ctx, st, x, pending, 0, now)
 				if perr != nil || waits {
 					return perr
+				}
+				if plan == nil && now-pending.createdAt < heldNoRunnerWait.Milliseconds() {
+					// Transient offline audit runner or spend pause before the
+					// audit could queue: keep waiting up to heldNoRunnerWait
+					// rather than immediately skipping the round (WP-2236).
+					return s.stepUpdate(ctx, st.id, StepWaiting, WaitRunner, "waiting to start adversarial review of "+pending.label()+" after session exit", now+autopilotNothingRetry.Milliseconds())
 				}
 				if plan != nil && plan.done {
 					if _, serr := s.shipOwed(ctx, st.reviewID.Int64); serr != nil {

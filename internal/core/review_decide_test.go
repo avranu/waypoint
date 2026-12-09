@@ -208,13 +208,15 @@ func TestDecideRoundCells(t *testing.T) {
 		{"pending audit with failed report read, run ended: ends skipped, never ships", roundIn{State: RoundPending, Unshipped: true, Audit: AuditDone, Read: readFailed}, doEnd},
 		{"pending audit with undecided findings, run ended: ends skipped, never ships", roundIn{State: RoundPending, Unshipped: true, Audit: AuditDone, Undecided: 1}, doEnd},
 		{"pending audit with decided findings, run ended: ends skipped, never ships", roundIn{State: RoundPending, Unshipped: true, Audit: AuditDone, Decided: 1}, doEnd},
-		{"pending clean 0-to-do audit with unsettled council, run ended: ended not shipped prematurely", roundIn{State: RoundPending, Unshipped: true, Audit: AuditDone, CouncilUnsettled: true}, doEnd},
+		{"pending clean 0-to-do audit with unsettled council, run ended within limit: waits for council", roundIn{State: RoundPending, Unshipped: true, Audit: AuditDone, CouncilUnsettled: true, SinceStart: time.Hour}, doWait},
+		{"pending clean 0-to-do audit with unsettled council, run ended past limit: ends skipped", roundIn{State: RoundPending, Unshipped: true, Audit: AuditDone, CouncilUnsettled: true, SinceStart: reviewAuditWait + autopilotNothingRetry}, doEnd},
 		{"pending live audit, run ended within limit: waits for audit", roundIn{State: RoundPending, Unshipped: true, Audit: AuditRunning, SinceStart: time.Hour}, doWait},
 		{"pending live audit, run ended past limit: ends skipped", roundIn{State: RoundPending, Unshipped: true, Audit: AuditRunning, SinceStart: reviewAuditWait + autopilotNothingRetry}, doEnd},
 		{"done clean 0-to-do audit, run ended: ships reviewed", roundIn{State: RoundDone, Read: readDone, Unshipped: true, Audit: AuditDone}, doShip},
 		{"done with undecided findings, run ended: releases unarmed", roundIn{State: RoundDone, Read: readDone, Unshipped: true, Audit: AuditDone, Undecided: 1}, doReleaseAfterRunEnded},
-		{"done with decided findings and no check, run ended: releases unarmed without skipping mark check", roundIn{State: RoundDone, Read: readDone, Unshipped: true, Audit: AuditDone, Decided: 2}, doReleaseAfterRunEnded},
-		{"done with agreed check, run ended: ships reviewed", roundIn{State: RoundDone, Read: readDone, Unshipped: true, Audit: AuditDone, Decided: 2, Check: checkAgreed}, doShip},
+		{"done with decided findings and no check, run ended: releases unarmed without skipping reviewAgain", roundIn{State: RoundDone, Read: readDone, Unshipped: true, Audit: AuditDone, Decided: 2}, doReleaseAfterRunEnded},
+		{"done with decided findings and agreed check, run ended: releases unarmed without skipping reviewAgain", roundIn{State: RoundDone, Read: readDone, Unshipped: true, Audit: AuditDone, Decided: 2, Check: checkAgreed}, doReleaseAfterRunEnded},
+		{"done with decided findings after session ended, open run: releases unarmed without skipping reviewAgain", roundIn{State: RoundDone, Read: readDone, Unshipped: true, RunOpen: true, SessionEnded: true, Audit: AuditDone, Decided: 1}, doRelease},
 	}
 	for _, c := range cases {
 		if out := decideRound(c.in); out.Do != c.do {
@@ -345,32 +347,34 @@ func TestDecideEndedRoundNeverStrands(t *testing.T) {
 			}
 		}
 	}
-	// Verify clean 0-to-do ended rounds (Undecided=0) ship reviewed only when
-	// doneCleanly() or pendingCleanAudit() holds, always preserve the R1
-	// "no recorded review never answers a ship" invariant, and fail closed otherwise.
+	// Verify clean 0-to-do ended rounds (Undecided=0) ship reviewed ONLY when a
+	// genuine 0-finding recorded audit finished cleanly with no unread/failed
+	// report state, no check needed, and no unsettled council siblings —
+	// strictly preserving R1 (WP-1370) and ADR166 #2.
 	for _, state := range []string{RoundPending, RoundDone} {
 		for _, audit := range audits {
 			for _, read := range reads {
 				for _, check := range checks {
 					for _, decided := range []int{0, 1} {
-						for _, readNothing := range []bool{false, true} {
-							for _, councilUnsettled := range []bool{false, true} {
-								in := roundIn{
-									State: state, Read: read, Audit: audit, Check: check,
-									Undecided: 0, Decided: decided, ReadNothing: readNothing,
-									CouncilUnsettled: councilUnsettled, RunOpen: false, Unshipped: true,
-								}
-								out := decideRound(in)
-								n++
-								if out.Do == doShip && (!in.reviewed() || in.ReadNothing || in.Read == readPending || in.Read == readFailed) {
-									t.Fatalf("R1 violated: ended round without valid recorded review shipped: %+v -> %+v", in, out)
-								}
-								if in.pendingCleanAudit() || in.doneCleanly() {
-									if out.Do != doShip {
-										t.Fatalf("clean ended round didn't doShip: %+v -> %+v", in, out)
+						for _, decisions := range []int{0, 1} {
+							for _, readNothing := range []bool{false, true} {
+								for _, councilUnsettled := range []bool{false, true} {
+									in := roundIn{
+										State: state, Read: read, Audit: audit, Check: check,
+										Undecided: 0, Decided: decided, Decisions: decisions, ReadNothing: readNothing,
+										CouncilUnsettled: councilUnsettled, RunOpen: false, Unshipped: true,
 									}
-								} else if out.Do == doShip {
-									t.Fatalf("unclean ended round shipped reviewed: %+v -> %+v", in, out)
+									out := decideRound(in)
+									n++
+									wantShip := audit == AuditDone && !readNothing &&
+										read != readPending && read != readFailed &&
+										decided == 0 && check == checkAbsent && !councilUnsettled
+									if out.Do == doShip && (!in.reviewed() || !wantShip) {
+										t.Fatalf("R1/ADR166 violated: ended round shipped unexpectedly: %+v -> %+v", in, out)
+									}
+									if wantShip && out.Do != doShip {
+										t.Fatalf("clean 0-to-do ended round didn't doShip: %+v -> %+v", in, out)
+									}
 								}
 							}
 						}

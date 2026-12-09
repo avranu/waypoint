@@ -90,8 +90,9 @@ func (s *Service) roundAuditOf(ctx context.Context, roundID int64) (roundAudit, 
 // effectiveRoundAuditID is the audit whose findings are the round's
 // (againAuditSQL: the session's own report, else the round's primary audit
 // when nothing took its place, else its finished Claude reviewer's audit;
-// 0: none). Use this rather than work_log.audit_id whenever reading the
-// round's completed review (WP-2119).
+// 0: none). Follows RequeuedAs chains (up to 8 hops) so shipAudited,
+// reviewedHead, endRoundReviewed, and reviewFacts agree on the winning audit
+// (WP-2119, WP-2236).
 func (s *Service) effectiveRoundAuditID(ctx context.Context, q queryer, roundID int64) (int64, error) {
 	if roundID == 0 {
 		return 0, nil
@@ -101,7 +102,31 @@ func (s *Service) effectiveRoundAuditID(ctx context.Context, q queryer, roundID 
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
-	return id, err
+	if err != nil || id == 0 {
+		return id, err
+	}
+	return followRequeuedAuditID(ctx, q, id)
+}
+
+// followRequeuedAuditID follows a cancelled audit's requeued_as chain (up to 8
+// hops) to its active or terminal replacement audit ID.
+func followRequeuedAuditID(ctx context.Context, q queryer, id int64) (int64, error) {
+	for range 8 {
+		var status string
+		var next sql.NullInt64
+		err := q.QueryRowContext(ctx, `SELECT status, requeued_as FROM code_audits WHERE id = ?`, id).Scan(&status, &next)
+		if errors.Is(err, sql.ErrNoRows) {
+			return id, nil
+		}
+		if err != nil {
+			return id, err
+		}
+		if status != AuditCancelled || !next.Valid || next.Int64 == 0 || next.Int64 == id {
+			return id, nil
+		}
+		id = next.Int64
+	}
+	return id, nil
 }
 
 // noteRoundAudit records the audit asked for a round that has none, so its
@@ -1816,7 +1841,8 @@ func (s *Service) onReviewAudit(ctx context.Context, e *Event) {
 		// When no WaitAudit step was woken (e.g. session moved on, ended, or
 		// step was paused/overwritten after `wp ship --no-wait`), ask the single
 		// decider (decideRound) via advanceRound off the request path so a clean
-		// 0-to-do pre-PR round opens immediately (WP-2236, ADR147 §1, §2).
+		// 0-to-do pre-PR round opens immediately without racing an active
+		// non-paused step (WP-2236, ADR147 §1, §2).
 		roundID := int64(0)
 		if !isFamilyAuditKey(reqKey) {
 			roundID = roundOfKey(reqKey)
@@ -1825,19 +1851,28 @@ func (s *Service) onReviewAudit(ctx context.Context, e *Event) {
 			_ = s.db.R.QueryRowContext(ctx, `SELECT id FROM work_log WHERE kind = 'review' AND audit_id = ? AND before_pr != '' ORDER BY id DESC LIMIT 1`, id).Scan(&roundID)
 		}
 		if roundID != 0 {
-			s.goBG(func() {
-				rctx, cancel := context.WithTimeout(context.Background(), shipBudget)
-				defer cancel()
-				in, rerr := s.roundInOf(rctx, roundID)
-				if rerr != nil || !in.Unshipped {
-					return
-				}
-				if decideRound(in).Do != doShip {
-					return
-				}
-				out, aerr := s.advanceRound(rctx, roundID)
-				s.log.InfoContext(rctx, "round advanced after review audit settled", "round", roundID, "audit", id, "do", out.Do, "why", out.Why, "err", aerr)
-			})
+			var activeStep bool
+			_ = s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM autopilot_steps
+				WHERE review_id = ? AND (state IN (?, ?) OR (state = ? AND reason NOT IN ('hourly', 'week', 'week_max', 'five_hour', 'quota_guard'))))`,
+				roundID, StepDue, StepStarting, StepWaiting).Scan(&activeStep)
+			if !activeStep {
+				s.goBG(func() {
+					rctx, cancel := context.WithTimeout(context.Background(), shipBudget)
+					defer cancel()
+					if !s.shipDue(rctx, roundID, s.nowMS()) {
+						return
+					}
+					in, rerr := s.roundInOf(rctx, roundID)
+					if rerr != nil || !in.Unshipped {
+						return
+					}
+					if decideRound(in).Do != doShip {
+						return
+					}
+					out, aerr := s.advanceRound(rctx, roundID)
+					s.log.InfoContext(rctx, "round advanced after review audit settled", "round", roundID, "audit", id, "do", out.Do, "why", out.Why, "err", aerr)
+				})
+			}
 		}
 	}
 }

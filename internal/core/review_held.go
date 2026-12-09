@@ -237,6 +237,7 @@ func (s *Service) shipRead(ctx context.Context, in shipRoundIn) (*shipRun, error
 			}
 			switch decideRound(cur).Do {
 			case doShip, doShipCarried, doFinish:
+				sh.in.runEnded = !cur.RunOpen
 			default:
 				return nil, nil
 			}
@@ -1078,6 +1079,22 @@ func (s *Service) roundHasFinishedAudit(ctx context.Context, roundID int64) bool
 		SELECT 1 FROM code_audits
 		WHERE (request_key IN (?, ?, ?) OR request_key LIKE ?) AND status = ?
 	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(roundID), AuditDone).Scan(&exists)
+	return exists
+}
+
+// roundHasLiveAudit reports whether a review round already has a queued or
+// running reviewer audit so waiting on an in-flight audit (which costs zero
+// tokens) isn't aborted by transient runner blips or spend pauses (WP-2236).
+func (s *Service) roundHasLiveAudit(ctx context.Context, roundID int64) bool {
+	if roundID == 0 {
+		return false
+	}
+	num := strconv.FormatInt(roundID, 10)
+	var exists bool
+	_ = s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM code_audits
+		WHERE (request_key IN (?, ?, ?) OR request_key LIKE ?) AND status IN (?, ?)
+	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(roundID), AuditQueued, AuditRunning).Scan(&exists)
 	return exists
 }
 

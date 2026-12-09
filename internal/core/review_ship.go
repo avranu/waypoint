@@ -350,8 +350,10 @@ func scanIDs(rows *sql.Rows) ([]int64, error) {
 func (s *Service) shipSettledRounds(ctx context.Context) {
 	now := s.nowMS()
 	since := now - strandedShipWindow.Milliseconds()
+	const pausedReasons = `'hourly', 'week', 'week_max', 'five_hour', 'quota_guard'`
+	const pausedStep = `EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state = 'waiting' AND st.reason IN (` + pausedReasons + `))`
 	// #nosec G202 -- constant SQL fragments
-	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id FROM work_log w
+	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id, `+pausedStep+` FROM work_log w
 		JOIN agent_sessions x ON x.id = w.session_id
 		LEFT JOIN agent_runs r ON r.id = w.run_id
 		LEFT JOIN issues i ON i.id = w.issue_id
@@ -361,7 +363,8 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 					NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting'))
 					OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
 						AND c.settled_at IS NOT NULL))
-					OR (w.state IN ('pending', 'done') AND EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state = 'waiting' AND st.reason IN ('hourly', 'week', 'week_max', 'five_hour')))))
+					OR (w.state = 'done' AND `+pausedStep+`)
+					OR (w.state = 'pending' AND `+pausedStep+` AND EXISTS (SELECT 1 FROM code_audits c WHERE (c.id = w.audit_id OR c.request_key = 'review-round:' || w.id) AND c.status = 'done'))))
 				OR (w.state IN ('pending', 'skipped', 'failed', 'interrupted', 'done') AND i.resolved_at IS NULL
 					AND (r.ended_at IS NOT NULL OR x.ended_at IS NOT NULL
 						OR `+movedOnAt+` > 0)
@@ -375,7 +378,8 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 					NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting'))
 					OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
 						AND c.settled_at IS NOT NULL))
-					OR (w.state IN ('pending', 'done') AND EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state = 'waiting' AND st.reason IN ('hourly', 'week', 'week_max', 'five_hour')))))
+					OR (w.state = 'done' AND `+pausedStep+`)
+					OR (w.state = 'pending' AND `+pausedStep+` AND EXISTS (SELECT 1 FROM code_audits c WHERE (c.id = w.audit_id OR c.request_key = 'review-round:' || w.id) AND c.status = 'done'))))
 				OR (w.state IN ('pending', 'skipped', 'failed', 'interrupted', 'done')
 					AND (x.ended_at IS NOT NULL OR EXISTS (SELECT 1 FROM agent_runs mv WHERE mv.session_id = w.session_id AND mv.started_at > w.created_at))
 					AND NOT EXISTS (SELECT 1 FROM work_log m WHERE m.kind = 'review' AND m.issue_id IS NULL AND m.session_id IS w.session_id AND m.before_pr != '' AND `+roundBranchSQL("m")+` = `+roundBranchSQL("w")+` AND m.id > w.id)
@@ -387,12 +391,28 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 		s.log.WarnContext(ctx, "rounds due a ship of Waypoint's", "err", err)
 		return
 	}
-	ids, err := scanIDs(rows)
-	if err != nil {
+	type settledCandidate struct {
+		id         int64
+		pausedStep bool
+	}
+	var cands []settledCandidate
+	for rows.Next() {
+		var c settledCandidate
+		if err := rows.Scan(&c.id, &c.pausedStep); err != nil {
+			_ = rows.Close()
+			s.log.WarnContext(ctx, "rounds due a ship of Waypoint's: read them", "err", err)
+			return
+		}
+		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
 		s.log.WarnContext(ctx, "rounds due a ship of Waypoint's: read them", "err", err)
 		return
 	}
-	for _, id := range ids {
+	_ = rows.Close()
+	for _, cand := range cands {
+		id := cand.id
 		r, err := roundByID(ctx, s.db.R, id)
 		if err != nil || r == nil {
 			continue
@@ -402,6 +422,12 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 			continue
 		}
 		out := decideRound(in)
+		// When a live limit-paused step still owns this open-run round, only
+		// ship clean 0-to-do rounds (zero LLM tokens needed); never release it
+		// early at heldScreenWait and break roundLimitWait (24h) patience.
+		if cand.pausedStep && in.RunOpen && out.Do != doShip {
+			continue
+		}
 		if out.Do == doNothing && out.Settled == takenWhy {
 			s.noteTaken(ctx, id)
 		}

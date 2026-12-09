@@ -177,13 +177,20 @@ func (in roundIn) pendingCleanAudit() bool {
 }
 
 // pendingLiveAudit reports whether a pending pre-PR round has a review audit
-// currently queued or running within reviewAuditWait + autopilotNothingRetry,
-// so an ended run or session (e.g. `wp ship --no-wait` followed by exit) waits
-// for the audit to finish instead of skipping it prematurely (WP-2236, ADR147 §2).
+// currently queued or running (or a clean primary audit waiting for an
+// unsettled multi-model council sibling) within reviewAuditWait +
+// autopilotNothingRetry, so an ended run or session (e.g. `wp ship --no-wait`
+// followed by exit) waits for the audit/council to settle instead of skipping
+// it prematurely (WP-2236, ADR147 §2).
 func (in roundIn) pendingLiveAudit() bool {
-	return in.State == RoundPending && in.Unshipped && !in.PROpen && !in.PRGone &&
-		(in.Audit == AuditQueued || in.Audit == AuditRunning) &&
-		in.SinceStart < reviewAuditWait+autopilotNothingRetry
+	if in.State != RoundPending || !in.Unshipped || in.PROpen || in.PRGone ||
+		in.SinceStart >= reviewAuditWait+autopilotNothingRetry {
+		return false
+	}
+	if in.Audit == AuditQueued || in.Audit == AuditRunning {
+		return true
+	}
+	return in.Audit == AuditDone && !in.ReadNothing && in.Undecided == 0 && in.Decided == 0 && in.CouncilUnsettled
 }
 
 // endedFree reports whether a round whose run ended has no settlement guard
@@ -194,26 +201,17 @@ func (in roundIn) endedFree() bool {
 		in.SinceEnd <= strandedShipWindow
 }
 
-// doneCleanly reports whether a RoundDone round has a finished review with
-// nothing undecided, its report read, and either zero findings or verified
-// marks, so Waypoint ships it as reviewed (enforcing ADR147 §4 SHA check and
-// pin) even after its run or session ended (WP-2236, ADR147 §2, §4).
+// doneCleanly reports whether a RoundDone round has a true 0-finding finished
+// review (nothing undecided, nothing decided, no mark check needed, report
+// read, and no unsettled council siblings), so Waypoint ships it as reviewed
+// (enforcing ADR147 §4 SHA check and pin) even after its run or session ended
+// without bypassing reviewAgain (WP-2236, ADR147 §2, §4, ADR166 #2).
 func (in roundIn) doneCleanly() bool {
-	if in.State != RoundDone || in.HandedOver || !in.reviewed() || in.Undecided > 0 {
-		return false
-	}
-	if in.Read == readFailed || in.Read == readPending {
-		return false
-	}
-	switch in.Check {
-	case checkAgreed, checkResolvedNoFix:
-		return true
-	case checkAbsent:
-		// Zero-finding audits need no mark check; rounds with decided findings
-		// require a recorded decision or agreed check before arming after run end.
-		return (in.Decided == 0 && in.Audit == AuditDone && !in.ReadNothing) || in.Decisions > 0
-	}
-	return false
+	return in.State == RoundDone && in.Unshipped && !in.PROpen && !in.PRGone &&
+		!in.HandedOver && in.reviewed() && in.Audit == AuditDone && !in.ReadNothing &&
+		in.Read != readPending && in.Read != readFailed &&
+		in.Undecided == 0 && in.Decided == 0 &&
+		in.Check == checkAbsent && !in.CouncilUnsettled
 }
 
 // noReviewAnswer answers for a round with no review (ok) and says nothing (not
@@ -445,6 +443,12 @@ func decideRound(in roundIn) roundOut {
 			return undecidedAnswer(in, "")
 		case in.Check == checkDidnt:
 			return roundOut{Do: doShipCarried, Why: "the check of its marks didn't run"}
+		case in.SessionEnded && (in.Decided > 0 || in.Check != checkAbsent || in.CouncilUnsettled):
+			// When the session ended, shipAuthority clears actor.Session so
+			// OpenPullRequest skips reviewAgain. Only true 0-finding rounds may
+			// ship armed without reviewAgain; rounds with findings fail closed
+			// unarmed (WP-2236, ADR166 #2).
+			return roundOut{Do: doRelease, Why: "the session ended with review findings that still need review gating"}
 		}
 		return roundOut{Do: doShip}
 	}
@@ -831,7 +835,9 @@ func carriesRound(o string) string {
 func roundRunOpen(ctx context.Context, q queryer, round int64) (open bool, err error) {
 	err = q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w LEFT JOIN agent_runs o ON w.run_id IS NOT NULL AND `+carriesRound("o")+`
 		LEFT JOIN agent_sessions x ON x.id = w.session_id
-		WHERE w.id = ? AND ((w.run_id IS NOT NULL AND o.id IS NOT NULL) OR (w.run_id IS NULL AND w.issue_id IS NULL AND x.id IS NOT NULL AND x.ended_at IS NULL)))`, round).Scan(&open)
+		WHERE w.id = ? AND ((w.run_id IS NOT NULL AND o.id IS NOT NULL)
+			OR (w.run_id IS NULL AND w.issue_id IS NULL AND x.id IS NOT NULL AND (x.ended_at IS NULL
+				OR (w.state = 'pending' AND w.before_pr != '' AND EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')))))))`, round).Scan(&open)
 	return open, err
 }
 
