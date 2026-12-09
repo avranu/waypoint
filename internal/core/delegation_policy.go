@@ -299,50 +299,28 @@ type delegPolicy struct {
 	byHarness map[string]*delegPolicy
 }
 
-// delegStoredHarness normalizes a stored delegation_assignments.harness value:
-// legacy empty strings represent pre-migration Claude rows, while "unknown"
-// remains unattributed (WP-2260).
-func delegStoredHarness(stored string) string {
+// delegPartition is the estimate a delegation_assignments.harness value
+// belongs to. It is the harness of the agent the arm was drawn for, recorded
+// at the draw and never changed. Rows drawn before it was recorded, and draws
+// for callers that carry no harness evidence, hold "" and stay in Claude
+// Code's estimate, as every row did before WP-2260; Waypoint does not guess a
+// harness for them after the fact.
+func delegPartition(stored string) string {
 	return cmp(stored, "claude")
 }
 
-// delegRenderHarness chooses the harness whose guidance text should be
-// rendered for a task: positive caller evidence wins, then the task's
-// attributed stored draw harness, defaulting unattributed ("", "unknown") to
-// Claude Code so legacy and evidence-free rows keep Claude's exact text.
-func delegRenderHarness(callerHarness, storedHarness string) string {
-	if callerHarness != "" && callerHarness != "unknown" {
-		return callerHarness
-	}
-	if storedHarness != "" && storedHarness != "unknown" {
-		return storedHarness
-	}
-	return "claude"
-}
-
-// delegHarnessMismatch reports whether positive caller harness evidence
-// disagrees with an attributed stored draw harness. Evidence-free callers
-// ("", "unknown") and unattributed rows ("unknown") never trigger a
-// cross-harness 'mixed' transition.
-func delegHarnessMismatch(storedHarness, callerHarness string) (stored string, mismatch bool) {
-	if callerHarness == "" || callerHarness == "unknown" {
-		return "", false
-	}
-	stored = delegStoredHarness(storedHarness)
-	if stored == "unknown" || stored == callerHarness {
-		return stored, false
-	}
-	return stored, true
-}
-
-func delegRowHarness(r *delegRow) string {
-	return delegStoredHarness(r.harness)
+// delegTextHarness is the harness whose words a task's arm is rendered in:
+// the caller's when it carries evidence, else the harness the arm was drawn
+// for, else Claude Code. The arm itself never changes, so an agent on
+// another harness taking a task over is told the same arm in its own tools.
+func delegTextHarness(caller, stored string) string {
+	return cmp(caller, delegPartition(stored))
 }
 
 // forHarness returns the isolated estimate for harness h (a prior-only policy
 // when h has no drawn tasks yet).
 func (p *delegPolicy) forHarness(h string) *delegPolicy {
-	h = delegStoredHarness(h)
+	h = delegPartition(h)
 	if p != nil && p.byHarness != nil {
 		if sub := p.byHarness[h]; sub != nil {
 			return sub
@@ -658,7 +636,7 @@ func (s *Service) delegPolicyCompute(ctx context.Context, now time.Time) (*deleg
 func delegPolicyFrom(rows []*delegRow, now time.Time) *delegPolicy {
 	groups := map[string][]*delegRow{}
 	for _, r := range rows {
-		h := delegRowHarness(r)
+		h := delegPartition(r.harness)
 		groups[h] = append(groups[h], r)
 	}
 	pol := delegPolicyFit(groups["claude"], now)
@@ -760,18 +738,13 @@ func delegDraw(issueID int64) float64 {
 // DelegationArm is the way of working a task was given.
 type DelegationArm struct {
 	Arm    string `json:"arm"`
-	Policy string `json:"policy"` // thompson, best, excluded, mixed
+	Policy string `json:"policy"` // thompson, best, excluded
 	Text   string `json:"text,omitempty"`
 }
 
-func delegationArmOut(arm, policy, h string) *DelegationArm {
-	return &DelegationArm{Arm: arm, Policy: policy, Text: delegArmText(arm, h)}
-}
-
 // delegHarnessOfSessionRow resolves the harness from an agent_sessions row
-// (cli first, then agent). Both actor and review-round resolvers share this so
-// their session-level precedence always agrees. Non-ErrNoRows read errors are
-// returned so callers never misclassify a transient DB failure as "claude".
+// (cli first, then agent); "" when there is no session or it names none. A
+// read error is returned, never taken for "no harness".
 func (s *Service) delegHarnessOfSessionRow(ctx context.Context, q queryer, sessionID int64) (string, error) {
 	if sessionID == 0 {
 		return "", nil
@@ -790,13 +763,12 @@ func (s *Service) delegHarnessOfSessionRow(ctx context.Context, q queryer, sessi
 	return classifyDelegAgent(agent), nil
 }
 
-// delegHarnessForActor resolves positive harness evidence for an actor from
-// its session row (cli, then agent), falling back to AgentEnv and Agent
-// identity. An unrecognized non-empty Agent or AgentEnv (other than the bare
-// "mcp" transport label) resolves to "other" so unknown non-Claude vendors get
-// generic non-Claude guidance. Returns "" when the actor carries no harness
-// evidence, matching delegHarnessForSession so evidence-free callers never
-// mark another harness's row 'mixed'.
+// delegHarnessForActor resolves an actor's harness from its session row (cli,
+// then agent), falling back to its AgentEnv and Agent identity. An
+// unrecognized non-empty Agent or AgentEnv (other than the bare "mcp"
+// transport label) resolves to "other" so unknown non-Claude vendors get
+// generic non-Claude guidance. It returns "" when the actor carries no
+// harness evidence; such a caller is treated as Claude Code (delegPartition).
 func (s *Service) delegHarnessForActor(ctx context.Context, q queryer, a *Actor) (string, error) {
 	if a == nil {
 		return "", nil
@@ -826,79 +798,27 @@ func (s *Service) delegHarnessForActor(ctx context.Context, q queryer, a *Actor)
 	return "", nil
 }
 
-// delegHarnessForSession resolves the harness for a review round from its
-// session row, falling back to the issue's claimed_by identity and then to the
-// latest agent_runs row (for session-less rounds after shipping clears
-// claimed_by). Returns "" when no positive evidence identifies the caller's
-// harness, so callers can fall back to the task's stored draw harness without
-// mislabeling non-Claude rows as 'mixed'.
-func (s *Service) delegHarnessForSession(ctx context.Context, q queryer, sessionID, issueID int64) (string, error) {
-	h, err := s.delegHarnessOfSessionRow(ctx, q, sessionID)
-	if err != nil {
-		return "", err
-	}
-	if h != "" {
-		return h, nil
-	}
-	if issueID != 0 {
-		var claimedBy string
-		err := q.QueryRowContext(ctx, `SELECT coalesce(claimed_by, '') FROM issues WHERE id = ?`, issueID).Scan(&claimedBy)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return "", err
-		}
-		if err != nil {
-			claimedBy = ""
-		}
-		var runCLI, runAgent string
-		runErr := q.QueryRowContext(ctx, `SELECT coalesce(s.cli, ''), coalesce(r.agent, '')
-			FROM agent_runs r LEFT JOIN agent_sessions s ON s.id = r.session_id
-			WHERE r.issue_id = ? ORDER BY r.id DESC LIMIT 1`, issueID).Scan(&runCLI, &runAgent)
-		if runErr != nil && !errors.Is(runErr, sql.ErrNoRows) {
-			return "", runErr
-		}
-		// When the latest run matches the active claim, prefer its session CLI
-		// over the raw claimed_by agent/model name so CLI-over-agent precedence
-		// (e.g. gemini-cli running google/gemini-2.5-pro, or antigravity with
-		// anthropic/claude-code) agrees with delegHarnessForActor.
-		if trimmedClaim := strings.TrimSpace(claimedBy); trimmedClaim != "" {
-			if runErr == nil && strings.EqualFold(strings.TrimSpace(runAgent), trimmedClaim) {
-				if h := classifyDelegCLI(runCLI); h != "" {
-					return h, nil
-				}
-			}
-			if h := classifyDelegAgent(trimmedClaim); h != "" {
-				return h, nil
-			}
-		}
-		if runErr == nil {
-			if h := classifyDelegCLI(runCLI); h != "" {
-				return h, nil
-			}
-			if h := classifyDelegAgent(runAgent); h != "" {
-				return h, nil
-			}
-		}
-	}
-	return "", nil
+// delegAssignment is a task's stored arm and the harness it was drawn for.
+type delegAssignment struct {
+	arm, policy, harness string
 }
 
-type delegAssignmentRow struct {
-	arm     string
-	policy  string
-	harness string
-}
-
-// delegAssignmentOf reads the task's stored delegation_assignments row, nil when it has none.
-func (s *Service) delegAssignmentOf(ctx context.Context, q queryer, issueID int64) (*delegAssignmentRow, error) {
-	var row delegAssignmentRow
-	err := q.QueryRowContext(ctx, `SELECT arm, policy, harness FROM delegation_assignments WHERE issue_id = ?`, issueID).Scan(&row.arm, &row.policy, &row.harness)
+// delegAssignmentOf is the task's stored arm, nil when it has none.
+func (s *Service) delegAssignmentOf(ctx context.Context, q queryer, issueID int64) (*delegAssignment, error) {
+	var d delegAssignment
+	err := q.QueryRowContext(ctx, `SELECT arm, policy, harness FROM delegation_assignments WHERE issue_id = ?`, issueID).Scan(&d.arm, &d.policy, &d.harness)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return &row, nil
+	return &d, nil
+}
+
+// out is the arm as told to a caller on harness caller ("" when unknown).
+func (d *delegAssignment) out(caller string) *DelegationArm {
+	return &DelegationArm{Arm: d.arm, Policy: d.policy, Text: delegArmText(d.arm, delegTextHarness(caller, d.harness))}
 }
 
 // delegUsageSeen says whether Waypoint sees the agent's usage: its
@@ -915,73 +835,22 @@ func (s *Service) delegUsageSeen(ctx context.Context, a *Actor) bool {
 	return ok
 }
 
-// markDelegationMixed transitions a thompson assignment to 'mixed' through
-// Service.write and emits an event when the row actually changes, so
-// cross-harness takeovers never mutate outside Service.write. A resolved task's
-// trial window is closed (its outcome is measured up to resolved_at), so a
-// later access from another harness (a follow-up claim, a post-resolution
-// review round) is not a takeover and leaves the row alone; reopening clears
-// resolved_at. It reports whether the row changed.
-func (s *Service) markDelegationMixed(ctx context.Context, actor *Actor, issueID int64, storedHarness, callerHarness string) (bool, error) {
-	if actor == nil {
-		actor = SystemActor()
-	}
-	changed := false
-	err := s.write(ctx, actor, func(t *tx) error {
-		res, err := t.ExecContext(ctx, `UPDATE delegation_assignments SET policy = 'mixed' WHERE issue_id = ? AND policy = 'thompson'
-			AND NOT EXISTS (SELECT 1 FROM issues WHERE id = delegation_assignments.issue_id AND resolved_at IS NOT NULL)`, issueID)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			changed = true
-			var projectID int64
-			_ = t.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, issueID).Scan(&projectID)
-			t.emit(&Event{
-				Kind:      "delegation.mixed",
-				ProjectID: projectID,
-				IssueID:   issueID,
-				Field:     "policy",
-				Old:       "thompson",
-				New:       "mixed",
-				Data:      map[string]any{"stored_harness": storedHarness, "caller_harness": callerHarness},
-			})
-		}
-		return nil
-	})
-	return changed, err
-}
-
 // delegationArm is the task's way of working for an agent taking it,
 // drawn the first time and kept. A task whose risk is high is given
-// nothing said; an agent whose usage isn't seen, the best arm. If a task
-// drawn on one harness is later accessed by another harness, the stored row
-// keeps its original draw harness (never flipping on alternating calls) and
-// marks a thompson row 'mixed' so per-harness estimates never mix treatments
-// without inflating high-risk exclusions (WP-2260).
+// nothing said; an agent whose usage isn't seen, the best arm. The arm is
+// drawn from the estimate of the caller's harness, which is kept with it so
+// each harness's outcomes are fitted apart; the text is rendered in the
+// caller's harness's tools (WP-2260).
 func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via string) (*DelegationArm, error) {
 	h, err := s.delegHarnessForActor(ctx, s.db.R, a)
 	if err != nil {
 		return nil, err
 	}
-	if row, err := s.delegAssignmentOf(ctx, s.db.R, i.ID); err != nil || row != nil {
-		if err != nil {
+	if got, err := s.delegAssignmentOf(ctx, s.db.R, i.ID); err != nil || got != nil {
+		if got == nil {
 			return nil, err
 		}
-		if stored, mismatch := delegHarnessMismatch(row.harness, h); mismatch && row.policy == "thompson" {
-			changed, uerr := s.markDelegationMixed(ctx, a, i.ID, stored, h)
-			if uerr != nil {
-				return nil, uerr
-			}
-			if changed {
-				row.policy = "mixed"
-			} else if row, err = s.delegAssignmentOf(ctx, s.db.R, i.ID); err != nil {
-				return nil, err
-			} else if row == nil {
-				return nil, nil
-			}
-		}
-		return delegationArmOut(row.arm, row.policy, delegRenderHarness(h, row.harness)), nil
+		return got.out(h), err
 	}
 	if i.ClaimedAt == nil || s.now().Sub(*i.ClaimedAt) > delegClaimFresh {
 		return nil, nil
@@ -993,18 +862,17 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 	if r == nil {
 		return nil, errors.New("no risk for the task")
 	}
-	storeHarness := cmp(h, "unknown")
 	risk := r.Level
 	arm, policy, propensity := delegArmNone, "excluded", 1.0
 	shares := map[string]float64{}
 	if risk != "high" {
-		pol, err := s.delegPolicyNow(ctx)
+		all, err := s.delegPolicyNow(ctx)
 		if err != nil {
 			return nil, err
 		}
-		hpol := pol.forHarness(storeHarness)
-		names, loads := hpol.candidates(false)
-		pb := hpol.primary.pBest(loads)
+		pol := all.forHarness(h)
+		names, loads := pol.candidates(false)
+		pb := pol.primary.pBest(loads)
 		sh := prepShares(pb, nil)
 		for n, name := range names {
 			shares[name] = math.Round(sh[n]*1e4) / 1e4
@@ -1013,94 +881,36 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 			at := prepPick(sh, delegDraw(i.ID))
 			arm, policy, propensity = names[at], "thompson", sh[at]
 		} else {
-			arm, policy = names[hpol.best(names, pb)], "best"
+			arm, policy = names[pol.best(names, pb)], "best"
 		}
 	}
 	raw, _ := json.Marshal(shares)
-	writeActor := a
-	if writeActor == nil {
-		writeActor = SystemActor()
-	}
-	var got *DelegationArm
-	if err := s.write(ctx, writeActor, func(t *tx) error {
-		prev, err := s.delegAssignmentOf(ctx, t, i.ID)
-		if err != nil {
-			return err
-		}
-		if _, err := t.ExecContext(ctx, `INSERT INTO delegation_assignments(issue_id, arm, policy, propensity, shares, risk, text_len, via, assigned_at, harness)
-			VALUES (?,?,?,?,?,?,?,?,?,?)
-			ON CONFLICT(issue_id) DO UPDATE SET
-				policy = CASE WHEN delegation_assignments.policy = 'thompson'
-					AND delegation_assignments.harness != 'unknown'
-					AND excluded.harness != 'unknown'
-					AND coalesce(nullif(delegation_assignments.harness, ''), 'claude') != excluded.harness
-					AND NOT EXISTS (SELECT 1 FROM issues WHERE id = delegation_assignments.issue_id AND resolved_at IS NOT NULL)
-				THEN 'mixed' ELSE delegation_assignments.policy END`,
-			i.ID, arm, policy, propensity, string(raw), risk, prepTextLen(i), via, s.nowMS(), storeHarness); err != nil {
-			return err
-		}
-		row, err := s.delegAssignmentOf(ctx, t, i.ID)
-		if err != nil {
-			return err
-		}
-		if prev != nil && prev.policy == "thompson" && row != nil && row.policy == "mixed" {
-			if stored, mismatch := delegHarnessMismatch(prev.harness, h); mismatch {
-				t.emit(&Event{
-					Kind:      "delegation.mixed",
-					ProjectID: i.ProjectID,
-					IssueID:   i.ID,
-					Field:     "policy",
-					Old:       "thompson",
-					New:       "mixed",
-					Data:      map[string]any{"stored_harness": stored, "caller_harness": h},
-				})
-			}
-		}
-		if row != nil {
-			got = delegationArmOut(row.arm, row.policy, delegRenderHarness(h, row.harness))
-		}
-		return nil
-	}); err != nil {
+	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO delegation_assignments(issue_id, arm, policy, propensity, shares, risk, text_len, via, assigned_at, harness)
+		VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_id) DO NOTHING`,
+		i.ID, arm, policy, propensity, string(raw), risk, prepTextLen(i), via, s.nowMS(), h); err != nil {
 		return nil, err
 	}
-	return got, nil
+	got, err := s.delegAssignmentOf(ctx, s.db.W, i.ID)
+	if got == nil {
+		return nil, err
+	}
+	return got.out(h), err
 }
 
-// delegationRoundLine is a pure read of what a review round's prompt adds for
-// the task's arm ("" for none or no arm), adapted to the reviewing session's
-// harness via delegRenderHarness (positive session evidence, else the task's
-// stored draw harness, defaulting unattributed rows to Claude Code).
+// delegationRoundLine is what a review round's prompt adds for the task's
+// arm ("" for none, or no arm), in the words of the reviewing session's
+// harness, else of the harness the arm was drawn for.
 func (s *Service) delegationRoundLine(ctx context.Context, issueID, sessionID int64) string {
-	h, err := s.delegHarnessForSession(ctx, s.db.R, sessionID, issueID)
+	got, err := s.delegAssignmentOf(ctx, s.db.R, issueID)
+	if err != nil || got == nil {
+		return ""
+	}
+	h, err := s.delegHarnessOfSessionRow(ctx, s.db.R, sessionID)
 	if err != nil {
 		s.log.WarnContext(ctx, "delegation: resolve review-round harness", "issue", issueID, "session", sessionID, "err", err)
 		h = ""
 	}
-	row, err := s.delegAssignmentOf(ctx, s.db.R, issueID)
-	if err != nil || row == nil {
-		return ""
-	}
-	return delegArmRound(row.arm, delegRenderHarness(h, row.harness))
-}
-
-// recordDelegationRoundHarness marks a thompson assignment 'mixed' via
-// Service.write when positive evidence shows a review round is running on a
-// different harness than the original draw. Called from planFromFindings
-// alongside setRoundPrompt so prompt reads stay side-effect free.
-func (s *Service) recordDelegationRoundHarness(ctx context.Context, issueID, sessionID int64) error {
-	h, err := s.delegHarnessForSession(ctx, s.db.R, sessionID, issueID)
-	if err != nil || h == "" {
-		return err
-	}
-	row, err := s.delegAssignmentOf(ctx, s.db.R, issueID)
-	if err != nil || row == nil {
-		return err
-	}
-	if stored, mismatch := delegHarnessMismatch(row.harness, h); mismatch && row.policy == "thompson" {
-		_, err := s.markDelegationMixed(ctx, SystemActor(), issueID, stored, h)
-		return err
-	}
-	return nil
+	return delegArmRound(got.arm, delegTextHarness(h, got.harness))
 }
 
 // DelegationArmReport is one arm's figures.
@@ -1167,10 +977,9 @@ type DelegationGuard struct {
 type DelegationReport struct {
 	At        time.Time                    `json:"at"`
 	Outcome   string                       `json:"outcome"`
-	Given     int                          `json:"given"`           // tasks given an arm
-	Excluded  int                          `json:"excluded"`        // high risk: nothing said
-	Best      int                          `json:"best"`            // usage not seen: the best arm
-	Mixed     int                          `json:"mixed,omitempty"` // cross-harness takeover: kept out of estimates
+	Given     int                          `json:"given"`    // tasks given an arm
+	Excluded  int                          `json:"excluded"` // high risk: nothing said
+	Best      int                          `json:"best"`     // usage not seen: the best arm
 	Spread    float64                      `json:"spread"`
 	Arms      []DelegationArmReport        `json:"arms"`
 	Guards    []DelegationGuard            `json:"guards"`
@@ -1203,8 +1012,6 @@ func (p *delegPolicy) report(now time.Time) *DelegationReport {
 			rep.Excluded++
 		case "best":
 			rep.Best++
-		case "mixed":
-			rep.Mixed++
 		case "thompson":
 			drawn[r.arm] = append(drawn[r.arm], r)
 		}
@@ -1331,11 +1138,7 @@ func delegFigures(rows []*delegRow, now time.Time) DelegationFigures {
 func (r *DelegationReport) String() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "How agents are told to delegate (WP-1262), decided on %s, as of %s:\n", r.Outcome, r.At.Format("2006-01-02 15:04"))
-	mixed := ""
-	if r.Mixed > 0 {
-		mixed = fmt.Sprintf(", %d mixed-harness", r.Mixed)
-	}
-	fmt.Fprintf(&b, "  %d tasks given an arm: %d excluded (high risk: nothing said), %d the best arm (usage not seen)%s; the rest drawn.\n", r.Given, r.Excluded, r.Best, mixed)
+	fmt.Fprintf(&b, "  %d tasks given an arm: %d excluded (high risk: nothing said), %d the best arm (usage not seen); the rest drawn.\n", r.Given, r.Excluded, r.Best)
 	if r.Spread > 0 {
 		fmt.Fprintf(&b, "  One task's cost varies by a factor of %.1f once covariates are out.\n", math.Exp(r.Spread))
 	}
