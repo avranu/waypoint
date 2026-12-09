@@ -1010,3 +1010,210 @@ func TestNonCLIIdleRoundRunningAdvancesOnAgreeingCheck(t *testing.T) {
 		t.Errorf("round state = %q, want %q", state, RoundDone)
 	}
 }
+
+// WP-2258 (Audit #3612.1 / #3598.8): when a task-bound cliPolled held round's
+// agent run has ended and the forge keeps returning 503 past heldShipRetry,
+// heldUnshipped returns "" (run already ended) so advanceStep stops the step
+// with StopYours ("Waypoint keeps retrying in the background") and hands off
+// cleanly to shipSettledRounds once the forge recovers.
+func TestCLIPolledEndedRunForgeOutageStopsWithBackgroundRetry(t *testing.T) {
+	a, g, _, sid, _, roundID, _ := cliPolledRunningEnv(t, "wp-2258-ended-outage", true)
+	now := a.s.nowMS()
+	if _, err := a.s.db.W.Exec(`UPDATE agent_runs SET ended_at = ?, outcome = 'done' WHERE id = (SELECT run_id FROM work_log WHERE id = ?)`, now, roundID); err != nil {
+		t.Fatal(err)
+	}
+	g.createErr = &forgeAPIError{status: 503, body: "upstream outage"}
+
+	// First tick: decideRound returns doEnd (run ended) -> endRunningStepRound
+	// marks RoundInterrupted -> shipOwed tries to open and hits 503 (sets ShipFirst).
+	a.tick(reviewAuditRecheck + time.Second)
+	bp := roundBeforePR(a.ctx, a.s.db.R, roundID)
+	if bp == nil || bp.ShipFirst == 0 {
+		t.Fatalf("after first 503, before_pr = %+v, want ShipFirst > 0", bp)
+	}
+
+	// Cross heldShipRetry: advanceStep gives up retrying inline and stops with
+	// StopYours + background-retry detail because the run already ended.
+	a.tick(heldShipRetry + time.Minute)
+	var stepState, stepReason, stepDetail string
+	if err := a.s.db.R.QueryRow(`SELECT state, reason, detail FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState, &stepReason, &stepDetail); err != nil {
+		t.Fatal(err)
+	}
+	if stepState != StepStopped || stepReason != StopYours || !strings.Contains(stepDetail, "Waypoint keeps retrying in the background") {
+		t.Fatalf("step = (%q, %q, %q), want (%q, %q, containing background retry)", stepState, stepReason, stepDetail, StepStopped, StopYours)
+	}
+
+	// Forge recovers: shipSettledRounds opens the PR cleanly.
+	g.createErr = nil
+	bp = roundBeforePR(a.ctx, a.s.db.R, roundID)
+	a.setClock(time.UnixMilli(bp.ShipNext).Add(time.Second))
+	a.s.shipSettledRounds(a.ctx)
+	a.s.Wait()
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("after recovery, shipSettledRounds opened %d PRs, want 1", len(created))
+	}
+}
+
+// WP-2258 (Audit #3612.2 / #3598.10): non-CLI (Claude) idle sessions in
+// RoundRunning handle doWait ("waiting on Waypoint"), doRelease (falls through
+// to shipOwed and opens unarmed), and doEnd (runs endRunningStepRound including
+// shipEnds and stale review-news cancellation).
+func TestNonCLIIdleRoundRunningReleaseEndAndWait(t *testing.T) {
+	setupClaudeRunning := func(t *testing.T) (*apEnv, *shipForge, int64, int64) {
+		t.Helper()
+		a, _, g, _ := shippedWithBox(t)
+		g.heads["wp-1-first"] = shippedHead
+		roundID := a.heldRound()
+		a.stopWith("Waiting for review.")
+		a.tick(61 * time.Second)
+
+		var auditID int64
+		if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key LIKE ? ORDER BY id DESC LIMIT 1`, fmt.Sprintf("review-round:%d%%", roundID)).Scan(&auditID); err != nil {
+			t.Fatal(err)
+		}
+		now := a.s.nowMS()
+		if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = '1 finding', to_sha = ?, finished_at = ? WHERE id = ?`,
+			shippedHead, now, auditID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state, note, decided_at)
+			VALUES (?, 1, 'Race', 'a.go', 1, 'high', 'p', 'rejected', 'safe', ?)`, auditID, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = 'running', started_at = ?, updated_at = ?, before_pr = json_set(before_pr, '$.shipped_head_sha', ?, '$.shipped_head_time', ?) WHERE id = ?`,
+			now, now, shippedHead, shippedHeadTime, roundID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionIdle, a.session); err != nil {
+			t.Fatal(err)
+		}
+		return a, g, roundID, auditID
+	}
+
+	t.Run("doWait_sets_waiting_on_Waypoint_detail", func(t *testing.T) {
+		a, g, roundID, _ := setupClaudeRunning(t)
+		now := a.s.nowMS()
+		if _, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, purpose, status, owner_id, request_key, session_id, created_at)
+			VALUES (?, 1, 'acme/app', 'branch', 'wp-1-first', ?, ?, ?, ?, ?, ?, ?)`,
+			a.p.ID, shippedHead, AuditCheck, AuditRunning, a.admin.User.ID, fmt.Sprintf(checkAuditKey, roundID), a.session, now); err != nil {
+			t.Fatal(err)
+		}
+		a.setClock(a.clockNow().Add(reviewAuditRecheck + time.Second))
+		a.s.RunAutopilot(a.ctx)
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("expected wait while check is running, opened %d PRs", len(created))
+		}
+		var stepState, detail string
+		if err := a.s.db.R.QueryRow(`SELECT state, detail FROM autopilot_steps WHERE session_id = ?`, a.session).Scan(&stepState, &detail); err != nil {
+			t.Fatal(err)
+		}
+		if stepState != StepWaiting || !strings.Contains(detail, "waiting on Waypoint:") {
+			t.Errorf("step = (%q, %q), want (%q, containing 'waiting on Waypoint:')", stepState, detail, StepWaiting)
+		}
+	})
+
+	t.Run("doRelease_falls_through_and_opens_unarmed", func(t *testing.T) {
+		a, g, roundID, _ := setupClaudeRunning(t)
+		now := a.s.nowMS()
+		// Disagreed mark check older than heldScreenWait -> decideIdle returns doRelease.
+		old := now - (heldScreenWait + time.Minute).Milliseconds()
+		res, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, purpose, status, owner_id, request_key, session_id, created_at, finished_at)
+			VALUES (?, 1, 'acme/app', 'branch', 'wp-1-first', ?, ?, ?, ?, ?, ?, ?, ?)`,
+			a.p.ID, shippedHead, AuditCheck, AuditDone, a.admin.User.ID, fmt.Sprintf(checkAuditKey, roundID), a.session, old, old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkID, _ := res.LastInsertId()
+		if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+			VALUES (?, 1, 'Disagree', 'a.go', 1, 'high', 'rejection wrong')`, checkID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`UPDATE work_log SET updated_at = ? WHERE id = ?`, old, roundID); err != nil {
+			t.Fatal(err)
+		}
+		a.setClock(a.clockNow().Add(reviewAuditRecheck + time.Second))
+		a.s.RunAutopilot(a.ctx)
+		a.s.Wait()
+		if created, _, _, _ := g.snapshot(); len(created) != 1 {
+			t.Fatalf("non-CLI idle doRelease opened %d PRs, want 1", len(created))
+		}
+		var armedAt sql.NullInt64
+		if err := a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE head_ref = 'wp-1-first' ORDER BY id DESC LIMIT 1`).Scan(&armedAt); err != nil {
+			t.Fatal(err)
+		}
+		if armedAt.Valid {
+			t.Errorf("unreviewed doRelease armed PR (armed_at=%d), must fail closed", armedAt.Int64)
+		}
+	})
+
+	t.Run("doEnd_runs_endRunningStepRound_and_shipEnds", func(t *testing.T) {
+		a, g, roundID, _ := setupClaudeRunning(t)
+		now := a.s.nowMS()
+		// Seed a prior failed ship attempt (ship_first) and a queued review:<round>
+		// session message; with no check audit, decideIdle returns doEnd.
+		if _, err := a.s.db.W.Exec(`UPDATE work_log SET before_pr = json_set(before_pr, '$.ship_first', ?, '$.ship_err', '503 outage') WHERE id = ?`,
+			now-int64(time.Minute/time.Millisecond), roundID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`INSERT INTO session_messages(session_id, step_key, body, state, created_at) VALUES (?, ?, 'stale findings', 'queued', ?)`,
+			a.session, fmt.Sprintf("review:%d", roundID), now); err != nil {
+			t.Fatal(err)
+		}
+		// Keep shipOwed from reopening immediately by marking ship_stop after
+		// endRunningStepRound's shipEnds runs, or let shipOwed fail with 503?
+		// Actually shipEnds sets ship_stop, so shipOwed won't open!
+		a.setClock(a.clockNow().Add(reviewAuditRecheck + time.Second))
+		a.s.RunAutopilot(a.ctx)
+		a.s.Wait()
+
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("after shipEnds on doEnd, opened %d PRs, want 0", len(created))
+		}
+		var state string
+		if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		if state != RoundDone {
+			t.Errorf("round state = %q, want %q (ended by shipEnds)", state, RoundDone)
+		}
+		if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp == nil || bp.ShipStop == "" {
+			t.Errorf("before_pr = %+v, want ShipStop set by endRunningStepRound's shipEnds", bp)
+		}
+		var queued int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key = ? AND state = 'queued'`,
+			a.session, fmt.Sprintf("review:%d", roundID)).Scan(&queued); err != nil {
+			t.Fatal(err)
+		}
+		if queued != 0 {
+			t.Errorf("queued review:%d session messages = %d, want 0", roundID, queued)
+		}
+	})
+
+	t.Run("doEnd_without_shipFirst_marks_failed_and_cancels_news", func(t *testing.T) {
+		a, _, roundID, _ := setupClaudeRunning(t)
+		now := a.s.nowMS()
+		if _, err := a.s.db.W.Exec(`INSERT INTO session_messages(session_id, step_key, body, state, created_at) VALUES (?, ?, 'stale findings', 'queued', ?)`,
+			a.session, fmt.Sprintf("review:%d", roundID), now); err != nil {
+			t.Fatal(err)
+		}
+		a.setClock(a.clockNow().Add(reviewAuditRecheck + time.Second))
+		a.s.RunAutopilot(a.ctx)
+		a.s.Wait()
+
+		var state, reason string
+		if err := a.s.db.R.QueryRow(`SELECT state, reason FROM work_log WHERE id = ?`, roundID).Scan(&state, &reason); err != nil {
+			t.Fatal(err)
+		}
+		if state != RoundFailed || !strings.Contains(reason, "session went idle") {
+			t.Errorf("round = (%q, %q), want (%q, containing 'session went idle')", state, reason, RoundFailed)
+		}
+		var queued int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key = ? AND state = 'queued'`,
+			a.session, fmt.Sprintf("review:%d", roundID)).Scan(&queued); err != nil {
+			t.Fatal(err)
+		}
+		if queued != 0 {
+			t.Errorf("queued review:%d session messages = %d, want 0", roundID, queued)
+		}
+	})
+}
