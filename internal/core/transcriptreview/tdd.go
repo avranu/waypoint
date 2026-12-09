@@ -14,7 +14,7 @@ const (
 )
 
 // failureModeCues indicate the agent explicitly reasoned about verifying that a
-// test fails before/without the fix (Jess's "what would make this fail" and
+// test fails before/without the fix (WP-1936's "what would make this fail" and
 // "does it fail" signal).
 var failureModeCues = []string{
 	"fail without",

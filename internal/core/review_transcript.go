@@ -9,6 +9,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
@@ -23,9 +24,10 @@ const (
 	transcriptReviewTimeout = 90 * time.Second
 )
 
-// transcriptReviewSchema is the package-level JSON Schema sent to the
-// cross-family transcript reviewer so TestModelSchemasStrict walks it (WP-662).
-var transcriptReviewSchema = transcriptreview.ReviewSchema()
+// transcriptReviewSchema is the JSON Schema sent to the cross-family
+// transcript reviewer, built on first use to keep package init cheap
+// (WP-1398); TestModelSchemasStrict walks it (WP-662).
+var transcriptReviewSchema = sync.OnceValue(transcriptreview.ReviewSchema)
 
 type transcriptSessionRef struct {
 	userID  int64
@@ -577,7 +579,7 @@ func (s *Service) executeTranscriptQualityReview(ctx context.Context, prep *tran
 			})
 		}
 		var ans transcriptreview.ReviewResult
-		used, _, err := s.runChain(rctx, chain, transcriptreview.ReviewSystemPrompt, userPrompt, transcriptReviewSchema, &ans, transcriptReviewTimeout)
+		used, _, err := s.runChain(rctx, chain, transcriptreview.ReviewSystemPrompt, userPrompt, transcriptReviewSchema(), &ans, transcriptReviewTimeout)
 		cancel()
 		if err != nil {
 			runErr = err

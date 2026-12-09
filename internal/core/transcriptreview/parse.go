@@ -7,12 +7,12 @@ import (
 	"encoding/json"
 	"io"
 	"path"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 	"git.jmann.me/claude/waypoint/internal/transcript"
 )
 
@@ -31,16 +31,16 @@ const (
 )
 
 var (
-	exitCodeRE = regexp.MustCompile(`(?i)(?:exited with code|exit status|exit code:?)\s+(\d+)`)
+	exitCodeRE = lazyre.New(`(?i)(?:exited with code|exit status|exit code:?)\s+(\d+)`)
 	// harnessExitRE is the exit code a harness puts at the head of a shell
 	// tool's output (Codex "Exit code: 1" / "Process exited with code 1",
 	// Claude Code "Exit code 1"): the command's own, unlike an exit status a
 	// log prints further down.
-	harnessExitRE     = regexp.MustCompile(`^(?:Exit code:?|Process exited with code)\s+(-?\d+)\b`)
-	syntaxErrorRE     = regexp.MustCompile(`(?i)syntax ?error|unexpected token|expected '[;)}]'`)
-	patchFileRE       = regexp.MustCompile(`(?m)^\*\*\* (?:Update|Add|Delete) File:\s*(.+?)\s*$`)
-	heredocStartRE    = regexp.MustCompile(`<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_-]*)['"]?`)
-	nonZeroFailuresRE = regexp.MustCompile(`(?i)\b[1-9]\d*\s+failed\b|\bfailures?:\s*[1-9]\d*\b`)
+	harnessExitRE     = lazyre.New(`^(?:Exit code:?|Process exited with code)\s+(-?\d+)\b`)
+	syntaxErrorRE     = lazyre.New(`(?i)syntax ?error|unexpected token|expected '[;)}]'`)
+	patchFileRE       = lazyre.New(`(?m)^\*\*\* (?:Update|Add|Delete) File:\s*(.+?)\s*$`)
+	heredocStartRE    = lazyre.New(`<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_-]*)['"]?`)
+	nonZeroFailuresRE = lazyre.New(`(?i)\b[1-9]\d*\s+failed\b|\bfailures?:\s*[1-9]\d*\b`)
 	strictFailLines   = []string{
 		"--- FAIL:",
 		"FAIL\t",

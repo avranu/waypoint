@@ -43,9 +43,9 @@ func TestPipelineEndpointsSecurityCASAndInheritance(t *testing.T) {
 		t.Fatalf("create WPB issue: %d %v", code, issB)
 	}
 
-	// 1. Catalog (9 baseline + 11 opt-in expanded checks = 20)
+	// 1. Catalog (10 baseline, transcript_quality included, + 11 opt-in expanded checks = 21)
 	var catalog []core.PipelineCheckMeta
-	if code := web.json("GET", "/api/v1/pipeline/catalog", nil, &catalog); code != 200 || len(catalog) != 20 {
+	if code := web.json("GET", "/api/v1/pipeline/catalog", nil, &catalog); code != 200 || len(catalog) != 21 {
 		t.Fatalf("catalog: %d len=%d", code, len(catalog))
 	}
 
