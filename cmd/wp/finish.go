@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -279,7 +280,10 @@ func (c *cli) codeToShip(f prOpenFlags, keys []string) (bool, error) {
 	// Every key must be some commit's, held from an earlier pre-PR review on a
 	// generic branch, or claimed in this checkout on a generic branch — and no
 	// unmatched commit may name another task.
-	subjects := c.ownCommitSubjects(f, base, branch)
+	subjects, err := c.ownCommitSubjects(f, base, branch)
+	if err != nil {
+		return false, err
+	}
 	if len(subjects) > 0 {
 		foreignCache := map[string]bool{}
 		isForeign := func(cand string) (bool, error) {
@@ -310,9 +314,13 @@ func (c *cli) codeToShip(f prOpenFlags, keys []string) (bool, error) {
 		claimed := false
 		if !allMatched && !held && !otherBranch && !otherTask {
 			var claimErr error
-			claimed, claimErr = c.checkoutClaimsKeys(top, branch, keys)
+			claimed, claimErr = c.checkoutClaimsKeys(top, branch, base, keys)
 			if claimErr != nil {
-				if c.prOpenFrom(f, branch) {
+				open, err := c.prOpenFrom(f, branch)
+				if err != nil {
+					return false, err
+				}
+				if open {
 					return true, nil
 				}
 				merged, merr := c.prMergedFrom(f, branch)
@@ -348,7 +356,7 @@ func (c *cli) codeToShip(f prOpenFlags, keys []string) (bool, error) {
 			}
 		}
 	}
-	return c.prOpenFrom(f, branch), nil
+	return c.prOpenFrom(f, branch)
 }
 
 // isRealTask reports whether cand exists as a task visible to this caller on
@@ -381,53 +389,50 @@ func (c *cli) isRealTask(cand string) (bool, error) {
 // Merged-in side branches without an open PR — whether forked from base or
 // from one of this branch's own commits — are NOT excluded, so their commits
 // remain visible to the other-task check (WP-2259).
-func stackedParentsOnLineWith(base, branch string, openBranches func() map[string]bool) []string {
+func stackedParentsOnLineWith(base, branch string, openFrom func(name string) (bool, error)) ([]string, error) {
 	refs := stackedOn(base, branch)
 	if len(refs) == 0 {
-		return nil
+		return nil, nil
 	}
 	fpOut, err := localGit("rev-list", "--first-parent", base+"..HEAD")
 	if err != nil || strings.TrimSpace(fpOut) == "" {
-		return refs
+		return refs, nil
 	}
 	onLine := map[string]bool{}
 	for _, h := range strings.Fields(fpOut) {
 		onLine[h] = true
 	}
-	var open map[string]bool
 	var kept []string
 	for _, r := range refs {
 		if tip, err := localGit("rev-parse", "-q", "--verify", r+"^{commit}"); err == nil && onLine[strings.TrimSpace(tip)] {
 			kept = append(kept, r)
 			continue
 		}
-		if openBranches == nil {
-			continue
-		}
-		if open == nil {
-			open = openBranches()
-		}
-		name := strings.TrimPrefix(strings.TrimPrefix(r, "origin/"), "refs/heads/")
-		if !open[name] {
+		if openFrom == nil {
 			continue
 		}
 		out, err := localGit("rev-list", base+".."+r)
-		if err != nil {
+		if err != nil || !slices.ContainsFunc(strings.Fields(out), func(h string) bool { return onLine[h] }) {
 			continue
 		}
-		for _, h := range strings.Fields(out) {
-			if onLine[h] {
-				kept = append(kept, r)
-				break
-			}
+		open, err := openFrom(strings.TrimPrefix(strings.TrimPrefix(r, "origin/"), "refs/heads/"))
+		if err != nil {
+			return nil, err
+		}
+		if open {
+			kept = append(kept, r)
 		}
 	}
-	return kept
+	return kept, nil
 }
 
-func (c *cli) stackedParentsOnLine(f prOpenFlags, base, branch string) []string {
-	return stackedParentsOnLineWith(base, branch, func() map[string]bool {
-		return c.openPRBranches(f)
+// stackedParentsOnLine is stackedParentsOnLineWith asking the server which
+// candidate parents have a pull request open; a failed lookup is an error,
+// since a parent taken for merged-in work (or the reverse) changes whose
+// commits these are (WP-2259).
+func (c *cli) stackedParentsOnLine(f prOpenFlags, base, branch string) ([]string, error) {
+	return stackedParentsOnLineWith(base, branch, func(name string) (bool, error) {
+		return c.prOpenFrom(f, name)
 	})
 }
 
@@ -436,25 +441,30 @@ func (c *cli) stackedParentsOnLine(f prOpenFlags, base, branch string) []string 
 // excluded (--no-merges) while merged-in side-branch commits remain visible so
 // they cannot bypass the other-task check (WP-665, WP-2259).
 func ownCommitSubjects(base, branch string) []string {
-	return ownCommitSubjectsWith(base, branch, nil)
+	subjects, _ := ownCommitSubjectsWith(base, branch, nil)
+	return subjects
 }
 
-func (c *cli) ownCommitSubjects(f prOpenFlags, base, branch string) []string {
-	return ownCommitSubjectsWith(base, branch, func() map[string]bool {
-		return c.openPRBranches(f)
+func (c *cli) ownCommitSubjects(f prOpenFlags, base, branch string) ([]string, error) {
+	return ownCommitSubjectsWith(base, branch, func(name string) (bool, error) {
+		return c.prOpenFrom(f, name)
 	})
 }
 
-func ownCommitSubjectsWith(base, branch string, openBranches func() map[string]bool) []string {
+func ownCommitSubjectsWith(base, branch string, openFrom func(name string) (bool, error)) ([]string, error) {
 	args := []string{"log", "--no-merges", "--format=%s", base + "..HEAD"}
-	if not := stackedParentsOnLineWith(base, branch, openBranches); len(not) > 0 {
+	not, err := stackedParentsOnLineWith(base, branch, openFrom)
+	if err != nil {
+		return nil, err
+	}
+	if len(not) > 0 {
 		args = append(append(args, "--not"), not...)
 	}
 	out, err := localGit(args...)
 	if err != nil || strings.TrimSpace(out) == "" {
-		return nil
+		return nil, nil
 	}
-	return strings.Split(strings.TrimSpace(out), "\n")
+	return strings.Split(strings.TrimSpace(out), "\n"), nil
 }
 
 // branchNamesOtherTask says whether branch carries any task-key-shaped token
@@ -555,29 +565,50 @@ func subjectsNameOtherKeyWith(subjects []string, keys []string, branch string, i
 }
 
 // checkoutClaimsKeys reports whether this git checkout (including claims taken
-// in any subdirectory of top) holds fresh claims (within claimMaxAge) recorded
-// on this exact branch whose active open keys equal keys. Claims recorded on
-// other branches or without a recorded branch are ignored. When open claims on
-// this branch overlap keys without matching the exact set (for example, taking
-// WP-1 and WP-2 on the same generic branch and shipping only WP-2 with unkeyed
-// commits), it fails closed with an actionable error rather than silently
-// closing the task Done without a PR or attributing another task's commits.
-func (c *cli) checkoutClaimsKeys(top, branch string, keys []string) (bool, error) {
+// in any subdirectory of top) holds fresh claims (within claimMaxAge) for this
+// branch whose active open keys equal keys. A task is this branch's when it was
+// taken on it, or taken on the base branch or a detached HEAD before every
+// commit the branch has of its own (wp take, then git switch -c): a claim left
+// on main doesn't own an older branch, nor one taken on another branch this
+// one. A take with no branch recorded (an older claim) owns none. When open
+// claims on this branch overlap keys without matching the exact set (for
+// example, taking WP-1 and WP-2 on the same generic branch and shipping only
+// WP-2 with unkeyed commits), it fails closed with an actionable error rather
+// than silently closing the task Done without a PR or attributing another
+// task's commits. It reads the state afresh: another wp may have taken a task
+// since this one started (WP-2259).
+func (c *cli) checkoutClaimsKeys(top, branch, base string, keys []string) (bool, error) {
 	if top == "" || branch == "" || len(keys) == 0 {
 		return false, nil
 	}
+	st := c.freshState()
+	since := time.Time{}
+	sinceRead := false
+	ownsBranch := func(t claimTake) bool {
+		if t.Branch == branch {
+			return true
+		}
+		if t.Branch != "" && (base == "" || t.Branch != strings.TrimPrefix(base, "origin/")) {
+			return false
+		}
+		if !sinceRead {
+			sinceRead = true
+			since = firstOwnCommitTime(base)
+		}
+		return !since.IsZero() && !since.Before(t.At.Truncate(time.Second))
+	}
 	var claimed []string
-	for dir, cl := range c.state.Claims {
+	for dir, cl := range st.Claims {
 		if cl == nil || cl.top(dir) != top {
 			continue
 		}
-		if !cl.ClaimedAt.IsZero() && time.Since(cl.ClaimedAt) > claimMaxAge {
-			continue
+		for _, k := range cl.keys() {
+			t, ok := cl.takenOf(k)
+			if !ok || time.Since(t.At) > claimMaxAge || !ownsBranch(t) {
+				continue
+			}
+			claimed = addKeys(claimed, k)
 		}
-		if cl.Branch != branch {
-			continue
-		}
-		claimed = addKeys(claimed, cl.keys()...)
 	}
 	if len(claimed) == 0 {
 		return false, nil
@@ -620,6 +651,32 @@ func (c *cli) checkoutClaimsKeys(top, branch string, keys []string) (bool, error
 		return true, nil
 	}
 	return false, fmt.Errorf("%s has pushed commits that don't name an issue, and this checkout holds open claims for %s on this branch; nothing was shipped or finished (run `wp pr open --issue %s` to ship them, `wp ship %s` to ship them together, or `--no-ship` to finish without them)", branch, strings.Join(active, ", "), keys[0], strings.Join(active, " "))
+}
+
+// firstOwnCommitTime is when the earliest commit on HEAD beyond base was
+// committed; zero when there is none or git can't say.
+func firstOwnCommitTime(base string) time.Time {
+	if base == "" {
+		return time.Time{}
+	}
+	out, err := localGit("log", "--format=%ct", base+"..HEAD")
+	if err != nil {
+		return time.Time{}
+	}
+	var first int64
+	for _, f := range strings.Fields(out) {
+		n, err := strconv.ParseInt(f, 10, 64)
+		if err != nil {
+			return time.Time{}
+		}
+		if first == 0 || n < first {
+			first = n
+		}
+	}
+	if first == 0 {
+		return time.Time{}
+	}
+	return time.Unix(first, 0)
 }
 
 // keyTokenRE matches the same 2..10-char ASCII project prefix + issue number
@@ -729,7 +786,8 @@ func (c *cli) commitsLeftNotice(f prOpenFlags, keys []string) string {
 		}
 		return fmt.Sprintf("detached HEAD has %s beyond %s with no branch or pull request, not shipped because HEAD is detached. If they are %s's work: git switch -c <branch> && wp pr open --issue %s", plural1(len(own), "commit"), base, keys[0], keys[0])
 	}
-	own := commitsSince(base, c.stackedParentsOnLine(f, base, branch)...)
+	parents, _ := c.stackedParentsOnLine(f, base, branch) // unknown: count them all, so the notice still shows
+	own := commitsSince(base, parents...)
 	if len(own) == 0 {
 		return ""
 	}
@@ -744,7 +802,7 @@ func (c *cli) commitsLeftNotice(f prOpenFlags, keys []string) string {
 		}
 		return left + "neither the branch name nor the commits cleanly cover these tasks without naming another. If they are one of these tasks' work: " + strings.Join(cmds, " or ") + " (then wp ship " + strings.Join(keys, " ") + " finishes them all)"
 	}
-	subjects := c.ownCommitSubjects(f, base, branch)
+	subjects, _ := c.ownCommitSubjects(f, base, branch)
 	if _, ok, err := matchCommitSubjectsWith(subjects, branch, keys[:1], c.isRealTask); err == nil && ok {
 		return ""
 	}
@@ -817,102 +875,89 @@ func namesKey(text, key string) bool {
 	return false
 }
 
-// openPRBranches lists the head branch names of open pull requests in this
-// repo's project. A failed lookup returns an empty map so finishing leaves the
-// branch as it is and wp ship -m with a staged change still ships.
-func (c *cli) openPRBranches(f prOpenFlags) map[string]bool {
-	out := map[string]bool{}
+// prMaxList is the most pull requests GET /api/v1/pulls answers with
+// (internal/core maxPRList): a list that long may have left some out.
+const prMaxList = 300
+
+// branchPull is a pull request from a branch, as GET /api/v1/pulls lists it.
+type branchPull struct {
+	Repo    string `json:"repo"`
+	HeadRef string `json:"head_ref"`
+	HeadSHA string `json:"head_sha"`
+}
+
+// branchPulls lists the pull requests from branch in this repo in state
+// (open or merged), whatever their age: the server's head filter has no
+// period. The repo is the one --repo names, else this checkout's remote; one
+// it can't tell is an error, not every repo's same-named branch. So is a
+// lookup that fails or comes back as long as the server's list goes: whether
+// the branch has a pull request decides between shipping it and finishing
+// without one, and either guess can leave work unshipped or ship it twice
+// (WP-2259). No server: none.
+func (c *cli) branchPulls(f prOpenFlags, branch, state string) ([]branchPull, error) {
 	if c == nil || c.server() == "" {
-		return out
-	}
-	sc, err := c.scopeFor(f.sf)
-	if err != nil {
-		return out
-	}
-	project, err := sc.home()
-	if err != nil || project == "" {
-		return out
-	}
-	raw, err := c.call("GET", "/api/v1/pulls?"+url.Values{"project": {project}, "state": {"open"}, "days": {"3650"}}.Encode(), nil)
-	if err != nil {
-		return out
-	}
-	var list struct {
-		Pulls []struct {
-			Repo    string `json:"repo"`
-			HeadRef string `json:"head_ref"`
-		} `json:"pulls"`
-	}
-	if jsonInto(raw, &list) != nil {
-		return out
+		return nil, nil
 	}
 	repo := ""
 	if f.repo != nil {
-		repo = *f.repo
+		repo = strings.TrimSpace(*f.repo)
 	}
 	if repo == "" {
 		repo, _ = gitRepoHere()
 	}
+	if repo == "" {
+		return nil, fmt.Errorf("can't tell which repo this checkout is (no readable git remote), so can't tell whether %s has a %s pull request; nothing was shipped or finished (pass --repo OWNER/NAME, or --no-ship finishes without these commits)", branch, state)
+	}
+	raw, err := c.call("GET", "/api/v1/pulls?"+url.Values{"repo": {repo}, "head": {branch}, "state": {state}, "days": {"366"}}.Encode(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("can't tell whether %s has a %s pull request, so nothing was shipped or finished (%w); run this again, or --no-ship finishes without these commits", branch, state, err)
+	}
+	var list struct {
+		Pulls []branchPull `json:"pulls"`
+	}
+	if err := jsonInto(raw, &list); err != nil {
+		return nil, fmt.Errorf("can't read %s pull requests for %s, so nothing was shipped or finished (%w); run this again, or --no-ship finishes without these commits", state, branch, err)
+	}
+	if len(list.Pulls) >= prMaxList {
+		return nil, fmt.Errorf("the server listed %d %s pull requests for %s, its most, so one from this branch may be missing; nothing was shipped or finished (update the Waypoint server, or --no-ship finishes without these commits)", len(list.Pulls), state, branch)
+	}
+	var out []branchPull
 	for _, p := range list.Pulls {
-		if repo == "" || strings.EqualFold(p.Repo, repo) {
-			out[p.HeadRef] = true
+		if p.HeadRef == branch && strings.EqualFold(p.Repo, repo) {
+			out = append(out, p)
 		}
 	}
-	return out
+	return out, nil
 }
 
-// prOpenFrom says whether a pull request is open from the branch here in
-// this repo's project.
-func (c *cli) prOpenFrom(f prOpenFlags, branch string) bool {
-	return c.openPRBranches(f)[branch]
+// prOpenFrom says whether a pull request is open from branch in this repo.
+func (c *cli) prOpenFrom(f prOpenFlags, branch string) (bool, error) {
+	pulls, err := c.branchPulls(f, branch, "open")
+	return len(pulls) > 0, err
 }
 
 // prMergedFrom says whether this branch already had a pull request merged in
-// this repo's project whose recorded head_sha equals or contains the current
-// HEAD (so a squash-merged generic branch sitting at or behind the merged head
-// is not re-shipped as a duplicate PR, while both new commits added on top and
+// this repo whose recorded head_sha equals or contains the current HEAD (so a
+// squash-merged generic branch sitting at or behind the merged head is not
+// re-shipped as a duplicate PR, while both new commits added on top and
 // rebased/amended histories not descending into the merged head still ship;
-// WP-2259).
+// WP-2259). A merged pull request with no head recorded proves nothing about
+// this HEAD (a reused name like "work"), and a HEAD it can't read is an error.
 func (c *cli) prMergedFrom(f prOpenFlags, branch string) (bool, error) {
-	if c == nil || c.server() == "" {
-		return false, nil
+	pulls, err := c.branchPulls(f, branch, "merged")
+	if err != nil || len(pulls) == 0 {
+		return false, err
 	}
-	sc, err := c.scopeFor(f.sf)
-	if err != nil {
-		return false, nil
-	}
-	project, err := sc.home()
-	if err != nil || project == "" {
-		return false, nil
-	}
-	raw, err := c.call("GET", "/api/v1/pulls?"+url.Values{"project": {project}, "state": {"merged"}, "days": {"3650"}}.Encode(), nil)
-	if err != nil {
-		return false, fmt.Errorf("can't tell whether %s was already merged, so nothing was shipped or finished (%w); run this again, or --no-ship finishes without these commits", branch, err)
-	}
-	var list struct {
-		Pulls []struct {
-			Repo    string `json:"repo"`
-			HeadRef string `json:"head_ref"`
-			HeadSHA string `json:"head_sha"`
-		} `json:"pulls"`
-	}
-	if err := jsonInto(raw, &list); err != nil {
-		return false, fmt.Errorf("can't read merged pull requests for %s, so nothing was shipped or finished (%w); run this again, or --no-ship finishes without these commits", branch, err)
-	}
-	repo := ""
-	if f.repo != nil {
-		repo = *f.repo
-	}
-	if repo == "" {
-		repo, _ = gitRepoHere()
-	}
-	headSHA, _ := localGit("rev-parse", "HEAD")
+	headSHA, err := localGit("rev-parse", "HEAD")
 	headSHA = strings.TrimSpace(headSHA)
-	for _, p := range list.Pulls {
-		if p.HeadRef != branch || (repo != "" && !strings.EqualFold(p.Repo, repo)) {
+	if err != nil || headSHA == "" {
+		return false, fmt.Errorf("can't read HEAD to tell whether %s was already merged, so nothing was shipped or finished (%v); run this again, or --no-ship finishes without these commits", branch, err)
+	}
+	for _, p := range pulls {
+		if p.HeadSHA == "" {
 			continue
 		}
-		if p.HeadSHA == "" || headSHA == "" || shaPrefixMatch(headSHA, p.HeadSHA) {
+		if shaPrefixMatch(headSHA, p.HeadSHA) {
 			return true, nil
 		}
 		if _, err := localGit("merge-base", "--is-ancestor", "HEAD", p.HeadSHA); err == nil {

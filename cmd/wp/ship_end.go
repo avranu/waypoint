@@ -172,7 +172,8 @@ func (c *cli) hasHeldShip(top, branch string, keys []string) bool {
 	if len(keys) == 0 {
 		return false
 	}
-	h := c.state.HeldShips[heldShipKey(top, branch)]
+	// Afresh: another wp may have held this branch since this one started.
+	h := c.freshState().HeldShips[heldShipKey(top, branch)]
 	if h == nil || time.Since(h.At) > heldShipFor {
 		return false
 	}

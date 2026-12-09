@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -150,57 +151,57 @@ func TestCheckoutClaimsKeysGuards(t *testing.T) {
 	c := &cli{
 		state: State{
 			Claims: map[string]*claim{
-				"/repo/wt-a/sub":  {Key: "WP-1", Checked: true, Top: "/repo/wt-a", Branch: "t3/work-a", ClaimedAt: now},
-				"/repo/wt-a":      {Key: "WP-6", Checked: true, Top: "/repo/wt-a", Branch: "t3/work-b", ClaimedAt: now},
-				"/repo/wt-b":      {Key: "WP-2", Also: []string{"WP-3"}, Checked: true, Top: "/repo/wt-b", Branch: "t3/multi", ClaimedAt: now},
-				"/repo/wt-main":   {Key: "WP-5", Checked: true, Top: "/repo/wt-main", Branch: "main", ClaimedAt: now},
-				"/repo/wt-legacy": {Key: "WP-7", Checked: true, Top: "/repo/wt-legacy", Branch: "", ClaimedAt: now},
-				"/repo/wt-fresh":  {Key: "WP-8", Checked: true, Top: "/repo/wt-fresh", Branch: "t3/fresh", ClaimedAt: now.Add(-(6*24*time.Hour + 23*time.Hour))},
-				"/repo/wt-stale":  {Key: "WP-4", Checked: true, Top: "/repo/wt-stale", Branch: "t3/stale", ClaimedAt: now.Add(-claimMaxAge - time.Minute)},
+				"/repo/wt-a/sub":  {Key: "WP-1", Checked: true, Top: "/repo/wt-a", ClaimedAt: now, Taken: takes("t3/work-a", now, "WP-1")},
+				"/repo/wt-a":      {Key: "WP-6", Checked: true, Top: "/repo/wt-a", ClaimedAt: now, Taken: takes("t3/work-b", now, "WP-6")},
+				"/repo/wt-b":      {Key: "WP-2", Also: []string{"WP-3"}, Checked: true, Top: "/repo/wt-b", ClaimedAt: now, Taken: takes("t3/multi", now, "WP-2", "WP-3")},
+				"/repo/wt-main":   {Key: "WP-5", Checked: true, Top: "/repo/wt-main", ClaimedAt: now, Taken: takes("main", now, "WP-5")},
+				"/repo/wt-legacy": {Key: "WP-7", Checked: true, Top: "/repo/wt-legacy", ClaimedAt: now},
+				"/repo/wt-fresh":  {Key: "WP-8", Checked: true, Top: "/repo/wt-fresh", ClaimedAt: now.Add(-(6*24*time.Hour + 23*time.Hour)), Taken: takes("t3/fresh", now.Add(-(6*24*time.Hour + 23*time.Hour)), "WP-8")},
+				"/repo/wt-stale":  {Key: "WP-4", Checked: true, Top: "/repo/wt-stale", ClaimedAt: now.Add(-claimMaxAge - time.Minute), Taken: takes("t3/stale", now.Add(-claimMaxAge - time.Minute), "WP-4")},
 			},
 		},
 	}
 	// Fresh claim just inside claimMaxAge (6d23h) still matches (3596.12).
-	if ok, err := c.checkoutClaimsKeys("/repo/wt-fresh", "t3/fresh", []string{"WP-8"}); err != nil || !ok {
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-fresh", "t3/fresh", "", []string{"WP-8"}); err != nil || !ok {
 		t.Errorf("claim just inside 7-day window should still match, got %v, %v", ok, err)
 	}
 	// Exact match in same checkout + same branch (including subdir claim),
 	// even when another directory in the same checkout holds a claim for another branch (3573.2).
-	if ok, err := c.checkoutClaimsKeys("/repo/wt-a", "t3/work-a", []string{"WP-1"}); err != nil || !ok {
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-a", "t3/work-a", "", []string{"WP-1"}); err != nil || !ok {
 		t.Errorf("expected match for fresh subdir claim on same branch despite claim on another branch, got %v, %v", ok, err)
 	}
-	if ok, err := c.checkoutClaimsKeys("/repo/wt-a", "t3/work-b", []string{"WP-6"}); err != nil || !ok {
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-a", "t3/work-b", "", []string{"WP-6"}); err != nil || !ok {
 		t.Errorf("expected match for root claim on t3/work-b despite subdir claim on t3/work-a, got %v, %v", ok, err)
 	}
 	// Switched branch rejects leftover claim from another feature branch.
-	if ok, err := c.checkoutClaimsKeys("/repo/wt-a", "t3/other", []string{"WP-1"}); err != nil || ok {
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-a", "t3/other", "", []string{"WP-1"}); err != nil || ok {
 		t.Errorf("claim from t3/work-a must not match switched branch t3/other, got %v, %v", ok, err)
 	}
 	// Claim taken on default branch ("main") must not match an unrelated later branch.
-	if ok, err := c.checkoutClaimsKeys("/repo/wt-main", "t3/unrelated", []string{"WP-5"}); err != nil || ok {
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-main", "t3/unrelated", "", []string{"WP-5"}); err != nil || ok {
 		t.Errorf("claim taken on main must not match a different branch, got %v, %v", ok, err)
 	}
-	// Legacy claim with empty Branch must not match arbitrary branches (3573.1).
-	if ok, err := c.checkoutClaimsKeys("/repo/wt-legacy", "t3/anything", []string{"WP-7"}); err != nil || ok {
+	// Legacy claim with no take recorded must not match arbitrary branches (3573.1).
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-legacy", "t3/anything", "", []string{"WP-7"}); err != nil || ok {
 		t.Errorf("claim with empty Branch must not match later branches, got %v, %v", ok, err)
 	}
 	// Multi-key claim on the same branch matches exact set, fails closed on overlapping subset (3609.4),
 	// and ignores unrelated non-overlapping keys.
-	if ok, err := c.checkoutClaimsKeys("/repo/wt-b", "t3/multi", []string{"WP-2", "WP-3"}); err != nil || !ok {
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-b", "t3/multi", "", []string{"WP-2", "WP-3"}); err != nil || !ok {
 		t.Errorf("multi-key claim on same branch should match exact key set, got %v, %v", ok, err)
 	}
-	if ok, err := c.checkoutClaimsKeys("/repo/wt-b", "t3/multi", []string{"WP-2"}); err == nil || ok {
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-b", "t3/multi", "", []string{"WP-2"}); err == nil || ok {
 		t.Errorf("overlapping subset of multi-key open claim should fail closed, got %v, %v", ok, err)
 	}
-	if ok, err := c.checkoutClaimsKeys("/repo/wt-b", "t3/multi", []string{"WP-99"}); err != nil || ok {
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-b", "t3/multi", "", []string{"WP-99"}); err != nil || ok {
 		t.Errorf("non-overlapping key should return false, nil; got %v, %v", ok, err)
 	}
 	// Different worktree must not match.
-	if ok, err := c.checkoutClaimsKeys("/repo/wt-c", "t3/work-a", []string{"WP-1"}); err != nil || ok {
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-c", "t3/work-a", "", []string{"WP-1"}); err != nil || ok {
 		t.Errorf("claim in wt-a must not match wt-c, got %v, %v", ok, err)
 	}
 	// Stale claim (> claimMaxAge) must not match.
-	if ok, err := c.checkoutClaimsKeys("/repo/wt-stale", "t3/stale", []string{"WP-4"}); err != nil || ok {
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-stale", "t3/stale", "", []string{"WP-4"}); err != nil || ok {
 		t.Errorf("stale claim (>7d) must not match, got %v, %v", ok, err)
 	}
 
@@ -220,20 +221,29 @@ func TestCheckoutClaimsKeysGuards(t *testing.T) {
 	cs := &cli{
 		cfg: Config{Server: srv.URL, Token: "tok"},
 		state: State{Claims: map[string]*claim{
-			"/repo/wt-done": {Key: "WP-2", Also: []string{"WP-DONE"}, Checked: true, Top: "/repo/wt-done", Branch: "t3/a", ClaimedAt: now},
-			"/repo/wt-open": {Key: "WP-2", Also: []string{"WP-OPEN"}, Checked: true, Top: "/repo/wt-open", Branch: "t3/a", ClaimedAt: now},
-			"/repo/wt-err":  {Key: "WP-2", Also: []string{"WP-ERR"}, Checked: true, Top: "/repo/wt-err", Branch: "t3/a", ClaimedAt: now},
+			"/repo/wt-done": {Key: "WP-2", Also: []string{"WP-DONE"}, Checked: true, Top: "/repo/wt-done", ClaimedAt: now, Taken: takes("t3/a", now, "WP-2", "WP-DONE")},
+			"/repo/wt-open": {Key: "WP-2", Also: []string{"WP-OPEN"}, Checked: true, Top: "/repo/wt-open", ClaimedAt: now, Taken: takes("t3/a", now, "WP-2", "WP-OPEN")},
+			"/repo/wt-err":  {Key: "WP-2", Also: []string{"WP-ERR"}, Checked: true, Top: "/repo/wt-err", ClaimedAt: now, Taken: takes("t3/a", now, "WP-2", "WP-ERR")},
 		}},
 	}
-	if ok, err := cs.checkoutClaimsKeys("/repo/wt-done", "t3/a", []string{"WP-2"}); err != nil || !ok {
+	if ok, err := cs.checkoutClaimsKeys("/repo/wt-done", "t3/a", "", []string{"WP-2"}); err != nil || !ok {
 		t.Errorf("closed extra claim should be dropped so WP-2 matches, got %v, %v", ok, err)
 	}
-	if ok, err := cs.checkoutClaimsKeys("/repo/wt-open", "t3/a", []string{"WP-2"}); err == nil || ok {
+	if ok, err := cs.checkoutClaimsKeys("/repo/wt-open", "t3/a", "", []string{"WP-2"}); err == nil || ok {
 		t.Errorf("open extra claim should fail closed, got %v, %v", ok, err)
 	}
-	if ok, err := cs.checkoutClaimsKeys("/repo/wt-err", "t3/a", []string{"WP-2"}); err == nil || ok {
+	if ok, err := cs.checkoutClaimsKeys("/repo/wt-err", "t3/a", "", []string{"WP-2"}); err == nil || ok {
 		t.Errorf("500 checking extra claim should fail closed, got %v, %v", ok, err)
 	}
+}
+
+// takes records keys as taken on branch at at.
+func takes(branch string, at time.Time, keys ...string) map[string]claimTake {
+	m := map[string]claimTake{}
+	for _, k := range keys {
+		m[strings.ToUpper(k)] = claimTake{Branch: branch, At: at}
+	}
+	return m
 }
 
 func TestHeldShipLifecycleScopingAndExpiry(t *testing.T) {
@@ -359,7 +369,9 @@ func TestShipWorkFindingsKeepsHeldRecord(t *testing.T) {
 	}
 }
 
-func TestRememberClaimDoesNotCarryOldBranchKeys(t *testing.T) {
+// A task taken on one branch stays claimed after a take on another (wp done
+// without a KEY still finds it), but owns only its own branch (3676.2).
+func TestRememberClaimKeepsEarlierTasksOnTheirBranch(t *testing.T) {
 	root := tempRepo(t)
 	gitDo(t, "checkout", "-q", "-b", "t3/branch-one")
 	c := &cli{dir: t.TempDir()}
@@ -367,7 +379,139 @@ func TestRememberClaimDoesNotCarryOldBranchKeys(t *testing.T) {
 	gitDo(t, "checkout", "-q", "-b", "t3/branch-two")
 	c.rememberClaim("WP-2")
 	_, cl := c.state.claimFor(root)
-	if cl == nil || cl.Branch != "t3/branch-two" || !slices.Equal(cl.keys(), []string{"WP-2"}) {
-		t.Fatalf("claim after branch switch = %+v, want only WP-2 on t3/branch-two", cl)
+	if cl == nil || !slices.Equal(cl.keys(), []string{"WP-2", "WP-1"}) {
+		t.Fatalf("claim after branch switch = %+v, want WP-2 and WP-1", cl)
+	}
+	if t1, ok := cl.takenOf("WP-1"); !ok || t1.Branch != "t3/branch-one" {
+		t.Errorf("WP-1 taken on %+v, want t3/branch-one", t1)
+	}
+	if t2, ok := cl.takenOf("wp-2"); !ok || t2.Branch != "t3/branch-two" {
+		t.Errorf("WP-2 taken on %+v, want t3/branch-two", t2)
+	}
+	gitDo(t, "commit", "-q", "--allow-empty", "-m", "Unkeyed work")
+	if ok, err := c.checkoutClaimsKeys(cl.Top, "t3/branch-two", "main", []string{"WP-2"}); err != nil || !ok {
+		t.Errorf("WP-2 should own t3/branch-two without WP-1 taken on t3/branch-one, got %v, %v", ok, err)
+	}
+	if ok, err := c.checkoutClaimsKeys(cl.Top, "t3/branch-two", "main", []string{"WP-1"}); err != nil || ok {
+		t.Errorf("WP-1 taken on t3/branch-one must not own t3/branch-two, got %v, %v", ok, err)
+	}
+	c.forgetClaim("WP-2")
+	if _, cl := c.state.claimFor(root); cl == nil || !slices.Equal(cl.keys(), []string{"WP-1"}) {
+		t.Fatalf("claim after finishing WP-2 = %+v, want WP-1", cl)
+	} else if t1, ok := cl.takenOf("WP-1"); !ok || t1.Branch != "t3/branch-one" {
+		t.Errorf("WP-1 lost its take after WP-2 finished: %+v", t1)
+	}
+}
+
+// wp take on main, then git switch -c and commit: the task owns the branch
+// made after it was taken, but not a branch whose commits came before the
+// take (3676.1). Another wp's take after this one loaded state counts too
+// (3677.5).
+func TestClaimOnBaseOwnsBranchMadeAfterIt(t *testing.T) {
+	root := tempRepo(t)
+	gitDo(t, "checkout", "-q", "-b", "t3/older")
+	t.Setenv("GIT_COMMITTER_DATE", time.Now().Add(-time.Hour).Format(time.RFC3339))
+	gitDo(t, "commit", "-q", "--allow-empty", "-m", "Older unkeyed work")
+	_ = os.Unsetenv("GIT_COMMITTER_DATE")
+	gitDo(t, "checkout", "-q", "main")
+	dir := t.TempDir()
+	ship := &cli{dir: dir}
+	ship.state = ship.loadState()
+	taker := &cli{dir: dir}
+	taker.rememberClaim("WP-5")
+	_, cl := taker.state.claimFor(root)
+	if cl == nil {
+		t.Fatal("no claim recorded")
+	}
+	if tk, ok := cl.takenOf("WP-5"); !ok || tk.Branch != "main" {
+		t.Fatalf("WP-5 taken on %+v, want main", tk)
+	}
+	gitDo(t, "switch", "-q", "-c", "t3/x")
+	gitDo(t, "commit", "-q", "--allow-empty", "-m", "Implement change")
+	if ok, err := ship.checkoutClaimsKeys(cl.Top, "t3/x", "main", []string{"WP-5"}); err != nil || !ok {
+		t.Errorf("task taken on main should own t3/x made after the take, got %v, %v", ok, err)
+	}
+	if ok, err := ship.checkoutClaimsKeys(cl.Top, "t3/x", "origin/main", []string{"WP-5"}); err != nil || ok {
+		t.Errorf("origin/main..HEAD can't be read here, so nothing owns t3/x; got %v, %v", ok, err)
+	}
+	gitDo(t, "checkout", "-q", "t3/older")
+	if ok, err := ship.checkoutClaimsKeys(cl.Top, "t3/older", "main", []string{"WP-5"}); err != nil || ok {
+		t.Errorf("task taken on main must not own t3/older whose commits came first, got %v, %v", ok, err)
+	}
+}
+
+// The branch's pull-request lookups ask for this repo's branch by name, fail
+// closed when they can't tell, and take a merged pull request with no head
+// recorded as no proof (3677.1-4, c9377).
+func TestBranchPullLookupsFailClosed(t *testing.T) {
+	tempRepo(t)
+	head := gitDo(t, "rev-parse", "HEAD")
+	var mode atomic.Value
+	mode.Store("")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.URL.Path != "/api/v1/pulls" || q.Get("repo") != "me/app" || q.Get("head") != "work" {
+			http.Error(w, `{"error":"unexpected query"}`, http.StatusBadRequest)
+			return
+		}
+		switch mode.Load().(string) {
+		case "nohead":
+			_, _ = w.Write([]byte(`{"pulls":[{"repo":"me/app","head_ref":"work","head_sha":""}]}`))
+		case "head":
+			_, _ = w.Write([]byte(`{"pulls":[{"repo":"me/app","head_ref":"work","head_sha":"` + head + `"}]}`))
+		case "other-repo":
+			_, _ = w.Write([]byte(`{"pulls":[{"repo":"me/other","head_ref":"work","head_sha":"` + head + `"}]}`))
+		case "full":
+			var b strings.Builder
+			b.WriteString(`{"pulls":[`)
+			for i := range prMaxList {
+				if i > 0 {
+					b.WriteString(",")
+				}
+				b.WriteString(`{"repo":"me/app","head_ref":"elsewhere"}`)
+			}
+			b.WriteString(`]}`)
+			_, _ = w.Write([]byte(b.String()))
+		case "bad":
+			_, _ = w.Write([]byte(`not json`))
+		default:
+			http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+	c := &cli{cfg: Config{Server: srv.URL, Token: "tok"}}
+	f := prOpenFlags{repo: ptr("me/app")}
+
+	mode.Store("nohead")
+	if merged, err := c.prMergedFrom(f, "work"); err != nil || merged {
+		t.Errorf("merged PR with no head_sha must not count as this HEAD merged, got %v, %v", merged, err)
+	}
+	mode.Store("head")
+	if merged, err := c.prMergedFrom(f, "work"); err != nil || !merged {
+		t.Errorf("merged PR at HEAD should count, got %v, %v", merged, err)
+	}
+	if open, err := c.prOpenFrom(f, "work"); err != nil || !open {
+		t.Errorf("listed PR from work should be open, got %v, %v", open, err)
+	}
+	mode.Store("other-repo")
+	if merged, err := c.prMergedFrom(f, "work"); err != nil || merged {
+		t.Errorf("another repo's branch must not count, got %v, %v", merged, err)
+	}
+	for _, m := range []string{"full", "bad", "500"} {
+		mode.Store(m)
+		if _, err := c.prOpenFrom(f, "work"); err == nil {
+			t.Errorf("%s: open lookup should fail closed", m)
+		}
+		if _, err := c.prMergedFrom(f, "work"); err == nil {
+			t.Errorf("%s: merged lookup should fail closed", m)
+		}
+	}
+	// No remote and no --repo: no repo to ask about, not every repo's branch.
+	mode.Store("head")
+	if _, err := c.prOpenFrom(prOpenFlags{}, "work"); err == nil {
+		t.Error("open lookup with no repo should fail closed")
+	}
+	if _, err := c.prMergedFrom(prOpenFlags{}, "work"); err == nil {
+		t.Error("merged lookup with no repo should fail closed")
 	}
 }

@@ -263,9 +263,9 @@ func (c *cli) heldHere() string {
 // rememberClaim notes the tasks taken in this directory, the one handed
 // out first. Best effort: it lets `wp done` here omit the key, and the
 // Claude Code hook charge this directory's sessions to the task. One taken
-// before here on the same branch and not finished stays, so wp done then
-// asks which; a branch switch starts the claim afresh, so the old branch's
-// task doesn't own the new branch's commits (WP-2259).
+// before here and not finished stays, so wp done then asks which. Each task
+// keeps the branch it was taken on, so a branch switch doesn't hand the old
+// branch's task the new branch's commits (WP-2259).
 func (c *cli) rememberClaim(keys ...string) {
 	if len(keys) == 0 || keys[0] == "" {
 		return
@@ -275,14 +275,24 @@ func (c *cli) rememberClaim(keys ...string) {
 		if b, err := localGit("rev-parse", "--abbrev-ref", "HEAD"); err == nil && b != "" && b != "HEAD" {
 			branch = b
 		}
-		cl := &claim{Key: keys[0], Agent: c.agentID(), Identity: c.agentHeader(), ClaimedAt: time.Now().UTC(), Checked: true, Top: checkoutOf(dir), Branch: branch, Session: c.sessionID()}
+		now := time.Now().UTC()
+		cl := &claim{Key: keys[0], Agent: c.agentID(), Identity: c.agentHeader(), ClaimedAt: now, Checked: true, Top: checkoutOf(dir), Session: c.sessionID()}
 		_ = c.updateState(func(s *State) {
 			if s.Claims == nil {
 				s.Claims = map[string]*claim{}
 			}
 			also := keys[1:]
-			if old := s.Claims[dir]; old != nil && old.Branch == branch {
+			if old := s.Claims[dir]; old != nil {
 				also = addKeys(also, old.keys()...)
+				cl.keepTaken(old, old.keys()...)
+			}
+			if cl.Taken == nil {
+				cl.Taken = map[string]claimTake{}
+			}
+			for _, k := range keys {
+				if k = strings.ToUpper(strings.TrimSpace(k)); k != "" {
+					cl.Taken[k] = claimTake{Branch: branch, At: now}
+				}
 			}
 			cl.Also = slices.DeleteFunc(also, func(k string) bool { return sameKey(k, cl.Key) })
 			s.Claims[dir] = cl
@@ -866,6 +876,7 @@ func (c *cli) forgetClaim(key string) {
 				continue
 			}
 			cl.Key, cl.Also = keys[0], keys[1:]
+			delete(cl.Taken, strings.ToUpper(strings.TrimSpace(key)))
 		}
 	})
 }
