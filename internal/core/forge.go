@@ -1197,10 +1197,17 @@ func (s *Service) handleForgeEvent(ctx context.Context, f *Forge, ev *forgeEvent
 		if !ev.comment.onPR {
 			return s.importForgeComment(ctx, f, ev.repo, ev.comment.number, ev.comment.action, ev.comment.ForgeComment)
 		}
-		if ev.comment.action == "created" {
+		switch ev.comment.action {
+		case "created":
 			s.onPRComment(ctx, f, ev.repo, ev.comment.number, ev.comment.ForgeComment)
 			s.onPRActivity(ctx, f, ev.repo, &forgeReviewEvent{number: ev.comment.number, kind: "commented", ForgeComment: ev.comment.ForgeComment})
 			s.checkAfterActivity(ctx, f, ev.repo, ev.comment.number)
+		case "edited":
+			at := ev.comment.UpdatedAt
+			if at.IsZero() {
+				at = s.now()
+			}
+			s.maybeNoteCodeRabbitRateLimitForRepo(ctx, f, ev.repo, ev.comment.number, ev.comment.Author, ev.comment.Body, at)
 		}
 	}
 	return nil

@@ -179,6 +179,7 @@ func (s *Service) schedule() []scheduled {
 		}},
 		bg(scheduled{name: "renumber", every: minute, run: s.sweepRenumber}),
 		scheduled{name: "batched news", every: minute, run: s.releaseDueBatches},
+		bg(scheduled{name: "CodeRabbit asks", every: minute, run: s.SweepCodeRabbitAsks}),
 		scheduled{name: "audits", every: minute, run: s.CheckAudits},
 		scheduled{name: "objectives", every: minute, run: s.CheckObjectives},
 		scheduled{name: "request conditions", every: minute, run: s.CheckRequestWatches},

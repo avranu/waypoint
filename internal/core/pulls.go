@@ -641,7 +641,7 @@ func (s *Service) onPRComment(ctx context.Context, f *Forge, repo string, number
 	if at.IsZero() {
 		at = s.now()
 	}
-	s.maybeNoteCodeRabbitRateLimit(ctx, f, 0, c.Author, c.Body, at)
+	s.maybeNoteCodeRabbitRateLimitForRepo(ctx, f, repo, number, c.Author, c.Body, at)
 	m := botCommandRE.FindStringSubmatch(c.Body)
 	if m == nil || strings.Contains(c.Body, "<!-- waypoint") {
 		return
