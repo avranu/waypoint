@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -96,5 +97,32 @@ func TestSyncAntigravityQuotaAndThrottle(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("runAgyUsage calls = %d, want 1", calls)
+	}
+}
+
+// An Antigravity hook whose transcript path isn't a .jsonl file (or is
+// missing) still refreshes the quota pools.
+func TestUsageHookSyncsAntigravityQuotaWithoutJSONL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	origRun := runAgyUsage
+	defer func() { runAgyUsage = origRun }()
+	for _, in := range []string{
+		`{"conversationId":"abc"}`,
+		`{"conversationId":"abc","transcriptPath":"/tmp/abc/transcript.txt"}`,
+	} {
+		calls := 0
+		runAgyUsage = func(context.Context) ([]byte, error) {
+			calls++
+			return []byte(`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}`), nil
+		}
+		c := &cli{dir: t.TempDir(), cfg: Config{Server: srv.URL, Token: "tok"}}
+		usageHook(c, strings.NewReader(in), t.TempDir())
+		if calls != 1 {
+			t.Errorf("hook %s: runAgyUsage calls = %d, want 1", in, calls)
+		}
 	}
 }

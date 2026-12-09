@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -494,6 +496,8 @@ func (s *Service) autopilotUnderWay(ctx context.Context, q queryer, st *stepRow,
 	if st.sessionID != 0 {
 		if sx, serr := scanSession(q.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, st.sessionID), now); serr == nil {
 			pool = sessionQuotaPool(sx)
+		} else if !errors.Is(serr, sql.ErrNoRows) {
+			s.log.WarnContext(ctx, "autopilot: reading the session for its quota pool; checking the model's pool", "step", st.id, "session", st.sessionID, "pool", pool, "err", serr)
 		}
 	}
 	if s.spendGoesOnForPool(ctx, st.userID, pool) {
