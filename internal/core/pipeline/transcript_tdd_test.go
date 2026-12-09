@@ -104,6 +104,43 @@ func TestEvalTDDTranscriptGate(t *testing.T) {
 		}
 	})
 
+	t.Run("warns and blocks when production code changed with no_tests_run", func(t *testing.T) {
+		in := DeterministicInput{
+			Paths: []string{"internal/core/auth.go"},
+			TranscriptTDD: &TranscriptTDDSnapshot{
+				Status:        "no_tests_run",
+				HasTranscript: true,
+				CodeEdits:     1,
+				CodeFiles:     []string{"internal/core/auth.go"},
+				Summary:       "Production code edited with no tests run.",
+			},
+		}
+		repWarn := EvalDeterministic(cfg, in)
+		resWarn := findDetResult(t, repWarn, "tdd_transcript")
+		if resWarn.Verdict != VerdictWarn || len(resWarn.Findings) != 1 || resWarn.Findings[0].Rule != "no_tests_in_transcript" {
+			t.Fatalf("no_tests_run default warn unexpected: %+v", resWarn)
+		}
+	})
+
+	t.Run("notes considered_failure_mode in no_red_phase summary", func(t *testing.T) {
+		rep := EvalDeterministic(cfg, DeterministicInput{
+			Paths: []string{"internal/core/auth.go"},
+			TranscriptTDD: &TranscriptTDDSnapshot{
+				Status:                "no_red_phase",
+				HasTranscript:         true,
+				ConsideredFailureMode: true,
+				CodeEdits:             1,
+				TestRuns:              1,
+				PassedTestRuns:        1,
+				Summary:               "No red phase.",
+			},
+		})
+		res := findDetResult(t, rep, "tdd_transcript")
+		if res.Verdict != VerdictWarn || !strings.Contains(res.Summary, "failure modes were considered in reasoning") {
+			t.Fatalf("expected considered_failure_mode note in summary; got %+v", res)
+		}
+	})
+
 	t.Run("simulator includes tdd_transcript gate hint", func(t *testing.T) {
 		eff, prov := Merge(UserDefaults{}, ConfigOverride{}, ConfigOverride{})
 		sim := SimulateConfig(eff, prov, SimulateOptions{Paths: []string{"internal/core/auth.go"}})

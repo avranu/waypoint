@@ -1038,7 +1038,18 @@ func cleanLeads(in []PanelLead, kept bool) (out []PanelLead, lost int) {
 			l.Why = excerpt(l.Why, 700)
 		}
 	}
-	return in, lost
+	// Strip any runner-supplied lead claiming a server-side check ID so a
+	// non-server check run (e.g. goals) cannot vouch for transcript_quality (3780.13).
+	filtered := in[:0]
+	for _, l := range in {
+		if l.ID != "" {
+			if name, _, ok := strings.Cut(l.ID, "."); ok && isServerSideCheck(name) {
+				continue
+			}
+		}
+		filtered = append(filtered, l)
+	}
+	return filtered, lost
 }
 
 // hexSHA is sha when it is a hex commit id of 7 to 64 characters (a
@@ -1781,11 +1792,6 @@ func PanelFinding(f CodeAuditFinding) bool {
 
 // PanelSource says where a panel finding came from, for text that lists
 // findings: so no one takes it for the reviewer's.
-func isTranscriptQualityFinding(f CodeAuditFinding) bool {
-	checks := PanelChecksOf(f.Lead)
-	return len(checks) == 1 && checks[0] == transcriptQualityCheckName
-}
-
 func PanelSource(f CodeAuditFinding) string {
 	checks := PanelChecksOf(f.Lead)
 	if len(checks) == 0 {

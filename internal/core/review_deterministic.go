@@ -141,7 +141,7 @@ func (s *Service) evalShipDeterministic(ctx context.Context, actor *Actor, proje
 		}
 		recs := make([]pipeline.CheckRunRecord, 0, len(rep.Results))
 		for _, r := range rep.Results {
-			if r.Verdict == pipeline.VerdictSkipped {
+			if r.Verdict == pipeline.VerdictSkipped && r.Check != "tdd_transcript" {
 				continue
 			}
 			recs = append(recs, pipeline.CheckRunRecord{

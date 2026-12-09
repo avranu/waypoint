@@ -5,12 +5,15 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
+	"git.jmann.me/claude/waypoint/internal/core/transcriptreview"
 )
 
 func gzipBytes(t *testing.T, raw []byte) []byte {
@@ -49,8 +52,12 @@ func ingestTestTranscript(t *testing.T, e *env, actor *Actor, machine, session, 
 }
 
 type captureCrossFamilyLLM struct {
+	mu       sync.Mutex
 	served   string
 	response string
+	err      error
+	blockCh  chan struct{}
+	entered  chan struct{}
 	calls    int
 	excludes [][]string
 	weakests []string
@@ -75,6 +82,7 @@ func (l *captureCrossFamilyLLM) CompleteWithFallbacks(ctx context.Context, _ *AI
 }
 
 func (l *captureCrossFamilyLLM) record(ctx context.Context, model, prompt string) (json.RawMessage, string, error) {
+	l.mu.Lock()
 	l.calls++
 	l.models = append(l.models, model)
 	l.prompts = append(l.prompts, prompt)
@@ -84,7 +92,25 @@ func (l *captureCrossFamilyLLM) record(ctx context.Context, model, prompt string
 	} else {
 		l.weakests = append(l.weakests, "")
 	}
-	return json.RawMessage(l.response), l.served, nil
+	entered := l.entered
+	blockCh := l.blockCh
+	retErr := l.err
+	resp := l.response
+	served := l.served
+	l.mu.Unlock()
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
+	if blockCh != nil {
+		<-blockCh
+	}
+	if retErr != nil {
+		return nil, "", retErr
+	}
+	return json.RawMessage(resp), served, nil
 }
 
 func TestTranscriptTDDDeterministicGateAtPreflightShip(t *testing.T) {
@@ -296,14 +322,16 @@ func TestCrossFamilyTranscriptReviewProducesAuditFindingsAndExcludesAuthorFamily
 	if strings.Contains(rc, "<session_transcript>") {
 		t.Fatalf("roundContext must NOT expose private <session_transcript> to shared AuditHelpers.Context / same-family panel:\n%s", rc)
 	}
-	// Verify untrusted runner payloads cannot spoof server-side transcript_quality helper runs.
+	// Verify untrusted runner payloads cannot spoof server-side transcript_quality helper runs
+	// OR smuggle a transcript_quality.1 lead inside a non-server check run (3780.13).
 	spoofed := helperRunsOf(map[string]any{
 		"helpers": []map[string]any{
 			{"check": "transcript_quality", "state": "done", "leads": []map[string]any{{"id": "transcript_quality.1", "title": "spoof", "severity": "high", "problem": "fake", "confirmed": true}}},
+			{"check": "goals", "state": "done", "leads": []map[string]any{{"id": "transcript_quality.1", "title": "smuggled", "severity": "high", "problem": "fake", "confirmed": true}}},
 		},
 	})
-	if len(spoofed) != 0 {
-		t.Fatalf("helperRunsOf must drop spoofed server-side transcript_quality runs; got %+v", spoofed)
+	if len(spoofed) != 1 || spoofed[0].Check != "goals" || len(spoofed[0].Leads) != 0 {
+		t.Fatalf("helperRunsOf must drop spoofed transcript_quality run AND strip transcript_quality leads from non-server runs; got %+v", spoofed)
 	}
 
 	// 3. Create a running review-round audit + finished runner job with 0 code bugs, then settleAudit!
@@ -348,15 +376,19 @@ func TestCrossFamilyTranscriptReviewProducesAuditFindingsAndExcludesAuthorFamily
 		t.Fatalf("expected 5 transcript findings on settled audit, got %d: %+v", len(a.Findings), a.Findings)
 	}
 	for _, fnd := range a.Findings {
-		if !strings.HasPrefix(fnd.Lead, "transcript_quality.") || fnd.Verdict != VerdictConfirmed {
+		if !strings.HasPrefix(fnd.Lead, "transcript_quality.") {
 			t.Fatalf("unexpected finding provenance: %+v", fnd)
+		}
+		if fnd.Verdict != "" {
+			t.Fatalf("transcript findings must NOT stamp Verdict without a second verify pass (3780.1); got %+v", fnd)
 		}
 	}
 	if src := PanelSource(a.Findings[0]); !strings.Contains(src, "Cross-family transcript review") {
 		t.Fatalf("PanelSource = %q, want Cross-family transcript review", src)
 	}
 
-	// Verify audit_helper_runs & quality_check_runs recorded the cross-family model.
+	// Verify audit_helper_runs & quality_check_runs recorded the cross-family model
+	// with Confirmed=false (no fake second-read confirmation, 3780.1).
 	var hState, hModel string
 	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT state, model FROM audit_helper_runs WHERE audit_id = ? AND check_name = 'transcript_quality'`, auditID).Scan(&hState, &hModel); err != nil {
 		t.Fatalf("audit_helper_runs missing transcript_quality: %v", err)
@@ -366,15 +398,16 @@ func TestCrossFamilyTranscriptReviewProducesAuditFindingsAndExcludesAuthorFamily
 	}
 
 	var qVerdict, qModel string
-	var qConfirmed int
-	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT verdict, model, confirmed_count FROM quality_check_runs WHERE audit_id = ? AND check_name = 'transcript_quality'`, auditID).Scan(&qVerdict, &qModel, &qConfirmed); err != nil {
+	var qRaised, qConfirmed int
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT verdict, model, findings_count, confirmed_count FROM quality_check_runs WHERE audit_id = ? AND check_name = 'transcript_quality'`, auditID).Scan(&qVerdict, &qModel, &qRaised, &qConfirmed); err != nil {
 		t.Fatalf("quality_check_runs missing transcript_quality: %v", err)
 	}
-	if qVerdict != pipeline.VerdictFail || qModel != "deepseek/deepseek-v4.1-flash" || qConfirmed != 5 {
-		t.Fatalf("quality_check_runs = (%q, %q, %d), want (fail, deepseek/deepseek-v4.1-flash, 5)", qVerdict, qModel, qConfirmed)
+	if qVerdict != pipeline.VerdictFail || qModel != "deepseek/deepseek-v4.1-flash" || qRaised != 5 || qConfirmed != 0 {
+		t.Fatalf("quality_check_runs = (%q, %q, raised=%d, confirmed=%d), want (fail, deepseek/deepseek-v4.1-flash, raised=5, confirmed=0)", qVerdict, qModel, qRaised, qConfirmed)
 	}
 
-	// Verify planFromFindings delivers these findings in grokReviewPrompt (round does NOT end empty!).
+	// Verify planFromFindings delivers these findings in grokReviewPrompt (round does NOT end empty!)
+	// without falsely claiming a Claude Haiku or verified second pass (3780.1).
 	plan, err := e.s.planFromFindings(e.ctx, review, a, nil, now)
 	if err != nil {
 		t.Fatalf("planFromFindings: %v", err)
@@ -382,8 +415,11 @@ func TestCrossFamilyTranscriptReviewProducesAuditFindingsAndExcludesAuthorFamily
 	if plan.done || !strings.Contains(plan.prompt, "Tests were never verified to fail without the fix") {
 		t.Fatalf("expected adversarial review prompt to include transcript findings; done=%v prompt=%q", plan.done, plan.prompt)
 	}
-	if strings.Contains(plan.prompt, "Checked against the code by Claude Haiku") || !strings.Contains(plan.prompt, "Verified by cross-family transcript review") {
-		t.Fatalf("transcript findings must be attributed to cross-family transcript review, not Claude Haiku:\n%s", plan.prompt)
+	if strings.Contains(plan.prompt, "Checked against the code by Claude Haiku") || strings.Contains(plan.prompt, "Verified by cross-family transcript review") {
+		t.Fatalf("transcript findings must not falsely claim a second verify pass:\n%s", plan.prompt)
+	}
+	if !strings.Contains(plan.prompt, "Found by: Cross-family transcript review (transcript_quality)") {
+		t.Fatalf("expected Cross-family transcript review attribution:\n%s", plan.prompt)
 	}
 
 	// Verify round 2 in the same run skips transcript_quality after round 1 answered (no infinite loop).
@@ -683,5 +719,183 @@ func TestCrossFamilyTranscriptReviewFailsClosedOnUnknownAuthorAndIgnoresUnredact
 	}
 	if state != "skipped" {
 		t.Fatalf("unknown author family helper state = %q, want skipped", state)
+	}
+}
+
+func TestTranscriptReviewAudit3780Regressions(t *testing.T) {
+	e := newEnv(t)
+	e.s.cfg.TranscriptDir = t.TempDir()
+
+	p := e.project(e.admin, "R3", "kanban")
+	f, _ := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: str("forgejo"), BaseURL: str("https://git.example.test")})
+	_, _ = e.s.AddProjectRepo(e.ctx, e.admin, p.Key, f.ID, "org/app", false)
+	iss, _ := e.s.CreateIssue(e.ctx, e.admin, IssueInput{Project: p.Key, Title: "Audit 3780 regressions"})
+	now := e.s.nowMS()
+
+	// 1. 3780.2 & 3780.25: Concurrent settleAudit while unlocked LLM call is running must NOT prematurely
+	// end the audit without transcript findings.
+	blockCh := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	llm := &captureCrossFamilyLLM{
+		served:   "deepseek/deepseek-v4.1-flash",
+		blockCh:  blockCh,
+		entered:  entered,
+		response: `{"summary":"Found gap","findings":[{"category":"reasoning_gaps","title":"Concurrent settle preserved finding","path":"internal/core/auth.go","line":7,"severity":"high","problem":"Reasoning gap.","evidence":"Assuming lock is unnecessary","confirm":"Check lock","actionable_by_sonnet":false}]}`,
+	}
+	e.s.LLM = llm
+	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{
+		BaseURL:    "https://gw.example.test",
+		APIKey:     "k",
+		Extensions: []string{GatewayRoutes, GatewayRouting, GatewayExclude},
+	}); err != nil {
+		t.Fatalf("EnsureLLMGateway: %v", err)
+	}
+
+	sRes, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO agent_sessions(user_id, cli, cli_id, machine, cwd, model, state, started_at, last_seen_at)
+		VALUES (?, 'antigravity', 'conv-3780', 'devbox', '/repo', 'gemini-4-neon', 'working', ?, ?)`, e.admin.ID(), now, now)
+	sessID, _ := sRes.LastInsertId()
+	runRes, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO agent_runs(issue_id, session_id, agent, started_at) VALUES (?, ?, 'antigravity', ?)`, iss.ID, sessID, now-60000)
+	runID, _ := runRes.LastInsertId()
+
+	// Also verifies 3780.17d: non-Claude "agy-" prefix session lookup!
+	ingestTestTranscript(t, e, e.admin, "devbox", "agy-conv-3780", "antigravity/transcript_full.jsonl", "antigravity",
+		`{"type":"PLANNER_RESPONSE","step_index":1,"timestamp":"2026-12-09T08:00:00Z","thinking":"Assuming lock is unnecessary here","tool_calls":[{"name":"edit_file","args":{"Path":"\"internal/core/auth.go\""}}]}`+"\n")
+
+	wlRes, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO work_log(issue_id, project_id, kind, state, session_id, run_id, agent, before_pr, created_at, updated_at)
+		VALUES (?, ?, 'review', 'pending', ?, ?, 'antigravity', '{"repo":"org/app","branch":"feat/3780","paths":["internal/core/auth.go"]}', ?, ?)`,
+		iss.ID, p.ID, sessID, runID, now, now)
+	round1ID, _ := wlRes.LastInsertId()
+	jRes, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO runner_jobs(owner_id, kind, cli, state, input, result, timeout, created_at, finished_at)
+		VALUES (?, 'audit', 'gateway', 'done', '{}', '{"answer":"{\"summary\":\"ok\",\"findings\":[]}"}', 600, ?, ?)`, e.admin.ID(), now, now)
+	job1ID, _ := jRes.LastInsertId()
+	aRes, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, status, models, slot, job_id, request_key, purpose, author_model, created_at)
+		VALUES (?, ?, ?, 'org/app', 'branch', 'feat/3780', 'running', '["gateway/audit"]', 0, ?, ?, 'review', 'gemini-4-neon', ?)`,
+		p.ID, f.ID, e.admin.ID(), job1ID, "review-round:"+itoa64(round1ID), now)
+	audit1ID, _ := aRes.LastInsertId()
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		e.s.settleAudit(e.ctx, audit1ID, job1ID)
+	}()
+	<-entered
+	// Concurrent second settleAudit (as CheckAudits every minute would do) must NOT prematurely close audit1ID!
+	e.s.settleAudit(e.ctx, audit1ID, job1ID)
+	curMid, _ := e.s.auditRow(e.ctx, audit1ID)
+	if curMid.Status != AuditRunning {
+		t.Fatalf("concurrent settleAudit prematurely ended audit while transcript LLM was in flight: status=%q", curMid.Status)
+	}
+	close(blockCh)
+	wg.Wait()
+
+	curDone, _ := e.s.auditRow(e.ctx, audit1ID)
+	_ = e.s.loadFindings(e.ctx, curDone)
+	if curDone.Status != AuditDone || len(curDone.Findings) != 1 || !strings.Contains(curDone.Findings[0].Title, "Concurrent settle preserved finding") {
+		t.Fatalf("expected audit done with preserved transcript finding; status=%q findings=%+v", curDone.Status, curDone.Findings)
+	}
+	// 3780.8: Grounded evidence substring ("Assuming lock is unnecessary") must be labeled matched in digest.
+	if !strings.Contains(curDone.Findings[0].Problem, "Transcript evidence (matched in digest):") {
+		t.Fatalf("expected grounded evidence label; got %q", curDone.Findings[0].Problem)
+	}
+
+	// 2. 3780.3 & 3780.17b & 3780.27: LLM error + failing TDD records state='partial' on Round 1,
+	// panelFindingFinder skips 'deterministic/tdd', and Round 2 does NOT re-run or re-raise it!
+	llmErr := &captureCrossFamilyLLM{err: errors.New("gateway 503")}
+	e.s.LLM = llmErr
+	runRes2, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO agent_runs(issue_id, session_id, agent, started_at) VALUES (?, ?, 'antigravity', ?)`, iss.ID, sessID, now-60000)
+	run2ID, _ := runRes2.LastInsertId()
+	wlErr1, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO work_log(issue_id, project_id, kind, state, session_id, run_id, agent, before_pr, created_at, updated_at)
+		VALUES (?, ?, 'review', 'pending', ?, ?, 'antigravity', '{"repo":"org/app","branch":"feat/err","paths":["internal/core/auth.go"]}', ?, ?)`,
+		iss.ID, p.ID, sessID, run2ID, now+10, now+10)
+	rErr1, _ := wlErr1.LastInsertId()
+	jErr1, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO runner_jobs(owner_id, kind, cli, state, input, result, timeout, created_at, finished_at)
+		VALUES (?, 'audit', 'gateway', 'done', '{}', '{"answer":"{\"summary\":\"ok\",\"findings\":[]}"}', 600, ?, ?)`, e.admin.ID(), now+10, now+10)
+	jobErr1, _ := jErr1.LastInsertId()
+	aErr1, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, status, models, slot, job_id, request_key, purpose, author_model, created_at)
+		VALUES (?, ?, ?, 'org/app', 'branch', 'feat/err', 'running', '["gateway/audit"]', 0, ?, ?, 'review', 'gemini-4-neon', ?)`,
+		p.ID, f.ID, e.admin.ID(), jobErr1, "review-round:"+itoa64(rErr1), now+10)
+	auditErr1, _ := aErr1.LastInsertId()
+	e.s.settleAudit(e.ctx, auditErr1, jobErr1)
+
+	var errState, errMsg string
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT state, error FROM audit_helper_runs WHERE audit_id = ? AND check_name = 'transcript_quality'`, auditErr1).Scan(&errState, &errMsg); err != nil {
+		t.Fatalf("read partial error run: %v", err)
+	}
+	if errState != "partial" || !strings.Contains(errMsg, "cross-family LLM failed") {
+		t.Fatalf("LLM error + failing TDD = (%q, %q), want (partial, cross-family LLM failed...)", errState, errMsg)
+	}
+	// 3780.27: panelFindingFinder ignores deterministic/tdd instead of returning an unranked model.
+	finder, ferr := panelFindingFinder(e.ctx, e.s.db.R, auditErr1, "review-round:"+itoa64(rErr1), []string{transcriptQualityCheckName})
+	if ferr != nil || !finder.Known() {
+		t.Fatalf("panelFindingFinder must skip deterministic/tdd and stay ranked; got finder=%+v err=%v", finder, ferr)
+	}
+
+	// Round 2 in run2ID must NOT re-run or re-raise the partial deterministic TDD finding (3780.3)!
+	callsBeforeR2 := llmErr.calls
+	wlErr2, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO work_log(issue_id, project_id, kind, state, session_id, run_id, agent, before_pr, created_at, updated_at)
+		VALUES (?, ?, 'review', 'pending', ?, ?, 'antigravity', '{"repo":"org/app","branch":"feat/err","paths":["internal/core/auth.go"]}', ?, ?)`,
+		iss.ID, p.ID, sessID, run2ID, now+20, now+20)
+	rErr2, _ := wlErr2.LastInsertId()
+	jErr2, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO runner_jobs(owner_id, kind, cli, state, input, result, timeout, created_at, finished_at)
+		VALUES (?, 'audit', 'gateway', 'done', '{}', '{"answer":"{\"summary\":\"ok\",\"findings\":[]}"}', 600, ?, ?)`, e.admin.ID(), now+20, now+20)
+	jobErr2, _ := jErr2.LastInsertId()
+	aErr2, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, status, models, slot, job_id, request_key, purpose, author_model, created_at)
+		VALUES (?, ?, ?, 'org/app', 'branch', 'feat/err', 'running', '["gateway/audit"]', 0, ?, ?, 'review', 'gemini-4-neon', ?)`,
+		p.ID, f.ID, e.admin.ID(), jobErr2, "review-round:"+itoa64(rErr2), now+20)
+	auditErr2, _ := aErr2.LastInsertId()
+	e.s.settleAudit(e.ctx, auditErr2, jobErr2)
+	if llmErr.calls != callsBeforeR2 {
+		t.Fatalf("round 2 must not re-run transcript_quality after partial round 1; calls=%d want %d", llmErr.calls, callsBeforeR2)
+	}
+	aR2, _ := e.s.auditRow(e.ctx, auditErr2)
+	_ = e.s.loadFindings(e.ctx, aR2)
+	if len(aR2.Findings) != 0 {
+		t.Fatalf("round 2 must not re-raise unfixable deterministic TDD finding; got %+v", aR2.Findings)
+	}
+
+	// 3. 3780.17a: filterCrossFamilyFindings unverifiedGeneric branch drops judgment categories when !providerHasExclude.
+	filt, deg := filterCrossFamilyFindings([]transcriptreview.Finding{
+		{Category: transcriptreview.CatTDD, Title: "keep"},
+		{Category: transcriptreview.CatReasoningGaps, Title: "drop"},
+	}, "claude", gatewayReviewRoute, false)
+	if !deg || len(filt) != 1 || filt[0].Category != transcriptreview.CatTDD {
+		t.Fatalf("unverifiedGeneric route without exclude must drop judgment categories; got deg=%v filt=%+v", deg, filt)
+	}
+
+	// 4. 3780.17c: User-ID scoping prevents another user's archived transcript with colliding cli_id from leaking.
+	other := e.user("otheruser", false)
+	sOther, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO agent_sessions(user_id, cli, cli_id, machine, cwd, model, state, started_at, last_seen_at)
+		VALUES (?, 'antigravity', 'conv-3780', 'devbox', '/repo', 'gemini-4-neon', 'working', ?, ?)`, other.ID(), now, now)
+	otherSessID, _ := sOther.LastInsertId()
+	if _, ok := e.s.loadTranscriptDigest(e.ctx, transcriptSessionRef{userID: other.ID(), cli: "antigravity", cliID: "conv-3780"}, 4096); ok {
+		t.Fatalf("user %d must not read admin's archived transcript with colliding cli_id (sess %d)", other.ID(), otherSessID)
+	}
+
+	// 5. 3780.12: reviewHealthIssues uses server-side guidance (not Haiku) and skips second-read confirmation alarm.
+	probs := reviewHealthIssues(nil, nil, []AgainHelperStat{{
+		Check:    transcriptQualityCheckName,
+		Runs:     10,
+		Skipped:  8,
+		Answered: 10,
+		Raised:   20,
+	}}, nil)
+	for _, pr := range probs {
+		if strings.Contains(pr.title, "Haiku") || strings.Contains(pr.title, "rarely confirmed") {
+			t.Fatalf("transcript_quality health alarm must not claim Haiku or rarely-confirmed second read: %+v", pr)
+		}
+	}
+
+	// 6. 3780.29: evalShipDeterministic(..., true) records tdd_transcript VerdictSkipped in quality_check_runs.
+	_, err := e.s.evalShipDeterministic(e.ctx, e.admin, p.ID, "org/app", iss.Key, "feat/3780", "abc123", &ChangeFacts{Numstat: "5\t0\tinternal/core/auth.go\n"}, true)
+	if err != nil {
+		t.Fatalf("evalShipDeterministic: %v", err)
+	}
+	var skipVerdict string
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT verdict FROM quality_check_runs WHERE project_id = ? AND check_name = 'tdd_transcript' ORDER BY id DESC LIMIT 1`, p.ID).Scan(&skipVerdict); err != nil {
+		t.Fatalf("expected skipped tdd_transcript recorded in quality_check_runs: %v", err)
+	}
+	if skipVerdict != pipeline.VerdictSkipped {
+		t.Fatalf("recorded tdd_transcript verdict = %q, want skipped", skipVerdict)
 	}
 }

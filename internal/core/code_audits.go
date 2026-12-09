@@ -1428,6 +1428,12 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			unlock()
 		}
 	}()
+	// If another goroutine is currently executing the unlocked transcript
+	// review for this exact audit, let it finish settling instead of racing
+	// ahead and closing the audit without its transcript findings (3780.2).
+	if _, settling := s.auditSettlingTranscript.Load(id); settling {
+		return
+	}
 	a, err := s.auditRow(ctx, id)
 	if err != nil || a.Status != AuditRunning || a.JobID == nil || *a.JobID != jobID {
 		return
@@ -1473,12 +1479,20 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			mainRaised := found.raised
 			if allowTranscriptReview {
 				if prep, release := s.prepareTranscriptQualityReview(ctx, a); prep != nil {
-					// Run outbound cross-family LLM call completely unlocked so
-					// CancelAudit, CheckAudits, and runner claims never stall.
-					unlock()
-					locked = false
-					trOut := s.executeTranscriptQualityReview(ctx, prep)
-					release()
+					// Mark this audit as mid-settlement before releasing auditLocks so
+					// concurrent CheckAudits / event callers don't settle it without
+					// transcript findings, and defer cleanup so panics never leak (3780.2).
+					s.auditSettlingTranscript.Store(id, struct{}{})
+					var trOut *transcriptReviewOutcome
+					func() {
+						defer func() {
+							release()
+							s.auditSettlingTranscript.Delete(id)
+						}()
+						unlock()
+						locked = false
+						trOut = s.executeTranscriptQualityReview(ctx, prep)
+					}()
 					unlock = s.auditLocks.lock(id)
 					locked = true
 					cur, cerr := s.auditRow(ctx, id)
@@ -2567,11 +2581,7 @@ func writeAuditFinding(b *strings.Builder, f CodeAuditFinding) {
 		fmt.Fprintf(b, "- Found by: %s\n", src)
 	}
 	if f.Verdict != "" {
-		if isTranscriptQualityFinding(f) {
-			fmt.Fprintf(b, "- Verified by cross-family transcript review: %s%s\n", f.Verdict, noteSuffix(untrusted(f.VerdictNote)))
-		} else {
-			fmt.Fprintf(b, "- Checked against the code by Claude Haiku: %s%s\n", f.Verdict, noteSuffix(untrusted(f.VerdictNote)))
-		}
+		fmt.Fprintf(b, "- Checked against the code by Claude Haiku: %s%s\n", f.Verdict, noteSuffix(untrusted(f.VerdictNote)))
 	}
 	b.WriteString("\n")
 }

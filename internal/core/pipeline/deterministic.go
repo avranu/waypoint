@@ -1077,6 +1077,9 @@ func evalTDDTranscriptCheck(mode string, prof DiffProfile, in DeterministicInput
 		if msg == "" {
 			msg = "No failing test run (red phase) observed in the session transcript before tests passed; verify tests fail without the fix"
 		}
+		if snap.ConsideredFailureMode {
+			msg += " (failure modes were considered in reasoning, but no red-before-green test run was observed)"
+		}
 		target := ""
 		if len(snap.CodeFiles) > 0 {
 			target = snap.CodeFiles[0]

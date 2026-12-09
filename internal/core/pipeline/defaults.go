@@ -143,7 +143,8 @@ var (
 // runtime handler in internal/core/review_helpers.go (WP-2068, WP-2077).
 func KnownChecks() []CheckMeta {
 	return []CheckMeta{
-		// Baseline 9 checks (always active unless disabled; expanded_checks=false keeps baseline cost)
+		// Baseline 10 checks (9 Haiku runner panel checks + 1 server-side cross-family
+		// transcript_quality check required by WP-1936; expanded_checks=false keeps baseline cost)
 		{ID: "goals", Label: "Goals & Intent", EveryRound: false, Tier: TierMechanical, DefaultModel: defaultHelperModel,
 			Description: "Checks the change against all active project goals to catch goal conflicts or departures."},
 		{ID: "assumptions", Label: "Untested Assumptions", EveryRound: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,

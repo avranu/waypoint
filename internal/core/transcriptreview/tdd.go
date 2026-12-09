@@ -83,7 +83,7 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 				if seenFail {
 					seenCodeEditAfterFail = true
 				}
-				if ev.File != "" && !slices.Contains(out.CodeFiles, ev.File) {
+				if ev.File != "" && !strings.HasPrefix(ev.File, "<shell:") && !slices.Contains(out.CodeFiles, ev.File) {
 					out.CodeFiles = append(out.CodeFiles, ev.File)
 				}
 				if len(out.Timeline) < maxTimelineEntries {
@@ -105,9 +105,10 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 			out.TestRuns++
 			if ev.Failed {
 				out.FailedTestRuns++
-				// Only count a failing test run as a red phase once some edit
-				// (test or code) has occurred, or when followed by a code fix.
-				if firstTestEdit >= 0 || firstCodeEdit >= 0 {
+				// Only count a failing test run as a red phase once a test file
+				// has been edited and the failure is not a test-file syntax error
+				// (audit 3780.7, 3780.10, 3780.21).
+				if firstTestEdit >= 0 && !isTestSyntaxError(ev.FailedBy) {
 					seenFail = true
 				}
 				if len(out.Timeline) < maxTimelineEntries {
@@ -166,4 +167,29 @@ func mentionsFailureMode(text string) bool {
 		}
 	}
 	return false
+}
+
+// isTestSyntaxError detects syntax/parse errors in test files (e.g. Go
+// `*_test.go:12: syntax error:` or JS/Python `SyntaxError` in a test file)
+// while allowing legitimate red-phase compile failures such as calling a not-
+// yet-implemented production symbol (`undefined: Foo`).
+func isTestSyntaxError(failedBy string) bool {
+	low := strings.ToLower(failedBy)
+	if low == "" {
+		return false
+	}
+	hasSyntax := strings.Contains(low, "syntax error") ||
+		strings.Contains(low, "syntaxerror") ||
+		strings.Contains(low, "unexpected token") ||
+		strings.Contains(low, "expected ';'") ||
+		strings.Contains(low, "expected ')'") ||
+		strings.Contains(low, "expected '}'")
+	if !hasSyntax {
+		return false
+	}
+	return strings.Contains(low, "_test.go") ||
+		strings.Contains(low, ".test.") ||
+		strings.Contains(low, ".spec.") ||
+		strings.Contains(low, "test_") ||
+		!strings.Contains(low, ".go")
 }

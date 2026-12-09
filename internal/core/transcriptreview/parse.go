@@ -17,7 +17,8 @@ const (
 	maxReasoningRunes    = 1500
 	maxCommandRunes      = 240
 	maxErrorRunes        = 300
-	maxEditTestEvents    = 2000
+	maxEditTestEvents    = 4000
+	maxPendingCommands   = 256
 	maxHeadReasoning     = 16
 	maxMiddleSignalTurns = 80
 	maxTailReasoning     = 32
@@ -42,16 +43,19 @@ var (
 // ParseEvents streams an archived transcript JSONL file (Claude Code,
 // Antigravity, Codex, or OpenCode) all the way to EOF and returns normalized
 // chronological events. Long sessions never truncate mid-stream or close the
-// reader early: edit/test events are retained across the entire session while
-// reasoning turns use a bounded head + cue-matched middle + sliding tail window.
+// reader early: up to maxEditTestEvents edit/test events are retained without
+// plain shell commands consuming budget, failed plain commands keep a sliding
+// tail of recent errors, and reasoning turns use a bounded head + cue-matched
+// middle + sliding tail window.
 func ParseEvents(r io.Reader, opts ParseOptions) ([]Event, error) {
 	br := bufio.NewReaderSize(r, 64<<10)
 	p := &streamParser{
-		opts:         opts,
-		pendingTools: map[string][]int{},
-		seenAgySteps: map[int]bool{},
-		ocMsgRoles:   map[string]string{},
-		agyPending:   -1,
+		opts:            opts,
+		pendingTools:    map[string][]int{},
+		pendingCommands: map[string]Event{},
+		seenAgySteps:    map[int]bool{},
+		ocMsgRoles:      map[string]string{},
+		agyPending:      -1,
 	}
 	for {
 		line, err := readBoundedLine(br, maxParseLineBytes)
@@ -106,17 +110,20 @@ func readBoundedLine(br *bufio.Reader, maxBytes int) ([]byte, error) {
 }
 
 type streamParser struct {
-	opts         ParseOptions
-	seq          int
-	lastAtMS     int64
-	coreEvents   []Event // edits, test runs, commands (indexed by pendingTools)
-	headReason   []Event
-	midReason    []Event
-	tailReason   []Event
-	pendingTools map[string][]int // tool_use_id / call_id -> indices in coreEvents
-	seenAgySteps map[int]bool
-	ocMsgRoles   map[string]string // opencode message_id -> role
-	agyPending   int               // index in coreEvents of active Antigravity command
+	opts            ParseOptions
+	seq             int
+	lastAtMS        int64
+	coreEvents      []Event // edits and test runs only (indexed by pendingTools)
+	toolErrors      []Event // bounded sliding tail of failed non-test shell commands
+	headReason      []Event
+	midReason       []Event
+	tailReason      []Event
+	pendingTools    map[string][]int // tool_use_id / call_id -> indices in coreEvents
+	pendingCommands map[string]Event // tool_use_id / call_id -> in-flight plain shell command
+	seenAgySteps    map[int]bool
+	ocMsgRoles      map[string]string // opencode message_id -> role
+	agyPending      int               // index in coreEvents of active Antigravity test/edit command
+	agyPendingCmd   *Event            // active Antigravity plain shell command
 }
 
 func (p *streamParser) effectiveAt(atMS int64) int64 {
@@ -182,23 +189,20 @@ func (p *streamParser) addReasoning(ev Event) {
 	p.tailReason = append(p.tailReason, ev)
 }
 
-func (p *streamParser) finalize() []Event {
-	// Merge core events and retained reasoning events back into Seq order,
-	// dropping plain successful non-test commands to keep memory tight.
-	all := make([]Event, 0, len(p.coreEvents)+len(p.headReason)+len(p.midReason)+len(p.tailReason))
-	toolErrs := 0
-	for _, ev := range p.coreEvents {
-		if ev.Kind == KindCommand {
-			continue
-		}
-		if ev.Kind == KindToolError {
-			toolErrs++
-			if toolErrs > maxToolErrors {
-				continue
-			}
-		}
-		all = append(all, ev)
+func (p *streamParser) addToolError(ev Event) {
+	if len(p.toolErrors) >= maxToolErrors {
+		p.toolErrors = append(p.toolErrors[1:], ev)
+		return
 	}
+	p.toolErrors = append(p.toolErrors, ev)
+}
+
+func (p *streamParser) finalize() []Event {
+	// Merge core events, recent failed commands, and retained reasoning events
+	// back into chronological Seq order.
+	all := make([]Event, 0, len(p.coreEvents)+len(p.toolErrors)+len(p.headReason)+len(p.midReason)+len(p.tailReason))
+	all = append(all, p.coreEvents...)
+	all = append(all, p.toolErrors...)
 	all = append(all, p.headReason...)
 	all = append(all, p.midReason...)
 	all = append(all, p.tailReason...)
@@ -340,7 +344,7 @@ func (p *streamParser) parseAntigravity(env rawEnvelope) {
 	at := p.effectiveAt(parseTimestampMS(firstNonEmpty(env.CreatedAt, env.Timestamp)))
 	// Always handle terminal COMMAND_STATUS for pending commands even near window boundary.
 	isCmdStatus := env.Type == "COMMAND_STATUS" || env.ExitCode != nil || strings.EqualFold(env.Status, "ERROR") || env.Error != ""
-	if isCmdStatus && p.agyPending >= 0 && p.agyPending < len(p.coreEvents) {
+	if isCmdStatus && ((p.agyPending >= 0 && p.agyPending < len(p.coreEvents)) || p.agyPendingCmd != nil) {
 		st := strings.ToUpper(strings.TrimSpace(env.Status))
 		terminal := st == "DONE" || st == "ERROR" || st == "FAILED" || st == "CANCELLED" || st == "COMPLETED" || env.ExitCode != nil || env.Error != ""
 		if terminal {
@@ -349,16 +353,24 @@ func (p *streamParser) parseAntigravity(env rawEnvelope) {
 			if !failed && env.ExitCode == nil && outText != "" {
 				failed = outputIndicatesFailure(outText, false)
 			}
-			ev := &p.coreEvents[p.agyPending]
-			if failed {
-				ev.Failed = true
-				ev.FailedBy = failureSummary(outText, env.ExitCode)
-				if ev.Kind == KindCommand {
-					ev.Kind = KindToolError
-					ev.Text = clipRunes(outText, maxErrorRunes)
+			if p.agyPending >= 0 && p.agyPending < len(p.coreEvents) {
+				ev := &p.coreEvents[p.agyPending]
+				if failed {
+					ev.Failed = true
+					ev.FailedBy = failureSummary(outText, env.ExitCode)
 				}
+				p.agyPending = -1
+			} else if p.agyPendingCmd != nil {
+				if failed {
+					ev := *p.agyPendingCmd
+					ev.Kind = KindToolError
+					ev.Failed = true
+					ev.FailedBy = failureSummary(outText, env.ExitCode)
+					ev.Text = clipRunes(outText, maxErrorRunes)
+					p.addToolError(ev)
+				}
+				p.agyPendingCmd = nil
 			}
-			p.agyPending = -1
 		}
 		if env.Type == "COMMAND_STATUS" {
 			return
@@ -386,8 +398,9 @@ func (p *streamParser) parseAntigravity(env rawEnvelope) {
 	for _, tc := range env.ToolCalls {
 		rawArgs, _ := json.Marshal(tc.Args)
 		idx := p.recordToolUse("antigravity", at, "", tc.Name, rawArgs, true)
-		if idx >= 0 && (p.coreEvents[idx].Kind == KindTestRun || p.coreEvents[idx].Kind == KindCommand) {
+		if idx >= 0 && p.coreEvents[idx].Kind == KindTestRun {
 			p.agyPending = idx
+			p.agyPendingCmd = nil
 		}
 	}
 }
@@ -564,15 +577,38 @@ func (p *streamParser) recordToolUse(source string, atMS int64, callID, toolName
 		if cmd == "" {
 			return -1
 		}
-		kind := KindCommand
 		if isTestCommand(cmd) {
-			kind = KindTestRun
+			idx := p.addCore(Event{AtMS: atMS, Kind: KindTestRun, Command: clipRunes(cmd, maxCommandRunes), Source: source})
+			if callID != "" && idx >= 0 {
+				p.pendingTools[callID] = []int{idx}
+			}
+			return idx
 		}
-		idx := p.addCore(Event{AtMS: atMS, Kind: kind, Command: clipRunes(cmd, maxCommandRunes), Source: source})
-		if callID != "" && idx >= 0 {
-			p.pendingTools[callID] = []int{idx}
+		if file, fk, ok := shellCodeMutation(cmd); ok {
+			idx := p.addCore(Event{AtMS: atMS, Kind: KindEdit, File: file, FileKind: fk, Command: clipRunes(cmd, maxCommandRunes), Source: source})
+			if callID != "" && idx >= 0 {
+				p.pendingTools[callID] = []int{idx}
+			}
+			return idx
 		}
-		return idx
+		// Plain non-test, non-mutating shell commands stay out of coreEvents so
+		// routine ls/grep/git status calls never starve the edit/test budget.
+		at := p.effectiveAt(atMS)
+		if !p.inWindow(at) {
+			return -1
+		}
+		p.seq++
+		ev := Event{Seq: p.seq, AtMS: at, Kind: KindCommand, Command: clipRunes(cmd, maxCommandRunes), Source: source}
+		if callID != "" {
+			if len(p.pendingCommands) >= maxPendingCommands {
+				clear(p.pendingCommands)
+			}
+			p.pendingCommands[callID] = ev
+		} else if source == "antigravity" {
+			p.agyPending = -1
+			p.agyPendingCmd = &ev
+		}
+		return -1
 	}
 	return -1
 }
@@ -594,6 +630,21 @@ func (p *streamParser) applyToolResult(callID string, isErr, explicitExitKnown b
 	if callID == "" {
 		return
 	}
+	if cmdEv, ok := p.pendingCommands[callID]; ok {
+		delete(p.pendingCommands, callID)
+		failed := isErr
+		if !failed {
+			failed = outputIndicatesFailure(text, explicitExitKnown)
+		}
+		if failed {
+			cmdEv.Kind = KindToolError
+			cmdEv.Failed = true
+			cmdEv.FailedBy = failureSummary(text, nil)
+			cmdEv.Text = clipRunes(strings.TrimSpace(text), maxErrorRunes)
+			p.addToolError(cmdEv)
+		}
+		return
+	}
 	indices, ok := p.pendingTools[callID]
 	if !ok || len(indices) == 0 {
 		return
@@ -607,7 +658,6 @@ func (p *streamParser) applyToolResult(callID string, isErr, explicitExitKnown b
 		return
 	}
 	sum := failureSummary(text, nil)
-	errTxt := clipRunes(strings.TrimSpace(text), maxErrorRunes)
 	for _, idx := range indices {
 		if idx < 0 || idx >= len(p.coreEvents) {
 			continue
@@ -615,10 +665,6 @@ func (p *streamParser) applyToolResult(callID string, isErr, explicitExitKnown b
 		ev := &p.coreEvents[idx]
 		ev.Failed = true
 		ev.FailedBy = sum
-		if ev.Kind == KindCommand {
-			ev.Kind = KindToolError
-			ev.Text = errTxt
-		}
 	}
 }
 
@@ -898,18 +944,10 @@ func shellTokens(seg string) []string {
 // outputIndicatesFailure checks command output for real test/command failures.
 // When explicitExitZero is true (e.g. Claude Code explicitly set is_error=false),
 // only strict top-level test-runner failure lines trigger a failure so passing
-// logs that happen to print "FAIL" in a test fixture do not manufacture a fake
-// red phase.
+// logs that happen to print "FAIL" or "exit status 1" in a subprocess log do not
+// manufacture a fake red phase.
 func outputIndicatesFailure(out string, explicitExitZero bool) bool {
 	if out == "" {
-		return false
-	}
-	if m := exitCodeRE.FindStringSubmatch(out); len(m) == 2 {
-		if code, err := strconv.Atoi(m[1]); err == nil {
-			return code != 0
-		}
-	}
-	if explicitExitZero {
 		return false
 	}
 	for _, line := range strings.Split(out, "\n") {
@@ -920,7 +958,100 @@ func outputIndicatesFailure(out string, explicitExitZero bool) bool {
 			}
 		}
 	}
-	return nonZeroFailuresRE.MatchString(out)
+	if explicitExitZero {
+		return false
+	}
+	if nonZeroFailuresRE.MatchString(out) {
+		return true
+	}
+	matches := exitCodeRE.FindAllStringSubmatch(out, -1)
+	if len(matches) > 0 {
+		last := matches[len(matches)-1]
+		if len(last) == 2 {
+			if code, err := strconv.Atoi(last[1]); err == nil {
+				return code != 0
+			}
+		}
+	}
+	return false
+}
+
+// shellCodeMutation detects Bash commands that modify or restore source files
+// in place (e.g. git stash pop/apply, git apply, git restore, git checkout --,
+// patch, sed -i, perl -i) so revert->fail->restore->pass verification counts
+// as a code edit after a red test run (WP-1936, audit 3780.4).
+func shellCodeMutation(cmd string) (file, fileKind string, ok bool) {
+	for _, seg := range splitShellSegments(cmd) {
+		toks := shellTokens(seg)
+		if len(toks) == 0 {
+			continue
+		}
+		i := 0
+		for i < len(toks) && strings.Contains(toks[i], "=") && !strings.HasPrefix(toks[i], "-") && !strings.HasPrefix(toks[i], "/") {
+			i++
+		}
+		if i >= len(toks) {
+			continue
+		}
+		toks = toks[i:]
+		head := path.Base(toks[0])
+		switch head {
+		case "git":
+			if len(toks) >= 3 && toks[1] == "stash" && (toks[2] == "pop" || toks[2] == "apply") {
+				return "<shell:git stash " + toks[2] + ">", "code", true
+			}
+			if len(toks) >= 2 && (toks[1] == "apply" || toks[1] == "restore") {
+				target := "<shell:git " + toks[1] + ">"
+				fk := "code"
+				for _, t := range toks[2:] {
+					if !strings.HasPrefix(t, "-") && t != "--" {
+						target = normalizePath(t)
+						fk = classifyFile(target)
+						break
+					}
+				}
+				return target, fk, true
+			}
+			if len(toks) >= 3 && toks[1] == "checkout" && slicesContains(toks[2:], "--") {
+				for idx, t := range toks[2:] {
+					if t == "--" && idx+3 < len(toks) {
+						target := normalizePath(toks[idx+3])
+						return target, classifyFile(target), true
+					}
+				}
+				return "<shell:git checkout>", "code", true
+			}
+		case "patch":
+			return "<shell:patch>", "code", true
+		case "sed", "perl":
+			hasInPlace := false
+			var target string
+			for _, t := range toks[1:] {
+				if t == "-i" || strings.HasPrefix(t, "-i") {
+					hasInPlace = true
+				} else if !strings.HasPrefix(t, "-") {
+					target = t
+				}
+			}
+			if hasInPlace {
+				if target != "" {
+					p := normalizePath(target)
+					return p, classifyFile(p), true
+				}
+				return "<shell:" + head + " -i>", "code", true
+			}
+		}
+	}
+	return "", "", false
+}
+
+func slicesContains(ss []string, want string) bool {
+	for _, s := range ss {
+		if s == want {
+			return true
+		}
+	}
+	return false
 }
 
 func failureSummary(out string, exitCode *int) string {

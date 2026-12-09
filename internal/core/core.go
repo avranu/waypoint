@@ -158,6 +158,7 @@ type Service struct {
 	baseRed                  sync.Map
 	rerunRefusedAt           sync.Map
 	transcriptReviewInFlight sync.Map
+	auditSettlingTranscript  sync.Map // audit id -> unlocked transcript review is running for this audit
 	cancelDraftMu            sync.Mutex
 	cancelledDraftRuns       map[string]time.Time
 	stackOpt                 sync.Map

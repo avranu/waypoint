@@ -17,7 +17,10 @@ import (
 
 const (
 	transcriptQualityCheckName = "transcript_quality"
-	transcriptReviewTimeout    = 90 * time.Second
+	// transcriptReviewTimeout bounds the unlocked cross-family LLM call well
+	// below audit/runner timeouts while leaving room for gateway fallback hops
+	// on long session digests (WP-1936, audit 3780.19).
+	transcriptReviewTimeout = 90 * time.Second
 )
 
 // transcriptReviewSchema is the package-level JSON Schema sent to the
@@ -349,8 +352,9 @@ func transcriptAuthorFamily(authorModel, sessionModel, sessionCLI string) string
 	return ""
 }
 
-// transcriptReviewPrep holds everything loaded under the short audit lock so
-// the outbound cross-family LLM request executes completely unlocked.
+// transcriptReviewPrep holds lightweight metadata loaded under the short audit
+// lock so transcript disk I/O, JSONL streaming, and the outbound cross-family
+// LLM request all execute completely unlocked (audit 3780.20).
 type transcriptReviewPrep struct {
 	auditID       int64
 	roundID       int64
@@ -364,12 +368,8 @@ type transcriptReviewPrep struct {
 	authorClaims  string
 	authorFam     string
 	modelOverride string
-	digest        transcriptreview.Digest
-	hasTranscript bool
-	chain         []ChainModel
-	gwID          int64
+	ref           *transcriptSessionRef
 	gwExcludeID   int64
-	excludeGlobs  []string
 	startedAt     time.Time
 }
 
@@ -378,9 +378,9 @@ type transcriptReviewOutcome struct {
 	findings []CodeAuditFinding
 }
 
-// prepareTranscriptQualityReview checks eligibility, deduplicates per review
-// round, and loads the session transcript digest so the LLM call itself can run
-// without holding s.auditLocks.
+// prepareTranscriptQualityReview checks eligibility and deduplicates per review
+// run/round under the short audit lock so disk I/O, JSONL parsing, and the LLM
+// call itself all execute without holding s.auditLocks.
 func (s *Service) prepareTranscriptQualityReview(ctx context.Context, a *CodeAudit) (*transcriptReviewPrep, func()) {
 	if a == nil || a.Purpose != AuditReview || isFamilyAuditKey(a.requestKey) {
 		return nil, nil
@@ -425,11 +425,9 @@ func (s *Service) prepareTranscriptQualityReview(ctx context.Context, a *CodeAud
 	}
 
 	// Skip if an earlier round in this run OR another sibling audit in this
-	// exact round already recorded a done answered transcript_quality run.
-	if ranOnce, err := s.onceHelpersRanInRun(ctx, review); err == nil && ranOnce[transcriptQualityCheckName] {
-		return nil, nil
-	}
-	if s.transcriptReviewDoneInRound(ctx, roundID) {
+	// exact round already recorded a settled transcript_quality run (done,
+	// partial, failed, or non-missing-transcript skip; audit 3780.3).
+	if s.transcriptReviewRanInRun(ctx, review) || s.transcriptReviewRanInRound(ctx, roundID) {
 		return nil, nil
 	}
 	if _, busy := s.transcriptReviewInFlight.LoadOrStore(roundID, struct{}{}); busy {
@@ -439,11 +437,6 @@ func (s *Service) prepareTranscriptQualityReview(ctx context.Context, a *CodeAud
 
 	start := s.now()
 	ref := s.resolveRoundTranscriptSession(ctx, review)
-	var dig transcriptreview.Digest
-	hasTranscript := false
-	if ref != nil {
-		dig, hasTranscript = s.loadTranscriptDigest(ctx, *ref, transcriptreview.DefaultReviewDigestMaxBytes)
-	}
 	var sessModel, sessCLI string
 	if ref != nil {
 		sessModel, sessCLI = ref.model, ref.cli
@@ -452,13 +445,6 @@ func (s *Service) prepareTranscriptQualityReview(ctx context.Context, a *CodeAud
 	modelOverride := ""
 	if cc, ok := cfg.Checks[transcriptQualityCheckName]; ok {
 		modelOverride = strings.TrimSpace(cc.Model)
-	}
-
-	var chain []ChainModel
-	var gwID int64
-	var excludeGlobs []string
-	if hasTranscript && dig.TDD.HasTranscript && authorFam != "" {
-		chain, gwID, excludeGlobs = s.transcriptReviewChain(ctx, authorFam, modelOverride)
 	}
 	taskKey, taskTitle, taskDesc := s.roundTaskInfo(ctx, review.issueID)
 	diffFiles := make([]string, 0, len(prof.CodeFiles)+len(prof.TestFiles))
@@ -478,35 +464,60 @@ func (s *Service) prepareTranscriptQualityReview(ctx context.Context, a *CodeAud
 		authorClaims:  authorClaimsBlock(bp),
 		authorFam:     authorFam,
 		modelOverride: modelOverride,
-		digest:        dig,
-		hasTranscript: hasTranscript,
-		chain:         chain,
-		gwID:          gwID,
+		ref:           ref,
 		gwExcludeID:   s.gatewayWith(ctx, GatewayExclude),
-		excludeGlobs:  excludeGlobs,
 		startedAt:     start,
 	}, release
 }
 
-func (s *Service) transcriptReviewDoneInRound(ctx context.Context, roundID int64) bool {
+// transcriptReviewSettledSQL matches any prior transcript_quality run that
+// should prevent repeating the check on subsequent rounds of the same run:
+// done, partial (deterministic/degraded), failed, or skipped for config/family
+// reasons. Only a "no archived session transcript" skip allows a later round
+// to retry once the transcript arrives (audit 3780.3).
+const transcriptReviewSettledSQL = `(h.state IN ('done', 'partial', 'failed') OR (h.state = 'skipped' AND coalesce(h.error, '') != 'no archived session transcript'))`
+
+func (s *Service) transcriptReviewRanInRun(ctx context.Context, review *roundRow) bool {
+	if review == nil || !review.runID.Valid || review.runID.Int64 == 0 {
+		return false
+	}
+	var exists bool
+	_ = s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM work_log w
+		JOIN code_audits a ON a.request_key IN ('review-round:' || w.id, 'review-round:' || w.id || ':sonnet', 'review-round:' || w.id || ':retry')
+			OR a.request_key LIKE ('review-round:' || w.id || ':family:%')
+		JOIN audit_helper_runs h ON h.audit_id = a.id
+		WHERE w.run_id = ? AND w.kind = 'review' AND w.id < ?
+		  AND h.check_name = ? AND `+transcriptReviewSettledSQL+`
+	)`, review.runID.Int64, review.id, transcriptQualityCheckName).Scan(&exists)
+	return exists
+}
+
+func (s *Service) transcriptReviewRanInRound(ctx context.Context, roundID int64) bool {
 	k1, k2, k3 := roundAuditKeys(roundID)
 	var exists bool
 	_ = s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM code_audits a
 		JOIN audit_helper_runs h ON h.audit_id = a.id
 		WHERE (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?)
-		  AND h.check_name = ? AND h.state = 'done' AND h.answered
+		  AND h.check_name = ? AND `+transcriptReviewSettledSQL+`
 	)`, k1, k2, k3, roundFamilyPrefix(roundID), transcriptQualityCheckName).Scan(&exists)
 	return exists
 }
 
-// executeTranscriptQualityReview performs the cross-family LLM call (or
-// deterministic TDD fallback) completely outside s.auditLocks.
+// executeTranscriptQualityReview loads the session transcript digest and
+// performs the cross-family LLM call (or deterministic TDD fallback)
+// completely outside s.auditLocks.
 func (s *Service) executeTranscriptQualityReview(ctx context.Context, prep *transcriptReviewPrep) *transcriptReviewOutcome {
 	if prep == nil {
 		return nil
 	}
-	if !prep.hasTranscript || !prep.digest.TDD.HasTranscript {
+	var digest transcriptreview.Digest
+	hasTranscript := false
+	if prep.ref != nil {
+		digest, hasTranscript = s.loadTranscriptDigest(ctx, *prep.ref, transcriptreview.DefaultReviewDigestMaxBytes)
+	}
+	if !hasTranscript || !digest.TDD.HasTranscript {
 		return &transcriptReviewOutcome{
 			run: AuditHelperRun{
 				Check:    transcriptQualityCheckName,
@@ -523,8 +534,8 @@ func (s *Service) executeTranscriptQualityReview(ctx context.Context, prep *tran
 	// Fail closed when the author's model family cannot be determined: never run
 	// unfiltered LLM reasoning/judgement that could be same-family.
 	if prep.authorFam == "" {
-		if det := transcriptreview.DeterministicTDDFinding(prep.digest.TDD); det != nil {
-			return s.buildTranscriptOutcome(prep, []transcriptreview.Finding{*det}, "deterministic/tdd", "partial", "author model family unknown; deterministic TDD check only")
+		if det := transcriptreview.DeterministicTDDFinding(digest.TDD); det != nil {
+			return s.buildTranscriptOutcome(prep, digest.Text, []transcriptreview.Finding{*det}, "deterministic/tdd", "partial", "author model family unknown; deterministic TDD check only")
 		}
 		return &transcriptReviewOutcome{
 			run: AuditHelperRun{
@@ -539,28 +550,30 @@ func (s *Service) executeTranscriptQualityReview(ctx context.Context, prep *tran
 		}
 	}
 
+	chain, gwID, excludeGlobs := s.transcriptReviewChain(ctx, prep.authorFam, prep.modelOverride)
+
 	var findings []transcriptreview.Finding
 	var servedModel string
 	var runErr error
 	var familyDegraded bool
 
-	if len(prep.chain) > 0 {
+	if len(chain) > 0 {
 		diffSummary := strings.Join(prep.diffFiles, "\n")
-		userPrompt := transcriptreview.BuildReviewPrompt(prep.taskKey, prep.taskTitle, prep.taskDesc, prep.authorClaims, diffSummary, prep.digest)
+		userPrompt := transcriptreview.BuildReviewPrompt(prep.taskKey, prep.taskTitle, prep.taskDesc, prep.authorClaims, diffSummary, digest)
 
 		rctx, cancel := context.WithTimeout(ctx, transcriptReviewTimeout)
 		rctx = aiContext(rctx, "review")
-		if len(prep.excludeGlobs) > 0 {
-			rctx = withGatewayExclude(rctx, prep.excludeGlobs)
+		if len(excludeGlobs) > 0 {
+			rctx = withGatewayExclude(rctx, excludeGlobs)
 		}
-		if prep.gwID != 0 {
+		if gwID != 0 {
 			rctx = withGatewayRouting(rctx, &gatewayRouting{
 				prefix:  fmt.Sprintf("wp-transcript-%d", prep.auditID),
 				weakest: reviewFloorBar,
 			})
 		}
 		var ans transcriptreview.ReviewResult
-		used, _, err := s.runChain(rctx, prep.chain, transcriptreview.ReviewSystemPrompt, userPrompt, transcriptReviewSchema, &ans, transcriptReviewTimeout)
+		used, _, err := s.runChain(rctx, chain, transcriptreview.ReviewSystemPrompt, userPrompt, transcriptReviewSchema, &ans, transcriptReviewTimeout)
 		cancel()
 		if err != nil {
 			runErr = err
@@ -581,7 +594,7 @@ func (s *Service) executeTranscriptQualityReview(ctx context.Context, prep *tran
 	if familyDegraded {
 		hasTDD := slices.ContainsFunc(findings, func(f transcriptreview.Finding) bool { return f.Category == transcriptreview.CatTDD })
 		if !hasTDD {
-			if det := transcriptreview.DeterministicTDDFinding(prep.digest.TDD); det != nil {
+			if det := transcriptreview.DeterministicTDDFinding(digest.TDD); det != nil {
 				findings = append(findings, *det)
 			}
 		}
@@ -600,17 +613,17 @@ func (s *Service) executeTranscriptQualityReview(ctx context.Context, prep *tran
 				},
 			}
 		}
-		return s.buildTranscriptOutcome(prep, findings, servedModel, "partial", note)
+		return s.buildTranscriptOutcome(prep, digest.Text, findings, servedModel, "partial", note)
 	}
 
 	// Deterministic TDD fallback when no cross-family LLM answered.
 	if servedModel == "" {
-		if det := transcriptreview.DeterministicTDDFinding(prep.digest.TDD); det != nil {
+		if det := transcriptreview.DeterministicTDDFinding(digest.TDD); det != nil {
 			note := "no separate-family model configured; deterministic TDD check only"
 			if runErr != nil {
 				note = "cross-family LLM failed (" + excerpt(runErr.Error(), 180) + "); deterministic TDD check only"
 			}
-			return s.buildTranscriptOutcome(prep, []transcriptreview.Finding{*det}, "deterministic/tdd", "partial", note)
+			return s.buildTranscriptOutcome(prep, digest.Text, []transcriptreview.Finding{*det}, "deterministic/tdd", "partial", note)
 		}
 		state := "skipped"
 		why := "no separate-family model configured for transcript review"
@@ -631,12 +644,13 @@ func (s *Service) executeTranscriptQualityReview(ctx context.Context, prep *tran
 		}
 	}
 
-	return s.buildTranscriptOutcome(prep, findings, servedModel, "done", "")
+	return s.buildTranscriptOutcome(prep, digest.Text, findings, servedModel, "done", "")
 }
 
-func (s *Service) buildTranscriptOutcome(prep *transcriptReviewPrep, findings []transcriptreview.Finding, model, state, errNote string) *transcriptReviewOutcome {
+func (s *Service) buildTranscriptOutcome(prep *transcriptReviewPrep, digestText string, findings []transcriptreview.Finding, model, state, errNote string) *transcriptReviewOutcome {
 	leads := make([]PanelLead, 0, len(findings))
 	auditFindings := make([]CodeAuditFinding, 0, len(findings))
+	isDeterministic := strings.HasPrefix(model, "deterministic/")
 	for i, f := range findings {
 		leadID := fmt.Sprintf("%s.%d", transcriptQualityCheckName, i+1)
 		path, line := cleanAuditPath(f.Path, f.Line)
@@ -646,34 +660,35 @@ func (s *Service) buildTranscriptOutcome(prep *transcriptReviewPrep, findings []
 		}
 		problem := f.Problem
 		if f.Evidence != "" {
-			problem += "\n\nTranscript evidence:\n" + f.Evidence
+			label := "Reviewer-cited transcript notes (unverified excerpt):"
+			if isDeterministic {
+				label = "Transcript timeline:"
+			} else if transcriptEvidenceGrounded(f.Evidence, digestText) {
+				label = "Transcript evidence (matched in digest):"
+			}
+			problem += "\n\n" + label + "\n" + f.Evidence
 		}
-		verdictNote := fmt.Sprintf("Cross-family transcript review (%s) by %s", f.Category, cmp(model, "separate model family"))
+		// Never stamp Confirmed=true or Verdict=VerdictConfirmed without a
+		// second-read verify pass (audit 3780.1). PanelSource still attributes
+		// these findings to cross-family transcript review.
 		leads = append(leads, PanelLead{
-			ID:           leadID,
-			Title:        excerpt(title, 200),
-			Severity:     f.Severity,
-			Path:         path,
-			Line:         line,
-			Problem:      excerpt(problem, 2000),
-			Confirmed:    true,
-			ReadSeverity: f.Severity,
-			Evidence:     excerpt(f.Evidence, 1000),
-			ReadTitle:    excerpt(title, 200),
-			ReadPath:     path,
-			ReadLine:     line,
-			ReadProblem:  excerpt(problem, 2000),
+			ID:        leadID,
+			Title:     excerpt(title, 200),
+			Severity:  f.Severity,
+			Path:      path,
+			Line:      line,
+			Problem:   excerpt(problem, 2000),
+			Confirmed: false,
+			Evidence:  excerpt(f.Evidence, 1000),
 		})
 		auditFindings = append(auditFindings, CodeAuditFinding{
-			Title:       excerpt(title, 200),
-			Path:        path,
-			Line:        line,
-			Severity:    f.Severity,
-			Problem:     excerpt(problem, 4000),
-			Confirm:     excerpt(f.Confirm, 2000),
-			Verdict:     VerdictConfirmed,
-			VerdictNote: verdictNote,
-			Lead:        leadID,
+			Title:    excerpt(title, 200),
+			Path:     path,
+			Line:     line,
+			Severity: f.Severity,
+			Problem:  excerpt(problem, 4000),
+			Confirm:  excerpt(f.Confirm, 2000),
+			Lead:     leadID,
 		})
 	}
 	return &transcriptReviewOutcome{
@@ -690,6 +705,39 @@ func (s *Service) buildTranscriptOutcome(prep *transcriptReviewPrep, findings []
 		},
 		findings: auditFindings,
 	}
+}
+
+// transcriptEvidenceGrounded checks whether a reviewer's evidence string
+// contains a verbatim substring (>= 12 chars) from the digest it was given so
+// unverified paraphrases are not presented as raw quotes (audit 3780.8).
+func transcriptEvidenceGrounded(evidence, digestText string) bool {
+	if evidence == "" || digestText == "" {
+		return false
+	}
+	if len(evidence) >= 12 && strings.Contains(digestText, evidence) {
+		return true
+	}
+	// Check single- or double-quoted spans inside evidence.
+	for _, q := range []byte{'\'', '"'} {
+		s := evidence
+		for {
+			start := strings.IndexByte(s, q)
+			if start < 0 {
+				break
+			}
+			s = s[start+1:]
+			end := strings.IndexByte(s, q)
+			if end < 0 {
+				break
+			}
+			span := strings.TrimSpace(s[:end])
+			s = s[end+1:]
+			if len(span) >= 12 && strings.Contains(digestText, span) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // mergeTranscriptQualityOutcome appends the cross-family transcript review run
@@ -713,13 +761,16 @@ func (s *Service) transcriptReviewChain(ctx context.Context, authorFam, modelOve
 	if authorFam != "" {
 		exclude = gatewayExcludeForFamilies([]string{authorFam})
 	}
+	overrideOK := modelOverride != "" && (authorFam == "" || modelFamilyOf(modelOverride) != authorFam)
 	gwID = s.gatewayID(ctx)
 	if gwID != 0 {
 		hasRoutes := s.gatewayWith(ctx, GatewayRoutes) == gwID
-		if modelOverride != "" && modelOverride != pipeline.DefaultCrossFamilyModel {
-			if overrideFam := modelFamilyOf(modelOverride); overrideFam == "" || overrideFam != authorFam {
-				chain = append(chain, ChainModel{ProviderID: gwID, Model: modelOverride})
-			}
+		// On a routes-capable gateway, DefaultCrossFamilyModel ("deepseek-v4.1-flash")
+		// is the routing.weakest floor (matching reviewFloorBar), while any other
+		// configured model or any model on a non-routed gateway is requested directly
+		// before falling back to routes/default gateway model (audit 3780.5).
+		if overrideOK && (!hasRoutes || modelOverride != pipeline.DefaultCrossFamilyModel) {
+			chain = append(chain, ChainModel{ProviderID: gwID, Model: modelOverride})
 		}
 		if hasRoutes {
 			chain = append(chain,
@@ -737,6 +788,28 @@ func (s *Service) transcriptReviewChain(ctx context.Context, authorFam, modelOve
 	}
 
 	if reviewChain, err := s.taskChain(ctx, "review"); err == nil {
+		// On non-gateway deployments, honor a configured cross-family modelOverride
+		// against a direct provider before falling back to the rest of reviewChain
+		// (audit 3780.9).
+		if gwID == 0 && overrideOK {
+			overrideFam := modelFamilyOf(modelOverride)
+			var pickProv int64
+			for _, cm := range reviewChain {
+				if cm.CLI != "" || cm.ProviderID == 0 {
+					continue
+				}
+				if pickProv == 0 {
+					pickProv = cm.ProviderID
+				}
+				if overrideFam != "" && modelFamilyOf(cm.Model) == overrideFam {
+					pickProv = cm.ProviderID
+					break
+				}
+			}
+			if pickProv != 0 {
+				chain = append(chain, ChainModel{ProviderID: pickProv, Model: modelOverride})
+			}
+		}
 		for _, cm := range reviewChain {
 			if cm.CLI != "" || cm.ProviderID == 0 {
 				continue
@@ -745,6 +818,9 @@ func (s *Service) transcriptReviewChain(ctx context.Context, authorFam, modelOve
 				continue
 			}
 			if authorFam != "" && modelFamilyOf(cm.Model) == authorFam {
+				continue
+			}
+			if len(chain) > 0 && chain[0].ProviderID == cm.ProviderID && chain[0].Model == cm.Model {
 				continue
 			}
 			chain = append(chain, cm)

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"time"
@@ -31,55 +32,68 @@ func (c *cli) flushShipTranscript() {
 		})
 		busy := errors.Is(err, errUsageBusy) || (res != nil && res.Archive != nil && res.Archive.Stopped == archiveBusy)
 		if !busy {
+			if c.err != nil && (ctx.Err() != nil || (res != nil && res.Archive != nil && res.Archive.Stopped != "")) {
+				why := "timed out"
+				if res != nil && res.Archive != nil && res.Archive.Stopped != "" {
+					why = res.Archive.Stopped
+				}
+				_, _ = fmt.Fprintf(c.err, "note: live transcript flush cut short (%s); tdd_transcript may use an earlier snapshot\n", why)
+			}
 			return
 		}
 		select {
 		case <-ctx.Done():
+			if c.err != nil {
+				_, _ = fmt.Fprintf(c.err, "note: live transcript flush timed out waiting for archive lock; tdd_transcript may use an earlier snapshot\n")
+			}
 			return
 		case <-time.After(150 * time.Millisecond):
 		}
 	}
 }
 
-func (c *cli) activeShipTranscriptPath() string {
-	regular := func(p string) string {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			return ""
-		}
-		if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 { // #nosec G703 -- local transcript path
-			return p
-		}
+func regularTranscriptFile(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
 		return ""
 	}
-	if p := regular(os.Getenv("WAYPOINT_TRANSCRIPT")); p != "" {
+	if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 { // #nosec G703 -- local transcript path
+		return p
+	}
+	return ""
+}
+
+func lookupSessionTranscript(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	if p := regularTranscriptFile(transcriptOfSession(id)); p != "" {
+		return p
+	}
+	if p := regularTranscriptFile(antigravityTranscriptOfSession(id)); p != "" {
+		return p
+	}
+	if p := regularTranscriptFile(codexTranscriptOfSession(id)); p != "" {
+		return p
+	}
+	return ""
+}
+
+func (c *cli) activeShipTranscriptPath() string {
+	if p := regularTranscriptFile(os.Getenv("WAYPOINT_TRANSCRIPT")); p != "" {
 		return p
 	}
 	for _, id := range []string{
 		strings.TrimSpace(os.Getenv("WAYPOINT_SESSION")),
 		strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID")),
 	} {
-		if id == "" {
-			continue
-		}
-		if p := regular(transcriptOfSession(id)); p != "" {
-			return p
-		}
-		if p := regular(antigravityTranscriptOfSession(id)); p != "" {
-			return p
-		}
-		if p := regular(codexTranscriptOfSession(id)); p != "" {
+		if p := lookupSessionTranscript(id); p != "" {
 			return p
 		}
 	}
 	if sid := strings.TrimSpace(c.thisSession()); sid != "" {
-		if p := regular(transcriptOfSession(sid)); p != "" {
-			return p
-		}
-		if p := regular(antigravityTranscriptOfSession(sid)); p != "" {
-			return p
-		}
-		if p := regular(codexTranscriptOfSession(sid)); p != "" {
+		if p := lookupSessionTranscript(sid); p != "" {
 			return p
 		}
 	}

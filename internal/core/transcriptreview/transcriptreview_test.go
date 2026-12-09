@@ -366,3 +366,150 @@ func TestIsTestCommand_WrappersAndHeredoc(t *testing.T) {
 		t.Errorf("heredoc body mentioning go test must not count as test command")
 	}
 }
+
+func TestAnalyzeTDD_BashStashRevertVerificationCountsAsRedBeforeGreen(t *testing.T) {
+	// 3780.4: Agent writes fix + test, stashes/reverts code via Bash, sees FAIL, restores via git stash pop, sees PASS.
+	jsonl := strings.Join([]string{
+		`{"type":"assistant","timestamp":"2026-12-09T08:00:00Z","message":{"content":[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"internal/core/auth.go"}}]}}`,
+		`{"type":"user","timestamp":"2026-12-09T08:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"ok"}]}}`,
+		`{"type":"assistant","timestamp":"2026-12-09T08:00:02Z","message":{"content":[{"type":"tool_use","id":"t2","name":"Edit","input":{"file_path":"internal/core/auth_test.go"}}]}}`,
+		`{"type":"user","timestamp":"2026-12-09T08:00:03Z","message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":false,"content":"ok"}]}}`,
+		`{"type":"assistant","timestamp":"2026-12-09T08:00:04Z","message":{"content":[{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"git stash push -- internal/core/auth.go"}}]}}`,
+		`{"type":"user","timestamp":"2026-12-09T08:00:05Z","message":{"content":[{"type":"tool_result","tool_use_id":"t3","is_error":false,"content":"Saved working directory"}]}}`,
+		`{"type":"assistant","timestamp":"2026-12-09T08:00:06Z","message":{"content":[{"type":"tool_use","id":"t4","name":"Bash","input":{"command":"go test ./internal/core -run TestAuth"}}]}}`,
+		`{"type":"user","timestamp":"2026-12-09T08:00:07Z","message":{"content":[{"type":"tool_result","tool_use_id":"t4","is_error":true,"content":"--- FAIL: TestAuth"}]}}`,
+		`{"type":"assistant","timestamp":"2026-12-09T08:00:08Z","message":{"content":[{"type":"tool_use","id":"t5","name":"Bash","input":{"command":"git stash pop"}}]}}`,
+		`{"type":"user","timestamp":"2026-12-09T08:00:09Z","message":{"content":[{"type":"tool_result","tool_use_id":"t5","is_error":false,"content":"Dropped refs/stash@{0}"}]}}`,
+		`{"type":"assistant","timestamp":"2026-12-09T08:00:10Z","message":{"content":[{"type":"tool_use","id":"t6","name":"Bash","input":{"command":"go test ./internal/core -run TestAuth"}}]}}`,
+		`{"type":"user","timestamp":"2026-12-09T08:00:11Z","message":{"content":[{"type":"tool_result","tool_use_id":"t6","is_error":false,"content":"ok"}]}}`,
+	}, "\n")
+	ev, err := ParseEvents(strings.NewReader(jsonl), ParseOptions{})
+	if err != nil {
+		t.Fatalf("ParseEvents: %v", err)
+	}
+	res := AnalyzeTDD(ev)
+	if res.Status != StatusVerifiedTDD || !res.RedBeforeGreen {
+		t.Fatalf("stash-revert red->pop->green must verify as TDD; got %+v", res)
+	}
+}
+
+func TestAnalyzeTDD_RejectsCodeOnlyWithoutTestEditsAndTestSyntaxErrors(t *testing.T) {
+	// 3780.10: Code-only Edit -> FAIL -> Edit -> PASS (no test file edited) must NOT pass as verified TDD.
+	codeOnly := []Event{
+		{Seq: 1, Kind: KindEdit, File: "internal/core/auth.go", FileKind: "code"},
+		{Seq: 2, Kind: KindTestRun, Command: "go test ./internal/core", Failed: true, FailedBy: "--- FAIL: TestUnrelated"},
+		{Seq: 3, Kind: KindEdit, File: "internal/core/auth.go", FileKind: "code"},
+		{Seq: 4, Kind: KindTestRun, Command: "go test ./internal/core", Failed: false},
+	}
+	if res := AnalyzeTDD(codeOnly); res.Status != StatusNoRedPhase || res.RedBeforeGreen {
+		t.Fatalf("code-only edit->fail->edit->pass without test edits must NOT be verified_tdd; got %+v", res)
+	}
+
+	// 3780.7: Test-file syntax error followed by code edit + pass must NOT count as a red phase.
+	testSyntaxErr := []Event{
+		{Seq: 1, Kind: KindEdit, File: "internal/core/auth_test.go", FileKind: "test"},
+		{Seq: 2, Kind: KindTestRun, Command: "go test ./internal/core", Failed: true, FailedBy: "internal/core/auth_test.go:12: syntax error: unexpected }"},
+		{Seq: 3, Kind: KindEdit, File: "internal/core/auth.go", FileKind: "code"},
+		{Seq: 4, Kind: KindTestRun, Command: "go test ./internal/core", Failed: false},
+	}
+	if res := AnalyzeTDD(testSyntaxErr); res.Status != StatusNoRedPhase || res.RedBeforeGreen {
+		t.Fatalf("test-file syntax error must NOT count as red phase; got %+v", res)
+	}
+}
+
+func TestParseEvents_ManyPlainShellCommandsDoNotStarveEditAndTestBudget(t *testing.T) {
+	// 3780.6: 2100 plain ls/grep commands must not exhaust maxEditTestEvents and drop later edits/tests.
+	var b strings.Builder
+	for i := 0; i < 2100; i++ {
+		id := "c" + strings.Repeat("x", 0) + string(rune('a'+(i%26)))
+		_ = id
+		b.WriteString(`{"type":"assistant","timestamp":"2026-12-09T08:00:00Z","message":{"content":[{"type":"tool_use","id":"cmd","name":"Bash","input":{"command":"git status"}}]}}` + "\n")
+		b.WriteString(`{"type":"user","timestamp":"2026-12-09T08:00:00Z","message":{"content":[{"type":"tool_result","tool_use_id":"cmd","is_error":false,"content":"clean"}]}}` + "\n")
+	}
+	b.WriteString(`{"type":"assistant","timestamp":"2026-12-09T08:10:00Z","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"internal/core/auth_test.go"}}]}}` + "\n")
+	b.WriteString(`{"type":"user","timestamp":"2026-12-09T08:10:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"e1","is_error":false,"content":"ok"}]}}` + "\n")
+	b.WriteString(`{"type":"assistant","timestamp":"2026-12-09T08:10:02Z","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"go test ./internal/core"}}]}}` + "\n")
+	b.WriteString(`{"type":"user","timestamp":"2026-12-09T08:10:03Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"--- FAIL: TestAuth"}]}}` + "\n")
+	b.WriteString(`{"type":"assistant","timestamp":"2026-12-09T08:10:04Z","message":{"content":[{"type":"tool_use","id":"e2","name":"Edit","input":{"file_path":"internal/core/auth.go"}}]}}` + "\n")
+	b.WriteString(`{"type":"user","timestamp":"2026-12-09T08:10:05Z","message":{"content":[{"type":"tool_result","tool_use_id":"e2","is_error":false,"content":"ok"}]}}` + "\n")
+	b.WriteString(`{"type":"assistant","timestamp":"2026-12-09T08:10:06Z","message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"go test ./internal/core"}}]}}` + "\n")
+	b.WriteString(`{"type":"user","timestamp":"2026-12-09T08:10:07Z","message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":false,"content":"ok"}]}}` + "\n")
+
+	ev, err := ParseEvents(strings.NewReader(b.String()), ParseOptions{})
+	if err != nil {
+		t.Fatalf("ParseEvents: %v", err)
+	}
+	res := AnalyzeTDD(ev)
+	if res.Status != StatusVerifiedTDD || res.CodeEdits != 1 || res.TestEdits != 1 || res.TestRuns != 2 {
+		t.Fatalf("2100 plain commands must not drop trailing edits/tests; got %+v", res)
+	}
+}
+
+func TestOutputIndicatesFailure_ExitZeroAndStrictMarkers(t *testing.T) {
+	// 3780.15: Passing command (explicitExitZero=true) printing "exit status 1" in subprocess log must NOT fail.
+	if outputIndicatesFailure("ok \tpkg\t0.1s\n--- some log: exit status 1\n", true) {
+		t.Fatalf("explicitExitZero=true with passing log containing 'exit status 1' must return false")
+	}
+	// 3780.11: explicitExitZero=true (e.g. piped command) with strict top-level "--- FAIL:" MUST return true.
+	if !outputIndicatesFailure("--- FAIL: TestAuth (0.01s)\nFAIL\tinternal/core\t0.1s\n", true) {
+		t.Fatalf("explicitExitZero=true with strict top-level '--- FAIL:' must return true")
+	}
+	// 3780.15: explicitExitZero=false with leading "exit code 0" followed by real "--- FAIL:" MUST return true.
+	if !outputIndicatesFailure("subproc exit code 0\n--- FAIL: TestAuth (0.01s)\n", false) {
+		t.Fatalf("leading 'exit code 0' in log must not hide later '--- FAIL:'")
+	}
+}
+
+func TestDeterministicTDDFinding_ReflectsConsideredFailureMode(t *testing.T) {
+	// 3780.14: When reasoning considered failure mode, DeterministicTDDFinding notes it and lowers severity to low.
+	fConsidered := DeterministicTDDFinding(TDDAnalysis{
+		HasTranscript:         true,
+		Status:                StatusNoRedPhase,
+		ConsideredFailureMode: true,
+		CodeFiles:             []string{"internal/core/auth.go"},
+		Summary:               "No red phase observed.",
+	})
+	if fConsidered == nil || fConsidered.Severity != "low" || !strings.Contains(fConsidered.Problem, "considered failure modes") {
+		t.Fatalf("expected low severity noting considered failure modes; got %+v", fConsidered)
+	}
+	fUnconsidered := DeterministicTDDFinding(TDDAnalysis{
+		HasTranscript:         true,
+		Status:                StatusNoRedPhase,
+		ConsideredFailureMode: false,
+		CodeFiles:             []string{"internal/core/auth.go"},
+		Summary:               "No red phase observed.",
+	})
+	if fUnconsidered == nil || fUnconsidered.Severity != "medium" {
+		t.Fatalf("expected medium severity when failure modes not considered; got %+v", fUnconsidered)
+	}
+}
+
+func TestParseEvents_MalformedOversizedAndNoTrailingNewline(t *testing.T) {
+	// 3780.28: malformed JSON lines, oversized >16 MiB lines, and final line with no newline.
+	oversized := `{"type":"assistant","message":{"content":[{"type":"text","text":"` + strings.Repeat("a", maxParseLineBytes+1024) + `"}]}}`
+	input := "not-json-at-all\n" +
+		"{broken json\n" +
+		oversized + "\n" +
+		`{"type":"assistant","timestamp":"2026-12-09T08:00:00Z","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"internal/core/auth.go"}}]}}` // no trailing \n
+	ev, err := ParseEvents(strings.NewReader(input), ParseOptions{})
+	if err != nil {
+		t.Fatalf("ParseEvents malformed/oversized/EOF: %v", err)
+	}
+	if len(ev) != 1 || ev[0].Kind != KindEdit || ev[0].File != "internal/core/auth.go" {
+		t.Fatalf("expected final valid line without newline to survive malformed/oversized lines; got %+v", ev)
+	}
+}
+
+func FuzzParseEvents(f *testing.F) {
+	f.Add(`{"type":"assistant","timestamp":"2026-12-09T08:00:00Z","message":{"content":[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"a.go"}}]}}`)
+	f.Add(`{"type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell_command","arguments":"{\"command\":\"go test ./...\"}"}}`)
+	f.Add("not json\n{bad")
+	f.Fuzz(func(t *testing.T, data string) {
+		ev, err := ParseEvents(strings.NewReader(data), ParseOptions{})
+		if err != nil {
+			return
+		}
+		tdd := AnalyzeTDD(ev)
+		_ = BuildDigest(ev, tdd, 2048)
+	})
+}
