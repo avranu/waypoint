@@ -1164,3 +1164,162 @@ func TestLowQuotaSkipHeadMovedBeforeShipStartsOver(t *testing.T) {
 		t.Fatalf("round = %s (%s), want interrupted (%s)", r.state, e.roundReason(roundID), roundRestarted)
 	}
 }
+
+// TestLowQuotaSkipRetroTaskFailsFallsBackToClaude makes filing the
+// retrospective task fail (audit 3668.1). The round must not be skipped: no
+// skipped_low_quota row is left behind to count a skip or hold back the PR's
+// audit, and the Claude fallback review starts as it would without WP-1081.
+func TestLowQuotaSkipRetroTaskFailsFallsBackToClaude(t *testing.T) {
+	a, box := auditAPEnv(t)
+	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Retro cannot be filed", Agent: "claude"})
+	a.finish(first.Key)
+	a.grokPR(first.ID, 7, "fff111")
+	if _, err := a.s.db.W.Exec(`CREATE TRIGGER fail_retro BEFORE INSERT ON issues
+		WHEN NEW.title LIKE 'Retrospective adversarial review:%'
+		BEGIN SELECT RAISE(ABORT, 'retro refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	fiveReset := a.clockNow().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+		a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 87.0, fiveReset.UnixMilli(), "box"); err != nil {
+		t.Fatal(err)
+	}
+	a.stopWith("Ready to ship.")
+	roundID := a.step().reviewID.Int64
+	a.tick(61 * time.Second)
+	a.endAudit(box, "failed")
+	a.tick(reviewAuditRecheck + time.Second)
+	a.tick(reviewAuditRecheck + time.Second)
+
+	var skipRows int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE round_id = ? AND strategy = ?`, roundID, QuotaStrategySkipped).Scan(&skipRows); err != nil {
+		t.Fatal(err)
+	}
+	if skipRows != 0 {
+		t.Fatalf("skipped_low_quota rows = %d, want 0 when no retro task could be filed", skipRows)
+	}
+	if ra, _ := a.roundAuditRow(roundID); strings.Contains(ra.note, quotaSkippedNote) {
+		t.Fatalf("round marked quota-skipped: %q", ra.note)
+	}
+	if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv == nil {
+		t.Fatalf("expected the Claude fallback reviewer, rv=%+v err=%v", rv, err)
+	}
+	pr := &PullRequest{Repo: "acme/app", HeadRef: "wp-7", HeadSHA: "fff111"}
+	if err := a.s.db.R.QueryRow(`SELECT id, repo, head_ref FROM pull_requests WHERE number = 7`).Scan(&pr.ID, &pr.Repo, &pr.HeadRef); err != nil {
+		t.Fatal(err)
+	}
+	if skipped, err := a.s.prHeadQuotaSkipped(a.ctx, pr); err != nil || skipped {
+		t.Fatalf("prHeadQuotaSkipped = %v, %v; want false", skipped, err)
+	}
+}
+
+// TestLowQuotaSkipAfterClaudeReviewerLimitedCountsAsSkip: a Claude reviewer
+// that stops at a usage limit records mid-turn exhaustion, and the skip that
+// follows at low quota is recorded as its own skipped_low_quota row with the
+// retro task (audit 3668.2), so both outcomes appear in the stats.
+func TestLowQuotaSkipAfterClaudeReviewerLimitedCountsAsSkip(t *testing.T) {
+	a, box := auditAPEnv(t)
+	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Reviewer runs out", Agent: "claude"})
+	a.finish(first.Key)
+	a.grokPR(first.ID, 7, "fff222")
+
+	// Quota is healthy when OpenLLMs fails, so the Claude fallback starts.
+	a.stopWith("Shipped as #7.")
+	roundID := a.step().reviewID.Int64
+	a.tick(61 * time.Second)
+	a.endAudit(box, "failed")
+	a.tick(reviewAuditRecheck + time.Second)
+	if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv == nil {
+		t.Fatalf("expected Claude reviewer at healthy quota, rv=%+v err=%v", rv, err)
+	}
+
+	// Quota is now low and the reviewer stops at its limit.
+	fiveReset := a.clockNow().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+		a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 88.0, fiveReset.UnixMilli(), "box"); err != nil {
+		t.Fatal(err)
+	}
+	w := a.poll(a.admin, box, RunnerPoll{})
+	if w.Job == nil || w.Job.Kind != JobAudit {
+		t.Fatalf("expected Claude reviewer audit job, got %+v", w.Job)
+	}
+	if _, err := a.s.FinishRunnerJob(a.ctx, a.admin, w.Job.ID, RunnerFinish{
+		State: "failed",
+		Error: "claude reported an error: You've hit your limit · resets 5pm (UTC)",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.s.Wait()
+	a.tick(reviewAuditRecheck + time.Second)
+
+	if r := a.round(roundID); r.state != RoundDone {
+		t.Fatalf("round state = %q, want done", r.state)
+	}
+	rows := map[string]bool{}
+	q, err := a.s.db.R.Query(`SELECT strategy, retro_issue_id IS NOT NULL FROM review_quota_events WHERE round_id = ?`, roundID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for q.Next() {
+		var strat string
+		var hasRetro bool
+		if err := q.Scan(&strat, &hasRetro); err != nil {
+			t.Fatal(err)
+		}
+		rows[strat] = hasRetro
+	}
+	_ = q.Close()
+	if hasRetro, ok := rows[QuotaStrategySkipped]; !ok || !hasRetro {
+		t.Fatalf("rows = %v, want a skipped_low_quota row with the retro task", rows)
+	}
+	if hasRetro, ok := rows[QuotaStrategyMidTurnExhausted]; !ok || hasRetro {
+		t.Fatalf("rows = %v, want a mid_turn_exhausted row without a retro task", rows)
+	}
+	if skipped, retroKey, _ := a.s.roundQuotaSkipInfo(a.ctx, roundID); !skipped || retroKey == "" {
+		t.Fatalf("roundQuotaSkipInfo = %v %q", skipped, retroKey)
+	}
+	stats, err := a.s.GetReviewQuotaStats(a.ctx, a.admin, a.p.Key, 30, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Skipped.Events != 1 || stats.Skipped.RetroTasksQueued != 1 || stats.MidTurnExhausted.Events != 1 {
+		t.Fatalf("skipped=%+v midturn events=%d, want 1 skip with its retro task and 1 exhaustion", stats.Skipped, stats.MidTurnExhausted.Events)
+	}
+}
+
+// TestPRHeadQuotaSkippedBoundedWithoutReset: a skip whose reset time is
+// unknown holds back its PR head's audit for a day at most, while a known
+// (weekly) reset further out holds it until then (audit 3668.3).
+func TestPRHeadQuotaSkippedBoundedWithoutReset(t *testing.T) {
+	a, _ := auditAPEnv(t)
+	orig := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Unknown reset", Agent: "claude"})
+	a.grokPR(orig.ID, 96, "abc999")
+	pr := &PullRequest{HeadSHA: "abc999"}
+	if err := a.s.db.R.QueryRow(`SELECT id, repo, head_ref FROM pull_requests WHERE number = 96`).Scan(&pr.ID, &pr.Repo, &pr.HeadRef); err != nil {
+		t.Fatal(err)
+	}
+	now := a.clockNow()
+	insert := func(resetAt any) {
+		t.Helper()
+		if _, err := a.s.db.W.Exec(`INSERT INTO review_quota_events(project_id, pr_id, user_id, repo, branch, head_sha, strategy, trigger_source, reset_at, created_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?)`, a.p.ID, pr.ID, a.admin.User.ID, pr.Repo, pr.HeadRef, pr.HeadSHA,
+			QuotaStrategySkipped, QuotaTriggerOpenLLMsFailed, resetAt, now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want bool) {
+		t.Helper()
+		if got, err := a.s.prHeadQuotaSkipped(a.ctx, pr); err != nil || got != want {
+			t.Fatalf("prHeadQuotaSkipped at %v = %v, %v; want %v", a.clockNow().Sub(now), got, err, want)
+		}
+	}
+	insert(nil)
+	check(true)
+	a.setClock(now.Add(25 * time.Hour))
+	check(false)
+
+	insert(now.Add(72 * time.Hour).UnixMilli())
+	check(true)
+	a.setClock(now.Add(73 * time.Hour))
+	check(false)
+}

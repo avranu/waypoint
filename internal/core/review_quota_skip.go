@@ -313,17 +313,28 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 	unlock := s.auditLocks.lock(quotaSkipLockBase - review.id)
 	defer unlock()
 
-	// Reuse an existing skipped_low_quota or mid_turn_exhausted row for this
-	// round so we never double-count or create duplicate retro tasks on retries
-	// or after an AuditLimited Claude reviewer.
-	var eventID int64
-	var existingRetroID sql.NullInt64
-	err = s.db.R.QueryRowContext(ctx, `SELECT id, retro_issue_id FROM review_quota_events
-		WHERE round_id = ? AND strategy IN (?, ?)
-		ORDER BY CASE WHEN strategy = ? THEN 0 ELSE 1 END, id DESC LIMIT 1`,
-		review.id, QuotaStrategySkipped, QuotaStrategyMidTurnExhausted, QuotaStrategySkipped).Scan(&eventID, &existingRetroID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	// The skipped_low_quota row is written in the same transaction that closes
+	// the round, so it exists only for a round that was really skipped. Its own
+	// (round_id, strategy) slot keeps it apart from a mid_turn_exhausted row the
+	// round's Claude reviewer may already have recorded: both happened.
+	var pending bool
+	if err := s.db.R.QueryRowContext(ctx, `SELECT state = 'pending' FROM work_log WHERE id = ?`, review.id).Scan(&pending); err != nil {
 		return reviewPlan{}, false, err
+	}
+	if !pending {
+		// Another pass already settled the round under this lock.
+		return reviewPlan{done: true}, true, nil
+	}
+
+	// File the retrospective task before skipping: a skip without one would
+	// drop the review. createRetroReviewTask finds a task an earlier attempt
+	// filed for this round (its marker), so a failed write below is retried
+	// without a duplicate. If no task can be filed, the round is not skipped and
+	// the Claude fallback runs as it would without WP-1081.
+	retroID, retroKey, err := s.createRetroReviewTask(ctx, projectID, st.userID, review, repo, branch, headSHA, pr, stakesTier, trigger, dec, meter)
+	if err != nil {
+		s.log.WarnContext(ctx, "review quota skip: cannot queue retrospective review task; using Claude fallback", "round", review.id, "err", err)
+		return reviewPlan{}, false, nil
 	}
 
 	var resetMS *int64
@@ -331,63 +342,10 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 		ms := dec.ResetAt.UnixMilli()
 		resetMS = &ms
 	}
-
-	// Claim the event row before creating the retro task so concurrent calls
-	// and retries stay idempotent.
-	if eventID == 0 {
-		err = s.write(ctx, SystemActor(), func(t *tx) error {
-			if _, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO review_quota_events(
-					project_id, issue_id, round_id, pr_id, retro_issue_id, session_id, user_id,
-					repo, branch, head_sha, stakes_tier, strategy, trigger_source, reason, openllms_error,
-					quota_window, five_hour_pct, five_hour_resets, week_pct, week_even_pct, week_resets,
-					reset_at, created_at)
-				VALUES (?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-				nullZero(projectID), nullZero(review.issueID), review.id, nullZero(prIDOf(pr)),
-				nullZero(review.sessionID.Int64), st.userID,
-				repo, branch, headSHA, stakesTier, QuotaStrategySkipped, trigger, dec.Reason, clipText(openllmsErr, 500),
-				dec.Window, nullFloatPtr(meter.FiveHour), nullTimePtrMS(meter.FiveResetsAt),
-				nullFloatPtr(meter.WeekPercent), nullFloatPtr(meter.WeekEven), nullTimePtrMS(meter.WeekResetsAt),
-				nullInt(resetMS), now); err != nil {
-				return err
-			}
-			return t.QueryRowContext(ctx, `SELECT id, retro_issue_id FROM review_quota_events
-				WHERE round_id = ? AND strategy IN (?, ?)
-				ORDER BY CASE WHEN strategy = ? THEN 0 ELSE 1 END, id DESC LIMIT 1`,
-				review.id, QuotaStrategySkipped, QuotaStrategyMidTurnExhausted, QuotaStrategySkipped).Scan(&eventID, &existingRetroID)
-		})
-		if err != nil {
-			return reviewPlan{}, false, err
-		}
-	}
-
-	retroID := existingRetroID.Int64
-	retroKey := ""
-	createdRetro := false
-	if retroID != 0 {
-		retroKey = s.issueKeyByID(ctx, retroID)
-	} else {
-		retroID, retroKey, err = s.createRetroReviewTask(ctx, projectID, st.userID, review, repo, branch, headSHA, pr, stakesTier, trigger, dec, meter)
-		if err != nil {
-			s.log.WarnContext(ctx, "review quota skip: create retrospective review task", "round", review.id, "err", err)
-			return reviewPlan{}, false, err
-		}
-		createdRetro = true
-	}
-
 	noteText := clipText(fmt.Sprintf("%s: %s; %s", quotaSkippedNote, dec.Reason, openllmsErr), 300)
 	body := quotaSkipRoundBody(trigger, openllmsErr, dec, retroKey)
 
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
-		var retroLinked bool
-		if createdRetro && retroID != 0 {
-			res, err := t.ExecContext(ctx, `UPDATE review_quota_events SET retro_issue_id = ? WHERE id = ? AND retro_issue_id IS NULL`, retroID, eventID)
-			if err != nil {
-				return err
-			}
-			if n, _ := res.RowsAffected(); n > 0 {
-				retroLinked = true
-			}
-		}
 		res, err := t.ExecContext(ctx, `UPDATE work_log SET audit_note = ?, state = 'done', body = ?, started_at = ?, ended_at = ?,
 				found = 0, fixed = 0, rejected = 0, items = '[]', read_state = ?, read_by = ?, read_at = ?, updated_at = ?
 			WHERE id = ? AND state = 'pending'`,
@@ -395,28 +353,39 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 		if err != nil {
 			return err
 		}
-		roundClosed := false
-		if n, _ := res.RowsAffected(); n > 0 {
-			roundClosed = true
-			s.emitWorkLog(ctx, t, review.issueID, review.id, RoundDone)
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
 		}
-		if retroLinked || roundClosed {
-			t.emit(&Event{
-				Kind:      EvReviewQuotaSkipped,
-				ProjectID: projectID,
-				IssueID:   review.issueID,
-				IssueKey:  review.key,
-				New:       retroKey,
-				Data: map[string]any{
-					"round_id":        review.id,
-					"retro_issue_id":  retroID,
-					"retro_issue_key": retroKey,
-					"window":          dec.Window,
-					"reason":          dec.Reason,
-					"trigger":         trigger,
-				},
-			})
+		if _, err := t.ExecContext(ctx, `INSERT INTO review_quota_events(
+				project_id, issue_id, round_id, pr_id, retro_issue_id, session_id, user_id,
+				repo, branch, head_sha, stakes_tier, strategy, trigger_source, reason, openllms_error,
+				quota_window, five_hour_pct, five_hour_resets, week_pct, week_even_pct, week_resets,
+				reset_at, created_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			nullZero(projectID), nullZero(review.issueID), review.id, nullZero(prIDOf(pr)), retroID,
+			nullZero(review.sessionID.Int64), st.userID,
+			repo, branch, headSHA, stakesTier, QuotaStrategySkipped, trigger, dec.Reason, clipText(openllmsErr, 500),
+			dec.Window, nullFloatPtr(meter.FiveHour), nullTimePtrMS(meter.FiveResetsAt),
+			nullFloatPtr(meter.WeekPercent), nullFloatPtr(meter.WeekEven), nullTimePtrMS(meter.WeekResetsAt),
+			nullInt(resetMS), now); err != nil {
+			return err
 		}
+		s.emitWorkLog(ctx, t, review.issueID, review.id, RoundDone)
+		t.emit(&Event{
+			Kind:      EvReviewQuotaSkipped,
+			ProjectID: projectID,
+			IssueID:   review.issueID,
+			IssueKey:  review.key,
+			New:       retroKey,
+			Data: map[string]any{
+				"round_id":        review.id,
+				"retro_issue_id":  retroID,
+				"retro_issue_key": retroKey,
+				"window":          dec.Window,
+				"reason":          dec.Reason,
+				"trigger":         trigger,
+			},
+		})
 		return nil
 	})
 	if err != nil {
@@ -584,7 +553,8 @@ func (s *Service) linkQuotaSkipPR(ctx context.Context, actor *Actor, roundID int
 	}
 	var retroID int64
 	var userID int64
-	err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(retro_issue_id, 0), user_id FROM review_quota_events WHERE round_id = ? ORDER BY id DESC LIMIT 1`, roundID).Scan(&retroID, &userID)
+	err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(retro_issue_id, 0), user_id FROM review_quota_events
+		WHERE round_id = ? ORDER BY strategy = ? DESC, id DESC LIMIT 1`, roundID, QuotaStrategySkipped).Scan(&retroID, &userID)
 	if err != nil {
 		return
 	}
@@ -642,9 +612,7 @@ func (s *Service) roundQuotaSkipInfo(ctx context.Context, roundID int64) (skippe
 	}
 	var retroID sql.NullInt64
 	err := s.db.R.QueryRowContext(ctx, `SELECT retro_issue_id, trigger_source FROM review_quota_events
-		WHERE round_id = ? AND (strategy = ? OR retro_issue_id IS NOT NULL)
-		ORDER BY CASE WHEN strategy = ? THEN 0 ELSE 1 END, id DESC LIMIT 1`,
-		roundID, QuotaStrategySkipped, QuotaStrategySkipped).Scan(&retroID, &trigger)
+		WHERE round_id = ? AND strategy = ?`, roundID, QuotaStrategySkipped).Scan(&retroID, &trigger)
 	if err != nil {
 		return false, "", ""
 	}
@@ -657,7 +625,8 @@ func (s *Service) roundQuotaSkipInfo(ctx context.Context, roundID int64) (skippe
 // prHeadQuotaSkipped reports whether pr's current head was intentionally
 // skipped under WP-1081 while Claude quota has not yet reset, so opening the PR
 // does not immediately trigger another PR audit (potentially spending Claude
-// quota) before the reset.
+// quota) before the reset. A skip whose reset time was not known holds the
+// audit back for quotaSkipAuditHold at most.
 func (s *Service) prHeadQuotaSkipped(ctx context.Context, pr *PullRequest) (bool, error) {
 	if pr == nil || pr.HeadSHA == "" {
 		return false, nil
@@ -666,19 +635,19 @@ func (s *Service) prHeadQuotaSkipped(ctx context.Context, pr *PullRequest) (bool
 	var found bool
 	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM review_quota_events
-		WHERE (strategy = ? OR retro_issue_id IS NOT NULL)
-			AND (reset_at IS NULL OR reset_at > ?)
-			AND (
-				(pr_id = ? AND (head_sha = '' OR lower(head_sha) = lower(?)))
-				OR (
-					repo = ? COLLATE NOCASE AND branch = ?
-					AND (head_sha = '' OR lower(head_sha) = lower(?))
-					AND created_at >= ?
-				)
-			)
-	)`, QuotaStrategySkipped, now, pr.ID, pr.HeadSHA, pr.Repo, pr.HeadRef, pr.HeadSHA, now-24*time.Hour.Milliseconds()).Scan(&found)
+		WHERE strategy = ?
+			AND coalesce(reset_at, created_at + ?) > ?
+			AND (head_sha = '' OR lower(head_sha) = lower(?))
+			AND (pr_id = ? OR (repo = ? COLLATE NOCASE AND branch = ? AND created_at >= ?))
+	)`, QuotaStrategySkipped, quotaSkipAuditHold.Milliseconds(), now, pr.HeadSHA,
+		pr.ID, pr.Repo, pr.HeadRef, now-quotaSkipAuditHold.Milliseconds()).Scan(&found)
 	return found, err
 }
+
+// quotaSkipAuditHold bounds how long a low-quota skip holds back the PR audit
+// of its head when the quota's reset time is unknown, and how far back a skip
+// recorded before its PR existed is matched by repository and branch.
+const quotaSkipAuditHold = 24 * time.Hour
 
 type quotaReviewEventIn struct {
 	projectID        int64
