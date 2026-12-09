@@ -255,7 +255,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			if err != nil {
 				return nil, err
 			}
-			open, held, notice, err := s.reviewFirstOnce(ctx, actor, p, in, pick.Repo, in.Head, pr.BaseRef, true)
+			open, held, notice, err := s.reviewFirstOnce(ctx, actor, p, in, pick.Repo, in.Head, pr.BaseRef, existing)
 			if err != nil {
 				return nil, err
 			}
@@ -302,7 +302,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if !in.Urgent && s.heldUrgent(ctx, actor, cmp(in.For, in.Issue), in.Head) {
 			in.Urgent, res.UrgentHeld = true, true
 		}
-		open, held, notice, err := s.reviewFirstOnce(ctx, actor, p, in, pick.Repo, in.Head, base, false)
+		open, held, notice, err := s.reviewFirstOnce(ctx, actor, p, in, pick.Repo, in.Head, base, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -704,11 +704,11 @@ func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int6
 // same task changed its round in the same moment (ErrConflict): the second
 // read sees where that one left it, so the session never has to run the
 // same command again to find out (WP-1370).
-func (s *Service) reviewFirstOnce(ctx context.Context, actor *Actor, p *Project, in OpenPRInput, repo, head, base string, existing bool) (bool, string, string, error) {
-	open, held, notice, err := s.reviewFirst(ctx, actor, p, in, repo, head, base, existing)
+func (s *Service) reviewFirstOnce(ctx context.Context, actor *Actor, p *Project, in OpenPRInput, repo, head, base string, existingPR int64) (bool, string, string, error) {
+	open, held, notice, err := s.reviewFirst(ctx, actor, p, in, repo, head, base, existingPR)
 	if errors.Is(err, ErrConflict) {
 		*in.facts = shipFacts{holdOnly: in.holdOnly}
-		open, held, notice, err = s.reviewFirst(ctx, actor, p, in, repo, head, base, existing)
+		open, held, notice, err = s.reviewFirst(ctx, actor, p, in, repo, head, base, existingPR)
 	}
 	return open, held, notice, err
 }
