@@ -1034,6 +1034,15 @@ func TestCLIPROpenOpaqueBranchTitle(t *testing.T) {
 		}
 	}
 
+	// A merge subject is never the fallback when the rest is only noise.
+	sh(t, dir, "checkout", "-q", "-b", "t3/0badf00d", "main")
+	sh(t, dir, "merge", "-q", "--no-ff", "-m", "Merge branch 'side-sync'", "side-sync")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "wip")
+	e.wp("pr", "open")
+	if got := lastCreated().Title; got != "wip" {
+		t.Errorf("merge+wip only title = %q, want %q", got, "wip")
+	}
+
 	// 7. Explicit --title still overrides on an opaque branch.
 	sh(t, dir, "checkout", "-q", "-b", "t3/deadbeef", "main")
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Commit one")

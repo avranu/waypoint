@@ -1339,13 +1339,13 @@ func defaultPRTitle(branch, msg string, commits []commitInfo) string {
 		fallback := ""
 		for _, cm := range commits {
 			subj := prtitle.FirstTitleLine(cm.subject)
-			if subj == "" {
-				continue
+			if subj == "" || cm.merge || prtitle.IsMergeCommitSubject(subj) {
+				continue // a merge subject is never a title
 			}
 			if fallback == "" {
 				fallback = subj
 			}
-			if !cm.merge && !prtitle.IsNoiseCommitSubject(subj) {
+			if !prtitle.IsNoiseCommitSubject(subj) {
 				return subj
 			}
 		}

@@ -106,4 +106,10 @@ func TestHumanBranchAndTitleHelpers(t *testing.T) {
 	if got := FirstCommitTitle(commits); got != "Add salary range filter" {
 		t.Errorf("FirstCommitTitle = %q, want %q", got, "Add salary range filter")
 	}
+	if got := FirstCommitTitle(commits[:2]); got != "wip" {
+		t.Errorf("FirstCommitTitle(merge, wip) = %q, want wip", got)
+	}
+	if got := FirstCommitTitle(commits[:1]); got != "" {
+		t.Errorf("FirstCommitTitle(merge) = %q, want empty", got)
+	}
 }

@@ -259,12 +259,13 @@ func IsNoiseCommitSubject(subject string) bool {
 
 // FirstCommitTitle returns the first meaningful non-merge commit subject from
 // commit messages (oldest first, as stored in PRBodyInputs.Commits), falling
-// back to the first non-empty subject if all commits are merges or noise.
+// back to the first placeholder subject if there is nothing better. A merge
+// subject is never returned: it is "" when all commits are merges.
 func FirstCommitTitle(commits []string) string {
 	fallback := ""
 	for _, cm := range commits {
 		subj := FirstTitleLine(cm)
-		if subj == "" {
+		if subj == "" || IsMergeCommitSubject(subj) {
 			continue
 		}
 		if fallback == "" {
