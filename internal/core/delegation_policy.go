@@ -931,15 +931,40 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 		}
 	}
 	raw, _ := json.Marshal(shares)
-	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO delegation_assignments(issue_id, arm, policy, propensity, shares, risk, text_len, via, assigned_at, harness)
-		VALUES (?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(issue_id) DO UPDATE SET
-			policy = CASE WHEN delegation_assignments.policy = 'thompson' AND coalesce(nullif(delegation_assignments.harness, ''), 'claude') != excluded.harness THEN 'mixed' ELSE delegation_assignments.policy END`,
-		i.ID, arm, policy, propensity, string(raw), risk, prepTextLen(i), via, s.nowMS(), h); err != nil {
+	var got *DelegationArm
+	if err := s.write(ctx, a, func(t *tx) error {
+		var prevPolicy, prevHarness string
+		prevErr := t.QueryRowContext(ctx, `SELECT policy, harness FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&prevPolicy, &prevHarness)
+		if prevErr != nil && !errors.Is(prevErr, sql.ErrNoRows) {
+			return prevErr
+		}
+		if _, err := t.ExecContext(ctx, `INSERT INTO delegation_assignments(issue_id, arm, policy, propensity, shares, risk, text_len, via, assigned_at, harness)
+			VALUES (?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(issue_id) DO UPDATE SET
+				policy = CASE WHEN delegation_assignments.policy = 'thompson' AND coalesce(nullif(delegation_assignments.harness, ''), 'claude') != excluded.harness THEN 'mixed' ELSE delegation_assignments.policy END`,
+			i.ID, arm, policy, propensity, string(raw), risk, prepTextLen(i), via, s.nowMS(), h); err != nil {
+			return err
+		}
+		if prevErr == nil && prevPolicy == "thompson" {
+			if stored := cmp(prevHarness, "claude"); stored != h {
+				t.emit(&Event{
+					Kind:      "delegation.mixed",
+					ProjectID: i.ProjectID,
+					IssueID:   i.ID,
+					Field:     "policy",
+					Old:       "thompson",
+					New:       "mixed",
+					Data:      map[string]any{"stored_harness": stored, "caller_harness": h},
+				})
+			}
+		}
+		var err error
+		got, _, err = s.delegAssignmentOf(ctx, t, i.ID, h)
+		return err
+	}); err != nil {
 		return nil, err
 	}
-	got, _, err := s.delegAssignmentOf(ctx, s.db.W, i.ID, h)
-	return got, err
+	return got, nil
 }
 
 // delegationRoundLine is a pure read of what a review round's prompt adds for
