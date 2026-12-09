@@ -12,9 +12,9 @@ import (
 	"time"
 	"unicode"
 
-	"git.jmann.me/claude/waypoint/internal/sandbox"
-
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/sandbox"
 )
 
 const (
@@ -627,6 +627,30 @@ func launchesSession(kind string) bool {
 	return kind == JobAutopilot || kind == JobAutopilotStart || kind == JobSession
 }
 
+// ErrRunnerRemoved means a polling runner's row does not exist for the caller
+// (deleted in Waypoint or not owned by them). Mapped to HTTP 404 with JSON
+// code "runner_removed" so current runners distinguish confirmed removal from
+// transient/proxy 404s, pre-change runners still stop on 404, and non-owners
+// cannot distinguish missing IDs from other users' runners (WP-2227).
+var ErrRunnerRemoved = kernel.NotFound("runner")
+
+// pollRunnerByID loads a polling runner owned by ownerID, mapping a missing or
+// foreign row to ErrRunnerRemoved while letting transient DB/context errors
+// propagate untouched (WP-2227).
+func (s *Service) pollRunnerByID(ctx context.Context, id, ownerID int64) (*Runner, error) {
+	r, err := s.runnerByID(ctx, s.db.R, id)
+	if err != nil {
+		if errors.Is(err, kernel.ErrNotFound) {
+			return nil, ErrRunnerRemoved
+		}
+		return nil, err
+	}
+	if r.Owner.ID != ownerID {
+		return nil, ErrRunnerRemoved
+	}
+	return r, nil
+}
+
 // Poll holds up to 30 seconds for a job this runner may take. It is also
 // the heartbeat: a runner that polled in the last 90 seconds is online.
 func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (*RunnerWork, error) {
@@ -636,15 +660,15 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 	if err := runnerActor(actor); err != nil {
 		return nil, err
 	}
-	r, err := s.runnerByID(ctx, s.db.R, in.Runner)
-	if err != nil || r.Owner.ID != actor.User.ID {
-		return nil, notFound("runner")
+	r, err := s.pollRunnerByID(ctx, in.Runner, actor.User.ID)
+	if err != nil {
+		return nil, err
 	}
 	if err := s.runnerSeen(ctx, actor, r, in); err != nil {
 		return nil, err
 	}
 	if in.CLIs != nil {
-		if r, err = s.runnerByID(ctx, s.db.R, r.ID); err != nil {
+		if r, err = s.pollRunnerByID(ctx, r.ID, actor.User.ID); err != nil {
 			return nil, err
 		}
 	}
@@ -679,7 +703,7 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 	for first := true; ; first = false {
 		wake := s.runnerWake()
 		if !first {
-			if r, err = s.runnerByID(ctx, s.db.R, r.ID); err != nil {
+			if r, err = s.pollRunnerByID(ctx, r.ID, actor.User.ID); err != nil {
 				return nil, err
 			}
 			supportsStagger = slices.Contains(r.Features, FeatureStaggerDrain)

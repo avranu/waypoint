@@ -303,6 +303,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 			return
 		}
 		bg := context.WithoutCancel(ctx)
+		reapWorkdirProcs(work)
 		_, _ = p.git(bg, bare, "worktree", "remove", "--force", work)
 		_ = os.RemoveAll(work)
 		_ = os.Remove(work + ".schema.json")
@@ -454,7 +455,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		}}
 		cmd.Stderr = io.MultiWriter(cmd.Stderr, errLines)
 	}
-	runErr := runProc(cmd)
+	runErr := runIsolatedProc(runCtx, cmd)
 	if lw, ok := cmd.Stdout.(*lineWriter); ok {
 		lw.flush()
 	}
@@ -1002,6 +1003,7 @@ func (p *runnerProc) execPatch(ctx context.Context, run *jobRun, in agentJob) ou
 	}
 	defer func() {
 		bg := context.WithoutCancel(ctx)
+		reapWorkdirProcs(work)
 		_, _ = p.git(bg, bare, "worktree", "remove", "--force", work)
 		_ = os.RemoveAll(work)
 		_, _ = p.git(bg, bare, "worktree", "prune")

@@ -460,6 +460,8 @@ var routePermissions = map[string]core.Permission{
 	"GET /api/v1/pulls/{id}/wait":                                 core.PermPullsRead,
 	"GET /api/v1/pulls/{id}/babysit":                              core.PermPullsRead,
 	"GET /api/v1/pulls/{id}/todo":                                 core.PermPullsRead,
+	"GET /api/v1/pulls/{id}/churn":                                core.PermPullsRead,
+	"POST /api/v1/pulls/{id}/diagnose":                            core.PermPullsWrite,
 	"GET /api/v1/babysit/rounds":                                  core.PermPullsRead,
 	"GET /api/v1/projects/{key}/pulls/{number}":                   core.PermPullsRead,
 	"GET /api/v1/projects/{key}/pulls/{number}/timeline":          core.PermPullsRead,

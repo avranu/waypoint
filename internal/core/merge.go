@@ -387,6 +387,19 @@ func (s *Service) reviewHolds(ctx context.Context, pr *PullRequest, settle bool,
 				r.wake = until
 			}
 		}
+		// Review churn holds an armed merge until an architectural diagnosis
+		// is recorded (WP-2232). It is a hold like the others, so the babysit,
+		// the merge line and merge_holds all see it, and recording the
+		// diagnosis wakes the merge (onPRChurnEvent). It is read last, only
+		// when nothing else holds the head: it reads the pull request's whole
+		// review and push history.
+		if len(reasons) == 0 {
+			if held, err := s.churnHeld(ctx, pr); err != nil {
+				unread("read whether a pull request is under a churn hold", "whether it is under a churn hold couldn't be read", err)
+			} else if held {
+				no("%s", churnHoldReason(pr.Number))
+			}
+		}
 	}
 	return reasons, nil
 }
@@ -638,6 +651,9 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 	}
 	if actor.IsAgent() {
 		if err := s.refuseDiagnoseMerge(ctx, pr); err != nil {
+			return nil, err
+		}
+		if err := s.refuseChurnMerge(ctx, actor, pr); err != nil {
 			return nil, err
 		}
 	}

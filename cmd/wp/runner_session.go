@@ -95,7 +95,7 @@ func (p *runnerProc) execSession(ctx context.Context, run *jobRun, in sessionJob
 	tail := &tailBuffer{}
 	w := &teeWriter{a: run.out, b: tail}
 	cmd.Stdout, cmd.Stderr, cmd.Stdin = w, w, nil
-	o := finishProcess(ctx, run, cmd, "claude --bg")
+	o := finishDetachedProcess(ctx, run, cmd, "claude --bg")
 	if o.State != "done" {
 		if strings.Contains(tail.String(), "not trusted") {
 			o.Error = "Claude Code doesn't trust " + dir + " yet: run claude there once and accept the prompt."

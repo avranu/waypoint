@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 )
 
 // doctorGreenDraftIdle is how long a green, clean, unarmed draft pull request
@@ -272,5 +274,81 @@ func (s *Service) doctorGreenDrafts(ctx context.Context, now time.Time, visible 
 	slices.SortStableFunc(out, func(a, b CIFinding) int {
 		return stdcmp.Or(strings.Compare(strings.ToLower(a.Repo), strings.ToLower(b.Repo)), stdcmp.Compare(a.PR, b.PR))
 	})
+	return out, nil
+}
+
+// doctorPRChurn surfaces a deterministic WARN/PROBLEM finding in wp ci doctor
+// for any open/draft pull request with an active Layer 1 review churn hold
+// (file_churn, hunk_churn, heuristic-churn, or push_churn; WP-2232, WP-ADR170).
+// Pure DB reads — zero forge or LLM calls.
+func (s *Service) doctorPRChurn(ctx context.Context, visible func(int64, string) (string, bool)) ([]CIFinding, error) {
+	// #nosec G202 -- a fixed column list; values are bound
+	rows, err := s.db.R.QueryContext(ctx, `SELECT `+prColsAs("p")+` FROM pull_requests p
+		WHERE p.state IN ('open', 'draft') AND p.superseded_at IS NULL AND p.outside = 0
+		ORDER BY p.repo COLLATE NOCASE, p.number`)
+	if err != nil {
+		return nil, err
+	}
+	var prs []*PullRequest
+	for rows.Next() {
+		p, err := scanPR(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		prs = append(prs, p)
+	}
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	// One pull request whose history can't be read leaves only itself out:
+	// the others' holds are still listed, and the step says how many it missed.
+	var out []CIFinding
+	var unread int
+	var firstErr error
+	for _, pr := range prs {
+		if ctx.Err() != nil {
+			return out, ctx.Err()
+		}
+		if _, ok := visible(pr.ForgeID, pr.Repo); !ok {
+			continue
+		}
+		data, err := s.loadPRChurnData(ctx, pr)
+		if err != nil {
+			if ctx.Err() != nil {
+				return out, ctx.Err()
+			}
+			s.log.WarnContext(ctx, "ci doctor: read a pull request's review churn", "repo", pr.Repo, "number", pr.Number, "err", err)
+			unread++
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if !data.status.HoldActive || !data.status.Report.Tripped {
+			continue
+		}
+		level, title, detail, next := prchurn.DoctorSummary(pr.Repo, pr.Number, pr.Title, data.status.Report)
+		out = append(out, CIFinding{
+			Level:  level,
+			Kind:   "pr_churn",
+			Repo:   pr.Repo,
+			PR:     pr.Number,
+			Title:  title,
+			Detail: detail,
+			Next:   next,
+			URL:    pr.URL,
+			key:    fmt.Sprintf("pr_churn:%s:%d", strings.ToLower(pr.Repo), pr.Number),
+		})
+	}
+	slices.SortStableFunc(out, func(a, b CIFinding) int {
+		return stdcmp.Or(strings.Compare(strings.ToLower(a.Repo), strings.ToLower(b.Repo)), stdcmp.Compare(a.PR, b.PR))
+	})
+	if unread > 0 {
+		return out, fmt.Errorf("%d pull request(s) couldn't be read: %w", unread, firstErr)
+	}
 	return out, nil
 }
