@@ -280,7 +280,7 @@ func TestCLIPolledRoundRunningPastDeadlineHandsOffToShipSettledRounds(t *testing
 	for _, excluded := range []struct {
 		name, state, reason string
 	}{
-		{"cancelled", RoundSkipped, roundCancelledBy + "jess"},
+		{"cancelled", RoundSkipped, roundCancelledBy + "robin"},
 		{"replaced", RoundInterrupted, roundReplaced},
 		{"askAgain_interrupted", RoundInterrupted, "session cleared"},
 	} {
