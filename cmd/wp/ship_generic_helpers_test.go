@@ -97,14 +97,20 @@ func TestKeyTokenHelpers(t *testing.T) {
 		t.Error("namesKey should match bounded (WP-10)")
 	}
 
-	// branchNamesOtherTaskWith distinguishes technical tokens (isForeign=false)
-	// from real cross-project tasks (isForeign=true).
-	isForeign := func(k string) (bool, error) { return k == "JH-12", nil }
-	if got, err := branchNamesOtherTaskWith("t3/fix-utf-8", []string{"WP-10"}, isForeign); err != nil || got {
-		t.Errorf("t3/fix-utf-8 should be generic, got %v, %v", got, err)
+	// branchNamesOtherTask treats any key-shaped token outside keys as strict,
+	// including invisible foreign-project branches (404), while generic branches
+	// without foreign keys stay generic.
+	if branchNamesOtherTask("t3/5d7325cd", []string{"WP-10"}) {
+		t.Error("t3/5d7325cd should be generic")
 	}
-	if got, err := branchNamesOtherTaskWith("jh-12-work", []string{"WP-10"}, isForeign); err != nil || !got {
-		t.Errorf("jh-12-work should be treated as another task's branch, got %v, %v", got, err)
+	if branchNamesOtherTask("wp-10-work", []string{"WP-10"}) {
+		t.Error("wp-10-work names WP-10 itself, not another task")
+	}
+	if !branchNamesOtherTask("jh-12-work", []string{"WP-10"}) {
+		t.Error("jh-12-work should be treated as another task's branch")
+	}
+	if !branchNamesOtherTask("sec-42-work", []string{"WP-10"}) {
+		t.Error("sec-42-work (invisible foreign project) should be treated as another task's branch")
 	}
 }
 
@@ -155,43 +161,78 @@ func TestCheckoutClaimsKeysGuards(t *testing.T) {
 		},
 	}
 	// Fresh claim just inside claimMaxAge (6d23h) still matches (3596.12).
-	if !c.checkoutClaimsKeys("/repo/wt-fresh", "t3/fresh", []string{"WP-8"}) {
-		t.Error("claim just inside 7-day window should still match")
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-fresh", "t3/fresh", []string{"WP-8"}); err != nil || !ok {
+		t.Errorf("claim just inside 7-day window should still match, got %v, %v", ok, err)
 	}
 	// Exact match in same checkout + same branch (including subdir claim),
 	// even when another directory in the same checkout holds a claim for another branch (3573.2).
-	if !c.checkoutClaimsKeys("/repo/wt-a", "t3/work-a", []string{"WP-1"}) {
-		t.Error("expected match for fresh subdir claim on same branch despite claim on another branch")
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-a", "t3/work-a", []string{"WP-1"}); err != nil || !ok {
+		t.Errorf("expected match for fresh subdir claim on same branch despite claim on another branch, got %v, %v", ok, err)
 	}
-	if !c.checkoutClaimsKeys("/repo/wt-a", "t3/work-b", []string{"WP-6"}) {
-		t.Error("expected match for root claim on t3/work-b despite subdir claim on t3/work-a")
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-a", "t3/work-b", []string{"WP-6"}); err != nil || !ok {
+		t.Errorf("expected match for root claim on t3/work-b despite subdir claim on t3/work-a, got %v, %v", ok, err)
 	}
 	// Switched branch rejects leftover claim from another feature branch.
-	if c.checkoutClaimsKeys("/repo/wt-a", "t3/other", []string{"WP-1"}) {
-		t.Error("claim from t3/work-a must not match switched branch t3/other")
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-a", "t3/other", []string{"WP-1"}); err != nil || ok {
+		t.Errorf("claim from t3/work-a must not match switched branch t3/other, got %v, %v", ok, err)
 	}
 	// Claim taken on default branch ("main") must not match an unrelated later branch.
-	if c.checkoutClaimsKeys("/repo/wt-main", "t3/unrelated", []string{"WP-5"}) {
-		t.Error("claim taken on main must not match a different branch")
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-main", "t3/unrelated", []string{"WP-5"}); err != nil || ok {
+		t.Errorf("claim taken on main must not match a different branch, got %v, %v", ok, err)
 	}
 	// Legacy claim with empty Branch must not match arbitrary branches (3573.1).
-	if c.checkoutClaimsKeys("/repo/wt-legacy", "t3/anything", []string{"WP-7"}) {
-		t.Error("claim with empty Branch must not match later branches")
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-legacy", "t3/anything", []string{"WP-7"}); err != nil || ok {
+		t.Errorf("claim with empty Branch must not match later branches, got %v, %v", ok, err)
 	}
-	// Multi-key claim on the same branch matches exact set, rejects subset.
-	if !c.checkoutClaimsKeys("/repo/wt-b", "t3/multi", []string{"WP-2", "WP-3"}) {
-		t.Error("multi-key claim on same branch should match exact key set")
+	// Multi-key claim on the same branch matches exact set, fails closed on overlapping subset (3609.4),
+	// and ignores unrelated non-overlapping keys.
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-b", "t3/multi", []string{"WP-2", "WP-3"}); err != nil || !ok {
+		t.Errorf("multi-key claim on same branch should match exact key set, got %v, %v", ok, err)
 	}
-	if c.checkoutClaimsKeys("/repo/wt-b", "t3/multi", []string{"WP-2"}) {
-		t.Error("subset of multi-key claim must not match")
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-b", "t3/multi", []string{"WP-2"}); err == nil || ok {
+		t.Errorf("overlapping subset of multi-key open claim should fail closed, got %v, %v", ok, err)
+	}
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-b", "t3/multi", []string{"WP-99"}); err != nil || ok {
+		t.Errorf("non-overlapping key should return false, nil; got %v, %v", ok, err)
 	}
 	// Different worktree must not match.
-	if c.checkoutClaimsKeys("/repo/wt-c", "t3/work-a", []string{"WP-1"}) {
-		t.Error("claim in wt-a must not match wt-c")
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-c", "t3/work-a", []string{"WP-1"}); err != nil || ok {
+		t.Errorf("claim in wt-a must not match wt-c, got %v, %v", ok, err)
 	}
 	// Stale claim (> claimMaxAge) must not match.
-	if c.checkoutClaimsKeys("/repo/wt-stale", "t3/stale", []string{"WP-4"}) {
-		t.Error("stale claim (>7d) must not match")
+	if ok, err := c.checkoutClaimsKeys("/repo/wt-stale", "t3/stale", []string{"WP-4"}); err != nil || ok {
+		t.Errorf("stale claim (>7d) must not match, got %v, %v", ok, err)
+	}
+
+	// Server-backed active-claim filtering: closed extra key is dropped so WP-2
+	// matches cleanly; open extra key fails closed; 500 fails closed.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/issues/WP-DONE":
+			_, _ = w.Write([]byte(`{"key":"WP-DONE","status":{"category":"done"}}`))
+		case "/api/v1/issues/WP-OPEN":
+			_, _ = w.Write([]byte(`{"key":"WP-OPEN","status":{"category":"in_progress"}}`))
+		default:
+			http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+	cs := &cli{
+		cfg: Config{Server: srv.URL, Token: "tok"},
+		state: State{Claims: map[string]*claim{
+			"/repo/wt-done": {Key: "WP-2", Also: []string{"WP-DONE"}, Checked: true, Top: "/repo/wt-done", Branch: "t3/a", ClaimedAt: now},
+			"/repo/wt-open": {Key: "WP-2", Also: []string{"WP-OPEN"}, Checked: true, Top: "/repo/wt-open", Branch: "t3/a", ClaimedAt: now},
+			"/repo/wt-err":  {Key: "WP-2", Also: []string{"WP-ERR"}, Checked: true, Top: "/repo/wt-err", Branch: "t3/a", ClaimedAt: now},
+		}},
+	}
+	if ok, err := cs.checkoutClaimsKeys("/repo/wt-done", "t3/a", []string{"WP-2"}); err != nil || !ok {
+		t.Errorf("closed extra claim should be dropped so WP-2 matches, got %v, %v", ok, err)
+	}
+	if ok, err := cs.checkoutClaimsKeys("/repo/wt-open", "t3/a", []string{"WP-2"}); err == nil || ok {
+		t.Errorf("open extra claim should fail closed, got %v, %v", ok, err)
+	}
+	if ok, err := cs.checkoutClaimsKeys("/repo/wt-err", "t3/a", []string{"WP-2"}); err == nil || ok {
+		t.Errorf("500 checking extra claim should fail closed, got %v, %v", ok, err)
 	}
 }
 

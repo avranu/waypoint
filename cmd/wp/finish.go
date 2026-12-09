@@ -293,10 +293,7 @@ func (c *cli) codeToShip(f prOpenFlags, keys []string) (bool, error) {
 			foreignCache[cand] = v
 			return v, nil
 		}
-		otherBranch, err := branchNamesOtherTaskWith(branch, keys, isForeign)
-		if err != nil {
-			return false, err
-		}
+		otherBranch := branchNamesOtherTask(branch, keys)
 		matched, ok, err := matchCommitSubjectsWith(subjects, branch, keys, isForeign)
 		if err != nil {
 			return false, err
@@ -310,21 +307,43 @@ func (c *cli) codeToShip(f prOpenFlags, keys []string) (bool, error) {
 			}
 		}
 		held := !allMatched && !otherBranch && !otherTask && c.hasHeldShip(top, branch, keys)
-		claimed := !allMatched && !held && !otherBranch && !otherTask && c.checkoutClaimsKeys(top, branch, keys)
-		if allMatched || held || claimed {
-			seen := map[string]bool{}
-			for _, k := range keys {
-				uk := strings.ToUpper(strings.TrimSpace(k))
-				if seen[uk] {
-					continue
-				}
-				seen[uk] = true
-				closed, err := c.taskClosed(k)
-				if err != nil {
-					return false, fmt.Errorf("can't tell whether %s is finished, so nothing was shipped or finished (%w); run this again, or --no-ship finishes it without its commits", k, err)
-				}
-				if !closed {
+		claimed := false
+		if !allMatched && !held && !otherBranch && !otherTask {
+			var claimErr error
+			claimed, claimErr = c.checkoutClaimsKeys(top, branch, keys)
+			if claimErr != nil {
+				if c.prOpenFrom(f, branch) {
 					return true, nil
+				}
+				merged, merr := c.prMergedFrom(f, branch)
+				if merr != nil {
+					return false, merr
+				}
+				if !merged {
+					return false, claimErr
+				}
+			}
+		}
+		if allMatched || held || claimed {
+			merged, err := c.prMergedFrom(f, branch)
+			if err != nil {
+				return false, err
+			}
+			if !merged {
+				seen := map[string]bool{}
+				for _, k := range keys {
+					uk := strings.ToUpper(strings.TrimSpace(k))
+					if seen[uk] {
+						continue
+					}
+					seen[uk] = true
+					closed, err := c.taskClosed(k)
+					if err != nil {
+						return false, fmt.Errorf("can't tell whether %s is finished, so nothing was shipped or finished (%w); run this again, or --no-ship finishes it without its commits", k, err)
+					}
+					if !closed {
+						return true, nil
+					}
 				}
 			}
 		}
@@ -352,15 +371,49 @@ func (c *cli) isRealTask(cand string) (bool, error) {
 	return true, nil
 }
 
+// stackedParentsOnLine filters stackedOn(base, branch) to refs that share at
+// least one non-base commit with HEAD's first-parent line. Genuine stacked
+// parents — both linear stacks and stacked parents later updated via --no-ff
+// merge — share their fork commit on HEAD's first-parent chain; an unrelated
+// pushed side branch merged with --no-ff shares only commits in base, so its
+// commits remain visible to ownCommitSubjects (WP-2259).
+func stackedParentsOnLine(base, branch string) []string {
+	refs := stackedOn(base, branch)
+	if len(refs) == 0 {
+		return nil
+	}
+	fpOut, err := localGit("rev-list", "--first-parent", base+"..HEAD")
+	if err != nil || strings.TrimSpace(fpOut) == "" {
+		return refs
+	}
+	onLine := map[string]bool{}
+	for _, h := range strings.Fields(fpOut) {
+		onLine[h] = true
+	}
+	var kept []string
+	for _, r := range refs {
+		out, err := localGit("rev-list", base+".."+r)
+		if err != nil {
+			continue
+		}
+		for _, h := range strings.Fields(out) {
+			if onLine[h] {
+				kept = append(kept, r)
+				break
+			}
+		}
+	}
+	return kept
+}
+
 // ownCommitSubjects lists the subjects of non-merge commits on HEAD beyond
-// base that do not belong to any branch HEAD is stacked on (matching openPR's
-// stackedOn exclusion in cmd/wp/pr_open.go, where stacked parent branches
-// become the pull request's base instead of shipping into main). Merge commits
-// are excluded (--no-merges) while unpushed merged-in side-branch commits
-// remain visible so they cannot bypass the other-task check (WP-665, WP-2259).
+// base that do not belong to any stacked parent branch on HEAD's first-parent
+// lineage. Merge commits are excluded (--no-merges) while merged-in side-branch
+// commits (pushed or unpushed) remain visible so they cannot bypass the
+// other-task check (WP-665, WP-2259).
 func ownCommitSubjects(base, branch string) []string {
 	args := []string{"log", "--no-merges", "--format=%s", base + "..HEAD"}
-	if not := stackedOn(base, branch); len(not) > 0 {
+	if not := stackedParentsOnLine(base, branch); len(not) > 0 {
 		args = append(append(args, "--not"), not...)
 	}
 	out, err := localGit(args...)
@@ -370,32 +423,17 @@ func ownCommitSubjects(base, branch string) []string {
 	return strings.Split(strings.TrimSpace(out), "\n")
 }
 
-// branchNamesOtherTaskWith says whether branch carries a task key outside
-// keys. Any key sharing a project prefix with keys counts immediately; a token
-// with another prefix counts when isForeign confirms it is a real task (so
-// cross-project branch names like jh-12-work stay strict while technical
-// branch names like t3/fix-utf-8 remain generic). When isForeign is nil, any
-// extracted key outside keys counts.
-func branchNamesOtherTaskWith(branch string, keys []string, isForeign func(string) (bool, error)) (bool, error) {
-	prefixes := map[string]bool{}
-	for _, k := range keys {
-		if p := keyPrefix(k); p != "" {
-			prefixes[p] = true
-		}
-	}
+// branchNamesOtherTask says whether branch carries any task-key-shaped token
+// outside keys (matching both same-project and cross-project branch names,
+// including projects where the caller has RoleNone and gets 404, while
+// returning false for generic branches such as t3/<hash>, work, or fix-bug).
+func branchNamesOtherTask(branch string, keys []string) bool {
 	for _, bk := range extractKeys(branch) {
-		if slices.ContainsFunc(keys, func(k string) bool { return sameKey(k, bk) }) {
-			continue
-		}
-		if prefixes[keyPrefix(bk)] || isForeign == nil {
-			return true, nil
-		}
-		other, err := isForeign(bk)
-		if err != nil || other {
-			return other, err
+		if !slices.ContainsFunc(keys, func(k string) bool { return sameKey(k, bk) }) {
+			return true
 		}
 	}
-	return false, nil
+	return false
 }
 
 // commitsAllName says whether the commits this branch would ship, not ones it
@@ -430,10 +468,7 @@ func matchCommitSubjectsWith(subjects []string, branch string, keys []string, is
 	if len(keys) == 0 || len(subjects) == 0 {
 		return nil, false, nil
 	}
-	strict, err := branchNamesOtherTaskWith(branch, keys, isForeign)
-	if err != nil {
-		return nil, false, err
-	}
+	strict := branchNamesOtherTask(branch, keys)
 	seen := map[string]bool{}
 	var matched []string
 	for _, subject := range subjects {
@@ -487,11 +522,15 @@ func subjectsNameOtherKeyWith(subjects []string, keys []string, branch string, i
 
 // checkoutClaimsKeys reports whether this git checkout (including claims taken
 // in any subdirectory of top) holds fresh claims (within claimMaxAge) recorded
-// on this exact branch whose combined keys equal keys. Claims recorded on
-// other branches or without a recorded branch are ignored.
-func (c *cli) checkoutClaimsKeys(top, branch string, keys []string) bool {
+// on this exact branch whose active open keys equal keys. Claims recorded on
+// other branches or without a recorded branch are ignored. When open claims on
+// this branch overlap keys without matching the exact set (for example, taking
+// WP-1 and WP-2 on the same generic branch and shipping only WP-2 with unkeyed
+// commits), it fails closed with an actionable error rather than silently
+// closing the task Done without a PR or attributing another task's commits.
+func (c *cli) checkoutClaimsKeys(top, branch string, keys []string) (bool, error) {
 	if top == "" || branch == "" || len(keys) == 0 {
-		return false
+		return false, nil
 	}
 	var claimed []string
 	for dir, cl := range c.state.Claims {
@@ -506,7 +545,47 @@ func (c *cli) checkoutClaimsKeys(top, branch string, keys []string) bool {
 		}
 		claimed = addKeys(claimed, cl.keys()...)
 	}
-	return sameKeySet(claimed, keys)
+	if len(claimed) == 0 {
+		return false, nil
+	}
+	if sameKeySet(claimed, keys) {
+		return true, nil
+	}
+	overlap := false
+	for _, k := range keys {
+		if slices.ContainsFunc(claimed, func(ck string) bool { return sameKey(ck, k) }) {
+			overlap = true
+			break
+		}
+	}
+	if !overlap {
+		return false, nil
+	}
+	var active []string
+	for _, ck := range claimed {
+		if slices.ContainsFunc(keys, func(k string) bool { return sameKey(k, ck) }) {
+			active = append(active, ck)
+			continue
+		}
+		if c.server() == "" {
+			active = append(active, ck)
+			continue
+		}
+		closed, err := c.taskClosed(ck)
+		if err != nil {
+			if isNotFound(err) {
+				continue
+			}
+			return false, fmt.Errorf("can't tell whether claimed task %s on %s is finished, so nothing was shipped or finished (%w); run this again, or --no-ship finishes without these commits", ck, branch, err)
+		}
+		if !closed {
+			active = append(active, ck)
+		}
+	}
+	if sameKeySet(active, keys) {
+		return true, nil
+	}
+	return false, fmt.Errorf("%s has pushed commits that don't name an issue, and this checkout holds open claims for %s on this branch; nothing was shipped or finished (run `wp pr open --issue %s` to ship them, `wp ship %s` to ship them together, or `--no-ship` to finish without them)", branch, strings.Join(active, ", "), keys[0], strings.Join(active, " "))
 }
 
 // keyTokenRE matches the same 2..10-char ASCII project prefix + issue number
@@ -616,8 +695,11 @@ func (c *cli) commitsLeftNotice(f prOpenFlags, keys []string) string {
 		}
 		return fmt.Sprintf("detached HEAD has %s beyond %s with no branch or pull request, not shipped because HEAD is detached. If they are %s's work: git switch -c <branch> && wp pr open --issue %s", plural1(len(own), "commit"), base, keys[0], keys[0])
 	}
-	own := commitsSince(base, stackedOn(base, branch)...)
+	own := commitsSince(base, stackedParentsOnLine(base, branch)...)
 	if len(own) == 0 {
+		return ""
+	}
+	if merged, err := c.prMergedFrom(f, branch); err == nil && merged {
 		return ""
 	}
 	left := fmt.Sprintf("%s has %s of its own with no pull request, not shipped because ", branch, plural1(len(own), "commit"))
@@ -736,6 +818,67 @@ func (c *cli) prOpenFrom(f prOpenFlags, branch string) bool {
 		}
 	}
 	return false
+}
+
+// prMergedFrom says whether this branch already had a pull request merged in
+// this repo's project at or ahead of the current HEAD (so a squash-merged
+// generic branch whose task is still open is not re-shipped as a duplicate PR,
+// while new commits added on top of the merged head_sha still ship; WP-2259).
+func (c *cli) prMergedFrom(f prOpenFlags, branch string) (bool, error) {
+	if c == nil || c.server() == "" {
+		return false, nil
+	}
+	sc, err := c.scopeFor(f.sf)
+	if err != nil {
+		return false, nil
+	}
+	project, err := sc.home()
+	if err != nil || project == "" {
+		return false, nil
+	}
+	raw, err := c.call("GET", "/api/v1/pulls?"+url.Values{"project": {project}, "state": {"merged"}, "days": {"3650"}}.Encode(), nil)
+	if err != nil {
+		return false, fmt.Errorf("can't tell whether %s was already merged, so nothing was shipped or finished (%w); run this again, or --no-ship finishes without these commits", branch, err)
+	}
+	var list struct {
+		Pulls []struct {
+			Repo    string `json:"repo"`
+			HeadRef string `json:"head_ref"`
+			HeadSHA string `json:"head_sha"`
+		} `json:"pulls"`
+	}
+	if err := jsonInto(raw, &list); err != nil {
+		return false, fmt.Errorf("can't read merged pull requests for %s, so nothing was shipped or finished (%w); run this again, or --no-ship finishes without these commits", branch, err)
+	}
+	repo := ""
+	if f.repo != nil {
+		repo = *f.repo
+	}
+	if repo == "" {
+		repo, _ = gitRepoHere()
+	}
+	headSHA, _ := localGit("rev-parse", "HEAD")
+	headSHA = strings.TrimSpace(headSHA)
+	for _, p := range list.Pulls {
+		if p.HeadRef != branch || (repo != "" && !strings.EqualFold(p.Repo, repo)) {
+			continue
+		}
+		if p.HeadSHA != "" && headSHA != "" && !shaPrefixMatch(headSHA, p.HeadSHA) {
+			if _, err := localGit("merge-base", "--is-ancestor", p.HeadSHA, "HEAD"); err == nil {
+				continue
+			}
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+func shaPrefixMatch(a, b string) bool {
+	a, b = strings.ToLower(strings.TrimSpace(a)), strings.ToLower(strings.TrimSpace(b))
+	if a == "" || b == "" {
+		return false
+	}
+	return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
 }
 
 // refuseDiagnoseRound stops a ship of a task whose round is a diagnose round,

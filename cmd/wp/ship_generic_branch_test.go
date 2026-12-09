@@ -2,10 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -82,13 +87,23 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 		}
 		sh(t, dir, "push", "-q", "-u", "origin", name)
 	}
-	prLinks := func(out string) string {
+	prNum := func(out string) int {
 		t.Helper()
 		m := regexp.MustCompile(`waypoint#(\d+)|(?m)^PR (\d+)\b`).FindStringSubmatch(out)
 		if m == nil {
-			t.Fatalf("no pull request in:\n%s", out)
+			t.Errorf("no pull request in:\n%s", out)
+			return 0
 		}
-		return e.wp("pr", "show", m[1]+m[2])
+		n, _ := strconv.Atoi(m[1] + m[2])
+		return n
+	}
+	prLinks := func(out string) string {
+		t.Helper()
+		n := prNum(out)
+		if n == 0 {
+			return ""
+		}
+		return e.wp("pr", "show", strconv.Itoa(n))
 	}
 	inReview := func(key string) bool { return strings.Contains(e.wp("show", key), "[In Review]") }
 	isDone := func(key string) bool { return strings.Contains(e.wp("show", key), "[Done]") }
@@ -114,15 +129,15 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	out := e.wp("ship", t1, "-m", "Ship after review")
 	if openedSince(before) != 1 || !inReview(t1) || isDone(t1) {
 		t.Errorf("t3/<hash> with follow-up commit didn't ship (+%d opened, done=%v):\n%s", openedSince(before), isDone(t1), out)
-	} else if links := prLinks(out); !strings.Contains(links, t1) {
+	} else if links := prLinks(out); links != "" && !strings.Contains(links, t1) {
 		t.Errorf("PR not linked to %s:\n%s", t1, links)
 	}
 
-	// 2. Follow-up commit and branch name with dash-number technical tokens
+	// 2. Follow-up commit with dash-number technical tokens
 	// (UTF-8, HTTP-2, SHA-256, non-0) must not be mistaken for another task key.
 	before = len(fg.created)
-	t2 := task("Technical tokens in follow-up and branch")
-	pushedBranch("t3/fix-utf-8", "Add encoder ("+t2+")", "Fix UTF-8 and SHA-256 edge case for HTTP-2 non-0 exit")
+	t2 := task("Technical tokens in follow-up")
+	pushedBranch("t3/tech-tokens", "Add encoder ("+t2+")", "Fix UTF-8 and SHA-256 edge case for HTTP-2 non-0 exit")
 	out = e.wp("ship", t2, "-m", "Ship it")
 	if openedSince(before) != 1 || !inReview(t2) {
 		t.Errorf("technical dash-number tokens blocked ship (+%d opened):\n%s", openedSince(before), out)
@@ -136,7 +151,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	out = e.wp("ship", "-m", "Ship claimed")
 	if openedSince(before) != 1 || !inReview(t3) {
 		t.Errorf("claimed task on t3/<hash> didn't ship (+%d opened):\n%s", openedSince(before), out)
-	} else if links := prLinks(out); !strings.Contains(links, t3) {
+	} else if links := prLinks(out); links != "" && !strings.Contains(links, t3) {
 		t.Errorf("PR not linked to claimed task %s:\n%s", t3, links)
 	}
 
@@ -162,7 +177,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	out = e.wp("ship", t4, "-m", "Final ship")
 	if openedSince(before) != 1 || !inReview(t4) || isDone(t4) {
 		t.Errorf("held branch with no key in commits didn't ship (+%d opened, done=%v):\n%s", openedSince(before), isDone(t4), out)
-	} else if links := prLinks(out); !strings.Contains(links, t4) {
+	} else if links := prLinks(out); links != "" && !strings.Contains(links, t4) {
 		t.Errorf("PR not linked to %s:\n%s", t4, links)
 	}
 	if hasHeldEntry("t3/heldonly") {
@@ -429,5 +444,143 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	out = e.wp("ship", stackedChild, "-m", "Ship stacked child")
 	if openedSince(before) != 1 || !inReview(stackedChild) {
 		t.Errorf("stacked child on generic branch didn't ship (+%d opened):\n%s", openedSince(before), out)
+	}
+
+	// 22. Safety (3609.1 / 3596.4): a PUSHED --no-ff merged side branch naming
+	// another task must still disqualify the branch, while a stacked parent
+	// updated via --no-ff merge remains excluded and ships cleanly.
+	before = len(fg.created)
+	pushedSideTask := task("Pushed side branch merge")
+	pushedBranch("t3/pushed-side", "Side task work ("+other+")")
+	pushedBranch("t3/merged-pushed-side", "My work ("+pushedSideTask+")")
+	sh(t, dir, "merge", "-q", "--no-ff", "-m", "Merge origin/t3/pushed-side", "origin/t3/pushed-side")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Fix Audit #1")
+	sh(t, dir, "push", "-q")
+	out = e.wp("ship", pushedSideTask, "-m", "Reviewed")
+	if openedSince(before) != 0 || !isDone(pushedSideTask) || !strings.Contains(out, "Notice:") {
+		t.Errorf("pushed --no-ff merged side branch naming %s was hidden (+%d opened):\n%s", other, openedSince(before), out)
+	}
+
+	before = len(fg.created)
+	stackedMergedParent := task("Stacked child with --no-ff parent update")
+	pushedBranch("t3/stack-p2", "Parent v1 ("+other+")")
+	sh(t, dir, "checkout", "-q", "-b", "t3/stack-c2")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Child work ("+stackedMergedParent+")")
+	sh(t, dir, "checkout", "-q", "t3/stack-p2")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Parent v2 ("+other+")")
+	sh(t, dir, "push", "-q")
+	sh(t, dir, "checkout", "-q", "t3/stack-c2")
+	sh(t, dir, "merge", "-q", "--no-ff", "-m", "Merge updated parent", "origin/t3/stack-p2")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Fix Audit #2")
+	sh(t, dir, "push", "-q", "-u", "origin", "t3/stack-c2")
+	out = e.wp("ship", stackedMergedParent, "-m", "Ship stacked child after parent merge")
+	if openedSince(before) != 1 || !inReview(stackedMergedParent) {
+		t.Errorf("stacked child after --no-ff parent update didn't ship (+%d opened):\n%s", openedSince(before), out)
+	}
+
+	// 23. Safety (3609.2 / 3596.5): a branch named for a foreign task the caller
+	// cannot see (404, e.g. RoleNone project SEC-42) must stay strict so an
+	// unkeyed commit cannot ship it under another task.
+	before = len(fg.created)
+	hiddenForeignBranch := task("Invisible foreign branch guard")
+	pushedBranch("sec-42-work", "Add parser", "Fix typo ("+hiddenForeignBranch+")")
+	out = e.wp("ship", hiddenForeignBranch, "-m", "Reviewed")
+	if openedSince(before) != 0 || !isDone(hiddenForeignBranch) || !strings.Contains(out, "Notice:") {
+		t.Errorf("invisible foreign-project branch sec-42-work was hijacked (+%d opened):\n%s", openedSince(before), out)
+	}
+
+	// 24. Safety (3609.3 / 3596.7): a squash-merged generic branch whose task
+	// stays open must NOT open a duplicate PR, while adding a new commit on top
+	// of the merged head_sha still ships.
+	autos, err := e.svc.ListAutomations(ctx, me, p.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	off := false
+	for _, a := range autos {
+		if a.Rule.Trigger.Event == "pr_merged" {
+			if _, err := e.svc.UpdateAutomation(ctx, me, a.ID, core.AutomationInput{Enabled: &off}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	tSquash := task("Squash-merged generic branch")
+	pushedBranch("t3/squashed", "Implement ("+tSquash+")", "Fix typo")
+	before = len(fg.created)
+	out = e.wp("ship", tSquash, "-m", "First ship")
+	squashPR := prNum(out)
+	if openedSince(before) != 1 || squashPR == 0 {
+		t.Errorf("initial ship of t3/squashed failed (+%d opened, pr=%d):\n%s", openedSince(before), squashPR, out)
+	}
+	headSHA, err := localGit("rev-parse", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	headSHA = strings.TrimSpace(headSHA)
+	payload, _ := json.Marshal(map[string]any{
+		"action":     "closed",
+		"repository": map[string]any{"full_name": "robin/waypoint"},
+		"pull_request": map[string]any{
+			"number":   squashPR,
+			"title":    "Squash-merged generic branch",
+			"state":    "closed",
+			"merged":   true,
+			"html_url": base + "/robin/waypoint/pulls/" + strconv.Itoa(squashPR),
+			"user":     map[string]string{"login": "robin"},
+			"head":     map[string]string{"ref": "t3/squashed", "sha": headSHA},
+			"base":     map[string]string{"ref": "main"},
+		},
+	})
+	secret, err := e.svc.ForgeSecret(ctx, me, f.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(payload)
+	wh := http.Header{}
+	wh.Set("X-Forgejo-Event", "pull_request")
+	wh.Set("X-Hub-Signature-256", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+	if err := e.svc.HandleForgeWebhook(ctx, f.ID, wh, payload); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.Wait()
+	if isDone(tSquash) {
+		t.Errorf("expected %s to remain open after pr_merged automation disabled", tSquash)
+	}
+	before = len(fg.created)
+	out = e.wp("ship", tSquash, "-m", "Already squash-merged")
+	if openedSince(before) != 0 || !isDone(tSquash) {
+		t.Errorf("squash-merged generic branch re-opened a duplicate PR (+%d opened, done=%v):\n%s", openedSince(before), isDone(tSquash), out)
+	}
+	// Adding a brand-new commit on top of the merged head_sha still ships.
+	if _, err := e.svc.UpdateIssue(ctx, me, tSquash, core.IssuePatch{Status: ptr("In Progress")}); err != nil {
+		t.Fatal(err)
+	}
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Follow-up after squash ("+tSquash+")")
+	sh(t, dir, "push", "-q")
+	before = len(fg.created)
+	out = e.wp("ship", tSquash, "-m", "Follow-up")
+	if openedSince(before) != 1 {
+		t.Errorf("new commit after squash-merge didn't ship (+%d opened):\n%s", openedSince(before), out)
+	}
+
+	// 25. Safety (3609.4 / 3596.1a): taking A then B on the same generic branch
+	// with pushed unkeyed commits must fail closed while A is still open (not
+	// silently close B Done without a PR), and ship B cleanly once A is closed.
+	sameA, sameB := task("Same-branch carry A"), task("Same-branch carry B")
+	pushedBranch("t3/same-carry", "Unkeyed implementation")
+	e.wp("take", sameA)
+	e.wp("take", sameB)
+	before = len(fg.created)
+	if out, code := e.run("ship", sameB, "-m", "Ship B"); code == 0 || openedSince(before) != 0 || isDone(sameB) || !strings.Contains(out, "open claims") {
+		t.Errorf("same-branch multi-claim with open %s should fail closed (exit %d, +%d opened, done=%v):\n%s", sameA, code, openedSince(before), isDone(sameB), out)
+	}
+	if _, err := e.svc.UpdateIssue(ctx, me, sameA, core.IssuePatch{Status: ptr("Done")}); err != nil {
+		t.Fatal(err)
+	}
+	before = len(fg.created)
+	out = e.wp("ship", sameB, "-m", "Ship B after A done")
+	if openedSince(before) != 1 || !inReview(sameB) || isDone(sameB) {
+		t.Errorf("same-branch carry should ship %s once %s is closed (+%d opened, done=%v):\n%s", sameB, sameA, openedSince(before), isDone(sameB), out)
 	}
 }
