@@ -112,11 +112,9 @@ func TestStopHookForwardsSubagentAndRunnerFlags(t *testing.T) {
 	}
 
 	t.Setenv(runnerReadOnlyEnv, "")
-	t.Setenv(runnerJobEnv, "")
-	t.Setenv(slotWaitsEnv, "")
-	t.Setenv(headlessJobEnv, "")
+	t.Setenv(runnerReadJobEnv, "")
 	ev := sendStop(map[string]any{"last_assistant_message": "Should I deploy?"})
-	if ev.AgentID != "" || ev.AgentType != "" || ev.ReadOnly || ev.RunnerJob {
+	if ev.AgentID != "" || ev.AgentType != "" || ev.ReadOnly {
 		t.Fatalf("plain Stop: %+v", ev)
 	}
 
@@ -125,24 +123,13 @@ func TestStopHookForwardsSubagentAndRunnerFlags(t *testing.T) {
 		t.Fatalf("subagent Stop lost agent identity: %+v", ev)
 	}
 
-	t.Setenv(runnerReadOnlyEnv, "1")
-	ev = sendStop(map[string]any{"last_assistant_message": "Should I deploy?"})
-	if !ev.ReadOnly || ev.RunnerJob {
-		t.Fatalf("read-only env Stop: ReadOnly=%v RunnerJob=%v, want true/false", ev.ReadOnly, ev.RunnerJob)
-	}
-	t.Setenv(runnerReadOnlyEnv, "")
-
-	t.Setenv(runnerJobEnv, "1")
-	ev = sendStop(map[string]any{"last_assistant_message": "Should I deploy?"})
-	if ev.ReadOnly || !ev.RunnerJob {
-		t.Fatalf("runner-job env Stop: ReadOnly=%v RunnerJob=%v, want false/true", ev.ReadOnly, ev.RunnerJob)
-	}
-	t.Setenv(runnerJobEnv, "")
-
-	t.Setenv(headlessJobEnv, "1")
-	ev = sendStop(map[string]any{"last_assistant_message": "Should I deploy?"})
-	if ev.ReadOnly || !ev.RunnerJob {
-		t.Fatalf("headless env Stop: ReadOnly=%v RunnerJob=%v, want false/true", ev.ReadOnly, ev.RunnerJob)
+	for _, env := range []string{runnerReadOnlyEnv, runnerReadJobEnv} {
+		t.Setenv(env, "1")
+		ev = sendStop(map[string]any{"last_assistant_message": "Should I deploy?"})
+		if !ev.ReadOnly {
+			t.Fatalf("%s Stop not marked read-only: %+v", env, ev)
+		}
+		t.Setenv(env, "")
 	}
 }
 

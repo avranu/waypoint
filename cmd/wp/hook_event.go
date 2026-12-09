@@ -139,7 +139,6 @@ type sessionEvent struct {
 	StopHookActive   bool             `json:"stop_hook_active,omitempty"`
 	GuardStopped     bool             `json:"guard_stopped,omitempty"`
 	ReadOnly         bool             `json:"read_only,omitempty"`
-	RunnerJob        bool             `json:"runner_job,omitempty"`
 	InputTokens      int64            `json:"input_tokens,omitempty"`
 	OutputTokens     int64            `json:"output_tokens,omitempty"`
 	Tool             string           `json:"tool,omitempty"`
@@ -724,8 +723,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		}
 		ev.LastMessage, ev.StopHookActive = in.LastMessage, in.StopHookActive
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
-		ev.ReadOnly = os.Getenv(runnerReadOnlyEnv) != ""
-		ev.RunnerJob = !personCanType()
+		ev.ReadOnly = os.Getenv(runnerReadOnlyEnv) != "" || os.Getenv(runnerReadJobEnv) != ""
 		ev.GuardStopped = c.guardStopped(in.SessionID) != ""
 		ev.InputTokens, ev.OutputTokens, ev.ContextTokens, ev.CacheTTL = sessionTotals(c, in)
 		ev.Pending = stopPending(in, []string{c.token()}, noPrompts)

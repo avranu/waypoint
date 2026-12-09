@@ -83,6 +83,8 @@ func TestTrailingQuestion(t *testing.T) {
 		{"reply with trailing status", "Reply with ok to continue. CI is green.", "Reply with ok to continue."},
 		{"please approve before thanks", "Done.\n\nPlease approve the PR\n\nThanks", "Please approve the PR"},
 		{"pick with person cue", "Two layouts work here. Pick whichever you prefer and I'll wire it up.", "Pick whichever you prefer and I'll wire it up."},
+		{"please approve then thanks", "Checks are green. Please approve the PR. Thanks!", "Please approve the PR."},
+		{"please decide then status", "Please decide. Both options work.", "Please decide."},
 		{"reply with", "Ready to deploy.\n\nReply with the target environment.", "Reply with the target environment."},
 		{"say the word", "I verified it locally. Say the word and I'll roll it to staging.", "Say the word and I'll roll it to staging."},
 	}

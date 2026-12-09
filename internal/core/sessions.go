@@ -153,8 +153,7 @@ type HookEvent struct {
 	LastMessage    string `json:"last_message,omitempty"` // Stop: the agent's final message
 	StopHookActive bool   `json:"stop_hook_active,omitempty"`
 	GuardStopped   bool   `json:"guard_stopped,omitempty"` // Stop: client quota-guard holds the session stopped until a person types
-	ReadOnly       bool   `json:"read_only,omitempty"`     // Stop: read-only runner job (WAYPOINT_RUNNER_READ_ONLY)
-	RunnerJob      bool   `json:"runner_job,omitempty"`    // Stop: headless runner job where no person can type (WAYPOINT_RUNNER_JOB / WAYPOINT_SLOT_WAITS / WAYPOINT_HEADLESS)
+	ReadOnly       bool   `json:"read_only,omitempty"`     // Stop: read-only runner job
 	InputTokens    int64  `json:"input_tokens,omitempty"`  // running totals for the session
 	OutputTokens   int64  `json:"output_tokens,omitempty"`
 

@@ -96,11 +96,12 @@ func isReviewAgentType(agentType string) bool {
 	return reviewAgentTypeRE.MatchString(strings.TrimSpace(agentType))
 }
 
-// nonHumanTurn reports whether this Stop belongs to a subagent, headless or
-// read-only runner job, dedicated review session, or delegated/read-only review
-// turn whose closing text is not addressed to a human user.
+// nonHumanTurn reports whether this Stop belongs to a subagent, read-only
+// runner job, dedicated review session, or delegated/read-only review turn
+// whose closing text is not addressed to a human user. A runner job that may
+// write is not one: nobody can type into it, so a request is how it asks.
 func (s *Service) nonHumanTurn(ctx context.Context, t *tx, x *AgentSession, ev *HookEvent, at int64) (bool, error) {
-	if ev != nil && (ev.AgentID != "" || isReviewAgentType(ev.AgentType) || ev.ReadOnly || ev.RunnerJob) {
+	if ev != nil && (ev.AgentID != "" || isReviewAgentType(ev.AgentType) || ev.ReadOnly) {
 		return true, nil
 	}
 	if reviewSessionTitleRE.MatchString(strings.TrimSpace(x.Title)) {
@@ -157,7 +158,7 @@ func similarTitles(a, b string) bool {
 }
 
 // autoFileQuestion files the question msg ends on, unless the turn belongs to
-// a subagent, read-only/headless runner job, or review session, the agent
+// a subagent, read-only runner job, or review session, the agent
 // asked something in this turn already (a request of its own, or
 // AskUserQuestion), an earlier Stop of the turn did, or the session has the
 // same question open or decided (or expired) within a day: agents restate what

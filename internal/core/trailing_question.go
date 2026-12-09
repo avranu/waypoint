@@ -177,17 +177,16 @@ func isAsk(u qUnit) bool {
 	if decisionRE.MatchString(plain) || headRE.MatchString(plain) || needsColonRE.MatchString(plain) || replyImperativeRE.MatchString(plain) {
 		return true
 	}
-	if !u.endOfRun {
-		return false
-	}
 	prose := inlineCodeRE.ReplaceAllString(plain, "")
 	if confirmHowRE.MatchString(plain) && !agentReplyCueRE.MatchString(prose) {
 		return false
 	}
+	// "Please …" is addressed to a person wherever it stands; a bare verb is
+	// an ask only when nothing but waiting follows it, as for a question.
 	if pleaseActionRE.MatchString(plain) {
 		return true
 	}
-	if !actionImperativeRE.MatchString(plain) {
+	if !u.endOfRun || !actionImperativeRE.MatchString(plain) {
 		return false
 	}
 	if personCueRE.MatchString(prose) || choiceAskRE.MatchString(plain) {

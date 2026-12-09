@@ -1309,6 +1309,7 @@ func (e *helperEnv) haikuRunModel(parent context.Context, model, prompt, schema 
 	if err != nil {
 		return nil, 0, err
 	}
+	drv.env[runnerReadJobEnv] = "1"
 	sink := newLogSink()
 	cmd := procCommand(ctx, e.bin, drv.args...)
 	cmd.Dir = e.work

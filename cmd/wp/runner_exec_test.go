@@ -798,6 +798,9 @@ echo '{"type":"turn.completed","usage":{"input_tokens":50,"cached_input_tokens":
 	if e, _ := os.ReadFile(filepath.Join(rec, "env")); !strings.Contains(string(e), runnerJobEnv+"=1\n") {
 		t.Errorf("codex child missing %s=1 in env:\n%s", runnerJobEnv, e)
 	}
+	if e, _ := os.ReadFile(filepath.Join(rec, "env")); !strings.Contains(string(e), runnerReadJobEnv+"=1\n") {
+		t.Errorf("read-only codex child missing %s=1 in env:\n%s", runnerReadJobEnv, e)
+	}
 }
 
 func TestCursorOutput(t *testing.T) {
