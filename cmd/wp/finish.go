@@ -656,14 +656,40 @@ func (c *cli) taskClosed(key string) (bool, error) {
 	return isClosedCategory(i.Status.Category), nil
 }
 
+// asciiLower lowercases only ASCII A-Z so Unicode case-folding characters such
+// as U+212A (Kelvin sign K) never match ASCII issue keys (WP-2259).
+func asciiLower(s string) string {
+	b := make([]byte, len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		b[i] = c
+	}
+	return string(b)
+}
+
 // namesKey says whether a branch name or commit subject names an issue:
-// wp-608-x, feature/WP-608 and "Fix it (WP-608)" do; wp-6080, xwp-608, and
-// Éwp-608 do not.
+// wp-608-x, wp-608b, feature/WP-608 and "Fix it (WP-608)" do; wp-6080,
+// xwp-608, Éwp-608, WP-608é, and KP-608 do not.
 func namesKey(text, key string) bool {
-	b, k := strings.ToLower(text), strings.ToLower(key)
+	b, k := asciiLower(text), asciiLower(key)
 	for i := strings.Index(b, k); i >= 0; {
 		end := i + len(k)
-		if hasUnicodeWordBounds(b, i, end) {
+		before := i == 0
+		if !before {
+			r, _ := utf8.DecodeLastRuneInString(b[:i])
+			before = !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		}
+		after := end == len(b)
+		if !after {
+			r, _ := utf8.DecodeRuneInString(b[end:])
+			// Preserve historical ASCII-letter suffix support (e.g. wp-608b)
+			// while rejecting trailing digits (wp-6080) and non-ASCII letters (WP-10é).
+			after = !unicode.IsDigit(r) && (r < utf8.RuneSelf || !unicode.IsLetter(r))
+		}
+		if before && after {
 			return true
 		}
 		j := strings.Index(b[end:], k)

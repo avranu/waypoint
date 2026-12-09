@@ -84,6 +84,15 @@ func TestKeyTokenHelpers(t *testing.T) {
 	if got := namesKey("WP-10é cleanup", "WP-10"); got {
 		t.Error("namesKey should reject non-ASCII letter suffix WP-10é")
 	}
+	if got := namesKey("\u212aP-10: fix", "KP-10"); got {
+		t.Error("namesKey should reject Kelvin sign U+212A matching K")
+	}
+	if got := namesKey("wp-608b", "WP-608"); !got {
+		t.Error("namesKey should preserve ASCII letter suffix wp-608b")
+	}
+	if got := namesKey("wp-608ui", "WP-608"); !got {
+		t.Error("namesKey should preserve ASCII letter suffix wp-608ui")
+	}
 	if got := namesKey("Fix (WP-10)", "WP-10"); !got {
 		t.Error("namesKey should match bounded (WP-10)")
 	}

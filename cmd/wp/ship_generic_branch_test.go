@@ -113,9 +113,8 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	pushedBranch("t3/5d7325cd", "Implement feature ("+t1+")", "Fix Audit #2772.1")
 	out := e.wp("ship", t1, "-m", "Ship after review")
 	if openedSince(before) != 1 || !inReview(t1) || isDone(t1) {
-		t.Fatalf("t3/<hash> with follow-up commit didn't ship (+%d opened, done=%v):\n%s", openedSince(before), isDone(t1), out)
-	}
-	if links := prLinks(out); !strings.Contains(links, t1) {
+		t.Errorf("t3/<hash> with follow-up commit didn't ship (+%d opened, done=%v):\n%s", openedSince(before), isDone(t1), out)
+	} else if links := prLinks(out); !strings.Contains(links, t1) {
 		t.Errorf("PR not linked to %s:\n%s", t1, links)
 	}
 
@@ -126,7 +125,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	pushedBranch("t3/fix-utf-8", "Add encoder ("+t2+")", "Fix UTF-8 and SHA-256 edge case for HTTP-2 non-0 exit")
 	out = e.wp("ship", t2, "-m", "Ship it")
 	if openedSince(before) != 1 || !inReview(t2) {
-		t.Fatalf("technical dash-number tokens blocked ship (+%d opened):\n%s", openedSince(before), out)
+		t.Errorf("technical dash-number tokens blocked ship (+%d opened):\n%s", openedSince(before), out)
 	}
 
 	// 3. Claimed task (no key argument on CLI) on t3/<hash> branch with follow-up commit.
@@ -136,9 +135,8 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	e.wp("take", t3)
 	out = e.wp("ship", "-m", "Ship claimed")
 	if openedSince(before) != 1 || !inReview(t3) {
-		t.Fatalf("claimed task on t3/<hash> didn't ship (+%d opened):\n%s", openedSince(before), out)
-	}
-	if links := prLinks(out); !strings.Contains(links, t3) {
+		t.Errorf("claimed task on t3/<hash> didn't ship (+%d opened):\n%s", openedSince(before), out)
+	} else if links := prLinks(out); !strings.Contains(links, t3) {
 		t.Errorf("PR not linked to claimed task %s:\n%s", t3, links)
 	}
 
@@ -154,18 +152,17 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	out = e.wp("ship", t4, "-m", "First ship")
 	holdNext.Store(false)
 	if !strings.Contains(out, "Waypoint reviews") || openedSince(before) != 0 {
-		t.Fatalf("first ship wasn't held (+%d opened):\n%s", openedSince(before), out)
+		t.Errorf("first ship wasn't held (+%d opened):\n%s", openedSince(before), out)
 	}
 	if !hasHeldEntry("t3/heldonly") {
-		t.Fatal("expected held ship record to be saved after held response")
+		t.Error("expected held ship record to be saved after held response")
 	}
 	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "Fix Audit #2772.1")
 	sh(t, dir, "push", "-q")
 	out = e.wp("ship", t4, "-m", "Final ship")
 	if openedSince(before) != 1 || !inReview(t4) || isDone(t4) {
-		t.Fatalf("held branch with no key in commits didn't ship (+%d opened, done=%v):\n%s", openedSince(before), isDone(t4), out)
-	}
-	if links := prLinks(out); !strings.Contains(links, t4) {
+		t.Errorf("held branch with no key in commits didn't ship (+%d opened, done=%v):\n%s", openedSince(before), isDone(t4), out)
+	} else if links := prLinks(out); !strings.Contains(links, t4) {
 		t.Errorf("PR not linked to %s:\n%s", t4, links)
 	}
 	if hasHeldEntry("t3/heldonly") {
@@ -188,7 +185,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	})
 	out = e.wp("ship", tClaim, "-m", "Ship via claim")
 	if openedSince(before) != 1 || !inReview(tClaim) || isDone(tClaim) {
-		t.Fatalf("claimed task from subdir with unkeyed commits didn't ship (+%d opened, done=%v):\n%s", openedSince(before), isDone(tClaim), out)
+		t.Errorf("claimed task from subdir with unkeyed commits didn't ship (+%d opened, done=%v):\n%s", openedSince(before), isDone(tClaim), out)
 	}
 
 	// 6. Multi-key ship on generic branch with follow-up fix commit omitting both keys.
@@ -197,7 +194,7 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 	pushedBranch("t3/multikey", "First part ("+mk1+")", "Second part ("+mk2+")", "Fix Audit #2772.2")
 	out = e.wp("ship", mk1, mk2, "-m", "Ship both")
 	if openedSince(before) != 1 || !inReview(mk1) || !inReview(mk2) {
-		t.Fatalf("multi-key with follow-up commit didn't ship (+%d opened):\n%s", openedSince(before), out)
+		t.Errorf("multi-key with follow-up commit didn't ship (+%d opened):\n%s", openedSince(before), out)
 	}
 
 	// 7. Safety: a branch explicitly named for ANOTHER task with unkeyed commits
