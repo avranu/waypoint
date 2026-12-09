@@ -770,7 +770,11 @@ func (s *Service) quotaEventExhaustionMetrics(ctx context.Context, userID, proje
 		}
 	}
 
-	// Post-reset PR comment efficacy within 24h after quota reset.
+	// Post-reset PR comment efficacy within 24h after quota reset: the event's
+	// own PR, else the PRs of its repository as the event's project links it.
+	// A repository name alone reaches other projects' pull requests (on this
+	// forge or another), which the viewer was never checked against, so an
+	// event without a project counts no repository-wide comments.
 	var rows *sql.Rows
 	var err error
 	switch {
@@ -778,11 +782,14 @@ func (s *Service) quotaEventExhaustionMetrics(ctx context.Context, userID, proje
 		rows, err = s.db.R.QueryContext(ctx, `SELECT e.id, e.verdict FROM review_comment_events e
 			WHERE e.pr_id = ? AND e.created_at >= ? AND e.created_at < ?`,
 			prID, resAt, resAt+win24h)
-	case repo != "":
+	case repo != "" && projectID != 0:
 		rows, err = s.db.R.QueryContext(ctx, `SELECT e.id, e.verdict FROM review_comment_events e
 			JOIN pull_requests pr ON pr.id = e.pr_id
-			WHERE pr.repo = ? COLLATE NOCASE AND e.created_at >= ? AND e.created_at < ?`,
-			repo, resAt, resAt+win24h)
+			WHERE pr.repo = ? COLLATE NOCASE
+				AND EXISTS (SELECT 1 FROM project_repos r
+					WHERE r.project_id = ? AND r.forge_id = pr.forge_id AND r.repo = pr.repo COLLATE NOCASE)
+				AND e.created_at >= ? AND e.created_at < ?`,
+			repo, projectID, resAt, resAt+win24h)
 	default:
 		return nil
 	}
