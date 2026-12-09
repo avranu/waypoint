@@ -120,7 +120,11 @@ func TestShipGenericBranchFollowUpCommits(t *testing.T) {
 		var st struct {
 			HeldShips map[string]any `json:"held_ships"`
 		}
-		_ = readJSON(filepath.Join(e.dir, "state.json"), &st)
+		if err := readJSON(filepath.Join(e.dir, "state.json"), &st); err != nil {
+			// Unreadable state proves neither held nor cleared.
+			t.Errorf("reading state.json for %s's held record: %v", branch, err)
+			return false
+		}
 		for k := range st.HeldShips {
 			if strings.HasSuffix(k, "\x00"+branch) {
 				return true

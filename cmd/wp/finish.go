@@ -888,12 +888,15 @@ type branchPull struct {
 
 // branchPulls lists the pull requests from branch in this repo in state
 // (open or merged), whatever their age: the server's head filter has no
-// period. The repo is the one --repo names, else this checkout's remote; one
-// it can't tell is an error, not every repo's same-named branch. So is a
-// lookup that fails or comes back as long as the server's list goes: whether
-// the branch has a pull request decides between shipping it and finishing
-// without one, and either guess can leave work unshipped or ship it twice
-// (WP-2259). No server: none.
+// period. The repo is the one --repo names, else this checkout's remote. With
+// neither (no remote, or one that names no owner/name) it is the branch's pull
+// requests in any repo, within the project -p or the environment picks when
+// there is one, as before WP-2259: an open one only sends the commits to wp pr
+// open, which needs the repo anyway, and prMergedFrom counts a merged one only
+// when its head is this HEAD's history. A lookup that fails or comes back as
+// long as the server's list goes is an error: whether the branch has a pull
+// request decides between shipping it and finishing without one, and either
+// guess can leave work unshipped or ship it twice (WP-2259). No server: none.
 func (c *cli) branchPulls(f prOpenFlags, branch, state string) ([]branchPull, error) {
 	if c == nil || c.server() == "" {
 		return nil, nil
@@ -905,10 +908,15 @@ func (c *cli) branchPulls(f prOpenFlags, branch, state string) ([]branchPull, er
 	if repo == "" {
 		repo, _ = gitRepoHere()
 	}
-	if repo == "" {
-		return nil, fmt.Errorf("can't tell which repo this checkout is (no readable git remote), so can't tell whether %s has a %s pull request; nothing was shipped or finished (pass --repo OWNER/NAME, or --no-ship finishes without these commits)", branch, state)
+	q := url.Values{"head": {branch}, "state": {state}, "days": {"366"}}
+	if repo != "" {
+		q.Set("repo", repo)
+	} else if sc, err := c.scopeFor(f.sf); err == nil {
+		if project, err := sc.home(); err == nil && project != "" {
+			q.Set("project", project)
+		}
 	}
-	raw, err := c.call("GET", "/api/v1/pulls?"+url.Values{"repo": {repo}, "head": {branch}, "state": {state}, "days": {"366"}}.Encode(), nil)
+	raw, err := c.call("GET", "/api/v1/pulls?"+q.Encode(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("can't tell whether %s has a %s pull request, so nothing was shipped or finished (%w); run this again, or --no-ship finishes without these commits", branch, state, err)
 	}
@@ -923,7 +931,7 @@ func (c *cli) branchPulls(f prOpenFlags, branch, state string) ([]branchPull, er
 	}
 	var out []branchPull
 	for _, p := range list.Pulls {
-		if p.HeadRef == branch && strings.EqualFold(p.Repo, repo) {
+		if p.HeadRef == branch && (repo == "" || strings.EqualFold(p.Repo, repo)) {
 			out = append(out, p)
 		}
 	}

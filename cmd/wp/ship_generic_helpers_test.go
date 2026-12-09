@@ -506,12 +506,54 @@ func TestBranchPullLookupsFailClosed(t *testing.T) {
 			t.Errorf("%s: merged lookup should fail closed", m)
 		}
 	}
-	// No remote and no --repo: no repo to ask about, not every repo's branch.
-	mode.Store("head")
-	if _, err := c.prOpenFrom(prOpenFlags{}, "work"); err == nil {
-		t.Error("open lookup with no repo should fail closed")
+}
+
+// A checkout with no remote and no --repo still has its branch's pull requests
+// looked up, in any repo, so a plain wp ship of an unkeyed branch there neither
+// fails nor finishes its task with the commits left behind, and a merged pull
+// request counts only when its head is this HEAD's history (3831.1).
+func TestCodeToShipWithNoRemote(t *testing.T) {
+	tempRepo(t)
+	t.Setenv("WAYPOINT_PROJECT", "")
+	gitDo(t, "checkout", "-q", "-b", "feature")
+	gitDo(t, "commit", "-q", "--allow-empty", "-m", "Tidy up")
+	head := gitDo(t, "rev-parse", "HEAD")
+	var mode atomic.Value
+	mode.Store("")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.URL.Path != "/api/v1/pulls" || q.Has("repo") || q.Get("head") != "feature" {
+			http.Error(w, `{"error":"unexpected query"}`, http.StatusBadRequest)
+			return
+		}
+		switch {
+		case mode.Load().(string) == "open" && q.Get("state") == "open":
+			_, _ = w.Write([]byte(`{"pulls":[{"repo":"me/app","head_ref":"feature"}]}`))
+		case mode.Load().(string) == "merged-here" && q.Get("state") == "merged":
+			_, _ = w.Write([]byte(`{"pulls":[{"repo":"me/app","head_ref":"feature","head_sha":"` + head + `"}]}`))
+		case mode.Load().(string) == "merged-elsewhere" && q.Get("state") == "merged":
+			_, _ = w.Write([]byte(`{"pulls":[{"repo":"me/other","head_ref":"feature","head_sha":"0123456789abcdef0123456789abcdef01234567"}]}`))
+		default:
+			_, _ = w.Write([]byte(`{"pulls":[]}`))
+		}
+	}))
+	defer srv.Close()
+	c := &cli{cfg: Config{Server: srv.URL, Token: "tok"}}
+	f := prOpenFlags{repo: ptr(""), base: ptr("main")}
+
+	if ship, err := c.codeToShip(f, []string{"WP-1"}); err != nil || ship {
+		t.Errorf("no remote, no pull request: want nothing to ship and no error, got %v, %v", ship, err)
 	}
-	if _, err := c.prMergedFrom(prOpenFlags{}, "work"); err == nil {
-		t.Error("merged lookup with no repo should fail closed")
+	mode.Store("open")
+	if ship, err := c.codeToShip(f, []string{"WP-1"}); err != nil || !ship {
+		t.Errorf("no remote, open pull request from the branch: want it shipped, got %v, %v", ship, err)
+	}
+	mode.Store("merged-here")
+	if merged, err := c.prMergedFrom(f, "feature"); err != nil || !merged {
+		t.Errorf("no remote, merged at HEAD: want merged, got %v, %v", merged, err)
+	}
+	mode.Store("merged-elsewhere")
+	if merged, err := c.prMergedFrom(f, "feature"); err != nil || merged {
+		t.Errorf("no remote, another repo's merge not in this history: want not merged, got %v, %v", merged, err)
 	}
 }
