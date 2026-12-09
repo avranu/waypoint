@@ -928,11 +928,13 @@ func (c *cli) cmdTidyAll(dirs []string, o tidyAllOpts) error {
 			rep.Notes = append(rep.Notes, "Waypoint's merged pull requests unavailable ("+perr.Error()+"): squash and rebase merges aren't recognised")
 		}
 		scancel()
+		tidyKeepBusy(rep)
 
 		var applyErr error
 		if o.apply {
 			actx, acancel := context.WithTimeout(ctx, tidyAllApplyTimeout)
 			tidyApply(actx, target.ScanDir, rep, scanOpts)
+			c.tidyRecordLeft(target.CommonDir, rep)
 			rr.Removed, rr.Failed, rr.Kept = tidyApplyOutcome(rep)
 			res.Totals.Removed += rr.Removed
 			res.Totals.Failed += rr.Failed

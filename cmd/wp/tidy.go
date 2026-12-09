@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -65,7 +66,8 @@ var tidyCmd = &command{
 	name: "tidy", group: "Code and CI", args: "[--all [DIR...]] [--apply] [--explain BRANCH] [--worktrees-only|--branches-only] [--remote]",
 	summary: "list merged local branches and worktrees; --apply removes them",
 	about: `Gives each local branch and worktree a verdict and reason: removable
-(merged, clean, nothing unpushed, not where you are, not locked), keep (needs
+(merged, clean, nothing unpushed, not where you or a process are, not
+locked), keep (needs
 a person), protected (default branch, release/*, where you are), stale
 (unmerged, no commit for 30 days; reported, never removed). Merged includes
 squash and rebase merges Waypoint knows of. Anything touched in the last two
@@ -706,6 +708,57 @@ func tidyGitUnkilled(ctx context.Context, dir string, wait time.Duration, args .
 	return strings.TrimRight(string(out), "\n"), nil
 }
 
+// tidyKeepBusy keeps the removable worktrees a process is in: removing one
+// would pull its folder out from under that process. When wp can't see
+// processes' folders (no /proc) a note says the worktrees weren't checked.
+func tidyKeepBusy(rep *tidyReport) {
+	var rows []*tidyRow
+	for _, r := range rep.Rows {
+		if r.Kind == "worktree" && r.Verdict == tidyRemovable && !r.prunable {
+			rows = append(rows, r)
+		}
+	}
+	if len(rows) == 0 {
+		return
+	}
+	cwds, err := procCwds()
+	if err != nil {
+		rep.Notes = append(rep.Notes, "can't see which folders processes are in ("+err.Error()+"): removable worktrees weren't checked for one")
+		return
+	}
+	for i, d := range cwds {
+		cwds[i] = tidyReal(d)
+	}
+	for _, r := range rows {
+		p := tidyReal(r.Path)
+		if !slices.ContainsFunc(cwds, func(d string) bool { return inside(d, p) }) {
+			continue
+		}
+		rep.Counts[tidyRemovable]--
+		rep.Counts[tidyKeep]++
+		r.Verdict, r.Reason = tidyKeep, "a process is in it"
+		r.Checks = append(r.Checks, "process: one is in it now")
+	}
+}
+
+// tidyRecordLeft updates the SessionStart hint's count for the repository
+// whose common git directory is common to what --apply left removable, so
+// the hint doesn't repeat a count from before the removal for a day.
+func (c *cli) tidyRecordLeft(common string, rep *tidyReport) {
+	if len(c.state.Tidy) == 0 {
+		return
+	}
+	_, failed, kept := tidyApplyOutcome(rep)
+	now := tidyNow()
+	_ = c.updateState(func(s *State) {
+		for k, v := range s.Tidy {
+			if v != nil && tidySamePath(tidyReal(k), common) {
+				v.At, v.Removable = now, failed+kept
+			}
+		}
+	})
+}
+
 // errTidyGitNotStarted is a git command tidyApply didn't start because its
 // deadline had passed.
 var errTidyGitNotStarted = errors.New("not started")
@@ -915,8 +968,12 @@ func cmdTidy(c *cli, args []string) error {
 	if perr != nil {
 		rep.Notes = append(rep.Notes, "Waypoint's merged pull requests unavailable ("+perr.Error()+"): squash and rebase merges aren't recognised")
 	}
+	tidyKeepBusy(rep)
 	if *apply {
 		tidyApply(ctx, dir, rep, o)
+		if common, err := tidyGitCommonDir(ctx, dir); err == nil {
+			c.tidyRecordLeft(common, rep)
+		}
 	}
 	if n := worktreesBeside(ctx, dir, rep); n > 0 {
 		rep.Notes = append(rep.Notes, fmt.Sprintf("%d kept worktree(s) sit beside the main checkout: `wp worktree move` puts them under .claude/worktrees/ with their work (WP-563)", n))

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -413,5 +414,69 @@ func TestTidyHintCountsAndCaches(t *testing.T) {
 	}
 	if got := c.withTidyHint("", hookEventInput{Cwd: t.TempDir(), Source: "startup"}); got != "" {
 		t.Errorf("outside a repo: %q", got)
+	}
+}
+
+// A removable worktree a process is in is kept: removing it would pull the
+// folder out from under the process. Without a view of processes, a note
+// says the worktrees weren't checked.
+func TestTidyKeepBusy(t *testing.T) {
+	f := newTidyFixture(t)
+	f.merge(t, "done-a")
+	f.merge(t, "done-b")
+	busy := f.worktree(t, "wt-a", "done-a")
+	f.worktree(t, "wt-b", "done-b")
+	old := procCwds
+	t.Cleanup(func() { procCwds = old })
+	procCwds = func() ([]string, error) { return []string{filepath.Join(busy, "sub"), "/elsewhere"}, nil }
+	rep := scanTidy(t, f.repo, nil, later())
+	removable := rep.Counts[tidyRemovable]
+	tidyKeepBusy(rep)
+	if r := rep.row(t, "worktree", "wt-a"); r.Verdict != tidyKeep || r.Reason != "a process is in it" {
+		t.Errorf("busy worktree: %s %q", r.Verdict, r.Reason)
+	}
+	if r := rep.row(t, "worktree", "wt-b"); r.Verdict != tidyRemovable {
+		t.Errorf("idle worktree: %s %q", r.Verdict, r.Reason)
+	}
+	if rep.Counts[tidyRemovable] != removable-1 {
+		t.Errorf("removable count %d, want %d", rep.Counts[tidyRemovable], removable-1)
+	}
+
+	procCwds = func() ([]string, error) { return nil, os.ErrNotExist }
+	rep = scanTidy(t, f.repo, nil, later())
+	tidyKeepBusy(rep)
+	if r := rep.row(t, "worktree", "wt-a"); r.Verdict != tidyRemovable {
+		t.Errorf("without /proc: %s %q", r.Verdict, r.Reason)
+	}
+	if !slices.ContainsFunc(rep.Notes, func(n string) bool { return strings.HasPrefix(n, "can't see which folders processes are in") }) {
+		t.Errorf("no note without /proc: %v", rep.Notes)
+	}
+}
+
+// After --apply the SessionStart hint's cached count is what was left, not
+// the count from before the removal.
+func TestTidyApplyRefreshesTheHintCount(t *testing.T) {
+	f := newTidyFixture(t)
+	t.Cleanup(func(b time.Duration) func() { return func() { tidyHintBudget = b } }(tidyHintBudget))
+	tidyHintBudget = time.Minute
+	t.Setenv("WAYPOINT_SERVER", "")
+	t.Setenv("WAYPOINT_TOKEN", "")
+	for i := range 11 {
+		f.merge(t, "m"+string(rune('a'+i)))
+	}
+	c := &cli{}
+	now := later()
+	if h := tidyHint(c, f.repo, now); h == "" {
+		t.Fatal("no hint for 11 removable")
+	}
+	rep := scanTidy(t, f.repo, nil, now)
+	tidyApply(context.Background(), f.repo, rep, tidyOpts{branches: true})
+	common, err := tidyGitCommonDir(context.Background(), f.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.tidyRecordLeft(common, rep)
+	if h := tidyHint(c, f.repo, now.Add(time.Hour)); h != "" {
+		t.Errorf("hint after the removal: %q", h)
 	}
 }
