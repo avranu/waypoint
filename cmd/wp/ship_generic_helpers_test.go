@@ -157,7 +157,7 @@ func TestCheckoutClaimsKeysGuards(t *testing.T) {
 				"/repo/wt-main":   {Key: "WP-5", Checked: true, Top: "/repo/wt-main", ClaimedAt: now, Taken: takes("main", now, "WP-5")},
 				"/repo/wt-legacy": {Key: "WP-7", Checked: true, Top: "/repo/wt-legacy", ClaimedAt: now},
 				"/repo/wt-fresh":  {Key: "WP-8", Checked: true, Top: "/repo/wt-fresh", ClaimedAt: now.Add(-(6*24*time.Hour + 23*time.Hour)), Taken: takes("t3/fresh", now.Add(-(6*24*time.Hour + 23*time.Hour)), "WP-8")},
-				"/repo/wt-stale":  {Key: "WP-4", Checked: true, Top: "/repo/wt-stale", ClaimedAt: now.Add(-claimMaxAge - time.Minute), Taken: takes("t3/stale", now.Add(-claimMaxAge - time.Minute), "WP-4")},
+				"/repo/wt-stale":  {Key: "WP-4", Checked: true, Top: "/repo/wt-stale", ClaimedAt: now.Add(-claimMaxAge - time.Minute), Taken: takes("t3/stale", now.Add(-claimMaxAge-time.Minute), "WP-4")},
 			},
 		},
 	}
