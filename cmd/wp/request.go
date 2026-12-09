@@ -490,7 +490,7 @@ func requestCells(c *cli, args []string, kind, name string) error {
 	sf := addScopeFlags(fs)
 	var cmds multiFlag
 	fs.Var(&cmds, "cmd", "a `COMMAND` (repeat for several)")
-	dir := fs.String("dir", "", "the `DIR` to run them in (default: the session's, or the runner's checkout/allowed dir from a runner job)")
+	dir := fs.String("dir", "", "the `DIR` to run them in (default: the session's; from a runner job, the runner's checkout of the repo)")
 	details := fs.String("d", "", "why (`MARKDOWN`)")
 	title := fs.String("title", "", "a shorter `TITLE`")
 	issue := fs.String("issue", "", "the `ISSUE` it is about")

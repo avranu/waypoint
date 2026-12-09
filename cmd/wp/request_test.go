@@ -1179,7 +1179,7 @@ func TestRequestRunEphemeralRunnerWorkdir(t *testing.T) {
 	if out, code := s.run("request", "run", "make migrate", "--dir", ephemeral+"/db"); code == 0 || !strings.Contains(out, "ephemeral runner job worktree") {
 		t.Fatalf("explicit ephemeral subdir --dir should fail early: code=%d out=%s", code, out)
 	}
-	if out, code := s.run("request", "run", "ls", "--dir", "../etc"); code == 0 || !strings.Contains(out, "..") {
+	if out, code := s.run("request", "run", "ls", "--dir", "../etc"); code == 0 || !strings.Contains(out, "must not contain '..'") {
 		t.Fatalf("traversal --dir should fail early: code=%d out=%s", code, out)
 	}
 	if out, code := s.run("request", "run", "ls", "--dir", `./C:/Users/a/waypoint/runner/work/job1-2`); code == 0 || !strings.Contains(out, "clean path") {

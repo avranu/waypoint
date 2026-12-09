@@ -145,16 +145,12 @@ func (s *Service) checkWatch(ctx context.Context, t *tx, actor *Actor, sess *Age
 			return nil, invalid("cmd-ok runs on the machine of the request's session; this request has none")
 		}
 		dir := sess.Cwd
-		_, custom := splitCustomCacheWorkdir(dir)
-		if IsRunnerWorkdir(dir) || (custom && !s.dirAllowedOnTarget(ctx, actor.ID(), sess.Machine, dir)) {
-			repo := sess.Repo
-			if repo == "" && sess.projectID.Valid {
-				repo = s.projectSingleRepo(ctx, t, sess.projectID.Int64)
-			}
+		if c, ok := cleanDir(dir); ok && s.commandDirAvoided(ctx, actor.ID(), sess.Machine, c) {
+			repo := s.requestRepo(ctx, t, sess.Repo, sess.projectID)
 			d, _, err := s.resolveCommandDir(ctx, actor.ID(), sess.Machine, "", sess.Cwd, repo)
 			if err != nil {
 				if errors.Is(err, ErrNoRunner) {
-					return nil, invalid("%s", noRunnerMessage(sess.Machine, false))
+					return nil, kernel.Invalid("%s", noRunnerMessage(sess.Machine, false))
 				}
 				return nil, err
 			}
@@ -585,15 +581,20 @@ func (s *Service) pollCommand(ctx context.Context, w *watchRow) (bool, string) {
 		}
 	}
 	dir := w.dir
-	_, custom := splitCustomCacheWorkdir(dir)
-	if IsRunnerWorkdir(dir) || (custom && !s.dirAllowedOnTarget(ctx, w.runBy, w.machine, dir)) {
-		var repo string
+	// Re-resolve a stored dir the runner can't use now: a legacy ephemeral
+	// worktree, or a checkout picked at creation that its --allow list has
+	// since dropped (3839.6). Resolving from the session's own cwd keeps a
+	// plain session dir as it was, so that case still fails with the runner's
+	// --allow error.
+	if c, ok := cleanDir(dir); ok && (s.commandDirAvoided(ctx, w.runBy, w.machine, c) || !s.dirAllowedOnTarget(ctx, w.runBy, w.machine, c)) {
+		var sessCwd, repo string
 		var projID sql.NullInt64
-		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(s.repo, ''), r.project_id FROM requests r LEFT JOIN agent_sessions s ON s.id = r.session_id WHERE r.id = ?`, w.requestID).Scan(&repo, &projID)
-		if repo == "" && projID.Valid {
-			repo = s.projectSingleRepo(ctx, s.db.R, projID.Int64)
+		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(s.cwd, ''), coalesce(s.repo, ''), r.project_id FROM requests r LEFT JOIN agent_sessions s ON s.id = r.session_id WHERE r.id = ?`, w.requestID).Scan(&sessCwd, &repo, &projID)
+		repo = s.requestRepo(ctx, s.db.R, repo, projID)
+		if sessCwd == "" {
+			sessCwd = dir
 		}
-		d, _, err := s.resolveCommandDir(ctx, w.runBy, w.machine, "", dir, repo)
+		d, _, err := s.resolveCommandDir(ctx, w.runBy, w.machine, "", sessCwd, repo)
 		if err != nil {
 			return false, "could not start the check: " + err.Error()
 		}

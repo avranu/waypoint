@@ -178,6 +178,17 @@ func TestApplyJobBaseMismatchEndsAsConflict(t *testing.T) {
 	}
 }
 
+// checkoutSession records a persistent checkout of Robin/ImageInn at cwd on machine.
+func (r *reqEnv) checkoutSession(machine, cwd string) {
+	r.t.Helper()
+	ag := agentActor(r.ana, "anthropic/claude-code")
+	if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{hook(machine, "checkout-"+cwd, "SessionStart", func(h *HookEvent) {
+		h.Cwd, h.Repo = cwd, "Robin/ImageInn"
+	})}); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
 func (r *reqEnv) runnerJobAgent(machine, cliID, cwd, repo string) *Actor {
 	r.t.Helper()
 	ag := agentActor(r.ana, "anthropic/opus")
@@ -198,13 +209,15 @@ func (r *reqEnv) runnerJobAgent(machine, cliID, cwd, repo string) *Actor {
 	return &a
 }
 
+// A command that names no repository (host-level, like a docker pull) from an
+// ephemeral job worktree runs in the runner's one allowed directory.
 func TestCommandCellFromEphemeralRunnerWorkdirFallsBackToAllowedDir(t *testing.T) {
 	r := newReqEnv(t)
 	runner1 := r.env.runner(r.ana, "runner1", func(reg *RunnerRegistration) {
 		reg.AllowedDirs = []string{"/srv/repos"}
 	})
 	ephemeral := "/home/claude/.cache/waypoint/runner/work/job12517-2063317048"
-	ag := r.runnerJobAgent("runner1", "job-12517", ephemeral, "Robin/ImageInn")
+	ag := r.runnerJobAgent("runner1", "job-12517", ephemeral, "")
 
 	q, _, err := r.s.CreateRequest(r.ctx, ag, RequestInput{
 		Kind:  RequestCommand,
@@ -262,6 +275,135 @@ func TestCommandCellFromEphemeralRunnerWorkdirFallsBackToAllowedDir(t *testing.T
 	}
 }
 
+// 3881.1/3839.3/3839.7: with no checkout of the repo, or several allowed
+// directories and no repo, nothing guesses the runner's first allowed
+// directory, which may be another repository.
+func TestCommandCellFromEphemeralRunnerWorkdirNeverGuessesAllowedDir(t *testing.T) {
+	r := newReqEnv(t)
+	runner1 := r.env.runner(r.ana, "runner1", func(reg *RunnerRegistration) {
+		reg.AllowedDirs = []string{"/srv/waypoint", "/srv/other"}
+	})
+	ephemeral := "/home/claude/.cache/waypoint/runner/work/job12517-2063317048"
+	run := func(repo, wantErr string) {
+		t.Helper()
+		ag := r.runnerJobAgent("runner1", "job-"+repo, ephemeral, repo)
+		q, _, err := r.s.CreateRequest(r.ctx, ag, RequestInput{Kind: RequestCommand, Title: "Test", Cells: []CellInput{{Command: "make test"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The decider's view keeps the stored (blank) dir rather than a guess.
+		if view, err := r.s.GetRequest(r.ctx, r.ana, q.Ref, 0); err != nil || view.Cells[0].Dir != "" {
+			t.Fatalf("decider view dir = %q (err %v), want blank", view.Cells[0].Dir, err)
+		}
+		_, err = r.s.RunCell(r.ctx, r.ana, q.Ref, 1, "")
+		if !IsInvalid(err) || !strings.Contains(err.Error(), wantErr) || !strings.HasPrefix(err.Error(), "Couldn't choose a directory to run it in: ") {
+			t.Fatalf("repo %q: RunCell err = %v, want %q", repo, err, wantErr)
+		}
+		if w := r.poll(r.ana, runner1, RunnerPoll{}); w.Job != nil {
+			t.Fatalf("repo %q: a job was queued in %s", repo, w.Job.Input)
+		}
+	}
+	run("Robin/ImageInn", "no allowed checkout of Robin/ImageInn was found on runner1;")
+	run("", "allows several (/srv/waypoint, /srv/other)")
+
+	// 3839.6: the cmd-ok watch from such a session is refused up front, and
+	// none is stored.
+	ag := r.runnerJobAgent("runner1", "job-watch", ephemeral, "Robin/ImageInn")
+	q, _, err := r.s.CreateRequest(r.ctx, ag, RequestInput{Kind: RequestCommand, Title: "Test", Cells: []CellInput{{Command: "make test"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.AddRequestWatch(r.ctx, r.ana, q.Ref, WatchInput{Kind: WatchCmdOK, Target: "true"}); !IsInvalid(err) || !strings.Contains(err.Error(), "no allowed checkout") {
+		t.Fatalf("AddRequestWatch: %v", err)
+	}
+	var watches int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM request_watches`).Scan(&watches); err != nil || watches != 0 {
+		t.Fatalf("request_watches rows = %d (err %v), want 0", watches, err)
+	}
+}
+
+// 3881.2: a machine-less request that two runners could run equally is
+// refused rather than sent to whichever registered first.
+func TestCommandCellMachineLessAmbiguousRunnersFails(t *testing.T) {
+	r := newReqEnv(t)
+	for _, name := range []string{"box1", "box2"} {
+		r.env.runner(r.ana, name, func(reg *RunnerRegistration) { reg.AllowedDirs = []string{"/srv/" + name} })
+	}
+	noSess := agentActor(r.ana, "anthropic/opus")
+	q, _, err := r.s.CreateRequest(r.ctx, noSess, RequestInput{Kind: RequestCommand, Project: r.p.Key, Title: "Pull", Cells: []CellInput{{Command: "docker pull img:1"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.RunCell(r.ctx, r.ana, q.Ref, 1, ""); !IsInvalid(err) || !strings.Contains(err.Error(), "runners box1, box2 could each run it") {
+		t.Fatalf("RunCell: %v", err)
+	}
+}
+
+// 3881.6/3839.1: an explicit absolute --dir that only looks like a job
+// worktree, and isn't the session's own, is not rewritten: the runner's
+// --allow check refuses it.
+func TestExplicitJobShapedDirOutsideSessionIsNotRewritten(t *testing.T) {
+	r := newReqEnv(t)
+	r.env.runner(r.ana, "runner1", func(reg *RunnerRegistration) { reg.AllowedDirs = []string{"/srv/repos"} })
+	agMain := agentActor(r.ana, "anthropic/claude-code")
+	if _, err := r.s.SessionHook(r.ctx, agMain, []HookEvent{hook("runner1", "main", "SessionStart", func(h *HookEvent) {
+		h.Cwd, h.Repo = "/srv/repos/ImageInn", "Robin/ImageInn"
+	})}); err != nil {
+		t.Fatal(err)
+	}
+	ag := r.runnerJobAgent("runner1", "job-1", "/mnt/nvme/wp-cache/work/job888-55555", "Robin/ImageInn")
+	for _, dir := range []string{"/home/robin/work/job24-2026", "/mnt/x/work/job1-2/db"} {
+		q, _, err := r.s.CreateRequest(r.ctx, ag, RequestInput{Kind: RequestCommand, Title: "Run", Cells: []CellInput{{Command: "ls", Dir: dir}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.RunCell(r.ctx, r.ana, q.Ref, 1, ""); !IsInvalid(err) || !strings.Contains(err.Error(), "no runner allows "+dir) {
+			t.Fatalf("dir %s: RunCell err = %v, want the --allow refusal", dir, err)
+		}
+	}
+	// 3839.10: a --dir inside the session's own custom-cache job worktree is
+	// refused when filed, as the CLI refuses it.
+	if _, _, err := r.s.CreateRequest(r.ctx, ag, RequestInput{Kind: RequestCommand, Title: "Run", Cells: []CellInput{{Command: "ls", Dir: "/mnt/nvme/wp-cache/work/job888-55555/db"}}}); !IsInvalid(err) || !strings.Contains(err.Error(), "inside this runner job's worktree") {
+		t.Fatalf("CreateRequest in session job worktree: %v", err)
+	}
+}
+
+// 3839.11: a broad --allow that contains the runner's own cache does not make
+// an ephemeral session cwd usable.
+func TestEphemeralCwdUnderBroadAllowIsStillAvoided(t *testing.T) {
+	r := newReqEnv(t)
+	runner1 := r.env.runner(r.ana, "runner1", func(reg *RunnerRegistration) { reg.AllowedDirs = []string{"/home/claude"} })
+	agMain := agentActor(r.ana, "anthropic/claude-code")
+	if _, err := r.s.SessionHook(r.ctx, agMain, []HookEvent{hook("runner1", "main", "SessionStart", func(h *HookEvent) {
+		h.Cwd, h.Repo = "/home/claude/repos/ImageInn", "Robin/ImageInn"
+	})}); err != nil {
+		t.Fatal(err)
+	}
+	ag := r.runnerJobAgent("runner1", "job-1", "/home/claude/.cache/waypoint/runner/work/job1-2", "Robin/ImageInn")
+	q, _, err := r.s.CreateRequest(r.ctx, ag, RequestInput{Kind: RequestCommand, Title: "Run", Cells: []CellInput{{Command: "make"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.AddRequestWatch(r.ctx, r.ana, q.Ref, WatchInput{Kind: WatchCmdOK, Target: "true"}); err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	if err := r.s.db.R.QueryRow(`SELECT dir FROM request_watches WHERE request_id = ?`, q.ID).Scan(&stored); err != nil || stored != "/home/claude/repos/ImageInn" {
+		t.Fatalf("watch dir = %q (err %v)", stored, err)
+	}
+	if view, _ := r.s.GetRequest(r.ctx, r.ana, q.Ref, 0); view.Cells[0].Dir != "/home/claude/repos/ImageInn" {
+		t.Fatalf("decider view dir = %q", view.Cells[0].Dir)
+	}
+	if _, err := r.s.RunCell(r.ctx, r.ana, q.Ref, 1, ""); err != nil {
+		t.Fatal(err)
+	}
+	w := r.poll(r.ana, runner1, RunnerPoll{})
+	var cj CommandJob
+	if w.Job == nil || json.Unmarshal(w.Job.Input, &cj) != nil || cj.Dir != "/home/claude/repos/ImageInn" {
+		t.Fatalf("job = %+v", w.Job)
+	}
+}
+
 func TestCommandCellFromEphemeralRunnerWorkdirPrefersRepoCheckout(t *testing.T) {
 	r := newReqEnv(t)
 	runner1 := r.env.runner(r.ana, "runner1", func(reg *RunnerRegistration) {
@@ -277,19 +419,20 @@ func TestCommandCellFromEphemeralRunnerWorkdirPrefersRepoCheckout(t *testing.T) 
 		t.Fatal(err)
 	}
 	r.setClock(r.clockNow().Add(time.Minute))
-	// Newer linked worktree session with a path not containing the repo name
-	// (proves the SQL worktree = 0 filter excludes it rather than repoRootFromSubdir).
+	// Each newer row below is an allowed path ending in the repo name, so it
+	// would be returned ahead of the main checkout if the filter it names were
+	// removed (3839.12). Linked worktree: the SQL worktree = 0 filter.
 	if _, err := r.s.SessionHook(r.ctx, agMain, []HookEvent{hook("runner1", "wt-checkout", "SessionStart", func(h *HookEvent) {
-		h.Cwd = "/srv/repos/worktrees/old-branch"
+		h.Cwd = "/srv/repos/worktrees/ImageInn"
 		h.Repo = "Robin/ImageInn"
 		h.Worktree = true
 	})}); err != nil {
 		t.Fatal(err)
 	}
 	r.setClock(r.clockNow().Add(time.Minute))
-	// Newer worktree=0 session with an ephemeral runner workdir (exercises IsRunnerWorkdir guard in findAllowedRepoDir).
+	// Ephemeral runner workdir under an allowed root: the IsRunnerWorkdir guard in findAllowedRepoDir.
 	if _, err := r.s.SessionHook(r.ctx, agMain, []HookEvent{hook("runner1", "eph-nonwt", "SessionStart", func(h *HookEvent) {
-		h.Cwd = "/home/claude/.cache/waypoint/runner/work/job999-111111"
+		h.Cwd = "/srv/repos/runner/work/job999-111111/ImageInn"
 		h.Repo = "Robin/ImageInn"
 		h.Worktree = false
 	})}); err != nil {
@@ -305,10 +448,10 @@ func TestCommandCellFromEphemeralRunnerWorkdirPrefersRepoCheckout(t *testing.T) 
 		t.Fatal(err)
 	}
 	r.setClock(r.clockNow().Add(time.Minute))
-	// Newer worktree=0 session owned by bob on the same machine (exercises user_id = ? owner filter).
+	// Owned by bob on the same machine: the user_id = ? owner filter.
 	agBob := agentActor(r.bob, "anthropic/claude-code")
 	if _, err := r.s.SessionHook(r.ctx, agBob, []HookEvent{hook("runner1", "bob-checkout", "SessionStart", func(h *HookEvent) {
-		h.Cwd = "/srv/repos/bob-ImageInn"
+		h.Cwd = "/srv/repos/bob/ImageInn"
 		h.Repo = "Robin/ImageInn"
 		h.Worktree = false
 	})}); err != nil {
@@ -437,6 +580,8 @@ func TestCreateRequestRejectsEphemeralAndInvalidCellDirs(t *testing.T) {
 		"/work\nbad",
 		"/work\rbad",
 		"/" + strings.Repeat("a", 512), // 513 bytes (over 512 limit)
+		"/" + strings.Repeat("a", 999), // checkCells' old 1000 limit no longer applies
+		"/work/\xff",                   // invalid UTF-8 would reach the runner as U+FFFD
 	}
 	for _, d := range bad {
 		if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{
@@ -505,6 +650,7 @@ func TestCmdOKWatchFromEphemeralRunnerWorkdir(t *testing.T) {
 	runner1 := r.env.runner(r.ana, "runner1", func(reg *RunnerRegistration) {
 		reg.AllowedDirs = []string{"/srv/repos"}
 	})
+	r.checkoutSession("runner1", "/srv/repos/ImageInn")
 	ag := r.runnerJobAgent("runner1", "job-12517", "/home/claude/.cache/waypoint/runner/work/job12517-2063317048", "Robin/ImageInn")
 	q, _, err := r.s.CreateRequest(r.ctx, ag, RequestInput{
 		Kind:  RequestCommand,
@@ -522,8 +668,8 @@ func TestCmdOKWatchFromEphemeralRunnerWorkdir(t *testing.T) {
 	if err := r.s.db.R.QueryRow(`SELECT dir FROM request_watches WHERE request_id = ?`, q.ID).Scan(&storedDir); err != nil {
 		t.Fatal(err)
 	}
-	if storedDir != "/srv/repos" {
-		t.Fatalf("stored request_watches.dir = %q, want /srv/repos", storedDir)
+	if storedDir != "/srv/repos/ImageInn" {
+		t.Fatalf("stored request_watches.dir = %q, want /srv/repos/ImageInn", storedDir)
 	}
 	r.s.CheckRequestWatches(r.ctx)
 	w := r.poll(r.ana, runner1, RunnerPoll{})
@@ -532,8 +678,8 @@ func TestCmdOKWatchFromEphemeralRunnerWorkdir(t *testing.T) {
 	}
 	var cj CommandJob
 	_ = json.Unmarshal(w.Job.Input, &cj)
-	if cj.Dir != "/srv/repos" {
-		t.Fatalf("watch job dir = %q, want /srv/repos", cj.Dir)
+	if cj.Dir != "/srv/repos/ImageInn" {
+		t.Fatalf("watch job dir = %q, want /srv/repos/ImageInn", cj.Dir)
 	}
 }
 
@@ -677,6 +823,7 @@ func TestLegacyEphemeralCmdOKWatchRecoversOnPoll(t *testing.T) {
 	runner1 := r.env.runner(r.ana, "runner1", func(reg *RunnerRegistration) {
 		reg.AllowedDirs = []string{"/srv/repos"}
 	})
+	r.checkoutSession("runner1", "/srv/repos/ImageInn")
 	ephemeral := "/home/claude/.cache/waypoint/runner/work/job12517-2063317048"
 	ag := r.runnerJobAgent("runner1", "job-12517", ephemeral, "Robin/ImageInn")
 	q, _, err := r.s.CreateRequest(r.ctx, ag, RequestInput{
@@ -701,8 +848,8 @@ func TestLegacyEphemeralCmdOKWatchRecoversOnPoll(t *testing.T) {
 	}
 	var cj CommandJob
 	_ = json.Unmarshal(w.Job.Input, &cj)
-	if cj.Dir != "/srv/repos" {
-		t.Fatalf("recovered watch job dir = %q, want /srv/repos", cj.Dir)
+	if cj.Dir != "/srv/repos/ImageInn" {
+		t.Fatalf("recovered watch job dir = %q, want /srv/repos/ImageInn", cj.Dir)
 	}
 }
 
@@ -770,6 +917,10 @@ func TestCommandCellMultiRunnerPrefersOnlineOverOffline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A sessionless blank dir shows the dir it will run in (3839.14).
+	if view, err := r.s.GetRequest(r.ctx, r.ana, q.Ref, 0); err != nil || view.Cells[0].Dir != "/srv/online" {
+		t.Fatalf("decider view dir = %q (err %v), want /srv/online", view.Cells[0].Dir, err)
+	}
 	if _, err := r.s.RunCell(r.ctx, r.ana, q.Ref, 1, ""); err != nil {
 		t.Fatalf("RunCell: %v", err)
 	}
@@ -808,6 +959,10 @@ func TestCommandDirErrorAndFallbackBranches(t *testing.T) {
 	if _, err := r.s.AddRequestWatch(r.ctx, r.ana, q.Ref, WatchInput{Kind: WatchCmdOK, Target: "true"}); !IsInvalid(err) || !strings.Contains(err.Error(), "No runner online on runner1") {
 		t.Fatalf("AddRequestWatch cmd-ok no runner: %v", err)
 	}
+	var watches int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM request_watches WHERE request_id = ?`, q.ID).Scan(&watches); err != nil || watches != 0 {
+		t.Fatalf("rejected cmd-ok watch stored %d rows (err %v)", watches, err)
+	}
 
 	// 2. Machine-pinned runner with empty AllowedDirs: clear error on RunCell and pollCommand.
 	r.env.runner(r.ana, "runner1", func(reg *RunnerRegistration) {
@@ -815,6 +970,12 @@ func TestCommandDirErrorAndFallbackBranches(t *testing.T) {
 	})
 	if _, err := r.s.RunCell(r.ctx, r.ana, q.Ref, 1, ""); !IsInvalid(err) || !strings.Contains(err.Error(), "allows no directories") {
 		t.Fatalf("RunCell empty AllowedDirs: %v", err)
+	}
+	if _, err := r.s.AddRequestWatch(r.ctx, r.ana, q.Ref, WatchInput{Kind: WatchCmdOK, Target: "true"}); !IsInvalid(err) || !strings.Contains(err.Error(), "allows no directories") {
+		t.Fatalf("AddRequestWatch empty AllowedDirs: %v", err)
+	}
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM request_watches WHERE request_id = ?`, q.ID).Scan(&watches); err != nil || watches != 0 {
+		t.Fatalf("rejected cmd-ok watch stored %d rows (err %v)", watches, err)
 	}
 	// Legacy ephemeral watch row hits pollCommand resolve error -> records "could not start the check".
 	if _, err := r.s.db.W.Exec(`INSERT INTO request_watches(request_id, kind, target, ref_id, every_sec, machine, dir, run_by, next_at, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,

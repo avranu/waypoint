@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
@@ -438,9 +439,7 @@ func (s *Service) RunCell(ctx context.Context, actor *Actor, ref string, n int, 
 		if r.sessionID.Valid {
 			_ = t.QueryRowContext(ctx, `SELECT cwd, repo FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&sessCwd, &sessRepo)
 		}
-		if sessRepo == "" && r.projectID.Valid {
-			sessRepo = s.projectSingleRepo(ctx, t, r.projectID.Int64)
-		}
+		sessRepo = s.requestRepo(ctx, t, sessRepo, r.projectID)
 		res, err := t.ExecContext(ctx, `INSERT INTO request_cell_runs(cell_id, command, state, run_by, created_at) VALUES (?,?,'queued',?,?)`, cellID, command, actor.ID(), s.nowMS())
 		if err != nil {
 			return err
@@ -451,25 +450,40 @@ func (s *Service) RunCell(ctx context.Context, actor *Actor, ref string, n int, 
 	if err != nil {
 		return nil, err
 	}
+	var msg string
 	dir, runnerID, err := s.resolveCommandDir(ctx, actor.ID(), machine, cellDir, sessCwd, sessRepo)
 	var job *RunnerJob
-	if err == nil {
-		in := CommandJob{Command: command, Dir: dir}
-		b, _ := json.Marshal(in)
+	switch {
+	case errors.Is(err, ErrNoRunner):
+		msg = noRunnerMessage(kernel.FirstNonEmpty(machine, "that machine"), false)
+	case err != nil:
+		// No runner was asked yet: say what was missing, not that a runner refused.
+		msg = "Couldn't choose a directory to run it in: " + err.Error()
+	default:
+		if runnerID != 0 {
+			// The session's own dir couldn't be used; record what ran instead
+			// so the fallback's hit rate can be measured (3839.18).
+			s.log.InfoContext(ctx, "request command dir resolved on runner", "request", id, "cell", n, "stored", cellDir, "dir", dir, "runner", runnerID)
+		}
+		b, _ := json.Marshal(CommandJob{Command: command, Dir: dir})
 		jobIn := RunnerJobInput{Kind: JobCommand, OwnerID: actor.ID(), Label: machine, Input: b, Source: "request_cell", SourceID: runID}
 		if machine == "" && runnerID != 0 {
+			// The dir is that runner's checkout, so no other runner may claim it.
 			jobIn.RunnerID = runnerID
 		}
 		job, err = enqueueRunnerJob(ctx, s, actor, jobIn)
+		switch {
+		case errors.Is(err, ErrNoRunner):
+			msg = noRunnerMessage(kernel.FirstNonEmpty(machine, "that machine"), false)
+		case err != nil:
+			msg = "The runner couldn't take the job: " + err.Error()
+		}
 	}
 	if err != nil {
-		msg := "The runner couldn't take the job: " + err.Error()
-		if errors.Is(err, ErrNoRunner) {
-			msg = noRunnerMessage(cmp(machine, "that machine"), false)
-		}
+		s.log.InfoContext(ctx, "request command not started", "request", id, "cell", n, "err", msg)
 		_, _ = s.db.W.ExecContext(ctx, `UPDATE request_cell_runs SET state = 'failed', error = ?, finished_at = ? WHERE id = ?`, msg, s.nowMS(), runID)
 		s.publishRequestID(ctx, id, "ran")
-		return nil, invalid("%s", msg)
+		return nil, kernel.Invalid("%s", msg)
 	}
 	if _, err := s.db.W.ExecContext(ctx, `UPDATE request_cell_runs SET job_id = ?, state = ? WHERE id = ? AND state = 'queued'`, job.ID, cmp(job.State, "queued"), runID); err != nil {
 		return nil, err
@@ -499,30 +513,34 @@ func (s *Service) projectSingleRepo(ctx context.Context, q queryer, projectID in
 	return ""
 }
 
-// resolveCommandDir picks the absolute working directory (and, when a fallback
-// runner was chosen, that runner's ID) for a command cell or cmd-ok watch run
-// by ownerID (WP-2279).
+// resolveCommandDir picks the absolute working directory (and, when it was
+// found on one runner of several, that runner's ID) for a command cell or
+// cmd-ok watch run by ownerID (WP-2279).
 //
-// Explicit non-ephemeral absolute directories are kept as-is so the runner's
-// --allow policy still enforces them. Relative directories are resolved under a
-// non-ephemeral session cwd or a runner-allowed checkout of sessRepo. Ephemeral
-// runner job worktrees (…/work/job<id>-<rand>) are never used as the command's
-// working directory: we fall back to a persistent repo checkout on that machine
-// allowed by the runner, an allowed directory matching the repo name, or (when
-// no relative subdirectory was requested) the runner's first allowed base dir.
+// Explicit absolute directories are kept as-is so the runner's --allow policy
+// still enforces them; only a legacy row naming the requesting job's own
+// worktree is re-based. Relative directories run under the session cwd. When
+// the session ran in an ephemeral runner job worktree (or had no cwd), the
+// command runs in a persistent, runner-allowed checkout of sessRepo instead.
+// With no checkout it fails rather than guess: the runner's one allowed
+// directory is used only for a command that names no repository and no
+// subdirectory, and only when the runner allows exactly one (3881.1).
 func (s *Service) resolveCommandDir(ctx context.Context, ownerID int64, machine, cellDir, sessCwd, sessRepo string) (string, int64, error) {
 	cellDir = strings.TrimSpace(cellDir)
 	if cellDir != "" && (strings.HasPrefix(cellDir, "/") || winDrive.MatchString(cellDir)) {
 		c, ok := cleanDir(cellDir)
 		if !ok {
-			return "", 0, invalid("directory %q must be an absolute path without '..'", cellDir)
+			if len(cellDir) > maxCellDir {
+				return "", 0, kernel.Invalid("directory can be at most %d characters", maxCellDir)
+			}
+			return "", 0, kernel.Invalid("directory %q must be an absolute path without '..'", cellDir)
 		}
 		if rel, eph := splitRunnerWorkdir(c); eph {
 			// Legacy request rows created before early validation may hold an
 			// ephemeral runner worktree in cell.Dir; preserve any subdirectory
 			// beneath the job root and resolve against a persistent checkout.
 			cellDir = rel
-		} else if rel, custom := splitCustomCacheWorkdir(c); custom && !s.dirAllowedOnTarget(ctx, ownerID, machine, c) {
+		} else if rel, eph := s.unallowedSessionJobDir(ctx, ownerID, machine, c, sessCwd); eph {
 			cellDir = rel
 		} else {
 			return c, 0, nil
@@ -535,12 +553,9 @@ func (s *Service) resolveCommandDir(ctx context.Context, ownerID int64, machine,
 		}
 		cellDir = rel
 	}
-	if sessCwd != "" && !IsRunnerWorkdir(sessCwd) {
-		if base, ok := cleanDir(sessCwd); ok {
-			_, custom := splitCustomCacheWorkdir(base)
-			if !custom || s.dirAllowedOnTarget(ctx, ownerID, machine, base) {
-				return joinCleanDir(base, cellDir), 0, nil
-			}
+	if sessCwd != "" {
+		if base, ok := cleanDir(sessCwd); ok && !s.commandDirAvoided(ctx, ownerID, machine, base) {
+			return joinCleanDir(base, cellDir), 0, nil
 		}
 	}
 	if machine != "" {
@@ -548,20 +563,11 @@ func (s *Service) resolveCommandDir(ctx context.Context, ownerID int64, machine,
 		if rn == nil {
 			return "", 0, ErrNoRunner
 		}
-		if len(rn.AllowedDirs) == 0 {
-			return "", 0, invalid("runner %s allows no directories (start the runner with --allow)", rn.Name)
+		dir, err := s.runnerFallbackDir(ctx, ownerID, rn, cellDir, sessRepo)
+		if err != nil {
+			return "", 0, err
 		}
-		repoDir := s.findAllowedRepoDir(ctx, ownerID, rn.Name, sessRepo, rn.AllowedDirs)
-		if cellDir != "" {
-			if repoDir == "" {
-				return "", 0, invalid("no allowed checkout of %s was found on %s to run in %q; pass an absolute --dir or run it manually", cmp(sessRepo, "the repository"), rn.Name, cellDir)
-			}
-			return joinCleanDir(repoDir, cellDir), rn.ID, nil
-		}
-		if repoDir != "" {
-			return repoDir, rn.ID, nil
-		}
-		return rn.AllowedDirs[0], rn.ID, nil
+		return dir, rn.ID, nil
 	}
 	all, err := s.ownerRunners(ctx, ownerID)
 	if err != nil {
@@ -571,46 +577,115 @@ func (s *Service) resolveCommandDir(ctx context.Context, ownerID int64, machine,
 		return "", 0, ErrNoRunner
 	}
 	type cand struct {
-		rn      *Runner
-		dir     string
-		hasRepo bool
+		rn  *Runner
+		dir string
 	}
-	var best *cand
-	anyAllowed := false
+	var online, offline []cand
+	var why []string
 	for _, r := range all {
-		if len(r.AllowedDirs) == 0 {
+		dir, err := s.runnerFallbackDir(ctx, ownerID, r, cellDir, sessRepo)
+		if err != nil {
+			why = append(why, err.Error())
 			continue
 		}
-		anyAllowed = true
-		repoDir := s.findAllowedRepoDir(ctx, ownerID, r.Name, sessRepo, r.AllowedDirs)
-		if cellDir != "" && repoDir == "" {
-			continue
-		}
-		dir := repoDir
-		if dir == "" {
-			dir = r.AllowedDirs[0]
-		} else if cellDir != "" {
-			dir = joinCleanDir(dir, cellDir)
-		}
-		c := &cand{rn: r, dir: dir, hasRepo: repoDir != ""}
-		if best == nil || (c.rn.Online != best.rn.Online && c.rn.Online) ||
-			(c.rn.Online == best.rn.Online && c.hasRepo && !best.hasRepo) {
-			best = c
+		if r.Online {
+			online = append(online, cand{r, dir})
+		} else {
+			offline = append(offline, cand{r, dir})
 		}
 	}
-	if best != nil {
-		return best.dir, best.rn.ID, nil
+	pick := online
+	if len(pick) == 0 {
+		pick = offline
 	}
-	if !anyAllowed {
-		return "", 0, invalid("runner %s allows no directories (start the runner with --allow)", all[0].Name)
+	switch {
+	case len(pick) == 1:
+		return pick[0].dir, pick[0].rn.ID, nil
+	case len(pick) > 1:
+		// Which machine runs it must not depend on registration order (3881.2).
+		names := make([]string, len(pick))
+		for i, c := range pick {
+			names[i] = c.rn.Name
+		}
+		return "", 0, kernel.Invalid("runners %s could each run it; file the request from a session on the machine that should run it, or with an absolute --dir", strings.Join(names, ", "))
+	case len(why) == 1:
+		return "", 0, kernel.Invalid("%s", why[0])
 	}
-	return "", 0, invalid("no allowed checkout of %s was found on any runner to run in %q; pass an absolute --dir or run it manually", cmp(sessRepo, "the repository"), cellDir)
+	return "", 0, kernel.Invalid("none of your runners can run it: %s", strings.Join(why, "; "))
 }
 
-// dirAllowedOnTarget reports whether dir is allowed by ownerID's target runner
-// on machine (or any of ownerID's runners when machine is empty). Used to
-// distinguish a real user directory shaped like …/work/job<id>-<num> inside an
-// allowed root from an unallowed custom WAYPOINT_RUNNER_CACHE worktree.
+// maxCellDir is the longest command directory a runner job accepts (cleanDir).
+const maxCellDir = 512
+
+// runnerFallbackDir picks where on rn to run a command whose session directory
+// can't be used: a persistent allowed checkout of repo (joined with the
+// relative cellDir), or, for a command naming no repository and no
+// subdirectory, the runner's single allowed directory. Anything else is an
+// error that says what to do, never a guess at another directory.
+func (s *Service) runnerFallbackDir(ctx context.Context, ownerID int64, rn *Runner, cellDir, repo string) (string, error) {
+	if len(rn.AllowedDirs) == 0 {
+		return "", kernel.Invalid("runner %s allows no directories (start the runner with --allow)", rn.Name)
+	}
+	if repoDir := s.findAllowedRepoDir(ctx, ownerID, rn.Name, repo, rn.AllowedDirs); repoDir != "" {
+		return joinCleanDir(repoDir, cellDir), nil
+	}
+	switch {
+	case cellDir != "":
+		return "", kernel.Invalid("no allowed checkout of %s was found on %s to run in %q; file the request again with an absolute --dir, or run it by hand", kernel.FirstNonEmpty(repo, "the repository"), rn.Name, cellDir)
+	case repo != "":
+		return "", kernel.Invalid("no allowed checkout of %s was found on %s; file the request again with an absolute --dir, or run it by hand", repo, rn.Name)
+	case len(rn.AllowedDirs) > 1:
+		return "", kernel.Invalid("the command names no repository or directory and runner %s allows several (%s); file the request again with an absolute --dir", rn.Name, strings.Join(rn.AllowedDirs, ", "))
+	}
+	return rn.AllowedDirs[0], nil
+}
+
+// commandDirAvoided reports whether the clean absolute dir must not be a
+// command's working directory: a standard ephemeral runner job worktree, or a
+// custom-cache-shaped one (…/work/job<id>-<n>) the target runner doesn't allow.
+// Every place that decides whether to re-resolve a command dir uses this.
+func (s *Service) commandDirAvoided(ctx context.Context, ownerID int64, machine, dir string) bool {
+	if IsRunnerWorkdir(dir) {
+		return true
+	}
+	_, _, custom := splitCustomCacheWorkdir(dir)
+	return custom && !s.dirAllowedOnTarget(ctx, ownerID, machine, dir)
+}
+
+// unallowedSessionJobDir reports whether the clean absolute dir lies inside the
+// custom-cache job worktree the session ran in (sessCwd) while the target
+// runner doesn't allow it, returning the part of dir beneath that worktree.
+// An explicit directory that merely looks like a job worktree but is not the
+// session's own is left alone, so the runner's --allow check still refuses it
+// with its own error rather than the command silently running elsewhere
+// (3881.6).
+func (s *Service) unallowedSessionJobDir(ctx context.Context, ownerID int64, machine, dir, sessCwd string) (string, bool) {
+	root, rel, custom := splitCustomCacheWorkdir(dir)
+	if !custom {
+		return "", false
+	}
+	sessRoot, _, sessCustom := splitCustomCacheWorkdir(sessCwd)
+	if !sessCustom || !dirInside(root, sessRoot) || !dirInside(sessRoot, root) {
+		return "", false
+	}
+	if s.dirAllowedOnTarget(ctx, ownerID, machine, dir) {
+		return "", false
+	}
+	return rel, true
+}
+
+// requestRepo is the repository a request's commands belong to: its session's,
+// else its project's only one.
+func (s *Service) requestRepo(ctx context.Context, q queryer, sessRepo string, projectID sql.NullInt64) string {
+	if sessRepo == "" && projectID.Valid {
+		return s.projectSingleRepo(ctx, q, projectID.Int64)
+	}
+	return sessRepo
+}
+
+// dirAllowedOnTarget reports whether dir is allowed by ownerID's runner on
+// machine, or, when machine is empty, by any of ownerID's runners (a
+// machine-less command may run on any of them).
 func (s *Service) dirAllowedOnTarget(ctx context.Context, ownerID int64, machine, dir string) bool {
 	if machine != "" {
 		rn := s.runnerOnMachine(ctx, ownerID, machine)

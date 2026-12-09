@@ -309,26 +309,29 @@ func splitRunnerWorkdir(dir string) (rel string, ok bool) {
 	return "", false
 }
 
-// splitCustomCacheWorkdir matches a custom WAYPOINT_RUNNER_CACHE worktree
-// (…/work/job<id>-<rand> or …/work/job<id>-obj-<rand>) that has no "runner/"
-// parent segment. Callers must only treat this as ephemeral when the path is
-// not allowed by the target runner, so persistent user directories such as
-// ~/work/job24-2026 inside an allowed root are never misclassified.
-func splitCustomCacheWorkdir(dir string) (rel string, ok bool) {
+// splitCustomCacheWorkdir matches any …/work/job<id>-<rand> or
+// …/work/job<id>-obj-<rand> path, which is the shape of a worktree under a
+// custom WAYPOINT_RUNNER_CACHE. It does not exclude standard …/runner/work/…
+// paths (callers check IsRunnerWorkdir first), and the shape alone does not
+// prove a path is ephemeral: a person's own ~/work/job24-2026 matches too. See
+// Service.unallowedSessionJobDir for the check callers use. root is the job
+// worktree itself and rel any subdirectory beneath it.
+func splitCustomCacheWorkdir(dir string) (root, rel string, ok bool) {
 	c, valid := cleanDir(dir)
 	if !valid {
-		return "", false
+		return "", "", false
 	}
 	parts := strings.Split(c, "/")
 	for i := 0; i+1 < len(parts); i++ {
 		if strings.EqualFold(parts[i], "work") && isRunnerJobSeg(parts[i+1]) {
+			root = strings.Join(parts[:i+2], "/")
 			if i+2 < len(parts) {
-				return strings.Join(parts[i+2:], "/"), true
+				return root, strings.Join(parts[i+2:], "/"), true
 			}
-			return "", true
+			return root, "", true
 		}
 	}
-	return "", false
+	return "", "", false
 }
 
 // IsRunnerWorkdir reports whether dir is, or sits inside, a standard ephemeral

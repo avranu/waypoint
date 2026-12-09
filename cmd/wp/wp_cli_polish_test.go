@@ -258,6 +258,11 @@ func TestWP2011UsageCLISignalsAndRepoFix(t *testing.T) {
 	if got := resolveRepo("/nonexistent/.cache/waypoint/runner/work/job7992-4039459767"); got != "" {
 		t.Errorf("resolveRepo(deleted runner job) = %q, want empty", got)
 	}
+	// A subdirectory of a deleted job worktree is still the job, not a repo
+	// named after the subdirectory (3839.16).
+	if got := resolveRepo("/nonexistent/.cache/waypoint/runner/work/job7992-4039459767/src"); got != "" {
+		t.Errorf("resolveRepo(deleted runner job subdir) = %q, want empty", got)
+	}
 	if got := resolveRepo("/nonexistent/my-project"); got != "my-project" {
 		t.Errorf("resolveRepo(regular dir) = %q, want my-project", got)
 	}
