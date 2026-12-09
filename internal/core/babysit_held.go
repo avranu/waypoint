@@ -409,9 +409,6 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 	}
 	prompt := s.heldPrompt(ctx, pr, r, h, own, patch)
 	ctx = withGatewayExclude(withGatewayRouting(aiContext(ctx, "held_edit"), heldRouting(pr.ID)), []string{"*claude*", "*anthropic*"})
-	if bad := heldRiskyAdditions(patch + "\n" + h.Merge); bad != "" {
-		return reject("the change adds " + bad + ", which only a person's policy call can settle, so it was not pushed")
-	}
 	tc := s.heldTools(ctx, pr)
 	if tc == nil {
 		return reject("the check could not be given the repository's read-only tools, so it can't verify the change")
@@ -425,7 +422,13 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 	if claudeFamily(used.Model + " " + used.CLI) {
 		return reject("the check was answered by " + used.Model + ", of the family that made the change, so it doesn't count")
 	}
-	return ans.settle(used.Model)
+	v := ans.settle(used.Model)
+	if v.decision == heldAllow {
+		if bad := heldRiskyAdditions(patch + "\n" + h.Merge); bad != "" {
+			return reject("the change adds " + bad + ", which isn't pushed on a model's say-so alone (" + used.Model + " allowed it)")
+		}
+	}
+	return v
 }
 
 // heldRisky are what an added line must not hold for a change to be pushed
@@ -534,6 +537,9 @@ func (s *Service) writeHeldCI(ctx context.Context, p *strings.Builder, pr *PullR
 // request's head; nil when the model client can't use tools or the forge
 // can't be read.
 func (s *Service) heldTools(ctx context.Context, pr *PullRequest) *llmToolConfig {
+	if s.heldToolsHook != nil {
+		return s.heldToolsHook(ctx, pr)
+	}
 	if _, ok := s.LLM.(ToolLLM); !ok || pr.HeadSHA == "" {
 		return nil
 	}

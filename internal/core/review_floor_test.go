@@ -16,6 +16,7 @@ func floorEnv(t *testing.T, g *fakeGateway) (*env, []ChainModel) {
 	gw := httptest.NewServer(g)
 	t.Cleanup(gw.Close)
 	e.s.LLM = gatewayClient()
+	e.s.heldToolsHook = func(context.Context, *PullRequest) *llmToolConfig { return &llmToolConfig{} }
 	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: gw.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
 		t.Fatal(err)
 	}
