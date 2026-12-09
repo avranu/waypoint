@@ -687,10 +687,10 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 			} else if why != "" {
 				reason := why + ": a person reviews and arms or merges it"
 				if blk == 0 {
-					disputed := false
+					disputed := true // fail closed: skip the follow-up unless the dispute guard evaluated cleanly
 					if checks, chkErr := s.allRoundCheckIDs(ctx, s.db.R, roundID, false); chkErr == nil {
-						if d, derr := s.hasAgentDisputedCriticalHigh(ctx, checks); derr == nil && d {
-							disputed = true
+						if d, derr := s.hasAgentDisputedCriticalHigh(ctx, checks); derr == nil {
+							disputed = d
 						}
 					}
 					if !disputed {

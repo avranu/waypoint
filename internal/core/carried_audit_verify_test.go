@@ -249,7 +249,7 @@ func TestVerifyingFollowUpAuditAutoQueuesAndRetriesWhenAuditPRsOff(t *testing.T)
 
 // TestQueuedVerifyingAuditPastQueueWaitDoesNotParkInNeedsPerson proves that
 // when a verifying follow-up audit is still queued waiting for a runner past
-// auditQueueWait (15m, like Jess/waypoint#755 Audit #3736), babysitStep keeps
+// auditQueueWait (15m, like example/repo#755 Audit #3736), babysitStep keeps
 // the PR in BabysitWatching instead of parking it in BabysitNeedsPerson —
 // while still escalating once auditWaitMax (5h) elapses.
 func TestQueuedVerifyingAuditPastQueueWaitDoesNotParkInNeedsPerson(t *testing.T) {
@@ -308,7 +308,7 @@ func TestQueuedVerifyingAuditPastQueueWaitDoesNotParkInNeedsPerson(t *testing.T)
 //   - An audit on the pre-fix commit does NOT lift the arming block.
 //   - Once a full post-fix adversarial audit finishes cleanly, the arming
 //     block lifts and agent MergePR(WhenReady) arms the PR cleanly (even after
-//     a later medium-fix push on the PR, like Jess/waypoint#755).
+//     a later medium-fix push on the PR, like example/repo#755).
 //   - If a critical/high check finding was rejected by an agent (disputed),
 //     the arming block remains fail-closed even after a later PR audit.
 func TestUncheckedPostCheckArmingRefusalLiftsAfterPassingPostFixAudit(t *testing.T) {
@@ -429,7 +429,7 @@ func TestUncheckedPostCheckArmingRefusalLiftsAfterPassingPostFixAudit(t *testing
 		}
 
 		// Now finish the verifying PR audit on postFixSHA with a single medium
-		// finding (like Jess/waypoint#755 Audit #3736).
+		// finding (like example/repo#755 Audit #3736).
 		poll := e.poll(e.admin, e.box, RunnerPoll{})
 		if poll.Job == nil {
 			t.Fatal("expected verifying audit job on runner")
