@@ -633,21 +633,25 @@ func (s *Service) linkQuotaSkipPR(ctx context.Context, actor *Actor, roundID int
 
 // roundQuotaSkipInfo returns whether roundID was skipped for low Claude quota,
 // the key of the retrospective review task created for it (if any), and its
-// trigger source.
-func (s *Service) roundQuotaSkipInfo(ctx context.Context, roundID int64) (skipped bool, retroKey, trigger string) {
+// trigger source. A failed read is an error, never "not skipped": the ship
+// would arm auto-merge on an unreviewed pull request.
+func (s *Service) roundQuotaSkipInfo(ctx context.Context, roundID int64) (skipped bool, retroKey, trigger string, err error) {
 	if roundID == 0 {
-		return false, "", ""
+		return false, "", "", nil
 	}
 	var retroID sql.NullInt64
-	err := s.db.R.QueryRowContext(ctx, `SELECT retro_issue_id, trigger_source FROM review_quota_events
+	err = s.db.R.QueryRowContext(ctx, `SELECT retro_issue_id, trigger_source FROM review_quota_events
 		WHERE round_id = ? AND strategy = ?`, roundID, QuotaStrategySkipped).Scan(&retroID, &trigger)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, "", "", nil
+	}
 	if err != nil {
-		return false, "", ""
+		return false, "", "", fmt.Errorf("read whether the review was skipped for low quota: %w", err)
 	}
 	if retroID.Valid && retroID.Int64 != 0 {
 		retroKey = s.issueKeyByID(ctx, retroID.Int64)
 	}
-	return true, retroKey, trigger
+	return true, retroKey, trigger, nil
 }
 
 // prHeadQuotaSkipped reports whether pr's current head was intentionally

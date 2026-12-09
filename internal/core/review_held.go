@@ -574,7 +574,9 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		sum := bp.Summary
 		sumPtr = &sum
 	}
-	sh.quotaSkipped, sh.retroKey, sh.quotaTrigger = s.roundQuotaSkipInfo(ctx, r.id)
+	if sh.quotaSkipped, sh.retroKey, sh.quotaTrigger, err = s.roundQuotaSkipInfo(ctx, r.id); err != nil {
+		return true, err
+	}
 	in2 := OpenPRInput{
 		Project: bp.Project, Repo: bp.Repo, Head: bp.Branch, Base: base, StackedOn: stackedOn,
 		HeadSHA: headSHA, HeadTime: headTime, Message: msgPtr, Summary: sumPtr,

@@ -624,6 +624,59 @@ func TestLowQuotaSkipShipsBeforePRAndLinksRetroTask(t *testing.T) {
 	}
 }
 
+// TestLowQuotaSkipUnreadableSkipDoesNotShip: a ship that can't read whether
+// its round was skipped for low quota opens nothing and tries again, rather
+// than treating the round as reviewed and arming it.
+func TestLowQuotaSkipUnreadableSkipDoesNotShip(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	if res, err := e.ship(e.task.Key, ShipAuto); err != nil || res.Held == "" {
+		t.Fatalf("ship = %+v, %v", res, err)
+	}
+	fiveReset := e.clockNow().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+		e.admin.User.ID, e.clockNow().UnixMilli(), "five_hour", 89.0, fiveReset.UnixMilli(), "box"); err != nil {
+		t.Fatal(err)
+	}
+	e.stopWith("Pushed; waiting on review.")
+	roundID := e.step().reviewID.Int64
+	e.tick(61 * time.Second)
+
+	// The forge is down for the first try, so the skipped round stays unshipped.
+	e.g.createErr = &forgeAPIError{status: 502, body: "bad gateway"}
+	e.endAudit(e.box, "failed")
+	e.tick(time.Second)
+	e.s.Wait()
+	e.g.createErr = nil
+	opened := len(e.g.created)
+
+	rename := func(from, to string) {
+		t.Helper()
+		if _, err := e.s.db.W.Exec(`ALTER TABLE review_quota_events RENAME COLUMN ` + from + ` TO ` + to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rename("trigger_source", "trigger_gone")
+	if err := e.s.shipReviewed(e.ctx, roundID); err == nil {
+		t.Fatal("ship succeeded without reading whether the review was skipped")
+	}
+	if len(e.g.created) != opened {
+		t.Fatalf("opened %d pull requests while the skip was unreadable", len(e.g.created)-opened)
+	}
+
+	rename("trigger_gone", "trigger_source")
+	if err := e.s.shipReviewed(e.ctx, roundID); err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	var armedAt *int64
+	if err := e.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&armedAt); err != nil {
+		t.Fatal(err)
+	}
+	if armedAt != nil {
+		t.Fatalf("quota-skipped PR armed at %d", *armedAt)
+	}
+}
+
 // TestLowQuotaSkipUntrustedErrorStaysTrustedAndZeroTokens proves that untrusted
 // error strings from remote models/runners never enter the retro task's trusted
 // template (preventing prompt injection and safety-screen bypass) and never
@@ -1508,8 +1561,8 @@ func TestLowQuotaSkipAfterClaudeReviewerLimitedCountsAsSkip(t *testing.T) {
 	if hasRetro, ok := rows[QuotaStrategyMidTurnExhausted]; !ok || hasRetro {
 		t.Fatalf("rows = %v, want a mid_turn_exhausted row without a retro task", rows)
 	}
-	if skipped, retroKey, _ := a.s.roundQuotaSkipInfo(a.ctx, roundID); !skipped || retroKey == "" {
-		t.Fatalf("roundQuotaSkipInfo = %v %q", skipped, retroKey)
+	if skipped, retroKey, _, err := a.s.roundQuotaSkipInfo(a.ctx, roundID); err != nil || !skipped || retroKey == "" {
+		t.Fatalf("roundQuotaSkipInfo = %v %q %v", skipped, retroKey, err)
 	}
 	stats, err := a.s.GetReviewQuotaStats(a.ctx, a.admin, a.p.Key, 30, false)
 	if err != nil {
