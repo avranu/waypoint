@@ -796,8 +796,8 @@ func TestCodeRabbitAdversarialRegressions(t *testing.T) {
 			t.Fatal(err)
 		}
 		pe.settle()
-		if v, _ := pe.s.serverSetting(pe.ctx, pe.s.db.R, codeRabbitLimitedKey(pe.f.ID)); v != "" {
-			t.Fatalf("edited impersonator comment set rate limit: %q", v)
+		if v, err := pe.s.serverSetting(pe.ctx, pe.s.db.R, codeRabbitLimitedKey(pe.f.ID)); err != nil || v != "" {
+			t.Fatalf("edited impersonator comment set rate limit: %q (err=%v)", v, err)
 		}
 
 		// Real relayed zero-finding CodeRabbit review from MirrorAccount (NOT in forge_people)
@@ -825,4 +825,73 @@ func TestCodeRabbitAdversarialRegressions(t *testing.T) {
 			t.Fatalf("end-to-end relayed CodeRabbit review not recognized when MirrorAccount is outside forge_people: rev=%v err=%v", rev, err)
 		}
 	})
+}
+
+// A rate-limit notice delivered after its stated wait elapsed (downtime,
+// webhook retry, late sync) sets no cooldown but still re-queues the ask.
+func TestCodeRabbitLateRateLimitNoticeRequeuesAsk(t *testing.T) {
+	pe := newPREnv(t, "github")
+	tpl := codeRabbitTemplate(t)
+	pe.onlyRule(tpl.Name, tpl.Rule)
+	pe.prHook("opened", ForgePR{
+		Number: 96, Title: "Late notice", Author: "sam", HeadRef: "l96", HeadSHA: "sha96", State: "open",
+		Additions: ptr(200), Deletions: ptr(50), ChangedFiles: ptr(4),
+	}, sampleDiff, nil)
+	pe.settle()
+	var prID int64
+	if err := pe.s.db.R.QueryRowContext(pe.ctx, `SELECT id FROM pull_requests WHERE number = 96`).Scan(&prID); err != nil {
+		t.Fatal(err)
+	}
+	noticeAt := pe.s.now().Add(time.Second)
+	pe.setClock(noticeAt.Add(10 * time.Minute))
+	pe.s.maybeNoteCodeRabbitRateLimit(pe.ctx, pe.f, prID, "coderabbitai[bot]",
+		"<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nPlease wait **5 minutes**.", noticeAt)
+	pe.s.SweepCodeRabbitAsks(pe.ctx)
+	pe.settle()
+	if got := codeRabbitAsksFor(pe, 96); got != 2 {
+		t.Fatalf("asks after late rate-limit notice = %d, want 2 (posted=%q)", got, pe.posted())
+	}
+}
+
+// A deferred PR the policy would refuse must not leave a skipped run behind on
+// every sweep tick.
+func TestCodeRabbitSweepWritesNoRunForRefusedCandidate(t *testing.T) {
+	pe := newPREnv(t, "github")
+	tpl := codeRabbitTemplate(t)
+	pe.onlyRule(tpl.Name, tpl.Rule)
+	open := func(n, lines int) {
+		pe.prHook("opened", ForgePR{
+			Number: n, Title: fmt.Sprintf("PR %d", n), Author: "sam", HeadRef: fmt.Sprintf("r%d", n), HeadSHA: fmt.Sprintf("sha%d", n), State: "open",
+			Additions: ptr(lines), Deletions: ptr(0), ChangedFiles: ptr(4),
+		}, sampleDiff, nil)
+	}
+	for n := 100; n <= 102; n++ {
+		open(n, 200)
+	}
+	pe.settle()
+	pe.s.noteCodeRabbitRateLimit(pe.ctx, pe.f.ID, pe.s.now(), 5*time.Minute)
+	open(103, 900)
+	open(104, 300)
+	pe.settle()
+	pe.setClock(pe.clockNow().Add(6 * time.Minute))
+	// #103 holds the last slot but the sweep cannot dispatch it this tick.
+	var bigID int64
+	if err := pe.s.db.R.QueryRowContext(pe.ctx, `SELECT id FROM pull_requests WHERE number = 103`).Scan(&bigID); err != nil {
+		t.Fatal(err)
+	}
+	pe.s.codeRabbitMu.Lock()
+	pe.s.codeRabbitPRInFlight[bigID] = true
+	pe.s.codeRabbitMu.Unlock()
+	runs := func() (n int) {
+		if err := pe.s.db.R.QueryRowContext(pe.ctx, `SELECT count(*) FROM automation_runs`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	before := runs()
+	pe.s.SweepCodeRabbitAsks(pe.ctx)
+	pe.settle()
+	if got := runs(); got != before || codeRabbitAsksFor(pe, 104) != 0 {
+		t.Fatalf("refused candidate: runs %d -> %d, asks=%d", before, got, codeRabbitAsksFor(pe, 104))
+	}
 }

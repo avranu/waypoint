@@ -441,9 +441,12 @@ func (s *Service) maybeNoteCodeRabbitRateLimitForRepo(ctx context.Context, f *Fo
 	if !explicit {
 		s.log.InfoContext(ctx, "CodeRabbit rate limit detected without explicit wait; using default", "forge", f.ID, "pr", prID, "wait", wait)
 	}
-	if at.IsZero() || at.Add(wait).Before(s.now()) {
+	if at.IsZero() {
 		return
 	}
+	// A notice delivered after its wait elapsed sets no cooldown (that is
+	// noteCodeRabbitRateLimit's check), but the ask it refused still needs
+	// its retry.
 	s.noteCodeRabbitRateLimit(ctx, f.ID, at, wait)
 	if prID > 0 {
 		s.markCodeRabbitAskRateLimited(ctx, f, prID, at)
@@ -468,9 +471,12 @@ func (s *Service) maybeNoteCodeRabbitRateLimit(ctx context.Context, f *Forge, pr
 	if !explicit {
 		s.log.InfoContext(ctx, "CodeRabbit rate limit detected without explicit wait; using default", "forge", f.ID, "pr", prID, "wait", wait)
 	}
-	if at.IsZero() || at.Add(wait).Before(s.now()) {
+	if at.IsZero() {
 		return
 	}
+	// A notice delivered after its wait elapsed sets no cooldown (that is
+	// noteCodeRabbitRateLimit's check), but the ask it refused still needs
+	// its retry.
 	s.noteCodeRabbitRateLimit(ctx, f.ID, at, wait)
 	if prID > 0 {
 		s.markCodeRabbitAskRateLimited(ctx, f, prID, at)
@@ -933,7 +939,8 @@ func (s *Service) tryReserveCodeRabbitAsk(ctx context.Context, pr *PullRequest, 
 	if err != nil || !allow {
 		s.codeRabbitMu.Unlock()
 		if err == nil && deferReason != "" {
-			s.deferCodeRabbitAsk(ctx, pr, automationID, deferReason)
+			// The refusal stands even if the caller goes away; so must its retry.
+			s.deferCodeRabbitAsk(context.WithoutCancel(ctx), pr, automationID, deferReason)
 		}
 		return false, why, false, nil, err
 	}
@@ -1472,6 +1479,9 @@ func (s *Service) sweepCodeRabbitForge(ctx context.Context, forgeID int64) {
 		if (pr.State != "open" && pr.State != "draft") || pr.Outside || pr.SupersededAt != nil || pr.BotsPaused ||
 			r.defCreatedAt < waitSince || r.failCount >= codeRabbitMaxDispatchFails || r.autoEnabled == 0 ||
 			r.alreadyAsked != 0 || r.alreadyReviewed != 0 || r.matchedProj == 0 {
+			if r.defCreatedAt < waitSince && r.alreadyAsked == 0 && r.alreadyReviewed == 0 && (pr.State == "open" || pr.State == "draft") {
+				s.log.InfoContext(ctx, "skipping CodeRabbit review: no quota for it within the waiting window", "pr", pr.ID, "automation", r.autoID)
+			}
 			prune()
 			continue
 		}
@@ -1573,6 +1583,15 @@ func (s *Service) sweepCodeRabbitForge(ctx context.Context, forgeID int64) {
 		}
 		if tight && !cand.rank.size.isLarge() {
 			return
+		}
+		// Ask the policy first: a run it would only skip still writes a run
+		// row, once a minute for as long as the PR waits.
+		allowed, _, aerr := s.codeRabbitAskAllowed(ctx, cand.pr, cand.automation, "deferred")
+		if aerr != nil {
+			s.log.WarnContext(ctx, "check deferred CodeRabbit ask", "pr", cand.pr.ID, "automation", cand.automation, "err", aerr)
+		}
+		if aerr != nil || !allowed {
+			continue
 		}
 		ev := &Event{
 			Kind:      EvPRUpdated,
