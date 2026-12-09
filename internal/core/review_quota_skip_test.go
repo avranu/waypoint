@@ -1120,3 +1120,47 @@ func TestReviewQuotaStatsOverlappingPostResetWindows(t *testing.T) {
 		t.Fatalf("per-event PR comments = %v, want [3 2]", perRow)
 	}
 }
+
+// TestLowQuotaSkipHeadMovedBeforeShipStartsOver pushes a commit after the
+// round is scheduled on one head but before its skipped review ships. The
+// skipped round has no audit, so its reviewed head is the scheduled one (the
+// head the skip records), and the round starts over rather than shipping the
+// new commit under a note and retrospective task that name the old one
+// (audit 3254.22).
+func TestLowQuotaSkipHeadMovedBeforeShipStartsOver(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	if res, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA2
+		in.HeadTime = e.clockNow().Unix() + 10
+	}); err != nil || res.Held == "" {
+		t.Fatalf("ship = %+v, %v", res, err)
+	}
+	fiveReset := e.clockNow().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+		e.admin.User.ID, e.clockNow().UnixMilli(), "five_hour", 89.0, fiveReset.UnixMilli(), "box"); err != nil {
+		t.Fatal(err)
+	}
+	e.stopWith("Pushed; waiting on review.")
+	roundID := e.step().reviewID.Int64
+	e.tick(61 * time.Second)
+
+	// An unreviewed commit lands before the skipped round ships.
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA3}
+	e.endAudit(e.box, "failed")
+	e.tick(time.Second)
+	e.s.Wait()
+
+	var head string
+	if err := e.s.db.R.QueryRow(`SELECT head_sha FROM review_quota_events WHERE round_id = ? AND strategy = ?`, roundID, QuotaStrategySkipped).Scan(&head); err != nil || !strings.EqualFold(head, lineageSHA2) {
+		t.Fatalf("skip recorded head %q (err %v), want %s", head, err, lineageSHA2)
+	}
+	if len(e.g.created) != 0 {
+		t.Fatalf("opened %d pull requests on the moved head, want 0", len(e.g.created))
+	}
+	if r := e.round(roundID); r.state != RoundInterrupted || e.roundReason(roundID) != roundRestarted {
+		t.Fatalf("round = %s (%s), want interrupted (%s)", r.state, e.roundReason(roundID), roundRestarted)
+	}
+}

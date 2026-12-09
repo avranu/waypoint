@@ -654,18 +654,6 @@ func (s *Service) roundQuotaSkipInfo(ctx context.Context, roundID int64) (skippe
 	return true, retroKey, trigger
 }
 
-// roundQuotaSkipHead is the head commit roundID's low-quota skip was decided
-// on, or "" when none was recorded.
-func (s *Service) roundQuotaSkipHead(ctx context.Context, roundID int64) string {
-	var head string
-	if err := s.db.R.QueryRowContext(ctx, `SELECT head_sha FROM review_quota_events
-		WHERE round_id = ? AND strategy = ? AND head_sha != '' ORDER BY id DESC LIMIT 1`,
-		roundID, QuotaStrategySkipped).Scan(&head); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		s.log.WarnContext(ctx, "review quota skip: read skipped head", "round", roundID, "err", err)
-	}
-	return head
-}
-
 // prHeadQuotaSkipped reports whether pr's current head was intentionally
 // skipped under WP-1081 while Claude quota has not yet reset, so opening the PR
 // does not immediately trigger another PR audit (potentially spending Claude
