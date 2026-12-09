@@ -782,17 +782,17 @@ func (s *Service) delegHarnessForSession(ctx context.Context, q queryer, session
 	return "claude"
 }
 
-// delegAssignmentOf is the task's arm, nil when it has none.
-func (s *Service) delegAssignmentOf(ctx context.Context, q queryer, issueID int64, h string) (*DelegationArm, error) {
-	var arm, policy string
-	err := q.QueryRowContext(ctx, `SELECT arm, policy FROM delegation_assignments WHERE issue_id = ?`, issueID).Scan(&arm, &policy)
+// delegAssignmentOf is the task's arm and stored harness, nil when it has none.
+func (s *Service) delegAssignmentOf(ctx context.Context, q queryer, issueID int64, h string) (*DelegationArm, string, error) {
+	var arm, policy, storedHarness string
+	err := q.QueryRowContext(ctx, `SELECT arm, policy, harness FROM delegation_assignments WHERE issue_id = ?`, issueID).Scan(&arm, &policy, &storedHarness)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		return nil, "", nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return delegationArmOut(arm, policy, h), nil
+	return delegationArmOut(arm, policy, h), storedHarness, nil
 }
 
 // delegUsageSeen says whether Waypoint sees the agent's usage: its
@@ -811,11 +811,27 @@ func (s *Service) delegUsageSeen(ctx context.Context, a *Actor) bool {
 
 // delegationArm is the task's way of working for an agent taking it,
 // drawn the first time and kept. A task whose risk is high is given
-// nothing said; an agent whose usage isn't seen, the best arm.
+// nothing said; an agent whose usage isn't seen, the best arm. If a task
+// drawn on one harness is later taken over by another harness, the stored row
+// records the new harness and is marked excluded from thompson estimates so
+// per-harness partitions never mix treatments (WP-2260).
 func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via string) (*DelegationArm, error) {
 	h := s.delegHarnessForActor(ctx, s.db.R, a)
-	if got, err := s.delegAssignmentOf(ctx, s.db.R, i.ID, h); err != nil || got != nil {
-		return got, err
+	if got, storedHarness, err := s.delegAssignmentOf(ctx, s.db.R, i.ID, h); err != nil || got != nil {
+		if err != nil {
+			return nil, err
+		}
+		if cmp(storedHarness, "claude") != h {
+			if _, uerr := s.db.W.ExecContext(ctx, `UPDATE delegation_assignments
+				SET harness = ?, policy = CASE WHEN policy = 'thompson' THEN 'excluded' ELSE policy END
+				WHERE issue_id = ?`, h, i.ID); uerr != nil {
+				return nil, uerr
+			}
+			if got.Policy == "thompson" {
+				got.Policy = "excluded"
+			}
+		}
+		return got, nil
 	}
 	if i.ClaimedAt == nil || s.now().Sub(*i.ClaimedAt) > delegClaimFresh {
 		return nil, nil
@@ -855,15 +871,18 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 		i.ID, arm, policy, propensity, string(raw), risk, prepTextLen(i), via, s.nowMS(), h); err != nil {
 		return nil, err
 	}
-	return s.delegAssignmentOf(ctx, s.db.W, i.ID, h)
+	got, _, err := s.delegAssignmentOf(ctx, s.db.W, i.ID, h)
+	return got, err
 }
 
 // delegationRoundLine is what a review round's prompt adds for the task's
-// arm ("" for none, or no arm), adapted to the round's session harness.
+// arm ("" for none, no arm, or a session harness that differs from the
+// assignment's recorded harness so mismatched instructions are never mixed
+// into another harness's partition).
 func (s *Service) delegationRoundLine(ctx context.Context, issueID, sessionID int64) string {
 	h := s.delegHarnessForSession(ctx, s.db.R, sessionID, issueID)
-	got, err := s.delegAssignmentOf(ctx, s.db.R, issueID, h)
-	if err != nil || got == nil {
+	got, storedHarness, err := s.delegAssignmentOf(ctx, s.db.R, issueID, h)
+	if err != nil || got == nil || cmp(storedHarness, "claude") != h {
 		return ""
 	}
 	return delegArmRound(got.Arm, h)

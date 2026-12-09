@@ -160,8 +160,14 @@ func TestDelegationRoundLine(t *testing.T) {
 	}
 	// When sessionID is 0, delegHarnessForSession falls back to issues.claimed_by (3540.12).
 	e.exec(`UPDATE issues SET claimed_by = 'google/antigravity' WHERE id = ?`, i.ID)
+	e.exec(`UPDATE delegation_assignments SET harness = 'antigravity' WHERE issue_id = ?`, i.ID)
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); !strings.Contains(got, "fresh delegate_task on claudeAgent/claude-sonnet-5-5 (not t3_thread_send)") {
 		t.Errorf("claimed_by fallback antigravity manager: %q", got)
+	}
+	// Mismatched harness between stored assignment and round session returns "" (3569.1).
+	e.exec(`UPDATE delegation_assignments SET harness = 'claude' WHERE issue_id = ?`, i.ID)
+	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); got != "" {
+		t.Errorf("mismatched harness round line = %q, want empty", got)
 	}
 	e.exec(`UPDATE issues SET claimed_by = '' WHERE id = ?`, i.ID)
 	for _, tc := range []struct {
@@ -174,6 +180,7 @@ func TestDelegationRoundLine(t *testing.T) {
 	} {
 		ag := &Actor{User: e.me.User, Agent: tc.agent}
 		sid := e.s.EnsureCLISession(e.ctx, ag, "round-"+tc.cli, "box", tc.cli, "/work/app")
+		e.exec(`UPDATE delegation_assignments SET harness = ? WHERE issue_id = ?`, tc.cli, i.ID)
 		got := e.s.delegationRoundLine(e.ctx, i.ID, sid)
 		if !strings.Contains(got, tc.want) {
 			t.Errorf("%s manager round line missing %q: %q", tc.cli, tc.want, got)
@@ -184,7 +191,7 @@ func TestDelegationRoundLine(t *testing.T) {
 			}
 		}
 	}
-	e.exec(`UPDATE delegation_assignments SET arm = 'none' WHERE issue_id = ?`, i.ID)
+	e.exec(`UPDATE delegation_assignments SET arm = 'none', harness = '' WHERE issue_id = ?`, i.ID)
 	if got := e.s.delegationRoundLine(e.ctx, i.ID, 0); got != "" {
 		t.Errorf("none: %q", got)
 	}
@@ -588,7 +595,7 @@ func TestCLIPolledSessionReviewRoundUsesHarnessDelegationText(t *testing.T) {
 			if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := a.s.db.W.Exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at) VALUES (?, ?, 'thompson', 1)`, task.ID, tc.arm); err != nil {
+			if _, err := a.s.db.W.Exec(`INSERT INTO delegation_assignments(issue_id, arm, policy, assigned_at, harness) VALUES (?, ?, 'thompson', 1, 'antigravity')`, task.ID, tc.arm); err != nil {
 				t.Fatal(err)
 			}
 
@@ -632,5 +639,63 @@ func TestCLIPolledSessionReviewRoundUsesHarnessDelegationText(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// WP-2260 / 3569.1: when a task drawn on one harness is taken over by another
+// harness, delegationArm updates the recorded harness and excludes the task
+// from thompson estimates so per-harness partitions never mix treatments.
+func TestDelegationCrossHarnessTakeoverExcludesEstimate(t *testing.T) {
+	e := newPolEnv(t)
+	e.usageSeen()
+	cl := agentActor(e.me, "anthropic/claude-code")
+	ag := &Actor{User: e.me.User, Agent: "google/antigravity"}
+	ag.Session = e.s.EnsureCLISession(e.ctx, ag, "ag-takeover-1", "box", "antigravity", "/work/app")
+
+	// Find a task drawn as scouts or manager on Claude first.
+	var i *IssueDetail
+	var drawn *DelegationArm
+	for k := range 30 {
+		cand := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: fmt.Sprintf("Takeover %d", k)})
+		d := e.delegation(cl, cand, true)
+		if d != nil && d.Arm != delegArmNone {
+			i, drawn = cand, d
+			break
+		}
+	}
+	if i == nil {
+		t.Fatal("failed to draw a non-none arm on Claude")
+	}
+	if drawn.Policy != "thompson" {
+		t.Fatalf("initial draw policy = %q, want thompson", drawn.Policy)
+	}
+
+	// Antigravity takes over the same task.
+	taken := e.delegation(ag, i, true)
+	if taken == nil || taken.Arm != drawn.Arm || taken.Policy != "excluded" {
+		t.Fatalf("cross-harness takeover = %+v, want arm=%s policy=excluded", taken, drawn.Arm)
+	}
+	if !strings.Contains(taken.Text, "delegate_task") || strings.Contains(taken.Text, "haiku-worker") {
+		t.Fatalf("takeover text not adapted for antigravity:\n%s", taken.Text)
+	}
+	var storedPolicy, storedHarness string
+	if err := e.s.db.R.QueryRow(`SELECT policy, harness FROM delegation_assignments WHERE issue_id = ?`, i.ID).Scan(&storedPolicy, &storedHarness); err != nil {
+		t.Fatal(err)
+	}
+	if storedPolicy != "excluded" || storedHarness != "antigravity" {
+		t.Fatalf("stored row = (policy=%q, harness=%q), want (excluded, antigravity)", storedPolicy, storedHarness)
+	}
+	// Review round on the Antigravity session matches the updated stored harness.
+	if line := e.s.delegationRoundLine(e.ctx, i.ID, ag.Session); !strings.Contains(line, "delegate_task") {
+		t.Errorf("antigravity round line after takeover = %q, want delegate_task", line)
+	}
+	// Review round on a Claude session (mismatched harness) returns empty.
+	res, err := e.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, state, started_at, last_seen_at) VALUES (?, 'box', 'cl-mismatch-1', 'claude', 'anthropic/claude-code', 'working', 1, 1)`, e.me.User.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clSID, _ := res.LastInsertId()
+	if line := e.s.delegationRoundLine(e.ctx, i.ID, clSID); line != "" {
+		t.Errorf("mismatched claude round line = %q, want empty", line)
 	}
 }
