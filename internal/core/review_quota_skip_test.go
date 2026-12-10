@@ -405,6 +405,13 @@ func TestReviewQuotaStatsImpactAndMidTurnExhaustion(t *testing.T) {
 		VALUES (?,?,?,?,?,?,?,?,?)`, a.admin.User.ID, retroHour, "box", "retro-sess-1", "acme/app", "claude-sonnet-4-6", "main", 20000, 5000); err != nil {
 		t.Fatal(err)
 	}
+	// Its hours count as the retro task's while it ran on it (an agent run),
+	// not because the session's current task is the retro task (4123.1).
+	if _, err := a.s.db.W.Exec(`INSERT INTO agent_runs(issue_id, agent, user_id, started_at, ended_at, session_id)
+		SELECT ?, 'claude', ?, ?, ?, id FROM agent_sessions WHERE cli_id = 'retro-sess-1'`,
+		retro.ID, a.admin.User.ID, retroHour, retroHour+time.Hour.Milliseconds()); err != nil {
+		t.Fatal(err)
+	}
 
 	// 4. Test active Claude session hitting 100% mid-turn via RecordQuota + post-reset usage & efficacy.
 	exhaustTime := now.Add(30 * time.Minute)
