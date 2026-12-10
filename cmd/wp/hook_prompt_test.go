@@ -133,7 +133,7 @@ func TestStopHookForwardsSubagentAndRunnerFlags(t *testing.T) {
 	}
 }
 
-func TestHookNoPromptsFlagsDelegatedAndReadOnlyWithoutLeakingText(t *testing.T) {
+func TestHookNoPromptsFlagsDelegatedWithoutLeakingText(t *testing.T) {
 	dropEnv(t)
 	ds := &dropServer{}
 	ds.start(t)
@@ -144,10 +144,12 @@ func TestHookNoPromptsFlagsDelegatedAndReadOnlyWithoutLeakingText(t *testing.T) 
 		t.Fatalf("delegated --no-prompts: %+v", ev)
 	}
 
+	// A reviewer brief a person typed is the person's turn: only T3's header,
+	// not the prompt's wording, marks a prompt as another agent's.
 	persona := "Break what you are given. You are read-only, secret details."
 	ev = promptEvent(t, ds, persona, true)
-	if ev.Prompt != "" || !ev.PromptWithheld || !ev.NonHumanPrompt {
-		t.Fatalf("read-only persona --no-prompts: %+v", ev)
+	if ev.Prompt != "" || !ev.PromptWithheld || ev.NonHumanPrompt {
+		t.Fatalf("typed reviewer brief --no-prompts: %+v", ev)
 	}
 
 	ev = promptEvent(t, ds, "my regular secret question", true)

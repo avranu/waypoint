@@ -353,16 +353,48 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 - The ` + "`ship_transcript_test.go`" + ` tests were not run.
 - The ` + "`prAuditAtHead`" + ` interaction was not checked.`
 
-	t.Run("wp-r-650 report from a reviewer subagent does not file", func(t *testing.T) {
+	// WP:R-650 came from a T3 Code thread another agent's thread asked to act
+	// as its reviewer: its one prompt carried T3's delegation header, the
+	// session compacted, a background task's notification woke it, and its
+	// main-thread Stop (no agent_id, no agent_type) ended on the report.
+	t.Run("wp-r-650 report from a T3-delegated reviewer thread does not file", func(t *testing.T) {
+		r := newReqEnv(t)
+		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
+		ag := agentActor(r.ana, "anthropic/claude-code")
+		delegated := `[T3 Code: the agent in T3 thread "mcp:b6b5c788-d221-4e19-adb6-d75fac18c230" sent this message, not the user.]` + "\n\nAct as the review sub-agent for this task.\n\nPerform a strict adversarial code review of the uncommitted WP-1936 changes."
+		for _, ev := range []HookEvent{
+			hook("box", "r650", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = delegated; h.Title = "WP-1936 review" }),
+			hook("box", "r650", "PostCompact", nil),
+			hook("box", "r650", "UserPromptSubmit", func(h *HookEvent) {
+				h.Prompt = "<task-notification>\n<status>completed</status>\n</task-notification>"
+			}),
+			hook("box", "r650", "Stop", func(h *HookEvent) { h.LastMessage = wpR650Report }),
+		} {
+			tick(time.Second)
+			if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{ev}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := r.requests("all"); len(got) != 0 {
+			t.Fatalf("delegated reviewer report filed %d requests: %+v", len(got), got[0])
+		}
+	})
+
+	// A session a person prompted is the person's, whoever wrote the report
+	// it ends on: whether its closing sentence asks them something is the
+	// text detector's call (main's isAsk; WP-2309 replaces the guess).
+	t.Run("report a person's session ends on is left to the text detector", func(t *testing.T) {
 		r := newReqEnv(t)
 		ag := agentActor(r.ana, "anthropic/claude-code")
 		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
-			hook("box", "r650", "Stop", func(h *HookEvent) { h.AgentID = "sub-r650"; h.LastMessage = wpR650Report }),
+			hook("box", "relay", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = "Have a subagent review the diff" }),
+			hook("box", "relay", "Stop", func(h *HookEvent) { h.LastMessage = wpR650Report }),
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if got := r.requests("all"); len(got) != 0 {
-			t.Fatalf("reviewer subagent report filed %d requests: %+v", len(got), got[0])
+		_, ok := trailingQuestion(wpR650Report)
+		if got := r.requests("all"); (len(got) == 1) != ok {
+			t.Fatalf("person's session filed %d requests; trailingQuestion says %v", len(got), ok)
 		}
 	})
 
@@ -398,30 +430,26 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		}
 	})
 
-	t.Run("dedicated review session title does not file even with withheld prompts", func(t *testing.T) {
+	t.Run("review-sounding title decides nothing, a withheld delegated prompt skips", func(t *testing.T) {
 		r := newReqEnv(t)
 		ag := agentActor(r.ana, "anthropic/claude-code")
-		for i, title := range []string{
-			"Adversarial review WP-1936 (Claude Sonnet 5.5)",
-			"WP-1936 Adversarial review",
-			"Adversarial PR review #42",
-			"Read-only review of WP-1936",
-			"Read-only audit of WP-1936",
-			"Code reviewer for WP-2280",
-		} {
-			sid := "rev-" + string(rune('a'+i))
+		for _, c := range []struct {
+			sid       string
+			delegated bool
+		}{{"rev-person", false}, {"rev-agent", true}} {
 			if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
-				hook("box", sid, "UserPromptSubmit", func(h *HookEvent) {
-					h.Title = title
+				hook("box", c.sid, "UserPromptSubmit", func(h *HookEvent) {
+					h.Title = "Adversarial review WP-1936 (Claude Sonnet 5.5)"
 					h.PromptWithheld = true
+					h.NonHumanPrompt = c.delegated
 				}),
-				hook("box", sid, "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+				hook("box", c.sid, "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
 			}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if got := r.requests("all"); len(got) != 0 {
-			t.Fatalf("review-titled session filed %d requests: %+v", len(got), got[0])
+		if got := r.requests("all"); len(got) != 1 {
+			t.Fatalf("review-titled sessions filed %d requests, want 1 (the person's)", len(got))
 		}
 	})
 
@@ -451,7 +479,7 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		}
 	})
 
-	t.Run("delegated agent turn and read-only persona skip even after task notification, human takeover files again", func(t *testing.T) {
+	t.Run("delegated agent turn skips even after task notification, human takeover files again", func(t *testing.T) {
 		r := newReqEnv(t)
 		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
 		ag := agentActor(r.ana, "anthropic/claude-code")
@@ -496,58 +524,34 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		}
 	})
 
-	t.Run("persona brief past 500 chars skips, quoted persona in a person's prompt files", func(t *testing.T) {
+	t.Run("reviewer brief a person typed files, as does a turn woken by a task notification", func(t *testing.T) {
 		r := newReqEnv(t)
 		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
 		ag := agentActor(r.ana, "anthropic/claude-code")
 
-		longReview := "Break what you are given. You are read-only, and you are not here to help it succeed. " + strings.Repeat("Context sentence about the diff. ", 25)
-		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
-			hook("box", "ro-1", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = longReview }),
-			hook("box", "ro-1", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if got := r.requests("all"); len(got) != 0 {
-			t.Fatalf("read-only persona prompt filed %d requests: %+v", len(got), got[0])
-		}
-
-		// A person asking to edit a reviewer brief quotes the persona mid-prompt;
-		// their turn is still theirs.
-		tick(time.Second)
-		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
-			hook("box", "quote-1", "UserPromptSubmit", func(h *HookEvent) {
-				h.Prompt = "Update the review agent. Its brief should be:\nYou are a read-only code reviewer."
-			}),
-			hook("box", "quote-1", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if got := r.requests("open"); len(got) != 1 {
-			t.Fatalf("person quoting a persona filed %d requests, want 1", len(got))
+		// Nothing but T3's header says another agent sent a prompt: a person who
+		// pastes the adversarial-review brief reads what the session ends on.
+		for i, prompt := range []string{
+			"Break what you are given. You are read-only, and you are not here to help it succeed.",
+			"<t3_code_instructions>\nMode: Default\n</t3_code_instructions>\n\n<user_request>\nYou are a read-only code reviewer.",
+			"Investigate why CI fails. You are read-only for this session.",
+		} {
+			tick(time.Second)
+			sid := "typed-" + string(rune('a'+i))
+			if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+				hook("box", sid, "UserPromptSubmit", func(h *HookEvent) { h.Prompt = prompt }),
+				hook("box", sid, "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.requests("open"); len(got) != i+1 {
+				t.Fatalf("person's prompt %q: %d requests open, want %d", prompt, len(got), i+1)
+			}
 		}
 
-		// A human telling an interactive session to stay read-only still gets
-		// legitimate questions filed.
 		tick(time.Second)
 		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
-			hook("box", "hum-ro", "UserPromptSubmit", func(h *HookEvent) {
-				h.Prompt = "Investigate why CI fails. You are read-only for this session."
-			}),
-			hook("box", "hum-ro", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if got := r.requests("open"); len(got) != 2 {
-			t.Fatalf("interactive read-only human session filed %d requests, want 2", len(got))
-		}
-
-		// A normal human turn woken by a background task notification still files.
-		tick(time.Second)
-		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
-			hook("box", "hum-1", "UserPromptSubmit", func(h *HookEvent) {
-				h.Prompt = `Fix WP-2280: when a prompt says "You are read-only", do not auto-file`
-			}),
+			hook("box", "hum-1", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = "Fix WP-2280" }),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -563,8 +567,42 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if got := r.requests("open"); len(got) != 3 {
-			t.Fatalf("human turn after task-notification filed %d requests, want 3", len(got))
+		if got := r.requests("open"); len(got) != 4 {
+			t.Fatalf("human turn after task-notification: %d requests open, want 4", len(got))
+		}
+	})
+
+	t.Run("delegated prompt trimmed from the timeline still skips by the session's last prompt", func(t *testing.T) {
+		r := newReqEnv(t)
+		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
+		ag := agentActor(r.ana, "anthropic/claude-code")
+		delegated := `[T3 Code: the agent in T3 thread "31c33355-1851-45ba-ae58-941464e206dc" sent this message, not the user.]` + "\n\nReview WP-1936"
+		res, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "trim-1", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = delegated }),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.s.write(r.ctx, r.ana, func(t *tx) error {
+			_, err := t.ExecContext(r.ctx, `DELETE FROM session_events WHERE session_id = ? AND kind = 'prompt'`, res.Session)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tick(time.Second)
+		if err := r.s.write(r.ctx, r.ana, func(t *tx) error {
+			return sInsertPrompt(r.ctx, t, res.Session, KeepWarmMark, TypedKeepWarm, r.clockNow().UnixMilli())
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "trim-1", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.requests("all"); len(got) != 0 {
+			t.Fatalf("delegated turn with trimmed prompt filed %d requests: %+v", len(got), got[0])
 		}
 	})
 
@@ -668,7 +706,7 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		}
 	})
 
-	t.Run("keep-warm ping after delegated prompt stays skipped, expanded personas and ACP wrapper skip", func(t *testing.T) {
+	t.Run("keep-warm ping after an ACP-wrapped delegated prompt stays skipped", func(t *testing.T) {
 		r := newReqEnv(t)
 		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
 		ag := agentActor(r.ana, "anthropic/claude-code")
@@ -695,21 +733,8 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		for i, prompt := range []string{
-			"You are an adversarial, read-only reviewer. Inspect the diff.",
-			"Break what you are given. You are read-only, and you are not here to help it succeed.",
-			"**You are a read-only code reviewer.**",
-		} {
-			sid := "pers-" + string(rune('a'+i))
-			if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
-				hook("box", sid, "UserPromptSubmit", func(h *HookEvent) { h.Prompt = prompt }),
-				hook("box", sid, "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
 		if got := r.requests("all"); len(got) != 0 {
-			t.Fatalf("keep-warm/persona turns filed %d requests: %+v", len(got), got[0])
+			t.Fatalf("keep-warm turn after ACP-wrapped delegation filed %d requests: %+v", len(got), got[0])
 		}
 	})
 }
@@ -719,17 +744,19 @@ func sInsertPrompt(ctx context.Context, t *tx, sid int64, detail, typed string, 
 	return err
 }
 
-func TestIsDelegatedOrReadOnlyPromptOpeningOnly(t *testing.T) {
+func TestIsDelegatedPrompt(t *testing.T) {
+	const header = `[T3 Code: the agent in T3 thread "31c33355-1851-45ba-ae58-941464e206dc" sent this message, not the user.]`
 	for prompt, want := range map[string]bool{
-		"You are a read-only code reviewer. Inspect the diff.":                                  true,
-		"- **You are a read-only code reviewer.**":                                              true,
-		"Break what you are given. You are read-only, and you are not here to help it succeed.": true,
-		"Edit the agent file so it starts with:\nYou are a read-only code reviewer.":            false,
-		"Update the review agent. You are a read-only code reviewer is the line to keep.":       false,
-		"Investigate why CI fails. You are read-only for this session.":                         false,
+		header + "\n\nReview WP-1936": true,
+		"<t3_code_instructions>\nMode: Default\n</t3_code_instructions>\n\n<user_request>\n" + header + "\n\nReview WP-2280":   true,
+		"<t3_code_instructions> Mode: Default </t3_code_instructions> <user_request> " + header:                                true,
+		"You are a read-only code reviewer. Inspect the diff.":                                                                 false,
+		"Break what you are given. You are read-only, and you are not here to help it succeed.":                                false,
+		"<t3_code_instructions>\nMode: Default\n</t3_code_instructions>\n\n<user_request>\nYou are a read-only code reviewer.": false,
+		"": false,
 	} {
-		if got := IsDelegatedOrReadOnlyPrompt(prompt); got != want {
-			t.Errorf("IsDelegatedOrReadOnlyPrompt(%q) = %v, want %v", prompt, got, want)
+		if got := IsDelegatedPrompt(prompt); got != want {
+			t.Errorf("IsDelegatedPrompt(%q) = %v, want %v", prompt, got, want)
 		}
 	}
 }

@@ -143,7 +143,7 @@ type HookEvent struct {
 	// It is recorded as a prompt with no text and counted (WP-1470).
 	PromptWithheld bool `json:"prompt_withheld,omitempty"`
 	// NonHumanPrompt: UserPromptSubmit under --no-prompts whose withheld text
-	// matched a delegated agent header or read-only reviewer persona locally.
+	// carried T3 Code's delegated-agent header (core.IsDelegatedPrompt).
 	NonHumanPrompt bool   `json:"non_human_prompt,omitempty"`
 	Title          string `json:"title,omitempty"`
 

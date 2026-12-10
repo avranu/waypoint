@@ -680,7 +680,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		ev.Prompt, _, _ = redactTextCounted(ev.Prompt, []string{c.token()})
 		if noPrompts && ev.Prompt == "" && p != "" {
 			ev.PromptWithheld = true
-			ev.NonHumanPrompt = core.IsDelegatedOrReadOnlyPrompt(p)
+			ev.NonHumanPrompt = core.IsDelegatedPrompt(p)
 		}
 		ev.Title = in.SessionTitle
 	case "PostCompact":
