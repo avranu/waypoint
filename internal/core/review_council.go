@@ -351,11 +351,11 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 	}
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
 
-	claudeQuotaWhy, _ := s.claudeReviewerQuotaBlocked(ctx, st)
+	// A sibling is beside the round's own audit, never its last resort, so
+	// it draws on no paused Claude pool (claudeGate.beside).
+	gate := s.claudeGateFor(ctx, st)
 	filterCouncilChain := func(chain []AgentModel) ([]AgentModel, bool) {
-		if claudeQuotaWhy != "" {
-			chain = withoutClaudeModels(chain)
-		}
+		chain = gate.beside(chain)
 		if len(chain) == 0 {
 			return nil, false
 		}
@@ -501,7 +501,7 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 		maxGW = GatewayTasksInFlight
 	}
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
-	claudeQuotaWhy, _ := s.claudeReviewerQuotaBlocked(ctx, st)
+	gate := s.claudeGateFor(ctx, st)
 
 	var out []missingCouncilFamily
 	for _, rawFam := range mm.Families {
@@ -515,17 +515,15 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 			continue
 		}
 		rawChain, usesGW := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
-		chain := rawChain
-		claudeFiltered := false
-		if claudeQuotaWhy != "" {
-			chain = withoutClaudeModels(rawChain)
-			claudeFiltered = len(rawChain) > 0 && len(chain) == 0
+		chain := gate.beside(rawChain)
+		claudeFiltered := len(rawChain) > 0 && len(chain) == 0
+		if len(chain) != len(rawChain) {
 			usesGW = len(chain) > 0 && chain[0].CLI == GatewayCLI
 		}
 		var reason string
 		switch {
 		case claudeFiltered:
-			reason = fmt.Sprintf("%s council audit skipped: claude quota paused (%s)", fam, claudeQuotaWhy)
+			reason = fmt.Sprintf("%s council audit skipped: claude quota paused (%s)", fam, gate.why)
 		case len(chain) == 0:
 			reason = fmt.Sprintf("%s council audit skipped: no runnable model target", fam)
 		case usesGW:

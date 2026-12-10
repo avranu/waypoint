@@ -1874,14 +1874,16 @@ func (s *Service) branchCleanAfter(ctx context.Context, roundID int64, repo, bra
 	return false
 }
 
-// branchReviewedAfter reports whether a review ran on (repo, branch) in a
-// round after roundID: a running or done round that has a review by the
-// same test the ship gate applies (reviewFacts, roundIn.reviewed), findings
-// or not. A quota_unreviewed block says only that no review ran, so this is
-// what lifts it. What a review found is for the cap and post-check blocks.
-// A round's state alone doesn't say this: a round can end done with a
-// failed audit and no report, and a running round can already hold a
-// finished review that is being shipped.
+// branchReviewedAfter reports whether a round after roundID on (repo,
+// branch), running or done, has a review the ship gate would open a pull
+// request on: decideOpens over its reviewFacts, so a review that read
+// something (roundIn.reviewed) with none of its findings left undecided.
+// That is what lifts a quota_unreviewed block, which a review with
+// undecided findings must not: the arm it grants is not checked again, and
+// the round's findings don't hold the pull request's merge. A round's state
+// alone doesn't say this: a round can end done with a failed audit and no
+// report, or with its findings undecided, and a running round can already
+// hold a settled review that is being shipped.
 func (s *Service) branchReviewedAfter(ctx context.Context, roundID int64, repo, branch string) (bool, error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM work_log
 		WHERE id > ? AND kind = 'review' AND state IN (?, ?) AND before_pr != '' AND json_valid(before_pr)
@@ -1912,7 +1914,7 @@ func (s *Service) branchReviewedAfter(ctx context.Context, roundID int64, repo, 
 		if err := s.reviewFacts(ctx, id, &in); err != nil {
 			return false, err
 		}
-		if in.reviewed() {
+		if decideOpens(in).Do == doShip {
 			return true, nil
 		}
 	}

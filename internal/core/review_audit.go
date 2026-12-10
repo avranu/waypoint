@@ -307,13 +307,10 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		_, err := s.writeRows(ctx, `UPDATE work_log SET audit_note = ?, updated_at = ? WHERE id = ? AND audit_note = ''`, clipText(why, 300), s.nowMS(), review.id)
 		return err
 	}
-	claudeQuotaWhy, claudeQuotaHard := s.claudeReviewerQuotaBlocked(ctx, st)
+	gate := s.claudeGateFor(ctx, st)
 	askReviewer := func() (refused string, err error) {
 		if rv != nil {
 			return "", nil
-		}
-		if claudeQuotaHard {
-			return "no Claude review could be started: Claude quota is paused (" + claudeQuotaWhy + ")", nil
 		}
 		_, err = s.auditForRound(ctx, st, review, first, reviewerAuditKey)
 		if errors.As(err, &auditRefused{}) || errors.Is(err, errNoRoundPR) {
@@ -420,7 +417,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		return reviewPlan{}, err
 	}
 	otherBar := stakes.barFor(reviewOtherAuditKey)
-	if otherBar != "" && claudeQuotaWhy != "" {
+	if otherBar != "" && gate.paused() {
 		otherBar = reviewFloorBar
 	}
 	tried := a.targetFamily == "" && a.Weakest == otherBar && !slices.ContainsFunc(auditModelNames(s.defaultAuditChain(ctx)), func(m string) bool { return !slices.Contains(a.Models, m) })
@@ -462,23 +459,31 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			return another(why, ours, tried)
 		}
 		patienceBase := review.createdAt
-		if claudeQuotaWhy != "" && ra.alt != "" && ra.at > patienceBase {
+		if gate.paused() && ra.alt != "" && ra.at > patienceBase {
 			patienceBase = ra.at
 		}
 		patience := patienceBase + reviewAuditPatience.Milliseconds()
 		odds := s.auditLandingChance(ctx, a, job, patience, now)
 		sameAsReviewer := strings.EqualFold(auditActiveModel(a), auditModelName(stakes.reviewer()))
-		// When Claude quota is paused and there is no off-Claude :other route left,
-		// do not bail out early on odds.unlikely(): let the running audit have its
-		// full patience window instead of dropping it seconds after launch.
-		// The person's named reviewer, kept under a pause that isn't hard
-		// (namedReviewerStands), is not swapped for an off-Claude audit.
-		hasOffClaudeOther := claudeQuotaWhy != "" && !namedReviewerStands(lim, claudeQuotaHard) &&
-			otherBar == reviewFloorBar && a.Weakest != reviewFloorBar && ra.alt == ""
-		skipUnlikely := claudeQuotaWhy != "" && !hasOffClaudeOther
-		if rv == nil && !sameAsReviewer && (now >= patience || (!skipUnlikely && odds.unlikely())) {
-			// Off Claude is tried first, whether or not Claude is a last resort.
-			if hasOffClaudeOther {
+		// Under a Claude quota pause (claudeGate) an audit that runs long
+		// never brings in a Claude reviewer while a route off Claude is left:
+		//   - the round's audit is the person's named reviewer: it stands
+		//     and is waited for like the reviewer's own model (sameAsReviewer)
+		//     until reviewAuditWait or a queue fault hands the round to its
+		//     :other audit, which goes off Claude;
+		//   - else an off-Claude :other audit at the floor bar replaces it,
+		//     if the audits' own models have one off Claude it hasn't tried;
+		//   - else the Claude reviewer, as the last resort (askReviewer
+		//     refuses it under a hard pause).
+		// With no off-Claude route left the running audit keeps its full
+		// patience instead of being dropped on odds.unlikely().
+		heldNamed := gate.paused() && isNamedAudit(lim, a, ra.alt)
+		offClaudeOther := gate.paused() && !heldNamed && otherBar == reviewFloorBar && a.Weakest != reviewFloorBar && ra.alt == "" &&
+			len(withoutClaudeModels(s.defaultAuditChain(ctx))) > 0
+		skipUnlikely := gate.paused() && !offClaudeOther
+		waitOnIt := sameAsReviewer || heldNamed
+		if rv == nil && !waitOnIt && (now >= patience || (!skipUnlikely && odds.unlikely())) {
+			if offClaudeOther {
 				return another(fmt.Sprintf("%s audit #%d %s while Claude quota is paused; trying an off-Claude audit at the floor bar",
 					upperFirst(who), a.ID, odds.late(now, patience)), false, false)
 			}
@@ -508,7 +513,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			what = "waiting for"
 		}
 		if rv == nil {
-			if sameAsReviewer {
+			if waitOnIt {
 				if now >= patience {
 					if promoted, waitCouncil, perr := s.promoteFinishedCouncilSibling(ctx, st, review, first, ra.at, now); perr != nil {
 						return reviewPlan{}, perr
@@ -519,14 +524,25 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 					}
 				}
 				// The primary audit is already running the reviewer's own model
-				// (e.g. claude/sonnet); keep waiting on it without spawning a
+				// (e.g. claude/sonnet), or is the person's named reviewer under
+				// a Claude quota pause; keep waiting on it without spawning a
 				// duplicate reviewer or abandoning it for self-review at
 				// patience (reviewAuditWait and auditQueueFault bound stuck
 				// runs, matching reviewerFault for beside-it reviewers).
+				if !sameAsReviewer {
+					return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d (the reviewer named for the project) before the adversarial review of %s; no Claude review starts beside it while Claude quota is paused (%s)",
+						what, who, a.ID, review.label(), gate.why)}, nil
+				}
 				return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d (%s) before the adversarial review of %s",
 					what, who, a.ID, stakes.reviewerName(), review.label())}, nil
 			}
 			then := "a " + stakes.reviewerName() + " in a new session starts beside it"
+			switch {
+			case offClaudeOther:
+				then = "an audit off Claude takes its place (Claude quota is paused: " + gate.why + ")"
+			case gate.hard:
+				then = "the session reviews it itself, since no Claude review can start while Claude quota is paused (" + gate.why + ")"
+			}
 			wait := fmt.Sprintf("%s %s audit #%d before the adversarial review of %s; %s in %s, or sooner once the audit likely won't end by then",
 				what, who, a.ID, review.label(), then, ShortDuration(time.Duration(patience-now)*time.Millisecond))
 			if odds.known {
@@ -958,56 +974,93 @@ func (s *Service) reviewerFault(ctx context.Context, rv *CodeAudit, since, now i
 	return s.auditQueueFault(ctx, rv, job, since, now, "the "+strings.TrimSuffix(reviewerLabel(rv), fmt.Sprintf(" #%d", rv.ID))+"'s"), nil
 }
 
-// claudeReviewerQuotaBlocked returns the active pause reason when Claude
-// Code's own quota pool is blocked by a runaway pause, 100% exhaustion, or a
-// long (>30m) ceiling pause — so review rounds prefer an off-Claude OpenLLMs
-// audit at reviewFloorBar instead of spawning a Claude Code audit session
-// (WP-1380). Brief (<=30m) pauses or ahead-of-pace limits return "" so a
-// round does not permanently write off Claude over a transient wait.
+// claudeGate is a review round's one reading of Claude Code's quota pool
+// (WP-1380), and the one rule every place a round picks a model applies to
+// it (auditForRound for the round's audit, its :other audit and its Claude
+// reviewer; planReview when its audit runs long; the council's siblings):
 //
-// hard says Claude isn't to be used at all. A pause that isn't hard (a
-// reserve ceiling that wouldn't stop the session itself being prompted,
-// reviewPromptBlocked) leaves Claude as the last resort: with no off-Claude
-// route, the session would review its own work on the same quota.
-func (s *Service) claudeReviewerQuotaBlocked(ctx context.Context, st *stepRow) (why string, hard bool) {
+//   - why is the pause that keeps Claude from being used freely: a runaway
+//     pause, 100% exhaustion, or a ceiling that clears in more than
+//     maxReviewQuotaWait. A brief pause or an ahead-of-pace limit is ""
+//     so a round doesn't write Claude off over a short wait.
+//   - Under it, off Claude goes first: no audit draws on Claude while a
+//     model off it can still take the review.
+//   - hard says Claude isn't to be used at all (the session itself couldn't
+//     be prompted, reviewPromptBlocked). A pause that isn't hard leaves
+//     Claude as the last resort: with nothing off Claude, the session would
+//     otherwise review its own work on the same quota.
+type claudeGate struct {
+	why  string
+	hard bool
+}
+
+func (g claudeGate) paused() bool { return g.why != "" }
+
+// chain is what an audit the round's review rests on may run of c: under a
+// pause, its models off Claude while any are left; with none, c as the last
+// resort under a pause that isn't hard, and nothing (ok false) under a hard
+// one.
+func (g claudeGate) chain(c []AgentModel) (_ []AgentModel, ok bool) {
+	if !g.paused() {
+		return c, true
+	}
+	if off := withoutClaudeModels(c); len(off) > 0 {
+		return off, true
+	}
+	return c, !g.hard && len(c) > 0
+}
+
+// beside is what an audit beside the round's own (a council sibling) may run
+// of c: never Claude under a pause, hard or not. It is never the last resort:
+// the round's own audit and its reviewer are.
+func (g claudeGate) beside(c []AgentModel) []AgentModel {
+	if !g.paused() {
+		return c
+	}
+	return withoutClaudeModels(c)
+}
+
+// refused is the error auditForRound gives when the gate leaves nothing.
+func (g claudeGate) refused() error {
+	return auditRefused{fmt.Errorf("claude quota is paused (%s)", g.why)}
+}
+
+// claudeGateFor reads the Claude quota gate for st's round (claudeGate).
+func (s *Service) claudeGateFor(ctx context.Context, st *stepRow) claudeGate {
 	on, lim, err := s.autopilotFor(ctx, s.db.R, st.userID, st.projectID)
 	if err != nil {
 		s.log.WarnContext(ctx, "review round: read the limits for the Claude quota gate", "step", st.id, "err", err)
-		return "", false
+		return claudeGate{}
 	}
 	m, err := s.autopilotMeterForPool(ctx, st.userID, QuotaPoolClaude)
 	if err != nil {
 		s.log.WarnContext(ctx, "review round: read the Claude quota", "step", st.id, "err", err)
-		return "", false
+		return claudeGate{}
 	}
 	now := s.now()
 	why, recheck := autopilotPaused(m, lim, now)
 	if why == "" || pauseReason(why) == PauseWeek {
-		return "", false
+		return claudeGate{}
 	}
 	if !isRunawayPause(pauseReason(why)) && !quotaExhausted(m, why) && (recheck.IsZero() || recheck.Sub(now) <= maxReviewQuotaWait) {
-		return "", false
+		return claudeGate{}
 	}
 	var x *AgentSession
 	if st.sessionID != 0 {
 		x = &AgentSession{ID: st.sessionID}
 	}
-	return why, s.reviewPromptBlocked(ctx, st, x, on, m, why)
+	return claudeGate{why: why, hard: s.reviewPromptBlocked(ctx, st, x, on, m, why)}
 }
 
-// namedReviewerStands says whether the reviewer the person named
-// (review_model) stays the round's audit under a Claude quota pause: it does
-// unless the pause is hard (claudeReviewerQuotaBlocked). Both places the
-// gate acts on the round's audit ask it: auditForRound keeps the named model
-// in its chain, and planReview doesn't replace it with an off-Claude audit
-// once it runs long.
-func namedReviewerStands(lim AutopilotLimits, hard bool) bool {
-	_, named := lim.namedReviewModel()
-	return named && !hard
+// isNamedAudit says whether a, the round's audit, is the reviewer the person
+// named (review_model): auditForRound asked for it alone, as the round's
+// first audit (not its :other one).
+func isNamedAudit(lim AutopilotLimits, a *CodeAudit, alt string) bool {
+	named, ok := lim.namedReviewModel()
+	return ok && alt == "" && a != nil && len(a.Models) == 1 && strings.EqualFold(a.Models[0], auditModelName(named))
 }
 
-// withoutClaudeModels strips Claude CLI models from chain when Claude quota is
-// blocked so off-Claude audits never draw from the paused Claude pool.
+// withoutClaudeModels is chain without its Claude Code models.
 func withoutClaudeModels(chain []AgentModel) []AgentModel {
 	out := make([]AgentModel, 0, len(chain))
 	for _, m := range chain {
@@ -1394,9 +1447,9 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	if err != nil {
 		return 0, err
 	}
-	claudeQuotaWhy, claudeQuotaHard := s.claudeReviewerQuotaBlocked(ctx, st)
+	gate := s.claudeGateFor(ctx, st)
 	bar := stakes.barFor(key)
-	if key == reviewOtherAuditKey && bar != "" && claudeQuotaWhy != "" {
+	if key == reviewOtherAuditKey && bar != "" && gate.paused() {
 		bar = reviewFloorBar
 	}
 	if key != reviewerAuditKey {
@@ -1414,6 +1467,15 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 		return 0, err
 	}
 	named, isNamed := lim.namedReviewModel()
+	if isNamed && key == reviewAuditKey {
+		// The person's named reviewer stands unless the gate leaves it
+		// nothing (a Claude model under a hard pause): then the round's
+		// audit is the audits' own models, off Claude, as if none were named.
+		if _, ok := gate.chain([]AgentModel{named}); !ok {
+			s.log.Info("review round: the person's named reviewer can't run under the Claude quota pause", "round", review.id, "model", auditModelName(named), "why", gate.why)
+			isNamed = false
+		}
+	}
 	switch {
 	case key == reviewerAuditKey:
 		in.chain, in.weakest = []AgentModel{stakes.reviewer()}, ""
@@ -1432,17 +1494,15 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 			_, _, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, repo, model, nil)
 		}
 	}
+	// The Claude quota gate holds for every key alike (claudeGate.chain):
+	// a named or reviewer chain of one Claude model is kept as the last
+	// resort or refused, a longer one goes off Claude.
 	filterOffClaude := func() error {
-		if key == reviewerAuditKey || claudeQuotaWhy == "" || key == reviewAuditKey && namedReviewerStands(lim, claudeQuotaHard) {
-			return nil
+		chain, ok := gate.chain(in.chain)
+		if !ok {
+			return gate.refused()
 		}
-		off := withoutClaudeModels(in.chain)
-		switch {
-		case len(off) > 0:
-			in.chain = off
-		case claudeQuotaHard:
-			return auditRefused{fmt.Errorf("claude quota is paused (%s)", claudeQuotaWhy)}
-		}
+		in.chain = chain
 		return nil
 	}
 	if b != nil {

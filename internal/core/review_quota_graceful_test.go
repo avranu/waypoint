@@ -622,6 +622,16 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		if claudeAudits != 0 {
 			t.Fatalf("started %d claude/* audits while Claude quota was 100%% exhausted", claudeAudits)
 		}
+		// The named reviewer can't run, so the round's audit is the audits'
+		// own models off Claude, not the session reviewing its own work.
+		var models string
+		if err := a.s.db.R.QueryRow(`SELECT coalesce(a.models, '') FROM work_log w JOIN code_audits a ON a.id = w.audit_id WHERE w.id = ?`,
+			a.step().reviewID.Int64).Scan(&models); err != nil {
+			t.Fatalf("the round has no audit off Claude: %v", err)
+		}
+		if models == "" || strings.Contains(models, "claude") {
+			t.Fatalf("round audit models = %q, want the audits' own models off Claude", models)
+		}
 	})
 
 	t.Run("SessionWorking Claude session waiting in wp ship releases on >30m quota block", func(t *testing.T) {
@@ -788,10 +798,12 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		}
 	})
 
-	// Whether a later round lifts quota_unreviewed is whether it has a review
-	// (roundIn.reviewed), not its state: a done round with no review keeps the
-	// block, a running round whose review is done lifts it (audit #4040).
-	t.Run("only a later round with a review lifts quota_unreviewed", func(t *testing.T) {
+	// Whether a later round lifts quota_unreviewed is whether the ship gate
+	// would open on its review (decideOpens: reviewed, nothing undecided),
+	// not its state: a done round with no review keeps the block, a running
+	// round whose review is settled lifts it (audit #4040), and one whose
+	// findings are still undecided, running or done, doesn't (audit #4060.2).
+	t.Run("only a later round with a settled review lifts quota_unreviewed", func(t *testing.T) {
 		a, _, _ := firstEnv(t)
 		now := a.clockNow().UnixMilli()
 		round := func(state, branch string) int64 {
@@ -801,6 +813,13 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		audit := func(status, attempts string) int64 {
 			return a.exec2(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, owner_id, purpose, paths, exclude, min_severity, attempts, created_at)
 				VALUES (?, (SELECT min(id) FROM forges), 'owner/repo', 'branch', 'b', ?, ?, ?, '[]', '[]', '', ?, ?)`, a.p.ID, status, a.admin.User.ID, AuditReview, attempts, now)
+		}
+		finding := func(state string) func() int64 {
+			return func() int64 {
+				id := audit(AuditDone, `[]`)
+				a.exec2(`INSERT INTO code_audit_findings(audit_id, ordinal, title, severity, problem, state) VALUES (?, 1, 'Finding', 'critical', 'Problem', ?)`, id, state)
+				return id
+			}
 		}
 		blocked := func(branch string) int64 {
 			t.Helper()
@@ -821,6 +840,10 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 			{"failed with a done audit", "b-roundfailed", RoundFailed, func() int64 { return audit(AuditDone, `[]`) }, false},
 			{"running with a done audit", "b-running", RoundRunning, func() int64 { return audit(AuditDone, `[]`) }, true},
 			{"done with a done audit", "b-done", RoundDone, func() int64 { return audit(AuditDone, `[]`) }, true},
+			{"running with an undecided critical finding", "b-running-open", RoundRunning, finding("open"), false},
+			{"done with an undecided critical finding", "b-done-open", RoundDone, finding("open"), false},
+			{"running with its critical finding fixed", "b-running-fixed", RoundRunning, finding("fixed"), true},
+			{"done with its critical finding rejected", "b-done-rejected", RoundDone, finding("rejected"), true},
 		} {
 			q := a.exec2(`INSERT INTO work_log(kind, state, before_pr, created_at, updated_at) VALUES ('review', 'failed', ?, ?, ?)`,
 				`{"repo":"owner/repo","branch":"`+c.branch+`","quota_unreviewed":"week paused"}`, now, now)
@@ -897,7 +920,9 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 			t.Fatalf("claude audits = %d, want the named reviewer", n)
 		}
 		// Past its patience the named reviewer stays the round's audit: it
-		// is not swapped for an off-Claude :other audit (audit #4040.2).
+		// is not swapped for an off-Claude :other audit (audit #4040.2), and
+		// no Claude reviewer starts beside it on the paused pool either
+		// (audit #4060.1): it is waited for, to reviewAuditWait.
 		roundAudit := func(id int64) (aid int64, alt string) {
 			t.Helper()
 			if err := a.s.db.R.QueryRow(`SELECT coalesce(audit_id, 0), audit_alt FROM work_log WHERE id = ?`, id).Scan(&aid, &alt); err != nil {
@@ -919,6 +944,17 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		}
 		if aid != named || others != 0 || alt != "" {
 			t.Fatalf("round audit = %d (alt %q), %d :other audits; want the named reviewer #%d kept", aid, alt, others, named)
+		}
+		var reviewers int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE request_key = ?`,
+			fmt.Sprintf(reviewerAuditKey, rid)).Scan(&reviewers); err != nil {
+			t.Fatal(err)
+		}
+		if reviewers != 0 {
+			t.Fatalf("%d Claude reviewers started beside the named reviewer under the pause, want none", reviewers)
+		}
+		if d := a.step().detail; !strings.Contains(d, "the reviewer named for the project") || !strings.Contains(d, "no Claude review starts beside it") {
+			t.Fatalf("step detail = %q, want it waiting on the named reviewer", d)
 		}
 	})
 
@@ -946,4 +982,35 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 			t.Fatalf("branchUnarmedBlock = (%d, %q, %v), want round %d", got, why, err, review.id)
 		}
 	})
+}
+
+// The Claude quota gate is one rule for every place a round picks a model
+// (claudeGate): off Claude first, Claude the last resort of the round's own
+// audits under a pause that isn't hard, and never beside them (c9606).
+func TestClaudeGateOneRule(t *testing.T) {
+	claude := AgentModel{CLI: "claude", Model: "opus"}
+	off := AgentModel{CLI: GatewayCLI, Model: "audit"}
+	names := func(c []AgentModel) string { return strings.Join(auditModelNames(c), ",") }
+	for _, c := range []struct {
+		name        string
+		gate        claudeGate
+		chain       []AgentModel
+		want        string
+		ok          bool
+		besideWants string
+	}{
+		{"no pause keeps the chain", claudeGate{}, []AgentModel{claude, off}, names([]AgentModel{claude, off}), true, names([]AgentModel{claude, off})},
+		{"a pause goes off Claude first", claudeGate{why: "week"}, []AgentModel{claude, off}, names([]AgentModel{off}), true, names([]AgentModel{off})},
+		{"a soft pause keeps Claude as the last resort", claudeGate{why: "week"}, []AgentModel{claude}, names([]AgentModel{claude}), true, ""},
+		{"a hard pause refuses Claude", claudeGate{why: "week", hard: true}, []AgentModel{claude}, "", false, ""},
+		{"a hard pause still runs off Claude", claudeGate{why: "week", hard: true}, []AgentModel{claude, off}, names([]AgentModel{off}), true, names([]AgentModel{off})},
+	} {
+		got, ok := c.gate.chain(c.chain)
+		if ok != c.ok || ok && names(got) != c.want {
+			t.Errorf("%s: chain = %q, %v; want %q, %v", c.name, names(got), ok, c.want, c.ok)
+		}
+		if b := names(c.gate.beside(c.chain)); b != c.besideWants {
+			t.Errorf("%s: beside = %q, want %q", c.name, b, c.besideWants)
+		}
+	}
 }
