@@ -684,7 +684,10 @@ func (s *Service) compileTerm(ctx context.Context, actor *Actor, t wql.Term, now
 			return col + " IS NULL", nil, nil
 		}
 		d, err := ParseDate(vals[0], now)
-		if err != nil || d == nil {
+		if err != nil {
+			return "", nil, err
+		}
+		if d == nil {
 			return "", nil, invalid("can't understand date %q", vals[0])
 		}
 		return col + " " + opSQL(t.Op) + " ?", []any{*d}, nil
@@ -694,7 +697,10 @@ func (s *Service) compileTerm(ctx context.Context, actor *Actor, t wql.Term, now
 			return col + " IS NULL", nil, nil
 		}
 		d, err := ParseDate(vals[0], now)
-		if err != nil || d == nil {
+		if err != nil {
+			return "", nil, err
+		}
+		if d == nil {
 			return "", nil, invalid("can't understand date %q", vals[0])
 		}
 		day, _ := time.ParseInLocation(dateLayout, *d, loc)

@@ -55,6 +55,21 @@ export function localISO(d: Date): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
 }
 
+export const DATE_MIN = '1900-01-01'
+export const DATE_MAX = '9999-12-31'
+
+/** True for a real calendar YYYY-MM-DD date with a 4-digit year in 1900–9999. */
+export function isValidDateISO(d: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(d)
+  if (!m) return false
+  const year = Number(m[1])
+  const month = Number(m[2])
+  const day = Number(m[3])
+  if (year < 1900 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31) return false
+  const dt = new Date(Date.UTC(year, month - 1, day))
+  return dt.getUTCFullYear() === year && dt.getUTCMonth() === month - 1 && dt.getUTCDate() === day
+}
+
 export type DueState = 'overdue' | 'today' | 'soon' | 'later' | null
 
 export function dueState(due: string | null, closed = false): DueState {
