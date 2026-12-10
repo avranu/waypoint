@@ -634,7 +634,9 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		}
 	})
 
-	t.Run("waypoint typed review turn does not file", func(t *testing.T) {
+	// Autopilot's review prompt goes into the task's own writable session,
+	// which fixes what it finds, often unattended: its questions file.
+	t.Run("waypoint typed review turn files", func(t *testing.T) {
 		r := newReqEnv(t)
 		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
 		ag := agentActor(r.ana, "anthropic/claude-code")
@@ -661,12 +663,12 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if got := r.requests("all"); len(got) != 0 {
-			t.Fatalf("TypedReview turn filed %d requests: %+v", len(got), got[0])
+		if got := r.requests("open"); len(got) != 1 {
+			t.Fatalf("TypedReview turn filed %d requests, want 1", len(got))
 		}
 	})
 
-	t.Run("typed review and non-human prompt under --no-prompts do not file", func(t *testing.T) {
+	t.Run("typed review under --no-prompts files", func(t *testing.T) {
 		r := newReqEnv(t)
 		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
 		ag := agentActor(r.ana, "anthropic/claude-code")
@@ -700,13 +702,17 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if got := r.requests("all"); len(got) != 0 {
-			t.Fatalf("--no-prompts TypedReview filed %d requests: %+v", len(got), got[0])
+		if got := r.requests("open"); len(got) != 1 {
+			t.Fatalf("--no-prompts TypedReview filed %d requests, want 1", len(got))
 		}
+	})
 
-		// Withheld delegated/read-only prompt flagged via NonHumanPrompt skips,
-		// and a subsequent withheld human prompt restores auto-filing.
-		tick(time.Second)
+	// A withheld delegated prompt flagged via NonHumanPrompt skips, and a
+	// later withheld human prompt restores auto-filing.
+	t.Run("withheld non-human prompt does not file", func(t *testing.T) {
+		r := newReqEnv(t)
+		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
+		ag := agentActor(r.ana, "anthropic/claude-code")
 		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
 			hook("box", "np-del", "UserPromptSubmit", func(h *HookEvent) {
 				h.PromptWithheld = true

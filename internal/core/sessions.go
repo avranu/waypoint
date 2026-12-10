@@ -1738,10 +1738,10 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 			if err := s.sessionTimeline(ctx, t, x.ID, at, "prompt", "", 0, "", "", excerpt(ev.Prompt, sessionPromptLine), x.projectID, data); err != nil {
 				return err
 			}
-		}
-		if ev.typed != "" && (ev.Prompt != "" || ev.PromptWithheld) {
-			if _, err := t.ExecContext(ctx, `UPDATE session_events SET typed_kind = ? WHERE id = (SELECT max(id) FROM session_events WHERE session_id = ? AND kind = 'prompt')`, ev.typed, x.ID); err != nil {
-				return err
+			if ev.typed != "" {
+				if _, err := t.ExecContext(ctx, `UPDATE session_events SET typed_kind = ? WHERE id = (SELECT max(id) FROM session_events WHERE session_id = ? AND kind = 'prompt')`, ev.typed, x.ID); err != nil {
+					return err
+				}
 			}
 		}
 		if err := s.noteNamedRefs(ctx, t, x, ev.Prompt, at); err != nil {

@@ -96,11 +96,13 @@ func agentStop(ev *HookEvent) bool {
 
 // nonHumanTurn reports whether this Stop ends a turn nobody but an agent is
 // reading: a subagent's, a reviewer agent's (`claude --agent
-// adversarial-review`), a read-only runner job's, Waypoint's own review
-// prompt's, or one another agent delegated through T3 Code. Each is told by a
-// signal the harness, runner or Waypoint writes; the prose of the prompt,
-// title or closing message decides nothing here. A runner job that may write
-// is not one: nobody can type into it, so a request is how it asks.
+// adversarial-review`), a read-only runner job's, or one another agent
+// delegated through T3 Code. Each is told by a signal the harness, runner or
+// T3 writes; the prose of the prompt, title or closing message decides
+// nothing here. A runner job that may write is not one: nobody can type into
+// it, so a request is how it asks. Nor is autopilot's review prompt: it is
+// typed into the task's own coding session, which fixes what it finds, often
+// unattended, so its questions and asks file as any turn's.
 func (s *Service) nonHumanTurn(ctx context.Context, t *tx, x *AgentSession, ev *HookEvent, at int64) (bool, error) {
 	if agentStop(ev) {
 		return true, nil
@@ -125,10 +127,7 @@ func (s *Service) nonHumanTurn(ctx context.Context, t *tx, x *AgentSession, ev *
 		if typed == TypedKeepWarm || typed == TypedCompact || typed == TypedExit || isHarnessPrompt(pasteText(text)) {
 			continue
 		}
-		if typed == TypedReview || nonHuman {
-			return true, nil
-		}
-		return IsDelegatedPrompt(text), nil
+		return nonHuman || IsDelegatedPrompt(text), nil
 	}
 	if err := rows.Err(); err != nil {
 		return false, err

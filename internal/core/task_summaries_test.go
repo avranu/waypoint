@@ -211,6 +211,58 @@ func TestTaskSummarySkipsAutoFilingOnSubagentAndDelegatedStops(t *testing.T) {
 	})
 }
 
+// Autopilot types its review into the task's own session, which fixes what it
+// finds: the asks that turn ends on file, as any turn's do.
+func TestTaskSummaryFilesAsksAfterAutopilotReviewPrompt(t *testing.T) {
+	te := newTaskEnv(t, "")
+	p := te.project(te.admin, "App", "")
+	a := te.issue(te.admin, IssueInput{Project: p.Key, Title: "Reviewed", Agent: "claude"})
+	if _, err := te.s.AgentTake(te.ctx, te.ag, a.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := te.s.AgentDone(te.ctx, te.ag, a.Key, AgentDoneInput{}); err != nil {
+		t.Fatal(err)
+	}
+	started, err := te.s.SessionHook(te.ctx, te.ag, []HookEvent{hook("box", te.cli, "SessionStart", nil)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	revPrompt := "Waypoint autopilot review of " + a.Key + ": assess the findings and fix them."
+	if err := te.s.write(te.ctx, te.admin, func(t *tx) error {
+		return recordTyped(te.ctx, t, started.Session, TypedReview, revPrompt, te.clockNow().UnixMilli(), typedTTL)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	te.setClock(te.clockNow().Add(time.Second))
+	if _, err := te.s.SessionHook(te.ctx, te.ag, []HookEvent{
+		hook("box", te.cli, "UserPromptSubmit", func(h *HookEvent) { h.Prompt = revPrompt }),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	te.setClock(te.clockNow().Add(time.Minute))
+	if _, err := te.s.SessionHook(te.ctx, te.ag, []HookEvent{
+		hook("box", te.cli, "Stop", func(h *HookEvent) {
+			h.LastMessage = "Fixed two findings.\n\nWaiting on you:\n- Rotate the forge token before Friday"
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var typed string
+	if err := te.s.db.R.QueryRow(`SELECT coalesce(typed_kind, '') FROM session_events WHERE session_id = ? AND kind = 'prompt' ORDER BY id DESC LIMIT 1`, started.Session).Scan(&typed); err != nil {
+		t.Fatal(err)
+	}
+	if typed != TypedReview {
+		t.Fatalf("review prompt typed_kind = %q, want %q", typed, TypedReview)
+	}
+	var autoCount int
+	if err := te.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE source = ?`, requestAuto).Scan(&autoCount); err != nil {
+		t.Fatal(err)
+	}
+	if autoCount != 1 {
+		t.Fatalf("review turn auto-filed %d requests via summary asks, want 1", autoCount)
+	}
+}
+
 // stopWithSummary finishes a task and reports a Stop whose last message is msg.
 func stopWithSummary(t *testing.T, te *taskEnv, msg string) {
 	t.Helper()
