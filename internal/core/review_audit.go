@@ -471,7 +471,10 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		// When Claude quota is paused and there is no off-Claude :other route left,
 		// do not bail out early on odds.unlikely(): let the running audit have its
 		// full patience window instead of dropping it seconds after launch.
-		hasOffClaudeOther := claudeQuotaWhy != "" && otherBar == reviewFloorBar && a.Weakest != reviewFloorBar && ra.alt == ""
+		// The person's named reviewer, kept under a pause that isn't hard
+		// (namedReviewerStands), is not swapped for an off-Claude audit.
+		hasOffClaudeOther := claudeQuotaWhy != "" && !namedReviewerStands(lim, claudeQuotaHard) &&
+			otherBar == reviewFloorBar && a.Weakest != reviewFloorBar && ra.alt == ""
 		skipUnlikely := claudeQuotaWhy != "" && !hasOffClaudeOther
 		if rv == nil && !sameAsReviewer && (now >= patience || (!skipUnlikely && odds.unlikely())) {
 			// Off Claude is tried first, whether or not Claude is a last resort.
@@ -992,6 +995,17 @@ func (s *Service) claudeReviewerQuotaBlocked(ctx context.Context, st *stepRow) (
 	return why, s.reviewPromptBlocked(ctx, st, x, on, m, why)
 }
 
+// namedReviewerStands says whether the reviewer the person named
+// (review_model) stays the round's audit under a Claude quota pause: it does
+// unless the pause is hard (claudeReviewerQuotaBlocked). Both places the
+// gate acts on the round's audit ask it: auditForRound keeps the named model
+// in its chain, and planReview doesn't replace it with an off-Claude audit
+// once it runs long.
+func namedReviewerStands(lim AutopilotLimits, hard bool) bool {
+	_, named := lim.namedReviewModel()
+	return named && !hard
+}
+
 // withoutClaudeModels strips Claude CLI models from chain when Claude quota is
 // blocked so off-Claude audits never draw from the paused Claude pool.
 func withoutClaudeModels(chain []AgentModel) []AgentModel {
@@ -1419,8 +1433,7 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 		}
 	}
 	filterOffClaude := func() error {
-		// A reviewer the person named stands unless Claude is off altogether.
-		if key == reviewerAuditKey || claudeQuotaWhy == "" || !claudeQuotaHard && isNamed && key == reviewAuditKey {
+		if key == reviewerAuditKey || claudeQuotaWhy == "" || key == reviewAuditKey && namedReviewerStands(lim, claudeQuotaHard) {
 			return nil
 		}
 		off := withoutClaudeModels(in.chain)

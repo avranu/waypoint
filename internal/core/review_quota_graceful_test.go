@@ -2,6 +2,7 @@ package core
 
 import (
 	"database/sql"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -771,6 +772,74 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		}
 	})
 
+	// Whether a later round lifts quota_unreviewed is whether it has a review
+	// (roundIn.reviewed), not its state: a done round with no review keeps the
+	// block, a running round whose review is done lifts it (audit #4040).
+	t.Run("only a later round with a review lifts quota_unreviewed", func(t *testing.T) {
+		a, _, _ := firstEnv(t)
+		now := a.clockNow().UnixMilli()
+		round := func(state, branch string) int64 {
+			return a.exec2(`INSERT INTO work_log(kind, state, before_pr, created_at, updated_at) VALUES ('review', ?, ?, ?, ?)`,
+				state, `{"repo":"owner/repo","branch":"`+branch+`"}`, now+1, now+1)
+		}
+		audit := func(status, attempts string) int64 {
+			return a.exec2(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, owner_id, purpose, paths, exclude, min_severity, attempts, created_at)
+				VALUES (?, (SELECT min(id) FROM forges), 'owner/repo', 'branch', 'b', ?, ?, ?, '[]', '[]', '', ?, ?)`, a.p.ID, status, a.admin.User.ID, AuditReview, attempts, now)
+		}
+		blocked := func(branch string) int64 {
+			t.Helper()
+			got, _, _, err := a.s.branchUnarmedBlock(a.ctx, "owner/repo", branch, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return got
+		}
+		for _, c := range []struct {
+			name, branch, state string
+			audit               func() int64
+			lifts               bool
+		}{
+			{"done with no review", "b-none", RoundDone, func() int64 { return 0 }, false},
+			{"done with a failed audit", "b-failed", RoundDone, func() int64 { return audit(AuditFailed, `[]`) }, false},
+			{"done with an audit that read nothing", "b-nothing", RoundDone, func() int64 { return audit(AuditDone, `[{"outcome":"nothing"}]`) }, false},
+			{"failed with a done audit", "b-roundfailed", RoundFailed, func() int64 { return audit(AuditDone, `[]`) }, false},
+			{"running with a done audit", "b-running", RoundRunning, func() int64 { return audit(AuditDone, `[]`) }, true},
+			{"done with a done audit", "b-done", RoundDone, func() int64 { return audit(AuditDone, `[]`) }, true},
+		} {
+			q := a.exec2(`INSERT INTO work_log(kind, state, before_pr, created_at, updated_at) VALUES ('review', 'failed', ?, ?, ?)`,
+				`{"repo":"owner/repo","branch":"`+c.branch+`","quota_unreviewed":"week paused"}`, now, now)
+			id := round(c.state, c.branch)
+			if aid := c.audit(); aid != 0 {
+				a.exec2(`UPDATE work_log SET audit_id = ? WHERE id = ?`, aid, id)
+			}
+			want := q
+			if c.lifts {
+				want = 0
+			}
+			if got := blocked(c.branch); got != want {
+				t.Errorf("%s: branchUnarmedBlock round = %d, want %d", c.name, got, want)
+			}
+		}
+	})
+
+	t.Run("a five-hour window at 100% does not hide a longer week ceiling", func(t *testing.T) {
+		now := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
+		m := &AutopilotMeter{
+			FiveHour:     ptrOf(100.0),
+			FiveResetsAt: ptrOf(now.Add(10 * time.Minute)),
+			WeekPercent:  ptrOf(95.0),
+			WeekEven:     ptrOf(57.0),
+			WeekResetsAt: ptrOf(now.Add(72 * time.Hour)),
+		}
+		why, recheck := quotaPaused(m, waypointAutopilotDefaults(), now)
+		if pauseReason(why) != PauseWeekMax || recheck.Sub(now) <= maxReviewQuotaWait {
+			t.Fatalf("quotaPaused = (%q, %v), want the week ceiling", why, recheck)
+		}
+		if !quotaExhausted(m, why) {
+			t.Fatal("quotaExhausted = false with the five-hour window at 100%")
+		}
+	})
+
 	t.Run("a five-hour ceiling does not hide a longer week ceiling", func(t *testing.T) {
 		now := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
 		m := &AutopilotMeter{
@@ -810,6 +879,30 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		}
 		if n != 1 {
 			t.Fatalf("claude audits = %d, want the named reviewer", n)
+		}
+		// Past its patience the named reviewer stays the round's audit: it
+		// is not swapped for an off-Claude :other audit (audit #4040.2).
+		roundAudit := func(id int64) (aid int64, alt string) {
+			t.Helper()
+			if err := a.s.db.R.QueryRow(`SELECT coalesce(audit_id, 0), audit_alt FROM work_log WHERE id = ?`, id).Scan(&aid, &alt); err != nil {
+				t.Fatal(err)
+			}
+			return aid, alt
+		}
+		rid := a.step().reviewID.Int64
+		named, _ := roundAudit(rid)
+		if named == 0 {
+			t.Fatal("the round has no audit")
+		}
+		a.tick(reviewAuditPatience + time.Minute)
+		aid, alt := roundAudit(rid)
+		var others int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE request_key = ?`,
+			fmt.Sprintf(reviewOtherAuditKey, rid)).Scan(&others); err != nil {
+			t.Fatal(err)
+		}
+		if aid != named || others != 0 || alt != "" {
+			t.Fatalf("round audit = %d (alt %q), %d :other audits; want the named reviewer #%d kept", aid, alt, others, named)
 		}
 	})
 

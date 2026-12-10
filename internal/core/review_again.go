@@ -1873,6 +1873,51 @@ func (s *Service) branchCleanAfter(ctx context.Context, roundID int64, repo, bra
 	return false
 }
 
+// branchReviewedAfter reports whether a review ran on (repo, branch) in a
+// round after roundID: a running or done round that has a review by the
+// same test the ship gate applies (reviewFacts, roundIn.reviewed), findings
+// or not. A quota_unreviewed block says only that no review ran, so this is
+// what lifts it. What a review found is for the cap and post-check blocks.
+// A round's state alone doesn't say this: a round can end done with a
+// failed audit and no report, and a running round can already hold a
+// finished review that is being shipped.
+func (s *Service) branchReviewedAfter(ctx context.Context, roundID int64, repo, branch string) (bool, error) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM work_log
+		WHERE id > ? AND kind = 'review' AND state IN (?, ?) AND before_pr != '' AND json_valid(before_pr)
+			AND lower(coalesce(json_extract(before_pr, '$.repo'), '')) = lower(?)
+			AND coalesce(json_extract(before_pr, '$.branch'), '') = ?
+		ORDER BY id DESC LIMIT 20`, roundID, RoundRunning, RoundDone, repo, branch)
+	if err != nil {
+		return false, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	if err := rows.Close(); err != nil {
+		return false, err
+	}
+	for _, id := range ids {
+		var in roundIn
+		if err := s.reviewFacts(ctx, id, &in); err != nil {
+			return false, err
+		}
+		if in.reviewed() {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // branchAuditMergedElsewhere reports whether roundID's effective audit was
 // carried to a different pull request that has already merged.
 func (s *Service) branchAuditMergedElsewhere(ctx context.Context, roundID, prID int64) bool {
@@ -1955,14 +2000,8 @@ func (s *Service) branchUnarmedBlock(ctx context.Context, repo, branch string, p
 	if err != nil {
 		return 0, 0, "", err
 	}
-	// This block says no review ran, so any later round that did lifts it,
-	// findings or not: what a review found is the cap and post-check blocks'.
-	var reviewed bool
-	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log
-		WHERE id > ? AND kind = 'review' AND state = ? AND before_pr != '' AND json_valid(before_pr)
-			AND lower(coalesce(json_extract(before_pr, '$.repo'), '')) = lower(?)
-			AND coalesce(json_extract(before_pr, '$.branch'), '') = ?)`,
-		qRoundID, RoundDone, repo, branch).Scan(&reviewed); err != nil {
+	reviewed, err := s.branchReviewedAfter(ctx, qRoundID, repo, branch)
+	if err != nil {
 		return 0, 0, "", err
 	}
 	if reviewed || s.branchAuditMergedElsewhere(ctx, qRoundID, prID) {
