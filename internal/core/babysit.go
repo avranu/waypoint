@@ -118,8 +118,9 @@ type BabysitRound struct {
 	Checks      []string  `json:"checks,omitempty"`
 	Conflict    bool      `json:"conflict,omitempty"`
 	Comments    []string  `json:"comments,omitempty"`
-	Findings    []string  `json:"findings,omitempty"` // audit findings it was given (12.3), WP-355
-	To          string    `json:"to"`                 // runner, or session (handed over)
+	Findings    []string  `json:"findings,omitempty"`   // audit findings it was given (12.3), WP-355
+	ChurnHold   bool      `json:"churn_hold,omitempty"` // active Layer 1 PR churn hold when dispatched (WP-2289)
+	To          string    `json:"to"`                   // runner, or session (handed over)
 	Job         int64     `json:"job,omitempty"`
 	Why         string    `json:"why,omitempty"`         // why it was handed over
 	Recoverable bool      `json:"recoverable,omitempty"` // handed over due to runner/gate unavailability; auto-recovers once ready (WP-2152)
@@ -169,6 +170,11 @@ type BabysitRound struct {
 	// ParkedChecks are the failing checks its park was over (WP-914): their
 	// passing on the parked head, with no push, ends the park.
 	ParkedChecks []string `json:"parked_checks,omitempty"`
+	// ParkedChurn: the park was over an active Layer 1 PR churn hold alone
+	// (no failing checks, conflict, open audit findings, or merge-blocking
+	// review comments); recording an architectural diagnosis ends the park
+	// (WP-2289).
+	ParkedChurn bool `json:"parked_churn,omitempty"`
 	// WaitsOn are open requests the park waits on instead of asking a
 	// person again (WP-914): those its last round named, or the one another
 	// pull request parked over the same check waits on. Their closing is
@@ -1696,13 +1702,32 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 	if len(failed) > 0 && !conflict && ownWork == 0 && len(findings) == 0 && s.handToAuthor(ctx, b, pr, failed, timeLimitNote) {
 		return
 	}
-	if len(failed) > 0 || conflict || len(work) > 0 || len(findings) > 0 {
+	var churn *PRChurnStatus
+	churnHold := false
+	if pr.ArmedAt != nil && len(failed) == 0 && !conflict && len(work) == 0 && len(findings) == 0 && len(cancelled) == 0 {
+		var agentHeld []string
+		if len(person) > 0 {
+			agentHeld = s.heldByAgent(ctx, b, pr)
+		}
+		if len(person) == 0 || len(agentHeld) > 0 {
+			if ch := s.prChurnStatus(ctx, pr); ch != nil && ch.HoldActive && ch.Report.Tripped {
+				churn, churnHold = ch, true
+				if len(late) > 0 {
+					work = append(work, late...)
+				}
+				if len(agentHeld) > 0 {
+					work = append(work, agentHeld...)
+				}
+			}
+		}
+	}
+	if len(failed) > 0 || conflict || len(work) > 0 || len(findings) > 0 || churnHold {
 		if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
 			s.setState(ctx, b, pr, BabysitWatching, liveSessionWaitPrefix+who+" to finish pushing")
 			return
 		}
 		s.settleHandoffs(ctx, b, pr, handoffFellBack)
-		s.babysitRound(ctx, b, pr, failed, conflict, work, findings)
+		s.babysitRoundWithChurn(ctx, b, pr, failed, conflict, work, findings, nil, churn)
 		return
 	}
 	// No round is about to move the head: the footprint check starts now,
@@ -1744,7 +1769,9 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 			s.setState(ctx, b, pr, BabysitWatching, "waiting to join the merge line for "+cmp(pr.BaseRef, "its base")+": "+why)
 			return
 		}
-		if b.State == BabysitNeedsPerson && strings.HasPrefix(b.Wait, noCIRunWait) {
+		// A lifted park, such as one a churn diagnosis ended (WP-2289),
+		// leaves its state behind: nothing here waits any more.
+		if b.State == BabysitResting || b.State == BabysitNeedsPerson {
 			s.setState(ctx, b, pr, BabysitWatching, "in the merge line for "+cmp(pr.BaseRef, "its base"))
 		}
 		s.joinLine(ctx, pr)
@@ -1985,6 +2012,10 @@ func (s *Service) babysitRound(ctx context.Context, b *Babysit, pr *PullRequest,
 // forced isn't nil: the watchdog sends the assessor to a babysit that has
 // rested too long, whatever its rounds so far would have called for.
 func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullRequest, failed []string, conflict bool, comments, findings []string, forced *roundPlan) {
+	s.babysitRoundWithChurn(ctx, b, pr, failed, conflict, comments, findings, forced, nil)
+}
+
+func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *PullRequest, failed []string, conflict bool, comments, findings []string, forced *roundPlan, churn *PRChurnStatus) {
 	if b.early != nil {
 		// Unless set below, this call said in the state why it sent nothing.
 		b.early.outcome = roundStopped
@@ -1993,7 +2024,11 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 		s.setState(ctx, b, pr, BabysitWatching, "waiting for a person to approve this pull request from outside (WP-281)")
 		return
 	}
-	what := roundWork(failed, conflict, comments, findings)
+	if forced == nil && churn == nil {
+		churn = s.prChurnStatus(ctx, pr)
+	}
+	churnHold := churn != nil && churn.HoldActive && churn.Report.Tripped
+	what := roundWorkWithChurn(failed, conflict, comments, findings, churnHold)
 	if r := pendingHeldRound(b, pr.HeadSHA); forced == nil && r != nil && s.heldWait(ctx, b, pr, r) {
 		return
 	}
@@ -2003,7 +2038,7 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 	stuck := false
 	recoveringSession := false
 	recoveredFromRound := 0
-	if forced == nil && sameSHA(b.RoundSHA, pr.HeadSHA) && !newWorkSince(b, pr.HeadSHA, failed, conflict, comments, findings) {
+	if forced == nil && sameSHA(b.RoundSHA, pr.HeadSHA) && !newWorkSince(b, pr.HeadSHA, failed, conflict, comments, findings, churnHold) {
 		if n := len(b.Rounds); n > 0 && b.Rounds[n-1].To == "session" {
 			last := b.Rounds[n-1]
 			if !s.babysitSessionActive(ctx, b.sessionID) {
@@ -2048,7 +2083,7 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 			stuck = true
 		}
 	}
-	if forced == nil && len(failed) == 0 && len(findings) == 0 && s.packetEmpty(ctx, pr) {
+	if forced == nil && len(failed) == 0 && len(findings) == 0 && (!churnHold || b.early != nil) && s.packetEmpty(ctx, pr) {
 		if b.early != nil {
 			// No round while the checks run: they say what comes next.
 			b.early.outcome = roundNone
@@ -2072,11 +2107,11 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 	if forced != nil {
 		plan = *forced
 	} else {
-		plan = escalateForChurn(plan, s.prChurnStatus(ctx, pr))
+		plan = escalateForChurn(plan, churn)
 	}
 	if plan.rung == rungAssessor {
-		probe := BabysitRound{Checks: failed, Comments: comments, Findings: findings}
-		if why := assessorBlocked(b, pr.HeadSHA, &probe); why != "" {
+		probe := BabysitRound{Checks: failed, Conflict: conflict, Comments: comments, Findings: findings, ChurnHold: churnHold}
+		if why := assessorBlockedFor(b, pr.HeadSHA, &probe, churn); why != "" {
 			plan = roundPlan{rung: rungPark, why: why}
 		}
 	}
@@ -2085,11 +2120,11 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 		return
 	}
 	s.recordShip(ctx, b, pr)
-	round := BabysitRound{N: b.Round + 1, SHA: pr.HeadSHA, At: s.now(), Checks: failed, Conflict: conflict, Comments: comments, Findings: findings}
+	round := BabysitRound{N: b.Round + 1, SHA: pr.HeadSHA, At: s.now(), Checks: failed, Conflict: conflict, Comments: comments, Findings: findings, ChurnHold: churnHold}
 	if b.early != nil {
 		round.Early, round.Running = true, b.early.running
 	}
-	keepFront := queueHolder(pr) && pr.ArmedAt != nil && pr.QueuedAt != nil && (len(failed) == 0 || !lastRoundPushed(b))
+	keepFront := queueHolder(pr) && pr.ArmedAt != nil && pr.QueuedAt != nil && !churnHold && (len(failed) == 0 || !lastRoundPushed(b))
 	// Move a 0-runner owner onto the project fallback owner before the
 	// wait and the dispatch gate read b.ownerID (WP-2152).
 	s.maybeRecoverBabysitOwner(ctx, b, pr)
@@ -2098,7 +2133,7 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 	var why string
 	var recoverable bool
 	if wait == "" {
-		d := s.dispatchRound(ctx, b, pr, &round, &plan)
+		d := s.dispatchRound(ctx, b, pr, &round, &plan, churn)
 		jobID, why, recoverable = d.job, d.why, d.recoverable
 		switch {
 		case d.park != "":
@@ -2119,7 +2154,7 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 	}
 	keepFront = keepFront && wait == "" && jobID != 0
 	leave := ""
-	if wait != "" || len(failed) > 0 || len(comments) > 0 || len(findings) > 0 {
+	if wait != "" || len(failed) > 0 || len(comments) > 0 || len(findings) > 0 || churnHold {
 		leave = cmp(wait, fmt.Sprintf("round %d has work to do", b.Round))
 	}
 	s.stepOutOfLine(ctx, pr, keepFront, leave)
@@ -2193,16 +2228,17 @@ func lastRoundPushed(b *Babysit) bool {
 // or the comment and left it is not new work, so that still ends with a
 // person. Only once the last round is over: one handed to a session or still
 // to be pushed is waited for.
-func newWorkSince(b *Babysit, sha string, failed []string, conflict bool, comments, findings []string) bool {
+func newWorkSince(b *Babysit, sha string, failed []string, conflict bool, comments, findings []string, churnHold bool) bool {
 	if n := len(b.Rounds); n == 0 || b.Rounds[n-1].To == "session" || b.Rounds[n-1].Pushed {
 		return false
 	}
-	gotConflict, gotCheck, gotComment := false, map[string]bool{}, map[string]bool{}
+	gotConflict, gotChurn, gotCheck, gotComment := false, false, map[string]bool{}, map[string]bool{}
 	for _, r := range b.Rounds {
 		if !sameSHA(r.SHA, sha) {
 			continue
 		}
 		gotConflict = gotConflict || r.Conflict
+		gotChurn = gotChurn || r.ChurnHold
 		for _, c := range r.Checks {
 			gotCheck[c] = true
 		}
@@ -2211,6 +2247,9 @@ func newWorkSince(b *Babysit, sha string, failed []string, conflict bool, commen
 		}
 	}
 	if conflict && !gotConflict {
+		return true
+	}
+	if churnHold && !gotChurn {
 		return true
 	}
 	for _, c := range comments {
@@ -2476,6 +2515,16 @@ func roundWork(failed []string, conflict bool, comments, findings []string) stri
 	return joinAnd(parts)
 }
 
+func roundWorkWithChurn(failed []string, conflict bool, comments, findings []string, churnHold bool) string {
+	if what := roundWork(failed, conflict, comments, findings); what != "" {
+		return what
+	}
+	if churnHold {
+		return "PR churn hold"
+	}
+	return ""
+}
+
 // babysitGate says why a pull request's rounds may not go to a coding agent
 // on a runner ("" when they may), as for fix_ci: never a fork; a person's
 // pull request only when its author is a member who can edit the project;
@@ -2566,7 +2615,7 @@ type dispatched struct {
 // dispatchRound queues a round's agent job on the owner's runner: Claude
 // Code in a checkout of the pull request's branch, the work packet as its
 // task, on the plan's rung, which the round's ledger may raise.
-func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan *roundPlan) dispatched {
+func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan *roundPlan, churn *PRChurnStatus) dispatched {
 	n := round.N
 	// The caller has already recovered the owner (babysitRoundBy); the gate
 	// reads the owner the job goes to.
@@ -2595,7 +2644,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	}
 	s.classifyLiveRound(ctx, b, pr, packet, round)
 	if *plan = raiseForLedger(b, *plan, round); plan.rung == rungAssessor {
-		if why := assessorBlocked(b, pr.HeadSHA, round); why != "" {
+		if why := assessorBlockedFor(b, pr.HeadSHA, round, churn); why != "" {
 			*plan = roundPlan{rung: rungPark, why: why}
 		}
 	}

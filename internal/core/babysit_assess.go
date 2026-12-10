@@ -206,6 +206,10 @@ func answeredSince(b *Babysit, n int) bool {
 // per unresolved item, at most babysitMaxAssessors between a person's
 // answers, and past the cap one per answer.
 func assessorBlocked(b *Babysit, head string, round *BabysitRound) string {
+	return assessorBlockedFor(b, head, round, nil)
+}
+
+func assessorBlockedFor(b *Babysit, head string, round *BabysitRound, churn *PRChurnStatus) string {
 	since := sinceAnswer(b)
 	var assessors []BabysitRound
 	for _, r := range since {
@@ -239,6 +243,11 @@ func assessorBlocked(b *Babysit, head string, round *BabysitRound) string {
 		}
 		if len(again) > 0 {
 			return fmt.Sprintf("%s still open after the assessor's round %d", joinAnd(again), a.N)
+		}
+		if a.ChurnHold && round.ChurnHold && len(round.Checks) == 0 && !round.Conflict && len(round.Comments) == 0 && len(round.Findings) == 0 {
+			if churn == nil || churn.LatestDiagnosis == nil || !churn.LatestDiagnosis.CreatedAt.After(a.At) {
+				return fmt.Sprintf("PR churn hold still active after the assessor's round %d", a.N)
+			}
 		}
 	}
 	switch {
@@ -377,7 +386,8 @@ func (s *Service) heldComments(ctx context.Context, b *Babysit, pr *PullRequest)
 // can settle it (asksPerson), its owner is asked it plainly, and it goes on
 // when they answer (one more assessor round, told the answer) or a push
 // arrives; a dismissed question leaves it out of the line. Otherwise nobody
-// is asked (WP-930): it rests, and restOver tries again.
+// is asked (WP-930): it rests, and restOver tries again. A round parked again
+// after its question was closed (a push or a dismissal) asks nobody too.
 //
 // failed, conflict, comments and findings are what the round was over.
 // Every call site passes them all and parkBabysit alone decides what ends
@@ -392,9 +402,20 @@ func (s *Service) heldComments(ctx context.Context, b *Babysit, pr *PullRequest)
 // an open request, or another pull request parked over the same check waits
 // on one, it waits on that instead, and its closing is the answer.
 func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, why, question string, failed []string, conflict bool, comments, findings []string) {
-	about := parkSubject(failed, conflict, comments, findings)
+	churn := s.prChurnStatus(ctx, pr)
+	churnHold := churn != nil && churn.HoldActive && churn.Report.Tripped
 	roundFailed := failed
 	openComments, openFindings := s.unsettledParkWork(ctx, pr, comments, findings)
+	parkedChurn := false
+	if churnHold && len(roundFailed) == 0 && !conflict && len(openFindings) == 0 {
+		if undealt, uerr := s.undealtComments(ctx, pr); uerr == nil && len(undealt) == 0 {
+			parkedChurn = true
+		}
+	}
+	about := parkSubject(failed, conflict, comments, findings)
+	if parkedChurn {
+		about = nil
+	}
 	failed = parkLifts(failed, conflict, openComments, openFindings)
 	s.leaveQueueWhy(ctx, pr, why)
 	s.nudgeLine(ctx, pr)
@@ -406,7 +427,7 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	r.Parked, r.ParkSHA = why, pr.HeadSHA
 	r.ParkedOn = s.stillOpen(ctx, pr, about)
 	r.ParkNamed = nil
-	if !conflict && !namesAny(why, roundFailed) {
+	if !conflict && !namesAny(why, roundFailed) && !parkedChurn {
 		r.ParkNamed = namedIn(why, append(slices.Clone(comments), findings...))
 		if open, ok := s.openAmong(ctx, pr, r.ParkNamed); ok {
 			r.ParkNamed = open
@@ -417,10 +438,19 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	if len(r.WaitsOn) == 0 {
 		r.WaitsOn = s.sharedWaits(ctx, pr, failed)
 	}
+	// A re-park (question "") takes the round it parks again with its old
+	// closing lines: they ask nobody once their request was closed, as a
+	// push or a dismissal closes it (askAboutPark won't file them again).
+	asks := asksPerson(r) && !s.parkQuestionClosed(ctx, b, r)
+	if asks {
+		question = cmp(question, r.Question)
+	}
+	// A diagnosis answers neither a person's question nor a request.
+	r.ParkedChurn = parkedChurn && len(r.WaitsOn) == 0 && !asks
 	if r.Pushed && r.PushSHA != "" && sameSHA(r.SHA, pr.HeadSHA) {
 		r.ParkSHA = r.PushSHA
 	}
-	rest := len(r.WaitsOn) == 0 && !asksPerson(r)
+	rest := len(r.WaitsOn) == 0 && !asks
 	if rest {
 		r.RestedAt = s.now()
 		r.RestUntil = r.RestedAt.Add(restLength(b))
@@ -462,7 +492,11 @@ func blocker(r *BabysitRound) string {
 		slices.Sort(x)
 		return strings.Join(x, ",")
 	}
-	return fmt.Sprintf("%s|%t|%s|%s", sorted(r.Checks), r.Conflict, sorted(r.Comments), sorted(r.Findings))
+	base := fmt.Sprintf("%s|%t|%s|%s", sorted(r.Checks), r.Conflict, sorted(r.Comments), sorted(r.Findings))
+	if r.ChurnHold {
+		return base + "|churn"
+	}
+	return base
 }
 
 // sameRests counts the rests before the latest round's that were over the
@@ -746,6 +780,15 @@ func restReply(b *Babysit, r *BabysitRound, failedAgain bool) string {
 	return p.String()
 }
 
+// parkQuestionClosed: the question round r's park filed is no longer open
+// (answered, dismissed, withdrawn, or closed when the head moved on). A
+// request that can't be read counts as open.
+func (s *Service) parkQuestionClosed(ctx context.Context, b *Babysit, r *BabysitRound) bool {
+	var one int
+	return s.db.R.QueryRowContext(ctx, `SELECT 1 FROM requests WHERE tool_use_id = ? AND user_id = ? AND agent = 'waypoint/babysit' AND session_id IS NULL AND state != ? LIMIT 1`,
+		parkRequestKey+strconv.FormatInt(b.ID, 10)+":"+strconv.Itoa(r.N), b.ownerID, RequestOpen).Scan(&one) == nil
+}
+
 // askAboutPark files the parked babysit's question for its owner, once per
 // park (a dismissed one isn't asked again).
 func (s *Service) askAboutPark(ctx context.Context, b *Babysit, pr *PullRequest, r *BabysitRound, question string) {
@@ -1003,6 +1046,9 @@ func (s *Service) settledWhileParked(ctx context.Context, b *Babysit, pr *PullRe
 		reply = s.parkChecksPassed(ctx, pr, r)
 	}
 	if reply == "" {
+		reply = s.parkChurnCleared(ctx, pr, r)
+	}
+	if reply == "" {
 		reply = s.parkWaitsClosed(ctx, r)
 	}
 	if reply == "" {
@@ -1096,6 +1142,18 @@ func (s *Service) parkChecksPassed(ctx context.Context, pr *PullRequest, r *Baby
 	return fmt.Sprintf("The failing %s it was parked over (%s) passed on the same head (%s) with no push: what failed %s was outside the code, and it has been put right. Nobody needs to answer the question.",
 		map[bool]string{true: "check", false: "checks"}[len(r.ParkedChecks) == 1], joinAnd(r.ParkedChecks), shortSHA(pr.HeadSHA),
 		map[bool]string{true: "it", false: "them"}[len(r.ParkedChecks) == 1])
+}
+
+// parkChurnCleared is the reply when the active PR churn hold that alone a
+// park was over is no longer active, else "" (WP-2289).
+func (s *Service) parkChurnCleared(ctx context.Context, pr *PullRequest, r *BabysitRound) string {
+	if !r.ParkedChurn {
+		return ""
+	}
+	if held, err := s.churnHeld(ctx, pr); err != nil || held {
+		return ""
+	}
+	return "The PR churn hold it was parked over is no longer active."
 }
 
 // checksPassed: every one of names passed on the pull request's head ("checks"
@@ -1437,7 +1495,8 @@ func writeAllRounds(p *strings.Builder, b *Babysit) {
 		if r.To == "session" && r.Why != "" {
 			w.WriteString("Why it was handed to a person: " + r.Why + "\n")
 		}
-		fmt.Fprintf(&w, "Given %s; %s.\n", cmp(roundWork(r.Checks, r.Conflict, r.Comments, r.Findings), "nothing"), cmp(r.Outcome, "no outcome"))
+		given := roundWorkWithChurn(r.Checks, r.Conflict, r.Comments, r.Findings, r.ChurnHold)
+		fmt.Fprintf(&w, "Given %s; %s.\n", cmp(given, "nothing"), cmp(r.Outcome, "no outcome"))
 		if withDiff[r.N] {
 			w.WriteString("```diff\n" + strings.TrimRight(r.Diff, "\n") + "\n```\n")
 		} else if r.Diff != "" {
