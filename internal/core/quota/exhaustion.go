@@ -111,9 +111,13 @@ func weekExhaustionThreshold(weekMax, weekEndHours float64, weekResetsAt *time.T
 	if weekMax > 0 && weekMax < base {
 		base = weekMax
 	}
-	if weekMax <= 0 || weekMax >= 100 || weekEndHours <= 0 || weekResetsAt == nil {
+	// A week_max of 100 (or more) ramps too: it is the loosest setting, and
+	// leaving it out of the ramp kept it at the base to the reset, so it
+	// skipped reviews earlier than a tighter one (audit 4123.7).
+	if weekMax <= 0 || weekEndHours <= 0 || weekResetsAt == nil {
 		return base
 	}
+	weekMax = min(weekMax, 100)
 	left := weekResetsAt.Sub(now).Hours()
 	if left >= 2*weekEndHours {
 		return base

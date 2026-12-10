@@ -96,6 +96,26 @@ func TestNearExhaustion(t *testing.T) {
 		}
 	})
 
+	t.Run("a looser week_max never skips earlier near the week's end", func(t *testing.T) {
+		// One hour left: week_max 90 ramps the threshold up to the 95%
+		// floor; week_max 100, less restrictive, must not stay at the 85%
+		// base (audit 4123.7).
+		nearEnd := now.Add(time.Hour)
+		at90 := weekExhaustionThreshold(90, 12, &nearEnd, now)
+		at100 := weekExhaustionThreshold(100, 12, &nearEnd, now)
+		if at100 < at90 {
+			t.Fatalf("threshold at week_max 100 = %v, below week_max 90's %v", at100, at90)
+		}
+		if at100 != HardExhaustionFloorPct {
+			t.Fatalf("threshold at week_max 100 = %v, want %v", at100, HardExhaustionFloorPct)
+		}
+		// Far from the week's end both keep the base.
+		farEnd := now.Add(72 * time.Hour)
+		if got := weekExhaustionThreshold(100, 12, &farEnd, now); got != DefaultNearExhaustionPct {
+			t.Fatalf("threshold at week_max 100 far from the end = %v, want %v", got, DefaultNearExhaustionPct)
+		}
+	})
+
 	t.Run("expired reset timestamps are ignored", func(t *testing.T) {
 		expired := now.Add(-time.Minute)
 		got := NearExhaustion(ExhaustionInput{
