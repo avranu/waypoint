@@ -225,6 +225,22 @@ func (s *Service) lowQuotaSkipOn(ctx context.Context, st *stepRow, review *round
 	return s.repoAllowsLowQuotaReviewSkip(ctx, projectID, repo)
 }
 
+// sessionReviewsOnClaude reports whether the session's own review of a
+// change spends Claude quota: a Claude Code session, or a harness running a
+// Claude model on the Claude pool (sessionQuotaPool). A session not found
+// counts as Claude's, as the skip assumed before (audit 4123.5).
+func (s *Service) sessionReviewsOnClaude(ctx context.Context, sessionID int64) (bool, error) {
+	var x AgentSession
+	err := s.db.R.QueryRowContext(ctx, `SELECT cli, model FROM agent_sessions WHERE id = ?`, sessionID).Scan(&x.CLI, &x.Model)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return sessionQuotaPool(&x) == QuotaPoolClaude, nil
+}
+
 func (s *Service) resolveQuotaProjectID(ctx context.Context, projectID, issueID int64, repo string) int64 {
 	if projectID != 0 {
 		return projectID

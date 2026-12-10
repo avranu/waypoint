@@ -1889,3 +1889,54 @@ func TestLowQuotaSkipWithReadNothingReviewerStaysReviewed(t *testing.T) {
 		t.Fatalf("facts = %+v: a quota-skipped round counts as reviewed whatever its reviewer read", in)
 	}
 }
+
+// A round whose audit is out and has no Claude reviewer falls to the
+// session's own review. Under low Claude quota a Claude Code session's own
+// review skips; a Codex session's costs Claude nothing, so it stands
+// (audit 4123.5).
+func TestLowQuotaSkipKeepsNonClaudeSessionsOwnReview(t *testing.T) {
+	for _, tc := range []struct {
+		cli      string
+		wantSkip bool
+	}{{"claude", true}, {"codex", false}} {
+		t.Run(tc.cli, func(t *testing.T) {
+			a, _ := auditAPEnv(t)
+			first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Own review on " + tc.cli, Agent: "claude"})
+			a.finish(first.Key)
+			a.grokPR(first.ID, 7, "eee555")
+			a.stopWith("Ready to ship.")
+			roundID := a.step().reviewID.Int64
+			a.tick(61 * time.Second)
+			if ra, au := a.roundAuditRow(roundID); ra.id == 0 || au == nil {
+				t.Fatalf("expected the round's audit to start, ra=%+v", ra)
+			}
+			// The audit was out of it and no Claude reviewer stands: the
+			// round's own review is next.
+			if _, err := a.s.db.W.Exec(`UPDATE work_log SET audit_note = ? WHERE id = ?`, "Grok audit failed", roundID); err != nil {
+				t.Fatal(err)
+			}
+			fiveReset := a.clockNow().Add(2 * time.Hour).UTC().Truncate(time.Second)
+			if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+				a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 87.0, fiveReset.UnixMilli(), "box"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = ? WHERE id = ?`, tc.cli, a.session); err != nil {
+				t.Fatal(err)
+			}
+			plan, err := a.s.planReview(a.ctx, a.step(), a.round(roundID), a.clockNow().UnixMilli())
+			if err != nil {
+				t.Fatal(err)
+			}
+			skipped, _, _, err := a.s.roundQuotaSkipInfo(a.ctx, roundID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if skipped != tc.wantSkip {
+				t.Fatalf("skipped = %v, want %v (plan %+v)", skipped, tc.wantSkip, plan)
+			}
+			if !tc.wantSkip && plan.prompt == "" {
+				t.Fatalf("plan = %+v, want the session's own review", plan)
+			}
+		})
+	}
+}

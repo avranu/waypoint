@@ -850,8 +850,20 @@ func (s *Service) planByReviewer(ctx context.Context, st *stepRow, review *round
 		if plan, done, err := s.siblingBeforeSkip(ctx, st, review, first, roundAuditAt, now)(); err != nil || done {
 			return plan, err
 		}
-		if plan, skipped, err := s.maybeQuotaSkipReview(ctx, st, review, first, fallbackTrigger(why), skipWhy, now); err != nil || skipped {
-			return plan, err
+		// A session whose own review draws on another quota than Claude's
+		// (a Codex or Gemini session) costs Claude nothing to review the
+		// change: the skip, which saves Claude quota, would drop a free
+		// review and leave the pull request unarmed (audit 4123.5). The
+		// fallback and late-audit skips in planReview stand: their
+		// alternative is a Claude reviewer on a runner, whatever the session.
+		ownClaude, err := s.sessionReviewsOnClaude(ctx, st.sessionID)
+		if err != nil {
+			return reviewPlan{}, err
+		}
+		if ownClaude {
+			if plan, skipped, err := s.maybeQuotaSkipReview(ctx, st, review, first, fallbackTrigger(why), skipWhy, now); err != nil || skipped {
+				return plan, err
+			}
 		}
 		if panel {
 			return s.ownWithPanel(ctx, review, own), nil
