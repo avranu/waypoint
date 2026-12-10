@@ -133,7 +133,8 @@ An issue's `agent` field says who may pick it up (WP-93): empty or `anyone` (the
 issues) is Anyone: people, and agents through `next`, after the work delegated to them; `none` is
 Humans only: `next` never hands it out; `any`, `claude`, `haiku 5.5`, … delegate it to those agents
 (`PATCH /issues/{key} {"agent": "…"}`, `POST /issues {"agent": "…"}`; an agent's own new issues are
-for itself unless it says `anyone`). Search: `is:anyone`, `is:human`, `is:agent` (delegated),
+for itself unless it says `anyone`; setting `agent` with a restricted token needs `agents.manage`, so
+omit `agent` to file directly under agent provenance). Search: `is:anyone`, `is:human`, `is:agent` (delegated),
 `agent:anyone|none|any|claude`.
 
     GET  /agent                       short index; GET /agent/help/{topic} for detail

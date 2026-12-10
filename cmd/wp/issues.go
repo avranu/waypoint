@@ -379,14 +379,16 @@ var newCmd = &command{
 	about: `Prints the new key and link. TYPE is one of: ` + strings.Join(issueTypes, ", ") + ` (default task).
 
 --for: anyone (default), none (humans only), any (any agent), or an agent
-like claude or "haiku 5.5" (wp next offers it to a match first).
+like claude or "haiku 5.5" (wp next offers it to a match first; needs
+agents.manage on restricted tokens — agents should omit --for to file
+directly under agent provenance).
 --status backlog: wp next skips it; anyone can still take it by name.
 --hold: nobody takes it until a date or lifted (wp help hold).
 --draft: hidden from agents until published.
 A likely duplicate of an open issue stops the filing; --new files anyway.`,
 	examples: []string{
 		`wp new bug "Login page crashes on Safari" --priority high --tag ui`,
-		`wp new "Write the parser" --for claude --workflow "Agent pipeline"`,
+		`wp new "Write the parser" --for claude --workflow "Agent pipeline" # needs agents.manage`,
 		`wp new "Add tests" --parent APP-3 -f notes.md`,
 		`wp new "Rerun the eval" --hold +3d`,
 	},

@@ -1306,13 +1306,14 @@ func (s *Service) assessorPrompt(ctx context.Context, b *Babysit, pr *PullReques
 		"one you fixed: `wp pr fixed ID`. Commit each piece of work as soon as it is done: Waypoint pushes your commits when you end, and if your time runs out first (90 minutes, waits for a test slot included) it pushes the commits you had made and anything uncommitted is lost. "+
 		depLockfilePromptRule(babysitExemptLockfiles(pr), true)+"\n"+
 		dependencyAgeRule+"\n"+
+		followUpTaskRule+"\n"+
 		"What the code, its tests and a reviewer can settle is yours to settle: fix it, defer a finding to a follow-up task, reject a comment with a reason, take one side of a conflict. "+
 		"You don't have to settle what you can't or shouldn't, and a change you doubt is worse than none. Two other ways to end:\n"+
 		"- What holds it up is outside the pull request and nothing you can change (a broken CI image, a service that is down, another change that has to land first): "+
 		"end with one line `Wait: …` naming what has to change, and the IDs of the review comments or audit findings it is about, if any. Nobody is asked; it rests out of the merge line and is tried again, sooner when that changes.\n"+
 		"- A person has to settle it (it needs access or authority you don't have, it can't be undone, it would change what the task asks for, or anything else you judge isn't an agent's to decide): "+
 		"end with two lines, `Question: …` and `Because: …` (why no agent can settle it), in plain words they can answer without reading the pull request, naming any review comment it is about by its ID. "+
-		"Do not ask a person just to close or defer a medium/low audit finding that an open follow-up task already tracks (mark it `confirmed --issue KEY` yourself), or for a routine scoping decision you can settle by fixing it cleanly or filing a follow-up. "+
+		"Do not ask a person just to close or defer a medium/low audit finding that an open follow-up task already tracks (mark it `confirmed --issue KEY` yourself), to create a follow-up task on your behalf (file it yourself with `wp new`, omitting `--for`), or for a routine scoping decision you can settle by fixing it cleanly or filing a follow-up. "+
 		"Waypoint asks its owner and it waits for their answer. A question with no `Because:` line reaches nobody.\n\n", cmp(pr.BaseRef, "its base"))
 	writeEarlyCI(&p, round)
 	s.writeIntent(ctx, &p, b, pr)
