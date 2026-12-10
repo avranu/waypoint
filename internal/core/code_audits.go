@@ -1479,23 +1479,22 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			mainRaised := found.raised
 			if allowTranscriptReview {
 				if prep, release := s.prepareTranscriptQualityReview(ctx, a); prep != nil {
-					// Mark this audit as mid-settlement before releasing auditLocks so
-					// concurrent CheckAudits / event callers don't settle it without
-					// transcript findings (3780.2). The marker and the round's
-					// in-flight guard stay up until the audit lock is held again:
-					// dropped any sooner, a settle in between ends the audit
-					// without them (3987.3). Only a panic drops them unlocked.
+					// Two guards, each up for as long as what it guards. The
+					// round's in-flight guard stays up until this settle returns,
+					// past endAudit recording the review's run, so no sibling
+					// audit of the round runs the review again before the run is
+					// recorded (4018.2). This audit's settling marker stays up
+					// until its lock is held again, so concurrent CheckAudits /
+					// event callers don't end it without its transcript findings
+					// (3780.2, 3987.3); only a panic drops it unlocked.
+					defer release()
 					s.auditSettlingTranscript.Store(id, struct{}{})
-					dropGuards := func() {
-						s.auditSettlingTranscript.Delete(id)
-						release()
-					}
 					var trOut *transcriptReviewOutcome
 					func() {
 						reviewed := false
 						defer func() {
 							if !reviewed {
-								dropGuards()
+								s.auditSettlingTranscript.Delete(id)
 							}
 						}()
 						unlock()
@@ -1503,12 +1502,15 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 						trOut = s.executeTranscriptQualityReview(ctx, prep)
 						reviewed = true
 					}()
-					if h := s.afterTranscriptReview; h != nil {
-						h(id)
+					if h := s.transcriptReviewWindow; h != nil {
+						h(id, false)
 					}
 					unlock = s.auditLocks.lock(id)
 					locked = true
-					dropGuards()
+					s.auditSettlingTranscript.Delete(id)
+					if h := s.transcriptReviewWindow; h != nil {
+						h(id, true)
+					}
 					cur, cerr := s.auditRow(ctx, id)
 					if cerr != nil || cur.Status != AuditRunning || cur.JobID == nil || *cur.JobID != jobID {
 						return

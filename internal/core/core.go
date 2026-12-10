@@ -139,9 +139,11 @@ type Service struct {
 
 	beforeRoundWrite func(ctx context.Context)
 
-	// afterTranscriptReview is a test seam run once an audit's unlocked
-	// transcript review returns, before its audit lock is taken again.
-	afterTranscriptReview func(auditID int64)
+	// transcriptReviewWindow is a test seam run once an audit's unlocked
+	// transcript review returns: before its audit lock is taken again
+	// (relocked false), and again once it is, before the review's outcome is
+	// recorded (relocked true).
+	transcriptReviewWindow func(auditID int64, relocked bool)
 
 	failFanoutItems func() error
 

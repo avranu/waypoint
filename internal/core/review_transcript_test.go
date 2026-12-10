@@ -438,9 +438,12 @@ func TestCrossFamilyTranscriptReviewProducesAuditFindingsAndExcludesAuthorFamily
 		t.Fatalf("insert round 2 runner_job: %v", err)
 	}
 	job2ID, _ := jRes2.LastInsertId()
-	aRes2, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, status, models, slot, job_id, request_key, purpose, author_model, created_at)
+	aRes2, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, status, models, slot, job_id, request_key, purpose, author_model, created_at)
 		VALUES (?, ?, ?, 'org/app', 'branch', 'feat/auth', 'running', '["gateway/audit"]', 0, ?, ?, 'review', 'claude-opus-5-5', ?)`,
 		p.ID, f.ID, e.admin.ID(), job2ID, "review-round:"+itoa64(round2ID), now+1000)
+	if err != nil {
+		t.Fatalf("insert round 2 code_audits: %v", err)
+	}
 	audit2ID, _ := aRes2.LastInsertId()
 	e.s.settleAudit(e.ctx, audit2ID, job2ID)
 	if llm.calls != 1 {
@@ -828,8 +831,8 @@ func TestTranscriptReviewAudit3780Regressions(t *testing.T) {
 		p.ID, f.ID, e.admin.ID(), jobWin, "review-round:"+itoa64(roundWin), now+5)
 	auditWin, _ := aWin.LastInsertId()
 	windowRan := false
-	e.s.afterTranscriptReview = func(id int64) {
-		if id != auditWin || windowRan {
+	e.s.transcriptReviewWindow = func(id int64, relocked bool) {
+		if id != auditWin || relocked || windowRan {
 			return
 		}
 		windowRan = true
@@ -844,7 +847,7 @@ func TestTranscriptReviewAudit3780Regressions(t *testing.T) {
 		}
 	}
 	e.s.settleAudit(e.ctx, auditWin, jobWin)
-	e.s.afterTranscriptReview = nil
+	e.s.transcriptReviewWindow = nil
 	if !windowRan {
 		t.Fatalf("the transcript review never ran for the window audit")
 	}
@@ -852,6 +855,68 @@ func TestTranscriptReviewAudit3780Regressions(t *testing.T) {
 	_ = e.s.loadFindings(e.ctx, winDone)
 	if winDone.Status != AuditDone || len(winDone.Findings) != 1 {
 		t.Fatalf("window audit: want done with its transcript finding; status=%q findings=%+v", winDone.Status, winDone.Findings)
+	}
+
+	// 1c. Audit 4018.2: once the audit lock is held again and before the
+	// review's run is recorded, a sibling audit of the same round must not
+	// run the review a second time: the round's guard stays up until the
+	// run is recorded.
+	runSibRes, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO agent_runs(issue_id, session_id, agent, started_at) VALUES (?, ?, 'antigravity', ?)`, iss.ID, sessID, now-60000)
+	runSib, _ := runSibRes.LastInsertId()
+	wlSib, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO work_log(issue_id, project_id, kind, state, session_id, run_id, agent, before_pr, created_at, updated_at)
+		VALUES (?, ?, 'review', 'pending', ?, ?, 'antigravity', '{"repo":"org/app","branch":"feat/sibling","paths":["internal/core/auth.go"]}', ?, ?)`,
+		iss.ID, p.ID, sessID, runSib, now+7, now+7)
+	roundSib, _ := wlSib.LastInsertId()
+	sibAudit := func(key string) (auditID, jobID int64) {
+		jr, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO runner_jobs(owner_id, kind, cli, state, input, result, timeout, created_at, finished_at)
+			VALUES (?, 'audit', 'gateway', 'done', '{}', '{"answer":"{\"summary\":\"ok\",\"findings\":[]}"}', 600, ?, ?)`, e.admin.ID(), now+7, now+7)
+		if err != nil {
+			t.Fatalf("insert sibling job: %v", err)
+		}
+		jobID, _ = jr.LastInsertId()
+		ar, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, status, models, slot, job_id, request_key, purpose, author_model, created_at)
+			VALUES (?, ?, ?, 'org/app', 'branch', 'feat/sibling', 'running', '["gateway/audit"]', 0, ?, ?, 'review', 'gemini-4-neon', ?)`,
+			p.ID, f.ID, e.admin.ID(), jobID, key, now+7)
+		if err != nil {
+			t.Fatalf("insert sibling audit: %v", err)
+		}
+		auditID, _ = ar.LastInsertId()
+		return auditID, jobID
+	}
+	keyPrimary, keySonnet, _ := roundAuditKeys(roundSib)
+	auditPrimary, jobPrimary := sibAudit(keyPrimary)
+	auditSonnet, jobSonnet := sibAudit(keySonnet)
+	llm.mu.Lock()
+	callsBeforeSib := llm.calls
+	llm.mu.Unlock()
+	sibRan := false
+	e.s.transcriptReviewWindow = func(id int64, relocked bool) {
+		if id != auditPrimary || !relocked || sibRan {
+			return
+		}
+		sibRan = true
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			e.s.settleAudit(e.ctx, auditSonnet, jobSonnet)
+		}()
+		<-done
+	}
+	e.s.settleAudit(e.ctx, auditPrimary, jobPrimary)
+	e.s.transcriptReviewWindow = nil
+	if !sibRan {
+		t.Fatalf("the transcript review never ran for the sibling round's primary audit")
+	}
+	llm.mu.Lock()
+	sibCalls := llm.calls - callsBeforeSib
+	llm.mu.Unlock()
+	var sibRuns int
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM audit_helper_runs h JOIN code_audits a ON a.id = h.audit_id
+		WHERE a.request_key IN (?, ?) AND h.check_name = ?`, keyPrimary, keySonnet, transcriptQualityCheckName).Scan(&sibRuns); err != nil {
+		t.Fatalf("count transcript_quality runs: %v", err)
+	}
+	if sibCalls != 1 || sibRuns != 1 {
+		t.Fatalf("one round's transcript review ran %d model call(s) and recorded %d run(s), want 1 and 1", sibCalls, sibRuns)
 	}
 
 	// 2. 3780.3 & 3780.17b & 3780.27: LLM error + failing TDD records state='partial' on Round 1,
