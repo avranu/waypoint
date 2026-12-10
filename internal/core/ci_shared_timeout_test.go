@@ -611,3 +611,25 @@ func TestOnlyOOMFailures(t *testing.T) {
 		}
 	}
 }
+
+// A read that fails while filing a shared CI task is an error the caller
+// files again on, never "nobody to file it as" (audit #3954.6): both filers
+// share repoTaskWriter.
+func TestSharedTaskFilingReportsAFailedRead(t *testing.T) {
+	pe := newPREnv(t, "forgejo")
+	if _, err := pe.s.db.W.Exec(`ALTER TABLE users RENAME TO users_gone`); err != nil {
+		t.Fatal(err)
+	}
+	if key, err := pe.s.fileSharedOOM(pe.ctx, pe.f.ID, "me/app", "seen\n"); err == nil {
+		t.Errorf("shared OOM: %q with no error, though the owner couldn't be read", key)
+	}
+	if key, err := pe.s.fileCILimits(pe.ctx, pe.f.ID, "me/app", "problem", nil, "seen\n"); err == nil {
+		t.Errorf("CI limits: %q with no error, though the owner couldn't be read", key)
+	}
+	if _, err := pe.s.db.W.Exec(`ALTER TABLE users_gone RENAME TO users`); err != nil {
+		t.Fatal(err)
+	}
+	if key, err := pe.s.fileSharedOOM(pe.ctx, pe.f.ID, "me/app", "seen\n"); err != nil || key == "" {
+		t.Errorf("shared OOM once readable: %q %v", key, err)
+	}
+}

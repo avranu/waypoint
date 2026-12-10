@@ -522,24 +522,19 @@ func sharedOOMTaskText(repo string) string {
 // fileSharedOOM files repo's OOM kills as a task for an agent, or adds the
 // sighting to the open one (one per repo, however many pull requests it
 // hits). It returns the task's key, "" when there is no project or owner to
-// file it; err when adding to the open task failed.
+// file it; err when filing failed or what it needs couldn't be read, so the
+// caller files again later.
 func (s *Service) fileSharedOOM(ctx context.Context, forgeID int64, repo, seen string) (string, error) {
 	defer forgeLocks.lock(fmt.Sprintf("sharedoom:%d:%s", forgeID, strings.ToLower(repo)))()
-	owner := s.repoProjectOwner(ctx, forgeID, repo)
-	project, err := s.attachedProject(ctx, s.db.R, forgeID, repo)
+	writer, project, err := s.repoTaskWriter(ctx, forgeID, repo)
+	if err != nil || project == 0 {
+		return "", err
+	}
+	open, err := s.repoTaskRead(ctx, forgeID, repo, sharedOOMTitle(repo))
 	if err != nil {
 		return "", err
 	}
-	if owner == 0 || project == 0 {
-		return "", nil
-	}
-	u, err := s.userByID(ctx, s.db.R, owner)
-	if err != nil || u.Disabled {
-		return "", nil
-	}
-	writer := Actor{User: u}
-	writer.TextAgent = "waypoint"
-	if open := s.repoTask(ctx, forgeID, repo, sharedOOMTitle(repo)); open != "" {
+	if open != "" {
 		if _, err := s.AddComment(ctx, &writer, open, seen); err != nil {
 			s.log.WarnContext(ctx, "add to the shared OOM task", "task", open, "err", err)
 			return open, err

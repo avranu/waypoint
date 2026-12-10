@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -553,22 +554,56 @@ func (s *Service) ciLimitsTask(ctx context.Context, forgeID int64, repo string) 
 }
 
 // repoTask is the open task of that title in the project repo is attached
-// to, or "".
+// to, or "" (also when it couldn't be read: that is logged).
 func (s *Service) repoTask(ctx context.Context, forgeID int64, repo, title string) string {
-	project, err := s.attachedProject(ctx, s.db.R, forgeID, repo)
-	if err != nil {
-		if readFault(err) {
-			s.log.WarnContext(ctx, "read the project of a repo's CI task", "repo", repo, "err", err)
-		}
-		return ""
+	key, err := s.repoTaskRead(ctx, forgeID, repo, title)
+	if readFault(err) {
+		s.log.WarnContext(ctx, "read a repo's CI task", "repo", repo, "title", title, "err", err)
 	}
-	if project == 0 {
-		return ""
+	return key
+}
+
+// repoTaskRead is repoTask with the read's error, for a filer that must not
+// take "not read" for "none open" and file a second one.
+func (s *Service) repoTaskRead(ctx context.Context, forgeID int64, repo, title string) (string, error) {
+	project, err := s.attachedProject(ctx, s.db.R, forgeID, repo)
+	if err != nil || project == 0 {
+		return "", err
 	}
 	var key string
-	_ = s.db.R.QueryRowContext(ctx, `SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
+	err = s.db.R.QueryRowContext(ctx, `SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
 		WHERE i.project_id = ? AND i.title = ? AND st.category NOT IN ('done','canceled') ORDER BY i.id DESC LIMIT 1`, project, title).Scan(&key)
-	return key
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return key, err
+}
+
+// repoTaskWriter is who files a repo's shared CI task: the owner of the
+// project the repo is attached to, writing as Waypoint, and that project.
+// project 0, with no error, when there is no project or owner who can sign
+// in; an error when one of them couldn't be read, for the caller to file
+// again later rather than take it for "nobody" (audit #3954.6).
+func (s *Service) repoTaskWriter(ctx context.Context, forgeID int64, repo string) (writer Actor, project int64, err error) {
+	owner, err := s.repoProjectOwnerRead(ctx, forgeID, repo)
+	if err != nil {
+		return writer, 0, err
+	}
+	if project, err = s.attachedProject(ctx, s.db.R, forgeID, repo); err != nil || project == 0 || owner == 0 {
+		return writer, 0, err
+	}
+	u, err := s.userByID(ctx, s.db.R, owner)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return writer, 0, nil
+	case err != nil:
+		return writer, 0, err
+	case u.Disabled:
+		return writer, 0, nil
+	}
+	writer = Actor{User: u}
+	writer.TextAgent = "waypoint"
+	return writer, project, nil
 }
 
 // ciLimitState is what the hourly check last did for a repo.
@@ -645,21 +680,14 @@ func (s *Service) fileCILimits(ctx context.Context, forgeID int64, repo, level s
 		b.WriteString(seen)
 	}
 	defer forgeLocks.lock(fmt.Sprintf("cilimits:%d:%s", forgeID, strings.ToLower(repo)))()
-	owner := s.repoProjectOwner(ctx, forgeID, repo)
-	project, err := s.attachedProject(ctx, s.db.R, forgeID, repo)
+	writer, project, err := s.repoTaskWriter(ctx, forgeID, repo)
+	if err != nil || project == 0 {
+		return "", err
+	}
+	open, err := s.repoTaskRead(ctx, forgeID, repo, ciLimitTitle(repo))
 	if err != nil {
 		return "", err
 	}
-	if owner == 0 || project == 0 {
-		return "", nil
-	}
-	u, err := s.userByID(ctx, s.db.R, owner)
-	if err != nil || u.Disabled {
-		return "", nil
-	}
-	writer := Actor{User: u}
-	writer.TextAgent = "waypoint"
-	open := s.ciLimitsTask(ctx, forgeID, repo)
 	urge := level == "problem" && (open == "" || s.ciLimitUrged(ctx, forgeID, repo) != open)
 	if urge {
 		b.WriteString("\n" + ciLimitUrgeNote)
