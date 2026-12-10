@@ -1112,3 +1112,68 @@ func TestPRChurnDiagnosisLeavesParkedQuestionOpen(t *testing.T) {
 		t.Fatalf("the diagnosis answered the question: state=%q reply=%q", b.State, r.Reply)
 	}
 }
+
+// Audit 3961.1: once a push closes an assessor's parked question, a churn-held
+// PR parked again over the same round asks nobody: it rests, and a diagnosis
+// lifts it rather than leaving it in needs_person with no open question.
+func TestPRChurnReparkAfterClosedQuestionLiftsOnDiagnosis(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+
+	seedJobHunt376Churn(t, be, pr, 4, be.clockNow().Add(-2*time.Hour))
+	be.push(pr.HeadSHA)
+	be.ci(pr.HeadSHA, CheckSuccess)
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+	jobs := be.jobs()
+	if len(jobs) != 1 {
+		t.Fatalf("expected 1 Assessor job, got %d", len(jobs))
+	}
+	be.finishWith(jobs[0], false, "Question: Should empty rows be exported?\nBecause: it is the product owner's call.")
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+	if b := be.babysit(); b.State != BabysitNeedsPerson || openParkQuestions(t, be) != 1 {
+		t.Fatalf("expected a park asking a person, got state=%q wait=%q", b.State, b.Wait)
+	}
+
+	// Someone pushes instead of answering; the sweep closes the question.
+	const next = "8888888bbbb"
+	be.push(next)
+	be.s.closeStaleBabysitRequests(be.ctx)
+	be.ci(next, CheckSuccess)
+	be.s.CheckBabysits(be.ctx)
+	be.s.Wait()
+	b := be.babysit()
+	r := b.Rounds[len(b.Rounds)-1]
+	if n := openParkQuestions(t, be); n != 0 {
+		t.Fatalf("expected the old question closed, %d open", n)
+	}
+	if r.Parked == "" || !sameSHA(r.ParkSHA, next) || !r.ParkedChurn || b.State != BabysitResting {
+		t.Fatalf("expected a churn rest on %s asking nobody, got state=%q wait=%q parked=%q parkedChurn=%v", next, b.State, b.Wait, r.Parked, r.ParkedChurn)
+	}
+
+	if _, err := be.s.RecordPRDiagnosis(be.ctx, be.admin, pr.ID, PRDiagnosisInput{Verdict: "simplify", Summary: "Use a parser."}); err != nil {
+		t.Fatalf("RecordPRDiagnosis: %v", err)
+	}
+	be.s.CheckBabysits(be.ctx)
+	within(t, "diagnosis wake", be.s.Wait)
+	b = be.babysit()
+	if b.State == BabysitNeedsPerson || b.State == BabysitResting {
+		t.Fatalf("the diagnosis didn't lift the park: state=%q wait=%q", b.State, b.Wait)
+	}
+	if why, err := be.s.babysitParked(be.ctx, be.pr(7)); err != nil || why != "" {
+		t.Fatalf("still holds the merge: %q %v", why, err)
+	}
+}
+
+// openParkQuestions counts the open questions parked babysits filed.
+func openParkQuestions(t *testing.T, be *bsEnv) int {
+	t.Helper()
+	var n int
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT COUNT(*) FROM requests WHERE tool_use_id LIKE ? AND state = ?`, parkRequestKey+"%", RequestOpen).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}

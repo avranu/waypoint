@@ -386,7 +386,8 @@ func (s *Service) heldComments(ctx context.Context, b *Babysit, pr *PullRequest)
 // can settle it (asksPerson), its owner is asked it plainly, and it goes on
 // when they answer (one more assessor round, told the answer) or a push
 // arrives; a dismissed question leaves it out of the line. Otherwise nobody
-// is asked (WP-930): it rests, and restOver tries again.
+// is asked (WP-930): it rests, and restOver tries again. A round parked again
+// after its question was closed (a push or a dismissal) asks nobody too.
 //
 // failed, conflict, comments and findings are what the round was over.
 // Every call site passes them all and parkBabysit alone decides what ends
@@ -437,12 +438,19 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	if len(r.WaitsOn) == 0 {
 		r.WaitsOn = s.sharedWaits(ctx, pr, failed)
 	}
+	// A re-park (question "") takes the round it parks again with its old
+	// closing lines: they ask nobody once their request was closed, as a
+	// push or a dismissal closes it (askAboutPark won't file them again).
+	asks := asksPerson(r) && !s.parkQuestionClosed(ctx, b, r)
+	if asks {
+		question = cmp(question, r.Question)
+	}
 	// A diagnosis answers neither a person's question nor a request.
-	r.ParkedChurn = parkedChurn && len(r.WaitsOn) == 0 && !asksPerson(r)
+	r.ParkedChurn = parkedChurn && len(r.WaitsOn) == 0 && !asks
 	if r.Pushed && r.PushSHA != "" && sameSHA(r.SHA, pr.HeadSHA) {
 		r.ParkSHA = r.PushSHA
 	}
-	rest := len(r.WaitsOn) == 0 && !asksPerson(r)
+	rest := len(r.WaitsOn) == 0 && !asks
 	if rest {
 		r.RestedAt = s.now()
 		r.RestUntil = r.RestedAt.Add(restLength(b))
@@ -770,6 +778,15 @@ func restReply(b *Babysit, r *BabysitRound, failedAgain bool) string {
 		fmt.Fprintf(&p, " It has rested %d times in a row over the same things, out of the merge line since %s.", n+1, since.UTC().Format("2006-01-02 15:04 UTC"))
 	}
 	return p.String()
+}
+
+// parkQuestionClosed: the question round r's park filed is no longer open
+// (answered, dismissed, withdrawn, or closed when the head moved on). A
+// request that can't be read counts as open.
+func (s *Service) parkQuestionClosed(ctx context.Context, b *Babysit, r *BabysitRound) bool {
+	var one int
+	return s.db.R.QueryRowContext(ctx, `SELECT 1 FROM requests WHERE tool_use_id = ? AND user_id = ? AND agent = 'waypoint/babysit' AND session_id IS NULL AND state != ? LIMIT 1`,
+		parkRequestKey+strconv.FormatInt(b.ID, 10)+":"+strconv.Itoa(r.N), b.ownerID, RequestOpen).Scan(&one) == nil
 }
 
 // askAboutPark files the parked babysit's question for its owner, once per
