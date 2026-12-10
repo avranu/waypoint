@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/quota"
 )
 
 // TestLowQuotaSkipZeroTokensAndRetroTask proves WP-1081 end-to-end: when
@@ -1635,5 +1637,49 @@ func TestLowQuotaDecisionOffWhileQuotaLimitsOff(t *testing.T) {
 	m.QuotaOffUntil = &past
 	if !lowQuotaDecision(m, AutopilotLimits{}, now).Low {
 		t.Fatal("quota limits back on: 97% should be low again")
+	}
+}
+
+// TestRetroHoldUntil: the retrospective task waits for the known reset, or,
+// with none known, for as long as the low window can last (c9541). The meter
+// gives a reset with every reading it reports, so the unknown case is a guard
+// for a decision made from anything else.
+func TestRetroHoldUntil(t *testing.T) {
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		dec  quota.ExhaustionDecision
+		want time.Time
+	}{
+		{quota.ExhaustionDecision{}, time.Time{}},
+		{quota.ExhaustionDecision{Low: true, Window: "five_hour", ResetAt: now.Add(2 * time.Hour)}, now.Add(2 * time.Hour)},
+		{quota.ExhaustionDecision{Low: true, Window: "five_hour"}, now.Add(5 * time.Hour)},
+		{quota.ExhaustionDecision{Low: true, Window: "seven_day"}, now.Add(quotaSkipAuditHold)},
+		{quota.ExhaustionDecision{Low: true, Window: "both"}, now.Add(quotaSkipAuditHold)},
+		{quota.ExhaustionDecision{Low: true, Window: "five_hour", ResetAt: now.Add(-time.Minute)}, time.Time{}},
+	} {
+		if got := retroHoldUntil(tc.dec, now); !got.Equal(tc.want) {
+			t.Errorf("retroHoldUntil(%+v) = %v, want %v", tc.dec, got, tc.want)
+		}
+	}
+}
+
+// TestQuotaSkippedShipWordsKeepUncheckedMarks: the session of a round shipped
+// after a low-quota skip is told its marks went unchecked, as an unskipped
+// round's session is (c9542).
+func TestQuotaSkippedShipWordsKeepUncheckedMarks(t *testing.T) {
+	a, _ := auditAPEnv(t)
+	pr := &PRDetail{PRSummary: &PRSummary{Repo: "acme/app", Number: 7, URL: "https://forge.test/acme/app/pulls/7"}}
+	sh := &shipRun{
+		r: &roundRow{key: "APP-1"}, bp: &beforePR{}, reviewed: true,
+		quotaSkipped: true, retroKey: "APP-2", unchecked: "its marks weren't checked",
+		res: &OpenPRResult{Pull: pr},
+	}
+	_, text, session := a.s.shipWords(a.ctx, sh)
+	want := uncheckedLines(sh.unchecked).Session
+	if !strings.Contains(session, want) || !strings.Contains(text, want) {
+		t.Fatalf("session text %q leaves out %q", session, want)
+	}
+	if !strings.Contains(session, "APP-2") {
+		t.Fatalf("session text %q leaves out the retro task", session)
 	}
 }

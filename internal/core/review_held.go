@@ -815,6 +815,11 @@ func (s *Service) shipWords(ctx context.Context, sh *shipRun) (head, text, sessi
 		if sh.quotaSkipped {
 			head = label + " is in review (low-quota skip): " + pr.Repo + "#" + strconv.Itoa(pr.Number)
 			text = s.quotaSkippedShippedText(r.key, label, pr, sh.retroKey, armed, babysat, res.Existing, bp.Summary, notes)
+			if unchecked != "" {
+				// The skip checked none of the session's marks either: say so,
+				// as an unskipped round's text does (c9542).
+				text = uncheckedLines(unchecked).Session + "\n\n" + text
+			}
 		} else {
 			head = label + " is in review: " + pr.Repo + "#" + strconv.Itoa(pr.Number)
 			text = s.shippedText(r.key, label, pr, armed, babysat, res.Existing, bp.Summary, notes)
