@@ -682,12 +682,28 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 			return nil, errPROutside(pr)
 		}
 		if actor.IsAgent() {
-			if _, _, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
+			if roundID, blk, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
 				return nil, cerr
 			} else if why != "" {
+				reason := why + ": a person reviews and arms or merges it"
+				if blk == 0 {
+					disputed := true // fail closed: skip the follow-up unless the dispute guard evaluated cleanly
+					if checks, chkErr := s.allRoundCheckIDs(ctx, s.db.R, roundID, false); chkErr == nil {
+						if d, derr := s.hasAgentDisputedCriticalHigh(ctx, checks); derr == nil {
+							disputed = d
+						}
+					}
+					if !disputed {
+						if waiting, retryLater := s.ensureVerifyingFollowUpAudit(ctx, pr); waiting {
+							reason = why + ": a verifying follow-up audit is queued/running on the post-fix commit; retry once it finishes, or a person reviews and arms"
+						} else if retryLater {
+							reason = why + ": a verifying follow-up audit failed and will retry automatically after cooldown; retry once it finishes, or a person reviews and arms"
+						}
+					}
+				}
 				return &MergeResult{
 					ByHand:  true,
-					Reasons: []string{why + ": a person reviews and arms or merges it"},
+					Reasons: []string{reason},
 				}, nil
 			}
 			pol, ok, err := s.repoMergePolicy(ctx, pr.ForgeID, pr.Repo)

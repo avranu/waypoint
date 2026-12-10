@@ -360,6 +360,7 @@ type AuditInput struct {
 	weakest                  string
 	targetFamily             string
 	noOpenLLMsFeedback       bool
+	minCreatedAt             int64 // internal: floor for created_at so verifying audits queued immediately after a fixed mark are strictly newer than decided_at (WP-2274)
 	reviewText, roundContext string
 	claims                   string
 	helpers                  *AuditHelpers
@@ -463,6 +464,7 @@ type preparedAudit struct {
 	authorModel        string
 	targetFamily       string
 	noOpenLLMsFeedback bool
+	minCreatedAt       int64
 }
 
 // RequestAudit records an audit and sets it going on the runner of whoever
@@ -828,7 +830,7 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		projectID: p.ID, forgeID: repo.Forge.ID, owner: owner, by: by, agent: agent, via: via,
 		auto: auto, session: session, blocking: in.Blocking, requestKey: in.requestKey, prID: prID, pr: known,
 		audit: a, modelsJSON: string(models), sinceAt: sinceAt, authorModel: excerpt(strings.TrimSpace(in.authorModel), 100),
-		targetFamily: strings.ToLower(strings.TrimSpace(in.targetFamily)), noOpenLLMsFeedback: in.noOpenLLMsFeedback,
+		targetFamily: strings.ToLower(strings.TrimSpace(in.targetFamily)), noOpenLLMsFeedback: in.noOpenLLMsFeedback, minCreatedAt: in.minCreatedAt,
 	}, nil, nil
 }
 
@@ -838,13 +840,14 @@ func (s *Service) insertAuditTx(ctx context.Context, t *tx, prep *preparedAudit)
 	if prep.requestKey != "" {
 		key = prep.requestKey
 	}
+	createdAt := max(s.nowMS(), prep.minCreatedAt)
 	var id int64
 	if err := t.QueryRowContext(ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, pr_id, pr_number, title, instructions, prompt, models,
 		post_comment, fix, owner_id, requested_by, requested_agent, requested_via, automation_id, session_id, blocking, request_key, created_at,
 		since_spec, since_at, focus, paths, exclude, min_severity, max_findings, purpose, author_model, weakest, helpers, over_ref, target_family, no_openllms_feedback)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,coalesce(?, ''),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
 		prep.projectID, prep.forgeID, a.Repo, a.Target, a.Ref, a.Base, prep.prID, a.PRNumber, a.Title, a.Instructions, a.prompt, prep.modelsJSON,
-		a.PostComment, a.Fix, prep.owner, prep.by, prep.agent, prep.via, prep.auto, prep.session, prep.blocking, key, s.nowMS(),
+		a.PostComment, a.Fix, prep.owner, prep.by, prep.agent, prep.via, prep.auto, prep.session, prep.blocking, key, createdAt,
 		a.Since, prep.sinceAt, jsonList(a.Focus), jsonList(a.Paths), jsonList(a.Exclude), a.MinSeverity, a.MaxFindings, a.Purpose, prep.authorModel, a.Weakest, helpersJSON(a.Helpers), a.overRef, prep.targetFamily, prep.noOpenLLMsFeedback).Scan(&id); err != nil {
 		return 0, err
 	}

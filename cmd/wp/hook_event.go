@@ -127,6 +127,7 @@ type sessionEvent struct {
 	Repo             string           `json:"repo,omitempty"`
 	Branch           string           `json:"branch,omitempty"`
 	Worktree         bool             `json:"worktree,omitempty"`
+	Root             string           `json:"root,omitempty"` // gitFacts.Root
 	Model            string           `json:"model,omitempty"`
 	Source           string           `json:"source,omitempty"`
 	Prompt           string           `json:"prompt,omitempty"`
@@ -363,7 +364,9 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 		}
 	}
 	if id == "" && cwd != "" {
+		c.stateMu.Lock()
 		id = c.state.sessionIn(cwd)
+		c.stateMu.Unlock()
 	}
 	if id == "" {
 		id, hcli = harnessSessionID(os.Getenv, cwd)
@@ -615,7 +618,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		switch in.HookEventName {
 		case "SessionStart", "UserPromptSubmit", "Stop", "PostCompact", "ConfigChange":
 			git = gitFactsAt(in.Cwd)
-			ev.Repo, ev.Branch, ev.Worktree = git.Repo, git.Branch, git.Worktree
+			ev.Repo, ev.Branch, ev.Worktree, ev.Root = git.Repo, git.Branch, git.Worktree, filepath.ToSlash(git.Root)
 		}
 	}
 	ev.PermissionMode, ev.Effort = in.PermissionMode, in.effortLevel()

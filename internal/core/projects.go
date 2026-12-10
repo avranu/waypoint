@@ -81,7 +81,9 @@ type ProjectSettings struct {
 	// AuditPRs has an audit (WP-ADR20) asked for when an agent's or an
 	// editor's pull request opens and when it is marked ready at a head no
 	// audit has read; its findings become the babysitter's work and the
-	// worst hold the merge (WP-355).
+	// worst hold the merge (WP-355). Even when AuditPRs is off, active
+	// projects still auto-queue verifying follow-up audits for agent-marked
+	// fixes on earlier heads and unchecked post-fix review blocks (WP-2274).
 	AuditPRs bool `json:"audit_prs"`
 	// CIRunners: this project owns the CI runners (of the forges its repos
 	// are on): a runner fault Waypoint can't re-run away is filed here as a

@@ -374,11 +374,21 @@ func listJobs(nouns []string) string {
 	return strings.Join(p[:len(p)-1], ", ") + " and " + p[len(p)-1]
 }
 
-// jobsAhead counts the queued jobs a runner of online takes before j: in
-// j's lane, urgent pull requests' rounds first, then the rounds at the front
-// of a merge line in queuedFrontRounds's order (WP-1618), every other kind
-// before audits, oldest first (claimOrder; the audits of pull requests
-// before other audits is left out).
+// sameClaimPool reports whether jobs a and b compete for the same slots on r:
+// either they run in the same lane, or neither runs in a side lane so both
+// draw from the runner's shared --max-jobs pool (matching runnerBusyWith).
+func sameClaimPool(r *Runner, a, b jobNeeds) bool {
+	la, lb := laneOn(r, a), laneOn(r, b)
+	return la == lb || (!sideLaneOn(r, la) && !sideLaneOn(r, lb))
+}
+
+// jobsAhead counts the queued jobs a runner of online takes before j, in exact
+// agreement with claimOrder and queuedFrontRounds: in j's pool on an online
+// runner, urgent jobs (urgent pull requests' rounds and urgent pull requests'
+// or pre-PR tasks' audits, WP-2287) first, then the rounds at the front of a
+// merge line in queuedFrontRounds's order (WP-1618), then every other non-audit
+// job, then non-urgent pull request audits, then other non-urgent audits,
+// oldest first within each tier.
 func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Runner) (int, error) {
 	front, err := s.queuedFrontRounds(ctx, j.OwnerID)
 	if err != nil {
@@ -388,25 +398,27 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 	for i, f := range front {
 		place[f.id] = i
 	}
-	tier := func(audit, urgent bool, id int64) int {
+	tier := func(audit, prAudit, urgent bool, id int64) int {
 		switch _, isFront := place[id]; {
-		case audit:
-			return 3
 		case urgent:
 			return 0
 		case isFront:
 			return 1
+		case !audit:
+			return 2
+		case prAudit:
+			return 3
 		}
-		return 2
+		return 4
 	}
-	var urgent bool
-	// #nosec G202 -- a fixed SQL fragment; values are bound
-	if err := s.db.R.QueryRowContext(ctx, `SELECT `+urgentRoundJob+` FROM runner_jobs WHERE id = ?`, j.ID).Scan(&urgent); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	var urgent, prAudit bool
+	// #nosec G202 -- fixed SQL fragments; values are bound
+	if err := s.db.R.QueryRowContext(ctx, `SELECT `+urgentJob+`, `+prAuditJob+` FROM runner_jobs WHERE id = ?`, j.ID).Scan(&urgent, &prAudit); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
 	}
-	mine := tier(j.Kind == JobAudit, urgent, j.ID)
-	// #nosec G202 -- a fixed SQL fragment; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, kind, source, label, dir, cli, target_runner_id, `+urgentRoundJob+` FROM runner_jobs
+	mine := tier(j.Kind == JobAudit, prAudit, urgent, j.ID)
+	// #nosec G202 -- fixed SQL fragments; values are bound
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, kind, source, label, dir, cli, `+jobFeatureCol+`, target_runner_id, `+urgentJob+`, `+prAuditJob+` FROM runner_jobs
 		WHERE owner_id = ? AND state = 'queued' AND id != ? ORDER BY id LIMIT 1000`, j.OwnerID, j.ID)
 	if err != nil {
 		return 0, err
@@ -417,11 +429,11 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 		var id int64
 		var n jobNeeds
 		var target sql.NullInt64
-		var u bool
-		if err := rows.Scan(&id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &target, &u); err != nil {
+		var u, prA bool
+		if err := rows.Scan(&id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &target, &u, &prA); err != nil {
 			return 0, err
 		}
-		t := tier(n.kind == JobAudit, u, id)
+		t := tier(n.kind == JobAudit, prA, u, id)
 		before := t < mine
 		if t == mine {
 			if t == 1 {
@@ -434,7 +446,7 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 			continue
 		}
 		if slices.ContainsFunc(online, func(r *Runner) bool {
-			return (!target.Valid || target.Int64 == r.ID) && runnerCanTake(r, n) && laneOn(r, n) == laneOn(r, j.needs)
+			return (!target.Valid || target.Int64 == r.ID) && runnerCanTake(r, n) && sameClaimPool(r, n, j.needs)
 		}) {
 			ahead++
 		}

@@ -26,7 +26,7 @@ func (s *Server) pullRoutes(mux *http.ServeMux) {
 func (s *Server) listPulls(w http.ResponseWriter, r *http.Request) (any, error) {
 	v := r.URL.Query()
 	return s.svc.ListPullRequests(r.Context(), actorFrom(r), core.PRQuery{
-		Project: v.Get("project"), Agent: v.Get("agent"), State: v.Get("state"), Text: v.Get("q"), Repo: v.Get("repo"), Days: queryInt(r, "days", 30)})
+		Project: v.Get("project"), Agent: v.Get("agent"), State: v.Get("state"), Text: v.Get("q"), Repo: v.Get("repo"), Head: v.Get("head"), Days: queryInt(r, "days", 30)})
 }
 
 func (s *Server) getPull(w http.ResponseWriter, r *http.Request) (any, error) {

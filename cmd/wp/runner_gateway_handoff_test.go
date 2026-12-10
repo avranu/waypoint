@@ -546,3 +546,204 @@ func TestGatewayAuditHandoffGuardsAndInterruptedResend(t *testing.T) {
 		}
 	})
 }
+
+// WP-2226: gatewayUpload and concurrent runner HTTP/state calls share *cli;
+// gatewayUpload must not shallow-copy *p.c (which races with cli.send writing
+// sawVersion and concurrent updateState calls writing c.state).
+func TestGatewayUploadConcurrentWithPoll(t *testing.T) {
+	var uploadErrs atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(serverVersionHeader, "v1.2.0")
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/gateway") {
+			if err := r.ParseMultipartForm(1 << 20); err != nil {
+				uploadErrs.Add(1)
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			if r.FormValue("prompt") != "Audit." {
+				uploadErrs.Add(1)
+				http.Error(w, "bad prompt", http.StatusBadRequest)
+				return
+			}
+			f, _, err := r.FormFile("repo")
+			if err != nil {
+				uploadErrs.Add(1)
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			gotBytes, err := io.ReadAll(f)
+			_ = f.Close()
+			if err != nil || string(gotBytes) != "fake-archive-bytes" {
+				uploadErrs.Add(1)
+				http.Error(w, "bad archive", http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(gatewayTaskView{ID: "task_race", Status: "running"})
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "wp_test")
+
+	p := newTestProc(t)
+	p.c.dir = t.TempDir()
+	p.c.agent = "none"
+
+	archive, err := os.CreateTemp(t.TempDir(), "repo-*.tar.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	if _, err := archive.WriteString("fake-archive-bytes"); err != nil {
+		t.Fatal(err)
+	}
+	size := int64(len("fake-archive-bytes"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var wg sync.WaitGroup
+	var pollsOK atomic.Int64
+	var pollErrMu sync.Mutex
+	var pollErr error
+	// Simulate runnerProc.poll() concurrently calling p.c.callInto -> cli.send -> seeServerVersion.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var a pollAnswer
+		for ctx.Err() == nil {
+			if err := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", map[string]any{"runner": 1}, &a); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				pollErrMu.Lock()
+				if pollErr == nil {
+					pollErr = err
+				}
+				pollErrMu.Unlock()
+				return
+			}
+			pollsOK.Add(1)
+		}
+	}()
+	// Simulate concurrent state updates from updateStep / job goroutines sharing *cli.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10 && ctx.Err() == nil; i++ {
+			_ = p.c.updateState(func(s *State) {
+				if s.Unattended == nil {
+					s.Unattended = map[string]time.Time{}
+				}
+				s.Unattended["sess"] = time.Now()
+			})
+		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10 && ctx.Err() == nil; i++ {
+			p.c.recordUpdate("v1.2.0", "ok", false)
+		}
+	}()
+
+	for i := 0; i < 20; i++ {
+		v, err := p.gatewayUpload(ctx, "/api/v1/runner/jobs/1/gateway", "Audit.", archive, size)
+		if err != nil {
+			cancel()
+			wg.Wait()
+			t.Fatalf("gatewayUpload %d: %v", i, err)
+		}
+		if v.ID != "task_race" {
+			cancel()
+			wg.Wait()
+			t.Fatalf("gatewayUpload %d: got view %+v", i, v)
+		}
+	}
+	waitFor(t, "poll goroutine to complete at least one poll", 5*time.Second, func() bool {
+		return pollsOK.Load() > 0
+	})
+	cancel()
+	wg.Wait()
+	if pollErr != nil {
+		t.Fatalf("poll failed unexpectedly: %v", pollErr)
+	}
+	if uploadErrs.Load() != 0 {
+		t.Fatalf("gateway upload handler rejected %d requests", uploadErrs.Load())
+	}
+	if got, _ := p.c.sawVersion.Load().(string); got != "v1.2.0" {
+		t.Fatalf("sawVersion = %q, want %q", got, "v1.2.0")
+	}
+}
+
+// Audit 3281.3: cli.hookTimeout retains precedence over sendTimeout's per-call
+// upload timeout, matching the previous c.longPoll fallback order.
+func TestGatewayUploadHonorsHookTimeout(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "wp_test")
+
+	p := newTestProc(t)
+	p.c.agent = "none"
+	p.c.hookTimeout = 80 * time.Millisecond
+
+	archive, err := os.CreateTemp(t.TempDir(), "repo-*.tar.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	if _, err := archive.WriteString("fake"); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	_, err = p.gatewayUpload(context.Background(), "/api/v1/runner/jobs/1/gateway", "Audit.", archive, 4)
+	if err == nil {
+		t.Fatal("expected gatewayUpload to fail when hookTimeout expires")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("gatewayUpload took %s; hookTimeout (80ms) was ignored", elapsed)
+	}
+}
+
+// Audit 3480.10: verify sendTimeout's explicit timeout > 0 branch bounds the
+// request when neither hookTimeout nor longPoll is set (instead of falling
+// back to the 60s default httpClient).
+func TestSendTimeoutOverridesDefaultClient(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "wp_test")
+
+	c := &cli{agent: "none"}
+	start := time.Now()
+	_, err := c.sendTimeout(context.Background(), 80*time.Millisecond, "GET", "/api/v1/slow", "", nil)
+	if err == nil {
+		t.Fatal("expected sendTimeout to fail when explicit timeout expires")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("sendTimeout took %s; explicit 80ms timeout was ignored", elapsed)
+	}
+}

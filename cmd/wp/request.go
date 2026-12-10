@@ -146,16 +146,19 @@ type reqView struct {
 		Diff      string `json:"diff"`
 	} `json:"files"`
 	Cells []struct {
-		N       int    `json:"n"`
-		Command string `json:"command"`
-		Dir     string `json:"dir"`
-		Runs    []struct {
+		N         int    `json:"n"`
+		Command   string `json:"command"`
+		Dir       string `json:"dir"`
+		RunsIn    string `json:"runs_in"`
+		CantRunIn string `json:"cant_run_in"`
+		Runs      []struct {
 			Command  string `json:"command"`
 			State    string `json:"state"`
 			ExitCode *int   `json:"exit_code"`
 			Output   string `json:"output"`
 			Error    string `json:"error"`
 			Waiting  string `json:"waiting"`
+			Dir      string `json:"dir"`
 		} `json:"runs"`
 	} `json:"cells"`
 	Result struct {
@@ -252,10 +255,16 @@ func (r *reqView) text(diffs bool) string {
 	}
 	for _, c := range r.Cells {
 		fmt.Fprintf(&b, "\n$ %s", c.Command)
-		if c.Dir != "" {
+		switch {
+		case c.RunsIn != "":
+			fmt.Fprintf(&b, "   (runs in %s: it was filed in a runner job's worktree, removed when the job ended)", c.RunsIn)
+		case c.Dir != "":
 			fmt.Fprintf(&b, "   (in %s)", c.Dir)
 		}
 		b.WriteString("\n")
+		if c.CantRunIn != "" {
+			fmt.Fprintf(&b, "  can't run it: %s\n", c.CantRunIn)
+		}
 		if len(c.Runs) > 0 {
 			run := c.Runs[0]
 			if run.Command != "" && run.Command != c.Command {
@@ -269,7 +278,11 @@ func (r *reqView) text(diffs bool) string {
 			if run.ExitCode != nil {
 				code = fmt.Sprint(*run.ExitCode)
 			}
-			fmt.Fprintf(&b, "  ran: %s, exit %s\n%s\n", run.State, code, strings.TrimRight(run.Output, "\n"))
+			in := ""
+			if run.Dir != "" {
+				in = " in " + run.Dir
+			}
+			fmt.Fprintf(&b, "  ran%s: %s, exit %s\n%s\n", in, run.State, code, strings.TrimRight(run.Output, "\n"))
 			if run.Error != "" {
 				b.WriteString("  " + run.Error + "\n")
 			}

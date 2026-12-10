@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +38,11 @@ const (
 	shipBgFresh = 3 * time.Hour
 	// keptSummaryFor: how long a summary waits for the task's next wp ship.
 	keptSummaryFor = 48 * time.Hour
+	// heldShipFor: how long a held pre-PR review branch stays remembered for
+	// a follow-up wp ship after review fixes are pushed; matches claimMaxAge
+	// (7 days, claims.go) so held review state expires alongside stale claims
+	// (WP-2259).
+	heldShipFor = claimMaxAge
 )
 
 // shipEnd is one session's state of it.
@@ -59,6 +65,14 @@ type keptSummary struct {
 	Text    string    `json:"text"`
 	At      time.Time `json:"at"`
 	Session string    `json:"session,omitempty"`
+}
+
+// heldShipRecord remembers a branch whose wp ship was held for pre-PR review
+// before a pull request opened, with the task keys it was shipped for
+// (WP-2259).
+type heldShipRecord struct {
+	Keys []string  `json:"keys"`
+	At   time.Time `json:"at"`
 }
 
 // pruneShipEnds drops what is too old to matter, so the state file doesn't
@@ -85,6 +99,85 @@ func pruneShipEnds(s *State, now time.Time) {
 			delete(s.Summaries, k)
 		}
 	}
+	for k, v := range s.HeldShips {
+		if v == nil || now.Sub(v.At) > heldShipFor {
+			delete(s.HeldShips, k)
+		}
+	}
+}
+
+func cwdCheckout() string {
+	wd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	return checkoutOf(wd)
+}
+
+// sameKeySet reports whether a and b contain the same non-empty set of issue
+// keys, ignoring order, case, dashes and duplicates.
+func sameKeySet(a, b []string) bool {
+	na, nb := addKeys(nil, upperKeys(a)...), addKeys(nil, upperKeys(b)...)
+	if len(na) == 0 || len(na) != len(nb) {
+		return false
+	}
+	for _, k := range na {
+		if !slices.ContainsFunc(nb, func(bk string) bool { return sameKey(bk, k) }) {
+			return false
+		}
+	}
+	return true
+}
+
+func heldShipKey(top, branch string) string {
+	top, branch = strings.TrimSpace(top), strings.TrimSpace(branch)
+	if top == "" || branch == "" {
+		return ""
+	}
+	return filepath.Clean(top) + "\x00" + branch
+}
+
+func (c *cli) noteHeldShip(top, branch string, keys []string) {
+	k := heldShipKey(top, branch)
+	if k == "" || len(keys) == 0 {
+		return
+	}
+	if err := c.updateState(func(s *State) {
+		now := time.Now()
+		pruneShipEnds(s, now)
+		if s.HeldShips == nil {
+			s.HeldShips = map[string]*heldShipRecord{}
+		}
+		s.HeldShips[k] = &heldShipRecord{Keys: addKeys(nil, upperKeys(keys)...), At: now}
+	}); err != nil && !c.asJSON && c.err != nil {
+		_, _ = fmt.Fprintf(c.err, "Warning: couldn't remember held ship for %s (%v)\n", branch, err)
+	}
+}
+
+func (c *cli) clearHeldShip(top, branch string) {
+	k := heldShipKey(top, branch)
+	if k == "" {
+		return
+	}
+	// No check of c.state first: another wp process may have recorded the
+	// hold after this one loaded state, so the delete runs on the re-read.
+	if err := c.updateState(func(s *State) {
+		delete(s.HeldShips, k)
+	}); err != nil && !c.asJSON && c.err != nil {
+		_, _ = fmt.Fprintf(c.err, "Warning: couldn't clear held ship for %s (%v)\n", branch, err)
+	}
+}
+
+func (c *cli) hasHeldShip(top, branch string, keys []string) bool {
+	if len(keys) == 0 {
+		return false
+	}
+	// Afresh: another wp may have held this branch since this one started.
+	h := c.freshState().HeldShips[heldShipKey(top, branch)]
+	if h == nil || time.Since(h.At) > heldShipFor {
+		return false
+	}
+	return sameKeySet(h.Keys, keys)
 }
 
 // shipSession changes this session's shipEnd ("" session: nothing).

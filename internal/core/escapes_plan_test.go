@@ -116,8 +116,19 @@ func TestEscapesDueByRepoIsNotSlowerThanBefore(t *testing.T) {
 		SELECT ?, 'o/r', x, 'http://f.test/o/r/pulls/' || x, 'merged', 'm' || x, 1000 + x, 1000, 1000 + x FROM n`, prs, e.forge); err != nil {
 		t.Fatal(err)
 	}
-	for n := 1; n <= links; n++ {
-		e.bug(t, "Bug "+itoa(n), n)
+	var todoStatus int64
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT id FROM statuses WHERE project_id = ? ORDER BY position LIMIT 1`, e.proj.ID).Scan(&todoStatus); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x < ?)
+		INSERT INTO issues(project_id, number, type, title, status_id, reporter_id, created_at, updated_at)
+		SELECT ?, x, 'bug', 'Bug ' || x, ?, ?, 1000, 1000 FROM n`, links, e.proj.ID, todoStatus, e.admin.ID()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+		SELECT id, 'forgejo', 'pull', 'http://f.test/o/r/pulls/' || number, 'o/r', number, 't', 'merged', 1
+		FROM issues WHERE project_id = ?`, e.proj.ID); err != nil {
+		t.Fatal(err)
 	}
 	took := func(name string, f func() (int, error)) (int, time.Duration) {
 		t.Helper()

@@ -3245,8 +3245,12 @@ func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRo
 					return false, nil
 				}
 				limited = why
-				s.tellOnce(ctx, st, key, "A review gave up waiting on a usage limit",
-					fmt.Sprintf("%s's adversarial review isn't waiting on this limit any longer: %s. Waypoint opens the pull request without it.", s.projectKeyOf(ctx, st.projectID), why))
+				// A long quota pause releases the round as releaseQuotaHeldRound
+				// does: the notice is the opened pull request's (shipRecord).
+				if !longQuota {
+					s.tellOnce(ctx, st, key, "A review gave up waiting on a usage limit",
+						fmt.Sprintf("%s's adversarial review isn't waiting on this limit any longer: %s. Waypoint opens the pull request without it.", s.projectKeyOf(ctx, st.projectID), why))
+				}
 			}
 		}
 	}

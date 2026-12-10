@@ -75,13 +75,17 @@ func TestDoctorJobFailsWithOnePR(t *testing.T) {
 			"FAIL the runner gets an audit job (command)\nFAILED: 62-audits.mjs\n-- 62-audits.mjs took 40s\n"}}
 	s := &Service{}
 	hist := map[string]*ciRepoData{ciRepoKey(3, repo): r}
-	s.readDoctorTests(context.Background(), logs, d, hist)
+	if err := s.readDoctorTests(context.Background(), nil, logs, d, hist); err != nil {
+		t.Fatal(err)
+	}
 	if want := []string{"62-audits.mjs: the runner gets an audit job (command)"}; !slices.Equal(d.Jobs[0].Tests, want) {
 		t.Fatalf("tests = %q, want %q", d.Jobs[0].Tests, want)
 	}
 	d.Jobs[0].Tests = nil
 	logs.reads = 0
-	s.readDoctorTests(context.Background(), logs, d, hist)
+	if err := s.readDoctorTests(context.Background(), nil, logs, d, hist); err != nil {
+		t.Fatal(err)
+	}
 	if logs.reads != 0 || len(d.Jobs[0].Tests) != 1 {
 		t.Errorf("read again: %d reads, tests %q", logs.reads, d.Jobs[0].Tests)
 	}

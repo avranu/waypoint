@@ -65,7 +65,10 @@ type Runner struct {
 	// Capacity is what it last said about its machine's load (WP-366).
 	Capacity  *RunnerCapacity `json:"capacity,omitempty"`
 	CreatedAt time.Time       `json:"created_at"`
-	online    bool
+	// WorkDir is where it makes its jobs' worktrees, each removed when its
+	// job ends; "" from a wp too old to say (WP-2279).
+	WorkDir string `json:"work_dir,omitempty"`
+	online  bool
 }
 
 // RunnerRegistration is what a runner reports about itself.
@@ -77,6 +80,7 @@ type RunnerRegistration struct {
 	Version     string      `json:"version"`
 	Labels      []string    `json:"labels"`
 	AllowedDirs []string    `json:"allowed_dirs"`
+	WorkDir     string      `json:"work_dir,omitempty"`
 	CLIs        []RunnerCLI `json:"clis"`
 	Features    []string    `json:"features"`
 	MaxJobs     int         `json:"max_jobs"`
@@ -316,6 +320,11 @@ func (r *RunnerRegistration) clean() error {
 		}
 	}
 	r.AllowedDirs = dirs
+	if w, ok := cleanDir(r.WorkDir); ok && !isRootDir(w) {
+		r.WorkDir = w
+	} else {
+		r.WorkDir = ""
+	}
 	clis := make([]RunnerCLI, 0, len(runnerCLIs))
 	for _, c := range r.CLIs {
 		if !slices.Contains(runnerCLIs, c.Name) || slices.ContainsFunc(clis, func(k RunnerCLI) bool { return k.Name == c.Name }) {
@@ -353,7 +362,7 @@ func runnerActor(a *Actor) error {
 	return nil
 }
 
-const runnerCols = `r.id, r.owner_id, u.username, u.display_name, u.avatar_version, r.name, r.hostname, r.os, r.arch, r.version, r.labels, r.allowed_dirs, r.clis, r.features, r.max_jobs, r.online, r.last_seen_at, r.created_at,
+const runnerCols = `r.id, r.owner_id, u.username, u.display_name, u.avatar_version, r.name, r.hostname, r.os, r.arch, r.version, r.labels, r.allowed_dirs, r.work_dir, r.clis, r.features, r.max_jobs, r.online, r.last_seen_at, r.created_at,
 	(SELECT count(*) FROM runner_jobs j WHERE j.runner_id = r.id AND j.state = 'running')`
 
 func (s *Service) scanRunner(row interface{ Scan(...any) error }) (*Runner, error) {
@@ -363,7 +372,7 @@ func (s *Service) scanRunner(row interface{ Scan(...any) error }) (*Runner, erro
 	var labels, dirs, clis, features string
 	var seen sql.NullInt64
 	var created int64
-	if err := row.Scan(&r.ID, &r.Owner.ID, &r.Owner.Username, &disp, &avatar, &r.Name, &r.Hostname, &r.OS, &r.Arch, &r.Version, &labels, &dirs, &clis, &features, &r.MaxJobs, &r.online, &seen, &created, &r.Running); err != nil {
+	if err := row.Scan(&r.ID, &r.Owner.ID, &r.Owner.Username, &disp, &avatar, &r.Name, &r.Hostname, &r.OS, &r.Arch, &r.Version, &labels, &dirs, &r.WorkDir, &clis, &features, &r.MaxJobs, &r.online, &seen, &created, &r.Running); err != nil {
 		return nil, err
 	}
 	r.Owner.DisplayName = disp
@@ -427,8 +436,8 @@ func (s *Service) RegisterRunner(ctx context.Context, actor *Actor, reg RunnerRe
 			if n >= maxRunnersPerUser {
 				return invalid("you have %d runners already; remove some in Settings → Runners", n)
 			}
-			res, err := t.ExecContext(ctx, `INSERT INTO runners(owner_id, name, hostname, os, arch, version, labels, allowed_dirs, clis, features, max_jobs, online, last_seen_at, created_at)
-				VALUES (?,?,?,?,?,?,?,?,?,?,?,1,?,?)`, actor.User.ID, reg.Name, reg.Hostname, reg.OS, reg.Arch, reg.Version, string(labels), string(dirs), string(clis), string(features), reg.MaxJobs, now, now)
+			res, err := t.ExecContext(ctx, `INSERT INTO runners(owner_id, name, hostname, os, arch, version, labels, allowed_dirs, work_dir, clis, features, max_jobs, online, last_seen_at, created_at)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)`, actor.User.ID, reg.Name, reg.Hostname, reg.OS, reg.Arch, reg.Version, string(labels), string(dirs), reg.WorkDir, string(clis), string(features), reg.MaxJobs, now, now)
 			if err != nil {
 				return err
 			}
@@ -436,8 +445,8 @@ func (s *Service) RegisterRunner(ctx context.Context, actor *Actor, reg RunnerRe
 		case err != nil:
 			return err
 		default:
-			if _, err := t.ExecContext(ctx, `UPDATE runners SET hostname = ?, os = ?, arch = ?, version = ?, labels = ?, allowed_dirs = ?, clis = ?, features = ?, max_jobs = ?, online = 1, last_seen_at = ? WHERE id = ?`,
-				reg.Hostname, reg.OS, reg.Arch, reg.Version, string(labels), string(dirs), string(clis), string(features), reg.MaxJobs, now, id); err != nil {
+			if _, err := t.ExecContext(ctx, `UPDATE runners SET hostname = ?, os = ?, arch = ?, version = ?, labels = ?, allowed_dirs = ?, work_dir = ?, clis = ?, features = ?, max_jobs = ?, online = 1, last_seen_at = ? WHERE id = ?`,
+				reg.Hostname, reg.OS, reg.Arch, reg.Version, string(labels), string(dirs), reg.WorkDir, string(clis), string(features), reg.MaxJobs, now, id); err != nil {
 				return err
 			}
 		}
@@ -977,18 +986,18 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 	return true
 }
 
-// claimOrder is the queue a runner takes from, in turn: the rounds of
-// urgent pull requests (WP-686), then the rounds at the front of a merge
-// line, which claimRunnerJob takes by frontRounds, not from this list
-// (WP-1618, WP-ADR149), every kind but audits, then audits of pull
-// requests, then the other audits. Each lists its jobs oldest first; the
-// parameters are the owner, the runner, JobAudit, auditSource, the id to
-// start after and a page size.
+// claimOrder is the queue a runner takes from, in turn: the rounds and audits
+// of urgent pull requests and urgent pre-PR tasks/branches (WP-686, WP-2287),
+// then the rounds at the front of a merge line, which claimRunnerJob takes by
+// frontRounds, not from this list (WP-1618, WP-ADR149), every non-audit kind,
+// then non-urgent audits of pull requests, then the other audits. Each lists
+// its jobs oldest first; the parameters are the owner, the runner, JobAudit,
+// auditSource, the id to start after and a page size.
 const claimUrgent = 0
 
 var claimOrder = []string{
 	claimUrgent: `SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
-		AND kind != ?3 AND ` + urgentRoundJob + ` AND id > ?5 ORDER BY id LIMIT ?6`,
+		AND ` + urgentJob + ` AND id > ?5 ORDER BY id LIMIT ?6`,
 	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
 		AND kind != ?3 AND id > ?5 ORDER BY id LIMIT ?6`,
 	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
@@ -1113,11 +1122,12 @@ func (s *Service) frontRounds(ctx context.Context, r *Runner, lanes []string) ([
 }
 
 // claimRunnerJob takes the oldest queued job of the runner's owner that
-// this runner may run, atomically. The round of an urgent pull request
-// goes first, then the round of a pull request at the front of its merge
+// this runner may run, atomically. Rounds and audits of urgent pull requests
+// (and audits of urgent pre-PR tasks/branches, WP-2287) go first, then the
+// round of a pull request at the front of its merge
 // line, the line served least recently first (frontRounds): a round of a
 // pull request further back must not hold up the one the line waits for
-// (WP-1618, WP-ADR149). Audits come after every other kind, and
+// (WP-1618, WP-ADR149). Non-urgent audits come after every other kind, and
 // an audit of a pull request before other audits: those are background
 // reads, and a batch of them queued at once would otherwise hold the runner
 // for hours while babysit rounds, autopilot steps, sessions and the audit a

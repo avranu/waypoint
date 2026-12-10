@@ -821,11 +821,17 @@ func TestCodeRabbitPolicyEdgeCases(t *testing.T) {
 		if v, _ := be.s.serverSetting(be.ctx, be.s.db.R, codeRabbitLimitedKey(be.f.ID)); v == "" {
 			t.Fatal("edited coderabbitai[bot] rate-limit comment via syncReviewComments was not recorded")
 		}
-		// Advancing past 30m expires the cooldown naturally (without dropping the setting).
+		// Advancing past 30m expires the active cooldown, entering the 1h post-cooldown
+		// pressure window where optional follow-ups still hold off; after the pressure
+		// window clears naturally (without dropping the setting), follow-ups have headroom.
 		be.setClock(be.clockNow().Add(31 * time.Minute))
+		if ok, why, err := be.s.codeRabbitQuotaHeadroom(be.ctx, be.f.ID, 999, 1); err != nil || ok || !strings.Contains(why, "saving quota for first reviews") {
+			t.Fatalf("during post-cooldown pressure window: ok=%v why=%q err=%v", ok, why, err)
+		}
+		be.setClock(be.clockNow().Add(codeRabbitPressureWindow))
 		ok, why, err := be.s.codeRabbitQuotaHeadroom(be.ctx, be.f.ID, 999, 1)
 		if err != nil || !ok {
-			t.Fatalf("after cooldown expiry: ok=%v why=%q err=%v", ok, why, err)
+			t.Fatalf("after cooldown and pressure expiry: ok=%v why=%q err=%v", ok, why, err)
 		}
 
 		// Another PR asked recently (under a renamed CodeRabbit rule) that got
@@ -842,8 +848,9 @@ func TestCodeRabbitPolicyEdgeCases(t *testing.T) {
 		pe.prHook("opened", ForgePR{Number: 51, Title: "Waiting PR", Author: "alex", HeadRef: "w51", HeadSHA: "111aaa", State: "open"}, sampleDiff, nil)
 		pe.settle()
 		pe.s.noteCodeRabbitRateLimit(pe.ctx, pe.f.ID, pe.s.now(), 3*time.Hour)
-		// Advance past the 3-hour rate limit: #51 is still unreviewed and must keep blocking follow-ups.
-		pe.setClock(pe.clockNow().Add(3*time.Hour + 5*time.Minute))
+		// Advance past the 3-hour rate limit AND the post-cooldown pressure window:
+		// #51 is still unreviewed and must keep blocking follow-ups.
+		pe.setClock(pe.clockNow().Add(3*time.Hour + codeRabbitPressureWindow + 5*time.Minute))
 		ok2, why2, err := pe.s.codeRabbitQuotaHeadroom(pe.ctx, pe.f.ID, 999, 1)
 		if err != nil || ok2 || !strings.Contains(why2, "waiting for their first CodeRabbit review") {
 			t.Fatalf("rate-limited asked-but-unreviewed PR should block follow-up after 3h cooldown lifts: ok=%v why=%q err=%v", ok2, why2, err)

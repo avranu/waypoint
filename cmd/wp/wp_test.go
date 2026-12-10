@@ -44,6 +44,7 @@ func TestMain(m *testing.M) {
 		_ = os.Unsetenv(k)
 	}
 	_ = os.Setenv("WP_NO_GIT", "1")
+	_ = os.Setenv("WP_NO_BRIEF", "1")
 	_ = os.Setenv("WP_CODE_UPLOAD", "off")
 	_ = os.Setenv(slotSendEnv, "off")
 	_ = os.Setenv(slotCPUEnv, "off") // tests that want a bound set it
@@ -1172,5 +1173,72 @@ func TestConfirmWithoutAnswer(t *testing.T) {
 	c := &cli{out: &out, err: &out, cur: rmCmd}
 	if err := c.confirm(false, "Delete X?"); err == nil || !strings.Contains(err.Error(), "--yes") {
 		t.Errorf("confirm on EOF = %v", err)
+	}
+}
+
+// WP-2281: wp new --for with a restricted token tells the agent to omit --for
+// and never ask a person; omitting --for files the task directly under agent
+// provenance.
+func TestNewWithForRefusalGuidesOmitFor(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	u, err := e.svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{Username: "robin", Email: "robin@example.com", Password: "correct horse battery", IsAdmin: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	me := &core.Actor{User: u}
+	if _, err := e.svc.CreateProject(ctx, me, core.ProjectInput{Name: ptr("Wayfarer"), Key: ptr("WAYF")}); err != nil {
+		t.Fatal(err)
+	}
+	var assistantPerms []core.Permission
+	for _, p := range users.PermissionPresets {
+		if p.Key == "assistant" {
+			assistantPerms = p.Permissions
+			break
+		}
+	}
+	if len(assistantPerms) == 0 {
+		t.Fatal("assistant preset not found")
+	}
+	tok, _, err := e.svc.CreateToken(ctx, me, core.TokenSpec{
+		Name:        "babysitter",
+		Agent:       "anthropic/claude-opus-5-5",
+		Permissions: assistantPerms,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WAYPOINT_TOKEN", tok)
+
+	out, code := e.run("new", "Follow-up cleanup", "-p", "WAYF", "--for", "claude")
+	if code == 0 {
+		t.Fatalf("wp new --for succeeded without agents.manage:\n%s", out)
+	}
+	for _, want := range []string{"agents.manage", "Omit --for", "agent provenance", "never ask a person"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("wp new --for error lacks %q:\n%s", want, out)
+		}
+	}
+
+	out = e.wp("new", "Follow-up cleanup", "-p", "WAYF")
+	if !strings.Contains(out, "Created WAYF-1") {
+		t.Fatalf("wp new without --for:\n%s", out)
+	}
+	d, err := e.svc.GetIssue(ctx, me, "WAYF-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.ReporterAgent != "anthropic/claude-opus-5-5" || d.Agent != "anthropic/claude-opus-5-5" {
+		t.Errorf("ReporterAgent=%q Agent=%q, want anthropic/claude-opus-5-5", d.ReporterAgent, d.Agent)
+	}
+
+	help, code := e.run("new", "-h")
+	if code != 0 || !strings.Contains(help, "omit --for") {
+		t.Errorf("wp new -h (code %d) should mention omitting --for:\n%s", code, help)
+	}
+	for _, line := range commonSyntax {
+		if strings.Contains(line, "wp new") && strings.Contains(line, "--for") {
+			t.Errorf("commonSyntax should not advertise --for on wp new: %s", line)
+		}
 	}
 }

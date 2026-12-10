@@ -1097,7 +1097,7 @@ func TestWP2121ReviewFirstOnceConflictPreservesHoldOnly(t *testing.T) {
 		Review: ShipAuto, byWaypoint: true, holdOnly: true,
 		facts: &shipFacts{holdOnly: true},
 	}
-	_, _, _, err := e.s.reviewFirstOnce(e.ctx, e.ag, e.p, in, "acme/app", "wp-1-first", "main", false)
+	_, _, _, err := e.s.reviewFirstOnce(e.ctx, e.ag, e.p, in, "acme/app", "wp-1-first", "main", 0)
 	if err != nil {
 		t.Fatalf("reviewFirstOnce: %v", err)
 	}
