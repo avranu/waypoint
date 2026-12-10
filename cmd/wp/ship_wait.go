@@ -211,6 +211,9 @@ func (c *cli) waitHeldShip(f prOpenFlags, so shipOpts, o *openedPR, raw []byte, 
 		return nil, nil, true, fmt.Errorf("printing the review's findings: %w", err)
 	}
 	c.ackShipNews(task, branch, n.IDs)
+	if n.Outcome == "ended" && n.Pull != nil {
+		c.clearHeldShip(cwdCheckout(), branch)
+	}
 	if n.Outcome == "ended" && summary != "" && n.Pull != nil {
 		t := readShipTurn(o)
 		if t.putOff != "" {

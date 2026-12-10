@@ -321,6 +321,16 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 	if err != nil {
 		return false, err
 	}
+	top := cwdCheckout()
+	heldKeys := upperKeys(keys)
+	if len(heldKeys) == 0 && o.key != "" {
+		heldKeys = []string{strings.ToUpper(o.key)}
+	}
+	if o.Held != "" {
+		c.noteHeldShip(top, o.branch, heldKeys)
+	} else {
+		c.clearHeldShip(top, o.branch)
+	}
 	summaryKey := cmpStr(cmpStr(key, o.key), branchSummaryKey(o.branch))
 	summary, kept := c.shipSummary(summaryKey, *so.summary, so.summaryGiven)
 	if kept && !c.asJSON {
@@ -331,7 +341,11 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 		if err != nil || done {
 			return false, err
 		}
+		branch := o.branch
 		o, raw = o2, raw2
+		if o.Held == "" {
+			c.clearHeldShip(top, cmpStr(o.branch, branch))
+		}
 	}
 	if o.Held != "" {
 		keptWhy, putOff := "", ""

@@ -374,3 +374,78 @@ func TestPrepSampleDrawsAreTheSeedsOwn(t *testing.T) {
 		}
 	}
 }
+
+// Fast paths in pBest (k==2 3-candidate), sampleFlat (k==2 Cholesky), and
+// prepAged (same-age cache) match the general implementations exactly,
+// including tie-breaking.
+func TestPrepFastPathsMatchGeneral(t *testing.T) {
+	// Compare k==2 fast path in pBest against the general sparse loop on
+	// identical draws, including exact ties (d0==0, d1==0, d0==d1, d0==d1==0).
+	draws := make([]float64, prepDraws*2)
+	tieCases := [][2]float64{
+		{0, 0},
+		{0, -1},
+		{-1, 0},
+		{-1, -1},
+		{1, 1},
+		{0, 1},
+		{1, 0},
+		{-0.5, -0.25},
+		{-0.25, -0.5},
+	}
+	for i := range prepDraws {
+		tc := tieCases[i%len(tieCases)]
+		draws[2*i], draws[2*i+1] = tc[0], tc[1]
+	}
+	f := &prepFit{
+		Arms:  []string{prepArmChat, prepArmAgent},
+		Mean:  []float64{-0.1, 0.2},
+		Cov:   [][]float64{{0.3, 0.05}, {0.05, 0.4}},
+		draws: draws,
+	}
+	fast := f.pBest([][]float64{{0, 0}, {1, 0}, {0, 1}})
+	// A duplicate baseline candidate forces the general sparse loop over the same
+	// draws; strict `<` tie-breaking means candidate 3 can never beat candidate 0.
+	gen := f.pBest([][]float64{{0, 0}, {1, 0}, {0, 1}, {0, 0}})
+	if gen[3] != 0 {
+		t.Fatalf("duplicate baseline candidate won %v of draws, want 0", gen[3])
+	}
+	for i := range 3 {
+		if fast[i] != gen[i] {
+			t.Fatalf("pBest fast[%d]=%v != general[%d]=%v", i, fast[i], i, gen[i])
+		}
+	}
+
+	// Compare sampleFlat k==2 fast path directly against production sampleFlatGeneral on the same fit.
+	f2 := &prepFit{
+		Arms: []string{prepArmChat, prepArmAgent},
+		Mean: []float64{-0.1, 0.2},
+		Cov:  [][]float64{{0.3, 0.05}, {0.05, 0.4}},
+	}
+	gotFast := f2.sampleFlat()
+	gotGen := f2.sampleFlatGeneral(prepNormals(2))
+	if !slices.Equal(gotFast, gotGen) {
+		for n := range len(gotFast) {
+			if gotFast[n] != gotGen[n] {
+				t.Fatalf("sampleFlat k==2 diverged from sampleFlatGeneral at index %d: fast=%v general=%v", n, gotFast[n], gotGen[n])
+			}
+		}
+	}
+
+	// Compare prepAged cached weights against prepRecency across repeated and varying ages.
+	obs := []prepObs{
+		{Age: 0, W: 1},
+		{Age: 5, W: 1},
+		{Age: 5, W: 1},
+		{Age: 14, W: 1},
+		{Age: 14, W: 1},
+		{Age: 30, W: 1},
+	}
+	aged := prepAged(obs, 14, 0)
+	for i, o := range aged {
+		want := prepRecency(obs[i].Age, 14)
+		if o.W != want {
+			t.Fatalf("prepAged[%d] (age=%v) W=%v, want %v", i, obs[i].Age, o.W, want)
+		}
+	}
+}

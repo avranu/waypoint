@@ -30,7 +30,7 @@ type prepFit struct {
 	N     float64     // the observations' weights, summed
 	// ArmN: each arm's weighted observations; the last is no pointers'.
 	ArmN  []float64
-	draws [][]float64
+	draws []float64
 	beta  []float64
 	inv   [][]float64
 	p     int
@@ -66,46 +66,52 @@ func fitPrepArms(arms []string, obs []prepObs, spread float64) *prepFit {
 	}
 	d := p + k
 	f := &prepFit{Arms: slices.Clone(arms), ArmN: make([]float64, k+1)}
-	xtx := make([][]float64, d)
-	for i := range xtx {
-		xtx[i] = make([]float64, d)
-	}
+	xtx := make([]float64, d*d)
 	xty := make([]float64, d)
 	z := make([]float64, d)
-	row := func(o *prepObs) {
-		copy(z, o.X)
-		for j := range k {
-			z[p+j] = 0
-			if j < len(o.Arm) {
-				z[p+j] = o.Arm[j]
-			}
-		}
-	}
 	var sumW, sumY, sumYY float64
 	for n := range obs {
 		o := &obs[n]
 		if o.W <= 0 || len(o.X) != p {
 			continue
 		}
-		row(o)
+		copy(z, o.X)
+		for j := range k {
+			if j < len(o.Arm) {
+				z[p+j] = o.Arm[j]
+			} else {
+				z[p+j] = 0
+			}
+		}
+		w := o.W
 		for i := range d {
-			if z[i] == 0 {
+			zi := z[i]
+			if zi == 0 {
 				continue
 			}
-			xty[i] += o.W * z[i] * o.Y
-			for j := range d {
-				xtx[i][j] += o.W * z[i] * z[j]
+			wzi := w * zi
+			xty[i] += wzi * o.Y
+			rowOff := i * d
+			for j := i; j < d; j++ {
+				if zj := z[j]; zj != 0 {
+					xtx[rowOff+j] += wzi * zj
+				}
 			}
 		}
-		sumW += o.W
-		sumY += o.W * o.Y
-		sumYY += o.W * o.Y * o.Y
+		sumW += w
+		sumY += w * o.Y
+		sumYY += w * o.Y * o.Y
 		none := 1.0
 		for j := range k {
-			f.ArmN[j] += o.W * z[p+j]
+			f.ArmN[j] += w * z[p+j]
 			none -= z[p+j]
 		}
-		f.ArmN[k] += o.W * max(none, 0)
+		f.ArmN[k] += w * max(none, 0)
+	}
+	for i := range d {
+		for j := i + 1; j < d; j++ {
+			xtx[j*d+i] = xtx[i*d+j]
+		}
 	}
 	f.N = sumW
 	prior := make([]float64, d)
@@ -123,8 +129,9 @@ func fitPrepArms(arms []string, obs []prepObs, spread float64) *prepFit {
 		a := make([][]float64, d)
 		for i := range d {
 			a[i] = make([]float64, d)
+			rowOff := i * d
 			for j := range d {
-				a[i][j] = xtx[i][j] / sigma2
+				a[i][j] = xtx[rowOff+j] / sigma2
 			}
 			a[i][i] += prior[i]
 		}
@@ -138,8 +145,9 @@ func fitPrepArms(arms []string, obs []prepObs, spread float64) *prepFit {
 		rss := sumYY
 		for i := range d {
 			rss -= 2 * beta[i] * xty[i]
+			rowOff := i * d
 			for j := range d {
-				rss += beta[i] * xtx[i][j] * beta[j]
+				rss += beta[i] * xtx[rowOff+j] * beta[j]
 			}
 		}
 		rss = max(rss, 0)
@@ -197,13 +205,23 @@ const prepForecastDays = 28
 // age then: a half after each half-life (0: nothing ages).
 func prepAged(obs []prepObs, halfLife, back float64) []prepObs {
 	out := make([]prepObs, 0, len(obs))
+	var lastAge, lastW float64
+	hasLast := false
 	for _, o := range obs {
 		if o.Age < back {
 			continue
 		}
-		o.W = 1
 		if halfLife > 0 {
-			o.W = prepRecency(o.Age-back, halfLife)
+			if hasLast && o.Age == lastAge {
+				o.W = lastW
+			} else {
+				lastAge = o.Age
+				lastW = prepRecency(o.Age-back, halfLife)
+				hasLast = true
+				o.W = lastW
+			}
+		} else {
+			o.W = 1
 		}
 		out = append(out, o)
 	}
@@ -490,12 +508,40 @@ var prepNormalsByArms = struct {
 	k map[int][]float64
 }{k: map[int][]float64{}}
 
-// sample draws the effects prepDraws times, once.
-func (f *prepFit) sample() [][]float64 {
+// sampleFlat draws the effects prepDraws times, once, stored flat (k per draw).
+func (f *prepFit) sampleFlat() []float64 {
 	if f.draws != nil {
 		return f.draws
 	}
 	k := len(f.Arms)
+	if k == 0 {
+		f.draws = []float64{}
+		return f.draws
+	}
+	zs := prepNormals(k)
+	if k == 2 {
+		rows := make([]float64, prepDraws*k)
+		l00 := math.Sqrt(max(f.Cov[0][0], 1e-12))
+		l10 := f.Cov[1][0] / l00
+		l11 := math.Sqrt(max(f.Cov[1][1]-l10*l10, 1e-12))
+		m0, m1 := f.Mean[0], f.Mean[1]
+		for n := 0; n+1 < len(zs) && n+1 < len(rows); n += 2 {
+			z0, z1 := zs[n], zs[n+1]
+			rows[n] = m0 + l00*z0
+			rows[n+1] = m1 + l10*z0 + l11*z1
+		}
+		f.draws = rows
+		return rows
+	}
+	f.draws = f.sampleFlatGeneral(zs)
+	return f.draws
+}
+
+// sampleFlatGeneral computes correlated posterior draws via general Cholesky
+// decomposition for any arm count k >= 1.
+func (f *prepFit) sampleFlatGeneral(zs []float64) []float64 {
+	k := len(f.Arms)
+	rows := make([]float64, prepDraws*k)
 	l := make([][]float64, k)
 	for i := range k {
 		l[i] = make([]float64, k)
@@ -511,21 +557,27 @@ func (f *prepFit) sample() [][]float64 {
 			}
 		}
 	}
-	zs := prepNormals(k)
-	out := make([][]float64, prepDraws)
-	rows := make([]float64, prepDraws*k)
-	for n := range out {
-		z := zs[n*k : (n+1)*k]
-		row := rows[n*k : (n+1)*k : (n+1)*k]
+	for n := range prepDraws {
+		off := n * k
 		for i := range k {
-			row[i] = f.Mean[i]
+			v := f.Mean[i]
 			for j := 0; j <= i; j++ {
-				row[i] += l[i][j] * z[j]
+				v += l[i][j] * zs[off+j]
 			}
+			rows[off+i] = v
 		}
-		out[n] = row
 	}
-	f.draws = out
+	return rows
+}
+
+// sample returns sampleFlat as prepDraws slices of length k.
+func (f *prepFit) sample() [][]float64 {
+	k := len(f.Arms)
+	rows := f.sampleFlat()
+	out := make([][]float64, prepDraws)
+	for n := range out {
+		out[n] = rows[n*k : (n+1)*k : (n+1)*k]
+	}
 	return out
 }
 
@@ -538,24 +590,70 @@ func (f *prepFit) pBest(cands [][]float64) []float64 {
 	if len(cands) == 0 {
 		return out
 	}
-	draws := f.sample()
-	for _, d := range draws {
+	k := len(f.Arms)
+	if k == 0 {
+		out[0] = 1
+		return out
+	}
+	draws := f.sampleFlat()
+	if k == 2 && len(cands) == 3 &&
+		len(cands[0]) == 2 && cands[0][0] == 0 && cands[0][1] == 0 &&
+		len(cands[1]) == 2 && cands[1][0] == 1 && cands[1][1] == 0 &&
+		len(cands[2]) == 2 && cands[2][0] == 0 && cands[2][1] == 1 {
+		var c0, c1, c2 int
+		for n := 0; n < len(draws); n += 2 {
+			d0, d1 := draws[n], draws[n+1]
+			best, at := 0.0, 0
+			if d0 < best {
+				best, at = d0, 1
+			}
+			if d1 < best {
+				at = 2
+			}
+			switch at {
+			case 0:
+				c0++
+			case 1:
+				c1++
+			default:
+				c2++
+			}
+		}
+		invN := 1.0 / float64(prepDraws)
+		out[0] = float64(c0) * invN
+		out[1] = float64(c1) * invN
+		out[2] = float64(c2) * invN
+		return out
+	}
+	type term struct {
+		j int
+		w float64
+	}
+	sparse := make([][]term, len(cands))
+	for c, load := range cands {
+		for j, w := range load {
+			if w != 0 && j < k {
+				sparse[c] = append(sparse[c], term{j: j, w: w})
+			}
+		}
+	}
+	counts := make([]int, len(cands))
+	for n := 0; n < len(draws); n += k {
 		best, at := math.Inf(1), 0
-		for c, load := range cands {
+		for c, terms := range sparse {
 			var v float64
-			for j, w := range load {
-				if w != 0 && j < len(d) {
-					v += w * d[j]
-				}
+			for _, t := range terms {
+				v += t.w * draws[n+t.j]
 			}
 			if v < best {
 				best, at = v, c
 			}
 		}
-		out[at]++
+		counts[at]++
 	}
-	for i := range out {
-		out[i] /= float64(len(draws))
+	invN := 1.0 / float64(prepDraws)
+	for i, c := range counts {
+		out[i] = float64(c) * invN
 	}
 	return out
 }
@@ -630,7 +728,7 @@ func prepRecency(days, halfLife float64) float64 {
 	if days <= 0 {
 		return 1
 	}
-	return math.Pow(0.5, days/halfLife)
+	return math.Exp2(-days / halfLife)
 }
 
 // prepDummies turns labels into 0/1 columns, one per label that at least

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/db"
 	"git.jmann.me/claude/waypoint/internal/testnet"
 )
 
@@ -49,6 +50,11 @@ func TestTranscriptDir(t *testing.T) {
 func TestRunBackupCLI(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "waypoint.db")
+	if d, err := db.OpenFresh(context.Background(), dbPath); err != nil {
+		t.Fatal(err)
+	} else if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
 	backups := filepath.Join(dir, "backups")
 	t.Setenv("WAYPOINT_DB", dbPath)
 	if err := os.MkdirAll(backups, 0o750); err != nil {

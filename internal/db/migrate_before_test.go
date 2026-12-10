@@ -65,7 +65,7 @@ func snapshotBefore(ctx context.Context, t *testing.T, name string) []byte {
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 	path := filepath.Join(dir, "w.db")
-	w, err := sql.Open("sqlite", dsn(path, false))
+	w, err := sql.Open("sqlite", dsnMode(path, false, true))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,10 +81,34 @@ func snapshotBefore(ctx context.Context, t *testing.T, name string) []byte {
 			t.Fatal(err)
 		}
 	}
-	for _, n := range names[start:] {
+	saveAt := func(migName string) []byte {
+		out := filepath.Join(dir, "snap-"+migName+".db")
+		if _, err := w.ExecContext(ctx, `VACUUM INTO ?`, out); err != nil {
+			t.Fatal(err)
+		}
+		b, err := os.ReadFile(out) // #nosec G304 -- our own temp file
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(out)
+		if snapshots.at == nil {
+			snapshots.at = map[string][]byte{}
+		}
+		snapshots.at[migName] = b
+		return b
+	}
+	for i := start; i < len(names); i++ {
+		n := names[i]
 		base := strings.TrimPrefix(n, "migrations/")
 		if base >= name {
 			break
+		}
+		// Cache periodic checkpoints along the chain so an earlier migration
+		// tested later in the same process doesn't replay from 0001.
+		if i > start && i%40 == 0 {
+			if _, ok := snapshots.at[base]; !ok {
+				saveAt(base)
+			}
 		}
 		body, err := migrations.ReadFile(n)
 		if err != nil {
@@ -94,19 +118,7 @@ func snapshotBefore(ctx context.Context, t *testing.T, name string) []byte {
 			t.Fatalf("%s: %v", base, err)
 		}
 	}
-	out := filepath.Join(dir, "snapshot.db")
-	if _, err := w.ExecContext(ctx, `VACUUM INTO ?`, out); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(out) // #nosec G304 -- our own temp file
-	if err != nil {
-		t.Fatal(err)
-	}
-	if snapshots.at == nil {
-		snapshots.at = map[string][]byte{}
-	}
-	snapshots.at[name] = data
-	return data
+	return saveAt(name)
 }
 
 // migrateBefore opens, as a fresh file in the test's temp directory and as
@@ -124,7 +136,7 @@ func migrateBefore(ctx context.Context, t *testing.T, name string) (*sql.DB, str
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	w, err := sql.Open("sqlite", dsn(path, false))
+	w, err := sql.Open("sqlite", dsnMode(path, false, true))
 	if err != nil {
 		t.Fatal(err)
 	}

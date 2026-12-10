@@ -1131,8 +1131,19 @@ func (s *Service) CreateIssue(ctx context.Context, actor *Actor, in IssueInput) 
 				return err
 			}
 		}
-		s.noteIssueMentions(ctx, t, actor, id)
-		s.noteNamedRelations(ctx, t, actor, id, "")
+		sc := ScanMentions(in.Title + "\n" + in.Description)
+		needMentions := sc.any()
+		if !needMentions && strings.TrimSpace(in.Description) != "" {
+			if idx, err := s.glossaryWords(ctx, t); err != nil || len(idx.first) > 0 {
+				needMentions = true
+			}
+		}
+		if needMentions {
+			s.noteIssueMentions(ctx, t, actor, id)
+		}
+		if len(sc.Keys) > 0 {
+			s.noteNamedRelations(ctx, t, actor, id, "")
+		}
 		if o, ok := origin[0].(int64); ok && o != id && o != parentID {
 			if _, err := s.insertRelation(ctx, t, newRelation{Src: id, Dst: o, Kind: "follows", Found: "session", Basis: "inferred"}); err != nil {
 				return err
