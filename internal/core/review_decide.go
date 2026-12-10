@@ -633,11 +633,17 @@ func (s *Service) roundCheckState(ctx context.Context, q queryer, round, auditID
 // Decisions, Undecided, Decided): the audit whose findings are the round's is
 // the session's own report of the review it ran, else the reviewer's
 // (againAuditSQL); a reviewer still going is the round's until it ends.
+// QuotaSkipped is the round's skipped_low_quota row, written in the
+// transaction that closed the round unreviewed (maybeQuotaSkipReviewAfter),
+// whatever reviewer it had: one that read nothing doesn't undo the skip
+// (4123.2).
 func (s *Service) reviewFacts(ctx context.Context, id int64, in *roundIn) error {
 	var own, chosen int64
 	var note string
 	if err := s.db.R.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM review_again_decisions WHERE round_id = w.id), w.audit_note,
-			coalesce(`+againOwnSQL+`, 0), coalesce(`+againReviewerSQL+`, 0) FROM work_log w WHERE w.id = ?`, id).Scan(&in.Decisions, &note, &own, &chosen); err != nil {
+			coalesce(`+againOwnSQL+`, 0), coalesce(`+againReviewerSQL+`, 0),
+			EXISTS (SELECT 1 FROM review_quota_events e WHERE e.round_id = w.id AND e.strategy = ?)
+		FROM work_log w WHERE w.id = ?`, QuotaStrategySkipped, id).Scan(&in.Decisions, &note, &own, &chosen, &in.QuotaSkipped); err != nil {
 		return err
 	}
 	in.OwnID, in.Own = own, own != 0
@@ -653,7 +659,6 @@ func (s *Service) reviewFacts(ctx context.Context, id int64, in *roundIn) error 
 		}
 	}
 	in.HandedOver = in.AuditID == 0 && strings.Contains(note, stakesNoClaude)
-	in.QuotaSkipped = in.AuditID == 0 && strings.Contains(note, quotaSkippedNote)
 	ids := []int64{in.AuditID}
 	seen := map[int64]bool{}
 	for _, aid := range ids {

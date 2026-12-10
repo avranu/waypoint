@@ -1837,3 +1837,50 @@ func TestQuotaSkippedShipWordsKeepUncheckedMarks(t *testing.T) {
 		t.Fatalf("session text %q leaves out the retro task", session)
 	}
 }
+
+// TestLowQuotaSkipWithReadNothingReviewerStaysReviewed (4123.2): a round
+// skipped for low quota after its Claude reviewer finished having read
+// nothing (planByReviewer's ownOrSkip) is the skip's, so a ship opens its
+// pull request. The done reviewer under the round's key doesn't make it a
+// round with no review.
+func TestLowQuotaSkipWithReadNothingReviewerStaysReviewed(t *testing.T) {
+	a, box := auditAPEnv(t)
+	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Reviewer read nothing", Agent: "claude"})
+	a.finish(first.Key)
+	a.grokPR(first.ID, 7, "ddd444")
+	fiveReset := a.clockNow().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+		a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 87.0, fiveReset.UnixMilli(), "box"); err != nil {
+		t.Fatal(err)
+	}
+	a.stopWith("Ready to ship.")
+	roundID := a.step().reviewID.Int64
+	a.tick(61 * time.Second)
+	a.endAudit(box, "failed")
+	a.tick(reviewAuditRecheck + time.Second)
+	a.s.Wait()
+	if skipped, _, _, err := a.s.roundQuotaSkipInfo(a.ctx, roundID); err != nil || !skipped {
+		t.Fatalf("round not skipped for low quota: %v %v (step %q)", skipped, err, a.step().detail)
+	}
+	// The reviewer the skip followed: done, having read nothing.
+	_, primary := a.roundAuditRow(roundID)
+	if primary == nil {
+		t.Fatal("no primary audit")
+	}
+	now := a.clockNow().UnixMilli()
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, request_key, purpose, owner_id, attempts, created_at, finished_at)
+		SELECT project_id, forge_id, repo, target, ref, 'done', 'sonnet', ?, 'review', owner_id, '[{"model":"sonnet","round":0,"outcome":"nothing"}]', ?, ? FROM code_audits WHERE id = ?`,
+		fmt.Sprintf(reviewerAuditKey, roundID), now, now, primary.ID); err != nil {
+		t.Fatal(err)
+	}
+	var in roundIn
+	if err := a.s.reviewFacts(a.ctx, roundID, &in); err != nil {
+		t.Fatal(err)
+	}
+	if in.AuditID == 0 || !in.ReadNothing {
+		t.Fatalf("facts = %+v, want the read-nothing reviewer as the round's audit", in)
+	}
+	if !in.QuotaSkipped || !in.reviewed() {
+		t.Fatalf("facts = %+v: a quota-skipped round counts as reviewed whatever its reviewer read", in)
+	}
+}
