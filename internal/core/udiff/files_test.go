@@ -64,3 +64,17 @@ func TestHeaderPaths(t *testing.T) {
 		}
 	}
 }
+
+// A rename into a path holding " b/" is matched by its new path, though the
+// header splits at the last " b/" otherwise (review c9510).
+func TestFilterFilesRenameIntoPathWithSpaceB(t *testing.T) {
+	f := ".github/workflows/a b/c.yml"
+	diff := "diff --git a/old.yml b/" + f + "\nsimilarity index 90%\nrename from old.yml\nrename to " + f + "\n"
+	got, matched := FilterFilesMatched(diff, []string{f})
+	if got != diff || len(matched) != 1 || matched[0] != f {
+		t.Errorf("kept %q, matched %v", got, matched)
+	}
+	if _, matched := FilterFilesMatched(diff, []string{"old.yml"}); len(matched) != 1 {
+		t.Errorf("old path not matched: %v", matched)
+	}
+}

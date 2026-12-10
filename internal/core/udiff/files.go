@@ -58,6 +58,28 @@ func matchHeaderFiles(body string, files []string) []string {
 	if len(hit) > 0 {
 		return hit
 	}
+	// An unquoted rename header with " b/" in a path splits more than one
+	// way: a split whose old or new path is a listed name is the one meant
+	// (review c9510).
+	if strings.HasPrefix(body, "a/") {
+		for i := 0; ; {
+			j := strings.Index(body[i:], " b/")
+			if j < 0 {
+				break
+			}
+			i += j
+			a, b := body[2:i], body[i+3:]
+			for _, f := range files {
+				if (f == a || f == b) && !slices.Contains(hit, f) {
+					hit = append(hit, f)
+				}
+			}
+			i++
+		}
+		if len(hit) > 0 {
+			return hit
+		}
+	}
 	a, b := HeaderPaths(body)
 	for _, f := range files {
 		if f == a || f == b {
