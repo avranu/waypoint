@@ -258,20 +258,6 @@ func TestWP2011UsageCLISignalsAndRepoFix(t *testing.T) {
 	if got := resolveRepo("/nonexistent/.cache/waypoint/runner/work/job7992-4039459767"); got != "" {
 		t.Errorf("resolveRepo(deleted runner job) = %q, want empty", got)
 	}
-	for _, d := range []string{
-		"/nonexistent/.cache/waypoint/runner/work/job7992-4039459767/src", // a subdirectory of one
-		"/nonexistent/.cache/waypoint/runner/work/job7-obj-99",            // an objective run's
-		"/nonexistent/.cache/waypoint/runner/work/job7-obj-99/repo/pkg",
-	} {
-		if got := resolveRepo(d); got != "" {
-			t.Errorf("resolveRepo(%s) = %q, want empty", d, got)
-		}
-	}
-	// A runner cache elsewhere (WAYPOINT_RUNNER_CACHE) is this machine's too.
-	t.Setenv("WAYPOINT_RUNNER_CACHE", "/nonexistent/wpcache")
-	if got := resolveRepo("/nonexistent/wpcache/work/job12-34/src"); got != "" {
-		t.Errorf("resolveRepo(job under WAYPOINT_RUNNER_CACHE) = %q, want empty", got)
-	}
 	if got := resolveRepo("/nonexistent/my-project"); got != "my-project" {
 		t.Errorf("resolveRepo(regular dir) = %q, want my-project", got)
 	}

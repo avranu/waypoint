@@ -18,7 +18,7 @@ func (s *Service) commandDir(ctx context.Context, ownerID int64, machine, dir, r
 // commandDirOn is where a request's command runs on rn, ownerID's runner on
 // the machine it was filed from (nil: there is none). dir is what the
 // request names: the cell's own directory, else its session's cwd. A
-// directory inside a runner job's worktree (see JobWorktreeSubdir), which
+// directory inside a runner job's worktree (see jobWorktreeSubdir), which
 // the runner removes when the job ends and never allows, moves to the same
 // place in a checkout of repo that a session on that machine recorded (its
 // root, from git, not guessed from names) and rn allows. With none, a
@@ -36,7 +36,7 @@ func (s *Service) commandDirOn(ctx context.Context, ownerID int64, rn *Runner, d
 	if rn != nil {
 		work = []string{rn.WorkDir}
 	}
-	rel, job := JobWorktreeSubdir(c, work...)
+	rel, job := jobWorktreeSubdir(c, work...)
 	if !job {
 		return dir, nil
 	}
@@ -64,7 +64,7 @@ func orNone(dirs []string) string {
 	return strings.Join(dirs, ", ")
 }
 
-// JobWorktreeSubdir reports whether the clean absolute, slash-separated dir
+// jobWorktreeSubdir reports whether the clean absolute, slash-separated dir
 // is, or is inside, a runner job's worktree: job<id>-<n> (an agent job's
 // checkout) or job<id>-obj-<n> (an objective run's, holding checkouts head
 // and base), which the runner makes with os.MkdirTemp in its work
@@ -72,7 +72,7 @@ func orNone(dirs []string) string {
 // reported (Runner.WorkDir); the default cache layout, …/runner/work, is
 // recognised as well, for a runner too old to report its own. rel is where
 // dir is in the checkout.
-func JobWorktreeSubdir(dir string, workDirs ...string) (rel string, ok bool) {
+func jobWorktreeSubdir(dir string, workDirs ...string) (rel string, ok bool) {
 	for _, w := range workDirs {
 		w = strings.TrimSuffix(w, "/")
 		if w == "" {
@@ -139,7 +139,7 @@ func (s *Service) allowedCheckout(ctx context.Context, ownerID int64, rn *Runner
 		if !ok {
 			continue
 		}
-		if _, job := JobWorktreeSubdir(c, work...); !job && dirAllowed(c, rn.AllowedDirs) {
+		if _, job := jobWorktreeSubdir(c, work...); !job && dirAllowed(c, rn.AllowedDirs) {
 			return c
 		}
 	}
