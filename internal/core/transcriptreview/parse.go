@@ -154,6 +154,7 @@ type streamParser struct {
 	ocMsgRoles   map[string]string // opencode message_id -> role
 	agyActive    *pendingCall      // the Antigravity command awaiting its COMMAND_STATUS
 	cwd          string            // the session's working directory, when its records say
+	root         string            // the first of them: see setCwd
 	shell        transcript.ShellSession
 }
 
@@ -323,7 +324,7 @@ func (p *streamParser) parseLine(line []byte) {
 			Cwd string `json:"cwd"`
 		}
 		if json.Unmarshal(env.Payload, &meta) == nil && meta.Cwd != "" {
-			p.cwd = meta.Cwd
+			p.setCwd(meta.Cwd)
 		}
 	case env.StepIndex != nil || p.opts.SourceHint == "antigravity" || env.Type == "PLANNER_RESPONSE" || env.Type == "COMMAND_STATUS":
 		p.parseAntigravity(env)
@@ -365,7 +366,7 @@ func (p *streamParser) parseClaude(env rawEnvelope) {
 		return
 	}
 	if env.Cwd != "" {
-		p.cwd = env.Cwd
+		p.setCwd(env.Cwd)
 	}
 	at := p.effectiveAt(parseTimestampMS(env.Timestamp))
 	var blocks []claudeContentBlock
@@ -681,6 +682,11 @@ func (p *streamParser) recordToolUse(source string, atMS int64, callID, toolName
 	switch name {
 	case harness.ToolEdit, harness.ToolWrite, harness.ToolMultiEdit, harness.ToolNotebookEdit:
 		for _, raw := range editPaths(input) {
+			// A scratch file is no edit of the work, by the rule a shell
+			// write is held to (PR #756 c9684).
+			if transcript.ScratchPath(raw) {
+				continue
+			}
 			if f := p.repoPath(raw); f != "" {
 				if e := p.addCore(Event{AtMS: atMS, Kind: KindEdit, File: f, FileKind: classifyFile(f), Source: source}); e != nil {
 					core = append(core, e)
@@ -762,11 +768,7 @@ func (p *streamParser) shellWrites(command string) []shellWrite {
 			add("<shell:unnamed files>", "code")
 			continue
 		}
-		rel, ok := strings.CutPrefix(f, cwd+"/")
-		if !ok {
-			rel = f
-		}
-		rel = relPath(rel)
+		rel := p.repoPath(f)
 		add(rel, classifyFile(rel))
 	}
 	return out
@@ -1484,14 +1486,30 @@ func relPath(p string) string {
 	return p
 }
 
-// repoPath is relPath, with an absolute path under the session's working
-// directory cut to the part below it.
+// setCwd notes a record's working directory. The first one is the session's
+// root, which repoPath cuts paths at; the current one follows the shell's cd
+// and is where a command's relative paths are.
+func (p *streamParser) setCwd(cwd string) {
+	p.cwd = cwd
+	if p.root == "" {
+		if d := transcript.ShellPosixDir(strings.TrimSpace(cwd)); strings.HasPrefix(d, "/") {
+			p.root = path.Clean(d)
+		}
+	}
+}
+
+// repoPath is relPath, with an absolute path under the session's root (the
+// first working directory its records name, not the one it has cd'd to:
+// audit 4091.2) cut to the part below it. A session whose records name none
+// has the shell reader's stand-in root.
 func (p *streamParser) repoPath(f string) string {
 	f = strings.TrimSpace(strings.ReplaceAll(f, `\`, "/"))
-	if cwd := strings.TrimSuffix(transcript.ShellPosixDir(strings.TrimSpace(p.cwd)), "/"); strings.HasPrefix(cwd, "/") {
-		if rel, ok := strings.CutPrefix(f, path.Clean(cwd)+"/"); ok {
-			f = rel
-		}
+	root := p.root
+	if root == "" {
+		root = shellSessionRoot
+	}
+	if rel, ok := strings.CutPrefix(f, strings.TrimSuffix(root, "/")+"/"); ok {
+		f = rel
 	}
 	return relPath(f)
 }

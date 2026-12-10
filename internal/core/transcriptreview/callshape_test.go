@@ -160,3 +160,30 @@ func TestRunExcerptKeepsBothEnds(t *testing.T) {
 		t.Fatalf("a short output is kept whole")
 	}
 }
+
+// Audit 4091.2: paths are cut at the session's root, not at the directory
+// it has since cd'd to, for an Edit and for a shell write alike.
+func TestPathsAreCutAtTheSessionRoot(t *testing.T) {
+	rec := func(cwd, id, tool, input string) string {
+		return `{"type":"assistant","cwd":"` + cwd + `","timestamp":"2026-12-09T08:00:00Z","message":{"content":[{"type":"tool_use","id":"` + id + `","name":"` + tool + `","input":` + input + `}]}}` + "\n" +
+			`{"type":"user","cwd":"` + cwd + `","timestamp":"2026-12-09T08:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"` + id + `","is_error":false,"content":"ok"}]}}` + "\n"
+	}
+	jsonl := rec("/home/u/repo", "r1", "Bash", bashInput("ls")) +
+		rec("/home/u/repo/web/e2e", "e1", "Edit", `{"file_path":"/home/u/repo/web/e2e/login.spec.ts"}`) +
+		rec("/home/u/repo/internal/core", "e2", "Bash", bashInput("cat > auth.go <<'EOF'\npackage core\nEOF"))
+	got := analyze(t, jsonl, ParseOptions{})
+	if len(got.TestFiles) != 1 || got.TestFiles[0] != "web/e2e/login.spec.ts" || len(got.CodeFiles) != 1 || got.CodeFiles[0] != "internal/core/auth.go" {
+		t.Fatalf("paths cut at the cd'd directory: code=%q test=%q", got.CodeFiles, got.TestFiles)
+	}
+}
+
+// Audit 4091.7, PR #756 c9684: a scratch file written with the Write or
+// Edit tool is no edit of the work, as a shell write to it is not.
+func TestScratchToolWritesAreNoEdits(t *testing.T) {
+	for _, f := range []string{"/tmp/repro.py", "/var/folders/x/T/probe.go"} {
+		res := analyze(t, claudeCall("w1", 0, "Write", `{"file_path":`+jsonString(f)+`,"content":"x"}`, false, "ok"), ParseOptions{})
+		if res.CodeEdits != 0 || res.TestEdits != 0 {
+			t.Fatalf("%s: a scratch write counted as an edit; got %+v", f, res)
+		}
+	}
+}
