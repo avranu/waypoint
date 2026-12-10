@@ -141,7 +141,10 @@ func (s *Service) evalShipDeterministic(ctx context.Context, actor *Actor, proje
 		}
 		recs := make([]pipeline.CheckRunRecord, 0, len(rep.Results))
 		for _, r := range rep.Results {
-			if r.Verdict == pipeline.VerdictSkipped && r.Check != "tdd_transcript" {
+			// A transcript TDD skip is kept (why the gate could not judge
+			// the run is worth seeing) unless the check is off, which is no
+			// skip of a run (audit 4091.15, PR #756 c9689).
+			if r.Verdict == pipeline.VerdictSkipped && (r.Check != "tdd_transcript" || r.Mode == pipeline.ModeOff) {
 				continue
 			}
 			recs = append(recs, pipeline.CheckRunRecord{

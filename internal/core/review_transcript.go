@@ -89,14 +89,7 @@ func (s *Service) resolveRoundTranscriptSession(ctx context.Context, review *rou
 	if review.runID.Valid {
 		runID = review.runID.Int64
 	}
-	ref := s.roundSessionRef(ctx, review, runID)
-	// The window ends when the review was asked for: what the session did
-	// after it, another task's work included, is not this change's (audit
-	// 4091.10, PR #756 c9680).
-	if ref != nil && review.createdAt > 0 && (ref.toMS == 0 || ref.toMS > review.createdAt+1) {
-		ref.toMS = review.createdAt + 1
-	}
-	return ref
+	return s.roundSessionRef(ctx, review, runID)
 }
 
 func (s *Service) roundSessionRef(ctx context.Context, review *roundRow, runID int64) *transcriptSessionRef {

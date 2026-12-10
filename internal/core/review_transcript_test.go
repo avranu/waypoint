@@ -1100,11 +1100,9 @@ func TestShipTDDGateJudgesOnlyTheShippingSession(t *testing.T) {
 	}
 }
 
-// Audit 4091.10, 4091.11, PR #756 c9680, c9681: a round's transcript window
-// starts at the session's first run on the issue, so a red phase before a
-// pause is kept, and ends when the review was asked for, so later work in the
-// same session is not judged as this change's.
-func TestRoundTranscriptWindowSpansTheIssuesRunsUpToTheRequest(t *testing.T) {
+// Audit 4091.11, PR #756 c9681: a round's transcript window starts at the
+// session's first run on the issue, so a red phase before a pause is kept.
+func TestRoundTranscriptWindowStartsAtTheIssuesFirstRun(t *testing.T) {
 	e := newEnv(t)
 	e.s.cfg.TranscriptDir = t.TempDir()
 	p := e.project(e.admin, "TW", "kanban")
@@ -1136,10 +1134,9 @@ func TestRoundTranscriptWindowSpansTheIssuesRunsUpToTheRequest(t *testing.T) {
 			`{"type":"user","timestamp":"` + ts(at-1) + `","message":{"content":[{"type":"tool_result","tool_use_id":"` + id + `","is_error":` + strconv.FormatBool(isErr) + `,"content":"` + result + `"}]}}` + "\n"
 	}
 	jsonl := call(500, "e1", "Edit", `{"file_path":"internal/core/auth_test.go"}`, "ok", false) +
-		call(480, "t1", "Bash", `{"command":"go test ./internal/core"}`, "--- FAIL: TestAuth", true) +
+		call(480, "t1", "Bash", `{"command":"go test ./internal/core"}`, `Exit code 1\\n--- FAIL: TestAuth`, true) +
 		call(40, "e2", "Edit", `{"file_path":"internal/core/auth.go"}`, "ok", false) +
-		call(30, "t2", "Bash", `{"command":"go test ./internal/core"}`, "ok", false) +
-		call(5, "e3", "Edit", `{"file_path":"internal/core/billing.go"}`, "ok", false) // the next task, after the request
+		call(30, "t2", "Bash", `{"command":"go test ./internal/core"}`, "ok", false)
 	ingestTestTranscript(t, e, e.admin, "devbox", "sess-window", "main", "main", jsonl)
 
 	review := &roundRow{issueID: iss.ID, projectID: p.ID, createdAt: now - 20000}
@@ -1155,8 +1152,5 @@ func TestRoundTranscriptWindowSpansTheIssuesRunsUpToTheRequest(t *testing.T) {
 	}
 	if dig.TDD.Status != transcriptreview.StatusVerifiedTDD {
 		t.Fatalf("the red phase before the pause is in the window; got %+v", dig.TDD)
-	}
-	if len(dig.TDD.CodeFiles) != 1 || dig.TDD.CodeFiles[0] != "internal/core/auth.go" {
-		t.Fatalf("work after the request is outside the window; code files %q", dig.TDD.CodeFiles)
 	}
 }
