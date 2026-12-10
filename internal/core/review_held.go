@@ -705,7 +705,7 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 					}
 					notes = append(notes, "wasn't armed because "+whyUnarmed)
 				}
-			} else if mr, err := s.MergePR(ctx, actor, pr.ID, MergeInput{WhenReady: true, Head: cmp(sh.pin, pr.HeadSHA)}); err != nil {
+			} else if mr, err := s.MergePR(ctx, actor, pr.ID, MergeInput{WhenReady: true, Head: sh.pin}); err != nil {
 				notes = append(notes, "couldn't arm it: "+err.Error())
 			} else if mr != nil && mr.ByHand {
 				notes = append(notes, "wasn't armed: "+strings.Join(mr.Reasons, "; "))

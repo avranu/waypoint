@@ -133,20 +133,32 @@ func TestQuotaSkipOnlyPassLaunchesNoCouncilSibling(t *testing.T) {
 // with nothing found ends the round through the pause, with nothing spent. One
 // no runner has taken has spent nothing: the round skips, through the pause or
 // at low quota short of it, and the reviewer is cancelled before a runner
-// spends the quota on it (audit 3976.1).
+// spends the quota on it (audit 3976.1), also when the audit failed while
+// quota was still healthy and the round was already noted to its reviewer
+// (audit 4005.1). One whose job a runner finished, but whose result isn't
+// settled into the audit yet, has spent the quota: it stands (audit 4005.2).
+// With the audit only slow, a council sibling that found something takes the
+// round in place of the skip, and the queued reviewer is cancelled all the
+// same (audit 4005.3).
 func TestLowQuotaSkipLeavesAStartedClaudeReviewerTheRound(t *testing.T) {
 	cases := []struct {
 		name     string
 		pct      float64 // the five-hour sample: 93 is past the 90% cap (paused), 87 only low
-		reviewer string  // "finding", "clean", "running", "queued"
+		reviewer string  // "finding", "clean", "running", "unsettled", "queued"
+		noted    bool    // the primary audit fails before quota runs low
+		sibling  bool    // the primary audit stays slow; a council sibling found something
 		skips    bool
 		ends     bool // the round ends without a skip
 	}{
+		{name: "queued, a sibling's finding, paused", pct: 93, reviewer: "queued", sibling: true},
 		{name: "finished with a finding", pct: 93, reviewer: "finding"},
 		{name: "running", pct: 93, reviewer: "running"},
+		{name: "finished, not yet settled", pct: 93, reviewer: "unsettled"},
 		{name: "finished clean, paused", pct: 93, reviewer: "clean", ends: true},
 		{name: "queued, paused", pct: 93, reviewer: "queued", skips: true},
 		{name: "queued, low", pct: 87, reviewer: "queued", skips: true},
+		{name: "queued, noted, paused", pct: 93, reviewer: "queued", noted: true, skips: true},
+		{name: "queued, noted, low", pct: 87, reviewer: "queued", noted: true, skips: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -170,6 +182,19 @@ func TestLowQuotaSkipLeavesAStartedClaudeReviewerTheRound(t *testing.T) {
 			if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv == nil {
 				t.Fatalf("no reviewer beside the slow audit: %+v (%v); step %q", rv, err, a.step().detail)
 			}
+			if tc.noted {
+				// Healthy quota: the round falls back to its reviewer and
+				// waits for a runner to take it.
+				a.finishAudit(primaryJob, "failed")
+				a.tick(reviewAuditRecheck + time.Second)
+				a.s.Wait()
+				if note := a.roundNote(roundID); note == "" {
+					t.Fatalf("the round wasn't noted to its reviewer; step %q", a.step().detail)
+				}
+				if r := a.round(roundID); r.state != RoundPending {
+					t.Fatalf("round %q before quota ran low, want pending", r.state)
+				}
+			}
 
 			fiveReset := a.clockNow().Add(3 * time.Hour).UTC().Truncate(time.Second)
 			if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
@@ -186,8 +211,34 @@ func TestLowQuotaSkipLeavesAStartedClaudeReviewerTheRound(t *testing.T) {
 				if w := a.poll(a.admin, box, RunnerPoll{}); w.Job == nil || w.Job.Kind != JobAudit {
 					t.Fatalf("no reviewer job to take: %+v", w.Job)
 				}
+			case "unsettled":
+				// The runner's job ended; settleAudit hasn't read it yet.
+				a.s.Wait()
+				w := a.poll(a.admin, box, RunnerPoll{})
+				if w.Job == nil || w.Job.Kind != JobAudit {
+					t.Fatalf("no reviewer job to take: %+v", w.Job)
+				}
+				if _, err := a.s.db.W.Exec(`UPDATE runner_jobs SET state = 'done', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), w.Job.ID); err != nil {
+					t.Fatal(err)
+				}
 			}
-			a.finishAudit(primaryJob, "failed")
+			var sibID int64
+			if tc.sibling {
+				_, primary := a.roundAuditRow(roundID)
+				now := a.clockNow().UnixMilli()
+				res, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, request_key, purpose, owner_id, created_at, finished_at)
+					SELECT project_id, forge_id, repo, target, ref, 'done', 'gateway/mistral/mistral-large', ?, 'review', owner_id, ?, ? FROM code_audits WHERE id = ?`,
+					fmt.Sprintf(familyAuditKey, roundID, "mistral"), now, now, primary.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sibID, _ = res.LastInsertId()
+				if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state) VALUES (?, 1, 'Sibling finding', 'a.go', 1, 'high', 'Bug.', 'open')`, sibID); err != nil {
+					t.Fatal(err)
+				}
+			} else if !tc.noted {
+				a.finishAudit(primaryJob, "failed")
+			}
 			a.tick(reviewAuditRecheck + time.Second)
 			a.tick(reviewAuditRecheck + time.Second)
 			a.s.Wait()
@@ -206,6 +257,18 @@ func TestLowQuotaSkipLeavesAStartedClaudeReviewerTheRound(t *testing.T) {
 			r := a.round(roundID)
 
 			switch {
+			case tc.sibling:
+				ra, _ := a.roundAuditRow(roundID)
+				if r.state != RoundPending || skipRows != 0 || retro != 0 || ra.id != sibID {
+					t.Fatalf("round %q, skip rows %d, retro tasks %d, audit %d; want it pending on sibling %d, unskipped (step %q)", r.state, skipRows, retro, ra.id, sibID, a.step().detail)
+				}
+				if rv.Status != AuditCancelled {
+					t.Fatalf("reviewer status = %q, want cancelled: the sibling is the round's review", rv.Status)
+				}
+				if w := a.poll(a.admin, box, RunnerPoll{}); w.Job != nil && agentJobOf(t, w.Job).CLI == "claude" {
+					t.Fatalf("a runner was handed the Claude reviewer's job %d", w.Job.ID)
+				}
+				return
 			case tc.skips:
 				if r.state != RoundDone || skipRows != 1 || retro != 1 {
 					t.Fatalf("round %q, skip rows %d, retro tasks %d; want skipped with one retro task (step %q)", r.state, skipRows, retro, a.step().detail)
@@ -242,7 +305,7 @@ func TestLowQuotaSkipLeavesAStartedClaudeReviewerTheRound(t *testing.T) {
 			if tc.reviewer == "finding" && !strings.Contains(plan.prompt, "Lost update on merge") {
 				t.Fatalf("the reviewer's finding isn't put to the session: %+v", plan)
 			}
-			if tc.reviewer == "running" && !strings.Contains(plan.wait, reviewerLabel(rv)) {
+			if (tc.reviewer == "running" || tc.reviewer == "unsettled") && !strings.Contains(plan.wait, reviewerLabel(rv)) {
 				t.Fatalf("the round doesn't wait for its reviewer: %+v", plan)
 			}
 		})
