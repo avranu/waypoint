@@ -40,13 +40,10 @@ var failureModeCues = []string{
 }
 
 // AnalyzeTDD deterministically evaluates a normalized transcript event stream
-// to determine whether TDD (red-before-green / fail-without-fix) was employed.
-//
-// A valid red-before-green cycle requires:
-//  1. A failing test run followed by a production code edit and then a passing
-//     test run (proving the code change turned a red test green — not an
-//     unrelated pre-edit failure or a test-only syntax error), AND
-//  2. At least one passing test run AFTER the final production code edit.
+// to determine whether TDD (red-before-green / fail-without-fix) was employed:
+// see redGreenCycle for what counts. What the transcript doesn't show (a run
+// with no result, an omitted stretch of a long session) stops a verdict only
+// when it could be the missing part of a cycle.
 func AnalyzeTDD(events []Event) TDDAnalysis {
 	if len(events) == 0 {
 		return TDDAnalysis{
@@ -64,9 +61,6 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 	lastCodeEdit := -1
 	firstTestEdit := -1
 	lastPass := -1
-	seenFail := false
-	seenCodeEditAfterFail := false
-	seenGreenAfterCodeFix := false
 	var timeline []string
 
 	for i, ev := range events {
@@ -89,9 +83,6 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 					firstCodeEdit = i
 				}
 				lastCodeEdit = i
-				if seenFail {
-					seenCodeEditAfterFail = true
-				}
 				if ev.File != "" && !strings.HasPrefix(ev.File, "<shell:") && !slices.Contains(out.CodeFiles, ev.File) {
 					out.CodeFiles = append(out.CodeFiles, ev.File)
 				}
@@ -116,12 +107,6 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 			}
 			if ev.Failed {
 				out.FailedTestRuns++
-				// Only count a failing test run as a red phase once a test file
-				// has been edited and the failure is not a test-file syntax error
-				// (audit 3780.7, 3780.10, 3780.21).
-				if firstTestEdit >= 0 && !isTestSyntaxError(ev.FailedBy) {
-					seenFail = true
-				}
 				detail := "FAIL"
 				if ev.FailedBy != "" {
 					detail += " (" + ev.FailedBy + ")"
@@ -130,9 +115,6 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 			} else {
 				out.PassedTestRuns++
 				lastPass = i
-				if seenCodeEditAfterFail {
-					seenGreenAfterCodeFix = true
-				}
 				timeline = append(timeline, fmt.Sprintf("[%d] Test: %s -> PASS", ev.Seq, ev.Command))
 			}
 		}
@@ -141,7 +123,11 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 	out.Timeline = clipTimeline(timeline)
 	out.TestEditedBeforeCode = firstTestEdit >= 0 && (firstCodeEdit < 0 || firstTestEdit < firstCodeEdit)
 	passedAfterFinalEdit := lastPass > lastCodeEdit
-	out.RedBeforeGreen = seenGreenAfterCodeFix && passedAfterFinalEdit
+	out.RedBeforeGreen = redGreenCycle(events, false)
+	// A cycle only what the transcript doesn't show could make: TDD can't be
+	// judged. With none even so, the unknowns can't be the missing red phase
+	// and the verdict stands (audit 3949.1).
+	unknownCouldCycle := !out.RedBeforeGreen && redGreenCycle(events, true)
 
 	switch {
 	case out.CodeEdits == 0 && out.OmittedEvents == 0:
@@ -151,18 +137,15 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 		out.Status = StatusVerifiedTDD
 		out.Summary = fmt.Sprintf("Observed red-before-green TDD (%d failing test run(s) before %d passing run(s); %d code edit(s), %d test edit(s)).",
 			out.FailedTestRuns, out.PassedTestRuns, out.CodeEdits, out.TestEdits)
-	case out.OmittedEvents > 0:
+	case unknownCouldCycle && out.OmittedEvents > 0:
 		// The parser kept the session's start and end but dropped its middle
-		// (PR #756, c9417); a red phase may be in what was dropped, so the
-		// absence of one proves nothing.
+		// (PR #756, c9417); the red phase may be in what was dropped.
 		out.Status = StatusUnavailable
-		out.Summary = fmt.Sprintf("No red-before-green cycle in the parsed events, but %d event(s) were omitted from the middle of a long session, so TDD can't be judged.",
+		out.Summary = fmt.Sprintf("No red-before-green cycle in the parsed events, but %d event(s) were omitted from the middle of a long session, where one could be, so TDD can't be judged.",
 			out.OmittedEvents)
-	case out.UnsettledTestRuns > 0:
-		// A run the transcript holds no result for may have been the red or
-		// the green phase, so the absence of a cycle proves nothing.
+	case unknownCouldCycle:
 		out.Status = StatusUnavailable
-		out.Summary = fmt.Sprintf("No red-before-green cycle in the parsed events, but %d test run(s) have no result in the transcript, so TDD can't be judged.",
+		out.Summary = fmt.Sprintf("No red-before-green cycle in the parsed events, but %d test run(s) have no result in the transcript and could complete one, so TDD can't be judged.",
 			out.UnsettledTestRuns)
 	case out.TestRuns == 0:
 		out.Status = StatusNoTestsRun
@@ -170,14 +153,63 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 			out.CodeEdits, len(out.CodeFiles))
 	case !passedAfterFinalEdit:
 		out.Status = StatusNoRedPhase
-		out.Summary = fmt.Sprintf("Production code was edited (%d edit(s)) after the last passing test run; no post-edit green verification after a red phase was observed.",
+		out.Summary = fmt.Sprintf("Production code was edited (%d edit(s)) with no test run seen passing after the last edit; no post-edit green verification after a red phase was observed.",
 			out.CodeEdits)
 	default:
 		out.Status = StatusNoRedPhase
 		out.Summary = fmt.Sprintf("Production code was edited (%d edit(s)) and tests ran (%d run(s), %d passed, %d failed), but no red-before-green cycle (failing test -> code fix -> passing test) was observed.",
 			out.CodeEdits, out.TestRuns, out.PassedTestRuns, out.FailedTestRuns)
 	}
+	if out.Status == StatusNoRedPhase && out.UnsettledTestRuns > 0 {
+		out.Summary += fmt.Sprintf(" %d run(s) with no result in the transcript can't be the missing red phase.", out.UnsettledTestRuns)
+	}
 	return out
+}
+
+// redGreenCycle reports whether events hold a red-before-green cycle: a red
+// run (a failing test run after a test edit, not a test-file syntax error:
+// audit 3780.7, 3780.10, 3780.21), a production code edit after it, and a
+// passing run after the last code edit. With optimistic, what the transcript
+// doesn't show counts the way that makes a cycle: a run with no result is
+// red or green as needed, and an omitted stretch holds a test edit, a red
+// run, a code edit and a green run. One run can't be both phases of one
+// cycle, and needn't be: the red comes before a code edit, the green after
+// the last.
+func redGreenCycle(events []Event, optimistic bool) bool {
+	testEdited, red, fixed, green := false, false, false, false
+	for _, ev := range events {
+		switch ev.Kind {
+		case KindOmitted:
+			if optimistic {
+				testEdited, red, fixed, green = true, true, true, true
+			}
+		case KindEdit:
+			if ev.Failed {
+				continue
+			}
+			switch ev.FileKind {
+			case "test":
+				testEdited = true
+			case "code":
+				fixed = fixed || red
+				green = false
+			}
+		case KindTestRun:
+			if ev.Unsettled {
+				if optimistic {
+					red = red || testEdited
+					green = true
+				}
+				continue
+			}
+			if ev.Failed {
+				red = red || testEdited && !isTestSyntaxError(ev.FailedBy)
+			} else {
+				green = true
+			}
+		}
+	}
+	return fixed && green
 }
 
 // clipTimeline keeps a long timeline's first timelineHead entries and its

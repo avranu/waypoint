@@ -1028,11 +1028,16 @@ func evalTDDTranscriptCheck(mode string, prof DiffProfile, in DeterministicInput
 	}
 	snap := in.TranscriptTDD
 	if snap == nil || !snap.HasTranscript || snap.Status == "" || snap.Status == "unavailable" {
+		reason := "no archived session transcript available"
+		if snap != nil && snap.HasTranscript && snap.Summary != "" {
+			// A transcript that can't be judged says why (audit 3949.1).
+			reason = snap.Summary
+		}
 		return DeterministicResult{
 			Check:      "tdd_transcript",
 			Mode:       mode,
 			Verdict:    VerdictSkipped,
-			Summary:    "no archived session transcript available",
+			Summary:    reason,
 			DurationMS: time.Since(start).Milliseconds(),
 		}
 	}

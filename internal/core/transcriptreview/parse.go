@@ -24,6 +24,7 @@ const (
 	maxEditTestEvents    = 4000 // kept edit/test events: the session's first maxHeadEditTest, then its latest
 	maxHeadEditTest      = 1000
 	maxPendingCalls      = 256
+	maxHeaderLines       = 8 // lines a harness header can take ahead of "Output:"
 	maxHeadReasoning     = 16
 	maxMiddleSignalTurns = 80
 	maxTailReasoning     = 32
@@ -360,7 +361,7 @@ func (p *streamParser) parseClaude(env rawEnvelope) {
 		switch b.Type {
 		case "tool_result":
 			// Always settle pending tool_use calls even if result arrived at/after ToMS.
-			p.applyToolResult(b.ToolUseID, b.IsError, true, extractContentText(b.Content))
+			p.applyClaudeResult(b.ToolUseID, b.IsError, extractContentText(b.Content))
 		case "thinking":
 			if !inWin || env.Type != "assistant" {
 				continue
@@ -400,7 +401,11 @@ func (p *streamParser) parseAntigravity(env rawEnvelope) {
 				// does (audit 3780.11).
 				failed = outputIndicatesFailure(outText, env.ExitCode != nil)
 			}
-			p.settle(p.agyActive, failed, failureSummary(outText, env.ExitCode), outText)
+			// DONE is the harness's word that the command ran to its end;
+			// CANCELLED, or an error with no exit code, shows no test outcome.
+			endedOK := (st == "DONE" || st == "COMPLETED") && env.Error == ""
+			p.settle(p.agyActive, callEnd{failed: failed, run: testOutcome(outText, env.ExitCode, endedOK),
+				summary: failureSummary(outText, env.ExitCode), text: outText})
 			p.agyActive = nil
 		}
 		if env.Type == "COMMAND_STATUS" {
@@ -464,7 +469,13 @@ func (p *streamParser) parseCodex(env rawEnvelope) {
 	switch pl.Type {
 	case "function_call_output", "custom_tool_call_output":
 		// Always settle pending calls even if result arrived at/after ToMS.
-		p.applyToolResult(pl.CallID, outputIndicatesFailure(pl.Output, false), false, pl.Output)
+		// Codex records no success flag: only the exit code it puts at the
+		// head of the output says a command ended ("Process running with
+		// session ID …" is one still going).
+		if c, ok := p.pending.take(pl.CallID); ok && pl.CallID != "" {
+			p.settle(c, callEnd{failed: outputIndicatesFailure(pl.Output, false), run: testOutcome(pl.Output, nil, false),
+				summary: failureSummary(pl.Output, nil), text: pl.Output})
+		}
 		return
 	}
 	if !p.inWindow(at) {
@@ -496,10 +507,13 @@ type openCodePart struct {
 	Text  string `json:"text"`
 	Tool  string `json:"tool"`
 	State *struct {
-		Status string          `json:"status"`
-		Input  json.RawMessage `json:"input"`
-		Output string          `json:"output"`
-		Error  string          `json:"error"`
+		Status   string          `json:"status"`
+		Input    json.RawMessage `json:"input"`
+		Output   string          `json:"output"`
+		Error    string          `json:"error"`
+		Metadata struct {
+			Exit *int `json:"exit"` // the bash tool's exit code
+		} `json:"metadata"`
 	} `json:"state"`
 }
 
@@ -551,7 +565,12 @@ func (p *streamParser) parseOpenCode(env rawEnvelope) {
 			return
 		}
 		failed := strings.EqualFold(part.State.Status, "error") || strings.EqualFold(part.State.Status, "failed") || part.State.Error != "" || outputIndicatesFailure(outText, false)
-		p.settle(&pendingCall{core: core, cmd: cmd}, failed, failureSummary(outText, nil), outText)
+		// "error" is the tool's own failure (a refused permission, an abort),
+		// not a test outcome; a command that ran is "completed" with its exit.
+		endedOK := strings.EqualFold(part.State.Status, "completed") && part.State.Error == ""
+		exit := part.State.Metadata.Exit
+		p.settle(&pendingCall{core: core, cmd: cmd}, callEnd{failed: failed || exit != nil && *exit != 0,
+			run: testOutcome(outText, exit, endedOK), summary: failureSummary(outText, exit), text: outText})
 	}
 }
 
@@ -634,7 +653,7 @@ func (p *streamParser) recordToolUse(source string, atMS int64, callID, toolName
 		// as done, since the failure is the tests'.
 		if e := p.addCore(Event{AtMS: atMS, Kind: KindTestRun, Command: clipped, Source: source}); e != nil {
 			if callID != "" {
-				p.pending.add(&pendingCall{id: callID, core: []*Event{e}})
+				p.pending.add(&pendingCall{id: callID, core: []*Event{e}, background: inBackground(input)})
 			}
 			return append(edits, e), nil
 		}
@@ -717,7 +736,13 @@ func unquoteAgyArg(s string) string {
 	return s
 }
 
-func (p *streamParser) applyToolResult(callID string, isErr, explicitExitKnown bool, text string) {
+// applyClaudeResult settles a Claude Code call from its tool_result.
+// is_error=false is Claude Code's word that a foreground command exited 0;
+// a call started in the background returns at once and says nothing of how
+// its command ends. is_error=true with "Exit code N" first is a command that
+// ran and failed; without it the call never ran or was cut off (a hook or
+// the user refused it, it timed out), which shows no test outcome.
+func (p *streamParser) applyClaudeResult(callID string, isErr bool, text string) {
 	if callID == "" {
 		return
 	}
@@ -725,27 +750,58 @@ func (p *streamParser) applyToolResult(callID string, isErr, explicitExitKnown b
 	if !ok {
 		return
 	}
-	failed := isErr || outputIndicatesFailure(text, explicitExitKnown)
-	p.settle(c, failed, failureSummary(text, nil), text)
+	p.settle(c, callEnd{failed: isErr || outputIndicatesFailure(text, true), run: testOutcome(text, nil, !isErr && !c.background),
+		summary: failureSummary(text, nil), text: text})
 }
 
-// settle records a call's result, the one way every harness does: a failed
-// call marks its edit/test events failed, and a failed plain command becomes
-// a tool error. A call that didn't fail leaves its events as made and passed.
-func (p *streamParser) settle(c *pendingCall, failed bool, summary, text string) {
-	if c == nil || !failed {
+// inBackground reads Claude Code's run_in_background flag, which models
+// sometimes pass as a string.
+func inBackground(input map[string]any) bool {
+	switch v := input["run_in_background"].(type) {
+	case bool:
+		return v
+	case string:
+		return v == "true"
+	}
+	return false
+}
+
+// callEnd is how a tool call ended, as its harness recorded it.
+type callEnd struct {
+	failed        bool       // the call failed: its edits weren't made, a plain command is a tool error
+	run           runOutcome // what a test run in the call showed
+	summary, text string
+}
+
+// settle records a call's result, the one way every harness does. A test
+// run takes the outcome its result shows: failed, passed, or unknown when
+// the result shows no test ending (audit 3949.2). A failed call's edits
+// weren't made, except a write in a test command, which stands since the
+// failure is the tests'; a failed plain command becomes a tool error.
+func (p *streamParser) settle(c *pendingCall, end callEnd) {
+	if c == nil {
 		return
 	}
+	hasRun := slices.ContainsFunc(c.core, func(ev *Event) bool { return ev.Kind == KindTestRun })
 	for _, ev := range c.core {
-		ev.Failed = true
-		ev.FailedBy = summary
+		switch {
+		case ev.Kind == KindTestRun:
+			switch end.run {
+			case runFailed:
+				ev.Failed, ev.FailedBy = true, end.summary
+			case runUnknown:
+				ev.Unsettled = true
+			}
+		case end.failed && !hasRun:
+			ev.Failed, ev.FailedBy = true, end.summary
+		}
 	}
-	if c.cmd != nil {
+	if c.cmd != nil && end.failed {
 		ev := *c.cmd
 		ev.Kind = KindToolError
 		ev.Failed = true
-		ev.FailedBy = summary
-		ev.Text = clipRunes(strings.TrimSpace(text), maxErrorRunes)
+		ev.FailedBy = end.summary
+		ev.Text = clipRunes(strings.TrimSpace(end.text), maxErrorRunes)
 		p.addToolError(ev)
 	}
 }
@@ -1041,13 +1097,85 @@ func harnessExit(out string) (code int, body string, ok bool) {
 			return *js.Metadata.ExitCode, js.Output, true
 		}
 	}
-	first, _, _ := strings.Cut(trimmed, "\n")
-	if m := harnessExitRE.FindStringSubmatch(strings.TrimSpace(first)); m != nil {
-		if c, err := strconv.Atoi(m[1]); err == nil {
-			return c, out, true
+	for _, line := range harnessHeader(trimmed) {
+		if m := harnessExitRE.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			if c, err := strconv.Atoi(m[1]); err == nil {
+				return c, out, true
+			}
 		}
 	}
 	return 0, out, false
+}
+
+// harnessHeader is the lines a harness writes ahead of a command's own
+// output: Codex's block up to its "Output:" line ("Chunk ID: …", "Wall time:
+// …", "Process exited with code N"), or else the first line alone.
+func harnessHeader(out string) []string {
+	lines := strings.SplitN(out, "\n", maxHeaderLines+1)
+	for i, l := range lines[:min(len(lines), maxHeaderLines)] {
+		if strings.TrimSpace(l) == "Output:" {
+			return lines[:i]
+		}
+	}
+	return lines[:1]
+}
+
+// runOutcome is what a test run's result shows.
+type runOutcome int
+
+const (
+	runUnknown runOutcome = iota
+	runPassed
+	runFailed
+)
+
+// testOutcome reads how a test run ended from what its harness recorded:
+// exitCode is one the harness keeps outside the output (nil when it keeps
+// none), and endedOK is the harness's word that the command ran to its end
+// without error. A run fails on a test-runner failure line, a non-zero exit
+// code, or (with no exit code) a failure count or exit status in its log; it
+// passes on exit code 0 or endedOK. Anything else (a background start, a
+// process still running, a call a hook or the user refused, one cut off or
+// cancelled) shows no test ending and is unknown, never a pass or a red
+// phase (audit 3949.2).
+func testOutcome(out string, exitCode *int, endedOK bool) runOutcome {
+	code, body, headed := harnessExit(out)
+	if exitCode != nil {
+		code, headed = *exitCode, true
+	}
+	switch {
+	case hasStrictFailLine(body):
+		return runFailed
+	case headed && code != 0:
+		return runFailed
+	case headed || endedOK:
+		return runPassed
+	case logShowsFailure(body):
+		return runFailed
+	}
+	return runUnknown
+}
+
+func hasStrictFailLine(body string) bool {
+	for _, line := range strings.Split(body, "\n") {
+		l := strings.TrimSpace(line)
+		for _, marker := range strictFailLines {
+			if strings.HasPrefix(l, marker) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// logShowsFailure is a failure count or the last exit status a log prints,
+// read only when the harness records no exit code of its own.
+func logShowsFailure(body string) bool {
+	if nonZeroFailuresRE.MatchString(body) {
+		return true
+	}
+	code, ok := lastExitCode(body)
+	return ok && code != 0
 }
 
 // outputIndicatesFailure checks command output for real test/command failures.
@@ -1063,27 +1191,15 @@ func outputIndicatesFailure(out string, explicitExitZero bool) bool {
 		return false
 	}
 	code, body, headed := harnessExit(out)
-	for _, line := range strings.Split(body, "\n") {
-		l := strings.TrimSpace(line)
-		for _, marker := range strictFailLines {
-			if strings.HasPrefix(l, marker) {
-				return true
-			}
-		}
-	}
-	if explicitExitZero {
-		return false
-	}
-	if headed {
-		return code != 0
-	}
-	if nonZeroFailuresRE.MatchString(body) {
+	switch {
+	case hasStrictFailLine(body):
 		return true
-	}
-	if code, ok := lastExitCode(body); ok {
+	case explicitExitZero:
+		return false
+	case headed:
 		return code != 0
 	}
-	return false
+	return logShowsFailure(body)
 }
 
 func lastExitCode(out string) (int, bool) {

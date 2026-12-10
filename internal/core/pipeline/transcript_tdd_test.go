@@ -25,6 +25,23 @@ func TestEvalTDDTranscriptGate(t *testing.T) {
 		}
 	})
 
+	// Audit 3949.1: a transcript that can't be judged is skipped for its own
+	// reason, not as a missing transcript.
+	t.Run("skips an unjudgeable transcript with its reason", func(t *testing.T) {
+		rep := EvalDeterministic(cfg, DeterministicInput{
+			Paths: []string{"internal/core/auth.go"},
+			TranscriptTDD: &TranscriptTDDSnapshot{
+				Status:        "unavailable",
+				HasTranscript: true,
+				Summary:       "1 test run(s) have no result in the transcript and could complete one",
+			},
+		})
+		res := findDetResult(t, rep, "tdd_transcript")
+		if res.Verdict != VerdictSkipped || !strings.Contains(res.Summary, "have no result") {
+			t.Fatalf("verdict=%q summary=%q, want skipped with the analysis's reason", res.Verdict, res.Summary)
+		}
+	})
+
 	t.Run("passes on docs-only diff even if snapshot present", func(t *testing.T) {
 		rep := EvalDeterministic(cfg, DeterministicInput{
 			Paths: []string{"docs/DEPLOY.md"},

@@ -8,6 +8,9 @@ type pendingCall struct {
 	id   string
 	core []*Event
 	cmd  *Event
+	// background is a test command started in the background (Claude Code
+	// run_in_background): its result is the start, not how the tests ended.
+	background bool
 }
 
 // pendingCalls holds the calls whose results haven't arrived, oldest first.
