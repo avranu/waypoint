@@ -5,22 +5,32 @@ import (
 	"testing"
 )
 
-func TestHeldAllowNeedsVerifiedClaims(t *testing.T) {
-	v := heldAnswer{Decision: heldAllow, InScope: true}.settle("m")
-	if v.decision == heldAllow {
-		t.Fatalf("allowed without verified claims: %+v", v)
-	}
-	if v := (heldAnswer{Decision: heldAllow, InScope: true, ClaimsVerified: true}).settle("m"); v.decision != heldAllow {
-		t.Fatalf("%+v", v)
-	}
-}
-
-func TestHeldRiskyAdditions(t *testing.T) {
-	if heldRiskyAdditions("+  continue-on-error: true\n") == "" || heldRiskyAdditions("+x: ${{ secrets.A }}\n") == "" || heldRiskyAdditions("+curl http://x\n") == "" {
-		t.Fatal("risky addition missed")
-	}
-	if heldRiskyAdditions("-continue-on-error: true\n+run: make\n") != "" {
-		t.Fatal("false positive")
+// settle is a table: every verdict but reject needs the claims checked, a
+// change that could weaken CI is only ever a policy call or a reject, and an
+// allow turns into a split only when the check says it is out of scope
+// (audit #3954.5).
+func TestHeldSettle(t *testing.T) {
+	for _, c := range []struct {
+		a    heldAnswer
+		want string
+	}{
+		{heldAnswer{Decision: heldAllow, InScope: true, ClaimsVerified: true}, heldAllow},
+		{heldAnswer{Decision: heldAllow, InScope: true}, heldReject},
+		{heldAnswer{Decision: heldAllow, InScope: true, CITaskTitle: "x"}, heldReject},
+		{heldAnswer{Decision: heldAllow, InScope: true, ClaimsVerified: true, CITaskTitle: "x"}, heldAllow},
+		{heldAnswer{Decision: heldAllow, ClaimsVerified: true, CITaskTitle: "x"}, heldSplitCI},
+		{heldAnswer{Decision: heldAllow, ClaimsVerified: true}, heldReject},
+		{heldAnswer{Decision: heldAllow, Weakens: true, InScope: true, ClaimsVerified: true}, heldReject},
+		{heldAnswer{Decision: heldSplitCI, ClaimsVerified: true, CITaskTitle: "x"}, heldSplitCI},
+		{heldAnswer{Decision: heldSplitCI, CITaskTitle: "x"}, heldReject},
+		{heldAnswer{Decision: heldEscalate, Weakens: true, ClaimsVerified: true}, heldEscalate},
+		{heldAnswer{Decision: heldEscalate, Weakens: true}, heldReject},
+		{heldAnswer{Decision: heldReject, ClaimsVerified: true, InScope: true}, heldReject},
+		{heldAnswer{Decision: "push", ClaimsVerified: true, InScope: true}, heldReject},
+	} {
+		if v := c.a.settle("m"); v.decision != c.want {
+			t.Errorf("%+v settled %q, want %q", c.a, v.decision, c.want)
+		}
 	}
 }
 

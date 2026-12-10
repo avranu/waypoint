@@ -16,7 +16,13 @@ func floorEnv(t *testing.T, g *fakeGateway) (*env, []ChainModel) {
 	gw := httptest.NewServer(g)
 	t.Cleanup(gw.Close)
 	e.s.LLM = gatewayClient()
-	e.s.heldToolsHook = func(context.Context, *PullRequest) *llmToolConfig { return &llmToolConfig{} }
+	e.s.heldBeforeHook = func(_ context.Context, _ *PullRequest, _ string, files []string) ([]heldFile, error) {
+		var out []heldFile
+		for _, f := range files {
+			out = append(out, heldFile{path: f, text: "on: push\n"})
+		}
+		return out, nil
+	}
 	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: gw.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +155,8 @@ func TestOtherReviewChainRequestsReachNoFeedback(t *testing.T) {
 const heldCIPatch = "diff --git a/.forgejo/workflows/ci.yml b/.forgejo/workflows/ci.yml\n--- a/.forgejo/workflows/ci.yml\n+++ b/.forgejo/workflows/ci.yml\n@@ -1 +1 @@\n-run: make\n+run: make check\n"
 
 // A held edit fails closed when the gateway has no model at the bar: it is
-// rejected, which no person is asked about (WP-ADR169). Every request carried
+// left unchecked, to be checked again later, and no person is asked about it
+// (WP-ADR169). Every request carried
 // the bar and told the gateway to leave Claude's models out, and none was
 // sent without them.
 func TestHeldEditFailsClosedAtNoModelAtBar(t *testing.T) {
@@ -158,7 +165,7 @@ func TestHeldEditFailsClosedAtNoModelAtBar(t *testing.T) {
 	pr := &PullRequest{ID: 9, Repo: "acme/app", Number: 9}
 	h := &HeldEdit{Files: []string{".forgejo/workflows/ci.yml"}, Patch: heldCIPatch}
 	v := e.s.verifyHeld(e.ctx, pr, &BabysitRound{N: 1}, h, true)
-	if v.decision != heldReject {
+	if v.decision != heldUnchecked {
 		t.Fatalf("a held edit passed with no model at the bar: %+v", v)
 	}
 	g.mu.Lock()
@@ -180,10 +187,10 @@ func TestHeldEditFailsClosedAtNoModelAtBar(t *testing.T) {
 }
 
 // The check's answer counts only from a model outside Claude's family: one
-// the gateway served from it anyway is rejected, and an answer from another
-// is taken (WP-ADR169).
-func TestHeldEditAnsweredByClaudeIsRejected(t *testing.T) {
-	for served, want := range map[string]string{"anthropic/claude-sonnet-5-5": heldReject, "opencode/space-bunny-free": heldAllow} {
+// the gateway served from it anyway is no verdict (checked again later), and
+// an answer from another is taken (WP-ADR169).
+func TestHeldEditAnsweredByClaudeDoesNotCount(t *testing.T) {
+	for served, want := range map[string]string{"anthropic/claude-sonnet-5-5": heldUnchecked, "opencode/space-bunny-free": heldAllow} {
 		g := &fakeGateway{answer: heldSays(heldAllow, false, true, true, "fine"), served: served}
 		e, _ := floorEnv(t, g)
 		pr := &PullRequest{ID: 9, Repo: "acme/app", Number: 9}

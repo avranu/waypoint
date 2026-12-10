@@ -427,12 +427,13 @@ func (be *bsEnv) heldRequestID() int64 {
 }
 
 // A check's answer without a decision is no answer: the change isn't
-// pushed, and no person is asked to judge it instead.
-func TestHeldChangeAnswerWithoutVerdictIsDeclined(t *testing.T) {
+// pushed, no person is asked to judge it instead, and it is checked again
+// later rather than declined.
+func TestHeldChangeAnswerWithoutVerdictIsNoVerdict(t *testing.T) {
 	be, _, job := protHeldEnv(t)
 	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"reason": "Looks fine."}`
 	be.finishHeld(job, protHeldCI, false)
-	if h := be.heldOf(); h == nil || h.State != heldDeclined || len(be.heldJobs()) != 0 || be.heldRequests() != 0 {
+	if h := be.heldOf(); h == nil || h.State != heldJudging || h.Tries != 1 || len(be.heldJobs()) != 0 || be.heldRequests() != 0 {
 		t.Fatalf("held %+v jobs %v requests %d", h, be.heldJobs(), be.heldRequests())
 	}
 }

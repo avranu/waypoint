@@ -69,7 +69,6 @@ func newBabysitEnvOn(t *testing.T, kind string) *bsEnv {
 	if agent.Session == 0 {
 		t.Fatal("no session")
 	}
-	se.s.heldToolsHook = func(context.Context, *PullRequest) *llmToolConfig { return &llmToolConfig{} }
 	return &bsEnv{shipEnv: se, agent: &agent}
 }
 

@@ -1,9 +1,12 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // heldSharedScript is the shared runner script R-636's round edited on a pull
@@ -95,8 +98,7 @@ func TestHeldSharedCIFixIsSplitOutAndThePRRests(t *testing.T) {
 // isn't pushed and asks nobody: the next round is told why (WP-ADR169).
 func TestHeldRejectGoesBackToTheAgent(t *testing.T) {
 	for name, answer := range map[string]string{
-		"reject":   heldSays(heldReject, true, false, true, "It drops the race detector."),
-		"no model": "",
+		"reject": heldSays(heldReject, true, false, true, "It drops the race detector."),
 		// A policy call whose claims weren't checked is no policy call.
 		"unverified escalation": heldSays(heldEscalate, true, true, false, "It drops the race detector."),
 	} {
@@ -281,4 +283,73 @@ func TestHeldVerifyDoesNotHideQuotedOrSpacedProtectedFiles(t *testing.T) {
 			t.Errorf("jobs %v requests %d", be.heldJobs(), be.heldRequests())
 		}
 	})
+}
+
+// A check that can't be had (no model answers, or the files can't be read)
+// is no verdict on the change: it isn't declined or told to the next round,
+// it waits and is checked again, and only past heldCheckTries does it fail,
+// still asking nobody (audit #3954.4).
+func TestHeldUncheckedIsTriedAgainNotDeclined(t *testing.T) {
+	be, pr, job := protHeldEnv(t)
+	reads := 0
+	be.s.heldBeforeHook = func(_ context.Context, _ *PullRequest, _ string, files []string) ([]heldFile, error) {
+		reads++
+		if reads == 1 {
+			return nil, errors.New("forge: 502 bad gateway")
+		}
+		return []heldFile{{path: files[0], text: "run: make\n"}}, nil
+	}
+	delete(be.llm.answers, "opencode/muse-spark-1.3-contributor-free")
+	be.finishHeld(job, protHeldCI, false)
+	h := be.heldOf()
+	if h == nil || h.State != heldJudging || h.Tries != 1 || h.RetryAt == 0 || !strings.Contains(h.Why, "502") {
+		t.Fatalf("after a failed read: %+v", h)
+	}
+	be.step()
+	if h := be.heldOf(); h.State != heldJudging || h.Tries != 1 || reads != 1 {
+		t.Fatalf("checked again before its time (%d reads): %+v", reads, h)
+	}
+	for i := 2; i <= heldCheckTries; i++ {
+		be.setClock(be.clockNow().Add(time.Duration(i) * heldCheckBackoff))
+		be.step()
+		be.s.Wait()
+	}
+	h = be.heldOf()
+	if h.State != heldFailed || h.Tries != heldCheckTries || !strings.Contains(h.Why, "no other model answered") {
+		t.Fatalf("after %d tries (%d reads): %+v", heldCheckTries, reads, h)
+	}
+	if be.heldRequests() != 0 || len(be.heldJobs()) != 0 {
+		t.Errorf("requests %d jobs %v", be.heldRequests(), be.heldJobs())
+	}
+	b := be.babysit()
+	if prompt := babysitPrompt(pr, b, &BabysitRound{N: len(b.Rounds) + 1}, &PRTodo{}, nil); strings.Contains(prompt, "were not pushed, and why") {
+		t.Errorf("the next round is told to drop a change nobody judged:\n%s", prompt)
+	}
+}
+
+// The check is shown each held file whole as it was before the change, read
+// by Waypoint, so it judges against the repository whether or not its
+// provider takes tools (audit #3954.1), and sees what the change adds apart
+// from what was there (#3954.3).
+func TestHeldCheckSeesTheFilesBefore(t *testing.T) {
+	be, _, job := protHeldEnv(t)
+	be.sg.sm.Lock()
+	be.sg.fileAt["7777777aaaa:"+protHeldCI] = "jobs:\n  test:\n    run: make # before\n"
+	be.sg.sm.Unlock()
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldSays(heldAllow, false, true, true, "Fine.")
+	be.finishHeld(job, protHeldCI, false)
+	if h := be.heldOf(); h == nil || h.State != heldApplying {
+		t.Fatalf("held %+v", h)
+	}
+	be.llm.mu.Lock()
+	var ps []string
+	for _, p := range be.llm.prompts {
+		if strings.Contains(p, "as it was before the change, whole") {
+			ps = append(ps, p)
+		}
+	}
+	be.llm.mu.Unlock()
+	if len(ps) != 1 || !strings.Contains(ps[0], "run: make # before") {
+		t.Fatalf("the check wasn't shown the file before the change: %q", ps)
+	}
 }
