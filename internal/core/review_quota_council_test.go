@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -121,5 +122,83 @@ func TestQuotaSkipOnlyPassLaunchesNoCouncilSibling(t *testing.T) {
 	}
 	if got := siblings(); !slices.Contains(got, "claude") {
 		t.Fatalf("siblings after the pause = %v, want claude launched", got)
+	}
+}
+
+// TestLowQuotaSkipLeavesAStartedClaudeReviewerTheRound: a Claude reviewer
+// started beside a slow audit while quota was healthy is the round's review
+// once quota runs low and the audit fails. The round neither skips through
+// the pause (which would cancel a running reviewer as an orphan, or drop a
+// finished one's findings) nor files a retrospective task; once planned it
+// waits for the reviewer or types its findings (audit 3960.1).
+func TestLowQuotaSkipLeavesAStartedClaudeReviewerTheRound(t *testing.T) {
+	for _, finished := range []bool{true, false} {
+		t.Run(fmt.Sprintf("reviewer finished %v", finished), func(t *testing.T) {
+			t.Parallel()
+			a, box := auditAPEnv(t)
+			first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Reviewer beside the audit", Agent: "claude", Priority: "urgent"})
+			a.finish(first.Key)
+			a.grokPR(first.ID, 7, "eee555")
+			a.stopWith("Shipped as #7.")
+			st := a.step()
+			roundID := st.reviewID.Int64
+			a.tick(61 * time.Second)
+			a.s.Wait()
+			primaryJob := a.poll(a.admin, box, RunnerPoll{}).Job
+			if primaryJob == nil {
+				t.Fatal("no audit job")
+			}
+			for range 7 {
+				a.tick(10 * time.Minute)
+			}
+			if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv == nil {
+				t.Fatalf("no reviewer beside the slow audit: %+v (%v); step %q", rv, err, a.step().detail)
+			}
+
+			// Over the 90% five-hour cap: paused, and low.
+			fiveReset := a.clockNow().Add(3 * time.Hour).UTC().Truncate(time.Second)
+			if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+				a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 93.0, fiveReset.UnixMilli(), "box"); err != nil {
+				t.Fatal(err)
+			}
+			if finished {
+				a.endReviewer(box, "done", "Lost update on merge")
+			}
+			a.finishAudit(primaryJob, "failed")
+			a.tick(reviewAuditRecheck + time.Second)
+			a.tick(reviewAuditRecheck + time.Second)
+
+			if r := a.round(roundID); r.state != RoundPending {
+				t.Fatalf("round state = %q, want pending: its reviewer is its review", r.state)
+			}
+			var skipRows, retro int
+			if err := a.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE round_id = ? AND strategy = ?`, roundID, QuotaStrategySkipped).Scan(&skipRows); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.s.db.R.QueryRow(`SELECT count(*) FROM issues WHERE title LIKE 'Retrospective adversarial review:%'`).Scan(&retro); err != nil {
+				t.Fatal(err)
+			}
+			if skipRows != 0 || retro != 0 {
+				t.Fatalf("skipped_low_quota rows = %d, retro tasks = %d; want none", skipRows, retro)
+			}
+			rv, err := a.s.roundReviewer(a.ctx, roundID)
+			if err != nil || rv == nil || rv.Status == AuditCancelled {
+				t.Fatalf("reviewer = %+v (%v), want it left alone", rv, err)
+			}
+
+			plan, err := a.s.planReview(a.ctx, a.step(), a.round(roundID), a.clockNow().UnixMilli())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if plan.done {
+				t.Fatalf("plan = %+v: the round ended without its reviewer", plan)
+			}
+			if finished && !strings.Contains(plan.prompt, "Lost update on merge") {
+				t.Fatalf("the reviewer's finding isn't put to the session: %+v", plan)
+			}
+			if !finished && !strings.Contains(plan.wait, reviewerLabel(rv)) {
+				t.Fatalf("the round doesn't wait for its reviewer: %+v", plan)
+			}
+		})
 	}
 }

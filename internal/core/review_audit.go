@@ -350,13 +350,23 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 	}
 	fallback := func(why string, cancel bool) (reviewPlan, error) {
-		if plan, skipped, qerr := s.maybeQuotaSkipReview(ctx, st, review, first, fallbackTrigger(why), why, now); qerr != nil {
-			return reviewPlan{}, qerr
-		} else if skipped {
-			if cancel && !plan.settled {
-				cancelAudit()
+		// The low-quota skip stands in for a Claude review that would have to
+		// start. One already going, or done with something read, is the
+		// round's review: its quota is spent, and planByReviewer below waits
+		// for it or types its findings (audit 3960.1).
+		stands, err := s.reviewerStands(ctx, rv)
+		if err != nil {
+			return reviewPlan{}, err
+		}
+		if !stands {
+			if plan, skipped, qerr := s.maybeQuotaSkipReview(ctx, st, review, first, fallbackTrigger(why), why, now); qerr != nil {
+				return reviewPlan{}, qerr
+			} else if skipped {
+				if cancel && !plan.settled {
+					cancelAudit()
+				}
+				return plan, nil
 			}
-			return plan, nil
 		}
 		if quotaSkipOnly(ctx) {
 			return reviewPlan{wait: quotaSkipOnlyWait}, nil
@@ -698,6 +708,26 @@ func (s *Service) roundReviewer(ctx context.Context, roundID int64) (*CodeAudit,
 		return nil, err
 	}
 	return s.auditRow(ctx, id)
+}
+
+// reviewerStands reports whether rv, a round's Claude reviewer, is the
+// round's review: queued or running, or done with findings or something
+// read. A reviewer that ended otherwise, or read nothing, leaves the round
+// as if none had started.
+func (s *Service) reviewerStands(ctx context.Context, rv *CodeAudit) (bool, error) {
+	if rv == nil {
+		return false, nil
+	}
+	switch rv.Status {
+	case AuditQueued, AuditRunning:
+		return true, nil
+	case AuditDone:
+		if err := s.loadFindings(ctx, rv); err != nil {
+			return false, err
+		}
+		return !rv.readNothing() || len(rv.Findings) > 0, nil
+	}
+	return false, nil
 }
 
 // planByReviewer is the plan of a round whose audit is out of it: its

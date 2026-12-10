@@ -221,6 +221,11 @@ func (s *Service) roundCanQuotaSkip(ctx context.Context, st *stepRow, review *ro
 	if err != nil {
 		return false
 	}
+	// A Claude review already going or done is the round's: the round does
+	// not skip, so the pause holds it (audit 3960.1).
+	if stands, err := s.reviewerStands(ctx, rv); err != nil || stands {
+		return false
+	}
 	tried := a.targetFamily == "" && a.Weakest == stakes.barFor(reviewOtherAuditKey) &&
 		!slices.ContainsFunc(auditModelNames(s.defaultAuditChain(ctx)), func(m string) bool { return !slices.Contains(a.Models, m) })
 	switch a.Status {
