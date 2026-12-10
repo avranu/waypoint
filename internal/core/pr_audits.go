@@ -220,8 +220,14 @@ func (s *Service) auditOwedOpt(ctx context.Context, pr *PullRequest, requireAudi
 	if read, err := s.headAudited(ctx, pr); err != nil || read {
 		return 0, err
 	}
-	if skipped, err := s.prHeadQuotaSkipped(ctx, pr); err != nil || skipped {
-		return 0, err
+	// A low-quota skip holds back the head's routine PR audit until quota
+	// resets, not a forced verifying follow-up audit (requireAuditPRs off):
+	// the review gate waits on that one, and nothing asks for it again when
+	// the hold ends (4123.3).
+	if requireAuditPRs {
+		if skipped, err := s.prHeadQuotaSkipped(ctx, pr); err != nil || skipped {
+			return 0, err
+		}
 	}
 	return s.babysitOwnerErr(ctx, pr) // 0: not a member's, the runner gate would refuse it
 }

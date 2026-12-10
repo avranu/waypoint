@@ -601,6 +601,11 @@ func TestLowQuotaSkipShipsBeforePRAndLinksRetroTask(t *testing.T) {
 	if owner, err := e.s.auditOwed(e.ctx, pr); err != nil || owner != 0 {
 		t.Fatalf("quota-skipped head owes an audit by %d (%v); want none while quota is low", owner, err)
 	}
+	// A forced verifying follow-up audit, which the review gate waits on, is
+	// not held back by the skip (4123.3).
+	if owner, err := e.s.auditOwedOpt(e.ctx, pr, false); err != nil || owner == 0 {
+		t.Fatalf("verifying follow-up audit on a quota-skipped head owed by %d (%v); want its owner", owner, err)
+	}
 	e.s.requestPRAudit(e.ctx, prID)
 	e.s.Wait()
 	var prAudits int
