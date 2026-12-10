@@ -18,82 +18,147 @@ func FilterFiles(diff string, files []string) string {
 }
 
 // FilterFilesMatched is FilterFiles and also returns which names from files
-// matched at least one section header, so callers can fail closed when a
-// required file had no section in the diff.
+// matched at least one section, so callers can fail closed when a required
+// file had no section in the diff.
 func FilterFilesMatched(diff string, files []string) (string, []string) {
 	var out strings.Builder
 	var matched []string
-	keep := false
-	for _, l := range strings.SplitAfter(diff, "\n") {
-		if h, ok := strings.CutPrefix(l, "diff --git "); ok {
-			body := strings.TrimRight(h, "\r\n")
-			keep = false
-			if hit := matchHeaderFiles(body, files); len(hit) > 0 {
+	for _, sec := range Sections(diff) {
+		keep := false
+		for _, f := range files {
+			if f != "" && (f == sec.Old || f == sec.New) {
 				keep = true
-				for _, f := range hit {
-					if !slices.Contains(matched, f) {
-						matched = append(matched, f)
-					}
+				if !slices.Contains(matched, f) {
+					matched = append(matched, f)
 				}
 			}
 		}
 		if keep {
-			out.WriteString(l)
+			out.WriteString(sec.Text)
 		}
 	}
 	return out.String(), matched
 }
 
-// matchHeaderFiles returns the names in files that the body of a
-// "diff --git <body>" header refers to. It checks exact unquoted "a/<f> b/<f>"
-// first so paths containing " b/" match unambiguously, then parses both
-// git-quoted and unquoted two-path headers.
-func matchHeaderFiles(body string, files []string) []string {
-	var hit []string
-	for _, f := range files {
-		if body == "a/"+f+" b/"+f {
-			hit = append(hit, f)
-		}
-	}
-	if len(hit) > 0 {
-		return hit
-	}
-	// An unquoted rename header with " b/" in a path splits more than one
-	// way: a split whose old or new path is a listed name is the one meant
-	// (review c9510).
-	if strings.HasPrefix(body, "a/") {
-		for i := 0; ; {
-			j := strings.Index(body[i:], " b/")
-			if j < 0 {
-				break
-			}
-			i += j
-			a, b := body[2:i], body[i+3:]
-			for _, f := range files {
-				if (f == a || f == b) && !slices.Contains(hit, f) {
-					hit = append(hit, f)
-				}
-			}
-			i++
-		}
-		if len(hit) > 0 {
-			return hit
-		}
-	}
-	a, b := HeaderPaths(body)
-	for _, f := range files {
-		if f == a || f == b {
-			hit = append(hit, f)
-		}
-	}
-	return hit
+// Section is one file's part of a git diff: its text from its "diff --git "
+// line on, and its old and new paths. A path is "" on the side the file
+// doesn't exist (/dev/null), and both are "" when the section doesn't say
+// which file it is unambiguously; such a section matches no name.
+type Section struct {
+	Old, New string
+	Text     string
+	// Added and Removed count the lines its hunks add and remove.
+	Added, Removed int
 }
 
-// HeaderPaths parses the old and new paths from the text after "diff --git ",
-// handling both git C-quoted paths ("a/..." "b/...") and unquoted paths
-// (including paths that contain " b/" when old and new paths are identical).
-func HeaderPaths(body string) (a, b string) {
-	body = strings.TrimRight(body, "\r\n")
+// Sections splits a git diff into its files' sections, dropping anything
+// before the first "diff --git " line.
+//
+// The paths are read from the lines git writes one path on: "rename
+// from/to", "copy from/to", and "--- "/"+++ " before the first hunk. The
+// "diff --git a/X b/Y" line itself is ambiguous once a path holds " b/"
+// ("a/x b/y b/z" is x -> "y b/z" or "x b/y" -> z), so it is only read when
+// it can be split one way: both paths quoted, or the same path twice. git
+// gives every section whose two paths differ (a rename or copy) its own
+// from/to lines, and every one with text hunks ---/+++ lines (review c9510).
+func Sections(diff string) []Section {
+	var out []Section
+	var cur *Section
+	var header string
+	inHunk := false
+	oldSet, newSet := false, false
+	finish := func() {
+		if cur == nil {
+			return
+		}
+		if !oldSet && !newSet {
+			cur.Old, cur.New = headerPaths(header)
+		}
+		out = append(out, *cur)
+	}
+	for _, l := range strings.SplitAfter(diff, "\n") {
+		if l == "" {
+			continue
+		}
+		if h, ok := strings.CutPrefix(l, "diff --git "); ok {
+			finish()
+			cur, header, inHunk, oldSet, newSet = &Section{}, strings.TrimRight(h, "\r\n"), false, false, false
+		}
+		if cur == nil {
+			continue
+		}
+		cur.Text += l
+		t := strings.TrimRight(l, "\r\n")
+		if inHunk {
+			switch {
+			case strings.HasPrefix(t, "+"):
+				cur.Added++
+			case strings.HasPrefix(t, "-"):
+				cur.Removed++
+			}
+			continue
+		}
+		if strings.HasPrefix(t, "@@") {
+			inHunk = true
+			continue
+		}
+		for _, k := range []struct {
+			prefix, strip string
+			old           bool
+		}{
+			{"rename from ", "", true}, {"copy from ", "", true}, {"--- ", "a/", true},
+			{"rename to ", "", false}, {"copy to ", "", false}, {"+++ ", "b/", false},
+		} {
+			v, ok := strings.CutPrefix(t, k.prefix)
+			if !ok {
+				continue
+			}
+			p, ok := linePath(v, k.strip)
+			if !ok {
+				break
+			}
+			if k.old {
+				cur.Old, oldSet = p, true
+			} else {
+				cur.New, newSet = p, true
+			}
+			break
+		}
+	}
+	finish()
+	return out
+}
+
+// linePath is the path on a "--- ", "+++ ", "rename from " or similar line,
+// unquoted, less prefix ("a/" or "b/" on ---/+++), and "" for /dev/null. git
+// ends a ---/+++ path holding a space with a tab, which is dropped.
+func linePath(v, prefix string) (string, bool) {
+	if strings.HasPrefix(v, `"`) {
+		p, _, ok := unquoteGitPath(v)
+		if !ok {
+			return "", false
+		}
+		v = p
+	} else {
+		v = strings.TrimSuffix(v, "\t")
+	}
+	if v == "/dev/null" && prefix != "" {
+		return "", true
+	}
+	if prefix != "" {
+		var ok bool
+		if v, ok = strings.CutPrefix(v, prefix); !ok {
+			return "", false
+		}
+	}
+	return v, v != ""
+}
+
+// headerPaths reads the old and new paths from the text after "diff --git "
+// when it splits only one way: both paths git C-quoted, one quoted and one
+// not, or the same unquoted path twice ("a/<p> b/<p>", which splits at its
+// middle even when <p> holds " b/"). Anything else is ambiguous: "", "".
+func headerPaths(body string) (a, b string) {
 	if strings.HasPrefix(body, `"`) {
 		p1, rest, ok := unquoteGitPath(body)
 		if !ok {
@@ -102,17 +167,17 @@ func HeaderPaths(body string) (a, b string) {
 		rest = strings.TrimPrefix(rest, " ")
 		var p2 string
 		if strings.HasPrefix(rest, `"`) {
-			p2, _, ok = unquoteGitPath(rest)
-			if !ok {
+			if p2, rest, ok = unquoteGitPath(rest); !ok || rest != "" {
 				return "", ""
 			}
 		} else {
 			p2 = rest
 		}
-		return strings.TrimPrefix(p1, "a/"), strings.TrimPrefix(p2, "b/")
+		if !strings.HasPrefix(p1, "a/") || !strings.HasPrefix(p2, "b/") {
+			return "", ""
+		}
+		return p1[2:], p2[2:]
 	}
-	// When old and new paths are identical ("a/<p> b/<p>"), the line has odd
-	// length 2*len(p)+5 and splits cleanly at the middle even if <p> contains " b/".
 	if strings.HasPrefix(body, "a/") && len(body) >= 5 && (len(body)-5)%2 == 0 {
 		half := (len(body) - 5) / 2
 		p := body[2 : 2+half]
@@ -120,17 +185,13 @@ func HeaderPaths(body string) (a, b string) {
 			return p, p
 		}
 	}
-	// Mixed unquoted old path + quoted new path ("a/foo "b/bar"").
-	if i := strings.Index(body, ` "b/`); i >= 0 {
-		if p2, _, ok := unquoteGitPath(body[i+1:]); ok {
-			return strings.TrimPrefix(body[:i], "a/"), strings.TrimPrefix(p2, "b/")
+	// An unquoted old path and a quoted new one ("a/foo "b/bar"").
+	if i := strings.Index(body, ` "b/`); i >= 0 && strings.HasPrefix(body, "a/") {
+		if p2, rest, ok := unquoteGitPath(body[i+1:]); ok && rest == "" {
+			return body[2:i], p2[2:]
 		}
 	}
-	i := strings.LastIndex(body, " b/")
-	if i < 0 {
-		return "", ""
-	}
-	return strings.TrimPrefix(body[:i], "a/"), body[i+3:]
+	return "", ""
 }
 
 // unquoteGitPath decodes one git C-style double-quoted path (with octal byte

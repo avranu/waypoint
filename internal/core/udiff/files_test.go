@@ -57,11 +57,56 @@ func TestHeaderPaths(t *testing.T) {
 		{`"a/.github/workflows/\303\251.yml" "b/.github/workflows/\303\251.yml"`, ".github/workflows/é.yml", ".github/workflows/é.yml"},
 		{`a/.github/workflows/a b/c.yml b/.github/workflows/a b/c.yml`, ".github/workflows/a b/c.yml", ".github/workflows/a b/c.yml"},
 		{`a/old.yml "b/.github/\303\251.yml"`, "old.yml", ".github/é.yml"},
+		// Two different unquoted paths split more than one way once one
+		// holds " b/": the header alone names neither (review c9510).
+		{`a/old.yml b/.github/workflows/a b/c.yml`, "", ""},
+		{`a/x b/y`, "", ""},
 	} {
-		a, b := HeaderPaths(tc.body)
+		a, b := headerPaths(tc.body)
 		if a != tc.wantA || b != tc.wantB {
-			t.Errorf("HeaderPaths(%q) = (%q, %q), want (%q, %q)", tc.body, a, b, tc.wantA, tc.wantB)
+			t.Errorf("headerPaths(%q) = (%q, %q), want (%q, %q)", tc.body, a, b, tc.wantA, tc.wantB)
 		}
+	}
+}
+
+// Sections reads each file's paths from the lines git writes one path on,
+// so a path holding " b/" is read whole whichever way its header splits
+// (review c9510). The diffs are as git 2.x writes them, tabs included.
+func TestSectionsPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name, diff, old, new string
+		add, del             int
+	}{
+		{"rename into a spaced dir", "diff --git a/old.yml b/.github/workflows/a b/c.yml\nsimilarity index 50%\nrename from old.yml\nrename to .github/workflows/a b/c.yml\nindex 7898192..58f424c 100644\n--- a/old.yml\n+++ b/.github/workflows/a b/c.yml\t\n@@ -1 +1,2 @@\n a\n+z\n", "old.yml", ".github/workflows/a b/c.yml", 1, 0},
+		{"rename from a spaced name into one", "diff --git a/sp ace.txt b/a b/x.txt\nsimilarity index 100%\nrename from sp ace.txt\nrename to a b/x.txt\n", "sp ace.txt", "a b/x.txt", 0, 0},
+		{"new file under a spaced dir", "diff --git a/a b/x.txt b/a b/x.txt\nnew file mode 100644\nindex 0000000..8a08eba\n--- /dev/null\n+++ b/a b/x.txt\t\n@@ -0,0 +1,2 @@\n+q\n+r\n", "", "a b/x.txt", 2, 0},
+		{"deleted file", "diff --git a/sp ace.txt b/sp ace.txt\ndeleted file mode 100644\n--- a/sp ace.txt\t\n+++ /dev/null\n@@ -1 +0,0 @@\n-q\n", "sp ace.txt", "", 0, 1},
+		{"binary under a spaced dir", "diff --git a/a b/bin x b/a b/bin x\nnew file mode 100644\nGIT binary patch\nliteral 5\nMcmZQzOv=my00M6TI{*Lx\n\n", "a b/bin x", "a b/bin x", 0, 0},
+		{"quoted paths", "diff --git \"a/\\303\\251.yml\" \"b/\\303\\251.yml\"\n--- \"a/\\303\\251.yml\"\n+++ \"b/\\303\\251.yml\"\n@@ -1 +1 @@\n-+++ x\n+--- y\n", "é.yml", "é.yml", 1, 1},
+		{"ambiguous header with nothing else", "diff --git a/x b/y b/z\nold mode 100644\n", "", "", 0, 0},
+	} {
+		secs := Sections("junk\n" + tc.diff)
+		if len(secs) != 1 {
+			t.Errorf("%s: %d sections", tc.name, len(secs))
+			continue
+		}
+		s := secs[0]
+		if s.Old != tc.old || s.New != tc.new || s.Added != tc.add || s.Removed != tc.del || s.Text != tc.diff {
+			t.Errorf("%s: got old %q new %q +%d -%d text %q", tc.name, s.Old, s.New, s.Added, s.Removed, s.Text)
+		}
+	}
+}
+
+// A name that only one wrong split of a header gives is not matched: a
+// rename of "sp ace.txt" into "a b/x.txt" doesn't hold "x.txt", and a held
+// file that has no section of its own is reported unmatched (review c9510).
+func TestFilterFilesNoWrongSplitMatch(t *testing.T) {
+	diff := "diff --git a/sp ace.txt b/a b/x.txt\nsimilarity index 100%\nrename from sp ace.txt\nrename to a b/x.txt\n"
+	if got, matched := FilterFilesMatched(diff, []string{"x.txt", "sp ace.txt b/a"}); got != "" || len(matched) != 0 {
+		t.Errorf("kept %q, matched %v", got, matched)
+	}
+	if _, matched := FilterFilesMatched(diff, []string{"a b/x.txt"}); len(matched) != 1 {
+		t.Errorf("new path not matched: %v", matched)
 	}
 }
 

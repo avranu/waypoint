@@ -971,31 +971,23 @@ func (s *Service) askHeld(ctx context.Context, b *Babysit, pr *PullRequest, r *B
 	return nil
 }
 
-// heldStat is a patch's lines added and removed per file, one line each.
+// heldStat is a patch's lines added and removed per file, one line each. A
+// section whose file can't be told unambiguously is named by its header.
 func heldStat(patch string) string {
 	type count struct{ add, del int }
 	var files []string
 	counts := map[string]*count{}
-	var cur *count
-	for _, l := range strings.Split(patch, "\n") {
-		switch {
-		case strings.HasPrefix(l, "diff --git "):
-			a, b := udiff.HeaderPaths(l[len("diff --git "):])
-			f := cmp(b, a)
-			if f == "" {
-				f = l[len("diff --git "):]
-			}
-			if counts[f] == nil {
-				counts[f] = &count{}
-				files = append(files, f)
-			}
-			cur = counts[f]
-		case cur == nil, strings.HasPrefix(l, "+++ "), strings.HasPrefix(l, "--- "):
-		case strings.HasPrefix(l, "+"):
-			cur.add++
-		case strings.HasPrefix(l, "-"):
-			cur.del++
+	for _, sec := range udiff.Sections(patch) {
+		f := cmp(sec.New, sec.Old)
+		if f == "" {
+			f, _, _ = strings.Cut(strings.TrimPrefix(sec.Text, "diff --git "), "\n")
 		}
+		if counts[f] == nil {
+			counts[f] = &count{}
+			files = append(files, f)
+		}
+		counts[f].add += sec.Added
+		counts[f].del += sec.Removed
 	}
 	var out strings.Builder
 	for _, f := range files {
