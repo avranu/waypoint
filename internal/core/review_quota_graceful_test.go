@@ -754,6 +754,22 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		}
 	})
 
+	// A verifying audit of the PR answers only an unchecked post-fix commit
+	// (WP-2274), so a quota-unreviewed block alone queues none.
+	t.Run("quota_unreviewed asks for no verifying post-fix audit", func(t *testing.T) {
+		a, _, _ := firstEnv(t)
+		now := a.clockNow().UnixMilli()
+		a.exec2(`INSERT INTO work_log(kind, state, before_pr, created_at, updated_at) VALUES ('review', 'failed', ?, ?, ?)`,
+			`{"repo":"owner/repo","branch":"b","quota_unreviewed":"week paused"}`, now, now)
+		pr := &PullRequest{Repo: "owner/repo", HeadRef: "b", HeadSHA: "abc1234"}
+		if _, _, why, err := a.s.branchUnarmedBlock(a.ctx, pr.Repo, pr.HeadRef, pr.ID); err != nil || why == "" {
+			t.Fatalf("branchUnarmedBlock = (%q, %v), want the quota block", why, err)
+		}
+		if needed, _, err := a.s.uncheckedPostCheckNeedsAudit(a.ctx, pr); err != nil || needed {
+			t.Fatalf("uncheckedPostCheckNeedsAudit = (%v, %v), want false", needed, err)
+		}
+	})
+
 	t.Run("a later review that ran lifts quota_unreviewed even with a decision", func(t *testing.T) {
 		a, _, _ := firstEnv(t)
 		now := a.clockNow().UnixMilli()
