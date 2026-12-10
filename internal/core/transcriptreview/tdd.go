@@ -108,6 +108,9 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 			if ev.Failed {
 				out.FailedTestRuns++
 				detail := "FAIL"
+				if ev.NoTestRan {
+					detail = "FAIL before any test ran"
+				}
 				if ev.FailedBy != "" {
 					detail += " (" + ev.FailedBy + ")"
 				}
@@ -167,9 +170,9 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 }
 
 // redGreenCycle reports whether events hold a red-before-green cycle: a red
-// run (a failing test run after a test edit, not a syntax error:
-// audit 3780.7, 3780.10, 3780.21), a production code edit after it, and a
-// passing run after the last code edit. With optimistic, what the transcript
+// run (a failing test run after a test edit, not one that stopped before
+// any test ran: audit 3780.7, 3780.10, 3780.21, 4018.1), a production code
+// edit after it, and a passing run after the last code edit. With optimistic, what the transcript
 // doesn't show counts the way that makes a cycle: a run with no result is
 // red or green as needed, and an omitted stretch holds a test edit, a red
 // run, a code edit and a green run. One run can't be both phases of one
@@ -203,7 +206,7 @@ func redGreenCycle(events []Event, optimistic bool) bool {
 				continue
 			}
 			if ev.Failed {
-				red = red || testEdited && !isSyntaxError(ev.FailedBy)
+				red = red || testEdited && !ev.NoTestRan
 			} else {
 				green = true
 			}
@@ -235,14 +238,4 @@ func mentionsFailureMode(text string) bool {
 		}
 	}
 	return false
-}
-
-// isSyntaxError reports a run that stopped at a syntax error: the code
-// didn't parse, so no test ran and it is no red phase, whichever file and
-// language the error is in (audit 3780.7, 3987.4). A compile error that
-// parses, such as calling a not-yet-written symbol (`undefined: Foo`), is the
-// usual red phase and is not one. failedBy is failureSummary's line, which
-// names a syntax error first when there is one, by the same pattern.
-func isSyntaxError(failedBy string) bool {
-	return failedBy != "" && syntaxErrorRE.MatchString(failedBy)
 }

@@ -353,6 +353,24 @@ func TestSyntaxErrorIsNeverARedPhase(t *testing.T) {
 			}
 		})
 	}
+	// Audit 4018.1: a test that ran and failed is red whatever its output
+	// mentions; only a run that stopped before any test ran is not.
+	for name, failure := range map[string]string{
+		"go test failing on a sqlite syntax error": "--- FAIL: TestRejectsBadQuery (0.00s)\n    q_test.go:12: near \"FROM\": syntax error\nFAIL\nFAIL\tinternal/core\t0.01s",
+		"go test wanting a syntax error":           "--- FAIL: TestParse (0.00s)\n    parse_test.go:12: want a syntax error, got nil\nFAIL",
+		"pytest failing on a sqlite syntax error":  "E   sqlite3.OperationalError: near \"FROM\": syntax error\nFAILED tests/test_q.py::test_bad_query - sqlite3.OperationalError: near \"FROM\": syntax error\n==== 1 failed in 0.10s ====",
+		"a log line before a failing test":         "2026/12/10 app.go:40: syntax error in config, using defaults\n--- FAIL: TestDefaults (0.00s)\nFAIL",
+	} {
+		t.Run(name+" is red", func(t *testing.T) {
+			res := analyze(t, claudeCall("e1", 0, "Edit", editTest, false, "ok")+
+				claudeCall("t1", 1, "Bash", bashInput("go test ./internal/core"), true, "Exit code 1\n"+failure)+
+				claudeCall("e2", 2, "Edit", editCode, false, "ok")+
+				claudeCall("t2", 3, "Bash", bashInput("go test ./internal/core"), false, "ok"), ParseOptions{})
+			if res.Status != StatusVerifiedTDD {
+				t.Fatalf("a test that ran and failed is a red phase; got %+v", res)
+			}
+		})
+	}
 	t.Run("a compile error naming a missing symbol is red", func(t *testing.T) {
 		res := analyze(t, claudeCall("e1", 0, "Edit", editTest, false, "ok")+
 			claudeCall("t1", 1, "Bash", bashInput("go test ./internal/core"), true, "Exit code 1\n# internal/core\ninternal/core/auth_test.go:9:2: undefined: CheckAuth\nFAIL\tinternal/core [build failed]")+

@@ -41,14 +41,19 @@ var (
 	syntaxErrorRE     = lazyre.New(`(?i)syntax ?error|unexpected token|expected '[;)}]'`)
 	patchFileRE       = lazyre.New(`(?m)^\*\*\* (?:Update|Add|Delete) File:\s*(.+?)\s*$`)
 	nonZeroFailuresRE = lazyre.New(`(?i)\b[1-9]\d*\s+failed\b|\bfailures?:\s*[1-9]\d*\b`)
-	strictFailLines   = []string{
+	// testFailLines begin a line a test runner prints only for a test that
+	// ran and failed (pytestFailedRE is pytest's); a run that stopped before
+	// any test ran, at a build or collection error, prints none. A package's
+	// or suite's failure line, which such a run prints too, is a strict
+	// failure line but not one of these.
+	testFailLines = []string{
 		"--- FAIL:",
-		"FAIL\t",
 		"AssertionError",
 		"Error: expect(",
-		"FAILED (",
 		"test result: FAILED",
 	}
+	pytestFailedRE  = lazyre.New(`^FAILED \S+::`)
+	strictFailLines = append([]string{"FAIL\t", "FAILED ("}, testFailLines...)
 )
 
 // ParseEvents streams an archived transcript JSONL file (Claude Code,
@@ -837,6 +842,8 @@ func (p *streamParser) settle(c *pendingCall, end callEnd) {
 			switch end.run {
 			case runFailed:
 				ev.Failed, ev.FailedBy = true, end.summary
+			case runNoTest:
+				ev.Failed, ev.FailedBy, ev.NoTestRan = true, end.summary, true
 			case runUnknown:
 				ev.Unsettled = true
 			}
@@ -1108,6 +1115,8 @@ const (
 	runUnknown runOutcome = iota
 	runPassed
 	runFailed
+	// runNoTest failed before any test ran: the code didn't parse.
+	runNoTest
 )
 
 // testOutcome reads how a test run ended. Its harness's record of an end
@@ -1118,20 +1127,51 @@ const (
 // says it ended, a test-runner failure line fails it (`go test | tee` exits
 // 0); past that its exit code decides, and with none recorded a failure
 // count or the last exit status in its log fails it, and otherwise it passed.
+// A failed run that stopped before any test ran is runNoTest.
 func testOutcome(body string, end runEnd) runOutcome {
-	switch {
-	case end.exit == nil && !end.ended:
+	if end.exit == nil && !end.ended {
 		return runUnknown
-	case hasStrictFailLine(body):
-		return runFailed
-	case end.exit != nil && *end.exit != 0:
-		return runFailed
-	case end.exit != nil:
-		return runPassed
-	case logShowsFailure(body):
-		return runFailed
 	}
-	return runPassed
+	failed := hasStrictFailLine(body) ||
+		end.exit != nil && *end.exit != 0 ||
+		end.exit == nil && logShowsFailure(body)
+	switch {
+	case !failed:
+		return runPassed
+	case stoppedBeforeTests(body):
+		return runNoTest
+	}
+	return runFailed
+}
+
+// stoppedBeforeTests is a failed run's output that shows a syntax error and
+// no test that ran and failed: the code didn't parse, so no test ran,
+// whichever file and language the error is in (audit 3780.7, 3987.4). A test
+// that ran and failed is red whatever else its output mentions, a syntax
+// error its code returned or a log line included (audit 4018.1); a compile
+// error that parses, such as a not-yet-written symbol (`undefined: Foo`), is
+// the usual red phase and is not one either.
+func stoppedBeforeTests(body string) bool {
+	syntax := false
+	for _, line := range strings.Split(body, "\n") {
+		l := strings.TrimSpace(line)
+		if isTestFailLine(l) {
+			return false
+		}
+		syntax = syntax || syntaxErrorRE.MatchString(l)
+	}
+	return syntax
+}
+
+// isTestFailLine is a line a test runner prints for a test that ran and
+// failed.
+func isTestFailLine(l string) bool {
+	for _, marker := range testFailLines {
+		if strings.HasPrefix(l, marker) {
+			return true
+		}
+	}
+	return pytestFailedRE.MatchString(l)
 }
 
 func hasStrictFailLine(body string) bool {
@@ -1238,22 +1278,21 @@ func slicesContains(ss []string, want string) bool {
 	return false
 }
 
-// failureSummary names why a command failed, most telling first: a syntax
-// error (so isSyntaxError can see one), a test-runner
-// failure line, then the exit code the harness recorded, then the last exit
-// code a log printed.
+// failureSummary names why a command failed, most telling first: a test
+// that ran and failed, a syntax error, a package's failure line, then the
+// exit code the harness recorded, then the last exit code a log printed.
 func failureSummary(out string, exitCode *int) string {
 	code, body, headed := harnessExit(out)
 	lines := strings.Split(body, "\n")
-	for _, line := range lines {
-		if l := strings.TrimSpace(line); syntaxErrorRE.MatchString(l) {
-			return clipRunes(l, 120)
-		}
-	}
-	for _, line := range lines {
-		l := strings.TrimSpace(line)
-		if strings.HasPrefix(l, "--- FAIL:") || strings.HasPrefix(l, "FAIL\t") || strings.Contains(l, "AssertionError") {
-			return clipRunes(l, 120)
+	for _, first := range []func(string) bool{
+		isTestFailLine,
+		syntaxErrorRE.MatchString,
+		func(l string) bool { return strings.HasPrefix(l, "FAIL\t") },
+	} {
+		for _, line := range lines {
+			if l := strings.TrimSpace(line); first(l) {
+				return clipRunes(l, 120)
+			}
 		}
 	}
 	if exitCode != nil && *exitCode != 0 {
