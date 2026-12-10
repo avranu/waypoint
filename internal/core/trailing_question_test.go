@@ -52,6 +52,43 @@ func TestTrailingQuestion(t *testing.T) {
 		{"nothing waiting", "Nothing is waiting on you. I'll start the next phase now.", ""},
 		{"ui name", "Not built yet: \"PRs requesting your review\" in Waiting on you.", ""},
 		{"question far above", "Should I? Yes.\n\nShipped it, PR 12 is merged.\n\nNothing else is pending.", ""},
+
+		// A reviewer's "Confirm by settling…" is kept from filing by its turn
+		// (TestStopSkipsReviewerChecklistAndSubagentTurns), not by wording:
+		// wording rules here dropped deadline asks like these. Telling a
+		// checklist step from an ask in a person's session is WP-2309's.
+		{"confirm by deadline", "Cut-over is done. Please confirm by Friday that the old DNS record can be removed.", "Please confirm by Friday that the old DNS record can be removed."},
+		{"confirm by eod", "Release candidate is built. Confirm by EOD whether to ship.", "Confirm by EOD whether to ship."},
+		{"confirm with person cue", "Migration is ready.\n\nPlease confirm whether you want me to drop the legacy column.", "Please confirm whether you want me to drop the legacy column."},
+		{"confirm before i", "Patch is staged. Confirm before I merge it.", "Confirm before I merge it."},
+		{"confirm with me", "Diff is ready. Confirm with me before I merge.", "Confirm with me before I merge."},
+		{"confirm on your end", "Deployed to staging. Please confirm on your end that staging looks right.", "Please confirm on your end that staging looks right."},
+		{"confirm in thread", "Migration is ready. Please confirm in this thread whether I should drop the table.", "Please confirm in this thread whether I should drop the table."},
+		{"confirm by replying", "Patch is staged. Confirm by replying yes and I'll merge.", "Confirm by replying yes and I'll merge."},
+		{"confirm via ui", "Ready to roll. Confirm via the UI so I can proceed.", "Confirm via the UI so I can proceed."},
+		{"please approve pr", "Checks are green. Please approve the PR.", "Please approve the PR."},
+		{"please confirm schema", "Migration drafted. Please confirm the schema change is OK.", "Please confirm the schema change is OK."},
+		{"please decide", "Both options work. Please decide.", "Please decide."},
+		{"approve plan", "Plan is ready. Approve the plan to proceed.", "Approve the plan to proceed."},
+		{"decide between", "Two designs work. Decide between A and B.", "Decide between A and B."},
+		{"choose option", "Choose option A or B.", "Choose option A or B."},
+		{"pick one", "Pick one: A or B.", "Pick one: A or B."},
+		{"tell me how with trailing status", "Tell me how you'd like to proceed. Tests pass.", "Tell me how you'd like to proceed."},
+		{"reply with trailing status", "Reply with ok to continue. CI is green.", "Reply with ok to continue."},
+		{"please approve before thanks", "Done.\n\nPlease approve the PR\n\nThanks", "Please approve the PR"},
+		{"pick with person cue", "Two layouts work here. Pick whichever you prefer and I'll wire it up.", "Pick whichever you prefer and I'll wire it up."},
+		{"please approve then thanks", "Checks are green. Please approve the PR. Thanks!", "Please approve the PR."},
+		{"please decide then status", "Please decide. Both options work.", "Please decide."},
+		{"confirm before i then status", "Confirm before I merge it. CI is green.", "Confirm before I merge it."},
+		{"approve plan then thanks", "Approve the plan to proceed. Thanks!", "Approve the plan to proceed."},
+		{"decide between then status", "Decide between A and B. Both work.", "Decide between A and B."},
+		{"pick one then recommendation", "Pick one: A or B. I lean towards B.", "Pick one: A or B."},
+		{"choose with you then status", "Choose whichever you prefer. Both pass the tests.", "Choose whichever you prefer."},
+		{"confirm then status with already", "Confirm before I merge it. CI already passed.", "Confirm before I merge it."},
+		{"approve then status with already", "Approve the plan to proceed. The branch is already rebased.", "Approve the plan to proceed."},
+		{"decide then status with already", "Decide between A and B. I already prototyped both.", "Decide between A and B."},
+		{"reply with", "Ready to deploy.\n\nReply with the target environment.", "Reply with the target environment."},
+		{"say the word", "I verified it locally. Say the word and I'll roll it to staging.", "Say the word and I'll roll it to staging."},
 	}
 	for _, c := range cases {
 		got, ok := trailingQuestion(c.msg)
