@@ -658,8 +658,8 @@ const retroWorkSQL = `SELECT ? AS id UNION SELECT r.source_id FROM issue_relatio
 // task (work_log findings and filed follow-up tasks) and Claude token/USD cost
 // spent on the retro task and its follow-up fixes. The cost is the usage
 // hours of the Claude sessions that worked on them while they did (their
-// agent runs on those tasks, or since a session took the one it holds),
-// not those sessions' whole lives (4073.2). fresh is the part of it whose
+// agent runs on those tasks), not those sessions' whole lives (4073.2,
+// 4123.1). fresh is the part of it whose
 // hours are not yet in seen, which it marks.
 func (s *Service) quotaEventRetroMetrics(ctx context.Context, actor *Actor, retroIssueID, fallbackUserID int64, book *priceBook, out *ReviewQuotaEventRow, seen map[int64]bool) (fresh windowUsage, privateSkipped bool, err error) {
 	// Findings from work_log review rounds on the retro issue.
@@ -680,18 +680,15 @@ func (s *Service) quotaEventRetroMetrics(ctx context.Context, actor *Actor, retr
 	out.RetroFindingsFixed = wlFixed + followupsDone
 
 	// The spans in which Claude CLI sessions worked on the retro task or its
-	// follow-ups: each agent run on one, and for a session holding one now,
-	// from when it could have taken it (the later of its start, the task's
-	// filing and the end of its last run on other work) on.
+	// follow-ups: their agent runs on them, the record a claim opens and a
+	// release or finish closes (an open run is still going). A session's
+	// current task (agent_sessions.issue_id) is no span: it is set on claim
+	// and never cleared, so it would charge the session's hours before the
+	// claim and after the work ended (4123.1).
 	rows, err := s.db.R.QueryContext(ctx, `WITH work(id) AS (`+retroWorkSQL+`)
 		SELECT x.user_id, x.cli_id, r.started_at, coalesce(r.ended_at, 0)
 			FROM agent_runs r JOIN agent_sessions x ON x.id = r.session_id
-			WHERE x.cli_id != '' AND r.issue_id IN (SELECT id FROM work)
-		UNION ALL
-		SELECT x.user_id, x.cli_id, max(x.started_at, i.created_at, coalesce((SELECT max(o.ended_at) FROM agent_runs o
-				WHERE o.session_id = x.id AND o.issue_id NOT IN (SELECT id FROM work)), 0)), 0
-			FROM agent_sessions x JOIN issues i ON i.id = x.issue_id
-			WHERE x.cli_id != '' AND x.issue_id IN (SELECT id FROM work)`, retroIssueID, retroIssueID)
+			WHERE x.cli_id != '' AND r.issue_id IN (SELECT id FROM work)`, retroIssueID, retroIssueID)
 	if err != nil {
 		return fresh, false, err
 	}

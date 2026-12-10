@@ -1377,7 +1377,7 @@ func TestReviewQuotaStatsRepoWideCommentsStayInProject(t *testing.T) {
 	}
 }
 
-// TestReviewQuotaStatsRetroBoundedToItsWork (c9611, 4073.2): a retro task's
+// TestReviewQuotaStatsRetroBoundedToItsWork (c9611, 4073.2, 4123.1): a retro task's
 // findings are the follow-ups filed from it, not a later task whose pull
 // request touched the same files, and its cost is the usage hours of the
 // sessions that worked on it while they did: not their hours before it or on
@@ -1434,17 +1434,25 @@ func TestReviewQuotaStatsRetroBoundedToItsWork(t *testing.T) {
 	usage("shared-retro", now.Add(-5*time.Hour), 7000) // before either retro task
 	usage("shared-retro", now.Add(time.Hour), 10000)   // both retro tasks
 	usage("shared-retro", now.Add(3*time.Hour), 3000)  // other work
-	// A session holding retro A now, after other work that ended at +2h.
+	// A session that took retro A at +4h and still names it as its task
+	// (agent_sessions.issue_id is never cleared): only its run counts, not
+	// its hours on other work, idle after the retro was filed, or a day after
+	// the run ended (4123.1).
 	holder := session("holder", retroA.ID, now.Add(-10*time.Hour))
-	run(holder, other.ID, now.Add(-10*time.Hour), now.Add(2*time.Hour))
-	usage("holder", now.Add(-9*time.Hour), 12000)
-	usage("holder", now.Add(4*time.Hour), 2000)
+	run(holder, other.ID, now.Add(-10*time.Hour), now.Add(-8*time.Hour))
+	run(holder, retroA.ID, now.Add(4*time.Hour), now.Add(4*time.Hour+10*time.Minute))
+	usage("holder", now.Add(-9*time.Hour), 12000) // other work
+	usage("holder", now.Add(3*time.Hour), 6000)   // after the retro was filed, before the claim
+	usage("holder", now.Add(4*time.Hour), 2000)   // the retro run
+	usage("holder", now.Add(28*time.Hour), 9000)  // a day after the run ended
 	// The follow-up filed from retro A, and the files-only one.
-	session("filed-fix", filed.ID, now)
+	filedFix := session("filed-fix", filed.ID, now)
+	run(filedFix, filed.ID, now.Add(2*time.Hour), now.Add(2*time.Hour+30*time.Minute))
 	usage("filed-fix", now.Add(2*time.Hour), 400)
-	session("by-files", byFiles.ID, now)
+	byFilesFix := session("by-files", byFiles.ID, now)
+	run(byFilesFix, byFiles.ID, now.Add(2*time.Hour), now.Add(2*time.Hour+30*time.Minute))
 	usage("by-files", now.Add(2*time.Hour), 50000)
-	a.setClock(now.Add(6 * time.Hour))
+	a.setClock(now.Add(30 * time.Hour))
 
 	stats, err := a.s.GetReviewQuotaStats(a.ctx, a.admin, a.p.Key, 30, true)
 	if err != nil {
