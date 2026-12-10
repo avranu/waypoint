@@ -626,6 +626,11 @@ func (s *Service) judgeHeld(ctx context.Context, prID int64) {
 	if err == nil && b != nil {
 		for i := len(b.Rounds) - 1; i >= 0; i-- {
 			if h := b.Rounds[i].Held; h != nil && h.State == heldJudging {
+				// One started before an earlier check set its retry time
+				// doesn't check again ahead of it.
+				if h.RetryAt != 0 && s.now().Unix() < h.RetryAt {
+					break
+				}
 				if _, busy := s.heldChecks.LoadOrStore(heldKey(b, &b.Rounds[i]), true); busy {
 					break
 				}
