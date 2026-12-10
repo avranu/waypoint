@@ -427,6 +427,34 @@ func TestToolNormalizationSecurityCases(t *testing.T) {
 	}
 }
 
+func TestAntigravitySubagentLaunches(t *testing.T) {
+	launches := AntigravitySubagentLaunches(json.RawMessage(`{
+		"TypeName":"adversarial-review","Model":"inherit","Role":"Adversarial review","Prompt":"top prompt",
+		"Subagents":[
+			{"TypeName":"explorer","Model":"flash","Role":"scan","Prompt":"sub one"},
+			{"TypeName":"empty-prompt","Model":"pro"}
+		],
+		"subagents":[
+			{"type_name":"coder","model":"pro","description":"fix bug","prompt":"sub two"}
+		]
+	}`))
+	if len(launches) != 3 {
+		t.Fatalf("got %d launches (%+v), want 3 (omitting empty prompt)", len(launches), launches)
+	}
+	if launches[0].Type != "adversarial-review" || launches[0].Model != "inherit" || launches[0].Description != "Adversarial review" || launches[0].Prompt != "top prompt" {
+		t.Errorf("launch[0] = %+v", launches[0])
+	}
+	if launches[1].Type != "explorer" || launches[1].Model != "flash" || launches[1].Description != "scan" || launches[1].Prompt != "sub one" {
+		t.Errorf("launch[1] = %+v", launches[1])
+	}
+	if launches[2].Type != "coder" || launches[2].Model != "pro" || launches[2].Description != "fix bug" || launches[2].Prompt != "sub two" {
+		t.Errorf("launch[2] = %+v", launches[2])
+	}
+	if got := AntigravitySubagentLaunches(json.RawMessage(`not json`)); len(got) != 0 {
+		t.Errorf("invalid json = %+v, want nil", got)
+	}
+}
+
 // readFile is the file at path; a file that can't be read fails the test, so
 // an assertion that something is absent never passes on empty content.
 func readFile(t *testing.T, path string) []byte {

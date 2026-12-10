@@ -200,6 +200,46 @@ func AntigravitySubagentPrompts(rawArgs json.RawMessage) []string {
 	return out
 }
 
+// SubagentLaunch is one subagent an Antigravity invoke_subagent call starts:
+// the prompt its model wrote and what the call said about it.
+type SubagentLaunch struct {
+	Prompt, Type, Model, Description string
+}
+
+// AntigravitySubagentLaunches are the subagents an invoke_subagent call
+// starts: the call's own fields (when it has a prompt) and each of its
+// Subagents[]. One with no prompt is left out: nothing could match it.
+func AntigravitySubagentLaunches(rawArgs json.RawMessage) []SubagentLaunch {
+	var args map[string]any
+	if json.Unmarshal(rawArgs, &args) != nil {
+		return nil
+	}
+	one := func(m map[string]any) (SubagentLaunch, bool) {
+		l := SubagentLaunch{
+			Prompt:      firstString(m, "Prompt", "prompt"),
+			Type:        firstString(m, "TypeName", "type_name", "subagent_type", "AgentType"),
+			Model:       firstString(m, "Model", "model"),
+			Description: firstString(m, "Role", "role", "description", "Description"),
+		}
+		return l, l.Prompt != ""
+	}
+	var out []SubagentLaunch
+	if l, ok := one(args); ok {
+		out = append(out, l)
+	}
+	for _, key := range []string{"Subagents", "subagents"} {
+		list, _ := args[key].([]any)
+		for _, item := range list {
+			if m, ok := item.(map[string]any); ok {
+				if l, ok := one(m); ok {
+					out = append(out, l)
+				}
+			}
+		}
+	}
+	return out
+}
+
 // antigravityInput is text typed into a running command, judged as a shell
 // call. With no input under a known key it stays one, with no command, so the
 // guard refuses what it can't read.
