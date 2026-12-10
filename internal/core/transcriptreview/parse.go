@@ -449,18 +449,14 @@ func (p *streamParser) parseAntigravity(env rawEnvelope) {
 	}
 	for _, tc := range env.ToolCalls {
 		rawArgs, _ := json.Marshal(tc.Args)
-		core, cmd := p.recordToolUse("antigravity", at, "", tc.Name, rawArgs, true)
-		var next *pendingCall
-		if n := len(core); n > 0 && core[n-1].Kind == KindTestRun {
-			next = &pendingCall{core: core[n-1:]}
-		} else if cmd != nil {
-			next = &pendingCall{cmd: cmd}
-		}
-		if next != nil {
-			// Antigravity reports one command at a time: one started before
-			// the last reported has no status of its own and stays unknown.
+		call, shell := p.recordToolUse("antigravity", at, "", tc.Name, rawArgs, true)
+		if shell {
+			// Antigravity reports one command at a time, so the next
+			// COMMAND_STATUS is this command's, whatever it did (a write
+			// alone included: audit 4051.1); one started before it has no
+			// status of its own and stays unknown.
 			settleUnknown(p.agyActive)
-			p.agyActive = next
+			p.agyActive = call
 		}
 	}
 }
@@ -573,11 +569,11 @@ func (p *streamParser) parseOpenCode(env rawEnvelope) {
 		}
 		// OpenCode keeps a tool call and its result in one part, so the
 		// failure is settled here, plain shell commands included (PR #756).
-		core, cmd := p.recordToolUse("opencode", at, "", part.Tool, part.State.Input, false)
+		call, _ := p.recordToolUse("opencode", at, "", part.Tool, part.State.Input, false)
 		outText := strings.TrimSpace(firstNonEmpty(part.State.Error, part.State.Output))
 		if st := strings.ToLower(strings.TrimSpace(part.State.Status)); st == "pending" || st == "running" {
 			// A part saved before its tool finished holds no result.
-			settleUnknown(&pendingCall{core: core})
+			settleUnknown(call)
 			return
 		}
 		failed := strings.EqualFold(part.State.Status, "error") || strings.EqualFold(part.State.Status, "failed") || part.State.Error != "" || outputIndicatesFailure(outText, false)
@@ -585,17 +581,20 @@ func (p *streamParser) parseOpenCode(env rawEnvelope) {
 		// not a test outcome; a command that ran is "completed" with its exit.
 		ended := strings.EqualFold(part.State.Status, "completed") && part.State.Error == ""
 		exit := part.State.Metadata.Exit
-		p.settle(&pendingCall{core: core, cmd: cmd}, callEnd{failed: failed || exit != nil && *exit != 0,
+		p.settle(call, callEnd{failed: failed || exit != nil && *exit != 0,
 			run: testOutcome(outText, runEnd{exit: exit, ended: ended}), summary: failureSummary(outText, exit), text: outText})
 	}
 }
 
-// recordToolUse records one tool call. core is the edit/test events it added,
-// in order; cmd is a plain shell command (no edit, no test run) that has no
-// call id to settle it by, for the caller to settle from the result it holds
-// (Antigravity's next COMMAND_STATUS, OpenCode's part). A plain command with
-// a call id waits in the pending-call table instead.
-func (p *streamParser) recordToolUse(source string, atMS int64, callID, toolName string, rawInput json.RawMessage, unquoteAgy bool) (core []*Event, cmd *Event) {
+// recordToolUse records one tool call and returns it as the call its result
+// settles: the edit/test events it added, in order, or the plain shell
+// command it ran (no edit, no test run); nil when it recorded nothing. shell
+// says it was a shell command, whatever it recorded. A call with an id
+// (Claude Code, Codex) waits in the pending-call table for its result; one
+// without is the caller's to settle from the result it holds (Antigravity's
+// next COMMAND_STATUS, OpenCode's part). Every kind of call, a shell write
+// included, is settled the one way, by settle (audit 4051.1).
+func (p *streamParser) recordToolUse(source string, atMS int64, callID, toolName string, rawInput json.RawMessage, unquoteAgy bool) (call *pendingCall, shell bool) {
 	norm := strings.ToLower(strings.TrimSpace(toolName))
 	var input map[string]any
 	_ = json.Unmarshal(rawInput, &input)
@@ -606,10 +605,16 @@ func (p *streamParser) recordToolUse(source string, atMS int64, callID, toolName
 		}
 		return s
 	}
-	pend := func() {
-		if callID != "" && len(core) > 0 {
-			p.pending.add(&pendingCall{id: callID, core: core})
+	var core []*Event
+	pend := func(c *pendingCall) *pendingCall {
+		if c == nil || len(c.core) == 0 && c.cmd == nil {
+			return nil
 		}
+		if callID != "" {
+			c.id = callID
+			p.pending.add(c)
+		}
+		return c
 	}
 
 	// 1. Patch / multi-file edit tools (e.g. Codex apply_patch).
@@ -630,30 +635,28 @@ func (p *streamParser) recordToolUse(source string, atMS int64, callID, toolName
 				}
 			}
 		}
-		pend()
-		return core, nil
+		return pend(&pendingCall{core: core}), false
 	}
 
 	// 2. File editing / writing tools across harnesses.
 	if isEditTool(norm) {
 		f := normalizePath(getStr("file_path", "filePath", "path", "Path", "TargetFile", "target_file", "notebook_path"))
 		if f == "" {
-			return nil, nil
+			return nil, false
 		}
 		if e := p.addCore(Event{AtMS: atMS, Kind: KindEdit, File: f, FileKind: classifyFile(f), Source: source}); e != nil {
 			core = append(core, e)
 		}
-		pend()
-		return core, nil
+		return pend(&pendingCall{core: core}), false
 	}
 
 	// 3. Shell / command execution tools across harnesses.
 	if !isShellTool(norm) {
-		return nil, nil
+		return nil, false
 	}
 	command := strings.TrimSpace(getStr("command", "CommandLine", "cmd"))
 	if command == "" {
-		return nil, nil
+		return nil, true
 	}
 	clipped := clipRunes(command, maxCommandRunes)
 	// Files the command writes come first: `cat > x_test.go <<EOF … EOF; go
@@ -670,27 +673,20 @@ func (p *streamParser) recordToolUse(source string, atMS int64, callID, toolName
 		}
 	}
 	if isTest || len(core) > 0 {
-		// One call, one pending entry: its writes and its test run wait for
-		// the same result, and settle reads it for both (a write in a test
+		// One call, one result: its writes and its test run wait for the
+		// same result, and settle reads it for both (a write in a test
 		// command stands, since the failure is the tests').
-		if callID != "" && len(core) > 0 {
-			p.pending.add(&pendingCall{id: callID, core: core, background: isTest && inBackground(input)})
-		}
-		return core, nil
+		return pend(&pendingCall{core: core, background: isTest && inBackground(input)}), true
 	}
 	// Plain non-test, non-mutating shell commands stay out of the edit/test
 	// events so routine ls/grep/git status calls never use their budget.
 	at := p.effectiveAt(atMS)
 	if !p.inWindow(at) {
-		return nil, nil
+		return nil, true
 	}
 	p.seq++
 	ev := Event{Seq: p.seq, AtMS: at, Kind: KindCommand, Command: clipped, Source: source}
-	if callID == "" {
-		return nil, &ev
-	}
-	p.pending.add(&pendingCall{id: callID, cmd: &ev})
-	return nil, nil
+	return pend(&pendingCall{cmd: &ev}), true
 }
 
 type shellWrite struct{ file, kind string }

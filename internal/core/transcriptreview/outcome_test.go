@@ -2,6 +2,8 @@ package transcriptreview
 
 import (
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"slices"
 	"strings"
 	"testing"
@@ -407,6 +409,66 @@ func TestWriteAndTestInOneCallSettleTogether(t *testing.T) {
 			`{"type":"opencode_part","time_created":1765267203000,"data":{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"go test ./internal/core"},"output":"ok","metadata":{"exit":0}}}}`,
 		}, "\n")
 		if res := analyze(t, jsonl, ParseOptions{}); res.Status != StatusVerifiedTDD || res.TestEdits != 1 {
+			t.Fatalf("got %+v", res)
+		}
+	})
+}
+
+// Audit 4051.1, PR #756 c9576: an Antigravity shell command that writes
+// files and runs no test waits for its COMMAND_STATUS like any other shell
+// command: a failed write is no edit, and its status never settles an
+// earlier command.
+func TestAntigravityShellWriteWaitsForItsOwnStatus(t *testing.T) {
+	step := func(i int, rest string) string {
+		return `{"step_index":` + strconv.Itoa(i) + `,"created_at":"2026-12-09T08:00:` + fmt.Sprintf("%02d", i) + `Z",` + rest + `}`
+	}
+	run := func(i int, cmd string) string {
+		return step(i, `"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":`+jsonString(cmd)+`}}]`)
+	}
+	status := func(i int, st string, exit int) string {
+		return step(i, `"type":"COMMAND_STATUS","status":"`+st+`","output":"","exit_code":`+strconv.Itoa(exit))
+	}
+	edit := func(i int, file string) string {
+		return step(i, `"type":"PLANNER_RESPONSE","tool_calls":[{"name":"write_to_file","args":{"TargetFile":"`+file+`"}}]`)
+	}
+	t.Run("a write's status does not settle an earlier test run", func(t *testing.T) {
+		jsonl := strings.Join([]string{
+			edit(1, "internal/core/auth_test.go"),
+			run(2, "go test ./internal/core"),
+			run(3, "sed -i s/a/b/ internal/core/auth.go"),
+			status(4, "DONE", 0),
+		}, "\n")
+		res := analyze(t, jsonl, ParseOptions{SourceHint: "antigravity"})
+		if res.PassedTestRuns != 0 || res.UnsettledTestRuns != 1 || res.CodeEdits != 1 {
+			t.Fatalf("the test run has no status of its own and the write took its own; got %+v", res)
+		}
+	})
+	t.Run("a failed write is no fix", func(t *testing.T) {
+		jsonl := strings.Join([]string{
+			edit(1, "internal/core/auth_test.go"),
+			run(2, "go test ./internal/core"),
+			status(3, "DONE", 1),
+			run(4, "sed -i s/a/b/ internal/core/auth.go"),
+			status(5, "ERROR", 1),
+			run(6, "go test ./internal/core"),
+			status(7, "DONE", 0),
+		}, "\n")
+		res := analyze(t, jsonl, ParseOptions{SourceHint: "antigravity"})
+		if res.Status == StatusVerifiedTDD || res.CodeEdits != 0 {
+			t.Fatalf("a write that failed made no code fix; got %+v", res)
+		}
+	})
+	t.Run("a write that succeeded is the fix", func(t *testing.T) {
+		jsonl := strings.Join([]string{
+			edit(1, "internal/core/auth_test.go"),
+			run(2, "go test ./internal/core"),
+			status(3, "DONE", 1),
+			run(4, "sed -i s/a/b/ internal/core/auth.go"),
+			status(5, "DONE", 0),
+			run(6, "go test ./internal/core"),
+			status(7, "DONE", 0),
+		}, "\n")
+		if res := analyze(t, jsonl, ParseOptions{SourceHint: "antigravity"}); res.Status != StatusVerifiedTDD {
 			t.Fatalf("got %+v", res)
 		}
 	})
