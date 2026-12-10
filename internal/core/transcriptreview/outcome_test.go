@@ -2,6 +2,7 @@ package transcriptreview
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -332,64 +333,41 @@ func TestTestRunWithNoRecordedEndIsUnknownWhateverItsText(t *testing.T) {
 	})
 }
 
-// Audit 3987.4: a run that stops at a syntax error ran no test, whichever
-// file and language the error is in, so it is never a red phase; and the
-// rule is the same for every language (it was a file-name guess before).
-func TestSyntaxErrorIsNeverARedPhase(t *testing.T) {
-	for name, failure := range map[string]string{
-		"go test file":         "internal/core/auth_test.go:12:3: syntax error: unexpected }",
-		"go production file":   "internal/core/auth.go:12:3: syntax error: unexpected }",
-		"go test text output":  "# internal/core\ninternal/core/auth_test.go:12:3: syntax error: unexpected }\nFAIL\tinternal/core [build failed]\nFAIL",
-		"go vet parse error":   "# internal/core\nvet: internal/core/auth_test.go:12:3: expected ';', found 'IDENT' x\nFAIL\tinternal/core [build failed]",
-		"wp testsum go build":  "FAIL: 1 failed, 0 passed, 0 skipped in 0.0s (1 packages)\n--- internal/core (package)\n  at auth_test.go:12\n  # internal/core\n  internal/core/auth_test.go:12:3: syntax error: unexpected }",
-		"python test file":     "==================================== ERRORS ====================================\n_____________ ERROR collecting tests/test_auth.py _____________\nE     File \"/repo/tests/test_auth.py\", line 3\nE   SyntaxError: invalid syntax\n!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!",
-		"python production":    "_____________ ERROR collecting tests/test_auth.py _____________\napp/auth.py:3: in <module>\nE     File \"/repo/app/auth.py\", line 3\nE   SyntaxError: invalid syntax\nERROR tests/test_auth.py",
-		"python unittest":      "ERROR: test_auth (unittest.loader._FailedTest.test_auth)\nImportError: Failed to import test module: test_auth\n  File \"/repo/app/auth.py\", line 3\nSyntaxError: invalid syntax",
-		"js production module": " FAIL  src/auth.test.js\n  ● Test suite failed to run\n\n    SyntaxError: /repo/src/auth.js: Unexpected token (3:4)",
+// Audit 3780.7, 3987.4, 4018.1, 4036.1, 4051.2: the deterministic check
+// reads how a run ended, never why it failed. Each failed run after a test
+// edit is red, a syntax error or a load failure included, and the timeline
+// names the line it failed on, so the cross-family reviewer, whose prompt
+// asks it to, can judge whether that red phase was real. Guessing "no test
+// ran" from each runner's prose flipped between a false red and a false
+// "no red" through five rounds.
+func TestFailedRunIsRedAndTheTimelineSaysWhy(t *testing.T) {
+	for name, c := range map[string]struct{ failure, why string }{
+		"go test file syntax error":   {"internal/core/auth_test.go:12:3: syntax error: unexpected }", "syntax error"},
+		"go test text output":         {"# internal/core\ninternal/core/auth_test.go:12:3: syntax error: unexpected }\nFAIL\tinternal/core [build failed]\nFAIL", "syntax error"},
+		"python collection error":     {"_____________ ERROR collecting tests/test_auth.py _____________\nE   SyntaxError: invalid syntax\n!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!", "SyntaxError"},
+		"wp testsum unittest no load": {"FAIL: 1 failed, 0 passed, 0 skipped in 0.0s\n--- test_auth (didn't load)\n  at app/auth.py:3\n  SyntaxError: invalid syntax", "SyntaxError"},
+		"jest suite failed to run":    {" FAIL  src/auth.test.js\n  \u25cf Test suite failed to run\n\n    SyntaxError: /repo/src/auth.js: Unexpected token (3:4)", "SyntaxError"},
+		"go test on a sqlite error":   {"--- FAIL: TestRejectsBadQuery (0.00s)\n    q_test.go:12: near \"FROM\": syntax error\nFAIL\nFAIL\tinternal/core\t0.01s", "--- FAIL: TestRejectsBadQuery"},
+		"wp testsum failing test":     {"FAIL: 1 failed, 0 passed, 0 skipped in 0.1s (1 packages)\n--- internal/core.TestRejectsBadQuery\n  at q_test.go:12\n  q_test.go:12: near \"FROM\": syntax error", "--- internal/core.TestRejectsBadQuery"},
+		"an unread runner's failure":  {"Failures:\n  1) Parser rejects bad input\n     Failure/Error: expect(parse(\"x(\")).to raise_error(SyntaxError)\n1 example, 1 failure", "SyntaxError"},
+		"a missing symbol":            {"# internal/core\ninternal/core/auth_test.go:9:2: undefined: CheckAuth\nFAIL\tinternal/core [build failed]", "FAIL\tinternal/core [build failed]"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			res := analyze(t, claudeCall("e1", 0, "Edit", editTest, false, "ok")+
-				claudeCall("t1", 1, "Bash", bashInput("go test ./internal/core"), true, "Exit code 1\n"+failure)+
+				claudeCall("t1", 1, "Bash", bashInput("go test ./internal/core"), true, "Exit code 1\n"+c.failure)+
 				claudeCall("e2", 2, "Edit", editCode, false, "ok")+
 				claudeCall("t2", 3, "Bash", bashInput("go test ./internal/core"), false, "ok"), ParseOptions{})
-			if res.Status == StatusVerifiedTDD {
-				t.Fatalf("a syntax error is no red phase; got %+v", res)
+			if res.Status != StatusVerifiedTDD || res.FailedTestRuns != 1 {
+				t.Fatalf("a failed run after a test edit is red; got %+v", res)
+			}
+			if !slices.ContainsFunc(res.Timeline, func(l string) bool { return strings.Contains(l, "-> FAIL (") && strings.Contains(l, c.why) }) {
+				t.Fatalf("the timeline must name why the run failed (%q) for the reviewer to judge; got %q", c.why, res.Timeline)
 			}
 		})
 	}
-	// Audit 4018.1: a test that ran and failed is red whatever its output
-	// mentions; only a run that stopped before any test ran is not.
-	for name, failure := range map[string]string{
-		"go test failing on a sqlite syntax error": "--- FAIL: TestRejectsBadQuery (0.00s)\n    q_test.go:12: near \"FROM\": syntax error\nFAIL\nFAIL\tinternal/core\t0.01s",
-		"go test wanting a syntax error":           "--- FAIL: TestParse (0.00s)\n    parse_test.go:12: want a syntax error, got nil\nFAIL",
-		"pytest failing on a sqlite syntax error":  "E   sqlite3.OperationalError: near \"FROM\": syntax error\nFAILED tests/test_q.py::test_bad_query - sqlite3.OperationalError: near \"FROM\": syntax error\n==== 1 failed in 0.10s ====",
-		"a log line before a failing test":         "2026/12/10 app.go:40: syntax error in config, using defaults\n--- FAIL: TestDefaults (0.00s)\nFAIL",
-		// Audit 4036.1: what says no test ran is a compiler's or runner's own
-		// word, never a known failure line missing. wp test / wp testsum
-		// print no `--- FAIL:`, and a runner not read here prints its own.
-		"wp testsum failing on a sqlite syntax error": "FAIL: 1 failed, 0 passed, 0 skipped in 0.1s (1 packages)\n--- internal/core.TestRejectsBadQuery\n  at q_test.go:12\n  q_test.go:12: near \"FROM\": syntax error",
-		"wp testsum wanting a syntax error":           "FAIL: 1 failed, 2 passed, 0 skipped in 0.1s (1 packages)\n--- internal/core.TestParse\n  at parse_test.go:12\n  parse_test.go:12: want a syntax error, got nil",
-		"wp testsum pytest failure":                   "FAIL: 1 failed, 0 passed, 0 skipped in 0.1s (1 files)\n--- tests/test_q.py::test_bad_query\n  at tests/test_q.py:9\n  sqlite3.OperationalError: near \"FROM\": syntax error",
-		"an unread runner's failure":                  "Failures:\n  1) Parser rejects bad input\n     Failure/Error: expect(parse(\"x(\")).to raise_error(SyntaxError)\n1 example, 1 failure",
-		"a syntax error with no compiler position":    "panic: syntax error in fixture\nexit status 2",
-	} {
-		t.Run(name+" is red", func(t *testing.T) {
-			res := analyze(t, claudeCall("e1", 0, "Edit", editTest, false, "ok")+
-				claudeCall("t1", 1, "Bash", bashInput("go test ./internal/core"), true, "Exit code 1\n"+failure)+
-				claudeCall("e2", 2, "Edit", editCode, false, "ok")+
-				claudeCall("t2", 3, "Bash", bashInput("go test ./internal/core"), false, "ok"), ParseOptions{})
-			if res.Status != StatusVerifiedTDD {
-				t.Fatalf("a test that ran and failed is a red phase; got %+v", res)
-			}
-		})
-	}
-	t.Run("a compile error naming a missing symbol is red", func(t *testing.T) {
-		res := analyze(t, claudeCall("e1", 0, "Edit", editTest, false, "ok")+
-			claudeCall("t1", 1, "Bash", bashInput("go test ./internal/core"), true, "Exit code 1\n# internal/core\ninternal/core/auth_test.go:9:2: undefined: CheckAuth\nFAIL\tinternal/core [build failed]")+
-			claudeCall("e2", 2, "Edit", editCode, false, "ok")+
-			claudeCall("t2", 3, "Bash", bashInput("go test ./internal/core"), false, "ok"), ParseOptions{})
-		if res.Status != StatusVerifiedTDD {
-			t.Fatalf("calling a not-yet-written symbol is the usual red phase; got %+v", res)
+	t.Run("the reviewer is asked to judge a red phase that never ran a test", func(t *testing.T) {
+		if !strings.Contains(ReviewSystemPrompt, "did not compile or parse") {
+			t.Fatalf("the cross-family prompt must say a syntax-error red is no red phase")
 		}
 	})
 }

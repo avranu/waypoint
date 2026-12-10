@@ -54,9 +54,6 @@ type Event struct {
 	// (none arrived, or the call gave way in the bounded pending table): its
 	// outcome is unknown, so it is neither red nor green.
 	Unsettled bool
-	// NoTestRan marks a failed test run that stopped before any test ran:
-	// the code didn't parse. It is no red phase.
-	NoTestRan bool
 	Omitted   int    // for KindOmitted: how many edit/test events are left out here
 	FailedBy  string // brief reason/marker when Failed is true
 	Text      string // reasoning/assistant excerpt or error excerpt

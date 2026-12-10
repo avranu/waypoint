@@ -404,17 +404,6 @@ func TestAnalyzeTDD_RejectsCodeOnlyWithoutTestEditsAndTestSyntaxErrors(t *testin
 	if res := AnalyzeTDD(codeOnly); res.Status != StatusNoRedPhase || res.RedBeforeGreen {
 		t.Fatalf("code-only edit->fail->edit->pass without test edits must NOT be verified_tdd; got %+v", res)
 	}
-
-	// 3780.7: Test-file syntax error followed by code edit + pass must NOT count as a red phase.
-	testSyntaxErr := []Event{
-		{Seq: 1, Kind: KindEdit, File: "internal/core/auth_test.go", FileKind: "test"},
-		{Seq: 2, Kind: KindTestRun, Command: "go test ./internal/core", Failed: true, NoTestRan: true, FailedBy: "internal/core/auth_test.go:12: syntax error: unexpected }"},
-		{Seq: 3, Kind: KindEdit, File: "internal/core/auth.go", FileKind: "code"},
-		{Seq: 4, Kind: KindTestRun, Command: "go test ./internal/core", Failed: false},
-	}
-	if res := AnalyzeTDD(testSyntaxErr); res.Status != StatusNoRedPhase || res.RedBeforeGreen {
-		t.Fatalf("test-file syntax error must NOT count as red phase; got %+v", res)
-	}
 }
 
 func TestParseEvents_ManyPlainShellCommandsDoNotStarveEditAndTestBudget(t *testing.T) {

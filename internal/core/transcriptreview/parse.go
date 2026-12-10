@@ -41,11 +41,10 @@ var (
 	syntaxErrorRE     = lazyre.New(`(?i)syntax ?error|unexpected token|expected '[;)}]'`)
 	patchFileRE       = lazyre.New(`(?m)^\*\*\* (?:Update|Add|Delete) File:\s*(.+?)\s*$`)
 	nonZeroFailuresRE = lazyre.New(`(?i)\b[1-9]\d*\s+failed\b|\bfailures?:\s*[1-9]\d*\b`)
-	// testFailLines begin a line a test runner prints only for a test that
-	// ran and failed (pytestFailedRE is pytest's); a run that stopped before
-	// any test ran, at a build or collection error, prints none. A package's
-	// or suite's failure line, which such a run prints too, is a strict
-	// failure line but not one of these.
+	// testFailLines begin a line a test runner prints for a test that ran and
+	// failed (pytestFailedRE is pytest's, testsumFailedRE wp test's and wp
+	// testsum's). They only choose which line names a failure
+	// (failureSummary); no verdict rests on one being missing.
 	testFailLines = []string{
 		"--- FAIL:",
 		"AssertionError",
@@ -57,15 +56,6 @@ var (
 	// ran and failed: `--- pkg.TestName` (Go) or `--- path::test` (pytest);
 	// a package that failed with no test of its own is `--- pkg (package)`.
 	testsumFailedRE = lazyre.New(`^--- (?:\S+\.(?:Test|Example|Fuzz|Benchmark)\S*|\S+::\S+)`)
-	// compileDiagRE is a compiler's or parser's diagnostic at a source
-	// position, file:line:col: (Go's compiler and vet print it so, raw, in
-	// go test -json, and through wp testsum); a test's own log line is
-	// file:line: with no column.
-	compileDiagRE = lazyre.New(`^(?:vet: )?\S+:\d+:\d+: `)
-	// unitNotRunRE is a runner's own word that a package, file or suite never
-	// got to run its tests: go test's [build failed] / [setup failed],
-	// pytest's and unittest's collection and import errors, jest's.
-	unitNotRunRE    = lazyre.New(`\[(?:build|setup) failed\]|ERROR collecting|errors? during collection|Failed to import test module|Test suite failed to run`)
 	strictFailLines = append([]string{"FAIL\t", "FAILED ("}, testFailLines...)
 )
 
@@ -853,8 +843,6 @@ func (p *streamParser) settle(c *pendingCall, end callEnd) {
 			switch end.run {
 			case runFailed:
 				ev.Failed, ev.FailedBy = true, end.summary
-			case runNoTest:
-				ev.Failed, ev.FailedBy, ev.NoTestRan = true, end.summary, true
 			case runUnknown:
 				ev.Unsettled = true
 			}
@@ -1118,8 +1106,6 @@ const (
 	runUnknown runOutcome = iota
 	runPassed
 	runFailed
-	// runNoTest failed before any test ran: the code didn't parse.
-	runNoTest
 )
 
 // testOutcome reads how a test run ended. Its harness's record of an end
@@ -1130,51 +1116,25 @@ const (
 // says it ended, a test-runner failure line fails it (`go test | tee` exits
 // 0); past that its exit code decides, and with none recorded a failure
 // count or the last exit status in its log fails it, and otherwise it passed.
-// A failed run that stopped before any test ran is runNoTest.
+//
+// That is all it reads. Why a failed run failed (a test that caught the bug,
+// or a test file that didn't parse) is a judgement, not something a
+// harness records: guessing it from each runner's prose flipped between a
+// false red and a false "no red" through five audit rounds (3780.7, 3987.4,
+// 4018.1, 4036.1, 4051.2). The deterministic check counts every failed run
+// after a test edit as red; the cross-family reviewer, which is asked to
+// and sees each failed run's line in the timeline, judges whether that red
+// phase was real (WP-1936: judgement goes to the other model family).
 func testOutcome(body string, end runEnd) runOutcome {
 	if end.exit == nil && !end.ended {
 		return runUnknown
 	}
-	failed := hasStrictFailLine(body) ||
+	if hasStrictFailLine(body) ||
 		end.exit != nil && *end.exit != 0 ||
-		end.exit == nil && logShowsFailure(body)
-	switch {
-	case !failed:
-		return runPassed
-	case stoppedBeforeTests(body):
-		return runNoTest
+		end.exit == nil && logShowsFailure(body) {
+		return runFailed
 	}
-	return runFailed
-}
-
-// stoppedBeforeTests is a failed run whose output shows, as a fact a
-// compiler or test runner states, that its code didn't parse, so no test
-// ran (audit 3780.7, 3987.4): a syntax error a compiler or parser reports at
-// a source position (compileDiagRE), or a syntax error beside a runner's
-// own line that a package or file never ran its tests (unitNotRunRE). That
-// a known test-failure line is missing is never the evidence (audit
-// 4036.1): any output in a form not read here (wp testsum's, a runner not
-// listed) is a test that ran and failed, the red phase it was before the
-// syntax-error rule. A line saying a test ran and failed still wins over a
-// build error elsewhere in the run (audit 4018.1); a compile error that
-// parses, such as a not-yet-written symbol (`undefined: Foo`), is the usual
-// red phase and no parse failure.
-func stoppedBeforeTests(body string) bool {
-	diag, syntax, notRun := false, false, false
-	for _, line := range strings.Split(body, "\n") {
-		l := strings.TrimSpace(line)
-		if isTestFailLine(l) {
-			return false
-		}
-		if !syntaxErrorRE.MatchString(l) {
-			notRun = notRun || unitNotRunRE.MatchString(l)
-			continue
-		}
-		syntax = true
-		diag = diag || compileDiagRE.MatchString(l)
-		notRun = notRun || unitNotRunRE.MatchString(l)
-	}
-	return diag || syntax && notRun
+	return runPassed
 }
 
 // isTestFailLine is a line a test runner, or wp test / wp testsum, prints

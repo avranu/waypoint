@@ -2,6 +2,7 @@ package transcriptreview
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -182,16 +183,20 @@ func TestParseEvents_AntigravityExitZeroWithFailMarkerIsRed(t *testing.T) {
 }
 
 // A Claude red run that is a test-file syntax error carries "Exit code 1"
-// first; the summary must still name the syntax error so it isn't a red
-// phase (3780.7's point, through failureSummary).
-func TestAnalyzeTDD_ClaudeTestSyntaxErrorBehindExitCodeIsNotRed(t *testing.T) {
+// first; its timeline line must still name the syntax error, not the exit
+// code, so the cross-family reviewer can tell it was no real red phase
+// (3780.7's point, through failureSummary).
+func TestAnalyzeTDD_ClaudeTestSyntaxErrorBehindExitCodeIsNamed(t *testing.T) {
 	jsonl := claudeCall("e", 0, "Edit", `{"file_path":"internal/core/auth_test.go"}`, false, "ok") +
 		claudeCall("t1", 1, "Bash", bashInput("go test ./internal/core"), true, "Exit code 1\n# internal/core\ninternal/core/auth_test.go:12:3: syntax error: unexpected }\nFAIL\tinternal/core [setup failed]") +
 		claudeCall("e2", 2, "Edit", `{"file_path":"internal/core/auth.go"}`, false, "ok") +
 		claudeCall("t2", 3, "Bash", bashInput("go test ./internal/core"), false, "ok")
 	ev, _ := ParseEvents(strings.NewReader(jsonl), ParseOptions{})
-	if res := AnalyzeTDD(ev); res.Status == StatusVerifiedTDD {
-		t.Fatalf("a test-file syntax error is not a red phase; got %+v", res)
+	res := AnalyzeTDD(ev)
+	if !slices.ContainsFunc(res.Timeline, func(l string) bool {
+		return strings.Contains(l, "-> FAIL (internal/core/auth_test.go:12:3: syntax error")
+	}) {
+		t.Fatalf("the failed run's line must name the syntax error; got %q", res.Timeline)
 	}
 }
 

@@ -108,9 +108,6 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 			if ev.Failed {
 				out.FailedTestRuns++
 				detail := "FAIL"
-				if ev.NoTestRan {
-					detail = "FAIL before any test ran"
-				}
 				if ev.FailedBy != "" {
 					detail += " (" + ev.FailedBy + ")"
 				}
@@ -170,8 +167,8 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 }
 
 // redGreenCycle reports whether events hold a red-before-green cycle: a red
-// run (a failing test run after a test edit, not one that stopped before
-// any test ran: audit 3780.7, 3780.10, 3780.21, 4018.1), a production code
+// run (a failing test run after a test edit: audit 3780.10, 3780.21; why it
+// failed is the cross-family reviewer's call, see testOutcome), a production code
 // edit after it, and a passing run after the last code edit. With optimistic, what the transcript
 // doesn't show counts the way that makes a cycle: a run with no result is
 // red or green as needed, and an omitted stretch holds a test edit, a red
@@ -206,7 +203,7 @@ func redGreenCycle(events []Event, optimistic bool) bool {
 				continue
 			}
 			if ev.Failed {
-				red = red || testEdited && !ev.NoTestRan
+				red = red || testEdited
 			} else {
 				green = true
 			}
