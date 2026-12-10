@@ -89,6 +89,17 @@ func (s *Service) resolveRoundTranscriptSession(ctx context.Context, review *rou
 	if review.runID.Valid {
 		runID = review.runID.Int64
 	}
+	ref := s.roundSessionRef(ctx, review, runID)
+	// The window ends when the review was asked for: what the session did
+	// after it, another task's work included, is not this change's (audit
+	// 4091.10, PR #756 c9680).
+	if ref != nil && review.createdAt > 0 && (ref.toMS == 0 || ref.toMS > review.createdAt+1) {
+		ref.toMS = review.createdAt + 1
+	}
+	return ref
+}
+
+func (s *Service) roundSessionRef(ctx context.Context, review *roundRow, runID int64) *transcriptSessionRef {
 	if review.sessionID.Valid && review.sessionID.Int64 > 0 {
 		if ref := s.sessionRefByID(ctx, review.sessionID.Int64, 0, review.issueID, runID); ref != nil {
 			return ref
@@ -116,16 +127,18 @@ func (s *Service) sessionRefByID(ctx context.Context, sessionID, expectUserID, i
 	if expectUserID != 0 && ref.userID != expectUserID {
 		return nil
 	}
-	if runID > 0 {
-		var started int64
-		if s.db.R.QueryRowContext(ctx, `SELECT started_at FROM agent_runs WHERE id = ?`, runID).Scan(&started) == nil && started > 0 {
-			ref.fromMS = started
-		}
-	} else if issueID > 0 {
-		var started int64
-		if s.db.R.QueryRowContext(ctx, `SELECT started_at FROM agent_runs WHERE session_id = ? AND issue_id = ? ORDER BY id DESC LIMIT 1`, sessionID, issueID).Scan(&started) == nil && started > 0 {
-			ref.fromMS = started
-		}
+	// The window starts at the session's first run on the issue, not its
+	// latest: a pause or an expired claim closes a run, and the red phase
+	// may be in the one before (audit 4091.11, PR #756 c9681).
+	var started int64
+	if issueID > 0 {
+		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(min(started_at), 0) FROM agent_runs WHERE session_id = ? AND issue_id = ?`, sessionID, issueID).Scan(&started)
+	}
+	if started <= 0 && runID > 0 {
+		_ = s.db.R.QueryRowContext(ctx, `SELECT started_at FROM agent_runs WHERE id = ?`, runID).Scan(&started)
+	}
+	if started > 0 {
+		ref.fromMS = started
 	}
 	return &ref
 }

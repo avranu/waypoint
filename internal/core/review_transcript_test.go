@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1096,5 +1097,66 @@ func TestShipTDDGateJudgesOnlyTheShippingSession(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("tdd_transcript result missing from PreflightShip: %+v", pre.Results)
+	}
+}
+
+// Audit 4091.10, 4091.11, PR #756 c9680, c9681: a round's transcript window
+// starts at the session's first run on the issue, so a red phase before a
+// pause is kept, and ends when the review was asked for, so later work in the
+// same session is not judged as this change's.
+func TestRoundTranscriptWindowSpansTheIssuesRunsUpToTheRequest(t *testing.T) {
+	e := newEnv(t)
+	e.s.cfg.TranscriptDir = t.TempDir()
+	p := e.project(e.admin, "TW", "kanban")
+	iss, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{Project: p.Key, Title: "Harden auth"})
+	if err != nil {
+		t.Fatalf("CreateIssue: %v", err)
+	}
+	now := e.s.nowMS()
+	sRes, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO agent_sessions(user_id, cli, cli_id, machine, cwd, model, state, started_at, last_seen_at)
+		VALUES (?, 'claude', 'sess-window', 'devbox', '/repo', 'claude-opus-5-5', 'working', ?, ?)`, e.admin.ID(), now-900000, now)
+	if err != nil {
+		t.Fatalf("insert session: %v", err)
+	}
+	sessID, _ := sRes.LastInsertId()
+	run := func(started int64) int64 {
+		res, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO agent_runs(issue_id, session_id, agent, started_at) VALUES (?, ?, 'claude', ?)`, iss.ID, sessID, started)
+		if err != nil {
+			t.Fatalf("insert agent_run: %v", err)
+		}
+		id, _ := res.LastInsertId()
+		return id
+	}
+	run(now - 600000) // paused after the red phase
+	laterRun := run(now - 60000)
+
+	ts := func(offsetSec int64) string { return time.UnixMilli(now - offsetSec*1000).UTC().Format(time.RFC3339) }
+	call := func(at int64, id, tool, input, result string, isErr bool) string {
+		return `{"type":"assistant","timestamp":"` + ts(at) + `","message":{"content":[{"type":"tool_use","id":"` + id + `","name":"` + tool + `","input":` + input + `}]}}` + "\n" +
+			`{"type":"user","timestamp":"` + ts(at-1) + `","message":{"content":[{"type":"tool_result","tool_use_id":"` + id + `","is_error":` + strconv.FormatBool(isErr) + `,"content":"` + result + `"}]}}` + "\n"
+	}
+	jsonl := call(500, "e1", "Edit", `{"file_path":"internal/core/auth_test.go"}`, "ok", false) +
+		call(480, "t1", "Bash", `{"command":"go test ./internal/core"}`, "--- FAIL: TestAuth", true) +
+		call(40, "e2", "Edit", `{"file_path":"internal/core/auth.go"}`, "ok", false) +
+		call(30, "t2", "Bash", `{"command":"go test ./internal/core"}`, "ok", false) +
+		call(5, "e3", "Edit", `{"file_path":"internal/core/billing.go"}`, "ok", false) // the next task, after the request
+	ingestTestTranscript(t, e, e.admin, "devbox", "sess-window", "main", "main", jsonl)
+
+	review := &roundRow{issueID: iss.ID, projectID: p.ID, createdAt: now - 20000}
+	review.sessionID.Valid, review.sessionID.Int64 = true, sessID
+	review.runID.Valid, review.runID.Int64 = true, laterRun
+	ref := e.s.resolveRoundTranscriptSession(e.ctx, review)
+	if ref == nil {
+		t.Fatal("no session ref")
+	}
+	dig, ok := e.s.loadTranscriptDigest(e.ctx, *ref, transcriptreview.DefaultAuditDigestMaxBytes)
+	if !ok {
+		t.Fatal("no digest")
+	}
+	if dig.TDD.Status != transcriptreview.StatusVerifiedTDD {
+		t.Fatalf("the red phase before the pause is in the window; got %+v", dig.TDD)
+	}
+	if len(dig.TDD.CodeFiles) != 1 || dig.TDD.CodeFiles[0] != "internal/core/auth.go" {
+		t.Fatalf("work after the request is outside the window; code files %q", dig.TDD.CodeFiles)
 	}
 }
