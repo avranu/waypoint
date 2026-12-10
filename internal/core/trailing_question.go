@@ -39,11 +39,6 @@ var (
 	needsColonRE = lazyre.New(`(?i)\bneeds? your (?:decision|call|approval|input)\s*:`)
 	// Imperative asks: "Approve X, or tell me to skip it."
 	imperativeRE = lazyre.New(`(?i)^(?:please\s+)?(?:approve|confirm|decide|choose|pick|say the word|reply with|tell me)\b`)
-	// "Confirm by settling two siblings…" says how to check a claim: a step for
-	// whoever reads the report, not an ask, unless it asks for a reply
-	// ("Confirm by replying yes and I'll merge").
-	confirmHowRE    = lazyre.New(`(?i)^(?:please\s+)?confirm\s+(?:by|via|using)\b`)
-	agentReplyCueRE = lazyre.New(`(?:\bI(?:['’](?:d|ll|m|ve))?\b|(?i:\b(?:me|my|reply(?:ing)?|respond(?:ing)?|comment(?:ing)?)\b))`)
 	// "let me know if you hit a problem" is a courtesy, not a decision.
 	courtesyRE = lazyre.New(`(?i)let me know (?:if|whether) (?:you|anything|there|something|it|this|that)\b.{0,40}\b(?:see|hit|run into|notice|encounter|find|have (?:any|a)|problems?|issues?|questions?|trouble|breaks?|fails?|wrong|else|more)\b`)
 )
@@ -166,13 +161,7 @@ func isAsk(u qUnit) bool {
 	if waitingRE.MatchString(plain) && !notWaitingRE.MatchString(plain) {
 		return true
 	}
-	if decisionRE.MatchString(plain) || headRE.MatchString(plain) || needsColonRE.MatchString(plain) {
-		return true
-	}
-	if !imperativeRE.MatchString(plain) {
-		return false
-	}
-	return !confirmHowRE.MatchString(plain) || agentReplyCueRE.MatchString(inlineCodeRE.ReplaceAllString(plain, ""))
+	return decisionRE.MatchString(plain) || headRE.MatchString(plain) || needsColonRE.MatchString(plain) || imperativeRE.MatchString(plain)
 }
 
 // splitSentences cuts text after . ! or ? that is followed by a space.

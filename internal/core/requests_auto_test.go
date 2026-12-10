@@ -353,11 +353,16 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 - The ` + "`ship_transcript_test.go`" + ` tests were not run.
 - The ` + "`prAuditAtHead`" + ` interaction was not checked.`
 
-	t.Run("wp-r-650 report does not file even on regular session", func(t *testing.T) {
+	t.Run("wp-r-650 report from a reviewer subagent does not file", func(t *testing.T) {
 		r := newReqEnv(t)
-		r.stopWith(wpR650Report)
+		ag := agentActor(r.ana, "anthropic/claude-code")
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "r650", "Stop", func(h *HookEvent) { h.AgentID = "sub-r650"; h.LastMessage = wpR650Report }),
+		}); err != nil {
+			t.Fatal(err)
+		}
 		if got := r.requests("all"); len(got) != 0 {
-			t.Fatalf("reviewer checklist report filed %d requests: %+v", len(got), got[0])
+			t.Fatalf("reviewer subagent report filed %d requests: %+v", len(got), got[0])
 		}
 	})
 
@@ -491,12 +496,12 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		}
 	})
 
-	t.Run("read-only persona prompt past 500 chars skips, normal human task-notification still files", func(t *testing.T) {
+	t.Run("persona brief past 500 chars skips, quoted persona in a person's prompt files", func(t *testing.T) {
 		r := newReqEnv(t)
 		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
 		ag := agentActor(r.ana, "anthropic/claude-code")
 
-		longReview := strings.Repeat("Context sentence about the diff. ", 25) + "Break what you are given. You are read-only, and you are not here to help it succeed."
+		longReview := "Break what you are given. You are read-only, and you are not here to help it succeed. " + strings.Repeat("Context sentence about the diff. ", 25)
 		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
 			hook("box", "ro-1", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = longReview }),
 			hook("box", "ro-1", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
@@ -505,6 +510,21 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		}
 		if got := r.requests("all"); len(got) != 0 {
 			t.Fatalf("read-only persona prompt filed %d requests: %+v", len(got), got[0])
+		}
+
+		// A person asking to edit a reviewer brief quotes the persona mid-prompt;
+		// their turn is still theirs.
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "quote-1", "UserPromptSubmit", func(h *HookEvent) {
+				h.Prompt = "Update the review agent. Its brief should be:\nYou are a read-only code reviewer."
+			}),
+			hook("box", "quote-1", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.requests("open"); len(got) != 1 {
+			t.Fatalf("person quoting a persona filed %d requests, want 1", len(got))
 		}
 
 		// A human telling an interactive session to stay read-only still gets
@@ -518,8 +538,8 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if got := r.requests("open"); len(got) != 1 {
-			t.Fatalf("interactive read-only human session filed %d requests, want 1", len(got))
+		if got := r.requests("open"); len(got) != 2 {
+			t.Fatalf("interactive read-only human session filed %d requests, want 2", len(got))
 		}
 
 		// A normal human turn woken by a background task notification still files.
@@ -543,8 +563,8 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if got := r.requests("open"); len(got) != 2 {
-			t.Fatalf("human turn after task-notification filed %d requests, want 2", len(got))
+		if got := r.requests("open"); len(got) != 3 {
+			t.Fatalf("human turn after task-notification filed %d requests, want 3", len(got))
 		}
 	})
 
@@ -697,4 +717,19 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 func sInsertPrompt(ctx context.Context, t *tx, sid int64, detail, typed string, at int64) error {
 	_, err := t.ExecContext(ctx, `INSERT INTO session_events(session_id, kind, detail, typed_kind, data, created_at) VALUES (?, 'prompt', ?, ?, '{}', ?)`, sid, detail, typed, at)
 	return err
+}
+
+func TestIsDelegatedOrReadOnlyPromptOpeningOnly(t *testing.T) {
+	for prompt, want := range map[string]bool{
+		"You are a read-only code reviewer. Inspect the diff.":                                  true,
+		"- **You are a read-only code reviewer.**":                                              true,
+		"Break what you are given. You are read-only, and you are not here to help it succeed.": true,
+		"Edit the agent file so it starts with:\nYou are a read-only code reviewer.":            false,
+		"Update the review agent. You are a read-only code reviewer is the line to keep.":       false,
+		"Investigate why CI fails. You are read-only for this session.":                         false,
+	} {
+		if got := IsDelegatedOrReadOnlyPrompt(prompt); got != want {
+			t.Errorf("IsDelegatedOrReadOnlyPrompt(%q) = %v, want %v", prompt, got, want)
+		}
+	}
 }

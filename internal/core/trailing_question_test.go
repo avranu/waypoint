@@ -53,12 +53,13 @@ func TestTrailingQuestion(t *testing.T) {
 		{"ui name", "Not built yet: \"PRs requesting your review\" in Waiting on you.", ""},
 		{"question far above", "Should I? Yes.\n\nShipped it, PR 12 is merged.\n\nNothing else is pending.", ""},
 
-		{"wp-r-650 confirm by", "**13. Concurrent same-round duplicate helper runs.** `settleRoundSiblings` can reach `runTranscriptQualityReview` for several sibling audits in the same round. This one is plausible but not reproduced. Confirm by settling two siblings concurrently and counting runs.\n\n## Not verified\n- The `ship_transcript_test.go` tests were not run.\n- The `prAuditAtHead` interaction was not checked.", ""},
-		// Other checklist imperatives ("Pick a unique key.", "Confirm that the
-		// migration applies.") read like asks; a reviewer's report is kept from
-		// filing by its turn (TestStopSkipsReviewerChecklistAndSubagentTurns),
-		// not by its wording.
-		{"confirm by with you", "This race is plausible. Confirm by settling two siblings concurrently so you see only one run.", ""},
+		// The wording alone decides nothing about who a sentence is for: a
+		// reviewer's "Confirm by settling…" is kept from filing by its turn
+		// (TestStopSkipsReviewerChecklistAndSubagentTurns), so the same words
+		// from a main session file, and so do deadline asks.
+		{"wp-r-650 confirm by", "This one is plausible but not reproduced. Confirm by settling two siblings concurrently and counting runs.", "Confirm by settling two siblings concurrently and counting runs."},
+		{"confirm by deadline", "Cut-over is done. Please confirm by Friday that the old DNS record can be removed.", "Please confirm by Friday that the old DNS record can be removed."},
+		{"confirm by eod", "Release candidate is built. Confirm by EOD whether to ship.", "Confirm by EOD whether to ship."},
 		{"confirm with person cue", "Migration is ready.\n\nPlease confirm whether you want me to drop the legacy column.", "Please confirm whether you want me to drop the legacy column."},
 		{"confirm before i", "Patch is staged. Confirm before I merge it.", "Confirm before I merge it."},
 		{"confirm with me", "Diff is ready. Confirm with me before I merge.", "Confirm with me before I merge."},
