@@ -367,7 +367,10 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			}
 		}
 		if fp != nil {
-			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn); err != nil {
+			// Waypoint's own unreviewed release is declined as it is recorded,
+			// so Merge automatically can't arm it first (WP-1908).
+			unreviewed := in.byWaypoint && in.Review == ShipSkip
+			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn, unreviewed); err != nil {
 				return nil, err
 			}
 			if !res.Existing {
@@ -660,8 +663,8 @@ func (s *Service) openOnForge(ctx context.Context, f *Forge, repo, head, base st
 }
 
 // recordOpened stores a pull request just opened and remembers an agent as
-// its author.
-func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int64, f *Forge, repo string, fp *ForgePR, adopted bool, stackedOn int) (int64, error) {
+// its author. unarmed keeps Merge automatically off it.
+func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int64, f *Forge, repo string, fp *ForgePR, adopted bool, stackedOn int, unarmed bool) (int64, error) {
 	pr, err := s.recordPR(ctx, f, repo, fp, true)
 	if err != nil {
 		return 0, err
@@ -693,6 +696,11 @@ func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int6
 			return nil
 		})
 		if err != nil {
+			return 0, err
+		}
+	}
+	if unarmed {
+		if err := s.declineAutoArmAfter(ctx, actor, pr.ID, 0); err != nil {
 			return 0, err
 		}
 	}

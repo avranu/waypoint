@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -173,6 +174,82 @@ func TestAutopilotOwnedSessionLongQuotaPauseReleasesAndCarriesFindings(t *testin
 	var prID sql.NullInt64
 	if err := a.s.db.R.QueryRow(`SELECT pr_id FROM code_audits WHERE id = ?`, ra.id).Scan(&prID); err != nil || !prID.Valid || prID.Int64 == 0 {
 		t.Fatalf("audit #%d findings not carried to opened PR: pr_id=%+v err=%v", ra.id, prID, err)
+	}
+}
+
+// sameRepoForge says a pull request it opens comes from its own repository,
+// which Merge automatically needs to know before it arms one.
+type sameRepoForge struct{ *shipForge }
+
+func (g sameRepoForge) CreatePR(ctx context.Context, f *Forge, repo string, in NewPR) (*ForgePR, error) {
+	fp, err := g.shipForge.CreatePR(ctx, f, repo, in)
+	if fp != nil {
+		fp.HeadRepo = repo
+	}
+	return fp, err
+}
+
+// A held round released for a long quota pause opens unarmed, and Merge
+// automatically can't arm it as it is recorded (WP-1908).
+func TestQuotaReleasedPullRequestIsNeverArmedByMergeAutomatically(t *testing.T) {
+	a, box, g := firstEnv(t)
+	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+	g.heads["wp-released-automerge"] = shippedHead
+	a.s.Forges = sameRepoForge{g}
+	now := a.clockNow()
+	a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 98.0, now.Add(3*24*time.Hour).UnixMilli(), "box")
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Released with Merge automatically", Agent: "claude"})
+	a.take(task.Key, SessionHint{})
+	if res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-released-automerge"; in.Title = task.Title }); err != nil || res.Held == "" {
+		t.Fatalf("OpenPullRequest = %+v, %v", res, err)
+	}
+	a.stopWith("Waiting for review.")
+	a.tick(61 * time.Second)
+	a.endAudit(box, "done", "Missing bounds check")
+	a.tick(reviewAuditRecheck + time.Second)
+	a.s.Wait()
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("PR not opened: created=%d", len(created))
+	}
+	var arms int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'pr.arm'`).Scan(&arms); err != nil {
+		t.Fatal(err)
+	}
+	if arms != 0 {
+		t.Fatalf("an unreviewed release was armed %d times", arms)
+	}
+}
+
+// A person's own session out of five-hour quota for a few minutes is not
+// released just because a week reserve ceiling, which never blocks it, lasts
+// longer.
+func TestBriefExhaustionUnderALongerReserveCeilingIsNotReleased(t *testing.T) {
+	a, _, g := firstEnv(t)
+	if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+		Enabled: ptrOf(false),
+		Merge:   true,
+		Limits:  AutopilotLimits{Review: ptrOf(true), ReviewModel: ptrOf(ReviewModelSession)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	now := a.clockNow()
+	for _, q := range []struct {
+		span  string
+		pct   float64
+		reset time.Duration
+	}{{"five_hour", 100, 10 * time.Minute}, {"seven_day", 92, 3 * 24 * time.Hour}} {
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, q.span, q.pct, now.Add(q.reset).UnixMilli(), "box")
+	}
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Brief exhaustion", Agent: "claude"})
+	a.take(task.Key, SessionHint{})
+	res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-brief"; in.Title = task.Title })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created, _, _, _ := g.snapshot(); res.Held == "" || len(created) != 0 {
+		t.Fatalf("a 10 minute exhaustion skipped the review: res=%+v created=%d", res, len(created))
 	}
 }
 

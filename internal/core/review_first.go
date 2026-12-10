@@ -124,8 +124,9 @@ type beforePR struct {
 	// autoArm, and armByLabel also refuse to arm it until reviewed.
 	// QuotaUnreviewed says why a usage limit kept the round's review from
 	// running (WP-1380): a record of the missed review for the retrospective
-	// review (WP-1081), not a hold. The pull request opens and is armed as
-	// any release is, behind CI and its review gate.
+	// review (WP-1081), not a hold of its own. A held round released for it
+	// opens unarmed as any unreviewed release does (WP-1908); a session-only
+	// skip opens as any skip does. Both go through CI and the review gate.
 	// DecidedHeadSHA records the exact commit SHA decided by reviewAgain so a
 	// retry after a transient CreatePR error when check_err != "" (cid == 0)
 	// isn't wrongly rejected as a moved branch (Audit #2825.6).
@@ -1038,6 +1039,7 @@ func (s *Service) sessionOnlyQuotaSkip(ctx context.Context, g *reviewGate) (noti
 	if !s.reviewPromptBlocked(ctx, nil, g.x, on, m, why) {
 		return "", ""
 	}
+	recheck = s.reviewBlockClearAt(ctx, nil, g.x, on, m, why, recheck)
 	if isRunawayPause(pauseReason(why)) || recheck.IsZero() || recheck.Sub(now) <= maxReviewQuotaWait {
 		return "", ""
 	}
