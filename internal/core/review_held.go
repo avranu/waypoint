@@ -732,13 +732,16 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 		notes = append(notes, "that branch's pull request belongs to "+strings.Join(res.OtherTasks, ", ")+", so it wasn't armed")
 	} else {
 		if !bp.Draft && (pr.State != "draft" || pr.WipAuto) {
-			capUnarmed := res.UnarmedReason != ""
+			// A quota-skipped head stays unarmed whether this ship skipped
+			// it or an earlier one did (prQuotaSkipArmHold, audit 4123.4).
+			quotaHeld := sh.quotaSkipped || res.UnarmedReason == quotaSkipArmHold
+			capUnarmed := res.UnarmedReason != "" && res.UnarmedReason != quotaSkipArmHold
 			if !capUnarmed {
 				if freshBP := roundBeforePR(ctx, s.db.R, r.id); freshBP != nil && freshBP.CapBlocking > 0 {
 					capUnarmed = true
 				}
 			}
-			if !reviewed || capUnarmed || sh.quotaSkipped {
+			if !reviewed || capUnarmed || quotaHeld {
 				// Fail closed on auto-merge (WP-1908, WP-2021, WP-2121, WP-1081):
 				// an unreviewed/timed-out pre-PR review, a round cap with
 				// standing critical/high defects, or a low-quota skipped review
@@ -750,14 +753,14 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 				whyUnarmed := "its pre-PR adversarial review didn't complete — review it and arm or merge by hand"
 				if capUnarmed {
 					whyUnarmed = cmp(res.UnarmedReason, "the pre-PR review loop hit its round cap with critical or high defects still standing — review it and arm or merge by hand")
-				} else if sh.quotaSkipped {
+				} else if quotaHeld {
 					whyUnarmed = "its pre-PR adversarial review was skipped for low Claude quota — review it and arm or merge by hand"
 					if sh.retroKey != "" {
 						whyUnarmed = fmt.Sprintf("its pre-PR adversarial review was skipped for low Claude quota (retrospective review queued as %s) — review it and arm or merge by hand", sh.retroKey)
 					}
 				}
 				keepAfter := int64(0)
-				if reviewed && (capUnarmed || sh.quotaSkipped) {
+				if reviewed && (capUnarmed || quotaHeld) {
 					keepAfter = s.roundDecidedAt(ctx, r.id)
 				}
 				if cur, perr := s.prByID(ctx, s.db.R, pr.ID); perr == nil && humanArmedAfter(cur, keepAfter) {
@@ -769,7 +772,7 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 						notes = append(notes, "disarmed its existing auto-merge because "+whyUnarmed)
 					}
 				} else {
-					if capUnarmed || sh.quotaSkipped {
+					if capUnarmed || quotaHeld {
 						if err := s.declineAutoArmAfter(ctx, actor, pr.ID, keepAfter); err != nil {
 							s.log.WarnContext(ctx, "decline auto-merge after unarmed ship", "pr", pr.ID, "err", err)
 						}

@@ -686,7 +686,9 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 				return nil, cerr
 			} else if why != "" {
 				reason := why + ": a person reviews and arms or merges it"
-				if blk == 0 {
+				// A quota-skipped head's hold has no post-fix check for a
+				// verifying audit to satisfy (audit 4123.4).
+				if blk == 0 && why != quotaSkipArmHold {
 					disputed := true // fail closed: skip the follow-up unless the dispute guard evaluated cleanly
 					if checks, chkErr := s.allRoundCheckIDs(ctx, s.db.R, roundID, false); chkErr == nil {
 						if d, derr := s.hasAgentDisputedCriticalHigh(ctx, checks); derr == nil {

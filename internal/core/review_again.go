@@ -1855,8 +1855,61 @@ func normalizeFindingPath(p string) string {
 // either AgainCap with standing critical/high defects (before_pr.cap_blocking > 0,
 // WP-2121) or an unchecked post-fix commit (before_pr.unchecked_post_check,
 // WP-2120 / Audit #2815.1). Lifted by a newer clean review round or once the
-// round's audit was carried to a different merged PR.
+// round's audit was carried to a different merged PR. With neither, a head
+// whose pre-PR review was skipped for low Claude quota holds too
+// (quotaSkipArmHold), with blocking 0.
 func (s *Service) branchUnarmedBlock(ctx context.Context, repo, branch string, prID int64) (roundID int64, blocking int, reason string, err error) {
+	roundID, blocking, reason, err = s.branchReviewHold(ctx, repo, branch, prID)
+	if err != nil || reason != "" {
+		return roundID, blocking, reason, err
+	}
+	held, roundID, err := s.prQuotaSkipArmHold(ctx, prID)
+	if err != nil || !held {
+		return 0, 0, "", err
+	}
+	return roundID, 0, quotaSkipArmHold, nil
+}
+
+// quotaSkipArmHold is branchUnarmedBlock's reason for a pull request whose
+// head's pre-PR review was skipped for low Claude quota. Callers that act on
+// a post-fix check hold (blocking 0) tell it apart by it: no verifying audit
+// of the round's checks lifts it.
+const quotaSkipArmHold = "its pre-PR adversarial review was skipped for low Claude quota and no audit of its head has finished"
+
+// prQuotaSkipArmHold reports whether a low-quota skip still keeps the pull
+// request from being armed by anyone but a person, and the skipped round: a
+// skip of the pull request's current head (or of the pull request, where the
+// head wasn't known) and no finished PR audit of that head since. Shipping
+// declined the arm once (shipArm); this is what keeps a later arm, auto-arm
+// or ship of the same unreviewed head from arming it (audit 4123.4). A newer
+// head isn't held here: its own review or PR audit decides it.
+func (s *Service) prQuotaSkipArmHold(ctx context.Context, prID int64) (held bool, roundID int64, err error) {
+	if prID == 0 {
+		return false, 0, nil
+	}
+	err = s.db.R.QueryRowContext(ctx, `SELECT coalesce(e.round_id, 0)
+		FROM review_quota_events e JOIN pull_requests p ON p.id = ?
+		WHERE e.strategy = ? AND p.head_sha != ''
+			AND (
+				(e.pr_id = p.id AND (e.head_sha = '' OR lower(e.head_sha) = lower(p.head_sha)))
+				OR (e.head_sha != '' AND lower(e.head_sha) = lower(p.head_sha)
+					AND e.repo = p.repo COLLATE NOCASE AND e.branch = p.head_ref)
+			)
+			AND NOT EXISTS (SELECT 1 FROM code_audits a
+				WHERE a.pr_id = p.id AND a.status = ? AND lower(a.ref) = lower(p.head_sha)
+					AND a.created_at >= e.created_at)
+		ORDER BY e.id DESC LIMIT 1`, prID, QuotaStrategySkipped, AuditDone).Scan(&roundID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, 0, nil
+	}
+	if err != nil {
+		return false, 0, fmt.Errorf("read whether the pull request's head was skipped for low quota: %w", err)
+	}
+	return true, roundID, nil
+}
+
+// branchReviewHold is branchUnarmedBlock without the low-quota skip's hold.
+func (s *Service) branchReviewHold(ctx context.Context, repo, branch string, prID int64) (roundID int64, blocking int, reason string, err error) {
 	if strings.TrimSpace(repo) == "" || strings.TrimSpace(branch) == "" {
 		return 0, 0, "", nil
 	}
@@ -2169,7 +2222,7 @@ func (s *Service) uncheckedPostCheckNeedsAudit(ctx context.Context, pr *PullRequ
 		return false, 0, nil
 	}
 	roundID, blk, why, err := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID)
-	if err != nil || why == "" || blk != 0 || roundID == 0 {
+	if err != nil || why == "" || why == quotaSkipArmHold || blk != 0 || roundID == 0 {
 		return false, 0, err
 	}
 	st, err := s.roundPostCheckState(ctx, pr, roundID)

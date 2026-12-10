@@ -1983,3 +1983,75 @@ func TestMidTurnExhaustionCountsAnUnchangedExhaustedWindow(t *testing.T) {
 		t.Fatalf("reset_at = %d (week %d, five-hour %d), detail %q: want both windows, held to the week's reset", resetAt, weekReset, fiveReset, detail)
 	}
 }
+
+// TestLowQuotaSkipHoldsTheHeadUnarmed: shipping a quota-skipped head declines
+// the arm once, and a later agent arm of the same head is refused too, not
+// only that first one (audit 4123.4). A person can arm it, and a finished
+// audit of the head lifts the hold.
+func TestLowQuotaSkipHoldsTheHeadUnarmed(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	if res, err := e.ship(e.task.Key, ShipAuto); err != nil || res.Held == "" {
+		t.Fatalf("ship = %+v, %v", res, err)
+	}
+	fiveReset := e.clockNow().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+		e.admin.User.ID, e.clockNow().UnixMilli(), "five_hour", 89.0, fiveReset.UnixMilli(), "box"); err != nil {
+		t.Fatal(err)
+	}
+	e.stopWith("Pushed; waiting on review.")
+	roundID := e.step().reviewID.Int64
+	e.tick(61 * time.Second)
+	e.endAudit(e.box, "failed")
+	e.tick(time.Second)
+	e.s.Wait()
+	if skipped, _, _, err := e.s.roundQuotaSkipInfo(e.ctx, roundID); err != nil || !skipped {
+		t.Fatalf("round not skipped for low quota: %v %v", skipped, err)
+	}
+	var prID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&prID); err != nil {
+		t.Fatal(err)
+	}
+	armedAt := func() *int64 {
+		t.Helper()
+		var at *int64
+		if err := e.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, prID).Scan(&at); err != nil {
+			t.Fatal(err)
+		}
+		return at
+	}
+	if at := armedAt(); at != nil {
+		t.Fatalf("quota-skipped PR armed at %d on ship", *at)
+	}
+	// What the ship stored, arm_declined, any arm resets: the hold must not
+	// rest on it.
+	if _, err := e.s.db.W.Exec(`UPDATE pull_requests SET arm_declined = 0 WHERE id = ?`, prID); err != nil {
+		t.Fatal(err)
+	}
+	mr, err := e.s.MergePR(e.ctx, e.ag, prID, MergeInput{WhenReady: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mr == nil || !mr.ByHand || !strings.Contains(strings.Join(mr.Reasons, "; "), quotaSkipArmHold) {
+		t.Fatalf("agent arm of the quota-skipped head = %+v, want refused for the skip", mr)
+	}
+	if at := armedAt(); at != nil {
+		t.Fatalf("agent armed the quota-skipped head at %d", *at)
+	}
+	pr, err := e.s.prByID(e.ctx, e.s.db.R, prID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if need, _, err := e.s.uncheckedPostCheckNeedsAudit(e.ctx, pr); err != nil || need {
+		t.Fatalf("the skip's hold reads as a post-fix check hold: %v %v", need, err)
+	}
+	// A finished audit of the head lifts it.
+	now := e.clockNow().UnixMilli()
+	if _, err := e.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, request_key, pr_id, owner_id, created_at, finished_at)
+		SELECT project_id, forge_id, repo, 'pr', ?, 'done', 'grok-4.7-medium', 'test-head-audit', ?, owner_id, ?, ? FROM code_audits ORDER BY id LIMIT 1`,
+		pr.HeadSHA, prID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, why, err := e.s.branchUnarmedBlock(e.ctx, pr.Repo, pr.HeadRef, prID); err != nil || why != "" {
+		t.Fatalf("hold after a finished audit of the head = %q, %v; want none", why, err)
+	}
+}
