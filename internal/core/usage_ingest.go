@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"git.jmann.me/claude/waypoint/internal/core/quota"
 )
 
 // UsageMessageRow counts assistant messages in one hour of one session.
@@ -485,8 +487,24 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	if in.At > 0 && in.At <= now+60_000 && in.At > now-int64(time.Hour/time.Millisecond) {
 		at = in.At
 	}
-	return s.write(ctx, actor, func(t *tx) error {
-		for name, w := range map[string]*QuotaWindow{"five_hour": in.FiveHour, "seven_day": in.SevenDay} {
+	type exhaustedHit struct {
+		span     string
+		pct      float64
+		resetsAt int64
+		session  string
+	}
+	var hit *exhaustedHit
+	err = s.write(ctx, actor, func(t *tx) error {
+		hit = nil
+		changed := false
+		for _, item := range []struct {
+			name string
+			w    *QuotaWindow
+		}{
+			{"five_hour", in.FiveHour},
+			{"seven_day", in.SevenDay},
+		} {
+			name, w := item.name, item.w
 			if w == nil || w.Percent < 0 || w.Percent > 1000 || w.ResetsAt <= 0 {
 				continue
 			}
@@ -498,9 +516,28 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 			if err != nil && err != sql.ErrNoRows {
 				return err
 			}
+			// An unchanged window is not sampled again, but it is still
+			// exhausted: it counts toward the post's mid-turn hit once
+			// another window of the post changed (audit 4123.6).
+			if w.Percent >= quota.ExhaustedPct && w.ResetsAt > now && session != "" {
+				if hit == nil {
+					hit = &exhaustedHit{span: name, pct: w.Percent, resetsAt: w.ResetsAt, session: session}
+				} else {
+					if hit.span != name {
+						hit.span = "both"
+					}
+					if w.Percent > hit.pct {
+						hit.pct = w.Percent
+					}
+					if w.ResetsAt > hit.resetsAt {
+						hit.resetsAt = w.ResetsAt
+					}
+				}
+			}
 			if err == nil && lastReset == w.ResetsAt && lastPct == w.Percent {
 				continue
 			}
+			changed = true
 			if _, err := t.ExecContext(ctx, `INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model) VALUES (?,?,?,?,?,?,?,?,?)`,
 				uid, at, pool, name, w.Percent, w.ResetsAt, in.Machine, session, clip(in.Model, 100)); err != nil {
 				return err
@@ -511,8 +548,24 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 				}
 			}
 		}
+		// A post that changed nothing records nothing new: no hit to note.
+		if !changed {
+			hit = nil
+		}
 		_, err := t.ExecContext(ctx, `INSERT INTO usage_machines(user_id, machine, last_status_at) VALUES (?,?,?)
 			ON CONFLICT(user_id, machine) DO UPDATE SET last_status_at = excluded.last_status_at`, uid, in.Machine, now)
 		return err
 	})
+	if err != nil {
+		return err
+	}
+	if hit != nil {
+		h := *hit
+		machine := in.Machine
+		bg := context.WithoutCancel(ctx)
+		s.goBG(func() {
+			s.noteSessionMidTurnQuotaExhaustion(bg, uid, h.span, h.pct, h.resetsAt, at, machine, h.session)
+		})
+	}
+	return nil
 }

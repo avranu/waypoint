@@ -173,6 +173,9 @@ type shipRun struct {
 	bp               *beforePR
 	in               shipRoundIn
 	reviewed         bool
+	quotaSkipped     bool
+	retroKey         string
+	quotaTrigger     string
 	ran, given       bool
 	unchecked, panel string
 	title            string
@@ -642,16 +645,31 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		sum := bp.Summary
 		sumPtr = &sum
 	}
+	if sh.quotaSkipped, sh.retroKey, sh.quotaTrigger, err = s.roundQuotaSkipInfo(ctx, r.id); err != nil {
+		return true, err
+	}
 	in2 := OpenPRInput{
 		Project: bp.Project, Repo: bp.Repo, Head: bp.Branch, Base: base, StackedOn: stackedOn,
 		HeadSHA: headSHA, HeadTime: headTime, Message: msgPtr, Summary: sumPtr,
 		Title: title, Draft: bp.Draft, Ready: bp.Ready, Urgent: bp.Urgent,
 		Issue: r.key, For: r.key, Also: bp.Also, noSweep: true, byWaypoint: true, holdOnly: sh.holdOnly, BodyInputs: bp.BodyInputs,
 	}
+	if sh.quotaSkipped {
+		// Strictly zero tokens when shipping a low-quota skipped round (WP-1081).
+		in2.BodyInputs = nil
+	}
 	if reviewed {
 		in2.Review, in2.Body = ShipAuto, body
 		if unchecked != "" {
 			in2.Body = strings.TrimSpace(body + "\n\n" + uncheckedLines(unchecked).Body)
+		}
+		if sh.quotaSkipped {
+			note := "Pre-PR adversarial review was skipped because " + quotaSkipTriggerPhrase(sh.quotaTrigger) + " while Claude Code quota was nearing exhaustion."
+			if sh.retroKey != "" {
+				note += " Retrospective adversarial review queued as " + sh.retroKey + " (held until quota resets)."
+			}
+			note += " Because its pre-PR adversarial review didn't complete, it was left unarmed and won't auto-merge."
+			in2.Body = strings.TrimSpace(in2.Body + "\n\n" + note)
 		}
 	} else {
 		in2.Review, in2.Reason = ShipSkip, in.why
@@ -684,7 +702,7 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		return true, s.startOverAfterMove(ctx, r, in, bp, "", sh.holdHead)
 	}
 	sh.pin = s.reviewedHead(ctx, r, bp)
-	if reviewed && res.Pull != nil && res.Held == "" && res.Stopped == "" && (sh.pin == "" || !sameSHA(res.Pull.HeadSHA, sh.pin)) {
+	if reviewed && res.Pull != nil && res.Held == "" && res.Stopped == "" && (!sh.quotaSkipped || sh.pin != "") && (sh.pin == "" || !sameSHA(res.Pull.HeadSHA, sh.pin)) {
 		return true, s.startOverAfterMove(ctx, r, in, bp, fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number), "")
 	}
 	if res.Stopped != "" && res.Pull != nil {
@@ -714,27 +732,35 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 		notes = append(notes, "that branch's pull request belongs to "+strings.Join(res.OtherTasks, ", ")+", so it wasn't armed")
 	} else {
 		if !bp.Draft && (pr.State != "draft" || pr.WipAuto) {
-			capUnarmed := res.UnarmedReason != ""
+			// A quota-skipped head stays unarmed whether this ship skipped
+			// it or an earlier one did (prQuotaSkipArmHold, audit 4123.4).
+			quotaHeld := sh.quotaSkipped || res.UnarmedReason == quotaSkipArmHold
+			capUnarmed := res.UnarmedReason != "" && res.UnarmedReason != quotaSkipArmHold
 			if !capUnarmed {
 				if freshBP := roundBeforePR(ctx, s.db.R, r.id); freshBP != nil && freshBP.CapBlocking > 0 {
 					capUnarmed = true
 				}
 			}
-			if !reviewed || capUnarmed {
-				// Fail closed on auto-merge (WP-1908, WP-2021, WP-2121): an
-				// unreviewed/timed-out pre-PR review or a round cap with
-				// standing critical/high defects opens the PR so work isn't
-				// lost, but never arms auto-merge — and disarms any existing
-				// arm on the branch's PR.
+			if !reviewed || capUnarmed || quotaHeld {
+				// Fail closed on auto-merge (WP-1908, WP-2021, WP-2121, WP-1081):
+				// an unreviewed/timed-out pre-PR review, a round cap with
+				// standing critical/high defects, or a low-quota skipped review
+				// opens the PR so work isn't lost, but never arms auto-merge —
+				// and disarms any existing non-human arm on the branch's PR.
 				if capUnarmed {
 					s.carryAudits(ctx, r.id, pr.ID, pr.Number)
 				}
 				whyUnarmed := "its pre-PR adversarial review didn't complete — review it and arm or merge by hand"
 				if capUnarmed {
 					whyUnarmed = cmp(res.UnarmedReason, "the pre-PR review loop hit its round cap with critical or high defects still standing — review it and arm or merge by hand")
+				} else if quotaHeld {
+					whyUnarmed = "its pre-PR adversarial review was skipped for low Claude quota — review it and arm or merge by hand"
+					if sh.retroKey != "" {
+						whyUnarmed = fmt.Sprintf("its pre-PR adversarial review was skipped for low Claude quota (retrospective review queued as %s) — review it and arm or merge by hand", sh.retroKey)
+					}
 				}
 				keepAfter := int64(0)
-				if reviewed && capUnarmed {
+				if reviewed && (capUnarmed || quotaHeld) {
 					keepAfter = s.roundDecidedAt(ctx, r.id)
 				}
 				if cur, perr := s.prByID(ctx, s.db.R, pr.ID); perr == nil && humanArmedAfter(cur, keepAfter) {
@@ -746,9 +772,9 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 						notes = append(notes, "disarmed its existing auto-merge because "+whyUnarmed)
 					}
 				} else {
-					if capUnarmed {
+					if capUnarmed || quotaHeld {
 						if err := s.declineAutoArmAfter(ctx, actor, pr.ID, keepAfter); err != nil {
-							s.log.WarnContext(ctx, "decline auto-merge after round cap", "pr", pr.ID, "err", err)
+							s.log.WarnContext(ctx, "decline auto-merge after unarmed ship", "pr", pr.ID, "err", err)
 						}
 					}
 					notes = append(notes, "wasn't armed because "+whyUnarmed)
@@ -788,12 +814,22 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 					comment = fmt.Sprintf("The adversarial review's findings weren't given to the session before this pull request: %s. Waypoint opened %s so the task doesn't sit unshipped; CI and the review gate still apply.%s", in.why, pr.URL, panel)
 				}
 				if reviewed {
-					comment = fmt.Sprintf("The adversarial review left nothing for the session to do, so Waypoint opened %s; CI and the review gate still apply.", pr.URL)
-					if res.Existing {
-						comment = fmt.Sprintf("The adversarial review left nothing for the session to do; %s was already open, so Waypoint moved the task on; CI and the review gate still apply.", pr.URL)
-					}
-					if unchecked != "" {
-						comment = uncheckedLines(unchecked).Comment(pr.URL, res.Existing)
+					if sh.quotaSkipped {
+						comment = fmt.Sprintf("Skipped pre-PR Claude fallback adversarial review because Claude quota was nearing exhaustion, so Waypoint opened %s (left unarmed); CI and the review gate still apply.", pr.URL)
+						if sh.retroKey != "" {
+							comment = fmt.Sprintf("Skipped pre-PR Claude fallback adversarial review because Claude quota was nearing exhaustion, so Waypoint opened %s (left unarmed) and queued retrospective review %s for after quota resets; CI and the review gate still apply.", pr.URL, sh.retroKey)
+						}
+						if unchecked != "" {
+							comment += " " + uncheckedLines(unchecked).EndReason
+						}
+					} else {
+						comment = fmt.Sprintf("The adversarial review left nothing for the session to do, so Waypoint opened %s; CI and the review gate still apply.", pr.URL)
+						if res.Existing {
+							comment = fmt.Sprintf("The adversarial review left nothing for the session to do; %s was already open, so Waypoint moved the task on; CI and the review gate still apply.", pr.URL)
+						}
+						if unchecked != "" {
+							comment = uncheckedLines(unchecked).Comment(pr.URL, res.Existing)
+						}
 					}
 				}
 				if _, err := s.UpdateIssue(ctx, actor, r.key, IssuePatch{Status: &next, ViaLink: pr.URL, Comment: comment}); err != nil {
@@ -823,6 +859,9 @@ func (s *Service) shipRecord(ctx context.Context, sh *shipRun) error {
 		if err := s.endRoundReviewed(ctx, r, unchecked, res.Existing); err != nil {
 			return err
 		}
+	}
+	if res != nil && res.Pull != nil {
+		s.linkQuotaSkipPR(ctx, actor, r.id, res.Pull)
 	}
 	head, text, _ := s.shipWords(ctx, sh)
 	return s.endHeldRunWith(ctx, actor, r.issueID, in.agent, func(t *tx) error {
@@ -875,12 +914,22 @@ func (s *Service) shipWords(ctx context.Context, sh *shipRun) (head, text, sessi
 	pr := res.Pull
 	label := r.label()
 	if reviewed {
-		head = label + " is in review: " + pr.Repo + "#" + strconv.Itoa(pr.Number)
-		text = s.shippedText(r.key, label, pr, armed, babysat, res.Existing, bp.Summary, notes)
-		if unchecked != "" {
-			head = label + " is in review, its marks unchecked: " + pr.Repo + "#" + strconv.Itoa(pr.Number)
-			text = uncheckedLines(unchecked).Session + "\n\n" +
-				strings.Replace(strings.Replace(text, " after its adversarial review left nothing for you to do", "", 1), " when its adversarial review left nothing for you to do", "", 1)
+		if sh.quotaSkipped {
+			head = label + " is in review (low-quota skip): " + pr.Repo + "#" + strconv.Itoa(pr.Number)
+			text = s.quotaSkippedShippedText(r.key, label, pr, sh.retroKey, armed, babysat, res.Existing, bp.Summary, notes)
+			if unchecked != "" {
+				// The skip checked none of the session's marks either: say so,
+				// as an unskipped round's text does (c9542).
+				text = uncheckedLines(unchecked).Session + "\n\n" + text
+			}
+		} else {
+			head = label + " is in review: " + pr.Repo + "#" + strconv.Itoa(pr.Number)
+			text = s.shippedText(r.key, label, pr, armed, babysat, res.Existing, bp.Summary, notes)
+			if unchecked != "" {
+				head = label + " is in review, its marks unchecked: " + pr.Repo + "#" + strconv.Itoa(pr.Number)
+				text = uncheckedLines(unchecked).Session + "\n\n" +
+					strings.Replace(strings.Replace(text, " after its adversarial review left nothing for you to do", "", 1), " when its adversarial review left nothing for you to do", "", 1)
+			}
 		}
 		session = text
 	} else {
@@ -941,6 +990,41 @@ func (s *Service) shippedText(key, label string, pr *PRDetail, armed, babysat, e
 		fmt.Fprintf(&b, "%s#%d for %s was already open when its adversarial review left nothing for you to do: %s.", pr.Repo, pr.Number, label, pr.URL)
 	} else {
 		fmt.Fprintf(&b, "Waypoint opened %s#%d for %s after its adversarial review left nothing for you to do: %s.", pr.Repo, pr.Number, label, pr.URL)
+	}
+	switch {
+	case armed && babysat:
+		b.WriteString(" It is armed to merge when CI and reviews are green, and Waypoint babysits it.")
+	case armed:
+		b.WriteString(" It is armed to merge when CI and reviews are green.")
+	case babysat:
+		b.WriteString(" Waypoint babysits it.")
+	}
+	if len(notes) > 0 {
+		b.WriteString(" It " + strings.Join(notes, "; ") + ".")
+	}
+	if key != "" {
+		b.WriteString(" The task is In Review; there is nothing more to run.")
+	} else {
+		b.WriteString(" There is nothing more to run.")
+	}
+	if t := strings.TrimSpace(summary); t != "" {
+		what := cmp(key, pr.Title)
+		t = strings.NewReplacer("{task}", what, "{pr}", strconv.Itoa(pr.Number), "{url}", pr.URL).Replace(t)
+		b.WriteString("\n\nThe summary you left with your ship:\n" + t)
+	}
+	return b.String()
+}
+
+func (s *Service) quotaSkippedShippedText(key, label string, pr *PRDetail, retroKey string, armed, babysat, existing bool, summary string, notes []string) string {
+	var b strings.Builder
+	retroPart := ""
+	if retroKey != "" {
+		retroPart = " and queued retrospective review " + retroKey + " for after quota resets"
+	}
+	if existing {
+		fmt.Fprintf(&b, "%s#%d for %s was already open when Waypoint skipped its pre-PR Claude fallback review for low quota%s: %s.", pr.Repo, pr.Number, label, retroPart, pr.URL)
+	} else {
+		fmt.Fprintf(&b, "Waypoint opened %s#%d for %s after skipping its pre-PR Claude fallback review for low quota%s: %s.", pr.Repo, pr.Number, label, retroPart, pr.URL)
 	}
 	switch {
 	case armed && babysat:

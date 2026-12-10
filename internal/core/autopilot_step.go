@@ -1511,9 +1511,12 @@ func sessionQuotaPool(x *AgentSession) string {
 // It asks only what advanceStep would ask later: a runner of the person's
 // that types reviews on the session's machine, and no limit but the week's
 // pace (the hourly cost, the quota guard, the week's and five-hour
-// ceilings still hold it there). It says whether the step now waits on the
-// audit; plan is what to type, for advanceStep to take once the session is
-// free, nil when nothing was planned here.
+// ceilings still hold it there, except that a round whose audit already
+// started is planned through the last two when quota is low, starting
+// nothing, and goes on only if that settles it: skipped for low quota, or
+// ended on a finished review with nothing left to do). It says whether the
+// step now waits on the audit; plan is what to type, for advanceStep to take
+// once the session is free, nil when nothing was planned here.
 func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSession, review *roundRow, prompted, now int64) (plan *reviewPlan, waits bool, err error) {
 	if cliPolledSession(x) {
 		if !s.hasOnlineAuditRunner(ctx, st.userID) && !s.roundHasFinishedAudit(ctx, review.id) {
@@ -1533,12 +1536,30 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 	if err != nil {
 		return nil, false, err
 	}
+	planCtx := ctx
+	skipOnly := false
 	if why, _ := autopilotPaused(m, lim, s.now()); why != "" && pauseReason(why) != PauseWeek {
-		return nil, false, nil
+		r := pauseReason(why)
+		if r != PauseFiveHour && r != PauseWeekMax {
+			return nil, false, nil
+		}
+		can, err := s.roundCanQuotaSkip(ctx, st, review, m, lim)
+		if err != nil || !can {
+			return nil, false, err
+		}
+		// Through the pause only to skip for low quota: nothing new starts.
+		skipOnly, planCtx = true, withQuotaSkipOnly(ctx)
 	}
-	p, err := s.planReview(ctx, st, review, now)
+	p, err := s.planReview(planCtx, st, review, now)
 	if err != nil {
 		return nil, false, err
+	}
+	if p.settled {
+		return nil, true, s.stepUpdate(ctx, st.id, StepWaiting, WaitAudit, roundSettledWait(review), now)
+	}
+	if skipOnly && !p.done {
+		// Not skipped: the pause holds the round, with nothing started.
+		return nil, false, nil
 	}
 	if p.done {
 		if user, err := s.userByID(ctx, s.db.R, st.userID); err == nil {
@@ -1557,6 +1578,13 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 		}
 	}
 	return nil, true, s.stepUpdate(ctx, st.id, StepWaiting, WaitAudit, p.wait, now+reviewAuditRecheck.Milliseconds())
+}
+
+// roundSettledWait is the wait of a step whose round another path settled
+// while it was being planned: due at once, the next pass reads the round
+// afresh and goes on as for any round no longer pending.
+func roundSettledWait(review *roundRow) string {
+	return review.label() + "'s adversarial review was settled while Waypoint planned it; looking at it again"
 }
 
 // advanceStep looks at a due step: still the person's to move on, within
@@ -1589,6 +1617,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		return s.stepUpdate(ctx, st.id, StepStopped, "prompted", "you prompted the session", 0)
 	}
 	var early *reviewPlan
+	roundDoneEarly := false
 	if pending != nil {
 		plan, waits, err := s.reviewWorkFirst(ctx, st, x, pending, prompted, now)
 		if err != nil || waits {
@@ -1596,6 +1625,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		}
 		early = plan
 		if plan != nil && plan.done {
+			roundDoneEarly = true
 			pending, early = nil, nil
 			if prompted != 0 {
 				if _, err := s.shipOwed(ctx, st.reviewID.Int64); err != nil {
@@ -1684,6 +1714,11 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		}
 	}
 	if why != "" && !paceLater {
+		if roundDoneEarly && st.reviewID.Valid {
+			if _, err := s.shipOwed(ctx, st.reviewID.Int64); err != nil {
+				s.log.WarnContext(ctx, "autopilot: open a reviewed pull request before quota pause", "step", st.id, "err", err)
+			}
+		}
 		return s.pauseStep(ctx, st, why, recheck)
 	}
 	r := s.runnerOnMachine(ctx, st.userID, x.Machine)
@@ -1795,6 +1830,8 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 				return err
 			}
 			switch {
+			case plan.settled:
+				return s.stepUpdate(ctx, st.id, StepWaiting, WaitAudit, roundSettledWait(review), now)
 			case plan.wait != "":
 				if !cliPolled {
 					s.compactForReview(ctx, st, x, user, review)
