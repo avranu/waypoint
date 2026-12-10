@@ -686,11 +686,18 @@ function Cell({ r, cell }: { r: WRequest; cell: RequestCell }) {
         )}
       </div>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 px-3 pb-2 text-xs text-subtle">
-        {cell.dir ? (
+        {cell.runs_in ? (
+          <span>
+            runs in <span className="font-mono">{cell.runs_in}</span> (filed in{' '}
+            <span className="font-mono">{cell.dir || r.session?.cwd}</span>, a runner job’s
+            worktree, removed when the job ended)
+          </span>
+        ) : cell.dir ? (
           <span className="font-mono">in {cell.dir}</span>
         ) : (
           r.session?.cwd && <span className="font-mono">in {r.session.cwd}</span>
         )}
+        {cell.cant_run_in && <span className="text-danger">Can’t run it: {cell.cant_run_in}</span>}
         {cell.machine && <span>on {cell.machine}</span>}
         {edited && canRun && (
           <button className="underline" onClick={() => setCmd(cell.command)}>
@@ -745,6 +752,7 @@ function RunOutput({ run }: { run: CellRun }) {
           </span>
         )}
         {run.run_by && <span className="text-subtle">by {run.run_by.display_name}</span>}
+        {run.dir && <span className="font-mono text-subtle">in {run.dir}</span>}
         {run.truncated && <span className="text-subtle">Output cut to its last 256 KB</span>}
       </div>
       {run.state === 'queued' && run.waiting && (
