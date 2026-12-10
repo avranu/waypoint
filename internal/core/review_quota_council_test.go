@@ -311,3 +311,113 @@ func TestLowQuotaSkipLeavesAStartedClaudeReviewerTheRound(t *testing.T) {
 		})
 	}
 }
+
+// TestLowQuotaNeverSkipsASessionReviewedRound: a round the person set to
+// review itself (review_model "session") asks no other model, so it is no
+// Claude fallback for the low-quota skip to stand in for. Planned again while
+// the session is busy, with quota low, it is still the session's own review:
+// no skip, no retrospective task, no quota event (audit 4029.1).
+func TestLowQuotaNeverSkipsASessionReviewedRound(t *testing.T) {
+	a, _ := auditAPEnv(t)
+	if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{Merge: true,
+		Limits: AutopilotLimits{ReviewModel: ptrOf("session")}}); err != nil {
+		t.Fatal(err)
+	}
+	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Session reviews itself", Agent: "claude"})
+	a.finish(first.Key)
+	a.grokPR(first.ID, 7, "abc111")
+	a.stopWith("Shipped as #7.")
+	roundID := a.step().reviewID.Int64
+	fiveReset := a.clockNow().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+		a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 87.0, fiveReset.UnixMilli(), "box"); err != nil {
+		t.Fatal(err)
+	}
+	for pass := range 2 {
+		plan, err := a.s.planReview(a.ctx, a.step(), a.round(roundID), a.clockNow().UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan.done || plan.prompt == "" {
+			t.Fatalf("pass %d: plan = %+v, want the session's own review", pass+1, plan)
+		}
+	}
+	if note := a.roundNote(roundID); note != reviewBySession {
+		t.Fatalf("note = %q, want %q", note, reviewBySession)
+	}
+	var events, retro int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE round_id = ?`, roundID).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM issues WHERE title LIKE 'Retrospective adversarial review:%'`).Scan(&retro); err != nil {
+		t.Fatal(err)
+	}
+	if events != 0 || retro != 0 || a.round(roundID).state != RoundPending {
+		t.Fatalf("quota events %d, retro tasks %d, round %q; want none, none, pending", events, retro, a.round(roundID).state)
+	}
+}
+
+// TestLowQuotaIdleReviewerWithdrawnWhileTheAuditGoesOn: a Claude reviewer
+// asked for beside the round's audit, early and not yet taken, when quota
+// runs low while the audit still runs well inside the round's patience. The
+// audit costs no Claude quota and isn't late, so the round waits for it: the
+// idle reviewer is withdrawn (no runner spends the quota on it) and nothing is
+// skipped (audit 4029.2). Once the audit is late, the round skips, as a
+// timed-out audit.
+func TestLowQuotaIdleReviewerWithdrawnWhileTheAuditGoesOn(t *testing.T) {
+	a, box := auditAPEnv(t)
+	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Reviewer asked early", Agent: "claude", Priority: "urgent"})
+	a.finish(first.Key)
+	a.grokPR(first.ID, 7, "abc222")
+	a.stopWith("Shipped as #7.")
+	st := a.step()
+	roundID := st.reviewID.Int64
+	a.tick(61 * time.Second)
+	a.s.Wait()
+	if a.poll(a.admin, box, RunnerPoll{}).Job == nil {
+		t.Fatal("no audit job")
+	}
+	// As when the audit's odds read unlikely: the reviewer starts beside it.
+	if _, err := a.s.auditForRound(a.ctx, st, a.round(roundID), roundBeforePR(a.ctx, a.s.db.R, roundID), reviewerAuditKey); err != nil {
+		t.Fatal(err)
+	}
+	fiveReset := a.clockNow().Add(3 * time.Hour).UTC().Truncate(time.Second)
+	if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+		a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 87.0, fiveReset.UnixMilli(), "box"); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(reviewAuditRecheck + time.Second)
+	a.s.Wait()
+
+	skipRows := func() int {
+		t.Helper()
+		var n int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE round_id = ? AND strategy = ?`, roundID, QuotaStrategySkipped).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if r := a.round(roundID); r.state != RoundPending || skipRows() != 0 {
+		t.Fatalf("round %q with %d skip rows; want it pending on its audit (step %q)", r.state, skipRows(), a.step().detail)
+	}
+	if _, audit := a.roundAuditRow(roundID); audit == nil || audit.Status != AuditRunning {
+		t.Fatalf("round audit %+v; want it still running", audit)
+	}
+	rv, err := a.s.roundReviewer(a.ctx, roundID)
+	if err != nil || rv == nil || rv.Status != AuditCancelled {
+		t.Fatalf("reviewer = %+v (%v), want withdrawn before a runner spends quota on it", rv, err)
+	}
+
+	// Past the round's patience with the audit still running: the skip.
+	for range 7 {
+		a.tick(10 * time.Minute)
+	}
+	a.s.Wait()
+	var trigger string
+	if err := a.s.db.R.QueryRow(`SELECT trigger_source FROM review_quota_events WHERE round_id = ? AND strategy = ?`, roundID, QuotaStrategySkipped).Scan(&trigger); err != nil {
+		t.Fatalf("no skip once the audit was late: %v (round %q, step %q)", err, a.round(roundID).state, a.step().detail)
+	}
+	if trigger != QuotaTriggerOpenLLMsTimeout {
+		t.Fatalf("trigger = %q, want %q", trigger, QuotaTriggerOpenLLMsTimeout)
+	}
+}

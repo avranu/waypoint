@@ -205,6 +205,26 @@ func (s *Service) roundCanQuotaSkip(ctx context.Context, st *stepRow, review *ro
 	return s.repoAllowsLowQuotaReviewSkip(ctx, projectID, repo)
 }
 
+// lowQuotaSkipOn reports whether a low-quota skip is on for the round now:
+// Claude quota is low, and the round's repo, in a project Waypoint can file
+// the retrospective task in, allows it. It records nothing (the skip itself,
+// maybeQuotaSkipReviewAfter, records a repo's turning it down).
+func (s *Service) lowQuotaSkipOn(ctx context.Context, st *stepRow, review *roundRow, first *beforePR) (bool, error) {
+	dec, _, err := s.roundQuotaDecision(ctx, st.userID, st.projectID)
+	if err != nil || !dec.Low {
+		return false, err
+	}
+	repo, _, _, _, err := s.roundRepoContext(ctx, review, first)
+	if err != nil {
+		return false, err
+	}
+	projectID := s.resolveQuotaProjectID(ctx, st.projectID, review.issueID, repo)
+	if projectID == 0 {
+		return false, nil
+	}
+	return s.repoAllowsLowQuotaReviewSkip(ctx, projectID, repo)
+}
+
 func (s *Service) resolveQuotaProjectID(ctx context.Context, projectID, issueID int64, repo string) int64 {
 	if projectID != 0 {
 		return projectID
@@ -242,6 +262,17 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 	dec, meter, err := s.roundQuotaDecision(ctx, st.userID, st.projectID)
 	if err != nil || !dec.Low {
 		return reviewPlan{}, false, err
+	}
+	// The skip stands in for the Claude review a round turns to when its
+	// OpenLLMs audit can't do it. A round the person set to review itself
+	// never asked one (planReview notes it reviewBySession): its own review
+	// is what they chose, and no pass, however late, skips it (audit 4029.1).
+	var auditNote string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT audit_note FROM work_log WHERE id = ?`, review.id).Scan(&auditNote); err != nil {
+		return reviewPlan{}, false, err
+	}
+	if auditNote == reviewBySession {
+		return reviewPlan{}, false, nil
 	}
 	// The skip stands in for a Claude review that would have to start or go
 	// on. One a runner is running, or done with something read, is the
