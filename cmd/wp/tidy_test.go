@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -425,7 +424,7 @@ func TestTidyKeepBusy(t *testing.T) {
 	f.merge(t, "done-a")
 	f.merge(t, "done-b")
 	busy := f.worktree(t, "wt-a", "done-a")
-	f.worktree(t, "wt-b", "done-b")
+	idle := f.worktree(t, "wt-b", "done-b")
 	old := procCwds
 	t.Cleanup(func() { procCwds = old })
 	procCwds = func() ([]string, error) { return []string{filepath.Join(busy, "sub"), "/elsewhere"}, nil }
@@ -442,41 +441,24 @@ func TestTidyKeepBusy(t *testing.T) {
 		t.Errorf("removable count %d, want %d", rep.Counts[tidyRemovable], removable-1)
 	}
 
+	// Without a view of processes (no /proc: macOS, Windows) every worktree
+	// is kept, as the runner's and wp next's sweeps do; branches aren't affected.
 	procCwds = func() ([]string, error) { return nil, os.ErrNotExist }
 	rep = scanTidy(t, f.repo, nil, later())
+	removable = rep.Counts[tidyRemovable]
 	tidyKeepBusy(rep)
-	if r := rep.row(t, "worktree", "wt-a"); r.Verdict != tidyRemovable {
-		t.Errorf("without /proc: %s %q", r.Verdict, r.Reason)
+	for _, name := range []string{"wt-a", "wt-b"} {
+		if r := rep.row(t, "worktree", name); r.Verdict != tidyKeep || r.Reason != "can't see whether a process is in it" {
+			t.Errorf("without /proc, %s: %s %q", name, r.Verdict, r.Reason)
+		}
 	}
-	if !slices.ContainsFunc(rep.Notes, func(n string) bool { return strings.HasPrefix(n, "can't see which folders processes are in") }) {
-		t.Errorf("no note without /proc: %v", rep.Notes)
+	if rep.Counts[tidyRemovable] != removable-2 {
+		t.Errorf("without /proc, removable count %d, want %d", rep.Counts[tidyRemovable], removable-2)
 	}
-}
-
-// After --apply the SessionStart hint's cached count is what was left, not
-// the count from before the removal.
-func TestTidyApplyRefreshesTheHintCount(t *testing.T) {
-	f := newTidyFixture(t)
-	t.Cleanup(func(b time.Duration) func() { return func() { tidyHintBudget = b } }(tidyHintBudget))
-	tidyHintBudget = time.Minute
-	t.Setenv("WAYPOINT_SERVER", "")
-	t.Setenv("WAYPOINT_TOKEN", "")
-	for i := range 11 {
-		f.merge(t, "m"+string(rune('a'+i)))
-	}
-	c := &cli{}
-	now := later()
-	if h := tidyHint(c, f.repo, now); h == "" {
-		t.Fatal("no hint for 11 removable")
-	}
-	rep := scanTidy(t, f.repo, nil, now)
-	tidyApply(context.Background(), f.repo, rep, tidyOpts{branches: true})
-	common, err := tidyGitCommonDir(context.Background(), f.repo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.tidyRecordLeft(common, rep)
-	if h := tidyHint(c, f.repo, now.Add(time.Hour)); h != "" {
-		t.Errorf("hint after the removal: %q", h)
+	tidyApply(context.Background(), f.repo, rep, tidyOpts{worktrees: true, branches: true})
+	for _, wt := range []string{busy, idle} {
+		if _, err := os.Stat(wt); err != nil {
+			t.Errorf("without /proc, --apply removed %s: %v", wt, err)
+		}
 	}
 }

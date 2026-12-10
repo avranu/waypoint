@@ -672,15 +672,15 @@ func TestTidyAllContinuesOnRepoErrors(t *testing.T) {
 		t.Errorf("tidyScan with cancelled context returned nil error")
 	}
 
-	// Cancelled context in tidyApply must stop cleanly before touching rows
-	// and never falsely mark prunable rows as "pruned".
+	// A git that doesn't run (here: a cancelled context) removes nothing, and
+	// a prunable row is never marked "pruned" when git worktree prune failed.
 	good1.merge(t, "kept-on-cancel")
 	repCancel := scanTidy(t, good1.repo, nil, later())
 	repCancel.Rows = append(repCancel.Rows, &tidyRow{Kind: "worktree", Path: filepath.Join(base, "gone-wt"), Verdict: tidyRemovable, prunable: true})
 	tidyApply(cctx, good1.repo, repCancel, tidyOpts{worktrees: true, branches: true})
 	for _, r := range repCancel.Rows {
-		if r.Verdict == tidyRemovable && !strings.HasPrefix(r.Action, "kept:") {
-			t.Errorf("cancelled tidyApply set %s Action=%q, want kept:...", r.name(), r.Action)
+		if r.Verdict == tidyRemovable && (r.Action == "pruned" || r.Action == "deleted" || strings.HasPrefix(r.Action, "removed")) {
+			t.Errorf("tidyApply whose git didn't run set %s Action=%q", r.name(), r.Action)
 		}
 	}
 	if !strings.Contains("\n"+tgit(t, good1.repo, "branch", "--format=%(refname:short)")+"\n", "\nkept-on-cancel\n") {
@@ -1062,87 +1062,10 @@ func jsonQuote(s string) string {
 	return string(b)
 }
 
-// A git command tidyApply stops waiting for (its deadline passed) must never
-// be killed: a `git worktree remove` cut off mid-run leaves a half-deleted
-// checkout. tidyApply returns at the deadline, reports the row, starts nothing
-// more in the repository, and the removal still finishes on its own.
-func TestTidyApplyNeverKillsInFlightRemove(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses a shell script as git")
-	}
-	realGit, err := exec.LookPath("git")
-	if err != nil {
-		t.Skip("no git")
-	}
-	f := newTidyFixture(t)
-	f.merge(t, "done-a")
-	f.merge(t, "done-b")
-	wtA := f.worktree(t, "wt-a", "done-a")
-	wtB := f.worktree(t, "wt-b", "done-b")
-	rep := scanTidy(t, f.repo, nil, later())
-	if rep.row(t, "worktree", "wt-a").Verdict != tidyRemovable || rep.row(t, "worktree", "wt-b").Verdict != tidyRemovable {
-		t.Fatalf("fixture worktrees not removable: %+v", rep.Rows)
-	}
-
-	// A git whose `worktree remove` takes 2s, much longer than the deadline.
-	bin := t.TempDir()
-	script := "#!/bin/sh\nif [ \"$1\" = -C ] && [ \"$3\" = worktree ] && [ \"$4\" = remove ]; then sleep 2; fi\nexec '" + realGit + "' \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil { // #nosec G306 -- test helper script must be executable
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	tidyApply(ctx, f.repo, rep, tidyOpts{worktrees: true, branches: true})
-	if el := time.Since(start); el > 1500*time.Millisecond {
-		t.Errorf("tidyApply took %s past its 300ms deadline: it waited on the in-flight removal", el)
-	}
-
-	var stalledPath string
-	for _, r := range rep.Rows {
-		if r.Verdict != tidyRemovable {
-			continue
-		}
-		switch {
-		case strings.HasPrefix(r.Action, "failed: git worktree: ") && strings.Contains(r.Action, "still running"):
-			if stalledPath != "" {
-				t.Errorf("two removals started after the first stalled: %+v", rep.Rows)
-			}
-			stalledPath = r.Path
-		case strings.HasPrefix(r.Action, "kept: "):
-		default:
-			t.Errorf("%s Action=%q, want kept after the stall", r.name(), r.Action)
-		}
-	}
-	if stalledPath != wtA && stalledPath != wtB {
-		t.Fatalf("no row reported the in-flight removal: %+v", rep.Rows)
-	}
-	other := map[string]string{wtA: wtB, wtB: wtA}[stalledPath]
-
-	// The removal goes on and completes: nothing is left half-deleted.
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		list := tgit(t, f.repo, "worktree", "list", "--porcelain")
-		_, statErr := os.Stat(stalledPath)
-		if os.IsNotExist(statErr) && !strings.Contains(list, stalledPath) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("in-flight removal of %s never finished (killed?): stat=%v\n%s", stalledPath, statErr, list)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if _, err := os.Stat(other); err != nil {
-		t.Errorf("worktree %s was removed after the stall: %v", other, err)
-	}
-}
-
 // When removing a worktree whose stale lock tidyApply took off fails, the lock
-// is put back; that relock is waited for only until the caller's deadline,
-// like every other git in tidyApply, and is never killed, so it still lands.
-func TestTidyApplyRelockKeepsTheDeadline(t *testing.T) {
+// is put back before tidyApply lets go of the reclaim lock and returns, however
+// long the relock takes: no other wp can find the worktree unlocked meanwhile.
+func TestTidyApplyRelocksBeforeReleasing(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses a shell script as git")
 	}
@@ -1162,63 +1085,31 @@ func TestTidyApplyRelockKeepsTheDeadline(t *testing.T) {
 	}
 
 	// A git whose `worktree remove` fails at once and whose `worktree lock`
-	// takes 2s, much longer than the deadline.
+	// is slow.
 	bin := t.TempDir()
 	script := "#!/bin/sh\n" +
 		"if [ \"$1\" = -C ] && [ \"$3\" = worktree ] && [ \"$4\" = remove ]; then echo 'fatal: busy' >&2; exit 1; fi\n" +
-		"if [ \"$1\" = -C ] && [ \"$3\" = worktree ] && [ \"$4\" = lock ]; then sleep 2; fi\n" +
+		"if [ \"$1\" = -C ] && [ \"$3\" = worktree ] && [ \"$4\" = lock ]; then sleep 1; fi\n" +
 		"exec '" + realGit + "' \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil { // #nosec G306 -- test helper script must be executable
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	tidyApply(ctx, f.repo, rep, tidyOpts{worktrees: true, branches: true})
-	if el := time.Since(start); el > 1800*time.Millisecond {
-		t.Errorf("tidyApply took %s past its 700ms deadline: it waited on the relock", el)
-	}
+	tidyApply(context.Background(), f.repo, rep, tidyOpts{worktrees: true, branches: true})
 	if !strings.HasPrefix(row.Action, "failed: git worktree: fatal: busy") {
 		t.Errorf("Action = %q, want the removal's failure", row.Action)
 	}
-
-	// The relock goes on and puts the lock back.
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		list := tgit(t, f.repo, "worktree", "list", "--porcelain")
-		if strings.Contains(list, "locked "+reason) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the lock on %s was never put back (relock killed?):\n%s", wt, list)
-		}
-		time.Sleep(100 * time.Millisecond)
+	if list := tgit(t, f.repo, "worktree", "list", "--porcelain"); !strings.Contains(list, "locked "+reason) {
+		t.Errorf("tidyApply returned before the lock on %s was put back:\n%s", wt, list)
 	}
-}
-
-// Past the deadline tidyApply starts no git command: a row it reaches then is
-// kept, not removed and not counted as failed.
-func TestTidyApplyStartsNothingPastTheDeadline(t *testing.T) {
-	f := newTidyFixture(t)
-	f.merge(t, "done-a")
-	wt := f.worktree(t, "wt-a", "done-a")
-	rep := scanTidy(t, f.repo, nil, later())
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	tidyApply(ctx, f.repo, rep, tidyOpts{worktrees: true, branches: true})
-	for _, r := range rep.Rows {
-		if r.Verdict == tidyRemovable && !strings.HasPrefix(r.Action, "kept: ") {
-			t.Errorf("%s Action=%q, want kept", r.name(), r.Action)
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rel, _, err := holdReclaim(ctx, f.repo)
+	if err != nil {
+		t.Fatalf("reclaim lock still held after tidyApply: %v", err)
 	}
-	if _, err := os.Stat(wt); err != nil {
-		t.Errorf("worktree removed past the deadline: %v", err)
-	}
-	if _, failed, kept := tidyApplyOutcome(rep); failed != 0 || kept == 0 {
-		t.Errorf("failed=%d kept=%d, want 0 failed and the rows kept", failed, kept)
-	}
+	rel()
 }
 
 // With explicit DIRs, a linked worktree inside them must not pull in its
@@ -1266,7 +1157,7 @@ func TestTidyAllExplicitDirSkipsRepoOutside(t *testing.T) {
 func TestTidyAllApplySummaryCountsKept(t *testing.T) {
 	rep := &tidyReport{Counts: map[string]int{tidyRemovable: 3}, Default: "main", Rows: []*tidyRow{
 		{Kind: "branch", Branch: "a", Verdict: tidyRemovable, Action: "kept: the branch moved since the scan"},
-		{Kind: "branch", Branch: "b", Verdict: tidyRemovable, Action: "kept: context deadline exceeded"},
+		{Kind: "branch", Branch: "b", Verdict: tidyRemovable, Action: "kept: worktree locked by a live session"},
 		{Kind: "branch", Branch: "c", Verdict: tidyRemovable, Action: "deleted"},
 	}}
 	rr := &tidyAllRepoReport{Root: "/r", Report: rep}
@@ -1280,61 +1171,5 @@ func TestTidyAllApplySummaryCountsKept(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("summary missing %q:\n%s", want, out)
 		}
-	}
-}
-
-// A sweep whose apply deadline passes while a removal is still running says
-// so for that repository and exits 1; the removal goes on and completes.
-func TestTidyAllApplyDeadline(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses a shell script as git")
-	}
-	realGit, err := exec.LookPath("git")
-	if err != nil {
-		t.Skip("no git")
-	}
-	useLaterTidyClock(t)
-	base, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	projects := filepath.Join(base, "projects")
-	r := newTidyRepoAt(t, filepath.Join(projects, "slow"), filepath.Join(base, "origins", "slow.git"))
-	r.merge(t, "done")
-	wt := filepath.Join(projects, "slow-wt")
-	tgit(t, r.repo, "worktree", "add", "-q", wt, "done")
-
-	bin := t.TempDir()
-	script := "#!/bin/sh\nif [ \"$1\" = -C ] && [ \"$3\" = worktree ] && [ \"$4\" = remove ]; then sleep 2; fi\nexec '" + realGit + "' \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil { // #nosec G306 -- test helper script must be executable
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
-	t.Setenv("WAYPOINT_SERVER", "")
-	t.Setenv("WAYPOINT_TOKEN", "")
-	t.Chdir(base)
-	old := tidyAllApplyTimeout
-	tidyAllApplyTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { tidyAllApplyTimeout = old })
-
-	out, errb, code := runTidyWP(t, "tidy", "--all", "--apply", projects)
-	if code != 1 {
-		t.Errorf("exit %d, want 1\n%s%s", code, out, errb)
-	}
-	for _, want := range []string{"error: apply timed out", "still running; left to finish on its own", "1 failed", "1 error"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("output lacks %q:\n%s", want, out)
-		}
-	}
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		if _, err := os.Stat(wt); os.IsNotExist(err) && !strings.Contains(tgit(t, r.repo, "worktree", "list"), wt) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the in-flight removal of %s never finished", wt)
-		}
-		time.Sleep(100 * time.Millisecond)
 	}
 }

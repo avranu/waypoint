@@ -36,11 +36,6 @@ const (
 	tidyAllFetchTimeout = 30 * time.Second
 )
 
-// tidyAllApplyTimeout gives --apply its own generous budget per repository,
-// separate from scanning, so large worktree removals are not starved. (A
-// variable for tests.)
-var tidyAllApplyTimeout = 10 * time.Minute
-
 type tidyAllOpts struct {
 	apply     bool
 	worktrees bool
@@ -67,7 +62,7 @@ type tidyAllRepoReport struct {
 	Removed int         `json:"removed,omitempty"`
 	Failed  int         `json:"failed,omitempty"`
 	// Kept counts removable rows --apply left in place (the branch moved, a
-	// live lock, the deadline, a git command still running).
+	// live lock).
 	Kept int `json:"kept,omitempty"`
 }
 
@@ -764,8 +759,8 @@ func tidyApplyOutcome(rep *tidyReport) (removed, failed, kept int) {
 		case strings.HasPrefix(r.Action, "failed:"):
 			failed++
 		case strings.HasPrefix(r.Action, "kept:"):
-			// Safely left in place (a moved branch, a live lock, the
-			// deadline): not a failure, but not done either.
+			// Safely left in place (a moved branch, a live lock): not a
+			// failure, but not done either.
 			kept++
 		default:
 			removed++
@@ -932,23 +927,15 @@ func (c *cli) cmdTidyAll(dirs []string, o tidyAllOpts) error {
 		scancel()
 		tidyKeepBusy(rep)
 
-		var applyErr error
 		if o.apply {
-			actx, acancel := context.WithTimeout(ctx, tidyAllApplyTimeout)
-			tidyApply(actx, target.ScanDir, rep, scanOpts)
-			c.tidyRecordLeft(target.CommonDir, rep)
+			// No deadline: see tidyApply. Only the read-only scan above has one.
+			tidyApply(ctx, target.ScanDir, rep, scanOpts)
 			rr.Removed, rr.Failed, rr.Kept = tidyApplyOutcome(rep)
 			res.Totals.Removed += rr.Removed
 			res.Totals.Failed += rr.Failed
 			res.Totals.Kept += rr.Kept
-			applyErr = actx.Err()
-			acancel()
-			if applyErr != nil {
-				rr.Error = "apply timed out: " + applyErr.Error()
-				res.Totals.Errors++
-			}
 		}
-		if !target.Bare && applyErr == nil {
+		if !target.Bare {
 			bctx, bcancel := context.WithTimeout(ctx, tidyAllProbeTimeout)
 			if n := worktreesBeside(bctx, target.ScanDir, rep); n > 0 {
 				rep.Notes = append(rep.Notes, fmt.Sprintf("%d kept worktree(s) sit beside the main checkout: `wp worktree move` puts them under .claude/worktrees/ with their work (WP-563)", n))
