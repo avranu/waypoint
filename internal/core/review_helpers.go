@@ -60,15 +60,16 @@ type panelCheckPrompt struct {
 //   - claims: <author_claims>, commit messages, PR description, and comments
 var panelCheckPrompts = map[string]panelCheckPrompt{
 	// Baseline 9 checks
-	"goals":       {ask: "Reference point: ALL active project goals in <goals> above (not only the one linked to the task). Does this change serve those project goals, or work against any of them (making a goal harder, contradicting a goal, or drifting away from stated project intent)? Report only concrete conflicts or departures from a quoted goal; leave requirement-checklist items to the completeness check."},
-	"assumptions": {ask: "Find what the change rests on that nobody tested or verified: an unstated assumption made when the task was ambiguous; a choice between alternatives made without measuring them; a threshold, cap or constant picked without data; a rule credited to the person that they didn't state; behaviour that depends on a model's answer or timing with nothing measuring stability; a step needing manual intervention; or a claim about another system (an API, CLI flags, library behaviour) relied on without checking it. For each, say what would test it."},
-	"claims":      {ask: "Reference point: <author_claims>, the commit messages, the pull request description, and comments in the diff (\"fixes X\", \"tested\", \"never happens\", \"N of M\", \"same as before\", \"measured\"). For each claim, read the actual code and verify whether it holds. Report each claim the code does not bear out, and each claim of a measurement or test that nothing in the change or repository backs."},
-	"regressions": {ask: "Find where the change undoes or breaks what earlier work did without saying so: behaviour removed or weakened, a test deleted or loosened (a tolerance widened, an assertion dropped, a case skipped), a guard or check taken out, a default changed. Use the changed files' recent history above to see what earlier commits put there and why. Report each with the earlier commit it undoes."},
-	"complete":    {ask: "Reference point: the explicit task description and the person's prompts in <prompts>. List each explicit requirement asked for, and check whether the change delivers it end-to-end. Report each requirement that is missing, stubbed, half-wired, or put off with no filed task key (a TODO, \"later\", or \"follow-up\" without a task key). Leave unstated human expectations and project-goal conflicts to other checks."},
-	"tests":       {ask: "Check the change's tests thoroughly against the changed behaviour and the WP-2064 checklist below: does each new or changed behaviour have a test that would fail if that behaviour broke, covering happy path, negative cases, edges, and applicable domain hazards? Report behaviour with no test, vacuous tests that cannot fail, and missing critical cases."},
-	"efficacy":    {ask: "Check whether the change can be shown to work in use, not only in tests. Where its worth depends on outcomes (a model's choice, a threshold, a policy, a heuristic, a new check or guard, or a user-facing workflow): is lightweight, zero-token telemetry/metrics recorded automatically so efficacy can be measured without extra LLM spend, and does something notice and alert (a task, notification, alarm, or report) when it isn't working? Report each such part with no record, no automatic assessment, or no alarm."},
-	"design":      {ask: "Identify any architectural or design decisions made by the agent (not explicitly specified by a human) and evaluate whether they are the right long-term designs: are they maintainable and extensible for future features? Check for bypassed repository layers (read AGENTS.md or CLAUDE.md), duplicated state kept in two places, special cases where a general mechanism exists, misleading names, and hard-coded choices that will fight the next change. Report concrete maintainability or extensibility defects and where."},
-	"quality":     {ask: "Check the change's code for what a careful reader would catch: a wrong condition, an off-by-one, a nil or empty case, an error dropped, a resource not closed, a race, misleading code or comments, dead code, and anything the repository's own rules (its AGENTS.md or CLAUDE.md, if it has one) forbid. Report each with its line."},
+	"goals":              {ask: "Reference point: ALL active project goals in <goals> above (not only the one linked to the task). Does this change serve those project goals, or work against any of them (making a goal harder, contradicting a goal, or drifting away from stated project intent)? Report only concrete conflicts or departures from a quoted goal; leave requirement-checklist items to the completeness check."},
+	"assumptions":        {ask: "Find what the change rests on that nobody tested or verified: an unstated assumption made when the task was ambiguous; a choice between alternatives made without measuring them; a threshold, cap or constant picked without data; a rule credited to the person that they didn't state; behaviour that depends on a model's answer or timing with nothing measuring stability; a step needing manual intervention; or a claim about another system (an API, CLI flags, library behaviour) relied on without checking it. For each, say what would test it."},
+	"claims":             {ask: "Reference point: <author_claims>, the commit messages, the pull request description, and comments in the diff (\"fixes X\", \"tested\", \"never happens\", \"N of M\", \"same as before\", \"measured\"). For each claim, read the actual code and verify whether it holds. Report each claim the code does not bear out, and each claim of a measurement or test that nothing in the change or repository backs."},
+	"regressions":        {ask: "Find where the change undoes or breaks what earlier work did without saying so: behaviour removed or weakened, a test deleted or loosened (a tolerance widened, an assertion dropped, a case skipped), a guard or check taken out, a default changed. Use the changed files' recent history above to see what earlier commits put there and why. Report each with the earlier commit it undoes."},
+	"complete":           {ask: "Reference point: the explicit task description and the person's prompts in <prompts>. List each explicit requirement asked for, and check whether the change delivers it end-to-end. Report each requirement that is missing, stubbed, half-wired, or put off with no filed task key (a TODO, \"later\", or \"follow-up\" without a task key). Leave unstated human expectations and project-goal conflicts to other checks."},
+	"tests":              {ask: "Check the change's tests thoroughly against the changed behaviour and the WP-2064 checklist below: does each new or changed behaviour have a test that would fail if that behaviour broke, covering happy path, negative cases, edges, and applicable domain hazards? Report behaviour with no test, vacuous tests that cannot fail, and missing critical cases."},
+	"efficacy":           {ask: "Check whether the change can be shown to work in use, not only in tests. Where its worth depends on outcomes (a model's choice, a threshold, a policy, a heuristic, a new check or guard, or a user-facing workflow): is lightweight, zero-token telemetry/metrics recorded automatically so efficacy can be measured without extra LLM spend, and does something notice and alert (a task, notification, alarm, or report) when it isn't working? Report each such part with no record, no automatic assessment, or no alarm."},
+	"design":             {ask: "Identify any architectural or design decisions made by the agent (not explicitly specified by a human) and evaluate whether they are the right long-term designs: are they maintainable and extensible for future features? Check for bypassed repository layers (read AGENTS.md or CLAUDE.md), duplicated state kept in two places, special cases where a general mechanism exists, misleading names, and hard-coded choices that will fight the next change. Report concrete maintainability or extensibility defects and where."},
+	"quality":            {ask: "Check the change's code for what a careful reader would catch: a wrong condition, an off-by-one, a nil or empty case, an error dropped, a resource not closed, a race, misleading code or comments, dead code, and anything the repository's own rules (its AGENTS.md or CLAUDE.md, if it has one) forbid. Report each with its line."},
+	"transcript_quality": {ask: "Server-side cross-family transcript review (internal/core/review_transcript.go): inspects the authoring session's transcript on a separate model family (excluding the author's family) for missing TDD (red-before-green / fail-without-fix), well-defined deferred work for a Sonnet agent, untested assumptions, reasoning gaps, and adopted poor architecture."},
 
 	// Expanded 11 opt-in checks (active when ExpandedChecks=true; WP-2077, WP-2068)
 	"security":              {ask: "Check the change for security and trust-boundary defects: missing or bypassed authorization/role checks, cross-project or cross-tenant data access, SQL/command/CLI-flag/path/template injection, secret exposure in logs or responses, over-broad permissions, and untrusted input accepted without validation. Trace each entry point to its enforcement check and report confirmed holes."},
@@ -201,9 +202,24 @@ const (
 	helpersMaxExtra = helperRestExpandedSecs + helperVerifySecs + helperCombineSecs
 )
 
+func isServerSideCheck(name string) bool {
+	meta, ok := pipeline.CheckMetaByID(name)
+	return ok && meta.ServerSide
+}
+
+func runnerBaselineCheckCount() int {
+	n := 0
+	for _, c := range panelChecks {
+		if !isServerSideCheck(c.name) {
+			n++
+		}
+	}
+	return n
+}
+
 // panelRestSecs scales the server-side extra panel timeout when expanded checks
-// (>9 checks) or two-stage/propose-judge checks are active, while keeping the
-// exact 750s baseline for standard 9-check Haiku panels (WP-2068).
+// (>9 runner checks) or two-stage/propose-judge checks are active, while keeping
+// the exact 750s baseline for standard 9-check Haiku panels (WP-2068).
 func (h *AuditHelpers) panelRestSecs() int {
 	if h == nil || len(h.Panel) == 0 {
 		return 0
@@ -214,10 +230,11 @@ func (h *AuditHelpers) panelRestSecs() int {
 			judgeChecks++
 		}
 	}
-	if len(h.Panel) <= len(panelChecks) && judgeChecks == 0 {
+	baseCount := runnerBaselineCheckCount()
+	if len(h.Panel) <= baseCount && judgeChecks == 0 {
 		return helperRestSecs
 	}
-	extra := max(len(h.Panel)-len(panelChecks), 0)*60 + judgeChecks*90
+	extra := max(len(h.Panel)-baseCount, 0)*60 + judgeChecks*90
 	return min(helperRestSecs+extra, helperRestExpandedSecs)
 }
 
@@ -313,6 +330,9 @@ func (s *Service) roundHelpers(ctx context.Context, review *roundRow, roundConte
 		}
 		meta, hasMeta := pipeline.CheckMetaByID(c.name)
 		if hasMeta {
+			if meta.ServerSide {
+				continue
+			}
 			if !profile.Unknown && !meta.AppliesToDiff(profile.DiffType) {
 				continue
 			}
@@ -531,6 +551,9 @@ func (s *Service) helpersRanInRun(ctx context.Context, review *roundRow) (bool, 
 		return false, err
 	}
 	for _, c := range panelChecks {
+		if isServerSideCheck(c.name) {
+			continue
+		}
 		if !c.every && !ran[c.name] {
 			return false, nil
 		}
@@ -619,7 +642,7 @@ func (s *Service) settleRoundSiblings(ctx context.Context, auditID int64) {
 	}
 	_ = rows.Close()
 	for _, p := range todo {
-		s.settleAudit(context.WithoutCancel(ctx), p.audit, p.job)
+		s.settleAuditMode(context.WithoutCancel(ctx), p.audit, p.job, false)
 	}
 }
 
@@ -953,6 +976,11 @@ func helperRunsOf(result map[string]any) []AuditHelperRun {
 	}
 	known := map[string]bool{helperVerify: true, helperCombine: true}
 	for _, c := range allPanelChecks() {
+		if isServerSideCheck(c.name) {
+			// Server-side checks (e.g. transcript_quality) are produced only by the
+			// server itself, never accepted from untrusted runner job payloads.
+			continue
+		}
 		known[c.name] = true
 	}
 	var out []AuditHelperRun
@@ -1010,7 +1038,18 @@ func cleanLeads(in []PanelLead, kept bool) (out []PanelLead, lost int) {
 			l.Why = excerpt(l.Why, 700)
 		}
 	}
-	return in, lost
+	// Strip any runner-supplied lead claiming a server-side check ID so a
+	// non-server check run (e.g. goals) cannot vouch for transcript_quality (3780.13).
+	filtered := in[:0]
+	for _, l := range in {
+		if l.ID != "" {
+			if name, _, ok := strings.Cut(l.ID, "."); ok && isServerSideCheck(name) {
+				continue
+			}
+		}
+		filtered = append(filtered, l)
+	}
+	return filtered, lost
 }
 
 // hexSHA is sha when it is a hex commit id of 7 to 64 characters (a
@@ -1754,10 +1793,14 @@ func PanelFinding(f CodeAuditFinding) bool {
 // PanelSource says where a panel finding came from, for text that lists
 // findings: so no one takes it for the reviewer's.
 func PanelSource(f CodeAuditFinding) string {
-	if !PanelFinding(f) {
+	checks := PanelChecksOf(f.Lead)
+	if len(checks) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("Haiku panel (%s), confirmed by a second Haiku read", strings.Join(PanelChecksOf(f.Lead), ", "))
+	if len(checks) == 1 && checks[0] == transcriptQualityCheckName {
+		return "Cross-family transcript review (transcript_quality)"
+	}
+	return fmt.Sprintf("Haiku panel (%s), confirmed by a second Haiku read", strings.Join(checks, ", "))
 }
 
 // AgainHelperStat is how one helper did since then (WP-1320): its runs by

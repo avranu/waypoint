@@ -176,7 +176,7 @@ func panelFindingFinder(ctx context.Context, q queryer, auditID int64, key strin
 		}
 		for _, name := range []string{runModel, judgeModel} {
 			name = strings.TrimSpace(name)
-			if name == "" {
+			if name == "" || strings.HasPrefix(name, "deterministic/") {
 				continue
 			}
 			cand := currentVersion(strength.Parse(name, ""))

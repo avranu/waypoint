@@ -393,9 +393,20 @@ func (a *archiver) pass(o usageSyncOptions, root string) error {
 	includeHarnesses := shouldArchiveHarnesses(o, root)
 	if o.OnlyFiles {
 		if len(o.Files) > 0 {
-			var err error
-			if files, err = discoverTranscripts(root, 0, o.Files); err != nil {
-				return err
+			var claudeFiles []string
+			for _, p := range o.Files {
+				if hf, ok := harnessFileOfPath(p); ok {
+					files = append(files, hf)
+				} else {
+					claudeFiles = append(claudeFiles, p)
+				}
+			}
+			if len(claudeFiles) > 0 {
+				cf, err := discoverTranscripts(root, 0, claudeFiles)
+				if err != nil {
+					return err
+				}
+				files = append(files, cf...)
 			}
 		}
 	} else {

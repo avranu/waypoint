@@ -742,6 +742,7 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 	if !*f.noPush {
 		c.mergeBaseIfForkedTwice(base)
 	}
+	c.flushShipTranscript()
 	tested := c.sendTestEvidence(project, repo, key, f.summary)
 	body := *f.body
 	var bodyInputs *prBodyInputs

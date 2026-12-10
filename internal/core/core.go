@@ -139,6 +139,12 @@ type Service struct {
 
 	beforeRoundWrite func(ctx context.Context)
 
+	// transcriptReviewWindow is a test seam run once an audit's unlocked
+	// transcript review returns: before its audit lock is taken again
+	// (relocked false), and again once it is, before the review's outcome is
+	// recorded (relocked true).
+	transcriptReviewWindow func(auditID int64, relocked bool)
+
 	failFanoutItems func() error
 
 	// Per-Service test hooks for runner job enqueue/lookup so parallel tests
@@ -153,24 +159,26 @@ type Service struct {
 
 	footprintUnknown sync.Map
 
-	baseMerged           sync.Map
-	baseGen              atomic.Uint64 // bumped by each merge Waypoint makes into a base: tips read before it are dropped
-	baseRed              sync.Map
-	rerunRefusedAt       sync.Map
-	cancelDraftMu        sync.Mutex
-	cancelledDraftRuns   map[string]time.Time
-	stackOpt             sync.Map
-	stackCommits         sync.Map
-	renumberMu           sync.Mutex
-	renumberingPR        map[int64]int
-	supersededSweeping   atomic.Bool
-	supersededCursor     atomic.Int64 // last pr_id the superseded sweep visited
-	enrollCursor         atomic.Int64 // last pr_id enrollArmedBabysits visited
-	supersessionChecking sync.Map     // audit id -> a background safety-net check is under way (advanceAudit)
-	poolSat              sync.Map
-	poolSatReading       atomic.Bool
-	workLogReading       atomic.Bool
-	prBodyWriting        atomic.Bool
+	baseMerged               sync.Map
+	baseGen                  atomic.Uint64 // bumped by each merge Waypoint makes into a base: tips read before it are dropped
+	baseRed                  sync.Map
+	rerunRefusedAt           sync.Map
+	transcriptReviewInFlight sync.Map
+	auditSettlingTranscript  sync.Map // audit id -> unlocked transcript review is running for this audit
+	cancelDraftMu            sync.Mutex
+	cancelledDraftRuns       map[string]time.Time
+	stackOpt                 sync.Map
+	stackCommits             sync.Map
+	renumberMu               sync.Mutex
+	renumberingPR            map[int64]int
+	supersededSweeping       atomic.Bool
+	supersededCursor         atomic.Int64 // last pr_id the superseded sweep visited
+	enrollCursor             atomic.Int64 // last pr_id enrollArmedBabysits visited
+	supersessionChecking     sync.Map     // audit id -> a background safety-net check is under way (advanceAudit)
+	poolSat                  sync.Map
+	poolSatReading           atomic.Bool
+	workLogReading           atomic.Bool
+	prBodyWriting            atomic.Bool
 
 	contains sync.Map
 

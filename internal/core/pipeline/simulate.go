@@ -529,6 +529,11 @@ func deterministicHint(id string, prof DiffProfile, diff string) string {
 			return fmt.Sprintf("satisfied (%d test file(s) included)", len(prof.TestFiles))
 		}
 		return fmt.Sprintf("flags new production files or >=%d added code lines without tests", coverageDeltaLineThreshold)
+	case "tdd_transcript":
+		if !prof.Unknown && len(prof.CodeFiles) == 0 {
+			return "no production code files changed"
+		}
+		return "checks archived session transcript for a failing test run (red phase) before tests passed"
 	default:
 		return ""
 	}

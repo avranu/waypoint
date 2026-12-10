@@ -100,11 +100,11 @@ func (fx *helperFixture) past(p pastRound) {
 	}
 }
 
-// onceChecks are the checks that run once in a run.
+// onceChecks are the runner-panel checks that run once in a run.
 func onceChecks() []string {
 	var out []string
 	for _, c := range panelChecks {
-		if !c.every {
+		if !c.every && !isServerSideCheck(c.name) {
 			out = append(out, c.name)
 		}
 	}
@@ -191,10 +191,16 @@ func TestHelpersRanInRun(t *testing.T) {
 }
 
 func TestRoundHelpers(t *testing.T) {
+	isRunnerCheck := func(name string) bool {
+		if meta, ok := pipeline.CheckMetaByID(name); ok && meta.ServerSide {
+			return false
+		}
+		return true
+	}
 	every := func() []string {
 		var out []string
 		for _, c := range panelChecks {
-			if c.every {
+			if c.every && isRunnerCheck(c.name) {
 				out = append(out, c.name)
 			}
 		}
@@ -203,7 +209,9 @@ func TestRoundHelpers(t *testing.T) {
 	all := func() []string {
 		var out []string
 		for _, c := range panelChecks {
-			out = append(out, c.name)
+			if isRunnerCheck(c.name) {
+				out = append(out, c.name)
+			}
 		}
 		return out
 	}()
@@ -249,8 +257,8 @@ func TestRoundHelpers(t *testing.T) {
 	fx.past(pastRound{run: 3, runs: done(onceChecks()...)})
 	row := &roundRow{id: fx.round(0)}
 	h, err := fx.s.roundHelpers(fx.ctx, row, "")
-	if err != nil || len(h.Panel) != len(panelChecks) {
-		t.Errorf("round with no run: %d checks (want %d), %v", len(h.Panel), len(panelChecks), err)
+	if err != nil || len(h.Panel) != len(all) {
+		t.Errorf("round with no run: %d checks (want %d), %v", len(h.Panel), len(all), err)
 	}
 }
 
@@ -471,8 +479,12 @@ func TestHelperRunsOf(t *testing.T) {
 	}
 
 	var all []any
+	var runnerBaseline []panelCheck
 	for _, c := range panelChecks {
 		all = append(all, run(c.name, "done", nil))
+		if !isServerSideCheck(c.name) {
+			runnerBaseline = append(runnerBaseline, c)
+		}
 	}
 	all = append(all, run(helperVerify, "failed", map[string]any{"error": "boom"}))
 	all = append(all,
@@ -485,10 +497,10 @@ func TestHelperRunsOf(t *testing.T) {
 		run(helperVerify, "cancelled", nil),
 	)
 	got := helperRunsOf(result(all...))
-	if len(got) != len(panelChecks)+1 {
-		t.Fatalf("kept %d runs, want %d: %+v", len(got), len(panelChecks)+1, got)
+	if len(got) != len(runnerBaseline)+1 {
+		t.Fatalf("kept %d runs, want %d: %+v", len(got), len(runnerBaseline)+1, got)
 	}
-	for i, c := range panelChecks {
+	for i, c := range runnerBaseline {
 		if got[i].Check != c.name || got[i].State != "done" || got[i].CostUSD != 0.02 || got[i].MS != 1500 {
 			t.Errorf("run %d = %+v", i, got[i])
 		}
