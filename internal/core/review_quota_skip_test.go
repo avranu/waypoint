@@ -526,6 +526,19 @@ func TestLowQuotaSkipShipsBeforePRAndLinksRetroTask(t *testing.T) {
 	roundID := e.step().reviewID.Int64
 	e.tick(61 * time.Second)
 
+	// PR audits on, so the PR that opens would owe one: only the quota-skip
+	// gate (prHeadQuotaSkipped in auditOwedOpt) keeps it from being asked
+	// for while quota is low (c9736).
+	proj, err := e.s.GetProject(e.ctx, e.admin, e.p.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ps := proj.Settings
+	ps.AuditPRs = true
+	if _, err := e.s.UpdateProject(e.ctx, e.admin, e.p.Key, ProjectInput{Settings: &ps}); err != nil {
+		t.Fatal(err)
+	}
+
 	var aiCallsBefore int
 	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM ai_calls`).Scan(&aiCallsBefore); err != nil {
 		t.Fatal(err)
@@ -569,7 +582,27 @@ func TestLowQuotaSkipShipsBeforePRAndLinksRetroTask(t *testing.T) {
 	if armedAt != nil {
 		t.Fatalf("expected quota-skipped PR to remain unarmed, got armed_at=%d", *armedAt)
 	}
-	// Post-open PR audit must NOT be spawned for a quota-skipped head while quota is still low.
+	// Post-open PR audit must NOT be spawned for a quota-skipped head while
+	// quota is still low. The PR opened unarmed with no member behind it, so
+	// it owes no audit anyway (no runner owner): a person arms it, which
+	// gives it one, and PR audits are on. Only the quota-skip gate in
+	// auditOwedOpt leaves it owing none, so no audit is asked for and the
+	// merge line doesn't wait on one (c9736).
+	if _, err := e.s.db.W.Exec(`UPDATE pull_requests SET armed_by = ? WHERE id = ?`, e.admin.User.ID, prID); err != nil {
+		t.Fatal(err)
+	}
+	pr, err := e.s.prByID(e.ctx, e.s.db.R, prID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner, err := e.s.babysitOwnerErr(e.ctx, pr); err != nil || owner == 0 {
+		t.Fatalf("armed PR's runner owner = %d, %v; want one, or the gate isn't what holds the audit", owner, err)
+	}
+	if owner, err := e.s.auditOwed(e.ctx, pr); err != nil || owner != 0 {
+		t.Fatalf("quota-skipped head owes an audit by %d (%v); want none while quota is low", owner, err)
+	}
+	e.s.requestPRAudit(e.ctx, prID)
+	e.s.Wait()
 	var prAudits int
 	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE pr_id = ? AND request_key LIKE 'pr-audit:%'`, prID).Scan(&prAudits); err != nil {
 		t.Fatal(err)
