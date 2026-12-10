@@ -926,9 +926,14 @@ func TestReviewQuotaStatsDedupeAndBoundaryHour(t *testing.T) {
 		prID, "ready", 2, a.admin.User.ID, string(roundsJSON), nowMS, nowMS+120_000); err != nil {
 		t.Fatal(err)
 	}
-	// usage_hours for shared-bs has 10000 total tokens; grouped max(9000, 10000) must be 10000 (not 15000!).
+	// usage_hours for shared-bs has 10000 tokens in the jobs' hour; grouped
+	// max(9000, 10000) must be 10000 (not 15000!). Its hour 10h earlier is
+	// other work of the session, not this PR's (4073.2). (No repo, so the
+	// exhaustion windows below don't take it.)
 	if _, err := a.s.db.W.Exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, kind, input, output)
-		VALUES (?,?,?,?,?,?,?,?,?)`, a.admin.User.ID, now.Add(-10*time.Hour).UnixMilli(), "box", "shared-bs", "acme/app", "claude-sonnet-4-6", "main", 8000, 2000); err != nil {
+		VALUES (?,?,?,?,?,?,?,?,?),(?,?,?,?,?,?,?,?,?)`,
+		a.admin.User.ID, nowMS, "box", "shared-bs", "", "claude-sonnet-4-6", "main", 8000, 2000,
+		a.admin.User.ID, now.Add(-10*time.Hour).UnixMilli(), "box", "shared-bs", "", "claude-sonnet-4-6", "main", 40000, 0); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1336,6 +1341,93 @@ func TestReviewQuotaStatsRepoWideCommentsStayInProject(t *testing.T) {
 	}
 	if want := fmt.Sprintf("[%s:1 :0]", a.p.Key); fmt.Sprint(perRow) != want && fmt.Sprint(perRow) != fmt.Sprintf("[:0 %s:1]", a.p.Key) {
 		t.Fatalf("per-event PR comments = %v, want %s", perRow, want)
+	}
+}
+
+// TestReviewQuotaStatsRetroBoundedToItsWork (c9611, 4073.2): a retro task's
+// findings are the follow-ups filed from it, not a later task whose pull
+// request touched the same files, and its cost is the usage hours of the
+// sessions that worked on it while they did: not their hours before it or on
+// other tasks, and an hour two retro tasks shared counts once in the summary.
+func TestReviewQuotaStatsRetroBoundedToItsWork(t *testing.T) {
+	a, _ := auditAPEnv(t)
+	now := a.clockNow().UTC().Truncate(time.Hour)
+	a.setClock(now)
+	nowMS := now.UnixMilli()
+	orig := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Bounded", Agent: "claude"})
+	retroA := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Retrospective adversarial review A", Agent: "claude"})
+	retroB := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Retrospective adversarial review B", Agent: "claude"})
+	filed := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Filed from retro A", Agent: "claude"})
+	byFiles := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Touched the same files", Agent: "claude"})
+	other := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Unrelated work", Agent: "claude"})
+	if _, err := a.s.db.W.Exec(`INSERT INTO issue_relations(source_id, target_id, kind, created_at, found, basis)
+		VALUES (?,?,'follows',?,'session','inferred'),(?,?,'follows',?,'files','inferred')`,
+		filed.ID, retroA.ID, nowMS, byFiles.ID, retroA.ID, nowMS); err != nil {
+		t.Fatal(err)
+	}
+	for i, retroID := range []int64{retroA.ID, retroB.ID} {
+		if _, err := a.s.db.W.Exec(`INSERT INTO review_quota_events(
+				project_id, issue_id, retro_issue_id, user_id, repo, strategy, trigger_source, reason, quota_window, created_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?)`,
+			a.p.ID, orig.ID, retroID, a.admin.User.ID, "acme/app", QuotaStrategySkipped, QuotaTriggerOpenLLMsFailed, "low", "five_hour", nowMS+int64(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	session := func(cli string, holds int64, started time.Time) int64 {
+		var id int64
+		if err := a.s.db.W.QueryRow(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, issue_id, project_id, state, started_at, last_seen_at)
+			VALUES (?,?,?,?,?,?,?,?,?) RETURNING id`, a.admin.User.ID, "box", cli, "claude", holds, a.p.ID, SessionIdle, started.UnixMilli(), nowMS).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	run := func(sess, issue int64, from, to time.Time) {
+		if _, err := a.s.db.W.Exec(`INSERT INTO agent_runs(issue_id, agent, user_id, started_at, ended_at, session_id) VALUES (?,?,?,?,?,?)`,
+			issue, "claude", a.admin.User.ID, from.UnixMilli(), to.UnixMilli(), sess); err != nil {
+			t.Fatal(err)
+		}
+	}
+	usage := func(sess string, hour time.Time, tokens int) {
+		if _, err := a.s.db.W.Exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, kind, input) VALUES (?,?,?,?,?,?,?,?)`,
+			a.admin.User.ID, hour.UnixMilli(), "box", sess, "acme/app", "claude-sonnet-4-6", "main", tokens); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// One session reviews both retro tasks in one hour, and other work later.
+	shared := session("shared-retro", other.ID, now.Add(-6*time.Hour))
+	run(shared, retroA.ID, now.Add(time.Hour), now.Add(time.Hour+10*time.Minute))
+	run(shared, retroB.ID, now.Add(time.Hour+20*time.Minute), now.Add(time.Hour+30*time.Minute))
+	run(shared, other.ID, now.Add(3*time.Hour), now.Add(3*time.Hour+10*time.Minute))
+	usage("shared-retro", now.Add(-5*time.Hour), 7000) // before either retro task
+	usage("shared-retro", now.Add(time.Hour), 10000)   // both retro tasks
+	usage("shared-retro", now.Add(3*time.Hour), 3000)  // other work
+	// A session holding retro A now, after other work that ended at +2h.
+	holder := session("holder", retroA.ID, now.Add(-10*time.Hour))
+	run(holder, other.ID, now.Add(-10*time.Hour), now.Add(2*time.Hour))
+	usage("holder", now.Add(-9*time.Hour), 12000)
+	usage("holder", now.Add(4*time.Hour), 2000)
+	// The follow-up filed from retro A, and the files-only one.
+	session("filed-fix", filed.ID, now)
+	usage("filed-fix", now.Add(2*time.Hour), 400)
+	session("by-files", byFiles.ID, now)
+	usage("by-files", now.Add(2*time.Hour), 50000)
+	a.setClock(now.Add(6 * time.Hour))
+
+	stats, err := a.s.GetReviewQuotaStats(a.ctx, a.admin, a.p.Key, 30, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := stats.Skipped; got.RetroTasksQueued != 2 || got.RetroFindings != 1 || got.RetroFixTokens != 12400 {
+		t.Fatalf("retro summary = queued %d findings %d tokens %d, want 2, 1 (the filed follow-up), 12400 (the shared hour once)",
+			got.RetroTasksQueued, got.RetroFindings, got.RetroFixTokens)
+	}
+	var perRow []string
+	for _, r := range stats.Rows {
+		perRow = append(perRow, fmt.Sprintf("%d/%d", r.RetroFindings, r.RetroFixTokens))
+	}
+	// Newest first: retro B, then retro A.
+	if fmt.Sprint(perRow) != "[0/10000 1/12400]" {
+		t.Fatalf("per-event retro findings/tokens = %v, want [0/10000 1/12400]", perRow)
 	}
 }
 

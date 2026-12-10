@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"time"
 )
@@ -295,12 +296,13 @@ func (s *Service) GetReviewQuotaStats(ctx context.Context, actor *Actor, project
 	}
 	_ = rows.Close()
 
+	// retroUsage holds the usage hours already in a strategy's retro cost:
+	// two retro tasks can share a Claude session, and its hours count once.
 	type stratSeen struct {
-		prs    map[int64]bool
-		retros map[int64]bool
+		prs, retros, retroUsage map[int64]bool
 	}
-	skippedSeen := stratSeen{prs: map[int64]bool{}, retros: map[int64]bool{}}
-	notEmployedSeen := stratSeen{prs: map[int64]bool{}, retros: map[int64]bool{}}
+	skippedSeen := stratSeen{prs: map[int64]bool{}, retros: map[int64]bool{}, retroUsage: map[int64]bool{}}
+	notEmployedSeen := stratSeen{prs: map[int64]bool{}, retros: map[int64]bool{}, retroUsage: map[int64]bool{}}
 
 	exSeen := newExhaustionSeen()
 
@@ -324,8 +326,17 @@ func (s *Service) GetReviewQuotaStats(ctx context.Context, actor *Actor, project
 		}
 
 		// 2. Retrospective review findings & fix cost.
+		var retroFresh windowUsage
 		if ev.retroIssueID != 0 {
-			skippedPriv, err := s.quotaEventRetroMetrics(ctx, actor, ev.retroIssueID, ev.userID, book, &ev.row)
+			usageSeen := map[int64]bool{}
+			switch ev.row.Strategy {
+			case QuotaStrategySkipped:
+				usageSeen = skippedSeen.retroUsage
+			case QuotaStrategyNotEmployed:
+				usageSeen = notEmployedSeen.retroUsage
+			}
+			fresh, skippedPriv, err := s.quotaEventRetroMetrics(ctx, actor, ev.retroIssueID, ev.userID, book, &ev.row, usageSeen)
+			retroFresh = fresh
 			if err != nil {
 				return nil, err
 			}
@@ -355,7 +366,7 @@ func (s *Service) GetReviewQuotaStats(ctx context.Context, actor *Actor, project
 			if addRetro {
 				skippedSeen.retros[ev.retroIssueID] = true
 			}
-			accumulateQuotaStrategy(&out.Skipped, &ev.row, addPR, addRetro, ev.retroDone)
+			accumulateQuotaStrategy(&out.Skipped, &ev.row, addPR, addRetro, ev.retroDone, retroFresh)
 		case QuotaStrategyNotEmployed:
 			addPR := ev.row.PRID != 0 && !notEmployedSeen.prs[ev.row.PRID]
 			if addPR {
@@ -365,7 +376,7 @@ func (s *Service) GetReviewQuotaStats(ctx context.Context, actor *Actor, project
 			if addRetro {
 				notEmployedSeen.retros[ev.retroIssueID] = true
 			}
-			accumulateQuotaStrategy(&out.NotEmployed, &ev.row, addPR, addRetro, ev.retroDone)
+			accumulateQuotaStrategy(&out.NotEmployed, &ev.row, addPR, addRetro, ev.retroDone, retroFresh)
 		}
 		if ev.row.ExhaustedMidTurn || ev.row.Strategy == QuotaStrategyMidTurnExhausted {
 			out.MidTurnExhausted.Events++
@@ -411,7 +422,9 @@ func (s *Service) GetReviewQuotaStats(ctx context.Context, actor *Actor, project
 	return out, nil
 }
 
-func accumulateQuotaStrategy(dst *QuotaStrategySummary, r *ReviewQuotaEventRow, addPR, addRetro, retroDone bool) {
+// accumulateQuotaStrategy adds r to dst. retroFresh is r's retro usage less
+// the hours another retro task of the strategy already counted.
+func accumulateQuotaStrategy(dst *QuotaStrategySummary, r *ReviewQuotaEventRow, addPR, addRetro, retroDone bool, retroFresh windowUsage) {
 	dst.Events++
 	if r.ExhaustedMidTurn {
 		dst.ExhaustedMidTurn++
@@ -434,8 +447,8 @@ func accumulateQuotaStrategy(dst *QuotaStrategySummary, r *ReviewQuotaEventRow, 
 		}
 		dst.RetroFindings += r.RetroFindings
 		dst.RetroFindingsFixed += r.RetroFindingsFixed
-		dst.RetroFixTokens += r.RetroFixTokens
-		dst.RetroFixCostUSD += r.RetroFixCostUSD
+		dst.RetroFixTokens += retroFresh.tokens
+		dst.RetroFixCostUSD += retroFresh.cost
 	}
 }
 
@@ -582,6 +595,7 @@ func (s *Service) quotaEventPRMetrics(ctx context.Context, actor *Actor, prID, f
 	type sessTotals struct {
 		tokens int64
 		cost   float64
+		spans  []usageSpan
 	}
 	bySess := map[sessKey]*sessTotals{}
 	var sessOrder []sessKey
@@ -605,19 +619,24 @@ func (s *Service) quotaEventPRMetrics(ctx context.Context, actor *Actor, prID, f
 		}
 		tot.tokens += sp.tokens
 		tot.cost += sp.cost
+		if sp.start > 0 {
+			tot.spans = append(tot.spans, usageSpan{from: sp.start, to: sp.end})
+		}
 	}
 	for _, k := range sessOrder {
 		tot := bySess[k]
 		toks, cost := tot.tokens, tot.cost
-		stoks, scost, err := s.claudeSessionUsage(ctx, k.ownerID, k.sess, book)
+		// The session's usage while these jobs ran, not its whole life: a
+		// resumed session's other work isn't this PR's fixing (4073.2).
+		su, _, err := s.claudeSessionUsage(ctx, k.ownerID, k.sess, tot.spans, book, nil)
 		if err != nil {
 			return privateSkipped, err
 		}
-		if stoks > toks {
-			toks = stoks
+		if su.tokens > toks {
+			toks = su.tokens
 		}
-		if scost > cost {
-			cost = scost
+		if su.cost > cost {
+			cost = su.cost
 		}
 		out.PRFixTokens += toks
 		out.PRFixCostUSD += cost
@@ -627,74 +646,95 @@ func (s *Service) quotaEventPRMetrics(ctx context.Context, actor *Actor, prID, f
 	return privateSkipped, nil
 }
 
+// retroWorkSQL is the retro task (the first ?) and the follow-ups filed
+// from it (the second ?): a follows relation someone or something chose, or
+// one Waypoint recorded because the task was filed from a session on the
+// retro task (found 'session'). A later pull request that merely touched the
+// same files (found 'files') is no finding of the retro review (c9611).
+const retroWorkSQL = `SELECT ? AS id UNION SELECT r.source_id FROM issue_relations r
+	WHERE r.target_id = ? AND r.kind = 'follows' AND coalesce(r.found, '') != 'files'`
+
 // quotaEventRetroMetrics measures issues identified in the retrospective review
 // task (work_log findings and filed follow-up tasks) and Claude token/USD cost
-// spent on the retro task and its follow-up fixes.
-func (s *Service) quotaEventRetroMetrics(ctx context.Context, actor *Actor, retroIssueID, fallbackUserID int64, book *priceBook, out *ReviewQuotaEventRow) (privateSkipped bool, err error) {
+// spent on the retro task and its follow-up fixes. The cost is the usage
+// hours of the Claude sessions that worked on them while they did (their
+// agent runs on those tasks, or since a session took the one it holds),
+// not those sessions' whole lives (4073.2). fresh is the part of it whose
+// hours are not yet in seen, which it marks.
+func (s *Service) quotaEventRetroMetrics(ctx context.Context, actor *Actor, retroIssueID, fallbackUserID int64, book *priceBook, out *ReviewQuotaEventRow, seen map[int64]bool) (fresh windowUsage, privateSkipped bool, err error) {
 	// Findings from work_log review rounds on the retro issue.
 	var wlFound, wlFixed int
 	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(sum(found), 0), coalesce(sum(fixed), 0)
 		FROM work_log WHERE issue_id = ? AND kind = 'review'`, retroIssueID).Scan(&wlFound, &wlFixed); err != nil {
-		return false, err
+		return fresh, false, err
 	}
 	// Follow-up issues filed from the retro task.
 	var followups, followupsDone int
 	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*),
 			coalesce(sum(CASE WHEN st.category = ? THEN 1 ELSE 0 END), 0)
-		FROM issue_relations r
-		JOIN issues i ON i.id = r.source_id
-		JOIN statuses st ON st.id = i.status_id
-		WHERE r.target_id = ? AND r.kind = 'follows'`, CatDone, retroIssueID).Scan(&followups, &followupsDone); err != nil {
-		return false, err
+		FROM issues i JOIN statuses st ON st.id = i.status_id
+		WHERE i.id != ? AND i.id IN (`+retroWorkSQL+`)`, CatDone, retroIssueID, retroIssueID, retroIssueID).Scan(&followups, &followupsDone); err != nil {
+		return fresh, false, err
 	}
 	out.RetroFindings = wlFound + followups
 	out.RetroFindingsFixed = wlFixed + followupsDone
 
-	// Collect Claude CLI sessions that ran on the retro task or its filed follow-ups.
-	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT x.user_id, x.cli_id
-		FROM agent_sessions x
-		WHERE x.cli_id != '' AND (
-			x.issue_id = ?
-			OR x.id IN (SELECT session_id FROM agent_runs WHERE issue_id = ? AND session_id IS NOT NULL)
-			OR x.issue_id IN (SELECT source_id FROM issue_relations WHERE target_id = ? AND kind = 'follows')
-			OR x.id IN (SELECT session_id FROM agent_runs WHERE issue_id IN (SELECT source_id FROM issue_relations WHERE target_id = ? AND kind = 'follows') AND session_id IS NOT NULL)
-		)`, retroIssueID, retroIssueID, retroIssueID, retroIssueID)
+	// The spans in which Claude CLI sessions worked on the retro task or its
+	// follow-ups: each agent run on one, and for a session holding one now,
+	// from when it could have taken it (the later of its start, the task's
+	// filing and the end of its last run on other work) on.
+	rows, err := s.db.R.QueryContext(ctx, `WITH work(id) AS (`+retroWorkSQL+`)
+		SELECT x.user_id, x.cli_id, r.started_at, coalesce(r.ended_at, 0)
+			FROM agent_runs r JOIN agent_sessions x ON x.id = r.session_id
+			WHERE x.cli_id != '' AND r.issue_id IN (SELECT id FROM work)
+		UNION ALL
+		SELECT x.user_id, x.cli_id, max(x.started_at, i.created_at, coalesce((SELECT max(o.ended_at) FROM agent_runs o
+				WHERE o.session_id = x.id AND o.issue_id NOT IN (SELECT id FROM work)), 0)), 0
+			FROM agent_sessions x JOIN issues i ON i.id = x.issue_id
+			WHERE x.cli_id != '' AND x.issue_id IN (SELECT id FROM work)`, retroIssueID, retroIssueID)
 	if err != nil {
-		return false, err
+		return fresh, false, err
 	}
 	type sessRef struct {
 		uid   int64
 		cliID string
 	}
-	var sessions []sessRef
+	spans := map[sessRef][]usageSpan{}
+	var order []sessRef
 	for rows.Next() {
 		var r sessRef
-		if err := rows.Scan(&r.uid, &r.cliID); err != nil {
+		var sp usageSpan
+		if err := rows.Scan(&r.uid, &r.cliID, &sp.from, &sp.to); err != nil {
 			_ = rows.Close()
-			return false, err
+			return fresh, false, err
 		}
-		sessions = append(sessions, r)
+		if r.uid == 0 {
+			r.uid = fallbackUserID
+		}
+		if _, ok := spans[r]; !ok {
+			order = append(order, r)
+		}
+		spans[r] = append(spans[r], sp)
 	}
 	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return false, err
+		return fresh, false, err
 	}
-	for _, sr := range sessions {
-		if sr.uid == 0 {
-			sr.uid = fallbackUserID
-		}
+	for _, sr := range order {
 		if !canSeeUserUsage(actor, sr.uid) {
 			privateSkipped = true
 			continue
 		}
-		toks, cost, err := s.claudeSessionUsage(ctx, sr.uid, sr.cliID, book)
+		all, f, err := s.claudeSessionUsage(ctx, sr.uid, sr.cliID, spans[sr], book, seen)
 		if err != nil {
-			return privateSkipped, err
+			return fresh, privateSkipped, err
 		}
-		out.RetroFixTokens += toks
-		out.RetroFixCostUSD += cost
+		out.RetroFixTokens += all.tokens
+		out.RetroFixCostUSD += all.cost
+		fresh.tokens += f.tokens
+		fresh.cost += f.cost
 	}
 	out.RetroFixCostUSD = math.Round(out.RetroFixCostUSD*10000) / 10000
-	return privateSkipped, nil
+	return fresh, privateSkipped, nil
 }
 
 // quotaEventExhaustionMetrics measures pre-exhaustion vs post-reset Claude
@@ -848,28 +888,53 @@ type windowUsage struct {
 	cost   float64
 }
 
-func (s *Service) claudeSessionUsage(ctx context.Context, uid int64, cliSession string, book *priceBook) (tokens int64, costUSD float64, err error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
-		FROM usage_hours WHERE user_id = ? AND session = ? GROUP BY model`, uid, cliSession)
+// usageSpan is [from, to) in epoch ms; to 0 is still open.
+type usageSpan struct {
+	from, to int64
+}
+
+// claudeSessionUsage sums uid's Claude usage hours of cliSession that overlap
+// one of spans into all (each hour once), and those not yet in seen (marking
+// them; nil for none) into fresh. Usage is kept by the hour, so an hour a
+// span touches counts whole. No spans, no usage: a session's hours outside
+// the work being measured are other work's.
+func (s *Service) claudeSessionUsage(ctx context.Context, uid int64, cliSession string, spans []usageSpan, book *priceBook, seen map[int64]bool) (all, fresh windowUsage, err error) {
+	if len(spans) == 0 {
+		return all, fresh, nil
+	}
+	if seen == nil {
+		seen = map[int64]bool{}
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, hour, model, input, output, cache_write_5m, cache_write_1h, cache_read
+		FROM usage_hours WHERE user_id = ? AND session = ?`, uid, cliSession)
 	if err != nil {
-		return 0, 0, err
+		return all, fresh, err
 	}
 	defer rows.Close()
 	for rows.Next() {
+		var id, hour int64
 		var model string
 		var in, out, cw5, cw1, cr int64
-		if err := rows.Scan(&model, &in, &out, &cw5, &cw1, &cr); err != nil {
-			return 0, 0, err
+		if err := rows.Scan(&id, &hour, &model, &in, &out, &cw5, &cw1, &cr); err != nil {
+			return all, fresh, err
 		}
-		if !isClaudeModel(model) {
+		if !isClaudeModel(model) || !slices.ContainsFunc(spans, func(sp usageSpan) bool {
+			return hour >= hourStart(sp.from) && (sp.to <= 0 || hour < sp.to)
+		}) {
 			continue
 		}
-		tokens += in + out + cw5 + cw1 + cr
+		u := windowUsage{tokens: in + out + cw5 + cw1 + cr}
 		if p, ok := book.find(model); ok {
-			costUSD += p.Cost(in, out, cw5, cw1, cr)
+			u.cost = p.Cost(in, out, cw5, cw1, cr)
+		}
+		all.tokens += u.tokens
+		all.cost += u.cost
+		if firstSight(seen, id) {
+			fresh.tokens += u.tokens
+			fresh.cost += u.cost
 		}
 	}
-	return tokens, costUSD, rows.Err()
+	return all, fresh, rows.Err()
 }
 
 // claudeWindowUsage sums uid's Claude usage hours in [fromMS, toMS) into all,
