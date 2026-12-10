@@ -2,6 +2,7 @@ package transcriptreview
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -45,175 +46,176 @@ func BuildDigest(events []Event, tdd TDDAnalysis, maxBytes int) Digest {
 	}
 }
 
-// renderDigest reserves explicit byte budgets for (a) TDD summary/timeline,
-// (b) opening & closing reasoning turns, and (c) recent command errors, then
-// fills the remaining middle budget with cue-matched reasoning turns so final
-// wrap-up deferrals and command errors are never starved by middle turns.
+// renderDigest lays the digest out in sections, each given a share of
+// maxBytes up front and fitted to it by fitLines, which keeps as many of its
+// entries as fit, clips one too long for what is left rather than drop it,
+// and says how many it left out. The TDD status always comes first; then, in
+// this order, the red-phase runs, the edit/test timeline and the command
+// errors each take up to their share, or more when the sections after them
+// need less than is left, and the agent's reasoning takes the rest. Every entry is one line (see oneLine), so nothing an agent wrote can
+// pass for an entry, a header or a status line; only a red run's output is
+// several lines, each indented under its run.
 func renderDigest(events []Event, tdd TDDAnalysis, maxBytes int) string {
-	// 1. Header + timeline section.
-	var headSec strings.Builder
-	fmt.Fprintf(&headSec, "TDD status: %s\nSummary: %s\nCounts: code_edits=%d, test_edits=%d, test_runs=%d (failed=%d, passed=%d, no_result=%d), test_edited_before_code=%t, red_before_green=%t, considered_failure_mode=%t\n",
-		tdd.Status, sanitizeText(tdd.Summary),
+	status := fmt.Sprintf("TDD status: %s\nSummary: %s\nCounts: code_edits=%d, test_edits=%d, test_runs=%d (failed=%d, passed=%d, no_result=%d), test_edited_before_code=%t, red_before_green=%t, considered_failure_mode=%t\n",
+		tdd.Status, clipBytesUTF8(oneLine(tdd.Summary), 600),
 		tdd.CodeEdits, tdd.TestEdits, tdd.TestRuns, tdd.FailedTestRuns, tdd.PassedTestRuns, tdd.UnsettledTestRuns,
 		tdd.TestEditedBeforeCode, tdd.RedBeforeGreen, tdd.ConsideredFailureMode)
-	if len(tdd.Timeline) > 0 {
-		headSec.WriteString("\nEdit & test timeline:\n")
-		for _, item := range tdd.Timeline {
-			headSec.WriteString("- " + sanitizeText(item) + "\n")
-		}
+	if len(status) >= maxBytes {
+		return clipBytesUTF8(status, max(maxBytes-3, 0)) + "..."
 	}
-
-	var reasoning []Event
-	var errorsList []Event
+	var timeline []string
+	for _, item := range tdd.Timeline {
+		timeline = append(timeline, "- "+oneLine(item)+"\n")
+	}
+	var turns []Event
+	var errs, reasoning []string
 	for _, ev := range events {
 		switch ev.Kind {
 		case KindReasoning:
 			if strings.TrimSpace(ev.Text) != "" {
-				reasoning = append(reasoning, ev)
+				turns = append(turns, ev)
 			}
 		case KindToolError:
-			errorsList = append(errorsList, ev)
+			errs = append(errs, fmt.Sprintf("- [%d] %s -> %s\n", ev.Seq, oneLine(ev.Command), oneLine(firstNonEmpty(ev.FailedBy, ev.Text))))
+		}
+	}
+	// Reasoning: the opening turns, the cue-matched middle, the closing
+	// turns. fitLines keeps the opening ones its head share holds and fills
+	// the rest from the end, so the wrap-up, where deferrals are stated, is
+	// kept first and clipped rather than dropped.
+	open := min(len(turns), 3)
+	for i, ev := range turns {
+		if i < open || i >= len(turns)-3 || hasSignalCue(ev.Text) {
+			reasoning = append(reasoning, fmt.Sprintf("- [%d] %s\n", ev.Seq, oneLine(clipRunes(ev.Text, 900))))
 		}
 	}
 
-	// 2. Command errors: the latest 8, in order.
-	var errLines []string
-	for _, ev := range errorsList[max(len(errorsList)-8, 0):] {
-		errLines = append(errLines, fmt.Sprintf("- [%d] %s -> %s\n", ev.Seq, sanitizeText(ev.Command), sanitizeText(firstNonEmpty(ev.FailedBy, ev.Text))))
+	sections := []struct {
+		pct    int // share of maxBytes it may take while later sections want room
+		render func(budget int) string
+	}{
+		{30, func(b int) string { return redRunsSection(tdd.RedRuns, b) }},
+		{35, func(b int) string {
+			return fitLines("\nEdit & test timeline:\n", timeline, timelineHead, b, "timeline entries")
+		}},
+		{10, func(b int) string {
+			return fitLines("\nNon-test command errors observed:\n", errs, 0, b, "command errors")
+		}},
+		{100, func(b int) string {
+			return fitLines("\nAgent reasoning, decisions, assumptions & deferrals:\n", reasoning, open, b, "reasoning turns")
+		}},
 	}
-
-	// 3. Split reasoning into opening (first 3), closing (last 3), and cue-matched middle.
-	var openLines, midLines, closeLines []string
-	formatTurn := func(ev Event) string {
-		return fmt.Sprintf("- [%d] %s\n", ev.Seq, sanitizeText(clipRunes(ev.Text, 900)))
+	// Each section takes up to its share, and more when the sections after it
+	// need less than what is left: so a share none of them uses passes on.
+	want := make([]int, len(sections))
+	for i, sec := range sections {
+		want[i] = len(sec.render(maxBytes))
 	}
-	if len(reasoning) <= 6 {
-		for _, ev := range reasoning {
-			openLines = append(openLines, formatTurn(ev))
+	rem := maxBytes - len(status)
+	out := make([]string, len(sections))
+	for i, sec := range sections {
+		later := 0
+		for _, w := range want[i+1:] {
+			later += w
 		}
-	} else {
-		for i := 0; i < 3; i++ {
-			openLines = append(openLines, formatTurn(reasoning[i]))
-		}
-		for i := 3; i < len(reasoning)-3; i++ {
-			if hasSignalCue(reasoning[i].Text) {
-				midLines = append(midLines, formatTurn(reasoning[i]))
-			}
-		}
-		for i := len(reasoning) - 3; i < len(reasoning); i++ {
-			closeLines = append(closeLines, formatTurn(reasoning[i]))
-		}
+		out[i] = sec.render(min(rem, max(maxBytes*sec.pct/100, rem-later)))
+		rem -= len(out[i])
 	}
-
-	// Assemble with explicit reservation so closing turns and errors always fit.
-	headStr := headSec.String()
-	const reasonHeader = "\nAgent reasoning, decisions, assumptions & deferrals:\n"
-
-	if len(headStr) >= maxBytes {
-		return clipBytesUTF8(headStr, maxBytes-3) + "..."
-	}
-	rem := maxBytes - len(headStr)
-
-	// The red runs take up to 30% of what is left (min 900B), ahead of the
-	// rest: they are what the reviewer judges the red phase from.
-	redStr := redRunsSection(tdd.RedRuns, min(max(rem*3/10, 900), rem))
-	rem -= len(redStr)
-
-	// Errors take at most 20% of what is left (min 600B), the newest kept.
-	errStr := ""
-	if len(errLines) > 0 {
-		const errHeader = "\nNon-test command errors observed:\n"
-		budget := min(max(rem/5, 600), rem) - len(errHeader)
-		kept := 0
-		for i := len(errLines) - 1; i >= 0 && len(errLines[i]) <= budget; i-- {
-			budget -= len(errLines[i])
-			kept++
-		}
-		if kept == 0 && budget > 4 {
-			// One error longer than the budget: its start says what failed.
-			errLines, kept = []string{clipBytesUTF8(errLines[len(errLines)-1], budget-4) + "...\n"}, 1
-		}
-		if kept > 0 {
-			errStr = errHeader + strings.Join(errLines[len(errLines)-kept:], "")
-		}
-	}
-	reasonBudget := rem - len(errStr)
-
-	var reasonSec strings.Builder
-	if len(openLines)+len(midLines)+len(closeLines) > 0 && reasonBudget > len(reasonHeader)+20 {
-		reasonSec.WriteString(reasonHeader)
-		reasonBudget -= len(reasonHeader)
-
-		// Reserve space for closing turns first (up to 40% of reasoning budget).
-		var keptClose []string
-		closeUsed := 0
-		closeCap := max(reasonBudget*2/5, 400)
-		for i := len(closeLines) - 1; i >= 0; i-- {
-			l := closeLines[i]
-			if closeUsed+len(l) <= closeCap && closeUsed+len(l) <= reasonBudget {
-				keptClose = append([]string{l}, keptClose...)
-				closeUsed += len(l)
-			}
-		}
-		avail := reasonBudget - closeUsed
-
-		// Add opening turns.
-		for _, l := range openLines {
-			if len(l) <= avail {
-				reasonSec.WriteString(l)
-				avail -= len(l)
-			}
-		}
-		// Fill remaining middle budget with cue-matched middle turns.
-		for _, l := range midLines {
-			if len(l) <= avail {
-				reasonSec.WriteString(l)
-				avail -= len(l)
-			}
-		}
-		// Append reserved closing turns.
-		for _, l := range keptClose {
-			reasonSec.WriteString(l)
-		}
-	}
-
-	out := headStr + redStr + reasonSec.String() + errStr
-	if len(out) > maxBytes {
-		return clipBytesUTF8(out, max(maxBytes-3, 0)) + "..."
-	}
-	return out
+	red, tl, errSec, rs := out[0], out[1], out[2], out[3]
+	return status + tl + red + rs + errSec
 }
 
-// redRunsSection lists the counted red runs with their output within
-// budget bytes, each run's output clipped from its middle to an equal share
-// so every run keeps its head (a build or collection error) and its tail
-// (the runner's verdict). It is empty when not even the run lines fit.
+// fitLines renders header and lines within budget bytes: every line when
+// they fit; otherwise the first of the first head lines that fit in a third
+// of the budget, a line saying how many were left out, and the latest lines
+// that fit in the rest. When a side would keep no line, its nearest one is
+// clipped to fit instead. It is "" when lines is empty or not even the
+// header, the note and a short clipped line fit.
+func fitLines(header string, lines []string, head, budget int, noun string) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	total := len(header)
+	for _, l := range lines {
+		total += len(l)
+	}
+	if total <= budget {
+		return header + strings.Join(lines, "")
+	}
+	note := func(n int) string {
+		return fmt.Sprintf("- … %d %s not shown for length …\n", n, noun)
+	}
+	avail := budget - len(header) - len(note(len(lines)))
+	const minClip = 40
+	if avail < minClip {
+		return ""
+	}
+	clip := func(l string, n int) string {
+		return clipBytesUTF8(strings.TrimSuffix(l, "\n"), n-len("…\n")) + "…\n"
+	}
+	var kept []string
+	headBudget := 0
+	if head > 0 {
+		headBudget = avail / 3
+	}
+	for i := 0; i < min(head, len(lines)) && len(lines[i]) <= headBudget; i++ {
+		kept = append(kept, lines[i])
+		headBudget -= len(lines[i])
+	}
+	if head > 0 && len(kept) == 0 && headBudget >= minClip {
+		kept = append(kept, clip(lines[0], headBudget))
+		headBudget = 0
+	}
+	nHead, tailBudget := len(kept), avail
+	for _, l := range kept {
+		tailBudget -= len(l)
+	}
+	var tail []string
+	for i := len(lines) - 1; i >= nHead && len(lines[i]) <= tailBudget; i-- {
+		tail = append(tail, lines[i])
+		tailBudget -= len(lines[i])
+	}
+	if len(tail) == 0 && len(lines) > nHead && tailBudget >= minClip {
+		tail = append(tail, clip(lines[len(lines)-1], tailBudget))
+	}
+	slices.Reverse(tail)
+	var b strings.Builder
+	b.WriteString(header)
+	for _, l := range kept {
+		b.WriteString(l)
+	}
+	if left := len(lines) - nHead - len(tail); left > 0 {
+		b.WriteString(note(left))
+	}
+	for _, l := range tail {
+		b.WriteString(l)
+	}
+	return b.String()
+}
+
+// redRunsSection lists the counted red runs within budget bytes, each with
+// its output, as fitLines fits them: the first ones and the latest, with a
+// note saying how many are not shown (so a list that is partial says so,
+// and the reviewer can't take a run's absence as no red phase). Each run's
+// output is clipped from its middle to an equal share of the budget, so it
+// keeps its head (a build or collection error) and its tail (the runner's
+// verdict).
 func redRunsSection(runs []RedRun, budget int) string {
 	if len(runs) == 0 {
 		return ""
 	}
 	const header = "\nRed-phase runs (failed test runs after a test edit, with a code edit after) and their output:\n"
-	lines := make([]string, len(runs))
-	bodies := make([]string, len(runs))
-	used := len(header)
+	per := (budget - len(header)) / min(len(runs), redRunsHead+redRunsTail)
+	entries := make([]string, len(runs))
 	for i, r := range runs {
-		lines[i] = fmt.Sprintf("- [%d] %s -> FAIL (%s)\n", r.Seq, sanitizeText(r.Command), sanitizeText(r.FailedBy))
-		used += len(lines[i])
+		line := fmt.Sprintf("- [%d] %s -> FAIL (%s)\n", r.Seq, oneLine(r.Command), oneLine(r.FailedBy))
+		body := ""
 		if out := strings.TrimSpace(r.Output); out != "" {
-			bodies[i] = "    " + strings.ReplaceAll(sanitizeText(out), "\n", "\n    ") + "\n"
+			body = "    " + strings.ReplaceAll(sanitizeText(out), "\n", "\n    ") + "\n"
 		}
+		entries[i] = line + clipMiddleBytes(body, max(per-len(line), 0))
 	}
-	if used > budget {
-		return ""
-	}
-	share := (budget - used) / len(runs)
-	var b strings.Builder
-	b.WriteString(header)
-	for i := range runs {
-		b.WriteString(lines[i])
-		b.WriteString(clipMiddleBytes(bodies[i], share))
-	}
-	return b.String()
+	return fitLines(header, entries, redRunsHead, budget, "red-phase runs")
 }
 
 // clipMiddleBytes keeps s's first third and last two thirds of maxBytes,
@@ -267,6 +269,13 @@ func sanitizeText(s string) string {
 		}
 		return r
 	}, s)
+}
+
+// oneLine is sanitizeText with each line break shown as " ⏎ ": a field
+// interpolated into a digest entry (a command with a heredoc, a multi-line
+// failure or turn) stays on its entry's line.
+func oneLine(s string) string {
+	return strings.ReplaceAll(sanitizeText(strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n"))), "\n", " ⏎ ")
 }
 
 func clipBytesUTF8(s string, maxBytes int) string {

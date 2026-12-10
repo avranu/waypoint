@@ -11,8 +11,9 @@ const (
 	// timelineHead entries of a long timeline are kept from its start; the
 	// rest of maxTimelineEntries come from its end, where the green phase is.
 	timelineHead = 15
-	// redRunsHead of the counted red runs are kept from the session's start,
-	// where its first red phase is, and redRunsTail from its end.
+	// The digest splits its red-run budget across redRunsHead+redRunsTail
+	// runs' output and, when not all fit, keeps the first redRunsHead (where
+	// the first red phase is) and the latest, saying how many it left out.
 	redRunsHead = 2
 	redRunsTail = 4
 )
@@ -133,9 +134,8 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 	}
 
 	out.Timeline = clipTimeline(timeline)
-	if len(red) > redRunsHead+redRunsTail {
-		red = append(red[:redRunsHead:redRunsHead], red[len(red)-redRunsTail:]...)
-	}
+	// Every red run is kept: the digest fits them to its budget and says how
+	// many it leaves out (PR #756 c9686).
 	out.RedRuns = red
 	out.TestEditedBeforeCode = firstTestEdit >= 0 && (firstCodeEdit < 0 || firstTestEdit < firstCodeEdit)
 	passedAfterFinalEdit := lastPass > lastCodeEdit
