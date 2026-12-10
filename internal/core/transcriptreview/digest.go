@@ -76,14 +76,10 @@ func renderDigest(events []Event, tdd TDDAnalysis, maxBytes int) string {
 		}
 	}
 
-	// 2. Command errors section (reserved budget).
-	var errSec strings.Builder
-	if len(errorsList) > 0 {
-		errSec.WriteString("\nNon-test command errors observed:\n")
-		start := max(len(errorsList)-8, 0)
-		for _, ev := range errorsList[start:] {
-			fmt.Fprintf(&errSec, "- [%d] %s -> %s\n", ev.Seq, sanitizeText(ev.Command), sanitizeText(firstNonEmpty(ev.FailedBy, ev.Text)))
-		}
+	// 2. Command errors: the latest 8, in order.
+	var errLines []string
+	for _, ev := range errorsList[max(len(errorsList)-8, 0):] {
+		errLines = append(errLines, fmt.Sprintf("- [%d] %s -> %s\n", ev.Seq, sanitizeText(ev.Command), sanitizeText(firstNonEmpty(ev.FailedBy, ev.Text))))
 	}
 
 	// 3. Split reasoning into opening (first 3), closing (last 3), and cue-matched middle.
@@ -111,7 +107,6 @@ func renderDigest(events []Event, tdd TDDAnalysis, maxBytes int) string {
 
 	// Assemble with explicit reservation so closing turns and errors always fit.
 	headStr := headSec.String()
-	errStr := errSec.String()
 	const reasonHeader = "\nAgent reasoning, decisions, assumptions & deferrals:\n"
 
 	if len(headStr) >= maxBytes {
@@ -119,14 +114,27 @@ func renderDigest(events []Event, tdd TDDAnalysis, maxBytes int) string {
 	}
 	rem := maxBytes - len(headStr)
 
-	// Cap error section to at most 20% of remaining budget (min 600B when non-empty).
-	if len(errStr) > 0 {
-		errCap := max(rem/5, 600)
-		if len(errStr) > errCap {
-			errStr = clipBytesUTF8(errStr, max(errCap-4, 0)) + "...\n"
+	// The red runs take up to 30% of what is left (min 900B), ahead of the
+	// rest: they are what the reviewer judges the red phase from.
+	redStr := redRunsSection(tdd.RedRuns, min(max(rem*3/10, 900), rem))
+	rem -= len(redStr)
+
+	// Errors take at most 20% of what is left (min 600B), the newest kept.
+	errStr := ""
+	if len(errLines) > 0 {
+		const errHeader = "\nNon-test command errors observed:\n"
+		budget := min(max(rem/5, 600), rem) - len(errHeader)
+		kept := 0
+		for i := len(errLines) - 1; i >= 0 && len(errLines[i]) <= budget; i-- {
+			budget -= len(errLines[i])
+			kept++
 		}
-		if len(errStr) > rem {
-			errStr = ""
+		if kept == 0 && budget > 4 {
+			// One error longer than the budget: its start says what failed.
+			errLines, kept = []string{clipBytesUTF8(errLines[len(errLines)-1], budget-4) + "...\n"}, 1
+		}
+		if kept > 0 {
+			errStr = errHeader + strings.Join(errLines[len(errLines)-kept:], "")
 		}
 	}
 	reasonBudget := rem - len(errStr)
@@ -169,11 +177,74 @@ func renderDigest(events []Event, tdd TDDAnalysis, maxBytes int) string {
 		}
 	}
 
-	out := headStr + reasonSec.String() + errStr
+	out := headStr + redStr + reasonSec.String() + errStr
 	if len(out) > maxBytes {
 		return clipBytesUTF8(out, max(maxBytes-3, 0)) + "..."
 	}
 	return out
+}
+
+// redRunsSection lists the counted red runs with their output within
+// budget bytes, each run's output clipped from its middle to an equal share
+// so every run keeps its head (a build or collection error) and its tail
+// (the runner's verdict). It is empty when not even the run lines fit.
+func redRunsSection(runs []RedRun, budget int) string {
+	if len(runs) == 0 {
+		return ""
+	}
+	const header = "\nRed-phase runs (failed test runs after a test edit, with a code edit after) and their output:\n"
+	lines := make([]string, len(runs))
+	bodies := make([]string, len(runs))
+	used := len(header)
+	for i, r := range runs {
+		lines[i] = fmt.Sprintf("- [%d] %s -> FAIL (%s)\n", r.Seq, sanitizeText(r.Command), sanitizeText(r.FailedBy))
+		used += len(lines[i])
+		if out := strings.TrimSpace(r.Output); out != "" {
+			bodies[i] = "    " + strings.ReplaceAll(sanitizeText(out), "\n", "\n    ") + "\n"
+		}
+	}
+	if used > budget {
+		return ""
+	}
+	share := (budget - used) / len(runs)
+	var b strings.Builder
+	b.WriteString(header)
+	for i := range runs {
+		b.WriteString(lines[i])
+		b.WriteString(clipMiddleBytes(bodies[i], share))
+	}
+	return b.String()
+}
+
+// clipMiddleBytes keeps s's first third and last two thirds of maxBytes,
+// whole lines, with a marker where the middle was.
+func clipMiddleBytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	const mark = "    …\n"
+	if maxBytes < len(mark) {
+		return ""
+	}
+	lines := strings.SplitAfter(s, "\n")
+	headBudget := (maxBytes - len(mark)) / 3
+	tailBudget := maxBytes - len(mark) - headBudget
+	var head, tail []string
+	for _, l := range lines {
+		if len(l) > headBudget {
+			break
+		}
+		headBudget -= len(l)
+		head = append(head, l)
+	}
+	for i := len(lines) - 1; i >= len(head); i-- {
+		if len(lines[i]) > tailBudget {
+			break
+		}
+		tailBudget -= len(lines[i])
+		tail = append([]string{lines[i]}, tail...)
+	}
+	return strings.Join(head, "") + mark + strings.Join(tail, "")
 }
 
 func hasSignalCue(text string) bool {

@@ -11,6 +11,10 @@ const (
 	// timelineHead entries of a long timeline are kept from its start; the
 	// rest of maxTimelineEntries come from its end, where the green phase is.
 	timelineHead = 15
+	// redRunsHead of the counted red runs are kept from the session's start,
+	// where its first red phase is, and redRunsTail from its end.
+	redRunsHead = 2
+	redRunsTail = 4
 )
 
 // failureModeCues indicate the agent explicitly reasoned about verifying that a
@@ -62,6 +66,9 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 	firstTestEdit := -1
 	lastPass := -1
 	var timeline []string
+	// A failed run after a test edit is red once a code edit follows it.
+	testEdited := false
+	var maybeRed, red []RedRun
 
 	for i, ev := range events {
 		switch ev.Kind {
@@ -83,12 +90,14 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 					firstCodeEdit = i
 				}
 				lastCodeEdit = i
+				red, maybeRed = append(red, maybeRed...), nil
 				if ev.File != "" && !strings.HasPrefix(ev.File, "<shell:") && !slices.Contains(out.CodeFiles, ev.File) {
 					out.CodeFiles = append(out.CodeFiles, ev.File)
 				}
 				timeline = append(timeline, fmt.Sprintf("[%d] Edit %s (code)", ev.Seq, ev.File))
 			case "test":
 				out.TestEdits++
+				testEdited = true
 				if firstTestEdit < 0 {
 					firstTestEdit = i
 				}
@@ -107,6 +116,9 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 			}
 			if ev.Failed {
 				out.FailedTestRuns++
+				if testEdited {
+					maybeRed = append(maybeRed, RedRun{Seq: ev.Seq, Command: ev.Command, FailedBy: ev.FailedBy, Output: ev.Output})
+				}
 				detail := "FAIL"
 				if ev.FailedBy != "" {
 					detail += " (" + ev.FailedBy + ")"
@@ -121,6 +133,10 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 	}
 
 	out.Timeline = clipTimeline(timeline)
+	if len(red) > redRunsHead+redRunsTail {
+		red = append(red[:redRunsHead:redRunsHead], red[len(red)-redRunsTail:]...)
+	}
+	out.RedRuns = red
 	out.TestEditedBeforeCode = firstTestEdit >= 0 && (firstCodeEdit < 0 || firstTestEdit < firstCodeEdit)
 	passedAfterFinalEdit := lastPass > lastCodeEdit
 	out.RedBeforeGreen = redGreenCycle(events, false)

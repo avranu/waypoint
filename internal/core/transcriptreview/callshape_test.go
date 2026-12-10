@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func codexLine(sec int, payload string) string {
@@ -123,5 +124,39 @@ func TestRelativePathsStayWhole(t *testing.T) {
 	got := analyze(t, jsonl, ParseOptions{})
 	if len(got.CodeFiles) != 1 || got.CodeFiles[0] != "services/api/internal/auth.go" || len(got.TestFiles) != 1 || got.TestFiles[0] != "web/e2e/a.spec.ts" {
 		t.Fatalf("session paths: code=%q test=%q", got.CodeFiles, got.TestFiles)
+	}
+}
+
+// Audit 4078.9, PR #756 c9635: the fallback finding's evidence keeps the
+// timeline's late entries and the considered_failure_mode line however long
+// the entries are.
+func TestFallbackEvidenceKeepsItsEnd(t *testing.T) {
+	var timeline []string
+	for i := range 10 {
+		timeline = append(timeline, fmt.Sprintf("[%d] Test: %s -> PASS", i, strings.Repeat("go test ./... ", 21)))
+	}
+	f := DeterministicTDDFinding(TDDAnalysis{Status: StatusNoRedPhase, HasTranscript: true, ConsideredFailureMode: true,
+		Summary: "No red phase.", Timeline: timeline})
+	if f == nil || !strings.Contains(f.Evidence, "[9] Test:") || !strings.HasSuffix(f.Evidence, "considered_failure_mode=true") {
+		t.Fatalf("the last entry and the considered line are kept; got %q", f.Evidence)
+	}
+	if n := utf8.RuneCountInString(f.Evidence); n > maxEvidenceRunes {
+		t.Fatalf("evidence is %d runes, over %d", n, maxEvidenceRunes)
+	}
+}
+
+// A failed run's excerpt keeps both ends of a long output: a build error at
+// its head, the runner's verdict at its tail.
+func TestRunExcerptKeepsBothEnds(t *testing.T) {
+	out := "auth_test.go:9:2: undefined: CheckAuth\n" + strings.Repeat("noise line\n", 500) + "FAIL\tinternal/core [build failed]\n"
+	got := runExcerpt(out)
+	if !strings.HasPrefix(got, "auth_test.go:9:2: undefined: CheckAuth") || !strings.HasSuffix(got, "FAIL\tinternal/core [build failed]") {
+		t.Fatalf("got %q", got)
+	}
+	if n := utf8.RuneCountInString(got); n > maxRunHeadRunes+maxRunTailRunes+40 {
+		t.Fatalf("excerpt is %d runes", n)
+	}
+	if short := "--- FAIL: TestX\nFAIL"; runExcerpt(short) != short {
+		t.Fatalf("a short output is kept whole")
 	}
 }

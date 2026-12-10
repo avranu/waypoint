@@ -338,8 +338,9 @@ func TestTestRunWithNoRecordedEndIsUnknownWhateverItsText(t *testing.T) {
 // Audit 3780.7, 3987.4, 4018.1, 4036.1, 4051.2: the deterministic check
 // reads how a run ended, never why it failed. Each failed run after a test
 // edit is red, a syntax error or a load failure included, and the timeline
-// names the line it failed on, so the cross-family reviewer, whose prompt
-// asks it to, can judge whether that red phase was real. Guessing "no test
+// names the line it failed on, and the digest gives the run's own output
+// (audit 4078.3), so the cross-family reviewer, whose prompt asks it to, can
+// judge whether that red phase was real. Guessing "no test
 // ran" from each runner's prose flipped between a false red and a false
 // "no red" through five rounds.
 func TestFailedRunIsRedAndTheTimelineSaysWhy(t *testing.T) {
@@ -365,11 +366,22 @@ func TestFailedRunIsRedAndTheTimelineSaysWhy(t *testing.T) {
 			if !slices.ContainsFunc(res.Timeline, func(l string) bool { return strings.Contains(l, "-> FAIL (") && strings.Contains(l, c.why) }) {
 				t.Fatalf("the timeline must name why the run failed (%q) for the reviewer to judge; got %q", c.why, res.Timeline)
 			}
+			if len(res.RedRuns) != 1 || res.RedRuns[0].Output == "" {
+				t.Fatalf("the red run is listed with its output; got %+v", res.RedRuns)
+			}
+			last := c.failure[strings.LastIndex(c.failure, "\n")+1:]
+			for _, d := range []string{BuildDigest([]Event{{Seq: 1, Kind: KindEdit}}, res, 0).Text, BuildDigest([]Event{{Seq: 1, Kind: KindEdit}}, res, 0).AuditText} {
+				if !strings.Contains(d, "Red-phase runs") || !strings.Contains(d, sanitizeText(strings.TrimSpace(last))) {
+					t.Fatalf("the digest gives the red run's output, its last line %q included; got\n%s", last, d)
+				}
+			}
 		})
 	}
-	t.Run("the reviewer is asked to judge a red phase that never ran a test", func(t *testing.T) {
-		if !strings.Contains(ReviewSystemPrompt, "did not compile or parse") {
-			t.Fatalf("the cross-family prompt must say a syntax-error red is no red phase")
+	t.Run("the reviewer is asked to tell a missing-symbol red from a test that never loaded", func(t *testing.T) {
+		for _, want := range []string{"Red-phase runs", "does not compile because it calls a function, type or field the fix has not added yet, IS a red phase", "a syntax error in the test itself"} {
+			if !strings.Contains(ReviewSystemPrompt, want) {
+				t.Fatalf("the cross-family prompt must say %q", want)
+			}
 		}
 	})
 }

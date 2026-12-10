@@ -56,8 +56,11 @@ type Event struct {
 	Unsettled bool
 	Omitted   int    // for KindOmitted: how many edit/test events are left out here
 	FailedBy  string // brief reason/marker when Failed is true
-	Text      string // reasoning/assistant excerpt or error excerpt
-	Source    string // harness format ("claude", "antigravity", "codex", "opencode")
+	// Output is a failed test run's own output, its head and tail (see
+	// runExcerpt): what the reviewer reads to judge why the run failed.
+	Output string
+	Text   string // reasoning/assistant excerpt or error excerpt
+	Source string // harness format ("claude", "antigravity", "codex", "opencode")
 }
 
 // ParseOptions scopes streaming transcript parsing to an optional time window.
@@ -88,7 +91,21 @@ type TDDAnalysis struct {
 	CodeFiles     []string `json:"code_files,omitempty"`
 	TestFiles     []string `json:"test_files,omitempty"`
 	Timeline      []string `json:"timeline,omitempty"`
-	Summary       string   `json:"summary"`
+	// RedRuns are the failed test runs the deterministic check counts as a
+	// red phase (failed after a test edit, with a code edit after), with
+	// their output: the clipped timeline never drops them, and the reviewer
+	// judges from them whether the tests ran and failed for the behaviour
+	// being fixed.
+	RedRuns []RedRun `json:"red_runs,omitempty"`
+	Summary string   `json:"summary"`
+}
+
+// RedRun is one failed test run counted as a red phase.
+type RedRun struct {
+	Seq      int    `json:"seq"`
+	Command  string `json:"command"`
+	FailedBy string `json:"failed_by,omitempty"`
+	Output   string `json:"output,omitempty"`
 }
 
 // Digest holds the structured, sanitized transcript summary passed to a

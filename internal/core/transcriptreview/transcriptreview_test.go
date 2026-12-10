@@ -1,6 +1,8 @@
 package transcriptreview
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -193,16 +195,75 @@ func TestBuildDigest_EscapesPromptInjectionAndRespectsBudget(t *testing.T) {
 		{Seq: 2, Kind: KindEdit, File: "internal/core/foo.go", FileKind: "code"},
 		{Seq: 3, Kind: KindTestRun, Command: "go test ./internal/core", Failed: false},
 	}
+	// Audit 4078.11: enough reasoning, errors and red runs that the digest
+	// only fits its budget by clipping.
+	for i := range 30 {
+		events = append(events,
+			Event{Seq: 10 + 3*i, Kind: KindReasoning, Text: fmt.Sprintf("Turn %d: we should defer this; ", i) + strings.Repeat("design trade-off ", 8)},
+			Event{Seq: 11 + 3*i, Kind: KindToolError, Command: "make lint", FailedBy: strings.Repeat("lint error ", 20)},
+			Event{Seq: 12 + 3*i, Kind: KindTestRun, Command: "go test ./internal/core", Failed: true, FailedBy: "--- FAIL: TestX", Output: strings.Repeat("--- FAIL: TestX\n", 60)})
+	}
+	events = append([]Event{{Seq: 0, Kind: KindEdit, File: "internal/core/foo_test.go", FileKind: "test"}}, events...)
+	events = append(events, Event{Seq: 200, Kind: KindEdit, File: "internal/core/foo.go", FileKind: "code"})
 	tdd := AnalyzeTDD(events)
-	dig := BuildDigest(events, tdd, 1200)
+	if unclipped := BuildDigest(events, tdd, 1<<20); len(unclipped.Text) <= 2*5000 {
+		t.Fatalf("the test needs a digest bigger than its budget; unclipped is %d bytes", len(unclipped.Text))
+	}
+	dig := BuildDigest(events, tdd, 5000)
 	if strings.Contains(dig.Text, "</session_transcript>") {
 		t.Fatalf("digest must escape closing XML tags to prevent prompt injection:\n%s", dig.Text)
 	}
-	if len(dig.Text) > 1200 {
-		t.Fatalf("digest exceeded maxBytes=1200: len=%d", len(dig.Text))
+	if len(dig.Text) > 5000 {
+		t.Fatalf("digest exceeded maxBytes=5000: len=%d", len(dig.Text))
+	}
+	for _, want := range []string{"Red-phase runs", "Non-test command errors", "Turn 29:"} {
+		if !strings.Contains(dig.Text, want) {
+			t.Fatalf("each section keeps its share of the budget; %q missing from\n%s", want, dig.Text)
+		}
 	}
 	if len(dig.AuditText) == 0 {
 		t.Fatalf("expected non-empty AuditText")
+	}
+}
+
+// Audit 4078.8: an over-budget errors section keeps the newest errors.
+func TestBuildDigestKeepsTheNewestErrors(t *testing.T) {
+	events := []Event{{Seq: 1, Kind: KindEdit, File: "internal/core/foo.go", FileKind: "code"}}
+	for i := range 8 {
+		events = append(events, Event{Seq: 100 + i, Kind: KindToolError, Command: "make lint", FailedBy: strings.Repeat("x", 250)})
+	}
+	d := BuildDigest(events, AnalyzeTDD(events), 2000).Text
+	if !strings.Contains(d, "[107] make lint") || strings.Contains(d, "[100] make lint") {
+		t.Fatalf("the latest error is kept and the oldest gives way; got\n%s", d)
+	}
+	if i, j := strings.Index(d, "[106]"), strings.Index(d, "[107]"); i < 0 || i > j {
+		t.Fatalf("kept errors stay in order; got\n%s", d)
+	}
+}
+
+// Audit 4078.4, PR #756 c9632: a red run the clipped timeline drops is still
+// given, with its output, in the digest's red-phase section.
+func TestRedRunSurvivesTheTimelineClip(t *testing.T) {
+	var events []Event
+	seq := 0
+	add := func(ev Event) { seq++; ev.Seq = seq; events = append(events, ev) }
+	for range timelineHead + 5 {
+		add(Event{Kind: KindEdit, File: "internal/core/auth_test.go", FileKind: "test"})
+	}
+	add(Event{Kind: KindTestRun, Command: "go test ./internal/core", Failed: true, FailedBy: "FAIL\tinternal/core [build failed]",
+		Output: "internal/core/auth_test.go:9:2: undefined: CheckAuth\nFAIL\tinternal/core [build failed]"})
+	red := seq
+	for range maxTimelineEntries {
+		add(Event{Kind: KindEdit, File: "internal/core/auth.go", FileKind: "code"})
+	}
+	add(Event{Kind: KindTestRun, Command: "go test ./internal/core"})
+	res := AnalyzeTDD(events)
+	if res.Status != StatusVerifiedTDD || slices.ContainsFunc(res.Timeline, func(l string) bool { return strings.HasPrefix(l, fmt.Sprintf("[%d]", red)) }) {
+		t.Fatalf("the test needs the red run clipped out of the timeline; got %+v", res)
+	}
+	d := BuildDigest(events, res, DefaultAuditDigestMaxBytes).AuditText
+	if !strings.Contains(d, fmt.Sprintf("[%d] go test ./internal/core -> FAIL", red)) || !strings.Contains(d, "undefined: CheckAuth") {
+		t.Fatalf("the red run and its output must reach the reviewer; got\n%s", d)
 	}
 }
 
@@ -407,18 +468,16 @@ func TestAnalyzeTDD_RejectsCodeOnlyWithoutTestEditsAndTestSyntaxErrors(t *testin
 }
 
 func TestParseEvents_ManyPlainShellCommandsDoNotStarveEditAndTestBudget(t *testing.T) {
-	// 3780.6: 2100 plain ls/grep commands must not exhaust maxEditTestEvents and drop later edits/tests.
+	// 3780.6, 4078.10: more plain commands than maxEditTestEvents, between
+	// the red run and the fix, must not take the edit/test budget: nothing
+	// is omitted, and the red run at the start is kept.
 	var b strings.Builder
-	for i := 0; i < 2100; i++ {
-		id := "c" + strings.Repeat("x", 0) + string(rune('a'+(i%26)))
-		_ = id
+	b.WriteString(claudeCall("e1", 0, "Edit", `{"file_path":"internal/core/auth_test.go"}`, false, "ok"))
+	b.WriteString(claudeCall("t1", 1, "Bash", `{"command":"go test ./internal/core"}`, true, "Exit code 1\n--- FAIL: TestAuth"))
+	for range maxEditTestEvents + 100 {
 		b.WriteString(`{"type":"assistant","timestamp":"2026-12-09T08:00:00Z","message":{"content":[{"type":"tool_use","id":"cmd","name":"Bash","input":{"command":"git status"}}]}}` + "\n")
 		b.WriteString(`{"type":"user","timestamp":"2026-12-09T08:00:00Z","message":{"content":[{"type":"tool_result","tool_use_id":"cmd","is_error":false,"content":"clean"}]}}` + "\n")
 	}
-	b.WriteString(`{"type":"assistant","timestamp":"2026-12-09T08:10:00Z","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"internal/core/auth_test.go"}}]}}` + "\n")
-	b.WriteString(`{"type":"user","timestamp":"2026-12-09T08:10:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"e1","is_error":false,"content":"ok"}]}}` + "\n")
-	b.WriteString(`{"type":"assistant","timestamp":"2026-12-09T08:10:02Z","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"go test ./internal/core"}}]}}` + "\n")
-	b.WriteString(`{"type":"user","timestamp":"2026-12-09T08:10:03Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"Exit code 1\n--- FAIL: TestAuth"}]}}` + "\n")
 	b.WriteString(`{"type":"assistant","timestamp":"2026-12-09T08:10:04Z","message":{"content":[{"type":"tool_use","id":"e2","name":"Edit","input":{"file_path":"internal/core/auth.go"}}]}}` + "\n")
 	b.WriteString(`{"type":"user","timestamp":"2026-12-09T08:10:05Z","message":{"content":[{"type":"tool_result","tool_use_id":"e2","is_error":false,"content":"ok"}]}}` + "\n")
 	b.WriteString(`{"type":"assistant","timestamp":"2026-12-09T08:10:06Z","message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"go test ./internal/core"}}]}}` + "\n")
@@ -429,8 +488,8 @@ func TestParseEvents_ManyPlainShellCommandsDoNotStarveEditAndTestBudget(t *testi
 		t.Fatalf("ParseEvents: %v", err)
 	}
 	res := AnalyzeTDD(ev)
-	if res.Status != StatusVerifiedTDD || res.CodeEdits != 1 || res.TestEdits != 1 || res.TestRuns != 2 {
-		t.Fatalf("2100 plain commands must not drop trailing edits/tests; got %+v", res)
+	if res.Status != StatusVerifiedTDD || res.CodeEdits != 1 || res.TestEdits != 1 || res.TestRuns != 2 || res.OmittedEvents != 0 || len(res.RedRuns) != 1 {
+		t.Fatalf("plain commands must not take the edit/test budget; got %+v", res)
 	}
 }
 

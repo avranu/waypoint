@@ -5,12 +5,14 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"fmt"
 	"io"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -22,6 +24,8 @@ const (
 	maxReasoningRunes    = 1500
 	maxCommandRunes      = 240
 	maxErrorRunes        = 300
+	maxRunHeadRunes      = 500  // of a failed test run's output: its head, where a build or collection error is
+	maxRunTailRunes      = 700  // and its tail, where the runner's verdict is
 	maxEditTestEvents    = 4000 // kept edit/test events: the session's first maxHeadEditTest, then its latest
 	maxHeadEditTest      = 1000
 	maxPendingCalls      = 256
@@ -972,7 +976,7 @@ func (p *streamParser) settle(c *pendingCall, end callEnd) {
 		case ev.Kind == KindTestRun:
 			switch end.run {
 			case runFailed:
-				ev.Failed, ev.FailedBy = true, end.summary
+				ev.Failed, ev.FailedBy, ev.Output = true, end.summary, runExcerpt(end.text)
 			case runUnknown:
 				ev.Unsettled = true
 			}
@@ -1365,6 +1369,35 @@ func slicesContains(ss []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// runExcerpt is a failed test run's output as the reviewer reads it: whole
+// when short, else its first lines up to maxRunHeadRunes and its last up to
+// maxRunTailRunes. A compiler's or collector's error leads the output and a
+// runner's verdict ends it, so the two ends show which made the run fail.
+func runExcerpt(out string) string {
+	var lines []string
+	for l := range strings.SplitSeq(out, "\n") {
+		if l = strings.TrimRight(l, " \t\r"); l != "" {
+			lines = append(lines, clipRunes(l, 240))
+		}
+	}
+	all := strings.Join(lines, "\n")
+	if utf8.RuneCountInString(all) <= maxRunHeadRunes+maxRunTailRunes {
+		return all
+	}
+	head, used := 0, 0
+	for head < len(lines) && used+utf8.RuneCountInString(lines[head]) <= maxRunHeadRunes {
+		used += utf8.RuneCountInString(lines[head]) + 1
+		head++
+	}
+	tail, used := len(lines), 0
+	for tail > head && used+utf8.RuneCountInString(lines[tail-1]) <= maxRunTailRunes {
+		used += utf8.RuneCountInString(lines[tail-1]) + 1
+		tail--
+	}
+	parts := append(slices.Clone(lines[:head]), fmt.Sprintf("… %d line(s) …", tail-head))
+	return strings.Join(append(parts, lines[tail:]...), "\n")
 }
 
 // failureSummary names why a command failed, most telling first: a test
