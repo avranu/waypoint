@@ -40,7 +40,6 @@ var (
 	harnessExitRE     = lazyre.New(`^(?:Exit code:?|Process exited with code)\s+(-?\d+)\b`)
 	syntaxErrorRE     = lazyre.New(`(?i)syntax ?error|unexpected token|expected '[;)}]'`)
 	patchFileRE       = lazyre.New(`(?m)^\*\*\* (?:Update|Add|Delete) File:\s*(.+?)\s*$`)
-	heredocStartRE    = lazyre.New(`<<-?\s*['"]?([A-Za-z_][A-Za-z0-9_-]*)['"]?`)
 	nonZeroFailuresRE = lazyre.New(`(?i)\b[1-9]\d*\s+failed\b|\bfailures?:\s*[1-9]\d*\b`)
 	strictFailLines   = []string{
 		"--- FAIL:",
@@ -886,8 +885,7 @@ func isTestCommandDepth(cmd string, depth int) bool {
 	if depth > 2 {
 		return false
 	}
-	for _, seg := range splitShellSegments(cmd) {
-		fields := shellTokens(seg)
+	for _, fields := range shellWords(cmd) {
 		for len(fields) > 0 {
 			f := fields[0]
 			if strings.Contains(f, "=") && !strings.HasPrefix(f, "-") && !strings.HasPrefix(f, "/") {
@@ -1019,112 +1017,26 @@ func indexOf(ss []string, want string) int {
 	return -1
 }
 
-// splitShellSegments splits a shell command on unquoted &&, ||, ;, |, and \n
-// while ignoring heredoc bodies (`<<EOF ... EOF`).
-func splitShellSegments(s string) []string {
-	lines := strings.Split(s, "\n")
-	var filtered []string
-	var heredocDelim string
-	for _, line := range lines {
-		if heredocDelim != "" {
-			if strings.TrimSpace(line) == heredocDelim {
-				heredocDelim = ""
+// shellWords is the words of each simple command in a shell line, those in
+// $( ) substitutions included, as the shared shell parser (internal/
+// transcript, which the guard and the write recogniser read with) reads
+// them: quotes, heredoc bodies and here-strings the way bash does (PR #756
+// c9540: a hand-written splitter took `<<<` for a heredoc and dropped the
+// commands after it).
+func shellWords(cmd string) [][]string {
+	var out [][]string
+	var walk func([]*transcript.ShellCmd)
+	walk = func(cmds []*transcript.ShellCmd) {
+		for _, c := range cmds {
+			if len(c.Words) > 0 {
+				out = append(out, c.Words)
 			}
-			continue
-		}
-		if m := heredocStartRE.FindStringSubmatch(line); len(m) == 2 {
-			heredocDelim = m[1]
-		}
-		filtered = append(filtered, line)
-	}
-	cleaned := strings.Join(filtered, "\n")
-
-	var out []string
-	var cur strings.Builder
-	var quote byte
-	escaped := false
-	for i := 0; i < len(cleaned); i++ {
-		c := cleaned[i]
-		if escaped {
-			cur.WriteByte(c)
-			escaped = false
-			continue
-		}
-		if c == '\\' && quote != '\'' {
-			escaped = true
-			cur.WriteByte(c)
-			continue
-		}
-		if quote != 0 {
-			if c == quote {
-				quote = 0
+			for _, sub := range c.Subs {
+				walk(sub)
 			}
-			cur.WriteByte(c)
-			continue
 		}
-		if c == '\'' || c == '"' {
-			quote = c
-			cur.WriteByte(c)
-			continue
-		}
-		if c == ';' || c == '\n' {
-			out = append(out, cur.String())
-			cur.Reset()
-			continue
-		}
-		if (c == '&' && i+1 < len(cleaned) && cleaned[i+1] == '&') || (c == '|' && i+1 < len(cleaned) && cleaned[i+1] == '|') {
-			out = append(out, cur.String())
-			cur.Reset()
-			i++
-			continue
-		}
-		if c == '|' {
-			out = append(out, cur.String())
-			cur.Reset()
-			continue
-		}
-		cur.WriteByte(c)
 	}
-	if cur.Len() > 0 {
-		out = append(out, cur.String())
-	}
-	return out
-}
-
-func shellTokens(seg string) []string {
-	var out []string
-	var cur strings.Builder
-	var quote byte
-	inTok := false
-	for i := 0; i < len(seg); i++ {
-		c := seg[i]
-		if quote != 0 {
-			if c == quote {
-				quote = 0
-			} else {
-				cur.WriteByte(c)
-			}
-			continue
-		}
-		if c == '\'' || c == '"' {
-			quote = c
-			inTok = true
-			continue
-		}
-		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
-			if inTok {
-				out = append(out, cur.String())
-				cur.Reset()
-				inTok = false
-			}
-			continue
-		}
-		cur.WriteByte(c)
-		inTok = true
-	}
-	if inTok {
-		out = append(out, cur.String())
-	}
+	walk(transcript.ParseShell(cmd))
 	return out
 }
 
@@ -1283,8 +1195,7 @@ func lastExitCode(out string) (int, bool) {
 // revert->fail->restore->pass verification counts as a code edit after a red
 // test run (WP-1936, audit 3780.4).
 func gitCodeMutation(cmd string) (file, fileKind string, ok bool) {
-	for _, seg := range splitShellSegments(cmd) {
-		toks := shellTokens(seg)
+	for _, toks := range shellWords(cmd) {
 		i := 0
 		for i < len(toks) && strings.Contains(toks[i], "=") && !strings.HasPrefix(toks[i], "-") && !strings.HasPrefix(toks[i], "/") {
 			i++
