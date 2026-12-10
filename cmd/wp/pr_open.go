@@ -359,6 +359,11 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 		if err := c.emit(withTested(raw, o.tested), func() string { return o.heldText() + o.tested.text() }); err != nil {
 			return false, err
 		}
+		if !factAsks(o.HeldNeedsAgent) && (o.Notice == "" || !factAsks(o.NoticeNeedsAgent)) {
+			if n := c.noWaitHookNotice(so, true); n != "" {
+				c.println(n)
+			}
+		}
 		if len(f.also) > 0 && !c.asJSON {
 			c.println("Waypoint links " + strings.Join(f.also, ", ") + " to the pull request when it opens, and moves them In Review; if one isn't linked after, run wp link KEY URL.")
 		}
@@ -490,6 +495,10 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 			head, _ := localGit("rev-parse", "HEAD")
 			if done, err := c.waitShipChecks(task, branch, d.ID, d.Number, strings.TrimSpace(head), so.waitLeft()); err != nil || done {
 				return false, err
+			}
+		} else {
+			if n := c.noWaitHookNotice(so, why == ""); n != "" {
+				c.println(n)
 			}
 		}
 	}

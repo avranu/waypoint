@@ -4,8 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 // shipWaitDefault bounds the wait. shipWaitMax is the longest it may run
@@ -52,6 +55,12 @@ type shipPull struct {
 	State  string `json:"state"`
 }
 
+// canWaitEnv reports whether this invocation has the non-JSON agent session
+// and server credentials required to wait on ship news or CI checks.
+func (c *cli) canWaitEnv() bool {
+	return !c.asJSON && c.agentHeader() != "" && c.thisSession() != "" && c.server() != "" && c.token() != ""
+}
+
 // canWaitShip: the same conditions under which endTurnAfterShip may write a
 // marker (an agent's ship, in a session with Waypoint's hooks), the wait
 // wasn't switched off, and neither the held answer nor a notice with it asks
@@ -60,7 +69,65 @@ type shipPull struct {
 // from a server that omits notice_needs_agent counts as asking (fail closed,
 // as in shipNeedsAgent): an older server's ship doesn't wait.
 func (c *cli) canWaitShip(so shipOpts, o *openedPR) bool {
-	return !*so.noWait && !factAsks(o.HeldNeedsAgent) && (o.Notice == "" || !factAsks(o.NoticeNeedsAgent)) && !c.asJSON && c.agentHeader() != "" && c.thisSession() != "" && c.server() != "" && c.token() != ""
+	return !*so.noWait && !factAsks(o.HeldNeedsAgent) && (o.Notice == "" || !factAsks(o.NoticeNeedsAgent)) && c.canWaitEnv()
+}
+
+// noWaitHookNotice warns a non-Claude harness detected from the shell
+// environment (which the server tracks as a CLI-polled session) when --no-wait
+// is passed without verified Waypoint hooks: without active hooks, review
+// findings and CI failures will not auto-deliver to an idle session (WP-2260).
+// canWait says whether the ship's own wait gates (aside from --no-wait and
+// canWaitEnv) would allow waiting.
+func (c *cli) noWaitHookNotice(so shipOpts, canWait bool) string {
+	if !*so.noWait || c.asJSON || c.agentHeader() == "" {
+		return ""
+	}
+	canWait = canWait && c.canWaitEnv()
+	spec := harness.Detect(os.Getenv)
+	if spec == nil || spec.Name == "" || spec.Name == "claude" {
+		return ""
+	}
+	a := harness.ByName(spec.Name)
+	if a == nil || !a.Caps().Hooks {
+		if canWait {
+			return fmt.Sprintf("Notice: --no-wait skips waiting, and %s has no Waypoint hooks to deliver review findings to an idle session; omit --no-wait so wp ship waits and prints findings here.", spec.Label)
+		}
+		return fmt.Sprintf("Notice: %s has no Waypoint hooks to deliver review findings or CI failures to an idle session.", spec.Label)
+	}
+	home, _ := os.UserHomeDir()
+	path := a.ConfigPath(home, os.Getenv)
+	if harnessHooksEnabled(a, path) {
+		if a.Caps().RequiresHookTrust {
+			if canWait {
+				return fmt.Sprintf("Notice: --no-wait skips waiting; %s hooks are written in %s, so review findings will only auto-deliver to an idle session if you have approved them with /hooks in %s (otherwise omit --no-wait so wp ship waits and prints findings here).", a.Label(), path, a.Label())
+			}
+			return fmt.Sprintf("Notice: %s hooks are written in %s, so review findings or CI failures will only auto-deliver to an idle session if you have approved them with /hooks in %s.", a.Label(), path, a.Label())
+		}
+		return ""
+	}
+	hookArg := a.Name()
+	if hookArg == "gemini-cli" {
+		hookArg = "gemini"
+	}
+	trustNote := ""
+	if a.Caps().RequiresHookTrust {
+		trustNote = " and approve them with /hooks"
+	}
+	if canWait {
+		return fmt.Sprintf("Notice: --no-wait skips waiting, and %s hooks aren't installed/enabled, so review findings will not auto-deliver to an idle session. Omit --no-wait so wp ship waits and prints findings here, or install hooks with `wp hook %s`%s.", a.Label(), hookArg, trustNote)
+	}
+	return fmt.Sprintf("Notice: %s hooks aren't installed/enabled, so review findings or CI failures will not auto-deliver to an idle session. Install hooks with `wp hook %s`%s.", a.Label(), hookArg, trustNote)
+}
+
+func harnessHooksEnabled(a harness.Adapter, path string) bool {
+	if a == nil || path == "" {
+		return false
+	}
+	if a.Name() == "antigravity" {
+		return harness.AntigravityHookEnabled(path)
+	}
+	res, err := a.Install(path, harness.InstallOpts{OnlyIfInstalled: true, KeepNoPrompts: true, DryRun: true})
+	return err == nil && res.Present && !res.Disabled
 }
 
 // Why waitShipNews returned no news.
@@ -257,7 +324,7 @@ func (c *cli) shipChecksOnce(task, branch string, pull int64, head string, hold,
 func (c *cli) canWaitChecks(so shipOpts, o *openedPR, babysat bool, why string) bool {
 	// shipWork has already returned for --json by the time it asks; the term
 	// is kept so the predicate states the whole rule on its own.
-	return babysat && why == "" && !*so.noWait && !c.asJSON && c.agentHeader() != "" && c.thisSession() != "" && c.server() != "" && c.token() != ""
+	return babysat && why == "" && !*so.noWait && c.canWaitEnv()
 }
 
 // olderServer: the answer of a server that predates the wait for checks: no
