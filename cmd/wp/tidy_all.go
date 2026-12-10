@@ -182,11 +182,30 @@ func tidyCurrentCheckout(ctx context.Context, cwd string) tidyHere {
 }
 
 type tidyRepoCollector struct {
+	// seen holds the common git directories of the repositories taken (and
+	// of bare mirrors, never taken): only those are passed over later.
 	seen      map[string]bool
 	repos     []tidyDiscoveredRepo
 	notes     []string
 	skipCache string
 	home      string
+	// What discovery passed over that another source may still take; said
+	// in notes at the end only for the repositories none took.
+	deep    []tidyDeepRepo
+	outside []tidyOutsideRepo
+}
+
+// tidyDeepRepo is a repository found below a walk's depth limit.
+type tidyDeepRepo struct {
+	under string
+	depth int
+	path  string
+}
+
+// tidyOutsideRepo is a repository only a linked worktree of which is in the
+// folders wp tidy --all was given.
+type tidyOutsideRepo struct {
+	key, root, found string
 }
 
 type tidyAddOpts struct {
@@ -224,8 +243,52 @@ func (o tidyAddOpts) outside(root, found string) bool {
 	return !slices.ContainsFunc(o.within, func(d string) bool { return tidyInside(root, d) || tidySamePath(found, d) })
 }
 
-func (rc *tidyRepoCollector) skipOutside(root, found string) {
-	rc.notes = append(rc.notes, fmt.Sprintf("skipped %s: only its worktree %s is in the folders given; pass %s to sweep it", root, tidyReal(found), root))
+func (rc *tidyRepoCollector) skipOutside(key, root, found string) {
+	rc.outside = append(rc.outside, tidyOutsideRepo{key: key, root: root, found: tidyReal(found)})
+}
+
+// passedOver turns what discovery passed over into notes, leaving out the
+// repositories another source took after all.
+func (rc *tidyRepoCollector) passedOver(ctx context.Context) []string {
+	var notes []string
+	said := map[string]bool{}
+	for _, o := range rc.outside {
+		if rc.seen[o.key] || said[o.key] {
+			continue
+		}
+		said[o.key] = true
+		notes = append(notes, fmt.Sprintf("skipped %s: only its worktree %s is in the folders given; pass %s to sweep it", o.root, o.found, o.root))
+	}
+	var under []string
+	byRoot := map[string][]string{}
+	depth := map[string]int{}
+	for _, d := range rc.deep {
+		key := fastGitCommonDir(d.path)
+		if key == "" {
+			pctx, cancel := context.WithTimeout(ctx, tidyAllProbeTimeout)
+			if common, err := tidyGitCommonDir(pctx, d.path); err == nil && common != "" {
+				key = tidyPathKey(common)
+			}
+			cancel()
+		}
+		if key != "" && rc.seen[key] {
+			continue
+		}
+		if _, ok := byRoot[d.under]; !ok {
+			under = append(under, d.under)
+		}
+		byRoot[d.under] = append(byRoot[d.under], d.path)
+		depth[d.under] = d.depth
+	}
+	for _, root := range under {
+		deep := byRoot[root]
+		if len(deep) == 1 {
+			notes = append(notes, fmt.Sprintf("skipped %s: it is more than %d folders below %s; pass it to wp tidy --all to sweep it", deep[0], depth[root], root))
+		} else {
+			notes = append(notes, fmt.Sprintf("skipped %d repositories more than %d folders below %s (%s, …); pass them to wp tidy --all to sweep them", len(deep), depth[root], root, deep[0]))
+		}
+	}
+	return notes
 }
 
 func newTidyRepoCollector() *tidyRepoCollector {
@@ -359,10 +422,10 @@ func (rc *tidyRepoCollector) addPath(ctx context.Context, p string, opts tidyAdd
 	if rc.seen[key] {
 		return
 	}
-	rc.seen[key] = true
 
 	wtOut, err := tidyGit(pctx, p, "worktree", "list", "--porcelain")
 	if err != nil {
+		rc.seen[key] = true
 		realP := tidyReal(p)
 		rc.repos = append(rc.repos, tidyDiscoveredRepo{
 			CommonDir: common,
@@ -374,6 +437,7 @@ func (rc *tidyRepoCollector) addPath(ctx context.Context, p string, opts tidyAdd
 	}
 	wts := parseWorktrees(wtOut)
 	if len(wts) == 0 {
+		rc.seen[key] = true
 		realP := tidyReal(p)
 		rc.repos = append(rc.repos, tidyDiscoveredRepo{
 			CommonDir: common,
@@ -385,10 +449,20 @@ func (rc *tidyRepoCollector) addPath(ctx context.Context, p string, opts tidyAdd
 	}
 	if !wts[0].bare {
 		root := tidyReal(wts[0].path)
+		if tidySamePath(root, common) {
+			// A --separate-git-dir clone: git lists its git directory as the
+			// main worktree. When p is in the main checkout, that is the root.
+			if gd, err := tidyGit(pctx, p, "rev-parse", "--absolute-git-dir"); err == nil && tidySamePath(tidyReal(gd), common) {
+				if top, err := tidyGit(pctx, p, "rev-parse", "--show-toplevel"); err == nil && top != "" {
+					root = tidyReal(top)
+				}
+			}
+		}
 		if opts.outside(root, p) {
-			rc.skipOutside(root, p)
+			rc.skipOutside(key, root, p)
 			return
 		}
+		rc.seen[key] = true
 		scanDir := root
 		infoDir := root
 		if !dirExists(scanDir) {
@@ -415,13 +489,15 @@ func (rc *tidyRepoCollector) addPath(ctx context.Context, p string, opts tidyAdd
 		}
 	}
 	if infoDir == "" {
+		rc.seen[key] = true
 		return
 	}
 	bareRoot := tidyReal(wts[0].path)
 	if opts.outside(bareRoot, p) {
-		rc.skipOutside(bareRoot, p)
+		rc.skipOutside(key, bareRoot, p)
 		return
 	}
+	rc.seen[key] = true
 	rc.repos = append(rc.repos, tidyDiscoveredRepo{
 		CommonDir: common,
 		Root:      bareRoot,
@@ -450,18 +526,11 @@ func (rc *tidyRepoCollector) walkRoot(ctx context.Context, root string, maxDepth
 		rc.addPath(ctx, root, opts)
 		return
 	}
-	// What the walk passed over without looking, said in a note per root
-	// rather than dropped silently.
-	var deep, unread []string
+	// Folders the walk couldn't read, said in a note per root rather than
+	// dropped silently (repositories below the depth limit go to rc.deep).
+	var unread []string
 	var unreadErr error
 	defer func() {
-		switch len(deep) {
-		case 0:
-		case 1:
-			rc.notes = append(rc.notes, fmt.Sprintf("skipped %s: it is more than %d folders below %s; pass it to wp tidy --all to sweep it", deep[0], maxDepth, root))
-		default:
-			rc.notes = append(rc.notes, fmt.Sprintf("skipped %d repositories more than %d folders below %s (%s, …); pass them to wp tidy --all to sweep them", len(deep), maxDepth, root, deep[0]))
-		}
 		if len(unread) > 0 {
 			rc.notes = append(rc.notes, fmt.Sprintf("couldn't read %s below %s, so any repository in it wasn't swept (%s: %v)",
 				plural1(len(unread), "folder"), root, unread[0], unreadErr))
@@ -485,7 +554,7 @@ func (rc *tidyRepoCollector) walkRoot(ctx context.Context, root string, maxDepth
 		if depth > maxDepth {
 			if d.IsDir() {
 				if _, gerr := os.Lstat(filepath.Join(path, ".git")); gerr == nil || isBareGitDir(path) { // #nosec G703 -- checking .git in walked local root
-					deep = append(deep, path)
+					rc.deep = append(rc.deep, tidyDeepRepo{under: root, depth: maxDepth, path: path})
 				}
 				return filepath.SkipDir
 			}
@@ -577,7 +646,7 @@ func tidyDiscoverRepos(ctx context.Context, c *cli, cwd string, explicitDirs []s
 			rc.walkRoot(ctx, d, tidyAllWalkDepth, opts)
 		}
 		sort.Slice(rc.repos, func(i, j int) bool { return rc.repos[i].Root < rc.repos[j].Root })
-		return rc.repos, rc.notes
+		return rc.repos, append(rc.notes, rc.passedOver(ctx)...)
 	}
 
 	autoOpts := tidyAddOpts{skipRunnerCache: true, keepBrokenDir: true}
@@ -687,7 +756,7 @@ func tidyDiscoverRepos(ctx context.Context, c *cli, cwd string, explicitDirs []s
 	}
 
 	sort.Slice(rc.repos, func(i, j int) bool { return rc.repos[i].Root < rc.repos[j].Root })
-	return rc.repos, rc.notes
+	return rc.repos, append(rc.notes, rc.passedOver(ctx)...)
 }
 
 func tidyMapKeys[V any](m map[string]V) []string {

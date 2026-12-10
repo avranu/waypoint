@@ -274,6 +274,16 @@ func TestTidyAllDiscoveryNotesWhatItPassesOver(t *testing.T) {
 		t.Errorf("notes lack the unreadable folder:\n%s", all)
 	}
 
+	// A repository below the depth limit that another source takes (here the
+	// current directory) is swept, and no note says it was skipped.
+	got, notes = tidyDiscoverRepos(context.Background(), &cli{}, deep.repo, nil)
+	if !slices.ContainsFunc(got, func(r tidyDiscoveredRepo) bool { return r.Root == deep.repo }) {
+		t.Errorf("the current directory's repository %s wasn't discovered: %+v", deep.repo, got)
+	}
+	if all := strings.Join(notes, "\n"); strings.Contains(all, deep.repo) {
+		t.Errorf("a note says %s was skipped although it is swept:\n%s", deep.repo, all)
+	}
+
 	// Without WAYPOINT_RUNNER_ALLOW the runner's configured folders are walked;
 	// with it, they aren't.
 	t.Setenv("WAYPOINT_RUNNER_ALLOW", "")
@@ -1149,6 +1159,61 @@ func TestTidyAllExplicitDirSkipsRepoOutside(t *testing.T) {
 	mustTidyWP(t, "tidy", "--all", "--apply", filepath.Join(base, "a"))
 	if _, err := os.Stat(merged); err == nil {
 		t.Errorf("worktree survived a sweep of its own repository's folder")
+	}
+}
+
+// Which DIRs hold a repository's worktrees decides whether it is swept, not
+// their order: a DIR naming a linked worktree sweeps its repository even when
+// an earlier DIR held only a sibling worktree (which alone wouldn't), and then
+// no note says the repository was skipped.
+func TestTidyAllExplicitDirOrder(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newTidyRepoAt(t, filepath.Join(base, "main", "R"), filepath.Join(base, "origins", "R.git"))
+	scratch := filepath.Join(base, "scratch")
+	if err := os.MkdirAll(scratch, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	tgit(t, r.repo, "worktree", "add", "-q", "-b", "a", filepath.Join(scratch, "wtA"), "main")
+	wtB := filepath.Join(base, "x", "wtB")
+	tgit(t, r.repo, "worktree", "add", "-q", "-b", "b", wtB, "main")
+	for _, dirs := range [][]string{{scratch, wtB}, {wtB, scratch}} {
+		got, notes := tidyDiscoverRepos(context.Background(), &cli{}, "", dirs)
+		if len(got) != 1 || got[0].Root != r.repo {
+			t.Errorf("dirs %v: discovered %+v, want only %s", dirs, got, r.repo)
+		}
+		if all := strings.Join(notes, "\n"); strings.Contains(all, "skipped "+r.repo) {
+			t.Errorf("dirs %v: a note says %s was skipped although it is swept:\n%s", dirs, r.repo, all)
+		}
+	}
+}
+
+// A --separate-git-dir clone inside a DIR is swept when its git directory
+// is elsewhere: git lists that git directory as its main worktree.
+func TestTidyAllSeparateGitDir(t *testing.T) {
+	useLaterTidyClock(t)
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := newTidyRepoAt(t, filepath.Join(base, "src"), filepath.Join(base, "origins", "r.git"))
+	gitDirs := filepath.Join(base, "gitdirs")
+	projects := filepath.Join(base, "projects")
+	for _, d := range []string{gitDirs, projects} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkout := filepath.Join(projects, "r")
+	tgit(t, base, "clone", "-q", "--separate-git-dir", filepath.Join(gitDirs, "r.git"), src.origin, checkout)
+	got, notes := tidyDiscoverRepos(context.Background(), &cli{}, "", []string{projects})
+	if len(got) != 1 || got[0].Root != checkout || got[0].ScanDir != checkout {
+		t.Errorf("discovered %+v, want %s", got, checkout)
+	}
+	if len(notes) > 0 {
+		t.Errorf("notes: %v", notes)
 	}
 }
 
