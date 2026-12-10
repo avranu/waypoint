@@ -2,6 +2,7 @@ package core
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -109,8 +110,10 @@ func TestQuotaSkipOnlyPassLaunchesNoCouncilSibling(t *testing.T) {
 		t.Fatal("a skip-only pass settled the council without the family it held back")
 	}
 	// The round's audits by any other key: none starts on a skip-only pass.
-	if _, err := a.s.requestRoundAudit(withQuotaSkipOnly(a.ctx), round, AuditInput{requestKey: fmt.Sprintf(reviewerAuditKey, roundID)}); err == nil {
-		t.Fatal("a skip-only pass asked for a Claude reviewer")
+	// The guard is what refuses it, not a request too thin to make: any
+	// other refusal would pass without the guard (audit 4123.8).
+	if _, err := a.s.requestRoundAudit(withQuotaSkipOnly(a.ctx), round, AuditInput{requestKey: fmt.Sprintf(reviewerAuditKey, roundID)}); !errors.Is(err, errQuotaPausedNoAudit) {
+		t.Fatalf("a skip-only pass asking for a Claude reviewer: err = %v, want %v", err, errQuotaPausedNoAudit)
 	}
 	if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv != nil {
 		t.Fatalf("reviewer = %+v err=%v, want none", rv, err)
