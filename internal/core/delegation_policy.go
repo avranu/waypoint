@@ -286,7 +286,7 @@ type delegGuardFit struct {
 
 // delegPolicy is the estimate as last worked out. Claude Code's estimate is
 // the root policy; non-Claude harnesses with rows are fitted separately under
-// byHarness so different harness treatments are never pooled (WP-2260).
+// byHarness, by the harness each arm was drawn for (WP-2260).
 type delegPolicy struct {
 	at        time.Time
 	arms      []string
@@ -632,7 +632,9 @@ func (s *Service) delegPolicyCompute(ctx context.Context, now time.Time) (*deleg
 // delegPolicyFrom builds isolated per-harness estimates from rows (apart, for
 // tests). Claude Code's estimate is returned at the root, and any non-Claude
 // harness with drawn rows gets its own entry in byHarness so per-arm effects,
-// guards, counts and Thompson draws never pool different harness instructions.
+// guards, counts and Thompson draws are kept by the harness drawn for. A task
+// another harness later takes over stays in that estimate, though it was told
+// the arm in the other harness's words (WP-2297).
 func delegPolicyFrom(rows []*delegRow, now time.Time) *delegPolicy {
 	groups := map[string][]*delegRow{}
 	for _, r := range rows {
