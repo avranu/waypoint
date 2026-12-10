@@ -164,7 +164,6 @@ func fitLines(header string, lines []string, head, budget int, noun string) stri
 	}
 	if head > 0 && len(kept) == 0 && headBudget >= minClip {
 		kept = append(kept, clip(lines[0], headBudget))
-		headBudget = 0
 	}
 	nHead, tailBudget := len(kept), avail
 	for _, l := range kept {
