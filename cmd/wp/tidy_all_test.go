@@ -284,6 +284,23 @@ func TestTidyAllDiscoveryNotesWhatItPassesOver(t *testing.T) {
 		t.Errorf("a note says %s was skipped although it is swept:\n%s", deep.repo, all)
 	}
 
+	// A repository recorded in state whose folder is gone is noted; a gone
+	// claim's worktree is not (state drops those itself).
+	goneRepo := filepath.Join(base, "deleted")
+	withState := &cli{state: State{
+		Tidy:   map[string]*tidyCache{filepath.Join(goneRepo, ".git"): {}},
+		Kit:    map[string]*kitCheckout{goneRepo: {}},
+		Claims: map[string]*claim{filepath.Join(base, "gone-wt"): {}},
+	}}
+	_, notes = tidyDiscoverRepos(context.Background(), withState, "", nil)
+	all = strings.Join(notes, "\n")
+	if !strings.Contains(all, "skipped "+goneRepo+", recorded in Waypoint's state on this machine: no such folder") {
+		t.Errorf("no note for the gone recorded repository:\n%s", all)
+	}
+	if strings.Contains(all, "gone-wt") {
+		t.Errorf("a note names the gone claim:\n%s", all)
+	}
+
 	// Without WAYPOINT_RUNNER_ALLOW the runner's configured folders are walked;
 	// with it, they aren't.
 	t.Setenv("WAYPOINT_RUNNER_ALLOW", "")

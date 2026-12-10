@@ -193,6 +193,9 @@ type tidyRepoCollector struct {
 	// in notes at the end only for the repositories none took.
 	deep    []tidyDeepRepo
 	outside []tidyOutsideRepo
+	// gone are recorded repository paths that no longer exist (a clone
+	// moved or deleted, a disk not mounted).
+	gone []string
 }
 
 // tidyDeepRepo is a repository found below a walk's depth limit.
@@ -258,6 +261,13 @@ func (rc *tidyRepoCollector) passedOver(ctx context.Context) []string {
 		}
 		said[o.key] = true
 		notes = append(notes, fmt.Sprintf("skipped %s: only its worktree %s is in the folders given; pass %s to sweep it", o.root, o.found, o.root))
+	}
+	switch len(rc.gone) {
+	case 0:
+	case 1:
+		notes = append(notes, fmt.Sprintf("skipped %s, recorded in Waypoint's state on this machine: no such folder", rc.gone[0]))
+	default:
+		notes = append(notes, fmt.Sprintf("skipped %d repositories recorded in Waypoint's state on this machine: no such folders (%s, …)", len(rc.gone), rc.gone[0]))
 	}
 	var under []string
 	byRoot := map[string][]string{}
@@ -731,8 +741,25 @@ func tidyDiscoverRepos(ctx context.Context, c *cli, cwd string, explicitDirs []s
 
 	// 4. Repositories previously recorded in Waypoint's local state.
 	if c != nil {
-		addState := func(p string) {
-			if p == "" || !filepath.IsAbs(p) || !dirExists(p) {
+		gone := map[string]bool{}
+		// note: p records a repository (Tidy, Kit), not a worktree a claim
+		// was in, which state drops once it is gone.
+		addState := func(p string, note bool) {
+			if p == "" || !filepath.IsAbs(p) {
+				return
+			}
+			if !dirExists(p) {
+				if !note {
+					return
+				}
+				// A recorded common directory names the checkout above it.
+				if filepath.Base(p) == ".git" {
+					p = filepath.Dir(p)
+				}
+				if k := tidyPathKey(p); !gone[k] && !(rc.skipCache != "" && tidyInside(p, rc.skipCache)) {
+					gone[k] = true
+					rc.gone = append(rc.gone, p)
+				}
 				return
 			}
 			real := tidyReal(p)
@@ -742,16 +769,16 @@ func tidyDiscoverRepos(ctx context.Context, c *cli, cwd string, explicitDirs []s
 			rc.addPath(ctx, real, wtOpts)
 		}
 		for _, k := range tidyMapKeys(c.state.Tidy) {
-			addState(k)
+			addState(k, true)
 		}
 		for _, k := range tidyMapKeys(c.state.Claims) {
-			addState(k)
+			addState(k, false)
 			if cl := c.state.Claims[k]; cl != nil && cl.Top != "" {
-				addState(cl.Top)
+				addState(cl.Top, false)
 			}
 		}
 		for _, k := range tidyMapKeys(c.state.Kit) {
-			addState(k)
+			addState(k, true)
 		}
 	}
 
