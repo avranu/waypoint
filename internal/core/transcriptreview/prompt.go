@@ -143,7 +143,7 @@ func NormalizeReview(res ReviewResult) ReviewResult {
 		f.Problem = clipRunes(strings.TrimSpace(f.Problem), 2000)
 		f.Evidence = clipRunes(strings.TrimSpace(f.Evidence), 1000)
 		f.Confirm = clipRunes(strings.TrimSpace(f.Confirm), 800)
-		f.Path = normalizePath(f.Path)
+		f.Path = relPath(f.Path) // cleanAuditPath settles it where it is used
 		if f.Line < 0 {
 			f.Line = 0
 		}

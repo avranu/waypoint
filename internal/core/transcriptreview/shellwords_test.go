@@ -74,7 +74,7 @@ func TestIsTestCommandReadsPastWrapperOptions(t *testing.T) {
 // git commands that put changes back are read past their wrappers too.
 func TestGitCodeMutationPastWrappers(t *testing.T) {
 	for _, cmd := range []string{"git stash pop", "env -i git stash pop", "sudo -u me git stash pop", "GIT_DIR=.git git stash pop"} {
-		if _, _, ok := gitCodeMutation(cmd); !ok {
+		if _, _, ok := (&streamParser{}).gitCodeMutation(cmd); !ok {
 			t.Errorf("gitCodeMutation(%q) = false, want the stash pop", cmd)
 		}
 	}

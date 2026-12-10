@@ -1,0 +1,127 @@
+package transcriptreview
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
+
+func codexLine(sec int, payload string) string {
+	return fmt.Sprintf(`{"timestamp":"2026-12-09T08:00:%02dZ","type":"response_item","payload":%s}`, sec, payload) + "\n"
+}
+
+func codexFnCall(sec int, id, name, args string) string {
+	return codexLine(sec, `{"type":"function_call","call_id":"`+id+`","name":"`+name+`","arguments":`+jsonString(args)+`}`)
+}
+
+func codexFnOut(sec int, id, out string) string {
+	return codexLine(sec, `{"type":"function_call_output","call_id":"`+id+`","output":`+jsonString(out)+`}`)
+}
+
+const (
+	codexExit1 = "Chunk ID: a\nWall time: 0.2 seconds\nProcess exited with code 1\nOriginal token count: 4\nOutput:\n--- FAIL: TestAuth\n"
+	codexExit0 = "Chunk ID: b\nWall time: 0.2 seconds\nProcess exited with code 0\nOriginal token count: 4\nOutput:\nok\tinternal/core\n"
+)
+
+// Audit 4078.1, PR #756 c9629: a tool call is read through the shared
+// per-harness normalizer, so every shape a harness writes it in counts,
+// Codex's argv commands and apply_patch run as a command included.
+func TestCodexArgvCallsAreRead(t *testing.T) {
+	patch := func(file string) string {
+		return "*** Begin Patch\n*** Update File: " + file + "\n@@\n-a\n+b\n*** End Patch"
+	}
+	argv := func(words ...string) string {
+		b := strings.Builder{}
+		b.WriteString(`{"command":[`)
+		for i, w := range words {
+			if i > 0 {
+				b.WriteByte(',')
+			}
+			b.WriteString(jsonString(w))
+		}
+		b.WriteString(`]}`)
+		return b.String()
+	}
+	jsonl := codexFnCall(0, "p1", "shell", argv("apply_patch", patch("internal/core/auth_test.go"))) + codexFnOut(1, "p1", "Success.") +
+		codexFnCall(2, "c1", "shell", argv("bash", "-lc", "go test ./internal/core")) + codexFnOut(3, "c1", codexExit1) +
+		codexFnCall(4, "p2", "shell", argv("apply_patch", patch("internal/core/auth.go"))) + codexFnOut(5, "p2", "Success.") +
+		codexFnCall(6, "c2", "shell", argv("go", "test", "./internal/core")) + codexFnOut(7, "c2", codexExit0)
+	res := analyze(t, jsonl, ParseOptions{})
+	if res.Status != StatusVerifiedTDD || res.TestRuns != 2 || res.TestEdits != 1 || res.CodeEdits != 1 {
+		t.Fatalf("argv commands and argv patches must be read; got %+v", res)
+	}
+}
+
+// Audit 4078.5, PR #756 c9631: a Codex exec command still running when its
+// call yields ends in a later write_stdin call's output, which settles it.
+func TestCodexRunningSessionSettlesFromWriteStdin(t *testing.T) {
+	running := "Chunk ID: r\nWall time: 10.0 seconds\nProcess running with session ID 7\nOriginal token count: 0\nOutput:\n"
+	edit := func(sec int, id, file string) string {
+		return codexLine(sec, `{"type":"custom_tool_call","call_id":"`+id+`","name":"apply_patch","input":`+jsonString("*** Begin Patch\n*** Update File: "+file+"\n*** End Patch")+`}`)
+	}
+	for name, c := range map[string]struct {
+		polls []string // outputs of successive write_stdin polls
+		want  string
+	}{
+		"red ends in the first poll":  {[]string{codexExit1}, StatusVerifiedTDD},
+		"red ends in the second poll": {[]string{strings.Replace(running, "Wall time: 10.0", "Wall time: 20.0", 1), codexExit1}, StatusVerifiedTDD},
+		"never ends":                  {[]string{running}, StatusUnavailable},
+	} {
+		t.Run(name, func(t *testing.T) {
+			jsonl := edit(0, "p1", "internal/core/auth_test.go") +
+				codexFnCall(1, "c1", "exec_command", `{"cmd":"go test ./internal/core","yield_time_ms":10000}`) + codexFnOut(2, "c1", running)
+			for i, out := range c.polls {
+				id := fmt.Sprintf("w%d", i)
+				jsonl += codexFnCall(3+2*i, id, "write_stdin", `{"session_id":7,"chars":"","yield_time_ms":30000}`) + codexFnOut(4+2*i, id, out)
+			}
+			jsonl += edit(20, "p2", "internal/core/auth.go") +
+				codexFnCall(21, "c2", "exec_command", `{"cmd":"go test ./internal/core"}`) + codexFnOut(22, "c2", codexExit0)
+			res := analyze(t, jsonl, ParseOptions{})
+			if res.Status != c.want {
+				t.Fatalf("want %s; got %+v", c.want, res)
+			}
+			if res.TestRuns != 2 {
+				t.Fatalf("a write_stdin poll is no test run of its own; got %+v", res)
+			}
+		})
+	}
+}
+
+// Audit 4078.6, PR #756 c9630: a re-emitted Antigravity step's added tool
+// calls are read; the calls it lists again are not read twice.
+func TestAntigravityRewrittenStepAddsItsNewCalls(t *testing.T) {
+	step := func(i, sec int, rest string) string {
+		return fmt.Sprintf(`{"step_index":%d,"created_at":"2026-12-09T08:00:%02dZ",%s}`, i, sec, rest)
+	}
+	jsonl := strings.Join([]string{
+		step(1, 0, `"type":"PLANNER_RESPONSE","tool_calls":[{"name":"write_to_file","args":{"TargetFile":"internal/core/auth_test.go"}}]`),
+		step(2, 1, `"type":"PLANNER_RESPONSE","tool_calls":[{"name":"view_file","args":{"AbsolutePath":"internal/core/auth.go"}}]`),
+		step(2, 2, `"type":"PLANNER_RESPONSE","tool_calls":[{"name":"view_file","args":{"AbsolutePath":"internal/core/auth.go"}},{"name":"run_command","args":{"CommandLine":"go test ./internal/core"}}]`),
+		step(3, 3, `"type":"COMMAND_STATUS","status":"DONE","output":"--- FAIL: TestAuth","exit_code":1`),
+		step(4, 4, `"type":"PLANNER_RESPONSE","tool_calls":[{"name":"replace_file_content","args":{"TargetFile":"internal/core/auth.go"}}]`),
+		step(4, 5, `"type":"PLANNER_RESPONSE","tool_calls":[{"name":"replace_file_content","args":{"TargetFile":"internal/core/auth.go"}}]`),
+		step(5, 6, `"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"go test ./internal/core"}}]`),
+		step(6, 7, `"type":"COMMAND_STATUS","status":"DONE","output":"ok","exit_code":0`),
+	}, "\n")
+	res := analyze(t, jsonl, ParseOptions{SourceHint: "antigravity"})
+	if res.Status != StatusVerifiedTDD || res.TestRuns != 2 || res.CodeEdits != 1 {
+		t.Fatalf("the rewritten step's added run is the red phase, and a call listed again is one call; got %+v", res)
+	}
+}
+
+// Audit 4078.7, PR #756 c9633: a repository-relative path stays whole, from
+// the reviewer and from the session; only an absolute path is cut, at the
+// session's working directory when its records say it.
+func TestRelativePathsStayWhole(t *testing.T) {
+	res := NormalizeReview(ReviewResult{Findings: []Finding{{Category: CatTDD, Title: "t", Problem: "p", Path: "./services/api/internal/x.go"}}})
+	if len(res.Findings) != 1 || res.Findings[0].Path != "services/api/internal/x.go" {
+		t.Fatalf("reviewer path: got %+v", res.Findings)
+	}
+	jsonl := `{"type":"assistant","cwd":"/home/u/mono","timestamp":"2026-12-09T08:00:00Z","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"/home/u/mono/services/api/internal/auth.go"}}]}}` + "\n" +
+		`{"type":"user","timestamp":"2026-12-09T08:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"e1","is_error":false,"content":"ok"}]}}` + "\n" +
+		claudeCall("e2", 2, "Edit", `{"file_path":"web/e2e/a.spec.ts"}`, false, "ok")
+	got := analyze(t, jsonl, ParseOptions{})
+	if len(got.CodeFiles) != 1 || got.CodeFiles[0] != "services/api/internal/auth.go" || len(got.TestFiles) != 1 || got.TestFiles[0] != "web/e2e/a.spec.ts" {
+		t.Fatalf("session paths: code=%q test=%q", got.CodeFiles, got.TestFiles)
+	}
+}

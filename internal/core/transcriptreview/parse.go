@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 	"git.jmann.me/claude/waypoint/internal/transcript"
 )
@@ -39,7 +40,6 @@ var (
 	// log prints further down.
 	harnessExitRE     = lazyre.New(`^(?:Exit code:?|Process exited with code)\s+(-?\d+)\b`)
 	syntaxErrorRE     = lazyre.New(`(?i)syntax ?error|unexpected token|expected '[;)}]'`)
-	patchFileRE       = lazyre.New(`(?m)^\*\*\* (?:Update|Add|Delete) File:\s*(.+?)\s*$`)
 	nonZeroFailuresRE = lazyre.New(`(?i)\b[1-9]\d*\s+failed\b|\bfailures?:\s*[1-9]\d*\b`)
 	// testFailLines begin a line a test runner prints for a test that ran and
 	// failed (pytestFailedRE is pytest's, testsumFailedRE wp test's and wp
@@ -74,7 +74,7 @@ func ParseEvents(r io.Reader, opts ParseOptions) ([]Event, error) {
 	p := &streamParser{
 		opts:         opts,
 		pending:      newPendingCalls(),
-		seenAgySteps: map[int]bool{},
+		agyStepCalls: map[int]int{},
 		ocMsgRoles:   map[string]string{},
 	}
 	for {
@@ -136,15 +136,17 @@ type streamParser struct {
 	// Edits and test runs: the first maxHeadEditTest, then a sliding tail of
 	// the latest; omittedCore counts those that slid out of the tail. They are
 	// pointers so a pending result can still settle one wherever it is kept.
-	headCore     []*Event
-	tailCore     []*Event
-	omittedCore  int
-	toolErrors   []Event // bounded sliding tail of failed non-test shell commands
-	headReason   []Event
-	midReason    []Event
-	tailReason   []Event
-	pending      pendingCalls // tool_use_id / call_id -> the call awaiting its result
-	seenAgySteps map[int]bool
+	headCore    []*Event
+	tailCore    []*Event
+	omittedCore int
+	toolErrors  []Event // bounded sliding tail of failed non-test shell commands
+	headReason  []Event
+	midReason   []Event
+	tailReason  []Event
+	pending     pendingCalls // tool_use_id / call_id -> the call awaiting its result
+	// agyStepCalls is how many of a planner step's tool calls are recorded:
+	// Antigravity re-emits a step with its earlier calls and new ones.
+	agyStepCalls map[int]int
 	ocMsgRoles   map[string]string // opencode message_id -> role
 	agyActive    *pendingCall      // the Antigravity command awaiting its COMMAND_STATUS
 	cwd          string            // the session's working directory, when its records say
@@ -391,7 +393,7 @@ func (p *streamParser) parseClaude(env rawEnvelope) {
 			if !inWin {
 				continue
 			}
-			p.recordToolUse("claude", at, b.ID, b.Name, b.Input, false)
+			p.recordToolUse("claude", at, b.ID, b.Name, b.Input)
 		}
 	}
 }
@@ -432,14 +434,16 @@ func (p *streamParser) parseAntigravity(env rawEnvelope) {
 	if !p.inWindow(at) {
 		return
 	}
-	// Antigravity streams step updates with repeated step_index values; deduplicate planner steps.
+	// Antigravity re-emits a planner step under its step_index, with the
+	// calls it listed before and any it added: only the added ones are new,
+	// as the usage parser counts them (agyCallsCounted; audit 4078.6, PR #756
+	// c9630). The step's reasoning is read once.
+	counted, rewritten := 0, false
 	if env.StepIndex != nil && env.Type == "PLANNER_RESPONSE" {
-		if p.seenAgySteps[*env.StepIndex] {
-			return
-		}
-		p.seenAgySteps[*env.StepIndex] = true
+		counted, rewritten = p.agyStepCalls[*env.StepIndex]
+		p.agyStepCalls[*env.StepIndex] = max(counted, len(env.ToolCalls))
 	}
-	if env.Type == "PLANNER_RESPONSE" {
+	if env.Type == "PLANNER_RESPONSE" && !rewritten {
 		if txt := strings.TrimSpace(env.Thinking); txt != "" {
 			p.addReasoning(Event{AtMS: at, Kind: KindReasoning, Text: clipRunes(txt, maxReasoningRunes), Source: "antigravity"})
 		}
@@ -447,9 +451,12 @@ func (p *streamParser) parseAntigravity(env rawEnvelope) {
 			p.addReasoning(Event{AtMS: at, Kind: KindReasoning, Text: clipRunes(resp, maxReasoningRunes), Source: "antigravity"})
 		}
 	}
-	for _, tc := range env.ToolCalls {
+	for i, tc := range env.ToolCalls {
+		if i < counted {
+			continue
+		}
 		rawArgs, _ := json.Marshal(tc.Args)
-		call, shell := p.recordToolUse("antigravity", at, "", tc.Name, rawArgs, true)
+		call, shell := p.recordToolUse("antigravity", at, "", tc.Name, rawArgs)
 		if shell {
 			// Antigravity reports one command at a time, so the next
 			// COMMAND_STATUS is this command's, whatever it did (a write
@@ -485,10 +492,31 @@ func (p *streamParser) parseCodex(env rawEnvelope) {
 		// head of the output says a command ended ("Process running with
 		// session ID …" is one still going).
 		if c, ok := p.pending.take(pl.CallID); ok && pl.CallID != "" {
+			if sid, running := codexRunning(pl.Output); running {
+				// Still running past the yield window: the exit code comes in
+				// a later write_stdin call's output for this session, so the
+				// call waits for that (audit 4078.5, PR #756 c9631).
+				c.id = codexSessionKey(sid)
+				p.pending.add(c)
+				return
+			}
 			p.settle(c, callEnd{failed: outputIndicatesFailure(pl.Output, false), run: testOutcome(headedEnd(pl.Output)),
 				summary: failureSummary(pl.Output, nil), text: pl.Output})
 		}
 		return
+	case "function_call":
+		if pl.Name == "write_stdin" {
+			// A poll of (or input to) a running exec session: its output is
+			// the session's command's, so the call waiting on the session
+			// waits on this one now. It is no command of its own.
+			if sid, ok := codexSessionID(pl.Arguments); ok {
+				if c, ok := p.pending.take(codexSessionKey(sid)); ok && pl.CallID != "" {
+					c.id = pl.CallID
+					p.pending.add(c)
+				}
+			}
+			return
+		}
 	}
 	if !p.inWindow(at) {
 		return
@@ -506,9 +534,47 @@ func (p *streamParser) parseCodex(env rawEnvelope) {
 		}
 	case "function_call", "custom_tool_call":
 		raw := firstNonEmpty(pl.Arguments, pl.Input)
-		p.recordToolUse("codex", at, pl.CallID, pl.Name, json.RawMessage(raw), false)
+		p.recordToolUse("codex", at, pl.CallID, pl.Name, json.RawMessage(raw))
 	}
 }
+
+// codexRunningRE is Codex's header line for an exec session still running
+// when the call yields.
+var codexRunningRE = lazyre.New(`^Process running with session ID (\S+)`)
+
+// codexRunning reads the session id from a Codex output whose header says
+// its command is still running.
+func codexRunning(out string) (string, bool) {
+	for _, line := range harnessHeader(strings.TrimSpace(out)) {
+		if m := codexRunningRE.FindStringSubmatch(strings.TrimSpace(line)); m != nil {
+			return m[1], true
+		}
+	}
+	return "", false
+}
+
+// codexSessionID is the session_id a write_stdin call names.
+func codexSessionID(args string) (string, bool) {
+	var a struct {
+		SessionID json.RawMessage `json:"session_id"`
+	}
+	if json.Unmarshal([]byte(args), &a) != nil || len(a.SessionID) == 0 {
+		return "", false
+	}
+	var s string
+	if json.Unmarshal(a.SessionID, &s) == nil {
+		return s, s != ""
+	}
+	var n json.Number
+	if json.Unmarshal(a.SessionID, &n) == nil {
+		return n.String(), true
+	}
+	return "", false
+}
+
+// codexSessionKey is the pending-call key of a call waiting on a running
+// exec session; no call_id takes this form.
+func codexSessionKey(sid string) string { return "\x00codex-session:" + sid }
 
 type openCodeMessage struct {
 	Role string `json:"role"`
@@ -569,7 +635,7 @@ func (p *streamParser) parseOpenCode(env rawEnvelope) {
 		}
 		// OpenCode keeps a tool call and its result in one part, so the
 		// failure is settled here, plain shell commands included (PR #756).
-		call, _ := p.recordToolUse("opencode", at, "", part.Tool, part.State.Input, false)
+		call, _ := p.recordToolUse("opencode", at, "", part.Tool, part.State.Input)
 		outText := strings.TrimSpace(firstNonEmpty(part.State.Error, part.State.Output))
 		if st := strings.ToLower(strings.TrimSpace(part.State.Status)); st == "pending" || st == "running" {
 			// A part saved before its tool finished holds no result.
@@ -594,17 +660,8 @@ func (p *streamParser) parseOpenCode(env rawEnvelope) {
 // without is the caller's to settle from the result it holds (Antigravity's
 // next COMMAND_STATUS, OpenCode's part). Every kind of call, a shell write
 // included, is settled the one way, by settle (audit 4051.1).
-func (p *streamParser) recordToolUse(source string, atMS int64, callID, toolName string, rawInput json.RawMessage, unquoteAgy bool) (call *pendingCall, shell bool) {
-	norm := strings.ToLower(strings.TrimSpace(toolName))
-	var input map[string]any
-	_ = json.Unmarshal(rawInput, &input)
-	getStr := func(keys ...string) string {
-		s := stringField(input, keys...)
-		if unquoteAgy {
-			s = unquoteAgyArg(s)
-		}
-		return s
-	}
+func (p *streamParser) recordToolUse(source string, atMS int64, callID, toolName string, rawInput json.RawMessage) (call *pendingCall, shell bool) {
+	name, input := canonicalCall(source, toolName, rawInput)
 	var core []*Event
 	pend := func(c *pendingCall) *pendingCall {
 		if c == nil || len(c.core) == 0 && c.cmd == nil {
@@ -617,44 +674,22 @@ func (p *streamParser) recordToolUse(source string, atMS int64, callID, toolName
 		return c
 	}
 
-	// 1. Patch / multi-file edit tools (e.g. Codex apply_patch).
-	if norm == "apply_patch" {
-		patchText := getStr("patch", "input")
-		if patchText == "" && len(rawInput) > 0 {
-			var decoded string
-			if json.Unmarshal(rawInput, &decoded) == nil {
-				patchText = decoded
-			} else {
-				patchText = strings.Trim(string(rawInput), `"`)
-			}
-		}
-		for _, m := range patchFileRE.FindAllStringSubmatch(patchText, -1) {
-			if f := normalizePath(m[1]); f != "" {
+	switch name {
+	case harness.ToolEdit, harness.ToolWrite, harness.ToolMultiEdit, harness.ToolNotebookEdit:
+		for _, raw := range editPaths(input) {
+			if f := p.repoPath(raw); f != "" {
 				if e := p.addCore(Event{AtMS: atMS, Kind: KindEdit, File: f, FileKind: classifyFile(f), Source: source}); e != nil {
 					core = append(core, e)
 				}
 			}
 		}
 		return pend(&pendingCall{core: core}), false
-	}
-
-	// 2. File editing / writing tools across harnesses.
-	if isEditTool(norm) {
-		f := normalizePath(getStr("file_path", "filePath", "path", "Path", "TargetFile", "target_file", "notebook_path"))
-		if f == "" {
-			return nil, false
-		}
-		if e := p.addCore(Event{AtMS: atMS, Kind: KindEdit, File: f, FileKind: classifyFile(f), Source: source}); e != nil {
-			core = append(core, e)
-		}
-		return pend(&pendingCall{core: core}), false
-	}
-
-	// 3. Shell / command execution tools across harnesses.
-	if !isShellTool(norm) {
+	case harness.ToolBash:
+	default:
 		return nil, false
 	}
-	command := strings.TrimSpace(getStr("command", "CommandLine", "cmd"))
+	command, _ := input["command"].(string)
+	command = strings.TrimSpace(command)
 	if command == "" {
 		return nil, true
 	}
@@ -708,7 +743,7 @@ func (p *streamParser) shellWrites(command string) []shellWrite {
 		}
 		out = append(out, shellWrite{file, kind})
 	}
-	if f, k, ok := gitCodeMutation(command); ok {
+	if f, k, ok := p.gitCodeMutation(command); ok {
 		add(f, k)
 	}
 	cwd := transcript.ShellPosixDir(strings.TrimSpace(p.cwd))
@@ -727,8 +762,107 @@ func (p *streamParser) shellWrites(command string) []shellWrite {
 		if !ok {
 			rel = f
 		}
-		rel = normalizePath(rel)
+		rel = relPath(rel)
 		add(rel, classifyFile(rel))
+	}
+	return out
+}
+
+// canonicalCall is a tool call as Waypoint's guard reads it: the shared
+// per-harness normalizer (harness.NormalizeTool) gives its canonical tool
+// name (Bash, Edit, Write, …) and input (command, file_path, file_paths,
+// run_in_background), whatever shape the harness wrote it in: a Codex argv
+// command (["bash","-lc","go test ./..."]), apply_patch run as a command or
+// as its own tool, Antigravity's CommandLine and TargetFile. This parser
+// keeps no tool-name or argument-key lists of its own (audit 4078.1, PR #756
+// c9629); OpenCode, which the normalizer doesn't read, is mapped by
+// openCodeCall the same way.
+func canonicalCall(source, toolName string, raw json.RawMessage) (string, map[string]any) {
+	raw = bytes.TrimSpace(raw)
+	switch source {
+	case "opencode":
+		return openCodeCall(toolName, raw)
+	case "antigravity":
+		raw = unquoteAgyArgs(raw)
+	}
+	if len(raw) > 0 && raw[0] != '{' {
+		// Codex's custom apply_patch tool carries the patch itself.
+		var s string
+		if json.Unmarshal(raw, &s) != nil {
+			s = string(raw)
+		}
+		raw, _ = json.Marshal(map[string]string{"input": s})
+	}
+	name, args := harness.NormalizeTool(source, toolName, raw)
+	var input map[string]any
+	_ = json.Unmarshal(args, &input)
+	return name, input
+}
+
+// openCodeCall maps OpenCode's tools (bash, edit, multiedit, write, patch)
+// and their filePath to the canonical names and input.
+func openCodeCall(toolName string, raw json.RawMessage) (string, map[string]any) {
+	var in map[string]any
+	_ = json.Unmarshal(raw, &in)
+	str := func(k string) string { s, _ := in[k].(string); return s }
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "bash":
+		return harness.ToolBash, map[string]any{"command": str("command")}
+	case "edit", "multiedit":
+		return harness.ToolEdit, map[string]any{"file_path": firstNonEmpty(str("filePath"), str("file_path"))}
+	case "write":
+		return harness.ToolWrite, map[string]any{"file_path": firstNonEmpty(str("filePath"), str("file_path"))}
+	case "patch", "apply_patch":
+		var paths []any
+		if f := firstNonEmpty(str("filePath"), str("file_path")); f != "" {
+			paths = append(paths, f)
+		}
+		for _, f := range harness.ExtractPatchPaths(firstNonEmpty(str("patchText"), str("patch"), str("input"))) {
+			paths = append(paths, f)
+		}
+		return harness.ToolEdit, map[string]any{"file_paths": paths}
+	}
+	return toolName, in
+}
+
+// editPaths is the files a canonical edit call names: file_paths when it
+// names several (a patch), else file_path or notebook_path.
+func editPaths(input map[string]any) []string {
+	var out []string
+	if list, ok := input["file_paths"].([]any); ok {
+		for _, v := range list {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" && !slices.Contains(out, s) {
+				out = append(out, s)
+			}
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	for _, k := range []string{"file_path", "notebook_path"} {
+		if s, ok := input[k].(string); ok && strings.TrimSpace(s) != "" {
+			return []string{s}
+		}
+	}
+	return nil
+}
+
+// unquoteAgyArgs decodes the JSON-string-encoded values Antigravity's
+// transcript logger writes for a call's arguments, before the normalizer
+// reads them.
+func unquoteAgyArgs(raw json.RawMessage) json.RawMessage {
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return raw
+	}
+	for k, v := range m {
+		if s, ok := v.(string); ok {
+			m[k] = unquoteAgyArg(s)
+		}
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return raw
 	}
 	return out
 }
@@ -854,25 +988,6 @@ func (p *streamParser) settle(c *pendingCall, end callEnd) {
 		ev.Text = clipRunes(strings.TrimSpace(end.text), maxErrorRunes)
 		p.addToolError(ev)
 	}
-}
-
-func isEditTool(norm string) bool {
-	switch norm {
-	case "edit", "write", "multiedit", "notebookedit",
-		"edit_file", "write_file", "write_to_file",
-		"replace_file_content", "multi_replace_file_content",
-		"create_file", "patch":
-		return true
-	}
-	return false
-}
-
-func isShellTool(norm string) bool {
-	switch norm {
-	case "bash", "run_command", "exec_command", "shell", "shell_command", "terminal":
-		return true
-	}
-	return false
 }
 
 // isTestCommand reports whether any command segment in cmd invokes a test
@@ -1212,7 +1327,7 @@ func lastExitCode(out string) (int, bool) {
 // -- FILE), which the shell-write recogniser doesn't count as writes, so
 // revert->fail->restore->pass verification counts as a code edit after a red
 // test run (WP-1936, audit 3780.4).
-func gitCodeMutation(cmd string) (file, fileKind string, ok bool) {
+func (p *streamParser) gitCodeMutation(cmd string) (file, fileKind string, ok bool) {
 	for _, toks := range shellWords(cmd) {
 		toks = transcript.StripParsed(toks)
 		if len(toks) < 2 || path.Base(toks[0]) != "git" {
@@ -1224,7 +1339,7 @@ func gitCodeMutation(cmd string) (file, fileKind string, ok bool) {
 		if toks[1] == "restore" {
 			for _, t := range toks[2:] {
 				if !strings.HasPrefix(t, "-") && t != "--" {
-					target := normalizePath(t)
+					target := p.repoPath(t)
 					return target, classifyFile(target), true
 				}
 			}
@@ -1233,7 +1348,7 @@ func gitCodeMutation(cmd string) (file, fileKind string, ok bool) {
 		if len(toks) >= 3 && toks[1] == "checkout" && slicesContains(toks[2:], "--") {
 			for idx, t := range toks[2:] {
 				if t == "--" && idx+3 < len(toks) {
-					target := normalizePath(toks[idx+3])
+					target := p.repoPath(toks[idx+3])
 					return target, classifyFile(target), true
 				}
 			}
@@ -1312,28 +1427,40 @@ func classifyFile(p string) string {
 	return "code"
 }
 
-func normalizePath(p string) string {
+// relPath is a path a session or reviewer names, as a repository path. A
+// relative path is the repository's own and stays whole (services/api/
+// internal/x.go is not internal/x.go: audit 4078.7, PR #756 c9633). Only an
+// absolute path outside a known working directory is cut, at the first
+// top-level directory a repository of this kind has.
+func relPath(p string) string {
 	p = strings.TrimSpace(strings.ReplaceAll(p, `\`, "/"))
 	if p == "" {
 		return ""
+	}
+	if !strings.HasPrefix(p, "/") {
+		for strings.HasPrefix(p, "./") {
+			p = p[2:]
+		}
+		return p
 	}
 	for _, marker := range []string{"/internal/", "/cmd/", "/web/", "/e2e/", "/docs/", "/pkg/", "/scripts/"} {
 		if idx := strings.Index(p, marker); idx >= 0 {
 			return strings.TrimPrefix(p[idx:], "/")
 		}
 	}
-	return strings.TrimPrefix(p, "./")
+	return p
 }
 
-func stringField(m map[string]any, keys ...string) string {
-	for _, k := range keys {
-		if v, ok := m[k]; ok {
-			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-				return s
-			}
+// repoPath is relPath, with an absolute path under the session's working
+// directory cut to the part below it.
+func (p *streamParser) repoPath(f string) string {
+	f = strings.TrimSpace(strings.ReplaceAll(f, `\`, "/"))
+	if cwd := strings.TrimSuffix(transcript.ShellPosixDir(strings.TrimSpace(p.cwd)), "/"); strings.HasPrefix(cwd, "/") {
+		if rel, ok := strings.CutPrefix(f, path.Clean(cwd)+"/"); ok {
+			f = rel
 		}
 	}
-	return ""
+	return relPath(f)
 }
 
 func extractContentText(raw json.RawMessage) string {
