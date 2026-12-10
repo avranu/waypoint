@@ -2,8 +2,10 @@ package core
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -242,7 +244,7 @@ func TestTaskSummaryFilesAsksAfterAutopilotReviewPrompt(t *testing.T) {
 	te.setClock(te.clockNow().Add(time.Minute))
 	if _, err := te.s.SessionHook(te.ctx, te.ag, []HookEvent{
 		hook("box", te.cli, "Stop", func(h *HookEvent) {
-			h.LastMessage = "Fixed two findings.\n\nWaiting on you:\n- Rotate the forge token before Friday"
+			h.LastMessage = "Fixed two findings.\n\nDecisions needed:\n- Rotate the forge token before Friday"
 		}),
 	}); err != nil {
 		t.Fatal(err)
@@ -268,21 +270,7 @@ func TestTaskSummaryFilesAsksAfterAutopilotReviewPrompt(t *testing.T) {
 // waits on a person still files, once; a subagent's Stop in the round files
 // nothing.
 func TestReviewRoundStopFilesItsAsks(t *testing.T) {
-	a := reviewAPEnv(t)
-	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude"})
-	a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Second", Agent: "claude"})
-	a.finish(first.Key)
-	a.linkPR(first.ID, 7, "aaa")
-	a.stopWith("Shipped.")
-	id := a.step().reviewID.Int64
-	a.tick(61 * time.Second)
-	text := reviewPromptText(first.Key, DefaultReviewPrompt)
-	a.record(TypedReview, text)
-	a.prompt(pasted(text))
-	if r := a.round(id); r.state != RoundRunning {
-		t.Fatalf("setup: the typed review didn't start its round: %+v", r)
-	}
-	a.jobDone(1, AutopilotJobResult{Outcome: "reviewing"})
+	a := startedReviewRound(t)
 	autoCount := func() int {
 		t.Helper()
 		var n int
@@ -325,6 +313,87 @@ func TestReviewRoundStopFilesItsAsks(t *testing.T) {
 	a.stopWith(report)
 	if n := autoCount(); n != 1 {
 		t.Fatalf("a later review Stop repeating the list filed again: %d requests, want 1", n)
+	}
+}
+
+// startedReviewRound finishes a task whose summary is "Shipped." and starts
+// autopilot's typed review of it in the task's session.
+func startedReviewRound(t *testing.T) *apEnv {
+	t.Helper()
+	a := reviewAPEnv(t)
+	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude"})
+	a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Second", Agent: "claude"})
+	a.finish(first.Key)
+	a.linkPR(first.ID, 7, "aaa")
+	a.stopWith("Shipped.")
+	id := a.step().reviewID.Int64
+	a.tick(61 * time.Second)
+	text := reviewPromptText(first.Key, DefaultReviewPrompt)
+	a.record(TypedReview, text)
+	a.prompt(pasted(text))
+	if r := a.round(id); r.state != RoundRunning {
+		t.Fatalf("setup: the typed review didn't start its round: %+v", r)
+	}
+	a.jobDone(1, AutopilotJobResult{Outcome: "reviewing"})
+	return a
+}
+
+// Audit 4118.2: a review Stop that lists asks and ends on another question
+// files one request holding all of them.
+func TestReviewRoundStopFilesListedAsksWithItsClosingQuestion(t *testing.T) {
+	a := startedReviewRound(t)
+	a.setClock(a.clockNow().Add(10 * time.Second))
+	a.stopWith("Decisions needed:\n- Rotate the forge token\n- The deploy window\n\nShould I also bump the Go version?")
+	rows, err := a.s.db.R.Query(`SELECT payload FROM requests WHERE source = ?`, requestAuto)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payloads []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			t.Fatal(err)
+		}
+		payloads = append(payloads, p)
+	}
+	rows.Close()
+	if len(payloads) != 1 {
+		t.Fatalf("the Stop filed %d auto requests, want 1", len(payloads))
+	}
+	var p requestPayload
+	if err := json.Unmarshal([]byte(payloads[0]), &p); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, q := range p.Questions {
+		got = append(got, q.Question)
+	}
+	for _, want := range []string{"Go version", "forge token", "deploy window"} {
+		if !slices.ContainsFunc(got, func(q string) bool { return strings.Contains(q, want) }) {
+			t.Fatalf("the request's questions %q miss %q", got, want)
+		}
+	}
+}
+
+// Audit 4118.1: a later Stop of the agent's own that repeats the asks keeps
+// the summary's asks and its request, as before the review's asks filed.
+func TestTaskSummaryKeepsAsksWhenALaterStopRepeatsThem(t *testing.T) {
+	te := newTaskEnv(t, "")
+	msg := "Shipped.\n\nDecisions needed:\n- Rotate the forge token before Friday\n- The production deploy window"
+	stopWithSummary(t, te, msg)
+	te.setClock(te.clockNow().Add(time.Minute))
+	if _, err := te.s.SessionHook(te.ctx, te.ag, []HookEvent{hook("box", te.cli, "Stop", func(h *HookEvent) { h.LastMessage = msg })}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := te.s.TaskSummaries(te.ctx, te.admin, TaskSummaryQuery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Summaries) != 1 {
+		t.Fatalf("summaries = %d, want 1", len(page.Summaries))
+	}
+	if ts := page.Summaries[0]; len(ts.Asks) == 0 || ts.Request == "" {
+		t.Fatalf("the repeated Stop emptied the summary's asks or request: asks %q, request %q", ts.Asks, ts.Request)
 	}
 }
 

@@ -60,8 +60,8 @@ func (s *Service) recordTaskSummary(ctx context.Context, t *tx, actor *Actor, x 
 	if prompted, err := s.promptedAfterDone(ctx, t, x.ID, run); err != nil || prompted {
 		return err
 	}
-	var doneIssue int64
-	if err := t.QueryRowContext(ctx, `SELECT issue_id FROM agent_runs WHERE id = ?`, run).Scan(&doneIssue); err != nil {
+	var doneIssue, doneAt int64
+	if err := t.QueryRowContext(ctx, `SELECT issue_id, coalesce(ended_at, 0) FROM agent_runs WHERE id = ?`, run).Scan(&doneIssue, &doneAt); err != nil {
 		return err
 	}
 	// The Stops of an adversarial review are its report, kept in the work
@@ -73,7 +73,7 @@ func (s *Service) recordTaskSummary(ctx context.Context, t *tx, actor *Actor, x 
 		if err != nil || len(asks) == 0 {
 			return err
 		}
-		_, err = s.fileTurnAsks(ctx, t, actor, x, ev, key, asks, at)
+		_, err = s.fileTurnAsks(ctx, t, actor, x, ev, key, asks, doneAt, at)
 		return err
 	}
 	var id int64
@@ -118,7 +118,7 @@ func (s *Service) recordTaskSummary(ctx context.Context, t *tx, actor *Actor, x 
 	if len(asks) == 0 || reqID.Valid {
 		return nil
 	}
-	reqFiled, err := s.fileTurnAsks(ctx, t, actor, x, ev, key, asks, at)
+	reqFiled, err := s.fileTurnAsks(ctx, t, actor, x, ev, key, asks, doneAt, at)
 	if err != nil || reqFiled == 0 {
 		return err
 	}
@@ -127,22 +127,89 @@ func (s *Service) recordTaskSummary(ctx context.Context, t *tx, actor *Actor, x 
 }
 
 // fileTurnAsks files asks a Stop's message says wait on a person, unless
-// the turn is no person's (nonHumanTurn). It returns the request that holds
-// them: the auto request this Stop filed already (its trailing question),
-// the one it files now, or 0 when it files none.
-func (s *Service) fileTurnAsks(ctx context.Context, t *tx, actor *Actor, x *AgentSession, ev *HookEvent, key string, asks []string, at int64) (int64, error) {
+// the turn is no person's (nonHumanTurn) or an auto request since the task
+// ended (since) holds them already: a review's later Stops repeat the list
+// its first one filed. It returns the request that holds them: the auto
+// request this Stop filed already (its trailing question), which takes the
+// other asks as further questions, the one it files now, or 0 when it files
+// none.
+func (s *Service) fileTurnAsks(ctx context.Context, t *tx, actor *Actor, x *AgentSession, ev *HookEvent, key string, asks []string, since, at int64) (int64, error) {
+	asks, err := notYetAsked(ctx, t, x.ID, asks, since)
+	if err != nil {
+		return 0, err
+	}
 	var same int64
 	if err := t.QueryRowContext(ctx, `SELECT coalesce(max(id), 0) FROM requests WHERE session_id = ? AND source = ? AND created_at = ?`, x.ID, requestAuto, at).Scan(&same); err != nil {
 		return 0, err
 	}
 	if same != 0 {
-		return same, nil
+		return same, addAutoQuestions(ctx, t, same, asks)
+	}
+	if len(asks) == 0 {
+		return 0, nil
 	}
 	skip, err := s.nonHumanTurn(ctx, t, x, ev, at)
 	if err != nil || skip {
 		return 0, err
 	}
 	return s.fileSummaryAsks(ctx, t, actor, x, key, asks, at)
+}
+
+// notYetAsked is asks less those an auto request of the session since since
+// holds as a question. An auto request's body quotes the message it came
+// from, so only its questions say what it asked.
+func notYetAsked(ctx context.Context, t *tx, session int64, asks []string, since int64) ([]string, error) {
+	rows, err := t.QueryContext(ctx, `SELECT payload FROM requests WHERE session_id = ? AND source = ? AND created_at >= ?`, session, requestAuto, since)
+	if err != nil {
+		return nil, err
+	}
+	var asked []string
+	for rows.Next() {
+		var payload string
+		if err := rows.Scan(&payload); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		var p requestPayload
+		if json.Unmarshal([]byte(payload), &p) == nil {
+			for _, q := range p.Questions {
+				asked = append(asked, q.Question)
+			}
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(slices.Clone(asks), func(a string) bool { return askCovered(a, asked) }), nil
+}
+
+// addAutoQuestions adds asks to the auto request this Stop filed for its
+// trailing question, as many as a request holds.
+func addAutoQuestions(ctx context.Context, t *tx, id int64, asks []string) error {
+	if len(asks) == 0 {
+		return nil
+	}
+	var payload string
+	if err := t.QueryRowContext(ctx, `SELECT payload FROM requests WHERE id = ?`, id).Scan(&payload); err != nil {
+		return err
+	}
+	var p requestPayload
+	if err := json.Unmarshal([]byte(payload), &p); err != nil {
+		return err
+	}
+	for _, a := range asks {
+		if len(p.Questions) >= maxRequestQuestions {
+			break
+		}
+		p.Questions = append(p.Questions, Question{Question: excerpt(a, 300)})
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	_, err = t.ExecContext(ctx, `UPDATE requests SET payload = ? WHERE id = ?`, string(raw), id)
+	return err
 }
 
 // fileSummaryAsks files the summary's unfiled asks as one auto request: a
@@ -262,29 +329,20 @@ func (s *Service) unfiledAsks(ctx context.Context, q queryer, x *AgentSession, m
 	if len(asks) == 0 {
 		return []string{}, nil
 	}
-	// An auto request's body quotes the message it came from, so it says
-	// nothing about what was asked; its questions do (a review's later Stops
-	// repeat the list the first one filed).
-	rows, err := q.QueryContext(ctx, `SELECT title, CASE WHEN source = ? THEN '' ELSE body END, CASE WHEN source = ? THEN payload ELSE '' END FROM requests WHERE session_id = ? ORDER BY id DESC LIMIT 200`, requestAuto, requestAuto, x.ID)
+	rows, err := q.QueryContext(ctx, `SELECT title, CASE WHEN source = ? THEN '' ELSE body END FROM requests WHERE session_id = ? ORDER BY id DESC LIMIT 200`, requestAuto, x.ID)
 	if err != nil {
 		return nil, err
 	}
 	var filed []string
 	for rows.Next() {
-		var title, body, payload string
-		if err := rows.Scan(&title, &body, &payload); err != nil {
+		var title, body string
+		if err := rows.Scan(&title, &body); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		filed = append(filed, title)
 		if body != "" {
 			filed = append(filed, excerpt(body, 600))
-		}
-		var p requestPayload
-		if payload != "" && json.Unmarshal([]byte(payload), &p) == nil {
-			for _, qu := range p.Questions {
-				filed = append(filed, qu.Question)
-			}
 		}
 	}
 	rows.Close()
