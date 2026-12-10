@@ -283,7 +283,7 @@ func TestParseEvents_OpenCodeIgnoresUserPromptAndSupportsWrapperTestCommands(t *
 		`{"type":"opencode_part","id":"p1","message_id":"m1","time_created":1765267200000,"data":{"type":"text","text":"Please verify it fails without the fix"}}`,
 		`{"type":"opencode_message","id":"m2","time_created":1765267201000,"data":{"role":"assistant"}}`,
 		`{"type":"opencode_part","id":"p2","message_id":"m2","time_created":1765267201000,"data":{"type":"tool","tool":"edit","state":{"status":"completed","input":{"filePath":"internal/core/a.go"}}}}`,
-		`{"type":"opencode_part","id":"p3","message_id":"m2","time_created":1765267202000,"data":{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"wp slot run tests"},"output":"PASS"}}}`,
+		`{"type":"opencode_part","id":"p3","message_id":"m2","time_created":1765267202000,"data":{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"wp slot run tests -- go test ./internal/core"},"output":"PASS"}}}`,
 	}, "\n")
 	ev, err := ParseEvents(strings.NewReader(oc), ParseOptions{SourceHint: "opencode"})
 	if err != nil {
@@ -294,7 +294,7 @@ func TestParseEvents_OpenCodeIgnoresUserPromptAndSupportsWrapperTestCommands(t *
 		t.Fatalf("user prompt text must not set ConsideredFailureMode; got %+v", res)
 	}
 	if res.TestRuns != 1 || res.Status != StatusNoRedPhase {
-		t.Fatalf("wp slot run tests must be detected as a test run; got %+v", res)
+		t.Fatalf("wp slot run tests -- go test must be detected as a test run; got %+v", res)
 	}
 }
 
@@ -354,7 +354,7 @@ func TestIsTestCommand_WrappersAndHeredoc(t *testing.T) {
 		"make -j4 check",
 		"npm --prefix web test",
 		"bash -c \"go test ./internal/core\"",
-		"wp slot run tests",
+		"wp slot run tests -- go test ./...",
 		"wp testsum -- ./internal/core",
 	} {
 		if !isTestCommand(cmd) {

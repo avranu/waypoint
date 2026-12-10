@@ -79,3 +79,32 @@ func TestGitCodeMutationPastWrappers(t *testing.T) {
 		}
 	}
 }
+
+// Audit 4051.3: wp slot run is a test run only when the command it runs
+// after "--" is one; the slot's name says nothing (agents run builds and
+// other heavy commands in the tests slot), and with no "--" it runs nothing.
+// wp testsum runs tests, unless all it does is summarize output it reads.
+func TestWrapperIsATestRunOnlyByWhatItRuns(t *testing.T) {
+	for cmd, want := range map[string]bool{
+		`wp slot run tests -- go build ./...`:               false,
+		`wp slot run tests -- npm run build`:                false,
+		`wp slot run tests --all -- golangci-lint run`:      false,
+		`wp slot run check -- make lint`:                    false,
+		`wp slot run tests`:                                 false,
+		`wp slot run tests -- go test ./internal/core`:      true,
+		`wp slot run tests --all -- go test ./...`:          true,
+		`wp slot run tests -n 2 -- bash -c 'go test ./...'`: true,
+		`wp slot run tests --keep-env TOKEN -- pytest -q`:   true,
+		`wp testsum -- go test ./...`:                       true,
+		`wp testsum --format go -- go test ./...`:           true,
+		`wp testsum ./scripts/check.sh`:                     true,
+		`go test -json ./... 2>&1 | wp testsum -`:           true,
+		`wp testsum -`:                 false,
+		`wp testsum --format pytest -`: false,
+		`wp testsum`:                   false,
+	} {
+		if got := isTestCommand(cmd); got != want {
+			t.Errorf("isTestCommand(%q) = %v, want %v", cmd, got, want)
+		}
+	}
+}

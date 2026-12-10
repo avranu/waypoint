@@ -928,22 +928,18 @@ func isTestWords(words []string, depth int) bool {
 	case "wp":
 		if len(rest) > 0 {
 			switch rest[0] {
-			case "test", "testsum":
+			case "test":
 				return true
+			case "testsum":
+				return testsumRuns(rest[1:])
 			case "slot":
-				// `wp slot run tests ...` or `wp slot run ... -- go test ...`
+				// wp slot run NAME -- CMD runs CMD, and only that says whether
+				// it is a test run: the slot's name doesn't (agents run builds
+				// in the tests slot), and with no "--" it runs nothing (audit
+				// 4051.3). The words after -- are the command as given.
 				if len(rest) >= 2 && rest[1] == "run" {
-					for _, tok := range rest[2:] {
-						low := strings.ToLower(tok)
-						if low == "tests" || low == "test" || low == "check" || low == "e2e" {
-							return true
-						}
-					}
 					if idx := indexOf(rest, "--"); idx >= 0 && idx+1 < len(rest) && depth < 2 {
-						// The words after -- are the command as given.
-						if isTestWords(rest[idx+1:], depth+1) {
-							return true
-						}
+						return isTestWords(rest[idx+1:], depth+1)
 					}
 				}
 			}
@@ -971,6 +967,18 @@ func isTestWords(words []string, depth int) bool {
 		}
 	}
 	return false
+}
+
+// testsumRuns reports whether wp testsum's arguments give it a command to
+// run (wp testsum [FLAGS] [--] CMD…), which is a test suite by what wp
+// testsum is for. With none, or "-", it only summarizes output it reads, and
+// the run that made the output, if any, is a command of its own.
+func testsumRuns(args []string) bool {
+	cmd := firstPositionalArg(args, map[string]bool{"--format": true, "--repeat": true, "--base": true, "--keep-env": true})
+	if i := indexOf(args, "--"); i >= 0 {
+		return i+1 < len(args)
+	}
+	return cmd != "" && cmd != "-"
 }
 
 func firstPositionalArg(args []string, valueFlags map[string]bool) string {
