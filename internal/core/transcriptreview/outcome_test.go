@@ -339,9 +339,13 @@ func TestSyntaxErrorIsNeverARedPhase(t *testing.T) {
 	for name, failure := range map[string]string{
 		"go test file":         "internal/core/auth_test.go:12:3: syntax error: unexpected }",
 		"go production file":   "internal/core/auth.go:12:3: syntax error: unexpected }",
-		"python test file":     `File "tests/test_auth.py", line 3` + "\nSyntaxError: invalid syntax",
-		"python production":    `File "app/auth.py", line 3` + "\nSyntaxError: invalid syntax",
-		"js production module": "src/auth.js: Unexpected token (3:4)",
+		"go test text output":  "# internal/core\ninternal/core/auth_test.go:12:3: syntax error: unexpected }\nFAIL\tinternal/core [build failed]\nFAIL",
+		"go vet parse error":   "# internal/core\nvet: internal/core/auth_test.go:12:3: expected ';', found 'IDENT' x\nFAIL\tinternal/core [build failed]",
+		"wp testsum go build":  "FAIL: 1 failed, 0 passed, 0 skipped in 0.0s (1 packages)\n--- internal/core (package)\n  at auth_test.go:12\n  # internal/core\n  internal/core/auth_test.go:12:3: syntax error: unexpected }",
+		"python test file":     "==================================== ERRORS ====================================\n_____________ ERROR collecting tests/test_auth.py _____________\nE     File \"/repo/tests/test_auth.py\", line 3\nE   SyntaxError: invalid syntax\n!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!",
+		"python production":    "_____________ ERROR collecting tests/test_auth.py _____________\napp/auth.py:3: in <module>\nE     File \"/repo/app/auth.py\", line 3\nE   SyntaxError: invalid syntax\nERROR tests/test_auth.py",
+		"python unittest":      "ERROR: test_auth (unittest.loader._FailedTest.test_auth)\nImportError: Failed to import test module: test_auth\n  File \"/repo/app/auth.py\", line 3\nSyntaxError: invalid syntax",
+		"js production module": " FAIL  src/auth.test.js\n  ● Test suite failed to run\n\n    SyntaxError: /repo/src/auth.js: Unexpected token (3:4)",
 	} {
 		t.Run(name, func(t *testing.T) {
 			res := analyze(t, claudeCall("e1", 0, "Edit", editTest, false, "ok")+
@@ -360,6 +364,14 @@ func TestSyntaxErrorIsNeverARedPhase(t *testing.T) {
 		"go test wanting a syntax error":           "--- FAIL: TestParse (0.00s)\n    parse_test.go:12: want a syntax error, got nil\nFAIL",
 		"pytest failing on a sqlite syntax error":  "E   sqlite3.OperationalError: near \"FROM\": syntax error\nFAILED tests/test_q.py::test_bad_query - sqlite3.OperationalError: near \"FROM\": syntax error\n==== 1 failed in 0.10s ====",
 		"a log line before a failing test":         "2026/12/10 app.go:40: syntax error in config, using defaults\n--- FAIL: TestDefaults (0.00s)\nFAIL",
+		// Audit 4036.1: what says no test ran is a compiler's or runner's own
+		// word, never a known failure line missing. wp test / wp testsum
+		// print no `--- FAIL:`, and a runner not read here prints its own.
+		"wp testsum failing on a sqlite syntax error": "FAIL: 1 failed, 0 passed, 0 skipped in 0.1s (1 packages)\n--- internal/core.TestRejectsBadQuery\n  at q_test.go:12\n  q_test.go:12: near \"FROM\": syntax error",
+		"wp testsum wanting a syntax error":           "FAIL: 1 failed, 2 passed, 0 skipped in 0.1s (1 packages)\n--- internal/core.TestParse\n  at parse_test.go:12\n  parse_test.go:12: want a syntax error, got nil",
+		"wp testsum pytest failure":                   "FAIL: 1 failed, 0 passed, 0 skipped in 0.1s (1 files)\n--- tests/test_q.py::test_bad_query\n  at tests/test_q.py:9\n  sqlite3.OperationalError: near \"FROM\": syntax error",
+		"an unread runner's failure":                  "Failures:\n  1) Parser rejects bad input\n     Failure/Error: expect(parse(\"x(\")).to raise_error(SyntaxError)\n1 example, 1 failure",
+		"a syntax error with no compiler position":    "panic: syntax error in fixture\nexit status 2",
 	} {
 		t.Run(name+" is red", func(t *testing.T) {
 			res := analyze(t, claudeCall("e1", 0, "Edit", editTest, false, "ok")+
@@ -378,6 +390,46 @@ func TestSyntaxErrorIsNeverARedPhase(t *testing.T) {
 			claudeCall("t2", 3, "Bash", bashInput("go test ./internal/core"), false, "ok"), ParseOptions{})
 		if res.Status != StatusVerifiedTDD {
 			t.Fatalf("calling a not-yet-written symbol is the usual red phase; got %+v", res)
+		}
+	})
+}
+
+// PR #756 c9567: a shell call that writes files and runs the tests waits for
+// its result as one call, the way every other call does, and every harness
+// settles it the same way: the write stands (a failure is the tests'), and
+// the run takes the outcome the result shows.
+func TestWriteAndTestInOneCallSettleTogether(t *testing.T) {
+	const cmd = "cat > internal/core/auth_test.go <<'EOF'\npackage core\nEOF\ngo test ./internal/core"
+	fix := claudeCall("e2", 2, "Edit", editCode, false, "ok") +
+		claudeCall("t2", 3, "Bash", bashInput("go test ./internal/core"), false, "ok")
+	for name, c := range map[string]struct {
+		isErr          bool
+		result         string
+		want           string
+		failed, unsure int
+	}{
+		"ran and failed": {true, "Exit code 1\n--- FAIL: TestAuth (0.00s)\nFAIL", StatusVerifiedTDD, 1, 0},
+		"refused":        {true, "PreToolUse:Bash hook error: blocked", StatusUnavailable, 0, 1},
+	} {
+		t.Run("claude "+name, func(t *testing.T) {
+			ev, err := ParseEvents(strings.NewReader(claudeCall("t1", 1, "Bash", bashInput(cmd), c.isErr, c.result)+fix), ParseOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := AnalyzeTDD(ev)
+			if res.Status != c.want || res.TestEdits != 1 || res.FailedTestRuns != c.failed || res.UnsettledTestRuns != c.unsure {
+				t.Fatalf("got %+v", res)
+			}
+		})
+	}
+	t.Run("opencode ran and failed", func(t *testing.T) {
+		jsonl := strings.Join([]string{
+			`{"type":"opencode_part","time_created":1765267201000,"data":{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":` + jsonString(cmd) + `},"output":"--- FAIL: TestAuth (0.00s)\nFAIL","metadata":{"exit":1}}}}`,
+			`{"type":"opencode_part","time_created":1765267202000,"data":{"type":"tool","tool":"edit","state":{"status":"completed","input":{"filePath":"internal/core/auth.go"}}}}`,
+			`{"type":"opencode_part","time_created":1765267203000,"data":{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"go test ./internal/core"},"output":"ok","metadata":{"exit":0}}}}`,
+		}, "\n")
+		if res := analyze(t, jsonl, ParseOptions{}); res.Status != StatusVerifiedTDD || res.TestEdits != 1 {
+			t.Fatalf("got %+v", res)
 		}
 	})
 }

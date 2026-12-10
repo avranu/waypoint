@@ -16,7 +16,7 @@ var (
 )
 
 // controlWords start or end shell constructs; the command inside follows.
-var skipWords = map[string]bool{"if": true, "then": true, "else": true, "elif": true, "do": true, "while": true, "until": true, "!": true, "time": true, "nohup": true,
+var skipWords = map[string]bool{"if": true, "then": true, "else": true, "elif": true, "do": true, "while": true, "until": true, "!": true, "nohup": true,
 	"command": true, "exec": true, "builtin": true, "setsid": true, "coproc": true}
 
 // dropSegment: these words alone don't run anything.
@@ -39,14 +39,16 @@ var SubcommandTools = map[string]map[string]bool{
 }
 
 // wrappers run what follows them; the head is that program. A value is how
-// many leading arguments (not flags) they take before it.
-var wrapperArgs = map[string]int{"sudo": 0, "doas": 0, "env": 0, "nice": 0, "ionice": 0, "timeout": 1, "stdbuf": 0, "chrt": 1, "unbuffer": 0, "caffeinate": 0}
+// many leading arguments (not flags) they take before it. time is one, not a
+// control word, so its options (bash's time -p, /usr/bin/time -v -o FILE) are
+// read past too.
+var wrapperArgs = map[string]int{"time": 0, "sudo": 0, "doas": 0, "env": 0, "nice": 0, "ionice": 0, "timeout": 1, "stdbuf": 0, "chrt": 1, "unbuffer": 0, "caffeinate": 0}
 
 // wrapperValueFlags take a value: sudo -u root cmd.
 var wrapperValueFlags = map[string]map[string]bool{
 	"sudo": {"-u": true, "-g": true, "-h": true, "-p": true, "-C": true, "-r": true, "-t": true, "-T": true, "-U": true, "-D": true},
 	"doas": {"-u": true, "-C": true}, "nice": {"-n": true}, "ionice": {"-c": true, "-n": true, "-p": true},
-	"timeout": {"-s": true, "-k": true}, "env": {"-u": true, "-C": true, "-S": true}, "stdbuf": {"-i": true, "-o": true, "-e": true},
+	"time": {"-o": true, "-f": true}, "timeout": {"-s": true, "-k": true}, "env": {"-u": true, "-C": true, "-S": true}, "stdbuf": {"-i": true, "-o": true, "-e": true},
 	"chrt": {"-T": true, "-P": true, "-D": true, "--sched-runtime": true, "--sched-period": true, "--sched-deadline": true},
 }
 

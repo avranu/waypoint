@@ -52,7 +52,20 @@ var (
 		"Error: expect(",
 		"test result: FAILED",
 	}
-	pytestFailedRE  = lazyre.New(`^FAILED \S+::`)
+	pytestFailedRE = lazyre.New(`^FAILED \S+::`)
+	// testsumFailedRE is the line wp test / wp testsum print for a test that
+	// ran and failed: `--- pkg.TestName` (Go) or `--- path::test` (pytest);
+	// a package that failed with no test of its own is `--- pkg (package)`.
+	testsumFailedRE = lazyre.New(`^--- (?:\S+\.(?:Test|Example|Fuzz|Benchmark)\S*|\S+::\S+)`)
+	// compileDiagRE is a compiler's or parser's diagnostic at a source
+	// position, file:line:col: (Go's compiler and vet print it so, raw, in
+	// go test -json, and through wp testsum); a test's own log line is
+	// file:line: with no column.
+	compileDiagRE = lazyre.New(`^(?:vet: )?\S+:\d+:\d+: `)
+	// unitNotRunRE is a runner's own word that a package, file or suite never
+	// got to run its tests: go test's [build failed] / [setup failed],
+	// pytest's and unittest's collection and import errors, jest's.
+	unitNotRunRE    = lazyre.New(`\[(?:build|setup) failed\]|ERROR collecting|errors? during collection|Failed to import test module|Test suite failed to run`)
 	strictFailLines = append([]string{"FAIL\t", "FAILED ("}, testFailLines...)
 )
 
@@ -655,26 +668,24 @@ func (p *streamParser) recordToolUse(source string, atMS int64, callID, toolName
 	clipped := clipRunes(command, maxCommandRunes)
 	// Files the command writes come first: `cat > x_test.go <<EOF … EOF; go
 	// test` writes the test, then runs it (PR #756 c9418).
-	var edits []*Event
 	for _, w := range p.shellWrites(command) {
 		if e := p.addCore(Event{AtMS: atMS, Kind: KindEdit, File: w.file, FileKind: w.kind, Command: clipped, Source: source}); e != nil {
-			edits = append(edits, e)
+			core = append(core, e)
 		}
 	}
-	if isTestCommand(command) {
-		// The result settles the run; a write in the same command is taken
-		// as done, since the failure is the tests'.
+	isTest := isTestCommand(command)
+	if isTest {
 		if e := p.addCore(Event{AtMS: atMS, Kind: KindTestRun, Command: clipped, Source: source}); e != nil {
-			if callID != "" {
-				p.pending.add(&pendingCall{id: callID, core: []*Event{e}, background: inBackground(input)})
-			}
-			return append(edits, e), nil
+			core = append(core, e)
 		}
-		return edits, nil
 	}
-	if len(edits) > 0 {
-		core = edits
-		pend()
+	if isTest || len(core) > 0 {
+		// One call, one pending entry: its writes and its test run wait for
+		// the same result, and settle reads it for both (a write in a test
+		// command stands, since the failure is the tests').
+		if callID != "" && len(core) > 0 {
+			p.pending.add(&pendingCall{id: callID, core: core, background: isTest && inBackground(input)})
+		}
 		return core, nil
 	}
 	// Plain non-test, non-mutating shell commands stay out of the edit/test
@@ -892,95 +903,87 @@ func isTestCommandDepth(cmd string, depth int) bool {
 	if depth > 2 {
 		return false
 	}
-	for _, fields := range shellWords(cmd) {
-		for len(fields) > 0 {
-			f := fields[0]
-			if strings.Contains(f, "=") && !strings.HasPrefix(f, "-") && !strings.HasPrefix(f, "/") {
-				fields = fields[1:]
-				continue
-			}
-			switch f {
-			case "env", "nohup", "time", "stdbuf":
-				fields = fields[1:]
-				continue
-			case "timeout":
-				fields = fields[1:]
-				for len(fields) > 0 && strings.HasPrefix(fields[0], "-") {
-					fields = fields[1:]
-				}
-				if len(fields) > 0 {
-					fields = fields[1:]
-				}
-				continue
-			}
-			break
-		}
-		if len(fields) == 0 {
-			continue
-		}
-		prog := path.Base(fields[0])
-		rest := fields[1:]
-		switch prog {
-		case "sh", "bash", "zsh":
-			for i := 0; i < len(rest)-1; i++ {
-				if rest[i] == "-c" || rest[i] == "-lc" {
-					if isTestCommandDepth(rest[i+1], depth+1) {
-						return true
-					}
-					break
-				}
-			}
-		case "go":
-			if len(rest) > 0 && rest[0] == "test" {
-				return true
-			}
-		case "wp":
-			if len(rest) > 0 {
-				switch rest[0] {
-				case "test", "testsum":
-					return true
-				case "slot":
-					// `wp slot run tests ...` or `wp slot run ... -- go test ...`
-					if len(rest) >= 2 && rest[1] == "run" {
-						for _, tok := range rest[2:] {
-							low := strings.ToLower(tok)
-							if low == "tests" || low == "test" || low == "check" || low == "e2e" {
-								return true
-							}
-						}
-						if idx := indexOf(rest, "--"); idx >= 0 && idx+1 < len(rest) {
-							if isTestCommandDepth(strings.Join(rest[idx+1:], " "), depth+1) {
-								return true
-							}
-						}
-					}
-				}
-			}
-		case "make":
-			target := firstPositionalArg(rest, map[string]bool{"-C": true, "-f": true, "-I": true, "-o": true, "-W": true})
-			if target == "check" || target == "check-all" || target == "test" || strings.HasPrefix(target, "test-") || target == "e2e" {
-				return true
-			}
-		case "npm", "pnpm", "yarn", "bun":
-			sub, arg := firstTwoPositionalArgs(rest, map[string]bool{"--prefix": true, "-C": true, "--cwd": true, "--dir": true})
-			if sub == "test" || (sub == "run" && (arg == "test" || arg == "test:unit" || arg == "test:e2e" || strings.HasPrefix(arg, "test:"))) {
-				return true
-			}
-		case "npx":
-			sub := firstPositionalArg(rest, map[string]bool{"-p": true, "--package": true})
-			if sub == "vitest" || sub == "jest" || sub == "playwright" || sub == "mocha" {
-				return true
-			}
-		case "pytest", "vitest", "jest", "playwright", "rspec", "phpunit", "mocha":
+	for _, words := range shellWords(cmd) {
+		if isTestWords(words, depth) {
 			return true
-		case "cargo", "dotnet", "mix", "deno":
-			if len(rest) > 0 && rest[0] == "test" {
+		}
+	}
+	return false
+}
+
+// isTestWords reports whether one simple command runs a test runner. Its
+// assignments and wrappers, with their options (`env -i`, `time -p`,
+// `timeout -s KILL 60`, `stdbuf -oL`, `sudo -u x`), and a shell's -c script
+// past its options are read by the shared readers internal/transcript reads
+// them with (transcript.StripParsed, transcript.ShellDashC), not a list of
+// its own (PR #756 c9566).
+func isTestWords(words []string, depth int) bool {
+	fields := transcript.StripParsed(words)
+	if len(fields) == 0 {
+		return false
+	}
+	prog := path.Base(fields[0])
+	rest := fields[1:]
+	if transcript.Shells[prog] {
+		if script, ok := transcript.ShellDashC(rest); ok {
+			return isTestCommandDepth(script, depth+1)
+		}
+		return false
+	}
+	if strings.HasPrefix(prog, "python") {
+		// python's own options read as the shared reader reads them:
+		// -m pytest, -mpytest, -Im pytest, -W ignore -m pytest.
+		head := transcript.HeadOf(fields)
+		return head == "python -m pytest" || head == "python -m unittest"
+	}
+	switch prog {
+	case "go":
+		if len(rest) > 0 && rest[0] == "test" {
+			return true
+		}
+	case "wp":
+		if len(rest) > 0 {
+			switch rest[0] {
+			case "test", "testsum":
 				return true
+			case "slot":
+				// `wp slot run tests ...` or `wp slot run ... -- go test ...`
+				if len(rest) >= 2 && rest[1] == "run" {
+					for _, tok := range rest[2:] {
+						low := strings.ToLower(tok)
+						if low == "tests" || low == "test" || low == "check" || low == "e2e" {
+							return true
+						}
+					}
+					if idx := indexOf(rest, "--"); idx >= 0 && idx+1 < len(rest) && depth < 2 {
+						// The words after -- are the command as given.
+						if isTestWords(rest[idx+1:], depth+1) {
+							return true
+						}
+					}
+				}
 			}
-		case "python", "python3":
-			if len(rest) >= 2 && rest[0] == "-m" && (rest[1] == "pytest" || rest[1] == "unittest") {
-				return true
-			}
+		}
+	case "make":
+		target := firstPositionalArg(rest, map[string]bool{"-C": true, "-f": true, "-I": true, "-o": true, "-W": true})
+		if target == "check" || target == "check-all" || target == "test" || strings.HasPrefix(target, "test-") || target == "e2e" {
+			return true
+		}
+	case "npm", "pnpm", "yarn", "bun":
+		sub, arg := firstTwoPositionalArgs(rest, map[string]bool{"--prefix": true, "-C": true, "--cwd": true, "--dir": true})
+		if sub == "test" || (sub == "run" && (arg == "test" || arg == "test:unit" || arg == "test:e2e" || strings.HasPrefix(arg, "test:"))) {
+			return true
+		}
+	case "npx":
+		sub := firstPositionalArg(rest, map[string]bool{"-p": true, "--package": true})
+		if sub == "vitest" || sub == "jest" || sub == "playwright" || sub == "mocha" {
+			return true
+		}
+	case "pytest", "vitest", "jest", "playwright", "rspec", "phpunit", "mocha":
+		return true
+	case "cargo", "dotnet", "mix", "deno":
+		if len(rest) > 0 && rest[0] == "test" {
+			return true
 		}
 	}
 	return false
@@ -1144,34 +1147,45 @@ func testOutcome(body string, end runEnd) runOutcome {
 	return runFailed
 }
 
-// stoppedBeforeTests is a failed run's output that shows a syntax error and
-// no test that ran and failed: the code didn't parse, so no test ran,
-// whichever file and language the error is in (audit 3780.7, 3987.4). A test
-// that ran and failed is red whatever else its output mentions, a syntax
-// error its code returned or a log line included (audit 4018.1); a compile
-// error that parses, such as a not-yet-written symbol (`undefined: Foo`), is
-// the usual red phase and is not one either.
+// stoppedBeforeTests is a failed run whose output shows, as a fact a
+// compiler or test runner states, that its code didn't parse, so no test
+// ran (audit 3780.7, 3987.4): a syntax error a compiler or parser reports at
+// a source position (compileDiagRE), or a syntax error beside a runner's
+// own line that a package or file never ran its tests (unitNotRunRE). That
+// a known test-failure line is missing is never the evidence (audit
+// 4036.1): any output in a form not read here (wp testsum's, a runner not
+// listed) is a test that ran and failed, the red phase it was before the
+// syntax-error rule. A line saying a test ran and failed still wins over a
+// build error elsewhere in the run (audit 4018.1); a compile error that
+// parses, such as a not-yet-written symbol (`undefined: Foo`), is the usual
+// red phase and no parse failure.
 func stoppedBeforeTests(body string) bool {
-	syntax := false
+	diag, syntax, notRun := false, false, false
 	for _, line := range strings.Split(body, "\n") {
 		l := strings.TrimSpace(line)
 		if isTestFailLine(l) {
 			return false
 		}
-		syntax = syntax || syntaxErrorRE.MatchString(l)
+		if !syntaxErrorRE.MatchString(l) {
+			notRun = notRun || unitNotRunRE.MatchString(l)
+			continue
+		}
+		syntax = true
+		diag = diag || compileDiagRE.MatchString(l)
+		notRun = notRun || unitNotRunRE.MatchString(l)
 	}
-	return syntax
+	return diag || syntax && notRun
 }
 
-// isTestFailLine is a line a test runner prints for a test that ran and
-// failed.
+// isTestFailLine is a line a test runner, or wp test / wp testsum, prints
+// for a test that ran and failed.
 func isTestFailLine(l string) bool {
 	for _, marker := range testFailLines {
 		if strings.HasPrefix(l, marker) {
 			return true
 		}
 	}
-	return pytestFailedRE.MatchString(l)
+	return pytestFailedRE.MatchString(l) || testsumFailedRE.MatchString(l)
 }
 
 func hasStrictFailLine(body string) bool {
@@ -1236,11 +1250,7 @@ func lastExitCode(out string) (int, bool) {
 // test run (WP-1936, audit 3780.4).
 func gitCodeMutation(cmd string) (file, fileKind string, ok bool) {
 	for _, toks := range shellWords(cmd) {
-		i := 0
-		for i < len(toks) && strings.Contains(toks[i], "=") && !strings.HasPrefix(toks[i], "-") && !strings.HasPrefix(toks[i], "/") {
-			i++
-		}
-		toks = toks[i:]
+		toks = transcript.StripParsed(toks)
 		if len(toks) < 2 || path.Base(toks[0]) != "git" {
 			continue
 		}
