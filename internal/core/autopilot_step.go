@@ -1581,21 +1581,7 @@ func (s *Service) releaseQuotaHeldRound(ctx context.Context, st *stepRow, x *Age
 		}
 	}
 	s.log.InfoContext(ctx, "review round released on long quota pause", "round", review.id, "step", st.id, "session", st.sessionID, "why", why, "clears_at", recheck.UTC().Format(time.RFC3339))
-	var changed bool
-	if err := s.write(ctx, SystemActor(), func(t *tx) error {
-		ok, err := s.setRound(ctx, t, review.id, []string{RoundPending}, RoundFailed, reason)
-		if err != nil || !ok {
-			return err
-		}
-		changed = true
-		_, err = t.ExecContext(ctx,
-			`UPDATE work_log SET before_pr = json_set(before_pr, '$.quota_unreviewed', ?) WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`,
-			reason, review.id)
-		return err
-	}); err != nil {
-		s.log.WarnContext(ctx, "work log: quota-released review round", "round", review.id, "err", err)
-	}
-	if !changed {
+	if !s.failRoundUnreviewed(ctx, review.id, reason) {
 		return
 	}
 	if user, err := s.userByID(ctx, s.db.R, st.userID); err == nil {
@@ -1604,6 +1590,29 @@ func (s *Service) releaseQuotaHeldRound(ctx context.Context, st *stepRow, x *Age
 	if x != nil {
 		s.unwarmReview(ctx, x.ID)
 	}
+}
+
+// failRoundUnreviewed fails a pending round a usage limit kept from running
+// and marks it quota_unreviewed in the same write, so its branch stays unarmed
+// (branchUnarmedBlock). It says whether the round was still pending.
+func (s *Service) failRoundUnreviewed(ctx context.Context, roundID int64, reason string) bool {
+	var changed bool
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		changed = false
+		ok, err := s.setRound(ctx, t, roundID, []string{RoundPending}, RoundFailed, reason)
+		if err != nil || !ok {
+			return err
+		}
+		changed = true
+		_, err = t.ExecContext(ctx,
+			`UPDATE work_log SET before_pr = json_set(before_pr, '$.quota_unreviewed', ?) WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`,
+			reason, roundID)
+		return err
+	}); err != nil {
+		s.log.WarnContext(ctx, "work log: quota-released review round", "round", roundID, "err", err)
+		return false
+	}
+	return changed
 }
 
 // reviewWorkFirst starts a pending round's model work (another model's
@@ -3261,7 +3270,11 @@ func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRo
 		}
 	}
 	s.log.WarnContext(ctx, "review round passed its deadline", "round", review.id, "step", st.id, "session", st.sessionID, "since", since)
-	s.setRoundNow(ctx, review.id, []string{RoundPending}, RoundFailed, reason)
+	if limited != "" {
+		s.failRoundUnreviewed(ctx, review.id, reason)
+	} else {
+		s.setRoundNow(ctx, review.id, []string{RoundPending}, RoundFailed, reason)
+	}
 	return true, nil
 }
 

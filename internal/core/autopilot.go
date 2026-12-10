@@ -929,29 +929,37 @@ func autopilotPaused(m *AutopilotMeter, l AutopilotLimits, now time.Time) (why s
 }
 
 // quotaPaused is autopilotPaused's quota limits: exhausted windows (100%)
-// first so a 90% five-hour reserve never masks a 100%-exhausted week, then
-// the five-hour ceiling, the week's ceiling, and its pace. recheck is the
-// exact time the limit is known to clear (reset or ramp/even-pace crossing),
-// rather than polling every 15m; RecordQuota also wakes paused steps when a
-// fresh reading arrives (WP-1380).
+// first, then the five-hour and week ceilings, then the week's pace. When
+// both windows hold, the one that clears later is the reason, so a limit
+// about to lift never hides one that lasts days. recheck is the time that
+// limit is known to clear (reset or ramp/even-pace crossing), rather than
+// polling every 15m; RecordQuota also wakes paused steps when a fresh reading
+// arrives (WP-1380).
 func quotaPaused(m *AutopilotMeter, l AutopilotLimits, now time.Time) (why string, recheck time.Time) {
-	if m.WeekPercent != nil && m.WeekEven != nil && *m.WeekPercent >= 100 {
-		if max := weekCap(m, l, now); max > 0 {
-			return fmt.Sprintf("the week's quota is at %.0f%% (the limit is %.0f%% now)", *m.WeekPercent, max),
-				weekCapClearAt(m, l, now)
+	exhausted := false
+	// hold keeps the exhausted window over a ceiling, else the later to clear.
+	hold := func(pct float64, reason string, clear time.Time) {
+		full := pct >= 100
+		if why == "" || full && !exhausted || full == exhausted && clear.After(recheck) {
+			why, recheck, exhausted = reason, clear, full
 		}
 	}
 	if m.FiveHour != nil && m.FiveResetsAt != nil {
 		if max := weekEndRamp(valueOf(l.FiveHourMax), m, l, now); max > 0 && *m.FiveHour >= max {
-			return fmt.Sprintf("the five-hour window is at %.0f%% (the limit is %.0f%% now) until it resets at %s", *m.FiveHour, max, m.FiveResetsAt.UTC().Format("15:04 UTC")),
-				fiveHourClearAt(m, l, now)
+			hold(*m.FiveHour, fmt.Sprintf("the five-hour window is at %.0f%% (the limit is %.0f%% now) until it resets at %s", *m.FiveHour, max, m.FiveResetsAt.UTC().Format("15:04 UTC")),
+				fiveHourClearAt(m, l, now))
 		}
 	}
 	if m.WeekPercent != nil && m.WeekEven != nil {
 		if max := weekCap(m, l, now); max > 0 && *m.WeekPercent >= max {
-			return fmt.Sprintf("the week's quota is at %.0f%% (the limit is %.0f%% now)", *m.WeekPercent, max),
-				weekCapClearAt(m, l, now)
+			hold(*m.WeekPercent, fmt.Sprintf("the week's quota is at %.0f%% (the limit is %.0f%% now)", *m.WeekPercent, max),
+				weekCapClearAt(m, l, now))
 		}
+	}
+	if why != "" {
+		return why, recheck
+	}
+	if m.WeekPercent != nil && m.WeekEven != nil {
 		if ahead := valueOf(l.WeekAhead); ahead > 0 && *m.WeekPercent-*m.WeekEven > ahead {
 			since := ""
 			if m.WeekReset != nil {

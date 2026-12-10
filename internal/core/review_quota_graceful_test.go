@@ -752,4 +752,89 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 			t.Fatalf("branchUnarmedBlock = (%d, %d, %q), want cap round %d with blocking=2", gotID, blk, why, capRoundID)
 		}
 	})
+
+	t.Run("a later review that ran lifts quota_unreviewed even with a decision", func(t *testing.T) {
+		a, _, _ := firstEnv(t)
+		now := a.clockNow().UnixMilli()
+		a.exec2(`INSERT INTO work_log(kind, state, before_pr, created_at, updated_at) VALUES ('review', 'failed', ?, ?, ?)`,
+			`{"repo":"owner/repo","branch":"b","quota_unreviewed":"week paused"}`, now, now)
+		r, err := a.s.db.W.Exec(`INSERT INTO work_log(kind, state, before_pr, created_at, updated_at) VALUES ('review', 'done', ?, ?, ?)`,
+			`{"repo":"owner/repo","branch":"b"}`, now+1, now+1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := r.LastInsertId()
+		a.exec2(`INSERT INTO review_again_decisions(round_id, arm, created_at) VALUES (?, ?, ?)`, id, AgainProbe, now+1)
+		got, _, why, err := a.s.branchUnarmedBlock(a.ctx, "owner/repo", "b", 0)
+		if err != nil || got != 0 {
+			t.Fatalf("branchUnarmedBlock = (%d, %q, %v), want lifted", got, why, err)
+		}
+	})
+
+	t.Run("a five-hour ceiling does not hide a longer week ceiling", func(t *testing.T) {
+		now := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
+		m := &AutopilotMeter{
+			FiveHour:     ptrOf(92.0),
+			FiveResetsAt: ptrOf(now.Add(10 * time.Minute)),
+			WeekPercent:  ptrOf(95.0),
+			WeekEven:     ptrOf(57.0),
+			WeekResetsAt: ptrOf(now.Add(72 * time.Hour)),
+		}
+		why, recheck := quotaPaused(m, waypointAutopilotDefaults(), now)
+		if pauseReason(why) != PauseWeekMax || recheck.Sub(now) <= maxReviewQuotaWait {
+			t.Fatalf("quotaPaused = (%q, %v), want the week ceiling", why, recheck)
+		}
+	})
+
+	t.Run("a named claude reviewer still runs under a reserve ceiling with autopilot off", func(t *testing.T) {
+		a, _, _ := firstEnv(t)
+		if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+			Enabled: ptrOf(false),
+			Merge:   true,
+			Limits:  AutopilotLimits{Review: ptrOf(true), ReviewModel: ptrOf("claude/opus")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		now := a.clockNow()
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 95.0, now.Add(3*24*time.Hour).UnixMilli(), "box")
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Named under reserve", Agent: "claude"})
+		a.take(task.Key, SessionHint{})
+		if res, err := a.ship(task.Key, ShipAuto); err != nil || res.Held == "" {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		a.tick(time.Second)
+		var n int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE models LIKE '%claude%'`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Fatalf("claude audits = %d, want the named reviewer", n)
+		}
+	})
+
+	t.Run("an overdue round released on a usage limit stays unarmed", func(t *testing.T) {
+		a, _, _ := firstEnv(t)
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Overdue on quota", Agent: "claude"})
+		a.take(task.Key, SessionHint{})
+		if res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-overdue" }); err != nil || res.Held == "" {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		a.setClock(a.clockNow().Add(heldScreenWait + time.Minute))
+		now := a.clockNow()
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 100.0, now.Add(3*24*time.Hour).UnixMilli(), "box")
+		st := a.step()
+		review, err := roundByID(a.ctx, a.s.db.R, st.reviewID.Int64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if over, err := a.s.roundOverdue(a.ctx, st, review, now.UnixMilli()); err != nil || !over {
+			t.Fatalf("roundOverdue = %v, %v", over, err)
+		}
+		got, _, why, err := a.s.branchUnarmedBlock(a.ctx, "acme/app", "wp-overdue", 0)
+		if err != nil || got != review.id {
+			t.Fatalf("branchUnarmedBlock = (%d, %q, %v), want round %d", got, why, err, review.id)
+		}
+	})
 }

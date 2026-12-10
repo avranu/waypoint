@@ -1955,7 +1955,17 @@ func (s *Service) branchUnarmedBlock(ctx context.Context, repo, branch string, p
 	if err != nil {
 		return 0, 0, "", err
 	}
-	if s.branchCleanAfter(ctx, qRoundID, repo, branch) || s.branchAuditMergedElsewhere(ctx, qRoundID, prID) {
+	// This block says no review ran, so any later round that did lifts it,
+	// findings or not: what a review found is the cap and post-check blocks'.
+	var reviewed bool
+	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log
+		WHERE id > ? AND kind = 'review' AND state = ? AND before_pr != '' AND json_valid(before_pr)
+			AND lower(coalesce(json_extract(before_pr, '$.repo'), '')) = lower(?)
+			AND coalesce(json_extract(before_pr, '$.branch'), '') = ?)`,
+		qRoundID, RoundDone, repo, branch).Scan(&reviewed); err != nil {
+		return 0, 0, "", err
+	}
+	if reviewed || s.branchAuditMergedElsewhere(ctx, qRoundID, prID) {
 		return 0, 0, "", nil
 	}
 	// A quota_unreviewed round (e.g., review_model=session skip or an auditless

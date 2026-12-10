@@ -351,7 +351,7 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 	}
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
 
-	claudeQuotaWhy := s.claudeReviewerQuotaBlocked(ctx, st.userID, st.projectID)
+	claudeQuotaWhy, _ := s.claudeReviewerQuotaBlocked(ctx, st)
 	filterCouncilChain := func(chain []AgentModel) ([]AgentModel, bool) {
 		if claudeQuotaWhy != "" {
 			chain = withoutClaudeModels(chain)
@@ -501,7 +501,7 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 		maxGW = GatewayTasksInFlight
 	}
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
-	claudeQuotaWhy := s.claudeReviewerQuotaBlocked(ctx, st.userID, st.projectID)
+	claudeQuotaWhy, _ := s.claudeReviewerQuotaBlocked(ctx, st)
 
 	var out []missingCouncilFamily
 	for _, rawFam := range mm.Families {
