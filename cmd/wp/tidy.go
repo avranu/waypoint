@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -65,8 +64,7 @@ var tidyCmd = &command{
 	name: "tidy", group: "Code and CI", args: "[--all [DIR...]] [--apply] [--explain BRANCH] [--worktrees-only|--branches-only] [--remote]",
 	summary: "list merged local branches and worktrees; --apply removes them",
 	about: `Gives each local branch and worktree a verdict and reason: removable
-(merged, clean, nothing unpushed, not where you or a process are, not
-locked), keep (needs
+(merged, clean, nothing unpushed, not where you are, not locked), keep (needs
 a person), protected (default branch, release/*, where you are), stale
 (unmerged, no commit for 30 days; reported, never removed). Merged includes
 squash and rebase merges Waypoint knows of. Anything touched in the last two
@@ -650,50 +648,12 @@ func (c *cli) tidyPulls(repo, state string) ([]tidyPR, error) {
 	return list.Pulls, nil
 }
 
-// tidyKeepBusy keeps the removable worktrees a process is in: removing one
-// would pull its folder out from under that process. When wp can't see which
-// folders processes are in (no /proc), it keeps every one, as the runner's
-// and wp next's worktree sweeps and wp worktree move do.
-func tidyKeepBusy(rep *tidyReport) {
-	var rows []*tidyRow
-	for _, r := range rep.Rows {
-		if r.Kind == "worktree" && r.Verdict == tidyRemovable && !r.prunable {
-			rows = append(rows, r)
-		}
-	}
-	if len(rows) == 0 {
-		return
-	}
-	cwds, err := procCwds()
-	if err != nil {
-		for _, r := range rows {
-			keepBusy(rep, r, "can't see whether a process is in it", "process: can't see which folders processes are in ("+err.Error()+")")
-		}
-		return
-	}
-	for i, d := range cwds {
-		cwds[i] = tidyReal(d)
-	}
-	for _, r := range rows {
-		p := tidyReal(r.Path)
-		if slices.ContainsFunc(cwds, func(d string) bool { return inside(d, p) }) {
-			keepBusy(rep, r, "a process is in it", "process: one is in it now")
-		}
-	}
-}
-
-func keepBusy(rep *tidyReport, r *tidyRow, reason, check string) {
-	rep.Counts[tidyRemovable]--
-	rep.Counts[tidyKeep]++
-	r.Verdict, r.Reason = tidyKeep, reason
-	r.Checks = append(r.Checks, check)
-}
-
 // tidyApply removes the removable rows. It never touches anything else, and
-// re-reads a branch's tip right before deleting it. Every git command it
-// starts runs to the end: it has no deadline, since killing a `git worktree
-// remove` or a ref update midway leaves a half-deleted checkout or a stale
-// lock, and git doesn't wait on another git's locks (it fails at once).
+// re-reads a branch's tip right before deleting it. It adds no deadline of its
+// own: killing a `git worktree remove` or a ref update midway leaves a
+// half-deleted checkout or a stale lock. wp tidy and wp tidy --all pass a ctx
+// without one; a caller that passes one (wp next's and the runner's worktree
+// sweeps) can still cut a git command short (WP-2306).
 func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
 	g := func(args ...string) (string, error) { return tidyGit(ctx, dir, args...) }
 	deleteBranch := func(r *tidyRow) string {
@@ -831,7 +791,6 @@ func cmdTidy(c *cli, args []string) error {
 	if perr != nil {
 		rep.Notes = append(rep.Notes, "Waypoint's merged pull requests unavailable ("+perr.Error()+"): squash and rebase merges aren't recognised")
 	}
-	tidyKeepBusy(rep)
 	if *apply {
 		tidyApply(ctx, dir, rep, o)
 	}

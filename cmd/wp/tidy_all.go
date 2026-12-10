@@ -1021,7 +1021,6 @@ func (c *cli) cmdTidyAll(dirs []string, o tidyAllOpts) error {
 			rep.Notes = append(rep.Notes, "Waypoint's merged pull requests unavailable ("+perr.Error()+"): squash and rebase merges aren't recognised")
 		}
 		scancel()
-		tidyKeepBusy(rep)
 
 		if o.apply {
 			// No deadline: see tidyApply. Only the read-only scan above has one.

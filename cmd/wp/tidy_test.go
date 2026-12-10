@@ -416,49 +416,47 @@ func TestTidyHintCountsAndCaches(t *testing.T) {
 	}
 }
 
-// A removable worktree a process is in is kept: removing it would pull the
-// folder out from under the process. Without a view of processes, a note
-// says the worktrees weren't checked.
-func TestTidyKeepBusy(t *testing.T) {
-	f := newTidyFixture(t)
-	f.merge(t, "done-a")
-	f.merge(t, "done-b")
-	busy := f.worktree(t, "wt-a", "done-a")
-	idle := f.worktree(t, "wt-b", "done-b")
+// Without a view of which folders processes are in (no /proc: macOS,
+// Windows), wp tidy --apply, plain and --all, still removes a merged, clean,
+// idle worktree and its branch, as on main: process checks are only for
+// unmerged worktrees (sessionEnded), and procCwds failing must not keep
+// everything.
+func TestTidyApplyWithoutProcView(t *testing.T) {
+	useLaterTidyClock(t)
 	old := procCwds
 	t.Cleanup(func() { procCwds = old })
-	procCwds = func() ([]string, error) { return []string{filepath.Join(busy, "sub"), "/elsewhere"}, nil }
-	rep := scanTidy(t, f.repo, nil, later())
-	removable := rep.Counts[tidyRemovable]
-	tidyKeepBusy(rep)
-	if r := rep.row(t, "worktree", "wt-a"); r.Verdict != tidyKeep || r.Reason != "a process is in it" {
-		t.Errorf("busy worktree: %s %q", r.Verdict, r.Reason)
-	}
-	if r := rep.row(t, "worktree", "wt-b"); r.Verdict != tidyRemovable {
-		t.Errorf("idle worktree: %s %q", r.Verdict, r.Reason)
-	}
-	if rep.Counts[tidyRemovable] != removable-1 {
-		t.Errorf("removable count %d, want %d", rep.Counts[tidyRemovable], removable-1)
-	}
-
-	// Without a view of processes (no /proc: macOS, Windows) every worktree
-	// is kept, as the runner's and wp next's sweeps do; branches aren't affected.
 	procCwds = func() ([]string, error) { return nil, os.ErrNotExist }
-	rep = scanTidy(t, f.repo, nil, later())
-	removable = rep.Counts[tidyRemovable]
-	tidyKeepBusy(rep)
-	for _, name := range []string{"wt-a", "wt-b"} {
-		if r := rep.row(t, "worktree", name); r.Verdict != tidyKeep || r.Reason != "can't see whether a process is in it" {
-			t.Errorf("without /proc, %s: %s %q", name, r.Verdict, r.Reason)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/pulls":
+			_, _ = w.Write([]byte(`{"pulls":[]}`))
+		case "/api/v1/stages/active":
+			_, _ = w.Write([]byte(`{"worktrees":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
 		}
-	}
-	if rep.Counts[tidyRemovable] != removable-2 {
-		t.Errorf("without /proc, removable count %d, want %d", rep.Counts[tidyRemovable], removable-2)
-	}
-	tidyApply(context.Background(), f.repo, rep, tidyOpts{worktrees: true, branches: true})
-	for _, wt := range []string{busy, idle} {
-		if _, err := os.Stat(wt); err != nil {
-			t.Errorf("without /proc, --apply removed %s: %v", wt, err)
-		}
+	}))
+	defer srv.Close()
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "x")
+
+	for _, args := range [][]string{{"tidy", "--apply"}, {"tidy", "--all", "--apply"}} {
+		t.Run(strings.Join(args[1:], " "), func(t *testing.T) {
+			f := newTidyFixture(t)
+			f.merge(t, "done")
+			wt := f.worktree(t, "wt-done", "done")
+			t.Chdir(f.repo)
+			if args[1] == "--all" {
+				args = append(args, f.repo)
+			}
+			out := mustTidyWP(t, args...)
+			if _, err := os.Stat(wt); err == nil {
+				t.Errorf("wp %s kept the merged, idle worktree:\n%s", strings.Join(args, " "), out)
+			}
+			if got := tgit(t, f.repo, "branch", "--list", "done"); got != "" {
+				t.Errorf("wp %s kept its branch:\n%s", strings.Join(args, " "), out)
+			}
+		})
 	}
 }
