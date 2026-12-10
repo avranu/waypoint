@@ -951,6 +951,12 @@ func TestReviewQuotaStatsDedupeAndBoundaryHour(t *testing.T) {
 		a.admin.User.ID, nowMS, "box", "bnd-s", "acme/app", "claude-sonnet-4-6", "main", 25000, 5000); err != nil {
 		t.Fatal(err)
 	}
+	// Usage tied to no repo is not acme/app's: the repo's events don't take it (c9507).
+	if _, err := a.s.db.W.Exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, kind, input, output) VALUES (?,?,?,?,?,?,?,?,?),(?,?,?,?,?,?,?,?,?)`,
+		a.admin.User.ID, now.Add(-time.Hour).UnixMilli(), "box", "loose-pre", "", "claude-sonnet-4-6", "main", 7000, 0,
+		a.admin.User.ID, nowMS, "box", "loose-post", "", "claude-sonnet-4-6", "main", 9000, 0); err != nil {
+		t.Fatal(err)
+	}
 	a.setClock(now.Add(6 * time.Hour))
 
 	stats, err := a.s.GetReviewQuotaStats(a.ctx, a.admin, a.p.Key, 30, true)

@@ -870,7 +870,9 @@ func (s *Service) claudeSessionUsage(ctx context.Context, uid int64, cliSession 
 }
 
 // claudeWindowUsage sums uid's Claude usage hours in [fromMS, toMS) into all,
-// and the hours not yet in seen (marking them) into fresh.
+// and the hours not yet in seen (marking them) into fresh. A repo-scoped
+// window takes only that repo's hours: hours tied to no repo are not any one
+// repo's, and would be counted again under every repo's event (c9507).
 func (s *Service) claudeWindowUsage(ctx context.Context, uid int64, repo string, fromMS, toMS int64, book *priceBook, seen map[int64]bool) (all, fresh windowUsage, err error) {
 	fromHour := hourStart(fromMS)
 	if fromHour >= toMS {
@@ -879,7 +881,7 @@ func (s *Service) claudeWindowUsage(ctx context.Context, uid int64, repo string,
 	var rows *sql.Rows
 	if repo != "" {
 		rows, err = s.db.R.QueryContext(ctx, `SELECT id, model, input, output, cache_write_5m, cache_write_1h, cache_read
-			FROM usage_hours WHERE user_id = ? AND (repo = '' OR repo = ? COLLATE NOCASE) AND hour >= ? AND hour < ?`,
+			FROM usage_hours WHERE user_id = ? AND repo = ? COLLATE NOCASE AND hour >= ? AND hour < ?`,
 			uid, repo, fromHour, toMS)
 	} else {
 		rows, err = s.db.R.QueryContext(ctx, `SELECT id, model, input, output, cache_write_5m, cache_write_1h, cache_read
