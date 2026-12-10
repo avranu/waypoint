@@ -784,7 +784,10 @@ func (s *Service) quotaEventExhaustionMetrics(ctx context.Context, userID, proje
 	// forge or another), which the viewer was never checked against, so an
 	// event without a project counts no repository-wide comments. Each comment
 	// counts once, by the last verdict it was given in the window (3254.4):
-	// review_comment_events has a row per verdict change.
+	// review_comment_events has a row per verdict change. Reply rows carry an
+	// empty verdict (postReply, recordPostedReply): they are no verdict, so they
+	// neither mask the one before them nor make a comment count on their own
+	// (c9610, 4073.1).
 	var rows *sql.Rows
 	var err error
 	switch {
@@ -793,7 +796,7 @@ func (s *Service) quotaEventExhaustionMetrics(ctx context.Context, userID, proje
 				SELECT e.comment_id, e.verdict,
 					row_number() OVER (PARTITION BY e.comment_id ORDER BY e.created_at DESC, e.id DESC) AS n
 				FROM review_comment_events e
-				WHERE e.pr_id = ? AND e.created_at >= ? AND e.created_at < ?)
+				WHERE e.pr_id = ? AND e.verdict != '' AND e.created_at >= ? AND e.created_at < ?)
 			WHERE n = 1`,
 			prID, resAt, resAt+win24h)
 	case repo != "" && projectID != 0:
@@ -804,7 +807,7 @@ func (s *Service) quotaEventExhaustionMetrics(ctx context.Context, userID, proje
 				WHERE pr.repo = ? COLLATE NOCASE
 					AND EXISTS (SELECT 1 FROM project_repos r
 						WHERE r.project_id = ? AND r.forge_id = pr.forge_id AND r.repo = pr.repo COLLATE NOCASE)
-					AND e.created_at >= ? AND e.created_at < ?)
+					AND e.verdict != '' AND e.created_at >= ? AND e.created_at < ?)
 			WHERE n = 1`,
 			repo, projectID, resAt, resAt+win24h)
 	default:

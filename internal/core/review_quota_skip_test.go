@@ -1218,6 +1218,23 @@ func TestReviewQuotaStatsOverlappingPostResetWindows(t *testing.T) {
 			commentID, prID, c.verdict, "babysitter", c.at.UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
+		// A reply after the verdict has no verdict of its own and must not
+		// mask it (c9610, 4073.1).
+		if _, err := a.s.db.W.Exec(`INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, replied, by_kind, created_at) VALUES (?,?,?,'',1,?,?)`,
+			commentID, prID, c.verdict, "agent", c.at.Add(time.Minute).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A comment whose verdict came before both windows and that is only
+	// replied to in them is no post-reset comment.
+	var repliedOnly int64
+	if err := a.s.db.W.QueryRow(`INSERT INTO review_comments(pr_id, kind, ext_id, author, bot, verdict, created_at, updated_at, seen_at)
+		VALUES (?,?,?,?,?,?,?,?,?) RETURNING id`, prID, "inline", "ov-reply", "bot", 1, "fixed", now.UnixMilli(), now.UnixMilli(), now.UnixMilli()).Scan(&repliedOnly); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO review_comment_events(comment_id, pr_id, verdict, by_kind, created_at) VALUES (?,?,'fixed','babysitter',?),(?,?,'',?,?)`,
+		repliedOnly, prID, now.UnixMilli(), repliedOnly, prID, "agent", reset2.Add(time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
 	}
 	// One review round of the exhausted user ending in the overlap, one only
 	// in the later window.
@@ -1297,6 +1314,10 @@ func TestReviewQuotaStatsRepoWideCommentsStayInProject(t *testing.T) {
 		}
 		if _, err := a.s.db.W.Exec(`INSERT INTO review_comment_events(comment_id, pr_id, verdict, by_kind, created_at) VALUES (?,?,?,?,?)`,
 			commentID, pr, "fixed", "babysitter", reset.Add(time.Hour).UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, replied, by_kind, created_at) VALUES (?,?,'fixed','',1,?,?)`,
+			commentID, pr, "agent", reset.Add(2*time.Hour).UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
 	}
