@@ -805,7 +805,14 @@ func TestSupersedePullRequestAgentRules(t *testing.T) {
 	prStranger := record("me/app", ForgePR{
 		Number: 428, Title: "Approved outside contributor PR", Author: "external-dev", HeadRef: "worktree-contrib", HeadSHA: repMerged.HeadSHA,
 	})
-	for _, p := range []*PullRequest{prMirror, prMirrorWithTrailer, prSpoofBody, prSpoofBodyWithTrailer, prFork, prEvilBot, prRenovatePrefix, prBareBot, prStranger} {
+	// An agent line doesn't make an unlisted login's approved text an agent's.
+	prStrangerTrailer := record("me/app", ForgePR{
+		Number: 457, Title: "Approved outside PR with a trailer", Author: "external-dev", HeadRef: "contrib-457", HeadSHA: "4574574aaaa", Body: trailer,
+	})
+	if prStrangerTrailer.Agent == "" {
+		t.Fatal("test invariant: expected the trailer to set pr.Agent")
+	}
+	for _, p := range []*PullRequest{prMirror, prMirrorWithTrailer, prSpoofBody, prSpoofBodyWithTrailer, prFork, prEvilBot, prRenovatePrefix, prBareBot, prStranger, prStrangerTrailer} {
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET outside = 0 WHERE id = ?`, p.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -838,6 +845,7 @@ func TestSupersedePullRequestAgentRules(t *testing.T) {
 		{"approved unlisted renovate-x (WP-947)", prRenovatePrefix, errAgentSupersedeNotAgents},
 		{"approved bare [bot] login", prBareBot, errAgentSupersedeNotAgents},
 		{"approved unlisted stranger PR", prStranger, errAgentSupersedeNotAgents},
+		{"approved unlisted stranger PR with agent trailer", prStrangerTrailer, errAgentSupersedeNotAgents},
 		{"person's PR", prHuman, errAgentSupersedePerson},
 	}
 	closedBefore := len(cf.closedNumbers())

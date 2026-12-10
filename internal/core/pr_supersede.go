@@ -563,14 +563,16 @@ func (s *Service) prepareAgentSupersede(ctx context.Context, pr *PullRequest) (f
 // WP-2278), and by which rule. Who opened a pull request is taken only from
 // what an agent can't write: Waypoint's record that it opened it for an
 // agent, the forge's author and forge_people. A coding-agent line in the
-// description counts only under a login agents also write as (not
-// person_only), as only there can an agent's and a person's work look alike.
+// description counts only under a login agents also write as (listed in
+// forge_people and not person_only), as only there is it known that an agent
+// may have written it.
 //
 // Outside, mirror-account, fork and spoofed-author pull requests are always a
 // person's. Otherwise an agent may supersede one
 //  1. Waypoint opened for an agent (agentRuleOpened);
-//  2. whose description names a coding agent, unless its login is person_only
-//     or its agent name came from adopting it (agentRuleAttributed);
+//  2. whose description names a coding agent, if its login is listed and not
+//     person_only and its agent name didn't come from adopting it
+//     (agentRuleAttributed);
 //  3. opened in its own repo by a forge agent account (forge_people, no
 //     user), the forge's dedicated bot token's account, or a trusted bot
 //     login (isTrustedBotLogin) not mapped to a person (agentRuleAccount).
@@ -599,7 +601,7 @@ func (s *Service) agentSupersedeRule(ctx context.Context, q kernel.Queryer, f *F
 	if kind == forgeLoginPerson && personOnly {
 		return "", errAgentSupersedePerson
 	}
-	if pr.Agent != "" && !adopted {
+	if pr.Agent != "" && !adopted && kind != forgeLoginOutside {
 		return agentRuleAttributed, nil
 	}
 	// The forge's own word on who opened it, from its own repo.
