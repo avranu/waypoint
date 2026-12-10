@@ -213,17 +213,20 @@ type Service struct {
 	drilling      bool
 	driftChecks   map[int64]bool
 
-	botKick         chan struct{}
-	botMu           sync.Mutex
-	botCancels      map[int64]context.CancelFunc
-	ownDraftsMu     sync.Mutex
-	ownDrafts       map[string]int
-	tidyCache       sync.Map
-	goneRepos       sync.Map
-	defaultBranches sync.Map
-	botLogins       sync.Map
-	foreignStatuses sync.Map
-	foreignAnswers  sync.Map
+	botKick              chan struct{}
+	botMu                sync.Mutex
+	botCancels           map[int64]context.CancelFunc
+	ownDraftsMu          sync.Mutex
+	ownDrafts            map[string]int
+	codeRabbitMu         sync.Mutex
+	codeRabbitInFlight   map[int64]int
+	codeRabbitPRInFlight map[int64]bool
+	tidyCache            sync.Map
+	goneRepos            sync.Map
+	defaultBranches      sync.Map
+	botLogins            sync.Map
+	foreignStatuses      sync.Map
+	foreignAnswers       sync.Map
 
 	runners   runnerState
 	prWait    prWaiters
