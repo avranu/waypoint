@@ -1940,3 +1940,46 @@ func TestLowQuotaSkipKeepsNonClaudeSessionsOwnReview(t *testing.T) {
 		})
 	}
 }
+
+// A status-line post whose week window is unchanged at 100% (not sampled
+// again) and whose five-hour window newly reaches 100% records a mid-turn
+// exhaustion of both windows, held to the week's later reset, not the
+// five-hour window's alone (audit 4123.6).
+func TestMidTurnExhaustionCountsAnUnchangedExhaustedWindow(t *testing.T) {
+	a, _ := auditAPEnv(t)
+	orig := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Unchanged week window", Agent: "claude"})
+	now := a.clockNow().UTC().Truncate(time.Minute)
+	a.setClock(now)
+	fiveReset := now.Add(2 * time.Hour).UnixMilli()
+	weekReset := now.Add(50 * time.Hour).UnixMilli()
+	// Idle at first: the week's 100% sample notes no mid-turn exhaustion.
+	if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, issue_id, project_id, repo, branch, state, started_at, last_seen_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?)`, a.admin.User.ID, "box", "week-sess", "claude", orig.ID, a.p.ID, "acme/app", "wp-1", SessionIdle, now.UnixMilli(), now.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	post := func(five *QuotaWindow) {
+		t.Helper()
+		if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+			Machine: "box", Session: "week-sess", Model: "claude-sonnet-4-6",
+			FiveHour: five, SevenDay: &QuotaWindow{Percent: 100, ResetsAt: weekReset},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.s.Wait()
+	}
+	post(&QuotaWindow{Percent: 40, ResetsAt: fiveReset})
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = ? WHERE cli_id = ?`, SessionWorking, "week-sess"); err != nil {
+		t.Fatal(err)
+	}
+	a.setClock(now.Add(time.Minute))
+	post(&QuotaWindow{Percent: 100, ResetsAt: fiveReset})
+	var resetAt int64
+	var detail string
+	if err := a.s.db.R.QueryRow(`SELECT coalesce(reset_at, 0), exhausted_detail FROM review_quota_events WHERE strategy = ?`,
+		QuotaStrategyMidTurnExhausted).Scan(&resetAt, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if resetAt != weekReset || !strings.Contains(detail, "both") {
+		t.Fatalf("reset_at = %d (week %d, five-hour %d), detail %q: want both windows, held to the week's reset", resetAt, weekReset, fiveReset, detail)
+	}
+}

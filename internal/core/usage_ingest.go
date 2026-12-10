@@ -495,6 +495,8 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	}
 	var hit *exhaustedHit
 	err = s.write(ctx, actor, func(t *tx) error {
+		hit = nil
+		changed := false
 		for _, item := range []struct {
 			name string
 			w    *QuotaWindow
@@ -514,18 +516,9 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 			if err != nil && err != sql.ErrNoRows {
 				return err
 			}
-			if err == nil && lastReset == w.ResetsAt && lastPct == w.Percent {
-				continue
-			}
-			if _, err := t.ExecContext(ctx, `INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model) VALUES (?,?,?,?,?,?,?,?,?)`,
-				uid, at, pool, name, w.Percent, w.ResetsAt, in.Machine, session, clip(in.Model, 100)); err != nil {
-				return err
-			}
-			if name == "seven_day" && pool == QuotaPoolClaude {
-				if err := s.checkQuotaJump(ctx, t, uid, at, w.ResetsAt); err != nil {
-					return err
-				}
-			}
+			// An unchanged window is not sampled again, but it is still
+			// exhausted: it counts toward the post's mid-turn hit once
+			// another window of the post changed (audit 4123.6).
 			if w.Percent >= quota.ExhaustedPct && w.ResetsAt > now && session != "" {
 				if hit == nil {
 					hit = &exhaustedHit{span: name, pct: w.Percent, resetsAt: w.ResetsAt, session: session}
@@ -541,6 +534,23 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 					}
 				}
 			}
+			if err == nil && lastReset == w.ResetsAt && lastPct == w.Percent {
+				continue
+			}
+			changed = true
+			if _, err := t.ExecContext(ctx, `INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model) VALUES (?,?,?,?,?,?,?,?,?)`,
+				uid, at, pool, name, w.Percent, w.ResetsAt, in.Machine, session, clip(in.Model, 100)); err != nil {
+				return err
+			}
+			if name == "seven_day" && pool == QuotaPoolClaude {
+				if err := s.checkQuotaJump(ctx, t, uid, at, w.ResetsAt); err != nil {
+					return err
+				}
+			}
+		}
+		// A post that changed nothing records nothing new: no hit to note.
+		if !changed {
+			hit = nil
 		}
 		_, err := t.ExecContext(ctx, `INSERT INTO usage_machines(user_id, machine, last_status_at) VALUES (?,?,?)
 			ON CONFLICT(user_id, machine) DO UPDATE SET last_status_at = excluded.last_status_at`, uid, in.Machine, now)
