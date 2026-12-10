@@ -139,6 +139,10 @@ type Service struct {
 
 	beforeRoundWrite func(ctx context.Context)
 
+	// afterTranscriptReview is a test seam run once an audit's unlocked
+	// transcript review returns, before its audit lock is taken again.
+	afterTranscriptReview func(auditID int64)
+
 	failFanoutItems func() error
 
 	// Per-Service test hooks for runner job enqueue/lookup so parallel tests

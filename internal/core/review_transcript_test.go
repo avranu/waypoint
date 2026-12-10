@@ -809,6 +809,51 @@ func TestTranscriptReviewAudit3780Regressions(t *testing.T) {
 		t.Fatalf("expected grounded evidence label; got %q", curDone.Findings[0].Problem)
 	}
 
+	// 1b. Audit 3987.3: between the review returning and the audit lock being
+	// taken again, a concurrent settle must still see the audit as settling.
+	// The seam runs in that window and settles the audit the way CheckAudits
+	// would; it must leave the audit running for the first settle to finish.
+	llm.blockCh, llm.entered = nil, nil
+	runWinRes, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO agent_runs(issue_id, session_id, agent, started_at) VALUES (?, ?, 'antigravity', ?)`, iss.ID, sessID, now-60000)
+	runWin, _ := runWinRes.LastInsertId()
+	wlWin, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO work_log(issue_id, project_id, kind, state, session_id, run_id, agent, before_pr, created_at, updated_at)
+		VALUES (?, ?, 'review', 'pending', ?, ?, 'antigravity', '{"repo":"org/app","branch":"feat/window","paths":["internal/core/auth.go"]}', ?, ?)`,
+		iss.ID, p.ID, sessID, runWin, now+5, now+5)
+	roundWin, _ := wlWin.LastInsertId()
+	jWin, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO runner_jobs(owner_id, kind, cli, state, input, result, timeout, created_at, finished_at)
+		VALUES (?, 'audit', 'gateway', 'done', '{}', '{"answer":"{\"summary\":\"ok\",\"findings\":[]}"}', 600, ?, ?)`, e.admin.ID(), now+5, now+5)
+	jobWin, _ := jWin.LastInsertId()
+	aWin, _ := e.s.db.W.ExecContext(e.ctx, `INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, status, models, slot, job_id, request_key, purpose, author_model, created_at)
+		VALUES (?, ?, ?, 'org/app', 'branch', 'feat/window', 'running', '["gateway/audit"]', 0, ?, ?, 'review', 'gemini-4-neon', ?)`,
+		p.ID, f.ID, e.admin.ID(), jobWin, "review-round:"+itoa64(roundWin), now+5)
+	auditWin, _ := aWin.LastInsertId()
+	windowRan := false
+	e.s.afterTranscriptReview = func(id int64) {
+		if id != auditWin || windowRan {
+			return
+		}
+		windowRan = true
+		done := make(chan struct{})
+		go func() { // another goroutine, as CheckAudits is: the seam's own runs unlocked
+			defer close(done)
+			e.s.settleAudit(e.ctx, auditWin, jobWin)
+		}()
+		<-done
+		if mid, _ := e.s.auditRow(e.ctx, auditWin); mid.Status != AuditRunning {
+			t.Errorf("a settle between the transcript review and the re-lock ended the audit without its findings: status=%q", mid.Status)
+		}
+	}
+	e.s.settleAudit(e.ctx, auditWin, jobWin)
+	e.s.afterTranscriptReview = nil
+	if !windowRan {
+		t.Fatalf("the transcript review never ran for the window audit")
+	}
+	winDone, _ := e.s.auditRow(e.ctx, auditWin)
+	_ = e.s.loadFindings(e.ctx, winDone)
+	if winDone.Status != AuditDone || len(winDone.Findings) != 1 {
+		t.Fatalf("window audit: want done with its transcript finding; status=%q findings=%+v", winDone.Status, winDone.Findings)
+	}
+
 	// 2. 3780.3 & 3780.17b & 3780.27: LLM error + failing TDD records state='partial' on Round 1,
 	// panelFindingFinder skips 'deterministic/tdd', and Round 2 does NOT re-run or re-raise it!
 	llmErr := &captureCrossFamilyLLM{err: errors.New("gateway 503")}

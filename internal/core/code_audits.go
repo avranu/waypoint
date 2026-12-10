@@ -1481,20 +1481,34 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 				if prep, release := s.prepareTranscriptQualityReview(ctx, a); prep != nil {
 					// Mark this audit as mid-settlement before releasing auditLocks so
 					// concurrent CheckAudits / event callers don't settle it without
-					// transcript findings, and defer cleanup so panics never leak (3780.2).
+					// transcript findings (3780.2). The marker and the round's
+					// in-flight guard stay up until the audit lock is held again:
+					// dropped any sooner, a settle in between ends the audit
+					// without them (3987.3). Only a panic drops them unlocked.
 					s.auditSettlingTranscript.Store(id, struct{}{})
+					dropGuards := func() {
+						s.auditSettlingTranscript.Delete(id)
+						release()
+					}
 					var trOut *transcriptReviewOutcome
 					func() {
+						reviewed := false
 						defer func() {
-							release()
-							s.auditSettlingTranscript.Delete(id)
+							if !reviewed {
+								dropGuards()
+							}
 						}()
 						unlock()
 						locked = false
 						trOut = s.executeTranscriptQualityReview(ctx, prep)
+						reviewed = true
 					}()
+					if h := s.afterTranscriptReview; h != nil {
+						h(id)
+					}
 					unlock = s.auditLocks.lock(id)
 					locked = true
+					dropGuards()
 					cur, cerr := s.auditRow(ctx, id)
 					if cerr != nil || cur.Status != AuditRunning || cur.JobID == nil || *cur.JobID != jobID {
 						return
