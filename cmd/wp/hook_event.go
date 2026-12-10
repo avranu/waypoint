@@ -363,7 +363,9 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 		}
 	}
 	if id == "" && cwd != "" {
+		c.stateMu.Lock()
 		id = c.state.sessionIn(cwd)
+		c.stateMu.Unlock()
 	}
 	if id == "" {
 		id, hcli = harnessSessionID(os.Getenv, cwd)

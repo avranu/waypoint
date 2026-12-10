@@ -437,8 +437,17 @@ func writeJSON(path string, v any) error {
 
 // cli carries settings and output for one invocation.
 type cli struct {
-	dir              string
-	cfg              Config
+	dir string
+	cfg Config
+	// stateMu is a non-reentrant mutex guarding in-memory c.state for
+	// multi-goroutine *cli callers (runner, gateway, gate queue, pasted/posted
+	// helpers). In memory mode (c.dir == "") it is held across caller callbacks
+	// in changeState/readState/readStateErr, so callbacks must not re-enter
+	// state helpers or cli.send/addSessionHeaders. Single-command CLI/hook
+	// invocations run sequentially on one goroutine. Only the helpers named
+	// above take it; other direct c.state readers (claims, hooks, guard, kit)
+	// run on one goroutine and must not be called concurrently with a write.
+	stateMu          sync.Mutex
 	state            State
 	out              io.Writer
 	err              io.Writer
@@ -487,18 +496,73 @@ func (c *cli) loadState() State {
 	return s
 }
 
+// readState invokes fn with the current State. When c.dir != "", it reads a
+// fresh snapshot from state.json (falling back to an empty State on error);
+// when c.dir == "", it holds the non-reentrant c.stateMu across fn so in-place
+// map mutations in changeState cannot race with readers. Callbacks must not
+// mutate *State or re-enter state helpers.
+func (c *cli) readState(fn func(*State)) {
+	if err := c.readStateErr(fn); err != nil {
+		var empty State
+		fn(&empty)
+	}
+}
+
+// readStateErr is readState that returns any state.json read/parse error
+// without invoking fn, rather than substituting an empty State. Callbacks must
+// not mutate *State or re-enter state helpers (c.stateMu is non-reentrant).
+func (c *cli) readStateErr(fn func(*State)) error {
+	if c.dir != "" {
+		var st State
+		if err := readJSON(filepath.Join(c.dir, "state.json"), &st); err != nil {
+			return err
+		}
+		fn(&st)
+		return nil
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	fn(&c.state)
+	return nil
+}
+
+// cloneState returns an independent copy of the current State (loaded from
+// state.json when c.dir != "", or deep-copied from in-memory c.state under
+// c.stateMu when c.dir == "") so callers can inspect it after returning.
+func (c *cli) cloneState() (State, error) {
+	if c.dir != "" {
+		var st State
+		if err := readJSON(filepath.Join(c.dir, "state.json"), &st); err != nil {
+			return State{}, err
+		}
+		return st, nil
+	}
+	c.stateMu.Lock()
+	b, err := json.Marshal(c.state)
+	c.stateMu.Unlock()
+	if err != nil {
+		return State{}, err
+	}
+	var out State
+	if err := json.Unmarshal(b, &out); err != nil {
+		return State{}, err
+	}
+	return out, nil
+}
+
 // freshState is the state as saved now, for a decision another wp may have
 // changed since this one loaded it; the loaded one when there is no file
-// (WP-2259).
+// (WP-2259). The loaded one's maps are shared, not copied.
 func (c *cli) freshState() State {
-	if c.dir == "" {
-		return c.state
+	if c.dir != "" {
+		var s State
+		if err := readJSON(filepath.Join(c.dir, "state.json"), &s); err == nil {
+			return s
+		}
 	}
-	var s State
-	if err := readJSON(filepath.Join(c.dir, "state.json"), &s); err != nil {
-		return c.state
-	}
-	return s
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.state
 }
 
 // updateState re-reads the state, applies change and saves it, under a
@@ -525,6 +589,8 @@ func (c *cli) claimStateWithin(wait time.Duration, change func(*State)) error {
 
 func (c *cli) changeState(wait time.Duration, mustRead bool, change func(*State)) error {
 	if c.dir == "" {
+		c.stateMu.Lock()
+		defer c.stateMu.Unlock()
 		change(&c.state)
 		return nil
 	}
@@ -551,7 +617,9 @@ func (c *cli) changeState(wait time.Duration, mustRead bool, change func(*State)
 	}
 	change(&s)
 	s.pruneGoneClaims()
+	c.stateMu.Lock()
 	c.state = s
+	c.stateMu.Unlock()
 	return writeJSON(path, s)
 }
 
