@@ -777,6 +777,15 @@ func (s *Service) onBabysitEvent(ctx context.Context, e *Event) {
 	if id == 0 && e.Kind == EvCodeAudit {
 		if audit, ok := e.Data["audit"].(int64); ok {
 			_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(pr_id, 0) FROM code_audits WHERE id = ?`, audit).Scan(&id)
+			if id == 0 && ((e.Field == "" && e.New == AuditDone) || e.Field == "findings") {
+				for _, matchID := range s.matchingOpenPRsForAudit(ctx, audit) {
+					var n int
+					if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM babysits WHERE pr_id = ? AND ended_at IS NULL`, matchID).Scan(&n); err == nil && n > 0 {
+						s.nudgeBabysit(matchID, true)
+					}
+				}
+				return
+			}
 		}
 	}
 	if id == 0 {
@@ -1713,7 +1722,7 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 	}
 	// Ensure a verifying follow-up audit is queued (or cooling down for retry)
 	// before readiness evaluates unverified agent-fixed holds on moved heads.
-	_, verifyRetryLater := s.ensureVerifyingFollowUpAudit(ctx, pr)
+	verifyWaiting, verifyRetryLater := s.ensureVerifyingFollowUpAudit(ctx, pr)
 	rd, err := s.readiness(ctx, pr)
 	if err != nil {
 		if readFault(err) {
@@ -1745,8 +1754,12 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 		bg := withoutLineLocks(context.WithoutCancel(ctx))
 		s.goBG(func() { s.maybeAutoMerge(bg, pr.ID) })
 	case personal(pr, rd.Reasons) != "":
-		if verifyRetryLater && onlyAuditPersonal(pr, rd.Reasons) {
-			s.setState(ctx, b, pr, BabysitWatching, "verifying follow-up audit failed; retrying after cooldown")
+		if (verifyWaiting || verifyRetryLater) && onlyAuditPersonal(pr, rd.Reasons) {
+			wait := "verifying follow-up audit failed; retrying after cooldown"
+			if verifyWaiting {
+				wait = "waiting for verifying follow-up audit to finish"
+			}
+			s.setState(ctx, b, pr, BabysitWatching, wait)
 			return
 		}
 		why := personal(pr, rd.Reasons)
@@ -2433,7 +2446,7 @@ func onlyAuditPersonal(pr *PullRequest, reasons []string) bool {
 		if !isPersonalReason(pr, r) {
 			continue
 		}
-		if !auditHoldReason(r) {
+		if !auditHoldReason(r) || !strings.Contains(r, "marked fixed by an agent without a verifying follow-up audit") {
 			return false
 		}
 		foundAudit = true
