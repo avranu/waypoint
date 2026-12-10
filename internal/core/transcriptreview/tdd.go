@@ -167,7 +167,7 @@ func AnalyzeTDD(events []Event) TDDAnalysis {
 }
 
 // redGreenCycle reports whether events hold a red-before-green cycle: a red
-// run (a failing test run after a test edit, not a test-file syntax error:
+// run (a failing test run after a test edit, not a syntax error:
 // audit 3780.7, 3780.10, 3780.21), a production code edit after it, and a
 // passing run after the last code edit. With optimistic, what the transcript
 // doesn't show counts the way that makes a cycle: a run with no result is
@@ -203,7 +203,7 @@ func redGreenCycle(events []Event, optimistic bool) bool {
 				continue
 			}
 			if ev.Failed {
-				red = red || testEdited && !isTestSyntaxError(ev.FailedBy)
+				red = red || testEdited && !isSyntaxError(ev.FailedBy)
 			} else {
 				green = true
 			}
@@ -237,27 +237,12 @@ func mentionsFailureMode(text string) bool {
 	return false
 }
 
-// isTestSyntaxError detects syntax/parse errors in test files (e.g. Go
-// `*_test.go:12: syntax error:` or JS/Python `SyntaxError` in a test file)
-// while allowing legitimate red-phase compile failures such as calling a not-
-// yet-implemented production symbol (`undefined: Foo`).
-func isTestSyntaxError(failedBy string) bool {
-	low := strings.ToLower(failedBy)
-	if low == "" {
-		return false
-	}
-	hasSyntax := strings.Contains(low, "syntax error") ||
-		strings.Contains(low, "syntaxerror") ||
-		strings.Contains(low, "unexpected token") ||
-		strings.Contains(low, "expected ';'") ||
-		strings.Contains(low, "expected ')'") ||
-		strings.Contains(low, "expected '}'")
-	if !hasSyntax {
-		return false
-	}
-	return strings.Contains(low, "_test.go") ||
-		strings.Contains(low, ".test.") ||
-		strings.Contains(low, ".spec.") ||
-		strings.Contains(low, "test_") ||
-		!strings.Contains(low, ".go")
+// isSyntaxError reports a run that stopped at a syntax error: the code
+// didn't parse, so no test ran and it is no red phase, whichever file and
+// language the error is in (audit 3780.7, 3987.4). A compile error that
+// parses, such as calling a not-yet-written symbol (`undefined: Foo`), is the
+// usual red phase and is not one. failedBy is failureSummary's line, which
+// names a syntax error first when there is one, by the same pattern.
+func isSyntaxError(failedBy string) bool {
+	return failedBy != "" && syntaxErrorRE.MatchString(failedBy)
 }

@@ -698,7 +698,7 @@ func TestCrossFamilyTranscriptReviewFailsClosedOnUnknownAuthorAndIgnoresUnredact
 		`{"type":"assistant","timestamp":"2026-12-09T08:00:00Z","message":{"content":[{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"internal/core/auth_test.go"}}]}}`,
 		`{"type":"user","timestamp":"2026-12-09T08:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"ok"}]}}`,
 		`{"type":"assistant","timestamp":"2026-12-09T08:00:02Z","message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"go test ./internal/core"}}]}}`,
-		`{"type":"user","timestamp":"2026-12-09T08:00:03Z","message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":"--- FAIL: TestAuth"}]}}`,
+		`{"type":"user","timestamp":"2026-12-09T08:00:03Z","message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":"Exit code 1\n--- FAIL: TestAuth"}]}}`,
 		`{"type":"assistant","timestamp":"2026-12-09T08:00:04Z","message":{"content":[{"type":"tool_use","id":"t3","name":"Edit","input":{"file_path":"internal/core/auth.go"}}]}}`,
 		`{"type":"user","timestamp":"2026-12-09T08:00:05Z","message":{"content":[{"type":"tool_result","tool_use_id":"t3","is_error":false,"content":"ok"}]}}`,
 		`{"type":"assistant","timestamp":"2026-12-09T08:00:06Z","message":{"content":[{"type":"tool_use","id":"t4","name":"Bash","input":{"command":"go test ./internal/core"}}]}}`,
@@ -1003,7 +1003,7 @@ func TestShipTDDGateJudgesOnlyTheShippingSession(t *testing.T) {
 	}
 	ingestTestTranscript(t, e, e.admin, "devbox", "sess-wrote-it", "main", "main", strings.Join([]string{
 		line(0, "assistant", use("a1", "Edit", `{"file_path":"internal/core/auth_test.go"}`)), line(1, "user", result("a1", false, "ok")),
-		line(2, "assistant", use("a2", "Bash", `{"command":"go test ./internal/core"}`)), line(3, "user", result("a2", true, "--- FAIL: TestAuth")),
+		line(2, "assistant", use("a2", "Bash", `{"command":"go test ./internal/core"}`)), line(3, "user", result("a2", true, "Exit code 1\n--- FAIL: TestAuth")),
 		line(4, "assistant", use("a3", "Edit", `{"file_path":"internal/core/auth.go"}`)), line(5, "user", result("a3", false, "ok")),
 		line(6, "assistant", use("a4", "Bash", `{"command":"go test ./internal/core"}`)), line(7, "user", result("a4", false, "ok")),
 	}, "\n"))

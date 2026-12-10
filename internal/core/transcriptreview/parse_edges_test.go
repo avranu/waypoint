@@ -23,7 +23,7 @@ func TestParseEvents_EditTestCapKeepsTheSessionEnd(t *testing.T) {
 		b.WriteString(claudeCall(fmt.Sprintf("r%d", i), 0, "Bash", bashInput("go test ./internal/other"), false, "ok"))
 	}
 	b.WriteString(claudeCall("e1", 60, "Edit", `{"file_path":"internal/core/auth_test.go"}`, false, "ok"))
-	b.WriteString(claudeCall("t1", 61, "Bash", bashInput("go test ./internal/core"), true, "--- FAIL: TestAuth"))
+	b.WriteString(claudeCall("t1", 61, "Bash", bashInput("go test ./internal/core"), true, "Exit code 1\n--- FAIL: TestAuth"))
 	b.WriteString(claudeCall("e2", 62, "Edit", `{"file_path":"internal/core/auth.go"}`, false, "ok"))
 	b.WriteString(claudeCall("t2", 63, "Bash", bashInput("go test ./internal/core"), false, "ok"))
 
@@ -98,7 +98,7 @@ func TestAnalyzeTDD_TestWrittenThroughBashCounts(t *testing.T) {
 	}
 	// A production fix through sed -i after the red run is the code edit.
 	jsonl = claudeCall("e", 0, "Edit", `{"file_path":"internal/core/auth_test.go"}`, false, "ok") +
-		claudeCall("t1", 1, "Bash", bashInput("go test ./internal/core"), true, "--- FAIL: TestAuth") +
+		claudeCall("t1", 1, "Bash", bashInput("go test ./internal/core"), true, "Exit code 1\n--- FAIL: TestAuth") +
 		claudeCall("s", 2, "Bash", bashInput("sed -i 's/a/b/' internal/core/auth.go"), false, "") +
 		claudeCall("t2", 3, "Bash", bashInput("go test ./internal/core"), false, "ok")
 	ev, _ = ParseEvents(strings.NewReader(jsonl), ParseOptions{})
@@ -227,7 +227,7 @@ func claudeResult(id string, sec int, isErr bool, result string) string {
 func TestAnalyzeTDD_TestRunWithNoResultIsNotGreen(t *testing.T) {
 	var b strings.Builder
 	b.WriteString(claudeCall("e1", 0, "Edit", `{"file_path":"internal/core/auth_test.go"}`, false, "ok"))
-	b.WriteString(claudeCall("t1", 1, "Bash", bashInput("go test ./internal/core"), true, "--- FAIL: TestAuth"))
+	b.WriteString(claudeCall("t1", 1, "Bash", bashInput("go test ./internal/core"), true, "Exit code 1\n--- FAIL: TestAuth"))
 	b.WriteString(claudeCall("e2", 2, "Edit", `{"file_path":"internal/core/auth.go"}`, false, "ok"))
 	b.WriteString(claudeUse("t2", 3, "Bash", bashInput("go test ./internal/core")))
 	ev, err := ParseEvents(strings.NewReader(b.String()), ParseOptions{})

@@ -10,7 +10,7 @@ func TestAnalyzeTDD_ClaudeRedBeforeGreen(t *testing.T) {
 		`{"type":"assistant","timestamp":"2026-12-09T08:00:00Z","message":{"content":[{"type":"thinking","text":"First let me write a failing test to verify what would make this fail before changing production code."},{"type":"tool_use","id":"t1","name":"Edit","input":{"file_path":"internal/core/auth_test.go"}}]}}`,
 		`{"type":"user","timestamp":"2026-12-09T08:00:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"ok"}]}}`,
 		`{"type":"assistant","timestamp":"2026-12-09T08:00:02Z","message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"go test ./internal/core -run TestAuthCheck"}}]}}`,
-		`{"type":"user","timestamp":"2026-12-09T08:00:03Z","message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":"--- FAIL: TestAuthCheck (0.01s)\nFAIL\tgit.jmann.me/claude/waypoint/internal/core"}]}}`,
+		`{"type":"user","timestamp":"2026-12-09T08:00:03Z","message":{"content":[{"type":"tool_result","tool_use_id":"t2","is_error":true,"content":"Exit code 1\n--- FAIL: TestAuthCheck (0.01s)\nFAIL\tgit.jmann.me/claude/waypoint/internal/core"}]}}`,
 		`{"type":"assistant","timestamp":"2026-12-09T08:00:04Z","message":{"content":[{"type":"tool_use","id":"t3","name":"Edit","input":{"file_path":"internal/core/auth.go"}}]}}`,
 		`{"type":"user","timestamp":"2026-12-09T08:00:05Z","message":{"content":[{"type":"tool_result","tool_use_id":"t3","is_error":false,"content":"ok"}]}}`,
 		`{"type":"assistant","timestamp":"2026-12-09T08:00:06Z","message":{"content":[{"type":"tool_use","id":"t4","name":"Bash","input":{"command":"go test ./internal/core -run TestAuthCheck"}}]}}`,
@@ -377,7 +377,7 @@ func TestAnalyzeTDD_BashStashRevertVerificationCountsAsRedBeforeGreen(t *testing
 		`{"type":"assistant","timestamp":"2026-12-09T08:00:04Z","message":{"content":[{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"git stash push -- internal/core/auth.go"}}]}}`,
 		`{"type":"user","timestamp":"2026-12-09T08:00:05Z","message":{"content":[{"type":"tool_result","tool_use_id":"t3","is_error":false,"content":"Saved working directory"}]}}`,
 		`{"type":"assistant","timestamp":"2026-12-09T08:00:06Z","message":{"content":[{"type":"tool_use","id":"t4","name":"Bash","input":{"command":"go test ./internal/core -run TestAuth"}}]}}`,
-		`{"type":"user","timestamp":"2026-12-09T08:00:07Z","message":{"content":[{"type":"tool_result","tool_use_id":"t4","is_error":true,"content":"--- FAIL: TestAuth"}]}}`,
+		`{"type":"user","timestamp":"2026-12-09T08:00:07Z","message":{"content":[{"type":"tool_result","tool_use_id":"t4","is_error":true,"content":"Exit code 1\n--- FAIL: TestAuth"}]}}`,
 		`{"type":"assistant","timestamp":"2026-12-09T08:00:08Z","message":{"content":[{"type":"tool_use","id":"t5","name":"Bash","input":{"command":"git stash pop"}}]}}`,
 		`{"type":"user","timestamp":"2026-12-09T08:00:09Z","message":{"content":[{"type":"tool_result","tool_use_id":"t5","is_error":false,"content":"Dropped refs/stash@{0}"}]}}`,
 		`{"type":"assistant","timestamp":"2026-12-09T08:00:10Z","message":{"content":[{"type":"tool_use","id":"t6","name":"Bash","input":{"command":"go test ./internal/core -run TestAuth"}}]}}`,
@@ -429,7 +429,7 @@ func TestParseEvents_ManyPlainShellCommandsDoNotStarveEditAndTestBudget(t *testi
 	b.WriteString(`{"type":"assistant","timestamp":"2026-12-09T08:10:00Z","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"internal/core/auth_test.go"}}]}}` + "\n")
 	b.WriteString(`{"type":"user","timestamp":"2026-12-09T08:10:01Z","message":{"content":[{"type":"tool_result","tool_use_id":"e1","is_error":false,"content":"ok"}]}}` + "\n")
 	b.WriteString(`{"type":"assistant","timestamp":"2026-12-09T08:10:02Z","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"go test ./internal/core"}}]}}` + "\n")
-	b.WriteString(`{"type":"user","timestamp":"2026-12-09T08:10:03Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"--- FAIL: TestAuth"}]}}` + "\n")
+	b.WriteString(`{"type":"user","timestamp":"2026-12-09T08:10:03Z","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"Exit code 1\n--- FAIL: TestAuth"}]}}` + "\n")
 	b.WriteString(`{"type":"assistant","timestamp":"2026-12-09T08:10:04Z","message":{"content":[{"type":"tool_use","id":"e2","name":"Edit","input":{"file_path":"internal/core/auth.go"}}]}}` + "\n")
 	b.WriteString(`{"type":"user","timestamp":"2026-12-09T08:10:05Z","message":{"content":[{"type":"tool_result","tool_use_id":"e2","is_error":false,"content":"ok"}]}}` + "\n")
 	b.WriteString(`{"type":"assistant","timestamp":"2026-12-09T08:10:06Z","message":{"content":[{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"go test ./internal/core"}}]}}` + "\n")

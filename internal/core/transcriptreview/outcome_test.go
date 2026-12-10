@@ -237,3 +237,129 @@ func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+// claudeCallWith is claudeCall with the record's toolUseResult, where Claude
+// Code says a call timed out, was interrupted or went to the background.
+func claudeCallWith(id string, sec int, tool, inputJSON string, isErr bool, result, toolUseResult string) string {
+	call := claudeCall(id, sec, tool, inputJSON, isErr, result)
+	use, res, _ := strings.Cut(call, "\n")
+	return use + "\n" + strings.Replace(res, `{"type":"user",`, `{"type":"user","toolUseResult":`+toolUseResult+`,`, 1)
+}
+
+// Audit 3987.1, 3987.2: a run its harness never saw end is unknown whatever
+// its text says, a test-runner failure line included, and Claude Code says a
+// call didn't end in its toolUseResult as well as in is_error.
+func TestTestRunWithNoRecordedEndIsUnknownWhateverItsText(t *testing.T) {
+	const failText = "--- FAIL: TestAuth\nFAIL\tinternal/core\t0.1s"
+	green := claudeCall("t3", 4, "Bash", bashInput("go test ./internal/core"), false, "ok\tinternal/core\t0.1s")
+	claudeAround := func(run string) string {
+		return claudeCall("e1", 0, "Edit", editTest, false, "ok") + run + claudeCall("e2", 2, "Edit", editCode, false, "ok") + green
+	}
+	unknown := func(t *testing.T, res TDDAnalysis) {
+		t.Helper()
+		if res.Status == StatusVerifiedTDD || res.FailedTestRuns != 0 || res.UnsettledTestRuns != 1 {
+			t.Fatalf("a run with no recorded end is neither red nor green; got %+v", res)
+		}
+	}
+	for name, text := range map[string]string{
+		"hook denial": "PreToolUse:Bash hook error: blocked\n" + failText,
+		"timed out":   "Command timed out after 2m 0.0s\n" + failText,
+		"interrupt":   failText + "\n[Request interrupted by user for tool use]",
+	} {
+		t.Run("claude "+name+" with a failure line", func(t *testing.T) {
+			unknown(t, analyze(t, claudeAround(claudeCall("t1", 1, "Bash", bashInput("go test ./internal/core"), true, text)), ParseOptions{}))
+		})
+	}
+	t.Run("claude background start with a failure line", func(t *testing.T) {
+		unknown(t, analyze(t, claudeAround(claudeCall("t1", 1, "Bash", `{"command":"go test ./internal/core","run_in_background":true}`, false, failText)), ParseOptions{}))
+	})
+	for name, tur := range map[string]string{
+		"timed out":   `{"stdout":"ok","timedOutAfterMs":1000}`,
+		"interrupted": `{"stdout":"ok","interrupted":true}`,
+		"background":  `{"stdout":"","backgroundTaskId":"bg1"}`,
+	} {
+		t.Run("claude "+name+" by toolUseResult is not green", func(t *testing.T) {
+			red := claudeCall("e1", 0, "Edit", editTest, false, "ok") +
+				claudeCall("t1", 1, "Bash", bashInput("go test ./internal/core"), true, "Exit code 1\n"+failText) +
+				claudeCall("e2", 2, "Edit", editCode, false, "ok")
+			res := analyze(t, red+claudeCallWith("t2", 3, "Bash", bashInput("go test ./internal/core"), false, "ok\tinternal/core\t0.1s", tur), ParseOptions{})
+			if res.Status == StatusVerifiedTDD || res.PassedTestRuns != 0 || res.UnsettledTestRuns != 1 {
+				t.Fatalf("Claude Code recorded the run as not ended; got %+v", res)
+			}
+		})
+	}
+	t.Run("claude finished run's toolUseResult changes nothing", func(t *testing.T) {
+		red := claudeCall("e1", 0, "Edit", editTest, false, "ok") +
+			claudeCall("t1", 1, "Bash", bashInput("go test ./internal/core"), true, "Exit code 1\n"+failText) +
+			claudeCall("e2", 2, "Edit", editCode, false, "ok")
+		res := analyze(t, red+claudeCallWith("t2", 3, "Bash", bashInput("go test ./internal/core"), false, "ok", `{"stdout":"ok","interrupted":false}`), ParseOptions{})
+		if res.Status != StatusVerifiedTDD {
+			t.Fatalf("an ended run with interrupted=false is a pass; got %+v", res)
+		}
+	})
+
+	codex := `{"timestamp":"2026-12-09T08:00:00Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"p1","name":"apply_patch","input":` + jsonString("*** Begin Patch\n*** Update File: internal/core/auth_test.go\n*** End Patch") + `}}` + "\n" +
+		`{"timestamp":"2026-12-09T08:00:01Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell","arguments":"{\"command\":\"go test ./internal/core\"}"}}` + "\n" +
+		`{"timestamp":"2026-12-09T08:00:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":` + jsonString("Chunk ID: a1\nWall time: 10.0 seconds\nProcess running with session ID 3\nOriginal token count: 9\nOutput:\n"+failText+"\n") + `}}` + "\n"
+	t.Run("codex still running with a failure line", func(t *testing.T) {
+		res := analyze(t, codex, ParseOptions{})
+		if res.FailedTestRuns != 0 || res.UnsettledTestRuns != 1 {
+			t.Fatalf("a process still running shows no outcome; got %+v", res)
+		}
+	})
+
+	t.Run("antigravity cancelled with a failure line", func(t *testing.T) {
+		jsonl := strings.Join([]string{
+			`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-09T08:00:00Z","tool_calls":[{"name":"write_to_file","args":{"TargetFile":"internal/core/auth_test.go"}}]}`,
+			`{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-09T08:00:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"go test ./internal/core"}}]}`,
+			`{"step_index":3,"type":"COMMAND_STATUS","created_at":"2026-12-09T08:00:02Z","status":"CANCELLED","output":` + jsonString(failText) + `}`,
+		}, "\n")
+		res := analyze(t, jsonl, ParseOptions{SourceHint: "antigravity"})
+		if res.FailedTestRuns != 0 || res.UnsettledTestRuns != 1 {
+			t.Fatalf("a cancelled run was killed, not run to its end; got %+v", res)
+		}
+	})
+
+	t.Run("opencode tool error with a failure line", func(t *testing.T) {
+		jsonl := strings.Join([]string{
+			`{"type":"opencode_part","time_created":1765267200000,"data":{"type":"tool","tool":"edit","state":{"status":"completed","input":{"filePath":"internal/core/auth_test.go"}}}}`,
+			`{"type":"opencode_part","time_created":1765267201000,"data":{"type":"tool","tool":"bash","state":{"status":"error","input":{"command":"go test ./internal/core"},"error":` + jsonString("aborted\n"+failText) + `}}}`,
+		}, "\n")
+		res := analyze(t, jsonl, ParseOptions{})
+		if res.FailedTestRuns != 0 || res.UnsettledTestRuns != 1 {
+			t.Fatalf("an OpenCode call that errored shows no outcome; got %+v", res)
+		}
+	})
+}
+
+// Audit 3987.4: a run that stops at a syntax error ran no test, whichever
+// file and language the error is in, so it is never a red phase; and the
+// rule is the same for every language (it was a file-name guess before).
+func TestSyntaxErrorIsNeverARedPhase(t *testing.T) {
+	for name, failure := range map[string]string{
+		"go test file":         "internal/core/auth_test.go:12:3: syntax error: unexpected }",
+		"go production file":   "internal/core/auth.go:12:3: syntax error: unexpected }",
+		"python test file":     `File "tests/test_auth.py", line 3` + "\nSyntaxError: invalid syntax",
+		"python production":    `File "app/auth.py", line 3` + "\nSyntaxError: invalid syntax",
+		"js production module": "src/auth.js: Unexpected token (3:4)",
+	} {
+		t.Run(name, func(t *testing.T) {
+			res := analyze(t, claudeCall("e1", 0, "Edit", editTest, false, "ok")+
+				claudeCall("t1", 1, "Bash", bashInput("go test ./internal/core"), true, "Exit code 1\n"+failure)+
+				claudeCall("e2", 2, "Edit", editCode, false, "ok")+
+				claudeCall("t2", 3, "Bash", bashInput("go test ./internal/core"), false, "ok"), ParseOptions{})
+			if res.Status == StatusVerifiedTDD {
+				t.Fatalf("a syntax error is no red phase; got %+v", res)
+			}
+		})
+	}
+	t.Run("a compile error naming a missing symbol is red", func(t *testing.T) {
+		res := analyze(t, claudeCall("e1", 0, "Edit", editTest, false, "ok")+
+			claudeCall("t1", 1, "Bash", bashInput("go test ./internal/core"), true, "Exit code 1\n# internal/core\ninternal/core/auth_test.go:9:2: undefined: CheckAuth\nFAIL\tinternal/core [build failed]")+
+			claudeCall("e2", 2, "Edit", editCode, false, "ok")+
+			claudeCall("t2", 3, "Bash", bashInput("go test ./internal/core"), false, "ok"), ParseOptions{})
+		if res.Status != StatusVerifiedTDD {
+			t.Fatalf("calling a not-yet-written symbol is the usual red phase; got %+v", res)
+		}
+	})
+}

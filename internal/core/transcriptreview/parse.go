@@ -263,6 +263,9 @@ type rawEnvelope struct {
 	} `json:"message"`
 
 	Cwd string `json:"cwd"` // Claude Code: the record's working directory
+	// Claude Code: what the tool recorded about its one result in this
+	// record, a command cut off or sent to the background among it.
+	ToolUseResult json.RawMessage `json:"toolUseResult"`
 
 	// Antigravity fields
 	StepIndex *int   `json:"step_index"`
@@ -357,11 +360,12 @@ func (p *streamParser) parseClaude(env rawEnvelope) {
 		return
 	}
 	inWin := p.inWindow(at)
+	cutOff := claudeCutOff(env.ToolUseResult, blocks)
 	for _, b := range blocks {
 		switch b.Type {
 		case "tool_result":
 			// Always settle pending tool_use calls even if result arrived at/after ToMS.
-			p.applyClaudeResult(b.ToolUseID, b.IsError, extractContentText(b.Content))
+			p.applyClaudeResult(b.ToolUseID, b.IsError, cutOff, extractContentText(b.Content))
 		case "thinking":
 			if !inWin || env.Type != "assistant" {
 				continue
@@ -409,7 +413,7 @@ func (p *streamParser) parseAntigravity(env rawEnvelope) {
 			if st == "CANCELLED" {
 				exit = nil
 			}
-			p.settle(p.agyActive, callEnd{failed: failed, run: testOutcome(outText, exit, ended),
+			p.settle(p.agyActive, callEnd{failed: failed, run: testOutcome(outText, runEnd{exit: exit, ended: ended}),
 				summary: failureSummary(outText, env.ExitCode), text: outText})
 			p.agyActive = nil
 		}
@@ -478,7 +482,7 @@ func (p *streamParser) parseCodex(env rawEnvelope) {
 		// head of the output says a command ended ("Process running with
 		// session ID …" is one still going).
 		if c, ok := p.pending.take(pl.CallID); ok && pl.CallID != "" {
-			p.settle(c, callEnd{failed: outputIndicatesFailure(pl.Output, false), run: testOutcome(pl.Output, nil, false),
+			p.settle(c, callEnd{failed: outputIndicatesFailure(pl.Output, false), run: testOutcome(headedEnd(pl.Output)),
 				summary: failureSummary(pl.Output, nil), text: pl.Output})
 		}
 		return
@@ -575,7 +579,7 @@ func (p *streamParser) parseOpenCode(env rawEnvelope) {
 		ended := strings.EqualFold(part.State.Status, "completed") && part.State.Error == ""
 		exit := part.State.Metadata.Exit
 		p.settle(&pendingCall{core: core, cmd: cmd}, callEnd{failed: failed || exit != nil && *exit != 0,
-			run: testOutcome(outText, exit, ended), summary: failureSummary(outText, exit), text: outText})
+			run: testOutcome(outText, runEnd{exit: exit, ended: ended}), summary: failureSummary(outText, exit), text: outText})
 	}
 }
 
@@ -742,13 +746,14 @@ func unquoteAgyArg(s string) string {
 }
 
 // applyClaudeResult settles a Claude Code call from its tool_result.
-// is_error=false is Claude Code's record that a foreground command exited 0;
-// a call started in the background returns at once and says nothing of how
-// its command ends. is_error=true with "Exit code N" first is a command that
-// ran and failed; without it the call never ran or was cut off (a hook or
-// the user refused it, it timed out), and what its text says is no test
-// outcome, even when it names an exit code or a failure count.
-func (p *streamParser) applyClaudeResult(callID string, isErr bool, text string) {
+// is_error=false is Claude Code's record that a foreground command exited 0,
+// unless its toolUseResult says it was cut off or sent to the background
+// (cutOff); a call started in the background returns at once and says
+// nothing of how its command ends. is_error=true with "Exit code N" first is
+// a command that ran and failed; without it the call never ran or was cut
+// off (a hook or the user refused it, it timed out), and what its text says
+// is no test outcome, even when it names an exit code or a failure line.
+func (p *streamParser) applyClaudeResult(callID string, isErr, cutOff bool, text string) {
 	if callID == "" {
 		return
 	}
@@ -756,12 +761,46 @@ func (p *streamParser) applyClaudeResult(callID string, isErr bool, text string)
 	if !ok {
 		return
 	}
-	var exit *int
-	if !isErr && !c.background {
-		exit = new(int)
+	var end runEnd
+	body := text
+	switch {
+	case isErr:
+		body, end = headedEnd(text)
+	case !c.background && !cutOff:
+		end.exit = new(int)
 	}
-	p.settle(c, callEnd{failed: isErr || outputIndicatesFailure(text, true), run: testOutcome(text, exit, false),
+	p.settle(c, callEnd{failed: isErr || outputIndicatesFailure(text, true), run: testOutcome(body, end),
 		summary: failureSummary(text, nil), text: text})
+}
+
+// claudeCutOff reads a Claude Code record's toolUseResult for a command
+// that didn't run to its end: one that timed out, was interrupted, or went
+// to the background (the fields internal/transcript reads for the same).
+// The record says it of its one result, so with more than one tool_result
+// in the record it says nothing.
+func claudeCutOff(raw json.RawMessage, blocks []claudeContentBlock) bool {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' {
+		return false
+	}
+	results := 0
+	for _, b := range blocks {
+		if b.Type == "tool_result" {
+			results++
+		}
+	}
+	if results != 1 {
+		return false
+	}
+	var tr struct {
+		Interrupted     bool   `json:"interrupted"`
+		TimedOutAfterMs *int64 `json:"timedOutAfterMs"`
+		BackgroundTask  string `json:"backgroundTaskId"`
+	}
+	if json.Unmarshal(raw, &tr) != nil {
+		return false
+	}
+	return tr.Interrupted || tr.TimedOutAfterMs != nil || tr.BackgroundTask != ""
 }
 
 // inBackground reads Claude Code's run_in_background flag, which models
@@ -1130,6 +1169,26 @@ func harnessHeader(out string) []string {
 	return lines[:1]
 }
 
+// runEnd is how a harness recorded a command ending: the exit code it
+// keeps for it, or only that it ran to its end. The zero value is no record
+// of an end.
+type runEnd struct {
+	exit  *int
+	ended bool
+}
+
+// headedEnd is the end Claude Code and Codex record at the head of a shell
+// call's output ("Exit code 1", "Process exited with code 0"), and the
+// output past it. Only those harnesses write one there: another's output is
+// the command's own, and its first line is not the harness's word.
+func headedEnd(out string) (string, runEnd) {
+	code, body, ok := harnessExit(out)
+	if !ok {
+		return out, runEnd{}
+	}
+	return body, runEnd{exit: &code}
+}
+
 // runOutcome is what a test run's result shows.
 type runOutcome int
 
@@ -1139,30 +1198,24 @@ const (
 	runFailed
 )
 
-// testOutcome reads how a test run ended from what its harness recorded:
-// exitCode is one the harness keeps outside the output (nil when it keeps
-// none), and ended is its word that the command ran to its end without
-// saying how it exited. A test-runner failure line fails a run; past that an
-// exit code, the harness's or one at the head of the output, decides. With
-// none, a run that ended fails on a failure count or exit status in its log
-// and otherwise passes. Anything else (a background start, a process still
-// running, a call a hook or the user refused, one cut off or cancelled)
-// shows no test ending and is unknown, never a pass or a red phase (audit
-// 3949.2): what its text says isn't a test's.
-func testOutcome(out string, exitCode *int, ended bool) runOutcome {
-	code, body, headed := harnessExit(out)
-	if exitCode != nil {
-		code, headed = *exitCode, true
-	}
+// testOutcome reads how a test run ended. Its harness's record of an end
+// comes first: with none (a background start, a process still running, a
+// call a hook or the user refused, one cut off or cancelled) the run is
+// unknown, never a pass or a red phase, whatever its text says, a
+// test-runner failure line included (audit 3949.2, 3987.1). Once the harness
+// says it ended, a test-runner failure line fails it (`go test | tee` exits
+// 0); past that its exit code decides, and with none recorded a failure
+// count or the last exit status in its log fails it, and otherwise it passed.
+func testOutcome(body string, end runEnd) runOutcome {
 	switch {
+	case end.exit == nil && !end.ended:
+		return runUnknown
 	case hasStrictFailLine(body):
 		return runFailed
-	case headed && code != 0:
+	case end.exit != nil && *end.exit != 0:
 		return runFailed
-	case headed:
+	case end.exit != nil:
 		return runPassed
-	case !ended:
-		return runUnknown
 	case logShowsFailure(body):
 		return runFailed
 	}
@@ -1275,7 +1328,7 @@ func slicesContains(ss []string, want string) bool {
 }
 
 // failureSummary names why a command failed, most telling first: a syntax
-// error (so isTestSyntaxError can see one in a test file), a test-runner
+// error (so isSyntaxError can see one), a test-runner
 // failure line, then the exit code the harness recorded, then the last exit
 // code a log printed.
 func failureSummary(out string, exitCode *int) string {
