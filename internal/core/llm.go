@@ -450,7 +450,7 @@ func (c *httpLLM) openaiComplete(ctx context.Context, p *AIProvider, model strin
 	body := map[string]any{
 		"model": model,
 		"messages": []map[string]string{
-			{"role": "system", "content": system + "\nReply with only a JSON object matching this schema: " + string(sb)},
+			{"role": "system", "content": system + "\nReply with only a raw JSON object matching this schema (include every required key at the top level, no wrapper object, no prose, no code fence): " + string(sb)},
 			{"role": "user", "content": prompt},
 		},
 		"response_format": map[string]any{
@@ -650,15 +650,102 @@ func (c *httpLLM) ollamaComplete(ctx context.Context, p *AIProvider, model, syst
 // extractJSON finds the JSON object in a reply that may wrap it in prose or
 // a code fence.
 func extractJSON(s string) (json.RawMessage, error) {
+	trimmed := strings.TrimSpace(s)
+	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") && json.Valid([]byte(trimmed)) {
+		return json.RawMessage(trimmed), nil
+	}
+	if raw, ok := extractFencedJSON(s); ok {
+		return raw, nil
+	}
+	if raw, ok := extractTopLevelJSONObject(s); ok {
+		return raw, nil
+	}
 	start, end := strings.Index(s, "{"), strings.LastIndex(s, "}")
 	if start < 0 || end < start {
 		return nil, errors.New("the model's answer wasn't JSON")
 	}
-	raw := json.RawMessage(s[start : end+1])
-	if !json.Valid(raw) {
-		return nil, errors.New("the model's answer wasn't valid JSON")
+	return nil, errors.New("the model's answer wasn't valid JSON")
+}
+
+// extractFencedJSON returns the last fenced code block whose content is a valid
+// JSON object.
+func extractFencedJSON(s string) (json.RawMessage, bool) {
+	var last json.RawMessage
+	for rest := s; ; {
+		i := strings.Index(rest, "```")
+		if i < 0 {
+			break
+		}
+		body := rest[i+3:]
+		end := strings.Index(body, "```")
+		if end < 0 {
+			break
+		}
+		block := body[:end]
+		rest = body[end+3:]
+		if nl := strings.IndexByte(block, '\n'); nl >= 0 {
+			first := strings.TrimSpace(block[:nl])
+			if first == "" || !strings.HasPrefix(first, "{") {
+				block = block[nl+1:]
+			}
+		} else {
+			block = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(block), "json"))
+		}
+		block = strings.TrimSpace(block)
+		if strings.HasPrefix(block, "{") && strings.HasSuffix(block, "}") && json.Valid([]byte(block)) {
+			last = json.RawMessage(block)
+		}
 	}
-	return raw, nil
+	return last, len(last) > 0
+}
+
+// extractTopLevelJSONObject scans top-level balanced {...} spans (respecting
+// JSON strings and escapes) and returns the last valid JSON object. An unclosed
+// outer object never reaches depth 0, leaving truncated JSON for salvageFindings.
+func extractTopLevelJSONObject(s string) (json.RawMessage, bool) {
+	var last json.RawMessage
+	depth := 0
+	start := -1
+	inStr := false
+	esc := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if depth == 0 {
+			if c == '{' {
+				start = i
+				depth = 1
+				inStr, esc = false, false
+			}
+			continue
+		}
+		if inStr {
+			switch {
+			case esc:
+				esc = false
+			case c == '\\':
+				esc = true
+			case c == '"':
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				cand := json.RawMessage(s[start : i+1])
+				if json.Valid(cand) {
+					last = cand
+				}
+				start = -1
+			}
+		}
+	}
+	return last, len(last) > 0
 }
 
 // sortModels puts free models first, then by name.

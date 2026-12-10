@@ -18,6 +18,7 @@ type PRQuery struct {
 	State   string // open (drafts too), merged, closed; "" for all
 	Text    string // in the title, repo or number
 	Repo    string // exactly this repo (owner/name), ignoring case
+	Head    string // exactly this head branch; any age, so Days doesn't hide an old merge
 	Days    int    // the period: open ones, and ones opened, merged, closed or updated in it
 }
 
@@ -165,9 +166,17 @@ func (s *Service) ListPullRequests(ctx context.Context, actor *Actor, q PRQuery)
 	}
 	since := s.now().AddDate(0, 0, -q.Days).UnixMilli()
 	vis, args := prVisible(actor, projectID)
-	where := []string{vis, `(p.state IN ('open','draft') OR coalesce(p.merged_at, 0) >= ? OR coalesce(p.closed_at, 0) >= ?
-		OR coalesce(p.opened_at, p.created_at) >= ? OR p.updated_at >= ?)`}
-	args = append(args, since, since, since, since)
+	where := []string{vis}
+	if h := strings.TrimSpace(q.Head); h != "" {
+		// One branch's pull requests are few, and wp ship asks whether one
+		// ever merged: no period, which would hide an older merge (WP-2259).
+		where = append(where, `p.head_ref = ?`)
+		args = append(args, h)
+	} else {
+		where = append(where, `(p.state IN ('open','draft') OR coalesce(p.merged_at, 0) >= ? OR coalesce(p.closed_at, 0) >= ?
+		OR coalesce(p.opened_at, p.created_at) >= ? OR p.updated_at >= ?)`)
+		args = append(args, since, since, since, since)
+	}
 	switch q.State {
 	case "", "all":
 	case "open":
@@ -636,6 +645,8 @@ type PRDetail struct {
 	// MergeAfter: the pull requests it merges after (WP-912), those whoever
 	// asks may see.
 	MergeAfter []PRMergeWait `json:"merge_after,omitempty"`
+	// Churn: deterministic review-churn status and diagnosis hold (WP-2232, WP-ADR170).
+	Churn *PRChurnStatus `json:"churn,omitempty"`
 }
 
 const maxTimeline = 300
@@ -731,6 +742,9 @@ func (s *Service) GetPullRequest(ctx context.Context, actor *Actor, id int64) (*
 	if pr, err := s.prByID(ctx, s.db.R, id); err == nil {
 		if d.Shipping, err = s.prShipping(ctx, actor, pr); err != nil {
 			return nil, err
+		}
+		if ch := s.prChurnStatus(ctx, pr); ch != nil && (ch.HoldActive || ch.Report.Tripped || ch.LatestDiagnosis != nil) {
+			d.Churn = ch
 		}
 	}
 	d.LeftOpen = s.leftOpen(ctx, id)

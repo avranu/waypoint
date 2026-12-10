@@ -299,6 +299,9 @@ func decideRound(in roundIn) roundOut {
 	if in.RunOpen && in.Unshipped && in.PRGone && !in.PROpen {
 		return roundOut{Do: doSettle, Why: "its pull request was merged or closed while the review was under way"}
 	}
+	if in.Halted && in.Unshipped && !in.PROpen {
+		return roundOut{Do: doNothing, Settled: "Waypoint stopped shipping it and told a person"}
+	}
 	if !in.RunOpen {
 		if out, ok := endOf(in); ok {
 			return out
@@ -880,7 +883,9 @@ func (s *Service) releaseEnded(ctx context.Context, id int64, out roundOut) erro
 }
 
 // settleRound ends a round whose pull request was merged or closed while the
-// run was open (doSettle), and the run with it: nothing is opened.
+// run was open (doSettle), and the run with it: nothing is opened. It also
+// clears any prior ship_first retry marker so shipSettledRounds does not
+// re-select the settled round.
 func (s *Service) settleRound(ctx context.Context, id int64, r *roundRow, out roundOut) error {
 	if r == nil {
 		return nil
@@ -888,7 +893,10 @@ func (s *Service) settleRound(ctx context.Context, id int64, r *roundRow, out ro
 	if r.state == RoundPending || r.state == RoundRunning {
 		s.setRoundNow(ctx, id, []string{r.state}, RoundSkipped, out.Why)
 	}
-	return s.endHeldRun(ctx, SystemActor(), r.issueID, s.shipAgent(ctx, r, "", r.sessionID.Int64))
+	return s.endHeldRunWith(ctx, SystemActor(), r.issueID, s.shipAgent(ctx, r, "", r.sessionID.Int64), func(t *tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_remove(before_pr, '$.ship_first') WHERE id = ? AND before_pr != '' AND coalesce(json_extract(before_pr, '$.ship_first'), 0) > 0`, id)
+		return err
+	})
 }
 
 // advanceRound asks decideRound and does what it says for a round with a
@@ -933,6 +941,9 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 		return out, nil
 	case doSettle:
 		err = s.settleRound(ctx, id, r, out)
+		if err == nil {
+			s.cancelEndedRoundNews(ctx, id, r)
+		}
 		return out, err
 	case doReleaseAfterRunEnded:
 		unverifiedPost, uerr := s.hasUnverifiedPostCheckFix(ctx, id, in.AuditID, in.Check)

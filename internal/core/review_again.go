@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -1922,7 +1923,290 @@ func (s *Service) branchUnarmedBlock(ctx context.Context, repo, branch string, p
 	if capBlocked {
 		return roundID, blocking, fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing", plural1(blocking, "critical or high finding")), nil
 	}
+	if prID != 0 {
+		verified, verr := s.prVerifiedPostCheck(ctx, prID, roundID)
+		if verr != nil {
+			return 0, 0, "", verr
+		}
+		if verified {
+			return 0, 0, "", nil
+		}
+	}
 	return roundID, 0, "the follow-up mark check on the post-fix commit could not run", nil
+}
+
+type postCheckRoundState struct {
+	heads           []string
+	preFixSHAs      []string
+	roundCutoff     int64
+	minAuditID      int64
+	maxAuditCreated int64
+	carried         bool
+	disputed        bool
+	onPreFix        bool
+}
+
+// roundPostCheckState inspects roundID relative to pr so prVerifiedPostCheck
+// and uncheckedPostCheckNeedsAudit enforce the exact same carry, dispute,
+// pre-fix commit, and cutoff invariants. Any DB read error is returned so
+// callers fail closed.
+func (s *Service) roundPostCheckState(ctx context.Context, pr *PullRequest, roundID int64) (*postCheckRoundState, error) {
+	if pr == nil || pr.HeadSHA == "" || roundID == 0 {
+		return nil, nil
+	}
+	roundAuditID, err := s.effectiveRoundAuditID(ctx, s.db.R, roundID)
+	if err != nil {
+		return nil, err
+	}
+	checks, err := s.allRoundCheckIDs(ctx, s.db.R, roundID, false)
+	if err != nil {
+		return nil, err
+	}
+	disputed, err := s.hasAgentDisputedCriticalHigh(ctx, checks)
+	if err != nil {
+		return nil, err
+	}
+	heads, err := s.sameChangeHeads(ctx, pr)
+	if err != nil {
+		return nil, err
+	}
+	var roundCutoff int64
+	if qerr := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM review_again_decisions WHERE round_id = ?`, roundID).Scan(&roundCutoff); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+		return nil, qerr
+	}
+	var bpRaw string
+	var endedAt, updatedAt sql.NullInt64
+	if qerr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(before_pr, ''), ended_at, updated_at FROM work_log WHERE id = ?`, roundID).Scan(&bpRaw, &endedAt, &updatedAt); qerr != nil {
+		if errors.Is(qerr, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, qerr
+	}
+	if roundCutoff == 0 {
+		if endedAt.Valid && endedAt.Int64 > 0 {
+			roundCutoff = endedAt.Int64
+		} else if updatedAt.Valid && updatedAt.Int64 > 0 {
+			roundCutoff = updatedAt.Int64
+		}
+	}
+	var preFixSHAs []string
+	if bpRaw != "" {
+		var bp beforePR
+		if jerr := json.Unmarshal([]byte(bpRaw), &bp); jerr != nil {
+			return nil, jerr
+		}
+		if bp.CheckErrAt > roundCutoff {
+			roundCutoff = bp.CheckErrAt
+		}
+		// bp.HeadSHA is the initial commit roundID reviewed (pre-fix). Do not
+		// include bp.DecidedHeadSHA here: reviewAgain sets it to the post-fix
+		// commit whose check could not run, which is the commit a PR audit verifies.
+		if sha := strings.TrimSpace(bp.HeadSHA); sha != "" {
+			preFixSHAs = append(preFixSHAs, sha)
+		}
+	}
+	st := &postCheckRoundState{
+		heads:       heads,
+		roundCutoff: roundCutoff,
+		minAuditID:  roundAuditID,
+		carried:     true,
+		disputed:    disputed,
+	}
+	roundAuditIDs := make([]int64, 0, 1+len(checks))
+	if roundAuditID != 0 {
+		roundAuditIDs = append(roundAuditIDs, roundAuditID)
+	}
+	roundAuditIDs = append(roundAuditIDs, checks...)
+	for _, aid := range roundAuditIDs {
+		if aid > st.minAuditID {
+			st.minAuditID = aid
+		}
+		var createdAt int64
+		var ref, toSHA, status, purpose, model string
+		var carriedPR sql.NullInt64
+		if qerr := s.db.R.QueryRowContext(ctx, `SELECT created_at, ref, to_sha, status, purpose, model, pr_id FROM code_audits WHERE id = ?`, aid).
+			Scan(&createdAt, &ref, &toSHA, &status, &purpose, &model, &carriedPR); qerr != nil {
+			if errors.Is(qerr, sql.ErrNoRows) {
+				continue
+			}
+			return nil, qerr
+		}
+		// Require every done round/check audit (except ownReport) to be carried
+		// onto prID before trusting auditHolds (Audit: direct forge PRs and
+		// OpenPullRequest existing-PR ordering).
+		if status == AuditDone && model != ownReportModel && (!carriedPR.Valid || carriedPR.Int64 != pr.ID || purpose != "") {
+			st.carried = false
+		}
+		if createdAt > st.maxAuditCreated {
+			st.maxAuditCreated = createdAt
+		}
+		if createdAt > st.roundCutoff {
+			st.roundCutoff = createdAt
+		}
+		// Only completed audits represent pre-fix commits whose findings led to
+		// fixes; a failed/limited check on the post-fix commit must not mark the
+		// post-fix commit itself as pre-fix.
+		if status == AuditDone {
+			if sha := auditTargetSHA(toSHA, ref); sha != "" {
+				preFixSHAs = append(preFixSHAs, sha)
+			}
+		}
+	}
+	st.preFixSHAs = preFixSHAs
+	for _, pre := range preFixSHAs {
+		if slices.ContainsFunc(heads, func(h string) bool { return kernel.SameSHA(h, pre) }) {
+			st.onPreFix = true
+			break
+		}
+	}
+	return st, nil
+}
+
+// prVerifiedPostCheck reports whether prID has safely satisfied an earlier
+// pre-PR round's before_pr.unchecked_post_check block through a completed
+// post-fix full adversarial audit covering pr's current head (WP-2274):
+//   - roundID's done effective audit (if not ownReport) and every done check
+//     audit are already carried onto prID (purpose = ”, pr_id = prID),
+//   - no critical/high finding on roundID's check audits remains rejected by
+//     an agent without person confirmation (Audit #2843.2),
+//   - auditHolds on prID is empty (all carried and PR audits have zero
+//     undecided merge-holding findings and zero unverified agent fixes),
+//   - pr's current head diff (sameChangeHeads) does not carry any pre-fix
+//     commit from roundID (done audits/checks and bp.HeadSHA), and
+//   - a clean completed full adversarial audit covering pr's current head
+//     (attached PR audit or qualifying branch audit) ran after roundID's
+//     decision/check audits.
+//
+// Any DB read error is returned so callers fail closed.
+func (s *Service) prVerifiedPostCheck(ctx context.Context, prID, roundID int64) (bool, error) {
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	st, err := s.roundPostCheckState(ctx, pr, roundID)
+	if err != nil || st == nil || !st.carried || st.disputed || st.onPreFix {
+		return false, err
+	}
+	holds, _, err := s.auditHolds(ctx, pr.ID, 0)
+	if err != nil {
+		return false, err
+	}
+	if len(holds) > 0 {
+		return false, nil
+	}
+	roundKeyPrefix := fmt.Sprintf("review-round:%d", roundID)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.created_at, a.ref, a.to_sha, a.model, a.attempts, coalesce(a.request_key, '') FROM code_audits a
+		WHERE a.pr_id = ? AND a.id > ? AND a.purpose = '' AND a.status = ? AND a.target IN ('pr', 'branch')
+			AND a.model != ? AND a.instructions IN ('', ?)
+			AND a.paths = '[]' AND a.exclude = '[]' AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
+			AND NOT EXISTS (
+				SELECT 1 FROM code_audit_findings f
+				WHERE f.audit_id = a.id AND f.severity IN ('critical', 'high')
+					AND (f.state IN ('open', 'confirmed')
+						OR (f.state IN ('fixed', 'rejected') AND f.decided_by IS NULL AND f.verdict != ?))
+			)`,
+		pr.ID, st.minAuditID, AuditDone, ownReportModel, DefaultAuditInstructions, VerdictRefuted)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, createdAt int64
+		var vRef, vToSHA, model, attemptsJSON, reqKey string
+		if err := rows.Scan(&id, &createdAt, &vRef, &vToSHA, &model, &attemptsJSON, &reqKey); err != nil {
+			return false, err
+		}
+		if !prVerifierModelQualifies(model) {
+			continue
+		}
+		if reqKey == roundKeyPrefix || strings.HasPrefix(reqKey, roundKeyPrefix+":") {
+			continue
+		}
+		if createdAt < st.roundCutoff || createdAt <= st.maxAuditCreated {
+			continue
+		}
+		if attemptsJSON != "" {
+			var va CodeAudit
+			if json.Unmarshal([]byte(attemptsJSON), &va.Attempts) == nil && va.readNothing() {
+				continue
+			}
+		}
+		vSHA := auditTargetSHA(vToSHA, vRef)
+		if vSHA == "" || !slices.ContainsFunc(st.heads, func(h string) bool { return kernel.SameSHA(vSHA, h) }) {
+			continue
+		}
+		if slices.ContainsFunc(st.preFixSHAs, func(pre string) bool { return kernel.SameSHA(vSHA, pre) }) {
+			continue
+		}
+		return true, nil
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	branchVerifiers, err := s.branchVerifierAudits(ctx, pr, st.minAuditID, st.preFixSHAs)
+	if err != nil {
+		return false, err
+	}
+	for _, bv := range branchVerifiers {
+		if bv.createdAt >= st.roundCutoff && bv.createdAt > st.maxAuditCreated {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// uncheckedPostCheckNeedsAudit reports whether an unarmed PR is still blocked
+// by before_pr.unchecked_post_check (blk == 0) in a state that a post-fix
+// verifying PR audit on pr.HeadSHA can satisfy (carried, no agent-disputed
+// critical/high check finding, and pr.HeadSHA has moved past roundID's pre-fix
+// commits). The returned timestamp is the strict lower bound (createdAt > bound)
+// matching prVerifiedPostCheck's createdAt >= roundCutoff && createdAt > maxAuditCreated.
+func (s *Service) uncheckedPostCheckNeedsAudit(ctx context.Context, pr *PullRequest) (bool, int64, error) {
+	if pr == nil || pr.ArmedAt != nil || pr.HeadSHA == "" || pr.Repo == "" || pr.HeadRef == "" {
+		return false, 0, nil
+	}
+	roundID, blk, why, err := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID)
+	if err != nil || why == "" || blk != 0 || roundID == 0 {
+		return false, 0, err
+	}
+	st, err := s.roundPostCheckState(ctx, pr, roundID)
+	if err != nil || st == nil || !st.carried || st.disputed || st.onPreFix {
+		return false, 0, err
+	}
+	strictAfter := st.maxAuditCreated
+	if st.roundCutoff > 0 && st.roundCutoff-1 > strictAfter {
+		strictAfter = st.roundCutoff - 1
+	}
+	return true, strictAfter, nil
+}
+
+// hasAgentDisputedCriticalHigh reports whether any check audit in checks still
+// has a critical or high finding rejected by an agent without person
+// confirmation (Audit #2843.2).
+func (s *Service) hasAgentDisputedCriticalHigh(ctx context.Context, checks []int64) (bool, error) {
+	if len(checks) == 0 {
+		return false, nil
+	}
+	placeholders := make([]string, len(checks))
+	args := make([]any, len(checks))
+	for i, id := range checks {
+		placeholders[i] = "?"
+		args[i] = id
+	}
+	// #nosec G202 -- placeholders are literal "?" tokens built from len(checks)
+	q := `SELECT EXISTS (SELECT 1 FROM code_audit_findings
+		WHERE audit_id IN (` + strings.Join(placeholders, ",") + `)
+			AND severity IN ('critical', 'high') AND state = 'rejected'
+			AND decided_by IS NULL AND verdict != ?)`
+	args = append(args, VerdictRefuted)
+	var disputed bool
+	if err := s.db.R.QueryRowContext(ctx, q, args...).Scan(&disputed); err != nil {
+		return true, err
+	}
+	return disputed, nil
 }
 
 // branchCapBlockingRound checks whether the newest decided before-PR review
@@ -2900,6 +3184,7 @@ func (s *Service) expireChecks(ctx context.Context) {
 			s.log.WarnContext(ctx, "cancel a round's check past its patience", "audit", id, "err", err)
 		}
 	}
+	s.reviveHeldRounds(ctx)
 	s.shipSettledRounds(ctx)
 }
 
@@ -3202,6 +3487,9 @@ func nextRoundBeforePR(bp beforePR, prev *beforePR, byWaypoint bool, auditHead, 
 			next.Draft, next.Ready = prev.Draft, prev.Ready
 		}
 		next.Urgent = next.Urgent || prev.Urgent
+		if next.PRID == 0 {
+			next.PRID = prev.PRID
+		}
 		if next.Asked == "" {
 			next.Asked = prev.Asked
 		}

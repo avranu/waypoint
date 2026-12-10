@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import clsx from 'clsx'
 import {
@@ -11,14 +11,30 @@ import {
   Tag,
   X,
 } from 'lucide-react'
-import { Popover, Picker, usePopover, type PickItem } from '@/components/ui/popover'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import {
+  Popover,
+  Picker,
+  usePopover,
+  type PickItem,
+  type PopoverCloseReason,
+} from '@/components/ui/popover'
 import { Avatar, AvatarStack } from '@/components/ui/misc'
 import { EstimatePanel } from './AI'
-import { issuePickItem } from './IssuePeek'
+import { issueSuggestPickItem } from './IssuePeek'
 import { PriorityIcon, StatusIcon, TypeIcon, typeLabel } from './icons'
 import { q, usePrefetch } from '@/lib/queries'
-import { dueState, points as fmtPoints, shortDate, todayISO } from '@/lib/format'
-import { useDebounced } from '@/lib/hooks'
+import {
+  DATE_MAX,
+  DATE_MIN,
+  dueState,
+  isValidDateISO,
+  points as fmtPoints,
+  shortDate,
+  todayISO,
+} from '@/lib/format'
+import { useDebounced, useMediaQuery } from '@/lib/hooks'
 import {
   AGENT_SUGGESTIONS,
   agentLabel,
@@ -556,9 +572,14 @@ export function ParentPicker({
   const [text, setText] = useState('')
   const debounced = useDebounced(text, 150)
   const parentSearch = (t: string) =>
-    q.search(`${t} is:open ${t ? '' : 'type:epic,story order:-updated'}`.trim(), {
+    q.suggest({
+      q: t,
+      mode: 'parent',
       project: projectKey,
-      limit: 30 + (exclude?.length ?? 0),
+      hard_project: true,
+      source_issue: exclude?.[0],
+      exclude,
+      limit: 30,
     })
   usePrefetch(parentSearch(''), !disabled)
   const search = useQuery({
@@ -578,7 +599,9 @@ export function ParentPicker({
           },
         ]
       : []),
-    ...(results?.issues ?? []).filter((i) => !exclude?.includes(i.key)).map(issuePickItem),
+    ...(results?.items ?? [])
+      .filter((it) => !it.key || !exclude?.includes(it.key))
+      .map((it) => issueSuggestPickItem(it, projectKey)),
   ]
   return (
     <>
@@ -633,6 +656,12 @@ export function DatePicker({
   autoOpen?: boolean
 }) {
   const p = usePopover(autoOpen)
+  const mobile = useMediaQuery('(max-width: 639px)')
+  const errorId = useId()
+  const [draft, setDraft] = useState(value ?? '')
+  const [error, setError] = useState<string | null>(null)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const dirtyRef = useRef(false)
   const state = dueState(value, closed)
   const quick: [string, string][] = [
     ['Today', todayISO()],
@@ -641,9 +670,88 @@ export function DatePicker({
     ['Next week', todayISO(7)],
     ['In 2 weeks', todayISO(14)],
   ]
+
+  useEffect(() => {
+    if (!dirtyRef.current) setDraft(value ?? '')
+  }, [value])
+
+  const openPicker = () => {
+    dirtyRef.current = false
+    setDraft(value ?? '')
+    setError(null)
+    p.setOpen(true)
+  }
+
+  const closeAndReset = () => {
+    dirtyRef.current = false
+    setError(null)
+    p.close()
+  }
+
+  const commitDraftAndClose = () => {
+    if (!dirtyRef.current) {
+      closeAndReset()
+      return
+    }
+    const input = inputRef.current
+    const cur = input?.value ?? ''
+    const badInput = !!input?.validity.badInput
+    dirtyRef.current = false
+    if (!cur) {
+      if (!badInput && value !== null) onChange(null)
+    } else if (cur !== (value ?? '') && isValidDateISO(cur)) {
+      onChange(cur)
+    }
+    closeAndReset()
+  }
+
+  const onPopoverClose = (reason?: PopoverCloseReason) => {
+    if (reason === 'escape') {
+      closeAndReset()
+      return
+    }
+    commitDraftAndClose()
+  }
+
+  const handleToggle = () => {
+    if (p.open) commitDraftAndClose()
+    else openPicker()
+  }
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    const input = inputRef.current
+    const badInput = !!input?.validity.badInput
+    const cur = input?.value ?? ''
+    if (!cur) {
+      if (badInput) {
+        setError('Enter a valid date.')
+        input?.focus()
+        return
+      }
+      if (value !== null) onChange(null)
+      closeAndReset()
+      return
+    }
+    if (!isValidDateISO(cur)) {
+      setError('Enter a 4-digit year (1900–9999).')
+      input?.focus()
+      return
+    }
+    if (cur !== value) onChange(cur)
+    closeAndReset()
+  }
+
   return (
     <>
-      <PropButton anchor={p.anchor} onClick={p.toggle} disabled={disabled} variant={variant}>
+      <PropButton
+        anchor={p.anchor}
+        onClick={handleToggle}
+        disabled={disabled}
+        variant={variant}
+        title={placeholder}
+      >
         {icon ?? (
           <CalendarDays
             className={clsx(
@@ -663,23 +771,48 @@ export function DatePicker({
           {value ? shortDate(value) : unsetText(variant, placeholder)}
         </span>
       </PropButton>
-      <Popover open={p.open} onClose={p.close} anchor={p.anchor}>
-        <div className="flex w-full flex-col gap-1 p-1 sm:w-56">
-          <input
-            type="date"
-            value={value ?? ''}
-            onChange={(e) => {
-              onChange(e.target.value || null)
-              p.close()
-            }}
-            className="h-9 rounded-lg border border-line bg-panel px-2 text-[13px]"
-          />
+      <Popover open={p.open} onClose={onPopoverClose} anchor={p.anchor}>
+        <div className="flex w-full flex-col gap-1 p-1 sm:w-64">
+          <form onSubmit={handleSubmit} noValidate className="flex items-center gap-1">
+            <Input
+              ref={inputRef}
+              type="date"
+              autoFocus={!mobile}
+              aria-label={placeholder}
+              aria-describedby={error ? errorId : undefined}
+              min={DATE_MIN}
+              max={DATE_MAX}
+              value={draft}
+              onChange={(e) => {
+                dirtyRef.current = true
+                setDraft(e.target.value)
+                if (error) setError(null)
+              }}
+              onInput={(e) => {
+                if (error && !e.currentTarget.validity.badInput) setError(null)
+              }}
+              aria-invalid={error ? true : undefined}
+              className={clsx(
+                'min-w-0 flex-1 !px-2 !text-[13px]',
+                error && '!border-danger focus:!border-danger focus:!ring-danger/20',
+              )}
+            />
+            <Button type="submit" variant="primary" size="sm" className="!h-9 shrink-0 !rounded-lg">
+              Save
+            </Button>
+          </form>
+          {error && (
+            <p id={errorId} role="alert" className="px-1 text-xs text-danger">
+              {error}
+            </p>
+          )}
           {quick.map(([label, d]) => (
             <button
               key={label}
+              type="button"
               onClick={() => {
-                onChange(d)
-                p.close()
+                if (d !== value) onChange(d)
+                closeAndReset()
               }}
               className="flex h-8 items-center justify-between rounded-lg px-2.5 text-[13px] hover:bg-hover"
             >
@@ -689,9 +822,10 @@ export function DatePicker({
           ))}
           {value && (
             <button
+              type="button"
               onClick={() => {
                 onChange(null)
-                p.close()
+                closeAndReset()
               }}
               className="flex h-8 items-center gap-2 rounded-lg px-2.5 text-[13px] text-muted hover:bg-hover"
             >

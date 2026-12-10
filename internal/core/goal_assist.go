@@ -5,12 +5,15 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/searchquery"
 )
 
 const (
-	goalWorkMax  = 30
+	goalWorkMax  = 50
 	goalWorkScan = 3000
 	goalTaskDesc = 1500
 )
@@ -191,6 +194,8 @@ type GoalWorkItem struct {
 	Grounding string  `json:"grounding,omitempty"` // how it traces now
 	Score     float64 `json:"score"`
 	Reason    string  `json:"reason,omitempty"`
+	Match     string  `json:"match,omitempty"` // exact_key, key_prefix, exact_title, exact_phrase, exact_word, text
+	Issue     *Issue  `json:"issue,omitempty"` // summary for hover preview & icons
 }
 
 // GoalWorkList is the open work most likely to serve a goal.
@@ -205,8 +210,9 @@ type GoalWorkList struct {
 // GoalWork lists a project's open tasks no person has linked to the goal
 // yet (an agent's link or Waypoint's guess still shows, to confirm), the
 // likeliest first by shared words. Without q it keeps only plausible ones
-// (and leaves out ones a person said don't serve it); with q, every task
-// whose key, title or description has q.
+// (and leaves out ones a person said don't serve it); with q, it runs the
+// unified search engine (task codes, partial keys, numbers, phrases, boolean
+// operators) and ranks exact matches ahead of fuzzy/stemmed matches.
 func (s *Service) GoalWork(ctx context.Context, actor *Actor, goalID int64, project, q string) (*GoalWorkList, error) {
 	if actor == nil || actor.User == nil {
 		return nil, ErrUnauthorized
@@ -268,40 +274,152 @@ func (s *Service) GoalWork(ctx context.Context, actor *Actor, goalID int64, proj
 	}
 
 	q = strings.TrimSpace(q)
+	plan := searchquery.Parse(q)
 	vis, vargs := visibleSQL("i.project_id", actor)
-	args := append(anyIDs(subtree), vargs...)
+	var joinSQL string
+	var joinArgs []any
+	bmExpr := "0.0"
+
+	// Common eligibility: open, visible, not already person-linked to this goal.
+	var where []string
+	var args []any
+	where = append(where,
+		`st.category NOT IN ('done', 'canceled')`,
+		vis,
+		draftsHidden(actor, "i"),
+		`NOT EXISTS (SELECT 1 FROM knowledge_links kl WHERE kl.src_type = 'issue' AND kl.src_id = i.id AND kl.rel = 'serves' AND kl.dst_type = 'design' AND kl.dst_id = ? AND (kl.confirmed_by IS NOT NULL OR (kl.basis = '' AND kl.created_agent = '' AND kl.created_by IS NOT NULL)))`,
+	)
+	args = append(args, vargs...)
 	args = append(args, n.ID)
-	// #nosec G202 -- vis and draftsHidden are fixed conditions, the rest placeholders; values are bound
-	query := `SELECT i.id, i.title, i.description, coalesce(gt.grounding, '') FROM issues i
-		JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
-		LEFT JOIN goal_traces gt ON gt.item_type = 'issue' AND gt.item_id = i.id
-		WHERE st.category NOT IN ('done', 'canceled') AND i.project_id IN (` + idList(len(subtree)) + `) AND ` + vis + ` AND ` + draftsHidden(actor, "i") + `
-		AND NOT EXISTS (SELECT 1 FROM knowledge_links kl WHERE kl.src_type = 'issue' AND kl.src_id = i.id AND kl.rel = 'serves' AND kl.dst_type = 'design' AND kl.dst_id = ?
-			AND (kl.confirmed_by IS NOT NULL OR (kl.basis = '' AND kl.created_agent = '' AND kl.created_by IS NOT NULL)))`
-	if q != "" {
-		query += ` AND (i.title LIKE ? ESCAPE '\' OR i.description LIKE ? ESCAPE '\' OR p.key || '-' || i.number = ? COLLATE NOCASE)`
-		args = append(args, likeContains(q), likeContains(q), q)
+
+	// Allow an explicit cross-project key lookup (e.g. OTHER-42) or exact title
+	// match on another visible project (consistent with Service.Suggest);
+	// otherwise stay scoped to the goal's project subtree.
+	var exactKeyID int64
+	if plan.Key.FullKey != "" {
+		if id, err := s.resolveIssueID(ctx, s.db.R, plan.Key.FullKey); err == nil {
+			exactKeyID = id
+		}
+	}
+	var scopeOr []string
+	scopeOr = append(scopeOr, `i.project_id IN (`+idList(len(subtree))+`)`)
+	args = append(args, anyIDs(subtree)...)
+	if exactKeyID != 0 {
+		scopeOr = append(scopeOr, `i.id = ?`)
+		args = append(args, exactKeyID)
+	}
+	if q != "" && len(plan.RawExact) >= 2 {
+		scopeOr = append(scopeOr, `lower(i.title) = ?`)
+		args = append(args, strings.ToLower(plan.RawExact))
+	}
+	if len(scopeOr) == 1 {
+		where = append(where, scopeOr[0])
 	} else {
-		query += ` AND NOT EXISTS (SELECT 1 FROM goal_dismissals d WHERE d.src_type = 'issue' AND d.src_id = i.id AND d.goal_id = ?)`
+		where = append(where, `(`+strings.Join(scopeOr, " OR ")+`)`)
+	}
+
+	var orderParts []string
+	var orderArgs []any
+	if q != "" {
+		var matchOr []string
+		var matchArgs []any
+		if exactKeyID != 0 {
+			matchOr = append(matchOr, `i.id = ?`)
+			matchArgs = append(matchArgs, exactKeyID)
+		}
+		if plan.Key.PrefixKey != "" {
+			matchOr = append(matchOr, `(p.key || '-' || i.number) LIKE ? ESCAPE '\' COLLATE NOCASE`)
+			matchArgs = append(matchArgs, strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(plan.Key.PrefixKey)+"%")
+		}
+		if plan.Key.Number > 0 && plan.Key.Project == "" {
+			matchOr = append(matchOr, `i.number = ?`, `CAST(i.number AS TEXT) LIKE ?`)
+			matchArgs = append(matchArgs, plan.Key.Number, strconv.Itoa(plan.Key.Number)+"%")
+		}
+		switch {
+		case plan.FTSMatch != "":
+			joinSQL += ` LEFT JOIN (SELECT rowid AS rid, bm25(issue_search, 10.0, 5.0, 1.0) AS score FROM issue_search WHERE issue_search MATCH ?) f ON f.rid = i.id`
+			joinArgs = append(joinArgs, plan.FTSMatch)
+			bmExpr = `coalesce(f.score, 0.0)`
+			matchOr = append(matchOr, `f.rid IS NOT NULL`)
+		case plan.ExcludeFTS != "":
+			where = append(where, `i.id NOT IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)`)
+			args = append(args, plan.ExcludeFTS)
+		case plan.NeedsSQLFilter:
+			if cond, fa := plan.SQLFilter("issue_search", "i.id", "i.title", "i.description"); cond != "" {
+				matchOr = append(matchOr, cond)
+				matchArgs = append(matchArgs, fa...)
+				if plan.PositiveFTS != "" {
+					joinSQL += ` LEFT JOIN (SELECT rowid AS rid, bm25(issue_search, 10.0, 5.0, 1.0) AS score FROM issue_search WHERE issue_search MATCH ?) f ON f.rid = i.id`
+					joinArgs = append(joinArgs, plan.PositiveFTS)
+					bmExpr = `coalesce(f.score, 0.0)`
+				}
+			}
+		}
+		for _, lit := range plan.LiteralRequired {
+			where = append(where, `(instr(lower(i.title), ?) > 0 OR instr(lower(i.description), ?) > 0)`)
+			args = append(args, lit, lit)
+		}
+		if len(matchOr) > 0 {
+			where = append(where, `(`+strings.Join(matchOr, " OR ")+`)`)
+			args = append(args, matchArgs...)
+		} else if plan.ExcludeFTS == "" && len(plan.LiteralRequired) == 0 {
+			// Punctuation-only query with no matchable term (e.g. "(", "/", "-"):
+			// return no matches rather than dumping the open backlog (3010.7).
+			return out, nil
+		}
+		// Order SQL candidate window by relevance before LIMIT goalWorkScan so
+		// older exact, key-prefix, and bare-number matches are never cut off ahead
+		// of Go scoring (3010.15, 3033.9).
+		if exactKeyID != 0 {
+			orderParts = append(orderParts, `(i.id = ?) DESC`)
+			orderArgs = append(orderArgs, exactKeyID)
+		}
+		if plan.Key.PrefixKey != "" {
+			esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(plan.Key.PrefixKey)
+			orderParts = append(orderParts, `((p.key || '-' || i.number) LIKE ? ESCAPE '\' COLLATE NOCASE) DESC`)
+			orderArgs = append(orderArgs, esc+"%")
+		}
+		if plan.Key.Number > 0 && plan.Key.Project == "" {
+			orderParts = append(orderParts, `(i.number = ?) DESC`, `(CAST(i.number AS TEXT) LIKE ?) DESC`)
+			orderArgs = append(orderArgs, plan.Key.Number, strconv.Itoa(plan.Key.Number)+"%")
+		}
+		if raw := strings.ToLower(plan.RawExact); len(raw) >= 2 {
+			orderParts = append(orderParts, `(lower(i.title) = ?) DESC`, `(instr(lower(i.title), ?) > 0) DESC`)
+			orderArgs = append(orderArgs, raw, raw)
+		}
+		if bmExpr != "0.0" {
+			orderParts = append(orderParts, bmExpr+` ASC`)
+		}
+	} else {
+		where = append(where, `NOT EXISTS (SELECT 1 FROM goal_dismissals d WHERE d.src_type = 'issue' AND d.src_id = i.id AND d.goal_id = ?)`)
 		args = append(args, n.ID)
 	}
-	query += ` ORDER BY i.id DESC LIMIT ?`
-	args = append(args, goalWorkScan)
-	rows, err := s.db.R.QueryContext(ctx, query, args...)
+	orderParts = append(orderParts, `i.id DESC`)
+
+	// #nosec G202 -- vis, draftsHidden, and idList are fixed SQL fragments with bound ? placeholders
+	query := `SELECT i.id, p.key || '-' || i.number, i.title, i.description, coalesce(gt.grounding, ''), ` + bmExpr + ` FROM issues i
+		JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
+		LEFT JOIN goal_traces gt ON gt.item_type = 'issue' AND gt.item_id = i.id` + joinSQL + `
+		WHERE ` + strings.Join(where, " AND ") + ` ORDER BY ` + strings.Join(orderParts, ", ") + ` LIMIT ?`
+	allArgs := append(append(append(joinArgs, args...), orderArgs...), goalWorkScan)
+	rows, err := s.db.R.QueryContext(ctx, query, allArgs...)
 	if err != nil {
 		return nil, err
 	}
 	type cand struct {
 		id        int64
 		grounding string
-		score     float64
+		goalScore float64
+		rankScore float64
+		matchTier string
 		vec       map[string]float64
 	}
 	var list []cand
 	for rows.Next() {
 		var c cand
-		var title, desc string
-		if err := rows.Scan(&c.id, &title, &desc, &c.grounding); err != nil {
+		var key, title, desc string
+		var bm float64
+		if err := rows.Scan(&c.id, &key, &title, &desc, &c.grounding, &bm); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -310,9 +428,20 @@ func (s *Service) GoalWork(ctx context.Context, actor *Actor, goalID int64, proj
 		} else {
 			c.vec = idx.vector(title, desc)
 		}
-		c.score = cosine(c.vec, gvec)
-		if q == "" && c.score < goalSuggestMin {
-			continue
+		c.goalScore = cosine(c.vec, gvec)
+		if q == "" {
+			if c.goalScore < goalSuggestMin {
+				continue
+			}
+			c.rankScore = c.goalScore
+		} else {
+			sc := searchquery.ScoreCandidate(plan, key, title, desc, bm)
+			if exactKeyID != 0 && c.id == exactKeyID && sc.Score < 1000 {
+				sc = searchquery.CandidateScore{Score: 1000, Tier: searchquery.MatchExactKey}
+			}
+			// Search relevance leads; goal similarity acts as a gentle boost / tie-breaker.
+			c.rankScore = sc.Score + c.goalScore*25.0
+			c.matchTier = string(sc.Tier)
 		}
 		list = append(list, c)
 	}
@@ -320,18 +449,45 @@ func (s *Service) GoalWork(ctx context.Context, actor *Actor, goalID int64, proj
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	sort.SliceStable(list, func(a, b int) bool { return list[a].score > list[b].score })
+	sort.SliceStable(list, func(a, b int) bool { return list[a].rankScore > list[b].rankScore })
 	out.Matched = len(list)
+	var top []cand
 	for _, c := range list {
-		if len(out.Items) >= goalWorkMax {
+		if len(top) >= goalWorkMax {
 			break
 		}
+		top = append(top, c)
+	}
+	ids := make([]int64, len(top))
+	for i, c := range top {
+		ids[i] = c.id
+	}
+	issues, err := s.issuesByIDs(ctx, ids, false)
+	if err != nil {
+		return nil, err
+	}
+	if len(issues) > 0 {
+		if err := s.listExtras(ctx, actor, issues); err != nil {
+			return nil, err
+		}
+	}
+	byID := make(map[int64]*Issue, len(issues))
+	for _, iss := range issues {
+		byID[iss.ID] = iss
+	}
+	for _, c := range top {
 		it, err := s.kitem(ctx, actor, KIssue, c.id, "")
 		if err != nil {
 			continue
 		}
-		w := GoalWorkItem{Item: *it, Grounding: c.grounding, Score: math.Round(c.score*1000) / 1000}
-		if c.score > 0 {
+		w := GoalWorkItem{
+			Item:      *it,
+			Grounding: c.grounding,
+			Score:     math.Round(c.goalScore*1000) / 1000,
+			Match:     c.matchTier,
+			Issue:     byID[c.id],
+		}
+		if c.goalScore > 0 {
 			if shared := idx.shared(c.vec, gvec); shared != "." {
 				w.Reason = "Both are about " + shared
 			}

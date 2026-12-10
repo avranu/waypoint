@@ -346,10 +346,13 @@ func scanIDs(rows *sql.Rows) ([]int64, error) {
 // heldShipRetry, for as long as it takes: the round waits on Waypoint, not
 // on anyone, so it is never given up on. The person is told once, with the
 // error, when it has failed for heldShipRetry. A round the step carries is
-// its step's (advanceStep), unless the step has stopped.
+// its step's (advanceStep), unless the step has stopped. Rounds whose next
+// try is due come first in the window, so rounds still backing off can't
+// crowd them out of it (audit #3740.1).
 func (s *Service) shipSettledRounds(ctx context.Context) {
 	now := s.nowMS()
 	since := now - strandedShipWindow.Milliseconds()
+	giveUpMS := shipGiveUp.Milliseconds()
 	// #nosec G202 -- constant SQL fragments
 	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id FROM work_log w
 		JOIN agent_sessions x ON x.id = w.session_id
@@ -357,30 +360,67 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 		LEFT JOIN issues i ON i.id = w.issue_id
 		WHERE w.kind = 'review' AND w.before_pr != '' AND (
 			(w.issue_id IS NOT NULL AND w.run_id IS NOT NULL AND (
-				(r.ended_at IS NULL AND w.state IN ('pending', 'running', 'done') AND (
-					NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting'))
-					OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
-						AND c.settled_at IS NOT NULL))))
+				(r.ended_at IS NULL AND (
+					(coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+						AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
+						AND ((w.state IN ('running', 'done') AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')))
+							OR (w.state = 'pending' AND NOT `+fmt.Sprintf(sessionStepBusySQL, "w.session_id")+`)
+							OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
+								AND c.settled_at IS NOT NULL))))
+					OR ((w.state IN ('skipped', 'failed')
+							OR (w.state = 'interrupted' AND (SELECT count(*) FROM work_log ci WHERE ci.kind = 'review' AND ci.session_id = w.session_id AND ci.issue_id = w.issue_id AND ci.state = 'interrupted' AND coalesce(ci.reason, '') NOT IN (?, ?)) >= ?))
+						AND coalesce(w.reason, '') NOT LIKE ?
+						AND coalesce(w.reason, '') NOT IN (?, ?)
+						AND coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0
+						AND coalesce(json_extract(w.before_pr, '$.ship_next'), 0) <= ?
+						AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+						AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
+						AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')))))
 				OR (w.state IN ('skipped', 'failed', 'interrupted', 'done') AND i.resolved_at IS NULL
 					AND (r.ended_at IS NOT NULL OR x.ended_at IS NOT NULL
 						OR `+movedOnAt+` > 0)
 					AND w.id = (SELECT max(m.id) FROM work_log m WHERE m.kind = 'review' AND m.issue_id = w.issue_id)
 					AND NOT EXISTS (SELECT 1 FROM external_links l WHERE l.issue_id = w.issue_id AND l.kind = 'pull')
+					AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
+					AND (coalesce(json_extract(w.before_pr, '$.ship_first'), 0) = 0
+						OR coalesce(json_extract(w.before_pr, '$.ship_next'), 0) <= ?
+						OR ? - coalesce(json_extract(w.before_pr, '$.ship_first'), 0) >= ?)
 					AND (max(w.updated_at, coalesce(r.ended_at, 0), coalesce(x.ended_at, 0), `+heldRunEnd+`,
 						`+movedOnAt+`) > ?
 						OR coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0))))
 			OR (w.issue_id IS NULL AND w.run_id IS NULL AND (
-				(x.ended_at IS NULL AND w.state IN ('pending', 'running', 'done') AND (
-					NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting'))
-					OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
-						AND c.settled_at IS NOT NULL))))
+				(x.ended_at IS NULL AND (
+					(coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+						AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
+						AND ((w.state IN ('running', 'done') AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')))
+							OR (w.state = 'pending' AND NOT `+fmt.Sprintf(sessionStepBusySQL, "w.session_id")+`)
+							OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
+								AND c.settled_at IS NOT NULL))))
+					OR ((w.state IN ('skipped', 'failed')
+							OR (w.state = 'interrupted' AND (SELECT count(*) FROM work_log ci WHERE ci.kind = 'review' AND ci.session_id = w.session_id AND ci.issue_id IS NULL AND ci.before_pr != '' AND `+roundBranchSQL("ci")+` = `+roundBranchSQL("w")+` AND ci.state = 'interrupted' AND coalesce(ci.reason, '') NOT IN (?, ?)) >= ?))
+						AND coalesce(w.reason, '') NOT LIKE ?
+						AND coalesce(w.reason, '') NOT IN (?, ?)
+						AND coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0
+						AND coalesce(json_extract(w.before_pr, '$.ship_next'), 0) <= ?
+						AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+						AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
+						AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')))))
 				OR (w.state IN ('skipped', 'failed', 'interrupted', 'done')
 					AND (x.ended_at IS NOT NULL OR EXISTS (SELECT 1 FROM agent_runs mv WHERE mv.session_id = w.session_id AND mv.started_at > w.created_at))
 					AND NOT EXISTS (SELECT 1 FROM work_log m WHERE m.kind = 'review' AND m.issue_id IS NULL AND m.session_id IS w.session_id AND m.before_pr != '' AND `+roundBranchSQL("m")+` = `+roundBranchSQL("w")+` AND m.id > w.id)
 					AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+					AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
+					AND (coalesce(json_extract(w.before_pr, '$.ship_first'), 0) = 0
+						OR coalesce(json_extract(w.before_pr, '$.ship_next'), 0) <= ?
+						OR ? - coalesce(json_extract(w.before_pr, '$.ship_first'), 0) >= ?)
 					AND (max(w.updated_at, coalesce(x.ended_at, 0)) > ?
 						OR coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0)))))
-		ORDER BY w.id DESC LIMIT 50`, since, since)
+		ORDER BY coalesce(json_extract(w.before_pr, '$.ship_next'), 0) > ?, w.id DESC LIMIT 50`,
+		roundReplaced, roundRestarted, reviewInterruptsMax, roundCancelledBy+"%", roundReplaced, roundRestarted, now,
+		now, now, giveUpMS, since,
+		roundReplaced, roundRestarted, reviewInterruptsMax, roundCancelledBy+"%", roundReplaced, roundRestarted, now,
+		now, now, giveUpMS, since,
+		now)
 	if err != nil {
 		s.log.WarnContext(ctx, "rounds due a ship of Waypoint's", "err", err)
 		return

@@ -187,6 +187,9 @@ func TestPermissionTokens(t *testing.T) {
 	if code, b := hermes.do("POST", "/api/v1/issues", map[string]any{"project": "HOUSE", "title": "Fix sink"}); code != 200 {
 		t.Fatalf("create issue: %d %s", code, b)
 	}
+	if code, b := hermes.do("POST", "/api/v1/issues", map[string]any{"project": "HOUSE", "title": "Delegated sink", "agent": "claude"}); code != 403 || !strings.Contains(string(b), "Omit --for") || !strings.Contains(string(b), "never ask a person") {
+		t.Errorf("create delegated issue: %d %s", code, b)
+	}
 	if code, b := hermes.do("POST", "/api/v1/issues/HOUSE-1/comments", map[string]any{"body": "on it"}); code != 200 {
 		t.Fatalf("comment: %d %s", code, b)
 	}
@@ -250,7 +253,7 @@ func TestPermissionTokens(t *testing.T) {
 	for _, r := range list[0].Refusals {
 		refused = append(refused, r.Permission)
 	}
-	for _, p := range []core.Permission{core.PermSessionsStart, core.PermRunnersRun, core.PermIssuesDelete, core.PermAutomationsManage} {
+	for _, p := range []core.Permission{core.PermAgentsManage, core.PermSessionsStart, core.PermRunnersRun, core.PermIssuesDelete, core.PermAutomationsManage} {
 		if !slices.Contains(refused, p) {
 			t.Errorf("refusals %v lack %s", refused, p)
 		}

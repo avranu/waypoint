@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Sleep loops, from the calls agents made on 2026-11-25 and -26: a loop that
@@ -70,6 +73,7 @@ func TestSleepLoopRule(t *testing.T) {
 // What the note says is a command that runs as printed for what the loop waits
 // on, for each kind of caller.
 func TestSleepLoopText(t *testing.T) {
+	t.Setenv("WAYPOINT_SLOT_DIR", t.TempDir())
 	for _, c := range []struct {
 		cmd  string
 		who  caller
@@ -174,5 +178,59 @@ func TestTestsumRun(t *testing.T) {
 		if got := testsumRun(c.cmd); got != c.want {
 			t.Errorf("%q: run %q, want %q", c.cmd, got, c.want)
 		}
+	}
+}
+
+// When slot history exists for the suggested testsum command, waitHint wraps
+// the example command with a history-based timeout (WP-1158).
+func TestSleepLoopTestsumIncludesHistoryTimeout(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WAYPOINT_SLOT_DIR", dir)
+	repo := slotRepoKey()
+	zero := 0
+	appendWaitRec(dir, waitRec{Name: "tests", Repo: repo, Cmd: "uv run pytest -q", Class: slotClassLong, At: 1, Secs: 313, Exit: &zero})
+	got := sleepWaitText(`(wp testsum -- uv run pytest -q > out.txt 2>&1 &); while pgrep -f '[w]p testsum' >/dev/null; do sleep 10; done`, callerMain)
+	if !strings.Contains(got, "Run it as `timeout 16m wp testsum -- uv run pytest -q`") {
+		t.Errorf("sleepWaitText lacks history-based timeout:\n%s", got)
+	}
+}
+
+// When a background task has already exceeded its expected runtime, checking
+// its output file is allowed (never refused) and reports the overrun (WP-1158).
+func TestTaskNudgeAllowsOverrunningTask(t *testing.T) {
+	origHeld, origOver := heldOpen, taskOverrunCheck
+	heldOpen = func(string) bool { return true }
+	taskOverrunCheck = func(string) (time.Duration, time.Duration, bool) {
+		return 18 * time.Minute, 5 * time.Minute, true
+	}
+	t.Cleanup(func() {
+		heldOpen, taskOverrunCheck = origHeld, origOver
+	})
+	cmd := "sleep 10 && tail -20 /tmp/claude-1000/p/tasks/bwsb1.output"
+	kind, text, deny := taskNudge("Bash", cmd, "", callerMain)
+	if deny || kind != "task-overrun" || !strings.Contains(text, "18 min") || !strings.Contains(text, "about 5 minutes") || !strings.Contains(text, "without sleeping") {
+		t.Errorf("overrunning sleep+tail nudge = (%q, %q, deny=%v), want task-overrun with without-sleeping hint", kind, text, deny)
+	}
+	kind, text, deny = taskNudge("Read", "", "/tmp/claude-1000/p/tasks/bwsb1.output", callerMain)
+	if deny || kind != "task-overrun" || strings.Contains(text, "without sleeping") {
+		t.Errorf("overrunning Read nudge = (%q, %q, deny=%v), want plain task-overrun", kind, text, deny)
+	}
+}
+
+// Regression test for audit #3111.3: the PreToolUse overrun check bounds /proc
+// and git subprocess work to taskOverrunBudget and fails open when expired.
+func TestTaskOverrunCheckRespectsBudget(t *testing.T) {
+	if _, err := readProcTableUntil("/proc", time.Now(), time.Now().Add(-time.Second)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("readProcTableUntil with expired deadline = %v, want context.DeadlineExceeded", err)
+	}
+	dir := t.TempDir()
+	t.Setenv("WAYPOINT_SLOT_DIR", dir)
+	zero := 0
+	appendWaitRec(dir, waitRec{Name: "tests", Repo: "/r", Cmd: "pytest", Class: slotClassLong, At: 1, Secs: 300, Exit: &zero})
+	origBudget := taskOverrunBudget
+	taskOverrunBudget = -time.Second
+	t.Cleanup(func() { taskOverrunBudget = origBudget })
+	if _, _, ok := defaultTaskOverrunCheck("/tmp/claude-1000/p/tasks/bwsb1.output"); ok {
+		t.Error("defaultTaskOverrunCheck returned ok=true after budget expired")
 	}
 }

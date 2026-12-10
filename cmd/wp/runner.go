@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -21,7 +24,7 @@ import (
 )
 
 var runnerCmd = &command{
-	name: "runner", group: "Setup", args: "[install|uninstall|status] [FLAGS]",
+	name: "runner", group: "Setup", args: "[install|uninstall|restart|status] [FLAGS]",
 	summary: "run Waypoint's jobs on this machine",
 	about: `Runs in the foreground, registers this machine and takes jobs from
 Waypoint. Only jobs you started (or a rule you own) run on your runners.
@@ -54,6 +57,7 @@ Needs wp auth login first, as you. wp runner install starts it at login
 		"wp runner --allow ~/projects",
 		"wp runner install --allow ~/projects --label gpu",
 		"wp runner --name build-box --label fast --allow /srv/ci --max-jobs 4",
+		"wp runner restart",
 		"wp runner status",
 	},
 	run: cmdRunner,
@@ -65,6 +69,15 @@ func init() {
 			examples: []string{"wp runner install --allow ~/projects", "wp runner install --max-jobs 3"}, run: cmdRunnerInstall},
 		{name: "uninstall", summary: "stop the runner and remove the login service",
 			examples: []string{"wp runner uninstall"}, run: cmdRunnerUninstall},
+		{name: "restart", summary: "restart the installed runner service without changing its settings",
+			about: `Restarts (or starts, if stopped) the already-installed Waypoint runner
+service (systemd user unit waypoint-runner.service on Linux, launchd agent
+org.waypoint.runner on macOS). Takes no service-configuration flags and never
+modifies the unit, --allow directories, or environment.
+
+Restarting interrupts any jobs currently running on this machine, so wp refuses
+to run it from inside a Waypoint runner job.`,
+			examples: []string{"wp runner restart"}, run: cmdRunnerRestart},
 		{name: "status", aliases: []string{"ls"}, summary: "show whether the runner is installed and running",
 			examples: []string{"wp runner status"}, run: cmdRunnerStatus},
 		{name: "trust-pretask", args: "[--repo OWNER/NAME] [--digest SHA256 | --all-commands] [--revoke] [--list]",
@@ -321,7 +334,7 @@ type pollAnswer struct {
 	HoldDrain bool `json:"hold_drain"`
 }
 
-var errRunnerRemoved = errors.New("this runner was removed in Waypoint")
+const runnerRemovedMsg = "this runner was removed in Waypoint"
 
 func (p *runnerProc) logf(format string, a ...any) {
 	p.logMu.Lock()
@@ -329,10 +342,61 @@ func (p *runnerProc) logf(format string, a ...any) {
 	fmt.Fprintf(p.c.out, "%s %s\n", time.Now().Format("15:04:05"), fmt.Sprintf(format, a...))
 }
 
-// fatal: errors a retry won't fix (signed out, not allowed, removed).
+// fatal: errors a retry won't fix (bad request, signed out, not allowed).
+// HTTP 404 is intentionally excluded across register, poll, log, and finish:
+// proxies and restarting servers can emit transient 404s; confirmed runner or
+// job absence is handled via explicit Waypoint error codes (or code-less legacy
+// messages from pre-WP-2227 servers) in confirmedRemoved and isJobNotFound
+// (WP-2227).
 func fatal(err error) bool {
 	var ae *apiError
-	return errors.As(err, &ae) && (ae.status == 400 || ae.status == 401 || ae.status == 403 || ae.status == 404)
+	return errors.As(err, &ae) && (ae.status == 400 || ae.status == 401 || ae.status == 403)
+}
+
+// isRunnerRemoved reports whether err carries Waypoint's explicit signal that
+// this runner row is absent for the caller (WP-2227).
+func isRunnerRemoved(err error) bool {
+	var ae *apiError
+	return errors.As(err, &ae) && ae.status == http.StatusNotFound && ae.code == "runner_removed"
+}
+
+// isJobNotFound reports whether err confirms a runner job is absent for this
+// caller (code "runner_job_not_found", or legacy error message from pre-WP-2227
+// servers). Generic/proxy 404s return false so log uploads and finish reports
+// retry instead of cancelling jobs or dropping outcomes (WP-2227).
+func isJobNotFound(err error) bool {
+	var ae *apiError
+	return errors.As(err, &ae) && ae.status == http.StatusNotFound && (ae.code == "runner_job_not_found" || ae.msg == core.ErrRunnerJobNotFound.Error())
+}
+
+// confirmedRemoved reports whether err confirms that this runner was deleted
+// in Waypoint. Current servers answer HTTP 404 with code "runner_removed".
+// For older/rolled-back servers that return HTTP 404 with error "runner not found"
+// and no code, re-verify via GET /api/v1/runners before stopping so a transient
+// or proxy 404 never shuts the runner down (WP-2227).
+func (p *runnerProc) confirmedRemoved(ctx context.Context, err error) bool {
+	if isRunnerRemoved(err) {
+		return true
+	}
+	var ae *apiError
+	if !errors.As(err, &ae) || ae.status != http.StatusNotFound || ae.msg != core.ErrRunnerRemoved.Error() {
+		return false
+	}
+	raw, lerr := p.c.callCtx(ctx, "GET", "/api/v1/runners", nil)
+	trimmed := bytes.TrimSpace(raw)
+	if lerr != nil || len(trimmed) == 0 || trimmed[0] != '[' {
+		return false
+	}
+	var rs []runnerInfo
+	if err := json.Unmarshal(trimmed, &rs); err != nil {
+		return false
+	}
+	for _, r := range rs {
+		if r.ID == p.id {
+			return false
+		}
+	}
+	return true
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) bool {
@@ -346,6 +410,40 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+// Consecutive generic-404 retry caps and base retry delays (swapped in tests).
+// A run of generic 404s gives up only once it has lasted both the attempt cap
+// and notFoundGiveUpAfter: a deploy or proxy blip (the WP-2227 outage) is
+// waited out and loses nothing, while a persistent generic 404 (e.g. a bad
+// WAYPOINT_SERVER base path) still fails cleanly instead of wedging register,
+// log upload, or finish slots forever.
+var (
+	registerNotFoundLimit = 5
+	logNotFoundLimit      = 5
+	finishNotFoundLimit   = 5
+	notFoundGiveUpAfter   = 5 * time.Minute
+	registerRetryDelay    = time.Second
+	finishRetryDelay      = 2 * time.Second
+)
+
+// notFoundRun tracks a run of consecutive generic 404s; any other outcome
+// should end it with reset.
+type notFoundRun struct {
+	n     int
+	since time.Time
+}
+
+// hit records one more generic 404 and reports whether the run is long
+// enough, in attempts and in time, to give up.
+func (r *notFoundRun) hit(limit int) bool {
+	if r.n == 0 {
+		r.since = time.Now()
+	}
+	r.n++
+	return r.n >= limit && time.Since(r.since) >= notFoundGiveUpAfter
+}
+
+func (r *notFoundRun) reset() { r.n = 0 }
+
 // register tells the server what this machine is, retrying while it can't
 // be reached.
 func (p *runnerProc) register(ctx context.Context) error {
@@ -354,10 +452,11 @@ func (p *runnerProc) register(ctx context.Context) error {
 	}
 	body := map[string]any{
 		"name": p.opts.Name, "hostname": p.host, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": version,
-		"labels": orEmpty(p.opts.Labels), "allowed_dirs": toSlash(p.allowed), "clis": p.snapshotCLIs(), "max_jobs": p.opts.MaxJobs,
+		"labels": orEmpty(p.opts.Labels), "allowed_dirs": toSlash(p.allowed), "work_dir": filepath.ToSlash(filepath.Join(p.cacheDir(), "work")), "clis": p.snapshotCLIs(), "max_jobs": p.opts.MaxJobs,
 		"features": runnerFeatureList(),
 	}
-	delay := time.Second
+	delay := registerRetryDelay
+	var generic404s notFoundRun
 	for {
 		var r struct {
 			ID            int64  `json:"id"`
@@ -372,6 +471,11 @@ func (p *runnerProc) register(ctx context.Context) error {
 			return ctx.Err()
 		}
 		if fatal(err) {
+			return err
+		}
+		if !isNotFound(err) {
+			generic404s.reset()
+		} else if generic404s.hit(registerNotFoundLimit) {
 			return err
 		}
 		p.logf("Can't register with %s (%v); trying again in %s", p.c.server(), err, delay)
@@ -620,8 +724,8 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 				err = nil
 				break
 			}
-			if errors.Is(err, errRunnerRemoved) || isNotFound(err) {
-				p.logf("%v. Stopping.", errRunnerRemoved)
+			if p.confirmedRemoved(ctx, err) {
+				p.logf("%s. Stopping.", runnerRemovedMsg)
 				err = nil
 				break
 			}
@@ -1187,6 +1291,7 @@ func (p *runnerProc) syncUsage(ctx context.Context) {
 				}
 			}
 		}
+		syncAntigravityQuota(ctx, p.c, 0)
 		if !sleepCtx(ctx, every) {
 			return
 		}
@@ -1301,7 +1406,7 @@ func (p *runnerProc) runJob(ctx context.Context, aj *activeJob, job *claimedJob)
 	logs.Add(1)
 	go func() {
 		defer logs.Done()
-		sink.run(p.reportCtx, p.sendLog(job.ID), func() { p.cancelJob(job.ID) })
+		sink.run(p.reportCtx, p.sendLog(job.ID, sink), func() { p.cancelJob(job.ID) })
 	}()
 	o := p.execute(ctx, run, job)
 	if o.handoff {
@@ -1387,17 +1492,31 @@ func (p *runnerProc) execute(ctx context.Context, run *jobRun, job *claimedJob) 
 	return failed("this runner doesn't know jobs of kind %q (update wp)", job.Kind)
 }
 
-// sendLog uploads one batch of output.
-func (p *runnerProc) sendLog(id int64) func(ctx context.Context, offset int64, text string) (bool, bool, error) {
+// sendLog uploads one batch of the sink's output. A generic 404 is retried
+// like any other failure, keeping the output buffered; only once the job has
+// ended (the sink is closed, so the drain holds up finish and the job slot)
+// does a long enough run of them give up on the rest of the log.
+func (p *runnerProc) sendLog(id int64, sink *logSink) func(ctx context.Context, offset int64, text string) (bool, bool, error) {
+	var generic404s notFoundRun
 	return func(ctx context.Context, offset int64, text string) (bool, bool, error) {
 		var ack struct {
 			Cancel    bool `json:"cancel"`
 			Truncated bool `json:"truncated"`
 		}
 		err := p.c.callInto(ctx, "POST", fmt.Sprintf("/api/v1/runner/jobs/%d/log", id), map[string]any{"offset": offset, "text": text}, &ack)
-		if isNotFound(err) {
+		if isJobNotFound(err) {
 			return true, true, nil
 		}
+		if isNotFound(err) {
+			if generic404s.hit(logNotFoundLimit) && sink.isClosed() {
+				p.logf("Job %d: log upload kept returning HTTP 404 (%v); the rest of its output wasn't uploaded, so the job can finish", id, err)
+				return false, true, nil
+			}
+			return false, false, err
+		}
+		// Any non-404 outcome (success or another error) breaks the run, so
+		// the cap counts consecutive 404s only.
+		generic404s.reset()
 		return ack.Cancel, ack.Truncated, err
 	}
 }
@@ -1416,8 +1535,9 @@ func (p *runnerProc) finishCtx(ctx context.Context, id int64, o outcome) {
 	if o.Result != nil {
 		body["result"] = o.Result
 	}
-	delay := 2 * time.Second
+	delay := finishRetryDelay
 	reduced := false
+	var generic404s notFoundRun
 	for {
 		err := p.c.callInto(ctx, "POST", fmt.Sprintf("/api/v1/runner/jobs/%d/finish", id), body, nil)
 		if err == nil {
@@ -1437,8 +1557,14 @@ func (p *runnerProc) finishCtx(ctx context.Context, id int64, o outcome) {
 			p.logf("Job %d: couldn't report its end (%v); the server will expire it", id, err)
 			return
 		}
-		if fatal(err) {
+		if fatal(err) || isJobNotFound(err) {
 			p.logf("Job %d: the server won't take the report (%v)", id, err)
+			return
+		}
+		if !isNotFound(err) {
+			generic404s.reset()
+		} else if generic404s.hit(finishNotFoundLimit) {
+			p.logf("Job %d: finish kept returning HTTP 404 (%v); dropping report to free the job slot", id, err)
 			return
 		}
 		p.logf("Job %d: can't report its end yet (%v); trying again in %s", id, err, delay)

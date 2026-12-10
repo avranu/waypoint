@@ -23,6 +23,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/codeindex"
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
@@ -126,6 +127,7 @@ type sessionEvent struct {
 	Repo             string           `json:"repo,omitempty"`
 	Branch           string           `json:"branch,omitempty"`
 	Worktree         bool             `json:"worktree,omitempty"`
+	Root             string           `json:"root,omitempty"` // gitFacts.Root
 	Model            string           `json:"model,omitempty"`
 	Source           string           `json:"source,omitempty"`
 	Prompt           string           `json:"prompt,omitempty"`
@@ -348,6 +350,7 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 		return
 	}
 	id := c.session
+	hcli := ""
 	if id == "" {
 		if c.agentHeader() == "" {
 			return
@@ -355,14 +358,22 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 		id = os.Getenv("WAYPOINT_SESSION")
 	}
 	cwd, _ := os.Getwd()
-	if id == "" && cwd != "" {
-		id = c.state.sessionIn(cwd)
+	if id == "" {
+		if envID, envCLI := harness.DetectEnvSessionID(os.Getenv); envID != "" {
+			id, hcli = envID, envCLI
+		}
 	}
-	hcli := ""
+	if id == "" && cwd != "" {
+		c.stateMu.Lock()
+		id = c.state.sessionIn(cwd)
+		c.stateMu.Unlock()
+	}
 	if id == "" {
 		id, hcli = harnessSessionID(os.Getenv, cwd)
-	} else if h := detectHarness(os.Getenv); h != "" && h != "claude" {
-		hcli = h
+	} else if hcli == "" {
+		if h := detectHarness(os.Getenv); h != "" && h != "claude" {
+			hcli = h
+		}
 	}
 	if id == "" {
 		return
@@ -372,6 +383,12 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 		req.Header.Set("X-Waypoint-Session-CLI", hcli)
 		if cwd != "" {
 			req.Header.Set("X-Waypoint-Cwd", cwd)
+		}
+		if m, eff := c.harnessModelEffort(hcli, id); m != "" {
+			req.Header.Set("X-Waypoint-Model", m)
+			if eff != "" {
+				req.Header.Set("X-Waypoint-Effort", eff)
+			}
 		}
 	}
 	req.Header.Set("X-Waypoint-Machine", cmpStr(os.Getenv("WAYPOINT_MACHINE"), machineName()))
@@ -601,10 +618,23 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		switch in.HookEventName {
 		case "SessionStart", "UserPromptSubmit", "Stop", "PostCompact", "ConfigChange":
 			git = gitFactsAt(in.Cwd)
-			ev.Repo, ev.Branch, ev.Worktree = git.Repo, git.Branch, git.Worktree
+			ev.Repo, ev.Branch, ev.Worktree, ev.Root = git.Repo, git.Branch, git.Worktree, filepath.ToSlash(git.Root)
 		}
 	}
 	ev.PermissionMode, ev.Effort = in.PermissionMode, in.effortLevel()
+	if !isClaude && (in.HookEventName == "SessionStart" || in.HookEventName == "UserPromptSubmit" || in.HookEventName == "Stop") {
+		if in.Model == "" {
+			if m, eff := harnessSessionModel(cliName, in.SessionID, in.TranscriptPath); m != "" {
+				in.Model = m
+				if ev.Effort == "" && eff != "" {
+					ev.Effort = eff
+				}
+			}
+		}
+		if ev.Effort == "" && in.Model != "" {
+			ev.Effort = strength.Parse(in.Model, "").Effort
+		}
+	}
 	switch in.HookEventName {
 	case "SessionStart":
 		ev.Model, ev.Source = in.Model, in.Source
@@ -616,6 +646,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		rememberSession(c, in)
 		c.autoUpdateInBackground()
 	case "UserPromptSubmit":
+		if !isClaude && in.Model != "" {
+			ev.Model = in.Model
+		}
 		prompt := in.Prompt
 		p := strings.TrimSpace(prompt)
 		if noPrompts {
@@ -685,6 +718,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			return harness.Reply{}, nil
 		}
 	case "Stop":
+		if !isClaude && in.Model != "" {
+			ev.Model = in.Model
+		}
 		ev.LastMessage, ev.StopHookActive = in.LastMessage, in.StopHookActive
 		ev.GuardStopped = c.guardStopped(in.SessionID) != ""
 		ev.InputTokens, ev.OutputTokens, ev.ContextTokens, ev.CacheTTL = sessionTotals(c, in)

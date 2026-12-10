@@ -547,6 +547,24 @@ func withoutGatewayExclude(ctx context.Context) context.Context {
 	return context.WithValue(ctx, gatewayExcludeKey{}, []string(nil))
 }
 
+// withGatewayExcludeExact appends exact model IDs to ctx's gateway exclude list
+// without widening them to wildcard weight patterns: one provider's serving of
+// a model may fail (e.g. bad_output on a subscription backend) while another
+// provider serving the same weights succeeds (WP-2243).
+func withGatewayExcludeExact(ctx context.Context, models []string) context.Context {
+	pats := slices.Clone(gatewayExcludeOf(ctx))
+	for _, m := range models {
+		m = strings.TrimSpace(m)
+		if m != "" && !slices.Contains(pats, m) {
+			pats = append(pats, m)
+		}
+	}
+	if len(pats) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, gatewayExcludeKey{}, pats[:min(len(pats), maxExcludes)])
+}
+
 func gatewayExcludeOf(ctx context.Context) []string {
 	p, _ := ctx.Value(gatewayExcludeKey{}).([]string)
 	return p

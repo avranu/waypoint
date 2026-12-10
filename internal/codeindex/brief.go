@@ -51,14 +51,15 @@ type BriefDoc struct {
 
 // Brief is the code half of a brief.
 type Brief struct {
-	Files   []BriefFile `json:"files"`
-	Matched int         `json:"matched"` // candidate files before the cut
-	Bodies  []Block     `json:"bodies,omitempty"`
-	Docs    []BriefDoc  `json:"docs,omitempty"`
-	Tests   []string    `json:"tests,omitempty"` // test files for the listed files
-	Names   []string    `json:"names,omitempty"` // identifiers and paths the text named that the index knows
-	Words   []string    `json:"words,omitempty"` // the words searched for
-	Compact bool        `json:"compact,omitempty"`
+	Files   []BriefFile         `json:"files"`
+	Matched int                 `json:"matched"` // candidate files before the cut
+	Bodies  []Block             `json:"bodies,omitempty"`
+	Docs    []BriefDoc          `json:"docs,omitempty"`
+	Tests   []string            `json:"tests,omitempty"` // test files for the listed files
+	Names   []string            `json:"names,omitempty"` // identifiers and paths the text named that the index knows
+	Words   []string            `json:"words,omitempty"` // the words searched for
+	Compact bool                `json:"compact,omitempty"`
+	TestCmd func(string) string `json:"-"` // optional formatter for suggested test commands (WP-1158)
 }
 
 // Refs are the names a text carries.
@@ -636,7 +637,11 @@ func testLine(b *Brief) string {
 			seen[t] = true
 			if d := "./" + path.Dir(t) + "/"; strings.HasSuffix(t, "_test.go") && !pkgs[d] {
 				pkgs[d] = true
-				t += " (go test " + d + ")"
+				cmd := "go test " + d
+				if b.TestCmd != nil {
+					cmd = b.TestCmd(cmd)
+				}
+				t += " (" + cmd + ")"
 			}
 			parts = append(parts, t)
 		}

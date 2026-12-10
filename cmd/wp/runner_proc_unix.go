@@ -18,6 +18,11 @@ func setProcGroup(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
+// killGrace is how long killOnCancel waits after SIGTERM before escalating to
+// SIGKILL. Kept well above slotKillGrace (1.5s) so wp slot finishes reaping
+// its own test scope before the runner SIGKILLs wp itself.
+const killGrace = 3 * time.Second
+
 // killTimers holds the pending SIGKILL of each cancelled command, until it
 // is waited for.
 var killTimers sync.Map
@@ -29,7 +34,7 @@ func killOnCancel(cmd *exec.Cmd) {
 	cmd.Cancel = func() error {
 		pid := cmd.Process.Pid
 		_ = syscall.Kill(-pid, syscall.SIGTERM)
-		killTimers.Store(cmd, time.AfterFunc(3*time.Second, func() {
+		killTimers.Store(cmd, time.AfterFunc(killGrace, func() {
 			killTimers.Delete(cmd)
 			_ = syscall.Kill(-pid, syscall.SIGKILL)
 		}))

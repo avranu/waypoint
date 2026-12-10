@@ -865,8 +865,8 @@ func (s *Service) CreateIssue(ctx context.Context, actor *Actor, in IssueInput) 
 	if err := actor.CanWrite(); err != nil {
 		return nil, err
 	}
-	if in.Agent != "" {
-		if err := needDelegate(actor, &in.Agent); err != nil {
+	if strings.TrimSpace(in.Agent) != "" {
+		if err := needDelegate(actor, &in.Agent, true); err != nil {
 			return nil, err
 		}
 	}
@@ -1197,8 +1197,19 @@ func (s *Service) insertIssue(ctx context.Context, t *tx, actor *Actor, in *Issu
 				return err
 			}
 		}
-		s.noteIssueMentions(ctx, t, actor, id)
-		s.noteNamedRelations(ctx, t, actor, id, "")
+		sc := ScanMentions(in.Title + "\n" + in.Description)
+		needMentions := sc.any()
+		if !needMentions && strings.TrimSpace(in.Description) != "" {
+			if idx, err := s.glossaryWords(ctx, t); err != nil || len(idx.first) > 0 {
+				needMentions = true
+			}
+		}
+		if needMentions {
+			s.noteIssueMentions(ctx, t, actor, id)
+		}
+		if len(sc.Keys) > 0 {
+			s.noteNamedRelations(ctx, t, actor, id, "")
+		}
 		if o, ok := origin[0].(int64); ok && o != id && o != parentID {
 			if _, err := s.insertRelation(ctx, t, newRelation{Src: id, Dst: o, Kind: "follows", Found: "session", Basis: "inferred"}); err != nil {
 				return err
@@ -1536,7 +1547,7 @@ func (s *Service) UpdateIssue(ctx context.Context, actor *Actor, ref string, p I
 			return nil, err
 		}
 	}
-	if err := needDelegate(actor, p.Agent); err != nil {
+	if err := needDelegate(actor, p.Agent, false); err != nil {
 		return nil, err
 	}
 	var id int64
@@ -1565,7 +1576,7 @@ func (s *Service) UpdateIssue(ctx context.Context, actor *Actor, ref string, p I
 // patch also applies to everything beneath each issue — for moving an epic
 // and its work into a sprint at once.
 func (s *Service) BulkUpdate(ctx context.Context, actor *Actor, refs []string, p IssuePatch, descendants bool) ([]string, error) {
-	if err := needDelegate(actor, p.Agent); err != nil {
+	if err := needDelegate(actor, p.Agent, false); err != nil {
 		return nil, err
 	}
 	if len(refs) > 1000 {
@@ -2299,14 +2310,20 @@ func fmtFloatPtr(f *float64) string {
 
 // Transition moves an issue to a status by name or category; a shortcut for agents.
 // An optional comment is recorded atomically with the move.
-// needDelegate refuses a permission token that would change who may take an
-// issue without the queue permission (WP-111): delegating work to agents
-// queues it for runners that start sessions on their own.
-func needDelegate(actor *Actor, agent *string) error {
-	if agent == nil || !actor.Restricted() {
+// needDelegate refuses a permission token that would set or change who may
+// take an issue without the queue permission (WP-111): delegating work to
+// agents queues it for runners that start sessions on their own. When creating
+// an issue, it tells agents to omit --for instead of asking a person to file
+// the task (WP-2281).
+func needDelegate(actor *Actor, agent *string, creating bool) error {
+	if agent == nil || !actor.Restricted() || actor.Allows(PermAgentsManage) {
 		return nil
 	}
-	return actor.Need(PermAgentsManage)
+	hint := "changing who may take an issue (--for / the agent field) requires it; its owner can grant it in Settings → API tokens. When filing a new task, omit --for to file directly under agent provenance; never ask a person to create a task on your behalf"
+	if creating {
+		hint = "setting --for (the agent field) requires it. Omit --for (leave agent empty) to file the task directly under agent provenance; never ask a person to create a task on your behalf"
+	}
+	return &PermissionError{Permission: PermAgentsManage, Hint: hint}
 }
 
 func (s *Service) Transition(ctx context.Context, actor *Actor, ref, status, comment string) (*IssueDetail, error) {

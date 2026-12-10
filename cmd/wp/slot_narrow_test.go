@@ -328,7 +328,7 @@ func TestNarrowNotice(t *testing.T) {
 	want := []string{
 		"wp testsum: running the 3 tests beside your 3 changed files in internal/core, not the whole package (base 8240ca8a9).",
 		"  No test sits beside: internal/core/c.go (heavy package: only tests in changed test files and beside changed files run).",
-		"  The whole package: wp testsum --all -- go test ./internal/core   (about 21 minutes here; CI runs the whole suite on the pull request)",
+		"  The whole package: timeout 64m wp testsum --all -- go test ./internal/core   (about 21 minutes here; CI runs the whole suite on the pull request)",
 	}
 	got := narrowNotice("wp testsum", "wp testsum --all --", []string{"go", "test", "-json", "./internal/core"}, p, 21*time.Minute+10*time.Second)
 	if !slices.Equal(got, want) {
@@ -337,7 +337,7 @@ func TestNarrowNotice(t *testing.T) {
 	p = planGoTest([]string{"go", "test", "./..."}, in)
 	got = narrowNotice("wp slot", "wp slot run tests --all --", []string{"go", "test", "./..."}, p, 40*time.Second)
 	if !strings.Contains(got[0], "the 3 tests beside your 3 changed files in internal/core and every test of internal/small, not the whole of ./...") ||
-		!strings.Contains(got[len(got)-1], "Everything asked for: wp slot run tests --all -- go test ./...   (about 40 seconds here;") {
+		!strings.Contains(got[len(got)-1], "Everything asked for: timeout 6m wp slot run tests --all -- go test ./...   (about 40 seconds here;") {
 		t.Errorf("many packages:\n%s", strings.Join(got, "\n"))
 	}
 }

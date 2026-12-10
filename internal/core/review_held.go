@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/prtitle"
 )
 
 // A review held before its pull request (WP-688, WP-ADR60) holds up a
@@ -59,10 +61,21 @@ const (
 const runHeldForReview = `EXISTS (SELECT 1 FROM work_log held WHERE held.kind = 'review' AND held.run_id = agent_runs.id
 	AND held.before_pr != '' AND held.state IN ('pending', 'running'))`
 
+// sessionStepBusySQL is true when sessionRef already has a live autopilot step.
+const sessionStepBusySQL = `EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.session_id = %s AND st.state IN ('due', 'waiting', 'starting'))`
+
 // reviveHeldRounds gives a step back to held rounds that have none: the
 // session's Stop never reached reviewFirstAtStop, or its step went away.
+// Because autopilot_steps has UNIQUE(session_id), never clobber any live step
+// (due, waiting, or starting) already on the session, and pick up at most one
+// pending round per session per pass (oldest first) so the active step finishes
+// cleanly before the next held round is revived (WP-2258). A Claude session
+// at work in a turn is left out in the query, not only in the loop, so its
+// rounds can't fill the oldest-first window ahead of rounds that can be
+// revived (audit #3740.2).
 func (s *Service) reviveHeldRounds(ctx context.Context) {
 	now := s.nowMS()
+	// #nosec G202 -- constant SQL fragments with fixed column alias
 	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id, w.session_id, coalesce(w.run_id, 0), coalesce(x.project_id, w.project_id, i.project_id, 0)
 		FROM work_log w
 		JOIN agent_sessions x ON x.id = w.session_id
@@ -72,7 +85,10 @@ func (s *Service) reviveHeldRounds(ctx context.Context) {
 			AND ((w.run_id IS NOT NULL AND r.ended_at IS NULL AND `+movedOnAt+` = 0)
 				OR (w.run_id IS NULL AND w.issue_id IS NULL AND NOT EXISTS (SELECT 1 FROM agent_runs mv WHERE mv.session_id = w.session_id AND mv.started_at > w.created_at)))
 			AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND (st.state IN ('due', 'waiting', 'starting') OR st.updated_at > ?))
-		LIMIT 50`, now-heldStopLost.Milliseconds(), now-heldReviveEvery.Milliseconds())
+			AND NOT `+fmt.Sprintf(sessionStepBusySQL, "w.session_id")+`
+			AND NOT (x.state = ? AND x.last_seen_at > ? AND coalesce(x.cli, '') IN ('', 'claude'))
+		ORDER BY w.id ASC
+		LIMIT 50`, now-heldStopLost.Milliseconds(), now-heldReviveEvery.Milliseconds(), SessionWorking, now-sessionIdleAfter.Milliseconds())
 	if err != nil {
 		return
 	}
@@ -85,18 +101,39 @@ func (s *Service) reviveHeldRounds(ctx context.Context) {
 		}
 	}
 	_ = rows.Close()
+	revived := map[int64]bool{}
 	for _, l := range list {
+		if revived[l.session] {
+			continue
+		}
 		x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, l.session), now)
 		if err != nil || (x.State == SessionWorking && !cliPolledSession(x)) {
 			continue
 		}
+		picked := false
 		if err := s.write(ctx, SystemActor(), func(t *tx) error {
-			return s.putStep(ctx, t, x, l.project, l.run, now, StepDue, "", "", now, l.round)
+			var stillPending bool
+			if err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log WHERE id = ? AND state = 'pending')`, l.round).Scan(&stillPending); err != nil || !stillPending {
+				return err
+			}
+			var busy bool
+			// #nosec G202 -- constant SQL fragment with ? placeholder
+			if err := t.QueryRowContext(ctx, `SELECT `+fmt.Sprintf(sessionStepBusySQL, "?"), l.session).Scan(&busy); err != nil || busy {
+				return err
+			}
+			if err := s.putStep(ctx, t, x, l.project, l.run, now, StepDue, "", "", now, l.round); err != nil {
+				return err
+			}
+			picked = true
+			return nil
 		}); err != nil {
 			s.log.WarnContext(ctx, "autopilot: revive a held review", "round", l.round, "err", err)
 			continue
 		}
-		s.log.Info("autopilot: picked up a held review nothing was carrying", "round", l.round, "session", l.session)
+		if picked {
+			revived[l.session] = true
+			s.log.Info("autopilot: picked up a held review nothing was carrying", "round", l.round, "session", l.session)
+		}
 	}
 }
 
@@ -239,14 +276,14 @@ func (s *Service) shipRead(ctx context.Context, in shipRoundIn) (*shipRun, error
 			return nil, nil
 		}
 	}
-	title := bp.Title
-	if strings.TrimSpace(title) == "" {
+	title := strings.TrimSpace(bp.Title)
+	if title == "" {
 		if r.issueID != 0 {
 			if err := s.db.R.QueryRowContext(ctx, `SELECT title FROM issues WHERE id = ?`, r.issueID).Scan(&title); err != nil {
 				return nil, err
 			}
 		} else {
-			title = bp.Branch
+			title = fallbackTasklessTitle(bp)
 		}
 	}
 	sh.title = title
@@ -257,6 +294,40 @@ func (s *Service) shipRead(ctx context.Context, in shipRoundIn) (*shipRun, error
 		}
 	}
 	return sh, nil
+}
+
+// fallbackTasklessTitle chooses a pull request title for a taskless held review
+// round whose beforePR.Title is empty (WP-2286): prefer the first line of
+// bp.Message, then bp.BodyInputs.Message, then (never bp.Summary, which is
+// a reply to the person, not a title) the first meaningful commit
+// subject on opaque or single-commit branches, then a humanized non-opaque
+// branch name, and only finally raw bp.Branch.
+func fallbackTasklessTitle(bp *beforePR) string {
+	if bp == nil {
+		return "Changes"
+	}
+	if t := prtitle.FirstTitleLine(bp.Message); t != "" {
+		return t
+	}
+	if bp.BodyInputs != nil {
+		if t := prtitle.FirstTitleLine(bp.BodyInputs.Message); t != "" {
+			return t
+		}
+	}
+	if bp.BodyInputs != nil && len(bp.BodyInputs.Commits) > 0 {
+		if len(bp.BodyInputs.Commits) == 1 || prtitle.IsOpaqueBranch(bp.Branch) {
+			if t := prtitle.FirstCommitTitle(bp.BodyInputs.Commits); t != "" {
+				return t
+			}
+		}
+	}
+	if !prtitle.IsOpaqueBranch(bp.Branch) {
+		return prtitle.HumanBranch(bp.Branch)
+	}
+	if b := strings.TrimSpace(bp.Branch); b != "" {
+		return b
+	}
+	return "Changes"
 }
 
 // shipAuthorize finds who the ship acts as and refuses what Waypoint may
@@ -791,6 +862,34 @@ func (s *Service) shipRecord(ctx context.Context, sh *shipRun) error {
 	}
 	head, text, _ := s.shipWords(ctx, sh)
 	return s.endHeldRunWith(ctx, actor, r.issueID, in.agent, func(t *tx) error {
+		if !reviewed && in.session != 0 {
+			// Cancel any queued review-compact job, stop any StepStarting review
+			// job on this round, and for CLI-polled sessions (which never move on
+			// to a next task in autopilot) stop the round's due/waiting step in
+			// the same write so it ends immediately as "shipped" (leaving non-CLI
+			// due/waiting steps intact so Claude autopilot can pick the next task).
+			if err := s.stopReviewCompact(ctx, t, in.session, r.id); err != nil {
+				return err
+			}
+			var stepState string
+			if err := t.QueryRowContext(ctx, `SELECT state FROM autopilot_steps WHERE session_id = ? AND review_id = ? AND state IN (?, ?, ?)`,
+				in.session, r.id, StepDue, StepWaiting, StepStarting).Scan(&stepState); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if stepState != "" {
+				stopIt := stepState == StepStarting
+				if !stopIt {
+					if sx, serr := scanSession(t.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, in.session), s.nowMS()); serr == nil && cliPolledSession(sx) {
+						stopIt = true
+					}
+				}
+				if stopIt {
+					if err := s.stopStep(ctx, t, in.session, "shipped", "Waypoint opened the pull request without the adversarial review"); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		res, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.ship_done', json('true')) WHERE id = ? AND before_pr != '' AND coalesce(json_extract(before_pr, '$.ship_done'), 0) = 0`, r.id)
 		if err != nil {
 			return err
@@ -1142,13 +1241,9 @@ func (s *Service) roundHasFinishedAudit(ctx context.Context, roundID int64) bool
 	return exists
 }
 
-// endHeldRun finishes the run and claim of a task whose pull request is
-// out, as wp done does for one: the merge finishes the task itself.
-func (s *Service) endHeldRun(ctx context.Context, actor *Actor, issueID int64, agent string) error {
-	return s.endHeldRunWith(ctx, actor, issueID, agent, nil)
-}
-
-// endHeldRunWith is endHeldRun with more written in the same transaction.
+// endHeldRunWith finishes the run and claim of a task whose pull request is
+// out, as wp done does for one (the merge finishes the task itself), with
+// optional extra writes in the same transaction.
 func (s *Service) endHeldRunWith(ctx context.Context, actor *Actor, issueID int64, agent string, also func(t *tx) error) error {
 	return s.write(ctx, actor, func(t *tx) error {
 		if issueID != 0 {

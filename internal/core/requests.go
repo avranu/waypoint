@@ -141,17 +141,25 @@ type CellRun struct {
 	DurationMS int64      `json:"duration_ms,omitempty"`
 	// Waiting: queued, what its runner job waits for (WP-503).
 	Waiting string `json:"waiting,omitempty"`
+	// Dir: the directory its runner job was given (WP-2279).
+	Dir string `json:"dir,omitempty"`
 }
 
 // RequestCell is a command a person runs from a request, like a notebook
 // cell. Runs are newest first; Run again adds to them.
 type RequestCell struct {
-	N       int        `json:"n"`
-	Command string     `json:"command"`
-	Dir     string     `json:"dir,omitempty"`
-	Machine string     `json:"machine,omitempty"`
-	Runs    []*CellRun `json:"runs"`
-	id      int64
+	N       int    `json:"n"`
+	Command string `json:"command"`
+	Dir     string `json:"dir,omitempty"`
+	Machine string `json:"machine,omitempty"`
+	// RunsIn is where Run runs it on the viewer's runner when that isn't
+	// the directory it names (Dir, else its session's cwd): that one is a
+	// runner job's worktree, removed when the job ended. CantRunIn says why
+	// there is nowhere to run it instead (WP-2279).
+	RunsIn    string     `json:"runs_in,omitempty"`
+	CantRunIn string     `json:"cant_run_in,omitempty"`
+	Runs      []*CellRun `json:"runs"`
+	id        int64
 }
 
 // RequestResult is what applying or deciding produced.
@@ -672,9 +680,14 @@ func (s *Service) fillRequests(ctx context.Context, actor *Actor, full bool, lis
 		byID[rid].Cells = append(byID[rid].Cells, &c)
 	}
 	crows.Close()
+	if err := s.fillRunsIn(ctx, actor, list); err != nil {
+		return err
+	}
 	if len(cellIDs) > 0 {
 		// #nosec G202 -- only ? placeholders are joined in
-		q := `SELECT id, cell_id, command, state, exit_code, output, truncated, error, run_by, created_at, finished_at, job_id FROM request_cell_runs WHERE cell_id IN (` + placeholders(len(cellIDs)) + `) ORDER BY id DESC`
+		q := `SELECT x.id, x.cell_id, x.command, x.state, x.exit_code, x.output, x.truncated, x.error, x.run_by, x.created_at, x.finished_at, x.job_id,
+			COALESCE(CASE WHEN json_valid(j.input) THEN json_extract(j.input, '$.dir') END, '')
+			FROM request_cell_runs x LEFT JOIN runner_jobs j ON j.id = x.job_id WHERE x.cell_id IN (` + placeholders(len(cellIDs)) + `) ORDER BY x.id DESC`
 		rrows, err := s.db.R.QueryContext(ctx, q, int64Args(cellIDs)...)
 		if err != nil {
 			return err
@@ -686,7 +699,7 @@ func (s *Service) fillRequests(ctx context.Context, actor *Actor, full bool, lis
 			var exit, runBy, finished, job sql.NullInt64
 			var trunc int
 			var created int64
-			if err := rrows.Scan(&run.ID, &cid, &run.Command, &run.State, &exit, &run.Output, &trunc, &run.Error, &runBy, &created, &finished, &job); err != nil {
+			if err := rrows.Scan(&run.ID, &cid, &run.Command, &run.State, &exit, &run.Output, &trunc, &run.Error, &runBy, &created, &finished, &job, &run.Dir); err != nil {
 				return err
 			}
 			c := cells[cid]

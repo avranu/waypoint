@@ -18,6 +18,8 @@ import type { ExperimentResults, Experiments, ExperimentStartInput } from './exp
 import type {
   RelationSuggestion,
   RemoteBranches,
+  SuggestParams,
+  SuggestResult,
   APIToken,
   TokenPermissionCatalog,
   Automation,
@@ -79,6 +81,7 @@ import type { Delivery } from './delivery'
 import type { CatchUp } from './catch-up'
 import type { Dashboard, DashboardAll } from './dashboard'
 import type {
+  AutopilotModelOptions,
   AutopilotOverview,
   LimitsInput,
   ReviewModelOptions,
@@ -249,6 +252,40 @@ export const q = {
         api.get<SearchResult>(
           `/issues${qs({ q: query, project: opts.project, limit: opts.limit ?? 200, default_order: opts.order, near: opts.near })}`,
         ),
+    }),
+  /** Unified context-aware suggestions for issue/knowledge pickers (WP-840). */
+  suggest: (params: SuggestParams) =>
+    queryOptions({
+      queryKey: ['suggest', params],
+      queryFn: () =>
+        api.get<SuggestResult>(
+          `/suggest${qs({
+            q: params.q || undefined,
+            kinds: params.kinds,
+            mode: params.mode,
+            project: params.project,
+            hard_project: params.hard_project ? 1 : undefined,
+            subprojects: params.subprojects ? 1 : undefined,
+            source_issue: params.source_issue,
+            source_type: params.source_type,
+            source_id: params.source_id,
+            rel: params.rel,
+            subkind: params.subkind,
+            exclude: params.exclude?.length ? params.exclude.join(',') : undefined,
+            prefer_types: params.prefer_types?.length ? params.prefer_types.join(',') : undefined,
+            limit: params.limit,
+            include_closed: params.include_closed ? 1 : undefined,
+            exclude_agent: params.exclude_agent ? 1 : undefined,
+            prefer_mine: params.prefer_mine ? 1 : undefined,
+            allow_cross_project:
+              params.allow_cross_project === undefined
+                ? undefined
+                : params.allow_cross_project
+                  ? 1
+                  : 0,
+          })}`,
+        ),
+      staleTime: 15_000,
     }),
   timer: () =>
     queryOptions({
@@ -423,6 +460,13 @@ export const q = {
     queryOptions({
       queryKey: ['autopilot', 'review-models'],
       queryFn: () => api.get<ReviewModelOptions>('/autopilot/review-models'),
+      staleTime: 5 * MIN,
+    }),
+  /** Which models can pick up autopilot tasks (WP-2241). */
+  autopilotModels: () =>
+    queryOptions({
+      queryKey: ['autopilot', 'models'],
+      queryFn: () => api.get<AutopilotModelOptions>('/autopilot/models'),
       staleTime: 5 * MIN,
     }),
   /** Autopilot's wording as a project uses it, with what it inherits. */

@@ -28,15 +28,26 @@ import {
   itemHref,
   linkApi,
   linksQuery,
-  searchAllQuery,
 } from '@/lib/knowledge'
-import type { Category, DesignKind, IssueType, KItem, KLink, LinkEnd, LinkRel } from '@/lib/types'
+import { q } from '@/lib/queries'
+import type {
+  Category,
+  DesignKind,
+  Issue,
+  IssueType,
+  KItem,
+  KLink,
+  LinkEnd,
+  LinkRel,
+} from '@/lib/types'
 import { IconButton } from '@/components/ui/button'
+import { useHoverCard } from '@/components/ui/hovercard'
 import { Select } from '@/components/ui/input'
 import { Popover, usePopover } from '@/components/ui/popover'
 import { Skeleton } from '@/components/ui/misc'
 import { toastError } from '@/components/ui/toast'
 import { StatusIcon, TypeIcon } from '@/components/issue/icons'
+import { IssuePeek } from '@/components/issue/IssuePeek'
 import { BlockTitle } from './knowledge'
 
 const GROUPS: { type: KItem['type']; label: string }[] = [
@@ -129,6 +140,7 @@ export function ItemTitle({ item }: { item: KItem }) {
 export function Links({
   at,
   editable,
+  project,
   title = 'Links',
   actions,
   hideEmpty,
@@ -137,6 +149,8 @@ export function Links({
   /** the item whose links these are */
   at: LinkEnd
   editable: boolean
+  /** current project key so link suggestions prioritize in-project items */
+  project?: string
   title?: string
   /** more buttons beside "Link" */
   actions?: ReactNode
@@ -236,7 +250,7 @@ export function Links({
         </div>
       )}
       <Popover open={pop.open} onClose={pop.close} anchor={pop.anchor} align="end">
-        <LinkPicker at={at} existing={list} onDone={refresh} />
+        <LinkPicker at={at} project={project} existing={list} onDone={refresh} />
       </Popover>
     </section>
   )
@@ -341,15 +355,19 @@ interface Choice {
   to: LinkEnd
   item: KItem
   hint?: string
+  reason?: string
+  issue?: Issue
 }
 
 /** Search issues, design notes, terms and pages, or take a pasted URL, file path or key. */
 function LinkPicker({
   at,
+  project,
   existing,
   onDone,
 }: {
   at: LinkEnd
+  project?: string
   existing: KLink[]
   onDone: () => void
 }) {
@@ -358,16 +376,25 @@ function LinkPicker({
   const [active, setActive] = useState(0)
   const box = useRef<HTMLInputElement>(null)
   const mobile = useMediaQuery('(max-width: 639px)')
+  const hover = useHoverCard<Issue>()
   const t = text.trim()
-  const debounced = useDebounced(t, 180)
+  const debounced = useDebounced(t, 150)
   const isURL = URL_RE.test(t)
+  const inferredProject =
+    project || (at.type === 'issue' && at.key ? at.key.split('-')[0] : undefined)
   const results = useQuery({
-    ...searchAllQuery({
+    ...q.suggest({
       q: debounced,
-      kinds: 'issues,design,glossary,pages',
-      limit: PER_KIND + existing.length + 1,
+      kinds: 'issue,design,glossary,page',
+      mode: 'link',
+      project: inferredProject,
+      source_type: at.type,
+      source_id: at.id,
+      source_issue: at.type === 'issue' ? at.key : undefined,
+      rel,
+      limit: PER_KIND * 3 + existing.length + 1,
     }),
-    enabled: !!debounced && !URL_RE.test(debounced),
+    enabled: !URL_RE.test(debounced),
     placeholderData: (p) => p,
   })
   const add = useMutation({
@@ -410,36 +437,39 @@ function LinkPicker({
         item: { type: 'file', ref: t, title: t },
         hint: 'file',
       })
-    if (debounced && results.data)
-      for (const g of results.data.groups) {
-        let shown = 0
-        for (const h of g.hits) {
-          if (g.kind === 'comment' || shown === PER_KIND || self(g.kind, h.id, h.key)) continue
-          const item: KItem = {
-            type: g.kind,
-            id: h.id,
-            key: h.key,
-            title: h.title,
-            state: g.kind === 'issue' ? h.state : undefined,
-            project_key: h.project_key,
-          }
-          if (linked(item)) continue
-          if (out.some((o) => o.item.type === 'issue' && o.item.key === h.key && h.key)) continue
-          shown++
-          out.push({
-            id: `${g.kind}:${h.id}`,
-            to: g.kind === 'issue' ? { type: 'issue', key: h.key } : { type: g.kind, id: h.id },
-            item,
-            hint: [g.kind === 'design' ? h.sub : g.kind, h.project_key ?? 'global']
-              .filter(Boolean)
-              .join(' · '),
-          })
+    if (results.data) {
+      const perKindCount: Record<string, number> = {}
+      for (const h of results.data.items) {
+        if (self(h.kind, h.id, h.key)) continue
+        const shown = perKindCount[h.kind] ?? 0
+        if (shown >= PER_KIND) continue
+        const item: KItem = {
+          type: h.kind,
+          id: h.id,
+          key: h.key,
+          title: h.title,
+          state: h.kind === 'issue' ? h.state : undefined,
+          project_key: h.project_key,
         }
+        if (linked(item)) continue
+        if (out.some((o) => o.item.type === 'issue' && o.item.key === h.key && h.key)) continue
+        perKindCount[h.kind] = shown + 1
+        out.push({
+          id: `${h.kind}:${h.id}`,
+          to: h.kind === 'issue' ? { type: 'issue', key: h.key } : { type: h.kind, id: h.id },
+          item,
+          hint: [h.kind === 'design' ? h.sub : h.kind, h.project_key ?? 'global']
+            .filter(Boolean)
+            .join(' · '),
+          reason: h.reason,
+          issue: h.issue,
+        })
       }
+    }
     return out
-  }, [t, isURL, debounced, results.data, rel, existing]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [t, isURL, results.data, rel, existing]) // eslint-disable-line react-hooks/exhaustive-deps
   const pick = (c?: Choice) => c && !add.isPending && add.mutate(c)
-  const settled = !t || isURL || (debounced === t && !results.isPlaceholderData)
+  const settled = isURL || (debounced === t && !results.isPlaceholderData)
   const listId = useId()
   const enterLater = useRef(false)
   useEffect(() => {
@@ -495,9 +525,15 @@ function LinkPicker({
         </Select>
         …
       </div>
-      <div id={listId} role="listbox" aria-label="Matches" className="max-h-72 overflow-auto py-1">
+      <div
+        id={listId}
+        role="listbox"
+        aria-label="Matches"
+        className={clsx('max-h-72 overflow-auto py-1 transition-opacity', !settled && 'opacity-60')}
+      >
         {choices.map((c, i) => {
           const done = linked(c.item)
+          const peekHandlers = c.issue ? hover.trigger(c.issue) : undefined
           return (
             <button
               key={c.id}
@@ -507,23 +543,36 @@ function LinkPicker({
               aria-disabled={done || undefined}
               tabIndex={-1}
               disabled={done}
-              onMouseEnter={() => setActive(i)}
+              onMouseEnter={(e) => {
+                setActive(i)
+                peekHandlers?.onMouseEnter?.(e)
+              }}
+              onMouseLeave={peekHandlers?.onMouseLeave}
               onClick={() => pick(c)}
               className={clsx(
-                'flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] disabled:opacity-50 sm:h-8',
+                'flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] disabled:opacity-50',
+                c.reason ? 'min-h-9' : 'h-9 sm:h-8',
                 i === active && 'bg-hover',
               )}
             >
               <ItemIcon item={c.item} />
-              <span className="min-w-0 flex-1 truncate" title={c.item.title || undefined}>
-                {c.id === 'key' ? `Link ${c.item.key}` : null}
-                {c.id === 'file' ? `Link file ${t}` : null}
-                {c.id === 'url' ? `Link ${t}` : null}
-                {!['key', 'file', 'url'].includes(c.id) && (
-                  <>
-                    {c.item.key && <span className="text-subtle">{c.item.key} </span>}
-                    {c.item.title}
-                  </>
+              <span
+                className="min-w-0 flex-1"
+                title={!c.issue ? c.item.title || undefined : undefined}
+              >
+                <span className="block truncate">
+                  {c.id === 'key' ? `Link ${c.item.key}` : null}
+                  {c.id === 'file' ? `Link file ${t}` : null}
+                  {c.id === 'url' ? `Link ${t}` : null}
+                  {!['key', 'file', 'url'].includes(c.id) && (
+                    <>
+                      {c.item.key && <span className="text-subtle">{c.item.key} </span>}
+                      {c.item.title}
+                    </>
+                  )}
+                </span>
+                {c.reason && (
+                  <span className="block truncate text-[11px] text-subtle">{c.reason}</span>
                 )}
               </span>
               <span className="shrink-0 text-[11px] text-subtle">{done ? 'linked' : c.hint}</span>
@@ -532,14 +581,17 @@ function LinkPicker({
         })}
         {choices.length === 0 && (
           <div className="px-3 py-4 text-center text-xs text-subtle">
-            {!t
-              ? 'Find an issue, design note, term or page, or paste a PR link or a file path like internal/core/claim.go:40.'
-              : results.isFetching
-                ? 'Searching…'
+            {results.isFetching
+              ? 'Searching…'
+              : !t
+                ? 'Find an issue, design note, term or page, or paste a PR link or a file path like internal/core/claim.go:40.'
                 : 'Nothing matches.'}
           </div>
         )}
       </div>
+      {hover.render((iss) => (
+        <IssuePeek issue={iss} />
+      ))}
     </div>
   )
 }

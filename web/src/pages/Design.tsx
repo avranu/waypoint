@@ -862,7 +862,11 @@ function NoteView({ note: n }: { note: DesignNote }) {
           <Attachments target={`design:${n.id}`} editable={n.can_propose} />
           {(n.additions?.length ?? 0) > 0 && <Additions note={n} />}
           <SubNotes note={n} onAdd={people ? () => setSubNote(true) : undefined} />
-          <Links at={{ type: 'design', id: n.id }} editable={n.can_edit || n.can_propose} />
+          <Links
+            at={{ type: 'design', id: n.id }}
+            project={n.project_key}
+            editable={n.can_edit || n.can_propose}
+          />
           <Usage type="design" id={n.id} name={n.title} />
           <History note={n} />
         </div>

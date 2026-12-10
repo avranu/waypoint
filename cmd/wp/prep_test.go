@@ -126,6 +126,7 @@ func (prepModel) Complete(ctx context.Context, p *core.AIProvider, model, system
 // brief of the task and wp show (as the agent reads them) have the prep,
 // with the symbol where it is in the checkout.
 func TestPrepAgainstServer(t *testing.T) {
+	t.Setenv("WP_NO_BRIEF", "")
 	e := newEnv(t)
 	me := e.login()
 	ctx := context.Background()

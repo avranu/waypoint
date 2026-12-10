@@ -311,7 +311,7 @@ func TestReleasedRoundsFindingsHoldThePullRequest(t *testing.T) {
 	if reasons, _, _ := e.s.auditHolds(e.ctx, prID, 0); len(reasons) == 0 {
 		t.Fatalf("the open findings don't hold the merge")
 	}
-	if _, err := e.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed' WHERE state = 'open'`); err != nil {
+	if _, err := e.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed', decided_by = (SELECT owner_id FROM code_audits WHERE owner_id IS NOT NULL LIMIT 1) WHERE state = 'open'`); err != nil {
 		t.Fatal(err)
 	}
 	if reasons, _, _ := e.s.auditHolds(e.ctx, prID, 0); len(reasons) != 0 {

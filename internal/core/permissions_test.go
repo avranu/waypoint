@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -58,6 +59,104 @@ func TestDelegationNeedsQueuePermission(t *testing.T) {
 	noComment := &Actor{User: e.admin.User, Agent: "x/y", Permissions: permissionSet([]Permission{PermIssuesEdit})}
 	if _, err := e.s.UpdateIssue(e.ctx, noComment, i.Key, IssuePatch{Comment: "hi"}); err == nil {
 		t.Error("commented through an edit without issues.comment")
+	}
+}
+
+// WP-2281: refusing CreateIssue with --for / Agent tells restricted agents to
+// omit --for to file directly under agent provenance rather than asking a person.
+func TestDelegationRefusalGuidesOmitFor(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "Home", "")
+	babysitter := &Actor{
+		User:        e.admin.User,
+		Agent:       "anthropic/claude-opus-5-5",
+		Permissions: permissionSet(jobTokenPermissions),
+	}
+	for _, spec := range []string{"claude", "any", "none", "anyone"} {
+		_, err := e.s.CreateIssue(e.ctx, babysitter, IssueInput{Project: p.Key, Title: "Follow-up", Agent: spec})
+		if err == nil {
+			t.Fatalf("CreateIssue(Agent=%q) succeeded without agents.manage", spec)
+		}
+		if !errors.Is(err, ErrForbidden) {
+			t.Fatalf("CreateIssue(Agent=%q): err %v does not unwrap to ErrForbidden", spec, err)
+		}
+		var pe *PermissionError
+		if !errors.As(err, &pe) || pe.Permission != PermAgentsManage {
+			t.Fatalf("CreateIssue(Agent=%q): err %v is not PermissionError(agents.manage)", spec, err)
+		}
+		msg := err.Error()
+		for _, want := range []string{"agents.manage", "Omit --for", "agent provenance", "never ask a person"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("CreateIssue(Agent=%q) error lacks %q: %s", spec, want, msg)
+			}
+		}
+		if strings.Contains(msg, "Settings → API tokens") {
+			t.Errorf("CreateIssue(Agent=%q) error should not tell agents to ask owner for Settings → API tokens: %s", spec, msg)
+		}
+	}
+
+	// Omitting Agent (or whitespace-only Agent) succeeds directly under agent provenance.
+	for _, agentIn := range []string{"", "   "} {
+		created, err := e.s.CreateIssue(e.ctx, babysitter, IssueInput{Project: p.Key, Title: "Follow-up", Agent: agentIn})
+		if err != nil {
+			t.Fatalf("CreateIssue(Agent=%q): %v", agentIn, err)
+		}
+		if created.ReporterAgent != babysitter.Agent || created.Agent != babysitter.Agent {
+			t.Errorf("CreateIssue(Agent=%q): ReporterAgent=%q Agent=%q, want %q", agentIn, created.ReporterAgent, created.Agent, babysitter.Agent)
+		}
+	}
+	created, err := e.s.CreateIssue(e.ctx, babysitter, IssueInput{Project: p.Key, Title: "Follow-up target"})
+	if err != nil {
+		t.Fatalf("CreateIssue target: %v", err)
+	}
+
+	// UpdateIssue and BulkUpdate still refuse with PermissionError(agents.manage)
+	// for both named specs and clearing to "" (AgentAnyone), and clarify that
+	// changing --for requires it (while new tasks omit --for).
+	for _, spec := range []string{"claude", ""} {
+		s := spec
+		for name, fn := range map[string]func() error{
+			"UpdateIssue": func() error {
+				_, err := e.s.UpdateIssue(e.ctx, babysitter, created.Key, IssuePatch{Agent: &s})
+				return err
+			},
+			"BulkUpdate": func() error {
+				_, err := e.s.BulkUpdate(e.ctx, babysitter, []string{created.Key}, IssuePatch{Agent: &s}, false)
+				return err
+			},
+		} {
+			err := fn()
+			var pe *PermissionError
+			if !errors.Is(err, ErrForbidden) || !errors.As(err, &pe) || pe.Permission != PermAgentsManage {
+				t.Fatalf("%s(Agent=%q): err = %v, want PermissionError(agents.manage)", name, spec, err)
+			}
+			msg := err.Error()
+			for _, want := range []string{"agents.manage", "--for", "omit --for", "never ask a person"} {
+				if !strings.Contains(msg, want) {
+					t.Errorf("%s(Agent=%q) error lacks %q: %s", name, spec, want, msg)
+				}
+			}
+		}
+	}
+
+	// Positive control: a restricted token that grants PermAgentsManage may set
+	// or change Agent on CreateIssue, UpdateIssue, and BulkUpdate.
+	manager := &Actor{
+		User:        e.admin.User,
+		Agent:       "anthropic/claude-opus-5-5",
+		Permissions: permissionSet([]Permission{PermIssuesCreate, PermIssuesEdit, PermIssuesRead, PermAgentsManage}),
+	}
+	managed, err := e.s.CreateIssue(e.ctx, manager, IssueInput{Project: p.Key, Title: "Delegated", Agent: "claude"})
+	if err != nil || managed.Agent != "claude" {
+		t.Fatalf("CreateIssue with agents.manage = %+v, %v", managed, err)
+	}
+	anySpec := "any"
+	if updated, err := e.s.UpdateIssue(e.ctx, manager, managed.Key, IssuePatch{Agent: &anySpec}); err != nil || updated.Agent != "any" {
+		t.Fatalf("UpdateIssue with agents.manage = %+v, %v", updated, err)
+	}
+	noneSpec := "none"
+	if _, err := e.s.BulkUpdate(e.ctx, manager, []string{managed.Key}, IssuePatch{Agent: &noneSpec}, false); err != nil {
+		t.Fatalf("BulkUpdate with agents.manage: %v", err)
 	}
 }
 

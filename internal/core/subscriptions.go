@@ -116,7 +116,7 @@ func (s *Service) subscriptionPlan() subscriptionPlan {
 				{"followUpsByFiles", kinds(EvExternalPRMerged), func(ctx context.Context, _ *Actor, e *Event) {
 					s.goBG(func() { s.followUpsByFiles(withoutLineLocks(ctx), e) })
 				}},
-				{"autoScreen", nil, func(_ context.Context, _ *Actor, e *Event) { s.autoScreen(e) }},
+				{"autoScreen", nil, func(_ context.Context, actor *Actor, e *Event) { s.autoScreen(actor, e) }},
 				{"deliverWebhooks", nil, func(ctx context.Context, _ *Actor, e *Event) { s.deliverWebhooks(ctx, e) }},
 				{"pushIssueState", kinds(EvIssueStatus), func(ctx context.Context, actor *Actor, e *Event) {
 					if actor == nil || !actor.ForgeSync {
@@ -135,6 +135,7 @@ func (s *Service) subscriptionPlan() subscriptionPlan {
 					}
 				}},
 				{"prAudit", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onPRAudit(ctx, e) }},
+				{"prChurn", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onPRChurnEvent(ctx, e) }},
 				{"babysitEvent", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onBabysitEvent(ctx, e) }},
 				{"parkAnswered", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onParkAnswered(ctx, e) }},
 				{"heldAnswered", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onHeldAnswered(ctx, e) }},
