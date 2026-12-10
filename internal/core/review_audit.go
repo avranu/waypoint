@@ -416,7 +416,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 		ra.id, ra.at = id, now
 		// Launch multi-model council sibling audits in parallel when configured (WP-2067).
-		if now < councilPatience(review.createdAt, ra.at) && !quotaSkipOnly(ctx) {
+		if now < councilPatience(review.createdAt, ra.at) {
 			s.ensureCouncilSiblings(ctx, st, review, first, id, now)
 		}
 	}
@@ -466,7 +466,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		return s.planFromFindings(ctx, review, a, first, now)
 	case AuditQueued, AuditRunning:
 		// Relaunch any deferred or floor-retryable council siblings while waiting (WP-2067 H11).
-		if now < councilPatience(review.createdAt, ra.at) && !quotaSkipOnly(ctx) {
+		if now < councilPatience(review.createdAt, ra.at) {
 			s.ensureCouncilSiblings(ctx, st, review, first, a.ID, now)
 		}
 		running := a.Status == AuditRunning && a.JobState == "running"
@@ -1383,6 +1383,10 @@ func (s *Service) roundOpenPR(ctx context.Context, issueID int64) (*PullRequest,
 // errNoRoundPR: the round has no branch and no open pull request to audit.
 var errNoRoundPR = errors.New("the task has no open pull request")
 
+// errQuotaPausedNoAudit: a pass let through a quota pause only to skip asked
+// for an audit not yet started; it starts none (requestRoundAudit).
+var errQuotaPausedNoAudit = errors.New("paused for Claude quota: no audit starts until it comes back")
+
 // auditRefused is a round's audit that couldn't be asked for (no runner that
 // audits, a repository Waypoint doesn't know): final for the round. Any other
 // error of auditForRound is a read that failed.
@@ -1622,7 +1626,22 @@ func gatewayExcludes(globs []string, name string) bool {
 
 // requestRoundAudit asks for the round's audit once: two advances of its
 // step at once get the same one (the request key's).
+//
+// A pass let through a quota pause only to skip (quotaSkipOnly) gets the
+// audit already asked for under the key, and never a new one: whatever path
+// it takes, it starts nothing (c9416, audit 3960.2).
 func (s *Service) requestRoundAudit(ctx context.Context, review *roundRow, in AuditInput) (int64, error) {
+	if quotaSkipOnly(ctx) {
+		var id int64
+		err := s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, in.requestKey).Scan(&id)
+		switch {
+		case err == nil && id != 0:
+			return id, nil
+		case err != nil && !errors.Is(err, sql.ErrNoRows):
+			return 0, err
+		}
+		return 0, auditRefused{errQuotaPausedNoAudit}
+	}
 	a, err := s.RequestAudit(ctx, SystemActor(), in)
 	if err == nil {
 		s.advanceAudit(ctx, a.ID)

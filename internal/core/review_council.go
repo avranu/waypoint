@@ -284,11 +284,16 @@ func (s *Service) councilPrimarySettings(ctx context.Context, st *stepRow, revie
 // slots open up, and performs one floor-bar retry for an elevated- or
 // high-stakes sibling that hit no_model_at_bar (WP-2067, H11, Audit #2459.2).
 //
-// Returns the names of families still deferred due to gateway concurrency cap.
+// Returns the names of families still deferred due to gateway concurrency cap,
+// or, on a pass let through a quota pause only to skip (quotaSkipOnly), every
+// family it would have launched: that pass starts no sibling from any caller,
+// and the deferral keeps the council's settlement waiting for them rather than
+// settling without them (audit 3960.2, c9416).
 func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review *roundRow, b *beforePR, primaryID, now int64) (deferred []string) {
 	if s.pipelines == nil || st == nil || review == nil || primaryID == 0 {
 		return nil
 	}
+	skipOnly := quotaSkipOnly(ctx)
 	var settled sql.NullInt64
 	if err := s.db.R.QueryRowContext(ctx, `SELECT council_settled_at FROM work_log WHERE id = ?`, review.id).Scan(&settled); err != nil || settled.Valid {
 		return nil
@@ -391,6 +396,10 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 						continue
 					}
 				}
+				if skipOnly {
+					deferred = append(deferred, fam)
+					continue
+				}
 				in := s.buildCouncilInput(st, b, pr, floorKey, fam, chain, authorModel, reviewFloorBar, lim.reviewText(), roundCtx, !mm.ReportOpenLLMs, &off)
 				if _, rerr := s.requestRoundAudit(ctx, review, in); rerr != nil {
 					s.log.Info("multi-model council: floor retry unavailable", "round", review.id, "family", fam, "err", rerr)
@@ -433,6 +442,10 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 		bar := ""
 		if usesGW {
 			bar = stakes.barFor(reviewAuditKey)
+		}
+		if skipOnly {
+			deferred = append(deferred, fam)
+			continue
 		}
 		in := s.buildCouncilInput(st, b, pr, key, fam, chain, authorModel, bar, lim.reviewText(), roundCtx, !mm.ReportOpenLLMs, &off)
 		if _, rerr := s.requestRoundAudit(ctx, review, in); rerr != nil {
