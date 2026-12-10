@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"path"
 	"strings"
 
@@ -9,54 +10,96 @@ import (
 )
 
 // commandDir is where a request's command runs on ownerID's runner on
-// machine (WP-2279). dir is what the request names: the cell's own
-// directory, else its session's cwd. A directory inside a runner job's
-// worktree (…/runner/work/job<id>-…, which the runner removes when the job
-// ends and never allows) moves to the same place in a persistent checkout of
-// repo that the runner allows. A command from a job with no repository runs
-// in the runner's allowed directory when it has exactly one. Anything else
-// is an error that says what to do, never a guess. Every other directory is
-// returned as it is, for the runner's --allow check to judge.
+// machine (WP-2279); see commandDirOn.
 func (s *Service) commandDir(ctx context.Context, ownerID int64, machine, dir, repo string) (string, error) {
+	return s.commandDirOn(ctx, ownerID, s.runnerOnMachine(ctx, ownerID, machine), dir, repo)
+}
+
+// commandDirOn is where a request's command runs on rn, ownerID's runner on
+// the machine it was filed from (nil: there is none). dir is what the
+// request names: the cell's own directory, else its session's cwd. A
+// directory inside a runner job's worktree (see JobWorktreeSubdir), which
+// the runner removes when the job ends and never allows, moves to the same
+// place in a checkout of repo that a session on that machine recorded (its
+// root, from git, not guessed from names) and rn allows. With none, a
+// command filed at the top of the worktree runs in rn's allowed directory
+// when it allows exactly one: the request shows that before anyone runs it
+// (RequestCell.RunsIn). Anything else is an error that says what to do.
+// Every other directory is returned as it is, for the runner's --allow
+// check to judge.
+func (s *Service) commandDirOn(ctx context.Context, ownerID int64, rn *Runner, dir, repo string) (string, error) {
 	c, ok := cleanDir(dir)
 	if !ok {
 		return dir, nil
 	}
-	rel, job := jobWorktreeSubdir(c)
+	var work []string
+	if rn != nil {
+		work = []string{rn.WorkDir}
+	}
+	rel, job := JobWorktreeSubdir(c, work...)
 	if !job {
 		return dir, nil
 	}
-	rn := s.runnerOnMachine(ctx, ownerID, machine)
 	if rn == nil {
 		return "", ErrNoRunner
 	}
-	if co := s.allowedCheckout(ctx, ownerID, rn, repo); co != "" {
-		if rel == "" {
-			return co, nil
-		}
-		return co + "/" + rel, nil
+	if co := s.allowedCheckout(ctx, ownerID, rn, repo, work); co != "" {
+		return path.Join(co, rel), nil
 	}
-	switch {
-	case repo != "":
-		return "", kernel.Invalid("it was filed from runner job worktree %s, which is removed when the job ends, and %s allows no checkout of %s to run it in instead; file it again with --dir naming an allowed directory", c, rn.Name, repo)
-	case rel != "" || len(rn.AllowedDirs) != 1:
-		return "", kernel.Invalid("it was filed from runner job worktree %s, which is removed when the job ends, and names no repository; file it again with --dir naming an allowed directory", c)
+	if rel == "" && len(rn.AllowedDirs) == 1 {
+		return rn.AllowedDirs[0], nil
 	}
-	return rn.AllowedDirs[0], nil
+	what := "names no repository"
+	if repo != "" {
+		what = "no session on " + rn.Name + " recorded a checkout of " + repo + " that it allows"
+	}
+	return "", kernel.Invalid("it was filed in runner job worktree %s, which is removed when the job ends, and %s (%s allows %s); file it again with --dir naming an allowed directory",
+		c, what, rn.Name, orNone(rn.AllowedDirs))
 }
 
-// jobWorktreeSubdir reports whether the clean absolute dir is, or is inside,
-// a runner job's worktree: <cache>/runner/work/job<id>-<n> (an agent job) or
-// job<id>-obj-<n> (an objective run), as the runner makes them with
-// os.MkdirTemp. rel is the part of dir below the worktree.
-func jobWorktreeSubdir(dir string) (rel string, ok bool) {
+func orNone(dirs []string) string {
+	if len(dirs) == 0 {
+		return "no directories"
+	}
+	return strings.Join(dirs, ", ")
+}
+
+// JobWorktreeSubdir reports whether the clean absolute, slash-separated dir
+// is, or is inside, a runner job's worktree: job<id>-<n> (an agent job's
+// checkout) or job<id>-obj-<n> (an objective run's, holding checkouts head
+// and base), which the runner makes with os.MkdirTemp in its work
+// directory, <cache>/work. workDirs are the work directories runners
+// reported (Runner.WorkDir); the default cache layout, …/runner/work, is
+// recognised as well, for a runner too old to report its own. rel is where
+// dir is in the checkout.
+func JobWorktreeSubdir(dir string, workDirs ...string) (rel string, ok bool) {
+	for _, w := range workDirs {
+		w = strings.TrimSuffix(w, "/")
+		if w == "" {
+			continue
+		}
+		if below, in := strings.CutPrefix(dir, w+"/"); in {
+			seg, rest, _ := strings.Cut(below, "/")
+			if isJobWorktreeName(seg) {
+				return inCheckout(seg, rest), true
+			}
+		}
+	}
 	parts := strings.Split(dir, "/")
 	for i := 0; i+2 < len(parts); i++ {
 		if strings.EqualFold(parts[i], "runner") && strings.EqualFold(parts[i+1], "work") && isJobWorktreeName(parts[i+2]) {
-			return strings.Join(parts[i+3:], "/"), true
+			return inCheckout(parts[i+2], strings.Join(parts[i+3:], "/")), true
 		}
 	}
 	return "", false
+}
+
+// inCheckout is where rest, a path in job worktree seg, is in its checkout.
+func inCheckout(seg, rest string) string {
+	if strings.Contains(seg, "-obj-") {
+		_, rest, _ = strings.Cut(rest, "/")
+	}
+	return rest
 }
 
 func isJobWorktreeName(seg string) bool {
@@ -72,46 +115,72 @@ func allDigits(s string) bool {
 	return s != "" && strings.Trim(s, "0123456789") == ""
 }
 
-// allowedCheckout is a persistent checkout of repo (owner/name) that rn
-// allows, found by its name: an --allow directory named after the
-// repository, else the directory of that name holding the cwd of ownerID's
-// latest session on rn's machine in a checkout (not a git worktree, not a
-// runner job's) of repo. "" when there is none.
-func (s *Service) allowedCheckout(ctx context.Context, ownerID int64, rn *Runner, repo string) string {
+// allowedCheckout is the checkout of repo (owner/name) that rn allows, as
+// the latest of ownerID's sessions on rn's machine to record one says: the
+// root git reports for the session's cwd (agent_sessions.root), never a
+// directory picked by its name. "" when there is none.
+func (s *Service) allowedCheckout(ctx context.Context, ownerID int64, rn *Runner, repo string, work []string) string {
 	if repo == "" {
 		return ""
 	}
-	name := path.Base(repo)
-	for _, d := range rn.AllowedDirs {
-		if strings.EqualFold(path.Base(d), name) {
-			return d
-		}
-	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT cwd FROM agent_sessions
-		WHERE user_id = ? AND machine = ? COLLATE NOCASE AND repo = ? COLLATE NOCASE AND worktree = 0 AND cwd != ''
-		ORDER BY last_seen_at DESC LIMIT 20`, ownerID, rn.Name, repo)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT root FROM agent_sessions
+		WHERE user_id = ? AND machine = ? COLLATE NOCASE AND repo = ? COLLATE NOCASE AND root != ''
+		GROUP BY root ORDER BY max(last_seen_at) DESC LIMIT 20`, ownerID, rn.Name, repo)
 	if err != nil {
 		return ""
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var cwd string
-		if rows.Scan(&cwd) != nil {
+		var root string
+		if rows.Scan(&root) != nil {
 			continue
 		}
-		c, ok := cleanDir(cwd)
-		if _, job := jobWorktreeSubdir(c); !ok || job {
+		c, ok := cleanDir(root)
+		if !ok {
 			continue
 		}
-		// The session may have started in a subdirectory of the checkout.
-		for d := c; !isRootDir(d) && d != "."; d = path.Dir(d) {
-			if strings.EqualFold(path.Base(d), name) {
-				if dirAllowed(d, rn.AllowedDirs) {
-					return d
-				}
-				break
-			}
+		if _, job := JobWorktreeSubdir(c, work...); !job && dirAllowed(c, rn.AllowedDirs) {
+			return c
 		}
 	}
 	return ""
+}
+
+// fillRunsIn sets RunsIn or CantRunIn on list's command cells as RunCell
+// would decide them for actor now, so a person sees where Run runs a
+// command before running it (WP-2279).
+func (s *Service) fillRunsIn(ctx context.Context, actor *Actor, list []*Request) error {
+	if actor == nil || actor.User == nil {
+		return nil
+	}
+	var all []*Runner
+	loaded := false
+	for _, r := range list {
+		for _, c := range r.Cells {
+			dir, repo := c.Dir, ""
+			if r.Session != nil {
+				repo = r.Session.Repo
+				if dir == "" {
+					dir = r.Session.Cwd
+				}
+			}
+			if !loaded {
+				var err error
+				if all, err = s.ownerRunners(ctx, actor.ID()); err != nil {
+					return err
+				}
+				loaded = true
+			}
+			got, err := s.commandDirOn(ctx, actor.ID(), runnerNamed(all, c.Machine), dir, repo)
+			switch {
+			case errors.Is(err, ErrNoRunner):
+				// The page says there is no runner there already.
+			case err != nil:
+				c.CantRunIn = err.Error()
+			case got != dir:
+				c.RunsIn = got
+			}
+		}
+	}
+	return nil
 }

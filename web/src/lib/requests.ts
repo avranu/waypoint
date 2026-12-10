@@ -70,6 +70,8 @@ export interface CellRun {
   duration_ms?: number
   /** queued: what its runner job waits for (WP-503) */
   waiting?: string
+  /** the directory its runner job was given (WP-2279) */
+  dir?: string
 }
 
 export interface RequestCell {
@@ -77,6 +79,11 @@ export interface RequestCell {
   command: string
   dir?: string
   machine?: string
+  /** where Run runs it when the directory it names is a runner job's
+   * worktree, removed when the job ended (WP-2279) */
+  runs_in?: string
+  /** why there is nowhere to run it, then */
+  cant_run_in?: string
   /** newest first */
   runs: CellRun[]
 }

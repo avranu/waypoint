@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -451,7 +452,7 @@ func (p *runnerProc) register(ctx context.Context) error {
 	}
 	body := map[string]any{
 		"name": p.opts.Name, "hostname": p.host, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": version,
-		"labels": orEmpty(p.opts.Labels), "allowed_dirs": toSlash(p.allowed), "clis": p.snapshotCLIs(), "max_jobs": p.opts.MaxJobs,
+		"labels": orEmpty(p.opts.Labels), "allowed_dirs": toSlash(p.allowed), "work_dir": filepath.ToSlash(filepath.Join(p.cacheDir(), "work")), "clis": p.snapshotCLIs(), "max_jobs": p.opts.MaxJobs,
 		"features": runnerFeatureList(),
 	}
 	delay := registerRetryDelay

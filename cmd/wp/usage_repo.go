@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 // repoResolver names the repository a session worked in: owner/name from
@@ -55,24 +57,14 @@ func resolveRepo(cwd string) string {
 	return filepath.Base(dir)
 }
 
-// isRunnerJobDir reports whether dir is an ephemeral runner job worktree
-// (…/waypoint/runner/work/job1234-56789) whose checkout has been removed, so
-// we don't pollute repository reports with transient job directory names.
+// isRunnerJobDir reports whether dir is, or is inside, an ephemeral runner
+// job worktree whose checkout has been removed, so repository reports don't
+// fill with job directory names or their subdirectories' (WP-2279). This
+// machine's runner cache (by default, or WAYPOINT_RUNNER_CACHE) is checked as
+// well as the default layout.
 func isRunnerJobDir(dir string) bool {
-	base := filepath.Base(dir)
-	if !strings.HasPrefix(base, "job") {
-		return false
-	}
-	rest, tail, ok := strings.Cut(base[3:], "-")
-	if !ok || rest == "" || tail == "" {
-		return false
-	}
-	for _, r := range rest + tail {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return strings.Contains(filepath.ToSlash(dir), "/runner/work/")
+	_, ok := core.JobWorktreeSubdir(filepath.ToSlash(dir), filepath.ToSlash(filepath.Join(defaultRunnerCacheDir(), "work")))
+	return ok
 }
 
 // gitConfigFor finds the config of the checkout rooted at dir ("" when

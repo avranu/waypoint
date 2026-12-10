@@ -30,6 +30,11 @@ func (s *Service) runnerOnMachine(ctx context.Context, ownerID int64, machine st
 	if err != nil {
 		return nil
 	}
+	return runnerNamed(all, machine)
+}
+
+// runnerNamed is the runner called machine in all, an online one first.
+func runnerNamed(all []*Runner, machine string) *Runner {
 	var found *Runner
 	for _, r := range all {
 		if strings.EqualFold(r.Name, machine) && (found == nil || r.Online && !found.Online) {

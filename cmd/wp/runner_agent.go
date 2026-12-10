@@ -60,6 +60,12 @@ func (p *runnerProc) cacheDir() string {
 	if p.opts.CacheDir != "" {
 		return p.opts.CacheDir
 	}
+	return defaultRunnerCacheDir()
+}
+
+// defaultRunnerCacheDir is a runner's cache directory when its options name
+// none.
+func defaultRunnerCacheDir() string {
 	if d := os.Getenv("WAYPOINT_RUNNER_CACHE"); d != "" {
 		return d
 	}

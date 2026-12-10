@@ -135,6 +135,7 @@ type HookEvent struct {
 	Repo      string `json:"repo,omitempty"`
 	Branch    string `json:"branch,omitempty"`
 	Worktree  bool   `json:"worktree,omitempty"`
+	Root      string `json:"root,omitempty"` // the repository's main checkout, from git's common dir; "" in a bare clone's worktree, as a runner job's is (WP-2279)
 	Model     string `json:"model,omitempty"`
 	Source    string `json:"source,omitempty"` // SessionStart: startup, resume, clear, compact
 
@@ -1481,6 +1482,15 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 	if ev.Cwd != "" || ev.Repo != "" {
 		sets, args = append(sets, "worktree = ?"), append(args, boolInt(ev.Worktree))
 		x.Worktree = ev.Worktree
+	}
+	// The root goes with the repository: both come only with the git facts
+	// some events carry (WP-2279).
+	if ev.Repo != "" {
+		root, ok := cleanDir(ev.Root)
+		if !ok {
+			root = ""
+		}
+		sets, args = append(sets, "root = ?"), append(args, root)
 	}
 	// Only a brand-new session's SessionStart, a downgrade to a weaker model,
 	// PostModelSwitch, or the first model observed on a non-Claude harness
