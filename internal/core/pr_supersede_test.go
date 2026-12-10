@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -692,6 +693,28 @@ func TestSupersedePullRequestAgentRules(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("agent-attributed PR under a shared login: %v", err)
 	}
+	// One an agent's ship only found already open is not one Waypoint opened,
+	// and the name that gave it is no attribution: it may be a person's.
+	for _, tc := range []struct {
+		num   int
+		login string
+	}{{455, "sam"}, {456, "shared"}} {
+		fp := ForgePR{Number: tc.num, Title: "Found already open", Author: tc.login, HeadRef: fmt.Sprintf("found-%d", tc.num),
+			HeadSHA: fmt.Sprintf("%d%daaaa", tc.num, tc.num), BaseRef: "main", HeadRepo: "me/app", State: "open"}
+		be.sg.setPR(be.f, "me/app", fp, sampleDiff)
+		if _, err := be.s.recordOpened(be.ctx, be.agent, be.p.ID, be.f, "me/app", &fp, true, 0); err != nil {
+			t.Fatal(err)
+		}
+		if be.pr(tc.num).Agent == "" {
+			t.Fatalf("test invariant: adopting #%d names its agent", tc.num)
+		}
+		if _, err := be.s.SupersedePullRequest(be.ctx, be.agent, be.pr(tc.num).ID, SupersedePRInput{
+			By: []SupersedeTarget{{Number: repMerged.Number}}, KeepOpen: true,
+		}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("agent superseding adopted #%d under %s: got %v, want ErrForbidden", tc.num, tc.login, err)
+		}
+	}
+
 	prEdit := record("me/app", ForgePR{
 		Number: 448, Title: "Person's PR", Author: "shared", HeadRef: "my-feature", HeadSHA: "4484484aaaa",
 	})

@@ -545,13 +545,14 @@ func isTrustedBotLogin(login string) bool {
 // knownBots: widening what counts as a bot's comment mustn't widen this.
 var supersedeTrustedBots = []string{"renovate", "dependabot", "github-actions", "forgejo-actions", "llm-review", "automerge", "release-please"}
 
-// agentOpened reports whether Waypoint opened pr for an agent: recordOpened
-// writes this audit row in the transaction that names the agent, from the
-// acting agent's identity, never from the description.
-func agentOpened(ctx context.Context, q kernel.Queryer, prID int64) (bool, error) {
-	var n int
-	err := q.QueryRowContext(ctx, `SELECT count(*) FROM audit_log WHERE action = 'pr.open' AND target_type = 'pr' AND target_id = ? AND about_agent != ''`, prID).Scan(&n)
-	return n > 0, err
+// agentOpenRecord reads recordOpened's audit rows, written in the transaction
+// that names the agent. opened: Waypoint opened pr for an agent. adopted: pr's
+// agent name came from an agent's ship finding it already open, so it says
+// nothing of who opened it.
+func agentOpenRecord(ctx context.Context, q kernel.Queryer, prID int64) (opened, adopted bool, err error) {
+	err = q.QueryRowContext(ctx, `SELECT coalesce(max(action = 'pr.open'), 0), coalesce(max(action = 'pr.adopt'), 0) FROM audit_log
+		WHERE action IN ('pr.open', 'pr.adopt') AND target_type = 'pr' AND target_id = ? AND about_agent != ''`, prID).Scan(&opened, &adopted)
+	return opened, adopted, err
 }
 
 // prepareAgentSupersede decides, outside any write transaction, whether an
@@ -579,7 +580,7 @@ func (s *Service) prepareAgentSupersede(ctx context.Context, pr *PullRequest) (f
 // person's. Otherwise an agent may supersede one
 //  1. Waypoint opened for an agent (agentRuleOpened);
 //  2. whose description names a coding agent, unless its login is person_only
-//     (agentRuleAttributed);
+//     or its agent name came from adopting it (agentRuleAttributed);
 //  3. opened in its own repo by a forge agent account (forge_people, no
 //     user), the forge's dedicated bot token's account, or a trusted bot
 //     login (isTrustedBotLogin) not mapped to a person (agentRuleAccount).
@@ -594,7 +595,7 @@ func (s *Service) agentSupersedeRule(ctx context.Context, q kernel.Queryer, f *F
 		pr.headRepo != "" && !strings.EqualFold(pr.headRepo, pr.Repo):
 		return "", errAgentSupersedeForeign
 	}
-	opened, err := agentOpened(ctx, q, pr.ID)
+	opened, adopted, err := agentOpenRecord(ctx, q, pr.ID)
 	if err != nil {
 		return "", err
 	}
@@ -608,7 +609,7 @@ func (s *Service) agentSupersedeRule(ctx context.Context, q kernel.Queryer, f *F
 	if kind == forgeLoginPerson && personOnly {
 		return "", errAgentSupersedePerson
 	}
-	if pr.Agent != "" {
+	if pr.Agent != "" && !adopted {
 		return agentRuleAttributed, nil
 	}
 	// The forge's own word on who opened it, from its own repo.
