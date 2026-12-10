@@ -78,7 +78,6 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 	var rule agentSupersedeRule
 	if asAgent {
 		if agentForge, botLogin, rule, err = s.prepareAgentSupersede(ctx, pr); err != nil {
-			s.logAgentSupersedeRefused(ctx, actor, pr, err)
 			return nil, err
 		}
 	}
@@ -138,7 +137,6 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 		replacements = append(replacements, other)
 	}
 	if err := rule.allows(pr, replacements); err != nil {
-		s.logAgentSupersedeRefused(ctx, actor, pr, err)
 		return nil, err
 	}
 
@@ -489,14 +487,6 @@ var (
 	errAgentSupersedeForeign   = kernel.Forbidden("this pull request comes from outside, a fork or a mirror, so a person supersedes it")
 	errAgentSupersedePerson    = kernel.Forbidden("this pull request's forge login is a person's alone (no agent writes as it), so a person supersedes it")
 )
-
-// logAgentSupersedeRefused logs an agent's supersede the agent rules refused,
-// so how often agents hit them can be read from the log.
-func (s *Service) logAgentSupersedeRefused(ctx context.Context, actor *Actor, pr *PullRequest, err error) {
-	if errors.Is(err, ErrForbidden) {
-		s.log.InfoContext(ctx, "agent supersede refused", "pr", fmt.Sprintf("%s#%d", pr.Repo, pr.Number), "agent", actor.CreditAgent(), "why", err.Error())
-	}
-}
 
 // agentSupersedeRule is what lets an agent supersede a pull request, and so
 // which replacements it may name. It is recorded in the audit row.
