@@ -306,7 +306,8 @@ func TestAntigravityReviewReadsFullSiblingNotTruncatedCompact(t *testing.T) {
 		t.Fatalf("SubagentStop events = %v", stops)
 	}
 	if got := stops[0]["agent_report"]; got != fullReport {
-		t.Fatalf("agent_report was truncated or wrong: got len=%d (%q), want fullReport len=%d", len(got.(string)), got, len(fullReport))
+		s, _ := got.(string)
+		t.Fatalf("agent_report was truncated or wrong: got len=%d (%q), want fullReport len=%d", len(s), got, len(fullReport))
 	}
 }
 
