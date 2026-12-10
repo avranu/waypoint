@@ -310,9 +310,6 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 	if ra.note != "" && rv == nil && strings.Contains(ra.note, stakesNoClaude) {
 		return s.planHandedOver(ctx, review, ra.id, first, now)
 	}
-	if ra.note != "" {
-		return s.planByReviewer(ctx, st, review, rv, first, own, ra.note, ra.at, now)
-	}
 	note := func(why string) error {
 		_, err := s.writeRows(ctx, `UPDATE work_log SET audit_note = ?, updated_at = ? WHERE id = ? AND audit_note = ''`, clipText(why, 300), s.nowMS(), review.id)
 		return err
@@ -392,6 +389,21 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			return reviewPlan{}, err
 		}
 		return s.planReview(ctx, st, review, now)
+	}
+	if ra.note != "" {
+		// The round was noted to its Claude reviewer, which was then
+		// withdrawn for low quota before a runner took it: it falls back
+		// again, to the skip, or, quota recovered or the skip declined, to a
+		// fresh reviewer, not to the session reviewing its own change
+		// (audit 4056.1).
+		if rv == nil {
+			if withdrawn, err := s.reviewerWithdrawn(ctx, review.id); err != nil {
+				return reviewPlan{}, err
+			} else if withdrawn {
+				return fallback(ra.note, false)
+			}
+		}
+		return s.planByReviewer(ctx, st, review, rv, first, own, ra.note, ra.at, now)
 	}
 	if ra.id == 0 {
 		id, err := s.auditForRound(ctx, st, review, first, reviewAuditKey)
@@ -728,21 +740,57 @@ func reviewerIdle(rv *CodeAudit) bool {
 // the round (lowQuotaSkipOn): left queued, a runner would take it and spend
 // the quota the skip is there to save (audits 3976.1, 4005.1). It is the one
 // place a reviewer is withdrawn for quota, before anything is planned, so no
-// branch of planReview or planByReviewer weighs an idle reviewer: the round
-// goes on as for one whose reviewer ended (the audit, free, is waited for
-// until it is late or out; then the skip). It returns the reviewer as it
-// stands after.
+// branch of planReview or planByReviewer weighs an idle reviewer.
+//
+// Nothing has decided to skip the round yet: quota may recover, or the skip
+// decline, before the round needs a review the audit can't give. So the
+// withdrawal releases the reviewer's request key (as a superseded audit's,
+// reviewerWithdrawnKeys) and the round goes on as one that never asked a
+// reviewer: the audit, free, is waited for until it is late or out; then
+// the skip, or, where the skip declines, a fresh reviewer (audit 4056.1).
+// A round withdraws once: a reviewer asked after that was asked by a
+// fallback that knew quota's state (the skip declined, or quota recovered),
+// and stands, or each pass would ask and withdraw another. It returns the
+// round's reviewer as it stands after (nil once withdrawn).
 func (s *Service) withdrawIdleReviewer(ctx context.Context, st *stepRow, review *roundRow, first *beforePR, rv *CodeAudit) (*CodeAudit, error) {
 	if !reviewerIdle(rv) {
 		return rv, nil
+	}
+	if withdrawn, err := s.reviewerWithdrawn(ctx, review.id); err != nil || withdrawn {
+		return rv, err
 	}
 	on, err := s.lowQuotaSkipOn(ctx, st, review, first)
 	if err != nil || !on {
 		return rv, err
 	}
 	s.log.Info("review round: withdraw its Claude reviewer no runner took, for low quota", "round", review.id, "reviewer", rv.ID)
-	s.dropReviewer(ctx, rv)
+	if _, err := s.cancelAudit(ctx, SystemActor(), rv.ID, reviewerWithdrawnWhy, reviewerWithdrawnWhy, true); err != nil {
+		// A runner took it in the meantime, or it ended: it is what it is now.
+		s.log.Info("review round: withdraw its Claude reviewer", "round", review.id, "reviewer", rv.ID, "err", err)
+	}
 	return s.roundReviewer(ctx, review.id)
+}
+
+// reviewerWithdrawnWhy is the error of a round's Claude reviewer withdrawn
+// for low quota (withdrawIdleReviewer).
+const reviewerWithdrawnWhy = "Withdrawn before a runner took it: Claude quota is low, so the round's free audit is waited for and the round may skip its Claude review."
+
+// reviewerWithdrawnKeys bound, as [from, to), the request keys of the
+// round's reviewers withdrawn for low quota: each key released as a
+// superseded audit's (cancelAudit, "<key>:superseded:<id>"), so the round
+// can ask a fresh one. A range, not LIKE, so the lookup reads the index.
+func reviewerWithdrawnKeys(roundID int64) (from, to string) {
+	key := fmt.Sprintf(reviewerAuditKey, roundID)
+	return key + ":superseded:", key + ":superseded;"
+}
+
+// reviewerWithdrawn reports whether the round's Claude reviewer was
+// withdrawn for low quota (withdrawIdleReviewer).
+func (s *Service) reviewerWithdrawn(ctx context.Context, roundID int64) (bool, error) {
+	from, to := reviewerWithdrawnKeys(roundID)
+	var n int
+	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM code_audits WHERE request_key >= ? AND request_key < ?`, from, to).Scan(&n)
+	return n > 0, err
 }
 
 // siblingBeforeSkip is a low-quota skip's beforeSkip

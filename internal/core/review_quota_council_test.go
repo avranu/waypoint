@@ -250,10 +250,7 @@ func TestLowQuotaSkipLeavesAStartedClaudeReviewerTheRound(t *testing.T) {
 			if err := a.s.db.R.QueryRow(`SELECT count(*) FROM issues WHERE title LIKE 'Retrospective adversarial review:%'`).Scan(&retro); err != nil {
 				t.Fatal(err)
 			}
-			rv, err := a.s.roundReviewer(a.ctx, roundID)
-			if err != nil || rv == nil {
-				t.Fatalf("reviewer = %+v (%v)", rv, err)
-			}
+			rv := a.firstReviewer(roundID)
 			r := a.round(roundID)
 
 			switch {
@@ -403,9 +400,8 @@ func TestLowQuotaIdleReviewerWithdrawnWhileTheAuditGoesOn(t *testing.T) {
 	if _, audit := a.roundAuditRow(roundID); audit == nil || audit.Status != AuditRunning {
 		t.Fatalf("round audit %+v; want it still running", audit)
 	}
-	rv, err := a.s.roundReviewer(a.ctx, roundID)
-	if err != nil || rv == nil || rv.Status != AuditCancelled {
-		t.Fatalf("reviewer = %+v (%v), want withdrawn before a runner spends quota on it", rv, err)
+	if rv := a.firstReviewer(roundID); rv.Status != AuditCancelled {
+		t.Fatalf("reviewer = %+v, want withdrawn before a runner spends quota on it", rv)
 	}
 
 	// Past the round's patience with the audit still running: the skip.
@@ -420,4 +416,111 @@ func TestLowQuotaIdleReviewerWithdrawnWhileTheAuditGoesOn(t *testing.T) {
 	if trigger != QuotaTriggerOpenLLMsTimeout {
 		t.Fatalf("trigger = %q, want %q", trigger, QuotaTriggerOpenLLMsTimeout)
 	}
+}
+
+// TestLowQuotaWithdrawnReviewerIsAskedAgainOnceQuotaRecovers: a Claude
+// reviewer withdrawn for low quota while the round's audit still had time
+// withdraws nothing for good. Quota recovers, then the audit fails and no
+// other audit can answer: the round asks a fresh Claude reviewer, as it would
+// have with no withdrawal, rather than handing the change to the session to
+// review itself (audit 4056.1). And a round withdraws once: the fresh
+// reviewer, asked knowing quota's state, stands when quota reads low again,
+// rather than being asked and withdrawn on every pass.
+func TestLowQuotaWithdrawnReviewerIsAskedAgainOnceQuotaRecovers(t *testing.T) {
+	a, box := auditAPEnv(t)
+	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Reviewer asked early", Agent: "claude", Priority: "urgent"})
+	a.finish(first.Key)
+	a.grokPR(first.ID, 7, "abc333")
+	a.stopWith("Shipped as #7.")
+	st := a.step()
+	roundID := st.reviewID.Int64
+	a.tick(61 * time.Second)
+	a.s.Wait()
+	primaryJob := a.poll(a.admin, box, RunnerPoll{}).Job
+	if primaryJob == nil {
+		t.Fatal("no audit job")
+	}
+	if _, err := a.s.auditForRound(a.ctx, st, a.round(roundID), roundBeforePR(a.ctx, a.s.db.R, roundID), reviewerAuditKey); err != nil {
+		t.Fatal(err)
+	}
+	// The low samples are of one five-hour window; the healthy one is of the
+	// next (a reading within a window only climbs).
+	sample := func(pct float64, in time.Duration) {
+		t.Helper()
+		reset := a.clockNow().Add(in).UTC().Truncate(time.Second)
+		if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+			a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", pct, reset.UnixMilli(), "box"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := func() reviewPlan {
+		t.Helper()
+		p, err := a.s.planReview(a.ctx, a.step(), a.round(roundID), a.clockNow().UnixMilli())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	withdrawn := a.firstReviewer(roundID)
+	sample(87, 3*time.Hour)
+	a.tick(time.Second)
+	plan()
+	if rv := a.firstReviewer(roundID); rv.ID != withdrawn.ID || rv.Status != AuditCancelled {
+		t.Fatalf("reviewer = %+v, want #%d withdrawn for low quota", rv, withdrawn.ID)
+	}
+	if r := a.round(roundID); r.state != RoundPending {
+		t.Fatalf("round %q, want pending on its audit", r.state)
+	}
+
+	// Quota recovers; the audit fails, and the round may ask no other.
+	a.tick(time.Minute)
+	sample(10, 5*time.Hour)
+	a.finishAudit(primaryJob, "failed")
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET audit_alt = 'tried' WHERE id = ?`, roundID); err != nil {
+		t.Fatal(err)
+	}
+	p := plan()
+	if p.prompt != "" || p.done {
+		t.Fatalf("plan = %+v, want a wait for a fresh Claude reviewer, not the session's own review (round %q, note %q)", p, a.round(roundID).state, a.roundNote(roundID))
+	}
+	fresh, err := a.s.roundReviewer(a.ctx, roundID)
+	if err != nil || fresh == nil || fresh.ID == withdrawn.ID || !reviewerIdle(fresh) {
+		t.Fatalf("reviewer = %+v (%v), want a fresh one queued after #%d", fresh, err, withdrawn.ID)
+	}
+	if !strings.Contains(p.wait, reviewerLabel(fresh)) {
+		t.Fatalf("plan = %+v, want it waiting for %s", p, reviewerLabel(fresh))
+	}
+	var events int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE round_id = ?`, roundID).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if events != 0 {
+		t.Fatalf("%d quota events, want none: quota was healthy", events)
+	}
+
+	// Quota low again: the fresh reviewer stands.
+	a.tick(time.Minute)
+	sample(87, 5*time.Hour)
+	plan()
+	if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv == nil || rv.ID != fresh.ID || rv.Status == AuditCancelled {
+		t.Fatalf("reviewer = %+v (%v), want #%d left to run", rv, err, fresh.ID)
+	}
+}
+
+// firstReviewer is the first Claude reviewer the round asked for: its
+// standing one, or the one withdrawn for low quota (its key released,
+// reviewerWithdrawnKeys).
+func (a *apEnv) firstReviewer(roundID int64) *CodeAudit {
+	a.t.Helper()
+	from, to := reviewerWithdrawnKeys(roundID)
+	var id int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ? OR (request_key >= ? AND request_key < ?) ORDER BY id LIMIT 1`,
+		fmt.Sprintf(reviewerAuditKey, roundID), from, to).Scan(&id); err != nil {
+		a.t.Fatalf("no reviewer for round %d: %v", roundID, err)
+	}
+	rv, err := a.s.auditRow(a.ctx, id)
+	if err != nil {
+		a.t.Fatal(err)
+	}
+	return rv
 }
