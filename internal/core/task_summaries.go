@@ -64,8 +64,17 @@ func (s *Service) recordTaskSummary(ctx context.Context, t *tx, actor *Actor, x 
 	if err := t.QueryRowContext(ctx, `SELECT issue_id FROM agent_runs WHERE id = ?`, run).Scan(&doneIssue); err != nil {
 		return err
 	}
+	// The Stops of an adversarial review are its report, kept in the work
+	// log (WP-285), not the task's summary. What the report says waits on
+	// a person still files: the review runs in the task's own session,
+	// often unattended, and fixes what it finds (WP-2280).
 	if reviewStarted(ctx, t, x.ID, doneIssue) {
-		return nil
+		asks, err := s.unfiledAsks(ctx, t, x, msg)
+		if err != nil || len(asks) == 0 {
+			return err
+		}
+		_, err = s.fileTurnAsks(ctx, t, actor, x, ev, key, asks, at)
+		return err
 	}
 	var id int64
 	var reqID, reviewed sql.NullInt64
@@ -109,24 +118,37 @@ func (s *Service) recordTaskSummary(ctx context.Context, t *tx, actor *Actor, x 
 	if len(asks) == 0 || reqID.Valid {
 		return nil
 	}
-	var same int64
-	if err := t.QueryRowContext(ctx, `SELECT coalesce(max(id), 0) FROM requests WHERE session_id = ? AND source = ? AND created_at = ?`, x.ID, requestAuto, at).Scan(&same); err != nil {
+	reqFiled, err := s.fileTurnAsks(ctx, t, actor, x, ev, key, asks, at)
+	if err != nil || reqFiled == 0 {
 		return err
 	}
+	_, err = t.ExecContext(ctx, `UPDATE task_summaries SET request_id = ? WHERE id = ?`, reqFiled, id)
+	return err
+}
+
+// fileTurnAsks files asks a Stop's message says wait on a person, unless
+// the turn is no person's (nonHumanTurn). It returns the request that holds
+// them: the auto request this Stop filed already (its trailing question),
+// the one it files now, or 0 when it files none.
+func (s *Service) fileTurnAsks(ctx context.Context, t *tx, actor *Actor, x *AgentSession, ev *HookEvent, key string, asks []string, at int64) (int64, error) {
+	var same int64
+	if err := t.QueryRowContext(ctx, `SELECT coalesce(max(id), 0) FROM requests WHERE session_id = ? AND source = ? AND created_at = ?`, x.ID, requestAuto, at).Scan(&same); err != nil {
+		return 0, err
+	}
 	if same != 0 {
-		_, err := t.ExecContext(ctx, `UPDATE task_summaries SET request_id = ? WHERE id = ?`, same, id)
-		return err
+		return same, nil
 	}
 	skip, err := s.nonHumanTurn(ctx, t, x, ev, at)
 	if err != nil || skip {
-		return err
+		return 0, err
 	}
-	return s.fileSummaryAsks(ctx, t, actor, x, id, key, asks, at)
+	return s.fileSummaryAsks(ctx, t, actor, x, key, asks, at)
 }
 
 // fileSummaryAsks files the summary's unfiled asks as one auto request: a
-// guess, so it holds nobody (like WP-96's trailing questions).
-func (s *Service) fileSummaryAsks(ctx context.Context, t *tx, actor *Actor, x *AgentSession, summaryID int64, key string, asks []string, at int64) error {
+// guess, so it holds nobody (like WP-96's trailing questions). It returns
+// the request, or 0 when the request was refused.
+func (s *Service) fileSummaryAsks(ctx context.Context, t *tx, actor *Actor, x *AgentSession, key string, asks []string, at int64) (int64, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "The agent's summary of %s says these wait on you, and it filed no request for them:\n\n", key)
 	for _, a := range asks {
@@ -143,14 +165,10 @@ func (s *Service) fileSummaryAsks(ctx context.Context, t *tx, actor *Actor, x *A
 	}
 	reqID, _, err := s.createRequestTx(ctx, t, actor, x, RequestInput{Kind: RequestQuestion, Title: title, Source: requestAuto, Body: b.String(), Questions: qs}, at)
 	if IsInvalid(err) {
-		s.log.WarnContext(ctx, "summary asks refused", "session", x.ID, "summary", summaryID, "err", err)
-		return nil
+		s.log.WarnContext(ctx, "summary asks refused", "session", x.ID, "task", key, "err", err)
+		return 0, nil
 	}
-	if err != nil {
-		return err
-	}
-	_, err = t.ExecContext(ctx, `UPDATE task_summaries SET request_id = ? WHERE id = ?`, reqID, summaryID)
-	return err
+	return reqID, err
 }
 
 var (
@@ -244,20 +262,29 @@ func (s *Service) unfiledAsks(ctx context.Context, q queryer, x *AgentSession, m
 	if len(asks) == 0 {
 		return []string{}, nil
 	}
-	rows, err := q.QueryContext(ctx, `SELECT title, CASE WHEN source = ? THEN '' ELSE body END FROM requests WHERE session_id = ? ORDER BY id DESC LIMIT 200`, requestAuto, x.ID)
+	// An auto request's body quotes the message it came from, so it says
+	// nothing about what was asked; its questions do (a review's later Stops
+	// repeat the list the first one filed).
+	rows, err := q.QueryContext(ctx, `SELECT title, CASE WHEN source = ? THEN '' ELSE body END, CASE WHEN source = ? THEN payload ELSE '' END FROM requests WHERE session_id = ? ORDER BY id DESC LIMIT 200`, requestAuto, requestAuto, x.ID)
 	if err != nil {
 		return nil, err
 	}
 	var filed []string
 	for rows.Next() {
-		var title, body string
-		if err := rows.Scan(&title, &body); err != nil {
+		var title, body, payload string
+		if err := rows.Scan(&title, &body, &payload); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		filed = append(filed, title)
 		if body != "" {
 			filed = append(filed, excerpt(body, 600))
+		}
+		var p requestPayload
+		if payload != "" && json.Unmarshal([]byte(payload), &p) == nil {
+			for _, qu := range p.Questions {
+				filed = append(filed, qu.Question)
+			}
 		}
 	}
 	rows.Close()

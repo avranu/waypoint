@@ -263,6 +263,71 @@ func TestTaskSummaryFilesAsksAfterAutopilotReviewPrompt(t *testing.T) {
 	}
 }
 
+// Audit 4089.1: once autopilot's typed review has started its round, the
+// review's Stops are its report, not the task's summary, but what they say
+// waits on a person still files, once; a subagent's Stop in the round files
+// nothing.
+func TestReviewRoundStopFilesItsAsks(t *testing.T) {
+	a := reviewAPEnv(t)
+	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude"})
+	a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Second", Agent: "claude"})
+	a.finish(first.Key)
+	a.linkPR(first.ID, 7, "aaa")
+	a.stopWith("Shipped.")
+	id := a.step().reviewID.Int64
+	a.tick(61 * time.Second)
+	text := reviewPromptText(first.Key, DefaultReviewPrompt)
+	a.record(TypedReview, text)
+	a.prompt(pasted(text))
+	if r := a.round(id); r.state != RoundRunning {
+		t.Fatalf("setup: the typed review didn't start its round: %+v", r)
+	}
+	a.jobDone(1, AutopilotJobResult{Outcome: "reviewing"})
+	autoCount := func() int {
+		t.Helper()
+		var n int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE source = ?`, requestAuto).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	a.setClock(a.clockNow().Add(10 * time.Second))
+	if _, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", a.cli, "Stop", func(h *HookEvent) {
+		h.AgentID = "sub-1"
+		h.LastMessage = "Findings.\n\nWaiting on you:\n- Rotate the forge token before Friday"
+	})}); err != nil {
+		t.Fatal(err)
+	}
+	if n := autoCount(); n != 0 {
+		t.Fatalf("a subagent's Stop in the review filed %d requests, want 0", n)
+	}
+	// "Decisions needed" is a heading the summary reads and the trailing
+	// question rule doesn't, so this request is the summary path's.
+	report := "Fixed two findings.\n\nDecisions needed:\n- Rotate the forge token before Friday\n- The production deploy window"
+	a.stopWith(report)
+	if n := autoCount(); n != 1 {
+		t.Fatalf("the review's Waiting-on-you filed %d requests, want 1", n)
+	}
+	var questions int
+	if err := a.s.db.R.QueryRow(`SELECT json_array_length(json_extract(payload, '$.questions')) FROM requests WHERE source = ?`, requestAuto).Scan(&questions); err != nil {
+		t.Fatal(err)
+	}
+	if questions != 2 {
+		t.Fatalf("the request holds %d questions, want 2", questions)
+	}
+	var body string
+	if err := a.s.db.R.QueryRow(`SELECT body FROM task_summaries ORDER BY id DESC LIMIT 1`).Scan(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body != "Shipped." {
+		t.Fatalf("the review's report replaced the task summary: %q", body)
+	}
+	a.stopWith(report)
+	if n := autoCount(); n != 1 {
+		t.Fatalf("a later review Stop repeating the list filed again: %d requests, want 1", n)
+	}
+}
+
 // stopWithSummary finishes a task and reports a Stop whose last message is msg.
 func stopWithSummary(t *testing.T, te *taskEnv, msg string) {
 	t.Helper()
@@ -302,7 +367,8 @@ func TestTaskSummaryWithMoreAsksThanARequestHolds(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			return te.s.fileSummaryAsks(te.ctx, tx, te.ag, x, 0, "WP-1", asks, te.s.nowMS())
+			_, err = te.s.fileSummaryAsks(te.ctx, tx, te.ag, x, "WP-1", asks, te.s.nowMS())
+			return err
 		})
 	}
 	if err := file(asks); err != nil {
