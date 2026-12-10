@@ -1495,9 +1495,11 @@ func (s *Service) pauseStep(ctx context.Context, st *stepRow, why string, rechec
 // that types reviews on the session's machine, and no limit but the week's
 // pace (the hourly cost, the quota guard, the week's and five-hour
 // ceilings still hold it there, except that a round whose audit already
-// failed may skip for low quota through the last two, starting nothing). It says whether the step now waits on the
-// audit; plan is what to type, for advanceStep to take once the session is
-// free, nil when nothing was planned here.
+// started is planned through the last two when quota is low, starting
+// nothing, and goes on only if that settles it: skipped for low quota, or
+// ended on a finished review with nothing left to do). It says whether the
+// step now waits on the audit; plan is what to type, for advanceStep to take
+// once the session is free, nil when nothing was planned here.
 func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSession, review *roundRow, prompted, now int64) (plan *reviewPlan, waits bool, err error) {
 	if cliPolledSession(x) {
 		if !s.hasOnlineAuditRunner(ctx, st.userID) && !s.roundHasFinishedAudit(ctx, review.id) {
@@ -1521,7 +1523,7 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 	skipOnly := false
 	if why, _ := autopilotPaused(m, lim, s.now()); why != "" && pauseReason(why) != PauseWeek {
 		r := pauseReason(why)
-		if (r != PauseFiveHour && r != PauseWeekMax) || !s.roundCanQuotaSkip(ctx, st, review, m, lim, now) {
+		if (r != PauseFiveHour && r != PauseWeekMax) || !s.roundCanQuotaSkip(ctx, st, review, m, lim) {
 			return nil, false, nil
 		}
 		// Through the pause only to skip for low quota: nothing new starts.

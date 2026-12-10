@@ -126,14 +126,30 @@ func TestQuotaSkipOnlyPassLaunchesNoCouncilSibling(t *testing.T) {
 }
 
 // TestLowQuotaSkipLeavesAStartedClaudeReviewerTheRound: a Claude reviewer
-// started beside a slow audit while quota was healthy is the round's review
-// once quota runs low and the audit fails. The round neither skips through
-// the pause (which would cancel a running reviewer as an orphan, or drop a
-// finished one's findings) nor files a retrospective task; once planned it
-// waits for the reviewer or types its findings (audit 3960.1).
+// started beside a slow audit while quota was healthy, then quota runs low
+// and the audit fails. A reviewer a runner is running, or one done with a
+// finding, is the round's review: no skip, no retrospective task, and once
+// planned the round waits for it or types its finding (audit 3960.1). One done
+// with nothing found ends the round through the pause, with nothing spent. One
+// no runner has taken has spent nothing: the round skips, through the pause or
+// at low quota short of it, and the reviewer is cancelled before a runner
+// spends the quota on it (audit 3976.1).
 func TestLowQuotaSkipLeavesAStartedClaudeReviewerTheRound(t *testing.T) {
-	for _, finished := range []bool{true, false} {
-		t.Run(fmt.Sprintf("reviewer finished %v", finished), func(t *testing.T) {
+	cases := []struct {
+		name     string
+		pct      float64 // the five-hour sample: 93 is past the 90% cap (paused), 87 only low
+		reviewer string  // "finding", "clean", "running", "queued"
+		skips    bool
+		ends     bool // the round ends without a skip
+	}{
+		{name: "finished with a finding", pct: 93, reviewer: "finding"},
+		{name: "running", pct: 93, reviewer: "running"},
+		{name: "finished clean, paused", pct: 93, reviewer: "clean", ends: true},
+		{name: "queued, paused", pct: 93, reviewer: "queued", skips: true},
+		{name: "queued, low", pct: 87, reviewer: "queued", skips: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			a, box := auditAPEnv(t)
 			first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Reviewer beside the audit", Agent: "claude", Priority: "urgent"})
@@ -155,22 +171,27 @@ func TestLowQuotaSkipLeavesAStartedClaudeReviewerTheRound(t *testing.T) {
 				t.Fatalf("no reviewer beside the slow audit: %+v (%v); step %q", rv, err, a.step().detail)
 			}
 
-			// Over the 90% five-hour cap: paused, and low.
 			fiveReset := a.clockNow().Add(3 * time.Hour).UTC().Truncate(time.Second)
 			if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
-				a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 93.0, fiveReset.UnixMilli(), "box"); err != nil {
+				a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", tc.pct, fiveReset.UnixMilli(), "box"); err != nil {
 				t.Fatal(err)
 			}
-			if finished {
+			switch tc.reviewer {
+			case "finding":
 				a.endReviewer(box, "done", "Lost update on merge")
+			case "clean":
+				a.endReviewer(box, "done")
+			case "running":
+				a.s.Wait()
+				if w := a.poll(a.admin, box, RunnerPoll{}); w.Job == nil || w.Job.Kind != JobAudit {
+					t.Fatalf("no reviewer job to take: %+v", w.Job)
+				}
 			}
 			a.finishAudit(primaryJob, "failed")
 			a.tick(reviewAuditRecheck + time.Second)
 			a.tick(reviewAuditRecheck + time.Second)
+			a.s.Wait()
 
-			if r := a.round(roundID); r.state != RoundPending {
-				t.Fatalf("round state = %q, want pending: its reviewer is its review", r.state)
-			}
 			var skipRows, retro int
 			if err := a.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE round_id = ? AND strategy = ?`, roundID, QuotaStrategySkipped).Scan(&skipRows); err != nil {
 				t.Fatal(err)
@@ -178,25 +199,50 @@ func TestLowQuotaSkipLeavesAStartedClaudeReviewerTheRound(t *testing.T) {
 			if err := a.s.db.R.QueryRow(`SELECT count(*) FROM issues WHERE title LIKE 'Retrospective adversarial review:%'`).Scan(&retro); err != nil {
 				t.Fatal(err)
 			}
+			rv, err := a.s.roundReviewer(a.ctx, roundID)
+			if err != nil || rv == nil {
+				t.Fatalf("reviewer = %+v (%v)", rv, err)
+			}
+			r := a.round(roundID)
+
+			switch {
+			case tc.skips:
+				if r.state != RoundDone || skipRows != 1 || retro != 1 {
+					t.Fatalf("round %q, skip rows %d, retro tasks %d; want skipped with one retro task (step %q)", r.state, skipRows, retro, a.step().detail)
+				}
+				if rv.Status != AuditCancelled {
+					t.Fatalf("reviewer status = %q, want cancelled before a runner spends quota on it", rv.Status)
+				}
+				if w := a.poll(a.admin, box, RunnerPoll{}); w.Job != nil {
+					t.Fatalf("a runner was handed %s job %d after the skip", w.Job.Kind, w.Job.ID)
+				}
+				return
+			case tc.ends:
+				if r.state != RoundDone || skipRows != 0 || retro != 0 {
+					t.Fatalf("round %q, skip rows %d, retro tasks %d; want it ended on its clean reviewer, unskipped (step %q)", r.state, skipRows, retro, a.step().detail)
+				}
+				return
+			}
+			if r.state != RoundPending {
+				t.Fatalf("round state = %q, want pending: its reviewer is its review", r.state)
+			}
 			if skipRows != 0 || retro != 0 {
 				t.Fatalf("skipped_low_quota rows = %d, retro tasks = %d; want none", skipRows, retro)
 			}
-			rv, err := a.s.roundReviewer(a.ctx, roundID)
-			if err != nil || rv == nil || rv.Status == AuditCancelled {
-				t.Fatalf("reviewer = %+v (%v), want it left alone", rv, err)
+			if rv.Status == AuditCancelled {
+				t.Fatalf("reviewer = %+v, want it left alone", rv)
 			}
-
-			plan, err := a.s.planReview(a.ctx, a.step(), a.round(roundID), a.clockNow().UnixMilli())
+			plan, err := a.s.planReview(a.ctx, a.step(), r, a.clockNow().UnixMilli())
 			if err != nil {
 				t.Fatal(err)
 			}
 			if plan.done {
 				t.Fatalf("plan = %+v: the round ended without its reviewer", plan)
 			}
-			if finished && !strings.Contains(plan.prompt, "Lost update on merge") {
+			if tc.reviewer == "finding" && !strings.Contains(plan.prompt, "Lost update on merge") {
 				t.Fatalf("the reviewer's finding isn't put to the session: %+v", plan)
 			}
-			if !finished && !strings.Contains(plan.wait, reviewerLabel(rv)) {
+			if tc.reviewer == "running" && !strings.Contains(plan.wait, reviewerLabel(rv)) {
 				t.Fatalf("the round doesn't wait for its reviewer: %+v", plan)
 			}
 		})

@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
@@ -172,18 +171,24 @@ func quotaSkipOnly(ctx context.Context) bool {
 	return on
 }
 
-// roundCanQuotaSkip reports whether a pending round whose OpenLLMs audit was
-// already started has reached a terminal fallback point while Claude quota is
-// nearing exhaustion and the repo allows skipping. Used by reviewWorkFirst so
-// an already-started OpenLLMs audit that fails after five_hour/week_max pauses
-// can still skip and ship with zero tokens without violating WP-1363's rule
-// that fresh audits don't start when paused.
-func (s *Service) roundCanQuotaSkip(ctx context.Context, st *stepRow, review *roundRow, m *AutopilotMeter, lim AutopilotLimits, now int64) bool {
+// roundCanQuotaSkip reports whether a pending round may be planned through a
+// five-hour or week-max pause, on a pass that only lets it settle without
+// spending anything: Claude quota is low, the repo allows the skip, and the
+// round's audit was already started (WP-1363: a paused round starts none).
+//
+// It does not try to tell whether the round will skip: that is planReview's
+// to decide, on the same pass, and the skip-only context keeps that pass from
+// starting an audit, a council sibling or a Claude reviewer, or typing
+// anything into the session (reviewWorkFirst drops any plan but done). A copy
+// of planReview's decisions here drifted from it each time either changed
+// (audits 3960.1, 3976.1): a round whose reviewer had read the change and
+// found nothing, or whose reviewer no runner could take, stayed paused.
+func (s *Service) roundCanQuotaSkip(ctx context.Context, st *stepRow, review *roundRow, m *AutopilotMeter, lim AutopilotLimits) bool {
 	if !lowQuotaDecision(m, lim, s.now()).Low {
 		return false
 	}
 	ra, err := s.roundAuditOf(ctx, review.id)
-	if err != nil || ra.id == 0 || ra.note != "" {
+	if err != nil || ra.id == 0 {
 		return false
 	}
 	first := roundBeforePR(ctx, s.db.R, review.id)
@@ -196,53 +201,7 @@ func (s *Service) roundCanQuotaSkip(ctx context.Context, st *stepRow, review *ro
 		return false
 	}
 	allowed, err := s.repoAllowsLowQuotaReviewSkip(ctx, projectID, repo)
-	if err != nil || !allowed {
-		return false
-	}
-	a, err := s.auditRow(ctx, ra.id)
-	if err != nil || a == nil {
-		return false
-	}
-	for range 8 {
-		if a.Status != AuditCancelled || a.RequeuedAs == nil {
-			break
-		}
-		next, nerr := s.auditRow(ctx, *a.RequeuedAs)
-		if nerr != nil || next == nil {
-			break
-		}
-		a = next
-	}
-	stakes, err := s.roundStakes(ctx, review.id)
-	if err != nil {
-		return false
-	}
-	rv, err := s.roundReviewer(ctx, review.id)
-	if err != nil {
-		return false
-	}
-	// A Claude review already going or done is the round's: the round does
-	// not skip, so the pause holds it (audit 3960.1).
-	if stands, err := s.reviewerStands(ctx, rv); err != nil || stands {
-		return false
-	}
-	tried := a.targetFamily == "" && a.Weakest == stakes.barFor(reviewOtherAuditKey) &&
-		!slices.ContainsFunc(auditModelNames(s.defaultAuditChain(ctx)), func(m string) bool { return !slices.Contains(a.Models, m) })
-	switch a.Status {
-	case AuditCancelled:
-		return true
-	case AuditFailed, AuditLimited:
-		return ra.alt != "" || tried
-	case AuditDone:
-		if err := s.loadFindings(ctx, a); err != nil {
-			return false
-		}
-		return a.readNothing() && len(a.Findings) == 0
-	case AuditQueued, AuditRunning:
-		sameAsReviewer := strings.EqualFold(auditActiveModel(a), auditModelName(stakes.reviewer()))
-		return rv == nil && !sameAsReviewer && now >= review.createdAt+reviewAuditPatience.Milliseconds()
-	}
-	return false
+	return err == nil && allowed
 }
 
 func (s *Service) resolveQuotaProjectID(ctx context.Context, projectID, issueID int64, repo string) int64 {
@@ -281,6 +240,19 @@ func (s *Service) maybeQuotaSkipReview(ctx context.Context, st *stepRow, review 
 func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, review *roundRow, first *beforePR, trigger, openllmsErr string, now int64, beforeSkip func() (reviewPlan, bool, error)) (reviewPlan, bool, error) {
 	dec, meter, err := s.roundQuotaDecision(ctx, st.userID, st.projectID)
 	if err != nil || !dec.Low {
+		return reviewPlan{}, false, err
+	}
+	// The skip stands in for a Claude review that would have to start or go
+	// on. One a runner is running, or done with something read, is the
+	// round's review: its quota is spent and the caller goes on to it
+	// (audit 3960.1). One no runner has taken yet has spent nothing: the
+	// skip takes its place and cancels it (audit 3976.1). Every caller
+	// reaches this check here, so none can skip past a standing reviewer.
+	rv, err := s.roundReviewer(ctx, review.id)
+	if err != nil {
+		return reviewPlan{}, false, err
+	}
+	if stands, err := s.reviewerStands(ctx, rv); err != nil || stands {
 		return reviewPlan{}, false, err
 	}
 	repo, branch, headSHA, pr, err := s.roundRepoContext(ctx, review, first)
@@ -421,6 +393,9 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 		s.log.WarnContext(ctx, "review quota skip: cannot record the skip with its retrospective task; using Claude fallback", "round", review.id, "err", err)
 		return reviewPlan{}, false, nil
 	}
+	// The round is done: a reviewer still waiting for a runner would only
+	// spend the quota the skip saves (the orphan sweep would cancel it later).
+	s.dropReviewer(ctx, rv)
 	s.log.Info("review round: skipped Claude fallback for low quota and queued retro review",
 		"round", review.id, "task", review.label(), "retro", retroKey, "window", dec.Window, "reset_at", dec.ResetAt)
 	return reviewPlan{done: true}, true, nil
@@ -531,9 +506,9 @@ func (s *Service) retroReviewTaskInput(ctx context.Context, projectID, userID in
 	b.WriteString("3. Summarize the issues identified and fixed when shipping or closing this task.\n")
 
 	var hold *HoldInput
-	if !dec.ResetAt.IsZero() && dec.ResetAt.After(s.now()) {
+	if until := retroHoldUntil(dec, s.now()); !until.IsZero() {
 		hold = &HoldInput{
-			Until: dec.ResetAt.UTC().Format(time.RFC3339),
+			Until: until.UTC().Format(time.RFC3339),
 			Note:  "Waiting for Claude quota reset before running retrospective adversarial review (WP-1081)",
 		}
 	}
@@ -548,6 +523,26 @@ func (s *Service) retroReviewTaskInput(ctx context.Context, projectID, userID in
 		Hold:        hold,
 		template:    true,
 	}, nil
+}
+
+// retroHoldUntil is when the retrospective task of a skip decided by dec may
+// start: the quota's reset, or, when no reading said when that is, as long as
+// the window can last (five hours) or, for the week's, quotaSkipAuditHold, the
+// bound prHeadQuotaSkipped also uses (c9541). An unheld task would run on the
+// quota the skip saved. Zero when the decision is not low.
+func retroHoldUntil(dec quota.ExhaustionDecision, now time.Time) time.Time {
+	switch {
+	case !dec.Low:
+		return time.Time{}
+	case dec.ResetAt.After(now):
+		return dec.ResetAt
+	case !dec.ResetAt.IsZero():
+		// Reset already past: nothing to wait for.
+		return time.Time{}
+	case dec.Window == "five_hour":
+		return now.Add(5 * time.Hour)
+	}
+	return now.Add(quotaSkipAuditHold)
 }
 
 // relateRetroTask records that the retrospective task follows the task whose

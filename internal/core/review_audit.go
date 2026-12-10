@@ -350,25 +350,21 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 	}
 	fallback := func(why string, cancel bool) (reviewPlan, error) {
-		// The low-quota skip stands in for a Claude review that would have to
-		// start. One already going, or done with something read, is the
-		// round's review: its quota is spent, and planByReviewer below waits
-		// for it or types its findings (audit 3960.1).
-		stands, err := s.reviewerStands(ctx, rv)
-		if err != nil {
-			return reviewPlan{}, err
-		}
-		if !stands {
-			if plan, skipped, qerr := s.maybeQuotaSkipReview(ctx, st, review, first, fallbackTrigger(why), why, now); qerr != nil {
-				return reviewPlan{}, qerr
-			} else if skipped {
-				if cancel && !plan.settled {
-					cancelAudit()
-				}
-				return plan, nil
+		// The skip leaves a Claude reviewer that stands the round's review
+		// (maybeQuotaSkipReviewAfter): planByReviewer below waits for it or
+		// types its findings (audit 3960.1).
+		if plan, skipped, qerr := s.maybeQuotaSkipReview(ctx, st, review, first, fallbackTrigger(why), why, now); qerr != nil {
+			return reviewPlan{}, qerr
+		} else if skipped {
+			if cancel && !plan.settled {
+				cancelAudit()
 			}
+			return plan, nil
 		}
-		if quotaSkipOnly(ctx) {
+		// Paused for quota, no reviewer is asked for; one the round already
+		// has is planned on, which starts nothing (a finished one's clean
+		// result ends the round at no cost, audit 3976.1).
+		if quotaSkipOnly(ctx) && rv == nil {
 			return reviewPlan{wait: quotaSkipOnlyWait}, nil
 		}
 		refused, err := askReviewer()
@@ -498,7 +494,10 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		patience := review.createdAt + reviewAuditPatience.Milliseconds()
 		odds := s.auditLandingChance(ctx, a, job, patience, now)
 		sameAsReviewer := strings.EqualFold(auditActiveModel(a), auditModelName(stakes.reviewer()))
-		if rv == nil && !sameAsReviewer && (now >= patience || odds.unlikely()) {
+		// A reviewer no runner has taken yet has spent nothing: under low
+		// quota the round skips as if none had been asked for, and the skip
+		// cancels it (audit 3976.1).
+		if (rv == nil || reviewerIdle(rv)) && !sameAsReviewer && (now >= patience || odds.unlikely()) {
 			// A finished council sibling stands in only where the old flow
 			// used one: when no Claude reviewer can start, or (as the skip's
 			// beforeSkip) when low quota would otherwise drop the review.
@@ -524,22 +523,24 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			if quotaSkipOnly(ctx) {
 				return reviewPlan{wait: quotaSkipOnlyWait}, nil
 			}
-			refused, err := askReviewer()
-			if err != nil {
-				return reviewPlan{}, err
-			}
-			if refused != "" {
-				if plan, done, perr := promoteSibling(); perr != nil || done {
-					return plan, perr
-				}
-				if err := note(fmt.Sprintf("%s%s audit #%d %s; %s, so the session reviews it, and the audit goes on as the pull request's",
-					roundAuditOutwaited, who, a.ID, odds.late(now, patience), refused)); err != nil {
+			if rv == nil {
+				refused, err := askReviewer()
+				if err != nil {
 					return reviewPlan{}, err
 				}
-				return own, nil
+				if refused != "" {
+					if plan, done, perr := promoteSibling(); perr != nil || done {
+						return plan, perr
+					}
+					if err := note(fmt.Sprintf("%s%s audit #%d %s; %s, so the session reviews it, and the audit goes on as the pull request's",
+						roundAuditOutwaited, who, a.ID, odds.late(now, patience), refused)); err != nil {
+						return reviewPlan{}, err
+					}
+					return own, nil
+				}
+				s.log.Info("review round: Claude review started beside its audit", "round", review.id, "audit", a.ID, "reviewer", rv.ID,
+					"model", stakes.reviewer().Model, "stakes", cmp(stakes.tier, StakesUnknown), "odds_known", odds.known, "chance", odds.chance, "in", odds.in, "runs", odds.runs, "past_patience", now >= patience)
 			}
-			s.log.Info("review round: Claude review started beside its audit", "round", review.id, "audit", a.ID, "reviewer", rv.ID,
-				"model", stakes.reviewer().Model, "stakes", cmp(stakes.tier, StakesUnknown), "odds_known", odds.known, "chance", odds.chance, "in", odds.in, "runs", odds.runs, "past_patience", now >= patience)
 		}
 		what := "waiting for a runner to take"
 		if running {
@@ -711,16 +712,19 @@ func (s *Service) roundReviewer(ctx context.Context, roundID int64) (*CodeAudit,
 }
 
 // reviewerStands reports whether rv, a round's Claude reviewer, is the
-// round's review: queued or running, or done with findings or something
-// read. A reviewer that ended otherwise, or read nothing, leaves the round
-// as if none had started.
+// round's review, so a low-quota skip must not take its place: a runner has
+// its job (its quota is being spent), or it is done with findings or
+// something read (spent, and ending the round on it costs nothing more). A
+// reviewer whose job no runner has taken yet has spent nothing: it stands
+// no more than one that ended otherwise or read nothing, and the skip
+// cancels it (reviewerIdle, audit 3976.1).
 func (s *Service) reviewerStands(ctx context.Context, rv *CodeAudit) (bool, error) {
 	if rv == nil {
 		return false, nil
 	}
 	switch rv.Status {
 	case AuditQueued, AuditRunning:
-		return true, nil
+		return !reviewerIdle(rv), nil
 	case AuditDone:
 		if err := s.loadFindings(ctx, rv); err != nil {
 			return false, err
@@ -728,6 +732,12 @@ func (s *Service) reviewerStands(ctx context.Context, rv *CodeAudit) (bool, erro
 		return !rv.readNothing() || len(rv.Findings) > 0, nil
 	}
 	return false, nil
+}
+
+// reviewerIdle reports whether rv is a Claude reviewer still waiting for a
+// runner to take its job: asked for, but nothing spent on it yet.
+func reviewerIdle(rv *CodeAudit) bool {
+	return rv != nil && (rv.Status == AuditQueued || rv.Status == AuditRunning) && rv.JobState != "running"
 }
 
 // planByReviewer is the plan of a round whose audit is out of it: its
