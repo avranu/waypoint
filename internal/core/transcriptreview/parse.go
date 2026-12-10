@@ -457,7 +457,7 @@ func (p *streamParser) parseAntigravity(env rawEnvelope) {
 		}
 	}
 	for i, tc := range env.ToolCalls {
-		if i < counted {
+		if i < counted || commandInput(tc.Name, tc.Args) {
 			continue
 		}
 		rawArgs, _ := json.Marshal(tc.Args)
@@ -500,13 +500,16 @@ func (p *streamParser) parseCodex(env rawEnvelope) {
 			if sid, running := codexRunning(pl.Output); running {
 				// Still running past the yield window: the exit code comes in
 				// a later write_stdin call's output for this session, so the
-				// call waits for that (audit 4078.5, PR #756 c9631).
+				// call waits for that (audit 4078.5, PR #756 c9631), keeping
+				// what this chunk printed (audit 4091.1).
 				c.id = codexSessionKey(sid)
+				c.earlier = keepEarlier(c.earlier + codexChunkBody(pl.Output))
 				p.pending.add(c)
 				return
 			}
-			p.settle(c, callEnd{failed: outputIndicatesFailure(pl.Output, false), run: testOutcome(headedEnd(pl.Output)),
-				summary: failureSummary(pl.Output, nil), text: pl.Output})
+			out := codexJoin(c.earlier, pl.Output)
+			p.settle(c, callEnd{failed: outputIndicatesFailure(out, false), run: testOutcome(headedEnd(out)),
+				summary: failureSummary(out, nil), text: out})
 		}
 		return
 	case "function_call":
@@ -556,6 +559,64 @@ func codexRunning(out string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// codexChunkBody is what a command printed in one chunk of Codex output:
+// the part past its "Output:" line.
+func codexChunkBody(out string) string {
+	if _, body, ok := strings.Cut(out, "\nOutput:\n"); ok {
+		return body
+	}
+	return out
+}
+
+// codexJoin is a command's whole output when Codex gave it in chunks: the
+// last chunk's header, where the exit code is, over what every chunk
+// printed, in order. A command given in one chunk is that chunk.
+func codexJoin(earlier, last string) string {
+	if earlier == "" {
+		return last
+	}
+	if head, body, ok := strings.Cut(last, "\nOutput:\n"); ok {
+		return head + "\nOutput:\n" + earlier + body
+	}
+	return earlier + last
+}
+
+// maxEarlierBytes bounds what a long-running command's earlier chunks keep:
+// their start, where a build error is, and their latest output.
+const maxEarlierBytes = 64 << 10
+
+func keepEarlier(s string) string {
+	if len(s) <= maxEarlierBytes {
+		return s
+	}
+	head := clipBytesUTF8(s, maxEarlierBytes/4)
+	tail := s[len(s)-(maxEarlierBytes-len(head)-len("\n…\n")):]
+	for len(tail) > 0 && tail[0]&0xC0 == 0x80 {
+		tail = tail[1:]
+	}
+	return head + "\n…\n" + tail
+}
+
+// commandInput says an Antigravity call is input to the command already
+// running (send_command_input, manage_task send_input), as Codex's
+// write_stdin is: no command of its own, so the running one still waits for
+// its own COMMAND_STATUS (audit 4091.3, PR #756 c9685). The guard's
+// normalizer reads such input as a shell command, which is right for what
+// it guards and not for whose result the next status is.
+func commandInput(name string, args map[string]any) bool {
+	switch name {
+	case "send_command_input":
+		return true
+	case "manage_task":
+		action, _ := args["Action"].(string)
+		if action == "" {
+			action, _ = args["action"].(string)
+		}
+		return strings.EqualFold(strings.TrimSpace(action), "send_input")
+	}
+	return false
 }
 
 // codexSessionID is the session_id a write_stdin call names.

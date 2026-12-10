@@ -11,6 +11,9 @@ type pendingCall struct {
 	// background is a test command started in the background (Claude Code
 	// run_in_background): its result is the start, not how the tests ended.
 	background bool
+	// earlier is what a Codex command still running printed in the chunks
+	// before the one it ends in.
+	earlier string
 }
 
 // pendingCalls holds the calls whose results haven't arrived, oldest first.

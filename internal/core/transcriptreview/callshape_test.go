@@ -187,3 +187,56 @@ func TestScratchToolWritesAreNoEdits(t *testing.T) {
 		}
 	}
 }
+
+// Audit 4091.1: a Codex command given in chunks is judged on all it
+// printed, not only its last chunk: a failure shown early and an exit code
+// shown late are one run's.
+func TestCodexChunkedOutputIsOneRun(t *testing.T) {
+	running := "Chunk ID: r\nWall time: 10.0 seconds\nProcess running with session ID 7\nOriginal token count: 9\nOutput:\n--- FAIL: TestAuth (0.00s)\n"
+	ended := func(code int) string {
+		return fmt.Sprintf("Chunk ID: e\nWall time: 12.0 seconds\nProcess exited with code %d\nOriginal token count: 1\nOutput:\ndone\n", code)
+	}
+	for name, code := range map[string]int{"exits non-zero": 1, "exits zero after an earlier FAIL": 0} {
+		t.Run(name, func(t *testing.T) {
+			jsonl := codexLine(0, `{"type":"custom_tool_call","call_id":"p1","name":"apply_patch","input":`+jsonString("*** Begin Patch\n*** Update File: internal/core/auth_test.go\n*** End Patch")+`}`) +
+				codexFnCall(1, "c1", "exec_command", `{"cmd":"go test ./internal/core"}`) + codexFnOut(2, "c1", running) +
+				codexFnCall(3, "w1", "write_stdin", `{"session_id":7,"chars":""}`) + codexFnOut(4, "w1", ended(code)) +
+				codexLine(5, `{"type":"custom_tool_call","call_id":"p2","name":"apply_patch","input":`+jsonString("*** Begin Patch\n*** Update File: internal/core/auth.go\n*** End Patch")+`}`) +
+				codexFnCall(6, "c2", "exec_command", `{"cmd":"go test ./internal/core"}`) + codexFnOut(7, "c2", codexExit0)
+			res := analyze(t, jsonl, ParseOptions{})
+			if res.Status != StatusVerifiedTDD || res.FailedTestRuns != 1 || len(res.RedRuns) != 1 {
+				t.Fatalf("the chunked run is one failed run; got %+v", res)
+			}
+			if r := res.RedRuns[0]; !strings.Contains(r.FailedBy+r.Output, "TestAuth") {
+				t.Fatalf("the early chunk's failure is the run's; got %+v", r)
+			}
+		})
+	}
+}
+
+// Audit 4091.3, PR #756 c9685: input sent to a running Antigravity command
+// is no command of its own; the next COMMAND_STATUS is still the running
+// command's.
+func TestAntigravityCommandInputLeavesTheRunWaiting(t *testing.T) {
+	step := func(i int, rest string) string {
+		return fmt.Sprintf(`{"step_index":%d,"created_at":"2026-12-09T08:00:%02dZ",%s}`, i, i, rest)
+	}
+	for name, input := range map[string]string{
+		"send_command_input": `{"name":"send_command_input","args":{"CommandId":"c1","Input":"y\n"}}`,
+		"manage_task":        `{"name":"manage_task","args":{"Action":"send_input","TaskId":"c1","Input":"y\n"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			jsonl := strings.Join([]string{
+				step(1, `"type":"PLANNER_RESPONSE","tool_calls":[{"name":"write_to_file","args":{"TargetFile":"internal/core/auth_test.go"}}]`),
+				step(2, `"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"go test ./internal/core"}}]`),
+				step(3, `"type":"COMMAND_STATUS","status":"RUNNING","output":"building..."`),
+				step(4, `"type":"PLANNER_RESPONSE","tool_calls":[`+input+`]`),
+				step(5, `"type":"COMMAND_STATUS","status":"DONE","output":"--- FAIL: TestAuth","exit_code":1`),
+			}, "\n")
+			res := analyze(t, jsonl, ParseOptions{SourceHint: "antigravity"})
+			if res.FailedTestRuns != 1 || res.TestRuns != 1 {
+				t.Fatalf("the status is the test run's; got %+v", res)
+			}
+		})
+	}
+}
