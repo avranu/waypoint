@@ -401,10 +401,15 @@ func (p *streamParser) parseAntigravity(env rawEnvelope) {
 				// does (audit 3780.11).
 				failed = outputIndicatesFailure(outText, env.ExitCode != nil)
 			}
-			// DONE is the harness's word that the command ran to its end;
-			// CANCELLED, or an error with no exit code, shows no test outcome.
-			endedOK := (st == "DONE" || st == "COMPLETED") && env.Error == ""
-			p.settle(p.agyActive, callEnd{failed: failed, run: testOutcome(outText, env.ExitCode, endedOK),
+			// DONE is the harness's word that the command ran to its end. A
+			// cancelled command was killed: its exit code is the kill's, not
+			// the tests', and with an error but no exit code it never ran.
+			ended := (st == "DONE" || st == "COMPLETED") && env.Error == ""
+			exit := env.ExitCode
+			if st == "CANCELLED" {
+				exit = nil
+			}
+			p.settle(p.agyActive, callEnd{failed: failed, run: testOutcome(outText, exit, ended),
 				summary: failureSummary(outText, env.ExitCode), text: outText})
 			p.agyActive = nil
 		}
@@ -567,10 +572,10 @@ func (p *streamParser) parseOpenCode(env rawEnvelope) {
 		failed := strings.EqualFold(part.State.Status, "error") || strings.EqualFold(part.State.Status, "failed") || part.State.Error != "" || outputIndicatesFailure(outText, false)
 		// "error" is the tool's own failure (a refused permission, an abort),
 		// not a test outcome; a command that ran is "completed" with its exit.
-		endedOK := strings.EqualFold(part.State.Status, "completed") && part.State.Error == ""
+		ended := strings.EqualFold(part.State.Status, "completed") && part.State.Error == ""
 		exit := part.State.Metadata.Exit
 		p.settle(&pendingCall{core: core, cmd: cmd}, callEnd{failed: failed || exit != nil && *exit != 0,
-			run: testOutcome(outText, exit, endedOK), summary: failureSummary(outText, exit), text: outText})
+			run: testOutcome(outText, exit, ended), summary: failureSummary(outText, exit), text: outText})
 	}
 }
 
@@ -737,11 +742,12 @@ func unquoteAgyArg(s string) string {
 }
 
 // applyClaudeResult settles a Claude Code call from its tool_result.
-// is_error=false is Claude Code's word that a foreground command exited 0;
+// is_error=false is Claude Code's record that a foreground command exited 0;
 // a call started in the background returns at once and says nothing of how
 // its command ends. is_error=true with "Exit code N" first is a command that
 // ran and failed; without it the call never ran or was cut off (a hook or
-// the user refused it, it timed out), which shows no test outcome.
+// the user refused it, it timed out), and what its text says is no test
+// outcome, even when it names an exit code or a failure count.
 func (p *streamParser) applyClaudeResult(callID string, isErr bool, text string) {
 	if callID == "" {
 		return
@@ -750,7 +756,11 @@ func (p *streamParser) applyClaudeResult(callID string, isErr bool, text string)
 	if !ok {
 		return
 	}
-	p.settle(c, callEnd{failed: isErr || outputIndicatesFailure(text, true), run: testOutcome(text, nil, !isErr && !c.background),
+	var exit *int
+	if !isErr && !c.background {
+		exit = new(int)
+	}
+	p.settle(c, callEnd{failed: isErr || outputIndicatesFailure(text, true), run: testOutcome(text, exit, false),
 		summary: failureSummary(text, nil), text: text})
 }
 
@@ -1131,14 +1141,15 @@ const (
 
 // testOutcome reads how a test run ended from what its harness recorded:
 // exitCode is one the harness keeps outside the output (nil when it keeps
-// none), and endedOK is the harness's word that the command ran to its end
-// without error. A run fails on a test-runner failure line, a non-zero exit
-// code, or (with no exit code) a failure count or exit status in its log; it
-// passes on exit code 0 or endedOK. Anything else (a background start, a
-// process still running, a call a hook or the user refused, one cut off or
-// cancelled) shows no test ending and is unknown, never a pass or a red
-// phase (audit 3949.2).
-func testOutcome(out string, exitCode *int, endedOK bool) runOutcome {
+// none), and ended is its word that the command ran to its end without
+// saying how it exited. A test-runner failure line fails a run; past that an
+// exit code, the harness's or one at the head of the output, decides. With
+// none, a run that ended fails on a failure count or exit status in its log
+// and otherwise passes. Anything else (a background start, a process still
+// running, a call a hook or the user refused, one cut off or cancelled)
+// shows no test ending and is unknown, never a pass or a red phase (audit
+// 3949.2): what its text says isn't a test's.
+func testOutcome(out string, exitCode *int, ended bool) runOutcome {
 	code, body, headed := harnessExit(out)
 	if exitCode != nil {
 		code, headed = *exitCode, true
@@ -1148,12 +1159,14 @@ func testOutcome(out string, exitCode *int, endedOK bool) runOutcome {
 		return runFailed
 	case headed && code != 0:
 		return runFailed
-	case headed || endedOK:
+	case headed:
 		return runPassed
+	case !ended:
+		return runUnknown
 	case logShowsFailure(body):
 		return runFailed
 	}
-	return runUnknown
+	return runPassed
 }
 
 func hasStrictFailLine(body string) bool {

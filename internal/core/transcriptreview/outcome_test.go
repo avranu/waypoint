@@ -48,6 +48,10 @@ func TestTestRunOutcomeNeedsTheHarnessToSayHowItEnded(t *testing.T) {
 		"permission":     "Permission to use Bash has been denied.",
 		"timed out":      "Command timed out after 2m 0.0s",
 		"user interrupt": "[Request interrupted by user for tool use]",
+		// A refusal's own words can name an exit code or a failure count;
+		// with no "Exit code N" first, the command never ran to an exit.
+		"hook naming an exit code": "PreToolUse:Bash hook error: blocked, exit code 2",
+		"refusal naming failures":  "Permission denied; the earlier run had 1 failed",
 	} {
 		t.Run("claude "+name+" is not a red phase", func(t *testing.T) {
 			res := analyze(t, claudeCall("e1", 0, "Edit", editTest, false, "ok")+
@@ -58,9 +62,9 @@ func TestTestRunOutcomeNeedsTheHarnessToSayHowItEnded(t *testing.T) {
 			}
 		})
 	}
-	t.Run("claude is_error with a failure count is red", func(t *testing.T) {
+	t.Run("claude exit code with a failure count is red", func(t *testing.T) {
 		res := analyze(t, claudeCall("e1", 0, "Edit", editTest, false, "ok")+
-			claudeCall("t1", 1, "Bash", bashInput("pytest"), true, "==== 1 failed, 3 passed in 0.2s ====")+
+			claudeCall("t1", 1, "Bash", bashInput("pytest"), true, "Exit code 1\n==== 1 failed, 3 passed in 0.2s ====")+
 			claudeCall("e2", 2, "Edit", editCode, false, "ok")+green, ParseOptions{})
 		if res.Status != StatusVerifiedTDD {
 			t.Fatalf("a log's failure count shows the tests ran and failed; got %+v", res)
@@ -90,7 +94,7 @@ func TestTestRunOutcomeNeedsTheHarnessToSayHowItEnded(t *testing.T) {
 		}
 	})
 
-	agy := func(status, exit string) string {
+	agyOut := func(status, output, exit string) string {
 		ex := ""
 		if exit != "" {
 			ex = `,"exit_code":` + exit
@@ -98,16 +102,30 @@ func TestTestRunOutcomeNeedsTheHarnessToSayHowItEnded(t *testing.T) {
 		return strings.Join([]string{
 			`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-09T08:00:00Z","tool_calls":[{"name":"write_to_file","args":{"TargetFile":"internal/core/auth_test.go"}}]}`,
 			`{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-09T08:00:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"go test ./internal/core"}}]}`,
-			`{"step_index":3,"type":"COMMAND_STATUS","created_at":"2026-12-09T08:00:02Z","status":"` + status + `","output":"building..."` + ex + `}`,
+			`{"step_index":3,"type":"COMMAND_STATUS","created_at":"2026-12-09T08:00:02Z","status":"` + status + `","output":` + jsonString(output) + ex + `}`,
 			`{"step_index":4,"type":"PLANNER_RESPONSE","created_at":"2026-12-09T08:00:03Z","tool_calls":[{"name":"replace_file_content","args":{"TargetFile":"internal/core/auth.go"}}]}`,
 			`{"step_index":5,"type":"PLANNER_RESPONSE","created_at":"2026-12-09T08:00:04Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"go test ./internal/core"}}]}`,
 			`{"step_index":6,"type":"COMMAND_STATUS","created_at":"2026-12-09T08:00:05Z","status":"DONE","output":"ok","exit_code":0}`,
 		}, "\n")
 	}
+	agy := func(status, exit string) string { return agyOut(status, "building...", exit) }
 	t.Run("antigravity cancelled run is not red", func(t *testing.T) {
 		res := analyze(t, agy("CANCELLED", ""), ParseOptions{SourceHint: "antigravity"})
 		if res.Status == StatusVerifiedTDD || res.FailedTestRuns != 0 || res.UnsettledTestRuns != 1 {
 			t.Fatalf("a cancelled run shows no outcome; got %+v", res)
+		}
+	})
+	for _, exit := range []string{"", "130", "-1", "0"} {
+		t.Run("antigravity cancelled run with exit code "+exit+" is not red", func(t *testing.T) {
+			res := analyze(t, agy("CANCELLED", exit), ParseOptions{SourceHint: "antigravity"})
+			if res.Status == StatusVerifiedTDD || res.FailedTestRuns != 0 || res.PassedTestRuns != 1 || res.UnsettledTestRuns != 1 {
+				t.Fatalf("a cancelled run was killed, not run to its end; got %+v", res)
+			}
+		})
+	}
+	t.Run("antigravity DONE with no exit code reads the log's failure count", func(t *testing.T) {
+		if res := analyze(t, agyOut("DONE", "==== 2 failed, 3 passed ====", ""), ParseOptions{SourceHint: "antigravity"}); res.Status != StatusVerifiedTDD {
+			t.Fatalf("DONE says the command ended, not that it passed; got %+v", res)
 		}
 	})
 	t.Run("antigravity error with an exit code is red", func(t *testing.T) {
@@ -128,6 +146,12 @@ func TestTestRunOutcomeNeedsTheHarnessToSayHowItEnded(t *testing.T) {
 		res := analyze(t, oc(`{"status":"error","input":{"command":"go test ./internal/core"},"error":"The user rejected permission to use this specific tool call."}`), ParseOptions{})
 		if res.Status == StatusVerifiedTDD || res.FailedTestRuns != 0 || res.UnsettledTestRuns != 1 {
 			t.Fatalf("a refused OpenCode call shows no outcome; got %+v", res)
+		}
+	})
+	t.Run("opencode completed with no exit code reads the log's failure count", func(t *testing.T) {
+		res := analyze(t, oc(`{"status":"completed","input":{"command":"pytest"},"output":"==== 2 failed, 3 passed ===="}`), ParseOptions{})
+		if res.Status != StatusVerifiedTDD {
+			t.Fatalf("completed says the command ended, not that it passed; got %+v", res)
 		}
 	})
 	t.Run("opencode metadata exit code is red", func(t *testing.T) {
