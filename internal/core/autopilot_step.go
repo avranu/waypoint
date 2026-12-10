@@ -1593,8 +1593,11 @@ func (s *Service) releaseQuotaHeldRound(ctx context.Context, st *stepRow, x *Age
 }
 
 // failRoundUnreviewed fails a pending round a usage limit kept from running
-// and marks it quota_unreviewed in the same write, so its branch stays unarmed
-// (branchUnarmedBlock). It says whether the round was still pending.
+// and records why as its quota_unreviewed in the same write (beforePR). The
+// pull request then opens and goes through CI and its review gate as any
+// release does; the record says which reviews were missed for want of quota,
+// for the retrospective review (WP-1081). It says whether the round was
+// still pending.
 func (s *Service) failRoundUnreviewed(ctx context.Context, roundID int64, reason string) bool {
 	var changed bool
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {

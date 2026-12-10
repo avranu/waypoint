@@ -122,6 +122,10 @@ type beforePR struct {
 	// UncheckedPostCheck is true when a follow-up mark check on a post-fix
 	// commit failed to run or expired (WP-2120, Audit #2815.1): MergePR,
 	// autoArm, and armByLabel also refuse to arm it until reviewed.
+	// QuotaUnreviewed says why a usage limit kept the round's review from
+	// running (WP-1380): a record of the missed review for the retrospective
+	// review (WP-1081), not a hold. The pull request opens and is armed as
+	// any release is, behind CI and its review gate.
 	// DecidedHeadSHA records the exact commit SHA decided by reviewAgain so a
 	// retry after a transient CreatePR error when check_err != "" (cid == 0)
 	// isn't wrongly rejected as a moved branch (Audit #2825.6).
@@ -942,8 +946,9 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 			// When the session itself is the only reviewer (review_model=session)
 			// and a usage limit holds the session for longer than maxReviewQuotaWait,
 			// don't hold the PR or promise a review that can't run: submit it now
-			// (unarmed, fail-closed) and record a rule-style skip so a later ship
-			// after quota clears can still review it (WP-1380).
+			// (CI and the review gate as usual) and record a rule-style skip, with
+			// the missed review in quota_unreviewed, so a later ship after quota
+			// clears can still review it (WP-1380, WP-1081).
 			if g.lim.reviewModel() == ReviewModelSession && g.x != nil {
 				if skipNotice, skipWhy := s.sessionOnlyQuotaSkip(ctx, g); skipWhy != "" {
 					tr := *assess()

@@ -319,6 +319,7 @@ type AutopilotQuotaPool struct {
 	FiveHour      *float64   `json:"five_hour_percent,omitempty"`
 	FiveResetsAt  *time.Time `json:"five_hour_resets_at,omitempty"`
 	QuotaSampled  *time.Time `json:"quota_sampled_at,omitempty"`
+	FiveSampled   *time.Time `json:"five_hour_sampled_at,omitempty"`
 	QuotaUnknown  bool       `json:"quota_unknown,omitempty"`
 	PausedBecause string     `json:"paused_because,omitempty"`
 	QuotaHeld     string     `json:"quota_held,omitempty"`
@@ -339,7 +340,8 @@ type AutopilotMeter struct {
 	FiveCap       *float64   `json:"five_cap,omitempty"` // the five-hour ceiling now, likewise
 	FiveHour      *float64   `json:"five_hour_percent,omitempty"`
 	FiveResetsAt  *time.Time `json:"five_hour_resets_at,omitempty"`
-	QuotaSampled  *time.Time `json:"quota_sampled_at,omitempty"`
+	QuotaSampled  *time.Time `json:"quota_sampled_at,omitempty"`     // the week's reading
+	FiveSampled   *time.Time `json:"five_hour_sampled_at,omitempty"` // the five-hour window's, recorded on its own
 	QuotaUnknown  bool       `json:"quota_unknown,omitempty"`
 	MeasuredAt    time.Time  `json:"measured_at"`
 	PausedBecause string     `json:"paused_because,omitempty"` // the default limits' verdict now
@@ -825,6 +827,7 @@ func (s *Service) autopilotMeterForPool(ctx context.Context, uid int64, activePo
 		m.FiveHour = active.FiveHour
 		m.FiveResetsAt = active.FiveResetsAt
 		m.QuotaSampled = active.QuotaSampled
+		m.FiveSampled = active.FiveSampled
 		m.QuotaUnknown = active.QuotaUnknown
 	} else {
 		m.QuotaUnknown = true
@@ -856,7 +859,7 @@ func (s *Service) readQuotaPool(ctx context.Context, uid int64, pool string, now
 		return nil, err
 	}
 	if five != nil && five.Reset > now.UnixMilli() && now.Sub(msTime(five.SeenAt)) < 5*time.Hour {
-		p.FiveHour, p.FiveResetsAt = ptrOf(five.Last().Pct), ptrOf(msTime(five.Reset))
+		p.FiveHour, p.FiveResetsAt, p.FiveSampled = ptrOf(five.Last().Pct), ptrOf(msTime(five.Reset)), ptrOf(msTime(five.SeenAt))
 	}
 	return p, nil
 }
@@ -1057,15 +1060,18 @@ func quotaExhausted(m *AutopilotMeter, why string) bool {
 // quotaSampleStaleAt returns when the reading driving reason expires in
 // readQuotaPool (+1m margin), so a sleeping autopilot step wakes when its
 // sample goes stale instead of sleeping days past quota.Fresh (WP-1380).
+//
+// Each window is timed from its own reading: RecordQuota takes either alone,
+// so the week's can be hours older than the five-hour window's.
 func quotaSampleStaleAt(m *AutopilotMeter, reason string) time.Time {
-	if m == nil || m.QuotaSampled == nil {
+	if m == nil {
 		return time.Time{}
 	}
-	switch reason {
-	case PauseWeekMax, PauseWeek:
+	switch {
+	case (reason == PauseWeekMax || reason == PauseWeek) && m.QuotaSampled != nil:
 		return m.QuotaSampled.Add(quota.Fresh + time.Minute)
-	case PauseFiveHour:
-		return m.QuotaSampled.Add(5*time.Hour + time.Minute)
+	case reason == PauseFiveHour && m.FiveSampled != nil:
+		return m.FiveSampled.Add(5*time.Hour + time.Minute)
 	}
 	return time.Time{}
 }

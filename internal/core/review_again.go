@@ -1850,104 +1850,16 @@ func normalizeFindingPath(p string) string {
 	return p
 }
 
-// branchCleanAfter reports whether a clean before-PR review round (done, zero
-// findings, no decision row) completed on (repo, branch) after roundID.
-func (s *Service) branchCleanAfter(ctx context.Context, roundID int64, repo, branch string) bool {
-	var cleanID int64
-	if qerr := s.db.R.QueryRowContext(ctx, `SELECT w.id
-		FROM work_log w
-		WHERE w.id > ? AND w.kind = 'review' AND w.state = 'done' AND w.before_pr != ''
-			AND json_valid(w.before_pr)
-			AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(?)
-			AND coalesce(json_extract(w.before_pr, '$.branch'), '') = ?
-			AND NOT EXISTS (SELECT 1 FROM review_again_decisions d WHERE d.round_id = w.id)
-		ORDER BY w.id DESC LIMIT 1`, roundID, repo, branch).Scan(&cleanID); qerr == nil && cleanID != 0 {
-		if cleanAID, aerr := s.effectiveRoundAuditID(ctx, s.db.R, cleanID); aerr == nil && cleanAID != 0 {
-			if ca, cerr := s.auditRow(ctx, cleanAID); cerr == nil && ca != nil && ca.Status == AuditDone && !ca.readNothing() {
-				var cnt int
-				if ferr := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM code_audit_findings WHERE audit_id = ?`, cleanAID).Scan(&cnt); ferr == nil && cnt == 0 {
-					return true
-				}
-			}
-		}
+// branchUnarmedBlock checks whether the newest decided before-PR review round
+// for (repo, branch) ended with a persisted fail-closed unarmed hold:
+// either AgainCap with standing critical/high defects (before_pr.cap_blocking > 0,
+// WP-2121) or an unchecked post-fix commit (before_pr.unchecked_post_check,
+// WP-2120 / Audit #2815.1). Lifted by a newer clean review round or once the
+// round's audit was carried to a different merged PR.
+func (s *Service) branchUnarmedBlock(ctx context.Context, repo, branch string, prID int64) (roundID int64, blocking int, reason string, err error) {
+	if strings.TrimSpace(repo) == "" || strings.TrimSpace(branch) == "" {
+		return 0, 0, "", nil
 	}
-	return false
-}
-
-// branchReviewedAfter reports whether a round after roundID on (repo,
-// branch), running or done, has a review the ship gate would open a pull
-// request on: decideOpens over its reviewFacts, so a review that read
-// something (roundIn.reviewed) with none of its findings left undecided.
-// That is what lifts a quota_unreviewed block, which a review with
-// undecided findings must not: the arm it grants is not checked again, and
-// the round's findings don't hold the pull request's merge. A round's state
-// alone doesn't say this: a round can end done with a failed audit and no
-// report, or with its findings undecided, and a running round can already
-// hold a settled review that is being shipped.
-func (s *Service) branchReviewedAfter(ctx context.Context, roundID int64, repo, branch string) (bool, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM work_log
-		WHERE id > ? AND kind = 'review' AND state IN (?, ?) AND before_pr != '' AND json_valid(before_pr)
-			AND lower(coalesce(json_extract(before_pr, '$.repo'), '')) = lower(?)
-			AND coalesce(json_extract(before_pr, '$.branch'), '') = ?
-		ORDER BY id DESC LIMIT 20`, roundID, RoundRunning, RoundDone, repo, branch)
-	if err != nil {
-		return false, err
-	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return false, err
-		}
-		ids = append(ids, id)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return false, err
-	}
-	if err := rows.Close(); err != nil {
-		return false, err
-	}
-	for _, id := range ids {
-		var in roundIn
-		if err := s.reviewFacts(ctx, id, &in); err != nil {
-			return false, err
-		}
-		if decideOpens(in).Do == doShip {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-// branchAuditMergedElsewhere reports whether roundID's effective audit was
-// carried to a different pull request that has already merged.
-func (s *Service) branchAuditMergedElsewhere(ctx context.Context, roundID, prID int64) bool {
-	if prID == 0 {
-		return false
-	}
-	aid, aerr := s.effectiveRoundAuditID(ctx, s.db.R, roundID)
-	if aerr != nil || aid == 0 {
-		return false
-	}
-	var attachedPR int64
-	var prState string
-	if qerr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(a.pr_id, 0), coalesce(p.state, '')
-		FROM code_audits a LEFT JOIN pull_requests p ON p.id = a.pr_id
-		WHERE a.id = ?`, aid).Scan(&attachedPR, &prState); qerr == nil {
-		return attachedPR != 0 && attachedPR != prID && prState == "merged"
-	}
-	return false
-}
-
-// branchDefectBlock checks for standing cap-blocked defects (AgainCap with
-// before_pr.cap_blocking > 0, WP-2121) or an unchecked post-fix commit
-// (before_pr.unchecked_post_check, WP-2120 / Audit #2815.1). Lifted by a newer
-// clean review round or once the round's audit was carried to a different
-// merged PR; an unchecked post-fix commit also by a verifying audit of prID's
-// head (prVerifiedPostCheck, WP-2274).
-func (s *Service) branchDefectBlock(ctx context.Context, repo, branch string, prID int64) (roundID int64, blocking int, reason string, err error) {
 	var arm string
 	var uncheckedPost int
 	err = s.db.R.QueryRowContext(ctx, `SELECT w.id, coalesce(d.arm, ''),
@@ -1971,10 +1883,42 @@ func (s *Service) branchDefectBlock(ctx context.Context, repo, branch string, pr
 		return 0, 0, "", err
 	}
 	capBlocked := arm == AgainCap && blocking > 0
-	if (!capBlocked && uncheckedPost == 0) ||
-		s.branchCleanAfter(ctx, roundID, repo, branch) ||
-		s.branchAuditMergedElsewhere(ctx, roundID, prID) {
+	if !capBlocked && uncheckedPost == 0 {
 		return 0, 0, "", nil
+	}
+	// A later clean review round (done, zero findings, no decision row) lifts
+	// the block: the defects were fixed and a fresh review confirmed it.
+	var cleanID int64
+	if qerr := s.db.R.QueryRowContext(ctx, `SELECT w.id
+		FROM work_log w
+		WHERE w.id > ? AND w.kind = 'review' AND w.state = 'done' AND w.before_pr != ''
+			AND json_valid(w.before_pr)
+			AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(?)
+			AND coalesce(json_extract(w.before_pr, '$.branch'), '') = ?
+			AND NOT EXISTS (SELECT 1 FROM review_again_decisions d WHERE d.round_id = w.id)
+		ORDER BY w.id DESC LIMIT 1`, roundID, repo, branch).Scan(&cleanID); qerr == nil && cleanID != 0 {
+		if cleanAID, aerr := s.effectiveRoundAuditID(ctx, s.db.R, cleanID); aerr == nil && cleanAID != 0 {
+			if ca, cerr := s.auditRow(ctx, cleanAID); cerr == nil && ca != nil && ca.Status == AuditDone && !ca.readNothing() {
+				var cnt int
+				if ferr := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM code_audit_findings WHERE audit_id = ?`, cleanAID).Scan(&cnt); ferr == nil && cnt == 0 {
+					return 0, 0, "", nil
+				}
+			}
+		}
+	}
+	if prID != 0 {
+		aid, aerr := s.effectiveRoundAuditID(ctx, s.db.R, roundID)
+		if aerr == nil && aid != 0 {
+			var attachedPR int64
+			var prState string
+			if qerr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(a.pr_id, 0), coalesce(p.state, '')
+				FROM code_audits a LEFT JOIN pull_requests p ON p.id = a.pr_id
+				WHERE a.id = ?`, aid).Scan(&attachedPR, &prState); qerr == nil {
+				if attachedPR != 0 && attachedPR != prID && prState == "merged" {
+					return 0, 0, "", nil
+				}
+			}
+		}
 	}
 	if capBlocked {
 		return roundID, blocking, fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing", plural1(blocking, "critical or high finding")), nil
@@ -1989,60 +1933,6 @@ func (s *Service) branchDefectBlock(ctx context.Context, repo, branch string, pr
 		}
 	}
 	return roundID, 0, "the follow-up mark check on the post-fix commit could not run", nil
-}
-
-// branchUnarmedBlock checks whether (repo, branch) must stay unarmed because of
-// a standing defect block (branchDefectBlock) or a quota-unreviewed
-// skip/release (before_pr.quota_unreviewed, WP-1380). Defect blocks are
-// evaluated independently first so a newer quota_unreviewed round can never
-// hide standing defects.
-func (s *Service) branchUnarmedBlock(ctx context.Context, repo, branch string, prID int64) (roundID int64, blocking int, reason string, err error) {
-	if strings.TrimSpace(repo) == "" || strings.TrimSpace(branch) == "" {
-		return 0, 0, "", nil
-	}
-	roundID, blocking, reason, err = s.branchDefectBlock(ctx, repo, branch, prID)
-	if err != nil || reason != "" {
-		return roundID, blocking, reason, err
-	}
-
-	// No standing cap-block or unchecked post-fix commit; check whether the
-	// newest quota_unreviewed round still holds this branch unarmed.
-	var qRoundID, qCreatedAt int64
-	var quotaUnreviewed string
-	err = s.db.R.QueryRowContext(ctx, `SELECT w.id,
-			coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.quota_unreviewed') END, ''),
-			w.created_at
-		FROM work_log w
-		WHERE w.kind = 'review' AND w.before_pr != ''
-			AND json_valid(w.before_pr)
-			AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(?)
-			AND coalesce(json_extract(w.before_pr, '$.branch'), '') = ?
-			AND coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.quota_unreviewed') END, '') != ''
-		ORDER BY w.id DESC LIMIT 1`, repo, branch).Scan(&qRoundID, &quotaUnreviewed, &qCreatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, 0, "", nil
-	}
-	if err != nil {
-		return 0, 0, "", err
-	}
-	reviewed, err := s.branchReviewedAfter(ctx, qRoundID, repo, branch)
-	if err != nil {
-		return 0, 0, "", err
-	}
-	if reviewed || s.branchAuditMergedElsewhere(ctx, qRoundID, prID) {
-		return 0, 0, "", nil
-	}
-	// A quota_unreviewed round (e.g., review_model=session skip or an auditless
-	// quota release) may have no attached audit row; lift the block once a PR
-	// for the same repo/branch merged at or after the round was created.
-	var mergedID int64
-	if qerr := s.db.R.QueryRowContext(ctx, `SELECT id FROM pull_requests
-		WHERE id != ? AND lower(repo) = lower(?) AND head_ref = ?
-			AND state = 'merged' AND updated_at >= ?
-		LIMIT 1`, prID, repo, branch, qCreatedAt).Scan(&mergedID); qerr == nil && mergedID != 0 {
-		return 0, 0, "", nil
-	}
-	return qRoundID, 0, "the pre-PR adversarial review did not run due to a usage limit (" + quotaUnreviewed + ")", nil
 }
 
 type postCheckRoundState struct {
@@ -2278,7 +2168,7 @@ func (s *Service) uncheckedPostCheckNeedsAudit(ctx context.Context, pr *PullRequ
 	if pr == nil || pr.ArmedAt != nil || pr.HeadSHA == "" || pr.Repo == "" || pr.HeadRef == "" {
 		return false, 0, nil
 	}
-	roundID, blk, why, err := s.branchDefectBlock(ctx, pr.Repo, pr.HeadRef, pr.ID)
+	roundID, blk, why, err := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID)
 	if err != nil || why == "" || blk != 0 || roundID == 0 {
 		return false, 0, err
 	}

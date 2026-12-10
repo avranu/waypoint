@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/quota"
 )
 
 // Reproduces the production outage where interactive Antigravity sessions
@@ -259,21 +261,21 @@ func TestSessionOnlyReviewSkipsImmediatelyOnLongQuotaPause(t *testing.T) {
 	if !strings.Contains(res.Notice, "submitted to ship now") {
 		t.Fatalf("notice = %q, want honest immediate-ship notice", res.Notice)
 	}
-	if res.UnarmedReason == "" {
-		t.Fatalf("expected fail-closed UnarmedReason on quota-skipped session-only PR, got empty")
+	// It ships as any release does (CI and the review gate): the missed
+	// review is recorded for the retrospective review (WP-1081), not held on.
+	if res.UnarmedReason != "" {
+		t.Fatalf("UnarmedReason = %q on a quota-skipped session-only PR, want none", res.UnarmedReason)
 	}
 	if created, _, _, _ := g.snapshot(); len(created) != 1 {
 		t.Fatalf("PR not opened: created=%d", len(created))
 	}
-
-	// Re-shipping the SAME branch (e.g. after a CI fix) must STILL stay unarmed
-	// because before_pr.quota_unreviewed persists in branchUnarmedBlock.
-	resSame, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-session-only"; in.Title = task.Title })
-	if err != nil {
+	var missed string
+	if err := a.s.db.R.QueryRow(`SELECT coalesce(json_extract(before_pr, '$.quota_unreviewed'), '') FROM work_log
+		WHERE kind = 'review' AND json_extract(before_pr, '$.branch') = 'wp-session-only' ORDER BY id DESC LIMIT 1`).Scan(&missed); err != nil {
 		t.Fatal(err)
 	}
-	if resSame.UnarmedReason == "" {
-		t.Fatalf("second wp ship on same unreviewed branch cleared UnarmedReason (got empty)")
+	if missed == "" {
+		t.Fatal("the round does not record the review the usage limit kept from running")
 	}
 
 	// Once quota drops back under the limit, a subsequent ship on a new branch
@@ -546,6 +548,11 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		if st := a.step(); st.state != StepWaiting || st.reason != WaitAudit {
 			t.Fatalf("step = %+v, want StepWaiting(WaitAudit) waiting for :other audit", st)
 		}
+		// With no route off Claude left, the :other audit keeps its full
+		// patience, so the wait promises nothing sooner (c9658).
+		if d := a.step().detail; strings.Contains(d, "or sooner") {
+			t.Fatalf("step detail = %q, promises a fallback before patience that can't come", d)
+		}
 	})
 
 	t.Run("post-PR round stays paused under long week_max instead of failing", func(t *testing.T) {
@@ -658,19 +665,25 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 
 	t.Run("wakeQuotaPausedSteps handles NULL session_id and 100%->95% interactive drop", func(t *testing.T) {
 		a, _, _ := firstEnv(t)
+		// The own-start step's pool is the project's autopilot model's: Claude,
+		// the pool the reading below is for.
 		if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
 			Enabled: ptrOf(false),
 			Merge:   true,
-			Limits:  AutopilotLimits{Review: ptrOf(true)},
+			Limits:  AutopilotLimits{Review: ptrOf(true), Model: ptrOf("claude")},
 		}); err != nil {
 			t.Fatal(err)
 		}
 		cur := a.clockNow()
 		farDue := cur.Add(5 * time.Hour).UnixMilli()
-		// Insert an own-start waiting step with NULL session_id (must not fail scan).
-		a.exec2(`INSERT INTO autopilot_steps(user_id, project_id, session_id, stop_at, state, reason, detail, due_at, created_at, updated_at)
+		// An own-start waiting step with NULL session_id, due after the week
+		// resets: the fresh reading still holds it (95% over the 90% ceiling),
+		// and reschedules it to when that reading goes stale, well before.
+		// A row the wake fails to scan keeps its due_at (c9659).
+		ownDue := cur.Add(7 * 24 * time.Hour).UnixMilli()
+		ownStep := a.exec2(`INSERT INTO autopilot_steps(user_id, project_id, session_id, stop_at, state, reason, detail, due_at, created_at, updated_at)
 			VALUES (?, ?, NULL, ?, ?, ?, 'paused: week_max', ?, ?, ?)`,
-			a.admin.User.ID, a.p.ID, cur.UnixMilli(), StepWaiting, PauseWeekMax, farDue, cur.UnixMilli(), cur.UnixMilli())
+			a.admin.User.ID, a.p.ID, cur.UnixMilli(), StepWaiting, PauseWeekMax, ownDue, cur.UnixMilli(), cur.UnixMilli())
 		// Also create an interactive held-review step paused at 100% week_max.
 		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Drop 100 to 95", Agent: "claude"})
 		a.take(task.Key, SessionHint{})
@@ -699,9 +712,19 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		if due > a.clockNow().UnixMilli() {
 			t.Fatalf("interactive review step did not wake on 100%%->95%% drop: due_at=%d now=%d", due, a.clockNow().UnixMilli())
 		}
+		if err := a.s.db.R.QueryRow(`SELECT due_at FROM autopilot_steps WHERE id = ?`, ownStep).Scan(&due); err != nil {
+			t.Fatal(err)
+		}
+		if due >= ownDue || due <= a.clockNow().UnixMilli() {
+			t.Fatalf("NULL-session step due_at = %d, want rescheduled before %d and after now %d", due, ownDue, a.clockNow().UnixMilli())
+		}
 	})
 
-	t.Run("quota_unreviewed holds re-ship until PR merges then lifts for reused branch", func(t *testing.T) {
+	// A review a usage limit kept from running is recorded on the round
+	// (quota_unreviewed) for the retrospective review (WP-1081), and the pull
+	// request ships as any release does: CI and its review gate, no hold of
+	// its own (WP-1380: "ships without waiting").
+	t.Run("a session-only skip on a usage limit ships armed and records the missed review", func(t *testing.T) {
 		a, _, _ := firstEnv(t)
 		if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
 			Merge:  true,
@@ -713,24 +736,22 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
 			a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "five_hour", 96.0, now.Add(2*time.Hour).UnixMilli(), "box")
 
-		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Re-ship and reuse branch", Agent: "claude"})
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Ship past the limit", Agent: "claude"})
 		a.take(task.Key, SessionHint{})
-		res1, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-reuse-quota"; in.Title = task.Title })
-		if err != nil || res1.Pull == nil || res1.UnarmedReason == "" {
-			t.Fatalf("first ship = %+v, %v (expected open unarmed PR)", res1, err)
+		res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-quota-skip"; in.Title = task.Title })
+		if err != nil || res.Pull == nil || res.UnarmedReason != "" {
+			t.Fatalf("ship = %+v, %v (want the pull request opened with no hold)", res, err)
 		}
-		// Re-ship of the same open branch must remain unarmed.
-		res2, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-reuse-quota"; in.Title = task.Title })
-		if err != nil || !res2.Existing || res2.UnarmedReason == "" {
-			t.Fatalf("re-ship of open PR = %+v, %v (expected Existing=true and UnarmedReason!=empty)", res2, err)
+		var missed string
+		if err := a.s.db.R.QueryRow(`SELECT coalesce(json_extract(before_pr, '$.quota_unreviewed'), '') FROM work_log
+			WHERE kind = 'review' AND json_extract(before_pr, '$.branch') = 'wp-quota-skip' ORDER BY id DESC LIMIT 1`).Scan(&missed); err != nil {
+			t.Fatal(err)
 		}
-
-		// Merge PR #1; reusing the branch name on a later PR lifts the old quota_unreviewed block.
-		a.setClock(now.Add(10 * time.Minute))
-		a.exec2(`UPDATE pull_requests SET state = 'merged', updated_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), res1.Pull.ID)
-		rID, _, why, err := a.s.branchUnarmedBlock(a.ctx, res1.Pull.Repo, "wp-reuse-quota", 0)
-		if err != nil || rID != 0 || why != "" {
-			t.Fatalf("branchUnarmedBlock after PR merge = (%d, %q, %v), want lifted", rID, why, err)
+		if !strings.Contains(missed, "usage limit") {
+			t.Fatalf("quota_unreviewed = %q, want the missed review recorded", missed)
+		}
+		if _, _, why, err := a.s.branchUnarmedBlock(a.ctx, res.Pull.Repo, "wp-quota-skip", res.Pull.ID); err != nil || why != "" {
+			t.Fatalf("branchUnarmedBlock = (%q, %v), want nothing holding the branch", why, err)
 		}
 	})
 
@@ -765,99 +786,18 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 	})
 
 	// A verifying audit of the PR answers only an unchecked post-fix commit
-	// (WP-2274), so a quota-unreviewed block alone queues none.
-	t.Run("quota_unreviewed asks for no verifying post-fix audit", func(t *testing.T) {
+	// (WP-2274), so a quota_unreviewed round, which holds nothing, queues none.
+	t.Run("quota_unreviewed holds nothing and asks for no verifying post-fix audit", func(t *testing.T) {
 		a, _, _ := firstEnv(t)
 		now := a.clockNow().UnixMilli()
 		a.exec2(`INSERT INTO work_log(kind, state, before_pr, created_at, updated_at) VALUES ('review', 'failed', ?, ?, ?)`,
 			`{"repo":"owner/repo","branch":"b","quota_unreviewed":"week paused"}`, now, now)
 		pr := &PullRequest{Repo: "owner/repo", HeadRef: "b", HeadSHA: "abc1234"}
-		if _, _, why, err := a.s.branchUnarmedBlock(a.ctx, pr.Repo, pr.HeadRef, pr.ID); err != nil || why == "" {
-			t.Fatalf("branchUnarmedBlock = (%q, %v), want the quota block", why, err)
+		if got, _, why, err := a.s.branchUnarmedBlock(a.ctx, pr.Repo, pr.HeadRef, pr.ID); err != nil || got != 0 || why != "" {
+			t.Fatalf("branchUnarmedBlock = (%d, %q, %v), want nothing holding the branch", got, why, err)
 		}
 		if needed, _, err := a.s.uncheckedPostCheckNeedsAudit(a.ctx, pr); err != nil || needed {
 			t.Fatalf("uncheckedPostCheckNeedsAudit = (%v, %v), want false", needed, err)
-		}
-	})
-
-	t.Run("a later review that ran lifts quota_unreviewed even with a decision", func(t *testing.T) {
-		a, _, _ := firstEnv(t)
-		now := a.clockNow().UnixMilli()
-		a.exec2(`INSERT INTO work_log(kind, state, before_pr, created_at, updated_at) VALUES ('review', 'failed', ?, ?, ?)`,
-			`{"repo":"owner/repo","branch":"b","quota_unreviewed":"week paused"}`, now, now)
-		r, err := a.s.db.W.Exec(`INSERT INTO work_log(kind, state, before_pr, created_at, updated_at) VALUES ('review', 'done', ?, ?, ?)`,
-			`{"repo":"owner/repo","branch":"b"}`, now+1, now+1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		id, _ := r.LastInsertId()
-		a.exec2(`INSERT INTO review_again_decisions(round_id, arm, created_at) VALUES (?, ?, ?)`, id, AgainProbe, now+1)
-		got, _, why, err := a.s.branchUnarmedBlock(a.ctx, "owner/repo", "b", 0)
-		if err != nil || got != 0 {
-			t.Fatalf("branchUnarmedBlock = (%d, %q, %v), want lifted", got, why, err)
-		}
-	})
-
-	// Whether a later round lifts quota_unreviewed is whether the ship gate
-	// would open on its review (decideOpens: reviewed, nothing undecided),
-	// not its state: a done round with no review keeps the block, a running
-	// round whose review is settled lifts it (audit #4040), and one whose
-	// findings are still undecided, running or done, doesn't (audit #4060.2).
-	t.Run("only a later round with a settled review lifts quota_unreviewed", func(t *testing.T) {
-		a, _, _ := firstEnv(t)
-		now := a.clockNow().UnixMilli()
-		round := func(state, branch string) int64 {
-			return a.exec2(`INSERT INTO work_log(kind, state, before_pr, created_at, updated_at) VALUES ('review', ?, ?, ?, ?)`,
-				state, `{"repo":"owner/repo","branch":"`+branch+`"}`, now+1, now+1)
-		}
-		audit := func(status, attempts string) int64 {
-			return a.exec2(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, owner_id, purpose, paths, exclude, min_severity, attempts, created_at)
-				VALUES (?, (SELECT min(id) FROM forges), 'owner/repo', 'branch', 'b', ?, ?, ?, '[]', '[]', '', ?, ?)`, a.p.ID, status, a.admin.User.ID, AuditReview, attempts, now)
-		}
-		finding := func(state string) func() int64 {
-			return func() int64 {
-				id := audit(AuditDone, `[]`)
-				a.exec2(`INSERT INTO code_audit_findings(audit_id, ordinal, title, severity, problem, state) VALUES (?, 1, 'Finding', 'critical', 'Problem', ?)`, id, state)
-				return id
-			}
-		}
-		blocked := func(branch string) int64 {
-			t.Helper()
-			got, _, _, err := a.s.branchUnarmedBlock(a.ctx, "owner/repo", branch, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return got
-		}
-		for _, c := range []struct {
-			name, branch, state string
-			audit               func() int64
-			lifts               bool
-		}{
-			{"done with no review", "b-none", RoundDone, func() int64 { return 0 }, false},
-			{"done with a failed audit", "b-failed", RoundDone, func() int64 { return audit(AuditFailed, `[]`) }, false},
-			{"done with an audit that read nothing", "b-nothing", RoundDone, func() int64 { return audit(AuditDone, `[{"outcome":"nothing"}]`) }, false},
-			{"failed with a done audit", "b-roundfailed", RoundFailed, func() int64 { return audit(AuditDone, `[]`) }, false},
-			{"running with a done audit", "b-running", RoundRunning, func() int64 { return audit(AuditDone, `[]`) }, true},
-			{"done with a done audit", "b-done", RoundDone, func() int64 { return audit(AuditDone, `[]`) }, true},
-			{"running with an undecided critical finding", "b-running-open", RoundRunning, finding("open"), false},
-			{"done with an undecided critical finding", "b-done-open", RoundDone, finding("open"), false},
-			{"running with its critical finding fixed", "b-running-fixed", RoundRunning, finding("fixed"), true},
-			{"done with its critical finding rejected", "b-done-rejected", RoundDone, finding("rejected"), true},
-		} {
-			q := a.exec2(`INSERT INTO work_log(kind, state, before_pr, created_at, updated_at) VALUES ('review', 'failed', ?, ?, ?)`,
-				`{"repo":"owner/repo","branch":"`+c.branch+`","quota_unreviewed":"week paused"}`, now, now)
-			id := round(c.state, c.branch)
-			if aid := c.audit(); aid != 0 {
-				a.exec2(`UPDATE work_log SET audit_id = ? WHERE id = ?`, aid, id)
-			}
-			want := q
-			if c.lifts {
-				want = 0
-			}
-			if got := blocked(c.branch); got != want {
-				t.Errorf("%s: branchUnarmedBlock round = %d, want %d", c.name, got, want)
-			}
 		}
 	})
 
@@ -876,6 +816,25 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		}
 		if !quotaExhausted(m, why) {
 			t.Fatal("quotaExhausted = false with the five-hour window at 100%")
+		}
+	})
+
+	// RecordQuota takes either window alone, so a five-hour pause is timed
+	// from the five-hour reading, not the week's older one (c9657).
+	t.Run("a five-hour pause goes stale with its own reading", func(t *testing.T) {
+		now := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
+		m := &AutopilotMeter{
+			QuotaSampled: ptrOf(now.Add(-5*time.Hour - 30*time.Minute)),
+			FiveSampled:  ptrOf(now.Add(-time.Minute)),
+		}
+		if got, want := quotaSampleStaleAt(m, PauseFiveHour), now.Add(5*time.Hour); !got.Equal(want) {
+			t.Fatalf("five-hour stale at %v, want %v", got, want)
+		}
+		if got, want := quotaSampleStaleAt(m, PauseWeekMax), m.QuotaSampled.Add(quota.Fresh+time.Minute); !got.Equal(want) {
+			t.Fatalf("week stale at %v, want %v", got, want)
+		}
+		if got := quotaSampleStaleAt(&AutopilotMeter{QuotaSampled: m.QuotaSampled}, PauseFiveHour); !got.IsZero() {
+			t.Fatalf("five-hour stale at %v with no five-hour reading, want none", got)
 		}
 	})
 
@@ -958,7 +917,7 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		}
 	})
 
-	t.Run("an overdue round released on a usage limit stays unarmed", func(t *testing.T) {
+	t.Run("an overdue round released on a usage limit records the missed review", func(t *testing.T) {
 		a, _, _ := firstEnv(t)
 		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Overdue on quota", Agent: "claude"})
 		a.take(task.Key, SessionHint{})
@@ -977,9 +936,15 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		if over, err := a.s.roundOverdue(a.ctx, st, review, now.UnixMilli()); err != nil || !over {
 			t.Fatalf("roundOverdue = %v, %v", over, err)
 		}
-		got, _, why, err := a.s.branchUnarmedBlock(a.ctx, "acme/app", "wp-overdue", 0)
-		if err != nil || got != review.id {
-			t.Fatalf("branchUnarmedBlock = (%d, %q, %v), want round %d", got, why, err, review.id)
+		var state, missed string
+		if err := a.s.db.R.QueryRow(`SELECT state, coalesce(json_extract(before_pr, '$.quota_unreviewed'), '') FROM work_log WHERE id = ?`, review.id).Scan(&state, &missed); err != nil {
+			t.Fatal(err)
+		}
+		if state != RoundFailed || !strings.Contains(missed, "usage limit") {
+			t.Fatalf("round = %s, quota_unreviewed %q; want failed with the missed review recorded", state, missed)
+		}
+		if got, _, why, err := a.s.branchUnarmedBlock(a.ctx, "acme/app", "wp-overdue", 0); err != nil || got != 0 || why != "" {
+			t.Fatalf("branchUnarmedBlock = (%d, %q, %v), want nothing holding the branch", got, why, err)
 		}
 	})
 }

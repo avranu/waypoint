@@ -420,7 +420,11 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 	if otherBar != "" && gate.paused() {
 		otherBar = reviewFloorBar
 	}
-	tried := a.targetFamily == "" && a.Weakest == otherBar && !slices.ContainsFunc(auditModelNames(s.defaultAuditChain(ctx)), func(m string) bool { return !slices.Contains(a.Models, m) })
+	// otherChain is what a :other audit would run (auditForRound: the audits'
+	// own models through the gate), so tried compares with what it would ask,
+	// not with Claude models the gate keeps it from.
+	otherChain, _ := gate.chain(s.defaultAuditChain(ctx))
+	tried := a.targetFamily == "" && a.Weakest == otherBar && !slices.ContainsFunc(auditModelNames(otherChain), func(m string) bool { return !slices.Contains(a.Models, m) })
 	who := reviewAuditWho(a)
 	switch a.Status {
 	case AuditDone:
@@ -479,7 +483,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		// patience instead of being dropped on odds.unlikely().
 		heldNamed := gate.paused() && isNamedAudit(lim, a, ra.alt)
 		offClaudeOther := gate.paused() && !heldNamed && otherBar == reviewFloorBar && a.Weakest != reviewFloorBar && ra.alt == "" &&
-			len(withoutClaudeModels(s.defaultAuditChain(ctx))) > 0
+			len(withoutClaudeModels(otherChain)) > 0
 		skipUnlikely := gate.paused() && !offClaudeOther
 		waitOnIt := sameAsReviewer || heldNamed
 		if rv == nil && !waitOnIt && (now >= patience || (!skipUnlikely && odds.unlikely())) {
@@ -543,8 +547,13 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			case gate.hard:
 				then = "the session reviews it itself, since no Claude review can start while Claude quota is paused (" + gate.why + ")"
 			}
-			wait := fmt.Sprintf("%s %s audit #%d before the adversarial review of %s; %s in %s, or sooner once the audit likely won't end by then",
+			wait := fmt.Sprintf("%s %s audit #%d before the adversarial review of %s; %s in %s",
 				what, who, a.ID, review.label(), then, ShortDuration(time.Duration(patience-now)*time.Millisecond))
+			// Under a pause with no route off Claude the audit keeps its full
+			// patience (skipUnlikely), so nothing comes sooner.
+			if !skipUnlikely {
+				wait += ", or sooner once the audit likely won't end by then"
+			}
 			if odds.known {
 				wait += fmt.Sprintf(" (%s)", odds)
 			}
