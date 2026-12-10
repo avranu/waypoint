@@ -47,6 +47,7 @@ func (f *closeForge) closedNumbers() []int {
 // blocks re-arming/merging/babysitting, and prevents agents from clearing it.
 func TestSupersedePullRequestDisarmsStopsBabysitCancelsWorkAndBlocksMerge(t *testing.T) {
 	be := newBabysitEnv(t)
+	be.sharedLogins()
 	cf := &closeForge{shipForge: be.sg}
 	be.s.Forges = cf
 	be.runnerOnline()
@@ -191,6 +192,7 @@ func TestSupersedePullRequestDisarmsStopsBabysitCancelsWorkAndBlocksMerge(t *tes
 // disarm/stop protections still apply and a Warning is returned.
 func TestSupersedePullRequestClosesOnForgeAndHandlesCloseFailure(t *testing.T) {
 	be := newBabysitEnv(t)
+	be.sharedLogins()
 	cf := &closeForge{shipForge: be.sg}
 	be.s.Forges = cf
 	be.policy(MergePolicyInput{AutoMerge: ptr(true), ReviewWaitMinutes: ptr(0), QuietMinutes: ptr(0)})
@@ -290,6 +292,7 @@ func TestSupersedePullRequestValidationAndPermissions(t *testing.T) {
 // person's PR or cancel AuditCheck; and supersede cycles are rejected.
 func TestSupersedeGuardsAgainstReviewBypassLabelRearmAgentScopeAndCycles(t *testing.T) {
 	be := newBabysitEnv(t)
+	be.sharedLogins()
 	be.policy(MergePolicyInput{AutoMerge: ptr(false), ReviewWaitMinutes: ptr(30), QuietMinutes: ptr(0)})
 
 	rule := be.onlyRule("Backend review", Rule{
@@ -585,7 +588,7 @@ func TestSupersedePullRequestAgentAuthoredBotAndManagedBranchRules(t *testing.T)
 	}
 
 	// 3c. Unlisted main-token service account ("claude-main", not in forge_people,
-	// no separate botToken; openedByWaypoint makes it non-outside): ALLOWED.
+	// no separate botToken): DENIED, the main token may be a person's own.
 	cf.mainLogin = "claude-main"
 	if _, err := be.s.UpdateForge(be.ctx, be.admin, be.f.ID, ForgeInput{Token: str("tok-main-2"), BotToken: str("")}); err != nil {
 		t.Fatal(err)
@@ -601,8 +604,8 @@ func TestSupersedePullRequestAgentAuthoredBotAndManagedBranchRules(t *testing.T)
 	}
 	if _, err := be.s.SupersedePullRequest(be.ctx, be.agent, prUnlistedMainTok.ID, SupersedePRInput{
 		By: []SupersedeTarget{{Number: repMerged.Number}}, KeepOpen: true,
-	}); err != nil {
-		t.Fatalf("agent supersede on unlisted main-token PR #432 failed: %v", err)
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("unlisted main-token PR should be forbidden: got %v", err)
 	}
 
 	// 4. Shared account (person_only = 0) on an unambiguous worktree branch (t3/*, worktree-*)
@@ -641,6 +644,76 @@ func TestSupersedePullRequestAgentAuthoredBotAndManagedBranchRules(t *testing.T)
 	prSharedT3DiffSHA := record("me/app", ForgePR{
 		Number: 433, Title: "Human PR on t3 branch with distinct commits", Author: "shared", HeadRef: "t3/human-work", HeadSHA: "4334334aaaa",
 	})
+
+	// An account's pull request is replaced only by ones in its own repo.
+	prClaudeCross := record("me/app", ForgePR{
+		Number: 443, Title: "Agent account PR", Author: "claude", HeadRef: "fix-443", HeadSHA: "4434434aaaa",
+	})
+	if _, err := be.s.SupersedePullRequest(be.ctx, be.agent, prClaudeCross.ID, SupersedePRInput{
+		By: []SupersedeTarget{{Repo: repCrossMerged.Repo, Number: repCrossMerged.Number}}, KeepOpen: true,
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("agent account PR replaced from another repo: got %v, want ErrForbidden", err)
+	}
+
+	// A duplicate is merged, into the same base, at the head the forge still
+	// shows, and every replacement named is one.
+	record("me/app", ForgePR{
+		Number: 444, Title: "Same head into release", Author: "claude", HeadRef: "t3/dup", HeadSHA: "4444444aaaa", BaseRef: "release", State: "merged",
+	})
+	record("me/app", ForgePR{
+		Number: 445, Title: "Same head, still open", Author: "claude", HeadRef: "t3/dup-2", HeadSHA: "4444444aaaa",
+	})
+	prDup := record("me/app", ForgePR{
+		Number: 446, Title: "Into main", Author: "shared", HeadRef: "t3/dup", HeadSHA: "4444444aaaa",
+	})
+	for name, by := range map[string][]SupersedeTarget{
+		"merged into another base": {{Number: 444}},
+		"open at the same head":    {{Number: 445}},
+		"one duplicate, one not":   {{Number: repMerged.Number}, {Number: repOpen.Number}},
+	} {
+		target := prDup
+		if name == "one duplicate, one not" {
+			target = prSharedT3DiffSHA
+			target.HeadSHA = repMerged.HeadSHA
+			record("me/app", ForgePR{Number: 433, Title: target.Title, Author: "shared", HeadRef: target.HeadRef, HeadSHA: repMerged.HeadSHA})
+		}
+		if _, err := be.s.SupersedePullRequest(be.ctx, be.agent, target.ID, SupersedePRInput{By: by, KeepOpen: true}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("%s: got %v, want ErrForbidden", name, err)
+		}
+	}
+	record("me/app", ForgePR{Number: 433, Title: "Human PR on t3 branch with distinct commits", Author: "shared", HeadRef: "t3/human-work", HeadSHA: "4334334aaaa"})
+	prPushed := record("me/app", ForgePR{
+		Number: 447, Title: "Pushed since", Author: "shared", HeadRef: "t3/pushed", HeadSHA: repMerged.HeadSHA,
+	})
+	be.sg.setPR(be.f, "me/app", ForgePR{
+		Number: 447, Title: "Pushed since", Author: "shared", HeadRef: "t3/pushed", HeadSHA: "4474474bbbb", BaseRef: "main", HeadRepo: "me/app", State: "open",
+	}, sampleDiff)
+	if _, err := be.s.SupersedePullRequest(be.ctx, be.agent, prPushed.ID, SupersedePRInput{
+		By: []SupersedeTarget{{Number: repMerged.Number}},
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("duplicate with an unrecorded push: got %v, want ErrForbidden", err)
+	}
+
+	// An agent can't make a person's pull request an agent's by writing into
+	// its description, and a trailer there doesn't open a person_only one.
+	trailer := "Generated with [Claude Code](https://claude.com/claude-code)"
+	prEdit := record("me/app", ForgePR{
+		Number: 448, Title: "Person's PR", Author: "shared", HeadRef: "my-feature", HeadSHA: "4484484aaaa",
+	})
+	if err := be.s.EditPullRequest(be.ctx, be.agent, prEdit.ID, EditPRInput{Body: &trailer}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("agent added an agent attribution to a person's PR: got %v, want ErrForbidden", err)
+	}
+	prPersonTrailer := record("me/app", ForgePR{
+		Number: 449, Title: "Person's PR with a trailer", Author: "sam", HeadRef: "sam-trailer", HeadSHA: "4494494aaaa", Body: trailer,
+	})
+	if prPersonTrailer.Agent == "" {
+		t.Fatal("test invariant: expected the trailer to set pr.Agent")
+	}
+	if _, err := be.s.SupersedePullRequest(be.ctx, be.agent, prPersonTrailer.ID, SupersedePRInput{
+		By: []SupersedeTarget{{Number: repMerged.Number}},
+	}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("person_only PR with an agent trailer: got %v, want ErrForbidden", err)
+	}
 
 	// 5. Security guards: ALL of the following MUST be rejected with ErrForbidden and zero side effects.
 	prPersonOnlyWT := record("me/app", ForgePR{
@@ -828,5 +901,44 @@ func TestSupersedePullRequestAgentAuthoredBotAndManagedBranchRules(t *testing.T)
 	}
 	if _, err := be.s.UnsupersedePullRequest(be.ctx, be.admin, prHumanLinked.ID); err != nil {
 		t.Fatalf("person UnsupersedePullRequest failed: %v", err)
+	}
+}
+
+// sharedLogins lets agents write as the "claude" and "sam" logins, which the
+// test forge lists as a person's alone: those are a person's to supersede.
+func (be *bsEnv) sharedLogins() {
+	be.t.Helper()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE forge_people SET person_only = 0 WHERE login IN ('claude', 'sam')`); err != nil {
+		be.t.Fatal(err)
+	}
+}
+
+// A babysit's owner is told it stopped when the supersede comes from an
+// automation or an agent's shell that isn't the babysitting session.
+func TestSupersedeByAutomationTellsBabysitOwner(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.sharedLogins()
+	pr := be.open()
+	if _, err := be.s.StartBabysit(be.ctx, be.admin, pr.ID, BabysitInput{}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	rep := ForgePR{Number: 10, Title: "Replacement", Author: "claude", HeadRef: "rep", HeadSHA: "1010101aaaa", BaseRef: "main", State: "open", HeadRepo: "me/app"}
+	be.sg.setPR(be.f, "me/app", rep, sampleDiff)
+	if _, err := be.s.recordPR(be.ctx, be.f, "me/app", &rep, false); err != nil {
+		t.Fatal(err)
+	}
+	auto := *be.admin
+	auto.Automation = &AutomationRef{ID: 1, Name: "auto"}
+	if _, err := be.s.SupersedePullRequest(be.ctx, &auto, pr.ID, SupersedePRInput{By: []SupersedeTarget{{Number: 10}}, KeepOpen: true}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	var n int
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM notifications WHERE title || ' ' || body LIKE '%stopped babysitting%'`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 {
+		t.Fatal("the babysit's owner was not told it stopped")
 	}
 }

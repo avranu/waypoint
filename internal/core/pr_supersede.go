@@ -52,7 +52,8 @@ type SupersedePRResult struct {
 // draft-first promotion, stops babysitting (cancelling any active round job),
 // cancels queued/running PR audits (without waiving them) and bot review runs,
 // posts a comment on the forge, and closes the pull request on the forge unless
-// in.KeepOpen is set.
+// in.KeepOpen is set. An agent may supersede only what
+// checkAgentSupersedeIntrinsic admits, by the replacements its rule allows.
 func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID int64, in SupersedePRInput) (*SupersedePRResult, error) {
 	if err := actor.Need(PermPullsWrite); err != nil {
 		return nil, err
@@ -66,9 +67,9 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 		return nil, err
 	}
 	var agentAuth *agentSupersedeCtx
-	var needExactMergedDup bool
+	var rule agentSupersedeRule
 	if actor.WritesAsAgent() {
-		agentAuth, needExactMergedDup, err = s.prepareAgentSupersede(ctx, pr)
+		agentAuth, rule, err = s.prepareAgentSupersede(ctx, pr)
 		if err != nil {
 			return nil, err
 		}
@@ -128,8 +129,13 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 		refs = append(refs, SupersededRef{PRID: other.ID, Repo: other.Repo, Number: other.Number, Apart: apart})
 		replacements = append(replacements, other)
 	}
-	if needExactMergedDup && !hasMergedSameHeadReplacement(pr, replacements) {
-		return nil, errAgentSupersedeForbidden
+	if err := rule.allows(pr, replacements); err != nil {
+		return nil, err
+	}
+	if rule == agentRuleDuplicate {
+		if err := s.confirmDuplicateHead(ctx, pr); err != nil {
+			return nil, err
+		}
 	}
 
 	note := strings.TrimSpace(excerpt(in.Note, 500))
@@ -176,13 +182,18 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 				}
 				return err
 			}
-			needDup, err := s.checkAgentSupersedeIntrinsic(ctx, t, curForge, cur, agentAuth)
+			curRule, err := s.checkAgentSupersedeIntrinsic(ctx, t, curForge, cur, agentAuth)
 			if err != nil {
 				return err
 			}
-			if needDup && !hasMergedSameHeadReplacement(cur, curReplacements) {
+			if err := curRule.allows(cur, curReplacements); err != nil {
+				return err
+			}
+			// The forge was asked about pr's head and base before the write.
+			if curRule == agentRuleDuplicate && (rule != agentRuleDuplicate || cur.HeadSHA != pr.HeadSHA || cur.BaseRef != pr.BaseRef) {
 				return errAgentSupersedeForbidden
 			}
+			rule = curRule
 		}
 		prState = cur.State
 		res.Disarmed = cur.ArmedAt != nil
@@ -203,6 +214,9 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 		detail := fmt.Sprintf("superseded “%s” by %s", excerpt(cur.Title, 120), byText)
 		if note != "" {
 			detail += ": " + excerpt(note, 200)
+		}
+		if actor.WritesAsAgent() {
+			detail += fmt.Sprintf(" [agent allowed: %s; forge author %s]", rule, cmp(cur.forgeAuthor, cmp(cur.Author, "unknown")))
 		}
 		t.audit(AuditEntry{Action: "pr.supersede", Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
 			Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: pr.URL, Detail: detail})
@@ -231,7 +245,7 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 			res.StoppedBabysit = true
 			s.audit(bg, actor, AuditEntry{Action: "pr.babysit", ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
 				Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: pr.URL, Detail: "stopped (superseded by " + byText + ")"})
-			if !actor.WritesAsAgent() || actor.Session != b.sessionID {
+			if !actor.IsAgent() || actor.Session != b.sessionID {
 				s.babysitTell(bg, b, pr, "stopped", fmt.Sprintf("Waypoint stopped babysitting %s#%d: superseded by %s (%s).", pr.Repo, pr.Number, byText, who))
 			}
 		}
@@ -475,11 +489,40 @@ func (s *Service) filterVisibleSuperseded(ctx context.Context, actor *Actor, prs
 
 var errAgentSupersedeForbidden = forbidden("agents can only supersede agent- or bot-authored pull requests (or exact merged duplicates of shared-account worktree pull requests); a person supersedes this one")
 
-// agentSupersedeCtx carries forge token logins resolved outside s.write so the
-// in-transaction TOCTOU re-check never performs forge HTTP calls.
+// agentSupersedeCtx carries the bot token's login, resolved outside s.write so
+// the in-transaction TOCTOU re-check never performs forge HTTP calls.
 type agentSupersedeCtx struct {
 	botLogin string
-	ownLogin string
+}
+
+// agentSupersedeRule is what lets an agent supersede a pull request, and so
+// which replacements it may name.
+type agentSupersedeRule string
+
+const (
+	agentRuleAttributed agentSupersedeRule = "agent-attributed pull request"
+	agentRuleAccount    agentSupersedeRule = "agent or bot account"
+	agentRuleDuplicate  agentSupersedeRule = "exact merged duplicate"
+)
+
+// allows checks the replacements against the rule: any for an agent-attributed
+// pull request (and for a person, whose rule is ""), same-repo ones for an
+// agent or bot account's, and only exact merged duplicates for a shared
+// account's.
+func (r agentSupersedeRule) allows(pr *PullRequest, replacements []*PullRequest) error {
+	for _, other := range replacements {
+		switch r {
+		case agentRuleAccount:
+			if !strings.EqualFold(other.Repo, pr.Repo) {
+				return forbidden("an agent supersedes this pull request only by ones in %s", pr.Repo)
+			}
+		case agentRuleDuplicate:
+			if !isMergedDuplicate(pr, other) {
+				return errAgentSupersedeForbidden
+			}
+		}
+	}
+	return nil
 }
 
 // isTrustedBotLogin matches accounts that cannot be confused with ordinary
@@ -512,62 +555,71 @@ func isAgentWorktreeBranch(headRef string) bool {
 	return false
 }
 
-// hasMergedSameHeadReplacement reports whether replacements contains an
-// already-merged PR in pr.Repo whose HeadSHA matches pr.HeadSHA.
-func hasMergedSameHeadReplacement(pr *PullRequest, replacements []*PullRequest) bool {
-	if pr.HeadSHA == "" {
-		return false
-	}
-	for _, r := range replacements {
-		if r.State == "merged" && strings.EqualFold(r.Repo, pr.Repo) && sameSHA(pr.HeadSHA, r.HeadSHA) {
-			return true
-		}
-	}
-	return false
+// isMergedDuplicate reports whether other already merged pr's exact head into
+// the same base of the same repo.
+func isMergedDuplicate(pr, other *PullRequest) bool {
+	return other.State == "merged" && strings.EqualFold(other.Repo, pr.Repo) &&
+		pr.BaseRef != "" && other.BaseRef == pr.BaseRef &&
+		pr.HeadSHA != "" && strings.EqualFold(other.HeadSHA, pr.HeadSHA)
 }
 
-// prepareAgentSupersede resolves forge token logins outside any DB write
-// transaction and checks whether pr is intrinsically eligible for an agent to
-// supersede (WP-2157, WP-2278).
-func (s *Service) prepareAgentSupersede(ctx context.Context, pr *PullRequest) (*agentSupersedeCtx, bool, error) {
+// confirmDuplicateHead asks the forge whether pr still has the head and base
+// recorded here: a push whose webhook is late or lost holds unmerged work.
+func (s *Service) confirmDuplicateHead(ctx context.Context, pr *PullRequest) error {
+	prc, ok := s.Forges.(ForgePRs)
+	if !ok {
+		return errAgentSupersedeForbidden
+	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
 	if err != nil {
-		return nil, false, err
+		return err
+	}
+	fresh, err := prc.GetPR(ctx, f, pr.Repo, pr.Number)
+	if err != nil {
+		return fmt.Errorf("read %s#%d on the forge to confirm it is a duplicate: %w", pr.Repo, pr.Number, err)
+	}
+	if !strings.EqualFold(fresh.HeadSHA, pr.HeadSHA) || fresh.BaseRef != pr.BaseRef {
+		return forbidden("the forge shows another head or base for this pull request than Waypoint has recorded, so it is not a confirmed duplicate")
+	}
+	return nil
+}
+
+// prepareAgentSupersede resolves the bot token's login outside any DB write
+// transaction and checks whether pr is intrinsically eligible for an agent to
+// supersede (WP-2157, WP-2278).
+func (s *Service) prepareAgentSupersede(ctx context.Context, pr *PullRequest) (*agentSupersedeCtx, agentSupersedeRule, error) {
+	f, err := s.forgeByID(ctx, pr.ForgeID)
+	if err != nil {
+		return nil, "", err
 	}
 	auth := &agentSupersedeCtx{}
-	if pr.Agent == "" {
+	// Only a dedicated bot token's account is known to be Waypoint's own: the
+	// main token is often a person's.
+	if pr.Agent == "" && f.botToken != "" {
 		auth.botLogin = s.forgeBotLogin(ctx, f)
-		auth.ownLogin = s.forgeOwnLogin(ctx, f)
 	}
-	needDup, err := s.checkAgentSupersedeIntrinsic(ctx, s.db.R, f, pr, auth)
+	rule, err := s.checkAgentSupersedeIntrinsic(ctx, s.db.R, f, pr, auth)
 	if err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
-	return auth, needDup, nil
+	return auth, rule, nil
 }
 
 // checkAgentSupersedeIntrinsic decides whether an agent may supersede pr
-// (WP-2157, WP-2278). Agents may supersede:
-//  1. Non-outside, non-mirror, non-fork pull requests already attributed to an
-//     agent (pr.Agent != "").
-//  2. In-repo (head_repo == repo), non-outside, non-mirror pull requests whose
-//     direct forge author is an admin-configured forge agent account
-//     (forge_people with user_id NULL), Waypoint's own non-person forge token
-//     account (bot or main token login when not mapped to a person), or a
-//     strictly trusted non-person bot login (isTrustedBotLogin).
-//  3. In-repo, non-outside, non-mirror pull requests opened under a shared
-//     account (forge_people with person_only = 0) on an unambiguous worktree
-//     branch (worktree-* / t3/*) — returning needExactMergedDup = true so the
-//     caller requires an already-merged same-repo replacement with the exact
-//     same HeadSHA.
-//
-// Genuine human-authored pull requests (person_only accounts, shared-account
-// PRs without an exact merged duplicate on a worktree branch, forks, unknown
-// headRepo, mirror copies, spoofed bodies, and unlisted non-bot contributors)
-// remain protected so only a person can supersede them.
-func (s *Service) checkAgentSupersedeIntrinsic(ctx context.Context, q queryer, f *Forge, pr *PullRequest, auth *agentSupersedeCtx) (needExactMergedDup bool, err error) {
+// (WP-2157, WP-2278). Outside, mirror-account, fork and spoofed-author pull
+// requests, and those of a person_only account, are a person's to supersede,
+// whatever their description says. Otherwise agents may supersede:
+//  1. Pull requests already attributed to an agent (pr.Agent != "").
+//  2. In-repo (head_repo == repo) pull requests whose direct forge author is an
+//     admin-configured forge agent account (forge_people with user_id NULL),
+//     the account of the forge's dedicated bot token, or a strictly trusted
+//     bot login (isTrustedBotLogin), neither mapped to a person.
+//  3. In-repo pull requests opened under a shared account (forge_people with
+//     person_only = 0) on a worktree branch (worktree-* / t3/*), only as an
+//     exact merged duplicate (agentRuleDuplicate).
+func (s *Service) checkAgentSupersedeIntrinsic(ctx context.Context, q queryer, f *Forge, pr *PullRequest, auth *agentSupersedeCtx) (agentSupersedeRule, error) {
 	if pr.Outside {
-		return false, errAgentSupersedeForbidden
+		return "", errAgentSupersedeForbidden
 	}
 	author := strings.TrimSpace(pr.forgeAuthor)
 	// D14 anti-mirror & anti-spoofing guards apply even when pr.Agent != ""
@@ -575,42 +627,46 @@ func (s *Service) checkAgentSupersedeIntrinsic(ctx context.Context, q queryer, f
 	if f.MirrorAccount != "" {
 		if (author != "" && strings.EqualFold(author, f.MirrorAccount)) ||
 			(pr.Author != "" && strings.EqualFold(strings.TrimSpace(pr.Author), f.MirrorAccount)) {
-			return false, errAgentSupersedeForbidden
+			return "", errAgentSupersedeForbidden
 		}
 	}
 	if author != "" && pr.Author != "" && !strings.EqualFold(strings.TrimSpace(pr.Author), author) {
-		return false, errAgentSupersedeForbidden
+		return "", errAgentSupersedeForbidden
 	}
 	// Reject known fork PRs even when pr.Agent != "".
 	if pr.headRepo != "" && !strings.EqualFold(pr.headRepo, pr.Repo) {
-		return false, errAgentSupersedeForbidden
+		return "", errAgentSupersedeForbidden
+	}
+	kind, personOnly, err := s.forgeAccountErr(ctx, q, f, cmp(author, pr.Author))
+	if err != nil {
+		return "", err
+	}
+	// pr.Agent is read from the description, which others can write.
+	if kind == forgeLoginPerson && personOnly {
+		return "", errAgentSupersedeForbidden
 	}
 	if pr.Agent != "" {
-		return false, nil
+		return agentRuleAttributed, nil
 	}
 	// Inferred (pr.Agent == "") rules fail closed on unknown headRepo (e.g.
 	// deleted forks) and missing direct forgeAuthor.
 	if pr.headRepo == "" || author == "" {
-		return false, errAgentSupersedeForbidden
+		return "", errAgentSupersedeForbidden
 	}
-	kind, personOnly, err := s.forgeAccountErr(ctx, q, f, author)
-	if err != nil {
-		return false, err
-	}
-	if kind == forgeLoginAgentAcct {
-		return false, nil
-	}
-	if kind != forgeLoginPerson {
-		if auth != nil && ((auth.botLogin != "" && strings.EqualFold(author, auth.botLogin)) ||
-			(auth.ownLogin != "" && strings.EqualFold(author, auth.ownLogin))) {
-			return false, nil
+	switch kind {
+	case forgeLoginAgentAcct:
+		return agentRuleAccount, nil
+	case forgeLoginPerson:
+		if isAgentWorktreeBranch(pr.HeadRef) {
+			return agentRuleDuplicate, nil
 		}
-		if isTrustedBotLogin(author) {
-			return false, nil
+	default:
+		if isTrustedBotLogin(author) || (auth.botLogin != "" && strings.EqualFold(author, auth.botLogin)) {
+			return agentRuleAccount, nil
+		}
+		if f.botToken != "" && auth.botLogin == "" {
+			return "", invalid("couldn't read the account of the forge's bot token, so whether it opened this pull request is unknown; try again later")
 		}
 	}
-	if kind == forgeLoginPerson && !personOnly && isAgentWorktreeBranch(pr.HeadRef) {
-		return true, nil
-	}
-	return false, errAgentSupersedeForbidden
+	return "", errAgentSupersedeForbidden
 }
