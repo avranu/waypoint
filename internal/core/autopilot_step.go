@@ -1523,8 +1523,12 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 	skipOnly := false
 	if why, _ := autopilotPaused(m, lim, s.now()); why != "" && pauseReason(why) != PauseWeek {
 		r := pauseReason(why)
-		if (r != PauseFiveHour && r != PauseWeekMax) || !s.roundCanQuotaSkip(ctx, st, review, m, lim) {
+		if r != PauseFiveHour && r != PauseWeekMax {
 			return nil, false, nil
+		}
+		can, err := s.roundCanQuotaSkip(ctx, st, review, m, lim)
+		if err != nil || !can {
+			return nil, false, err
 		}
 		// Through the pause only to skip for low quota: nothing new starts.
 		skipOnly, planCtx = true, withQuotaSkipOnly(ctx)

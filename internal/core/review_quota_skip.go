@@ -183,25 +183,26 @@ func quotaSkipOnly(ctx context.Context) bool {
 // of planReview's decisions here drifted from it each time either changed
 // (audits 3960.1, 3976.1): a round whose reviewer had read the change and
 // found nothing, or whose reviewer no runner could take, stayed paused.
-func (s *Service) roundCanQuotaSkip(ctx context.Context, st *stepRow, review *roundRow, m *AutopilotMeter, lim AutopilotLimits) bool {
+//
+// A failed read is the caller's to hold on, not a quiet "no".
+func (s *Service) roundCanQuotaSkip(ctx context.Context, st *stepRow, review *roundRow, m *AutopilotMeter, lim AutopilotLimits) (bool, error) {
 	if !lowQuotaDecision(m, lim, s.now()).Low {
-		return false
+		return false, nil
 	}
 	ra, err := s.roundAuditOf(ctx, review.id)
 	if err != nil || ra.id == 0 {
-		return false
+		return false, err
 	}
 	first := roundBeforePR(ctx, s.db.R, review.id)
 	repo, _, _, _, err := s.roundRepoContext(ctx, review, first)
 	if err != nil {
-		return false
+		return false, err
 	}
 	projectID := s.resolveQuotaProjectID(ctx, st.projectID, review.issueID, repo)
 	if projectID == 0 {
-		return false
+		return false, nil
 	}
-	allowed, err := s.repoAllowsLowQuotaReviewSkip(ctx, projectID, repo)
-	return err == nil && allowed
+	return s.repoAllowsLowQuotaReviewSkip(ctx, projectID, repo)
 }
 
 func (s *Service) resolveQuotaProjectID(ctx context.Context, projectID, issueID int64, repo string) int64 {
