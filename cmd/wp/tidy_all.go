@@ -756,7 +756,7 @@ func tidyDiscoverRepos(ctx context.Context, c *cli, cwd string, explicitDirs []s
 				if filepath.Base(p) == ".git" {
 					p = filepath.Dir(p)
 				}
-				if k := tidyPathKey(p); !gone[k] && !(rc.skipCache != "" && tidyInside(p, rc.skipCache)) {
+				if k := tidyPathKey(p); !gone[k] && (rc.skipCache == "" || !tidyInside(p, rc.skipCache)) {
 					gone[k] = true
 					rc.gone = append(rc.gone, p)
 				}
