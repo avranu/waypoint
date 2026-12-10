@@ -931,8 +931,8 @@ func (s *Service) createIssueIn(ctx context.Context, t *tx, actor *Actor, in Iss
 	if in.Template != "" {
 		return 0, "", invalid("a template can't be filed inside another write")
 	}
-	if in.Agent != "" {
-		if err := needDelegate(actor, &in.Agent); err != nil {
+	if strings.TrimSpace(in.Agent) != "" {
+		if err := needDelegate(actor, &in.Agent, true); err != nil {
 			return 0, "", err
 		}
 	}
