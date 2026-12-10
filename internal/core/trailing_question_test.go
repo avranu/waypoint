@@ -54,17 +54,11 @@ func TestTrailingQuestion(t *testing.T) {
 		{"question far above", "Should I? Yes.\n\nShipped it, PR 12 is merged.\n\nNothing else is pending.", ""},
 
 		{"wp-r-650 confirm by", "**13. Concurrent same-round duplicate helper runs.** `settleRoundSiblings` can reach `runTranscriptQualityReview` for several sibling audits in the same round. This one is plausible but not reproduced. Confirm by settling two siblings concurrently and counting runs.\n\n## Not verified\n- The `ship_transcript_test.go` tests were not run.\n- The `prAuditAtHead` interaction was not checked.", ""},
+		// Other checklist imperatives ("Pick a unique key.", "Confirm that the
+		// migration applies.") read like asks; a reviewer's report is kept from
+		// filing by its turn (TestStopSkipsReviewerChecklistAndSubagentTurns),
+		// not by its wording.
 		{"confirm by with you", "This race is plausible. Confirm by settling two siblings concurrently so you see only one run.", ""},
-		{"confirm with command", "The lock looks safe. Confirm with `go test -race ./internal/core`.", ""},
-		{"confirm that checklist", "Fix applied.\n\n- Confirm that the migration applies cleanly on an empty database.", ""},
-		{"choose checklist", "Recommendation: choose a monotonic clock.\n\nChoose a deterministic tie-breaker for equal timestamps.", ""},
-		{"pick checklist", "Pick a unique key per round and check.", ""},
-		{"decide checklist", "Decide whether to fail open or closed before adding another table.", ""},
-		{"approve checklist", "Approve only after checking that the token scope is validated.", ""},
-		{"confirm roman numeral i", "Confirm that (i) the lock is held and (ii) no duplicate row is written.", ""},
-		{"confirm inline code i", "Confirm `i` is bounded by `len(s)` before indexing.", ""},
-		{"confirm inline code me", "Confirm `me` is non-nil before calling the handler.", ""},
-		{"imperative mid paragraph", "Approve it if you want those numbers. I already ran the dry run and shipped the fix.", ""},
 		{"confirm with person cue", "Migration is ready.\n\nPlease confirm whether you want me to drop the legacy column.", "Please confirm whether you want me to drop the legacy column."},
 		{"confirm before i", "Patch is staged. Confirm before I merge it.", "Confirm before I merge it."},
 		{"confirm with me", "Diff is ready. Confirm with me before I merge.", "Confirm with me before I merge."},
@@ -90,7 +84,9 @@ func TestTrailingQuestion(t *testing.T) {
 		{"decide between then status", "Decide between A and B. Both work.", "Decide between A and B."},
 		{"pick one then recommendation", "Pick one: A or B. I lean towards B.", "Pick one: A or B."},
 		{"choose with you then status", "Choose whichever you prefer. Both pass the tests.", "Choose whichever you prefer."},
-		{"approve then went ahead", "Approve the rollout if you like. I went ahead and shipped it to staging.", ""},
+		{"confirm then status with already", "Confirm before I merge it. CI already passed.", "Confirm before I merge it."},
+		{"approve then status with already", "Approve the plan to proceed. The branch is already rebased.", "Approve the plan to proceed."},
+		{"decide then status with already", "Decide between A and B. I already prototyped both.", "Decide between A and B."},
 		{"reply with", "Ready to deploy.\n\nReply with the target environment.", "Reply with the target environment."},
 		{"say the word", "I verified it locally. Say the word and I'll roll it to staging.", "Say the word and I'll roll it to staging."},
 	}
