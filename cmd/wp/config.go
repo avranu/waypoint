@@ -133,6 +133,11 @@ type State struct {
 	// wp ship uses, by task key (WP-1093).
 	ShipEnds  map[string]*shipEnd     `json:"ship_ends,omitempty"`
 	Summaries map[string]*keptSummary `json:"ship_summaries,omitempty"`
+	// Branches whose wp ship was held for pre-PR review before a pull request
+	// opened, keyed by checkout+branch, so a later wp ship after pushing
+	// review fixes still recognizes the branch even if commit subjects omit
+	// the task key (WP-2259).
+	HeldShips map[string]*heldShipRecord `json:"held_ships,omitempty"`
 	// Local machine trust for custom pre-task commands, keyed by normalized
 	// repo slug ("owner/repo"). Never writable from the server or agent shells
 	// (WP-2075, C2).
@@ -161,6 +166,11 @@ type claim struct {
 	// any repo. An older claim has neither; its checkout is looked up (WP-162).
 	Checked bool   `json:"checked,omitempty"`
 	Top     string `json:"top,omitempty"`
+	// Taken is where and when each of the claim's tasks was taken here, by
+	// key upper-cased: wp ship tells by it which task a generic branch's
+	// unkeyed commits are for, while every task taken here stays claimed. A
+	// key it lacks (an older claim) owns no branch (WP-2259).
+	Taken map[string]claimTake `json:"taken,omitempty"`
 	// Session is the agent session that took it, so wp done finds it from
 	// another directory of that session (a worktree) too (WP-242).
 	Session string `json:"session,omitempty"`
@@ -177,6 +187,34 @@ type claim struct {
 
 // keys are the tasks the claim holds, Key (the newest) first.
 func (cl *claim) keys() []string { return append([]string{cl.Key}, cl.Also...) }
+
+// claimTake is one task's take: the git branch checked out ("" on a
+// detached HEAD) and when.
+type claimTake struct {
+	Branch string    `json:"branch,omitempty"`
+	At     time.Time `json:"at"`
+}
+
+// takenOf is where and when key was taken, if the claim knows.
+func (cl *claim) takenOf(key string) (claimTake, bool) {
+	t, ok := cl.Taken[strings.ToUpper(strings.TrimSpace(key))]
+	return t, ok
+}
+
+// keepTaken copies from's record of the keys' takes into cl.
+func (cl *claim) keepTaken(from *claim, keys ...string) {
+	if from == nil {
+		return
+	}
+	for _, k := range keys {
+		if t, ok := from.takenOf(k); ok {
+			if cl.Taken == nil {
+				cl.Taken = map[string]claimTake{}
+			}
+			cl.Taken[strings.ToUpper(strings.TrimSpace(k))] = t
+		}
+	}
+}
 
 // has says whether the claim holds the task.
 func (cl *claim) has(key string) bool {
@@ -445,6 +483,20 @@ func (c *cli) loadState() State {
 	var s State
 	if err := readJSON(filepath.Join(c.dir, "state.json"), &s); err != nil {
 		return State{}
+	}
+	return s
+}
+
+// freshState is the state as saved now, for a decision another wp may have
+// changed since this one loaded it; the loaded one when there is no file
+// (WP-2259).
+func (c *cli) freshState() State {
+	if c.dir == "" {
+		return c.state
+	}
+	var s State
+	if err := readJSON(filepath.Join(c.dir, "state.json"), &s); err != nil {
+		return c.state
 	}
 	return s
 }
