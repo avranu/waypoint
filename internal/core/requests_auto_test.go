@@ -382,7 +382,9 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 
 	// A session a person prompted is the person's, whoever wrote the report
 	// it ends on: whether its closing sentence asks them something is the
-	// text detector's call (main's isAsk; WP-2309 replaces the guess).
+	// text detector's call. That detector is main's, unchanged here; its
+	// wording guess ("Confirm by …" reads as an ask) is what WP-2309
+	// replaces, so this only checks the turn defers to it.
 	t.Run("report a person's session ends on is left to the text detector", func(t *testing.T) {
 		r := newReqEnv(t)
 		ag := agentActor(r.ana, "anthropic/claude-code")
@@ -583,15 +585,11 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// A long turn's events push every prompt out of the timeline
+		// (sessionEventsKept); last_prompt still holds the delegated one.
 		if err := r.s.write(r.ctx, r.ana, func(t *tx) error {
 			_, err := t.ExecContext(r.ctx, `DELETE FROM session_events WHERE session_id = ? AND kind = 'prompt'`, res.Session)
 			return err
-		}); err != nil {
-			t.Fatal(err)
-		}
-		tick(time.Second)
-		if err := r.s.write(r.ctx, r.ana, func(t *tx) error {
-			return sInsertPrompt(r.ctx, t, res.Session, KeepWarmMark, TypedKeepWarm, r.clockNow().UnixMilli())
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -603,6 +601,36 @@ func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
 		}
 		if got := r.requests("all"); len(got) != 0 {
 			t.Fatalf("delegated turn with trimmed prompt filed %d requests: %+v", len(got), got[0])
+		}
+	})
+
+	// Each task notification is a prompt of its own; the delegated prompt that
+	// started the thread is still the turn's, however many came after it.
+	t.Run("delegated thread woken by many task notifications does not file", func(t *testing.T) {
+		r := newReqEnv(t)
+		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
+		ag := agentActor(r.ana, "anthropic/claude-code")
+		delegated := `[T3 Code: the agent in T3 thread "31c33355-1851-45ba-ae58-941464e206dc" sent this message, not the user.]` + "\n\nReview WP-1936"
+		evs := []HookEvent{hook("box", "flood-1", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = delegated })}
+		for range 150 {
+			evs = append(evs, hook("box", "flood-1", "UserPromptSubmit", func(h *HookEvent) {
+				h.Prompt = "<task-notification>\n<status>completed</status>\n</task-notification>"
+			}))
+		}
+		for _, ev := range evs {
+			tick(time.Second)
+			if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{ev}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "flood-1", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.requests("all"); len(got) != 0 {
+			t.Fatalf("delegated thread after 150 notifications filed %d requests: %+v", len(got), got[0])
 		}
 	})
 
@@ -754,6 +782,10 @@ func TestIsDelegatedPrompt(t *testing.T) {
 		"Break what you are given. You are read-only, and you are not here to help it succeed.":                                false,
 		"<t3_code_instructions>\nMode: Default\n</t3_code_instructions>\n\n<user_request>\nYou are a read-only code reviewer.": false,
 		"": false,
+		// A person quoting the header on a later line, or a stray
+		// <user_request> tag mid-prompt, is still the person's prompt.
+		"Why did this thread get skipped? Its prompt began:\n" + header:         false,
+		"Here is what T3 sends:\n\n<user_request>\n" + header + "\n\nReview it": false,
 	} {
 		if got := IsDelegatedPrompt(prompt); got != want {
 			t.Errorf("IsDelegatedPrompt(%q) = %v, want %v", prompt, got, want)

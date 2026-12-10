@@ -53,11 +53,10 @@ func TestTrailingQuestion(t *testing.T) {
 		{"ui name", "Not built yet: \"PRs requesting your review\" in Waiting on you.", ""},
 		{"question far above", "Should I? Yes.\n\nShipped it, PR 12 is merged.\n\nNothing else is pending.", ""},
 
-		// The wording alone decides nothing about who a sentence is for: a
-		// reviewer's "Confirm by settling…" is kept from filing by its turn
-		// (TestStopSkipsReviewerChecklistAndSubagentTurns), so the same words
-		// from a main session file, and so do deadline asks.
-		{"wp-r-650 confirm by", "This one is plausible but not reproduced. Confirm by settling two siblings concurrently and counting runs.", "Confirm by settling two siblings concurrently and counting runs."},
+		// A reviewer's "Confirm by settling…" is kept from filing by its turn
+		// (TestStopSkipsReviewerChecklistAndSubagentTurns), not by wording:
+		// wording rules here dropped deadline asks like these. Telling a
+		// checklist step from an ask in a person's session is WP-2309's.
 		{"confirm by deadline", "Cut-over is done. Please confirm by Friday that the old DNS record can be removed.", "Please confirm by Friday that the old DNS record can be removed."},
 		{"confirm by eod", "Release candidate is built. Confirm by EOD whether to ship.", "Confirm by EOD whether to ship."},
 		{"confirm with person cue", "Migration is ready.\n\nPlease confirm whether you want me to drop the legacy column.", "Please confirm whether you want me to drop the legacy column."},

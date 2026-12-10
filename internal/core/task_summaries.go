@@ -42,7 +42,7 @@ type TaskSummary struct {
 // Later Stops of the agent's own replace it; once a person has prompted the
 // session after the task, the summary stays as it was.
 func (s *Service) recordTaskSummary(ctx context.Context, t *tx, actor *Actor, x *AgentSession, ev *HookEvent, at int64) error {
-	if ev == nil || ev.AgentID != "" || ev.ReadOnly {
+	if ev == nil || agentStop(ev) {
 		return nil
 	}
 	msg := strings.TrimSpace(ev.LastMessage)

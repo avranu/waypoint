@@ -42,11 +42,13 @@ var (
 	wordRE = lazyre.New(`[\p{L}\p{N}]+`)
 
 	// t3AgentPromptRE matches T3 Code's header for prompts sent by another
-	// agent thread rather than a human user, either at prompt start or right
-	// after an ACP <user_request> tag (including after excerpt collapses newlines).
-	// T3 writes it, not the agent or the person, so it says who the turn is for
-	// without reading the prompt's prose.
-	t3AgentPromptRE = lazyre.New(`(?m)(?:^|<user_request>\s*)\[T3 Code: the agent in T3 thread "[^"]+" sent this message, not the user\.\]`)
+	// agent thread rather than a human user. T3 puts it first in the prompt,
+	// or, over ACP, first inside <user_request> after its own
+	// <t3_code_instructions> block (newlines may be collapsed by excerpt).
+	// Only that position counts: a person's prompt that quotes the header on
+	// a later line is still the person's. T3 writes it, not the agent or the
+	// person, so it says who the turn is for without reading the prompt's prose.
+	t3AgentPromptRE = lazyre.New(`(?s)^(?:<t3_code_instructions>.*?</t3_code_instructions>\s*)?(?:<user_request>\s*)?\[T3 Code: the agent in T3 thread "[^"]+" sent this message, not the user\.\]`)
 
 	// reviewAgentTypeRE matches dedicated read-only reviewer agent types
 	// (e.g. `claude --agent adversarial-review`), without matching general
@@ -83,6 +85,15 @@ func isReviewAgentType(agentType string) bool {
 	return reviewAgentTypeRE.MatchString(strings.TrimSpace(agentType))
 }
 
+// agentStop reports whether the Stop event itself says no person reads the
+// turn it ends: a subagent's (agent_id), a reviewer agent's main session
+// (`claude --agent adversarial-review`), or a read-only runner job's. The
+// harness or the runner writes each of these. nonHumanTurn and
+// recordTaskSummary both start from it.
+func agentStop(ev *HookEvent) bool {
+	return ev != nil && (ev.AgentID != "" || isReviewAgentType(ev.AgentType) || ev.ReadOnly)
+}
+
 // nonHumanTurn reports whether this Stop ends a turn nobody but an agent is
 // reading: a subagent's, a reviewer agent's (`claude --agent
 // adversarial-review`), a read-only runner job's, Waypoint's own review
@@ -91,19 +102,25 @@ func isReviewAgentType(agentType string) bool {
 // title or closing message decides nothing here. A runner job that may write
 // is not one: nobody can type into it, so a request is how it asks.
 func (s *Service) nonHumanTurn(ctx context.Context, t *tx, x *AgentSession, ev *HookEvent, at int64) (bool, error) {
-	if ev != nil && (ev.AgentID != "" || isReviewAgentType(ev.AgentType) || ev.ReadOnly) {
+	if agentStop(ev) {
 		return true, nil
 	}
-	rows, err := t.QueryContext(ctx, `SELECT detail, typed_kind, data FROM session_events WHERE session_id = ? AND kind = 'prompt' AND created_at <= ? ORDER BY created_at DESC, id DESC LIMIT 100`, x.ID, at)
+	// No LIMIT: a delegated thread woken by many task notifications still
+	// reaches the prompt that started it. The timeline's trim
+	// (sessionEventsKept) bounds the scan, and it stops at the first prompt
+	// that isn't the harness's.
+	rows, err := t.QueryContext(ctx, `SELECT detail, typed_kind, data FROM session_events WHERE session_id = ? AND kind = 'prompt' AND created_at <= ? ORDER BY created_at DESC, id DESC`, x.ID, at)
 	if err != nil {
 		return false, err
 	}
 	defer func() { _ = rows.Close() }()
+	sawPrompt := false
 	for rows.Next() {
 		var detail, typed, rawData string
 		if err := rows.Scan(&detail, &typed, &rawData); err != nil {
 			return false, err
 		}
+		sawPrompt = true
 		text, nonHuman := parsePromptEventData(detail, rawData)
 		if typed == TypedKeepWarm || typed == TypedCompact || typed == TypedExit || isHarnessPrompt(pasteText(text)) {
 			continue
@@ -116,8 +133,14 @@ func (s *Service) nonHumanTurn(ctx context.Context, t *tx, x *AgentSession, ev *
 	if err := rows.Err(); err != nil {
 		return false, err
 	}
-	// The turn's prompt was trimmed from the timeline (or only harness
-	// prompts are left): the session's last prompt is the best record of it.
+	// Every prompt was trimmed from the timeline: last_prompt holds the
+	// newest one, which is the turn's. When harness prompts are left, the
+	// newest of them is what last_prompt holds (every prompt with text sets
+	// it), so it can't recover the trimmed one: the turn counts as the
+	// person's and its question files, the side a person can dismiss.
+	if sawPrompt {
+		return false, nil
+	}
 	return IsDelegatedPrompt(x.LastPrompt), nil
 }
 
