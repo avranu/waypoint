@@ -35,6 +35,9 @@ var (
 	notWaitingRE = lazyre.New(`(?i)\b(?:nothing|nobody|no one|none)\b[^.]{0,40}\bwaiting\b`)
 	// What may follow a question without answering it.
 	followRE = lazyre.New(`(?i)^(?:once|until|when|then|otherwise|meanwhile|in the meantime|i['’]ll|i will|after)\b`)
+	// A later sentence saying the agent went on and did it anyway ("I already
+	// ran the dry run") leaves an imperative before it nothing to wait on.
+	doneAnywayRE = lazyre.New(`(?i)\b(?:already|went ahead|anyway)\b`)
 	// "needs your decision: …" anywhere is a request to decide.
 	needsColonRE = lazyre.New(`(?i)\bneeds? your (?:decision|call|approval|input)\s*:`)
 	// Reply-seeking imperatives directly addressed to a person.
@@ -61,8 +64,10 @@ type qUnit struct {
 	text     string
 	bullet   bool
 	endOfRun bool
-	heading  bool
-	inLast   bool
+	// settled: a later sentence of the run says the agent did it anyway.
+	settled bool
+	heading bool
+	inLast  bool
 }
 
 // trailingQuestion reports whether msg, an agent's last message of a turn,
@@ -114,7 +119,7 @@ func trailingQuestion(msg string) (title string, ok bool) {
 			head := boldLineRE.MatchString(strings.TrimSpace(joined)) || headingRE.MatchString(joined)
 			ss := splitSentences(headingRE.ReplaceAllString(joined, ""))
 			for i, s := range ss {
-				units = append(units, qUnit{text: s, endOfRun: onlyWaiting(ss[i+1:]), heading: head, inLast: last})
+				units = append(units, qUnit{text: s, endOfRun: onlyWaiting(ss[i+1:]), settled: doneAnyway(ss[i+1:]), heading: head, inLast: last})
 			}
 		}
 		for _, l := range strings.Split(p, "\n") {
@@ -126,7 +131,7 @@ func trailingQuestion(msg string) (title string, ok bool) {
 				flush()
 				ss := splitSentences(bulletRE.ReplaceAllString(l, ""))
 				for i, s := range ss {
-					units = append(units, qUnit{text: s, bullet: true, endOfRun: onlyWaiting(ss[i+1:]), inLast: last})
+					units = append(units, qUnit{text: s, bullet: true, endOfRun: onlyWaiting(ss[i+1:]), settled: doneAnyway(ss[i+1:]), inLast: last})
 				}
 				continue
 			}
@@ -159,6 +164,17 @@ func onlyWaiting(rest []string) bool {
 	return true
 }
 
+// doneAnyway: a sentence after an imperative says the agent did the thing
+// without waiting ("Approve it if you like. I already shipped it.").
+func doneAnyway(rest []string) bool {
+	for _, r := range rest {
+		if doneAnywayRE.MatchString(r) && !followRE.MatchString(strings.TrimLeft(strings.TrimSpace(r), "*_ ")) {
+			return true
+		}
+	}
+	return false
+}
+
 func isAsk(u qUnit) bool {
 	plain := strings.TrimSpace(strings.ReplaceAll(u.text, "**", ""))
 	plain = strings.TrimLeft(plain, "*_ ")
@@ -181,12 +197,14 @@ func isAsk(u qUnit) bool {
 	if confirmHowRE.MatchString(plain) && !agentReplyCueRE.MatchString(prose) {
 		return false
 	}
-	// "Please …" is addressed to a person wherever it stands; a bare verb is
-	// an ask only when nothing but waiting follows it, as for a question.
+	// An imperative asks wherever it stands, as the "Please …", "tell me" and
+	// "reply with" forms do: status or thanks after it ("CI is green.",
+	// "Thanks!") don't answer it. A bare verb is taken back only by a later
+	// sentence saying the agent did it anyway.
 	if pleaseActionRE.MatchString(plain) {
 		return true
 	}
-	if !u.endOfRun || !actionImperativeRE.MatchString(plain) {
+	if u.settled || !actionImperativeRE.MatchString(plain) {
 		return false
 	}
 	if personCueRE.MatchString(prose) || choiceAskRE.MatchString(plain) {

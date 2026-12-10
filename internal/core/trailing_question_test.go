@@ -85,6 +85,12 @@ func TestTrailingQuestion(t *testing.T) {
 		{"pick with person cue", "Two layouts work here. Pick whichever you prefer and I'll wire it up.", "Pick whichever you prefer and I'll wire it up."},
 		{"please approve then thanks", "Checks are green. Please approve the PR. Thanks!", "Please approve the PR."},
 		{"please decide then status", "Please decide. Both options work.", "Please decide."},
+		{"confirm before i then status", "Confirm before I merge it. CI is green.", "Confirm before I merge it."},
+		{"approve plan then thanks", "Approve the plan to proceed. Thanks!", "Approve the plan to proceed."},
+		{"decide between then status", "Decide between A and B. Both work.", "Decide between A and B."},
+		{"pick one then recommendation", "Pick one: A or B. I lean towards B.", "Pick one: A or B."},
+		{"choose with you then status", "Choose whichever you prefer. Both pass the tests.", "Choose whichever you prefer."},
+		{"approve then went ahead", "Approve the rollout if you like. I went ahead and shipped it to staging.", ""},
 		{"reply with", "Ready to deploy.\n\nReply with the target environment.", "Reply with the target environment."},
 		{"say the word", "I verified it locally. Say the word and I'll roll it to staging.", "Say the word and I'll roll it to staging."},
 	}
