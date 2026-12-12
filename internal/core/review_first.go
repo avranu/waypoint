@@ -125,8 +125,9 @@ type beforePR struct {
 	// QuotaUnreviewed says why a usage limit kept the round's review from
 	// running (WP-1380): a record of the missed review for the retrospective
 	// review (WP-1081), not a hold of its own. A held round released for it
-	// opens unarmed as any unreviewed release does (WP-1908); a session-only
-	// skip opens as any skip does. Both go through CI and the review gate.
+	// and a session-only skip on it both open unarmed, as any unreviewed
+	// release does (WP-1908, unreviewedRelease), through CI and the review
+	// gate; whether they should arm is a person's call (WP-2325).
 	// DecidedHeadSHA records the exact commit SHA decided by reviewAgain so a
 	// retry after a transient CreatePR error when check_err != "" (cid == 0)
 	// isn't wrongly rejected as a moved branch (Audit #2825.6).
@@ -947,7 +948,8 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 			// When the session itself is the only reviewer (review_model=session)
 			// and a usage limit holds the session for longer than maxReviewQuotaWait,
 			// don't hold the PR or promise a review that can't run: submit it now
-			// (CI and the review gate as usual) and record a rule-style skip, with
+			// (CI and the review gate as usual, unarmed as any unreviewed release
+			// is: unreviewedRelease) and record a rule-style skip, with
 			// the missed review in quota_unreviewed, so a later ship after quota
 			// clears can still review it (WP-1380, WP-1081).
 			if g.lim.reviewModel() == ReviewModelSession && g.x != nil {
@@ -1045,7 +1047,7 @@ func (s *Service) sessionOnlyQuotaSkip(ctx context.Context, g *reviewGate) (noti
 	}
 	clearStr := formatClearAt(now, recheck)
 	skipWhy = fmt.Sprintf("a usage limit held the session (%s; clears at %s)", why, clearStr)
-	notice = fmt.Sprintf("A usage limit holds this session (%s; clears at %s), so %s is submitted to ship now without an in-session adversarial review; Waypoint handles CI and the review gate from here.", why, clearStr, g.label())
+	notice = fmt.Sprintf("A usage limit holds this session (%s; clears at %s), so %s is submitted to ship now without an in-session adversarial review; Waypoint handles CI and the review gate from here, and it opens unarmed for a person to arm or merge, as any unreviewed release does.", why, clearStr, g.label())
 	return notice, skipWhy
 }
 

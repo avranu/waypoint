@@ -221,6 +221,37 @@ func TestQuotaReleasedPullRequestIsNeverArmedByMergeAutomatically(t *testing.T) 
 	}
 }
 
+// A retry of an unreviewed release finds its pull request already recorded,
+// without the decline the first open meant to give it (it failed, or the
+// process stopped): the retry declines it, so Merge automatically can't arm
+// it later (c9796, WP-1908).
+func TestUnreviewedReleaseRetryOntoARecordedPullRequestIsDeclined(t *testing.T) {
+	a, _, g := firstEnv(t)
+	a.exec2(`UPDATE project_repos SET auto_merge = 1`)
+	g.heads["wp-retry-unarmed"] = shippedHead
+	a.s.Forges = sameRepoForge{g}
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Retried release", Agent: "claude"})
+	a.take(task.Key, SessionHint{})
+	res, err := a.ship(task.Key, ShipSkip, func(in *OpenPRInput) { in.Head = "wp-retry-unarmed"; in.Title = task.Title; in.Reason = "first open" })
+	if err != nil || res.Pull == nil {
+		t.Fatalf("OpenPullRequest = %+v, %v", res, err)
+	}
+	// As if the first open recorded the pull request and stopped there.
+	a.exec2(`UPDATE pull_requests SET armed_at = NULL, armed_by = NULL, armed_agent = '', arm_declined = 0 WHERE id = ?`, res.Pull.ID)
+	again, err := a.s.OpenPullRequest(a.ctx, a.admin, OpenPRInput{Project: a.p.Key, Head: "wp-retry-unarmed", Title: task.Title,
+		Issue: task.Key, For: task.Key, Review: ShipSkip, Reason: "a usage limit held the session", noSweep: true, byWaypoint: true})
+	if err != nil || again.Pull == nil || again.Pull.ID != res.Pull.ID {
+		t.Fatalf("retry = %+v, %v", again, err)
+	}
+	var declined int
+	if err := a.s.db.R.QueryRow(`SELECT arm_declined FROM pull_requests WHERE id = ?`, res.Pull.ID).Scan(&declined); err != nil {
+		t.Fatal(err)
+	}
+	if declined != 1 || a.s.autoArm(a.ctx, res.Pull.ID) {
+		t.Fatalf("arm_declined = %d after the retry; Merge automatically may arm the unreviewed release", declined)
+	}
+}
+
 // A person's own session out of five-hour quota for a few minutes is not
 // released just because a week reserve ceiling, which never blocks it, lasts
 // longer.
@@ -797,11 +828,53 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		}
 	})
 
+	t.Run("wake times a still-blocked person's review by its exhaustion, not a longer reserve ceiling", func(t *testing.T) {
+		a, _, _ := firstEnv(t)
+		if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+			Enabled: ptrOf(false),
+			Merge:   true,
+			Limits:  AutopilotLimits{Review: ptrOf(true), Model: ptrOf("claude")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		cur := a.clockNow()
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Wake on the five hours", Agent: "claude"})
+		a.take(task.Key, SessionHint{})
+		if res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-wake-five"; in.Title = task.Title }); err != nil || res.Held == "" {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		stepID := a.step().id
+		farDue := cur.Add(3 * 24 * time.Hour).UnixMilli()
+		a.exec2(`UPDATE autopilot_steps SET state = ?, reason = ?, detail = 'paused: 100%', due_at = ? WHERE id = ?`,
+			StepWaiting, PauseWeek, farDue, stepID)
+
+		// The week is under exhaustion but over its 90% ceiling for days; the
+		// five hours are exhausted for ten minutes, and only that blocks a
+		// person's own session.
+		a.setClock(cur.Add(time.Minute))
+		if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
+			Machine:  "box",
+			Pool:     QuotaPoolClaude,
+			Session:  "s-wake-five",
+			FiveHour: &QuotaWindow{Percent: 100, ResetsAt: cur.Add(10 * time.Minute).UnixMilli()},
+			SevenDay: &QuotaWindow{Percent: 92, ResetsAt: cur.Add(3 * 24 * time.Hour).UnixMilli()},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var due int64
+		if err := a.s.db.R.QueryRow(`SELECT due_at FROM autopilot_steps WHERE id = ?`, stepID).Scan(&due); err != nil {
+			t.Fatal(err)
+		}
+		if want := cur.Add(11 * time.Minute).UnixMilli(); due != want {
+			t.Fatalf("due_at = %v, want %v (the five hours' reset and a minute)", time.UnixMilli(due).Sub(cur), time.UnixMilli(want).Sub(cur))
+		}
+	})
+
 	// A review a usage limit kept from running is recorded on the round
 	// (quota_unreviewed) for the retrospective review (WP-1081), and the pull
 	// request ships as any release does: CI and its review gate, no hold of
 	// its own (WP-1380: "ships without waiting").
-	t.Run("a session-only skip on a usage limit ships armed and records the missed review", func(t *testing.T) {
+	t.Run("a session-only skip on a usage limit opens unarmed, as a held release does, and records the missed review", func(t *testing.T) {
 		a, _, _ := firstEnv(t)
 		if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
 			Merge:  true,
@@ -816,8 +889,15 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Ship past the limit", Agent: "claude"})
 		a.take(task.Key, SessionHint{})
 		res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-quota-skip"; in.Title = task.Title })
-		if err != nil || res.Pull == nil || res.UnarmedReason != "" {
-			t.Fatalf("ship = %+v, %v (want the pull request opened with no hold)", res, err)
+		if err != nil || res.Pull == nil || res.Held != "" || !strings.Contains(res.UnarmedReason, "usage limit") {
+			t.Fatalf("ship = %+v, %v (want the pull request opened now, unarmed for the missed review)", res, err)
+		}
+		var declined int
+		if err := a.s.db.R.QueryRow(`SELECT arm_declined FROM pull_requests WHERE id = ?`, res.Pull.ID).Scan(&declined); err != nil {
+			t.Fatal(err)
+		}
+		if declined != 1 || a.s.autoArm(a.ctx, res.Pull.ID) {
+			t.Fatalf("arm_declined = %d; Merge automatically may arm a pull request whose review didn't run", declined)
 		}
 		var missed string
 		if err := a.s.db.R.QueryRow(`SELECT coalesce(json_extract(before_pr, '$.quota_unreviewed'), '') FROM work_log

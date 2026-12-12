@@ -600,6 +600,9 @@ func (s *Service) wakeQuotaPausedSteps(ctx context.Context, uid int64, pool stri
 				st := &stepRow{id: w.id, userID: uid, projectID: w.projectID, sessionID: w.sessionID, asked: w.asked}
 				if !s.reviewPromptBlocked(ctx, st, sx, on, m, why) {
 					why = ""
+				} else {
+					// Timed by what blocks the prompt, as the step itself is.
+					recheck = s.reviewBlockClearAt(ctx, st, sx, on, m, why, recheck)
 				}
 			}
 		}
