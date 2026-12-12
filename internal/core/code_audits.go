@@ -1420,8 +1420,23 @@ func (s *Service) auditJobFinished(ctx context.Context, e *Event) {
 // settleAudit reads a finished job into its audit: the findings, or the
 // next model to try, or a retry later, or the end.
 func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
+	s.settleAuditMode(ctx, id, jobID, true)
+}
+
+func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTranscriptReview bool) {
 	unlock := s.auditLocks.lock(id)
-	defer unlock()
+	locked := true
+	defer func() {
+		if locked {
+			unlock()
+		}
+	}()
+	// If another goroutine is currently executing the unlocked transcript
+	// review for this exact audit, let it finish settling instead of racing
+	// ahead and closing the audit without its transcript findings (3780.2).
+	if _, settling := s.auditSettlingTranscript.Load(id); settling {
+		return
+	}
 	a, err := s.auditRow(ctx, id)
 	if err != nil || a.Status != AuditRunning || a.JobID == nil || *a.JobID != jobID {
 		return
@@ -1464,6 +1479,52 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 		found, err := doneAuditAnswer(j.Result, a.HelperRuns)
 		a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
 		if err == nil {
+			mainRaised := found.raised
+			if allowTranscriptReview {
+				if prep, release := s.prepareTranscriptQualityReview(ctx, a); prep != nil {
+					// Two guards, each up for as long as what it guards. The
+					// round's in-flight guard stays up until this settle returns,
+					// past endAudit recording the review's run, so no sibling
+					// audit of the round runs the review again before the run is
+					// recorded (4018.2). This audit's settling marker stays up
+					// until its lock is held again, so concurrent CheckAudits /
+					// event callers don't end it without its transcript findings
+					// (3780.2, 3987.3); only a panic drops it unlocked.
+					defer release()
+					s.auditSettlingTranscript.Store(id, struct{}{})
+					var trOut *transcriptReviewOutcome
+					func() {
+						reviewed := false
+						defer func() {
+							if !reviewed {
+								s.auditSettlingTranscript.Delete(id)
+							}
+						}()
+						unlock()
+						locked = false
+						trOut = s.executeTranscriptQualityReview(ctx, prep)
+						reviewed = true
+					}()
+					if h := s.transcriptReviewWindow; h != nil {
+						h(id, false)
+					}
+					unlock = s.auditLocks.lock(id)
+					locked = true
+					s.auditSettlingTranscript.Delete(id)
+					if h := s.transcriptReviewWindow; h != nil {
+						h(id, true)
+					}
+					cur, cerr := s.auditRow(ctx, id)
+					if cerr != nil || cur.Status != AuditRunning || cur.JobID == nil || *cur.JobID != jobID {
+						return
+					}
+					a = cur
+					a.readRange(j.Result)
+					a.HelperRuns = helperRunsOf(j.Result)
+					a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
+					mergeTranscriptQualityOutcome(a, found, trOut)
+				}
+			}
 			raised := found.raised
 			att.Outcome = "answered"
 			a.Attempts = append(a.Attempts, att)
@@ -1475,7 +1536,7 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 			found.Summary = summaryWithNote(found.Summary, found.keepNote(a, raised))
 			a.Model, a.Summary = auditModelName(m), found.Summary
 			if m.CLI == GatewayCLI {
-				a.Model = s.gatewayAuditAnswered(ctx, jobID, m, raised)
+				a.Model = s.gatewayAuditAnswered(ctx, jobID, m, mainRaised)
 			}
 			if t, ok := j.Result["tokens"].(map[string]any); ok {
 				a.Tokens = t

@@ -451,6 +451,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	var blockRound int64
 	var blockBlocking int
 	var blockReason string
+	quotaHold := false
 	switch {
 	case in.facts != nil && in.facts.capUnarmed != 0:
 		blockRound = in.facts.capUnarmed
@@ -466,14 +467,20 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			if derr := s.declineAutoArmAfter(ctx, actor, existing, 0); derr != nil {
 				s.log.WarnContext(ctx, "decline auto-merge after unarmed pre-PR review hold read error", "pr", existing, "err", derr)
 			}
+		} else if why == quotaSkipArmHold {
+			// The skipped head's hold (audit 4123.4): nothing of the round
+			// is carried, a review gate has no findings of it to take.
+			blockRound, blockReason, quotaHold = rID, why, true
 		} else if rID != 0 && why != "" {
 			blockRound = rID
 			blockBlocking = blk
 			blockReason = why + " (carried to the PR review gate)"
 		}
 	}
-	if blockRound != 0 && blockReason != "" {
-		s.carryAudits(ctx, blockRound, res.Pull.ID, res.Pull.Number)
+	if (blockRound != 0 || quotaHold) && blockReason != "" {
+		if !quotaHold {
+			s.carryAudits(ctx, blockRound, res.Pull.ID, res.Pull.Number)
+		}
 		decidedAt := s.roundDecidedAt(ctx, blockRound)
 		cur, perr := s.prByID(ctx, s.db.R, existing)
 		if perr != nil || !humanArmedAfter(cur, decidedAt) {

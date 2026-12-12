@@ -1707,9 +1707,15 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 	if why != "" && isRunawayPause(pauseReason(why)) {
 		return nil, false, nil
 	}
+	// Under a five-hour or week-max pause the round is planned as any other:
+	// its audit runs off Claude, and the low-quota skip waits until no route
+	// off Claude is left (WP-1380).
 	p, err := s.planReview(ctx, st, review, now)
 	if err != nil {
 		return nil, false, err
+	}
+	if p.settled {
+		return nil, true, s.stepUpdate(ctx, st.id, StepWaiting, WaitAudit, roundSettledWait(review), now)
 	}
 	if p.done {
 		if user, err := s.userByID(ctx, s.db.R, st.userID); err == nil {
@@ -1728,6 +1734,13 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 		}
 	}
 	return nil, true, s.stepUpdate(ctx, st.id, StepWaiting, WaitAudit, p.wait, now+reviewAuditRecheck.Milliseconds())
+}
+
+// roundSettledWait is the wait of a step whose round another path settled
+// while it was being planned: due at once, the next pass reads the round
+// afresh and goes on as for any round no longer pending.
+func roundSettledWait(review *roundRow) string {
+	return review.label() + "'s adversarial review was settled while Waypoint planned it; looking at it again"
 }
 
 // advanceStep looks at a due step: still the person's to move on, within
@@ -1985,6 +1998,8 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			hold := s.reviewQuotaHold(ctx, st, x, on, m, pauseWhy, recheck)
 			promptBlocked := hold.why != ""
 			switch {
+			case plan.settled:
+				return s.stepUpdate(ctx, st.id, StepWaiting, WaitAudit, roundSettledWait(review), now)
 			case plan.wait != "":
 				if !cliPolled && !promptBlocked {
 					s.compactForReview(ctx, st, x, user, review)

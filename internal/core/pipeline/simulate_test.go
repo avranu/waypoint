@@ -27,8 +27,8 @@ func TestSimulateConfigBaselineVsExpandedAndGating(t *testing.T) {
 	if !slices.Contains(res.DiffProfile.Domains, DomainAPISecurity) || !slices.Contains(res.DiffProfile.Domains, DomainFrontendUI) {
 		t.Fatalf("expected api_security and frontend_ui domains, got %v", res.DiffProfile.Domains)
 	}
-	if res.Counts.ChecksActive != 9 || res.Counts.ChecksSkipped != 11 {
-		t.Fatalf("baseline code round 1 should run 9 checks and skip 11 expanded, got active=%d skipped=%d", res.Counts.ChecksActive, res.Counts.ChecksSkipped)
+	if res.Counts.ChecksActive != 10 || res.Counts.ChecksSkipped != 11 {
+		t.Fatalf("baseline code round 1 should run 10 checks and skip 11 expanded, got active=%d skipped=%d", res.Counts.ChecksActive, res.Counts.ChecksSkipped)
 	}
 	if res.Council.WillRun || res.Council.SkipReason != "council disabled" {
 		t.Fatalf("expected council disabled, got %+v", res.Council)

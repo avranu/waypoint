@@ -56,6 +56,7 @@ type RepoPatch = Partial<
     | 'review_gate'
     | 'gate_severity'
     | 'delete_merged_branches'
+    | 'skip_review_on_low_quota'
     | 'auto_merge'
     | 'auto_merge_into'
     | 'auto_merge_bases'
@@ -219,6 +220,18 @@ function Repos({ project, owner }: { project: Project; owner: boolean }) {
                   label="Delete this repo's merged branches on the forge"
                 />
                 Delete merged branches
+              </label>
+              <label
+                className="flex items-center gap-2 text-xs text-muted"
+                title="When an OpenLLMs adversarial review fails and Claude Code quota is nearing exhaustion, skip the Claude fallback review, ship anyway, and queue a retrospective adversarial review task after quota resets."
+              >
+                <Switch
+                  checked={r.skip_review_on_low_quota !== false}
+                  disabled={!owner}
+                  onChange={(v) => setSync.mutate({ id: r.id, skip_review_on_low_quota: v })}
+                  label="Skip adversarial review on low Claude quota and queue a retro review"
+                />
+                Skip review on low quota
               </label>
               <div className="flex items-center gap-2 text-xs text-muted">
                 <label

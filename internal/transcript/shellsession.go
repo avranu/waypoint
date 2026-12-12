@@ -125,15 +125,30 @@ func shellInClaudeDir(p string) bool {
 // macOS: nothing under them is a file of the work.
 var shellScratchDirs = []string{"/tmp", "/var/tmp", "/dev", "/private/tmp", "/private/var/tmp", "/var/folders", "/private/var/folders"}
 
+// ScratchPath says a path is under a directory scratch files live in, where
+// no file of the work is: the one rule for a file written by the Write or
+// Edit tool and one a shell command writes (see workPath).
+func ScratchPath(p string) bool {
+	p = ShellPosixDir(strings.ReplaceAll(strings.TrimSpace(p), `\`, "/"))
+	if !strings.HasPrefix(p, "/") {
+		return false
+	}
+	p = path.Clean(p)
+	for _, d := range shellScratchDirs {
+		if under(p, d) {
+			return true
+		}
+	}
+	return false
+}
+
 // workPath says a cleaned absolute path is a file of the work as far as the
 // session can tell: in a directory it has worked in, or one of cd (the
 // directory the command cd's to and the one the call runs in), and not
 // scratch, not Claude Code's own directory.
 func (s *ShellSession) workPath(p string, cd ...string) bool {
-	for _, d := range shellScratchDirs {
-		if under(p, d) {
-			return false
-		}
+	if ScratchPath(p) {
+		return false
 	}
 	// A directory the session itself worked in is the work even under a cache
 	// directory (the runner checks repositories out in ~/.cache); only Claude

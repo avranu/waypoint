@@ -717,8 +717,8 @@ func TestPR2GapsClosedFollowupsEfficacyStructuredJudgeAndBudgets(t *testing.T) {
 	}
 
 	// --- Gap #4: Expanded panel extraTimeout scaling ---
-	baseH := &AuditHelpers{Verify: true, Panel: make([]PanelCheck, len(panelChecks))}
-	expPanel := make([]PanelCheck, len(panelChecks)+len(expandedPanelChecks))
+	baseH := &AuditHelpers{Verify: true, Panel: make([]PanelCheck, runnerBaselineCheckCount())}
+	expPanel := make([]PanelCheck, runnerBaselineCheckCount()+len(expandedPanelChecks))
 	expPanel[len(expPanel)-1].JudgePrompt = "Apply merge bar"
 	expH := &AuditHelpers{Verify: true, Panel: expPanel}
 	if baseH.extraTimeout() != helperRestSecs+helperVerifySecs+helperCombineSecs {
