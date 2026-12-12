@@ -85,3 +85,21 @@ func TestRecordedModelBeatsTheLaunchModel(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// WP-2334 binds a T3 start to its session by the branch the start made; that
+// binding counts too, with no kickoff consumed (production T3 sessions).
+func TestT3SessionBoundByItsStartBranchIsRankedByTheLaunchModel(t *testing.T) {
+	re := newRejectionEnv(t, "claude/haiku")
+	actor := re.session("", "")
+	re.launchedAs(actor.Session, "t3/claudeAgent/claude-opus-5-5", false)
+	re.exec(`UPDATE autopilot_steps SET next_branch = 'autopilot-xxx-381' WHERE id = 1`)
+	re.exec(`UPDATE agent_sessions SET branch = 'autopilot-xxx-381' WHERE id = ?`, actor.Session)
+	if err := re.reject(actor, 1, "a.go:1 holds the lock"); err != nil {
+		t.Fatalf("a branch-bound T3 session rejecting a Haiku finding: %v", err)
+	}
+	// Another branch than the start made: not trusted.
+	re.exec(`UPDATE agent_sessions SET branch = 'main' WHERE id = ?`, actor.Session)
+	if err := re.reject(actor, 1, "a.go:1"); !refusedUnknown(err) {
+		t.Fatalf("err = %v", err)
+	}
+}

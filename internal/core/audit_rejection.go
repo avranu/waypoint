@@ -251,15 +251,18 @@ func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort 
 // session whose own hooks never reported one (a T3 Code thread's Claude Code
 // sends none on SessionStart; WP-2335). Waypoint chose it, in the job input of
 // the step that started the session, so the session cannot claim it. Only a
-// step bound to the session by its consuming the step's own kickoff prompt
-// counts: bindOwnSessions also binds by a worktree session's run on the step's
-// task, which any session that takes that task could cause. The newest such
-// step wins. "" when there is none, or its model is not a concrete one.
+// step bound to the session by something the start itself made counts: the
+// session consumed the step's own kickoff prompt, or it began after the step
+// on the branch the T3 start created for it (WP-2334; T3 sessions are bound
+// this way). bindOwnSessions also binds by a worktree session's run on the
+// step's task, which any session that takes that task could cause. The newest
+// such step wins. "" when there is none, or its model is not a concrete one.
 func autopilotLaunchModel(ctx context.Context, q queryer, sessionID int64) (string, error) {
 	var input string
 	err := q.QueryRowContext(ctx, `SELECT j.input FROM autopilot_steps st JOIN runner_jobs j ON j.id = st.job_id
 		WHERE st.next_session = ?
-		  AND EXISTS (SELECT 1 FROM typed_prompts tp WHERE tp.session_id = st.next_session AND tp.kind = ? AND tp.consumed_at >= st.created_at)
+		  AND (EXISTS (SELECT 1 FROM typed_prompts tp WHERE tp.session_id = st.next_session AND tp.kind = ? AND tp.consumed_at >= st.created_at)
+		    OR st.next_branch != '' AND EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = st.next_session AND x.branch = st.next_branch AND x.started_at >= st.created_at))
 		ORDER BY st.id DESC LIMIT 1`, sessionID, TypedKickoff).Scan(&input)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
