@@ -26,7 +26,14 @@ const (
 // model and effort it ran as, and how that compared with the finder.
 type rejectionRecord struct {
 	model, effort, strength string
+	fromStart               bool // the model is the session's autopilot start's, not one it reported
 }
+
+// modelUnknownRefusal is the refusal of a rejection by a session whose model
+// Waypoint doesn't know, told apart so the caller can log it.
+type modelUnknownRefusal struct{ error }
+
+func (e *modelUnknownRefusal) Unwrap() error { return e.error }
 
 // rejectsOwnRound: the actor is the round's own job, or the session the
 // round was started for, rejecting findings of that round's audits. Those
@@ -274,6 +281,12 @@ func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort 
 // its model would be (neither is attested, WP-2246), so this is no weaker
 // than a model the session reports.
 //
+// Only Claude Code is ranked this way, by a start that ran Claude Code:
+// another harness reports its own model (WP-2228) and is locked as
+// model-unknown when it doesn't, and a Claude name started through one (as
+// t3/antigravity/claude-opus-5-5) says less about what the thread runs.
+// Whether a T3 thread runs the model its start named is not checked (WP-2344).
+//
 // Every qualifying start's model is returned, for the caller to take the
 // weakest as it does with the models a session reports. None when no step
 // qualifies or one of them has no concrete model, whichever is read first; a
@@ -285,6 +298,7 @@ func autopilotLaunchModels(ctx context.Context, q queryer, sessionID int64) ([]s
 	rows, err := q.QueryContext(ctx, `SELECT j.id, j.input FROM autopilot_steps st
 		JOIN runner_jobs j ON j.source = ? AND j.source_id = st.id AND j.kind = ?
 		WHERE st.next_session = ?
+		  AND EXISTS (SELECT 1 FROM agent_sessions c WHERE c.id = st.next_session AND c.cli IN ('', 'claude'))
 		  AND (EXISTS (SELECT 1 FROM typed_prompts tp WHERE tp.session_id = st.next_session AND tp.kind = ? AND tp.consumed_at >= st.created_at)
 		    OR st.next_branch != '' AND EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = st.next_session AND x.branch = st.next_branch AND x.started_at >= st.created_at))
 		ORDER BY j.id`,
@@ -306,10 +320,11 @@ func autopilotLaunchModels(ctx context.Context, q queryer, sessionID int64) ([]s
 			return nil, fmt.Errorf("autopilot start job %d's input: %w", job, err)
 		}
 		// No model (ParseAutopilotModel("") is the default, not this job's), a
-		// name that no longer parses (a provider since removed) or the tmux
-		// default, which names no model: the session's model is not known.
+		// name that no longer parses (a provider since removed), the tmux
+		// default, which names no model, or a start through another harness:
+		// the session's model is not known.
 		spec, err := ParseAutopilotModel(in.Model)
-		if strings.TrimSpace(in.Model) == "" || err != nil || spec.Model == "" {
+		if strings.TrimSpace(in.Model) == "" || err != nil || spec.Model == "" || spec.CLI != "claude" {
 			vague = true
 			continue
 		}
@@ -569,14 +584,18 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 					who = fmt.Sprintf("Waypoint doesn't rank %s, the model this session runs, so it can't", rejecter.Name)
 				}
 			}
-			return nil, kernel.Forbidden("%s reject %s, found by %s (%s): leave it for a stronger agent or a person (a medium or low one can be filed: wp audit mark %s confirmed --issue KEY)", who, id, finder, reason, id)
+			refusal := kernel.Forbidden("%s reject %s, found by %s (%s): leave it for a stronger agent or a person (a medium or low one can be filed: wp audit mark %s confirmed --issue KEY)", who, id, finder, reason, id)
+			if rejecter.Name == "" {
+				return nil, &modelUnknownRefusal{refusal}
+			}
+			return nil, refusal
 		}
 		if rejecterFromStart {
 			// Kept with the verdict so a rejection ranked by what autopilot
 			// started, not by what the session reported, can be told apart.
 			reason += "; the session reported no model, so this is the model of its autopilot start"
 		}
-		out[r] = rejectionRecord{model: rejecter.Name, effort: rejecter.Effort, strength: string(verdict) + ": " + reason}
+		out[r] = rejectionRecord{model: rejecter.Name, effort: rejecter.Effort, strength: string(verdict) + ": " + reason, fromStart: rejecterFromStart}
 	}
 	return out, nil
 }

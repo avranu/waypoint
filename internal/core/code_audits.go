@@ -3955,7 +3955,17 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		if state == "rejected" && asAgent {
 			var err error
 			if records, err = weighRejections(ctx, t, actor, evidence, allRefs); err != nil {
+				if unknown := (*modelUnknownRefusal)(nil); errors.As(err, &unknown) {
+					s.log.InfoContext(ctx, "rejection refused: session's model unknown", "session", actor.Session, "agent", actor.Agent, "findings", len(allRefs))
+				}
 				return err
+			}
+			// The start's model is Waypoint's own record, not the session's
+			// report: logged so such rankings can be counted (WP-2335).
+			for r, rec := range records {
+				if rec.fromStart {
+					s.log.InfoContext(ctx, "rejection ranked by its autopilot start", "session", actor.Session, "finding", fmt.Sprintf("%d.%d", r.audit, r.n), "model", rec.model, "verdict", rec.strength)
+				}
 			}
 		}
 		if state == "fixed" && asAgent {

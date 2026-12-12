@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -423,5 +424,53 @@ func TestHookStartedT3SessionIsRankedAndStaysRankedPastTheTypedPromptSweep(t *te
 	}
 	if err := re.reject(&actor, 2, "b.go:2 holds the lock"); err != nil {
 		t.Fatalf("a day after the kickoff: %v", err)
+	}
+}
+
+// The start's model stands in only for Claude Code, whose model the CLI
+// header never carries. Another harness reports its own model (WP-2228), so a
+// start through one, or a session of one, is not ranked by the start even
+// when the start names a Claude model (audit 4244.1).
+func TestLaunchModelIsOnlyForClaudeCodeSessions(t *testing.T) {
+	re := newRejectionEnv(t, "claude/haiku")
+	actor := re.session("", "")
+	re.launchedAs(actor.Session, "t3/antigravity/claude-opus-5-5", true)
+	if err := re.reject(actor, 1, "a.go:1"); !refusedUnknown(err) {
+		t.Fatalf("a start through Antigravity: err = %v", err)
+	}
+	re = newRejectionEnv(t, "claude/haiku")
+	actor = re.session("", "")
+	re.launchedAs(actor.Session, "t3/claudeAgent/claude-opus-5-5", true)
+	re.exec(`UPDATE agent_sessions SET cli = 'antigravity' WHERE id = ?`, actor.Session)
+	if err := re.reject(actor, 1, "a.go:1"); !refusedUnknown(err) {
+		t.Fatalf("an Antigravity session behind a Claude start: err = %v", err)
+	}
+	re.exec(`UPDATE agent_sessions SET cli = 'claude' WHERE id = ?`, actor.Session)
+	if err := re.reject(actor, 1, "a.go:1 holds the lock"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Both outcomes of a model-less session's rejection are logged, so they can
+// be counted (wp server log --grep): ranked by its start, and refused as
+// model-unknown (audit 4244.2).
+func TestLaunchModelRankingAndUnknownRefusalAreLogged(t *testing.T) {
+	re := newRejectionEnv(t, "claude/haiku")
+	logs := &lockedBuf{}
+	re.s.log = slog.New(slog.NewTextHandler(logs, nil))
+	unknown := re.session("", "")
+	if err := re.reject(unknown, 1, "a.go:1"); !refusedUnknown(err) {
+		t.Fatalf("err = %v", err)
+	}
+	if out := logs.String(); !strings.Contains(out, "rejection refused: session's model unknown") || strings.Contains(out, "ranked by its autopilot start") {
+		t.Fatalf("log after the refusal:\n%s", out)
+	}
+	actor := re.session("", "")
+	re.launchedAs(actor.Session, "t3/claudeAgent/claude-opus-5-5", true)
+	if err := re.reject(actor, 1, "a.go:1 holds the lock"); err != nil {
+		t.Fatal(err)
+	}
+	if out := logs.String(); !strings.Contains(out, "rejection ranked by its autopilot start") || !strings.Contains(out, "opus-5-5") {
+		t.Fatalf("log after the ranked rejection:\n%s", out)
 	}
 }
