@@ -18,7 +18,7 @@ const (
 
 // limitedVerifyEnv holds a pull request whose agent-marked fix waits on a
 // verifying follow-up audit, which is queued; the returned id is its audit.
-func limitedVerifyEnv(t *testing.T) (*babysitEnv, int64) {
+func limitedVerifyEnv(t *testing.T) (*bsEnv, int64) {
 	t.Helper()
 	be := newBabysitEnv(t)
 	be.runnerOnline()
@@ -49,7 +49,7 @@ func limitedVerifyEnv(t *testing.T) (*babysitEnv, int64) {
 }
 
 // endVerify ends audit id in status now and returns when.
-func (be *babysitEnv) endVerify(id int64, status string) time.Time {
+func (be *bsEnv) endVerify(id int64, status string) time.Time {
 	at := be.clockNow()
 	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, id))
 	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, status, at.UnixMilli(), id))
