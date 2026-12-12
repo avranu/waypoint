@@ -651,7 +651,7 @@ func TestVerifyingRetryBoundaryCapExhaustedMessageAndCouncilPreserved(t *testing
 	be.ci("8888888bbbb", CheckSuccess)
 
 	// Mark the queued verifying audit #2 as a council primary with target_family
-	// and a custom model chain, then end it as AuditLimited.
+	// and a custom model chain, then end it as AuditFailed.
 	secondID := be.auditID()
 	finishedAt := be.clockNow()
 	customModels := `[{"cli":"cursor","model":"grok-4.7-medium"}]`

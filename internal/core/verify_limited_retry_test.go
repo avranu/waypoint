@@ -101,7 +101,7 @@ func TestLimitedVerifyingAuditStopsAfterCapAndAsksAPerson(t *testing.T) {
 		t.Fatalf("started more than %d limited retries: %v", testLimitedCap, got)
 	}
 	reasons := be.reasons(7)
-	if !strings.Contains(reasons, fmt.Sprintf("failed after %d retries", testLimitedCap)) || !strings.Contains(reasons, "wp audit rerun") {
+	if !strings.Contains(reasons, fmt.Sprintf("ran out of model quota after %d retries", testLimitedCap)) || !strings.Contains(reasons, "wp audit rerun") {
 		t.Fatalf("hold after the cap = %q, want the ask for a person", reasons)
 	}
 	if b := be.babysit(); b.State != BabysitNeedsPerson {
@@ -162,10 +162,18 @@ func TestScheduledLimitedRetryNamesItsTime(t *testing.T) {
 	if !strings.Contains(reasons, "ran out of model quota") || !strings.Contains(reasons, want) {
 		t.Fatalf("scheduled-retry reason = %q, want it to say %q", reasons, want)
 	}
-	if strings.Contains(reasons, "have a person confirm") && !strings.Contains(reasons, want) {
-		t.Fatalf("reason still only asks a person: %q", reasons)
-	}
 	if b := be.babysit(); b.State != BabysitWatching || !strings.Contains(b.Wait, want) {
 		t.Fatalf("babysit = %s %q, want watching with %q", b.State, b.Wait, want)
+	}
+}
+
+// A retry that can never run (a fork head) mustn't be promised.
+func TestLimitedRetryNotPromisedForForkHead(t *testing.T) {
+	be, id := limitedVerifyEnv(t)
+	be.exec(`UPDATE pull_requests SET head_repo = 'someone/fork' WHERE id = (SELECT pr_id FROM code_audits WHERE id = ` + itoa64(id) + `)`)
+	at := be.endVerify(id, AuditLimited)
+	be.setClock(at.Add(time.Hour))
+	if r := be.reasons(7); strings.Contains(r, "Waypoint retries it") {
+		t.Fatalf("hold promises a retry that can't run: %q", r)
 	}
 }

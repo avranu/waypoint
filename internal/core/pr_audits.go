@@ -43,14 +43,16 @@ const (
 	// check, never the pull request's audit.
 	AuditCheck = "check"
 
-	// verifyAuditRetryCooldown is how long a failed or quota-limited verifying
-	// follow-up audit cools down before Waypoint retries it automatically while
-	// an agent-marked fix still holds the merge gate.
+	// verifyAuditRetryCooldown is how long a failed verifying follow-up audit
+	// cools down before Waypoint retries it automatically while an agent-marked
+	// fix still holds the merge gate (a quota-limited one waits
+	// verifyLimitedRetryAfter instead).
 	verifyAuditRetryCooldown = 30 * time.Minute
 	verifyAuditMaxRetries    = 2
 
 	// verifyLimitedRetryAfter is how long after a verifying follow-up audit
-	// ended limited (every model out of quota or cooling down) Waypoint tries
+	// ended limited (every model out of quota; an audit whose models were all
+	// merely busy ends failed and takes the fast path) Waypoint tries
 	// again: the audit records when the soonest model is back only in its
 	// error text, so this is a fixed wait, never shorter than
 	// verifyAuditRetryCooldown (WP-2337).
@@ -1210,8 +1212,10 @@ type verifyAuditState struct {
 // ensureVerifyingFollowUpAudit ensures a verifying follow-up audit is queued
 // when pr is held by an agent-marked fix on an earlier head. It works for
 // drafts, unarmed pull requests, and projects with AuditPRs off alike (WP-2274),
-// and retries a failed or quota-limited verifying audit on the current head
-// after verifyAuditRetryCooldown (up to verifyAuditMaxRetries retries).
+// and retries a failed verifying audit on the current head after
+// verifyAuditRetryCooldown (up to verifyAuditMaxRetries retries), a
+// quota-limited one after verifyLimitedRetryAfter (up to
+// verifyLimitedMaxRetries).
 // waiting reports that a qualifying verifying audit is now queued/running
 // within auditWaitMax; retryLater reports that a failed/limited attempt is
 // cooling down for automatic retry.
@@ -1369,10 +1373,11 @@ const verifySweepBatchMax = 20
 const verifySweepScanMax = 50
 
 // sweepVerifyingFollowUpAudits retries failed or quota-limited canonical PR
-// audits whose cooldown has elapsed, including on unarmed or draft PRs that
+// audits whose cooldown (verifyAuditRetryCooldown, or verifyLimitedRetryAfter
+// when limited) has elapsed, including on unarmed or draft PRs that
 // have no active babysit (called from CheckAudits). The query keeps only PRs
-// that could need one: the audit's recorded retries are below
-// verifyAuditMaxRetries and some finding on the PR was marked fixed. Each pass
+// that could need one: the audit's recorded retries are below its kind's cap
+// (verifyAuditMaxRetries, or verifyLimitedMaxRetries when limited) and some finding on the PR was marked fixed. Each pass
 // then checks at most verifySweepScanMax of them, resuming after the last PR
 // the previous pass checked (verifySweepAfter) and wrapping at the end, and
 // starts at most verifySweepBatchMax audits. A pass's work stays bounded however
@@ -1502,7 +1507,7 @@ func (s *Service) verifyRetryPlanFor(ctx context.Context, pr *PullRequest) (p ve
 	last := max(p.finishedAt, fail.lastAt)
 	if p.limited {
 		p.try, p.of = limitedRetries+1, verifyLimitedMaxRetries
-		p.exhausted = limitedRetries >= verifyLimitedMaxRetries || fail.count >= verifyAuditMaxRetries
+		p.exhausted = limitedRetries >= verifyLimitedMaxRetries || fail.count >= verifyLimitedMaxRetries
 		p.notBeforeMS = max(p.finishedAt+verifyLimitedRetryAfter.Milliseconds(), fail.lastAt+verifyAuditRetryCooldown.Milliseconds())
 		return p, true
 	}
@@ -1510,6 +1515,14 @@ func (s *Service) verifyRetryPlanFor(ctx context.Context, pr *PullRequest) (p ve
 	p.exhausted = fast >= verifyAuditMaxRetries
 	p.notBeforeMS = last + verifyAuditRetryCooldown.Milliseconds()
 	return p, true
+}
+
+// verifyEndedWhy says how an exhausted verifying audit ended.
+func verifyEndedWhy(limited bool) string {
+	if limited {
+		return "ran out of model quota"
+	}
+	return "failed"
 }
 
 // scheduledNote says in plain words that the retry is scheduled, and when.
@@ -1526,17 +1539,37 @@ func (p verifyRetryPlan) scheduledNote() string {
 // pr.HeadSHA has ended failed/limited with no automatic retry left, and how
 // many retries were made.
 func (s *Service) verifyingAuditRetriesExhausted(ctx context.Context, pr *PullRequest) (failedID int64, totalRetries int, ok bool) {
+	failedID, totalRetries, _, ok = s.verifyingRetriesExhaustedWhy(ctx, pr)
+	return failedID, totalRetries, ok
+}
+
+// verifyingRetriesExhaustedWhy is verifyingAuditRetriesExhausted that also
+// says whether the audit ended out of model quota.
+func (s *Service) verifyingRetriesExhaustedWhy(ctx context.Context, pr *PullRequest) (failedID int64, totalRetries int, limited, ok bool) {
 	p, found := s.verifyRetryPlanFor(ctx, pr)
 	if !found || !p.exhausted {
-		return 0, 0, false
+		return 0, 0, false, false
 	}
-	return p.auditID, p.retries, true
+	return p.auditID, p.retries, p.limited, true
+}
+
+// verifyRetryPossible reports whether retryFailedVerifyingAudit could ever
+// start a retry for pr: not a fork head, an active project, a babysit owner.
+func (s *Service) verifyRetryPossible(ctx context.Context, pr *PullRequest) bool {
+	if pr.headRepo != "" && !strings.EqualFold(pr.headRepo, pr.Repo) {
+		return false
+	}
+	if active, err := s.projectActiveForPR(ctx, pr); err != nil || !active {
+		return false
+	}
+	owner, err := s.babysitOwnerErr(ctx, pr)
+	return err == nil && owner != 0
 }
 
 // verifyingRetryNote is the plan's scheduled note when a retry is still to
 // come for pr, or "".
 func (s *Service) verifyingRetryNote(ctx context.Context, pr *PullRequest) string {
-	if p, ok := s.verifyRetryPlanFor(ctx, pr); ok && !p.exhausted {
+	if p, ok := s.verifyRetryPlanFor(ctx, pr); ok && !p.exhausted && s.verifyRetryPossible(ctx, pr) {
 		return p.scheduledNote()
 	}
 	return ""
@@ -1545,7 +1578,8 @@ func (s *Service) verifyingRetryNote(ctx context.Context, pr *PullRequest) strin
 // retryFailedVerifyingAudit retries a failed or quota-limited canonical
 // pr-audit on pr.HeadSHA when an earlier audit's agent-marked fix still waits
 // for verification (even when AuditPRs is off, WP-2274), bounded by
-// verifyAuditRetryCooldown and verifyAuditMaxRetries. When a qualifying
+// verifyAuditRetryCooldown and verifyAuditMaxRetries (a quota-limited audit:
+// verifyLimitedRetryAfter and verifyLimitedMaxRetries). When a qualifying
 // verifying audit is still queued or running within auditWaitMax, it returns
 // waiting=true so babysitStep keeps watching instead of parking in needs_person.
 func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest, maxDecidedAt int64) verifyAuditState {
@@ -3047,9 +3081,9 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 			return nil, "", err
 		}
 		if len(unverified) > 0 {
-			if failedID, retries, exhausted := s.verifyingAuditRetriesExhausted(ctx, pr); exhausted {
-				held = append(held, fmt.Sprintf("audit #%d has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s); automatic follow-up audit #%d failed after %d retries: re-run with wp audit rerun %d, push a new commit, or have a person confirm",
-					a.id, len(unverified), plural(len(unverified)), strings.Join(unverified, ", "), failedID, retries, failedID))
+			if failedID, retries, limited, exhausted := s.verifyingRetriesExhaustedWhy(ctx, pr); exhausted {
+				held = append(held, fmt.Sprintf("audit #%d has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s); automatic follow-up audit #%d %s after %d retries: re-run with wp audit rerun %d, push a new commit, or have a person confirm",
+					a.id, len(unverified), plural(len(unverified)), strings.Join(unverified, ", "), failedID, verifyEndedWhy(limited), retries, failedID))
 			} else if note := s.verifyingRetryNote(ctx, pr); note != "" {
 				held = append(held, fmt.Sprintf("audit #%d has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s); %s: wait for it, push a new commit, or have a person confirm",
 					a.id, len(unverified), plural(len(unverified)), strings.Join(unverified, ", "), note))
@@ -3087,9 +3121,9 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 			return nil, "", err
 		}
 		if len(unverified) > 0 {
-			if failedID, retries, exhausted := s.verifyingAuditRetriesExhausted(ctx, pr); exhausted {
-				held = append(held, fmt.Sprintf("audit #%d, carried from the review before the pull request opened, has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s); automatic follow-up audit #%d failed after %d retries: re-run with wp audit rerun %d, push a new commit, or have a person confirm",
-					cid, len(unverified), plural(len(unverified)), strings.Join(unverified, ", "), failedID, retries, failedID))
+			if failedID, retries, limited, exhausted := s.verifyingRetriesExhaustedWhy(ctx, pr); exhausted {
+				held = append(held, fmt.Sprintf("audit #%d, carried from the review before the pull request opened, has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s); automatic follow-up audit #%d %s after %d retries: re-run with wp audit rerun %d, push a new commit, or have a person confirm",
+					cid, len(unverified), plural(len(unverified)), strings.Join(unverified, ", "), failedID, verifyEndedWhy(limited), retries, failedID))
 			} else if note := s.verifyingRetryNote(ctx, pr); note != "" {
 				held = append(held, fmt.Sprintf("audit #%d, carried from the review before the pull request opened, has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s); %s: wait for it, push a new commit, or have a person confirm",
 					cid, len(unverified), plural(len(unverified)), strings.Join(unverified, ", "), note))

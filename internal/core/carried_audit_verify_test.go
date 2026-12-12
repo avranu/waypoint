@@ -226,7 +226,7 @@ func TestVerifyingFollowUpAuditAutoQueuesAndRetriesWhenAuditPRsOff(t *testing.T)
 	}
 	verifyID := be.auditID()
 
-	// Simulate the verifying audit hitting quota (AuditLimited), then advance
+	// Simulate the verifying audit failing (AuditFailed), then advance
 	// past verifyAuditRetryCooldown: CheckAudits must retry even with AuditPRs=false!
 	fin := be.clockNow()
 	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, verifyID))
