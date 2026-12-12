@@ -1038,14 +1038,11 @@ func (s *Service) sessionOnlyQuotaSkip(ctx context.Context, g *reviewGate) (noti
 	}
 	now := s.now()
 	why, recheck := autopilotPaused(m, lim, now)
-	if !s.reviewPromptBlocked(ctx, nil, g.x, on, m, why) {
+	hold := s.reviewQuotaHold(ctx, nil, g.x, on, m, why, recheck)
+	if !hold.long(now) {
 		return "", ""
 	}
-	recheck = s.reviewBlockClearAt(ctx, nil, g.x, on, m, why, recheck)
-	if isRunawayPause(pauseReason(why)) || recheck.IsZero() || recheck.Sub(now) <= maxReviewQuotaWait {
-		return "", ""
-	}
-	clearStr := formatClearAt(now, recheck)
+	clearStr := formatClearAt(now, hold.until)
 	skipWhy = fmt.Sprintf("a usage limit held the session (%s; clears at %s)", why, clearStr)
 	notice = fmt.Sprintf("A usage limit holds this session (%s; clears at %s), so %s is submitted to ship now without an in-session adversarial review; Waypoint handles CI and the review gate from here, and it opens unarmed for a person to arm or merge, as any unreviewed release does.", why, clearStr, g.label())
 	return notice, skipWhy

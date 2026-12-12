@@ -177,6 +177,54 @@ func TestAutopilotOwnedSessionLongQuotaPauseReleasesAndCarriesFindings(t *testin
 	}
 }
 
+// A release on a long quota pause that can't be written leaves the round
+// pending, and nothing ships around it: the step waits and tries again, and
+// releases it once the write goes through (c9858).
+func TestQuotaReleaseThatFailsToWriteDoesNotShip(t *testing.T) {
+	a, box, g := firstEnv(t)
+	now := a.clockNow()
+	a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 98.0, now.Add(3*24*time.Hour).UnixMilli(), "box")
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Release write fails", Agent: "claude"})
+	a.take(task.Key, SessionHint{})
+	if res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) { in.Head = "wp-release-fails"; in.Title = task.Title }); err != nil || res.Held == "" {
+		t.Fatalf("OpenPullRequest = %+v, %v", res, err)
+	}
+	a.stopWith("Waiting for review.")
+	roundID := a.step().reviewID.Int64
+	a.tick(61 * time.Second)
+	a.exec2(`CREATE TRIGGER no_release BEFORE UPDATE OF state ON work_log WHEN NEW.state = 'failed' BEGIN SELECT RAISE(ABORT, 'disk full'); END`)
+	a.endAudit(box, "done", "Missing bounds check")
+	a.tick(reviewAuditRecheck + time.Second)
+	a.s.Wait()
+	var state string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != RoundPending {
+		t.Fatalf("round state = %q after a failed release, want it still pending", state)
+	}
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("a pull request opened around a round still pending: created=%d", len(created))
+	}
+	if st := a.step(); st.state != StepWaiting {
+		t.Fatalf("step = %+v after a failed release, want it waiting to try again", st)
+	}
+
+	a.exec2(`DROP TRIGGER no_release`)
+	a.tick(autopilotRetry + time.Second)
+	a.s.Wait()
+	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != RoundFailed {
+		t.Fatalf("round state = %q once the write goes through, want it released", state)
+	}
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("PR not opened once the release was written: created=%d", len(created))
+	}
+}
+
 // sameRepoForge says a pull request it opens comes from its own repository,
 // which Merge automatically needs to know before it arms one.
 type sameRepoForge struct{ *shipForge }
