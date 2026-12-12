@@ -258,6 +258,7 @@ func (p *runnerProc) execAutopilotStartT3(ctx context.Context, run *jobRun, in a
 		}
 	}
 	base.Outcome = "started"
+	base.Branch = branch
 	if threadID != "" {
 		base.Detail = fmt.Sprintf("%s · thread %s", spec.Label, truncRunes(threadID, 12))
 	} else {

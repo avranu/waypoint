@@ -110,6 +110,18 @@ func releaseOwnTask(ctx context.Context, q interface {
 	return err
 }
 
+// bindT3BranchSQL binds a T3 start to the open session on the branch the
+// start made (WP-2334). Args: user, project, StepStarted, since.
+const bindT3BranchSQL = `UPDATE autopilot_steps SET next_session = (
+			SELECT x.id FROM agent_sessions x
+			WHERE x.user_id = autopilot_steps.user_id AND x.branch = autopilot_steps.next_branch AND x.ended_at IS NULL
+			  AND x.started_at >= autopilot_steps.created_at
+			  AND (x.issue_id IS NULL OR x.issue_id = autopilot_steps.next_issue)
+			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id)
+			ORDER BY x.id LIMIT 1),
+			next_session_at = coalesce(next_session_at, updated_at)
+		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_branch != '' AND next_issue IS NOT NULL AND updated_at > ?`
+
 // bindOwnSessions fills in the session of a start whose session Waypoint
 // hadn't heard of when its job finished: the first run on its task since, or
 // (for prestarted T3 sessions) the first worktree session that consumed an
@@ -142,6 +154,14 @@ func (s *Service) bindOwnSessions(ctx context.Context, userID, projectID, now in
 			next_session_at = coalesce(next_session_at, updated_at)
 		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_issue IS NOT NULL AND updated_at > ?`,
 		TypedKickoff, userID, projectID, StepStarted, since); err != nil {
+		return err
+	}
+	// A T3 start reports the branch it made for its session (unique per start,
+	// t3BranchName). Its hooks carry that branch, and no other session can:
+	// the session must be the user's, begun after the step, still open, on
+	// that branch, and not bound to another step (WP-2334).
+	if _, err := s.db.W.ExecContext(ctx, bindT3BranchSQL,
+		userID, projectID, StepStarted, since); err != nil {
 		return err
 	}
 	if _, err := s.db.W.ExecContext(ctx, `UPDATE agent_runs SET session_id = (
@@ -408,8 +428,8 @@ func (s *Service) ownStartFinished(ctx context.Context, st *stepRow, job *Runner
 		if res.Warning != "" {
 			detail += " (" + res.Warning + ")"
 		}
-		_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET state = ?, reason = '', notified = '', detail = ?, next_session = ?, next_session_at = ?, attempts = 0, updated_at = ? WHERE id = ? AND state = ?`,
-			StepStarted, excerpt(detail, 300), next, now, now, st.id, StepStarting)
+		_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET state = ?, reason = '', notified = '', detail = ?, next_session = ?, next_session_at = ?, next_branch = ?, attempts = 0, updated_at = ? WHERE id = ? AND state = ?`,
+			StepStarted, excerpt(detail, 300), next, now, res.Branch, now, st.id, StepStarting)
 		if next.Valid {
 			project := sql.NullInt64{Int64: st.projectID, Valid: true}
 			if err := s.write(ctx, SystemActor(), func(t *tx) error {

@@ -66,6 +66,8 @@ type autopilotResult struct {
 	NewCLI  string `json:"new_cli_id,omitempty"`
 	Warning string `json:"warning,omitempty"`
 	Via     string `json:"via,omitempty"` // restart
+	// Branch: the branch a T3 start created for its session (WP-2334).
+	Branch string `json:"branch,omitempty"`
 	// Kept: worktrees that stayed because they still hold work, not reported
 	// before (WP-ADR57).
 	Kept []string `json:"kept,omitempty"`

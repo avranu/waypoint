@@ -550,11 +550,11 @@ func (s *Service) handsOnTasks(ctx context.Context, q queryer, userID, projectID
 		    AND st.next_issue = agent_runs.issue_id AND (
 		      st.state = ? AND st.session_id IS NOT ?
 		      OR st.state = ? AND st.next_session IS NULL
-		        AND (st.updated_at > ? OR x.typed_at IS NULL OR x.typed_at < st.updated_at)
-		        AND NOT EXISTS (SELECT 1 FROM agent_runs d WHERE d.issue_id = st.next_issue AND d.ended_at >= st.updated_at)))
+		        AND (st.updated_at > ? OR (`+unboundStartHeldSQL+`) OR x.typed_at IS NULL OR x.typed_at < st.updated_at)
+		        AND NOT EXISTS (SELECT 1 FROM agent_runs d WHERE d.issue_id = st.next_issue AND d.ended_at >= st.updated_at AND d.outcome != 'expired')))
 		GROUP BY x.id ORDER BY x.id`,
 		userID, projectID, notSession, now-sessionIdleAfter.Milliseconds(),
-		userID, projectID, StepStarting, notSession, StepStarted, now-HandoffReserve.Milliseconds())
+		userID, projectID, StepStarting, notSession, StepStarted, now-HandoffReserve.Milliseconds(), now-UnboundStartHold.Milliseconds())
 	if err != nil {
 		return nil, err
 	}
@@ -672,10 +672,10 @@ func (s *Service) autopilotRunning(ctx context.Context, q queryer, userID, proje
 	rows, err = q.QueryContext(ctx, `SELECT st.id, p.key || '-' || i.number FROM autopilot_steps st
 		JOIN issues i ON i.id = st.next_issue JOIN projects p ON p.id = i.project_id
 		WHERE st.user_id = ? AND st.project_id = ? AND st.state = ? AND st.next_session IS NULL
-		  AND (st.updated_at > ? OR EXISTS (SELECT 1 FROM agent_runs r JOIN agent_sessions y ON y.id = r.session_id
+		  AND (st.updated_at > ? OR (`+unboundStartHeldSQL+`) OR EXISTS (SELECT 1 FROM agent_runs r JOIN agent_sessions y ON y.id = r.session_id
 		    WHERE r.issue_id = st.next_issue AND r.ended_at IS NULL AND (y.typed_at IS NULL OR y.typed_at < st.updated_at)))
-		  AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.issue_id = st.next_issue AND r.ended_at >= st.updated_at)`,
-		userID, projectID, StepStarted, now-HandoffReserve.Milliseconds())
+		  AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.issue_id = st.next_issue AND r.ended_at >= st.updated_at AND r.outcome != 'expired')`,
+		userID, projectID, StepStarted, now-HandoffReserve.Milliseconds(), now-UnboundStartHold.Milliseconds())
 	if err != nil {
 		return nil, err
 	}

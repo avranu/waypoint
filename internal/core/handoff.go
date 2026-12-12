@@ -138,6 +138,9 @@ func (s *Service) reserve(ctx context.Context, t *tx, issueID int64, agent strin
 	if !s.agentCanTake(ctx, i, agent, now) {
 		return false, nil
 	}
+	if held, err := unboundStartHeld(ctx, t, issueID, now); err != nil || held {
+		return false, err
+	}
 	if done, err := finishedUnreturned(ctx, t, i); err != nil || done {
 		return false, err
 	}
@@ -284,4 +287,36 @@ func (s *Service) boundRemaining(ctx context.Context, q queryer, sessionID int64
 		}
 	}
 	return rem, nil
+}
+
+// UnboundStartHold is how long a start no session was bound to still holds
+// its task (WP-2334). Sessions here ran past the 2h claim lease, and a second
+// session on a task a live one works costs more than a late restart, so the
+// hold outlasts the lease by a wide margin. A bound session needs no timer:
+// the liveness guards (lapsedHolds, autopilotRunning) decide.
+const UnboundStartHold = 6 * time.Hour
+
+// unboundStartHeldSQL is true for the step st (autopilot_steps) while its
+// start holds the task with no session known for it: the step is the task's
+// latest, its start was reported under UnboundStartHold ago, and no session
+// is bound to it. The hold ends at once when the task leaves In Progress (a
+// person moved it back, released or deferred it), when a run on it ends
+// after the start (one that merely expired doesn't count: its session may
+// still be at work), or when a session's open run is on the task (the
+// liveness guards decide from then on). Its one argument is
+// now - UnboundStartHold, in ms.
+const unboundStartHeldSQL = `st.state = 'started' AND st.session_id IS NULL AND st.next_session IS NULL
+	AND st.updated_at > ?
+	AND EXISTS (SELECT 1 FROM issues hi JOIN statuses hs ON hs.id = hi.status_id WHERE hi.id = st.next_issue AND hs.category = 'in_progress')
+	AND NOT EXISTS (SELECT 1 FROM agent_runs hr WHERE hr.issue_id = st.next_issue AND hr.ended_at >= st.updated_at AND hr.outcome != 'expired')
+	AND NOT EXISTS (SELECT 1 FROM agent_runs hb WHERE hb.issue_id = st.next_issue AND hb.ended_at IS NULL AND hb.session_id IS NOT NULL)
+	AND NOT EXISTS (SELECT 1 FROM autopilot_steps later WHERE later.next_issue = st.next_issue AND later.id > st.id)`
+
+// unboundStartHeld: a start of autopilot's holds the issue and no session is
+// known for it, so another start must not take it.
+func unboundStartHeld(ctx context.Context, q queryer, issueID, now int64) (bool, error) {
+	var held bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM autopilot_steps st WHERE st.next_issue = ? AND `+unboundStartHeldSQL+`)`,
+		issueID, now-UnboundStartHold.Milliseconds()).Scan(&held)
+	return held, err
 }
