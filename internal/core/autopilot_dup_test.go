@@ -203,3 +203,16 @@ func TestUnboundStartReleasedByAPerson(t *testing.T) {
 		t.Fatalf("after the person moved it back: held %v, running %v", a.held(next.ID), a.running())
 	}
 }
+
+// A run that merely paused (the agent idle, waiting for its person) is not an
+// end of the start: the hold stays.
+func TestUnboundStartHoldSurvivesAPause(t *testing.T) {
+	a := newSweepEnv(t)
+	next := t3Start(a, "")
+	if _, err := a.s.db.W.Exec(`UPDATE agent_runs SET ended_at = ?, outcome = 'paused' WHERE issue_id = ? AND ended_at IS NULL`, a.clockNow().UnixMilli(), next.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !a.held(next.ID) {
+		t.Fatal("a paused run released the hold")
+	}
+}
