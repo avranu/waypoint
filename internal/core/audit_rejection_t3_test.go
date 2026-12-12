@@ -4,15 +4,17 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 // WP-2335: autopilot started the session as Claude Opus 5.5 in a T3 thread,
-// but Claude Code in T3 sends no model on SessionStart (the row is made by
-// SessionStart, whose snapshot has requested_model but no payload model), so
-// agent_sessions.model stayed empty and every rejection of a Haiku finding was
-// refused as "doesn't know which model". Waypoint chose that model: it is in
-// the autopilot start job's input, which the step bound to the session
-// (next_session, by the session consuming the step's kickoff prompt) points at.
+// and the session's row had no model, so every rejection of a Haiku finding
+// was refused as "doesn't know which model". For Claude Code a model reaches
+// the row only from the SessionStart that makes it or a model switch
+// (applySessionHook; the CLI header WP-2228 added is not read for claude,
+// EnsureCLISessionWithModel), and the T3 threads' rows got none. Waypoint
+// chose the model: it is in the autopilot start job's input, which the step
+// bound to the session (next_session) points at.
 
 // launchedAs binds session to autopilot step 1, whose start job launched it as
 // model; kickoff says whether the session consumed a kickoff prompt.
@@ -25,7 +27,7 @@ func (re *rejectionEnv) launchedAs(session int64, model string, kickoff bool) {
 	}
 }
 
-// launchStep is step id (created at 1), bound to session, with start job
+// launchStep is step id (created at 1), bound to session (0: to none), with start job
 // 900+id carrying input.
 func (re *rejectionEnv) launchStep(id, session int64, input string) {
 	re.t.Helper()
@@ -35,7 +37,7 @@ func (re *rejectionEnv) launchStep(id, session int64, input string) {
 	}
 	re.exec(`INSERT INTO runner_jobs(id, owner_id, kind, input, state, timeout, source, source_id, created_at) VALUES (?, ?, ?, ?, 'done', 60, ?, ?, 1)`,
 		900+id, re.admin.User.ID, JobAutopilotStart, input, autopilotSource, id)
-	re.exec(`INSERT INTO autopilot_steps(id, user_id, project_id, stop_at, state, due_at, job_id, next_session, next_session_at, created_at, updated_at) VALUES (?, ?, ?, 1, ?, 1, ?, ?, 1, 1, 1)`,
+	re.exec(`INSERT INTO autopilot_steps(id, user_id, project_id, stop_at, state, due_at, job_id, next_session, next_session_at, created_at, updated_at) VALUES (?, ?, ?, 1, ?, 1, ?, nullif(?, 0), 1, 1, 1)`,
 		id, re.admin.User.ID, project, StepStarted, 900+id, session)
 }
 
@@ -66,27 +68,45 @@ func TestSessionWithNoStepAndNoModelStaysRefused(t *testing.T) {
 	}
 }
 
-// A step that names the session with neither a kickoff the session consumed
-// nor the start's branch proves nothing (bindOwnSessions also binds by a run
-// on the step's task, which any session that takes the task could cause).
-func TestStepBindingWithoutTheKickoffIsNotTrusted(t *testing.T) {
+// A step the sweep bound to the session by a run on the step's task proves
+// nothing by itself (any session that takes the task could cause it), nor
+// does a kickoff handed to the session that it has not consumed. Once the
+// session consumes the kickoff it is the one autopilot started.
+func TestRunBindingAloneIsNotTrustedUntilTheKickoffIsConsumed(t *testing.T) {
 	re := newRejectionEnv(t, "claude/haiku")
 	actor := re.session("", "")
 	re.launchedAs(actor.Session, "t3/claudeAgent/claude-opus-5-5", false)
-	// The run on the step's task that the run binding goes by.
+	var project int64
 	var key string
-	if err := re.s.db.R.QueryRow(`SELECT key FROM projects LIMIT 1`).Scan(&key); err != nil {
+	if err := re.s.db.R.QueryRow(`SELECT id, key FROM projects LIMIT 1`).Scan(&project, &key); err != nil {
 		t.Fatal(err)
 	}
 	task, err := re.s.CreateIssue(re.ctx, re.admin, IssueInput{Project: key, Title: "The task autopilot started"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	re.exec(`UPDATE autopilot_steps SET next_issue = ? WHERE id = 1`, task.ID)
+	// The sweep's run binding, not a hand-written next_session.
+	re.exec(`UPDATE autopilot_steps SET next_session = NULL, next_session_at = NULL, next_issue = ?, project_id = ? WHERE id = 1`, task.ID, project)
 	re.exec(`UPDATE agent_sessions SET worktree = 1 WHERE id = ?`, actor.Session)
 	re.exec(`INSERT INTO agent_runs(issue_id, agent, user_id, started_at, session_id) VALUES (?, 'claude', ?, 6, ?)`, task.ID, re.admin.User.ID, actor.Session)
+	if err := re.s.bindOwnSessions(re.ctx, re.admin.User.ID, project, 10); err != nil {
+		t.Fatal(err)
+	}
+	var bound int64
+	if err := re.s.db.R.QueryRow(`SELECT coalesce(next_session, 0) FROM autopilot_steps WHERE id = 1`).Scan(&bound); err != nil || bound != actor.Session {
+		t.Fatalf("the run binding named session %d, want %d (%v)", bound, actor.Session, err)
+	}
 	if err := re.reject(actor, 1, "a.go:1"); !refusedUnknown(err) {
-		t.Fatalf("err = %v", err)
+		t.Fatalf("bound by a run alone: err = %v", err)
+	}
+	far := re.clockNow().Add(time.Hour).UnixMilli()
+	re.exec(`INSERT INTO typed_prompts(session_id, hash, kind, created_at, expires_at) VALUES (?, 'h', ?, 1, ?)`, actor.Session, TypedKickoff, far)
+	if err := re.reject(actor, 1, "a.go:1"); !refusedUnknown(err) {
+		t.Fatalf("with a kickoff it has not consumed: err = %v", err)
+	}
+	re.exec(`UPDATE typed_prompts SET consumed_at = 2 WHERE session_id = ?`, actor.Session)
+	if err := re.reject(actor, 1, "a.go:1 holds the lock"); err != nil {
+		t.Fatalf("after it consumed the kickoff: %v", err)
 	}
 }
 
@@ -96,7 +116,8 @@ func TestLaunchModelLookupFailureIsAnError(t *testing.T) {
 	actor := re.session("", "")
 	re.launchedAs(actor.Session, "t3/claudeAgent/claude-opus-5-5", true)
 	re.exec(`ALTER TABLE typed_prompts RENAME TO typed_prompts_gone`)
-	if err := re.reject(actor, 1, "a.go:1"); err == nil || refusedUnknown(err) {
+	err := re.reject(actor, 1, "a.go:1")
+	if err == nil || refusedUnknown(err) || !strings.Contains(err.Error(), "autopilot launch model") || !strings.Contains(err.Error(), "typed_prompts") {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -122,6 +143,35 @@ func TestRecordedModelBeatsTheLaunchModel(t *testing.T) {
 	re.launchedAs(actor.Session, "t3/claudeAgent/claude-opus-5-5", true)
 	if err := re.reject(actor, 1, "a.go:1"); err == nil || !strings.Contains(err.Error(), "haiku") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// A model the session reported is not labelled as the start's, though a step
+// with a start job is behind it.
+func TestRecordedModelVerdictIsNotLabelledAsTheStarts(t *testing.T) {
+	re := newRejectionEnv(t, "claude/haiku")
+	actor := re.session("claude-sonnet-5-5", "")
+	re.launchedAs(actor.Session, "t3/claudeAgent/claude-opus-5-5", true)
+	if err := re.reject(actor, 1, "a.go:1 holds the lock"); err != nil {
+		t.Fatal(err)
+	}
+	if f := re.finding(1); !strings.Contains(f.DecidedModel, "sonnet") || strings.Contains(f.DecidedStrength, "autopilot start") {
+		t.Fatalf("decided as %q, %q", f.DecidedModel, f.DecidedStrength)
+	}
+}
+
+// requested_model in a snapshot is what the session's hook read from its own
+// process; it is not a candidate, so the start's model still decides.
+func TestRequestedModelInASnapshotIsNotTheSessionsModel(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	actor := re.session("", "")
+	re.launchedAs(actor.Session, "t3/claudeAgent/claude-opus-5-5", true)
+	re.exec(`INSERT INTO session_snapshots(session_id, at, trigger_event, requested_model) VALUES (?, 7, 'SessionStart', 'claude-haiku-5-5')`, actor.Session)
+	if err := re.reject(actor, 1, "a.go:1 holds the lock"); err != nil {
+		t.Fatalf("Opus start, Haiku requested_model, Sonnet finding: %v", err)
+	}
+	if f := re.finding(1); !strings.Contains(f.DecidedModel, "opus-5-5") {
+		t.Fatalf("decided as %q", f.DecidedModel)
 	}
 }
 
@@ -280,5 +330,98 @@ func TestSessionTheSweepBindsByBranchCanReject(t *testing.T) {
 	}
 	if err := re.reject(actor, 1, "a.go:1 holds the lock"); err != nil {
 		t.Fatalf("after the sweep bound it: %v", err)
+	}
+}
+
+// Whichever of two qualifying start jobs is read first, one whose input is
+// not JSON is an error and one without a model leaves the session unranked
+// (audit 4241.9).
+func TestSeveralStartsDoNotDependOnTheirOrder(t *testing.T) {
+	none, _ := json.Marshal(AutopilotJob{Key: "XXX-381", Step: 1})
+	opus, _ := json.Marshal(AutopilotJob{Key: "XXX-381", Model: "t3/claudeAgent/claude-opus-5-5", Step: 1})
+	for _, inputs := range [][2]string{{string(none), "{not json"}, {"{not json", string(none)}} {
+		re := newRejectionEnv(t, "claude/haiku")
+		actor := re.session("", "")
+		re.launchStep(1, actor.Session, inputs[0])
+		re.launchStep(2, actor.Session, inputs[1])
+		re.exec(`INSERT INTO typed_prompts(session_id, hash, kind, created_at, expires_at, consumed_at) VALUES (?, 'h', ?, 1, 9, 2)`, actor.Session, TypedKickoff)
+		if err := re.reject(actor, 1, "a.go:1"); err == nil || !strings.Contains(err.Error(), "autopilot start job") {
+			t.Fatalf("inputs %q: err = %v", inputs, err)
+		}
+	}
+	for _, inputs := range [][2]string{{string(none), string(opus)}, {string(opus), string(none)}} {
+		re := newRejectionEnv(t, "claude/haiku")
+		actor := re.session("", "")
+		re.launchStep(1, actor.Session, inputs[0])
+		re.launchStep(2, actor.Session, inputs[1])
+		re.exec(`INSERT INTO typed_prompts(session_id, hash, kind, created_at, expires_at, consumed_at) VALUES (?, 'h', ?, 1, 9, 2)`, actor.Session, TypedKickoff)
+		if err := re.reject(actor, 1, "a.go:1"); !refusedUnknown(err) {
+			t.Fatalf("inputs %q: err = %v", inputs, err)
+		}
+	}
+}
+
+// The whole path as production writes it (audit 4241.1, 4241.5): the runner
+// records the kickoff for a T3 start, a Claude Code session with no model
+// starts in a worktree and submits it, the sweep binds the step to it, and
+// its rejection is ranked by the start's model. The used-up kickoff is the
+// only record of that tie, so the typed-prompt sweep keeps it while a step
+// names the session: a session still rejecting a day later is still ranked.
+func TestHookStartedT3SessionIsRankedAndStaysRankedPastTheTypedPromptSweep(t *testing.T) {
+	re := newRejectionEnv(t, "claude/haiku")
+	var project int64
+	var key string
+	if err := re.s.db.R.QueryRow(`SELECT id, key FROM projects LIMIT 1`).Scan(&project, &key); err != nil {
+		t.Fatal(err)
+	}
+	task, err := re.s.CreateIssue(re.ctx, re.admin, IssueInput{Project: key, Title: "The task autopilot started"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := re.clockNow().UnixMilli()
+	input, _ := json.Marshal(AutopilotJob{Key: task.Key, Model: "t3/claudeAgent/claude-opus-5-5", Step: 1})
+	re.launchStep(1, 0, string(input))
+	re.exec(`UPDATE autopilot_steps SET next_session = NULL, next_session_at = NULL, state = ?, next_issue = ?, project_id = ?, created_at = ?, updated_at = ? WHERE id = 1`,
+		StepStarting, task.ID, project, now, now)
+	const prompt = "Waypoint autopilot kickoff for the task"
+	if err := re.s.AutopilotTyped(re.ctx, re.admin, 1, 901, "", prompt); err != nil {
+		t.Fatalf("AutopilotTyped: %v", err)
+	}
+	re.exec(`UPDATE autopilot_steps SET state = ? WHERE id = 1`, StepStarted)
+	// The prestarted run the T3 start's wp next made before the session existed.
+	re.exec(`INSERT INTO agent_runs(issue_id, agent, user_id, started_at, session_id) VALUES (?, 'claude', ?, ?, NULL)`, task.ID, re.admin.User.ID, now)
+	cwd := "/home/claude/.t3/worktrees/app/t3-1"
+	res, err := re.s.SessionHook(re.ctx, &Actor{User: re.admin.User, Agent: "claude"}, []HookEvent{
+		{Machine: "box", SessionID: "t3-claude-1", CLI: "claude", Event: "SessionStart", Source: "startup", Cwd: cwd, Worktree: true, At: now + 1000},
+		{Machine: "box", SessionID: "t3-claude-1", CLI: "claude", Event: "UserPromptSubmit", Prompt: prompt, Cwd: cwd, Worktree: true, At: now + 2000},
+	})
+	if err != nil {
+		t.Fatalf("SessionHook: %v", err)
+	}
+	if err := re.s.bindOwnSessions(re.ctx, re.admin.User.ID, project, now+3000); err != nil {
+		t.Fatal(err)
+	}
+	actor := *re.admin
+	actor.Agent, actor.Session = "claude", res.Session
+	if err := re.reject(&actor, 1, "a.go:1 holds the lock"); err != nil {
+		t.Fatalf("the session the hooks and the sweep bound: %v", err)
+	}
+	if f := re.finding(1); !strings.Contains(f.DecidedStrength, "autopilot start") {
+		t.Fatalf("decided as %q", f.DecidedStrength)
+	}
+	// A used-up kickoff of a session no step names goes with the rest.
+	stray := re.session("", "")
+	re.exec(`INSERT INTO typed_prompts(session_id, hash, kind, created_at, expires_at, consumed_at) VALUES (?, 'h2', ?, ?, ?, ?)`, stray.Session, TypedKickoff, now, now, now)
+	re.setClock(re.clockNow().Add(HookOutboxMaxAge + time.Hour))
+	re.s.sweepTypedPrompts(re.ctx)
+	var kept, strays int
+	if err := re.s.db.R.QueryRow(`SELECT count(*) FILTER (WHERE session_id = ?), count(*) FILTER (WHERE session_id = ?) FROM typed_prompts`, res.Session, stray.Session).Scan(&kept, &strays); err != nil {
+		t.Fatal(err)
+	}
+	if kept != 1 || strays != 0 {
+		t.Fatalf("after the sweep: %d of the bound session's kickoffs, %d of the stray's; want 1 and 0", kept, strays)
+	}
+	if err := re.reject(&actor, 2, "b.go:2 holds the lock"); err != nil {
+		t.Fatalf("a day after the kickoff: %v", err)
 	}
 }

@@ -247,69 +247,81 @@ func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort 
 	return strings.TrimSpace(in.Model), strings.TrimSpace(in.Effort), nil
 }
 
-// autopilotLaunchModel is the model autopilot started the session with, for a
-// session whose own hooks never reported one (a T3 Code thread's Claude Code
-// sends none on SessionStart; WP-2335). Waypoint chose it: it is in the input
-// of the step's start job, found by the job's kind and source because the
-// step's job_id moves on to later jobs that carry no model. requested_model
-// in the session's snapshots is not used: it is what the session's own hook
-// read from the claude process's arguments, and nothing shows a T3 thread's
-// process is given one.
+// autopilotLaunchModels are the models autopilot started the session with, for
+// a session with no model recorded (WP-2335). For Claude Code a model reaches
+// the session's row only from the SessionStart that makes it or a model
+// switch (applySessionHook): the CLI header WP-2228 added is not read for
+// claude (EnsureCLISessionWithModel), and the T3 Code threads autopilot
+// started had none. Waypoint chose the model: it is in the input of the
+// step's start job, found by the job's kind and source because the step's
+// job_id moves on to later jobs that carry no model. A restart is one: it
+// starts Claude Code anew in the step's tmux pane and names that session, so
+// if that one reported no model either it too is ranked by the step's start
+// (whether a restart keeps the start's model is not checked, WP-2344).
+// requested_model in the session's snapshots is not used: it is what the
+// session's own hook read from the claude process's arguments, and nothing
+// shows a T3 thread's process is given one.
 //
-// A step counts only when it names the session (next_session, which only
-// bindOwnSessions and a start's result set) and something the start made ties
-// the two: the session consumed a kickoff prompt no earlier than the step
-// began (typed_prompts records no step, so this is as close as it gets), or
-// it began no earlier than the step on the branch the T3 start created
-// (WP-2334; T3 sessions are bound this way). bindOwnSessions also binds by a
-// run on the step's task, which any session that takes the task could cause,
-// so that alone is not enough. The branch and the kickoff are reported by the
-// session's own wp, as its model would be (neither is attested, WP-2246), so
-// this is no weaker than a model the session reports.
+// A step counts only when it names the session (next_session, set by a
+// start's or a restart's result and by bindOwnSessions) and something the
+// start made ties the two: the session consumed a kickoff prompt no earlier
+// than the step began (typed_prompts records no step, so this is as close as
+// it gets; sweepTypedPrompts keeps that record while a step names the
+// session), or it began no earlier than the step on the branch the T3 start
+// created (WP-2334). bindOwnSessions also binds by a run on the step's task,
+// which any session that takes the task could cause, so that alone is not
+// enough. The branch and the kickoff are reported by the session's own wp, as
+// its model would be (neither is attested, WP-2246), so this is no weaker
+// than a model the session reports.
 //
-// When several steps qualify the weakest start model counts, as with the
-// models a session reports. "" when no step qualifies or one of them has no
-// concrete model.
-func autopilotLaunchModel(ctx context.Context, q queryer, sessionID int64) (string, error) {
+// Every qualifying start's model is returned, for the caller to take the
+// weakest as it does with the models a session reports. None when no step
+// qualifies or one of them has no concrete model, whichever is read first; a
+// start whose input can't be read is an error.
+func autopilotLaunchModels(ctx context.Context, q queryer, sessionID int64) ([]string, error) {
+	fail := func(err error) ([]string, error) {
+		return nil, fmt.Errorf("autopilot launch model of session %d: %w", sessionID, err)
+	}
 	rows, err := q.QueryContext(ctx, `SELECT j.id, j.input FROM autopilot_steps st
 		JOIN runner_jobs j ON j.source = ? AND j.source_id = st.id AND j.kind = ?
 		WHERE st.next_session = ?
 		  AND (EXISTS (SELECT 1 FROM typed_prompts tp WHERE tp.session_id = st.next_session AND tp.kind = ? AND tp.consumed_at >= st.created_at)
-		    OR st.next_branch != '' AND EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = st.next_session AND x.branch = st.next_branch AND x.started_at >= st.created_at))`,
+		    OR st.next_branch != '' AND EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = st.next_session AND x.branch = st.next_branch AND x.started_at >= st.created_at))
+		ORDER BY j.id`,
 		autopilotSource, JobAutopilotStart, sessionID, TypedKickoff)
 	if err != nil {
-		return "", err
+		return fail(err)
 	}
 	defer func() { _ = rows.Close() }()
-	var weakest *strength.Model
+	var models []string
+	vague := false
 	for rows.Next() {
 		var job int64
 		var input string
 		if err := rows.Scan(&job, &input); err != nil {
-			return "", err
+			return fail(err)
 		}
 		var in struct{ Model string }
 		if err := json.Unmarshal([]byte(input), &in); err != nil {
-			return "", fmt.Errorf("autopilot start job %d's input: %w", job, err)
+			return nil, fmt.Errorf("autopilot start job %d's input: %w", job, err)
 		}
-		if strings.TrimSpace(in.Model) == "" {
-			return "", nil // ParseAutopilotModel("") is the default model, not this job's
-		}
-		// A name that no longer parses (a provider since removed) or the tmux
-		// default, which names no model, ranks nothing.
+		// No model (ParseAutopilotModel("") is the default, not this job's), a
+		// name that no longer parses (a provider since removed) or the tmux
+		// default, which names no model: the session's model is not known.
 		spec, err := ParseAutopilotModel(in.Model)
-		if err != nil || spec.Model == "" {
-			return "", nil
+		if strings.TrimSpace(in.Model) == "" || err != nil || spec.Model == "" {
+			vague = true
+			continue
 		}
-		m := currentVersion(strength.Parse(spec.Model, ""))
-		if weakest == nil || weakerRejecter(m, *weakest) {
-			weakest = &m
-		}
+		models = append(models, spec.Model)
 	}
-	if err := rows.Err(); err != nil || weakest == nil {
-		return "", err
+	if err := rows.Err(); err != nil {
+		return fail(err)
 	}
-	return weakest.Name, nil
+	if vague {
+		return nil, nil
+	}
+	return models, nil
 }
 
 // rejecterModel is the model and effort the actor runs as: a runner job's own
@@ -317,7 +329,7 @@ func autopilotLaunchModel(ctx context.Context, q queryer, sessionID int64) (stri
 // and effort recorded for the session across agent_sessions, session_observed
 // and session_snapshots so a session cannot spoof a stronger model via hooks
 // before rejecting findings (WP-2036). fromStart says the model is none of
-// those but the one autopilot started the session with (autopilotLaunchModel).
+// those but the one autopilot started the session with (autopilotLaunchModels).
 func rejecterModel(ctx context.Context, q queryer, actor *Actor) (m strength.Model, fromStart bool, err error) {
 	var model, effort string
 	if actor.RunnerJob != 0 {
@@ -380,6 +392,12 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (m strength.Mod
 				return strength.Model{}, false, err
 			}
 			_ = rows.Close()
+			if len(candidates) == 0 {
+				if candidates, err = autopilotLaunchModels(ctx, q, actor.Session); err != nil {
+					return strength.Model{}, false, err
+				}
+				fromStart = len(candidates) > 0
+			}
 			if len(candidates) > 0 {
 				weakest := currentVersion(strength.Parse(candidates[0], ""))
 				for _, c := range candidates[1:] {
@@ -389,10 +407,6 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (m strength.Mod
 					}
 				}
 				model = weakest.Name
-			} else if m, err := autopilotLaunchModel(ctx, q, actor.Session); err != nil {
-				return strength.Model{}, false, err
-			} else {
-				model, fromStart = m, m != ""
 			}
 		}
 		if effort == "" {
