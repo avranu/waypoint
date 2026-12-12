@@ -474,3 +474,16 @@ func TestLaunchModelRankingAndUnknownRefusalAreLogged(t *testing.T) {
 		t.Fatalf("log after the ranked rejection:\n%s", out)
 	}
 }
+
+// A step that moves a finished session on to its next task (session_id set)
+// can restart it, naming the new session; no start made that one, so a start
+// job is no word on its model even if one carried the step's id (audit 4245.1).
+func TestRestartedSessionOfAMoveOnStepIsNotRankedByAStart(t *testing.T) {
+	re := newRejectionEnv(t, "claude/haiku")
+	finished, actor := re.session("claude-opus-5-5", ""), re.session("", "")
+	re.launchedAs(actor.Session, "t3/claudeAgent/claude-opus-5-5", true)
+	re.exec(`UPDATE autopilot_steps SET session_id = ? WHERE id = 1`, finished.Session)
+	if err := re.reject(actor, 1, "a.go:1"); !refusedUnknown(err) {
+		t.Fatalf("err = %v", err)
+	}
+}

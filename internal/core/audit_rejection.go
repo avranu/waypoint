@@ -261,16 +261,16 @@ func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort 
 // claude (EnsureCLISessionWithModel), and the T3 Code threads autopilot
 // started had none. Waypoint chose the model: it is in the input of the
 // step's start job, found by the job's kind and source because the step's
-// job_id moves on to later jobs that carry no model. A restart is one: it
-// starts Claude Code anew in the step's tmux pane and names that session, so
-// if that one reported no model either it too is ranked by the step's start
-// (whether a restart keeps the start's model is not checked, WP-2344).
+// job_id moves on to later jobs that carry no model. Only a step that starts
+// a session of its own (session_id NULL) has a start job; a step that moves a
+// finished session on, and may restart it and name the new one, has none and
+// ranks nothing.
 // requested_model in the session's snapshots is not used: it is what the
 // session's own hook read from the claude process's arguments, and nothing
 // shows a T3 thread's process is given one.
 //
-// A step counts only when it names the session (next_session, set by a
-// start's or a restart's result and by bindOwnSessions) and something the
+// A step counts only when it names the session (next_session, set for such
+// a step by its start's result and by bindOwnSessions) and something the
 // start made ties the two: the session consumed a kickoff prompt no earlier
 // than the step began (typed_prompts records no step, so this is as close as
 // it gets; sweepTypedPrompts keeps that record while a step names the
@@ -297,7 +297,7 @@ func autopilotLaunchModels(ctx context.Context, q queryer, sessionID int64) ([]s
 	}
 	rows, err := q.QueryContext(ctx, `SELECT j.id, j.input FROM autopilot_steps st
 		JOIN runner_jobs j ON j.source = ? AND j.source_id = st.id AND j.kind = ?
-		WHERE st.next_session = ?
+		WHERE st.next_session = ? AND st.session_id IS NULL
 		  AND EXISTS (SELECT 1 FROM agent_sessions c WHERE c.id = st.next_session AND c.cli IN ('', 'claude'))
 		  AND (EXISTS (SELECT 1 FROM typed_prompts tp WHERE tp.session_id = st.next_session AND tp.kind = ? AND tp.consumed_at >= st.created_at)
 		    OR st.next_branch != '' AND EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = st.next_session AND x.branch = st.next_branch AND x.started_at >= st.created_at))
