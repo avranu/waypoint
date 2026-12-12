@@ -249,50 +249,82 @@ func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort 
 
 // autopilotLaunchModel is the model autopilot started the session with, for a
 // session whose own hooks never reported one (a T3 Code thread's Claude Code
-// sends none on SessionStart; WP-2335). Waypoint chose it, in the job input of
-// the step that started the session, so the session cannot claim it. Only a
-// step bound to the session by something the start itself made counts: the
-// session consumed the step's own kickoff prompt, or it began after the step
-// on the branch the T3 start created for it (WP-2334; T3 sessions are bound
-// this way). bindOwnSessions also binds by a worktree session's run on the
-// step's task, which any session that takes that task could cause. The newest
-// such step wins. "" when there is none, or its model is not a concrete one.
+// sends none on SessionStart; WP-2335). Waypoint chose it: it is in the input
+// of the step's start job, found by the job's kind and source because the
+// step's job_id moves on to later jobs that carry no model. requested_model
+// in the session's snapshots is not used: it is what the session's own hook
+// read from the claude process's arguments, and nothing shows a T3 thread's
+// process is given one.
+//
+// A step counts only when it names the session (next_session, which only
+// bindOwnSessions and a start's result set) and something the start made ties
+// the two: the session consumed a kickoff prompt no earlier than the step
+// began (typed_prompts records no step, so this is as close as it gets), or
+// it began no earlier than the step on the branch the T3 start created
+// (WP-2334; T3 sessions are bound this way). bindOwnSessions also binds by a
+// run on the step's task, which any session that takes the task could cause,
+// so that alone is not enough. The branch and the kickoff are reported by the
+// session's own wp, as its model would be (neither is attested, WP-2246), so
+// this is no weaker than a model the session reports.
+//
+// When several steps qualify the weakest start model counts, as with the
+// models a session reports. "" when no step qualifies or one of them has no
+// concrete model.
 func autopilotLaunchModel(ctx context.Context, q queryer, sessionID int64) (string, error) {
-	var input string
-	err := q.QueryRowContext(ctx, `SELECT j.input FROM autopilot_steps st JOIN runner_jobs j ON j.id = st.job_id
+	rows, err := q.QueryContext(ctx, `SELECT j.id, j.input FROM autopilot_steps st
+		JOIN runner_jobs j ON j.source = ? AND j.source_id = st.id AND j.kind = ?
 		WHERE st.next_session = ?
 		  AND (EXISTS (SELECT 1 FROM typed_prompts tp WHERE tp.session_id = st.next_session AND tp.kind = ? AND tp.consumed_at >= st.created_at)
-		    OR st.next_branch != '' AND EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = st.next_session AND x.branch = st.next_branch AND x.started_at >= st.created_at))
-		ORDER BY st.id DESC LIMIT 1`, sessionID, TypedKickoff).Scan(&input)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
-	}
+		    OR st.next_branch != '' AND EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = st.next_session AND x.branch = st.next_branch AND x.started_at >= st.created_at))`,
+		autopilotSource, JobAutopilotStart, sessionID, TypedKickoff)
 	if err != nil {
 		return "", err
 	}
-	var in struct{ Model string }
-	if json.Unmarshal([]byte(input), &in) != nil || strings.TrimSpace(in.Model) == "" {
-		return "", nil // ParseAutopilotModel("") is the default model, not this job's
+	defer func() { _ = rows.Close() }()
+	var weakest *strength.Model
+	for rows.Next() {
+		var job int64
+		var input string
+		if err := rows.Scan(&job, &input); err != nil {
+			return "", err
+		}
+		var in struct{ Model string }
+		if err := json.Unmarshal([]byte(input), &in); err != nil {
+			return "", fmt.Errorf("autopilot start job %d's input: %w", job, err)
+		}
+		if strings.TrimSpace(in.Model) == "" {
+			return "", nil // ParseAutopilotModel("") is the default model, not this job's
+		}
+		// A name that no longer parses (a provider since removed) or the tmux
+		// default, which names no model, ranks nothing.
+		spec, err := ParseAutopilotModel(in.Model)
+		if err != nil || spec.Model == "" {
+			return "", nil
+		}
+		m := currentVersion(strength.Parse(spec.Model, ""))
+		if weakest == nil || weakerRejecter(m, *weakest) {
+			weakest = &m
+		}
 	}
-	spec, err := ParseAutopilotModel(in.Model)
-	if err != nil {
-		return "", nil
+	if err := rows.Err(); err != nil || weakest == nil {
+		return "", err
 	}
-	return spec.Model, nil
+	return weakest.Name, nil
 }
 
 // rejecterModel is the model and effort the actor runs as: a runner job's own
 // input (direct or via agent_sessions.spawned_by_job), else the weakest model
 // and effort recorded for the session across agent_sessions, session_observed
 // and session_snapshots so a session cannot spoof a stronger model via hooks
-// before rejecting findings (WP-2036).
-func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model, error) {
+// before rejecting findings (WP-2036). fromStart says the model is none of
+// those but the one autopilot started the session with (autopilotLaunchModel).
+func rejecterModel(ctx context.Context, q queryer, actor *Actor) (m strength.Model, fromStart bool, err error) {
 	var model, effort string
 	if actor.RunnerJob != 0 {
 		var err error
 		model, effort, err = runnerJobModel(ctx, q, actor.RunnerJob)
 		if err != nil {
-			return strength.Model{}, err
+			return strength.Model{}, false, err
 		}
 	}
 	if actor.Session != 0 {
@@ -300,12 +332,12 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 		var spawnedBy sql.NullInt64
 		err := q.QueryRowContext(ctx, `SELECT model, spawned_by_job FROM agent_sessions WHERE id = ?`, actor.Session).Scan(&sessModel, &spawnedBy)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return strength.Model{}, err
+			return strength.Model{}, false, err
 		}
 		if spawnedBy.Valid && spawnedBy.Int64 != 0 && (model == "" || effort == "") {
 			jm, je, err := runnerJobModel(ctx, q, spawnedBy.Int64)
 			if err != nil {
-				return strength.Model{}, err
+				return strength.Model{}, false, err
 			}
 			if model == "" {
 				model = jm
@@ -319,7 +351,7 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 			// A non-Claude session that stopped before any model was known
 			// stays unknown, whatever was claimed for it later (WP-2228).
 			if locked, err = found(q.QueryRowContext(ctx, `SELECT 1 FROM session_observed WHERE session_id = ? AND kind = 'model_unknown' LIMIT 1`, actor.Session)); err != nil {
-				return strength.Model{}, err
+				return strength.Model{}, false, err
 			}
 		}
 		if model == "" && !locked {
@@ -331,13 +363,13 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 				UNION ALL
 				SELECT model FROM session_snapshots WHERE session_id = ? AND model IS NOT NULL AND model != ''`, actor.Session, actor.Session)
 			if err != nil {
-				return strength.Model{}, err
+				return strength.Model{}, false, err
 			}
 			for rows.Next() {
 				var m string
 				if err := rows.Scan(&m); err != nil {
 					_ = rows.Close()
-					return strength.Model{}, err
+					return strength.Model{}, false, err
 				}
 				if m = strings.TrimSpace(m); m != "" {
 					candidates = append(candidates, m)
@@ -345,7 +377,7 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 			}
 			if err := rows.Err(); err != nil {
 				_ = rows.Close()
-				return strength.Model{}, err
+				return strength.Model{}, false, err
 			}
 			_ = rows.Close()
 			if len(candidates) > 0 {
@@ -358,9 +390,9 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 				}
 				model = weakest.Name
 			} else if m, err := autopilotLaunchModel(ctx, q, actor.Session); err != nil {
-				return strength.Model{}, err
+				return strength.Model{}, false, err
 			} else {
-				model = m
+				model, fromStart = m, m != ""
 			}
 		}
 		if effort == "" {
@@ -368,14 +400,14 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 				UNION ALL
 				SELECT effort FROM session_snapshots WHERE session_id = ? AND effort IS NOT NULL AND effort != ''`, actor.Session, actor.Session)
 			if err != nil {
-				return strength.Model{}, err
+				return strength.Model{}, false, err
 			}
 			bestIdx := -1
 			for rows.Next() {
 				var e string
 				if err := rows.Scan(&e); err != nil {
 					_ = rows.Close()
-					return strength.Model{}, err
+					return strength.Model{}, false, err
 				}
 				e = strings.ToLower(strings.TrimSpace(e))
 				if idx := slices.Index(strength.Efforts, e); idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
@@ -385,7 +417,7 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 			}
 			if err := rows.Err(); err != nil {
 				_ = rows.Close()
-				return strength.Model{}, err
+				return strength.Model{}, false, err
 			}
 			_ = rows.Close()
 		}
@@ -401,7 +433,7 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 			}
 		}
 	}
-	return parsed, nil
+	return parsed, fromStart, nil
 }
 
 // auditTargetSHA returns the commit SHA an audit read (to_sha when recorded,
@@ -484,6 +516,7 @@ func (s *Service) weighFixes(ctx context.Context, q queryer, actor *Actor, refs 
 func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence string, refs []findingRef) (map[findingRef]rejectionRecord, error) {
 	out := map[findingRef]rejectionRecord{}
 	var rejecter *strength.Model
+	var rejecterFromStart bool
 	for _, r := range refs {
 		var key string
 		if err := q.QueryRowContext(ctx, `SELECT request_key FROM code_audits WHERE id = ?`, r.audit).Scan(&key); err != nil {
@@ -507,11 +540,11 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 			return nil, kernel.Invalid("rejecting a finding of a pull request you aren't working on takes evidence: wp audit mark %s rejected -m WHY --evidence \"the file and line, or the command output, that shows it\"", id)
 		}
 		if rejecter == nil {
-			m, err := rejecterModel(ctx, q, actor)
+			m, fromStart, err := rejecterModel(ctx, q, actor)
 			if err != nil {
 				return nil, err
 			}
-			rejecter = &m
+			rejecter, rejecterFromStart = &m, fromStart
 		}
 		verdict, reason := strength.Compare(*rejecter, finder)
 		if verdict == strength.Weaker {
@@ -523,6 +556,11 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 				}
 			}
 			return nil, kernel.Forbidden("%s reject %s, found by %s (%s): leave it for a stronger agent or a person (a medium or low one can be filed: wp audit mark %s confirmed --issue KEY)", who, id, finder, reason, id)
+		}
+		if rejecterFromStart {
+			// Kept with the verdict so a rejection ranked by what autopilot
+			// started, not by what the session reported, can be told apart.
+			reason += "; the session reported no model, so this is the model of its autopilot start"
 		}
 		out[r] = rejectionRecord{model: rejecter.Name, effort: rejecter.Effort, strength: string(verdict) + ": " + reason}
 	}
