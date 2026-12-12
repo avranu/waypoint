@@ -487,3 +487,24 @@ func TestRestartedSessionOfAMoveOnStepIsNotRankedByAStart(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// The ranking is logged when the verdict is kept, not when it was weighed: a
+// rejection that then fails leaves no line to count (audit 4246.3).
+func TestRolledBackRejectionIsNotLoggedAsRanked(t *testing.T) {
+	re := newRejectionEnv(t, "claude/haiku")
+	logs := &lockedBuf{}
+	re.s.log = slog.New(slog.NewTextHandler(logs, nil))
+	actor := re.session("", "")
+	re.launchedAs(actor.Session, "t3/claudeAgent/claude-opus-5-5", true)
+	// The second finding does not exist, so the update fails after the weighing.
+	_, err := re.s.MarkAuditFindings(re.ctx, actor, MarkFindings{IDs: []string{re.id(1), re.id(99)}, State: "rejected", Note: "wrong", Evidence: "a.go:1 holds the lock"})
+	if err == nil {
+		t.Fatal("rejecting a finding that does not exist succeeded")
+	}
+	if out := logs.String(); strings.Contains(out, "ranked by its autopilot start") {
+		t.Fatalf("a rolled-back rejection was logged as ranked (%v):\n%s", err, out)
+	}
+	if f := re.finding(1); f.DecidedStrength != "" {
+		t.Fatalf("finding 1 kept a verdict: %q", f.DecidedStrength)
+	}
+}
