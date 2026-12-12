@@ -247,6 +247,37 @@ func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort 
 	return strings.TrimSpace(in.Model), strings.TrimSpace(in.Effort), nil
 }
 
+// autopilotLaunchModel is the model autopilot started the session with, for a
+// session whose own hooks never reported one (a T3 Code thread's Claude Code
+// sends none on SessionStart; WP-2335). Waypoint chose it, in the job input of
+// the step that started the session, so the session cannot claim it. Only a
+// step bound to the session by its consuming the step's own kickoff prompt
+// counts: bindOwnSessions also binds by a worktree session's run on the step's
+// task, which any session that takes that task could cause. The newest such
+// step wins. "" when there is none, or its model is not a concrete one.
+func autopilotLaunchModel(ctx context.Context, q queryer, sessionID int64) (string, error) {
+	var input string
+	err := q.QueryRowContext(ctx, `SELECT j.input FROM autopilot_steps st JOIN runner_jobs j ON j.id = st.job_id
+		WHERE st.next_session = ?
+		  AND EXISTS (SELECT 1 FROM typed_prompts tp WHERE tp.session_id = st.next_session AND tp.kind = ? AND tp.consumed_at >= st.created_at)
+		ORDER BY st.id DESC LIMIT 1`, sessionID, TypedKickoff).Scan(&input)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var in struct{ Model string }
+	if json.Unmarshal([]byte(input), &in) != nil || strings.TrimSpace(in.Model) == "" {
+		return "", nil // ParseAutopilotModel("") is the default model, not this job's
+	}
+	spec, err := ParseAutopilotModel(in.Model)
+	if err != nil {
+		return "", nil
+	}
+	return spec.Model, nil
+}
+
 // rejecterModel is the model and effort the actor runs as: a runner job's own
 // input (direct or via agent_sessions.spawned_by_job), else the weakest model
 // and effort recorded for the session across agent_sessions, session_observed
@@ -323,6 +354,10 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 					}
 				}
 				model = weakest.Name
+			} else if m, err := autopilotLaunchModel(ctx, q, actor.Session); err != nil {
+				return strength.Model{}, err
+			} else {
+				model = m
 			}
 		}
 		if effort == "" {
