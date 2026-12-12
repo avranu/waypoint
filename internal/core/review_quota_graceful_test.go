@@ -369,10 +369,10 @@ func TestSessionOnlyReviewSkipsImmediatelyOnLongQuotaPause(t *testing.T) {
 	if !strings.Contains(res.Notice, "submitted to ship now") {
 		t.Fatalf("notice = %q, want honest immediate-ship notice", res.Notice)
 	}
-	// It ships as any release does (CI and the review gate): the missed
+	// It opens unarmed (declined for Merge on open): the missed
 	// review is recorded for the retrospective review (WP-1081), not held on.
-	if res.UnarmedReason != "" {
-		t.Fatalf("UnarmedReason = %q on a quota-skipped session-only PR, want none", res.UnarmedReason)
+	if !strings.Contains(res.UnarmedReason, "usage limit") {
+		t.Fatalf("UnarmedReason = %q on a quota-skipped session-only PR, want it declined for the usage limit", res.UnarmedReason)
 	}
 	if created, _, _, _ := g.snapshot(); len(created) != 1 {
 		t.Fatalf("PR not opened: created=%d", len(created))
