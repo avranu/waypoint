@@ -73,7 +73,30 @@ func TestStepBindingWithoutTheKickoffIsNotTrusted(t *testing.T) {
 	re := newRejectionEnv(t, "claude/haiku")
 	actor := re.session("", "")
 	re.launchedAs(actor.Session, "t3/claudeAgent/claude-opus-5-5", false)
+	// The run on the step's task that the run binding goes by.
+	var key string
+	if err := re.s.db.R.QueryRow(`SELECT key FROM projects LIMIT 1`).Scan(&key); err != nil {
+		t.Fatal(err)
+	}
+	task, err := re.s.CreateIssue(re.ctx, re.admin, IssueInput{Project: key, Title: "The task autopilot started"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	re.exec(`UPDATE autopilot_steps SET next_issue = ? WHERE id = 1`, task.ID)
+	re.exec(`UPDATE agent_sessions SET worktree = 1 WHERE id = ?`, actor.Session)
+	re.exec(`INSERT INTO agent_runs(issue_id, agent, user_id, started_at, session_id) VALUES (?, 'claude', ?, 6, ?)`, task.ID, re.admin.User.ID, actor.Session)
 	if err := re.reject(actor, 1, "a.go:1"); !refusedUnknown(err) {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// A lookup that fails is an error, not "no model": the refusal would hide it.
+func TestLaunchModelLookupFailureIsAnError(t *testing.T) {
+	re := newRejectionEnv(t, "claude/haiku")
+	actor := re.session("", "")
+	re.launchedAs(actor.Session, "t3/claudeAgent/claude-opus-5-5", true)
+	re.exec(`ALTER TABLE typed_prompts RENAME TO typed_prompts_gone`)
+	if err := re.reject(actor, 1, "a.go:1"); err == nil || refusedUnknown(err) {
 		t.Fatalf("err = %v", err)
 	}
 }
