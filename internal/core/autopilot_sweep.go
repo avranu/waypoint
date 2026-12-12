@@ -114,7 +114,7 @@ func releaseOwnTask(ctx context.Context, q interface {
 // start made (WP-2334). Args: user, project, StepStarted, since.
 const bindT3BranchSQL = `UPDATE autopilot_steps SET next_session = (
 			SELECT x.id FROM agent_sessions x
-			WHERE x.user_id = autopilot_steps.user_id AND x.branch = autopilot_steps.next_branch AND x.worktree = 1 AND x.ended_at IS NULL
+			WHERE x.user_id = autopilot_steps.user_id AND x.branch = autopilot_steps.next_branch AND x.ended_at IS NULL
 			  AND x.started_at >= autopilot_steps.created_at
 			  AND (x.issue_id IS NULL OR x.issue_id = autopilot_steps.next_issue)
 			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id)
