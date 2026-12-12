@@ -1555,22 +1555,25 @@ func (s *Service) verifyingRetriesExhaustedWhy(ctx context.Context, pr *PullRequ
 
 // verifyRetryPossible reports whether retryFailedVerifyingAudit could ever
 // start a retry for pr: not a fork head, an active project, a babysit owner.
-func (s *Service) verifyRetryPossible(ctx context.Context, pr *PullRequest) bool {
+func (s *Service) verifyRetryPossible(ctx context.Context, pr *PullRequest) (bool, error) {
 	if pr.headRepo != "" && !strings.EqualFold(pr.headRepo, pr.Repo) {
-		return false
+		return false, nil
 	}
-	if active, err := s.projectActiveForPR(ctx, pr); err != nil || !active {
-		return false
+	active, err := s.projectActiveForPR(ctx, pr)
+	if err != nil || !active {
+		return false, err
 	}
 	owner, err := s.babysitOwnerErr(ctx, pr)
-	return err == nil && owner != 0
+	return owner != 0, err
 }
 
 // verifyingRetryNote is the plan's scheduled note when a retry is still to
 // come for pr, or "".
 func (s *Service) verifyingRetryNote(ctx context.Context, pr *PullRequest) string {
-	if p, ok := s.verifyRetryPlanFor(ctx, pr); ok && !p.exhausted && s.verifyRetryPossible(ctx, pr) {
-		return p.scheduledNote()
+	if p, ok := s.verifyRetryPlanFor(ctx, pr); ok && !p.exhausted {
+		if can, err := s.verifyRetryPossible(ctx, pr); err == nil && can {
+			return p.scheduledNote()
+		}
 	}
 	return ""
 }
