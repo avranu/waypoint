@@ -230,7 +230,7 @@ func TestVerifyingFollowUpAuditAutoQueuesAndRetriesWhenAuditPRsOff(t *testing.T)
 	// past verifyAuditRetryCooldown: CheckAudits must retry even with AuditPRs=false!
 	fin := be.clockNow()
 	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, verifyID))
-	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditLimited, fin.UnixMilli(), verifyID))
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditFailed, fin.UnixMilli(), verifyID))
 	be.setClock(fin.Add(verifyAuditRetryCooldown))
 	be.s.CheckAudits(be.ctx)
 	be.s.Wait()

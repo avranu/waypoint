@@ -167,7 +167,7 @@ func TestFailedVerifyingFollowUpAuditRetriesAfterCooldown(t *testing.T) {
 	}
 	secondID := be.auditID()
 	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, secondID))
-	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditLimited, be.s.nowMS(), secondID))
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditFailed, be.s.nowMS(), secondID))
 
 	// Before cooldown elapses: no retry yet, and babysit watches (does not park).
 	be.step()
@@ -593,7 +593,7 @@ func TestVerifyingCooldownDoesNotBlockBabysitWorkOrHidePersonWaits(t *testing.T)
 		be.s.Wait()
 		secondID := be.auditID()
 		be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, secondID))
-		be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditLimited, be.s.nowMS(), secondID))
+		be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditFailed, be.s.nowMS(), secondID))
 		be.ci("8888888bbbb", ciState)
 		return be
 	}
@@ -657,7 +657,7 @@ func TestVerifyingRetryBoundaryCapExhaustedMessageAndCouncilPreserved(t *testing
 	customModels := `[{"cli":"cursor","model":"grok-4.7-medium"}]`
 	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, secondID))
 	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d, target_family = 'grok', models = '%s' WHERE id = %d`,
-		AuditLimited, finishedAt.UnixMilli(), customModels, secondID))
+		AuditFailed, finishedAt.UnixMilli(), customModels, secondID))
 
 	// Exact boundary -1ms: must NOT retry yet.
 	be.setClock(finishedAt.Add(verifyAuditRetryCooldown - time.Millisecond))
@@ -782,7 +782,7 @@ func TestCheckAuditsRetriesVerifyingFollowUpOnUnarmedDraftWithoutBabysit(t *test
 	secondID := be.auditID()
 	fin := be.clockNow()
 	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, secondID))
-	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditLimited, fin.UnixMilli(), secondID))
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditFailed, fin.UnixMilli(), secondID))
 	be.setClock(fin.Add(verifyAuditRetryCooldown))
 	be.s.CheckAudits(be.ctx)
 	if got := be.audits(); len(got) != 3 || !strings.Contains(got[2], "8888888bbbb") {
@@ -1028,7 +1028,7 @@ func TestVerifyingRetrySkipsForkAndOutsidePRs(t *testing.T) {
 			secondID := be.auditID()
 			fin := be.clockNow()
 			be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, secondID))
-			be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditLimited, fin.UnixMilli(), secondID))
+			be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditFailed, fin.UnixMilli(), secondID))
 			be.exec(tc.sql)
 
 			be.setClock(fin.Add(verifyAuditRetryCooldown + time.Minute))
