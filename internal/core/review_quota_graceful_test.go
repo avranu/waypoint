@@ -663,6 +663,49 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		}
 	})
 
+	t.Run("an off-Claude audit that can't be asked for leaves the running audit, not the reviewer", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		now := a.clockNow()
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 98.0, now.Add(3*24*time.Hour).UnixMilli(), "box")
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Slow high stakes, nothing to swap in", Agent: "claude", Priority: "urgent"})
+		a.finish(task.Key)
+		a.grokPR(task.ID, 7, "aaa")
+		a.stopWith("Shipped as #7.")
+		roundID := a.step().reviewID.Int64
+		a.exec2(`UPDATE agent_sessions SET model = 'claude-opus-5-5' WHERE id = ?`, a.session)
+		a.exec2(`INSERT INTO review_triage(round_id, issue_id, project_id, repo, head, rule, action, features, created_at)
+			VALUES (?, ?, ?, 'acme/app', 'aaa', 'floor:sensitive_path', 'review', '{"files":1,"added":40,"sensitive":["internal/auth/login.go"]}', 0)`,
+			roundID, task.ID, a.p.ID)
+		a.tick(61 * time.Second)
+		firstRA, _ := a.roundAuditRow(roundID)
+		if firstRA.id == 0 {
+			t.Fatal("primary audit did not start")
+		}
+		// Recent audits like it all failed, so it likely won't land in time,
+		// well before its patience; and the :other audit can't be asked for,
+		// the round having no open pull request left to audit.
+		for i := 0; i < reviewerMinRuns+2; i++ {
+			at := a.clockNow().Add(-time.Duration(i+2) * time.Hour)
+			a.exec2(`INSERT INTO runner_jobs(kind, owner_id, state, input, timeout, cli, created_at, started_at, finished_at)
+				VALUES (?, ?, 'failed', '{}', 2700, ?, ?, ?, ?)`, JobAudit, a.admin.User.ID, GatewayCLI, at.UnixMilli(), at.UnixMilli(), at.Add(time.Minute).UnixMilli())
+		}
+		a.exec2(`UPDATE pull_requests SET state = 'closed' WHERE number = 7`)
+		a.tick(5 * time.Minute)
+
+		ra, _ := a.roundAuditRow(roundID)
+		if ra.id != firstRA.id || ra.note != "" || ra.alt != "" {
+			t.Fatalf("round = %+v, want it still on its running audit #%d with no note", ra, firstRA.id)
+		}
+		var reviewers int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)+":sonnet").Scan(&reviewers); err != nil {
+			t.Fatal(err)
+		}
+		if reviewers != 0 {
+			t.Fatalf("a Claude reviewer started beside the running audit under the pause (%d)", reviewers)
+		}
+	})
+
 	t.Run("post-PR round stays paused under long week_max instead of failing", func(t *testing.T) {
 		a, box := auditAPEnv(t)
 		now := a.clockNow()

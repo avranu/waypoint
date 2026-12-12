@@ -346,25 +346,38 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 		return s.planByReviewer(ctx, st, review, rv, first, own, ra.at, now)
 	}
-	another := func(why string, cancel, tried bool) (reviewPlan, error) {
-		if ra.alt != "" || tried {
-			return fallback(why, cancel)
-		}
+	// swapOther puts the round on its :other audit in place of the current
+	// one. refused says why none could be asked for; the round is unchanged.
+	swapOther := func(why string, cancel bool) (plan reviewPlan, refused string, err error) {
 		id, err := s.auditForRound(ctx, st, review, first, reviewOtherAuditKey)
-		if err != nil && !errors.As(err, &auditRefused{}) && !errors.Is(err, errNoRoundPR) {
-			return reviewPlan{}, err
+		if errors.As(err, &auditRefused{}) || errors.Is(err, errNoRoundPR) {
+			return reviewPlan{}, err.Error(), nil
 		}
 		if err != nil {
-			return fallback(why+"; the round's own audit couldn't be asked for: "+err.Error(), cancel)
+			return reviewPlan{}, "", err
 		}
 		if cancel {
 			cancelAudit()
 		}
 		if _, err := s.writeRows(ctx, `UPDATE work_log SET audit_id = ?, audit_at = ?, audit_alt = ?, updated_at = ? WHERE id = ? AND audit_alt = ''`,
 			id, now, clipText(why, 300), now, review.id); err != nil {
+			return reviewPlan{}, "", err
+		}
+		plan, err = s.planReview(ctx, st, review, now)
+		return plan, "", err
+	}
+	another := func(why string, cancel, tried bool) (reviewPlan, error) {
+		if ra.alt != "" || tried {
+			return fallback(why, cancel)
+		}
+		plan, refused, err := swapOther(why, cancel)
+		if err != nil {
 			return reviewPlan{}, err
 		}
-		return s.planReview(ctx, st, review, now)
+		if refused != "" {
+			return fallback(why+"; the round's own audit couldn't be asked for: "+refused, cancel)
+		}
+		return plan, nil
 	}
 	if ra.id == 0 {
 		id, err := s.auditForRound(ctx, st, review, first, reviewAuditKey)
@@ -480,17 +493,24 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		//   - else the Claude reviewer, as the last resort (askReviewer
 		//     refuses it under a hard pause).
 		// With no off-Claude route left the running audit keeps its full
-		// patience instead of being dropped on odds.unlikely().
+		// patience instead of being dropped on odds.unlikely(). An off-Claude
+		// audit that can't be asked for leaves no such route: the running
+		// audit is kept, not given up for the reviewer.
 		heldNamed := gate.paused() && isNamedAudit(lim, a, ra.alt)
 		offClaudeOther := gate.paused() && !heldNamed && otherBar == reviewFloorBar && a.Weakest != reviewFloorBar && ra.alt == "" &&
 			len(withoutClaudeModels(otherChain)) > 0
 		skipUnlikely := gate.paused() && !offClaudeOther
 		waitOnIt := sameAsReviewer || heldNamed
-		if rv == nil && !waitOnIt && (now >= patience || (!skipUnlikely && odds.unlikely())) {
-			if offClaudeOther {
-				return another(fmt.Sprintf("%s audit #%d %s while Claude quota is paused; trying an off-Claude audit at the floor bar",
-					upperFirst(who), a.ID, odds.late(now, patience)), false, false)
+		if rv == nil && !waitOnIt && offClaudeOther && (now >= patience || odds.unlikely()) {
+			plan, refused, err := swapOther(fmt.Sprintf("%s audit #%d %s while Claude quota is paused; trying an off-Claude audit at the floor bar",
+				upperFirst(who), a.ID, odds.late(now, patience)), false)
+			if err != nil || refused == "" {
+				return plan, err
 			}
+			s.log.Info("review round: no off-Claude audit could replace its audit; the audit stays", "round", review.id, "audit", a.ID, "why", refused)
+			offClaudeOther, skipUnlikely = false, true
+		}
+		if rv == nil && !waitOnIt && (now >= patience || (!skipUnlikely && odds.unlikely())) {
 			refused, err := askReviewer()
 			if err != nil {
 				return reviewPlan{}, err
