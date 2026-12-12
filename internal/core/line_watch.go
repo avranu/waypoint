@@ -375,8 +375,9 @@ func (s *Service) unstickLine(ctx context.Context, l lineRef) bool {
 // on something other than a question already put to a person, and why. While
 // that is what the open request says, it stays as it is, its time too: a
 // round that comes and goes, or a wait rewritten, doesn't make it a new
-// request (WP-2336). It is expired and filed anew when that changes, and
-// expired when nothing is left to tell. A dismissed one isn't filed again for
+// request (WP-2336). It is replaced when that changes (in one write, so it
+// stays open if its successor can't be filed), and expired when nothing is
+// left to tell. A dismissed one isn't filed again for
 // the same telling, and a line that was asked about since it stalled isn't
 // asked again until it moves and stalls anew.
 func (s *Service) askAboutLine(ctx context.Context, l lineRef, since time.Time) {
@@ -405,8 +406,21 @@ func (s *Service) askAboutLine(ctx context.Context, l lineRef, since time.Time) 
 	found := err == nil
 	sameTelling := found && userID == owner && strings.HasSuffix(body, "\n\n"+told)
 	isOpen := found && state == RequestOpen
-	// Before anything is expired: a request that can't be filed again
-	// shouldn't take the open one with it.
+	switch {
+	case isOpen && sameTelling:
+		return
+	case isOpen:
+	// One a person has decided isn't asked again with the same telling, nor
+	// one filed since the line stalled; an expired one is no answer.
+	case found && state != RequestExpired && (createdAt >= since.UnixMilli() || sameTelling):
+		return
+	}
+	if told == "" {
+		if isOpen {
+			s.replaceLineRequest(ctx, SystemActor(), key, id, lineAsked, nil)
+		}
+		return
+	}
 	u, err := s.userByID(ctx, s.db.R, owner)
 	if err != nil || u.Disabled {
 		return
@@ -418,33 +432,37 @@ func (s *Service) askAboutLine(ctx context.Context, l lineRef, since time.Time) 
 		}
 		return
 	}
-	switch {
-	case isOpen && sameTelling:
-		return
-	case isOpen:
-		reason := lineTellingChanged
-		if told == "" {
-			reason = lineAsked
-		}
-		if err := s.write(ctx, SystemActor(), func(t *tx) error {
-			_, err := s.expireRequests(ctx, t, `r.id = ?`, []any{id}, reason, false, s.nowMS())
-			return err
-		}); err != nil {
-			s.log.WarnContext(ctx, "expire a stalled line's request", "line", key, "err", err)
-			return
-		}
-	// One a person has decided isn't asked again with the same telling, nor
-	// one filed since the line stalled; an expired one is no answer.
-	case found && state != RequestExpired && (createdAt >= since.UnixMilli() || sameTelling):
+	if !isOpen {
+		id = 0
+	}
+	s.replaceLineRequest(ctx, &Actor{User: u, Agent: "waypoint/babysit"}, key, id, lineTellingChanged, &RequestInput{
+		Kind: RequestAction, Title: stalledLineTitle(prs[0].Repo, l.base, len(prs)),
+		Body: stalledLineBody(prs[0].Repo, l.base, since, told), ToolUseID: key, Followup: "never", Project: projectKey})
+}
+
+// replaceLineRequest expires the line's open request (id, when not 0) and
+// files in (when not nil) in one write, so the line keeps its old request
+// unless the new one is filed: a request that can't be filed leaves the old
+// one open, and the next pass tries again.
+func (s *Service) replaceLineRequest(ctx context.Context, actor *Actor, key string, id int64, reason string, in *RequestInput) {
+	if err := actor.CanWrite(); err != nil {
+		s.log.WarnContext(ctx, "replace a stalled line's request", "line", key, "err", err)
 		return
 	}
-	if told == "" {
-		return
-	}
-	in := RequestInput{Kind: RequestAction, Title: stalledLineTitle(prs[0].Repo, l.base, len(prs)),
-		Body: stalledLineBody(prs[0].Repo, l.base, since, told), ToolUseID: key, Followup: "never", Project: projectKey}
-	if _, _, err := s.CreateRequest(ctx, &Actor{User: u, Agent: "waypoint/babysit"}, in); err != nil {
-		s.log.WarnContext(ctx, "ask about a stalled merge line", "repo", prs[0].Repo, "base", l.base, "err", err)
+	if err := s.write(ctx, actor, func(t *tx) error {
+		at := s.nowMS()
+		if id != 0 {
+			if _, err := s.expireRequests(ctx, t, `r.id = ?`, []any{id}, reason, false, at); err != nil {
+				return err
+			}
+		}
+		if in == nil {
+			return nil
+		}
+		_, _, err := s.createRequestTx(ctx, t, actor, nil, *in, at)
+		return err
+	}); err != nil {
+		s.log.WarnContext(ctx, "replace a stalled line's request", "line", key, "err", err)
 	}
 }
 

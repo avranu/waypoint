@@ -589,3 +589,28 @@ func TestStalledLineDecidedRequestIsNotFiledAgain(t *testing.T) {
 		t.Fatalf("asked again: %d requests", all)
 	}
 }
+
+// A new telling that can't be filed (here a body over the limit) leaves the
+// line's open request as it was, and the next pass replaces it once one can.
+func TestStalledLineKeepsItsRequestWhenTheNewOneCantBeFiled(t *testing.T) {
+	be, pr := armedBabysit(t)
+	be.setBabysitState(BabysitNeedsPerson, "couldn't merge: the forge refused", false)
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	be.s.watchLines(be.ctx)
+	if open, all := stalledLineRequests(t, be); open != 1 || all != 1 {
+		t.Fatalf("filed: %d open of %d", open, all)
+	}
+	b := be.babysit()
+	be.s.setState(be.ctx, b, pr, BabysitNeedsPerson, "couldn't merge: "+strings.Repeat("x", maxRequestBody))
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	be.s.watchLines(be.ctx)
+	if open, all := stalledLineRequests(t, be); open != 1 || all != 1 {
+		t.Fatalf("a telling that can't be filed: %d open of %d", open, all)
+	}
+	be.s.setState(be.ctx, b, pr, BabysitNeedsPerson, "couldn't merge: the base moved")
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	be.s.watchLines(be.ctx)
+	if open, all := stalledLineRequests(t, be); open != 1 || all != 2 {
+		t.Fatalf("once it can be filed: %d open of %d", open, all)
+	}
+}
