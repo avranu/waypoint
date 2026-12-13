@@ -216,3 +216,120 @@ func TestUnboundStartHoldSurvivesAPause(t *testing.T) {
 		t.Fatal("a paused run released the hold")
 	}
 }
+
+// A later step on the same task ends the earlier start's hold (audit 4251.11).
+func TestUnboundStartHoldEndsWithALaterStep(t *testing.T) {
+	a := newSweepEnv(t)
+	next := t3Start(a, "")
+	if !a.held(next.ID) {
+		t.Fatal("not held right after the start")
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO autopilot_steps(user_id, project_id, stop_at, state, due_at, next_issue, created_at, updated_at) VALUES (?, ?, 1, ?, 1, ?, 1, 1)`,
+		a.admin.User.ID, a.p.ID, StepFailed, next.ID); err != nil {
+		t.Fatal(err)
+	}
+	if a.held(next.ID) {
+		t.Fatal("still held with a later step on the task")
+	}
+}
+
+// A session's open run on the task ends the unbound hold: the liveness guards
+// decide from then on (audit 4251.11).
+func TestUnboundStartHoldEndsWithASessionRun(t *testing.T) {
+	a := newSweepEnv(t)
+	next := t3Start(a, "")
+	live := t3Session(a, "t3-1", "")
+	if !a.held(next.ID) {
+		t.Fatal("not held with a session that has no run on the task")
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_runs SET session_id = ? WHERE issue_id = ? AND ended_at IS NULL`, live.Session, next.ID); err != nil {
+		t.Fatal(err)
+	}
+	if a.held(next.ID) {
+		t.Fatal("still held with a session's open run on the task")
+	}
+}
+
+// bindT3BranchSQL binds only a session that is the step's user's, open, free
+// for the step's task and not another step's: each guard alone, with the
+// session on the step's branch (audit 4251.9).
+func TestT3BranchBindGuards(t *testing.T) {
+	cases := []struct {
+		name         string
+		break_, mend func(a *apEnv, session, issue int64) error
+	}{
+		{"another user",
+			func(a *apEnv, s, _ int64) error {
+				u := a.user("other", false)
+				_, err := a.s.db.W.Exec(`UPDATE agent_sessions SET user_id = ? WHERE id = ?`, u.User.ID, s)
+				return err
+			},
+			func(a *apEnv, s, _ int64) error {
+				_, err := a.s.db.W.Exec(`UPDATE agent_sessions SET user_id = ? WHERE id = ?`, a.admin.User.ID, s)
+				return err
+			}},
+		{"ended",
+			func(a *apEnv, s, _ int64) error {
+				_, err := a.s.db.W.Exec(`UPDATE agent_sessions SET ended_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), s)
+				return err
+			},
+			func(a *apEnv, s, _ int64) error {
+				_, err := a.s.db.W.Exec(`UPDATE agent_sessions SET ended_at = NULL WHERE id = ?`, s)
+				return err
+			}},
+		{"another issue",
+			func(a *apEnv, s, issue int64) error {
+				_, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = (SELECT id FROM issues WHERE id != ? LIMIT 1) WHERE id = ?`, issue, s)
+				return err
+			},
+			func(a *apEnv, s, _ int64) error {
+				_, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = NULL WHERE id = ?`, s)
+				return err
+			}},
+		{"named by another step",
+			func(a *apEnv, s, _ int64) error {
+				_, err := a.s.db.W.Exec(`INSERT INTO autopilot_steps(id, user_id, project_id, stop_at, state, due_at, next_session, created_at, updated_at) VALUES (999999, ?, ?, 1, ?, 1, ?, 1, 1)`,
+					a.admin.User.ID, a.p.ID, StepFailed, s)
+				return err
+			},
+			func(a *apEnv, _, _ int64) error {
+				_, err := a.s.db.W.Exec(`DELETE FROM autopilot_steps WHERE id = 999999`)
+				return err
+			}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			a := newSweepEnv(t)
+			next := t3Start(a, "autopilot-app-2")
+			live := t3Session(a, "t3-1", "autopilot-app-2")
+			step := a.ownStep().id
+			bound := func() (next sql.NullInt64) {
+				t.Helper()
+				if err := a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, step).Scan(&next); err != nil {
+					t.Fatal(err)
+				}
+				return next
+			}
+			bind := func() {
+				t.Helper()
+				if err := a.s.bindOwnSessions(a.ctx, a.admin.User.ID, a.p.ID, a.clockNow().UnixMilli()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := c.break_(a, live.Session, next.ID); err != nil {
+				t.Fatal(err)
+			}
+			bind()
+			if got := bound(); got.Valid {
+				t.Fatalf("step bound to session %d despite: %s", got.Int64, c.name)
+			}
+			if err := c.mend(a, live.Session, next.ID); err != nil {
+				t.Fatal(err)
+			}
+			bind()
+			if got := bound(); !got.Valid || got.Int64 != live.Session {
+				t.Fatalf("step bound to %v once mended, want %d", got, live.Session)
+			}
+		})
+	}
+}
