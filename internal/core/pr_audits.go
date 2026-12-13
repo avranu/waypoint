@@ -1557,9 +1557,11 @@ func (s *Service) verifyingRetriesExhaustedWhy(ctx context.Context, pr *PullRequ
 // verifyingRetryNote is the plan's scheduled note when a retry is still to
 // come for pr, or "". It asks what ensureVerifyingFollowUpAuditState and
 // retryFailedVerifyingAudit ask before they retry, without starting
-// anything: a pull request that needs no verifying audit, has one queued or
-// running, is in conflict with its base, or fails verifyRetryGate gets no
-// promise of a retry (audit 4227.1).
+// anything: a pull request that is closed, in conflict with its base, or
+// fails verifyRetryGate (which also sees an audit queued or running on the
+// head) gets no promise of a retry (audit 4227.1). Its caller, auditHolds,
+// has found the unverified fixes; asking unverifiedFollowUpInfo here would
+// recurse into auditHolds through branchUnarmedBlock.
 func (s *Service) verifyingRetryNote(ctx context.Context, pr *PullRequest) string {
 	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") {
 		return ""
@@ -1568,19 +1570,12 @@ func (s *Service) verifyingRetryNote(ctx context.Context, pr *PullRequest) strin
 	if !ok || p.exhausted {
 		return ""
 	}
-	needed, maxDecidedAt, err := s.unverifiedFollowUpInfo(ctx, pr)
-	if err != nil || !needed {
-		return ""
-	}
-	if active, err := s.verifyingAuditActive(ctx, pr, maxDecidedAt); err != nil || active {
-		return ""
-	}
 	// A conflict stops every retry until it is resolved; a merge check that
 	// is still running passes.
 	if conflict, _ := pr.mergeState(s.now()); conflict {
 		return ""
 	}
-	if _, can, _ := s.verifyRetryGate(ctx, pr, maxDecidedAt); !can {
+	if _, can, _ := s.verifyRetryGate(ctx, pr, 0); !can {
 		return ""
 	}
 	return p.scheduledNote(s.nowMS())

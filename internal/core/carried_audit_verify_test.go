@@ -475,7 +475,9 @@ func TestUncheckedPostCheckArmingRefusalLiftsAfterPassingPostFixAudit(t *testing
 			t.Fatalf("MergePR on unreviewed laterSHA did not auto-queue verifying audit: %+v", mrUnreviewed.Reasons)
 		}
 		// Finish the auto-queued verifying audit on laterSHA cleanly: now agent
-		// MergePR(WhenReady: true) MUST succeed and arm the PR!
+		// MergePR(WhenReady: true) MUST succeed and arm the PR! Its runner job
+		// is made in the background.
+		e.s.Wait()
 		poll2 := e.poll(e.admin, e.box, RunnerPoll{})
 		if poll2.Job == nil {
 			t.Fatal("expected verifying audit job on laterSHA")
