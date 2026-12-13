@@ -42,8 +42,10 @@ const (
 	readyUpdatesAtOnce = 2
 )
 
-// reviveStaleBabysits moves on the babysits that have rested too long.
+// reviveStaleBabysits moves on the babysits that have rested too long, and
+// deterministically wakes expired cooldown waits (WP-2238).
 func (s *Service) reviveStaleBabysits(ctx context.Context) {
+	s.wakeExpiredCooldowns(ctx)
 	rows, err := s.db.R.QueryContext(ctx, `SELECT pr_id FROM babysits WHERE ended_at IS NULL AND coalesce(job_id, 0) = 0 AND state IN (?,?)
 		AND coalesce(wait_at, updated_at) <= ? ORDER BY coalesce(wait_at, updated_at) LIMIT 50`,
 		BabysitWatching, BabysitNeedsPerson, s.now().Add(-babysitChecksStale).UnixMilli())
@@ -106,7 +108,7 @@ func (s *Service) checkMissingCIRun(ctx context.Context, prID int64) {
 	}
 	defer unlock()
 	b, err := s.activeBabysit(ctx, s.db.R, prID)
-	if err != nil || b == nil || b.JobID != 0 || b.State != BabysitWatching || personsWait(b.Wait) {
+	if err != nil || b == nil || b.JobID != 0 || b.State != BabysitWatching || babysitWaitIsPerson(b) {
 		return
 	}
 	pr, err := s.prByID(ctx, s.db.R, prID)
@@ -145,7 +147,7 @@ func (s *Service) checkMissingCIRun(ctx context.Context, prID int64) {
 	}
 	why := fmt.Sprintf("%s%s in %s (the forge may have dropped the push trigger; push a commit or reopen to start CI)", noCIRunWait, short(pr.HeadSHA), fmtMinutes(idle))
 	s.log.WarnContext(ctx, "babysit head has no CI run", "repo", pr.Repo, "number", pr.Number, "head", short(pr.HeadSHA), "idle", idle.Round(time.Minute))
-	s.setState(ctx, b, pr, BabysitNeedsPerson, why)
+	s.setStateKind(ctx, b, pr, BabysitNeedsPerson, WaitKindPerson, why)
 	s.babysitTell(ctx, b, pr, "nocirun@"+pr.HeadSHA, fmt.Sprintf("%s#%d: %s (%s).", pr.Repo, pr.Number, why, pr.URL))
 }
 
@@ -186,7 +188,7 @@ func (s *Service) reviveRound(ctx context.Context, prID int64) (readChecks bool)
 	idle := s.now().Sub(b.WaitSince)
 	s.noticeRest(ctx, b, pr, idle)
 	if b.State == BabysitWatching {
-		return (watchingStaleChecks(b.Wait) || (missingCIHead(pr) && !personsWait(b.Wait))) && idle >= babysitChecksStale
+		return (watchingStaleChecks(b.Wait) || (missingCIHead(pr) && !babysitWaitIsPerson(b))) && idle >= babysitChecksStale
 	}
 	if b.State == BabysitNeedsPerson && strings.HasPrefix(b.Wait, noCIRunWait) {
 		return idle >= babysitChecksStale
@@ -195,7 +197,7 @@ func (s *Service) reviveRound(ctx context.Context, prID int64) (readChecks bool)
 		return false
 	}
 	refusedNotMine := s.refusedOutsideDiff(ctx, b, pr)
-	if !refusedNotMine && !staleWaitRevivable(b.Wait) {
+	if !refusedNotMine && !staleBabysitRevivable(b) {
 		return false
 	}
 	if strings.Contains(b.Wait, personCommentsWait) {
@@ -213,6 +215,9 @@ func (s *Service) reviveRound(ctx context.Context, prID int64) (readChecks bool)
 	if auditHoldReason(b.Wait) {
 		for _, f := range s.auditTodo(ctx, pr.ID) {
 			findings = append(findings, f.ID)
+		}
+		if len(findings) == 0 {
+			return false
 		}
 	}
 	why := fmt.Sprintf("it has rested for %s and nothing has moved it: %s", idle.Round(time.Hour), b.Wait)
@@ -253,7 +258,7 @@ func (s *Service) noticeRest(ctx context.Context, b *Babysit, pr *PullRequest, i
 		if detail, moving = s.handoffStall(ctx, pr, b.Wait); moving {
 			return
 		}
-	case b.State != BabysitWatching || personsWait(b.Wait) || idle < babysitRestNotice:
+	case b.State != BabysitWatching || babysitWaitIsPerson(b) || idle < babysitRestNotice:
 		return
 	}
 	link := "/agents?tab=pulls&pr=" + strconv.FormatInt(pr.ID, 10)
@@ -276,6 +281,15 @@ func (s *Service) noticeRest(ctx context.Context, b *Babysit, pr *PullRequest, i
 func personsWait(wait string) bool {
 	return strings.HasPrefix(wait, parkWait) || strings.HasPrefix(wait, "review gate: ") || strings.HasSuffix(wait, " asked for changes") ||
 		strings.Contains(wait, personCommentsWait) || strings.HasPrefix(wait, "waiting for a person")
+}
+
+// babysitWaitIsPerson checks structured wait_kind first, then falls back to
+// personsWait for legacy rows (WP-2238).
+func babysitWaitIsPerson(b *Babysit) bool {
+	if b == nil {
+		return false
+	}
+	return isNonWakeableWaitKind(b.WaitKind) || personsWait(b.Wait)
 }
 
 // handoffStall says why a protected-file handoff's task isn't moving the pull
@@ -326,6 +340,28 @@ func (s *Service) handoffStall(ctx context.Context, pr *PullRequest, wait string
 func staleWaitRevivable(wait string) bool {
 	return !strings.HasPrefix(wait, parkWait) && !strings.Contains(wait, "protected files") &&
 		!strings.HasPrefix(wait, "review gate: ") && !strings.HasSuffix(wait, " asked for changes")
+}
+
+// staleBabysitRevivable gates the 6-hour watchdog using structured wait_kind
+// first (WP-2238) so park, protected, review_gate, runner, cooldown,
+// unverified-fix audit waits, and non-comment person waits never wake the LLM
+// assessor.
+func staleBabysitRevivable(b *Babysit) bool {
+	if b == nil || !staleWaitRevivable(b.Wait) {
+		return false
+	}
+	switch effectiveWaitKind(b) {
+	case WaitKindPark, WaitKindProtected, WaitKindReviewGate, WaitKindRunner, WaitKindCooldown:
+		return false
+	case WaitKindAudit:
+		return !strings.Contains(b.Wait, "marked fixed by an agent without a verifying follow-up audit")
+	case WaitKindPerson:
+		// Person-marked review comments still enter reviveRound so it can file
+		// one human request (without sending an agent), or escalate an agent's
+		// hold to the assessor (WP-759).
+		return strings.Contains(b.Wait, personCommentsWait)
+	}
+	return true
 }
 
 // refusedOutsideDiff: the babysit waits on a round's fix refused for
