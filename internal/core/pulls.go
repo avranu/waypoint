@@ -561,6 +561,12 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		s.clearPRAuditDeferred(ctx, out.ID)
 		bg, merged := withoutLineLocks(context.WithoutCancel(ctx)), out
 		s.goBG(func() { s.nudgeMergeWaiters(bg, merged) })
+		// Outside PRs and PRs on detached repos intentionally skip visible
+		// EvPRActivity emission (line 509), so cancel their active audits here
+		// without leaking outside-PR events (WP-2235).
+		if out.Outside || attached == 0 {
+			s.goBG(func() { s.cancelEndedPRAudits(bg, merged.ID) })
+		}
 	}
 	if err == nil && out != nil && mergeableCleared {
 		if deferred, derr := s.prAuditDeferred(ctx, out.ID); derr == nil && deferred {

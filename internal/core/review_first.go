@@ -1313,7 +1313,9 @@ func (s *Service) scheduleRound(ctx context.Context, actor *Actor, g *reviewGate
 	raw, _ := json.Marshal(bp)
 	at := s.nowMS()
 	s.raced(ctx)
+	var superseded []int64
 	err := s.write(ctx, actor, func(t *tx) error {
+		superseded = superseded[:0]
 		latest, err := s.latestRoundID(ctx, t, g)
 		if err != nil {
 			return err
@@ -1328,6 +1330,66 @@ func (s *Service) scheduleRound(ctx context.Context, actor *Actor, g *reviewGate
 		if moved {
 			if err := s.stopRoundStep(ctx, t, g.x.ID, replace, "its review starts over"); err != nil {
 				return err
+			}
+		}
+		// When scheduling a new active pre-PR review round, supersede any older
+		// pending pre-PR rounds of the same user on the same task or branch in
+		// other sessions so re-shipping a branch never leaves duplicate
+		// gateway/audit jobs queued alongside the latest round (WP-2235).
+		if skip == "" && actor != nil && actor.ID() != 0 && g.x != nil {
+			var rows *sql.Rows
+			var qerr error
+			if g.issueID != 0 {
+				rows, qerr = t.QueryContext(ctx, `SELECT w.id, w.session_id FROM work_log w JOIN agent_sessions x ON x.id = w.session_id
+					WHERE w.kind = 'review' AND w.state = ? AND w.id != ? AND w.session_id != ? AND x.user_id = ?
+					  AND (w.issue_id = ?
+					    OR (w.issue_id IS NULL AND ? != 0 AND w.project_id = ? AND ? != '' AND ? != '' AND w.before_pr != ''
+					      AND json_valid(w.before_pr) AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(?)
+					      AND json_extract(w.before_pr, '$.branch') = ?))
+					ORDER BY w.id`,
+					RoundPending, replace, g.x.ID, actor.ID(),
+					g.issueID, g.taskPID, g.taskPID, bp.Repo, bp.Branch, bp.Repo, bp.Branch)
+			} else if g.taskPID != 0 && bp.Repo != "" && bp.Branch != "" {
+				rows, qerr = t.QueryContext(ctx, `SELECT w.id, w.session_id FROM work_log w JOIN agent_sessions x ON x.id = w.session_id
+					WHERE w.kind = 'review' AND w.state = ? AND w.id != ? AND w.session_id != ? AND x.user_id = ?
+					  AND w.issue_id IS NULL AND w.project_id = ? AND w.before_pr != '' AND json_valid(w.before_pr)
+					  AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(?)
+					  AND json_extract(w.before_pr, '$.branch') = ?
+					ORDER BY w.id`,
+					RoundPending, replace, g.x.ID, actor.ID(), g.taskPID, bp.Repo, bp.Branch)
+			}
+			if qerr != nil {
+				return qerr
+			}
+			if rows != nil {
+				type stale struct{ round, session int64 }
+				var oldList []stale
+				for rows.Next() {
+					var st stale
+					if serr := rows.Scan(&st.round, &st.session); serr != nil {
+						_ = rows.Close()
+						return serr
+					}
+					oldList = append(oldList, st)
+				}
+				if serr := rows.Err(); serr != nil {
+					_ = rows.Close()
+					return serr
+				}
+				_ = rows.Close()
+				for _, old := range oldList {
+					smoved, serr := s.setRound(ctx, t, old.round, []string{RoundPending}, RoundInterrupted, roundRestarted)
+					if serr != nil {
+						return serr
+					}
+					if !smoved {
+						continue
+					}
+					if serr := s.stopRoundStep(ctx, t, old.session, old.round, "its review starts over"); serr != nil {
+						return serr
+					}
+					superseded = append(superseded, old.round)
+				}
 			}
 		}
 		id, err := s.newReviewRoundIn(ctx, t, g.x, g.run, g.issueID, g.taskPID, g.lim.reviewPrompt(), at)
@@ -1357,8 +1419,13 @@ func (s *Service) scheduleRound(ctx context.Context, actor *Actor, g *reviewGate
 		}
 		return nil
 	})
-	if err == nil && replace != 0 {
-		s.cancelRoundAudits(ctx, replace)
+	if err == nil {
+		if replace != 0 {
+			s.cancelRoundAudits(ctx, replace)
+		}
+		for _, rid := range superseded {
+			s.cancelRoundAudits(ctx, rid)
+		}
 	}
 	return err
 }

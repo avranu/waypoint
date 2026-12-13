@@ -2,8 +2,6 @@ package core
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -521,14 +519,5 @@ func stepFailedLog(log string) bool {
 // auditGoingExceptFootprint is auditGoingErr leaving out the drift guard's
 // footprint checks.
 func (s *Service) auditGoingExceptFootprint(ctx context.Context, prID int64) (int64, bool, error) {
-	now := s.nowMS()
-	var id int64
-	err := s.db.R.QueryRowContext(ctx, `SELECT a.id FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
-		WHERE a.pr_id = ? AND a.purpose != ? AND a.status IN ('queued','running') AND `+auditHoldingSQL+`
-		ORDER BY a.id DESC LIMIT 1`,
-		append([]any{prID, AuditFootprint}, auditHoldingArgs(now)...)...).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, nil
-	}
-	return id, err == nil, err
+	return s.auditGoingBy(ctx, prID, true)
 }

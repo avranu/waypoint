@@ -423,11 +423,14 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRoundIn, bp *beforePR, opened, tip string) error {
 	prevHead := hexSHA(s.reviewedHead(ctx, r, bp))
 	var linkedNext int64
+	var interrupted bool
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		linkedNext, interrupted = 0, false
 		moved, err := s.setRound(ctx, t, r.id, []string{r.state}, RoundInterrupted, roundRestarted)
 		if err != nil || !moved {
 			return err
 		}
+		interrupted = true
 		if opened != "" || tip == "" || !r.sessionID.Valid || r.sessionID.Int64 == 0 {
 			return nil
 		}
@@ -526,6 +529,10 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 	if err != nil {
 		s.log.WarnContext(ctx, "startOverAfterMove: interrupt and link successor round", "round", r.id, "err", err)
 		s.setRoundNow(ctx, r.id, []string{r.state}, RoundInterrupted, roundRestarted)
+		interrupted = true
+	}
+	if interrupted {
+		s.cancelRoundAudits(ctx, r.id)
 	}
 	if linkedNext != 0 {
 		s.cancelEndedRoundNews(ctx, r.id, r)

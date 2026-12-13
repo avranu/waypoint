@@ -409,4 +409,6 @@ func (s *Service) dropGonePR(ctx context.Context, f *Forge, repo string, pr *Pul
 		return
 	}
 	s.log.Info("closed a pull request the forge no longer has", "repo", repo, "number", pr.Number)
+	bg := withoutLineLocks(context.WithoutCancel(ctx))
+	s.goBG(func() { s.cancelEndedPRAudits(bg, pr.ID) })
 }
