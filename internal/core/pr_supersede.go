@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 const (
@@ -52,7 +54,10 @@ type SupersedePRResult struct {
 // draft-first promotion, stops babysitting (cancelling any active round job),
 // cancels queued/running PR audits (without waiving them) and bot review runs,
 // posts a comment on the forge, and closes the pull request on the forge unless
-// in.KeepOpen is set.
+// in.KeepOpen is set. An actor that writes as an agent (WritesAsAgent: an
+// agent, or a person's token in an agent's shell, session or automation) may
+// supersede only what agentSupersedeRule admits, by the replacements its rule
+// allows, and cancels only automatic PR audits; it can't unsupersede.
 func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID int64, in SupersedePRInput) (*SupersedePRResult, error) {
 	if err := actor.Need(PermPullsWrite); err != nil {
 		return nil, err
@@ -65,8 +70,16 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 	if err != nil {
 		return nil, err
 	}
-	if actor.IsAgent() && pr.Agent == "" {
-		return nil, forbidden("agents can only supersede agent-authored pull requests; a person supersedes this one")
+	// Anything that isn't a person's own act (an agent, or a person's token in
+	// an agent's shell, session or automation) is held to the agent rules.
+	asAgent := actor.WritesAsAgent()
+	var agentForge *Forge
+	var botLogin string
+	var rule agentSupersedeRule
+	if asAgent {
+		if agentForge, botLogin, rule, err = s.prepareAgentSupersede(ctx, pr); err != nil {
+			return nil, err
+		}
 	}
 	if pr.State == "merged" {
 		return nil, invalid("this pull request is already merged")
@@ -80,6 +93,7 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 
 	vis, visArgs := prVisible(actor, 0)
 	refs := make([]SupersededRef, 0, len(in.By))
+	replacements := make([]*PullRequest, 0, len(in.By))
 	for _, target := range in.By {
 		if target.Number <= 0 {
 			return nil, invalid("replacement pull request number must be positive")
@@ -120,6 +134,10 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 			return nil, err
 		}
 		refs = append(refs, SupersededRef{PRID: other.ID, Repo: other.Repo, Number: other.Number, Apart: apart})
+		replacements = append(replacements, other)
+	}
+	if err := rule.allows(pr, replacements); err != nil {
+		return nil, err
 	}
 
 	note := strings.TrimSpace(excerpt(in.Note, 500))
@@ -144,6 +162,32 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 		if cur.State == "merged" {
 			return invalid("this pull request is already merged")
 		}
+		curReplacements := make([]*PullRequest, 0, len(refs))
+		for _, ref := range refs {
+			other, err := s.prByID(ctx, t, ref.PRID)
+			if err != nil {
+				return err
+			}
+			if other.State == "closed" {
+				return invalid("%s#%d is closed without merging and can't supersede #%d", other.Repo, other.Number, cur.Number)
+			}
+			if other.SupersededAt != nil {
+				return invalid("%s#%d is itself superseded and can't supersede #%d", other.Repo, other.Number, cur.Number)
+			}
+			curReplacements = append(curReplacements, other)
+		}
+		if asAgent {
+			// Re-decide on what the transaction reads, with the forge and bot
+			// login read before it: it makes no forge calls.
+			curRule, err := s.agentSupersedeRule(ctx, t, agentForge, cur, func() string { return botLogin })
+			if err != nil {
+				return err
+			}
+			if err := curRule.allows(cur, curReplacements); err != nil {
+				return err
+			}
+			rule = curRule
+		}
 		prState = cur.State
 		res.Disarmed = cur.ArmedAt != nil
 		alreadySame = cur.SupersededAt != nil && sameSupersededRefs(cur.supersededBy, refs)
@@ -163,6 +207,9 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 		detail := fmt.Sprintf("superseded “%s” by %s", excerpt(cur.Title, 120), byText)
 		if note != "" {
 			detail += ": " + excerpt(note, 200)
+		}
+		if asAgent {
+			detail += fmt.Sprintf(" [agent allowed: %s; forge author %s]", rule, cmp(cur.forgeAuthor, cmp(cur.Author, "unknown")))
 		}
 		t.audit(AuditEntry{Action: "pr.supersede", Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
 			Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: pr.URL, Detail: detail})
@@ -204,7 +251,7 @@ func (s *Service) SupersedePullRequest(ctx context.Context, actor *Actor, prID i
 	// Agents cancel only automatic PR audits (pr-audit:*); never AuditCheck
 	// or AuditObjective.
 	auditQuery := `SELECT id FROM code_audits WHERE pr_id = ? AND purpose = '' AND status IN (?, ?) ORDER BY id`
-	if actor.IsAgent() {
+	if asAgent {
 		auditQuery = `SELECT id FROM code_audits WHERE pr_id = ? AND purpose = '' AND request_key LIKE 'pr-audit:%' AND status IN (?, ?) ORDER BY id`
 	}
 	if rows, qerr := s.db.R.QueryContext(ctx, auditQuery, pr.ID, AuditQueued, AuditRunning); qerr == nil {
@@ -335,7 +382,7 @@ func (s *Service) UnsupersedePullRequest(ctx context.Context, actor *Actor, prID
 	if err := actor.Need(PermPullsWrite); err != nil {
 		return nil, err
 	}
-	if actor.IsAgent() {
+	if actor.WritesAsAgent() {
 		return nil, forbidden("only a person can clear a superseded pull request")
 	}
 	pr, err := s.prByID(ctx, s.db.R, prID)
@@ -431,4 +478,155 @@ func (s *Service) filterVisibleSuperseded(ctx context.Context, actor *Actor, prs
 		p.SupersededBy = kept
 	}
 	return nil
+}
+
+// Why an agent may not supersede a pull request (WP-2157, WP-2278). Each
+// names its reason, so an agent knows whether anything it could do would help.
+var (
+	errAgentSupersedeNotAgents = kernel.Forbidden("agents supersede only pull requests an agent opened or an agent or bot account wrote; a person supersedes this one")
+	errAgentSupersedeForeign   = kernel.Forbidden("this pull request comes from outside, a fork or a mirror, so a person supersedes it")
+	errAgentSupersedePerson    = kernel.Forbidden("this pull request's forge login is a person's alone (no agent writes as it), so a person supersedes it")
+)
+
+// agentSupersedeRule is what lets an agent supersede a pull request, and so
+// which replacements it may name. It is recorded in the audit row.
+type agentSupersedeRule string
+
+const (
+	// agentRuleOpened: Waypoint opened it for an agent (recordOpened).
+	agentRuleOpened agentSupersedeRule = "opened by an agent through Waypoint"
+	// agentRuleAttributed: its description names a coding agent, under a
+	// login agents also write as.
+	agentRuleAttributed agentSupersedeRule = "agent-attributed pull request"
+	// agentRuleAccount: the forge says an agent or bot account opened it.
+	agentRuleAccount agentSupersedeRule = "agent or bot account"
+)
+
+// allows checks the replacements against the rule: an agent or bot account's
+// pull request (which nothing ties to an agent's own work) is replaced only by
+// one in its own repo; the others by any the agent can see.
+func (r agentSupersedeRule) allows(pr *PullRequest, replacements []*PullRequest) error {
+	if r != agentRuleAccount {
+		return nil
+	}
+	for _, other := range replacements {
+		if !strings.EqualFold(other.Repo, pr.Repo) {
+			return kernel.Forbidden("an agent supersedes this pull request only by ones in %s", pr.Repo)
+		}
+	}
+	return nil
+}
+
+// isTrustedBotLogin matches accounts that cannot be confused with ordinary
+// person logins: GitHub App "[bot]" accounts and the exact automation logins
+// in supersedeTrustedBots. Unlike isBotLogin, "-bot"/"_bot" suffixes and
+// prefix variants are not trusted (WP-947); a custom bot account is listed in
+// forge_people as an agent account (user_id NULL).
+func isTrustedBotLogin(login string) bool {
+	l := strings.ToLower(strings.TrimSpace(login))
+	if name, ok := strings.CutSuffix(l, "[bot]"); ok {
+		return name != ""
+	}
+	return slices.Contains(supersedeTrustedBots, l)
+}
+
+// supersedeTrustedBots are the logins agents may supersede the pull requests
+// of without their being listed in forge_people. It is its own list, not
+// knownBots: widening what counts as a bot's comment mustn't widen this.
+var supersedeTrustedBots = []string{"renovate", "dependabot", "github-actions", "forgejo-actions", "llm-review", "automerge", "release-please"}
+
+// agentOpenRecord reads recordOpened's audit rows, written in the transaction
+// that names the agent. opened: Waypoint opened pr for an agent. adopted: pr's
+// agent name came from an agent's ship finding it already open, so it says
+// nothing of who opened it.
+func agentOpenRecord(ctx context.Context, q kernel.Queryer, prID int64) (opened, adopted bool, err error) {
+	err = q.QueryRowContext(ctx, `SELECT coalesce(max(action = 'pr.open'), 0), coalesce(max(action = 'pr.adopt'), 0) FROM audit_log
+		WHERE action IN ('pr.open', 'pr.adopt') AND target_type = 'pr' AND target_id = ? AND about_agent != ''`, prID).Scan(&opened, &adopted)
+	return opened, adopted, err
+}
+
+// prepareAgentSupersede decides, outside any write transaction, whether an
+// agent may supersede pr. It returns the bot token's login when the decision
+// needed it, for the re-check in the transaction, which makes no forge calls.
+func (s *Service) prepareAgentSupersede(ctx context.Context, pr *PullRequest) (f *Forge, botLogin string, rule agentSupersedeRule, err error) {
+	if f, err = s.forgeByID(ctx, pr.ForgeID); err != nil {
+		return nil, "", "", err
+	}
+	rule, err = s.agentSupersedeRule(ctx, s.db.R, f, pr, func() string {
+		botLogin = s.forgeBotLogin(ctx, f)
+		return botLogin
+	})
+	return f, botLogin, rule, err
+}
+
+// agentSupersedeRule decides whether an agent may supersede pr (WP-2157,
+// WP-2278), and by which rule. Who opened a pull request is taken only from
+// what an agent can't write: Waypoint's record that it opened it for an
+// agent, the forge's author and forge_people. A coding-agent line in the
+// description counts only under a login agents also write as (listed in
+// forge_people and not person_only), as only there is it known that an agent
+// may have written it.
+//
+// Outside, mirror-account, fork and spoofed-author pull requests are always a
+// person's. Otherwise an agent may supersede one
+//  1. Waypoint opened for an agent (agentRuleOpened);
+//  2. whose description names a coding agent, if its login is listed and not
+//     person_only and its agent name didn't come from adopting it
+//     (agentRuleAttributed);
+//  3. opened in its own repo by a forge agent account (forge_people, no
+//     user), the forge's dedicated bot token's account, or a trusted bot
+//     login (isTrustedBotLogin) not mapped to a person (agentRuleAccount).
+//
+// botLogin is asked for the bot token's login only when rule 3 needs it.
+func (s *Service) agentSupersedeRule(ctx context.Context, q kernel.Queryer, f *Forge, pr *PullRequest, botLogin func() string) (agentSupersedeRule, error) {
+	author := strings.TrimSpace(pr.forgeAuthor)
+	switch {
+	case pr.Outside,
+		f.MirrorAccount != "" && (strings.EqualFold(author, f.MirrorAccount) || strings.EqualFold(strings.TrimSpace(pr.Author), f.MirrorAccount)),
+		author != "" && pr.Author != "" && !strings.EqualFold(strings.TrimSpace(pr.Author), author),
+		pr.headRepo != "" && !strings.EqualFold(pr.headRepo, pr.Repo):
+		return "", errAgentSupersedeForeign
+	}
+	opened, adopted, err := agentOpenRecord(ctx, q, pr.ID)
+	if err != nil {
+		return "", err
+	}
+	if opened {
+		return agentRuleOpened, nil
+	}
+	kind, personOnly, err := s.forgeAccountErr(ctx, q, f, cmp(author, pr.Author))
+	if err != nil {
+		return "", err
+	}
+	if kind == forgeLoginPerson && personOnly {
+		return "", errAgentSupersedePerson
+	}
+	if pr.Agent != "" && !adopted && kind != forgeLoginOutside {
+		return agentRuleAttributed, nil
+	}
+	// The forge's own word on who opened it, from its own repo.
+	if pr.headRepo == "" || author == "" {
+		return "", errAgentSupersedeNotAgents
+	}
+	switch kind {
+	case forgeLoginAgentAcct:
+		return agentRuleAccount, nil
+	case forgeLoginPerson:
+		return "", errAgentSupersedeNotAgents
+	}
+	if isTrustedBotLogin(author) {
+		return agentRuleAccount, nil
+	}
+	// Only a dedicated bot token's account is known to be Waypoint's own: the
+	// main token is often a person's.
+	if f.botToken == "" {
+		return "", errAgentSupersedeNotAgents
+	}
+	switch bot := botLogin(); {
+	case bot == "":
+		return "", kernel.Invalid("couldn't read the account of the forge's bot token, so whether it opened this pull request is unknown; try again later")
+	case strings.EqualFold(author, bot):
+		return agentRuleAccount, nil
+	}
+	return "", errAgentSupersedeNotAgents
 }

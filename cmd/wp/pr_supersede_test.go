@@ -87,6 +87,11 @@ func TestCLIPRSupersede(t *testing.T) {
 	if err != nil || len(forges) == 0 {
 		t.Fatalf("forges: %v %v", forges, err)
 	}
+	// Agents write as "robin" too: a login only its person writes as is theirs
+	// to supersede.
+	if _, err := e.svc.SetForgePeople(ctx, me, forges[0].ID, []core.ForgePersonInput{{Login: "robin", User: me.User.Username}}); err != nil {
+		t.Fatal(err)
+	}
 	payload, _ := json.Marshal(map[string]any{"action": "opened", "repository": map[string]any{"full_name": "robin/waypoint"},
 		"pull_request": map[string]any{"number": 4, "title": "Replacement 4", "state": "open",
 			"html_url": "https://git.example.com/robin/waypoint/pulls/4", "user": map[string]string{"login": "robin"},
