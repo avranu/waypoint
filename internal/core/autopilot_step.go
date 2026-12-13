@@ -1469,15 +1469,20 @@ const NotifyAutopilot = "autopilot"
 
 // pauseStep holds a step on one of autopilotPaused's limits and tells the
 // person once.
-func (s *Service) pauseStep(ctx context.Context, st *stepRow, why string, recheck time.Time) error {
+func (s *Service) pauseStep(ctx context.Context, st *stepRow, m *AutopilotMeter, why string, recheck time.Time) error {
 	reason := pauseReason(why)
-	if st.reviewID.Valid {
-		for _, d := range []time.Duration{heldScreenWait, heldScreenWait + roundLimitWait} {
-			if wake := time.UnixMilli(st.createdAt).Add(d + time.Minute); wake.After(s.now()) {
-				if wake.Before(recheck) {
-					recheck = wake
+	if stale := quotaSampleStaleAt(m, reason); !stale.IsZero() && stale.Before(recheck) {
+		recheck = maxTime(stale, s.now().Add(time.Minute))
+	}
+	if st.reviewID.Valid && roundBeforePR(ctx, s.db.R, st.reviewID.Int64) != nil {
+		if r, _ := roundByID(ctx, s.db.R, st.reviewID.Int64); r != nil && r.state == RoundPending {
+			for _, d := range []time.Duration{heldScreenWait, heldScreenWait + roundLimitWait} {
+				if wake := time.UnixMilli(st.createdAt).Add(d + time.Minute); wake.After(s.now()) {
+					if wake.Before(recheck) {
+						recheck = wake
+					}
+					break
 				}
-				break
 			}
 		}
 	}
@@ -1486,6 +1491,18 @@ func (s *Service) pauseStep(ctx context.Context, st *stepRow, why string, rechec
 	}
 	s.tellOnce(ctx, st, reason, "Autopilot paused", fmt.Sprintf("Autopilot paused in %s: %s. It goes on by itself once that drops.", s.projectKeyOf(ctx, st.projectID), why))
 	return nil
+}
+
+// maxReviewQuotaWait is the longest a pending pre-PR review waits on a
+// session's weekly/five-hour quota pause before releasing the pull request
+// cleanly (with any completed audit findings carried to its review gate)
+// instead of hanging the session and wp ship (WP-1380).
+const maxReviewQuotaWait = 30 * time.Minute
+
+// isRunawayPause reports whether reason is a runaway spend/guard breaker
+// rather than a quota pacing or reserve ceiling.
+func isRunawayPause(reason string) bool {
+	return reason == PauseHourly || reason == PauseGuard
 }
 
 // sessionQuotaPool returns the quota pool a running session draws from: ""
@@ -1504,19 +1521,169 @@ func sessionQuotaPool(x *AgentSession) string {
 	return ""
 }
 
+// reviewPromptBlocked reports whether why (from autopilotPaused on the
+// session's quota pool) should block prompting x for a review round.
+//
+//   - PauseWeek (even pace) never blocks a review.
+//   - PauseHourly / PauseGuard (runaway brakes) always block prompting.
+//   - PauseWeekMax / PauseFiveHour block prompting when the pool is genuinely
+//     exhausted (>= 100%) or when autopilot is on and owns the session. A
+//     person's own interactive session with remaining quota (< 100%) is never
+//     blocked by autopilot's reserve ceiling (e.g. 90% week_max): reserving
+//     that headroom for interactive sessions is why the ceiling exists.
+func (s *Service) reviewPromptBlocked(ctx context.Context, st *stepRow, x *AgentSession, on bool, m *AutopilotMeter, why string) bool {
+	if why == "" {
+		return false
+	}
+	reason := pauseReason(why)
+	if reason == PauseWeek {
+		return false
+	}
+	if isRunawayPause(reason) {
+		return true
+	}
+	if quotaExhausted(m, why) {
+		return true
+	}
+	return s.autopilotHoldsReview(ctx, st, x, on)
+}
+
+// autopilotHoldsReview says whether autopilot's reserve ceilings apply to
+// prompting x for st's review: autopilot is on and the step was asked for or
+// the session is autopilot's.
+func (s *Service) autopilotHoldsReview(ctx context.Context, st *stepRow, x *AgentSession, on bool) bool {
+	if !on {
+		return false
+	}
+	if st != nil && st.asked {
+		return true
+	}
+	if x == nil {
+		return true
+	}
+	mine, err := autopilotOwns(ctx, s.db.R, x.ID)
+	if err != nil {
+		s.log.WarnContext(ctx, "autopilot: check session ownership for review quota gate", "session", x.ID, "err", err)
+		return false
+	}
+	return mine
+}
+
+// reviewBlockClearAt is when a block reviewPromptBlocked reports lifts, given
+// the pause's own recheck. A session autopilot doesn't hold is blocked only
+// while a window is exhausted, so a reserve ceiling that lasts longer than the
+// exhaustion doesn't count (WP-1380).
+func (s *Service) reviewBlockClearAt(ctx context.Context, st *stepRow, x *AgentSession, on bool, m *AutopilotMeter, why string, recheck time.Time) time.Time {
+	if isRunawayPause(pauseReason(why)) || !quotaExhausted(m, why) || s.autopilotHoldsReview(ctx, st, x, on) {
+		return recheck
+	}
+	var reset time.Time
+	if m.FiveHour != nil && *m.FiveHour >= 100 && m.FiveResetsAt != nil {
+		reset = *m.FiveResetsAt
+	}
+	if m.WeekPercent != nil && *m.WeekPercent >= 100 && m.WeekResetsAt != nil && m.WeekResetsAt.After(reset) {
+		reset = *m.WeekResetsAt
+	}
+	if reset.IsZero() {
+		return recheck
+	}
+	return minTime(recheck, maxTime(reset, s.now()).Add(time.Minute))
+}
+
+// reviewHold is what a usage limit does to a pending review reaching its
+// session: why holds it ("" when nothing does), until is when that lifts
+// (reviewBlockClearAt), runaway marks a spend brake, which never releases
+// a round. Every place that waits on, releases or skips a review for a
+// usage limit reads it here (reviewQuotaHold), so they all agree (WP-1380).
+type reviewHold struct {
+	why     string
+	until   time.Time
+	runaway bool
+}
+
+// long says whether the hold outlasts maxReviewQuotaWait, so a held pre-PR
+// round is released (or a session-only review skipped) instead of waited on.
+func (h reviewHold) long(now time.Time) bool {
+	return h.why != "" && !h.runaway && !h.until.IsZero() && h.until.Sub(now) > maxReviewQuotaWait
+}
+
+// reviewQuotaHold reads reviewHold from the pause autopilotPaused gave (why,
+// recheck) on the session's pool: reviewPromptBlocked decides whether it
+// holds the review, reviewBlockClearAt how long.
+func (s *Service) reviewQuotaHold(ctx context.Context, st *stepRow, x *AgentSession, on bool, m *AutopilotMeter, why string, recheck time.Time) reviewHold {
+	if !s.reviewPromptBlocked(ctx, st, x, on, m, why) {
+		return reviewHold{}
+	}
+	return reviewHold{why: why, until: s.reviewBlockClearAt(ctx, st, x, on, m, why, recheck), runaway: isRunawayPause(pauseReason(why))}
+}
+
+// releaseQuotaHeldRound fails a pending held-before-PR review round that cannot
+// be delivered to its session because a quota limit holds the session for longer
+// than maxReviewQuotaWait, so shipOwed can open the pull request immediately
+// with any completed audit findings carried to the review gate (WP-1380).
+// Notifications are left to shipRecord / heldUnshipped so nothing claims a PR
+// opened before CreatePR succeeds or duplicates the notice. An error says the
+// round couldn't be released and is still pending: the caller keeps waiting
+// rather than ship around it.
+func (s *Service) releaseQuotaHeldRound(ctx context.Context, st *stepRow, x *AgentSession, review *roundRow, why string, recheck time.Time) error {
+	reason := fmt.Sprintf("a usage limit held the session (%s; clears at %s)", why, formatClearAt(s.now(), recheck))
+	if aid, err := s.effectiveRoundAuditID(ctx, s.db.R, review.id); err != nil {
+		s.log.WarnContext(ctx, "read a round's effective audit on quota release", "round", review.id, "err", err)
+	} else if aid != 0 {
+		todo, err := s.findingsToDo(ctx, aid, false)
+		if err != nil {
+			s.log.WarnContext(ctx, "read undecided audit findings on quota release", "round", review.id, "audit", aid, "err", err)
+		} else if len(todo) > 0 {
+			reason += fmt.Sprintf("; its audit found %d things nobody decided, and they go to the pull request's review gate", len(todo))
+		}
+	}
+	s.log.InfoContext(ctx, "review round released on long quota pause", "round", review.id, "step", st.id, "session", st.sessionID, "why", why, "clears_at", recheck.UTC().Format(time.RFC3339))
+	if changed, err := s.failRoundUnreviewed(ctx, review.id, reason); err != nil || !changed {
+		return err
+	}
+	if user, err := s.userByID(ctx, s.db.R, st.userID); err == nil {
+		s.dropReviewCompact(ctx, user, review.id)
+	}
+	if x != nil {
+		s.unwarmReview(ctx, x.ID)
+	}
+	return nil
+}
+
+// failRoundUnreviewed fails a pending round a usage limit kept from running
+// and records why as its quota_unreviewed in the same write (beforePR). The
+// pull request then opens as any unreviewed release does: unarmed (WP-1908),
+// with CI and its review gate. The record says which reviews were missed for want of quota,
+// for the retrospective review (WP-1081). It says whether the round was
+// still pending; an error says the write failed and the round is unchanged.
+func (s *Service) failRoundUnreviewed(ctx context.Context, roundID int64, reason string) (bool, error) {
+	var changed bool
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		changed = false
+		ok, err := s.setRound(ctx, t, roundID, []string{RoundPending}, RoundFailed, reason)
+		if err != nil || !ok {
+			return err
+		}
+		changed = true
+		_, err = t.ExecContext(ctx,
+			`UPDATE work_log SET before_pr = json_set(before_pr, '$.quota_unreviewed', ?) WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`,
+			reason, roundID)
+		return err
+	}); err != nil {
+		return false, fmt.Errorf("release review round %d on a usage limit: %w", roundID, err)
+	}
+	return changed, nil
+}
+
 // reviewWorkFirst starts a pending round's model work (another model's
 // audit, the Claude reviewer) as soon as the round is due, whatever the
 // session is doing: a person's turn, a turn of its own, background work.
 // Only typing into the session waits for it to be at its prompt (WP-1363).
-// It asks only what advanceStep would ask later: a runner of the person's
-// that types reviews on the session's machine, and no limit but the week's
-// pace (the hourly cost, the quota guard, the week's and five-hour
-// ceilings still hold it there, except that a round whose audit already
-// started is planned through the last two when quota is low, starting
-// nothing, and goes on only if that settles it: skipped for low quota, or
-// ended on a finished review with nothing left to do). It says whether the
-// step now waits on the audit; plan is what to type, for advanceStep to take
-// once the session is free, nil when nothing was planned here.
+// Quota ceilings on the session's pool (week_max, five_hour, week) never stop
+// off-quota audit work (WP-1380); only runaway spend/guard breakers hold it.
+// It says whether the step now waits on the audit; plan is what to type, for
+// advanceStep to take once the session is free, nil when nothing was planned
+// here.
 func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSession, review *roundRow, prompted, now int64) (plan *reviewPlan, waits bool, err error) {
 	if cliPolledSession(x) {
 		if !s.hasOnlineAuditRunner(ctx, st.userID) && !s.roundHasFinishedAudit(ctx, review.id) {
@@ -1528,7 +1695,7 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 			return nil, false, nil
 		}
 	}
-	_, lim, err := s.autopilotFor(ctx, s.db.R, st.userID, st.projectID)
+	on, lim, err := s.autopilotFor(ctx, s.db.R, st.userID, st.projectID)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1536,30 +1703,19 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 	if err != nil {
 		return nil, false, err
 	}
-	planCtx := ctx
-	skipOnly := false
-	if why, _ := autopilotPaused(m, lim, s.now()); why != "" && pauseReason(why) != PauseWeek {
-		r := pauseReason(why)
-		if r != PauseFiveHour && r != PauseWeekMax {
-			return nil, false, nil
-		}
-		can, err := s.roundCanQuotaSkip(ctx, st, review, m, lim)
-		if err != nil || !can {
-			return nil, false, err
-		}
-		// Through the pause only to skip for low quota: nothing new starts.
-		skipOnly, planCtx = true, withQuotaSkipOnly(ctx)
+	why, _ := autopilotPaused(m, lim, s.now())
+	if why != "" && isRunawayPause(pauseReason(why)) {
+		return nil, false, nil
 	}
-	p, err := s.planReview(planCtx, st, review, now)
+	// Under a five-hour or week-max pause the round is planned as any other:
+	// its audit runs off Claude, and the low-quota skip waits until no route
+	// off Claude is left (WP-1380).
+	p, err := s.planReview(ctx, st, review, now)
 	if err != nil {
 		return nil, false, err
 	}
 	if p.settled {
 		return nil, true, s.stepUpdate(ctx, st.id, StepWaiting, WaitAudit, roundSettledWait(review), now)
-	}
-	if skipOnly && !p.done {
-		// Not skipped: the pause holds the round, with nothing started.
-		return nil, false, nil
 	}
 	if p.done {
 		if user, err := s.userByID(ctx, s.db.R, st.userID); err == nil {
@@ -1572,7 +1728,7 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 		return &p, false, nil
 	}
 	newsFirst := now-st.stopAt <= autopilotNewsWait.Milliseconds() && s.blockingNews(ctx, s.db.R, x.ID)
-	if prompted == 0 && x.State != SessionWorking && !newsFirst {
+	if prompted == 0 && x.State != SessionWorking && !newsFirst && !s.reviewPromptBlocked(ctx, st, x, on, m, why) {
 		if user, err := s.userByID(ctx, s.db.R, st.userID); err == nil {
 			s.compactForReview(ctx, st, x, user, review)
 		}
@@ -1617,7 +1773,6 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		return s.stepUpdate(ctx, st.id, StepStopped, "prompted", "you prompted the session", 0)
 	}
 	var early *reviewPlan
-	roundDoneEarly := false
 	if pending != nil {
 		plan, waits, err := s.reviewWorkFirst(ctx, st, x, pending, prompted, now)
 		if err != nil || waits {
@@ -1625,7 +1780,6 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		}
 		early = plan
 		if plan != nil && plan.done {
-			roundDoneEarly = true
 			pending, early = nil, nil
 			if prompted != 0 {
 				if _, err := s.shipOwed(ctx, st.reviewID.Int64); err != nil {
@@ -1659,6 +1813,29 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		}
 	}
 	if x.State == SessionWorking && !overdue && !s.freshSession(ctx, x.ID) && (!cliPolledSession(x) || !st.reviewID.Valid) {
+		// A Claude session waiting synchronously in wp ship (AwaitShipNews) stays
+		// SessionWorking while its off-quota audit finishes. If the audit returned
+		// findings and a non-runaway quota limit blocks prompting this session for
+		// >30m, release the held round now so shipOwed opens the PR and wakes wp ship
+		// instead of stalling until heldScreenWait (2h) expires.
+		if early != nil && !early.done && pending != nil && roundBeforePR(ctx, s.db.R, pending.id) != nil {
+			if onW, limW, lerr := s.autopilotFor(ctx, s.db.R, st.userID, st.projectID); lerr == nil {
+				if mW, merr := s.autopilotMeterForPool(ctx, st.userID, sessionQuotaPool(x)); merr == nil {
+					whyW, recheckW := autopilotPaused(mW, limW, s.now())
+					if hold := s.reviewQuotaHold(ctx, st, x, onW, mW, whyW, recheckW); hold.long(s.now()) {
+						if err := s.releaseQuotaHeldRound(ctx, st, x, pending, hold.why, hold.until); err != nil {
+							// Still pending: don't ship around it; the next look tries again.
+							s.log.WarnContext(ctx, "autopilot: release a quota-held review round", "step", st.id, "round", pending.id, "err", err)
+							return nil
+						}
+						if _, serr := s.shipOwed(ctx, st.reviewID.Int64); serr != nil {
+							s.log.WarnContext(ctx, "autopilot: open a quota-released pull request", "step", st.id, "err", serr)
+						}
+						return nil
+					}
+				}
+			}
+		}
 		return nil
 	}
 	on, lim, err := s.autopilotFor(ctx, s.db.R, st.userID, st.projectID)
@@ -1704,23 +1881,9 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	if err != nil {
 		return err
 	}
-	why, recheck := autopilotPaused(m, lim, s.now())
-	paceLater := why != "" && pauseReason(why) == PauseWeek && st.reviewID.Valid
-	if paceLater {
-		if live, err := roundLive(ctx, s.db.R, st.reviewID.Int64); err != nil {
-			return err
-		} else if live == "" {
-			paceLater = false
-		}
-	}
-	if why != "" && !paceLater {
-		if roundDoneEarly && st.reviewID.Valid {
-			if _, err := s.shipOwed(ctx, st.reviewID.Int64); err != nil {
-				s.log.WarnContext(ctx, "autopilot: open a reviewed pull request before quota pause", "step", st.id, "err", err)
-			}
-		}
-		return s.pauseStep(ctx, st, why, recheck)
-	}
+	pauseWhy, recheck := autopilotPaused(m, lim, s.now())
+	pauseKind := pauseReason(pauseWhy)
+	runawayPause := pauseWhy != "" && isRunawayPause(pauseKind)
 	r := s.runnerOnMachine(ctx, st.userID, x.Machine)
 	noRunner := func() error {
 		detail := fmt.Sprintf("no runner of yours is online on %s (wp runner there)", x.Machine)
@@ -1751,6 +1914,9 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	if review, err := roundByID(ctx, s.db.R, st.reviewID.Int64); err != nil {
 		return err
 	} else if review != nil && (early != nil || review.state == RoundPending || review.state == RoundRunning) {
+		if review.state == RoundPending && runawayPause {
+			return s.pauseStep(ctx, st, m, pauseWhy, recheck)
+		}
 		cliFinished := cliPolled && (early != nil || s.roundHasFinishedAudit(ctx, review.id))
 		noRunnerAt := noRunnerSince(review.createdAt, r)
 		if cliPolled {
@@ -1829,14 +1995,29 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			} else if plan, err = s.planReview(ctx, st, review, now); err != nil {
 				return err
 			}
+			hold := s.reviewQuotaHold(ctx, st, x, on, m, pauseWhy, recheck)
+			promptBlocked := hold.why != ""
 			switch {
 			case plan.settled:
 				return s.stepUpdate(ctx, st.id, StepWaiting, WaitAudit, roundSettledWait(review), now)
 			case plan.wait != "":
-				if !cliPolled {
+				if !cliPolled && !promptBlocked {
 					s.compactForReview(ctx, st, x, user, review)
 				}
 				return s.stepUpdate(ctx, st.id, StepWaiting, WaitAudit, plan.wait, now+reviewAuditRecheck.Milliseconds())
+			case !plan.done && promptBlocked:
+				if !hold.long(s.now()) || roundBeforePR(ctx, s.db.R, review.id) == nil {
+					return s.pauseStep(ctx, st, m, hold.why, hold.until)
+				}
+				// Held pre-PR round whose session quota won't clear within 30 minutes:
+				// release the round now so shipOwed opens the PR immediately and carries
+				// any audit findings to its review gate instead of freezing for hours (WP-1380).
+				// A release that couldn't be written leaves it pending, and the step
+				// keeps waiting rather than ship around it.
+				if err := s.releaseQuotaHeldRound(ctx, st, x, review, hold.why, hold.until); err != nil {
+					s.log.WarnContext(ctx, "autopilot: release a quota-held review round", "step", st.id, "round", review.id, "err", err)
+					return s.pauseStep(ctx, st, m, hold.why, s.now().Add(autopilotRetry))
+				}
 			case !plan.done && cliPolled:
 				return s.deliverCLIReview(ctx, st, x, review, plan.prompt, now)
 			case !plan.done:
@@ -1868,24 +2049,24 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	if s.stepMovedOn(ctx, st) {
 		return nil
 	}
-	why, err = s.heldUnshipped(ctx, st)
+	unshippedWhy, err := s.heldUnshipped(ctx, st)
 	if err != nil {
 		return err
 	}
-	if shipErr != nil && why != "" {
-		why += ", and Waypoint couldn't open its pull request: " + forgeSaid(shipErr)
+	if shipErr != nil && unshippedWhy != "" {
+		unshippedWhy += ", and Waypoint couldn't open its pull request: " + forgeSaid(shipErr)
 	}
-	if why != "" {
-		if err := s.write(ctx, SystemActor(), func(t *tx) error { return s.stopStep(ctx, t, st.sessionID, "unshipped", why) }); err != nil {
+	if unshippedWhy != "" {
+		if err := s.write(ctx, SystemActor(), func(t *tx) error { return s.stopStep(ctx, t, st.sessionID, "unshipped", unshippedWhy) }); err != nil {
 			return err
 		}
 		if open := s.roundPROpen(ctx, st.reviewID.Int64); open != "" {
 			s.tellOnce(ctx, st, "unshipped", "Autopilot stopped in a session",
-				fmt.Sprintf("Autopilot stopped in %s: %s. The pull request %s is open; Waypoint couldn't finish handing the task over. Ask the session to run wp ship, or finish it yourself.", cmp(x.Title, "a session"), why, open))
+				fmt.Sprintf("Autopilot stopped in %s: %s. The pull request %s is open; Waypoint couldn't finish handing the task over. Ask the session to run wp ship, or finish it yourself.", cmp(x.Title, "a session"), unshippedWhy, open))
 			return nil
 		}
 		s.tellOnce(ctx, st, "unshipped", "Autopilot stopped in a session",
-			fmt.Sprintf("Autopilot stopped in %s: %s, and its pull request isn't open. Ask the session to run wp ship, or ship it yourself.", cmp(x.Title, "a session"), why))
+			fmt.Sprintf("Autopilot stopped in %s: %s, and its pull request isn't open. Ask the session to run wp ship, or ship it yourself.", cmp(x.Title, "a session"), unshippedWhy))
 		return nil
 	}
 	if cliPolled {
@@ -1902,8 +2083,8 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	if !on {
 		return s.stepUpdate(ctx, st.id, StepStopped, "off", "autopilot was turned off", 0)
 	}
-	if paceLater {
-		return s.pauseStep(ctx, st, why, recheck)
+	if pauseWhy != "" {
+		return s.pauseStep(ctx, st, m, pauseWhy, recheck)
 	}
 	if !st.asked {
 		if mine, err := autopilotOwns(ctx, s.db.R, x.ID); err != nil {
@@ -3124,28 +3305,35 @@ func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRo
 		return false, nil
 	}
 	limited := ""
-	if _, lim, err := s.autopilotFor(ctx, s.db.R, st.userID, st.projectID); err == nil {
+	if on, lim, err := s.autopilotFor(ctx, s.db.R, st.userID, st.projectID); err == nil {
 		pool := QuotaPoolClaude
+		var sx *AgentSession
 		if st.sessionID != 0 {
-			if sx, serr := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, st.sessionID), now); serr == nil {
+			if loaded, serr := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, st.sessionID), now); serr == nil {
+				sx = loaded
 				pool = sessionQuotaPool(sx)
 			} else if !errors.Is(serr, sql.ErrNoRows) {
 				s.log.WarnContext(ctx, "autopilot: reading the session for its quota pool; checking the Claude pool", "step", st.id, "session", st.sessionID, "err", serr)
 			}
 		}
 		if m, err := s.autopilotMeterForPool(ctx, st.userID, pool); err == nil {
-			if why, _ := autopilotPaused(m, lim, s.now()); why != "" {
-				kind := pauseReason(why)
-				key := "round-paused:" + strconv.FormatInt(review.id, 10) + ":" + kind
-				if kind != PauseWeek && now-since <= (heldScreenWait+roundLimitWait).Milliseconds() {
+			why, recheck := autopilotPaused(m, lim, s.now())
+			if hold := s.reviewQuotaHold(ctx, st, sx, on, m, why, recheck); hold.why != "" {
+				key := "round-paused:" + strconv.FormatInt(review.id, 10) + ":" + pauseReason(why)
+				longQuota := hold.long(s.now())
+				if !longQuota && now-since <= (heldScreenWait+roundLimitWait).Milliseconds() {
 					s.tellOnce(ctx, st, key, "A review is waiting on a usage limit",
 						fmt.Sprintf("%s's adversarial review has waited more than %d hours on a limit: %s. Waypoint holds the review rather than open the pull request around it, and goes on once the limit lifts, or opens the pull request without the review after %d more hours.",
 							s.projectKeyOf(ctx, st.projectID), int(heldScreenWait.Hours()), why, int(roundLimitWait.Hours())))
 					return false, nil
 				}
 				limited = why
-				s.tellOnce(ctx, st, key, "A review gave up waiting on a usage limit",
-					fmt.Sprintf("%s's adversarial review isn't waiting on this limit any longer: %s. Waypoint opens the pull request without it.", s.projectKeyOf(ctx, st.projectID), why))
+				// A long quota pause releases the round as releaseQuotaHeldRound
+				// does: the notice is the opened pull request's (shipRecord).
+				if !longQuota {
+					s.tellOnce(ctx, st, key, "A review gave up waiting on a usage limit",
+						fmt.Sprintf("%s's adversarial review isn't waiting on this limit any longer: %s. Waypoint opens the pull request without it.", s.projectKeyOf(ctx, st.projectID), why))
+				}
 			}
 		}
 	}
@@ -3169,7 +3357,16 @@ func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRo
 		}
 	}
 	s.log.WarnContext(ctx, "review round passed its deadline", "round", review.id, "step", st.id, "session", st.sessionID, "since", since)
-	s.setRoundNow(ctx, review.id, []string{RoundPending}, RoundFailed, reason)
+	if limited != "" {
+		// A release that couldn't be written leaves the round pending: not
+		// overdue yet, so nothing ships around it; the next look tries again.
+		if _, err := s.failRoundUnreviewed(ctx, review.id, reason); err != nil {
+			s.log.WarnContext(ctx, "autopilot: release an overdue quota-held review round", "step", st.id, "round", review.id, "err", err)
+			return false, nil
+		}
+	} else {
+		s.setRoundNow(ctx, review.id, []string{RoundPending}, RoundFailed, reason)
+	}
 	return true, nil
 }
 

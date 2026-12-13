@@ -90,15 +90,21 @@ func (s *Service) reviveHeldRounds(ctx context.Context) {
 		ORDER BY w.id ASC
 		LIMIT 50`, now-heldStopLost.Milliseconds(), now-heldReviveEvery.Milliseconds(), SessionWorking, now-sessionIdleAfter.Milliseconds())
 	if err != nil {
+		s.log.WarnContext(ctx, "autopilot: query held reviews to revive", "err", err)
 		return
 	}
 	type lost struct{ round, session, run, project int64 }
 	var list []lost
 	for rows.Next() {
 		var l lost
-		if rows.Scan(&l.round, &l.session, &l.run, &l.project) == nil {
-			list = append(list, l)
+		if err := rows.Scan(&l.round, &l.session, &l.run, &l.project); err != nil {
+			s.log.WarnContext(ctx, "autopilot: scan held review to revive", "err", err)
+			continue
 		}
+		list = append(list, l)
+	}
+	if err := rows.Err(); err != nil {
+		s.log.WarnContext(ctx, "autopilot: read held reviews to revive", "err", err)
 	}
 	_ = rows.Close()
 	revived := map[int64]bool{}
@@ -107,7 +113,13 @@ func (s *Service) reviveHeldRounds(ctx context.Context) {
 			continue
 		}
 		x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, l.session), now)
-		if err != nil || (x.State == SessionWorking && !cliPolledSession(x)) {
+		if err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				s.log.WarnContext(ctx, "autopilot: read session for held review", "round", l.round, "session", l.session, "err", err)
+			}
+			continue
+		}
+		if x.State == SessionWorking && !cliPolledSession(x) {
 			continue
 		}
 		picked := false
@@ -943,6 +955,9 @@ func (s *Service) shipWords(ctx context.Context, sh *shipRun) (head, text, sessi
 			head = label + " opened without the review's findings given to its session"
 			text = fmt.Sprintf("%s's adversarial review findings weren't given to the session (%s), so Waypoint opened %s#%d without them. What it found and nobody decided is carried to the pull request's review gate; CI and the gate still apply.", label, in.why, pr.Repo, pr.Number)
 		}
+		if strings.HasPrefix(in.why, "a usage limit held") {
+			head += " (usage limit)"
+		}
 		text += panel
 		if len(notes) > 0 {
 			text += " It " + strings.Join(notes, "; ") + "."
@@ -969,6 +984,9 @@ func (s *Service) shipTell(ctx context.Context, sh *shipRun) {
 	pr := res.Pull
 	if reviewed && sh.unchecked != "" || !reviewed {
 		s.carryAudits(ctx, r.id, pr.ID, pr.Number)
+	}
+	if in.session != 0 {
+		s.stopWaits.wakeShip(in.session)
 	}
 	if !reviewed {
 		return
@@ -1220,8 +1238,10 @@ func noRunnerSince(created int64, r *Runner) int64 {
 // any audit-capable runner of the user rather than only the local machine's.
 func (s *Service) noAuditRunnerSince(ctx context.Context, userID, created int64) int64 {
 	var last sql.NullInt64
-	_ = s.db.R.QueryRowContext(ctx, `SELECT MAX(last_seen_at) FROM runners WHERE owner_id = ? AND features LIKE ?`,
-		userID, `%"`+FeatureAudit+`"%`).Scan(&last)
+	if err := s.db.R.QueryRowContext(ctx, `SELECT MAX(last_seen_at) FROM runners WHERE owner_id = ? AND features LIKE ?`,
+		userID, `%"`+FeatureAudit+`"%`).Scan(&last); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		s.log.WarnContext(ctx, "autopilot: read audit runner last_seen_at", "user", userID, "err", err)
+	}
 	if last.Valid && last.Int64 > created {
 		return last.Int64
 	}
@@ -1237,10 +1257,12 @@ func (s *Service) roundHasFinishedAudit(ctx context.Context, roundID int64) bool
 	}
 	num := strconv.FormatInt(roundID, 10)
 	var exists bool
-	_ = s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
+	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM code_audits
 		WHERE (request_key IN (?, ?, ?) OR request_key LIKE ?) AND status = ?
-	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(roundID), AuditDone).Scan(&exists)
+	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(roundID), AuditDone).Scan(&exists); err != nil {
+		s.log.WarnContext(ctx, "autopilot: check finished audit for round", "round", roundID, "err", err)
+	}
 	return exists
 }
 
@@ -1275,8 +1297,9 @@ func (s *Service) endHeldRunWith(ctx context.Context, actor *Actor, issueID int6
 // review that finished isn't shown.
 type SessionReview struct {
 	Task string `json:"task"`
-	// Stage: queued, audit, starting, running, waiting (on the screen, a
-	// runner, its turn), failed, skipped or interrupted.
+	// Stage: queued, audit_queued, audit, starting, running, waiting (on the
+	// screen, a runner, its turn), paused (on a usage/quota limit), failed,
+	// skipped or interrupted.
 	Stage  string    `json:"stage"`
 	Label  string    `json:"label"`
 	Detail string    `json:"detail,omitempty"`
@@ -1318,6 +1341,8 @@ func reviewStage(state, reason, stepState, stepReason, stepDetail, auditJob, alt
 		return "audit", "Another model auditing", "Another model is reading the change. The session gets its findings when it's done."
 	case stepState == StepDue:
 		return "queued", "Review queued", "It starts within a minute or so."
+	case stepState == StepWaiting && isQuotaPauseReason(stepReason):
+		return "paused", "Review paused", stepDetail
 	}
 	return "waiting", "Review waiting", stepDetail
 }
