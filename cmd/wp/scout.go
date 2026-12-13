@@ -96,6 +96,12 @@ func cmdScoutRun(c *cli, args []string) error {
 	if *budget <= 0 {
 		return c.usage("--budget must be > 0")
 	}
+	if *verifyFlag && *noVerifyFlag {
+		return c.usage("--verify and --no-verify conflict")
+	}
+	if *dedupFlag && *noDedupFlag {
+		return c.usage("--dedup and --no-dedup conflict")
+	}
 
 	setFlags := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
@@ -159,16 +165,16 @@ func cmdScoutRun(c *cli, args []string) error {
 		verifyModel = &vm
 	}
 
+	// An explicit CLI switch overrides the manifest's dedup and no_dedup
+	// settings; with neither switch, a manifest no_dedup wins over enabled.
 	dedupEnabled := *dedupFlag
 	noDedup := *noDedupFlag
 	dedupModelRaw := strings.TrimSpace(*dedupModelFlag)
 	threshold := *dedupThreshold
 	if manifest.Dedup != nil {
-		if !dedupEnabled && manifest.Dedup.Enabled {
-			dedupEnabled = true
-		}
-		if !noDedup && manifest.Dedup.NoDedup {
-			noDedup = true
+		if !*dedupFlag && !*noDedupFlag {
+			dedupEnabled = manifest.Dedup.Enabled
+			noDedup = manifest.Dedup.NoDedup
 		}
 		if dedupModelRaw == "" {
 			dedupModelRaw = strings.TrimSpace(manifest.Dedup.Model)
@@ -176,6 +182,9 @@ func cmdScoutRun(c *cli, args []string) error {
 		if !setFlags["dedup-threshold"] && manifest.Dedup.Threshold > 0 {
 			threshold = manifest.Dedup.Threshold
 		}
+	}
+	if noDedup {
+		dedupEnabled = false
 	}
 	var dedupModel *scout.ModelSpec
 	if dedupModelRaw != "" {

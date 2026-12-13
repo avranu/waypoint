@@ -323,6 +323,49 @@ func TestScoutConfinementAntigravitySymlinksBudgetAndFlagPrecedence(t *testing.T
 		t.Errorf("--no-verify should disable manifest verify.enabled=true, got %v", dry["verify"])
 	}
 
+	// 4b. --no-dedup MUST override manifest dedup.enabled=true, --dedup MUST
+	// override manifest no_dedup, and contradictory switches are refused.
+	manifestDedupOn := filepath.Join(t.TempDir(), "manifest-dedup-on.json")
+	writeFile(t, manifestDedupOn, `{
+  "goal": "dedup enabled in manifest",
+  "dedup": {"enabled": true},
+  "slices": [{"id": "s1", "question": "check a.go"}]
+}`)
+	code, out, errOut = runWPInDir(t, repo, "scout", manifestDedupOn, "--models", "haiku", "--no-dedup", "--dry-run", "--json")
+	if code != 0 {
+		t.Fatalf("--no-dedup dry-run failed: code=%d err=%q", code, errOut)
+	}
+	dry = nil
+	if err := json.Unmarshal([]byte(out), &dry); err != nil {
+		t.Fatalf("parse dry JSON: %v", err)
+	}
+	if dry["dedup"] != false || dry["no_dedup"] != true {
+		t.Errorf("--no-dedup should disable manifest dedup.enabled=true, got dedup=%v no_dedup=%v", dry["dedup"], dry["no_dedup"])
+	}
+	manifestNoDedup := filepath.Join(t.TempDir(), "manifest-no-dedup.json")
+	writeFile(t, manifestNoDedup, `{
+  "goal": "dedup disabled in manifest",
+  "dedup": {"no_dedup": true},
+  "slices": [{"id": "s1", "question": "check a.go"}]
+}`)
+	code, out, errOut = runWPInDir(t, repo, "scout", manifestNoDedup, "--models", "haiku", "--dedup", "--dry-run", "--json")
+	if code != 0 {
+		t.Fatalf("--dedup dry-run failed: code=%d err=%q", code, errOut)
+	}
+	dry = nil
+	if err := json.Unmarshal([]byte(out), &dry); err != nil {
+		t.Fatalf("parse dry JSON: %v", err)
+	}
+	if dry["dedup"] != true || dry["no_dedup"] != false {
+		t.Errorf("--dedup should override manifest no_dedup, got dedup=%v no_dedup=%v", dry["dedup"], dry["no_dedup"])
+	}
+	for _, pair := range [][]string{{"--dedup", "--no-dedup"}, {"--verify", "--no-verify"}} {
+		code, _, errOut = runWPInDir(t, repo, "scout", manifestPath, "--models", "haiku", pair[0], pair[1], "--dry-run")
+		if code == 0 || !strings.Contains(errOut, "conflict") {
+			t.Errorf("%s with %s should be refused: code=%d err=%q", pair[0], pair[1], code, errOut)
+		}
+	}
+
 	// 5. Checkout containing an escaping symlink MUST be refused in confined mode WITHOUT deleting the symlink.
 	outside := filepath.Join(parent, "secret.txt")
 	writeFile(t, outside, "top secret\n")
