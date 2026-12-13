@@ -73,6 +73,8 @@ func RenderMarkdown(b *Bundle) string {
 					verifyContested++
 				case VerifyInconclusive:
 					verifyInconclusive++
+				default:
+					verifyFailed++
 				}
 			}
 		}
@@ -100,7 +102,7 @@ func RenderMarkdown(b *Bundle) string {
 	})
 
 	// Header
-	title := fmt.Sprintf("# Scout Report: %s", b.Meta.ID)
+	title := fmt.Sprintf("# Scout Report: %s", mdLine(b.Meta.ID))
 	if b.Meta.Partial {
 		title += " (PARTIAL)"
 	}
@@ -125,7 +127,7 @@ func RenderMarkdown(b *Bundle) string {
 	if b.Meta.ScopeKnown && b.Meta.BaseRef != "" {
 		baseStr = "base: " + b.Meta.BaseRef
 	}
-	fmt.Fprintf(&out, "Repo: `%s` | HEAD: `%s` (%s) | %s\n", repo, shortHead, dirtyStr, baseStr)
+	fmt.Fprintf(&out, "Repo: %s | HEAD: %s (%s) | %s\n", mdCodeSpan(repo), mdCodeSpan(shortHead), dirtyStr, mdLine(baseStr))
 
 	findingDisplayCount := len(findings)
 	if len(b.DedupGroups) > 0 {
@@ -148,7 +150,7 @@ func RenderMarkdown(b *Bundle) string {
 	}
 	fmt.Fprintf(&out, "Deterministic quotes: %d/%d verified%s | Cost: %s\n",
 		verifiedQuotes, totalQuotes, verifySummary, costLabel)
-	fmt.Fprintf(&out, "Inspect raw slice: `wp scout show %s --slice <slice_id>`\n", b.Meta.ID)
+	fmt.Fprintf(&out, "Inspect raw slice: %s\n", mdCodeSpan("wp scout show "+b.Meta.ID+" --slice <slice_id>"))
 
 	// FINDINGS
 	out.WriteString("\n## FINDINGS\n\n")
@@ -158,12 +160,12 @@ func RenderMarkdown(b *Bundle) string {
 			if g.Restored {
 				restoredTag = " *(restored singleton)*"
 			}
-			fmt.Fprintf(&out, "- **[%s] %s** (%s)%s\n", strings.ToUpper(normalizeSeverity(g.Severity)), g.Title, strings.Join(g.ClaimIDs, ", "), restoredTag)
+			fmt.Fprintf(&out, "- **[%s] %s** (%s)%s\n", strings.ToUpper(normalizeSeverity(g.Severity)), mdLine(g.Title), mdLine(strings.Join(g.ClaimIDs, ", ")), restoredTag)
 			if strings.TrimSpace(g.Scenario) != "" {
-				fmt.Fprintf(&out, "  - Scenario: %s\n", strings.TrimSpace(g.Scenario))
+				fmt.Fprintf(&out, "  - Scenario: %s\n", mdLine(g.Scenario))
 			}
 			if g.Note != nil && strings.TrimSpace(*g.Note) != "" {
-				fmt.Fprintf(&out, "  - Note: %s\n", strings.TrimSpace(*g.Note))
+				fmt.Fprintf(&out, "  - Note: %s\n", mdLine(*g.Note))
 			}
 			for _, id := range g.ClaimIDs {
 				cl, ok := claimByID[id]
@@ -176,9 +178,9 @@ func RenderMarkdown(b *Bundle) string {
 	} else if len(findings) > 0 {
 		for _, cl := range findings {
 			vBadge := formatVerifyBadge(cl.Verify, cl.Model)
-			fmt.Fprintf(&out, "- **[%s] %s: %s**%s\n", strings.ToUpper(normalizeSeverity(cl.Severity)), cl.ID, cl.Statement, vBadge)
+			fmt.Fprintf(&out, "- **[%s] %s: %s**%s\n", strings.ToUpper(normalizeSeverity(cl.Severity)), cl.ID, mdLine(cl.Statement), vBadge)
 			if strings.TrimSpace(cl.Scenario) != "" {
-				fmt.Fprintf(&out, "  - Scenario: %s\n", strings.TrimSpace(cl.Scenario))
+				fmt.Fprintf(&out, "  - Scenario: %s\n", mdLine(cl.Scenario))
 			}
 			writeClaimEvidenceLines(&out, cl, "  ")
 		}
@@ -192,9 +194,9 @@ func RenderMarkdown(b *Bundle) string {
 		for _, cf := range b.Conflicts {
 			loc := ""
 			if cf.Path != "" {
-				loc = fmt.Sprintf(" (`%s` %s)", cf.Path, cf.LineSpan)
+				loc = fmt.Sprintf(" (%s %s)", mdCodeSpan(cf.Path), mdLine(cf.LineSpan))
 			}
-			fmt.Fprintf(&out, "- **[%s]**%s: %s\n", cf.Kind, loc, cf.Summary)
+			fmt.Fprintf(&out, "- **[%s]**%s: %s\n", mdLine(cf.Kind), loc, mdLine(cf.Summary))
 		}
 	}
 
@@ -202,12 +204,12 @@ func RenderMarkdown(b *Bundle) string {
 	if len(contested) > 0 {
 		out.WriteString("\n## CONTESTED BY VERIFIER\n\n")
 		for _, cl := range contested {
-			fmt.Fprintf(&out, "- **[%s] %s: %s** *(slice `%s`, model `%s`)*\n",
-				strings.ToUpper(normalizeSeverity(cl.Severity)), cl.ID, cl.Statement, cl.SliceID, cl.Model)
+			fmt.Fprintf(&out, "- **[%s] %s: %s** *(slice %s, model %s)*\n",
+				strings.ToUpper(normalizeSeverity(cl.Severity)), cl.ID, mdLine(cl.Statement), mdCodeSpan(cl.SliceID), mdCodeSpan(cl.Model))
 			out.WriteString("  - Original evidence:\n")
 			writeVerifiedQuotes(&out, cl.Checks, "    ")
 			if cl.Verify != nil {
-				fmt.Fprintf(&out, "  - Verifier (`%s`) reason: %s\n", cl.Verify.Model, strings.TrimSpace(cl.Verify.Reason))
+				fmt.Fprintf(&out, "  - Verifier (%s) reason: %s\n", mdCodeSpan(cl.Verify.Model), mdLine(cl.Verify.Reason))
 				out.WriteString("  - Counter-evidence:\n")
 				writeVerifiedQuotes(&out, cl.Verify.Checks, "    ")
 			}
@@ -218,24 +220,24 @@ func RenderMarkdown(b *Bundle) string {
 	if len(unverifiedClaims) > 0 || len(unverifiedSlices) > 0 {
 		out.WriteString("\n## FAILED EVIDENCE / UNVERIFIED CLAIMS\n\n")
 		for _, cl := range unverifiedClaims {
-			fmt.Fprintf(&out, "- **%s** *(slice `%s`, model `%s`)*: %s\n", cl.ID, cl.SliceID, cl.Model, cl.Statement)
+			fmt.Fprintf(&out, "- **%s** *(slice %s, model %s)*: %s\n", cl.ID, mdCodeSpan(cl.SliceID), mdCodeSpan(cl.Model), mdLine(cl.Statement))
 			if len(cl.Checks) == 0 {
 				out.WriteString("  - No evidence citations provided.\n")
 			}
 			for _, qc := range cl.Checks {
-				fmt.Fprintf(&out, "  - `%s:%d-%d` — `%s` (%s)\n", qc.Evidence.Path, qc.Evidence.StartLine, qc.Evidence.EndLine, qc.Status, qc.Reason)
+				fmt.Fprintf(&out, "  - %s — %s (%s)\n", mdCodeSpan(fmt.Sprintf("%s:%d-%d", qc.Evidence.Path, qc.Evidence.StartLine, qc.Evidence.EndLine)), mdCodeSpan(qc.Status), mdLine(qc.Reason))
 			}
 		}
 		for _, sr := range unverifiedSlices {
 			flags := ""
 			if len(sr.Flags) > 0 {
-				flags = " [" + strings.Join(sr.Flags, ", ") + "]"
+				flags = " [" + mdLine(strings.Join(sr.Flags, ", ")) + "]"
 			}
 			sum := ""
 			if sr.Output != nil {
-				sum = strings.TrimSpace(sr.Output.Summary)
+				sum = mdLine(sr.Output.Summary)
 			}
-			fmt.Fprintf(&out, "- Slice `%s` (`%s`) -> `UNVERIFIED`%s: %s\n", sr.SliceID, sr.Model, flags, sum)
+			fmt.Fprintf(&out, "- Slice %s (%s) -> `UNVERIFIED`%s: %s\n", mdCodeSpan(sr.SliceID), mdCodeSpan(sr.Model), flags, sum)
 		}
 	}
 
@@ -247,7 +249,7 @@ func RenderMarkdown(b *Bundle) string {
 			continue
 		}
 		for _, l := range sr.Output.Leads {
-			l = strings.TrimSpace(l)
+			l = mdLine(l)
 			if l == "" || seenLeads[l] {
 				continue
 			}
@@ -267,25 +269,28 @@ func RenderMarkdown(b *Bundle) string {
 	for _, sr := range problemSlices {
 		fb := ""
 		if sr.FallbackFrom != "" {
-			fb = fmt.Sprintf(" (fallback from `%s`)", sr.FallbackFrom)
+			fb = fmt.Sprintf(" (fallback from %s)", mdCodeSpan(sr.FallbackFrom))
 		}
-		uncheckedLines = append(uncheckedLines, fmt.Sprintf("- Slice `%s` (`%s`%s): `%s` — %s", sr.SliceID, sr.Model, fb, sr.Status, sr.Error))
+		uncheckedLines = append(uncheckedLines, fmt.Sprintf("- Slice %s (%s%s): %s — %s", mdCodeSpan(sr.SliceID), mdCodeSpan(sr.Model), fb, mdCodeSpan(sr.Status), mdLine(sr.Error)))
 	}
 	for _, sr := range b.Slices {
 		if sr.Status == StatusOK && sr.FallbackFrom != "" {
-			uncheckedLines = append(uncheckedLines, fmt.Sprintf("- Slice `%s`: ran on fallback `%s` after `%s` hit rate/plan limit", sr.SliceID, sr.Model, sr.FallbackFrom))
+			uncheckedLines = append(uncheckedLines, fmt.Sprintf("- Slice %s: ran on fallback %s after %s hit rate/plan limit", mdCodeSpan(sr.SliceID), mdCodeSpan(sr.Model), mdCodeSpan(sr.FallbackFrom)))
 		}
 		if sr.Output != nil {
 			for _, nc := range sr.Output.NotChecked {
-				nc = strings.TrimSpace(nc)
+				nc = mdLine(nc)
 				if nc != "" {
-					uncheckedLines = append(uncheckedLines, fmt.Sprintf("- [%s] not checked: %s", sr.SliceID, nc))
+					uncheckedLines = append(uncheckedLines, fmt.Sprintf("- [%s] not checked: %s", mdLine(sr.SliceID), nc))
 				}
 			}
 		}
 	}
 	if b.DedupError != "" {
-		uncheckedLines = append(uncheckedLines, fmt.Sprintf("- Dedup pass failed (showing ungrouped verified findings): %s", b.DedupError))
+		uncheckedLines = append(uncheckedLines, fmt.Sprintf("- Dedup pass failed (showing ungrouped verified findings): %s", mdLine(b.DedupError)))
+	}
+	for _, ce := range b.Meta.CheckpointErrors {
+		uncheckedLines = append(uncheckedLines, fmt.Sprintf("- Checkpoint write failed (result kept only in bundle.json): %s", mdLine(ce)))
 	}
 	if len(uncheckedLines) > 0 {
 		out.WriteString("\n## UNCHECKED\n\n")
@@ -301,14 +306,14 @@ func RenderMarkdown(b *Bundle) string {
 			var refs []string
 			for _, qc := range sr.CheckedChecks {
 				if qc.Status == QuoteVerified {
-					refs = append(refs, fmt.Sprintf("`%s:%d-%d`", qc.Evidence.Path, qc.MatchedStart, qc.MatchedEnd))
+					refs = append(refs, mdCodeSpan(fmt.Sprintf("%s:%d-%d", qc.Evidence.Path, qc.MatchedStart, qc.MatchedEnd)))
 				}
 			}
 			sum := ""
 			if sr.Output != nil {
-				sum = strings.TrimSpace(sr.Output.Summary)
+				sum = mdLine(sr.Output.Summary)
 			}
-			fmt.Fprintf(&out, "- `%s` (`%s`): %s [%s]\n", sr.SliceID, sr.Model, sum, strings.Join(refs, ", "))
+			fmt.Fprintf(&out, "- %s (%s): %s [%s]\n", mdCodeSpan(sr.SliceID), mdCodeSpan(sr.Model), sum, strings.Join(refs, ", "))
 		}
 	}
 
@@ -322,41 +327,60 @@ func formatVerifyBadge(v *VerifyResult, claimModel string) string {
 	sameModel := claimModel != "" && v.Model != "" && v.Model == claimModel
 	if v.Status != "" && v.Status != StatusOK {
 		if sameModel {
-			return fmt.Sprintf(" [VERIFY FAILED: %s, same-model]", v.Status)
+			return fmt.Sprintf(" [VERIFY FAILED: %s, same-model]", mdLine(v.Status))
 		}
-		return fmt.Sprintf(" [VERIFY FAILED: %s]", v.Status)
+		return fmt.Sprintf(" [VERIFY FAILED: %s]", mdLine(v.Status))
 	}
 	if v.EffectiveVerdict == "" {
-		return ""
+		// A verify record with no verdict never finished; say so rather
+		// than leave the finding looking unverified-by-choice.
+		return " [VERIFY FAILED: no verdict]"
 	}
 	head := v.EffectiveVerdict
 	if sameModel {
 		head += ", same-model"
 	}
 	if len(v.Flags) > 0 {
-		return fmt.Sprintf(" [%s: %s]", head, strings.Join(v.Flags, ","))
+		return fmt.Sprintf(" [%s: %s]", mdLine(head), mdLine(strings.Join(v.Flags, ",")))
 	}
-	return fmt.Sprintf(" [%s]", head)
+	return fmt.Sprintf(" [%s]", mdLine(head))
 }
 
 func writeClaimEvidenceLines(out *strings.Builder, cl ClaimRecord, indent string) {
 	vBadge := formatVerifyBadge(cl.Verify, cl.Model)
-	fmt.Fprintf(out, "%s- Source: `%s` / slice `%s` / model `%s` (`%s`)%s\n", indent, cl.ID, cl.SliceID, cl.Model, cl.DiffScope, vBadge)
+	fmt.Fprintf(out, "%s- Source: %s / slice %s / model %s (%s)%s\n", indent, mdCodeSpan(cl.ID), mdCodeSpan(cl.SliceID), mdCodeSpan(cl.Model), mdCodeSpan(cl.DiffScope), vBadge)
 	writeVerifiedQuotes(out, cl.Checks, indent+"  ")
 	if cl.Verify != nil {
 		if cl.Verify.Status != "" && cl.Verify.Status != StatusOK {
-			errText := strings.TrimSpace(cl.Verify.Error)
+			errText := mdLine(cl.Verify.Error)
 			if errText == "" {
-				errText = cl.Verify.Status
+				errText = mdLine(cl.Verify.Status)
 			}
-			fmt.Fprintf(out, "%s  - Verifier (`%s`) failed (%s): %s\n", indent, cl.Verify.Model, cl.Verify.Status, errText)
+			fmt.Fprintf(out, "%s  - Verifier (%s) failed (%s): %s\n", indent, mdCodeSpan(cl.Verify.Model), mdLine(cl.Verify.Status), errText)
+		} else if cl.Verify.EffectiveVerdict == "" {
+			fmt.Fprintf(out, "%s  - Verifier (%s) failed: no verdict recorded\n", indent, mdCodeSpan(cl.Verify.Model))
 		} else if cl.Verify.Reason != "" {
-			fmt.Fprintf(out, "%s  - Verifier (`%s`): %s\n", indent, cl.Verify.Model, strings.TrimSpace(cl.Verify.Reason))
+			fmt.Fprintf(out, "%s  - Verifier (%s): %s\n", indent, mdCodeSpan(cl.Verify.Model), mdLine(cl.Verify.Reason))
 		}
 	}
 }
 
+// mdLine flattens model- or manifest-supplied text onto one Markdown line so
+// a newline in it cannot start a heading, list item or fence in the report.
+func mdLine(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	return strings.ReplaceAll(s, "\n", " ⏎ ")
+}
+
+// OneLine flattens model-supplied text onto one line for plain-text views.
+func OneLine(s string) string { return mdLine(s) }
+
+// mdCodeSpan wraps s in a code span whose fence is longer than any backtick
+// run inside it, after flattening it to one line.
 func mdCodeSpan(s string) string {
+	s = mdLine(s)
 	maxRun, cur := 0, 0
 	for i := 0; i < len(s); i++ {
 		if s[i] == '`' {
@@ -380,7 +404,6 @@ func writeVerifiedQuotes(out *strings.Builder, checks []QuoteCheck, indent strin
 		if qc.Status != QuoteVerified {
 			continue
 		}
-		q := strings.ReplaceAll(strings.TrimSpace(qc.Evidence.Quote), "\n", " ⏎ ")
-		fmt.Fprintf(out, "%s- `%s:%d-%d` (%s): %s\n", indent, qc.Evidence.Path, qc.MatchedStart, qc.MatchedEnd, qc.DiffScope, mdCodeSpan(q))
+		fmt.Fprintf(out, "%s- %s (%s): %s\n", indent, mdCodeSpan(fmt.Sprintf("%s:%d-%d", qc.Evidence.Path, qc.MatchedStart, qc.MatchedEnd)), mdLine(qc.DiffScope), mdCodeSpan(qc.Evidence.Quote))
 	}
 }

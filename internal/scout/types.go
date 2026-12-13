@@ -277,6 +277,9 @@ type BundleMeta struct {
 	Partial         bool              `json:"partial,omitempty"`
 	DurationMS      int64             `json:"duration_ms"`
 	TotalUsage      TokenUsage        `json:"total_usage"`
+	// CheckpointErrors lists per-slice checkpoint writes that failed; those
+	// slices survive only in this bundle.json, not in slices/.
+	CheckpointErrors []string `json:"checkpoint_errors,omitempty"`
 }
 
 // Bundle is the complete persisted evidence bundle for a `wp scout` run.

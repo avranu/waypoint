@@ -473,20 +473,20 @@ func cmdScoutShow(c *cli, args []string) error {
 				fmt.Fprintf(c.out, "Flags: %s\n", strings.Join(sr.Flags, ", "))
 			}
 			if sr.Error != "" {
-				fmt.Fprintf(c.out, "Error: %s\n", sr.Error)
+				fmt.Fprintf(c.out, "Error: %s\n", scout.OneLine(sr.Error))
 			}
 			if sr.Output != nil {
-				fmt.Fprintf(c.out, "Summary: %s\n", sr.Output.Summary)
+				fmt.Fprintf(c.out, "Summary: %s\n", scout.OneLine(sr.Output.Summary))
 				if len(sr.CheckedChecks) > 0 {
 					c.println("Checked:")
 					for _, qc := range sr.CheckedChecks {
-						fmt.Fprintf(c.out, "  - %s:%d-%d [%s] %s\n", qc.Evidence.Path, qc.Evidence.StartLine, qc.Evidence.EndLine, qc.Status, qc.Evidence.Quote)
+						fmt.Fprintf(c.out, "  - %s:%d-%d [%s] %s\n", qc.Evidence.Path, qc.Evidence.StartLine, qc.Evidence.EndLine, qc.Status, scout.OneLine(qc.Evidence.Quote))
 					}
 				}
 				if len(sr.Output.Claims) > 0 {
 					c.println("Claims:")
 					for _, cl := range sr.Output.Claims {
-						fmt.Fprintf(c.out, "  - %s\n", cl.Statement)
+						fmt.Fprintf(c.out, "  - %s\n", scout.OneLine(cl.Statement))
 					}
 				}
 			}

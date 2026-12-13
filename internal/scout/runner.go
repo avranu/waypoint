@@ -384,7 +384,9 @@ func Run(ctx context.Context, cfg RunConfig, manifest Manifest, runner WorkerRun
 	}
 
 	if store != nil && bundleDir != "" {
-		_ = store.SaveInitialBundle(bundleDir, &Bundle{
+		// Without this file a killed run leaves nothing List can find, so a
+		// store that cannot take it stops the run before any model is paid.
+		if err := store.SaveInitialBundle(bundleDir, &Bundle{
 			Meta: BundleMeta{
 				ID:           bundleID,
 				CreatedAt:    start.UTC(),
@@ -397,7 +399,9 @@ func Run(ctx context.Context, cfg RunConfig, manifest Manifest, runner WorkerRun
 				Partial:      true,
 			},
 			Manifest: manifest,
-		})
+		}); err != nil {
+			return nil, fmt.Errorf("save initial scout bundle: %w", err)
+		}
 	}
 
 	// Split BatchTimeout across stages: reserve up to 20% for verify and 10%
@@ -444,6 +448,7 @@ func Run(ctx context.Context, cfg RunConfig, manifest Manifest, runner WorkerRun
 	results := make([]SliceResult, len(tasks))
 	var wg sync.WaitGroup
 	var saveMu sync.Mutex
+	var checkpointErrs []string
 
 	for _, task := range tasks {
 		wg.Add(1)
@@ -453,7 +458,9 @@ func Run(ctx context.Context, cfg RunConfig, manifest Manifest, runner WorkerRun
 			results[t.idx] = sr
 			if store != nil && bundleDir != "" {
 				saveMu.Lock()
-				_ = store.SaveSlice(bundleDir, t.idx, sr)
+				if err := store.SaveSlice(bundleDir, t.idx, sr); err != nil {
+					checkpointErrs = append(checkpointErrs, fmt.Sprintf("slice %s (%s): %v", sr.SliceID, sr.Model, err))
+				}
 				saveMu.Unlock()
 			}
 		}(task)
@@ -649,23 +656,24 @@ func Run(ctx context.Context, cfg RunConfig, manifest Manifest, runner WorkerRun
 
 	bundle := &Bundle{
 		Meta: BundleMeta{
-			ID:              bundleID,
-			CreatedAt:       start.UTC(),
-			RepoSlug:        cfg.RepoSlug,
-			RepoRoot:        cfg.RepoRoot,
-			BaseRef:         diffScope.BaseRef,
-			MergeBaseSHA:    diffScope.MergeBaseSHA,
-			ScopeKnown:      diffScope.ScopeKnown,
-			HeadSHA:         wtState.HeadSHA,
-			Dirty:           wtState.Dirty,
-			DirtyHash:       wtState.DirtyHash,
-			ManifestHash:    manifestHash,
-			Models:          modelNames,
-			Fallback:        fallbackName,
-			CitedFileHashes: citedHashes,
-			Partial:         partial,
-			DurationMS:      nowFn().Sub(start).Milliseconds(),
-			TotalUsage:      totalUsage,
+			ID:               bundleID,
+			CreatedAt:        start.UTC(),
+			RepoSlug:         cfg.RepoSlug,
+			RepoRoot:         cfg.RepoRoot,
+			BaseRef:          diffScope.BaseRef,
+			MergeBaseSHA:     diffScope.MergeBaseSHA,
+			ScopeKnown:       diffScope.ScopeKnown,
+			HeadSHA:          wtState.HeadSHA,
+			Dirty:            wtState.Dirty,
+			DirtyHash:        wtState.DirtyHash,
+			ManifestHash:     manifestHash,
+			Models:           modelNames,
+			Fallback:         fallbackName,
+			CitedFileHashes:  citedHashes,
+			Partial:          partial,
+			DurationMS:       nowFn().Sub(start).Milliseconds(),
+			TotalUsage:       totalUsage,
+			CheckpointErrors: checkpointErrs,
 		},
 		Manifest:    manifest,
 		Slices:      results,
