@@ -300,7 +300,11 @@ func TestStalledLineLeavesAnOutsidersPullRequestToAPerson(t *testing.T) {
 	if err != nil || len(prs) != 1 {
 		t.Fatalf("armed: %v %v", prs, err)
 	}
-	body := stalledLineBody(pr.Repo, line.base, be.clockNow(), be.s.stalledLineTelling(be.ctx, prs, 0))
+	told, _, err := be.s.stalledLineTelling(be.ctx, prs, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := stalledLineBody(pr.Repo, line.base, be.clockNow(), told)
 	if !strings.Contains(body, "isn't a member of this project") || strings.Contains(body, "wp pr babysit N") {
 		t.Fatalf("body:\n%s", body)
 	}
@@ -321,7 +325,11 @@ func TestStalledLineSaysWhatApplies(t *testing.T) {
 		t.Fatalf("armed: %v %v", prs, err)
 	}
 	since := time.Date(2026, 11, 2, 4, 12, 0, 0, time.UTC)
-	body := stalledLineBody(pr.Repo, line.base, since, be.s.stalledLineTelling(be.ctx, prs, 0))
+	told, _, err := be.s.stalledLineTelling(be.ctx, prs, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := stalledLineBody(pr.Repo, line.base, since, told)
 	if !strings.Contains(body, "since 2 Nov 04:12 UTC") || !strings.Contains(body, "It has one armed pull request") || !strings.Contains(body, "wp pr comments N") ||
 		!strings.Contains(body, "quiet again for 3 hours") {
 		t.Fatalf("body:\n%s", body)
@@ -466,12 +474,30 @@ func TestStalledLineRequestSurvivesARound(t *testing.T) {
 		t.Fatalf("request %d (%v), want #%d unchanged:\n%s", id, err, first, again)
 	}
 
-	// What it waits for changes: the old request expires and a new one says so.
+	// It waits for a person for another reason: the same request says so, its
+	// time kept, and nothing is filed anew.
 	be.setBabysitState(BabysitNeedsPerson, "couldn't merge: the forge refused", false)
 	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
 	be.s.watchLines(be.ctx)
-	if open, all := stalledLineRequests(t, be); open != 1 || all != 2 {
+	if open, all := stalledLineRequests(t, be); open != 1 || all != 1 {
 		t.Fatalf("after a new reason: %d open of %d", open, all)
+	}
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id, body FROM requests WHERE tool_use_id LIKE ? AND state = 'open'`, lineStalledKey+"%").Scan(&id, &again); err != nil || id != first ||
+		!strings.Contains(again, "the forge refused") || strings.Contains(again, "audit #3489") {
+		t.Fatalf("request %d (%v), want #%d told the new reason:\n%s", id, err, first, again)
+	}
+	head, _, _ := strings.Cut(body, "\n\n")
+	if !strings.HasPrefix(again, head+"\n\n") {
+		t.Fatalf("its time changed:\n%s\nwas\n%s", again, body)
+	}
+
+	// It waits for something else in kind: the old request expires and a new
+	// one says so.
+	be.setBabysitState(BabysitStopped, "by hand", true)
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	be.s.watchLines(be.ctx)
+	if open, all := stalledLineRequests(t, be); open != 1 || all != 2 {
+		t.Fatalf("after something new: %d open of %d", open, all)
 	}
 }
 
@@ -589,26 +615,43 @@ func TestStalledLineDecidedRequestIsNotFiledAgain(t *testing.T) {
 	if _, all := stalledLineRequests(t, be); all != 1 {
 		t.Fatalf("asked again: %d requests", all)
 	}
+	// Nor when only the words of its wait change (a SHA, a count, a title).
+	be.s.setState(be.ctx, b, pr, BabysitWatching, "")
+	be.s.setState(be.ctx, b, pr, BabysitNeedsPerson, "couldn't merge: the forge refused 3a22c7a (2 of 3 checks)")
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET title = 'renamed' WHERE id = ?`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	be.s.watchLines(be.ctx)
+	if _, all := stalledLineRequests(t, be); all != 1 {
+		t.Fatalf("asked again over new words: %d requests", all)
+	}
+	// Something new in kind is asked.
+	be.setBabysitState(BabysitStopped, "by hand", true)
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	be.s.watchLines(be.ctx)
+	if open, all := stalledLineRequests(t, be); open != 1 || all != 2 {
+		t.Fatalf("something new: %d open of %d", open, all)
+	}
 }
 
 // A new telling that can't be filed (here a body over the limit) leaves the
 // line's open request as it was, and the next pass replaces it once one can.
 func TestStalledLineKeepsItsRequestWhenTheNewOneCantBeFiled(t *testing.T) {
-	be, pr := armedBabysit(t)
+	be, _ := armedBabysit(t)
 	be.setBabysitState(BabysitNeedsPerson, "couldn't merge: the forge refused", false)
 	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
 	be.s.watchLines(be.ctx)
 	if open, all := stalledLineRequests(t, be); open != 1 || all != 1 {
 		t.Fatalf("filed: %d open of %d", open, all)
 	}
-	b := be.babysit()
-	be.s.setState(be.ctx, b, pr, BabysitNeedsPerson, "couldn't merge: "+strings.Repeat("x", maxRequestBody))
+	be.setBabysitState(BabysitStopped, strings.Repeat("x", maxRequestBody), true)
 	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
 	be.s.watchLines(be.ctx)
 	if open, all := stalledLineRequests(t, be); open != 1 || all != 1 {
 		t.Fatalf("a telling that can't be filed: %d open of %d", open, all)
 	}
-	be.s.setState(be.ctx, b, pr, BabysitNeedsPerson, "couldn't merge: the base moved")
+	be.setBabysitState(BabysitStopped, "by hand", true)
 	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
 	be.s.watchLines(be.ctx)
 	if open, all := stalledLineRequests(t, be); open != 1 || all != 2 {
