@@ -110,6 +110,19 @@ func releaseOwnTask(ctx context.Context, q interface {
 	return err
 }
 
+// bindPrestartedSQL binds the step of a prestarted T3 session (see bindOwnSessions).
+const bindPrestartedSQL = `UPDATE autopilot_steps SET next_session = (
+			SELECT x.id FROM agent_sessions x
+			JOIN typed_prompts tp ON tp.session_id = x.id AND tp.kind = ? AND tp.consumed_at >= autopilot_steps.created_at
+			WHERE x.user_id = autopilot_steps.user_id AND x.worktree = 1 AND x.started_at >= autopilot_steps.created_at
+			  AND (x.project_id = autopilot_steps.project_id OR (x.project_id IS NULL AND EXISTS (SELECT 1 FROM agent_runs pr WHERE pr.issue_id = autopilot_steps.next_issue
+			    AND pr.user_id = autopilot_steps.user_id AND pr.session_id IS NULL AND pr.ended_at IS NULL)))
+			  AND (x.issue_id IS NULL OR x.issue_id = autopilot_steps.next_issue)
+			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id)
+			ORDER BY tp.consumed_at, x.id LIMIT 1),
+			next_session_at = coalesce(next_session_at, updated_at)
+		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_issue IS NOT NULL AND updated_at > ?`
+
 // bindOwnSessions fills in the session of a start whose session Waypoint
 // hadn't heard of when its job finished: the first run on its task since, or
 // (for prestarted T3 sessions) the first worktree session that consumed an
@@ -130,17 +143,7 @@ func (s *Service) bindOwnSessions(ctx context.Context, userID, projectID, now in
 	// Prestarted T3 sessions claim the task before the session exists (so
 	// agent_runs.session_id starts NULL) and consume an unbound TypedKickoff
 	// record on their first hook; bind the step, session, and open run together.
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET next_session = (
-			SELECT x.id FROM agent_sessions x
-			JOIN typed_prompts tp ON tp.session_id = x.id AND tp.kind = ? AND tp.consumed_at >= autopilot_steps.created_at
-			WHERE x.user_id = autopilot_steps.user_id AND x.worktree = 1 AND x.started_at >= autopilot_steps.created_at
-			  AND (x.project_id = autopilot_steps.project_id OR (x.project_id IS NULL AND EXISTS (SELECT 1 FROM agent_runs pr WHERE pr.issue_id = autopilot_steps.next_issue
-			    AND pr.user_id = autopilot_steps.user_id AND pr.session_id IS NULL AND pr.ended_at IS NULL)))
-			  AND (x.issue_id IS NULL OR x.issue_id = autopilot_steps.next_issue)
-			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id)
-			ORDER BY tp.consumed_at, x.id LIMIT 1),
-			next_session_at = coalesce(next_session_at, updated_at)
-		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_issue IS NOT NULL AND updated_at > ?`,
+	if _, err := s.db.W.ExecContext(ctx, bindPrestartedSQL,
 		TypedKickoff, userID, projectID, StepStarted, since); err != nil {
 		return err
 	}
