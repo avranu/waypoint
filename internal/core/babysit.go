@@ -1752,7 +1752,8 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 	}
 	// Ensure a verifying follow-up audit is queued (or cooling down for retry)
 	// before readiness evaluates unverified agent-fixed holds on moved heads.
-	verifyWaiting, verifyRetryLater := s.ensureVerifyingFollowUpAudit(ctx, pr)
+	verifySt := s.ensureVerifyingFollowUpAuditState(ctx, pr)
+	verifyWaiting, verifyRetryLater := verifySt.waiting, verifySt.retryLater
 	rd, err := s.readiness(ctx, pr)
 	if err != nil {
 		if readFault(err) {
@@ -1788,6 +1789,9 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 	case personal(pr, rd.Reasons) != "":
 		if (verifyWaiting || verifyRetryLater) && onlyAuditPersonal(pr, rd.Reasons) {
 			wait := "verifying follow-up audit failed; retrying after cooldown"
+			if verifySt.retryNote != "" {
+				wait = verifySt.retryNote
+			}
 			if verifyWaiting {
 				wait = "waiting for verifying follow-up audit to finish"
 			}

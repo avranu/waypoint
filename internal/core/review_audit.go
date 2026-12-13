@@ -314,6 +314,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		_, err := s.writeRows(ctx, `UPDATE work_log SET audit_note = ?, updated_at = ? WHERE id = ? AND audit_note = ''`, clipText(why, 300), s.nowMS(), review.id)
 		return err
 	}
+	gate := s.claudeGateFor(ctx, st)
 	askReviewer := func() (refused string, err error) {
 		if rv != nil {
 			return "", nil
@@ -369,26 +370,39 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 		return s.planByReviewer(ctx, st, review, rv, first, own, why, ra.at, now)
 	}
-	another := func(why string, cancel, tried bool) (reviewPlan, error) {
-		// Paused for quota, the round may only skip: no fresh audit (WP-1363).
-		if ra.alt != "" || tried || quotaSkipOnly(ctx) {
-			return fallback(why, cancel)
-		}
+	// swapOther puts the round on its :other audit in place of the current
+	// one. refused says why none could be asked for; the round is unchanged.
+	swapOther := func(why string, cancel bool) (plan reviewPlan, refused string, err error) {
 		id, err := s.auditForRound(ctx, st, review, first, reviewOtherAuditKey)
-		if err != nil && !errors.As(err, &auditRefused{}) && !errors.Is(err, errNoRoundPR) {
-			return reviewPlan{}, err
+		if errors.As(err, &auditRefused{}) || errors.Is(err, errNoRoundPR) {
+			return reviewPlan{}, err.Error(), nil
 		}
 		if err != nil {
-			return fallback(why+"; the round's own audit couldn't be asked for: "+err.Error(), cancel)
+			return reviewPlan{}, "", err
 		}
 		if cancel {
 			cancelAudit()
 		}
 		if _, err := s.writeRows(ctx, `UPDATE work_log SET audit_id = ?, audit_at = ?, audit_alt = ?, updated_at = ? WHERE id = ? AND audit_alt = ''`,
 			id, now, clipText(why, 300), now, review.id); err != nil {
+			return reviewPlan{}, "", err
+		}
+		plan, err = s.planReview(ctx, st, review, now)
+		return plan, "", err
+	}
+	another := func(why string, cancel, tried bool) (reviewPlan, error) {
+		// Paused for quota, the round may only skip: no fresh audit (WP-1363).
+		if ra.alt != "" || tried || quotaSkipOnly(ctx) {
+			return fallback(why, cancel)
+		}
+		plan, refused, err := swapOther(why, cancel)
+		if err != nil {
 			return reviewPlan{}, err
 		}
-		return s.planReview(ctx, st, review, now)
+		if refused != "" {
+			return fallback(why+"; the round's own audit couldn't be asked for: "+refused, cancel)
+		}
+		return plan, nil
 	}
 	if ra.note != "" {
 		// The round was noted to its Claude reviewer, which was then
@@ -455,7 +469,15 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 	if err != nil {
 		return reviewPlan{}, err
 	}
-	tried := a.targetFamily == "" && a.Weakest == stakes.barFor(reviewOtherAuditKey) && !slices.ContainsFunc(auditModelNames(s.defaultAuditChain(ctx)), func(m string) bool { return !slices.Contains(a.Models, m) })
+	otherBar := stakes.barFor(reviewOtherAuditKey)
+	if otherBar != "" && gate.paused() {
+		otherBar = reviewFloorBar
+	}
+	// otherChain is what a :other audit would run (auditForRound: the audits'
+	// own models through the gate), so tried compares with what it would ask,
+	// not with Claude models the gate keeps it from.
+	otherChain, _ := gate.chain(s.defaultAuditChain(ctx))
+	tried := a.targetFamily == "" && a.Weakest == otherBar && !slices.ContainsFunc(auditModelNames(otherChain), func(m string) bool { return !slices.Contains(a.Models, m) })
 	who := reviewAuditWho(a)
 	switch a.Status {
 	case AuditDone:
@@ -493,15 +515,42 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		} else if why := s.auditQueueFault(ctx, a, job, ra.at, now, who); why != "" {
 			return another(why, ours, tried)
 		}
-		patience := review.createdAt + reviewAuditPatience.Milliseconds()
+		patienceBase := review.createdAt
+		if gate.paused() && ra.alt != "" && ra.at > patienceBase {
+			patienceBase = ra.at
+		}
+		patience := patienceBase + reviewAuditPatience.Milliseconds()
 		odds := s.auditLandingChance(ctx, a, job, patience, now)
 		sameAsReviewer := strings.EqualFold(auditActiveModel(a), auditModelName(stakes.reviewer()))
-		// The audit is late and the round would turn to Claude: under low
-		// quota it skips instead. A reviewer asked for earlier and not yet
-		// taken was withdrawn above (withdrawIdleReviewer), so the audit,
-		// which costs no Claude quota, is waited for until it is late
-		// (audit 4029.2).
-		if rv == nil && !sameAsReviewer && (now >= patience || odds.unlikely()) {
+		// Under a Claude quota pause (claudeGate) an audit that runs long
+		// never brings in a Claude reviewer while a route off Claude is left:
+		//   - the round's audit is the person's named reviewer: it stands
+		//     and is waited for like the reviewer's own model (sameAsReviewer)
+		//     until reviewAuditWait or a queue fault hands the round to its
+		//     :other audit, which goes off Claude;
+		//   - else an off-Claude :other audit at the floor bar replaces it,
+		//     if the audits' own models have one off Claude it hasn't tried;
+		//   - else the Claude reviewer, as the last resort (askReviewer
+		//     refuses it under a hard pause).
+		// With no off-Claude route left the running audit keeps its full
+		// patience instead of being dropped on odds.unlikely(). An off-Claude
+		// audit that can't be asked for leaves no such route: the running
+		// audit is kept, not given up for the reviewer.
+		heldNamed := gate.paused() && isNamedAudit(lim, a, ra.alt)
+		offClaudeOther := gate.paused() && !heldNamed && otherBar == reviewFloorBar && a.Weakest != reviewFloorBar && ra.alt == "" &&
+			len(withoutClaudeModels(otherChain)) > 0
+		skipUnlikely := gate.paused() && !offClaudeOther
+		waitOnIt := sameAsReviewer || heldNamed
+		if rv == nil && !waitOnIt && offClaudeOther && !quotaSkipOnly(ctx) && (now >= patience || odds.unlikely()) {
+			plan, refused, err := swapOther(fmt.Sprintf("%s audit #%d %s while Claude quota is paused; trying an off-Claude audit at the floor bar",
+				upperFirst(who), a.ID, odds.late(now, patience)), false)
+			if err != nil || refused == "" {
+				return plan, err
+			}
+			s.log.Info("review round: no off-Claude audit could replace its audit; the audit stays", "round", review.id, "audit", a.ID, "why", refused)
+			offClaudeOther, skipUnlikely = false, true
+		}
+		if rv == nil && !waitOnIt && (now >= patience || (!skipUnlikely && odds.unlikely())) {
 			// A finished council sibling stands in only where the old flow
 			// used one: when no Claude reviewer can start, or (as the skip's
 			// beforeSkip) when low quota would otherwise drop the review.
@@ -537,7 +586,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			what = "waiting for"
 		}
 		if rv == nil {
-			if sameAsReviewer {
+			if waitOnIt {
 				if now >= patience {
 					if promoted, waitCouncil, perr := s.promoteFinishedCouncilSibling(ctx, st, review, first, ra.at, now); perr != nil {
 						return reviewPlan{}, perr
@@ -548,16 +597,32 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 					}
 				}
 				// The primary audit is already running the reviewer's own model
-				// (e.g. claude/sonnet); keep waiting on it without spawning a
+				// (e.g. claude/sonnet), or is the person's named reviewer under
+				// a Claude quota pause; keep waiting on it without spawning a
 				// duplicate reviewer or abandoning it for self-review at
 				// patience (reviewAuditWait and auditQueueFault bound stuck
 				// runs, matching reviewerFault for beside-it reviewers).
+				if !sameAsReviewer {
+					return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d (the reviewer named for the project) before the adversarial review of %s; no Claude review starts beside it while Claude quota is paused (%s)",
+						what, who, a.ID, review.label(), gate.why)}, nil
+				}
 				return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d (%s) before the adversarial review of %s",
 					what, who, a.ID, stakes.reviewerName(), review.label())}, nil
 			}
 			then := "a " + stakes.reviewerName() + " in a new session starts beside it"
-			wait := fmt.Sprintf("%s %s audit #%d before the adversarial review of %s; %s in %s, or sooner once the audit likely won't end by then",
+			switch {
+			case offClaudeOther:
+				then = "an audit off Claude takes its place (Claude quota is paused: " + gate.why + ")"
+			case gate.hard:
+				then = "the session reviews it itself, since no Claude review can start while Claude quota is paused (" + gate.why + ")"
+			}
+			wait := fmt.Sprintf("%s %s audit #%d before the adversarial review of %s; %s in %s",
 				what, who, a.ID, review.label(), then, ShortDuration(time.Duration(patience-now)*time.Millisecond))
+			// Under a pause with no route off Claude the audit keeps its full
+			// patience (skipUnlikely), so nothing comes sooner.
+			if !skipUnlikely {
+				wait += ", or sooner once the audit likely won't end by then"
+			}
 			if odds.known {
 				wait += fmt.Sprintf(" (%s)", odds)
 			}
@@ -1143,19 +1208,129 @@ func (s *Service) writePanelReview(ctx context.Context, review *roundRow, text s
 }
 
 // reviewerFault is why the round stops waiting for its reviewer ("" while
-// it waits): no runner that could take it for reviewAuditQueueWait, counted
+// it waits): if a runner is actively running the reviewer job, bound it by
+// reviewAuditWait from when the job started (matching the primary audit path
+// rather than misclassifying an active run as "between attempts" after 1h);
+// otherwise no runner that could take it for reviewAuditQueueWait, counted
 // from the round's start (since) while its job is queued, so a reviewer
-// whose runners were gone all along doesn't wait that long again. Its
-// job's own time limit ends one that runs too long.
+// whose runners were gone all along doesn't wait that long again.
 func (s *Service) reviewerFault(ctx context.Context, rv *CodeAudit, since, now int64) (string, error) {
 	job, err := s.auditJobInfo(ctx, rv)
 	if err != nil {
 		return "", err
 	}
+	if rv.Status == AuditRunning && job != nil && job.State == "running" {
+		started := rv.CreatedAt.UnixMilli()
+		if job.StartedAt != nil {
+			started = job.StartedAt.UnixMilli()
+		}
+		if now-started > reviewAuditWait.Milliseconds() {
+			return fmt.Sprintf("%s took longer than %s", reviewerLabel(rv), plural1(int(reviewAuditWait.Hours()), "hour")), nil
+		}
+		return "", nil
+	}
 	if job == nil || job.State != "queued" {
 		since = rv.CreatedAt.UnixMilli()
 	}
 	return s.auditQueueFault(ctx, rv, job, since, now, "the "+strings.TrimSuffix(reviewerLabel(rv), fmt.Sprintf(" #%d", rv.ID))+"'s"), nil
+}
+
+// claudeGate is a review round's one reading of Claude Code's quota pool
+// (WP-1380), and the one rule every place a round picks a model applies to
+// it (auditForRound for the round's audit, its :other audit and its Claude
+// reviewer; planReview when its audit runs long; the council's siblings):
+//
+//   - why is the pause that keeps Claude from being used freely: a runaway
+//     pause, 100% exhaustion, or a ceiling that clears in more than
+//     maxReviewQuotaWait. A brief pause or an ahead-of-pace limit is ""
+//     so a round doesn't write Claude off over a short wait.
+//   - Under it, off Claude goes first: no audit draws on Claude while a
+//     model off it can still take the review.
+//   - hard says Claude isn't to be used at all (the session itself couldn't
+//     be prompted, reviewPromptBlocked). A pause that isn't hard leaves
+//     Claude as the last resort: with nothing off Claude, the session would
+//     otherwise review its own work on the same quota.
+type claudeGate struct {
+	why  string
+	hard bool
+}
+
+func (g claudeGate) paused() bool { return g.why != "" }
+
+// chain is what an audit the round's review rests on may run of c: under a
+// pause, its models off Claude while any are left; with none, c as the last
+// resort under a pause that isn't hard, and nothing (ok false) under a hard
+// one.
+func (g claudeGate) chain(c []AgentModel) (_ []AgentModel, ok bool) {
+	if !g.paused() {
+		return c, true
+	}
+	if off := withoutClaudeModels(c); len(off) > 0 {
+		return off, true
+	}
+	return c, !g.hard && len(c) > 0
+}
+
+// beside is what an audit beside the round's own (a council sibling) may run
+// of c: never Claude under a pause, hard or not. It is never the last resort:
+// the round's own audit and its reviewer are.
+func (g claudeGate) beside(c []AgentModel) []AgentModel {
+	if !g.paused() {
+		return c
+	}
+	return withoutClaudeModels(c)
+}
+
+// refused is the error auditForRound gives when the gate leaves nothing.
+func (g claudeGate) refused() error {
+	return auditRefused{fmt.Errorf("claude quota is paused (%s)", g.why)}
+}
+
+// claudeGateFor reads the Claude quota gate for st's round (claudeGate).
+func (s *Service) claudeGateFor(ctx context.Context, st *stepRow) claudeGate {
+	on, lim, err := s.autopilotFor(ctx, s.db.R, st.userID, st.projectID)
+	if err != nil {
+		s.log.WarnContext(ctx, "review round: read the limits for the Claude quota gate", "step", st.id, "err", err)
+		return claudeGate{}
+	}
+	m, err := s.autopilotMeterForPool(ctx, st.userID, QuotaPoolClaude)
+	if err != nil {
+		s.log.WarnContext(ctx, "review round: read the Claude quota", "step", st.id, "err", err)
+		return claudeGate{}
+	}
+	now := s.now()
+	why, recheck := autopilotPaused(m, lim, now)
+	if why == "" || pauseReason(why) == PauseWeek {
+		return claudeGate{}
+	}
+	if !isRunawayPause(pauseReason(why)) && !quotaExhausted(m, why) && (recheck.IsZero() || recheck.Sub(now) <= maxReviewQuotaWait) {
+		return claudeGate{}
+	}
+	var x *AgentSession
+	if st.sessionID != 0 {
+		x = &AgentSession{ID: st.sessionID}
+	}
+	return claudeGate{why: why, hard: s.reviewPromptBlocked(ctx, st, x, on, m, why)}
+}
+
+// isNamedAudit says whether a, the round's audit, is the reviewer the person
+// named (review_model): auditForRound asked for it alone, as the round's
+// first audit (not its :other one).
+func isNamedAudit(lim AutopilotLimits, a *CodeAudit, alt string) bool {
+	named, ok := lim.namedReviewModel()
+	return ok && alt == "" && a != nil && len(a.Models) == 1 && strings.EqualFold(a.Models[0], auditModelName(named))
+}
+
+// withoutClaudeModels is chain without its Claude Code models.
+func withoutClaudeModels(chain []AgentModel) []AgentModel {
+	out := make([]AgentModel, 0, len(chain))
+	for _, m := range chain {
+		if strings.EqualFold(m.CLI, "claude") {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 // auditActiveModel returns the model name a is currently running or completed
@@ -1537,7 +1712,11 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	if err != nil {
 		return 0, err
 	}
+	gate := s.claudeGateFor(ctx, st)
 	bar := stakes.barFor(key)
+	if key == reviewOtherAuditKey && bar != "" && gate.paused() {
+		bar = reviewFloorBar
+	}
 	if key != reviewerAuditKey {
 		s.log.Info("review round: its audit's stakes", "round", review.id, "stakes", cmp(stakes.tier, StakesUnknown), "rule", StakesRule,
 			"weakest", bar, "why", stakes.why, "key", fmt.Sprintf(key, review.id))
@@ -1553,6 +1732,15 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 		return 0, err
 	}
 	named, isNamed := lim.namedReviewModel()
+	if isNamed && key == reviewAuditKey {
+		// The person's named reviewer stands unless the gate leaves it
+		// nothing (a Claude model under a hard pause): then the round's
+		// audit is the audits' own models, off Claude, as if none were named.
+		if _, ok := gate.chain([]AgentModel{named}); !ok {
+			s.log.Info("review round: the person's named reviewer can't run under the Claude quota pause", "round", review.id, "model", auditModelName(named), "why", gate.why)
+			isNamed = false
+		}
+	}
 	switch {
 	case key == reviewerAuditKey:
 		in.chain, in.weakest = []AgentModel{stakes.reviewer()}, ""
@@ -1571,8 +1759,22 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 			_, _, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, repo, model, nil)
 		}
 	}
+	// The Claude quota gate holds for every key alike (claudeGate.chain):
+	// a named or reviewer chain of one Claude model is kept as the last
+	// resort or refused, a longer one goes off Claude.
+	filterOffClaude := func() error {
+		chain, ok := gate.chain(in.chain)
+		if !ok {
+			return gate.refused()
+		}
+		in.chain = chain
+		return nil
+	}
 	if b != nil {
 		applyCouncilPrimary(b.Repo)
+		if err := filterOffClaude(); err != nil {
+			return 0, err
+		}
 		in.Project, in.Repo, in.Target, in.Ref, in.Base = b.Project, b.Repo, "branch", b.Branch, b.Base
 		return s.requestRoundAudit(ctx, review, in)
 	}
@@ -1589,6 +1791,9 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 		}
 	}
 	applyCouncilPrimary(pr.Repo)
+	if err := filterOffClaude(); err != nil {
+		return 0, err
+	}
 	in.PRID = pr.ID
 	return s.requestRoundAudit(ctx, review, in)
 }

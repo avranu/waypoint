@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -367,7 +368,11 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			}
 		}
 		if fp != nil {
-			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn); err != nil {
+			// An unreviewed release is declined as it is recorded, so Merge
+			// automatically can't arm it first; the end of the open declines
+			// it again for a pull request recorded before (WP-1908).
+			unreviewed, _ := s.unreviewedRelease(ctx, in, pick.Repo)
+			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn, unreviewed); err != nil {
 				return nil, err
 			}
 			if !res.Existing {
@@ -486,6 +491,15 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		}
 		if blockBlocking > 0 {
 			s.notifyCapOpenedOnce(ctx, actor, blockRound, blockBlocking, res.Pull)
+		}
+	} else if unreviewed, why := s.unreviewedRelease(ctx, in, pick.Repo); unreviewed {
+		// Every open of an unreviewed release, not only the one that records
+		// it: a retry finds the pull request already recorded (WP-1908).
+		if res.UnarmedReason == "" {
+			res.UnarmedReason = why
+		}
+		if derr := s.declineAutoArmAfter(ctx, actor, existing, 0); derr != nil {
+			s.log.WarnContext(ctx, "decline auto-merge on an unreviewed release", "pr", existing, "err", derr)
 		}
 	}
 	res.ClaimWarning = s.claimPR(ctx, actor, existing)
@@ -666,9 +680,38 @@ func (s *Service) openOnForge(ctx context.Context, f *Forge, repo, head, base st
 	return nil
 }
 
+// unreviewedRelease says whether in opens a pull request whose pre-PR
+// adversarial review didn't run, which nothing arms on its own (WP-1908):
+// Waypoint's own release of a round that didn't complete, or a ship whose
+// newest pre-PR round a usage limit kept from running (quota_unreviewed,
+// WP-1380). Both paths of a usage limit open alike, unarmed; whether they
+// should arm instead is a person's call (WP-2325). why is for the agent's
+// own ship; Waypoint's release says its own in shipArm.
+func (s *Service) unreviewedRelease(ctx context.Context, in OpenPRInput, repo string) (unarmed bool, why string) {
+	if in.byWaypoint {
+		return in.Review == ShipSkip, ""
+	}
+	var missed string
+	err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(before_pr, '$.quota_unreviewed'), '') FROM work_log
+		WHERE kind = 'review' AND before_pr != '' AND json_valid(before_pr)
+			AND lower(coalesce(json_extract(before_pr, '$.repo'), '')) = lower(?)
+			AND coalesce(json_extract(before_pr, '$.branch'), '') = ?
+		ORDER BY id DESC LIMIT 1`, repo, in.Head).Scan(&missed)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, ""
+	case err != nil:
+		s.log.WarnContext(ctx, "read whether a usage limit kept the branch's review from running", "repo", repo, "branch", in.Head, "err", err)
+		return true, "couldn't read whether a usage limit kept its adversarial review from running; kept unarmed"
+	case missed == "":
+		return false, ""
+	}
+	return true, "its adversarial review didn't run (" + missed + "); a person reviews it and arms or merges it"
+}
+
 // recordOpened stores a pull request just opened and remembers an agent as
-// its author.
-func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int64, f *Forge, repo string, fp *ForgePR, adopted bool, stackedOn int) (int64, error) {
+// its author. unarmed keeps Merge automatically off it.
+func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int64, f *Forge, repo string, fp *ForgePR, adopted bool, stackedOn int, unarmed bool) (int64, error) {
 	pr, err := s.recordPR(ctx, f, repo, fp, true)
 	if err != nil {
 		return 0, err
@@ -700,6 +743,11 @@ func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int6
 			return nil
 		})
 		if err != nil {
+			return 0, err
+		}
+	}
+	if unarmed {
+		if err := s.declineAutoArmAfter(ctx, actor, pr.ID, 0); err != nil {
 			return 0, err
 		}
 	}

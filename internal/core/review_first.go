@@ -122,12 +122,19 @@ type beforePR struct {
 	// UncheckedPostCheck is true when a follow-up mark check on a post-fix
 	// commit failed to run or expired (WP-2120, Audit #2815.1): MergePR,
 	// autoArm, and armByLabel also refuse to arm it until reviewed.
+	// QuotaUnreviewed says why a usage limit kept the round's review from
+	// running (WP-1380): a record of the missed review for the retrospective
+	// review (WP-1081), not a hold of its own. A held round released for it
+	// and a session-only skip on it both open unarmed, as any unreviewed
+	// release does (WP-1908, unreviewedRelease), through CI and the review
+	// gate; whether they should arm is a person's call (WP-2325).
 	// DecidedHeadSHA records the exact commit SHA decided by reviewAgain so a
 	// retry after a transient CreatePR error when check_err != "" (cid == 0)
 	// isn't wrongly rejected as a moved branch (Audit #2825.6).
 	CapBlocking        int    `json:"cap_blocking,omitempty"`
 	CapNotified        bool   `json:"cap_notified,omitempty"`
 	UncheckedPostCheck bool   `json:"unchecked_post_check,omitempty"`
+	QuotaUnreviewed    string `json:"quota_unreviewed,omitempty"`
 	DecidedHeadSHA     string `json:"decided_head_sha,omitempty"`
 }
 
@@ -938,6 +945,24 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 				}
 				return true, "", tr.notice(), nil
 			}
+			// When the session itself is the only reviewer (review_model=session)
+			// and a usage limit holds the session for longer than maxReviewQuotaWait,
+			// don't hold the PR or promise a review that can't run: submit it now
+			// (CI and the review gate as usual, unarmed as any unreviewed release
+			// is: unreviewedRelease) and record a rule-style skip, with
+			// the missed review in quota_unreviewed, so a later ship after quota
+			// clears can still review it (WP-1380, WP-1081).
+			if g.lim.reviewModel() == ReviewModelSession && g.x != nil {
+				if skipNotice, skipWhy := s.sessionOnlyQuotaSkip(ctx, g); skipWhy != "" {
+					tr := *assess()
+					tr.decision.Action, tr.decision.Why = triageSkip, ""
+					bp.QuotaUnreviewed = skipWhy
+					if err := s.scheduleRound(ctx, actor, g, bp, seen, 0, "", skipWhy, &tr); err != nil {
+						return false, "", "", err
+					}
+					return true, "", skipNotice, nil
+				}
+			}
 			if err := schedule(0, ""); err != nil {
 				return false, "", "", err
 			}
@@ -993,6 +1018,34 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		return false, "", "", err
 	}
 	return false, waitHeld(), notice, nil
+}
+
+// sessionOnlyQuotaSkip checks whether a session-only review (review_model=session)
+// cannot start within maxReviewQuotaWait because of a quota limit on the session's
+// pool. Returns the notice for wp ship and the round skip reason when it should
+// ship immediately instead of holding (WP-1380).
+func (s *Service) sessionOnlyQuotaSkip(ctx context.Context, g *reviewGate) (notice, skipWhy string) {
+	if g == nil || g.x == nil {
+		return "", ""
+	}
+	on, lim, err := s.autopilotFor(ctx, s.db.R, g.x.userID, g.pid)
+	if err != nil {
+		return "", ""
+	}
+	m, err := s.autopilotMeterForPool(ctx, g.x.userID, sessionQuotaPool(g.x))
+	if err != nil {
+		return "", ""
+	}
+	now := s.now()
+	why, recheck := autopilotPaused(m, lim, now)
+	hold := s.reviewQuotaHold(ctx, nil, g.x, on, m, why, recheck)
+	if !hold.long(now) {
+		return "", ""
+	}
+	clearStr := formatClearAt(now, hold.until)
+	skipWhy = fmt.Sprintf("a usage limit held the session (%s; clears at %s)", why, clearStr)
+	notice = fmt.Sprintf("A usage limit holds this session (%s; clears at %s), so %s is submitted to ship now without an in-session adversarial review; Waypoint handles CI and the review gate from here, and it opens unarmed for a person to arm or merge, as any unreviewed release does.", why, clearStr, g.label())
+	return notice, skipWhy
 }
 
 // shipAudited is a plain wp ship (or --pr, the same) of a task whose round is
