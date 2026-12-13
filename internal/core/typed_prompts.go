@@ -7,12 +7,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // Kinds of text Waypoint types into a session.
@@ -68,10 +69,10 @@ func TypedWaypointAlone(kind string) bool {
 }
 
 var (
-	pasteOpen       = regexp.MustCompile(`^<pasted_content(?:\s[^>]*)?>`)
-	pasteEnd        = regexp.MustCompile(`</pasted_content(?:\s[^>]*)?>$`)
-	t3UserRequestRE = regexp.MustCompile(`^(?:<t3_code_instructions>.*?</t3_code_instructions>\s*)?<user_request>(.*?)</user_request>(?:\s*<runtime_info>.*?</runtime_info>)?$`)
-	ansiSeq         = regexp.MustCompile("\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b]*(?:\x07|\x1b\\\\)?|[ -/]*[0-~]?)")
+	pasteOpen       = lazyre.New(`^<pasted_content(?:\s[^>]*)?>`)
+	pasteEnd        = lazyre.New(`</pasted_content(?:\s[^>]*)?>$`)
+	t3UserRequestRE = lazyre.New(`^(?:<t3_code_instructions>.*?</t3_code_instructions>\s*)?<user_request>(.*?)</user_request>(?:\s*<runtime_info>.*?</runtime_info>)?$`)
+	ansiSeq         = lazyre.New("\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b]*(?:\x07|\x1b\\\\)?|[ -/]*[0-~]?)")
 	ansiEscape      = "\x1b"
 )
 

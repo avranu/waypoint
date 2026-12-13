@@ -733,3 +733,37 @@ func TestReserveForStepHandlesUniqueConstraintAndRollsBackSavepoint(t *testing.T
 		t.Fatalf("failed transfer lost st1 active_issue (got %v, want %d): savepoint did not roll back", st1Active, next.ID)
 	}
 }
+
+// TestStartingDispatchRefusesConcurrentForeignSessionExplicitTake covers PR #777
+// review finding c10012: a pre-existing concurrent session of the same agent
+// identity must not steal or bind a StepStarting reservation via explicit wp next KEY.
+func TestStartingDispatchRefusesConcurrentForeignSessionExplicitTake(t *testing.T) {
+	a := newSweepEnv(t)
+	// Existing concurrent session started before autopilot dispatches the task.
+	otherRes, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "concurrent-1", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.Cwd = "/work/other"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.setClock(a.clockNow().Add(10 * time.Minute))
+
+	next := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Reserved task", Agent: "claude"})
+	a.tick(time.Minute)
+	st := a.ownStep()
+	if st.state != StepStarting || !st.nextIssue.Valid || st.nextIssue.Int64 != next.ID {
+		t.Fatalf("expected StepStarting for %d, got %+v", next.ID, st)
+	}
+
+	concurrent := *a.ag
+	concurrent.Session = otherRes.Session
+	if _, err := a.s.AgentTake(a.ctx, &concurrent, next.Key, ""); err == nil {
+		t.Fatalf("pre-existing concurrent session %d stole StepStarting reservation on %s", otherRes.Session, next.Key)
+	}
+	var bound sql.NullInt64
+	_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&bound)
+	if bound.Valid {
+		t.Fatalf("concurrent session hijacked StepStarting next_session = %d, want NULL", bound.Int64)
+	}
+}

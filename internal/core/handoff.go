@@ -706,9 +706,10 @@ func clearActiveDispatchForRunTx(ctx context.Context, q interface {
 //     2h claim lapse, foreign sessions cannot steal or hijack the step).
 func (s *Service) activeDispatchAllowsExplicitTake(ctx context.Context, q queryer, issueID, userID, sessionID int64, claimActive bool, now int64) (allowed, mayBind bool, err error) {
 	var d activeDispatchRow
-	err = q.QueryRowContext(ctx, `SELECT id, user_id, project_id, active_issue, state, created_at, updated_at, next_session, next_branch, next_worktree
+	var stepSession sql.NullInt64
+	err = q.QueryRowContext(ctx, `SELECT id, user_id, project_id, active_issue, state, created_at, updated_at, session_id, next_session, next_branch, next_worktree
 		FROM autopilot_steps WHERE active_issue = ?`, issueID).
-		Scan(&d.stepID, &d.userID, &d.projectID, &d.issueID, &d.state, &d.createdAt, &d.updatedAt, &d.nextSession, &d.nextBranch, &d.nextWorktree)
+		Scan(&d.stepID, &d.userID, &d.projectID, &d.issueID, &d.state, &d.createdAt, &d.updatedAt, &stepSession, &d.nextSession, &d.nextBranch, &d.nextWorktree)
 	if err == sql.ErrNoRows {
 		return true, false, nil
 	}
@@ -723,10 +724,50 @@ func (s *Service) activeDispatchAllowsExplicitTake(ctx context.Context, q querye
 		return sessionID != 0 && d.nextSession.Int64 == sessionID, false, nil
 	}
 	if d.state == StepStarting {
-		if d.userID == userID && (sessionID == 0 || claimActive) {
-			return true, sessionID != 0, nil
+		if d.userID != userID || !claimActive {
+			return false, false, nil
 		}
-		return false, false, nil
+		// Prestart `wp next KEY --assigned` from the runner has no session ID yet.
+		if sessionID == 0 {
+			return true, false, nil
+		}
+		// An in-session step moving its own session onto the next task.
+		if stepSession.Valid && stepSession.Int64 == sessionID {
+			return true, false, nil
+		}
+		// A newly spawned session adopting the reservation before the job reports back:
+		// must have started for this dispatch (not a pre-existing concurrent session),
+		// have no other task or human prompt, not be bound to another step, and match
+		// branch/worktree metadata when present (PR #777 c10012).
+		var startedAt int64
+		var sessIssue, typedAt sql.NullInt64
+		var branch, startBranch, cwd string
+		if err := q.QueryRowContext(ctx, `SELECT started_at, issue_id, typed_at, coalesce(branch, ''), coalesce(start_branch, ''), coalesce(cwd, '')
+			FROM agent_sessions WHERE id = ? AND user_id = ?`, sessionID, userID).
+			Scan(&startedAt, &sessIssue, &typedAt, &branch, &startBranch, &cwd); err != nil {
+			if err == sql.ErrNoRows {
+				return false, false, nil
+			}
+			return false, false, err
+		}
+		if startedAt < d.createdAt-t3BindClockSkew.Milliseconds() || sessIssue.Valid || typedAt.Valid {
+			return false, false, nil
+		}
+		if d.nextBranch != "" || d.nextWorktree != "" {
+			matched := (d.nextBranch != "" && (startBranch == d.nextBranch || branch == d.nextBranch)) ||
+				(d.nextWorktree != "" && cwd == d.nextWorktree)
+			if !matched {
+				return false, false, nil
+			}
+		}
+		var boundElsewhere bool
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM autopilot_steps WHERE next_session = ?)`, sessionID).Scan(&boundElsewhere); err != nil {
+			return false, false, err
+		}
+		if boundElsewhere {
+			return false, false, nil
+		}
+		return true, true, nil
 	}
 	// StepStarted, unbound:
 	if sessionID == 0 || d.userID != userID {
