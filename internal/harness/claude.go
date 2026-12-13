@@ -24,6 +24,7 @@ func (claudeAdapter) Caps() Capabilities {
 		StatusLine:        true,
 		SlashCommandFiles: true,
 		SubagentHooks:     true,
+		NativeModelSwitch: true,
 	}
 }
 

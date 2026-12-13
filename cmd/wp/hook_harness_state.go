@@ -1231,7 +1231,7 @@ func resolveHarnessHookModel(cliName string, in hookEventInput, allowTranscript 
 }
 
 func (c *cli) baselineHarnessHookModel(adapter harness.Adapter, in hookEventInput) {
-	if adapter.Name() == "claude" || in.SessionID == "" || in.AgentID != "" {
+	if adapter.Caps().NativeModelSwitch || in.SessionID == "" || in.AgentID != "" {
 		return
 	}
 	model, _ := resolveHarnessHookModel(adapter.Name(), in, true)
@@ -1245,7 +1245,7 @@ func (c *cli) baselineHarnessHookModel(adapter harness.Adapter, in hookEventInpu
 // writeAdapterReply keeps transcript reads and state-lock waits off the hook
 // reply's critical path.
 func (c *cli) deferHarnessModelObservation(adapter harness.Adapter, in hookEventInput, caps harness.Capabilities, allowTranscript, noPrompts bool) func() {
-	if adapter.Name() == "claude" || in.SessionID == "" || in.AgentID != "" {
+	if caps.NativeModelSwitch || in.SessionID == "" || in.AgentID != "" {
 		return nil
 	}
 	if in.HookEventName == harness.EventSubagentStart || in.HookEventName == harness.EventSubagentStop {
@@ -1255,6 +1255,24 @@ func (c *cli) deferHarnessModelObservation(adapter harness.Adapter, in hookEvent
 		model, effort := resolveHarnessHookModel(adapter.Name(), in, allowTranscript)
 		if model == "" {
 			return
+		}
+		// Guard against unbound or expired Antigravity subagents (missing from
+		// SubagentLaunches) on cold-start or model-change paths without adding
+		// SQLite I/O to steady-state same-model hooks (Audit #4317.11).
+		if adapter.Name() == "antigravity" {
+			cur := c.loadState().SessionModels[in.SessionID]
+			same := false
+			if cur != nil {
+				same, _ = sameObservedModel(cur.Model, model)
+			}
+			if cur == nil || !same {
+				if antigravityParentOf(in.SessionID, in.TranscriptPath) != "" {
+					if cur != nil {
+						c.clearHarnessModel(in.SessionID)
+					}
+					return
+				}
+			}
 		}
 		from, switched := c.observeHarnessModel(in.SessionID, model, false, false)
 		if !switched {
@@ -1273,7 +1291,6 @@ type modelSwitchPayload struct {
 	ToModel        string          `json:"to_model"`
 	PermissionMode string          `json:"permission_mode,omitempty"`
 	EffortRaw      json.RawMessage `json:"effort,omitempty"`
-	Effort         string          `json:"effort_level,omitempty"`
 	Source         string          `json:"source,omitempty"`
 	NoPrompts      bool            `json:"no_prompts,omitempty"`
 }
@@ -1292,7 +1309,6 @@ func buildModelSwitchPayload(in hookEventInput, from, to, effort string, noPromp
 		ToModel:        to,
 		PermissionMode: in.PermissionMode,
 		EffortRaw:      effRaw,
-		Effort:         effort,
 		Source:         "inferred",
 		NoPrompts:      noPrompts,
 	}
@@ -1336,10 +1352,6 @@ func (c *cli) sendModelSwitch(p modelSwitchPayload) {
 	if p.SessionID == "" || p.ToModel == "" {
 		return
 	}
-	effRaw := p.EffortRaw
-	if len(effRaw) == 0 && p.Effort != "" {
-		effRaw, _ = json.Marshal(map[string]string{"level": p.Effort})
-	}
 	sw := hookEventInput{
 		Harness:        p.Harness,
 		SessionID:      p.SessionID,
@@ -1352,7 +1364,7 @@ func (c *cli) sendModelSwitch(p modelSwitchPayload) {
 		ToModel:        p.ToModel,
 		Model:          p.ToModel,
 		PermissionMode: p.PermissionMode,
-		EffortRaw:      effRaw,
+		EffortRaw:      p.EffortRaw,
 	}
 	evalHookEvent(c, sw, p.NoPrompts)
 }

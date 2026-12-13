@@ -221,10 +221,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				c.clearHarnessPrompt(in.SessionID)
 				c.clearHarnessContinuation(in.SessionID)
 			}
-			c.baselineHarnessHookModel(adapter, in)
-		}
-		if in.HookEventName == harness.EventSessionEnd {
-			c.clearHarnessModel(in.SessionID)
+			modelPost = func() {
+				c.baselineHarnessHookModel(adapter, in)
+			}
 		}
 		if in.HookEventName == harness.EventUserPromptSubmit {
 			// Codex fires UserPromptSubmit for spawned subagents with agent_id
@@ -362,7 +361,10 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				if filepath.IsAbs(pending.Cwd) {
 					c.rememberSessionRoot(pending.SessionID, pending.Cwd)
 				}
-				c.baselineHarnessHookModel(adapter, *pending)
+				flushedPending := *pending
+				postFns = append(postFns, func() {
+					c.baselineHarnessHookModel(adapter, flushedPending)
+				})
 				ssRep, ssPost := evalHookEvent(c, *pending, noPrompts)
 				if ssPost != nil {
 					postFns = append(postFns, ssPost)
@@ -723,9 +725,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		// report's requests, which run on in a process of their own.
 		c.clearHarnessPrompt(in.SessionID)
 		c.clearHarnessContinuation(in.SessionID)
-		c.clearHarnessModel(in.SessionID)
 		rep, post := evalHookEvent(c, in, noPrompts)
 		writeAdapterReply(stdout, adapter, rep)
+		c.clearHarnessModel(in.SessionID)
 		c.reportTaskUsageAfter(in, caps)
 		if !caps.AsyncHooks {
 			c.detachUsageSync(in.SessionID, in.TranscriptPath)

@@ -189,8 +189,11 @@ func scanTailOnly(path string, fn func([]byte)) {
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
 		return
 	}
-	if fi.Size() <= harnessModelTailMax {
-		readBoundedRange(f, harnessModelTailMax, false, fn)
+	if fi.Size() <= harnessModelTailMax+1 {
+		// When fi.Size() <= harnessModelTailMax+1, tailOff <= 1 so seeking to
+		// tailOff-1 lands at byte 0 (a true line start, not a preceding byte).
+		// Read from byte 0 with skipFirst=false so line 1 is never dropped.
+		readBoundedRange(f, fi.Size(), false, fn)
 		return
 	}
 	tailOff := fi.Size() - harnessModelTailMax
@@ -328,16 +331,29 @@ func harnessTranscriptPath(cliName, sessionID, transcriptPath string) string {
 	return ""
 }
 
-// harnessSessionModel extracts the active session's weakest model and effort
-// from the local harness transcript when the harness did not pass them directly
-// (preserving WP-2228 audit rejection authority hardening).
-func harnessSessionModel(cliName, sessionID, transcriptPath string) (model, effort string) {
+// resolveHarnessTranscriptModel reads a non-Claude harness transcript and
+// returns (model, effort), filling effort from the model suffix when the
+// transcript did not carry a separate effort field. When latest is false, it
+// scans head+tail for the weakest model (for server/header anti-spoofing,
+// WP-2228); when latest is true, it scans only the tail for the most recent
+// model (for mid-session switch detection, WP-2283).
+func resolveHarnessTranscriptModel(cliName, sessionID, transcriptPath string, latest bool) (model, effort string) {
 	if p := harnessTranscriptPath(cliName, sessionID, transcriptPath); p != "" {
 		switch cliName {
 		case "antigravity":
-			model = antigravityTranscriptModel(p)
+			if latest {
+				model = antigravityTranscriptLatestModel(p)
+			} else {
+				model = antigravityTranscriptModel(p)
+			}
 		case "codex":
-			model, effort = codexTranscriptModel(p)
+			if latest {
+				model, effort = codexTranscriptLatestModel(p)
+			} else {
+				model, effort = codexTranscriptModel(p)
+			}
+		default:
+			return "", ""
 		}
 	}
 	if effort == "" && model != "" {
@@ -346,21 +362,17 @@ func harnessSessionModel(cliName, sessionID, transcriptPath string) (model, effo
 	return model, effort
 }
 
+// harnessSessionModel extracts the active session's weakest model and effort
+// from the local harness transcript when the harness did not pass them directly
+// (preserving WP-2228 audit rejection authority hardening).
+func harnessSessionModel(cliName, sessionID, transcriptPath string) (model, effort string) {
+	return resolveHarnessTranscriptModel(cliName, sessionID, transcriptPath, false)
+}
+
 // harnessLatestModel extracts the most recently observed model and effort from
 // the local harness transcript for mid-session model switch detection (WP-2283).
 func harnessLatestModel(cliName, sessionID, transcriptPath string) (model, effort string) {
-	if p := harnessTranscriptPath(cliName, sessionID, transcriptPath); p != "" {
-		switch cliName {
-		case "antigravity":
-			model = antigravityTranscriptLatestModel(p)
-		case "codex":
-			model, effort = codexTranscriptLatestModel(p)
-		}
-	}
-	if effort == "" && model != "" {
-		effort = strength.Parse(model, "").Effort
-	}
-	return model, effort
+	return resolveHarnessTranscriptModel(cliName, sessionID, transcriptPath, true)
 }
 
 // harnessModelEffort returns the cached local model and effort for a non-Claude

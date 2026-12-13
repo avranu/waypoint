@@ -793,9 +793,54 @@ func TestHarnessModelSwitchLargeTranscriptDoesNotRevertToStaleHead(t *testing.T)
 		t.Fatalf("baseline after >1 MiB output = %+v, want claude-haiku-5-5", entry)
 	}
 
-	// Weakest-model lookup (harnessSessionModel) still scans head+tail and sees haiku.
-	if m, _ := codexTranscriptModel(transcript); m != "claude-haiku-5-5" && m != "claude-fable-5-2" {
-		t.Fatalf("codexTranscriptModel = %q, want non-empty", m)
+	// Weakest-model lookup (harnessSessionModel) still scans head+tail and sees
+	// fable from the head (since haiku sits in the middle gap between head 4 MiB
+	// and tail 1 MiB), whereas latest-model lookup returns empty rather than
+	// falling back to fable.
+	if m, _ := codexTranscriptModel(transcript); m != "claude-fable-5-2" {
+		t.Fatalf("codexTranscriptModel = %q, want claude-fable-5-2", m)
+	}
+	if m, _ := codexTranscriptLatestModel(transcript); m != "" {
+		t.Fatalf("codexTranscriptLatestModel = %q, want empty", m)
+	}
+	// When haiku is appended in the tail, weakest-model lookup sees haiku (not fable).
+	fTail, err := os.OpenFile(transcript, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fTail.WriteString(`{"type":"turn_context","payload":{"model":"claude-haiku-5-5","effort":"low"}}` + "\n"); err != nil {
+		_ = fTail.Close()
+		t.Fatal(err)
+	}
+	_ = fTail.Close()
+	if m, _ := codexTranscriptModel(transcript); m != "claude-haiku-5-5" {
+		t.Fatalf("codexTranscriptModel with tail haiku = %q, want claude-haiku-5-5", m)
+	}
+
+	// 1 MiB + 1 byte file where line 1 (byte 0) is the only model-bearing line:
+	// scanTailOnly must not discard byte 0's complete first line (Audit #4317.5).
+	exactPlusOne := filepath.Join(t.TempDir(), "tail-plus-one.jsonl")
+	firstLine := `{"type":"turn_context","payload":{"model":"gpt-5.3-codex","effort":"high"}}` + "\n"
+	var exactBuf bytes.Buffer
+	exactBuf.WriteString(firstLine)
+	for exactBuf.Len() < harnessModelTailMax+1 {
+		rem := (harnessModelTailMax + 1) - exactBuf.Len()
+		if rem >= 1025 {
+			exactBuf.WriteString(strings.Repeat("x", 1024) + "\n")
+		} else if rem >= 2 {
+			exactBuf.WriteString(strings.Repeat("x", rem-1) + "\n")
+		} else {
+			exactBuf.WriteByte('\n')
+		}
+	}
+	if exactBuf.Len() != harnessModelTailMax+1 {
+		t.Fatalf("exactPlusOne size = %d, want %d", exactBuf.Len(), harnessModelTailMax+1)
+	}
+	if err := os.WriteFile(exactPlusOne, exactBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if m, eff := harnessLatestModel("codex", "codex-plus-one", exactPlusOne); m != "gpt-5.3-codex" || eff != "high" {
+		t.Fatalf("harnessLatestModel(1MiB+1) = (%q, %q), want (gpt-5.3-codex, high)", m, eff)
 	}
 
 	// Boundary & CRLF direct checks for latest-model tail scanning:
@@ -1032,5 +1077,243 @@ func TestHarnessModelSwitchLockContentionCorruptStateAndUnwatchedPreTool(t *test
 	sw := rec.switches()
 	if len(sw) != 1 || sw[0]["from_model"] != "gemini-4-neon-high" || sw[0]["model"] != "gemini-4-carbon-low" {
 		t.Fatalf("post-contention switch = %v, want 1 switch gemini-4-neon-high -> gemini-4-carbon-low", sw)
+	}
+}
+
+// TestHarnessModelSwitchUnboundAntigravitySubagentIsolated verifies that an
+// Antigravity subagent whose launch is missing/expired from SubagentLaunches
+// (known only via conversation_summaries.db) still never pollutes SessionModels
+// or emits phantom PostModelSwitch events on PreToolUse/PostToolUse (Audit #4317.11).
+func TestHarnessModelSwitchUnboundAntigravitySubagentIsolated(t *testing.T) {
+	rec := &switchRecorder{}
+	e := newEnvServing(t, nil, rec.wrap)
+	e.runnerUser("robin")
+	t.Setenv("WAYPOINT_MACHINE", "agy-unbound")
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+	cwd := t.TempDir()
+
+	home := t.TempDir()
+	brain := filepath.Join(home, ".gemini", "antigravity", "brain")
+	const subConv = "conv-sub-unbound"
+	seedConversationSummary(t, brain, subConv, "conv-parent")
+	tr := filepath.Join(brain, subConv, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(tr), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tr, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Fire PreToolUse (model A) then PostToolUse (model B) without any
+	// SubagentLaunches entry in state.json.
+	runHarnessHook(t, c, "antigravity", harness.KindPreTool, map[string]any{
+		"conversationId": subConv, "cwd": cwd, "hookEventName": "PreToolUse",
+		"modelName": "gemini-4-neon-high", "transcriptPath": tr,
+		"toolCall": map[string]any{"id": "tc-1", "name": "run_command", "args": map[string]any{"CommandLine": "echo hi"}},
+	}, false)
+	runHarnessHook(t, c, "antigravity", harness.KindPostTool, map[string]any{
+		"conversationId": subConv, "cwd": cwd, "hookEventName": "PostToolUse",
+		"modelName": "gemini-4-carbon-low", "transcriptPath": tr,
+		"toolCall": map[string]any{"id": "tc-1", "name": "run_command", "args": map[string]any{"CommandLine": "echo hi"}},
+	}, false)
+
+	if n := len(rec.switches()); n != 0 {
+		t.Fatalf("unbound Antigravity subagent emitted %d PostModelSwitch events: %v", n, rec.switches())
+	}
+	if _, leaked := c.loadState().SessionModels[subConv]; leaked {
+		t.Fatalf("unbound Antigravity subagent %q leaked into SessionModels", subConv)
+	}
+}
+
+type writeObserver struct {
+	buf     bytes.Buffer
+	onWrite func()
+	fired   bool
+}
+
+func (w *writeObserver) Write(p []byte) (int, error) {
+	if !w.fired && w.onWrite != nil {
+		w.fired = true
+		w.onWrite()
+	}
+	return w.buf.Write(p)
+}
+
+// TestHarnessModelSwitchSessionStartAndEndDeferredPostReply verifies that both
+// SessionStart baselining and SessionEnd cleanup run after writeAdapterReply so
+// neither transcript scanning nor state-lock waits delay hook replies (Audit #4317.8, #4317.14).
+func TestHarnessModelSwitchSessionStartAndEndDeferredPostReply(t *testing.T) {
+	rec := &switchRecorder{}
+	e := newEnvServing(t, nil, rec.wrap)
+	e.runnerUser("robin")
+	t.Setenv("WAYPOINT_MACHINE", "agy-defer")
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+	cwd := t.TempDir()
+
+	c, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := harness.ByName("gemini-cli")
+	const sessID = "sess-defer-1"
+
+	// SessionStart: SessionModels[sessID] must NOT exist yet at stdout write time,
+	// and MUST exist once hookRun returns.
+	var startSawModel bool
+	startOut := &writeObserver{onWrite: func() {
+		startSawModel = c.loadState().SessionModels[sessID] != nil
+	}}
+	startPayload, _ := json.Marshal(map[string]any{
+		"session_id": sessID, "cwd": cwd, "hook_event_name": "SessionStart", "model": "gemini-4-neon-high",
+	})
+	hookRun(c, adapter, harness.KindEvent, bytes.NewReader(startPayload), startOut, false)
+	if !startOut.fired {
+		t.Fatal("SessionStart wrote no reply")
+	}
+	if startSawModel {
+		t.Fatal("SessionStart wrote SessionModels synchronously before writeAdapterReply")
+	}
+	if entry := c.loadState().SessionModels[sessID]; entry == nil || entry.Model != "gemini-4-neon-high" {
+		t.Fatalf("SessionStart post-write baseline = %+v, want gemini-4-neon-high", entry)
+	}
+
+	// Resume with a changed non-empty model re-baselines without emitting a switch (Audit #4317.21).
+	runHarnessHook(t, c, "gemini-cli", harness.KindEvent, map[string]any{
+		"session_id": sessID, "cwd": cwd, "hook_event_name": "SessionStart", "source": "resume", "model": "gemini-4-carbon-low",
+	}, false)
+	if n := len(rec.switches()); n != 0 {
+		t.Fatalf("SessionStart(resume) with changed model emitted %d switches: %v", n, rec.switches())
+	}
+	if entry := c.loadState().SessionModels[sessID]; entry == nil || entry.Model != "gemini-4-carbon-low" {
+		t.Fatalf("SessionStart(resume) baseline = %+v, want gemini-4-carbon-low", entry)
+	}
+
+	// SessionEnd: SessionModels[sessID] must STILL exist at stdout write time,
+	// and MUST be cleared once hookRun returns.
+	var endStillHadModel bool
+	endOut := &writeObserver{onWrite: func() {
+		endStillHadModel = c.loadState().SessionModels[sessID] != nil
+	}}
+	endPayload, _ := json.Marshal(map[string]any{
+		"session_id": sessID, "cwd": cwd, "hook_event_name": "SessionEnd",
+	})
+	hookRun(c, adapter, harness.KindSessionEnd, bytes.NewReader(endPayload), endOut, false)
+	if !endOut.fired {
+		t.Fatal("SessionEnd wrote no reply")
+	}
+	if !endStillHadModel {
+		t.Fatal("SessionEnd cleared SessionModels synchronously before writeAdapterReply")
+	}
+	if entry := c.loadState().SessionModels[sessID]; entry != nil {
+		t.Fatalf("SessionEnd left SessionModels entry %+v after hookRun returned", entry)
+	}
+}
+
+// TestHarnessModelSwitchCommandDispatchAndUnitParsers covers the registered
+// `wp hook model-switch` CLI subcommand (valid payload with source="inferred"
+// and malformed stdin) plus direct unit tests for sameObservedModel,
+// parseAntigravityModelLine, parseCodexModelLine, and malformed lines in
+// scanTailOnly (Audit #4317.23, #4317.24).
+func TestHarnessModelSwitchCommandDispatchAndUnitParsers(t *testing.T) {
+	// 1. Direct unit checks for sameObservedModel.
+	sameCases := []struct {
+		prev, next string
+		wantSame   bool
+		wantKeep   string
+	}{
+		{"gemini-4-neon", "gemini-4-neon", true, "gemini-4-neon"},
+		{"gemini-4-neon", "gemini-4-neon-high", true, "gemini-4-neon-high"},
+		{"gemini-4-neon-high", "gemini-4-neon", true, "gemini-4-neon-high"},
+		{"gemini-4-neon-high", "gemini-4-neon-low", false, "gemini-4-neon-low"},
+		{"gpt-5.1-codex", "gpt-5.1-codex-max", false, "gpt-5.1-codex-max"},
+		{"gemini-4-neon-high", "gemini-4-carbon-high", false, "gemini-4-carbon-high"},
+	}
+	for _, tc := range sameCases {
+		gotSame, gotKeep := sameObservedModel(tc.prev, tc.next)
+		if gotSame != tc.wantSame || gotKeep != tc.wantKeep {
+			t.Errorf("sameObservedModel(%q, %q) = (%v, %q), want (%v, %q)", tc.prev, tc.next, gotSame, gotKeep, tc.wantSame, tc.wantKeep)
+		}
+	}
+
+	// 2. Direct unit checks for parseAntigravityModelLine & parseCodexModelLine.
+	if got := parseAntigravityModelLine([]byte(`{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high[1m]"}`)); got != "gemini-4-neon-high" {
+		t.Fatalf("parseAntigravityModelLine valid = %q, want gemini-4-neon-high", got)
+	}
+	if got := parseAntigravityModelLine([]byte(`{"type":"PLANNER_RESPONSE","model":"auto"}`)); got != "" {
+		t.Fatalf("parseAntigravityModelLine auto = %q, want empty", got)
+	}
+	if got := parseAntigravityModelLine([]byte(`{"type":"PLANNER_RESPONSE","model":truncated`)); got != "" {
+		t.Fatalf("parseAntigravityModelLine truncated = %q, want empty", got)
+	}
+	if m, eff, ok := parseCodexModelLine([]byte(`{"type":"turn_context","payload":{"model":"gpt-5.3-codex","reasoning_effort":"high"}}`)); !ok || m != "gpt-5.3-codex" || eff != "high" {
+		t.Fatalf("parseCodexModelLine valid = (%q, %q, %v)", m, eff, ok)
+	}
+	if m, eff, ok := parseCodexModelLine([]byte(`{"type":"turn_context","model":"broken`)); ok || m != "" || eff != "" {
+		t.Fatalf("parseCodexModelLine truncated = (%q, %q, %v), want empty/false", m, eff, ok)
+	}
+
+	// 3. Malformed/truncated marker lines in scanTailOnly do not break valid lines.
+	malformedTr := filepath.Join(t.TempDir(), "malformed.jsonl")
+	content := strings.Join([]string{
+		`{"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high"}`,
+		`{"type":"PLANNER_RESPONSE","model":not-json-truncated`,
+		`{"type":"PLANNER_RESPONSE","model":"gemini-4-carbon-low"}`,
+		`{"type":"PLANNER_RESPONSE","model":"<synthetic>"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(malformedTr, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := antigravityTranscriptLatestModel(malformedTr); got != "gemini-4-carbon-low" {
+		t.Fatalf("antigravityTranscriptLatestModel(malformed) = %q, want gemini-4-carbon-low", got)
+	}
+
+	// 4. Command dispatch for `wp hook model-switch`: malformed stdin is silent,
+	// valid stdin delivers PostModelSwitch with source="inferred".
+	rec := &switchRecorder{}
+	e := newEnvServing(t, nil, rec.wrap)
+	e.runnerUser("robin")
+	t.Setenv("WAYPOINT_MACHINE", "dispatch-box")
+	cwd := t.TempDir()
+
+	runDispatch := func(stdin string) int {
+		oldStdin := os.Stdin
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.WriteString(stdin)
+		_ = w.Close()
+		os.Stdin = r
+		defer func() {
+			os.Stdin = oldStdin
+			_ = r.Close()
+		}()
+		return run([]string{"hook", "model-switch"}, io.Discard, io.Discard)
+	}
+
+	if code := runDispatch("{not-json"); code != 0 {
+		t.Fatalf("hook model-switch malformed stdin exit = %d, want 0", code)
+	}
+	if n := len(rec.switches()); n != 0 {
+		t.Fatalf("malformed stdin emitted %d switches", n)
+	}
+	good, _ := json.Marshal(modelSwitchPayload{
+		Harness:   "antigravity",
+		SessionID: "dispatch-sess",
+		Cwd:       cwd,
+		FromModel: "gemini-4-neon-high",
+		ToModel:   "gemini-4-carbon-low",
+		Source:    "inferred",
+	})
+	if code := runDispatch(string(good)); code != 0 {
+		t.Fatalf("hook model-switch valid stdin exit = %d, want 0", code)
+	}
+	sw := rec.switches()
+	if len(sw) != 1 || sw[0]["from_model"] != "gemini-4-neon-high" || sw[0]["model"] != "gemini-4-carbon-low" || sw[0]["source"] != "inferred" {
+		t.Fatalf("dispatched switches = %v, want 1 switch with source=inferred", sw)
 	}
 }
