@@ -407,14 +407,15 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	roundFailed := failed
 	openComments, openFindings := s.unsettledParkWork(ctx, pr, comments, findings)
 	parkedChurn := false
-	parkedAuditVerify := false
+	var unverifiedFindings []string
+	var unverifiedAudits []int64
 	if len(roundFailed) == 0 && !conflict && len(openFindings) == 0 {
 		if undealt, uerr := s.undealtComments(ctx, pr); uerr == nil && len(undealt) == 0 {
 			if churnHold {
 				parkedChurn = true
 			} else if len(openComments) == 0 {
-				if held, herr := s.hasUnverifiedAuditHold(ctx, pr); herr == nil && held {
-					parkedAuditVerify = true
+				if fs, as, herr := s.unverifiedAuditHoldFindings(ctx, pr); herr == nil && len(fs) > 0 {
+					unverifiedFindings, unverifiedAudits = fs, as
 				}
 			}
 		}
@@ -455,8 +456,12 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	// A diagnosis answers neither a person's question nor a request.
 	r.ParkedChurn = parkedChurn && len(r.WaitsOn) == 0 && !asks
 	// A verifying follow-up audit or person confirmation answers a park over
-	// unverified agent-marked fixes even when the assessor asked a person (WP-2349).
-	r.ParkedAuditVerify = parkedAuditVerify && len(r.WaitsOn) == 0
+	// unverified agent-marked fixes: always for a rest, and for a person's
+	// question only when the question or reason names one of those unverified
+	// findings or audits so unrelated questions are never withdrawn (WP-2349,
+	// audit 4298.1).
+	r.ParkedAuditVerify = len(unverifiedFindings) > 0 && len(r.WaitsOn) == 0 &&
+		(!asks || namesUnverifiedAudit(question+"\n"+why, unverifiedFindings, unverifiedAudits))
 	if r.Pushed && r.PushSHA != "" && sameSHA(r.SHA, pr.HeadSHA) {
 		r.ParkSHA = r.PushSHA
 	}
@@ -852,6 +857,34 @@ func parkLifts(failed []string, conflict bool, comments, findings []string) []st
 		return nil
 	}
 	return failed
+}
+
+// namesUnverifiedAudit reports whether text explicitly cites any of the
+// currently-unverified finding IDs (e.g. "3498.1") or unverified audit IDs in
+// audit form ("audit #3498", "audit 3498", "rerun 3498"). Bare integers are
+// ignored so unrelated text like "1 file" cannot match (audit 4298.1).
+func namesUnverifiedAudit(text string, findings []string, audits []int64) bool {
+	if len(namedIn(text, findings)) > 0 {
+		return true
+	}
+	if len(audits) == 0 {
+		return false
+	}
+	want := make(map[string]bool, len(audits))
+	for _, id := range audits {
+		want[strconv.FormatInt(id, 10)] = true
+	}
+	words := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '.' && r != '_'
+	})
+	for i := 0; i+1 < len(words); i++ {
+		if words[i] == "audit" || words[i] == "rerun" {
+			if want[strings.TrimRight(words[i+1], ".")] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // namedIn are the ids among ids that text names as a word of its own, in any

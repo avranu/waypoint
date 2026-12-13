@@ -1201,22 +1201,22 @@ func (s *Service) unverifiedFollowUpInfo(ctx context.Context, pr *PullRequest) (
 	return needed, maxDecidedAt, nil
 }
 
-// hasUnverifiedAuditHold reports whether pr currently has any agent-marked
-// "fixed" merge-holding audit finding (in its newest PR audits, failed-newest
-// fallback, or carried audits) that still lacks verification by a follow-up
-// audit or person (WP-2349). Unlike unverifiedFollowUpInfo, this includes
-// findings on the current head so a person's direct confirmation also clears it.
-func (s *Service) hasUnverifiedAuditHold(ctx context.Context, pr *PullRequest) (bool, error) {
+// unverifiedAuditHoldFindings lists the currently-unverified agent-marked
+// "fixed" merge-holding audit finding IDs (e.g. "3498.1") and their audit IDs
+// across pr's newest PR audits, failed-newest fallback, and carried audits
+// (WP-2349). Unlike unverifiedFollowUpInfo, this includes findings on the
+// current head so a person's direct confirmation also clears it.
+func (s *Service) unverifiedAuditHoldFindings(ctx context.Context, pr *PullRequest) (findings []string, audits []int64, err error) {
 	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
-		return false, nil
+		return nil, nil, nil
 	}
 	newest, err := s.newestAudits(ctx, pr.ID)
 	if err != nil {
-		return false, err
+		return nil, nil, err
 	}
 	carried, err := s.carriedAudits(ctx, pr.ID)
 	if err != nil {
-		return false, err
+		return nil, nil, err
 	}
 	seen := map[int64]bool{}
 	var ids []int64
@@ -1234,11 +1234,11 @@ func (s *Service) hasUnverifiedAuditHold(ctx context.Context, pr *PullRequest) (
 			WHERE pr_id = ? AND purpose = '' AND status = ?
 			ORDER BY coalesce(finished_at, created_at) DESC, id DESC LIMIT 2`, pr.ID, AuditDone)
 		if qerr != nil {
-			return false, qerr
+			return nil, nil, qerr
 		}
 		prevDone, serr := scanIDs(rows)
 		if serr != nil {
-			return false, serr
+			return nil, nil, serr
 		}
 		for _, did := range prevDone {
 			if !seen[did] {
@@ -1255,15 +1255,21 @@ func (s *Service) hasUnverifiedAuditHold(ctx context.Context, pr *PullRequest) (
 	}
 	for _, id := range ids {
 		check := s.isCheckAudit(ctx, id)
-		unverified, err := s.unverifiedAgentFixes(ctx, pr, id, false, check)
-		if err != nil {
-			return false, err
+		unverified, uerr := s.unverifiedAgentFixes(ctx, pr, id, false, check)
+		if uerr != nil {
+			return nil, nil, uerr
 		}
 		if len(unverified) > 0 {
-			return true, nil
+			audits = append(audits, id)
+			findings = append(findings, unverified...)
 		}
 	}
-	return false, nil
+	return findings, audits, nil
+}
+
+func (s *Service) hasUnverifiedAuditHold(ctx context.Context, pr *PullRequest) (bool, error) {
+	findings, _, err := s.unverifiedAuditHoldFindings(ctx, pr)
+	return len(findings) > 0, err
 }
 
 type verifyAuditState struct {

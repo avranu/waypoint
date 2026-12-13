@@ -178,6 +178,94 @@ func TestBabysitUnparksWhenAuditVerifyHoldClears(t *testing.T) {
 	}
 }
 
+// A park asking a person an unrelated design/scope question must NOT be tagged
+// ParkedAuditVerify or auto-unparked (withdrawing the person's question) when
+// an incidental unverified-fix audit hold clears (audit 4298.1, WP-2349).
+func TestBabysitDoesNotUnparkUnrelatedQuestionWhenAuditVerifyHoldClears(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+
+	now := be.s.nowMS()
+	res, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, pr_id, status, model, instructions, owner_id, purpose, created_at, finished_at)
+		VALUES (?, ?, ?, 'pr', '7777777aaaa', '7777777aaaa', ?, 'done', 'claude/sonnet', ?, ?, '', ?, ?)`,
+		be.p.ID, be.f.ID, pr.Repo, pr.ID, DefaultAuditInstructions, be.admin.User.ID, now-10_000, now-9_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldAuditID, _ := res.LastInsertId()
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, severity, title, problem, path, line, state)
+		VALUES (?, 1, 'high', 'Bug', 'Real bug', 'a.go', 10, 'open')`, oldAuditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET armed_at = ?, armed_by = ?, armed_style = 'merge' WHERE id = ?`,
+		be.s.nowMS(), be.admin.User.ID, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.push("8888888bbbb")
+	be.ci("8888888bbbb", CheckSuccess)
+	agentActor := *be.admin
+	agentActor.Agent = "anthropic/sonnet"
+	if _, err := be.s.MarkAuditFindings(be.ctx, &agentActor, MarkFindings{
+		IDs: []string{itoa64(oldAuditID) + ".1"}, State: "fixed", Note: "Fixed in 8888888bbbb",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if _, err := be.s.db.W.Exec(`DELETE FROM runner_jobs WHERE source = 'audit' AND source_id > ?`, oldAuditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.Exec(`DELETE FROM code_audits WHERE id > ?`, oldAuditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.Exec(`DELETE FROM runner_jobs WHERE source = 'babysit'`); err != nil {
+		t.Fatal(err)
+	}
+	pr = be.pr(7)
+
+	// Park with a design question completely unrelated to the audit hold.
+	b := be.babysit()
+	b.Round = 1
+	b.JobID = 0
+	b.Rounds = []BabysitRound{{
+		N:        1,
+		SHA:      pr.HeadSHA,
+		At:       be.s.now(),
+		Assessor: true,
+		Outcome:  "done",
+		Question: "Should exports include archived rows?",
+		Because:  "it changes what the product requirement asks for",
+	}}
+	raw, _ := json.Marshal(b.Rounds)
+	if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "job_id": nil, "rounds": string(raw)}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.parkBabysit(be.ctx, b, pr, "it changes what the product requirement asks for", b.Rounds[0].Question, nil, false, nil, nil)
+	b = be.babysit()
+	if r := lastRound(b); r == nil || r.ParkedAuditVerify {
+		t.Fatalf("unrelated design question must not be tagged ParkedAuditVerify: %+v", r)
+	}
+	req := be.parkRequest(1)
+
+	// Complete a clean verifying follow-up audit and sweep.
+	after := be.s.nowMS() + 5_000
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, pr_id, status, model, instructions, owner_id, purpose, created_at, finished_at)
+		VALUES (?, ?, ?, 'pr', '8888888bbbb', '8888888bbbb', ?, 'done', 'claude/sonnet', ?, ?, '', ?, ?)`,
+		be.p.ID, be.f.ID, pr.Repo, pr.ID, DefaultAuditInstructions, be.admin.User.ID, after, after+1_000); err != nil {
+		t.Fatal(err)
+	}
+	be.s.CheckBabysits(be.ctx)
+
+	b = be.babysit()
+	if b.State != BabysitNeedsPerson {
+		t.Fatalf("unrelated question park must stay in NeedsPerson, got state=%q wait=%q", b.State, b.Wait)
+	}
+	if got := be.request(req.ID); got.State != RequestOpen {
+		t.Fatalf("unrelated park request was %q, want open", got.State)
+	}
+}
+
 // Unarmed draft PRs must not request expensive pre-merge footprint audits and
 // consume gateway audit slots; once marked open (or armed), the footprint
 // check is requested normally (WP-2349).
