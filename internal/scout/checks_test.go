@@ -559,3 +559,73 @@ func TestScoutOverlapProximityBoundariesAndDifferentFile(t *testing.T) {
 		t.Fatalf("want exactly 1 conflict (distance 5 on same file), got %+v", conflicts)
 	}
 }
+
+func TestScoutDiffHeaderPathsAndFailClosedParse(t *testing.T) {
+	cases := []struct {
+		line        string
+		path        string
+		devNull, ok bool
+	}{
+		{"+++ b/plain.go", "plain.go", false, true},
+		{"+++ b/with space.go\t", "with space.go", false, true},
+		{"+++ b/b/nested.go", "b/nested.go", false, true},
+		{`+++ "b/tab\there.go"`, "tab\there.go", false, true},
+		{`+++ "b/caf\303\251.go"`, "café.go", false, true},
+		{"+++ /dev/null", "", true, true},
+		{`+++ "b/broken`, "", false, false},
+		{"+++ c/odd.go", "", false, false},
+	}
+	for _, tc := range cases {
+		p, dn, ok := diffHeaderPath(tc.line)
+		if p != tc.path || dn != tc.devNull || ok != tc.ok {
+			t.Errorf("diffHeaderPath(%q) = %q,%v,%v want %q,%v,%v", tc.line, p, dn, ok, tc.path, tc.devNull, tc.ok)
+		}
+	}
+
+	ds := &DiffScope{Hunks: map[string][]LineRange{}, TouchedFiles: map[string]bool{}, Untracked: map[string]bool{}}
+	if parseUnifiedDiff([]byte("diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ garbage @@\n"), ds) {
+		t.Error("unreadable hunk header should fail the parse")
+	}
+	ds = &DiffScope{Hunks: map[string][]LineRange{}, TouchedFiles: map[string]bool{}, Untracked: map[string]bool{}}
+	if !parseUnifiedDiff([]byte("diff --git a/x b/x\n--- a/x\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b\n"), ds) {
+		t.Error("deleted file diff should parse")
+	}
+}
+
+func TestScoutLoadDiffScopeQuotedPathAndCorruptIndex(t *testing.T) {
+	dir := initTestGitRepo(t)
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("checkout", "-q", "-b", "feat")
+	name := "tab\tname.go"
+	writeTestFile(t, dir, name, "package p\nfunc quotedPathFunction() {}\n")
+	runGit("add", "-A")
+	runGit("commit", "-q", "-m", "quoted")
+
+	ctx := context.Background()
+	ds, err := LoadDiffScope(ctx, dir, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ds.ScopeKnown {
+		t.Fatal("expected ScopeKnown with a C-quoted path in the diff")
+	}
+	if got := ds.Tag(name, 2, 2); got != DiffInHunk {
+		t.Errorf("quoted path line 2 = %s, want %s", got, DiffInHunk)
+	}
+
+	// A broken repository (unreadable index) reports Unknown, not clean.
+	if err := os.WriteFile(filepath.Join(dir, ".git", "index"), []byte("garbage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := ComputeWorktreeState(ctx, dir, "main")
+	if !st.Unknown || st.DirtyHash != "" {
+		t.Errorf("corrupt index should give Unknown with no hash, got %+v", st)
+	}
+}

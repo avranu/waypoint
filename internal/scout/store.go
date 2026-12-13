@@ -371,6 +371,11 @@ func CheckBundle(ctx context.Context, b *Bundle) (*StalenessReport, error) {
 	if b.Meta.DirtyHash != cur.DirtyHash {
 		rep.DirtyChanged = true
 	}
+	// A git checkout whose local changes could not be hashed, now or when the
+	// bundle was made, cannot be shown unchanged.
+	if cur.Unknown || (b.Meta.HeadSHA != "" && b.Meta.DirtyHash == "") {
+		rep.WorktreeUnknown = true
+	}
 
 	paths := make([]string, 0, len(b.Meta.CitedFileHashes))
 	for p := range b.Meta.CitedFileHashes {
@@ -441,6 +446,6 @@ func CheckBundle(ctx context.Context, b *Bundle) (*StalenessReport, error) {
 		}
 	}
 
-	rep.Stale = rep.HeadChanged || rep.DirtyChanged || len(rep.ChangedFiles) > 0 || len(rep.BrokenQuotes) > 0
+	rep.Stale = rep.HeadChanged || rep.DirtyChanged || rep.WorktreeUnknown || len(rep.ChangedFiles) > 0 || len(rep.BrokenQuotes) > 0
 	return rep, nil
 }

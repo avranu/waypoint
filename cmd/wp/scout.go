@@ -615,6 +615,9 @@ func cmdScoutCheck(c *cli, args []string) error {
 	if rep.DirtyChanged {
 		fmt.Fprintf(c.out, "  Worktree dirty state changed\n")
 	}
+	if rep.WorktreeUnknown {
+		fmt.Fprintf(c.out, "  Worktree local changes could not be listed, so they cannot be shown unchanged\n")
+	}
 	for _, f := range rep.ChangedFiles {
 		fmt.Fprintf(c.out, "  File %-10s %s\n", f.Status+":", f.Path)
 	}

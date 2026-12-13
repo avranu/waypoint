@@ -549,15 +549,20 @@ func LoadDiffScope(ctx context.Context, root, base string) (*DiffScope, error) {
 	if err != nil {
 		return ds, nil
 	}
-	parseUnifiedDiff(diffOut, ds)
+	if !parseUnifiedDiff(diffOut, ds) {
+		// A header or path we could not read leaves the hunk map incomplete,
+		// so files missing from it must not be tagged pre_existing.
+		return ds, nil
+	}
 
 	untrackedOut, err := gitOutput(ctx, root, "-c", "core.quotepath=false", "ls-files", "-o", "--exclude-standard", "-z")
-	if err == nil {
-		for _, entry := range bytes.Split(untrackedOut, []byte{0}) {
-			if p := normPath(string(entry)); p != "" {
-				ds.Untracked[p] = true
-				ds.TouchedFiles[p] = true
-			}
+	if err != nil {
+		return ds, nil
+	}
+	for _, entry := range bytes.Split(untrackedOut, []byte{0}) {
+		if p := normPath(string(entry)); p != "" {
+			ds.Untracked[p] = true
+			ds.TouchedFiles[p] = true
 		}
 	}
 
@@ -579,7 +584,31 @@ func detectDefaultBase(ctx context.Context, root string) string {
 	return ""
 }
 
-func parseUnifiedDiff(diffBytes []byte, ds *DiffScope) {
+// diffHeaderPath reads the path from a "+++ " diff header line. Git appends
+// a tab to names containing spaces and C-quotes names with special bytes even
+// under core.quotepath=false; ok is false when the name cannot be decoded.
+func diffHeaderPath(line string) (path string, devNull, ok bool) {
+	raw := strings.TrimSuffix(strings.TrimSuffix(strings.TrimPrefix(line, "+++ "), "\r"), "\t")
+	if raw == "/dev/null" {
+		return "", true, true
+	}
+	if strings.HasPrefix(raw, `"`) {
+		uq, err := strconv.Unquote(raw)
+		if err != nil {
+			return "", false, false
+		}
+		raw = uq
+	}
+	if !strings.HasPrefix(raw, "b/") {
+		return "", false, false
+	}
+	p := normPath(strings.TrimPrefix(raw, "b/"))
+	return p, false, p != ""
+}
+
+// parseUnifiedDiff fills ds from a --unified=0 diff. It returns false when a
+// file header or hunk header could not be read, since ds is then incomplete.
+func parseUnifiedDiff(diffBytes []byte, ds *DiffScope) bool {
 	lines := strings.Split(string(diffBytes), "\n")
 	curFile := ""
 	inHeader := true
@@ -589,21 +618,23 @@ func parseUnifiedDiff(diffBytes []byte, ds *DiffScope) {
 			curFile = ""
 			inHeader = true
 		case inHeader && strings.HasPrefix(line, "+++ "):
-			raw := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
-			if raw == "/dev/null" {
-				curFile = ""
+			p, devNull, ok := diffHeaderPath(line)
+			if !ok {
+				return false
+			}
+			curFile = p
+			if devNull {
 				continue
 			}
-			raw = strings.TrimPrefix(raw, "b/")
-			curFile = normPath(raw)
-			if curFile != "" {
-				ds.TouchedFiles[curFile] = true
-			}
+			ds.TouchedFiles[curFile] = true
+		case inHeader && strings.HasPrefix(line, "@@ ") && curFile == "":
+			// Deleted file: its hunks have no new-side lines to tag.
+			inHeader = false
 		case strings.HasPrefix(line, "@@ ") && curFile != "":
 			inHeader = false
 			m := hunkHeaderRE.FindStringSubmatch(line)
 			if m == nil {
-				continue
+				return false
 			}
 			start, _ := strconv.Atoi(m[1])
 			count := 1
@@ -619,6 +650,7 @@ func parseUnifiedDiff(diffBytes []byte, ds *DiffScope) {
 			ds.Hunks[curFile] = append(ds.Hunks[curFile], LineRange{Start: start, End: start + count - 1})
 		}
 	}
+	return true
 }
 
 // WorktreeState captures the repository HEAD SHA and a deterministic hash of
@@ -627,10 +659,18 @@ type WorktreeState struct {
 	HeadSHA   string
 	Dirty     bool
 	DirtyHash string
+	// Unknown is set when root is a git worktree but its local changes could
+	// not be listed; DirtyHash is then empty rather than a clean-looking hash.
+	Unknown bool
 }
 
+// maxWorktreeHashFileBytes caps how much of one untracked file is hashed;
+// larger files contribute their size and modification time instead.
+const maxWorktreeHashFileBytes = 16 << 20
+
 // ComputeWorktreeState hashes tracked diff against HEAD plus every untracked
-// non-ignored file's path, mode, and bytes.
+// non-ignored file's path, mode, and bytes (regular files only, each framed
+// by its size).
 func ComputeWorktreeState(ctx context.Context, root, _ string) WorktreeState {
 	var st WorktreeState
 	out, err := gitOutput(ctx, root, "rev-parse", "--is-inside-work-tree")
@@ -643,20 +683,25 @@ func ComputeWorktreeState(ctx context.Context, root, _ string) WorktreeState {
 
 	var diffOut []byte
 	if st.HeadSHA != "" {
-		diffOut, _ = gitOutput(ctx, root, "diff", "--no-color", "--no-ext-diff", "HEAD")
+		diffOut, err = gitOutput(ctx, root, "diff", "--no-color", "--no-ext-diff", "--binary", "HEAD")
 	} else {
-		diffOut, _ = gitOutput(ctx, root, "diff", "--no-color", "--no-ext-diff")
+		diffOut, err = gitOutput(ctx, root, "diff", "--no-color", "--no-ext-diff", "--binary")
+	}
+	if err != nil {
+		return WorktreeState{HeadSHA: st.HeadSHA, Unknown: true}
 	}
 	if len(diffOut) > 0 {
 		st.Dirty = true
 	}
 
+	uOut, err := gitOutput(ctx, root, "-c", "core.quotepath=false", "ls-files", "-o", "--exclude-standard", "-z")
+	if err != nil {
+		return WorktreeState{HeadSHA: st.HeadSHA, Unknown: true}
+	}
 	var untracked []string
-	if uOut, err := gitOutput(ctx, root, "-c", "core.quotepath=false", "ls-files", "-o", "--exclude-standard", "-z"); err == nil {
-		for _, entry := range bytes.Split(uOut, []byte{0}) {
-			if p := normPath(string(entry)); p != "" {
-				untracked = append(untracked, p)
-			}
+	for _, entry := range bytes.Split(uOut, []byte{0}) {
+		if p := normPath(string(entry)); p != "" {
+			untracked = append(untracked, p)
 		}
 	}
 	sort.Strings(untracked)
@@ -678,21 +723,34 @@ func ComputeWorktreeState(ctx context.Context, root, _ string) WorktreeState {
 		_, _ = fmt.Fprintf(h, "mode:%o\x00", fi.Mode())
 		if fi.Mode()&os.ModeSymlink != 0 {
 			link, _ := os.Readlink(full)
-			_, _ = fmt.Fprintf(h, "link:%s", link)
+			_, _ = fmt.Fprintf(h, "link:%d:%s", len(link), link)
 			continue
 		}
-		if fi.IsDir() {
+		// FIFOs, sockets and devices would block or never end; hash only
+		// their mode. Oversized files contribute size and mtime.
+		if !fi.Mode().IsRegular() {
 			continue
 		}
-		f, ferr := os.Open(full) // #nosec G304 -- path came from git ls-files under root
-		if ferr != nil {
+		if fi.Size() > maxWorktreeHashFileBytes {
+			_, _ = fmt.Fprintf(h, "big:%d:%d", fi.Size(), fi.ModTime().UnixNano())
 			continue
 		}
-		_, _ = io.Copy(h, f)
-		_ = f.Close()
+		hashUntrackedFile(h, full, fi)
 	}
 	st.DirtyHash = hex.EncodeToString(h.Sum(nil))
 	return st
+}
+
+// hashUntrackedFile writes one regular file's bytes framed by their length,
+// or a size/mtime/error marker when it cannot be read.
+func hashUntrackedFile(h io.Writer, full string, fi os.FileInfo) {
+	data, err := os.ReadFile(full) // #nosec G304 -- path came from git ls-files under root
+	if err != nil {
+		_, _ = fmt.Fprintf(h, "unreadable:%d:%d:%s", fi.Size(), fi.ModTime().UnixNano(), err.Error())
+		return
+	}
+	_, _ = fmt.Fprintf(h, "bytes:%d\x00", len(data))
+	_, _ = h.Write(data)
 }
 
 func gitOutput(ctx context.Context, dir string, args ...string) ([]byte, error) {

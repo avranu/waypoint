@@ -317,6 +317,7 @@ type StalenessReport struct {
 	DirtyChanged     bool         `json:"dirty_changed"`
 	BundleDirtyHash  string       `json:"bundle_dirty_hash,omitempty"`
 	CurrentDirtyHash string       `json:"current_dirty_hash,omitempty"`
+	WorktreeUnknown  bool         `json:"worktree_unknown,omitempty"`
 	ChangedFiles     []StaleFile  `json:"changed_files,omitempty"`
 	ReverifiedQuotes int          `json:"reverified_quotes"`
 	BrokenQuotes     []StaleQuote `json:"broken_quotes,omitempty"`

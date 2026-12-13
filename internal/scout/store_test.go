@@ -365,6 +365,24 @@ func TestScoutCheckBundleHeadDirtyAndDeletedFile(t *testing.T) {
 		}},
 	}
 
+	// 0. A bundle whose worktree hash could not be computed is never fresh.
+	unknown := *b
+	unknown.Meta.DirtyHash = ""
+	repUnknown, err := CheckBundle(ctx, &unknown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !repUnknown.Stale || !repUnknown.WorktreeUnknown {
+		t.Errorf("bundle without a worktree hash should be stale (worktree unknown), got %+v", repUnknown)
+	}
+	repFresh, err := CheckBundle(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repFresh.Stale || repFresh.WorktreeUnknown {
+		t.Errorf("unchanged checkout should be fresh, got %+v", repFresh)
+	}
+
 	// 1. DirtyChanged-only (untracked unrelated file).
 	writeTestFile(t, repo, "unrelated_untracked.txt", "scratch\n")
 	repDirty, err := CheckBundle(ctx, b)
