@@ -398,7 +398,7 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 	for i, f := range front {
 		place[f.id] = i
 	}
-	tier := func(audit, prAudit, urgent bool, id int64) int {
+	tier := func(audit, armedPRAudit, prAudit, urgent bool, id int64) int {
 		switch _, isFront := place[id]; {
 		case urgent:
 			return 0
@@ -406,19 +406,21 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 			return 1
 		case !audit:
 			return 2
-		case prAudit:
+		case armedPRAudit:
 			return 3
+		case prAudit:
+			return 4
 		}
-		return 4
+		return 5
 	}
-	var urgent, prAudit bool
+	var urgent, armedPRAudit, prAudit bool
 	// #nosec G202 -- fixed SQL fragments; values are bound
-	if err := s.db.R.QueryRowContext(ctx, `SELECT `+urgentJob+`, `+prAuditJob+` FROM runner_jobs WHERE id = ?`, j.ID).Scan(&urgent, &prAudit); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT `+urgentJob+`, `+armedPRAuditJob+`, `+prAuditJob+` FROM runner_jobs WHERE id = ?`, j.ID).Scan(&urgent, &armedPRAudit, &prAudit); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
 	}
-	mine := tier(j.Kind == JobAudit, prAudit, urgent, j.ID)
+	mine := tier(j.Kind == JobAudit, armedPRAudit, prAudit, urgent, j.ID)
 	// #nosec G202 -- fixed SQL fragments; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, kind, source, label, dir, cli, `+jobFeatureCol+`, target_runner_id, `+urgentJob+`, `+prAuditJob+` FROM runner_jobs
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, kind, source, label, dir, cli, `+jobFeatureCol+`, target_runner_id, `+urgentJob+`, `+armedPRAuditJob+`, `+prAuditJob+` FROM runner_jobs
 		WHERE owner_id = ? AND state = 'queued' AND id != ? ORDER BY id LIMIT 1000`, j.OwnerID, j.ID)
 	if err != nil {
 		return 0, err
@@ -429,11 +431,11 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 		var id int64
 		var n jobNeeds
 		var target sql.NullInt64
-		var u, prA bool
-		if err := rows.Scan(&id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &target, &u, &prA); err != nil {
+		var u, armedPrA, prA bool
+		if err := rows.Scan(&id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &target, &u, &armedPrA, &prA); err != nil {
 			return 0, err
 		}
-		t := tier(n.kind == JobAudit, prA, u, id)
+		t := tier(n.kind == JobAudit, armedPrA, prA, u, id)
 		before := t < mine
 		if t == mine {
 			if t == 1 {

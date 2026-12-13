@@ -407,9 +407,16 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	roundFailed := failed
 	openComments, openFindings := s.unsettledParkWork(ctx, pr, comments, findings)
 	parkedChurn := false
-	if churnHold && len(roundFailed) == 0 && !conflict && len(openFindings) == 0 {
+	parkedAuditVerify := false
+	if len(roundFailed) == 0 && !conflict && len(openFindings) == 0 {
 		if undealt, uerr := s.undealtComments(ctx, pr); uerr == nil && len(undealt) == 0 {
-			parkedChurn = true
+			if churnHold {
+				parkedChurn = true
+			} else if len(openComments) == 0 {
+				if held, herr := s.hasUnverifiedAuditHold(ctx, pr); herr == nil && held {
+					parkedAuditVerify = true
+				}
+			}
 		}
 	}
 	about := parkSubject(failed, conflict, comments, findings)
@@ -447,6 +454,9 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	}
 	// A diagnosis answers neither a person's question nor a request.
 	r.ParkedChurn = parkedChurn && len(r.WaitsOn) == 0 && !asks
+	// A verifying follow-up audit or person confirmation answers a park over
+	// unverified agent-marked fixes even when the assessor asked a person (WP-2349).
+	r.ParkedAuditVerify = parkedAuditVerify && len(r.WaitsOn) == 0
 	if r.Pushed && r.PushSHA != "" && sameSHA(r.SHA, pr.HeadSHA) {
 		r.ParkSHA = r.PushSHA
 	}
@@ -1049,6 +1059,9 @@ func (s *Service) settledWhileParked(ctx context.Context, b *Babysit, pr *PullRe
 		reply = s.parkChurnCleared(ctx, pr, r)
 	}
 	if reply == "" {
+		reply = s.parkAuditVerifyCleared(ctx, pr, r)
+	}
+	if reply == "" {
 		reply = s.parkWaitsClosed(ctx, r)
 	}
 	if reply == "" {
@@ -1154,6 +1167,26 @@ func (s *Service) parkChurnCleared(ctx context.Context, pr *PullRequest, r *Baby
 		return ""
 	}
 	return "The PR churn hold it was parked over is no longer active."
+}
+
+// parkAuditVerifyCleared is the reply when the unverified agent-marked audit
+// findings a park was over have been verified (by a follow-up audit or a
+// person), else "" (WP-2349). While still unverified, it lets
+// ensureVerifyingFollowUpAuditState kick off or retry the automatic verifying
+// follow-up audit so a parked PR self-heals once cooldowns expire.
+func (s *Service) parkAuditVerifyCleared(ctx context.Context, pr *PullRequest, r *BabysitRound) string {
+	if !r.ParkedAuditVerify {
+		return ""
+	}
+	held, err := s.hasUnverifiedAuditHold(ctx, pr)
+	if err != nil {
+		return ""
+	}
+	if held {
+		s.ensureVerifyingFollowUpAuditState(ctx, pr)
+		return ""
+	}
+	return "The unverified agent-marked audit findings it was parked over have been verified."
 }
 
 // checksPassed: every one of names passed on the pull request's head ("checks"

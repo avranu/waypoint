@@ -1201,6 +1201,71 @@ func (s *Service) unverifiedFollowUpInfo(ctx context.Context, pr *PullRequest) (
 	return needed, maxDecidedAt, nil
 }
 
+// hasUnverifiedAuditHold reports whether pr currently has any agent-marked
+// "fixed" merge-holding audit finding (in its newest PR audits, failed-newest
+// fallback, or carried audits) that still lacks verification by a follow-up
+// audit or person (WP-2349). Unlike unverifiedFollowUpInfo, this includes
+// findings on the current head so a person's direct confirmation also clears it.
+func (s *Service) hasUnverifiedAuditHold(ctx context.Context, pr *PullRequest) (bool, error) {
+	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
+		return false, nil
+	}
+	newest, err := s.newestAudits(ctx, pr.ID)
+	if err != nil {
+		return false, err
+	}
+	carried, err := s.carriedAudits(ctx, pr.ID)
+	if err != nil {
+		return false, err
+	}
+	seen := map[int64]bool{}
+	var ids []int64
+	hasFailedNewest := false
+	for _, a := range newest {
+		if a.status == AuditDone && !seen[a.id] {
+			seen[a.id] = true
+			ids = append(ids, a.id)
+		} else if a.status == AuditFailed || a.status == AuditLimited {
+			hasFailedNewest = true
+		}
+	}
+	if hasFailedNewest {
+		rows, qerr := s.db.R.QueryContext(ctx, `SELECT id FROM code_audits
+			WHERE pr_id = ? AND purpose = '' AND status = ?
+			ORDER BY coalesce(finished_at, created_at) DESC, id DESC LIMIT 2`, pr.ID, AuditDone)
+		if qerr != nil {
+			return false, qerr
+		}
+		prevDone, serr := scanIDs(rows)
+		if serr != nil {
+			return false, serr
+		}
+		for _, did := range prevDone {
+			if !seen[did] {
+				seen[did] = true
+				ids = append(ids, did)
+			}
+		}
+	}
+	for _, cid := range carried {
+		if !seen[cid] {
+			seen[cid] = true
+			ids = append(ids, cid)
+		}
+	}
+	for _, id := range ids {
+		check := s.isCheckAudit(ctx, id)
+		unverified, err := s.unverifiedAgentFixes(ctx, pr, id, false, check)
+		if err != nil {
+			return false, err
+		}
+		if len(unverified) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 type verifyAuditState struct {
 	started    bool
 	waiting    bool
