@@ -1,0 +1,2194 @@
+package core
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
+)
+
+const (
+	// EvPeriodicReview is emitted when a project's periodic review config or run changes.
+	EvPeriodicReview = "periodic_review.updated"
+
+	periodicReviewSource     = "periodic_review"
+	periodicReviewVerifySrc  = "periodic_review_verify"
+	periodicReviewTimeout    = 2700
+	periodicReviewVerifyTime = 600
+)
+
+// periodicReviewSchema is the OpenAI strict-mode JSON schema used when
+// periodic reviews fall back to the LLM gateway (WP-2355, WP-662).
+var periodicReviewSchema = map[string]any{
+	"type":                 "object",
+	"additionalProperties": false,
+	"required":             []string{"summary", "overall_status", "check_results", "findings", "filed_items", "deterministic_graduations", "creative_observations"},
+	"properties": map[string]any{
+		"summary":        map[string]any{"type": "string"},
+		"overall_status": map[string]any{"type": "string", "enum": []string{"healthy", "attention", "critical", "quiet"}},
+		"check_results": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"check_id", "status", "summary", "evidence", "finding_count"},
+				"properties": map[string]any{
+					"check_id":      map[string]any{"type": "string"},
+					"status":        map[string]any{"type": "string", "enum": []string{"ok", "finding", "skipped", "blocked"}},
+					"summary":       map[string]any{"type": "string"},
+					"evidence":      map[string]any{"type": "string"},
+					"finding_count": map[string]any{"type": "integer"},
+				},
+			},
+		},
+		"findings": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"id", "check_id", "title", "severity", "confidence", "recurrence", "summary", "evidence", "recommended_action", "filed_key", "needs_human_decision"},
+				"properties": map[string]any{
+					"id":                   map[string]any{"type": "string"},
+					"check_id":             map[string]any{"type": "string"},
+					"title":                map[string]any{"type": "string"},
+					"severity":             map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}},
+					"confidence":           map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}},
+					"recurrence":           map[string]any{"type": "string", "enum": []string{"new", "recurring", "resolved"}},
+					"summary":              map[string]any{"type": "string"},
+					"evidence":             map[string]any{"type": "string"},
+					"recommended_action":   map[string]any{"type": "string"},
+					"filed_key":            map[string]any{"type": "string"},
+					"needs_human_decision": map[string]any{"type": "boolean"},
+				},
+			},
+		},
+		"filed_items": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"kind", "key", "title", "reason", "check_id"},
+				"properties": map[string]any{
+					"kind":     map[string]any{"type": "string", "enum": []string{"task", "request", "comment"}},
+					"key":      map[string]any{"type": "string"},
+					"title":    map[string]any{"type": "string"},
+					"reason":   map[string]any{"type": "string"},
+					"check_id": map[string]any{"type": "string"},
+				},
+			},
+		},
+		"deterministic_graduations": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"title", "check_id", "description", "source"},
+				"properties": map[string]any{
+					"title":       map[string]any{"type": "string"},
+					"check_id":    map[string]any{"type": "string"},
+					"description": map[string]any{"type": "string"},
+					"source":      map[string]any{"type": "string"},
+				},
+			},
+		},
+		"creative_observations": map[string]any{
+			"type":  "array",
+			"items": map[string]any{"type": "string"},
+		},
+	},
+}
+
+// periodicVerifySchema is the OpenAI strict-mode JSON schema used when
+// periodic review coverage verification runs via the LLM gateway (WP-2355, WP-662).
+var periodicVerifySchema = map[string]any{
+	"type":                 "object",
+	"additionalProperties": false,
+	"required":             []string{"summary", "checks"},
+	"properties": map[string]any{
+		"summary": map[string]any{"type": "string"},
+		"checks": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"check_id", "status", "evidence"},
+				"properties": map[string]any{
+					"check_id": map[string]any{"type": "string"},
+					"status":   map[string]any{"type": "string", "enum": []string{"verified", "partial", "missed"}},
+					"evidence": map[string]any{"type": "string"},
+				},
+			},
+		},
+	},
+}
+
+// PeriodicReviewConfigView combines a project's periodic review configuration
+// with its computed next scheduled runs and cadence heartbeats (WP-2355).
+type PeriodicReviewConfigView struct {
+	ProjectKey  string                            `json:"project_key"`
+	OwnerUserID int64                             `json:"owner_user_id"`
+	Config      periodicreview.Config             `json:"config"`
+	NextRuns    map[string]*time.Time             `json:"next_runs"`
+	Heartbeat   []periodicreview.CadenceHeartbeat `json:"heartbeat"`
+	UpdatedAt   *time.Time                        `json:"updated_at,omitempty"`
+}
+
+// PeriodicReviewRun is the full state of one periodic review execution.
+type PeriodicReviewRun struct {
+	ID               int64                              `json:"id"`
+	ProjectKey       string                             `json:"project_key"`
+	Cadence          string                             `json:"cadence"`
+	PeriodKey        string                             `json:"period_key"`
+	TriggerKind      string                             `json:"trigger_kind"`
+	Status           string                             `json:"status"`
+	Model            string                             `json:"model,omitempty"`
+	RunnerJobID      *int64                             `json:"runner_job_id,omitempty"`
+	VerifyJobID      *int64                             `json:"verify_job_id,omitempty"`
+	PageID           *int64                             `json:"page_id,omitempty"`
+	PageCode         string                             `json:"page_code,omitempty"`
+	Snapshot         *periodicreview.Snapshot           `json:"snapshot,omitempty"`
+	Delta            *periodicreview.Delta              `json:"delta,omitempty"`
+	Report           *periodicreview.ReviewReport       `json:"report,omitempty"`
+	ReportText       string                             `json:"report_text,omitempty"`
+	Verification     *periodicreview.VerificationReport `json:"verification,omitempty"`
+	FindingsCount    int                                `json:"findings_count"`
+	FiledIssues      []periodicreview.FiledItem         `json:"filed_issues"`
+	FiledRequests    []periodicreview.FiledItem         `json:"filed_requests"`
+	CoverageVerified *bool                              `json:"coverage_verified,omitempty"`
+	Error            string                             `json:"error,omitempty"`
+	StartedAt        time.Time                          `json:"started_at"`
+	FinishedAt       *time.Time                         `json:"finished_at,omitempty"`
+}
+
+// PeriodicReviewRunSummary is the lightweight list representation of a run.
+type PeriodicReviewRunSummary struct {
+	ID               int64                      `json:"id"`
+	ProjectKey       string                     `json:"project_key"`
+	Cadence          string                     `json:"cadence"`
+	PeriodKey        string                     `json:"period_key"`
+	TriggerKind      string                     `json:"trigger_kind"`
+	Status           string                     `json:"status"`
+	Model            string                     `json:"model,omitempty"`
+	PageID           *int64                     `json:"page_id,omitempty"`
+	PageCode         string                     `json:"page_code,omitempty"`
+	FindingsCount    int                        `json:"findings_count"`
+	FiledIssues      []periodicreview.FiledItem `json:"filed_issues"`
+	FiledRequests    []periodicreview.FiledItem `json:"filed_requests"`
+	CoverageVerified *bool                      `json:"coverage_verified,omitempty"`
+	CoveragePct      *float64                   `json:"coverage_pct,omitempty"`
+	CoverageChecked  int                        `json:"coverage_checked,omitempty"`
+	CoverageTotal    int                        `json:"coverage_total,omitempty"`
+	Summary          string                     `json:"summary,omitempty"`
+	Error            string                     `json:"error,omitempty"`
+	StartedAt        time.Time                  `json:"started_at"`
+	FinishedAt       *time.Time                 `json:"finished_at,omitempty"`
+}
+
+type periodicRunRecord struct {
+	ID                int64
+	ProjectID         int64
+	ProjectKey        string
+	Cadence           string
+	PeriodKey         string
+	TriggerKind       string
+	Status            string
+	Model             string
+	RunnerJobID       *int64
+	VerifyJobID       *int64
+	PageID            *int64
+	PageCode          string
+	SnapshotJSON      string
+	DeltasJSON        string
+	ReportJSON        string
+	ReportText        string
+	VerificationJSON  string
+	FindingsCount     int
+	FiledIssuesJSON   string
+	FiledRequestsJSON string
+	CoverageVerified  *bool
+	Error             string
+	StartedAt         time.Time
+	FinishedAt        *time.Time
+}
+
+// GetPeriodicReviewConfig returns a project's periodic review configuration
+// (merged with defaults), next scheduled times, and cadence heartbeats.
+func (s *Service) GetPeriodicReviewConfig(ctx context.Context, actor *Actor, projectRef string) (*PeriodicReviewConfigView, error) {
+	p, err := s.projectByRef(ctx, s.db.R, projectRef)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireProjectRole(ctx, s.db.R, actor, p.ID, RoleViewer); err != nil {
+		return nil, err
+	}
+	cfg, ownerID, updatedAt, _, err := s.loadPeriodicReviewConfig(ctx, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	now := s.now()
+	nextRuns := map[string]*time.Time{
+		periodicreview.CadenceDaily:   nil,
+		periodicreview.CadenceWeekly:  nil,
+		periodicreview.CadenceMonthly: nil,
+	}
+	if cfg.Enabled {
+		for _, cad := range []string{periodicreview.CadenceDaily, periodicreview.CadenceWeekly, periodicreview.CadenceMonthly} {
+			if next := periodicreview.NextScheduledAt(cad, cfg.ScheduleFor(cad), cfg.TimeZone, now); !next.IsZero() {
+				t := next
+				nextRuns[cad] = &t
+			}
+		}
+	}
+	hb, err := s.collectPeriodicHeartbeats(ctx, p.ID, cfg, now)
+	if err != nil {
+		return nil, err
+	}
+	return &PeriodicReviewConfigView{
+		ProjectKey:  p.Key,
+		OwnerUserID: ownerID,
+		Config:      cfg,
+		NextRuns:    nextRuns,
+		Heartbeat:   hb,
+		UpdatedAt:   updatedAt,
+	}, nil
+}
+
+// UpdatePeriodicReviewConfig validates and persists a project's periodic review
+// configuration. Requires RoleOwner and write access.
+func (s *Service) UpdatePeriodicReviewConfig(ctx context.Context, actor *Actor, projectRef string, cfg periodicreview.Config) (*PeriodicReviewConfigView, error) {
+	if err := actor.CanWrite(); err != nil {
+		return nil, err
+	}
+	p, err := s.projectByRef(ctx, s.db.R, projectRef)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireProjectRole(ctx, s.db.R, actor, p.ID, RoleOwner); err != nil {
+		return nil, err
+	}
+	norm, err := periodicreview.NormalizeConfig(cfg)
+	if err != nil {
+		return nil, invalid("%v", err)
+	}
+	if norm.Repo != "" && !validCloneURL(norm.Repo) {
+		repos, rerr := s.projectRepoList(ctx, p.ID)
+		if rerr != nil {
+			return nil, rerr
+		}
+		matched := false
+		for _, r := range repos {
+			if strings.EqualFold(r.Repo, norm.Repo) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil, invalid("repo %q must be a clone URL or a repository attached to %s", norm.Repo, p.Key)
+		}
+	}
+
+	_, existingOwner, _, _, loadErr := s.loadPeriodicReviewConfig(ctx, p.ID)
+	if loadErr != nil {
+		return nil, loadErr
+	}
+	var ownerID int64
+	if existingOwner > 0 {
+		valid, validErr := s.isValidPeriodicReviewOwner(ctx, p.ID, existingOwner)
+		if validErr != nil {
+			s.log.WarnContext(ctx, "validate existing periodic review owner", "project", p.Key, "owner_id", existingOwner, "err", validErr)
+		} else if valid {
+			ownerID = existingOwner
+		}
+	}
+	if ownerID == 0 {
+		ownerID = actor.ID()
+		if ownerID == 0 {
+			ownerID = s.firstProjectOwnerID(ctx, p.ID)
+		}
+	}
+	if ownerID == 0 {
+		return nil, invalid("periodic review config requires an owner user")
+	}
+
+	raw, err := json.Marshal(norm)
+	if err != nil {
+		return nil, err
+	}
+	nowMS := s.nowMS()
+	err = s.write(ctx, actor, func(t *tx) error {
+		if _, err := t.ExecContext(ctx, `
+			INSERT INTO periodic_review_configs(project_id, owner_user_id, config_json, updated_at)
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT(project_id) DO UPDATE SET
+				owner_user_id = excluded.owner_user_id,
+				config_json = excluded.config_json,
+				updated_at = excluded.updated_at`,
+			p.ID, ownerID, string(raw), nowMS,
+		); err != nil {
+			return err
+		}
+		t.emit(&Event{Kind: EvPeriodicReview, ProjectID: p.ID, Field: "config"})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.audit(ctx, actor, AuditEntry{
+		Action:     "periodic_review.config",
+		Category:   AuditSettings,
+		TargetType: "project",
+		TargetID:   p.ID,
+		Target:     p.Key,
+		Detail:     "updated periodic review configuration",
+	})
+	return s.GetPeriodicReviewConfig(ctx, actor, p.Key)
+}
+
+// TriggerPeriodicReview starts an immediate manual periodic review run for the
+// given project and cadence. Requires RoleEditor and write access.
+func (s *Service) TriggerPeriodicReview(ctx context.Context, actor *Actor, projectRef, cadence string) (*PeriodicReviewRun, error) {
+	if err := actor.CanWrite(); err != nil {
+		return nil, err
+	}
+	cadence = strings.ToLower(strings.TrimSpace(cadence))
+	if !periodicreview.ValidCadence(cadence) {
+		return nil, invalid("cadence must be daily, weekly, or monthly")
+	}
+	p, err := s.projectByRef(ctx, s.db.R, projectRef)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireProjectRole(ctx, s.db.R, actor, p.ID, RoleEditor); err != nil {
+		return nil, err
+	}
+
+	cfg, storedOwnerID, _, _, err := s.loadPeriodicReviewConfig(ctx, p.ID)
+	if err != nil {
+		return nil, err
+	}
+	ownerID, ownerErr := s.resolvePeriodicReviewOwner(ctx, p.ID, storedOwnerID)
+	if ownerErr != nil {
+		if actor.IsAdmin() && actor.ID() != 0 {
+			ownerID = actor.ID()
+		} else {
+			return nil, invalid("%v", ownerErr)
+		}
+	}
+
+	includeServerWide := false
+	if actor.IsAdmin() {
+		onlyAdmins, memErr := s.projectHasOnlyAdmins(ctx, p.ID)
+		if memErr != nil {
+			s.log.WarnContext(ctx, "check periodic review project non-admin members", "project", p.Key, "err", memErr)
+		} else {
+			includeServerWide = onlyAdmins
+		}
+	}
+	snap := s.collectHealthSnapshot(ctx, p.ID, p.Key, periodicWindowDays(cadence), includeServerWide)
+	snap.Cadence = cadence
+	prev := s.latestPeriodicSnapshot(ctx, p.ID, cadence, includeServerWide)
+	delta := periodicreview.ComputeDelta(prev, snap)
+
+	snapBytes, err := json.Marshal(snap)
+	if err != nil {
+		return nil, err
+	}
+	deltaBytes, err := json.Marshal(delta)
+	if err != nil {
+		return nil, err
+	}
+
+	nowMS := s.nowMS()
+	var runID int64
+	err = s.write(ctx, actor, func(t *tx) error {
+		var active int
+		if checkErr := t.QueryRowContext(ctx, `
+			SELECT count(*) FROM periodic_review_runs
+			WHERE project_id = ? AND cadence = ? AND status IN (?, ?, ?)`,
+			p.ID, cadence, periodicreview.StatusQueued, periodicreview.StatusRunning, periodicreview.StatusVerifying,
+		).Scan(&active); checkErr != nil {
+			return checkErr
+		}
+		if active > 0 {
+			return invalid("a %s periodic review run is already in progress for %s", cadence, p.Key)
+		}
+		periodKey, keyErr := nextManualPeriodKey(ctx, t, p.ID, cadence, nowMS)
+		if keyErr != nil {
+			return keyErr
+		}
+		res, execErr := t.ExecContext(ctx, `
+			INSERT INTO periodic_review_runs(
+				project_id, cadence, period_key, trigger_kind, status,
+				snapshot_json, deltas_json, started_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			p.ID, cadence, periodKey, periodicreview.TriggerManual, periodicreview.StatusQueued,
+			string(snapBytes), string(deltaBytes), nowMS,
+		)
+		if execErr != nil {
+			return execErr
+		}
+		runID, _ = res.LastInsertId()
+		t.emit(&Event{Kind: EvPeriodicReview, ProjectID: p.ID, Field: "run", New: periodicreview.StatusQueued})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	s.dispatchPeriodicReviewRun(ctx, runID, p, cfg, ownerID, cadence, snap, delta, false)
+	return s.GetPeriodicReviewRun(ctx, actor, runID)
+}
+
+// ListPeriodicReviewRuns lists recent periodic review runs for a project.
+func (s *Service) ListPeriodicReviewRuns(ctx context.Context, actor *Actor, projectRef, cadence string, limit int) ([]PeriodicReviewRunSummary, error) {
+	p, err := s.projectByRef(ctx, s.db.R, projectRef)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireProjectRole(ctx, s.db.R, actor, p.ID, RoleViewer); err != nil {
+		return nil, err
+	}
+	cadence = strings.ToLower(strings.TrimSpace(cadence))
+	if cadence != "" && !periodicreview.ValidCadence(cadence) {
+		return nil, invalid("cadence must be daily, weekly, or monthly")
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	limit = min(limit, 200)
+
+	args := []any{p.ID}
+	where := `r.project_id = ?`
+	if cadence != "" {
+		where += ` AND r.cadence = ?`
+		args = append(args, cadence)
+	}
+	args = append(args, limit)
+
+	// #nosec G202 -- where is built from fixed conditions; values are bound
+	rows, err := s.db.R.QueryContext(ctx, `
+		SELECT r.id, r.cadence, r.period_key, r.trigger_kind, r.status, r.model,
+			r.page_id, coalesce(pg.category, ''), pg.number,
+			r.report_json, r.verification_json, r.findings_count,
+			r.filed_issues_json, r.filed_requests_json, r.coverage_verified,
+			r.error, r.started_at, r.finished_at
+		FROM periodic_review_runs r
+		LEFT JOIN pages pg ON pg.id = r.page_id
+		WHERE `+where+`
+		ORDER BY r.started_at DESC, r.id DESC
+		LIMIT ?`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	out := []PeriodicReviewRunSummary{}
+	for rows.Next() {
+		var item PeriodicReviewRunSummary
+		var pageID, pageNum, covVerified, finishedAt sql.NullInt64
+		var pageCat, reportJSON, verifyJSON, filedIssuesJSON, filedReqsJSON string
+		var startedAt int64
+		if err := rows.Scan(
+			&item.ID, &item.Cadence, &item.PeriodKey, &item.TriggerKind, &item.Status, &item.Model,
+			&pageID, &pageCat, &pageNum,
+			&reportJSON, &verifyJSON, &item.FindingsCount,
+			&filedIssuesJSON, &filedReqsJSON, &covVerified,
+			&item.Error, &startedAt, &finishedAt,
+		); err != nil {
+			return nil, err
+		}
+		item.ProjectKey = p.Key
+		item.PageID = ptrInt(pageID)
+		item.PageCode = pageCode(pageCat, pageNum)
+		item.StartedAt = msTime(startedAt)
+		item.FinishedAt = ptrTime(finishedAt)
+		item.CoverageVerified = nullIntToBoolPtr(covVerified)
+		item.FiledIssues = unmarshalFiledItems(filedIssuesJSON)
+		item.FiledRequests = unmarshalFiledItems(filedReqsJSON)
+		if rep := unmarshalReviewReport(reportJSON); rep != nil {
+			item.Summary = rep.Summary
+		}
+		if vr := unmarshalVerificationReport(verifyJSON); vr != nil {
+			pct := vr.CoveragePct
+			item.CoveragePct = &pct
+			item.CoverageChecked = vr.CheckedCount
+			item.CoverageTotal = len(vr.Checks)
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// GetPeriodicReviewRun returns the full details of a single periodic review run.
+func (s *Service) GetPeriodicReviewRun(ctx context.Context, actor *Actor, runID int64) (*PeriodicReviewRun, error) {
+	rec, err := s.periodicRunRow(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireProjectRole(ctx, s.db.R, actor, rec.ProjectID, RoleViewer); err != nil {
+		return nil, err
+	}
+	pub := rec.toPublic()
+	if !actor.IsAdmin() {
+		periodicreview.StripServerWide(pub.Snapshot)
+		periodicreview.StripServerWideDelta(pub.Delta)
+	}
+	return pub, nil
+}
+
+// CancelPeriodicReviewRun cancels an active periodic review run and any
+// underlying runner/verification job. Requires RoleEditor and write access.
+func (s *Service) CancelPeriodicReviewRun(ctx context.Context, actor *Actor, runID int64) (*PeriodicReviewRun, error) {
+	if err := actor.CanWrite(); err != nil {
+		return nil, err
+	}
+	rec, err := s.periodicRunRow(ctx, runID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireProjectRole(ctx, s.db.R, actor, rec.ProjectID, RoleEditor); err != nil {
+		return nil, err
+	}
+	if isPeriodicRunTerminal(rec.Status) {
+		pub := rec.toPublic()
+		if !actor.IsAdmin() {
+			periodicreview.StripServerWide(pub.Snapshot)
+			periodicreview.StripServerWideDelta(pub.Delta)
+		}
+		return pub, nil
+	}
+	if rec.RunnerJobID != nil && *rec.RunnerJobID > 0 {
+		s.cancelStepJob(ctx, *rec.RunnerJobID, "periodic review cancelled")
+	}
+	if rec.VerifyJobID != nil && *rec.VerifyJobID > 0 {
+		s.cancelStepJob(ctx, *rec.VerifyJobID, "periodic review cancelled")
+	}
+	nowMS := s.nowMS()
+	err = s.write(ctx, actor, func(t *tx) error {
+		if _, err := t.ExecContext(ctx, `
+			UPDATE periodic_review_runs
+			SET status = ?, error = ?, finished_at = ?
+			WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
+			periodicreview.StatusCancelled, "cancelled by user", nowMS,
+			runID, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed, periodicreview.StatusCancelled,
+		); err != nil {
+			return err
+		}
+		t.emit(&Event{Kind: EvPeriodicReview, ProjectID: rec.ProjectID, Field: "run", New: periodicreview.StatusCancelled})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.GetPeriodicReviewRun(ctx, actor, runID)
+}
+
+// CheckPeriodicReviews is the scheduled background tick that:
+//  1. Recovers stale/orphaned queued, running, or verifying runs.
+//  2. Dispatches queued manual runs (for example, gateway-fallback runs queued by TriggerPeriodicReview).
+//  3. Triggers due daily/weekly/monthly reviews (or records quiet runs when wake_only_on_change is enabled and clean).
+//  4. Polls running primary reviewer jobs and advances completed ones to Page creation + coverage verification.
+//  5. Polls verifying jobs and finalizes runs with coverage metrics and notifications.
+func (s *Service) CheckPeriodicReviews(ctx context.Context) {
+	s.recoverStalePeriodicRuns(ctx)
+	s.dispatchQueuedPeriodicReviews(ctx)
+	s.triggerDuePeriodicReviews(ctx)
+	s.pollRunningPeriodicReviews(ctx)
+	s.pollVerifyingPeriodicReviews(ctx)
+}
+
+func (s *Service) recoverStalePeriodicRuns(ctx context.Context) {
+	nowMS := s.nowMS()
+	queuedCutoff := nowMS - (10 * time.Minute).Milliseconds()
+	activeCutoff := nowMS - (15 * time.Minute).Milliseconds()
+
+	// 1. Queued runs older than 10m -> mark failed.
+	queuedIDs, err := queryIDs(ctx, s.db.R, `
+		SELECT id FROM periodic_review_runs
+		WHERE status = ? AND started_at < ?
+		ORDER BY started_at ASC`,
+		periodicreview.StatusQueued, queuedCutoff,
+	)
+	if err != nil {
+		s.log.WarnContext(ctx, "list stale queued periodic reviews", "err", err)
+	} else {
+		for _, id := range queuedIDs {
+			if ctx.Err() != nil {
+				return
+			}
+			rec, recErr := s.periodicRunRow(ctx, id)
+			if recErr != nil || rec.Status != periodicreview.StatusQueued {
+				continue
+			}
+			ownerID, ownerErr := s.periodicRunOwner(ctx, rec.ProjectID)
+			if ownerErr != nil {
+				s.log.WarnContext(ctx, "resolve owner for stale queued periodic review", "run", rec.ID, "project", rec.ProjectKey, "err", ownerErr)
+			}
+			s.failPeriodicReviewRun(ctx, rec.ID, rec.ProjectID, rec.ProjectKey, rec.Cadence, ownerID, "queued review run timed out before dispatch")
+		}
+	}
+
+	// 2. Running runs with runner_job_id IS NULL older than 15m -> mark failed.
+	runningIDs, err := queryIDs(ctx, s.db.R, `
+		SELECT id FROM periodic_review_runs
+		WHERE status = ? AND runner_job_id IS NULL AND started_at < ?
+		ORDER BY started_at ASC`,
+		periodicreview.StatusRunning, activeCutoff,
+	)
+	if err != nil {
+		s.log.WarnContext(ctx, "list stale running periodic reviews", "err", err)
+	} else {
+		for _, id := range runningIDs {
+			if ctx.Err() != nil {
+				return
+			}
+			rec, recErr := s.periodicRunRow(ctx, id)
+			if recErr != nil || rec.Status != periodicreview.StatusRunning || rec.RunnerJobID != nil {
+				continue
+			}
+			ownerID, ownerErr := s.periodicRunOwner(ctx, rec.ProjectID)
+			if ownerErr != nil {
+				s.log.WarnContext(ctx, "resolve owner for stale running periodic review", "run", rec.ID, "project", rec.ProjectKey, "err", ownerErr)
+			}
+			s.failPeriodicReviewRun(ctx, rec.ID, rec.ProjectID, rec.ProjectKey, rec.Cadence, ownerID, "review job was lost or timed out")
+		}
+	}
+
+	// 3. Verifying runs with verify_job_id IS NULL older than 15m -> finalize as done with coverage_verified = false.
+	verifyingIDs, err := queryIDs(ctx, s.db.R, `
+		SELECT id FROM periodic_review_runs
+		WHERE status = ? AND verify_job_id IS NULL AND started_at < ?
+		ORDER BY started_at ASC`,
+		periodicreview.StatusVerifying, activeCutoff,
+	)
+	if err != nil {
+		s.log.WarnContext(ctx, "list stale verifying periodic reviews", "err", err)
+	} else {
+		for _, id := range verifyingIDs {
+			if ctx.Err() != nil {
+				return
+			}
+			rec, recErr := s.periodicRunRow(ctx, id)
+			if recErr != nil || rec.Status != periodicreview.StatusVerifying || rec.VerifyJobID != nil {
+				continue
+			}
+			ownerID, ownerErr := s.periodicRunOwner(ctx, rec.ProjectID)
+			if ownerErr != nil {
+				s.log.WarnContext(ctx, "resolve owner for stale verifying periodic review", "run", rec.ID, "project", rec.ProjectKey, "err", ownerErr)
+			}
+			s.finishVerification(ctx, rec, ownerID, nil, "", nil, errors.New("verification job was lost or timed out"))
+		}
+	}
+}
+
+func (s *Service) dispatchQueuedPeriodicReviews(ctx context.Context) {
+	ids, err := queryIDs(ctx, s.db.R, `
+		SELECT id FROM periodic_review_runs
+		WHERE status = ?
+		ORDER BY started_at ASC`,
+		periodicreview.StatusQueued,
+	)
+	if err != nil {
+		s.log.WarnContext(ctx, "list queued periodic reviews", "err", err)
+		return
+	}
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
+		rec, recErr := s.periodicRunRow(ctx, id)
+		if recErr != nil || rec.Status != periodicreview.StatusQueued {
+			continue
+		}
+		p, pErr := s.projectByID(ctx, s.db.R, rec.ProjectID)
+		if pErr != nil {
+			s.log.WarnContext(ctx, "load project for queued periodic review", "run", id, "err", pErr)
+			continue
+		}
+		cfg, storedOwnerID, _, _, cfgErr := s.loadPeriodicReviewConfig(ctx, rec.ProjectID)
+		if cfgErr != nil {
+			s.log.WarnContext(ctx, "load config for queued periodic review", "run", id, "err", cfgErr)
+			continue
+		}
+		ownerID, ownerErr := s.resolvePeriodicReviewOwner(ctx, rec.ProjectID, storedOwnerID)
+		if ownerErr != nil {
+			s.failPeriodicReviewRun(ctx, rec.ID, rec.ProjectID, rec.ProjectKey, rec.Cadence, 0, ownerErr.Error())
+			continue
+		}
+		snap := periodicreview.Snapshot{ProjectKey: p.Key, Cadence: rec.Cadence, CapturedAt: rec.StartedAt}
+		if decoded := unmarshalSnapshot(rec.SnapshotJSON); decoded != nil {
+			snap = *decoded
+		}
+		var delta periodicreview.Delta
+		if decoded := unmarshalDelta(rec.DeltasJSON); decoded != nil {
+			delta = *decoded
+		}
+		s.dispatchPeriodicReviewRun(ctx, rec.ID, p, cfg, ownerID, rec.Cadence, snap, delta, true)
+	}
+}
+
+func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
+	type cfgRow struct {
+		projectID int64
+		ownerID   int64
+		raw       string
+	}
+	rows, err := s.db.R.QueryContext(ctx, `
+		SELECT c.project_id, c.owner_user_id, c.config_json
+		FROM periodic_review_configs c
+		JOIN projects p ON p.id = c.project_id
+		WHERE p.archived = 0
+		ORDER BY c.project_id`)
+	if err != nil {
+		s.log.WarnContext(ctx, "list periodic review configs", "err", err)
+		return
+	}
+	var list []cfgRow
+	for rows.Next() {
+		var r cfgRow
+		if scanErr := rows.Scan(&r.projectID, &r.ownerID, &r.raw); scanErr != nil {
+			s.log.WarnContext(ctx, "scan periodic review config", "err", scanErr)
+			break
+		}
+		list = append(list, r)
+	}
+	if err := rows.Err(); err != nil {
+		s.log.WarnContext(ctx, "iterate periodic review configs", "err", err)
+	}
+	_ = rows.Close()
+
+	now := s.now()
+	nowMS := now.UnixMilli()
+	cadences := []string{periodicreview.CadenceDaily, periodicreview.CadenceWeekly, periodicreview.CadenceMonthly}
+
+	for _, r := range list {
+		if ctx.Err() != nil {
+			return
+		}
+		var rawCfg periodicreview.Config
+		if err := json.Unmarshal([]byte(r.raw), &rawCfg); err != nil {
+			s.log.WarnContext(ctx, "parse periodic review config", "project_id", r.projectID, "err", err)
+			continue
+		}
+		cfg, err := periodicreview.NormalizeConfig(rawCfg)
+		if err != nil {
+			s.log.WarnContext(ctx, "normalize periodic review config", "project_id", r.projectID, "err", err)
+			continue
+		}
+		if !cfg.Enabled {
+			continue
+		}
+		p, err := s.projectByID(ctx, s.db.R, r.projectID)
+		if err != nil {
+			s.log.WarnContext(ctx, "load project for periodic review", "project_id", r.projectID, "err", err)
+			continue
+		}
+		ownerID, ownerErr := s.resolvePeriodicReviewOwner(ctx, p.ID, r.ownerID)
+		if ownerErr != nil {
+			s.log.WarnContext(ctx, "skipping scheduled periodic review: invalid owner", "project", p.Key, "stored_owner_id", r.ownerID, "err", ownerErr)
+			continue
+		}
+		ownerIsAdmin, admErr := s.userIsAdmin(ctx, ownerID)
+		if admErr != nil {
+			s.log.WarnContext(ctx, "check periodic review owner admin role", "project", p.Key, "owner_id", ownerID, "err", admErr)
+			ownerIsAdmin = false
+		}
+		includeServerWide := false
+		if ownerIsAdmin {
+			onlyAdmins, memErr := s.projectHasOnlyAdmins(ctx, p.ID)
+			if memErr != nil {
+				s.log.WarnContext(ctx, "check periodic review project non-admin members", "project", p.Key, "err", memErr)
+			} else {
+				includeServerWide = onlyAdmins
+			}
+		}
+
+		for _, cad := range cadences {
+			sched := cfg.ScheduleFor(cad)
+			periodKey, due := periodicreview.DuePeriodKey(cad, sched, cfg.TimeZone, now)
+			if !due {
+				continue
+			}
+			var exists int
+			if err := s.db.R.QueryRowContext(ctx, `
+				SELECT count(*) FROM periodic_review_runs
+				WHERE project_id = ? AND cadence = ? AND period_key = ?`,
+				p.ID, cad, periodKey,
+			).Scan(&exists); err != nil {
+				s.log.WarnContext(ctx, "check periodic review run existence", "project", p.Key, "cadence", cad, "err", err)
+				continue
+			}
+			if exists > 0 {
+				continue
+			}
+
+			snap := s.collectHealthSnapshot(ctx, p.ID, p.Key, periodicWindowDays(cad), includeServerWide)
+			snap.Cadence = cad
+			prev := s.latestPeriodicSnapshot(ctx, p.ID, cad, includeServerWide)
+			delta := periodicreview.ComputeDelta(prev, snap)
+
+			snapBytes, err := json.Marshal(snap)
+			if err != nil {
+				s.log.WarnContext(ctx, "marshal periodic review snapshot", "project", p.Key, "err", err)
+				continue
+			}
+			deltaBytes, err := json.Marshal(delta)
+			if err != nil {
+				s.log.WarnContext(ctx, "marshal periodic review delta", "project", p.Key, "err", err)
+				continue
+			}
+
+			// Quiet run optimization when wake_only_on_change is enabled and nothing warrants LLM spend.
+			if sched.WakeOnlyOnChange && !delta.HasSignificantChange && len(snap.Anomalies) == 0 && len(snap.Errors) == 0 {
+				quietRep := periodicreview.ReviewReport{
+					Summary:       "Quiet run: no anomalies or significant deltas detected.",
+					OverallStatus: periodicreview.StatusQuiet,
+				}
+				repBytes, _ := json.Marshal(quietRep)
+				if err := s.write(ctx, SystemActor(), func(t *tx) error {
+					res, execErr := t.ExecContext(ctx, `
+						INSERT OR IGNORE INTO periodic_review_runs(
+							project_id, cadence, period_key, trigger_kind, status,
+							snapshot_json, deltas_json, report_json, report_text,
+							started_at, finished_at
+						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+						p.ID, cad, periodKey, periodicreview.TriggerScheduled, periodicreview.StatusQuiet,
+						string(snapBytes), string(deltaBytes), string(repBytes),
+						"Quiet run: no anomalies or significant deltas detected.",
+						nowMS, nowMS,
+					)
+					if execErr != nil {
+						return execErr
+					}
+					if n, _ := res.RowsAffected(); n > 0 {
+						t.emit(&Event{Kind: EvPeriodicReview, ProjectID: p.ID, Field: "run", New: periodicreview.StatusQuiet})
+					}
+					return nil
+				}); err != nil {
+					s.log.WarnContext(ctx, "record quiet periodic review run", "project", p.Key, "cadence", cad, "err", err)
+				}
+				continue
+			}
+
+			var runID int64
+			var inserted bool
+			if err := s.write(ctx, SystemActor(), func(t *tx) error {
+				res, execErr := t.ExecContext(ctx, `
+					INSERT OR IGNORE INTO periodic_review_runs(
+						project_id, cadence, period_key, trigger_kind, status,
+						snapshot_json, deltas_json, started_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+					p.ID, cad, periodKey, periodicreview.TriggerScheduled, periodicreview.StatusQueued,
+					string(snapBytes), string(deltaBytes), nowMS,
+				)
+				if execErr != nil {
+					return execErr
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					inserted = true
+					runID, _ = res.LastInsertId()
+					t.emit(&Event{Kind: EvPeriodicReview, ProjectID: p.ID, Field: "run", New: periodicreview.StatusQueued})
+				}
+				return nil
+			}); err != nil {
+				s.log.WarnContext(ctx, "insert scheduled periodic review run", "project", p.Key, "cadence", cad, "err", err)
+				continue
+			}
+			if !inserted || runID == 0 {
+				continue
+			}
+			s.dispatchPeriodicReviewRun(ctx, runID, p, cfg, ownerID, cad, snap, delta, true)
+		}
+	}
+}
+
+func (s *Service) dispatchPeriodicReviewRun(
+	ctx context.Context,
+	runID int64,
+	p *Project,
+	cfg periodicreview.Config,
+	ownerID int64,
+	cadence string,
+	snap periodicreview.Snapshot,
+	delta periodicreview.Delta,
+	allowSyncGateway bool,
+) {
+	chain := make([]periodicreview.ModelChoice, 0, 1+len(cfg.FallbackModels))
+	chain = append(chain, cfg.Model)
+	chain = append(chain, cfg.FallbackModels...)
+
+	repoURL := s.periodicReviewRepoURL(ctx, p.ID, cfg.Repo)
+	prompt := periodicreview.BuildReviewPrompt(p.Key, p.Name, cadence, cfg, snap, delta)
+
+	var lastErr error
+	if repoURL != "" && ownerID != 0 {
+		// Dispatch to the first model in the configured chain with an online runner.
+		for _, m := range chain {
+			inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if !s.hasOnlineRunner(ctx, ownerID, JobAgent, inBytes) {
+				continue
+			}
+			job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{
+				Kind:      JobAgent,
+				OwnerID:   ownerID,
+				ProjectID: p.ID,
+				Source:    periodicReviewSource,
+				SourceID:  runID,
+				Timeout:   periodicReviewTimeout,
+				Input:     inBytes,
+			})
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if !s.markPeriodicRunRunning(ctx, runID, p.ID, m.Label(), job.ID) {
+				s.cancelStepJob(ctx, job.ID, "periodic review already finalized or cancelled")
+			}
+			return
+		}
+	}
+
+	// Gateway fallback when no online runner can take the job (or no repo is attached).
+	if s.LLM != nil {
+		if !allowSyncGateway {
+			// Keep the run queued so TriggerPeriodicReview returns immediately;
+			// CheckPeriodicReviews dispatches queued runs in the background.
+			return
+		}
+		gwPrompt := periodicreview.BuildGatewayReviewPrompt(p.Key, p.Name, cadence, cfg, snap, delta)
+		var outRaw json.RawMessage
+		modelName, aiErr := s.runAI(ctx, "automation",
+			"You are Waypoint's periodic project health reviewer. Return valid JSON matching the requested schema.",
+			gwPrompt, periodicReviewSchema, &outRaw)
+		if aiErr == nil {
+			var updated bool
+			if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+				res, err := t.ExecContext(ctx, `
+					UPDATE periodic_review_runs
+					SET status = ?, model = ?
+					WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
+					periodicreview.StatusRunning, cmp(modelName, "gateway/automation"), runID,
+					periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
+				)
+				if err != nil {
+					return err
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					updated = true
+				}
+				return nil
+			}); werr != nil {
+				s.log.WarnContext(ctx, "mark gateway periodic review running", "run", runID, "err", werr)
+			}
+			if !updated {
+				return
+			}
+			rec, recErr := s.periodicRunRow(ctx, runID)
+			if recErr == nil {
+				s.finishPrimaryReview(ctx, rec, cfg, ownerID, string(outRaw), outRaw, "")
+				return
+			}
+			lastErr = recErr
+		} else {
+			lastErr = aiErr
+		}
+	}
+
+	why := "no online runner available for configured periodic review models"
+	if repoURL == "" && s.LLM == nil {
+		why = "project has no attached repository and no LLM gateway is configured"
+	} else if lastErr != nil {
+		why = fmt.Sprintf("unable to dispatch periodic review: %v", lastErr)
+	}
+	s.log.WarnContext(ctx, "dispatch periodic review failed", "project", p.Key, "run", runID, "cadence", cadence, "why", why)
+	s.failPeriodicReviewRun(ctx, runID, p.ID, p.Key, cadence, ownerID, why)
+}
+
+func (s *Service) markPeriodicRunRunning(ctx context.Context, runID, projectID int64, model string, jobID int64) bool {
+	var updated bool
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		res, err := t.ExecContext(ctx, `
+			UPDATE periodic_review_runs
+			SET status = ?, model = ?, runner_job_id = ?
+			WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
+			periodicreview.StatusRunning, model, jobID, runID,
+			periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
+		)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			updated = true
+			t.emit(&Event{Kind: EvPeriodicReview, ProjectID: projectID, Field: "run", New: periodicreview.StatusRunning})
+		}
+		return nil
+	}); err != nil {
+		s.log.WarnContext(ctx, "mark periodic review running", "run", runID, "err", err)
+	}
+	return updated
+}
+
+func (s *Service) pollRunningPeriodicReviews(ctx context.Context) {
+	ids, err := queryIDs(ctx, s.db.R, `
+		SELECT id FROM periodic_review_runs
+		WHERE status = ? AND runner_job_id IS NOT NULL
+		ORDER BY started_at ASC`,
+		periodicreview.StatusRunning,
+	)
+	if err != nil {
+		s.log.WarnContext(ctx, "list running periodic reviews", "err", err)
+		return
+	}
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
+		rec, err := s.periodicRunRow(ctx, id)
+		if err != nil || rec.Status != periodicreview.StatusRunning || rec.RunnerJobID == nil {
+			continue
+		}
+		job, err := s.stepJobByID(ctx, *rec.RunnerJobID)
+		if err != nil {
+			s.log.WarnContext(ctx, "read periodic review runner job", "run", id, "job", *rec.RunnerJobID, "err", err)
+			continue
+		}
+		cfg, storedOwnerID, _, _, cfgErr := s.loadPeriodicReviewConfig(ctx, rec.ProjectID)
+		if cfgErr != nil {
+			s.log.WarnContext(ctx, "load config for running periodic review", "run", id, "err", cfgErr)
+			continue
+		}
+		ownerID, ownerErr := s.resolvePeriodicReviewOwner(ctx, rec.ProjectID, storedOwnerID)
+		if ownerErr != nil {
+			s.log.WarnContext(ctx, "resolve owner for running periodic review", "run", id, "project", rec.ProjectKey, "err", ownerErr)
+		}
+		if job == nil {
+			s.failPeriodicReviewRun(ctx, rec.ID, rec.ProjectID, rec.ProjectKey, rec.Cadence, ownerID, "runner job is missing")
+			continue
+		}
+		if !job.finished() {
+			continue
+		}
+		switch job.State {
+		case "done":
+			answer, structured := extractStepJobAnswer(job.Result)
+			s.finishPrimaryReview(ctx, rec, cfg, ownerID, answer, structured, job.Tail)
+		case "cancelled":
+			why := cmp(job.Error, "runner job cancelled")
+			nowMS := s.nowMS()
+			if err := s.write(ctx, SystemActor(), func(t *tx) error {
+				res, err := t.ExecContext(ctx, `
+					UPDATE periodic_review_runs
+					SET status = ?, error = ?, finished_at = ?
+					WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
+					periodicreview.StatusCancelled, why, nowMS, rec.ID,
+					periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
+				)
+				if err != nil {
+					return err
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					t.emit(&Event{Kind: EvPeriodicReview, ProjectID: rec.ProjectID, Field: "run", New: periodicreview.StatusCancelled})
+				}
+				return nil
+			}); err != nil {
+				s.log.WarnContext(ctx, "mark periodic review cancelled", "run", rec.ID, "err", err)
+			}
+		default:
+			why := cmp(job.Error, "runner job "+job.State)
+			s.log.WarnContext(ctx, "periodic review runner job failed", "run", rec.ID, "job", job.ID, "model", rec.Model, "state", job.State, "err", why)
+			if s.tryFallbackPeriodicModel(ctx, rec, cfg, ownerID) {
+				continue
+			}
+			s.failPeriodicReviewRun(ctx, rec.ID, rec.ProjectID, rec.ProjectKey, rec.Cadence, ownerID, why)
+		}
+	}
+}
+
+func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRunRecord, cfg periodicreview.Config, ownerID int64) bool {
+	if ownerID == 0 || len(cfg.FallbackModels) == 0 {
+		return false
+	}
+	chain := make([]periodicreview.ModelChoice, 0, 1+len(cfg.FallbackModels))
+	chain = append(chain, cfg.Model)
+	chain = append(chain, cfg.FallbackModels...)
+
+	startIdx := -1
+	for i, m := range chain {
+		if m.Label() == rec.Model {
+			startIdx = i + 1
+			break
+		}
+	}
+	if startIdx < 0 || startIdx >= len(chain) {
+		return false
+	}
+
+	p, err := s.projectByID(ctx, s.db.R, rec.ProjectID)
+	if err != nil {
+		return false
+	}
+	repoURL := s.periodicReviewRepoURL(ctx, rec.ProjectID, cfg.Repo)
+	if repoURL == "" {
+		return false
+	}
+	snap := periodicreview.Snapshot{ProjectKey: p.Key, Cadence: rec.Cadence, CapturedAt: rec.StartedAt}
+	if decoded := unmarshalSnapshot(rec.SnapshotJSON); decoded != nil {
+		snap = *decoded
+	}
+	var delta periodicreview.Delta
+	if decoded := unmarshalDelta(rec.DeltasJSON); decoded != nil {
+		delta = *decoded
+	}
+	prompt := periodicreview.BuildReviewPrompt(p.Key, p.Name, rec.Cadence, cfg, snap, delta)
+
+	for _, m := range chain[startIdx:] {
+		inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun)
+		if err != nil {
+			continue
+		}
+		if !s.hasOnlineRunner(ctx, ownerID, JobAgent, inBytes) {
+			continue
+		}
+		job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{
+			Kind:      JobAgent,
+			OwnerID:   ownerID,
+			ProjectID: rec.ProjectID,
+			Source:    periodicReviewSource,
+			SourceID:  rec.ID,
+			Timeout:   periodicReviewTimeout,
+			Input:     inBytes,
+		})
+		if err != nil {
+			s.log.WarnContext(ctx, "enqueue fallback periodic review job", "run", rec.ID, "model", m.Label(), "err", err)
+			continue
+		}
+		if !s.markPeriodicRunRunning(ctx, rec.ID, rec.ProjectID, m.Label(), job.ID) {
+			s.cancelStepJob(ctx, job.ID, "periodic review already finalized or cancelled")
+			return true
+		}
+		s.log.InfoContext(ctx, "retrying failed periodic review with fallback model", "run", rec.ID, "from", rec.Model, "to", m.Label(), "job", job.ID)
+		return true
+	}
+	return false
+}
+
+func (s *Service) finishPrimaryReview(
+	ctx context.Context,
+	rec *periodicRunRecord,
+	cfg periodicreview.Config,
+	ownerID int64,
+	answer string,
+	structured json.RawMessage,
+	logTail string,
+) {
+	rep, ok := periodicreview.ParseReviewReport(answer, structured)
+	if !ok {
+		rep = periodicreview.ReviewReport{
+			Summary:       excerpt(cmp(strings.TrimSpace(answer), "Periodic review completed without structured JSON output."), 500),
+			OverallStatus: "attention",
+			CheckResults:  []periodicreview.CheckResult{},
+			Findings: []periodicreview.Finding{
+				{
+					CheckID:    "output_format",
+					Title:      "Reviewer output was not valid structured JSON",
+					Severity:   "medium",
+					Confidence: "high",
+					Recurrence: "new",
+					Summary:    "The primary periodic reviewer finished without emitting valid structured JSON.",
+					Evidence:   excerpt(cmp(strings.TrimSpace(answer), "(empty output)"), 300),
+				},
+			},
+		}
+	}
+
+	var filedIssues, filedRequests []periodicreview.FiledItem
+	for _, fi := range rep.FiledItems {
+		if strings.EqualFold(fi.Kind, "request") {
+			filedRequests = append(filedRequests, fi)
+		} else {
+			filedIssues = append(filedIssues, fi)
+		}
+	}
+	if filedIssues == nil {
+		filedIssues = []periodicreview.FiledItem{}
+	}
+	if filedRequests == nil {
+		filedRequests = []periodicreview.FiledItem{}
+	}
+
+	repBytes, _ := json.Marshal(rep)
+	issuesBytes, _ := json.Marshal(filedIssues)
+	reqsBytes, _ := json.Marshal(filedRequests)
+
+	// Persist primary report with cancel guard BEFORE creating Page or invoking verification
+	// so a cancelled run never produces side effects or overwrites its status.
+	var updated bool
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		res, err := t.ExecContext(ctx, `
+			UPDATE periodic_review_runs
+			SET report_json = ?, report_text = ?, findings_count = ?,
+				filed_issues_json = ?, filed_requests_json = ?
+			WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
+			string(repBytes), answer, len(rep.Findings),
+			string(issuesBytes), string(reqsBytes),
+			rec.ID,
+			periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
+		)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			updated = true
+		}
+		return nil
+	}); err != nil {
+		s.log.WarnContext(ctx, "save periodic review report", "run", rec.ID, "err", err)
+		return
+	}
+	if !updated {
+		return
+	}
+	rec.ReportJSON = string(repBytes)
+	rec.ReportText = answer
+	rec.FindingsCount = len(rep.Findings)
+	rec.FiledIssuesJSON = string(issuesBytes)
+	rec.FiledRequestsJSON = string(reqsBytes)
+
+	snap := unmarshalSnapshot(rec.SnapshotJSON)
+	delta := unmarshalDelta(rec.DeltasJSON)
+
+	onlyAdmins, memErr := s.projectHasOnlyAdmins(ctx, rec.ProjectID)
+	if memErr != nil {
+		s.log.WarnContext(ctx, "check periodic review page project non-admin members", "run", rec.ID, "project", rec.ProjectKey, "err", memErr)
+		onlyAdmins = false
+	}
+
+	// Persist a readable report Page in the project.
+	var pageID *int64
+	pageTitle := fmt.Sprintf("%s Health Review · %s", titleCadence(rec.Cadence), rec.PeriodKey)
+	pageBody := renderPeriodicReviewPageBody(rec, rep, snap, delta, onlyAdmins)
+	pageCat := "note"
+	pg, pageErr := s.CreatePage(ctx, periodicReviewPageActor(rec.Model), PageInput{
+		Title:    &pageTitle,
+		Body:     &pageBody,
+		Category: &pageCat,
+		Project:  Some(rec.ProjectKey),
+	})
+	if pageErr != nil {
+		s.log.WarnContext(ctx, "create periodic review report page", "run", rec.ID, "project", rec.ProjectKey, "err", pageErr)
+	} else if pg != nil {
+		pageID = &pg.ID
+		rec.PageID = pageID
+		if err := s.write(ctx, SystemActor(), func(t *tx) error {
+			_, err := t.ExecContext(ctx, `
+				UPDATE periodic_review_runs SET page_id = ?
+				WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
+				pg.ID, rec.ID,
+				periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
+			)
+			return err
+		}); err != nil {
+			s.log.WarnContext(ctx, "link periodic review report page", "run", rec.ID, "page", pg.ID, "err", err)
+		}
+	}
+
+	// Optional cheap coverage verification pass.
+	enabledChecks := cfg.EnabledChecks(rec.Cadence)
+	if cfg.VerifyCoverage && len(enabledChecks) > 0 {
+		vPrompt := periodicreview.BuildVerifyPrompt(rec.Cadence, enabledChecks, answer, &rep, logTail)
+		repoURL := s.periodicReviewRepoURL(ctx, rec.ProjectID, cfg.Repo)
+
+		if repoURL != "" && ownerID != 0 {
+			verifyInBytes, err := marshalPeriodicAgentJob(cfg.VerifyModel, vPrompt, repoURL, periodicreview.VerificationSchema, AgentRead)
+			if err == nil && s.hasOnlineRunner(ctx, ownerID, JobReview, verifyInBytes) {
+				vJob, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{
+					Kind:      JobReview,
+					OwnerID:   ownerID,
+					ProjectID: rec.ProjectID,
+					Source:    periodicReviewVerifySrc,
+					SourceID:  rec.ID,
+					Timeout:   periodicReviewVerifyTime,
+					Input:     verifyInBytes,
+				})
+				if err == nil {
+					var markedVerifying bool
+					if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+						res, err := t.ExecContext(ctx, `
+							UPDATE periodic_review_runs SET status = ?, verify_job_id = ?
+							WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
+							periodicreview.StatusVerifying, vJob.ID, rec.ID,
+							periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
+						)
+						if err != nil {
+							return err
+						}
+						if n, _ := res.RowsAffected(); n > 0 {
+							markedVerifying = true
+							t.emit(&Event{Kind: EvPeriodicReview, ProjectID: rec.ProjectID, Field: "run", New: periodicreview.StatusVerifying})
+						}
+						return nil
+					}); werr != nil {
+						s.log.WarnContext(ctx, "mark periodic review verifying", "run", rec.ID, "err", werr)
+					}
+					if !markedVerifying {
+						s.cancelStepJob(ctx, vJob.ID, "periodic review already finalized or cancelled")
+					}
+					return
+				}
+				s.log.WarnContext(ctx, "enqueue periodic review verifier job", "run", rec.ID, "err", err)
+			}
+		}
+
+		// Fast gateway verification fallback: try verify_review task, then automation.
+		if s.LLM != nil {
+			var vRaw json.RawMessage
+			_, vErr := s.runAI(ctx, "verify_review",
+				"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
+				vPrompt, periodicVerifySchema, &vRaw)
+			if vErr != nil {
+				s.log.WarnContext(ctx, "gateway verify_review failed; trying automation task", "run", rec.ID, "err", vErr)
+				_, vErr = s.runAI(ctx, "automation",
+					"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
+					vPrompt, periodicVerifySchema, &vRaw)
+			}
+			if vErr == nil {
+				s.finishVerification(ctx, rec, ownerID, enabledChecks, string(vRaw), vRaw, nil)
+				return
+			}
+			s.log.WarnContext(ctx, "gateway periodic review verification failed", "run", rec.ID, "err", vErr)
+			s.finishVerification(ctx, rec, ownerID, enabledChecks, "", nil, vErr)
+			return
+		}
+
+		// Fail-closed: neither verifier runner nor gateway is available.
+		skipped := periodicreview.VerificationReport{
+			Summary:    "Coverage verification skipped: no online verifier runner or LLM gateway available.",
+			Checks:     []periodicreview.CheckVerification{},
+			AllChecked: false,
+		}
+		covFalse := false
+		skipBytes, _ := json.Marshal(skipped)
+		var wroteSkip bool
+		if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+			res, err := t.ExecContext(ctx, `
+				UPDATE periodic_review_runs SET verification_json = ?, coverage_verified = ?
+				WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
+				string(skipBytes), boolInt(covFalse), rec.ID,
+				periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
+			)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				wroteSkip = true
+			}
+			return nil
+		}); werr != nil {
+			s.log.WarnContext(ctx, "save skipped periodic review verification", "run", rec.ID, "err", werr)
+		}
+		if !wroteSkip {
+			return
+		}
+		if rec.PageID != nil && *rec.PageID > 0 {
+			section := renderVerificationMarkdown(skipped)
+			if _, err := s.UpdatePage(ctx, periodicReviewPageActor(rec.Model), *rec.PageID, PageInput{
+				AppendBody: &section,
+			}); err != nil {
+				s.log.WarnContext(ctx, "append skipped verification to periodic review page", "run", rec.ID, "page", *rec.PageID, "err", err)
+			}
+		}
+		s.finalizePeriodicReviewRun(ctx, rec, ownerID, &rep, filedRequests, &covFalse)
+		return
+	}
+
+	s.finalizePeriodicReviewRun(ctx, rec, ownerID, &rep, filedRequests, nil)
+}
+
+func (s *Service) pollVerifyingPeriodicReviews(ctx context.Context) {
+	ids, err := queryIDs(ctx, s.db.R, `
+		SELECT id FROM periodic_review_runs
+		WHERE status = ? AND verify_job_id IS NOT NULL
+		ORDER BY started_at ASC`,
+		periodicreview.StatusVerifying,
+	)
+	if err != nil {
+		s.log.WarnContext(ctx, "list verifying periodic reviews", "err", err)
+		return
+	}
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
+		rec, err := s.periodicRunRow(ctx, id)
+		if err != nil || rec.Status != periodicreview.StatusVerifying || rec.VerifyJobID == nil {
+			continue
+		}
+		job, err := s.stepJobByID(ctx, *rec.VerifyJobID)
+		if err != nil {
+			s.log.WarnContext(ctx, "read periodic review verify job", "run", id, "job", *rec.VerifyJobID, "err", err)
+			continue
+		}
+		cfg, storedOwnerID, _, _, cfgErr := s.loadPeriodicReviewConfig(ctx, rec.ProjectID)
+		if cfgErr != nil {
+			s.log.WarnContext(ctx, "load config for verifying periodic review", "run", id, "err", cfgErr)
+			continue
+		}
+		ownerID, ownerErr := s.resolvePeriodicReviewOwner(ctx, rec.ProjectID, storedOwnerID)
+		if ownerErr != nil {
+			s.log.WarnContext(ctx, "resolve owner for verifying periodic review", "run", id, "project", rec.ProjectKey, "err", ownerErr)
+		}
+		enabledChecks := cfg.EnabledChecks(rec.Cadence)
+		if job == nil {
+			s.finishVerification(ctx, rec, ownerID, enabledChecks, "", nil, errors.New("verifier job is missing"))
+			continue
+		}
+		if !job.finished() {
+			continue
+		}
+		if job.State != "done" {
+			s.finishVerification(ctx, rec, ownerID, enabledChecks, "", nil, fmt.Errorf("verifier job %s: %s", job.State, cmp(job.Error, job.State)))
+			continue
+		}
+		vAnswer, vStructured := extractStepJobAnswer(job.Result)
+		s.finishVerification(ctx, rec, ownerID, enabledChecks, vAnswer, vStructured, nil)
+	}
+}
+
+func (s *Service) finishVerification(
+	ctx context.Context,
+	rec *periodicRunRecord,
+	ownerID int64,
+	enabledChecks []periodicreview.CheckConfig,
+	vAnswer string,
+	vStructured json.RawMessage,
+	verErr error,
+) {
+	var vRep periodicreview.VerificationReport
+	var covVerified bool
+	if verErr != nil {
+		vRep = periodicreview.VerificationReport{
+			Summary:    fmt.Sprintf("Coverage verification failed: %v", verErr),
+			Checks:     []periodicreview.CheckVerification{},
+			AllChecked: false,
+		}
+		covVerified = false
+	} else if parsed, ok := periodicreview.ParseVerificationReport(vAnswer, vStructured, enabledChecks); ok {
+		vRep = parsed
+		if vRep.Checks == nil {
+			vRep.Checks = []periodicreview.CheckVerification{}
+		}
+		covVerified = parsed.AllChecked
+	} else {
+		vRep = periodicreview.VerificationReport{
+			Summary:    "Coverage verification failed: verifier returned unparseable output.",
+			Checks:     []periodicreview.CheckVerification{},
+			AllChecked: false,
+		}
+		covVerified = false
+	}
+
+	vBytes, _ := json.Marshal(vRep)
+	var updated bool
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		res, err := t.ExecContext(ctx, `
+			UPDATE periodic_review_runs
+			SET verification_json = ?, coverage_verified = ?
+			WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
+			string(vBytes), boolInt(covVerified), rec.ID,
+			periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
+		)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			updated = true
+		}
+		return nil
+	}); err != nil {
+		s.log.WarnContext(ctx, "save periodic review verification", "run", rec.ID, "err", err)
+		return
+	}
+	if !updated {
+		return
+	}
+
+	if rec.PageID != nil && *rec.PageID > 0 {
+		section := renderVerificationMarkdown(vRep)
+		if _, err := s.UpdatePage(ctx, periodicReviewPageActor(rec.Model), *rec.PageID, PageInput{
+			AppendBody: &section,
+		}); err != nil {
+			s.log.WarnContext(ctx, "append verification to periodic review page", "run", rec.ID, "page", *rec.PageID, "err", err)
+		}
+	}
+
+	rep := unmarshalReviewReport(rec.ReportJSON)
+	filedReqs := unmarshalFiledItems(rec.FiledRequestsJSON)
+	s.finalizePeriodicReviewRun(ctx, rec, ownerID, rep, filedReqs, &covVerified)
+}
+
+func (s *Service) finalizePeriodicReviewRun(
+	ctx context.Context,
+	rec *periodicRunRecord,
+	ownerID int64,
+	rep *periodicreview.ReviewReport,
+	filedRequests []periodicreview.FiledItem,
+	coverageVerified *bool,
+) {
+	nowMS := s.nowMS()
+	var updated bool
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		res, err := t.ExecContext(ctx, `
+			UPDATE periodic_review_runs
+			SET status = ?, finished_at = ?
+			WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
+			periodicreview.StatusDone, nowMS, rec.ID,
+			periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
+		)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			updated = true
+			t.emit(&Event{Kind: EvPeriodicReview, ProjectID: rec.ProjectID, Field: "run", New: periodicreview.StatusDone})
+		}
+		return nil
+	}); err != nil {
+		s.log.WarnContext(ctx, "finalize periodic review run", "run", rec.ID, "err", err)
+		return
+	}
+	if !updated {
+		return
+	}
+
+	// Quiet when clean (WP-ADR4): notify owners only when high-severity findings,
+	// filed human requests, unverified coverage, or unstructured output require attention.
+	highFinding := false
+	formatError := false
+	if rep != nil {
+		for _, f := range rep.Findings {
+			sev := strings.ToLower(strings.TrimSpace(f.Severity))
+			if sev == "high" || sev == "critical" {
+				highFinding = true
+			}
+			if f.CheckID == "output_format" {
+				formatError = true
+			}
+		}
+	}
+	coverageGap := coverageVerified != nil && !*coverageVerified
+	if !highFinding && len(filedRequests) == 0 && !coverageGap && !formatError {
+		return
+	}
+
+	var reasons []string
+	if rec.FindingsCount > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d finding(s)", rec.FindingsCount))
+	}
+	if len(filedRequests) > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d request(s)", len(filedRequests)))
+	}
+	if coverageGap {
+		reasons = append(reasons, "incomplete check coverage")
+	}
+	if formatError {
+		reasons = append(reasons, "unstructured reviewer output")
+	}
+	title := fmt.Sprintf("%s %s health review: %s", rec.ProjectKey, rec.Cadence, strings.Join(reasons, ", "))
+	body := ""
+	if rep != nil {
+		body = rep.Summary
+	}
+	link := fmt.Sprintf("/p/%s/settings?tab=health-reviews", rec.ProjectKey)
+	if rec.PageID != nil && *rec.PageID > 0 {
+		link = fmt.Sprintf("/pages/%d", *rec.PageID)
+	}
+	s.notifyPeriodicReviewOwners(ctx, rec.ProjectID, ownerID, title, body, link)
+}
+
+func (s *Service) failPeriodicReviewRun(ctx context.Context, runID, projectID int64, projectKey, cadence string, ownerID int64, why string) {
+	nowMS := s.nowMS()
+	var updated bool
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		res, err := t.ExecContext(ctx, `
+			UPDATE periodic_review_runs
+			SET status = ?, error = ?, finished_at = ?
+			WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
+			periodicreview.StatusFailed, why, nowMS, runID,
+			periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
+		)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			updated = true
+			t.emit(&Event{Kind: EvPeriodicReview, ProjectID: projectID, Field: "run", New: periodicreview.StatusFailed})
+		}
+		return nil
+	}); err != nil {
+		s.log.WarnContext(ctx, "mark periodic review failed", "run", runID, "err", err)
+		return
+	}
+	if !updated {
+		return
+	}
+	title := fmt.Sprintf("%s %s health review failed", projectKey, cadence)
+	link := fmt.Sprintf("/p/%s/settings?tab=health-reviews", projectKey)
+	s.notifyPeriodicReviewOwners(ctx, projectID, ownerID, title, why, link)
+}
+
+func (s *Service) notifyPeriodicReviewOwners(ctx context.Context, projectID, ownerID int64, title, body, link string) {
+	recipients := map[int64]bool{}
+	var ordered []int64
+	add := func(uid int64) {
+		if uid > 0 && !recipients[uid] {
+			recipients[uid] = true
+			ordered = append(ordered, uid)
+		}
+	}
+	if ownerID > 0 {
+		add(ownerID)
+	}
+	rows, err := s.db.R.QueryContext(ctx, `
+		SELECT user_id FROM project_members
+		WHERE project_id = ? AND role = 'owner'
+		ORDER BY created_at, user_id`,
+		projectID,
+	)
+	if err != nil {
+		s.log.WarnContext(ctx, "list project owners for periodic review notice", "project_id", projectID, "err", err)
+	} else {
+		for rows.Next() {
+			var uid int64
+			if scanErr := rows.Scan(&uid); scanErr != nil {
+				s.log.WarnContext(ctx, "scan project owner for periodic review notice", "project_id", projectID, "err", scanErr)
+				break
+			}
+			add(uid)
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			s.log.WarnContext(ctx, "iterate project owners for periodic review notice", "project_id", projectID, "err", rowsErr)
+		}
+		_ = rows.Close()
+	}
+	if len(ordered) == 0 {
+		return
+	}
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		for _, uid := range ordered {
+			if _, err := t.storeNotice(ctx, uid, NotifyAudit, title, body, link); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		s.log.WarnContext(ctx, "notify periodic review owners", "project_id", projectID, "err", err)
+	}
+}
+
+// ── Internal helpers ────────────────────────────────────────────────────────
+
+func (s *Service) loadPeriodicReviewConfig(ctx context.Context, projectID int64) (periodicreview.Config, int64, *time.Time, bool, error) {
+	var ownerID, updatedAt int64
+	var raw string
+	err := s.db.R.QueryRowContext(ctx, `
+		SELECT owner_user_id, config_json, updated_at
+		FROM periodic_review_configs
+		WHERE project_id = ?`,
+		projectID,
+	).Scan(&ownerID, &raw, &updatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return periodicreview.DefaultConfig(), 0, nil, false, nil
+	}
+	if err != nil {
+		return periodicreview.Config{}, 0, nil, false, err
+	}
+	var cfg periodicreview.Config
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return periodicreview.Config{}, 0, nil, false, fmt.Errorf("parse periodic review config: %w", err)
+	}
+	norm, err := periodicreview.NormalizeConfig(cfg)
+	if err != nil {
+		return periodicreview.Config{}, 0, nil, false, err
+	}
+	t := msTime(updatedAt)
+	return norm, ownerID, &t, true, nil
+}
+
+func (s *Service) periodicRunRow(ctx context.Context, runID int64) (*periodicRunRecord, error) {
+	var rec periodicRunRecord
+	var runnerJobID, verifyJobID, pageID, pageNum, covVerified, finishedAt sql.NullInt64
+	var pageCat string
+	var startedAt int64
+	err := s.db.R.QueryRowContext(ctx, `
+		SELECT r.id, r.project_id, p.key, r.cadence, r.period_key, r.trigger_kind, r.status, r.model,
+			r.runner_job_id, r.verify_job_id, r.page_id, coalesce(pg.category, ''), pg.number,
+			r.snapshot_json, r.deltas_json, r.report_json, r.report_text, r.verification_json,
+			r.findings_count, r.filed_issues_json, r.filed_requests_json, r.coverage_verified,
+			r.error, r.started_at, r.finished_at
+		FROM periodic_review_runs r
+		JOIN projects p ON p.id = r.project_id
+		LEFT JOIN pages pg ON pg.id = r.page_id
+		WHERE r.id = ?`,
+		runID,
+	).Scan(
+		&rec.ID, &rec.ProjectID, &rec.ProjectKey, &rec.Cadence, &rec.PeriodKey, &rec.TriggerKind, &rec.Status, &rec.Model,
+		&runnerJobID, &verifyJobID, &pageID, &pageCat, &pageNum,
+		&rec.SnapshotJSON, &rec.DeltasJSON, &rec.ReportJSON, &rec.ReportText, &rec.VerificationJSON,
+		&rec.FindingsCount, &rec.FiledIssuesJSON, &rec.FiledRequestsJSON, &covVerified,
+		&rec.Error, &startedAt, &finishedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, notFound("periodic review run")
+	}
+	if err != nil {
+		return nil, err
+	}
+	rec.RunnerJobID = ptrInt(runnerJobID)
+	rec.VerifyJobID = ptrInt(verifyJobID)
+	rec.PageID = ptrInt(pageID)
+	rec.PageCode = pageCode(pageCat, pageNum)
+	rec.CoverageVerified = nullIntToBoolPtr(covVerified)
+	rec.StartedAt = msTime(startedAt)
+	rec.FinishedAt = ptrTime(finishedAt)
+	return &rec, nil
+}
+
+func (r *periodicRunRecord) toPublic() *PeriodicReviewRun {
+	return &PeriodicReviewRun{
+		ID:               r.ID,
+		ProjectKey:       r.ProjectKey,
+		Cadence:          r.Cadence,
+		PeriodKey:        r.PeriodKey,
+		TriggerKind:      r.TriggerKind,
+		Status:           r.Status,
+		Model:            r.Model,
+		RunnerJobID:      r.RunnerJobID,
+		VerifyJobID:      r.VerifyJobID,
+		PageID:           r.PageID,
+		PageCode:         r.PageCode,
+		Snapshot:         unmarshalSnapshot(r.SnapshotJSON),
+		Delta:            unmarshalDelta(r.DeltasJSON),
+		Report:           unmarshalReviewReport(r.ReportJSON),
+		ReportText:       r.ReportText,
+		Verification:     unmarshalVerificationReport(r.VerificationJSON),
+		FindingsCount:    r.FindingsCount,
+		FiledIssues:      unmarshalFiledItems(r.FiledIssuesJSON),
+		FiledRequests:    unmarshalFiledItems(r.FiledRequestsJSON),
+		CoverageVerified: r.CoverageVerified,
+		Error:            r.Error,
+		StartedAt:        r.StartedAt,
+		FinishedAt:       r.FinishedAt,
+	}
+}
+
+func (s *Service) periodicReviewRepoURL(ctx context.Context, projectID int64, configuredRepo string) string {
+	configuredRepo = strings.TrimSpace(configuredRepo)
+	if configuredRepo != "" && validCloneURL(configuredRepo) {
+		return configuredRepo
+	}
+	repos, err := s.projectRepoList(ctx, projectID)
+	if err != nil || len(repos) == 0 {
+		return ""
+	}
+	if configuredRepo != "" {
+		for i := range repos {
+			if strings.EqualFold(repos[i].Repo, configuredRepo) {
+				return repos[i].cloneURL()
+			}
+		}
+	}
+	return repos[0].cloneURL()
+}
+
+func (s *Service) firstProjectOwnerID(ctx context.Context, projectID int64) int64 {
+	var uid int64
+	err := s.db.R.QueryRowContext(ctx, `
+		SELECT pm.user_id
+		FROM project_members pm
+		JOIN users u ON u.id = pm.user_id
+		WHERE pm.project_id = ? AND pm.role = 'owner' AND u.disabled = 0
+		ORDER BY pm.created_at, pm.user_id
+		LIMIT 1`,
+		projectID,
+	).Scan(&uid)
+	if err == nil {
+		return uid
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		s.log.WarnContext(ctx, "query first project owner", "project_id", projectID, "err", err)
+	}
+	return 0
+}
+
+func (s *Service) isValidPeriodicReviewOwner(ctx context.Context, projectID, userID int64) (bool, error) {
+	if userID <= 0 {
+		return false, nil
+	}
+	u, err := s.userByID(ctx, s.db.R, userID)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if u == nil || u.Disabled {
+		return false, nil
+	}
+	if u.IsAdmin {
+		return true, nil
+	}
+	var role string
+	err = s.db.R.QueryRowContext(ctx, `
+		SELECT role FROM project_members
+		WHERE project_id = ? AND user_id = ?`,
+		projectID, userID,
+	).Scan(&role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return role == "owner", nil
+}
+
+func (s *Service) resolvePeriodicReviewOwner(ctx context.Context, projectID, storedOwnerID int64) (int64, error) {
+	if storedOwnerID > 0 {
+		valid, err := s.isValidPeriodicReviewOwner(ctx, projectID, storedOwnerID)
+		if err != nil {
+			return 0, err
+		}
+		if valid {
+			return storedOwnerID, nil
+		}
+	}
+	if fallback := s.firstProjectOwnerID(ctx, projectID); fallback > 0 {
+		return fallback, nil
+	}
+	return 0, errors.New("no active project owner available for periodic review")
+}
+
+func (s *Service) periodicRunOwner(ctx context.Context, projectID int64) (int64, error) {
+	_, storedOwnerID, _, _, err := s.loadPeriodicReviewConfig(ctx, projectID)
+	if err != nil {
+		return 0, err
+	}
+	return s.resolvePeriodicReviewOwner(ctx, projectID, storedOwnerID)
+}
+
+func (s *Service) userIsAdmin(ctx context.Context, userID int64) (bool, error) {
+	if userID == 0 {
+		return false, nil
+	}
+	u, err := s.userByID(ctx, s.db.R, userID)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return u != nil && u.IsAdmin && !u.Disabled, nil
+}
+
+func (s *Service) projectHasOnlyAdmins(ctx context.Context, projectID int64) (bool, error) {
+	var n int
+	err := s.db.R.QueryRowContext(ctx, `
+		SELECT count(*)
+		FROM project_members pm
+		JOIN users u ON u.id = pm.user_id
+		WHERE pm.project_id = ? AND u.is_admin = 0 AND u.disabled = 0`,
+		projectID,
+	).Scan(&n)
+	if err != nil {
+		return false, err
+	}
+	return n == 0, nil
+}
+
+func marshalPeriodicAgentJob(m periodicreview.ModelChoice, prompt, repoURL, schema, permission string) (json.RawMessage, error) {
+	in := AgentJob{
+		CLI:        m.CLI,
+		Model:      m.Model,
+		Effort:     m.Effort,
+		Prompt:     prompt,
+		Repo:       repoURL,
+		Permission: permission,
+		JSONSchema: schema,
+	}
+	if permission == AgentRead {
+		in.ReadOnly = true
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		return nil, err
+	}
+	return json.RawMessage(b), nil
+}
+
+func extractStepJobAnswer(result map[string]any) (string, json.RawMessage) {
+	if result == nil {
+		return "", nil
+	}
+	answer := anyString(result["answer"])
+	var structured json.RawMessage
+	if raw, ok := result["structured"]; ok && raw != nil {
+		if b, err := json.Marshal(raw); err == nil {
+			structured = b
+		}
+	}
+	return answer, structured
+}
+
+func nextManualPeriodKey(ctx context.Context, q queryer, projectID int64, cadence string, nowMS int64) (string, error) {
+	base := fmt.Sprintf("manual-%d", nowMS)
+	cand := base
+	for i := 2; i < 1000; i++ {
+		var exists int
+		if err := q.QueryRowContext(ctx, `
+			SELECT count(*) FROM periodic_review_runs
+			WHERE project_id = ? AND cadence = ? AND period_key = ?`,
+			projectID, cadence, cand,
+		).Scan(&exists); err != nil {
+			return "", err
+		}
+		if exists == 0 {
+			return cand, nil
+		}
+		cand = fmt.Sprintf("%s-%d", base, i)
+	}
+	return fmt.Sprintf("%s-%d", base, nowMS), nil
+}
+
+func periodicReviewPageActor(model string) *Actor {
+	a := SystemActor()
+	if m := strings.TrimSpace(model); m != "" {
+		a.Agent = m
+	} else {
+		a.Agent = "periodic-review"
+	}
+	return a
+}
+
+func periodicWindowDays(cadence string) int {
+	switch cadence {
+	case periodicreview.CadenceMonthly:
+		return 30
+	case periodicreview.CadenceWeekly:
+		return 7
+	default:
+		return 1
+	}
+}
+
+func isPeriodicRunTerminal(status string) bool {
+	switch status {
+	case periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed, periodicreview.StatusCancelled:
+		return true
+	default:
+		return false
+	}
+}
+
+func titleCadence(cadence string) string {
+	switch cadence {
+	case periodicreview.CadenceDaily:
+		return "Daily"
+	case periodicreview.CadenceWeekly:
+		return "Weekly"
+	case periodicreview.CadenceMonthly:
+		return "Monthly"
+	default:
+		return cadence
+	}
+}
+
+func nullIntToBoolPtr(v sql.NullInt64) *bool {
+	if !v.Valid {
+		return nil
+	}
+	b := v.Int64 != 0
+	return &b
+}
+
+func unmarshalSnapshot(raw string) *periodicreview.Snapshot {
+	if strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) == "{}" {
+		return nil
+	}
+	var v periodicreview.Snapshot
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return nil
+	}
+	return &v
+}
+
+func unmarshalDelta(raw string) *periodicreview.Delta {
+	if strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) == "{}" {
+		return nil
+	}
+	var v periodicreview.Delta
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return nil
+	}
+	return &v
+}
+
+func unmarshalReviewReport(raw string) *periodicreview.ReviewReport {
+	if strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) == "{}" {
+		return nil
+	}
+	var v periodicreview.ReviewReport
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return nil
+	}
+	if v.Summary == "" && v.OverallStatus == "" && len(v.Findings) == 0 && len(v.CheckResults) == 0 {
+		return nil
+	}
+	return &v
+}
+
+func unmarshalVerificationReport(raw string) *periodicreview.VerificationReport {
+	if strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) == "{}" {
+		return nil
+	}
+	var v periodicreview.VerificationReport
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		return nil
+	}
+	if v.Summary == "" && len(v.Checks) == 0 {
+		return nil
+	}
+	if v.Checks == nil {
+		v.Checks = []periodicreview.CheckVerification{}
+	}
+	return &v
+}
+
+func unmarshalFiledItems(raw string) []periodicreview.FiledItem {
+	out := []periodicreview.FiledItem{}
+	if strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) == "[]" {
+		return out
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
+		return []periodicreview.FiledItem{}
+	}
+	return out
+}
+
+func renderPeriodicReviewPageBody(
+	rec *periodicRunRecord,
+	rep periodicreview.ReviewReport,
+	snap *periodicreview.Snapshot,
+	delta *periodicreview.Delta,
+	includeServerWide bool,
+) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "**Project:** %s | **Cadence:** %s | **Period:** `%s` | **Model:** `%s` | **Status:** `%s`\n\n",
+		rec.ProjectKey, rec.Cadence, rec.PeriodKey, cmp(rec.Model, "unknown"), cmp(rep.OverallStatus, "healthy"))
+
+	b.WriteString("## Executive Summary\n\n")
+	b.WriteString(cmp(rep.Summary, "No summary returned.") + "\n")
+
+	if len(rep.Findings) > 0 {
+		b.WriteString("\n## Findings\n\n")
+		for i, f := range rep.Findings {
+			fmt.Fprintf(&b, "%d. **[%s]** `%s` — %s *(confidence: %s, recurrence: %s)*\n",
+				i+1, strings.ToUpper(f.Severity), f.CheckID, f.Title, f.Confidence, f.Recurrence)
+			if f.Summary != "" {
+				fmt.Fprintf(&b, "   - %s\n", f.Summary)
+			}
+			if f.Evidence != "" {
+				fmt.Fprintf(&b, "   - Evidence: %s\n", f.Evidence)
+			}
+			if f.RecommendedAction != "" {
+				fmt.Fprintf(&b, "   - Recommended action: %s\n", f.RecommendedAction)
+			}
+			if f.FiledKey != "" {
+				fmt.Fprintf(&b, "   - Filed: `%s`\n", f.FiledKey)
+			}
+		}
+	}
+
+	if len(rep.CheckResults) > 0 {
+		b.WriteString("\n## Check Results\n\n")
+		b.WriteString("| Check | Status | Findings | Summary |\n")
+		b.WriteString("| --- | --- | ---: | --- |\n")
+		for _, cr := range rep.CheckResults {
+			fmt.Fprintf(&b, "| `%s` | %s | %d | %s |\n",
+				cr.CheckID, cr.Status, cr.FindingCount, strings.ReplaceAll(cr.Summary, "|", "\\|"))
+		}
+	}
+
+	if len(rep.FiledItems) > 0 {
+		b.WriteString("\n## Filed Tasks & Requests\n\n")
+		for _, fi := range rep.FiledItems {
+			fmt.Fprintf(&b, "- [%s] `%s` — %s", fi.Kind, fi.Key, fi.Title)
+			if fi.Reason != "" {
+				fmt.Fprintf(&b, " (%s)", fi.Reason)
+			}
+			b.WriteByte('\n')
+		}
+	}
+
+	if len(rep.CreativeObservations) > 0 {
+		b.WriteString("\n## Additional Observations\n\n")
+		for _, obs := range rep.CreativeObservations {
+			fmt.Fprintf(&b, "- %s\n", obs)
+		}
+	}
+
+	if len(rep.DeterministicGraduations) > 0 {
+		b.WriteString("\n## Candidates to Graduate to Deterministic Checks\n\n")
+		for _, dg := range rep.DeterministicGraduations {
+			fmt.Fprintf(&b, "- **%s**: %s\n", dg.Title, dg.Description)
+		}
+	}
+
+	if snap != nil {
+		pageSnap := *snap
+		var pageDelta periodicreview.Delta
+		if delta != nil {
+			pageDelta = *delta
+		}
+		b.WriteString("\n## Deterministic Health Snapshot\n\n")
+		if !includeServerWide {
+			// Project pages on shared projects are readable by non-admin viewers, so strip
+			// admin-only server-wide telemetry (host resources, global problems, cross-user usage).
+			periodicreview.StripServerWide(&pageSnap)
+			if delta != nil {
+				periodicreview.StripServerWideDelta(&pageDelta)
+			}
+			b.WriteString("_Project-scoped telemetry shown below. Instance admins can inspect full host/server telemetry via `wp report health`._\n\n")
+		}
+		b.WriteString(periodicreview.FormatSnapshotMarkdown(pageSnap, pageDelta))
+	}
+
+	return b.String()
+}
+
+func renderVerificationMarkdown(v periodicreview.VerificationReport) string {
+	var b strings.Builder
+	b.WriteString("## Coverage Verification\n\n")
+	fmt.Fprintf(&b, "- **All checks verified:** %t (%.1f%% — verified=%d, partial=%d, missed=%d)\n",
+		v.AllChecked, v.CoveragePct, v.CheckedCount, v.PartialCount, v.MissedCount)
+	if v.Summary != "" {
+		fmt.Fprintf(&b, "- **Summary:** %s\n", v.Summary)
+	}
+	if len(v.Checks) > 0 {
+		b.WriteString("\n| Check | Verdict | Evidence |\n")
+		b.WriteString("| --- | --- | --- |\n")
+		for _, ch := range v.Checks {
+			fmt.Fprintf(&b, "| `%s` | %s | %s |\n",
+				ch.CheckID, ch.Status, strings.ReplaceAll(ch.Evidence, "|", "\\|"))
+		}
+	}
+	return b.String()
+}

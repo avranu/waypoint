@@ -1400,6 +1400,16 @@ browser; API tokens are refused, whatever their permissions. Admins connect them
     GET /sprints/{id}/burndown
     GET /reports/time?from=2026-10-01&to=2026-10-08&project=KEY
 
+## Periodic health reviews (WP-2355)
+
+    GET  /projects/{key}/periodic-reviews/config            current schedule, model chain, checks, next runs, and cadence heartbeats (viewer)
+    PUT  /projects/{key}/periodic-reviews/config            update config (owner; normalizes defaults and preserves built-in checks)
+    GET  /projects/{key}/periodic-reviews/snapshot?days=7   deterministic health snapshot, baseline deltas, anomalies, and collector errors (?format=text for Markdown)
+    GET  /projects/{key}/periodic-reviews/runs?cadence=&limit=30   list recent daily/weekly/monthly review runs
+    POST /projects/{key}/periodic-reviews/runs {"cadence": "daily|weekly|monthly"}   trigger an immediate manual review run (editor)
+    GET  /periodic-reviews/runs/{id}                        full run detail: report, ranked findings, filed items, coverage verification, snapshot, and delta
+    POST /periodic-reviews/runs/{id}/cancel                 cancel an active review run and its underlying runner/verification job (editor)
+
 ## Time tracking
 
     GET  /timer                     the running timer (an agent's own, beside its person's)
