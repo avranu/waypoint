@@ -693,3 +693,132 @@ func TestSlotRunsFallsBackToLegacyRunsJSONL(t *testing.T) {
 		t.Errorf("merged slotRuns = %+v, want [old cmd@100, shared cmd@200(360s)]", got)
 	}
 }
+
+func TestSlotOverrunAndSuggestedTimeout(t *testing.T) {
+	dir := t.TempDir()
+	zero := 0
+	for _, secs := range []int64{310, 313, 472} {
+		appendWaitRec(dir, waitRec{Name: "tests", Repo: "/r/jobhunt/.git", Cmd: "uv run pytest -q", Class: slotClassLong, At: secs, Secs: secs, Exit: &zero})
+	}
+	recs := slotRuns(dir)
+	med, p95, n := slotRunStats(recs, "tests", "uv run pytest -q", "/r/jobhunt/.git")
+	if n != 3 || med != 313*time.Second || p95 != 472*time.Second {
+		t.Fatalf("stats = (%v, %v, %d), want (313s, 472s, 3)", med, p95, n)
+	}
+	if got := slotOverrunThreshold(med, p95); got != 939*time.Second {
+		t.Errorf("overrun threshold = %v, want 939s", got)
+	}
+	// Exact command history: max(3*313s=939s, 2*472s=944s, 313+300=613s) = 944s -> 16m.
+	if got := slotCommandTimeout(dir, "tests", "uv run pytest -q", "/r/jobhunt/.git"); got != 16*time.Minute {
+		t.Errorf("exact timeout = %v, want 16m", got)
+	}
+	// Unknown command in the same repo falls back to the repo's slowest
+	// non-narrowed run (472s -> 3*472s = 1416s -> 24m).
+	if got := slotCommandTimeout(dir, "tests", "uv run pytest tests/test_new.py", "/r/jobhunt/.git"); got != 24*time.Minute {
+		t.Errorf("repo fallback timeout = %v, want 24m", got)
+	}
+	// Repo with no history gets 0 (no invented timeout).
+	if got := slotCommandTimeout(dir, "tests", "pytest", "/r/other/.git"); got != 0 {
+		t.Errorf("no history timeout = %v, want 0", got)
+	}
+	if got := wrapWithTimeout("wp testsum -- pytest -q", 16*time.Minute); got != "timeout 16m wp testsum -- pytest -q" {
+		t.Errorf("wrapWithTimeout = %q", got)
+	}
+	if got := wrapWithTimeout("timeout 10m wp testsum -- pytest -q", 16*time.Minute); got != "timeout 10m wp testsum -- pytest -q" {
+		t.Errorf("double-wrapped timeout: %q", got)
+	}
+}
+
+// Regression test for audit #3111.1: ten quick package runs or narrowed runs
+// in a repo must not shrink the repo-level fallback timeout for an unseen
+// command below what a real full suite run takes.
+func TestSlotRepoFallbackIgnoresNarrowedAndShortBursts(t *testing.T) {
+	dir := t.TempDir()
+	zero := 0
+	repo := "/r/big/.git"
+	appendWaitRec(dir, waitRec{Name: "tests", Repo: repo, Cmd: "go test ./...", Class: slotClassLong, At: 1, Secs: 20 * 60, Exit: &zero})
+	for i := range 10 {
+		appendWaitRec(dir, waitRec{Name: "tests", Repo: repo, Cmd: "go test ./a/", Class: slotClassShort, At: int64(10 + i), Secs: 3, Exit: &zero})
+	}
+	appendWaitRec(dir, waitRec{Name: "tests", Repo: repo, Cmd: "go test ./c/" + narrowedMark, Class: slotClassShort, At: 30, Secs: 5, Exit: &zero})
+
+	// Unseen command falls back to the 20m full suite run (3*20m = 60m), not 5m.
+	if got := slotCommandTimeout(dir, "tests", "go test ./b/", repo); got != 60*time.Minute {
+		t.Errorf("repo fallback after 10 quick runs = %v, want 60m", got)
+	}
+
+	// A repo whose only recorded runs are narrowed produces no fallback timeout.
+	narrowOnly := "/r/narrow-only/.git"
+	appendWaitRec(dir, waitRec{Name: "tests", Repo: narrowOnly, Cmd: "go test ./c/" + narrowedMark, Class: slotClassShort, At: 40, Secs: 5, Exit: &zero})
+	if got := slotCommandTimeout(dir, "tests", "go test ./d/", narrowOnly); got != 0 {
+		t.Errorf("narrow-only repo fallback = %v, want 0", got)
+	}
+}
+
+// End-to-end behavioral test: when a command run through `wp testsum` far
+// exceeds its recorded runtime, wp testsum emits a live overrun diagnostic to
+// stderr naming the last started test and any faulthandler dump in buffered
+// output (WP-1158).
+func TestTestsumOverrunWarningInProcess(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WAYPOINT_SLOT_DIR", dir)
+	t.Setenv("WAYPOINT_SLOT_CPU", "off")
+	t.Setenv("WAYPOINT_SLOT_SEND", "off")
+	repo := slotRepoKey()
+	script := "printf '%s\\n%s\\n' '=== RUN TestStuck' 'Current thread 0x00007f (most recent call first):'; sleep 1.2; printf '%s\\n%s\\n%s\\n' '--- PASS: TestStuck (1.20s)' 'PASS' 'ok  \tm\t1.20s'"
+	cmdKey := slotRunKey(nil, []string{"sh", "-c", script})
+	zero := 0
+	appendWaitRec(dir, waitRec{Name: "tests", Repo: repo, Cmd: cmdKey, Class: slotClassShort, At: 1, Secs: 0, Exit: &zero})
+
+	origFloor, origMargin := slotOverrunFloor, slotOverrunMinMargin
+	slotOverrunFloor = 400 * time.Millisecond
+	slotOverrunMinMargin = 400 * time.Millisecond
+	t.Cleanup(func() {
+		slotOverrunFloor, slotOverrunMinMargin = origFloor, origMargin
+	})
+
+	var out, errb strings.Builder
+	code := run([]string{"testsum", "--", "sh", "-c", script}, &out, &errb)
+	if code != 0 {
+		t.Fatalf("exit %d\nout:\n%s\nerr:\n%s", code, out.String(), errb.String())
+	}
+	gotErr := errb.String()
+	for _, want := range []string{
+		"wp slot:",
+		"it may be stalled.",
+		"faulthandler dump seen in buffered output",
+		"last test started: TestStuck",
+	} {
+		if !strings.Contains(gotErr, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, gotErr)
+		}
+	}
+}
+
+// Behavioral test: passing an *os.File as stderr keeps direct fd inheritance
+// (not wrapped in syncWriter -> no OS pipe), so a detached grandchild that
+// keeps stderr open does not stall cmd.Wait() after the direct child exits.
+func TestSlotRunPreservesFileStderrInheritance(t *testing.T) {
+	slotEnv(t)
+	f, err := os.CreateTemp(t.TempDir(), "stderr-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if wrapSyncWriter(f) != f {
+		t.Fatal("wrapSyncWriter wrapped an *os.File")
+	}
+	if _, ok := wrapSyncWriter(&bytes.Buffer{}).(*syncWriter); !ok {
+		t.Fatal("wrapSyncWriter did not wrap a *bytes.Buffer")
+	}
+	c := &cli{out: f, err: f}
+	start := time.Now()
+	code, err := c.runInSlotWith("tests", 1, []string{"sh", "-c", "(sleep 5 </dev/null >/dev/null &) ; exit 0"}, f, f, nil, nil, slotOpts{who: "wp slot"})
+	elapsed := time.Since(start)
+	if err != nil || code != 0 {
+		t.Fatalf("runInSlotWith: code=%d err=%v", code, err)
+	}
+	if elapsed >= 3*time.Second {
+		t.Errorf("runInSlotWith blocked %v waiting on detached grandchild stderr pipe", elapsed)
+	}
+}

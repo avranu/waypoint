@@ -168,7 +168,14 @@ func jobClass(cmd string) string {
 				words = words[1:]
 			case w == "timeout":
 				words = words[1:]
-				for len(words) > 0 && (strings.HasPrefix(words[0], "-") || len(words[0]) > 0 && words[0][0] >= '0' && words[0][0] <= '9') {
+				for len(words) > 0 && strings.HasPrefix(words[0], "-") {
+					flag := words[0]
+					words = words[1:]
+					if (flag == "-s" || flag == "-k" || flag == "--signal" || flag == "--kill-after") && len(words) > 0 {
+						words = words[1:]
+					}
+				}
+				if len(words) > 0 && len(words[0]) > 0 && words[0][0] >= '0' && words[0][0] <= '9' {
 					words = words[1:]
 				}
 			default:
@@ -215,6 +222,14 @@ type StalledReport struct {
 	Classes   []StalledClassFigure `json:"classes"`
 	ColdWakes int                  `json:"cold_wakes"`
 	ColdActed int                  `json:"cold_acted"`
+	// Overruns: spells caught for far exceeding their expected runtime (WP-1158).
+	Overruns     int `json:"overruns,omitempty"`
+	OverrunTold  int `json:"overrun_told,omitempty"`
+	OverrunActed int `json:"overrun_acted,omitempty"`
+	// Timeout adoption and test-slot timeouts over the same window (WP-1158).
+	TimeoutSkipped int `json:"timeout_skipped,omitempty"`
+	SlotRuns       int `json:"slot_runs,omitempty"`
+	SlotTimedOut   int `json:"slot_timed_out,omitempty"`
 	// ColdWake, ColdWhy: whether cold sessions are woken now (one person's).
 	ColdWake *bool  `json:"cold_wake,omitempty"`
 	ColdWhy  string `json:"cold_why,omitempty"`
@@ -224,6 +239,7 @@ type StalledReport struct {
 type StalledClassFigure struct {
 	Class     string `json:"class"`
 	Spells    int    `json:"spells"`
+	Overruns  int    `json:"overruns,omitempty"`
 	Told      int    `json:"told"`
 	Woke      int    `json:"woke"`
 	AtStop    int    `json:"at_stop"`
@@ -261,7 +277,7 @@ func (s *Service) StalledUsage(ctx context.Context, actor *Actor, q UsageQuery) 
 	}
 	since := s.nowMS() - int64(q.Days)*24*time.Hour.Milliseconds()
 	// #nosec G202 -- who is a fixed condition; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT class, told_at IS NOT NULL, told_how, outcome, settled_at IS NULL, (coalesce(settled_at, seen_at) - quiet_from) / 60000
+	rows, err := s.db.R.QueryContext(ctx, `SELECT class, told_at IS NOT NULL, told_how, outcome, settled_at IS NULL, (coalesce(settled_at, seen_at) - quiet_from) / 60000, overrun, skipped
 		FROM stalled_jobs WHERE `+who+` AND seen_at >= ? ORDER BY class`, append(args, since)...)
 	if err != nil {
 		return nil, err
@@ -269,10 +285,10 @@ func (s *Service) StalledUsage(ctx context.Context, actor *Actor, q UsageQuery) 
 	byClass := map[string]*StalledClassFigure{}
 	lengths := map[string][]int{}
 	for rows.Next() {
-		var class, how, outcome string
-		var told, open bool
+		var class, how, outcome, skipped string
+		var told, open, overrun bool
 		var length int
-		if err := rows.Scan(&class, &told, &how, &outcome, &open, &length); err != nil {
+		if err := rows.Scan(&class, &told, &how, &outcome, &open, &length, &overrun, &skipped); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -282,6 +298,19 @@ func (s *Service) StalledUsage(ctx context.Context, actor *Actor, q UsageQuery) 
 			byClass[class] = f
 		}
 		f.Spells++
+		if skipped == "timeout" && !told {
+			rep.TimeoutSkipped++
+		}
+		if overrun {
+			f.Overruns++
+			rep.Overruns++
+			if told {
+				rep.OverrunTold++
+			}
+			if !open && outcome == "acted" {
+				rep.OverrunActed++
+			}
+		}
 		if told {
 			f.Told++
 		}
@@ -318,6 +347,13 @@ func (s *Service) StalledUsage(ctx context.Context, actor *Actor, q UsageQuery) 
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// Count test-slot runs and timeout/SIGTERM exits over the same window (WP-1158).
+	// #nosec G202 -- who is a fixed condition; values are bound
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(CASE WHEN exit_code IN (124, 143) THEN 1 ELSE 0 END), 0)
+		FROM slot_holds WHERE `+who+` AND name = 'tests' AND gave_up = 0 AND queued_at >= ?`, append(args, since)...).
+		Scan(&rep.SlotRuns, &rep.SlotTimedOut); err != nil {
 		return nil, err
 	}
 	var facts []stallFact

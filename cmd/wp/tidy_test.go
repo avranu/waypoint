@@ -415,3 +415,48 @@ func TestTidyHintCountsAndCaches(t *testing.T) {
 		t.Errorf("outside a repo: %q", got)
 	}
 }
+
+// Without a view of which folders processes are in (no /proc: macOS,
+// Windows), wp tidy --apply, plain and --all, still removes a merged, clean,
+// idle worktree and its branch, as on main: process checks are only for
+// unmerged worktrees (sessionEnded), and procCwds failing must not keep
+// everything.
+func TestTidyApplyWithoutProcView(t *testing.T) {
+	useLaterTidyClock(t)
+	old := procCwds
+	t.Cleanup(func() { procCwds = old })
+	procCwds = func() ([]string, error) { return nil, os.ErrNotExist }
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/pulls":
+			_, _ = w.Write([]byte(`{"pulls":[]}`))
+		case "/api/v1/stages/active":
+			_, _ = w.Write([]byte(`{"worktrees":[]}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "x")
+
+	for _, args := range [][]string{{"tidy", "--apply"}, {"tidy", "--all", "--apply"}} {
+		t.Run(strings.Join(args[1:], " "), func(t *testing.T) {
+			f := newTidyFixture(t)
+			f.merge(t, "done")
+			wt := f.worktree(t, "wt-done", "done")
+			t.Chdir(f.repo)
+			if args[1] == "--all" {
+				args = append(args, f.repo)
+			}
+			out := mustTidyWP(t, args...)
+			if _, err := os.Stat(wt); err == nil {
+				t.Errorf("wp %s kept the merged, idle worktree:\n%s", strings.Join(args, " "), out)
+			}
+			if got := tgit(t, f.repo, "branch", "--list", "done"); got != "" {
+				t.Errorf("wp %s kept its branch:\n%s", strings.Join(args, " "), out)
+			}
+		})
+	}
+}

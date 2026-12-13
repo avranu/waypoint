@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -73,6 +74,9 @@ func cmdUsageSync(c *cli, args []string) error {
 		o.Out = nil
 	}
 	res, err := usageSync(c, o)
+	if !*dry {
+		syncAntigravityQuota(context.Background(), c, 0)
+	}
 	if errors.Is(err, errUsageBusy) {
 		c.println("Another wp record usage --from-transcripts is running; it will pick this up.")
 		return nil
@@ -96,11 +100,14 @@ func usageHook(c *cli, stdin io.Reader, dir string) {
 	if err := json.NewDecoder(io.LimitReader(stdin, 1<<20)).Decode(&in); err != nil || c.server() == "" || c.token() == "" {
 		return
 	}
-	tp := usageOr(in.TranscriptPath, in.AgyTranscript)
-	if tp == "" || !strings.HasSuffix(tp, ".jsonl") {
-		return
+	if tp := usageOr(in.TranscriptPath, in.AgyTranscript); tp != "" && strings.HasSuffix(tp, ".jsonl") {
+		_, _ = usageSync(c, usageSyncOptions{Hook: true, Dir: dir, Files: []string{tp}})
 	}
-	_, _ = usageSync(c, usageSyncOptions{Hook: true, Dir: dir, Files: []string{tp}})
+	// Antigravity's quota doesn't hang on its transcript: a hook with no
+	// .jsonl path still refreshes the pools (throttled).
+	if in.AgySessionID != "" || in.AgyTranscript != "" {
+		syncAntigravityQuota(context.Background(), c, agyQuotaHookEvery)
+	}
 }
 
 func usageSyncText(r *usageSyncResult) string {

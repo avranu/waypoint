@@ -83,7 +83,18 @@ func (p *runnerProc) execSession(ctx context.Context, run *jobRun, in sessionJob
 			kenv = append(kenv, "WAYPOINT_SERVER="+p.c.server(), "WAYPOINT_TOKEN="+run.token)
 		}
 		l.prompt = startKickoff(ctx, dir, kenv, tasks[0], in.Title, in.Kickoff)
-		warnTypedStart(p.c.err, p.c.noteTypedStart(ctx, l.prompt))
+		if err := p.c.noteTypedStart(ctx, l.prompt); err != nil {
+			switch {
+			case p.c.err != nil:
+				func() {
+					p.logMu.Lock()
+					defer p.logMu.Unlock()
+					warnTypedStart(p.c.err, err)
+				}()
+			case p.c.out != nil:
+				p.logf("couldn't tell Waypoint what this session starts with (%v); its first prompt will read as a person's, not as Waypoint's.", err)
+			}
+		}
 	}
 	args := l.claudeArgs()
 	cmd := procCommand(ctx, cliBinaries["claude"], args...)
@@ -95,7 +106,7 @@ func (p *runnerProc) execSession(ctx context.Context, run *jobRun, in sessionJob
 	tail := &tailBuffer{}
 	w := &teeWriter{a: run.out, b: tail}
 	cmd.Stdout, cmd.Stderr, cmd.Stdin = w, w, nil
-	o := finishProcess(ctx, run, cmd, "claude --bg")
+	o := finishDetachedProcess(ctx, run, cmd, "claude --bg")
 	if o.State != "done" {
 		if strings.Contains(tail.String(), "not trusted") {
 			o.Error = "Claude Code doesn't trust " + dir + " yet: run claude there once and accept the prompt."

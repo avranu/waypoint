@@ -425,8 +425,8 @@ func TestAutopilotLimits(t *testing.T) {
 	}
 	five, at := 92.0, a.clockNow().Add(time.Hour)
 	m = &AutopilotMeter{FiveHour: &five, FiveResetsAt: &at}
-	if why, recheck := autopilotPaused(m, waypointAutopilotDefaults(), a.clockNow()); pauseReason(why) != PauseFiveHour || !recheck.Equal(a.clockNow().Add(15*time.Minute)) {
-		t.Errorf("92%% of five hours = %q, recheck %v", why, recheck)
+	if why, recheck := autopilotPaused(m, waypointAutopilotDefaults(), a.clockNow()); pauseReason(why) != PauseFiveHour || !recheck.Equal(at.Add(time.Minute)) {
+		t.Errorf("92%% of five hours = %q, recheck %v (want %v)", why, recheck, at.Add(time.Minute))
 	}
 }
 
@@ -435,6 +435,9 @@ func TestAutopilotLimits(t *testing.T) {
 // says what the quota would have paused for.
 func TestAutopilotQuotaLimitsOff(t *testing.T) {
 	a := newAPEnv(t)
+	if _, err := a.s.SetAutopilot(a.ctx, a.admin, "", AutopilotSettingInput{Merge: true, Limits: AutopilotLimits{Model: ptrOf("claude")}}); err != nil {
+		t.Fatal(err)
+	}
 	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude"})
 	a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Second", Agent: "claude"})
 	a.finish(first.Key)

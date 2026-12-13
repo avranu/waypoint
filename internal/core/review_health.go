@@ -156,19 +156,31 @@ func reviewHealthIssues(byRound []AgainRoundStat, agree *AgainAgreement, helpers
 			}
 		}
 		if ran := h.Runs - h.Stopped; ran >= healthMinRuns && (h.Failed+h.Skipped+h.Partial)*2 > ran {
-			add("Review loop: Haiku check "+h.Check+" mostly doesn't run",
-				"Of %d runs of the %s check in the last %d days that weren't stopped with their job, %d failed, %d failed in part and %d were skipped. Skipped runs are runners without a signed-in claude (a gateway audit's runner needs it too); failed ones say why in audit_helper_runs.error.",
-				ran, h.Check, reviewHealthDays, h.Failed, h.Partial, h.Skipped)
+			if isServerSideCheck(h.Check) {
+				add("Review loop: server-side check "+h.Check+" mostly doesn't run",
+					"Of %d runs of the server-side %s check in the last %d days that weren't stopped with their job, %d failed, %d ran in part and %d were skipped. Skipped or partial runs happen when no archived session transcript exists, the author model family is unknown, or no separate-family model/gateway is configured; failed ones say why in audit_helper_runs.error.",
+					ran, h.Check, reviewHealthDays, h.Failed, h.Partial, h.Skipped)
+			} else {
+				add("Review loop: Haiku check "+h.Check+" mostly doesn't run",
+					"Of %d runs of the %s check in the last %d days that weren't stopped with their job, %d failed, %d failed in part and %d were skipped. Skipped runs are runners without a signed-in claude (a gateway audit's runner needs it too); failed ones say why in audit_helper_runs.error.",
+					ran, h.Check, reviewHealthDays, h.Failed, h.Partial, h.Skipped)
+			}
 		}
-		if h.Check != helperVerify && h.Check != helperCombine && h.Answered >= healthMinRuns && h.Raised >= healthMinLeads && h.Confirmed*20 < h.Raised {
+		if h.Check != helperVerify && h.Check != helperCombine && !isServerSideCheck(h.Check) && h.Answered >= healthMinRuns && h.Raised >= healthMinLeads && h.Confirmed*20 < h.Raised {
 			add("Review loop: Haiku check "+h.Check+"'s problems are rarely confirmed",
 				"The %s check raised %d problems in %d runs over the last %d days, and a second read confirmed %d (%.0f%%; the condition is under 5%%). It costs $%.2f there: its question or its pruning needs changing, or it should go.",
 				h.Check, h.Raised, h.Answered, reviewHealthDays, h.Confirmed, pct(h.Confirmed, h.Raised), h.CostUSD)
 		}
 		if held := h.Fixed + h.Filed; h.Check != helperVerify && h.Check != helperCombine && held+h.Rejected >= healthMinVerdicts && held*4 < held+h.Rejected {
-			add("Review loop: findings from Haiku check "+h.Check+" are mostly rejected by sessions",
-				"Of %d findings from the %s check's problems that sessions marked in the last %d days, they fixed or confirmed %d (%.0f%%; the condition is under 25%%; %d of them filed as issues) and rejected %d. The second read passes what a session then finds doesn't hold.",
-				held+h.Rejected, h.Check, reviewHealthDays, held, pct(held, held+h.Rejected), h.Filed, h.Rejected)
+			if isServerSideCheck(h.Check) {
+				add("Review loop: findings from server-side check "+h.Check+" are mostly rejected by sessions",
+					"Of %d findings from the server-side %s check that sessions marked in the last %d days, they fixed or confirmed %d (%.0f%%; the condition is under 25%%; %d of them filed as issues) and rejected %d. Review its prompt or transcript digest.",
+					held+h.Rejected, h.Check, reviewHealthDays, held, pct(held, held+h.Rejected), h.Filed, h.Rejected)
+			} else {
+				add("Review loop: findings from Haiku check "+h.Check+" are mostly rejected by sessions",
+					"Of %d findings from the %s check's problems that sessions marked in the last %d days, they fixed or confirmed %d (%.0f%%; the condition is under 25%%; %d of them filed as issues) and rejected %d. The second read passes what a session then finds doesn't hold.",
+					held+h.Rejected, h.Check, reviewHealthDays, held, pct(held, held+h.Rejected), h.Filed, h.Rejected)
+			}
 		}
 	}
 	return out

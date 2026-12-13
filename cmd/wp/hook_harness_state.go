@@ -62,10 +62,10 @@ func detachWP(payload []byte, env []string, args ...string) bool {
 	if err := cmd.Start(); err != nil {
 		return false
 	}
-	_, _ = inPipe.Write(payload)
+	_, werr := inPipe.Write(payload)
 	_ = inPipe.Close()
 	_ = cmd.Process.Release()
-	return true
+	return werr == nil
 }
 
 // Deferred advisory notes for harnesses whose PreToolUse/PostToolUse hooks
@@ -169,7 +169,7 @@ func (c *cli) noteSubagentPrompts(prompts []string) {
 	if len(prompts) == 0 || c.dir == "" {
 		return
 	}
-	now := time.Now()
+	now := hookNow()
 	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
 		if s.SubagentPrompts == nil {
 			s.SubagentPrompts = map[string]time.Time{}
@@ -184,13 +184,463 @@ func (c *cli) noteSubagentPrompts(prompts []string) {
 				s.SubagentPrompts[d] = now
 			}
 		}
-		for k := range s.SubagentPrompts {
-			if len(s.SubagentPrompts) <= 50 {
+		evictOldestSubagentPrompts(s.SubagentPrompts, 50)
+	})
+}
+
+// subagentLaunch is one Antigravity subagent a session started. Antigravity
+// has no SubagentStart or SubagentStop hook, so wp makes them: the launch is
+// kept at PreToolUse(invoke_subagent), bound to the subagent's conversation at
+// its first PreInvocation, and finished at that conversation's last Stop.
+type subagentLaunch struct {
+	Digest      string    `json:"digest"`
+	Parent      string    `json:"parent"`
+	Caller      string    `json:"caller,omitempty"`
+	ParentModel string    `json:"parent_model,omitempty"`
+	Type        string    `json:"type,omitempty"`
+	Model       string    `json:"model,omitempty"`
+	Description string    `json:"description,omitempty"`
+	IsReview    bool      `json:"is_review,omitempty"`
+	At          time.Time `json:"at"`
+	// Set when the subagent's conversation starts (the prompt and noPrompts
+	// are those of that PreInvocation) and when it ends.
+	Session   string `json:"session,omitempty"`
+	Prompt    string `json:"prompt,omitempty"`
+	NoPrompts bool   `json:"no_prompts,omitempty"`
+	Stopped   bool   `json:"stopped,omitempty"`
+}
+
+// pendingSessionStart is an Antigravity SessionStart held until the
+// conversation's first PreInvocation reveals whether it is a newly spawned
+// subagent or a new top-level session (WP-2282).
+type pendingSessionStart struct {
+	Harness        string    `json:"harness,omitempty"`
+	RawEvent       string    `json:"raw_event,omitempty"`
+	Cwd            string    `json:"cwd,omitempty"`
+	Model          string    `json:"model,omitempty"`
+	TranscriptPath string    `json:"transcript_path,omitempty"`
+	Source         string    `json:"source,omitempty"`
+	At             time.Time `json:"at"`
+}
+
+const (
+	subagentLaunchMax           = 50
+	subagentLaunchAge           = time.Hour
+	subagentRunningAge          = 24 * time.Hour // a bound subagent that has not stopped is kept this long
+	subagentStoppedAge          = 4 * time.Hour  // a stopped subagent stays known for follow-up send_message turns
+	pendingSubagentLaunchWindow = 2 * time.Minute
+	pendingSessionStartTTL      = time.Hour
+	subagentLaunchPrompt        = 4000 // core keeps no more of a review's prompt (ownReviewPromptMax)
+	subagentLaunchDesc          = 500  // core clips review description to 200 chars; keep detached payload small
+	subagentLockWait            = 2 * time.Second
+)
+
+func subagentLaunchTTL(l subagentLaunch) time.Duration {
+	switch {
+	case l.Session == "":
+		return subagentLaunchAge
+	case !l.Stopped:
+		return subagentRunningAge
+	default:
+		return subagentStoppedAge
+	}
+}
+
+// capSubagentLaunches keeps at most limit launches, evicting stopped entries
+// first (oldest first), then oldest unbound entries, preserving active running
+// subagents whenever possible.
+func capSubagentLaunches(list []subagentLaunch, limit int) []subagentLaunch {
+	if len(list) <= limit {
+		return list
+	}
+	drop := make([]bool, len(list))
+	excess := len(list) - limit
+	// Pass 1: oldest stopped entries.
+	for i := range list {
+		if excess == 0 {
+			break
+		}
+		if list[i].Session != "" && list[i].Stopped {
+			drop[i] = true
+			excess--
+		}
+	}
+	// Pass 2: oldest unbound entries.
+	for i := range list {
+		if excess == 0 {
+			break
+		}
+		if !drop[i] && list[i].Session == "" {
+			drop[i] = true
+			excess--
+		}
+	}
+	// Pass 3: oldest remaining (only when >limit active subagents are live at once).
+	for i := range list {
+		if excess == 0 {
+			break
+		}
+		if !drop[i] {
+			drop[i] = true
+			excess--
+		}
+	}
+	out := make([]subagentLaunch, 0, limit)
+	for i, l := range list {
+		if !drop[i] {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// evictOldestSubagentPrompts trims SubagentPrompts to at most limit entries by
+// deleting the oldest timestamps first (never newly inserted digests).
+func evictOldestSubagentPrompts(m map[string]time.Time, limit int) {
+	for len(m) > limit {
+		var oldest string
+		var oldestAt time.Time
+		for k, at := range m {
+			if oldest == "" || at.Before(oldestAt) || (at.Equal(oldestAt) && k < oldest) {
+				oldest, oldestAt = k, at
+			}
+		}
+		if oldest == "" {
+			return
+		}
+		delete(m, oldest)
+	}
+}
+
+// noteSubagentLaunches keeps the prompt digests of an invoke_subagent call's
+// subagents (isSubagentPrompt) and what the call said about each, for
+// bindSubagent.
+func (c *cli) noteSubagentLaunches(parent, caller, parentModel string, launches []harness.SubagentLaunch) {
+	if parent == "" || len(launches) == 0 || c.dir == "" {
+		return
+	}
+	if caller == parent {
+		caller = ""
+	}
+	now := hookNow()
+	parentModel = concreteSubagentModel(parentModel)
+	_ = c.updateStateWithin(subagentLockWait, func(s *State) {
+		if s.SubagentPrompts == nil {
+			s.SubagentPrompts = map[string]time.Time{}
+		}
+		for k, at := range s.SubagentPrompts {
+			if now.Sub(at) > time.Hour {
+				delete(s.SubagentPrompts, k)
+			}
+		}
+		kept := s.SubagentLaunches[:0:0]
+		for _, l := range s.SubagentLaunches {
+			if now.Sub(l.At) <= subagentLaunchTTL(l) {
+				kept = append(kept, l)
+			}
+		}
+		for _, l := range launches {
+			d := promptDigest(l.Prompt)
+			if d == "" {
+				continue
+			}
+			desc := truncateUTF8(strings.TrimSpace(l.Description), subagentLaunchDesc)
+			isRev := l.Type == "adversarial-review" || ownReviewDescribed.MatchString(desc)
+			s.SubagentPrompts[d] = now
+			kept = append(kept, subagentLaunch{
+				Digest:      d,
+				Parent:      parent,
+				Caller:      caller,
+				ParentModel: parentModel,
+				Type:        l.Type,
+				Model:       l.Model,
+				Description: desc,
+				IsReview:    isRev,
+				At:          now,
+			})
+		}
+		s.SubagentLaunches = capSubagentLaunches(kept, subagentLaunchMax)
+		evictOldestSubagentPrompts(s.SubagentPrompts, 50)
+	})
+}
+
+// hasPendingSubagentLaunch reports whether an Antigravity invoke_subagent
+// launch was recorded recently and has not yet bound to a conversation.
+func (c *cli) hasPendingSubagentLaunch() bool {
+	now := hookNow()
+	for _, l := range c.loadState().SubagentLaunches {
+		if l.Session == "" && now.Sub(l.At) <= pendingSubagentLaunchWindow {
+			return true
+		}
+	}
+	return false
+}
+
+// savePendingSessionStart defers an Antigravity SessionStart until the
+// conversation's first PreInvocation arrives.
+func (c *cli) savePendingSessionStart(in hookEventInput) {
+	if in.SessionID == "" || c.dir == "" {
+		return
+	}
+	now := hookNow()
+	_ = c.updateStateWithin(subagentLockWait, func(s *State) {
+		if s.PendingSessionStarts == nil {
+			s.PendingSessionStarts = map[string]*pendingSessionStart{}
+		}
+		for k, p := range s.PendingSessionStarts {
+			if p == nil || now.Sub(p.At) > pendingSessionStartTTL {
+				delete(s.PendingSessionStarts, k)
+			}
+		}
+		s.PendingSessionStarts[in.SessionID] = &pendingSessionStart{
+			Harness:        in.Harness,
+			RawEvent:       in.RawEvent,
+			Cwd:            in.Cwd,
+			Model:          in.Model,
+			TranscriptPath: in.TranscriptPath,
+			Source:         in.Source,
+			At:             now,
+		}
+		for len(s.PendingSessionStarts) > harnessStateCap {
+			var oldest string
+			var oldestAt time.Time
+			for k, p := range s.PendingSessionStarts {
+				if k == in.SessionID {
+					continue
+				}
+				var at time.Time
+				if p != nil {
+					at = p.At
+				}
+				if oldest == "" || at.Before(oldestAt) || (at.Equal(oldestAt) && k < oldest) {
+					oldest, oldestAt = k, at
+				}
+			}
+			if oldest == "" {
 				break
 			}
-			delete(s.SubagentPrompts, k)
+			delete(s.PendingSessionStarts, oldest)
 		}
 	})
+}
+
+// takePendingSessionStart removes and returns a deferred SessionStart for sess,
+// or nil when none is pending (or it has expired).
+func (c *cli) takePendingSessionStart(sess string) *hookEventInput {
+	if sess == "" || c.dir == "" {
+		return nil
+	}
+	st := c.loadState()
+	if st.PendingSessionStarts[sess] == nil {
+		return nil
+	}
+	now := hookNow()
+	var out *hookEventInput
+	_ = c.updateStateWithin(subagentLockWait, func(s *State) {
+		p := s.PendingSessionStarts[sess]
+		delete(s.PendingSessionStarts, sess)
+		if p == nil || now.Sub(p.At) > pendingSessionStartTTL {
+			return
+		}
+		out = &hookEventInput{
+			Harness:        p.Harness,
+			RawEvent:       p.RawEvent,
+			SessionID:      sess,
+			TranscriptPath: p.TranscriptPath,
+			Cwd:            p.Cwd,
+			HookEventName:  harness.EventSessionStart,
+			Source:         p.Source,
+			Model:          p.Model,
+		}
+	})
+	return out
+}
+
+// clearPendingSessionStart drops any deferred SessionStart for sess.
+func (c *cli) clearPendingSessionStart(sess string) {
+	if sess == "" || c.dir == "" {
+		return
+	}
+	if c.loadState().PendingSessionStarts[sess] == nil {
+		return
+	}
+	_ = c.updateStateWithin(subagentLockWait, func(s *State) {
+		delete(s.PendingSessionStarts, sess)
+	})
+}
+
+// bindSubagent ties the conversation sess to an unbound launch whose prompt
+// has digest, or resumes an already-bound launch that previously stopped (a
+// follow-up send_message turn). When sess is already bound and still running,
+// it returns nil so later invocations in the same turn do not re-emit
+// SubagentStart. When multiple concurrent parents launched identical prompts,
+// it consults conversation_summaries.db via transcriptPath to disambiguate.
+func (c *cli) bindSubagent(sess, digest, prompt, transcriptPath string, noPrompts bool) *subagentLaunch {
+	if sess == "" || c.dir == "" {
+		return nil
+	}
+	now := hookNow()
+	// Check if multiple concurrent parents have unbound launches with the same
+	// digest; only then query conversation_summaries.db to prefer the right parent.
+	wantParent := ""
+	if digest != "" {
+		firstParent := ""
+		ambiguous := false
+		for _, l := range c.loadState().SubagentLaunches {
+			if l.Digest != digest || l.Session != "" || now.Sub(l.At) > subagentLaunchAge {
+				continue
+			}
+			if firstParent == "" {
+				firstParent = l.Parent
+			} else if l.Parent != firstParent {
+				ambiguous = true
+				break
+			}
+		}
+		if ambiguous {
+			if p := antigravityParentOf(sess, transcriptPath); p != "" {
+				wantParent = c.subagentRootParent(p)
+			}
+		}
+	}
+	var out *subagentLaunch
+	_ = c.updateStateWithin(subagentLockWait, func(s *State) {
+		// If sess is already bound: resume if it had stopped (new follow-up
+		// turn), otherwise it is already running in the current turn.
+		for i := range s.SubagentLaunches {
+			l := &s.SubagentLaunches[i]
+			if l.Session != sess {
+				continue
+			}
+			if !l.Stopped {
+				return
+			}
+			l.Stopped = false
+			l.At = now
+			if noPrompts {
+				l.NoPrompts = true
+				l.Prompt = ""
+				l.Description = ""
+			}
+			cp := *l
+			out = &cp
+			return
+		}
+		if digest == "" {
+			return
+		}
+		pick := -1
+		for i := range s.SubagentLaunches {
+			l := &s.SubagentLaunches[i]
+			if l.Digest != digest || l.Session != "" || now.Sub(l.At) > subagentLaunchAge {
+				continue
+			}
+			if wantParent != "" && l.Parent == wantParent {
+				pick = i
+				break
+			}
+			if pick < 0 {
+				pick = i
+			}
+		}
+		if pick < 0 {
+			return
+		}
+		l := &s.SubagentLaunches[pick]
+		l.Session, l.NoPrompts, l.At = sess, noPrompts, now
+		if noPrompts {
+			l.Prompt = ""
+			l.Description = ""
+		} else if l.IsReview {
+			l.Prompt = truncateUTF8(strings.TrimSpace(prompt), subagentLaunchPrompt)
+		}
+		// Remove digest from SubagentPrompts once no other unbound launch needs
+		// it, so a later human prompt with the same text is never swallowed.
+		moreUnbound := false
+		for i := range s.SubagentLaunches {
+			o := s.SubagentLaunches[i]
+			if i != pick && o.Digest == digest && o.Session == "" && now.Sub(o.At) <= subagentLaunchAge {
+				moreUnbound = true
+				break
+			}
+		}
+		if !moreUnbound {
+			delete(s.SubagentPrompts, digest)
+		}
+		cp := *l
+		out = &cp
+	})
+	return out
+}
+
+// subagentOf is the launch bound to the conversation sess, nil when sess is
+// not a subagent wp has seen start.
+func (c *cli) subagentOf(sess string) *subagentLaunch {
+	if sess == "" {
+		return nil
+	}
+	now := hookNow()
+	for _, l := range c.loadState().SubagentLaunches {
+		if l.Session == sess && now.Sub(l.At) <= subagentLaunchTTL(l) {
+			cp := l
+			return &cp
+		}
+	}
+	return nil
+}
+
+// subagentRootParent resolves sess to its top-level parent session ID by
+// walking bound subagent launches (up to 8 levels to guard against cycles).
+// Returns sess itself when sess is already a top-level session.
+func (c *cli) subagentRootParent(sess string) string {
+	if sess == "" {
+		return ""
+	}
+	st := c.loadState()
+	now := hookNow()
+	cur := sess
+	for range 8 {
+		next := ""
+		for _, l := range st.SubagentLaunches {
+			if l.Session == cur && l.Parent != "" && now.Sub(l.At) <= subagentLaunchTTL(l) {
+				next = l.Parent
+				break
+			}
+		}
+		if next == "" || next == cur {
+			return cur
+		}
+		cur = next
+	}
+	return cur
+}
+
+// finishSubagent marks the launch bound to sess stopped and returns it; nil
+// when there is none or it already was, so a Stop that fires twice reports
+// once. If the state lock times out, it falls back to the last known unstopped
+// launch so SubagentStop is not silently dropped.
+func (c *cli) finishSubagent(sess string) *subagentLaunch {
+	var out *subagentLaunch
+	err := c.updateStateWithin(subagentLockWait, func(s *State) {
+		now := hookNow()
+		for i := range s.SubagentLaunches {
+			l := &s.SubagentLaunches[i]
+			if l.Session != sess || l.Stopped {
+				continue
+			}
+			l.Stopped = true
+			l.At = now
+			cp := *l
+			out = &cp
+			return
+		}
+	})
+	if err != nil {
+		if l := c.subagentOf(sess); l != nil && !l.Stopped {
+			return l
+		}
+	}
+	return out
 }
 
 // isSubagentPrompt says whether digest is a prompt handed to a subagent in
@@ -200,7 +650,7 @@ func (c *cli) isSubagentPrompt(digest string) bool {
 		return false
 	}
 	at, ok := c.loadState().SubagentPrompts[digest]
-	return ok && time.Since(at) <= time.Hour
+	return ok && hookNow().Sub(at) <= time.Hour
 }
 
 // storedPromptDigest extracts the sha256 digest from a HarnessPrompts entry,

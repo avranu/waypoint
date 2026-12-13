@@ -429,14 +429,19 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 		if sid := strings.TrimSpace(r.Header.Get("X-Waypoint-Session")); sid != "" && a.User != nil {
 			machine := strings.TrimSpace(r.Header.Get("X-Waypoint-Machine"))
 			cliName := strings.TrimSpace(r.Header.Get("X-Waypoint-Session-CLI"))
-			if cliName != "" && cliName != "claude" && a.IsAgent() && r.Method != http.MethodGet && r.Method != http.MethodHead {
-				a.Session = s.svc.EnsureCLISession(r.Context(), a, sid, machine, cliName, strings.TrimSpace(r.Header.Get("X-Waypoint-Cwd")))
+			hookPath := strings.HasPrefix(r.URL.Path, "/api/v1/sessions/hook") ||
+				strings.HasPrefix(r.URL.Path, "/api/v1/sessions/outstanding") ||
+				strings.HasPrefix(r.URL.Path, "/api/v1/sessions/bundle")
+			if cliName != "" && cliName != "claude" && a.IsAgent() && r.Method != http.MethodGet && r.Method != http.MethodHead &&
+				r.URL.Path != "/api/v1/sessions/hook" && r.URL.Path != "/api/v1/sessions/hook/await" {
+				a.Session = s.svc.EnsureCLISessionWithModel(r.Context(), a, sid, machine, cliName,
+					strings.TrimSpace(r.Header.Get("X-Waypoint-Cwd")),
+					strings.TrimSpace(r.Header.Get("X-Waypoint-Model")),
+					strings.TrimSpace(r.Header.Get("X-Waypoint-Effort")))
 			} else {
 				a.Session = s.svc.SessionForHeader(r.Context(), a.User.ID, sid, machine)
 			}
-			if a.Session == 0 && r.Method != http.MethodGet && r.Method != http.MethodHead && !strings.HasPrefix(r.URL.Path, "/api/v1/sessions/hook") &&
-				!strings.HasPrefix(r.URL.Path, "/api/v1/sessions/outstanding") &&
-				!strings.HasPrefix(r.URL.Path, "/api/v1/sessions/bundle") {
+			if a.Session == 0 && r.Method != http.MethodGet && r.Method != http.MethodHead && !hookPath {
 				if n := noteFrom(r); n != nil {
 					n.unregistered = &unregisteredWrite{user: a.User.ID, machine: machine}
 				}
@@ -537,6 +542,8 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		status, msg = statusClientClosed, "the request was cancelled"
 	case errors.As(err, &ie):
 		status, msg = http.StatusBadRequest, ie.Msg
+	case errors.Is(err, core.ErrRunnerRemoved), errors.Is(err, core.ErrRunnerJobNotFound):
+		status, msg = http.StatusNotFound, err.Error()
 	case errors.Is(err, core.ErrNotFound):
 		status, msg = http.StatusNotFound, err.Error()
 	case errors.Is(err, core.ErrUnauthorized):
@@ -569,6 +576,10 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	}
 	body := map[string]string{"error": msg}
 	switch {
+	case errors.Is(err, core.ErrRunnerRemoved):
+		body["code"] = "runner_removed"
+	case errors.Is(err, core.ErrRunnerJobNotFound):
+		body["code"] = "runner_job_not_found"
 	case errors.Is(err, core.ErrReauth):
 		body["code"] = "reauth"
 	case errors.Is(err, core.ErrTranscriptQuota), errors.Is(err, core.ErrTranscriptDiskLow):

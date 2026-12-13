@@ -311,7 +311,7 @@ func TestReleasedRoundsFindingsHoldThePullRequest(t *testing.T) {
 	if reasons, _, _ := e.s.auditHolds(e.ctx, prID, 0); len(reasons) == 0 {
 		t.Fatalf("the open findings don't hold the merge")
 	}
-	if _, err := e.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed' WHERE state = 'open'`); err != nil {
+	if _, err := e.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed', decided_by = (SELECT owner_id FROM code_audits WHERE owner_id IS NOT NULL LIMIT 1) WHERE state = 'open'`); err != nil {
 		t.Fatal(err)
 	}
 	if reasons, _, _ := e.s.auditHolds(e.ctx, prID, 0); len(reasons) != 0 {
@@ -496,14 +496,19 @@ func TestReleaseTextsAreTrue(t *testing.T) {
 	}
 }
 
-// 5(b). A round held on a usage pause opens no pull request around it, and a
-// person is told once that it has waited longer than a screen would hold it.
+// 5(b). A round held on a runaway usage pause (max_hourly_usd) opens no pull
+// request around it, and a person is told once that it has waited longer than a
+// screen would hold it. (Long non-runaway quota ceilings release the hold
+// instead; see WP-1380.)
 func TestRoundWaitingOnAUsagePauseTellsAPersonOnce(t *testing.T) {
 	a, g, _ := heldEnv(t)
 	a.stopWith("Waiting for the review.")
-	if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
-		a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 99.0, a.clockNow().Add(12*time.Hour).UnixMilli(), "box"); err != nil {
-		t.Fatal(err)
+	hour := a.clockNow().UnixMilli() - a.clockNow().UnixMilli()%3_600_000
+	for i := range int64(4) {
+		if _, err := a.s.db.W.Exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, hour+i*3_600_000, "box", "s", "", "claude-opus-5-5", 5_000_000); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for range int(heldScreenWait/(5*time.Minute)) + 6 {
 		a.tickAll(5 * time.Minute)

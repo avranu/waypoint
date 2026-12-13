@@ -330,6 +330,7 @@ type shipEvidence struct {
 	// CITests: the repo's CI runs tests (WP-1080).
 	CITests bool `json:"ci_tests,omitempty"`
 	command string
+	timeout time.Duration
 }
 
 // text is what wp ship says about the shipped tree's tests, each on its own
@@ -346,7 +347,11 @@ func (e *shipEvidence) text() string {
 		if cmd == "" {
 			cmd = "TEST-COMMAND"
 		}
-		s += "\n" + e.Line + " (`wp testsum " + cmd + "` records one)"
+		run := "wp testsum " + cmd
+		if e.timeout > 0 {
+			run = wrapWithTimeout(run, e.timeout)
+		}
+		s += "\n" + e.Line + " (`" + run + "` records one)"
 	}
 	for _, n := range e.Notices {
 		s += "\nNotice: " + n
@@ -462,6 +467,9 @@ func (c *cli) sendTestEvidence(project, repo, key, summary string) *shipEvidence
 		if root, err := localGit("rev-parse", "--show-toplevel"); err == nil {
 			ev.command = guessTestCommand(root)
 		}
+	}
+	if ev.command != "" {
+		ev.timeout = slotCommandTimeoutHere("tests", ev.command)
 	}
 	return &ev
 }

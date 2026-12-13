@@ -6,16 +6,24 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 // newTestProc is a runner that allows the given directories.
@@ -790,6 +798,9 @@ echo '{"type":"turn.completed","usage":{"input_tokens":50,"cached_input_tokens":
 	if e, _ := os.ReadFile(filepath.Join(rec, "env")); !strings.Contains(string(e), runnerJobEnv+"=1\n") {
 		t.Errorf("codex child missing %s=1 in env:\n%s", runnerJobEnv, e)
 	}
+	if e, _ := os.ReadFile(filepath.Join(rec, "env")); !strings.Contains(string(e), runnerReadJobEnv+"=1\n") {
+		t.Errorf("read-only codex child missing %s=1 in env:\n%s", runnerReadJobEnv, e)
+	}
 }
 
 func TestCursorOutput(t *testing.T) {
@@ -1048,5 +1059,394 @@ func TestAgentJobToken(t *testing.T) {
 	}
 	if got := token(agentJob{Permission: "edit_run", Confine: true}); got != "" {
 		t.Errorf("confined: %q", got)
+	}
+}
+
+func TestRunnerRestartSystemd(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", cfg)
+	t.Setenv("XDG_RUNTIME_DIR", cfg)
+	t.Setenv(runnerJobEnv, "")
+	t.Setenv(headlessJobEnv, "")
+	t.Setenv("WAYPOINT_FOLLOWUP", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "")
+
+	var calls []string
+	var sysOut string
+	var sysErr error
+	var onSysRun func(cmd string)
+	oldRun, oldWait, oldLook := sysRun, onlineWait, lookPath
+	lookPath = func(file string) (string, error) { return "/usr/bin/" + file, nil }
+	sysRun = func(name string, args ...string) (string, error) {
+		cmd := name + " " + strings.Join(args, " ")
+		calls = append(calls, cmd)
+		if sysErr == nil && onSysRun != nil {
+			onSysRun(cmd)
+		}
+		return sysOut, sysErr
+	}
+	onlineWait = 0
+	t.Cleanup(func() { sysRun, onlineWait, lookPath = oldRun, oldWait, oldLook })
+
+	// Fails cleanly when the unit is not installed.
+	var out, errb bytes.Buffer
+	c := &cli{out: &out, err: &errb}
+	if err := restartSystemd(c); err == nil || !strings.Contains(err.Error(), "isn't installed") {
+		t.Fatalf("uninstalled restart: got %v, want isn't installed", err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("uninstalled restart ran sysRun: %v", calls)
+	}
+
+	// Fails cleanly when systemctl is missing.
+	lookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+	if err := restartSystemd(c); err == nil || !strings.Contains(err.Error(), "isn't available") {
+		t.Fatalf("missing systemctl: got %v, want isn't available", err)
+	}
+	lookPath = func(file string) (string, error) { return "/usr/bin/" + file, nil }
+
+	// Write an installed unit and register runner "runner1" with a running job so we
+	// test flag rejection, self-kill refusal, running-job warning, stale vs fresh
+	// heartbeat, and error paths.
+	e := newEnv(t)
+	me := e.runnerUser("robin")
+	ctx := context.Background()
+	reg := core.RunnerRegistration{Name: "runner1", Hostname: "runner1", OS: "linux", Arch: "amd64", Version: "test", AllowedDirs: []string{"/srv"}}
+	runner, err := e.svc.RegisterRunner(ctx, me, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("true", "/srv")}); err != nil {
+		t.Fatal(err)
+	}
+	zero := 0.0
+	if w, err := e.svc.RunnerPoll(ctx, me, core.RunnerPoll{Runner: runner.ID, Wait: &zero}); err != nil || w.Job == nil {
+		t.Fatalf("claim running job: %v %+v", err, w)
+	}
+
+	unit := systemdUnit("/usr/local/bin/wp", []string{"runner", "--name", "runner1", "--allow", "/srv"}, nil, e.url)
+	unitFile := filepath.Join(cfg, "systemd", "user", "waypoint-runner.service")
+	if err := os.MkdirAll(filepath.Dir(unitFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unitFile, []byte(unit), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, bad := range [][]string{
+		{"--allow", "/tmp"},
+		{"--env", "FOO"},
+		{"--unit", "sshd.service"},
+		{"other.service"},
+	} {
+		out.Reset()
+		errb.Reset()
+		c := &cli{dir: e.dir, out: &out, err: &errb}
+		if err := cmdRunnerRestart(c, bad); err == nil {
+			t.Errorf("wp runner restart %v succeeded, want usage error", bad)
+		} else if strings.Contains(err.Error(), "isn't installed") {
+			t.Errorf("wp runner restart %v failed with uninstalled error instead of flag rejection: %v", bad, err)
+		}
+	}
+	if len(calls) != 0 {
+		t.Fatalf("rejected args still ran sysRun: %v", calls)
+	}
+
+	// Refuses to run from inside any runner job or runner-started session
+	// (agent job, command job, followup session, or autopilot_start tmux env)
+	// to prevent self-cancel (3352.1, 3378.1).
+	for _, env := range []struct{ k, v string }{
+		{runnerJobEnv, "1"},
+		{headlessJobEnv, "1"},
+		{"WAYPOINT_FOLLOWUP", "42"},
+		{"WAYPOINT_UNATTENDED", "1"},
+	} {
+		t.Setenv(env.k, env.v)
+		if err := cmdRunnerRestart(&cli{dir: e.dir, out: &out, err: &errb}, nil); err == nil || !strings.Contains(err.Error(), "inside a runner job") {
+			t.Fatalf("inside runner job (%s=%s): got %v, want refusal", env.k, env.v, err)
+		}
+		t.Setenv(env.k, "")
+	}
+	// Verify applying every variable from autopilotStartEnv() triggers the guard.
+	t.Run("autopilotStartEnv triggers guard", func(t *testing.T) {
+		for _, kv := range autopilotStartEnv() {
+			if k, v, ok := strings.Cut(kv, "="); ok {
+				t.Setenv(k, v)
+			}
+		}
+		if !inRunnerChildProcess() {
+			t.Fatal("inRunnerChildProcess() = false for autopilotStartEnv()")
+		}
+		if err := cmdRunnerRestart(&cli{dir: e.dir, out: &out, err: &errb}, nil); err == nil || !strings.Contains(err.Error(), "inside a runner job") {
+			t.Fatalf("autopilotStartEnv restart: got %v, want refusal", err)
+		}
+	})
+	if len(calls) != 0 {
+		t.Fatalf("refused runner-job calls still ran sysRun: %v", calls)
+	}
+
+	// Outgoing runner polling right before stop finishes must NOT fool the
+	// post-stop heartbeat check into reporting "Online in Waypoint" when the
+	// new process fails to register, and must warn about the running job (3434.4).
+	onSysRun = func(cmd string) {
+		if cmd == "systemctl --user stop waypoint-runner.service" {
+			time.Sleep(5 * time.Millisecond)
+			_, _ = e.svc.RunnerPoll(ctx, me, core.RunnerPoll{Runner: runner.ID, Wait: &zero})
+		}
+	}
+	out.Reset()
+	errb.Reset()
+	c = &cli{dir: e.dir, out: &out, err: &errb}
+	if err := restartSystemd(c); err != nil {
+		t.Fatalf("restartSystemd (outgoing poll race): %v\n%s", err, out.String())
+	}
+	onSysRun = nil
+	wantCalls := "systemctl --user stop waypoint-runner.service|systemctl --user start waypoint-runner.service"
+	if strings.Join(calls, "|") != wantCalls {
+		t.Errorf("calls = %v, want [%s]", calls, wantCalls)
+	}
+	if gotUnit, err := os.ReadFile(unitFile); err != nil || string(gotUnit) != unit {
+		t.Errorf("unit file was modified by restart")
+	}
+	if !strings.Contains(out.String(), "Warning: runner1 currently has 1 running job") {
+		t.Errorf("expected running-job warning, got %q", out.String())
+	}
+	if strings.Contains(out.String(), "Online in Waypoint as runner1.") || !strings.Contains(out.String(), "Not online in Waypoint yet") {
+		t.Errorf("outgoing pre-stop heartbeat falsely reported online: %q", out.String())
+	}
+
+	// Fresh post-start heartbeat DOES report "Online in Waypoint as runner1.".
+	calls = nil
+	onSysRun = func(cmd string) {
+		if cmd == "systemctl --user start waypoint-runner.service" {
+			time.Sleep(5 * time.Millisecond)
+			_, _ = e.svc.RegisterRunner(ctx, me, reg)
+		}
+	}
+	out.Reset()
+	if err := restartSystemd(&cli{dir: e.dir, out: &out, err: &errb}); err != nil {
+		t.Fatalf("restartSystemd (fresh heartbeat): %v\n%s", err, out.String())
+	}
+	onSysRun = nil
+	if !strings.Contains(out.String(), "Restarted the runner") || !strings.Contains(out.String(), "Online in Waypoint as runner1.") {
+		t.Errorf("fresh heartbeat output = %q", out.String())
+	}
+
+	// Failed pre-stop and post-stop status calls must warn AND fail CLOSED
+	// (never report a stale heartbeat as "Online in Waypoint", 3352.2).
+	targetURL, _ := url.Parse(e.url)
+	rp := httputil.NewSingleHostReverseProxy(targetURL)
+	var listAttempts atomic.Int32
+	flaky := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/runners" && listAttempts.Add(1) <= 2 {
+			http.Error(w, "temporary outage", http.StatusBadGateway)
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	defer flaky.Close()
+	t.Setenv("WAYPOINT_SERVER", flaky.URL)
+	out.Reset()
+	if err := restartSystemd(&cli{dir: e.dir, out: &out, err: &errb}); err != nil {
+		t.Fatalf("restartSystemd (failed status snapshot): %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "could not check Waypoint for running jobs") {
+		t.Errorf("failed status snapshot missed interruption warning: %q", out.String())
+	}
+	if strings.Contains(out.String(), "Online in Waypoint") || !strings.Contains(out.String(), "Could not verify fresh heartbeat") {
+		t.Errorf("failed status snapshot failed open: %q", out.String())
+	}
+	t.Setenv("WAYPOINT_SERVER", e.url)
+
+	// Error paths: generic systemctl error and bus-connection linger hint.
+	sysOut, sysErr = "Unit failed", errors.New("exit 1")
+	out.Reset()
+	if err := restartSystemd(&cli{dir: e.dir, out: &out, err: &errb}); err == nil || !strings.Contains(err.Error(), "Unit failed") {
+		t.Errorf("systemctl failure: got %v", err)
+	}
+	if strings.Contains(out.String(), "Restarted the runner") {
+		t.Errorf("printed success despite systemctl failure: %q", out.String())
+	}
+	sysOut, sysErr = "Failed to connect to bus: No medium found", errors.New("exit 1")
+	if err := restartSystemd(&cli{dir: e.dir, out: &out, err: &errb}); err == nil || !strings.Contains(err.Error(), "enable-linger") {
+		t.Errorf("bus failure: got %v, want linger hint", err)
+	}
+	sysOut, sysErr = "", nil
+
+	// Guard allows wp runner restart; help text documents literal service names & job interruption.
+	if h := wpHit([]string{"runner", "restart"}); h != nil {
+		t.Errorf("guard refused wp runner restart: %+v", h)
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"runner", "restart", "-h"}, &out, &errb); code != 0 {
+		t.Errorf("wp runner restart -h exited %d: %s %s", code, out.String(), errb.String())
+	} else if !strings.Contains(out.String(), "waypoint-runner.service") || !strings.Contains(out.String(), "org.waypoint.runner") || !strings.Contains(out.String(), "interrupts any jobs") {
+		t.Errorf("help text missing expected details: %s", out.String())
+	}
+}
+
+func TestRunnerRestartLaunchd(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("WAYPOINT_SERVER", "")
+	t.Setenv("WAYPOINT_TOKEN", "")
+
+	var calls []string
+	printLoaded := true
+	// unloadLag: how many prints after a bootout still find the agent loaded
+	// (launchd finishing the unload); -1 means bootout never unloads it.
+	unloadLag, lagLeft := 0, 0
+	var actionErr, bootoutErr error
+	oldRun, oldWait, oldUnloadWait, oldUnloadPoll := sysRun, onlineWait, launchdUnloadWait, launchdUnloadPoll
+	sysRun = func(name string, args ...string) (string, error) {
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		if name == "launchctl" && len(args) > 0 && args[0] == "print" {
+			if printLoaded && lagLeft > 0 {
+				lagLeft--
+				if lagLeft == 0 {
+					printLoaded = false
+				}
+				return "", nil
+			}
+			if !printLoaded {
+				return "Could not find service", errors.New("exit 113")
+			}
+			return "", nil
+		}
+		if name == "launchctl" && len(args) > 0 && args[0] == "bootout" {
+			switch {
+			case unloadLag == 0 && actionErr == nil:
+				printLoaded = false
+			case unloadLag > 0:
+				lagLeft = unloadLag
+			}
+			if bootoutErr != nil {
+				return "Boot-out failed: 36: Operation now in progress", bootoutErr
+			}
+		}
+		if actionErr != nil {
+			return "launchctl failed", actionErr
+		}
+		return "", nil
+	}
+	onlineWait, launchdUnloadWait, launchdUnloadPoll = 0, 50*time.Millisecond, time.Millisecond
+	t.Cleanup(func() {
+		sysRun, onlineWait, launchdUnloadWait, launchdUnloadPoll = oldRun, oldWait, oldUnloadWait, oldUnloadPoll
+	})
+
+	var out bytes.Buffer
+	c := &cli{out: &out}
+	if err := restartLaunchd(c); err == nil || !strings.Contains(err.Error(), "isn't installed") {
+		t.Fatalf("uninstalled launchd restart: got %v", err)
+	}
+
+	plistFile := filepath.Join(home, "Library", "LaunchAgents", "org.waypoint.runner.plist")
+	if err := os.MkdirAll(filepath.Dir(plistFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plist := launchdPlist("/usr/local/bin/wp", []string{"runner", "--name", "macbox"}, nil, filepath.Join(home, "Library", "Logs", "waypoint-runner.log"))
+	if err := os.WriteFile(plistFile, []byte(plist), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Loaded agent -> launchctl print + bootout + bootstrap with literal label.
+	target := launchdDomain() + "/org.waypoint.runner"
+	if err := restartLaunchd(c); err != nil {
+		t.Fatalf("restartLaunchd (loaded): %v", err)
+	}
+	wantLoaded := []string{"launchctl print " + target, "launchctl bootout " + target, "launchctl print " + target, "launchctl bootstrap " + launchdDomain() + " " + plistFile}
+	if strings.Join(calls, "|") != strings.Join(wantLoaded, "|") {
+		t.Errorf("loaded calls = %v, want %v", calls, wantLoaded)
+	}
+
+	// 3505.2: bootout returns "in progress" while launchd is still unloading
+	// the agent; restart waits for the unload before bootstrapping.
+	calls = nil
+	printLoaded, unloadLag, bootoutErr = true, 2, errors.New("exit 36")
+	if err := restartLaunchd(c); err != nil {
+		t.Fatalf("restartLaunchd (slow unload): %v", err)
+	}
+	wantSlow := []string{"launchctl print " + target, "launchctl bootout " + target, "launchctl print " + target, "launchctl print " + target, "launchctl print " + target, "launchctl bootstrap " + launchdDomain() + " " + plistFile}
+	if strings.Join(calls, "|") != strings.Join(wantSlow, "|") {
+		t.Errorf("slow unload calls = %v, want %v", calls, wantSlow)
+	}
+	unloadLag, bootoutErr = 0, nil
+
+	// Unloaded agent -> launchctl print + bootstrap.
+	calls = nil
+	printLoaded = false
+	if err := restartLaunchd(c); err != nil {
+		t.Fatalf("restartLaunchd (unloaded): %v", err)
+	}
+	wantUnloaded := []string{"launchctl print " + target, "launchctl bootstrap " + launchdDomain() + " " + plistFile}
+	if strings.Join(calls, "|") != strings.Join(wantUnloaded, "|") {
+		t.Errorf("unloaded calls = %v, want %v", calls, wantUnloaded)
+	}
+
+	// Error paths: bootout failure and bootstrap failure.
+	actionErr = errors.New("exit 5")
+	printLoaded = true
+	out.Reset()
+	if err := restartLaunchd(c); err == nil || !strings.Contains(err.Error(), "bootout") {
+		t.Errorf("bootout failure: got %v", err)
+	}
+	if strings.Contains(out.String(), "Restarted the runner") {
+		t.Errorf("printed success despite bootout failure: %q", out.String())
+	}
+	actionErr, unloadLag = nil, -1
+	calls = nil
+	if err := restartLaunchd(c); err == nil || !strings.Contains(err.Error(), "still loaded") {
+		t.Errorf("agent never unloading: got %v", err)
+	}
+	for _, call := range calls {
+		if strings.Contains(call, "bootstrap") {
+			t.Errorf("bootstrapped while the old agent was still loaded: %v", calls)
+		}
+	}
+	actionErr, unloadLag = errors.New("exit 5"), 0
+	printLoaded = false
+	out.Reset()
+	if err := restartLaunchd(c); err == nil || !strings.Contains(err.Error(), "bootstrap") {
+		t.Errorf("bootstrap failure: got %v", err)
+	}
+	actionErr = nil
+
+	// Plist file must never be altered by restart.
+	if got, err := os.ReadFile(plistFile); err != nil || string(got) != plist {
+		t.Errorf("plist was modified by restart")
+	}
+
+	// Connected launchd restart: exercises 2+ running jobs plural warning
+	// ("2 running jobs ... interrupt them.") and stale-heartbeat check (3415.6).
+	e := newEnv(t)
+	me := e.runnerUser("robin")
+	ctx := context.Background()
+	reg := core.RunnerRegistration{Name: "macbox", Hostname: "macbox", OS: "darwin", Arch: "arm64", Version: "test", AllowedDirs: []string{"/srv"}, MaxJobs: 2}
+	r, err := e.svc.RegisterRunner(ctx, me, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := 0.0
+	for range 2 {
+		if _, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("true", "/srv")}); err != nil {
+			t.Fatal(err)
+		}
+		if w, err := e.svc.RunnerPoll(ctx, me, core.RunnerPoll{Runner: r.ID, Wait: &zero}); err != nil || w.Job == nil {
+			t.Fatalf("claim job on macbox: %v %+v", err, w)
+		}
+	}
+	printLoaded = true
+	out.Reset()
+	lc := &cli{dir: e.dir, out: &out}
+	lc.state.Runner = &runnerInstalled{Name: "macbox"}
+	if err := restartLaunchd(lc); err != nil {
+		t.Fatalf("restartLaunchd (connected): %v", err)
+	}
+	if !strings.Contains(out.String(), "Warning: macbox currently has 2 running jobs; restarting will interrupt them.") {
+		t.Errorf("expected plural running-job warning on launchd, got %q", out.String())
+	}
+	if strings.Contains(out.String(), "Online in Waypoint") || !strings.Contains(out.String(), "Not online in Waypoint yet") {
+		t.Errorf("launchd stale heartbeat failed open: %q", out.String())
 	}
 }

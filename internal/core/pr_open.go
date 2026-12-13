@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -214,6 +215,11 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	fctx, cancel := context.WithTimeout(forgePatient(ctx), openPRBudget)
 	defer cancel()
 	existing := s.openFrom(ctx, fctx, pick, in.Head)
+	if existing != 0 {
+		if err := s.refuseChurnShip(ctx, existing); err != nil {
+			return nil, err
+		}
+	}
 	alreadyOpen := existing != 0
 	task := cmp(in.For, in.Issue)
 	detRep, err := s.evalShipDeterministic(ctx, actor, p.ID, pick.Repo, task, in.Head, in.HeadSHA, in.Change, true)
@@ -250,7 +256,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			if err != nil {
 				return nil, err
 			}
-			open, held, notice, err := s.reviewFirstOnce(ctx, actor, p, in, pick.Repo, in.Head, pr.BaseRef, true)
+			open, held, notice, err := s.reviewFirstOnce(ctx, actor, p, in, pick.Repo, in.Head, pr.BaseRef, existing)
 			if err != nil {
 				return nil, err
 			}
@@ -297,7 +303,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if !in.Urgent && s.heldUrgent(ctx, actor, cmp(in.For, in.Issue), in.Head) {
 			in.Urgent, res.UrgentHeld = true, true
 		}
-		open, held, notice, err := s.reviewFirstOnce(ctx, actor, p, in, pick.Repo, in.Head, base, false)
+		open, held, notice, err := s.reviewFirstOnce(ctx, actor, p, in, pick.Repo, in.Head, base, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -362,7 +368,11 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			}
 		}
 		if fp != nil {
-			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn); err != nil {
+			// An unreviewed release is declined as it is recorded, so Merge
+			// automatically can't arm it first; the end of the open declines
+			// it again for a pull request recorded before (WP-1908).
+			unreviewed, _ := s.unreviewedRelease(ctx, in, pick.Repo)
+			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn, unreviewed); err != nil {
 				return nil, err
 			}
 			if !res.Existing {
@@ -441,6 +451,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	var blockRound int64
 	var blockBlocking int
 	var blockReason string
+	quotaHold := false
 	switch {
 	case in.facts != nil && in.facts.capUnarmed != 0:
 		blockRound = in.facts.capUnarmed
@@ -456,14 +467,20 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			if derr := s.declineAutoArmAfter(ctx, actor, existing, 0); derr != nil {
 				s.log.WarnContext(ctx, "decline auto-merge after unarmed pre-PR review hold read error", "pr", existing, "err", derr)
 			}
+		} else if why == quotaSkipArmHold {
+			// The skipped head's hold (audit 4123.4): nothing of the round
+			// is carried, a review gate has no findings of it to take.
+			blockRound, blockReason, quotaHold = rID, why, true
 		} else if rID != 0 && why != "" {
 			blockRound = rID
 			blockBlocking = blk
 			blockReason = why + " (carried to the PR review gate)"
 		}
 	}
-	if blockRound != 0 && blockReason != "" {
-		s.carryAudits(ctx, blockRound, res.Pull.ID, res.Pull.Number)
+	if (blockRound != 0 || quotaHold) && blockReason != "" {
+		if !quotaHold {
+			s.carryAudits(ctx, blockRound, res.Pull.ID, res.Pull.Number)
+		}
 		decidedAt := s.roundDecidedAt(ctx, blockRound)
 		cur, perr := s.prByID(ctx, s.db.R, existing)
 		if perr != nil || !humanArmedAfter(cur, decidedAt) {
@@ -474,6 +491,15 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		}
 		if blockBlocking > 0 {
 			s.notifyCapOpenedOnce(ctx, actor, blockRound, blockBlocking, res.Pull)
+		}
+	} else if unreviewed, why := s.unreviewedRelease(ctx, in, pick.Repo); unreviewed {
+		// Every open of an unreviewed release, not only the one that records
+		// it: a retry finds the pull request already recorded (WP-1908).
+		if res.UnarmedReason == "" {
+			res.UnarmedReason = why
+		}
+		if derr := s.declineAutoArmAfter(ctx, actor, existing, 0); derr != nil {
+			s.log.WarnContext(ctx, "decline auto-merge on an unreviewed release", "pr", existing, "err", derr)
 		}
 	}
 	res.ClaimWarning = s.claimPR(ctx, actor, existing)
@@ -654,9 +680,38 @@ func (s *Service) openOnForge(ctx context.Context, f *Forge, repo, head, base st
 	return nil
 }
 
+// unreviewedRelease says whether in opens a pull request whose pre-PR
+// adversarial review didn't run, which nothing arms on its own (WP-1908):
+// Waypoint's own release of a round that didn't complete, or a ship whose
+// newest pre-PR round a usage limit kept from running (quota_unreviewed,
+// WP-1380). Both paths of a usage limit open alike, unarmed; whether they
+// should arm instead is a person's call (WP-2325). why is for the agent's
+// own ship; Waypoint's release says its own in shipArm.
+func (s *Service) unreviewedRelease(ctx context.Context, in OpenPRInput, repo string) (unarmed bool, why string) {
+	if in.byWaypoint {
+		return in.Review == ShipSkip, ""
+	}
+	var missed string
+	err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(before_pr, '$.quota_unreviewed'), '') FROM work_log
+		WHERE kind = 'review' AND before_pr != '' AND json_valid(before_pr)
+			AND lower(coalesce(json_extract(before_pr, '$.repo'), '')) = lower(?)
+			AND coalesce(json_extract(before_pr, '$.branch'), '') = ?
+		ORDER BY id DESC LIMIT 1`, repo, in.Head).Scan(&missed)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, ""
+	case err != nil:
+		s.log.WarnContext(ctx, "read whether a usage limit kept the branch's review from running", "repo", repo, "branch", in.Head, "err", err)
+		return true, "couldn't read whether a usage limit kept its adversarial review from running; kept unarmed"
+	case missed == "":
+		return false, ""
+	}
+	return true, "its adversarial review didn't run (" + missed + "); a person reviews it and arms or merges it"
+}
+
 // recordOpened stores a pull request just opened and remembers an agent as
-// its author.
-func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int64, f *Forge, repo string, fp *ForgePR, adopted bool, stackedOn int) (int64, error) {
+// its author. unarmed keeps Merge automatically off it.
+func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int64, f *Forge, repo string, fp *ForgePR, adopted bool, stackedOn int, unarmed bool) (int64, error) {
 	pr, err := s.recordPR(ctx, f, repo, fp, true)
 	if err != nil {
 		return 0, err
@@ -691,6 +746,11 @@ func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int6
 			return 0, err
 		}
 	}
+	if unarmed {
+		if err := s.declineAutoArmAfter(ctx, actor, pr.ID, 0); err != nil {
+			return 0, err
+		}
+	}
 	s.afterPRRecorded(ctx, f, pr)
 	return pr.ID, nil
 }
@@ -699,11 +759,11 @@ func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int6
 // same task changed its round in the same moment (ErrConflict): the second
 // read sees where that one left it, so the session never has to run the
 // same command again to find out (WP-1370).
-func (s *Service) reviewFirstOnce(ctx context.Context, actor *Actor, p *Project, in OpenPRInput, repo, head, base string, existing bool) (bool, string, string, error) {
-	open, held, notice, err := s.reviewFirst(ctx, actor, p, in, repo, head, base, existing)
+func (s *Service) reviewFirstOnce(ctx context.Context, actor *Actor, p *Project, in OpenPRInput, repo, head, base string, existingPR int64) (bool, string, string, error) {
+	open, held, notice, err := s.reviewFirst(ctx, actor, p, in, repo, head, base, existingPR)
 	if errors.Is(err, ErrConflict) {
 		*in.facts = shipFacts{holdOnly: in.holdOnly}
-		open, held, notice, err = s.reviewFirst(ctx, actor, p, in, repo, head, base, existing)
+		open, held, notice, err = s.reviewFirst(ctx, actor, p, in, repo, head, base, existingPR)
 	}
 	return open, held, notice, err
 }

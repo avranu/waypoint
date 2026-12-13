@@ -238,7 +238,7 @@ func evalHookNudge(c *cli, in hookEventInput) (harness.Reply, func()) {
 			r = nil
 		}
 		if r != nil && r.kind == "sleep-wait" {
-			r = &nudgeRule{kind: r.kind, text: sleepWaitText(ti.Command, who())}
+			r = &nudgeRule{kind: r.kind, text: sleepWaitTextIn(ti.Command, cwd, who())}
 		}
 	}
 	if r == nil && !refused {

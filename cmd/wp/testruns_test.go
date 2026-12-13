@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
 )
@@ -445,6 +446,7 @@ func TestShipEvidenceText(t *testing.T) {
 		want string
 	}{
 		{shipEvidence{Outcome: "none", Line: none, command: "pytest -q"}, "\n" + none + " (`wp testsum pytest -q` records one)"},
+		{shipEvidence{Outcome: "none", Line: none, command: "pytest -q", timeout: 16 * time.Minute}, "\n" + none + " (`timeout 16m wp testsum pytest -q` records one)"},
 		{shipEvidence{Outcome: "none", Line: none, CITests: true}, ""},
 		{shipEvidence{Outcome: "pass", Line: "Tests on this tree: 3 passed", BenchLines: []string{"Timed"}}, ""},
 		{shipEvidence{Outcome: "fail", Line: "Tests on this tree: 1 failed", Notices: []string{"said pass"}}, "\nNotice: said pass"},

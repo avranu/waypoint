@@ -38,21 +38,21 @@ func TestReviewPromptFencesOutsideText(t *testing.T) {
 	ch := reviewChunk{text: "diff"}
 	for name, build := range map[string]func(text string) string{
 		"title": func(x string) string {
-			return reviewPrompt(&ForgePR{Title: x}, "", "", "", "", "", ch, 1, 1, strategyDiff, nil, 0)
+			return reviewPrompt(&ForgePR{Title: x}, "", "", "", "", "", "", ch, 1, 1, strategyDiff, nil, 0)
 		},
 		"body": func(x string) string {
-			return reviewPrompt(&ForgePR{Title: "t", Body: x}, "", "", "", "", "", ch, 1, 1, strategyDiff, nil, 0)
+			return reviewPrompt(&ForgePR{Title: "t", Body: x}, "", "", "", "", "", "", ch, 1, 1, strategyDiff, nil, 0)
 		},
 		"conversation": func(x string) string {
-			return reviewPrompt(&ForgePR{Title: "t"}, "", "", x, "", "", ch, 1, 1, strategyDiff, nil, 0)
+			return reviewPrompt(&ForgePR{Title: "t"}, "", "", x, "", "", "", ch, 1, 1, strategyDiff, nil, 0)
 		},
 		"intent": func(x string) string {
-			return reviewPrompt(&ForgePR{Title: "t"}, "", "", "", "- WP-1 "+x+"\n", "", ch, 1, 1, strategyDiff, nil, 0)
+			return reviewPrompt(&ForgePR{Title: "t"}, "", "", "", "- WP-1 "+x+"\n", "", "", ch, 1, 1, strategyDiff, nil, 0)
 		},
 		// The rules come from the pull request's head, which may have
 		// written them (WP-1788, audit 1853.4).
 		"rules": func(x string) string {
-			return reviewPrompt(&ForgePR{Title: "t"}, x, "", "", "", "", ch, 1, 1, strategyDiff, nil, 0)
+			return reviewPrompt(&ForgePR{Title: "t"}, x, "", "", "", "", "", ch, 1, 1, strategyDiff, nil, 0)
 		},
 	} {
 		in, out := fenced(build(evil), evil)

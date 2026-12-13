@@ -499,7 +499,10 @@ const claimWait = 500 * time.Millisecond
 // during the download, and the runner, don't start another; due says no to
 // a fresh claim. A process that couldn't be started gives the claim back.
 func (c *cli) claimAutoUpdate(seen string, due func(*updateCheck) bool) {
-	if !due(c.state.Update) {
+	c.stateMu.Lock()
+	ok := due(c.state.Update)
+	c.stateMu.Unlock()
+	if !ok {
 		return
 	}
 	exe, err := selfExe()

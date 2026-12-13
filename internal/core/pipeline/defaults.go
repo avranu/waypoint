@@ -15,6 +15,9 @@ const (
 	defaultHelperModel = "haiku"
 	// DefaultJudgmentModel is the default model for judgment and judge-stage checks.
 	DefaultJudgmentModel = "sonnet"
+	// DefaultCrossFamilyModel is the default model floor for cross-family server-side
+	// transcript judgment checks (WP-1936; matches core.reviewFloorBar).
+	DefaultCrossFamilyModel = "deepseek-v4.1-flash"
 
 	// DefaultLoopMaxRounds matches core's reviewRoundsCap.
 	DefaultLoopMaxRounds = 10
@@ -140,7 +143,8 @@ var (
 // runtime handler in internal/core/review_helpers.go (WP-2068, WP-2077).
 func KnownChecks() []CheckMeta {
 	return []CheckMeta{
-		// Baseline 9 checks (always active unless disabled; expanded_checks=false keeps baseline cost)
+		// Baseline 10 checks (9 Haiku runner panel checks + 1 server-side cross-family
+		// transcript_quality check required by WP-1936; expanded_checks=false keeps baseline cost)
 		{ID: "goals", Label: "Goals & Intent", EveryRound: false, Tier: TierMechanical, DefaultModel: defaultHelperModel,
 			Description: "Checks the change against all active project goals to catch goal conflicts or departures."},
 		{ID: "assumptions", Label: "Untested Assumptions", EveryRound: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
@@ -159,6 +163,9 @@ func KnownChecks() []CheckMeta {
 			DiffTypes: codeOnlyDiffs, Description: "Evaluates agent-made design decisions for maintainability, extensibility, ADRs, and domain boundaries."},
 		{ID: "quality", Label: "Code Quality & Bugs", EveryRound: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
 			DiffTypes: nonDocsDiffs, Description: "Checks for logic errors, off-by-ones, nil/empty cases, dropped errors, resource leaks, and repo rules."},
+		{ID: "transcript_quality", Label: "Transcript Quality & TDD", EveryRound: false, Tier: TierJudgment, DefaultModel: DefaultCrossFamilyModel,
+			DiffTypes: codeAndTestsDiffs, ServerSide: true, CrossFamily: true,
+			Description: "Reads the session transcript on a separate model family (excluding the author's family) to flag missing TDD (red-before-green), deferred Sonnet-sized work, untested assumptions, reasoning gaps, and adopted poor architecture."},
 
 		// Expanded 11 opt-in checks (active when expanded_checks=true via User Settings opt-in or project/repo override)
 		{ID: "security", Label: "Security & Boundaries", EveryRound: true, Expanded: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
@@ -200,6 +207,8 @@ func KnownDeterministicChecks() []DeterministicMeta {
 			Description: "Verifies that passing tests (not empty or failed) were recorded on the shipped commit covering changed code packages."},
 		{ID: "test_coverage_delta", Label: "Test Coverage Delta", DefaultMode: ModeWarn,
 			Description: "Flags new production files or substantial code additions shipped without accompanying test file changes."},
+		{ID: "tdd_transcript", Label: "Transcript TDD Check", DefaultMode: ModeWarn,
+			Description: "Checks the shipping session's archived transcript for a failing test run (red phase) before tests passed when production code changed. Advisory: it warns, and never blocks a ship."},
 	}
 }
 

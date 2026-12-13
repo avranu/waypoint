@@ -292,6 +292,9 @@ func (s *Service) AutopilotTyped(ctx context.Context, a *Actor, step, job int64,
 		if n == 0 {
 			return ErrForbidden
 		}
+		if strings.TrimSpace(cliID) == "" {
+			return recordTypedUnbound(ctx, t, a.ID(), TypedKickoff, text, s.nowMS(), typedKickoffTTL)
+		}
 		sid, err := sessionByCLI(ctx, t, a.ID(), cliID)
 		if err != nil {
 			return err

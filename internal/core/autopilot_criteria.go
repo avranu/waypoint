@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -61,6 +63,7 @@ func (l AutopilotLimits) normalized() AutopilotLimits {
 		}
 	}
 	l.normalizeReviewProfile()
+	l.normalizeAutopilotModel()
 	return l
 }
 
@@ -489,7 +492,15 @@ func (s *Service) autopilotUnderWay(ctx context.Context, q queryer, st *stepRow,
 	if err != nil || len(running) < limit {
 		return "", err
 	}
-	if s.spendGoesOn(ctx, st.userID) {
+	pool := lim.autopilotModelSpec().QuotaPool
+	if st.sessionID != 0 {
+		if sx, serr := scanSession(q.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, st.sessionID), now); serr == nil {
+			pool = sessionQuotaPool(sx)
+		} else if !errors.Is(serr, sql.ErrNoRows) {
+			s.log.WarnContext(ctx, "autopilot: reading the session for its quota pool; checking the model's pool", "step", st.id, "session", st.sessionID, "pool", pool, "err", serr)
+		}
+	}
+	if s.spendGoesOnForPool(ctx, st.userID, pool) {
 		return "", nil
 	}
 	return fmt.Sprintf("%s already under way here (%s) and autopilot runs %d at a time; it starts the next once one finishes",
@@ -566,6 +577,15 @@ func (s *Service) handsOnTasks(ctx context.Context, q queryer, userID, projectID
 // cap.
 func (s *Service) spendGoesOn(ctx context.Context, userID int64) bool {
 	plan, err := s.sweepSpendPlan(ctx, userID)
+	if err != nil {
+		s.log.WarnContext(ctx, "autopilot: the week's-end plan", "user", userID, "err", err)
+		return false
+	}
+	return plan != nil && plan.Wants && plan.Running <= plan.Cap
+}
+
+func (s *Service) spendGoesOnForPool(ctx context.Context, userID int64, pool string) bool {
+	plan, err := s.sweepSpendPlanForPool(ctx, userID, pool)
 	if err != nil {
 		s.log.WarnContext(ctx, "autopilot: the week's-end plan", "user", userID, "err", err)
 		return false

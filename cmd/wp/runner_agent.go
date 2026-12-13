@@ -303,6 +303,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 			return
 		}
 		bg := context.WithoutCancel(ctx)
+		reapWorkdirProcs(work)
 		_, _ = p.git(bg, bare, "worktree", "remove", "--force", work)
 		_ = os.RemoveAll(work)
 		_ = os.Remove(work + ".schema.json")
@@ -430,6 +431,9 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	drvEnv := make(map[string]string, len(drv.env)+1)
 	maps.Copy(drvEnv, drv.env)
 	drvEnv[runnerJobEnv] = "1"
+	if in.ReadOnly {
+		drvEnv[runnerReadJobEnv] = "1"
+	}
 	cmd.Env = append(jobEnv(os.Environ(), drvEnv, drv.keepKeys), p.jobTokenEnv(run, in)...)
 	cmd.Env = append(cmd.Env, clock.env()...)
 	if drv.stdin != "" {
@@ -454,7 +458,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		}}
 		cmd.Stderr = io.MultiWriter(cmd.Stderr, errLines)
 	}
-	runErr := runProc(cmd)
+	runErr := runIsolatedProc(runCtx, cmd)
 	if lw, ok := cmd.Stdout.(*lineWriter); ok {
 		lw.flush()
 	}
@@ -1002,6 +1006,7 @@ func (p *runnerProc) execPatch(ctx context.Context, run *jobRun, in agentJob) ou
 	}
 	defer func() {
 		bg := context.WithoutCancel(ctx)
+		reapWorkdirProcs(work)
 		_, _ = p.git(bg, bare, "worktree", "remove", "--force", work)
 		_ = os.RemoveAll(work)
 		_, _ = p.git(bg, bare, "worktree", "prune")

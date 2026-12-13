@@ -1,14 +1,13 @@
 import type { ReactNode } from 'react'
 import clsx from 'clsx'
-import { Clock, Gauge, Plane, Wallet } from 'lucide-react'
+import { ChevronDown, Clock, Gauge, Layers, Plane, Wallet } from 'lucide-react'
 import { useSetAutopilot } from '@/lib/queries'
-import type { AutopilotLimits, AutopilotMeter } from '@/lib/autopilot'
+import type { AutopilotLimits, AutopilotMeter, AutopilotQuotaPool } from '@/lib/autopilot'
 import { relativeTime } from '@/lib/format'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/misc'
 import { MenuList, Popover, usePopover, type MenuItem } from '@/components/ui/popover'
 import { toastError } from '@/components/ui/toast'
-import { ChevronDown } from 'lucide-react'
 
 const usd = (n: number) => `$${n >= 100 ? n.toFixed(0) : n.toFixed(2)}`
 const pct = (n: number) => `${Math.round(n)}%`
@@ -87,23 +86,33 @@ function Card({
   title,
   tip,
   aside,
+  highlight,
+  testId,
   children,
 }: {
   icon: ReactNode
   title: string
   tip: string
   aside?: ReactNode
+  highlight?: boolean
+  testId?: string
   children: ReactNode
 }) {
   return (
-    <div className="rounded-xl border border-line bg-panel px-3.5 py-3">
+    <div
+      data-testid={testId}
+      className={clsx(
+        'rounded-xl border bg-panel px-3.5 py-3',
+        highlight ? 'border-accent/45' : 'border-line',
+      )}
+    >
       <div className="flex items-center justify-between gap-2">
         <div
           title={tip}
           className="flex min-w-0 cursor-help items-center gap-1.5 text-xs text-muted [&_svg]:size-3.5"
         >
           {icon}
-          <span className="truncate">{title}</span>
+          <span className="truncate font-medium text-fg/85">{title}</span>
         </div>
         {aside}
       </div>
@@ -116,25 +125,60 @@ const Value = ({ children }: { children: ReactNode }) => (
   <span className="text-xl font-semibold tabular-nums">{children}</span>
 )
 
-export function Readings({ meter, limits }: { meter: AutopilotMeter; limits: AutopilotLimits }) {
-  const hourly = limits.max_hourly_usd ?? 0
-  const quotaOff = !!meter.quota_off_until
-  const weekCap = quotaOff ? 0 : (meter.week_cap ?? limits.week_max ?? 0)
-  const fiveCap = quotaOff ? 0 : (meter.five_cap ?? limits.five_hour_max ?? 0)
-  const weekPct = meter.week_percent
-  const even = meter.week_even
-  const aheadLimit = quotaOff ? 0 : (limits.week_ahead ?? 0)
+const warn = 'var(--wp-warn)'
+
+function poolSourceHint(pool: string): string {
+  if (pool.startsWith('antigravity:'))
+    return 'Synced periodically by your runner and Antigravity hooks via agy usage'
+  return 'Reported by Claude Code’s status line while a session runs'
+}
+
+/** Synthesize a single pool when an older server returns no `pools` array. */
+function resolvePools(meter: AutopilotMeter): AutopilotQuotaPool[] {
+  if (meter.pools && meter.pools.length > 0) return meter.pools
+  return [
+    {
+      pool: meter.active_pool || 'claude',
+      label: 'Claude Code',
+      active: true,
+      week_percent: meter.week_percent,
+      week_even: meter.week_even,
+      week_resets_at: meter.week_resets_at,
+      week_cap: meter.week_cap,
+      five_cap: meter.five_cap,
+      five_hour_percent: meter.five_hour_percent,
+      five_hour_resets_at: meter.five_hour_resets_at,
+      quota_sampled_at: meter.quota_sampled_at,
+      quota_unknown: meter.quota_unknown,
+      paused_because: meter.paused_because,
+      quota_held: meter.quota_held,
+    },
+  ]
+}
+
+function PoolCard({
+  pool,
+  limits,
+  quotaOff,
+}: {
+  pool: AutopilotQuotaPool
+  limits: AutopilotLimits
+  quotaOff: boolean
+}) {
+  // Pacing enforces only the active model's pool, so an inactive pool shows no pause threshold.
+  const enforced = !quotaOff && !!pool.active
+  const weekCap = enforced ? (pool.week_cap ?? limits.week_max ?? 0) : 0
+  const fiveCap = enforced ? (pool.five_cap ?? limits.five_hour_max ?? 0) : 0
+  const weekPct = pool.week_percent
+  const even = pool.week_even
+  const aheadLimit = enforced ? (limits.week_ahead ?? 0) : 0
   const ahead = weekPct !== undefined && even !== undefined ? weekPct - even : undefined
   const paceLine = even !== undefined && aheadLimit > 0 ? even + aheadLimit : 0
   const bites = [paceLine, weekCap].filter((n) => n > 0 && n < 100)
   const pauseAt = bites.length ? Math.min(...bites) : 0
-  const warn = 'var(--wp-warn)'
-  // The ceiling holds from its value on, the pace line only past it.
-  const over =
+  const weekOver =
     weekPct !== undefined &&
     ((weekCap > 0 && weekPct >= weekCap) || (paceLine > 0 && weekPct > paceLine))
-  const spendOver = hourly > 0 && meter.hourly_usd >= hourly
-
   const weekPause = [
     paceLine > 0 &&
       paceLine < 100 &&
@@ -156,117 +200,101 @@ export function Readings({ meter, limits }: { meter: AutopilotMeter; limits: Aut
       tip: `Pauses at ${pct(pauseAt)}: ${weekPause.join(', or ')}, whichever comes first`,
     })
 
-  const fiveShown = meter.five_hour_percent !== undefined
-  const fiveNone =
-    'No five-hour reading: Claude Code’s status line posts one while a session runs, and none has come since the window last reset'
+  const fiveShown = pool.five_hour_percent !== undefined
+  const fiveOver = fiveShown && fiveCap > 0 && pool.five_hour_percent! >= fiveCap
+
   return (
-    <section aria-label="Readings" className="space-y-2">
-      <PauseBanner meter={meter} />
-      <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
-        <Card
-          icon={<Wallet />}
-          title="Last hour"
-          tip="Spend at list price, all your sessions, over the last 60 minutes"
-        >
-          <div className="mt-0.5 flex items-baseline gap-2">
-            <Value>{usd(meter.hourly_usd)}</Value>
-            {hourly <= 0 && <Badge title="No hourly limit set">no limit</Badge>}
-          </div>
-          {hourly > 0 && (
-            <MeterBar
-              label="Spend in the last hour"
-              fraction={meter.hourly_usd / hourly}
-              color={spendOver ? warn : 'var(--wp-accent)'}
-              maxLabel={usd(hourly)}
-              maxTip={`Hourly spend limit: autopilot pauses when the last hour reaches ${usd(hourly)}`}
-            />
+    <Card
+      icon={<Gauge />}
+      title={pool.label}
+      tip={`${pool.label} subscription quota. ${poolSourceHint(pool.pool)}.`}
+      highlight={pool.active}
+      testId={`quota-pool-${pool.pool}`}
+      aside={
+        <span className="flex shrink-0 items-center gap-1.5">
+          {pool.active && (
+            <Badge
+              color="var(--wp-accent)"
+              title="Autopilot’s selected model uses this quota pool and pauses on its limits"
+            >
+              active
+            </Badge>
           )}
-        </Card>
-
-        {weekPct !== undefined ? (
-          <Card
-            icon={<Gauge />}
-            title="Week’s quota"
-            tip="How much of this week’s Claude quota you have used"
-            aside={
-              <span className="flex items-center gap-1.5">
-                {quotaOff && (
-                  <Badge title="You turned the quota limits off for a while">limits off</Badge>
-                )}
+          {quotaOff && (
+            <Badge title="You turned the quota limits off for a while">limits off</Badge>
+          )}
+        </span>
+      }
+    >
+      <div className="mt-2 grid gap-3 sm:grid-cols-2">
+        <div className="min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs text-subtle">
+            <span>Week’s quota</span>
+            {pool.week_resets_at && (
+              <span title={`Resets ${relativeTime(pool.week_resets_at)}`}>
+                ↻ {relativeTime(pool.week_resets_at)}
               </span>
-            }
-          >
-            <div className="mt-0.5 flex items-baseline gap-2">
-              <Value>{pct(weekPct)}</Value>
-              {ahead !== undefined && Math.abs(ahead) >= 0.5 && (
-                <Badge
-                  color={over ? warn : ahead > 0 ? undefined : 'var(--wp-ok)'}
-                  title={`${Math.abs(Math.round(ahead))} points ${ahead > 0 ? 'ahead of' : 'behind'} an even pace (${pct(even ?? 0)})`}
-                >
-                  {Math.abs(Math.round(ahead))} pts {ahead > 0 ? 'over' : 'under'} pace
-                </Badge>
-              )}
-            </div>
-            <MeterBar
-              label="Week’s quota used"
-              fraction={weekPct / 100}
-              color={over ? warn : 'var(--wp-accent)'}
-              marks={weekMarks}
-              maxLabel="100%"
-              maxTip="The week’s whole quota"
-            />
-            {pauseAt > 0 && (
-              <div
-                title={`Autopilot pauses when use passes ${weekPause.join(', or ')}: whichever comes first`}
-                className="mt-0.5 flex cursor-help items-center gap-1 text-xs text-muted"
-              >
-                <Plane className="size-3 text-warn" />
-                Pauses at {pct(pauseAt)}
-              </div>
             )}
-          </Card>
-        ) : (
-          <Card
-            icon={<Gauge />}
-            title="Week’s quota"
-            tip="Quota limits wait for a reading from Claude Code’s status line"
-          >
-            <div title="No recent quota reading: limits wait for one from Claude Code’s status line">
-              <Value>–</Value>
-            </div>
-          </Card>
-        )}
-
-        <Card
-          icon={<Clock />}
-          title="Five hours"
-          tip="Use of the five-hour quota window"
-          aside={
-            fiveShown &&
-            meter.five_hour_resets_at && (
-              <span
-                className="text-xs text-subtle"
-                title={`The window resets ${relativeTime(meter.five_hour_resets_at)}`}
-              >
-                ↻ {relativeTime(meter.five_hour_resets_at)}
-              </span>
-            )
-          }
-        >
-          {fiveShown ? (
+          </div>
+          {weekPct !== undefined ? (
             <>
-              <div className="mt-0.5 flex items-baseline gap-2">
-                <Value>{pct(meter.five_hour_percent!)}</Value>
-                {quotaOff && (
-                  <Badge title="You turned the quota limits off for a while">limits off</Badge>
+              <div className="mt-0.5 flex flex-wrap items-baseline gap-1.5">
+                <Value>{pct(weekPct)}</Value>
+                {ahead !== undefined && Math.abs(ahead) >= 0.5 && (
+                  <Badge
+                    color={weekOver ? warn : ahead > 0 ? undefined : 'var(--wp-ok)'}
+                    title={`${Math.abs(Math.round(ahead))} points ${ahead > 0 ? 'ahead of' : 'behind'} an even pace (${pct(even ?? 0)})`}
+                  >
+                    {Math.abs(Math.round(ahead))} pts {ahead > 0 ? 'over' : 'under'}
+                  </Badge>
                 )}
               </div>
               <MeterBar
-                label="Five-hour window used"
-                fraction={meter.five_hour_percent! / 100}
-                color={
-                  fiveCap > 0 && meter.five_hour_percent! >= fiveCap ? warn : 'var(--wp-accent)'
-                }
+                label={`${pool.label} week’s quota used`}
+                fraction={weekPct / 100}
+                color={weekOver ? warn : 'var(--wp-accent)'}
+                marks={weekMarks}
+                maxLabel="100%"
+                maxTip="The week’s whole quota"
+              />
+              {pauseAt > 0 && (
+                <div
+                  title={`Autopilot pauses when use passes ${weekPause.join(', or ')}: whichever comes first`}
+                  className="mt-0.5 flex cursor-help items-center gap-1 text-xs text-muted"
+                >
+                  <Plane className="size-3 text-warn" />
+                  Pauses at {pct(pauseAt)}
+                </div>
+              )}
+            </>
+          ) : (
+            <div title={poolSourceHint(pool.pool)} className="mt-1 cursor-help">
+              <span className="text-sm text-muted">No reading yet</span>
+            </div>
+          )}
+        </div>
+
+        <div className="min-w-0">
+          <div className="flex items-center justify-between gap-2 text-xs text-subtle">
+            <span className="inline-flex items-center gap-1">
+              <Clock className="size-3" />
+              Five hours
+            </span>
+            {fiveShown && pool.five_hour_resets_at && (
+              <span title={`The window resets ${relativeTime(pool.five_hour_resets_at)}`}>
+                ↻ {relativeTime(pool.five_hour_resets_at)}
+              </span>
+            )}
+          </div>
+          {fiveShown ? (
+            <>
+              <div className="mt-0.5 flex items-baseline gap-2">
+                <Value>{pct(pool.five_hour_percent!)}</Value>
+              </div>
+              <MeterBar
+                label={`${pool.label} five-hour window used`}
+                fraction={pool.five_hour_percent! / 100}
+                color={fiveOver ? warn : 'var(--wp-accent)'}
                 marks={
                   fiveCap > 0 && fiveCap < 100
                     ? [
@@ -283,11 +311,121 @@ export function Readings({ meter, limits }: { meter: AutopilotMeter; limits: Aut
               />
             </>
           ) : (
-            <div title={fiveNone} className="mt-0.5 cursor-help">
+            <div title={poolSourceHint(pool.pool)} className="mt-1 cursor-help">
               <span className="text-sm text-muted">No reading yet</span>
             </div>
           )}
+        </div>
+      </div>
+    </Card>
+  )
+}
+
+export function Readings({ meter, limits }: { meter: AutopilotMeter; limits: AutopilotLimits }) {
+  const hourly = limits.max_hourly_usd ?? 0
+  const quotaOff = !!meter.quota_off_until
+  const spendOver = hourly > 0 && meter.hourly_usd >= hourly
+  const pools = resolvePools(meter)
+
+  const combinedPct = meter.combined_week_percent
+  const combinedEven = meter.combined_week_even
+  const combinedCount = meter.combined_pool_count ?? 0
+  const combinedAhead =
+    combinedPct !== undefined && combinedEven !== undefined ? combinedPct - combinedEven : undefined
+  const combinedAheadLimit = quotaOff ? 0 : (limits.week_ahead ?? 0)
+  const combinedOver =
+    combinedAhead !== undefined && combinedAheadLimit > 0 && combinedAhead > combinedAheadLimit
+  const combinedMarks: BarMark[] = []
+  if (combinedEven !== undefined)
+    combinedMarks.push({
+      at: combinedEven / 100,
+      tone: 'pace',
+      tip: `Combined even pace ${pct(combinedEven)}${combinedAhead === undefined ? '' : `: ${Math.abs(Math.round(combinedAhead)) < 1 ? 'right on it' : `${Math.abs(Math.round(combinedAhead))} points ${combinedAhead > 0 ? 'ahead' : 'behind'}`}`}`,
+    })
+  const readingPools = pools.filter((p) => p.week_percent !== undefined)
+
+  return (
+    <section aria-label="Readings" className="space-y-2">
+      <PauseBanner meter={meter} />
+      <div className="grid gap-2 sm:grid-cols-2">
+        <Card
+          icon={<Wallet />}
+          title="Last hour"
+          tip="Spend at list price across all your sessions (Claude Code and Antigravity/Gemini) over the last 60 minutes"
+        >
+          <div className="mt-0.5 flex items-baseline gap-2">
+            <Value>{usd(meter.hourly_usd)}</Value>
+            {hourly <= 0 && <Badge title="No hourly limit set">no limit</Badge>}
+          </div>
+          {hourly > 0 && (
+            <MeterBar
+              label="Spend in the last hour"
+              fraction={meter.hourly_usd / hourly}
+              color={spendOver ? warn : 'var(--wp-accent)'}
+              maxLabel={usd(hourly)}
+              maxTip={`Hourly spend limit: autopilot pauses when the last hour reaches ${usd(hourly)}`}
+            />
+          )}
         </Card>
+
+        <Card
+          icon={<Layers />}
+          title={
+            combinedCount >= 2 ? `Combined weekly pace (${combinedCount} pools)` : 'Weekly pace'
+          }
+          tip="Combined weekly quota utilization and even pace across every subscription pool with a fresh reading (Claude Code and Antigravity/Gemini)"
+          testId="combined-quota-card"
+          aside={
+            readingPools.length > 0 && (
+              <span className="truncate text-xs text-subtle">
+                {readingPools
+                  .map(
+                    (p) =>
+                      `${p.pool === 'claude' ? 'Claude' : p.pool === 'antigravity:gemini' ? 'Gemini' : p.label} ${pct(p.week_percent!)}`,
+                  )
+                  .join(' · ')}
+              </span>
+            )
+          }
+        >
+          {combinedPct !== undefined ? (
+            <>
+              <div className="mt-0.5 flex flex-wrap items-baseline gap-2">
+                <Value>{pct(combinedPct)}</Value>
+                {combinedAhead !== undefined && Math.abs(combinedAhead) >= 0.5 && (
+                  <Badge
+                    color={combinedOver ? warn : combinedAhead > 0 ? undefined : 'var(--wp-ok)'}
+                    title={`${Math.abs(Math.round(combinedAhead))} points ${combinedAhead > 0 ? 'ahead of' : 'behind'} combined even pace (${pct(combinedEven ?? 0)})`}
+                  >
+                    {Math.abs(Math.round(combinedAhead))} pts {combinedAhead > 0 ? 'over' : 'under'}{' '}
+                    pace
+                  </Badge>
+                )}
+              </div>
+              <MeterBar
+                label="Combined weekly quota used"
+                fraction={combinedPct / 100}
+                color={combinedOver ? warn : 'var(--wp-accent)'}
+                marks={combinedMarks}
+                maxLabel="100%"
+                maxTip="Combined capacity across active quota pools"
+              />
+            </>
+          ) : (
+            <div
+              title="No recent quota reading: waiting for one from Claude Code’s status line or agy usage"
+              className="mt-0.5 cursor-help"
+            >
+              <Value>–</Value>
+            </div>
+          )}
+        </Card>
+      </div>
+
+      <div className={clsx('grid gap-2', pools.length > 1 && 'lg:grid-cols-2')}>
+        {pools.map((pool) => (
+          <PoolCard key={pool.pool} pool={pool} limits={limits} quotaOff={quotaOff} />
+        ))}
       </div>
     </section>
   )

@@ -491,6 +491,7 @@ func TestPreTaskAudit2455NoPrepTimeoutAndRevokeWarning(t *testing.T) {
 
 // TestPreTaskAudit2455PrepSectionStackNoteAndSetupPreservesTrust proves 2455.6, 2455.7, and 2455.12.
 func TestPreTaskAudit2455PrepSectionStackNoteAndSetupPreservesTrust(t *testing.T) {
+	t.Setenv("WP_NO_BRIEF", "")
 	// 2455.6: prepSection and showPrep preserve prior notes while a refresh is pending or failed.
 	for _, st := range []string{"pending", "failed"} {
 		state := st

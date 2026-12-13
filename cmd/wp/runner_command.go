@@ -166,9 +166,23 @@ func (p *runnerProc) execCommand(ctx context.Context, run *jobRun, in commandJob
 	return finishProcess(ctx, run, cmd, "command")
 }
 
-// finishProcess starts cmd and turns how it ended into an outcome, with the
-// exit code and the end of the output.
+// finishProcess starts cmd in an isolated job scope when available, reaps its
+// process group, scope, and tagged descendants on exit (normal or cancelled),
+// and turns how it ended into an outcome, with the exit code and the end of
+// the output (WP-2245).
 func finishProcess(ctx context.Context, run *jobRun, cmd *exec.Cmd, what string) outcome {
+	started, err := startAndWaitIsolated(ctx, cmd)
+	if !started {
+		return failed("can't start the %s: %v", what, err)
+	}
+	return processOutcome(ctx, run, cmd, err, what)
+}
+
+// finishDetachedProcess is finishProcess for a launcher that intentionally
+// leaves a background process running after normal exit (such as claude --bg):
+// cancellation still kills its process group via killOnCancel/procExited, while
+// normal exit leaves the launched session alive.
+func finishDetachedProcess(ctx context.Context, run *jobRun, cmd *exec.Cmd, what string) outcome {
 	if err := cmd.Start(); err != nil {
 		return failed("can't start the %s: %v", what, err)
 	}
@@ -177,14 +191,24 @@ func finishProcess(ctx context.Context, run *jobRun, cmd *exec.Cmd, what string)
 	return processOutcome(ctx, run, cmd, err, what)
 }
 
-// runProc is cmd.Run for a procCommand: when it ends, a cancelled command's
-// delayed kill is settled.
+// runIsolatedProc starts and waits for cmd with transient scope isolation (on
+// Linux when systemd-run is available) and reaps its process group, scope, and
+// tagged descendants on exit (WP-2245).
+func runIsolatedProc(ctx context.Context, cmd *exec.Cmd) error {
+	_, err := startAndWaitIsolated(ctx, cmd)
+	return err
+}
+
+// runProc is cmd.Run for a procCommand: when it ends (normally or cancelled),
+// any delayed cancel kill is settled and stragglers in its process group are
+// reaped (WP-2245).
 func runProc(cmd *exec.Cmd) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
 	err := cmd.Wait()
 	procExited(cmd)
+	killGroup(cmd)
 	return err
 }
 

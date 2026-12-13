@@ -39,18 +39,23 @@ func dsn(path string, readOnly bool) string {
 
 func dsnMode(path string, readOnly, testMode bool) string {
 	q := url.Values{}
-	pragmas := []string{
-		"journal_mode(WAL)",
-		"busy_timeout(10000)",
-		"foreign_keys(1)",
-		"temp_store(MEMORY)",
+	var pragmas []string
+	if !readOnly {
+		pragmas = append(pragmas, "journal_mode(WAL)", "foreign_keys(1)")
 	}
+	pragmas = append(pragmas, "busy_timeout(10000)", "temp_store(MEMORY)")
 	if testMode {
 		// Temp-dir test databases need no crash durability and open thousands
 		// of times per CI run; smaller cache and no mmap keep RSS bounded.
-		pragmas = append(pragmas, "synchronous(OFF)", "cache_size(-4000)")
+		if !readOnly {
+			pragmas = append(pragmas, "synchronous(OFF)")
+		}
+		pragmas = append(pragmas, "cache_size(-4000)")
 	} else {
-		pragmas = append(pragmas, "synchronous(NORMAL)", "cache_size(-32000)", "mmap_size(268435456)")
+		if !readOnly {
+			pragmas = append(pragmas, "synchronous(NORMAL)")
+		}
+		pragmas = append(pragmas, "cache_size(-32000)", "mmap_size(268435456)")
 	}
 	for _, p := range pragmas {
 		q.Add("_pragma", p)
@@ -96,9 +101,9 @@ func open(ctx context.Context, path string, runMigrate, testMode bool) (*DB, err
 	}
 	r := openPool(dsnMode(path, true, testMode), "read", mon)
 	if testMode {
-		// Nested readers (e.g. usageSessionMetaN) hold two read connections at
-		// once; keep 4 open and idle so tests don't deadlock or churn schema
-		// re-parses while staying smaller than NumCPU pools.
+		// Nested readers (e.g. usageSessionMetaN, scanAssistant) hold two read
+		// connections at once; keep 4 open and idle so concurrent nested readers
+		// never deadlock while staying smaller than NumCPU pools.
 		r.SetMaxOpenConns(4)
 		r.SetMaxIdleConns(4)
 	} else {

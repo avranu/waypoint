@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -238,7 +239,25 @@ func TestTranscriptCoreGuards(t *testing.T) {
 		t.Errorf("over the compressed cap: %v", err)
 	}
 	huge := in
-	huge.Gzip = tgz(t, strings.Repeat("a", TranscriptMaxPiece)+"\n")
+	// Build a valid >TranscriptMaxPiece multi-member gzip stream by compressing
+	// one 1 MiB chunk and concatenating it instead of compressing 64 MiB from scratch.
+	var chunk bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&chunk, gzip.BestSpeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := zw.Write(bytes.Repeat([]byte("a"), 1<<20)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var hugeBuf bytes.Buffer
+	for range TranscriptMaxPiece >> 20 {
+		hugeBuf.Write(chunk.Bytes())
+	}
+	hugeBuf.Write(tgz(t, "\n"))
+	huge.Gzip = hugeBuf.Bytes()
 	if _, err := e.s.IngestTranscript(e.ctx, e.admin, huge); !IsInvalid(err) || !strings.Contains(err.Error(), "uncompressed") {
 		t.Errorf("over the uncompressed cap: %v", err)
 	}

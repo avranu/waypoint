@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -771,5 +774,84 @@ func TestDriftWeekCapCountsRecordedFlags(t *testing.T) {
 	}
 	if len(got) != driftWeekFlags || !got["one"] || !got["two"] || !got["three"] {
 		t.Fatalf("recorded: %v", got)
+	}
+}
+
+// When the gateway's first route model returns bad_output (JSON lacking "kind")
+// during a goal drift check, the check excludes that model and succeeds on the
+// next model on the route without dropping real drift (WP-2243).
+func TestDriftCheckRecoversFromBadOutputOnGatewayRoute(t *testing.T) {
+	de := newDriftEnv(t)
+	var mu sync.Mutex
+	var driftCalls int
+	var gotSystem string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Exclude  []string `json:"exclude"`
+			Messages []struct {
+				Role, Content string
+			} `json:"messages"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		var sys, user string
+		for _, m := range body.Messages {
+			switch m.Role {
+			case "system":
+				sys = m.Content
+			case "user":
+				user = m.Content
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if !strings.HasPrefix(user, "Check pull request") {
+			w.Header().Set(servedModelHeader, "claude-subscription/claude-haiku-5-5")
+			_, _ = w.Write([]byte(`{"model":"claude-subscription/claude-haiku-5-5","choices":[{"message":{"content":"{\"flags\":[],\"reason\":\"\"}"}}]}`))
+			return
+		}
+		mu.Lock()
+		driftCalls++
+		gotSystem = sys
+		mu.Unlock()
+		if !slices.Contains(body.Exclude, "claude-subscription/claude-haiku-5-5") {
+			w.Header().Set(servedModelHeader, "claude-subscription/claude-haiku-5-5")
+			_, _ = w.Write([]byte(`{"model":"claude-subscription/claude-haiku-5-5","choices":[{"message":{"content":"{\"goal\":0,\"reason\":\"\"}"}}]}`))
+			return
+		}
+		w.Header().Set(servedModelHeader, "anthropic-credits/claude-haiku-5-5")
+		_, _ = w.Write([]byte(`{"model":"anthropic-credits/claude-haiku-5-5","choices":[{"message":{"content":"{\"kind\":\"contradicts\",\"goal\":1,\"reason\":\"Sends usage telemetry to an external service.\"}"}}]}`))
+	}))
+	defer srv.Close()
+
+	// Create goal and issue while driftLLM is active, then switch to the gateway
+	// with a single "free" route on task_safety (matching production).
+	de.goal(de.admin, de.p.Key, "Everything stays on your own server")
+	task := de.issue(de.agent, IssueInput{Project: de.p.Key, Title: "Send telemetry to cloud"})
+	pr := de.agentPR(12, "Send telemetry to cloud", task)
+	de.s.Wait()
+
+	de.s.LLM = gatewayClient()
+	if err := de.s.EnsureLLMGateway(de.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: []string{GatewayRoutes, GatewayFallbacks, GatewayExclude}}); err != nil {
+		t.Fatal(err)
+	}
+	gwID := de.s.gatewayID(de.ctx)
+	if err := de.s.SetAITask(de.ctx, de.admin, "task_safety", gwID, gatewayFreeRoute, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	de.settleCheck(pr)
+	if de.verdict(pr.ID) != driftFlag {
+		t.Fatalf("verdict = %q, want %q", de.verdict(pr.ID), driftFlag)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if driftCalls != 2 {
+		t.Fatalf("drift gateway calls = %d, want 2", driftCalls)
+	}
+	if !strings.Contains(gotSystem, `Set "kind" to one of:`) || !strings.Contains(gotSystem, `{"kind": "none", "goal": 0, "reason": ""}`) {
+		t.Errorf("driftSystem does not explicitly specify JSON shape: %s", gotSystem)
+	}
+	flags := de.goals(de.admin, de.p.Key).DriftFlags
+	if len(flags) != 1 || flags[0].Kind != DriftContradicts || flags[0].Model != "LLM gateway · anthropic-credits/claude-haiku-5-5" {
+		t.Fatalf("flags = %+v", flags)
 	}
 }

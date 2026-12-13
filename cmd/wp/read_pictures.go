@@ -18,6 +18,10 @@ const (
 	// runnerReadOnlyEnv marks a runner's read job on a CLI whose own flags
 	// don't stop writes (antigravityDriver): wp's guard hook refuses them.
 	runnerReadOnlyEnv = "WAYPOINT_RUNNER_READ_ONLY"
+	// runnerReadJobEnv marks every runner job with read permission, whatever
+	// its CLI: its Stop hook says the turn is read-only. Unlike
+	// runnerReadOnlyEnv it changes nothing the guard hook allows.
+	runnerReadJobEnv = "WAYPOINT_RUNNER_READ_JOB"
 )
 
 // pictureReadAllowed: path is an image file of the user's that the session

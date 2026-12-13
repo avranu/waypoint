@@ -16,6 +16,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
+	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 )
 
 const (
@@ -359,6 +360,7 @@ type AuditInput struct {
 	weakest                  string
 	targetFamily             string
 	noOpenLLMsFeedback       bool
+	minCreatedAt             int64 // internal: floor for created_at so verifying audits queued immediately after a fixed mark are strictly newer than decided_at (WP-2274)
 	reviewText, roundContext string
 	claims                   string
 	helpers                  *AuditHelpers
@@ -462,6 +464,7 @@ type preparedAudit struct {
 	authorModel        string
 	targetFamily       string
 	noOpenLLMsFeedback bool
+	minCreatedAt       int64
 }
 
 // RequestAudit records an audit and sets it going on the runner of whoever
@@ -703,6 +706,14 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		if in.ledger != "" {
 			prContext += "\n\n" + in.ledger
 		}
+		if known != nil && in.purpose == "" {
+			if ch := s.prChurnStatus(ctx, known); ch != nil && ch.Report.Tripped {
+				if sec := prchurn.RenderReviewerSection(ch.Report, nil); sec != "" {
+					// fenced as the review prompt fences it: it quotes paths and regexes from review comments and diffs
+					prContext += "\n" + strings.TrimRight(fmt.Sprintf(promptChurn, untrusted(sec)), "\n")
+				}
+			}
+		}
 	case "branch":
 		a.Ref, a.Base = strings.TrimSpace(in.Ref), strings.TrimSpace(in.Base)
 		if a.Base == "" || a.Ref == "" {
@@ -819,7 +830,7 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		projectID: p.ID, forgeID: repo.Forge.ID, owner: owner, by: by, agent: agent, via: via,
 		auto: auto, session: session, blocking: in.Blocking, requestKey: in.requestKey, prID: prID, pr: known,
 		audit: a, modelsJSON: string(models), sinceAt: sinceAt, authorModel: excerpt(strings.TrimSpace(in.authorModel), 100),
-		targetFamily: strings.ToLower(strings.TrimSpace(in.targetFamily)), noOpenLLMsFeedback: in.noOpenLLMsFeedback,
+		targetFamily: strings.ToLower(strings.TrimSpace(in.targetFamily)), noOpenLLMsFeedback: in.noOpenLLMsFeedback, minCreatedAt: in.minCreatedAt,
 	}, nil, nil
 }
 
@@ -829,13 +840,14 @@ func (s *Service) insertAuditTx(ctx context.Context, t *tx, prep *preparedAudit)
 	if prep.requestKey != "" {
 		key = prep.requestKey
 	}
+	createdAt := max(s.nowMS(), prep.minCreatedAt)
 	var id int64
 	if err := t.QueryRowContext(ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, pr_id, pr_number, title, instructions, prompt, models,
 		post_comment, fix, owner_id, requested_by, requested_agent, requested_via, automation_id, session_id, blocking, request_key, created_at,
 		since_spec, since_at, focus, paths, exclude, min_severity, max_findings, purpose, author_model, weakest, helpers, over_ref, target_family, no_openllms_feedback)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,coalesce(?, ''),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
 		prep.projectID, prep.forgeID, a.Repo, a.Target, a.Ref, a.Base, prep.prID, a.PRNumber, a.Title, a.Instructions, a.prompt, prep.modelsJSON,
-		a.PostComment, a.Fix, prep.owner, prep.by, prep.agent, prep.via, prep.auto, prep.session, prep.blocking, key, s.nowMS(),
+		a.PostComment, a.Fix, prep.owner, prep.by, prep.agent, prep.via, prep.auto, prep.session, prep.blocking, key, createdAt,
 		a.Since, prep.sinceAt, jsonList(a.Focus), jsonList(a.Paths), jsonList(a.Exclude), a.MinSeverity, a.MaxFindings, a.Purpose, prep.authorModel, a.Weakest, helpersJSON(a.Helpers), a.overRef, prep.targetFamily, prep.noOpenLLMsFeedback).Scan(&id); err != nil {
 		return 0, err
 	}
@@ -1408,8 +1420,23 @@ func (s *Service) auditJobFinished(ctx context.Context, e *Event) {
 // settleAudit reads a finished job into its audit: the findings, or the
 // next model to try, or a retry later, or the end.
 func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
+	s.settleAuditMode(ctx, id, jobID, true)
+}
+
+func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTranscriptReview bool) {
 	unlock := s.auditLocks.lock(id)
-	defer unlock()
+	locked := true
+	defer func() {
+		if locked {
+			unlock()
+		}
+	}()
+	// If another goroutine is currently executing the unlocked transcript
+	// review for this exact audit, let it finish settling instead of racing
+	// ahead and closing the audit without its transcript findings (3780.2).
+	if _, settling := s.auditSettlingTranscript.Load(id); settling {
+		return
+	}
 	a, err := s.auditRow(ctx, id)
 	if err != nil || a.Status != AuditRunning || a.JobID == nil || *a.JobID != jobID {
 		return
@@ -1452,6 +1479,52 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 		found, err := doneAuditAnswer(j.Result, a.HelperRuns)
 		a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
 		if err == nil {
+			mainRaised := found.raised
+			if allowTranscriptReview {
+				if prep, release := s.prepareTranscriptQualityReview(ctx, a); prep != nil {
+					// Two guards, each up for as long as what it guards. The
+					// round's in-flight guard stays up until this settle returns,
+					// past endAudit recording the review's run, so no sibling
+					// audit of the round runs the review again before the run is
+					// recorded (4018.2). This audit's settling marker stays up
+					// until its lock is held again, so concurrent CheckAudits /
+					// event callers don't end it without its transcript findings
+					// (3780.2, 3987.3); only a panic drops it unlocked.
+					defer release()
+					s.auditSettlingTranscript.Store(id, struct{}{})
+					var trOut *transcriptReviewOutcome
+					func() {
+						reviewed := false
+						defer func() {
+							if !reviewed {
+								s.auditSettlingTranscript.Delete(id)
+							}
+						}()
+						unlock()
+						locked = false
+						trOut = s.executeTranscriptQualityReview(ctx, prep)
+						reviewed = true
+					}()
+					if h := s.transcriptReviewWindow; h != nil {
+						h(id, false)
+					}
+					unlock = s.auditLocks.lock(id)
+					locked = true
+					s.auditSettlingTranscript.Delete(id)
+					if h := s.transcriptReviewWindow; h != nil {
+						h(id, true)
+					}
+					cur, cerr := s.auditRow(ctx, id)
+					if cerr != nil || cur.Status != AuditRunning || cur.JobID == nil || *cur.JobID != jobID {
+						return
+					}
+					a = cur
+					a.readRange(j.Result)
+					a.HelperRuns = helperRunsOf(j.Result)
+					a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
+					mergeTranscriptQualityOutcome(a, found, trOut)
+				}
+			}
 			raised := found.raised
 			att.Outcome = "answered"
 			a.Attempts = append(a.Attempts, att)
@@ -1463,7 +1536,7 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 			found.Summary = summaryWithNote(found.Summary, found.keepNote(a, raised))
 			a.Model, a.Summary = auditModelName(m), found.Summary
 			if m.CLI == GatewayCLI {
-				a.Model = s.gatewayAuditAnswered(ctx, jobID, m, raised)
+				a.Model = s.gatewayAuditAnswered(ctx, jobID, m, mainRaised)
 			}
 			if t, ok := j.Result["tokens"].(map[string]any); ok {
 				a.Tokens = t

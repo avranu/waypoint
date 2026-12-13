@@ -144,8 +144,14 @@ func (s *Service) checkWatch(ctx context.Context, t *tx, actor *Actor, sess *Age
 		if sess == nil || sess.Machine == "" || sess.Cwd == "" {
 			return nil, invalid("cmd-ok runs on the machine of the request's session; this request has none")
 		}
+		dir, err := s.commandDir(ctx, actor.ID(), sess.Machine, sess.Cwd, sess.Repo)
+		if errors.Is(err, ErrNoRunner) {
+			return nil, invalid("%s", noRunnerMessage(sess.Machine, false))
+		} else if err != nil {
+			return nil, err
+		}
 		w.every = clampEvery(every, watchCmdEvery, watchMinCmdEvery)
-		w.machine, w.dir, w.runBy = sess.Machine, sess.Cwd, actor.ID()
+		w.machine, w.dir, w.runBy = sess.Machine, dir, actor.ID()
 	default:
 		return nil, invalid("a condition is one of %s", strings.Join(WatchKinds, ", "))
 	}

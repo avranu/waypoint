@@ -387,6 +387,19 @@ func (s *Service) reviewHolds(ctx context.Context, pr *PullRequest, settle bool,
 				r.wake = until
 			}
 		}
+		// Review churn holds an armed merge until an architectural diagnosis
+		// is recorded (WP-2232). It is a hold like the others, so the babysit,
+		// the merge line and merge_holds all see it, and recording the
+		// diagnosis wakes the merge (onPRChurnEvent). It is read last, only
+		// when nothing else holds the head: it reads the pull request's whole
+		// review and push history.
+		if len(reasons) == 0 {
+			if held, err := s.churnHeld(ctx, pr); err != nil {
+				unread("read whether a pull request is under a churn hold", "whether it is under a churn hold couldn't be read", err)
+			} else if held {
+				no("%s", churnHoldReason(pr.Number))
+			}
+		}
 	}
 	return reasons, nil
 }
@@ -640,6 +653,9 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 		if err := s.refuseDiagnoseMerge(ctx, pr); err != nil {
 			return nil, err
 		}
+		if err := s.refuseChurnMerge(ctx, actor, pr); err != nil {
+			return nil, err
+		}
 	}
 	warning := s.prClaimWarning(ctx, actor, pr.ID)
 	var notice string
@@ -666,12 +682,30 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 			return nil, errPROutside(pr)
 		}
 		if actor.IsAgent() {
-			if _, _, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
+			if roundID, blk, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
 				return nil, cerr
 			} else if why != "" {
+				reason := why + ": a person reviews and arms or merges it"
+				// A quota-skipped head's hold has no post-fix check for a
+				// verifying audit to satisfy (audit 4123.4).
+				if blk == 0 && why != quotaSkipArmHold {
+					disputed := true // fail closed: skip the follow-up unless the dispute guard evaluated cleanly
+					if checks, chkErr := s.allRoundCheckIDs(ctx, s.db.R, roundID, false); chkErr == nil {
+						if d, derr := s.hasAgentDisputedCriticalHigh(ctx, checks); derr == nil {
+							disputed = d
+						}
+					}
+					if !disputed {
+						if st := s.ensureVerifyingFollowUpAuditState(ctx, pr); st.waiting {
+							reason = why + ": a verifying follow-up audit is queued/running on the post-fix commit; retry once it finishes, or a person reviews and arms"
+						} else if st.retryLater {
+							reason = why + ": " + st.retryNote + "; merge again once that retry finishes, or a person reviews and arms"
+						}
+					}
+				}
 				return &MergeResult{
 					ByHand:  true,
-					Reasons: []string{why + ": a person reviews and arms or merges it"},
+					Reasons: []string{reason},
 				}, nil
 			}
 			pol, ok, err := s.repoMergePolicy(ctx, pr.ForgeID, pr.Repo)

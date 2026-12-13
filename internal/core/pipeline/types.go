@@ -83,8 +83,10 @@ type CheckMeta struct {
 	Tier              string   `json:"tier"`
 	DefaultModel      string   `json:"default_model"`
 	DefaultJudgeModel string   `json:"default_judge_model,omitempty"`
-	DiffTypes         []string `json:"diff_types,omitempty"` // empty = applies to all diff types
-	HumanOnly         bool     `json:"human_only,omitempty"` // runs only on human-filed tasks
+	DiffTypes         []string `json:"diff_types,omitempty"`   // empty = applies to all diff types
+	HumanOnly         bool     `json:"human_only,omitempty"`   // runs only on human-filed tasks
+	ServerSide        bool     `json:"server_side,omitempty"`  // runs on the Waypoint server rather than the Claude runner panel
+	CrossFamily       bool     `json:"cross_family,omitempty"` // enforces a separate model family from the authoring session
 	Description       string   `json:"description"`
 }
 

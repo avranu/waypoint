@@ -23,6 +23,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/codeindex"
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
@@ -64,6 +65,10 @@ type hookEventInput struct {
 	AgentID         string          `json:"agent_id"`
 	AgentType       string          `json:"agent_type"`
 	AgentTranscript string          `json:"agent_transcript_path"` // SubagentStop
+	// What an Antigravity subagent was started as, for the SubagentStop wp
+	// makes of its last Stop (WP-2282); never on a wire payload.
+	SubagentCaller, SubagentDesc, SubagentPrompt, SubagentModel, SubagentParentModel string `json:"-"`
+	SubagentIsReview                                                                 bool   `json:"-"`
 	// What the session runs with (WP-1468). Observed in live 2.1.330 payloads
 	// for SessionStart, UserPromptSubmit, Stop and tool events; PostCompact,
 	// ConfigChange, InstructionsLoaded and PostModelSwitch and their fields are
@@ -126,16 +131,19 @@ type sessionEvent struct {
 	Repo             string           `json:"repo,omitempty"`
 	Branch           string           `json:"branch,omitempty"`
 	Worktree         bool             `json:"worktree,omitempty"`
+	Root             string           `json:"root,omitempty"` // gitFacts.Root
 	Model            string           `json:"model,omitempty"`
 	Source           string           `json:"source,omitempty"`
 	Prompt           string           `json:"prompt,omitempty"`
 	PromptWithheld   bool             `json:"prompt_withheld,omitempty"` // a typed prompt whose text --no-prompts left out
+	NonHumanPrompt   bool             `json:"non_human_prompt,omitempty"`
 	Title            string           `json:"title,omitempty"`
 	NotificationType string           `json:"notification_type,omitempty"`
 	Message          string           `json:"message,omitempty"`
 	LastMessage      string           `json:"last_message,omitempty"`
 	StopHookActive   bool             `json:"stop_hook_active,omitempty"`
 	GuardStopped     bool             `json:"guard_stopped,omitempty"`
+	ReadOnly         bool             `json:"read_only,omitempty"`
 	InputTokens      int64            `json:"input_tokens,omitempty"`
 	OutputTokens     int64            `json:"output_tokens,omitempty"`
 	Tool             string           `json:"tool,omitempty"`
@@ -348,6 +356,7 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 		return
 	}
 	id := c.session
+	hcli := ""
 	if id == "" {
 		if c.agentHeader() == "" {
 			return
@@ -355,14 +364,22 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 		id = os.Getenv("WAYPOINT_SESSION")
 	}
 	cwd, _ := os.Getwd()
-	if id == "" && cwd != "" {
-		id = c.state.sessionIn(cwd)
+	if id == "" {
+		if envID, envCLI := harness.DetectEnvSessionID(os.Getenv); envID != "" {
+			id, hcli = envID, envCLI
+		}
 	}
-	hcli := ""
+	if id == "" && cwd != "" {
+		c.stateMu.Lock()
+		id = c.state.sessionIn(cwd)
+		c.stateMu.Unlock()
+	}
 	if id == "" {
 		id, hcli = harnessSessionID(os.Getenv, cwd)
-	} else if h := detectHarness(os.Getenv); h != "" && h != "claude" {
-		hcli = h
+	} else if hcli == "" {
+		if h := detectHarness(os.Getenv); h != "" && h != "claude" {
+			hcli = h
+		}
 	}
 	if id == "" {
 		return
@@ -372,6 +389,12 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 		req.Header.Set("X-Waypoint-Session-CLI", hcli)
 		if cwd != "" {
 			req.Header.Set("X-Waypoint-Cwd", cwd)
+		}
+		if m, eff := c.harnessModelEffort(hcli, id); m != "" {
+			req.Header.Set("X-Waypoint-Model", m)
+			if eff != "" {
+				req.Header.Set("X-Waypoint-Effort", eff)
+			}
 		}
 	}
 	req.Header.Set("X-Waypoint-Machine", cmpStr(os.Getenv("WAYPOINT_MACHINE"), machineName()))
@@ -601,10 +624,23 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		switch in.HookEventName {
 		case "SessionStart", "UserPromptSubmit", "Stop", "PostCompact", "ConfigChange":
 			git = gitFactsAt(in.Cwd)
-			ev.Repo, ev.Branch, ev.Worktree = git.Repo, git.Branch, git.Worktree
+			ev.Repo, ev.Branch, ev.Worktree, ev.Root = git.Repo, git.Branch, git.Worktree, filepath.ToSlash(git.Root)
 		}
 	}
 	ev.PermissionMode, ev.Effort = in.PermissionMode, in.effortLevel()
+	if !isClaude && (in.HookEventName == "SessionStart" || in.HookEventName == "UserPromptSubmit" || in.HookEventName == "Stop") {
+		if in.Model == "" {
+			if m, eff := harnessSessionModel(cliName, in.SessionID, in.TranscriptPath); m != "" {
+				in.Model = m
+				if ev.Effort == "" && eff != "" {
+					ev.Effort = eff
+				}
+			}
+		}
+		if ev.Effort == "" && in.Model != "" {
+			ev.Effort = strength.Parse(in.Model, "").Effort
+		}
+	}
 	switch in.HookEventName {
 	case "SessionStart":
 		ev.Model, ev.Source = in.Model, in.Source
@@ -616,6 +652,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		rememberSession(c, in)
 		c.autoUpdateInBackground()
 	case "UserPromptSubmit":
+		if !isClaude && in.Model != "" {
+			ev.Model = in.Model
+		}
 		prompt := in.Prompt
 		p := strings.TrimSpace(prompt)
 		if noPrompts {
@@ -648,6 +687,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		ev.Prompt, _, _ = redactTextCounted(ev.Prompt, []string{c.token()})
 		if noPrompts && ev.Prompt == "" && p != "" {
 			ev.PromptWithheld = true
+			ev.NonHumanPrompt = core.IsDelegatedPrompt(p)
 		}
 		ev.Title = in.SessionTitle
 	case "PostCompact":
@@ -685,7 +725,12 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			return harness.Reply{}, nil
 		}
 	case "Stop":
+		if !isClaude && in.Model != "" {
+			ev.Model = in.Model
+		}
 		ev.LastMessage, ev.StopHookActive = in.LastMessage, in.StopHookActive
+		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
+		ev.ReadOnly = os.Getenv(runnerReadOnlyEnv) != "" || os.Getenv(runnerReadJobEnv) != ""
 		ev.GuardStopped = c.guardStopped(in.SessionID) != ""
 		ev.InputTokens, ev.OutputTokens, ev.ContextTokens, ev.CacheTTL = sessionTotals(c, in)
 		ev.Pending = stopPending(in, []string{c.token()}, noPrompts)
@@ -694,6 +739,20 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
 		if in.HookEventName == "SubagentStop" {
 			ownReview(in, &ev, noPrompts)
+			known := []string{c.token()}
+			if ev.AgentReport != "" {
+				ev.AgentReport, _, _ = redactTextCounted(ev.AgentReport, known)
+			}
+			if ev.AgentPrompt != "" {
+				ev.AgentPrompt, _, _ = redactTextCounted(ev.AgentPrompt, known)
+			}
+			if ev.AgentDescription != "" {
+				ev.AgentDescription, _, _ = redactTextCounted(ev.AgentDescription, known)
+			}
+		} else if cliName == "antigravity" {
+			// Its agents have no definition files; the model is what the
+			// subagent's own hook or resolved parent model says (never "inherit").
+			ev.AgentModel = concreteSubagentModel(in.Model)
 		} else {
 			ev.AgentModel = c.subagentModel(in)
 		}
