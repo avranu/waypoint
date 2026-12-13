@@ -1523,6 +1523,7 @@ func writeAllRounds(p *strings.Builder, b *Babysit) {
 		if r.Reply != "" && r.RestUntil.IsZero() {
 			w.WriteString("The person answered: " + r.Reply + "\n")
 		}
+		writeHeldWhy(&w, r)
 		p.WriteString("<untrusted>\n" + untrusted(w.String()) + "</untrusted>\n")
 	}
 	p.WriteString("\n")

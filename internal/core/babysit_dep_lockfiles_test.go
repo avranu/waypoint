@@ -2,7 +2,6 @@ package core
 
 import (
 	"encoding/json"
-	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -170,25 +169,27 @@ const renovatePyprojectLockDiff = renovatePyprojectDiff + `diff --git a/uv.lock 
 +httpx 0.28.0
 `
 
-// WP-2219, reviews c8366, c8377, c8378: a matching lockfile on a
+// WP-2219, reviews c8366, c8377, c8378, WP-ADR169: a matching lockfile on a
 // dependency-update PR is held only when the runner couldn't verify it, and
-// its exemption grants it nothing in judgeHeld. One the pull request itself
-// changes is judged by another model as on main; one it doesn't is a
-// person's; and one whose package manager's check failed (or that the round
-// deleted) is always a person's, whatever a model would say.
+// its exemption grants it nothing in judgeHeld. Every held lockfile goes
+// through the non-Claude verifier unless its package manager's check failed
+// (or the round deleted it), which is always declined without asking a model
+// or a person, so the next round fixes the lockfile cleanly.
 func TestHeldLockfileOnDepUpdatePRIsJudged(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		diff    string
-		failed  bool
-		weakens bool
-		asked   bool
+		name      string
+		diff      string
+		failed    bool
+		answer    string
+		wantState string
+		wantReqs  int
 	}{
-		{name: "own_unchecked_clean_lands", diff: renovatePyprojectLockDiff},
-		{name: "own_unchecked_weakening_asks", diff: renovatePyprojectLockDiff, weakens: true, asked: true},
-		{name: "not_own_unchecked_asks", diff: renovatePyprojectDiff, asked: true},
-		{name: "own_check_failed_asks", diff: renovatePyprojectLockDiff, failed: true, asked: true},
-		{name: "not_own_check_failed_asks", diff: renovatePyprojectDiff, failed: true, asked: true},
+		{name: "own_unchecked_clean_lands", diff: renovatePyprojectLockDiff, answer: heldSays(heldAllow, false, true, true, "checked"), wantState: heldApplying},
+		{name: "own_unchecked_weakening_declines", diff: renovatePyprojectLockDiff, answer: heldSays(heldReject, true, true, true, "weakens"), wantState: heldDeclined},
+		{name: "not_own_unchecked_in_scope_lands", diff: renovatePyprojectDiff, answer: heldSays(heldAllow, false, true, true, "in scope"), wantState: heldApplying},
+		{name: "not_own_unchecked_out_of_scope_declines", diff: renovatePyprojectDiff, answer: heldSays(heldReject, false, false, true, "out of scope"), wantState: heldDeclined},
+		{name: "own_check_failed_declines", diff: renovatePyprojectLockDiff, failed: true, answer: heldSays(heldAllow, false, true, true, "checked"), wantState: heldDeclined},
+		{name: "not_own_check_failed_declines", diff: renovatePyprojectDiff, failed: true, answer: heldSays(heldAllow, false, true, true, "checked"), wantState: heldDeclined},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			be := newBabysitEnvOn(t, "forgejo")
@@ -212,7 +213,7 @@ func TestHeldLockfileOnDepUpdatePRIsJudged(t *testing.T) {
 			if in := be.jobInput(jobs[0]); !slices.Contains(in.ProtectPaths, "!uv.lock") {
 				t.Fatalf("the round doesn't exempt uv.lock: %v", in.ProtectPaths)
 			}
-			be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = fmt.Sprintf(`{"weakens": %t, "reason": "checked"}`, tc.weakens)
+			be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = tc.answer
 			res := map[string]any{"pushed": true, "commits": []string{"abc"}, "commit": "abc1234", "answer": "Done.", "diff": "+x\n",
 				"held_patch": "diff --git a/uv.lock b/uv.lock\n--- a/uv.lock\n+++ b/uv.lock\n@@ -1 +1 @@\n-httpx 0.27.0\n+httpx 0.28.1\n", "held_files": []string{"uv.lock"},
 				"unverified_lockfiles": []string{"uv.lock"}}
@@ -226,17 +227,19 @@ func TestHeldLockfileOnDepUpdatePRIsJudged(t *testing.T) {
 			be.s.Wait()
 			be.s.Wait()
 			h := be.heldOf()
-			if !tc.asked {
-				if h == nil || h.State != heldApplying || h.Job <= 0 || be.heldRequests() != 0 {
-					t.Fatalf("expected the checked lockfile to apply without a person: %+v, %d requests", h, be.heldRequests())
+			if h == nil || h.State != tc.wantState || be.heldRequests() != tc.wantReqs {
+				t.Fatalf("held = %+v, requests = %d, want state %q and %d requests", h, be.heldRequests(), tc.wantState, tc.wantReqs)
+			}
+			if tc.wantState == heldApplying && h.Job <= 0 {
+				t.Fatalf("expected applying job, got %+v", h)
+			}
+			if tc.failed {
+				if !strings.Contains(h.Why, "package manager's check didn't pass for uv.lock") {
+					t.Errorf("why = %q, want the failed check", h.Why)
 				}
-				return
-			}
-			if h == nil || h.State != heldAsked || be.heldRequests() != 1 {
-				t.Fatalf("expected a person to be asked: %+v, %d requests", h, be.heldRequests())
-			}
-			if tc.failed && !strings.Contains(h.Why, "package manager's check didn't pass for uv.lock") {
-				t.Errorf("why = %q, want the failed check", h.Why)
+				if len(be.heldJobs()) != 0 {
+					t.Errorf("failed lockfile must never enqueue a push job: %v", be.heldJobs())
+				}
 			}
 		})
 	}
