@@ -350,10 +350,35 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		if err := json.Unmarshal(raw, &in); err != nil {
 			return n, "", nil, invalid("message input: %v", err)
 		}
-		if !cliSessionRE.MatchString(in.CLIID) {
+		in.CLI = strings.ToLower(strings.TrimSpace(in.CLI))
+		if len(in.CLI) > 40 {
+			return n, "", nil, invalid("message cli is too long")
+		}
+		if in.T3ThreadID != "" {
+			if !ValidT3ThreadID(in.T3ThreadID) {
+				return n, "", nil, invalid("a message job's t3_thread_id is invalid")
+			}
+		}
+		if in.TmuxPane != "" {
+			if !ValidTmuxPane(in.TmuxPane) {
+				return n, "", nil, invalid("a message job's tmux_pane is invalid")
+			}
+		}
+		if in.Cwd != "" {
+			dir, ok := cleanDir(in.Cwd)
+			if !ok {
+				return n, "", nil, invalid("a message job's cwd must be an absolute directory without ..")
+			}
+			in.Cwd = dir
+		}
+		if !cliSessionRE.MatchString(in.CLIID) && in.T3ThreadID == "" {
 			return n, "", nil, invalid("a message job needs the session's id")
 		}
+		nonClaude := in.CLI != "" && in.CLI != "claude"
 		if in.Compact {
+			if nonClaude {
+				return n, "", nil, invalid("a compact job is only for Claude Code sessions")
+			}
 			if in.Body != "" {
 				return n, "", nil, invalid("a compact job takes no text")
 			}
@@ -361,10 +386,19 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		} else if strings.TrimSpace(in.Body) == "" || len(in.Body) > 200<<10 {
 			return n, "", nil, invalid("a message job needs text (up to 200 KB)")
 		}
+		if nonClaude {
+			switch {
+			case in.T3ThreadID != "":
+				n.feature = FeatureT3Message
+			case in.TmuxPane != "":
+				n.feature = FeatureTmuxMessage
+			}
+		}
 		v = in
-		title = "Tell session " + excerpt(in.CLIID, 8) + ": " + excerpt(in.Body, 80)
+		labelID := excerpt(cmp(in.CLIID, in.T3ThreadID), 8)
+		title = "Tell session " + labelID + ": " + excerpt(in.Body, 80)
 		if in.Compact {
-			title = "Compact session " + excerpt(in.CLIID, 8)
+			title = "Compact session " + labelID
 		}
 	case JobAutopilot:
 		var in AutopilotJob

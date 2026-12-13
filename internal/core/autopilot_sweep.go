@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -400,6 +401,28 @@ func (s *Service) ownStartFinished(ctx context.Context, st *stepRow, job *Runner
 		var next sql.NullInt64
 		if res.NewCLI != "" {
 			_ = s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions WHERE user_id = ? AND cli_id = ? AND worktree = 1 AND started_at >= (SELECT created_at FROM autopilot_steps WHERE id = ?) AND (issue_id = ? OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = agent_sessions.id AND r.issue_id = ?)) ORDER BY id DESC LIMIT 1`, st.userID, res.NewCLI, st.id, st.nextIssue.Int64, st.nextIssue.Int64).Scan(&next)
+		}
+		if res.Via == "t3" {
+			if tid := cleanT3ThreadID(res.T3ThreadID); tid != "" {
+				if !next.Valid {
+					wt := strings.TrimSpace(res.Worktree)
+					var mach string
+					if job.RunnerID != nil && *job.RunnerID != 0 {
+						_ = s.db.R.QueryRowContext(ctx, `SELECT name FROM runners WHERE id = ?`, *job.RunnerID).Scan(&mach)
+					}
+					if mach == "" && job.ID != 0 {
+						_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(label, '') FROM runner_jobs WHERE id = ?`, job.ID).Scan(&mach)
+					}
+					_ = s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
+						WHERE user_id = ? AND started_at >= (SELECT created_at FROM autopilot_steps WHERE id = ?)
+						  AND (t3_thread_id = ? OR (? != '' AND cwd = ? AND (? = '' OR machine = ?)))
+						ORDER BY (t3_thread_id = ?) DESC, id DESC LIMIT 1`,
+						st.userID, st.id, tid, wt, wt, mach, mach, tid).Scan(&next)
+				}
+				if next.Valid {
+					_, _ = s.db.W.ExecContext(ctx, `UPDATE agent_sessions SET t3_thread_id = ? WHERE id = ? AND t3_thread_id = ''`, tid, next.Int64)
+				}
+			}
 		}
 		detail := nextKey + " started in a session of its own" + spendWords(st.spend)
 		if res.Via == "t3" {

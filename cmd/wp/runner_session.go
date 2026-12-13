@@ -49,6 +49,15 @@ type messageJob struct {
 	// or a message no automation sent), not automated news or a follow-up's
 	// message (WP-1359, c8275).
 	FromPerson bool `json:"from_person,omitempty"`
+	// T3ThreadID delivers Body directly to a T3 Code thread via `t3 thread send` (WP-2361).
+	T3ThreadID string `json:"t3_thread_id,omitempty"`
+	// TmuxPane delivers Body into a standalone tmux pane ("%<digits>") for
+	// non-Claude CLI sessions (WP-2361).
+	TmuxPane string `json:"tmux_pane,omitempty"`
+	// Cwd is the session's working directory for standalone tmux verification.
+	Cwd string `json:"cwd,omitempty"`
+	// CLI is the session's harness name ("claude", "antigravity", etc.; WP-2361).
+	CLI string `json:"cli,omitempty"`
 }
 
 // bgIDRE finds the id `claude --bg` prints: "backgrounded · b50893f0".
@@ -259,14 +268,32 @@ func (p *runnerProc) execMessage(ctx context.Context, run *jobRun, in messageJob
 	// UserPromptSubmit would refuse it after the runner already reported
 	// delivered:true, losing the message (2902.2 / 2903.1). Failing the job
 	// puts the batch back in the queue until a person resumes the session.
-	if !in.FromPerson && !core.IsKeepWarmPing(in.Body) {
+	if !in.FromPerson && !core.IsKeepWarmPing(in.Body) && in.CLIID != "" {
 		if rule := p.c.guardStopped(in.CLIID); rule != "" {
 			return failed("quota guard stopped this session (%s); holding automated message until a person resumes it", rule)
+		}
+	}
+	cliName := strings.ToLower(strings.TrimSpace(in.CLI))
+	isNonClaude := cliName != "" && cliName != "claude"
+	if isNonClaude {
+		switch {
+		case strings.TrimSpace(in.T3ThreadID) != "":
+			return p.execT3Message(ctx, run, in)
+		case strings.TrimSpace(in.TmuxPane) != "":
+			return p.execTmuxPaneMessage(ctx, run, in)
+		default:
+			return failed("the %s session has no T3 thread or tmux pane to deliver to", cliName)
 		}
 	}
 	dir := claudeConfigDir()
 	s, err := findCCSession(dir, in.CLIID)
 	if err != nil {
+		// Claude Code running inside T3 Code (Agent SDK) may have no local
+		// ~/.claude/sessions/<pid>.json inbox socket; fall back to T3 push
+		// delivery when the session recorded a T3 thread id (WP-2361).
+		if strings.TrimSpace(in.T3ThreadID) != "" && !in.IfIdle {
+			return p.execT3Message(ctx, run, in)
+		}
 		return failed("%v", err)
 	}
 	if in.IfIdle && !atPrompt(s.Status) {
@@ -369,7 +396,107 @@ func (p *runnerProc) execTypeBody(ctx context.Context, run *jobRun, in messageJo
 		return failed("the text was pasted and not sent (press Enter there): %v", err)
 	}
 	fmt.Fprintf(run.out, "typed %d bytes into session %s (tmux pane %s)\n", len(in.Body), in.CLIID, pane)
-	return outcome{State: "done", Result: map[string]any{"delivered": true, "status": s.Status, "typed": true}}
+	return outcome{State: "done", Result: map[string]any{"delivered": true, "via": "tmux", "status": s.Status, "typed": true}}
+}
+
+// execT3Message pushes Body directly into a T3 Code thread via
+// `t3 thread send <threadId> -` (WP-2361). T3 starts a new turn if the thread
+// is idle or queues it as the next turn without interrupting if busy.
+func (p *runnerProc) execT3Message(ctx context.Context, run *jobRun, in messageJob) outcome {
+	threadID := strings.TrimSpace(in.T3ThreadID)
+	if !core.ValidT3ThreadID(threadID) {
+		return failed("invalid T3 thread id %q", threadID)
+	}
+	if _, err := lookPathT3(); err != nil {
+		return failed("%v", errNoT3)
+	}
+	if !in.FromPerson && in.CLIID != "" {
+		if err := p.c.noteRunnerMessage(in.CLIID, in.Body); err != nil {
+			return failed("couldn't note the message as Waypoint's before sending it: %v", err)
+		}
+	}
+	tctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	out, err := runT3(tctx, "", t3Env(), []byte(in.Body), "thread", "send", threadID, "-")
+	if err != nil {
+		if !in.FromPerson && in.CLIID != "" {
+			p.c.unnoteRunnerMessage(in.CLIID, in.Body)
+		}
+		return failed("%v", err)
+	}
+	fmt.Fprintf(run.out, "sent %d bytes to T3 thread %s\n", len(in.Body), threadID)
+	if reply := strings.TrimSpace(out); reply != "" {
+		fmt.Fprintf(run.out, "t3 answered: %s\n", truncRunes(reply, 500))
+	}
+	return outcome{State: "done", Result: map[string]any{"delivered": true, "via": "t3", "thread_id": threadID}}
+}
+
+// tmuxShellCommands are interactive shell / login process names into which
+// execTmuxPaneMessage must never paste review text + Enter (WP-2361).
+var tmuxShellCommands = map[string]bool{
+	"sh": true, "bash": true, "zsh": true, "dash": true, "fish": true,
+	"csh": true, "tcsh": true, "ksh": true, "ash": true, "login": true,
+	"su": true, "sudo": true,
+}
+
+// execTmuxPaneMessage pastes Body into a standalone tmux pane ("%<digits>")
+// hosting a non-Claude CLI session (WP-2361). Refuses dead panes, copy mode,
+// interactive shells, and panes whose working directory no longer matches the
+// session's cwd.
+func (p *runnerProc) execTmuxPaneMessage(ctx context.Context, run *jobRun, in messageJob) outcome {
+	pane := strings.TrimSpace(in.TmuxPane)
+	if !core.ValidTmuxPane(pane) {
+		return failed("invalid tmux pane %q", pane)
+	}
+	meta, err := runTmux(ctx, "", nil, "display-message", "-p", "-t", pane, "#{pane_dead}\t#{pane_in_mode}\t#{pane_current_command}\t#{pane_current_path}")
+	if err != nil {
+		return failed("can't reach tmux pane %s: %v", pane, err)
+	}
+	parts := strings.SplitN(strings.TrimRight(meta, "\r\n"), "\t", 4)
+	if len(parts) < 4 {
+		return failed("unexpected tmux pane metadata for %s: %q", pane, strings.TrimSpace(meta))
+	}
+	if parts[0] == "1" {
+		return failed("tmux pane %s is dead", pane)
+	}
+	if parts[1] == "1" {
+		return failed("tmux pane %s is in copy/scroll mode", pane)
+	}
+	cmdName := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(parts[2]), "-"))
+	if cmdName == "" || tmuxShellCommands[cmdName] {
+		return failed("tmux pane %s is running a shell (%q), not the agent CLI", pane, strings.TrimSpace(parts[2]))
+	}
+	if in.Cwd != "" {
+		panePath := strings.TrimSpace(parts[3])
+		if panePath == "" || realDir(panePath) != realDir(in.Cwd) {
+			return failed("tmux pane %s cwd %q does not match session cwd %q", pane, panePath, in.Cwd)
+		}
+	}
+	if !in.FromPerson && in.CLIID != "" {
+		if err := p.c.noteRunnerMessage(in.CLIID, in.Body); err != nil {
+			return failed("couldn't note the message as Waypoint's before typing it: %v", err)
+		}
+	}
+	undo := func() {
+		if !in.FromPerson && in.CLIID != "" {
+			p.c.unnoteRunnerMessage(in.CLIID, in.Body)
+		}
+	}
+	buf := fmt.Sprintf("wp-message-%d", run.id)
+	if _, err := runTmux(ctx, "", []byte(in.Body), "load-buffer", "-b", buf, "-"); err != nil {
+		undo()
+		return failed("the text couldn't be loaded: %v", err)
+	}
+	if _, err := runTmux(ctx, "", nil, "paste-buffer", "-p", "-d", "-b", buf, "-t", pane); err != nil {
+		undo()
+		return failed("the text couldn't be pasted: %v", err)
+	}
+	sleepCtx(ctx, 400*time.Millisecond)
+	if _, err := runTmux(ctx, "", nil, "send-keys", "-t", pane, "Enter"); err != nil {
+		return failed("the text was pasted and not sent (press Enter there): %v", err)
+	}
+	fmt.Fprintf(run.out, "typed %d bytes into %s session %s (tmux pane %s)\n", len(in.Body), cmpStr(in.CLI, "CLI"), in.CLIID, pane)
+	return outcome{State: "done", Result: map[string]any{"delivered": true, "via": "tmux", "typed": true, "pane": pane}}
 }
 
 // idlePane finds the tmux pane of session s, when s is idle with its input

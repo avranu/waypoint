@@ -267,7 +267,14 @@ func (c *cli) waitHeldShip(f prOpenFlags, so shipOpts, o *openedPR, raw []byte, 
 		*f.review, *f.force = false, false
 		o2, raw2, err := reopenPR(c, f)
 		if err != nil {
+			if o.Notice != "" {
+				c.println("Notice: " + o.Notice)
+			}
 			return nil, nil, true, err
+		}
+		if o.Notice != "" && o2.Notice == "" {
+			o2.Notice = o.Notice
+			o2.NoticeNeedsAgent = o.NoticeNeedsAgent
 		}
 		return o2, raw2, false, nil
 	}

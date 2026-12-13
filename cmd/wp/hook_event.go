@@ -355,32 +355,17 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 		req.Header.Set("X-Waypoint-Prestart", "1")
 		return
 	}
-	id := c.session
-	hcli := ""
-	if id == "" {
-		if c.agentHeader() == "" {
-			return
-		}
-		id = os.Getenv("WAYPOINT_SESSION")
+	// Send delivery target headers on hook and CLI calls alike (WP-2361):
+	// carried via headers rather than hook JSON body so newer wp binaries stay
+	// compatible with older servers that use DisallowUnknownFields.
+	if tid := strings.TrimSpace(os.Getenv("T3CODE_THREAD_ID")); tid != "" {
+		req.Header.Set("X-Waypoint-T3-Thread", tid)
+	}
+	if pane := strings.TrimSpace(os.Getenv("TMUX_PANE")); pane != "" {
+		req.Header.Set("X-Waypoint-Tmux-Pane", pane)
 	}
 	cwd, _ := os.Getwd()
-	if id == "" {
-		if envID, envCLI := harness.DetectEnvSessionID(os.Getenv); envID != "" {
-			id, hcli = envID, envCLI
-		}
-	}
-	if id == "" && cwd != "" {
-		c.stateMu.Lock()
-		id = c.state.sessionIn(cwd)
-		c.stateMu.Unlock()
-	}
-	if id == "" {
-		id, hcli = harnessSessionID(os.Getenv, cwd)
-	} else if hcli == "" {
-		if h := detectHarness(os.Getenv); h != "" && h != "claude" {
-			hcli = h
-		}
-	}
+	id, hcli := c.resolveSession(cwd, true)
 	if id == "" {
 		return
 	}
@@ -617,8 +602,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		}
 		return harness.Reply{}, nil
 	}
-	ev := sessionEvent{Event: in.HookEventName, At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: cliName, Cwd: in.Cwd,
-		Task: taskBinding()}
+	ev := sessionEvent{Event: in.HookEventName, At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: cliName, Cwd: in.Cwd, Task: taskBinding()}
 	var git gitFacts
 	if filepath.IsAbs(in.Cwd) {
 		switch in.HookEventName {

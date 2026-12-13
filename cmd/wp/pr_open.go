@@ -179,7 +179,11 @@ func (o *openedPR) heldLines(withHeld bool) []string {
 		l = append(l, "Notice: "+o.Notice)
 	}
 	if withHeld {
-		l = append(l, o.Held)
+		held := o.Held
+		if o.Notice != "" && factAsks(o.NoticeNeedsAgent) && !factAsks(o.HeldNeedsAgent) {
+			held = heldWithNoticeAction(held)
+		}
+		l = append(l, held)
 	}
 	if o.UrgentPR != 0 {
 		l = append(l, urgentNote(o.UrgentPR))
@@ -194,6 +198,23 @@ func (o *openedPR) heldLines(withHeld bool) []string {
 		l = append(l, "Quality warning: "+qw)
 	}
 	return l
+}
+
+// nothingMoreToRunRE strips any server "Nothing more to run: ..." clause when
+// wp ship returns early for an action-required Notice (WP-2361).
+var nothingMoreToRunRE = lazyre.New(`(?i)\s*nothing more to run:[^.\n]*(?:\.\s*|,\s*and\s*|$)`)
+
+// heldWithNoticeAction rewrites a wait-style Held message when wp ship
+// returns early without waiting because a Notice asks the agent to act
+// (WP-2361): never tell the agent "Nothing more to run: end your turn."
+// when there is an action-required notice and the review is still running.
+func heldWithNoticeAction(held string) string {
+	s := strings.TrimSpace(nothingMoreToRunRE.ReplaceAllString(held, " "))
+	note := "Handle the notice above; the review is still running and findings will come to this session (once handled, run `wp ship` again if you want to wait here)."
+	if s == "" {
+		return note
+	}
+	return s + " " + note
 }
 
 // withTested adds the test evidence to the server's answer, for --json.

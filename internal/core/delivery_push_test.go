@@ -1,0 +1,442 @@
+package core
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestT3AndTmuxDeliveryCapture(t *testing.T) {
+	a := newAPEnv(t)
+
+	// 1. Hook payload captures valid t3_thread_id (mutually exclusive with tmux_pane).
+	res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{{
+		Event:      "SessionStart",
+		SessionID:  "agy-hook-1",
+		Machine:    "box",
+		CLI:        "antigravity",
+		Cwd:        "/work/app",
+		T3ThreadID: "thread:delegated-task:abc%3A123",
+		TmuxPane:   "%12",
+		At:         a.clockNow().UnixMilli(),
+	}})
+	if err != nil || res.Session == 0 {
+		t.Fatalf("SessionHook: session=%d err=%v", res.Session, err)
+	}
+	sess, err := a.s.sessionByID(a.ctx, a.s.db.R, a.admin, res.Session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.T3ThreadID != "thread:delegated-task:abc%3A123" || sess.TmuxPane != "" {
+		t.Fatalf("hook captured t3=%q pane=%q, want thread:delegated-task:abc%%3A123 and ''", sess.T3ThreadID, sess.TmuxPane)
+	}
+
+	// Non-SessionStart hook values (invalid or conflicting) must not overwrite an already-bound target.
+	if _, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{{
+		Event:      "UserPromptSubmit",
+		SessionID:  "agy-hook-1",
+		Machine:    "box",
+		CLI:        "antigravity",
+		Prompt:     "hi",
+		T3ThreadID: "other-thread-should-not-overwrite",
+		TmuxPane:   "%99",
+		At:         a.clockNow().Add(time.Second).UnixMilli(),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	sess, _ = a.s.sessionByID(a.ctx, a.s.db.R, a.admin, res.Session)
+	if sess.T3ThreadID != "thread:delegated-task:abc%3A123" || sess.TmuxPane != "" {
+		t.Fatalf("non-SessionStart hook overwrote bound target: t3=%q pane=%q", sess.T3ThreadID, sess.TmuxPane)
+	}
+
+	// SessionStart switching to a standalone tmux pane clears stale t3_thread_id.
+	if _, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{{
+		Event:     "SessionStart",
+		SessionID: "agy-hook-1",
+		Machine:   "box",
+		CLI:       "antigravity",
+		Cwd:       "/work/app",
+		TmuxPane:  "%15",
+		At:        a.clockNow().Add(2 * time.Second).UnixMilli(),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	sess, _ = a.s.sessionByID(a.ctx, a.s.db.R, a.admin, res.Session)
+	if sess.T3ThreadID != "" || sess.TmuxPane != "%15" {
+		t.Fatalf("SessionStart switch to tmux: t3=%q pane=%q, want '' and %%15", sess.T3ThreadID, sess.TmuxPane)
+	}
+
+	// 2. EnsureCLISessionWithDelivery captures targets on insert and binds once (never ping-pongs).
+	agActor := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	id2 := a.s.EnsureCLISessionWithDelivery(a.ctx, agActor, "agy-hdr-1", "box", "antigravity", "/work/app", "gemini-4-neon", "high", "7b424380-c7b9-4d46-94e6-d3001db8f88b", "")
+	if id2 == 0 {
+		t.Fatalf("EnsureCLISessionWithDelivery returned 0 (err=%q)", agActor.SessionErr)
+	}
+	sess2, err := a.s.sessionByID(a.ctx, a.s.db.R, a.admin, id2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess2.T3ThreadID != "7b424380-c7b9-4d46-94e6-d3001db8f88b" || sess2.TmuxPane != "" {
+		t.Fatalf("header insert: t3=%q pane=%q", sess2.T3ThreadID, sess2.TmuxPane)
+	}
+	// Conflicting header from a sibling call must not overwrite the bound T3 thread or add a tmux pane.
+	a.s.EnsureCLISessionWithDelivery(a.ctx, agActor, "agy-hdr-1", "box", "antigravity", "/work/app", "gemini-4-neon", "high", "conflicting-thread-2", "%7")
+	sess2, _ = a.s.sessionByID(a.ctx, a.s.db.R, a.admin, id2)
+	if sess2.T3ThreadID != "7b424380-c7b9-4d46-94e6-d3001db8f88b" || sess2.TmuxPane != "" {
+		t.Fatalf("conflicting header overwrote bound delivery: t3=%q pane=%q", sess2.T3ThreadID, sess2.TmuxPane)
+	}
+
+	// 3. RecordSessionDelivery binds on an existing Claude session (e.g. Claude in T3) and clears tmux_pane.
+	a.s.RecordSessionDelivery(a.ctx, a.ag, a.session, a.cli, "box", "claude-t3-thread-9", "%3")
+	claudeSess, _ := a.s.sessionByID(a.ctx, a.s.db.R, a.admin, a.session)
+	if claudeSess.T3ThreadID != "claude-t3-thread-9" || claudeSess.TmuxPane != "" {
+		t.Fatalf("RecordSessionDelivery: t3=%q pane=%q, want claude-t3-thread-9 and ''", claudeSess.T3ThreadID, claudeSess.TmuxPane)
+	}
+
+	// 4. ownStartFinished links and backfills t3_thread_id from execAutopilotStartT3
+	// by worktree+machine, without attaching to an unrelated session on another machine.
+	issue, err := a.s.CreateIssue(a.ctx, a.admin, IssueInput{Project: a.p.Key, Title: "T3 start task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := a.clockNow().UnixMilli()
+	stepRes, err := a.s.db.W.Exec(`INSERT INTO autopilot_steps(user_id, project_id, session_id, stop_at, state, due_at, next_issue, created_at, updated_at)
+		VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)`, a.admin.ID(), a.p.ID, now, StepStarting, now, issue.ID, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stepID, _ := stepRes.LastInsertId()
+	// Unrelated session on another machine working on the same issue must NOT be matched.
+	otherSessID := a.s.EnsureCLISessionWithDelivery(a.ctx, agActor, "agy-other-box", "other-box", "antigravity", "/work/other", "", "", "", "")
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issue.ID, otherSessID); err != nil {
+		t.Fatal(err)
+	}
+	// Session appears in the T3 worktree on the runner's machine without t3_thread_id yet.
+	wtSessID := a.s.EnsureCLISessionWithDelivery(a.ctx, agActor, "agy-wt-1", "box", "antigravity", "/work/wt-t3", "", "", "", "")
+	if wtSessID == 0 {
+		t.Fatal("EnsureCLISessionWithDelivery for wt session failed")
+	}
+	st, err := scanStep(a.s.db.R.QueryRow(`SELECT `+stepCols+` FROM autopilot_steps WHERE id = ?`, stepID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var boxRunnerID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM runners WHERE name = 'box'`).Scan(&boxRunnerID); err != nil {
+		t.Fatal(err)
+	}
+	a.s.ownStartFinished(a.ctx, st, &RunnerJob{ID: 77, State: "done", RunnerID: &boxRunnerID}, AutopilotJobResult{
+		Outcome:    "started",
+		Via:        "t3",
+		T3ThreadID: "thr-autopilot-42",
+		Worktree:   "/work/wt-t3",
+	}, now+1000)
+	wtSess, _ := a.s.sessionByID(a.ctx, a.s.db.R, a.admin, wtSessID)
+	if wtSess.T3ThreadID != "thr-autopilot-42" {
+		t.Fatalf("ownStartFinished backfilled t3_thread_id = %q, want thr-autopilot-42", wtSess.T3ThreadID)
+	}
+	otherSess, _ := a.s.sessionByID(a.ctx, a.s.db.R, a.admin, otherSessID)
+	if otherSess.T3ThreadID != "" {
+		t.Fatalf("ownStartFinished mis-attached t3_thread_id = %q to unrelated session on other-box", otherSess.T3ThreadID)
+	}
+}
+
+func enableDeliveryFeatures(t *testing.T, a *apEnv) {
+	t.Helper()
+	if _, err := a.s.db.W.Exec(`UPDATE runners SET features = '["autopilot","autopilot_review","t3_message","tmux_message"]' WHERE name = 'box'`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDeliverCLIReviewPushesToIdleT3SessionWithoutDoubleDelivery(t *testing.T) {
+	a, held, round := shipNewsEnv(t)
+	enableDeliveryFeatures(t, a)
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', t3_thread_id = 'thr-idle-1', state = 'idle' WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	now := a.clockNow().UnixMilli()
+	st, err := scanStep(a.s.db.R.QueryRow(`SELECT `+stepCols+` FROM autopilot_steps WHERE review_id = ?`, round))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x, err := a.s.sessionByID(a.ctx, a.s.db.R, a.admin, a.session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rev, err := roundByID(a.ctx, a.s.db.R, round)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Case A: no AwaitShipNews hold -> deliverCLIReview queues review:<round> AND
+	// pushes a JobMessage with T3ThreadID immediately, marking the message 'sending'
+	// so neither AwaitShipNews nor hooks can double-deliver it.
+	jobsBefore := len(a.jobs)
+	if err := a.s.deliverCLIReview(a.ctx, st, x, rev, "1 finding: nil deref", now); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.jobs) != jobsBefore+1 {
+		t.Fatalf("expected 1 JobMessage for idle T3 session, got %d (%+v)", len(a.jobs)-jobsBefore, a.jobs[jobsBefore:])
+	}
+	jobIn := a.jobs[jobsBefore]
+	if jobIn.Kind != JobMessage || jobIn.Source != sessionBatchSource {
+		t.Fatalf("unexpected job: %+v", jobIn)
+	}
+	var mj MessageJob
+	if err := json.Unmarshal(jobIn.Input, &mj); err != nil {
+		t.Fatal(err)
+	}
+	if mj.T3ThreadID != "thr-idle-1" || mj.CLI != "antigravity" || !strings.Contains(mj.Body, "nil deref") {
+		t.Fatalf("MessageJob = %+v, want T3ThreadID=thr-idle-1 CLI=antigravity", mj)
+	}
+	reviewKey := "review:" + itoa64(round)
+	if state, _ := a.messageState(reviewKey); state != MessageSending {
+		t.Fatalf("message state while JobMessage in flight = %q, want %q", state, MessageSending)
+	}
+	// While in flight ('sending'), AwaitShipNews must NOT double-deliver it.
+	news, err := a.s.shipNewsNow(a.ctx, a.session, held.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if news != nil && news.Outcome == ShipNewsFindings {
+		t.Fatalf("AwaitShipNews saw in-flight sending message: %+v", news)
+	}
+	// Completing the runner job with via:"t3" marks the message delivered via "t3".
+	jobID := int64(jobsBefore + 1)
+	a.res[jobID] = RunnerJob{ID: jobID, Kind: JobMessage, State: "done", Result: json.RawMessage(`{"delivered":true,"via":"t3"}`)}
+	a.s.dispatch(a.ctx, SystemActor(), []*Event{{
+		Kind: EvRunnerJobFinished,
+		Data: map[string]any{"job": jobID, "kind": JobMessage, "state": "done", "source": jobIn.Source, "source_id": jobIn.SourceID},
+	}})
+	if state, via := a.messageState(reviewKey); state != MessageDelivered || via != "t3" {
+		t.Fatalf("after t3 job done: state=%q via=%q, want delivered/t3", state, via)
+	}
+
+	// Case B: when AwaitShipNews IS actively holding the task, deliverCLIReview
+	// must keep synchronous AwaitShipNews delivery primary (zero JobMessage enqueued).
+	a2, held2, round2 := shipNewsEnv(t)
+	enableDeliveryFeatures(t, a2)
+	if _, err := a2.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', t3_thread_id = 'thr-held-2', state = 'working' WHERE id = ?`, a2.session); err != nil {
+		t.Fatal(err)
+	}
+	now2 := a2.clockNow().UnixMilli()
+	st2, err := scanStep(a2.s.db.R.QueryRow(`SELECT `+stepCols+` FROM autopilot_steps WHERE review_id = ?`, round2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x2, _ := a2.s.sessionByID(a2.ctx, a2.s.db.R, a2.admin, a2.session)
+	rev2, _ := roundByID(a2.ctx, a2.s.db.R, round2)
+	endWait := a2.s.openShipWait(a2.session, held2.ID)
+	jobsBefore2 := len(a2.jobs)
+	if err := a2.s.deliverCLIReview(a2.ctx, st2, x2, rev2, "finding while waiting", now2); err != nil {
+		t.Fatal(err)
+	}
+	if len(a2.jobs) != jobsBefore2 {
+		t.Fatalf("deliverCLIReview enqueued JobMessage while AwaitShipNews held wait: %+v", a2.jobs[jobsBefore2:])
+	}
+	got2, err := a2.s.shipNewsNow(a2.ctx, a2.session, held2.ID)
+	if err != nil || got2 == nil || got2.Outcome != ShipNewsFindings {
+		t.Fatalf("shipNewsNow = %+v, err=%v, want findings", got2, err)
+	}
+
+	// Case C: if AwaitShipNews lapses WITHOUT acking, shipWaitLapsed pushes the
+	// queued review findings via T3 so the session is never stranded.
+	endWait()
+	a2.setClock(a2.clockNow().Add(shipWaitLinger + 2*time.Second))
+	a2.s.shipWaitLapsed(a2.ctx, a2.session)
+	if len(a2.jobs) != jobsBefore2+1 {
+		t.Fatalf("expected shipWaitLapsed to push 1 JobMessage via T3, got %d", len(a2.jobs)-jobsBefore2)
+	}
+	// If the T3 job reports delivered:false, unsendBatch reverts the message to queued.
+	failJob := a2.jobs[jobsBefore2]
+	failJobID := int64(jobsBefore2 + 1)
+	a2.res[failJobID] = RunnerJob{ID: failJobID, Kind: JobMessage, State: "done", Result: json.RawMessage(`{"delivered":false,"held":"busy"}`)}
+	a2.s.dispatch(a2.ctx, SystemActor(), []*Event{{
+		Kind: EvRunnerJobFinished,
+		Data: map[string]any{"job": failJobID, "kind": JobMessage, "state": "done", "source": failJob.Source, "source_id": failJob.SourceID},
+	}})
+	if state, _ := a2.messageState("review:" + itoa64(round2)); state != MessageQueued {
+		t.Fatalf("message state after delivered:false = %q, want %q", state, MessageQueued)
+	}
+	// And repostQueuedNews retries review: messages for T3 sessions after repostNewsAfter.
+	a2.setClock(a2.clockNow().Add(repostNewsAfter + time.Minute))
+	if _, err := a2.s.db.W.Exec(`UPDATE runners SET last_seen_at = ? WHERE name = 'box'`, a2.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	a2.s.repostQueuedNews(a2.ctx)
+	if len(a2.jobs) != jobsBefore2+2 {
+		t.Fatalf("expected repostQueuedNews to retry review: via T3, jobs=%d", len(a2.jobs)-jobsBefore2)
+	}
+}
+
+func TestStandaloneTmuxNonClaudeDeliveryAndUnpushableSkip(t *testing.T) {
+	a, _, round := shipNewsEnv(t)
+	now := a.clockNow().UnixMilli()
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundRunning, round); err != nil {
+		t.Fatal(err)
+	}
+	reviewKey := "review:" + itoa64(round)
+	if _, err := a.s.storeMessage(a.ctx, a.session, "tmux finding", reviewKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Non-Claude session with neither t3_thread_id nor tmux_pane: postToSession skips cleanly.
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'codex', t3_thread_id = '', tmux_pane = '', state = 'idle' WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	if a.s.postToSession(a.ctx, a.session, true) {
+		t.Fatal("expected postToSession to skip non-Claude session without t3_thread_id or tmux_pane")
+	}
+
+	// 2. Non-Claude standalone tmux session while actively working (no stopped_at): skips.
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET tmux_pane = '%14', state = 'working', stopped_at = NULL, last_seen_at = ? WHERE id = ?`, now, a.session); err != nil {
+		t.Fatal(err)
+	}
+	if a.s.postToSession(a.ctx, a.session, true) {
+		t.Fatal("expected postToSession to skip busy standalone tmux session")
+	}
+
+	// 3. Older runner lacking FeatureTmuxMessage skips cleanly without fail-looping.
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET state = 'idle' WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	if a.s.postToSession(a.ctx, a.session, true) {
+		t.Fatal("expected postToSession to skip when runner lacks FeatureTmuxMessage")
+	}
+
+	// 4. Once runner supports FeatureTmuxMessage, idle standalone tmux non-Claude session receives JobMessage.
+	enableDeliveryFeatures(t, a)
+	jobsBefore := len(a.jobs)
+	if !a.s.postToSession(a.ctx, a.session, true) {
+		t.Fatal("expected postToSession to push to idle standalone tmux non-Claude session")
+	}
+	if len(a.jobs) != jobsBefore+1 {
+		t.Fatalf("expected 1 tmux JobMessage, got %d", len(a.jobs)-jobsBefore)
+	}
+	var mj MessageJob
+	if err := json.Unmarshal(a.jobs[jobsBefore].Input, &mj); err != nil {
+		t.Fatal(err)
+	}
+	if mj.CLI != "codex" || mj.TmuxPane != "%14" || !mj.Type || mj.T3ThreadID != "" || mj.Cwd == "" {
+		t.Fatalf("tmux MessageJob = %+v, want CLI=codex TmuxPane=%%14 Type=true non-empty Cwd", mj)
+	}
+
+	// 5. Taskless branch-keyed ship wait protects its review round from duplicate push.
+	a3, _, round3 := shipNewsEnv(t)
+	enableDeliveryFeatures(t, a3)
+	if _, err := a3.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', t3_thread_id = 'thr-branch-hold', state = 'working' WHERE id = ?`, a3.session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a3.s.db.W.Exec(`UPDATE work_log SET issue_id = NULL WHERE id = ?`, round3); err != nil {
+		t.Fatal(err)
+	}
+	rev3, err := roundByID(a3.ctx, a3.s.db.R, round3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st3, err := scanStep(a3.s.db.R.QueryRow(`SELECT `+stepCols+` FROM autopilot_steps WHERE review_id = ?`, round3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	x3, _ := a3.s.sessionByID(a3.ctx, a3.s.db.R, a3.admin, a3.session)
+	endBranchWait := a3.s.openShipWaitKey(a3.session, shipWaitKey{branch: rev3.branch})
+	defer endBranchWait()
+	jobsBefore3 := len(a3.jobs)
+	if err := a3.s.deliverCLIReview(a3.ctx, st3, x3, rev3, "branch-held finding", a3.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if len(a3.jobs) != jobsBefore3 {
+		t.Fatalf("deliverCLIReview pushed JobMessage while branch-keyed ship wait was active: %+v", a3.jobs[jobsBefore3:])
+	}
+
+	// 6. Push delivery caps repeated permanent failures within pushFailureWindow.
+	a4, _, round4 := shipNewsEnv(t)
+	enableDeliveryFeatures(t, a4)
+	now4 := a4.clockNow().UnixMilli()
+	if _, err := a4.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', t3_thread_id = 'thr-dead', state = 'idle' WHERE id = ?`, a4.session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a4.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundRunning, round4); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a4.s.storeMessage(a4.ctx, a4.session, "retry finding", "review:"+itoa64(round4), messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < maxPushFailuresPerHour; i++ {
+		res, err := a4.s.db.W.Exec(`INSERT INTO message_batches(session_id, created_at) VALUES (?,?)`, a4.session, now4-int64(i)*1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bid, _ := res.LastInsertId()
+		if _, err := a4.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, title, input, label, timeout, state, source, source_id, created_at)
+			VALUES (?, ?, 'fail', '{}', 'box', 60, 'failed', ?, ?, ?)`,
+			a4.admin.ID(), JobMessage, sessionBatchSource, bid, now4-int64(i)*1000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a4.s.postToSession(a4.ctx, a4.session, true) {
+		t.Fatal("expected postToSession to stop pushing after hitting maxPushFailuresPerHour")
+	}
+}
+
+func TestExpireOrphanNewsCleansStaleHooklessReviewMessages(t *testing.T) {
+	a, _, round := shipNewsEnv(t)
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', ended_at = NULL WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundRunning, round); err != nil {
+		t.Fatal(err)
+	}
+	reviewKey := "review:" + itoa64(round)
+	if _, err := a.s.storeMessage(a.ctx, a.session, "live finding", reviewKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Live round + fresh hookless session -> stays queued.
+	a.s.expireOrphanNews(a.ctx)
+	if st, _ := a.messageState(reviewKey); st != MessageQueued {
+		t.Fatalf("live review message became %q, want queued", st)
+	}
+
+	// Once the review round ends (e.g. timed out & shipped), expireOrphanNews cancels it immediately.
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundDone, round); err != nil {
+		t.Fatal(err)
+	}
+	a.s.expireOrphanNews(a.ctx)
+	if st, _ := a.messageState(reviewKey); st != "cancelled" {
+		t.Fatalf("ended-round review message became %q, want cancelled", st)
+	}
+
+	// A stale hookless session past sessionEndedAfter (ended_at still NULL) also expires its queued news.
+	staleKey := "shipped:" + itoa64(round)
+	if _, err := a.s.storeMessage(a.ctx, a.session, "shipped notice", staleKey, messageFrom{}, true); err != nil {
+		t.Fatal(err)
+	}
+	old := a.clockNow().Add(-sessionEndedAfter - time.Hour).UnixMilli()
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET last_seen_at = ?, ended_at = NULL WHERE id = ?`, old, a.session); err != nil {
+		t.Fatal(err)
+	}
+	a.s.expireOrphanNews(a.ctx)
+	if st, _ := a.messageState(staleKey); st != "cancelled" {
+		t.Fatalf("stale hookless session message became %q, want cancelled", st)
+	}
+
+	// A Claude session idle >24h with ended_at IS NULL (resumable via --resume)
+	// must NOT lose its queued news in expireOrphanNews.
+	aClaude, _, roundClaude := shipNewsEnv(t)
+	if _, err := aClaude.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundRunning, roundClaude); err != nil {
+		t.Fatal(err)
+	}
+	claudeKey := "shipped:" + itoa64(roundClaude)
+	if _, err := aClaude.s.storeMessage(aClaude.ctx, aClaude.session, "keep for claude resume", claudeKey, messageFrom{}, true); err != nil {
+		t.Fatal(err)
+	}
+	oldClaude := aClaude.clockNow().Add(-sessionEndedAfter - time.Hour).UnixMilli()
+	if _, err := aClaude.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'claude', last_seen_at = ?, ended_at = NULL WHERE id = ?`, oldClaude, aClaude.session); err != nil {
+		t.Fatal(err)
+	}
+	aClaude.s.expireOrphanNews(aClaude.ctx)
+	if st, _ := aClaude.messageState(claudeKey); st != MessageQueued {
+		t.Fatalf("idle Claude session message became %q, want queued", st)
+	}
+}

@@ -114,7 +114,11 @@ func (w *shipWaits) holder(ctx context.Context, q queryer, now time.Time, sessio
 	if n == 0 {
 		return func(*SessionMessage) bool { return false }
 	}
-	keys := map[string]shipWaitKey{}
+	type holdKeys struct {
+		task   int64
+		branch string
+	}
+	keys := map[string]holdKeys{}
 	return func(m *SessionMessage) bool {
 		if !shipNewsKey(m.stepKey) {
 			return false
@@ -127,13 +131,15 @@ func (w *shipWaits) holder(ctx context.Context, q queryer, now time.Time, sessio
 		k, ok := keys[kind+":"+id]
 		if !ok {
 			if t, bound := messageTask(ctx, q, m.stepKey); bound && t != 0 {
-				k = shipWaitKey{task: t}
-			} else if br, bound := messageBranch(ctx, q, m.stepKey); bound && br != "" {
-				k = shipWaitKey{branch: br}
+				k.task = t
+			}
+			if br, bound := messageBranch(ctx, q, m.stepKey); bound && br != "" {
+				k.branch = br
 			}
 			keys[kind+":"+id] = k
 		}
-		return (k.task != 0 || k.branch != "") && w.held(session, k, now)
+		return (k.task != 0 && w.held(session, shipWaitKey{task: k.task}, now)) ||
+			(k.branch != "" && w.held(session, shipWaitKey{branch: k.branch}, now))
 	}
 }
 
@@ -289,7 +295,7 @@ func (s *Service) shipWaitLapsed(ctx context.Context, session int64) {
 	}
 	w.mu.Unlock()
 	if lapsed {
-		s.releaseBatch(ctx, session)
+		s.releaseBatchWaiting(ctx, session, true)
 	}
 }
 
