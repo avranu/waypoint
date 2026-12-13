@@ -68,21 +68,21 @@ var scoutCheckCmd = &command{
 
 func cmdScoutRun(c *cli, args []string) error {
 	fs := c.flags()
-	modelsFlag := fs.String("models", "", "comma-separated cheap scout models (default claude/haiku)")
-	fallbackFlag := fs.String("fallback", "", "optional cross-model fallback on rate/plan limits")
+	modelsFlag := fs.String("models", "", "comma-separated cheap scout `MODELS` (default claude/haiku)")
+	fallbackFlag := fs.String("fallback", "", "optional cross-model fallback `MODEL` on rate/plan limits")
 	verifyFlag := fs.Bool("verify", false, "run Stage 3 anti-sycophancy verification on verified findings")
 	noVerifyFlag := fs.Bool("no-verify", false, "disable Stage 3 verification even if enabled in manifest")
-	verifyModelFlag := fs.String("verify-model", "", "cheap model for Stage 3 verification")
+	verifyModelFlag := fs.String("verify-model", "", "cheap `MODEL` for Stage 3 verification")
 	dedupFlag := fs.Bool("dedup", false, "force Stage 4 exact-partition deduplication")
 	noDedupFlag := fs.Bool("no-dedup", false, "disable automatic Stage 4 deduplication")
-	dedupModelFlag := fs.String("dedup-model", "", "cheap model for Stage 4 deduplication")
+	dedupModelFlag := fs.String("dedup-model", "", "cheap `MODEL` for Stage 4 deduplication")
 	dedupThreshold := fs.Int("dedup-threshold", scout.DefaultDedupThreshold, "auto-dedup threshold on surviving findings")
 	parallel := fs.Int("parallel", 0, "override per-provider concurrency cap (0 = provider defaults)")
 	timeout := fs.Duration("timeout", scout.DefaultSliceTimeout, "per-slice timeout")
 	batchTimeout := fs.Duration("batch-timeout", scout.DefaultBatchTimeout, "overall batch timeout")
 	maxSlices := fs.Int("max-slices", scout.DefaultMaxSlices, "hard cap on total slice×model runs")
 	budget := fs.Float64("budget", scout.DefaultBudgetUSD, "soft dispatch budget cap in USD")
-	baseRef := fs.String("base", "", "git base ref for merge-base diff-scope tagging")
+	baseRef := fs.String("base", "", "git base `REF` for merge-base diff-scope tagging")
 	noConfine := fs.Bool("no-confine", false, "allow CLIs or checkouts that cannot be confined (e.g. codex, antigravity)")
 	dryRun := fs.Bool("dry-run", false, "validate manifest, cheap-model rules, and CLI binary availability on PATH without invoking models")
 
@@ -405,7 +405,7 @@ func (c *cli) emitScoutDryRun(
 
 func cmdScoutShow(c *cli, args []string) error {
 	fs := c.flags()
-	sliceID := fs.String("slice", "", "show only results for this slice ID")
+	sliceID := fs.String("slice", "", "show only results for this slice `ID`")
 	raw := fs.Bool("raw", false, "show raw JSON or raw worker output")
 	pos, err := c.parse(fs, args)
 	if err != nil {
