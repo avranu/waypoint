@@ -130,8 +130,10 @@ const bindT3BranchSQL = `UPDATE autopilot_steps SET next_session = (
 // Without it the session would stop counting against the limit after that run.
 // Only a session that began after the step can be it: a person's session
 // already running never is. The first two also need a worktree, as
-// autopilot's tmux sessions have; a T3 thread's hooks report none, so the
-// third rests on the start's own branch instead.
+// autopilot's sessions have. The third does not ask for one (WP-2334 dropped
+// the test; whether production T3 rows carry the flag is not established,
+// WP-2345) and rests on the branch, which is unique to the start: an open
+// session of the user that began after the step on that very branch.
 // A start that reported its branch is not bound by a run: its session is the
 // one on that branch, and another session's run on the task would take the
 // step from it (audit 4251.1).

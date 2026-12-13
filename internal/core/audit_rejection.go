@@ -288,8 +288,8 @@ func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort 
 // another harness reports its own model (WP-2228) and is locked as
 // model-unknown when it doesn't, and a Claude name started through one (as
 // t3/antigravity/claude-opus-5-5) says less about what the thread runs.
-// Whether a T3 thread runs the model its start named is checked only once its
-// transcript has been read (transcriptModels); before that it is not (WP-2344).
+// Whether the thread ran the model its start named is checked against its
+// transcript (transcriptModels): without one read, the session is not ranked.
 //
 // Every qualifying start's model is returned, for the caller to take the
 // weakest as it does with the models a session reports. None when no step
@@ -345,10 +345,11 @@ func autopilotLaunchModels(ctx context.Context, q queryer, sessionID int64) ([]s
 
 // transcriptModels are the models the session's own calls ran with, as its
 // transcript recorded them (fact_model_calls); a sub-agent's calls are left
-// out. None until the transcript has been read. It is used only for a session
-// its autopilot start would rank, in place of the model the start asked for:
-// a thread that ran a weaker model than it was started with is ranked as
-// that one (the caller takes the weakest).
+// out. None until the transcript has been read. A session its autopilot start
+// would rank is ranked only once there are some, as the weakest of them and
+// the start's: the start says what was asked for, the transcript what ran, so
+// a thread that ran a weaker model than it was started with is ranked as that
+// one, and one whose transcript Waypoint has not read is not ranked.
 func transcriptModels(ctx context.Context, q queryer, sessionID int64) ([]string, error) {
 	rows, err := q.QueryContext(ctx, `SELECT DISTINCT f.model FROM agent_sessions x
 		JOIN fact_model_calls f ON f.session = x.cli_id AND f.user_id = x.user_id AND f.machine = x.machine
@@ -373,7 +374,8 @@ func transcriptModels(ctx context.Context, q queryer, sessionID int64) ([]string
 // and effort recorded for the session across agent_sessions, session_observed
 // and session_snapshots so a session cannot spoof a stronger model via hooks
 // before rejecting findings (WP-2036). fromStart says the model is none of
-// those but the one autopilot started the session with (autopilotLaunchModels).
+// those but the one autopilot started the session with (autopilotLaunchModels),
+// as its transcript bears out (transcriptModels).
 func rejecterModel(ctx context.Context, q queryer, actor *Actor) (m strength.Model, fromStart bool, err error) {
 	var model, effort string
 	if actor.RunnerJob != 0 {
@@ -441,16 +443,19 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (m strength.Mod
 					return strength.Model{}, false, err
 				}
 				fromStart = len(candidates) > 0
-				// What the thread's own calls ran with, when its transcript
-				// has been read, says more than what its start asked for.
+				// The start only asked for a model. What the thread's own
+				// calls ran with is in its transcript: until that has been
+				// read the model stays unknown, and then the weakest of the
+				// two counts.
 				if fromStart {
 					ran, err := transcriptModels(ctx, q, actor.Session)
 					if err != nil {
 						return strength.Model{}, false, err
 					}
-					if len(ran) > 0 {
-						candidates, fromStart = ran, false
+					if len(ran) == 0 {
+						candidates, fromStart = nil, false
 					}
+					candidates = append(candidates, ran...)
 				}
 			}
 			if len(candidates) > 0 {
@@ -633,7 +638,7 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 		if rejecterFromStart {
 			// Kept with the verdict so a rejection ranked by what autopilot
 			// started, not by what the session reported, can be told apart.
-			reason += "; the session reported no model, so this is the model of its autopilot start"
+			reason += "; the session reported no model, so this is the weakest of its autopilot start's model and the models its transcript shows"
 		}
 		out[r] = rejectionRecord{model: rejecter.Name, effort: rejecter.Effort, strength: string(verdict) + ": " + reason, fromStart: rejecterFromStart}
 	}

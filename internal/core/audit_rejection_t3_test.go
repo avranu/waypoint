@@ -19,11 +19,20 @@ import (
 // bound to the session (next_session) points at.
 
 // launchedAs binds session to autopilot step 1, whose start job launched it as
-// model; kickoff says whether the session consumed a kickoff prompt.
+// model and whose transcript shows that model; kickoff says whether the session consumed a kickoff prompt.
 func (re *rejectionEnv) launchedAs(session int64, model string, kickoff bool) {
 	re.t.Helper()
 	input, _ := json.Marshal(AutopilotJob{Key: "XXX-381", Model: model, Step: 1})
 	re.launchStep(1, session, string(input))
+	// Its transcript shows the thread ran what the start asked for (Opus
+	// when the start named no model, so that the start decides the case).
+	if session != 0 {
+		ran := "claude-opus-5-5"
+		if spec, err := ParseAutopilotModel(model); err == nil && spec.Model != "" {
+			ran = spec.Model
+		}
+		re.transcriptCall(session, "launched", ran, 0)
+	}
 	if kickoff {
 		re.exec(`INSERT INTO typed_prompts(session_id, hash, kind, created_at, expires_at, consumed_at) VALUES (?, 'h', ?, 1, 9, 2)`, session, TypedKickoff)
 	}
@@ -230,6 +239,7 @@ func TestLaunchModelNeedsAConcreteModel(t *testing.T) {
 	re := newRejectionEnv(t, "claude/haiku")
 	actor := re.session("", "")
 	re.launchStep(1, actor.Session, "{not json")
+	re.transcriptCall(actor.Session, "ran", "claude-opus-5-5", 0)
 	re.exec(`INSERT INTO typed_prompts(session_id, hash, kind, created_at, expires_at, consumed_at) VALUES (?, 'h', ?, 1, 9, 2)`, actor.Session, TypedKickoff)
 	if err := re.reject(actor, 1, "a.go:1"); err == nil || refusedUnknown(err) || !strings.Contains(err.Error(), "autopilot start job 901") {
 		t.Fatalf("err = %v", err)
@@ -346,6 +356,7 @@ func TestSeveralStartsDoNotDependOnTheirOrder(t *testing.T) {
 		actor := re.session("", "")
 		re.launchStep(1, actor.Session, inputs[0])
 		re.launchStep(2, actor.Session, inputs[1])
+		re.transcriptCall(actor.Session, "ran", "claude-opus-5-5", 0)
 		re.exec(`INSERT INTO typed_prompts(session_id, hash, kind, created_at, expires_at, consumed_at) VALUES (?, 'h', ?, 1, 9, 2)`, actor.Session, TypedKickoff)
 		if err := re.reject(actor, 1, "a.go:1"); err == nil || !strings.Contains(err.Error(), "autopilot start job") {
 			t.Fatalf("inputs %q: err = %v", inputs, err)
@@ -356,6 +367,7 @@ func TestSeveralStartsDoNotDependOnTheirOrder(t *testing.T) {
 		actor := re.session("", "")
 		re.launchStep(1, actor.Session, inputs[0])
 		re.launchStep(2, actor.Session, inputs[1])
+		re.transcriptCall(actor.Session, "ran", "claude-opus-5-5", 0)
 		re.exec(`INSERT INTO typed_prompts(session_id, hash, kind, created_at, expires_at, consumed_at) VALUES (?, 'h', ?, 1, 9, 2)`, actor.Session, TypedKickoff)
 		if err := re.reject(actor, 1, "a.go:1"); !refusedUnknown(err) {
 			t.Fatalf("inputs %q: err = %v", inputs, err)
@@ -405,6 +417,10 @@ func TestHookStartedT3SessionIsRankedAndStaysRankedPastTheTypedPromptSweep(t *te
 	}
 	actor := *re.admin
 	actor.Agent, actor.Session = "claude", res.Session
+	if err := re.reject(&actor, 1, "a.go:1 holds the lock"); !refusedUnknown(err) {
+		t.Fatalf("before its transcript is read: err = %v", err)
+	}
+	re.transcriptCall(res.Session, "m1", "claude-opus-5-5", 0)
 	if err := re.reject(&actor, 1, "a.go:1 holds the lock"); err != nil {
 		t.Fatalf("the session the hooks and the sweep bound: %v", err)
 	}
@@ -619,15 +635,14 @@ func (re *rejectionEnv) transcriptCall(session int64, uid, model string, sidecha
 		SELECT user_id, machine, cli_id, 'main.jsonl', 1, 1, ?, 1, 7, 'main', ?, ? FROM agent_sessions WHERE id = ?`, uid, sidechain, model, session)
 }
 
-// The transcript says which model the thread's calls ran with. When it has
-// any, that ranks a session with no reported model, not what its start asked
-// for: a thread started as Opus that ran Haiku can't reject Sonnet's finding
-// (check 4255.1). A sub-agent's calls are not the session's model.
-func TestTranscriptModelRanksBeforeTheStartsModel(t *testing.T) {
+// The start says what was asked for; the transcript says what the thread's
+// own calls ran with. The weakest of the two counts: a thread started as Opus
+// that ran Haiku can't reject Sonnet's finding (check 4255.1). A sub-agent's
+// calls are not the session's model.
+func TestTranscriptModelWeakerThanTheStartsRanksTheSession(t *testing.T) {
 	re := newRejectionEnv(t, "claude/sonnet")
 	weak := re.session("", "")
 	re.launchedAs(weak.Session, "t3/claudeAgent/claude-opus-5-5", true)
-	re.transcriptCall(weak.Session, "m1", "claude-opus-5-5", 0)
 	re.transcriptCall(weak.Session, "m2", "claude-haiku-5-5", 0)
 	if err := re.reject(weak, 1, "a.go:1 holds the lock"); err == nil || refusedUnknown(err) || !strings.Contains(err.Error(), "can't reject") {
 		t.Fatalf("a thread whose transcript shows Haiku: err = %v", err)
@@ -642,8 +657,27 @@ func TestTranscriptModelRanksBeforeTheStartsModel(t *testing.T) {
 	if err := re.reject(strong, 2, "b.go:2 holds the lock"); err != nil {
 		t.Fatalf("a thread whose own calls ran Opus, with a Haiku sub-agent: %v", err)
 	}
-	if f := re.finding(2); strings.Contains(f.DecidedStrength, "autopilot start") || !strings.Contains(f.DecidedModel, "opus-5-5") {
-		t.Fatalf("decided as %q, %q; want the transcript's model, not labelled as the start's", f.DecidedModel, f.DecidedStrength)
+	if f := re.finding(2); !strings.Contains(f.DecidedModel, "opus-5-5") || !strings.Contains(f.DecidedStrength, "transcript") {
+		t.Fatalf("decided as %q, %q", f.DecidedModel, f.DecidedStrength)
+	}
+}
+
+// What a start asked for is not what ran: until the session's transcript has
+// been read (or when it holds only a sub-agent's calls), the session stays
+// model-unknown (check 4256.1).
+func TestStartsModelAloneDoesNotRankASession(t *testing.T) {
+	re := newRejectionEnv(t, "claude/haiku")
+	actor := re.session("", "")
+	input, _ := json.Marshal(AutopilotJob{Key: "XXX-381", Model: "t3/claudeAgent/claude-opus-5-5", Step: 1})
+	re.launchStep(1, actor.Session, string(input))
+	re.exec(`INSERT INTO typed_prompts(session_id, hash, kind, created_at, expires_at, consumed_at) VALUES (?, 'h', ?, 1, 9, 2)`, actor.Session, TypedKickoff)
+	re.transcriptCall(actor.Session, "sub", "claude-opus-5-5", 1)
+	if err := re.reject(actor, 1, "a.go:1 holds the lock"); !refusedUnknown(err) {
+		t.Fatalf("no transcript of its own calls: err = %v", err)
+	}
+	re.transcriptCall(actor.Session, "m1", "claude-opus-5-5", 0)
+	if err := re.reject(actor, 1, "a.go:1 holds the lock"); err != nil {
+		t.Fatalf("once the transcript shows Opus: %v", err)
 	}
 }
 
