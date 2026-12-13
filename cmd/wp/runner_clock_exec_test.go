@@ -49,9 +49,12 @@ func TestAgentJobStopsAtItsWorkLimit(t *testing.T) {
 	fakeCLI(t, "claude", fakeClaudeSlow)
 	remote := newGitRepo(t)
 	p := newTestProc(t)
-	old := clockEvery
+	// The CLI's start counts as activity, so a silent one is stopped once
+	// activeWorkGrace has passed after the target.
+	old, oldGrace := clockEvery, activeWorkGrace
 	clockEvery = 50 * time.Millisecond
-	t.Cleanup(func() { clockEvery = old })
+	activeWorkGrace = 200 * time.Millisecond
+	t.Cleanup(func() { clockEvery, activeWorkGrace = old, oldGrace })
 	run := newRun(10 * time.Minute)
 	start := time.Now()
 	o := p.execAgent(context.Background(), run, "agent", agentJob{CLI: "claude", Prompt: "x", Repo: remote, WorkTimeout: 1})
