@@ -33,7 +33,7 @@ func timeoutRound(t *testing.T) (*bsEnv, int64) {
 	if b.State != BabysitWorking || len(jobs) != 1 {
 		t.Fatalf("no round for the comment: %+v", b)
 	}
-	if in := be.jobInput(jobs[0]); !in.KeepOnTimeout || !strings.Contains(in.Prompt, "what you had committed if the round is stopped before you finish") {
+	if in := be.jobInput(jobs[0]); !in.KeepOnTimeout || !strings.Contains(in.Prompt, "preserves committed work if the runner stops the round for hanging or timing out") {
 		t.Fatalf("round 1 isn't told its commits survive an early stop: %+v", in)
 	}
 	if in := be.jobInput(jobs[0]); strings.Contains(in.Prompt, "an hour") || strings.Contains(in.Prompt, "time runs out") {

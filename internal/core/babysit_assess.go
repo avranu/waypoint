@@ -40,7 +40,7 @@ const (
 	// babysitMaxAssessors is how many assessor rounds run between two of a
 	// person's answers.
 	babysitMaxAssessors = 3
-	assessorEffort      = "high"
+	assessorEffort      = babysitEffort
 	assessorJobTimeout  = 90 * 60
 	// parkWait starts the wait of a babysit parked for a person's answer.
 	parkWait = "waiting for a person's answer: "
@@ -1361,7 +1361,7 @@ func (s *Service) assessorPrompt(ctx context.Context, b *Babysit, pr *PullReques
 		"You may redo what earlier rounds did, or rebuild the change from %s, in new commits (the push isn't forced). "+
 		"A review comment that is wrong or belongs in later work: `wp pr ack ID --reject -m WHY` (file the later work with `wp new`); an audit finding that is wrong: `wp audit mark ID rejected -m WHY`, "+
 		"or real but for later work: file it with `wp new` and `wp audit mark ID confirmed --issue KEY` (not a critical or high one: fix or reject those); "+
-		"one you fixed: `wp pr fixed ID`. Commit each piece of work as soon as it is done: Waypoint pushes your commits when you end, or what you had committed if the round is stopped before you finish (uncommitted changes are dropped). "+
+		"one you fixed: `wp pr fixed ID`. Commit each piece of work as soon as it is done: Waypoint pushes your commits when you end, and preserves committed work if the runner stops the round for hanging or timing out (uncommitted changes are dropped). "+
 		depLockfilePromptRule(babysitExemptLockfiles(pr), true)+"\n"+
 		dependencyAgeRule+"\n"+
 		followUpTaskRule+"\n"+

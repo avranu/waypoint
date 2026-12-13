@@ -1426,4 +1426,53 @@ func TestEvalHookWaitRespectsExistingContextRoomAndDropsOversizeUnacked(t *testi
 	if c.loadState().Drops["wait_oversize/PostToolUse"] < 1 {
 		t.Fatalf("expected wait_oversize drop, got %+v", c.loadState().Drops)
 	}
+
+	// ETA-only reply that overflows maxSessionContext alongside existingLen must
+	// also be dropped AND counted in wait_oversize.
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	waitETAFor = func(string, string, string) string { return strings.Repeat("e", 400) }
+	cETA, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inNoSrv := hookEventInput{
+		SessionID:     "wait-eta-oversize",
+		AgentID:       "sub-1", // skips server fetch so lines == ""
+		HookEventName: "PostToolUse",
+		ToolName:      "Bash",
+		ToolInput:     json.RawMessage(`{"command":"sleep 5","run_in_background":true}`),
+	}
+	repETA, ackETA := evalHookWaitOpts(cETA, inNoSrv, true, maxSessionContext-200)
+	if !repETA.Empty() || ackETA != nil {
+		t.Fatalf("overflowing ETA-only wait reply should be dropped, got len=%d", len(repETA.Context))
+	}
+	if cETA.loadState().Drops["wait_oversize/PostToolUse"] < 1 {
+		t.Fatalf("overflowing ETA-only wait drop was not counted: %+v", cETA.loadState().Drops)
+	}
+
+	// Fitting reply with existingLen > 0 is delivered AND acked.
+	waitETAFor = func(string, string, string) string { return "" }
+	srvFit := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/sessions/outstanding":
+			_, _ = w.Write([]byte(`{"audit":16,"findings":["16.1"],"lines":"- fix 16.1"}`))
+		case "/api/v1/sessions/outstanding/told":
+			ackCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srvFit.Close()
+	t.Setenv("WAYPOINT_SERVER", srvFit.URL)
+	cFit, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repFit, ackFit := evalHookWaitOpts(cFit, in, true, 1000)
+	if repFit.Empty() || !strings.Contains(repFit.Context, "fix 16.1") || ackFit == nil {
+		t.Fatalf("fitting wait reply with existingLen=1000 should be delivered and ackable: rep=%+v ack=%v", repFit, ackFit != nil)
+	}
+	ackFit()
+	if ackCalls.Load() != 1 {
+		t.Fatalf("fitting wait reply ack count = %d, want 1", ackCalls.Load())
+	}
 }

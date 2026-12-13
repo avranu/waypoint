@@ -109,5 +109,8 @@ func TestSessionStartResumeSkipsDuplicateHint(t *testing.T) {
 		if !strings.HasSuffix(parsed.H.Ctx, contextCutNote) {
 			t.Errorf("%s truncated context lacks cut marker", ev["hook_event_name"])
 		}
+		if c.loadState().Drops["context_cut/"+ev["hook_event_name"]] < 1 {
+			t.Errorf("%s truncated context was not counted in Drops: %+v", ev["hook_event_name"], c.loadState().Drops)
+		}
 	}
 }

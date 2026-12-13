@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -19,12 +20,12 @@ var (
 	// procSampleEvery is how often the clock samples /proc and worktree git state
 	// for a running agent job.
 	procSampleEvery = 30 * time.Second
-	// hangQuietTimeout is how long a streaming agent may show no output, no git
-	// progress, and no meaningful process CPU/IO (while not waiting for a test
-	// slot) before the runner treats it as hung and stops it.
-	hangQuietTimeout = 15 * time.Minute
-	// hangToolQuietTimeout is the fallback quiet limit on non-Linux hosts (where
-	// /proc cannot observe child CPU/IO) while a tool call is open.
+	// hangQuietTimeout is how long a streaming agent with no open tool call or
+	// background child may show no output, no git progress, and no meaningful
+	// process CPU/IO (while not waiting) before the runner stops it as hung.
+	hangQuietTimeout = stallQuiet
+	// hangToolQuietTimeout is the quiet limit while a tool call or background
+	// child process is running (covering slow silent builds/commands on any OS).
 	hangToolQuietTimeout = 30 * time.Minute
 	// hangNonStreamQuietTimeout is the quiet limit for non-streaming CLIs (whose
 	// stdout is buffered until exit) when /proc is readable and shows no activity.
@@ -33,9 +34,9 @@ var (
 	// keep working past its soft WorkTimeout toward the hard wall ceiling.
 	activeWorkGrace = 5 * time.Minute
 	// hangCPUTicks and hangIOBytes are the minimum /proc deltas in a sample
-	// interval that count as real process work (matching stallWorkCPU in
+	// interval that count as real process work (reusing stallWorkCPU from
 	// stalled.go to filter idle timer noise).
-	hangCPUTicks uint64 = 20
+	hangCPUTicks uint64 = stallWorkCPU
 	hangIOBytes  uint64 = 4096
 
 	sampleWorkdirProcsFn = sampleWorkdirProcs
@@ -47,12 +48,14 @@ var (
 )
 
 // workdirProcSample summarizes live non-zombie processes owned by this user
-// whose cwd is inside a job's worktree.
+// inside (or descending from) a job's worktree.
 type workdirProcSample struct {
-	procs map[procKey]uint64 // pid+start -> cpu ticks (own + reaped children)
-	io    map[procKey]uint64 // pid+start -> rchar+wchar (only when /proc/<pid>/io is readable)
-	cpu   uint64             // sum of cpu ticks across matched procs
-	ioSum uint64             // sum of io bytes across matched procs
+	procs    map[procKey]uint64 // pid+start -> cpu ticks (own + reaped children)
+	io       map[procKey]uint64 // pid+start -> rchar+wchar (only when /proc/<pid>/io is readable)
+	cpu      uint64             // sum of cpu ticks across matched procs
+	ioSum    uint64             // sum of io bytes across matched procs
+	waiting  bool               // any process in the job tree is an explicit wp waiter (pr/ci/request wait, slot, test)
+	hasChild bool               // more than one live process in the job tree (e.g. backgrounded Bash child)
 }
 
 // procSampleActive reports whether cur shows meaningful CPU or I/O work
@@ -97,6 +100,14 @@ func (c clockCtx) Err() error {
 	return err
 }
 
+type clockPhase int
+
+const (
+	clockIdle clockPhase = iota
+	clockRunning
+	clockFinished
+)
+
 type jobClock struct {
 	start time.Time
 	wall  time.Duration
@@ -108,8 +119,7 @@ type jobClock struct {
 	now   func() time.Time
 
 	mu            sync.Mutex
-	attached      bool
-	finished      bool
+	phase         clockPhase
 	workDir       string
 	gitDir        string
 	commonDir     string
@@ -120,6 +130,8 @@ type jobClock struct {
 	lastSampleAt  time.Time
 	hasProcSample bool
 	procReadable  bool
+	procWaiting   bool
+	procHasChild  bool
 	prevProc      workdirProcSample
 	prevGitStamp  string
 	extended      bool
@@ -193,8 +205,7 @@ func (c *jobClock) attach(work string, streaming bool, calls *callClock) {
 	stamp := worktreeGitStamp(gitDir, commonDir)
 	now := c.now()
 	c.mu.Lock()
-	c.attached = true
-	c.finished = false
+	c.phase = clockRunning
 	c.workDir = work
 	c.gitDir = gitDir
 	c.commonDir = commonDir
@@ -205,21 +216,22 @@ func (c *jobClock) attach(work string, streaming bool, calls *callClock) {
 	c.lastSampleAt = time.Time{}
 	c.hasProcSample = false
 	c.procReadable = false
+	c.procWaiting = false
+	c.procHasChild = false
 	c.prevProc = workdirProcSample{}
 	c.prevGitStamp = stamp
 	c.mu.Unlock()
 }
 
 // detach stops liveness monitoring once the CLI subprocess has exited.
-// It also marks the agent's work finished so the soft work limit cannot
+// It transitions the clock to clockFinished so the soft work limit cannot
 // cancel post-exit commit/push delivery while the hard wall limit still holds.
 func (c *jobClock) detach() {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
-	c.attached = false
-	c.finished = true
+	c.phase = clockFinished
 	c.mu.Unlock()
 }
 
@@ -235,7 +247,7 @@ func (c *jobClock) noteOutput() {
 	c.mu.Unlock()
 }
 
-// activityWriter wraps w so any non-empty write records CLI activity.
+// activityWriter wraps w so any non-whitespace write records CLI activity.
 func (c *jobClock) activityWriter(w io.Writer) io.Writer {
 	return &clockActivityWriter{w: w, clock: c}
 }
@@ -246,7 +258,7 @@ type clockActivityWriter struct {
 }
 
 func (a *clockActivityWriter) Write(p []byte) (int, error) {
-	if len(p) > 0 && a.clock != nil {
+	if len(bytes.TrimSpace(p)) > 0 && a.clock != nil {
 		a.clock.noteOutput()
 	}
 	return a.w.Write(p)
@@ -305,39 +317,51 @@ func (c *jobClock) watch(p *runnerProc, run *jobRun, end <-chan struct{}) {
 	}
 }
 
+// noteGitProgressLocked updates activity and resets spin state when the
+// worktree git stamp changed. Caller must hold c.mu.
+func (c *jobClock) noteGitProgressLocked(stamp string, now time.Time) bool {
+	if stamp == "" || stamp == c.prevGitStamp {
+		return false
+	}
+	c.prevGitStamp = stamp
+	c.lastActivity = now
+	c.quietSince = now
+	if c.calls != nil {
+		c.calls.resetSpin()
+	}
+	return true
+}
+
 // stepLiveness evaluates hang detection and the soft work limit for one tick.
 // Returns true when it stopped the job context.
 func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration, slotWaiting bool) bool {
 	c.mu.Lock()
-	attached := c.attached
+	running := c.phase == clockRunning
 	workDir := c.workDir
 	gitDir := c.gitDir
 	commonDir := c.commonDir
 	calls := c.calls
-	needSample := attached && (c.lastSampleAt.IsZero() || now.Sub(c.lastSampleAt) >= procSampleEvery)
-	if attached && slotWaiting {
+	needSample := running && (c.lastSampleAt.IsZero() || now.Sub(c.lastSampleAt) >= procSampleEvery)
+	if running && slotWaiting {
 		c.quietSince = now
 	}
 	c.mu.Unlock()
 
-	if attached && calls != nil {
+	if running && !slotWaiting && calls != nil {
 		if what := calls.spun(); what != "" {
 			// Check git state immediately before stopping so a commit made
 			// between periodic samples clears the spin counter rather than
 			// being beaten by the 1s tick.
 			stamp := worktreeGitStamp(gitDir, commonDir)
 			c.mu.Lock()
-			if c.attached && !c.finished {
-				if stamp != "" && stamp != c.prevGitStamp {
-					c.prevGitStamp = stamp
-					c.lastActivity = now
-					c.quietSince = now
-					calls.resetSpin()
-				} else if curWhat := calls.spun(); curWhat != "" {
-					c.hungWhy = fmt.Sprintf("repeated the same tool call %d times in a row: `%s`", spinLoopLimit, curWhat)
-					c.stop(errJobHung)
-					c.mu.Unlock()
-					return true
+			if c.phase == clockRunning {
+				if !c.noteGitProgressLocked(stamp, now) {
+					if curWhat := calls.spun(); curWhat != "" {
+						c.hungWhy = fmt.Sprintf("repeated the same tool call %d times in a row: `%s`", spinLoopLimit, curWhat)
+						c.stop(errJobHung)
+						c.mu.Unlock()
+						return true
+					}
 				}
 			}
 			c.mu.Unlock()
@@ -348,18 +372,16 @@ func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration
 		stamp := worktreeGitStamp(gitDir, commonDir)
 		ps, ok := sampleWorkdirProcsFn(workDir)
 		c.mu.Lock()
-		if c.attached {
+		if c.phase == clockRunning {
 			c.lastSampleAt = now
-			if stamp != "" && stamp != c.prevGitStamp {
-				c.prevGitStamp = stamp
-				c.lastActivity = now
-				c.quietSince = now
-				if c.calls != nil {
-					c.calls.resetSpin()
-				}
-			}
+			c.noteGitProgressLocked(stamp, now)
 			if ok && len(ps.procs) > 0 {
 				c.procReadable = true
+				c.procWaiting = ps.waiting
+				c.procHasChild = ps.hasChild
+				if ps.waiting {
+					c.quietSince = now
+				}
 				if c.hasProcSample && procSampleActive(c.prevProc, ps) {
 					c.lastActivity = now
 					c.quietSince = now
@@ -367,10 +389,11 @@ func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration
 				c.prevProc = ps
 				c.hasProcSample = true
 			} else {
-				// No matched processes in work (e.g. child cd'd outside work
-				// or /proc unreadable): do not treat an empty sample as
-				// proof of zero CPU/I/O.
+				// No matched processes in worktree subtree (or /proc unreadable):
+				// do not treat an empty sample as proof of zero CPU/I/O.
 				c.procReadable = false
+				c.procWaiting = false
+				c.procHasChild = false
 				c.hasProcSample = false
 				c.prevProc = workdirProcSample{}
 			}
@@ -380,44 +403,49 @@ func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration
 
 	var logExtended string
 	c.mu.Lock()
-	if c.attached && !c.finished && !slotWaiting {
-		quiet := now.Sub(c.quietSince)
-		openTool := c.calls != nil && c.calls.openCount() > 0
-		var limit time.Duration
-		var sigDesc string
-		switch {
-		case c.streaming && c.procReadable:
-			sigDesc = "no output, CPU, or I/O"
-			if openTool {
-				limit = hangToolQuietTimeout
-			} else {
-				limit = hangQuietTimeout
-			}
-		case c.streaming:
-			sigDesc = "no output"
-			if openTool {
-				limit = hangToolQuietTimeout
-			} else {
-				limit = hangQuietTimeout
-			}
-		case c.procReadable:
-			limit, sigDesc = hangNonStreamQuietTimeout, "no stderr, CPU, or I/O"
-		}
-		if limit > 0 && quiet >= limit {
-			reason := fmt.Sprintf("%s for %s", sigDesc, quiet.Round(time.Second))
-			if c.calls != nil {
-				if what := c.calls.activeWhat(); what != "" {
-					reason += " while running " + what
+	if c.phase == clockRunning {
+		explicitWait := slotWaiting || c.procWaiting || (c.calls != nil && c.calls.hasWaiter())
+		if explicitWait {
+			c.quietSince = now
+		} else {
+			quiet := now.Sub(c.quietSince)
+			openOrChild := c.procHasChild || (c.calls != nil && c.calls.openCount() > 0)
+			var limit time.Duration
+			var sigDesc string
+			switch {
+			case c.streaming && c.procReadable:
+				sigDesc = "no output, CPU, or I/O"
+				if openOrChild {
+					limit = hangToolQuietTimeout
+				} else {
+					limit = hangQuietTimeout
 				}
+			case c.streaming:
+				sigDesc = "no output"
+				if openOrChild {
+					limit = hangToolQuietTimeout
+				} else {
+					limit = hangQuietTimeout
+				}
+			case c.procReadable:
+				limit, sigDesc = hangNonStreamQuietTimeout, "no stderr, CPU, or I/O"
 			}
-			c.hungWhy = reason
-			c.stop(errJobHung)
-			c.mu.Unlock()
-			return true
+			if limit > 0 && quiet >= limit {
+				reason := fmt.Sprintf("%s for %s", sigDesc, quiet.Round(time.Second))
+				if c.calls != nil {
+					if what := c.calls.activeWhat(); what != "" {
+						reason += " while running " + what
+					}
+				}
+				c.hungWhy = reason
+				c.stop(errJobHung)
+				c.mu.Unlock()
+				return true
+			}
 		}
 	}
-	if !c.finished && c.work > 0 && now.Sub(c.start)-waited >= c.work {
-		active := c.attached && (slotWaiting || (!c.lastActivity.IsZero() && now.Sub(c.lastActivity) < activeWorkGrace))
+	if c.phase != clockFinished && c.work > 0 && now.Sub(c.start)-waited >= c.work {
+		active := slotWaiting || c.procWaiting || (!c.lastActivity.IsZero() && now.Sub(c.lastActivity) < activeWorkGrace)
 		if active {
 			if !c.extended {
 				c.extended = true

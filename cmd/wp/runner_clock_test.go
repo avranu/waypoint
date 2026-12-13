@@ -210,6 +210,23 @@ func TestJobClockDetectsQuietHangAndRespectsActiveSignals(t *testing.T) {
 	if why := cEmpty.hungReason(); strings.Contains(why, "CPU") {
 		t.Errorf("empty /proc sample falsely claimed CPU/IO observation: %q", why)
 	}
+
+	// 6. An open Bash call running `wp pr wait` (server-held silent wait) must NOT
+	// be killed as hung past hangToolQuietTimeout.
+	sampleWorkdirProcsFn = func(string) (workdirProcSample, bool) {
+		k := procKey{pid: 103, start: 1}
+		return workdirProcSample{procs: map[procKey]uint64{k: 10}, io: map[procKey]uint64{k: 100}, cpu: 10, ioSum: 100}, true
+	}
+	waitCalls := &callClock{}
+	waitCalls.begin("w1", "Bash wp pr wait 42")
+	runWait := &jobRun{id: 19, timeout: 10 * time.Second, out: newLogSink()}
+	ctxWait, cancelWait, cWait := p.jobClock(context.Background(), runWait, 0)
+	defer cancelWait()
+	cWait.attach(t.TempDir(), true, waitCalls)
+	if ended(ctxWait, 350*time.Millisecond) {
+		t.Fatalf("silent wp pr wait call was falsely killed as hung: cause=%v why=%q", context.Cause(ctxWait), cWait.hungReason())
+	}
+	cWait.detach()
 }
 
 func TestJobClockDetectsSpinLoopWithoutFalsePositivesOnDistinctInputsOrResults(t *testing.T) {
@@ -240,6 +257,55 @@ func TestJobClockDetectsSpinLoopWithoutFalsePositivesOnDistinctInputsOrResults(t
 		t.Fatalf("polling with changing tool_result falsely triggered spin loop: %q", got)
 	}
 
+	// 2b. The Nth identical call must NOT trip spin detection before its tool_result
+	// arrives; if that Nth call finishes with a new result, the counter resets.
+	pendingCalls := &callClock{}
+	for i := 0; i < 4; i++ {
+		id := fmt.Sprintf("pr%d", i)
+		pendingCalls.beginSig(id, "Bash "+hint(poll), toolCallSig("Bash", poll))
+		pendingCalls.endResult(id, `true:"exit status 1"`)
+	}
+	pendingCalls.beginSig("pr4", "Bash "+hint(poll), toolCallSig("Bash", poll))
+	if got := pendingCalls.spun(); got != "" {
+		t.Fatalf("spin detector fired before Nth call's tool_result arrived: %q", got)
+	}
+	pendingCalls.endResult("pr4", `false:"recovered"`)
+	if got := pendingCalls.spun(); got != "" {
+		t.Fatalf("Nth call with changed result still triggered spin loop: %q", got)
+	}
+
+	// 2c. Slow non-error polling with unchanged output (spaced past spinRapidWindow)
+	// must NOT trigger spin detection, while failing calls or rapid tight loops DO.
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	slowCalls := &callClock{now: func() time.Time { return now }}
+	for i := 0; i < 6; i++ {
+		id := fmt.Sprintf("sp%d", i)
+		slowCalls.beginSig(id, "Bash "+hint(poll), toolCallSig("Bash", poll))
+		now = now.Add(2 * time.Minute)
+		slowCalls.endResult(id, `false:"pending"`)
+	}
+	if got := slowCalls.spun(); got != "" {
+		t.Fatalf("slow non-error status polling falsely triggered spin loop: %q", got)
+	}
+
+	// 2d. A job waiting on a test slot must NOT be stopped by the spin detector.
+	runSlotSpin := &jobRun{id: 20, timeout: 10 * time.Second, out: newLogSink()}
+	ctxSlotSpin, cancelSlotSpin, cSlotSpin := p.jobClock(context.Background(), runSlotSpin, 0)
+	defer cancelSlotSpin()
+	appendWait(t, cSlotSpin, "wait")
+	slotSpinCalls := &callClock{}
+	same := map[string]any{"command": "go test ./broken"}
+	for i := 0; i < 5; i++ {
+		id := fmt.Sprintf("ss%d", i)
+		slotSpinCalls.beginSig(id, "Bash "+hint(same), toolCallSig("Bash", same))
+		slotSpinCalls.endResult(id, `true:"exit status 1"`)
+	}
+	cSlotSpin.attach(t.TempDir(), true, slotSpinCalls)
+	if ended(ctxSlotSpin, 120*time.Millisecond) {
+		t.Fatalf("slot-waiting job was stopped by spin detector: %v (%q)", context.Cause(ctxSlotSpin), cSlotSpin.hungReason())
+	}
+	cSlotSpin.detach()
+
 	// 3. Git progress between identical tool calls clears the spin counter
 	// immediately on the 1s tick without waiting for procSampleEvery.
 	repo := newGitRepo(t)
@@ -251,7 +317,6 @@ func TestJobClockDetectsSpinLoopWithoutFalsePositivesOnDistinctInputsOrResults(t
 	procSampleEvery = time.Hour // prove immediate git check does not wait for periodic sample
 	t.Cleanup(func() { procSampleEvery = oldSample })
 	cGit.attach(repo, true, gitCalls)
-	same := map[string]any{"command": "go test ./broken"}
 	for i := 0; i < 4; i++ {
 		id := fmt.Sprintf("g%d", i)
 		gitCalls.beginSig(id, "Bash "+hint(same), toolCallSig("Bash", same))
@@ -320,5 +385,59 @@ func TestJobClockExtendsSoftWorkLimitWhileActivelyProgressing(t *testing.T) {
 	}
 	if got := c.timedOutAfter(); !strings.Contains(got, "past its 1s target") {
 		t.Errorf("timedOutAfter = %q", got)
+	}
+}
+
+func TestJobClockExemptsProcWaiterAndExtendsForBackgroundChild(t *testing.T) {
+	p := clockProc(t)
+	oldQuiet, oldToolQuiet, oldSample := hangQuietTimeout, hangToolQuietTimeout, procSampleEvery
+	hangQuietTimeout = 100 * time.Millisecond
+	hangToolQuietTimeout = 450 * time.Millisecond
+	procSampleEvery = 25 * time.Millisecond
+	t.Cleanup(func() {
+		hangQuietTimeout, hangToolQuietTimeout, procSampleEvery = oldQuiet, oldToolQuiet, oldSample
+	})
+
+	// 1. A background Waypoint waiter detected via /proc cmdline (waiting=true)
+	// must NOT be stopped as hung even with zero CPU/IO and zero output.
+	oldSampler := sampleWorkdirProcsFn
+	sampleWorkdirProcsFn = func(string) (workdirProcSample, bool) {
+		return workdirProcSample{
+			procs:   map[procKey]uint64{{pid: 501, start: 1}: 1},
+			waiting: true,
+		}, true
+	}
+	t.Cleanup(func() { sampleWorkdirProcsFn = oldSampler })
+
+	runWait := &jobRun{id: 21, timeout: 10 * time.Second, out: newLogSink()}
+	ctxWait, cancelWait, cWait := p.jobClock(context.Background(), runWait, 0)
+	defer cancelWait()
+	cWait.attach(t.TempDir(), true, &callClock{})
+	if ended(ctxWait, 250*time.Millisecond) {
+		t.Fatalf("proc-detected Waypoint waiter was killed as hung: %v (%q)", context.Cause(ctxWait), cWait.hungReason())
+	}
+	cWait.detach()
+
+	// 2. A quiet backgrounded child process (hasChild=true, no open foreground tool)
+	// gets hangToolQuietTimeout instead of hangQuietTimeout, and still stops once
+	// hangToolQuietTimeout elapses with zero CPU/IO/output.
+	sampleWorkdirProcsFn = func(string) (workdirProcSample, bool) {
+		return workdirProcSample{
+			procs: map[procKey]uint64{
+				{pid: 601, start: 1}: 1,
+				{pid: 602, start: 2}: 1,
+			},
+			hasChild: true,
+		}, true
+	}
+	runChild := &jobRun{id: 22, timeout: 10 * time.Second, out: newLogSink()}
+	ctxChild, cancelChild, cChild := p.jobClock(context.Background(), runChild, 0)
+	defer cancelChild()
+	cChild.attach(t.TempDir(), true, &callClock{})
+	if ended(ctxChild, 220*time.Millisecond) {
+		t.Fatalf("background child process was stopped at hangQuietTimeout instead of hangToolQuietTimeout: %v", context.Cause(ctxChild))
+	}
+	if !ended(ctxChild, 2*time.Second) || !errors.Is(context.Cause(ctxChild), errJobHung) {
+		t.Fatalf("silent wedged background child was not stopped at hangToolQuietTimeout: err=%v cause=%v", ctxChild.Err(), context.Cause(ctxChild))
 	}
 }

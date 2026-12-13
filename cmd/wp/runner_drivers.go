@@ -160,9 +160,11 @@ type callClock struct {
 	done          []timedCall
 	now           func() time.Time
 	lastSig       string
+	lastWhat      string
 	lastSigID     string
 	lastResultSig string
 	hasResultSig  bool
+	streakStart   time.Time
 	repeatRuns    int
 	spinWhat      string
 }
@@ -181,9 +183,14 @@ const (
 )
 
 // spinLoopLimit is how many consecutive byte-for-byte identical tool calls
-// (with non-empty inputs and no other tool calls or git progress in between)
-// indicate a wedged spin loop. A var so tests can exercise it cleanly.
-var spinLoopLimit = 15
+// producing identical results (with no other tool calls or git progress in
+// between) indicate a wedged spin loop. spinRapidWindow distinguishes tight
+// non-error spin loops from slow legitimate status polling; repeated identical
+// tool errors (is_error: true) trip regardless of pacing. Vars for tests.
+var (
+	spinLoopLimit   = 15
+	spinRapidWindow = 5 * time.Minute
+)
 
 func toolCallSig(name string, input map[string]any) string {
 	if name == "" || len(input) == 0 {
@@ -213,41 +220,44 @@ func (c *callClock) beginSig(id, what, sig string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	now := c.clock()
 	if id != "" {
 		if c.open == nil {
 			c.open = map[string]timedCall{}
 		}
-		c.open[id] = timedCall{what: excerpt(what, 120), start: c.clock()}
+		c.open[id] = timedCall{what: excerpt(what, 120), start: now}
 	}
 	if sig != "" {
 		if sig == c.lastSig {
-			c.repeatRuns++
 			c.lastSigID = id
+			c.lastWhat = excerpt(what, 120)
 		} else {
 			c.lastSig = sig
+			c.lastWhat = excerpt(what, 120)
 			c.lastSigID = id
 			c.lastResultSig = ""
 			c.hasResultSig = false
-			c.repeatRuns = 1
+			c.streakStart = now
+			c.repeatRuns = 0
 			c.spinWhat = ""
-		}
-		if c.repeatRuns >= spinLoopLimit {
-			c.spinWhat = excerpt(what, 120)
 		}
 	} else {
 		c.lastSig = ""
+		c.lastWhat = ""
 		c.lastSigID = ""
 		c.lastResultSig = ""
 		c.hasResultSig = false
+		c.streakStart = time.Time{}
 		c.repeatRuns = 0
 		c.spinWhat = ""
 	}
 }
 
 // endResult finishes a tool call and compares its result signature against the
-// previous identical call's result: if the result changed (e.g., legitimate
-// polling whose status output advances), the spin counter resets so only
-// identical calls producing identical results trip spinLoopLimit.
+// previous identical call's result: spinWhat is armed only after the call's
+// result arrives and matches, and only when the call is failing (is_error) or
+// the streak occurred rapidly (inside spinRapidWindow), so slow legitimate
+// non-error polling and calls whose results change are never killed.
 func (c *callClock) endResult(id, resultSig string) {
 	if c == nil {
 		return
@@ -261,15 +271,19 @@ func (c *callClock) endResult(id, resultSig string) {
 	if id != c.lastSigID || c.lastSig == "" {
 		return
 	}
-	if !c.hasResultSig {
+	now := c.clock()
+	if !c.hasResultSig || resultSig != c.lastResultSig {
 		c.lastResultSig = resultSig
 		c.hasResultSig = true
-		return
-	}
-	if resultSig != c.lastResultSig {
-		c.lastResultSig = resultSig
+		c.streakStart = now
 		c.repeatRuns = 1
 		c.spinWhat = ""
+		return
+	}
+	c.repeatRuns++
+	isErr := strings.HasPrefix(resultSig, "true:")
+	if c.repeatRuns >= spinLoopLimit && (isErr || now.Sub(c.streakStart) < spinRapidWindow) {
+		c.spinWhat = c.lastWhat
 	}
 }
 
@@ -280,11 +294,43 @@ func (c *callClock) resetSpin() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.lastSig = ""
+	c.lastWhat = ""
 	c.lastSigID = ""
 	c.lastResultSig = ""
 	c.hasResultSig = false
+	c.streakStart = time.Time{}
 	c.repeatRuns = 0
 	c.spinWhat = ""
+}
+
+// hasWaiter reports whether any currently open tool call is running a known
+// Waypoint waiter command (wp pr wait, wp ci wait, wp request wait, wp slot,
+// wp testsum, wp test), so silent server-held waits are never treated as hung.
+func (c *callClock) hasWaiter() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, t := range c.open {
+		if isWaiterWhat(t.what) {
+			return true
+		}
+	}
+	return false
+}
+
+func isWaiterWhat(what string) bool {
+	cmd, ok := strings.CutPrefix(strings.TrimSpace(what), "Bash ")
+	if !ok || cmd == "" {
+		return false
+	}
+	for _, sc := range parseShell(cmd) {
+		if len(sc.Words) >= 2 && wpWaiter(&procEntry{args: sc.Words}) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *callClock) spun() string {

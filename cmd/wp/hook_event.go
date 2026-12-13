@@ -817,7 +817,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 					return harness.Reply{
 						Event:    harness.EventSessionStart,
 						RawEvent: in.RawEvent,
-						Context:  cutContext(text),
+						Context:  c.cutHookContext(in.HookEventName, text),
 					}, nil
 				}
 				return harness.Reply{}, nil
@@ -825,7 +825,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			return harness.Reply{
 				Event:    harness.EventSessionStart,
 				RawEvent: in.RawEvent,
-				Context:  buildSessionStartContext(c.withTidyHint("", in), kit),
+				Context:  c.sessionStartContext(c.withTidyHint("", in), kit),
 			}, nil
 		}
 		if shipText != "" {
@@ -856,7 +856,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 				return harness.Reply{
 					Event:    harness.EventSessionStart,
 					RawEvent: in.RawEvent,
-					Context:  cutContext(text),
+					Context:  c.cutHookContext(in.HookEventName, text),
 				}, nil
 			}
 			return harness.Reply{}, nil
@@ -864,11 +864,11 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		return harness.Reply{
 			Event:    harness.EventSessionStart,
 			RawEvent: in.RawEvent,
-			Context:  buildSessionStartContext(joinParts(res.Instructions, text), kit),
+			Context:  c.sessionStartContext(joinParts(res.Instructions, text), kit),
 		}, nil
 	case "SubagentStart":
 		if res.Instructions != "" {
-			return harness.Reply{Event: harness.EventSubagentStart, RawEvent: in.RawEvent, Context: cutContext(res.Instructions)}, nil
+			return harness.Reply{Event: harness.EventSubagentStart, RawEvent: in.RawEvent, Context: c.cutHookContext(in.HookEventName, res.Instructions)}, nil
 		}
 	case "UserPromptSubmit":
 		c.saveEnvHosts(ev.Repo, res.EnvHosts)
@@ -908,10 +908,32 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 
 // buildSessionStartContext builds the combined startup context text for any harness.
 func buildSessionStartContext(text, kit string) string {
+	ctx, _ := buildSessionStartContextTracked(text, kit)
+	return ctx
+}
+
+func (c *cli) sessionStartContext(text, kit string) string {
+	ctx, cut := buildSessionStartContextTracked(text, kit)
+	if cut {
+		c.countDrop("context_cut", "SessionStart", 1)
+	}
+	return ctx
+}
+
+func (c *cli) cutHookContext(event, s string) string {
+	if len(s) > maxSessionContext {
+		c.countDrop("context_cut", event, 1)
+	}
+	return cutContext(s)
+}
+
+func buildSessionStartContextTracked(text, kit string) (string, bool) {
 	ctx := sessionHint
+	cut := false
 	if text = strings.TrimSpace(text); text != "" {
 		if room := maxSessionContext - len(ctx) - 2; room < len(text) {
 			text = cutContextTo(text, max(room, 0))
+			cut = true
 		}
 		if text != "" {
 			ctx = text + "\n\n" + ctx
@@ -920,10 +942,11 @@ func buildSessionStartContext(text, kit string) string {
 	if kit = strings.TrimSpace(kit); kit != "" {
 		const kitEllipsis = "…"
 		if room := maxSessionContext - len(ctx) - 2; room < len(kit) {
+			cut = true
 			if room <= len(kitEllipsis) {
 				kit = ""
-			} else if cut := truncateUTF8(kit, room-len(kitEllipsis)); cut != "" {
-				kit = cut + kitEllipsis
+			} else if clipped := truncateUTF8(kit, room-len(kitEllipsis)); clipped != "" {
+				kit = clipped + kitEllipsis
 			} else {
 				kit = ""
 			}
@@ -932,7 +955,7 @@ func buildSessionStartContext(text, kit string) string {
 			ctx += "\n\n" + kit
 		}
 	}
-	return ctx
+	return ctx, cut
 }
 
 // askHint is the one line every session starts with (WP-96): questions end

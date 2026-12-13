@@ -236,10 +236,7 @@ func evalHookWaitOpts(c *cli, in hookEventInput, allowServer bool, existingLen i
 	// outstanding work and bundled messages (WP-1869). Guard-stopped or paused
 	// sessions stay quiet until resumed/typed.
 	canFetch := in.AgentID == "" && c.server() != "" && c.token() != "" && c.activePause() == nil && c.guardStopped(in.SessionID) == ""
-	room := maxSessionContext - bundleContextReserve - existingLen
-	if existingLen > 0 {
-		room -= 2
-	}
+	room := hookContextRoom(existingLen)
 	if !allowServer {
 		// Harnesses without PostToolContext (Antigravity) cannot emit context
 		// here without risking DeferredNotes eviction; arm WantFindings so the
@@ -301,11 +298,7 @@ func evalHookWaitOpts(c *cli, in hookEventInput, allowServer bool, existingLen i
 			head = "Updates from Waypoint while it runs:\n"
 		}
 		cand += head + lines
-		total := len(cand)
-		if existingLen > 0 {
-			total += existingLen + 2
-		}
-		if total > maxSessionContext {
+		if hookContextTotal(existingLen, len(cand)) > maxSessionContext {
 			lines, told, msgIDs, named = "", nil, nil, nil
 			if claimBundle {
 				c.clearBundleInFlight(in.SessionID)
@@ -320,7 +313,8 @@ func evalHookWaitOpts(c *cli, in hookEventInput, allowServer bool, existingLen i
 	if text == "" {
 		return harness.Reply{}, nil
 	}
-	if lines == "" && existingLen > 0 && existingLen+2+len(text) > maxSessionContext {
+	if lines == "" && existingLen > 0 && hookContextTotal(existingLen, len(text)) > maxSessionContext {
+		c.countDrop("wait_oversize", "PostToolUse", 1)
 		return harness.Reply{}, nil
 	}
 	sid := in.SessionID

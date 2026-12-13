@@ -284,11 +284,13 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	if err != nil {
 		return p.agentError(ctx, run, "can't get the repository: %v", err)
 	}
+	clock.noteOutput()
 	env := p.gitProtocolEnv()
 	baseSHA, err := p.resolveBase(ctx, bare, in.Base, env)
 	if err != nil {
 		return p.agentError(ctx, run, "%v", err)
 	}
+	clock.noteOutput()
 	if err := os.MkdirAll(filepath.Join(p.cacheDir(), "work"), 0o750); err != nil {
 		return failed("%v", err)
 	}
@@ -318,6 +320,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	if _, err := p.git(ctx, bare, "worktree", "add", "--detach", "--quiet", work, baseSHA); err != nil {
 		return p.agentError(ctx, run, "%v", err)
 	}
+	clock.noteOutput()
 	if in.Branch != "" {
 		if _, err := p.git(ctx, work, "checkout", "--quiet", "-B", in.Branch); err != nil {
 			return p.agentError(ctx, run, "%v", err)
@@ -443,10 +446,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	var stderrTail tailBuffer
 	if drv.isStream {
 		lw := &lineWriter{
-			fn: func(l []byte) {
-				clock.noteOutput()
-				drv.line(l, run.out)
-			},
+			fn:         func(l []byte) { drv.line(l, run.out) },
 			onActivity: clock.noteOutput,
 		}
 		cmd.Stdout = lw
@@ -474,18 +474,12 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		errLines.flush()
 	}
 	switch {
-	case errors.Is(context.Cause(ctx), errJobHung):
-		hung := outcome{State: "failed", Error: fmt.Sprintf("The %s timed out after appearing hung (%s) and was stopped.", bin, clock.hungReason())}
-		if spent := drv.calls.spent(); spent != "" {
-			fmt.Fprintf(run.out, "\n%s\n", spent)
-			hung.Error += " " + spent
-		}
-		if in.KeepOnTimeout && !in.ReadOnly {
-			return p.salvage(ctx, run, in, bare, work, env, baseSHA, hung, &pushed)
-		}
-		return hung
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		timedOut := outcome{State: "failed", Error: fmt.Sprintf("The %s timed out after %s and was stopped.", bin, clock.timedOutAfter())}
+		errMsg := fmt.Sprintf("The %s timed out after %s and was stopped.", bin, clock.timedOutAfter())
+		if errors.Is(context.Cause(ctx), errJobHung) {
+			errMsg = fmt.Sprintf("The %s timed out after appearing hung (%s) and was stopped.", bin, clock.hungReason())
+		}
+		timedOut := outcome{State: "failed", Error: errMsg}
 		if spent := drv.calls.spent(); spent != "" {
 			fmt.Fprintf(run.out, "\n%s\n", spent)
 			timedOut.Error += " " + spent
@@ -538,7 +532,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		// with the runner's environment (audit #1748.1).
 		var chk *prePushCheck
 		if in.perm() == "edit_run" && !in.Confine && in.Patch == "" {
-			chk = &prePushCheck{env: cmd.Env, fix: p.prePushFix(run, in, path, work, cmd.Env)}
+			chk = &prePushCheck{env: cmd.Env, fix: p.prePushFix(run, in, path, work, cmd.Env, clock)}
 		}
 		return p.deliver(ctx, run, in, bare, work, env, baseSHA, result, &pushed, chk)
 	}

@@ -331,7 +331,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			// instructions the server answers with (ADR146).
 			if l := c.bindSubagent(in.SessionID, pHash, in.Prompt, in.TranscriptPath, noPrompts); l != nil {
 				if text := subagentStarted(c, in, l, noPrompts); text != "" {
-					parts = append(parts, cutContext(text))
+					parts = append(parts, c.cutHookContext(harness.EventSubagentStart, text))
 				}
 			}
 		}
@@ -597,13 +597,12 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				c.setDeferredStop(in.SessionID, burnRep.StopReason)
 			}
 		}
-		waitExisting := extraLen
 		if burnRep.Context != "" {
 			notes = append(notes, burnRep.Context)
-			if waitExisting > 0 {
-				waitExisting += 2
-			}
-			waitExisting += len(burnRep.Context)
+		}
+		waitExisting := extraLen
+		if len(notes) > 0 {
+			waitExisting = hookContextTotal(extraLen, len(strings.Join(notes, "\n\n")))
 		}
 
 		waitRep, waitAck := evalHookWaitOpts(c, toolIn, caps.PostToolContext, waitExisting)
