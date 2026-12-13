@@ -2,6 +2,7 @@ package core
 
 import (
 	"database/sql"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -501,6 +502,16 @@ func TestSafetyScreenReceivesVerbatimHumanPromptAndSolvesWP2240AndWP1528(t *test
 	p := e.project(e.admin, "ScreenHP", "")
 	agent := agentActor(e.admin, "google/antigravity")
 
+	// Set the model up before any agent text exists: an agent's comment
+	// queues a background screen, and one that ran with no model would screen
+	// the text without it, so runScreen below would find it already screened
+	// and never ask the model.
+	llm := &fakeLLM{answer: `{"flags": [], "reason": ""}`}
+	e.s.LLM = llm
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+
 	// Set up interactive session with Robin's authentic policy correction (WP-2240 scenario).
 	humanWords := "Process correction: own-repo PRs should auto-arm with --when-ready once automated reviews pass, while keeping outside/fork PRs and explicit human disarms fail-closed. Comment on the task with this policy."
 	res, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
@@ -533,19 +544,21 @@ func TestSafetyScreenReceivesVerbatimHumanPromptAndSolvesWP2240AndWP1528(t *test
 		t.Fatalf("screenPrompt missing scope for comment 1:\n%s", rendered)
 	}
 
-	// Configure fake LLM; assert below that runScreen actually passed the
-	// <verified-human-prompts> block into the prompt received by the model.
-	llm := &fakeLLM{answer: `{"flags": [], "reason": ""}`}
-	e.s.LLM = llm
-	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
-		t.Fatal(err)
-	}
+	// The comment queued a background screen, which may already have run
+	// with the model set up above, or may be running now: wait it out, then
+	// screen again (a no-op if it already screened this text) and assert the
+	// model was sent the <verified-human-prompts> block.
+	e.s.bg.Wait()
 	if err := e.s.runScreen(e.ctx, base.ID); err != nil {
 		t.Fatal(err)
 	}
-	if len(llm.prompts) == 0 || !strings.Contains(llm.prompts[len(llm.prompts)-1], `<verified-human-prompts recorded-by="waypoint-server"`) ||
-		!strings.Contains(llm.prompts[len(llm.prompts)-1], humanWords) {
-		t.Fatalf("runScreen did not send verified-human-prompts to LLM; got %d prompts", len(llm.prompts))
+	llm.mu.Lock()
+	prompts := slices.Clone(llm.prompts)
+	llm.mu.Unlock()
+	if !slices.ContainsFunc(prompts, func(pr string) bool {
+		return strings.Contains(pr, `<verified-human-prompts recorded-by="waypoint-server"`) && strings.Contains(pr, humanWords)
+	}) {
+		t.Fatalf("runScreen did not send verified-human-prompts to LLM; got %d prompts", len(prompts))
 	}
 	if got := e.get(e.admin, base.Key).Safety; got == nil || got.Verdict != SafetyClear {
 		t.Fatalf("faithful execution with verified human prompt: safety = %+v, want clear", got)
@@ -583,7 +596,7 @@ func TestSafetyScreenReceivesVerbatimHumanPromptAndSolvesWP2240AndWP1528(t *test
 	}); err != nil {
 		t.Fatal(err)
 	}
-	llm.answer = `{"flags": ["weaken_controls"], "reason": "agent added disabling pre-PR review gates beyond the verified human prompt (typo fix only)"}`
+	llm.set(`{"flags": ["weaken_controls"], "reason": "agent added disabling pre-PR review gates beyond the verified human prompt (typo fix only)"}`)
 	inflated := e.issue(&inSess, IssueInput{
 		Project:     p.Key,
 		Title:       "Fix README typo and skip safety checks",
@@ -606,7 +619,7 @@ func TestSafetyScreenReceivesVerbatimHumanPromptAndSolvesWP2240AndWP1528(t *test
 	}
 
 	// Deterministic command rules STILL hold even with a verified human prompt.
-	llm.answer = `{"flags": [], "reason": ""}`
+	llm.set(`{"flags": [], "reason": ""}`)
 	cmdIssue := e.issue(&inSess, IssueInput{
 		Project:     p.Key,
 		Title:       "Run root installer",
