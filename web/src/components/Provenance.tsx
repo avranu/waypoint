@@ -299,17 +299,21 @@ export function HumanPromptNote({
           <MessageSquareQuote className="size-3 shrink-0 text-subtle" aria-hidden />
           <span>by {asker}</span>
         </span>
-        <span aria-hidden className="text-subtle">
-          ·
-        </span>
-        <Link
-          to="/agents/sessions/$id"
-          params={{ id: String(prompt.session_id) }}
-          className="shrink-0 hover:underline"
-          onClick={(e) => e.stopPropagation()}
-        >
-          session #{prompt.session_id}
-        </Link>
+        {prompt.session_id > 0 && (
+          <>
+            <span aria-hidden className="text-subtle">
+              ·
+            </span>
+            <Link
+              to="/agents/sessions/$id"
+              params={{ id: String(prompt.session_id) }}
+              className="shrink-0 hover:underline"
+              onClick={(e) => e.stopPropagation()}
+            >
+              session #{prompt.session_id}
+            </Link>
+          </>
+        )}
         <span className="shrink-0 text-subtle" title={dateTime(prompt.at)}>
           {relativeTime(prompt.at)}
         </span>
@@ -322,9 +326,7 @@ export function HumanPromptNote({
       </summary>
       <div className="mt-2 space-y-1.5">
         {prompt.text_hidden || !prompt.text ? (
-          <p className="italic text-subtle">
-            Verbatim prompt text is visible only to its author and admins.
-          </p>
+          <p className="italic text-subtle">Verbatim prompt text is unavailable.</p>
         ) : (
           <blockquote
             className="max-h-64 overflow-auto whitespace-pre-wrap break-words border-l-2 border-line pl-3 text-[13px] text-fg"
@@ -335,8 +337,11 @@ export function HumanPromptNote({
         )}
         <p className="text-[11px] text-subtle">
           Recorded verbatim on the server from the interactive session
-          {prompt.harness ? ` (${prompt.harness})` : ''}. The agent’s written text still requires
-          human review.
+          {prompt.harness ? ` (${prompt.harness})` : ''}
+          {prompt.truncated && prompt.original_len
+            ? ` (truncated from ${prompt.original_len.toLocaleString()} chars)`
+            : ''}
+          . The agent’s written text still requires human review.
         </p>
       </div>
     </details>

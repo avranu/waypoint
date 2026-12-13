@@ -483,7 +483,7 @@ func TestHumanPromptProvenanceInTextViews(t *testing.T) {
 	hidden.TextHidden = true
 	d.HumanPrompt = &hidden
 	gotHidden := issueText(d, nil)
-	if !strings.Contains(gotHidden, "prompt text visible to its author and admins") {
+	if !strings.Contains(gotHidden, "prompt text hidden") {
 		t.Errorf("issueText did not mask hidden prompt:\n%s", gotHidden)
 	}
 

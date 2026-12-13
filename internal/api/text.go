@@ -541,13 +541,9 @@ func humanPromptLine(hp *core.HumanPrompt) string {
 	if hp == nil {
 		return ""
 	}
-	asker := "a person"
-	if hp.By != nil {
-		asker = cmpStr(hp.By.DisplayName, hp.By.Username)
-	}
-	head := fmt.Sprintf("Verified human prompt (by %s in session #%d on %s)", asker, hp.SessionID, hp.At.Format("2006-01-02 15:04"))
+	head := core.FormatHumanPromptMeta(hp)
 	if hp.TextHidden || strings.TrimSpace(hp.Text) == "" {
-		return head + ": prompt text visible to its author and admins\n"
+		return head + ": prompt text hidden\n"
 	}
 	pt := core.ClipText(strings.TrimSpace(hp.Text), 800, "…")
 	return fmt.Sprintf("%s:\n  %s\n", head, strings.ReplaceAll(pt, "\n", "\n  "))

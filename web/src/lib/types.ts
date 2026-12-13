@@ -755,6 +755,8 @@ export interface HumanPrompt {
   origin: string
   text?: string
   text_sha256?: string
+  truncated?: boolean
+  original_len?: number
   text_hidden?: boolean
   at: string
 }

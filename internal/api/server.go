@@ -428,6 +428,7 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 		}
 		if sid := strings.TrimSpace(r.Header.Get("X-Waypoint-Session")); sid != "" && a.User != nil {
 			machine := strings.TrimSpace(r.Header.Get("X-Waypoint-Machine"))
+			a.SessionMachine = machine
 			cliName := strings.TrimSpace(r.Header.Get("X-Waypoint-Session-CLI"))
 			hookPath := strings.HasPrefix(r.URL.Path, "/api/v1/sessions/hook") ||
 				strings.HasPrefix(r.URL.Path, "/api/v1/sessions/outstanding") ||

@@ -1807,7 +1807,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		if err := s.recordWorkState(ctx, t, x, ev, at); err != nil {
 			return err
 		}
-		sets, args := []string{}, []any{}
+		sets, args := []string{"active_human_prompt_id = NULL"}, []any{}
 		if m := strings.TrimSpace(ev.LastMessage); m != "" && !ev.quiet {
 			sets, args = append(sets, "last_update = ?"), append(args, excerpt(m, 2000))
 		}
@@ -1817,11 +1817,9 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		if ev.ContextTokens > 0 {
 			sets, args = append(sets, "context_tokens = ?"), append(args, ev.ContextTokens)
 		}
-		if len(sets) > 0 {
-			// #nosec G202 -- fixed column assignments; values are bound
-			if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET `+strings.Join(sets, ", ")+` WHERE id = ?`, append(args, x.ID)...); err != nil {
-				return err
-			}
+		// #nosec G202 -- fixed column assignments; values are bound
+		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET `+strings.Join(sets, ", ")+` WHERE id = ?`, append(args, x.ID)...); err != nil {
+			return err
 		}
 		if ev.quiet {
 			return setState(SessionIdle, "")

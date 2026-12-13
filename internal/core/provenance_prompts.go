@@ -6,8 +6,10 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
@@ -21,15 +23,17 @@ const PromptOriginInteractiveHook = "interactive_hook"
 // turn (WP-2352). It is attached strictly on the server from the calling
 // session's verified prompt record and never accepted from client input.
 type HumanPrompt struct {
-	ID         int64     `json:"id"`
-	SessionID  int64     `json:"session_id"`
-	By         *UserRef  `json:"by,omitempty"`
-	Harness    string    `json:"harness,omitempty"`
-	Origin     string    `json:"origin"`
-	Text       string    `json:"text,omitempty"`
-	TextSHA256 string    `json:"text_sha256,omitempty"`
-	TextHidden bool      `json:"text_hidden,omitempty"`
-	At         time.Time `json:"at"`
+	ID          int64     `json:"id"`
+	SessionID   int64     `json:"session_id"`
+	By          *UserRef  `json:"by,omitempty"`
+	Harness     string    `json:"harness,omitempty"`
+	Origin      string    `json:"origin"`
+	Text        string    `json:"text,omitempty"`
+	TextSHA256  string    `json:"text_sha256,omitempty"`
+	Truncated   bool      `json:"truncated,omitempty"`
+	OriginalLen int       `json:"original_len,omitempty"`
+	TextHidden  bool      `json:"text_hidden,omitempty"`
+	At          time.Time `json:"at"`
 }
 
 var (
@@ -105,6 +109,24 @@ func IsNonHumanPrompt(text string) bool {
 	return false
 }
 
+// isNonHumanHookPrompt is the single source of truth shared by attendance
+// (warmPromptStarted) and verified human-prompt provenance so prompt_typed and
+// active_human_prompt_id never disagree on whether a hook prompt came from an
+// agent, subagent, runner, or automation.
+func isNonHumanHookPrompt(actor *Actor, ev *HookEvent) bool {
+	if ev == nil {
+		return true
+	}
+	if actor != nil && (actor.RunnerJob != 0 || actor.Automation != nil || actor.Prestart || actor.MCP) {
+		return true
+	}
+	if ev.NonHumanPrompt || ev.Task != "" || ev.SpawnedBy != "" || ev.AgentID != "" ||
+		isReviewAgentType(ev.AgentType) || ev.ReadOnly {
+		return true
+	}
+	return IsNonHumanPrompt(ev.Prompt)
+}
+
 // isSlashControlPrompt reports whether prompt is a bare session control
 // command (/compact, /exit, /keep, /wp ...) rather than a substantive human
 // instruction.
@@ -120,22 +142,51 @@ func isSlashControlPrompt(text string) bool {
 	return low == "/compact" || low == "/exit" || low == "/keep" || strings.HasPrefix(low, "/wp ") || SessionCommand(p) != ""
 }
 
-// extractVerbatimHumanPrompt returns the exact human-authored prompt text to
-// store after IsNonHumanPrompt has already returned false. If the harness
-// wrapped the human's text in T3 Code's <t3_code_instructions>/<user_request>
-// envelope, it extracts the verbatim inner <user_request> text; otherwise it
-// keeps the trimmed prompt verbatim.
-func extractVerbatimHumanPrompt(raw string) string {
+// extractVerbatimHumanPrompt returns the stored prompt text, its full-text
+// SHA-256 hex digest (computed BEFORE any clipping), whether it was clipped to
+// sessionPromptMax runes, and its original rune length. If the harness wrapped
+// the human's text in T3 Code's <t3_code_instructions>/<user_request> envelope,
+// it extracts the verbatim inner <user_request> text.
+func extractVerbatimHumanPrompt(raw string) (body, fullSHA string, truncated bool, origLen int) {
 	p := strings.TrimSpace(pasteText(raw))
 	if m := t3UserRequestWrapRE.FindStringSubmatch(p); len(m) == 2 {
 		p = strings.TrimSpace(m[1])
 	}
-	return clipRunes(p, sessionPromptMax)
+	if p == "" {
+		return "", "", false, 0
+	}
+	origLen = utf8.RuneCountInString(p)
+	fullSHA = promptBodySHA256(p)
+	if origLen > sessionPromptMax {
+		return clipRunes(p, sessionPromptMax), fullSHA, true, origLen
+	}
+	return p, fullSHA, false, origLen
 }
 
 func promptBodySHA256(body string) string {
 	sum := sha256.Sum256([]byte(body))
 	return hex.EncodeToString(sum[:])
+}
+
+// FormatHumanPromptMeta returns the canonical one-line attribution header for
+// a verified human prompt, shared by core comment formatting and API text
+// renderers so limits and formatting stay aligned.
+func FormatHumanPromptMeta(hp *HumanPrompt) string {
+	if hp == nil {
+		return ""
+	}
+	asker := "a person"
+	if hp.By != nil {
+		asker = cmp(hp.By.DisplayName, hp.By.Username)
+	}
+	suffix := ""
+	if hp.Truncated {
+		suffix = fmt.Sprintf(", truncated from %d chars", hp.OriginalLen)
+	}
+	if hp.SessionID != 0 {
+		return fmt.Sprintf("Verified human prompt (by %s in session #%d on %s%s)", asker, hp.SessionID, hp.At.Format("2006-01-02 15:04"), suffix)
+	}
+	return fmt.Sprintf("Verified human prompt (by %s on %s%s)", asker, hp.At.Format("2006-01-02 15:04"), suffix)
 }
 
 // recordSessionPromptProvenance classifies a UserPromptSubmit event strictly
@@ -144,57 +195,99 @@ func promptBodySHA256(body string) string {
 // transient in-turn notifications, or clears active_human_prompt_id = NULL so
 // non-human turns fail closed (WP-2352).
 func (s *Service) recordSessionPromptProvenance(ctx context.Context, t *tx, actor *Actor, x *AgentSession, ev *HookEvent, at int64, posted sql.NullInt64) error {
-	clearActive := func() error {
+	clearActive := func(reason string) error {
+		if s.log != nil {
+			var sessID int64
+			if x != nil {
+				sessID = x.ID
+			}
+			s.log.DebugContext(ctx, "human prompt provenance rejected", "session", sessID, "reason", reason)
+		}
+		if x == nil {
+			return nil
+		}
 		_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET active_human_prompt_id = NULL WHERE id = ?`, x.ID)
 		return err
 	}
 	if ev == nil {
-		return clearActive()
+		return clearActive("nil_event")
 	}
-	// Quiet housekeeping commands (/compact, keep-warm) and transient
-	// background-task notifications (<task-notification>) happen inside an
-	// ongoing turn and do not start a new human or non-human turn.
-	if ev.typed == TypedCompact || ev.typed == TypedKeepWarm || IsKeepWarmPing(ev.Prompt) || isTransientBackgroundNotification(ev.Prompt) {
+	// Quiet housekeeping commands (/compact, keep-warm) happen inside or
+	// beside a turn without starting a new human or non-human turn.
+	if ev.typed == TypedCompact || ev.typed == TypedKeepWarm || IsKeepWarmPing(ev.Prompt) {
 		return nil
 	}
 	pTrim := strings.TrimSpace(ev.Prompt)
 	if strings.EqualFold(pTrim, "/compact") || strings.EqualFold(pTrim, "/keep") {
 		return nil
 	}
+	// Transient background-task notifications (<task-notification>) preserve
+	// the active human prompt ONLY while the human's turn is still open; if
+	// the turn already stopped (idle/ended), fail closed and clear.
+	if isTransientBackgroundNotification(ev.Prompt) {
+		if x != nil && x.stored != SessionIdle && x.stored != SessionEnded {
+			return nil
+		}
+		return clearActive("post_stop_task_notification")
+	}
 	if strings.EqualFold(pTrim, "/exit") || ev.typed == TypedExit {
-		return clearActive()
+		return clearActive("exit_command")
 	}
 
 	// Fail closed whenever authentic interactive human origin cannot be proven.
-	if actor == nil || actor.User == nil || actor.User.ID == 0 ||
-		actor.Automation != nil || actor.Prestart || actor.RunnerJob != 0 ||
-		x == nil || x.Kind == SessionTask ||
-		ev.Task != "" || ev.SpawnedBy != "" || ev.AgentID != "" ||
-		isReviewAgentType(ev.AgentType) || ev.ReadOnly ||
-		ev.PromptWithheld || ev.NonHumanPrompt || ev.typed != "" ||
-		(posted.Valid && at-posted.Int64 <= postedEcho.Milliseconds()) ||
-		IsNonHumanPrompt(ev.Prompt) || isSlashControlPrompt(ev.Prompt) {
-		return clearActive()
+	// Agent-bound API tokens (TokenAgent != ""), permission tokens (Restricted),
+	// runner job tokens, MCP clients, and automations must never attest human
+	// prompts on /sessions/hook: workstation hooks run under the person's own
+	// unrestricted personal token (WP-2352).
+	rejectReason := ""
+	switch {
+	case actor == nil || actor.User == nil || actor.User.ID == 0:
+		rejectReason = "no_actor"
+	case actor.TokenAgent != "":
+		rejectReason = "agent_bound_token"
+	case actor.Restricted():
+		rejectReason = "permission_token"
+	case actor.RunnerJob != 0:
+		rejectReason = "runner_job_token"
+	case actor.MCP:
+		rejectReason = "mcp_actor"
+	case actor.Automation != nil:
+		rejectReason = "automation_actor"
+	case actor.Prestart:
+		rejectReason = "prestart_actor"
+	case x == nil || x.Kind == SessionTask:
+		rejectReason = "task_session"
+	case ev.PromptWithheld:
+		rejectReason = "prompt_withheld"
+	case ev.typed != "":
+		rejectReason = "waypoint_typed_prompt"
+	case posted.Valid && at-posted.Int64 <= postedEcho.Milliseconds():
+		rejectReason = "posted_echo_window"
+	case isNonHumanHookPrompt(actor, ev):
+		rejectReason = "non_human_hook_prompt"
+	case isSlashControlPrompt(ev.Prompt):
+		rejectReason = "slash_control_prompt"
+	}
+	if rejectReason != "" {
+		return clearActive(rejectReason)
 	}
 
 	// Check persistent session-level non-human markers (spawned by runner or
-	// follow-up job). Autopilot-started sessions stay non-human until a genuine
-	// interactive human prompt arrives (which passed every check above), EXCEPT
-	// sessions spawned by a runner follow-up job (spawned_by != '') or task
-	// sessions (kind == 'task'), which are always unattended/non-human.
+	// follow-up job). Sessions spawned by a runner follow-up job
+	// (spawned_by != '') or task sessions (kind == 'task') are always
+	// unattended/non-human.
 	var spawnedBy string
 	if err := t.QueryRowContext(ctx, `SELECT spawned_by FROM agent_sessions WHERE id = ?`, x.ID).Scan(&spawnedBy); err != nil {
 		return err
 	}
 	if spawnedBy != "" {
-		return clearActive()
+		return clearActive("spawned_session")
 	}
 
-	body := extractVerbatimHumanPrompt(ev.Prompt)
+	body, sum, truncated, origLen := extractVerbatimHumanPrompt(ev.Prompt)
 	if body == "" {
-		return clearActive()
+		return clearActive("empty_prompt")
 	}
-	sum := promptBodySHA256(body)
 	harnessName := strings.TrimSpace(cmp(ev.CLI, x.CLI))
 
 	var promptID int64
@@ -205,9 +298,9 @@ func (s *Service) recordSessionPromptProvenance(ctx context.Context, t *tx, acto
 		}
 	}
 	if promptID == 0 {
-		res, err := t.ExecContext(ctx, `INSERT INTO session_human_prompts(session_id, user_id, hook_key, harness, body, body_sha256, origin, created_at)
-			VALUES (?,?,?,?,?,?,?,?)`,
-			x.ID, x.userID, strings.TrimSpace(ev.Key), harnessName, body, sum, PromptOriginInteractiveHook, at)
+		res, err := t.ExecContext(ctx, `INSERT INTO session_human_prompts(session_id, user_id, token_id, hook_key, harness, body, body_sha256, truncated, original_len, origin, created_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+			x.ID, x.userID, actor.TokenID, strings.TrimSpace(ev.Key), harnessName, body, sum, boolInt(truncated), origLen, PromptOriginInteractiveHook, at)
 		if err != nil {
 			return err
 		}
@@ -215,8 +308,13 @@ func (s *Service) recordSessionPromptProvenance(ctx context.Context, t *tx, acto
 			return err
 		}
 	}
-	_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET active_human_prompt_id = ? WHERE id = ?`, promptID, x.ID)
-	return err
+	if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET active_human_prompt_id = ? WHERE id = ?`, promptID, x.ID); err != nil {
+		return err
+	}
+	if s.log != nil {
+		s.log.DebugContext(ctx, "human prompt provenance recorded", "session", x.ID, "prompt_id", promptID, "harness", harnessName, "truncated", truncated)
+	}
+	return nil
 }
 
 // activeHumanPrompt returns the verified session_human_prompts.id bound to the
@@ -224,43 +322,58 @@ func (s *Service) recordSessionPromptProvenance(ctx context.Context, t *tx, acto
 // (failing closed) whenever verified interactive human origin cannot be proven.
 func (s *Service) activeHumanPrompt(ctx context.Context, q queryer, actor *Actor) (sql.NullInt64, error) {
 	var none sql.NullInt64
+	reject := func(reason string) (sql.NullInt64, error) {
+		if s.log != nil && actor != nil && actor.Session != 0 {
+			s.log.DebugContext(ctx, "human prompt carryover skipped", "session", actor.Session, "reason", reason)
+		}
+		return none, nil
+	}
 	if actor == nil || actor.User == nil || actor.User.ID == 0 || actor.Session == 0 {
 		return none, nil
 	}
-	if actor.Automation != nil || actor.Prestart || actor.RunnerJob != 0 {
-		return none, nil
+	if actor.Automation != nil || actor.Prestart || actor.RunnerJob != 0 || actor.TokenAgent != "" || actor.Restricted() || actor.MCP {
+		return reject("non_interactive_actor")
 	}
-	var promptID, sessUserID, hpSessionID, hpUserID int64
-	var kind, spawnedBy, state string
+	var promptID, sessUserID, hpTokenID int64
+	var hpSessionID, hpUserID sql.NullInt64
+	var kind, spawnedBy, state, sessMachine string
 	var endedAt, hpCreatedAt sql.NullInt64
-	err := q.QueryRowContext(ctx, `SELECT s.active_human_prompt_id, s.user_id, s.kind, s.spawned_by, s.state, s.ended_at,
-		hp.session_id, hp.user_id, hp.created_at
+	err := q.QueryRowContext(ctx, `SELECT s.active_human_prompt_id, s.user_id, s.kind, s.spawned_by, s.state, s.machine, s.ended_at,
+		hp.session_id, hp.user_id, hp.token_id, hp.created_at
 		FROM agent_sessions s
 		JOIN session_human_prompts hp ON hp.id = s.active_human_prompt_id
 		WHERE s.id = ? AND s.active_human_prompt_id IS NOT NULL`, actor.Session).
-		Scan(&promptID, &sessUserID, &kind, &spawnedBy, &state, &endedAt, &hpSessionID, &hpUserID, &hpCreatedAt)
+		Scan(&promptID, &sessUserID, &kind, &spawnedBy, &state, &sessMachine, &endedAt, &hpSessionID, &hpUserID, &hpTokenID, &hpCreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return none, nil
 	}
 	if err != nil {
 		return none, err
 	}
-	// Enforce strict session & user binding and reject non-interactive sessions.
-	if sessUserID != actor.User.ID || hpSessionID != actor.Session || hpUserID != actor.User.ID {
-		return none, nil
+	// Enforce strict session, user, token, and machine binding so another
+	// token, machine, or user cannot hijack this session's verified prompt.
+	if sessUserID != actor.User.ID || !hpSessionID.Valid || hpSessionID.Int64 != actor.Session || !hpUserID.Valid || hpUserID.Int64 != actor.User.ID {
+		return reject("session_user_mismatch")
 	}
-	if kind == SessionTask || spawnedBy != "" || state == SessionEnded || endedAt.Valid {
-		return none, nil
+	if hpTokenID != actor.TokenID {
+		return reject("token_mismatch")
 	}
-	// Fail closed if an autopilot kickoff/review prompt arrived at or after
-	// this human prompt (defense in depth alongside clearing on UserPromptSubmit).
+	if sessMachine != "" && ((actor.SessionMachine != "" && actor.SessionMachine != sessMachine) || (actor.TokenID != 0 && actor.SessionMachine == "")) {
+		return reject("machine_mismatch")
+	}
+	if kind == SessionTask || spawnedBy != "" || state == SessionIdle || state == SessionEnded || endedAt.Valid {
+		return reject("session_not_active_turn")
+	}
+	// Fail closed if any non-housekeeping Waypoint-typed prompt arrived at or
+	// after this human prompt (defense in depth alongside clearing on
+	// UserPromptSubmit).
 	var autoPrompted sql.NullInt64
-	if err := q.QueryRowContext(ctx, `SELECT max(created_at) FROM session_events WHERE session_id = ? AND kind = 'prompt' AND typed_kind IN (?, ?)`,
-		actor.Session, TypedReview, TypedKickoff).Scan(&autoPrompted); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT max(created_at) FROM session_events WHERE session_id = ? AND kind = 'prompt' AND typed_kind != '' AND typed_kind NOT IN (?, ?)`,
+		actor.Session, TypedCompact, TypedKeepWarm).Scan(&autoPrompted); err != nil {
 		return none, err
 	}
 	if autoPrompted.Valid && (!hpCreatedAt.Valid || autoPrompted.Int64 >= hpCreatedAt.Int64) {
-		return none, nil
+		return reject("typed_prompt_after_human")
 	}
 	return sql.NullInt64{Int64: promptID, Valid: true}, nil
 }
@@ -272,34 +385,39 @@ func (s *Service) humanPromptByID(ctx context.Context, q queryer, id int64) (*Hu
 		return nil, 0, nil
 	}
 	var hp HumanPrompt
-	var userID, at int64
-	err := q.QueryRowContext(ctx, `SELECT id, session_id, user_id, harness, origin, body, body_sha256, created_at
+	var sessID, userID sql.NullInt64
+	var truncated int
+	var at int64
+	err := q.QueryRowContext(ctx, `SELECT id, session_id, user_id, harness, origin, body, body_sha256, truncated, original_len, created_at
 		FROM session_human_prompts WHERE id = ?`, id).
-		Scan(&hp.ID, &hp.SessionID, &userID, &hp.Harness, &hp.Origin, &hp.Text, &hp.TextSHA256, &at)
+		Scan(&hp.ID, &sessID, &userID, &hp.Harness, &hp.Origin, &hp.Text, &hp.TextSHA256, &truncated, &hp.OriginalLen, &at)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, nil
 	}
 	if err != nil {
 		return nil, 0, err
 	}
+	hp.SessionID = sessID.Int64
+	hp.Truncated = truncated != 0
 	hp.At = msTime(at)
-	hp.By = s.userRefByID(ctx, q, sql.NullInt64{Int64: userID, Valid: true})
-	return &hp, userID, nil
+	hp.By = s.userRefByID(ctx, q, userID)
+	return &hp, userID.Int64, nil
 }
 
-// humanPromptFor loads a verified human prompt for actor. Full verbatim prompt
-// text is visible to the prompt's own author and admins (matching session and
-// page prompt privacy); other project viewers see verified metadata with
-// TextHidden set.
+// humanPromptFor loads a verified human prompt for an authenticated viewer who
+// has already passed read-access checks on the parent item (issue, comment,
+// design note, or page). Verbatim text is shown to authorized item viewers
+// (people, reviewers, and downstream agents per WP-2352); nil/unauthenticated
+// actors fail closed with TextHidden set.
 func (s *Service) humanPromptFor(ctx context.Context, q queryer, actor *Actor, id sql.NullInt64) (*HumanPrompt, error) {
 	if !id.Valid || id.Int64 == 0 {
 		return nil, nil
 	}
-	hp, userID, err := s.humanPromptByID(ctx, q, id.Int64)
+	hp, _, err := s.humanPromptByID(ctx, q, id.Int64)
 	if err != nil || hp == nil {
 		return nil, err
 	}
-	if actor == nil || (actor.ID() != userID && !actor.IsAdmin()) {
+	if actor == nil || actor.User == nil || actor.User.ID == 0 {
 		hp.Text = ""
 		hp.TextHidden = true
 	}
@@ -307,7 +425,7 @@ func (s *Service) humanPromptFor(ctx context.Context, q queryer, actor *Actor, i
 }
 
 // humanPromptsForBatch loads verified human prompts for a set of ids, applying
-// viewer privacy consistently.
+// viewer access consistently with humanPromptFor.
 func (s *Service) humanPromptsForBatch(ctx context.Context, q queryer, actor *Actor, ids []int64) (map[int64]*HumanPrompt, error) {
 	if len(ids) == 0 {
 		return nil, nil
@@ -324,7 +442,7 @@ func (s *Service) humanPromptsForBatch(ctx context.Context, q queryer, actor *Ac
 		return nil, nil
 	}
 	// #nosec G202 -- only ? placeholders are joined in
-	rows, err := q.QueryContext(ctx, `SELECT id, session_id, user_id, harness, origin, body, body_sha256, created_at
+	rows, err := q.QueryContext(ctx, `SELECT id, session_id, user_id, harness, origin, body, body_sha256, truncated, original_len, created_at
 		FROM session_human_prompts WHERE id IN (`+placeholders(len(uniq))+`)`, int64Args(uniq)...)
 	if err != nil {
 		return nil, err
@@ -334,13 +452,17 @@ func (s *Service) humanPromptsForBatch(ctx context.Context, q queryer, actor *Ac
 	users := map[int64]*UserRef{}
 	for rows.Next() {
 		var hp HumanPrompt
-		var userID, at int64
-		if err := rows.Scan(&hp.ID, &hp.SessionID, &userID, &hp.Harness, &hp.Origin, &hp.Text, &hp.TextSHA256, &at); err != nil {
+		var sessID, userID sql.NullInt64
+		var truncated int
+		var at int64
+		if err := rows.Scan(&hp.ID, &sessID, &userID, &hp.Harness, &hp.Origin, &hp.Text, &hp.TextSHA256, &truncated, &hp.OriginalLen, &at); err != nil {
 			return nil, err
 		}
+		hp.SessionID = sessID.Int64
+		hp.Truncated = truncated != 0
 		hp.At = msTime(at)
-		hp.By = s.cachedUser(ctx, users, sql.NullInt64{Int64: userID, Valid: true})
-		if actor == nil || (actor.ID() != userID && !actor.IsAdmin()) {
+		hp.By = s.cachedUser(ctx, users, userID)
+		if actor == nil || actor.User == nil || actor.User.ID == 0 {
 			hp.Text = ""
 			hp.TextHidden = true
 		}

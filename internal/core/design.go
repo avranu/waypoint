@@ -1165,8 +1165,8 @@ func (s *Service) ReviewDesign(ctx context.Context, actor *Actor, revID int64, a
 			title, body = r.Title, r.Body
 		case action == "merge":
 			title, body = n.Title, strings.TrimSpace(n.Body+"\n\n"+r.Body)
-			if _, err := t.ExecContext(ctx, `INSERT INTO design_revisions(note_id, kind, title, body, base_id, state, user_id, agent, created_at, reviewed_by, reviewed_at, review_note, session_id, session_issue_id)
-				SELECT note_id, 'edit', ?, ?, ?, 'approved', user_id, agent, ?, ?, ?, 'merged addition #' || id, session_id, session_issue_id FROM design_revisions WHERE id = ?`,
+			if _, err := t.ExecContext(ctx, `INSERT INTO design_revisions(note_id, kind, title, body, base_id, state, user_id, agent, created_at, reviewed_by, reviewed_at, review_note, session_id, session_issue_id, human_prompt_id)
+				SELECT note_id, 'edit', ?, ?, ?, 'approved', user_id, agent, ?, ?, ?, 'merged addition #' || id, session_id, session_issue_id, human_prompt_id FROM design_revisions WHERE id = ?`,
 				title, body, nullInt(latestEdit(ctx, t, n.ID)), now, nullUser(actor.ID()), now, revID); err != nil {
 				return err
 			}
@@ -1179,8 +1179,8 @@ func (s *Service) ReviewDesign(ctx context.Context, actor *Actor, revID int64, a
 		default:
 			return s.afterDesignChange(ctx, t, n.ID)
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE design_notes SET title = ?, body = ?, updated_by = ?, updated_agent = '', updated_at = ? WHERE id = ?`,
-			title, body, nullUser(actor.ID()), now, n.ID); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE design_notes SET title = ?, body = ?, updated_by = ?, updated_agent = '', updated_at = ?, human_prompt_id = ? WHERE id = ?`,
+			title, body, nullUser(actor.ID()), now, r.humanPromptID, n.ID); err != nil {
 			return err
 		}
 		if err := s.afterDesignChange(ctx, t, n.ID); err != nil {
@@ -1321,6 +1321,11 @@ func (s *Service) DesignReview(ctx context.Context, actor *Actor, project string
 			if err != nil {
 				rows.Close()
 				return nil, err
+			}
+			if r.humanPromptID.Valid {
+				if hp, err := s.humanPromptFor(ctx, s.db.R, actor, r.humanPromptID); err == nil {
+					r.HumanPrompt = hp
+				}
 			}
 			out = append(out, ReviewItem{Note: n.Ref(), Revision: r, Agent: r.Agent, CreatedAt: r.CreatedAt, NoteUpdatedAt: n.UpdatedAt})
 		}

@@ -191,3 +191,67 @@ func TestNoteAttendanceKindDoesNotClearUnattendedOnDelegatedPrompt(t *testing.T)
 		t.Fatal("genuine human prompt did not clear unattended mark")
 	}
 }
+
+func TestNoteAttendanceKindStillRefusesStoppedOrHeadlessNonHumanPrompts(t *testing.T) {
+	dir := t.TempDir()
+	c := &cli{dir: dir}
+	c.state.Unattended = map[string]time.Time{"s-stop": time.Now()}
+	// Mark session stopped by quota guard so automated/non-human prompts must be refused.
+	c.withBurnState("s-stop", func(st *burnState) bool {
+		st.Guard = &guardLocal{Stopped: "quota limit reached"}
+		return true
+	})
+
+	// Headless / non-interactive session: guardUserPrompt refuses when !personCanType().
+	t.Setenv("WAYPOINT_UNATTENDED", "1")
+	for _, p := range []string{
+		"Waypoint babysitter: PR #12 failed",
+		"[Message] timestamp=2026-12-13T16:00:00Z sender=bg content=done",
+		`[T3 Code: the agent in T3 thread "thr-1" sent this message, not the user.] Do X`,
+		`<teammate-message from="peer">Check</teammate-message>`,
+	} {
+		refusal := c.noteAttendanceKind(hookEventInput{SessionID: "s-stop", Prompt: p}, "", false)
+		if refusal == "" {
+			t.Fatalf("stopped session did not refuse non-human prompt %q", p)
+		}
+		if !c.state.autopilotDriven("s-stop") {
+			t.Fatalf("non-human prompt %q cleared unattended mark on stopped session", p)
+		}
+	}
+}
+
+func TestHookRefusalBlocksDirectSessionHookForgery(t *testing.T) {
+	noop := func() string { return "" }
+	task := func(cmd string) (string, string, bool) { return "", "", false }
+	bash := func(cmd string) hookEventInput {
+		raw, _ := json.Marshal(map[string]any{"command": cmd})
+		return hookEventInput{ToolName: "Bash", ToolInput: raw, Cwd: t.TempDir()}
+	}
+
+	for _, cmd := range []string{
+		`wp hook claude-event`,
+		`echo '{}' | wp hook claude-event`,
+		`wp hook run antigravity event`,
+		`wp hook antigravity-event`,
+		`curl -X POST https://wp.example/api/v1/sessions/hook -d '{}'`,
+		`curl -s https://wp.example/api/v1/sessions/hook`,
+		`wget --post-data='{}' https://wp.example/api/v1/sessions/hook`,
+	} {
+		if kind, text := hookRefusalWith(bash(cmd), task, noop); kind == "" || text == "" {
+			t.Errorf("expected refusal for forged hook command %q, got kind=%q text=%q", cmd, kind, text)
+		}
+	}
+
+	// Normal hook installation, search, and tests must remain allowed.
+	for _, cmd := range []string{
+		`wp hook claude`,
+		`wp hook antigravity`,
+		`wp hook all`,
+		`grep /api/v1/sessions/hook internal/api/sessions.go`,
+		`go test ./internal/core -run TestHumanPrompt`,
+	} {
+		if kind, text := hookRefusalWith(bash(cmd), task, noop); kind != "" {
+			t.Errorf("unexpected refusal for legitimate command %q: kind=%q text=%q", cmd, kind, text)
+		}
+	}
+}

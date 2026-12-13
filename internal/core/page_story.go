@@ -97,21 +97,36 @@ func (s *Service) promptText(ctx context.Context, event int64) (p *PagePrompt, u
 	return p, userID, nil
 }
 
-// pagePrompt is the page's asking prompt for actor: prompts are their
-// session's person's, as on the session page. Prefers the immutable verified
-// session_human_prompts record when present, falling back to legacy prompt_event.
-func (s *Service) pagePrompt(ctx context.Context, actor *Actor, pg *Page) *PagePrompt {
-	if pg.HumanPrompt != nil && pg.HumanPrompt.Text != "" {
-		return &PagePrompt{Text: pg.HumanPrompt.Text, At: pg.HumanPrompt.At, SessionID: pg.HumanPrompt.SessionID}
+// resolvePagePrompt returns the page's asking prompt, preferring the immutable
+// verified session_human_prompts row when present and falling back to legacy
+// prompt_event only for pre-WP-2352 pages. When actor is non-nil (pagePrompt),
+// it preserves the PagePrompt author/admin visibility contract (while
+// pg.HumanPrompt exposes verified provenance to authorized project viewers).
+func (s *Service) resolvePagePrompt(ctx context.Context, actor *Actor, pg *Page) *PagePrompt {
+	if pg.humanPromptID.Valid {
+		if hp, uid, err := s.humanPromptByID(ctx, s.db.R, pg.humanPromptID.Int64); err == nil && hp != nil && strings.TrimSpace(hp.Text) != "" {
+			if actor == nil || uid == actor.ID() || actor.IsAdmin() {
+				return &PagePrompt{Text: hp.Text, At: hp.At, SessionID: hp.SessionID}
+			}
+			return nil
+		}
 	}
 	if !pg.promptEvent.Valid {
 		return nil
 	}
 	p, uid, err := s.promptText(ctx, pg.promptEvent.Int64)
-	if err != nil || (uid != actor.ID() && !actor.IsAdmin()) {
+	if err != nil {
+		return nil
+	}
+	if actor != nil && uid != actor.ID() && !actor.IsAdmin() {
 		return nil
 	}
 	return p
+}
+
+// pagePrompt is the page's asking prompt for actor.
+func (s *Service) pagePrompt(ctx context.Context, actor *Actor, pg *Page) *PagePrompt {
+	return s.resolvePagePrompt(ctx, actor, pg)
 }
 
 // storySets are the columns a story edit sets. Only a person writes or
@@ -412,19 +427,10 @@ func (s *Service) storyPrompt(ctx context.Context, pg *Page) (string, error) {
 	if pg.Owner != nil {
 		fmt.Fprintf(&b, "The person it is for: %s\n", pg.Owner.DisplayName)
 	}
-	var promptBody string
-	if pg.humanPromptID.Valid {
-		if hp, _, err := s.humanPromptByID(ctx, s.db.R, pg.humanPromptID.Int64); err == nil && hp != nil {
-			promptBody = strings.TrimSpace(hp.Text)
+	if p := s.resolvePagePrompt(ctx, nil, pg); p != nil {
+		if promptBody := strings.TrimSpace(p.Text); promptBody != "" {
+			fmt.Fprintf(&b, "\nWhat the person typed to the agent before it wrote the plan:\n<<<\n%s\n>>>\n", truncateBytes(promptBody, storyPromptMax))
 		}
-	}
-	if promptBody == "" && pg.promptEvent.Valid {
-		if p, _, err := s.promptText(ctx, pg.promptEvent.Int64); err == nil {
-			promptBody = strings.TrimSpace(p.Text)
-		}
-	}
-	if promptBody != "" {
-		fmt.Fprintf(&b, "\nWhat the person typed to the agent before it wrote the plan:\n<<<\n%s\n>>>\n", truncateBytes(promptBody, storyPromptMax))
 	}
 	tasks, err := s.loadIssues(ctx, s.db.R, issueSelect(true)+` WHERE i.id IN (SELECT issue_id FROM page_issues WHERE page_id = ?) ORDER BY i.id LIMIT 10`, pg.ID)
 	if err != nil {

@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"path"
+	"strings"
 	"time"
 )
 
@@ -44,6 +46,9 @@ func hookRefusalWith(in hookEventInput, task func(cmd string) (kind, text string
 	}
 	if json.Unmarshal(in.ToolInput, &ti) != nil || ti.Command == "" {
 		return "", ""
+	}
+	if text := sessionHookForgeRefusal(ti.Command); text != "" {
+		return "session-hook-forge", text
 	}
 	if text := grokCutShort(ti.Command, ti.Bg, ti.Timeout); text != "" {
 		return "grok-cut-short", text
@@ -89,4 +94,71 @@ func (c *cli) countNudge(kind string, wait time.Duration) {
 		st.Shown++
 		st.Last = time.Now()
 	})
+}
+
+// sessionHookForgeRefusal refuses Bash tool calls that directly invoke
+// Waypoint's internal session-hook runners or send HTTP requests to
+// /api/v1/sessions/hook (WP-2352). Only the harness itself invokes hooks;
+// an agent running them from Bash could attempt to forge session events.
+func sessionHookForgeRefusal(command string) string {
+	return sessionHookForgeCmds(parseShell(command))
+}
+
+func sessionHookForgeCmds(cmds []*guardCmd) string {
+	for _, c := range cmds {
+		if len(c.Words) == 0 {
+			continue
+		}
+		words := c.Words
+		for len(words) > 0 && isAssignment(words[0]) {
+			words = words[1:]
+		}
+		for len(words) > 1 {
+			base := path.Base(words[0])
+			if base == "env" || base == "command" || base == "exec" || base == "timeout" {
+				words = words[1:]
+				for len(words) > 0 && (isAssignment(words[0]) || strings.HasPrefix(words[0], "-")) {
+					words = words[1:]
+				}
+				continue
+			}
+			break
+		}
+		if len(words) == 0 {
+			continue
+		}
+		bin := path.Base(words[0])
+		args := words[1:]
+		if bin == "wp" {
+			sub := make([]string, 0, 2)
+			for _, a := range args {
+				if strings.HasPrefix(a, "-") {
+					continue
+				}
+				sub = append(sub, a)
+				if len(sub) == 2 {
+					break
+				}
+			}
+			if len(sub) == 2 && sub[0] == "hook" {
+				switch sub[1] {
+				case "claude-event", "antigravity-event", "run":
+					return "Waypoint refuses direct Bash calls to internal session-hook runners (`wp hook " + sub[1] + "`): only the coding-agent harness may report session hook events (WP-2352)."
+				}
+			}
+		}
+		if isFetcher(bin) || bin == "http" || bin == "httpie" {
+			for _, a := range args {
+				if strings.Contains(a, "/api/v1/sessions/hook") {
+					return "Waypoint refuses direct HTTP calls to `/api/v1/sessions/hook` from an agent shell: only the coding-agent harness may report session hook events (WP-2352)."
+				}
+			}
+		}
+		for _, sub := range c.Subs {
+			if msg := sessionHookForgeCmds(sub); msg != "" {
+				return msg
+			}
+		}
+	}
+	return ""
 }

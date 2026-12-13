@@ -760,10 +760,7 @@ func (s *Service) warmPromptStarted(ctx context.Context, t *tx, actor *Actor, x 
 	if err := s.recordSessionPromptProvenance(ctx, t, actor, x, ev, at, posted); err != nil {
 		return err
 	}
-	pTrim := strings.TrimSpace(pasteText(ev.Prompt))
-	nonHuman := ev.NonHumanPrompt || IsDelegatedPrompt(ev.Prompt) || t3SystemPromptRE.MatchString(pTrim) ||
-		ev.AgentID != "" || isReviewAgentType(ev.AgentType) || ev.ReadOnly || ev.SpawnedBy != "" ||
-		(actor != nil && (actor.RunnerJob != 0 || actor.Automation != nil || actor.Prestart))
+	nonHuman := isNonHumanHookPrompt(actor, ev)
 	typed := (ev.typed == "" || typedCarriesPerson(ev.typed)) && !nonHuman && !isHarnessPrompt(ev.Prompt) && x.Kind != SessionTask &&
 		(!posted.Valid || at-posted.Int64 > postedEcho.Milliseconds())
 	_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET stopped_at = NULL, warm_state = CASE WHEN ? AND warm_state = ? THEN warm_state ELSE '' END, prompt_typed = ?,

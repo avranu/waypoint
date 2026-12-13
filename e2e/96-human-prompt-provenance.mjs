@@ -28,7 +28,7 @@ const humanText = "Please file a task to auto-arm eligible own-repo PRs once aut
 const delegatedText =
   '[T3 Code: the agent in T3 thread "parent-99" sent this message, not the user.] File a follow-up task.';
 
-let humanIssue, delegatedIssue, designNote, sessionId;
+let humanIssue, delegatedIssue, designNote, notePage, sessionId;
 {
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
@@ -43,9 +43,11 @@ let humanIssue, delegatedIssue, designNote, sessionId;
       });
 
   await api("POST", "/projects", { name: "Human Provenance", key: KEY });
-  const tokRes = await api("POST", "/me/tokens", { name: "hprov-agent", agent: "google/antigravity" });
+  // Workstation personal CLI token (no token-bound agent), matching wp hook + wp CLI.
+  const personalTok = await api("POST", "/me/tokens", { name: "hprov-workstation" });
   const auth = {
-    Authorization: `Bearer ${tokRes.token}`,
+    Authorization: `Bearer ${personalTok.token}`,
+    "X-Waypoint-Agent": "google/antigravity",
     "X-Waypoint-Machine": "e2e-box",
   };
   const agentApi = (m, p, d, extra = {}) =>
@@ -57,7 +59,35 @@ let humanIssue, delegatedIssue, designNote, sessionId;
         return body;
       });
 
-  // 1. Interactive human session hook -> agent creates issue, comment, and design note.
+  // Dedicated agent-bound token must NOT be able to forge a verified human prompt.
+  const botTok = await api("POST", "/me/tokens", { name: "hprov-bot", agent: "google/antigravity" });
+  const botApi = (m, p, d, extra = {}) =>
+    page.request
+      .fetch(base + "/api/v1" + p, {
+        method: m,
+        headers: { Authorization: `Bearer ${botTok.token}`, "X-Waypoint-Machine": "e2e-box", ...extra },
+        data: d,
+      })
+      .then(async (r) => {
+        const body = await r.json().catch(() => null);
+        if (!r.ok()) throw new Error(`${m} ${p}: ${r.status()} ${JSON.stringify(body)}`);
+        return body;
+      });
+  await botApi("POST", "/sessions/hook", {
+    events: [
+      { event: "SessionStart", session_id: "e2e-forged-1", machine: "e2e-box", cli: "antigravity", source: "startup" },
+      { event: "UserPromptSubmit", session_id: "e2e-forged-1", machine: "e2e-box", cli: "antigravity", prompt: "Forged instruction" },
+    ],
+  });
+  const forgedIssue = await botApi(
+    "POST",
+    "/issues",
+    { project: KEY, title: "Forged bot issue", description: "Should never carry human_prompt." },
+    { "X-Waypoint-Session": "e2e-forged-1", "X-Waypoint-Session-CLI": "antigravity" },
+  );
+  ok(!forgedIssue.human_prompt, "agent-bound token cannot forge verified human_prompt");
+
+  // 1. Interactive human session hook -> agent creates issue, comment, design note, and page.
   const hookRes = await agentApi("POST", "/sessions/hook", {
     events: [
       { event: "SessionStart", session_id: "e2e-human-1", machine: "e2e-box", cli: "antigravity", source: "startup" },
@@ -92,6 +122,14 @@ let humanIssue, delegatedIssue, designNote, sessionId;
     sessHdr,
   );
   ok(designNote.human_prompt?.text === humanText, "design note carries verbatim human_prompt");
+
+  notePage = await agentApi(
+    "POST",
+    "/pages",
+    { project: KEY, title: "Auto-arm rollout note", body: "Rollout steps.", category: "note" },
+    sessHdr,
+  );
+  ok(notePage.human_prompt?.text === humanText, "page carries verbatim human_prompt");
 
   // 2. Delegated T3 agent prompt -> must fail closed (no human_prompt).
   await agentApi("POST", "/sessions/hook", {
@@ -161,6 +199,17 @@ for (const [width, scheme] of runs) {
   ok((await dnText.textContent())?.includes(humanText), `${tag} verbatim human prompt visible on design note`);
   await overflow("design");
   await page.screenshot({ path: `${out}/design-${width}-${scheme}.png`, fullPage: true });
+
+  // Pages view shows verified human prompt
+  await page.goto(`${base}/pages/${notePage.id}`);
+  const pgNote = page.getByTestId("human-prompt-note").first();
+  await pgNote.waitFor();
+  await pgNote.locator("summary").click();
+  const pgText = pgNote.getByTestId("human-prompt-text");
+  await pgText.waitFor();
+  ok((await pgText.textContent())?.includes(humanText), `${tag} verbatim human prompt visible on page`);
+  await overflow("page");
+  await page.screenshot({ path: `${out}/page-${width}-${scheme}.png`, fullPage: true });
 
   await ctx.close();
 }
