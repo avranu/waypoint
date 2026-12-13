@@ -749,7 +749,7 @@ func (s *Service) warmQuietPrompt(ctx context.Context, t *tx, x *AgentSession, e
 // prompt, sent with --no-prompts, counts as a person's) says the person is
 // active. A background task's report leaves a review job's warm state: the
 // job's /compact and the Stops before its review stay quiet (WP-700).
-func (s *Service) warmPromptStarted(ctx context.Context, t *tx, x *AgentSession, ev *HookEvent, at int64) error {
+func (s *Service) warmPromptStarted(ctx context.Context, t *tx, actor *Actor, x *AgentSession, ev *HookEvent, at int64) error {
 	var posted sql.NullInt64
 	if err := t.QueryRowContext(ctx, `SELECT posted_at FROM agent_sessions WHERE id = ?`, x.ID).Scan(&posted); err != nil {
 		return err
@@ -757,7 +757,14 @@ func (s *Service) warmPromptStarted(ctx context.Context, t *tx, x *AgentSession,
 	if err := warmUsed(ctx, t, x.ID, at); err != nil {
 		return err
 	}
-	typed := (ev.typed == "" || typedCarriesPerson(ev.typed)) && !isHarnessPrompt(ev.Prompt) && x.Kind != SessionTask &&
+	if err := s.recordSessionPromptProvenance(ctx, t, actor, x, ev, at, posted); err != nil {
+		return err
+	}
+	pTrim := strings.TrimSpace(pasteText(ev.Prompt))
+	nonHuman := ev.NonHumanPrompt || IsDelegatedPrompt(ev.Prompt) || t3SystemPromptRE.MatchString(pTrim) ||
+		ev.AgentID != "" || isReviewAgentType(ev.AgentType) || ev.ReadOnly || ev.SpawnedBy != "" ||
+		(actor != nil && (actor.RunnerJob != 0 || actor.Automation != nil || actor.Prestart))
+	typed := (ev.typed == "" || typedCarriesPerson(ev.typed)) && !nonHuman && !isHarnessPrompt(ev.Prompt) && x.Kind != SessionTask &&
 		(!posted.Valid || at-posted.Int64 > postedEcho.Milliseconds())
 	_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET stopped_at = NULL, warm_state = CASE WHEN ? AND warm_state = ? THEN warm_state ELSE '' END, prompt_typed = ?,
 		typed_at = CASE WHEN ? THEN max(coalesce(typed_at, 0), ?) ELSE typed_at END WHERE id = ?`, isHarnessPrompt(ev.Prompt), warmReview, typed, typed, at, x.ID)

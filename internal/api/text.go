@@ -138,6 +138,7 @@ func issueTextHint(d *core.IssueDetail, comments []core.Comment, withHint bool) 
 	// The release hash says a person read the text it covers, so it goes
 	// only beside all of it: comments nil means they didn't load (WP-1361).
 	b.WriteString(safetyLine(d, comments != nil))
+	b.WriteString(humanPromptLine(d.HumanPrompt))
 	if d.Tested != nil {
 		b.WriteString(d.Tested.Line + " (" + d.Tested.SHA[:min(7, len(d.Tested.SHA))] + ").\n")
 		for _, l := range d.Tested.BenchLines {
@@ -532,6 +533,24 @@ func safetyLine(d *core.IssueDetail, withHash bool) string {
 		detail += " (wp show " + d.Key + " shows all of it and how to release the safety screen)"
 	}
 	return "Safety screen: " + detail + "\n"
+}
+
+// humanPromptLine prints the server-verified interactive human prompt linked
+// to an agent-written item (WP-2352), or "" when none is attached.
+func humanPromptLine(hp *core.HumanPrompt) string {
+	if hp == nil {
+		return ""
+	}
+	asker := "a person"
+	if hp.By != nil {
+		asker = cmpStr(hp.By.DisplayName, hp.By.Username)
+	}
+	head := fmt.Sprintf("Verified human prompt (by %s in session #%d on %s)", asker, hp.SessionID, hp.At.Format("2006-01-02 15:04"))
+	if hp.TextHidden || strings.TrimSpace(hp.Text) == "" {
+		return head + ": prompt text visible to its author and admins\n"
+	}
+	pt := core.ClipText(strings.TrimSpace(hp.Text), 800, "…")
+	return fmt.Sprintf("%s:\n  %s\n", head, strings.ReplaceAll(pt, "\n", "\n  "))
 }
 
 // lineageLine names, on its own line, the tasks an agent wrote the issue's

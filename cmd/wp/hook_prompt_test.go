@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func promptEvent(t *testing.T, ds *dropServer, prompt string, noPrompts bool) sessionEvent {
@@ -160,5 +161,33 @@ func TestHookNoPromptsFlagsDelegatedWithoutLeakingText(t *testing.T) {
 	ev = promptEvent(t, ds, "Investigate why CI fails. You are read-only for this session.", true)
 	if ev.Prompt != "" || !ev.PromptWithheld || ev.NonHumanPrompt {
 		t.Fatalf("interactive read-only human --no-prompts: %+v", ev)
+	}
+
+	ev = promptEvent(t, ds, `<teammate-message from="worker">Done</teammate-message>`, true)
+	if ev.Prompt != "" || !ev.PromptWithheld || !ev.NonHumanPrompt {
+		t.Fatalf("teammate-message --no-prompts: %+v", ev)
+	}
+}
+
+func TestNoteAttendanceKindDoesNotClearUnattendedOnDelegatedPrompt(t *testing.T) {
+	c := &cli{dir: t.TempDir()}
+	c.state.Unattended = map[string]time.Time{"s-1": time.Now()}
+
+	for _, p := range []string{
+		`[T3 Code: the agent in T3 thread "thr-1" sent this message, not the user.] Do X`,
+		"<t3_code_instructions>rules</t3_code_instructions>\n<user_request>\n[T3 Code: scheduled task] Check\n</user_request>",
+		`<teammate-message from="peer">Check</teammate-message>`,
+		"Waypoint babysitter: PR #12 failed",
+	} {
+		c.noteAttendanceKind(hookEventInput{SessionID: "s-1", Prompt: p}, "", false)
+		if !c.state.autopilotDriven("s-1") {
+			t.Fatalf("non-human prompt %q cleared unattended mark", p)
+		}
+	}
+
+	// Genuine human prompt clears unattended mark.
+	c.noteAttendanceKind(hookEventInput{SessionID: "s-1", Prompt: "Stop autopilot and help me debug"}, "", false)
+	if c.state.autopilotDriven("s-1") {
+		t.Fatal("genuine human prompt did not clear unattended mark")
 	}
 }

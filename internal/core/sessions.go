@@ -1451,9 +1451,9 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		if tasks := splitTaskKeys(ev.Task); len(tasks) > 0 {
 			kind, keys = SessionTask, strings.Join(tasks, ",")
 		}
-		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, started_at, last_seen_at, kind, task_keys, started_server, started_wp)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-			actor.ID(), machine, ev.SessionID, cmp(ev.CLI, "claude"), agentLabel(actor, ev.CLI), at, at, kind, keys, s.cfg.Version, actor.ClientVersion)
+		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, started_at, last_seen_at, kind, task_keys, started_server, started_wp, spawned_by)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			actor.ID(), machine, ev.SessionID, cmp(ev.CLI, "claude"), agentLabel(actor, ev.CLI), at, at, kind, keys, s.cfg.Version, actor.ClientVersion, strings.TrimSpace(ev.SpawnedBy))
 		if err != nil {
 			return nil, false, err
 		}
@@ -1465,6 +1465,9 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		return nil, false, err
 	}
 	sets, args := []string{"last_seen_at = max(last_seen_at, ?)"}, []any{at}
+	if sp := strings.TrimSpace(ev.SpawnedBy); sp != "" {
+		sets, args = append(sets, "spawned_by = CASE WHEN spawned_by = '' THEN ? ELSE spawned_by END"), append(args, sp)
+	}
 	if ev.Cwd != "" && ev.Cwd != x.Cwd {
 		sets, args = append(sets, "cwd = ?"), append(args, ev.Cwd)
 		x.Cwd = ev.Cwd
@@ -1712,7 +1715,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 			}
 			return s.warmKept(ctx, t, x, at)
 		}
-		if err := s.warmPromptStarted(ctx, t, x, ev, at); err != nil {
+		if err := s.warmPromptStarted(ctx, t, actor, x, ev, at); err != nil {
 			return err
 		}
 		sets, args := []string{}, []any{}
@@ -1876,7 +1879,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 				return err
 			}
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET state = 'ended', wait_reason = '', ended_at = ? WHERE id = ?`, at, x.ID); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET state = 'ended', wait_reason = '', ended_at = ?, active_human_prompt_id = NULL WHERE id = ?`, at, x.ID); err != nil {
 			return err
 		}
 		if err := s.sessionTimeline(ctx, t, x.ID, at, "ended", "", 0, "", "", ev.EndReason, x.projectID, nil); err != nil {

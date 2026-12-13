@@ -80,21 +80,23 @@ type DesignNote struct {
 	Inherited  bool           `json:"inherited,omitempty"` // from an ancestor project or global, in a project's list
 	// CanEdit: the actor may change the title and body directly (people
 	// with edit rights; agents only while the note is unapproved).
-	CanEdit    bool             `json:"can_edit"`
-	CanPropose bool             `json:"can_propose"` // may add additions and propose edits
-	CanApprove bool             `json:"can_approve"` // a person with edit rights
-	Snippet    string           `json:"snippet,omitempty"`
-	Notice     string           `json:"notice,omitempty"` // what happened to an agent's change
-	Ancestors  []DesignRef      `json:"ancestors,omitempty"`
-	Children   []DesignRef      `json:"children,omitempty"`
-	Additions  []DesignRevision `json:"additions,omitempty"` // approved, applied, pending and merged
-	Proposals  []DesignRevision `json:"proposals,omitempty"` // pending edits
-	History    []DesignRevision `json:"history,omitempty"`   // every revision, newest first
-	Links      []*Link          `json:"links,omitempty"`
+	CanEdit     bool             `json:"can_edit"`
+	CanPropose  bool             `json:"can_propose"` // may add additions and propose edits
+	CanApprove  bool             `json:"can_approve"` // a person with edit rights
+	Snippet     string           `json:"snippet,omitempty"`
+	Notice      string           `json:"notice,omitempty"` // what happened to an agent's change
+	Ancestors   []DesignRef      `json:"ancestors,omitempty"`
+	Children    []DesignRef      `json:"children,omitempty"`
+	Additions   []DesignRevision `json:"additions,omitempty"` // approved, applied, pending and merged
+	Proposals   []DesignRevision `json:"proposals,omitempty"` // pending edits
+	History     []DesignRevision `json:"history,omitempty"`   // every revision, newest first
+	Links       []*Link          `json:"links,omitempty"`
+	HumanPrompt *HumanPrompt     `json:"human_prompt,omitempty"`
 
 	approvedBy, createdBy, updatedBy sql.NullInt64
 	number                           sql.NullInt64
 	requestedIssue, requestedBy      sql.NullInt64
+	humanPromptID                    sql.NullInt64
 }
 
 // parentBy is who a trace counts as having put a note under parent: a person
@@ -128,20 +130,23 @@ func (n *DesignNote) Archived() bool { return n.Status != "active" }
 
 // DesignRevision is an edit (a title/body snapshot) or an addition.
 type DesignRevision struct {
-	ID         int64      `json:"id"`
-	NoteID     int64      `json:"note_id"`
-	Kind       string     `json:"kind"` // edit, addition
-	Title      string     `json:"title,omitempty"`
-	Body       string     `json:"body"`
-	BaseID     *int64     `json:"base_id,omitempty"`
-	Stale      bool       `json:"stale,omitempty"` // an edit proposed against an older version
-	State      string     `json:"state"`
-	Author     *UserRef   `json:"author,omitempty"`
-	Agent      string     `json:"agent,omitempty"`
-	CreatedAt  time.Time  `json:"created_at"`
-	ReviewedBy *UserRef   `json:"reviewed_by,omitempty"`
-	ReviewedAt *time.Time `json:"reviewed_at,omitempty"`
-	ReviewNote string     `json:"review_note,omitempty"`
+	ID          int64        `json:"id"`
+	NoteID      int64        `json:"note_id"`
+	Kind        string       `json:"kind"` // edit, addition
+	Title       string       `json:"title,omitempty"`
+	Body        string       `json:"body"`
+	BaseID      *int64       `json:"base_id,omitempty"`
+	Stale       bool         `json:"stale,omitempty"` // an edit proposed against an older version
+	State       string       `json:"state"`
+	Author      *UserRef     `json:"author,omitempty"`
+	Agent       string       `json:"agent,omitempty"`
+	CreatedAt   time.Time    `json:"created_at"`
+	ReviewedBy  *UserRef     `json:"reviewed_by,omitempty"`
+	ReviewedAt  *time.Time   `json:"reviewed_at,omitempty"`
+	ReviewNote  string       `json:"review_note,omitempty"`
+	HumanPrompt *HumanPrompt `json:"human_prompt,omitempty"`
+
+	humanPromptID sql.NullInt64
 }
 
 func designSelect(withBody bool) string {
@@ -152,7 +157,7 @@ func designSelect(withBody bool) string {
 	return `SELECT n.id, n.project_id, coalesce(p.key, ''), coalesce(p.name, ''), n.parent_id, n.kind, n.title, ` + body + `, n.status,
 		n.approved_by, n.approved_at, n.created_by, n.created_agent, n.created_at, n.updated_by, n.updated_agent, n.updated_at,
 		(SELECT count(*) FROM design_revisions r WHERE r.note_id = n.id AND r.state = 'pending'),
-		(SELECT count(*) FROM design_notes c WHERE c.parent_id = n.id), n.number, n.requested_issue_id, n.requested_by
+		(SELECT count(*) FROM design_notes c WHERE c.parent_id = n.id), n.number, n.requested_issue_id, n.requested_by, n.human_prompt_id
 		FROM design_notes n LEFT JOIN projects p ON p.id = n.project_id`
 }
 
@@ -162,7 +167,7 @@ func scanDesign(sc interface{ Scan(...any) error }) (*DesignNote, error) {
 	var c, u int64
 	if err := sc.Scan(&n.ID, &pid, &n.ProjectKey, &n.ProjectName, &parent, &n.Kind, &n.Title, &n.Body, &n.Status,
 		&n.approvedBy, &approvedAt, &n.createdBy, &n.CreatedAgent, &c, &n.updatedBy, &n.UpdatedAgent, &u,
-		&n.Pending, &n.ChildCount, &n.number, &n.requestedIssue, &n.requestedBy); err != nil {
+		&n.Pending, &n.ChildCount, &n.number, &n.requestedIssue, &n.requestedBy, &n.humanPromptID); err != nil {
 		return nil, err
 	}
 	n.Code = designCodeOf(n.number)
@@ -456,7 +461,10 @@ func (s *Service) GetDesign(ctx context.Context, actor *Actor, id int64) (*Desig
 		return nil, err
 	}
 	n.Children = s.readableRefs(ctx, actor, n.Children)
-	revs, err := s.designRevisions(ctx, cache, id)
+	if n.HumanPrompt, err = s.humanPromptFor(ctx, q, actor, n.humanPromptID); err != nil {
+		return nil, err
+	}
+	revs, err := s.designRevisions(ctx, actor, cache, id)
 	if err != nil {
 		return nil, err
 	}
@@ -508,29 +516,48 @@ func (s *Service) readableRefs(ctx context.Context, actor *Actor, refs []DesignR
 }
 
 // designRevisions lists a note's revisions, newest first.
-func (s *Service) designRevisions(ctx context.Context, cache map[int64]*UserRef, noteID int64) ([]DesignRevision, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, note_id, kind, title, body, base_id, state, user_id, agent, created_at, reviewed_by, reviewed_at, review_note
+func (s *Service) designRevisions(ctx context.Context, actor *Actor, cache map[int64]*UserRef, noteID int64) ([]DesignRevision, error) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, note_id, kind, title, body, base_id, state, user_id, agent, created_at, reviewed_by, reviewed_at, review_note, human_prompt_id
 		FROM design_revisions WHERE note_id = ? ORDER BY id DESC LIMIT 500`, noteID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []DesignRevision{}
+	var hpIDs []int64
 	for rows.Next() {
 		r, err := s.scanRevision(ctx, cache, rows)
 		if err != nil {
 			return nil, err
 		}
+		if r.humanPromptID.Valid && r.humanPromptID.Int64 != 0 {
+			hpIDs = append(hpIDs, r.humanPromptID.Int64)
+		}
 		out = append(out, *r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	if len(hpIDs) > 0 {
+		hps, err := s.humanPromptsForBatch(ctx, s.db.R, actor, hpIDs)
+		if err != nil {
+			return nil, err
+		}
+		for idx := range out {
+			if out[idx].humanPromptID.Valid {
+				out[idx].HumanPrompt = hps[out[idx].humanPromptID.Int64]
+			}
+		}
+	}
+	return out, nil
 }
 
 func (s *Service) scanRevision(ctx context.Context, cache map[int64]*UserRef, sc interface{ Scan(...any) error }) (*DesignRevision, error) {
 	var r DesignRevision
 	var base, uid, rby, rat sql.NullInt64
 	var c int64
-	if err := sc.Scan(&r.ID, &r.NoteID, &r.Kind, &r.Title, &r.Body, &base, &r.State, &uid, &r.Agent, &c, &rby, &rat, &r.ReviewNote); err != nil {
+	if err := sc.Scan(&r.ID, &r.NoteID, &r.Kind, &r.Title, &r.Body, &base, &r.State, &uid, &r.Agent, &c, &rby, &rat, &r.ReviewNote, &r.humanPromptID); err != nil {
 		return nil, err
 	}
 	r.BaseID, r.CreatedAt, r.ReviewedAt = ptrInt(base), msTime(c), ptrTime(rat)
@@ -654,10 +681,16 @@ func (s *Service) CreateDesign(ctx context.Context, actor *Actor, in DesignInput
 		case req.accepts():
 			approvedAt, reqIssue, reqBy = now, req.issue, req.by
 		}
+		var humanPrompt sql.NullInt64
+		if agent != "" {
+			if humanPrompt, err = s.activeHumanPrompt(ctx, t, actor); err != nil {
+				return err
+			}
+		}
 		res, err := t.ExecContext(ctx, `INSERT INTO design_notes(project_id, parent_id, kind, title, body, status, approved_by, approved_at,
-			created_by, created_agent, created_at, updated_by, updated_agent, updated_at, requested_issue_id, requested_by, parent_by, parent_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			created_by, created_agent, created_at, updated_by, updated_agent, updated_at, requested_issue_id, requested_by, parent_by, parent_at, human_prompt_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			nullInt(scope), nullInt(parentID), kind, title, body, status, approvedBy, approvedAt,
-			nullUser(actor.ID()), agent, now, nullUser(actor.ID()), agent, now, reqIssue, reqBy, parentBy(actor, parentID), parentAt(parentID, now))
+			nullUser(actor.ID()), agent, now, nullUser(actor.ID()), agent, now, reqIssue, reqBy, parentBy(actor, parentID), parentAt(parentID, now), humanPrompt)
 		if err != nil {
 			return err
 		}
@@ -808,8 +841,15 @@ func (s *Service) addRevision(ctx context.Context, t *tx, noteID int64, kind, ti
 		rby, rat = nullUser(t.Actor.ID()), s.nowMS()
 	}
 	sessID, sessTask := t.sessionStamp(ctx)
-	_, err := t.ExecContext(ctx, `INSERT INTO design_revisions(note_id, kind, title, body, base_id, state, user_id, agent, created_at, reviewed_by, reviewed_at, session_id, session_issue_id)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, noteID, kind, title, body, nullInt(base), state, nullUser(t.Actor.ID()), t.Actor.CreditAgent(), s.nowMS(), rby, rat, sessID, sessTask)
+	var humanPrompt sql.NullInt64
+	if t.Actor.CreditAgent() != "" {
+		var hpErr error
+		if humanPrompt, hpErr = s.activeHumanPrompt(ctx, t, t.Actor); hpErr != nil {
+			return hpErr
+		}
+	}
+	_, err := t.ExecContext(ctx, `INSERT INTO design_revisions(note_id, kind, title, body, base_id, state, user_id, agent, created_at, reviewed_by, reviewed_at, session_id, session_issue_id, human_prompt_id)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, noteID, kind, title, body, nullInt(base), state, nullUser(t.Actor.ID()), t.Actor.CreditAgent(), s.nowMS(), rby, rat, sessID, sessTask, humanPrompt)
 	return err
 }
 
@@ -957,7 +997,13 @@ func (s *Service) UpdateDesign(ctx context.Context, actor *Actor, id int64, in D
 			return nil
 		}
 		if textChanged {
-			sets, args = append(sets, "title = ?", "body = ?"), append(args, title, body)
+			var humanPrompt sql.NullInt64
+			if actor.CreditAgent() != "" {
+				if humanPrompt, err = s.activeHumanPrompt(ctx, t, actor); err != nil {
+					return err
+				}
+			}
+			sets, args = append(sets, "title = ?", "body = ?", "human_prompt_id = ?"), append(args, title, body, humanPrompt)
 			state := RevApproved
 			if actor.WritesAsAgent() {
 				state = RevApplied
@@ -1078,7 +1124,7 @@ func (s *Service) ReviewDesign(ctx context.Context, actor *Actor, revID int64, a
 	var noteID int64
 	var scope *int64
 	err := s.write(ctx, actor, func(t *tx) error {
-		r, err := s.scanRevision(ctx, map[int64]*UserRef{}, t.QueryRowContext(ctx, `SELECT id, note_id, kind, title, body, base_id, state, user_id, agent, created_at, reviewed_by, reviewed_at, review_note
+		r, err := s.scanRevision(ctx, map[int64]*UserRef{}, t.QueryRowContext(ctx, `SELECT id, note_id, kind, title, body, base_id, state, user_id, agent, created_at, reviewed_by, reviewed_at, review_note, human_prompt_id
 			FROM design_revisions WHERE id = ?`, revID))
 		if errors.Is(err, sql.ErrNoRows) {
 			return notFound("design revision")
@@ -1265,7 +1311,7 @@ func (s *Service) DesignReview(ctx context.Context, actor *Actor, project string
 		if !n.Approved {
 			out = append(out, ReviewItem{Note: n.Ref(), Agent: n.CreatedAgent, CreatedAt: n.CreatedAt, NoteUpdatedAt: n.UpdatedAt})
 		}
-		rows, err := s.db.R.QueryContext(ctx, `SELECT id, note_id, kind, title, body, base_id, state, user_id, agent, created_at, reviewed_by, reviewed_at, review_note
+		rows, err := s.db.R.QueryContext(ctx, `SELECT id, note_id, kind, title, body, base_id, state, user_id, agent, created_at, reviewed_by, reviewed_at, review_note, human_prompt_id
 			FROM design_revisions WHERE note_id = ? AND state = 'pending' ORDER BY id`, n.ID)
 		if err != nil {
 			return nil, err

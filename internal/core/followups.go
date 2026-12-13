@@ -904,6 +904,10 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 			out = append(out, m)
 		}
 	}
+	if via != "prompt" {
+		_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET state = 'working', wait_reason = '', pending = '', finished_at = NULL, active_human_prompt_id = NULL WHERE id = ?`, x.ID)
+		return out, err
+	}
 	_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET state = 'working', wait_reason = '', pending = '', finished_at = NULL WHERE id = ?`, x.ID)
 	return out, err
 }

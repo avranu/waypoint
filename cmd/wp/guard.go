@@ -91,7 +91,7 @@ func (c *cli) noteAttendanceKind(in hookEventInput, typedKind string, answered b
 			}
 		})
 	case (p == "/compact" || p == "/exit") && (!answered || typedKind != ""):
-	case core.IsKeepWarmPing(p) || harnessPromptMark(p) != "" || core.TypedWaypointAlone(typedKind):
+	case core.IsKeepWarmPing(p) || harnessPromptMark(p) != "" || core.TypedWaypointAlone(typedKind) || core.IsNonHumanPrompt(p):
 	case c.takeRunnerMessage(id, p):
 		if c.guardActive(id) || c.guardStopped(id) != "" {
 			if refusal = c.guardPrompt(id, true); refusal != "" {

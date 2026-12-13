@@ -98,8 +98,12 @@ func (s *Service) promptText(ctx context.Context, event int64) (p *PagePrompt, u
 }
 
 // pagePrompt is the page's asking prompt for actor: prompts are their
-// session's person's, as on the session page.
+// session's person's, as on the session page. Prefers the immutable verified
+// session_human_prompts record when present, falling back to legacy prompt_event.
 func (s *Service) pagePrompt(ctx context.Context, actor *Actor, pg *Page) *PagePrompt {
+	if pg.HumanPrompt != nil && pg.HumanPrompt.Text != "" {
+		return &PagePrompt{Text: pg.HumanPrompt.Text, At: pg.HumanPrompt.At, SessionID: pg.HumanPrompt.SessionID}
+	}
 	if !pg.promptEvent.Valid {
 		return nil
 	}
@@ -408,10 +412,19 @@ func (s *Service) storyPrompt(ctx context.Context, pg *Page) (string, error) {
 	if pg.Owner != nil {
 		fmt.Fprintf(&b, "The person it is for: %s\n", pg.Owner.DisplayName)
 	}
-	if pg.promptEvent.Valid {
-		if p, _, err := s.promptText(ctx, pg.promptEvent.Int64); err == nil && strings.TrimSpace(p.Text) != "" {
-			fmt.Fprintf(&b, "\nWhat the person typed to the agent before it wrote the plan:\n<<<\n%s\n>>>\n", truncateBytes(strings.TrimSpace(p.Text), storyPromptMax))
+	var promptBody string
+	if pg.humanPromptID.Valid {
+		if hp, _, err := s.humanPromptByID(ctx, s.db.R, pg.humanPromptID.Int64); err == nil && hp != nil {
+			promptBody = strings.TrimSpace(hp.Text)
 		}
+	}
+	if promptBody == "" && pg.promptEvent.Valid {
+		if p, _, err := s.promptText(ctx, pg.promptEvent.Int64); err == nil {
+			promptBody = strings.TrimSpace(p.Text)
+		}
+	}
+	if promptBody != "" {
+		fmt.Fprintf(&b, "\nWhat the person typed to the agent before it wrote the plan:\n<<<\n%s\n>>>\n", truncateBytes(promptBody, storyPromptMax))
 	}
 	tasks, err := s.loadIssues(ctx, s.db.R, issueSelect(true)+` WHERE i.id IN (SELECT issue_id FROM page_issues WHERE page_id = ?) ORDER BY i.id LIMIT 10`, pg.ID)
 	if err != nil {
