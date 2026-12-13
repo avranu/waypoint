@@ -522,10 +522,10 @@ func guardPhase(lim AutopilotLimits, off guardOff, weeks, five []*quota.Line, h 
 		return GuardPhaseUnknown, nil, nil
 	}
 	k, ok := w.Seen(h)
-	if !ok || h-k.At >= quota.Fresh.Milliseconds() {
+	if !ok {
 		return GuardPhaseUnknown, nil, nil
 	}
-	pct, even := k.Pct, w.Even(k.From, k.At)
+	pct, even := k.Pct, w.Even(k.From, h)
 	now := msTime(h)
 	m := &AutopilotMeter{WeekResetsAt: ptrOf(msTime(w.Reset))}
 	p, e := ptrOf(round1(pct)), ptrOf(round1(even))
@@ -536,7 +536,7 @@ func guardPhase(lim AutopilotLimits, off guardOff, weeks, five []*quota.Line, h 
 		}
 	}
 	if f != nil {
-		if k, ok := f.Seen(h); ok && h-k.At < quota.Fresh.Milliseconds() {
+		if k, ok := f.Seen(h); ok {
 			if c := weekEndRamp(valueOf(lim.FiveHourMax), m, lim, now); c > 0 && k.Pct >= c {
 				return GuardPhaseOver, p, e
 			}
@@ -548,7 +548,7 @@ func guardPhase(lim AutopilotLimits, off guardOff, weeks, five []*quota.Line, h 
 	if ahead := valueOf(lim.WeekAhead); ahead > 0 && pct-even > ahead {
 		return GuardPhaseOver, p, e
 	}
-	if end := valueOf(lim.WeekEndHours); end > 0 && float64(w.Reset-h) < 2*end*float64(time.Hour.Milliseconds()) {
+	if end := valueOf(lim.WeekEndHours); end > 0 && float64(w.Reset-h) < end*float64(time.Hour.Milliseconds()) {
 		return GuardPhaseEnd, p, e
 	}
 	if pct >= even {

@@ -127,19 +127,83 @@ func (s *Service) Handoff(ctx context.Context, actor *Actor, q AgentQuery, batch
 // reserve leases an unclaimed, takeable issue to the agent for HandoffReserve,
 // with no run and no status change: the new session's wp next KEY adopts it.
 func (s *Service) reserve(ctx context.Context, t *tx, issueID int64, agent string) (bool, error) {
+	return s.reserveWithStep(ctx, t, issueID, agent, 0, 0)
+}
+
+// reserveForStep atomically reserves issueID AND claims autopilot_steps.active_issue
+// for stepID inside the same write transaction, so SQLite's partial unique index
+// (autopilot_steps_one_active_issue) prevents two concurrent autopilot dispatches
+// for the same issue by construction. When transferFromSession is nonzero (e.g. a
+// structured-stage fresh handoff from the session already holding the issue), an
+// existing active_issue held by that same session is transferred atomically.
+func (s *Service) reserveForStep(ctx context.Context, t *tx, issueID int64, agent string, stepID, transferFromSession int64) (bool, error) {
+	return s.reserveWithStep(ctx, t, issueID, agent, stepID, transferFromSession)
+}
+
+func (s *Service) reserveWithStep(ctx context.Context, t *tx, issueID int64, agent string, stepID, transferFromSession int64) (bool, error) {
+	now := s.nowMS()
+	if err := s.reconcileActiveIssueTx(ctx, t, issueID, now); err != nil {
+		return false, err
+	}
 	i, err := s.issueByID(ctx, t, issueID, false)
 	if err != nil {
 		return false, err
 	}
-	now := s.nowMS()
 	if i.ClaimedBy != "" && i.ClaimedUntil != nil && i.ClaimedUntil.UnixMilli() > now {
 		return false, nil
 	}
 	if !s.agentCanTake(ctx, i, agent, now) {
 		return false, nil
 	}
+	if held, err := s.activeDispatchHeld(ctx, t, issueID, transferFromSession, now); err != nil || held {
+		return false, err
+	}
 	if done, err := finishedUnreturned(ctx, t, i); err != nil || done {
 		return false, err
+	}
+	if stepID != 0 {
+		if _, err := t.ExecContext(ctx, `SAVEPOINT reserve_step`); err != nil {
+			return false, err
+		}
+		rollback := func() {
+			_, _ = t.ExecContext(ctx, `ROLLBACK TO SAVEPOINT reserve_step`)
+			_, _ = t.ExecContext(ctx, `RELEASE SAVEPOINT reserve_step`)
+		}
+		if transferFromSession != 0 {
+			if _, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL WHERE active_issue = ? AND next_session = ?`,
+				issueID, transferFromSession); err != nil {
+				rollback()
+				return false, err
+			}
+		}
+		res, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET next_issue = ?, active_issue = ?, agent = CASE WHEN session_id IS NULL THEN ? ELSE agent END, updated_at = ?
+			WHERE id = ? AND state = ?`, issueID, issueID, agent, now, stepID, StepStarting)
+		if err != nil {
+			rollback()
+			if isUniqueConstraintErr(err) {
+				return false, nil
+			}
+			return false, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			rollback()
+			return false, nil
+		}
+		res, err = t.ExecContext(ctx, `UPDATE issues SET claimed_by = ?, claimed_until = ?, claimed_at = ?
+			WHERE id = ? AND (claimed_by = '' OR claimed_until IS NULL OR claimed_until < ?)`, agent, now+HandoffReserve.Milliseconds(), now, issueID, now)
+		if err != nil {
+			rollback()
+			return false, err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			rollback()
+			return false, nil
+		}
+		if _, err := t.ExecContext(ctx, `RELEASE SAVEPOINT reserve_step`); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 	res, err := t.ExecContext(ctx, `UPDATE issues SET claimed_by = ?, claimed_until = ?, claimed_at = ?
 		WHERE id = ? AND (claimed_by = '' OR claimed_until IS NULL OR claimed_until < ?)`, agent, now+HandoffReserve.Milliseconds(), now, issueID, now)
@@ -284,4 +348,369 @@ func (s *Service) boundRemaining(ctx context.Context, q queryer, sessionID int64
 		}
 	}
 	return rem, nil
+}
+
+const (
+	// UnboundStartHold is the fallback ceiling for a start whose session has
+	// never been heard from and has no death signal (e.g. an older runner that
+	// reported no branch, or a T3 thread slow to emit its first hook). Once a
+	// session binds, its real liveness decides instead of any timer.
+	UnboundStartHold = 6 * time.Hour
+	// t3BindClockSkew tolerates minor clock skew between a hook machine and the
+	// Waypoint server when matching a unique per-start branch/worktree.
+	t3BindClockSkew = 5 * time.Minute
+)
+
+func isUniqueConstraintErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "unique constraint") || strings.Contains(low, "constraint failed: autopilot_steps.active_issue")
+}
+
+type activeDispatchRow struct {
+	stepID       int64
+	userID       int64
+	projectID    int64
+	issueID      int64
+	state        string
+	createdAt    int64
+	updatedAt    int64
+	nextSession  sql.NullInt64
+	nextBranch   string
+	nextWorktree string
+}
+
+// activeDispatchLive is the single source of truth for whether an autopilot_steps
+// row carrying active_issue still holds its task. Returning false means the
+// dispatch is provably over (or an unbound start reached UnboundStartHold) and
+// its active_issue lock should be cleared.
+func (s *Service) activeDispatchLive(ctx context.Context, q queryer, d activeDispatchRow, now int64) (bool, error) {
+	switch d.state {
+	case StepStarting:
+		// While starting, the job owns the task until unstickSteps or job finish,
+		// unless the issue was closed meanwhile.
+		var cat string
+		if err := q.QueryRowContext(ctx, `SELECT st.category FROM issues i JOIN statuses st ON st.id = i.status_id WHERE i.id = ?`, d.issueID).Scan(&cat); err != nil {
+			if err == sql.ErrNoRows {
+				return false, nil
+			}
+			return false, err
+		}
+		return cat != CatDone && cat != CatCanceled, nil
+	case StepStarted:
+	default:
+		return false, nil
+	}
+	// Once started, moving the issue out of In Progress (person sent it back to
+	// To Do/Backlog or closed it) ends the dispatch immediately.
+	var cat string
+	if err := q.QueryRowContext(ctx, `SELECT st.category FROM issues i JOIN statuses st ON st.id = i.status_id WHERE i.id = ?`, d.issueID).Scan(&cat); err != nil {
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+	if cat != CatInProgress {
+		return false, nil
+	}
+	// A run on the issue that ended terminally (done/released — NOT expired,
+	// paused, or timeout) since the step began ends the dispatch immediately.
+	var terminal bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_runs r
+		WHERE r.issue_id = ? AND r.ended_at IS NOT NULL AND r.ended_at >= ?
+		  AND r.outcome NOT IN ('expired', 'paused', 'timeout'))`,
+		d.issueID, d.createdAt).Scan(&terminal); err != nil {
+		return false, err
+	}
+	if terminal {
+		return false, nil
+	}
+	// Bound session: its real liveness decides (no fixed timer).
+	if d.nextSession.Valid {
+		var state string
+		var seen int64
+		var ended, sessIssue sql.NullInt64
+		err := q.QueryRowContext(ctx, `SELECT state, last_seen_at, ended_at, issue_id FROM agent_sessions WHERE id = ?`, d.nextSession.Int64).
+			Scan(&state, &seen, &ended, &sessIssue)
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if ended.Valid || sessionState(state, seen, now) == SessionEnded {
+			return false, nil
+		}
+		var hasOpenRun bool
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_runs WHERE issue_id = ? AND session_id = ? AND ended_at IS NULL)`,
+			d.issueID, d.nextSession.Int64).Scan(&hasOpenRun); err != nil {
+			return false, err
+		}
+		if sessIssue.Valid && sessIssue.Int64 != d.issueID && !hasOpenRun {
+			return false, nil
+		}
+		if !hasOpenRun && !sessionStillAbout(state, seen, now) {
+			return false, nil
+		}
+		return true, nil
+	}
+	// Unbound start: if a session on its unique branch/worktree already ran and
+	// ended (with no other open session on it), the dispatch is dead immediately.
+	skewSince := d.createdAt - t3BindClockSkew.Milliseconds()
+	if d.nextBranch != "" {
+		var openOnBranch, endedOnBranch bool
+		if err := q.QueryRowContext(ctx, `SELECT
+			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND (x.start_branch = ? OR x.branch = ?) AND x.ended_at IS NULL AND x.started_at >= ?),
+			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND (x.start_branch = ? OR x.branch = ?) AND x.ended_at IS NOT NULL AND x.started_at >= ?)`,
+			d.userID, d.nextBranch, d.nextBranch, skewSince,
+			d.userID, d.nextBranch, d.nextBranch, skewSince).Scan(&openOnBranch, &endedOnBranch); err != nil {
+			return false, err
+		}
+		if endedOnBranch && !openOnBranch {
+			return false, nil
+		}
+		if openOnBranch {
+			return true, nil
+		}
+	}
+	if d.nextWorktree != "" {
+		var openOnWT, endedOnWT bool
+		if err := q.QueryRowContext(ctx, `SELECT
+			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND x.cwd = ? AND x.ended_at IS NULL AND x.started_at >= ?),
+			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND x.cwd = ? AND x.ended_at IS NOT NULL AND x.started_at >= ?)`,
+			d.userID, d.nextWorktree, skewSince,
+			d.userID, d.nextWorktree, skewSince).Scan(&openOnWT, &endedOnWT); err != nil {
+			return false, err
+		}
+		if endedOnWT && !openOnWT {
+			return false, nil
+		}
+		if openOnWT {
+			return true, nil
+		}
+	}
+	// If any live session holds an open run on this issue, it stays held.
+	var liveRun bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_runs r JOIN agent_sessions x ON x.id = r.session_id
+		WHERE r.issue_id = ? AND r.ended_at IS NULL AND x.ended_at IS NULL AND x.last_seen_at > ?)`,
+		d.issueID, now-sessionEndedAfter.Milliseconds()).Scan(&liveRun); err != nil {
+		return false, err
+	}
+	if liveRun {
+		return true, nil
+	}
+	// Fallback ceiling for truly silent/unbound starts.
+	return d.updatedAt > now-UnboundStartHold.Milliseconds(), nil
+}
+
+// reconcileActiveIssueTx clears active_issue on issueID if its holding step is
+// no longer live. Safe and O(1) inside any write transaction via the unique index.
+func (s *Service) reconcileActiveIssueTx(ctx context.Context, t *tx, issueID, now int64) error {
+	var d activeDispatchRow
+	err := t.QueryRowContext(ctx, `SELECT id, user_id, project_id, active_issue, state, created_at, updated_at, next_session, next_branch, next_worktree
+		FROM autopilot_steps WHERE active_issue = ?`, issueID).
+		Scan(&d.stepID, &d.userID, &d.projectID, &d.issueID, &d.state, &d.createdAt, &d.updatedAt, &d.nextSession, &d.nextBranch, &d.nextWorktree)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	live, err := s.activeDispatchLive(ctx, t, d, now)
+	if err != nil || live {
+		return err
+	}
+	_, err = t.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL WHERE id = ?`, d.stepID)
+	return err
+}
+
+// reconcileActiveDispatches sweeps all active_issue locks (a small set via the
+// partial index) and clears any whose dispatch is provably over.
+func (s *Service) reconcileActiveDispatches(ctx context.Context, now int64) error {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, user_id, project_id, active_issue, state, created_at, updated_at, next_session, next_branch, next_worktree
+		FROM autopilot_steps WHERE active_issue IS NOT NULL`)
+	if err != nil {
+		return err
+	}
+	var list []activeDispatchRow
+	for rows.Next() {
+		var d activeDispatchRow
+		if err := rows.Scan(&d.stepID, &d.userID, &d.projectID, &d.issueID, &d.state, &d.createdAt, &d.updatedAt, &d.nextSession, &d.nextBranch, &d.nextWorktree); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		list = append(list, d)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	var dead []int64
+	for _, d := range list {
+		live, err := s.activeDispatchLive(ctx, s.db.R, d, now)
+		if err != nil {
+			return err
+		}
+		if !live {
+			dead = append(dead, d.issueID)
+		}
+	}
+	if len(dead) == 0 {
+		return nil
+	}
+	return s.write(ctx, SystemActor(), func(t *tx) error {
+		for _, issueID := range dead {
+			if err := s.reconcileActiveIssueTx(ctx, t, issueID, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// activeDispatchHeld reports whether issueID has a live active autopilot
+// dispatch belonging to a session other than notSession.
+func (s *Service) activeDispatchHeld(ctx context.Context, q queryer, issueID, notSession, now int64) (bool, error) {
+	var d activeDispatchRow
+	err := q.QueryRowContext(ctx, `SELECT id, user_id, project_id, active_issue, state, created_at, updated_at, next_session, next_branch, next_worktree
+		FROM autopilot_steps WHERE active_issue = ?`, issueID).
+		Scan(&d.stepID, &d.userID, &d.projectID, &d.issueID, &d.state, &d.createdAt, &d.updatedAt, &d.nextSession, &d.nextBranch, &d.nextWorktree)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if notSession != 0 && d.nextSession.Valid && d.nextSession.Int64 == notSession {
+		return false, nil
+	}
+	return s.activeDispatchLive(ctx, q, d, now)
+}
+
+// activeDispatchHolds lists live active autopilot dispatches keyed by issue ID,
+// excluding dispatches bound to notSession, for agentWorkAuto (fixes WP-2340).
+func (s *Service) activeDispatchHolds(ctx context.Context, notSession int64) (map[int64]string, error) {
+	now := s.nowMS()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, user_id, project_id, active_issue, state, created_at, updated_at, next_session, next_branch, next_worktree
+		FROM autopilot_steps WHERE active_issue IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	var list []activeDispatchRow
+	for rows.Next() {
+		var d activeDispatchRow
+		if err := rows.Scan(&d.stepID, &d.userID, &d.projectID, &d.issueID, &d.state, &d.createdAt, &d.updatedAt, &d.nextSession, &d.nextBranch, &d.nextWorktree); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		list = append(list, d)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := map[int64]string{}
+	for _, d := range list {
+		if notSession != 0 && d.nextSession.Valid && d.nextSession.Int64 == notSession {
+			continue
+		}
+		live, err := s.activeDispatchLive(ctx, s.db.R, d, now)
+		if err != nil {
+			return nil, err
+		}
+		if live {
+			if d.state == StepStarting {
+				out[d.issueID] = "Autopilot is starting a session for it."
+			} else {
+				out[d.issueID] = "Autopilot already started a session for it."
+			}
+		}
+	}
+	return out, nil
+}
+
+// clearActiveDispatchTx releases active_issue on any started step holding
+// issueID (called on terminal run end or when an issue leaves In Progress).
+func clearActiveDispatchTx(ctx context.Context, q interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, issueID int64) error {
+	_, err := q.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL WHERE active_issue = ? AND state = ?`, issueID, StepStarted)
+	return err
+}
+
+// bindSessionToStepTx binds session x immediately inside a hook transaction to
+// its autopilot step (by explicit stepID from typed_prompts, or by matching
+// next_branch / next_worktree on an unbound active step), along with its open
+// prestart run and session issue_id.
+func (s *Service) bindSessionToStepTx(ctx context.Context, t *tx, x *AgentSession, stepID, now int64) error {
+	if x == nil || x.ID == 0 || x.userID == 0 {
+		return nil
+	}
+	var matchedStep, matchedIssue int64
+	if stepID != 0 {
+		err := t.QueryRowContext(ctx, `SELECT id, coalesce(next_issue, 0) FROM autopilot_steps
+			WHERE id = ? AND user_id = ? AND state IN (?, ?) AND next_session IS NULL`,
+			stepID, x.userID, StepStarting, StepStarted).Scan(&matchedStep, &matchedIssue)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+	}
+	if matchedStep == 0 && x.Branch != "" {
+		skew := t3BindClockSkew.Milliseconds()
+		err := t.QueryRowContext(ctx, `SELECT id, coalesce(next_issue, 0) FROM autopilot_steps
+			WHERE user_id = ? AND session_id IS NULL AND state IN (?, ?) AND next_session IS NULL
+			  AND next_branch = ? AND next_branch != '' AND next_issue IS NOT NULL
+			  AND created_at <= ?
+			ORDER BY id DESC LIMIT 1`,
+			x.userID, StepStarting, StepStarted, x.Branch, now+skew).Scan(&matchedStep, &matchedIssue)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+	}
+	if matchedStep == 0 && x.Cwd != "" {
+		skew := t3BindClockSkew.Milliseconds()
+		err := t.QueryRowContext(ctx, `SELECT id, coalesce(next_issue, 0) FROM autopilot_steps
+			WHERE user_id = ? AND session_id IS NULL AND state IN (?, ?) AND next_session IS NULL
+			  AND next_worktree = ? AND next_worktree != '' AND next_issue IS NOT NULL
+			  AND created_at <= ?
+			ORDER BY id DESC LIMIT 1`,
+			x.userID, StepStarting, StepStarted, x.Cwd, now+skew).Scan(&matchedStep, &matchedIssue)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+	}
+	if matchedStep == 0 {
+		return nil
+	}
+	res, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET next_session = ?, next_session_at = coalesce(next_session_at, ?)
+		WHERE id = ? AND next_session IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = ?)`,
+		x.ID, now, matchedStep, x.ID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil
+	}
+	if matchedIssue != 0 {
+		if _, err := t.ExecContext(ctx, `UPDATE agent_runs SET session_id = ?
+			WHERE issue_id = ? AND user_id = ? AND session_id IS NULL AND ended_at IS NULL`,
+			x.ID, matchedIssue, x.userID); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET issue_id = ? WHERE id = ? AND issue_id IS NULL`,
+			matchedIssue, x.ID); err != nil {
+			return err
+		}
+		if !x.issueID.Valid {
+			x.issueID = sql.NullInt64{Int64: matchedIssue, Valid: true}
+		}
+	}
+	return nil
 }

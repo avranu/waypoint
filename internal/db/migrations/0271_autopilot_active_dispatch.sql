@@ -1,0 +1,46 @@
+-- Stop duplicate autopilot dispatches by construction (WP-2334, WP-2340, WP-2345).
+--
+-- active_issue equals next_issue while an autopilot step is actively starting
+-- or holding a dispatched task (until its run completes terminally, the task
+-- leaves In Progress, its bound session ends/moves on, or its unbound start
+-- is reconciled as ended/expired). The partial unique index enforces at most
+-- one active autopilot dispatch per issue at the database layer regardless of
+-- caller or race.
+ALTER TABLE autopilot_steps ADD COLUMN active_issue INTEGER REFERENCES issues(id) ON DELETE SET NULL;
+ALTER TABLE autopilot_steps ADD COLUMN next_branch TEXT NOT NULL DEFAULT '';
+ALTER TABLE autopilot_steps ADD COLUMN next_thread_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE autopilot_steps ADD COLUMN next_worktree TEXT NOT NULL DEFAULT '';
+
+-- Backfill any in-flight starting steps (at most the newest per issue).
+UPDATE autopilot_steps SET active_issue = next_issue
+WHERE id IN (
+    SELECT max(id) FROM autopilot_steps
+    WHERE state = 'starting' AND next_issue IS NOT NULL
+    GROUP BY next_issue
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS autopilot_steps_one_active_issue
+    ON autopilot_steps(active_issue) WHERE active_issue IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS autopilot_steps_active_project
+    ON autopilot_steps(user_id, project_id) WHERE active_issue IS NOT NULL;
+
+-- Record the initial branch a session started on (never overwritten by later
+-- checkouts) so branch-based binding survives branch switches, and index open
+-- sessions by branch, start_branch and cwd so minute-sweep binds stay O(log N)
+-- under the write lock (WP-2338).
+ALTER TABLE agent_sessions ADD COLUMN start_branch TEXT NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS agent_sessions_open_branch
+    ON agent_sessions(user_id, branch) WHERE ended_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS agent_sessions_open_start_branch
+    ON agent_sessions(user_id, start_branch) WHERE ended_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS agent_sessions_open_cwd
+    ON agent_sessions(user_id, cwd) WHERE ended_at IS NULL;
+
+-- Tie unbound kickoff prompt records directly to the autopilot step that
+-- created them so SessionHook binds step, session, and open run on the first
+-- prompt without waiting for a sweep or relying on branch/clock matching.
+ALTER TABLE typed_prompts ADD COLUMN step_id INTEGER REFERENCES autopilot_steps(id) ON DELETE SET NULL;

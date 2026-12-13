@@ -693,8 +693,18 @@ func (s *Service) claimIssueTx(ctx context.Context, t *tx, actor *Actor, issueID
 		if err := s.holdRefusal(actor, i); err != nil {
 			return err
 		}
-	} else if !s.agentCanTake(ctx, i, id, now) {
-		return errAlreadyClaimed
+	} else {
+		if err := s.reconcileActiveIssueTx(ctx, t, i.ID, now); err != nil {
+			return err
+		}
+		if held, err := s.activeDispatchHeld(ctx, t, i.ID, actor.Session, now); err != nil {
+			return err
+		} else if held {
+			return errAlreadyClaimed
+		}
+		if !s.agentCanTake(ctx, i, id, now) {
+			return errAlreadyClaimed
+		}
 	}
 	if explicit {
 		if err := s.explicitStepRefusal(ctx, i, id); err != nil {
@@ -746,6 +756,16 @@ func (s *Service) claimIssueTx(ctx context.Context, t *tx, actor *Actor, issueID
 	if actor.Session != 0 {
 		if _, err := t.ExecContext(ctx, `UPDATE agent_runs SET session_id = ? WHERE issue_id = ? AND agent = ? AND ended_at IS NULL`, actor.Session, i.ID, id); err != nil {
 			return err
+		}
+		// If this session explicitly took a task with an unbound active autopilot
+		// step for the same user, bind the step to this session immediately.
+		if explicit && actor.ID() != 0 {
+			if _, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET next_session = ?, next_session_at = coalesce(next_session_at, ?)
+				WHERE active_issue = ? AND user_id = ? AND next_session IS NULL
+				  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = ?)`,
+				actor.Session, now, i.ID, actor.ID(), actor.Session); err != nil {
+				return err
+			}
 		}
 	}
 	s.recordRun(ctx, t, actor, i.ID, id, opened)
@@ -1305,6 +1325,11 @@ func (u AgentUsage) check() error {
 func (s *Service) endRun(ctx context.Context, t *tx, issueID int64, id, outcome string, u *AgentUsage) error {
 	if err := s.closeRun(ctx, t, issueID, id, outcome, u); err != nil {
 		return err
+	}
+	if outcome != "paused" && outcome != "expired" && outcome != "timeout" {
+		if err := clearActiveDispatchTx(ctx, t, issueID); err != nil {
+			return err
+		}
 	}
 	s.recordRunChanges(ctx, t, t.Actor, issueID, id)
 	return nil

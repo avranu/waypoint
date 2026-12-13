@@ -1968,6 +1968,11 @@ func (s *Service) applyPatch(ctx context.Context, t *tx, actor *Actor, i *Issue,
 		if err := s.setStatus(ctx, t, i, newStatus, &sets, &args); err != nil {
 			return err
 		}
+		if newStatus.Category != CatInProgress {
+			if err := clearActiveDispatchTx(ctx, t, i.ID); err != nil {
+				return err
+			}
+		}
 		if p.ViaLink != "" {
 			if _, err := t.ExecContext(ctx, `UPDATE external_links SET moved_from = ?, moved_to = ? WHERE issue_id = ? AND url = ? AND kind = 'pull'`,
 				i.Status.ID, newStatus.ID, i.ID, p.ViaLink); err != nil {

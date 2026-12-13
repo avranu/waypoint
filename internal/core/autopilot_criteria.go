@@ -550,8 +550,8 @@ func (s *Service) handsOnTasks(ctx context.Context, q queryer, userID, projectID
 		    AND st.next_issue = agent_runs.issue_id AND (
 		      st.state = ? AND st.session_id IS NOT ?
 		      OR st.state = ? AND st.next_session IS NULL
-		        AND (st.updated_at > ? OR x.typed_at IS NULL OR x.typed_at < st.updated_at)
-		        AND NOT EXISTS (SELECT 1 FROM agent_runs d WHERE d.issue_id = st.next_issue AND d.ended_at >= st.updated_at)))
+		        AND (st.active_issue = agent_runs.issue_id OR st.updated_at > ? OR x.typed_at IS NULL OR x.typed_at < st.updated_at)
+		        AND NOT EXISTS (SELECT 1 FROM agent_runs d WHERE d.issue_id = st.next_issue AND d.ended_at >= st.updated_at AND d.outcome NOT IN ('expired', 'paused', 'timeout'))))
 		GROUP BY x.id ORDER BY x.id`,
 		userID, projectID, notSession, now-sessionIdleAfter.Milliseconds(),
 		userID, projectID, StepStarting, notSession, StepStarted, now-HandoffReserve.Milliseconds())
@@ -644,7 +644,7 @@ func (s *Service) autopilotRunning(ctx context.Context, q queryer, userID, proje
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	rows, err = q.QueryContext(ctx, `SELECT st.id, coalesce(st.session_id, 0), coalesce(p.key || '-' || i.number, '') FROM autopilot_steps st
+	rows, err = q.QueryContext(ctx, `SELECT st.id, coalesce(st.session_id, 0), coalesce(st.next_session, 0), coalesce(p.key || '-' || i.number, '') FROM autopilot_steps st
 		LEFT JOIN issues i ON i.id = st.next_issue LEFT JOIN projects p ON p.id = i.project_id
 		WHERE st.user_id = ? AND st.project_id = ? AND st.state = ? AND st.session_id IS NOT ?
 		  AND NOT (st.next_issue IS NULL AND st.job_id IS NOT NULL)`, userID, projectID, StepStarting, notSession)
@@ -652,13 +652,13 @@ func (s *Service) autopilotRunning(ctx context.Context, q queryer, userID, proje
 		return nil, err
 	}
 	for rows.Next() {
-		var id, session int64
+		var id, session, nextSession int64
 		var key string
-		if err := rows.Scan(&id, &session, &key); err != nil {
+		if err := rows.Scan(&id, &session, &nextSession, &key); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
-		if session != 0 && running[session] != "" {
+		if (session != 0 && running[session] != "") || (nextSession != 0 && (nextSession == notSession || running[nextSession] != "")) {
 			continue
 		}
 		running[-id] = "a session being started"
@@ -669,12 +669,68 @@ func (s *Service) autopilotRunning(ctx context.Context, q queryer, userID, proje
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
+	// Active started dispatches that are not yet counted via a bound session
+	// above (including unbound T3 starts, or a bound session whose typed_at
+	// hasn't been cleared yet). Single source of truth: activeDispatchLive.
+	rows, err = q.QueryContext(ctx, `SELECT st.id, st.user_id, st.project_id, st.active_issue, st.state, st.created_at, st.updated_at, st.next_session, st.next_branch, st.next_worktree,
+		p.key || '-' || i.number
+		FROM autopilot_steps st
+		JOIN issues i ON i.id = st.active_issue JOIN projects p ON p.id = i.project_id
+		WHERE st.user_id = ? AND st.project_id = ? AND st.state = ? AND st.active_issue IS NOT NULL`,
+		userID, projectID, StepStarted)
+	if err != nil {
+		return nil, err
+	}
+	type activeItem struct {
+		d   activeDispatchRow
+		key string
+	}
+	var actives []activeItem
+	for rows.Next() {
+		var item activeItem
+		if err := rows.Scan(&item.d.stepID, &item.d.userID, &item.d.projectID, &item.d.issueID, &item.d.state, &item.d.createdAt, &item.d.updatedAt,
+			&item.d.nextSession, &item.d.nextBranch, &item.d.nextWorktree, &item.key); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		actives = append(actives, item)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	for _, item := range actives {
+		if item.d.nextSession.Valid {
+			if item.d.nextSession.Int64 == notSession || running[item.d.nextSession.Int64] != "" {
+				continue
+			}
+			// If a person took over this bound session (typed into it after it started),
+			// handsOnTasks counts it instead so it isn't counted twice or treated as autopilot's.
+			var typedAfter bool
+			_ = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_sessions x JOIN autopilot_steps st ON st.id = ?
+				WHERE x.id = ? AND x.typed_at IS NOT NULL AND x.typed_at >= coalesce(st.next_session_at, st.updated_at))`,
+				item.d.stepID, item.d.nextSession.Int64).Scan(&typedAfter)
+			if typedAfter {
+				continue
+			}
+		}
+		live, err := s.activeDispatchLive(ctx, q, item.d, now)
+		if err != nil {
+			return nil, err
+		}
+		if live {
+			running[-item.d.stepID] = item.key + ": just started"
+		}
+	}
+	// Legacy/unmigrated started rows (active_issue NULL, e.g. inserted directly
+	// in older tests) still count within HandoffReserve or while holding an open
+	// run whose session wasn't typed into, as long as the issue is still In Progress.
 	rows, err = q.QueryContext(ctx, `SELECT st.id, p.key || '-' || i.number FROM autopilot_steps st
-		JOIN issues i ON i.id = st.next_issue JOIN projects p ON p.id = i.project_id
-		WHERE st.user_id = ? AND st.project_id = ? AND st.state = ? AND st.next_session IS NULL
+		JOIN issues i ON i.id = st.next_issue JOIN statuses hs ON hs.id = i.status_id JOIN projects p ON p.id = i.project_id
+		WHERE st.user_id = ? AND st.project_id = ? AND st.state = ? AND st.next_session IS NULL AND st.active_issue IS NULL
+		  AND hs.category = 'in_progress'
 		  AND (st.updated_at > ? OR EXISTS (SELECT 1 FROM agent_runs r JOIN agent_sessions y ON y.id = r.session_id
 		    WHERE r.issue_id = st.next_issue AND r.ended_at IS NULL AND (y.typed_at IS NULL OR y.typed_at < st.updated_at)))
-		  AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.issue_id = st.next_issue AND r.ended_at >= st.updated_at)`,
+		  AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.issue_id = st.next_issue AND r.ended_at >= st.updated_at AND r.outcome NOT IN ('expired', 'paused', 'timeout'))`,
 		userID, projectID, StepStarted, now-HandoffReserve.Milliseconds())
 	if err != nil {
 		return nil, err

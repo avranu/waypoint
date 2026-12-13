@@ -85,6 +85,11 @@ func (s *Service) weekReadingForPool(ctx context.Context, uid int64, pool string
 		return nil, err
 	}
 	r := &weekReading{at: msTime(l.SeenAt), reset: msTime(l.Reset), pct: l.Last().Pct}
+	// Starting extra spend-left sessions requires a fresh upper bound on usage:
+	// never extrapolate 0 burn rate from a reading older than quota.Fresh.
+	if now.Sub(r.at) >= quota.Fresh {
+		return nil, nil
+	}
 	if now.Sub(r.at) > time.Hour {
 		r.perHour = ptrOf(0.0)
 		return r, nil
