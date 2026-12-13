@@ -1105,10 +1105,12 @@ func (s *Service) requestVerifyingFollowUpAudit(ctx context.Context, prID int64)
 }
 
 // unverifiedCandidateAudits collects the PR audits and carried audits whose
-// agent-marked "fixed" findings can still require verification: done newest PR
-// audits, up to two earlier done PR audits when the newest finished audit
-// failed or was quota-limited (so a failed follow-up cannot hide an earlier
-// unverified fix), and carried audits.
+// agent-marked "fixed" findings can still want a verifying follow-up audit:
+// done newest PR audits, up to two earlier done PR audits when the newest
+// finished audit failed or was quota-limited (so a failed follow-up cannot hide
+// an earlier unverified fix), and carried audits. It is wider than the merge
+// hold (mergeHoldAudits): use it only to decide whether to ask for a follow-up
+// audit, never to say what holds the merge.
 func (s *Service) unverifiedCandidateAudits(ctx context.Context, pr *PullRequest) ([]int64, error) {
 	newest, err := s.newestAudits(ctx, pr.ID)
 	if err != nil {
@@ -1214,19 +1216,30 @@ func (s *Service) unverifiedFollowUpInfo(ctx context.Context, pr *PullRequest) (
 	return needed, maxDecidedAt, nil
 }
 
-// unverifiedAuditHoldFindings lists the currently-unverified agent-marked
-// "fixed" merge-holding audit finding IDs (e.g. "3498.1") and their audit IDs
-// across pr's candidate audits (WP-2349). Unlike unverifiedFollowUpInfo, this
-// includes findings on the current head so a person's direct confirmation also
-// clears it.
+// unverifiedAuditHoldFindings lists the agent-marked "fixed" finding IDs (e.g.
+// "3498.1") that hold pr's merge for want of verification, and their audit IDs
+// (WP-2349): exactly the ones auditHolds names, read from the same
+// mergeHoldAudits set. It doesn't take unverifiedCandidateAudits' fallback to
+// earlier done audits when the newest failed: that fallback decides whether to
+// ask for a follow-up audit, not what holds the merge, and a park tagged over a
+// finding the hold doesn't name would never lift (audit 4330.1). Unlike
+// unverifiedFollowUpInfo, this includes findings on the current head so a
+// person's direct confirmation also clears it.
 func (s *Service) unverifiedAuditHoldFindings(ctx context.Context, pr *PullRequest) (findings []string, audits []int64, err error) {
 	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
 		return nil, nil, nil
 	}
-	ids, err := s.unverifiedCandidateAudits(ctx, pr)
+	newest, carried, err := s.mergeHoldAudits(ctx, pr.ID)
 	if err != nil {
 		return nil, nil, err
 	}
+	var ids []int64
+	for _, a := range newest {
+		if a.status == AuditDone {
+			ids = append(ids, a.id)
+		}
+	}
+	ids = append(ids, carried...)
 	for _, id := range ids {
 		check := s.isCheckAudit(ctx, id)
 		unverified, uerr := s.unverifiedAgentFixes(ctx, pr, id, false, check)
@@ -3101,15 +3114,13 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 				id, len(unverified), plural(len(unverified)), strings.Join(unverified, ", ")))
 		}
 	}
-	newest, err := s.newestAudits(ctx, prID)
+	newest, carried, err := s.mergeHoldAudits(ctx, prID)
 	if err != nil {
 		return nil, "", err
 	}
 	var held []string
 	var nonDone []string
-	seen := map[int64]bool{}
 	for _, a := range newest {
-		seen[a.id] = true
 		if a.status != AuditDone {
 			nonDone = append(nonDone, fmt.Sprintf("audit #%d ended %s", a.id, a.status))
 			continue
@@ -3150,14 +3161,7 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 			}
 		}
 	}
-	carried, err := s.carriedAudits(ctx, prID)
-	if err != nil {
-		return nil, "", err
-	}
 	for _, cid := range carried {
-		if seen[cid] {
-			continue
-		}
 		var ids []string
 		todo, err := s.findingsToDo(ctx, cid, false)
 		if err != nil {
@@ -3197,6 +3201,28 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 		return reasons, strings.Join(nonDone, ", ") + ": not holding the merge", nil
 	}
 	return reasons, "", nil
+}
+
+// mergeHoldAudits are the audits auditHolds reads for a pull request's merge
+// hold: its newest finished audits (newestAudits, whatever their status) and
+// the carried review-round audits that aren't among them. Anything that says
+// what holds the merge reads this same set (WP-2349, audit 4330.1), so a park
+// over the hold and the hold itself can't disagree about which findings count.
+func (s *Service) mergeHoldAudits(ctx context.Context, prID int64) (newest []finishedAudit, carried []int64, err error) {
+	newest, err = s.newestAudits(ctx, prID)
+	if err != nil {
+		return nil, nil, err
+	}
+	all, err := s.carriedAudits(ctx, prID)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, cid := range all {
+		if !slices.ContainsFunc(newest, func(a finishedAudit) bool { return a.id == cid }) {
+			carried = append(carried, cid)
+		}
+	}
+	return newest, carried, nil
 }
 
 // isCheckAudit: the audit is a review round's check of the session's marks

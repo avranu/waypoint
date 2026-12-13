@@ -490,3 +490,93 @@ func TestCheckBabysitsOrdersUrgentAndArmedFirstAndThrottlesUnarmedDraftSync(t *t
 		}
 	}
 }
+
+// When the newest finished audit failed, the merge hold names nothing from the
+// earlier done audits; unverifiedCandidateAudits still reaches back to them to
+// ask for a follow-up audit. The park helper must read the hold's own set, not
+// that wider one: otherwise a park is tagged ParkedAuditVerify over a finding
+// the hold doesn't name, and it never lifts (audit 4330.1, WP-2349).
+func TestUnverifiedAuditHoldFindingsMatchesMergeHold(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+
+	now := be.s.nowMS()
+	res, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, pr_id, status, model, instructions, owner_id, purpose, created_at, finished_at)
+		VALUES (?, ?, ?, 'pr', '7777777aaaa', '7777777aaaa', ?, 'done', 'claude/sonnet', ?, ?, '', ?, ?)`,
+		be.p.ID, be.f.ID, pr.Repo, pr.ID, DefaultAuditInstructions, be.admin.User.ID, now-10_000, now-9_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldAuditID, _ := res.LastInsertId()
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, severity, title, problem, path, line, state)
+		VALUES (?, 1, 'high', 'Bug', 'Real bug', 'a.go', 10, 'open')`, oldAuditID); err != nil {
+		t.Fatal(err)
+	}
+	be.push("8888888bbbb")
+	be.ci("8888888bbbb", CheckSuccess)
+	agentActor := *be.admin
+	agentActor.Agent = "anthropic/sonnet"
+	if _, err := be.s.MarkAuditFindings(be.ctx, &agentActor, MarkFindings{
+		IDs: []string{itoa64(oldAuditID) + ".1"}, State: "fixed", Note: "Fixed in 8888888bbbb",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if _, err := be.s.db.W.Exec(`DELETE FROM runner_jobs WHERE source = 'audit' AND source_id > ?`, oldAuditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.Exec(`DELETE FROM code_audits WHERE id > ?`, oldAuditID); err != nil {
+		t.Fatal(err)
+	}
+	// The newest finished audit, on the current head, failed (created before
+	// the fix was marked, so it verifies nothing).
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, pr_id, status, model, instructions, owner_id, purpose, created_at, finished_at)
+		VALUES (?, ?, ?, 'pr', '8888888bbbb', '8888888bbbb', ?, 'failed', 'claude/sonnet', ?, ?, '', ?, ?)`,
+		be.p.ID, be.f.ID, pr.Repo, pr.ID, DefaultAuditInstructions, be.admin.User.ID, now-8_000, be.s.nowMS()+1_000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.Exec(`DELETE FROM runner_jobs WHERE source = 'babysit'`); err != nil {
+		t.Fatal(err)
+	}
+	pr = be.pr(7)
+
+	if r := be.reasons(7); strings.Contains(r, "marked fixed by an agent") {
+		t.Fatalf("precondition: the merge hold should not name the earlier audit's fix, got %q", r)
+	}
+	if needed, _, err := be.s.unverifiedFollowUpInfo(be.ctx, pr); err != nil || !needed {
+		t.Fatalf("precondition: the follow-up trigger should still reach the earlier audit: needed=%v err=%v", needed, err)
+	}
+	fs, as, err := be.s.unverifiedAuditHoldFindings(be.ctx, pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fs) != 0 || len(as) != 0 {
+		t.Fatalf("unverifiedAuditHoldFindings = %v / %v, want none: the merge hold names none", fs, as)
+	}
+
+	// A rest parked now is not tagged over the fallback-only finding.
+	b := be.babysit()
+	b.Round = 1
+	b.JobID = 0
+	b.Rounds = []BabysitRound{{N: 1, SHA: pr.HeadSHA, At: be.s.now(), Assessor: true, Outcome: "done"}}
+	raw, _ := json.Marshal(b.Rounds)
+	if err := be.s.setBabysit(be.ctx, b, map[string]any{"round": 1, "job_id": nil, "rounds": string(raw)}); err != nil {
+		t.Fatal(err)
+	}
+	why := fmt.Sprintf("waiting on the follow-up audit for %d.1", oldAuditID)
+	be.s.parkBabysit(be.ctx, b, pr, why, "", nil, false, nil, nil)
+	b = be.babysit()
+	if r := lastRound(b); r == nil || r.ParkedAuditVerify {
+		t.Fatalf("park tagged ParkedAuditVerify over a finding the merge hold doesn't name: %+v", r)
+	}
+
+	// A park already tagged (as before this fix) lifts: nothing in the hold is
+	// unverified.
+	r := lastRound(b)
+	r.ParkedAuditVerify = true
+	if got, want := be.s.parkAuditVerifyCleared(be.ctx, b, pr, r), "The unverified agent-marked audit hold it was parked over has cleared."; got != want {
+		t.Fatalf("parkAuditVerifyCleared = %q, want %q", got, want)
+	}
+}
