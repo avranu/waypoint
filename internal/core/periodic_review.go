@@ -20,6 +20,10 @@ const (
 	periodicReviewVerifySrc  = "periodic_review_verify"
 	periodicReviewTimeout    = 2700
 	periodicReviewVerifyTime = 600
+
+	// periodicReviewRetryAfter is how long a failed scheduled run waits before
+	// the scheduler replaces it with a fresh attempt for the same period.
+	periodicReviewRetryAfter = time.Hour
 )
 
 // periodicReviewSchema is the OpenAI strict-mode JSON schema used when
@@ -814,11 +818,16 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 			if !due {
 				continue
 			}
+			// A scheduled run that failed (no runner, lost job, timeout) is retried
+			// after periodicReviewRetryAfter rather than holding the period key
+			// for the rest of the period; every other existing run blocks a new one.
 			var exists int
 			if err := s.db.R.QueryRowContext(ctx, `
 				SELECT count(*) FROM periodic_review_runs
-				WHERE project_id = ? AND cadence = ? AND period_key = ?`,
+				WHERE project_id = ? AND cadence = ? AND period_key = ?
+				AND NOT (status = ? AND trigger_kind = ? AND started_at <= ?)`,
 				p.ID, cad, periodKey,
+				periodicreview.StatusFailed, periodicreview.TriggerScheduled, nowMS-periodicReviewRetryAfter.Milliseconds(),
 			).Scan(&exists); err != nil {
 				s.log.WarnContext(ctx, "check periodic review run existence", "project", p.Key, "cadence", cad, "err", err)
 				continue
@@ -878,6 +887,13 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 			var runID int64
 			var inserted bool
 			if err := s.write(ctx, SystemActor(), func(t *tx) error {
+				if _, execErr := t.ExecContext(ctx, `
+					DELETE FROM periodic_review_runs
+					WHERE project_id = ? AND cadence = ? AND period_key = ? AND status = ? AND trigger_kind = ?`,
+					p.ID, cad, periodKey, periodicreview.StatusFailed, periodicreview.TriggerScheduled,
+				); execErr != nil {
+					return execErr
+				}
 				res, execErr := t.ExecContext(ctx, `
 					INSERT OR IGNORE INTO periodic_review_runs(
 						project_id, cadence, period_key, trigger_kind, status,

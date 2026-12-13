@@ -420,7 +420,7 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 		return c.usage("--on/--off requires --cadence or --check")
 	}
 
-	if strings.TrimSpace(*cadence) != "" && (*addCheckID == "" || hasSchedFlags || *on || *off) {
+	if strings.TrimSpace(*cadence) != "" && (*addCheckID == "" || hasSchedFlags || *on) {
 		cad := strings.ToLower(strings.TrimSpace(*cadence))
 		if !core.ValidPeriodicReviewCadence(cad) {
 			return c.usage("--cadence must be daily, weekly, or monthly")
@@ -439,7 +439,8 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 				sched.Enabled = true
 				modified = true
 			}
-			if *off {
+			// With --add-check, --off disables the new check only.
+			if *off && *addCheckID == "" {
 				sched.Enabled = false
 				modified = true
 			}

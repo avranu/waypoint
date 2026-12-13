@@ -294,8 +294,8 @@ func (s *Service) collectProblemsSnapshot(
 	var projectStalled int
 	err := s.db.R.QueryRowContext(ctx, `
 		SELECT count(*) FROM stalled_jobs
-		WHERE project_id = ? AND started_at >= ? AND settled_at IS NULL`,
-		projectID, cutoffMS,
+		WHERE project_id = ? AND settled_at IS NULL`,
+		projectID,
 	).Scan(&projectStalled)
 	recordErr("problems.stalled_jobs", err)
 	out.StalledJobs += projectStalled
@@ -1275,7 +1275,22 @@ func (s *Service) collectPeriodicHeartbeats(
 			hb.LastSuccessAt = &t
 		}
 
-		hb.Overdue = hb.Enabled && periodicreview.IsOverdue(cad, sched, cfg.TimeZone, hb.LastSuccessAt, now)
+		// With no success yet, measure from the first run so a cadence whose
+		// every run fails still goes overdue.
+		baseline := hb.LastSuccessAt
+		if baseline == nil {
+			var first int64
+			err = s.db.R.QueryRowContext(ctx, `
+				SELECT min(started_at) FROM periodic_review_runs
+				WHERE project_id = ? AND cadence = ? AND started_at IS NOT NULL`,
+				projectID, cad,
+			).Scan(&first)
+			if err == nil && first > 0 {
+				t := msTime(first)
+				baseline = &t
+			}
+		}
+		hb.Overdue = hb.Enabled && periodicreview.IsOverdue(cad, sched, cfg.TimeZone, baseline, now)
 		out = append(out, hb)
 	}
 	return out, nil
