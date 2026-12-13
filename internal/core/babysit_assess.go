@@ -1361,7 +1361,7 @@ func (s *Service) assessorPrompt(ctx context.Context, b *Babysit, pr *PullReques
 		"You may redo what earlier rounds did, or rebuild the change from %s, in new commits (the push isn't forced). "+
 		"A review comment that is wrong or belongs in later work: `wp pr ack ID --reject -m WHY` (file the later work with `wp new`); an audit finding that is wrong: `wp audit mark ID rejected -m WHY`, "+
 		"or real but for later work: file it with `wp new` and `wp audit mark ID confirmed --issue KEY` (not a critical or high one: fix or reject those); "+
-		"one you fixed: `wp pr fixed ID`. Commit each piece of work as soon as it is done: Waypoint pushes your commits when you end, and if your time runs out first (90 minutes, waits for a test slot included) it pushes the commits you had made and anything uncommitted is lost. "+
+		"one you fixed: `wp pr fixed ID`. Commit each piece of work as soon as it is done: Waypoint pushes your commits when you end, or what you had committed if the round is stopped before you finish (uncommitted changes are dropped). "+
 		depLockfilePromptRule(babysitExemptLockfiles(pr), true)+"\n"+
 		dependencyAgeRule+"\n"+
 		followUpTaskRule+"\n"+

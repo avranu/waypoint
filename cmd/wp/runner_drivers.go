@@ -152,12 +152,19 @@ func excerpt(s string, n int) string {
 // callClock times an agent's tool calls, so a job that runs out of time
 // can say where the time went (WP-1597): an hour spent waiting for a test
 // slot and an hour spent on the work call for different fixes, and the log
-// alone has no times in it.
+// alone has no times in it. It also tracks currently open calls and
+// consecutive byte-for-byte identical calls for liveness/spin-loop checks.
 type callClock struct {
-	mu   sync.Mutex
-	open map[string]timedCall
-	done []timedCall
-	now  func() time.Time
+	mu            sync.Mutex
+	open          map[string]timedCall
+	done          []timedCall
+	now           func() time.Time
+	lastSig       string
+	lastSigID     string
+	lastResultSig string
+	hasResultSig  bool
+	repeatRuns    int
+	spinWhat      string
 }
 
 type timedCall struct {
@@ -173,6 +180,22 @@ const (
 	slowCallMin = 2 * time.Minute
 )
 
+// spinLoopLimit is how many consecutive byte-for-byte identical tool calls
+// (with non-empty inputs and no other tool calls or git progress in between)
+// indicate a wedged spin loop. A var so tests can exercise it cleanly.
+var spinLoopLimit = 15
+
+func toolCallSig(name string, input map[string]any) string {
+	if name == "" || len(input) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(input)
+	if err != nil {
+		return ""
+	}
+	return name + ":" + string(b)
+}
+
 func (c *callClock) clock() time.Time {
 	if c.now != nil {
 		return c.now()
@@ -181,15 +204,127 @@ func (c *callClock) clock() time.Time {
 }
 
 func (c *callClock) begin(id, what string) {
-	if c == nil || id == "" {
+	c.beginSig(id, what, "")
+}
+
+func (c *callClock) beginSig(id, what, sig string) {
+	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.open == nil {
-		c.open = map[string]timedCall{}
+	if id != "" {
+		if c.open == nil {
+			c.open = map[string]timedCall{}
+		}
+		c.open[id] = timedCall{what: excerpt(what, 120), start: c.clock()}
 	}
-	c.open[id] = timedCall{what: excerpt(what, 120), start: c.clock()}
+	if sig != "" {
+		if sig == c.lastSig {
+			c.repeatRuns++
+			c.lastSigID = id
+		} else {
+			c.lastSig = sig
+			c.lastSigID = id
+			c.lastResultSig = ""
+			c.hasResultSig = false
+			c.repeatRuns = 1
+			c.spinWhat = ""
+		}
+		if c.repeatRuns >= spinLoopLimit {
+			c.spinWhat = excerpt(what, 120)
+		}
+	} else {
+		c.lastSig = ""
+		c.lastSigID = ""
+		c.lastResultSig = ""
+		c.hasResultSig = false
+		c.repeatRuns = 0
+		c.spinWhat = ""
+	}
+}
+
+// endResult finishes a tool call and compares its result signature against the
+// previous identical call's result: if the result changed (e.g., legitimate
+// polling whose status output advances), the spin counter resets so only
+// identical calls producing identical results trip spinLoopLimit.
+func (c *callClock) endResult(id, resultSig string) {
+	if c == nil {
+		return
+	}
+	c.end(id)
+	if id == "" || resultSig == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id != c.lastSigID || c.lastSig == "" {
+		return
+	}
+	if !c.hasResultSig {
+		c.lastResultSig = resultSig
+		c.hasResultSig = true
+		return
+	}
+	if resultSig != c.lastResultSig {
+		c.lastResultSig = resultSig
+		c.repeatRuns = 1
+		c.spinWhat = ""
+	}
+}
+
+func (c *callClock) resetSpin() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastSig = ""
+	c.lastSigID = ""
+	c.lastResultSig = ""
+	c.hasResultSig = false
+	c.repeatRuns = 0
+	c.spinWhat = ""
+}
+
+func (c *callClock) spun() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.spinWhat
+}
+
+func (c *callClock) openCount() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.open)
+}
+
+// activeWhat names the currently open tool call(s) (earliest first), or "".
+func (c *callClock) activeWhat() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.open) == 0 {
+		return ""
+	}
+	running := make([]timedCall, 0, len(c.open))
+	for _, t := range c.open {
+		running = append(running, t)
+	}
+	sort.Slice(running, func(i, j int) bool { return running[i].start.Before(running[j].start) })
+	var names []string
+	for _, t := range running[:min(len(running), slowCalls)] {
+		names = append(names, "`"+excerpt(t.what, 120)+"`")
+	}
+	return strings.Join(names, ", ")
 }
 
 func (c *callClock) end(id string) {
@@ -258,8 +393,10 @@ type claudeEvent struct {
 			Name  string         `json:"name"`
 			Input map[string]any `json:"input"`
 			// A tool call's id, and on its result the call it answers.
-			ID        string `json:"id"`
-			ToolUseID string `json:"tool_use_id"`
+			ID        string          `json:"id"`
+			ToolUseID string          `json:"tool_use_id"`
+			Content   json.RawMessage `json:"content"`
+			IsError   bool            `json:"is_error"`
 		} `json:"content"`
 	} `json:"message"`
 	IsError          bool            `json:"is_error"`
@@ -318,14 +455,19 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 						fmt.Fprintf(out, "%s\n", t)
 					}
 				case "tool_use":
-					fmt.Fprintf(out, "→ %s %s\n", c.Name, hint(c.Input))
-					d.calls.begin(c.ID, c.Name+" "+hint(c.Input))
+					h := hint(c.Input)
+					fmt.Fprintf(out, "→ %s %s\n", c.Name, h)
+					d.calls.beginSig(c.ID, strings.TrimSpace(c.Name+" "+h), toolCallSig(c.Name, c.Input))
 				}
 			}
 		case "user":
 			for _, c := range ev.Message.Content {
 				if c.Type == "tool_result" {
-					d.calls.end(c.ToolUseID)
+					resSig := ""
+					if len(c.Content) > 0 {
+						resSig = strconv.FormatBool(c.IsError) + ":" + string(bytes.TrimSpace(c.Content))
+					}
+					d.calls.endResult(c.ToolUseID, resSig)
 				}
 			}
 		case "result":

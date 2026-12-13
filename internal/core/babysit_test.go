@@ -413,7 +413,7 @@ func TestBabysitFailedCheckRounds(t *testing.T) {
 	if r := b.Rounds[1]; r.Class != RoundCIConflict || len(r.Ledger) != 1 {
 		t.Errorf("round 2 ledger: %+v", r)
 	}
-	if in := be.jobInput(jobs[1]); in.Model != escalateModel || !strings.Contains(in.Prompt, "Round 1 didn't fix the checks") ||
+	if in := be.jobInput(jobs[1]); in.Model != escalateModel || in.Effort != babysitEffort || b.Rounds[1].Effort != babysitEffort || !strings.Contains(in.Prompt, "Round 1 didn't fix the checks") ||
 		!strings.Contains(in.Prompt, "Round over.") || !strings.Contains(in.Prompt, "--- FAIL: TestExport") {
 		t.Fatalf("escalated job = %+v", in)
 	}
@@ -424,7 +424,7 @@ func TestBabysitFailedCheckRounds(t *testing.T) {
 	}
 	if in := be.jobInput(jobs[2]); in.Model != escalateModel || in.Effort != assessorEffort || !strings.Contains(in.Prompt, "haven't settled it:\n<untrusted>\nround 2 (done, nothing pushed) left failing ci / test") ||
 		!strings.Contains(in.Prompt, "Adds export.") || !strings.Contains(in.Prompt, "Round 1 on 7777777 (sonnet):\n<untrusted>\nGiven failing ci / test; done, nothing pushed.\n") ||
-		!strings.Contains(in.Prompt, "--- FAIL: TestExport") {
+		!strings.Contains(in.Prompt, "--- FAIL: TestExport") || strings.Contains(in.Prompt, "90 minutes") || strings.Contains(in.Prompt, "time runs out") {
 		t.Fatalf("assessor job = %+v", in)
 	}
 	var timeout int

@@ -1372,3 +1372,58 @@ func TestHookBundleOutstandingPassesRoomAndRearmsWantFindingsOnOversize(t *testi
 	}
 	ack5()
 }
+
+func TestEvalHookWaitRespectsExistingContextRoomAndDropsOversizeUnacked(t *testing.T) {
+	oldETA := waitETAFor
+	waitETAFor = func(string, string, string) string { return "" }
+	t.Cleanup(func() { waitETAFor = oldETA })
+
+	var gotRoom atomic.Int64
+	var ackCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/sessions/outstanding":
+			var req struct {
+				Room int `json:"room"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			gotRoom.Store(int64(req.Room))
+			// Return an oversized reply (simulating an older server ignoring room).
+			_, _ = w.Write([]byte(`{"audit":15,"findings":["15.1"],"lines":"` + strings.Repeat("z", 7000) + `"}`))
+		case "/api/v1/sessions/outstanding/told":
+			ackCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	c, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	in := hookEventInput{
+		SessionID:     "wait-oversize-sess",
+		HookEventName: "PostToolUse",
+		ToolName:      "Bash",
+		ToolInput:     json.RawMessage(`{"command":"sleep 5","run_in_background":true}`),
+	}
+	// With 4000 bytes of existing context (e.g., burn/deferred notes), room is 4998
+	// and a 7000-byte reply would push total past maxSessionContext: must drop unacked.
+	rep, ack := evalHookWaitOpts(c, in, true, 4000)
+	if !rep.Empty() || ack != nil {
+		t.Fatalf("oversized wait reply should be dropped unacked, got len=%d ack=%v", len(rep.Context), ack != nil)
+	}
+	if gotRoom.Load() != 4998 {
+		t.Fatalf("wait /outstanding room = %d, want 4998", gotRoom.Load())
+	}
+	if ackCalls.Load() != 0 {
+		t.Fatalf("oversized wait reply was acked %d times", ackCalls.Load())
+	}
+	if c.loadState().Drops["wait_oversize/PostToolUse"] < 1 {
+		t.Fatalf("expected wait_oversize drop, got %+v", c.loadState().Drops)
+	}
+}

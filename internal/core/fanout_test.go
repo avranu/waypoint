@@ -99,7 +99,10 @@ func TestFanoutStartsPackagesAFewAtATime(t *testing.T) {
 	d := fe.get(f.ID)
 	for _, it := range d.Items {
 		i := fe.issueKey(it.Key)
-		if i.Status.Category != CatBacklog || !strings.Contains(i.Description, "fan-out #") {
+		if i.Status.Category != CatBacklog ||
+			strings.Contains(i.Description, "fan-out #") ||
+			strings.Contains(i.Description, "budget $") ||
+			strings.Contains(i.Description, "wp fanout status") {
 			t.Errorf("%s: %s %q", it.Key, i.Status.Name, i.Description)
 		}
 	}

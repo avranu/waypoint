@@ -116,6 +116,8 @@ title = "Document it"
 	}
 	if got := bodies(); !strings.Contains(got, "started this session for "+a.Key) {
 		t.Errorf("the package's kickoff was not noted as typed by Waypoint:\n%s", got)
+	} else if strings.Contains(got, "This session is package") || strings.Contains(got, "it has its own worktree") || strings.Contains(got, "budget $") || strings.Contains(got, "wp fanout status") {
+		t.Errorf("the package's kickoff should not include fan-out/budget boilerplate:\n%s", got)
 	}
 	if br := git(t, filepath.Join(s.repo, ".claude", "worktrees", a.Branch), "branch", "--show-current"); br != a.Branch {
 		t.Errorf("worktree on %q", br)
