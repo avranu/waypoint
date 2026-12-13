@@ -135,6 +135,7 @@ type jobClock struct {
 	prevProc      workdirProcSample
 	prevGitStamp  string
 	extended      bool
+	delivering    bool
 	hungWhy       string
 }
 
@@ -196,7 +197,11 @@ func (p *runnerProc) jobClock(ctx context.Context, run *jobRun, workTimeout int)
 }
 
 // attach enables liveness, progress, and hang monitoring while the CLI
-// subprocess runs in work.
+// subprocess runs in work. Starting the CLI counts as activity, so a job that
+// reaches attach already past its soft work target (a long setup, or the
+// pre-push fix run) isn't stopped on the first tick before it can print.
+// A run attached after detach (the pre-push fix run) is part of delivery: it
+// keeps hang detection and the wall limit but not the soft work limit.
 func (c *jobClock) attach(work string, streaming bool, calls *callClock) {
 	if c == nil {
 		return
@@ -212,7 +217,7 @@ func (c *jobClock) attach(work string, streaming bool, calls *callClock) {
 	c.streaming = streaming
 	c.calls = calls
 	c.quietSince = now
-	c.lastActivity = time.Time{}
+	c.lastActivity = now
 	c.lastSampleAt = time.Time{}
 	c.hasProcSample = false
 	c.procReadable = false
@@ -224,14 +229,17 @@ func (c *jobClock) attach(work string, streaming bool, calls *callClock) {
 }
 
 // detach stops liveness monitoring once the CLI subprocess has exited.
-// It transitions the clock to clockFinished so the soft work limit cannot
-// cancel post-exit commit/push delivery while the hard wall limit still holds.
+// It transitions the clock to clockFinished and marks the job delivering, so
+// the soft work limit cannot cancel post-exit commit, pre-push (including the
+// agent's fix run, which attaches again) or push while the hard wall limit
+// still holds.
 func (c *jobClock) detach() {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	c.phase = clockFinished
+	c.delivering = true
 	c.mu.Unlock()
 }
 
@@ -444,8 +452,11 @@ func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration
 			}
 		}
 	}
-	if c.phase != clockFinished && c.work > 0 && now.Sub(c.start)-waited >= c.work {
-		active := slotWaiting || c.procWaiting || (!c.lastActivity.IsZero() && now.Sub(c.lastActivity) < activeWorkGrace)
+	if c.phase != clockFinished && !c.delivering && c.work > 0 && now.Sub(c.start)-waited >= c.work {
+		// Waiting on a PR, CI or a request (procWaiting, hasWaiter) keeps the
+		// hang detector off but isn't progress: it counts as work, as before.
+		// Only test-slot waits, already subtracted in waited, extend it.
+		active := slotWaiting || (!c.lastActivity.IsZero() && now.Sub(c.lastActivity) < activeWorkGrace)
 		if active {
 			if !c.extended {
 				c.extended = true

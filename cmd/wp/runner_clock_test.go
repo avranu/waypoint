@@ -239,7 +239,7 @@ func TestJobClockDetectsSpinLoopWithoutFalsePositivesOnDistinctInputsOrResults(t
 	calls := &callClock{}
 	for i := 0; i < 10; i++ {
 		in := map[string]any{"file_path": "big.go", "offset": i * 200, "limit": 200}
-		calls.beginSig(fmt.Sprintf("r%d", i), "Read "+hint(in), toolCallSig("Read", in))
+		calls.beginSig(fmt.Sprintf("r%d", i), "Read "+hint(in), toolCallSig("Read", in), toolIsWaiter("Read", in))
 		calls.end(fmt.Sprintf("r%d", i))
 	}
 	if got := calls.spun(); got != "" {
@@ -250,7 +250,7 @@ func TestJobClockDetectsSpinLoopWithoutFalsePositivesOnDistinctInputsOrResults(t
 	poll := map[string]any{"command": "gh pr checks"}
 	for i := 0; i < 10; i++ {
 		id := fmt.Sprintf("p%d", i)
-		calls.beginSig(id, "Bash "+hint(poll), toolCallSig("Bash", poll))
+		calls.beginSig(id, "Bash "+hint(poll), toolCallSig("Bash", poll), toolIsWaiter("Bash", poll))
 		calls.endResult(id, fmt.Sprintf("false:\"poll %d: still running\"", i))
 	}
 	if got := calls.spun(); got != "" {
@@ -262,10 +262,10 @@ func TestJobClockDetectsSpinLoopWithoutFalsePositivesOnDistinctInputsOrResults(t
 	pendingCalls := &callClock{}
 	for i := 0; i < 4; i++ {
 		id := fmt.Sprintf("pr%d", i)
-		pendingCalls.beginSig(id, "Bash "+hint(poll), toolCallSig("Bash", poll))
+		pendingCalls.beginSig(id, "Bash "+hint(poll), toolCallSig("Bash", poll), toolIsWaiter("Bash", poll))
 		pendingCalls.endResult(id, `true:"exit status 1"`)
 	}
-	pendingCalls.beginSig("pr4", "Bash "+hint(poll), toolCallSig("Bash", poll))
+	pendingCalls.beginSig("pr4", "Bash "+hint(poll), toolCallSig("Bash", poll), toolIsWaiter("Bash", poll))
 	if got := pendingCalls.spun(); got != "" {
 		t.Fatalf("spin detector fired before Nth call's tool_result arrived: %q", got)
 	}
@@ -280,7 +280,7 @@ func TestJobClockDetectsSpinLoopWithoutFalsePositivesOnDistinctInputsOrResults(t
 	slowCalls := &callClock{now: func() time.Time { return now }}
 	for i := 0; i < 6; i++ {
 		id := fmt.Sprintf("sp%d", i)
-		slowCalls.beginSig(id, "Bash "+hint(poll), toolCallSig("Bash", poll))
+		slowCalls.beginSig(id, "Bash "+hint(poll), toolCallSig("Bash", poll), toolIsWaiter("Bash", poll))
 		now = now.Add(2 * time.Minute)
 		slowCalls.endResult(id, `false:"pending"`)
 	}
@@ -297,7 +297,7 @@ func TestJobClockDetectsSpinLoopWithoutFalsePositivesOnDistinctInputsOrResults(t
 	same := map[string]any{"command": "go test ./broken"}
 	for i := 0; i < 5; i++ {
 		id := fmt.Sprintf("ss%d", i)
-		slotSpinCalls.beginSig(id, "Bash "+hint(same), toolCallSig("Bash", same))
+		slotSpinCalls.beginSig(id, "Bash "+hint(same), toolCallSig("Bash", same), toolIsWaiter("Bash", same))
 		slotSpinCalls.endResult(id, `true:"exit status 1"`)
 	}
 	cSlotSpin.attach(t.TempDir(), true, slotSpinCalls)
@@ -319,7 +319,7 @@ func TestJobClockDetectsSpinLoopWithoutFalsePositivesOnDistinctInputsOrResults(t
 	cGit.attach(repo, true, gitCalls)
 	for i := 0; i < 4; i++ {
 		id := fmt.Sprintf("g%d", i)
-		gitCalls.beginSig(id, "Bash "+hint(same), toolCallSig("Bash", same))
+		gitCalls.beginSig(id, "Bash "+hint(same), toolCallSig("Bash", same), toolIsWaiter("Bash", same))
 		gitCalls.endResult(id, `true:"exit status 1"`)
 	}
 	if err := os.WriteFile(repo+"/progress.txt", []byte("step\n"), 0o600); err != nil {
@@ -327,7 +327,7 @@ func TestJobClockDetectsSpinLoopWithoutFalsePositivesOnDistinctInputsOrResults(t
 	}
 	gitOut(t, repo, "add", "progress.txt")
 	gitOut(t, repo, "commit", "-q", "-m", "progress")
-	gitCalls.beginSig("g4", "Bash "+hint(same), toolCallSig("Bash", same))
+	gitCalls.beginSig("g4", "Bash "+hint(same), toolCallSig("Bash", same), toolIsWaiter("Bash", same))
 	gitCalls.endResult("g4", `true:"exit status 1"`)
 	if ended(ctxGit, 120*time.Millisecond) {
 		t.Fatalf("git commit before spin limit did not reset spin detector: %v (%q)", context.Cause(ctxGit), cGit.hungReason())
@@ -341,7 +341,7 @@ func TestJobClockDetectsSpinLoopWithoutFalsePositivesOnDistinctInputsOrResults(t
 	c.attach(t.TempDir(), true, calls)
 	for i := 0; i < 5; i++ {
 		id := fmt.Sprintf("b%d", i)
-		calls.beginSig(id, "Bash "+hint(same), toolCallSig("Bash", same))
+		calls.beginSig(id, "Bash "+hint(same), toolCallSig("Bash", same), toolIsWaiter("Bash", same))
 		calls.endResult(id, `true:"exit status 1"`)
 	}
 	if !ended(ctx, 2*time.Second) || !errors.Is(context.Cause(ctx), errJobHung) {
@@ -439,5 +439,95 @@ func TestJobClockExemptsProcWaiterAndExtendsForBackgroundChild(t *testing.T) {
 	}
 	if !ended(ctxChild, 2*time.Second) || !errors.Is(context.Cause(ctxChild), errJobHung) {
 		t.Fatalf("silent wedged background child was not stopped at hangToolQuietTimeout: err=%v cause=%v", ctxChild.Err(), context.Cause(ctxChild))
+	}
+}
+
+// softLimitClock is a jobClock whose 1m soft work target has passed, stepped
+// by hand so the tests decide the time.
+func softLimitClock(t *testing.T, ps workdirProcSample) (*jobClock, context.Context, *time.Time) {
+	t.Helper()
+	old := sampleWorkdirProcsFn
+	sampleWorkdirProcsFn = func(string) (workdirProcSample, bool) { return ps, true }
+	t.Cleanup(func() { sampleWorkdirProcsFn = old })
+	ctx, stop := context.WithCancelCause(context.Background())
+	t.Cleanup(func() { stop(nil) })
+	start := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	now := start
+	c := &jobClock{start: start, wall: time.Hour, work: time.Minute, ctx: ctx, stop: stop, now: func() time.Time { return now }}
+	return c, ctx, &now
+}
+
+// The pre-push fix run attaches again after detach, already past the soft
+// work target: it is delivery, bounded by hang detection and the wall limit
+// but not by the soft limit (audit 4357.1).
+func TestJobClockFixRunAfterDetachIgnoresSoftWorkLimit(t *testing.T) {
+	c, ctx, now := softLimitClock(t, workdirProcSample{})
+	*now = now.Add(30 * time.Second)
+	c.attach(t.TempDir(), true, &callClock{})
+	*now = now.Add(2 * time.Minute) // main run ends past its target
+	c.detach()
+	c.attach(t.TempDir(), true, &callClock{}) // the fix run
+	for range 3 {
+		*now = now.Add(time.Second)
+		if c.stepLiveness(nil, *now, 0, false) || ctx.Err() != nil {
+			t.Fatalf("fix run stopped by the soft work limit: %v", context.Cause(ctx))
+		}
+	}
+	*now = now.Add(activeWorkGrace + time.Minute)
+	if c.stepLiveness(nil, *now, 0, false) && errors.Is(context.Cause(ctx), errWorkLimit) {
+		t.Fatal("quiet fix run stopped by the soft work limit instead of hang detection or the wall")
+	}
+}
+
+// A first attach past the soft target (a long setup) counts as activity, so
+// the CLI isn't stopped on the first tick before it can print.
+func TestJobClockAttachPastWorkTargetCountsAsActivity(t *testing.T) {
+	c, ctx, now := softLimitClock(t, workdirProcSample{})
+	*now = now.Add(2 * time.Minute)
+	c.attach(t.TempDir(), true, &callClock{})
+	*now = now.Add(time.Second)
+	if c.stepLiveness(&jobRun{out: newLogSink()}, *now, 0, false) || ctx.Err() != nil {
+		t.Fatalf("CLI stopped on its first tick past the target: %v", context.Cause(ctx))
+	}
+	*now = now.Add(activeWorkGrace)
+	if !c.stepLiveness(nil, *now, 0, false) || !errors.Is(context.Cause(ctx), errWorkLimit) {
+		t.Fatalf("quiet CLI not stopped at the soft limit once the grace passed: %v", context.Cause(ctx))
+	}
+}
+
+// Waiting on a PR, CI or a request keeps the hang detector off but isn't
+// progress: it doesn't extend the soft work limit (c10030).
+func TestJobClockWaiterDoesNotExtendSoftWorkLimit(t *testing.T) {
+	c, ctx, now := softLimitClock(t, workdirProcSample{procs: map[procKey]uint64{{pid: 701, start: 1}: 1}, waiting: true})
+	calls := &callClock{}
+	calls.begin("w", "Bash wp pr wait 42")
+	c.attach(t.TempDir(), true, calls)
+	*now = now.Add(2*time.Minute + activeWorkGrace)
+	if !c.stepLiveness(nil, *now, 0, false) || !errors.Is(context.Cause(ctx), errWorkLimit) {
+		t.Fatalf("job waiting on wp pr wait was extended past its work target: %v", context.Cause(ctx))
+	}
+}
+
+// A waiter is recognised from the whole command, not the cut log text: past
+// 120 characters, after a newline, or with quotes the cut would split (c10031).
+func TestCallClockRecognisesWaiterInLongCommand(t *testing.T) {
+	long := "cd /home/claude/" + strings.Repeat("deep/", 30) + "checkout && git fetch -q origin && echo \"done fetching\"\nwp pr wait 781"
+	in := map[string]any{"command": long}
+	calls := &callClock{}
+	calls.beginSig("l", "Bash "+hint(in), toolCallSig("Bash", in), toolIsWaiter("Bash", in))
+	if !calls.hasWaiter() {
+		t.Fatal("wp pr wait after 120 characters and a newline not recognised as a waiter")
+	}
+	calls.end("l")
+	if calls.hasWaiter() {
+		t.Fatal("ended call still counted as a waiter")
+	}
+	for _, cmd := range []string{"go test ./...", "echo 'wp pr wait 1'"} {
+		if toolIsWaiter("Bash", map[string]any{"command": cmd}) {
+			t.Errorf("%q counted as a waiter", cmd)
+		}
+	}
+	if toolIsWaiter("Read", map[string]any{"command": "wp pr wait 1"}) {
+		t.Error("non-Bash tool counted as a waiter")
 	}
 }

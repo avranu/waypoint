@@ -170,9 +170,10 @@ type callClock struct {
 }
 
 type timedCall struct {
-	what  string
-	start time.Time
-	took  time.Duration
+	what   string
+	start  time.Time
+	took   time.Duration
+	waiter bool // decided from the whole command when the call began, not from what
 }
 
 // slowCalls is how many ended calls the clock keeps, and slowCallMin the
@@ -211,10 +212,13 @@ func (c *callClock) clock() time.Time {
 }
 
 func (c *callClock) begin(id, what string) {
-	c.beginSig(id, what, "")
+	c.beginSig(id, what, "", isWaiterWhat(what))
 }
 
-func (c *callClock) beginSig(id, what, sig string) {
+// beginSig opens call id. waiter says whether it runs a Waypoint waiter,
+// decided by the caller from the call's whole input: what is cut for the log
+// (hint, excerpt) and loses newlines, so it can't be parsed for that later.
+func (c *callClock) beginSig(id, what, sig string, waiter bool) {
 	if c == nil {
 		return
 	}
@@ -225,7 +229,7 @@ func (c *callClock) beginSig(id, what, sig string) {
 		if c.open == nil {
 			c.open = map[string]timedCall{}
 		}
-		c.open[id] = timedCall{what: excerpt(what, 120), start: now}
+		c.open[id] = timedCall{what: excerpt(what, 120), start: now, waiter: waiter}
 	}
 	if sig != "" {
 		if sig == c.lastSig {
@@ -313,7 +317,7 @@ func (c *callClock) hasWaiter() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, t := range c.open {
-		if isWaiterWhat(t.what) {
+		if t.waiter {
 			return true
 		}
 	}
@@ -322,7 +326,21 @@ func (c *callClock) hasWaiter() bool {
 
 func isWaiterWhat(what string) bool {
 	cmd, ok := strings.CutPrefix(strings.TrimSpace(what), "Bash ")
-	if !ok || cmd == "" {
+	if !ok {
+		return false
+	}
+	return isWaiterCmd(cmd)
+}
+
+// toolIsWaiter reports whether a tool call runs a Waypoint waiter, read from
+// its whole uncut input.
+func toolIsWaiter(name string, input map[string]any) bool {
+	cmd, _ := input["command"].(string)
+	return name == "Bash" && isWaiterCmd(cmd)
+}
+
+func isWaiterCmd(cmd string) bool {
+	if strings.TrimSpace(cmd) == "" {
 		return false
 	}
 	for _, sc := range parseShell(cmd) {
@@ -503,7 +521,7 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 				case "tool_use":
 					h := hint(c.Input)
 					fmt.Fprintf(out, "→ %s %s\n", c.Name, h)
-					d.calls.beginSig(c.ID, strings.TrimSpace(c.Name+" "+h), toolCallSig(c.Name, c.Input))
+					d.calls.beginSig(c.ID, strings.TrimSpace(c.Name+" "+h), toolCallSig(c.Name, c.Input), toolIsWaiter(c.Name, c.Input))
 				}
 			}
 		case "user":
