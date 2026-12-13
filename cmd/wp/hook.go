@@ -273,6 +273,11 @@ rewrite Codex hooks automatically in the background.`,
 				hookAntigravitySync(c, os.Stdin, c.out)
 				return nil
 			}},
+		{name: "antigravity-subagent-stop", hidden: true, summary: "detached Antigravity synthetic SubagentStop reporter (WP-2282)",
+			run: func(c *cli, args []string) error {
+				hookAntigravitySubagentStop(c, os.Stdin)
+				return nil
+			}},
 	}
 }
 

@@ -81,10 +81,17 @@ type State struct {
 	// session handed its subagents, so a subagent conversation's first
 	// prompt, which its model wrote, is not taken for a person's.
 	SubagentPrompts map[string]time.Time `json:"subagent_prompts,omitempty"`
-	// SubagentSessions holds Antigravity native subagent conversation IDs
-	// identified from SubagentPrompts, so subsequent hooks in those
-	// conversations never pollute SessionModels or emit phantom switches.
-	SubagentSessions map[string]time.Time `json:"subagent_sessions,omitempty"`
+	// SubagentLaunches are the invoke_subagent calls behind those digests:
+	// who started each subagent and as what, until its first PreInvocation
+	// binds the conversation to it and its Stop reports it to the parent
+	// (WP-2282). Newest last, at most subagentLaunchMax.
+	SubagentLaunches []subagentLaunch `json:"subagent_launches,omitempty"`
+	// PendingSessionStarts holds Antigravity SessionStart payloads deferred
+	// while an unbound invoke_subagent launch is in flight, so a subagent's
+	// SessionStart (which fires before PreInvocation can bind it) never
+	// registers a phantom top-level session, while a simultaneous new main
+	// session flushes on its first PreInvocation (WP-2282).
+	PendingSessionStarts map[string]*pendingSessionStart `json:"pending_session_starts,omitempty"`
 	// SessionRoots records the initial session working directory per session ID
 	// so harnesses that put per-call workdir in PreToolUse cwd (Codex) cannot
 	// move the guard's repository boundary.
@@ -142,6 +149,11 @@ type State struct {
 	// wp ship uses, by task key (WP-1093).
 	ShipEnds  map[string]*shipEnd     `json:"ship_ends,omitempty"`
 	Summaries map[string]*keptSummary `json:"ship_summaries,omitempty"`
+	// Branches whose wp ship was held for pre-PR review before a pull request
+	// opened, keyed by checkout+branch, so a later wp ship after pushing
+	// review fixes still recognizes the branch even if commit subjects omit
+	// the task key (WP-2259).
+	HeldShips map[string]*heldShipRecord `json:"held_ships,omitempty"`
 	// Local machine trust for custom pre-task commands, keyed by normalized
 	// repo slug ("owner/repo"). Never writable from the server or agent shells
 	// (WP-2075, C2).
@@ -170,6 +182,11 @@ type claim struct {
 	// any repo. An older claim has neither; its checkout is looked up (WP-162).
 	Checked bool   `json:"checked,omitempty"`
 	Top     string `json:"top,omitempty"`
+	// Taken is where and when each of the claim's tasks was taken here, by
+	// key upper-cased: wp ship tells by it which task a generic branch's
+	// unkeyed commits are for, while every task taken here stays claimed. A
+	// key it lacks (an older claim) owns no branch (WP-2259).
+	Taken map[string]claimTake `json:"taken,omitempty"`
 	// Session is the agent session that took it, so wp done finds it from
 	// another directory of that session (a worktree) too (WP-242).
 	Session string `json:"session,omitempty"`
@@ -186,6 +203,34 @@ type claim struct {
 
 // keys are the tasks the claim holds, Key (the newest) first.
 func (cl *claim) keys() []string { return append([]string{cl.Key}, cl.Also...) }
+
+// claimTake is one task's take: the git branch checked out ("" on a
+// detached HEAD) and when.
+type claimTake struct {
+	Branch string    `json:"branch,omitempty"`
+	At     time.Time `json:"at"`
+}
+
+// takenOf is where and when key was taken, if the claim knows.
+func (cl *claim) takenOf(key string) (claimTake, bool) {
+	t, ok := cl.Taken[strings.ToUpper(strings.TrimSpace(key))]
+	return t, ok
+}
+
+// keepTaken copies from's record of the keys' takes into cl.
+func (cl *claim) keepTaken(from *claim, keys ...string) {
+	if from == nil {
+		return
+	}
+	for _, k := range keys {
+		if t, ok := from.takenOf(k); ok {
+			if cl.Taken == nil {
+				cl.Taken = map[string]claimTake{}
+			}
+			cl.Taken[strings.ToUpper(strings.TrimSpace(k))] = t
+		}
+	}
+}
 
 // has says whether the claim holds the task.
 func (cl *claim) has(key string) bool {
@@ -408,8 +453,17 @@ func writeJSON(path string, v any) error {
 
 // cli carries settings and output for one invocation.
 type cli struct {
-	dir              string
-	cfg              Config
+	dir string
+	cfg Config
+	// stateMu is a non-reentrant mutex guarding in-memory c.state for
+	// multi-goroutine *cli callers (runner, gateway, gate queue, pasted/posted
+	// helpers). In memory mode (c.dir == "") it is held across caller callbacks
+	// in changeState/readState/readStateErr, so callbacks must not re-enter
+	// state helpers or cli.send/addSessionHeaders. Single-command CLI/hook
+	// invocations run sequentially on one goroutine. Only the helpers named
+	// above take it; other direct c.state readers (claims, hooks, guard, kit)
+	// run on one goroutine and must not be called concurrently with a write.
+	stateMu          sync.Mutex
 	state            State
 	out              io.Writer
 	err              io.Writer
@@ -458,6 +512,75 @@ func (c *cli) loadState() State {
 	return s
 }
 
+// readState invokes fn with the current State. When c.dir != "", it reads a
+// fresh snapshot from state.json (falling back to an empty State on error);
+// when c.dir == "", it holds the non-reentrant c.stateMu across fn so in-place
+// map mutations in changeState cannot race with readers. Callbacks must not
+// mutate *State or re-enter state helpers.
+func (c *cli) readState(fn func(*State)) {
+	if err := c.readStateErr(fn); err != nil {
+		var empty State
+		fn(&empty)
+	}
+}
+
+// readStateErr is readState that returns any state.json read/parse error
+// without invoking fn, rather than substituting an empty State. Callbacks must
+// not mutate *State or re-enter state helpers (c.stateMu is non-reentrant).
+func (c *cli) readStateErr(fn func(*State)) error {
+	if c.dir != "" {
+		var st State
+		if err := readJSON(filepath.Join(c.dir, "state.json"), &st); err != nil {
+			return err
+		}
+		fn(&st)
+		return nil
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	fn(&c.state)
+	return nil
+}
+
+// cloneState returns an independent copy of the current State (loaded from
+// state.json when c.dir != "", or deep-copied from in-memory c.state under
+// c.stateMu when c.dir == "") so callers can inspect it after returning.
+func (c *cli) cloneState() (State, error) {
+	if c.dir != "" {
+		var st State
+		if err := readJSON(filepath.Join(c.dir, "state.json"), &st); err != nil {
+			return State{}, err
+		}
+		return st, nil
+	}
+	c.stateMu.Lock()
+	b, err := json.Marshal(c.state)
+	c.stateMu.Unlock()
+	if err != nil {
+		return State{}, err
+	}
+	var out State
+	if err := json.Unmarshal(b, &out); err != nil {
+		return State{}, err
+	}
+	return out, nil
+}
+
+// freshState is the state as saved now, for a decision another wp may have
+// changed since this one loaded it; the loaded one when there is no file
+// (WP-2259). The loaded one's maps are shared, not copied.
+func (c *cli) freshState() State {
+	if c.dir != "" {
+		var s State
+		if err := readJSON(filepath.Join(c.dir, "state.json"), &s); err == nil {
+			return s
+		}
+	}
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.state
+}
+
 // updateState re-reads the state, applies change and saves it, under a
 // lock file so concurrent hooks and commands don't overwrite each other.
 func (c *cli) updateState(change func(*State)) error {
@@ -482,6 +605,8 @@ func (c *cli) claimStateWithin(wait time.Duration, change func(*State)) error {
 
 func (c *cli) changeState(wait time.Duration, mustRead bool, change func(*State)) error {
 	if c.dir == "" {
+		c.stateMu.Lock()
+		defer c.stateMu.Unlock()
 		change(&c.state)
 		return nil
 	}
@@ -508,7 +633,9 @@ func (c *cli) changeState(wait time.Duration, mustRead bool, change func(*State)
 	}
 	change(&s)
 	s.pruneGoneClaims()
+	c.stateMu.Lock()
 	c.state = s
+	c.stateMu.Unlock()
 	return writeJSON(path, s)
 }
 

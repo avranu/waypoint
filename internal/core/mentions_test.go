@@ -227,3 +227,60 @@ func TestSessionsAlwaysHaveAKind(t *testing.T) {
 		t.Errorf("kinds = %v", got)
 	}
 }
+
+// Creating an issue with a plain title and description hits the empty-glossary
+// cache and skips mention/relation writes, while adding a glossary term
+// invalidates the cache so subsequent plain descriptions link the term.
+func TestCreateIssuePlainDescriptionAndEmptyGlossaryCache(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "Plain", "")
+	plain, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{
+		Project:     p.Key,
+		Title:       "Tidy button spacing",
+		Description: "Just adjust the alignment of the save controls.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var links, rels int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM knowledge_links WHERE src_type = 'issue' AND src_id = ?`, plain.ID).Scan(&links); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM issue_relations WHERE source_id = ?`, plain.ID).Scan(&rels); err != nil {
+		t.Fatal(err)
+	}
+	if links != 0 || rels != 0 {
+		t.Fatalf("plain issue wrote links=%d rels=%d, want 0/0", links, rels)
+	}
+
+	// Second plain issue hits the cached empty-glossary index directly.
+	if _, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{
+		Project:     p.Key,
+		Title:       "Another plain task",
+		Description: "Still no glossary terms or keys here.",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Adding a glossary term invalidates the empty cache so a plain-looking
+	// description naming that term now links it.
+	term := "Quasar"
+	def := "A distant bright source."
+	if _, err := e.s.CreateGlossary(e.ctx, e.admin, GlossaryInput{Project: &p.Key, Term: &term, Definition: &def}); err != nil {
+		t.Fatal(err)
+	}
+	linked, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{
+		Project:     p.Key,
+		Title:       "Measure signal",
+		Description: "Calibrate the Quasar detector output.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM knowledge_links WHERE src_type = 'issue' AND src_id = ? AND dst_type = 'glossary'`, linked.ID).Scan(&links); err != nil {
+		t.Fatal(err)
+	}
+	if links != 1 {
+		t.Fatalf("glossary-mentioning issue after empty cache wrote %d glossary links, want 1", links)
+	}
+}

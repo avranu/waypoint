@@ -9,9 +9,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -43,7 +45,11 @@ func touchedAgo(ctx context.Context, dir string, now time.Time, refs ...string) 
 			continue
 		}
 		if ts, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64); err == nil {
-			if d := now.Sub(time.Unix(ts, 0)); newest < 0 || d < newest {
+			d := now.Sub(time.Unix(ts, 0))
+			if d < 0 {
+				d = 0
+			}
+			if newest < 0 || d < newest {
 				newest = d
 			}
 		}
@@ -51,8 +57,11 @@ func touchedAgo(ctx context.Context, dir string, now time.Time, refs ...string) 
 	return newest
 }
 
+// tidyNow is tidy's clock (a seam for tests).
+var tidyNow = time.Now
+
 var tidyCmd = &command{
-	name: "tidy", group: "Code and CI", args: "[--apply] [--explain BRANCH] [--worktrees-only|--branches-only] [--remote]",
+	name: "tidy", group: "Code and CI", args: "[--all [DIR...]] [--apply] [--explain BRANCH] [--worktrees-only|--branches-only] [--remote]",
 	summary: "list merged local branches and worktrees; --apply removes them",
 	about: `Gives each local branch and worktree a verdict and reason: removable
 (merged, clean, nothing unpushed, not where you are, not locked), keep (needs
@@ -65,9 +74,16 @@ recorded in it on this machine has ended; its branch stays.
 
 Only reads until --apply: it fetches --prune, removes removable worktrees
 (never --force) and deletes their branches. Remote branches are never touched.
+--all sweeps the local repositories wp can find (or those under DIRs):
+the current one, those up to 4 folders below the runner's allowed folders
+(else Claude Code's work folders), those of ~/.t3/worktrees, and those
+recorded in Waypoint's state on this machine; not the runner's own cache.
+Each is swept once (by git common directory), dry-run by default and
+removing with --apply; what it passed over and per-repo errors are noted
+without aborting the sweep. Pass DIRs for repositories elsewhere.
 --remote lists the forge's branches Waypoint's daily sweep deletes or keeps.
 --explain BRANCH lists every rule for it.`,
-	examples: []string{"wp tidy --apply", "wp tidy --explain wp-12-calmer-ui", "wp tidy --remote"},
+	examples: []string{"wp tidy --apply", "wp tidy --all", "wp tidy --all --apply", "wp tidy --explain wp-12-calmer-ui", "wp tidy --remote"},
 	run:      cmdTidy,
 }
 
@@ -129,6 +145,15 @@ type tidyOpts struct {
 	sessionEnded        func(path, branch string) bool
 	activeStage         func(path, branch string) string
 	intoDefault         bool
+	// When hereChecked is true, hereTop/hereCwd/hereBranch identify the caller's
+	// real current checkout rather than dir (used by wp tidy --all so scanning
+	// from another repo's root protects the caller's actual worktree, including
+	// when cwd is inside a submodule or nested repo, and does not mark every
+	// other repo's checkout as "the worktree you are in").
+	hereChecked bool
+	hereTop     string
+	hereCwd     string
+	hereBranch  string
 }
 
 // tidyGit runs git in dir; stdout trimmed.
@@ -140,7 +165,11 @@ func tidyGit(ctx context.Context, dir string, args ...string) (string, error) {
 func tidyGitEnv(ctx context.Context, dir string, env []string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...) // #nosec G204 G702 -- fixed git subcommands; dir is the user's repo
 	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0"), env...)
-	cmd.WaitDelay = 2 * time.Second
+	// Cancelled, git gets SIGTERM first, as on Ctrl-C, so it removes the
+	// lock files it holds (packed-refs.lock, index.lock, ref locks); a SIGKILL
+	// would leave them behind and block later git commands in the repository.
+	cmd.Cancel = func() error { return tidyInterrupt(cmd.Process) }
+	cmd.WaitDelay = 5 * time.Second
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
@@ -150,6 +179,15 @@ func tidyGitEnv(ctx context.Context, dir string, env []string, args ...string) (
 		return "", fmt.Errorf("git %s: %w", args[0], err)
 	}
 	return strings.TrimRight(out.String(), "\n"), nil
+}
+
+// tidyInterrupt asks a cancelled git to stop the way Ctrl-C does (SIGTERM),
+// so it cleans up its lock files; Windows has no such signal, so it kills.
+func tidyInterrupt(p *os.Process) error {
+	if runtime.GOOS == "windows" {
+		return p.Kill()
+	}
+	return p.Signal(syscall.SIGTERM)
 }
 
 // tidyWorktree is one entry of git worktree list.
@@ -195,11 +233,20 @@ func tidyScan(ctx context.Context, dir string, merged []tidyPR, o tidyOpts) (*ti
 	if o.now.IsZero() {
 		o.now = time.Now()
 	}
-	top, err := g("rev-parse", "--show-toplevel")
-	if err != nil {
-		return nil, fmt.Errorf("not in a git repository")
+	top := ""
+	if !o.hereChecked {
+		var err error
+		top, err = g("rev-parse", "--show-toplevel")
+		if err != nil {
+			return nil, fmt.Errorf("not in a git repository")
+		}
+		top = tidyReal(top)
+	} else {
+		if _, err := g("rev-parse", "--git-dir"); err != nil {
+			return nil, fmt.Errorf("not in a git repository")
+		}
+		top = o.hereTop
 	}
-	top = tidyReal(top)
 	rep := &tidyReport{Counts: map[string]int{}}
 
 	def := ""
@@ -226,7 +273,10 @@ func tidyScan(ctx context.Context, dir string, merged []tidyPR, o tidyOpts) (*ti
 		rep.Notes = append(rep.Notes, "no origin/"+def+": merged is judged against the local "+def)
 	}
 
-	curBranch, _ := g("symbolic-ref", "-q", "--short", "HEAD")
+	curBranch := o.hereBranch
+	if !o.hereChecked {
+		curBranch, _ = g("symbolic-ref", "-q", "--short", "HEAD")
+	}
 
 	wtOut, err := g("worktree", "list", "--porcelain")
 	if err != nil {
@@ -389,7 +439,8 @@ func tidyScan(ctx context.Context, dir string, merged []tidyPR, o tidyOpts) (*ti
 			if w.main {
 				f.inUse = "the main checkout"
 			}
-			if tidyReal(w.path) == top {
+			wReal := tidyReal(w.path)
+			if (top != "" && tidySamePath(wReal, top)) || (o.hereCwd != "" && tidyInside(o.hereCwd, wReal)) {
 				f.inUse = "the worktree you are in"
 			}
 			if f.inUse == "" && o.activeStage != nil {
@@ -466,7 +517,7 @@ func tidyScan(ctx context.Context, dir string, merged []tidyPR, o tidyOpts) (*ti
 				f.unpushedN = unpushed(bi.tip)
 			}
 			f.checks = append(f.checks, fmt.Sprintf("unpushed: %d commits on no remote", f.unpushedN))
-			if b == curBranch {
+			if curBranch != "" && b == curBranch {
 				f.inUse = "the branch you are on"
 			}
 			if w != nil {
@@ -497,6 +548,9 @@ func tidyScan(ctx context.Context, dir string, merged []tidyPR, o tidyOpts) (*ti
 		}
 		return a.name() < b.name()
 	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	for _, r := range rep.Rows {
 		rep.Counts[r.Verdict]++
 	}
@@ -595,7 +649,11 @@ func (c *cli) tidyPulls(repo, state string) ([]tidyPR, error) {
 }
 
 // tidyApply removes the removable rows. It never touches anything else, and
-// re-reads a branch's tip right before deleting it.
+// re-reads a branch's tip right before deleting it. It adds no deadline of its
+// own: killing a `git worktree remove` or a ref update midway leaves a
+// half-deleted checkout or a stale lock. wp tidy and wp tidy --all pass a ctx
+// without one; a caller that passes one (wp next's and the runner's worktree
+// sweeps) can still cut a git command short (WP-2306).
 func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
 	g := func(args ...string) (string, error) { return tidyGit(ctx, dir, args...) }
 	deleteBranch := func(r *tidyRow) string {
@@ -607,6 +665,7 @@ func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
 		}
 		return "deleted"
 	}
+	var prunedRows []*tidyRow
 	for _, r := range rep.Rows {
 		if r.Verdict != tidyRemovable {
 			continue
@@ -622,7 +681,7 @@ func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
 					continue
 				}
 			}
-			r.Action = "pruned"
+			prunedRows = append(prunedRows, r)
 		case r.Kind == "worktree":
 			release := func() {}
 			if r.staleLock != "" {
@@ -657,12 +716,20 @@ func tidyApply(ctx context.Context, dir string, rep *tidyReport, o tidyOpts) {
 		}
 	}
 	if !o.noPrune {
-		_, _ = g("worktree", "prune")
+		_, err := g("worktree", "prune")
+		for _, r := range prunedRows {
+			if err != nil {
+				r.Action = "failed: " + err.Error()
+			} else {
+				r.Action = "pruned"
+			}
+		}
 	}
 }
 
 func cmdTidy(c *cli, args []string) error {
 	fs := c.flags()
+	all := fs.Bool("all", false, "sweep every local project repository (or repositories under DIRs)")
 	apply := fs.Bool("apply", false, "remove what is removable")
 	explain := fs.String("explain", "", "list every rule for this `BRANCH` or path")
 	wtOnly := fs.Bool("worktrees-only", false, "only worktrees")
@@ -674,27 +741,41 @@ func cmdTidy(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(pos) > 0 {
-		return c.usage("wp tidy takes no arguments (use --explain BRANCH)")
-	}
 	if *remote {
-		if *apply || *explain != "" || *wtOnly || *brOnly {
-			return c.usage("--remote only lists: Waypoint's sweep deletes the branches (no --apply, --explain, --worktrees-only or --branches-only)")
+		if *all || *apply || *explain != "" || *wtOnly || *brOnly || len(pos) > 0 {
+			return c.usage("--remote only lists: Waypoint's sweep deletes the branches (no --all, --apply, --explain, --worktrees-only, --branches-only or arguments)")
 		}
 		return c.tidyRemote()
 	}
 	if *wtOnly && *brOnly {
 		return c.usage("--worktrees-only and --branches-only exclude each other")
 	}
+	if *all {
+		if *explain != "" {
+			return c.usage("--all cannot be combined with --explain")
+		}
+		return c.cmdTidyAll(pos, tidyAllOpts{
+			apply:     *apply,
+			worktrees: !*brOnly,
+			branches:  !*wtOnly,
+			verbose:   *verbose,
+		})
+	}
+	if len(pos) > 0 {
+		return c.usage("wp tidy takes no arguments (use --explain BRANCH)")
+	}
 	dir, err := os.Getwd()
 	if err != nil {
 		return err
 	}
 	ctx := context.Background()
-	o := tidyOpts{worktrees: !*brOnly, branches: !*wtOnly, sessionEnded: c.tidySessionEnded(), activeStage: c.tidyActiveStage()}
+	o := tidyOpts{worktrees: !*brOnly, branches: !*wtOnly, now: tidyNow(), sessionEnded: c.tidySessionEnded(), activeStage: c.tidyActiveStage()}
+	var fetchNotes []string
 	if *apply {
-		if _, err := tidyGit(ctx, dir, "fetch", "--prune", "--quiet"); err != nil {
-			c.println("note: fetch --prune failed (" + err.Error() + "); judging by the refs as they are")
+		if tidyHasMirrorFetchRefspec(ctx, dir) {
+			fetchNotes = append(fetchNotes, "skipped fetch --prune (mirror-refspec repository); judging by local refs as they are")
+		} else if _, err := tidyGit(ctx, dir, "fetch", "--prune", "--quiet"); err != nil {
+			fetchNotes = append(fetchNotes, "fetch --prune failed ("+err.Error()+"); judging by the refs as they are")
 		}
 	}
 	repo, _, _ := gitInfo(dir)
@@ -704,6 +785,9 @@ func cmdTidy(c *cli, args []string) error {
 		return err
 	}
 	rep.Repo = repo
+	if len(fetchNotes) > 0 {
+		rep.Notes = append(fetchNotes, rep.Notes...)
+	}
 	if perr != nil {
 		rep.Notes = append(rep.Notes, "Waypoint's merged pull requests unavailable ("+perr.Error()+"): squash and rebase merges aren't recognised")
 	}

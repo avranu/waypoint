@@ -4,9 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"git.jmann.me/claude/waypoint/internal/core/quota"
 )
 
 // UsageMessageRow counts assistant messages in one hour of one session.
@@ -446,9 +449,10 @@ type QuotaWindow struct {
 	ResetsAt int64   `json:"resets_at"` // ms
 }
 
-// UsageQuotaInput is one status line report.
+// UsageQuotaInput is one status line or CLI quota report.
 type UsageQuotaInput struct {
 	Machine    string       `json:"machine"`
+	Pool       string       `json:"pool,omitempty"` // claude (default), antigravity:gemini, antigravity:3p
 	Session    string       `json:"session,omitempty"`
 	Model      string       `json:"model,omitempty"`
 	ContextPct float64      `json:"context_pct,omitempty"`
@@ -475,39 +479,196 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	if in.Machine == "" {
 		return invalid("machine is required")
 	}
+	pool := normalizeQuotaPool(in.Pool)
+	if !knownQuotaPool(pool) {
+		return invalid("unknown quota pool %q", clip(in.Pool, 40))
+	}
 	now := s.nowMS()
 	at := now
 	if in.At > 0 && in.At <= now+60_000 && in.At > now-int64(time.Hour/time.Millisecond) {
 		at = in.At
 	}
-	return s.write(ctx, actor, func(t *tx) error {
-		for name, w := range map[string]*QuotaWindow{"five_hour": in.FiveHour, "seven_day": in.SevenDay} {
+	inserted := false
+	type exhaustedHit struct {
+		span     string
+		pct      float64
+		resetsAt int64
+		session  string
+	}
+	var hit *exhaustedHit
+	err = s.write(ctx, actor, func(t *tx) error {
+		hit = nil
+		inserted = false
+		changed := false
+		for _, item := range []struct {
+			name string
+			w    *QuotaWindow
+		}{
+			{"five_hour", in.FiveHour},
+			{"seven_day", in.SevenDay},
+		} {
+			name, w := item.name, item.w
 			if w == nil || w.Percent < 0 || w.Percent > 1000 || w.ResetsAt <= 0 {
 				continue
 			}
 			session := clip(in.Session, 80)
 			var lastReset int64
 			var lastPct float64
-			err := t.QueryRowContext(ctx, `SELECT resets_at, percent FROM quota_samples WHERE user_id = ? AND span = ? AND at > ? AND session = ?
-				ORDER BY at DESC, id DESC LIMIT 1`, uid, name, at-quotaKeepEvery.Milliseconds(), session).Scan(&lastReset, &lastPct)
+			err := t.QueryRowContext(ctx, `SELECT resets_at, percent FROM quota_samples WHERE user_id = ? AND pool = ? AND span = ? AND at > ? AND session = ?
+				ORDER BY at DESC, id DESC LIMIT 1`, uid, pool, name, at-quotaKeepEvery.Milliseconds(), session).Scan(&lastReset, &lastPct)
 			if err != nil && err != sql.ErrNoRows {
 				return err
+			}
+			// An unchanged window is not sampled again, but it is still
+			// exhausted: it counts toward the post's mid-turn hit once
+			// another window of the post changed (audit 4123.6).
+			if w.Percent >= quota.ExhaustedPct && w.ResetsAt > now && session != "" {
+				if hit == nil {
+					hit = &exhaustedHit{span: name, pct: w.Percent, resetsAt: w.ResetsAt, session: session}
+				} else {
+					if hit.span != name {
+						hit.span = "both"
+					}
+					if w.Percent > hit.pct {
+						hit.pct = w.Percent
+					}
+					if w.ResetsAt > hit.resetsAt {
+						hit.resetsAt = w.ResetsAt
+					}
+				}
 			}
 			if err == nil && lastReset == w.ResetsAt && lastPct == w.Percent {
 				continue
 			}
-			if _, err := t.ExecContext(ctx, `INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine, session, model) VALUES (?,?,?,?,?,?,?,?)`,
-				uid, at, name, w.Percent, w.ResetsAt, in.Machine, session, clip(in.Model, 100)); err != nil {
+			changed = true
+			if _, err := t.ExecContext(ctx, `INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine, session, model) VALUES (?,?,?,?,?,?,?,?,?)`,
+				uid, at, pool, name, w.Percent, w.ResetsAt, in.Machine, session, clip(in.Model, 100)); err != nil {
 				return err
 			}
-			if name == "seven_day" {
+			inserted = true
+			if name == "seven_day" && pool == QuotaPoolClaude {
 				if err := s.checkQuotaJump(ctx, t, uid, at, w.ResetsAt); err != nil {
 					return err
 				}
 			}
 		}
+		// A post that changed nothing records nothing new: no hit to note.
+		if !changed {
+			hit = nil
+		}
 		_, err := t.ExecContext(ctx, `INSERT INTO usage_machines(user_id, machine, last_status_at) VALUES (?,?,?)
 			ON CONFLICT(user_id, machine) DO UPDATE SET last_status_at = excluded.last_status_at`, uid, in.Machine, now)
 		return err
 	})
+	if err != nil {
+		return err
+	}
+	if hit != nil {
+		h := *hit
+		machine := in.Machine
+		bg := context.WithoutCancel(ctx)
+		s.goBG(func() {
+			s.noteSessionMidTurnQuotaExhaustion(bg, uid, h.span, h.pct, h.resetsAt, at, machine, h.session)
+		})
+	}
+	if inserted {
+		s.wakeQuotaPausedSteps(ctx, uid, pool)
+	}
+	return nil
+}
+
+// wakeQuotaPausedSteps re-evaluates quota-paused autopilot steps for uid when a
+// fresh quota reading arrives for pool, so an early reset or lower reading wakes
+// paused steps promptly without polling every 15 minutes (WP-1380).
+func (s *Service) wakeQuotaPausedSteps(ctx context.Context, uid int64, pool string) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT st.id, st.project_id, coalesce(st.session_id, 0), coalesce(st.review_id, 0), coalesce(w.state, ''), st.asked, st.due_at
+		FROM autopilot_steps st
+		LEFT JOIN work_log w ON w.id = st.review_id
+		WHERE st.user_id = ? AND st.state = ? AND st.reason IN (?, ?, ?)`,
+		uid, StepWaiting, PauseWeek, PauseWeekMax, PauseFiveHour)
+	if err != nil {
+		s.log.WarnContext(ctx, "quota wake: read waiting steps", "user", uid, "err", err)
+		return
+	}
+	type waitingStep struct {
+		id, projectID, sessionID, reviewID, dueAt int64
+		reviewState                               string
+		asked                                     bool
+	}
+	var list []waitingStep
+	for rows.Next() {
+		var w waitingStep
+		if err := rows.Scan(&w.id, &w.projectID, &w.sessionID, &w.reviewID, &w.reviewState, &w.asked, &w.dueAt); err != nil {
+			s.log.WarnContext(ctx, "quota wake: scan waiting step", "user", uid, "err", err)
+			continue
+		}
+		list = append(list, w)
+	}
+	if err := rows.Err(); err != nil {
+		s.log.WarnContext(ctx, "quota wake: iterate waiting steps", "user", uid, "err", err)
+	}
+	_ = rows.Close()
+	if len(list) == 0 {
+		return
+	}
+	now := s.now()
+	nowMS := now.UnixMilli()
+	m, err := s.autopilotMeterForPool(ctx, uid, pool)
+	if err != nil {
+		s.log.WarnContext(ctx, "quota wake: read pool meter", "user", uid, "pool", pool, "err", err)
+		return
+	}
+	for _, w := range list {
+		var sx *AgentSession
+		var stepPool string
+		if w.sessionID != 0 {
+			loaded, serr := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, w.sessionID), nowMS)
+			if serr != nil {
+				if !errors.Is(serr, sql.ErrNoRows) {
+					s.log.WarnContext(ctx, "quota wake: read session", "step", w.id, "session", w.sessionID, "err", serr)
+				}
+				continue
+			}
+			sx = loaded
+			stepPool = sessionQuotaPool(sx)
+		} else {
+			_, lim, lerr := s.autopilotFor(ctx, s.db.R, uid, w.projectID)
+			if lerr != nil {
+				continue
+			}
+			stepPool = lim.autopilotModelSpec().QuotaPool
+		}
+		if stepPool != pool {
+			continue
+		}
+		on, lim, err := s.autopilotFor(ctx, s.db.R, uid, w.projectID)
+		if err != nil {
+			continue
+		}
+		why, recheck := autopilotPaused(m, lim, now)
+		target := nowMS
+		if why != "" {
+			if w.reviewID != 0 && w.reviewState == RoundPending {
+				st := &stepRow{id: w.id, userID: uid, projectID: w.projectID, sessionID: w.sessionID, asked: w.asked}
+				// Timed by what blocks the prompt, as the step itself is.
+				hold := s.reviewQuotaHold(ctx, st, sx, on, m, why, recheck)
+				why, recheck = hold.why, hold.until
+			}
+		}
+		if why != "" {
+			if recheck.IsZero() {
+				continue
+			}
+			if stale := quotaSampleStaleAt(m, pauseReason(why)); !stale.IsZero() && stale.Before(recheck) {
+				recheck = maxTime(stale, now.Add(time.Minute))
+			}
+			target = recheck.UnixMilli()
+			if target >= w.dueAt-time.Minute.Milliseconds() {
+				continue
+			}
+		}
+		s.writeLogged(ctx, "quota wake: reschedule paused step",
+			`UPDATE autopilot_steps SET due_at = ?, updated_at = ? WHERE id = ? AND state = ? AND reason IN (?, ?, ?)`,
+			target, nowMS, w.id, StepWaiting, PauseWeek, PauseWeekMax, PauseFiveHour)
+	}
 }

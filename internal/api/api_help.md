@@ -133,7 +133,8 @@ An issue's `agent` field says who may pick it up (WP-93): empty or `anyone` (the
 issues) is Anyone: people, and agents through `next`, after the work delegated to them; `none` is
 Humans only: `next` never hands it out; `any`, `claude`, `haiku 5.5`, … delegate it to those agents
 (`PATCH /issues/{key} {"agent": "…"}`, `POST /issues {"agent": "…"}`; an agent's own new issues are
-for itself unless it says `anyone`). Search: `is:anyone`, `is:human`, `is:agent` (delegated),
+for itself unless it says `anyone`; setting `agent` with a restricted token needs `agents.manage`, so
+omit `agent` to file directly under agent provenance). Search: `is:anyone`, `is:human`, `is:agent` (delegated),
 `agent:anyone|none|any|claude`.
 
     GET  /agent                       short index; GET /agent/help/{topic} for detail
@@ -243,6 +244,8 @@ POST /autopilot/sessions/{id}/start.
                                       limits off until then, a past time back on
     GET  /autopilot/review-models     what review_model can be: {modes, gateway, runners} as {value, label,
                                       note}, and the default brief (default_text, max_text) (WP-1320)
+    GET  /autopilot/models            what autopilot task model can be: {default_model, t3, tmux} as
+                                      {value, label, note, surface, quota_pool, available} (WP-2241)
     PUT  /autopilot/projects/{key} {"enabled","limits","merge","reset"}   one project's (limits it
                                       doesn't set inherit your defaults)
     POST /autopilot/steps/{id}/stop|now   stop what it was about to do with a session, or do it now
@@ -1137,7 +1140,10 @@ steers or clears one in effect.
     GET /branches?project=KEY        branches pushed in the last 30 days that no merged or closed pull request
                                      has finished: {repo, branch, head_sha, pushed_at, pusher, ci, pr{id,number,
                                      state,gate,armed}}
-    PATCH /projects/{key}/repos/{id} {review_gate: bool, gate_severity: "P0".."P3"|critical..low} (owners)
+    PATCH /projects/{key}/repos/{id} {review_gate: bool, gate_severity: "P0".."P3"|critical..low, skip_review_on_low_quota: bool} (owners)
+    GET /worklog/quota-skips?project=KEY&days=30&rows=1
+                                     low-quota adversarial review skips, disabled-repo fallbacks, and mid-turn
+                                     quota exhaustion impact metrics (WP-1081)
     PATCH /projects/{key}/repos/{id} {auto_merge: bool, required_checks: [..], review_wait_minutes: 0..1440,
                                      quiet_minutes: 0..1440, external_reviewers: [login|context],
                                      line_candidates: bool (the merge line tests on a candidate branch)} (owners;
@@ -1201,9 +1207,10 @@ an agent). Only the owner's work runs on a runner. Jobs: `command`, `apply`, `ag
     POST /runner/poll            {runner, running[ids], free, clis?, wait?}
                                   → {job, cancel[ids], server_version}
         held up to 30 s for a job this runner may take (claimed atomically; in this order:
-        the rounds of ci-urgent pull requests, then the round of the pull request at the
-        front of each merge line, the line served least recently first, then every other
-        kind oldest first, then audits); also the
+        the rounds and audits of ci-urgent pull requests and audits of ci-urgent pre-PR
+        tasks/branches, then the round of the pull request at the front of each merge line,
+        the line served least recently first, then every other non-audit kind oldest first,
+        then non-urgent pull request audits, then other audits); also the
         heartbeat: polled in the last 90 s = online. job = {id, kind, title, input, timeout,
         token?}: token is the job's own agent token (autopilot, and agent jobs that may run
         commands), deleted when the job ends; never hand the runner's token to a job;

@@ -848,7 +848,10 @@ func (s *Service) screenQueue(ctx context.Context) (QueueDepth, error) {
 }
 
 // autoScreen screens an issue whose agent-written text may have changed.
-func (s *Service) autoScreen(e *Event) {
+func (s *Service) autoScreen(actor *Actor, e *Event) {
+	if e.Kind == EvIssueCreated && actor != nil && actor.TextAgent == "" && actor.AgentName() == "" {
+		return
+	}
 	switch e.Kind {
 	case EvIssueCreated, EvIssueUpdated, EvIssueCommented, EvIssueStatus, EvIssueReopened, EvProjectUpdated:
 		if e.IssueID != 0 {

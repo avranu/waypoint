@@ -106,7 +106,7 @@ var AutomationTemplates = []AutomationTemplate{
 	},
 	{
 		Name:        "Ask CodeRabbit to review",
-		Description: "Each new pull request (including drafts) gets \"@coderabbitai review\" from the bot account once when opened, not on pushes by default. After substantial fixes or review rounds, an open PR or a draft marked ready gets at most one follow-up review when CodeRabbit quota has headroom and no other pull requests are waiting for a first review. For repos a mirror copies to GitHub, where CodeRabbit reviews the twin: forge-sync passes the command on when the bot account is one of its command_authors. Added on, by migration, to projects with a repo on a forge that has a mirror account.",
+		Description: "Targets one \"@coderabbitai review\" from the bot account per pull request (including drafts) when opened, not on pushes by default. When CodeRabbit is rate-limited or hourly quota is tight, small PRs defer so larger PRs get priority for their review, and deferred PRs are dispatched largest-first once quota or cooldown reopens. After substantial fixes or review rounds, an open PR or a draft marked ready gets at most one follow-up review only when CodeRabbit quota has headroom and no other pull requests are waiting for a first review. For repos a mirror copies to GitHub, where CodeRabbit reviews the twin: forge-sync passes the command on when the bot account is one of its command_authors. Added on, by migration, to projects with a repo on a forge that has a mirror account.",
 		Rule: Rule{Trigger: Trigger{Event: "pr_updated", Extra: map[string]any{"on": "new"}}, PR: codeRabbitFilter,
 			Actions: []Action{{Type: "pr_comment", Message: askCodeRabbit}}},
 	},
@@ -236,21 +236,26 @@ func (s *Service) runAction(c *StepCtx) error {
 			return cmpErr(err, invalid("pr_comment needs a message"))
 		}
 		// The built-in "Ask CodeRabbit to review" rule (pr_updated with
-		// on="new" posting only "@coderabbitai review") asks once when a pull
-		// request opens (including drafts) and allows at most one quota-gated
-		// follow-up after substantial fixes on live PR events. Manual runs,
-		// reruns, and custom user rules (labels, commands, or every push) keep
-		// the original once-per-head guard.
-		if isCodeRabbitAskRule(a) && (c.Run == nil || c.Run.Via == "" || c.Run.Via == "event") {
-			allow, why, err := s.codeRabbitAskAllowed(ctx, data.PR, a.ID, e.New)
+		// on="new" posting only "@coderabbitai review") targets one review per
+		// PR (including drafts), prioritizing larger PRs when CodeRabbit quota
+		// is tight or recovering from a rate-limit cooldown, and allows at most
+		// one quota-gated follow-up after substantial fixes on live PR events.
+		// Manual runs, reruns, and custom user rules (labels, commands, or
+		// every push) keep the original once-per-head guard.
+		var releaseCodeRabbit func()
+		var isInitialCodeRabbit bool
+		if isCodeRabbitAskRule(a) && (c.Run == nil || c.Run.Via == "" || c.Run.Via == "event" || (c.Run.Via == "schedule" && e.New == "deferred")) {
+			allow, why, initial, release, err := s.tryReserveCodeRabbitAsk(ctx, data.PR, a.ID, e.New)
 			if err != nil {
 				return err
 			}
 			if !allow {
 				c.note("skipped", why)
-				s.log.InfoContext(ctx, "not asking CodeRabbit again", "pr", data.PR.ID, "head", short(data.PR.HeadSHA), "automation", a.ID, "why", why)
+				s.log.InfoContext(ctx, "not asking CodeRabbit", "pr", data.PR.ID, "head", short(data.PR.HeadSHA), "automation", a.ID, "why", why)
 				return nil
 			}
+			isInitialCodeRabbit = initial
+			releaseCodeRabbit = release
 		} else if msg == askCodeRabbit {
 			asked, err := s.askedOnHead(ctx, data.PR.ID, a.ID, data.PR.HeadSHA, msg)
 			if err != nil {
@@ -262,9 +267,21 @@ func (s *Service) runAction(c *StepCtx) error {
 				return nil
 			}
 		}
-		c, err := cl.PostPRComment(ctx, botForge(f), data.PR.Repo, data.PR.Number, msg)
+		if releaseCodeRabbit != nil {
+			defer releaseCodeRabbit()
+		}
+		posted, err := cl.PostPRComment(ctx, botForge(f), data.PR.Repo, data.PR.Number, msg)
 		if err == nil {
-			s.noteOwnComment(ctx, data.PR.ID, c, a.ID, data.PR.HeadSHA, msg)
+			persistCtx := context.WithoutCancel(ctx)
+			s.noteOwnComment(persistCtx, data.PR.ID, posted, a.ID, data.PR.HeadSHA, msg)
+			if msg == askCodeRabbit {
+				s.clearCodeRabbitDeferred(persistCtx, data.PR.ID)
+			}
+		} else if isInitialCodeRabbit && e.New != "deferred" {
+			// If posting the initial ask fails transiently on open/ready,
+			// queue it in coderabbit_deferred so SweepCodeRabbitAsks retries
+			// it with backoff rather than permanently dropping the review.
+			s.deferCodeRabbitAsk(context.WithoutCancel(ctx), data.PR, a.ID, "post failed")
 		}
 		return err
 	case "set_status":

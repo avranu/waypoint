@@ -243,11 +243,13 @@ func (c *cli) moveClaim(from, to string, keys []string) error {
 			return
 		}
 		moved := *old
-		moved.Key, moved.Top = moving[0], checkoutOf(to)
+		moved.Key, moved.Top, moved.Taken = moving[0], checkoutOf(to), nil
 		also := moving[1:]
 		if prev := s.Claims[to]; prev != nil {
 			also = addKeys(also, prev.keys()...)
+			moved.keepTaken(prev, prev.keys()...)
 		}
+		moved.keepTaken(old, moving...)
 		moved.Also = slices.DeleteFunc(also, func(k string) bool { return sameKey(k, moved.Key) })
 		s.Claims[to] = &moved
 		if len(staying) == 0 {
@@ -255,7 +257,8 @@ func (c *cli) moveClaim(from, to string, keys []string) error {
 			return
 		}
 		kept := *old
-		kept.Key, kept.Also = staying[0], staying[1:]
+		kept.Key, kept.Also, kept.Taken = staying[0], staying[1:], nil
+		kept.keepTaken(old, staying...)
 		s.Claims[from] = &kept
 	})
 }

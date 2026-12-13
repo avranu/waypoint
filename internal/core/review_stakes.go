@@ -630,7 +630,7 @@ func (s *Service) stakesProject(ctx context.Context, p *Project, since int64, wi
 			t.ReviewerOutput += rv.output
 		}
 		reviewerUsed := rv != nil && rv.status == AuditDone && !rv.nothing
-		if x.r.Note != "" && !reviewerUsed && !strings.Contains(x.r.Note, stakesNoClaude) && x.r.State == RoundDone {
+		if x.r.Note != "" && !reviewerUsed && !strings.Contains(x.r.Note, stakesNoClaude) && !strings.Contains(x.r.Note, quotaSkippedNote) && x.r.State == RoundDone {
 			t.OwnReviews++
 		}
 		ans := used

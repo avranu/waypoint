@@ -944,6 +944,11 @@ func TestAssessorPromptAsksForTheIDsOfAWait(t *testing.T) {
 	if !strings.Contains(p, dependencyAgeRule) {
 		t.Errorf("the assessor isn't told to wait out a dependency-age failure:\n%s", p)
 	}
+	for _, want := range []string{"without `--for`", "agent provenance", "Never ask a person to create a task on your behalf"} {
+		if !strings.Contains(p, want) {
+			t.Errorf("the assessor prompt lacks %q:\n%s", want, p)
+		}
+	}
 }
 
 // The rest's own re-run (restOver) doesn't repeat a re-run the flake gate

@@ -431,6 +431,9 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	drvEnv := make(map[string]string, len(drv.env)+1)
 	maps.Copy(drvEnv, drv.env)
 	drvEnv[runnerJobEnv] = "1"
+	if in.ReadOnly {
+		drvEnv[runnerReadJobEnv] = "1"
+	}
 	cmd.Env = append(jobEnv(os.Environ(), drvEnv, drv.keepKeys), p.jobTokenEnv(run, in)...)
 	cmd.Env = append(cmd.Env, clock.env()...)
 	if drv.stdin != "" {

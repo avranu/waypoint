@@ -164,6 +164,7 @@ func TestPullRequestHistory(t *testing.T) {
 	}
 	for q, n := range map[PRQuery]int{
 		{Repo: "ME/app"}: 1, {Repo: "me/other"}: 0, {Agent: "opus"}: 1, {Agent: "claude code"}: 1, {Agent: "codex"}: 0, {State: "open"}: 0, {State: "merged"}: 1, {Text: "#12"}: 1, {Text: "nothing"}: 0,
+		{Head: "search"}: 1, {Head: "other"}: 0, {Head: "search", State: "open"}: 0,
 	} {
 		l, err := pe.s.ListPullRequests(pe.ctx, pe.admin, q)
 		if err != nil || len(l.Pulls) != n {
@@ -194,6 +195,16 @@ func TestPullRequestHistory(t *testing.T) {
 	}
 	if _, err := pe.s.GetPullRequest(pe.ctx, other, rec.ID); err == nil {
 		t.Error("outsider read a pull request")
+	}
+
+	// A branch's merge stays findable past any period, so wp ship doesn't
+	// take a long-merged branch for unshipped work (WP-2259).
+	pe.setClock(pe.clockNow().AddDate(2, 0, 0))
+	if l, err := pe.s.ListPullRequests(pe.ctx, pe.admin, PRQuery{State: "merged", Days: 366}); err != nil || len(l.Pulls) != 0 {
+		t.Errorf("merged two years ago, within 366 days: %v, %v", l, err)
+	}
+	if l, err := pe.s.ListPullRequests(pe.ctx, pe.admin, PRQuery{State: "merged", Head: "search", Repo: "me/app"}); err != nil || len(l.Pulls) != 1 {
+		t.Errorf("merged two years ago, by head: %v, %v", l, err)
 	}
 }
 

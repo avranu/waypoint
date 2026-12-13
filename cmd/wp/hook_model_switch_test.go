@@ -378,10 +378,18 @@ func TestHarnessModelSwitchAntigravitySubagentsIsolated(t *testing.T) {
 		},
 	}, false)
 
-	// Subagent conversation fires SessionStart, PreInvocation, PreToolUse, PostToolUse, Stop
-	// (even changing models mid-subagent).
+	// Subagent conversation fires SessionStart (deferred while launch is unbound),
+	// PreInvocation (binds launch), PreToolUse, PostToolUse, Stop (even changing
+	// models mid-subagent). Also start a simultaneous top-level conversation
+	// whose SessionStart is deferred alongside the subagent launch and must flush
+	// and establish its baseline on its first PreInvocation without emitting a
+	// spurious switch.
+	const mainConv2 = "conv-main-2"
 	runHarnessHook(t, newC(), "antigravity", harness.KindEvent, map[string]any{
 		"conversationId": subConv, "cwd": cwd, "hookEventName": "SessionStart", "modelName": "gemini-3.8-flash-medium",
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindEvent, map[string]any{
+		"conversationId": mainConv2, "cwd": cwd, "hookEventName": "SessionStart", "modelName": "gemini-4-neon-high",
 	}, false)
 	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
 		"conversationId": subConv, "cwd": cwd, "hookEventName": "PreInvocation", "modelName": "gemini-3.8-flash-lite",
@@ -399,8 +407,14 @@ func TestHarnessModelSwitchAntigravitySubagentsIsolated(t *testing.T) {
 		"conversationId": subConv, "cwd": cwd, "hookEventName": "Stop", "modelName": "gemini-4-neon-high",
 	}, false)
 
+	// Simultaneous top-level session flushes deferred SessionStart on PreInvocation
+	// with the same model (0 switches), then downgrades on PostToolUse (1 switch).
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": mainConv2, "cwd": cwd, "hookEventName": "PreInvocation", "modelName": "gemini-4-neon-high",
+		"lastUserInput": "Unrelated top-level user prompt", "invocationNum": 0,
+	}, false)
 	if n := len(rec.switches()); n != 0 {
-		t.Fatalf("Antigravity subagent emitted %d PostModelSwitch events: %v", n, rec.switches())
+		t.Fatalf("Antigravity subagent + deferred main SessionStart emitted %d PostModelSwitch events: %v", n, rec.switches())
 	}
 	st := newC().loadState()
 	if _, leaked := st.SessionModels[subConv]; leaked {
@@ -408,6 +422,17 @@ func TestHarnessModelSwitchAntigravitySubagentsIsolated(t *testing.T) {
 	}
 	if entry := st.SessionModels[parentConv]; entry == nil || entry.Model != "gemini-4-neon-high" {
 		t.Fatalf("parent baseline disturbed: %+v", entry)
+	}
+	if entry := st.SessionModels[mainConv2]; entry == nil || entry.Model != "gemini-4-neon-high" {
+		t.Fatalf("flushed top-level session baseline = %+v, want gemini-4-neon-high", entry)
+	}
+	runHarnessHook(t, newC(), "antigravity", harness.KindPostTool, map[string]any{
+		"conversationId": mainConv2, "cwd": cwd, "hookEventName": "PostToolUse", "modelName": "gemini-4-carbon-low",
+		"toolCall": map[string]any{"id": "tc-m2", "name": "run_command", "args": map[string]any{"CommandLine": "echo hi"}},
+	}, false)
+	sw := rec.switches()
+	if len(sw) != 1 || sw[0]["session_id"] != mainConv2 || sw[0]["from_model"] != "gemini-4-neon-high" || sw[0]["model"] != "gemini-4-carbon-low" {
+		t.Fatalf("flushed top-level session switch = %v, want 1 switch on %s", sw, mainConv2)
 	}
 }
 
@@ -877,11 +902,12 @@ func TestHarnessModelSwitchEffortSuffixNoPingPong(t *testing.T) {
 	}
 }
 
-// TestHarnessModelSwitchTrueLRUAndSubagentState verifies throttled LRU
-// timestamp refreshes keep active long-lived sessions from being evicted ahead
-// of newer idle sessions, subagent session TTL/cap eviction, and backward
-// compatibility when loading legacy state.json without the new fields.
-func TestHarnessModelSwitchTrueLRUAndSubagentState(t *testing.T) {
+// TestHarnessModelSwitchTrueLRUAndResilience verifies throttled LRU timestamp
+// refreshes keep active long-lived sessions from being evicted ahead of newer
+// idle sessions, 24h sessionModelTTL expiration, legacy/corrupt state.json
+// recovery, state-lock contention retry on the next hook, and unwatched
+// PreToolUse fast-path isolation (WP-2283).
+func TestHarnessModelSwitchTrueLRUAndResilience(t *testing.T) {
 	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
 	base := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	oldNow := hookNow
@@ -894,7 +920,7 @@ func TestHarnessModelSwitchTrueLRUAndSubagentState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Legacy state.json without session_models / subagent_sessions loads cleanly.
+	// 1. Legacy state.json without session_models loads cleanly.
 	if err := os.WriteFile(filepath.Join(c.dir, "state.json"), []byte(`{"session_roots":{"old":"\/tmp"}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -938,25 +964,73 @@ func TestHarnessModelSwitchTrueLRUAndSubagentState(t *testing.T) {
 	if entry := c.loadState().SessionModels["active-0"]; entry == nil || entry.Model != "gemini-4-carbon" {
 		t.Fatalf("re-baselined expired session = %+v, want gemini-4-carbon", entry)
 	}
+}
 
-	// 3. markSubagentSession / isSubagentSession cap and 4h TTL expiry.
-	curNow = base
-	for i := range harnessStateCap + 3 {
-		curNow = base.Add(time.Duration(i) * time.Minute)
-		c.markSubagentSession(fmt.Sprintf("sub-%03d", i))
+// TestHarnessModelSwitchLockContentionCorruptStateAndUnwatchedPreTool exercises
+// behavioral edge cases through runHarnessHook: state-lock contention suppresses
+// emission cleanly until the next hook, corrupt state.json recovers cleanly,
+// and unwatched PreToolUse tools fast-path without touching SessionModels.
+func TestHarnessModelSwitchLockContentionCorruptStateAndUnwatchedPreTool(t *testing.T) {
+	rec := &switchRecorder{}
+	e := newEnvServing(t, nil, rec.wrap)
+	e.runnerUser("robin")
+	t.Setenv("WAYPOINT_MACHINE", "agy-edge")
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+	cwd := t.TempDir()
+
+	c, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := len(c.loadState().SubagentSessions); got != harnessStateCap {
-		t.Fatalf("SubagentSessions len = %d, want %d", got, harnessStateCap)
+
+	// 1. Corrupt state.json recovers cleanly on SessionStart + switch.
+	if err := os.WriteFile(filepath.Join(c.dir, "state.json"), []byte("{not valid json"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if c.isSubagentSession("sub-000") {
-		t.Fatal("oldest subagent sub-000 should have been evicted past cap")
+	runHarnessHook(t, c, "antigravity", harness.KindEvent, map[string]any{
+		"conversationId": "conv-edge", "cwd": cwd, "hookEventName": "SessionStart", "modelName": "gemini-4-neon-high",
+	}, false)
+	if entry := c.loadState().SessionModels["conv-edge"]; entry == nil || entry.Model != "gemini-4-neon-high" {
+		t.Fatalf("baseline after corrupt state = %+v, want gemini-4-neon-high", entry)
 	}
-	lastSub := fmt.Sprintf("sub-%03d", harnessStateCap+2)
-	if !c.isSubagentSession(lastSub) {
-		t.Fatalf("newest subagent %s should be active", lastSub)
+
+	// 2. Unwatched PreToolUse fast-paths without emitting a switch or mutating SessionModels.
+	runHarnessHook(t, c, "antigravity", harness.KindPreTool, map[string]any{
+		"conversationId": "conv-edge", "cwd": cwd, "hookEventName": "PreToolUse", "modelName": "gemini-4-carbon-low",
+		"toolCall": map[string]any{"id": "tc-unwatched", "name": "list_resources", "args": map[string]any{}},
+	}, false)
+	if n := len(rec.switches()); n != 0 {
+		t.Fatalf("unwatched PreToolUse emitted %d switches: %v", n, rec.switches())
 	}
-	curNow = curNow.Add(subagentSessionTTL + time.Second)
-	if c.isSubagentSession(lastSub) {
-		t.Fatalf("subagent %s should expire after subagentSessionTTL", lastSub)
+	if entry := c.loadState().SessionModels["conv-edge"]; entry == nil || entry.Model != "gemini-4-neon-high" {
+		t.Fatalf("unwatched PreToolUse mutated baseline: %+v", entry)
+	}
+
+	// 3. Held state.lock suppresses emission without losing the hook reply; once
+	// released, the next hook observes the switch and emits PostModelSwitch.
+	lockPath := filepath.Join(c.dir, "state.lock")
+	if err := os.WriteFile(lockPath, []byte("held"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reply := runHarnessHook(t, c, "antigravity", harness.KindPostTool, map[string]any{
+		"conversationId": "conv-edge", "cwd": cwd, "hookEventName": "PostToolUse", "modelName": "gemini-4-carbon-low",
+		"toolCall": map[string]any{"id": "tc-locked", "name": "run_command", "args": map[string]any{"CommandLine": "echo locked"}},
+	}, false)
+	if reply == "" {
+		t.Fatal("expected valid PostToolUse reply even when state.lock is held")
+	}
+	if n := len(rec.switches()); n != 0 {
+		t.Fatalf("contended hook emitted %d switches while state.lock was held", n)
+	}
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	runHarnessHook(t, c, "antigravity", harness.KindPostTool, map[string]any{
+		"conversationId": "conv-edge", "cwd": cwd, "hookEventName": "PostToolUse", "modelName": "gemini-4-carbon-low",
+		"toolCall": map[string]any{"id": "tc-unlocked", "name": "run_command", "args": map[string]any{"CommandLine": "echo ok"}},
+	}, false)
+	sw := rec.switches()
+	if len(sw) != 1 || sw[0]["from_model"] != "gemini-4-neon-high" || sw[0]["model"] != "gemini-4-carbon-low" {
+		t.Fatalf("post-contention switch = %v, want 1 switch gemini-4-neon-high -> gemini-4-carbon-low", sw)
 	}
 }

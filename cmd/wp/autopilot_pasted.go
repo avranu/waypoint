@@ -50,12 +50,13 @@ func (c *cli) isPastedPrompt(session, prompt string) bool {
 	if session == "" {
 		return false
 	}
-	st := c.state
-	if c.dir != "" {
-		st = c.loadState()
-	}
-	p := st.Pasted[session]
-	return p != nil && p.Sum == promptSum(prompt) && time.Since(p.At) <= pastedKeep
+	sum := promptSum(prompt)
+	var matched bool
+	c.readState(func(st *State) {
+		p := st.Pasted[session]
+		matched = p != nil && p.Sum == sum && time.Since(p.At) <= pastedKeep
+	})
+	return matched
 }
 
 // pastedPromptKey: the task autopilot pasted prompt for, when prompt, sent
@@ -64,11 +65,11 @@ func (c *cli) pastedPromptKey(session, prompt string) (string, bool) {
 	if session == "" {
 		return "", false
 	}
-	st := c.state
-	if c.dir != "" {
-		st = c.loadState()
-	}
-	if st.Pasted[session] == nil {
+	var has bool
+	c.readState(func(st *State) {
+		has = st.Pasted[session] != nil
+	})
+	if !has {
 		return "", false
 	}
 	var key string
@@ -232,23 +233,25 @@ func (c *cli) takeRunnerMessage(session, prompt string) bool {
 	if session == "" {
 		return false
 	}
-	st := c.state
-	if c.dir != "" {
-		st = c.loadState()
-	}
-	if len(st.Posted[session]) == 0 {
+	var msgs []postedMessage
+	c.readState(func(st *State) {
+		msgs = slices.Clone(st.Posted[session])
+	})
+	if len(msgs) == 0 {
 		return false
 	}
 	sum := promptSum(prompt)
 	now := time.Now()
-	// Records a hook already matched behind a busy lock are used up.
+	// Records a hook already matched behind a busy lock are used up on a local
+	// copy so the readState callback stays read-only in every mode.
+	tmp := State{Posted: map[string][]postedMessage{session: msgs}}
 	_, ts := c.pendingPostedTaken()
 	for _, t := range ts {
 		if t.Session == session {
-			usePosted(&st, session, t.Sum, now)
+			usePosted(&tmp, session, t.Sum, now)
 		}
 	}
-	if !slices.ContainsFunc(st.Posted[session], func(m postedMessage) bool {
+	if !slices.ContainsFunc(tmp.Posted[session], func(m postedMessage) bool {
 		return now.Sub(m.At) <= postedKeep && m.Sum == sum
 	}) {
 		return false

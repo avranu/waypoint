@@ -207,7 +207,7 @@ func (s *Service) RunQuotaGuard(ctx context.Context) {
 	now := s.now().UTC()
 	to := now.Truncate(time.Hour).Add(-quotaGuardLag)
 	toMS := to.UnixMilli()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT user_id FROM quota_samples WHERE span = 'seven_day' AND at >= ?`, toMS-2*24*time.Hour.Milliseconds())
+	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT user_id FROM quota_samples WHERE pool = ? AND span = 'seven_day' AND at >= ?`, QuotaPoolClaude, toMS-2*24*time.Hour.Milliseconds())
 	if err != nil {
 		s.log.WarnContext(ctx, "quota guard", "err", err)
 		return

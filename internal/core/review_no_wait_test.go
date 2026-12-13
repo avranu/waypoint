@@ -106,28 +106,48 @@ func TestReviewDoesntWaitOnBackgroundWork(t *testing.T) {
 	}
 }
 
-// The checks against a runaway still hold a review's model work, as they
-// hold the next task (WP-1363): the hourly cost, the week's and five-hour
-// ceilings; only the week's pace doesn't.
+// The checks against a runaway still hold a review's model work (hourly cost
+// and quota guard). Weekly and five-hour quota ceilings no longer block
+// off-quota audit work (WP-1380).
 func TestReviewWorkHeldByRunawayLimits(t *testing.T) {
+	a, _ := auditAPEnv(t)
+	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude", Priority: "urgent"})
+	a.finish(first.Key)
+	a.grokPR(first.ID, 7, "aaa")
+	hour := a.clockNow().UnixMilli() - a.clockNow().UnixMilli()%3_600_000
+	if _, err := a.s.db.W.Exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
+		a.admin.User.ID, hour, "box", "s", "", "claude-opus-5-5", 5_000_000); err != nil {
+		t.Fatal(err)
+	}
+	a.stopWith("Shipped as #7.")
+	id := a.step().reviewID.Int64
+	a.setClock(a.clockNow().Add(time.Second))
+	a.prompt("what did you change in the parser?")
+	a.tick(61 * time.Second)
+	if ra, _ := a.roundAuditRow(id); ra.id != 0 || len(a.jobs) != 0 {
+		t.Fatalf("model work started past hourly limit: audit %+v, jobs %d", ra, len(a.jobs))
+	}
+	a.stopWith("Here's what you asked.")
+	a.tick(61 * time.Second)
+	if ra, _ := a.roundAuditRow(id); ra.id != 0 || len(a.jobs) != 0 {
+		t.Fatalf("model work started past hourly limit after the Stop: audit %+v, jobs %d", ra, len(a.jobs))
+	}
+	if st := a.step(); st.state != StepWaiting || st.reason != PauseHourly {
+		t.Fatalf("step = %+v", st)
+	}
+
+	// Off-quota audit work proceeds despite week_max and five_hour ceilings.
 	for _, c := range []struct {
-		name, reason string
-		set          func(a *apEnv)
+		name string
+		set  func(a *apEnv)
 	}{
-		{"hourly", PauseHourly, func(a *apEnv) {
-			hour := a.clockNow().UnixMilli() - a.clockNow().UnixMilli()%3_600_000
-			if _, err := a.s.db.W.Exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
-				a.admin.User.ID, hour, "box", "s", "", "claude-opus-5-5", 5_000_000); err != nil {
-				t.Fatal(err)
-			}
-		}},
-		{"week max", PauseWeekMax, func(a *apEnv) {
+		{"week max", func(a *apEnv) {
 			if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
 				a.admin.User.ID, a.clockNow().UnixMilli(), "seven_day", 99.0, a.clockNow().Add(3*24*time.Hour).UnixMilli(), "box"); err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{"five hours", PauseFiveHour, func(a *apEnv) {
+		{"five hours", func(a *apEnv) {
 			if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
 				a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 99.0, a.clockNow().Add(2*time.Hour).UnixMilli(), "box"); err != nil {
 				t.Fatal(err)
@@ -142,22 +162,13 @@ func TestReviewWorkHeldByRunawayLimits(t *testing.T) {
 			c.set(a)
 			a.stopWith("Shipped as #7.")
 			id := a.step().reviewID.Int64
-			a.setClock(a.clockNow().Add(time.Second))
-			a.prompt("what did you change in the parser?")
 			a.tick(61 * time.Second)
-			if ra, _ := a.roundAuditRow(id); ra.id != 0 || len(a.jobs) != 0 {
-				t.Fatalf("model work started past the limit: audit %+v, jobs %d", ra, len(a.jobs))
-			}
-			a.stopWith("Here's what you asked.")
-			a.tick(61 * time.Second)
-			if ra, _ := a.roundAuditRow(id); ra.id != 0 || len(a.jobs) != 0 {
-				t.Fatalf("model work started past the limit after the Stop: audit %+v, jobs %d", ra, len(a.jobs))
-			}
-			if st := a.step(); st.state != StepWaiting || st.reason != c.reason {
-				t.Fatalf("step = %+v", st)
+			if ra, _ := a.roundAuditRow(id); ra.id == 0 {
+				t.Fatalf("off-quota audit did not start under %s: step %+v", c.name, a.step())
 			}
 		})
 	}
+
 	now := time.Now()
 	m := &AutopilotMeter{GuardHold: &GuardHold{Until: now.Add(time.Hour), Reason: "$105 in the last hour"},
 		WeekPercent: ptrOf(80.0), WeekEven: ptrOf(20.0), WeekResetsAt: ptrOf(now.Add(5 * 24 * time.Hour))}

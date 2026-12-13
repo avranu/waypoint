@@ -65,6 +65,10 @@ type hookEventInput struct {
 	AgentID         string          `json:"agent_id"`
 	AgentType       string          `json:"agent_type"`
 	AgentTranscript string          `json:"agent_transcript_path"` // SubagentStop
+	// What an Antigravity subagent was started as, for the SubagentStop wp
+	// makes of its last Stop (WP-2282); never on a wire payload.
+	SubagentCaller, SubagentDesc, SubagentPrompt, SubagentModel, SubagentParentModel string `json:"-"`
+	SubagentIsReview                                                                 bool   `json:"-"`
 	// What the session runs with (WP-1468). Observed in live 2.1.330 payloads
 	// for SessionStart, UserPromptSubmit, Stop and tool events; PostCompact,
 	// ConfigChange, InstructionsLoaded and PostModelSwitch and their fields are
@@ -127,16 +131,19 @@ type sessionEvent struct {
 	Repo             string           `json:"repo,omitempty"`
 	Branch           string           `json:"branch,omitempty"`
 	Worktree         bool             `json:"worktree,omitempty"`
+	Root             string           `json:"root,omitempty"` // gitFacts.Root
 	Model            string           `json:"model,omitempty"`
 	Source           string           `json:"source,omitempty"`
 	Prompt           string           `json:"prompt,omitempty"`
 	PromptWithheld   bool             `json:"prompt_withheld,omitempty"` // a typed prompt whose text --no-prompts left out
+	NonHumanPrompt   bool             `json:"non_human_prompt,omitempty"`
 	Title            string           `json:"title,omitempty"`
 	NotificationType string           `json:"notification_type,omitempty"`
 	Message          string           `json:"message,omitempty"`
 	LastMessage      string           `json:"last_message,omitempty"`
 	StopHookActive   bool             `json:"stop_hook_active,omitempty"`
 	GuardStopped     bool             `json:"guard_stopped,omitempty"`
+	ReadOnly         bool             `json:"read_only,omitempty"`
 	InputTokens      int64            `json:"input_tokens,omitempty"`
 	OutputTokens     int64            `json:"output_tokens,omitempty"`
 	Tool             string           `json:"tool,omitempty"`
@@ -363,7 +370,9 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 		}
 	}
 	if id == "" && cwd != "" {
+		c.stateMu.Lock()
 		id = c.state.sessionIn(cwd)
+		c.stateMu.Unlock()
 	}
 	if id == "" {
 		id, hcli = harnessSessionID(os.Getenv, cwd)
@@ -615,7 +624,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		switch in.HookEventName {
 		case "SessionStart", "UserPromptSubmit", "Stop", "PostCompact", "ConfigChange":
 			git = gitFactsAt(in.Cwd)
-			ev.Repo, ev.Branch, ev.Worktree = git.Repo, git.Branch, git.Worktree
+			ev.Repo, ev.Branch, ev.Worktree, ev.Root = git.Repo, git.Branch, git.Worktree, filepath.ToSlash(git.Root)
 		}
 	}
 	ev.PermissionMode, ev.Effort = in.PermissionMode, in.effortLevel()
@@ -678,6 +687,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		ev.Prompt, _, _ = redactTextCounted(ev.Prompt, []string{c.token()})
 		if noPrompts && ev.Prompt == "" && p != "" {
 			ev.PromptWithheld = true
+			ev.NonHumanPrompt = core.IsDelegatedPrompt(p)
 		}
 		ev.Title = in.SessionTitle
 	case "PostCompact":
@@ -719,6 +729,8 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			ev.Model = in.Model
 		}
 		ev.LastMessage, ev.StopHookActive = in.LastMessage, in.StopHookActive
+		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
+		ev.ReadOnly = os.Getenv(runnerReadOnlyEnv) != "" || os.Getenv(runnerReadJobEnv) != ""
 		ev.GuardStopped = c.guardStopped(in.SessionID) != ""
 		ev.InputTokens, ev.OutputTokens, ev.ContextTokens, ev.CacheTTL = sessionTotals(c, in)
 		ev.Pending = stopPending(in, []string{c.token()}, noPrompts)
@@ -727,6 +739,20 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
 		if in.HookEventName == "SubagentStop" {
 			ownReview(in, &ev, noPrompts)
+			known := []string{c.token()}
+			if ev.AgentReport != "" {
+				ev.AgentReport, _, _ = redactTextCounted(ev.AgentReport, known)
+			}
+			if ev.AgentPrompt != "" {
+				ev.AgentPrompt, _, _ = redactTextCounted(ev.AgentPrompt, known)
+			}
+			if ev.AgentDescription != "" {
+				ev.AgentDescription, _, _ = redactTextCounted(ev.AgentDescription, known)
+			}
+		} else if cliName == "antigravity" {
+			// Its agents have no definition files; the model is what the
+			// subagent's own hook or resolved parent model says (never "inherit").
+			ev.AgentModel = concreteSubagentModel(in.Model)
 		} else {
 			ev.AgentModel = c.subagentModel(in)
 		}

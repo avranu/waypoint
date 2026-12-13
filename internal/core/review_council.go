@@ -284,11 +284,16 @@ func (s *Service) councilPrimarySettings(ctx context.Context, st *stepRow, revie
 // slots open up, and performs one floor-bar retry for an elevated- or
 // high-stakes sibling that hit no_model_at_bar (WP-2067, H11, Audit #2459.2).
 //
-// Returns the names of families still deferred due to gateway concurrency cap.
+// Returns the names of families still deferred due to gateway concurrency cap,
+// or, on a pass let through a quota pause only to skip (quotaSkipOnly), every
+// family it would have launched: that pass starts no sibling from any caller,
+// and the deferral keeps the council's settlement waiting for them rather than
+// settling without them (audit 3960.2, c9416).
 func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review *roundRow, b *beforePR, primaryID, now int64) (deferred []string) {
 	if s.pipelines == nil || st == nil || review == nil || primaryID == 0 {
 		return nil
 	}
+	skipOnly := quotaSkipOnly(ctx)
 	var settled sql.NullInt64
 	if err := s.db.R.QueryRowContext(ctx, `SELECT council_settled_at FROM work_log WHERE id = ?`, review.id).Scan(&settled); err != nil || settled.Valid {
 		return nil
@@ -351,6 +356,17 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 	}
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
 
+	// A sibling is beside the round's own audit, never its last resort, so
+	// it draws on no paused Claude pool (claudeGate.beside).
+	gate := s.claudeGateFor(ctx, st)
+	filterCouncilChain := func(chain []AgentModel) ([]AgentModel, bool) {
+		chain = gate.beside(chain)
+		if len(chain) == 0 {
+			return nil, false
+		}
+		return chain, chain[0].CLI == GatewayCLI
+	}
+
 	off := false
 	for _, rawFam := range mm.Families {
 		fam := strings.ToLower(strings.TrimSpace(rawFam))
@@ -378,7 +394,8 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 				if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, floorKey).Scan(&floorID) == nil && floorID > 0 {
 					continue
 				}
-				chain, usesGW := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
+				rawChain, _ := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
+				chain, usesGW := filterCouncilChain(rawChain)
 				if len(chain) == 0 {
 					continue
 				}
@@ -390,6 +407,10 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 						deferred = append(deferred, fam)
 						continue
 					}
+				}
+				if skipOnly {
+					deferred = append(deferred, fam)
+					continue
 				}
 				in := s.buildCouncilInput(st, b, pr, floorKey, fam, chain, authorModel, reviewFloorBar, lim.reviewText(), roundCtx, !mm.ReportOpenLLMs, &off)
 				if _, rerr := s.requestRoundAudit(ctx, review, in); rerr != nil {
@@ -403,7 +424,8 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 			continue
 		}
 
-		chain, usesGW := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
+		rawChain, _ := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
+		chain, usesGW := filterCouncilChain(rawChain)
 		if len(chain) == 0 {
 			continue
 		}
@@ -433,6 +455,10 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 		bar := ""
 		if usesGW {
 			bar = stakes.barFor(reviewAuditKey)
+		}
+		if skipOnly {
+			deferred = append(deferred, fam)
+			continue
 		}
 		in := s.buildCouncilInput(st, b, pr, key, fam, chain, authorModel, bar, lim.reviewText(), roundCtx, !mm.ReportOpenLLMs, &off)
 		if _, rerr := s.requestRoundAudit(ctx, review, in); rerr != nil {
@@ -488,6 +514,7 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 		maxGW = GatewayTasksInFlight
 	}
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
+	gate := s.claudeGateFor(ctx, st)
 
 	var out []missingCouncilFamily
 	for _, rawFam := range mm.Families {
@@ -500,9 +527,16 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 		if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, key).Scan(&exID) == nil && exID > 0 {
 			continue
 		}
-		chain, usesGW := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
+		rawChain, usesGW := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
+		chain := gate.beside(rawChain)
+		claudeFiltered := len(rawChain) > 0 && len(chain) == 0
+		if len(chain) != len(rawChain) {
+			usesGW = len(chain) > 0 && chain[0].CLI == GatewayCLI
+		}
 		var reason string
 		switch {
+		case claudeFiltered:
+			reason = fmt.Sprintf("%s council audit skipped: claude quota paused (%s)", fam, gate.why)
 		case len(chain) == 0:
 			reason = fmt.Sprintf("%s council audit skipped: no runnable model target", fam)
 		case usesGW:

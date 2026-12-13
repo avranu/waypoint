@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"slices"
 	"strings"
 	"time"
@@ -37,7 +38,110 @@ func turnBoundary(ctx context.Context, t *tx, sessionID, at int64) (start int64,
 	return start, true, err
 }
 
-var wordRE = lazyre.New(`[\p{L}\p{N}]+`)
+var (
+	wordRE = lazyre.New(`[\p{L}\p{N}]+`)
+
+	// t3AgentPromptRE matches T3 Code's header for prompts sent by another
+	// agent thread rather than a human user. T3 puts it first in the prompt,
+	// or, over ACP, first inside <user_request> after its own
+	// <t3_code_instructions> block (newlines may be collapsed by excerpt).
+	// Only that position counts: a person's prompt that quotes the header on
+	// a later line is still the person's. T3 writes it, not the agent or the
+	// person, so it says who the turn is for without reading the prompt's prose.
+	t3AgentPromptRE = lazyre.New(`(?s)^(?:<t3_code_instructions>.*?</t3_code_instructions>\s*)?(?:<user_request>\s*)?\[T3 Code: the agent in T3 thread "[^"]+" sent this message, not the user\.\]`)
+
+	// reviewAgentTypeRE matches dedicated read-only reviewer agent types
+	// (e.g. `claude --agent adversarial-review`), without matching general
+	// custom coding agents passed via `--agent <name>`.
+	reviewAgentTypeRE = lazyre.New(`(?i)^(?:adversarial[- ]?(?:review(?:er)?|audit(?:or)?)|(?:read[- ]?only[- ]?)?(?:code|pr)[ -]?reviewer)$`)
+)
+
+func parsePromptEventData(detail, rawData string) (text string, nonHuman bool) {
+	if rawData != "" && rawData != "{}" {
+		var d struct {
+			Text     string `json:"text"`
+			NonHuman bool   `json:"non_human"`
+		}
+		if json.Unmarshal([]byte(rawData), &d) == nil {
+			nonHuman = d.NonHuman
+			if d.Text != "" {
+				return d.Text, nonHuman
+			}
+		}
+	}
+	return detail, nonHuman
+}
+
+// IsDelegatedPrompt reports whether a prompt carries T3 Code's header for a
+// message another agent sent, rather than one a person typed. Shared with
+// cmd/wp so --no-prompts can flag withheld prompts locally without sending
+// prompt text.
+func IsDelegatedPrompt(text string) bool {
+	p := strings.TrimSpace(pasteText(text))
+	return p != "" && t3AgentPromptRE.MatchString(p)
+}
+
+func isReviewAgentType(agentType string) bool {
+	return reviewAgentTypeRE.MatchString(strings.TrimSpace(agentType))
+}
+
+// agentStop reports whether the Stop event itself says no person reads the
+// turn it ends: a subagent's (agent_id), a reviewer agent's main session
+// (`claude --agent adversarial-review`), or a read-only runner job's. The
+// harness or the runner writes each of these. nonHumanTurn and
+// recordTaskSummary both start from it.
+func agentStop(ev *HookEvent) bool {
+	return ev != nil && (ev.AgentID != "" || isReviewAgentType(ev.AgentType) || ev.ReadOnly)
+}
+
+// nonHumanTurn reports whether this Stop ends a turn nobody but an agent is
+// reading: a subagent's, a reviewer agent's (`claude --agent
+// adversarial-review`), a read-only runner job's, or one another agent
+// delegated through T3 Code. Each is told by a signal the harness, runner or
+// T3 writes; the prose of the prompt, title or closing message decides
+// nothing here. A runner job that may write is not one: nobody can type into
+// it, so a request is how it asks. Nor is autopilot's review prompt: it is
+// typed into the task's own coding session, which fixes what it finds, often
+// unattended, so its questions and asks file as any turn's.
+func (s *Service) nonHumanTurn(ctx context.Context, t *tx, x *AgentSession, ev *HookEvent, at int64) (bool, error) {
+	if agentStop(ev) {
+		return true, nil
+	}
+	// No LIMIT: a delegated thread woken by many task notifications still
+	// reaches the prompt that started it. The timeline's trim
+	// (sessionEventsKept) bounds the scan, and it stops at the first prompt
+	// that isn't the harness's.
+	rows, err := t.QueryContext(ctx, `SELECT detail, typed_kind, data FROM session_events WHERE session_id = ? AND kind = 'prompt' AND created_at <= ? ORDER BY created_at DESC, id DESC`, x.ID, at)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = rows.Close() }()
+	sawPrompt := false
+	for rows.Next() {
+		var detail, typed, rawData string
+		if err := rows.Scan(&detail, &typed, &rawData); err != nil {
+			return false, err
+		}
+		sawPrompt = true
+		text, nonHuman := parsePromptEventData(detail, rawData)
+		if typed == TypedKeepWarm || typed == TypedCompact || typed == TypedExit || isHarnessPrompt(pasteText(text)) {
+			continue
+		}
+		return nonHuman || IsDelegatedPrompt(text), nil
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	// Every prompt was trimmed from the timeline: last_prompt holds the
+	// newest one, which is the turn's. When harness prompts are left, the
+	// newest of them is what last_prompt holds (every prompt with text sets
+	// it), so it can't recover the trimmed one: the turn counts as the
+	// person's and its question files, the side a person can dismiss.
+	if sawPrompt {
+		return false, nil
+	}
+	return IsDelegatedPrompt(x.LastPrompt), nil
+}
 
 // similarTitles: the same question, restated (token Jaccard >= 0.6).
 func similarTitles(a, b string) bool {
@@ -59,15 +163,24 @@ func similarTitles(a, b string) bool {
 	return union > 0 && float64(inter)/float64(union) >= 0.6
 }
 
-// autoFileQuestion files the question msg ends on, unless the agent asked
-// something in this turn already (a request of its own, or AskUserQuestion),
-// an earlier Stop of the turn did, or the session has the same question open
-// or decided (or expired) within a day: agents restate what is still open
-// every turn.
-func (s *Service) autoFileQuestion(ctx context.Context, t *tx, actor *Actor, x *AgentSession, msg string, at int64) error {
+// autoFileQuestion files the question msg ends on, unless the turn belongs to
+// a subagent, read-only runner job, or review session, the agent
+// asked something in this turn already (a request of its own, or
+// AskUserQuestion), an earlier Stop of the turn did, or the session has the
+// same question open or decided (or expired) within a day: agents restate what
+// is still open every turn.
+func (s *Service) autoFileQuestion(ctx context.Context, t *tx, actor *Actor, x *AgentSession, ev *HookEvent, at int64) error {
+	msg := ""
+	if ev != nil {
+		msg = ev.LastMessage
+	}
 	title, ok := trailingQuestion(msg)
 	if !ok {
 		return nil
+	}
+	skip, err := s.nonHumanTurn(ctx, t, x, ev, at)
+	if err != nil || skip {
+		return err
 	}
 	start, exclusive, err := turnBoundary(ctx, t, x.ID, at)
 	if err != nil {

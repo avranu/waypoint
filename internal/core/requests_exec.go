@@ -30,6 +30,11 @@ func (s *Service) runnerOnMachine(ctx context.Context, ownerID int64, machine st
 	if err != nil {
 		return nil
 	}
+	return runnerNamed(all, machine)
+}
+
+// runnerNamed is the runner called machine in all, an online one first.
+func runnerNamed(all []*Runner, machine string) *Runner {
 	var found *Runner
 	for _, r := range all {
 		if strings.EqualFold(r.Name, machine) && (found == nil || r.Online && !found.Online) {
@@ -403,7 +408,7 @@ func (s *Service) RunCell(ctx context.Context, actor *Actor, ref string, n int, 
 		return nil, invalid("a command can be at most 8000 characters")
 	}
 	var runID int64
-	var dir, machine string
+	var dir, machine, repo string
 	err = s.write(ctx, actor, func(t *tx) error {
 		r, err := s.loadRequestsTx(ctx, t, actor, id)
 		if err != nil {
@@ -434,8 +439,12 @@ func (s *Service) RunCell(ctx context.Context, actor *Actor, ref string, n int, 
 		if command == "" {
 			command = orig
 		}
-		if dir == "" && r.sessionID.Valid {
-			_ = t.QueryRowContext(ctx, `SELECT cwd FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&dir)
+		if r.sessionID.Valid {
+			var cwd string
+			_ = t.QueryRowContext(ctx, `SELECT cwd, repo FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&cwd, &repo)
+			if dir == "" {
+				dir = cwd
+			}
 		}
 		res, err := t.ExecContext(ctx, `INSERT INTO request_cell_runs(cell_id, command, state, run_by, created_at) VALUES (?,?,'queued',?,?)`, cellID, command, actor.ID(), s.nowMS())
 		if err != nil {
@@ -447,11 +456,17 @@ func (s *Service) RunCell(ctx context.Context, actor *Actor, ref string, n int, 
 	if err != nil {
 		return nil, err
 	}
-	in := CommandJob{Command: command, Dir: dir}
-	b, _ := json.Marshal(in)
-	job, err := enqueueRunnerJob(ctx, s, actor, RunnerJobInput{Kind: JobCommand, OwnerID: actor.ID(), Label: machine, Input: b, Source: "request_cell", SourceID: runID})
+	var job *RunnerJob
+	var msg string
+	if dir, err = s.commandDir(ctx, actor.ID(), machine, dir, repo); err != nil {
+		msg = "Couldn't choose where to run it: " + err.Error()
+	} else {
+		b, _ := json.Marshal(CommandJob{Command: command, Dir: dir})
+		if job, err = enqueueRunnerJob(ctx, s, actor, RunnerJobInput{Kind: JobCommand, OwnerID: actor.ID(), Label: machine, Input: b, Source: "request_cell", SourceID: runID}); err != nil {
+			msg = "The runner couldn't take the job: " + err.Error()
+		}
+	}
 	if err != nil {
-		msg := "The runner couldn't take the job: " + err.Error()
 		if errors.Is(err, ErrNoRunner) {
 			msg = noRunnerMessage(cmp(machine, "that machine"), false)
 		}

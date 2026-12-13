@@ -263,7 +263,7 @@ wp project show takes the project as an argument.
 // commands that take several at once, saving calls (WP-221).
 var commonSyntax = []string{
 	`wp next [KEY] (read whole, no | head) · wp ship [KEY] -m "SUMMARY" [--review|--skip-review WHY] [--check CMD] [--summary REPLY]`,
-	`wp ls [WORDS] [-s S] [--parent KEY] [--any-status] [-n N] [-A] · wp new [bug|story|subtask] "TITLE" -d "TEXT" [-f FILE] [--parent KEY] [--blocks KEY] [--follows KEY] [--for claude|none] [--priority P]`,
+	`wp ls [WORDS] [-s S] [--parent KEY] [--any-status] [-n N] [-A] · wp new [bug|story|subtask] "TITLE" -d "TEXT" [-f FILE] [--parent KEY] [--blocks KEY] [--follows KEY] [--priority P]`,
 	`wp show CODE... [-p PROJECT] (KEY, R-N, ADRn, PLn, #N, AUDIT.N) · wp comment KEY "TEXT" · wp edit KEY... [--status S] [--title T] [-m COMMENT]`,
 	`wp pr show|check|log|todo N... · wp pr wait N · wp pr merge N... --when-ready`,
 	`wp pr ack ID... --accept|--reject|--fixed -m WHY · wp pr fixed ID... · wp pr dismiss ID... -m NOTE [--evidence TEXT] · wp pr reply ID -m TEXT`,

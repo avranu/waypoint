@@ -126,6 +126,9 @@ func (s *Service) evalShipDeterministic(ctx context.Context, actor *Actor, proje
 		return nil, fmt.Errorf("read test evidence for pre-ship gate: %w", err)
 	}
 	detIn.TestEvidence = ev
+	if actor.Automation == nil && actor.RunnerJob == 0 && actor.Scope == nil {
+		detIn.TranscriptTDD = s.shipTranscriptTDDSnapshot(ctx, actor, issueID)
+	}
 
 	rep := pipeline.EvalDeterministic(cfg, detIn)
 
@@ -138,7 +141,10 @@ func (s *Service) evalShipDeterministic(ctx context.Context, actor *Actor, proje
 		}
 		recs := make([]pipeline.CheckRunRecord, 0, len(rep.Results))
 		for _, r := range rep.Results {
-			if r.Verdict == pipeline.VerdictSkipped {
+			// A transcript TDD skip is kept (why the gate could not judge
+			// the run is worth seeing) unless the check is off, which is no
+			// skip of a run (audit 4091.15, PR #756 c9689).
+			if r.Verdict == pipeline.VerdictSkipped && (r.Check != "tdd_transcript" || r.Mode == pipeline.ModeOff) {
 				continue
 			}
 			recs = append(recs, pipeline.CheckRunRecord{

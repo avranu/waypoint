@@ -75,6 +75,8 @@ export interface UsageRefusals {
 }
 
 export interface QuotaWindow {
+  pool?: string
+  pool_label?: string
   span: 'five_hour' | 'seven_day'
   label: string
   seconds: number

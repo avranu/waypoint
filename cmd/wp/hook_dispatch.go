@@ -192,6 +192,25 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		var slashRep harness.Reply
 		var modelPost func()
 		if in.HookEventName == harness.EventSessionStart {
+			// A subagent's conversation is no session of its own: it is reported on
+			// its parent's (WP-2282), and its instructions come with that SubagentStart.
+			// Because Antigravity fires SessionStart before the subagent's first
+			// PreInvocation can bind it, defer SessionStart while an unbound
+			// invoke_subagent launch is in flight and flush it on PreInvocation if
+			// the conversation turns out to be a new top-level session.
+			if adapter.Name() == "antigravity" {
+				if c.isKnownAntigravitySubagent(in) {
+					writeAdapterReply(stdout, adapter, harness.Reply{Event: harness.EventSessionStart, RawEvent: in.RawEvent})
+					return
+				}
+				if c.hasPendingSubagentLaunch() {
+					c.clearHarnessPrompt(in.SessionID)
+					c.clearHarnessContinuation(in.SessionID)
+					c.savePendingSessionStart(in)
+					writeAdapterReply(stdout, adapter, harness.Reply{Event: harness.EventSessionStart, RawEvent: in.RawEvent})
+					return
+				}
+			}
 			if filepath.IsAbs(in.Cwd) {
 				c.rememberSessionRoot(in.SessionID, in.Cwd)
 			}
@@ -219,7 +238,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			if filepath.IsAbs(in.Cwd) {
 				c.rememberSessionRoot(in.SessionID, in.Cwd)
 			}
-			modelPost = c.observeHarnessHookModel(adapter, in, caps, true, noPrompts)
+			modelPost = c.deferHarnessModelObservation(adapter, in, caps, true, noPrompts)
 			// Do not mistake a Stop-hook continuation prompt (re-injected by
 			// Gemini CLI or Codex) for a human typing a new prompt.
 			if c.consumeMatchingContinuation(in.SessionID, promptDigest(in.Prompt)) {
@@ -288,18 +307,73 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		}
 		// A subagent's first prompt was written by the model that started it:
 		// no /wp command in it runs, it isn't a person's prompt, and later
-		// invocations in the same subagent turn must not fetch the parent's
-		// bundle either.
-		isSubagent := pHash != "" && c.isSubagentPrompt(pHash)
-		if isSubagent {
-			c.markSubagentSession(in.SessionID)
-		} else if modelPost := c.observeHarnessHookModel(adapter, in, caps, true, noPrompts); modelPost != nil {
-			postFns = append(postFns, modelPost)
+		// invocations in the same subagent turn (or follow-up turns sent via
+		// send_message) must not fetch the parent's bundle or register a
+		// top-level session either.
+		var subLaunch *subagentLaunch
+		if adapter.Name() == "antigravity" {
+			subLaunch = c.subagentOf(in.SessionID)
 		}
-		if isNewPrompt && isSubagent {
-			c.clearHarnessContinuation(in.SessionID)
-			c.rememberHarnessTurn(in.SessionID, pHash, ev)
-			isNewPrompt = false
+		isSubagent := (pHash != "" && c.isSubagentPrompt(pHash)) || subLaunch != nil
+		// Fall back to conversation_summaries.db once on a new turn's first
+		// invocation so a subagent not tracked in state (e.g. spawned outside
+		// invoke_subagent or after a lock timeout) never creates a phantom
+		// top-level session.
+		if !isSubagent && adapter.Name() == "antigravity" && isNewPrompt && ev.InvocationNum == 0 {
+			if antigravityParentOf(in.SessionID, in.TranscriptPath) != "" {
+				isSubagent = true
+			}
+		}
+		if isSubagent {
+			c.clearPendingSessionStart(in.SessionID)
+			c.clearHarnessModel(in.SessionID)
+		}
+		if isSubagent && (isNewPrompt || (subLaunch == nil && pHash != "")) {
+			if isNewPrompt {
+				c.clearHarnessContinuation(in.SessionID)
+				c.rememberHarnessTurn(in.SessionID, pHash, ev)
+				isNewPrompt = false
+			}
+			// Antigravity has no SubagentStart hook: this first call (or a
+			// resumed turn after Stop, or a retry after a lock timeout) is it.
+			// The parent session gets the event, and the subagent the agent
+			// instructions the server answers with (ADR146).
+			if l := c.bindSubagent(in.SessionID, pHash, in.Prompt, in.TranscriptPath, noPrompts); l != nil {
+				if text := subagentStarted(c, in, l, noPrompts); text != "" {
+					parts = append(parts, truncateUTF8(text, maxSessionContext))
+				}
+			}
+		}
+		// Flush any deferred SessionStart on any non-subagent PreInvocation
+		// (even when isNewPrompt is false) so startup registration and context
+		// are never lost.
+		var flushedSessionCtx string
+		if !isSubagent && adapter.Name() == "antigravity" {
+			if pending := c.takePendingSessionStart(in.SessionID); pending != nil {
+				if pending.Cwd == "" {
+					pending.Cwd = in.Cwd
+				}
+				if pending.Model == "" {
+					pending.Model = in.Model
+				}
+				if pending.TranscriptPath == "" {
+					pending.TranscriptPath = in.TranscriptPath
+				}
+				if filepath.IsAbs(pending.Cwd) {
+					c.rememberSessionRoot(pending.SessionID, pending.Cwd)
+				}
+				c.baselineHarnessHookModel(adapter, *pending)
+				ssRep, ssPost := evalHookEvent(c, *pending, noPrompts)
+				if ssPost != nil {
+					postFns = append(postFns, ssPost)
+				}
+				flushedSessionCtx = ssRep.Context
+			}
+		}
+		if !isSubagent {
+			if modelPost := c.deferHarnessModelObservation(adapter, in, caps, true, noPrompts); modelPost != nil {
+				postFns = append(postFns, modelPost)
+			}
 		}
 		if isNewPrompt {
 			// The pending continuation is dropped only once this prompt
@@ -310,6 +384,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			promptIn.HookEventName = harness.EventUserPromptSubmit
 			slashRep := evalHookSlash(c, promptIn)
 			if slashRep.StopTurn {
+				if flushedSessionCtx != "" {
+					c.addDeferredHookNote(in.SessionID, flushedSessionCtx)
+				}
 				c.markHarnessTurnEnded(in.SessionID)
 				slashRep.Event = harness.EventPreInvocation
 				writeAdapterReply(stdout, adapter, slashRep)
@@ -322,10 +399,10 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				postFns = append(postFns, evPost)
 			}
 			if evRep.StopTurn {
-				// Preserve any /wp btw/exe note consumed by evalHookSlash so it
-				// is not lost when evalHookEvent stops the turn.
-				if slashRep.Context != "" {
-					c.addDeferredHookNote(in.SessionID, slashRep.Context)
+				// Preserve any flushed SessionStart context and /wp btw/exe
+				// note consumed by evalHookSlash when evalHookEvent stops the turn.
+				if keep := joinParts(flushedSessionCtx, slashRep.Context); keep != "" {
+					c.addDeferredHookNote(in.SessionID, keep)
 				}
 				c.markHarnessTurnEnded(in.SessionID)
 				evRep.Event = harness.EventPreInvocation
@@ -335,14 +412,22 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			}
 			c.clearHarnessContinuation(in.SessionID)
 			c.rememberHarnessTurn(in.SessionID, pHash, ev)
+			if flushedSessionCtx != "" {
+				parts = append(parts, flushedSessionCtx)
+			}
 			if slashRep.Context != "" {
 				parts = append(parts, slashRep.Context)
 			}
 			if evRep.Context != "" {
 				parts = append(parts, evRep.Context)
 			}
-		} else if !isContinuation && in.SessionID != "" && pHash != "" {
-			c.advanceHarnessTurn(in.SessionID, ev)
+		} else {
+			if flushedSessionCtx != "" {
+				parts = append(parts, flushedSessionCtx)
+			}
+			if !isContinuation && in.SessionID != "" && pHash != "" {
+				c.advanceHarnessTurn(in.SessionID, ev)
+			}
 		}
 		if deferred := c.takeDeferredHookNotes(in.SessionID); deferred != "" {
 			parts = append(parts, deferred)
@@ -393,14 +478,24 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		}
 		var notes []string
 		var postFns []func()
-
-		if adapter.Name() == "antigravity" && ev.RawToolName == "invoke_subagent" {
-			c.noteSubagentPrompts(harness.AntigravitySubagentPrompts(ev.RawToolInput))
+		// Attribute an Antigravity subagent's tool calls to its root parent
+		// session (with AgentID = subagent conversation ID), matching Claude
+		// Code's contract so unattended guards, AskUserQuestion, and nested
+		// invoke_subagent calls inherit the top-level session boundary.
+		toolIn := in
+		var callerLaunch *subagentLaunch
+		if adapter.Name() == "antigravity" {
+			if l := c.subagentOf(in.SessionID); l != nil && l.Parent != "" {
+				callerLaunch = l
+				toolIn.SessionID = c.subagentRootParent(l.Parent)
+				toolIn.AgentID = in.SessionID
+			}
 		}
-		if modelPost := c.observeHarnessHookModel(adapter, in, caps, false, noPrompts); modelPost != nil {
+		if modelPost := c.deferHarnessModelObservation(adapter, toolIn, caps, false, noPrompts); modelPost != nil {
 			postFns = append(postFns, modelPost)
 		}
-		guardRep, guardPost := evalHookGuard(c, in)
+
+		guardRep, guardPost := evalHookGuard(c, toolIn)
 		if guardPost != nil {
 			postFns = append(postFns, guardPost)
 		}
@@ -416,7 +511,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		}
 
 		if in.ToolName == harness.ToolAgent || in.ToolName == harness.ToolTask {
-			gateRep := evalHookGate(c, in)
+			gateRep := evalHookGate(c, toolIn)
 			if gateRep.Decision == "deny" {
 				gateRep.Event = harness.EventPreToolUse
 				gateRep.RawEvent = in.RawEvent
@@ -429,8 +524,22 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			}
 		}
 
+		// Record invoke_subagent launches only after guard and gate allow the
+		// tool call, so a denied launch never leaks unbound entries or defers
+		// subsequent top-level SessionStarts.
+		if adapter.Name() == "antigravity" && strings.EqualFold(strings.TrimSpace(ev.RawToolName), "invoke_subagent") {
+			parentModel := concreteSubagentModel(in.Model)
+			if parentModel == "" {
+				parentModel, _ = harnessSessionModel("antigravity", in.SessionID, in.TranscriptPath)
+			}
+			if parentModel == "" && callerLaunch != nil {
+				parentModel = resolveAntigravitySubagentModel("", callerLaunch.Model, callerLaunch.ParentModel, callerLaunch.Parent)
+			}
+			c.noteSubagentLaunches(toolIn.SessionID, in.SessionID, parentModel, harness.AntigravitySubagentLaunches(ev.RawToolInput))
+		}
+
 		if in.ToolName == harness.ToolBash || in.ToolName == harness.ToolRead || in.ToolName == harness.ToolMonitor {
-			nudgeRep, nudgePost := evalHookNudge(c, in)
+			nudgeRep, nudgePost := evalHookNudge(c, toolIn)
 			if nudgePost != nil {
 				postFns = append(postFns, nudgePost)
 			}
@@ -443,7 +552,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		}
 
 		if in.ToolName == harness.ToolAskUserQuestion {
-			_, evPost := evalHookEvent(c, in, noPrompts)
+			_, evPost := evalHookEvent(c, toolIn, noPrompts)
 			if evPost != nil {
 				postFns = append(postFns, evPost)
 			}
@@ -464,15 +573,22 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		if caps.DeferredContextHook {
 			c.touchHarnessPrompt(in.SessionID)
 		}
+		toolIn := in
+		if adapter.Name() == "antigravity" {
+			if l := c.subagentOf(in.SessionID); l != nil && l.Parent != "" {
+				toolIn.SessionID = c.subagentRootParent(l.Parent)
+				toolIn.AgentID = in.SessionID
+			}
+		}
 		var postFns []func()
-		if modelPost := c.observeHarnessHookModel(adapter, in, caps, false, noPrompts); modelPost != nil {
+		if modelPost := c.deferHarnessModelObservation(adapter, toolIn, caps, false, noPrompts); modelPost != nil {
 			postFns = append(postFns, modelPost)
 		}
 		if in.ToolName == harness.ToolRead {
-			c.keepScreenshot(in)
+			c.keepScreenshot(toolIn)
 		}
-		if in.ToolName == harness.ToolAskUserQuestion || (in.ToolName == harness.ToolBash && c.watching(in.SessionID)) {
-			_, evPost := evalHookEvent(c, in, noPrompts)
+		if in.ToolName == harness.ToolAskUserQuestion || (in.ToolName == harness.ToolBash && c.watching(toolIn.SessionID)) {
+			_, evPost := evalHookEvent(c, toolIn, noPrompts)
 			if evPost != nil {
 				postFns = append(postFns, evPost)
 			}
@@ -487,7 +603,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		// PostToolContext directly; DeferredContextHook harnesses (Antigravity)
 		// fetch and ack directly on PreInvocation right before the model call,
 		// avoiding DeferredNotes eviction or DeferredStop drops.
-		burnRep, burnPost, burnAck := evalHookBurnOpts(c, in, burnHookOpts{bundle: caps.PostToolContext, extraContextLen: extraLen})
+		burnRep, burnPost, burnAck := evalHookBurnOpts(c, toolIn, burnHookOpts{bundle: caps.PostToolContext, extraContextLen: extraLen})
 		if burnPost != nil {
 			postFns = append(postFns, burnPost)
 		}
@@ -506,7 +622,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			notes = append(notes, burnRep.Context)
 		}
 
-		waitRep, waitAck := evalHookWaitOpts(c, in, caps.PostToolContext)
+		waitRep, waitAck := evalHookWaitOpts(c, toolIn, caps.PostToolContext)
 		if waitRep.Context != "" {
 			notes = append(notes, waitRep.Context)
 		}
@@ -543,6 +659,13 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		runPostWrite(postFns...)
 
 	case harness.KindStop:
+		if adapter.Name() == "antigravity" && (c.subagentOf(in.SessionID) != nil || antigravityParentOf(in.SessionID, in.TranscriptPath) != "") {
+			subagentStopped(c, adapter, in, ev, stdout, noPrompts)
+			return
+		}
+		if adapter.Name() == "antigravity" {
+			c.clearPendingSessionStart(in.SessionID)
+		}
 		// The event and the reply come first, the usage report after: it
 		// makes requests of its own, and a slow server must not cost the
 		// turn's end or its continuation (Audit 2460.13, 2501.6).
@@ -559,7 +682,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				bgArmed = c.setBackgroundContinuation(in.SessionID, h)
 			}
 		}
-		modelPost := c.observeHarnessHookModel(adapter, in, caps, true, noPrompts)
+		modelPost := c.deferHarnessModelObservation(adapter, in, caps, true, noPrompts)
 		rep, post := evalHookEvent(c, in, noPrompts)
 		// The turn is over: a stop wp ship left for it has nothing to end.
 		_ = c.takeDeferredStop(in.SessionID)

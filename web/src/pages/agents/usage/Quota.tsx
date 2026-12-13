@@ -15,21 +15,28 @@ export function QuotaSection({
   /** When any machine last reported the status line. */
   statusAge: string | null
 }) {
-  const week = windows.find((w) => w.span === 'seven_day')
+  const byPool = new Map<string, { label: string; windows: QuotaWindow[] }>()
+  for (const w of windows) {
+    const key = w.pool || 'claude'
+    const label = w.pool_label || (key === 'claude' ? 'Claude Code' : key)
+    const entry = byPool.get(key)
+    if (entry) entry.windows.push(w)
+    else byPool.set(key, { label, windows: [w] })
+  }
+  const pools = [...byPool.entries()]
   return (
     <Section
       title="Quota"
       helpId="usage:quota"
       help={
         <p>
-          The subscription’s limits as Claude Code’s status line reports them (Pro and Max plans):
-          the share of each window used, and when it resets. <b>Pace</b> carries the recent rate
-          from what is used now to the end of the window: for the week, each day counts half as much
-          as the one after it, and the week before counts too; for five hours, each hour. If the
-          quota is reset inside a window, even pace starts again from the reset, and what was used
-          before it still informs the rate. It is a projection, not a promise: a quiet weekend moves
-          it. Nothing here calls Anthropic; <code>wp statusline</code> passes on what Claude Code
-          already shows you.
+          Subscription limits as reported by Claude Code’s status line and Antigravity (
+          <code>agy usage</code>): the share of each window used, and when it resets. <b>Pace</b>{' '}
+          carries the recent rate from what is used now to the end of the window: for the week, each
+          day counts half as much as the one after it, and the week before counts too; for five
+          hours, each hour. If the quota is reset inside a window, even pace starts again from the
+          reset, and what was used before it still informs the rate. It is a projection, not a
+          promise: a quiet weekend moves it.
         </p>
       }
       actions={
@@ -38,13 +45,25 @@ export function QuotaSection({
         )
       }
     >
-      <div className="grid gap-x-6 gap-y-4 p-4 md:grid-cols-2">
-        {windows.map((w) => (
-          <Gauge key={w.span} w={w} />
-        ))}
-      </div>
-      {week && week.status !== 'reset' && <WeekChart w={week} />}
-      {week && <PastWindows w={week} />}
+      {pools.map(([poolKey, group], idx) => {
+        const week = group.windows.find((w) => w.span === 'seven_day')
+        return (
+          <div key={poolKey} className={clsx(idx > 0 && 'border-t border-line')}>
+            {pools.length > 1 && (
+              <div className="border-b border-line/60 bg-sunken/30 px-4 py-2 text-xs font-semibold text-muted">
+                {group.label}
+              </div>
+            )}
+            <div className="grid gap-x-6 gap-y-4 p-4 md:grid-cols-2">
+              {group.windows.map((w) => (
+                <Gauge key={`${poolKey}:${w.span}`} w={w} />
+              ))}
+            </div>
+            {week && week.status !== 'reset' && <WeekChart w={week} />}
+            {week && <PastWindows w={week} />}
+          </div>
+        )
+      })}
     </Section>
   )
 }

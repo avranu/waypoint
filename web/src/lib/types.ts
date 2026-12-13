@@ -1263,6 +1263,8 @@ export interface ProjectRepo {
   gate_severity: 'critical' | 'high' | 'medium' | 'low'
   /** Waypoint deletes the repo's merged branches on the forge (a daily sweep) */
   delete_merged_branches: boolean
+  /** Skip Claude fallback adversarial review when quota is nearing exhaustion and queue a retro review (WP-1081) */
+  skip_review_on_low_quota: boolean
   /** Merge automatically: every open, non-draft pull request is armed to merge when ready */
   auto_merge: boolean
   /**

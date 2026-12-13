@@ -31,6 +31,10 @@ type subagentMeta struct {
 // ownReview fills a SubagentStop's review fields when the subagent was an
 // adversarial review; otherwise it leaves them empty and nothing is kept.
 func ownReview(in hookEventInput, ev *sessionEvent, noPrompts bool) {
+	if in.Harness == "antigravity" {
+		antigravityOwnReview(in, ev, noPrompts)
+		return
+	}
 	transcript := subagentTranscript(in)
 	var meta subagentMeta
 	if transcript != "" {

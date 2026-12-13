@@ -135,13 +135,17 @@ type HookEvent struct {
 	Repo      string `json:"repo,omitempty"`
 	Branch    string `json:"branch,omitempty"`
 	Worktree  bool   `json:"worktree,omitempty"`
+	Root      string `json:"root,omitempty"` // the repository's main checkout, from git's common dir; "" in a bare clone's worktree, as a runner job's is (WP-2279)
 	Model     string `json:"model,omitempty"`
 	Source    string `json:"source,omitempty"` // SessionStart: startup, resume, clear, compact
 
 	Prompt string `json:"prompt,omitempty"` // UserPromptSubmit (omitted with --no-prompts)
 	// PromptWithheld: a typed prompt whose text the CLI left out (--no-prompts).
 	// It is recorded as a prompt with no text and counted (WP-1470).
-	PromptWithheld bool   `json:"prompt_withheld,omitempty"`
+	PromptWithheld bool `json:"prompt_withheld,omitempty"`
+	// NonHumanPrompt: UserPromptSubmit under --no-prompts whose withheld text
+	// carried T3 Code's delegated-agent header (core.IsDelegatedPrompt).
+	NonHumanPrompt bool   `json:"non_human_prompt,omitempty"`
 	Title          string `json:"title,omitempty"`
 
 	NotificationType string `json:"notification_type,omitempty"`
@@ -150,6 +154,7 @@ type HookEvent struct {
 	LastMessage    string `json:"last_message,omitempty"` // Stop: the agent's final message
 	StopHookActive bool   `json:"stop_hook_active,omitempty"`
 	GuardStopped   bool   `json:"guard_stopped,omitempty"` // Stop: client quota-guard holds the session stopped until a person types
+	ReadOnly       bool   `json:"read_only,omitempty"`     // Stop: read-only runner job
 	InputTokens    int64  `json:"input_tokens,omitempty"`  // running totals for the session
 	OutputTokens   int64  `json:"output_tokens,omitempty"`
 
@@ -1482,6 +1487,15 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		sets, args = append(sets, "worktree = ?"), append(args, boolInt(ev.Worktree))
 		x.Worktree = ev.Worktree
 	}
+	// The root goes with the repository: both come only with the git facts
+	// some events carry (WP-2279).
+	if ev.Repo != "" {
+		root, ok := cleanDir(ev.Root)
+		if !ok {
+			root = ""
+		}
+		sets, args = append(sets, "root = ?"), append(args, root)
+	}
 	// Only a brand-new session's SessionStart, a downgrade to a weaker model,
 	// PostModelSwitch, or the first model observed on a non-Claude harness
 	// (Antigravity, Gemini CLI, Codex — whose SessionStart may omit model or
@@ -1715,7 +1729,11 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 			}
 		}
 		if ev.Prompt == "" && ev.PromptWithheld {
-			if err := s.sessionTimeline(ctx, t, x.ID, at, "prompt", "", 0, "", "", PromptWithheldLine, x.projectID, map[string]any{"withheld": true}); err != nil {
+			data := map[string]any{"withheld": true}
+			if ev.NonHumanPrompt {
+				data["non_human"] = true
+			}
+			if err := s.sessionTimeline(ctx, t, x.ID, at, "prompt", "", 0, "", "", PromptWithheldLine, x.projectID, data); err != nil {
 				return err
 			}
 			if err := s.addDrop(ctx, t, actor, cmp(x.Machine, "unknown"), DropPromptTextWithheld, "UserPromptSubmit", 1, at); err != nil {
@@ -1820,10 +1838,10 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		if err := s.statementsAtStop(ctx, t, x, ev.LastMessage, at); err != nil {
 			s.log.WarnContext(ctx, "claim check", "session", x.ID, "err", err)
 		}
-		if err := s.autoFileQuestion(ctx, t, actor, x, ev.LastMessage, at); err != nil {
+		if err := s.autoFileQuestion(ctx, t, actor, x, ev, at); err != nil {
 			return err
 		}
-		if err := s.recordTaskSummary(ctx, t, actor, x, ev.LastMessage, at); err != nil {
+		if err := s.recordTaskSummary(ctx, t, actor, x, ev, at); err != nil {
 			s.log.WarnContext(ctx, "task summary", "session", x.ID, "err", err)
 		}
 		res, err := t.ExecContext(ctx, `DELETE FROM session_events WHERE session_id = ? AND kind != ? AND id < (SELECT id FROM session_events WHERE session_id = ? AND kind != ? ORDER BY id DESC LIMIT 1 OFFSET ?)`,

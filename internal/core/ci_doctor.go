@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -90,7 +92,7 @@ type CIBottleneck struct {
 // CIFinding is something wrong, or worth a look, and what to do about it.
 type CIFinding struct {
 	Level  string `json:"level"` // problem, warn, info
-	Kind   string `json:"kind"`  // line_stalled, front_waiting, round_long, needs_person, gave_up, armed_no_babysitter, green_unarmed_draft, main_red, main_advisories, unreliable_job, near_limit, queue_long, runners_busy, pool, host_no_progress, pool_no_progress, host_slow, job_time_limit
+	Kind   string `json:"kind"`  // line_stalled, front_waiting, round_long, needs_person, gave_up, armed_no_babysitter, green_unarmed_draft, stranded_audit, main_red, main_advisories, unreliable_job, near_limit, queue_long, runners_busy, pool, host_no_progress, pool_no_progress, host_slow, job_time_limit
 	Repo   string `json:"repo,omitempty"`
 	PR     int    `json:"pr,omitempty"`
 	Title  string `json:"title"`
@@ -327,15 +329,28 @@ type CIDoctorJob struct {
 	// else a failure that stopped its run), or with none, of its latest
 	// failure or cancel: a run whose log names what failed (WP-586).
 	LastBad int64 `json:"last_bad_run,omitempty"`
-	// Tests are the failing tests LastBad's log names, when Waypoint
-	// recognises them (the FAIL lines `wp ci log` finds).
+	// Tests are the job's failing tests: for unreliable jobs with stored test
+	// evidence, repeat-failing tests (>= 3 own failing runs in the window,
+	// most frequent first, WP-2256); for OnePR jobs whose latest own failure
+	// has stored failing rows, that failure's failing tests; otherwise, the
+	// failing tests LastBad's log names.
 	Tests []string `json:"tests,omitempty"`
+	// RepeatTests is the stored-evidence detail behind Tests for unreliable
+	// jobs: failure counts in the doctor window and any open issue in the
+	// repo's owning project that mentions the test (WP-2256).
+	RepeatTests []CIDoctorTest `json:"repeat_tests,omitempty"`
+	// Project is the key of the repo's owning project checked for open issues
+	// tracking RepeatTests.
+	Project string `json:"project,omitempty"`
 	// OnePR: every own failure of the window that would have marked it
 	// unreliable ran with this pull request's head (its own run, or merge
 	// queue stacks and batches with it): the pull request's failure, not
 	// the job's, so it isn't marked unreliable for them (WP-586).
-	OnePR    int `json:"one_pr,omitempty"`
-	lastFail failRef
+	OnePR        int `json:"one_pr,omitempty"`
+	forgeIDs     []int64
+	lastFail     failRef
+	notOwnTasks  map[doctorTaskKey]bool
+	ownFailTasks map[doctorTaskKey]bool
 	// FailedAfter counts failures that came after another job of their run
 	// failed (an aggregate of shards, a job that needs another): not its own.
 	FailedAfter   int    `json:"failed_after,omitempty"`
@@ -349,6 +364,17 @@ type CIDoctorJob struct {
 	// Recovered: it passes again, after failing (fixed, not flaky).
 	PassStreak int  `json:"pass_streak,omitempty"`
 	Recovered  bool `json:"recovered,omitempty"`
+}
+
+// CIDoctorTest is a repeat-failing test of an unreliable job from stored test
+// evidence, with its failing run count in the doctor window and any open issue
+// in the repo's owning project that mentions it (WP-2256).
+type CIDoctorTest struct {
+	Package      string `json:"package,omitempty"`
+	Name         string `json:"name"`
+	Fails        int    `json:"fails"`
+	Issue        string `json:"issue,omitempty"`
+	IssueChecked bool   `json:"issue_checked,omitempty"`
 }
 
 // CIWorkPR is an armed pull request that works on CI.
@@ -371,11 +397,11 @@ type CIWorkPR struct {
 // the longest chain (snapshot, pools, layout, lines, jobs, tests) fits in
 // Whole. A variable so the tests can shorten it.
 var ciDoctorBudgets = struct {
-	Whole, Snapshot, Pools, Layout, Lines, Mains, Jobs, Tests, Limits, CIWork, Runners, Timeouts, Drafts, Churn time.Duration
+	Whole, Snapshot, Pools, Layout, Lines, Mains, Jobs, Tests, Limits, CIWork, Runners, Timeouts, Drafts, Audits, Churn time.Duration
 }{
 	Whole: 50 * time.Second, Snapshot: 20 * time.Second, Pools: 2 * time.Second, Layout: 3 * time.Second, Lines: 10 * time.Second,
 	Mains: 5 * time.Second, Jobs: 5 * time.Second, Tests: 10 * time.Second,
-	Limits: 10 * time.Second, CIWork: 10 * time.Second, Runners: 10 * time.Second, Timeouts: 10 * time.Second, Drafts: 10 * time.Second, Churn: 10 * time.Second,
+	Limits: 10 * time.Second, CIWork: 10 * time.Second, Runners: 10 * time.Second, Timeouts: 10 * time.Second, Drafts: 10 * time.Second, Audits: 10 * time.Second, Churn: 10 * time.Second,
 }
 
 // doctorSteps times the doctor's steps and keeps what each couldn't read.
@@ -584,8 +610,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 				return firstErr(err1, err2, err3)
 			})
 			t.step(s, ctx, "tests", "the failing tests of the unreliable jobs", bud.Tests, func(c context.Context) error {
-				s.doctorTests(c, d, hist)
-				return nil
+				return s.doctorTests(c, actor, d, hist)
 			})
 		}()
 		go func() {
@@ -603,6 +628,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 	})
 	var timeoutFindings []CIFinding
 	var draftFindings []CIFinding
+	var auditFindings []CIFinding
 	var churnFindings []CIFinding
 	shown := func(c context.Context) func(int64, string) bool {
 		visible := visibleIn(c)
@@ -633,6 +659,11 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 		})
 	})
 	side(func() {
+		t.step(s, ctx, "audits", "the stranded pre-PR audits", bud.Audits, func(c context.Context) error {
+			var err error
+			auditFindings, err = s.doctorStrandedAudits(c, actor, now)
+			return err
+		})
 		t.step(s, ctx, "churn", "pull requests in review churn", bud.Churn, func(c context.Context) error {
 			var err error
 			churnFindings, err = s.doctorPRChurn(c, visibleIn(c))
@@ -650,6 +681,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 	d.Missing = t.missing
 	extra := append(timeoutFindings, runnerFindings...)
 	extra = append(extra, draftFindings...)
+	extra = append(extra, auditFindings...)
 	extra = append(extra, churnFindings...)
 	if len(t.missing) > 0 {
 		extra = append(extra, CIFinding{Level: "warn", Kind: "doctor_partial", Title: "The doctor could not read all of CI: " + strings.Join(t.missing, "; "),
@@ -1440,8 +1472,21 @@ func firstErr(errs ...error) error {
 	return nil
 }
 
-// doctorTestReads bounds the job logs one doctor call reads from the forge.
-const doctorTestReads = 4
+const (
+	// doctorTestReads bounds the job logs one doctor call reads from the forge
+	// when a job has no stored test evidence.
+	doctorTestReads = 4
+	// doctorRepeatTestMin is how many failing runs within the doctor window a
+	// test must appear in before unreliable_job names it from stored evidence
+	// (WP-2256).
+	doctorRepeatTestMin = 3
+	// doctorRepeatTestsShown bounds how many repeat-failing tests are listed in
+	// repeatTestsDetail.
+	doctorRepeatTestsShown = 3
+	// doctorTestIssueLookups bounds how many top repeat-failing tests per job
+	// are checked for open tracking issues in the repo's owning project.
+	doctorTestIssueLookups = 3
+)
 
 // jobLogReader reads the jobs of a run and a job's log.
 type jobLogReader interface {
@@ -1450,30 +1495,166 @@ type jobLogReader interface {
 }
 
 // doctorTests names the failing tests of the unreliable jobs, and of those
-// failing only with one pull request, from their latest own failure's log
-// (WP-586): read once a task, and kept.
-func (s *Service) doctorTests(ctx context.Context, d *CIDoctor, hist map[string]*ciRepoData) {
-	if cl, ok := s.Forges.(jobLogReader); ok {
-		s.readDoctorTests(ctx, cl, d, hist)
+// failing only with one pull request: from stored test evidence when the job
+// has any (WP-2256), falling back to the latest own failure's log otherwise
+// (WP-586).
+func (s *Service) doctorTests(ctx context.Context, actor *Actor, d *CIDoctor, hist map[string]*ciRepoData) error {
+	var cl jobLogReader
+	if r, ok := s.Forges.(jobLogReader); ok {
+		cl = r
 	}
+	return s.readDoctorTests(ctx, actor, cl, d, hist)
 }
 
-func (s *Service) readDoctorTests(ctx context.Context, cl jobLogReader, d *CIDoctor, hist map[string]*ciRepoData) {
+type doctorTaskKey struct {
+	forge int64
+	task  int64
+}
+
+type doctorRepoEvidence struct {
+	forgeID          int64
+	ev               *ciRepoTestEvidence
+	taskJob          map[int64]string
+	jobsWithEvidence map[string]bool
+	// keptFails are the window's failed tasks the forge no longer lists,
+	// read from ci_jobs (as the board's kept jobs are): the board counts them
+	// in a job's Failure, but fatesOf, which reads only the listed tasks,
+	// can't put them in ownFailTasks.
+	keptFails  map[int64]bool
+	projectID  int64
+	projectKey string
+	issueCache map[string]string
+}
+
+func (s *Service) readDoctorTests(ctx context.Context, actor *Actor, cl jobLogReader, d *CIDoctor, hist map[string]*ciRepoData) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	now := d.GeneratedAt
+	if now.IsZero() && s.k != nil {
+		now = s.now()
+	}
+	since := now.Add(-ciHistoryWindow)
 	c := &s.ciBoard
 	reads := 0
 	readers := map[string]*runJobs{}
+	repoEv := map[string]*doctorRepoEvidence{}
+	var errs []error
 	for i := range d.Jobs {
 		if ctx.Err() != nil {
-			return
+			return ctx.Err()
 		}
 		j := &d.Jobs[i]
-		lf := j.lastFail
-		if lf.task == 0 || (!j.Unreliable && j.OnePR == 0) {
+		if !j.Unreliable && j.OnePR == 0 {
 			continue
 		}
-		key := fmt.Sprintf("%s|%d", ciRepoKey(lf.forge, j.Repo), lf.task)
+		lf := j.lastFail
+		fids := jobForgeIDs(j)
+		if !now.IsZero() && s.db != nil && s.db.R != nil && len(fids) > 0 {
+			var res []*doctorRepoEvidence
+			var jk string
+			var hasEvidence, lfHasFails bool
+			for _, fid := range fids {
+				rk := ciRepoKey(fid, j.Repo)
+				r := hist[rk]
+				if r == nil || r.ref.forge == nil {
+					continue
+				}
+				re, loaded := repoEv[rk]
+				if !loaded {
+					var err error
+					re, err = s.loadDoctorRepoEvidence(ctx, actor, r, since, d.Jobs)
+					if err != nil {
+						errs = append(errs, fmt.Errorf("%s: %w", r.ref.repo, err))
+					}
+					repoEv[rk] = re
+				}
+				if re == nil {
+					continue
+				}
+				jk = ciJobKey(r.ref.repo, j.Workflow, j.Name)
+				if re.jobsWithEvidence[jk] {
+					hasEvidence = true
+				}
+				// Only a stored failing row says what the latest failure
+				// was: a task with passing rows alone (partial recording, a
+				// timeout after some tests passed) still needs its log.
+				if lf.task != 0 && lf.forge == fid && re.ev.failTasks[lf.task] {
+					lfHasFails = true
+				}
+				res = append(res, re)
+			}
+			// For OnePR jobs, use stored evidence only when the latest own
+			// failure itself has stored failing rows (otherwise fall through
+			// to read its log, preserving WP-586). For unreliable jobs, use
+			// stored evidence across the window whenever the job has any.
+			useEvidence := hasEvidence
+			if j.OnePR > 0 {
+				useEvidence = lfHasFails
+			}
+			if useEvidence {
+				minFails := doctorRepeatTestMin
+				if j.OnePR > 0 {
+					minFails = 1
+				}
+				rep := doctorRepeatTests(res, j, jk, minFails)
+				if len(rep) > 0 {
+					j.Tests = doctorTestLabels(rep)
+					if j.Unreliable && j.OnePR == 0 {
+						// Use open-issue hints only when one owning project is
+						// unambiguous across the job's forge(s).
+						var projRE *doctorRepoEvidence
+						for _, re := range res {
+							if re.projectID != 0 {
+								if projRE == nil {
+									projRE = re
+								} else if projRE.projectID != re.projectID {
+									projRE = nil
+									break
+								}
+							}
+						}
+						if projRE != nil {
+							j.Project = projRE.projectKey
+							if actor != nil {
+								for k := 0; k < len(rep) && k < doctorTestIssueLookups; k++ {
+									if ctx.Err() != nil {
+										break
+									}
+									name := rep[k].Name
+									if issue, cached := projRE.issueCache[name]; cached {
+										rep[k].Issue = issue
+										rep[k].IssueChecked = true
+										continue
+									}
+									issue, ok := s.doctorTestOpenIssue(ctx, actor, projRE.projectID, name)
+									if ok {
+										projRE.issueCache[name] = issue
+										rep[k].Issue = issue
+										rep[k].IssueChecked = true
+									}
+								}
+							}
+						}
+						j.RepeatTests = rep
+					}
+					continue
+				}
+				// Stored failing rows already cover the latest failing task
+				// (so < 3 filtering is authoritative); skip raw log fallback.
+				if lfHasFails {
+					continue
+				}
+			}
+		}
+		if cl == nil || lf.task == 0 || lf.forge == 0 {
+			continue
+		}
+		lfk := ciRepoKey(lf.forge, j.Repo)
+		lr := hist[lfk]
+		if lr == nil || lr.ref.forge == nil || lr.ref.forge.token == "" {
+			continue
+		}
+		key := fmt.Sprintf("%s|%d", lfk, lf.task)
 		c.mu.Lock()
 		tests, known := c.tests[key]
 		c.mu.Unlock()
@@ -1481,21 +1662,19 @@ func (s *Service) readDoctorTests(ctx context.Context, cl jobLogReader, d *CIDoc
 			j.Tests = tests
 			continue
 		}
-		r := hist[ciRepoKey(lf.forge, j.Repo)]
-		if r == nil || r.ref.forge.token == "" || reads >= doctorTestReads {
+		if reads >= doctorTestReads {
 			continue
 		}
 		reads++
-		rk := ciRepoKey(lf.forge, j.Repo)
-		if readers[rk] == nil {
-			readers[rk] = newRunJobs(cl, r.ref.forge, r.ref.repo)
+		if readers[lfk] == nil {
+			readers[lfk] = newRunJobs(cl, lr.ref.forge, lr.ref.repo)
 		}
-		aj, found, err := readers[rk].job(ctx, lf.run, lf.task, j.Name)
+		aj, found, err := readers[lfk].job(ctx, lf.run, lf.task, j.Name)
 		if err != nil {
 			continue
 		}
 		if found {
-			log, err := cl.ActionJobLog(ctx, r.ref.forge, r.ref.repo, aj.ID)
+			log, err := cl.ActionJobLog(ctx, lr.ref.forge, lr.ref.repo, aj.ID)
 			if err != nil {
 				continue
 			}
@@ -1509,6 +1688,332 @@ func (s *Service) readDoctorTests(ctx context.Context, cl jobLogReader, d *CIDoc
 		c.mu.Unlock()
 		j.Tests = tests
 	}
+	return errors.Join(errs...)
+}
+
+func jobForgeIDs(j *CIDoctorJob) []int64 {
+	if len(j.forgeIDs) > 0 {
+		if j.lastFail.forge != 0 && !slices.Contains(j.forgeIDs, j.lastFail.forge) {
+			out := append(slices.Clone(j.forgeIDs), j.lastFail.forge)
+			slices.Sort(out)
+			return out
+		}
+		return j.forgeIDs
+	}
+	if j.lastFail.forge != 0 {
+		return []int64{j.lastFail.forge}
+	}
+	return nil
+}
+
+func (s *Service) loadDoctorRepoEvidence(ctx context.Context, actor *Actor, r *ciRepoData, since time.Time, jobs []CIDoctorJob) (*doctorRepoEvidence, error) {
+	ev, err := s.ciRepoEvidence(ctx, r.ref, since.UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	re := &doctorRepoEvidence{
+		forgeID:          r.ref.forge.ID,
+		ev:               ev,
+		taskJob:          map[int64]string{},
+		jobsWithEvidence: map[string]bool{},
+		keptFails:        map[int64]bool{},
+		issueCache:       map[string]string{},
+	}
+	if r.hist != nil {
+		for _, t := range r.hist.tasks {
+			re.taskJob[t.ID] = ciJobKey(r.ref.repo, t.WorkflowID, t.Name)
+		}
+		for _, k := range r.hist.kept {
+			if re.taskJob[k.ID] == "" {
+				re.taskJob[k.ID] = ciJobKey(r.ref.repo, k.WorkflowID, k.Name)
+			}
+		}
+	}
+	// Seed task-to-job entries from every doctor job of this repo up front so
+	// per-job evidence attribution never depends on job iteration order.
+	for i := range jobs {
+		j := &jobs[i]
+		if !strings.EqualFold(j.Repo, r.ref.repo) || !slices.Contains(jobForgeIDs(j), r.ref.forge.ID) {
+			continue
+		}
+		jk := ciJobKey(r.ref.repo, j.Workflow, j.Name)
+		if j.lastFail.task != 0 && j.lastFail.forge == r.ref.forge.ID && re.taskJob[j.lastFail.task] == "" {
+			re.taskJob[j.lastFail.task] = jk
+		}
+		for tk := range j.ownFailTasks {
+			if tk.forge == r.ref.forge.ID && re.taskJob[tk.task] == "" {
+				re.taskJob[tk.task] = jk
+			}
+		}
+	}
+	var readErr error
+	if len(ev.tasks) > 0 {
+		var listed map[int64]bool
+		if r.hist != nil {
+			listed = make(map[int64]bool, len(r.hist.tasks))
+			for _, t := range r.hist.tasks {
+				listed[t.ID] = true
+			}
+		}
+		rows, err := s.db.R.QueryContext(ctx, `SELECT task_id, workflow, name, status FROM ci_jobs
+			WHERE forge_id = ? AND repo = ? AND started_at >= ? AND ended_at >= ?`,
+			r.ref.forge.ID, r.ref.repo, since.Add(-ciTaskLongest).UnixMilli(), since.UnixMilli())
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var taskID int64
+			var workflow, name, status string
+			if err := rows.Scan(&taskID, &workflow, &name, &status); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if re.taskJob[taskID] == "" {
+				re.taskJob[taskID] = ciJobKey(r.ref.repo, workflow, name)
+			}
+			if status == "failure" && !listed[taskID] {
+				re.keptFails[taskID] = true
+			}
+		}
+		rowsErr := rows.Err()
+		rows.Close()
+		if rowsErr != nil {
+			return nil, rowsErr
+		}
+		for taskID := range ev.tasks {
+			if k := re.taskJob[taskID]; k != "" {
+				re.jobsWithEvidence[k] = true
+			}
+		}
+		// Resolve the first attached project the actor can view (ordered by
+		// project_id, matching CIDoctor's visibleIn) so open-issue hints stay
+		// scoped to one owning project without cross-project lookup noise.
+		if actor != nil {
+			pids, err := s.projectsOfRepo(ctx, r.ref.forge.ID, r.ref.repo)
+			if err != nil {
+				readErr = err
+			} else {
+				for _, pid := range pids {
+					err := s.requireProjectRole(ctx, s.db.R, actor, pid, RoleViewer)
+					if err != nil {
+						if !kernel.MissingOrDenied(err) && readErr == nil {
+							readErr = err
+						}
+						continue
+					}
+					p, err := s.projectByID(ctx, s.db.R, pid)
+					if err != nil {
+						if !kernel.MissingOrDenied(err) && readErr == nil {
+							readErr = err
+						}
+						continue
+					}
+					re.projectID, re.projectKey = pid, p.Key
+					break
+				}
+			}
+		}
+	}
+	return re, readErr
+}
+
+// doctorRepeatTests aggregates failing test runs for jobKey from stored
+// evidence across the job's forge(s), filtering to tests with at least
+// minFails distinct failing runs and sorting by failure frequency descending.
+// Only the job's own failures are counted, the runs its Failure counts:
+// fatesOf's ownFailTasks, or a failure the forge no longer lists that is
+// mapped to jobKey (unmapped tasks are never guessed). A passing, cancelled
+// or not-own task (conflicted stack, failed-after) that stored failing rows
+// (a test rerun that passed, a run stopped after a test failed) is not one
+// of the job's failing runs. OnePR jobs count only the pull request's
+// latest own failure (lastFail), the run whose log WP-586 names: earlier own
+// failures may be of tests the pull request has since fixed.
+// readDoctorTests calls it for OnePR jobs only once lastFail has stored
+// failing rows.
+func doctorRepeatTests(res []*doctorRepoEvidence, j *CIDoctorJob, jobKey string, minFails int) []CIDoctorTest {
+	if len(res) == 0 {
+		return nil
+	}
+	onePROnly := j.OnePR > 0
+	var allowTasks map[doctorTaskKey]bool
+	if onePROnly {
+		if j.lastFail.task == 0 || j.lastFail.forge == 0 {
+			return nil
+		}
+		allowTasks = map[doctorTaskKey]bool{{forge: j.lastFail.forge, task: j.lastFail.task}: true}
+	}
+	counts := map[testKey]map[doctorTaskKey]bool{}
+	for _, re := range res {
+		if re == nil || re.ev == nil {
+			continue
+		}
+		for _, f := range re.ev.fails {
+			tk := doctorTaskKey{forge: re.forgeID, task: f.taskID}
+			if onePROnly {
+				if !allowTasks[tk] {
+					continue
+				}
+			} else if !j.ownFailTasks[tk] && (!re.keptFails[f.taskID] || re.taskJob[f.taskID] != jobKey || j.notOwnTasks[tk]) {
+				continue
+			}
+			k := testKey{pkg: f.pkg, name: f.name}
+			if counts[k] == nil {
+				counts[k] = map[doctorTaskKey]bool{}
+			}
+			counts[k][tk] = true
+		}
+	}
+	var out []CIDoctorTest
+	for k, tasks := range counts {
+		if len(tasks) >= minFails {
+			out = append(out, CIDoctorTest{Package: k.pkg, Name: k.name, Fails: len(tasks)})
+		}
+	}
+	slices.SortFunc(out, func(a, b CIDoctorTest) int {
+		return stdcmp.Or(stdcmp.Compare(b.Fails, a.Fails), stdcmp.Compare(a.Name, b.Name), stdcmp.Compare(a.Package, b.Package))
+	})
+	return out
+}
+
+// doctorTestLabels formats each repeat-failing test's display label, adding
+// the package prefix only when two entries share the same test name so title
+// and detail always list the same items and "and N more" count.
+func doctorTestLabels(tests []CIDoctorTest) []string {
+	nameCount := make(map[string]int, len(tests))
+	for _, t := range tests {
+		nameCount[t.Name]++
+	}
+	labels := make([]string, len(tests))
+	for i, t := range tests {
+		if nameCount[t.Name] > 1 && t.Package != "" {
+			labels[i] = t.Package + ": " + t.Name
+		} else {
+			labels[i] = t.Name
+		}
+	}
+	return labels
+}
+
+const doctorTestOpenIssueLimit = 200
+
+const doctorTestOpenIssueSQL = `SELECT i.id, p.key || '-' || i.number, i.title, i.description
+	FROM issues i
+	JOIN projects p ON p.id = i.project_id
+	WHERE i.project_id = ?
+	  AND i.status_id IN (SELECT id FROM statuses WHERE project_id = ? AND category NOT IN ('done', 'canceled'))
+	  AND (? = 0 OR i.draft = 0)
+	  AND (instr(i.title, ?) > 0 OR instr(i.description, ?) > 0)
+	ORDER BY (instr(i.title, ?) > 0) DESC, i.id DESC
+	LIMIT 201`
+
+// doctorTestOpenIssue returns the key of a visible open issue in projectID
+// mentioning testName (title match preferred) and whether the check completed
+// cleanly. Non-blocking: any lookup error or truncated scan returns ("", false)
+// so callers do not render an unestablished negative hint.
+func (s *Service) doctorTestOpenIssue(ctx context.Context, actor *Actor, projectID int64, testName string) (string, bool) {
+	if projectID == 0 || actor == nil || testName == "" {
+		return "", false
+	}
+	hideDrafts := 0
+	if actor.HidesDrafts() {
+		hideDrafts = 1
+	}
+	rows, err := s.db.R.QueryContext(ctx, doctorTestOpenIssueSQL, projectID, projectID, hideDrafts, testName, testName, testName)
+	if err != nil {
+		return "", false
+	}
+	type candidate struct {
+		id      int64
+		key     string
+		inTitle bool
+	}
+	var cands []candidate
+	scanned := 0
+	truncated := false
+	for rows.Next() {
+		scanned++
+		if scanned > doctorTestOpenIssueLimit {
+			truncated = true
+			break
+		}
+		var id int64
+		var key, title, desc string
+		if err := rows.Scan(&id, &key, &title, &desc); err != nil {
+			rows.Close()
+			return "", false
+		}
+		if mentionsTestName(title, testName) {
+			cands = append(cands, candidate{id: id, key: key, inTitle: true})
+		} else if mentionsTestName(desc, testName) {
+			cands = append(cands, candidate{id: id, key: key})
+		}
+	}
+	rowsErr := rows.Err()
+	rows.Close()
+	if rowsErr != nil {
+		return "", false
+	}
+	var descMatch string
+	for _, c := range cands {
+		if ctx.Err() != nil {
+			return "", false
+		}
+		role, err := s.issueRole(ctx, s.db.R, actor, &Issue{ID: c.id, ProjectID: projectID})
+		if err != nil {
+			return "", false
+		}
+		if role == RoleNone {
+			continue
+		}
+		if c.inTitle {
+			return c.key, true
+		}
+		if descMatch == "" {
+			descMatch = c.key
+		}
+	}
+	if ctx.Err() != nil {
+		return "", false
+	}
+	if descMatch == "" && truncated {
+		return "", false
+	}
+	return descMatch, true
+}
+
+// mentionsTestName reports whether text contains name as a standalone Go
+// identifier (not embedded inside a longer identifier like TestFooBar or
+// ÉTestFoo).
+func mentionsTestName(text, name string) bool {
+	if name == "" || text == "" {
+		return false
+	}
+	isIdent := func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+	}
+	for off := 0; off < len(text); {
+		i := strings.Index(text[off:], name)
+		if i < 0 {
+			return false
+		}
+		start := off + i
+		end := start + len(name)
+		leftOK := true
+		if start > 0 {
+			r, _ := utf8.DecodeLastRuneInString(text[:start])
+			leftOK = !isIdent(r)
+		}
+		rightOK := true
+		if end < len(text) {
+			r, _ := utf8.DecodeRuneInString(text[end:])
+			rightOK = !isIdent(r)
+		}
+		if leftOK && rightOK {
+			return true
+		}
+		off = start + 1
+	}
+	return false
 }
 
 func selfStoppedKey(forge int64, repo, sha, job string) string {
@@ -1540,6 +2045,9 @@ type jobFates struct {
 	recovered   map[string]bool
 	onePR       map[string]int
 	lastFail    map[string]failRef
+	forges      map[string][]int64
+	notOwn      map[string]map[doctorTaskKey]bool
+	ownFails    map[string]map[doctorTaskKey]bool
 }
 
 // failRef is a job's own failure in one run: the task, to read its log.
@@ -1567,7 +2075,8 @@ func (r failRef) better(o failRef) bool {
 func newJobFates() jobFates {
 	return jobFates{selfStopped: map[string]int{}, stopped: map[string]int{}, stoppedBy: map[string]map[string]int{},
 		after: map[string]int{}, afterBy: map[string]map[string]int{}, queue: map[string]int{}, conflicts: map[string]int{}, conflictsC: map[string]int{},
-		streak: map[string]int{}, recovered: map[string]bool{}, onePR: map[string]int{}, lastFail: map[string]failRef{}}
+		streak: map[string]int{}, recovered: map[string]bool{}, onePR: map[string]int{}, lastFail: map[string]failRef{},
+		forges: map[string][]int64{}, notOwn: map[string]map[doctorTaskKey]bool{}, ownFails: map[string]map[doctorTaskKey]bool{}}
 }
 
 func (f jobFates) add(o jobFates) {
@@ -1582,7 +2091,31 @@ func (f jobFates) add(o jobFates) {
 	maps.Copy(f.streak, o.streak)
 	maps.Copy(f.recovered, o.recovered)
 	maps.Copy(f.onePR, o.onePR)
-	maps.Copy(f.lastFail, o.lastFail)
+	for k, ref := range o.lastFail {
+		if ref.better(f.lastFail[k]) {
+			f.lastFail[k] = ref
+		}
+	}
+	for k, ids := range o.forges {
+		for _, id := range ids {
+			if !slices.Contains(f.forges[k], id) {
+				f.forges[k] = append(f.forges[k], id)
+			}
+		}
+		slices.Sort(f.forges[k])
+	}
+	for k, m := range o.notOwn {
+		if f.notOwn[k] == nil {
+			f.notOwn[k] = map[doctorTaskKey]bool{}
+		}
+		maps.Copy(f.notOwn[k], m)
+	}
+	for k, m := range o.ownFails {
+		if f.ownFails[k] == nil {
+			f.ownFails[k] = map[doctorTaskKey]bool{}
+		}
+		maps.Copy(f.ownFails[k], m)
+	}
 }
 
 // stackConflictKey keys conflicts by commit: a stack run's commit whose
@@ -1602,12 +2135,28 @@ func fatesOf(r *ciRepoData, selfStopped, conflicted map[string]bool, contains ma
 	self := func(t ActionTask) bool {
 		return t.Status == "cancelled" && selfStopped[selfStoppedKey(r.ref.forge.ID, r.ref.repo, t.SHA, t.Name)]
 	}
+	addForge := func(k string) {
+		if !slices.Contains(f.forges[k], r.ref.forge.ID) {
+			f.forges[k] = append(f.forges[k], r.ref.forge.ID)
+		}
+	}
+	for _, k := range r.hist.kept {
+		addForge(ciJobKey(r.ref.repo, k.WorkflowID, k.Name))
+	}
 	notOwn := map[int64]bool{}
+	markNotOwn := func(k string, id int64) {
+		notOwn[id] = true
+		if f.notOwn[k] == nil {
+			f.notOwn[k] = map[doctorTaskKey]bool{}
+		}
+		f.notOwn[k][doctorTaskKey{forge: r.ref.forge.ID, task: id}] = true
+	}
 	for _, t := range r.hist.tasks {
 		if !validTime(t.Started) || t.Updated.Before(since) {
 			continue
 		}
 		k := ciJobKey(r.ref.repo, t.WorkflowID, t.Name)
+		addForge(k)
 		if t.Status == "failure" || self(t) {
 			if strings.HasPrefix(t.Branch, stackPrefix) && conflicted[stackConflictKey(r.ref.forge.ID, r.ref.repo, t.SHA)] {
 				if t.Status == "failure" {
@@ -1615,7 +2164,7 @@ func fatesOf(r *ciRepoData, selfStopped, conflicted map[string]bool, contains ma
 				} else {
 					f.conflictsC[k]++
 				}
-				notOwn[t.ID] = true
+				markNotOwn(k, t.ID)
 				continue
 			}
 		}
@@ -1627,7 +2176,7 @@ func fatesOf(r *ciRepoData, selfStopped, conflicted map[string]bool, contains ma
 						f.afterBy[k] = map[string]int{}
 					}
 					f.afterBy[k][o.Name]++
-					notOwn[t.ID] = true
+					markNotOwn(k, t.ID)
 					break
 				}
 			}
@@ -1683,6 +2232,10 @@ func fatesOf(r *ciRepoData, selfStopped, conflicted map[string]bool, contains ma
 				continue
 			}
 			own[k]++
+			if f.ownFails[k] == nil {
+				f.ownFails[k] = map[doctorTaskKey]bool{}
+			}
+			f.ownFails[k][doctorTaskKey{forge: r.ref.forge.ID, task: t.ID}] = true
 			for _, n := range heads {
 				if withPR[k] == nil {
 					withPR[k] = map[int]int{}
@@ -1782,6 +2335,9 @@ func doctorJobs(d *CIDoctor, b *CIBoard, snap *ciSnapshot, selfStopped, conflict
 			j.Cancelled, j.QueueCancelled = j.Cancelled-n, n
 		}
 		j.PassStreak, j.Recovered = fates.streak[k], fates.recovered[k]
+		j.forgeIDs = fates.forges[k]
+		j.notOwnTasks = fates.notOwn[k]
+		j.ownFailTasks = fates.ownFails[k]
 		if xs := full[k]; len(xs) > 0 {
 			j.P50, j.P90 = int64(percentile(xs, 50)), int64(percentile(xs, 90))
 		}
@@ -2230,8 +2786,12 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 		if !j.Unreliable {
 			continue
 		}
+		unreliableTests := j.Tests
+		if j.OnePR > 0 {
+			unreliableTests = nil
+		}
 		f := CIFinding{Level: "warn", Kind: "unreliable_job", Repo: j.Repo,
-			Title:  fmt.Sprintf("%s %s passed %d of %d runs in the last day (%s)%s", j.Repo, j.Name, j.Success, j.Runs, JobFates(j), testsSuffix(j.Tests)),
+			Title:  fmt.Sprintf("%s %s passed %d of %d runs in the last day (%s)%s", j.Repo, j.Name, j.Success, j.Runs, JobFates(j), testsSuffix(unreliableTests)),
 			Detail: "Failures are the job's own, counting a job that failed and then stopped its run; a cancel no failure explains is a newer push's, a person's or a timeout's."}
 		if j.Recovered {
 			f.Level, f.Kind = "info", "job_recovered"
@@ -2239,6 +2799,9 @@ func doctorFindings(d *CIDoctor, b *CIBoard, now time.Time, extra ...CIFinding) 
 		}
 		if j.P50 > 0 {
 			f.Detail += fmt.Sprintf(" Its full-tier runs take %s (%s at p90).", dur(j.P50), dur(j.P90))
+		}
+		if line := repeatTestsDetail(j.RepeatTests, j.Project); line != "" {
+			f.Detail += "\n" + line
 		}
 		f.Next = next
 		add(f)
@@ -2474,6 +3037,33 @@ func testsSuffix(tests []string) string {
 		return ": " + strings.Join(tests, ", ")
 	}
 	return fmt.Sprintf(": %s and %d more", strings.Join(tests[:show], ", "), len(tests)-show)
+}
+
+// repeatTestsDetail formats stored-evidence repeat-failing test counts and
+// open-issue hints for unreliable_job findings (WP-2256).
+func repeatTestsDetail(tests []CIDoctorTest, project string) string {
+	if len(tests) == 0 {
+		return ""
+	}
+	labels := doctorTestLabels(tests)
+	n := min(len(tests), doctorRepeatTestsShown)
+	parts := make([]string, n)
+	for i := range n {
+		t := tests[i]
+		hint := ""
+		switch {
+		case t.Issue != "":
+			hint = "; open issue " + t.Issue
+		case t.IssueChecked && project != "":
+			hint = "; no open issue in " + project
+		}
+		parts[i] = fmt.Sprintf("%s (%d failing runs%s)", labels[i], t.Fails, hint)
+	}
+	line := "Repeat failures (last 24h): " + strings.Join(parts, ", ")
+	if len(tests) > doctorRepeatTestsShown {
+		line += fmt.Sprintf(" and %d more", len(tests)-doctorRepeatTestsShown)
+	}
+	return line + "."
 }
 
 // StackFates says how a line's stacked places that didn't pass ended:

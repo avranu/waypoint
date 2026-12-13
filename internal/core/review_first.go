@@ -45,6 +45,10 @@ type beforePR struct {
 	Draft  bool     `json:"draft,omitempty"`
 	Ready  bool     `json:"ready,omitempty"`
 	Urgent bool     `json:"urgent,omitempty"`
+	// PRID is the already-open pull request when wp ship scheduled this review
+	// round against an existing PR (existingPR != 0), so urgent audit queueing
+	// follows that PR's live ci-urgent label (WP-2287).
+	PRID int64 `json:"pr_id,omitempty"`
 	// Message is the ship's -m, which wp ship posts on the task once the
 	// pull request opens, and Summary its --summary (the reply to the
 	// person, with {task} {pr} {url} still unfilled): the newest ship's
@@ -118,12 +122,19 @@ type beforePR struct {
 	// UncheckedPostCheck is true when a follow-up mark check on a post-fix
 	// commit failed to run or expired (WP-2120, Audit #2815.1): MergePR,
 	// autoArm, and armByLabel also refuse to arm it until reviewed.
+	// QuotaUnreviewed says why a usage limit kept the round's review from
+	// running (WP-1380): a record of the missed review for the retrospective
+	// review (WP-1081), not a hold of its own. A held round released for it
+	// and a session-only skip on it both open unarmed, as any unreviewed
+	// release does (WP-1908, unreviewedRelease), through CI and the review
+	// gate; whether they should arm is a person's call (WP-2325).
 	// DecidedHeadSHA records the exact commit SHA decided by reviewAgain so a
 	// retry after a transient CreatePR error when check_err != "" (cid == 0)
 	// isn't wrongly rejected as a moved branch (Audit #2825.6).
 	CapBlocking        int    `json:"cap_blocking,omitempty"`
 	CapNotified        bool   `json:"cap_notified,omitempty"`
 	UncheckedPostCheck bool   `json:"unchecked_post_check,omitempty"`
+	QuotaUnreviewed    string `json:"quota_unreviewed,omitempty"`
 	DecidedHeadSHA     string `json:"decided_head_sha,omitempty"`
 }
 
@@ -193,6 +204,9 @@ func (s *Service) refreshBeforePR(ctx context.Context, actor *Actor, id int64, f
 		// --urgent from any ship of the round holds, as nextRoundBeforePR
 		// carries it: a later ship that leaves it out doesn't take it back.
 		next.Urgent = next.Urgent || fresh.Urgent
+		if fresh.PRID != 0 {
+			next.PRID = fresh.PRID
+		}
 		if message != nil {
 			next.Message = *message
 		}
@@ -658,11 +672,12 @@ func (s *Service) ReviewsFirst(ctx context.Context, actor *Actor, task string) b
 
 // reviewFirst decides what wp ship's intent (in.Review) does about the
 // task's adversarial review as its pull request is about to open, or, when
-// existing, is already open. open: go on with the pull request; else held
+// existingPR != 0, is already open. open: go on with the pull request; else held
 // is what to tell the agent, the branch pushed and no pull request opened.
 // notice goes before either: what happened that the intent didn't say, and
 // how to get the other thing.
-func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in OpenPRInput, repo, head, base string, existing bool) (open bool, held, notice string, err error) {
+func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in OpenPRInput, repo, head, base string, existingPR int64) (open bool, held, notice string, err error) {
+	existing := existingPR != 0
 	intent := kernel.FirstNonEmpty(in.Review, ShipAuto)
 	if intent == ShipPR {
 		intent = ShipAuto
@@ -730,7 +745,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		bpPaths = tf.Paths
 		bpDomains = tf.Domains
 	}
-	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA, Paths: bpPaths, Domains: bpDomains}
+	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, PRID: existingPR, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA, Paths: bpPaths, Domains: bpDomains}
 	wait := fmt.Sprintf("Pushed %s. Waypoint reviews %s before its pull request and opens the pull request itself when the review leaves nothing for you to do; findings that need you come to this session. Nothing more to run: end your turn.", head, g.label())
 	if existing {
 		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends; findings that need you come to this session. Nothing more to run: end your turn.", head, g.label())
@@ -774,8 +789,29 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 				if err != nil || !moved {
 					return err
 				}
-				if err := s.stopRoundStep(ctx, t, g.x.ID, id, stepWhy); err != nil {
-					return err
+				if !in.byWaypoint {
+					if err := s.stopRoundStep(ctx, t, g.x.ID, id, stepWhy); err != nil {
+						return err
+					}
+				} else if g.x != nil {
+					// When Waypoint releases a held round (shipRound), leave due/waiting
+					// steps intact until CreatePR succeeds so transient forge errors can
+					// retry from advanceStep, but immediately cancel any queued compact
+					// job and stop any StepStarting review job so it cannot type a prompt
+					// for a round just marked Skipped (WP-2258).
+					if err := s.stopReviewCompact(ctx, t, g.x.ID, id); err != nil {
+						return err
+					}
+					var starting bool
+					if err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM autopilot_steps WHERE session_id = ? AND review_id = ? AND state = ?)`,
+						g.x.ID, id, StepStarting).Scan(&starting); err != nil {
+						return err
+					}
+					if starting {
+						if err := s.stopStep(ctx, t, g.x.ID, "shipped", stepWhy); err != nil {
+							return err
+						}
+					}
 				}
 				res, err := t.ExecContext(ctx, `UPDATE review_triage SET action = ?, why = ? WHERE round_id = ?`, triageSkip, triageWhy, id)
 				if err != nil {
@@ -909,6 +945,24 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 				}
 				return true, "", tr.notice(), nil
 			}
+			// When the session itself is the only reviewer (review_model=session)
+			// and a usage limit holds the session for longer than maxReviewQuotaWait,
+			// don't hold the PR or promise a review that can't run: submit it now
+			// (CI and the review gate as usual, unarmed as any unreviewed release
+			// is: unreviewedRelease) and record a rule-style skip, with
+			// the missed review in quota_unreviewed, so a later ship after quota
+			// clears can still review it (WP-1380, WP-1081).
+			if g.lim.reviewModel() == ReviewModelSession && g.x != nil {
+				if skipNotice, skipWhy := s.sessionOnlyQuotaSkip(ctx, g); skipWhy != "" {
+					tr := *assess()
+					tr.decision.Action, tr.decision.Why = triageSkip, ""
+					bp.QuotaUnreviewed = skipWhy
+					if err := s.scheduleRound(ctx, actor, g, bp, seen, 0, "", skipWhy, &tr); err != nil {
+						return false, "", "", err
+					}
+					return true, "", skipNotice, nil
+				}
+			}
 			if err := schedule(0, ""); err != nil {
 				return false, "", "", err
 			}
@@ -964,6 +1018,34 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		return false, "", "", err
 	}
 	return false, waitHeld(), notice, nil
+}
+
+// sessionOnlyQuotaSkip checks whether a session-only review (review_model=session)
+// cannot start within maxReviewQuotaWait because of a quota limit on the session's
+// pool. Returns the notice for wp ship and the round skip reason when it should
+// ship immediately instead of holding (WP-1380).
+func (s *Service) sessionOnlyQuotaSkip(ctx context.Context, g *reviewGate) (notice, skipWhy string) {
+	if g == nil || g.x == nil {
+		return "", ""
+	}
+	on, lim, err := s.autopilotFor(ctx, s.db.R, g.x.userID, g.pid)
+	if err != nil {
+		return "", ""
+	}
+	m, err := s.autopilotMeterForPool(ctx, g.x.userID, sessionQuotaPool(g.x))
+	if err != nil {
+		return "", ""
+	}
+	now := s.now()
+	why, recheck := autopilotPaused(m, lim, now)
+	hold := s.reviewQuotaHold(ctx, nil, g.x, on, m, why, recheck)
+	if !hold.long(now) {
+		return "", ""
+	}
+	clearStr := formatClearAt(now, hold.until)
+	skipWhy = fmt.Sprintf("a usage limit held the session (%s; clears at %s)", why, clearStr)
+	notice = fmt.Sprintf("A usage limit holds this session (%s; clears at %s), so %s is submitted to ship now without an in-session adversarial review; Waypoint handles CI and the review gate from here, and it opens unarmed for a person to arm or merge, as any unreviewed release does.", why, clearStr, g.label())
+	return notice, skipWhy
 }
 
 // shipAudited is a plain wp ship (or --pr, the same) of a task whose round is
@@ -1405,7 +1487,15 @@ func (s *Service) heldUnshipped(ctx context.Context, st *stepRow) (why string, e
 		if bp.ShipDone || s.openPROfBranch(ctx, bp) != 0 {
 			return "", nil
 		}
-		err = s.db.R.QueryRowContext(ctx, `SELECT NULL, w.state, w.reason, coalesce(`+roundBranchSQL("w")+`, ''), coalesce(w.session_id, 0), coalesce(w.issue_id, 0) FROM work_log w WHERE w.id = ? AND w.issue_id IS NULL`, st.reviewID.Int64).Scan(&ended, &state, &reason, &key, &sessionID, &issueID)
+		var created int64
+		err = s.db.R.QueryRowContext(ctx, `SELECT NULL, w.state, w.reason, coalesce(`+roundBranchSQL("w")+`, ''), coalesce(w.session_id, 0), coalesce(w.issue_id, 0), w.created_at FROM work_log w WHERE w.id = ? AND w.issue_id IS NULL`, st.reviewID.Int64).Scan(&ended, &state, &reason, &key, &sessionID, &issueID, &created)
+		if err == nil {
+			if gone, gerr := roundPRGone(ctx, s.db.R, bp, created); gerr != nil {
+				return "", gerr
+			} else if gone {
+				return "", nil
+			}
+		}
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
