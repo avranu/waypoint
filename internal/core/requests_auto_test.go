@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -340,5 +341,460 @@ func TestDecisionWaitsToShareAWakeUp(t *testing.T) {
 
 	if _, _, err := r.s.CreateRequest(r.ctx, r.agent, RequestInput{Kind: RequestQuestion, Title: "Never?", Followup: "never", Blocking: true, Questions: choiceQ()}); err == nil {
 		t.Error("blocking with followup never")
+	}
+}
+
+func TestStopSkipsReviewerChecklistAndSubagentTurns(t *testing.T) {
+	const wpR650Report = `## Low, but they fail the repo's own checks
+
+**13. Concurrent same-round duplicate helper runs.** ` + "`settleRoundSiblings`" + ` can reach ` + "`runTranscriptQualityReview`" + ` for several sibling audits in the same round. Nothing dedupes by round and check, so the LLM is called more than once and ` + "`insertHelperRuns`" + ` can write duplicate rows. This one is plausible but not reproduced. Confirm by settling two siblings concurrently and counting runs.
+
+## Not verified
+- The ` + "`ship_transcript_test.go`" + ` tests were not run.
+- The ` + "`prAuditAtHead`" + ` interaction was not checked.`
+
+	// WP:R-650 came from a T3 Code thread another agent's thread asked to act
+	// as its reviewer: its one prompt carried T3's delegation header, the
+	// session compacted, a background task's notification woke it, and its
+	// main-thread Stop (no agent_id, no agent_type) ended on the report.
+	t.Run("wp-r-650 report from a T3-delegated reviewer thread does not file", func(t *testing.T) {
+		r := newReqEnv(t)
+		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
+		ag := agentActor(r.ana, "anthropic/claude-code")
+		delegated := `[T3 Code: the agent in T3 thread "mcp:b6b5c788-d221-4e19-adb6-d75fac18c230" sent this message, not the user.]` + "\n\nAct as the review sub-agent for this task.\n\nPerform a strict adversarial code review of the uncommitted WP-1936 changes."
+		for _, ev := range []HookEvent{
+			hook("box", "r650", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = delegated; h.Title = "WP-1936 review" }),
+			hook("box", "r650", "PostCompact", nil),
+			hook("box", "r650", "UserPromptSubmit", func(h *HookEvent) {
+				h.Prompt = "<task-notification>\n<status>completed</status>\n</task-notification>"
+			}),
+			hook("box", "r650", "Stop", func(h *HookEvent) { h.LastMessage = wpR650Report }),
+		} {
+			tick(time.Second)
+			if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{ev}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := r.requests("all"); len(got) != 0 {
+			t.Fatalf("delegated reviewer report filed %d requests: %+v", len(got), got[0])
+		}
+	})
+
+	// A session a person prompted is the person's, whoever wrote the report
+	// it ends on: whether its closing sentence asks them something is the
+	// text detector's call. That detector is main's, unchanged here; its
+	// wording guess ("Confirm by …" reads as an ask) is what WP-2309
+	// replaces, so this only checks the turn defers to it.
+	t.Run("report a person's session ends on is left to the text detector", func(t *testing.T) {
+		r := newReqEnv(t)
+		ag := agentActor(r.ana, "anthropic/claude-code")
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "relay", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = "Have a subagent review the diff" }),
+			hook("box", "relay", "Stop", func(h *HookEvent) { h.LastMessage = wpR650Report }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, ok := trailingQuestion(wpR650Report)
+		if got := r.requests("all"); (len(got) == 1) != ok {
+			t.Fatalf("person's session filed %d requests; trailingQuestion says %v", len(got), ok)
+		}
+	})
+
+	t.Run("subagent stop with agent id or type does not file", func(t *testing.T) {
+		r := newReqEnv(t)
+		ag := agentActor(r.ana, "anthropic/claude-code")
+		for _, mod := range []func(*HookEvent){
+			func(h *HookEvent) { h.AgentID = "sub-1"; h.LastMessage = autoMsg },
+			func(h *HookEvent) { h.AgentType = "adversarial-review"; h.LastMessage = autoMsg },
+			func(h *HookEvent) { h.AgentType = "code-reviewer"; h.LastMessage = autoMsg },
+			func(h *HookEvent) { h.ReadOnly = true; h.LastMessage = autoMsg },
+		} {
+			if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{hook("box", "cli-1", "Stop", mod)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := r.requests("all"); len(got) != 0 {
+			t.Fatalf("subagent/read-only Stop filed %d requests: %+v", len(got), got[0])
+		}
+
+		// Main session started with `claude --agent my-coder` carries agent_type
+		// without agent_id and must still auto-file legitimate questions.
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "cli-coder", "Stop", func(h *HookEvent) {
+				h.AgentType = "my-coder"
+				h.LastMessage = autoMsg
+			}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.requests("open"); len(got) != 1 {
+			t.Fatalf("--agent my-coder Stop filed %d requests, want 1", len(got))
+		}
+	})
+
+	t.Run("review-sounding title decides nothing, a withheld delegated prompt skips", func(t *testing.T) {
+		r := newReqEnv(t)
+		ag := agentActor(r.ana, "anthropic/claude-code")
+		for _, c := range []struct {
+			sid       string
+			delegated bool
+		}{{"rev-person", false}, {"rev-agent", true}} {
+			if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+				hook("box", c.sid, "UserPromptSubmit", func(h *HookEvent) {
+					h.Title = "Adversarial review WP-1936 (Claude Sonnet 5.5)"
+					h.PromptWithheld = true
+					h.NonHumanPrompt = c.delegated
+				}),
+				hook("box", c.sid, "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := r.requests("all"); len(got) != 1 {
+			t.Fatalf("review-titled sessions filed %d requests, want 1 (the person's)", len(got))
+		}
+	})
+
+	t.Run("coding session mentioning review in title still files", func(t *testing.T) {
+		r := newReqEnv(t)
+		ag := agentActor(r.ana, "anthropic/claude-code")
+		titles := []string{
+			"WP-2280: Fix spurious auto-questions from read-only reviewer subagents",
+			"Code review findings fixes",
+			"PR review feedback: handle comments",
+			"WP-12: Code review of auth",
+		}
+		for i, title := range titles {
+			sid := "code-" + string(rune('a'+i))
+			if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+				hook("box", sid, "UserPromptSubmit", func(h *HookEvent) {
+					h.Title = title
+					h.Prompt = "Work on this"
+				}),
+				hook("box", sid, "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := r.requests("open"); len(got) != len(titles) {
+			t.Fatalf("coding sessions mentioning review filed %d requests, want %d", len(got), len(titles))
+		}
+	})
+
+	t.Run("delegated agent turn skips even after task notification, human takeover files again", func(t *testing.T) {
+		r := newReqEnv(t)
+		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
+		ag := agentActor(r.ana, "anthropic/claude-code")
+
+		delegated := `[T3 Code: the agent in T3 thread "31c33355-1851-45ba-ae58-941464e206dc" sent this message, not the user.]` + "\n\nReview WP-1936"
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "del-1", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = delegated }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "del-1", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = "<task-notification>probe done</task-notification>" }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "del-1", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.requests("all"); len(got) != 0 {
+			t.Fatalf("delegated turn filed %d requests: %+v", len(got), got[0])
+		}
+
+		// A human taking over the thread on a later turn restores auto-filing.
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "del-1", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = "Wait, should we fix finding 13 too?" }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "del-1", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.requests("open"); len(got) != 1 {
+			t.Fatalf("human follow-up turn filed %d requests, want 1", len(got))
+		}
+	})
+
+	t.Run("reviewer brief a person typed files, as does a turn woken by a task notification", func(t *testing.T) {
+		r := newReqEnv(t)
+		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
+		ag := agentActor(r.ana, "anthropic/claude-code")
+
+		// Nothing but T3's header says another agent sent a prompt: a person who
+		// pastes the adversarial-review brief reads what the session ends on.
+		for i, prompt := range []string{
+			"Break what you are given. You are read-only, and you are not here to help it succeed.",
+			"<t3_code_instructions>\nMode: Default\n</t3_code_instructions>\n\n<user_request>\nYou are a read-only code reviewer.",
+			"Investigate why CI fails. You are read-only for this session.",
+		} {
+			tick(time.Second)
+			sid := "typed-" + string(rune('a'+i))
+			if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+				hook("box", sid, "UserPromptSubmit", func(h *HookEvent) { h.Prompt = prompt }),
+				hook("box", sid, "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.requests("open"); len(got) != i+1 {
+				t.Fatalf("person's prompt %q: %d requests open, want %d", prompt, len(got), i+1)
+			}
+		}
+
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "hum-1", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = "Fix WP-2280" }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "hum-1", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = "<task-notification>subagent done</task-notification>" }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "hum-1", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.requests("open"); len(got) != 4 {
+			t.Fatalf("human turn after task-notification: %d requests open, want 4", len(got))
+		}
+	})
+
+	t.Run("delegated prompt trimmed from the timeline still skips by the session's last prompt", func(t *testing.T) {
+		r := newReqEnv(t)
+		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
+		ag := agentActor(r.ana, "anthropic/claude-code")
+		delegated := `[T3 Code: the agent in T3 thread "31c33355-1851-45ba-ae58-941464e206dc" sent this message, not the user.]` + "\n\nReview WP-1936"
+		res, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "trim-1", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = delegated }),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A long turn's events push every prompt out of the timeline
+		// (sessionEventsKept); last_prompt still holds the delegated one.
+		if err := r.s.write(r.ctx, r.ana, func(t *tx) error {
+			_, err := t.ExecContext(r.ctx, `DELETE FROM session_events WHERE session_id = ? AND kind = 'prompt'`, res.Session)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "trim-1", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.requests("all"); len(got) != 0 {
+			t.Fatalf("delegated turn with trimmed prompt filed %d requests: %+v", len(got), got[0])
+		}
+	})
+
+	// Each task notification is a prompt of its own; the delegated prompt that
+	// started the thread is still the turn's, however many came after it.
+	t.Run("delegated thread woken by many task notifications does not file", func(t *testing.T) {
+		r := newReqEnv(t)
+		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
+		ag := agentActor(r.ana, "anthropic/claude-code")
+		delegated := `[T3 Code: the agent in T3 thread "31c33355-1851-45ba-ae58-941464e206dc" sent this message, not the user.]` + "\n\nReview WP-1936"
+		evs := []HookEvent{hook("box", "flood-1", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = delegated })}
+		for range 150 {
+			evs = append(evs, hook("box", "flood-1", "UserPromptSubmit", func(h *HookEvent) {
+				h.Prompt = "<task-notification>\n<status>completed</status>\n</task-notification>"
+			}))
+		}
+		for _, ev := range evs {
+			tick(time.Second)
+			if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{ev}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "flood-1", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.requests("all"); len(got) != 0 {
+			t.Fatalf("delegated thread after 150 notifications filed %d requests: %+v", len(got), got[0])
+		}
+	})
+
+	// Autopilot's review prompt goes into the task's own writable session,
+	// which fixes what it finds, often unattended: its questions file.
+	t.Run("waypoint typed review turn files", func(t *testing.T) {
+		r := newReqEnv(t)
+		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
+		ag := agentActor(r.ana, "anthropic/claude-code")
+
+		started, err := r.s.SessionHook(r.ctx, ag, []HookEvent{hook("box", "rev-typed", "SessionStart", nil)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		revPrompt := "Waypoint autopilot review of WP-1936: check the findings."
+		if err := r.s.write(r.ctx, r.ana, func(t *tx) error {
+			return recordTyped(r.ctx, t, started.Session, TypedReview, revPrompt, r.clockNow().UnixMilli(), typedTTL)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "rev-typed", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = revPrompt }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "rev-typed", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.requests("open"); len(got) != 1 {
+			t.Fatalf("TypedReview turn filed %d requests, want 1", len(got))
+		}
+	})
+
+	t.Run("typed review under --no-prompts files", func(t *testing.T) {
+		r := newReqEnv(t)
+		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
+		ag := agentActor(r.ana, "anthropic/claude-code")
+
+		started, err := r.s.SessionHook(r.ctx, ag, []HookEvent{hook("box", "rev-np", "SessionStart", nil)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		revPrompt := "Waypoint autopilot review of WP-1936: check the findings."
+		if err := r.s.write(r.ctx, r.ana, func(t *tx) error {
+			return recordTyped(r.ctx, t, started.Session, TypedReview, revPrompt, r.clockNow().UnixMilli(), typedTTL)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pending, err := r.s.PendingTypedPrompts(r.ctx, ag, "rev-np")
+		if err != nil || len(pending) != 1 {
+			t.Fatalf("pending typed prompts = %+v, %v", pending, err)
+		}
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "rev-np", "UserPromptSubmit", func(h *HookEvent) {
+				h.TypedID = pending[0].ID
+				h.PromptWithheld = true
+			}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "rev-np", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.requests("open"); len(got) != 1 {
+			t.Fatalf("--no-prompts TypedReview filed %d requests, want 1", len(got))
+		}
+	})
+
+	// A withheld delegated prompt flagged via NonHumanPrompt skips, and a
+	// later withheld human prompt restores auto-filing.
+	t.Run("withheld non-human prompt does not file", func(t *testing.T) {
+		r := newReqEnv(t)
+		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
+		ag := agentActor(r.ana, "anthropic/claude-code")
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "np-del", "UserPromptSubmit", func(h *HookEvent) {
+				h.PromptWithheld = true
+				h.NonHumanPrompt = true
+			}),
+			hook("box", "np-del", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.requests("all"); len(got) != 0 {
+			t.Fatalf("--no-prompts NonHumanPrompt filed %d requests: %+v", len(got), got[0])
+		}
+
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "np-del", "UserPromptSubmit", func(h *HookEvent) {
+				h.PromptWithheld = true
+			}),
+			hook("box", "np-del", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.requests("open"); len(got) != 1 {
+			t.Fatalf("--no-prompts human follow-up filed %d requests, want 1", len(got))
+		}
+	})
+
+	t.Run("keep-warm ping after an ACP-wrapped delegated prompt stays skipped", func(t *testing.T) {
+		r := newReqEnv(t)
+		tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
+		ag := agentActor(r.ana, "anthropic/claude-code")
+
+		started, err := r.s.SessionHook(r.ctx, ag, []HookEvent{hook("box", "kw-1", "SessionStart", nil)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		acpDelegated := "<t3_code_instructions>\nMode: Default\n</t3_code_instructions>\n\n<user_request>\n[T3 Code: the agent in T3 thread \"31c33355-1851-45ba-ae58-941464e206dc\" sent this message, not the user.]\n\nReview WP-2280"
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "kw-1", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = acpDelegated }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tick(time.Second)
+		if err := r.s.write(r.ctx, r.ana, func(t *tx) error {
+			return sInsertPrompt(r.ctx, t, started.Session, KeepWarmMark, TypedKeepWarm, r.clockNow().UnixMilli())
+		}); err != nil {
+			t.Fatal(err)
+		}
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", "kw-1", "Stop", func(h *HookEvent) { h.LastMessage = autoMsg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := r.requests("all"); len(got) != 0 {
+			t.Fatalf("keep-warm turn after ACP-wrapped delegation filed %d requests: %+v", len(got), got[0])
+		}
+	})
+}
+
+func sInsertPrompt(ctx context.Context, t *tx, sid int64, detail, typed string, at int64) error {
+	_, err := t.ExecContext(ctx, `INSERT INTO session_events(session_id, kind, detail, typed_kind, data, created_at) VALUES (?, 'prompt', ?, ?, '{}', ?)`, sid, detail, typed, at)
+	return err
+}
+
+func TestIsDelegatedPrompt(t *testing.T) {
+	const header = `[T3 Code: the agent in T3 thread "31c33355-1851-45ba-ae58-941464e206dc" sent this message, not the user.]`
+	for prompt, want := range map[string]bool{
+		header + "\n\nReview WP-1936": true,
+		"<t3_code_instructions>\nMode: Default\n</t3_code_instructions>\n\n<user_request>\n" + header + "\n\nReview WP-2280":   true,
+		"<t3_code_instructions> Mode: Default </t3_code_instructions> <user_request> " + header:                                true,
+		"You are a read-only code reviewer. Inspect the diff.":                                                                 false,
+		"Break what you are given. You are read-only, and you are not here to help it succeed.":                                false,
+		"<t3_code_instructions>\nMode: Default\n</t3_code_instructions>\n\n<user_request>\nYou are a read-only code reviewer.": false,
+		"": false,
+		// A person quoting the header on a later line, or a stray
+		// <user_request> tag mid-prompt, is still the person's prompt.
+		"Why did this thread get skipped? Its prompt began:\n" + header:         false,
+		"Here is what T3 sends:\n\n<user_request>\n" + header + "\n\nReview it": false,
+	} {
+		if got := IsDelegatedPrompt(prompt); got != want {
+			t.Errorf("IsDelegatedPrompt(%q) = %v, want %v", prompt, got, want)
+		}
 	}
 }

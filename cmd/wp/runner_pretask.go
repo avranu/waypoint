@@ -248,15 +248,22 @@ func (p *runnerProc) runPreTaskPostWorktree(ctx context.Context, pl *core.Pipeli
 // post_worktree step so callers fail closed if a worktree cannot be prepared
 // (audit 2455.5).
 func hasBlockingPostWorktree(pl *core.PipelinePreTaskPlan) bool {
+	return len(postWorktreeSteps(pl, true)) > 0
+}
+
+// postWorktreeSteps names pl's enabled post_worktree steps, only the blocking
+// ones when blockingOnly is set.
+func postWorktreeSteps(pl *core.PipelinePreTaskPlan, blockingOnly bool) []string {
 	if pl == nil {
-		return false
+		return nil
 	}
+	var out []string
 	for _, blk := range pl.Blocks {
-		if blk.Enabled && blk.Blocking && blk.EffectivePhase() == "post_worktree" {
-			return true
+		if blk.Enabled && (blk.Blocking || !blockingOnly) && blk.EffectivePhase() == "post_worktree" {
+			out = append(out, cmpStr(blk.Label, blk.ID))
 		}
 	}
-	return false
+	return out
 }
 
 // hasBlockingStackBase reports whether stack_base_detect is enabled and blocking.

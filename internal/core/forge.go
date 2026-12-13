@@ -467,6 +467,10 @@ type ProjectRepo struct {
 	// DeleteMergedBranches: Waypoint deletes the repo's merged branches on
 	// the forge (WP-140).
 	DeleteMergedBranches bool `json:"delete_merged_branches"`
+	// SkipReviewOnLowQuota: when an OpenLLMs adversarial review fails and
+	// Claude quota is nearing exhaustion, skip the Claude fallback review,
+	// ship anyway, and queue a retrospective review after quota resets (WP-1081).
+	SkipReviewOnLowQuota bool `json:"skip_review_on_low_quota"`
 	// LineCandidates: the merge line builds a candidate branch and tests
 	// pull requests on it; off, each is tested on its own branch (ADR152).
 	LineCandidates bool       `json:"line_candidates"`
@@ -521,7 +525,7 @@ func (s *Service) ListProjectRepos(ctx context.Context, actor *Actor, projectRef
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT r.id, r.forge_id, f.name, r.repo, r.sync_issues, r.post_comments, r.bots, r.review_gate, r.gate_severity, r.last_synced_at,
 		r.hook_state, r.hook_note, r.hook_checked_at, r.hook_seen_at,
-		r.auto_merge, r.auto_merge_into, r.auto_merge_bases, r.required_checks, r.review_wait_minutes, r.quiet_minutes, r.external_reviewers, r.delete_merged_branches, r.line_candidates
+		r.auto_merge, r.auto_merge_into, r.auto_merge_bases, r.required_checks, r.review_wait_minutes, r.quiet_minutes, r.external_reviewers, r.delete_merged_branches, r.skip_review_on_low_quota, r.line_candidates
 		FROM project_repos r JOIN forges f ON f.id = r.forge_id WHERE r.project_id = ? ORDER BY r.repo`, p.ID)
 	if err != nil {
 		return nil, err
@@ -536,7 +540,7 @@ func (s *Service) ListProjectRepos(ctx context.Context, actor *Actor, projectRef
 		var wait, quiet int
 		var reviewers sql.NullString
 		if err := rows.Scan(&r.ID, &r.ForgeID, &r.ForgeName, &r.Repo, &r.SyncIssues, &r.PostComments, &r.Bots, &r.ReviewGate, &r.GateSeverity, &last,
-			&r.HookState, &r.HookNote, &checked, &seen, &auto, &into, &bases, &required, &wait, &quiet, &reviewers, &r.DeleteMergedBranches, &r.LineCandidates); err != nil {
+			&r.HookState, &r.HookNote, &checked, &seen, &auto, &into, &bases, &required, &wait, &quiet, &reviewers, &r.DeleteMergedBranches, &r.SkipReviewOnLowQuota, &r.LineCandidates); err != nil {
 			return nil, err
 		}
 		r.MergePolicy = readPolicy(auto, into, bases, required, wait, quiet, reviewers)
@@ -582,6 +586,7 @@ func (s *Service) AddProjectRepo(ctx context.Context, actor *Actor, projectRef s
 		return nil, invalid("repo must look like owner/name")
 	}
 	var id int64
+	var skipLowQuota bool
 	err = s.write(ctx, actor, func(t *tx) error {
 		if _, err := t.ExecContext(ctx, `INSERT INTO project_repos(project_id, forge_id, repo, sync_issues, created_at, hook_state) VALUES (?,?,?,?,?,?)
 			ON CONFLICT(project_id, forge_id, repo) DO UPDATE SET sync_issues = excluded.sync_issues, hook_state = excluded.hook_state, hook_note = ''`,
@@ -591,7 +596,7 @@ func (s *Service) AddProjectRepo(ctx context.Context, actor *Actor, projectRef s
 		if _, err := t.ExecContext(ctx, `DELETE FROM forge_repo_ignores WHERE forge_id = ? AND repo = ?`, f.ID, repo); err != nil {
 			return err
 		}
-		if err := t.QueryRowContext(ctx, `SELECT id FROM project_repos WHERE project_id = ? AND forge_id = ? AND repo = ?`, p.ID, f.ID, repo).Scan(&id); err != nil {
+		if err := t.QueryRowContext(ctx, `SELECT id, skip_review_on_low_quota FROM project_repos WHERE project_id = ? AND forge_id = ? AND repo = ?`, p.ID, f.ID, repo).Scan(&id, &skipLowQuota); err != nil {
 			return err
 		}
 		t.emit(withHint(&Event{Kind: EvRepoHook, ProjectID: p.ID}, &repoHookJob{install: id}))
@@ -615,7 +620,7 @@ func (s *Service) AddProjectRepo(ctx context.Context, actor *Actor, projectRef s
 		})
 	}
 	pol := MergePolicy{AutoMerge: true, RequiredChecks: []string{}, ReviewWaitMinutes: defaultReviewWait, QuietMinutes: defaultQuiet, ExternalReviewers: []string{}}
-	return &ProjectRepo{ID: id, ForgeID: f.ID, ForgeName: f.Name, Repo: repo, SyncIssues: syncIssues, HookState: hookPending, MergePolicy: pol}, nil
+	return &ProjectRepo{ID: id, ForgeID: f.ID, ForgeName: f.Name, Repo: repo, SyncIssues: syncIssues, SkipReviewOnLowQuota: skipLowQuota, HookState: hookPending, MergePolicy: pol}, nil
 }
 
 // UpdateProjectRepo switches issue sync or comment posting for an attached repo.
@@ -1197,10 +1202,17 @@ func (s *Service) handleForgeEvent(ctx context.Context, f *Forge, ev *forgeEvent
 		if !ev.comment.onPR {
 			return s.importForgeComment(ctx, f, ev.repo, ev.comment.number, ev.comment.action, ev.comment.ForgeComment)
 		}
-		if ev.comment.action == "created" {
+		switch ev.comment.action {
+		case "created":
 			s.onPRComment(ctx, f, ev.repo, ev.comment.number, ev.comment.ForgeComment)
 			s.onPRActivity(ctx, f, ev.repo, &forgeReviewEvent{number: ev.comment.number, kind: "commented", ForgeComment: ev.comment.ForgeComment})
 			s.checkAfterActivity(ctx, f, ev.repo, ev.comment.number)
+		case "edited":
+			at := ev.comment.UpdatedAt
+			if at.IsZero() {
+				at = s.now()
+			}
+			s.maybeNoteCodeRabbitRateLimitForRepo(ctx, f, ev.repo, ev.comment.number, ev.comment.Author, ev.comment.Body, at)
 		}
 	}
 	return nil

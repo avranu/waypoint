@@ -651,7 +651,7 @@ func TestSupersedePullRequestAgentRules(t *testing.T) {
 	fpOpened := ForgePR{Number: 450, Title: "Opened by wp ship", Author: "sam", HeadRef: "t3/opened", HeadSHA: "4504504aaaa",
 		BaseRef: "main", HeadRepo: "me/app", State: "open"}
 	be.sg.setPR(be.f, "me/app", fpOpened, sampleDiff)
-	if _, err := be.s.recordOpened(be.ctx, be.agent, be.p.ID, be.f, "me/app", &fpOpened, false, 0); err != nil {
+	if _, err := be.s.recordOpened(be.ctx, be.agent, be.p.ID, be.f, "me/app", &fpOpened, false, 0, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := be.s.SupersedePullRequest(be.ctx, be.agent, be.pr(450).ID, SupersedePRInput{
@@ -702,7 +702,7 @@ func TestSupersedePullRequestAgentRules(t *testing.T) {
 		fp := ForgePR{Number: tc.num, Title: "Found already open", Author: tc.login, HeadRef: fmt.Sprintf("found-%d", tc.num),
 			HeadSHA: fmt.Sprintf("%d%daaaa", tc.num, tc.num), BaseRef: "main", HeadRepo: "me/app", State: "open"}
 		be.sg.setPR(be.f, "me/app", fp, sampleDiff)
-		if _, err := be.s.recordOpened(be.ctx, be.agent, be.p.ID, be.f, "me/app", &fp, true, 0); err != nil {
+		if _, err := be.s.recordOpened(be.ctx, be.agent, be.p.ID, be.f, "me/app", &fp, true, 0, false); err != nil {
 			t.Fatal(err)
 		}
 		if be.pr(tc.num).Agent == "" {

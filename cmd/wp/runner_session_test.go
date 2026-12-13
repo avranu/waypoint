@@ -4,10 +4,13 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -444,4 +447,54 @@ func TestNoteRunnerMessageExpiryCapAndKeepWarmSkip(t *testing.T) {
 	if !c.takeRunnerMessage("s-cap", fmt.Sprintf("msg-%d", postedMaxPerSession+5)) {
 		t.Error("newest message was not kept")
 	}
+}
+
+// Audit 3480.4 & 3480.9: a failed typed-start POST in execSession writes its
+// warning to p.c.err under p.logMu when p.c.err is set, and falls back to
+// p.logf (p.c.out) without panicking when p.c.err is nil.
+func TestExecSessionTypedStartWarnPath(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":"boom"}`, http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "wp_test")
+
+	oldNext := runWpNext
+	t.Cleanup(func() { runWpNext = oldNext })
+	runWpNext = func(context.Context, string, []string, string, string) (string, error) { return "THE-ANSWER", nil }
+	oldBackoff := typedStartBackoff
+	t.Cleanup(func() { typedStartBackoff = oldBackoff })
+	typedStartBackoff = []time.Duration{0}
+
+	fakeCLI(t, "claude", fakeClaudeBG)
+	dir := t.TempDir()
+
+	t.Run("writes warning to p.c.err", func(t *testing.T) {
+		var out, errBuf bytes.Buffer
+		p := newTestProc(t, dir)
+		p.c = &cli{out: &out, err: &errBuf, agent: "none"}
+		p.clis = []runnerCLI{{Name: "claude"}}
+		o := p.execSession(context.Background(), newRun(time.Minute), sessionJob{Dir: dir, Task: "APP-1", Kickoff: "KICKOFF"})
+		if o.State != "done" {
+			t.Fatalf("outcome = %+v", o)
+		}
+		if !strings.Contains(errBuf.String(), "couldn't tell Waypoint what this session starts with") {
+			t.Errorf("expected warning on p.c.err, got %q", errBuf.String())
+		}
+	})
+
+	t.Run("falls back to p.c.out when p.c.err is nil", func(t *testing.T) {
+		var out bytes.Buffer
+		p := newTestProc(t, dir)
+		p.c = &cli{out: &out, err: nil, agent: "none"}
+		p.clis = []runnerCLI{{Name: "claude"}}
+		o := p.execSession(context.Background(), newRun(time.Minute), sessionJob{Dir: dir, Task: "APP-1", Kickoff: "KICKOFF"})
+		if o.State != "done" {
+			t.Fatalf("outcome = %+v", o)
+		}
+		if !strings.Contains(out.String(), "couldn't tell Waypoint what this session starts with") {
+			t.Errorf("expected fallback warning on p.c.out, got %q", out.String())
+		}
+	})
 }

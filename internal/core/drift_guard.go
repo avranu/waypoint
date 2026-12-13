@@ -857,7 +857,7 @@ func (s *Service) footprintContext(ctx context.Context, b *Babysit, pr *PullRequ
 		if !r.Pushed || r.At.Before(fp.Ship.At) {
 			continue
 		}
-		fmt.Fprintf(&diffs, "\nRound %d (on %s, for %s) pushed:\n", r.N, short(r.SHA), roundWork(r.Checks, r.Conflict, r.Comments, r.Findings))
+		fmt.Fprintf(&diffs, "\nRound %d (on %s, for %s) pushed:\n", r.N, short(r.SHA), roundWorkWithChurn(r.Checks, r.Conflict, r.Comments, r.Findings, r.ChurnHold))
 		if r.Diff == "" {
 			diffs.WriteString("(its diff wasn't kept)\n")
 			continue

@@ -28,7 +28,7 @@ const (
 	runnerInputMax        = 4 << 20
 )
 
-var runnerJobSources = []string{"request_apply", "request_cell", "request_decision", "automation_step", "bot_run", "babysit", "session_message", "session_batch", "manual", "kit_rollout", "autopilot", autopilotReviewSource, "audit", cacheWarmSource, reviewCompactSource, deferredCompactSource, prepAgentSource, babysitHeldSource}
+var runnerJobSources = []string{"request_apply", "request_cell", "request_decision", "request_watch", "automation_step", "bot_run", "babysit", "session_message", "session_batch", "manual", "kit_rollout", "autopilot", autopilotReviewSource, "audit", cacheWarmSource, reviewCompactSource, deferredCompactSource, prepAgentSource, babysitHeldSource}
 
 // default timeouts, seconds (JobAutopilot / JobAutopilotStart = 1500s + 5m runnerExpireAfter = 30m, matching autopilotRunningJobMax; audit 2541.1)
 var runnerTimeouts = map[string]int{JobCommand: 600, JobApply: 300, JobAgent: 1800, JobReview: 900, JobSession: 120, JobMessage: 60, JobAutopilot: 1500, JobAutopilotStart: 1500, JobAudit: 2700, JobObjective: objectiveJobTimeout}
@@ -414,7 +414,19 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		case len(in.Agent) > 200 || len(in.Title) > 2000 || strings.ContainsFunc(in.Agent+in.Title, unicode.IsControl):
 			return n, "", nil, invalid("the agent or title is too long")
 		}
-		in.Dir, n.dir, n.cli, v = dir, dir, "claude", in
+		cli := "claude"
+		if strings.TrimSpace(in.Model) != "" {
+			spec, err := ParseAutopilotModel(in.Model)
+			if err != nil {
+				return n, "", nil, err
+			}
+			in.Model = spec.Raw
+			cli = spec.CLI
+			if spec.Surface == "t3" {
+				n.feature = FeatureAutopilotT3
+			}
+		}
+		in.Dir, n.dir, n.cli, v = dir, dir, cli, in
 		title = "Autopilot: start a session for " + in.Key
 	default:
 		return n, "", nil, invalid("kind must be command, apply, agent, review, audit, session, message, autopilot or autopilot_start")

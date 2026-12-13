@@ -54,6 +54,8 @@ export interface AutopilotLimits {
   spend_left?: boolean
   /** while it does, autopilot sessions at once across your projects */
   spend_at_once?: number
+  /** which model/surface picks up autopilot tasks: t3/antigravity/gemini-4-neon, claude, claude/sonnet, … */
+  model?: string
 }
 
 export type Priority = 'low' | 'medium' | 'high' | 'urgent'
@@ -88,6 +90,39 @@ export interface ReviewModelOptions {
   runners: ReviewModelOption[]
   default_text: string
   max_text: number
+}
+
+/** One selectable model for autopilot's own task sessions (WP-2241). */
+export interface AutopilotModelOption {
+  value: string
+  label: string
+  note?: string
+  surface: 't3' | 'tmux' | string
+  quota_pool?: string
+  available: boolean
+}
+
+export interface AutopilotModelOptions {
+  default_model: string
+  t3: AutopilotModelOption[]
+  tmux: AutopilotModelOption[]
+}
+
+/** Human-readable name for a saved autopilot model value. */
+export function autopilotModelLabel(
+  value: string | undefined,
+  opts: AutopilotModelOptions | undefined,
+): string {
+  const v = value || opts?.default_model || 't3/antigravity/gemini-4-neon'
+  if (opts) {
+    const t3 = opts.t3.find((m) => m.value === v)
+    if (t3) return `${t3.label} (via T3)`
+    const tmux = opts.tmux.find((m) => m.value === v)
+    if (tmux) return tmux.label
+  }
+  if (v === 't3/antigravity/gemini-4-neon') return 'Gemini 4 Neon (via T3)'
+  if (v === 'claude') return 'Claude Code (tmux)'
+  return v
 }
 
 export type StepState = 'due' | 'waiting' | 'starting' | 'started' | 'stopped' | 'failed'
@@ -153,8 +188,29 @@ export function openSessionLine(x: AutopilotOpenSession): string {
   return 'Idle.'
 }
 
+/** One provider quota pool's readings (Claude Code, Antigravity Gemini, …). */
+export interface AutopilotQuotaPool {
+  pool: string
+  label: string
+  active?: boolean
+  week_percent?: number
+  week_even?: number
+  week_resets_at?: string
+  week_reset_at?: string
+  week_reset_was?: number
+  week_cap?: number
+  five_cap?: number
+  five_hour_percent?: number
+  five_hour_resets_at?: string
+  quota_sampled_at?: string
+  quota_unknown?: boolean
+  paused_because?: string
+  quota_held?: string
+}
+
 export interface AutopilotMeter {
   hourly_usd: number
+  active_pool?: string
   week_percent?: number
   week_even?: number
   week_resets_at?: string
@@ -171,6 +227,11 @@ export interface AutopilotMeter {
   quota_off_until?: string
   /** while they are off: what they would pause for now */
   quota_held?: string
+  /** per-pool readings across Claude Code and Antigravity/Gemini (WP-2241) */
+  pools?: AutopilotQuotaPool[]
+  combined_week_percent?: number
+  combined_week_even?: number
+  combined_pool_count?: number
 }
 
 export interface AutopilotOverview {

@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 const (
@@ -40,12 +42,22 @@ const (
 	delegUsageWithin = 14 * 24 * time.Hour
 )
 
-// delegArmDef is a way of working. A changed text is a new key (scouts-2),
-// tested as new; a key no longer here stays in the history and the
-// estimate, and is never drawn.
+// delegArmDef is a delegation strategy. Changing an arm's strategy is a new
+// key (scouts-2), tested as new; a key no longer here stays in the history
+// and the estimate, and is never drawn. Translating the same strategy into a
+// non-Claude harness's native subagent primitives keeps the strategy key so
+// Claude's trial history stays continuous, and records the harness column on
+// delegation_assignments so estimates can adjust for harness differences
+// (WP-2260).
 type delegArmDef struct {
 	Key, Label, Text, Round string
 }
+
+const (
+	delegAgySonnet = "claudeAgent/claude-sonnet-5-5"
+	delegAgyHaiku  = "claudeAgent/claude-haiku-5-5"
+	delegAgyNeon   = "antigravity/gemini-4-neon"
+)
 
 const delegClaims = "A worker's findings and claims are leads, not facts: check each before you act on it, and decide each one: fixed, rejected (say why in your summary), or filed (`wp new`). " +
 	"Waypoint measures the task's cost by model and how its work holds up by itself; no report is needed."
@@ -71,6 +83,150 @@ func delegArmDef0(key string) (delegArmDef, bool) {
 		}
 	}
 	return delegArmDef{}, false
+}
+
+// classifyDelegCLI maps an agent_sessions.cli value to a delegation harness
+// key, reusing internal/harness's adapter registry for canonical names and
+// aliases (so "gemini" maps to "gemini-cli" and "agy"/"t3"/"t3code" map to
+// "antigravity"). Any unknown non-empty CLI string is preserved as a generic
+// non-Claude harness.
+func classifyDelegCLI(cli string) string {
+	s := strings.ToLower(strings.TrimSpace(cli))
+	if s == "" || s == "unknown" {
+		return ""
+	}
+	if a := harness.ByName(s); a != nil {
+		return a.Name()
+	}
+	return s
+}
+
+// classifyDelegAgent maps an actor.Agent or actor.AgentEnv string to a
+// delegation harness key. Returns "" when unrecognized so callers can fall
+// back to another source or default to Claude Code. Note: unlike
+// classifyDelegCLI (where CLI "gemini" is Gemini CLI), an agent/model identity
+// containing "gemini" without "gemini-cli" (e.g. MCP Gemini sessions in T3
+// Code) maps to "antigravity"; Gemini CLI shells always send AgentEnv
+// "google/gemini-cli", which matches the "gemini-cli" branch first.
+func classifyDelegAgent(agent string) string {
+	s := strings.ToLower(strings.TrimSpace(agent))
+	switch {
+	case s == "":
+		return ""
+	case s == "agy" || strings.Contains(s, "antigravity") || strings.Contains(s, "t3code") || strings.Contains(s, "t3-code"):
+		return "antigravity"
+	case strings.Contains(s, "gemini-cli"):
+		return "gemini-cli"
+	case strings.Contains(s, "gemini"):
+		return "antigravity"
+	case strings.Contains(s, "codex"):
+		return "codex"
+	case strings.Contains(s, "opencode"):
+		return "opencode"
+	case strings.Contains(s, "cursor"):
+		return "cursor"
+	case strings.Contains(s, "claude") || strings.Contains(s, "anthropic"):
+		return "claude"
+	default:
+		return ""
+	}
+}
+
+func delegGenericArmText(arm, subagentTool string) string {
+	switch arm {
+	case delegArmScouts:
+		return "Delegation (Waypoint's delegation trial, arm scouts): hand the reading to lightweight read-only subagents (" + subagentTool + "): " +
+			"finding where things are, reading files, logs and run output and summarizing them, running tests and reporting what failed, and a first review of slices of your diff. " +
+			"Brief each with the paths and the question and ask for file:line evidence; run independent ones in parallel. You design, edit and fix yourself. " + delegClaims
+	case delegArmManager:
+		return "Delegation (Waypoint's delegation trial, arm manager): work as the manager. Use lightweight read-only subagents (" + subagentTool + ") for searching, reading and summarizing files, logs and test output, and reviewing slices of the diff. " +
+			"Use a dedicated implementation subagent (" + subagentTool + ") for code changes: give it the plan, the files, and the tests to write first, and hand test failures and review findings back to an implementation subagent rather than fixing them yourself. " +
+			"You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. " + delegClaims
+	}
+	return ""
+}
+
+func delegGenericArmRound(arm, subagentHint string) string {
+	via := ""
+	if subagentHint != "" {
+		via = " (" + subagentHint + ")"
+	}
+	switch arm {
+	case delegArmScouts:
+		return "Delegation (arm scouts): lightweight read-only subagents" + via + " may check findings for you (one finding each, file:line evidence asked); you decide each verdict and make the fixes."
+	case delegArmManager:
+		return "Delegation (arm manager): hand the findings you judge real to an implementation subagent" + via + " to write the failing test and the fix, read its diff, and record each verdict yourself."
+	}
+	return ""
+}
+
+// delegArmText returns the initial take delegation instructions for arm,
+// adapted to harness while preserving Claude Code's exact text and arm keys
+// (WP-2260).
+func delegArmText(arm, h string) string {
+	d, ok := delegArmDef0(arm)
+	if !ok || arm == delegArmNone {
+		return ""
+	}
+	if h == "" || h == "claude" || h == "unknown" {
+		return d.Text
+	}
+	switch h {
+	case "antigravity":
+		switch arm {
+		case delegArmScouts:
+			return "Delegation (Waypoint's delegation trial, arm scouts): hand the reading to scouts instead of reading everything into your main context: " +
+				"use delegate_task to " + delegAgySonnet + " explicitly instructing it to run fanout-coordinator (spawning parallel Haiku subagents, overriding the default single-agent child rule) " +
+				"for multi-file searching, reading, log/test summarization, claim verification, and diff-slice checks, " +
+				"or use direct delegate_task to " + delegAgyHaiku + " for focused read-only checks (or native invoke_subagent for same-provider checks). " +
+				"Brief each with the paths and the question and ask for file:line evidence; run independent ones in parallel. You design, edit and fix yourself. " + delegClaims
+		case delegArmManager:
+			return "Delegation (Waypoint's delegation trial, arm manager): work as the manager. " +
+				"Delegate searching, reading, log/test summarization, claim verification, and diff-slice checks via delegate_task to " + delegAgySonnet + " explicitly instructing it to run fanout-coordinator (spawning parallel Haiku subagents, overriding the default single-agent child rule), " +
+				"or direct delegate_task to " + delegAgyHaiku + " (or native invoke_subagent for same-provider checks); reserve " + delegAgySonnet + " strictly for fanout-coordinator research/verification and adversarial reviews. " +
+				"Delegate code changes to a Gemini 4 Neon implementer (native invoke_subagent with model: \"inherit\", or a fresh delegate_task to " + delegAgyNeon + "): give it the plan, the files, and the tests to write first, and send test failures and review findings back via native invoke_subagent or a fresh delegate_task to " + delegAgyNeon + " (not t3_thread_send) rather than fixing them yourself. " +
+				"You decide what to do, write the briefs, check what workers claim, and read the final diff before you ship. Take the work back only when the worker fails twice on the same thing, or the change is a few lines. " + delegClaims
+		}
+	case "codex":
+		if s := delegGenericArmText(arm, "via spawn_agent"); s != "" {
+			return s
+		}
+	default:
+		if s := delegGenericArmText(arm, "using your harness's subagent tool"); s != "" {
+			return s
+		}
+	}
+	return d.Text
+}
+
+// delegArmRound returns the review-round delegation line for arm, adapted to
+// harness while preserving Claude Code's exact text (WP-2260).
+func delegArmRound(arm, h string) string {
+	d, ok := delegArmDef0(arm)
+	if !ok || arm == delegArmNone {
+		return ""
+	}
+	if h == "" || h == "claude" || h == "unknown" {
+		return d.Round
+	}
+	switch h {
+	case "antigravity":
+		switch arm {
+		case delegArmScouts:
+			return "Delegation (arm scouts): delegate finding checks to scouts — use delegate_task to " + delegAgySonnet + " running fanout-coordinator (spawning parallel Haiku subagents), direct delegate_task to " + delegAgyHaiku + ", or native invoke_subagent (one finding each, file:line evidence asked); you decide each verdict and make the fixes."
+		case delegArmManager:
+			return "Delegation (arm manager): hand the findings you judge real to a Gemini 4 Neon implementer (native invoke_subagent with model: \"inherit\", or a fresh delegate_task to " + delegAgyNeon + ", not t3_thread_send) to write the failing test and the fix, read its diff, and record each verdict yourself."
+		}
+	case "codex":
+		if s := delegGenericArmRound(arm, "via spawn_agent"); s != "" {
+			return s
+		}
+	default:
+		if s := delegGenericArmRound(arm, ""); s != "" {
+			return s
+		}
+	}
+	return d.Round
 }
 
 func delegArmLabel(key string) string {
@@ -100,6 +256,7 @@ type delegRow struct {
 	issue        int64
 	key          string
 	arm, policy  string
+	harness      string
 	risk         string
 	textLen      int
 	assigned     int64
@@ -127,16 +284,56 @@ type delegGuardFit struct {
 	tasks int
 }
 
-// delegPolicy is the estimate as last worked out.
+// delegPolicy is the estimate as last worked out. Claude Code's estimate is
+// the root policy; non-Claude harnesses with rows are fitted separately under
+// byHarness, by the harness each arm was drawn for (WP-2260).
 type delegPolicy struct {
-	at       time.Time
-	arms     []string
-	primary  *prepMix
-	guards   []delegGuardFit
-	blocked  map[string]string
-	rows     []*delegRow
-	measured int
-	byArm    map[string]int
+	at        time.Time
+	arms      []string
+	primary   *prepMix
+	guards    []delegGuardFit
+	blocked   map[string]string
+	rows      []*delegRow
+	measured  int
+	byArm     map[string]int
+	byHarness map[string]*delegPolicy
+}
+
+// delegPartition is the estimate a delegation_assignments.harness value
+// belongs to. It is the harness of the agent the arm was drawn for, recorded
+// at the draw and never changed. Rows drawn before it was recorded, and draws
+// for callers that carry no harness evidence, hold "" and stay in Claude
+// Code's estimate, as every row did before WP-2260; Waypoint does not guess a
+// harness for them after the fact.
+func delegPartition(stored string) string {
+	return cmp(stored, "claude")
+}
+
+// delegTextHarness is the harness whose words a task's arm is rendered in:
+// the caller's when it carries evidence, else the harness the arm was drawn
+// for, else Claude Code. The arm itself never changes, so an agent on
+// another harness taking a task over is told the same arm in its own tools.
+func delegTextHarness(caller, stored string) string {
+	return cmp(caller, delegPartition(stored))
+}
+
+// forHarness returns the isolated estimate for harness h (a prior-only policy
+// when h has no drawn tasks yet).
+func (p *delegPolicy) forHarness(h string) *delegPolicy {
+	h = delegPartition(h)
+	if p != nil && p.byHarness != nil {
+		if sub := p.byHarness[h]; sub != nil {
+			return sub
+		}
+	}
+	if h == "claude" && p != nil {
+		return p
+	}
+	at := time.Time{}
+	if p != nil {
+		at = p.at
+	}
+	return delegPolicyFit(nil, at)
 }
 
 // delegPolicyNow is the estimate, worked out again when older than
@@ -200,7 +397,7 @@ const delegIn = `(SELECT issue_id FROM delegation_assignments)`
 
 // delegRows reads every task given an arm, and what came of it.
 func (s *Service) delegRows(ctx context.Context, now time.Time) ([]*delegRow, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.issue_id, p.key || '-' || i.number, a.arm, a.policy, a.risk, a.text_len, a.assigned_at,
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.issue_id, p.key || '-' || i.number, a.arm, a.policy, a.harness, a.risk, a.text_len, a.assigned_at,
 			i.project_id, i.type, coalesce(i.resolved_at, 0), coalesce(st.category = 'done', 0)
 		FROM delegation_assignments a JOIN issues i ON i.id = a.issue_id JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
 		ORDER BY a.assigned_at, a.issue_id`)
@@ -213,7 +410,7 @@ func (s *Service) delegRows(ctx context.Context, now time.Time) ([]*delegRow, er
 	oldest := now.UnixMilli()
 	for rows.Next() {
 		r := &delegRow{severity: map[string]int{}, audit: map[string]int{}}
-		if err := rows.Scan(&r.issue, &r.key, &r.arm, &r.policy, &r.risk, &r.textLen, &r.assigned, &r.project, &r.typ, &r.resolved, &r.done); err != nil {
+		if err := rows.Scan(&r.issue, &r.key, &r.arm, &r.policy, &r.harness, &r.risk, &r.textLen, &r.assigned, &r.project, &r.typ, &r.resolved, &r.done); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -432,8 +629,31 @@ func (s *Service) delegPolicyCompute(ctx context.Context, now time.Time) (*deleg
 	return delegPolicyFrom(rows, now), nil
 }
 
-// delegPolicyFrom is the estimate from rows (apart, for tests).
+// delegPolicyFrom builds isolated per-harness estimates from rows (apart, for
+// tests). Claude Code's estimate is returned at the root, and any non-Claude
+// harness with drawn rows gets its own entry in byHarness so per-arm effects,
+// guards, counts and Thompson draws are kept by the harness drawn for. A task
+// another harness later takes over stays in that estimate, though it was told
+// the arm in the other harness's words (WP-2297).
 func delegPolicyFrom(rows []*delegRow, now time.Time) *delegPolicy {
+	groups := map[string][]*delegRow{}
+	for _, r := range rows {
+		h := delegPartition(r.harness)
+		groups[h] = append(groups[h], r)
+	}
+	pol := delegPolicyFit(groups["claude"], now)
+	pol.byHarness = map[string]*delegPolicy{"claude": pol}
+	for h, hrows := range groups {
+		if h == "claude" {
+			continue
+		}
+		pol.byHarness[h] = delegPolicyFit(hrows, now)
+	}
+	return pol
+}
+
+// delegPolicyFit fits one harness's rows on their own.
+func delegPolicyFit(rows []*delegRow, now time.Time) *delegPolicy {
 	pol := &delegPolicy{at: now, blocked: map[string]string{}, rows: rows, byArm: map[string]int{}}
 	for _, d := range delegArmDefs {
 		if d.Key != delegArmNone {
@@ -524,22 +744,83 @@ type DelegationArm struct {
 	Text   string `json:"text,omitempty"`
 }
 
-func delegationArmOut(arm, policy string) *DelegationArm {
-	d, _ := delegArmDef0(arm)
-	return &DelegationArm{Arm: arm, Policy: policy, Text: d.Text}
+// delegHarnessOfSessionRow resolves the harness from an agent_sessions row
+// (cli first, then agent); "" when there is no session or it names none. A
+// read error is returned, never taken for "no harness".
+func (s *Service) delegHarnessOfSessionRow(ctx context.Context, q queryer, sessionID int64) (string, error) {
+	if sessionID == 0 {
+		return "", nil
+	}
+	var cli, agent string
+	err := q.QueryRowContext(ctx, `SELECT coalesce(cli, ''), coalesce(agent, '') FROM agent_sessions WHERE id = ?`, sessionID).Scan(&cli, &agent)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if h := classifyDelegCLI(cli); h != "" {
+		return h, nil
+	}
+	return classifyDelegAgent(agent), nil
 }
 
-// delegAssignmentOf is the task's arm, nil when it has none.
-func (s *Service) delegAssignmentOf(ctx context.Context, q queryer, issueID int64) (*DelegationArm, error) {
-	var arm, policy string
-	err := q.QueryRowContext(ctx, `SELECT arm, policy FROM delegation_assignments WHERE issue_id = ?`, issueID).Scan(&arm, &policy)
+// delegHarnessForActor resolves an actor's harness from its session row (cli,
+// then agent), falling back to its AgentEnv and Agent identity. An
+// unrecognized non-empty Agent or AgentEnv (other than the bare "mcp"
+// transport label) resolves to "other" so unknown non-Claude vendors get
+// generic non-Claude guidance. It returns "" when the actor carries no
+// harness evidence; such a caller is treated as Claude Code (delegPartition).
+func (s *Service) delegHarnessForActor(ctx context.Context, q queryer, a *Actor) (string, error) {
+	if a == nil {
+		return "", nil
+	}
+	h, err := s.delegHarnessOfSessionRow(ctx, q, a.Session)
+	if err != nil {
+		return "", err
+	}
+	if h != "" {
+		return h, nil
+	}
+	if h := classifyDelegAgent(a.AgentEnv); h != "" {
+		return h, nil
+	}
+	if h := classifyDelegAgent(a.Agent); h != "" {
+		return h, nil
+	}
+	// A named agent or agent-shell environment we do not recognize counts as a
+	// generic non-Claude harness rather than Claude Code; exclude the bare
+	// "mcp" transport label, which carries no harness identity.
+	if ag := strings.TrimSpace(a.Agent); ag != "" && !strings.EqualFold(ag, "mcp") {
+		return "other", nil
+	}
+	if env := strings.TrimSpace(a.AgentEnv); env != "" && !strings.EqualFold(env, "mcp") {
+		return "other", nil
+	}
+	return "", nil
+}
+
+// delegAssignment is a task's stored arm and the harness it was drawn for.
+type delegAssignment struct {
+	arm, policy, harness string
+}
+
+// delegAssignmentOf is the task's stored arm, nil when it has none.
+func (s *Service) delegAssignmentOf(ctx context.Context, q queryer, issueID int64) (*delegAssignment, error) {
+	var d delegAssignment
+	err := q.QueryRowContext(ctx, `SELECT arm, policy, harness FROM delegation_assignments WHERE issue_id = ?`, issueID).Scan(&d.arm, &d.policy, &d.harness)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return delegationArmOut(arm, policy), nil
+	return &d, nil
+}
+
+// out is the arm as told to a caller on harness caller ("" when unknown).
+func (d *delegAssignment) out(caller string) *DelegationArm {
+	return &DelegationArm{Arm: d.arm, Policy: d.policy, Text: delegArmText(d.arm, delegTextHarness(caller, d.harness))}
 }
 
 // delegUsageSeen says whether Waypoint sees the agent's usage: its
@@ -558,10 +839,20 @@ func (s *Service) delegUsageSeen(ctx context.Context, a *Actor) bool {
 
 // delegationArm is the task's way of working for an agent taking it,
 // drawn the first time and kept. A task whose risk is high is given
-// nothing said; an agent whose usage isn't seen, the best arm.
+// nothing said; an agent whose usage isn't seen, the best arm. The arm is
+// drawn from the estimate of the caller's harness, which is kept with it so
+// each harness's outcomes are fitted apart; the text is rendered in the
+// caller's harness's tools (WP-2260).
 func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via string) (*DelegationArm, error) {
+	h, err := s.delegHarnessForActor(ctx, s.db.R, a)
+	if err != nil {
+		return nil, err
+	}
 	if got, err := s.delegAssignmentOf(ctx, s.db.R, i.ID); err != nil || got != nil {
-		return got, err
+		if got == nil {
+			return nil, err
+		}
+		return got.out(h), err
 	}
 	if i.ClaimedAt == nil || s.now().Sub(*i.ClaimedAt) > delegClaimFresh {
 		return nil, nil
@@ -577,10 +868,11 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 	arm, policy, propensity := delegArmNone, "excluded", 1.0
 	shares := map[string]float64{}
 	if risk != "high" {
-		pol, err := s.delegPolicyNow(ctx)
+		all, err := s.delegPolicyNow(ctx)
 		if err != nil {
 			return nil, err
 		}
+		pol := all.forHarness(h)
 		names, loads := pol.candidates(false)
 		pb := pol.primary.pBest(loads)
 		sh := prepShares(pb, nil)
@@ -595,23 +887,32 @@ func (s *Service) delegationArm(ctx context.Context, a *Actor, i *Issue, via str
 		}
 	}
 	raw, _ := json.Marshal(shares)
-	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO delegation_assignments(issue_id, arm, policy, propensity, shares, risk, text_len, via, assigned_at)
-		VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_id) DO NOTHING`,
-		i.ID, arm, policy, propensity, string(raw), risk, prepTextLen(i), via, s.nowMS()); err != nil {
+	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO delegation_assignments(issue_id, arm, policy, propensity, shares, risk, text_len, via, assigned_at, harness)
+		VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(issue_id) DO NOTHING`,
+		i.ID, arm, policy, propensity, string(raw), risk, prepTextLen(i), via, s.nowMS(), h); err != nil {
 		return nil, err
 	}
-	return s.delegAssignmentOf(ctx, s.db.W, i.ID)
+	got, err := s.delegAssignmentOf(ctx, s.db.W, i.ID)
+	if got == nil {
+		return nil, err
+	}
+	return got.out(h), err
 }
 
 // delegationRoundLine is what a review round's prompt adds for the task's
-// arm ("" for none, or no arm).
-func (s *Service) delegationRoundLine(ctx context.Context, issueID int64) string {
+// arm ("" for none, or no arm), in the words of the reviewing session's
+// harness, else of the harness the arm was drawn for.
+func (s *Service) delegationRoundLine(ctx context.Context, issueID, sessionID int64) string {
 	got, err := s.delegAssignmentOf(ctx, s.db.R, issueID)
 	if err != nil || got == nil {
 		return ""
 	}
-	d, _ := delegArmDef0(got.Arm)
-	return d.Round
+	h, err := s.delegHarnessOfSessionRow(ctx, s.db.R, sessionID)
+	if err != nil {
+		s.log.WarnContext(ctx, "delegation: resolve review-round harness", "issue", issueID, "session", sessionID, "err", err)
+		h = ""
+	}
+	return delegArmRound(got.arm, delegTextHarness(h, got.harness))
 }
 
 // DelegationArmReport is one arm's figures.
@@ -676,14 +977,15 @@ type DelegationGuard struct {
 
 // DelegationReport is the delegation policy and what came of it.
 type DelegationReport struct {
-	At       time.Time             `json:"at"`
-	Outcome  string                `json:"outcome"`
-	Given    int                   `json:"given"`    // tasks given an arm
-	Excluded int                   `json:"excluded"` // high risk: nothing said
-	Best     int                   `json:"best"`     // usage not seen: the best arm
-	Spread   float64               `json:"spread"`
-	Arms     []DelegationArmReport `json:"arms"`
-	Guards   []DelegationGuard     `json:"guards"`
+	At        time.Time                    `json:"at"`
+	Outcome   string                       `json:"outcome"`
+	Given     int                          `json:"given"`    // tasks given an arm
+	Excluded  int                          `json:"excluded"` // high risk: nothing said
+	Best      int                          `json:"best"`     // usage not seen: the best arm
+	Spread    float64                      `json:"spread"`
+	Arms      []DelegationArmReport        `json:"arms"`
+	Guards    []DelegationGuard            `json:"guards"`
+	ByHarness map[string]*DelegationReport `json:"by_harness,omitempty"`
 }
 
 // DelegationPolicy reports the policy (wp report behavior delegation): every
@@ -759,6 +1061,15 @@ func (p *delegPolicy) report(now time.Time) *DelegationReport {
 			rep.Guards = append(rep.Guards, DelegationGuard{Guard: g.Key, Label: g.Label, Arm: arm, N: n,
 				Lo: lo, Hi: hi, Text: prepEffectText(&o, mean, lo, hi), Worse: worse, Inconclusive: inconclusive})
 		}
+	}
+	for h, sub := range p.byHarness {
+		if h == "claude" || sub == nil || sub == p {
+			continue
+		}
+		if rep.ByHarness == nil {
+			rep.ByHarness = map[string]*DelegationReport{}
+		}
+		rep.ByHarness[h] = sub.report(now)
 	}
 	return rep
 }
@@ -870,6 +1181,16 @@ func (r *DelegationReport) String() string {
 				continue
 			}
 			fmt.Fprintf(&b, "    %-8s %-65s %s, worse with probability %.2f (%.0f tasks)\n", g.Arm, g.Label, g.Text, g.Worse, g.N)
+		}
+	}
+	if len(r.ByHarness) > 0 {
+		harnesses := make([]string, 0, len(r.ByHarness))
+		for h := range r.ByHarness {
+			harnesses = append(harnesses, h)
+		}
+		slices.Sort(harnesses)
+		for _, h := range harnesses {
+			fmt.Fprintf(&b, "\n--- Harness: %s ---\n%s", h, r.ByHarness[h].String())
 		}
 	}
 	return b.String()

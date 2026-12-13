@@ -865,8 +865,8 @@ func (s *Service) CreateIssue(ctx context.Context, actor *Actor, in IssueInput) 
 	if err := actor.CanWrite(); err != nil {
 		return nil, err
 	}
-	if in.Agent != "" {
-		if err := needDelegate(actor, &in.Agent); err != nil {
+	if strings.TrimSpace(in.Agent) != "" {
+		if err := needDelegate(actor, &in.Agent, true); err != nil {
 			return nil, err
 		}
 	}
@@ -897,41 +897,107 @@ func (s *Service) CreateIssue(ctx context.Context, actor *Actor, in IssueInput) 
 		}
 		return s.GetIssue(ctx, actor, d.Key)
 	}
+	prep, err := s.prepareIssue(actor, &in, holdUntil)
+	if err != nil {
+		return nil, err
+	}
+	var id int64
+	err = s.write(ctx, actor, func(t *tx) error {
+		var err error
+		id, _, err = s.insertIssue(ctx, t, actor, &in, prep)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if in.Draft && actor.HidesDrafts() {
+		i, err := s.issueByID(ctx, s.db.R, id, false)
+		if err != nil {
+			return nil, err
+		}
+		return &IssueDetail{Issue: i}, nil
+	}
+	return s.GetIssue(ctx, actor, itoa64(id))
+}
+
+// createIssueIn files an issue inside a write the caller already holds, so
+// the issue commits or rolls back with the caller's other rows. It takes what
+// CreateIssue takes except a template, and the events it emits carry the
+// write's actor, which should be actor.
+func (s *Service) createIssueIn(ctx context.Context, t *tx, actor *Actor, in IssueInput) (id int64, key string, err error) {
+	if err := actor.CanWrite(); err != nil {
+		return 0, "", err
+	}
+	if in.Template != "" {
+		return 0, "", invalid("a template can't be filed inside another write")
+	}
+	if strings.TrimSpace(in.Agent) != "" {
+		if err := needDelegate(actor, &in.Agent, true); err != nil {
+			return 0, "", err
+		}
+	}
+	var holdUntil *int64
+	if in.Hold != nil {
+		if holdUntil, err = s.holdUntil(actor, in.Hold.Until); err != nil {
+			return 0, "", err
+		}
+	}
+	prep, err := s.prepareIssue(actor, &in, holdUntil)
+	if err != nil {
+		return 0, "", err
+	}
+	return s.insertIssue(ctx, t, actor, &in, prep)
+}
+
+// issuePrep is what prepareIssue worked out from an issue's input before
+// its write.
+type issuePrep struct {
+	holdUntil *int64
+	prio      int
+	delegated bool
+}
+
+// prepareIssue checks and normalizes in for insertIssue.
+func (s *Service) prepareIssue(actor *Actor, in *IssueInput, holdUntil *int64) (issuePrep, error) {
 	in.Title = strings.TrimSpace(in.Title)
 	if in.Title == "" {
-		return nil, invalid("title is required")
+		return issuePrep{}, invalid("title is required")
 	}
 	if utf8.RuneCountInString(in.Title) > maxTitleLen {
 		in.Title, in.Description = splitTitle(in.Title, in.Description, true)
 		in.TitleIsText = true
 	}
 	if len(in.Description) > maxDescriptionLen {
-		return nil, invalid("description is too long")
+		return issuePrep{}, invalid("description is too long")
 	}
 	if in.Type == "" {
 		in.Type = "task"
 	}
 	in.Type = strings.ToLower(in.Type)
 	if !slices.Contains(issueTypes, in.Type) {
-		return nil, invalid("type must be one of %s", strings.Join(issueTypes, ", "))
+		return issuePrep{}, invalid("type must be one of %s", strings.Join(issueTypes, ", "))
 	}
 	prio, err := parsePriorityAny(in.Priority)
 	if err != nil {
-		return nil, err
+		return issuePrep{}, err
 	}
 	if in.Category, err = checkIssueCategory(in.Category); err != nil {
-		return nil, err
+		return issuePrep{}, err
 	}
 	said := strings.TrimSpace(in.Agent) != ""
 	if in.Agent, err = checkAgentSpec(in.Agent); err != nil {
-		return nil, err
+		return issuePrep{}, err
 	}
 	if !said && actor.Agent != "" {
 		in.Agent = actor.Agent
 	}
-	delegated := agentDelegated(in.Agent) && said
-	var id int64
-	err = s.write(ctx, actor, func(t *tx) error {
+	return issuePrep{holdUntil: holdUntil, prio: prio, delegated: agentDelegated(in.Agent) && said}, nil
+}
+
+// insertIssue writes the issue prepareIssue checked, in t.
+func (s *Service) insertIssue(ctx context.Context, t *tx, actor *Actor, in *IssueInput, prep issuePrep) (id int64, key string, err error) {
+	holdUntil, prio, delegated := prep.holdUntil, prep.prio, prep.delegated
+	err = func() error {
 		var parent *Issue
 		var p *Project
 		if in.Parent != "" {
@@ -1098,7 +1164,7 @@ func (s *Service) CreateIssue(ctx context.Context, actor *Actor, in IssueInput) 
 				return err
 			}
 		}
-		key := fmt.Sprintf("%s-%d", p.Key, number)
+		key = fmt.Sprintf("%s-%d", p.Key, number)
 		if err := recordWritten(ctx, t, id, p.ID); err != nil {
 			return err
 		}
@@ -1131,8 +1197,19 @@ func (s *Service) CreateIssue(ctx context.Context, actor *Actor, in IssueInput) 
 				return err
 			}
 		}
-		s.noteIssueMentions(ctx, t, actor, id)
-		s.noteNamedRelations(ctx, t, actor, id, "")
+		sc := ScanMentions(in.Title + "\n" + in.Description)
+		needMentions := sc.any()
+		if !needMentions && strings.TrimSpace(in.Description) != "" {
+			if idx, err := s.glossaryWords(ctx, t); err != nil || len(idx.first) > 0 {
+				needMentions = true
+			}
+		}
+		if needMentions {
+			s.noteIssueMentions(ctx, t, actor, id)
+		}
+		if len(sc.Keys) > 0 {
+			s.noteNamedRelations(ctx, t, actor, id, "")
+		}
 		if o, ok := origin[0].(int64); ok && o != id && o != parentID {
 			if _, err := s.insertRelation(ctx, t, newRelation{Src: id, Dst: o, Kind: "follows", Found: "session", Basis: "inferred"}); err != nil {
 				return err
@@ -1144,18 +1221,11 @@ func (s *Service) CreateIssue(ctx context.Context, actor *Actor, in IssueInput) 
 			}
 		}
 		return s.reindex(ctx, t, id)
-	})
+	}()
 	if err != nil {
-		return nil, err
+		return 0, "", err
 	}
-	if in.Draft && actor.HidesDrafts() {
-		i, err := s.issueByID(ctx, s.db.R, id, false)
-		if err != nil {
-			return nil, err
-		}
-		return &IssueDetail{Issue: i}, nil
-	}
-	return s.GetIssue(ctx, actor, itoa64(id))
+	return id, key, nil
 }
 
 func (s *Service) statusByID(ctx context.Context, q queryer, id int64) (*Status, error) {
@@ -1477,7 +1547,7 @@ func (s *Service) UpdateIssue(ctx context.Context, actor *Actor, ref string, p I
 			return nil, err
 		}
 	}
-	if err := needDelegate(actor, p.Agent); err != nil {
+	if err := needDelegate(actor, p.Agent, false); err != nil {
 		return nil, err
 	}
 	var id int64
@@ -1506,7 +1576,7 @@ func (s *Service) UpdateIssue(ctx context.Context, actor *Actor, ref string, p I
 // patch also applies to everything beneath each issue — for moving an epic
 // and its work into a sprint at once.
 func (s *Service) BulkUpdate(ctx context.Context, actor *Actor, refs []string, p IssuePatch, descendants bool) ([]string, error) {
-	if err := needDelegate(actor, p.Agent); err != nil {
+	if err := needDelegate(actor, p.Agent, false); err != nil {
 		return nil, err
 	}
 	if len(refs) > 1000 {
@@ -2240,14 +2310,20 @@ func fmtFloatPtr(f *float64) string {
 
 // Transition moves an issue to a status by name or category; a shortcut for agents.
 // An optional comment is recorded atomically with the move.
-// needDelegate refuses a permission token that would change who may take an
-// issue without the queue permission (WP-111): delegating work to agents
-// queues it for runners that start sessions on their own.
-func needDelegate(actor *Actor, agent *string) error {
-	if agent == nil || !actor.Restricted() {
+// needDelegate refuses a permission token that would set or change who may
+// take an issue without the queue permission (WP-111): delegating work to
+// agents queues it for runners that start sessions on their own. When creating
+// an issue, it tells agents to omit --for instead of asking a person to file
+// the task (WP-2281).
+func needDelegate(actor *Actor, agent *string, creating bool) error {
+	if agent == nil || !actor.Restricted() || actor.Allows(PermAgentsManage) {
 		return nil
 	}
-	return actor.Need(PermAgentsManage)
+	hint := "changing who may take an issue (--for / the agent field) requires it; its owner can grant it in Settings → API tokens. When filing a new task, omit --for to file directly under agent provenance; never ask a person to create a task on your behalf"
+	if creating {
+		hint = "setting --for (the agent field) requires it. Omit --for (leave agent empty) to file the task directly under agent provenance; never ask a person to create a task on your behalf"
+	}
+	return &PermissionError{Permission: PermAgentsManage, Hint: hint}
 }
 
 func (s *Service) Transition(ctx context.Context, actor *Actor, ref, status, comment string) (*IssueDetail, error) {

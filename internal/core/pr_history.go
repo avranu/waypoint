@@ -297,6 +297,11 @@ func (s *Service) onPRActivity(ctx context.Context, f *Forge, repo string, a *fo
 	row := prEventRow{kind: a.kind, actor: a.Author, bot: bot, own: s.ownPost(ctx, f, a, ours), sha: a.sha, url: a.URL, body: a.Body, extID: a.ID, at: at}
 	if s.prVoice(ctx, f).outside(ctx, s.db.R, a.Author) {
 		row.body = ""
+		if f.MirrorAccount != "" && strings.EqualFold(a.Author, f.MirrorAccount) {
+			if r, ok := parseRelay(a.Body); ok && isCodeRabbitBotLogin(r.author) {
+				row.body = r.header
+			}
+		}
 	}
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		if err := s.savePREvents(ctx, t, pr, []prEventRow{row}, projectID, true); err != nil {

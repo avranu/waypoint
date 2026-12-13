@@ -144,3 +144,14 @@ func TestBabysitPromptSaysAPushedRoundRanOutOfTime(t *testing.T) {
 		t.Errorf("prompt doesn't say round 1 timed out:\n%s", got)
 	}
 }
+
+// WP-2281: babysitter rounds are told to omit --for on wp new and never ask a
+// person to create a task on their behalf.
+func TestBabysitPromptGuidesFollowUpWithoutFor(t *testing.T) {
+	got := babysitPrompt(&PullRequest{Number: 1}, &Babysit{}, &BabysitRound{N: 1}, &PRTodo{}, nil)
+	for _, want := range []string{"wp new", "without `--for`", "agent provenance", "Never ask a person to create a task on your behalf"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("babysitPrompt lacks %q:\n%s", want, got)
+		}
+	}
+}

@@ -224,10 +224,17 @@ type PermissionError struct {
 	Permission Permission
 	// What was refused, when it is not a route or a tool: shown to the owner.
 	What string
+	// Hint replaces the default "its owner can grant it…" guidance when the
+	// caller has a direct alternative (e.g. omitting --for on wp new).
+	Hint string
 }
 
 func (e *PermissionError) Error() string {
-	return fmt.Sprintf("this token lacks the %q permission (%s); its owner can grant it in Settings → API tokens", string(e.Permission), PermissionLabel(e.Permission))
+	base := fmt.Sprintf("this token lacks the %q permission (%s)", string(e.Permission), PermissionLabel(e.Permission))
+	if e.Hint != "" {
+		return base + ": " + e.Hint
+	}
+	return base + "; its owner can grant it in Settings → API tokens"
 }
 
 func (e *PermissionError) Unwrap() error { return ErrForbidden }

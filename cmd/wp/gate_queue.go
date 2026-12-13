@@ -62,6 +62,8 @@ type queueResult struct {
 	timedOut  bool
 	blocked   bool
 	abandoned bool
+	// unknown: the agent count was never readable, so live is not a count.
+	unknown bool
 }
 
 // slotQueue holds a call until live agents (and calls admitted but not yet
@@ -79,12 +81,14 @@ type slotQueue struct {
 func (q slotQueue) run() queueResult {
 	start := q.w.now()
 	n := 0
+	counted := false
 	for {
 		if q.w.gone() {
 			return queueResult{waited: q.w.now().Sub(start), live: n, abandoned: true}
 		}
 		if c, ok := q.count(); ok {
 			n = c
+			counted = true
 			if c < q.limit {
 				a, ok := q.admit()
 				if ok {
@@ -96,23 +100,22 @@ func (q slotQueue) run() queueResult {
 			}
 		}
 		if waited := q.w.now().Sub(start); waited >= q.bound {
-			return queueResult{waited: waited, live: n, timedOut: true}
+			return queueResult{waited: waited, live: n, timedOut: true, unknown: !counted}
 		}
 		q.w.sleep(q.poll)
 	}
 }
 
 // liveCount reads the agents counted against the limit for session without
-// the state lock (the file is replaced whole, never edited in place). !ok when
-// it can't be read: an unreadable table must not release a waiter.
+// the state file lock (the file is replaced whole, never edited in place;
+// in memory mode, readStateErr holds stateMu). !ok when it can't be read:
+// an unreadable table must not release a waiter.
 func (c *cli) liveCount(session string, now time.Time) (int, bool) {
-	var s State
-	if c.dir == "" {
-		s = c.state
-	} else if err := readJSON(filepath.Join(c.dir, "state.json"), &s); err != nil {
+	var n int
+	if err := c.readStateErr(func(s *State) { n = s.slotsUsed(session, now) }); err != nil {
 		return 0, false
 	}
-	return s.slotsUsed(session, now), true
+	return n, true
 }
 
 // chainBlocked says whether the slots of session are all held by caller and
@@ -120,15 +123,13 @@ func (c *cli) liveCount(session string, now time.Time) (int, bool) {
 // it cannot free its own slot, and nothing else is running or about to start.
 // The chain is the caller alone: a foreground parent is recorded only when
 // its Agent call returns, so it is not known while the caller runs. Read
-// without the state lock, like liveCount.
+// without the state file lock (taking stateMu in memory mode), like liveCount.
 func (c *cli) chainBlocked(session, caller string, now time.Time) bool {
-	var s State
-	if c.dir == "" {
-		s = c.state
-	} else if err := readJSON(filepath.Join(c.dir, "state.json"), &s); err != nil {
+	var blocked bool
+	if err := c.readStateErr(func(s *State) { blocked = s.onlyHeldBy(session, map[string]bool{caller: true}, now) }); err != nil {
 		return false
 	}
-	return s.onlyHeldBy(session, map[string]bool{caller: true}, now)
+	return blocked
 }
 
 // onlyHeldBy says whether every slot counted by slotsUsed is held by an agent
@@ -211,6 +212,10 @@ func (c *cli) waitForSlot(session string, res reservation, limit int) queueResul
 // queueTimedOutText is what the agent is told when its start waited the whole
 // bound and went through undecided.
 func queueTimedOutText(r queueResult, limit int) string {
+	if r.unknown {
+		return fmt.Sprintf("Claude Code's state could not be read, so the number of running agents is unknown; this start waited %s. If it is refused, start it when the next one finishes, which you are told about.",
+			shortDuration(r.waited))
+	}
 	n := max(r.live, limit)
 	return fmt.Sprintf("%d agents are running, the most Claude Code runs at once; this start waited %s. If it is refused, start it when the next one finishes, which you are told about.",
 		n, shortDuration(r.waited))

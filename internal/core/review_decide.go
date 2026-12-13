@@ -91,9 +91,9 @@ type roundIn struct {
 	// pull request's and holds the merge (stakesNoClaude), Decisions how many
 	// review-again decisions the round has. A pull request opens only on a
 	// review that read something, or one handed over (reviewed).
-	Own, HandedOver bool
-	AuditID, OwnID  int64
-	Decisions       int
+	Own, HandedOver, QuotaSkipped bool
+	AuditID, OwnID                int64
+	Decisions                     int
 	// ShipOpens asks the one question reviewAgain used to answer from its own
 	// reads: a ship (the session's, or the server's) is about to open the
 	// round's pull request, so is the round reviewed?
@@ -156,7 +156,7 @@ const (
 // (it passed this very question). An audit that failed, was
 // cancelled, ran over its limit or read nothing is no review.
 func (in roundIn) reviewed() bool {
-	return in.Own || in.HandedOver || in.Decisions > 0 || (in.Audit == AuditDone && !in.ReadNothing)
+	return in.Own || in.HandedOver || in.QuotaSkipped || in.Decisions > 0 || (in.Audit == AuditDone && !in.ReadNothing)
 }
 
 // noReviewAnswer answers for a round with no review (ok) and says nothing (not
@@ -298,6 +298,9 @@ func decideRound(in roundIn) roundOut {
 	}
 	if in.RunOpen && in.Unshipped && in.PRGone && !in.PROpen {
 		return roundOut{Do: doSettle, Why: "its pull request was merged or closed while the review was under way"}
+	}
+	if in.Halted && in.Unshipped && !in.PROpen {
+		return roundOut{Do: doNothing, Settled: "Waypoint stopped shipping it and told a person"}
 	}
 	if !in.RunOpen {
 		if out, ok := endOf(in); ok {
@@ -630,11 +633,17 @@ func (s *Service) roundCheckState(ctx context.Context, q queryer, round, auditID
 // Decisions, Undecided, Decided): the audit whose findings are the round's is
 // the session's own report of the review it ran, else the reviewer's
 // (againAuditSQL); a reviewer still going is the round's until it ends.
+// QuotaSkipped is the round's skipped_low_quota row, written in the
+// transaction that closed the round unreviewed (maybeQuotaSkipReviewAfter),
+// whatever reviewer it had: one that read nothing doesn't undo the skip
+// (4123.2).
 func (s *Service) reviewFacts(ctx context.Context, id int64, in *roundIn) error {
 	var own, chosen int64
 	var note string
 	if err := s.db.R.QueryRowContext(ctx, `SELECT (SELECT count(*) FROM review_again_decisions WHERE round_id = w.id), w.audit_note,
-			coalesce(`+againOwnSQL+`, 0), coalesce(`+againReviewerSQL+`, 0) FROM work_log w WHERE w.id = ?`, id).Scan(&in.Decisions, &note, &own, &chosen); err != nil {
+			coalesce(`+againOwnSQL+`, 0), coalesce(`+againReviewerSQL+`, 0),
+			EXISTS (SELECT 1 FROM review_quota_events e WHERE e.round_id = w.id AND e.strategy = ?)
+		FROM work_log w WHERE w.id = ?`, QuotaStrategySkipped, id).Scan(&in.Decisions, &note, &own, &chosen, &in.QuotaSkipped); err != nil {
 		return err
 	}
 	in.OwnID, in.Own = own, own != 0
@@ -879,7 +888,9 @@ func (s *Service) releaseEnded(ctx context.Context, id int64, out roundOut) erro
 }
 
 // settleRound ends a round whose pull request was merged or closed while the
-// run was open (doSettle), and the run with it: nothing is opened.
+// run was open (doSettle), and the run with it: nothing is opened. It also
+// clears any prior ship_first retry marker so shipSettledRounds does not
+// re-select the settled round.
 func (s *Service) settleRound(ctx context.Context, id int64, r *roundRow, out roundOut) error {
 	if r == nil {
 		return nil
@@ -887,7 +898,10 @@ func (s *Service) settleRound(ctx context.Context, id int64, r *roundRow, out ro
 	if r.state == RoundPending || r.state == RoundRunning {
 		s.setRoundNow(ctx, id, []string{r.state}, RoundSkipped, out.Why)
 	}
-	return s.endHeldRun(ctx, SystemActor(), r.issueID, s.shipAgent(ctx, r, "", r.sessionID.Int64))
+	return s.endHeldRunWith(ctx, SystemActor(), r.issueID, s.shipAgent(ctx, r, "", r.sessionID.Int64), func(t *tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_remove(before_pr, '$.ship_first') WHERE id = ? AND before_pr != '' AND coalesce(json_extract(before_pr, '$.ship_first'), 0) > 0`, id)
+		return err
+	})
 }
 
 // advanceRound asks decideRound and does what it says for a round with a
@@ -932,6 +946,9 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 		return out, nil
 	case doSettle:
 		err = s.settleRound(ctx, id, r, out)
+		if err == nil {
+			s.cancelEndedRoundNews(ctx, id, r)
+		}
 		return out, err
 	case doReleaseAfterRunEnded:
 		unverifiedPost, uerr := s.hasUnverifiedPostCheckFix(ctx, id, in.AuditID, in.Check)

@@ -415,17 +415,35 @@ func rowsOf(ctx context.Context, q queryer, query string, args []any, row func(*
 // them told. It runs on its own timer, off the scheduler's loop, so a job
 // that holds the loop is still reported.
 func (s *Service) CheckJobHealth(ctx context.Context) {
+	s.checkSQLiteWriteLock(ctx, s.now())
 	s.saveJobHealth(ctx)
 	now := s.now()
 	running := s.jobs.jobsRunning()
 	declared := s.jobs.declared()
-	if err := s.write(ctx, SystemActor(), func(t *tx) error { return clearProblemsOver(ctx, t, now) }); err != nil {
+	var staleCleared int64
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		staleCleared = 0
+		var err error
+		if staleCleared, err = clearStaleProblems(ctx, t, now); err != nil {
+			return err
+		}
+		return clearProblemsOver(ctx, t, now)
+	}); err != nil {
 		if ctx.Err() == nil {
 			s.log.ErrorContext(ctx, "check job health", "err", err)
 		}
 		return
 	}
+	if staleCleared > 0 {
+		s.log.InfoContext(ctx, "job health: auto-cleared stale non-persistent problems", "count", staleCleared)
+	}
+	var toldProblems bool
+	var autoAcked, autoUnacked int
+	var deferredLastMS int64
+	var deferredRemaining time.Duration
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		toldProblems, autoAcked, autoUnacked = false, 0, 0
+		deferredLastMS, deferredRemaining = 0, 0
 		over, err := problemsRecovered(ctx, t)
 		if err != nil {
 			return err
@@ -434,8 +452,39 @@ func (s *Service) CheckJobHealth(ctx context.Context) {
 		if err != nil {
 			return err
 		}
-		persistent, err := problemsToTell(ctx, t, now)
+		if autoUnacked, err = unackChangedAutoAckedProblems(ctx, t); err != nil {
+			return err
+		}
+		var persistent []string
+		var reminded []remindedProblem
+		canTell, remaining, lastMS, err := s.canSendProblemNotice(ctx, t, now)
 		if err != nil {
+			return err
+		}
+		if canTell {
+			persistent, reminded, err = problemsToTell(ctx, t, now)
+			if err != nil {
+				return err
+			}
+		} else {
+			pending, err := hasPendingPersistentProblems(ctx, t, now)
+			if err != nil {
+				return err
+			}
+			if pending {
+				deferredLastMS, deferredRemaining = lastMS, remaining
+			}
+		}
+		shownSlots := max(jobDigestMaxItems-len(stuck), 0)
+		var shownReminded, truncatedReminded []int64
+		for _, r := range reminded {
+			if r.idx < shownSlots {
+				shownReminded = append(shownReminded, r.id)
+			} else {
+				truncatedReminded = append(truncatedReminded, r.id)
+			}
+		}
+		if autoAcked, err = autoAckPermanentProblems(ctx, t, now, shownReminded, truncatedReminded); err != nil {
 			return err
 		}
 		bad, good := append(stuck, persistent...), append(back, over...)
@@ -450,8 +499,23 @@ func (s *Service) CheckJobHealth(ctx context.Context) {
 		if n == 0 {
 			return errNoAdminToTell
 		}
+		toldProblems = len(persistent) > 0
 		return nil
 	})
+	if err == nil {
+		if toldProblems {
+			s.markProblemNoticeSent(now)
+		}
+		if deferredRemaining > 0 {
+			s.logNoticeDeferralOnce(ctx, deferredLastMS, deferredRemaining)
+		}
+		if autoAcked > 0 {
+			s.log.InfoContext(ctx, "job health: auto-acked permanent problems", "count", autoAcked)
+		}
+		if autoUnacked > 0 {
+			s.log.InfoContext(ctx, "job health: lifted auto-ack after error class changed", "count", autoUnacked)
+		}
+	}
 	switch {
 	case errors.Is(err, errNoAdminToTell):
 		s.warnNoAdmin(ctx, now)
@@ -489,10 +553,15 @@ func (s *Service) warnNoAdmin(ctx context.Context, now time.Time) {
 // does not count as quiet (away_ms): a problem told of before a long stop is
 // still open after it.
 func clearProblemsOver(ctx context.Context, t *tx, now time.Time) error {
+	// #nosec G202 -- problemPeriodGapSQL is a package constant
 	_, err := t.ExecContext(ctx, `UPDATE job_problems SET cleared_at = ?1
 		WHERE cleared_at IS NULL
-		AND last_at + away_ms < ?1 - max(?2, 4 * coalesce((SELECT period_ms FROM job_health j WHERE j.name = job_problems.source), 0))
-		AND NOT EXISTS (SELECT 1 FROM job_health j WHERE j.name = job_problems.source AND j.period_ms = 0)`,
+		AND id IN (
+			SELECT p.id FROM job_problems p LEFT JOIN job_health j ON j.name = p.source
+			WHERE p.cleared_at IS NULL
+			AND p.last_at + p.away_ms < ?1 - max(?2, `+problemPeriodGapSQL+`)
+			AND (j.name IS NULL OR j.period_ms != 0)
+		)`,
 		now.UnixMilli(), problemGap.Milliseconds())
 	return err
 }
@@ -689,12 +758,20 @@ const persistentSQL = `(p.cleared_at IS NULL AND (
 		AND p.last_at - p.streak_since - p.streak_away_ms >= max(?2, coalesce(j.period_ms, 0)) / 2
 		AND p.streak_count >= CASE WHEN coalesce(j.period_ms, 0) < ?2 THEN ?3 ELSE ?3 - 1 END)))`
 
+// remindedProblem records the index in problemsToTell's output slice and ID
+// of a problem receiving a repeat reminder so CheckJobHealth only auto-acks
+// items whose reminder line is actually displayed in jobDigest.
+type remindedProblem struct {
+	idx int
+	id  int64
+}
+
 // problemsToTell marks the persistent problems the admins have not been told
-// of, or not for problemRemind, and returns them.
-func problemsToTell(ctx context.Context, t *tx, now time.Time) ([]string, error) {
-	var out []string
+// of, or not for problemRemind, and returns them along with the problems that
+// received a repeat reminder.
+func problemsToTell(ctx context.Context, t *tx, now time.Time) (out []string, reminded []remindedProblem, err error) {
 	var ids []int64
-	err := rowsOf(ctx, t, `SELECT p.id, p.source, p.message, p.target, p.streak_since, p.streak_count, p.alerted_at IS NOT NULL, ?1 - p.streak_since - p.streak_away_ms - p.away_ms
+	err = rowsOf(ctx, t, `SELECT p.id, p.source, p.message, p.target, p.streak_since, p.streak_count, p.alerted_at IS NOT NULL, ?1 - p.streak_since - p.streak_away_ms - p.away_ms
 		FROM job_problems p LEFT JOIN job_health j ON j.name = p.source
 		WHERE `+persistentSQL+` AND p.acked_at IS NULL AND (p.alerted_at IS NULL OR p.alerted_at <= ?1 - ?4)
 		ORDER BY p.source, p.message, p.target`,
@@ -709,19 +786,20 @@ func problemsToTell(ctx context.Context, t *tx, now time.Time) ([]string, error)
 			l := fmt.Sprintf("#%d %s: %d× over %s", p.ID, excerpt(p.label(), 60), p.StreakCount, spanText(time.Duration(max(up, 0))*time.Millisecond))
 			if again {
 				l += ", still unacknowledged"
+				reminded = append(reminded, remindedProblem{idx: len(out), id: p.ID})
 			}
 			out = append(out, l)
 			return nil
 		})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, id := range ids {
 		if _, err := t.ExecContext(ctx, `UPDATE job_problems SET alerted_at = ? WHERE id = ?`, now.UnixMilli(), id); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return out, nil
+	return out, reminded, nil
 }
 
 // spanText is a length of time in a word: 40s, 12m, 5h, 3d.
@@ -740,10 +818,14 @@ func spanText(d time.Duration) string {
 	return fmt.Sprintf("%dd", int(d.Hours())/24)
 }
 
+// jobDigestMaxItems is how many entries jobDigest lists before summarizing the
+// rest as "and N more".
+const jobDigestMaxItems = 4
+
 // jobDigest words the one notification. A notification's body is kept as
 // one line (excerpt), so the lists are sentences, the worst first.
 func jobDigest(bad, good []string) (title, body string) {
-	const most = 4
+	const most = jobDigestMaxItems
 	list := func(lines []string) string {
 		short := make([]string, 0, most+1)
 		for i, l := range lines {
@@ -955,8 +1037,10 @@ func (s *Service) jobProblems(ctx context.Context, q JobProblemQuery, id int64) 
 // AckJobProblem records that an admin knows of a problem and why it is
 // expected: it stays listed and is not told again, unless it stops for
 // ackQuiet and comes back. An empty reason takes the acknowledgement back.
-// A person's to say: an agent that could acknowledge would silence the
-// alert about its own failures.
+// Manual acknowledgement through AckJobProblem is a person's direct act: an
+// agent that could acknowledge would silence the alert about its own failures.
+// (System auto-triage in autoAckPermanentProblems only auto-acks recurring
+// permanent missing-target errors past 7d with acked_by = NULL.)
 func (s *Service) AckJobProblem(ctx context.Context, a *Actor, id int64, reason string) (*JobProblem, error) {
 	if err := canReadServer(a); err != nil {
 		return nil, err

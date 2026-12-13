@@ -1,6 +1,7 @@
 package core
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -30,12 +31,17 @@ func TestRoundOnAUsagePauseIsBoundedAndTold(t *testing.T) {
 			a.stopWith("Waiting for the review.")
 			id := a.step().reviewID.Int64
 			c.set(a)
-			for range 60 {
-				a.tickAll(30 * time.Minute)
+			for range 12 {
+				a.tickAll(150 * time.Minute)
 			}
 			a.s.Wait()
 			if st := a.round(id).state; st == RoundPending {
 				t.Fatalf("a round still pending after 30 hours on a limit; step %+v", a.step())
+			}
+			// A round the low-quota skip ended was never held on the limit: it
+			// has no hold to tell of, and its retro review is the record.
+			if ra, _ := a.roundAuditRow(id); strings.Contains(ra.note, quotaSkippedNote) {
+				return
 			}
 			var n int
 			if err := a.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE kind = ? AND (title LIKE '%usage limit%' OR title LIKE '%limit%')`, NotifyAutopilot).Scan(&n); err != nil {
