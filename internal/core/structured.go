@@ -1259,6 +1259,7 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 		// cross-family arbiter before failing. Direct person verdicts are NEVER overridden.
 		if cur.ReviewRound >= cur.MaxRounds {
 			isPersonDirect := isDirectPerson(actor)
+			arbiterFailWhy := ""
 			if !isPersonDirect {
 				verdict := s.adjudicateStageMaxRounds(ctx, p, iss, runs, idx, cur, reviewerModel, auditID, findings)
 				s.log.InfoContext(ctx, "structured stage: arbiter verdict", "issue", iss.Key, "stage", cur.StageID, "decision", verdict.decision, "model", verdict.model, "unchecked", verdict.unchecked, "why", verdict.why)
@@ -1382,11 +1383,31 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 						NextStage: nextShipStage,
 						Message:   fmt.Sprintf("Stage %q routed to full pre-PR review via `wp ship --review`.", cur.StageName),
 					}, nil
+
+				default:
+					// Fail (or unknown) verdict: keep the arbiter's why and model in the
+					// stage record so the failure shows whether the arbiter ran.
+					arbiterFailWhy = verdict.why
+					if verdict.unchecked {
+						arbiterFailWhy = "arbiter did not complete: " + verdict.why
+					}
+					cur.Reflexion = append(cur.Reflexion, stages.ReflexionEntry{
+						Round:    cur.ReviewRound,
+						Kind:     "arbiter",
+						Decision: arbiterDecisionFail,
+						Model:    verdict.model,
+						AuditID:  auditID,
+						Notes:    append([]string{arbiterFailWhy}, verdict.followups...),
+						At:       now.UnixMilli(),
+					})
 				}
 			}
 
 			reason := fmt.Sprintf("Stage %q failed adversarial review after %d/%d rounds with %d unresolved finding(s).",
 				cur.StageName, cur.ReviewRound, cur.MaxRounds, len(findings))
+			if arbiterFailWhy != "" {
+				reason += " Arbiter: " + arbiterFailWhy
+			}
 			ok, err := s.stages.FailStage(ctx, actor, cur, reason, 1, len(findings), stages.StateReviewing)
 			if err != nil {
 				return nil, err
@@ -2295,6 +2316,10 @@ func (s *Service) staleFailedStageStatus(ctx context.Context, actor *Actor, clai
 		return false, false, nil
 	}
 	if iss.Status.Category != CatTodo {
+		return true, false, failed
+	}
+	// A blind failure is reserved for a person; an agent reclaim never clears it.
+	if failed.Blind {
 		return true, false, failed
 	}
 	adoptingReservation := false
