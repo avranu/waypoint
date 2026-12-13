@@ -322,7 +322,7 @@ func TestFootprintAuditSkippedForUnarmedDraft(t *testing.T) {
 }
 
 // Audits of armed open/draft pull requests must be claimed ahead of older
-// audits of unarmed pull requests (such as duplicate Trove drafts), and
+// audits of unarmed pull requests (such as duplicate Robin drafts), and
 // jobsAhead / auditProgress must agree with the claim order (WP-2349).
 func TestClaimPrioritizesArmedPRAuditsOverUnarmedDrafts(t *testing.T) {
 	e := newEnv(t)
