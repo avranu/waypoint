@@ -387,7 +387,8 @@ func sameClaimPool(r *Runner, a, b jobNeeds) bool {
 // runner, urgent jobs (urgent pull requests' rounds and urgent pull requests'
 // or pre-PR tasks' audits, WP-2287) first, then the rounds at the front of a
 // merge line in queuedFrontRounds's order (WP-1618), then every other non-audit
-// job, then non-urgent pull request audits, then other non-urgent audits,
+// job, then non-urgent audits of armed open/draft pull requests (WP-2349),
+// then other non-urgent pull request audits, then other non-urgent audits,
 // oldest first within each tier.
 func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Runner) (int, error) {
 	front, err := s.queuedFrontRounds(ctx, j.OwnerID)

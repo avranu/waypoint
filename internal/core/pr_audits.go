@@ -1104,21 +1104,19 @@ func (s *Service) requestVerifyingFollowUpAudit(ctx context.Context, prID int64)
 	_, _ = s.ensureVerifyingFollowUpAudit(ctx, pr)
 }
 
-// unverifiedFollowUpInfo reports whether pr currently has an agent-marked
-// "fixed" merge-holding finding on an earlier head (not the current head) that
-// still lacks a verifying follow-up audit, and the latest decided_at (unix ms)
-// among those unverified findings.
-func (s *Service) unverifiedFollowUpInfo(ctx context.Context, pr *PullRequest) (needed bool, maxDecidedAt int64, err error) {
-	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
-		return false, 0, nil
-	}
+// unverifiedCandidateAudits collects the PR audits and carried audits whose
+// agent-marked "fixed" findings can still require verification: done newest PR
+// audits, up to two earlier done PR audits when the newest finished audit
+// failed or was quota-limited (so a failed follow-up cannot hide an earlier
+// unverified fix), and carried audits.
+func (s *Service) unverifiedCandidateAudits(ctx context.Context, pr *PullRequest) ([]int64, error) {
 	newest, err := s.newestAudits(ctx, pr.ID)
 	if err != nil {
-		return false, 0, err
+		return nil, err
 	}
 	carried, err := s.carriedAudits(ctx, pr.ID)
 	if err != nil {
-		return false, 0, err
+		return nil, err
 	}
 	seen := map[int64]bool{}
 	var ids []int64
@@ -1139,11 +1137,11 @@ func (s *Service) unverifiedFollowUpInfo(ctx context.Context, pr *PullRequest) (
 			WHERE pr_id = ? AND purpose = '' AND status = ?
 			ORDER BY coalesce(finished_at, created_at) DESC, id DESC LIMIT 2`, pr.ID, AuditDone)
 		if qerr != nil {
-			return false, 0, qerr
+			return nil, qerr
 		}
 		prevDone, serr := scanIDs(rows)
 		if serr != nil {
-			return false, 0, serr
+			return nil, serr
 		}
 		for _, did := range prevDone {
 			if !seen[did] {
@@ -1157,6 +1155,21 @@ func (s *Service) unverifiedFollowUpInfo(ctx context.Context, pr *PullRequest) (
 			seen[cid] = true
 			ids = append(ids, cid)
 		}
+	}
+	return ids, nil
+}
+
+// unverifiedFollowUpInfo reports whether pr currently has an agent-marked
+// "fixed" merge-holding finding on an earlier head (not the current head) that
+// still lacks a verifying follow-up audit, and the latest decided_at (unix ms)
+// among those unverified findings.
+func (s *Service) unverifiedFollowUpInfo(ctx context.Context, pr *PullRequest) (needed bool, maxDecidedAt int64, err error) {
+	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
+		return false, 0, nil
+	}
+	ids, err := s.unverifiedCandidateAudits(ctx, pr)
+	if err != nil {
+		return false, 0, err
 	}
 	for _, id := range ids {
 		check := s.isCheckAudit(ctx, id)
@@ -1203,55 +1216,16 @@ func (s *Service) unverifiedFollowUpInfo(ctx context.Context, pr *PullRequest) (
 
 // unverifiedAuditHoldFindings lists the currently-unverified agent-marked
 // "fixed" merge-holding audit finding IDs (e.g. "3498.1") and their audit IDs
-// across pr's newest PR audits, failed-newest fallback, and carried audits
-// (WP-2349). Unlike unverifiedFollowUpInfo, this includes findings on the
-// current head so a person's direct confirmation also clears it.
+// across pr's candidate audits (WP-2349). Unlike unverifiedFollowUpInfo, this
+// includes findings on the current head so a person's direct confirmation also
+// clears it.
 func (s *Service) unverifiedAuditHoldFindings(ctx context.Context, pr *PullRequest) (findings []string, audits []int64, err error) {
 	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
 		return nil, nil, nil
 	}
-	newest, err := s.newestAudits(ctx, pr.ID)
+	ids, err := s.unverifiedCandidateAudits(ctx, pr)
 	if err != nil {
 		return nil, nil, err
-	}
-	carried, err := s.carriedAudits(ctx, pr.ID)
-	if err != nil {
-		return nil, nil, err
-	}
-	seen := map[int64]bool{}
-	var ids []int64
-	hasFailedNewest := false
-	for _, a := range newest {
-		if a.status == AuditDone && !seen[a.id] {
-			seen[a.id] = true
-			ids = append(ids, a.id)
-		} else if a.status == AuditFailed || a.status == AuditLimited {
-			hasFailedNewest = true
-		}
-	}
-	if hasFailedNewest {
-		rows, qerr := s.db.R.QueryContext(ctx, `SELECT id FROM code_audits
-			WHERE pr_id = ? AND purpose = '' AND status = ?
-			ORDER BY coalesce(finished_at, created_at) DESC, id DESC LIMIT 2`, pr.ID, AuditDone)
-		if qerr != nil {
-			return nil, nil, qerr
-		}
-		prevDone, serr := scanIDs(rows)
-		if serr != nil {
-			return nil, nil, serr
-		}
-		for _, did := range prevDone {
-			if !seen[did] {
-				seen[did] = true
-				ids = append(ids, did)
-			}
-		}
-	}
-	for _, cid := range carried {
-		if !seen[cid] {
-			seen[cid] = true
-			ids = append(ids, cid)
-		}
 	}
 	for _, id := range ids {
 		check := s.isCheckAudit(ctx, id)
@@ -1265,11 +1239,6 @@ func (s *Service) unverifiedAuditHoldFindings(ctx context.Context, pr *PullReque
 		}
 	}
 	return findings, audits, nil
-}
-
-func (s *Service) hasUnverifiedAuditHold(ctx context.Context, pr *PullRequest) (bool, error) {
-	findings, _, err := s.unverifiedAuditHoldFindings(ctx, pr)
-	return len(findings) > 0, err
 }
 
 type verifyAuditState struct {

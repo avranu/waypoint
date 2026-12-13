@@ -414,7 +414,11 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 			if churnHold {
 				parkedChurn = true
 			} else if len(openComments) == 0 {
-				if fs, as, herr := s.unverifiedAuditHoldFindings(ctx, pr); herr == nil && len(fs) > 0 {
+				if fs, as, herr := s.unverifiedAuditHoldFindings(ctx, pr); herr != nil {
+					if readFault(herr) {
+						s.log.WarnContext(ctx, "read unverified audit hold for park", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", herr)
+					}
+				} else if len(fs) > 0 {
 					unverifiedFindings, unverifiedAudits = fs, as
 				}
 			}
@@ -860,9 +864,10 @@ func parkLifts(failed []string, conflict bool, comments, findings []string) []st
 }
 
 // namesUnverifiedAudit reports whether text explicitly cites any of the
-// currently-unverified finding IDs (e.g. "3498.1") or unverified audit IDs in
-// audit form ("audit #3498", "audit 3498", "rerun 3498"). Bare integers are
-// ignored so unrelated text like "1 file" cannot match (audit 4298.1).
+// currently-unverified finding IDs (e.g. "3498.1") or asks to rerun one of
+// those unverified audits ("rerun 3498"). Bare audit IDs ("audit 3498") and
+// bare integers ("1 file") are ignored so questions about other findings of
+// the same audit or unrelated numbers cannot match (audit 4298.1, 4305.5).
 func namesUnverifiedAudit(text string, findings []string, audits []int64) bool {
 	if len(namedIn(text, findings)) > 0 {
 		return true
@@ -878,10 +883,8 @@ func namesUnverifiedAudit(text string, findings []string, audits []int64) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != '.' && r != '_'
 	})
 	for i := 0; i+1 < len(words); i++ {
-		if words[i] == "audit" || words[i] == "rerun" {
-			if want[strings.TrimRight(words[i+1], ".")] {
-				return true
-			}
+		if words[i] == "rerun" && want[strings.TrimRight(words[i+1], ".")] {
+			return true
 		}
 	}
 	return false
@@ -1092,7 +1095,7 @@ func (s *Service) settledWhileParked(ctx context.Context, b *Babysit, pr *PullRe
 		reply = s.parkChurnCleared(ctx, pr, r)
 	}
 	if reply == "" {
-		reply = s.parkAuditVerifyCleared(ctx, pr, r)
+		reply = s.parkAuditVerifyCleared(ctx, b, pr, r)
 	}
 	if reply == "" {
 		reply = s.parkWaitsClosed(ctx, r)
@@ -1203,23 +1206,50 @@ func (s *Service) parkChurnCleared(ctx context.Context, pr *PullRequest, r *Baby
 }
 
 // parkAuditVerifyCleared is the reply when the unverified agent-marked audit
-// findings a park was over have been verified (by a follow-up audit or a
-// person), else "" (WP-2349). While still unverified, it lets
+// hold a park was over has cleared (by a follow-up audit or a person's
+// decision), else "" (WP-2349). While still unverified, it lets
 // ensureVerifyingFollowUpAuditState kick off or retry the automatic verifying
 // follow-up audit so a parked PR self-heals once cooldowns expire.
-func (s *Service) parkAuditVerifyCleared(ctx context.Context, pr *PullRequest, r *BabysitRound) string {
-	if !r.ParkedAuditVerify {
-		return ""
-	}
-	held, err := s.hasUnverifiedAuditHold(ctx, pr)
+//
+// For parks recorded before ParkedAuditVerify existed that are still held over
+// an unverified audit hold with no other park subject (audit 4305.1), it tags
+// ParkedAuditVerify on the round once verified against the same naming gate,
+// so pre-deploy parks self-heal once their verifying audit completes.
+func (s *Service) parkAuditVerifyCleared(ctx context.Context, b *Babysit, pr *PullRequest, r *BabysitRound) string {
+	findings, audits, err := s.unverifiedAuditHoldFindings(ctx, pr)
 	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read unverified audit hold for parked pull request", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
+		}
 		return ""
 	}
-	if held {
+	if !r.ParkedAuditVerify {
+		if len(findings) == 0 || r.Parked == "" || len(r.WaitsOn) > 0 || r.ParkedChurn ||
+			len(r.ParkedOn) > 0 || len(r.ParkNamed) > 0 || len(r.ParkedChecks) > 0 ||
+			len(r.Checks) > 0 || r.Conflict || len(r.Comments) > 0 || len(r.Findings) > 0 {
+			return ""
+		}
+		if !resting(r) && !namesUnverifiedAudit(r.Question+"\n"+r.Parked, findings, audits) {
+			return ""
+		}
+		if undealt, uerr := s.undealtComments(ctx, pr); uerr != nil || len(undealt) > 0 {
+			return ""
+		}
+		r.ParkedAuditVerify = true
+		raw, _ := json.Marshal(b.Rounds)
+		if serr := s.setBabysit(ctx, b, map[string]any{"rounds": string(raw)}); serr != nil {
+			r.ParkedAuditVerify = false
+			return ""
+		}
 		s.ensureVerifyingFollowUpAuditState(ctx, pr)
 		return ""
 	}
-	return "The unverified agent-marked audit findings it was parked over have been verified."
+	if len(findings) > 0 {
+		s.ensureVerifyingFollowUpAuditState(ctx, pr)
+		return ""
+	}
+	s.log.InfoContext(ctx, "babysit unparked: unverified audit hold cleared", "repo", pr.Repo, "number", pr.Number, "round", r.N)
+	return "The unverified agent-marked audit hold it was parked over has cleared."
 }
 
 // checksPassed: every one of names passed on the pull request's head ("checks"

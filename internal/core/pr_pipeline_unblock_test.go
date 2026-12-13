@@ -1,9 +1,9 @@
 package core
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -117,7 +117,7 @@ func TestBabysitUnparksWhenAuditVerifyHoldClears(t *testing.T) {
 		At:       be.s.now(),
 		Assessor: true,
 		Outcome:  "done",
-		Question: "Can you confirm finding 1.1 is fixed or start a follow-up audit?",
+		Question: fmt.Sprintf("Can you confirm finding %d.1 is fixed or start a follow-up audit?", oldAuditID),
 		Because:  "my token isn't allowed to start audits",
 	}}
 	raw, _ := json.Marshal(b.Rounds)
@@ -135,6 +135,28 @@ func TestBabysitUnparksWhenAuditVerifyHoldClears(t *testing.T) {
 	req := be.parkRequest(1)
 	if req.State != RequestOpen {
 		t.Fatalf("park request state = %q, want open", req.State)
+	}
+
+	// While the unverified hold is still active, CheckBabysits keeps the park
+	// and does not withdraw the request (audit 4305.18).
+	be.s.CheckBabysits(be.ctx)
+	if b = be.babysit(); b.State != BabysitNeedsPerson || b.Rounds[0].Reply != "" {
+		t.Fatalf("PR unparked while audit hold was still active: state=%q reply=%q", b.State, b.Rounds[0].Reply)
+	}
+	if got := be.request(req.ID); got.State != RequestOpen {
+		t.Fatalf("park request withdrawn while still held: state=%q", got.State)
+	}
+
+	// Simulate a pre-deploy park (ParkedAuditVerify omitted/false in stored JSON)
+	// and verify the sweep self-backfills ParkedAuditVerify while held (audit 4305.1).
+	b.Rounds[0].ParkedAuditVerify = false
+	rawPreDeploy, _ := json.Marshal(b.Rounds)
+	if err := be.s.setBabysit(be.ctx, b, map[string]any{"rounds": string(rawPreDeploy)}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.CheckBabysits(be.ctx)
+	if b = be.babysit(); !b.Rounds[0].ParkedAuditVerify || b.State != BabysitNeedsPerson {
+		t.Fatalf("pre-deploy audit-verify park was not backfilled while still held: state=%q round=%+v", b.State, b.Rounds[0])
 	}
 
 	// Verifying follow-up audit completes cleanly on the current head (created after decided_at).
@@ -161,8 +183,9 @@ func TestBabysitUnparksWhenAuditVerifyHoldClears(t *testing.T) {
 	if got := be.request(req.ID); got.State != RequestWithdrawn {
 		t.Errorf("obsolete park request state = %q, want withdrawn", got.State)
 	}
-	if b.Rounds[0].Reply == "" {
-		t.Fatalf("expected park round to record settlement reply, got rounds=%+v", b.Rounds)
+	wantReply := "The unverified agent-marked audit hold it was parked over has cleared."
+	if b.Rounds[0].Reply != wantReply {
+		t.Fatalf("park round reply = %q, want %q", b.Rounds[0].Reply, wantReply)
 	}
 	if b.JobID == 0 {
 		if fr := parseFlakeRerun(b.flakeRerun); sameSHA(fr.SHA, be.pr(7).HeadSHA) {
@@ -285,8 +308,8 @@ func TestFootprintAuditSkippedForUnarmedDraft(t *testing.T) {
 		t.Fatalf("unarmed draft requested %d footprint audit(s), want 0", count)
 	}
 
-	// Marking the PR open (or arming it) allows the footprint check to proceed.
-	if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET state = 'open' WHERE id = ?`, pr.ID); err != nil {
+	// Marking the PR armed (while still a draft) allows the footprint check to proceed (audit 4305.16).
+	if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET armed_at = ? WHERE id = ?`, be.s.nowMS(), pr.ID); err != nil {
 		t.Fatal(err)
 	}
 	be.step()
@@ -294,7 +317,7 @@ func TestFootprintAuditSkippedForUnarmedDraft(t *testing.T) {
 		t.Fatal(err)
 	}
 	if count != 1 {
-		t.Fatalf("open PR requested %d footprint audit(s), want 1", count)
+		t.Fatalf("armed draft PR requested %d footprint audit(s), want 1", count)
 	}
 }
 
@@ -375,17 +398,22 @@ func TestClaimPrioritizesArmedPRAuditsOverUnarmedDrafts(t *testing.T) {
 	}
 }
 
-// CheckBabysits must sweep urgent PRs before armed PRs, and armed PRs before
-// unarmed drafts, and idle unarmed drafts must not re-fetch forge review
-// comments every 5 minutes (WP-2349).
+// CheckBabysits must sweep urgent PRs before armed PRs, armed PRs before
+// unarmed open PRs, and unarmed open PRs before unarmed drafts; idle unarmed
+// drafts and non-comment parks must use the hourly resync cadence while
+// comment-waiting parks stay on the 5m cadence (WP-2349, audits 4305.22/23).
 func TestCheckBabysitsOrdersUrgentAndArmedFirstAndThrottlesUnarmedDraftSync(t *testing.T) {
 	be, two, _ := twoBabysits(t)
 	pr7 := two[0]
 	pr8 := two[1]
 	pr9 := be.alsoBabysit(9, "9999999cccc")
-	// Order updated_at oldest-first: #7 (unarmed draft), #8 (armed open), #9 (urgent open).
-	inOrder(t, be, pr7, pr8, pr9)
+	pr10 := be.alsoBabysit(10, "aaaaaaadddd")
+	// Order updated_at oldest-first: #7 (unarmed draft), #10 (unarmed open), #8 (armed open), #9 (urgent open).
+	inOrder(t, be, pr7, pr10, pr8, pr9)
 	if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET state = 'draft', armed_at = NULL WHERE id = ?`, pr7.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET state = 'open', armed_at = NULL WHERE id = ?`, pr10.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET state = 'open', armed_at = ? WHERE id = ?`, be.s.nowMS(), pr8.ID); err != nil {
@@ -410,10 +438,10 @@ func TestCheckBabysitsOrdersUrgentAndArmedFirstAndThrottlesUnarmedDraftSync(t *t
 	mu.Lock()
 	got := slices.Clone(synced)
 	mu.Unlock()
-	// #9 (urgent) must be synced before #8 (armed), and idle unarmed draft #7 must NOT sync at 6m.
-	want := []int{9, 8}
+	// #9 (urgent) -> #8 (armed) -> #10 (unarmed open); idle unarmed draft #7 is throttled at 6m.
+	want := []int{9, 8, 10}
 	if !slices.Equal(got, want) {
-		t.Fatalf("synced order at 6m = %v, want %v (urgent first, armed second, idle unarmed draft throttled)", got, want)
+		t.Fatalf("synced order at 6m = %v, want %v (urgent -> armed -> unarmed open; idle unarmed draft throttled)", got, want)
 	}
 
 	// After babysitRestResyncEvery, the idle unarmed draft does resync (still last in priority order).
@@ -425,11 +453,40 @@ func TestCheckBabysitsOrdersUrgentAndArmedFirstAndThrottlesUnarmedDraftSync(t *t
 	mu.Lock()
 	got = slices.Clone(synced)
 	mu.Unlock()
-	wantHourly := []int{9, 8, 7}
+	wantHourly := []int{9, 8, 10, 7}
 	if !slices.Equal(got, wantHourly) {
 		t.Fatalf("synced order at 1h = %v, want %v", got, wantHourly)
 	}
-}
 
-// Keep context import used if needed in future subtests.
-var _ = context.Background
+	// Verify slowPeriodicResync cadence for comment-waiting vs non-comment parks
+	// and head mismatches (audit 4305.22), plus namesUnverifiedAudit edge cases
+	// (audits 4305.5, 4305.17).
+	now := be.s.now()
+	openPR := &PullRequest{State: "open", HeadSHA: "aaa1111"}
+	commentPark := &Babysit{State: BabysitNeedsPerson, HeadSHA: "aaa1111", Rounds: []BabysitRound{{Parked: "q", ParkSHA: "aaa1111", ParkedOn: []string{"c1"}}}}
+	if slowPeriodicResync(commentPark, openPR, now) {
+		t.Errorf("comment-waiting park should stay on fast resync")
+	}
+	nonCommentPark := &Babysit{State: BabysitNeedsPerson, HeadSHA: "aaa1111", Rounds: []BabysitRound{{Parked: "q", ParkSHA: "aaa1111"}}}
+	if !slowPeriodicResync(nonCommentPark, openPR, now) {
+		t.Errorf("non-comment park should use slow resync")
+	}
+	headMismatch := &Babysit{State: BabysitNeedsPerson, HeadSHA: "bbb2222", Rounds: []BabysitRound{{Parked: "q", ParkSHA: "bbb2222"}}}
+	if slowPeriodicResync(headMismatch, openPR, now) {
+		t.Errorf("head mismatch should stay on fast resync")
+	}
+
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"confirm 3498.1 is fixed", true},
+		{"please run wp audit rerun 3498", true},
+		{"question about audit 3498 design", false},
+		{"changed 3498 lines in 1 file", false},
+	} {
+		if got := namesUnverifiedAudit(tc.text, []string{"3498.1"}, []int64{3498}); got != tc.want {
+			t.Errorf("namesUnverifiedAudit(%q) = %v, want %v", tc.text, got, tc.want)
+		}
+	}
+}
