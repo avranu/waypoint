@@ -145,6 +145,22 @@ func (s *Service) StartAutopilotSession(ctx context.Context, a *Actor, sessionID
 	}
 	var st *stepRow
 	err = s.write(ctx, a, func(t *tx) error {
+		txNow := s.nowMS()
+		var txPID sql.NullInt64
+		cur, err := scanSession(scanWith{t.QueryRowContext(ctx, `SELECT `+sessionCols+`, `+sessionProjectSQL+` FROM agent_sessions s WHERE s.id = ? AND s.user_id = ?`,
+			sessionID, a.ID()), []any{&txPID}}, txNow)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		if cur.State == SessionEnded {
+			return invalid("that session has ended")
+		}
+		if !txPID.Valid {
+			return invalid("that session's repo isn't attached to a project")
+		}
+		x, pid, now = cur, txPID, txNow
 		on, _, err := s.autopilotFor(ctx, t, a.ID(), pid.Int64)
 		if err != nil {
 			return err

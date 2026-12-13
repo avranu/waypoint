@@ -1,6 +1,7 @@
 package core
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -198,6 +199,141 @@ func TestSpendPlanRefusesStaleReading(t *testing.T) {
 	}
 	if plan.Start || plan.Wants {
 		t.Fatalf("spend plan on stale reading (>quota.Fresh): Start=%v Wants=%v (%s), want false", plan.Start, plan.Wants, plan.Why)
+	}
+	if strings.Contains(strings.ToLower(plan.Why), "no quota reading") {
+		t.Fatalf("stale reading Why = %q; must explain reading is stale, not claim no reading exists", plan.Why)
+	}
+}
+
+// TestFiveHourActiveWindowReadingHoldsUntilReset covers 4293.22.
+func TestFiveHourActiveWindowReadingHoldsUntilReset(t *testing.T) {
+	e := newEnv(t)
+	u := e.user("pat", false)
+	now := e.clockNow()
+	reset := now.Add(5 * time.Hour)
+	// Insert a 95% five_hour reading taken 4h45m ago (still before reset).
+	sampled := now.Add(15 * time.Minute)
+	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		u.User.ID, now.UnixMilli(), QuotaPoolClaude, "five_hour", 95.0, reset.UnixMilli(), "box"); err != nil {
+		t.Fatal(err)
+	}
+	_ = sampled
+	lim := waypointAutopilotDefaults()
+	e.setClock(reset.Add(-10 * time.Minute))
+	m, err := e.s.autopilotMeterForPool(e.ctx, u.User.ID, QuotaPoolClaude)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.FiveHour == nil || *m.FiveHour != 95.0 {
+		t.Fatalf("at reset-10m: FiveHour = %v, want 95.0", m.FiveHour)
+	}
+	if why, _ := autopilotPaused(m, lim, e.clockNow()); pauseReason(why) != PauseFiveHour {
+		t.Fatalf("at reset-10m: why = %q, want PauseFiveHour", why)
+	}
+	e.setClock(reset.Add(time.Minute))
+	m, err = e.s.autopilotMeterForPool(e.ctx, u.User.ID, QuotaPoolClaude)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.FiveHour != nil {
+		t.Fatalf("after reset: FiveHour = %v, want nil", *m.FiveHour)
+	}
+}
+
+// TestSweepProjectRespectsProjectWeekEndHoursOverride covers 4293.23.
+func TestSweepProjectRespectsProjectWeekEndHoursOverride(t *testing.T) {
+	a := newSweepEnv(t)
+	// User defaults: spend_left=true, week_end_hours=12, at_once=1.
+	if _, err := a.s.SetAutopilot(a.ctx, a.admin, "", AutopilotSettingInput{
+		Limits: AutopilotLimits{SpendLeft: ptrOf(true), WeekEndHours: ptrOf(12.0), AtOnce: ptrOf(1)},
+		Merge:  true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Project override: shorter week_end_hours=4.
+	if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+		Enabled: ptrOf(true),
+		Limits:  AutopilotLimits{WeekEndHours: ptrOf(4.0)},
+		Merge:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// First task fills at_once=1; second task is ready for an extra spend-left start.
+	a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude"})
+	a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Second", Agent: "claude"})
+	a.tick(time.Minute) // starts one task (now at_once=1 is full)
+	if a.ownJobs() != 1 {
+		t.Fatalf("expected 1 job for first start, got %d", a.ownJobs())
+	}
+	st := a.ownStep()
+	var pickedKey string
+	if err := a.s.db.R.QueryRow(`SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?`, st.nextIssue.Int64).Scan(&pickedKey); err != nil {
+		t.Fatal(err)
+	}
+	prestarted := *a.ag
+	prestarted.Session = 0
+	if _, err := a.s.AgentTake(a.ctx, &prestarted, pickedKey, ""); err != nil {
+		t.Fatal(err)
+	}
+	a.ownDone(1, st, AutopilotJobResult{Outcome: "started", Via: "start"})
+
+	// Fresh low quota reading 8h before reset: inside user's 12h spend window
+	// (plan.Start == true), but OUTSIDE project's 4h week_end_hours override!
+	now := a.clockNow()
+	reset := now.Add(8 * time.Hour)
+	if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		a.admin.User.ID, now.Add(-5*time.Minute).UnixMilli(), QuotaPoolClaude, "seven_day", 50.0, reset.UnixMilli(), "box"); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := a.s.sweepSpendPlanForPool(a.ctx, a.admin.User.ID, QuotaPoolClaude)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan.Start {
+		t.Fatalf("expected user spend plan to want Start at 8h before reset, got %+v", plan)
+	}
+	spent, err := a.s.sweepProject(a.ctx, a.admin.User.ID, a.p.ID, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spent || a.ownJobs() != 1 {
+		t.Fatalf("project week_end_hours=4 allowed extra spend start at 8h before reset: spent=%v jobs=%d", spent, a.ownJobs())
+	}
+
+	// Inside project override: update project week_end_hours to 10 (now 8h < 10h)
+	// and verify the exact same spend plan IS allowed to start an extra session.
+	if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+		Enabled: ptrOf(true),
+		Limits:  AutopilotLimits{WeekEndHours: ptrOf(10.0)},
+		Merge:   true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	spent, err = a.s.sweepProject(a.ctx, a.admin.User.ID, a.p.ID, plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !spent || a.ownJobs() != 2 {
+		t.Fatalf("inside project week_end_hours=10 (8h left): expected extra spend start, got spent=%v jobs=%d", spent, a.ownJobs())
+	}
+}
+
+// TestClaimOwnStartRechecksQuotaPausedInTx covers 4293.24.
+func TestClaimOwnStartRechecksQuotaPausedInTx(t *testing.T) {
+	a := newSweepEnv(t)
+	now := a.clockNow()
+	reset := now.Add(48 * time.Hour)
+	// Claude quota at 95% (>= week_max 90%).
+	if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 95.0, reset.UnixMilli(), "box"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := a.s.claimOwnStart(a.ctx, a.admin.User.ID, a.p.ID, nil, now.UnixMilli(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st != nil {
+		t.Fatalf("claimOwnStart claimed step %d despite quota pause (>= week_max)", st.id)
 	}
 }
 

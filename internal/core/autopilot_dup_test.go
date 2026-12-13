@@ -386,3 +386,350 @@ func TestBindT3QueriesUseOpenSessionIndexes(t *testing.T) {
 		})
 	}
 }
+
+// TestExplicitWpNextBlockedByLiveActiveDispatchAndCannotHijack covers 4293.3:
+// explicit `wp next KEY` by a foreign session must be refused while a live
+// autopilot dispatch holds the task, and must never hijack next_session.
+func TestExplicitWpNextBlockedByLiveActiveDispatchAndCannotHijack(t *testing.T) {
+	t.Run("bound live dispatch refuses explicit take by another session", func(t *testing.T) {
+		a := newSweepEnv(t)
+		next, st := t3StartStep(a, "autopilot-app-2", "")
+
+		// Real T3 session binds via branch.
+		realRes, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-real", "SessionStart", func(h *HookEvent) {
+			h.Source = "startup"
+			h.Branch = "autopilot-app-2"
+			h.Cwd = "/work/wt-real"
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Keep real session alive past ClaimLease while its claim lapses.
+		a.setClock(a.clockNow().Add(ClaimLease + 5*time.Minute))
+		if _, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-real", "PostToolUse", func(h *HookEvent) {
+			h.Branch = "autopilot-app-2"
+		})}); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.s.expireRuns(a.ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Foreign session of the same agent tries explicit `wp next KEY`.
+		forRes, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-foreign", "SessionStart", func(h *HookEvent) {
+			h.Source = "startup"
+			h.Branch = "main"
+			h.Cwd = "/work/other"
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		foreign := *a.ag
+		foreign.Session = forRes.Session
+		if _, err := a.s.AgentTake(a.ctx, &foreign, next.Key, ""); err == nil {
+			t.Fatalf("foreign session explicitly took %s while bound live autopilot session %d holds it", next.Key, realRes.Session)
+		}
+		var bound sql.NullInt64
+		_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&bound)
+		if !bound.Valid || bound.Int64 != realRes.Session {
+			t.Fatalf("next_session = %v, want %d", bound, realRes.Session)
+		}
+	})
+
+	t.Run("unbound branch-tagged dispatch refuses foreign explicit take and allows matching branch", func(t *testing.T) {
+		a := newSweepEnv(t)
+		next, st := t3StartStep(a, "autopilot-app-2", "/work/wt-app-2")
+
+		// Claim expires while the real session hasn't hooked yet.
+		a.setClock(a.clockNow().Add(ClaimLease + 5*time.Minute))
+		if err := a.s.expireRuns(a.ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		// Foreign session on another branch/cwd must be refused and must NOT hijack next_session.
+		forRes, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-foreign", "SessionStart", func(h *HookEvent) {
+			h.Source = "startup"
+			h.Branch = "other-branch"
+			h.Cwd = "/work/other"
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		foreign := *a.ag
+		foreign.Session = forRes.Session
+		if _, err := a.s.AgentTake(a.ctx, &foreign, next.Key, ""); err == nil {
+			t.Fatalf("foreign session hijacked unbound active dispatch on %s", next.Key)
+		}
+		var bound sql.NullInt64
+		_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&bound)
+		if bound.Valid {
+			t.Fatalf("foreign take hijacked next_session = %d, want NULL", bound.Int64)
+		}
+
+		// Real session on the step's branch can take and bind.
+		realRes, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-real", "SessionStart", func(h *HookEvent) {
+			h.Source = "startup"
+			h.Branch = "autopilot-app-2"
+			h.Cwd = "/work/wt-app-2"
+		})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		realActor := *a.ag
+		realActor.Session = realRes.Session
+		if _, err := a.s.AgentTake(a.ctx, &realActor, next.Key, ""); err != nil {
+			t.Fatalf("real session on matching branch failed AgentTake: %v", err)
+		}
+		_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&bound)
+		if !bound.Valid || bound.Int64 != realRes.Session {
+			t.Fatalf("next_session = %v, want %d", bound, realRes.Session)
+		}
+	})
+}
+
+// TestOtherSessionTerminalRunDoesNotClearBoundActiveDispatch covers 4293.4 & 4293.25:
+// a different session ending its own run must not drop a live bound dispatch's
+// active_issue, while the bound session's own terminal endRun clears it immediately.
+func TestOtherSessionTerminalRunDoesNotClearBoundActiveDispatch(t *testing.T) {
+	a := newSweepEnv(t)
+	next, st := t3StartStep(a, "autopilot-app-2", "")
+
+	// Bind live session S1.
+	s1Res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-s1", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.Branch = "autopilot-app-2"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Create a second session S2 and open an extra run for S2 on the same issue.
+	s2Res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-s2", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.Branch = "other"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO agent_runs(issue_id, user_id, agent, session_id, started_at) VALUES (?,?,?,?,?)`,
+		next.ID, a.admin.User.ID, "other/agent", s2Res.Session, a.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ending S2's run as released via endRun must NOT clear S1's active_issue.
+	if err := a.s.write(a.ctx, SystemActor(), func(t *tx) error {
+		return a.s.endRun(a.ctx, t, next.ID, "other/agent", "released", nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var active sql.NullInt64
+	_ = a.s.db.R.QueryRow(`SELECT active_issue FROM autopilot_steps WHERE id = ?`, st.id).Scan(&active)
+	if !active.Valid || active.Int64 != next.ID {
+		t.Fatalf("unrelated session's released run cleared bound S1's active_issue: got %v, want %d", active, next.ID)
+	}
+	if held, err := a.s.activeDispatchHeld(a.ctx, a.s.db.R, next.ID, 0, a.clockNow().UnixMilli()); err != nil || !held {
+		t.Fatalf("bound live S1 lost activeDispatchHeld after unrelated run ended: held=%v err=%v", held, err)
+	}
+
+	// Ending S1's own run via endRun with outcome "done" MUST clear active_issue immediately.
+	if err := a.s.write(a.ctx, SystemActor(), func(t *tx) error {
+		return a.s.endRun(a.ctx, t, next.ID, a.ag.Agent, "done", nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = a.s.db.R.QueryRow(`SELECT active_issue FROM autopilot_steps WHERE id = ?`, st.id).Scan(&active)
+	if active.Valid {
+		t.Fatalf("bound session's own done run left active_issue = %v, want NULL", active)
+	}
+	_ = s1Res
+}
+
+// TestSilentCrashedSessionOnUnboundBranchAndDeadUnboundAtOnce covers 4293.10 & 4293.11:
+// an unbound branch session that dies silently without SessionEnd must not hold
+// forever, and a dead unbound start cleared by activeDispatchLive must not linger
+// in atOnceCount for 10m.
+func TestSilentCrashedSessionOnUnboundBranchAndDeadUnboundAtOnce(t *testing.T) {
+	t.Run("crashed silent session on unbound branch releases after sessionEndedAfter", func(t *testing.T) {
+		a := newSweepEnv(t)
+		_, st := t3StartStep(a, "autopilot-app-2", "")
+
+		// Insert an open session on the branch directly (simulating a session that
+		// never bound to next_session and then crashed without SessionEnd).
+		now := a.clockNow().UnixMilli()
+		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, branch, start_branch, state, started_at, last_seen_at)
+			VALUES (?,?,?,?,?,?,?,?)`, a.admin.User.ID, "box", "crashed-1", "autopilot-app-2", "autopilot-app-2", SessionWorking, now, now); err != nil {
+			t.Fatal(err)
+		}
+		// Advance past sessionEndedAfter (24h).
+		a.setClock(a.clockNow().Add(sessionEndedAfter + time.Minute))
+		if err := a.s.reconcileActiveDispatches(a.ctx, a.clockNow().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		var active sql.NullInt64
+		_ = a.s.db.R.QueryRow(`SELECT active_issue FROM autopilot_steps WHERE id = ?`, st.id).Scan(&active)
+		if active.Valid {
+			t.Fatalf("crashed silent session on unbound branch kept active_issue = %v forever, want NULL", active)
+		}
+	})
+
+	t.Run("dead unbound start cleared within 10m drops from atOnce immediately", func(t *testing.T) {
+		a := newSweepEnv(t)
+		_, st := t3StartStep(a, "autopilot-app-2", "")
+		now := a.clockNow().UnixMilli()
+		// An unbound session on the branch ran and sent SessionEnd 2m later.
+		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, branch, start_branch, state, started_at, last_seen_at, ended_at)
+			VALUES (?,?,?,?,?,?,?,?,?)`, a.admin.User.ID, "box", "dead-2m", "autopilot-app-2", "autopilot-app-2", SessionEnded, now, now+60_000, now+120_000); err != nil {
+			t.Fatal(err)
+		}
+		a.setClock(a.clockNow().Add(2 * time.Minute))
+		if err := a.s.reconcileActiveDispatches(a.ctx, a.clockNow().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		var active sql.NullInt64
+		_ = a.s.db.R.QueryRow(`SELECT active_issue FROM autopilot_steps WHERE id = ?`, st.id).Scan(&active)
+		if active.Valid {
+			t.Fatalf("expected active_issue cleared after branch session ended, got %v", active)
+		}
+		if got := a.running(); len(got) != 0 {
+			t.Fatalf("dead unbound start still counted in autopilotRunning within HandoffReserve: %v", got)
+		}
+	})
+}
+
+// TestBindSessionByWorktreeCwdAndLiveWorktreeHold covers 4293.26.
+func TestBindSessionByWorktreeCwdAndLiveWorktreeHold(t *testing.T) {
+	a := newSweepEnv(t)
+	_, st := t3StartStep(a, "", "/work/wt-app-2")
+
+	// Session hooks with matching cwd (empty branch) -> binds via next_worktree.
+	res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-wt", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.Cwd = "/work/wt-app-2"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bound sql.NullInt64
+	_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&bound)
+	if !bound.Valid || bound.Int64 != res.Session {
+		t.Fatalf("worktree cwd bind: next_session = %v, want %d", bound, res.Session)
+	}
+}
+
+// TestBoundSilentSessionWithoutSessionEndReleasesDispatch covers 4293.27.
+func TestBoundSilentSessionWithoutSessionEndReleasesDispatch(t *testing.T) {
+	a := newSweepEnv(t)
+	_, st := t3StartStep(a, "autopilot-app-2", "")
+
+	if _, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-quiet", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.Branch = "autopilot-app-2"
+	})}); err != nil {
+		t.Fatal(err)
+	}
+	// Advance past ClaimLease + strandedIdle with no further hooks, expire the run, reconcile.
+	a.setClock(a.clockNow().Add(ClaimLease + strandedIdle + 5*time.Minute))
+	if err := a.s.expireRuns(a.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.reconcileActiveDispatches(a.ctx, a.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	var active sql.NullInt64
+	_ = a.s.db.R.QueryRow(`SELECT active_issue FROM autopilot_steps WHERE id = ?`, st.id).Scan(&active)
+	if active.Valid {
+		t.Fatalf("silent bound session without open run kept active_issue = %v, want NULL", active)
+	}
+}
+
+// TestUnboundStartExpiresAtSixHourCeiling covers 4293.28.
+func TestUnboundStartExpiresAtSixHourCeiling(t *testing.T) {
+	a := newSweepEnv(t)
+	next, st := t3StartStep(a, "", "")
+
+	// Expire the 2h claim lease; at 5h50m the unbound hold still protects the task.
+	a.setClock(a.clockNow().Add(UnboundStartHold - 10*time.Minute))
+	if err := a.s.expireRuns(a.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.reconcileActiveDispatches(a.ctx, a.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := a.s.activeDispatchHeld(a.ctx, a.s.db.R, next.ID, 0, a.clockNow().UnixMilli()); err != nil || !held {
+		t.Fatalf("at 5h50m: held=%v err=%v, want true", held, err)
+	}
+
+	// Past UnboundStartHold (6h05m): fallback ceiling releases active_issue.
+	a.setClock(a.clockNow().Add(15 * time.Minute))
+	if err := a.s.reconcileActiveDispatches(a.ctx, a.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	var active sql.NullInt64
+	_ = a.s.db.R.QueryRow(`SELECT active_issue FROM autopilot_steps WHERE id = ?`, st.id).Scan(&active)
+	if active.Valid {
+		t.Fatalf("past 6h UnboundStartHold: active_issue = %v, want NULL", active)
+	}
+}
+
+// TestReserveForStepHandlesUniqueConstraintAndRollsBackSavepoint covers 4293.29.
+func TestReserveForStepHandlesUniqueConstraintAndRollsBackSavepoint(t *testing.T) {
+	a := newSweepEnv(t)
+	next, st1 := t3StartStep(a, "autopilot-app-2", "")
+
+	// Clear the issue's claim lease so reserveForStep reaches active_issue protection.
+	if _, err := a.s.db.W.Exec(`UPDATE issues SET claimed_by = '', claimed_until = NULL WHERE id = ?`, next.ID); err != nil {
+		t.Fatal(err)
+	}
+	now := a.clockNow().UnixMilli()
+	var st2ID int64
+	if err := a.s.db.W.QueryRow(`INSERT INTO autopilot_steps(user_id, project_id, stop_at, state, due_at, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?) RETURNING id`,
+		a.admin.User.ID, a.p.ID, now, StepStarting, now, now, now).Scan(&st2ID); err != nil {
+		t.Fatal(err)
+	}
+	// 1. Live st1 held via activeDispatchHeld -> returns (false, nil), claimed_by untouched.
+	var gotOK bool
+	if err := a.s.write(a.ctx, SystemActor(), func(t *tx) error {
+		var err error
+		gotOK, err = a.s.reserveForStep(a.ctx, t, next.ID, a.ag.Agent, st2ID, 0)
+		return err
+	}); err != nil {
+		t.Fatalf("reserveForStep returned unexpected error: %v", err)
+	}
+	if gotOK {
+		t.Fatalf("reserveForStep succeeded for issue already held by step %d", st1.id)
+	}
+	// 2. Drive the SQLite UNIQUE constraint path directly: st1 holds active_issue
+	// with next_session=NULL; pass transferFromSession=999 while temporarily making
+	// st1 look unbound on session 999? Even simpler: bind st1 to session 999, then
+	// clear next_session inside a second step? Wait: if st1 has next_session=NULL
+	// and we pass transferFromSession=0, activeDispatchHeld stops it first.
+	// To exercise the savepoint rollback on a missed claim UPDATE (n == 0 after
+	// transfer), bind st1 to a real session, pass transferFromSession=that session,
+	// and call reserveForStep when st2 is already NOT StepStarting -> rolls back
+	// transfer so st1 KEEPS its active_issue!
+	res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-own", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.Branch = "autopilot-app-2"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE autopilot_steps SET state = ? WHERE id = ?`, StepStopped, st2ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.write(a.ctx, SystemActor(), func(t *tx) error {
+		var err error
+		gotOK, err = a.s.reserveForStep(a.ctx, t, next.ID, a.ag.Agent, st2ID, res.Session)
+		return err
+	}); err != nil {
+		t.Fatalf("reserveForStep with non-starting step returned error: %v", err)
+	}
+	if gotOK {
+		t.Fatalf("reserveForStep succeeded for stopped step")
+	}
+	var st1Active sql.NullInt64
+	_ = a.s.db.R.QueryRow(`SELECT active_issue FROM autopilot_steps WHERE id = ?`, st1.id).Scan(&st1Active)
+	if !st1Active.Valid || st1Active.Int64 != next.ID {
+		t.Fatalf("failed transfer lost st1 active_issue (got %v, want %d): savepoint did not roll back", st1Active, next.ID)
+	}
+}

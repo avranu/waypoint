@@ -387,45 +387,66 @@ type activeDispatchRow struct {
 // dispatch is provably over (or an unbound start reached UnboundStartHold) and
 // its active_issue lock should be cleared.
 func (s *Service) activeDispatchLive(ctx context.Context, q queryer, d activeDispatchRow, now int64) (bool, error) {
+	live, _, err := s.activeDispatchLiveReason(ctx, q, d, now)
+	return live, err
+}
+
+func (s *Service) activeDispatchLiveReason(ctx context.Context, q queryer, d activeDispatchRow, now int64) (bool, string, error) {
 	switch d.state {
 	case StepStarting:
-		// While starting, the job owns the task until unstickSteps or job finish,
-		// unless the issue was closed meanwhile.
+		// While starting, reserve() has not changed the issue's status yet (it is
+		// still To Do until the runner's prestart wp next moves it to In Progress),
+		// so the job owns the task until unstickSteps or job finish unless closed.
 		var cat string
 		if err := q.QueryRowContext(ctx, `SELECT st.category FROM issues i JOIN statuses st ON st.id = i.status_id WHERE i.id = ?`, d.issueID).Scan(&cat); err != nil {
 			if err == sql.ErrNoRows {
-				return false, nil
+				return false, "issue_deleted", nil
 			}
-			return false, err
+			return false, "", err
 		}
-		return cat != CatDone && cat != CatCanceled, nil
+		if cat == CatDone || cat == CatCanceled {
+			return false, "issue_closed", nil
+		}
+		return true, "", nil
 	case StepStarted:
 	default:
-		return false, nil
+		return false, "step_inactive", nil
 	}
 	// Once started, moving the issue out of In Progress (person sent it back to
 	// To Do/Backlog or closed it) ends the dispatch immediately.
 	var cat string
 	if err := q.QueryRowContext(ctx, `SELECT st.category FROM issues i JOIN statuses st ON st.id = i.status_id WHERE i.id = ?`, d.issueID).Scan(&cat); err != nil {
 		if err == sql.ErrNoRows {
-			return false, nil
+			return false, "issue_deleted", nil
 		}
-		return false, err
+		return false, "", err
 	}
 	if cat != CatInProgress {
-		return false, nil
+		return false, "issue_left_in_progress", nil
 	}
-	// A run on the issue that ended terminally (done/released — NOT expired,
-	// paused, or timeout) since the step began ends the dispatch immediately.
+	// A run belonging to this dispatch that ended terminally (done/released — NOT
+	// expired, paused, or timeout) since the step began ends the dispatch immediately.
+	// When next_session is bound, ignore unrelated sessions' runs so another agent's
+	// release never drops a live bound session's lock.
 	var terminal bool
-	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_runs r
-		WHERE r.issue_id = ? AND r.ended_at IS NOT NULL AND r.ended_at >= ?
-		  AND r.outcome NOT IN ('expired', 'paused', 'timeout'))`,
-		d.issueID, d.createdAt).Scan(&terminal); err != nil {
-		return false, err
+	if d.nextSession.Valid {
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_runs r
+			WHERE r.issue_id = ? AND r.ended_at IS NOT NULL AND r.ended_at >= ?
+			  AND r.outcome NOT IN ('expired', 'paused', 'timeout')
+			  AND (r.session_id = ? OR r.session_id IS NULL))`,
+			d.issueID, d.createdAt, d.nextSession.Int64).Scan(&terminal); err != nil {
+			return false, "", err
+		}
+	} else {
+		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_runs r
+			WHERE r.issue_id = ? AND r.ended_at IS NOT NULL AND r.ended_at >= ?
+			  AND r.outcome NOT IN ('expired', 'paused', 'timeout'))`,
+			d.issueID, d.createdAt).Scan(&terminal); err != nil {
+			return false, "", err
+		}
 	}
 	if terminal {
-		return false, nil
+		return false, "terminal_run", nil
 	}
 	// Bound session: its real liveness decides (no fixed timer).
 	if d.nextSession.Valid {
@@ -435,74 +456,79 @@ func (s *Service) activeDispatchLive(ctx context.Context, q queryer, d activeDis
 		err := q.QueryRowContext(ctx, `SELECT state, last_seen_at, ended_at, issue_id FROM agent_sessions WHERE id = ?`, d.nextSession.Int64).
 			Scan(&state, &seen, &ended, &sessIssue)
 		if err == sql.ErrNoRows {
-			return false, nil
+			return false, "session_missing", nil
 		}
 		if err != nil {
-			return false, err
+			return false, "", err
 		}
 		if ended.Valid || sessionState(state, seen, now) == SessionEnded {
-			return false, nil
+			return false, "session_ended", nil
 		}
 		var hasOpenRun bool
 		if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_runs WHERE issue_id = ? AND session_id = ? AND ended_at IS NULL)`,
 			d.issueID, d.nextSession.Int64).Scan(&hasOpenRun); err != nil {
-			return false, err
+			return false, "", err
 		}
 		if sessIssue.Valid && sessIssue.Int64 != d.issueID && !hasOpenRun {
-			return false, nil
+			return false, "session_moved_on", nil
 		}
 		if !hasOpenRun && !sessionStillAbout(state, seen, now) {
-			return false, nil
+			return false, "session_idle", nil
 		}
-		return true, nil
+		return true, "", nil
 	}
 	// Unbound start: if a session on its unique branch/worktree already ran and
-	// ended (with no other open session on it), the dispatch is dead immediately.
+	// ended (or went silent past sessionEndedAfter without SessionEnd), with no
+	// live open session on it, the dispatch is dead immediately.
 	skewSince := d.createdAt - t3BindClockSkew.Milliseconds()
+	aliveCutoff := now - sessionEndedAfter.Milliseconds()
 	if d.nextBranch != "" {
 		var openOnBranch, endedOnBranch bool
 		if err := q.QueryRowContext(ctx, `SELECT
-			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND (x.start_branch = ? OR x.branch = ?) AND x.ended_at IS NULL AND x.started_at >= ?),
-			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND (x.start_branch = ? OR x.branch = ?) AND x.ended_at IS NOT NULL AND x.started_at >= ?)`,
-			d.userID, d.nextBranch, d.nextBranch, skewSince,
-			d.userID, d.nextBranch, d.nextBranch, skewSince).Scan(&openOnBranch, &endedOnBranch); err != nil {
-			return false, err
+			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND (x.start_branch = ? OR x.branch = ?) AND x.ended_at IS NULL AND x.last_seen_at > ? AND x.started_at >= ?),
+			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND (x.start_branch = ? OR x.branch = ?) AND (x.ended_at IS NOT NULL OR x.last_seen_at <= ?) AND x.started_at >= ?)`,
+			d.userID, d.nextBranch, d.nextBranch, aliveCutoff, skewSince,
+			d.userID, d.nextBranch, d.nextBranch, aliveCutoff, skewSince).Scan(&openOnBranch, &endedOnBranch); err != nil {
+			return false, "", err
 		}
 		if endedOnBranch && !openOnBranch {
-			return false, nil
+			return false, "branch_session_ended", nil
 		}
 		if openOnBranch {
-			return true, nil
+			return true, "", nil
 		}
 	}
 	if d.nextWorktree != "" {
 		var openOnWT, endedOnWT bool
 		if err := q.QueryRowContext(ctx, `SELECT
-			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND x.cwd = ? AND x.ended_at IS NULL AND x.started_at >= ?),
-			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND x.cwd = ? AND x.ended_at IS NOT NULL AND x.started_at >= ?)`,
-			d.userID, d.nextWorktree, skewSince,
-			d.userID, d.nextWorktree, skewSince).Scan(&openOnWT, &endedOnWT); err != nil {
-			return false, err
+			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND x.cwd = ? AND x.ended_at IS NULL AND x.last_seen_at > ? AND x.started_at >= ?),
+			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND x.cwd = ? AND (x.ended_at IS NOT NULL OR x.last_seen_at <= ?) AND x.started_at >= ?)`,
+			d.userID, d.nextWorktree, aliveCutoff, skewSince,
+			d.userID, d.nextWorktree, aliveCutoff, skewSince).Scan(&openOnWT, &endedOnWT); err != nil {
+			return false, "", err
 		}
 		if endedOnWT && !openOnWT {
-			return false, nil
+			return false, "worktree_session_ended", nil
 		}
 		if openOnWT {
-			return true, nil
+			return true, "", nil
 		}
 	}
 	// If any live session holds an open run on this issue, it stays held.
 	var liveRun bool
 	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_runs r JOIN agent_sessions x ON x.id = r.session_id
 		WHERE r.issue_id = ? AND r.ended_at IS NULL AND x.ended_at IS NULL AND x.last_seen_at > ?)`,
-		d.issueID, now-sessionEndedAfter.Milliseconds()).Scan(&liveRun); err != nil {
-		return false, err
+		d.issueID, aliveCutoff).Scan(&liveRun); err != nil {
+		return false, "", err
 	}
 	if liveRun {
-		return true, nil
+		return true, "", nil
 	}
 	// Fallback ceiling for truly silent/unbound starts.
-	return d.updatedAt > now-UnboundStartHold.Milliseconds(), nil
+	if d.updatedAt > now-UnboundStartHold.Milliseconds() {
+		return true, "", nil
+	}
+	return false, "unbound_hold_lapsed", nil
 }
 
 // reconcileActiveIssueTx clears active_issue on issueID if its holding step is
@@ -518,11 +544,16 @@ func (s *Service) reconcileActiveIssueTx(ctx context.Context, t *tx, issueID, no
 	if err != nil {
 		return err
 	}
-	live, err := s.activeDispatchLive(ctx, t, d, now)
+	live, reason, err := s.activeDispatchLiveReason(ctx, t, d, now)
 	if err != nil || live {
 		return err
 	}
-	_, err = t.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL WHERE id = ?`, d.stepID)
+	res, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL WHERE id = ?`, d.stepID)
+	if err == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			s.log.InfoContext(ctx, "autopilot: released active dispatch lock", "step", d.stepID, "issue", d.issueID, "reason", reason)
+		}
+	}
 	return err
 }
 
@@ -636,12 +667,88 @@ func (s *Service) activeDispatchHolds(ctx context.Context, notSession int64) (ma
 }
 
 // clearActiveDispatchTx releases active_issue on any started step holding
-// issueID (called on terminal run end or when an issue leaves In Progress).
+// issueID (called when an issue leaves In Progress).
 func clearActiveDispatchTx(ctx context.Context, q interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }, issueID int64) error {
 	_, err := q.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL WHERE active_issue = ? AND state = ?`, issueID, StepStarted)
 	return err
+}
+
+// clearActiveDispatchForRunTx releases active_issue only when the ended run
+// belongs to the active dispatch (or the dispatch is unbound), preventing a
+// different session's released run from clearing a live bound session's lock.
+func clearActiveDispatchForRunTx(ctx context.Context, q interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, issueID, runSessionID int64) error {
+	if runSessionID != 0 {
+		_, err := q.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL
+			WHERE active_issue = ? AND state = ? AND (next_session IS NULL OR next_session = ?)`,
+			issueID, StepStarted, runSessionID)
+		return err
+	}
+	_, err := q.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL
+		WHERE active_issue = ? AND state = ? AND next_session IS NULL`,
+		issueID, StepStarted)
+	return err
+}
+
+// activeDispatchAllowsExplicitTake reports whether an explicit `wp next KEY`
+// (AgentTake) from (userID, sessionID) may claim issueID while an active
+// autopilot dispatch holds it, and whether it may bind to an unbound step.
+//
+//   - Bound live dispatch: allowed ONLY for the bound session itself.
+//   - Starting step (unbound): allowed (prestart runner or newly starting session).
+//   - Started unbound step with branch/worktree metadata: allowed ONLY for a
+//     session of the same user whose start_branch/branch or cwd matches.
+//   - Started unbound step with no branch/worktree metadata: allowed ONLY while
+//     the reservation/claim is still active for the same identity (so after a
+//     2h claim lapse, foreign sessions cannot steal or hijack the step).
+func (s *Service) activeDispatchAllowsExplicitTake(ctx context.Context, q queryer, issueID, userID, sessionID int64, claimActive bool, now int64) (allowed, mayBind bool, err error) {
+	var d activeDispatchRow
+	err = q.QueryRowContext(ctx, `SELECT id, user_id, project_id, active_issue, state, created_at, updated_at, next_session, next_branch, next_worktree
+		FROM autopilot_steps WHERE active_issue = ?`, issueID).
+		Scan(&d.stepID, &d.userID, &d.projectID, &d.issueID, &d.state, &d.createdAt, &d.updatedAt, &d.nextSession, &d.nextBranch, &d.nextWorktree)
+	if err == sql.ErrNoRows {
+		return true, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	live, err := s.activeDispatchLive(ctx, q, d, now)
+	if err != nil || !live {
+		return true, false, err
+	}
+	if d.nextSession.Valid {
+		return sessionID != 0 && d.nextSession.Int64 == sessionID, false, nil
+	}
+	if d.state == StepStarting {
+		if d.userID == userID && (sessionID == 0 || claimActive) {
+			return true, sessionID != 0, nil
+		}
+		return false, false, nil
+	}
+	// StepStarted, unbound:
+	if sessionID == 0 || d.userID != userID {
+		return false, false, nil
+	}
+	if d.nextBranch != "" || d.nextWorktree != "" {
+		var branch, startBranch, cwd string
+		if err := q.QueryRowContext(ctx, `SELECT coalesce(branch, ''), coalesce(start_branch, ''), coalesce(cwd, '') FROM agent_sessions WHERE id = ? AND user_id = ?`,
+			sessionID, userID).Scan(&branch, &startBranch, &cwd); err != nil {
+			if err == sql.ErrNoRows {
+				return false, false, nil
+			}
+			return false, false, err
+		}
+		matched := (d.nextBranch != "" && (startBranch == d.nextBranch || branch == d.nextBranch)) ||
+			(d.nextWorktree != "" && cwd == d.nextWorktree)
+		return matched, matched, nil
+	}
+	if claimActive {
+		return true, true, nil
+	}
+	return false, false, nil
 }
 
 // bindSessionToStepTx binds session x immediately inside a hook transaction to

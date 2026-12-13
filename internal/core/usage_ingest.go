@@ -659,9 +659,6 @@ func (s *Service) wakeQuotaPausedSteps(ctx context.Context, uid int64, pool stri
 			if recheck.IsZero() {
 				continue
 			}
-			if stale := quotaSampleStaleAt(m, pauseReason(why)); !stale.IsZero() && stale.Before(recheck) {
-				recheck = maxTime(stale, now.Add(time.Minute))
-			}
 			target = recheck.UnixMilli()
 			if target >= w.dueAt-time.Minute.Milliseconds() {
 				continue

@@ -505,9 +505,9 @@ func (s *Service) quotaGuardLimits(ctx context.Context, uid int64) (lim Autopilo
 type guardOff struct{ from, until int64 }
 
 // guardPhase is the phase of the week at h, as autopilot's gates read it
-// then (quotaPaused): from the latest readings taken by h, with the week's
-// even pace when its reading was taken, and nothing from a reading older
-// than quota.Fresh. It returns the week's percent and even pace it went by.
+// then (quotaPaused): from the latest active-window readings taken by h, with
+// the week's even pace evaluated at h. It returns the week's percent and even
+// pace it went by.
 func guardPhase(lim AutopilotLimits, off guardOff, weeks, five []*quota.Line, h int64) (string, *float64, *float64) {
 	if h < off.until && h >= off.from {
 		return GuardPhaseOff, nil, nil

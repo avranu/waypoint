@@ -889,7 +889,10 @@ func (s *Service) readQuotaPoolQ(ctx context.Context, q queryer, uid int64, pool
 	// Quota within an active window (week.Reset > now) is monotonically
 	// non-decreasing until reset: never discard a known reading after quota.Fresh
 	// and fail open into allowing dispatches while the window is still active.
-	// Evaluate even pace at now so pace naturally catches up over time.
+	// Evaluate even pace at now so week_ahead naturally catches up over time
+	// without deadlocking when no interactive session posts while paused.
+	// (By contrast, autopilot_spend requires a fresh < quota.Fresh reading to
+	// launch extra spend-left sessions past at_once.)
 	if week != nil && week.Reset > now.UnixMilli() {
 		k := week.Last()
 		even := week.Even(k.From, now.UnixMilli())
@@ -1104,15 +1107,6 @@ func quotaExhausted(m *AutopilotMeter, why string) bool {
 		return true
 	}
 	return false
-}
-
-// quotaSampleStaleAt previously capped quota sleep at quota.Fresh so steps
-// would wake when stale readings expired into fail-open. Active-window
-// readings no longer fail open after quota.Fresh: they hold until the window
-// resets, the week-end ramp or even pace clears them, or RecordQuota wakes
-// waiting steps on a fresh lower reading.
-func quotaSampleStaleAt(m *AutopilotMeter, reason string) time.Time {
-	return time.Time{}
 }
 
 // formatClearAt formats a quota clear time, including the date when it falls

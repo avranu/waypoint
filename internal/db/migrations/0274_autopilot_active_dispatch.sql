@@ -19,6 +19,30 @@ WHERE id IN (
     GROUP BY next_issue
 );
 
+-- Also backfill in-flight started steps whose task is still In Progress with
+-- no terminal run since the step began and no starting step already claiming it.
+UPDATE autopilot_steps SET active_issue = next_issue
+WHERE id IN (
+    SELECT max(st.id) FROM autopilot_steps st
+    JOIN issues i ON i.id = st.next_issue
+    JOIN statuses s ON s.id = i.status_id
+    WHERE st.state = 'started'
+      AND st.next_issue IS NOT NULL
+      AND s.category = 'in_progress'
+      AND NOT EXISTS (
+          SELECT 1 FROM autopilot_steps other
+          WHERE other.active_issue = st.next_issue
+      )
+      AND NOT EXISTS (
+          SELECT 1 FROM agent_runs r
+          WHERE r.issue_id = st.next_issue
+            AND r.ended_at IS NOT NULL
+            AND r.ended_at >= st.created_at
+            AND r.outcome NOT IN ('expired', 'paused', 'timeout')
+      )
+    GROUP BY st.next_issue
+);
+
 CREATE UNIQUE INDEX IF NOT EXISTS autopilot_steps_one_active_issue
     ON autopilot_steps(active_issue) WHERE active_issue IS NOT NULL;
 

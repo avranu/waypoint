@@ -721,32 +721,6 @@ func (s *Service) autopilotRunning(ctx context.Context, q queryer, userID, proje
 			running[-item.d.stepID] = item.key + ": just started"
 		}
 	}
-	// Legacy/unmigrated started rows (active_issue NULL, e.g. inserted directly
-	// in older tests) still count within HandoffReserve or while holding an open
-	// run whose session wasn't typed into, as long as the issue is still In Progress.
-	rows, err = q.QueryContext(ctx, `SELECT st.id, p.key || '-' || i.number FROM autopilot_steps st
-		JOIN issues i ON i.id = st.next_issue JOIN statuses hs ON hs.id = i.status_id JOIN projects p ON p.id = i.project_id
-		WHERE st.user_id = ? AND st.project_id = ? AND st.state = ? AND st.next_session IS NULL AND st.active_issue IS NULL
-		  AND hs.category = 'in_progress'
-		  AND (st.updated_at > ? OR EXISTS (SELECT 1 FROM agent_runs r JOIN agent_sessions y ON y.id = r.session_id
-		    WHERE r.issue_id = st.next_issue AND r.ended_at IS NULL AND (y.typed_at IS NULL OR y.typed_at < st.updated_at)))
-		  AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.issue_id = st.next_issue AND r.ended_at >= st.updated_at AND r.outcome NOT IN ('expired', 'paused', 'timeout'))`,
-		userID, projectID, StepStarted, now-HandoffReserve.Milliseconds())
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var id int64
-		var key string
-		if err := rows.Scan(&id, &key); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		running[-id] = key + ": just started"
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
 	return slices.Sorted(maps.Values(running)), nil
 }
 

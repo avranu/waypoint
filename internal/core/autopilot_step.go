@@ -1478,9 +1478,6 @@ const NotifyAutopilot = "autopilot"
 // person once.
 func (s *Service) pauseStep(ctx context.Context, st *stepRow, m *AutopilotMeter, why string, recheck time.Time) error {
 	reason := pauseReason(why)
-	if stale := quotaSampleStaleAt(m, reason); !stale.IsZero() && stale.Before(recheck) {
-		recheck = maxTime(stale, s.now().Add(time.Minute))
-	}
 	if st.reviewID.Valid && roundBeforePR(ctx, s.db.R, st.reviewID.Int64) != nil {
 		if r, _ := roundByID(ctx, s.db.R, st.reviewID.Int64); r != nil && r.state == RoundPending {
 			for _, d := range []time.Duration{heldScreenWait, heldScreenWait + roundLimitWait} {
