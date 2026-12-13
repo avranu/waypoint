@@ -5,13 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 
@@ -68,6 +71,7 @@ func cmdScoutRun(c *cli, args []string) error {
 	modelsFlag := fs.String("models", "", "comma-separated cheap scout models (default claude/haiku)")
 	fallbackFlag := fs.String("fallback", "", "optional cross-model fallback on rate/plan limits")
 	verifyFlag := fs.Bool("verify", false, "run Stage 3 anti-sycophancy verification on verified findings")
+	noVerifyFlag := fs.Bool("no-verify", false, "disable Stage 3 verification even if enabled in manifest")
 	verifyModelFlag := fs.String("verify-model", "", "cheap model for Stage 3 verification")
 	dedupFlag := fs.Bool("dedup", false, "force Stage 4 exact-partition deduplication")
 	noDedupFlag := fs.Bool("no-dedup", false, "disable automatic Stage 4 deduplication")
@@ -79,8 +83,8 @@ func cmdScoutRun(c *cli, args []string) error {
 	maxSlices := fs.Int("max-slices", scout.DefaultMaxSlices, "hard cap on total slice×model runs")
 	budget := fs.Float64("budget", scout.DefaultBudgetUSD, "soft dispatch budget cap in USD")
 	baseRef := fs.String("base", "", "git base ref for merge-base diff-scope tagging")
-	noConfine := fs.Bool("no-confine", false, "allow CLIs that cannot be confined to the checkout (e.g. codex)")
-	dryRun := fs.Bool("dry-run", false, "validate manifest, models, and CLI availability without running models")
+	noConfine := fs.Bool("no-confine", false, "allow CLIs or checkouts that cannot be confined (e.g. codex, antigravity)")
+	dryRun := fs.Bool("dry-run", false, "validate manifest, cheap-model rules, and CLI binary availability on PATH without invoking models")
 
 	pos, err := c.parse(fs, args)
 	if err != nil {
@@ -89,6 +93,12 @@ func cmdScoutRun(c *cli, args []string) error {
 	if len(pos) != 1 {
 		return c.usage("manifest path (or '-' for stdin) is required")
 	}
+	if *budget <= 0 {
+		return c.usage("--budget must be > 0")
+	}
+
+	setFlags := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 
 	manifestRaw, err := readBody(pos[0])
 	if err != nil {
@@ -127,15 +137,18 @@ func cmdScoutRun(c *cli, args []string) error {
 	verifyEnabled := *verifyFlag
 	verifyModelRaw := strings.TrimSpace(*verifyModelFlag)
 	if manifest.Verify != nil {
-		if !verifyEnabled && manifest.Verify.Enabled {
+		if !verifyEnabled && !*noVerifyFlag && manifest.Verify.Enabled {
 			verifyEnabled = true
 		}
 		if verifyModelRaw == "" {
 			verifyModelRaw = strings.TrimSpace(manifest.Verify.Model)
 		}
 	}
-	if verifyModelRaw != "" {
+	if setFlags["verify-model"] && verifyModelRaw != "" && !*noVerifyFlag {
 		verifyEnabled = true
+	}
+	if *noVerifyFlag {
+		verifyEnabled = false
 	}
 	var verifyModel *scout.ModelSpec
 	if verifyModelRaw != "" {
@@ -160,7 +173,7 @@ func cmdScoutRun(c *cli, args []string) error {
 		if dedupModelRaw == "" {
 			dedupModelRaw = strings.TrimSpace(manifest.Dedup.Model)
 		}
-		if threshold == scout.DefaultDedupThreshold && manifest.Dedup.Threshold > 0 {
+		if !setFlags["dedup-threshold"] && manifest.Dedup.Threshold > 0 {
 			threshold = manifest.Dedup.Threshold
 		}
 	}
@@ -189,10 +202,10 @@ func cmdScoutRun(c *cli, args []string) error {
 	if fallback != nil {
 		allModels = append(allModels, *fallback)
 	}
-	if verifyModel != nil {
+	if verifyEnabled && verifyModel != nil {
 		allModels = append(allModels, *verifyModel)
 	}
-	if dedupModel != nil {
+	if !noDedup && dedupModel != nil {
 		allModels = append(allModels, *dedupModel)
 	}
 	if err := checkScoutConfinement(allModels, confine); err != nil {
@@ -200,6 +213,19 @@ func cmdScoutRun(c *cli, args []string) error {
 	}
 
 	repoRoot, repoSlug := scoutRepoContext()
+	if confine {
+		if escaping, serr := findEscapingSymlinks(repoRoot); serr != nil {
+			return fmt.Errorf("scan checkout symlinks: %w", serr)
+		} else if len(escaping) > 0 {
+			shown := escaping
+			more := ""
+			if len(shown) > 5 {
+				more = fmt.Sprintf(" (+%d more)", len(shown)-5)
+				shown = shown[:5]
+			}
+			return fmt.Errorf("confined scout refused: checkout contains symlink(s) escaping %s: %s%s; remove the symlink(s) or pass --no-confine", repoRoot, strings.Join(shown, ", "), more)
+		}
+	}
 
 	if *dryRun {
 		return c.emitScoutDryRun(manifest, models, fallback, verifyEnabled, verifyModel, dedupEnabled, noDedup, dedupModel, threshold, repoRoot, repoSlug, confine)
@@ -253,9 +279,23 @@ func cmdScoutRun(c *cli, args []string) error {
 		if merr != nil {
 			return merr
 		}
-		return c.emit(raw, nil)
+		if err := c.emit(raw, nil); err != nil {
+			return err
+		}
+	} else {
+		c.print(scout.RenderMarkdown(bundle))
 	}
-	c.print(scout.RenderMarkdown(bundle))
+	if len(bundle.Slices) > 0 {
+		okCount := 0
+		for _, sr := range bundle.Slices {
+			if sr.Status == scout.StatusOK {
+				okCount++
+			}
+		}
+		if okCount == 0 {
+			return fmt.Errorf("all %d scout slices failed", len(bundle.Slices))
+		}
+	}
 	return nil
 }
 
@@ -305,10 +345,10 @@ func (c *cli) emitScoutDryRun(
 	if fallback != nil {
 		checkModel(*fallback)
 	}
-	if verifyModel != nil {
+	if verify && verifyModel != nil {
 		checkModel(*verifyModel)
 	}
-	if dedupModel != nil {
+	if !noDedup && dedupModel != nil {
 		checkModel(*dedupModel)
 	}
 
@@ -628,15 +668,90 @@ func checkScoutConfinement(models []scout.ModelSpec, confine bool) error {
 		if confinedCLIs[m.CLI] {
 			continue
 		}
-		if m.CLI == "antigravity" {
-			if err := agyReadGuard(); err != nil {
-				return fmt.Errorf("antigravity cannot run confined scout jobs: %w", err)
-			}
-			continue
-		}
-		return fmt.Errorf("CLI %q cannot be confined to the checkout; use claude, opencode, or antigravity (with wp hooks), or pass --no-confine", m.CLI)
+		return fmt.Errorf("CLI %q cannot be confined to the checkout; use claude or opencode, or pass --no-confine", m.CLI)
 	}
 	return nil
+}
+
+var scoutSymlinkSkipDirs = map[string]bool{
+	".git":         true,
+	"node_modules": true,
+	"vendor":       true,
+	".venv":        true,
+	".cache":       true,
+}
+
+func isWithinDir(root, target string) bool {
+	if target == root {
+		return true
+	}
+	sep := string(filepath.Separator)
+	if strings.HasSuffix(root, sep) {
+		return strings.HasPrefix(target, root)
+	}
+	return strings.HasPrefix(target, root+sep)
+}
+
+func symlinkEscapesRoot(realRoot, linkPath string) bool {
+	resolved, err := filepath.EvalSymlinks(linkPath)
+	if err == nil {
+		return !isWithinDir(realRoot, resolved)
+	}
+	dest, lerr := os.Readlink(linkPath)
+	if lerr != nil {
+		return true
+	}
+	if !filepath.IsAbs(dest) {
+		dest = filepath.Join(filepath.Dir(linkPath), dest)
+	}
+	dest = filepath.Clean(dest)
+	if !isWithinDir(realRoot, dest) {
+		return true
+	}
+	anc := filepath.Dir(dest)
+	for anc != realRoot && anc != filepath.Dir(anc) {
+		if resolvedAnc, aerr := filepath.EvalSymlinks(anc); aerr == nil {
+			return !isWithinDir(realRoot, resolvedAnc)
+		}
+		anc = filepath.Dir(anc)
+	}
+	return false
+}
+
+// findEscapingSymlinks performs a fast read-only scan of repoRoot (skipping
+// .git, node_modules, vendor, .venv, .cache) and returns sorted repo-relative
+// paths of any symlinks pointing outside the resolved repoRoot.
+func findEscapingSymlinks(repoRoot string) ([]string, error) {
+	absRoot, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return nil, err
+	}
+	realRoot, err := filepath.EvalSymlinks(absRoot)
+	if err != nil {
+		return nil, err
+	}
+	var escaping []string
+	err = filepath.WalkDir(realRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if path != realRoot && d.IsDir() && scoutSymlinkSkipDirs[d.Name()] {
+			return filepath.SkipDir
+		}
+		if d.Type()&os.ModeSymlink != 0 && symlinkEscapesRoot(realRoot, path) {
+			rel, rerr := filepath.Rel(realRoot, path)
+			if rerr != nil {
+				rel = path
+			}
+			escaping = append(escaping, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(escaping)
+	return escaping, nil
 }
 
 // cliScoutRunner executes scout WorkerRequests using Waypoint's existing
@@ -690,6 +805,10 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 		job.SchemaFile = schemaTmp
 	}
 
+	if r.confine && !confinedCLIs[req.Model.CLI] {
+		return scout.WorkerResponse{}, fmt.Errorf("CLI %q cannot be confined to the checkout; use claude or opencode, or pass --no-confine", req.Model.CLI)
+	}
+
 	var drv *cliDriver
 	switch req.Model.CLI {
 	case "claude":
@@ -699,9 +818,6 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	case "antigravity":
 		drv, err = antigravityDriver(job, job.Prompt, req.WorkDir)
 	case "codex":
-		if r.confine {
-			return scout.WorkerResponse{}, errors.New("codex cannot be confined to the checkout; pass --no-confine to allow it")
-		}
 		drv, err = codexDriver(job, job.Prompt, req.WorkDir)
 	default:
 		return scout.WorkerResponse{}, fmt.Errorf("unsupported scout CLI %q", req.Model.CLI)
@@ -763,10 +879,11 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	}
 
 	if cause := context.Cause(runCtx); cause != nil && !errors.Is(cause, context.Canceled) {
-		rl := isScoutRateLimit(cause.Error()+"\n"+stderrTail.String(), cause)
+		pl, rl := classifyScoutLimit(stderrTail.String(), cause)
 		resp := scout.WorkerResponse{
 			ToolCalls:   drv.calls.Total(),
 			RateLimited: rl,
+			PlanLimit:   pl,
 		}
 		if rl {
 			resp.ErrorKind = scout.StatusRateLimited
@@ -785,9 +902,11 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	}
 
 	if ferr != nil {
-		combined := ferr.Error() + "\n" + answer + "\n" + stderrTail.String()
-		if isScoutRateLimit(combined, nil) {
+		// Never inspect the model's answer text for rate/plan limits.
+		pl, rl := classifyScoutLimit(stderrTail.String(), ferr)
+		if rl {
 			resp.RateLimited = true
+			resp.PlanLimit = pl
 			resp.ErrorKind = scout.StatusRateLimited
 		}
 		if runErr != nil && stderrTail.String() != "" {
@@ -797,15 +916,34 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	}
 
 	if runErr != nil && len(structured) == 0 && strings.TrimSpace(answer) == "" {
-		combined := runErr.Error() + "\n" + stderrTail.String()
-		if isScoutRateLimit(combined, nil) {
+		pl, rl := classifyScoutLimit(stderrTail.String(), runErr)
+		if rl {
 			resp.RateLimited = true
+			resp.PlanLimit = pl
 			resp.ErrorKind = scout.StatusRateLimited
 		}
 		return resp, fmt.Errorf("%s exited with error: %w (%s)", bin, runErr, excerpt(stderrTail.String(), 200))
 	}
 
 	return resp, nil
+}
+
+func scoutPriceKnown(prices []burnPrice, model string) (burnPrice, bool) {
+	best, n := -1, 0
+	for i, p := range prices {
+		if strings.HasPrefix(model, p.Model) && len(p.Model) > n {
+			best, n = i, len(p.Model)
+		}
+	}
+	if best >= 0 {
+		return prices[best], true
+	}
+	// Do not let DeepSeek model names (e.g. deepseek-v4.1-flash) fall through
+	// to burnFallbackFamily's Gemini "flash" row.
+	if strings.Contains(strings.ToLower(model), "deepseek") {
+		return burnPrice{}, false
+	}
+	return burnPriceKnown(prices, model)
 }
 
 func scoutUsageFromTokens(tokens tokenUse, model string, prices []burnPrice) scout.TokenUsage {
@@ -816,7 +954,15 @@ func scoutUsageFromTokens(tokens tokenUse, model string, prices []burnPrice) sco
 		CostUSD:   tokens.CostUSD,
 	}
 	if u.CostUSD == 0 && (u.Input > 0 || u.Output > 0 || u.CacheRead > 0) {
-		p := burnPriceFor(prices, model)
+		low := strings.ToLower(strings.TrimSpace(model))
+		if strings.HasSuffix(low, "-free") || strings.HasSuffix(low, ":free") {
+			return u
+		}
+		p, known := scoutPriceKnown(prices, model)
+		if !known {
+			u.Unpriced = true
+			return u
+		}
 		u.CostUSD = float64(u.Input)*p.Input/1e6 +
 			float64(u.Output)*p.Output/1e6 +
 			float64(u.CacheRead)*p.CacheRead/1e6
@@ -827,25 +973,66 @@ func scoutUsageFromTokens(tokens tokenUse, model string, prices []burnPrice) sco
 
 var scoutHTTP429RE = lazyre.New(`(?i)\b(?:http|status|error|code)\b[^\n\d]{0,16}\b429\b|\b429\s+too\s+many\s+requests\b`)
 
-func isScoutRateLimit(text string, cause error) bool {
+var scoutPlanLimitPhrases = []string{
+	"free usage limit",
+	"usage limit",
+	"quota exceeded",
+	"out of usage",
+	"credit balance",
+	"insufficient credits",
+	"spend limit",
+	"weekly limit",
+	"plan limit",
+}
+
+var scoutTransientRateLimitPhrases = []string{
+	"too many requests",
+	"rate limit",
+	"rate_limit",
+}
+
+func classifyScoutLimit(text string, cause error) (planLimit, rateLimited bool) {
+	check := func(s string) {
+		if s == "" {
+			return
+		}
+		if core.PlanLimitText(s) {
+			planLimit = true
+			rateLimited = true
+		}
+		low := strings.ToLower(s)
+		for _, w := range scoutPlanLimitPhrases {
+			if strings.Contains(low, w) {
+				planLimit = true
+				rateLimited = true
+				break
+			}
+		}
+		if !planLimit {
+			for _, line := range strings.Split(s, "\n") {
+				if opencodeOutOfUsage([]byte(line)) != nil {
+					planLimit = true
+					rateLimited = true
+					break
+				}
+			}
+		}
+		if !rateLimited {
+			if scoutHTTP429RE.MatchString(s) {
+				rateLimited = true
+				return
+			}
+			for _, w := range scoutTransientRateLimitPhrases {
+				if strings.Contains(low, w) {
+					rateLimited = true
+					return
+				}
+			}
+		}
+	}
 	if cause != nil {
-		if core.PlanLimitText(cause.Error()) || strings.Contains(strings.ToLower(cause.Error()), "usage limit") || strings.Contains(strings.ToLower(cause.Error()), "quota") {
-			return true
-		}
+		check(cause.Error())
 	}
-	if core.PlanLimitText(text) || scoutHTTP429RE.MatchString(text) {
-		return true
-	}
-	low := strings.ToLower(text)
-	for _, w := range []string{"too many requests", "rate limit", "rate_limit", "free usage limit", "usage limit reached", "quota exceeded", "out of usage", "credit balance", "insufficient credits", "spend limit"} {
-		if strings.Contains(low, w) {
-			return true
-		}
-	}
-	for _, line := range strings.Split(text, "\n") {
-		if opencodeOutOfUsage([]byte(line)) != nil {
-			return true
-		}
-	}
-	return false
+	check(text)
+	return planLimit, rateLimited
 }

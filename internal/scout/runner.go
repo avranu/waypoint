@@ -43,6 +43,7 @@ type WorkerResponse struct {
 	Usage       TokenUsage
 	ToolCalls   int
 	RateLimited bool
+	PlanLimit   bool
 	ErrorKind   string // optional: "timeout" | "rate_limited" | "canceled" | "error"
 }
 
@@ -148,22 +149,27 @@ func ValidateManifest(m *Manifest, models []ModelSpec, maxSlices int) error {
 }
 
 type batchState struct {
-	mu          sync.Mutex
-	sems        map[string]chan struct{}
-	parallel    int
-	spentModels map[string]bool
-	spentUSD    float64
-	budgetUSD   float64
-	fallback    *ModelSpec
+	mu            sync.Mutex
+	sems          map[string]chan struct{}
+	parallel      int
+	spentModels   map[string]bool
+	spentUSD      float64
+	reservedUSD   float64
+	budgetUSD     float64
+	inFlightByCLI map[string]int
+	budgetWake    chan struct{}
+	fallback      *ModelSpec
 }
 
 func newBatchState(cfg RunConfig) *batchState {
 	return &batchState{
-		sems:        map[string]chan struct{}{},
-		parallel:    cfg.Parallel,
-		spentModels: map[string]bool{},
-		budgetUSD:   cfg.BudgetUSD,
-		fallback:    cfg.Fallback,
+		sems:          map[string]chan struct{}{},
+		parallel:      cfg.Parallel,
+		spentModels:   map[string]bool{},
+		budgetUSD:     cfg.BudgetUSD,
+		inFlightByCLI: map[string]int{},
+		budgetWake:    make(chan struct{}),
+		fallback:      cfg.Fallback,
 	}
 }
 
@@ -193,24 +199,63 @@ func (bs *batchState) release(cli string) {
 	<-ch
 }
 
-func (bs *batchState) budgetRemaining() (remaining float64, exceeded bool) {
+func (bs *batchState) budgetExceeded() bool {
 	bs.mu.Lock()
 	defer bs.mu.Unlock()
-	if bs.budgetUSD <= 0 {
-		return 0, false
-	}
-	if bs.spentUSD >= bs.budgetUSD {
-		return 0, true
-	}
-	return bs.budgetUSD - bs.spentUSD, false
+	return bs.budgetUSD > 0 && bs.spentUSD >= bs.budgetUSD-1e-9
 }
 
-func (bs *batchState) recordSpend(cost float64) {
-	if cost <= 0 {
-		return
+func (bs *batchState) reserveBudget(ctx context.Context, cli string) (share float64, exceeded bool, err error) {
+	for {
+		bs.mu.Lock()
+		if bs.budgetUSD <= 0 {
+			bs.inFlightByCLI[cli]++
+			bs.mu.Unlock()
+			return 0, false, nil
+		}
+		if bs.spentUSD >= bs.budgetUSD-1e-9 {
+			bs.mu.Unlock()
+			return 0, true, nil
+		}
+		avail := bs.budgetUSD - bs.spentUSD - bs.reservedUSD
+		if avail > 1e-9 {
+			remSlots := ProviderConcurrency(cli, bs.parallel) - bs.inFlightByCLI[cli]
+			if remSlots < 1 {
+				remSlots = 1
+			}
+			share = avail / float64(remSlots)
+			if share > avail {
+				share = avail
+			}
+			bs.reservedUSD += share
+			bs.inFlightByCLI[cli]++
+			bs.mu.Unlock()
+			return share, false, nil
+		}
+		wake := bs.budgetWake
+		bs.mu.Unlock()
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			return 0, false, ctx.Err()
+		}
 	}
+}
+
+func (bs *batchState) reconcileBudget(cli string, reserved, actual float64) {
 	bs.mu.Lock()
-	bs.spentUSD += cost
+	if bs.inFlightByCLI[cli] > 0 {
+		bs.inFlightByCLI[cli]--
+	}
+	bs.reservedUSD -= reserved
+	if bs.reservedUSD < 1e-9 {
+		bs.reservedUSD = 0
+	}
+	if actual > 0 {
+		bs.spentUSD += actual
+	}
+	close(bs.budgetWake)
+	bs.budgetWake = make(chan struct{})
 	bs.mu.Unlock()
 }
 
@@ -284,6 +329,9 @@ func Run(ctx context.Context, cfg RunConfig, manifest Manifest, runner WorkerRun
 	if cfg.DedupThreshold <= 0 {
 		cfg.DedupThreshold = DefaultDedupThreshold
 	}
+	if cfg.BudgetUSD < 0 {
+		return nil, errors.New("budget must be >= 0")
+	}
 	if cfg.BudgetUSD == 0 {
 		cfg.BudgetUSD = DefaultBudgetUSD
 	}
@@ -333,6 +381,23 @@ func Run(ctx context.Context, cfg RunConfig, manifest Manifest, runner WorkerRun
 	fallbackName := ""
 	if cfg.Fallback != nil {
 		fallbackName = cfg.Fallback.Canonical()
+	}
+
+	if store != nil && bundleDir != "" {
+		_ = store.SaveInitialBundle(bundleDir, &Bundle{
+			Meta: BundleMeta{
+				ID:           bundleID,
+				CreatedAt:    start.UTC(),
+				RepoSlug:     cfg.RepoSlug,
+				RepoRoot:     cfg.RepoRoot,
+				BaseRef:      effectiveBase,
+				ManifestHash: manifestHash,
+				Models:       modelNames,
+				Fallback:     fallbackName,
+				Partial:      true,
+			},
+			Manifest: manifest,
+		})
 	}
 
 	// Split BatchTimeout across stages: reserve up to 20% for verify and 10%
@@ -474,8 +539,15 @@ func Run(ctx context.Context, cfg RunConfig, manifest Manifest, runner WorkerRun
 			if cfg.VerifyModel != nil {
 				return *cfg.VerifyModel
 			}
-			// Prefer a distinct model family when multiple models are configured.
+			// Prefer a genuinely different model family first, then a different
+			// canonical model, then fall back to cfg.Models[0].
 			if len(cfg.Models) > 1 {
+				claimFamily := ModelFamilyFromCanonical(cl.Model)
+				for _, m := range cfg.Models {
+					if ModelFamily(m) != claimFamily {
+						return m
+					}
+				}
 				for _, m := range cfg.Models {
 					if m.Canonical() != cl.Model {
 						return m
@@ -564,7 +636,7 @@ func Run(ctx context.Context, cfg RunConfig, manifest Manifest, runner WorkerRun
 	partial := ctx.Err() != nil || batchCtx.Err() != nil
 	for _, sr := range results {
 		totalUsage.Add(sr.Usage)
-		if sr.Status == StatusTimeout || sr.Status == StatusCanceled {
+		if sr.Status != StatusOK {
 			partial = true
 		}
 	}
@@ -666,6 +738,13 @@ func runLeafTask(ctx context.Context, bs *batchState, cfg RunConfig, goal string
 	return sr
 }
 
+func markVerifyFailed(vr *VerifyResult, status, errMsg string) {
+	vr.Status = status
+	vr.Error = errMsg
+	vr.EffectiveVerdict = VerifyInconclusive
+	vr.Flags = appendUnique(vr.Flags, "verify_failed_"+status)
+}
+
 func runVerifyTask(ctx context.Context, bs *batchState, cfg RunConfig, cl ClaimRecord, primary ModelSpec, runner WorkerRunner, scope *DiffScope) *VerifyResult {
 	t0 := time.Now()
 	vr := &VerifyResult{
@@ -673,8 +752,7 @@ func runVerifyTask(ctx context.Context, bs *batchState, cfg RunConfig, cl ClaimR
 		Model:   primary.Canonical(),
 	}
 	if ctx.Err() != nil {
-		vr.Status = statusFromCtxErr(ctx.Err())
-		vr.Error = ctx.Err().Error()
+		markVerifyFailed(vr, statusFromCtxErr(ctx.Err()), ctx.Err().Error())
 		vr.DurationMS = time.Since(t0).Milliseconds()
 		return vr
 	}
@@ -696,15 +774,13 @@ func runVerifyTask(ctx context.Context, bs *batchState, cfg RunConfig, cl ClaimR
 	vr.DurationMS = time.Since(t0).Milliseconds()
 
 	if status != StatusOK {
-		vr.Status = status
-		vr.Error = errMsg
+		markVerifyFailed(vr, status, errMsg)
 		return vr
 	}
 
 	out, err := ValidateVerifyOutput(extractCandidateJSON(resp))
 	if err != nil {
-		vr.Status = StatusSchemaError
-		vr.Error = err.Error()
+		markVerifyFailed(vr, StatusSchemaError, err.Error())
 		return vr
 	}
 
@@ -728,6 +804,10 @@ func runVerifyTask(ctx context.Context, bs *batchState, cfg RunConfig, cl ClaimR
 	if vr.OriginalVerdict == VerifyContested && verifiedCount == 0 {
 		vr.EffectiveVerdict = VerifyInconclusive
 		vr.Flags = appendUnique(vr.Flags, "contested_without_verified_counter_evidence")
+	}
+	if vr.OriginalVerdict == VerifyConfirmed && verifiedCount == 0 {
+		vr.EffectiveVerdict = VerifyInconclusive
+		vr.Flags = appendUnique(vr.Flags, "confirmed_without_verified_evidence")
 	}
 	return vr
 }
@@ -777,7 +857,7 @@ func runWithResilience(
 	var totalToolCalls int
 
 	invoke := func(m ModelSpec, p string) (WorkerResponse, string, error) {
-		if _, exceeded := bs.budgetRemaining(); exceeded {
+		if bs.budgetExceeded() {
 			return WorkerResponse{}, StatusBudgetSkipped, nil
 		}
 		if err := bs.acquire(ctx, m.CLI); err != nil {
@@ -785,14 +865,21 @@ func runWithResilience(
 		}
 		defer bs.release(m.CLI)
 
-		// Re-check budget and circuit breaker after waiting on semaphore.
-		rem, exceeded := bs.budgetRemaining()
+		// Re-check circuit breaker and reserve budget share after acquiring semaphore.
+		if bs.isSpent(m) {
+			return WorkerResponse{RateLimited: true, PlanLimit: true}, StatusRateLimited, errors.New("model plan limit hit while queued")
+		}
+		share, exceeded, rerr := bs.reserveBudget(ctx, m.CLI)
+		if rerr != nil {
+			return WorkerResponse{}, statusFromCtxErr(rerr), rerr
+		}
 		if exceeded {
 			return WorkerResponse{}, StatusBudgetSkipped, nil
 		}
-		if bs.isSpent(m) {
-			return WorkerResponse{RateLimited: true}, StatusRateLimited, errors.New("model rate-limited while queued")
-		}
+		actualCost := 0.0
+		defer func() {
+			bs.reconcileBudget(m.CLI, share, actualCost)
+		}()
 
 		callCtx, cancel := context.WithTimeout(ctx, cfg.SliceTimeout)
 		defer cancel()
@@ -805,13 +892,15 @@ func runWithResilience(
 			SchemaJSON:   schema,
 			WorkDir:      cfg.RepoRoot,
 			Timeout:      cfg.SliceTimeout,
-			MaxBudgetUSD: rem,
+			MaxBudgetUSD: share,
 		})
-		bs.recordSpend(r.Usage.CostUSD)
+		actualCost = r.Usage.CostUSD
 		totalUsage.Add(r.Usage)
 		totalToolCalls += r.ToolCalls
-		if r.RateLimited || r.ErrorKind == StatusRateLimited {
-			bs.markSpent(m)
+		if r.PlanLimit || r.RateLimited || r.ErrorKind == StatusRateLimited {
+			if r.PlanLimit {
+				bs.markSpent(m)
+			}
 			return r, StatusRateLimited, err
 		}
 		if err != nil {
@@ -931,8 +1020,37 @@ func decodeStrictObject(raw []byte, required []string) (map[string]json.RawMessa
 	return m, nil
 }
 
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func decodeStrictString(raw json.RawMessage, field string, requireNonEmpty bool) (string, error) {
+	if isJSONNull(raw) {
+		return "", fmt.Errorf("%s must be a string, not null", field)
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", fmt.Errorf("%s: %w", field, err)
+	}
+	if requireNonEmpty && strings.TrimSpace(s) == "" {
+		return "", fmt.Errorf("%s must not be empty", field)
+	}
+	return s, nil
+}
+
+func decodeStrictInt(raw json.RawMessage, field string) (int, error) {
+	if isJSONNull(raw) {
+		return 0, fmt.Errorf("%s must be an integer, not null", field)
+	}
+	var n int
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return 0, fmt.Errorf("%s: %w", field, err)
+	}
+	return n, nil
+}
+
 func validateEvidenceArray(raw json.RawMessage, field string) ([]Evidence, error) {
-	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	if isJSONNull(raw) {
 		return nil, fmt.Errorf("%s must be an array, not null", field)
 	}
 	var rawItems []json.RawMessage
@@ -941,25 +1059,51 @@ func validateEvidenceArray(raw json.RawMessage, field string) ([]Evidence, error
 	}
 	out := make([]Evidence, 0, len(rawItems))
 	for i, item := range rawItems {
-		if _, err := decodeStrictObject(item, []string{"path", "start_line", "end_line", "quote"}); err != nil {
+		em, err := decodeStrictObject(item, []string{"path", "start_line", "end_line", "quote"})
+		if err != nil {
 			return nil, fmt.Errorf("%s[%d]: %w", field, i, err)
 		}
-		var ev Evidence
-		if err := json.Unmarshal(item, &ev); err != nil {
-			return nil, fmt.Errorf("%s[%d]: %w", field, i, err)
+		p, err := decodeStrictString(em["path"], fmt.Sprintf("%s[%d].path", field, i), true)
+		if err != nil {
+			return nil, err
 		}
-		out = append(out, ev)
+		sl, err := decodeStrictInt(em["start_line"], fmt.Sprintf("%s[%d].start_line", field, i))
+		if err != nil {
+			return nil, err
+		}
+		el, err := decodeStrictInt(em["end_line"], fmt.Sprintf("%s[%d].end_line", field, i))
+		if err != nil {
+			return nil, err
+		}
+		q, err := decodeStrictString(em["quote"], fmt.Sprintf("%s[%d].quote", field, i), false)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, Evidence{
+			Path:      p,
+			StartLine: sl,
+			EndLine:   el,
+			Quote:     q,
+		})
 	}
 	return out, nil
 }
 
 func validateStringArray(raw json.RawMessage, field string) ([]string, error) {
-	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+	if isJSONNull(raw) {
 		return nil, fmt.Errorf("%s must be an array, not null", field)
 	}
-	var out []string
-	if err := json.Unmarshal(raw, &out); err != nil {
+	var rawItems []json.RawMessage
+	if err := json.Unmarshal(raw, &rawItems); err != nil {
 		return nil, fmt.Errorf("%s: %w", field, err)
+	}
+	out := make([]string, 0, len(rawItems))
+	for i, item := range rawItems {
+		s, err := decodeStrictString(item, fmt.Sprintf("%s[%d]", field, i), false)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
 	}
 	return out, nil
 }
@@ -970,17 +1114,18 @@ func ValidateLeafOutput(raw []byte) (*LeafOutput, error) {
 	if err != nil {
 		return nil, err
 	}
-	var verdict, summary string
-	if err := json.Unmarshal(m["verdict"], &verdict); err != nil {
-		return nil, fmt.Errorf("verdict: %w", err)
+	verdict, err := decodeStrictString(m["verdict"], "verdict", true)
+	if err != nil {
+		return nil, err
 	}
 	switch verdict {
 	case VerdictClean, VerdictFinding, VerdictUnverified:
 	default:
 		return nil, fmt.Errorf("invalid verdict %q (want CLEAN, FINDING, or UNVERIFIED)", verdict)
 	}
-	if err := json.Unmarshal(m["summary"], &summary); err != nil {
-		return nil, fmt.Errorf("summary: %w", err)
+	summary, err := decodeStrictString(m["summary"], "summary", true)
+	if err != nil {
+		return nil, err
 	}
 	checked, err := validateEvidenceArray(m["checked"], "checked")
 	if err != nil {
@@ -994,12 +1139,15 @@ func ValidateLeafOutput(raw []byte) (*LeafOutput, error) {
 	if err != nil {
 		return nil, err
 	}
-	if bytes.Equal(bytes.TrimSpace(m["claims"]), []byte("null")) {
+	if isJSONNull(m["claims"]) {
 		return nil, errors.New("claims must be an array, not null")
 	}
 	var rawClaims []json.RawMessage
 	if err := json.Unmarshal(m["claims"], &rawClaims); err != nil {
 		return nil, fmt.Errorf("claims: %w", err)
+	}
+	if verdict == VerdictClean && len(rawClaims) > 0 {
+		return nil, fmt.Errorf("verdict CLEAN is inconsistent with %d non-empty claims (use FINDING when reporting claims)", len(rawClaims))
 	}
 	claims := make([]LeafClaim, 0, len(rawClaims))
 	for i, rc := range rawClaims {
@@ -1007,15 +1155,15 @@ func ValidateLeafOutput(raw []byte) (*LeafOutput, error) {
 		if err != nil {
 			return nil, fmt.Errorf("claims[%d]: %w", i, err)
 		}
-		var stmt string
-		if err := json.Unmarshal(cm["statement"], &stmt); err != nil {
-			return nil, fmt.Errorf("claims[%d].statement: %w", i, err)
+		stmt, err := decodeStrictString(cm["statement"], fmt.Sprintf("claims[%d].statement", i), true)
+		if err != nil {
+			return nil, err
 		}
 		var sev *string
-		if !bytes.Equal(bytes.TrimSpace(cm["severity"]), []byte("null")) {
-			var sv string
-			if err := json.Unmarshal(cm["severity"], &sv); err != nil {
-				return nil, fmt.Errorf("claims[%d].severity: %w", i, err)
+		if !isJSONNull(cm["severity"]) {
+			sv, err := decodeStrictString(cm["severity"], fmt.Sprintf("claims[%d].severity", i), true)
+			if err != nil {
+				return nil, err
 			}
 			switch sv {
 			case "critical", "high", "medium", "low", "info":
@@ -1025,10 +1173,10 @@ func ValidateLeafOutput(raw []byte) (*LeafOutput, error) {
 			sev = &sv
 		}
 		var scen *string
-		if !bytes.Equal(bytes.TrimSpace(cm["scenario"]), []byte("null")) {
-			var sc string
-			if err := json.Unmarshal(cm["scenario"], &sc); err != nil {
-				return nil, fmt.Errorf("claims[%d].scenario: %w", i, err)
+		if !isJSONNull(cm["scenario"]) {
+			sc, err := decodeStrictString(cm["scenario"], fmt.Sprintf("claims[%d].scenario", i), false)
+			if err != nil {
+				return nil, err
 			}
 			scen = &sc
 		}
@@ -1059,17 +1207,18 @@ func ValidateVerifyOutput(raw []byte) (*VerifyOutput, error) {
 	if err != nil {
 		return nil, err
 	}
-	var verdict, reason string
-	if err := json.Unmarshal(m["verdict"], &verdict); err != nil {
-		return nil, fmt.Errorf("verdict: %w", err)
+	verdict, err := decodeStrictString(m["verdict"], "verdict", true)
+	if err != nil {
+		return nil, err
 	}
 	switch verdict {
 	case VerifyConfirmed, VerifyContested, VerifyInconclusive:
 	default:
 		return nil, fmt.Errorf("invalid verifier verdict %q (want CONFIRMED, CONTESTED, or INCONCLUSIVE)", verdict)
 	}
-	if err := json.Unmarshal(m["reason"], &reason); err != nil {
-		return nil, fmt.Errorf("reason: %w", err)
+	reason, err := decodeStrictString(m["reason"], "reason", true)
+	if err != nil {
+		return nil, err
 	}
 	evs, err := validateEvidenceArray(m["evidence"], "evidence")
 	if err != nil {
@@ -1088,7 +1237,7 @@ func ValidateDedupOutput(raw []byte) (*DedupOutput, error) {
 	if err != nil {
 		return nil, err
 	}
-	if bytes.Equal(bytes.TrimSpace(m["groups"]), []byte("null")) {
+	if isJSONNull(m["groups"]) {
 		return nil, errors.New("groups must be an array, not null")
 	}
 	var rawGroups []json.RawMessage
@@ -1101,22 +1250,23 @@ func ValidateDedupOutput(raw []byte) (*DedupOutput, error) {
 		if err != nil {
 			return nil, fmt.Errorf("groups[%d]: %w", i, err)
 		}
-		var title, scenario string
-		if err := json.Unmarshal(gm["title"], &title); err != nil {
-			return nil, fmt.Errorf("groups[%d].title: %w", i, err)
+		title, err := decodeStrictString(gm["title"], fmt.Sprintf("groups[%d].title", i), true)
+		if err != nil {
+			return nil, err
 		}
-		if err := json.Unmarshal(gm["scenario"], &scenario); err != nil {
-			return nil, fmt.Errorf("groups[%d].scenario: %w", i, err)
+		scenario, err := decodeStrictString(gm["scenario"], fmt.Sprintf("groups[%d].scenario", i), false)
+		if err != nil {
+			return nil, err
 		}
 		ids, err := validateStringArray(gm["claim_ids"], fmt.Sprintf("groups[%d].claim_ids", i))
 		if err != nil {
 			return nil, err
 		}
 		var note *string
-		if !bytes.Equal(bytes.TrimSpace(gm["note"]), []byte("null")) {
-			var n string
-			if err := json.Unmarshal(gm["note"], &n); err != nil {
-				return nil, fmt.Errorf("groups[%d].note: %w", i, err)
+		if !isJSONNull(gm["note"]) {
+			n, err := decodeStrictString(gm["note"], fmt.Sprintf("groups[%d].note", i), false)
+			if err != nil {
+				return nil, err
 			}
 			note = &n
 		}

@@ -77,6 +77,9 @@ func ParseModelSpec(raw string) (ModelSpec, error) {
 				spec.CLI = "opencode"
 				spec.Model = trimmed
 			}
+		} else if a, ok := modelAliases[strings.ToLower(rest)]; ok && a.CLI == cli {
+			spec.CLI = a.CLI
+			spec.Model = a.Model
 		} else {
 			spec.CLI = cli
 			spec.Model = rest
@@ -89,7 +92,7 @@ func ParseModelSpec(raw string) (ModelSpec, error) {
 		case strings.HasPrefix(low, "gemini-"):
 			spec.CLI = "antigravity"
 			spec.Model = trimmed
-		case strings.HasPrefix(low, "gpt-") || strings.HasPrefix(low, "o3") || strings.HasPrefix(low, "o4"):
+		case strings.HasPrefix(low, "gpt-") || strings.HasPrefix(low, "o1") || strings.HasPrefix(low, "o3") || strings.HasPrefix(low, "o4"):
 			spec.CLI = "codex"
 			spec.Model = trimmed
 		default:
@@ -101,6 +104,38 @@ func ParseModelSpec(raw string) (ModelSpec, error) {
 		return ModelSpec{}, err
 	}
 	return spec, nil
+}
+
+// ModelFamily maps a ModelSpec to its underlying model family so Stage 3
+// verification prefers a genuinely different family over a second model from
+// the same family.
+func ModelFamily(m ModelSpec) string {
+	low := strings.ToLower(m.Model)
+	cli := strings.ToLower(m.CLI)
+	switch {
+	case cli == "claude" || strings.Contains(low, "claude") || strings.Contains(low, "haiku") || strings.Contains(low, "sonnet") || strings.Contains(low, "opus"):
+		return "claude"
+	case strings.Contains(low, "deepseek"):
+		return "deepseek"
+	case cli == "antigravity" || strings.Contains(low, "gemini") || strings.Contains(low, "hydrogen") || strings.Contains(low, "argon"):
+		return "gemini"
+	case cli == "codex" || strings.Contains(low, "gpt-") || hasModelToken(low, "o1") || hasModelToken(low, "o3") || hasModelToken(low, "o4"):
+		return "openai"
+	default:
+		if cli != "" {
+			return cli
+		}
+		return low
+	}
+}
+
+// ModelFamilyFromCanonical returns the ModelFamily for a "<cli>/<model>"
+// canonical identifier.
+func ModelFamilyFromCanonical(canonical string) string {
+	if i := strings.IndexByte(canonical, '/'); i > 0 {
+		return ModelFamily(ModelSpec{CLI: canonical[:i], Model: canonical[i+1:]})
+	}
+	return ModelFamily(ModelSpec{Model: canonical})
 }
 
 // ParseModelSpecs parses a list of model specs, deduplicating by canonical form
@@ -128,15 +163,49 @@ func ParseModelSpecs(list []string) ([]ModelSpec, error) {
 
 var expensiveModelMarkers = []string{
 	"opus",
-	"fable",
 	"sonnet",
-	"neon",
-	"pro-orchestrator",
+	"fable",
 	"mythos",
+	"neon",
+	"orchestrator",
 }
 
-// CheckCheapModel rejects expensive/premium models so `wp scout` stays
-// restricted to low-cost leaf scout models.
+var cheapModelMarkers = []string{
+	"haiku",
+	"flash",
+	"hydrogen",
+	"argon",
+	"mini",
+	"nano",
+	"lite",
+	"free",
+	"deepseek",
+	"mimo",
+	"nemotron",
+	"flint",
+	"hy4",
+	"iceman",
+	"big-pickle",
+	"muse-ember",
+}
+
+func modelTokens(low string) []string {
+	return strings.FieldsFunc(low, func(r rune) bool {
+		return r == '/' || r == '-' || r == '_' || r == '.' || r == ':' || r == ' '
+	})
+}
+
+func hasModelToken(low, tok string) bool {
+	for _, t := range modelTokens(low) {
+		if t == tok {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckCheapModel rejects expensive/premium and unlisted models so `wp scout`
+// stays restricted to known low-cost leaf scout models.
 func CheckCheapModel(spec ModelSpec) error {
 	low := strings.ToLower(spec.Model)
 	for _, marker := range expensiveModelMarkers {
@@ -144,8 +213,25 @@ func CheckCheapModel(spec ModelSpec) error {
 			return fmt.Errorf("model %q is rejected (%q is a premium model): wp scout only runs cheap scout models (e.g. haiku, deepseek, hydrogen/flash)", spec.Raw, marker)
 		}
 	}
-	if strings.Contains(low, "gpt-5") && (strings.Contains(low, "pro") || (!strings.Contains(low, "mini") && !strings.Contains(low, "nano"))) {
+	if hasModelToken(low, "pro") {
+		return fmt.Errorf("model %q is rejected (\"pro\" is a premium tier): wp scout only runs cheap scout models (e.g. haiku, deepseek, hydrogen/flash)", spec.Raw)
+	}
+	for _, oTier := range []string{"o1", "o3", "o4"} {
+		if hasModelToken(low, oTier) && !strings.Contains(low, "-mini") {
+			return fmt.Errorf("model %q is rejected (%q is a premium reasoning tier without -mini): wp scout only runs cheap scout models (e.g. haiku, deepseek, hydrogen/flash, codex/o4-mini)", spec.Raw, oTier)
+		}
+	}
+	if strings.Contains(low, "gpt-5") && (!strings.Contains(low, "mini") && !strings.Contains(low, "nano")) {
 		return fmt.Errorf("model %q is rejected (premium gpt-5 tier): wp scout only runs cheap scout models (e.g. haiku, deepseek, hydrogen/flash, codex/gpt-5-mini)", spec.Raw)
 	}
-	return nil
+	for _, allowed := range cheapModelMarkers {
+		if strings.ContainsRune(allowed, '-') {
+			if strings.Contains(low, allowed) {
+				return nil
+			}
+		} else if hasModelToken(low, allowed) {
+			return nil
+		}
+	}
+	return fmt.Errorf("model %q is rejected (not in cheap scout model allowlist): wp scout only runs known cheap scout models (e.g. haiku, deepseek, hydrogen/flash, codex/gpt-5-mini)", spec.Raw)
 }

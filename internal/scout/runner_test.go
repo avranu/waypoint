@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 type funcRunner struct {
@@ -28,9 +29,15 @@ func TestScoutModelsAndExpensiveGuardrail(t *testing.T) {
 		"deepseek":                          {CLI: "opencode", Model: "opencode/deepseek-v4.1-flash-free"},
 		"hydrogen":                          {CLI: "antigravity", Model: "gemini-4-hydrogen"},
 		"flash":                             {CLI: "antigravity", Model: "gemini-4-hydrogen"},
+		"antigravity/flash":                 {CLI: "antigravity", Model: "gemini-4-hydrogen"},
+		"agy/flash":                         {CLI: "antigravity", Model: "gemini-4-hydrogen"},
+		"antigravity/hydrogen":              {CLI: "antigravity", Model: "gemini-4-hydrogen"},
+		"agy/hydrogen":                      {CLI: "antigravity", Model: "gemini-4-hydrogen"},
 		"claude/claude-haiku-5-5":           {CLI: "claude", Model: "claude-haiku-5-5"},
 		"opencode/deepseek-v4.1-flash-free": {CLI: "opencode", Model: "opencode/deepseek-v4.1-flash-free"},
 		"codex/gpt-5-mini":                  {CLI: "codex", Model: "gpt-5-mini"},
+		"codex/o4-mini":                     {CLI: "codex", Model: "o4-mini"},
+		"codex/o3-mini":                     {CLI: "codex", Model: "o3-mini"},
 	} {
 		got, err := ParseModelSpec(alias)
 		if err != nil {
@@ -42,6 +49,12 @@ func TestScoutModelsAndExpensiveGuardrail(t *testing.T) {
 		}
 	}
 
+	// Verify antigravity/flash and agy/hydrogen deduplicate with flash/hydrogen.
+	deduped, err := ParseModelSpecs([]string{"flash", "antigravity/flash", "agy/hydrogen", "hydrogen"})
+	if err != nil || len(deduped) != 1 || deduped[0].Canonical() != "antigravity/gemini-4-hydrogen" {
+		t.Errorf("prefixed antigravity aliases did not canonicalize/dedup: %+v (%v)", deduped, err)
+	}
+
 	for _, bad := range []string{
 		"claude/opus",
 		"claude/claude-opus-5-5",
@@ -50,12 +63,25 @@ func TestScoutModelsAndExpensiveGuardrail(t *testing.T) {
 		"claude/claude-mythos-5",
 		"antigravity/gemini-4-neon",
 		"antigravity/gemini-pro-orchestrator",
+		"antigravity/gemini-4-pro",
+		"gemini-4-pro",
 		"codex/gpt-5-pro",
 		"codex/gpt-5",
+		"o3-pro",
+		"codex/o3-pro",
+		"codex/o3",
+		"codex/o1",
+		"openai/gpt-5",
+		"claude/unknown-future-model",
+		"antigravity/gemini-4-carbon",
+		"opencode/vendor/mystery-v2",
 	} {
 		if _, err := ParseModelSpec(bad); err == nil {
-			t.Errorf("expected expensive model %q to be rejected", bad)
+			t.Errorf("expected expensive/unlisted model %q to be rejected", bad)
 		}
+	}
+	if err := CheckCheapModel(ModelSpec{Raw: "openai/gpt-5", CLI: "openai", Model: "gpt-5"}); err == nil {
+		t.Errorf("CheckCheapModel should reject unlisted openai/gpt-5")
 	}
 }
 
@@ -146,7 +172,7 @@ func TestScoutCircuitBreakerFallbackAndBudgetCap(t *testing.T) {
 	runner := funcRunner{fn: func(_ context.Context, req WorkerRequest) (WorkerResponse, error) {
 		if req.Model.CLI == "claude" {
 			atomic.AddInt32(&primaryCalls, 1)
-			return WorkerResponse{RateLimited: true, ErrorKind: StatusRateLimited}, errors.New("hit your weekly limit")
+			return WorkerResponse{RateLimited: true, PlanLimit: true, ErrorKind: StatusRateLimited}, errors.New("hit your weekly limit")
 		}
 		atomic.AddInt32(&fallbackCalls, 1)
 		payload := `{"verdict":"CLEAN","summary":"ok on fallback","checked":[{"path":"app.go","start_line":2,"end_line":2,"quote":"func CheckAccessControl(role string) bool"}],"claims":[],"leads":[],"not_checked":[]}`
@@ -195,6 +221,9 @@ func TestScoutCircuitBreakerFallbackAndBudgetCap(t *testing.T) {
 	}
 	if fallbackUsed != 2 || budgetSkipped != 1 {
 		t.Errorf("want 2 fallback OK + 1 budget_skipped, got slices=%+v", b.Slices)
+	}
+	if !b.Meta.Partial {
+		t.Errorf("expected Partial=true when any slice is budget_skipped")
 	}
 }
 
@@ -506,3 +535,558 @@ func TestScoutPerSliceModelsAndCrossFamilyVerify(t *testing.T) {
 }
 
 func strPtr(s string) *string { return &s }
+
+func TestScoutTransient429DoesNotTripCircuitBreaker(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "app.go", "package app\nfunc CheckAccessControl(role string) bool { return role == \"admin\" }\n")
+
+	var primaryCalls int32
+	var fallbackCalls int32
+
+	runner := funcRunner{fn: func(_ context.Context, req WorkerRequest) (WorkerResponse, error) {
+		if req.Model.CLI == "claude" {
+			n := atomic.AddInt32(&primaryCalls, 1)
+			if n == 1 {
+				// Transient 429 on slice 1 (RateLimited=true, PlanLimit=false) -> should fall back for slice 1
+				// WITHOUT poisoning claude for slices 2 and 3.
+				return WorkerResponse{RateLimited: true, PlanLimit: false, ErrorKind: StatusRateLimited}, errors.New("HTTP 429 too many requests")
+			}
+		} else {
+			atomic.AddInt32(&fallbackCalls, 1)
+		}
+		payload := `{"verdict":"CLEAN","summary":"ok","checked":[{"path":"app.go","start_line":2,"end_line":2,"quote":"func CheckAccessControl(role string) bool"}],"claims":[],"leads":[],"not_checked":[]}`
+		return WorkerResponse{Structured: json.RawMessage(payload)}, nil
+	}}
+
+	haiku, _ := ParseModelSpec("haiku")
+	deepseek, _ := ParseModelSpec("deepseek")
+	b, err := Run(context.Background(), RunConfig{
+		RepoRoot: root,
+		Models:   []ModelSpec{haiku},
+		Fallback: &deepseek,
+		Parallel: 1,
+		NoDedup:  true,
+	}, Manifest{
+		Slices: []Slice{{ID: "s1", Question: "q1"}, {ID: "s2", Question: "q2"}, {ID: "s3", Question: "q3"}},
+	}, runner, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if primaryCalls != 3 {
+		t.Errorf("transient 429 should NOT trip batch circuit breaker: got %d primary calls, want 3", primaryCalls)
+	}
+	if fallbackCalls != 1 {
+		t.Errorf("only slice 1 should have fallen back, got %d fallback calls", fallbackCalls)
+	}
+	if b.Meta.Partial {
+		t.Errorf("all slices succeeded (1 via fallback), expected Partial=false")
+	}
+}
+
+func TestScoutInFlightBudgetReservationCap(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "app.go", "package app\nfunc CheckAccessControl(role string) bool { return role == \"admin\" }\n")
+
+	haiku, _ := ParseModelSpec("haiku")
+	// Negative budget rejected.
+	if _, err := Run(context.Background(), RunConfig{
+		RepoRoot:  root,
+		Models:    []ModelSpec{haiku},
+		BudgetUSD: -1,
+		NoDedup:   true,
+	}, Manifest{Slices: []Slice{{ID: "s1", Question: "q1"}}}, funcRunner{fn: func(context.Context, WorkerRequest) (WorkerResponse, error) {
+		return WorkerResponse{}, nil
+	}}, nil); err == nil {
+		t.Fatalf("expected negative BudgetUSD to be rejected")
+	}
+
+	const n = 6
+	var arrived int32
+	allArrived := make(chan struct{})
+	var mu sync.Mutex
+	var caps []float64
+
+	runner := funcRunner{fn: func(_ context.Context, req WorkerRequest) (WorkerResponse, error) {
+		mu.Lock()
+		caps = append(caps, req.MaxBudgetUSD)
+		mu.Unlock()
+		if atomic.AddInt32(&arrived, 1) == n {
+			close(allArrived)
+		}
+		select {
+		case <-allArrived:
+		case <-time.After(2 * time.Second):
+		}
+		payload := `{"verdict":"CLEAN","summary":"ok","checked":[{"path":"app.go","start_line":2,"end_line":2,"quote":"func CheckAccessControl(role string) bool"}],"claims":[],"leads":[],"not_checked":[]}`
+		return WorkerResponse{Structured: json.RawMessage(payload), Usage: TokenUsage{CostUSD: 0.02}}, nil
+	}}
+
+	slices := make([]Slice, n)
+	for i := 0; i < n; i++ {
+		slices[i] = Slice{ID: fmt.Sprintf("s%d", i+1), Question: "check"}
+	}
+	_, err := Run(context.Background(), RunConfig{
+		RepoRoot:  root,
+		Models:    []ModelSpec{haiku},
+		BudgetUSD: 2.00,
+		NoDedup:   true,
+	}, Manifest{Slices: slices}, runner, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(caps) != n {
+		t.Fatalf("expected %d concurrent captures, got %d", n, len(caps))
+	}
+	sum := 0.0
+	for i, c := range caps {
+		if c <= 0 || c >= 2.00 {
+			t.Errorf("worker[%d] got invalid MaxBudgetUSD=%f (must be in (0, 2.00))", i, c)
+		}
+		sum += c
+	}
+	if sum > 2.00+1e-6 {
+		t.Errorf("sum of simultaneous in-flight MaxBudgetUSD caps = %f, exceeds BudgetUSD 2.00 (caps=%v)", sum, caps)
+	}
+}
+
+func TestScoutValidateOutputsStrictAndCleanWithClaims(t *testing.T) {
+	// 1. ValidateLeafOutput rejects CLEAN with non-empty claims.
+	cleanWithClaims := []byte(`{
+		"verdict":"CLEAN",
+		"summary":"no bugs",
+		"checked":[{"path":"a.go","start_line":1,"end_line":1,"quote":"func SomethingImportant() {}"}],
+		"claims":[{"statement":"actually a bug","severity":"low","scenario":null,"evidence":[]}],
+		"leads":[],
+		"not_checked":[]
+	}`)
+	if _, err := ValidateLeafOutput(cleanWithClaims); err == nil {
+		t.Errorf("expected ValidateLeafOutput to reject CLEAN with non-empty claims")
+	}
+
+	// 2. Reject null and empty required strings in ValidateLeafOutput.
+	for name, bad := range map[string]string{
+		"top-null":       `null`,
+		"summary-null":   `{"verdict":"CLEAN","summary":null,"checked":[],"claims":[],"leads":[],"not_checked":[]}`,
+		"summary-empty":  `{"verdict":"CLEAN","summary":"   ","checked":[],"claims":[],"leads":[],"not_checked":[]}`,
+		"verdict-null":   `{"verdict":null,"summary":"ok","checked":[],"claims":[],"leads":[],"not_checked":[]}`,
+		"lead-null-elem": `{"verdict":"CLEAN","summary":"ok","checked":[],"claims":[],"leads":[null],"not_checked":[]}`,
+		"ev-path-null":   `{"verdict":"CLEAN","summary":"ok","checked":[{"path":null,"start_line":1,"end_line":1,"quote":"q"}],"claims":[],"leads":[],"not_checked":[]}`,
+		"ev-path-empty":  `{"verdict":"CLEAN","summary":"ok","checked":[{"path":"  ","start_line":1,"end_line":1,"quote":"q"}],"claims":[],"leads":[],"not_checked":[]}`,
+		"ev-line-null":   `{"verdict":"CLEAN","summary":"ok","checked":[{"path":"a.go","start_line":null,"end_line":1,"quote":"q"}],"claims":[],"leads":[],"not_checked":[]}`,
+		"ev-quote-null":  `{"verdict":"CLEAN","summary":"ok","checked":[{"path":"a.go","start_line":1,"end_line":1,"quote":null}],"claims":[],"leads":[],"not_checked":[]}`,
+		"stmt-null":      `{"verdict":"FINDING","summary":"ok","checked":[],"claims":[{"statement":null,"severity":null,"scenario":null,"evidence":[]}],"leads":[],"not_checked":[]}`,
+		"stmt-empty":     `{"verdict":"FINDING","summary":"ok","checked":[],"claims":[{"statement":"  ","severity":null,"scenario":null,"evidence":[]}],"leads":[],"not_checked":[]}`,
+	} {
+		if _, err := ValidateLeafOutput([]byte(bad)); err == nil {
+			t.Errorf("ValidateLeafOutput(%s) expected error, got nil", name)
+		}
+	}
+
+	// 3. Reject null and empty required strings in ValidateVerifyOutput.
+	for name, bad := range map[string]string{
+		"top-null":     `null`,
+		"verdict-null": `{"verdict":null,"reason":"because","evidence":[]}`,
+		"reason-null":  `{"verdict":"CONFIRMED","reason":null,"evidence":[]}`,
+		"reason-empty": `{"verdict":"CONFIRMED","reason":" \t ","evidence":[]}`,
+		"ev-path-null": `{"verdict":"CONFIRMED","reason":"ok","evidence":[{"path":null,"start_line":1,"end_line":1,"quote":"q"}]}`,
+	} {
+		if _, err := ValidateVerifyOutput([]byte(bad)); err == nil {
+			t.Errorf("ValidateVerifyOutput(%s) expected error, got nil", name)
+		}
+	}
+
+	// 4. Reject null and empty required strings in ValidateDedupOutput.
+	for name, bad := range map[string]string{
+		"top-null":      `null`,
+		"title-null":    `{"groups":[{"title":null,"claim_ids":["C1"],"scenario":"s","note":null}]}`,
+		"title-empty":   `{"groups":[{"title":"  ","claim_ids":["C1"],"scenario":"s","note":null}]}`,
+		"scenario-null": `{"groups":[{"title":"t","claim_ids":["C1"],"scenario":null,"note":null}]}`,
+		"claim-id-null": `{"groups":[{"title":"t","claim_ids":[null],"scenario":"s","note":null}]}`,
+	} {
+		if _, err := ValidateDedupOutput([]byte(bad)); err == nil {
+			t.Errorf("ValidateDedupOutput(%s) expected error, got nil", name)
+		}
+	}
+
+	// 5. Run triggers 1 bounded repair retry when leaf returns CLEAN with non-empty claims.
+	root := t.TempDir()
+	writeTestFile(t, root, "a.go", "package a\nfunc CheckInvariantAlways(v int) bool { return v > 0 }\n")
+	calls := 0
+	runner := funcRunner{fn: func(_ context.Context, req WorkerRequest) (WorkerResponse, error) {
+		calls++
+		if calls == 1 {
+			return WorkerResponse{Structured: cleanWithClaims}, nil
+		}
+		fixed := `{"verdict":"FINDING","summary":"fixed verdict","checked":[{"path":"a.go","start_line":2,"end_line":2,"quote":"func CheckInvariantAlways(v int) bool"}],"claims":[{"statement":"off by one","severity":"low","scenario":null,"evidence":[{"path":"a.go","start_line":2,"end_line":2,"quote":"func CheckInvariantAlways(v int) bool"}]}],"leads":[],"not_checked":[]}`
+		return WorkerResponse{Structured: json.RawMessage(fixed)}, nil
+	}}
+	haiku, _ := ParseModelSpec("haiku")
+	b, err := Run(context.Background(), RunConfig{RepoRoot: root, Models: []ModelSpec{haiku}, NoDedup: true}, Manifest{
+		Slices: []Slice{{ID: "s1", Question: "q"}},
+	}, runner, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 2 || !b.Slices[0].Repaired || b.Slices[0].EffectiveVerdict != VerdictFinding {
+		t.Errorf("expected CLEAN+claims to trigger repair: calls=%d slice=%+v", calls, b.Slices[0])
+	}
+}
+
+func TestScoutVerifyFamilyFailureConfirmedDowngradeAndReportFormatting(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "raw.go", "package raw\nconst BacktickSample = `hello_world_raw_string`\nfunc SecondCheck(x int) bool { return x != 42 }\n")
+
+	haiku, _ := ParseModelSpec("claude/haiku")
+	haiku55, _ := ParseModelSpec("claude/claude-haiku-5-5")
+	deepseek, _ := ParseModelSpec("deepseek")
+
+	var mu sync.Mutex
+	verifyModels := map[string]string{}
+
+	runner := funcRunner{fn: func(_ context.Context, req WorkerRequest) (WorkerResponse, error) {
+		if req.Stage == "leaf" {
+			out := LeafOutput{
+				Verdict: VerdictFinding,
+				Summary: "found 3 claims",
+				Checked: []CheckedItem{{Path: "raw.go", StartLine: 2, EndLine: 2, Quote: "const BacktickSample = `hello_world_raw_string`"}},
+				Claims: []LeafClaim{
+					{
+						Statement: "Claim 1: verifier times out",
+						Severity:  strPtr("high"),
+						Evidence:  []Evidence{{Path: "raw.go", StartLine: 2, EndLine: 2, Quote: "const BacktickSample = `hello_world_raw_string`"}},
+					},
+					{
+						Statement: "Claim 2: verifier confirms without verified evidence",
+						Severity:  strPtr("medium"),
+						Evidence:  []Evidence{{Path: "raw.go", StartLine: 3, EndLine: 3, Quote: "func SecondCheck(x int) bool { return x != 42 }"}},
+					},
+				},
+				Leads:      []string{},
+				NotChecked: []string{},
+			}
+			raw, _ := json.Marshal(out)
+			return WorkerResponse{Structured: raw, Usage: TokenUsage{Input: 100, Output: 50, Unpriced: true}}, nil
+		}
+		if req.Stage == "verify" {
+			mu.Lock()
+			verifyModels[req.SliceID] = req.Model.Canonical()
+			mu.Unlock()
+			if req.SliceID == "C1" {
+				return WorkerResponse{ErrorKind: StatusTimeout}, context.DeadlineExceeded
+			}
+			// C2: CONFIRMED with empty evidence -> MUST downgrade to INCONCLUSIVE!
+			raw, _ := json.Marshal(VerifyOutput{
+				Verdict:  VerifyConfirmed,
+				Reason:   "looks true without quotes",
+				Evidence: []Evidence{},
+			})
+			return WorkerResponse{Structured: raw}, nil
+		}
+		return WorkerResponse{}, fmt.Errorf("unexpected %s", req.Stage)
+	}}
+
+	b, err := Run(context.Background(), RunConfig{
+		RepoRoot: root,
+		// Two Claude models first, then DeepSeek: pickVerifyModel MUST skip haiku55 (same family "claude") and pick deepseek!
+		Models:  []ModelSpec{haiku, haiku55, deepseek},
+		Verify:  true,
+		NoDedup: true,
+	}, Manifest{
+		Slices: []Slice{{ID: "s1", Question: "q1", Models: []string{"claude/haiku"}}},
+	}, runner, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify cross-family selection skipped claude/claude-haiku-5-5 and chose deepseek.
+	if got := verifyModels["C1"]; got != deepseek.Canonical() {
+		t.Errorf("pickVerifyModel chose %q, want different family %q (not second claude model)", got, deepseek.Canonical())
+	}
+
+	byID := map[string]ClaimRecord{}
+	for _, cl := range b.Claims {
+		byID[cl.ID] = cl
+	}
+	// C1: verifier timed out -> EffectiveVerdict=INCONCLUSIVE, flag=verify_failed_timeout.
+	if byID["C1"].Verify == nil || byID["C1"].Verify.EffectiveVerdict != VerifyInconclusive || byID["C1"].Verify.Status != StatusTimeout {
+		t.Fatalf("C1 failed verifier not marked inconclusive: %+v", byID["C1"].Verify)
+	}
+	if !strings.Contains(strings.Join(byID["C1"].Verify.Flags, ","), "verify_failed_timeout") {
+		t.Errorf("C1 missing verify_failed_timeout flag: %v", byID["C1"].Verify.Flags)
+	}
+	// C2: CONFIRMED without verified evidence -> downgraded to INCONCLUSIVE.
+	if byID["C2"].Verify == nil || byID["C2"].Verify.EffectiveVerdict != VerifyInconclusive {
+		t.Fatalf("C2 CONFIRMED without evidence should downgrade to INCONCLUSIVE: %+v", byID["C2"].Verify)
+	}
+	if !strings.Contains(strings.Join(byID["C2"].Verify.Flags, ","), "confirmed_without_verified_evidence") {
+		t.Errorf("C2 missing confirmed_without_verified_evidence flag: %v", byID["C2"].Verify.Flags)
+	}
+
+	md := RenderMarkdown(b)
+	if !strings.Contains(md, "LLM Verify: 0 confirmed, 0 contested, 1 inconclusive, 1 failed") {
+		t.Errorf("report header missing failed verify count:\n%s", md)
+	}
+	if !strings.Contains(md, "[VERIFY FAILED: timeout]") {
+		t.Errorf("report missing [VERIFY FAILED: timeout] badge:\n%s", md)
+	}
+	if !strings.Contains(md, "(+ unpriced tokens)") {
+		t.Errorf("report missing (+ unpriced tokens) annotation:\n%s", md)
+	}
+	// Quote with backticks rendered as multi-backtick Markdown code span: ``const BacktickSample = `hello_world_raw_string` ``
+	if !strings.Contains(md, "`` const BacktickSample = `hello_world_raw_string` ``") && !strings.Contains(md, "``const BacktickSample = `hello_world_raw_string` ``") {
+		// Note: quote ends with backtick, so mdCodeSpan adds spaces around it!
+		t.Errorf("backtick quote did not render with double-backtick fenced span:\n%s", md)
+	}
+
+	// Same-model verify badge check vs cross-model verify badge check.
+	sameModelBundle := &Bundle{
+		Meta: BundleMeta{ID: "same-1", RepoSlug: "org/repo"},
+		Claims: []ClaimRecord{
+			{
+				ID:               "C1",
+				SliceID:          "s1",
+				SliceVerdict:     VerdictFinding,
+				Model:            "claude/haiku",
+				Statement:        "same model claim",
+				Severity:         "high",
+				EvidenceVerified: true,
+				Checks:           []QuoteCheck{{Evidence: Evidence{Path: "a.go", Quote: "`leading_and_trailing`"}, Status: QuoteVerified, MatchedStart: 1, MatchedEnd: 1, DiffScope: DiffInHunk}},
+				Verify:           &VerifyResult{ClaimID: "C1", Model: "claude/haiku", Status: StatusOK, EffectiveVerdict: VerifyConfirmed, Reason: "checked"},
+			},
+			{
+				ID:               "C2",
+				SliceID:          "s1",
+				SliceVerdict:     VerdictFinding,
+				Model:            "claude/haiku",
+				Statement:        "cross model claim",
+				Severity:         "high",
+				EvidenceVerified: true,
+				Checks:           []QuoteCheck{{Evidence: Evidence{Path: "a.go", Quote: "plain_code_quote_here"}, Status: QuoteVerified, MatchedStart: 2, MatchedEnd: 2, DiffScope: DiffInHunk}},
+				Verify:           &VerifyResult{ClaimID: "C2", Model: "opencode/opencode/deepseek-v4.1-flash-free", Status: StatusOK, EffectiveVerdict: VerifyConfirmed, Reason: "checked"},
+			},
+		},
+	}
+	sameMD := RenderMarkdown(sameModelBundle)
+	if !strings.Contains(sameMD, "[CONFIRMED, same-model]") {
+		t.Errorf("expected [CONFIRMED, same-model] badge:\n%s", sameMD)
+	}
+	if !strings.Contains(sameMD, "**[HIGH] C2: cross model claim** [CONFIRMED]") {
+		t.Errorf("expected cross-model [CONFIRMED] badge without same-model:\n%s", sameMD)
+	}
+	if !strings.Contains(sameMD, "`` `leading_and_trailing` ``") {
+		t.Errorf("expected padded multi-backtick code span for leading/trailing backticks:\n%s", sameMD)
+	}
+}
+
+func TestScoutPromptsAndUTF8RepairTruncation(t *testing.T) {
+	leaf := BuildLeafPrompt("find bugs", Slice{
+		ID:       "s1",
+		Kind:     "verify-claims",
+		Question: "Check auth",
+		Paths:    []string{"auth.go"},
+		Context:  "extra ctx",
+	})
+	if !strings.Contains(leaf, "verify-claims") || !strings.Contains(leaf, "auth.go") || !strings.Contains(leaf, "extra ctx") {
+		t.Errorf("BuildLeafPrompt missing expected parts: %s", leaf)
+	}
+
+	verify := BuildVerifyPrompt(ClaimRecord{
+		ID:        "C1",
+		Model:     "claude/haiku",
+		Statement: "missing nil check",
+		Scenario:  "nil input",
+		Checks:    []QuoteCheck{{Evidence: Evidence{Path: "a.go", Quote: "return ptr.Value"}, Status: QuoteVerified, MatchedStart: 5, MatchedEnd: 5}},
+	})
+	if strings.Contains(verify, "claude/haiku") || !strings.Contains(verify, "missing nil check") || !strings.Contains(verify, "a.go:5-5") {
+		t.Errorf("BuildVerifyPrompt unexpected output: %s", verify)
+	}
+
+	dedup := BuildDedupPrompt([]ClaimRecord{{
+		ID:        "C1",
+		Severity:  "high",
+		Statement: "race condition",
+		Scenario:  "parallel writes",
+		Checks:    []QuoteCheck{{Evidence: Evidence{Path: "b.go", Quote: "m[k] = v"}, Status: QuoteVerified, MatchedStart: 10, MatchedEnd: 10}},
+	}})
+	if !strings.Contains(dedup, "C1 [high]: race condition") || !strings.Contains(dedup, "b.go:10-10") {
+		t.Errorf("BuildDedupPrompt unexpected output: %s", dedup)
+	}
+
+	// BuildRepairPrompt with long multi-byte UTF-8 input must truncate on valid rune boundaries.
+	multiRaw := strings.Repeat("🚀日本語", 600)     // > 1500 runes, multi-byte UTF-8
+	multiPrompt := strings.Repeat("αβγδε", 600) // > 2000 runes, multi-byte UTF-8
+	repair := BuildRepairPrompt(multiPrompt, multiRaw, "bad json", LeafSchemaJSON)
+	if !utf8.ValidString(repair) {
+		t.Fatalf("BuildRepairPrompt produced invalid UTF-8 after truncation")
+	}
+	if !strings.Contains(repair, "...[truncated]") {
+		t.Errorf("BuildRepairPrompt did not truncate long inputs")
+	}
+}
+
+func TestScoutStage4DedupTimeoutFallbackAndQueuedBudget(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "svc.go", "package svc\nfunc ProcessOrder(id string) error { return doCharge(id) }\nfunc RefundOrder(id string) error { return doRefund(id) }\n")
+	haiku, _ := ParseModelSpec("haiku")
+	deepseek, _ := ParseModelSpec("deepseek")
+
+	makeFinding := func(stmt, quote string, line int) json.RawMessage {
+		raw, _ := json.Marshal(LeafOutput{
+			Verdict: VerdictFinding,
+			Summary: "found defect",
+			Checked: []CheckedItem{{Path: "svc.go", StartLine: line, EndLine: line, Quote: quote}},
+			Claims: []LeafClaim{{
+				Statement: stmt,
+				Severity:  strPtr("high"),
+				Scenario:  strPtr("caller passes empty id"),
+				Evidence:  []Evidence{{Path: "svc.go", StartLine: line, EndLine: line, Quote: quote}},
+			}},
+			Leads:      []string{},
+			NotChecked: []string{},
+		})
+		return raw
+	}
+
+	// 1. Explicit Dedup: true.
+	var dedupCalls int32
+	runnerExplicit := funcRunner{fn: func(_ context.Context, req WorkerRequest) (WorkerResponse, error) {
+		if req.Stage == "dedup" {
+			atomic.AddInt32(&dedupCalls, 1)
+			raw, _ := json.Marshal(DedupOutput{Groups: []DedupGroup{{
+				Title:    "Unvalidated order ID",
+				ClaimIDs: []string{"C1"},
+				Scenario: "empty id",
+			}}})
+			return WorkerResponse{Structured: raw}, nil
+		}
+		return WorkerResponse{Structured: makeFinding("missing id check", "func ProcessOrder(id string) error { return doCharge(id) }", 2)}, nil
+	}}
+	bExp, err := Run(context.Background(), RunConfig{RepoRoot: root, Models: []ModelSpec{haiku}, Dedup: true}, Manifest{
+		Slices: []Slice{{ID: "s1", Question: "q1"}},
+	}, runnerExplicit, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dedupCalls != 1 || len(bExp.DedupGroups) != 1 || bExp.DedupError != "" {
+		t.Fatalf("explicit dedup failed: calls=%d groups=%+v err=%q", dedupCalls, bExp.DedupGroups, bExp.DedupError)
+	}
+
+	// 2. Auto-threshold dedup (DedupThreshold=1, 2 surviving claims -> triggers dedup automatically).
+	var autoDedupCalls int32
+	runnerAuto := funcRunner{fn: func(_ context.Context, req WorkerRequest) (WorkerResponse, error) {
+		if req.Stage == "dedup" {
+			atomic.AddInt32(&autoDedupCalls, 1)
+			raw, _ := json.Marshal(DedupOutput{Groups: []DedupGroup{{
+				Title:    "Order ID checks missing",
+				ClaimIDs: []string{"C1", "C2"},
+				Scenario: "empty id",
+			}}})
+			return WorkerResponse{Structured: raw}, nil
+		}
+		if req.SliceID == "s1" {
+			return WorkerResponse{Structured: makeFinding("ProcessOrder skips validation", "func ProcessOrder(id string) error { return doCharge(id) }", 2)}, nil
+		}
+		return WorkerResponse{Structured: makeFinding("RefundOrder skips validation", "func RefundOrder(id string) error { return doRefund(id) }", 3)}, nil
+	}}
+	bAuto, err := Run(context.Background(), RunConfig{RepoRoot: root, Models: []ModelSpec{haiku}, DedupThreshold: 1}, Manifest{
+		Slices: []Slice{{ID: "s1", Question: "q1"}, {ID: "s2", Question: "q2"}},
+	}, runnerAuto, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if autoDedupCalls != 1 || len(bAuto.DedupGroups) != 1 || len(bAuto.DedupGroups[0].ClaimIDs) != 2 {
+		t.Fatalf("auto-threshold dedup failed: calls=%d groups=%+v", autoDedupCalls, bAuto.DedupGroups)
+	}
+
+	// 3. Dedup error fallback -> DedupError populated and report shows ungrouped findings + failure note.
+	runnerDedupErr := funcRunner{fn: func(_ context.Context, req WorkerRequest) (WorkerResponse, error) {
+		if req.Stage == "dedup" {
+			return WorkerResponse{}, errors.New("dedup backend unavailable")
+		}
+		return WorkerResponse{Structured: makeFinding("ProcessOrder skips validation", "func ProcessOrder(id string) error { return doCharge(id) }", 2)}, nil
+	}}
+	bDedupErr, err := Run(context.Background(), RunConfig{RepoRoot: root, Models: []ModelSpec{haiku}, Dedup: true}, Manifest{
+		Slices: []Slice{{ID: "s1", Question: "q1"}},
+	}, runnerDedupErr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bDedupErr.DedupError == "" || len(bDedupErr.DedupGroups) != 0 {
+		t.Fatalf("expected DedupError fallback, got err=%q groups=%+v", bDedupErr.DedupError, bDedupErr.DedupGroups)
+	}
+	mdDedupErr := RenderMarkdown(bDedupErr)
+	if !strings.Contains(mdDedupErr, "ProcessOrder skips validation") || !strings.Contains(mdDedupErr, "Dedup pass failed") {
+		t.Errorf("dedup error report missing ungrouped finding or error note:\n%s", mdDedupErr)
+	}
+
+	// 4. Slice timeout -> StatusTimeout and Partial=true.
+	runnerTimeout := funcRunner{fn: func(ctx context.Context, _ WorkerRequest) (WorkerResponse, error) {
+		<-ctx.Done()
+		return WorkerResponse{ErrorKind: StatusTimeout}, ctx.Err()
+	}}
+	bTO, err := Run(context.Background(), RunConfig{
+		RepoRoot:     root,
+		Models:       []ModelSpec{haiku},
+		SliceTimeout: 40 * time.Millisecond,
+		BatchTimeout: 2 * time.Second,
+		NoDedup:      true,
+	}, Manifest{Slices: []Slice{{ID: "s-timeout", Question: "hang"}}}, runnerTimeout, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bTO.Slices[0].Status != StatusTimeout || !bTO.Meta.Partial {
+		t.Errorf("expected StatusTimeout + Partial=true, got slice=%+v partial=%v", bTO.Slices[0], bTO.Meta.Partial)
+	}
+
+	// 5. Fallback also rate-limited -> StatusRateLimited, FallbackFrom set, Partial=true.
+	runnerBothRL := funcRunner{fn: func(_ context.Context, _ WorkerRequest) (WorkerResponse, error) {
+		return WorkerResponse{RateLimited: true, PlanLimit: true, ErrorKind: StatusRateLimited}, errors.New("quota exceeded")
+	}}
+	bBothRL, err := Run(context.Background(), RunConfig{
+		RepoRoot: root,
+		Models:   []ModelSpec{haiku},
+		Fallback: &deepseek,
+		NoDedup:  true,
+	}, Manifest{Slices: []Slice{{ID: "s-rl", Question: "q"}}}, runnerBothRL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bBothRL.Slices[0].Status != StatusRateLimited || bBothRL.Slices[0].FallbackFrom != haiku.Canonical() || !bBothRL.Meta.Partial {
+		t.Errorf("expected fallback-also-rate-limited result, got slice=%+v partial=%v", bBothRL.Slices[0], bBothRL.Meta.Partial)
+	}
+
+	// 6. Queued budget re-check: Parallel=1, 2 slices start concurrently; slice 1 holds semaphore and spends full budget;
+	// slice 2 is queued on semaphore, acquires it after slice 1 finishes, re-checks budget, and skips without invoking runner.
+	var queuedInvocations int32
+	startedFirst := make(chan struct{})
+	runnerQueued := funcRunner{fn: func(_ context.Context, _ WorkerRequest) (WorkerResponse, error) {
+		if atomic.AddInt32(&queuedInvocations, 1) == 1 {
+			close(startedFirst)
+			time.Sleep(40 * time.Millisecond)
+		}
+		payload := `{"verdict":"CLEAN","summary":"ok","checked":[{"path":"svc.go","start_line":2,"end_line":2,"quote":"func ProcessOrder(id string) error { return doCharge(id) }"}],"claims":[],"leads":[],"not_checked":[]}`
+		return WorkerResponse{Structured: json.RawMessage(payload), Usage: TokenUsage{CostUSD: 0.20}}, nil
+	}}
+	bQueued, err := Run(context.Background(), RunConfig{
+		RepoRoot:  root,
+		Models:    []ModelSpec{haiku},
+		Parallel:  1,
+		BudgetUSD: 0.10,
+		NoDedup:   true,
+	}, Manifest{Slices: []Slice{{ID: "q1", Question: "1"}, {ID: "q2", Question: "2"}}}, runnerQueued, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if queuedInvocations != 1 {
+		t.Errorf("queued second slice should have skipped after re-checking budget: invocations=%d", queuedInvocations)
+	}
+	skipped := 0
+	for _, sr := range bQueued.Slices {
+		if sr.Status == StatusBudgetSkipped {
+			skipped++
+		}
+	}
+	if skipped != 1 || !bQueued.Meta.Partial {
+		t.Errorf("expected 1 budget_skipped + Partial=true, got slices=%+v partial=%v", bQueued.Slices, bQueued.Meta.Partial)
+	}
+}

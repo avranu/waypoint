@@ -3,6 +3,7 @@ package scout
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // BuildLeafPrompt constructs a concise, evidence-first prompt for a Stage 1
@@ -50,8 +51,8 @@ Rules:
 }
 
 // BuildVerifyPrompt constructs an anti-sycophancy Stage 3 verification prompt.
-// It intentionally strips scout prose and model identity and passes only the
-// claim plus its deterministically verified citations.
+// It strips the scout's summary and model identity while passing the claim's
+// statement, scenario, and deterministically verified citations.
 func BuildVerifyPrompt(claim ClaimRecord) string {
 	var b strings.Builder
 	b.WriteString("You are an independent read-only verifier. Your job is to TEST AND TRY TO REFUTE the claim below.\n")
@@ -70,7 +71,7 @@ func BuildVerifyPrompt(claim ClaimRecord) string {
 	}
 	b.WriteString(`
 Verdict rules:
-- CONFIRMED: the claim holds after checking callers, guards, and tests; include supporting verbatim quote(s) in evidence[].
+- CONFIRMED: the claim holds after checking callers, guards, and tests; you MUST include >= 1 concrete, non-generic supporting verbatim quote (>= 12 non-whitespace characters) in evidence[], or your verdict will be downgraded to INCONCLUSIVE.
 - CONTESTED: the claim is false or prevented by real code; you MUST include >= 1 concrete, non-generic verbatim counter-quote (>= 12 non-whitespace characters) in evidence[] proving the refutation, or your verdict will be downgraded to INCONCLUSIVE.
 - INCONCLUSIVE: the repository does not provide enough evidence to confirm or refute the claim.
 
@@ -105,12 +106,23 @@ func BuildDedupPrompt(claims []ClaimRecord) string {
 	return b.String()
 }
 
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for idx := range s {
+		if count == maxRunes {
+			return s[:idx] + "...[truncated]"
+		}
+		count++
+	}
+	return s
+}
+
 // BuildRepairPrompt asks a worker to fix a single schema/JSON parse failure.
 func BuildRepairPrompt(origPrompt, rawResponse, parseErr, schemaJSON string) string {
-	snippet := strings.TrimSpace(rawResponse)
-	if len(snippet) > 1500 {
-		snippet = snippet[:1500] + "...[truncated]"
-	}
+	snippet := truncateRunes(strings.TrimSpace(rawResponse), 1500)
 	var b strings.Builder
 	b.WriteString("Your previous response was not valid JSON matching the required schema.\n")
 	fmt.Fprintf(&b, "Validation error: %s\n", parseErr)
@@ -119,11 +131,7 @@ func BuildRepairPrompt(origPrompt, rawResponse, parseErr, schemaJSON string) str
 	}
 	fmt.Fprintf(&b, "\nRequired JSON Schema:\n%s\n", CompactSchema(schemaJSON))
 	b.WriteString("\nOriginal instructions (for reference):\n")
-	if len(origPrompt) > 2000 {
-		b.WriteString(origPrompt[:2000] + "...[truncated]")
-	} else {
-		b.WriteString(origPrompt)
-	}
+	b.WriteString(truncateRunes(origPrompt, 2000))
 	b.WriteString("\n\nReply now with ONLY a valid JSON object that strictly satisfies the schema (all required properties present, no extra properties, no markdown fences).\n")
 	return b.String()
 }

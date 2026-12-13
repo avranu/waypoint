@@ -52,7 +52,7 @@ func RenderMarkdown(b *Bundle) string {
 		}
 	}
 
-	verifyConfirmed, verifyContested, verifyInconclusive, verifyTotal := 0, 0, 0, 0
+	verifyConfirmed, verifyContested, verifyInconclusive, verifyFailed, verifyTotal := 0, 0, 0, 0, 0
 	for _, cl := range b.Claims {
 		claimByID[cl.ID] = cl
 		for _, qc := range cl.Checks {
@@ -63,13 +63,17 @@ func RenderMarkdown(b *Bundle) string {
 		}
 		if cl.Verify != nil {
 			verifyTotal++
-			switch cl.Verify.EffectiveVerdict {
-			case VerifyConfirmed:
-				verifyConfirmed++
-			case VerifyContested:
-				verifyContested++
-			case VerifyInconclusive:
-				verifyInconclusive++
+			if cl.Verify.Status != "" && cl.Verify.Status != StatusOK {
+				verifyFailed++
+			} else {
+				switch cl.Verify.EffectiveVerdict {
+				case VerifyConfirmed:
+					verifyConfirmed++
+				case VerifyContested:
+					verifyContested++
+				case VerifyInconclusive:
+					verifyInconclusive++
+				}
 			}
 		}
 		if !cl.EvidenceVerified {
@@ -134,10 +138,13 @@ func RenderMarkdown(b *Bundle) string {
 	if b.Meta.TotalUsage.Estimated {
 		costLabel += " (est.)"
 	}
+	if b.Meta.TotalUsage.Unpriced {
+		costLabel += " (+ unpriced tokens)"
+	}
 	verifySummary := ""
 	if verifyTotal > 0 {
-		verifySummary = fmt.Sprintf(" | LLM Verify: %d confirmed, %d contested, %d inconclusive",
-			verifyConfirmed, verifyContested, verifyInconclusive)
+		verifySummary = fmt.Sprintf(" | LLM Verify: %d confirmed, %d contested, %d inconclusive, %d failed",
+			verifyConfirmed, verifyContested, verifyInconclusive, verifyFailed)
 	}
 	fmt.Fprintf(&out, "Deterministic quotes: %d/%d verified%s | Cost: %s\n",
 		verifiedQuotes, totalQuotes, verifySummary, costLabel)
@@ -168,7 +175,7 @@ func RenderMarkdown(b *Bundle) string {
 		}
 	} else if len(findings) > 0 {
 		for _, cl := range findings {
-			vBadge := formatVerifyBadge(cl.Verify)
+			vBadge := formatVerifyBadge(cl.Verify, cl.Model)
 			fmt.Fprintf(&out, "- **[%s] %s: %s**%s\n", strings.ToUpper(normalizeSeverity(cl.Severity)), cl.ID, cl.Statement, vBadge)
 			if strings.TrimSpace(cl.Scenario) != "" {
 				fmt.Fprintf(&out, "  - Scenario: %s\n", strings.TrimSpace(cl.Scenario))
@@ -308,23 +315,64 @@ func RenderMarkdown(b *Bundle) string {
 	return out.String()
 }
 
-func formatVerifyBadge(v *VerifyResult) string {
-	if v == nil || v.EffectiveVerdict == "" {
+func formatVerifyBadge(v *VerifyResult, claimModel string) string {
+	if v == nil {
 		return ""
 	}
-	if len(v.Flags) > 0 {
-		return fmt.Sprintf(" [%s: %s]", v.EffectiveVerdict, strings.Join(v.Flags, ","))
+	sameModel := claimModel != "" && v.Model != "" && v.Model == claimModel
+	if v.Status != "" && v.Status != StatusOK {
+		if sameModel {
+			return fmt.Sprintf(" [VERIFY FAILED: %s, same-model]", v.Status)
+		}
+		return fmt.Sprintf(" [VERIFY FAILED: %s]", v.Status)
 	}
-	return fmt.Sprintf(" [%s]", v.EffectiveVerdict)
+	if v.EffectiveVerdict == "" {
+		return ""
+	}
+	head := v.EffectiveVerdict
+	if sameModel {
+		head += ", same-model"
+	}
+	if len(v.Flags) > 0 {
+		return fmt.Sprintf(" [%s: %s]", head, strings.Join(v.Flags, ","))
+	}
+	return fmt.Sprintf(" [%s]", head)
 }
 
 func writeClaimEvidenceLines(out *strings.Builder, cl ClaimRecord, indent string) {
-	vBadge := formatVerifyBadge(cl.Verify)
+	vBadge := formatVerifyBadge(cl.Verify, cl.Model)
 	fmt.Fprintf(out, "%s- Source: `%s` / slice `%s` / model `%s` (`%s`)%s\n", indent, cl.ID, cl.SliceID, cl.Model, cl.DiffScope, vBadge)
 	writeVerifiedQuotes(out, cl.Checks, indent+"  ")
-	if cl.Verify != nil && cl.Verify.Reason != "" {
-		fmt.Fprintf(out, "%s  - Verifier (`%s`): %s\n", indent, cl.Verify.Model, strings.TrimSpace(cl.Verify.Reason))
+	if cl.Verify != nil {
+		if cl.Verify.Status != "" && cl.Verify.Status != StatusOK {
+			errText := strings.TrimSpace(cl.Verify.Error)
+			if errText == "" {
+				errText = cl.Verify.Status
+			}
+			fmt.Fprintf(out, "%s  - Verifier (`%s`) failed (%s): %s\n", indent, cl.Verify.Model, cl.Verify.Status, errText)
+		} else if cl.Verify.Reason != "" {
+			fmt.Fprintf(out, "%s  - Verifier (`%s`): %s\n", indent, cl.Verify.Model, strings.TrimSpace(cl.Verify.Reason))
+		}
 	}
+}
+
+func mdCodeSpan(s string) string {
+	maxRun, cur := 0, 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == '`' {
+			cur++
+			if cur > maxRun {
+				maxRun = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	fence := strings.Repeat("`", maxRun+1)
+	if strings.HasPrefix(s, "`") || strings.HasSuffix(s, "`") || (len(s) > 0 && strings.Trim(s, " ") == "") {
+		return fence + " " + s + " " + fence
+	}
+	return fence + s + fence
 }
 
 func writeVerifiedQuotes(out *strings.Builder, checks []QuoteCheck, indent string) {
@@ -333,6 +381,6 @@ func writeVerifiedQuotes(out *strings.Builder, checks []QuoteCheck, indent strin
 			continue
 		}
 		q := strings.ReplaceAll(strings.TrimSpace(qc.Evidence.Quote), "\n", " ⏎ ")
-		fmt.Fprintf(out, "%s- `%s:%d-%d` (%s): `%s`\n", indent, qc.Evidence.Path, qc.MatchedStart, qc.MatchedEnd, qc.DiffScope, q)
+		fmt.Fprintf(out, "%s- `%s:%d-%d` (%s): %s\n", indent, qc.Evidence.Path, qc.MatchedStart, qc.MatchedEnd, qc.DiffScope, mdCodeSpan(q))
 	}
 }

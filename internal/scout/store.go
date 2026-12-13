@@ -102,8 +102,23 @@ func (s *Store) SaveSlice(bundleDir string, idx int, sr SliceResult) error {
 	return writeFileAtomic(path, data, 0o600)
 }
 
+// SaveInitialBundle atomically writes an initial partial bundle.json before
+// workers start so even a SIGKILL leaves the bundle discoverable by List and
+// recoverable by LoadBundle from slices/*.json.
+func (s *Store) SaveInitialBundle(bundleDir string, b *Bundle) error {
+	if bundleDir == "" || b == nil {
+		return errors.New("bundle dir and bundle are required")
+	}
+	raw, err := json.MarshalIndent(b, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	return writeFileAtomic(filepath.Join(bundleDir, "bundle.json"), raw, 0o600)
+}
+
 // SaveBundle atomically writes bundle.json and report.md, then prunes old
-// bundles beyond MaxBundles (best-effort).
+// bundles for the same repo beyond MaxBundles (best-effort).
 func (s *Store) SaveBundle(bundleDir string, b *Bundle) error {
 	if bundleDir == "" || b == nil {
 		return errors.New("bundle dir and bundle are required")
@@ -120,11 +135,17 @@ func (s *Store) SaveBundle(bundleDir string, b *Bundle) error {
 	if err := writeFileAtomic(filepath.Join(bundleDir, "report.md"), []byte(report), 0o600); err != nil {
 		return err
 	}
-	s.Prune(filepath.Base(bundleDir))
+	keepID := b.Meta.ID
+	if keepID == "" {
+		keepID = filepath.Base(bundleDir)
+	}
+	s.Prune(keepID, b.Meta.RepoSlug)
 	return nil
 }
 
-// LoadBundle loads bundle.json for the given bundle ID.
+// LoadBundle loads bundle.json for the given bundle ID. If the bundle is
+// marked Partial with no compiled Slices (e.g. after a hard kill mid-run),
+// saved slice files from slices/*.json are hydrated into b.Slices.
 func (s *Store) LoadBundle(id string) (*Bundle, error) {
 	dir, err := s.bundleDir(id)
 	if err != nil {
@@ -138,7 +159,41 @@ func (s *Store) LoadBundle(id string) (*Bundle, error) {
 	if err := json.Unmarshal(data, &b); err != nil {
 		return nil, fmt.Errorf("parse bundle %q: %w", id, err)
 	}
+	if b.Meta.Partial && len(b.Slices) == 0 {
+		s.hydrateSlices(dir, &b)
+	}
 	return &b, nil
+}
+
+func (s *Store) hydrateSlices(bundleDir string, b *Bundle) {
+	slicesDir := filepath.Join(bundleDir, "slices")
+	entries, err := os.ReadDir(slicesDir)
+	if err != nil {
+		return
+	}
+	var names []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	hasUsage := b.Meta.TotalUsage != (TokenUsage{})
+	for _, name := range names {
+		raw, rerr := os.ReadFile(filepath.Join(slicesDir, name)) // #nosec G304 -- name comes from ReadDir of slicesDir
+		if rerr != nil {
+			continue
+		}
+		var sr SliceResult
+		if json.Unmarshal(raw, &sr) != nil {
+			continue
+		}
+		b.Slices = append(b.Slices, sr)
+		if !hasUsage {
+			b.Meta.TotalUsage.Add(sr.Usage)
+		}
+	}
 }
 
 // LoadReport reads report.md for the given bundle ID, falling back to
@@ -195,9 +250,11 @@ func (s *Store) List(repoSlug string, all bool, limit int) ([]BundleMeta, error)
 	return metas, nil
 }
 
-// Prune removes the oldest bundle directories beyond MaxBundles, preserving
-// keepID.
-func (s *Store) Prune(keepID string) {
+// Prune removes the oldest bundle directories for repoSlug beyond MaxBundles,
+// preserving keepID. Only directories containing a readable bundle.json whose
+// Meta.RepoSlug matches repoSlug are ever considered; non-bundle directories
+// and other repositories' bundles are never touched.
+func (s *Store) Prune(keepID, repoSlug string) {
 	maxKeep := s.MaxBundles
 	if maxKeep <= 0 {
 		maxKeep = DefaultMaxBundles
@@ -206,35 +263,50 @@ func (s *Store) Prune(keepID string) {
 	if err != nil {
 		return
 	}
-	type dirItem struct {
-		name    string
-		modTime time.Time
+	type bundleItem struct {
+		dirName   string
+		bundleID  string
+		createdAt time.Time
 	}
-	var dirs []dirItem
+	var items []bundleItem
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
 		}
-		info, err := e.Info()
-		if err != nil {
+		dirName := e.Name()
+		raw, rerr := os.ReadFile(filepath.Join(s.Root, dirName, "bundle.json")) // #nosec G304 -- dirName comes from ReadDir(s.Root)
+		if rerr != nil {
 			continue
 		}
-		dirs = append(dirs, dirItem{name: e.Name(), modTime: info.ModTime()})
+		var header struct {
+			Meta BundleMeta `json:"meta"`
+		}
+		if json.Unmarshal(raw, &header) != nil {
+			continue
+		}
+		if header.Meta.RepoSlug != repoSlug {
+			continue
+		}
+		items = append(items, bundleItem{
+			dirName:   dirName,
+			bundleID:  header.Meta.ID,
+			createdAt: header.Meta.CreatedAt,
+		})
 	}
-	if len(dirs) <= maxKeep {
+	if len(items) <= maxKeep {
 		return
 	}
-	sort.Slice(dirs, func(i, j int) bool {
-		if dirs[i].name != dirs[j].name {
-			return dirs[i].name > dirs[j].name
+	sort.Slice(items, func(i, j int) bool {
+		if !items[i].createdAt.Equal(items[j].createdAt) {
+			return items[i].createdAt.After(items[j].createdAt)
 		}
-		return dirs[i].modTime.After(dirs[j].modTime)
+		return items[i].dirName > items[j].dirName
 	})
-	for _, d := range dirs[maxKeep:] {
-		if d.name == keepID {
+	for _, it := range items[maxKeep:] {
+		if it.dirName == keepID || (it.bundleID != "" && it.bundleID == keepID) {
 			continue
 		}
-		_ = os.RemoveAll(filepath.Join(s.Root, d.name))
+		_ = os.RemoveAll(filepath.Join(s.Root, it.dirName))
 	}
 }
 

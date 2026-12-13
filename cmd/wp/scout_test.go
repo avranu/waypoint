@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -205,5 +206,379 @@ func TestScoutCostEstimationFallback(t *testing.T) {
 	u2 := scoutUsageFromTokens(tokenUse{Input: 1000, Output: 100, CostUSD: 0.0123}, "claude-haiku-5-5", nil)
 	if u2.Estimated || u2.CostUSD != 0.0123 {
 		t.Errorf("explicit cost altered: %+v", u2)
+	}
+
+	// Explicitly free model (opencode/deepseek-v4.1-flash-free) MUST price to $0, not Fable/Gemini rates.
+	uFree := scoutUsageFromTokens(tokenUse{Input: 1_000_000, Output: 500_000, CacheRead: 100_000, CostUSD: 0}, "opencode/deepseek-v4.1-flash-free", nil)
+	if uFree.CostUSD != 0 || uFree.Estimated || uFree.Unpriced {
+		t.Errorf("free model should be $0 (Estimated=false, Unpriced=false), got %+v", uFree)
+	}
+
+	// Non-free deepseek containing "flash" MUST NOT fall back to Gemini flash rates when not in price table.
+	uDeepseek := scoutUsageFromTokens(tokenUse{Input: 1_000_000, Output: 500_000, CostUSD: 0}, "opencode/deepseek-v4.1-flash", nil)
+	if uDeepseek.CostUSD != 0 || uDeepseek.Estimated || !uDeepseek.Unpriced {
+		t.Errorf("unpriced deepseek-flash should be $0 with Unpriced=true, got %+v", uDeepseek)
+	}
+
+	// Unknown model MUST set Unpriced=true with CostUSD=0 (never guess claude-fable-5 rates).
+	uUnknown := scoutUsageFromTokens(tokenUse{Input: 1_000_000, Output: 500_000, CostUSD: 0}, "vendor/mystery-model-9", nil)
+	if uUnknown.CostUSD != 0 || uUnknown.Estimated || !uUnknown.Unpriced {
+		t.Errorf("unknown model should be $0 with Unpriced=true, got %+v", uUnknown)
+	}
+}
+
+func TestScoutAgentJobRejectsUntrustedJSONBudgetAndSchemaFile(t *testing.T) {
+	var job agentJob
+	if err := json.Unmarshal([]byte(`{"cli":"claude","model":"haiku","schema_file":"/etc/passwd","max_budget_usd":999}`), &job); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if job.SchemaFile != "" || job.MaxBudgetUSD != 0 {
+		t.Fatalf("untrusted JSON injected SchemaFile=%q MaxBudgetUSD=%v; both must remain zero", job.SchemaFile, job.MaxBudgetUSD)
+	}
+}
+
+func TestScoutConfinementAntigravitySymlinksBudgetAndFlagPrecedence(t *testing.T) {
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitOut(t, repo, "init", "-q", "-b", "main")
+	gitOut(t, repo, "config", "user.name", "Test")
+	gitOut(t, repo, "config", "user.email", "test@example.com")
+	writeFile(t, filepath.Join(repo, "a.go"), "package a\nfunc SafeCheck(v int) bool { return v > 0 }\n")
+	gitOut(t, repo, "add", "a.go")
+	gitOut(t, repo, "commit", "-q", "-m", "init")
+
+	binDir := t.TempDir()
+	for _, name := range []string{"claude", "opencode", "agy", "codex"} {
+		script := "#!/bin/sh\nexit 0\n"
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(script), 0o755); err != nil { // #nosec G306 -- test executable
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("WP_SCOUT_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+
+	manifestPath := filepath.Join(t.TempDir(), "manifest.json")
+	writeFile(t, manifestPath, `{
+  "goal": "precedence and confinement",
+  "verify": {"enabled": false, "model": "deepseek"},
+  "dedup": {"enabled": false, "threshold": 4},
+  "slices": [{"id": "s1", "question": "check a.go"}]
+}`)
+
+	// 1. Antigravity MUST be refused under default confinement, and accepted with --no-confine in --dry-run.
+	code, _, errOut := runWPInDir(t, repo, "scout", manifestPath, "--models", "hydrogen", "--dry-run")
+	if code == 0 || !strings.Contains(errOut, "cannot be confined") {
+		t.Fatalf("antigravity should be refused under default confinement: code=%d err=%q", code, errOut)
+	}
+	code, _, errOut = runWPInDir(t, repo, "scout", manifestPath, "--models", "hydrogen", "--no-confine", "--dry-run")
+	if code != 0 {
+		t.Fatalf("antigravity with --no-confine should pass --dry-run: code=%d err=%q", code, errOut)
+	}
+
+	// 2. --budget 0 and --budget -1 MUST be rejected.
+	for _, bVal := range []string{"0", "-1"} {
+		code, _, errOut = runWPInDir(t, repo, "scout", manifestPath, "--models", "haiku", "--budget", bVal, "--dry-run")
+		if code == 0 {
+			t.Fatalf("--budget %s should fail, got exit 0 (err=%q)", bVal, errOut)
+		}
+	}
+
+	// 3. Manifest verify {enabled:false, model:"deepseek"} MUST NOT enable verify;
+	//    --dedup-threshold 12 MUST override manifest dedup.threshold=4.
+	code, out, errOut := runWPInDir(t, repo, "scout", manifestPath, "--models", "haiku", "--dedup-threshold", "12", "--dry-run", "--json")
+	if code != 0 {
+		t.Fatalf("dry-run precedence check failed: code=%d err=%q", code, errOut)
+	}
+	var dry map[string]any
+	if err := json.Unmarshal([]byte(out), &dry); err != nil {
+		t.Fatalf("parse dry JSON: %v\n%s", err, out)
+	}
+	if dry["verify"] != false {
+		t.Errorf("manifest verify.enabled=false with model set should keep verify=false, got %v", dry["verify"])
+	}
+	if dry["dedup_threshold"] != float64(12) {
+		t.Errorf("--dedup-threshold 12 should override manifest threshold 4, got %v", dry["dedup_threshold"])
+	}
+
+	// 4. --no-verify MUST disable manifest verify.enabled=true.
+	manifestVerifyOn := filepath.Join(t.TempDir(), "manifest-verify-on.json")
+	writeFile(t, manifestVerifyOn, `{
+  "goal": "verify enabled in manifest",
+  "verify": {"enabled": true, "model": "deepseek"},
+  "slices": [{"id": "s1", "question": "check a.go"}]
+}`)
+	code, out, errOut = runWPInDir(t, repo, "scout", manifestVerifyOn, "--models", "haiku", "--no-verify", "--dry-run", "--json")
+	if code != 0 {
+		t.Fatalf("--no-verify dry-run failed: code=%d err=%q", code, errOut)
+	}
+	dry = nil
+	if err := json.Unmarshal([]byte(out), &dry); err != nil {
+		t.Fatalf("parse dry JSON: %v", err)
+	}
+	if dry["verify"] != false {
+		t.Errorf("--no-verify should disable manifest verify.enabled=true, got %v", dry["verify"])
+	}
+
+	// 5. Checkout containing an escaping symlink MUST be refused in confined mode WITHOUT deleting the symlink.
+	outside := filepath.Join(parent, "secret.txt")
+	writeFile(t, outside, "top secret\n")
+	linkPath := filepath.Join(repo, "escape_link.txt")
+	if err := os.Symlink(outside, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut = runWPInDir(t, repo, "scout", manifestPath, "--models", "haiku", "--dry-run")
+	if code == 0 || !strings.Contains(errOut, "escape_link.txt") {
+		t.Fatalf("expected confined refusal naming escape_link.txt: code=%d err=%q", code, errOut)
+	}
+	if _, lerr := os.Lstat(linkPath); lerr != nil {
+		t.Fatalf("confined refusal must NOT delete user symlink: %v", lerr)
+	}
+	// Allowed with --no-confine.
+	code, _, errOut = runWPInDir(t, repo, "scout", manifestPath, "--models", "haiku", "--no-confine", "--dry-run")
+	if code != 0 {
+		t.Fatalf("--no-confine should allow checkout with escaping symlink: code=%d err=%q", code, errOut)
+	}
+}
+
+func TestScoutRateLimitClassificationAndAnswerNotInspected(t *testing.T) {
+	// 1. Transient 429 -> rateLimited=true, planLimit=false.
+	if pl, rl := classifyScoutLimit("HTTP 429 too many requests", nil); pl || !rl {
+		t.Errorf("HTTP 429: got planLimit=%v rateLimited=%v, want false, true", pl, rl)
+	}
+	// 2. Plan/quota limits -> planLimit=true, rateLimited=true.
+	for _, msg := range []string{
+		"You've hit your weekly limit",
+		"quota exceeded for account",
+		"Free usage limit exceeded",
+		"insufficient credits",
+	} {
+		if pl, rl := classifyScoutLimit(msg, nil); !pl || !rl {
+			t.Errorf("%q: got planLimit=%v rateLimited=%v, want true, true", msg, pl, rl)
+		}
+	}
+	// 3. Normal error -> false, false.
+	if pl, rl := classifyScoutLimit("syntax error in file", nil); pl || rl {
+		t.Errorf("normal error: got planLimit=%v rateLimited=%v, want false, false", pl, rl)
+	}
+
+	// 4. Real cliScoutRunner: a model's answer discussing "rate limit" (even invalid JSON)
+	// MUST NOT mark the response RateLimited/PlanLimit.
+	repo := newGitRepo(t)
+	binDir := t.TempDir()
+	claudeScript := `#!/bin/sh
+cat > /dev/null
+echo '{"type":"result","subtype":"success","is_error":false,"result":"Found a rate limit bypass bug where HTTP 429 quota exceeded is ignored","total_cost_usd":0.001,"usage":{"input_tokens":50,"output_tokens":20}}'
+`
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(claudeScript), 0o755); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	runner := newCLIScoutRunner(&cli{dir: t.TempDir()}, true)
+	haiku, _ := scout.ParseModelSpec("haiku")
+	resp, err := runner.Run(context.Background(), scout.WorkerRequest{
+		Stage:      "leaf",
+		SliceID:    "s1",
+		Model:      haiku,
+		Prompt:     "inspect rate limiter",
+		SchemaJSON: scout.CompactSchema(scout.LeafSchemaJSON),
+		WorkDir:    repo,
+		Timeout:    10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resp.RateLimited || resp.PlanLimit || resp.ErrorKind == scout.StatusRateLimited {
+		t.Fatalf("model answer discussing rate limit should NOT mark run rate-limited: %+v", resp)
+	}
+
+	// 5. Stderr HTTP 429 on failed process -> RateLimited=true, PlanLimit=false.
+	claude429 := `#!/bin/sh
+cat > /dev/null
+echo "HTTP 429 Too Many Requests" >&2
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(claude429), 0o755); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	resp429, err429 := runner.Run(context.Background(), scout.WorkerRequest{
+		Stage:   "leaf",
+		SliceID: "s2",
+		Model:   haiku,
+		Prompt:  "check",
+		WorkDir: repo,
+		Timeout: 10 * time.Second,
+	})
+	if err429 == nil || !resp429.RateLimited || resp429.PlanLimit {
+		t.Fatalf("HTTP 429 stderr should yield RateLimited=true, PlanLimit=false; got resp=%+v err=%v", resp429, err429)
+	}
+
+	// 6. Stderr quota/plan limit -> PlanLimit=true, RateLimited=true.
+	claudeQuota := `#!/bin/sh
+cat > /dev/null
+echo "quota exceeded for this plan" >&2
+exit 1
+`
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(claudeQuota), 0o755); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	respQuota, errQuota := runner.Run(context.Background(), scout.WorkerRequest{
+		Stage:   "leaf",
+		SliceID: "s3",
+		Model:   haiku,
+		Prompt:  "check",
+		WorkDir: repo,
+		Timeout: 10 * time.Second,
+	})
+	if errQuota == nil || !respQuota.RateLimited || !respQuota.PlanLimit {
+		t.Fatalf("quota stderr should yield PlanLimit=true, RateLimited=true; got resp=%+v err=%v", respQuota, errQuota)
+	}
+}
+
+func TestScoutConcurrentSchemaIsolationWithCodex(t *testing.T) {
+	repo := newGitRepo(t)
+	writeFile(t, filepath.Join(repo, "code.go"), "package demo\nfunc CheckTokenValidity(tok string) bool { return len(tok) > 10 }\n")
+	gitOut(t, repo, "add", "code.go")
+	gitOut(t, repo, "commit", "-q", "-m", "add code")
+
+	recDir := t.TempDir()
+	t.Setenv("FAKE_CODEX_OUT", recDir)
+	passTestEnv(t, "FAKE_CODEX_OUT")
+	t.Setenv("WP_SCOUT_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+
+	binDir := t.TempDir()
+	codexScript := `#!/bin/sh
+cat > /dev/null
+schema=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--output-schema" ]; then
+    shift
+    schema="$1"
+  fi
+  shift
+done
+if [ -z "$schema" ] || [ ! -f "$schema" ]; then
+  echo "missing schema file: $schema" >&2
+  exit 2
+fi
+# Sleep briefly so all 4 parallel slices overlap on disk.
+sleep 0.05
+if [ ! -f "$schema" ]; then
+  echo "schema file disappeared mid-run: $schema" >&2
+  exit 3
+fi
+echo "$schema" > "$FAKE_CODEX_OUT/schema-$$.txt"
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"verdict\":\"CLEAN\",\"summary\":\"checked token validity\",\"checked\":[{\"path\":\"code.go\",\"start_line\":2,\"end_line\":2,\"quote\":\"func CheckTokenValidity(tok string) bool { return len(tok) > 10 }\"}],\"claims\":[],\"leads\":[],\"not_checked\":[]}"}}'
+echo '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":50}}'
+`
+	if err := os.WriteFile(filepath.Join(binDir, "codex"), []byte(codexScript), 0o755); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	manifestPath := filepath.Join(t.TempDir(), "manifest.json")
+	writeFile(t, manifestPath, `{
+  "goal": "schema isolation",
+  "slices": [
+    {"id": "s1", "question": "q1"},
+    {"id": "s2", "question": "q2"},
+    {"id": "s3", "question": "q3"},
+    {"id": "s4", "question": "q4"}
+  ]
+}`)
+
+	code, out, errOut := runWPInDir(t, repo, "scout", manifestPath, "--models", "codex/gpt-5-mini", "--no-confine", "--parallel", "4", "--no-dedup", "--json")
+	if code != 0 {
+		t.Fatalf("codex parallel scout failed (code=%d): err=%s\nout=%s", code, errOut, out)
+	}
+	var bundle scout.Bundle
+	if err := json.Unmarshal([]byte(out), &bundle); err != nil {
+		t.Fatalf("parse bundle JSON: %v", err)
+	}
+	if len(bundle.Slices) != 4 {
+		t.Fatalf("want 4 slices, got %d", len(bundle.Slices))
+	}
+	for _, sr := range bundle.Slices {
+		if sr.Status != scout.StatusOK {
+			t.Errorf("slice %s failed: %+v", sr.SliceID, sr)
+		}
+	}
+
+	entries, err := os.ReadDir(recDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 4 {
+		t.Fatalf("expected 4 recorded schema paths, got %d", len(entries))
+	}
+	seen := map[string]bool{}
+	for _, e := range entries {
+		raw, rerr := os.ReadFile(filepath.Join(recDir, e.Name()))
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		p := strings.TrimSpace(string(raw))
+		if p == "" {
+			t.Fatalf("empty schema path in %s", e.Name())
+		}
+		if seen[p] {
+			t.Fatalf("concurrent slices collided on schema file %q", p)
+		}
+		seen[p] = true
+		if _, statErr := os.Stat(p); !os.IsNotExist(statErr) {
+			t.Errorf("temp schema file %q was not cleaned up after run (stat err=%v)", p, statErr)
+		}
+	}
+}
+
+func TestScoutAllSlicesFailedPrintsReportAndExitsNonZero(t *testing.T) {
+	repo := newGitRepo(t)
+	t.Setenv("WP_SCOUT_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+
+	binDir := t.TempDir()
+	failScript := "#!/bin/sh\ncat > /dev/null\necho 'backend exploded' >&2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(failScript), 0o755); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	manifestPath := filepath.Join(t.TempDir(), "manifest.json")
+	writeFile(t, manifestPath, `{
+  "goal": "total failure",
+  "slices": [
+    {"id": "s1", "question": "q1"},
+    {"id": "s2", "question": "q2"}
+  ]
+}`)
+
+	// Markdown mode: prints compiled report AND returns non-zero exit code.
+	code, out, errOut := runWPInDir(t, repo, "scout", manifestPath, "--models", "haiku", "--no-dedup")
+	if code == 0 {
+		t.Fatalf("expected non-zero exit when all slices failed, got 0 (out=%s)", out)
+	}
+	if !strings.Contains(errOut, "all 2 scout slices failed") {
+		t.Errorf("expected 'all 2 scout slices failed' in stderr, got %q", errOut)
+	}
+	if !strings.Contains(out, "# Scout Report:") || !strings.Contains(out, "(PARTIAL)") {
+		t.Errorf("expected compiled partial report in stdout even on total failure, got:\n%s", out)
+	}
+
+	// JSON mode: prints JSON bundle AND returns non-zero exit code.
+	code, out, errOut = runWPInDir(t, repo, "scout", manifestPath, "--models", "haiku", "--no-dedup", "--json")
+	if code == 0 {
+		t.Fatalf("expected non-zero exit in --json mode when all slices failed")
+	}
+	if !strings.Contains(errOut, "all 2 scout slices failed") {
+		t.Errorf("expected 'all 2 scout slices failed' in stderr, got %q", errOut)
+	}
+	var bundle scout.Bundle
+	if err := json.Unmarshal([]byte(out), &bundle); err != nil || !bundle.Meta.Partial {
+		t.Errorf("expected valid partial bundle JSON in stdout, got err=%v partial=%v out=%s", err, bundle.Meta.Partial, out)
 	}
 }

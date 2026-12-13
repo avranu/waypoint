@@ -24,6 +24,12 @@ const (
 	maxEvidenceFileBytes = 16 << 20
 	// minSignificantQuoteRunes rejects trivially short/generic quotes.
 	minSignificantQuoteRunes = 12
+	// minLongestSegmentSigRunes ensures elided quotes still contain at least one
+	// concrete segment rather than stitched short keywords.
+	minLongestSegmentSigRunes = 8
+	// minSubstantiveSegmentRunes is the minimum non-whitespace rune count for a
+	// non-boilerplate elision segment.
+	minSubstantiveSegmentRunes = 4
 	// quoteLineTolerance allows ±2 lines around cited start/end lines.
 	quoteLineTolerance = 2
 	// overlapLineProximity detects overlapping citations within ±5 lines.
@@ -46,6 +52,28 @@ var boilerplateQuotes = map[string]bool{
 	"} else {":        true,
 	"break":           true,
 	"continue":        true,
+}
+
+// boilerplateTokens are single-keyword/punctuation tokens rejected when an
+// elided quote consists solely of them.
+var boilerplateTokens = map[string]bool{
+	"if":       true,
+	"else":     true,
+	"err":      true,
+	"nil":      true,
+	"return":   true,
+	"true":     true,
+	"false":    true,
+	"for":      true,
+	"break":    true,
+	"continue": true,
+	"var":      true,
+	"func":     true,
+	"defer":    true,
+	"case":     true,
+	"default":  true,
+	"{":        true,
+	"}":        true,
 }
 
 // normPath returns a clean slash-separated relative path without leading "./".
@@ -321,10 +349,29 @@ func isGenericQuote(segments []string, whole string) bool {
 		return true
 	}
 	sig := 0
+	maxSegSig := 0
+	hasSubstantiveSeg := false
 	for _, seg := range segments {
-		sig += significantRuneCount(seg)
+		n := significantRuneCount(seg)
+		sig += n
+		if n > maxSegSig {
+			maxSegSig = n
+		}
+		st := strings.TrimSuffix(strings.TrimSpace(seg), ";")
+		if n >= minSubstantiveSegmentRunes && !boilerplateQuotes[st] && !boilerplateTokens[st] {
+			hasSubstantiveSeg = true
+		}
 	}
-	return sig < minSignificantQuoteRunes
+	if sig < minSignificantQuoteRunes {
+		return true
+	}
+	if maxSegSig < minLongestSegmentSigRunes {
+		return true
+	}
+	if !hasSubstantiveSeg {
+		return true
+	}
+	return false
 }
 
 // matchSegmentsInLines matches all segments in order across the normalized
@@ -498,7 +545,7 @@ func LoadDiffScope(ctx context.Context, root, base string) (*DiffScope, error) {
 	}
 	ds.MergeBaseSHA = mb
 
-	diffOut, err := gitOutput(ctx, root, "-c", "core.quotepath=false", "diff", "--no-renames", "--unified=0", mb)
+	diffOut, err := gitOutput(ctx, root, "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--no-renames", "--unified=0", mb)
 	if err != nil {
 		return ds, nil
 	}
@@ -535,11 +582,13 @@ func detectDefaultBase(ctx context.Context, root string) string {
 func parseUnifiedDiff(diffBytes []byte, ds *DiffScope) {
 	lines := strings.Split(string(diffBytes), "\n")
 	curFile := ""
+	inHeader := true
 	for _, line := range lines {
 		switch {
 		case strings.HasPrefix(line, "diff --git "):
 			curFile = ""
-		case strings.HasPrefix(line, "+++ "):
+			inHeader = true
+		case inHeader && strings.HasPrefix(line, "+++ "):
 			raw := strings.TrimSpace(strings.TrimPrefix(line, "+++ "))
 			if raw == "/dev/null" {
 				curFile = ""
@@ -551,6 +600,7 @@ func parseUnifiedDiff(diffBytes []byte, ds *DiffScope) {
 				ds.TouchedFiles[curFile] = true
 			}
 		case strings.HasPrefix(line, "@@ ") && curFile != "":
+			inHeader = false
 			m := hunkHeaderRE.FindStringSubmatch(line)
 			if m == nil {
 				continue
@@ -593,9 +643,9 @@ func ComputeWorktreeState(ctx context.Context, root, _ string) WorktreeState {
 
 	var diffOut []byte
 	if st.HeadSHA != "" {
-		diffOut, _ = gitOutput(ctx, root, "diff", "HEAD")
+		diffOut, _ = gitOutput(ctx, root, "diff", "--no-color", "--no-ext-diff", "HEAD")
 	} else {
-		diffOut, _ = gitOutput(ctx, root, "diff")
+		diffOut, _ = gitOutput(ctx, root, "diff", "--no-color", "--no-ext-diff")
 	}
 	if len(diffOut) > 0 {
 		st.Dirty = true

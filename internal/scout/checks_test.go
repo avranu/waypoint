@@ -136,6 +136,37 @@ func TestScoutVerifyEvidenceQuotesAndEdgeCases(t *testing.T) {
 	if qc := VerifyEvidence(root, Evidence{Path: "pkg/missing.go", StartLine: 1, EndLine: 1, Quote: "func MissingThingHere()"}); qc.Status != QuoteMissingFile {
 		t.Errorf("missing file got %s, want %s", qc.Status, QuoteMissingFile)
 	}
+
+	// 9. Elided boilerplate ("if ... err ... nil ... return") rejected as quote_generic.
+	if qc := VerifyEvidence(root, Evidence{
+		Path:      "pkg/auth.go",
+		StartLine: 8,
+		EndLine:   9,
+		Quote:     "if ... err ... nil ... return",
+	}); qc.Status != QuoteGeneric {
+		t.Errorf("elided boilerplate quote got %s, want %s", qc.Status, QuoteGeneric)
+	}
+
+	// 10. 11 vs 12 significant rune boundary.
+	writeTestFile(t, root, "pkg/bound.go", "package demo\nvar twelveRunesX = 1\n")
+	// "twelveRune" = 10, "twelveRunes" = 11 -> quote_generic
+	if qc := VerifyEvidence(root, Evidence{
+		Path:      "pkg/bound.go",
+		StartLine: 2,
+		EndLine:   2,
+		Quote:     "twelveRunes",
+	}); qc.Status != QuoteGeneric {
+		t.Errorf("11 significant runes got %s, want %s", qc.Status, QuoteGeneric)
+	}
+	// "twelveRunesX" = 12 -> verified
+	if qc := VerifyEvidence(root, Evidence{
+		Path:      "pkg/bound.go",
+		StartLine: 2,
+		EndLine:   2,
+		Quote:     "twelveRunesX",
+	}); qc.Status != QuoteVerified {
+		t.Errorf("12 significant runes got %s, want %s", qc.Status, QuoteVerified)
+	}
 }
 
 func TestScoutPathConfinementAndSymlinkEscape(t *testing.T) {
@@ -179,6 +210,20 @@ func TestScoutPathConfinementAndSymlinkEscape(t *testing.T) {
 		}
 		if qc := VerifyEvidence(root, Evidence{Path: "alias.go", StartLine: 1, EndLine: 1, Quote: `safeInsideValue = "ok_inside_repo"`}); qc.Status != QuoteVerified {
 			t.Errorf("in-repo symlink should verify, got %+v", qc)
+		}
+		// Escaping directory symlink (linkdir/secret.txt) rejected as path_escape.
+		outsideDir := filepath.Join(parent, "extdir")
+		if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outsideDir, "secret.txt"), []byte("super_secret_token_value = 999\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideDir, filepath.Join(root, "linkdir")); err != nil {
+			t.Fatal(err)
+		}
+		if qc := VerifyEvidence(root, Evidence{Path: "linkdir/secret.txt", StartLine: 1, EndLine: 1, Quote: "super_secret_token_value"}); qc.Status != QuotePathEscape {
+			t.Errorf("escaping directory symlink got %s, want %s", qc.Status, QuotePathEscape)
 		}
 	}
 }
@@ -396,5 +441,121 @@ func TestScoutDetectConflictsNonChainingAndCrossModel(t *testing.T) {
 	}
 	if conflicts[1].Kind != "overlapping_lines_disagreement" || conflicts[1].SliceIDs[1] != "clean-near" {
 		t.Errorf("conflict[1] = %+v", conflicts[1])
+	}
+}
+
+func TestScoutDiffScopeGitConfigsAndPlusPlusContent(t *testing.T) {
+	dir := initTestGitRepo(t)
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	// Enable diff.mnemonicPrefix alone first (testing w/i/c prefixes without noprefix).
+	runGit("config", "diff.mnemonicPrefix", "true")
+
+	runGit("checkout", "-q", "-b", "feat-cfg")
+	// Add a line starting with "++ " in hunk 1 and also edit hunk 2 in the same file, plus delete a line in old.go.
+	writeTestFile(t, dir, "touched.go", strings.Join([]string{
+		"package p",
+		"",
+		"++ foo",
+		"func line3() {}",
+		"func line4() {}",
+		"func line5() {}",
+		"func line6() {}",
+		"func line7() {}",
+		"func line8Changed() {}",
+	}, "\n")+"\n")
+	// Deletion-only hunk (+1,0) in old.go.
+	writeTestFile(t, dir, "old.go", "package p\n")
+
+	ctx := context.Background()
+	dsMnemonic, err := LoadDiffScope(ctx, dir, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dsMnemonic.ScopeKnown || dsMnemonic.Tag("touched.go", 3, 3) != DiffInHunk || dsMnemonic.Tag("touched.go", 9, 9) != DiffInHunk {
+		t.Fatalf("mnemonicPrefix=true alone failed: %+v", dsMnemonic)
+	}
+
+	// Now also enable diff.noprefix=true.
+	runGit("config", "diff.noprefix", "true")
+
+	ds, err := LoadDiffScope(ctx, dir, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ds.ScopeKnown {
+		t.Fatalf("expected ScopeKnown=true")
+	}
+	if got := ds.Tag("touched.go", 3, 3); got != DiffInHunk {
+		t.Errorf("hunk 1 (added ++ foo) = %s, want %s (hunks=%v)", got, DiffInHunk, ds.Hunks)
+	}
+	if got := ds.Tag("touched.go", 9, 9); got != DiffInHunk {
+		t.Errorf("hunk 2 after added ++ foo = %s, want %s (hunks=%v)", got, DiffInHunk, ds.Hunks)
+	}
+	if ds.TouchedFiles["foo"] {
+		t.Errorf("added line '++ foo' was misparsed as file header 'foo' in TouchedFiles")
+	}
+	// Deletion-only hunk (+1,0) tags line 1 in old.go as in_diff_hunk.
+	if got := ds.Tag("old.go", 1, 1); got != DiffInHunk {
+		t.Errorf("deletion-only hunk in old.go line 1 = %s, want %s (hunks=%v)", got, DiffInHunk, ds.Hunks)
+	}
+
+	// Empty base auto-detects "main".
+	dsAuto, err := LoadDiffScope(ctx, dir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dsAuto.ScopeKnown || dsAuto.BaseRef != "main" {
+		t.Errorf("empty base should auto-detect main, got ScopeKnown=%v BaseRef=%q", dsAuto.ScopeKnown, dsAuto.BaseRef)
+	}
+
+	// Non-repo root fails closed to ScopeKnown=false and DiffUnknown.
+	nonRepo := t.TempDir()
+	dsNonRepo, err := LoadDiffScope(ctx, nonRepo, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dsNonRepo.ScopeKnown {
+		t.Errorf("non-repo root should have ScopeKnown=false")
+	}
+	if got := dsNonRepo.Tag("anything.go", 1, 1); got != DiffUnknown {
+		t.Errorf("non-repo tag = %s, want %s", got, DiffUnknown)
+	}
+}
+
+func TestScoutOverlapProximityBoundariesAndDifferentFile(t *testing.T) {
+	// Finding at lines 20-20 in a.go:
+	// - CLEAN at 25-25 in a.go (distance 5) -> MUST overlap
+	// - CLEAN at 26-26 in a.go (distance 6) -> MUST NOT overlap
+	// - CLEAN at 20-20 in b.go (different file) -> MUST NOT overlap
+	slices := []SliceResult{
+		{SliceID: "find", Model: "claude/haiku", Status: StatusOK, OriginalVerdict: VerdictFinding, EffectiveVerdict: VerdictFinding},
+		{
+			SliceID: "clean-5", Model: "claude/haiku", Status: StatusOK, OriginalVerdict: VerdictClean, EffectiveVerdict: VerdictClean,
+			CheckedChecks: []QuoteCheck{{Evidence: Evidence{Path: "a.go"}, Status: QuoteVerified, MatchedStart: 25, MatchedEnd: 25}},
+		},
+		{
+			SliceID: "clean-6", Model: "claude/haiku", Status: StatusOK, OriginalVerdict: VerdictClean, EffectiveVerdict: VerdictClean,
+			CheckedChecks: []QuoteCheck{{Evidence: Evidence{Path: "a.go"}, Status: QuoteVerified, MatchedStart: 26, MatchedEnd: 26}},
+		},
+		{
+			SliceID: "clean-other-file", Model: "claude/haiku", Status: StatusOK, OriginalVerdict: VerdictClean, EffectiveVerdict: VerdictClean,
+			CheckedChecks: []QuoteCheck{{Evidence: Evidence{Path: "b.go"}, Status: QuoteVerified, MatchedStart: 20, MatchedEnd: 20}},
+		},
+	}
+	claims := []ClaimRecord{{
+		ID: "C1", SliceID: "find", SliceVerdict: VerdictFinding, Model: "claude/haiku", Statement: "bug", EvidenceVerified: true,
+		Checks: []QuoteCheck{{Evidence: Evidence{Path: "a.go"}, Status: QuoteVerified, MatchedStart: 20, MatchedEnd: 20}},
+	}}
+	conflicts := DetectConflicts(slices, claims)
+	if len(conflicts) != 1 || conflicts[0].SliceIDs[1] != "clean-5" {
+		t.Fatalf("want exactly 1 conflict (distance 5 on same file), got %+v", conflicts)
 	}
 }

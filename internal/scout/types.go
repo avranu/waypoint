@@ -147,6 +147,7 @@ type TokenUsage struct {
 	CacheRead int64   `json:"cache_read,omitempty"`
 	CostUSD   float64 `json:"cost_usd,omitempty"`
 	Estimated bool    `json:"estimated,omitempty"`
+	Unpriced  bool    `json:"unpriced,omitempty"`
 }
 
 // Add accumulates another TokenUsage into u.
@@ -157,6 +158,9 @@ func (u *TokenUsage) Add(o TokenUsage) {
 	u.CostUSD += o.CostUSD
 	if o.Estimated {
 		u.Estimated = true
+	}
+	if o.Unpriced {
+		u.Unpriced = true
 	}
 }
 
