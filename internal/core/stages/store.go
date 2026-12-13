@@ -616,13 +616,17 @@ func (s *Store) FallbackStage(ctx context.Context, actor *kernel.Actor, st Stage
 			if nextShipStage.StartedAt != nil {
 				startedMS = nextShipStage.StartedAt.UnixMilli()
 			}
-			if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+			nres, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
 				state = ?, repo = ?, branch = ?, worktree = ?, artifact_ref = ?,
 				reflexion_json = ?, session_id = ?, started_at = ?, updated_at = ?
 				WHERE id = ? AND state = ?`,
 				StateWorking, NormalizeRepo(nextShipStage.Repo), strings.TrimSpace(nextShipStage.Branch), strings.TrimSpace(nextShipStage.Worktree),
-				strings.TrimSpace(nextShipStage.ArtifactRef), string(nextRefJSON), nextShipStage.SessionID, startedMS, now, nextShipStage.ID, StatePending); err != nil {
+				strings.TrimSpace(nextShipStage.ArtifactRef), string(nextRefJSON), nextShipStage.SessionID, startedMS, now, nextShipStage.ID, StatePending)
+			if err != nil {
 				return err
+			}
+			if n, _ := nres.RowsAffected(); n == 0 {
+				return kernel.Invalid("next stage %q changed state concurrently", nextShipStage.StageName)
 			}
 			t.Emit(&kernel.Event{
 				Kind:      EvStageUpdated,
