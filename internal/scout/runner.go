@@ -935,13 +935,7 @@ func runWithResilience(
 	if st != StatusOK {
 		r.Usage = totalUsage
 		r.ToolCalls = totalToolCalls
-		msg := ""
-		if err != nil {
-			msg = err.Error()
-		} else if st == StatusBudgetSkipped {
-			msg = fmt.Sprintf("dispatch budget cap ($%.2f) reached", cfg.BudgetUSD)
-		}
-		return r, usedModel, fallbackFrom, false, st, msg
+		return r, usedModel, fallbackFrom, false, st, invokeFailure(st, err, usedModel, cfg.BudgetUSD)
 	}
 
 	// Validate structured JSON output strictly; perform at most 1 repair retry.
@@ -958,12 +952,7 @@ func runWithResilience(
 		rr.Usage = totalUsage
 		rr.ToolCalls = totalToolCalls
 		if rst != StatusOK {
-			msg := verr.Error()
-			if rerr != nil {
-				msg = fmt.Sprintf("schema validation failed (%v); repair failed: %v", verr, rerr)
-			} else if rst == StatusBudgetSkipped {
-				msg = fmt.Sprintf("schema validation failed (%v); repair skipped due to budget cap", verr)
-			}
+			msg := fmt.Sprintf("schema validation failed (%v); repair failed: %s", verr, invokeFailure(rst, rerr, usedModel, cfg.BudgetUSD))
 			return rr, usedModel, fallbackFrom, false, StatusSchemaError, msg
 		}
 		if verr2 := validate(extractCandidateJSON(rr)); verr2 != nil {
@@ -975,6 +964,22 @@ func runWithResilience(
 	r.Usage = totalUsage
 	r.ToolCalls = totalToolCalls
 	return r, usedModel, fallbackFrom, false, StatusOK, ""
+}
+
+// invokeFailure says why an invoke ended with status st. A runner may report
+// a rate or plan limit through the response alone, with a nil error, so the
+// message never depends on err being set.
+func invokeFailure(st string, err error, m ModelSpec, budgetUSD float64) string {
+	if err != nil {
+		return err.Error()
+	}
+	switch st {
+	case StatusBudgetSkipped:
+		return fmt.Sprintf("dispatch budget cap ($%.2f) reached", budgetUSD)
+	case StatusRateLimited:
+		return fmt.Sprintf("model %s hit a rate or plan limit", m.Canonical())
+	}
+	return st
 }
 
 func statusFromCtxErr(err error) string {

@@ -1090,3 +1090,15 @@ func TestScoutStage4DedupTimeoutFallbackAndQueuedBudget(t *testing.T) {
 		t.Errorf("expected 1 budget_skipped + Partial=true, got slices=%+v partial=%v", bQueued.Slices, bQueued.Meta.Partial)
 	}
 }
+
+func TestScoutRateLimitWithNilErrorHasMessage(t *testing.T) {
+	runner := funcRunner{fn: func(ctx context.Context, req WorkerRequest) (WorkerResponse, error) {
+		return WorkerResponse{RateLimited: true, ErrorKind: StatusRateLimited}, nil
+	}}
+	m := ModelSpec{CLI: "claude", Model: "haiku"}
+	cfg := RunConfig{Parallel: 1, SliceTimeout: time.Second, BudgetUSD: 1}
+	sr := runLeafTask(context.Background(), newBatchState(cfg), cfg, "g", Slice{ID: "s1", Question: "q"}, m, runner)
+	if sr.Status != StatusRateLimited || !strings.Contains(sr.Error, "rate or plan limit") {
+		t.Errorf("rate-limited slice should carry a message, got status=%s error=%q", sr.Status, sr.Error)
+	}
+}

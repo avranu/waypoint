@@ -629,3 +629,74 @@ func TestScoutLoadDiffScopeQuotedPathAndCorruptIndex(t *testing.T) {
 		t.Errorf("corrupt index should give Unknown with no hash, got %+v", st)
 	}
 }
+
+func TestScoutNormalizeKeepsDerefAndDirectives(t *testing.T) {
+	for in, want := range map[string]string{
+		"*ptr = computeValue(x)": "*ptr = computeValue(x)",
+		"#include <stdio.h>":     "#include <stdio.h>",
+		" * block comment text":  "block comment text",
+		"# python comment":       "python comment",
+		"// go comment":          "go comment",
+		"/* c comment */":        "c comment",
+	} {
+		if got := normalizeCodeLine(in); got != want {
+			t.Errorf("normalizeCodeLine(%q) = %q, want %q", in, got, want)
+		}
+	}
+	dir := t.TempDir()
+	writeTestFile(t, dir, "p.go", "package p\n\nfunc f(ptr *int) {\n\tptr = computeValueFromInputs(x)\n}\n")
+	qc := VerifyEvidence(dir, Evidence{Path: "p.go", StartLine: 4, EndLine: 4, Quote: "*ptr = computeValueFromInputs(x)"})
+	if qc.Status == QuoteVerified {
+		t.Errorf("a quoted dereference must not verify against a line without one: %+v", qc)
+	}
+}
+
+func TestScoutConflictsKeepEachFindingAndCleanModel(t *testing.T) {
+	ok := func(id, model, verdict string, checks ...QuoteCheck) SliceResult {
+		return SliceResult{SliceID: id, Model: model, Status: StatusOK, OriginalVerdict: verdict, EffectiveVerdict: verdict, CheckedChecks: checks}
+	}
+	span := func(path string, a, b int) QuoteCheck {
+		return QuoteCheck{Status: QuoteVerified, Evidence: Evidence{Path: path}, MatchedStart: a, MatchedEnd: b}
+	}
+	slices := []SliceResult{
+		ok("find", "claude/haiku", VerdictFinding),
+		ok("clean", "claude/haiku", VerdictClean, span("a.go", 10, 12)),
+		ok("clean", "opencode/opencode/x", VerdictClean, span("a.go", 10, 12)),
+	}
+	claims := []ClaimRecord{
+		{ID: "C1", SliceID: "find", Model: "claude/haiku", SliceVerdict: VerdictFinding, EvidenceVerified: true, Checks: []QuoteCheck{span("a.go", 11, 11)}},
+		{ID: "C2", SliceID: "find", Model: "claude/haiku", SliceVerdict: VerdictFinding, EvidenceVerified: true, Checks: []QuoteCheck{span("a.go", 12, 12)}},
+	}
+	n := 0
+	for _, c := range DetectConflicts(slices, claims) {
+		if c.Kind == "overlapping_lines_disagreement" {
+			n++
+		}
+	}
+	if n != 4 {
+		t.Errorf("want 4 overlapping conflicts (2 findings x 2 CLEAN models), got %d", n)
+	}
+}
+
+func TestScoutWithinRootDanglingChainEscape(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks")
+	}
+	root := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "gone")
+	if err := os.Symlink(outside, filepath.Join(root, "hop2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("hop2", filepath.Join(root, "hop1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := withinRoot(root, "hop1"); err != errPathEscape {
+		t.Errorf("dangling chain leaving root: got %v, want errPathEscape", err)
+	}
+	if err := os.Symlink("missing-inside", filepath.Join(root, "inner")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := withinRoot(root, "inner"); !os.IsNotExist(err) {
+		t.Errorf("dangling link inside root: got %v, want not-exist", err)
+	}
+}

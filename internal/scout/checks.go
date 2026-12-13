@@ -125,29 +125,8 @@ func withinRoot(root, rel string) (string, error) {
 		if !os.IsNotExist(err) {
 			return "", err
 		}
-		// Check whether candidate itself is a dangling symlink or lives beneath
-		// an escaping symlink ancestor.
-		if fi, lerr := os.Lstat(candidate); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-			if linkDest, rerr := os.Readlink(candidate); rerr == nil {
-				if !filepath.IsAbs(linkDest) {
-					linkDest = filepath.Join(filepath.Dir(candidate), linkDest)
-				}
-				linkDest = filepath.Clean(linkDest)
-				if !isSubpath(realRoot, linkDest) {
-					return "", errPathEscape
-				}
-			}
-		}
-		// Walk up to the deepest existing ancestor and confirm it stays in root.
-		anc := filepath.Dir(candidate)
-		for anc != realRoot && anc != filepath.Dir(anc) {
-			if resolvedAnc, aerr := filepath.EvalSymlinks(anc); aerr == nil {
-				if !isSubpath(realRoot, resolvedAnc) {
-					return "", errPathEscape
-				}
-				break
-			}
-			anc = filepath.Dir(anc)
+		if danglingEscapes(realRoot, candidate) {
+			return "", errPathEscape
 		}
 		return "", os.ErrNotExist
 	}
@@ -155,6 +134,47 @@ func withinRoot(root, rel string) (string, error) {
 		return "", errPathEscape
 	}
 	return realTarget, nil
+}
+
+// maxSymlinkHops bounds how far danglingEscapes follows a symlink chain.
+const maxSymlinkHops = 40
+
+// danglingEscapes reports whether a path that does not resolve would leave
+// realRoot: through an existing ancestor resolving outside it, or through
+// any hop of a dangling symlink chain (including links to links), so an
+// escape is labeled path_escape rather than missing.
+func danglingEscapes(realRoot, p string) bool {
+	for range maxSymlinkHops {
+		if !isSubpath(realRoot, p) {
+			return true
+		}
+		for anc := filepath.Dir(p); anc != filepath.Dir(anc); anc = filepath.Dir(anc) {
+			if resolved, err := filepath.EvalSymlinks(anc); err == nil {
+				if !isSubpath(realRoot, resolved) {
+					return true
+				}
+				break
+			}
+		}
+		fi, err := os.Lstat(p)
+		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			return false
+		}
+		dest, err := os.Readlink(p)
+		if err != nil {
+			return false
+		}
+		if !filepath.IsAbs(dest) {
+			dir := filepath.Dir(p)
+			if rd, derr := filepath.EvalSymlinks(dir); derr == nil {
+				dir = rd
+			}
+			dest = filepath.Join(dir, dest)
+		}
+		p = filepath.Clean(dest)
+	}
+	// A chain this long is a loop; nothing it names can be read.
+	return true
 }
 
 func isSubpath(root, target string) bool {
@@ -269,8 +289,20 @@ func splitFileLines(data []byte) []string {
 	return strings.Split(s, "\n")
 }
 
+// markerThenSpace reports whether s starts with marker followed by
+// whitespace or nothing, so "* note" and "# note" are comment markers while
+// "*ptr = x" and "#include" stay code.
+func markerThenSpace(s, marker string) bool {
+	if !strings.HasPrefix(s, marker) {
+		return false
+	}
+	rest := s[len(marker):]
+	return rest == "" || rest[0] == ' ' || rest[0] == '\t'
+}
+
 // normalizeCodeLine strips leading/trailing comment markers and collapses
-// internal whitespace to single spaces.
+// internal whitespace to single spaces. A lone "*" or "#" counts as a marker
+// only when whitespace follows it, so a dereference or directive is kept.
 func normalizeCodeLine(line string) string {
 	s := strings.TrimSpace(line)
 	for s != "" {
@@ -281,10 +313,10 @@ func normalizeCodeLine(line string) string {
 			s = strings.TrimSpace(s[2:])
 		case strings.HasPrefix(s, "*/"):
 			s = strings.TrimSpace(s[2:])
-		case strings.HasPrefix(s, "#"):
+		case markerThenSpace(s, "#"):
 			s = strings.TrimSpace(s[1:])
-		case strings.HasPrefix(s, "*"):
-			// Strip leading block-comment continuation star.
+		case markerThenSpace(s, "*"):
+			// Block-comment continuation star.
 			s = strings.TrimSpace(s[1:])
 		default:
 			goto doneLeading
@@ -853,7 +885,10 @@ func DetectConflicts(slices []SliceResult, claims []ClaimRecord) []Conflict {
 				if !spansOverlap(qc.Evidence.Path, qc.MatchedStart, qc.MatchedEnd, cs.path, cs.start, cs.end) {
 					continue
 				}
-				key := cl.SliceID + "\x00" + cs.sliceID + "\x00" + qc.Evidence.Path
+				// One conflict per finding and per CLEAN result (slice and
+				// model) on a path, so a second finding or a second model's
+				// CLEAN on the same file is not dropped.
+				key := cl.ID + "\x00" + cs.sliceID + "\x00" + cs.model + "\x00" + qc.Evidence.Path
 				if seenPair[key] {
 					continue
 				}

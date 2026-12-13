@@ -74,8 +74,11 @@ func ParseModelSpec(raw string) (ModelSpec, error) {
 				spec.CLI = a.CLI
 				spec.Model = a.Model
 			} else {
+				// "opencode/<model>" names OpenCode's own provider, whose
+				// model IDs keep that prefix; lower-case it so the
+				// spelling of the CLI prefix does not change the ID.
 				spec.CLI = "opencode"
-				spec.Model = trimmed
+				spec.Model = "opencode/" + rest
 			}
 		} else if a, ok := modelAliases[strings.ToLower(rest)]; ok && a.CLI == cli {
 			spec.CLI = a.CLI
