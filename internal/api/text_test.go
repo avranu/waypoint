@@ -449,7 +449,7 @@ func TestHumanPromptProvenanceInTextViews(t *testing.T) {
 	hp := &core.HumanPrompt{
 		ID:        9,
 		SessionID: 42,
-		By:        &core.UserRef{ID: 1, Username: "jess", DisplayName: "Jess"},
+		By:        &core.UserRef{ID: 1, Username: "robin", DisplayName: "Robin"},
 		Harness:   "antigravity",
 		Origin:    core.PromptOriginInteractiveHook,
 		Text:      "Auto-arm eligible own-repo PRs once automated reviews pass.",
@@ -462,19 +462,19 @@ func TestHumanPromptProvenanceInTextViews(t *testing.T) {
 	comments := []core.Comment{
 		{
 			ID:          6372,
-			Author:      &core.UserRef{ID: 1, Username: "jess", DisplayName: "Jess"},
+			Author:      &core.UserRef{ID: 1, Username: "robin", DisplayName: "Robin"},
 			Agent:       "google/antigravity",
 			Unreviewed:  true,
-			Body:        "Updated scope per Jess.",
+			Body:        "Updated scope per Robin.",
 			CreatedAt:   at,
 			HumanPrompt: hp,
 		},
 	}
 	got := issueText(d, comments)
-	if !strings.Contains(got, "Verified human prompt (by Jess in session #42 on 2026-12-13 15:00):\n  Auto-arm eligible own-repo PRs once automated reviews pass.\n") {
+	if !strings.Contains(got, "Verified human prompt (by Robin in session #42 on 2026-12-13 15:00):\n  Auto-arm eligible own-repo PRs once automated reviews pass.\n") {
 		t.Errorf("issueText missing issue human prompt:\n%s", got)
 	}
-	if !strings.Contains(got, `↳ Verified human prompt (by Jess in session #42 on 2026-12-13 15:00): "Auto-arm eligible own-repo PRs once automated reviews pass."`) {
+	if !strings.Contains(got, `↳ Verified human prompt (by Robin in session #42 on 2026-12-13 15:00): "Auto-arm eligible own-repo PRs once automated reviews pass."`) {
 		t.Errorf("issueText missing comment human prompt:\n%s", got)
 	}
 
@@ -497,7 +497,7 @@ func TestHumanPromptProvenanceInTextViews(t *testing.T) {
 		UpdatedAt:    at,
 		HumanPrompt:  hp,
 	}
-	if gotDN := designNoteText(dn); !strings.Contains(gotDN, "Verified human prompt (by Jess in session #42 on 2026-12-13 15:00):") {
+	if gotDN := designNoteText(dn); !strings.Contains(gotDN, "Verified human prompt (by Robin in session #42 on 2026-12-13 15:00):") {
 		t.Errorf("designNoteText missing human prompt:\n%s", gotDN)
 	}
 }

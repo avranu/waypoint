@@ -130,20 +130,21 @@ func sessionHookForgeCmds(cmds []*guardCmd) string {
 		bin := path.Base(words[0])
 		args := words[1:]
 		if bin == "wp" {
-			sub := make([]string, 0, 2)
+			// A global flag may take a value (`wp --server URL hook ...`), so
+			// look for a `hook` word followed by a runner word anywhere.
+			var rest []string
 			for _, a := range args {
-				if strings.HasPrefix(a, "-") {
-					continue
-				}
-				sub = append(sub, a)
-				if len(sub) == 2 {
-					break
+				if !strings.HasPrefix(a, "-") {
+					rest = append(rest, a)
 				}
 			}
-			if len(sub) == 2 && sub[0] == "hook" {
-				switch sub[1] {
+			for i := 0; i+1 < len(rest); i++ {
+				if rest[i] != "hook" {
+					continue
+				}
+				switch rest[i+1] {
 				case "claude-event", "antigravity-event", "run":
-					return "Waypoint refuses direct Bash calls to internal session-hook runners (`wp hook " + sub[1] + "`): only the coding-agent harness may report session hook events (WP-2352)."
+					return "Waypoint refuses direct Bash calls to internal session-hook runners (`wp hook " + rest[i+1] + "`): only the coding-agent harness may report session hook events (WP-2352)."
 				}
 			}
 		}
