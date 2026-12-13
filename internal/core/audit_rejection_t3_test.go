@@ -611,3 +611,49 @@ func TestRankedByStartLinesAreLoggedInFindingOrder(t *testing.T) {
 		}
 	}
 }
+
+// transcriptCall records one model call the session's transcript carried.
+func (re *rejectionEnv) transcriptCall(session int64, uid, model string, sidechain int) {
+	re.t.Helper()
+	re.exec(`INSERT INTO fact_model_calls(user_id, machine, session, file, gen, parser_version, uid, seq, at, thread, sidechain, model)
+		SELECT user_id, machine, cli_id, 'main.jsonl', 1, 1, ?, 1, 7, 'main', ?, ? FROM agent_sessions WHERE id = ?`, uid, sidechain, model, session)
+}
+
+// The transcript says which model the thread's calls ran with. When it has
+// any, that ranks a session with no reported model, not what its start asked
+// for: a thread started as Opus that ran Haiku can't reject Sonnet's finding
+// (check 4255.1). A sub-agent's calls are not the session's model.
+func TestTranscriptModelRanksBeforeTheStartsModel(t *testing.T) {
+	re := newRejectionEnv(t, "claude/sonnet")
+	weak := re.session("", "")
+	re.launchedAs(weak.Session, "t3/claudeAgent/claude-opus-5-5", true)
+	re.transcriptCall(weak.Session, "m1", "claude-opus-5-5", 0)
+	re.transcriptCall(weak.Session, "m2", "claude-haiku-5-5", 0)
+	if err := re.reject(weak, 1, "a.go:1 holds the lock"); err == nil || refusedUnknown(err) || !strings.Contains(err.Error(), "can't reject") {
+		t.Fatalf("a thread whose transcript shows Haiku: err = %v", err)
+	}
+	re.exec(`DELETE FROM autopilot_steps`)
+	strong := re.session("", "")
+	re.launchStep(2, strong.Session, `{"key":"XXX-381","model":"t3/claudeAgent/claude-opus-5-5","step":2}`)
+	re.exec(`INSERT INTO typed_prompts(session_id, hash, kind, created_at, expires_at, consumed_at) VALUES (?, 'h9', ?, 1, 9, 2)`, strong.Session, TypedKickoff)
+	re.transcriptCall(strong.Session, "m1", "claude-opus-5-5", 0)
+	re.transcriptCall(strong.Session, "m2", "claude-haiku-5-5", 1)
+	re.transcriptCall(strong.Session, "m3", "<synthetic>", 0)
+	if err := re.reject(strong, 2, "b.go:2 holds the lock"); err != nil {
+		t.Fatalf("a thread whose own calls ran Opus, with a Haiku sub-agent: %v", err)
+	}
+	if f := re.finding(2); strings.Contains(f.DecidedStrength, "autopilot start") || !strings.Contains(f.DecidedModel, "opus-5-5") {
+		t.Fatalf("decided as %q, %q; want the transcript's model, not labelled as the start's", f.DecidedModel, f.DecidedStrength)
+	}
+}
+
+// Without a step the transcript alone does not rank a session: this change
+// is about sessions autopilot started (check 4255.1).
+func TestTranscriptModelAloneDoesNotRankASession(t *testing.T) {
+	re := newRejectionEnv(t, "claude/haiku")
+	actor := re.session("", "")
+	re.transcriptCall(actor.Session, "m1", "claude-opus-5-5", 0)
+	if err := re.reject(actor, 1, "a.go:1"); !refusedUnknown(err) {
+		t.Fatalf("err = %v", err)
+	}
+}

@@ -288,7 +288,8 @@ func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort 
 // another harness reports its own model (WP-2228) and is locked as
 // model-unknown when it doesn't, and a Claude name started through one (as
 // t3/antigravity/claude-opus-5-5) says less about what the thread runs.
-// Whether a T3 thread runs the model its start named is not checked (WP-2344).
+// Whether a T3 thread runs the model its start named is checked only once its
+// transcript has been read (transcriptModels); before that it is not (WP-2344).
 //
 // Every qualifying start's model is returned, for the caller to take the
 // weakest as it does with the models a session reports. None when no step
@@ -340,6 +341,31 @@ func autopilotLaunchModels(ctx context.Context, q queryer, sessionID int64) ([]s
 		return nil, nil
 	}
 	return models, nil
+}
+
+// transcriptModels are the models the session's own calls ran with, as its
+// transcript recorded them (fact_model_calls); a sub-agent's calls are left
+// out. None until the transcript has been read. It is used only for a session
+// its autopilot start would rank, in place of the model the start asked for:
+// a thread that ran a weaker model than it was started with is ranked as
+// that one (the caller takes the weakest).
+func transcriptModels(ctx context.Context, q queryer, sessionID int64) ([]string, error) {
+	rows, err := q.QueryContext(ctx, `SELECT DISTINCT f.model FROM agent_sessions x
+		JOIN fact_model_calls f ON f.session = x.cli_id AND f.user_id = x.user_id AND f.machine = x.machine
+		WHERE x.id = ? AND f.sidechain = 0 AND f.model IS NOT NULL AND f.model NOT IN ('', '<synthetic>') ORDER BY f.model`, sessionID)
+	if err != nil {
+		return nil, fmt.Errorf("transcript models of session %d: %w", sessionID, err)
+	}
+	defer func() { _ = rows.Close() }()
+	var models []string
+	for rows.Next() {
+		var m string
+		if err := rows.Scan(&m); err != nil {
+			return nil, err
+		}
+		models = append(models, m)
+	}
+	return models, rows.Err()
 }
 
 // rejecterModel is the model and effort the actor runs as: a runner job's own
@@ -415,6 +441,17 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (m strength.Mod
 					return strength.Model{}, false, err
 				}
 				fromStart = len(candidates) > 0
+				// What the thread's own calls ran with, when its transcript
+				// has been read, says more than what its start asked for.
+				if fromStart {
+					ran, err := transcriptModels(ctx, q, actor.Session)
+					if err != nil {
+						return strength.Model{}, false, err
+					}
+					if len(ran) > 0 {
+						candidates, fromStart = ran, false
+					}
+				}
 			}
 			if len(candidates) > 0 {
 				weakest := currentVersion(strength.Parse(candidates[0], ""))
