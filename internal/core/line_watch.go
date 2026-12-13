@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -20,8 +19,8 @@ const (
 	viaResume          = "resume"
 	lineMovingAgain    = "The merge line is moving again."
 	lineNoArmedPRs     = "No armed pull requests remain on this merge line."
-	lineAsked          = "Every pull request still waiting is waiting for your answer to a question already in your requests."
-	lineTellingChanged = "What keeps the merge line from moving has changed; a new request says what."
+	lineAsked          = "Every pull request still waiting is waiting for the answer to a question already asked."
+	lineOwnerChanged   = "The merge line's first pull request is now someone else's; a new request to them says what keeps it from moving."
 	resumeEnded        = "started again after Waypoint restarted"
 )
 
@@ -375,19 +374,19 @@ func (s *Service) unstickLine(ctx context.Context, l lineRef) bool {
 }
 
 // askAboutLine keeps the one request about a stalled line, for the person who
-// armed its first pull request. What it tells is the pull requests that wait
-// on something other than a question already put to a person, and why. Whether
-// that is news is judged by the request's signature (lineSig: each pull
-// request's number and the kind of thing it waits for), never by its text,
-// which carries titles, counts and waits that change without anything new to
-// do (WP-2336). While the signature tells nothing the open request doesn't,
-// that request stays, its time too, and only its text is brought up to date
-// in place. It is replaced when a pull request waits for something new (in one
-// write, so it stays open if its successor can't be filed), and expired when
-// nothing is left to tell; both are seen only once the line is stuck again, so
-// while it works the request stays as it was. One a person has decided isn't
-// filed again while there's nothing new beyond it, and a line that was asked
-// about since it stalled isn't asked again until it moves and stalls anew.
+// armed its first pull request (WP-2336). What it tells is the pull requests
+// that wait on something other than a question already put to a person, and
+// why; when that is nothing, no request is filed and an open one is expired.
+// Otherwise an open request is the line's request for as long as the stall
+// lasts: its text is brought up to date in place, its time kept, and it is
+// filed anew only for a new recipient (expiring the old one in the same write,
+// so it stays if the new one can't be filed). What counts as new is not judged
+// from what the request says: a stall lasts until a pull request merges into
+// the line, or until every pull request on it was armed after the request was
+// filed (the line emptied and filled again). One a person has decided on
+// therefore isn't filed again during the same stall: a watchdog round that
+// comes and goes, a reworded wait or another pull request stuck doesn't make
+// it a new one.
 func (s *Service) askAboutLine(ctx context.Context, l lineRef, since time.Time) {
 	prs, err := s.armedOn(ctx, l)
 	if err != nil || len(prs) == 0 {
@@ -401,36 +400,43 @@ func (s *Service) askAboutLine(ctx context.Context, l lineRef, since time.Time) 
 		return
 	}
 	key := l.key()
-	told, sig, err := s.stalledLineTelling(ctx, prs, owner)
+	told, err := s.stalledLineTelling(ctx, prs)
 	if err != nil {
 		s.log.WarnContext(ctx, "read what a stalled line waits for", "line", key, "err", err)
 		return
 	}
 	// The line's request whoever it was filed for: the owner can change.
 	var id, createdAt, userID int64
-	var state, body, filedSig string
-	err = s.db.R.QueryRowContext(ctx, `SELECT id, state, created_at, body, user_id, dedupe_key FROM requests WHERE tool_use_id = ? ORDER BY (state = ?) DESC, id DESC LIMIT 1`,
-		key, RequestOpen).Scan(&id, &state, &createdAt, &body, &userID, &filedSig)
+	var state, body string
+	err = s.db.R.QueryRowContext(ctx, `SELECT id, state, created_at, body, user_id FROM requests WHERE tool_use_id = ? ORDER BY (state = ?) DESC, id DESC LIMIT 1`,
+		key, RequestOpen).Scan(&id, &state, &createdAt, &body, &userID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.log.WarnContext(ctx, "read a stalled line's request", "line", key, "err", err)
 		return
 	}
 	found := err == nil
-	nothingNew := found && userID == owner && sig.within(parseLineSig(filedSig))
 	isOpen := found && state == RequestOpen
 	switch {
 	case isOpen && told == "":
-		s.replaceLineRequest(ctx, SystemActor(), key, id, lineAsked, nil, nil)
+		s.replaceLineRequest(ctx, SystemActor(), key, id, lineAsked, nil)
 		return
-	case isOpen && nothingNew:
+	case isOpen && userID == owner:
 		head, _, _ := strings.Cut(body, "\n\n")
-		s.retellLineRequest(ctx, key, id, stalledLineTitle(prs[0].Repo, l.base, len(prs)), head+"\n\n"+told, sig)
+		s.retellLineRequest(ctx, key, id, stalledLineTitle(prs[0].Repo, l.base, len(prs)), head+"\n\n"+told)
 		return
 	case isOpen:
-	// One a person has decided isn't asked again with nothing new, nor one
-	// filed since the line stalled; an expired one is no answer.
-	case found && state != RequestExpired && (createdAt >= since.UnixMilli() || nothingNew):
-		return
+		// A new recipient: replaced below.
+	case found && state != RequestExpired && userID == owner:
+		// A person decided it (an expired one is no answer): that stands
+		// while the stall it was filed in lasts.
+		same, err := s.sameStall(ctx, l, prs, createdAt)
+		if err != nil {
+			s.log.WarnContext(ctx, "read whether a stalled line merged", "line", key, "err", err)
+			return
+		}
+		if same {
+			return
+		}
 	}
 	if told == "" {
 		return
@@ -449,16 +455,38 @@ func (s *Service) askAboutLine(ctx context.Context, l lineRef, since time.Time) 
 	if !isOpen {
 		id = 0
 	}
-	s.replaceLineRequest(ctx, &Actor{User: u, Agent: "waypoint/babysit"}, key, id, lineTellingChanged, &RequestInput{
+	s.replaceLineRequest(ctx, &Actor{User: u, Agent: "waypoint/babysit"}, key, id, lineOwnerChanged, &RequestInput{
 		Kind: RequestAction, Title: stalledLineTitle(prs[0].Repo, l.base, len(prs)),
-		Body: stalledLineBody(prs[0].Repo, l.base, since, told), ToolUseID: key, Followup: "never", Project: projectKey}, sig)
+		Body: stalledLineBody(prs[0].Repo, l.base, since, told), ToolUseID: key, Followup: "never", Project: projectKey})
+}
+
+// sameStall: the line hasn't moved since filedAt, so a request filed then is
+// still about the stall it is in. Moving is a pull request merging into it, or
+// the line emptying and filling again (every pull request on it now was armed
+// later): the facts expireClearedLines closes an open request on, not a
+// babysit's rounds, which come and go without anything merging.
+func (s *Service) sameStall(ctx context.Context, l lineRef, prs []*PullRequest, filedAt int64) (bool, error) {
+	armedBefore := false
+	for _, pr := range prs {
+		if pr.ArmedAt != nil && pr.ArmedAt.UnixMilli() <= filedAt {
+			armedBefore = true
+			break
+		}
+	}
+	if !armedBefore {
+		return false, nil
+	}
+	var merged bool
+	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND state = 'merged' AND merged_at IS NOT NULL AND merged_at > ?)`,
+		l.forge, l.repo, l.base, filedAt).Scan(&merged)
+	return !merged, err
 }
 
 // replaceLineRequest expires the line's open request (id, when not 0) and
-// files in (when not nil) with its signature in one write, so the line keeps
-// its old request unless the new one is filed: a request that can't be filed
-// leaves the old one open, and the next pass tries again.
-func (s *Service) replaceLineRequest(ctx context.Context, actor *Actor, key string, id int64, reason string, in *RequestInput, sig lineSig) {
+// files in (when not nil) in one write, so the line keeps its old request
+// unless the new one is filed: a request that can't be filed leaves the old
+// one open, and the next pass tries again.
+func (s *Service) replaceLineRequest(ctx context.Context, actor *Actor, key string, id int64, reason string, in *RequestInput) {
 	if err := actor.CanWrite(); err != nil {
 		s.log.WarnContext(ctx, "replace a stalled line's request", "line", key, "err", err)
 		return
@@ -473,30 +501,25 @@ func (s *Service) replaceLineRequest(ctx context.Context, actor *Actor, key stri
 		if in == nil {
 			return nil
 		}
-		nid, _, err := s.createRequestTx(ctx, t, actor, nil, *in, at)
-		if err != nil {
-			return err
-		}
-		_, err = t.ExecContext(ctx, `UPDATE requests SET dedupe_key = ? WHERE id = ?`, sig.String(), nid)
+		_, _, err := s.createRequestTx(ctx, t, actor, nil, *in, at)
 		return err
 	}); err != nil {
 		s.log.WarnContext(ctx, "replace a stalled line's request", "line", key, "err", err)
 	}
 }
 
-// retellLineRequest brings the line's open request's text and signature up to
-// date in place when they differ, without filing it anew: what it tells has
-// changed, but nothing a person hasn't been told.
-func (s *Service) retellLineRequest(ctx context.Context, key string, id int64, title, body string, sig lineSig) {
+// retellLineRequest brings the line's open request's text up to date in
+// place when it differs, without filing it anew.
+func (s *Service) retellLineRequest(ctx context.Context, key string, id int64, title, body string) {
 	if len(body) > maxRequestBody {
 		s.log.WarnContext(ctx, "retell a stalled line's request", "line", key, "err", "the text is over the limit")
 		return
 	}
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		at := s.nowMS()
-		res, err := t.ExecContext(ctx, `UPDATE requests SET title = ?, body = ?, dedupe_key = ?, updated_at = ?
-			WHERE id = ? AND state = 'open' AND (title != ? OR body != ? OR dedupe_key != ?)`,
-			title, body, sig.String(), at, id, title, body, sig.String())
+		res, err := t.ExecContext(ctx, `UPDATE requests SET title = ?, body = ?, updated_at = ?
+			WHERE id = ? AND state = 'open' AND (title != ? OR body != ?)`,
+			title, body, at, id, title, body)
 		if err != nil {
 			return err
 		}
@@ -518,66 +541,11 @@ func (s *Service) retellLineRequest(ctx context.Context, key string, id int64, t
 	}
 }
 
-// lineSig is what a line's request tells, as a person would act on it: each
-// pull request's number with the kind of thing it waits for (lineStuckOn), and
-// those with a review comment waiting for a decision. It is kept in the
-// request's dedupe_key, which no other request kept with a stalled line's key
-// uses.
-type lineSig map[string]bool
-
-const lineSigPrefix = "line-sig:"
-
-func (g lineSig) String() string {
-	parts := make([]string, 0, len(g))
-	for p := range g {
-		parts = append(parts, p)
-	}
-	sort.Strings(parts)
-	return lineSigPrefix + strings.Join(parts, " ")
-}
-
-func parseLineSig(s string) lineSig {
-	rest, ok := strings.CutPrefix(s, lineSigPrefix)
-	if !ok {
-		return nil
-	}
-	g := lineSig{}
-	for _, p := range strings.Fields(rest) {
-		g[p] = true
-	}
-	return g
-}
-
-// within: everything g tells, filed tells too. A request filed without a
-// signature (before there was one) holds nothing.
-func (g lineSig) within(filed lineSig) bool {
-	if filed == nil {
-		return false
-	}
-	for p := range g {
-		if !filed[p] {
-			return false
-		}
-	}
-	return true
-}
-
 func stalledLineTitle(repo, base string, n int) string {
 	if n == 1 {
 		return fmt.Sprintf("Nothing is merging into %s %s: its one armed pull request isn't moving", repo, base)
 	}
 	return fmt.Sprintf("Nothing is merging into %s %s: %d armed pull requests, none moving", repo, base, n)
-}
-
-// stalledFor is a duration in words, as the request says it.
-func stalledFor(d time.Duration) string {
-	if h := d.Hours(); h == float64(int(h)) {
-		if h == 1 {
-			return "an hour"
-		}
-		return fmt.Sprintf("%d hours", int(h))
-	}
-	return d.String()
 }
 
 // stalledLineBody is the request's whole text: the head, which says since
@@ -592,45 +560,48 @@ func stalledLineHead(repo, base string, since time.Time) string {
 
 // stalledLineTelling says what a person needs, apart from since when (a time
 // stays true while the request stays open, as a duration wouldn't): what each
-// pull request waits for that no question put to a person covers, and only the
-// actions that apply to these, with its signature. It is "" when every pull
-// request waits on such a question put to owner. A pull request whose
-// babysitting can't be read fails it: what it waits for isn't known.
-func (s *Service) stalledLineTelling(ctx context.Context, prs []*PullRequest, owner int64) (string, lineSig, error) {
+// pull request waits for that no open question to a person covers, and only
+// the actions that apply to these. It is "" when every pull request waits on
+// such a question. What can't be read fails it rather than leave a pull
+// request or its review comments out.
+func (s *Service) stalledLineTelling(ctx context.Context, prs []*PullRequest) (string, error) {
 	asked := 0
 	var b strings.Builder
 	restart, comments, n := false, false, 0
-	sig := lineSig{}
 	for _, pr := range prs {
-		if s.lineAskedAbout(ctx, pr, owner) {
+		covered, err := s.lineAskedAbout(ctx, pr)
+		if err != nil {
+			return "", err
+		}
+		if covered {
 			asked++
 			continue
 		}
-		on, kind, again, err := s.lineStuckOn(ctx, pr)
+		on, again, err := s.lineStuckOn(ctx, pr)
 		if err != nil {
-			return "", nil, err
+			return "", err
 		}
-		sig[fmt.Sprintf("%d:%s", pr.Number, kind)] = true
 		restart = restart || again
-		if c, err := s.personComments(ctx, pr.ID); err == nil && c > 0 {
-			comments = true
-			sig[fmt.Sprintf("%d:comments", pr.Number)] = true
+		c, err := s.personComments(ctx, pr.ID)
+		if err != nil {
+			return "", err
 		}
+		comments = comments || c > 0
 		n++
 		fmt.Fprintf(&b, "- #%d %s: %s\n", pr.Number, pr.Title, on)
 	}
 	if n == 0 {
-		return "", sig, nil
+		return "", nil
 	}
 	var out strings.Builder
 	if len(prs) == 1 {
 		out.WriteString("It has one armed pull request, and this is what it is waiting for:\n\n")
 	} else {
-		fmt.Fprintf(&out, "It has %d armed pull requests; this is what the %d that no question to you covers wait for:\n\n", len(prs), n)
+		fmt.Fprintf(&out, "It has %d armed pull requests; this is what the %d that no open question covers wait for:\n\n", len(prs), n)
 	}
 	out.WriteString(b.String())
 	if asked > 0 {
-		fmt.Fprintf(&out, "\nThe other %d wait for your answer to a question already in your requests.\n", asked)
+		fmt.Fprintf(&out, "\nThe other %d wait for the answer to a question already asked: it is in the requests of whoever babysits that pull request.\n", asked)
 	}
 	out.WriteString("\n")
 	if restart {
@@ -639,55 +610,60 @@ func (s *Service) stalledLineTelling(ctx context.Context, prs []*PullRequest, ow
 	if comments {
 		out.WriteString("A review comment is waiting for your decision: `wp pr comments N` shows it. Accept or reject it on the pull request's page, or with `wp pr ack ID --accept|--reject -m WHY`. ")
 	}
-	fmt.Fprintf(&out, "This request closes by itself once a pull request merges or none is left armed. While Waypoint works on one it stays as it is; once the line has been quiet again for %s, it is kept up to date, replaced if a pull request waits for something new, or closed if nothing is left to tell.", stalledFor(lineStalledAfter))
-	return out.String(), sig, nil
+	out.WriteString("This request closes by itself once a pull request merges or none is left armed. Until then it is kept up to date here rather than filed again, and closed if every pull request comes to wait on a question already asked.")
+	return out.String(), nil
 }
 
-// lineAskedAbout: the pull request waits on a person, and a question already
-// put to owner covers that wait (its babysit's park, a held change or a
-// review comment, whichever is open), so telling owner again adds nothing.
-func (s *Service) lineAskedAbout(ctx context.Context, pr *PullRequest, owner int64) bool {
+// lineAskedAbout: the pull request waits on a person, and a question about
+// that wait is open (its babysit's park, a held change or a review comment), so
+// the line's request adds nothing for it. The question counts whoever it was
+// put to: it is in the requests of the person whose answer the pull request
+// waits for, which may not be the line's recipient, and the babysit may have
+// no owner of its own.
+func (s *Service) lineAskedAbout(ctx context.Context, pr *PullRequest) (bool, error) {
 	b, err := s.latestBabysit(ctx, s.db.R, pr.ID)
-	if err != nil || b == nil || b.State != BabysitNeedsPerson || b.ownerID != owner || !personsWait(b.Wait) {
-		return false
+	if err != nil || b == nil || b.State != BabysitNeedsPerson || !personsWait(b.Wait) {
+		return false, err
 	}
 	if strings.HasPrefix(b.Wait, parkWait) && !parkedOn(b, pr.HeadSHA) {
-		return false
+		return false, nil
 	}
 	id := strconv.FormatInt(b.ID, 10) + ":%"
 	var one int
-	return s.db.R.QueryRowContext(ctx, `SELECT 1 FROM requests WHERE user_id = ? AND agent = 'waypoint/babysit' AND session_id IS NULL AND state = ?
+	err = s.db.R.QueryRowContext(ctx, `SELECT 1 FROM requests WHERE agent = 'waypoint/babysit' AND session_id IS NULL AND state = ?
 		AND (tool_use_id LIKE ? OR tool_use_id LIKE ? OR tool_use_id LIKE ?) LIMIT 1`,
-		owner, RequestOpen, parkRequestKey+id, heldRequestKey+id, personRequestKey+id).Scan(&one) == nil
+		RequestOpen, parkRequestKey+id, heldRequestKey+id, personRequestKey+id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // lineStuckOn says, in plain words, what keeps an armed pull request from
-// moving, the kind of thing that is (its part of lineSig: words that don't
-// change while the wait's details do), and whether starting its babysit again
-// could help.
-func (s *Service) lineStuckOn(ctx context.Context, pr *PullRequest) (say, kind string, again bool, err error) {
+// moving, and whether starting its babysit again could help.
+func (s *Service) lineStuckOn(ctx context.Context, pr *PullRequest) (say string, again bool, err error) {
 	b, err := s.latestBabysit(ctx, s.db.R, pr.ID)
 	switch {
 	case err != nil:
-		return "", "", false, err
+		return "", false, err
 	case b == nil:
 		if why := s.babysitGate(ctx, pr); why != "" {
-			return "no agent may work on it: " + why, "gated", false, nil
+			return "no agent may work on it: " + why, false, nil
 		}
-		return "no agent is working on it, because Waypoint found no runner it may send one to", "no-runner", true, nil
+		return "no agent is working on it, because Waypoint found no runner it may send one to", true, nil
 	case b.State == BabysitGaveUp:
-		return fmt.Sprintf("Waypoint gave up on it after %d fix-up round%s (%s)", b.Round, plural(b.Round), b.EndReason), "gave-up", true, nil
+		return fmt.Sprintf("Waypoint gave up on it after %d fix-up round%s (%s)", b.Round, plural(b.Round), b.EndReason), true, nil
 	case b.State == BabysitStopped:
-		return "its babysitting was stopped (" + cmp(b.EndReason, "by hand") + ")", "stopped", true, nil
+		return "its babysitting was stopped (" + cmp(b.EndReason, "by hand") + ")", true, nil
 	case b.State == BabysitNeedsPerson && isFullRunReason(b.Wait):
-		return "its CI hasn't finished the full run Waypoint waits for" +
-			" (its count of checks and basis change as it runs, so they aren't repeated here). Starting its babysit again won't change that; the run's page on the forge says whether it is still going, and a re-run of it there starts it again", "full-run", false, nil
+		return "its CI hasn't finished the full run Waypoint waits for: " + b.Wait +
+			". Starting its babysit again won't change that; the run's page on the forge says whether it is still going, and a re-run of it there starts it again", false, nil
 	case b.State == BabysitNeedsPerson && waitsForSession(b):
-		return "it waits for a session to push its fix: " + b.Wait, "session", false, nil
+		return "it waits for a session to push its fix: " + b.Wait, false, nil
 	case b.State == BabysitNeedsPerson:
-		return "it waits for a person: " + b.Wait, "person", false, nil
+		return "it waits for a person: " + b.Wait, false, nil
 	}
-	return "its babysit is " + strings.ReplaceAll(b.State, "_", " "), b.State, false, nil
+	return "its babysit is " + strings.ReplaceAll(b.State, "_", " "), false, nil
 }
 
 // waitsForSession: what it waits for now is a round's fix refused for
