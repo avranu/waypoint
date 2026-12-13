@@ -699,7 +699,7 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 						if st := s.ensureVerifyingFollowUpAuditState(ctx, pr); st.waiting {
 							reason = why + ": a verifying follow-up audit is queued/running on the post-fix commit; retry once it finishes, or a person reviews and arms"
 						} else if st.retryLater {
-							reason = why + ": " + st.retryNote + "; retry once it finishes, or a person reviews and arms"
+							reason = why + ": " + st.retryNote + "; merge again once that retry finishes, or a person reviews and arms"
 						}
 					}
 				}

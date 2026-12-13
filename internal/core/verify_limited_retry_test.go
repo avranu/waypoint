@@ -167,13 +167,73 @@ func TestScheduledLimitedRetryNamesItsTime(t *testing.T) {
 	}
 }
 
-// A retry that can never run (a fork head) mustn't be promised.
-func TestLimitedRetryNotPromisedForForkHead(t *testing.T) {
-	be, id := limitedVerifyEnv(t)
-	be.exec(`UPDATE pull_requests SET head_repo = 'someone/fork' WHERE id = (SELECT pr_id FROM code_audits WHERE id = ` + itoa64(id) + `)`)
-	at := be.endVerify(id, AuditLimited)
-	be.setClock(at.Add(time.Hour))
-	if r := be.reasons(7); strings.Contains(r, "Waypoint retries it") {
-		t.Fatalf("hold promises a retry that can't run: %q", r)
+// A retry that can never run mustn't be promised: the hold says what
+// retryFailedVerifyingAudit would do, for each thing that stops it (audit
+// 4227.1, after 4223.1 covered only some).
+func TestLimitedRetryNotPromisedWhenItCannotRun(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		block func(be *bsEnv, prID, verifyID int64)
+	}{
+		{"fork head", func(be *bsEnv, prID, _ int64) {
+			be.exec(fmt.Sprintf(`UPDATE pull_requests SET head_repo = 'someone/fork' WHERE id = %d`, prID))
+		}},
+		{"no babysit owner", func(be *bsEnv, prID, _ int64) {
+			be.exec(fmt.Sprintf(`UPDATE pull_requests SET armed_by = NULL, author = 'stranger', forge_author = 'stranger' WHERE id = %d`, prID))
+		}},
+		{"head's audit cancelled", func(be *bsEnv, prID, verifyID int64) {
+			be.exec(fmt.Sprintf(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, pr_id, pr_number, status, model, instructions, owner_id, purpose, created_at, finished_at)
+				SELECT project_id, forge_id, repo, target, ref, to_sha, pr_id, pr_number, 'cancelled', model, instructions, owner_id, '', created_at + 1, finished_at
+				FROM code_audits WHERE id = %d`, verifyID))
+		}},
+		{"conflict with base", func(be *bsEnv, prID, _ int64) {
+			be.exec(fmt.Sprintf(`UPDATE pull_requests SET mergeable = 0, mergeable_since = NULL, head_at = NULL WHERE id = %d`, prID))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be, id := limitedVerifyEnv(t)
+			at := be.endVerify(id, AuditLimited)
+			tc.block(be, be.pr(7).ID, id)
+			be.setClock(at.Add(time.Hour))
+			r := be.reasons(7)
+			if !strings.Contains(r, "marked fixed by an agent") {
+				t.Fatalf("hold = %q, want the agent-marked fix still holding", r)
+			}
+			if strings.Contains(r, "Waypoint retries it") {
+				t.Fatalf("hold promises a retry that can't run: %q", r)
+			}
+		})
+	}
+}
+
+// An agent's merge, refused while a limited verifying audit waits hours for
+// its retry, names the retry and doesn't say to merge again "once it
+// finishes": no audit is running (audit 4227.2).
+func TestMergeRefusalNamesScheduledLimitedRetry(t *testing.T) {
+	e, pull, verifyID, _, _ := uncheckedPostCheckPR(t)
+	at := e.clockNow()
+	e.exec(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = ?`, verifyID)
+	e.exec(`UPDATE code_audits SET status = ?, finished_at = ? WHERE id = ?`, AuditLimited, at.UnixMilli(), verifyID)
+	e.setClock(at.Add(time.Hour))
+	mr, err := e.s.MergePR(e.ctx, e.ag, pull.ID, MergeInput{WhenReady: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mr == nil || !mr.ByHand || mr.Armed || len(mr.Reasons) == 0 {
+		t.Fatalf("MergePR with a limited verifying audit = %+v, want refused", mr)
+	}
+	r := mr.Reasons[0]
+	want := fmt.Sprintf("Waypoint retries it at %s UTC", at.Add(testLimitedAfter).UTC().Format("15:04"))
+	if !strings.Contains(r, want) || strings.Contains(r, "once it finishes") {
+		t.Fatalf("refusal = %q, want it to name %q and not ask to retry once it finishes", r, want)
+	}
+}
+
+// A retry that's already due, held back for a while, isn't promised for a
+// time that has passed (audit 4227.1).
+func TestDueRetryNotPromisedForAPastTime(t *testing.T) {
+	p := verifyRetryPlan{limited: true, try: 1, of: testLimitedCap, notBeforeMS: 1_000}
+	if got := p.scheduledNote(2_000); strings.Contains(got, " UTC") || !strings.Contains(got, "on its next check") {
+		t.Fatalf("note for a due retry = %q", got)
 	}
 }

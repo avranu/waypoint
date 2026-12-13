@@ -1525,14 +1525,15 @@ func verifyEndedWhy(limited bool) string {
 	return "failed"
 }
 
-// scheduledNote says in plain words that the retry is scheduled, and when.
-func (p verifyRetryPlan) scheduledNote() string {
-	why := "failed"
-	if p.limited {
-		why = "ran out of model quota"
+// scheduledNote says in plain words that the retry is scheduled, and when; a
+// retry already due (one held back for a while, as by a failed start) comes
+// on the next check rather than at a time that has passed.
+func (p verifyRetryPlan) scheduledNote(nowMS int64) string {
+	at := "on its next check"
+	if nowMS < p.notBeforeMS {
+		at = "at " + time.UnixMilli(p.notBeforeMS).UTC().Format("15:04") + " UTC"
 	}
-	at := time.UnixMilli(p.notBeforeMS).UTC().Format("15:04") + " UTC"
-	return fmt.Sprintf("its follow-up audit %s; Waypoint retries it at %s, try %d of %d", why, at, p.try, p.of)
+	return fmt.Sprintf("its follow-up audit %s; Waypoint retries it %s, try %d of %d", verifyEndedWhy(p.limited), at, p.try, p.of)
 }
 
 // verifyingAuditRetriesExhausted reports whether the canonical PR audit on
@@ -1553,52 +1554,58 @@ func (s *Service) verifyingRetriesExhaustedWhy(ctx context.Context, pr *PullRequ
 	return p.auditID, p.retries, p.limited, true
 }
 
-// verifyRetryPossible reports whether retryFailedVerifyingAudit could ever
-// start a retry for pr: not a fork head, an active project, a babysit owner.
-func (s *Service) verifyRetryPossible(ctx context.Context, pr *PullRequest) (bool, error) {
-	if pr.headRepo != "" && !strings.EqualFold(pr.headRepo, pr.Repo) {
-		return false, nil
-	}
-	active, err := s.projectActiveForPR(ctx, pr)
-	if err != nil || !active {
-		return false, err
-	}
-	owner, err := s.babysitOwnerErr(ctx, pr)
-	return owner != 0, err
-}
-
 // verifyingRetryNote is the plan's scheduled note when a retry is still to
-// come for pr, or "".
+// come for pr, or "". It asks what ensureVerifyingFollowUpAuditState and
+// retryFailedVerifyingAudit ask before they retry, without starting
+// anything: a pull request that needs no verifying audit, has one queued or
+// running, is in conflict with its base, or fails verifyRetryGate gets no
+// promise of a retry (audit 4227.1).
 func (s *Service) verifyingRetryNote(ctx context.Context, pr *PullRequest) string {
-	if p, ok := s.verifyRetryPlanFor(ctx, pr); ok && !p.exhausted {
-		if can, err := s.verifyRetryPossible(ctx, pr); err == nil && can {
-			return p.scheduledNote()
-		}
+	if pr == nil || pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") {
+		return ""
 	}
-	return ""
+	p, ok := s.verifyRetryPlanFor(ctx, pr)
+	if !ok || p.exhausted {
+		return ""
+	}
+	needed, maxDecidedAt, err := s.unverifiedFollowUpInfo(ctx, pr)
+	if err != nil || !needed {
+		return ""
+	}
+	if active, err := s.verifyingAuditActive(ctx, pr, maxDecidedAt); err != nil || active {
+		return ""
+	}
+	// A conflict stops every retry until it is resolved; a merge check that
+	// is still running passes.
+	if conflict, _ := pr.mergeState(s.now()); conflict {
+		return ""
+	}
+	if _, can, _ := s.verifyRetryGate(ctx, pr, maxDecidedAt); !can {
+		return ""
+	}
+	return p.scheduledNote(s.nowMS())
 }
 
-// retryFailedVerifyingAudit retries a failed or quota-limited canonical
-// pr-audit on pr.HeadSHA when an earlier audit's agent-marked fix still waits
-// for verification (even when AuditPRs is off, WP-2274), bounded by
-// verifyAuditRetryCooldown and verifyAuditMaxRetries (a quota-limited audit:
-// verifyLimitedRetryAfter and verifyLimitedMaxRetries). When a qualifying
-// verifying audit is still queued or running within auditWaitMax, it returns
-// waiting=true so babysitStep keeps watching instead of parking in needs_person.
-func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest, maxDecidedAt int64) verifyAuditState {
+// verifyRetryGate is what retryFailedVerifyingAudit checks before it retries
+// pr's failed or limited verifying audit: ok is false when no retry can start
+// (a fork head, an inactive project, no babysit owner, or a done, active or
+// plain-cancelled full PR audit already covering the head's change). waiting
+// reports such an audit queued or running, created after maxDecidedAt and
+// within auditWaitMax; owner is who the retry runs for.
+func (s *Service) verifyRetryGate(ctx context.Context, pr *PullRequest, maxDecidedAt int64) (owner int64, ok, waiting bool) {
 	if pr.headRepo != "" && !strings.EqualFold(pr.headRepo, pr.Repo) {
-		return verifyAuditState{}
+		return 0, false, false
 	}
 	if active, err := s.projectActiveForPR(ctx, pr); err != nil || !active {
-		return verifyAuditState{}
+		return 0, false, false
 	}
 	owner, err := s.babysitOwnerErr(ctx, pr)
 	if err != nil || owner == 0 {
-		return verifyAuditState{}
+		return 0, false, false
 	}
 	heads, err := s.sameChangeHeads(ctx, pr)
 	if err != nil {
-		return verifyAuditState{}
+		return 0, false, false
 	}
 	// Only retry when no done, active, or plain-cancelled full PR audit already
 	// covers this head's change.
@@ -1611,20 +1618,19 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 		AND NOT (a.status = ? AND a.error LIKE ?)
 		ORDER BY a.id DESC`, pr.ID, AuditCancelled, supersededAuditPrefix+"%")
 	if err != nil {
-		return verifyAuditState{}
+		return 0, false, false
 	}
+	defer rows.Close()
 	nowMS := s.nowMS()
 	hasNonFailed := false
-	hasActiveVerifier := false
 	for rows.Next() {
 		var ref, st, model, instructions string
 		var createdAt, startedAt int64
 		if err := rows.Scan(&ref, &st, &createdAt, &startedAt, &model, &instructions); err != nil {
-			_ = rows.Close()
 			if readFault(err) {
 				s.log.WarnContext(ctx, "scan pull request audits before verifying retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
 			}
-			return verifyAuditState{}
+			return 0, false, false
 		}
 		if !slices.ContainsFunc(heads, func(h string) bool { return kernel.SameSHA(ref, h) }) {
 			continue
@@ -1637,21 +1643,34 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 			if st == AuditQueued || st == AuditRunning {
 				anchor := max(createdAt, startedAt)
 				if createdAt > maxDecidedAt && nowMS-anchor < auditWaitMax.Milliseconds() {
-					hasActiveVerifier = true
+					waiting = true
 				}
 			}
 		}
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read pull request audits before verifying retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
 		}
-		return verifyAuditState{}
+		return 0, false, false
 	}
-	_ = rows.Close()
 	if hasNonFailed {
-		return verifyAuditState{waiting: hasActiveVerifier}
+		return 0, false, waiting
+	}
+	return owner, true, false
+}
+
+// retryFailedVerifyingAudit retries a failed or quota-limited canonical
+// pr-audit on pr.HeadSHA when an earlier audit's agent-marked fix still waits
+// for verification (even when AuditPRs is off, WP-2274), bounded by
+// verifyAuditRetryCooldown and verifyAuditMaxRetries (a quota-limited audit:
+// verifyLimitedRetryAfter and verifyLimitedMaxRetries). When a qualifying
+// verifying audit is still queued or running within auditWaitMax, it returns
+// waiting=true so babysitStep keeps watching instead of parking in needs_person.
+func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest, maxDecidedAt int64) verifyAuditState {
+	owner, ok, waiting := s.verifyRetryGate(ctx, pr, maxDecidedAt)
+	if !ok {
+		return verifyAuditState{waiting: waiting}
 	}
 
 	baseKey := fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA))
@@ -1667,7 +1686,7 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 		return verifyAuditState{}
 	}
 	if s.nowMS() < plan.notBeforeMS {
-		return verifyAuditState{retryLater: true, retryNote: plan.scheduledNote()}
+		return verifyAuditState{retryLater: true, retryNote: plan.scheduledNote(s.nowMS())}
 	}
 	totalRetries := plan.retries
 
