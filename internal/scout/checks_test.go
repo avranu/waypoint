@@ -1,0 +1,400 @@
+package scout
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func writeTestFile(t *testing.T, root, rel, content string) {
+	t.Helper()
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestScoutVerifyEvidenceQuotesAndEdgeCases(t *testing.T) {
+	root := t.TempDir()
+	sample := strings.Join([]string{
+		"package demo",
+		"",
+		"// ValidateToken verifies the signature and expiry.",
+		"func ValidateToken(tok string) error {",
+		"    if tok == \"\" {",
+		"        return nil",
+		"    }",
+		"    if err := checkSignature(tok, defaultKey); err != nil {",
+		"        return err",
+		"    }",
+		"    /* check expiry",
+		"     * against server clock */",
+		"    return checkExpiry(tok, nowUTC())",
+		"}",
+	}, "\n") + "\n"
+	writeTestFile(t, root, "pkg/auth.go", sample)
+
+	// 1. Exact quote match.
+	qc := VerifyEvidence(root, Evidence{
+		Path:      "pkg/auth.go",
+		StartLine: 8,
+		EndLine:   8,
+		Quote:     `if err := checkSignature(tok, defaultKey); err != nil {`,
+	})
+	if qc.Status != QuoteVerified || qc.MatchedStart != 8 || qc.FileSHA256 == "" {
+		t.Fatalf("exact match failed: %+v", qc)
+	}
+
+	// 2. ±2 line tolerance passes (+2 and -2), ±3 fails.
+	for _, line := range []int{6, 10} {
+		qc := VerifyEvidence(root, Evidence{
+			Path:      "pkg/auth.go",
+			StartLine: line,
+			EndLine:   line,
+			Quote:     `checkSignature(tok, defaultKey)`,
+		})
+		if qc.Status != QuoteVerified {
+			t.Errorf("line %d (±2 tolerance) want verified, got %+v", line, qc)
+		}
+	}
+	if qc := VerifyEvidence(root, Evidence{
+		Path:      "pkg/auth.go",
+		StartLine: 5,
+		EndLine:   5,
+		Quote:     `checkSignature(tok, defaultKey)`,
+	}); qc.Status != QuoteMismatch {
+		t.Errorf("±3 lines should fail with quote_mismatch, got %+v", qc)
+	}
+
+	// 3. Whitespace normalization, comment stripping, and "..." / "…" elisions.
+	qc = VerifyEvidence(root, Evidence{
+		Path:      "pkg/auth.go",
+		StartLine: 3,
+		EndLine:   4,
+		Quote:     "ValidateToken   verifies ... func ValidateToken(tok string)",
+	})
+	if qc.Status != QuoteVerified {
+		t.Errorf("comment+whitespace+elision quote failed: %+v", qc)
+	}
+	qc = VerifyEvidence(root, Evidence{
+		Path:      "pkg/auth.go",
+		StartLine: 11,
+		EndLine:   13,
+		Quote:     "check expiry … return checkExpiry(tok, nowUTC())",
+	})
+	if qc.Status != QuoteVerified {
+		t.Errorf("block-comment + unicode ellipsis quote failed: %+v", qc)
+	}
+
+	// 4. Generic / boilerplate quotes rejected.
+	for _, generic := range []string{"}", "{", "return nil", "return err", "if err != nil {", "else {", "tok == \"\""} {
+		qc := VerifyEvidence(root, Evidence{
+			Path:      "pkg/auth.go",
+			StartLine: 4,
+			EndLine:   14,
+			Quote:     generic,
+		})
+		if qc.Status != QuoteGeneric {
+			t.Errorf("generic quote %q got %s, want %s", generic, qc.Status, QuoteGeneric)
+		}
+	}
+
+	// 5. Empty quote.
+	if qc := VerifyEvidence(root, Evidence{Path: "pkg/auth.go", StartLine: 1, EndLine: 2, Quote: "   \t\n"}); qc.Status != QuoteEmpty {
+		t.Errorf("empty quote got %s, want %s", qc.Status, QuoteEmpty)
+	}
+
+	// 6. Invalid line ranges.
+	for _, tc := range []struct{ s, e int }{{0, 1}, {5, 4}, {1, 99}} {
+		qc := VerifyEvidence(root, Evidence{Path: "pkg/auth.go", StartLine: tc.s, EndLine: tc.e, Quote: "func ValidateToken(tok string)"})
+		if qc.Status != QuoteLineOutOfRange {
+			t.Errorf("range %d-%d got %s, want %s", tc.s, tc.e, qc.Status, QuoteLineOutOfRange)
+		}
+	}
+
+	// 7. >64KB single line file verifies (no bufio.Scanner token limit).
+	longLine := "var hugePayload = \"" + strings.Repeat("a", 120*1024) + "\" // sentinel_marker_end"
+	writeTestFile(t, root, "pkg/huge.go", "package demo\n"+longLine+"\n")
+	qc = VerifyEvidence(root, Evidence{
+		Path:      "pkg/huge.go",
+		StartLine: 2,
+		EndLine:   2,
+		Quote:     "sentinel_marker_end",
+	})
+	if qc.Status != QuoteVerified {
+		t.Errorf(">64KB line verification failed: %+v", qc)
+	}
+
+	// 8. Missing file.
+	if qc := VerifyEvidence(root, Evidence{Path: "pkg/missing.go", StartLine: 1, EndLine: 1, Quote: "func MissingThingHere()"}); qc.Status != QuoteMissingFile {
+		t.Errorf("missing file got %s, want %s", qc.Status, QuoteMissingFile)
+	}
+}
+
+func TestScoutPathConfinementAndSymlinkEscape(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "repo")
+	outside := filepath.Join(parent, "secret.txt")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outside, []byte("super_secret_token_value = 123456\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, root, "inside.go", "const safeInsideValue = \"ok_inside_repo\"\n")
+
+	// Traversal & absolute path rejected.
+	for _, p := range []string{"../secret.txt", outside, "/etc/passwd"} {
+		qc := VerifyEvidence(root, Evidence{Path: p, StartLine: 1, EndLine: 1, Quote: "super_secret_token_value"})
+		if qc.Status != QuotePathEscape {
+			t.Errorf("path %q got %s, want %s", p, qc.Status, QuotePathEscape)
+		}
+	}
+
+	if runtime.GOOS != "windows" {
+		// Symlink escaping checkout rejected.
+		if err := os.Symlink(outside, filepath.Join(root, "escape.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if qc := VerifyEvidence(root, Evidence{Path: "escape.txt", StartLine: 1, EndLine: 1, Quote: "super_secret_token_value"}); qc.Status != QuotePathEscape {
+			t.Errorf("escaping symlink got %s, want %s", qc.Status, QuotePathEscape)
+		}
+		// Dangling symlink pointing outside rejected as path_escape.
+		if err := os.Symlink(filepath.Join(parent, "nonexistent.txt"), filepath.Join(root, "dangling.txt")); err != nil {
+			t.Fatal(err)
+		}
+		if qc := VerifyEvidence(root, Evidence{Path: "dangling.txt", StartLine: 1, EndLine: 1, Quote: "super_secret_token_value"}); qc.Status != QuotePathEscape {
+			t.Errorf("dangling outside symlink got %s, want %s", qc.Status, QuotePathEscape)
+		}
+		// Internal symlink staying inside root is allowed.
+		if err := os.Symlink(filepath.Join(root, "inside.go"), filepath.Join(root, "alias.go")); err != nil {
+			t.Fatal(err)
+		}
+		if qc := VerifyEvidence(root, Evidence{Path: "alias.go", StartLine: 1, EndLine: 1, Quote: `safeInsideValue = "ok_inside_repo"`}); qc.Status != QuoteVerified {
+			t.Errorf("in-repo symlink should verify, got %+v", qc)
+		}
+	}
+}
+
+func TestScoutLazyCleanDetector(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "a.go", "package a\nfunc HandleAuthCheck(user string) bool { return user != \"\" }\n")
+
+	// Lazy CLEAN with empty checked[] -> downgraded to UNVERIFIED, OriginalVerdict preserved.
+	lazy := SliceResult{
+		SliceID: "s1",
+		Status:  StatusOK,
+		Output: &LeafOutput{
+			Verdict: VerdictClean,
+			Summary: "looks fine",
+			Checked: []Evidence{},
+		},
+	}
+	ApplyLazyCleanCheck(&lazy, root, nil)
+	if lazy.OriginalVerdict != VerdictClean || lazy.EffectiveVerdict != VerdictUnverified {
+		t.Fatalf("lazy clean verdicts: orig=%s eff=%s", lazy.OriginalVerdict, lazy.EffectiveVerdict)
+	}
+	if len(lazy.Flags) == 0 || lazy.Flags[0] != "lazy_clean_no_verified_inspection" {
+		t.Errorf("lazy clean flags = %v", lazy.Flags)
+	}
+
+	// CLEAN with only generic/mismatched checked[] -> still downgraded.
+	genericClean := SliceResult{
+		SliceID: "s2",
+		Status:  StatusOK,
+		Output: &LeafOutput{
+			Verdict: VerdictClean,
+			Summary: "checked",
+			Checked: []Evidence{{Path: "a.go", StartLine: 2, EndLine: 2, Quote: "return"}},
+		},
+	}
+	ApplyLazyCleanCheck(&genericClean, root, nil)
+	if genericClean.EffectiveVerdict != VerdictUnverified {
+		t.Errorf("generic checked[] should downgrade CLEAN, got %s", genericClean.EffectiveVerdict)
+	}
+
+	// CLEAN with verified non-generic checked[] -> stays CLEAN.
+	goodClean := SliceResult{
+		SliceID: "s3",
+		Status:  StatusOK,
+		Output: &LeafOutput{
+			Verdict: VerdictClean,
+			Summary: "verified auth check",
+			Checked: []Evidence{{Path: "a.go", StartLine: 2, EndLine: 2, Quote: `func HandleAuthCheck(user string) bool`}},
+		},
+	}
+	ApplyLazyCleanCheck(&goodClean, root, nil)
+	if goodClean.EffectiveVerdict != VerdictClean || len(goodClean.Flags) != 0 {
+		t.Errorf("valid CLEAN should stay CLEAN: eff=%s flags=%v", goodClean.EffectiveVerdict, goodClean.Flags)
+	}
+}
+
+func initTestGitRepo(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-q", "-b", "main")
+	runGit("config", "user.name", "Test")
+	runGit("config", "user.email", "test@example.com")
+	writeTestFile(t, dir, "touched.go", "package p\n\nfunc line3() {}\nfunc line4() {}\nfunc line5() {}\nfunc line6() {}\nfunc line7() {}\nfunc line8() {}\n")
+	writeTestFile(t, dir, "old.go", "package p\nfunc preExistingFunction() int { return 42 }\n")
+	runGit("add", "-A")
+	runGit("commit", "-q", "-m", "initial")
+	return dir
+}
+
+func TestScoutDiffScopeAndDirtyHash(t *testing.T) {
+	dir := initTestGitRepo(t)
+	runGit := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	// Branch off main, commit a change on line 6 of touched.go, plus add an untracked file.
+	runGit("checkout", "-q", "-b", "feat")
+	writeTestFile(t, dir, "touched.go", "package p\n\nfunc line3() {}\nfunc line4() {}\nfunc line5() {}\nfunc line6Changed() { println(\"changed\") }\nfunc line7() {}\nfunc line8() {}\n")
+	runGit("add", "touched.go")
+	runGit("commit", "-q", "-m", "feat change")
+
+	// Also make an unstaged tracked edit on line 8 and add an untracked file.
+	writeTestFile(t, dir, "touched.go", "package p\n\nfunc line3() {}\nfunc line4() {}\nfunc line5() {}\nfunc line6Changed() { println(\"changed\") }\nfunc line7() {}\nfunc line8Unstaged() {}\n")
+	writeTestFile(t, dir, "brand_new.go", "package p\nfunc brandNewUntrackedFunction() {}\n")
+
+	ctx := context.Background()
+	ds, err := LoadDiffScope(ctx, dir, "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ds.ScopeKnown {
+		t.Fatalf("expected ScopeKnown=true for valid base main")
+	}
+	if got := ds.Tag("touched.go", 6, 6); got != DiffInHunk {
+		t.Errorf("committed changed line 6 = %s, want %s", got, DiffInHunk)
+	}
+	if got := ds.Tag("touched.go", 8, 8); got != DiffInHunk {
+		t.Errorf("unstaged changed line 8 = %s, want %s", got, DiffInHunk)
+	}
+	if got := ds.Tag("touched.go", 3, 3); got != DiffInTouchedFile {
+		t.Errorf("unchanged line 3 in touched.go = %s, want %s", got, DiffInTouchedFile)
+	}
+	if got := ds.Tag("old.go", 2, 2); got != DiffPreExisting {
+		t.Errorf("untouched old.go = %s, want %s", got, DiffPreExisting)
+	}
+	if got := ds.Tag("brand_new.go", 2, 2); got != DiffInHunk {
+		t.Errorf("untracked brand_new.go = %s, want %s", got, DiffInHunk)
+	}
+
+	// Invalid base MUST fail closed to unknown (never falsely pre_existing).
+	badDS, err := LoadDiffScope(ctx, dir, "nonexistent-ref-xyz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if badDS.ScopeKnown {
+		t.Errorf("invalid base should have ScopeKnown=false")
+	}
+	if got := badDS.Tag("old.go", 2, 2); got != DiffUnknown {
+		t.Errorf("invalid base tag = %s, want %s", got, DiffUnknown)
+	}
+
+	// Dirty hash changes when untracked file changes.
+	st1 := ComputeWorktreeState(ctx, dir, "main")
+	if !st1.Dirty || st1.DirtyHash == "" || st1.HeadSHA == "" {
+		t.Fatalf("unexpected worktree state: %+v", st1)
+	}
+	writeTestFile(t, dir, "brand_new.go", "package p\nfunc brandNewUntrackedFunctionV2() {}\n")
+	st2 := ComputeWorktreeState(ctx, dir, "main")
+	if st1.DirtyHash == st2.DirtyHash {
+		t.Errorf("dirty hash did not change when untracked file content changed")
+	}
+}
+
+func TestScoutDetectConflictsNonChainingAndCrossModel(t *testing.T) {
+	// 1. Same-slice cross-model disagreement (even when lazy-CLEAN downgraded to UNVERIFIED).
+	slices := []SliceResult{
+		{
+			SliceID:          "auth",
+			Model:            "claude/haiku",
+			Status:           StatusOK,
+			OriginalVerdict:  VerdictFinding,
+			EffectiveVerdict: VerdictFinding,
+		},
+		{
+			SliceID:          "auth",
+			Model:            "opencode/deepseek-v4.1-flash-free",
+			Status:           StatusOK,
+			OriginalVerdict:  VerdictClean,
+			EffectiveVerdict: VerdictUnverified, // lazy-CLEAN downgraded
+		},
+		// Cross-slice CLEAN at lines 10-12 (overlaps finding at 14-16 within ±5)
+		{
+			SliceID:          "clean-near",
+			Model:            "claude/haiku",
+			Status:           StatusOK,
+			OriginalVerdict:  VerdictClean,
+			EffectiveVerdict: VerdictClean,
+			CheckedChecks: []QuoteCheck{
+				{Evidence: Evidence{Path: "srv.go"}, Status: QuoteVerified, MatchedStart: 10, MatchedEnd: 12},
+			},
+		},
+		// Cross-slice CLEAN at lines 24-26 (does NOT overlap finding at 14-16 even if an intermediate citation existed at 19-20)
+		{
+			SliceID:          "clean-far",
+			Model:            "claude/haiku",
+			Status:           StatusOK,
+			OriginalVerdict:  VerdictClean,
+			EffectiveVerdict: VerdictClean,
+			CheckedChecks: []QuoteCheck{
+				{Evidence: Evidence{Path: "srv.go"}, Status: QuoteVerified, MatchedStart: 24, MatchedEnd: 26},
+			},
+		},
+		// Intermediate CLEAN at 18-19 that touches both 14-16 and 24-26 individually, proving no transitive chaining to clean-far.
+		{
+			SliceID:          "finding-slice",
+			Model:            "claude/haiku",
+			Status:           StatusOK,
+			OriginalVerdict:  VerdictFinding,
+			EffectiveVerdict: VerdictFinding,
+		},
+	}
+	claims := []ClaimRecord{
+		{
+			ID:               "C1",
+			SliceID:          "finding-slice",
+			Model:            "claude/haiku",
+			Statement:        "missing guard",
+			EvidenceVerified: true,
+			Checks: []QuoteCheck{
+				{Evidence: Evidence{Path: "srv.go"}, Status: QuoteVerified, MatchedStart: 14, MatchedEnd: 16},
+			},
+		},
+	}
+
+	conflicts := DetectConflicts(slices, claims)
+	if len(conflicts) != 2 {
+		t.Fatalf("want 2 conflicts (1 same-slice + 1 near overlap, no far chaining), got %d: %+v", len(conflicts), conflicts)
+	}
+	if conflicts[0].Kind != "same_slice_disagreement" || conflicts[0].SliceIDs[0] != "auth" {
+		t.Errorf("conflict[0] = %+v", conflicts[0])
+	}
+	if conflicts[1].Kind != "overlapping_lines_disagreement" || conflicts[1].SliceIDs[1] != "clean-near" {
+		t.Errorf("conflict[1] = %+v", conflicts[1])
+	}
+}

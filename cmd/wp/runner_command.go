@@ -93,6 +93,11 @@ type agentJob struct {
 	// the time its commands wait for a machine-wide slot; the claim's
 	// timeout limits the whole run. 0: no separate limit (WP-1618).
 	WorkTimeout int `json:"work_timeout"`
+	// MaxBudgetUSD bounds a single Claude CLI invocation's spend when > 0.
+	MaxBudgetUSD float64 `json:"max_budget_usd,omitempty"`
+	// SchemaFile overrides where codex/antigravity write JSONSchema instead of
+	// a sibling of the checkout directory.
+	SchemaFile string `json:"schema_file,omitempty"`
 }
 
 // perm is the permission level the job runs at: read-only (files can be

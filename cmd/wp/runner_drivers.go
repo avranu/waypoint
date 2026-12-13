@@ -154,10 +154,11 @@ func excerpt(s string, n int) string {
 // slot and an hour spent on the work call for different fixes, and the log
 // alone has no times in it.
 type callClock struct {
-	mu   sync.Mutex
-	open map[string]timedCall
-	done []timedCall
-	now  func() time.Time
+	mu    sync.Mutex
+	open  map[string]timedCall
+	done  []timedCall
+	total int
+	now   func() time.Time
 }
 
 type timedCall struct {
@@ -189,7 +190,18 @@ func (c *callClock) begin(id, what string) {
 	if c.open == nil {
 		c.open = map[string]timedCall{}
 	}
+	c.total++
 	c.open[id] = timedCall{what: excerpt(what, 120), start: c.clock()}
+}
+
+// Total returns the number of tool calls started on this clock.
+func (c *callClock) Total() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.total
 }
 
 func (c *callClock) end(id string) {
@@ -286,6 +298,9 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	if in.JSONSchema != "" {
 		args = append(args, "--json-schema", in.JSONSchema)
 	}
+	if in.MaxBudgetUSD > 0 {
+		args = append(args, "--max-budget-usd", strconv.FormatFloat(in.MaxBudgetUSD, 'f', 4, 64))
+	}
 	switch in.perm() {
 	case "read":
 		more, err := claudeReadArgs(work)
@@ -366,8 +381,11 @@ func codexDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		args = append(args, "-m", in.Model)
 	}
 	if in.JSONSchema != "" {
-		f := filepath.Join(work, "..", filepath.Base(work)+".schema.json")
-		if err := os.WriteFile(f, []byte(in.JSONSchema), 0o600); err != nil {
+		f := in.SchemaFile
+		if f == "" {
+			f = filepath.Join(work, "..", filepath.Base(work)+".schema.json")
+		}
+		if err := os.WriteFile(f, []byte(in.JSONSchema), 0o600); err != nil { // #nosec G304 G703 -- runner-owned schema path
 			return nil, err
 		}
 		args = append(args, "--output-schema", f)
@@ -817,8 +835,11 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		args = append(args, "--effort", in.Effort)
 	}
 	if in.JSONSchema != "" {
-		f := filepath.Join(work, "..", filepath.Base(work)+".schema.json")
-		if err := os.WriteFile(f, []byte(in.JSONSchema), 0o600); err != nil {
+		f := in.SchemaFile
+		if f == "" {
+			f = filepath.Join(work, "..", filepath.Base(work)+".schema.json")
+		}
+		if err := os.WriteFile(f, []byte(in.JSONSchema), 0o600); err != nil { // #nosec G304 G703 -- runner-owned schema path
 			return nil, err
 		}
 		args = append(args, "--json-schema", f)
