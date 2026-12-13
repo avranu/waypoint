@@ -169,13 +169,14 @@ func (s *Service) shipReviewed(ctx context.Context, roundID int64) error {
 // a review that didn't run: the pull request then opens without it, and
 // the texts say so; "" is a review that ran.
 type shipRoundIn struct {
-	round   int64
-	session int64
-	user    *User
-	userID  int64
-	agent   string
-	why     string
-	ended   bool
+	round    int64
+	session  int64
+	user     *User
+	userID   int64
+	agent    string
+	why      string
+	ended    bool
+	runEnded bool
 }
 
 // shipRun is what one ship of a round has read and decided as it goes, so
@@ -278,14 +279,31 @@ func (s *Service) shipRead(ctx context.Context, in shipRoundIn) (*shipRun, error
 	sh.reviewed, sh.unchecked, sh.ran = reviewed, unchecked, ran
 	sh.in = in
 	if reviewed {
-		// The run must still be open: a ship of the session's own ends it,
-		// and then there is nothing left for Waypoint to do.
-		open, err := roundRunOpen(ctx, s.db.R, r.id)
-		if err != nil {
-			return nil, err
+		needRecheck := in.runEnded
+		if !needRecheck {
+			// The run is expected to be open; if it ended concurrently before
+			// acquiring shipLocks, re-verify via decideRound instead of silently
+			// returning nil and logging a false "server-side ship done" (WP-2236).
+			open, err := roundRunOpen(ctx, s.db.R, r.id)
+			if err != nil {
+				return nil, err
+			}
+			needRecheck = !open
 		}
-		if !open {
-			return nil, nil
+		if needRecheck {
+			// Re-verify under shipLocks via decideRound so a concurrent PR open,
+			// link, resolve, or takeover by another session never races with an
+			// ended-run clean ship (WP-2236, ADR147 §1, §2).
+			cur, cerr := s.roundInOf(ctx, r.id)
+			if cerr != nil {
+				return nil, cerr
+			}
+			switch decideRound(cur).Do {
+			case doShip, doShipCarried, doFinish:
+				sh.in.runEnded = !cur.RunOpen
+			default:
+				return nil, nil
+			}
 		}
 	}
 	title := strings.TrimSpace(bp.Title)
@@ -1099,7 +1117,11 @@ func (s *Service) endRoundReviewed(ctx context.Context, r *roundRow, unchecked s
 					rejected++
 				}
 			}
-			body = fmt.Sprintf("%s's audit #%d found %s: %d fixed, %d rejected. %s", cmp(a.Model, "another model"), a.ID, plural1(found, "finding"), fixed, rejected, opened)
+			if found == 0 {
+				body = fmt.Sprintf("%s audited the change (audit #%d) and found nothing to fix. %s", cmp(a.Model, "another model"), a.ID, opened)
+			} else {
+				body = fmt.Sprintf("%s's audit #%d found %s: %d fixed, %d rejected. %s", cmp(a.Model, "another model"), a.ID, plural1(found, "finding"), fixed, rejected, opened)
+			}
 		}
 	}
 	if unchecked != "" {
@@ -1107,9 +1129,9 @@ func (s *Service) endRoundReviewed(ctx context.Context, r *roundRow, unchecked s
 	}
 	now := s.nowMS()
 	return s.write(ctx, SystemActor(), func(t *tx) error {
-		res, err := t.ExecContext(ctx, `UPDATE work_log SET state = 'done', body = ?, ended_at = coalesce(ended_at, ?), found = ?, fixed = ?, rejected = ?,
+		res, err := t.ExecContext(ctx, `UPDATE work_log SET state = 'done', body = ?, started_at = coalesce(started_at, ?), ended_at = coalesce(ended_at, ?), found = ?, fixed = ?, rejected = ?,
 			read_state = ?, read_by = ?, read_at = ?, updated_at = ? WHERE id = ? AND state IN ('running', 'pending')`,
-			body, now, found, fixed, rejected, readDone, readByRules, now, now, r.id)
+			body, now, now, found, fixed, rejected, readDone, readByRules, now, now, r.id)
 		if err != nil {
 			return err
 		}
@@ -1249,11 +1271,18 @@ func (s *Service) noAuditRunnerSince(ctx context.Context, userID, created int64)
 }
 
 // roundHasFinishedAudit reports whether a review round already has a completed
-// reviewer audit so CLI-polled sessions can deliver its findings even if the
-// audit runner subsequently went offline.
+// reviewer audit (including work_log.audit_id and requeued_as replacements) so
+// CLI-polled sessions can deliver its findings even if the audit runner
+// subsequently went offline.
 func (s *Service) roundHasFinishedAudit(ctx context.Context, roundID int64) bool {
 	if roundID == 0 {
 		return false
+	}
+	if aid, err := s.effectiveRoundAuditID(ctx, s.db.R, roundID); err == nil && aid != 0 {
+		var status string
+		if s.db.R.QueryRowContext(ctx, `SELECT status FROM code_audits WHERE id = ?`, aid).Scan(&status) == nil && status == AuditDone {
+			return true
+		}
 	}
 	num := strconv.FormatInt(roundID, 10)
 	var exists bool
@@ -1262,6 +1291,31 @@ func (s *Service) roundHasFinishedAudit(ctx context.Context, roundID int64) bool
 		WHERE (request_key IN (?, ?, ?) OR request_key LIKE ?) AND status = ?
 	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(roundID), AuditDone).Scan(&exists); err != nil {
 		s.log.WarnContext(ctx, "autopilot: check finished audit for round", "round", roundID, "err", err)
+	}
+	return exists
+}
+
+// roundHasLiveAudit reports whether a review round already has a queued or
+// running reviewer audit (including work_log.audit_id and requeued_as
+// replacements) so waiting on an in-flight audit (which costs zero tokens)
+// isn't aborted by transient runner blips or spend pauses (WP-2236).
+func (s *Service) roundHasLiveAudit(ctx context.Context, roundID int64) bool {
+	if roundID == 0 {
+		return false
+	}
+	if aid, err := s.effectiveRoundAuditID(ctx, s.db.R, roundID); err == nil && aid != 0 {
+		var status string
+		if s.db.R.QueryRowContext(ctx, `SELECT status FROM code_audits WHERE id = ?`, aid).Scan(&status) == nil && (status == AuditQueued || status == AuditRunning) {
+			return true
+		}
+	}
+	num := strconv.FormatInt(roundID, 10)
+	var exists bool
+	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM code_audits
+		WHERE (request_key IN (?, ?, ?) OR request_key LIKE ?) AND status IN (?, ?)
+	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(roundID), AuditQueued, AuditRunning).Scan(&exists); err != nil {
+		s.log.WarnContext(ctx, "autopilot: check live audit for round", "round", roundID, "err", err)
 	}
 	return exists
 }

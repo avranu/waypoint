@@ -1685,11 +1685,13 @@ func (s *Service) failRoundUnreviewed(ctx context.Context, roundID int64, reason
 // advanceStep to take once the session is free, nil when nothing was planned
 // here.
 func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSession, review *roundRow, prompted, now int64) (plan *reviewPlan, waits bool, err error) {
-	if cliPolledSession(x) {
-		if !s.hasOnlineAuditRunner(ctx, st.userID) && !s.roundHasFinishedAudit(ctx, review.id) {
+	finishedAudit := s.roundHasFinishedAudit(ctx, review.id)
+	hasAudit := finishedAudit || s.roundHasLiveAudit(ctx, review.id)
+	if cliPolledSession(x) || x.EndedAt != nil {
+		if !s.hasOnlineAuditRunner(ctx, st.userID) && !hasAudit {
 			return nil, false, nil
 		}
-	} else {
+	} else if !hasAudit {
 		r := s.runnerOnMachine(ctx, st.userID, x.Machine)
 		if r == nil || !r.Online || !slices.Contains(r.Features, FeatureAutopilot) || !slices.Contains(r.Features, FeatureAutopilotReview) {
 			return nil, false, nil
@@ -1704,7 +1706,7 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 		return nil, false, err
 	}
 	why, _ := autopilotPaused(m, lim, s.now())
-	if why != "" && isRunawayPause(pauseReason(why)) {
+	if !hasAudit && why != "" && isRunawayPause(pauseReason(why)) {
 		return nil, false, nil
 	}
 	// Under a five-hour or week-max pause the round is planned as any other:
@@ -1728,7 +1730,7 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 		return &p, false, nil
 	}
 	newsFirst := now-st.stopAt <= autopilotNewsWait.Milliseconds() && s.blockingNews(ctx, s.db.R, x.ID)
-	if prompted == 0 && x.State != SessionWorking && !newsFirst && !s.reviewPromptBlocked(ctx, st, x, on, m, why) {
+	if prompted == 0 && x.State != SessionWorking && x.EndedAt == nil && !newsFirst && !s.reviewPromptBlocked(ctx, st, x, on, m, why) {
 		if user, err := s.userByID(ctx, s.db.R, st.userID); err == nil {
 			s.compactForReview(ctx, st, x, user, review)
 		}
@@ -1753,6 +1755,57 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		return err
 	}
 	if x.EndedAt != nil {
+		// If the session exited after a held `wp ship --no-wait` while its pre-PR
+		// round is still pending, consult decideRound's settlement guards first
+		// so we never queue LLM audits for resolved, taken, halted, or already-PR'd
+		// tasks; otherwise keep advancing the server-side audit via reviewWorkFirst
+		// (WP-2236, ADR147 §2, ADR166 #2).
+		if st.reviewID.Valid && roundBeforePR(ctx, s.db.R, st.reviewID.Int64) != nil {
+			pending, rerr := roundByID(ctx, s.db.R, st.reviewID.Int64)
+			if rerr != nil {
+				return rerr
+			}
+			if pending != nil && pending.state == RoundPending {
+				in, ierr := s.roundInOf(ctx, st.reviewID.Int64)
+				if ierr != nil {
+					return ierr
+				}
+				settled := in.Halted || in.PROpen || in.PRGone || in.Resolved || in.Linked || in.Taken || in.Newer || in.Superseded || (!in.RunOpen && !in.endedFree())
+				if settled {
+					if out := decideRound(in); out.Do == doFinish || out.Do == doSettle {
+						if _, serr := s.shipOwed(ctx, st.reviewID.Int64); serr != nil {
+							s.log.WarnContext(ctx, "autopilot: settle held pull request after session end", "step", st.id, "round", st.reviewID.Int64, "err", serr)
+						}
+					}
+					return s.stepUpdate(ctx, st.id, StepStopped, "ended", "the session ended", 0)
+				}
+				plan, waits, perr := s.reviewWorkFirst(ctx, st, x, pending, 0, now)
+				if perr != nil || waits {
+					return perr
+				}
+				if plan == nil {
+					// Distinguish runaway spend/guard pause from transient offline audit
+					// runner so an open-run spend pause preserves roundLimitWait
+					// rather than stopping at heldNoRunnerWait (WP-2236, WP-1380).
+					if _, lim, lerr := s.autopilotFor(ctx, s.db.R, st.userID, st.projectID); lerr == nil {
+						if m, merr := s.autopilotMeterForPool(ctx, st.userID, sessionQuotaPool(x)); merr == nil {
+							if pwhy, precheck := autopilotPaused(m, lim, s.now()); pwhy != "" && isRunawayPause(pauseReason(pwhy)) {
+								return s.pauseStep(ctx, st, m, pwhy, precheck)
+							}
+						}
+					}
+					if now-pending.createdAt < heldNoRunnerWait.Milliseconds() {
+						return s.stepUpdate(ctx, st.id, StepWaiting, WaitRunner, "waiting to start adversarial review of "+pending.label()+" after session exit", now+autopilotNothingRetry.Milliseconds())
+					}
+				}
+				if plan != nil && plan.done {
+					if _, serr := s.shipOwed(ctx, st.reviewID.Int64); serr != nil {
+						s.log.WarnContext(ctx, "autopilot: open a reviewed pull request after session end", "step", st.id, "round", st.reviewID.Int64, "err", serr)
+					}
+					return s.stepEndRound(ctx, st.id, st.reviewID.Int64, "ended", "the session ended")
+				}
+			}
+		}
 		return s.stepUpdate(ctx, st.id, StepStopped, "ended", "the session ended", 0)
 	}
 	if sessionLeftAlone(ctx, s.db.R, x.ID) {
