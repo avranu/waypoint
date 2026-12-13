@@ -738,8 +738,9 @@ const closeStaleIssuesSQL = `SELECT r.id, p.key || '-' || i.number, st.name
 // asked: the pull request for their issue or session branch merged, or the
 // session branch's PR closed unmerged; their issue is done or cancelled; a
 // babysit request is superseded or its babysit ended; a "Nothing is merging"
-// line has no armed pull request left, or one merged since it was filed. On a merge or a done issue only questions, permissions
-// and file changes go moot: an action or a command is something a person does
+// line has no armed pull request left, or one merged since it was filed (not
+// when it merely works again). On a merge or a done issue only questions,
+// permissions and file changes go moot: an action or a command is something a person does
 // outside the code, and a merge says nothing about whether it's done.
 // Requests asked after the subject resolved are left alone: they are about
 // the resolved state (say, what to do now that it merged), not stale.

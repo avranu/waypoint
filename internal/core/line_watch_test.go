@@ -322,7 +322,8 @@ func TestStalledLineSaysWhatApplies(t *testing.T) {
 	}
 	since := time.Date(2026, 11, 2, 4, 12, 0, 0, time.UTC)
 	body := stalledLineBody(pr.Repo, line.base, since, be.s.stalledLineTelling(be.ctx, prs, 0))
-	if !strings.Contains(body, "since 2 Nov 04:12 UTC") || !strings.Contains(body, "It has one armed pull request") || !strings.Contains(body, "wp pr comments N") {
+	if !strings.Contains(body, "since 2 Nov 04:12 UTC") || !strings.Contains(body, "It has one armed pull request") || !strings.Contains(body, "wp pr comments N") ||
+		!strings.Contains(body, "quiet again for 3 hours") {
 		t.Fatalf("body:\n%s", body)
 	}
 }

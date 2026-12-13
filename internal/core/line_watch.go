@@ -281,8 +281,12 @@ func (s *Service) expireClearedLines(ctx context.Context) int {
 }
 
 // watchLines frees the merge lines that have armed pull requests and none of
-// them moving, and files a request for each still stuck after lineStalledAfter.
-// The requests of lines that move again are expired by expireClearedLines.
+// them moving, and keeps a request for each still stuck after lineStalledAfter.
+// A line that works again without merging keeps its request: a watchdog round
+// looks like work, and expiring on it refiled the request every round
+// (WP-2336). The request is expired by expireClearedLines once a pull request
+// merges or none is left armed, and replaced or expired by askAboutLine when
+// the line is stuck again on something else.
 func (s *Service) watchLines(ctx context.Context) {
 	now := s.now()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT p.forge_id, p.repo, p.base_ref,
@@ -377,7 +381,8 @@ func (s *Service) unstickLine(ctx context.Context, l lineRef) bool {
 // round that comes and goes, or a wait rewritten, doesn't make it a new
 // request (WP-2336). It is replaced when that changes (in one write, so it
 // stays open if its successor can't be filed), and expired when nothing is
-// left to tell. A dismissed one isn't filed again for
+// left to tell; both are seen only once the line is stuck again, so while it
+// works the request stays as it was. A dismissed one isn't filed again for
 // the same telling, and a line that was asked about since it stalled isn't
 // asked again until it moves and stalls anew.
 func (s *Service) askAboutLine(ctx context.Context, l lineRef, since time.Time) {
@@ -473,6 +478,17 @@ func stalledLineTitle(repo, base string, n int) string {
 	return fmt.Sprintf("Nothing is merging into %s %s: %d armed pull requests, none moving", repo, base, n)
 }
 
+// stalledFor is a duration in words, as the request says it.
+func stalledFor(d time.Duration) string {
+	if h := d.Hours(); h == float64(int(h)) {
+		if h == 1 {
+			return "an hour"
+		}
+		return fmt.Sprintf("%d hours", int(h))
+	}
+	return d.String()
+}
+
 // stalledLineBody is the request's whole text; it ends with the telling,
 // which is what askAboutLine compares.
 func stalledLineBody(repo, base string, since time.Time, told string) string {
@@ -526,7 +542,7 @@ func (s *Service) stalledLineTelling(ctx context.Context, prs []*PullRequest, ow
 	if comments {
 		out.WriteString("A review comment is waiting for your decision: `wp pr comments N` shows it. Accept or reject it on the pull request's page, or with `wp pr ack ID --accept|--reject -m WHY`. ")
 	}
-	out.WriteString("This request closes by itself once a pull request merges, or when what is stuck changes.")
+	fmt.Fprintf(&out, "This request closes by itself once a pull request merges or none is left armed. While Waypoint works on one it stays as it is; once the line has been quiet again for %s, it is replaced or closed if what is stuck has changed.", stalledFor(lineStalledAfter))
 	return out.String()
 }
 
