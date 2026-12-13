@@ -658,12 +658,16 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 				what, who, a.ID, review.label(), reviewerLabel(rv), ended, ShortDuration(time.Duration(patience-now)*time.Millisecond))}, nil
 		}
 		dupAudit := ours && rv.Status == AuditDone && (sameAsReviewer || (rv.Model != "" && strings.EqualFold(auditActiveModel(a), rv.Model)))
-		if dupAudit {
+		stalledSibling := ours && rv.Status == AuditDone && !dupAudit && s.isQueuedOrStalledGatewayAudit(ctx, a)
+		if dupAudit || stalledSibling {
 			cancelAudit()
 		}
 		tail := "the audit goes on as the pull request's"
-		if dupAudit {
+		switch {
+		case dupAudit:
 			tail = "the duplicate audit was cancelled"
+		case stalledSibling:
+			tail = "the queued or stalled audit was cancelled"
 		}
 		outwaited := fmt.Sprintf("%s%s audit #%d was still going when %s %s; %s",
 			roundAuditOutwaited, who, a.ID, reviewerLabel(rv), ended, tail)
@@ -1443,17 +1447,22 @@ func (s *Service) auditLandingChance(ctx context.Context, a *CodeAudit, job *Run
 	case job != nil && job.State == "queued":
 		if cli == GatewayCLI && len(oks) > 0 {
 			var ahead int
-			running, rerr := s.gatewayRunning(ctx)
+			gwState, rerr := s.gatewaySlotState(ctx)
 			if rerr != nil {
 				if readFault(rerr) {
 					s.log.WarnContext(ctx, "gateway running failed", "audit", a.ID, "err", rerr)
 				}
+				gwState.limit = GatewayTasksInFlight
+			}
+			limit := gwState.limit
+			if limit <= 0 {
+				limit = GatewayTasksInFlight
 			}
 			_ = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs WHERE kind = ? AND source != ? AND cli = ? AND state = 'queued' AND id < ?`,
 				JobAudit, prepAgentSource, cli, job.ID).Scan(&ahead)
-			if running+ahead >= GatewayTasksInFlight {
+			if gwState.active+ahead >= limit {
 				slices.Sort(oks)
-				o.queuedWaves = (ahead + GatewayTasksInFlight) / GatewayTasksInFlight
+				o.queuedWaves = (ahead + limit) / limit
 				o.start += int64(o.queuedWaves) * oks[len(oks)/2]
 			}
 		}

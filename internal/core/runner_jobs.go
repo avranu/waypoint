@@ -1094,6 +1094,7 @@ func (t *tx) finishRunnerJob(ctx context.Context, id int64, state string, exit *
 	t.s.runners.mu.Lock()
 	delete(t.s.runners.lastEmit, id)
 	t.s.runners.mu.Unlock()
+	t.s.gwHealth.clearJob(id)
 	return nil
 }
 

@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -706,4 +707,324 @@ func (s *Service) strandedAuditLiveSession(ctx context.Context, query string, no
 		}
 	}
 	return false, nil
+}
+
+const (
+	// Server-side gateway audit stall detection and auto-recovery bounds (WP-2362).
+	// Recovery bounds include grace past the runner's own timeouts so healthy
+	// runners always cancel cleanly first; the server steps in when a runner
+	// is wedged, flapping, or running an older binary.
+	gatewayDoctorQueuedStall       = gatewayQueueMax
+	gatewayDoctorWaitStall         = 20 * time.Minute
+	gatewayServerQueuedRecover     = gatewayQueueMax + 5*time.Minute
+	gatewayServerUnreachRecover    = 10 * time.Minute
+	gatewayServerSilentPollRecover = 15 * time.Minute
+	gatewayServerRunStallRecover   = GatewayRunStallMax + 10*time.Minute
+	gatewayServerNoTaskRecover     = 45 * time.Minute
+)
+
+type wedgedGatewayJob struct {
+	jobID       int64
+	auditID     int64
+	taskID      string
+	errKind     string
+	why         string
+	recoverable bool
+}
+
+type gatewayAuditHealthReport struct {
+	limit        int
+	active       int
+	totalRunning int
+	waiting      int
+	oldestWait   time.Duration
+	flagged      []wedgedGatewayJob
+	recoverable  []wedgedGatewayJob
+	globalErrs   int
+	lastErr      string
+	bpUntil      time.Time
+	bpKind       string
+}
+
+func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, now time.Time) (gatewayAuditHealthReport, error) {
+	nowMS := now.UnixMilli()
+	rep := gatewayAuditHealthReport{limit: s.gatewayTaskLimit(ctx)}
+	rep.globalErrs, rep.lastErr, rep.bpUntil, rep.bpKind = s.gwHealth.globalSummary(now)
+
+	runQuery := `SELECT j.id, CASE WHEN j.source = ? THEN j.source_id ELSE 0 END,
+		coalesce(j.started_at, j.created_at),
+		coalesce(gt.task_id, ''), coalesce(gt.status, ''),
+		coalesce(gt.created_at, 0), coalesce(gt.polled_at, 0), coalesce(gt.grew_at, 0)
+		FROM runner_jobs j
+		LEFT JOIN gateway_tasks gt ON gt.rowid = (
+			SELECT g2.rowid FROM gateway_tasks g2
+			WHERE g2.job_id = j.id
+			ORDER BY g2.created_at DESC, g2.rowid DESC
+			LIMIT 1
+		)
+		WHERE j.state = 'running' AND j.kind = ? AND j.cli = ?`
+	runArgs := []any{auditSource, JobAudit, GatewayCLI}
+	if ownerFilter > 0 {
+		runQuery += ` AND j.owner_id = ?`
+		runArgs = append(runArgs, ownerFilter)
+	}
+	runQuery += ` ORDER BY j.id`
+
+	rows, err := s.db.R.QueryContext(ctx, runQuery, runArgs...)
+	if err != nil {
+		return rep, err
+	}
+	for rows.Next() {
+		var jobID, auditID, startedAt, createdAt, polledAt, grewAt int64
+		var taskID, status string
+		if serr := rows.Scan(&jobID, &auditID, &startedAt, &taskID, &status, &createdAt, &polledAt, &grewAt); serr != nil {
+			_ = rows.Close()
+			return rep, serr
+		}
+		rep.totalRunning++
+		unreachSince, unreachErr, unreachN, unreachActive := s.gwHealth.jobUnreachable(now, jobID)
+		stalePollDur := time.Duration(0)
+		if taskID != "" && (status == "" || status == "queued" || status == "running") && polledAt > 0 {
+			stalePollDur = time.Duration(nowMS-polledAt) * time.Millisecond
+		}
+		queuedDur := time.Duration(0)
+		if status == "queued" && createdAt > 0 {
+			queuedDur = time.Duration(nowMS-createdAt) * time.Millisecond
+		}
+		runStallDur := time.Duration(0)
+		if status == "running" {
+			if progressAt := max(grewAt, createdAt); progressAt > 0 {
+				runStallDur = time.Duration(nowMS-progressAt) * time.Millisecond
+			}
+		}
+		noTaskDur := time.Duration(0)
+		if taskID == "" && startedAt > 0 {
+			noTaskDur = time.Duration(nowMS-startedAt) * time.Millisecond
+		}
+
+		var w wedgedGatewayJob
+		flagged := false
+		switch {
+		case unreachActive:
+			dur := now.Sub(unreachSince)
+			w = wedgedGatewayJob{
+				jobID:       jobID,
+				auditID:     auditID,
+				taskID:      taskID,
+				errKind:     "unreachable",
+				why:         fmt.Sprintf("The gateway stayed unreachable for task %s (%s, %d errors; last: %s) and was recovered by the server.", cmp(taskID, "unknown"), ShortDuration(dur), unreachN, cmp(unreachErr, "unreachable")),
+				recoverable: dur >= gatewayServerUnreachRecover,
+			}
+			flagged = true
+		case stalePollDur >= gatewayPollStaleAfter:
+			w = wedgedGatewayJob{
+				jobID:       jobID,
+				auditID:     auditID,
+				taskID:      taskID,
+				errKind:     "unreachable",
+				why:         fmt.Sprintf("Gateway task %s had no successful status poll for %s and was recovered by the server.", taskID, ShortDuration(stalePollDur)),
+				recoverable: stalePollDur >= gatewayServerSilentPollRecover,
+			}
+			flagged = true
+		case status == "queued" && queuedDur >= gatewayDoctorQueuedStall:
+			w = wedgedGatewayJob{
+				jobID:       jobID,
+				auditID:     auditID,
+				taskID:      taskID,
+				errKind:     gatewayQueuedTooLong,
+				why:         fmt.Sprintf("Gateway task %s stayed queued for %s without starting and was recovered by the server.", taskID, ShortDuration(queuedDur)),
+				recoverable: queuedDur >= gatewayServerQueuedRecover,
+			}
+			flagged = true
+		case status == "running" && runStallDur >= GatewayRunStallMax:
+			w = wedgedGatewayJob{
+				jobID:       jobID,
+				auditID:     auditID,
+				taskID:      taskID,
+				errKind:     gatewayStalled,
+				why:         fmt.Sprintf("Gateway task %s stayed running for %s with no progress and was recovered by the server.", taskID, ShortDuration(runStallDur)),
+				recoverable: runStallDur >= gatewayServerRunStallRecover,
+			}
+			flagged = true
+		case taskID == "" && noTaskDur >= gatewayServerNoTaskRecover:
+			w = wedgedGatewayJob{
+				jobID:       jobID,
+				auditID:     auditID,
+				taskID:      "",
+				errKind:     "unreachable",
+				why:         fmt.Sprintf("Gateway audit job #%d ran for %s without creating a gateway task and was recovered by the server.", jobID, ShortDuration(noTaskDur)),
+				recoverable: true,
+			}
+			flagged = true
+		case status != "queued":
+			rep.active++
+		}
+		if flagged {
+			rep.flagged = append(rep.flagged, w)
+			if w.recoverable {
+				rep.recoverable = append(rep.recoverable, w)
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return rep, err
+	}
+	_ = rows.Close()
+
+	waitQuery := `SELECT count(*), coalesce(min(created_at), 0) FROM runner_jobs WHERE state = 'queued' AND kind = ? AND cli = ?`
+	waitArgs := []any{JobAudit, GatewayCLI}
+	if ownerFilter > 0 {
+		waitQuery += ` AND owner_id = ?`
+		waitArgs = append(waitArgs, ownerFilter)
+	}
+	var oldestMS int64
+	if err := s.db.R.QueryRowContext(ctx, waitQuery, waitArgs...).Scan(&rep.waiting, &oldestMS); err != nil {
+		return rep, err
+	}
+	if rep.waiting > 0 && oldestMS > 0 && nowMS > oldestMS {
+		rep.oldestWait = time.Duration(nowMS-oldestMS) * time.Millisecond
+	}
+	return rep, nil
+}
+
+// doctorGatewayAudits is a strictly read-only CI doctor check that surfaces
+// wedged gateway audit slots, sustained gateway unreachability, and stalled
+// gateway audit backlogs (WP-2362).
+func (s *Service) doctorGatewayAudits(ctx context.Context, actor *Actor, now time.Time) ([]CIFinding, error) {
+	if actor == nil || actor.User == nil {
+		return nil, nil
+	}
+	ownerFilter := actor.User.ID
+	if actor.IsAdmin() {
+		ownerFilter = 0
+	}
+	rep, err := s.inspectGatewayAudits(ctx, ownerFilter, now)
+	if err != nil {
+		return nil, err
+	}
+	stalledBacklog := rep.waiting > 0 && rep.oldestWait >= gatewayDoctorWaitStall && (rep.active == 0 || !rep.bpUntil.IsZero() || len(rep.flagged) > 0)
+	sustainedErrs := rep.globalErrs >= gatewayWarnErrThreshold
+	if len(rep.flagged) == 0 && !stalledBacklog && !sustainedErrs {
+		return nil, nil
+	}
+	level := "warn"
+	if (rep.waiting > 0 && (len(rep.flagged) > 0 || stalledBacklog)) || sustainedErrs {
+		level = "problem"
+	}
+	var titleParts []string
+	if len(rep.flagged) > 0 {
+		titleParts = append(titleParts, fmt.Sprintf("%d wedged gateway audit job%s", len(rep.flagged), kernel.PluralS(len(rep.flagged))))
+	}
+	if sustainedErrs {
+		titleParts = append(titleParts, fmt.Sprintf("%d gateway errors in 10m", rep.globalErrs))
+	}
+	if rep.waiting > 0 {
+		titleParts = append(titleParts, fmt.Sprintf("%d waiting (oldest %s)", rep.waiting, ShortDuration(rep.oldestWait)))
+	}
+	title := "Gateway audit queue unhealthy: " + strings.Join(titleParts, ", ")
+
+	var details []string
+	details = append(details, fmt.Sprintf("Active gateway slots: %d/%d (%d total running, %d queued).", rep.active, rep.limit, rep.totalRunning, rep.waiting))
+	for i, w := range rep.flagged {
+		if i >= 5 {
+			details = append(details, fmt.Sprintf("...and %d more wedged gateway job(s).", len(rep.flagged)-i))
+			break
+		}
+		if w.auditID > 0 {
+			details = append(details, fmt.Sprintf("Audit #%d (job #%d): %s", w.auditID, w.jobID, w.why))
+		} else {
+			details = append(details, fmt.Sprintf("Job #%d: %s", w.jobID, w.why))
+		}
+	}
+	if sustainedErrs {
+		details = append(details, fmt.Sprintf("Gateway reachability: %d errors in the last 10m (last: %s).", rep.globalErrs, cmp(rep.lastErr, "unknown")))
+	}
+	if !rep.bpUntil.IsZero() {
+		details = append(details, fmt.Sprintf("Gateway backpressure (%s) active until %s.", cmp(rep.bpKind, "busy"), rep.bpUntil.UTC().Format("15:04 UTC")))
+	}
+	return []CIFinding{{
+		Level:  level,
+		Kind:   "gateway_audit_stalled",
+		Title:  title,
+		Detail: strings.Join(details, " "),
+		Next:   "wp server problems; wp audit ls",
+		key:    "gateway_audit_stalled",
+	}}, nil
+}
+
+// checkGatewayAuditHealth runs on CheckAudits's minute clock: detects wedged
+// gateway audit slots and sustained gateway unreachability, logs structured
+// WARN records so Waypoint surfaces a visible server Problem, and self-heals
+// genuinely wedged jobs by cancelling their remote gateway task and failing
+// the runner job so settleAudit fails over or requeues cleanly (WP-2362).
+func (s *Service) checkGatewayAuditHealth(ctx context.Context) {
+	now := s.now()
+	if s.gwHealth.takeExpiredBackpressure(now) {
+		s.kickRunners()
+	}
+	rep, err := s.inspectGatewayAudits(ctx, 0, now)
+	if err != nil {
+		s.log.WarnContext(ctx, "gateway audit health check failed", "err", err)
+		return
+	}
+	if rep.globalErrs >= gatewayWarnErrThreshold {
+		s.log.WarnContext(ctx, "gateway audit: sustained gateway errors",
+			"errors_10m", rep.globalErrs,
+			"last_err", rep.lastErr,
+			"waiting", rep.waiting,
+			"backpressure_kind", rep.bpKind)
+	}
+	stalledQueue := len(rep.recoverable) > 0 || (rep.waiting > 0 && (len(rep.flagged) > 0 || (rep.oldestWait >= gatewayDoctorWaitStall && rep.active == 0)))
+	if stalledQueue {
+		sample := make([]string, 0, min(len(rep.flagged), 5))
+		for i, w := range rep.flagged {
+			if i >= 5 {
+				break
+			}
+			if w.auditID > 0 {
+				sample = append(sample, fmt.Sprintf("#%d(%s)", w.auditID, w.errKind))
+			} else {
+				sample = append(sample, fmt.Sprintf("job:%d(%s)", w.jobID, w.errKind))
+			}
+		}
+		s.log.WarnContext(ctx, "gateway audit queue stalled",
+			"active", rep.active,
+			"limit", rep.limit,
+			"total_running", rep.totalRunning,
+			"wedged", len(rep.flagged),
+			"recoverable", len(rep.recoverable),
+			"waiting", rep.waiting,
+			"oldest_wait", ShortDuration(rep.oldestWait),
+			"sample", strings.Join(sample, ","))
+	}
+	recovered := 0
+	for _, w := range rep.recoverable {
+		s.cancelGatewayTaskForJob(ctx, w.jobID)
+		resMap := map[string]any{
+			"cli":           GatewayCLI,
+			"gateway_error": w.errKind,
+			"recovered_by":  "server",
+		}
+		if w.taskID != "" {
+			resMap["gateway_task"] = w.taskID
+		}
+		resJSON, _ := json.Marshal(resMap)
+		if err := s.write(ctx, SystemActor(), func(t *tx) error {
+			return t.finishRunnerJob(ctx, w.jobID, "failed", nil, resJSON, w.why)
+		}); err != nil {
+			s.log.WarnContext(ctx, "gateway audit: recover wedged job", "job", w.jobID, "audit", w.auditID, "err", err)
+			continue
+		}
+		recovered++
+		s.log.WarnContext(ctx, "gateway audit: recovered wedged job",
+			"job", w.jobID,
+			"audit", w.auditID,
+			"task", w.taskID,
+			"kind", w.errKind,
+			"why", w.why)
+	}
+	if recovered > 0 {
+		s.kickRunners()
+	}
 }

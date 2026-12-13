@@ -922,18 +922,98 @@ func TestGatewayAuditStallCancelsPromptly(t *testing.T) {
 		})
 	}
 
-	t.Run("no bound waits in the queue", func(t *testing.T) {
-		o, _, cancels := runCase(t, &fakeRelay{starts: []any{queued}, polls: times(300, queued)}, 0)
-		if o.State != "done" || cancels != 0 {
-			t.Fatalf("outcome=%+v cancels=%d", o, cancels)
+	t.Run("no explicit bound still enforces default queue max", func(t *testing.T) {
+		base := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+		relay := &fakeRelay{starts: []any{queued}, polls: []any{queued}}
+		relay.serve(t)
+		work := t.TempDir()
+		if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("one\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run := newRun(10 * time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		p := newTestProc(t)
+		p.now = func() time.Time {
+			_, asked, _ := relay.counts()
+			return base.Add(time.Duration(asked) * 5 * time.Minute)
+		}
+		if err := os.MkdirAll(p.cacheDir(), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		o := p.execGatewayAudit(ctx, run, agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 0}, work, nil, map[string]any{"cli": gatewayCLI})
+		res, _ := o.Result.(map[string]any)
+		_, _, cancels := relay.counts()
+		if o.State != "failed" || res["gateway_error"] != "queued_too_long" || cancels != 1 {
+			t.Fatalf("expected default queue max to cancel stuck queued task: outcome=%+v res=%v cancels=%d", o, res, cancels)
 		}
 	})
 
-	t.Run("running past the bound with no tokens counted yet", func(t *testing.T) {
+	t.Run("running past queue bound with no tokens counted yet succeeds within stall max", func(t *testing.T) {
 		running := gatewayTaskView{ID: "task_r", Status: "running"}
 		o, _, cancels := runCase(t, &fakeRelay{starts: []any{running}, polls: times(300, running)}, 1)
 		if o.State != "done" || cancels != 0 {
 			t.Fatalf("outcome=%+v cancels=%d", o, cancels)
+		}
+	})
+}
+
+// WP-2362: running gateway tasks with zero progress past gatewayRunStallMax
+// cancel cleanly as "stalled", while slow tasks below the threshold or tasks
+// showing token/model progress succeed cleanly.
+func TestGatewayAuditRunningStallDetection(t *testing.T) {
+	quickGatewayPolls(t)
+	runWithClock := func(t *testing.T, relay *fakeRelay, step time.Duration) (outcome, map[string]any, int) {
+		t.Helper()
+		base := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+		relay.serve(t)
+		work := t.TempDir()
+		if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("one\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run := newRun(30 * time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		p := newTestProc(t)
+		p.now = func() time.Time {
+			_, asked, _ := relay.counts()
+			return base.Add(time.Duration(asked) * step)
+		}
+		if err := os.MkdirAll(p.cacheDir(), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		o := p.execGatewayAudit(ctx, run, agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200}, work, nil, map[string]any{"cli": gatewayCLI})
+		res, _ := o.Result.(map[string]any)
+		_, _, cancels := relay.counts()
+		return o, res, cancels
+	}
+
+	t.Run("slow single-turn task below stall max succeeds", func(t *testing.T) {
+		running := gatewayTaskView{ID: "task_slow", Status: "running"}
+		// 6 polls * 10m = 60m < 90m gatewayRunStallMax -> must NOT be killed.
+		polls := []any{running, running, running, running, running, running, gatewayTaskView{ID: "task_slow", Status: "succeeded", Model: "m/slow", Text: "Clean."}}
+		o, _, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: polls}, 10*time.Minute)
+		if o.State != "done" || cancels != 0 {
+			t.Fatalf("slow task should succeed: outcome=%+v cancels=%d", o, cancels)
+		}
+	})
+
+	t.Run("frozen running task past stall max cancels as stalled", func(t *testing.T) {
+		running := gatewayTaskView{ID: "task_wedged", Status: "running", InputTokens: 500, OutputTokens: 100}
+		o, res, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: []any{running}}, 15*time.Minute)
+		if o.State != "failed" || res["gateway_error"] != "stalled" || cancels != 1 || !strings.Contains(o.Error, "no progress") {
+			t.Fatalf("wedged running task should cancel as stalled: outcome=%+v res=%v cancels=%d", o, res, cancels)
+		}
+	})
+
+	t.Run("token progress resets running stall timer", func(t *testing.T) {
+		r1 := gatewayTaskView{ID: "task_prog", Status: "running", InputTokens: 100}
+		r2 := gatewayTaskView{ID: "task_prog", Status: "running", InputTokens: 5000, OutputTokens: 800}
+		// 4 polls * 15m = 60m at r1, then token growth to r2 resets timer, 4 more polls = 120m total, then succeeds.
+		polls := []any{r1, r1, r1, r1, r2, r2, r2, r2, gatewayTaskView{ID: "task_prog", Status: "succeeded", Model: "m/ok", Text: "Clean."}}
+		o, _, cancels := runWithClock(t, &fakeRelay{starts: []any{r1}, polls: polls}, 15*time.Minute)
+		if o.State != "done" || cancels != 0 {
+			t.Fatalf("progressing task should succeed: outcome=%+v cancels=%d", o, cancels)
 		}
 	})
 }
@@ -995,13 +1075,13 @@ func TestGatewayAuditFailsFastOnRepeatedPoll502AndUnknown(t *testing.T) {
 		}
 	})
 
-	t.Run("unknown without unreachable error_kind resets prior 502 streak and keeps polling", func(t *testing.T) {
+	t.Run("unknown without unreachable error_kind resets consecutive 502 streak within window budget", func(t *testing.T) {
 		var polls []any
-		for range gatewayPollMaxMisses - 1 {
+		for range gatewayPollMaxMisses / 2 {
 			polls = append(polls, http.StatusBadGateway)
 		}
 		polls = append(polls, gatewayTaskView{ID: "task_502", Status: "unknown"})
-		for range gatewayPollMaxMisses - 1 {
+		for range gatewayPollMaxMisses / 2 {
 			polls = append(polls, http.StatusBadGateway)
 		}
 		polls = append(polls, gatewayTaskView{ID: "task_502", Status: "succeeded", Model: "m/x", Text: "Clean."})
@@ -1011,7 +1091,23 @@ func TestGatewayAuditFailsFastOnRepeatedPoll502AndUnknown(t *testing.T) {
 		}
 	})
 
-	t.Run("transient 502 burst resets on known status and succeeds", func(t *testing.T) {
+	t.Run("transient 502 blip recovers on known status and succeeds", func(t *testing.T) {
+		var polls []any
+		for range gatewayPollMaxMisses / 2 {
+			polls = append(polls, http.StatusBadGateway)
+		}
+		polls = append(polls, gatewayTaskView{ID: "task_502", Status: "running"})
+		for range gatewayPollMaxMisses / 2 {
+			polls = append(polls, gatewayTaskView{ID: "task_502", Status: "unknown", ErrorKind: "unreachable"})
+		}
+		polls = append(polls, gatewayTaskView{ID: "task_502", Status: "succeeded", Model: "m/x", Text: "Clean."})
+		o, _, _, cancels := runCase(t, &fakeRelay{starts: []any{taken}, polls: polls}, nil)
+		if o.State != "done" || cancels != 0 {
+			t.Fatalf("outcome=%+v cancels=%d", o, cancels)
+		}
+	})
+
+	t.Run("flapping 502s with occasional 200 fail fast on sliding window cap", func(t *testing.T) {
 		var polls []any
 		for range gatewayPollMaxMisses - 1 {
 			polls = append(polls, http.StatusBadGateway)
@@ -1021,9 +1117,30 @@ func TestGatewayAuditFailsFastOnRepeatedPoll502AndUnknown(t *testing.T) {
 			polls = append(polls, gatewayTaskView{ID: "task_502", Status: "unknown", ErrorKind: "unreachable"})
 		}
 		polls = append(polls, gatewayTaskView{ID: "task_502", Status: "succeeded", Model: "m/x", Text: "Clean."})
-		o, _, _, cancels := runCase(t, &fakeRelay{starts: []any{taken}, polls: polls}, nil)
-		if o.State != "done" || cancels != 0 {
-			t.Fatalf("outcome=%+v cancels=%d", o, cancels)
+		o, res, asked, cancels := runCase(t, &fakeRelay{starts: []any{taken}, polls: polls}, nil)
+		if o.State != "failed" || res["gateway_error"] != "unreachable" || cancels != 1 || asked != gatewayPollWindowMaxMisses+1 {
+			t.Fatalf("flapping should fail fast on window cap: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
+		}
+	})
+
+	t.Run("slow flapping 502s fail fast on sliding window duration cap", func(t *testing.T) {
+		base := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+		var polls []any
+		for range 4 {
+			polls = append(polls, http.StatusBadGateway, http.StatusBadGateway, gatewayTaskView{ID: "task_502", Status: "running"})
+		}
+		polls = append(polls, gatewayTaskView{ID: "task_502", Status: "succeeded", Model: "m/x", Text: "Clean."})
+		relay := &fakeRelay{starts: []any{taken}, polls: polls}
+		clock := func() time.Time {
+			_, asked, _ := relay.counts()
+			// Each poll advances 2m so consecutive misses stay at 2 (< 3) while
+			// cumulative unreachable duration crosses gatewayPollWindowFailAfter (8m)
+			// on the 6th unreachable poll (within 15m window).
+			return base.Add(time.Duration(asked) * 2 * time.Minute)
+		}
+		o, res, _, cancels := runCase(t, relay, clock)
+		if o.State != "failed" || res["gateway_error"] != "unreachable" || cancels != 1 {
+			t.Fatalf("slow flapping should fail fast: outcome=%+v res=%v cancels=%d", o, res, cancels)
 		}
 	})
 }

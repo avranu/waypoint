@@ -1021,11 +1021,11 @@ const jobFeatureColJ = `CASE WHEN j.kind = '` + JobSession + `' AND coalesce(jso
 func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []string) ([]int64, error) {
 	const page = 100
 	var ids []int64
-	inGateway, err := s.gatewayRunning(ctx)
+	gwState, err := s.gatewaySlotState(ctx)
 	if err != nil {
 		return nil, err
 	}
-	gatewayFull, prepFull := inGateway >= GatewayTasksInFlight, inGateway >= GatewayTasksInFlight-prepAgentReserve
+	gatewayFull, prepFull := gwState.gatewayFull(), gwState.prepFull()
 	for after := int64(0); len(ids) < 10; {
 		rows, err := s.db.R.QueryContext(ctx, q, r.Owner.ID, r.ID, JobAudit, auditSource, after, page)
 		if err != nil {

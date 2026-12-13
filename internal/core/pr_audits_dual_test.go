@@ -1441,8 +1441,11 @@ func TestFirstHeadDualAuditsLocalFallbackSecondGatewayAndNotCouncilTargeted(t *t
 		}
 		c1 := be.takeAudit(box)
 		c2 := be.takeAudit(box)
-		if agentJobOf(t, c1).GatewayQueueMax != 0 || agentJobOf(t, c2).GatewayQueueMax != 0 {
-			t.Fatalf("council-targeted gateway audits should not advertise local claude fallback via GatewayQueueMax")
+		// WP-2362: every gateway audit enforces GatewayQueueMax regardless of
+		// local fallback eligibility; council-targeted audits still must not
+		// fall back to unpinned claude/sonnet on failure (verified below).
+		if agentJobOf(t, c1).GatewayQueueMax != int64(gatewayQueueMax/time.Second) || agentJobOf(t, c2).GatewayQueueMax != int64(gatewayQueueMax/time.Second) {
+			t.Fatalf("council-targeted gateway audits missing bounded GatewayQueueMax: c1=%+v c2=%+v", agentJobOf(t, c1), agentJobOf(t, c2))
 		}
 		// Failing with gateway_error must NOT append unpinned claude/sonnet.
 		if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, c1.ID, RunnerFinish{State: "failed", Result: []byte(`{"gateway_error":"server"}`), Error: "upstream 502"}); err != nil {

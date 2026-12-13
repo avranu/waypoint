@@ -39,23 +39,26 @@ var restartJobWait = 20 * time.Second
 // Unexported helperRun fields (dropWhy, rereadLeads) are only used for logs
 // emitted before checkpointing and need not be persisted.
 type gatewayCheckpoint struct {
-	Job         claimedJob      `json:"job"`
-	Lane        string          `json:"lane,omitempty"`
-	BareDir     string          `json:"bare_dir"`
-	BaseSHA     string          `json:"base_sha"`
-	DiffFrom    string          `json:"diff_from,omitempty"`
-	WorkDir     string          `json:"work_dir"`
-	Changed     []string        `json:"changed,omitempty"`
-	Prompt      string          `json:"prompt"`
-	Result      map[string]any  `json:"result"`
-	View        gatewayTaskView `json:"view"`
-	Sent        int             `json:"sent"`
-	QueuedSince time.Time       `json:"queued_since,omitzero"`
-	StartedAt   time.Time       `json:"started_at"`
-	LogOffset   int64           `json:"log_offset"`
-	HelperRuns  []helperRun     `json:"helper_runs,omitempty"`
-	PanelLeads  []panelLead     `json:"panel_leads,omitempty"`
-	SavedAt     time.Time       `json:"saved_at"`
+	Job               claimedJob      `json:"job"`
+	Lane              string          `json:"lane,omitempty"`
+	BareDir           string          `json:"bare_dir"`
+	BaseSHA           string          `json:"base_sha"`
+	DiffFrom          string          `json:"diff_from,omitempty"`
+	WorkDir           string          `json:"work_dir"`
+	Changed           []string        `json:"changed,omitempty"`
+	Prompt            string          `json:"prompt"`
+	Result            map[string]any  `json:"result"`
+	View              gatewayTaskView `json:"view"`
+	Sent              int             `json:"sent"`
+	QueuedSince       time.Time       `json:"queued_since,omitzero"`
+	RunningProgressAt time.Time       `json:"running_progress_at,omitzero"`
+	LastTokens        int64           `json:"last_tokens,omitempty"`
+	LastModel         string          `json:"last_model,omitempty"`
+	StartedAt         time.Time       `json:"started_at"`
+	LogOffset         int64           `json:"log_offset"`
+	HelperRuns        []helperRun     `json:"helper_runs,omitempty"`
+	PanelLeads        []panelLead     `json:"panel_leads,omitempty"`
+	SavedAt           time.Time       `json:"saved_at"`
 }
 
 // handoffPath keys the checkpoint file by both server URL hash and runner ID
@@ -497,18 +500,21 @@ func (p *runnerProc) execResumedGatewayAudit(ctx context.Context, run *jobRun, c
 	}
 	view := cp.View
 	st := &gatewayPollState{
-		hx:          hx,
-		bare:        cp.BareDir,
-		baseSHA:     cp.BaseSHA,
-		diffFrom:    cp.DiffFrom,
-		work:        work,
-		changed:     slices.Clone(cp.Changed),
-		prompt:      cp.Prompt,
-		result:      res,
-		view:        &view,
-		sent:        cp.Sent,
-		queuedSince: cp.QueuedSince,
-		startedAt:   startedAt,
+		hx:                hx,
+		bare:              cp.BareDir,
+		baseSHA:           cp.BaseSHA,
+		diffFrom:          cp.DiffFrom,
+		work:              work,
+		changed:           slices.Clone(cp.Changed),
+		prompt:            cp.Prompt,
+		result:            res,
+		view:              &view,
+		sent:              cp.Sent,
+		queuedSince:       cp.QueuedSince,
+		runningProgressAt: cp.RunningProgressAt,
+		lastTokens:        cp.LastTokens,
+		lastModel:         cp.LastModel,
+		startedAt:         startedAt,
 	}
 	out := p.runGatewayPoll(tctx, run, in, st)
 	if out.handoff {

@@ -1,9 +1,12 @@
 package core
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -524,5 +527,138 @@ func TestCIDoctorStrandedAuditsBudgetMiss(t *testing.T) {
 	}
 	if !slices.ContainsFunc(d.Missing, func(m string) bool { return strings.Contains(m, "the stranded pre-PR audits") }) {
 		t.Fatalf("missing = %q, want 'the stranded pre-PR audits'", d.Missing)
+	}
+}
+
+type captureWarnHandler struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (h *captureWarnHandler) Enabled(_ context.Context, lvl slog.Level) bool {
+	return lvl >= slog.LevelWarn
+}
+func (h *captureWarnHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	h.msgs = append(h.msgs, r.Message)
+	h.mu.Unlock()
+	return nil
+}
+func (h *captureWarnHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *captureWarnHandler) WithGroup(string) slog.Handler      { return h }
+
+// WP-2362: CIDoctor surfaces wedged gateway audits and backlog as read-only
+// problem findings, and CheckAudits logs structured WARN problems and
+// auto-recovers wedged gateway jobs (cancelling remote tasks and failing the
+// runner jobs so settleAudit fails over or requeues cleanly) while leaving
+// healthy running gateway audits untouched.
+func TestCIDoctorGatewayAuditsAndAutoRecovery(t *testing.T) {
+	if !ciNotifyKinds["gateway_audit_stalled"] {
+		t.Fatal("gateway_audit_stalled must be in ciNotifyKinds")
+	}
+
+	ae := newAgentEnv(t)
+	gw := taskGateway(t, ae.s)
+	capLog := &captureWarnHandler{}
+	ae.s.log = slog.New(capLog)
+	box := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude"}}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+	})
+
+	now := ae.clockNow()
+	// Create 4 gateway audits:
+	//  1. wedged queued at gateway for 30m (recoverable)
+	//  2. wedged running with no progress for 110m (recoverable)
+	//  3. healthy running for 45m with fresh poll (must NOT be recovered)
+	//  4. waiting in runner_jobs queue behind them
+	var audits []*CodeAudit
+	for range 4 {
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"gateway"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		audits = append(audits, a)
+	}
+	ae.work()
+	c1 := ae.takeOn(box)
+	c2 := ae.takeOn(box)
+	c3 := ae.takeOn(box)
+	// Leave audit 4's job queued in runner_jobs (backdated 25m).
+	if _, err := ae.s.db.W.Exec(`UPDATE runner_jobs SET created_at = ? WHERE state = 'queued' AND cli = ?`, now.Add(-25*time.Minute).UnixMilli(), GatewayCLI); err != nil {
+		t.Fatal(err)
+	}
+	v1 := ae.startTask(c1.ID) // status: queued
+	v2 := ae.startTask(c2.ID)
+	v3 := ae.startTask(c3.ID)
+	// Set gateway_tasks timestamps/states directly to simulate ages.
+	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'queued', created_at = ?, polled_at = ? WHERE task_id = ?`,
+		now.Add(-30*time.Minute).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), v1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'running', created_at = ?, polled_at = ?, grew_at = 0 WHERE task_id = ?`,
+		now.Add(-110*time.Minute).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), v2.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'running', created_at = ?, polled_at = ?, grew_at = 0 WHERE task_id = ?`,
+		now.Add(-45*time.Minute).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), v3.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Read-only doctor check must flag the 2 wedged jobs + waiting backlog as "problem" without mutating state.
+	findings, err := ae.s.doctorGatewayAudits(ae.ctx, ae.admin, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 1 || findings[0].Kind != "gateway_audit_stalled" || findings[0].Level != "problem" {
+		t.Fatalf("doctorGatewayAudits = %+v, want 1 problem gateway_audit_stalled", findings)
+	}
+	if !strings.Contains(findings[0].Title, "2 wedged gateway audit jobs") || !strings.Contains(findings[0].Title, "1 waiting") {
+		t.Errorf("unexpected doctor title: %q", findings[0].Title)
+	}
+	// Verify read-only: jobs 1 and 2 are still running before CheckAudits.
+	for _, jid := range []int64{c1.ID, c2.ID} {
+		var st string
+		if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, jid).Scan(&st); err != nil || st != "running" {
+			t.Fatalf("doctorGatewayAudits mutated job %d state = %q (%v)", jid, st, err)
+		}
+	}
+
+	// 2. CheckAudits logs structured WARN problems and self-heals the 2 wedged jobs while keeping job 3 healthy.
+	ae.s.CheckAudits(ae.ctx)
+	ae.work()
+
+	capLog.mu.Lock()
+	warnMsgs := slices.Clone(capLog.msgs)
+	capLog.mu.Unlock()
+	if !slices.Contains(warnMsgs, "gateway audit queue stalled") {
+		t.Errorf("expected WARN 'gateway audit queue stalled', got %v", warnMsgs)
+	}
+	if !slices.Contains(warnMsgs, "gateway audit: recovered wedged job") {
+		t.Errorf("expected WARN 'gateway audit: recovered wedged job', got %v", warnMsgs)
+	}
+
+	// Remote CancelTask called for wedged tasks v1 and v2, NOT healthy task v3.
+	gw.mu.Lock()
+	cancels := slices.Clone(gw.cancels)
+	gw.mu.Unlock()
+	if !slices.Contains(cancels, v1.ID) || !slices.Contains(cancels, v2.ID) || slices.Contains(cancels, v3.ID) {
+		t.Errorf("remote cancels = %v, want %s and %s (not %s)", cancels, v1.ID, v2.ID, v3.ID)
+	}
+
+	// Jobs 1 and 2 failed (and audit 1 requeued with backoff cleanly); job 3 still running!
+	for _, jid := range []int64{c1.ID, c2.ID} {
+		var st string
+		if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, jid).Scan(&st); err != nil || st != "failed" {
+			t.Errorf("wedged job %d state = %q, want failed (%v)", jid, st, err)
+		}
+	}
+	var j3State string
+	if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, c3.ID).Scan(&j3State); err != nil || j3State != "running" {
+		t.Errorf("healthy job %d state = %q, want running (%v)", c3.ID, j3State, err)
+	}
+	// Audit 1 (queued_too_long -> busy) should have been requeued cleanly by settleAudit.
+	if a1 := ae.audit(audits[0].ID); a1.Status != AuditQueued || a1.RetryAt == nil {
+		t.Errorf("recovered queued_too_long audit #1 = %s retry=%v, want queued with backoff", a1.Status, a1.RetryAt)
 	}
 }

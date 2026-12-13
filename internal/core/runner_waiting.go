@@ -12,12 +12,13 @@ import (
 // RequestLaneSlots, MessageLaneSlots and GatewayLaneSlots are how many jobs
 // of LaneRequest, LaneMessage and LaneGateway a runner runs at once, each
 // beside its other jobs (the runner's requestSlots, messageSlots and
-// gatewaySlots). One runner may run as many audits through the gateway as
-// the gateway takes from all of them.
+// gatewaySlots). A gateway job mostly waits on remote HTTP polls, so a single
+// runner can hold up to GatewayLaneSlots concurrently while server-side active
+// slot accounting and gateway backpressure bound real gateway execution (WP-2362).
 const (
 	RequestLaneSlots = 2
 	MessageLaneSlots = 8
-	GatewayLaneSlots = GatewayTasksInFlight
+	GatewayLaneSlots = 16
 )
 
 // LightLaneSlots is the most reviews and audits a runner with FeatureLightLane
@@ -96,13 +97,21 @@ func (s *Service) queuedWhy(ctx context.Context, j *RunnerJobInfo) string {
 		return "Waiting for one of your runners to come online."
 	}
 	if j.needs.cli == GatewayCLI {
-		n, err := s.gatewayRunning(ctx)
+		st, err := s.gatewaySlotState(ctx)
 		switch {
 		case err != nil:
-		case n >= GatewayTasksInFlight:
-			return fmt.Sprintf("The gateway runs %d of Waypoint's audits at once and %d are running; a runner takes this one when one ends.", GatewayTasksInFlight, n)
-		case j.needs.source == prepAgentSource && n >= GatewayTasksInFlight-prepAgentReserve:
-			return fmt.Sprintf("A prep trial leaves the gateway's last %d task places to audits and %d audits are running; a runner takes it when one ends.", prepAgentReserve, n)
+		case st.backpressure:
+			why := st.backpressureKind
+			if why == "" {
+				why = "busy"
+			}
+			return fmt.Sprintf("The gateway asked to wait (%s) until %s; a runner takes this one then.", why, st.backpressureUntil.UTC().Format("15:04 UTC"))
+		case st.active >= st.limit:
+			return fmt.Sprintf("The gateway runs %d of Waypoint's audits at once and %d are running; a runner takes this one when one ends.", st.limit, st.active)
+		case st.total >= st.maxTotal:
+			return fmt.Sprintf("The gateway lane holds %d active and %d queued/unreachable tasks (ceiling %d); a runner takes this one when one frees.", st.active, st.total-st.active, st.maxTotal)
+		case j.needs.source == prepAgentSource && st.active >= st.limit-prepAgentReserve:
+			return fmt.Sprintf("A prep trial leaves the gateway's last %d task places to audits and %d audits are running; a runner takes it when one ends.", prepAgentReserve, st.active)
 		}
 	}
 	var busy []string
