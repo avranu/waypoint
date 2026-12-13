@@ -532,6 +532,153 @@ func (s *Store) FailStage(ctx context.Context, actor *kernel.Actor, st StageRun,
 	return updated, err
 }
 
+// FallbackStage atomically marks st as fallback (guarded by expectedStates),
+// skips intermediate pending stages (or all remaining pending stages when
+// nextShipStage is nil), activates nextShipStage as working when provided,
+// keeps structured_decisions.outcome empty so shipping later records
+// OutcomeShipped, and emits EvStageUpdated (WP-2353).
+func (s *Store) FallbackStage(ctx context.Context, actor *kernel.Actor, st StageRun, nextShipStage *StageRun, reason string, addRounds, addFindings int, expectedStates ...string) (bool, error) {
+	ref := st.Reflexion
+	if ref == nil {
+		ref = []ReflexionEntry{}
+	}
+	refJSON, err := json.Marshal(ref)
+	if err != nil {
+		return false, err
+	}
+	var nextRefJSON []byte
+	if nextShipStage != nil {
+		nextRef := nextShipStage.Reflexion
+		if nextRef == nil {
+			nextRef = []ReflexionEntry{}
+		}
+		nextRefJSON, err = json.Marshal(nextRef)
+		if err != nil {
+			return false, err
+		}
+	}
+	now := s.k.NowMS()
+	trimmedReason := strings.TrimSpace(reason)
+	updated := false
+	err = s.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		if len(expectedStates) > 0 {
+			var curState string
+			if err := t.QueryRowContext(ctx, `SELECT state FROM structured_stage_runs WHERE id = ?`, st.ID).Scan(&curState); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return nil
+				}
+				return err
+			}
+			matched := false
+			for _, es := range expectedStates {
+				if curState == es {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return nil
+			}
+		}
+		res, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+			state = ?, last_summary = ?, reflexion_json = ?, finished_at = coalesce(finished_at, ?), updated_at = ?
+			WHERE id = ?`, StateFallback, trimmedReason, string(refJSON), now, now, st.ID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		if nextShipStage != nil {
+			var nextCur string
+			if err := t.QueryRowContext(ctx, `SELECT state FROM structured_stage_runs WHERE id = ?`, nextShipStage.ID).Scan(&nextCur); err != nil {
+				return err
+			}
+			if nextCur != StatePending {
+				return kernel.Invalid("next stage %q changed state concurrently", nextShipStage.StageName)
+			}
+			if st.DecisionID != nil {
+				if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+					state = ?, finished_at = coalesce(finished_at, ?), updated_at = ?
+					WHERE issue_id = ? AND decision_id = ? AND state = ? AND stage_index > ? AND stage_index < ?`,
+					StateSkipped, now, now, st.IssueID, *st.DecisionID, StatePending, st.StageIndex, nextShipStage.StageIndex); err != nil {
+					return err
+				}
+			} else {
+				if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+					state = ?, finished_at = coalesce(finished_at, ?), updated_at = ?
+					WHERE issue_id = ? AND decision_id IS NULL AND state = ? AND stage_index > ? AND stage_index < ?`,
+					StateSkipped, now, now, st.IssueID, StatePending, st.StageIndex, nextShipStage.StageIndex); err != nil {
+					return err
+				}
+			}
+			startedMS := any(now)
+			if nextShipStage.StartedAt != nil {
+				startedMS = nextShipStage.StartedAt.UnixMilli()
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+				state = ?, repo = ?, branch = ?, worktree = ?, artifact_ref = ?,
+				reflexion_json = ?, session_id = ?, started_at = ?, updated_at = ?
+				WHERE id = ? AND state = ?`,
+				StateWorking, NormalizeRepo(nextShipStage.Repo), strings.TrimSpace(nextShipStage.Branch), strings.TrimSpace(nextShipStage.Worktree),
+				strings.TrimSpace(nextShipStage.ArtifactRef), string(nextRefJSON), nextShipStage.SessionID, startedMS, now, nextShipStage.ID, StatePending); err != nil {
+				return err
+			}
+			t.Emit(&kernel.Event{
+				Kind:      EvStageUpdated,
+				ProjectID: nextShipStage.ProjectID,
+				IssueID:   nextShipStage.IssueID,
+				Field:     "working",
+				New:       StateWorking,
+				Data:      map[string]any{"stage_id": nextShipStage.StageID, "stage_run_id": nextShipStage.ID},
+			})
+		} else {
+			if st.DecisionID != nil {
+				if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+					state = ?, finished_at = coalesce(finished_at, ?), updated_at = ?
+					WHERE issue_id = ? AND decision_id = ? AND state = ? AND stage_index > ?`,
+					StateSkipped, now, now, st.IssueID, *st.DecisionID, StatePending, st.StageIndex); err != nil {
+					return err
+				}
+			} else {
+				if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+					state = ?, finished_at = coalesce(finished_at, ?), updated_at = ?
+					WHERE issue_id = ? AND decision_id IS NULL AND state = ? AND stage_index > ?`,
+					StateSkipped, now, now, st.IssueID, StatePending, st.StageIndex); err != nil {
+					return err
+				}
+			}
+		}
+		if st.DecisionID != nil && *st.DecisionID > 0 {
+			if err := updateDecisionOutcomeTx(ctx, t, *st.DecisionID, "", addRounds, addFindings, now); err != nil {
+				return err
+			}
+		}
+		t.Emit(&kernel.Event{
+			Kind:      EvStageUpdated,
+			ProjectID: st.ProjectID,
+			IssueID:   st.IssueID,
+			Field:     "fallback",
+			New:       StateFallback,
+			Data:      map[string]any{"stage_id": st.StageID, "stage_run_id": st.ID, "review_round": st.ReviewRound, "reason": trimmedReason},
+		})
+		updated = true
+		return nil
+	})
+	return updated, err
+}
+
+// CountAutoRecoveredBatches counts distinct structured workflow batches on
+// issueID that were autonomously archived on stale failed-stage reclaim (WP-2353).
+func (s *Store) CountAutoRecoveredBatches(ctx context.Context, issueID int64) (int, error) {
+	var count int
+	err := s.k.DB.R.QueryRowContext(ctx, `SELECT count(DISTINCT coalesce(decision_id, -id))
+		FROM structured_stage_runs
+		WHERE issue_id = ? AND state = ? AND last_summary LIKE ?`,
+		issueID, StateAborted, AutoRecoveredStageReasonPrefix+"%").Scan(&count)
+	return count, err
+}
+
 func timePtrMS(t *time.Time) any {
 	if t == nil {
 		return nil
@@ -858,12 +1005,12 @@ func (s *Store) AbortStages(ctx context.Context, actor *kernel.Actor, projectID,
 		var rows *sql.Rows
 		if latestDec.Valid {
 			rows, err = t.QueryContext(ctx, `SELECT id, decision_id, audit_id, state FROM structured_stage_runs
-				WHERE issue_id = ? AND decision_id = ? AND state IN (?, ?, ?, ?, ?, ?)`,
-				issueID, latestDec.Int64, StatePending, StateWorking, StateReviewing, StateRevising, StateFailed, StateSkipped)
+				WHERE issue_id = ? AND decision_id = ? AND state IN (?, ?, ?, ?, ?, ?, ?)`,
+				issueID, latestDec.Int64, StatePending, StateWorking, StateReviewing, StateRevising, StateFailed, StateSkipped, StateFallback)
 		} else {
 			rows, err = t.QueryContext(ctx, `SELECT id, decision_id, audit_id, state FROM structured_stage_runs
-				WHERE issue_id = ? AND decision_id IS NULL AND state IN (?, ?, ?, ?, ?, ?)`,
-				issueID, StatePending, StateWorking, StateReviewing, StateRevising, StateFailed, StateSkipped)
+				WHERE issue_id = ? AND decision_id IS NULL AND state IN (?, ?, ?, ?, ?, ?, ?)`,
+				issueID, StatePending, StateWorking, StateReviewing, StateRevising, StateFailed, StateSkipped, StateFallback)
 		}
 		if err != nil {
 			return err
