@@ -68,3 +68,4 @@ CREATE INDEX IF NOT EXISTS agent_sessions_open_cwd
 -- created them so SessionHook binds step, session, and open run on the first
 -- prompt without waiting for a sweep or relying on branch/clock matching.
 ALTER TABLE typed_prompts ADD COLUMN step_id INTEGER REFERENCES autopilot_steps(id) ON DELETE SET NULL;
+CREATE INDEX typed_prompts_step ON typed_prompts(step_id, kind) WHERE step_id IS NOT NULL;
