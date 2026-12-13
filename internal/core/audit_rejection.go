@@ -258,13 +258,16 @@ func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort 
 // a session with no model recorded (WP-2335). For Claude Code a model reaches
 // the session's row only from the SessionStart that makes it or a model
 // switch (applySessionHook): the CLI header WP-2228 added is not read for
-// claude (EnsureCLISessionWithModel), and the T3 Code threads autopilot
-// started had none. Waypoint chose the model: it is in the input of the
+// claude (EnsureCLISessionWithModel), and the rows of the T3 Code threads
+// autopilot started had none. Why is not established (WP-2344): their
+// SessionStart may carry no model, or an earlier hook may have made the row,
+// after which a SessionStart's model is not taken. Waypoint chose the model: it is in the input of the
 // step's start job, found by the job's kind and source because the step's
 // job_id moves on to later jobs that carry no model. Only a step that starts
 // a session of its own (session_id NULL) has a start job; a step that moves a
 // finished session on, and may restart it and name the new one, has none and
-// ranks nothing.
+// ranks nothing. The step's state is not asked: what the thread was started
+// as does not change with how the step went.
 // requested_model in the session's snapshots is not used: it is what the
 // session's own hook read from the claude process's arguments, and nothing
 // shows a T3 thread's process is given one.

@@ -112,6 +112,10 @@ func TestExecAutopilotStartT3(t *testing.T) {
 	if !ok || res.Outcome != "started" || res.Via != "t3" {
 		t.Fatalf("result = %+v, want Outcome=started Via=t3", out.Result)
 	}
+	// The branch is how the server finds the thread's session (WP-2334).
+	if res.Branch != "autopilot-wp-2241" {
+		t.Errorf("result branch = %q, want the branch the start made", res.Branch)
+	}
 	if !slices.Contains(nextEnv, "WAYPOINT_PRESTART=1") {
 		t.Errorf("wp next env missing WAYPOINT_PRESTART=1: %v", nextEnv)
 	}

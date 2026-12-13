@@ -116,7 +116,6 @@ const bindT3BranchSQL = `UPDATE autopilot_steps SET next_session = (
 			SELECT x.id FROM agent_sessions x
 			WHERE x.user_id = autopilot_steps.user_id AND x.branch = autopilot_steps.next_branch AND x.ended_at IS NULL
 			  AND x.started_at >= autopilot_steps.created_at
-			  AND (x.issue_id IS NULL OR x.issue_id = autopilot_steps.next_issue)
 			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id)
 			ORDER BY x.id LIMIT 1),
 			next_session_at = coalesce(next_session_at, updated_at)
@@ -125,17 +124,23 @@ const bindT3BranchSQL = `UPDATE autopilot_steps SET next_session = (
 // bindOwnSessions fills in the session of a start whose session Waypoint
 // hadn't heard of when its job finished: the first run on its task since, or
 // (for prestarted T3 sessions) the first worktree session that consumed an
-// autopilot kickoff prompt in the project since the step began.
+// autopilot kickoff prompt in the project since the step began, or the
+// session on the branch a T3 start reported.
 // Without it the session would stop counting against the limit after that run.
-// Only a session that began after the step, in a worktree as autopilot's do,
-// can be it: a person's session already running never is.
+// Only a session that began after the step can be it: a person's session
+// already running never is. The first two also need a worktree, as
+// autopilot's tmux sessions have; a T3 thread's hooks report none, so the
+// third rests on the start's own branch instead.
+// A start that reported its branch is not bound by a run: its session is the
+// one on that branch, and another session's run on the task would take the
+// step from it (audit 4251.1).
 func (s *Service) bindOwnSessions(ctx context.Context, userID, projectID, now int64) error {
 	since := now - (24 * time.Hour).Milliseconds()
 	if _, err := s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET next_session = (SELECT r.session_id FROM agent_runs r JOIN agent_sessions x ON x.id = r.session_id
 			WHERE r.issue_id = autopilot_steps.next_issue AND x.user_id = autopilot_steps.user_id AND x.worktree = 1
 			  AND x.started_at >= autopilot_steps.created_at AND r.started_at >= autopilot_steps.created_at ORDER BY r.started_at, r.id LIMIT 1),
 			next_session_at = coalesce(next_session_at, updated_at)
-		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_issue IS NOT NULL AND updated_at > ?`,
+		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_branch = '' AND next_issue IS NOT NULL AND updated_at > ?`,
 		userID, projectID, StepStarted, since); err != nil {
 		return err
 	}

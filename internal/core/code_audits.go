@@ -3901,7 +3901,11 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 	if decidedAgent == "" && asAgent {
 		decidedAgent = actor.CreditAgent()
 	}
-	var rankedByStart [][]any
+	type rankedLine struct {
+		ref   findingRef
+		attrs []any
+	}
+	var rankedByStart []rankedLine
 	err := s.write(ctx, actor, func(t *tx) error {
 		// Expand linked multi-model council findings bidirectionally BEFORE
 		// weighRejections and refuseMarkAfterCheck so the strongest finder in a
@@ -3967,7 +3971,7 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 			rankedByStart = rankedByStart[:0]
 			for r, rec := range records {
 				if rec.fromStart {
-					rankedByStart = append(rankedByStart, []any{"session", actor.Session, "finding", fmt.Sprintf("%d.%d", r.audit, r.n), "model", rec.model, "verdict", rec.strength})
+					rankedByStart = append(rankedByStart, rankedLine{r, []any{"session", actor.Session, "finding", fmt.Sprintf("%d.%d", r.audit, r.n), "model", rec.model, "verdict", rec.strength}})
 				}
 			}
 		}
@@ -4024,8 +4028,14 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 	if err != nil {
 		return nil, err
 	}
+	slices.SortFunc(rankedByStart, func(a, b rankedLine) int {
+		if a.ref.audit != b.ref.audit {
+			return int(a.ref.audit - b.ref.audit)
+		}
+		return a.ref.n - b.ref.n
+	})
 	for _, line := range rankedByStart {
-		s.log.InfoContext(ctx, "rejection ranked by its autopilot start", line...)
+		s.log.InfoContext(ctx, "rejection ranked by its autopilot start", line.attrs...)
 	}
 	var out []CodeAuditFinding
 	for id := range audits {

@@ -13,7 +13,8 @@ import (
 // was refused as "doesn't know which model". For Claude Code a model reaches
 // the row only from the SessionStart that makes it or a model switch
 // (applySessionHook; the CLI header WP-2228 added is not read for claude,
-// EnsureCLISessionWithModel), and the T3 threads' rows got none. Waypoint
+// EnsureCLISessionWithModel), and the T3 threads' rows got none (why is not
+// established, WP-2344). Waypoint
 // chose the model: it is in the autopilot start job's input, which the step
 // bound to the session (next_session) points at.
 
@@ -506,5 +507,107 @@ func TestRolledBackRejectionIsNotLoggedAsRanked(t *testing.T) {
 	}
 	if f := re.finding(1); f.DecidedStrength != "" {
 		t.Fatalf("finding 1 kept a verdict: %q", f.DecidedStrength)
+	}
+}
+
+// A start that reported its branch is bound by that branch only. Another
+// worktree session of the user that takes a run on the step's task must not
+// take the step first, or the T3 session is never named and stays refused
+// (audit 4251.1).
+func TestRunOfAnotherSessionDoesNotTakeABranchStartsStep(t *testing.T) {
+	re := newRejectionEnv(t, "claude/haiku")
+	actor := re.session("", "")
+	re.launchedAs(actor.Session, "t3/claudeAgent/claude-opus-5-5", false)
+	var project int64
+	var key string
+	if err := re.s.db.R.QueryRow(`SELECT id, key FROM projects LIMIT 1`).Scan(&project, &key); err != nil {
+		t.Fatal(err)
+	}
+	task, err := re.s.CreateIssue(re.ctx, re.admin, IssueInput{Project: key, Title: "The task autopilot started"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	re.exec(`UPDATE autopilot_steps SET next_session = NULL, next_session_at = NULL, next_branch = 'autopilot-xxx-381', next_issue = ?, project_id = ? WHERE id = 1`, task.ID, project)
+	other := re.session("claude-opus-5-5", "")
+	re.exec(`UPDATE agent_sessions SET worktree = 1 WHERE id = ?`, other.Session)
+	re.exec(`INSERT INTO agent_runs(issue_id, agent, user_id, started_at, session_id) VALUES (?, 'claude', ?, 5, ?)`, task.ID, re.admin.User.ID, other.Session)
+	// The other session's run is there before the T3 session's first hook.
+	if err := re.s.bindOwnSessions(re.ctx, re.admin.User.ID, project, 10); err != nil {
+		t.Fatal(err)
+	}
+	re.exec(`UPDATE agent_sessions SET branch = 'autopilot-xxx-381' WHERE id = ?`, actor.Session)
+	if err := re.s.bindOwnSessions(re.ctx, re.admin.User.ID, project, 10); err != nil {
+		t.Fatal(err)
+	}
+	var next int64
+	if err := re.s.db.R.QueryRow(`SELECT coalesce(next_session, 0) FROM autopilot_steps WHERE id = 1`).Scan(&next); err != nil {
+		t.Fatal(err)
+	}
+	if next != actor.Session {
+		t.Fatalf("step names session %d, want the T3 session %d (the other is %d)", next, actor.Session, other.Session)
+	}
+	if err := re.reject(actor, 1, "a.go:1 holds the lock"); err != nil {
+		t.Fatalf("the T3 session on the start's branch: %v", err)
+	}
+}
+
+// What the thread was started as does not change with how its step went: a
+// step that later stopped or failed still names the session it started, and
+// ranks it (audit 4251.13).
+func TestLaunchModelDoesNotDependOnTheStepsLaterState(t *testing.T) {
+	for _, state := range []string{StepStopped, StepFailed, StepWaiting} {
+		re := newRejectionEnv(t, "claude/haiku")
+		actor := re.session("", "")
+		re.launchedAs(actor.Session, "t3/claudeAgent/claude-opus-5-5", true)
+		re.exec(`UPDATE autopilot_steps SET state = ? WHERE id = 1`, state)
+		if err := re.reject(actor, 1, "a.go:1 holds the lock"); err != nil {
+			t.Fatalf("step %s: %v", state, err)
+		}
+	}
+}
+
+// The sweep keeps only the kickoff, and only while a step names its session:
+// another kind of used-up prompt of that session goes, and so does the
+// kickoff once no step names the session (audit 4251.12).
+func TestTypedPromptSweepKeepsOnlyTheKickoffOfASessionAStepNames(t *testing.T) {
+	re := newRejectionEnv(t, "claude/haiku")
+	actor := re.session("", "")
+	re.launchedAs(actor.Session, "t3/claudeAgent/claude-opus-5-5", true)
+	re.exec(`INSERT INTO typed_prompts(session_id, hash, kind, created_at, expires_at, consumed_at) VALUES (?, 'r', ?, 1, 9, 2)`, actor.Session, TypedReview)
+	count := func(kind string) (n int) {
+		t.Helper()
+		if err := re.s.db.R.QueryRow(`SELECT count(*) FROM typed_prompts WHERE session_id = ? AND kind = ?`, actor.Session, kind).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	re.s.sweepTypedPrompts(re.ctx)
+	if k, r := count(TypedKickoff), count(TypedReview); k != 1 || r != 0 {
+		t.Fatalf("while the step names the session: %d kickoffs, %d review prompts; want 1 and 0", k, r)
+	}
+	re.exec(`UPDATE autopilot_steps SET next_session = NULL WHERE id = 1`)
+	re.s.sweepTypedPrompts(re.ctx)
+	if k := count(TypedKickoff); k != 0 {
+		t.Fatalf("%d kickoffs left once no step names the session", k)
+	}
+}
+
+// Several findings ranked by the start in one call are logged in finding
+// order, not the map's (audit 4251.19).
+func TestRankedByStartLinesAreLoggedInFindingOrder(t *testing.T) {
+	re := newRejectionEnv(t, "claude/haiku")
+	actor := re.session("", "")
+	re.launchedAs(actor.Session, "t3/claudeAgent/claude-opus-5-5", true)
+	for range 8 {
+		logs := &lockedBuf{}
+		re.s.log = slog.New(slog.NewTextHandler(logs, nil))
+		if _, err := re.s.MarkAuditFindings(re.ctx, actor, MarkFindings{IDs: []string{re.id(3), re.id(1), re.id(2)}, State: "rejected", Note: "wrong", Evidence: "a.go:1 holds the lock"}); err != nil {
+			t.Fatal(err)
+		}
+		out := logs.String()
+		one, two, three := strings.Index(out, "finding="+re.id(1)), strings.Index(out, "finding="+re.id(2)), strings.Index(out, "finding="+re.id(3))
+		if one < 0 || one > two || two > three {
+			t.Fatalf("lines for findings 1, 2, 3 at %d, %d, %d:\n%s", one, two, three, out)
+		}
 	}
 }
