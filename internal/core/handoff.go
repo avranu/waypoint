@@ -301,14 +301,14 @@ const UnboundStartHold = 6 * time.Hour
 // latest, its start was reported under UnboundStartHold ago, and no session
 // is bound to it. The hold ends at once when the task leaves In Progress (a
 // person moved it back, released or deferred it), when a run on it ends
-// after the start (one that merely expired doesn't count: its session may
+// after the start (one that merely expired, paused or timed out doesn't count: its session may
 // still be at work), or when a session's open run is on the task (the
 // liveness guards decide from then on). Its one argument is
 // now - UnboundStartHold, in ms.
 const unboundStartHeldSQL = `st.state = 'started' AND st.session_id IS NULL AND st.next_session IS NULL
 	AND st.updated_at > ?
 	AND EXISTS (SELECT 1 FROM issues hi JOIN statuses hs ON hs.id = hi.status_id WHERE hi.id = st.next_issue AND hs.category = 'in_progress')
-	AND NOT EXISTS (SELECT 1 FROM agent_runs hr WHERE hr.issue_id = st.next_issue AND hr.ended_at >= st.updated_at AND hr.outcome != 'expired')
+	AND NOT EXISTS (SELECT 1 FROM agent_runs hr WHERE hr.issue_id = st.next_issue AND hr.ended_at >= st.updated_at AND hr.outcome NOT IN ('expired', 'paused', 'timeout'))
 	AND NOT EXISTS (SELECT 1 FROM agent_runs hb WHERE hb.issue_id = st.next_issue AND hb.ended_at IS NULL AND hb.session_id IS NOT NULL)
 	AND NOT EXISTS (SELECT 1 FROM autopilot_steps later WHERE later.next_issue = st.next_issue AND later.id > st.id)`
 
