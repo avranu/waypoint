@@ -369,6 +369,9 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 			id, hcli = envID, envCLI
 		}
 	}
+	if id == "" && detectHarness(os.Getenv) == "claude" {
+		id = strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID"))
+	}
 	if id == "" && cwd != "" {
 		c.stateMu.Lock()
 		id = c.state.sessionIn(cwd)
@@ -390,11 +393,11 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 		if cwd != "" {
 			req.Header.Set("X-Waypoint-Cwd", cwd)
 		}
-		if m, eff := c.harnessModelEffort(hcli, id); m != "" {
-			req.Header.Set("X-Waypoint-Model", m)
-			if eff != "" {
-				req.Header.Set("X-Waypoint-Effort", eff)
-			}
+	}
+	if m, eff := c.harnessModelEffort(cmpStr(hcli, "claude"), id); m != "" {
+		req.Header.Set("X-Waypoint-Model", m)
+		if eff != "" {
+			req.Header.Set("X-Waypoint-Effort", eff)
 		}
 	}
 	req.Header.Set("X-Waypoint-Machine", cmpStr(os.Getenv("WAYPOINT_MACHINE"), machineName()))
@@ -628,22 +631,23 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		}
 	}
 	ev.PermissionMode, ev.Effort = in.PermissionMode, in.effortLevel()
-	if !isClaude && (in.HookEventName == "SessionStart" || in.HookEventName == "UserPromptSubmit" || in.HookEventName == "Stop") {
-		if in.Model == "" {
+	hookModel := in.Model
+	if in.HookEventName == "SessionStart" || in.HookEventName == "UserPromptSubmit" || in.HookEventName == "Stop" {
+		if hookModel == "" {
 			if m, eff := harnessSessionModel(cliName, in.SessionID, in.TranscriptPath); m != "" {
-				in.Model = m
+				hookModel = m
 				if ev.Effort == "" && eff != "" {
 					ev.Effort = eff
 				}
 			}
 		}
-		if ev.Effort == "" && in.Model != "" {
-			ev.Effort = strength.Parse(in.Model, "").Effort
+		if ev.Effort == "" && hookModel != "" {
+			ev.Effort = strength.Parse(hookModel, "").Effort
 		}
 	}
 	switch in.HookEventName {
 	case "SessionStart":
-		ev.Model, ev.Source = in.Model, in.Source
+		ev.Model, ev.Source = hookModel, in.Source
 		ev.SpawnedBy = strings.TrimSpace(os.Getenv("WAYPOINT_FOLLOWUP"))
 		if in.Source != "compact" {
 			ev.Checkouts = hookCheckouts(in.Cwd, nil)
@@ -652,8 +656,8 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		rememberSession(c, in)
 		c.autoUpdateInBackground()
 	case "UserPromptSubmit":
-		if !isClaude && in.Model != "" {
-			ev.Model = in.Model
+		if hookModel != "" {
+			ev.Model = hookModel
 		}
 		prompt := in.Prompt
 		p := strings.TrimSpace(prompt)
@@ -725,8 +729,8 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			return harness.Reply{}, nil
 		}
 	case "Stop":
-		if !isClaude && in.Model != "" {
-			ev.Model = in.Model
+		if hookModel != "" {
+			ev.Model = hookModel
 		}
 		ev.LastMessage, ev.StopHookActive = in.LastMessage, in.StopHookActive
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType

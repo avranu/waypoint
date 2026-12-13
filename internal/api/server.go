@@ -440,6 +440,11 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 					strings.TrimSpace(r.Header.Get("X-Waypoint-Effort")))
 			} else {
 				a.Session = s.svc.SessionForHeader(r.Context(), a.User.ID, sid, machine)
+				if a.Session != 0 && a.IsAgent() && r.Method != http.MethodGet && r.Method != http.MethodHead && !hookPath {
+					if hdrModel, hdrEffort := strings.TrimSpace(r.Header.Get("X-Waypoint-Model")), strings.TrimSpace(r.Header.Get("X-Waypoint-Effort")); hdrModel != "" || hdrEffort != "" {
+						s.svc.ObserveSessionHeaderModel(r.Context(), a, a.Session, sid, machine, hdrModel, hdrEffort)
+					}
+				}
 			}
 			if a.Session == 0 && r.Method != http.MethodGet && r.Method != http.MethodHead && !hookPath {
 				if n := noteFrom(r); n != nil {

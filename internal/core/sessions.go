@@ -575,6 +575,100 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 	return id
 }
 
+// ObserveSessionHeaderModel records a session's model and effort reported in
+// X-Waypoint-Model / X-Waypoint-Effort headers for an already-registered
+// session (such as a Claude Code session whose SessionStart omitted model,
+// WP-2335). Unlike EnsureCLISessionWithModel, it never creates a session row;
+// it enforces the same first-claim-or-downgrade and Stop model_unknown-lock
+// rules (WP-2036, WP-2228).
+func (s *Service) ObserveSessionHeaderModel(ctx context.Context, actor *Actor, sessionID int64, cliID, machine, model, effort string) {
+	if actor == nil || actor.User == nil || actor.User.ID == 0 || !actor.IsAgent() || sessionID == 0 {
+		return
+	}
+	model = strings.TrimSpace(model)
+	if len(model) > 100 || strings.EqualFold(model, "auto") {
+		model = ""
+	}
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if !slices.Contains(strength.Efforts, effort) {
+		effort = ""
+	}
+	if effort == "" && model != "" {
+		effort = strength.Parse(model, "").Effort
+	}
+	if model == "" && effort == "" {
+		return
+	}
+	key := fmt.Sprintf("%d|%s|%s", actor.User.ID, strings.TrimSpace(machine), strings.TrimSpace(cliID))
+	now := s.now()
+	s.sessCache.mu.Lock()
+	e, ok := s.sessCache.m[key]
+	s.sessCache.mu.Unlock()
+	if ok && e.id == sessionID && now.Before(e.until) && (model == "" || model == e.model || model == e.reqModel) && (effort == "" || effort == e.effort || effort == e.reqEffort) {
+		return
+	}
+	var recordedModel, recordedEffort string
+	at := now.UnixMilli()
+	err := s.write(ctx, actor, func(t *tx) error {
+		var existingCLI, existingModel, existingState string
+		var existingEnded sql.NullInt64
+		if err := t.QueryRowContext(ctx, `SELECT cli, model, state, ended_at FROM agent_sessions WHERE id = ? AND user_id = ?`, sessionID, actor.User.ID).Scan(&existingCLI, &existingModel, &existingState, &existingEnded); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		recordedModel = existingModel
+		obsModel := false
+		if model != "" && model != existingModel {
+			allow := false
+			if existingModel == "" {
+				if existingState != SessionEnded && !existingEnded.Valid {
+					locked, err := modelUnknownLocked(ctx, t, sessionID)
+					if err != nil {
+						return err
+					}
+					allow = !locked
+				}
+			} else {
+				allow = weakerRejecter(currentVersion(strength.Parse(model, "")), currentVersion(strength.Parse(existingModel, "")))
+			}
+			if allow {
+				if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET model = ? WHERE id = ?`, model, sessionID); err != nil {
+					return err
+				}
+				recordedModel = model
+				obsModel = true
+			}
+		}
+		src := "cli:" + cmp(strings.TrimSpace(existingCLI), "claude")
+		if obsModel {
+			if err := s.observeValue(ctx, t, sessionID, at, "model", recordedModel, src, map[string]string{}); err != nil {
+				return err
+			}
+		}
+		if effort != "" && (obsModel || model == "" || model == existingModel) {
+			if err := s.observeValue(ctx, t, sessionID, at, "effort", effort, src, nil); err != nil {
+				return err
+			}
+			recordedEffort = effort
+		}
+		return nil
+	})
+	if err != nil {
+		s.log.WarnContext(ctx, "observe session header model failed", "session", sessionID, "err", err)
+		return
+	}
+	s.sessCache.mu.Lock()
+	if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
+		s.sessCache.m = map[string]sessionCacheEntry{}
+	}
+	prev := s.sessCache.m[key]
+	ensured := prev.id == sessionID && prev.ensured
+	s.sessCache.m[key] = sessionCacheEntry{id: sessionID, model: recordedModel, effort: recordedEffort, reqModel: model, reqEffort: effort, until: now.Add(5 * time.Minute), ensured: ensured}
+	s.sessCache.mu.Unlock()
+}
+
 type sessionCache struct {
 	mu sync.Mutex
 	m  map[string]sessionCacheEntry
@@ -1497,33 +1591,42 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		sets, args = append(sets, "root = ?"), append(args, root)
 	}
 	// Only a brand-new session's SessionStart, a downgrade to a weaker model,
-	// PostModelSwitch, or the first model observed on a non-Claude harness
-	// (Antigravity, Gemini CLI, Codex — whose SessionStart may omit model or
-	// report "auto" before the first prompt/turn, and whose CLI headers may
-	// have registered the session before its SessionStart arrived) before any
-	// Stop without a model may update agent_sessions.model (WP-2036, WP-2228).
-	// EnsureCLISessionWithModel holds header models to the same rule. Upgrades,
-	// a SessionStart after a Stop created an empty-model row, and replayed
-	// upgrades cannot overwrite it.
+	// PostModelSwitch, or the first model observed on an active session whose
+	// SessionStart omitted model or reported "auto" (including T3 Code's
+	// Claude Agent SDK sessions and non-Claude harnesses) before any Stop
+	// without a model may update agent_sessions.model (WP-2036, WP-2228,
+	// WP-2335). EnsureCLISessionWithModel and ObserveSessionHeaderModel hold
+	// header models to the same rule. Upgrades, a hook after a Stop created
+	// an empty-model row (model_unknown), and replayed upgrades cannot
+	// overwrite it.
 	//
 	// Only Claude Code sends PostModelSwitch, so on another harness it is a
 	// bare claim (bareSwitch), held to the rule CLI headers follow: the first
 	// model unless the session stopped without one, after that only a
-	// downgrade.
+	// downgrade. Even on Claude Code, PostModelSwitch cannot fill an empty
+	// row that stopped without a model.
 	if evModel := strings.TrimSpace(ev.Model); evModel != "" && !strings.EqualFold(evModel, "auto") && len(evModel) <= 100 && evModel != x.Model {
 		allowModel := false
 		nonClaude := x.CLI != "" && x.CLI != "claude"
 		bareSwitch := ev.Event == "PostModelSwitch" && nonClaude
-		claim := ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || bareSwitch
+		claim := ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || ev.Event == "Stop" || bareSwitch
 		switch {
 		case ev.Event == "PostModelSwitch" && !nonClaude:
-			allowModel = true
+			if x.Model != "" {
+				allowModel = true
+			} else if created || x.stored == SessionWorking {
+				locked, err := modelUnknownLocked(ctx, t, x.ID)
+				if err != nil {
+					return nil, false, err
+				}
+				allowModel = !locked
+			}
 		case ev.Event == "SessionStart" && created:
 			allowModel = true
 		case claim && x.Model != "" &&
 			weakerRejecter(currentVersion(strength.Parse(evModel, "")), currentVersion(strength.Parse(x.Model, ""))):
 			allowModel = true
-		case x.Model == "" && nonClaude && (bareSwitch || (claim || (ev.Event == "Stop" && !created)) && x.stored == SessionWorking):
+		case x.Model == "" && (bareSwitch || ((ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !created)) && x.stored == SessionWorking)):
 			locked, err := modelUnknownLocked(ctx, t, x.ID)
 			if err != nil {
 				return nil, false, err

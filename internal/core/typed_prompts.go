@@ -450,18 +450,10 @@ func markKindGuess(n string) string {
 const HookOutboxMaxAge = 24 * time.Hour
 
 // sweepTypedPrompts removes records that expired unused, and those used up
-// longer ago than a hook's resend window. A used-up kickoff stays while an
-// autopilot step names its session: it is the only record that the session
-// is the one the step started, which ranks the session's rejections when it
-// reported no model (autopilotLaunchModels, WP-2335). That is a row for each
-// session autopilot started. It goes with the session (the row cascades), or
-// at the next sweep once no step's next_session names the session; a step
-// that finished, failed or stopped still names it and keeps the row.
+// longer ago than a hook's resend window.
 func (s *Service) sweepTypedPrompts(ctx context.Context) {
 	now := s.nowMS()
-	if _, err := s.writeRows(ctx, `DELETE FROM typed_prompts WHERE (consumed_at IS NULL AND expires_at <= ?)
-		OR (consumed_at <= ? AND NOT (kind = ? AND EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.next_session = typed_prompts.session_id)))`,
-		now, now-HookOutboxMaxAge.Milliseconds(), TypedKickoff); err != nil {
+	if _, err := s.writeRows(ctx, `DELETE FROM typed_prompts WHERE (consumed_at IS NULL AND expires_at <= ?) OR consumed_at <= ?`, now, now-HookOutboxMaxAge.Milliseconds()); err != nil {
 		s.log.WarnContext(ctx, "typed prompts sweep", "err", err)
 	}
 }

@@ -26,7 +26,6 @@ const (
 // model and effort it ran as, and how that compared with the finder.
 type rejectionRecord struct {
 	model, effort, strength string
-	fromStart               bool // the model is the session's autopilot start's, not one it reported
 }
 
 // modelUnknownRefusal is the refusal of a rejection by a session whose model
@@ -254,135 +253,19 @@ func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort 
 	return strings.TrimSpace(in.Model), strings.TrimSpace(in.Effort), nil
 }
 
-// autopilotLaunchModels are the models autopilot started the session with, for
-// a session with no model recorded (WP-2335). For Claude Code a model reaches
-// the session's row only from the SessionStart that makes it or a model
-// switch (applySessionHook): the CLI header WP-2228 added is not read for
-// claude (EnsureCLISessionWithModel), and the rows of the T3 Code threads
-// autopilot started had none. Why is not established (WP-2344): their
-// SessionStart may carry no model, or an earlier hook may have made the row,
-// after which a SessionStart's model is not taken. Waypoint chose the model: it is in the input of the
-// step's start job, found by the job's kind and source because the step's
-// job_id moves on to later jobs that carry no model. Only a step that starts
-// a session of its own (session_id NULL) has a start job; a step that moves a
-// finished session on, and may restart it and name the new one, has none and
-// ranks nothing. The step's state is not asked: what the thread was started
-// as does not change with how the step went.
-// requested_model in the session's snapshots is not used: it is what the
-// session's own hook read from the claude process's arguments, and nothing
-// shows a T3 thread's process is given one.
-//
-// A step counts only when it names the session (next_session, set for such
-// a step by its start's result and by bindOwnSessions) and something the
-// start made ties the two: the session consumed a kickoff prompt no earlier
-// than the step began (typed_prompts records no step, so this is as close as
-// it gets; sweepTypedPrompts keeps that record while a step names the
-// session), or it began no earlier than the step on the branch the T3 start
-// created (WP-2334). bindOwnSessions also binds by a run on the step's task,
-// which any session that takes the task could cause, so that alone is not
-// enough. The branch and the kickoff are reported by the session's own wp, as
-// its model would be (neither is attested, WP-2246), so this is no weaker
-// than a model the session reports.
-//
-// Only Claude Code is ranked this way, by a start that ran Claude Code:
-// another harness reports its own model (WP-2228) and is locked as
-// model-unknown when it doesn't, and a Claude name started through one (as
-// t3/antigravity/claude-opus-5-5) says less about what the thread runs.
-// Whether the thread ran the model its start named is checked against its
-// transcript (transcriptModels): without one read, the session is not ranked.
-//
-// Every qualifying start's model is returned, for the caller to take the
-// weakest as it does with the models a session reports. None when no step
-// qualifies or one of them has no concrete model, whichever is read first; a
-// start whose input can't be read is an error.
-func autopilotLaunchModels(ctx context.Context, q queryer, sessionID int64) ([]string, error) {
-	fail := func(err error) ([]string, error) {
-		return nil, fmt.Errorf("autopilot launch model of session %d: %w", sessionID, err)
-	}
-	rows, err := q.QueryContext(ctx, `SELECT j.id, j.input FROM autopilot_steps st
-		JOIN runner_jobs j ON j.source = ? AND j.source_id = st.id AND j.kind = ?
-		WHERE st.next_session = ? AND st.session_id IS NULL
-		  AND EXISTS (SELECT 1 FROM agent_sessions c WHERE c.id = st.next_session AND c.cli IN ('', 'claude'))
-		  AND (EXISTS (SELECT 1 FROM typed_prompts tp WHERE tp.session_id = st.next_session AND tp.kind = ? AND tp.consumed_at >= st.created_at)
-		    OR st.next_branch != '' AND EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = st.next_session AND x.branch = st.next_branch AND x.started_at >= st.created_at))
-		ORDER BY j.id`,
-		autopilotSource, JobAutopilotStart, sessionID, TypedKickoff)
-	if err != nil {
-		return fail(err)
-	}
-	defer func() { _ = rows.Close() }()
-	var models []string
-	vague := false
-	for rows.Next() {
-		var job int64
-		var input string
-		if err := rows.Scan(&job, &input); err != nil {
-			return fail(err)
-		}
-		var in struct{ Model string }
-		if err := json.Unmarshal([]byte(input), &in); err != nil {
-			return nil, fmt.Errorf("autopilot start job %d's input: %w", job, err)
-		}
-		// No model (ParseAutopilotModel("") is the default, not this job's), a
-		// name that no longer parses (a provider since removed), the tmux
-		// default, which names no model, or a start through another harness:
-		// the session's model is not known.
-		spec, err := ParseAutopilotModel(in.Model)
-		if strings.TrimSpace(in.Model) == "" || err != nil || spec.Model == "" || spec.CLI != "claude" {
-			vague = true
-			continue
-		}
-		models = append(models, spec.Model)
-	}
-	if err := rows.Err(); err != nil {
-		return fail(err)
-	}
-	if vague {
-		return nil, nil
-	}
-	return models, nil
-}
-
-// transcriptModels are the models the session's own calls ran with, as its
-// transcript recorded them (fact_model_calls); a sub-agent's calls are left
-// out. None until the transcript has been read. A session its autopilot start
-// would rank is ranked only once there are some, as the weakest of them and
-// the start's: the start says what was asked for, the transcript what ran, so
-// a thread that ran a weaker model than it was started with is ranked as that
-// one, and one whose transcript Waypoint has not read is not ranked.
-func transcriptModels(ctx context.Context, q queryer, sessionID int64) ([]string, error) {
-	rows, err := q.QueryContext(ctx, `SELECT DISTINCT f.model FROM agent_sessions x
-		JOIN fact_model_calls f ON f.session = x.cli_id AND f.user_id = x.user_id AND f.machine = x.machine
-		WHERE x.id = ? AND f.sidechain = 0 AND f.model IS NOT NULL AND f.model NOT IN ('', '<synthetic>') ORDER BY f.model`, sessionID)
-	if err != nil {
-		return nil, fmt.Errorf("transcript models of session %d: %w", sessionID, err)
-	}
-	defer func() { _ = rows.Close() }()
-	var models []string
-	for rows.Next() {
-		var m string
-		if err := rows.Scan(&m); err != nil {
-			return nil, err
-		}
-		models = append(models, m)
-	}
-	return models, rows.Err()
-}
-
 // rejecterModel is the model and effort the actor runs as: a runner job's own
 // input (direct or via agent_sessions.spawned_by_job), else the weakest model
 // and effort recorded for the session across agent_sessions, session_observed
-// and session_snapshots so a session cannot spoof a stronger model via hooks
-// before rejecting findings (WP-2036). fromStart says the model is none of
-// those but the one autopilot started the session with (autopilotLaunchModels),
-// as its transcript bears out (transcriptModels).
-func rejecterModel(ctx context.Context, q queryer, actor *Actor) (m strength.Model, fromStart bool, err error) {
+// and (once a model has been established in those) session_snapshots so a
+// session cannot spoof a stronger model via hooks or unvalidated snapshots
+// before rejecting findings (WP-2036, WP-2335).
+func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model, error) {
 	var model, effort string
 	if actor.RunnerJob != 0 {
 		var err error
 		model, effort, err = runnerJobModel(ctx, q, actor.RunnerJob)
 		if err != nil {
-			return strength.Model{}, false, err
+			return strength.Model{}, err
 		}
 	}
 	if actor.Session != 0 {
@@ -390,12 +273,12 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (m strength.Mod
 		var spawnedBy sql.NullInt64
 		err := q.QueryRowContext(ctx, `SELECT model, spawned_by_job FROM agent_sessions WHERE id = ?`, actor.Session).Scan(&sessModel, &spawnedBy)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return strength.Model{}, false, err
+			return strength.Model{}, err
 		}
 		if spawnedBy.Valid && spawnedBy.Int64 != 0 && (model == "" || effort == "") {
 			jm, je, err := runnerJobModel(ctx, q, spawnedBy.Int64)
 			if err != nil {
-				return strength.Model{}, false, err
+				return strength.Model{}, err
 			}
 			if model == "" {
 				model = jm
@@ -406,10 +289,10 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (m strength.Mod
 		}
 		locked := false
 		if model == "" {
-			// A non-Claude session that stopped before any model was known
-			// stays unknown, whatever was claimed for it later (WP-2228).
+			// A session that stopped before any model was known stays unknown,
+			// whatever was claimed for it later (WP-2228, WP-2335).
 			if locked, err = found(q.QueryRowContext(ctx, `SELECT 1 FROM session_observed WHERE session_id = ? AND kind = 'model_unknown' LIMIT 1`, actor.Session)); err != nil {
-				return strength.Model{}, false, err
+				return strength.Model{}, err
 			}
 		}
 		if model == "" && !locked {
@@ -417,17 +300,15 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (m strength.Mod
 			if m := strings.TrimSpace(sessModel); m != "" {
 				candidates = append(candidates, m)
 			}
-			rows, err := q.QueryContext(ctx, `SELECT value FROM session_observed WHERE session_id = ? AND kind = 'model' AND value != ''
-				UNION ALL
-				SELECT model FROM session_snapshots WHERE session_id = ? AND model IS NOT NULL AND model != ''`, actor.Session, actor.Session)
+			rows, err := q.QueryContext(ctx, `SELECT value FROM session_observed WHERE session_id = ? AND kind = 'model' AND value != ''`, actor.Session)
 			if err != nil {
-				return strength.Model{}, false, err
+				return strength.Model{}, err
 			}
 			for rows.Next() {
 				var m string
 				if err := rows.Scan(&m); err != nil {
 					_ = rows.Close()
-					return strength.Model{}, false, err
+					return strength.Model{}, err
 				}
 				if m = strings.TrimSpace(m); m != "" {
 					candidates = append(candidates, m)
@@ -435,28 +316,33 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (m strength.Mod
 			}
 			if err := rows.Err(); err != nil {
 				_ = rows.Close()
-				return strength.Model{}, false, err
+				return strength.Model{}, err
 			}
 			_ = rows.Close()
-			if len(candidates) == 0 {
-				if candidates, err = autopilotLaunchModels(ctx, q, actor.Session); err != nil {
-					return strength.Model{}, false, err
+			// Only include session_snapshots.model once a model has been
+			// established in agent_sessions or session_observed, so an
+			// unvalidated snapshot cannot grant rejection authority to an
+			// empty-model session while a weaker snapshot still lowers rank.
+			if len(candidates) > 0 {
+				srows, err := q.QueryContext(ctx, `SELECT model FROM session_snapshots WHERE session_id = ? AND model IS NOT NULL AND model != ''`, actor.Session)
+				if err != nil {
+					return strength.Model{}, err
 				}
-				fromStart = len(candidates) > 0
-				// The start only asked for a model. What the thread's own
-				// calls ran with is in its transcript: until that has been
-				// read the model stays unknown, and then the weakest of the
-				// two counts.
-				if fromStart {
-					ran, err := transcriptModels(ctx, q, actor.Session)
-					if err != nil {
-						return strength.Model{}, false, err
+				for srows.Next() {
+					var m string
+					if err := srows.Scan(&m); err != nil {
+						_ = srows.Close()
+						return strength.Model{}, err
 					}
-					if len(ran) == 0 {
-						candidates, fromStart = nil, false
+					if m = strings.TrimSpace(m); m != "" {
+						candidates = append(candidates, m)
 					}
-					candidates = append(candidates, ran...)
 				}
+				if err := srows.Err(); err != nil {
+					_ = srows.Close()
+					return strength.Model{}, err
+				}
+				_ = srows.Close()
 			}
 			if len(candidates) > 0 {
 				weakest := currentVersion(strength.Parse(candidates[0], ""))
@@ -474,14 +360,14 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (m strength.Mod
 				UNION ALL
 				SELECT effort FROM session_snapshots WHERE session_id = ? AND effort IS NOT NULL AND effort != ''`, actor.Session, actor.Session)
 			if err != nil {
-				return strength.Model{}, false, err
+				return strength.Model{}, err
 			}
 			bestIdx := -1
 			for rows.Next() {
 				var e string
 				if err := rows.Scan(&e); err != nil {
 					_ = rows.Close()
-					return strength.Model{}, false, err
+					return strength.Model{}, err
 				}
 				e = strings.ToLower(strings.TrimSpace(e))
 				if idx := slices.Index(strength.Efforts, e); idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
@@ -491,7 +377,7 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (m strength.Mod
 			}
 			if err := rows.Err(); err != nil {
 				_ = rows.Close()
-				return strength.Model{}, false, err
+				return strength.Model{}, err
 			}
 			_ = rows.Close()
 		}
@@ -507,7 +393,7 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (m strength.Mod
 			}
 		}
 	}
-	return parsed, fromStart, nil
+	return parsed, nil
 }
 
 // auditTargetSHA returns the commit SHA an audit read (to_sha when recorded,
@@ -590,7 +476,6 @@ func (s *Service) weighFixes(ctx context.Context, q queryer, actor *Actor, refs 
 func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence string, refs []findingRef) (map[findingRef]rejectionRecord, error) {
 	out := map[findingRef]rejectionRecord{}
 	var rejecter *strength.Model
-	var rejecterFromStart bool
 	for _, r := range refs {
 		var key string
 		if err := q.QueryRowContext(ctx, `SELECT request_key FROM code_audits WHERE id = ?`, r.audit).Scan(&key); err != nil {
@@ -614,11 +499,11 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 			return nil, kernel.Invalid("rejecting a finding of a pull request you aren't working on takes evidence: wp audit mark %s rejected -m WHY --evidence \"the file and line, or the command output, that shows it\"", id)
 		}
 		if rejecter == nil {
-			m, fromStart, err := rejecterModel(ctx, q, actor)
+			m, err := rejecterModel(ctx, q, actor)
 			if err != nil {
 				return nil, err
 			}
-			rejecter, rejecterFromStart = &m, fromStart
+			rejecter = &m
 		}
 		verdict, reason := strength.Compare(*rejecter, finder)
 		if verdict == strength.Weaker {
@@ -635,12 +520,7 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 			}
 			return nil, refusal
 		}
-		if rejecterFromStart {
-			// Kept with the verdict so a rejection ranked by what autopilot
-			// started, not by what the session reported, can be told apart.
-			reason += "; the session reported no model, so this is the weakest of its autopilot start's model and the models its transcript shows"
-		}
-		out[r] = rejectionRecord{model: rejecter.Name, effort: rejecter.Effort, strength: string(verdict) + ": " + reason, fromStart: rejecterFromStart}
+		out[r] = rejectionRecord{model: rejecter.Name, effort: rejecter.Effort, strength: string(verdict) + ": " + reason}
 	}
 	return out, nil
 }

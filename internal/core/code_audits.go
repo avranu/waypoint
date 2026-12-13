@@ -3901,11 +3901,7 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 	if decidedAgent == "" && asAgent {
 		decidedAgent = actor.CreditAgent()
 	}
-	type rankedLine struct {
-		ref   findingRef
-		attrs []any
-	}
-	var rankedByStart []rankedLine
+	var refusedFindings int
 	err := s.write(ctx, actor, func(t *tx) error {
 		// Expand linked multi-model council findings bidirectionally BEFORE
 		// weighRejections and refuseMarkAfterCheck so the strongest finder in a
@@ -3960,19 +3956,8 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		if state == "rejected" && asAgent {
 			var err error
 			if records, err = weighRejections(ctx, t, actor, evidence, allRefs); err != nil {
-				if unknown := (*modelUnknownRefusal)(nil); errors.As(err, &unknown) {
-					s.log.InfoContext(ctx, "rejection refused: session's model unknown", "session", actor.Session, "agent", actor.Agent, "findings", len(allRefs))
-				}
+				refusedFindings = len(allRefs)
 				return err
-			}
-			// The start's model is Waypoint's own record, not the session's
-			// report: logged once the verdicts are kept, so such rankings can
-			// be counted (WP-2335).
-			rankedByStart = rankedByStart[:0]
-			for r, rec := range records {
-				if rec.fromStart {
-					rankedByStart = append(rankedByStart, rankedLine{r, []any{"session", actor.Session, "finding", fmt.Sprintf("%d.%d", r.audit, r.n), "model", rec.model, "verdict", rec.strength}})
-				}
 			}
 		}
 		if state == "fixed" && asAgent {
@@ -4026,16 +4011,10 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		return nil
 	})
 	if err != nil {
-		return nil, err
-	}
-	slices.SortFunc(rankedByStart, func(a, b rankedLine) int {
-		if a.ref.audit != b.ref.audit {
-			return int(a.ref.audit - b.ref.audit)
+		if unknown := (*modelUnknownRefusal)(nil); errors.As(err, &unknown) {
+			s.log.InfoContext(ctx, "rejection refused: session's model unknown", "session", actor.Session, "agent", actor.Agent, "findings", refusedFindings)
 		}
-		return a.ref.n - b.ref.n
-	})
-	for _, line := range rankedByStart {
-		s.log.InfoContext(ctx, "rejection ranked by its autopilot start", line.attrs...)
+		return nil, err
 	}
 	var out []CodeAuditFinding
 	for id := range audits {

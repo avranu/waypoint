@@ -122,17 +122,18 @@ func (s *Service) recordObserved(ctx context.Context, t *tx, actor *Actor, x *Ag
 	}
 	evModel := strings.TrimSpace(ev.Model)
 	switch ev.Event {
-	case "SessionStart", "UserPromptSubmit", "Stop":
+	case "SessionStart", "UserPromptSubmit", "Stop", "SessionEnd":
 		// Record only when touchSession accepted the model (WP-2036, WP-2228),
 		// not a replayed or spoofed event trying to overwrite an existing one.
 		if evModel != "" && evModel == x.Model {
 			if err := s.observeValue(ctx, t, x.ID, at, "model", evModel, src, map[string]string{}); err != nil {
 				return err
 			}
-		} else if ev.Event == "Stop" && x.Model == "" && x.CLI != "" && x.CLI != "claude" {
-			// Lock non-Claude empty-model sessions once they stop without a
-			// model so no later claim (a hook, a CLI header, a snapshot) can
-			// retroactively establish one; rejecterModel enforces it.
+		} else if (ev.Event == "Stop" || ev.Event == "SessionEnd") && x.Model == "" {
+			// Lock empty-model sessions once they stop or end without a model so
+			// no later claim (a hook, a CLI header, a PostModelSwitch, a
+			// snapshot) can retroactively establish one; rejecterModel enforces
+			// it (WP-2036, WP-2228, WP-2335).
 			if err := s.observeValue(ctx, t, x.ID, at, "model_unknown", "stop", src, nil); err != nil {
 				return err
 			}
