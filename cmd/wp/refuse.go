@@ -169,6 +169,28 @@ func shellBodies(words []string) [][]*guardCmd {
 	return nil
 }
 
+// wpHookRunner names the session-hook runner a wp line's arguments run, or
+// is "". It reads the words the way run dispatches them: wp has no global
+// flags, so the command is the first word (after commandWords drops a
+// leading issue/task and maps old names) and the hook subcommand the next.
+// A `hook run` later among a command's own arguments (`wp comment WP-5 hook
+// run`) runs nothing and isn't refused.
+func wpHookRunner(args []string) string {
+	words, _ := commandWords(args)
+	if len(words) < 2 || findCommand(words[0]) != hookCmd {
+		return ""
+	}
+	sub := hookCmd.sub(words[1])
+	if sub == nil {
+		return ""
+	}
+	switch sub.name {
+	case "claude-event", "antigravity-event", "run":
+		return sub.name
+	}
+	return ""
+}
+
 func sessionHookForgeCmds(cmds []*guardCmd, depth int) string {
 	if depth > sessionHookMaxDepth {
 		return ""
@@ -186,22 +208,8 @@ func sessionHookForgeCmds(cmds []*guardCmd, depth int) string {
 		bin := path.Base(words[0])
 		args := words[1:]
 		if bin == "wp" {
-			// A global flag may take a value (`wp --server URL hook ...`), so
-			// look for a `hook` word followed by a runner word anywhere.
-			var rest []string
-			for _, a := range args {
-				if !strings.HasPrefix(a, "-") {
-					rest = append(rest, a)
-				}
-			}
-			for i := 0; i+1 < len(rest); i++ {
-				if rest[i] != "hook" {
-					continue
-				}
-				switch rest[i+1] {
-				case "claude-event", "antigravity-event", "run":
-					return "Waypoint refuses direct Bash calls to internal session-hook runners (`wp hook " + rest[i+1] + "`): only the coding-agent harness may report session hook events (WP-2352)."
-				}
+			if name := wpHookRunner(args); name != "" {
+				return "Waypoint refuses direct Bash calls to internal session-hook runners (`wp hook " + name + "`): only the coding-agent harness may report session hook events (WP-2352)."
 			}
 		}
 		if isFetcher(bin) || bin == "http" || bin == "httpie" {

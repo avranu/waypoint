@@ -252,6 +252,8 @@ func TestHookRefusalBlocksDirectSessionHookForgery(t *testing.T) {
 		`eval wp hook claude-event`,
 		`echo $(wp hook claude-event)`,
 		`timeout 5 curl -d '{}' https://wp.example/api/v1/sessions/hook`,
+		// run drops a leading issue/task word, so this runs the runner too.
+		`wp issue hook run --harness claude --kind event`,
 	} {
 		if kind, text := hookRefusalWith(bash(cmd), task, noop); kind == "" || text == "" {
 			t.Errorf("expected refusal for forged hook command %q, got kind=%q text=%q", cmd, kind, text)
@@ -273,6 +275,13 @@ func TestHookRefusalBlocksDirectSessionHookForgery(t *testing.T) {
 		`timeout 10 wp hook claude`,
 		`sh -c 'wp hook all'`,
 		`go test ./internal/core -run TestHumanPrompt`,
+		// The words `hook run` among another command's own arguments run
+		// nothing (c10201): only the command and its subcommand are read.
+		`wp issue comment WP-5 hook run`,
+		`wp comment WP-5 "wp hook claude-event"`,
+		`wp new "hook run fails" -d x`,
+		`wp ls hook claude-event`,
+		`wp hook claude --uninstall run`,
 	} {
 		if kind, text := hookRefusalWith(bash(cmd), task, noop); kind != "" {
 			t.Errorf("unexpected refusal for legitimate command %q: kind=%q text=%q", cmd, kind, text)
