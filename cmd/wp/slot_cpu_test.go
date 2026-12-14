@@ -842,10 +842,15 @@ func TestSlotCPUDefaultLeavesHostHeadroom(t *testing.T) {
 	if got := defaultSlotCPUQuota(1); got != 75 {
 		t.Errorf("defaultSlotCPUQuota(1) = %d, want 75", got)
 	}
+	for cores, want := range map[int]int{2: 150, 4: 150, 8: 150, 16: 150} {
+		if got := defaultSlotCPUQuota(cores); got != want {
+			t.Errorf("defaultSlotCPUQuota(%d) = %d, want %d", cores, got, want)
+		}
+	}
 	for cores := 1; cores <= 32; cores++ {
 		slots := defaultSlotsFor(cores)
 		quota := defaultSlotCPUQuota(cores)
-		if got, maxAllowed := slots*quota, cores*75; got > maxAllowed {
+		if got, maxAllowed := slots*quota, cores*slotHostCPUShare; got > maxAllowed {
 			t.Errorf("%d cores: %d slots * %d%% = %d%% > %d%% (75%% cap)", cores, slots, quota, got, maxAllowed)
 		}
 	}
@@ -859,5 +864,16 @@ func TestSlotCPUDefaultLeavesHostHeadroom(t *testing.T) {
 	wantFlag := "CPUQuota=" + strconv.Itoa(wantQ) + "%"
 	if !slices.Contains(argv, wantFlag) {
 		t.Errorf("scopeArgv missing %q: %q", wantFlag, argv)
+	}
+}
+
+// WP-2414: on the env fallback the default quota (150%) holds Go to one core,
+// as max(1, quota/100) says; that is the trade for the 25% host headroom.
+func TestGoBoundEnvDefaultQuotaIsOneCore(t *testing.T) {
+	env := goBoundEnv([]string{"PATH=/bin"}, defaultSlotCPUQuota(8), func() string { return "" })
+	for _, want := range []string{"GOMAXPROCS=1", "GOFLAGS=-p=1"} {
+		if !slices.Contains(env, want) {
+			t.Errorf("goBoundEnv with the default quota = %q, missing %q", env, want)
+		}
 	}
 }

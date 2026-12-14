@@ -26,9 +26,12 @@ const (
 	// and systemd scope enforcement (and Go builds under the env fallback, which
 	// caps Go at max(1, quota/100) cores; non-Go commands have no OS-level cap
 	// on the env fallback path), defaultSlotsFor(cores) * defaultSlotCPUQuota(cores)
-	// <= cores * 75%, reserving at least 25% host CPU headroom across all core
+	// <= cores * slotHostCPUShare%, reserving at least 25% host CPU headroom across all core
 	// counts including single-core hosts (WP-2414); set it with WAYPOINT_SLOT_CPU.
 	slotCPUDefault = 150
+	// slotHostCPUShare is the percent of the host's CPU the default slots may
+	// claim together; the rest is headroom for agents, hooks and the OS.
+	slotHostCPUShare = 75
 	// slotCPUSlice holds every scope this makes.
 	slotCPUSlice = "waypoint-tests.slice"
 )
@@ -50,13 +53,15 @@ var slotCPUWarned sync.Map
 
 // defaultSlotCPUQuota returns the default per-slot CPU quota (percent of one
 // core) for a host with cores CPU cores so defaultSlotsFor(cores) * quota <=
-// cores * 75% across all core counts including single-core hosts (WP-2414).
+// cores * slotHostCPUShare% across all core counts including single-core hosts
+// (WP-2414). It does not know a caller's -n: more slots than the default, or a
+// WAYPOINT_SLOT_CPU above this, is the caller's choice of a bigger share.
 func defaultSlotCPUQuota(cores int) int {
 	if cores <= 0 {
 		return slotCPUDefault
 	}
 	slots := defaultSlotsFor(cores)
-	return min(slotCPUDefault, max(50, (cores*75)/slots))
+	return min(slotCPUDefault, cores*slotHostCPUShare/slots)
 }
 
 // slotCPUQuota is the quota in percent of one core; on false means off. A

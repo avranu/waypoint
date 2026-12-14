@@ -361,6 +361,8 @@ func TestSlotClassFor(t *testing.T) {
 		{"narrowed run stays short despite 5 slow runs", mk("go test ./internal/core"+narrowedMark, 900, 5), slotRun{key: "go test ./internal/core" + narrowedMark, narrowed: true}, slotClassShort},
 		{"narrowedMark cmd stays short via slotIsScopedCmd", mk("go test ./internal/core"+narrowedMark, 900, 5), slotRun{key: "go test ./internal/core" + narrowedMark}, slotClassShort},
 		{"wp test go stays short despite 5 slow runs", mk("wp test go", 900, 5), slotRun{key: "wp test go"}, slotClassShort},
+		{"plain wp test stays short despite 5 slow runs", mk("wp test", 900, 5), slotRun{key: "wp test"}, slotClassShort},
+		{"wp test --all follows its history", mk("wp test --all", 900, 5), slotRun{key: "wp test --all"}, slotClassLong},
 		{"-run run, no history", nil, slotRun{key: "go test -run X ./internal/core"}, slotClassShort},
 		{"make check-all, no history", nil, slotRun{key: "make check-all"}, slotClassShort},
 		{"1 slow run does not promote to long", mk("make check-all", 900, 1), slotRun{key: "make check-all"}, slotClassShort},

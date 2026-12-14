@@ -310,7 +310,8 @@ func classifyRunStats(recs []waitRec, name, repo, cmd string) (class string, med
 // depends on the worktree's diff rather than a fixed suite, so repo-wide
 // history must not lock it into long (WP-2414).
 func slotIsScopedCmd(cmd string) bool {
-	return slotHistoryKey(cmd) == "wp test go" || strings.HasSuffix(strings.TrimSpace(cmd), narrowedMark)
+	k := slotHistoryKey(cmd)
+	return k == "wp test go" || k == "wp test" || strings.HasSuffix(strings.TrimSpace(cmd), narrowedMark)
 }
 
 // slotClassFor is the class of a run. Inputs: the recorded runs (recs) of the
