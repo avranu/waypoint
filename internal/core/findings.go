@@ -555,6 +555,20 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 	if to == FindingOpen && fnd.State != FindingDismissed && fnd.State != FindingWithdrawn && fnd.State != FindingResolved {
 		return nil, invalid("only a dismissed, withdrawn or resolved finding can be reopened")
 	}
+	if to == FindingOpen && fnd.threadID != "" {
+		if cl, ok := s.Forges.(ForgeThreads); ok {
+			if f, ferr := s.forgeByID(ctx, pr.ForgeID); ferr == nil {
+				th := ReviewThread{ID: fnd.threadID, Path: fnd.Path, Comments: []ThreadComment{{ID: fnd.commentID, SHA: fnd.headSHA}}}
+				if fnd.Line != nil {
+					th.Line = *fnd.Line
+				}
+				fp := &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA, URL: pr.URL}
+				if uerr := cl.UnresolveThread(ctx, botForge(f), pr.Repo, fp, th); uerr != nil && !errors.Is(uerr, ErrUnsupported) {
+					s.log.WarnContext(ctx, "unresolve finding thread", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", uerr)
+				}
+			}
+		}
+	}
 	var changed bool
 	err = s.write(ctx, actor, func(t *tx) error {
 		changed, err = s.setFindingState(ctx, t, id, to, by, "", note)
@@ -582,7 +596,7 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 		s.goBG(func() {
 			bg := context.WithoutCancel(ctx)
 			if to == FindingDismissed {
-				s.closeFindingThread(bg, pr, fnd, msg, false)
+				s.closeFindingThread(bg, pr, fnd, msg, true)
 			}
 			s.checkPR(bg, pr.ID, "dismiss")
 		})
@@ -755,7 +769,10 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 		}
 	}
 	for _, th := range resolved {
-		if err := cl.ResolveThread(ctx, bf, pr.Repo, fp, th); err != nil && !errors.Is(err, ErrUnsupported) {
+		if err := cl.ResolveThread(ctx, bf, pr.Repo, fp, th); err != nil {
+			if errors.Is(err, ErrUnsupported) {
+				break
+			}
 			s.log.Debug("resolve finding thread", "repo", pr.Repo, "number", pr.Number, "err", err)
 		}
 	}

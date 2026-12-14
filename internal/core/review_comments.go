@@ -939,7 +939,7 @@ func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc 
 		}
 	}
 	onForge := false
-	if (to == VerdictFixed || to == VerdictRejected || to == VerdictResolved || to == VerdictDeferred) && rc.Kind == "inline" && rc.threadID != "" {
+	if (to == VerdictFixed || to == VerdictRejected || to == VerdictResolved || to == VerdictDeferred || to == VerdictDismissed) && rc.Kind == "inline" && rc.threadID != "" {
 		if th, ok := s.Forges.(ForgeThreads); ok {
 			fp := &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA}
 			err := th.ResolveThread(ctx, bot, pr.Repo, fp, ReviewThread{ID: rc.threadID, Path: rc.Path, Line: rc.Line})

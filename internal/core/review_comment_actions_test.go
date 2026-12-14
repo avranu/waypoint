@@ -139,6 +139,67 @@ func TestResolvedFindingStopsBlockingTheGateOnForgejo(t *testing.T) {
 	}
 }
 
+func TestDismissFindingResolvesAndReopenUnresolvesThread(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.gate("P2")
+	se.pullHook("opened", testPR)
+	se.drain()
+	fs := se.findings(5)
+	if len(fs) != 1 {
+		t.Fatalf("findings = %+v", fs)
+	}
+	if se.sg.threads[0].Resolved {
+		t.Fatalf("expected thread initially unresolved")
+	}
+
+	agent := agentActorFor(se.admin, "anthropic/claude-opus-5-5")
+	if got, err := se.s.DismissFinding(se.ctx, agent, fs[0].ID, "false positive"); err != nil || got.State != FindingDismissed {
+		t.Fatalf("DismissFinding = %+v %v", got, err)
+	}
+	se.s.Wait()
+	if !se.sg.threads[0].Resolved {
+		t.Fatalf("expected DismissFinding to resolve thread on forge")
+	}
+
+	if got, err := se.s.ReopenFinding(se.ctx, se.admin, fs[0].ID); err != nil || got.State != FindingOpen {
+		t.Fatalf("ReopenFinding = %+v %v", got, err)
+	}
+	if se.sg.threads[0].Resolved {
+		t.Fatalf("expected ReopenFinding to unresolve thread on forge")
+	}
+	// A subsequent PR check must keep the finding open instead of seeing a stale
+	// resolved thread on the forge and flipping it back to resolved.
+	se.s.checkPR(se.ctx, se.pr(5).ID, "test")
+	if fs = se.findings(5); fs[0].State != FindingOpen {
+		t.Fatalf("finding after checkPR = %+v, want open", fs[0])
+	}
+}
+
+func TestDismissReviewCommentResolvesInlineThread(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.gate("P2")
+	se.pullHook("opened", testPR)
+	se.drain()
+	pr := se.pr(5)
+	list, err := se.s.ListReviewComments(se.ctx, se.admin, pr.ID)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list = %+v %v", list, err)
+	}
+	rc, err := se.s.DismissReviewComment(se.ctx, se.admin, list[0].Ref, "not applicable")
+	if err != nil {
+		t.Fatalf("DismissReviewComment: %v", err)
+	}
+	if !rc.Resolved || !se.sg.threads[0].Resolved {
+		t.Fatalf("expected DismissReviewComment to resolve inline thread: rc.Resolved=%v forge.Resolved=%v", rc.Resolved, se.sg.threads[0].Resolved)
+	}
+	if _, err := se.s.UnresolveReviewComments(se.ctx, se.admin, []string{rc.Ref}); err != nil {
+		t.Fatalf("UnresolveReviewComments: %v", err)
+	}
+	if se.sg.threads[0].Resolved {
+		t.Fatalf("expected UnresolveReviewComments to unresolve thread on forge")
+	}
+}
+
 // A packet drops the review note Waypoint signs its own comments with,
 // however an admin worded it, and keeps everyone else's text whole.
 func TestPacketBody(t *testing.T) {
