@@ -79,8 +79,11 @@ func TestRunnerLogChunksAndCompatibility(t *testing.T) {
 
 	// readStepJob tail reads chunked logs (and trims to jobTailBytes).
 	sj, err := e.s.stepJobByID(e.ctx, j.ID)
-	if err != nil || sj == nil || sj.Tail != wantFull {
-		t.Fatalf("stepJobByID tail = %q, want %q (err=%v)", sj.Tail, wantFull, err)
+	if err != nil || sj == nil {
+		t.Fatalf("stepJobByID = %v, %v", sj, err)
+	}
+	if sj.Tail != wantFull {
+		t.Fatalf("stepJobByID tail = %q, want %q", sj.Tail, wantFull)
 	}
 
 	// FinishRunnerJob syncs final log_size to runner_jobs.
