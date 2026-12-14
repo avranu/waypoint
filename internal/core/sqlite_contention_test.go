@@ -298,7 +298,7 @@ func TestPruneCIEvidenceBatched(t *testing.T) {
 	}
 }
 
-func TestIngestUsageBatchedAndOTLPDedup(t *testing.T) {
+func TestIngestUsageOTLPDedup(t *testing.T) {
 	e := newEnv(t)
 	now := e.clockNow()
 	nowMS := now.UnixMilli()
@@ -326,7 +326,7 @@ func TestIngestUsageBatchedAndOTLPDedup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Build 30 chunks (> usageChunkTxBatch = 25), including 2 duplicate IDs.
+	// Build 30 chunks, including 2 duplicate IDs, over two OTLP sessions.
 	chunks := make([]UsageChunk, 0, 30)
 	for i := range 28 {
 		sess := "s1"
@@ -786,7 +786,7 @@ func TestContentionAndDoctorQueryPlans(t *testing.T) {
 		},
 		{
 			name:    "usage_chunks_prune",
-			query:   `DELETE FROM usage_chunks WHERE rowid IN (SELECT rowid FROM usage_chunks WHERE user_id = ? AND created_at < ? LIMIT 500)`,
+			query:   `DELETE FROM usage_chunks WHERE user_id = ? AND created_at < ?`,
 			args:    []any{int64(1), int64(1)},
 			wantIdx: []string{"usage_chunks_user_time"},
 			forbid:  []string{"SCAN usage_chunks"},

@@ -1019,6 +1019,8 @@ func (s *Service) applyLinkState(ctx context.Context, linkURL string, item *Forg
 	rows.Close()
 	for _, r := range list {
 		if r.state == item.State {
+			// Nothing changed: skip the write, so synced_at records when
+			// the link's title or state last changed, not the last poll.
 			if r.title == item.Title && r.syncedAt.Valid {
 				continue
 			}

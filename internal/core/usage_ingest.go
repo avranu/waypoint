@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"maps"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -140,18 +139,12 @@ type UsageIngestResult struct {
 }
 
 const (
-	usageMaxChunks    = 2000
-	usageMaxRows      = 60000
-	usageChunkTxBatch = 25
-	usageRowTxBatch   = 1500
-	usageChunkKeep    = 90 * 24 * time.Hour
-	usageMinHour      = 1_700_000_000_000
-	usageFutureSkew   = 36 * time.Hour
+	usageMaxChunks  = 2000
+	usageMaxRows    = 60000
+	usageChunkKeep  = 90 * 24 * time.Hour
+	usageMinHour    = 1_700_000_000_000
+	usageFutureSkew = 36 * time.Hour
 )
-
-func usageChunkRowCount(c UsageChunk) int {
-	return len(c.Messages) + len(c.Tools) + len(c.Sessions) + len(c.Refusals) + len(c.Ledger) + len(c.Risky) + len(c.CLI) + len(c.Traces)
-}
 
 // usageUser is the person the data belongs to; the system actor and
 // anonymous callers have none.
@@ -209,84 +202,52 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 	maxHour := now + usageFutureSkew.Milliseconds()
 	res := &UsageIngestResult{}
 	var landed []int64
-	droppedOTLP := map[string]bool{}
-	for start := 0; start < len(in.Chunks); {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		end := start
-		batchRows := 0
-		for end < len(in.Chunks) {
-			r := usageChunkRowCount(in.Chunks[end])
-			if end > start && (end-start >= usageChunkTxBatch || batchRows+r > usageRowTxBatch) {
-				break
-			}
-			batchRows += r
-			end++
-		}
-		batch := in.Chunks[start:end]
-		start = end
-
-		var bRes UsageIngestResult
-		var bLanded []int64
-		var bDropped []string
-		err = s.write(ctx, actor, func(t *tx) error {
-			bRes = UsageIngestResult{}
-			bLanded = nil
-			bDropped = nil
-			var bNotable []UsageRisky
-			txDropped := maps.Clone(droppedOTLP)
-			for _, c := range batch {
-				r, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO usage_chunks(user_id, id, created_at) VALUES (?,?,?)`, uid, c.ID, now)
-				if err != nil {
-					return err
-				}
-				if n, _ := r.RowsAffected(); n == 0 {
-					bRes.Duplicate++
-					continue
-				}
-				bRes.Accepted++
-				if err := t.applyUsageChunk(ctx, uid, in.Machine, c, maxHour, txDropped, &bDropped); err != nil {
-					return err
-				}
-				if err := t.applyRisky(ctx, uid, in.Machine, c.Risky, maxHour, now, &bNotable); err != nil {
-					return err
-				}
-				if err := t.applyCLI(ctx, uid, in.Machine, c.CLI, maxHour); err != nil {
-					return err
-				}
-				if err := t.applyTraces(ctx, uid, in.Machine, c.Traces, maxHour, now, &bRes, &bLanded); err != nil {
-					return err
-				}
-			}
-			t.emitRisky(uid, in.Machine, bNotable)
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
-		res.Accepted += bRes.Accepted
-		res.Duplicate += bRes.Duplicate
-		res.Traces += bRes.Traces
-		res.TracesDropped += bRes.TracesDropped
-		landed = append(landed, bLanded...)
-		for _, sess := range bDropped {
-			droppedOTLP[sess] = true
-		}
-	}
-	if len(in.Chunks) > 0 && res.Accepted == 0 {
-		in.Parsed, in.Skipped, in.Unknown = 0, 0, nil
-	}
+	// One transaction per upload: the client advances its offsets only after
+	// a successful POST and its chunk ids hash the byte range, so a partial
+	// commit would let a retry over a grown range count rows twice. The
+	// client already bounds a POST (usageBatchRows, usageBatchChunks), which
+	// bounds how long this holds the writer.
 	err = s.write(ctx, actor, func(t *tx) error {
+		res, landed = &UsageIngestResult{}, nil
+		var notable []UsageRisky
+		droppedOTLP := map[string]bool{}
+		for _, c := range in.Chunks {
+			r, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO usage_chunks(user_id, id, created_at) VALUES (?,?,?)`, uid, c.ID, now)
+			if err != nil {
+				return err
+			}
+			if n, _ := r.RowsAffected(); n == 0 {
+				res.Duplicate++
+				continue
+			}
+			res.Accepted++
+			if err := t.applyUsageChunk(ctx, uid, in.Machine, c, maxHour, droppedOTLP); err != nil {
+				return err
+			}
+			if err := t.applyRisky(ctx, uid, in.Machine, c.Risky, maxHour, now, &notable); err != nil {
+				return err
+			}
+			if err := t.applyCLI(ctx, uid, in.Machine, c.CLI, maxHour); err != nil {
+				return err
+			}
+			if err := t.applyTraces(ctx, uid, in.Machine, c.Traces, maxHour, now, res, &landed); err != nil {
+				return err
+			}
+		}
+		t.emitRisky(uid, in.Machine, notable)
 		if in.Inventory != nil {
 			if err := t.replaceInventory(ctx, uid, in.Machine, *in.Inventory, now); err != nil {
 				return err
 			}
 		}
-		if err := t.touchMachine(ctx, uid, in, now); err != nil {
+		parsed := in
+		if len(in.Chunks) > 0 && res.Accepted == 0 {
+			parsed.Parsed, parsed.Skipped, parsed.Unknown = 0, 0, nil
+		}
+		if err := t.touchMachine(ctx, uid, parsed, now); err != nil {
 			return err
 		}
-		_, err := t.ExecContext(ctx, `DELETE FROM usage_chunks WHERE rowid IN (SELECT rowid FROM usage_chunks WHERE user_id = ? AND created_at < ? LIMIT 500)`, uid, now-usageChunkKeep.Milliseconds())
+		_, err := t.ExecContext(ctx, `DELETE FROM usage_chunks WHERE user_id = ? AND created_at < ?`, uid, now-usageChunkKeep.Milliseconds())
 		return err
 	})
 	if err != nil {
@@ -318,9 +279,9 @@ type ingestSkips map[[2]string]int64
 
 func (k ingestSkips) add(reason, table string) { k[[2]string{reason, table}]++ }
 
-func (t *tx) applyUsageChunk(ctx context.Context, uid int64, machine string, c UsageChunk, maxHour int64, droppedOTLP map[string]bool, newlyDropped *[]string) error {
+func (t *tx) applyUsageChunk(ctx context.Context, uid int64, machine string, c UsageChunk, maxHour int64, droppedOTLP map[string]bool) error {
 	skips := ingestSkips{}
-	if err := t.dropOTLPFor(ctx, uid, c, droppedOTLP, newlyDropped); err != nil {
+	if err := t.dropOTLPFor(ctx, uid, c, droppedOTLP); err != nil {
 		return err
 	}
 	for _, m := range c.Messages {

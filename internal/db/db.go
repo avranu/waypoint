@@ -95,7 +95,7 @@ func dsnMode(path string, readOnly, testMode bool) string {
 			// WP-2377: disable synchronous auto-checkpoints on the single writer
 			// connection W; a dedicated connection runs PASSIVE checkpoints in
 			// the background so writers never stall behind a WAL flush + fsync.
-			pragmas = append(pragmas, "synchronous(NORMAL)", "wal_autocheckpoint(0)", "journal_size_limit(67108864)")
+			pragmas = append(pragmas, walWriterPragmas...)
 		}
 		pragmas = append(pragmas, "cache_size(-32000)", "mmap_size(268435456)")
 	}
@@ -110,16 +110,22 @@ func dsnMode(path string, readOnly, testMode bool) string {
 	return "file:" + escapeURIPath(path) + "?" + q.Encode()
 }
 
+// walWriterPragmas are the WAL settings the writer W and the background
+// checkpointer must agree on: no auto-checkpoint on commit, and the WAL file
+// truncated back to 64 MiB after a checkpoint.
+var walWriterPragmas = []string{
+	"synchronous(NORMAL)",
+	"wal_autocheckpoint(0)",
+	fmt.Sprintf("journal_size_limit(%d)", 64<<20),
+}
+
 func checkpointDSN(path string) string {
 	q := url.Values{}
-	for _, p := range []string{
+	for _, p := range append([]string{
 		"busy_timeout(5000)",
 		"temp_store(MEMORY)",
-		"synchronous(NORMAL)",
 		"cache_size(-8000)",
-		"wal_autocheckpoint(0)",
-		"journal_size_limit(67108864)",
-	} {
+	}, walWriterPragmas...) {
 		q.Add("_pragma", p)
 	}
 	return "file:" + escapeURIPath(path) + "?" + q.Encode()

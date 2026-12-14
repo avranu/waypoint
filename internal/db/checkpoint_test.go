@@ -373,12 +373,14 @@ func TestCheckpointHandlerReportsStarvationAndRateLimits(t *testing.T) {
 	}
 
 	var (
-		mu     sync.Mutex
-		issues []CheckpointIssue
+		mu      sync.Mutex
+		issues  []CheckpointIssue
+		issueAt []time.Time
 	)
 	d.SetCheckpointHandler(func(ev CheckpointIssue) {
 		mu.Lock()
 		issues = append(issues, ev)
+		issueAt = append(issueAt, time.Now())
 		mu.Unlock()
 	})
 	countIssues := func() (int, []CheckpointIssue) {
@@ -436,12 +438,6 @@ func TestCheckpointHandlerReportsStarvationAndRateLimits(t *testing.T) {
 		t.Fatalf("first issue = %+v, want LogPages >= %d and blocked (Busy != 0 or Checkpointed < LogPages)", first, checkpointWarnPages)
 	}
 
-	// Rate limit: within checkpointWarnEvery (150ms), multiple 15ms ticks must not emit again.
-	time.Sleep(60 * time.Millisecond)
-	if c2, _ := countIssues(); c2 != c {
-		t.Fatalf("rate limit failed: issue count grew from %d to %d within 60ms (< %v)", c, c2, checkpointWarnEvery)
-	}
-
 	// After checkpointWarnEvery elapses, starvation still persists so a second alert fires.
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -452,6 +448,16 @@ func TestCheckpointHandlerReportsStarvationAndRateLimits(t *testing.T) {
 	}
 	if c3, _ := countIssues(); c3 <= c {
 		t.Fatalf("expected second alert after %v cooldown, still have %d", checkpointWarnEvery, c3)
+	}
+	// Rate limit: lastWarn is set just before the handler runs, so alerts
+	// come about checkpointWarnEvery apart however late the scheduler runs
+	// the test; half of it is slack for the handler's own timestamp, and an
+	// unlimited checkpointer would alert every 15ms tick.
+	mu.Lock()
+	gap := issueAt[c].Sub(issueAt[c-1])
+	mu.Unlock()
+	if gap < checkpointWarnEvery/2 {
+		t.Fatalf("rate limit failed: alerts %d and %d came %v apart, want about %v", c, c+1, gap, checkpointWarnEvery)
 	}
 }
 
@@ -466,12 +472,14 @@ func TestCheckpointHandlerReportsErrorAndRateLimits(t *testing.T) {
 	d := openProdForTest(t, 15*time.Millisecond)
 
 	var (
-		mu     sync.Mutex
-		issues []CheckpointIssue
+		mu      sync.Mutex
+		issues  []CheckpointIssue
+		issueAt []time.Time
 	)
 	d.SetCheckpointHandler(func(ev CheckpointIssue) {
 		mu.Lock()
 		issues = append(issues, ev)
+		issueAt = append(issueAt, time.Now())
 		mu.Unlock()
 	})
 	countIssues := func() (int, []CheckpointIssue) {
@@ -510,12 +518,6 @@ func TestCheckpointHandlerReportsErrorAndRateLimits(t *testing.T) {
 		t.Fatalf("expected non-nil Err in CheckpointIssue, got %+v", got[0])
 	}
 
-	// Rate limit suppresses repeated alerts within checkpointWarnEvery.
-	time.Sleep(60 * time.Millisecond)
-	if c2, _ := countIssues(); c2 != c {
-		t.Fatalf("rate limit failed: error count grew from %d to %d within 60ms (< %v)", c, c2, checkpointWarnEvery)
-	}
-
 	// After checkpointWarnEvery, a follow-up error alert is emitted.
 	deadline = time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -526,5 +528,15 @@ func TestCheckpointHandlerReportsErrorAndRateLimits(t *testing.T) {
 	}
 	if c3, _ := countIssues(); c3 <= c {
 		t.Fatalf("expected second error alert after %v cooldown, still have %d", checkpointWarnEvery, c3)
+	}
+	// Rate limit: lastWarn is set just before the handler runs, so alerts
+	// come about checkpointWarnEvery apart however late the scheduler runs
+	// the test; half of it is slack for the handler's own timestamp, and an
+	// unlimited checkpointer would alert every 15ms tick.
+	mu.Lock()
+	gap := issueAt[c].Sub(issueAt[c-1])
+	mu.Unlock()
+	if gap < checkpointWarnEvery/2 {
+		t.Fatalf("rate limit failed: alerts %d and %d came %v apart, want about %v", c, c+1, gap, checkpointWarnEvery)
 	}
 }

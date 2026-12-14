@@ -140,7 +140,11 @@ func repoPackage(importPath string, known []string) string {
 
 const jobPackageBatch = 90
 
-// keepJobPackages stores a job's package times in bounded multi-row batches.
+// keepJobPackages stores a job's package times in bounded multi-row batches,
+// one write transaction each so no batch holds the writer long. An error or
+// cancel leaves the earlier batches committed; that is safe because each row
+// is an upsert of the job's current values, so the next evidence pass
+// rewrites the same rows rather than adding to them.
 func (s *Service) keepJobPackages(ctx context.Context, forgeID int64, repo string, j evidenceJob, pkgs []jobPackage) error {
 	for start := 0; start < len(pkgs); start += jobPackageBatch {
 		if err := ctx.Err(); err != nil {

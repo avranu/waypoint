@@ -506,7 +506,9 @@ func (s *Service) ciRunningUse(ctx context.Context) map[[2]int64]ciTaskUse {
 }
 
 // noteCITasks fills in which repo, workflow and job a recorded task was,
-// and how it ended, from the tasks the board read.
+// and how it ended, from the tasks the board read. The updates share one
+// transaction, so a failing row rolls back the call; the next board read
+// repeats them, as they only copy the board's current values.
 func (s *Service) noteCITasks(ctx context.Context, snap *ciSnapshot) {
 	type named struct {
 		repo string
