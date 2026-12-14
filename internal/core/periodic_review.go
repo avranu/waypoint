@@ -27,11 +27,16 @@ const (
 	periodicReviewRetryAfter = time.Hour
 )
 
-// periodicReviewSchema is the OpenAI strict-mode JSON schema used when
-// periodic reviews fall back to the LLM gateway (WP-2355, WP-662). It is
-// built on first use to keep wp's package init under budget (WP-1398).
-var periodicReviewSchema = sync.OnceValue(func() map[string]any {
-	return map[string]any{
+// periodicReviewSchema and periodicVerifySchema are the OpenAI strict-mode
+// JSON schemas used when a periodic review, or its coverage verification,
+// falls back to the LLM gateway (WP-2355, WP-662). They stay package-level
+// so TestModelSchemasStrict walks them, but are filled by
+// loadPeriodicReviewSchemas on first use rather than at package init, which
+// every wp start pays for (WP-1398). Call it before reading either.
+var periodicReviewSchema, periodicVerifySchema map[string]any
+
+var loadPeriodicReviewSchemas = sync.OnceFunc(func() {
+	periodicReviewSchema = map[string]any{
 		"type":                 "object",
 		"additionalProperties": false,
 		"required":             []string{"summary", "overall_status", "check_results", "findings", "filed_items", "deterministic_graduations", "creative_observations"},
@@ -109,13 +114,7 @@ var periodicReviewSchema = sync.OnceValue(func() map[string]any {
 			},
 		},
 	}
-})
-
-// periodicVerifySchema is the OpenAI strict-mode JSON schema used when
-// periodic review coverage verification runs via the LLM gateway (WP-2355, WP-662).
-// Built on first use, like periodicReviewSchema.
-var periodicVerifySchema = sync.OnceValue(func() map[string]any {
-	return map[string]any{
+	periodicVerifySchema = map[string]any{
 		"type":                 "object",
 		"additionalProperties": false,
 		"required":             []string{"summary", "checks"},
@@ -1004,11 +1003,12 @@ func (s *Service) dispatchPeriodicReviewRun(
 			// CheckPeriodicReviews dispatches queued runs in the background.
 			return
 		}
+		loadPeriodicReviewSchemas()
 		gwPrompt := periodicreview.BuildGatewayReviewPrompt(p.Key, p.Name, cadence, cfg, snap, delta)
 		var outRaw json.RawMessage
 		modelName, aiErr := s.runAI(ctx, "automation",
 			"You are Waypoint's periodic project health reviewer. Return valid JSON matching the requested schema.",
-			gwPrompt, periodicReviewSchema(), &outRaw)
+			gwPrompt, periodicReviewSchema, &outRaw)
 		if aiErr == nil {
 			var updated bool
 			if werr := s.write(ctx, SystemActor(), func(t *tx) error {
@@ -1390,15 +1390,16 @@ func (s *Service) finishPrimaryReview(
 
 		// Fast gateway verification fallback: try verify_review task, then automation.
 		if s.LLM != nil {
+			loadPeriodicReviewSchemas()
 			var vRaw json.RawMessage
 			_, vErr := s.runAI(ctx, "verify_review",
 				"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
-				vPrompt, periodicVerifySchema(), &vRaw)
+				vPrompt, periodicVerifySchema, &vRaw)
 			if vErr != nil {
 				s.log.WarnContext(ctx, "gateway verify_review failed; trying automation task", "run", rec.ID, "err", vErr)
 				_, vErr = s.runAI(ctx, "automation",
 					"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
-					vPrompt, periodicVerifySchema(), &vRaw)
+					vPrompt, periodicVerifySchema, &vRaw)
 			}
 			if vErr == nil {
 				s.finishVerification(ctx, rec, ownerID, enabledChecks, string(vRaw), vRaw, nil)
