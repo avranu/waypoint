@@ -151,11 +151,8 @@ type slotRun struct {
 	// narrowed: the run is a go test narrowed to the diff (key and shown end in
 	// narrowedMark). all: it was asked to run everything though it could have
 	// been narrowed. whole: it runs a whole heavy package or ./... with no -run
-	// (planGoTest), which makes it long. scoped: diff-scoped test selection such
-	// as `wp test go` or a narrowed `go test`, whose work depends on the
-	// worktree's diff rather than a fixed suite, so repo-wide history must not
-	// lock it into long (WP-2414).
-	narrowed, all, whole, scoped bool
+	// (planGoTest), which makes it long.
+	narrowed, all, whole bool
 }
 
 // slotRunOf is the run of argv, whichever of wp testsum, wp ship --check or
@@ -317,19 +314,19 @@ func slotIsScopedCmd(cmd string) bool {
 }
 
 // slotClassFor is the class of a run. Inputs: the recorded runs (recs) of the
-// same name, repo and command key, as classifyRunStats reads them; run.whole,
-// which planGoTest sets for a direct go test that runs a whole heavy package or
-// ./... with no -run in a repository with .waypoint/heavy-tests (long on its
-// first run, whatever the history says, WP-1877); and run.scoped / run.narrowed
-// (diff-scoped test selection such as `wp test go` or a narrowed `go test`,
-// which stays short so repo-wide history never locks it into long, WP-2414).
+// same name, repo and command key, as classifyRunStats reads them (which keeps
+// diff-scoped commands recognized by slotIsScopedCmd short, WP-2414);
+// run.whole, which planGoTest sets for a direct go test that runs a whole
+// heavy package or ./... with no -run in a repository with
+// .waypoint/heavy-tests (long on its first run, whatever the history says,
+// WP-1877); and run.narrowed (a narrowed go test, which stays short).
 // Everything else follows its history (WP-ADR150). median and runs are the
 // history's either way.
 func slotClassFor(recs []waitRec, name, repo, cmd string, run slotRun) (class string, median float64, runs int) {
 	class, median, runs = classifyRunStats(recs, name, repo, cmd)
 	if run.whole {
 		class = slotClassLong
-	} else if run.scoped || run.narrowed || slotIsScopedCmd(cmd) {
+	} else if run.narrowed {
 		class = slotClassShort
 	}
 	return class, median, runs

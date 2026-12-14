@@ -77,11 +77,15 @@ func slotDir() (string, error) {
 	return filepath.Join(d, "waypoint", "slots"), nil
 }
 
+// defaultSlotsFor is how many runs share a slot name on a host with cores CPU
+// cores: half the cores, at least 1.
+func defaultSlotsFor(cores int) int { return max(1, cores/2) }
+
 // defaultSlots is how many runs share a slot name: half the cores. The CPU
 // quota of a run (slot_cpu.go) does not change it: replaying the recorded
 // holds with fewer slots made waits much longer, and changing both at once
 // would hide what the quota does (WP-1876).
-func defaultSlots() int { return max(1, runtime.NumCPU()/2) }
+func defaultSlots() int { return defaultSlotsFor(runtime.NumCPU()) }
 
 // slotHold is a held slot.
 type slotHold struct {
@@ -156,12 +160,16 @@ func acquireSlotIn(ctx context.Context, name string, order []int, notify func())
 			wf = slotOpenWaiter(dir, name, q)
 		}
 	} else {
+		if r, ok := ctx.Value(slotRepoKeyT{}).(string); ok {
+			myRepo = slotField(r)
+		}
 		wd, _ := os.Getwd()
 		wf = slotOpenWaiter(dir, name, queueRec{
 			Since:   me.Unix(),
 			SinceNS: me.UnixNano(),
 			WD:      slotField(wd),
 			Cmd:     slotField(strings.Join(slotOSArgs[1:], " ")),
+			Repo:    myRepo,
 			Session: slotSession(),
 			Order:   order,
 		})
@@ -211,7 +219,15 @@ type (
 	slotArrivalKeyT struct{}
 	slotBoundKeyT   struct{}
 	slotWaiterKeyT  struct{}
+	slotRepoKeyT    struct{}
 )
+
+// withSlotRepo attaches repo to ctx so direct acquireSlot callers (such as
+// escapes.go) record their repo on the lock and queue files for per-repo
+// fairness (WP-2414).
+func withSlotRepo(ctx context.Context, repo string) context.Context {
+	return context.WithValue(ctx, slotRepoKeyT{}, repo)
+}
 
 // slotWaiterState passes acquireQueued's waiter handle and queue metadata into
 // acquireSlotIn so both phases share one flock'd NAME.PID.queue file (WP-2040).

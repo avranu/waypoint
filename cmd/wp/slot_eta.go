@@ -739,11 +739,21 @@ func slotBlockedSlotsAt(dir, name string, arrival int64, now time.Time) (blocked
 	return slotBlockedSlotsFor(dir, name, "", arrival, now)
 }
 
-// slotBlockedSlotsFor is slotBlockedSlotsAt with per-repo fairness (WP-2414):
-// waiters from repos that currently hold no slot of name have priority over
-// waiters from repos that already hold one. Within each tier, arrival time
-// and pid break ties, giving a strict total order (tier, at, pid) across all
-// waiters (including legacy empty-repo waiters, which sit in tier false).
+// slotRepoFairMaxAge bounds overtaking in per-repo fairness (WP-2414): a
+// waiter from an active repo is demoted behind slot-less repos only while it
+// has waited less than slotRepoFairMaxAge. Once it has waited >=
+// slotRepoFairMaxAge, it joins tier 0 at its original arrival time so no
+// later-arriving repo can pass it indefinitely, preserving the strict total
+// order (demoted(w, now), w.at, w.pid).
+const slotRepoFairMaxAge = 2 * time.Minute
+
+// slotBlockedSlotsFor is slotBlockedSlotsAt with bounded per-repo fairness
+// (WP-2414): waiters from repos that currently hold no slot of name have
+// priority over waiters from repos that already hold one, while the
+// active-repo waiter has waited less than slotRepoFairMaxAge. Within each
+// tier, arrival time and pid break ties, giving a strict total order
+// (demoted(w, now), w.at, w.pid) across all waiters (including legacy
+// empty-repo waiters, which sit in tier false).
 func slotBlockedSlotsFor(dir, name, myRepo string, arrival int64, now time.Time) (blocked func(slot int) bool) {
 	me := os.Getpid()
 	var live []slotWaiter
@@ -767,11 +777,14 @@ func slotBlockedSlotsFor(dir, name, myRepo string, arrival int64, now time.Time)
 			}
 		}
 	}
-	meActive := myRepo != "" && activeRepos[myRepo]
+	demoted := func(repo string, at int64) bool {
+		return repo != "" && activeRepos[repo] && now.Sub(time.Unix(0, at)) < slotRepoFairMaxAge
+	}
+	meDemoted := demoted(myRepo, arrival)
 	var ahead []slotWaiter
 	for _, w := range live {
-		wActive := w.q.Repo != "" && activeRepos[w.q.Repo]
-		if (!wActive && meActive) || (wActive == meActive && (w.at < arrival || (w.at == arrival && w.pid < me))) {
+		wDemoted := demoted(w.q.Repo, w.at)
+		if (!wDemoted && meDemoted) || (wDemoted == meDemoted && (w.at < arrival || (w.at == arrival && w.pid < me))) {
 			ahead = append(ahead, w)
 		}
 	}

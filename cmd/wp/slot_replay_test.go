@@ -502,3 +502,47 @@ func TestReplayRepoFairness(t *testing.T) {
 		t.Errorf("both repos active uses FCFS: waits %v, want %v", got, want)
 	}
 }
+
+// WP-2414 (audit 4592.6): replay mirrors live bounded aging: once an active
+// repo's waiter has waited >= 2m, a newly arriving slot-less repo does not
+// overtake it.
+func TestReplayRepoFairnessBoundedAging(t *testing.T) {
+	mk := func(q, hold int64, repo, tree string) core.SlotHold {
+		h := rj(q, hold, "short", tree)
+		h.Repo = repo
+		return h
+	}
+	// 2 slots: repo A holds slot 0 for 500s (1000..1500) and slot 1 for 150s (1001..1151).
+	// At t=1010 repo A queues a3; by t=1151 it has waited 141s >= 120s (slotRepoFairMaxAge).
+	// At t=1140 repo B (slot-less) queues b1.
+	// When slot 1 frees at t=1151, a3 has aged out of demotion and has an earlier
+	// QueuedAt than b1, so a3 runs 1151..1191 (wait 141s) before b1 (1191..1231, wait 51s).
+	jobs := []core.SlotHold{
+		mk(1000, 500, "/repoA", "/a1"),
+		mk(1001, 150, "/repoA", "/a2"),
+		mk(1010, 40, "/repoA", "/a3"),
+		mk(1140, 40, "/repoB", "/b1"),
+	}
+	if got, want := waitsOf(replaySim(jobs, nil, 2, recordedPolicy)), []int64{0, 0, 141, 51}; !eq(got, want) {
+		t.Errorf("aged active repo A should not be overtaken by newer repo B: waits %v, want %v", got, want)
+	}
+}
+
+// WP-2414 (audit 4592.4): holdsFromWaits skips Failed records so failed-to-start
+// runs cannot enter local replay history or promote commands to long.
+func TestReplayFromLocalWaitsExcludesFailed(t *testing.T) {
+	now := time.Now().Unix()
+	recs := []waitRec{
+		{Name: "tests", Repo: "/r", Cmd: "c", Class: "short", At: now - 3000, Wait: 0, Secs: 600},
+		{Name: "tests", Repo: "/r", Cmd: "c", Class: "short", At: now - 2000, Wait: 0, Secs: 600},
+		{Name: "tests", Repo: "/r", Cmd: "c", Class: "short", At: now - 1000, Wait: 0, Secs: 600, Failed: true},
+	}
+	hs := holdsFromWaits(recs, time.Now().Add(-7*24*time.Hour), "box", 4)
+	if len(hs) != 2 {
+		t.Fatalf("holdsFromWaits included failed record: got %d holds, want 2: %+v", len(hs), hs)
+	}
+	next := []core.SlotHold{rj(now, 60, "c", "")}
+	if got := replayClasses(next, hs, 5*time.Minute); got[0] != slotClassShort {
+		t.Errorf("failed-to-start record promoted class to %s, want short", got[0])
+	}
+}

@@ -89,7 +89,8 @@ func replayClasses(jobs, hist []core.SlotHold, threshold time.Duration) []string
 // lowest free; a short one takes the highest free of all. Each tree (when
 // recorded) runs at most one long job and one short job at a time. Among
 // eligible jobs, repos holding no running slot go ahead of repos that already
-// hold one, with first-come order within each tier (WP-2414).
+// hold one while the active-repo job has waited less than slotRepoFairMaxAge,
+// with first-come order within each tier (WP-2414).
 func replaySim(jobs, hist []core.SlotHold, n int, p replayParams) []replayOut {
 	n = max(1, n)
 	longSlots := replayLongSlots(n, p.LongShare)
@@ -135,10 +136,10 @@ func replaySim(jobs, hist []core.SlotHold, n int, p replayParams) []replayOut {
 				}
 			}
 			pickedW, pickedS := -1, -1
-			for _, activeTier := range []bool{false, true} {
+			for _, demotedTier := range []bool{false, true} {
 				for w, j := range waiting {
-					repoActive := jobs[j].Repo != "" && activeRepos[jobs[j].Repo]
-					if repoActive != activeTier {
+					repoDemoted := jobs[j].Repo != "" && activeRepos[jobs[j].Repo] && (now-jobs[j].QueuedAt) < slotRepoFairMaxAge.Milliseconds()
+					if repoDemoted != demotedTier {
 						continue
 					}
 					long := classes[j] == slotClassLong
@@ -478,6 +479,9 @@ func cmdSlotReplay(c *cli, args []string) error {
 func holdsFromWaits(recs []waitRec, since time.Time, machine string, slots int) []core.SlotHold {
 	var out []core.SlotHold
 	for i, r := range recs {
+		if r.Failed {
+			continue
+		}
 		queued := (r.At - r.Secs - r.Wait) * 1000
 		if queued < since.UnixMilli() {
 			continue

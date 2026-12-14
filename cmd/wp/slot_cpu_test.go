@@ -21,15 +21,16 @@ func TestSlotCPUQuota(t *testing.T) {
 	old := slotCPUWarn
 	slotCPUWarn = &warn
 	t.Cleanup(func() { slotCPUWarn = old })
+	def := defaultSlotCPUQuota(runtime.NumCPU())
 	for _, c := range []struct {
 		env   string
 		quota int
 		on    bool
 		warn  bool
 	}{
-		{"", 150, true, false}, {"300", 300, true, false}, {"150%", 150, true, false},
+		{"", def, true, false}, {"300", 300, true, false}, {"150%", 150, true, false},
 		{"off", 0, false, false}, {"OFF", 0, false, false},
-		{"lots", 150, true, true}, {"-5", 150, true, true}, {"0", 150, true, true},
+		{"lots", def, true, true}, {"-5", def, true, true}, {"0", def, true, true},
 	} {
 		warn.Reset()
 		t.Setenv(slotCPUEnv, c.env)
@@ -829,15 +830,34 @@ func TestRunSlotBoundScopeCancelDeliversTermBeforeKill(t *testing.T) {
 }
 
 // WP-2414: default per-slot CPU quota leaves at least 25% host CPU headroom
-// across all multi-core counts when paired with defaultSlots() = cores/2.
+// across all core counts (including single-core hosts) when paired with
+// defaultSlotsFor, and slotCPUQuota wires that default into scopeArgv.
 func TestSlotCPUDefaultLeavesHostHeadroom(t *testing.T) {
 	if slotCPUDefault != 150 {
 		t.Fatalf("slotCPUDefault = %d, want 150", slotCPUDefault)
 	}
-	for cores := 2; cores <= 32; cores++ {
-		slots := max(1, cores/2)
-		if got, maxAllowed := slots*slotCPUDefault, cores*75; got > maxAllowed {
-			t.Errorf("%d cores: %d slots * %d%% = %d%% > %d%% (75%% cap)", cores, slots, slotCPUDefault, got, maxAllowed)
+	if got := defaultSlotCPUQuota(0); got != slotCPUDefault {
+		t.Errorf("defaultSlotCPUQuota(0) = %d, want %d", got, slotCPUDefault)
+	}
+	if got := defaultSlotCPUQuota(1); got != 75 {
+		t.Errorf("defaultSlotCPUQuota(1) = %d, want 75", got)
+	}
+	for cores := 1; cores <= 32; cores++ {
+		slots := defaultSlotsFor(cores)
+		quota := defaultSlotCPUQuota(cores)
+		if got, maxAllowed := slots*quota, cores*75; got > maxAllowed {
+			t.Errorf("%d cores: %d slots * %d%% = %d%% > %d%% (75%% cap)", cores, slots, quota, got, maxAllowed)
 		}
+	}
+	t.Setenv(slotCPUEnv, "")
+	q, on := slotCPUQuota()
+	wantQ := defaultSlotCPUQuota(runtime.NumCPU())
+	if !on || q != wantQ {
+		t.Fatalf("slotCPUQuota() with unset %s = (%d, %v), want (%d, true)", slotCPUEnv, q, on, wantQ)
+	}
+	argv := scopeArgv("/usr/bin/systemd-run", "", q, []string{"go", "test", "./..."})
+	wantFlag := "CPUQuota=" + strconv.Itoa(wantQ) + "%"
+	if !slices.Contains(argv, wantFlag) {
+		t.Errorf("scopeArgv missing %q: %q", wantFlag, argv)
 	}
 }

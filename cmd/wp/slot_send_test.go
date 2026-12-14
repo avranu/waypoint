@@ -447,13 +447,13 @@ func TestSlotSendBatchFitsTheServerLimit(t *testing.T) {
 // rule without a bump fails here.
 func TestSlotPolicyVersionPinnedToTheRules(t *testing.T) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "long=%s runs=%d minRuns=%d cpu=%d", slotLongRun, slotClassRuns, slotClassMinRuns, slotCPUDefault)
+	fmt.Fprintf(&b, "long=%s runs=%d minRuns=%d cpu=%d fairAge=%s", slotLongRun, slotClassRuns, slotClassMinRuns, slotCPUDefault, slotRepoFairMaxAge)
 	for _, class := range []string{slotClassShort, slotClassLong} {
 		for n := 1; n <= 8; n++ {
 			fmt.Fprintf(&b, " %s/%d=%v", class, n, slotOrder(class, n))
 		}
 	}
-	const golden = "long=5m0s runs=5 minRuns=3 cpu=150 short/1=[0] short/2=[1 0] short/3=[2 1 0] short/4=[3 2 1 0] short/5=[4 3 2 1 0] short/6=[5 4 3 2 1 0] short/7=[6 5 4 3 2 1 0] short/8=[7 6 5 4 3 2 1 0] long/1=[0] long/2=[0] long/3=[0] long/4=[0 1] long/5=[0 1] long/6=[0 1 2] long/7=[0 1 2] long/8=[0 1 2 3]"
+	const golden = "long=5m0s runs=5 minRuns=3 cpu=150 fairAge=2m0s short/1=[0] short/2=[1 0] short/3=[2 1 0] short/4=[3 2 1 0] short/5=[4 3 2 1 0] short/6=[5 4 3 2 1 0] short/7=[6 5 4 3 2 1 0] short/8=[7 6 5 4 3 2 1 0] long/1=[0] long/2=[0] long/3=[0] long/4=[0 1] long/5=[0 1] long/6=[0 1 2] long/7=[0 1 2] long/8=[0 1 2 3]"
 	if b.String() != golden {
 		t.Errorf("the slot rules changed: bump slotPolicyVersion and update this test\ngot %q", b.String())
 	}

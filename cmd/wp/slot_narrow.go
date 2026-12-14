@@ -490,7 +490,7 @@ func (c *cli) runInSlotWith(name string, n int, argv []string, out, errw io.Writ
 		}
 		run.key += narrowedMark
 		run.shown += narrowedMark
-		run.narrowed, run.scoped, run.whole = true, true, false
+		run.narrowed, run.whole = true, false
 		if cmd != "" {
 			cmd += narrowedMark
 		}

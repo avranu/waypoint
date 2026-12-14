@@ -412,30 +412,42 @@ func TestSlotKeyIsTheSameForTestsumAndShip(t *testing.T) {
 }
 
 // A run whose WAYPOINT_SLOTS_HELD was lost waits on its own ancestor's tree
-// lock forever unless it goes on to a slot.
+// lock forever unless it goes on to a slot (for both long and short runs).
 func TestSlotLostHeldEnvDoesNotDeadlock(t *testing.T) {
-	slotEnv(t)
-	t.Setenv(slotHeldEnv, "")
 	bin, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("WP_TEST_MAIN", "1")
-	sqRepo(t)
-	sqSeed(t, "tests", "env -u WAYPOINT_SLOTS_HELD "+bin+" slot run tests -n 4 -- echo x", 1800, 3)
-	sqSeed(t, "tests", "echo x", 1800, 3)
-	var out, errb bytes.Buffer
-	done := make(chan int, 1)
-	go func() {
-		done <- run([]string{"slot", "run", "tests", "-n", "4", "--", "env", "-u", slotHeldEnv, bin, "slot", "run", "tests", "-n", "4", "--", "echo", "x"}, &out, &errb)
-	}()
-	select {
-	case code := <-done:
-		if code != 0 || !strings.Contains(out.String(), "x") {
-			t.Fatalf("code %d out %q err %q", code, out.String(), errb.String())
-		}
-	case <-time.After(20 * time.Second):
-		t.Fatal("the inner run waited on its ancestor's worktree lock")
+	for _, tc := range []struct {
+		name     string
+		seedLong bool
+	}{
+		{"long", true},
+		{"short", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slotEnv(t)
+			t.Setenv(slotHeldEnv, "")
+			t.Setenv("WP_TEST_MAIN", "1")
+			sqRepo(t)
+			if tc.seedLong {
+				sqSeed(t, "tests", "env -u WAYPOINT_SLOTS_HELD "+bin+" slot run tests -n 4 -- echo x", 1800, 3)
+				sqSeed(t, "tests", "echo x", 1800, 3)
+			}
+			var out, errb bytes.Buffer
+			done := make(chan int, 1)
+			go func() {
+				done <- run([]string{"slot", "run", "tests", "-n", "4", "--", "env", "-u", slotHeldEnv, bin, "slot", "run", "tests", "-n", "4", "--", "echo", "x"}, &out, &errb)
+			}()
+			select {
+			case code := <-done:
+				if code != 0 || !strings.Contains(out.String(), "x") {
+					t.Fatalf("code %d out %q err %q", code, out.String(), errb.String())
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatal("the inner run waited on its ancestor's worktree lock")
+			}
+		})
 	}
 }
 
@@ -535,8 +547,16 @@ func TestSlotTransientSpikeDoesNotPromoteToLong(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		slowScoped = append(slowScoped, r("wp test go", slow))
 	}
-	if class, _, runs := slotClassFor(slowScoped, "tests", "/a/.git", "wp test go", slotRun{key: "wp test go", shown: "wp test go", scoped: true}); class != slotClassShort || runs != 5 {
+	if class, _, runs := slotClassFor(slowScoped, "tests", "/a/.git", "wp test go", slotRun{key: "wp test go", shown: "wp test go"}); class != slotClassShort || runs != 5 {
 		t.Errorf("wp test go with 5 slow runs: class=%s runs=%d, want short 5", class, runs)
+	}
+	narrowKey := "go test ./pkg" + narrowedMark
+	var slowNarrowed []waitRec
+	for i := 0; i < 5; i++ {
+		slowNarrowed = append(slowNarrowed, r(narrowKey, slow))
+	}
+	if class, _, runs := slotClassFor(slowNarrowed, "tests", "/a/.git", narrowKey, slotRun{key: narrowKey, shown: narrowKey, narrowed: true}); class != slotClassShort || runs != 5 {
+		t.Errorf("narrowed run with 5 slow runs: class=%s runs=%d, want short 5", class, runs)
 	}
 }
 
@@ -577,18 +597,17 @@ func TestSlotWorktreeRunsOneShortRunAtATime(t *testing.T) {
 	if out, err := exec.Command("git", "-C", otherDir, "init", "-q").CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v %s", err, out)
 	}
-	origWD, _ := os.Getwd()
-	if err := os.Chdir(otherDir); err != nil {
+	origWD, err := os.Getwd()
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Chdir(otherDir)
 	c3, _, _ := sqCLI()
 	_, relOther, err := c3.takeSlot(context.Background(), "tests", 4)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chdir(origWD); err != nil {
-		t.Fatal(err)
-	}
+	t.Chdir(origWD)
 	if h := sqHeld(t, "tests", 4); len(h) != 2 {
 		t.Errorf("different worktree short run held slots %v, want two", h)
 	}

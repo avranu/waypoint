@@ -22,10 +22,12 @@ import (
 const (
 	// slotCPUEnv is the quota of a run as a percent of one core, or "off".
 	slotCPUEnv = "WAYPOINT_SLOT_CPU"
-	// slotCPUDefault is that quota unset: 1.5 cores. With defaultSlots() at half
-	// the host cores, defaultSlots() * 150% <= 75% of host CPU on multi-core
-	// machines (e.g. 4 * 150% = 600% on 8 cores), reserving 25% headroom for the
-	// OS, agents, hooks, and server (WP-2414); set it with WAYPOINT_SLOT_CPU.
+	// slotCPUDefault is the cap on the default quota: 1.5 cores. Under cgroup
+	// and systemd scope enforcement (and Go builds under the env fallback, which
+	// caps Go at max(1, quota/100) cores; non-Go commands have no OS-level cap
+	// on the env fallback path), defaultSlotsFor(cores) * defaultSlotCPUQuota(cores)
+	// <= cores * 75%, reserving at least 25% host CPU headroom across all core
+	// counts including single-core hosts (WP-2414); set it with WAYPOINT_SLOT_CPU.
 	slotCPUDefault = 150
 	// slotCPUSlice holds every scope this makes.
 	slotCPUSlice = "waypoint-tests.slice"
@@ -46,14 +48,26 @@ var slotCPUWarn io.Writer = os.Stderr
 // said), so a run that asks for its bound twice says one once.
 var slotCPUWarned sync.Map
 
+// defaultSlotCPUQuota returns the default per-slot CPU quota (percent of one
+// core) for a host with cores CPU cores so defaultSlotsFor(cores) * quota <=
+// cores * 75% across all core counts including single-core hosts (WP-2414).
+func defaultSlotCPUQuota(cores int) int {
+	if cores <= 0 {
+		return slotCPUDefault
+	}
+	slots := defaultSlotsFor(cores)
+	return min(slotCPUDefault, max(50, (cores*75)/slots))
+}
+
 // slotCPUQuota is the quota in percent of one core; on false means off. A
 // value that is not a number is said once on stderr and the default is used:
 // the run is not refused over a setting.
 func slotCPUQuota() (quota int, on bool) {
+	def := defaultSlotCPUQuota(runtime.NumCPU())
 	v := strings.TrimSpace(os.Getenv(slotCPUEnv))
 	switch strings.ToLower(v) {
 	case "":
-		return slotCPUDefault, true
+		return def, true
 	case "off":
 		return 0, false
 	}
@@ -64,10 +78,10 @@ func slotCPUQuota() (quota int, on bool) {
 			v string
 		}
 		if _, again := slotCPUWarned.LoadOrStore(said{slotCPUWarn, v}, true); again {
-			return slotCPUDefault, true
+			return def, true
 		}
-		_, _ = fmt.Fprintf(slotCPUWarn, "wp slot: %s=%q is not a percent of one core (for example 150) or off; using %d\n", slotCPUEnv, v, slotCPUDefault)
-		return slotCPUDefault, true
+		_, _ = fmt.Fprintf(slotCPUWarn, "wp slot: %s=%q is not a percent of one core (for example 150) or off; using %d\n", slotCPUEnv, v, def)
+		return def, true
 	}
 	return n, true
 }

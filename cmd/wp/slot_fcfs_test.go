@@ -453,3 +453,69 @@ func TestSlotRepoFairnessUnrepresentedRepoPassesActiveRepo(t *testing.T) {
 	holdB2 := fcfsGot(t, chB2, 3*time.Second)
 	holdB2.release()
 }
+
+// WP-2414 (audit 4592.6): per-repo fairness uses bounded aging so an active
+// repo's waiter yields to a slot-less repo while younger than slotRepoFairMaxAge,
+// but once it has waited >= slotRepoFairMaxAge it rejoins tier 0 at its original
+// arrival time and cannot be starved indefinitely.
+func TestSlotRepoFairnessBoundedAging(t *testing.T) {
+	dir := fcfsDir(t)
+	now := time.Now()
+	const repoA = "/repos/alpha/.git"
+	const repoB = "/repos/beta/.git"
+
+	fcfsLockRepo(t, dir, "tests", 0, repoA)
+
+	// Young active-repo waiter (< slotRepoFairMaxAge) still yields to a newer slot-less repo B.
+	youngAt := now.Add(-30 * time.Second).UnixNano()
+	goneYoung := fcfsWaiterRepo(t, dir, "tests", 4194021, youngAt, []int{1}, repoA)
+	if b := slotBlockedSlotsFor(dir, "tests", repoB, now.Add(-5*time.Second).UnixNano(), now); b(1) {
+		t.Errorf("slot-less repo B was blocked by young active repo A waiter")
+	}
+	goneYoung()
+
+	// Aged active-repo waiter (>= slotRepoFairMaxAge) rejoins tier 0 at its original
+	// arrival time, so a newer slot-less repo B waiter is blocked by it.
+	agedAt := now.Add(-slotRepoFairMaxAge).UnixNano()
+	goneAged := fcfsWaiterRepo(t, dir, "tests", 4194022, agedAt, []int{1}, repoA)
+	if b := slotBlockedSlotsFor(dir, "tests", repoB, now.Add(-5*time.Second).UnixNano(), now); !b(1) {
+		t.Errorf("slot-less repo B passed an aged active repo A waiter (waited %v)", slotRepoFairMaxAge)
+	}
+	goneAged()
+
+	// Symmetrically, an aged active-repo waiter is NOT blocked by a newer slot-less repo B waiter.
+	goneB := fcfsWaiterRepo(t, dir, "tests", 4194023, now.Add(-5*time.Second).UnixNano(), []int{1}, repoB)
+	if b := slotBlockedSlotsFor(dir, "tests", repoA, agedAt, now); b(1) {
+		t.Errorf("aged active repo A waiter was blocked by newer slot-less repo B waiter")
+	}
+	goneB()
+}
+
+// WP-2414 (audit 4592.7): direct acquireSlot callers (such as escapes.go) pass
+// their repo via withSlotRepo so the lock file records it and per-repo fairness
+// treats that repo as active.
+func TestAcquireSlotWithSlotRepoRecordsRepo(t *testing.T) {
+	dir := fcfsDir(t)
+	now := time.Now()
+	const repoA = "/repos/alpha/.git"
+	const repoB = "/repos/beta/.git"
+
+	h, err := acquireSlot(withSlotRepo(context.Background(), repoA), "tests", 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.release()
+
+	holders := slotHolders(dir, "tests")
+	if len(holders) != 1 || holders[0].Repo != repoA {
+		t.Fatalf("slotHolders = %+v, want one holder with Repo %q", holders, repoA)
+	}
+
+	// Because repoA is active on slot 0, a younger waiter from repoA does not
+	// block a later arrival from unrepresented repoB on slot 1.
+	goneA := fcfsWaiterRepo(t, dir, "tests", 4194031, now.Add(-10*time.Second).UnixNano(), []int{1}, repoA)
+	defer goneA()
+	if b := slotBlockedSlotsFor(dir, "tests", repoB, now.UnixNano(), now); b(1) {
+		t.Errorf("unrepresented repoB was blocked by active repoA held via withSlotRepo")
+	}
+}
