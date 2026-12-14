@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -367,6 +368,36 @@ func TestHealthReviewStatusAndConfigCLI(t *testing.T) {
 	}
 	if !cfg.Monthly.Enabled || cfg.Monthly.At != "08:30" || cfg.Monthly.MonthDay != 15 || !cfg.Monthly.WakeOnlyOnChange || cfg.Monthly.ExtraPrompt != "Check Go security advisories" {
 		t.Fatalf("schedule flags alongside --add-check were not applied: %+v", cfg.Monthly)
+	}
+
+	// --add-check --off disables only the new check, whichever cadence flags
+	// accompany it; the cadence schedule is left as it was.
+	for _, tc := range []struct {
+		id   string
+		args []string
+	}{
+		{"off_cadence", []string{"--cadence", "monthly"}},
+		{"off_check_cadence", []string{"--check-cadence", "monthly"}},
+		{"off_both", []string{"--cadence", "monthly", "--check-cadence", "weekly"}},
+		{"off_both_sched", []string{"--cadence", "monthly", "--check-cadence", "weekly", "--at", "09:15"}},
+	} {
+		args := append([]string{"health-review", "config", "--add-check", tc.id, "--title", "T", "--check-prompt", "P", "--off"}, tc.args...)
+		if _, errb, code := runCLIWithMock(t, srv, "WP", args...); code != 0 {
+			t.Fatalf("%s: config --add-check --off failed: code=%d err=%s", tc.id, code, errb)
+		}
+		idx := slices.IndexFunc(cfg.Checks, func(ch core.PeriodicReviewCheckConfig) bool { return ch.ID == tc.id })
+		if idx < 0 {
+			t.Fatalf("%s: check not added: %+v", tc.id, cfg.Checks)
+		}
+		if cfg.Checks[idx].Enabled {
+			t.Errorf("%s: --off with --add-check left the new check enabled", tc.id)
+		}
+		if !cfg.Monthly.Enabled {
+			t.Errorf("%s: --off with --add-check disabled the monthly schedule", tc.id)
+		}
+	}
+	if cfg.Monthly.At != "09:15" {
+		t.Errorf("schedule flag alongside --add-check --off not applied: %+v", cfg.Monthly)
 	}
 
 	// Refusing to remove a built-in check.

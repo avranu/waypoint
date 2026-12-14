@@ -194,7 +194,7 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 
 	cadence := fs.String("cadence", "", "`CADENCE`: daily, weekly, or monthly")
 	on := fs.Bool("on", false, "turn the named --cadence or --check on")
-	off := fs.Bool("off", false, "turn the named --cadence or --check off")
+	off := fs.Bool("off", false, "turn the named --cadence or --check off (with --add-check: add the new check disabled)")
 	at := fs.String("at", "", "`HH:MM`: schedule time for --cadence (00:00..23:59)")
 	weekday := fs.Int("weekday", -1, "`0-6`: day of week for --cadence weekly (0=Sun..6=Sat)")
 	monthDay := fs.Int("month-day", 0, "`1-28`: day of month for --cadence monthly")
@@ -345,15 +345,13 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 				return fmt.Errorf("check %q already exists; use --check %s to edit it", id, id)
 			}
 		}
-		checkEnabled := true
-		if *off && (!visited["check-cadence"] || strings.TrimSpace(*cadence) == "") {
-			checkEnabled = false
-		}
+		// With --add-check, --off always disables the new check (never the
+		// cadence schedule), whichever of --cadence/--check-cadence is given.
 		cfg.Checks = append(cfg.Checks, core.PeriodicReviewCheckConfig{
 			ID:      id,
 			Title:   t,
 			Cadence: cad,
-			Enabled: checkEnabled,
+			Enabled: !*off,
 			Prompt:  pr,
 			Builtin: false,
 		})
