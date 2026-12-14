@@ -312,7 +312,7 @@ func (t *burnTree) add(fileID string, a *burnAgent, line []byte, prices []burnPr
 			ctx := u.Input + u.CacheRead + u.CacheCreation
 			t.recordBurn(a, model, ctx, cost, cr, parseTS(l.Timestamp))
 			if fileID == "main" {
-				t.runCost(cost, u.Input, u.Output, u.CacheRead, cw5, cw1)
+				t.runCost(cost)
 			}
 			return
 		}
@@ -812,7 +812,7 @@ func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 		if !quiet {
 			text, mutated = st.decide(burnNow())
 			if meter {
-				if line, told := st.Tree.runNote(prices); told {
+				if line, told := st.Tree.runNote(); told {
 					text, mutated = strings.TrimSpace(text+"\n"+line), true
 				}
 			}

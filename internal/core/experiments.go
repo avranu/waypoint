@@ -109,7 +109,7 @@ var experimentDefs = []ExperimentDef{
 	},
 	{
 		Key: ExpRunMeter, Title: "Run meter",
-		Question: "Does telling a Fable or Opus main thread what its own implementation run has cost (lines of code written, reads, compactions and list-price cost since it last started an agent that edits), once at 400 lines, move implementation off it and cut cost?",
+		Question: "Does telling a Fable or Opus main thread what its own implementation run has done (lines of code written, edits, reads and compactions since it last started an agent that edits) and that a worker can take the implementing, once per run at 400 lines, move implementation off it and cut cost?",
 		Arms:     []ExperimentArm{{Key: "on", Label: "Meter on", Control: true}, {Key: "off", Label: "Meter off"}},
 		Weights:  map[string]int{"on": 1, "off": 1},
 		Where:    "The PostToolUse hook states the run's figures to the main thread once per run, or stays quiet; it counts the run either way.",

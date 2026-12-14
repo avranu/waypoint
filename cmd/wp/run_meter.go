@@ -30,14 +30,12 @@ const runMeterCost = 5.0
 // mainRun is the main thread's current run.
 type mainRun struct {
 	Agents      int     `json:"agents,omitempty"` // agents the thread started before this run
-	Cost        float64 `json:"cost,omitempty"`
-	Lines       int     `json:"lines,omitempty"` // lines of code written (Edit, Write, MultiEdit)
+	Cost        float64 `json:"cost,omitempty"`   // list price; picks runs, never printed
+	Lines       int     `json:"lines,omitempty"`  // lines of code written (Edit, Write, MultiEdit)
 	Edits       int     `json:"edits,omitempty"`
 	Reads       int     `json:"reads,omitempty"` // Read, Grep, Glob, and shell reads
 	Compactions int     `json:"compactions,omitempty"`
-	// Tokens by kind, to price the run at Sonnet's prices.
-	In, Out, CR, CW5, CW1 int64 `json:",omitempty"`
-	Told                  bool  `json:"told,omitempty"`
+	Told        bool    `json:"told,omitempty"`
 }
 
 var (
@@ -194,30 +192,23 @@ func isCodePath(p string) bool {
 	return !strings.HasPrefix(s, "/tmp/") && !strings.Contains(s, "/.claude/") && !strings.Contains(s, "/scratch")
 }
 
-// runCost adds one main-thread API call to the run.
-func (t *burnTree) runCost(cost float64, in, out, cr, cw5, cw1 int64) {
+// runCost adds one main-thread API call's list-price cost to the run.
+func (t *burnTree) runCost(cost float64) {
 	if t.Run == nil {
 		t.Run = &mainRun{}
 	}
-	r := t.Run
-	r.Cost += cost
-	r.In += in
-	r.Out += out
-	r.CR += cr
-	r.CW5 += cw5
-	r.CW1 += cw1
+	t.Run.Cost += cost
 }
 
 // runNote is the meter's line, once per run: "" until the run has written
 // runMeterLines lines on a Fable or Opus main thread. The bool: whether the
 // state changed.
-func (t *burnTree) runNote(prices []burnPrice) (string, bool) {
+func (t *burnTree) runNote() (string, bool) {
 	r, main := t.Run, t.Agents["main"]
 	if r == nil || r.Told || r.Lines < runMeterLines || r.Cost < runMeterCost || main == nil {
 		return "", false
 	}
-	fam := premiumFamily(main.Model)
-	if fam == "" {
+	if premiumFamily(main.Model) == "" {
 		return "", false
 	}
 	r.Told = true
@@ -233,9 +224,8 @@ func (t *burnTree) runNote(prices []burnPrice) (string, bool) {
 	default:
 		comp = fmt.Sprintf(", %d compactions", r.Compactions)
 	}
-	s := burnPriceFor(prices, "claude-sonnet-5-5")
-	sonnet := (float64(r.In)*s.Input + float64(r.Out)*s.Output + float64(r.CR)*s.CacheRead +
-		float64(r.CW5)*s.CacheWrite5m + float64(r.CW1)*s.CacheWrite1h) / 1e6
-	return fmt.Sprintf("Run meter: since this session %s, it has written %d lines of code in %d edits, with %d reads%s; those calls cost about $%.0f on %s at list price (the same tokens at Sonnet's prices: about $%.0f).",
-		since, r.Lines, r.Edits, r.Reads, comp, r.Cost, fam, sonnet), true
+	// No spend, price or quota text reaches the model (Jess, 2026-12-14, on
+	// WP-2396); runMeterCost only picks which runs are worth a line.
+	return fmt.Sprintf("Run meter: since this session %s, it has written %d lines of code in %d edits, with %d reads%s. A worker agent can take the implementing from here.",
+		since, r.Lines, r.Edits, r.Reads, comp), true
 }

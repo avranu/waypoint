@@ -67,14 +67,15 @@ func TestRunMeterTellsMainThreadOncePerRun(t *testing.T) {
 		t.Fatalf("a subagent's tool call is not told: %s", got)
 	}
 	got := burnRunAs(t, c, "m1", main, "")
-	for _, want := range []string{"Run meter: since this session began, it has written 410 lines of code in 2 edits, with 2 reads, 1 compaction", "on Fable at list price", "at Sonnet's prices: about $"} {
+	for _, want := range []string{"Run meter: since this session began, it has written 410 lines of code in 2 edits, with 2 reads, 1 compaction.", "A worker agent can take the implementing"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q in %s", want, got)
 		}
 	}
-	for _, never := range []string{"quota", "guard", "%"} {
+	// No spend, price, budget or quota text reaches the model (Jess, 2026-12-14).
+	for _, never := range []string{"quota", "guard", "%", "$", "cost", "price", "budget", "spen"} {
 		if strings.Contains(strings.ToLower(got), never) {
-			t.Fatalf("the meter states the run's facts only, not %q: %s", never, got)
+			t.Fatalf("the meter states the run's work only, not %q: %s", never, got)
 		}
 	}
 	appendBurn(t, main, toolLine("a7", fable, t0, "Edit", map[string]any{"file_path": "/w/x.go", "new_string": codeLines(50)}))
@@ -117,7 +118,7 @@ func TestRunMeterQuietOnCheaperModelsAndOffArm(t *testing.T) {
 		t.Fatalf("a run that cost under $5 is not worth telling: %s", got)
 	}
 	writeBurnFile(t, main, toolLine("b2", opus, t0, "Write", map[string]any{"file_path": "/w/x.go", "content": codeLines(900)}))
-	if got := burnRunAs(t, &cli{dir: t.TempDir()}, "q3", main, ""); !strings.Contains(got, "on Opus at list price") {
+	if got := burnRunAs(t, &cli{dir: t.TempDir()}, "q3", main, ""); !strings.Contains(got, "Run meter: since this session began, it has written 900 lines") {
 		t.Fatalf("an Opus main thread is metered: %s", got)
 	}
 }
