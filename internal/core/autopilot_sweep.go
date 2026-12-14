@@ -126,30 +126,17 @@ func releaseOwnTask(ctx context.Context, q interface {
 	return err
 }
 
-// bindT3SQL binds a T3 start to the open session that fits it
-// (startSessionFitSQL, the rule the hook bind and an explicit take use too)
-// and is on its branch or in its worktree (match), for steps whose col
-// (next_branch or next_worktree) is known.
-// Args: skewMS, user, project, StepStarted, since.
-func bindT3SQL(col, match string) string {
-	return `UPDATE autopilot_steps SET next_session = (
+// bindT3ThreadSQL binds a T3 start to the open session in the T3 thread its
+// runner launched (startSessionFitSQL, the rule the hook bind and an explicit
+// take use too), for a start whose session the hook couldn't bind (it ran
+// before the job reported the thread). Args: skewMS, user, project,
+// StepStarted, since.
+const bindT3ThreadSQL = `UPDATE autopilot_steps SET next_session = (
 			SELECT x.id FROM agent_sessions x
-			WHERE ` + match + ` AND ` + startSessionFitSQL + `
+			WHERE ` + startSessionFitSQL + `
 			ORDER BY x.id LIMIT 1),
 			next_session_at = coalesce(next_session_at, updated_at)
-		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND ` + col + ` != '' AND next_issue IS NOT NULL AND updated_at > ?`
-}
-
-var (
-	// bindT3StartBranchSQL: the session's first branch (start_branch, kept
-	// when it checks out another) is the start's.
-	bindT3StartBranchSQL = bindT3SQL("next_branch", startSessionByStartBranch)
-	// bindT3BranchSQL: the session is on the start's branch now (sessions
-	// from before start_branch existed).
-	bindT3BranchSQL = bindT3SQL("next_branch", startSessionByBranch)
-	// bindT3WorktreeSQL: the session runs in the start's reported worktree.
-	bindT3WorktreeSQL = bindT3SQL("next_worktree", startSessionByWorktree)
-)
+		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_thread_id != '' AND next_issue IS NOT NULL AND updated_at > ?`
 
 // bindPrestartedSQL binds the step of a prestarted T3 session (see bindOwnSessions).
 const bindPrestartedSQL = `UPDATE autopilot_steps SET next_session = (
@@ -167,7 +154,7 @@ const bindPrestartedSQL = `UPDATE autopilot_steps SET next_session = (
 // bindOwnSessions fills in the session of a start whose session Waypoint
 // hadn't heard of when its job finished: the first run on its task since,
 // the session that consumed its step-tagged kickoff prompt, the open session
-// on its unique T3 branch or worktree, or (for prestarted T3 sessions) the
+// in the T3 thread its runner launched, or (for prestarted T3 sessions) the
 // first worktree session that consumed an autopilot kickoff prompt in the
 // project since the step began.
 func (s *Service) bindOwnSessions(ctx context.Context, userID, projectID, now int64) error {
@@ -199,16 +186,8 @@ func (s *Service) bindOwnSessions(ctx context.Context, userID, projectID, now in
 		TypedKickoff, userID, projectID, StepStarted, since); err != nil {
 		return err
 	}
-	// T3 branch and worktree binds (indexed, O(log N) under write lock, clock-skew tolerant).
-	if _, err := s.db.W.ExecContext(ctx, bindT3StartBranchSQL,
-		skew, userID, projectID, StepStarted, since); err != nil {
-		return err
-	}
-	if _, err := s.db.W.ExecContext(ctx, bindT3BranchSQL,
-		skew, userID, projectID, StepStarted, since); err != nil {
-		return err
-	}
-	if _, err := s.db.W.ExecContext(ctx, bindT3WorktreeSQL,
+	// T3 thread bind (indexed, O(log N) under the write lock).
+	if _, err := s.db.W.ExecContext(ctx, bindT3ThreadSQL,
 		skew, userID, projectID, StepStarted, since); err != nil {
 		return err
 	}
@@ -501,12 +480,16 @@ func (s *Service) ownStartFinished(ctx context.Context, st *stepRow, job *Runner
 							s.log.WarnContext(ctx, "autopilot: the machine of a T3 start", "step", st.id, "err", err)
 						}
 					}
-					// A session already in another T3 thread is not this one,
-					// nor is one with no thread a person typed into (it is
-					// theirs: startSessionHostSQL).
+					// A session already in another T3 thread is not this one.
+					// One in no thread is only when it came in by CLI header
+					// (via_header): a harness with no hooks has no other way
+					// to say which thread it runs in. A session with hooks
+					// reports its thread itself (T3CODE_THREAD_ID), so one
+					// that reported none runs outside T3, a person's own in
+					// the start's worktree included (startSessionHostSQL).
 					if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
 						WHERE user_id = ? AND started_at >= (SELECT created_at FROM autopilot_steps WHERE id = ?)
-						  AND (t3_thread_id = ? OR (t3_thread_id = '' AND typed_at IS NULL AND ? != '' AND ? != '' AND cwd = ? AND machine = ?))
+						  AND (t3_thread_id = ? OR (t3_thread_id = '' AND via_header = 1 AND ? != '' AND ? != '' AND cwd = ? AND machine = ?))
 						ORDER BY (t3_thread_id = ?) DESC, id DESC LIMIT 1`,
 						st.userID, st.id, tid, wt, mach, wt, mach, tid).Scan(&next); err != nil && !errors.Is(err, sql.ErrNoRows) {
 						s.log.WarnContext(ctx, "autopilot: the session of a T3 start", "step", st.id, "err", err)

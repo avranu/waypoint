@@ -155,6 +155,7 @@ func TestSweepDoesNotRestartLiveT3SessionPastClaimLeaseAndHold(t *testing.T) {
 		res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{
 			hook("box", "t3-live", "SessionStart", func(h *HookEvent) {
 				h.Source = "startup"
+				h.T3ThreadID = "thr_abc"
 				h.Cwd = "/tmp/wt-live"
 				h.Branch = "autopilot-app-2"
 				h.Worktree = true
@@ -191,10 +192,10 @@ func TestSweepDoesNotRestartLiveT3SessionPastClaimLeaseAndHold(t *testing.T) {
 	})
 }
 
-// TestT3BranchBindSurvivesBranchSwitchAndClockSkew covers WP-2345 items 6 & 7:
-// start_branch is recorded on first hook and never overwritten when the session
-// checks out another branch, and binding tolerates minor hook clock skew.
-func TestT3BranchBindSurvivesBranchSwitchAndClockSkew(t *testing.T) {
+// TestT3ThreadBindSurvivesBranchSwitchAndClockSkew covers WP-2345 items 6 & 7:
+// the session in the start's T3 thread binds by that thread whatever branch
+// it checks out after startup, and binding tolerates minor hook clock skew.
+func TestT3ThreadBindSurvivesBranchSwitchAndClockSkew(t *testing.T) {
 	a := newSweepEnv(t)
 	_, st := t3StartStep(a, "autopilot-app-2", "")
 
@@ -205,6 +206,7 @@ func TestT3BranchBindSurvivesBranchSwitchAndClockSkew(t *testing.T) {
 		hook("box", "t3-skew", "SessionStart", func(h *HookEvent) {
 			h.At = skewedAt
 			h.Source = "startup"
+			h.T3ThreadID = "thr_abc"
 			h.Cwd = "/tmp/wt-skew"
 			h.Branch = "autopilot-app-2"
 			h.Worktree = true
@@ -220,8 +222,8 @@ func TestT3BranchBindSurvivesBranchSwitchAndClockSkew(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Even if we reset next_session to test bindOwnSessions directly, start_branch
-	// plus skew tolerance must bind it cleanly.
+	// Even if we reset next_session to test bindOwnSessions directly, the
+	// thread plus skew tolerance must bind it cleanly.
 	if _, err := a.s.db.W.Exec(`UPDATE autopilot_steps SET next_session = NULL WHERE id = ?`, st.id); err != nil {
 		t.Fatal(err)
 	}
@@ -231,7 +233,7 @@ func TestT3BranchBindSurvivesBranchSwitchAndClockSkew(t *testing.T) {
 	var bound sql.NullInt64
 	_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&bound)
 	if !bound.Valid || bound.Int64 != res.Session {
-		t.Fatalf("step bound = %v, want %d (start_branch + skew tolerance)", bound, res.Session)
+		t.Fatalf("step bound = %v, want %d (thread + skew tolerance)", bound, res.Session)
 	}
 }
 
@@ -244,6 +246,7 @@ func TestDeadT3SessionReleasesActiveDispatchImmediately(t *testing.T) {
 	res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{
 		hook("box", "t3-die", "SessionStart", func(h *HookEvent) {
 			h.Source = "startup"
+			h.T3ThreadID = "thr_abc"
 			h.Cwd = "/tmp/wt-die"
 			h.Branch = "autopilot-app-2"
 			h.Worktree = true
@@ -361,40 +364,13 @@ func TestFailedT3StartReleasesPrestartRunAndClaim(t *testing.T) {
 }
 
 // TestBindT3QueriesUseOpenSessionIndexes verifies the minute-sweep T3 bind
-// queries use partial indexes instead of scanning agent_sessions (WP-2338).
+// and an unbound start's liveness look sessions up by thread through the
+// agent_sessions_t3_thread index instead of scanning agent_sessions (WP-2338).
 func TestBindT3QueriesUseOpenSessionIndexes(t *testing.T) {
 	e := newEnv(t)
-	cases := []struct {
-		name, sql, wantIdx string
-	}{
-		{"start_branch", bindT3StartBranchSQL, "agent_sessions_open_start_branch"},
-		{"branch", bindT3BranchSQL, "agent_sessions_open_branch"},
-		{"worktree", bindT3WorktreeSQL, "agent_sessions_open_cwd"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			rows, err := e.s.db.R.Query(`EXPLAIN QUERY PLAN `+tc.sql, 0, 1, 1, StepStarted, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer rows.Close()
-			var plan []string
-			for rows.Next() {
-				var id, parent, unused int
-				var detail string
-				if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
-					t.Fatal(err)
-				}
-				plan = append(plan, detail)
-			}
-			got := strings.Join(plan, "\n")
-			if !strings.Contains(got, tc.wantIdx) || strings.Contains(got, "SCAN x") {
-				t.Fatalf("%s bind doesn't use %s:\n%s", tc.name, tc.wantIdx, got)
-			}
-		})
-	}
-	t.Run("liveness", func(t *testing.T) {
-		rows, err := e.s.db.R.Query(`EXPLAIN QUERY PLAN `+liveStartSessionSQL, liveStartSessionArgs(1, 0)...)
+	plan := func(t *testing.T, q string, args ...any) string {
+		t.Helper()
+		rows, err := e.s.db.R.Query(`EXPLAIN QUERY PLAN `+q, args...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -408,13 +384,16 @@ func TestBindT3QueriesUseOpenSessionIndexes(t *testing.T) {
 			}
 			plan = append(plan, detail)
 		}
-		got := strings.Join(plan, "\n")
-		for _, idx := range []string{"agent_sessions_open_start_branch", "agent_sessions_open_branch", "agent_sessions_open_cwd"} {
-			if !strings.Contains(got, idx) || strings.Contains(got, "SCAN x") {
-				t.Fatalf("unbound start liveness doesn't use %s:\n%s", idx, got)
-			}
+		return strings.Join(plan, "\n")
+	}
+	for name, got := range map[string]string{
+		"thread bind": plan(t, bindT3ThreadSQL, 0, 1, 1, StepStarted, 0),
+		"liveness":    plan(t, liveStartSessionSQL, liveStartSessionArgs(1, 0)...),
+	} {
+		if !strings.Contains(got, "agent_sessions_t3_thread") || strings.Contains(got, "SCAN x") {
+			t.Fatalf("%s doesn't use agent_sessions_t3_thread:\n%s", name, got)
 		}
-	})
+	}
 }
 
 // TestExplicitWpNextBlockedByLiveActiveDispatchAndCannotHijack covers 4293.3:
@@ -425,9 +404,10 @@ func TestExplicitWpNextBlockedByLiveActiveDispatchAndCannotHijack(t *testing.T) 
 		a := newSweepEnv(t)
 		next, st := t3StartStep(a, "autopilot-app-2", "")
 
-		// Real T3 session binds via branch.
+		// Real T3 session binds via its thread.
 		realRes, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-real", "SessionStart", func(h *HookEvent) {
 			h.Source = "startup"
+			h.T3ThreadID = "thr_abc"
 			h.Branch = "autopilot-app-2"
 			h.Cwd = "/work/wt-real"
 		})})
@@ -466,7 +446,7 @@ func TestExplicitWpNextBlockedByLiveActiveDispatchAndCannotHijack(t *testing.T) 
 		}
 	})
 
-	t.Run("unbound branch-tagged dispatch refuses foreign explicit take and allows matching branch", func(t *testing.T) {
+	t.Run("unbound T3 dispatch refuses foreign explicit take and allows its own thread", func(t *testing.T) {
 		a := newSweepEnv(t)
 		next, st := t3StartStep(a, "autopilot-app-2", "/work/wt-app-2")
 
@@ -496,9 +476,10 @@ func TestExplicitWpNextBlockedByLiveActiveDispatchAndCannotHijack(t *testing.T) 
 			t.Fatalf("foreign take hijacked next_session = %d, want NULL", bound.Int64)
 		}
 
-		// Real session on the step's branch can take and bind.
+		// Real session in the step's thread can take and bind.
 		realRes, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-real", "SessionStart", func(h *HookEvent) {
 			h.Source = "startup"
+			h.T3ThreadID = "thr_abc"
 			h.Branch = "autopilot-app-2"
 			h.Cwd = "/work/wt-app-2"
 		})})
@@ -508,7 +489,7 @@ func TestExplicitWpNextBlockedByLiveActiveDispatchAndCannotHijack(t *testing.T) 
 		realActor := *a.ag
 		realActor.Session = realRes.Session
 		if _, err := a.s.AgentTake(a.ctx, &realActor, next.Key, ""); err != nil {
-			t.Fatalf("real session on matching branch failed AgentTake: %v", err)
+			t.Fatalf("real session in its own thread failed AgentTake: %v", err)
 		}
 		_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&bound)
 		if !bound.Valid || bound.Int64 != realRes.Session {
@@ -527,6 +508,7 @@ func TestOtherSessionTerminalRunDoesNotClearBoundActiveDispatch(t *testing.T) {
 	// Bind live session S1.
 	s1Res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-s1", "SessionStart", func(h *HookEvent) {
 		h.Source = "startup"
+		h.T3ThreadID = "thr_abc"
 		h.Branch = "autopilot-app-2"
 	})})
 	if err != nil {
@@ -582,11 +564,12 @@ func TestSilentCrashedSessionOnUnboundBranchAndDeadUnboundAtOnce(t *testing.T) {
 		a := newSweepEnv(t)
 		_, st := t3StartStep(a, "autopilot-app-2", "")
 
-		// Insert an open session on the branch directly (simulating a session that
-		// never bound to next_session and then crashed without SessionEnd).
+		// Insert an open session in the start's thread directly (simulating a
+		// session that never bound to next_session and then crashed without
+		// SessionEnd).
 		now := a.clockNow().UnixMilli()
-		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, branch, start_branch, state, started_at, last_seen_at)
-			VALUES (?,?,?,?,?,?,?,?)`, a.admin.User.ID, "box", "crashed-1", "autopilot-app-2", "autopilot-app-2", SessionWorking, now, now); err != nil {
+		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, branch, t3_thread_id, state, started_at, last_seen_at)
+			VALUES (?,?,?,?,?,?,?,?)`, a.admin.User.ID, "box", "crashed-1", "autopilot-app-2", "thr_abc", SessionWorking, now, now); err != nil {
 			t.Fatal(err)
 		}
 		// Keep the step's own updated_at fresh at each check so UnboundStartHold's 6h
@@ -628,9 +611,9 @@ func TestSilentCrashedSessionOnUnboundBranchAndDeadUnboundAtOnce(t *testing.T) {
 		a := newSweepEnv(t)
 		_, st := t3StartStep(a, "autopilot-app-2", "")
 		now := a.clockNow().UnixMilli()
-		// An unbound session on the branch ran and sent SessionEnd 2m later.
-		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, branch, start_branch, state, started_at, last_seen_at, ended_at)
-			VALUES (?,?,?,?,?,?,?,?,?)`, a.admin.User.ID, "box", "dead-2m", "autopilot-app-2", "autopilot-app-2", SessionEnded, now, now+60_000, now+120_000); err != nil {
+		// An unbound session in the start's thread ran and sent SessionEnd 2m later.
+		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, branch, t3_thread_id, state, started_at, last_seen_at, ended_at)
+			VALUES (?,?,?,?,?,?,?,?,?)`, a.admin.User.ID, "box", "dead-2m", "autopilot-app-2", "thr_abc", SessionEnded, now, now+60_000, now+120_000); err != nil {
 			t.Fatal(err)
 		}
 		a.setClock(a.clockNow().Add(2 * time.Minute))
@@ -648,15 +631,16 @@ func TestSilentCrashedSessionOnUnboundBranchAndDeadUnboundAtOnce(t *testing.T) {
 	})
 }
 
-// TestBindSessionByWorktreeCwdAndLiveWorktreeHold covers 4293.26.
-func TestBindSessionByWorktreeCwdAndLiveWorktreeHold(t *testing.T) {
+// TestBindSessionInStartThreadWithNoBranch covers 4293.26: a start that
+// reported only its worktree (no branch) binds the session in its thread.
+func TestBindSessionInStartThreadWithNoBranch(t *testing.T) {
 	a := newSweepEnv(t)
 	_, st := t3StartStep(a, "", "/work/wt-app-2")
 
-	// Session hooks with matching cwd (empty branch) -> binds via next_worktree.
 	res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-wt", "SessionStart", func(h *HookEvent) {
 		h.Source = "startup"
 		h.Cwd = "/work/wt-app-2"
+		h.T3ThreadID = "thr_abc"
 	})})
 	if err != nil {
 		t.Fatal(err)
@@ -664,7 +648,7 @@ func TestBindSessionByWorktreeCwdAndLiveWorktreeHold(t *testing.T) {
 	var bound sql.NullInt64
 	_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&bound)
 	if !bound.Valid || bound.Int64 != res.Session {
-		t.Fatalf("worktree cwd bind: next_session = %v, want %d", bound, res.Session)
+		t.Fatalf("thread bind: next_session = %v, want %d", bound, res.Session)
 	}
 }
 
@@ -675,6 +659,7 @@ func TestBoundSilentSessionWithoutSessionEndReleasesDispatch(t *testing.T) {
 
 	if _, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-quiet", "SessionStart", func(h *HookEvent) {
 		h.Source = "startup"
+		h.T3ThreadID = "thr_abc"
 		h.Branch = "autopilot-app-2"
 	})}); err != nil {
 		t.Fatal(err)
@@ -907,10 +892,11 @@ func TestOldSessionOnStartBranchDoesNotBind(t *testing.T) {
 		t.Fatalf("session %d that began before the start took %s by being on its branch", oldRes.Session, next.Key)
 	}
 
-	// The start's own session still binds at SessionStart.
+	// The start's own session, in its thread, still binds at SessionStart.
 	a.tick(time.Minute)
 	realRes, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-real", "SessionStart", func(h *HookEvent) {
 		h.Source = "startup"
+		h.T3ThreadID = "thr_abc"
 		h.Branch = "autopilot-app-2"
 		h.Cwd = "/work/wt-app-2"
 	})})
@@ -1023,8 +1009,8 @@ func TestPersonSessionInStartWorktreeDoesNotBind(t *testing.T) {
 	}
 	live := func() bool {
 		t.Helper()
-		var open bool
-		if err := a.s.db.R.QueryRow(liveStartSessionSQL, liveStartSessionArgs(st.id, a.clockNow().Add(-sessionEndedAfter).UnixMilli())...).Scan(&open); err != nil {
+		var open, ended bool
+		if err := a.s.db.R.QueryRow(liveStartSessionSQL, liveStartSessionArgs(st.id, a.clockNow().Add(-sessionEndedAfter).UnixMilli())...).Scan(&open, &ended); err != nil {
 			t.Fatal(err)
 		}
 		return open
@@ -1197,5 +1183,193 @@ func TestTypedInBoundSessionWithoutOpenRunStillCountsAtOnce(t *testing.T) {
 	}
 	if len(got) != 1 {
 		t.Fatalf("at_once = %v (step %d), want the live lock counted once", got, st.id)
+	}
+}
+
+// TestPlainSessionInStartWorktreeIsNotTheStarts covers audit 4507.1: a
+// person's plain-terminal session (no T3 thread) that starts in an unbound
+// T3 start's worktree, on its branch, before anyone types in it, is not the
+// start's. Not through the hook, the minute sweep, the start's liveness, an
+// explicit wp next KEY or the job's own bind when it finishes, and its
+// ending doesn't free the dispatch. Only the T3 thread the runner launched
+// says which session is autopilot's.
+func TestPlainSessionInStartWorktreeIsNotTheStarts(t *testing.T) {
+	a := newSweepEnv(t)
+	next, st := t3StartStep(a, "autopilot-app-2", "/work/wt-app-2")
+	a.tick(time.Minute)
+	plain, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "plain-1", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.Branch = "autopilot-app-2"
+		h.Cwd = "/work/wt-app-2"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound := func() sql.NullInt64 {
+		var b sql.NullInt64
+		_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&b)
+		return b
+	}
+	if b := bound(); b.Valid {
+		t.Fatalf("hook bound the plain session %d (next_session %d)", plain.Session, b.Int64)
+	}
+	if err := a.s.bindOwnSessions(a.ctx, a.admin.User.ID, a.p.ID, a.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if b := bound(); b.Valid {
+		t.Fatalf("sweep bound the plain session %d (next_session %d)", plain.Session, b.Int64)
+	}
+	var open, ended bool
+	if err := a.s.db.R.QueryRow(liveStartSessionSQL, liveStartSessionArgs(st.id, a.clockNow().Add(-sessionEndedAfter).UnixMilli())...).Scan(&open, &ended); err != nil {
+		t.Fatal(err)
+	}
+	if open || ended {
+		t.Fatalf("the plain session counts in the start's liveness: open=%v ended=%v", open, ended)
+	}
+	plainActor := *a.ag
+	plainActor.Session = plain.Session
+	if _, err := a.s.AgentTake(a.ctx, &plainActor, next.Key, ""); err == nil {
+		t.Fatalf("the plain session %d took %s by being in its worktree", plain.Session, next.Key)
+	}
+	if _, err := a.s.SessionHook(a.ctx, &plainActor, []HookEvent{hook("box", "plain-1", "SessionEnd", func(h *HookEvent) {
+		h.Cwd = "/work/wt-app-2"
+		h.EndReason = "other"
+	})}); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := a.s.activeDispatchHeld(a.ctx, a.s.db.R, next.ID, 0, a.clockNow().UnixMilli()); err != nil || !held {
+		t.Fatalf("activeDispatchHeld = (%v, %v) after the plain session ended, want held", held, err)
+	}
+
+	// The job's own bind when it finishes leaves a hooked session with no
+	// thread alone too (it reported none, so it runs outside T3).
+	b := newSweepEnv(t)
+	next2 := b.issue(b.admin, IssueInput{Project: b.p.Key, Title: "T3 Task", Agent: "claude"})
+	b.tick(time.Minute)
+	st2 := b.ownStep()
+	if _, err := b.s.AgentTake(b.ctx, prestartActor(b, st2), next2.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	b.tick(time.Minute)
+	plain2, err := b.s.SessionHook(b.ctx, b.ag, []HookEvent{hook("box", "plain-2", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.Cwd = "/work/wt-app-2"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runner int64
+	if err := b.s.db.R.QueryRow(`SELECT id FROM runners WHERE name = 'box'`).Scan(&runner); err != nil {
+		t.Fatal(err)
+	}
+	st2 = b.ownStep()
+	b.s.ownStartFinished(b.ctx, st2, &RunnerJob{ID: st2.jobID.Int64, State: "done", RunnerID: &runner}, AutopilotJobResult{
+		Outcome: "started", Via: "t3", Branch: "autopilot-app-2", T3ThreadID: "thr_abc", Worktree: "/work/wt-app-2",
+	}, b.clockNow().UnixMilli())
+	var nb sql.NullInt64
+	var thread string
+	_ = b.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st2.id).Scan(&nb)
+	_ = b.s.db.R.QueryRow(`SELECT t3_thread_id FROM agent_sessions WHERE id = ?`, plain2.Session).Scan(&thread)
+	if nb.Valid || thread != "" {
+		t.Fatalf("the finished start took the plain session %d (next_session %v, its thread %q)", plain2.Session, nb, thread)
+	}
+}
+
+// TestSessionWithoutThreadNeverStandsInForTheStart: the other half of audit
+// 4507.1. A session that reports no T3 thread can't be told apart from a
+// person's own in the start's worktree, so it isn't bound by guessing,
+// typed or not; the dispatch stays held (no second start) until the
+// start's own session shows up in its thread, and then that one binds.
+func TestSessionWithoutThreadNeverStandsInForTheStart(t *testing.T) {
+	a := newSweepEnv(t)
+	next, st := t3StartStep(a, "autopilot-app-2", "/work/wt-app-2")
+	a.tick(time.Minute)
+	nothread, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{
+		hook("box", "nothread-1", "SessionStart", func(h *HookEvent) {
+			h.Source = "startup"
+			h.Branch = "autopilot-app-2"
+			h.Cwd = "/work/wt-app-2"
+		}),
+		hook("box", "nothread-1", "UserPromptSubmit", func(h *HookEvent) {
+			h.Branch = "autopilot-app-2"
+			h.Cwd = "/work/wt-app-2"
+			h.Prompt = "Waypoint started this session for the task. Continue where you left off."
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.bindOwnSessions(a.ctx, a.admin.User.ID, a.p.ID, a.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	var b sql.NullInt64
+	_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&b)
+	if b.Valid {
+		t.Fatalf("a session with no thread (%d) was bound as the start's", nothread.Session)
+	}
+	a.tick(time.Minute)
+	if a.ownJobs() != 1 {
+		t.Fatalf("jobs = %d, want 1: the unbound start must keep holding %s", a.ownJobs(), next.Key)
+	}
+	own, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-own", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.Cwd = "/work/wt-app-2"
+		h.T3ThreadID = "thr_abc"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&b)
+	if !b.Valid || b.Int64 != own.Session {
+		t.Fatalf("next_session = %v, want the start's own session %d in its thread", b, own.Session)
+	}
+}
+
+// TestTypedBoundSessionWithHeldRunAndAnotherTaskCountsOnce covers audit
+// 4507.2: a bound session a person typed into, whose dispatch run is held
+// for review (so handsOnTasks skips that run) and which holds an open run
+// on another task of the project (so handsOnTasks counts it by that one),
+// is one session under way, not two.
+func TestTypedBoundSessionWithHeldRunAndAnotherTaskCountsOnce(t *testing.T) {
+	a := newSweepEnv(t)
+	next, st := t3StartStep(a, "autopilot-app-2", "")
+	res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-typed", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.Branch = "autopilot-app-2"
+		h.T3ThreadID = "thr_abc"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bound sql.NullInt64
+	_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&bound)
+	if !bound.Valid || bound.Int64 != res.Session {
+		t.Fatalf("precondition: next_session = %v, want %d", bound, res.Session)
+	}
+	var runID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM agent_runs WHERE issue_id = ? AND session_id = ? AND ended_at IS NULL`, next.ID, res.Session).Scan(&runID); err != nil {
+		t.Fatalf("precondition: the dispatch run: %v", err)
+	}
+	now := a.clockNow().UnixMilli()
+	if _, err := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, run_id, kind, state, before_pr, created_at, updated_at) VALUES (?, ?, 'review', 'running', 'x', ?, ?)`,
+		next.ID, runID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET typed_at = ?, last_seen_at = ? WHERE id = ?`, now+1, now+1, res.Session); err != nil {
+		t.Fatal(err)
+	}
+	other := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Other", Agent: "claude"})
+	typed := *a.ag
+	typed.Session = res.Session
+	if _, err := a.s.AgentTake(a.ctx, &typed, other.Key, ""); err != nil {
+		t.Fatalf("the typed session's own take of another task: %v", err)
+	}
+	a.setClock(a.clockNow().Add(time.Minute))
+	got, err := a.s.atOnceCount(a.ctx, a.s.db.R, a.admin.User.ID, a.p.ID, 0, true, a.clockNow().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("at_once = %v, want the one session counted once", got)
 	}
 }

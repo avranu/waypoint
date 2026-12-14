@@ -2940,9 +2940,9 @@ type AutopilotJobResult struct {
 	// (/clear) from a runner older than WP-ADR57; either way the prompt is
 	// pasted once the session is ready.
 	Via string `json:"via,omitempty"`
-	// Branch: the branch a T3 start made for its session, which with its
-	// Worktree (below) lets SessionHook and bindOwnSessions bind the step,
-	// session, and open run (WP-2334, WP-2345).
+	// Branch: the branch a T3 start made for its session, kept on the step
+	// (next_branch) as a record. What binds the step to its session is the
+	// thread (T3ThreadID, below), never the branch (WP-2334).
 	Branch string `json:"branch,omitempty"`
 	// Kept: worktrees the runner left in place because they still hold work,
 	// each reported once (WP-ADR57).

@@ -49,20 +49,12 @@ CREATE UNIQUE INDEX IF NOT EXISTS autopilot_steps_one_active_issue
 CREATE INDEX IF NOT EXISTS autopilot_steps_active_project
     ON autopilot_steps(user_id, project_id) WHERE active_issue IS NOT NULL;
 
--- Record the initial branch a session started on (never overwritten by later
--- checkouts) so branch-based binding survives branch switches, and index open
--- sessions by branch, start_branch and cwd so minute-sweep binds stay O(log N)
--- under the write lock (WP-2338).
-ALTER TABLE agent_sessions ADD COLUMN start_branch TEXT NOT NULL DEFAULT '';
-
-CREATE INDEX IF NOT EXISTS agent_sessions_open_branch
-    ON agent_sessions(user_id, branch) WHERE ended_at IS NULL;
-
-CREATE INDEX IF NOT EXISTS agent_sessions_open_start_branch
-    ON agent_sessions(user_id, start_branch) WHERE ended_at IS NULL;
-
-CREATE INDEX IF NOT EXISTS agent_sessions_open_cwd
-    ON agent_sessions(user_id, cwd) WHERE ended_at IS NULL;
+-- Index sessions by the T3 thread they run in: a T3 start's session is the
+-- one in the thread its runner launched (next_thread_id), so the hook bind,
+-- the minute sweep and an unbound start's liveness look it up by thread and
+-- stay O(log N) under the write lock (WP-2338).
+CREATE INDEX IF NOT EXISTS agent_sessions_t3_thread
+    ON agent_sessions(t3_thread_id, user_id) WHERE t3_thread_id != '';
 
 -- Tie unbound kickoff prompt records directly to the autopilot step that
 -- created them so SessionHook binds step, session, and open run on the first

@@ -507,13 +507,19 @@ func (s *Service) autopilotUnderWay(ctx context.Context, q queryer, st *stepRow,
 		plural1(len(running), "session"), strings.Join(running, "; "), limit), nil
 }
 
+// handOnTask is one of handsOnTasks: the session and what at_once says of it.
+type handOnTask struct {
+	session int64
+	label   string
+}
+
 // atOnceCount is what at_once counts in a project (WP-1079, WP-ADR125): the
 // sessions autopilot has running (autopilotRunning) and the person's own
 // sessions at a task there (handsOnTasks). A person who starts a session on
 // a task by hand and then turns autopilot on wants one task under way, not
 // two.
 func (s *Service) atOnceCount(ctx context.Context, q queryer, userID, projectID, notSession int64, countWaiting bool, now int64) ([]string, error) {
-	running, err := s.autopilotRunning(ctx, q, userID, projectID, notSession, countWaiting, now)
+	running, err := s.autopilotRunningBy(ctx, q, userID, projectID, notSession, countWaiting, now)
 	if err != nil {
 		return nil, err
 	}
@@ -521,7 +527,17 @@ func (s *Service) atOnceCount(ctx context.Context, q queryer, userID, projectID,
 	if err != nil {
 		return nil, err
 	}
-	return append(running, hands...), nil
+	// One session counts once: a bound dispatch's session a person typed
+	// into is both a live lock autopilot placed and theirs, and says so as
+	// theirs.
+	for _, h := range hands {
+		delete(running, h.session)
+	}
+	out := slices.Sorted(maps.Values(running))
+	for _, h := range hands {
+		out = append(out, h.label)
+	}
+	return out, nil
 }
 
 // handsOnTasks lists the person's own sessions at work on a task in the
@@ -537,9 +553,12 @@ func (s *Service) atOnceCount(ctx context.Context, q queryer, userID, projectID,
 // What autopilotRunning counts already is left out, so nothing counts
 // twice: sessions autopilot started that nobody typed in since, the task of
 // a step that is starting a session, and the task a step started that no
-// session is bound to yet, on the terms its third query counts it.
-func (s *Service) handsOnTasks(ctx context.Context, q queryer, userID, projectID, notSession, now int64) ([]string, error) {
-	rows, err := q.QueryContext(ctx, `SELECT x.title, coalesce(x.machine, ''), min(p.key || '-' || i.number)
+// session is bound to yet, on the terms its third query counts it. Each
+// entry carries its session, so atOnceCount also leaves out one
+// autopilotRunning counts as a live dispatch's (a bound session a person
+// typed into).
+func (s *Service) handsOnTasks(ctx context.Context, q queryer, userID, projectID, notSession, now int64) ([]handOnTask, error) {
+	rows, err := q.QueryContext(ctx, `SELECT x.id, x.title, coalesce(x.machine, ''), min(p.key || '-' || i.number)
 		FROM agent_runs JOIN agent_sessions x ON x.id = agent_runs.session_id
 		JOIN issues i ON i.id = agent_runs.issue_id JOIN projects p ON p.id = i.project_id
 		WHERE agent_runs.ended_at IS NULL AND NOT `+runHeldForReview+`
@@ -559,13 +578,14 @@ func (s *Service) handsOnTasks(ctx context.Context, q queryer, userID, projectID
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
-	var out []string
+	var out []handOnTask
 	for rows.Next() {
+		var id int64
 		var title, machine, key string
-		if err := rows.Scan(&title, &machine, &key); err != nil {
+		if err := rows.Scan(&id, &title, &machine, &key); err != nil {
 			return nil, err
 		}
-		out = append(out, key+": your session "+cmp(title, "(untitled)")+" on "+cmp(machine, "a machine"))
+		out = append(out, handOnTask{id, key + ": your session " + cmp(title, "(untitled)") + " on " + cmp(machine, "a machine")})
 	}
 	return out, rows.Err()
 }
@@ -612,6 +632,16 @@ func (s *Service) spendGoesOnForPool(ctx context.Context, userID int64, pool str
 // q is a transaction when the count decides a start: Waypoint has one writer,
 // so a count and the claim in one transaction can't race another.
 func (s *Service) autopilotRunning(ctx context.Context, q queryer, userID, projectID, notSession int64, countWaiting bool, now int64) ([]string, error) {
+	running, err := s.autopilotRunningBy(ctx, q, userID, projectID, notSession, countWaiting, now)
+	if err != nil {
+		return nil, err
+	}
+	return slices.Sorted(maps.Values(running)), nil
+}
+
+// autopilotRunningBy is autopilotRunning keyed by what each entry is: a
+// session's id, or minus the id of a step no session is bound to yet.
+func (s *Service) autopilotRunningBy(ctx context.Context, q queryer, userID, projectID, notSession int64, countWaiting bool, now int64) (map[int64]string, error) {
 	running := map[int64]string{}
 	rows, err := q.QueryContext(ctx, `SELECT DISTINCT x.id, x.state, x.last_seen_at, x.title, coalesce(x.machine, ''),
 		EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = x.id AND r.ended_at IS NULL),
@@ -672,7 +702,7 @@ func (s *Service) autopilotRunning(ctx context.Context, q queryer, userID, proje
 	// Active started dispatches that are not yet counted via a bound session
 	// above (including unbound T3 starts, or a bound session whose typed_at
 	// hasn't been cleared yet). Single source of truth: activeDispatchLive.
-	rows, err = q.QueryContext(ctx, `SELECT st.id, st.user_id, st.project_id, st.active_issue, st.state, st.created_at, st.updated_at, st.next_session, st.next_branch, st.next_worktree,
+	rows, err = q.QueryContext(ctx, `SELECT st.id, st.user_id, st.project_id, st.active_issue, st.state, st.created_at, st.updated_at, st.next_session, st.next_thread_id,
 		p.key || '-' || i.number
 		FROM autopilot_steps st
 		JOIN issues i ON i.id = st.active_issue JOIN projects p ON p.id = i.project_id
@@ -689,7 +719,7 @@ func (s *Service) autopilotRunning(ctx context.Context, q queryer, userID, proje
 	for rows.Next() {
 		var item activeItem
 		if err := rows.Scan(&item.d.stepID, &item.d.userID, &item.d.projectID, &item.d.issueID, &item.d.state, &item.d.createdAt, &item.d.updatedAt,
-			&item.d.nextSession, &item.d.nextBranch, &item.d.nextWorktree, &item.key); err != nil {
+			&item.d.nextSession, &item.d.nextThread, &item.key); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -699,38 +729,26 @@ func (s *Service) autopilotRunning(ctx context.Context, q queryer, userID, proje
 		return nil, err
 	}
 	for _, item := range actives {
+		// A bound dispatch counts as its session (the key handsOnTasks uses
+		// too), so atOnceCount counts a session a person typed into once,
+		// whichever of the two finds it, and never not at all (c10180, audit
+		// 4507.2); an unbound one as its step.
+		key := -item.d.stepID
 		if item.d.nextSession.Valid {
 			if item.d.nextSession.Int64 == notSession || running[item.d.nextSession.Int64] != "" {
 				continue
 			}
-			// If a person took over this bound session (typed into it after it started),
-			// handsOnTasks counts it instead so it isn't counted twice, but only when
-			// handsOnTasks really does (an open run held on the issue, heard from within
-			// sessionIdleAfter). A typed-in session it doesn't count falls through to
-			// activeDispatchLive, so a live lock is never counted by neither.
-			var handsCount bool
-			if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_runs
-				JOIN agent_sessions x ON x.id = agent_runs.session_id
-				JOIN autopilot_steps st ON st.id = ?
-				WHERE x.id = ? AND x.typed_at IS NOT NULL AND x.typed_at >= coalesce(st.next_session_at, st.updated_at)
-				  AND agent_runs.issue_id = ? AND agent_runs.ended_at IS NULL AND NOT `+runHeldForReview+`
-				  AND x.ended_at IS NULL AND x.last_seen_at > ?)`,
-				item.d.stepID, item.d.nextSession.Int64, item.d.issueID, now-sessionIdleAfter.Milliseconds()).Scan(&handsCount); err != nil {
-				return nil, err
-			}
-			if handsCount {
-				continue
-			}
+			key = item.d.nextSession.Int64
 		}
 		live, err := s.activeDispatchLive(ctx, q, item.d, now)
 		if err != nil {
 			return nil, err
 		}
 		if live {
-			running[-item.d.stepID] = item.key + ": just started"
+			running[key] = item.key + ": just started"
 		}
 	}
-	return slices.Sorted(maps.Values(running)), nil
+	return running, nil
 }
 
 // whenWords is when something happens, from now, in the person's time

@@ -1692,7 +1692,7 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		x.projectID = pid
 	}
 	if ev.Branch != "" && ev.Branch != x.Branch {
-		sets, args = append(sets, "branch = ?", "start_branch = CASE WHEN start_branch = '' THEN ? ELSE start_branch END"), append(args, ev.Branch, ev.Branch)
+		sets, args = append(sets, "branch = ?"), append(args, ev.Branch)
 		x.Branch = ev.Branch
 	}
 	if ev.Cwd != "" || ev.Repo != "" {
@@ -1877,7 +1877,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		return err
 	}
 	if ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" {
-		if err := s.bindSessionToStepTx(ctx, t, x, typedStepID, ev.Event == "UserPromptSubmit" && personTypedPrompt(x, ev), s.nowMS()); err != nil {
+		if err := s.bindSessionToStepTx(ctx, t, x, typedStepID, s.nowMS()); err != nil {
 			return err
 		}
 	}
