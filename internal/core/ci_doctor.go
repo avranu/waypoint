@@ -397,11 +397,11 @@ type CIWorkPR struct {
 // the longest chain (snapshot, pools, layout, lines, jobs, tests) fits in
 // Whole. A variable so the tests can shorten it.
 var ciDoctorBudgets = struct {
-	Whole, Snapshot, Pools, Layout, Lines, Mains, Jobs, Tests, Limits, CIWork, Runners, Timeouts, Drafts, Audits, Churn time.Duration
+	Whole, Snapshot, Pools, Layout, Lines, Mains, Jobs, Tests, Limits, CIWork, Runners, Timeouts, Drafts, Audits, Churn, VerifyHolds time.Duration
 }{
 	Whole: 50 * time.Second, Snapshot: 20 * time.Second, Pools: 2 * time.Second, Layout: 3 * time.Second, Lines: 10 * time.Second,
 	Mains: 5 * time.Second, Jobs: 5 * time.Second, Tests: 10 * time.Second,
-	Limits: 10 * time.Second, CIWork: 10 * time.Second, Runners: 10 * time.Second, Timeouts: 10 * time.Second, Drafts: 10 * time.Second, Audits: 10 * time.Second, Churn: 10 * time.Second,
+	Limits: 10 * time.Second, CIWork: 10 * time.Second, Runners: 10 * time.Second, Timeouts: 10 * time.Second, Drafts: 10 * time.Second, Audits: 10 * time.Second, Churn: 10 * time.Second, VerifyHolds: 10 * time.Second,
 }
 
 // doctorSteps times the doctor's steps and keeps what each couldn't read.
@@ -670,6 +670,14 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 			return err
 		})
 	})
+	var verifyFindings []CIFinding
+	side(func() {
+		t.step(s, ctx, "verify_holds", "the stuck pull request audit holds", bud.VerifyHolds, func(c context.Context) error {
+			var err error
+			verifyFindings, err = s.doctorVerifyAuditHolds(c, now, visibleIn(c))
+			return err
+		})
+	})
 	wg.Wait()
 	d.Findings = append(d.Findings, limits.Findings...)
 
@@ -683,6 +691,7 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 	extra = append(extra, draftFindings...)
 	extra = append(extra, auditFindings...)
 	extra = append(extra, churnFindings...)
+	extra = append(extra, verifyFindings...)
 	if len(t.missing) > 0 {
 		extra = append(extra, CIFinding{Level: "warn", Kind: "doctor_partial", Title: "The doctor could not read all of CI: " + strings.Join(t.missing, "; "),
 			Detail: "What follows is what was read; what is missing is not reported as fine.", Next: "wp ci doctor, again in a minute"})

@@ -2250,6 +2250,138 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 		}
 		ae.finish(sibClaim.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
 	})
+
+	nextGatewayJob := func(ae *agentEnv, box *Runner) *RunnerClaim {
+		ae.t.Helper()
+		for range 4 {
+			c := ae.takeOn(box)
+			if job := agentJobOf(ae.t, c); job.CLI == GatewayCLI {
+				return c
+			}
+			ae.finish(c.ID, "failed", map[string]any{}, "out of usage")
+		}
+		ae.t.Fatal("did not reach a gateway job")
+		return nil
+	}
+
+	t.Run("footprint audit exempts author same-family exclusion and falls back immediately on rate_limit", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project:     ae.p.Key,
+			purpose:     AuditFootprint,
+			authorModel: "claude-opus-5-5",
+			weakest:     reviewFloorBar,
+			prContext:   "footprint scope check",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gw := gatewayJob(ae, box)
+		job := agentJobOf(t, gw)
+		if gatewayExcludes(job.GatewayExclude, "claude/sonnet") || len(job.GatewayExclude) != 0 {
+			t.Fatalf("footprint audit must not send Claude in GatewayExclude, got %v", job.GatewayExclude)
+		}
+		if job.GatewayQueueMax != int64(gatewayQueueMax/time.Second) {
+			t.Fatalf("footprint audit GatewayQueueMax = %d, want %d", job.GatewayQueueMax, int64(gatewayQueueMax/time.Second))
+		}
+		ae.finish(gw.ID, "failed", map[string]any{"gateway_error": "rate_limit"}, "HTTP 429: rate limited")
+		local := ae.takeOn(box)
+		if ljob := agentJobOf(t, local); ljob.CLI != "claude" || ljob.Model != "sonnet" {
+			t.Fatalf("expected immediate claude/sonnet fallback for footprint audit, got %+v", ljob)
+		}
+		ae.finish(local.ID, "done", map[string]any{"answer": "In scope.", "structured": map[string]any{"summary": "In scope.", "findings": []any{}}}, "")
+		if got := ae.audit(a.ID); got.Status != AuditDone || got.Model != "claude/sonnet" {
+			t.Fatalf("footprint audit = %s model=%q, want done claude/sonnet", got.Status, got.Model)
+		}
+	})
+
+	t.Run("Claude-authored PR audit enforces same-family on retry 0 then waives on retry 1", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project:     ae.p.Key,
+			authorModel: "claude-opus-5-5",
+			weakest:     reviewFloorBar,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gw0 := gatewayJob(ae, box)
+		if job := agentJobOf(t, gw0); !gatewayExcludes(job.GatewayExclude, "claude/sonnet") {
+			t.Fatalf("retry 0 should exclude Claude, got %v", job.GatewayExclude)
+		}
+		ae.finish(gw0.ID, "failed", map[string]any{"gateway_error": "rate_limit"}, "HTTP 429: rate limited")
+		got0 := ae.audit(a.ID)
+		if got0.Status != AuditQueued || got0.Retries != 1 || got0.RetryAt == nil || slices.Contains(got0.Models, "claude/sonnet") {
+			t.Fatalf("retry 0 should enforce same-family exclusion and schedule retry 1: status=%s retries=%d retryAt=%v models=%v", got0.Status, got0.Retries, got0.RetryAt, got0.Models)
+		}
+
+		ae.setClock(ae.clockNow().Add(auditRetryStep + time.Minute))
+		ae.runnerSeen(box, true)
+		ae.s.CheckAudits(ae.ctx)
+		gw1 := nextGatewayJob(ae, box)
+		ae.finish(gw1.ID, "failed", map[string]any{"gateway_error": "server"}, "HTTP 503: upstream error")
+
+		local := ae.takeOn(box)
+		if ljob := agentJobOf(t, local); ljob.CLI != "claude" || ljob.Model != "sonnet" {
+			t.Fatalf("expected claude/sonnet fallback on retry 1, got %+v", ljob)
+		}
+		ae.finish(local.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+		got := ae.audit(a.ID)
+		if got.Status != AuditDone || got.Model != "claude/sonnet" {
+			t.Fatalf("audit = %s model=%q, want done claude/sonnet", got.Status, got.Model)
+		}
+		if !slices.ContainsFunc(got.Attempts, func(x AuditAttempt) bool {
+			return strings.Contains(x.Error, "same-family exclusion waived on cross-family retries failed")
+		}) {
+			t.Fatalf("expected cross-family retries waiver note in attempts, got %+v", got.Attempts)
+		}
+	})
+
+	t.Run("retry 1 does not waive on excluded_model or explicit bar above Sonnet", func(t *testing.T) {
+		t.Run("excluded_model", func(t *testing.T) {
+			ae, box := setup(t, "cursor", "claude")
+			a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+				Project:     ae.p.Key,
+				authorModel: "claude-opus-5-5",
+				weakest:     reviewFloorBar,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": "rate_limit"}, "HTTP 429: rate limited")
+			ae.work()
+			ae.setClock(ae.clockNow().Add(auditRetryStep + time.Minute))
+			ae.runnerSeen(box, true)
+			ae.s.CheckAudits(ae.ctx)
+			ae.finish(nextGatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": "excluded_model"}, "The gateway ran the audit on a Claude model.")
+			noMoreJobs(ae, box)
+			if got := ae.audit(a.ID); got.Status == AuditDone || slices.Contains(got.Models, "claude/sonnet") {
+				t.Fatalf("excluded_model on retry 1 must not waive same-family exclusion: status=%s models=%v", got.Status, got.Models)
+			}
+		})
+
+		t.Run("explicit bar above Sonnet", func(t *testing.T) {
+			ae, box := setup(t, "cursor", "claude")
+			a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+				Project:     ae.p.Key,
+				authorModel: "claude-opus-5-5",
+				weakest:     "claude-opus-5-5",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": "rate_limit"}, "HTTP 429: rate limited")
+			ae.work()
+			ae.setClock(ae.clockNow().Add(auditRetryStep + time.Minute))
+			ae.runnerSeen(box, true)
+			ae.s.CheckAudits(ae.ctx)
+			ae.finish(nextGatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": "server"}, "HTTP 503: upstream error")
+			noMoreJobs(ae, box)
+			if got := ae.audit(a.ID); got.Status == AuditDone || slices.Contains(got.Models, "claude/sonnet") {
+				t.Fatalf("explicit bar above Sonnet on retry 1 must not downgrade to claude/sonnet: status=%s models=%v", got.Status, got.Models)
+			}
+		})
+	})
 }
 
 // When a non-gateway CLI model (e.g. cursor/grok-4.7-high and medium) hits a
