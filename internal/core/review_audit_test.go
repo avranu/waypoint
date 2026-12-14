@@ -1749,7 +1749,7 @@ func TestPlanReviewCancelsDuplicateOwnedAuditOnly(t *testing.T) {
 // while the primary gateway audit is still queued at the gateway (or unreachable),
 // planReview cancels the redundant gateway audit immediately (and cancels its
 // remote gateway task), while preserving an actively executing healthy gateway audit.
-func TestPlanReviewCancelsQueuedOrStalledGatewaySiblingWhenReviewerWins(t *testing.T) {
+func TestPlanReviewCancelsQueuedOrUnreachableGatewaySiblingWhenReviewerWins(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		cli        string
@@ -1764,7 +1764,7 @@ func TestPlanReviewCancelsQueuedOrStalledGatewaySiblingWhenReviewerWins(t *testi
 		{"queued at gateway cancelled", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "queued", 0, 0, true},
 		{"unreachable at gateway cancelled", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", 0, gatewayJobFlapThreshold, true},
 		{"single transient unreachable poll preserved", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", 10 * time.Minute, 1, false},
-		{"stalled running at gateway cancelled", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", GatewayRunStallMax + time.Minute, 0, true},
+		{"running hours with no tokens preserved", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", gatewayTaskRunMax * time.Second, 0, false},
 		{"actively running healthy gateway preserved", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", 10 * time.Minute, 0, false},
 		{"non-gateway queued audit preserved", "cursor", "grok-4.7-high", AuditQueued, "queued", "", 0, 0, false},
 	} {

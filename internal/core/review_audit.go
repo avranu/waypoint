@@ -658,16 +658,16 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 				what, who, a.ID, review.label(), reviewerLabel(rv), ended, ShortDuration(time.Duration(patience-now)*time.Millisecond))}, nil
 		}
 		dupAudit := ours && rv.Status == AuditDone && (sameAsReviewer || (rv.Model != "" && strings.EqualFold(auditActiveModel(a), rv.Model)))
-		stalledSibling := ours && rv.Status == AuditDone && !dupAudit && s.isQueuedOrStalledGatewayAudit(ctx, a)
-		if dupAudit || stalledSibling {
+		waitingSibling := ours && rv.Status == AuditDone && !dupAudit && s.isQueuedOrUnreachableGatewayAudit(ctx, a)
+		if dupAudit || waitingSibling {
 			cancelAudit()
 		}
 		tail := "the audit goes on as the pull request's"
 		switch {
 		case dupAudit:
 			tail = "the duplicate audit was cancelled"
-		case stalledSibling:
-			tail = "the queued or stalled audit was cancelled"
+		case waitingSibling:
+			tail = "the queued or unreachable audit was cancelled"
 		}
 		outwaited := fmt.Sprintf("%s%s audit #%d was still going when %s %s; %s",
 			roundAuditOutwaited, who, a.ID, reviewerLabel(rv), ended, tail)

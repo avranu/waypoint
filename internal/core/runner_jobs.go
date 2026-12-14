@@ -1057,6 +1057,13 @@ func (s *Service) FinishRunnerJob(ctx context.Context, actor *Actor, id int64, i
 
 // finishRunnerJob ends a queued or running job and announces it.
 func (t *tx) finishRunnerJob(ctx context.Context, id int64, state string, exit *int, result json.RawMessage, msg string) error {
+	_, err := t.endRunnerJob(ctx, id, state, exit, result, msg)
+	return err
+}
+
+// endRunnerJob is finishRunnerJob, and reports whether it ended the job: not
+// when the job had already left queued and running.
+func (t *tx) endRunnerJob(ctx context.Context, id int64, state string, exit *int, result json.RawMessage, msg string) (bool, error) {
 	var res any
 	if len(result) > 0 {
 		res = string(result)
@@ -1068,17 +1075,17 @@ func (t *tx) finishRunnerJob(ctx context.Context, id int64, state string, exit *
 		WHERE id = ? AND state IN ('queued','running') RETURNING owner_id, kind, source, source_id, runner_id, log_size`,
 		state, exit, res, msg, t.s.nowMS(), id).Scan(&owner, &kind, &source, &sid, &runner, &size)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := t.dropJobTokens(ctx, id); err != nil {
-		return err
+		return false, err
 	}
 	if source == sandboxDrillSource && sid != 0 {
 		if err := t.finishSandboxDrill(ctx, sid, state, result, msg); err != nil {
-			return err
+			return false, err
 		}
 	}
 	data := map[string]any{"job": id, "kind": kind, "state": state, "source": source, "source_id": sid}
@@ -1095,7 +1102,7 @@ func (t *tx) finishRunnerJob(ctx context.Context, id int64, state string, exit *
 	delete(t.s.runners.lastEmit, id)
 	t.s.runners.mu.Unlock()
 	t.s.gwHealth.clearJob(id)
-	return nil
+	return true, nil
 }
 
 // CancelRunnerJob stops a job: a waiting one is cancelled at once; a running

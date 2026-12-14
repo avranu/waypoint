@@ -2678,14 +2678,12 @@ func TestGatewayQueueMaxDecoupledFromSiblingSonnetAndNewHeadSHA(t *testing.T) {
 }
 
 // Audit 4380.1, 4380.4, 4380.5, 4380.6, 4380.16:
-//   - 16+ unreachable/stalled jobs with active==0 must NOT trip gatewayFull.
-//   - noteGatewayProgress advances grew_at on queued->running transition and on
-//     served_by model changes so queue time and model failovers don't falsely
-//     trigger server-side running-stall detection.
+//   - 16+ unreachable jobs with active==0 must NOT trip gatewayFull.
+//   - a running task showing no progress keeps its active place (4462.1).
 //   - gatewayInFlightCount fails safe (never returns 0) on DB read errors.
 //   - gatewayHealth flapping window, 10m pruning, and warn threshold/cooldown.
 func TestGatewayAudit4380Regressions(t *testing.T) {
-	t.Run("unreachable and stalled jobs past maxTotal do not block active claims", func(t *testing.T) {
+	t.Run("unreachable jobs past maxTotal do not block active claims", func(t *testing.T) {
 		ae := newAgentEnv(t)
 		gw := taskGateway(t, ae.s)
 		box := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
@@ -2735,7 +2733,11 @@ func TestGatewayAudit4380Regressions(t *testing.T) {
 		}
 	})
 
-	t.Run("queued->running transition and model change advance server stall clock", func(t *testing.T) {
+	t.Run("a running task showing no progress keeps its active place", func(t *testing.T) {
+		// 4462.1: the gateway counts a task's tokens only as an attempt ends,
+		// so a running task that shows none for hours is indistinguishable
+		// from a slow one, and still holds one of the gateway's own places.
+		// It stays active until its job ends; there is no stalled class.
 		ae := newAgentEnv(t)
 		gw := taskGateway(t, ae.s)
 		box := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
@@ -2746,89 +2748,34 @@ func TestGatewayAudit4380Regressions(t *testing.T) {
 		}
 		ae.work()
 		claim := ae.takeOn(box)
-		v := ae.startTask(claim.ID) // starts queued at t=0
-		// Spend 18m queued, then transition to running at t=18m.
-		tRun := ae.clockNow().Add(18 * time.Minute)
-		ae.setClock(tRun)
+		v := ae.startTask(claim.ID)
 		gw.mu.Lock()
 		gw.tasks[v.ID].Status = "running"
 		gw.tasks[v.ID].ServedBy = "vendor/model-a"
 		gw.mu.Unlock()
-		if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
-			t.Fatal(err)
-		}
-		// Running 5m short of the stall max, though past it since created_at:
-		// the queue's 18m must not count, so it is still active.
-		ae.setClock(tRun.Add(GatewayRunStallMax - 5*time.Minute))
-		if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
-			t.Fatal(err)
-		}
-		st, err := ae.s.gatewaySlotState(ae.ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if st.active != 1 || st.stalled != 0 {
-			t.Fatalf("running under the stall max after 18m queued misclassified as stalled: %+v", st)
-		}
-		// gatewayTaskLine must still say "(none reported yet)" when tokens are 0.
-		if line := ae.s.gatewayTaskLine(ae.ctx, claim.ID, ae.clockNow().UnixMilli()); !strings.Contains(line, "(none reported yet)") {
-			t.Errorf("gatewayTaskLine with 0 tokens = %q, want '(none reported yet)'", line)
-		}
-		// Then the gateway fails over to vendor/model-b (no tokens yet): the
-		// stall clock starts again.
-		tFailover := tRun.Add(GatewayRunStallMax - 2*time.Minute)
-		ae.setClock(tFailover)
-		gw.mu.Lock()
-		gw.tasks[v.ID].ServedBy = "vendor/model-b"
-		gw.mu.Unlock()
-		if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
-			t.Fatal(err)
-		}
-		// Short of the stall max since the failover, well past it since tRun:
-		// still active.
-		ae.setClock(tFailover.Add(GatewayRunStallMax - 5*time.Minute))
-		if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
-			t.Fatal(err)
-		}
-		st, err = ae.s.gatewaySlotState(ae.ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if st.active != 1 || st.stalled != 0 {
-			t.Fatalf("under the stall max after model failover misclassified as stalled: %+v", st)
-		}
-		// c10138: model-b's first attempt reports 9000 tokens, then a new
-		// attempt on the same model starts its count again at 100. The drop
-		// is progress: short of the stall max after it, still active.
-		setTokens := func(in int) {
-			gw.mu.Lock()
-			gw.tasks[v.ID].Usage = &struct {
-				PromptTokens     int `json:"prompt_tokens"`
-				CompletionTokens int `json:"completion_tokens"`
-			}{PromptTokens: in}
-			gw.mu.Unlock()
+		start := ae.clockNow()
+		for at := time.Duration(0); at <= gatewayTaskRunMax*time.Second; at += time.Hour {
+			ae.setClock(start.Add(at))
 			if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
 				t.Fatal(err)
 			}
+			st, err := ae.s.gatewaySlotState(ae.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.active != 1 || st.total != 1 {
+				t.Fatalf("running with no tokens for %s: %+v, want it active", at, st)
+			}
 		}
-		setTokens(9000)
-		tReset := ae.clockNow().Add(time.Hour)
-		ae.setClock(tReset)
-		setTokens(100)
-		ae.setClock(tReset.Add(GatewayRunStallMax - 5*time.Minute))
-		setTokens(100)
-		st, err = ae.s.gatewaySlotState(ae.ctx)
+		if line := ae.s.gatewayTaskLine(ae.ctx, claim.ID, ae.clockNow().UnixMilli()); !strings.Contains(line, "(none reported yet)") {
+			t.Errorf("gatewayTaskLine with 0 tokens = %q, want '(none reported yet)'", line)
+		}
+		rep, err := ae.s.inspectGatewayAudits(ae.ctx, 0, ae.clockNow())
 		if err != nil {
 			t.Fatal(err)
 		}
-		if st.active != 1 || st.stalled != 0 {
-			t.Fatalf("a same-model attempt's token reset wasn't counted as progress: %+v", st)
-		}
-		// With no change at all past the stall max, it is stalled.
-		ae.setClock(tReset.Add(GatewayRunStallMax + time.Minute))
-		setTokens(100)
-		if st, err = ae.s.gatewaySlotState(ae.ctx); err != nil || st.stalled != 1 {
-			t.Fatalf("no progress past the stall max: %+v, %v; want stalled", st, err)
+		if rep.active != 1 || len(rep.flagged) != 0 {
+			t.Fatalf("inspector flagged a polled running task: %+v", rep)
 		}
 	})
 

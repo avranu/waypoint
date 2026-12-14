@@ -1577,7 +1577,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			if att.Outcome = gatewayOutcome(kind); att.Outcome == "unreadable" {
 				a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
 			}
-			if kind == gatewayStalled || kind == gatewayQueuedTooLong || kind == "unreachable" {
+			if kind == gatewayQueuedTooLong || kind == "unreachable" {
 				s.log.InfoContext(ctx, "gateway audit fast-failed", "audit", a.ID, "job", jobID, "task", anyString(j.Result["gateway_task"]), "kind", kind, "err", att.Error)
 			}
 		}

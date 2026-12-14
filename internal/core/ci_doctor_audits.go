@@ -719,7 +719,6 @@ const (
 	gatewayServerQueuedRecover     = GatewayQueueMax + 5*time.Minute
 	gatewayServerUnreachRecover    = 10 * time.Minute
 	gatewayServerSilentPollRecover = 15 * time.Minute
-	gatewayServerRunStallRecover   = GatewayRunStallMax + 10*time.Minute
 	gatewayServerNoTaskRecover     = 45 * time.Minute
 )
 
@@ -773,7 +772,7 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 	runQuery := `SELECT j.id, CASE WHEN j.source = ? THEN j.source_id ELSE 0 END,
 		coalesce(j.started_at, j.created_at),
 		coalesce(gt.task_id, ''), coalesce(gt.status, ''),
-		coalesce(gt.created_at, 0), coalesce(gt.polled_at, 0), coalesce(gt.grew_at, 0)
+		coalesce(gt.created_at, 0), coalesce(gt.polled_at, 0)
 		FROM runner_jobs j
 		LEFT JOIN gateway_tasks gt ON gt.rowid = (
 			SELECT g2.rowid FROM gateway_tasks g2
@@ -794,14 +793,14 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 		return rep, err
 	}
 	for rows.Next() {
-		var jobID, auditID, startedAt, createdAt, polledAt, grewAt int64
+		var jobID, auditID, startedAt, createdAt, polledAt int64
 		var taskID, status string
-		if serr := rows.Scan(&jobID, &auditID, &startedAt, &taskID, &status, &createdAt, &polledAt, &grewAt); serr != nil {
+		if serr := rows.Scan(&jobID, &auditID, &startedAt, &taskID, &status, &createdAt, &polledAt); serr != nil {
 			_ = rows.Close()
 			return rep, serr
 		}
 		rep.totalRunning++
-		cl := s.classifyGatewayJob(now, jobID, startedAt, taskID, status, createdAt, polledAt, grewAt)
+		cl := s.classifyGatewayJob(now, jobID, startedAt, taskID, status, createdAt, polledAt)
 		var w wedgedGatewayJob
 		flagged := false
 		switch cl.class {
@@ -837,16 +836,6 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 				}
 				flagged = true
 			}
-		case gwJobStalled:
-			w = wedgedGatewayJob{
-				jobID:       jobID,
-				auditID:     auditID,
-				taskID:      taskID,
-				errKind:     gatewayStalled,
-				why:         fmt.Sprintf("Gateway task %s stayed running for %s with no progress.", taskID, ShortDuration(cl.dur)),
-				recoverable: cl.dur >= gatewayServerRunStallRecover,
-			}
-			flagged = true
 		case gwJobNoTask:
 			w = wedgedGatewayJob{
 				jobID:       jobID,
@@ -999,9 +988,17 @@ func (s *Service) checkGatewayAuditHealth(ctx context.Context) {
 			"oldest_wait", ShortDuration(rep.oldestWait),
 			"sample", strings.Join(sample, ","))
 	}
+	if s.recoverWedgedGatewayJobs(ctx, rep.recoverable) > 0 {
+		s.kickRunners()
+	}
+}
+
+// recoverWedgedGatewayJobs fails each job the inspection found past its
+// recovery threshold and cancels its gateway task, and says how many it
+// ended.
+func (s *Service) recoverWedgedGatewayJobs(ctx context.Context, wedged []wedgedGatewayJob) int {
 	recovered := 0
-	for _, w := range rep.recoverable {
-		s.cancelGatewayTaskForJob(ctx, w.jobID)
+	for _, w := range wedged {
 		resMap := map[string]any{
 			"cli":           GatewayCLI,
 			"gateway_error": w.errKind,
@@ -1011,12 +1008,21 @@ func (s *Service) checkGatewayAuditHealth(ctx context.Context) {
 			resMap["gateway_task"] = w.taskID
 		}
 		resJSON, _ := json.Marshal(resMap)
-		if err := s.write(ctx, SystemActor(), func(t *tx) error {
-			return t.finishRunnerJob(ctx, w.jobID, "failed", nil, resJSON, w.recoveredNote())
+		// The job may have ended since the inspection (its runner reported,
+		// or a person cancelled it): then nothing was recovered, and its task
+		// is not this sweep's to cancel.
+		var ended bool
+		if err := s.write(ctx, SystemActor(), func(t *tx) (err error) {
+			ended, err = t.endRunnerJob(ctx, w.jobID, "failed", nil, resJSON, w.recoveredNote())
+			return err
 		}); err != nil {
 			s.log.WarnContext(ctx, "gateway audit: recover wedged job", "job", w.jobID, "audit", w.auditID, "err", err)
 			continue
 		}
+		if !ended {
+			continue
+		}
+		s.cancelGatewayTaskForJob(ctx, w.jobID)
 		recovered++
 		s.log.WarnContext(ctx, "gateway audit: recovered wedged job",
 			"job", w.jobID,
@@ -1025,7 +1031,5 @@ func (s *Service) checkGatewayAuditHealth(ctx context.Context) {
 			"kind", w.errKind,
 			"why", w.why)
 	}
-	if recovered > 0 {
-		s.kickRunners()
-	}
+	return recovered
 }

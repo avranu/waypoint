@@ -949,7 +949,7 @@ func TestGatewayAuditStallCancelsPromptly(t *testing.T) {
 		}
 	})
 
-	t.Run("running past queue bound with no tokens counted yet succeeds within stall max", func(t *testing.T) {
+	t.Run("running past queue bound with no tokens counted yet succeeds", func(t *testing.T) {
 		running := gatewayTaskView{ID: "task_r", Status: "running"}
 		o, _, cancels := runCase(t, &fakeRelay{starts: []any{running}, polls: times(300, running)}, 1)
 		if o.State != "done" || cancels != 0 {
@@ -958,103 +958,41 @@ func TestGatewayAuditStallCancelsPromptly(t *testing.T) {
 	})
 }
 
-// WP-2362: running gateway tasks with zero progress past gatewayRunStallMax
-// cancel cleanly as "stalled", while slow tasks below the threshold or tasks
-// showing token/model progress succeed cleanly.
-func TestGatewayAuditRunningStallDetection(t *testing.T) {
+// A running gateway task has no stall bound but the job's deadline (4462.1):
+// the gateway counts tokens only as an attempt ends, so hours of "running"
+// with none is what a slow, healthy attempt looks like. "out of time" in
+// TestGatewayAudit covers the deadline cancelling the task at the gateway.
+func TestGatewayAuditRunningTaskHasNoStallBound(t *testing.T) {
 	quickGatewayPolls(t)
-	runWithClock := func(t *testing.T, relay *fakeRelay, step time.Duration) (outcome, map[string]any, int) {
-		t.Helper()
-		base := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
-		relay.serve(t)
-		work := t.TempDir()
-		if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("one\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		run := newRun(30 * time.Second)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		p := newTestProc(t)
-		p.now = func() time.Time {
-			_, asked, _ := relay.counts()
-			return base.Add(time.Duration(asked) * step)
-		}
-		if err := os.MkdirAll(p.cacheDir(), 0o750); err != nil {
-			t.Fatal(err)
-		}
-		o := p.execGatewayAudit(ctx, run, agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200}, work, nil, map[string]any{"cli": gatewayCLI})
-		res, _ := o.Result.(map[string]any)
-		_, _, cancels := relay.counts()
-		return o, res, cancels
+	base := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	running := gatewayTaskView{ID: "task_slow", Status: "running", Model: "m/slow"}
+	var polls []any
+	// 30 polls 10m apart: 5h of "running" with no tokens on one model, past
+	// the gateway's own 4h cap, then an answer.
+	for range 30 {
+		polls = append(polls, running)
 	}
-
-	// The gateway reports tokens only as an attempt ends, so each case is
-	// paced against gatewayRunStallMax, the gateway's own run cap plus grace.
-	sixth := gatewayRunStallMax / 6
-
-	t.Run("a healthy attempt showing no tokens up to the gateway's cap succeeds", func(t *testing.T) {
-		// 4423.3: 24 polls 10m apart is 4h (gatewayTaskRunMax) of "running"
-		// with zero tokens on one model, then an answer. Nothing it shows
-		// tells that from a wedged task, so it must not be cut off.
-		running := gatewayTaskView{ID: "task_slow", Status: "running", Model: "m/slow"}
-		var polls []any
-		for range 24 {
-			polls = append(polls, running)
-		}
-		polls = append(polls, gatewayTaskView{ID: "task_slow", Status: "succeeded", Model: "m/slow", Text: "Clean."})
-		o, _, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: polls}, 10*time.Minute)
-		if o.State != "done" || cancels != 0 {
-			t.Fatalf("slow task should succeed: outcome=%+v cancels=%d", o, cancels)
-		}
-	})
-
-	t.Run("frozen running task past stall max cancels as stalled", func(t *testing.T) {
-		running := gatewayTaskView{ID: "task_wedged", Status: "running", InputTokens: 500, OutputTokens: 100}
-		o, res, cancels := runWithClock(t, &fakeRelay{starts: []any{running}, polls: []any{running}}, 15*time.Minute)
-		if o.State != "failed" || res["gateway_error"] != "stalled" || cancels != 1 || !strings.Contains(o.Error, "no progress") {
-			t.Fatalf("wedged running task should cancel as stalled: outcome=%+v res=%v cancels=%d", o, res, cancels)
-		}
-	})
-
-	t.Run("token progress resets running stall timer", func(t *testing.T) {
-		r1 := gatewayTaskView{ID: "task_prog", Status: "running", InputTokens: 100}
-		r2 := gatewayTaskView{ID: "task_prog", Status: "running", InputTokens: 5000, OutputTokens: 800}
-		// 4 polls at r1, growth to r2 resets the timer, 4 more: 8/6 of the
-		// stall max in all, then it succeeds.
-		polls := []any{r1, r1, r1, r1, r2, r2, r2, r2, gatewayTaskView{ID: "task_prog", Status: "succeeded", Model: "m/ok", Text: "Clean."}}
-		o, _, cancels := runWithClock(t, &fakeRelay{starts: []any{r1}, polls: polls}, sixth)
-		if o.State != "done" || cancels != 0 {
-			t.Fatalf("progressing task should succeed: outcome=%+v cancels=%d", o, cancels)
-		}
-	})
-	t.Run("growth after a failover below the old peak counts as progress", func(t *testing.T) {
-		// c10127: model A peaks at 9000 tokens; model B starts at 100 and grows,
-		// but never past A's peak. B would be cancelled as stalled if its
-		// growth were measured against A's peak.
-		a := gatewayTaskView{ID: "task_fo", Status: "running", Model: "m/a", InputTokens: 9000}
-		polls := []any{a, a}
-		for i := range 8 {
-			polls = append(polls, gatewayTaskView{ID: "task_fo", Status: "running", Model: "m/b", InputTokens: int64(100 + 500*i)})
-		}
-		polls = append(polls, gatewayTaskView{ID: "task_fo", Status: "succeeded", Model: "m/b", Text: "Clean."})
-		o, res, cancels := runWithClock(t, &fakeRelay{starts: []any{a}, polls: polls}, sixth)
-		if o.State != "done" || cancels != 0 {
-			t.Fatalf("the failover model's growth must count as progress: outcome=%+v res=%v cancels=%d", o, res, cancels)
-		}
-	})
-	t.Run("a new attempt on the same model resetting its tokens counts as progress", func(t *testing.T) {
-		// c10138: attempt 1 reports 9000 tokens; attempt 2 on the same model
-		// restarts its count at 100. The drop is a new attempt: 5/6 of the
-		// stall max before it and 5/6 after must not add up to a stall.
-		a1 := gatewayTaskView{ID: "task_re", Status: "running", Model: "m/a", InputTokens: 9000}
-		a2 := gatewayTaskView{ID: "task_re", Status: "running", Model: "m/a", InputTokens: 100}
-		polls := []any{a1, a1, a1, a1, a1, a2, a2, a2, a2, a2}
-		polls = append(polls, gatewayTaskView{ID: "task_re", Status: "succeeded", Model: "m/a", Text: "Clean."})
-		o, res, cancels := runWithClock(t, &fakeRelay{starts: []any{a1}, polls: polls}, sixth)
-		if o.State != "done" || cancels != 0 {
-			t.Fatalf("a same-model attempt reset must count as progress: outcome=%+v res=%v cancels=%d", o, res, cancels)
-		}
-	})
+	polls = append(polls, gatewayTaskView{ID: "task_slow", Status: "succeeded", Model: "m/slow", Text: "Clean."})
+	relay := &fakeRelay{starts: []any{running}, polls: polls}
+	relay.serve(t)
+	work := t.TempDir()
+	if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("one\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	p := newTestProc(t)
+	p.now = func() time.Time {
+		_, asked, _ := relay.counts()
+		return base.Add(time.Duration(asked) * 10 * time.Minute)
+	}
+	if err := os.MkdirAll(p.cacheDir(), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	o := p.execGatewayAudit(ctx, newRun(30*time.Second), agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200}, work, nil, map[string]any{"cli": gatewayCLI})
+	if _, _, cancels := relay.counts(); o.State != "done" || cancels != 0 {
+		t.Fatalf("a running task with no tokens must run until it answers or the job's time is up: outcome=%+v cancels=%d", o, cancels)
+	}
 }
 
 // gatewayMissTracker charges each unanswered poll the wall time since the

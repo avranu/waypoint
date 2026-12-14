@@ -569,8 +569,10 @@ func TestCIDoctorGatewayAuditsAndAutoRecovery(t *testing.T) {
 	now := ae.clockNow()
 	// Create 4 gateway audits:
 	//  1. wedged queued at gateway for 30m (recoverable)
-	//  2. wedged running with no progress past the gateway's own run cap (recoverable)
-	//  3. healthy running for 45m with fresh poll (must NOT be recovered)
+	//  2. running, but no runner has polled it past the silent-poll bound (recoverable)
+	//  3. running for 4h with no tokens yet but a fresh poll: the gateway
+	//     reports tokens only as an attempt ends, so it is not wedged (must
+	//     NOT be recovered)
 	//  4. waiting in runner_jobs queue behind them
 	for range 4 {
 		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"gateway"}}); err != nil {
@@ -594,11 +596,11 @@ func TestCIDoctorGatewayAuditsAndAutoRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'running', created_at = ?, polled_at = ?, grew_at = 0 WHERE task_id = ?`,
-		now.Add(-gatewayServerRunStallRecover-5*time.Minute).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), v2.ID); err != nil {
+		now.Add(-time.Hour).UnixMilli(), now.Add(-gatewayServerSilentPollRecover-time.Minute).UnixMilli(), v2.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'running', created_at = ?, polled_at = ?, grew_at = 0 WHERE task_id = ?`,
-		now.Add(-45*time.Minute).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), v3.ID); err != nil {
+		now.Add(-gatewayTaskRunMax*time.Second).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), v3.ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -661,6 +663,69 @@ func TestCIDoctorGatewayAuditsAndAutoRecovery(t *testing.T) {
 	}
 	if a1 := ae.audit(c1AuditID); a1.Status != AuditQueued || a1.RetryAt == nil {
 		t.Errorf("recovered queued_too_long audit #%d (job #%d) = %s retry=%v, want queued with backoff", c1AuditID, c1.ID, a1.Status, a1.RetryAt)
+	}
+}
+
+// c10169: a job the recovery sweep found wedged may end before the sweep's
+// write (its runner reports, or a person cancels it). The sweep then neither
+// counts a recovery nor cancels the job's gateway task.
+func TestGatewayRecoverySweepSkipsAJobThatAlreadyEnded(t *testing.T) {
+	ae := newAgentEnv(t)
+	gw := taskGateway(t, ae.s)
+	capLog := &captureWarnHandler{}
+	ae.s.log = slog.New(capLog)
+	box := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+		r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+	})
+	if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"gateway"}}); err != nil {
+		t.Fatal(err)
+	}
+	ae.work()
+	c := ae.takeOn(box)
+	v := ae.startTask(c.ID)
+	now := ae.clockNow()
+	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'queued', created_at = ?, polled_at = ? WHERE task_id = ?`,
+		now.Add(-gatewayServerQueuedRecover-time.Minute).UnixMilli(), now.UnixMilli(), v.ID); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := ae.s.inspectGatewayAudits(ae.ctx, 0, now)
+	if err != nil || len(rep.recoverable) != 1 {
+		t.Fatalf("inspect = %+v, %v; want the queued job recoverable", rep, err)
+	}
+	// The job ends on its own after the inspection; ending it again changes
+	// nothing.
+	var first, again bool
+	if err := ae.s.write(ae.ctx, SystemActor(), func(t *tx) (err error) {
+		if first, err = t.endRunnerJob(ae.ctx, c.ID, "done", nil, nil, ""); err != nil {
+			return err
+		}
+		again, err = t.endRunnerJob(ae.ctx, c.ID, "failed", nil, nil, "late")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !first || again {
+		t.Fatalf("endRunnerJob = %v then %v, want true then false", first, again)
+	}
+	if n := ae.s.recoverWedgedGatewayJobs(ae.ctx, rep.recoverable); n != 0 {
+		t.Errorf("recovered %d, want 0: the job had already ended", n)
+	}
+	ae.s.Wait()
+	capLog.mu.Lock()
+	msgs := slices.Clone(capLog.msgs)
+	capLog.mu.Unlock()
+	if slices.Contains(msgs, "gateway audit: recovered wedged job") {
+		t.Errorf("sweep logged a recovery of a job that had already ended: %v", msgs)
+	}
+	gw.mu.Lock()
+	cancels := slices.Clone(gw.cancels)
+	gw.mu.Unlock()
+	if len(cancels) != 0 {
+		t.Errorf("sweep cancelled %v for a job that had already ended", cancels)
+	}
+	var state, why string
+	if err := ae.s.db.R.QueryRow(`SELECT state, coalesce(error, '') FROM runner_jobs WHERE id = ?`, c.ID).Scan(&state, &why); err != nil || state != "done" || why != "" {
+		t.Errorf("job = %s %q (%v), want done with no error", state, why, err)
 	}
 }
 

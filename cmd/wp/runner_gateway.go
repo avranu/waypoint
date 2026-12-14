@@ -64,10 +64,6 @@ var gatewayPollEvery = 10 * time.Second
 // (WP-2362).
 // gatewayDefaultQueueMax enforces a hard queued bound (matching
 // core.GatewayQueueMax) even if an older server leaves GatewayQueueMax unset.
-// gatewayRunStallMax bounds a running task with no visible progress (no token
-// change or model change) at the gateway's own run cap plus grace: the
-// gateway reports tokens only as an attempt ends, so only a task it failed to
-// end at its cap is known to be wedged (core.GatewayRunStallMax).
 var (
 	gatewayPollMaxMisses       = 60
 	gatewayPollMinMisses       = 3
@@ -77,27 +73,23 @@ var (
 	gatewayPollWindowMinMisses = 6
 	gatewayPollWindowFailAfter = 12 * time.Minute
 	gatewayDefaultQueueMax     = core.GatewayQueueMax
-	gatewayRunStallMax         = core.GatewayRunStallMax
 )
 
 // gatewayPollState carries the execution context shared between a fresh
 // gateway audit and one resumed from a restart checkpoint (WP-2154).
 type gatewayPollState struct {
-	hx                *helperEnv
-	bare              string
-	baseSHA           string
-	diffFrom          string
-	work              string
-	changed           []string
-	prompt            string
-	result            map[string]any
-	view              *gatewayTaskView // non-nil when resuming directly into the poll loop
-	sent              int
-	queuedSince       time.Time
-	runningProgressAt time.Time
-	lastTokens        int64
-	lastModel         string
-	startedAt         time.Time
+	hx          *helperEnv
+	bare        string
+	baseSHA     string
+	diffFrom    string
+	work        string
+	changed     []string
+	prompt      string
+	result      map[string]any
+	view        *gatewayTaskView // non-nil when resuming directly into the poll loop
+	sent        int
+	queuedSince time.Time
+	startedAt   time.Time
 }
 
 // gatewayTaskView is Waypoint's answer about the job's task.
@@ -158,7 +150,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 		}
 		return outcome{State: "failed", Error: fmt.Sprintf(format, a...), Result: result}
 	}
-	saveCheckpoint := func(view *gatewayTaskView, sent int, queuedSince, runningProgressAt time.Time, lastTokens int64, lastModel string) outcome {
+	saveCheckpoint := func(view *gatewayTaskView, sent int, queuedSince time.Time) outcome {
 		var runs []helperRun
 		var leads []panelLead
 		if st.hx != nil {
@@ -184,25 +176,22 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			cpJob := *run.claimed
 			cpJob.Token, cpJob.Sandbox, cpJob.Sessions = "", nil, nil
 			run.job.checkpoint = &gatewayCheckpoint{
-				Job:               cpJob,
-				Lane:              run.job.lane,
-				BareDir:           st.bare,
-				BaseSHA:           st.baseSHA,
-				DiffFrom:          st.diffFrom,
-				WorkDir:           st.work,
-				Changed:           slices.Clone(st.changed),
-				Prompt:            st.prompt,
-				Result:            cpRes,
-				View:              snap,
-				Sent:              sent,
-				QueuedSince:       queuedSince,
-				RunningProgressAt: runningProgressAt,
-				LastTokens:        lastTokens,
-				LastModel:         lastModel,
-				StartedAt:         st.startedAt,
-				HelperRuns:        runs,
-				PanelLeads:        leads,
-				SavedAt:           p.clock(),
+				Job:         cpJob,
+				Lane:        run.job.lane,
+				BareDir:     st.bare,
+				BaseSHA:     st.baseSHA,
+				DiffFrom:    st.diffFrom,
+				WorkDir:     st.work,
+				Changed:     slices.Clone(st.changed),
+				Prompt:      st.prompt,
+				Result:      cpRes,
+				View:        snap,
+				Sent:        sent,
+				QueuedSince: queuedSince,
+				StartedAt:   st.startedAt,
+				HelperRuns:  runs,
+				PanelLeads:  leads,
+				SavedAt:     p.clock(),
 			}
 		}
 		return outcome{handoff: true}
@@ -269,20 +258,10 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 	path := fmt.Sprintf("/api/v1/runner/jobs/%d/gateway", run.id)
 	for sent := st.sent; ; sent++ {
 		var view *gatewayTaskView
-		var queuedSince, runningProgressAt time.Time
-		var lastTokens int64
-		var lastModel string
+		var queuedSince time.Time
 		if resuming {
 			view = st.view
 			queuedSince = st.queuedSince
-			runningProgressAt = st.runningProgressAt
-			lastTokens = st.lastTokens
-			lastModel = st.lastModel
-			if view.Status == "running" && runningProgressAt.IsZero() {
-				runningProgressAt = p.clock()
-				lastTokens = view.InputTokens + view.OutputTokens
-				lastModel = view.Model
-			}
 			resuming = false
 		} else {
 			if archive == nil {
@@ -321,14 +300,8 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 				}
 			}
 			fmt.Fprintf(run.out, "The gateway took the audit as task %s (%s)\n", view.ID, view.Status)
-			now := p.clock()
-			switch view.Status {
-			case "queued":
-				queuedSince = now
-			case "running":
-				runningProgressAt = now
-				lastTokens = view.InputTokens + view.OutputTokens
-				lastModel = view.Model
+			if view.Status == "queued" {
+				queuedSince = p.clock()
 			}
 		}
 
@@ -336,9 +309,13 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 		misses := newGatewayMissTracker(p.clock(), gatewayPollEvery)
 		// Always bound how long a task may wait in the gateway's queue
 		// (GatewayQueueMax, falling back to gatewayDefaultQueueMax, WP-2101,
-		// WP-2362). A running task is bounded by the gateway's own run cap;
-		// one still running with no visible progress past it is wedged and
-		// cancelled (gatewayRunStallMax).
+		// WP-2362). The bound is the task's time in that queue, which passes
+		// at the gateway whether or not this runner was awake to watch it, so
+		// it is read off the wall clock, not charged per poll as misses are.
+		// A running task has no bound here but the job's deadline: the
+		// gateway counts its tokens only as an attempt ends, so they don't
+		// show progress, and it ends a stalled agent itself (OpenLLMs ADR
+		// 0079) and the task at the run time Waypoint gave it.
 		queueMax := time.Duration(in.GatewayQueueMax) * time.Second
 		if queueMax <= 0 {
 			queueMax = gatewayDefaultQueueMax
@@ -371,7 +348,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 		pollStep:
 			if ctx.Err() != nil {
 				if !p.leaveHandoffReady(run.job) {
-					return saveCheckpoint(view, sent, queuedSince, runningProgressAt, lastTokens, lastModel)
+					return saveCheckpoint(view, sent, queuedSince)
 				}
 				if out, ok := ended(view); ok {
 					return out
@@ -381,7 +358,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			if err := p.c.callInto(ctx, "GET", path, nil, &next); err != nil {
 				if ctx.Err() != nil {
 					if !p.leaveHandoffReady(run.job) {
-						return saveCheckpoint(view, sent, queuedSince, runningProgressAt, lastTokens, lastModel)
+						return saveCheckpoint(view, sent, queuedSince)
 					}
 					if out, ok := ended(view); ok {
 						return out
@@ -390,7 +367,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 				var ae *apiError
 				if errors.As(err, &ae) && ae.status >= 400 && ae.status < 500 {
 					if !p.leaveHandoffReady(run.job) {
-						return saveCheckpoint(view, sent, queuedSince, runningProgressAt, lastTokens, lastModel)
+						return saveCheckpoint(view, sent, queuedSince)
 					}
 					return failed("Waypoint no longer knows the audit's task: %v", err)
 				}
@@ -400,7 +377,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 				}
 				if detail, failNow := misses.missed(now, err.Error()); failNow {
 					if !p.leaveHandoffReady(run.job) {
-						return saveCheckpoint(view, sent, queuedSince, runningProgressAt, lastTokens, lastModel)
+						return saveCheckpoint(view, sent, queuedSince)
 					}
 					p.logf("Job #%d: gateway task %s failed fast as unreachable (%s)", run.id, view.ID, detail)
 					p.gatewayCancel(run)
@@ -424,7 +401,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 					}
 					if detail, failNow := misses.missed(now, orStr(view.Error, view.ErrorKind)); failNow {
 						if !p.leaveHandoffReady(run.job) {
-							return saveCheckpoint(view, sent, queuedSince, runningProgressAt, lastTokens, lastModel)
+							return saveCheckpoint(view, sent, queuedSince)
 						}
 						p.logf("Job #%d: gateway task %s failed fast as unreachable (%s)", run.id, view.ID, detail)
 						p.gatewayCancel(run)
@@ -444,33 +421,13 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			switch view.Status {
 			case "running":
 				queuedSince = time.Time{}
-				curTokens := view.InputTokens + view.OutputTokens
-				modelChanged := view.Model != "" && view.Model != lastModel
-				// Any change in the tokens is progress: growth, or a drop as
-				// a new attempt on the same model starts its own count
-				// (c10127, c10138). Each attempt is the new baseline.
-				if runningProgressAt.IsZero() || curTokens != lastTokens || modelChanged {
-					runningProgressAt = now
-					lastTokens = curTokens
-					if view.Model != "" {
-						lastModel = view.Model
-					}
-				} else if waited := now.Sub(runningProgressAt); gatewayRunStallMax > 0 && waited >= gatewayRunStallMax {
-					if !p.leaveHandoffReady(run.job) {
-						return saveCheckpoint(view, sent, queuedSince, runningProgressAt, lastTokens, lastModel)
-					}
-					p.logf("Job #%d: gateway task %s cancelled as stalled after %s with no progress", run.id, view.ID, waited.Round(time.Second))
-					p.gatewayCancel(run)
-					return gave(view, "stalled", "The audit stayed running at the gateway for %s with no progress (%d tokens in, %d out) and was stopped.", waited.Round(time.Second), view.InputTokens, view.OutputTokens)
-				}
 			case "queued":
-				runningProgressAt = time.Time{}
 				if queuedSince.IsZero() {
 					queuedSince = now
 				}
 				if waited := now.Sub(queuedSince); queueMax > 0 && waited >= queueMax {
 					if !p.leaveHandoffReady(run.job) {
-						return saveCheckpoint(view, sent, queuedSince, runningProgressAt, lastTokens, lastModel)
+						return saveCheckpoint(view, sent, queuedSince)
 					}
 					p.logf("Job #%d: gateway task %s cancelled after staying queued for %s", run.id, view.ID, waited.Round(time.Second))
 					p.gatewayCancel(run)
@@ -479,7 +436,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			}
 		}
 		if !p.leaveHandoffReady(run.job) {
-			return saveCheckpoint(view, sent, queuedSince, runningProgressAt, lastTokens, lastModel)
+			return saveCheckpoint(view, sent, queuedSince)
 		}
 		switch {
 		case view.Status == "succeeded" && len(view.JSON) > gatewayJSONMax:

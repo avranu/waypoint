@@ -290,8 +290,8 @@ func (s *Service) auditProgress(ctx context.Context, auditID int64, alt string, 
 		limit := gwState.effectiveLimit()
 		if j.cli == GatewayCLI {
 			line += fmt.Sprintf("; the gateway runs %d of Waypoint's audits at once, %d running now, %d queued ahead of it", limit, gwState.active, ahead)
-			if nonActive := gwState.queuedAtGateway + gwState.unreachable + gwState.stalled; nonActive > 0 {
-				line += fmt.Sprintf(" (%d queued/unreachable/stalled at the gateway)", nonActive)
+			if nonActive := gwState.queuedAtGateway + gwState.unreachable; nonActive > 0 {
+				line += fmt.Sprintf(" (%d queued or unreachable at the gateway)", nonActive)
 			}
 			if gwState.backpressure {
 				line += fmt.Sprintf("; gateway backpressure (%s) until %s", cmp(gwState.backpressureKind, "busy"), gwState.backpressureUntil.UTC().Format("15:04 UTC"))
