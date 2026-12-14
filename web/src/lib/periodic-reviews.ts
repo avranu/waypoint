@@ -409,6 +409,8 @@ export interface PeriodicReviewRun {
   delta?: PeriodicReviewDelta | null
   report?: PeriodicReviewReport | null
   report_text?: string
+  /** The report was written from server-wide telemetry this viewer can't see. */
+  report_withheld?: boolean
   verification?: PeriodicReviewVerification | null
   findings_count: number
   filed_issues: PeriodicReviewFiledItem[]

@@ -66,6 +66,7 @@ func (s *Service) collectHealthSnapshot(ctx context.Context, projectID int64, pr
 		ProjectKey: projectKey,
 		CapturedAt: now,
 		WindowDays: windowDays,
+		ServerWide: includeServerWide,
 	}
 
 	recordErr := func(source string, err error) {
@@ -1125,20 +1126,25 @@ func (s *Service) collectUsageSnapshot(
 			coalesce(sum(compactions), 0)
 		FROM usage_sessions
 		WHERE last_at >= ?
-			AND (lower(repo) IN (SELECT lower(repo) FROM project_repos WHERE project_id = ?) OR repo = '' OR NOT EXISTS (SELECT 1 FROM project_repos WHERE project_id = ?))`,
-		cutoffMS, projectID, projectID,
+			AND lower(repo) IN (SELECT lower(repo) FROM project_repos WHERE project_id = ?)`,
+		cutoffMS, projectID,
 	).Scan(&out.MultiCompactionSessions, &out.TotalCompactions)
 	recordErr("usage.compactions", err)
 
-	// wp CLI command error rates: prefer fact_tool_calls when populated, else cli_hours (cross-user; admin-only).
+	// wp CLI command error rates: prefer fact_tool_calls when populated, else cli_hours
+	// (cross-user; admin-only). Both count only sessions in the project's repos: a
+	// session with no repo, or a project with none, can't be told apart from the
+	// rest of the server.
 	var factTotal, factErr int
 	err = s.db.R.QueryRowContext(ctx, `
 		SELECT
 			count(*),
-			coalesce(sum(CASE WHEN is_error = 1 THEN 1 ELSE 0 END), 0)
-		FROM fact_tool_calls
-		WHERE at >= ? AND tool = 'Bash' AND (target = 'wp' OR target LIKE 'wp %' OR detail LIKE 'wp %')`,
-		cutoffMS,
+			coalesce(sum(CASE WHEN f.is_error = 1 THEN 1 ELSE 0 END), 0)
+		FROM fact_tool_calls f
+		JOIN usage_sessions u ON u.user_id = f.user_id AND u.machine = f.machine AND u.session = f.session
+		WHERE f.at >= ? AND f.tool = 'Bash' AND (f.target = 'wp' OR f.target LIKE 'wp %' OR f.detail LIKE 'wp %')
+			AND lower(u.repo) IN (SELECT lower(repo) FROM project_repos WHERE project_id = ?)`,
+		cutoffMS, projectID,
 	).Scan(&factTotal, &factErr)
 	recordErr("usage.fact_tool_calls", err)
 	if factTotal > 0 {
@@ -1152,8 +1158,8 @@ func (s *Service) collectUsageSnapshot(
 				coalesce(sum(CASE WHEN kind = 'error' THEN n ELSE 0 END), 0)
 			FROM cli_hours
 			WHERE hour >= ?
-				AND (lower(repo) IN (SELECT lower(repo) FROM project_repos WHERE project_id = ?) OR repo = '' OR NOT EXISTS (SELECT 1 FROM project_repos WHERE project_id = ?))`,
-			cutoffMS, projectID, projectID,
+				AND lower(repo) IN (SELECT lower(repo) FROM project_repos WHERE project_id = ?)`,
+			cutoffMS, projectID,
 		).Scan(&cliCalls, &cliErrs)
 		recordErr("usage.cli_hours", err)
 		if cliCalls > 0 {

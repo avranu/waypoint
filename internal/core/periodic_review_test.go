@@ -474,9 +474,9 @@ func TestPeriodicReviewSchedulerQuietAndIdempotency(t *testing.T) {
 	}
 
 	// A failed scheduled run holds the period only until it is retryable; the
-	// quiet branch must replace it rather than INSERT OR IGNORE against it.
+	// retry is a new attempt and the failed run stays as history.
 	failedAt := time.Date(2026, 10, 5, 7, 20, 0, 0, time.UTC).UnixMilli()
-	if _, err := ae.s.db.W.Exec(`UPDATE periodic_review_runs SET status = ?, started_at = ? WHERE id = ?`,
+	if _, err := ae.s.db.W.Exec(`UPDATE periodic_review_runs SET status = ?, started_at = ?, error = 'no runner' WHERE id = ?`,
 		periodicreview.StatusFailed, failedAt, runs2[0].ID); err != nil {
 		t.Fatal(err)
 	}
@@ -495,8 +495,30 @@ func TestPeriodicReviewSchedulerQuietAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(runs4) != 1 || runs4[0].Status != periodicreview.StatusQuiet || runs4[0].PeriodKey != "2026-10-05" {
-		t.Fatalf("quiet retry did not replace the failed run: %+v", runs4)
+	if len(runs4) != 2 || runs4[0].Status != periodicreview.StatusQuiet || runs4[0].PeriodKey != "2026-10-05" {
+		t.Fatalf("quiet retry did not land as a new attempt: %+v", runs4)
+	}
+	if runs4[1].ID != runs2[0].ID || runs4[1].Status != periodicreview.StatusFailed || runs4[1].Error != "no runner" {
+		t.Fatalf("retry erased the failed run's history: %+v", runs4[1])
+	}
+
+	// Every attempt fails: the period gets periodicReviewMaxAttempts runs, no more.
+	clock := time.Date(2026, 10, 5, 8, 30, 0, 0, time.UTC)
+	for i := 0; i < 2*periodicReviewMaxAttempts; i++ {
+		if _, err := ae.s.db.W.Exec(`UPDATE periodic_review_runs SET status = ? WHERE project_id = ? AND period_key = '2026-10-05'`,
+			periodicreview.StatusFailed, ae.p.ID); err != nil {
+			t.Fatal(err)
+		}
+		clock = clock.Add(periodicReviewRetryAfter + time.Minute)
+		ae.setClock(clock)
+		ae.s.CheckPeriodicReviews(ae.ctx)
+	}
+	var attempts int
+	if err := ae.s.db.R.QueryRow(`SELECT count(*) FROM periodic_review_runs WHERE project_id = ? AND period_key = '2026-10-05'`, ae.p.ID).Scan(&attempts); err != nil {
+		t.Fatal(err)
+	}
+	if attempts != periodicReviewMaxAttempts {
+		t.Fatalf("a period whose runs keep failing got %d runs, want %d", attempts, periodicReviewMaxAttempts)
 	}
 }
 
@@ -543,7 +565,15 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 			t.Fatalf("unexpected primary AgentJob: %+v", in)
 		}
 
-		// Complete primary job with structured report (1 high finding, 1 filed task, 1 filed request).
+		// The reviewer files a task and a request; it also reports a key it never filed.
+		filedTask := ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: "Fix CI queue stall"})
+		nowMS := ae.s.nowMS()
+		if _, err := ae.s.db.W.Exec(`INSERT INTO requests(project_id, number, user_id, kind, title, state, created_at, updated_at)
+			VALUES (?, 42, ?, 'question', 'Approve runner scaling budget', 'open', ?, ?)`, ae.p.ID, ae.admin.User.ID, nowMS, nowMS); err != nil {
+			t.Fatal(err)
+		}
+
+		// Complete primary job with structured report (1 high finding, 1 filed task, 1 filed request, 1 made-up key).
 		primaryStructured := map[string]any{
 			"summary":        "Found one stalled CI runner and filed follow-ups.",
 			"overall_status": "critical",
@@ -560,12 +590,13 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 					"recurrence": "new",
 					"summary":    "Queue wait reached 18m.",
 					"evidence":   "ci_runs #3 and #4 waited >15m",
-					"filed_key":  "WP-999",
+					"filed_key":  filedTask.Key,
 				},
 			},
 			"filed_items": []map[string]any{
-				{"kind": "task", "key": "WP-999", "title": "Fix CI queue stall", "check_id": "ci_backlog"},
-				{"kind": "request", "key": "REQ-42", "title": "Approve runner scaling budget", "check_id": "ci_backlog"},
+				{"kind": "task", "key": filedTask.Key, "title": "Fix CI queue stall", "check_id": "ci_backlog"},
+				{"kind": "request", "key": "R-42", "title": "Approve runner scaling budget", "check_id": "ci_backlog"},
+				{"kind": "task", "key": ae.p.Key + "-9999", "title": "Never filed", "check_id": "ci_backlog"},
 			},
 		}
 		ae.finish(work.Job.ID, "done", map[string]any{"answer": "Completed daily review.", "structured": primaryStructured}, "")
@@ -583,8 +614,13 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 		if mid.PageID == nil || mid.PageCode == "" {
 			t.Fatalf("expected persistent report Page, got id=%v code=%q", mid.PageID, mid.PageCode)
 		}
-		if mid.FindingsCount != 1 || len(mid.FiledIssues) != 1 || len(mid.FiledRequests) != 1 {
+		// The made-up key is dropped and becomes a finding of its own.
+		if mid.FindingsCount != 2 || len(mid.FiledIssues) != 1 || len(mid.FiledRequests) != 1 {
 			t.Fatalf("parsed counts = findings=%d issues=%d reqs=%d", mid.FindingsCount, len(mid.FiledIssues), len(mid.FiledRequests))
+		}
+		if mid.FiledIssues[0].Key != filedTask.Key || mid.Report.Findings[0].FiledKey != filedTask.Key ||
+			mid.Report.Findings[1].CheckID != "filed_items" || !strings.Contains(mid.Report.Findings[1].Evidence, ae.p.Key+"-9999") {
+			t.Fatalf("filed items not checked against Waypoint: issues=%+v findings=%+v", mid.FiledIssues, mid.Report.Findings)
 		}
 
 		// Claim verifier job and verify it is read-only Haiku JobReview.
@@ -929,8 +965,9 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 7. Project with no active owner (only a non-admin editor): TriggerPeriodicReview must fail immediately
-	// instead of queuing a doomed run.
+	// 7. Project with no active owner (only a non-admin editor): nobody saved the review,
+	// so a manual trigger lends it no one's runners (gateway only), and with no
+	// gateway it fails immediately instead of queuing a doomed run.
 	noOwnerProj := ae.project(ae.admin, "NoOwner", "")
 	if err := ae.s.SetMember(ae.ctx, ae.admin, noOwnerProj.Key, "editor_u", "editor"); err != nil {
 		t.Fatal(err)
@@ -938,15 +975,30 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 	if _, err := ae.s.db.W.ExecContext(ae.ctx, `DELETE FROM project_members WHERE project_id = ? AND user_id = ?`, noOwnerProj.ID, ae.admin.User.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ae.s.TriggerPeriodicReview(ae.ctx, editor, noOwnerProj.Key, periodicreview.CadenceDaily); !IsInvalid(err) {
-		t.Fatalf("TriggerPeriodicReview by editor on ownerless project err = %v, want IsInvalid", err)
+	if _, err := ae.s.TriggerPeriodicReview(ae.ctx, editor, noOwnerProj.Key, periodicreview.CadenceDaily); err != nil {
+		t.Fatalf("TriggerPeriodicReview by editor on ownerless project with a gateway: %v", err)
 	}
-	var orphanedRuns int
-	if err := ae.s.db.R.QueryRowContext(ae.ctx, `SELECT count(*) FROM periodic_review_runs WHERE project_id = ?`, noOwnerProj.ID).Scan(&orphanedRuns); err != nil {
+	var ownerlessJobs int
+	if err := ae.s.db.R.QueryRowContext(ae.ctx, `SELECT count(*) FROM runner_jobs WHERE project_id = ?`, noOwnerProj.ID).Scan(&ownerlessJobs); err != nil {
 		t.Fatal(err)
 	}
-	if orphanedRuns != 0 {
-		t.Errorf("ownerless TriggerPeriodicReview queued %d doomed run(s), want 0", orphanedRuns)
+	if ownerlessJobs != 0 {
+		t.Errorf("ownerless TriggerPeriodicReview queued %d runner job(s), want 0", ownerlessJobs)
+	}
+	var before int
+	if err := ae.s.db.R.QueryRowContext(ae.ctx, `SELECT count(*) FROM periodic_review_runs WHERE project_id = ?`, noOwnerProj.ID).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	ae.s.LLM = nil
+	if _, err := ae.s.TriggerPeriodicReview(ae.ctx, editor, noOwnerProj.Key, periodicreview.CadenceDaily); !IsInvalid(err) {
+		t.Fatalf("TriggerPeriodicReview by editor on ownerless project without a gateway err = %v, want IsInvalid", err)
+	}
+	var after int
+	if err := ae.s.db.R.QueryRowContext(ae.ctx, `SELECT count(*) FROM periodic_review_runs WHERE project_id = ?`, noOwnerProj.ID).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if after != before {
+		t.Errorf("ownerless TriggerPeriodicReview without a gateway queued %d doomed run(s), want 0", after-before)
 	}
 }
 
@@ -979,17 +1031,31 @@ func TestPeriodicReviewOwnerValidationAndNotifications(t *testing.T) {
 		t.Fatalf("OwnerUserID = %d, want owner1 (%d)", v1.OwnerUserID, owner1.ID())
 	}
 
-	// owner2 edits config -> existing valid owner1 must be preserved (no silent runner switch).
+	// owner2 edits config -> owner2 becomes the runner owner: like an automation,
+	// the review runs only on the runners of whoever last saved its prompts and repo.
 	cfg.Daily.At = "07:15"
 	v2, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, owner2, ae.p.Key, cfg)
 	if err != nil {
 		t.Fatalf("owner2 UpdatePeriodicReviewConfig: %v", err)
 	}
-	if v2.OwnerUserID != owner1.ID() {
-		t.Fatalf("owner2 edit silently switched OwnerUserID to %d, want preserved owner1 (%d)", v2.OwnerUserID, owner1.ID())
+	if v2.OwnerUserID != owner2.ID() {
+		t.Fatalf("after owner2's save OwnerUserID = %d, want owner2 (%d)", v2.OwnerUserID, owner2.ID())
 	}
 
-	// Demote owner1 to viewer -> resolvePeriodicReviewOwner must fall back to an active owner (NOT owner1!).
+	// An agent's save names nobody, so the review loses its runners.
+	agent := &Actor{User: owner2.User, Agent: "anthropic/claude-opus-5-5"}
+	v3, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, agent, ae.p.Key, cfg)
+	if err != nil {
+		t.Fatalf("agent UpdatePeriodicReviewConfig: %v", err)
+	}
+	if v3.OwnerUserID != 0 {
+		t.Fatalf("after an agent's save OwnerUserID = %d, want 0", v3.OwnerUserID)
+	}
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, owner1, ae.p.Key, cfg); err != nil {
+		t.Fatalf("owner1 UpdatePeriodicReviewConfig: %v", err)
+	}
+
+	// Demote owner1 to viewer -> no runners: never another owner's (owner2 didn't save these prompts).
 	if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, "owner1", "viewer"); err != nil {
 		t.Fatal(err)
 	}
@@ -997,8 +1063,8 @@ func TestPeriodicReviewOwnerValidationAndNotifications(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolvePeriodicReviewOwner after demotion: %v", err)
 	}
-	if resolved == owner1.ID() || resolved == 0 {
-		t.Fatalf("expected fallback to remaining owner, got %d (owner1=%d)", resolved, owner1.ID())
+	if resolved != 0 {
+		t.Fatalf("after the saver's demotion the review uses user %d's runners, want none (owner1=%d, owner2=%d)", resolved, owner1.ID(), owner2.ID())
 	}
 
 	// Take all runners offline and disable LLM gateway so TriggerPeriodicReview fails immediately

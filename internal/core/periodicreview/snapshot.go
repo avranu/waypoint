@@ -11,10 +11,13 @@ import (
 // Snapshot is the deterministic point-in-time health snapshot captured for a
 // project before invoking the periodic reviewer (and returned by wp report health).
 type Snapshot struct {
-	ProjectKey string             `json:"project_key"`
-	Cadence    string             `json:"cadence,omitempty"`
-	CapturedAt time.Time          `json:"captured_at"`
-	WindowDays int                `json:"window_days,omitempty"`
+	ProjectKey string    `json:"project_key"`
+	Cadence    string    `json:"cadence,omitempty"`
+	CapturedAt time.Time `json:"captured_at"`
+	WindowDays int       `json:"window_days,omitempty"`
+	// ServerWide: collected with the admin-only server-wide telemetry, so the
+	// reviewer's report may quote it. StripServerWide leaves it set.
+	ServerWide bool               `json:"server_wide,omitempty"`
 	CI         CISnapshot         `json:"ci"`
 	Problems   ProblemsSnapshot   `json:"problems"`
 	Duplicates DuplicatesSnapshot `json:"duplicates"`

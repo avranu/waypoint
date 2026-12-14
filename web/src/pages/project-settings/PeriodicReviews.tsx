@@ -1957,6 +1957,11 @@ function RunDetailPanel({
               <p className="whitespace-pre-wrap break-words text-xs leading-relaxed text-muted">
                 {run.report_text}
               </p>
+            ) : run.report_withheld ? (
+              <p className="text-xs text-muted">
+                This report was written from server-wide telemetry that only instance admins can
+                see.
+              </p>
             ) : isActiveRunStatus(run.status) ? (
               <p className="text-xs text-muted">
                 Review is currently <span className="font-medium text-fg">{run.status}</span>. This

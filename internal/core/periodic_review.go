@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,8 +24,10 @@ const (
 	periodicReviewVerifyTime = 600
 
 	// periodicReviewRetryAfter is how long a failed scheduled run waits before
-	// the scheduler replaces it with a fresh attempt for the same period.
-	periodicReviewRetryAfter = time.Hour
+	// the scheduler starts a fresh attempt for the same period, up to
+	// periodicReviewMaxAttempts runs a period; the failed runs stay as history.
+	periodicReviewRetryAfter  = time.Hour
+	periodicReviewMaxAttempts = 3
 )
 
 // periodicReviewSchema and periodicVerifySchema are the OpenAI strict-mode
@@ -165,6 +168,7 @@ type PeriodicReviewRun struct {
 	Delta            *periodicreview.Delta              `json:"delta,omitempty"`
 	Report           *periodicreview.ReviewReport       `json:"report,omitempty"`
 	ReportText       string                             `json:"report_text,omitempty"`
+	ReportWithheld   bool                               `json:"report_withheld,omitempty"` // written from server-wide telemetry this viewer can't see
 	Verification     *periodicreview.VerificationReport `json:"verification,omitempty"`
 	FindingsCount    int                                `json:"findings_count"`
 	FiledIssues      []periodicreview.FiledItem         `json:"filed_issues"`
@@ -302,27 +306,21 @@ func (s *Service) UpdatePeriodicReviewConfig(ctx context.Context, actor *Actor, 
 		}
 	}
 
-	_, existingOwner, _, _, loadErr := s.loadPeriodicReviewConfig(ctx, p.ID)
-	if loadErr != nil {
-		return nil, loadErr
-	}
-	var ownerID int64
-	if existingOwner > 0 {
-		valid, validErr := s.isValidPeriodicReviewOwner(ctx, p.ID, existingOwner)
-		if validErr != nil {
-			s.log.WarnContext(ctx, "validate existing periodic review owner", "project", p.Key, "owner_id", existingOwner, "err", validErr)
-		} else if valid {
-			ownerID = existingOwner
+	// Like an automation, the review runs on the runners of whoever last saved
+	// it: the saver's prompts and repo never run on someone else's machine.
+	// An agent names nobody, so its saves leave the review gateway-only until a
+	// person saves it again.
+	var owner any
+	switch {
+	case actor.IsAgent():
+	case actor.ID() != 0:
+		owner = actor.ID()
+	default:
+		_, existingOwner, _, _, loadErr := s.loadPeriodicReviewConfig(ctx, p.ID)
+		if loadErr != nil {
+			return nil, loadErr
 		}
-	}
-	if ownerID == 0 {
-		ownerID = actor.ID()
-		if ownerID == 0 {
-			ownerID = s.firstProjectOwnerID(ctx, p.ID)
-		}
-	}
-	if ownerID == 0 {
-		return nil, invalid("periodic review config requires an owner user")
+		owner = nullUser(existingOwner)
 	}
 
 	raw, err := json.Marshal(norm)
@@ -338,7 +336,7 @@ func (s *Service) UpdatePeriodicReviewConfig(ctx context.Context, actor *Actor, 
 				owner_user_id = excluded.owner_user_id,
 				config_json = excluded.config_json,
 				updated_at = excluded.updated_at`,
-			p.ID, ownerID, string(raw), nowMS,
+			p.ID, owner, string(raw), nowMS,
 		); err != nil {
 			return err
 		}
@@ -381,13 +379,16 @@ func (s *Service) TriggerPeriodicReview(ctx context.Context, actor *Actor, proje
 	if err != nil {
 		return nil, err
 	}
-	ownerID, ownerErr := s.resolvePeriodicReviewOwner(ctx, p.ID, storedOwnerID)
-	if ownerErr != nil {
-		if actor.IsAdmin() && actor.ID() != 0 {
-			ownerID = actor.ID()
-		} else {
-			return nil, invalid("%v", ownerErr)
-		}
+	ownerID, err := s.resolvePeriodicReviewOwner(ctx, p.ID, storedOwnerID)
+	if err != nil {
+		return nil, err
+	}
+	if ownerID == 0 && actor.IsAdmin() && !actor.IsAgent() {
+		// Nobody who saved it can lend runners: an admin's own trigger runs on their own.
+		ownerID = actor.ID()
+	}
+	if ownerID == 0 && s.LLM == nil {
+		return nil, invalid("%s's health review has no runners to use (an owner must save its settings) and no LLM gateway is set up", p.Key)
 	}
 
 	includeServerWide := false
@@ -484,6 +485,7 @@ func (s *Service) ListPeriodicReviewRuns(ctx context.Context, actor *Actor, proj
 	rows, err := s.db.R.QueryContext(ctx, `
 		SELECT r.id, r.cadence, r.period_key, r.trigger_kind, r.status, r.model,
 			r.page_id, coalesce(pg.category, ''), pg.number,
+			coalesce(json_extract(r.snapshot_json, '$.server_wide'), 0),
 			r.report_json, r.verification_json, r.findings_count,
 			r.filed_issues_json, r.filed_requests_json, r.coverage_verified,
 			r.error, r.started_at, r.finished_at
@@ -503,9 +505,10 @@ func (s *Service) ListPeriodicReviewRuns(ctx context.Context, actor *Actor, proj
 		var pageID, pageNum, covVerified, finishedAt sql.NullInt64
 		var pageCat, reportJSON, verifyJSON, filedIssuesJSON, filedReqsJSON string
 		var startedAt int64
+		var serverWide bool
 		if err := rows.Scan(
 			&item.ID, &item.Cadence, &item.PeriodKey, &item.TriggerKind, &item.Status, &item.Model,
-			&pageID, &pageCat, &pageNum,
+			&pageID, &pageCat, &pageNum, &serverWide,
 			&reportJSON, &verifyJSON, &item.FindingsCount,
 			&filedIssuesJSON, &filedReqsJSON, &covVerified,
 			&item.Error, &startedAt, &finishedAt,
@@ -520,7 +523,7 @@ func (s *Service) ListPeriodicReviewRuns(ctx context.Context, actor *Actor, proj
 		item.CoverageVerified = nullIntToBoolPtr(covVerified)
 		item.FiledIssues = unmarshalFiledItems(filedIssuesJSON)
 		item.FiledRequests = unmarshalFiledItems(filedReqsJSON)
-		if rep := unmarshalReviewReport(reportJSON); rep != nil {
+		if rep := unmarshalReviewReport(reportJSON); rep != nil && (!serverWide || actor.IsAdmin()) {
 			item.Summary = rep.Summary
 		}
 		if vr := unmarshalVerificationReport(verifyJSON); vr != nil {
@@ -543,12 +546,23 @@ func (s *Service) GetPeriodicReviewRun(ctx context.Context, actor *Actor, runID 
 	if err := s.requireProjectRole(ctx, s.db.R, actor, rec.ProjectID, RoleViewer); err != nil {
 		return nil, err
 	}
-	pub := rec.toPublic()
-	if !actor.IsAdmin() {
-		periodicreview.StripServerWide(pub.Snapshot)
-		periodicreview.StripServerWideDelta(pub.Delta, pub.Snapshot)
+	return redactPeriodicRun(actor, rec.toPublic()), nil
+}
+
+// redactPeriodicRun takes out of pub what a non-admin may not see: server-wide
+// telemetry, and when the run was collected with it, the reviewer's report and
+// verification, which may quote it.
+func redactPeriodicRun(actor *Actor, pub *PeriodicReviewRun) *PeriodicReviewRun {
+	if actor.IsAdmin() {
+		return pub
 	}
-	return pub, nil
+	if pub.Snapshot != nil && pub.Snapshot.ServerWide {
+		pub.Report, pub.ReportText, pub.Verification = nil, "", nil
+		pub.ReportWithheld = true
+	}
+	periodicreview.StripServerWide(pub.Snapshot)
+	periodicreview.StripServerWideDelta(pub.Delta, pub.Snapshot)
+	return pub
 }
 
 // CancelPeriodicReviewRun cancels an active periodic review run and any
@@ -565,12 +579,7 @@ func (s *Service) CancelPeriodicReviewRun(ctx context.Context, actor *Actor, run
 		return nil, err
 	}
 	if isPeriodicRunTerminal(rec.Status) {
-		pub := rec.toPublic()
-		if !actor.IsAdmin() {
-			periodicreview.StripServerWide(pub.Snapshot)
-			periodicreview.StripServerWideDelta(pub.Delta, pub.Snapshot)
-		}
-		return pub, nil
+		return redactPeriodicRun(actor, rec.toPublic()), nil
 	}
 	if rec.RunnerJobID != nil && *rec.RunnerJobID > 0 {
 		s.cancelStepJob(ctx, *rec.RunnerJobID, "periodic review cancelled")
@@ -749,7 +758,7 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 		raw       string
 	}
 	rows, err := s.db.R.QueryContext(ctx, `
-		SELECT c.project_id, c.owner_user_id, c.config_json
+		SELECT c.project_id, coalesce(c.owner_user_id, 0), c.config_json
 		FROM periodic_review_configs c
 		JOIN projects p ON p.id = c.project_id
 		WHERE p.archived = 0
@@ -800,7 +809,7 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 		}
 		ownerID, ownerErr := s.resolvePeriodicReviewOwner(ctx, p.ID, r.ownerID)
 		if ownerErr != nil {
-			s.log.WarnContext(ctx, "skipping scheduled periodic review: invalid owner", "project", p.Key, "stored_owner_id", r.ownerID, "err", ownerErr)
+			s.log.WarnContext(ctx, "skipping scheduled periodic review: resolve owner", "project", p.Key, "stored_owner_id", r.ownerID, "err", ownerErr)
 			continue
 		}
 		ownerIsAdmin, admErr := s.userIsAdmin(ctx, ownerID)
@@ -824,24 +833,12 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 			if !due {
 				continue
 			}
-			// A scheduled run that failed (no runner, lost job, timeout) is retried
-			// after periodicReviewRetryAfter rather than holding the period key
-			// for the rest of the period; every other existing run blocks a new one.
-			// Both the quiet and the dispatched branch below clear that run in
-			// the same write as their insert, or INSERT OR IGNORE would keep it.
-			retryCutoff := nowMS - periodicReviewRetryAfter.Milliseconds()
-			var exists int
-			if err := s.db.R.QueryRowContext(ctx, `
-				SELECT count(*) FROM periodic_review_runs
-				WHERE project_id = ? AND cadence = ? AND period_key = ?
-				AND NOT (status = ? AND trigger_kind = ? AND started_at <= ?)`,
-				p.ID, cad, periodKey,
-				periodicreview.StatusFailed, periodicreview.TriggerScheduled, retryCutoff,
-			).Scan(&exists); err != nil {
+			attempt, ok, err := s.nextScheduledAttempt(ctx, p.ID, cad, periodKey, nowMS)
+			if err != nil {
 				s.log.WarnContext(ctx, "check periodic review run existence", "project", p.Key, "cadence", cad, "err", err)
 				continue
 			}
-			if exists > 0 {
+			if !ok {
 				continue
 			}
 
@@ -869,16 +866,13 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 				}
 				repBytes, _ := json.Marshal(quietRep)
 				if err := s.write(ctx, SystemActor(), func(t *tx) error {
-					if execErr := clearRetryableScheduledRun(ctx, t, p.ID, cad, periodKey, retryCutoff); execErr != nil {
-						return execErr
-					}
 					res, execErr := t.ExecContext(ctx, `
 						INSERT OR IGNORE INTO periodic_review_runs(
-							project_id, cadence, period_key, trigger_kind, status,
+							project_id, cadence, period_key, attempt, trigger_kind, status,
 							snapshot_json, deltas_json, report_json, report_text,
 							started_at, finished_at
-						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-						p.ID, cad, periodKey, periodicreview.TriggerScheduled, periodicreview.StatusQuiet,
+						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+						p.ID, cad, periodKey, attempt, periodicreview.TriggerScheduled, periodicreview.StatusQuiet,
 						string(snapBytes), string(deltaBytes), string(repBytes),
 						"Quiet run: no anomalies or significant deltas detected.",
 						nowMS, nowMS,
@@ -899,15 +893,12 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 			var runID int64
 			var inserted bool
 			if err := s.write(ctx, SystemActor(), func(t *tx) error {
-				if execErr := clearRetryableScheduledRun(ctx, t, p.ID, cad, periodKey, retryCutoff); execErr != nil {
-					return execErr
-				}
 				res, execErr := t.ExecContext(ctx, `
 					INSERT OR IGNORE INTO periodic_review_runs(
-						project_id, cadence, period_key, trigger_kind, status,
+						project_id, cadence, period_key, attempt, trigger_kind, status,
 						snapshot_json, deltas_json, started_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-					p.ID, cad, periodKey, periodicreview.TriggerScheduled, periodicreview.StatusQueued,
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					p.ID, cad, periodKey, attempt, periodicreview.TriggerScheduled, periodicreview.StatusQueued,
 					string(snapBytes), string(deltaBytes), nowMS,
 				)
 				if execErr != nil {
@@ -931,19 +922,33 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 	}
 }
 
-// clearRetryableScheduledRun deletes the failed scheduled run holding a
-// period key once it is old enough to retry (started at or before cutoff), so
-// the scheduler's INSERT OR IGNORE for that key can land. It matches exactly
-// the rows the scheduler's existence check treats as free.
-func clearRetryableScheduledRun(ctx context.Context, t *tx, projectID int64, cadence, periodKey string, cutoff int64) error {
-	_, err := t.ExecContext(ctx, `
-		DELETE FROM periodic_review_runs
-		WHERE project_id = ? AND cadence = ? AND period_key = ?
-		AND status = ? AND trigger_kind = ? AND started_at <= ?`,
-		projectID, cadence, periodKey,
-		periodicreview.StatusFailed, periodicreview.TriggerScheduled, cutoff,
-	)
-	return err
+// nextScheduledAttempt is the attempt number a scheduled run for periodKey
+// would take, and whether one is due: not while any run for the key is still
+// going or succeeded, not within periodicReviewRetryAfter of the last failed
+// attempt, and not once periodicReviewMaxAttempts have failed. A failed run
+// stays as history; the next attempt is a new row, which INSERT OR IGNORE on
+// (period_key, attempt) keeps to one when two ticks race.
+func (s *Service) nextScheduledAttempt(ctx context.Context, projectID int64, cadence, periodKey string, nowMS int64) (int, bool, error) {
+	var attempts, unfailed int
+	var lastStarted int64
+	if err := s.db.R.QueryRowContext(ctx, `
+		SELECT coalesce(max(attempt), 0),
+			coalesce(sum(CASE WHEN status = ? THEN 0 ELSE 1 END), 0),
+			coalesce(max(started_at), 0)
+		FROM periodic_review_runs
+		WHERE project_id = ? AND cadence = ? AND period_key = ?`,
+		periodicreview.StatusFailed, projectID, cadence, periodKey,
+	).Scan(&attempts, &unfailed, &lastStarted); err != nil {
+		return 0, false, err
+	}
+	switch {
+	case attempts == 0:
+		return 1, true, nil
+	case unfailed > 0, attempts >= periodicReviewMaxAttempts,
+		lastStarted > nowMS-periodicReviewRetryAfter.Milliseconds():
+		return 0, false, nil
+	}
+	return attempts + 1, true, nil
 }
 
 func (s *Service) dispatchPeriodicReviewRun(
@@ -1256,20 +1261,7 @@ func (s *Service) finishPrimaryReview(
 		}
 	}
 
-	var filedIssues, filedRequests []periodicreview.FiledItem
-	for _, fi := range rep.FiledItems {
-		if strings.EqualFold(fi.Kind, "request") {
-			filedRequests = append(filedRequests, fi)
-		} else {
-			filedIssues = append(filedIssues, fi)
-		}
-	}
-	if filedIssues == nil {
-		filedIssues = []periodicreview.FiledItem{}
-	}
-	if filedRequests == nil {
-		filedRequests = []periodicreview.FiledItem{}
-	}
+	filedIssues, filedRequests := s.checkFiledItems(ctx, rec, cfg, ownerID, &rep)
 
 	repBytes, _ := json.Marshal(rep)
 	issuesBytes, _ := json.Marshal(filedIssues)
@@ -1472,6 +1464,121 @@ func (s *Service) finishPrimaryReview(
 	}
 
 	s.finalizePeriodicReviewRun(ctx, rec, ownerID, &rep, filedRequests, nil)
+}
+
+// checkFiledItems keeps only the filed items the reviewer reported that exist:
+// a task or request in the run's project (a request may also be the runner
+// owner's own) created since the run started, or the project's issue a comment
+// went on. It splits them into issues and requests and clears a finding's
+// filed_key that names nothing kept. What it drops, and anything filed while
+// that kind of auto-filing is off (the prompt alone can't stop the agent), is
+// added to rep as a finding, so owners see it instead of a link to nothing.
+func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, cfg periodicreview.Config, ownerID int64, rep *periodicreview.ReviewReport) (issues, requests []periodicreview.FiledItem) {
+	issues, requests = []periodicreview.FiledItem{}, []periodicreview.FiledItem{}
+	since := rec.StartedAt.UnixMilli()
+	kept := map[string]bool{}
+	var missing, offPolicy []string
+	for _, fi := range rep.FiledItems {
+		fi.Key = strings.TrimSpace(fi.Key)
+		kind := strings.ToLower(strings.TrimSpace(fi.Kind))
+		var ok bool
+		if kind == "request" {
+			ok = s.filedRequestExists(ctx, rec, ownerID, fi.Key, since)
+		} else {
+			ok = s.filedIssueExists(ctx, rec.ProjectID, fi.Key, since, kind == "comment")
+		}
+		if !ok {
+			missing = append(missing, cmp(fi.Key, "(no key)"))
+			continue
+		}
+		kept[strings.ToUpper(fi.Key)] = true
+		switch {
+		case kind == "request":
+			requests = append(requests, fi)
+			if !cfg.AutoFileRequests {
+				offPolicy = append(offPolicy, fi.Key)
+			}
+		default:
+			issues = append(issues, fi)
+			if kind != "comment" && !cfg.AutoFileTasks {
+				offPolicy = append(offPolicy, fi.Key)
+			}
+		}
+	}
+	rep.FiledItems = append(append([]periodicreview.FiledItem{}, issues...), requests...)
+	for i := range rep.Findings {
+		if k := strings.TrimSpace(rep.Findings[i].FiledKey); k != "" && !kept[strings.ToUpper(k)] {
+			rep.Findings[i].FiledKey = ""
+		}
+	}
+	if len(missing) > 0 {
+		rep.Findings = append(rep.Findings, periodicreview.Finding{
+			CheckID:    "filed_items",
+			Title:      "Reviewer reported filing items that Waypoint can't find",
+			Severity:   "medium",
+			Confidence: "high",
+			Recurrence: "new",
+			Summary:    "The reviewer listed filed tasks or requests that don't exist in this project or weren't created during the run; they were left out of the run's filed items.",
+			Evidence:   strings.Join(missing, ", "),
+		})
+	}
+	if len(offPolicy) > 0 {
+		rep.Findings = append(rep.Findings, periodicreview.Finding{
+			CheckID:            "filing_policy",
+			Title:              "Reviewer filed items while auto-filing was off",
+			Severity:           "high",
+			Confidence:         "high",
+			Recurrence:         "new",
+			Summary:            "The review's settings turn off auto-filing for these, but the reviewer filed them anyway.",
+			Evidence:           strings.Join(offPolicy, ", "),
+			RecommendedAction:  "Review the filed items and close any that aren't wanted.",
+			NeedsHumanDecision: true,
+		})
+	}
+	return issues, requests
+}
+
+// filedIssueExists: key names an issue of the project, created since since
+// unless it is the issue a comment went on.
+func (s *Service) filedIssueExists(ctx context.Context, projectID int64, key string, since int64, comment bool) bool {
+	if key == "" {
+		return false
+	}
+	id, err := s.resolveIssueID(ctx, s.db.R, key)
+	if err != nil {
+		return false
+	}
+	var pid, created int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT project_id, created_at FROM issues WHERE id = ?`, id).Scan(&pid, &created); err != nil {
+		return false
+	}
+	return pid == projectID && (comment || created >= since)
+}
+
+// filedRequestExists: key ("R-3", "KEY:R-3", "me:R-3") names a request of
+// the run's project, or of the runner owner's own, created since since.
+func (s *Service) filedRequestExists(ctx context.Context, rec *periodicRunRecord, ownerID int64, key string, since int64) bool {
+	m := requestRefRE.FindStringSubmatch(key)
+	if m == nil {
+		return false
+	}
+	number, err := strconv.Atoi(m[2])
+	if err != nil {
+		return false
+	}
+	prefix := strings.TrimSpace(m[1])
+	var n int
+	switch {
+	case strings.EqualFold(prefix, "me"):
+		err = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests WHERE project_id IS NULL AND user_id = ? AND number = ? AND created_at >= ?`,
+			ownerID, number, since).Scan(&n)
+	case prefix == "" || strings.EqualFold(prefix, rec.ProjectKey):
+		err = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests WHERE project_id = ? AND number = ? AND created_at >= ?`,
+			rec.ProjectID, number, since).Scan(&n)
+	default:
+		return false
+	}
+	return err == nil && n > 0
 }
 
 func (s *Service) pollVerifyingPeriodicReviews(ctx context.Context) {
@@ -1761,7 +1868,7 @@ func (s *Service) loadPeriodicReviewConfig(ctx context.Context, projectID int64)
 	var ownerID, updatedAt int64
 	var raw string
 	err := s.db.R.QueryRowContext(ctx, `
-		SELECT owner_user_id, config_json, updated_at
+		SELECT coalesce(owner_user_id, 0), config_json, updated_at
 		FROM periodic_review_configs
 		WHERE project_id = ?`,
 		projectID,
@@ -1870,26 +1977,6 @@ func (s *Service) periodicReviewRepoURL(ctx context.Context, projectID int64, co
 	return repos[0].cloneURL()
 }
 
-func (s *Service) firstProjectOwnerID(ctx context.Context, projectID int64) int64 {
-	var uid int64
-	err := s.db.R.QueryRowContext(ctx, `
-		SELECT pm.user_id
-		FROM project_members pm
-		JOIN users u ON u.id = pm.user_id
-		WHERE pm.project_id = ? AND pm.role = 'owner' AND u.disabled = 0
-		ORDER BY pm.created_at, pm.user_id
-		LIMIT 1`,
-		projectID,
-	).Scan(&uid)
-	if err == nil {
-		return uid
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		s.log.WarnContext(ctx, "query first project owner", "project_id", projectID, "err", err)
-	}
-	return 0
-}
-
 func (s *Service) isValidPeriodicReviewOwner(ctx context.Context, projectID, userID int64) (bool, error) {
 	if userID <= 0 {
 		return false, nil
@@ -1922,20 +2009,16 @@ func (s *Service) isValidPeriodicReviewOwner(ctx context.Context, projectID, use
 	return role == "owner", nil
 }
 
+// resolvePeriodicReviewOwner is whose runners a review may use: the person who
+// last saved the config, while they can still own it; 0 (gateway only) otherwise.
+// It never falls back to another owner, whose machine would then run prompts
+// someone else wrote.
 func (s *Service) resolvePeriodicReviewOwner(ctx context.Context, projectID, storedOwnerID int64) (int64, error) {
-	if storedOwnerID > 0 {
-		valid, err := s.isValidPeriodicReviewOwner(ctx, projectID, storedOwnerID)
-		if err != nil {
-			return 0, err
-		}
-		if valid {
-			return storedOwnerID, nil
-		}
+	valid, err := s.isValidPeriodicReviewOwner(ctx, projectID, storedOwnerID)
+	if err != nil || !valid {
+		return 0, err
 	}
-	if fallback := s.firstProjectOwnerID(ctx, projectID); fallback > 0 {
-		return fallback, nil
-	}
-	return 0, errors.New("no active project owner available for periodic review")
+	return storedOwnerID, nil
 }
 
 func (s *Service) periodicRunOwner(ctx context.Context, projectID int64) (int64, error) {

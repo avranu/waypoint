@@ -2,7 +2,7 @@
 
 CREATE TABLE periodic_review_configs (
     project_id    INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
-    owner_user_id INTEGER NOT NULL REFERENCES users(id),
+    owner_user_id INTEGER REFERENCES users(id), -- who last saved it: whose runners it uses (NULL: an agent saved it)
     config_json   TEXT    NOT NULL,
     updated_at    INTEGER NOT NULL
 );
@@ -12,6 +12,7 @@ CREATE TABLE periodic_review_runs (
     project_id          INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
     cadence             TEXT    NOT NULL,
     period_key          TEXT    NOT NULL,
+    attempt             INTEGER NOT NULL DEFAULT 1, -- a scheduled period's retries after failures keep the earlier runs
     trigger_kind        TEXT    NOT NULL,
     status              TEXT    NOT NULL,
     model               TEXT    NOT NULL DEFAULT '',
@@ -30,7 +31,7 @@ CREATE TABLE periodic_review_runs (
     error               TEXT    NOT NULL DEFAULT '',
     started_at          INTEGER NOT NULL,
     finished_at         INTEGER,
-    UNIQUE(project_id, cadence, period_key)
+    UNIQUE(project_id, cadence, period_key, attempt)
 );
 
 CREATE INDEX idx_periodic_review_runs_proj_cadence ON periodic_review_runs(project_id, cadence, started_at DESC);
