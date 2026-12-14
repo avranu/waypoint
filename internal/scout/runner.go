@@ -55,7 +55,10 @@ type WorkerRunner interface {
 
 // RunConfig configures a `wp scout` batch execution.
 type RunConfig struct {
-	RepoRoot       string
+	RepoRoot string
+	// WorkDir is where the models run (a confined snapshot of RepoRoot);
+	// evidence is always checked against RepoRoot. Empty means RepoRoot.
+	WorkDir        string
 	RepoSlug       string
 	Models         []ModelSpec
 	Fallback       *ModelSpec
@@ -72,6 +75,13 @@ type RunConfig struct {
 	BudgetUSD      float64
 	BaseRef        string
 	Now            func() time.Time
+}
+
+func (cfg RunConfig) workDir() string {
+	if cfg.WorkDir != "" {
+		return cfg.WorkDir
+	}
+	return cfg.RepoRoot
 }
 
 var validSliceIDRE = lazyre.New(`^[a-zA-Z0-9._-]+$`)
@@ -898,7 +908,7 @@ func runWithResilience(
 			Model:        m,
 			Prompt:       p,
 			SchemaJSON:   schema,
-			WorkDir:      cfg.RepoRoot,
+			WorkDir:      cfg.workDir(),
 			Timeout:      cfg.SliceTimeout,
 			MaxBudgetUSD: share,
 		})

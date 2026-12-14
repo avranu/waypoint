@@ -366,24 +366,101 @@ func TestScoutConfinementAntigravitySymlinksBudgetAndFlagPrecedence(t *testing.T
 		}
 	}
 
-	// 5. Checkout containing an escaping symlink MUST be refused in confined mode WITHOUT deleting the symlink.
-	outside := filepath.Join(parent, "secret.txt")
-	writeFile(t, outside, "top secret\n")
-	linkPath := filepath.Join(repo, "escape_link.txt")
-	if err := os.Symlink(outside, linkPath); err != nil {
+}
+
+// A confined scout runs in a snapshot of the checkout's own files, not the
+// live checkout: links that leave the checkout (a tracked one, an ignored
+// virtualenv's interpreter link) are not followed or refused on, the model
+// never sees them, and the user's links are left alone.
+func TestScoutConfinedRunUsesSnapshotWithoutEscapingLinks(t *testing.T) {
+	parent := t.TempDir()
+	repo := filepath.Join(parent, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	code, _, errOut = runWPInDir(t, repo, "scout", manifestPath, "--models", "haiku", "--dry-run")
-	if code == 0 || !strings.Contains(errOut, "escape_link.txt") {
-		t.Fatalf("expected confined refusal naming escape_link.txt: code=%d err=%q", code, errOut)
+	gitOut(t, repo, "init", "-q", "-b", "main")
+	gitOut(t, repo, "config", "user.name", "Test")
+	gitOut(t, repo, "config", "user.email", "test@example.com")
+	writeFile(t, filepath.Join(repo, "a.go"), "package a\nfunc SafeCheck(v int) bool { return v > 0 }\n")
+	writeFile(t, filepath.Join(repo, ".gitignore"), ".venv/\n")
+	writeFile(t, filepath.Join(repo, "sub", "inner.go"), "package sub\n")
+	if err := os.Symlink("inner.go", filepath.Join(repo, "sub", "inner_link.go")); err != nil {
+		t.Fatal(err)
 	}
-	if _, lerr := os.Lstat(linkPath); lerr != nil {
-		t.Fatalf("confined refusal must NOT delete user symlink: %v", lerr)
+	outside := filepath.Join(parent, "secret.txt")
+	writeFile(t, outside, "top secret\n")
+	trackedLink := filepath.Join(repo, "escape_link.txt")
+	if err := os.Symlink(outside, trackedLink); err != nil {
+		t.Fatal(err)
 	}
-	// Allowed with --no-confine.
-	code, _, errOut = runWPInDir(t, repo, "scout", manifestPath, "--models", "haiku", "--no-confine", "--dry-run")
+	gitOut(t, repo, "add", "-A")
+	gitOut(t, repo, "commit", "-q", "-m", "init")
+	// Ignored dependency link to the system interpreter, and a dirty edit
+	// and an untracked file the snapshot must carry.
+	if err := os.MkdirAll(filepath.Join(repo, ".venv", "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	venvLink := filepath.Join(repo, ".venv", "bin", "python")
+	if err := os.Symlink(outside, venvLink); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(repo, "a.go"), "package a\nfunc SafeCheck(v int) bool { return v > 0 }\n// dirty edit\n")
+	writeFile(t, filepath.Join(repo, "new.go"), "package a\n")
+
+	rec := t.TempDir()
+	t.Setenv("FAKE_CLAUDE_OUT", rec)
+	passTestEnv(t, "FAKE_CLAUDE_OUT")
+	binDir := t.TempDir()
+	claudeScript := `#!/bin/sh
+cat > /dev/null
+pwd -P > "$FAKE_CLAUDE_OUT/pwd"
+for f in escape_link.txt .venv sub/inner_link.go new.go; do test -e "$f" && echo "$f" >> "$FAKE_CLAUDE_OUT/seen"; done
+grep -q "dirty edit" a.go && echo dirty >> "$FAKE_CLAUDE_OUT/seen"
+echo '{"type":"result","subtype":"success","is_error":false,"result":"done","structured_output":{"verdict":"CLEAN","summary":"inspected","checked":[{"path":"a.go","start_line":2,"end_line":2,"quote":"func SafeCheck(v int) bool { return v > 0 }"}],"claims":[],"leads":[],"not_checked":[]},"total_cost_usd":0.001,"usage":{"input_tokens":10,"output_tokens":5}}'
+`
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte(claudeScript), 0o755); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("WP_SCOUT_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	manifestPath := filepath.Join(t.TempDir(), "manifest.json")
+	writeFile(t, manifestPath, `{"goal": "snapshot", "slices": [{"id": "s1", "question": "check a.go"}]}`)
+
+	code, out, errOut := runWPInDir(t, repo, "scout", manifestPath, "--models", "haiku")
 	if code != 0 {
-		t.Fatalf("--no-confine should allow checkout with escaping symlink: code=%d err=%q", code, errOut)
+		t.Fatalf("confined scout should run despite escaping links: code=%d out=%s err=%s", code, out, errOut)
+	}
+	pwdRaw, err := os.ReadFile(filepath.Join(rec, "pwd"))
+	if err != nil {
+		t.Fatalf("claude was not run: %v", err)
+	}
+	realRepo, _ := filepath.EvalSymlinks(repo)
+	work := strings.TrimSpace(string(pwdRaw))
+	if work == realRepo {
+		t.Errorf("confined scout ran in the live checkout %s", work)
+	}
+	seen, _ := os.ReadFile(filepath.Join(rec, "seen"))
+	for _, want := range []string{"sub/inner_link.go", "new.go", "dirty"} {
+		if !strings.Contains(string(seen), want) {
+			t.Errorf("snapshot is missing %s; model saw %q", want, seen)
+		}
+	}
+	for _, bad := range []string{"escape_link.txt", ".venv"} {
+		if strings.Contains(string(seen), bad) {
+			t.Errorf("model could reach %s from the snapshot; saw %q", bad, seen)
+		}
+	}
+	if _, err := os.Stat(work); !os.IsNotExist(err) {
+		t.Errorf("snapshot %s was not removed after the run: %v", work, err)
+	}
+	for _, l := range []string{trackedLink, venvLink} {
+		if _, err := os.Lstat(l); err != nil {
+			t.Errorf("user's link %s must be left alone: %v", l, err)
+		}
+	}
+	if !strings.Contains(out, "CLEAN: 1") {
+		t.Errorf("evidence from the snapshot should verify against the checkout:\n%s", out)
 	}
 }
 

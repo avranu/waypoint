@@ -8,13 +8,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"strings"
 	"syscall"
 
@@ -83,7 +81,7 @@ func cmdScoutRun(c *cli, args []string) error {
 	maxSlices := fs.Int("max-slices", scout.DefaultMaxSlices, "hard cap on total slice×model runs")
 	budget := fs.Float64("budget", scout.DefaultBudgetUSD, "soft dispatch budget cap in USD on reported or priced spend (unpriced and failed calls are listed, not counted)")
 	baseRef := fs.String("base", "", "git base `REF` for merge-base diff-scope tagging")
-	noConfine := fs.Bool("no-confine", false, "allow CLIs or checkouts that cannot be confined (e.g. codex, antigravity)")
+	noConfine := fs.Bool("no-confine", false, "allow CLIs that cannot be confined (e.g. codex, antigravity) and read the live checkout instead of a snapshot of its tracked and unignored files")
 	dryRun := fs.Bool("dry-run", false, "validate manifest, cheap-model rules, and CLI binary availability on PATH without invoking models")
 
 	pos, err := c.parse(fs, args)
@@ -222,20 +220,6 @@ func cmdScoutRun(c *cli, args []string) error {
 	}
 
 	repoRoot, repoSlug := scoutRepoContext()
-	if confine {
-		if escaping, serr := findEscapingSymlinks(repoRoot); serr != nil {
-			return fmt.Errorf("scan checkout symlinks: %w", serr)
-		} else if len(escaping) > 0 {
-			shown := escaping
-			more := ""
-			if len(shown) > 5 {
-				more = fmt.Sprintf(" (+%d more)", len(shown)-5)
-				shown = shown[:5]
-			}
-			return fmt.Errorf("confined scout refused: checkout contains symlink(s) escaping %s: %s%s; remove the symlink(s) or pass --no-confine", repoRoot, strings.Join(shown, ", "), more)
-		}
-	}
-
 	if *dryRun {
 		return c.emitScoutDryRun(manifest, models, fallback, verifyEnabled, verifyModel, dedupEnabled, noDedup, dedupModel, threshold, repoRoot, repoSlug, confine)
 	}
@@ -259,9 +243,20 @@ func cmdScoutRun(c *cli, args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	workDir := repoRoot
+	if confine {
+		snap, cleanup, serr := scoutSnapshot(ctx, repoRoot)
+		if serr != nil {
+			return serr
+		}
+		defer cleanup()
+		workDir = snap
+	}
+
 	runner := newCLIScoutRunner(c, confine)
 	cfg := scout.RunConfig{
 		RepoRoot:       repoRoot,
+		WorkDir:        workDir,
 		RepoSlug:       repoSlug,
 		Models:         models,
 		Fallback:       fallback,
@@ -568,8 +563,12 @@ func cmdScoutLs(c *cli, args []string) error {
 		if m.Partial {
 			partial = " [partial]"
 		}
-		fmt.Fprintf(c.out, "%-28s  %s  %-24s  %s  $%.4f%s\n",
-			m.ID, m.CreatedAt.UTC().Format("2006-01-02 15:04"), m.RepoSlug, head, m.TotalUsage.CostUSD, partial)
+		more := ""
+		if m.TotalUsage.Unpriced || m.TotalUsage.Unmeasured {
+			more = "+" // spend the total leaves out (scout show says which)
+		}
+		fmt.Fprintf(c.out, "%-28s  %s  %-24s  %s  $%.4f%s%s\n",
+			m.ID, m.CreatedAt.UTC().Format("2006-01-02 15:04"), m.RepoSlug, head, m.TotalUsage.CostUSD, more, partial)
 	}
 	return nil
 }
@@ -683,84 +682,6 @@ func checkScoutConfinement(models []scout.ModelSpec, confine bool) error {
 		return fmt.Errorf("CLI %q cannot be confined to the checkout; use claude or opencode, or pass --no-confine", m.CLI)
 	}
 	return nil
-}
-
-var scoutSymlinkSkipDirs = map[string]bool{
-	".git": true,
-}
-
-func isWithinDir(root, target string) bool {
-	if target == root {
-		return true
-	}
-	sep := string(filepath.Separator)
-	if strings.HasSuffix(root, sep) {
-		return strings.HasPrefix(target, root)
-	}
-	return strings.HasPrefix(target, root+sep)
-}
-
-func symlinkEscapesRoot(realRoot, linkPath string) bool {
-	resolved, err := filepath.EvalSymlinks(linkPath)
-	if err == nil {
-		return !isWithinDir(realRoot, resolved)
-	}
-	dest, lerr := os.Readlink(linkPath)
-	if lerr != nil {
-		return true
-	}
-	if !filepath.IsAbs(dest) {
-		dest = filepath.Join(filepath.Dir(linkPath), dest)
-	}
-	dest = filepath.Clean(dest)
-	if !isWithinDir(realRoot, dest) {
-		return true
-	}
-	anc := filepath.Dir(dest)
-	for anc != realRoot && anc != filepath.Dir(anc) {
-		if resolvedAnc, aerr := filepath.EvalSymlinks(anc); aerr == nil {
-			return !isWithinDir(realRoot, resolvedAnc)
-		}
-		anc = filepath.Dir(anc)
-	}
-	return false
-}
-
-// findEscapingSymlinks performs a fast read-only scan of repoRoot (skipping
-// .git only: dependency directories are scanned because the model's
-// tools can follow their symlinks too) and returns sorted repo-relative
-// paths of any symlinks pointing outside the resolved repoRoot.
-func findEscapingSymlinks(repoRoot string) ([]string, error) {
-	absRoot, err := filepath.Abs(repoRoot)
-	if err != nil {
-		return nil, err
-	}
-	realRoot, err := filepath.EvalSymlinks(absRoot)
-	if err != nil {
-		return nil, err
-	}
-	var escaping []string
-	err = filepath.WalkDir(realRoot, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return nil
-		}
-		if path != realRoot && d.IsDir() && scoutSymlinkSkipDirs[d.Name()] {
-			return filepath.SkipDir
-		}
-		if d.Type()&os.ModeSymlink != 0 && symlinkEscapesRoot(realRoot, path) {
-			rel, rerr := filepath.Rel(realRoot, path)
-			if rerr != nil {
-				rel = path
-			}
-			escaping = append(escaping, filepath.ToSlash(rel))
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	sort.Strings(escaping)
-	return escaping, nil
 }
 
 // cliScoutRunner executes scout WorkerRequests using Waypoint's existing
