@@ -1311,27 +1311,29 @@ func (s *Service) collectPeriodicHeartbeats(
 // or nil if none exists. When includeServerWide is false, server-wide fields are
 // stripped from the baseline so non-admin deltas match project scope.
 func (s *Service) latestPeriodicSnapshot(ctx context.Context, projectID int64, cadence string, includeServerWide bool) *periodicreview.Snapshot {
-	var raw string
-	var err error
+	// The baseline is the last run a reviewer saw (done), so a delta reads
+	// "since the last review" and gradual drift across quiet runs still adds
+	// up. With none yet (wake_only_on_change and every run so far quiet), it is
+	// the first quiet run: "since we started watching", or no run would ever
+	// have a baseline to wake on.
+	cadenceCond, args := "", []any{projectID}
 	if cadence != "" {
-		err = s.db.R.QueryRowContext(ctx, `
-			SELECT snapshot_json
-			FROM periodic_review_runs
-			WHERE project_id = ? AND cadence = ? AND status = ?
-			ORDER BY started_at DESC, id DESC
-			LIMIT 1`,
-			projectID, cadence, periodicreview.StatusDone,
-		).Scan(&raw)
-	} else {
-		err = s.db.R.QueryRowContext(ctx, `
-			SELECT snapshot_json
-			FROM periodic_review_runs
-			WHERE project_id = ? AND status = ?
-			ORDER BY started_at DESC, id DESC
-			LIMIT 1`,
-			projectID, periodicreview.StatusDone,
-		).Scan(&raw)
+		cadenceCond, args = " AND cadence = ?", append(args, cadence)
 	}
+	done := periodicreview.StatusDone
+	args = append(args, done, periodicreview.StatusQuiet, done, done)
+	var raw string
+	// #nosec G202 -- cadenceCond is a fixed condition; values are bound
+	err := s.db.R.QueryRowContext(ctx, `
+		SELECT snapshot_json
+		FROM periodic_review_runs
+		WHERE project_id = ?`+cadenceCond+` AND status IN (?, ?)
+		ORDER BY status = ? DESC,
+			CASE WHEN status = ? THEN -started_at ELSE started_at END,
+			id DESC
+		LIMIT 1`,
+		args...,
+	).Scan(&raw)
 	if err != nil || strings.TrimSpace(raw) == "" || strings.TrimSpace(raw) == "{}" {
 		return nil
 	}

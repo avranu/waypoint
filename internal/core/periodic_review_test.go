@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -519,6 +520,45 @@ func TestPeriodicReviewSchedulerQuietAndIdempotency(t *testing.T) {
 	}
 	if attempts != periodicReviewMaxAttempts {
 		t.Fatalf("a period whose runs keep failing got %d runs, want %d", attempts, periodicReviewMaxAttempts)
+	}
+}
+
+// The delta baseline is the last done run; with none, the first quiet run, so
+// wake_only_on_change on a clean project still gets a baseline to wake on.
+func TestPeriodicReviewBaselineSnapshot(t *testing.T) {
+	ae := newAgentEnv(t)
+	insert := func(status string, startedAt int64, key string) {
+		t.Helper()
+		snap := fmt.Sprintf(`{"project_key":%q,"captured_at":%q}`, ae.p.Key, time.UnixMilli(startedAt).UTC().Format(time.RFC3339))
+		if _, err := ae.s.db.W.Exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, snapshot_json, started_at)
+			VALUES (?, 'daily', ?, 'scheduled', ?, ?, ?)`, ae.p.ID, key, status, snap, startedAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	at := func(day int) int64 { return time.Date(2026, 10, day, 7, 0, 0, 0, time.UTC).UnixMilli() }
+	baseline := func() time.Time {
+		t.Helper()
+		snap := ae.s.latestPeriodicSnapshot(ae.ctx, ae.p.ID, periodicreview.CadenceDaily, false)
+		if snap == nil {
+			t.Fatal("no baseline snapshot")
+		}
+		return snap.CapturedAt
+	}
+
+	if ae.s.latestPeriodicSnapshot(ae.ctx, ae.p.ID, periodicreview.CadenceDaily, false) != nil {
+		t.Fatal("baseline before any run")
+	}
+	insert(periodicreview.StatusQuiet, at(1), "2026-10-01")
+	insert(periodicreview.StatusQuiet, at(2), "2026-10-02")
+	insert(periodicreview.StatusFailed, at(3), "2026-10-03")
+	if got := baseline(); got.UnixMilli() != at(1) {
+		t.Errorf("with only quiet runs the baseline is %v, want the first quiet run", got)
+	}
+	insert(periodicreview.StatusDone, at(4), "2026-10-04")
+	insert(periodicreview.StatusDone, at(5), "2026-10-05")
+	insert(periodicreview.StatusQuiet, at(6), "2026-10-06")
+	if got := baseline(); got.UnixMilli() != at(5) {
+		t.Errorf("baseline is %v, want the last done run", got)
 	}
 }
 
