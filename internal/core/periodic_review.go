@@ -523,7 +523,9 @@ func (s *Service) ListPeriodicReviewRuns(ctx context.Context, actor *Actor, proj
 		item.CoverageVerified = nullIntToBoolPtr(covVerified)
 		item.FiledIssues = unmarshalFiledItems(filedIssuesJSON)
 		item.FiledRequests = unmarshalFiledItems(filedReqsJSON)
-		if rep := unmarshalReviewReport(reportJSON); rep != nil && (!serverWide || actor.IsAdmin()) {
+		if periodicReportWithheld(actor, serverWide) {
+			item.FiledIssues, item.FiledRequests = []periodicreview.FiledItem{}, []periodicreview.FiledItem{}
+		} else if rep := unmarshalReviewReport(reportJSON); rep != nil {
 			item.Summary = rep.Summary
 		}
 		if vr := unmarshalVerificationReport(verifyJSON); vr != nil {
@@ -549,15 +551,25 @@ func (s *Service) GetPeriodicReviewRun(ctx context.Context, actor *Actor, runID 
 	return redactPeriodicRun(actor, rec.toPublic()), nil
 }
 
+// periodicReportWithheld: a run collected with server-wide telemetry has
+// reviewer-written text (report, verification, filed items' titles and
+// reasons, the notice summary) that may quote it, so only admins read it. Such
+// a run never gets a project page (finishPrimaryReview), so this and the
+// run's API are the only ways to its report.
+func periodicReportWithheld(actor *Actor, serverWide bool) bool {
+	return serverWide && !actor.IsAdmin()
+}
+
 // redactPeriodicRun takes out of pub what a non-admin may not see: server-wide
-// telemetry, and when the run was collected with it, the reviewer's report and
-// verification, which may quote it.
+// telemetry, and when the run was collected with it, everything the reviewer
+// wrote.
 func redactPeriodicRun(actor *Actor, pub *PeriodicReviewRun) *PeriodicReviewRun {
 	if actor.IsAdmin() {
 		return pub
 	}
-	if pub.Snapshot != nil && pub.Snapshot.ServerWide {
+	if periodicReportWithheld(actor, pub.Snapshot != nil && pub.Snapshot.ServerWide) {
 		pub.Report, pub.ReportText, pub.Verification = nil, "", nil
+		pub.FiledIssues, pub.FiledRequests = []periodicreview.FiledItem{}, []periodicreview.FiledItem{}
 		pub.ReportWithheld = true
 	}
 	periodicreview.StripServerWide(pub.Snapshot)
@@ -1304,26 +1316,29 @@ func (s *Service) finishPrimaryReview(
 	snap := unmarshalSnapshot(rec.SnapshotJSON)
 	delta := unmarshalDelta(rec.DeltasJSON)
 
-	onlyAdmins, memErr := s.projectHasOnlyAdmins(ctx, rec.ProjectID)
-	if memErr != nil {
-		s.log.WarnContext(ctx, "check periodic review page project non-admin members", "run", rec.ID, "project", rec.ProjectKey, "err", memErr)
-		onlyAdmins = false
-	}
-
-	// Persist a readable report Page in the project.
+	// Persist a readable report Page in the project, unless the run was
+	// collected with server-wide telemetry: its report may quote that, and a
+	// project page is readable by whoever joins the project later. Such a
+	// report stays on the run, which redactPeriodicRun shows to admins only.
 	var pageID *int64
-	pageTitle := fmt.Sprintf("%s Health Review · %s", titleCadence(rec.Cadence), rec.PeriodKey)
-	pageBody := renderPeriodicReviewPageBody(rec, rep, snap, delta, onlyAdmins)
-	pageCat := "note"
-	pg, pageErr := s.CreatePage(ctx, periodicReviewPageActor(rec.Model), PageInput{
-		Title:    &pageTitle,
-		Body:     &pageBody,
-		Category: &pageCat,
-		Project:  Some(rec.ProjectKey),
-	})
-	if pageErr != nil {
-		s.log.WarnContext(ctx, "create periodic review report page", "run", rec.ID, "project", rec.ProjectKey, "err", pageErr)
-	} else if pg != nil {
+	var pg *Page
+	if snap != nil && !snap.ServerWide {
+		pageTitle := fmt.Sprintf("%s Health Review · %s", titleCadence(rec.Cadence), rec.PeriodKey)
+		pageBody := renderPeriodicReviewPageBody(rec, rep, snap, delta)
+		pageCat := "note"
+		var pageErr error
+		pg, pageErr = s.CreatePage(ctx, periodicReviewPageActor(rec.Model), PageInput{
+			Title:    &pageTitle,
+			Body:     &pageBody,
+			Category: &pageCat,
+			Project:  Some(rec.ProjectKey),
+		})
+		if pageErr != nil {
+			s.log.WarnContext(ctx, "create periodic review report page", "run", rec.ID, "project", rec.ProjectKey, "err", pageErr)
+			pg = nil
+		}
+	}
+	if pg != nil {
 		pageID = &pg.ID
 		rec.PageID = pageID
 		var linked bool
@@ -1468,9 +1483,9 @@ func (s *Service) finishPrimaryReview(
 
 // checkFiledItems keeps only the filed items the reviewer reported that exist:
 // a task or request in the run's project (a request may also be the runner
-// owner's own) created since the run started, or the project's issue a comment
-// went on. It splits them into issues and requests and clears a finding's
-// filed_key that names nothing kept. What it drops, and anything filed while
+// owner's own) created since the run started, or a comment made since then on
+// one of the project's issues. It splits them into issues and requests and
+// clears a finding's filed_key that names nothing kept. What it drops, and anything filed while
 // that kind of auto-filing is off (the prompt alone can't stop the agent), is
 // added to rep as a finding, so owners see it instead of a link to nothing.
 func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, cfg periodicreview.Config, ownerID int64, rep *periodicreview.ReviewReport) (issues, requests []periodicreview.FiledItem) {
@@ -1524,7 +1539,7 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 			Severity:   "medium",
 			Confidence: "high",
 			Recurrence: "new",
-			Summary:    "The reviewer listed filed tasks or requests that don't exist in this project or weren't created during the run; they were left out of the run's filed items.",
+			Summary:    "The reviewer listed filed tasks, requests or comments that don't exist in this project or weren't made during the run; they were left out of the run's filed items.",
 			Evidence:   strings.Join(missing, ", "),
 		})
 	}
@@ -1544,9 +1559,10 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 	return issues, requests
 }
 
-// filedIssueExists: key names an issue of the project, created since since
-// unless it is the issue a comment went on. The error is only for a failed
-// lookup, not for a key that names nothing.
+// filedIssueExists: key names an issue of the project created since since,
+// or for a comment, one that has a comment created since since. Like a
+// request, every kind must have been made during the run. The error is only
+// for a failed lookup, not for a key that names nothing.
 func (s *Service) filedIssueExists(ctx context.Context, projectID int64, key string, since int64, comment bool) (bool, error) {
 	if key == "" {
 		return false, nil
@@ -1562,7 +1578,15 @@ func (s *Service) filedIssueExists(ctx context.Context, projectID int64, key str
 	if err := s.db.R.QueryRowContext(ctx, `SELECT project_id, created_at FROM issues WHERE id = ?`, id).Scan(&pid, &created); err != nil {
 		return false, err
 	}
-	return pid == projectID && (comment || created >= since), nil
+	if pid != projectID {
+		return false, nil
+	}
+	if !comment {
+		return created >= since, nil
+	}
+	var n int
+	err = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM comments WHERE issue_id = ? AND created_at >= ?`, id, since).Scan(&n)
+	return n > 0, err
 }
 
 // filedRequestExists: key ("R-3", "KEY:R-3", "me:R-3") names a request of
@@ -1789,7 +1813,8 @@ func (s *Service) finalizePeriodicReviewRun(
 	if rec.PageID != nil && *rec.PageID > 0 {
 		link = fmt.Sprintf("/pages/%d", *rec.PageID)
 	}
-	s.notifyPeriodicReviewOwners(ctx, rec.ProjectID, ownerID, title, body, link)
+	snap := unmarshalSnapshot(rec.SnapshotJSON)
+	s.notifyPeriodicReviewOwners(ctx, rec.ProjectID, ownerID, title, body, link, snap != nil && snap.ServerWide)
 }
 
 func (s *Service) failPeriodicReviewRun(ctx context.Context, runID, projectID int64, projectKey, cadence string, ownerID int64, why string) {
@@ -1820,10 +1845,13 @@ func (s *Service) failPeriodicReviewRun(ctx context.Context, runID, projectID in
 	}
 	title := fmt.Sprintf("%s %s health review failed", projectKey, cadence)
 	link := fmt.Sprintf("/p/%s/settings?tab=health-reviews", projectKey)
-	s.notifyPeriodicReviewOwners(ctx, projectID, ownerID, title, why, link)
+	s.notifyPeriodicReviewOwners(ctx, projectID, ownerID, title, why, link, false)
 }
 
-func (s *Service) notifyPeriodicReviewOwners(ctx context.Context, projectID, ownerID int64, title, body, link string) {
+// notifyPeriodicReviewOwners notifies the review's owner and the project's
+// owners. With serverWide the body is the reviewer's text about server-wide
+// telemetry, which a non-admin recipient doesn't get (periodicReportWithheld).
+func (s *Service) notifyPeriodicReviewOwners(ctx context.Context, projectID, ownerID int64, title, body, link string, serverWide bool) {
 	recipients := map[int64]bool{}
 	var ordered []int64
 	add := func(uid int64) {
@@ -1860,9 +1888,23 @@ func (s *Service) notifyPeriodicReviewOwners(ctx context.Context, projectID, own
 	if len(ordered) == 0 {
 		return
 	}
+	admins := map[int64]bool{}
+	if serverWide {
+		for _, uid := range ordered {
+			ok, err := s.userIsAdmin(ctx, uid)
+			if err != nil {
+				s.log.WarnContext(ctx, "check periodic review notice recipient admin", "project_id", projectID, "user", uid, "err", err)
+			}
+			admins[uid] = ok && err == nil
+		}
+	}
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		for _, uid := range ordered {
-			if _, err := t.storeNotice(ctx, uid, NotifyAudit, title, body, link); err != nil {
+			b := body
+			if serverWide && !admins[uid] {
+				b = "The report is shown to instance admins only: it was written from server-wide telemetry."
+			}
+			if _, err := t.storeNotice(ctx, uid, NotifyAudit, title, b, link); err != nil {
 				return err
 			}
 		}
@@ -2242,7 +2284,6 @@ func renderPeriodicReviewPageBody(
 	rep periodicreview.ReviewReport,
 	snap *periodicreview.Snapshot,
 	delta *periodicreview.Delta,
-	includeServerWide bool,
 ) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "**Project:** %s | **Cadence:** %s | **Period:** `%s` | **Model:** `%s` | **Status:** `%s`\n\n",
@@ -2313,15 +2354,13 @@ func renderPeriodicReviewPageBody(
 			pageDelta = *delta
 		}
 		b.WriteString("\n## Deterministic Health Snapshot\n\n")
-		if !includeServerWide {
-			// Project pages on shared projects are readable by non-admin viewers, so strip
-			// admin-only server-wide telemetry (host resources, global problems, cross-user usage).
-			periodicreview.StripServerWide(&pageSnap)
-			if delta != nil {
-				periodicreview.StripServerWideDelta(&pageDelta, &pageSnap)
-			}
-			b.WriteString("_Project-scoped telemetry shown below. Instance admins can inspect full host/server telemetry via `wp report health`._\n\n")
+		// A project page is readable by any member, now or later: only a run
+		// without server-wide telemetry gets one, and this strip is a backstop.
+		periodicreview.StripServerWide(&pageSnap)
+		if delta != nil {
+			periodicreview.StripServerWideDelta(&pageDelta, &pageSnap)
 		}
+		b.WriteString("_Project-scoped telemetry shown below. Instance admins can inspect full host/server telemetry via `wp report health`._\n\n")
 		b.WriteString(periodicreview.FormatSnapshotMarkdown(pageSnap, pageDelta))
 	}
 

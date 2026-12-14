@@ -305,6 +305,9 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 		p.ID, nowMS, issStaleTodo.ID, p.ID, nowMS)
 	exec(`INSERT INTO mistake_classes(project_id, key, label, issue_id, created_at)
 		VALUES (?, 'ci:flake', 'Recurring flake', ?, ?)`, p.ID, issDup.ID, nowMS-dayMS)
+	// A class whose task was deleted (issue_id set NULL) is declined, not open.
+	exec(`INSERT INTO mistake_classes(project_id, key, label, issue_id, created_at)
+		VALUES (?, 'ci:declined', 'Declined check', NULL, ?)`, p.ID, nowMS-dayMS)
 
 	res, err := ae.s.HealthSnapshot(ae.ctx, ae.admin, p.Key, 7)
 	if err != nil {
@@ -579,6 +582,17 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 		if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
 			t.Fatal(err)
 		}
+		// A non-admin member keeps the run project-scoped, so it gets a report
+		// Page (a run with server-wide telemetry doesn't).
+		ae.user("lifecycle_viewer", false)
+		if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, "lifecycle_viewer", "viewer"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Issues the reviewer comments on: one gets a comment during the run,
+		// the other gets none and must not count as commented.
+		commented := ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: "Existing runner issue"})
+		uncommented := ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: "Untouched old issue"})
 
 		// Trigger manual daily review.
 		run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
@@ -612,6 +626,10 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 			VALUES (?, 42, ?, 'question', 'Approve runner scaling budget', 'open', ?, ?)`, ae.p.ID, ae.admin.User.ID, nowMS, nowMS); err != nil {
 			t.Fatal(err)
 		}
+		if _, err := ae.s.db.W.Exec(`INSERT INTO comments(issue_id, author_id, body, created_at, updated_at) VALUES (?, ?, 'Seen again in the review.', ?, ?)`,
+			commented.ID, ae.admin.User.ID, nowMS, nowMS); err != nil {
+			t.Fatal(err)
+		}
 
 		// Complete primary job with structured report (1 high finding, 1 filed task, 1 filed request, 1 made-up key).
 		primaryStructured := map[string]any{
@@ -637,6 +655,8 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 				{"kind": "task", "key": filedTask.Key, "title": "Fix CI queue stall", "check_id": "ci_backlog"},
 				{"kind": "request", "key": "R-42", "title": "Approve runner scaling budget", "check_id": "ci_backlog"},
 				{"kind": "task", "key": ae.p.Key + "-9999", "title": "Never filed", "check_id": "ci_backlog"},
+				{"kind": "comment", "key": commented.Key, "title": "Seen again", "check_id": "ci_backlog"},
+				{"kind": "comment", "key": uncommented.Key, "title": "Never commented", "check_id": "ci_backlog"},
 			},
 		}
 		ae.finish(work.Job.ID, "done", map[string]any{"answer": "Completed daily review.", "structured": primaryStructured}, "")
@@ -654,12 +674,13 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 		if mid.PageID == nil || mid.PageCode == "" {
 			t.Fatalf("expected persistent report Page, got id=%v code=%q", mid.PageID, mid.PageCode)
 		}
-		// The made-up key is dropped and becomes a finding of its own.
-		if mid.FindingsCount != 2 || len(mid.FiledIssues) != 1 || len(mid.FiledRequests) != 1 {
+		// The made-up key and the comment never made are dropped and become a finding of their own.
+		if mid.FindingsCount != 2 || len(mid.FiledIssues) != 2 || len(mid.FiledRequests) != 1 {
 			t.Fatalf("parsed counts = findings=%d issues=%d reqs=%d", mid.FindingsCount, len(mid.FiledIssues), len(mid.FiledRequests))
 		}
-		if mid.FiledIssues[0].Key != filedTask.Key || mid.Report.Findings[0].FiledKey != filedTask.Key ||
-			mid.Report.Findings[1].CheckID != "filed_items" || !strings.Contains(mid.Report.Findings[1].Evidence, ae.p.Key+"-9999") {
+		if mid.FiledIssues[0].Key != filedTask.Key || mid.FiledIssues[1].Key != commented.Key || mid.Report.Findings[0].FiledKey != filedTask.Key ||
+			mid.Report.Findings[1].CheckID != "filed_items" || !strings.Contains(mid.Report.Findings[1].Evidence, ae.p.Key+"-9999") ||
+			!strings.Contains(mid.Report.Findings[1].Evidence, uncommented.Key) {
 			t.Fatalf("filed items not checked against Waypoint: issues=%+v findings=%+v", mid.FiledIssues, mid.Report.Findings)
 		}
 
@@ -808,7 +829,7 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 	}
 
 	// 1. Admin-only project: scheduled & manual runs DO include server-wide telemetry
-	// in the stored snapshot, LLM prompt, and report Page.
+	// in the stored snapshot and LLM prompt; the report stays on the run (no project Page).
 	cfg := periodicreview.DefaultConfig()
 	cfg.Enabled = true
 	cfg.TimeZone = "UTC"
@@ -839,28 +860,6 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 	if !strings.Contains(adminJob.Prompt, "secret-host-job") || !strings.Contains(adminJob.Prompt, "unacked_problems") {
 		t.Errorf("admin-only scheduled run prompt missing server-wide telemetry")
 	}
-	ae.finish(adminClaim.ID, "done", map[string]any{
-		"answer": "Done",
-		"structured": map[string]any{
-			"summary":        "Admin-only review completed.",
-			"overall_status": "attention",
-			"check_results":  []map[string]any{},
-			"findings":       []map[string]any{},
-		},
-	}, "")
-	ae.s.CheckPeriodicReviews(ae.ctx)
-	adminSchedDone, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, adminSchedRun.ID)
-	if err != nil || adminSchedDone.PageID == nil {
-		t.Fatalf("expected finished admin-only run with page, got run=%+v err=%v", adminSchedDone, err)
-	}
-	adminPg, err := ae.s.GetPage(ae.ctx, ae.admin, *adminSchedDone.PageID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(adminPg.Body, "secret-host-job") {
-		t.Errorf("admin-only project Page should include server-wide telemetry:\n%s", adminPg.Body)
-	}
-
 	adminManualRun, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceWeekly)
 	if err != nil {
 		t.Fatalf("admin manual TriggerPeriodicReview on admin-only project: %v", err)
@@ -871,6 +870,66 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 	}
 	if _, err := ae.s.CancelPeriodicReviewRun(ae.ctx, ae.admin, adminManualRun.ID); err != nil {
 		t.Fatal(err)
+	}
+
+	// A non-admin owner joins while the scheduled run is in flight. The run
+	// was collected with server-wide telemetry, so its report, which quotes
+	// it, gets no project Page, and the late owner's notice leaves it out.
+	lateOwner := ae.user("late_owner", false)
+	if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, "late_owner", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	filedTask := ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: "Free disk on host-1"})
+	ae.finish(adminClaim.ID, "done", map[string]any{
+		"answer": "Done",
+		"structured": map[string]any{
+			"summary":        "secret-host-job keeps failing on host-1.",
+			"overall_status": "attention",
+			"check_results":  []map[string]any{},
+			"findings": []map[string]any{{
+				"check_id": "alerts_and_problems", "title": "Host job failing", "severity": "high",
+				"confidence": "high", "recurrence": "new", "summary": "secret-host-job failing",
+				"evidence": "job_problems", "filed_key": filedTask.Key,
+			}},
+			"filed_items": []map[string]any{
+				{"kind": "task", "key": filedTask.Key, "title": "Free disk on host-1", "reason": "secret-host-job", "check_id": "alerts_and_problems"},
+			},
+		},
+	}, "")
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	adminSchedDone, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, adminSchedRun.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adminSchedDone.Status != periodicreview.StatusDone || adminSchedDone.PageID != nil || adminSchedDone.PageCode != "" {
+		t.Fatalf("server-wide run should finish without a project Page: status=%q page=%v/%q err=%q",
+			adminSchedDone.Status, adminSchedDone.PageID, adminSchedDone.PageCode, adminSchedDone.Error)
+	}
+	if adminSchedDone.Report == nil || !strings.Contains(adminSchedDone.Report.Summary, "secret-host-job") || len(adminSchedDone.FiledIssues) != 1 {
+		t.Errorf("admin should read the server-wide run's report on the run: %+v", adminSchedDone)
+	}
+	if pages, err := ae.s.ListPages(ae.ctx, lateOwner, PageQuery{Project: ae.p.Key, Text: "secret"}); err != nil || len(pages) != 0 {
+		t.Errorf("a project Page holds the server-wide report: pages=%+v err=%v", pages, err)
+	}
+	notices := func(a *Actor) []Notification {
+		t.Helper()
+		ns, _, err := ae.s.ListNotifications(ae.ctx, a, false, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []Notification
+		for _, n := range ns {
+			if n.Kind == NotifyAudit && strings.Contains(n.Title, "daily health review") {
+				out = append(out, n)
+			}
+		}
+		return out
+	}
+	if ns := notices(ae.admin); len(ns) != 1 || !strings.Contains(ns[0].Body, "secret-host-job") {
+		t.Errorf("admin notice should carry the report summary: %+v", ns)
+	}
+	if ns := notices(lateOwner); len(ns) != 1 || strings.Contains(ns[0].Body, "secret-host-job") || strings.Contains(ns[0].URL, "/pages/") {
+		t.Errorf("non-admin owner's notice leaked the server-wide report: %+v", ns)
 	}
 
 	// 2. Add non-admin viewer and editor -> project is now shared.
@@ -887,6 +946,19 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 	asViewerOld, err := ae.s.GetPeriodicReviewRun(ae.ctx, viewer, adminSchedDone.ID)
 	if err != nil {
 		t.Fatalf("viewer GetPeriodicReviewRun: %v", err)
+	}
+	if !asViewerOld.ReportWithheld || asViewerOld.Report != nil || asViewerOld.ReportText != "" ||
+		len(asViewerOld.FiledIssues) != 0 || asViewerOld.PageID != nil {
+		t.Errorf("viewer GetPeriodicReviewRun leaked the server-wide run's report: %+v", asViewerOld)
+	}
+	viewerList, err := ae.s.ListPeriodicReviewRuns(ae.ctx, viewer, ae.p.Key, periodicreview.CadenceDaily, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range viewerList {
+		if r.ID == adminSchedDone.ID && (r.Summary != "" || len(r.FiledIssues) != 0 || r.PageID != nil) {
+			t.Errorf("viewer ListPeriodicReviewRuns leaked the server-wide run's report: %+v", r)
+		}
 	}
 	if asViewerOld.Snapshot.Problems.UnackedProblems != 0 || len(asViewerOld.Snapshot.Problems.Problems) != 0 ||
 		asViewerOld.Snapshot.Resources.DiskFreeMB != 0 || asViewerOld.Snapshot.Usage.MultiCompactionSessions != 0 {

@@ -1221,14 +1221,16 @@ func (s *Service) collectBacklogSnapshot(
 		recordErr("backlog.ungrounded", err)
 	}
 
-	// Open recurring mistake classes without a landed deterministic check.
+	// Open recurring mistake classes without a landed deterministic check,
+	// by the same rule as MistakeClasses: a class whose task was deleted is
+	// declined, not open.
+	// #nosec G202 -- mistakeClassOpenSQL is a constant; values are bound
 	err = s.db.R.QueryRowContext(ctx, `
 		SELECT count(*)
 		FROM mistake_classes c
 		LEFT JOIN issues i ON i.id = c.issue_id
 		LEFT JOIN statuses st ON st.id = i.status_id
-		WHERE c.project_id = ?
-			AND (c.issue_id IS NULL OR coalesce(st.category, '') NOT IN ('done','canceled'))`,
+		WHERE c.project_id = ? AND `+mistakeClassOpenSQL,
 		projectID,
 	).Scan(&out.OpenMistakeClasses)
 	recordErr("backlog.mistake_classes", err)
