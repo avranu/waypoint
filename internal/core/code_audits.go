@@ -268,6 +268,7 @@ type CodeAuditFinding struct {
 	// DecidedModel and DecidedEffort the model an agent that rejected it ran
 	// as, and DecidedStrength how that compared with the finder's (WP-1825).
 	Evidence        string `json:"evidence,omitempty"`
+	DecidedAgent    string `json:"decided_agent,omitempty"`
 	DecidedModel    string `json:"decided_model,omitempty"`
 	DecidedEffort   string `json:"decided_effort,omitempty"`
 	DecidedStrength string `json:"decided_strength,omitempty"`
@@ -2886,7 +2887,7 @@ func (s *Service) auditCounts(ctx context.Context, id int64) AuditCounts {
 
 func (s *Service) loadFindings(ctx context.Context, a *CodeAudit) error {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT f.id, f.ordinal, f.title, f.path, f.line, f.severity, f.problem, f.confirm, f.state, f.note,
-		coalesce(ip.key || '-' || i.number, ''), i.id IS NOT NULL AND `+filingVoidOfIssue+`, coalesce(nullif(u.display_name, ''), u.username, f.decided_agent, ''), f.decided_by IS NOT NULL, f.decided_at, f.verdict, f.verdict_note, f.lead, f.evidence, f.decided_model, f.decided_effort, f.decided_strength, f.refers_to
+		coalesce(ip.key || '-' || i.number, ''), i.id IS NOT NULL AND `+filingVoidOfIssue+`, coalesce(nullif(u.display_name, ''), u.username, f.decided_agent, ''), f.decided_by IS NOT NULL, f.decided_at, f.verdict, f.verdict_note, f.lead, f.evidence, coalesce(f.decided_agent, ''), f.decided_model, f.decided_effort, f.decided_strength, f.refers_to
 		FROM code_audit_findings f LEFT JOIN issues i ON i.id = f.issue_id LEFT JOIN projects ip ON ip.id = i.project_id
 		LEFT JOIN users u ON u.id = f.decided_by WHERE f.audit_id = ? ORDER BY f.ordinal`, a.ID)
 	if err != nil {
@@ -2897,7 +2898,7 @@ func (s *Service) loadFindings(ctx context.Context, a *CodeAudit) error {
 	for rows.Next() {
 		var f CodeAuditFinding
 		var at sql.NullInt64
-		if err := rows.Scan(&f.rowID, &f.Ordinal, &f.Title, &f.Path, &f.Line, &f.Severity, &f.Problem, &f.Confirm, &f.State, &f.Note, &f.Issue, &f.FilingVoid, &f.By, &f.decidedByPerson, &at, &f.Verdict, &f.VerdictNote, &f.Lead, &f.Evidence, &f.DecidedModel, &f.DecidedEffort, &f.DecidedStrength, &f.RefersTo); err != nil {
+		if err := rows.Scan(&f.rowID, &f.Ordinal, &f.Title, &f.Path, &f.Line, &f.Severity, &f.Problem, &f.Confirm, &f.State, &f.Note, &f.Issue, &f.FilingVoid, &f.By, &f.decidedByPerson, &at, &f.Verdict, &f.VerdictNote, &f.Lead, &f.Evidence, &f.DecidedAgent, &f.DecidedModel, &f.DecidedEffort, &f.DecidedStrength, &f.RefersTo); err != nil {
 			return err
 		}
 		f.ID = fmt.Sprintf("%d.%d", a.ID, f.Ordinal)

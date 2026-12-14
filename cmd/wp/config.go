@@ -96,8 +96,13 @@ type State struct {
 	// so harnesses that put per-call workdir in PreToolUse cwd (Codex) cannot
 	// move the guard's repository boundary.
 	SessionRoots map[string]string `json:"session_roots,omitempty"`
-	Runner       *runnerInstalled  `json:"runner,omitempty"`
-	Update       *updateCheck      `json:"update,omitempty"`
+	// SessionModels tracks the last observed resolved model per non-Claude
+	// session so a mid-session model change can be emitted as a synthetic
+	// PostModelSwitch (WP-2283). Bounded at harnessStateCap with oldest-first
+	// eviction and cleared on SessionEnd.
+	SessionModels map[string]*harnessModelState `json:"session_models,omitempty"`
+	Runner        *runnerInstalled              `json:"runner,omitempty"`
+	Update        *updateCheck                  `json:"update,omitempty"`
 	// How many times each nudge was shown (WP-47), and the SessionStart
 	// tidy hint's daily count by repo (WP-136).
 	Nudges map[string]*nudgeStat `json:"nudges,omitempty"`

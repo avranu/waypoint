@@ -121,59 +121,60 @@ type sessionEvent struct {
 	// Key: set on UserPromptSubmit only: one id per hook invocation, made once
 	// and kept in the outbox, so every attempt to post this event carries it
 	// and the server answers a repeat as it answered the first (WP-1370).
-	Key              string           `json:"key,omitempty"`
-	Event            string           `json:"event"`
-	At               int64            `json:"at,omitempty"`
-	SessionID        string           `json:"session_id"`
-	Machine          string           `json:"machine"`
-	CLI              string           `json:"cli,omitempty"`
-	Cwd              string           `json:"cwd,omitempty"`
-	Repo             string           `json:"repo,omitempty"`
-	Branch           string           `json:"branch,omitempty"`
-	Worktree         bool             `json:"worktree,omitempty"`
-	Root             string           `json:"root,omitempty"` // gitFacts.Root
-	Model            string           `json:"model,omitempty"`
-	Source           string           `json:"source,omitempty"`
-	Prompt           string           `json:"prompt,omitempty"`
-	PromptWithheld   bool             `json:"prompt_withheld,omitempty"` // a typed prompt whose text --no-prompts left out
-	NonHumanPrompt   bool             `json:"non_human_prompt,omitempty"`
-	Title            string           `json:"title,omitempty"`
-	NotificationType string           `json:"notification_type,omitempty"`
-	Message          string           `json:"message,omitempty"`
-	LastMessage      string           `json:"last_message,omitempty"`
-	StopHookActive   bool             `json:"stop_hook_active,omitempty"`
-	GuardStopped     bool             `json:"guard_stopped,omitempty"`
-	ReadOnly         bool             `json:"read_only,omitempty"`
-	InputTokens      int64            `json:"input_tokens,omitempty"`
-	OutputTokens     int64            `json:"output_tokens,omitempty"`
-	Tool             string           `json:"tool,omitempty"`
-	ToolUseID        string           `json:"tool_use_id,omitempty"`
-	ToolInput        json.RawMessage  `json:"tool_input,omitempty"`
-	ToolResponse     json.RawMessage  `json:"tool_response,omitempty"`
-	Reason           string           `json:"reason,omitempty"`
-	AgentID          string           `json:"agent_id,omitempty"`
-	AgentType        string           `json:"agent_type,omitempty"`
-	AgentDescription string           `json:"agent_description,omitempty"` // SubagentStop of an adversarial review (WP-1089)
-	AgentModel       string           `json:"agent_model,omitempty"`
-	AgentPrompt      string           `json:"agent_prompt,omitempty"`
-	AgentReport      string           `json:"agent_report,omitempty"`
-	EndReason        string           `json:"end_reason,omitempty"`
-	Pending          *hookPending     `json:"pending,omitempty"`
-	SpawnedBy        string           `json:"spawned_by,omitempty"`
-	Task             string           `json:"task,omitempty"`           // WP_TASK: the tasks a launcher bound the session to (WP-34)
-	ContextTokens    int64            `json:"context_tokens,omitempty"` // the context its last call carried
-	CacheTTL         string           `json:"cache_ttl,omitempty"`      // Stop: the prompt-cache tier its last calls wrote (WP-192)
-	Checkouts        []hookCheckout   `json:"checkouts,omitempty"`      // Stop, SessionStart: the git state of its checkouts (WP-567)
-	PermissionMode   string           `json:"permission_mode,omitempty"`
-	Effort           string           `json:"effort,omitempty"`
-	FromModel        string           `json:"from_model,omitempty"`
-	RequestedModel   string           `json:"requested_model,omitempty"`
-	File             string           `json:"file,omitempty"`
-	MemoryType       string           `json:"memory_type,omitempty"`
-	LoadReason       string           `json:"load_reason,omitempty"`
-	Snapshot         *hookSnapshot    `json:"snapshot,omitempty"` // SessionStart, PostCompact, ConfigChange (WP-1468)
-	Drops            map[string]int64 `json:"drops,omitempty"`    // what the outbox dropped since the last send, "reason/event"
-	DropsID          string           `json:"drops_id,omitempty"` // names that report, so the server counts it once
+	Key              string              `json:"key,omitempty"`
+	Event            string              `json:"event"`
+	At               int64               `json:"at,omitempty"`
+	SessionID        string              `json:"session_id"`
+	Machine          string              `json:"machine"`
+	CLI              string              `json:"cli,omitempty"`
+	Cwd              string              `json:"cwd,omitempty"`
+	Repo             string              `json:"repo,omitempty"`
+	Branch           string              `json:"branch,omitempty"`
+	Worktree         bool                `json:"worktree,omitempty"`
+	Root             string              `json:"root,omitempty"` // gitFacts.Root
+	Model            string              `json:"model,omitempty"`
+	Source           string              `json:"source,omitempty"`
+	Prompt           string              `json:"prompt,omitempty"`
+	PromptWithheld   bool                `json:"prompt_withheld,omitempty"` // a typed prompt whose text --no-prompts left out
+	NonHumanPrompt   bool                `json:"non_human_prompt,omitempty"`
+	Title            string              `json:"title,omitempty"`
+	NotificationType string              `json:"notification_type,omitempty"`
+	Message          string              `json:"message,omitempty"`
+	LastMessage      string              `json:"last_message,omitempty"`
+	StopHookActive   bool                `json:"stop_hook_active,omitempty"`
+	GuardStopped     bool                `json:"guard_stopped,omitempty"`
+	ReadOnly         bool                `json:"read_only,omitempty"`
+	InputTokens      int64               `json:"input_tokens,omitempty"`
+	OutputTokens     int64               `json:"output_tokens,omitempty"`
+	Tool             string              `json:"tool,omitempty"`
+	ToolUseID        string              `json:"tool_use_id,omitempty"`
+	ToolInput        json.RawMessage     `json:"tool_input,omitempty"`
+	ToolResponse     json.RawMessage     `json:"tool_response,omitempty"`
+	Reason           string              `json:"reason,omitempty"`
+	AgentID          string              `json:"agent_id,omitempty"`
+	AgentType        string              `json:"agent_type,omitempty"`
+	AgentDescription string              `json:"agent_description,omitempty"` // SubagentStop of an adversarial review (WP-1089)
+	AgentModel       string              `json:"agent_model,omitempty"`
+	AgentPrompt      string              `json:"agent_prompt,omitempty"`
+	AgentReport      string              `json:"agent_report,omitempty"`
+	EndReason        string              `json:"end_reason,omitempty"`
+	Pending          *hookPending        `json:"pending,omitempty"`
+	SpawnedBy        string              `json:"spawned_by,omitempty"`
+	Task             string              `json:"task,omitempty"`           // WP_TASK: the tasks a launcher bound the session to (WP-34)
+	ContextTokens    int64               `json:"context_tokens,omitempty"` // the context its last call carried
+	CacheTTL         string              `json:"cache_ttl,omitempty"`      // Stop: the prompt-cache tier its last calls wrote (WP-192)
+	Checkouts        []hookCheckout      `json:"checkouts,omitempty"`      // Stop, SessionStart: the git state of its checkouts (WP-567)
+	PermissionMode   string              `json:"permission_mode,omitempty"`
+	Effort           string              `json:"effort,omitempty"`
+	FromModel        string              `json:"from_model,omitempty"`
+	RequestedModel   string              `json:"requested_model,omitempty"`
+	File             string              `json:"file,omitempty"`
+	MemoryType       string              `json:"memory_type,omitempty"`
+	LoadReason       string              `json:"load_reason,omitempty"`
+	Snapshot         *hookSnapshot       `json:"snapshot,omitempty"`  // SessionStart, PostCompact, ConfigChange (WP-1468)
+	Drops            map[string]int64    `json:"drops,omitempty"`     // what the outbox dropped since the last send, "reason/event"
+	DropsID          string              `json:"drops_id,omitempty"`  // names that report, so the server counts it once
+	Citations        []hookCitationCheck `json:"citations,omitempty"` // Stop: stateless local file:line verification (WP-2277)
 }
 
 // hookPending is core.HookPending: the background tasks, crons and wakeups
@@ -355,32 +356,17 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 		req.Header.Set("X-Waypoint-Prestart", "1")
 		return
 	}
-	id := c.session
-	hcli := ""
-	if id == "" {
-		if c.agentHeader() == "" {
-			return
-		}
-		id = os.Getenv("WAYPOINT_SESSION")
+	// Send delivery target headers on hook and CLI calls alike (WP-2361):
+	// carried via headers rather than hook JSON body so newer wp binaries stay
+	// compatible with older servers that use DisallowUnknownFields.
+	if tid := strings.TrimSpace(os.Getenv("T3CODE_THREAD_ID")); tid != "" {
+		req.Header.Set("X-Waypoint-T3-Thread", tid)
+	}
+	if pane := strings.TrimSpace(os.Getenv("TMUX_PANE")); pane != "" {
+		req.Header.Set("X-Waypoint-Tmux-Pane", pane)
 	}
 	cwd, _ := os.Getwd()
-	if id == "" {
-		if envID, envCLI := harness.DetectEnvSessionID(os.Getenv); envID != "" {
-			id, hcli = envID, envCLI
-		}
-	}
-	if id == "" && cwd != "" {
-		c.stateMu.Lock()
-		id = c.state.sessionIn(cwd)
-		c.stateMu.Unlock()
-	}
-	if id == "" {
-		id, hcli = harnessSessionID(os.Getenv, cwd)
-	} else if hcli == "" {
-		if h := detectHarness(os.Getenv); h != "" && h != "claude" {
-			hcli = h
-		}
-	}
+	id, hcli := c.resolveSession(cwd, true)
 	if id == "" {
 		return
 	}
@@ -617,8 +603,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		}
 		return harness.Reply{}, nil
 	}
-	ev := sessionEvent{Event: in.HookEventName, At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: cliName, Cwd: in.Cwd,
-		Task: taskBinding()}
+	ev := sessionEvent{Event: in.HookEventName, At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: cliName, Cwd: in.Cwd, Task: taskBinding()}
 	var git gitFacts
 	if filepath.IsAbs(in.Cwd) {
 		switch in.HookEventName {
@@ -738,6 +723,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		ev.InputTokens, ev.OutputTokens, ev.ContextTokens, ev.CacheTTL = sessionTotals(c, in)
 		ev.Pending = stopPending(in, []string{c.token()}, noPrompts)
 		ev.Checkouts = hookCheckouts(in.Cwd, c.state.sessionClaims(in.SessionID))
+		if !noPrompts && in.LastMessage != "" {
+			ev.Citations = checkLocalCitations(in.Cwd, in.LastMessage)
+		}
 	case "SubagentStart", "SubagentStop":
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
 		if in.HookEventName == "SubagentStop" {
@@ -820,7 +808,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 					return harness.Reply{
 						Event:    harness.EventSessionStart,
 						RawEvent: in.RawEvent,
-						Context:  truncateUTF8(text, maxSessionContext),
+						Context:  c.cutHookContext(in.HookEventName, text),
 					}, nil
 				}
 				return harness.Reply{}, nil
@@ -828,7 +816,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			return harness.Reply{
 				Event:    harness.EventSessionStart,
 				RawEvent: in.RawEvent,
-				Context:  buildSessionStartContext(c.withTidyHint("", in), kit),
+				Context:  c.sessionStartContext(c.withTidyHint("", in), kit),
 			}, nil
 		}
 		if shipText != "" {
@@ -859,7 +847,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 				return harness.Reply{
 					Event:    harness.EventSessionStart,
 					RawEvent: in.RawEvent,
-					Context:  truncateUTF8(text, maxSessionContext),
+					Context:  c.cutHookContext(in.HookEventName, text),
 				}, nil
 			}
 			return harness.Reply{}, nil
@@ -867,11 +855,11 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		return harness.Reply{
 			Event:    harness.EventSessionStart,
 			RawEvent: in.RawEvent,
-			Context:  buildSessionStartContext(joinParts(res.Instructions, text), kit),
+			Context:  c.sessionStartContext(joinParts(res.Instructions, text), kit),
 		}, nil
 	case "SubagentStart":
 		if res.Instructions != "" {
-			return harness.Reply{Event: harness.EventSubagentStart, RawEvent: in.RawEvent, Context: truncateUTF8(res.Instructions, maxSessionContext)}, nil
+			return harness.Reply{Event: harness.EventSubagentStart, RawEvent: in.RawEvent, Context: c.cutHookContext(in.HookEventName, res.Instructions)}, nil
 		}
 	case "UserPromptSubmit":
 		c.saveEnvHosts(ev.Repo, res.EnvHosts)
@@ -911,19 +899,54 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 
 // buildSessionStartContext builds the combined startup context text for any harness.
 func buildSessionStartContext(text, kit string) string {
+	ctx, _ := buildSessionStartContextTracked(text, kit)
+	return ctx
+}
+
+func (c *cli) sessionStartContext(text, kit string) string {
+	ctx, cut := buildSessionStartContextTracked(text, kit)
+	if cut {
+		c.countDrop("context_cut", "SessionStart", 1)
+	}
+	return ctx
+}
+
+func (c *cli) cutHookContext(event, s string) string {
+	if len(s) > maxSessionContext {
+		c.countDrop("context_cut", event, 1)
+	}
+	return cutContext(s)
+}
+
+func buildSessionStartContextTracked(text, kit string) (string, bool) {
 	ctx := sessionHint
+	cut := false
 	if text = strings.TrimSpace(text); text != "" {
-		ctx = text + "\n\n" + ctx
+		if room := maxSessionContext - len(ctx) - 2; room < len(text) {
+			text = cutContextTo(text, max(room, 0))
+			cut = true
+		}
+		if text != "" {
+			ctx = text + "\n\n" + ctx
+		}
 	}
 	if kit = strings.TrimSpace(kit); kit != "" {
+		const kitEllipsis = "…"
 		if room := maxSessionContext - len(ctx) - 2; room < len(kit) {
-			kit = truncateUTF8(kit, max(room-1, 0)) + "…"
+			cut = true
+			if room <= len(kitEllipsis) {
+				kit = ""
+			} else if clipped := truncateUTF8(kit, room-len(kitEllipsis)); clipped != "" {
+				kit = clipped + kitEllipsis
+			} else {
+				kit = ""
+			}
 		}
-		if strings.TrimSuffix(kit, "…") != "" {
+		if kit != "" {
 			ctx += "\n\n" + kit
 		}
 	}
-	return ctx
+	return ctx, cut
 }
 
 // askHint is the one line every session starts with (WP-96): questions end
@@ -933,16 +956,37 @@ const askHint = "Prefer `wp ask \"…\" -c option -c option` to asking in chat; 
 // sessionHint is what every session starts with: askHint and commonSyntax.
 var sessionHint = askHint + "\n\nwp syntax (wp X -h for the rest):\n- " + strings.Join(commonSyntax, "\n- ")
 
-// sessionStartOutput is what the SessionStart hook prints: the server's text
-// (decisions that arrived, messages), sessionHint and the agent kit's
-// part, as the additionalContext Claude Code adds to the session.
-// Claude Code keeps 10,000 characters of it; the kit's part is cut to fit.
+// sessionStartOutput wraps buildSessionStartContext in the Claude Code
+// SessionStart hook JSON envelope (used by tests and Claude-format callers).
 func sessionStartOutput(text, kit string) []byte {
 	return hookContext("SessionStart", buildSessionStartContext(text, kit))
 }
 
 // maxSessionContext is what Claude Code keeps of a hook's additionalContext.
 const maxSessionContext = 10000
+
+// contextCutNote marks truncated hook context so the agent knows instructions
+// were cut instead of silently missing.
+const contextCutNote = "\n… [truncated: exceeded hook context limit]"
+
+// cutContext cuts s to maxSessionContext bytes (UTF-8 safe) and marks the cut.
+func cutContext(s string) string {
+	return cutContextTo(s, maxSessionContext)
+}
+
+// cutContextTo cuts s to at most maxBytes bytes (UTF-8 safe) and marks the cut.
+func cutContextTo(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	if maxBytes <= len(contextCutNote) {
+		return truncateUTF8(s, maxBytes)
+	}
+	return truncateUTF8(s, maxBytes-len(contextCutNote)) + contextCutNote
+}
 
 // truncateUTF8 cuts s to at most n bytes without splitting a character.
 func truncateUTF8(s string, n int) string {

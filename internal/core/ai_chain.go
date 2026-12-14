@@ -61,7 +61,30 @@ type ModelAttempt struct {
 // interface stays as it is.
 type usageSink struct {
 	sent, status atomic.Int64
-	bar          atomic.Value
+	// tokensIn and tokensOut are the prompt and completion tokens the providers reported for the call (0: none did).
+	tokensIn, tokensOut atomic.Int64
+	bar                 atomic.Value
+}
+
+// addTokens adds the tokens a provider reported for one response; a value <= 0 is ignored.
+func (u *usageSink) addTokens(in, out int64) {
+	if u == nil {
+		return
+	}
+	if in > 0 {
+		u.tokensIn.Add(in)
+	}
+	if out > 0 {
+		u.tokensOut.Add(out)
+	}
+}
+
+// tokens returns the prompt and completion tokens reported so far; safe on a nil sink.
+func (u *usageSink) tokens() (in, out int64) {
+	if u == nil {
+		return 0, 0
+	}
+	return u.tokensIn.Load(), u.tokensOut.Load()
 }
 
 func (u *usageSink) barSeen() string {
@@ -470,6 +493,9 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 			raw, served, err = s.LLM.Complete(cctx, p, model, callSystem, prompt, schema)
 		}
 		cancel()
+		tin, tout := usage.tokens()
+		// Hand the tokens up to a sink the caller put in ctx (runChain's callers read their call's cost there).
+		usageSinkOf(ctx).addTokens(tin, tout)
 		if !retrying {
 			attempts = append(attempts, unresolved...)
 		}
@@ -492,7 +518,7 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 		}
 		a := ModelAttempt{Model: model, Outcome: "ok", MS: time.Since(start).Milliseconds(), RequestID: requestID, Bar: usage.barSeen(), providerID: p.ID, status: int(usage.status.Load())}
 		call := aiCall{task: aiTaskOf(ctx), pid: p.ID, model: model, fallbacks: len(fallbacks), paid: cm.Paid, outcome: "ok", err: err,
-			ms: a.MS, sent: usage.sent.Load(), status: a.status, bar: a.Bar}
+			ms: a.MS, sent: usage.sent.Load(), status: a.status, bar: a.Bar, tokensIn: tin, tokensOut: tout}
 		if err != nil {
 			if ctx.Err() != nil {
 				call.outcome = "cancelled"

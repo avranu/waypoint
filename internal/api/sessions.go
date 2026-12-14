@@ -2,6 +2,7 @@ package api
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
@@ -131,6 +132,26 @@ func (s *Server) sessionHook(w http.ResponseWriter, r *http.Request) (any, error
 	}
 	if err := decode(r, &in); err != nil {
 		return nil, err
+	}
+	// Delivery targets arrive via HTTP headers (WP-2361) so newer wp binaries
+	// don't send unknown JSON fields to older servers. Only apply them to the
+	// current hook process's session (the last event in the batch) so replayed
+	// outbox events from other sessions never inherit this process's target.
+	hdrT3 := strings.TrimSpace(r.Header.Get("X-Waypoint-T3-Thread"))
+	hdrPane := strings.TrimSpace(r.Header.Get("X-Waypoint-Tmux-Pane"))
+	if len(in.Events) > 0 && (hdrT3 != "" || hdrPane != "") {
+		curSID := in.Events[len(in.Events)-1].SessionID
+		for i := range in.Events {
+			if in.Events[i].SessionID != curSID {
+				continue
+			}
+			if in.Events[i].T3ThreadID == "" && hdrT3 != "" {
+				in.Events[i].T3ThreadID = hdrT3
+			}
+			if in.Events[i].TmuxPane == "" && hdrPane != "" {
+				in.Events[i].TmuxPane = hdrPane
+			}
+		}
 	}
 	return s.svc.SessionHook(r.Context(), actorFrom(r), in.Events)
 }

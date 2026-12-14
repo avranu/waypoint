@@ -169,7 +169,10 @@ func skipFrame(fn string) bool {
 	return strings.HasPrefix(fn, "database/sql.") || strings.HasPrefix(fn, "runtime.") ||
 		strings.Contains(fn, "internal/db.(*timed") || strings.Contains(fn, "internal/db.timed") ||
 		strings.Contains(fn, "internal/db.(*span)") ||
-		strings.HasSuffix(fn, "internal/core.(*Service).write")
+		strings.HasSuffix(fn, "internal/core.(*Service).write") ||
+		strings.HasSuffix(fn, "internal/core/kernel.(*Kernel).write") ||
+		strings.HasSuffix(fn, "internal/core/kernel.(*Kernel).Write") ||
+		strings.HasSuffix(fn, "internal/core/kernel.(*Kernel).WriteSkip")
 }
 
 func callerOf(pcs []uintptr) string {

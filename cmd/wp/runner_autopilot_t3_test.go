@@ -109,8 +109,8 @@ func TestExecAutopilotStartT3(t *testing.T) {
 		t.Fatalf("outcome state = %q (err=%s), want done", out.State, out.Error)
 	}
 	res, ok := out.Result.(autopilotResult)
-	if !ok || res.Outcome != "started" || res.Via != "t3" {
-		t.Fatalf("result = %+v, want Outcome=started Via=t3", out.Result)
+	if !ok || res.Outcome != "started" || res.Via != "t3" || res.T3ThreadID != "thr_neon_123456" {
+		t.Fatalf("result = %+v, want Outcome=started Via=t3 T3ThreadID=thr_neon_123456", out.Result)
 	}
 	if !slices.Contains(nextEnv, "WAYPOINT_PRESTART=1") {
 		t.Errorf("wp next env missing WAYPOINT_PRESTART=1: %v", nextEnv)

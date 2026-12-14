@@ -110,12 +110,16 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 		{"role": "user", "content": prompt},
 	}
 
-	buildBody := func(withTools, withRespFormat, plainJSON bool) map[string]any {
+	buildBody := func(withTools, withRespFormat, plainJSON, withStreamOpts bool) map[string]any {
 		body := map[string]any{
 			"model":      model,
 			"messages":   messages,
 			"stream":     true,
 			"max_tokens": maxTokensOf(ctx),
+		}
+		if withStreamOpts {
+			// Without this a stream carries no usage; some proxies answer 400 to it (below).
+			body["stream_options"] = map[string]any{"include_usage": true}
 		}
 		if withTools {
 			body["tools"] = toolSpecs
@@ -155,6 +159,9 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 		return body
 	}
 
+	usageCacheKey := streamUsageKey(p.BaseURL, model)
+	_, refusedStreamOpts := c.noStreamUsage.Load(usageCacheKey)
+	useStreamOpts := !refusedStreamOpts
 	useRespFormat := true
 	plainJSON := false
 	totalChars := 0
@@ -168,32 +175,45 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 				"content": "Tool call limit reached. Reply now with only the final JSON object matching the schema.",
 			})
 		}
-		text, calls, served, err := c.openaiChatTools(ctx, p, buildBody(allowTools, useRespFormat, plainJSON))
+		text, calls, served, err := c.openaiChatTools(ctx, p, buildBody(allowTools, useRespFormat, plainJSON, useStreamOpts))
 		if served != "" {
 			lastServed = served
 		}
-		var le *llmError
-		if errors.As(err, &le) && le.status == http.StatusBadRequest {
-			if allowTools && useRespFormat {
+		droppedOpts := false
+		for retry := 0; retry < 2; retry++ {
+			var le *llmError
+			if !errors.As(err, &le) || le.status != http.StatusBadRequest {
+				break
+			}
+			canDowngradeRF := (allowTools && useRespFormat) || (!allowTools && useRespFormat && !plainJSON)
+			dropOpts := useStreamOpts && (rejectsStreamOptions(le.body) || !canDowngradeRF)
+			switch {
+			case dropOpts:
+				useStreamOpts = false
+				droppedOpts = true
+			case allowTools && useRespFormat:
 				// Many OpenAI-compatible gateways reject response_format paired with tools.
 				useRespFormat = false
-				text, calls, served, err = c.openaiChatTools(ctx, p, buildBody(true, false, false))
-				if served != "" {
-					lastServed = served
-				}
-			} else if !allowTools && useRespFormat && !plainJSON {
+			case !allowTools && useRespFormat && !plainJSON:
 				plainJSON = true
-				text, calls, served, err = c.openaiChatTools(ctx, p, buildBody(false, true, true))
-				if served != "" {
-					lastServed = served
-				}
+			default:
+				retry = 2
+				continue
 			}
-			if errors.As(err, &le) && le.status == http.StatusBadRequest && turn == 0 {
-				// Provider does not accept tool definitions at all; fall back to
-				// single-shot using the no-tools system prompt so the model is not
-				// told to call tools it does not have (WP-2086).
-				return c.openaiComplete(ctx, p, model, fallbacks, fallbackSys, prompt, schema)
+			text, calls, served, err = c.openaiChatTools(ctx, p, buildBody(allowTools, useRespFormat, plainJSON, useStreamOpts))
+			if served != "" {
+				lastServed = served
 			}
+		}
+		if droppedOpts && err == nil {
+			c.noStreamUsage.Store(usageCacheKey, true)
+		}
+		var le *llmError
+		if errors.As(err, &le) && le.status == http.StatusBadRequest && turn == 0 {
+			// Provider does not accept tool definitions at all; fall back to
+			// single-shot using the no-tools system prompt so the model is not
+			// told to call tools it does not have (WP-2086).
+			return c.openaiComplete(ctx, p, model, fallbacks, fallbackSys, prompt, schema)
 		}
 		if err != nil {
 			return nil, lastServed, err
@@ -293,10 +313,12 @@ func (c *httpLLM) openaiChatTools(ctx context.Context, p *AIProvider, body map[s
 					} `json:"tool_calls"`
 				} `json:"message"`
 			} `json:"choices"`
+			Usage *tokenUsage `json:"usage"`
 		}
 		if err := json.NewDecoder(io.LimitReader(resp.Body, maxAnswer)).Decode(&res); err != nil {
 			return "", nil, "", err
 		}
+		usageSinkOf(ctx).addTokens(res.Usage.counts())
 		if served == "" {
 			served = res.Model
 		}
@@ -312,6 +334,9 @@ func (c *httpLLM) openaiChatTools(ctx context.Context, p *AIProvider, body map[s
 	}
 
 	var text strings.Builder
+	// Providers send usage once, in a last chunk, or on every chunk as a running total: keep the latest and report once.
+	var usage *tokenUsage
+	defer func() { usageSinkOf(ctx).addTokens(usage.counts()) }()
 	type accCall struct {
 		id, name string
 		args     strings.Builder
@@ -352,10 +377,14 @@ func (c *httpLLM) openaiChatTools(ctx context.Context, p *AIProvider, body map[s
 					} `json:"tool_calls"`
 				} `json:"delta"`
 			} `json:"choices"`
-			Error *chatError `json:"error"`
+			Error *chatError  `json:"error"`
+			Usage *tokenUsage `json:"usage"`
 		}
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			return "", nil, served, fmt.Errorf("unreadable stream: %w", err)
+		}
+		if chunk.Usage.hasCounts() {
+			usage = chunk.Usage
 		}
 		if chunk.Error != nil {
 			name := chunk.Error.Type

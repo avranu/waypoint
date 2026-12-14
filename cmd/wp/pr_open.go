@@ -179,7 +179,11 @@ func (o *openedPR) heldLines(withHeld bool) []string {
 		l = append(l, "Notice: "+o.Notice)
 	}
 	if withHeld {
-		l = append(l, o.Held)
+		held := o.Held
+		if o.Notice != "" && factAsks(o.NoticeNeedsAgent) && !factAsks(o.HeldNeedsAgent) {
+			held = heldForNotice
+		}
+		l = append(l, held)
 	}
 	if o.UrgentPR != 0 {
 		l = append(l, urgentNote(o.UrgentPR))
@@ -195,6 +199,14 @@ func (o *openedPR) heldLines(withHeld bool) []string {
 	}
 	return l
 }
+
+// heldForNotice stands in for a wait-style Held when a Notice asks the agent
+// to act (WP-2361): wp ship doesn't wait then, so the server's words for
+// waiting ("Nothing more to run: end your turn") would send the agent away
+// from the notice. Which text is which comes from the server's typed facts
+// (HeldNeedsAgent, NoticeNeedsAgent), never from reading its prose: the
+// held text is replaced whole, not edited.
+const heldForNotice = "The branch is pushed and its adversarial review runs before the pull request. Handle the notice above, then run `wp ship` again to wait for the review's findings."
 
 // withTested adds the test evidence to the server's answer, for --json.
 func withTested(raw []byte, tested *shipEvidence) []byte {

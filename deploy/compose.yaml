@@ -19,6 +19,9 @@ services:
       WAYPOINT_AI_OPENCODE_URL: ${WAYPOINT_AI_OPENCODE_URL-http://opencode:4096}
       WAYPOINT_AI_MEANING_URL: ${WAYPOINT_AI_MEANING_URL-http://meaning:8080}
       WAYPOINT_AI_MEANING_TOKEN: ${MEANING_TOKEN:-}
+      # A free/local decision endpoint for alignment's Stage-1 screen (WP-2277); empty uses the AI chain.
+      WAYPOINT_DECIDE_URL: ${WAYPOINT_DECIDE_URL:-}
+      WAYPOINT_DECIDE_TOKEN: ${WAYPOINT_DECIDE_TOKEN:-}
       WAYPOINT_AI_MODEL: ${WAYPOINT_AI_MODEL:-opencode/big-pickle}
       WAYPOINT_AI_OPENCODE_PASSWORD: ${OPENCODE_SERVER_PASSWORD:-}
       LLM_GATEWAY_URL: ${LLM_GATEWAY_URL:-}

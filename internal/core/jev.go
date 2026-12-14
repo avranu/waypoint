@@ -46,11 +46,26 @@ func (c *httpLLM) Decide(ctx context.Context, p *AIProvider, model, state string
 	var out struct {
 		Model   string               `json:"model"`
 		Answers map[string]jevAnswer `json:"answers"`
+		Usage   struct {
+			PromptTokens     int64 `json:"prompt_tokens"`
+			InputTokens      int64 `json:"input_tokens"`
+			CompletionTokens int64 `json:"completion_tokens"`
+			OutputTokens     int64 `json:"output_tokens"`
+		} `json:"usage"`
 	}
 	body := map[string]any{"model": model, "state": state, "questions": questions}
 	if err := c.call(ctx, p, http.MethodPost, "/systemone", body, &out); err != nil {
 		return nil, "", err
 	}
+	inTok := out.Usage.PromptTokens
+	if inTok == 0 {
+		inTok = out.Usage.InputTokens
+	}
+	outTok := out.Usage.CompletionTokens
+	if outTok == 0 {
+		outTok = out.Usage.OutputTokens
+	}
+	usageSinkOf(ctx).addTokens(inTok, outTok)
 	for q := range questions {
 		if _, ok := out.Answers[q]; !ok {
 			return nil, "", fmt.Errorf("the decision model left %q unanswered", q)
@@ -109,12 +124,14 @@ func (s *Service) decide(ctx context.Context, task, state string, questions map[
 	cctx, usage := withUsageSink(cctx)
 	start := time.Now()
 	ans, model, err := d.Decide(cctx, p, jevModel, state, questions)
+	tin, tout := usage.tokens()
+	usageSinkOf(ctx).addTokens(tin, tout)
 	if err == nil {
 		err = checkProbabilities(ans)
 	}
 	aiRequests.WithLabelValues(task+decisionSuffix, resultLabel(err)).Inc()
 	call := aiCall{task: task + decisionSuffix, pid: id, model: model, outcome: "ok", err: err, ms: time.Since(start).Milliseconds(),
-		sent: usage.sent.Load(), status: int(usage.status.Load())}
+		sent: usage.sent.Load(), status: int(usage.status.Load()), tokensIn: tin, tokensOut: tout}
 	if call.model == "" {
 		call.model = jevModel
 	}
