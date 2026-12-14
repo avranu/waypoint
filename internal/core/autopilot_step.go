@@ -2307,6 +2307,11 @@ func (s *Service) deliverCLIReview(ctx context.Context, st *stepRow, x *AgentSes
 	if started {
 		s.stopWaits.wakeShip(x.ID)
 		s.stopWaits.wake(x.ID)
+		// If the session is not actively held in wp ship's AwaitShipNews
+		// (e.g. idle T3 thread or standalone tmux pane), push findings now;
+		// shipWaits.holder filters held messages so an active AwaitShipNews
+		// wait remains primary with zero double-delivery (WP-2361).
+		s.postToSession(ctx, x.ID, true)
 	}
 	return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for "+x.CLI+" session to address "+label+"'s adversarial review findings", now+reviewAuditRecheck.Milliseconds())
 }
@@ -2909,6 +2914,10 @@ type AutopilotJobResult struct {
 	// reported once (WP-ADR74); what only that machine has, again every
 	// few days (WP-843).
 	Unshipped []string `json:"unshipped,omitempty"`
+	// T3ThreadID and Worktree are reported by execAutopilotStartT3 so the
+	// server records the thread id on the new agent_sessions row (WP-2361).
+	T3ThreadID string `json:"t3_thread_id,omitempty"`
+	Worktree   string `json:"worktree,omitempty"`
 }
 
 // tellWorktreesKept says which worktrees autopilot left where they are.

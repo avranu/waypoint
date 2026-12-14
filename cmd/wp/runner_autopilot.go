@@ -71,7 +71,9 @@ type autopilotResult struct {
 	Kept []string `json:"kept,omitempty"`
 	// Unshipped: other work the repository holds that nothing has shipped,
 	// not reported before (WP-ADR74).
-	Unshipped []string `json:"unshipped,omitempty"`
+	Unshipped  []string `json:"unshipped,omitempty"`
+	T3ThreadID string   `json:"t3_thread_id,omitempty"`
+	Worktree   string   `json:"worktree,omitempty"`
 }
 
 // autopilotPromptMark starts every prompt autopilot pastes (core's

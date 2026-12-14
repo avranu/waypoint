@@ -119,10 +119,10 @@ func (p *runnerProc) reapInterruptedStarts(ctx context.Context) {
 func runnerFeatureList() []string {
 	out := []string{core.FeatureWorkClock, "confine", "autopilot", "audit", "audit-scope", "autopilot_review", "request_lane", "message_lane", "gateway_agent", "gateway_lane", "task_kickoff", core.FeatureAgentLane, core.FeatureLightLane, core.FeatureTieredHelpers, core.FeatureStaggerDrain}
 	if _, err := exec.LookPath("tmux"); err == nil {
-		out = append(out, "autopilot_start")
+		out = append(out, "autopilot_start", core.FeatureTmuxMessage)
 	}
 	if _, err := exec.LookPath("t3"); err == nil {
-		out = append(out, core.FeatureAutopilotT3)
+		out = append(out, core.FeatureAutopilotT3, core.FeatureT3Message)
 	}
 	if objectiveFeature() {
 		out = append(out, core.FeatureObjective)
