@@ -541,6 +541,9 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		if w := a.poll(a.admin, box, RunnerPoll{}); w.Job == nil || agentJobOf(t, w.Job).CLI != GatewayCLI {
 			t.Fatalf("no audit job: %+v", w.Job)
 		}
+		// Advance past siblingPanelDeferWindow so the beside-it reviewer claims
+		// with its panel intact rather than deferring to the just-started primary (WP-2398).
+		a.setClock(a.clockNow().Add(siblingPanelDeferWindow))
 		a.endReviewer(box, "done", "Merge reads a nil map")
 		a.tick(time.Second)
 		reviewed(t, a, id, roundAuditOutwaited)
@@ -766,6 +769,9 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		if audit == nil || agentJobOf(t, audit).CLI != GatewayCLI {
 			t.Fatalf("no audit job: %+v", audit)
 		}
+		// Advance past siblingPanelDeferWindow so the early reviewer claims
+		// with its panel intact while the primary is still running (WP-2398).
+		a.setClock(a.clockNow().Add(siblingPanelDeferWindow))
 		a.endReviewer(box, "failed")
 		a.tick(time.Second)
 		if ra, _ := a.roundAuditRow(id); len(a.jobs) != 0 || ra.note != "" || !strings.Contains(a.step().detail, "if the audit hasn't ended") {

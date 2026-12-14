@@ -105,6 +105,9 @@ func (s *Service) queuedWhy(ctx context.Context, j *RunnerJobInfo) string {
 			return fmt.Sprintf("A prep trial leaves the gateway's last %d task places to audits and %d audits are running; a runner takes it when one ends.", prepAgentReserve, n)
 		}
 	}
+	if j.Kind == JobAudit && j.Source == auditSource && s.auditJobDeferredForSiblingPanelQ(ctx, s.db.R, j.ID) {
+		return "Waiting for a sibling audit's Haiku panel to finish so this audit can reuse its leads."
+	}
 	var busy []string
 	for _, r := range online {
 		why, err := s.runnerBusyWith(ctx, r, j)
@@ -428,6 +431,7 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 	}
 	defer rows.Close()
 	ahead := 0
+	var auditIDsAhead []int64
 	for rows.Next() {
 		var id int64
 		var n jobNeeds
@@ -451,8 +455,21 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 		if slices.ContainsFunc(online, func(r *Runner) bool {
 			return (!target.Valid || target.Int64 == r.ID) && runnerCanTake(r, n) && sameClaimPool(r, n, j.needs)
 		}) {
+			if n.kind == JobAudit && n.source == auditSource {
+				auditIDsAhead = append(auditIDsAhead, id)
+			} else {
+				ahead++
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	_ = rows.Close()
+	for _, id := range auditIDsAhead {
+		if !s.auditJobDeferredForSiblingPanelQ(ctx, s.db.R, id) {
 			ahead++
 		}
 	}
-	return ahead, rows.Err()
+	return ahead, nil
 }

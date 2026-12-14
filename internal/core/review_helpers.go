@@ -570,21 +570,38 @@ func (s *Service) helpersRanInRun(ctx context.Context, review *roundRow) (bool, 
 // range each read. The newest of each check and range. A round's other
 // kinds of audit, and an audit that isn't a round's, get none.
 func (s *Service) priorPanel(ctx context.Context, auditID int64) []AuditHelperRun {
+	return s.priorPanelQ(ctx, s.db.R, auditID)
+}
+
+// priorPanelQ is priorPanel using queryer q so claimRunnerJob can read
+// consistently inside its single-writer transaction (WP-2398).
+func (s *Service) priorPanelQ(ctx context.Context, q queryer, auditID int64) []AuditHelperRun {
 	var key string
-	if s.db.R.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, auditID).Scan(&key) != nil {
+	if q.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, auditID).Scan(&key) != nil {
 		return nil
 	}
 	round := roundOfKey(key)
 	if round == 0 {
 		return nil
 	}
-	return s.roundPanelRuns(ctx, round)
+	return s.roundPanelRunsQ(ctx, q, round)
 }
 
-// roundPanelSiblingRunningQ reports whether another reviewer audit of the same
-// review round currently has a running job (excluding excludeJobID) with a
-// Haiku panel attached (WP-1544, WP-2021). Accepts a queryer so claimRunnerJob
-// can run it atomically inside its write transaction.
+// siblingPanelDeferWindow bounds how long a queued reviewer audit with a Haiku
+// panel defers claiming while a sibling audit of the same round is running its
+// own panel (and no prior panel runs have been recorded yet). Matches the
+// baseline panel stage budget (helperPanelBudget = 14m30s) and stays below
+// auditRunnerWait (20m) so passQueuedAudit never skips a deferred model.
+// Once this window elapses (from either the sibling's start or this job's
+// creation), the queued sibling claims with its full panel intact rather than
+// stalling behind a slow multi-hour sibling or running blind (WP-2398).
+const siblingPanelDeferWindow = 15 * time.Minute
+
+// roundPanelSiblingRunningQ reports whether another active, non-cancelling
+// reviewer audit of the same review round currently has a running job
+// (excluding excludeJobID) with a Haiku panel attached that started within
+// siblingPanelDeferWindow (WP-1544, WP-2021, WP-2398). Accepts a queryer so
+// claimRunnerJob can run it atomically inside its write transaction.
 func (s *Service) roundPanelSiblingRunningQ(ctx context.Context, q queryer, auditID, excludeJobID int64) (bool, error) {
 	var key string
 	if err := q.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, auditID).Scan(&key); err != nil {
@@ -598,14 +615,46 @@ func (s *Service) roundPanelSiblingRunningQ(ctx context.Context, q queryer, audi
 		return false, nil
 	}
 	num := strconv.FormatInt(round, 10)
+	cutoff := s.nowMS() - siblingPanelDeferWindow.Milliseconds()
 	var siblingRunning bool
 	err := q.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM code_audits a
 		JOIN runner_jobs j ON j.id = a.job_id
-		WHERE (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?) AND a.id != ? AND j.id != ? AND j.state = 'running'
-			AND coalesce(json_extract(j.input, '$.helpers.panel'), '') NOT IN ('', '[]')
-	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(round), auditID, excludeJobID).Scan(&siblingRunning)
+		WHERE (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?) AND a.id != ? AND j.id != ?
+			AND a.status = 'running' AND j.state = 'running' AND j.cancel_requested = 0
+			AND coalesce(j.started_at, j.created_at) > ?
+			AND CASE WHEN json_valid(j.input) THEN json_type(j.input, '$.helpers.panel') = 'array' AND json_array_length(j.input, '$.helpers.panel') > 0 ELSE 0 END
+	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(round), auditID, excludeJobID, cutoff).Scan(&siblingRunning)
 	return siblingRunning, err
+}
+
+// auditJobDeferredForSiblingPanelQ reports whether queued audit job jobID
+// should defer claiming while a sibling audit of the same review round is
+// actively running its Haiku panel (within siblingPanelDeferWindow) and no
+// prior panel runs are available to attach yet (WP-2398). Failing open on read
+// errors avoids stranding jobs on transient faults.
+func (s *Service) auditJobDeferredForSiblingPanelQ(ctx context.Context, q queryer, jobID int64) bool {
+	var kind, source string
+	var auditID, createdAt int64
+	var hasPanel bool
+	err := q.QueryRowContext(ctx, `SELECT kind, source, source_id, created_at,
+		CASE WHEN json_valid(input) THEN json_type(input, '$.helpers.panel') = 'array' AND json_array_length(input, '$.helpers.panel') > 0 ELSE 0 END
+		FROM runner_jobs WHERE id = ? AND state = 'queued'`, jobID).Scan(&kind, &source, &auditID, &createdAt, &hasPanel)
+	if err != nil || kind != JobAudit || source != auditSource || auditID == 0 || !hasPanel {
+		return false
+	}
+	if createdAt > 0 && s.nowMS()-createdAt >= siblingPanelDeferWindow.Milliseconds() {
+		return false
+	}
+	busy, err := s.roundPanelSiblingRunningQ(ctx, q, auditID, jobID)
+	if err != nil {
+		s.log.WarnContext(ctx, "read whether a sibling panel is running", "audit", auditID, "job", jobID, "err", err)
+		return false
+	}
+	if !busy {
+		return false
+	}
+	return len(s.priorPanelQ(ctx, q, auditID)) == 0
 }
 
 // settleRoundSiblings reads in the finished jobs of the round's other
@@ -657,8 +706,12 @@ type roundRun struct {
 // audit first, and the newest range a reviewer audit of the round read
 // (the round's current range; "" when none recorded one).
 func (s *Service) roundRuns(ctx context.Context, round int64) (runs []roundRun, from, to string) {
+	return s.roundRunsQ(ctx, s.db.R, round)
+}
+
+func (s *Service) roundRunsQ(ctx context.Context, q queryer, round int64) (runs []roundRun, from, to string) {
 	num := strconv.FormatInt(round, 10)
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id FROM code_audits a WHERE a.request_key IN (?, ?, ?) OR a.request_key LIKE ? ORDER BY a.id`,
+	rows, err := q.QueryContext(ctx, `SELECT a.id FROM code_audits a WHERE a.request_key IN (?, ?, ?) OR a.request_key LIKE ? ORDER BY a.id`,
 		"review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(round))
 	if err != nil {
 		return nil, "", ""
@@ -672,7 +725,7 @@ func (s *Service) roundRuns(ctx context.Context, round int64) (runs []roundRun, 
 	}
 	_ = rows.Close()
 	for _, id := range audits {
-		rs, err := s.helperRuns(ctx, id)
+		rs, err := s.helperRunsQ(ctx, q, id)
 		if err != nil {
 			continue
 		}
@@ -692,11 +745,11 @@ func livePanelRun(r AuditHelperRun) bool {
 	return r.State == "done" && r.Check != helperVerify && r.Check != helperCombine
 }
 
-// roundPanelRuns are the done panel runs of a round's reviewer audits whose
+// roundPanelRunsQ are the done panel runs of a round's reviewer audits whose
 // attempt's reviewer didn't answer (none was joined to a finding), the
-// newest of each check and range, which a run is reused by (priorPanel).
-func (s *Service) roundPanelRuns(ctx context.Context, round int64) []AuditHelperRun {
-	all, _, _ := s.roundRuns(ctx, round)
+// newest of each check and range, which a run is reused by (priorPanelQ).
+func (s *Service) roundPanelRunsQ(ctx context.Context, q queryer, round int64) []AuditHelperRun {
+	all, _, _ := s.roundRunsQ(ctx, q, round)
 	newest := map[string]AuditHelperRun{}
 	var order []string
 	for _, r := range all {
@@ -1662,7 +1715,11 @@ func unjoined(r AuditHelperRun) AuditHelperRun {
 
 // helperRuns reads an audit's helper runs.
 func (s *Service) helperRuns(ctx context.Context, auditID int64) ([]AuditHelperRun, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT check_name, state, error, leads, cut, dropped, cost_usd, ms, answered, id, from_sha, to_sha, coalesce(model, ''), coalesce(judge_model, ''), coalesce(diff_type, '') FROM audit_helper_runs WHERE audit_id = ? ORDER BY id`, auditID)
+	return s.helperRunsQ(ctx, s.db.R, auditID)
+}
+
+func (s *Service) helperRunsQ(ctx context.Context, q queryer, auditID int64) ([]AuditHelperRun, error) {
+	rows, err := q.QueryContext(ctx, `SELECT check_name, state, error, leads, cut, dropped, cost_usd, ms, answered, id, from_sha, to_sha, coalesce(model, ''), coalesce(judge_model, ''), coalesce(diff_type, '') FROM audit_helper_runs WHERE audit_id = ? ORDER BY id`, auditID)
 	if err != nil {
 		return nil, err
 	}

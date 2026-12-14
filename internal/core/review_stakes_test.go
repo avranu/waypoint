@@ -161,6 +161,9 @@ func TestReviewRoundStakes(t *testing.T) {
 		if w.Job == nil || agentJobOf(t, w.Job).CLI != GatewayCLI {
 			t.Fatalf("no audit job: %+v", w.Job)
 		}
+		// Advance past siblingPanelDeferWindow so the beside-it reviewer claims
+		// with its panel intact while the just-started primary is running (WP-2398).
+		a.setClock(a.clockNow().Add(siblingPanelDeferWindow))
 		a.endReviewerAs(box, "haiku", "done", "Merge reads a nil map")
 		a.tick(time.Second)
 		if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error {
@@ -305,6 +308,9 @@ func TestReviewRoundStakes(t *testing.T) {
 		if w := a.poll(a.admin, box, RunnerPoll{}); w.Job == nil || agentJobOf(t, w.Job).CLI != GatewayCLI {
 			t.Fatalf("no audit job: %+v", w.Job)
 		}
+		// Advance past siblingPanelDeferWindow so the beside-it reviewer claims
+		// with its panel intact while the just-started primary is running (WP-2398).
+		a.setClock(a.clockNow().Add(siblingPanelDeferWindow))
 		a.endReviewerAs(box, "haiku", "done", "Merge reads a nil map")
 		a.s.setRoundNow(a.ctx, id, []string{RoundPending}, RoundFailed, "the session's screen was held for over 2h")
 		a.s.sweepRounds(a.ctx)
