@@ -21,6 +21,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/sandbox"
+	"git.jmann.me/claude/waypoint/internal/scout"
 )
 
 var runnerCmd = &command{
@@ -258,9 +259,10 @@ type runnerProc struct {
 	updateCancel                      context.CancelFunc                                                  // ends the download beside the loop
 	downloadFn                        func(ctx context.Context, want string) (got, exe string, err error) // nil: c.installRelease (a test's is hashed on disk)
 
-	reportCtx  context.Context
-	stopCtx    context.Context
-	stopCancel context.CancelFunc
+	reportCtx   context.Context
+	stopCtx     context.Context
+	stopCancel  context.CancelFunc
+	scoutWorker func(confine bool) scout.WorkerRunner // tests swap in a fake worker
 
 	mu    sync.Mutex
 	jobs  map[int64]*activeJob

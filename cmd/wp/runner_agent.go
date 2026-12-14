@@ -235,13 +235,18 @@ func (p *runnerProc) checkJobRefs(ctx context.Context, in agentJob) error {
 // execAgent runs an agent, review or audit job.
 func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in agentJob) (o outcome) {
 	var hx *helperEnv
+	var scoutOut *auditScoutOutput
 	defer func() {
 		if hx != nil && !o.handoff {
 			o = hx.attach(o)
 		}
+		if scoutOut != nil && !o.handoff {
+			o = attachAuditScout(o, scoutOut.Telemetry)
+		}
 	}()
 	if kind != "audit" {
 		in.Helpers = nil
+		in.Scout = nil
 	}
 	if kind == "review" || kind == "audit" {
 		in.ReadOnly, in.Push, in.Branch, in.Permission = true, false, "", "read"
@@ -335,6 +340,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 			fmt.Fprintf(run.out, "Removed %d symbolic link%s that left the checkout: %s\n", len(gone), map[bool]string{true: "", false: "s"}[len(gone) == 1], excerpt(strings.Join(gone, ", "), 200))
 		}
 	}
+	basePrompt := in.Prompt
 	var diffFrom, change, overMade, overWhy string
 	var changeRange *auditRange
 	changeCommits := -1
@@ -375,6 +381,18 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		in.Prompt += section
 		fmt.Fprintf(run.out, "Put the change from %s to %s (%d commit%s) in the prompt (%d bytes)\n", from[:min(len(from), 12)], baseSHA[:min(len(baseSHA), 12)],
 			ch.commits, map[bool]string{true: "", false: "s"}[ch.commits == 1], len(change))
+	}
+	if !gateway && in.Scout != nil {
+		scoutOut = p.runAuditScout(ctx, run, clock, in, basePrompt, work, baseSHA, diffFrom, overMade, changeRange)
+		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return failed("The audit timed out during its scout stage after %s and was stopped.", clock.timedOutAfter())
+			}
+			return outcome{State: "cancelled", Error: "Stopped."}
+		}
+		if scoutOut != nil && scoutOut.Brief != "" {
+			in.Prompt += scoutOut.Brief
+		}
 	}
 	if in.Helpers != nil {
 		hx = p.newHelpers(run, in.Helpers, work)

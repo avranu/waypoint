@@ -200,6 +200,9 @@ type CodeAudit struct {
 	// with the findings).
 	Helpers    *AuditHelpers    `json:"helpers,omitempty"`
 	HelperRuns []AuditHelperRun `json:"helper_runs,omitempty"`
+	// Scout is telemetry from the runner's wp scout fan-out and verification
+	// pass when it ran for this audit (WP-2400, PL30).
+	Scout *AuditScoutTelemetry `json:"scout,omitempty"`
 	// RequeuedAs is the replacement audit created when this audit was
 	// cancelled with requeue (CancelAndRequeueAudit, WP-2155).
 	RequeuedAs *int64 `json:"requeued_as,omitempty"`
@@ -1152,7 +1155,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			}
 		}
 		in := auditJob(a, repo, m)
-		timeout := auditTimeout + a.Helpers.extraTimeout()
+		timeout := min(auditTimeout+a.Helpers.extraTimeout()+in.Scout.extraTimeout(), runnerAuditMaxTimeout)
 		if m.CLI == GatewayCLI {
 			if outcome, why := s.gatewaySkip(ctx, a, m); why != "" {
 				a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: outcome, Error: excerpt(why, 300), At: s.nowMS()})
@@ -1332,7 +1335,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 // gateway's takes.
 func auditJob(a *CodeAudit, repo *stepRepo, m AgentModel) AgentJob {
 	in := AgentJob{CLI: m.CLI, Model: m.Model, Prompt: a.prompt, Repo: repo.cloneURL(), Base: a.Ref, DiffFrom: a.Base, ReadOnly: true, Permission: AgentRead,
-		JSONSchema: auditSchema, DiffPaths: a.Paths, DiffExclude: a.Exclude, Helpers: a.Helpers}
+		JSONSchema: auditSchema, DiffPaths: a.Paths, DiffExclude: a.Exclude, Helpers: a.Helpers, Scout: auditScoutFor(a, m)}
 	if a.SinceAt != nil {
 		in.DiffFrom, in.DiffSince = "", a.SinceAt.Unix()
 	} else if a.overRef != "" {
@@ -1362,9 +1365,9 @@ func (s *Service) endAudit(ctx context.Context, a *CodeAudit, status, why string
 			count = *a.CommitCount
 		}
 		res, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, error = ?, attempts = ?, slot = ?, answer = ?, model = ?, summary = ?, tokens = ?, finished_at = ?,
-			from_sha = ?, to_sha = ?, commit_count = ?, followed_up = ?
+			from_sha = ?, to_sha = ?, commit_count = ?, followed_up = ?, scout = ?
 			WHERE id = ? AND status IN ('queued','running')`, status, excerpt(why, 2000), attemptsJSON(a.Attempts), a.Slot, a.Answer, a.Model, a.Summary,
-			tokensJSON(a.Tokens), s.nowMS(), a.FromSHA, a.ToSHA, count, a.FollowUpOf, a.ID)
+			tokensJSON(a.Tokens), s.nowMS(), a.FromSHA, a.ToSHA, count, a.FollowUpOf, scoutJSON(a.Scout), a.ID)
 		if err != nil {
 			return err
 		}
@@ -1465,6 +1468,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		s.log.InfoContext(ctx, "a follow-up audit read the whole change", "audit", a.ID, "over", a.overRef, "why", excerpt(anyString(j.Result["over_fallback"]), 300))
 	}
 	a.HelperRuns = helperRunsOf(j.Result)
+	a.Scout = mergeScoutTelemetry(a.Scout, scoutTelemetryOf(j.Result))
 	switch j.State {
 	case "done":
 		if why := strings.TrimSpace(anyString(j.Result["nothing"])); why != "" {
@@ -1522,6 +1526,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 					a = cur
 					a.readRange(j.Result)
 					a.HelperRuns = helperRunsOf(j.Result)
+					a.Scout = scoutTelemetryOf(j.Result)
 					a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
 					mergeTranscriptQualityOutcome(a, found, trOut)
 				}
@@ -1960,8 +1965,8 @@ func (s *Service) requeueAuditTx(ctx context.Context, t *tx, a *CodeAudit, slot,
 		retryAt = at.UnixMilli()
 	}
 	mb, _ := json.Marshal(a.chain)
-	res, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, job_id = NULL, slot = ?, retries = ?, retry_at = ?, attempts = ?, answer = ?, models = ? WHERE id = ? AND status IN (?, ?)`,
-		AuditQueued, slot, retries, retryAt, attemptsJSON(a.Attempts), a.Answer, string(mb), a.ID, AuditRunning, AuditQueued)
+	res, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, job_id = NULL, slot = ?, retries = ?, retry_at = ?, attempts = ?, answer = ?, models = ?, scout = ? WHERE id = ? AND status IN (?, ?)`,
+		AuditQueued, slot, retries, retryAt, attemptsJSON(a.Attempts), a.Answer, string(mb), scoutJSON(a.Scout), a.ID, AuditRunning, AuditQueued)
 	if err != nil {
 		return err
 	}
@@ -2820,7 +2825,7 @@ const auditCols = `a.id, a.project_id, p.key, p.name, a.forge_id, a.repo, a.targ
 	a.prompt, a.models, a.post_comment, a.fix, a.status, a.slot, a.job_id, coalesce(j.state, ''), a.attempts, a.retries, a.retry_at, a.model, a.summary, a.answer,
 	a.error, a.tokens, a.comment_url, coalesce(a.fix_issue_id, 0), coalesce(fp.key || '-' || fi.number, ''), a.owner_id, coalesce(a.requested_by, 0),
 	a.requested_agent, a.requested_via, coalesce(a.automation_id, 0), coalesce(au.name, ''), coalesce(a.session_id, 0), a.blocking, a.created_at, a.started_at, a.finished_at,
-	a.since_spec, a.since_at, a.focus, a.paths, a.exclude, a.min_severity, a.max_findings, a.from_sha, a.to_sha, a.commit_count, a.purpose, a.author_model, a.weakest, a.helpers, a.over_ref, a.followed_up, a.target_family, a.no_openllms_feedback, a.request_key, a.requeued_as`
+	a.since_spec, a.since_at, a.focus, a.paths, a.exclude, a.min_severity, a.max_findings, a.from_sha, a.to_sha, a.commit_count, a.purpose, a.author_model, a.weakest, a.helpers, a.over_ref, a.followed_up, a.target_family, a.no_openllms_feedback, a.request_key, a.requeued_as, a.scout`
 
 const auditFrom = ` FROM code_audits a JOIN projects p ON p.id = a.project_id
 	LEFT JOIN pull_requests pr ON pr.id = a.pr_id
@@ -2831,14 +2836,14 @@ const auditFrom = ` FROM code_audits a JOIN projects p ON p.id = a.project_id
 func scanAudit(sc interface{ Scan(...any) error }) (*CodeAudit, error) {
 	var a CodeAudit
 	var prID, jobID, retryAt, started, finished, requeuedAs sql.NullInt64
-	var models, attempts, tokens, focus, paths, exclude, helpers string
+	var models, attempts, tokens, focus, paths, exclude, helpers, scoutRaw string
 	var created, sinceAt int64
 	var commits int
 	err := sc.Scan(&a.ID, &a.projectID, &a.Project, &a.ProjectName, &a.forgeID, &a.Repo, &a.Target, &a.Ref, &a.Base, &prID, &a.PRNumber, &a.PRURL, &a.Title,
 		&a.Instructions, &a.prompt, &models, &a.PostComment, &a.Fix, &a.Status, &a.Slot, &jobID, &a.JobState, &attempts, &a.Retries, &retryAt, &a.Model,
 		&a.Summary, &a.Answer, &a.Error, &tokens, &a.CommentURL, &a.fixIssueID, &a.FixIssue, &a.ownerID, &a.requestedBy, &a.Agent, &a.Via, &a.automationID,
 		&a.Automation, &a.sessionID, &a.blocking, &created, &started, &finished,
-		&a.Since, &sinceAt, &focus, &paths, &exclude, &a.MinSeverity, &a.MaxFindings, &a.FromSHA, &a.ToSHA, &commits, &a.Purpose, &a.authorModel, &a.Weakest, &helpers, &a.overRef, &a.FollowUpOf, &a.targetFamily, &a.noOpenLLMsFeedback, &a.requestKey, &requeuedAs)
+		&a.Since, &sinceAt, &focus, &paths, &exclude, &a.MinSeverity, &a.MaxFindings, &a.FromSHA, &a.ToSHA, &commits, &a.Purpose, &a.authorModel, &a.Weakest, &helpers, &a.overRef, &a.FollowUpOf, &a.targetFamily, &a.noOpenLLMsFeedback, &a.requestKey, &requeuedAs, &scoutRaw)
 	if err != nil {
 		return nil, err
 	}
@@ -2867,6 +2872,12 @@ func scanAudit(sc interface{ Scan(...any) error }) (*CodeAudit, error) {
 		a.Helpers = &AuditHelpers{}
 		if json.Unmarshal([]byte(helpers), a.Helpers) != nil {
 			a.Helpers = nil
+		}
+	}
+	if scoutRaw != "" {
+		a.Scout = &AuditScoutTelemetry{}
+		if json.Unmarshal([]byte(scoutRaw), a.Scout) != nil {
+			a.Scout = nil
 		}
 	}
 	if a.Attempts == nil {

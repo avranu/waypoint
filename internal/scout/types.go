@@ -191,6 +191,7 @@ type SliceResult struct {
 	RawText          string       `json:"raw_text,omitempty"`
 	CheckedChecks    []QuoteCheck `json:"checked_checks,omitempty"`
 	Usage            TokenUsage   `json:"usage"`
+	Calls            int          `json:"calls,omitempty"`
 	ToolCalls        int          `json:"tool_calls,omitempty"`
 	DurationMS       int64        `json:"duration_ms"`
 	Repaired         bool         `json:"repaired,omitempty"`
@@ -248,6 +249,7 @@ type VerifyResult struct {
 	Evidence         []Evidence   `json:"evidence,omitempty"`
 	Checks           []QuoteCheck `json:"checks,omitempty"`
 	Usage            TokenUsage   `json:"usage"`
+	Calls            int          `json:"calls,omitempty"`
 	DurationMS       int64        `json:"duration_ms"`
 	Repaired         bool         `json:"repaired,omitempty"`
 }
@@ -301,6 +303,7 @@ type Bundle struct {
 	Conflicts   []Conflict    `json:"conflicts,omitempty"`
 	DedupGroups []DedupGroup  `json:"dedup_groups,omitempty"`
 	DedupModel  string        `json:"dedup_model,omitempty"`
+	DedupCalls  int           `json:"dedup_calls,omitempty"`
 	DedupError  string        `json:"dedup_error,omitempty"`
 }
 

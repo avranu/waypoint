@@ -61,23 +61,24 @@ type RunConfig struct {
 	RepoRoot string
 	// WorkDir is where the models run (a confined snapshot of RepoRoot);
 	// evidence is always checked against RepoRoot. Empty means RepoRoot.
-	WorkDir        string
-	RepoSlug       string
-	Models         []ModelSpec
-	Fallback       *ModelSpec
-	Verify         bool
-	VerifyModel    *ModelSpec
-	Dedup          bool
-	NoDedup        bool
-	DedupModel     *ModelSpec
-	DedupThreshold int
-	Parallel       int
-	SliceTimeout   time.Duration
-	BatchTimeout   time.Duration
-	MaxSlices      int
-	BudgetUSD      float64
-	BaseRef        string
-	Now            func() time.Time
+	WorkDir                 string
+	RepoSlug                string
+	Models                  []ModelSpec
+	Fallback                *ModelSpec
+	Verify                  bool
+	VerifyModel             *ModelSpec
+	Dedup                   bool
+	NoDedup                 bool
+	DedupModel              *ModelSpec
+	DedupThreshold          int
+	Parallel                int
+	SliceTimeout            time.Duration
+	BatchTimeout            time.Duration
+	MaxSlices               int
+	BudgetUSD               float64
+	BaseRef                 string
+	ExcludeCitationPrefixes []string
+	Now                     func() time.Time
 }
 
 func (cfg RunConfig) workDir() string {
@@ -607,7 +608,7 @@ func Run(ctx context.Context, cfg RunConfig, manifest Manifest, runner WorkerRun
 		if sr.Status != StatusOK || sr.Output == nil {
 			continue
 		}
-		ApplyLazyCleanCheck(sr, cfg.RepoRoot, diffScope)
+		applyLazyCleanCheckForRun(sr, cfg, diffScope)
 		for _, qc := range sr.CheckedChecks {
 			if qc.FileSHA256 != "" && qc.Evidence.Path != "" {
 				citedHashes[qc.Evidence.Path] = qc.FileSHA256
@@ -618,7 +619,7 @@ func Run(ctx context.Context, cfg RunConfig, manifest Manifest, runner WorkerRun
 			checks := make([]QuoteCheck, 0, len(lc.Evidence))
 			anyVerified := false
 			for _, ev := range lc.Evidence {
-				qc := VerifyEvidence(cfg.RepoRoot, ev)
+				qc := verifyEvidenceForRun(cfg, ev)
 				if qc.Status == QuoteVerified {
 					anyVerified = true
 					qc.DiffScope = diffScope.Tag(qc.Evidence.Path, qc.MatchedStart, qc.MatchedEnd)
@@ -742,6 +743,7 @@ func Run(ctx context.Context, cfg RunConfig, manifest Manifest, runner WorkerRun
 
 	var dedupGroups []DedupGroup
 	var dedupModel string
+	var dedupCalls int
 	var dedupErr string
 	var dedupUsage TokenUsage
 
@@ -751,9 +753,12 @@ func Run(ctx context.Context, cfg RunConfig, manifest Manifest, runner WorkerRun
 		if cfg.DedupModel != nil {
 			dModel = *cfg.DedupModel
 		}
-		groups, usedModel, u, err := runDedupTask(batchCtx, bs, cfg, surviving, dModel, runner)
+		groups, usedModel, calls, u, err := runDedupTask(batchCtx, bs, cfg, surviving, dModel, runner)
 		dedupUsage = u
-		dedupModel = usedModel
+		dedupCalls = calls
+		if calls > 0 {
+			dedupModel = usedModel
+		}
 		if err != nil {
 			dedupErr = err.Error()
 		} else {
@@ -763,7 +768,7 @@ func Run(ctx context.Context, cfg RunConfig, manifest Manifest, runner WorkerRun
 
 	// Aggregate total usage and partial status.
 	var totalUsage TokenUsage
-	partial := ctx.Err() != nil || batchCtx.Err() != nil
+	partial := ctx.Err() != nil || batchCtx.Err() != nil || dedupErr != ""
 	for _, sr := range results {
 		totalUsage.Add(sr.Usage)
 		if sr.Status != StatusOK {
@@ -773,6 +778,9 @@ func Run(ctx context.Context, cfg RunConfig, manifest Manifest, runner WorkerRun
 	for _, cl := range claims {
 		if cl.Verify != nil {
 			totalUsage.Add(cl.Verify.Usage)
+			if cl.Verify.Status != "" && cl.Verify.Status != StatusOK {
+				partial = true
+			}
 		}
 	}
 	totalUsage.Add(dedupUsage)
@@ -804,6 +812,7 @@ func Run(ctx context.Context, cfg RunConfig, manifest Manifest, runner WorkerRun
 		Conflicts:   conflicts,
 		DedupGroups: dedupGroups,
 		DedupModel:  dedupModel,
+		DedupCalls:  dedupCalls,
 		DedupError:  dedupErr,
 	}
 
@@ -834,7 +843,7 @@ func runLeafTask(ctx context.Context, bs *batchState, cfg RunConfig, goal string
 	prompt := BuildLeafPrompt(goal, s)
 	schema := CompactSchema(LeafSchemaJSON)
 
-	resp, usedModel, fallbackFrom, repaired, status, errMsg := runWithResilience(
+	resp, usedModel, fallbackFrom, repaired, calls, status, errMsg := runWithResilience(
 		ctx, bs, cfg, "leaf", s.ID, primary, prompt, schema, runner,
 		func(raw []byte) error {
 			_, err := ValidateLeafOutput(raw)
@@ -844,6 +853,7 @@ func runLeafTask(ctx context.Context, bs *batchState, cfg RunConfig, goal string
 	sr.Model = usedModel.Canonical()
 	sr.FallbackFrom = fallbackFrom
 	sr.Repaired = repaired
+	sr.Calls = calls
 	sr.Usage = resp.Usage
 	sr.ToolCalls = resp.ToolCalls
 	sr.RawText = resp.RawText
@@ -891,7 +901,7 @@ func runVerifyTask(ctx context.Context, bs *batchState, cfg RunConfig, cl ClaimR
 	prompt := BuildVerifyPrompt(cl)
 	schema := CompactSchema(VerifySchemaJSON)
 
-	resp, usedModel, fallbackFrom, repaired, status, errMsg := runWithResilience(
+	resp, usedModel, fallbackFrom, repaired, calls, status, errMsg := runWithResilience(
 		ctx, bs, cfg, "verify", cl.ID, primary, prompt, schema, runner,
 		func(raw []byte) error {
 			_, err := ValidateVerifyOutput(raw)
@@ -901,6 +911,7 @@ func runVerifyTask(ctx context.Context, bs *batchState, cfg RunConfig, cl ClaimR
 	vr.Model = usedModel.Canonical()
 	vr.FallbackFrom = fallbackFrom
 	vr.Repaired = repaired
+	vr.Calls = calls
 	vr.Usage = resp.Usage
 	vr.DurationMS = time.Since(t0).Milliseconds()
 
@@ -923,7 +934,7 @@ func runVerifyTask(ctx context.Context, bs *batchState, cfg RunConfig, cl ClaimR
 	vr.Checks = make([]QuoteCheck, 0, len(out.Evidence))
 	verifiedCount := 0
 	for _, ev := range out.Evidence {
-		qc := VerifyEvidence(cfg.RepoRoot, ev)
+		qc := verifyEvidenceForRun(cfg, ev)
 		if qc.Status == QuoteVerified {
 			verifiedCount++
 			qc.DiffScope = scope.Tag(qc.Evidence.Path, qc.MatchedStart, qc.MatchedEnd)
@@ -943,11 +954,11 @@ func runVerifyTask(ctx context.Context, bs *batchState, cfg RunConfig, cl ClaimR
 	return vr
 }
 
-func runDedupTask(ctx context.Context, bs *batchState, cfg RunConfig, surviving []ClaimRecord, primary ModelSpec, runner WorkerRunner) ([]DedupGroup, string, TokenUsage, error) {
+func runDedupTask(ctx context.Context, bs *batchState, cfg RunConfig, surviving []ClaimRecord, primary ModelSpec, runner WorkerRunner) ([]DedupGroup, string, int, TokenUsage, error) {
 	prompt := BuildDedupPrompt(surviving)
 	schema := CompactSchema(DedupSchemaJSON)
 
-	resp, usedModel, _, _, status, errMsg := runWithResilience(
+	resp, usedModel, _, _, calls, status, errMsg := runWithResilience(
 		ctx, bs, cfg, "dedup", "dedup", primary, prompt, schema, runner,
 		func(raw []byte) error {
 			_, err := ValidateDedupOutput(raw)
@@ -955,13 +966,13 @@ func runDedupTask(ctx context.Context, bs *batchState, cfg RunConfig, surviving 
 		},
 	)
 	if status != StatusOK {
-		return nil, usedModel.Canonical(), resp.Usage, fmt.Errorf("dedup %s: %s", status, errMsg)
+		return nil, usedModel.Canonical(), calls, resp.Usage, fmt.Errorf("dedup %s: %s", status, errMsg)
 	}
 	out, err := ValidateDedupOutput(extractCandidateJSON(resp))
 	if err != nil {
-		return nil, usedModel.Canonical(), resp.Usage, err
+		return nil, usedModel.Canonical(), calls, resp.Usage, err
 	}
-	return out.Groups, usedModel.Canonical(), resp.Usage, nil
+	return out.Groups, usedModel.Canonical(), calls, resp.Usage, nil
 }
 
 // runWithResilience handles circuit-breaker model selection, budget checks,
@@ -976,10 +987,10 @@ func runWithResilience(
 	prompt, schema string,
 	runner WorkerRunner,
 	validate func([]byte) error,
-) (resp WorkerResponse, usedModel ModelSpec, fallbackFrom string, repaired bool, status string, errMsg string) {
+) (resp WorkerResponse, usedModel ModelSpec, fallbackFrom string, repaired bool, calls int, status string, errMsg string) {
 	active, fbFrom, ok := bs.chooseModel(primary)
 	if !ok {
-		return WorkerResponse{}, primary, "", false, StatusRateLimited, fmt.Sprintf("model %s rate-limited earlier in batch", primary.Canonical())
+		return WorkerResponse{}, primary, "", false, 0, StatusRateLimited, fmt.Sprintf("model %s rate-limited earlier in batch", primary.Canonical())
 	}
 	usedModel = active
 	fallbackFrom = fbFrom
@@ -1025,6 +1036,9 @@ func runWithResilience(
 			Timeout:      cfg.SliceTimeout,
 			MaxBudgetUSD: share,
 		})
+		if !r.NotStarted {
+			calls++
+		}
 		kind := classifySpend(r, err)
 		measured = kind == spendMeasured
 		r.Usage, actualCost = bs.charge(kind, r.Usage, p, share)
@@ -1060,7 +1074,7 @@ func runWithResilience(
 	if st != StatusOK {
 		r.Usage = totalUsage
 		r.ToolCalls = totalToolCalls
-		return r, usedModel, fallbackFrom, false, st, invokeFailure(st, err, usedModel, cfg.BudgetUSD)
+		return r, usedModel, fallbackFrom, false, calls, st, invokeFailure(st, err, usedModel, cfg.BudgetUSD)
 	}
 
 	// Validate structured JSON output strictly; perform at most 1 repair retry.
@@ -1078,17 +1092,17 @@ func runWithResilience(
 		rr.ToolCalls = totalToolCalls
 		if rst != StatusOK {
 			msg := fmt.Sprintf("schema validation failed (%v); repair failed: %s", verr, invokeFailure(rst, rerr, usedModel, cfg.BudgetUSD))
-			return rr, usedModel, fallbackFrom, false, StatusSchemaError, msg
+			return rr, usedModel, fallbackFrom, false, calls, StatusSchemaError, msg
 		}
 		if verr2 := validate(extractCandidateJSON(rr)); verr2 != nil {
-			return rr, usedModel, fallbackFrom, false, StatusSchemaError, fmt.Sprintf("schema validation failed after repair: %v", verr2)
+			return rr, usedModel, fallbackFrom, false, calls, StatusSchemaError, fmt.Sprintf("schema validation failed after repair: %v", verr2)
 		}
-		return rr, usedModel, fallbackFrom, true, StatusOK, ""
+		return rr, usedModel, fallbackFrom, true, calls, StatusOK, ""
 	}
 
 	r.Usage = totalUsage
 	r.ToolCalls = totalToolCalls
-	return r, usedModel, fallbackFrom, false, StatusOK, ""
+	return r, usedModel, fallbackFrom, false, calls, StatusOK, ""
 }
 
 // invokeFailure says why an invoke ended with status st. A runner may report

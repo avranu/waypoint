@@ -704,10 +704,11 @@ func checkScoutConfinement(models []scout.ModelSpec, confine bool) error {
 // cliScoutRunner executes scout WorkerRequests using Waypoint's existing
 // read-only CLI drivers from runner_drivers.go.
 type cliScoutRunner struct {
-	c       *cli
-	confine bool
-	prices  []burnPrice
-	proc    *runnerProc
+	c          *cli
+	confine    bool
+	prices     []burnPrice
+	proc       *runnerProc
+	onActivity func()
 }
 
 func newCLIScoutRunner(c *cli, confine bool) *cliScoutRunner {
@@ -716,6 +717,24 @@ func newCLIScoutRunner(c *cli, confine bool) *cliScoutRunner {
 		confine: confine,
 		prices:  c.loadBurnPrices(false),
 		proc:    &runnerProc{c: c},
+	}
+}
+
+func newRunnerScoutWorker(p *runnerProc, confine bool, onActivity func()) *cliScoutRunner {
+	var prices []burnPrice
+	if p != nil && p.c != nil {
+		prices = p.c.loadBurnPrices(false)
+	}
+	proc := p
+	if proc == nil {
+		proc = &runnerProc{}
+	}
+	return &cliScoutRunner{
+		c:          proc.c,
+		confine:    confine,
+		prices:     prices,
+		proc:       proc,
+		onActivity: onActivity,
 	}
 }
 
@@ -788,11 +807,19 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 		cmd.Stdin = strings.NewReader(drv.stdin)
 	}
 
+	if r.onActivity != nil {
+		r.onActivity()
+		defer r.onActivity()
+	}
+
 	sink := newLogSink()
 	var stdout bytes.Buffer
 	var stderrTail tailBuffer
 	if drv.isStream {
-		lw := &lineWriter{fn: func(l []byte) { drv.line(l, sink) }}
+		lw := &lineWriter{
+			fn:         func(l []byte) { drv.line(l, sink) },
+			onActivity: r.onActivity,
+		}
 		cmd.Stdout = lw
 		defer lw.flush()
 	} else {

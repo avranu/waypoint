@@ -319,6 +319,31 @@ type AgentJob struct {
 	// Helpers, for an audit: the Haiku checks the runner runs around its
 	// model in the same checkout (WP-1320, review_helpers.go); nil: none.
 	Helpers *AuditHelpers `json:"helpers,omitempty"`
+	// Scout, for a runner-executed adversarial audit: runs the deterministic
+	// wp scout Haiku fan-out + evidence verification pipeline before the
+	// synthesizing reviewer runs (WP-2400, PL30); nil: none.
+	Scout *AuditScout `json:"scout,omitempty"`
+}
+
+// AuditScout configures the runner's wp scout deterministic fan-out and
+// independent verification pass before a synthesizing reviewer runs (WP-2400).
+type AuditScout struct {
+	Models         []string `json:"models,omitempty"`
+	Verify         bool     `json:"verify,omitempty"`
+	VerifyModel    string   `json:"verify_model,omitempty"`
+	Fallback       string   `json:"fallback,omitempty"`
+	Dedup          bool     `json:"dedup,omitempty"`
+	DedupThreshold int      `json:"dedup_threshold,omitempty"`
+	MaxSlices      int      `json:"max_slices,omitempty"`
+	BudgetUSD      float64  `json:"budget_usd,omitempty"`
+	TimeoutSecs    int      `json:"timeout_secs,omitempty"`
+	Instructions   string   `json:"instructions,omitempty"`
+	Focus          []string `json:"focus,omitempty"`
+	Context        string   `json:"context,omitempty"`
+	// ReuseBundleID names a completed scout bundle from an earlier attempt of
+	// this audit so a retry/fallback reuses it at $0 cost instead of re-running
+	// Haiku fan-out (WP-2400).
+	ReuseBundleID string `json:"reuse_bundle_id,omitempty"`
 }
 
 // AuditHelpers are the Haiku checks around an audit's model: Panel, checks

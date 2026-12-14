@@ -1,0 +1,256 @@
+package core
+
+import (
+	"math"
+	"testing"
+)
+
+func TestAuditJobAttachesScoutForRunnerCLIAndSkipsGatewayAndNonAdversarial(t *testing.T) {
+	repo := &stepRepo{Forge: &Forge{BaseURL: "https://git.example.com"}, Repo: "robin/app"}
+
+	sonnet := AgentModel{CLI: "claude", Model: "sonnet"}
+	a := &CodeAudit{
+		Ref:          "feature",
+		Base:         "main",
+		Instructions: "Check token revocation and race conditions.",
+		Focus:        []string{"security"},
+		Helpers:      &AuditHelpers{Context: "Task WP-2400: wire scout"},
+		roundContext: "Fallback round context",
+	}
+
+	job := auditJob(a, repo, sonnet)
+	if job.Scout == nil {
+		t.Fatal("expected claude/sonnet adversarial audit job to carry Scout config")
+	}
+	if job.Scout.Instructions != "Check token revocation and race conditions." {
+		t.Fatalf("Scout.Instructions = %q", job.Scout.Instructions)
+	}
+	if len(job.Scout.Models) != 1 || job.Scout.Models[0] != "claude/haiku" || !job.Scout.Verify || !job.Scout.Dedup {
+		t.Fatalf("unexpected Scout config: %+v", job.Scout)
+	}
+	if job.Scout.Context != "Task WP-2400: wire scout" || len(job.Scout.Focus) != 1 || job.Scout.Focus[0] != "security" {
+		t.Fatalf("unexpected Scout context/focus: %+v", job.Scout)
+	}
+	if job.Scout.extraTimeout() != auditScoutTimeoutSecs {
+		t.Fatalf("extraTimeout = %d, want %d", job.Scout.extraTimeout(), auditScoutTimeoutSecs)
+	}
+
+	// Review-round audits on runner CLIs also get Scout.
+	rev := *a
+	rev.Purpose = AuditReview
+	if auditJob(&rev, repo, sonnet).Scout == nil {
+		t.Fatal("expected AuditReview claude/sonnet job to carry Scout config")
+	}
+
+	// Gateway, cheap Haiku reviewer, and non-adversarial helper audits do not get Scout.
+	if auditJob(a, repo, AgentModel{CLI: GatewayCLI, Model: "audit"}).Scout != nil {
+		t.Fatal("gateway audit should not attach runner Scout")
+	}
+	if auditJob(a, repo, AgentModel{CLI: "claude", Model: "haiku"}).Scout != nil {
+		t.Fatal("haiku reviewer should not fan out Haiku scout")
+	}
+	for _, purpose := range []string{AuditFootprint, AuditCheck, AuditObjective, AuditStageReview} {
+		other := *a
+		other.Purpose = purpose
+		if auditJob(&other, repo, sonnet).Scout != nil {
+			t.Errorf("purpose %q should not attach runner Scout", purpose)
+		}
+	}
+}
+
+func TestAuditScoutTelemetryPersistedAndSanitized(t *testing.T) {
+	ae := newAgentEnv(t)
+
+	// Request a claude/sonnet audit and verify the enqueued job carries Scout.
+	a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+		Project:      ae.p.Key,
+		Instructions: "Check auth boundaries.",
+		Models:       []string{"claude/sonnet"},
+		Via:          "cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.work()
+	claim := ae.take()
+	in := agentJobOf(t, claim)
+	if in.Scout == nil || !in.Scout.Verify {
+		t.Fatalf("enqueued claude/sonnet audit job missing Scout: %+v", in.Scout)
+	}
+
+	res := map[string]any{
+		"answer": "(structured)",
+		"structured": map[string]any{
+			"summary": "Confirmed one auth bug from scout brief.",
+			"findings": []any{
+				map[string]any{
+					"title":    "Missing role check",
+					"path":     "internal/api/admin.go",
+					"line":     42,
+					"severity": "high",
+					"problem":  "Handler skips admin check.",
+					"confirm":  "Call endpoint as viewer.",
+				},
+			},
+		},
+		"tokens": map[string]any{"input": 3200, "output": 450, "cost_usd": 0.016},
+		"scout": map[string]any{
+			"bundle_id":         "20261214-120000-abc123",
+			"status":            "done",
+			"models":            []string{"claude/haiku"},
+			"verify_model":      "opencode/deepseek-v4.1-flash-free",
+			"agents_ran":        11,
+			"slices_total":      8,
+			"slices_ok":         8,
+			"slices_clean":      6,
+			"slices_finding":    2,
+			"claims_total":      3,
+			"quotes_verified":   14,
+			"quotes_total":      15,
+			"verified_findings": 1,
+			"verify_confirmed":  1,
+			"verify_contested":  1,
+			"unverified_claims": 1,
+			"duration_ms":       47000,
+			"input_tokens":      22000,
+			"output_tokens":     3400,
+			"cache_read_tokens": 95000,
+			"cost_usd":          0.0412,
+		},
+	}
+	ae.finish(claim.ID, "done", res, "")
+
+	got := ae.audit(a.ID)
+	if got.Status != AuditDone || got.Scout == nil {
+		t.Fatalf("audit = %s scout = %+v", got.Status, got.Scout)
+	}
+	if got.Scout.BundleID != "20261214-120000-abc123" || got.Scout.Status != "done" ||
+		got.Scout.AgentsRan != 11 || got.Scout.SlicesOK != 8 || got.Scout.SlicesTotal != 8 ||
+		got.Scout.VerifiedFindings != 1 || got.Scout.VerifyConfirmed != 1 || got.Scout.VerifyContested != 1 ||
+		got.Scout.QuotesVerified != 14 || got.Scout.QuotesTotal != 15 ||
+		got.Scout.VerifyModel != "opencode/deepseek-v4.1-flash-free" ||
+		got.Scout.InputTokens != 22000 || got.Scout.OutputTokens != 3400 || got.Scout.CacheReadTokens != 95000 ||
+		got.Scout.CostUSD < 0.0411 || got.Scout.CostUSD > 0.0413 {
+		t.Fatalf("persisted Scout telemetry mismatch: %+v", got.Scout)
+	}
+
+	// Sanitization: bogus status is dropped; negative/NaN values are clamped.
+	if scoutTelemetryOf(map[string]any{"scout": map[string]any{"status": "bogus"}}) != nil {
+		t.Fatal("expected unknown status to be dropped")
+	}
+	sanitized := scoutTelemetryOf(map[string]any{"scout": map[string]any{
+		"status":       "partial",
+		"agents_ran":   -5,
+		"cost_usd":     -2.5,
+		"input_tokens": -100,
+	}})
+	if sanitized == nil || sanitized.AgentsRan != 0 || sanitized.CostUSD != 0 || sanitized.InputTokens != 0 {
+		t.Fatalf("sanitized = %+v", sanitized)
+	}
+	if sanitizedNaN := scoutTelemetryOf(map[string]any{"scout": map[string]any{"status": "done", "cost_usd": math.NaN()}}); sanitizedNaN != nil {
+		// json.Marshal fails on NaN, returning nil safely.
+		t.Fatalf("expected NaN payload to fail cleanly, got %+v", sanitizedNaN)
+	}
+}
+
+// Proves that when attempt 1 (claude/sonnet) runs scout and then fails/falls
+// back to attempt 2 (claude/haiku without scout, or another CLI reusing the
+// bundle), attempt 1's scout telemetry and spend are persisted across requeue
+// and never overwritten with nil, and a CLI retry gets ReuseBundleID (WP-2400).
+func TestAuditScoutTelemetrySurvivesFallbackAndSetsReuseBundleID(t *testing.T) {
+	ae := newAgentEnv(t)
+
+	// Chain: claude/sonnet -> claude/haiku (no scout on haiku).
+	a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+		Project:      ae.p.Key,
+		Instructions: "Audit fallback preservation.",
+		Models:       []string{"claude/sonnet", "claude/haiku"},
+		Via:          "cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.work()
+	claim1 := ae.take()
+	// Attempt 1 runs scout, then Sonnet hits a usage limit and fails.
+	ae.finish(claim1.ID, "failed", map[string]any{
+		"scout": map[string]any{
+			"bundle_id":         "20261214-180000-keepme",
+			"status":            "done",
+			"models":            []string{"claude/haiku"},
+			"agents_ran":        7,
+			"slices_total":      5,
+			"slices_ok":         5,
+			"verified_findings": 2,
+			"verify_confirmed":  2,
+			"cost_usd":          0.031,
+		},
+	}, "hit your usage limit")
+
+	// Attempt 2 (claude/haiku) runs without scout and succeeds.
+	ae.work()
+	claim2 := ae.take()
+	in2 := agentJobOf(t, claim2)
+	if in2.Scout != nil {
+		t.Fatalf("haiku fallback should not attach Scout: %+v", in2.Scout)
+	}
+	ae.finish(claim2.ID, "done", map[string]any{
+		"answer":     "(structured)",
+		"structured": map[string]any{"summary": "Haiku fallback answered.", "findings": []any{}},
+	}, "")
+
+	got := ae.audit(a.ID)
+	if got.Status != AuditDone || got.Scout == nil {
+		t.Fatalf("expected attempt 1 scout telemetry preserved after fallback; status=%s scout=%+v", got.Status, got.Scout)
+	}
+	if got.Scout.BundleID != "20261214-180000-keepme" || got.Scout.AgentsRan != 7 || got.Scout.CostUSD < 0.0309 {
+		t.Fatalf("lost attempt 1 scout telemetry: %+v", got.Scout)
+	}
+
+	// Chain: claude/sonnet -> claude/opus: retry must pass ReuseBundleID instead of paying again.
+	a2, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+		Project:      ae.p.Key,
+		Instructions: "Audit reuse bundle.",
+		Models:       []string{"claude/sonnet", "claude/opus"},
+		Via:          "cli",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.work()
+	c1 := ae.take()
+	ae.finish(c1.ID, "failed", map[string]any{
+		"scout": map[string]any{
+			"bundle_id":         "20261214-180100-reuse1",
+			"status":            "done",
+			"models":            []string{"claude/haiku"},
+			"agents_ran":        6,
+			"slices_total":      5,
+			"slices_ok":         5,
+			"verified_findings": 1,
+			"verify_confirmed":  1,
+			"cost_usd":          0.025,
+		},
+	}, "hit your usage limit")
+
+	ae.work()
+	c2 := ae.take()
+	inReuse := agentJobOf(t, c2)
+	if inReuse.Scout == nil || inReuse.Scout.ReuseBundleID != "20261214-180100-reuse1" {
+		t.Fatalf("expected fallback attempt to set ReuseBundleID, got %+v", inReuse.Scout)
+	}
+	// Attempt 2 reports Reused: true and succeeds; original telemetry must stay intact.
+	ae.finish(c2.ID, "done", map[string]any{
+		"answer":     "(structured)",
+		"structured": map[string]any{"summary": "Opus answered with reused bundle.", "findings": []any{}},
+		"scout": map[string]any{
+			"bundle_id": "20261214-180100-reuse1",
+			"status":    "done",
+			"reused":    true,
+		},
+	}, "")
+	got2 := ae.audit(a2.ID)
+	if got2.Status != AuditDone || got2.Scout == nil || got2.Scout.AgentsRan != 6 || got2.Scout.CostUSD < 0.0249 {
+		t.Fatalf("expected original scout telemetry preserved on reused attempt: %+v", got2.Scout)
+	}
+}

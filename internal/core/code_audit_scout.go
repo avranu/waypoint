@@ -1,0 +1,207 @@
+package core
+
+import (
+	"encoding/json"
+	"math"
+	"slices"
+	"strings"
+)
+
+const (
+	// auditScoutTimeoutSecs reserves up to 6 minutes on top of auditTimeout for
+	// the runner's deterministic wp scout fan-out + verification pass (WP-2400).
+	auditScoutTimeoutSecs    = 360
+	auditScoutMaxSlices      = 10
+	auditScoutBudgetUSD      = 1.00
+	auditScoutDedupThreshold = 6
+)
+
+// AuditScoutTelemetry records what the runner's wp scout fan-out and
+// independent evidence-verification pass ran for an audit (WP-2400, PL30).
+type AuditScoutTelemetry struct {
+	BundleID           string   `json:"bundle_id,omitempty"`
+	Status             string   `json:"status"` // done, partial, failed, skipped
+	Error              string   `json:"error,omitempty"`
+	Models             []string `json:"models,omitempty"`
+	VerifyModel        string   `json:"verify_model,omitempty"`
+	AgentsRan          int      `json:"agents_ran"`
+	SlicesTotal        int      `json:"slices_total"`
+	SlicesOK           int      `json:"slices_ok"`
+	SlicesClean        int      `json:"slices_clean,omitempty"`
+	SlicesFinding      int      `json:"slices_finding,omitempty"`
+	SlicesUnverified   int      `json:"slices_unverified,omitempty"`
+	SlicesFailed       int      `json:"slices_failed,omitempty"`
+	ClaimsTotal        int      `json:"claims_total,omitempty"`
+	QuotesVerified     int      `json:"quotes_verified,omitempty"`
+	QuotesTotal        int      `json:"quotes_total,omitempty"`
+	VerifiedFindings   int      `json:"verified_findings"`
+	VerifyConfirmed    int      `json:"verify_confirmed"`
+	VerifyContested    int      `json:"verify_contested"`
+	VerifyInconclusive int      `json:"verify_inconclusive,omitempty"`
+	VerifyFailed       int      `json:"verify_failed,omitempty"`
+	UnverifiedClaims   int      `json:"unverified_claims,omitempty"`
+	Conflicts          int      `json:"conflicts,omitempty"`
+	DedupGroups        int      `json:"dedup_groups,omitempty"`
+	DurationMS         int64    `json:"duration_ms,omitempty"`
+	InputTokens        int64    `json:"input_tokens,omitempty"`
+	OutputTokens       int64    `json:"output_tokens,omitempty"`
+	CacheReadTokens    int64    `json:"cache_read_tokens,omitempty"`
+	CostUSD            float64  `json:"cost_usd,omitempty"`
+	BudgetEstimateUSD  float64  `json:"budget_estimate_usd,omitempty"`
+	Estimated          bool     `json:"estimated,omitempty"`
+	Unpriced           bool     `json:"unpriced,omitempty"`
+	Unmeasured         bool     `json:"unmeasured,omitempty"`
+	Reused             bool     `json:"reused,omitempty"`
+}
+
+var scoutTelemetryStatuses = []string{"done", "partial", "failed", "skipped"}
+
+// auditScoutFor returns the runner scout configuration for an adversarial
+// code audit executed by a local CLI reviewer (e.g. claude/sonnet). Gateway
+// audits, non-adversarial helper audits (footprint, check, objective, stage),
+// and audits already targeting a cheap Haiku reviewer return nil.
+func auditScoutFor(a *CodeAudit, m AgentModel) *AuditScout {
+	if a == nil || m.CLI == "" || m.CLI == GatewayCLI {
+		return nil
+	}
+	if a.Purpose != "" && a.Purpose != AuditReview {
+		return nil
+	}
+	if isCheapAuditReviewer(m) {
+		return nil
+	}
+	sc := &AuditScout{
+		Models:         []string{helperCLI + "/" + helperModel},
+		Verify:         true,
+		Dedup:          true,
+		DedupThreshold: auditScoutDedupThreshold,
+		MaxSlices:      auditScoutMaxSlices,
+		BudgetUSD:      auditScoutBudgetUSD,
+		TimeoutSecs:    auditScoutTimeoutSecs,
+		Instructions:   clipText(strings.TrimSpace(a.Instructions), 1200),
+		Focus:          slices.Clone(a.Focus),
+	}
+	if a.Scout != nil && a.Scout.BundleID != "" && (a.Scout.Status == "done" || a.Scout.Status == "partial") && a.Scout.SlicesOK > 0 {
+		sc.ReuseBundleID = a.Scout.BundleID
+	}
+	var ctxText string
+	if a.Helpers != nil && strings.TrimSpace(a.Helpers.Context) != "" {
+		ctxText = strings.TrimSpace(a.Helpers.Context)
+	} else if strings.TrimSpace(a.roundContext) != "" {
+		ctxText = strings.TrimSpace(a.roundContext)
+	}
+	if ctxText != "" {
+		sc.Context = clipText(ctxText, 4000)
+	}
+	return sc
+}
+
+func isCheapAuditReviewer(m AgentModel) bool {
+	if m.CLI != "claude" {
+		return false
+	}
+	return strings.Contains(strings.ToLower(strings.TrimSpace(m.Model)), "haiku")
+}
+
+func (sc *AuditScout) extraTimeout() int {
+	if sc == nil {
+		return 0
+	}
+	if sc.TimeoutSecs <= 0 {
+		return auditScoutTimeoutSecs
+	}
+	return min(sc.TimeoutSecs, auditScoutTimeoutSecs)
+}
+
+// scoutTelemetryOf validates and sanitizes the "scout" telemetry object
+// reported by a runner job result. Unknown statuses or malformed payloads
+// return nil so untrusted runner data cannot corrupt audit records.
+func scoutTelemetryOf(result map[string]any) *AuditScoutTelemetry {
+	raw, ok := result["scout"]
+	if !ok || raw == nil {
+		return nil
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return nil
+	}
+	var t AuditScoutTelemetry
+	if json.Unmarshal(b, &t) != nil {
+		return nil
+	}
+	t.Status = strings.ToLower(strings.TrimSpace(t.Status))
+	if !slices.Contains(scoutTelemetryStatuses, t.Status) {
+		return nil
+	}
+	t.BundleID = excerpt(strings.TrimSpace(t.BundleID), 80)
+	t.Error = excerpt(strings.TrimSpace(t.Error), 500)
+	t.VerifyModel = excerpt(strings.TrimSpace(t.VerifyModel), 120)
+	if len(t.Models) > 8 {
+		t.Models = t.Models[:8]
+	}
+	var cleanModels []string
+	for _, m := range t.Models {
+		if m = excerpt(strings.TrimSpace(m), 80); m != "" {
+			cleanModels = append(cleanModels, m)
+		}
+	}
+	t.Models = cleanModels
+	t.AgentsRan = max(t.AgentsRan, 0)
+	t.SlicesTotal = max(t.SlicesTotal, 0)
+	t.SlicesOK = max(t.SlicesOK, 0)
+	t.SlicesClean = max(t.SlicesClean, 0)
+	t.SlicesFinding = max(t.SlicesFinding, 0)
+	t.SlicesUnverified = max(t.SlicesUnverified, 0)
+	t.SlicesFailed = max(t.SlicesFailed, 0)
+	t.ClaimsTotal = max(t.ClaimsTotal, 0)
+	t.QuotesVerified = max(t.QuotesVerified, 0)
+	t.QuotesTotal = max(t.QuotesTotal, 0)
+	t.VerifiedFindings = max(t.VerifiedFindings, 0)
+	t.VerifyConfirmed = max(t.VerifyConfirmed, 0)
+	t.VerifyContested = max(t.VerifyContested, 0)
+	t.VerifyInconclusive = max(t.VerifyInconclusive, 0)
+	t.VerifyFailed = max(t.VerifyFailed, 0)
+	t.UnverifiedClaims = max(t.UnverifiedClaims, 0)
+	t.Conflicts = max(t.Conflicts, 0)
+	t.DedupGroups = max(t.DedupGroups, 0)
+	t.DurationMS = max(t.DurationMS, 0)
+	t.InputTokens = max(t.InputTokens, 0)
+	t.OutputTokens = max(t.OutputTokens, 0)
+	t.CacheReadTokens = max(t.CacheReadTokens, 0)
+	if math.IsNaN(t.CostUSD) || math.IsInf(t.CostUSD, 0) || t.CostUSD < 0 {
+		t.CostUSD = 0
+	}
+	if math.IsNaN(t.BudgetEstimateUSD) || math.IsInf(t.BudgetEstimateUSD, 0) || t.BudgetEstimateUSD < 0 {
+		t.BudgetEstimateUSD = 0
+	}
+	return &t
+}
+
+// mergeScoutTelemetry preserves earlier attempt scout telemetry when a later
+// fallback or retry attempt runs without scout, reuses an earlier bundle, or
+// skips scout after an earlier attempt already paid for one.
+func mergeScoutTelemetry(prev, cur *AuditScoutTelemetry) *AuditScoutTelemetry {
+	if cur == nil {
+		return prev
+	}
+	if prev != nil {
+		if cur.Reused {
+			return prev
+		}
+		if prev.AgentsRan > 0 && cur.AgentsRan == 0 && (cur.Status == "skipped" || cur.Status == "failed") {
+			return prev
+		}
+	}
+	return cur
+}
+
+func scoutJSON(t *AuditScoutTelemetry) string {
+	if t == nil {
+		return ""
+	}
+	b, err := json.Marshal(t)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}

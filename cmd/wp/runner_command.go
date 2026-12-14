@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 // The shapes of the jobs a server sends (internal/core/contracts.go); the
@@ -89,6 +91,10 @@ type agentJob struct {
 	// Helpers, for an audit: the Haiku checks run around its model in the
 	// same checkout (runner_helpers.go, WP-1320).
 	Helpers *auditHelpers `json:"helpers,omitempty"`
+	// Scout, for a runner-executed adversarial audit: runs the deterministic
+	// wp scout fan-out and verification pass before the synthesizing reviewer
+	// (runner_scout.go, WP-2400).
+	Scout *core.AuditScout `json:"scout,omitempty"`
 	// WorkTimeout (seconds) is how long the agent may work, not counting
 	// the time its commands wait for a machine-wide slot; the claim's
 	// timeout limits the whole run. 0: no separate limit (WP-1618).

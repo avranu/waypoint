@@ -116,19 +116,21 @@ type auditView struct {
 	Shown int `json:"shown"`
 	all   bool
 	// HelperRuns: the Haiku checks around the model (core.AuditHelperRun).
-	HelperRuns  []core.AuditHelperRun `json:"helper_runs"`
-	FromSHA     string                `json:"from_sha"`
-	ToSHA       string                `json:"to_sha"`
-	CommitCount *int                  `json:"commit_count"`
-	FollowUpOf  string                `json:"follow_up_of"` // the earlier audited head this read the change since (WP-1938)
-	Purpose     string                `json:"purpose"`      // footprint: the drift guard's check (WP-440)
-	Models      []string              `json:"models"`
-	Weakest     string                `json:"weakest"` // the gateway's quality bar (WP-916)
-	Fix         bool                  `json:"fix"`
-	Status      string                `json:"status"`
-	Slot        int                   `json:"slot"`
-	JobID       *int64                `json:"job_id"`
-	JobState    string                `json:"job_state"`
+	HelperRuns []core.AuditHelperRun `json:"helper_runs"`
+	// Scout: telemetry from the runner's wp scout fan-out and verification pass.
+	Scout       *core.AuditScoutTelemetry `json:"scout,omitempty"`
+	FromSHA     string                    `json:"from_sha"`
+	ToSHA       string                    `json:"to_sha"`
+	CommitCount *int                      `json:"commit_count"`
+	FollowUpOf  string                    `json:"follow_up_of"` // the earlier audited head this read the change since (WP-1938)
+	Purpose     string                    `json:"purpose"`      // footprint: the drift guard's check (WP-440)
+	Models      []string                  `json:"models"`
+	Weakest     string                    `json:"weakest"` // the gateway's quality bar (WP-916)
+	Fix         bool                      `json:"fix"`
+	Status      string                    `json:"status"`
+	Slot        int                       `json:"slot"`
+	JobID       *int64                    `json:"job_id"`
+	JobState    string                    `json:"job_state"`
 	Attempts    []struct {
 		Model   string `json:"model"`
 		Round   int    `json:"round"`
@@ -332,6 +334,9 @@ func (a *auditView) text() string {
 	if a.Weakest != "" {
 		fmt.Fprintf(&s, "  Bar: no model the gateway rates below %s for audits\n", a.Weakest)
 	}
+	if sc := a.scoutLine(); sc != "" {
+		fmt.Fprintf(&s, "  Scout: %s\n", sc)
+	}
 	if a.Summary != "" {
 		fmt.Fprintf(&s, "  Summary: %s\n", a.Summary)
 	}
@@ -471,6 +476,93 @@ func (a *auditView) unansweredPanel() string {
 		}
 	}
 	return b.String()
+}
+
+// scoutLine formats the runner's wp scout telemetry into a compact transparent
+// summary line for `wp audit show` (WP-2400).
+func (a *auditView) scoutLine() string {
+	sc := a.Scout
+	if sc == nil {
+		return ""
+	}
+	if sc.Status == "skipped" || (sc.Status == "failed" && sc.AgentsRan == 0) {
+		if sc.Error != "" {
+			return sc.Status + " — " + sc.Error
+		}
+		return sc.Status
+	}
+	var parts []string
+
+	agentPart := fmt.Sprintf("%d agent%s", sc.AgentsRan, plural(sc.AgentsRan))
+	if sc.SlicesTotal > 0 {
+		unit := "slices"
+		if len(sc.Models) > 1 {
+			unit = "runs"
+		}
+		detail := fmt.Sprintf("%d/%d %s", sc.SlicesOK, sc.SlicesTotal, unit)
+		if len(sc.Models) > 0 {
+			detail += " on " + strings.Join(sc.Models, ", ")
+		}
+		if sc.VerifyModel != "" && sc.VerifyModel != strings.Join(sc.Models, ",") {
+			detail += ", verifier " + sc.VerifyModel
+		}
+		agentPart += " (" + detail + ")"
+	}
+	parts = append(parts, agentPart)
+
+	var findingsBits []string
+	findingsBits = append(findingsBits, fmt.Sprintf("%d verified finding%s", sc.VerifiedFindings, plural(sc.VerifiedFindings)))
+	if sc.DedupGroups > 0 {
+		findingsBits = append(findingsBits, fmt.Sprintf("%d dedup group%s", sc.DedupGroups, plural(sc.DedupGroups)))
+	}
+	verifyTotal := sc.VerifyConfirmed + sc.VerifyContested + sc.VerifyInconclusive + sc.VerifyFailed
+	if verifyTotal > 0 {
+		vBits := []string{
+			fmt.Sprintf("%d confirmed", sc.VerifyConfirmed),
+			fmt.Sprintf("%d contested", sc.VerifyContested),
+		}
+		if sc.VerifyInconclusive > 0 {
+			vBits = append(vBits, fmt.Sprintf("%d inconclusive", sc.VerifyInconclusive))
+		}
+		if sc.VerifyFailed > 0 {
+			vBits = append(vBits, fmt.Sprintf("%d failed", sc.VerifyFailed))
+		}
+		findingsBits = append(findingsBits, "verify: "+strings.Join(vBits, ", "))
+	}
+	if sc.UnverifiedClaims > 0 {
+		findingsBits = append(findingsBits, fmt.Sprintf("%d unverified", sc.UnverifiedClaims))
+	}
+	if sc.Conflicts > 0 {
+		findingsBits = append(findingsBits, fmt.Sprintf("%d conflict%s", sc.Conflicts, plural(sc.Conflicts)))
+	}
+	if sc.QuotesTotal > 0 {
+		findingsBits = append(findingsBits, fmt.Sprintf("%d/%d quotes verified", sc.QuotesVerified, sc.QuotesTotal))
+	}
+	parts = append(parts, strings.Join(findingsBits, "; "))
+
+	var spendBits []string
+	if sc.InputTokens > 0 || sc.OutputTokens > 0 || sc.CacheReadTokens > 0 {
+		tok := fmt.Sprintf("%s in / %s out", commas(sc.InputTokens), commas(sc.OutputTokens))
+		if sc.CacheReadTokens > 0 {
+			tok += fmt.Sprintf(" / %s cache", commas(sc.CacheReadTokens))
+		}
+		spendBits = append(spendBits, tok)
+	}
+	if sc.CostUSD > 0 || sc.Estimated || sc.Unpriced || sc.Unmeasured {
+		spendBits = append(spendBits, formatScoutCost(sc))
+	}
+	if sc.DurationMS > 0 {
+		spendBits = append(spendBits, fmt.Sprintf("%ds", sc.DurationMS/1000))
+	}
+	if len(spendBits) > 0 {
+		parts = append(parts, strings.Join(spendBits, ", "))
+	}
+
+	out := sc.Status + " — " + strings.Join(parts, "; ")
+	if sc.Error != "" {
+		out += " — " + sc.Error
+	}
+	return out
 }
 
 // criteria is what the audit was limited to, in a line.
