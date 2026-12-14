@@ -1482,10 +1482,16 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 		fi.Key = strings.TrimSpace(fi.Key)
 		kind := strings.ToLower(strings.TrimSpace(fi.Kind))
 		var ok bool
+		var err error
 		if kind == "request" {
-			ok = s.filedRequestExists(ctx, rec, ownerID, fi.Key, since)
+			ok, err = s.filedRequestExists(ctx, rec, ownerID, fi.Key, since)
 		} else {
-			ok = s.filedIssueExists(ctx, rec.ProjectID, fi.Key, since, kind == "comment")
+			ok, err = s.filedIssueExists(ctx, rec.ProjectID, fi.Key, since, kind == "comment")
+		}
+		if err != nil {
+			// Waypoint couldn't look: keep what the reviewer said rather than call it made up.
+			s.log.WarnContext(ctx, "check periodic review filed item", "run", rec.ID, "key", fi.Key, "err", err)
+			ok = true
 		}
 		if !ok {
 			missing = append(missing, cmp(fi.Key, "(no key)"))
@@ -1539,32 +1545,36 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 }
 
 // filedIssueExists: key names an issue of the project, created since since
-// unless it is the issue a comment went on.
-func (s *Service) filedIssueExists(ctx context.Context, projectID int64, key string, since int64, comment bool) bool {
+// unless it is the issue a comment went on. The error is only for a failed
+// lookup, not for a key that names nothing.
+func (s *Service) filedIssueExists(ctx context.Context, projectID int64, key string, since int64, comment bool) (bool, error) {
 	if key == "" {
-		return false
+		return false, nil
 	}
 	id, err := s.resolveIssueID(ctx, s.db.R, key)
+	if errors.Is(err, ErrNotFound) || IsInvalid(err) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, err
 	}
 	var pid, created int64
 	if err := s.db.R.QueryRowContext(ctx, `SELECT project_id, created_at FROM issues WHERE id = ?`, id).Scan(&pid, &created); err != nil {
-		return false
+		return false, err
 	}
-	return pid == projectID && (comment || created >= since)
+	return pid == projectID && (comment || created >= since), nil
 }
 
 // filedRequestExists: key ("R-3", "KEY:R-3", "me:R-3") names a request of
 // the run's project, or of the runner owner's own, created since since.
-func (s *Service) filedRequestExists(ctx context.Context, rec *periodicRunRecord, ownerID int64, key string, since int64) bool {
+func (s *Service) filedRequestExists(ctx context.Context, rec *periodicRunRecord, ownerID int64, key string, since int64) (bool, error) {
 	m := requestRefRE.FindStringSubmatch(key)
 	if m == nil {
-		return false
+		return false, nil
 	}
 	number, err := strconv.Atoi(m[2])
 	if err != nil {
-		return false
+		return false, nil //nolint:nilerr // a number too big to be a request's names none
 	}
 	prefix := strings.TrimSpace(m[1])
 	var n int
@@ -1576,9 +1586,9 @@ func (s *Service) filedRequestExists(ctx context.Context, rec *periodicRunRecord
 		err = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests WHERE project_id = ? AND number = ? AND created_at >= ?`,
 			rec.ProjectID, number, since).Scan(&n)
 	default:
-		return false
+		return false, nil
 	}
-	return err == nil && n > 0
+	return n > 0, err
 }
 
 func (s *Service) pollVerifyingPeriodicReviews(ctx context.Context) {
