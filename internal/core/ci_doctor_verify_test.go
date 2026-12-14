@@ -116,6 +116,26 @@ func TestCIDoctorVerifyAuditHolds(t *testing.T) {
 	pr99 := mkPR("me/secret", 99, "feat/secret-99", "main", sha99, true)
 	mkAudit(hiddenProj.ID, "me/secret", pr99, 99, sha99, "", AuditRunning, AuditFootprint, fmt.Sprintf("pr-footprint:%d:%s", pr99, sha99), -3*time.Hour, nil)
 
+	// The step only reads (audit 4475.18): no job, audit, message or
+	// notification is written by asking the doctor.
+	countRows := func() map[string]int {
+		out := map[string]int{}
+		for _, table := range []string{"runner_jobs", "code_audits", "session_messages", "notifications"} {
+			var n int
+			if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM `+table).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			out[table] = n
+		}
+		return out
+	}
+	before := countRows()
+	defer func() {
+		if after := countRows(); fmt.Sprint(after) != fmt.Sprint(before) {
+			t.Errorf("the doctor wrote rows: before %v, after %v", before, after)
+		}
+	}()
+
 	// Run CIDoctor as viewer (can see me/app, cannot see me/secret).
 	doc, err := be.s.CIDoctor(be.ctx, viewer)
 	if err != nil {
@@ -147,6 +167,11 @@ func TestCIDoctorVerifyAuditHolds(t *testing.T) {
 	}
 	if !strings.Contains(fe.Next, fmt.Sprintf("wp audit show %d", failedAuditID)) {
 		t.Errorf("exhausted next %q should include audit #%d", fe.Next, failedAuditID)
+	}
+	// An exhausted hold waits on a person, so the sweep tells the admins
+	// (audit 4475.4); a slow hold is a warning the board and the doctor show.
+	if !ciNotifyKinds[fe.Kind] || ciNotifyKinds["audit_hold_slow"] {
+		t.Errorf("ciNotifyKinds: verify_audit_exhausted=%v audit_hold_slow=%v, want true and false", ciNotifyKinds[fe.Kind], ciNotifyKinds["audit_hold_slow"])
 	}
 
 	if len(slow) != 2 {
