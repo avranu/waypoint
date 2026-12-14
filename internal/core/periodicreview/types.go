@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -86,7 +87,12 @@ var allowedEfforts = []string{
 	"max",
 }
 
-var validModelRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,99}(\[[A-Za-z0-9._:=,-]{1,100}\])?$`)
+// validModelRe is compiled on first use: its bounded repeats make a large
+// program that every wp start would otherwise build (WP-1398). sync.OnceValue
+// rather than lazyre keeps this package standard-library only (WP-ADR151).
+var validModelRe = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,99}(\[[A-Za-z0-9._:=,-]{1,100}\])?$`)
+})
 
 // ModelChoice identifies an AI CLI harness, model, and optional reasoning effort.
 type ModelChoice struct {
@@ -422,7 +428,7 @@ func validateModelChoice(field string, m ModelChoice) error {
 	if !isAllowedCLI(m.CLI) {
 		return fmt.Errorf("invalid %s.cli %q: must be one of %s", field, m.CLI, strings.Join(allowedCLIs, ", "))
 	}
-	if m.Model != "" && !validModelRe.MatchString(m.Model) {
+	if m.Model != "" && !validModelRe().MatchString(m.Model) {
 		return fmt.Errorf("invalid %s.model %q: must start with an alphanumeric character and contain only model identifier characters", field, m.Model)
 	}
 	if !slices.Contains(allowedEfforts, m.Effort) {

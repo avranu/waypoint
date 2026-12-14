@@ -465,6 +465,32 @@ func TestPeriodicReviewSchedulerQuietAndIdempotency(t *testing.T) {
 	if len(runs2) != 1 {
 		t.Fatalf("second tick created duplicate run: got %d runs", len(runs2))
 	}
+
+	// A failed scheduled run holds the period only until it is retryable; the
+	// quiet branch must replace it rather than INSERT OR IGNORE against it.
+	failedAt := time.Date(2026, 10, 5, 7, 20, 0, 0, time.UTC).UnixMilli()
+	if _, err := ae.s.db.W.Exec(`UPDATE periodic_review_runs SET status = ?, started_at = ? WHERE id = ?`,
+		periodicreview.StatusFailed, failedAt, runs2[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	ae.setClock(time.Date(2026, 10, 5, 8, 0, 0, 0, time.UTC)) // under an hour: still held
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	runs3, err := ae.s.ListPeriodicReviewRuns(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs3) != 1 || runs3[0].Status != periodicreview.StatusFailed {
+		t.Fatalf("failed run retried before periodicReviewRetryAfter: %+v", runs3)
+	}
+	ae.setClock(time.Date(2026, 10, 5, 8, 30, 0, 0, time.UTC))
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	runs4, err := ae.s.ListPeriodicReviewRuns(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runs4) != 1 || runs4[0].Status != periodicreview.StatusQuiet || runs4[0].PeriodKey != "2026-10-05" {
+		t.Fatalf("quiet retry did not replace the failed run: %+v", runs4)
+	}
 }
 
 func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {

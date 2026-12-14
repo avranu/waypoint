@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/periodicreview"
@@ -27,109 +28,115 @@ const (
 )
 
 // periodicReviewSchema is the OpenAI strict-mode JSON schema used when
-// periodic reviews fall back to the LLM gateway (WP-2355, WP-662).
-var periodicReviewSchema = map[string]any{
-	"type":                 "object",
-	"additionalProperties": false,
-	"required":             []string{"summary", "overall_status", "check_results", "findings", "filed_items", "deterministic_graduations", "creative_observations"},
-	"properties": map[string]any{
-		"summary":        map[string]any{"type": "string"},
-		"overall_status": map[string]any{"type": "string", "enum": []string{"healthy", "attention", "critical", "quiet"}},
-		"check_results": map[string]any{
-			"type": "array",
-			"items": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"required":             []string{"check_id", "status", "summary", "evidence", "finding_count"},
-				"properties": map[string]any{
-					"check_id":      map[string]any{"type": "string"},
-					"status":        map[string]any{"type": "string", "enum": []string{"ok", "finding", "skipped", "blocked"}},
-					"summary":       map[string]any{"type": "string"},
-					"evidence":      map[string]any{"type": "string"},
-					"finding_count": map[string]any{"type": "integer"},
+// periodic reviews fall back to the LLM gateway (WP-2355, WP-662). It is
+// built on first use to keep wp's package init under budget (WP-1398).
+var periodicReviewSchema = sync.OnceValue(func() map[string]any {
+	return map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"required":             []string{"summary", "overall_status", "check_results", "findings", "filed_items", "deterministic_graduations", "creative_observations"},
+		"properties": map[string]any{
+			"summary":        map[string]any{"type": "string"},
+			"overall_status": map[string]any{"type": "string", "enum": []string{"healthy", "attention", "critical", "quiet"}},
+			"check_results": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"check_id", "status", "summary", "evidence", "finding_count"},
+					"properties": map[string]any{
+						"check_id":      map[string]any{"type": "string"},
+						"status":        map[string]any{"type": "string", "enum": []string{"ok", "finding", "skipped", "blocked"}},
+						"summary":       map[string]any{"type": "string"},
+						"evidence":      map[string]any{"type": "string"},
+						"finding_count": map[string]any{"type": "integer"},
+					},
 				},
 			},
-		},
-		"findings": map[string]any{
-			"type": "array",
-			"items": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"required":             []string{"id", "check_id", "title", "severity", "confidence", "recurrence", "summary", "evidence", "recommended_action", "filed_key", "needs_human_decision"},
-				"properties": map[string]any{
-					"id":                   map[string]any{"type": "string"},
-					"check_id":             map[string]any{"type": "string"},
-					"title":                map[string]any{"type": "string"},
-					"severity":             map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}},
-					"confidence":           map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}},
-					"recurrence":           map[string]any{"type": "string", "enum": []string{"new", "recurring", "resolved"}},
-					"summary":              map[string]any{"type": "string"},
-					"evidence":             map[string]any{"type": "string"},
-					"recommended_action":   map[string]any{"type": "string"},
-					"filed_key":            map[string]any{"type": "string"},
-					"needs_human_decision": map[string]any{"type": "boolean"},
+			"findings": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"id", "check_id", "title", "severity", "confidence", "recurrence", "summary", "evidence", "recommended_action", "filed_key", "needs_human_decision"},
+					"properties": map[string]any{
+						"id":                   map[string]any{"type": "string"},
+						"check_id":             map[string]any{"type": "string"},
+						"title":                map[string]any{"type": "string"},
+						"severity":             map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}},
+						"confidence":           map[string]any{"type": "string", "enum": []string{"high", "medium", "low"}},
+						"recurrence":           map[string]any{"type": "string", "enum": []string{"new", "recurring", "resolved"}},
+						"summary":              map[string]any{"type": "string"},
+						"evidence":             map[string]any{"type": "string"},
+						"recommended_action":   map[string]any{"type": "string"},
+						"filed_key":            map[string]any{"type": "string"},
+						"needs_human_decision": map[string]any{"type": "boolean"},
+					},
 				},
 			},
-		},
-		"filed_items": map[string]any{
-			"type": "array",
-			"items": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"required":             []string{"kind", "key", "title", "reason", "check_id"},
-				"properties": map[string]any{
-					"kind":     map[string]any{"type": "string", "enum": []string{"task", "request", "comment"}},
-					"key":      map[string]any{"type": "string"},
-					"title":    map[string]any{"type": "string"},
-					"reason":   map[string]any{"type": "string"},
-					"check_id": map[string]any{"type": "string"},
+			"filed_items": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"kind", "key", "title", "reason", "check_id"},
+					"properties": map[string]any{
+						"kind":     map[string]any{"type": "string", "enum": []string{"task", "request", "comment"}},
+						"key":      map[string]any{"type": "string"},
+						"title":    map[string]any{"type": "string"},
+						"reason":   map[string]any{"type": "string"},
+						"check_id": map[string]any{"type": "string"},
+					},
 				},
 			},
-		},
-		"deterministic_graduations": map[string]any{
-			"type": "array",
-			"items": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"required":             []string{"title", "check_id", "description", "source"},
-				"properties": map[string]any{
-					"title":       map[string]any{"type": "string"},
-					"check_id":    map[string]any{"type": "string"},
-					"description": map[string]any{"type": "string"},
-					"source":      map[string]any{"type": "string"},
+			"deterministic_graduations": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"title", "check_id", "description", "source"},
+					"properties": map[string]any{
+						"title":       map[string]any{"type": "string"},
+						"check_id":    map[string]any{"type": "string"},
+						"description": map[string]any{"type": "string"},
+						"source":      map[string]any{"type": "string"},
+					},
 				},
 			},
+			"creative_observations": map[string]any{
+				"type":  "array",
+				"items": map[string]any{"type": "string"},
+			},
 		},
-		"creative_observations": map[string]any{
-			"type":  "array",
-			"items": map[string]any{"type": "string"},
-		},
-	},
-}
+	}
+})
 
 // periodicVerifySchema is the OpenAI strict-mode JSON schema used when
 // periodic review coverage verification runs via the LLM gateway (WP-2355, WP-662).
-var periodicVerifySchema = map[string]any{
-	"type":                 "object",
-	"additionalProperties": false,
-	"required":             []string{"summary", "checks"},
-	"properties": map[string]any{
-		"summary": map[string]any{"type": "string"},
-		"checks": map[string]any{
-			"type": "array",
-			"items": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"required":             []string{"check_id", "status", "evidence"},
-				"properties": map[string]any{
-					"check_id": map[string]any{"type": "string"},
-					"status":   map[string]any{"type": "string", "enum": []string{"verified", "partial", "missed"}},
-					"evidence": map[string]any{"type": "string"},
+// Built on first use, like periodicReviewSchema.
+var periodicVerifySchema = sync.OnceValue(func() map[string]any {
+	return map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"required":             []string{"summary", "checks"},
+		"properties": map[string]any{
+			"summary": map[string]any{"type": "string"},
+			"checks": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"check_id", "status", "evidence"},
+					"properties": map[string]any{
+						"check_id": map[string]any{"type": "string"},
+						"status":   map[string]any{"type": "string", "enum": []string{"verified", "partial", "missed"}},
+						"evidence": map[string]any{"type": "string"},
+					},
 				},
 			},
 		},
-	},
-}
+	}
+})
 
 // PeriodicReviewConfigView combines a project's periodic review configuration
 // with its computed next scheduled runs and cadence heartbeats (WP-2355).
@@ -821,13 +828,16 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 			// A scheduled run that failed (no runner, lost job, timeout) is retried
 			// after periodicReviewRetryAfter rather than holding the period key
 			// for the rest of the period; every other existing run blocks a new one.
+			// Both the quiet and the dispatched branch below clear that run in
+			// the same write as their insert, or INSERT OR IGNORE would keep it.
+			retryCutoff := nowMS - periodicReviewRetryAfter.Milliseconds()
 			var exists int
 			if err := s.db.R.QueryRowContext(ctx, `
 				SELECT count(*) FROM periodic_review_runs
 				WHERE project_id = ? AND cadence = ? AND period_key = ?
 				AND NOT (status = ? AND trigger_kind = ? AND started_at <= ?)`,
 				p.ID, cad, periodKey,
-				periodicreview.StatusFailed, periodicreview.TriggerScheduled, nowMS-periodicReviewRetryAfter.Milliseconds(),
+				periodicreview.StatusFailed, periodicreview.TriggerScheduled, retryCutoff,
 			).Scan(&exists); err != nil {
 				s.log.WarnContext(ctx, "check periodic review run existence", "project", p.Key, "cadence", cad, "err", err)
 				continue
@@ -860,6 +870,9 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 				}
 				repBytes, _ := json.Marshal(quietRep)
 				if err := s.write(ctx, SystemActor(), func(t *tx) error {
+					if execErr := clearRetryableScheduledRun(ctx, t, p.ID, cad, periodKey, retryCutoff); execErr != nil {
+						return execErr
+					}
 					res, execErr := t.ExecContext(ctx, `
 						INSERT OR IGNORE INTO periodic_review_runs(
 							project_id, cadence, period_key, trigger_kind, status,
@@ -887,11 +900,7 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 			var runID int64
 			var inserted bool
 			if err := s.write(ctx, SystemActor(), func(t *tx) error {
-				if _, execErr := t.ExecContext(ctx, `
-					DELETE FROM periodic_review_runs
-					WHERE project_id = ? AND cadence = ? AND period_key = ? AND status = ? AND trigger_kind = ?`,
-					p.ID, cad, periodKey, periodicreview.StatusFailed, periodicreview.TriggerScheduled,
-				); execErr != nil {
+				if execErr := clearRetryableScheduledRun(ctx, t, p.ID, cad, periodKey, retryCutoff); execErr != nil {
 					return execErr
 				}
 				res, execErr := t.ExecContext(ctx, `
@@ -921,6 +930,21 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 			s.dispatchPeriodicReviewRun(ctx, runID, p, cfg, ownerID, cad, snap, delta, true)
 		}
 	}
+}
+
+// clearRetryableScheduledRun deletes the failed scheduled run holding a
+// period key once it is old enough to retry (started at or before cutoff), so
+// the scheduler's INSERT OR IGNORE for that key can land. It matches exactly
+// the rows the scheduler's existence check treats as free.
+func clearRetryableScheduledRun(ctx context.Context, t *tx, projectID int64, cadence, periodKey string, cutoff int64) error {
+	_, err := t.ExecContext(ctx, `
+		DELETE FROM periodic_review_runs
+		WHERE project_id = ? AND cadence = ? AND period_key = ?
+		AND status = ? AND trigger_kind = ? AND started_at <= ?`,
+		projectID, cadence, periodKey,
+		periodicreview.StatusFailed, periodicreview.TriggerScheduled, cutoff,
+	)
+	return err
 }
 
 func (s *Service) dispatchPeriodicReviewRun(
@@ -984,7 +1008,7 @@ func (s *Service) dispatchPeriodicReviewRun(
 		var outRaw json.RawMessage
 		modelName, aiErr := s.runAI(ctx, "automation",
 			"You are Waypoint's periodic project health reviewer. Return valid JSON matching the requested schema.",
-			gwPrompt, periodicReviewSchema, &outRaw)
+			gwPrompt, periodicReviewSchema(), &outRaw)
 		if aiErr == nil {
 			var updated bool
 			if werr := s.write(ctx, SystemActor(), func(t *tx) error {
@@ -1369,12 +1393,12 @@ func (s *Service) finishPrimaryReview(
 			var vRaw json.RawMessage
 			_, vErr := s.runAI(ctx, "verify_review",
 				"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
-				vPrompt, periodicVerifySchema, &vRaw)
+				vPrompt, periodicVerifySchema(), &vRaw)
 			if vErr != nil {
 				s.log.WarnContext(ctx, "gateway verify_review failed; trying automation task", "run", rec.ID, "err", vErr)
 				_, vErr = s.runAI(ctx, "automation",
 					"You are an independent coverage verifier. Return strict JSON matching the requested schema.",
-					vPrompt, periodicVerifySchema, &vRaw)
+					vPrompt, periodicVerifySchema(), &vRaw)
 			}
 			if vErr == nil {
 				s.finishVerification(ctx, rec, ownerID, enabledChecks, string(vRaw), vRaw, nil)
