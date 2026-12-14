@@ -404,7 +404,8 @@ func CheckBundle(ctx context.Context, b *Bundle) (*StalenessReport, error) {
 			})
 			continue
 		}
-		data, err := os.ReadFile(target) // #nosec G304 -- target is confined within root via withinRoot
+		// A cited path now a FIFO would hang the check on a plain read.
+		data, err := readRegularFile(target, 0)
 		if err != nil {
 			rep.ChangedFiles = append(rep.ChangedFiles, StaleFile{
 				Path:       rel,

@@ -234,15 +234,15 @@ func VerifyEvidence(root string, ev Evidence) QuoteCheck {
 		return out
 	}
 
-	data, err := os.ReadFile(target) // #nosec G304 -- target is confined within root via withinRoot
+	data, err := readRegularFile(target, maxEvidenceFileBytes)
+	if errors.Is(err, errFileTooLarge) {
+		out.Status = QuoteFileTooLarge
+		out.Reason = fmt.Sprintf("file grew past the %d byte limit while being read", maxEvidenceFileBytes)
+		return out
+	}
 	if err != nil {
 		out.Status = QuoteMissingFile
 		out.Reason = err.Error()
-		return out
-	}
-	if len(data) > maxEvidenceFileBytes {
-		out.Status = QuoteFileTooLarge
-		out.Reason = fmt.Sprintf("file size %d exceeds %d byte limit", len(data), maxEvidenceFileBytes)
 		return out
 	}
 
@@ -787,7 +787,7 @@ func hashUntrackedEntry(h io.Writer, root, rel string) {
 // hashUntrackedFile writes one regular file's bytes framed by their length,
 // or a size/mtime/error marker when it cannot be read.
 func hashUntrackedFile(h io.Writer, full string, fi os.FileInfo) {
-	data, err := os.ReadFile(full) // #nosec G304 -- path came from git ls-files under root
+	data, err := readRegularFile(full, 0)
 	if err != nil {
 		_, _ = fmt.Fprintf(h, "unreadable:%d:%d:%s", fi.Size(), fi.ModTime().UnixNano(), err.Error())
 		return
