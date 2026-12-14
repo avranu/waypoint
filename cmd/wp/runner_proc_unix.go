@@ -52,6 +52,15 @@ func procExited(cmd *exec.Cmd) {
 	}
 }
 
+// signalGroup sends sig to cmd's process group (started with setProcGroup /
+// setSlotProcGroup). Must be called before cmd is reaped while its pgid is held.
+func signalGroup(cmd *exec.Cmd, sig syscall.Signal) error {
+	if cmd.Process == nil {
+		return nil
+	}
+	return syscall.Kill(-cmd.Process.Pid, sig)
+}
+
 // killGroup ends whatever is left in cmd's process group after cmd itself
 // has been waited for: background processes it started and didn't wait for.
 // Only for a cmd started with setProcGroup; the group's id stays reserved

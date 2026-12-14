@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/codeindex"
-	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 // WP-2413: Detached self-spawns must never re-execute a throwaway/go-test
@@ -173,24 +172,48 @@ func TestIsTestBinaryCatchesRenamedSelf(t *testing.T) {
 	}
 }
 
-// WP-2413 (audit 4598.11): When writing payload to detachWP's stdin pipe fails
-// (e.g. child closes stdin / exits before reading), detachWP kills, reaps, and
-// returns false.
+// WP-2413 (audit 4598.11 / 4605.8): When writing payload to detachWP's stdin
+// pipe fails (child closes stdin while staying alive), detachWP kills, reaps,
+// and returns false rather than leaking the child process.
 func TestDetachWPKillsChildOnWriteFailure(t *testing.T) {
 	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
 	fakeWP := filepath.Join(dir, "wp")
-	if err := os.WriteFile(fakeWP, []byte("#!/bin/sh\nexec 0<&-\nexit 0\n"), 0o700); err != nil { // #nosec G306 -- test executable
+	// Write our PID, close stdin (causing EPIPE on parent's write), then stay
+	// alive in sleep 60 so only detachWP's Kill+Wait can terminate us.
+	script := "#!/bin/sh\necho $$ > " + pidFile + "\nexec 0<&-\nexec sleep 60\n"
+	if err := os.WriteFile(fakeWP, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
 		t.Fatal(err)
 	}
 	oldExe := selfExe
 	selfExe = func() (string, error) { return fakeWP, nil }
 	t.Cleanup(func() { selfExe = oldExe })
 
-	// 1 MiB exceeds the Linux/macOS pipe buffer so Write hits EPIPE once the
-	// child closes stdin and exits.
+	var childPID int
+	t.Cleanup(func() {
+		if childPID > 0 {
+			_ = syscall.Kill(childPID, syscall.SIGKILL)
+		}
+	})
+
+	// 1 MiB exceeds the Linux/macOS pipe buffer so Write blocks until the child
+	// closes stdin and then fails with EPIPE.
 	big := bytes.Repeat([]byte("x"), 1<<20)
 	if detachWP(big, nil, "statusline", "--post") {
 		t.Fatalf("detachWP returned true after broken stdin pipe")
+	}
+
+	b, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("child never wrote pid file: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("bad child pid %q: %v", string(b), err)
+	}
+	childPID = pid
+	if slotPidRunning(childPID) {
+		t.Fatalf("detachWP left child pid %d running after write failure", childPID)
 	}
 }
 
@@ -219,74 +242,5 @@ func TestDetachedSelfSpawnsAllowRealBinary(t *testing.T) {
 		s := string(b)
 		return strings.Contains(s, "hook claude-pause --now|") &&
 			strings.Contains(s, `statusline --post|{"ok":1}`)
-	})
-}
-
-// WP-2413: Cancelling a runner's context while a polling shell loop job (like
-// TestRunLoopUpdatesDrainsAndRestarts's `while [ ! -f flag ]`) is running must
-// terminate the child shell process even when the release flag is never written.
-func TestRunLoopCleansUpShellJobOnEarlyCancel(t *testing.T) {
-	e := newEnv(t)
-	me := e.runnerUser("robin")
-	dir := t.TempDir()
-	pidFile := filepath.Join(dir, "child.pid")
-	flag := filepath.Join(dir, "never-created")
-	ctx := context.Background()
-
-	if _, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", AllowedDirs: []string{dir}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{
-		Kind:  core.JobCommand,
-		Input: cmdJobInput("echo $$ > "+pidFile+"; while [ -d "+dir+" ] && [ ! -f "+flag+" ]; do sleep 0.1; done", dir),
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	rctx, cancel := context.WithCancel(ctx)
-	var out syncBuffer
-	exited := make(chan struct{})
-	go func() {
-		defer close(exited)
-		_ = runRunner(rctx, &cli{dir: e.dir, out: &out, err: &out}, runnerOpts{
-			Name: "box", Allow: []string{dir}, MaxJobs: 1, PollWait: -1,
-			NoUsageSync: true, NoPrep: true, NoAutoUpdate: true, CacheDir: t.TempDir(),
-		})
-	}()
-	var childPID int
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-exited:
-		case <-time.After(15 * time.Second):
-		}
-		if childPID > 0 {
-			_ = syscall.Kill(childPID, syscall.SIGKILL)
-		}
-	})
-
-	waitFor(t, "shell loop child to write its pid", 15*time.Second, func() bool {
-		b, err := os.ReadFile(pidFile)
-		if err != nil {
-			return false
-		}
-		pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
-		if err != nil || pid <= 0 {
-			return false
-		}
-		childPID = pid
-		return true
-	})
-
-	// Simulate early failure/timeout: cancel the runner without writing flag.
-	cancel()
-	select {
-	case <-exited:
-	case <-time.After(15 * time.Second):
-		t.Fatalf("runner did not stop after cancel\n%s", out.String())
-	}
-
-	waitFor(t, "shell loop child to exit after runner cancel", 5*time.Second, func() bool {
-		return !slotPidRunning(childPID)
 	})
 }

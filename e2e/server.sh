@@ -32,12 +32,24 @@ if [ "${1:-start}" = start ] && curl -sf "127.0.0.1:$PORT/healthz" >/dev/null; t
   echo "port $PORT is already served by something else; set PORT to a free one" >&2
   exit 1
 fi
-trap 'stop; exit 143' TERM
-trap 'stop; exit 130' INT
+srv_pid=""
+# shellcheck disable=SC2329 # invoked by trap TERM/INT
+stop_and_exit() {
+  local code=$1
+  local pid=${srv_pid:-${!:-}}
+  if [ -n "$pid" ] && [ ! -f "$DIR/pid" ]; then
+    echo "$pid" >"$DIR/pid"
+  fi
+  stop
+  exit "$code"
+}
+trap 'stop_and_exit 143' TERM
+trap 'stop_and_exit 130' INT
 WAYPOINT_DB="$DIR/wp.db" WAYPOINT_ADDR="127.0.0.1:$PORT" WAYPOINT_BASE_URL="http://127.0.0.1:$PORT" \
   WAYPOINT_BACKUP_DIR=off WAYPOINT_LOG_FORMAT=text WAYPOINT_TRUST_PROXY=127.0.0.1 \
   "$BIN" serve >>"$DIR/server.log" 2>&1 </dev/null &
-echo $! >"$DIR/pid"
+srv_pid=$!
+echo "$srv_pid" >"$DIR/pid"
 # A fresh database runs every migration before the server listens: about 4s
 # of CPU, which a loaded CI runner stretches past 20s. A server that exits
 # still fails at once; one that is alive gets E2E_SERVER_WAIT seconds, and is

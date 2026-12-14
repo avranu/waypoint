@@ -17,6 +17,14 @@ if [ "${1:-}" = --shard ]; then
   [[ ${2:-} =~ ^([0-9]+)/([0-9]+)$ ]] || { echo "--shard I/N, not '${2:-}'" >&2; exit 2; }
   i=${BASH_REMATCH[1]} n=${BASH_REMATCH[2]}
   pids=() ports=" " browser_pid=""
+  # shellcheck disable=SC2329 # invoked by cleanup_shard
+  kill_tree() {
+    local pid=$1 child
+    kill -TERM "$pid" 2>/dev/null || true
+    for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+      kill_tree "$child"
+    done
+  }
   # shellcheck disable=SC2329 # invoked by trap EXIT/TERM/INT
   cleanup_shard() {
     local code=${1:-$?}
@@ -26,12 +34,8 @@ if [ "${1:-}" = --shard ]; then
       wait "$browser_pid" 2>/dev/null || true
     fi
     for pid in "${pids[@]}"; do
-      pkill -TERM -P "$pid" 2>/dev/null || true
-      kill "$pid" 2>/dev/null || true
+      kill_tree "$pid"
     done
-    if [ "${2:-}" = sig ]; then
-      kill -TERM 0 2>/dev/null || true
-    fi
     for d in "$DIR/seed" "$DIR"/lane*; do
       if [ -f "$d/pid" ]; then
         DIR="$d" ./server.sh stop || true
@@ -40,8 +44,8 @@ if [ "${1:-}" = --shard ]; then
     exit "$code"
   }
   trap 'cleanup_shard' EXIT
-  trap 'cleanup_shard 143 sig' TERM
-  trap 'cleanup_shard 130 sig' INT
+  trap 'cleanup_shard 143' TERM
+  trap 'cleanup_shard 130' INT
 
   # Start one shared Chromium browser server for the shard so suites connect
   # instead of cold-launching Chromium 25-55 times per shard.
@@ -122,6 +126,7 @@ if [ "${1:-}" = --shard ]; then
 fi
 export PORT=${PORT:-$(free_port)}
 suite_pid=""
+tee_pid=""
 # shellcheck disable=SC2329 # invoked by trap EXIT/TERM/INT
 cleanup_lane() {
   local code=${1:-$?}
@@ -129,6 +134,10 @@ cleanup_lane() {
   if [ -n "$suite_pid" ]; then
     kill "$suite_pid" 2>/dev/null || true
     wait "$suite_pid" 2>/dev/null || true
+  fi
+  exec 3>&- 2>/dev/null || true
+  if [ -n "$tee_pid" ]; then
+    wait "$tee_pid" 2>/dev/null || true
   fi
   ./server.sh stop
   exit "$code"
@@ -150,7 +159,9 @@ run_suite() {
   esac
   mkdir -p "$DIR/${f%.mjs}"
   start=$SECONDS
-  node --import ./guard.mjs "$f" "${args[@]}" > >(tee "$DIR/${f%.mjs}.log") 2>&1 &
+  exec 3> >(tee "$DIR/${f%.mjs}.log")
+  tee_pid=$!
+  node --import ./guard.mjs "$f" "${args[@]}" >&3 2>&1 &
   suite_pid=$!
   if ! wait "$suite_pid"; then
     suite_pid=""
@@ -158,6 +169,9 @@ run_suite() {
     fail=1
   fi
   suite_pid=""
+  exec 3>&-
+  wait "$tee_pid" 2>/dev/null || true
+  tee_pid=""
   echo "$((SECONDS - start)) ${f%.mjs}" >>"$DIR/timings.txt"
   echo "-- $f took $((SECONDS - start))s"
 }

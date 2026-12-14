@@ -36,6 +36,13 @@ func killOnCancel(cmd *exec.Cmd) {
 // procExited: taskkill has no delayed second signal to settle.
 func procExited(*exec.Cmd) {}
 
+func signalGroup(cmd *exec.Cmd, sig syscall.Signal) error {
+	if cmd.Process == nil {
+		return nil
+	}
+	return cmd.Process.Signal(sig)
+}
+
 // killGroup: Windows has no group to signal once the parent is gone, and
 // taskkill /T can't find orphans by a dead parent's id.
 func killGroup(*exec.Cmd) {}

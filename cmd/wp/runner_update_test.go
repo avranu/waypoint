@@ -367,7 +367,6 @@ func TestRunLoopUpdatesDrainsAndRestarts(t *testing.T) {
 		done <- runRunner(rctx, c, runnerOpts{Name: "box", Allow: []string{dir}, MaxJobs: 3, PollWait: -1, NoUsageSync: true})
 	}()
 	t.Cleanup(func() {
-		_ = os.WriteFile(flag, nil, 0o644)
 		cancel()
 		select {
 		case <-exited:
@@ -431,6 +430,78 @@ func TestRunLoopUpdatesDrainsAndRestarts(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatalf("no restart after the job ended\n%s", out.String())
 	}
+}
+
+// WP-2413: Cancelling a runner's context while a polling shell loop job (like
+// TestRunLoopUpdatesDrainsAndRestarts's `while [ ! -f flag ]`) is running must
+// terminate the child shell process even when the release flag is never written.
+func TestRunLoopCleansUpShellJobOnEarlyCancel(t *testing.T) {
+	e := newEnv(t)
+	me := e.runnerUser("robin")
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	flag := filepath.Join(dir, "never-created")
+	ctx := context.Background()
+
+	if _, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", AllowedDirs: []string{dir}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{
+		Kind:  core.JobCommand,
+		Input: cmdJobInput("echo $$ > "+pidFile+"; while [ -d "+dir+" ] && [ ! -f "+flag+" ]; do sleep 0.1; done", dir),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rctx, cancel := context.WithCancel(ctx)
+	var out syncBuffer
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		_ = runRunner(rctx, &cli{dir: e.dir, out: &out, err: &out}, runnerOpts{
+			Name: "box", Allow: []string{dir}, MaxJobs: 1, PollWait: -1,
+			NoUsageSync: true, NoPrep: true, NoAutoUpdate: true, CacheDir: t.TempDir(),
+		})
+	}()
+	var childPID int
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-exited:
+		case <-time.After(15 * time.Second):
+			t.Errorf("runner did not stop during cleanup\n%s", out.String())
+		}
+		if childPID > 0 && slotPidRunning(childPID) {
+			if p, err := os.FindProcess(childPID); err == nil {
+				_ = p.Kill()
+			}
+		}
+	})
+
+	waitFor(t, "shell loop child to write its pid", 15*time.Second, func() bool {
+		b, err := os.ReadFile(pidFile)
+		if err != nil {
+			return false
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+		if err != nil || pid <= 0 {
+			return false
+		}
+		childPID = pid
+		return true
+	})
+
+	// Simulate early failure/timeout: cancel the runner without writing flag.
+	cancel()
+	select {
+	case <-exited:
+	case <-time.After(15 * time.Second):
+		t.Fatalf("runner did not stop after cancel\n%s", out.String())
+	}
+
+	waitFor(t, "shell loop child to exit after runner cancel", 5*time.Second, func() bool {
+		return !slotPidRunning(childPID)
+	})
 }
 
 // record is the shared state file's update record, as another wp would read it.

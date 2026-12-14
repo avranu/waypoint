@@ -145,6 +145,62 @@ func TestStopServerEscalatesToSIGKILL(t *testing.T) {
 	})
 }
 
+// WP-2413 (audit 4605.6): stopServer sends SIGTERM to the entire process group
+// before waiting, so even when the leader exits promptly on SIGTERM, any child
+// process in its group is also terminated.
+func TestStopServerSignalsWholeGroupOnSIGTERM(t *testing.T) {
+	dir := t.TempDir()
+	ready := filepath.Join(dir, "ready")
+	childPIDFile := filepath.Join(dir, "child.pid")
+	cmd := exec.Command("sh", "-c", "trap 'exit 0' TERM; sleep 60 & echo $! > "+childPIDFile+"; touch "+ready+"; wait") // #nosec G204 -- fixed test script
+	setSlotProcGroup(cmd, true)
+	started := make(chan error, 1)
+	exited := make(chan error, 1)
+	go func() {
+		defer slotLockOSThread(true)()
+		if err := cmd.Start(); err != nil {
+			started <- err
+			return
+		}
+		started <- nil
+		exited <- cmd.Wait()
+	}()
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+	var bgPID int
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		if bgPID > 0 {
+			_ = syscall.Kill(bgPID, syscall.SIGKILL)
+		}
+	})
+
+	waitFor(t, "server with child to arm trap", 5*time.Second, func() bool {
+		if _, err := os.Stat(ready); err != nil {
+			return false
+		}
+		b, err := os.ReadFile(childPIDFile)
+		if err != nil {
+			return false
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+		if err != nil || pid <= 0 {
+			return false
+		}
+		bgPID = pid
+		return true
+	})
+
+	stopServer(cmd, exited)
+
+	waitFor(t, "background child in server group to exit on SIGTERM", 5*time.Second, func() bool {
+		return !slotPidRunning(cmd.Process.Pid) && !slotPidRunning(bgPID)
+	})
+}
+
 // WP-2413 (audit 4598.12): stopPreviewServer falls back to SIGKILL when a
 // preview process ignores SIGTERM past the poll limit.
 func TestStopPreviewServerEscalatesToSIGKILL(t *testing.T) {

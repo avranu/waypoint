@@ -675,9 +675,10 @@ func cmdPreviewServe(c *cli, args []string) error {
 	srv := exec.Command(filepath.Join(dir, "waypoint"), "serve") // #nosec G204 G702 -- the binary wp preview built
 	srv.Env = env
 	srv.Stdout, srv.Stderr = c.out, c.err
-	// Put the server in its own process group with Pdeathsig on Linux (held via
-	// slotLockOSThread for the child's lifetime) so an abrupt SIGKILL to this
-	// keeper never orphans `waypoint serve` (WP-2413).
+	// Put the server in its own process group, and on Linux set Pdeathsig (held
+	// via slotLockOSThread for the child's lifetime) so an abrupt SIGKILL to
+	// this keeper on Linux never orphans `waypoint serve` (WP-2413; non-Linux
+	// parent-death monitoring is tracked in WP-2427).
 	setSlotProcGroup(srv, true)
 	started := make(chan error, 1)
 	exited := make(chan error, 1)
@@ -748,10 +749,11 @@ func (st *previewState) topOr(def string) string {
 	return st.Top
 }
 
-// stopServer asks the server to stop and kills its process group if it hasn't
-// within previewStopGrace (before reaping srv, while its pgid is still held).
+// stopServer asks the server's process group to stop (SIGTERM) and escalates
+// to SIGKILL on the group if the server hasn't exited within previewStopGrace
+// (always signalling before reaping srv, while its pgid is still held).
 func stopServer(srv *exec.Cmd, exited <-chan error) {
-	if srv.Process.Signal(syscall.SIGTERM) != nil {
+	if signalGroup(srv, syscall.SIGTERM) != nil {
 		killGroup(srv)
 		_ = srv.Process.Kill()
 	}
