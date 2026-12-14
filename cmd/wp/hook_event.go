@@ -172,8 +172,9 @@ type sessionEvent struct {
 	MemoryType       string           `json:"memory_type,omitempty"`
 	LoadReason       string           `json:"load_reason,omitempty"`
 	Snapshot         *hookSnapshot    `json:"snapshot,omitempty"` // SessionStart, PostCompact, ConfigChange (WP-1468)
-	Drops            map[string]int64 `json:"drops,omitempty"`    // what the outbox dropped since the last send, "reason/event"
-	DropsID          string           `json:"drops_id,omitempty"` // names that report, so the server counts it once
+	Drops            map[string]int64    `json:"drops,omitempty"`     // what the outbox dropped since the last send, "reason/event"
+	DropsID          string              `json:"drops_id,omitempty"`  // names that report, so the server counts it once
+	Citations        []hookCitationCheck `json:"citations,omitempty"` // Stop: stateless local file:line verification (WP-2277)
 }
 
 // hookPending is core.HookPending: the background tasks, crons and wakeups
@@ -719,6 +720,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		ev.InputTokens, ev.OutputTokens, ev.ContextTokens, ev.CacheTTL = sessionTotals(c, in)
 		ev.Pending = stopPending(in, []string{c.token()}, noPrompts)
 		ev.Checkouts = hookCheckouts(in.Cwd, c.state.sessionClaims(in.SessionID))
+		if !noPrompts && in.LastMessage != "" {
+			ev.Citations = checkLocalCitations(in.Cwd, in.LastMessage)
+		}
 	case "SubagentStart", "SubagentStop":
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
 		if in.HookEventName == "SubagentStop" {
