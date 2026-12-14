@@ -793,9 +793,14 @@ func StripServerWideDelta(d *Delta, snap *Snapshot) {
 
 // ServerWideMarkers lists distinctive values from s's server-wide telemetry
 // (problem sources, targets and messages; job, collector and AI task names and
-// errors) that a project-visible text quoting it would contain. It is empty
+// errors; server-wide collector errors; and the summaries of server-wide
+// anomalies, which state its disk, memory, error-rate, compaction and 429
+// figures) that a project-visible text quoting it would contain. It is empty
 // unless s was collected with server-wide telemetry. Values shorter than 8
-// characters are left out, as too likely to turn up by chance.
+// characters are left out, as too likely to turn up by chance, and so are bare
+// figures (a disk size or a cost reads like any other number): a text that
+// states them in its own words, or paraphrases a message, isn't caught, which
+// the review prompt tells the reviewer.
 func ServerWideMarkers(s *Snapshot) []string {
 	if s == nil || !s.ServerWide {
 		return nil
@@ -823,6 +828,11 @@ func ServerWideMarkers(s *Snapshot) []string {
 	for _, ce := range s.Errors {
 		if isServerWideErrorSource(ce.Source) {
 			add(ce.Error)
+		}
+	}
+	for _, a := range s.Anomalies {
+		if isServerWideAnomalyCode(a.Code) {
+			add(a.Summary)
 		}
 	}
 	return out

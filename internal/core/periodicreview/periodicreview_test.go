@@ -1076,11 +1076,16 @@ func TestServerWideMarkersAndPromptRule(t *testing.T) {
 			{Source: "resources.disk", Error: "statfs /srv/data failed"},
 			{Source: "problems.stalled_jobs", Error: "project query failed"},
 		},
+		Anomalies: []Anomaly{
+			{Code: "low_disk_space", Summary: "Disk free space critically low: 900 MB", Value: "900MB"},
+			{Code: "stalled_jobs", Summary: "2 stalled background job(s)", Value: "2"},
+		},
 	}
 	got := ServerWideMarkers(&snap)
-	want := []string{"secret-host-job", "internal host error", "forge sync", "dial tcp: refused", "quota exhausted", "statfs /srv/data failed"}
+	want := []string{"secret-host-job", "internal host error", "forge sync", "dial tcp: refused", "quota exhausted", "statfs /srv/data failed",
+		"Disk free space critically low: 900 MB"}
 	if !slices.Equal(got, want) {
-		t.Fatalf("ServerWideMarkers = %q, want %q (short values and project-scoped errors left out)", got, want)
+		t.Fatalf("ServerWideMarkers = %q, want %q (short values, bare figures and project-scoped errors and anomalies left out)", got, want)
 	}
 	project := snap
 	project.ServerWide = false
