@@ -8,12 +8,22 @@ import (
 )
 
 const (
-	// auditScoutTimeoutSecs reserves up to 6 minutes on top of auditTimeout for
-	// the runner's deterministic wp scout fan-out + verification pass (WP-2400).
-	auditScoutTimeoutSecs    = 360
-	auditScoutMaxSlices      = 10
-	auditScoutBudgetUSD      = 1.00
-	auditScoutDedupThreshold = 6
+	// DefaultAuditScoutTimeoutSecs reserves up to 6 minutes on top of
+	// auditTimeout for the runner's deterministic wp scout fan-out +
+	// verification pass (sized to fit a 60-90s Stage 1 fan-out + Stage 3
+	// verification + Stage 4 dedup with retry headroom, WP-2400).
+	DefaultAuditScoutTimeoutSecs = 360
+	// DefaultAuditScoutMaxSlices caps deterministic audit slices so Stage 1
+	// stays within two Haiku concurrency waves (DefaultConcurrencyCaps["claude"]=6).
+	DefaultAuditScoutMaxSlices = 10
+	// DefaultAuditScoutBudgetUSD caps total scout + verifier spend per audit
+	// attempt well below a typical multi-turn Sonnet/Opus synthesis pass.
+	DefaultAuditScoutBudgetUSD = 1.00
+	// DefaultAuditScoutDedupThreshold triggers Stage 4 Haiku deduplication only
+	// when enough verified claims exist to make grouping worthwhile.
+	DefaultAuditScoutDedupThreshold = 6
+	// DefaultAuditScoutModel is the default leaf-scout model for runner audits.
+	DefaultAuditScoutModel = helperCLI + "/" + helperModel
 )
 
 // AuditScoutTelemetry records what the runner's wp scout fan-out and
@@ -71,13 +81,13 @@ func auditScoutFor(a *CodeAudit, m AgentModel) *AuditScout {
 		return nil
 	}
 	sc := &AuditScout{
-		Models:         []string{helperCLI + "/" + helperModel},
+		Models:         []string{DefaultAuditScoutModel},
 		Verify:         true,
 		Dedup:          true,
-		DedupThreshold: auditScoutDedupThreshold,
-		MaxSlices:      auditScoutMaxSlices,
-		BudgetUSD:      auditScoutBudgetUSD,
-		TimeoutSecs:    auditScoutTimeoutSecs,
+		DedupThreshold: DefaultAuditScoutDedupThreshold,
+		MaxSlices:      DefaultAuditScoutMaxSlices,
+		BudgetUSD:      DefaultAuditScoutBudgetUSD,
+		TimeoutSecs:    DefaultAuditScoutTimeoutSecs,
 		Instructions:   clipText(strings.TrimSpace(a.Instructions), 1200),
 		Focus:          slices.Clone(a.Focus),
 	}
@@ -108,9 +118,9 @@ func (sc *AuditScout) extraTimeout() int {
 		return 0
 	}
 	if sc.TimeoutSecs <= 0 {
-		return auditScoutTimeoutSecs
+		return DefaultAuditScoutTimeoutSecs
 	}
-	return min(sc.TimeoutSecs, auditScoutTimeoutSecs)
+	return min(sc.TimeoutSecs, DefaultAuditScoutTimeoutSecs)
 }
 
 // scoutTelemetryOf validates and sanitizes the "scout" telemetry object
@@ -179,7 +189,10 @@ func scoutTelemetryOf(result map[string]any) *AuditScoutTelemetry {
 
 // mergeScoutTelemetry preserves earlier attempt scout telemetry when a later
 // fallback or retry attempt runs without scout, reuses an earlier bundle, or
-// skips scout after an earlier attempt already paid for one.
+// skips scout after an earlier attempt already paid for one. When a retry on
+// another runner executes a fresh scout, it keeps the fresh run's bundle and
+// verdicts while accumulating prior agents, tokens, spend, and duration so no
+// earlier scout spend is lost (WP-2400).
 func mergeScoutTelemetry(prev, cur *AuditScoutTelemetry) *AuditScoutTelemetry {
 	if cur == nil {
 		return prev
@@ -190,6 +203,21 @@ func mergeScoutTelemetry(prev, cur *AuditScoutTelemetry) *AuditScoutTelemetry {
 		}
 		if prev.AgentsRan > 0 && cur.AgentsRan == 0 && (cur.Status == "skipped" || cur.Status == "failed") {
 			return prev
+		}
+		if prev.AgentsRan > 0 && cur.AgentsRan > 0 {
+			merged := *cur
+			merged.Models = slices.Clone(cur.Models)
+			merged.AgentsRan += prev.AgentsRan
+			merged.InputTokens += prev.InputTokens
+			merged.OutputTokens += prev.OutputTokens
+			merged.CacheReadTokens += prev.CacheReadTokens
+			merged.CostUSD += prev.CostUSD
+			merged.BudgetEstimateUSD += prev.BudgetEstimateUSD
+			merged.DurationMS += prev.DurationMS
+			merged.Estimated = merged.Estimated || prev.Estimated
+			merged.Unpriced = merged.Unpriced || prev.Unpriced
+			merged.Unmeasured = merged.Unmeasured || prev.Unmeasured
+			return &merged
 		}
 	}
 	return cur

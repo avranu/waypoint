@@ -887,9 +887,11 @@ func cursorOtherJobs(real string) ([]string, error) {
 	return deny, nil
 }
 
+const cursorMaxPromptBytes = 100 << 10
+
 func cursorDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	prompt = askForJSON(prompt, in.JSONSchema)
-	if len(prompt) > 100<<10 {
+	if len(prompt) > cursorMaxPromptBytes {
 		return nil, errors.New("this prompt is too long for cursor-agent, which takes it as an argument (limit 100 KB)")
 	}
 	if in.ReadOnly {

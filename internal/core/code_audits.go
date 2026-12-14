@@ -1526,7 +1526,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 					a = cur
 					a.readRange(j.Result)
 					a.HelperRuns = helperRunsOf(j.Result)
-					a.Scout = scoutTelemetryOf(j.Result)
+					a.Scout = mergeScoutTelemetry(a.Scout, scoutTelemetryOf(j.Result))
 					a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
 					mergeTranscriptQualityOutcome(a, found, trOut)
 				}

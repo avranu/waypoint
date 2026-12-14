@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,9 @@ func TestRunnerAuditScoutPipelineToSonnetAndTelemetry(t *testing.T) {
 	rec := fakeCLI(t, "claude", `#!/bin/sh
 prompt=$(cat)
 printf '%s' "$prompt" > "$FAKE_OUT/sonnet-prompt"
+if [ -f .waypoint-audit/scout-report.md ]; then
+	cp .waypoint-audit/scout-report.md "$FAKE_OUT/scout-report.md"
+fi
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"Synthesized","structured_output":{"summary":"Confirmed nil dereference from verified scout evidence.","findings":[{"title":"Nil user dereference in CheckAuth","path":"internal/auth/check.go","line":4,"severity":"high","problem":"CheckAuth dereferences u.Role without checking u == nil.","confirm":"Call CheckAuth(nil).","refers_to":""}]},"usage":{"input_tokens":4200,"output_tokens":380,"cache_read_input_tokens":1200},"total_cost_usd":0.018}'
 `)
 
@@ -274,6 +278,15 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"S
 			t.Errorf("Sonnet prompt missing %q:\n%s", want, sp)
 		}
 	}
+	// Audit 4611.9: verify .waypoint-audit/scout-report.md actually exists on disk
+	// inside the checkout when Sonnet runs and holds the rendered report.
+	reportBytes, err := os.ReadFile(filepath.Join(rec, "scout-report.md"))
+	if err != nil {
+		t.Fatalf("expected .waypoint-audit/scout-report.md on disk during reviewer run: %v", err)
+	}
+	if !strings.Contains(string(reportBytes), "CheckAuth") {
+		t.Errorf("scout-report.md missing finding content:\n%s", string(reportBytes))
+	}
 
 	// Verify structured telemetry attached to result["scout"].
 	res := o.Result.(map[string]any)
@@ -493,9 +506,9 @@ func TestRunnerAuditScoutReusesSavedBundleAndRespectsCursorPromptLimit(t *testin
 	gitOut(t, remote, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Add DoWork")
 
 	rec := fakeCLI(t, "cursor-agent", `#!/bin/sh
+printf '%s\n' "$@" > "$FAKE_OUT/cursor-args"
 printf '%s\n' '{"result":"{\"summary\":\"Cursor answered within 100KB limit.\",\"findings\":[]}","usage":{"inputTokens":200,"outputTokens":30}}'
 `)
-	_ = rec
 
 	calls := 0
 	p := newTestProc(t)
@@ -576,8 +589,342 @@ printf '%s\n' '{"result":"{\"summary\":\"Cursor answered within 100KB limit.\",\
 	if !sc2.Reused || sc2.BundleID != sc1.BundleID {
 		t.Fatalf("expected Reused telemetry, got %+v", sc2)
 	}
-	if !strings.Contains(run2.out.text(), "Scout reused bundle "+sc1.BundleID) {
-		t.Errorf("expected reuse log line:\n%s", run2.out.text())
+	if !strings.Contains(run2.out.text(), "Scout reused bundle "+sc1.BundleID) ||
+		!strings.Contains(run2.out.text(), "no extra scout cost") ||
+		strings.Contains(run2.out.text(), "($0.0000)") {
+		t.Errorf("expected accurate reuse log line without misleading ($0.0000):\n%s", run2.out.text())
+	}
+
+	// 3. Audit 4611.1: missing ReuseBundleID (e.g. retried on a different runner)
+	// must fall through to a fresh scout so the reviewer still gets a verified brief.
+	callsBeforeMissing := calls
+	run3 := newRun(time.Hour)
+	o3 := p.execAgent(context.Background(), run3, "audit", agentJob{
+		CLI:        "cursor",
+		Model:      "grok-4.7-high",
+		Prompt:     "Audit this.",
+		Repo:       remote,
+		DiffFrom:   first,
+		JSONSchema: `{"type":"object"}`,
+		Scout: &core.AuditScout{
+			Models:        []string{"claude/haiku"},
+			Verify:        true,
+			ReuseBundleID: "20261214-000000-not-on-this-runner",
+			MaxSlices:     1,
+		},
+	})
+	if o3.State != "done" {
+		t.Fatalf("missing-bundle fallback audit failed: %+v\n%s", o3, run3.out.text())
+	}
+	if calls == callsBeforeMissing {
+		t.Fatalf("expected fresh scout run when ReuseBundleID is missing on this runner")
+	}
+	args3, err := os.ReadFile(filepath.Join(rec, "cursor-args"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(args3), "## Verified Scout Evidence Pack") {
+		t.Errorf("reviewer prompt missing scout brief after missing-bundle fallback:\n%s", string(args3))
+	}
+	sc3 := o3.Result.(map[string]any)["scout"].(*core.AuditScoutTelemetry)
+	if sc3.Reused || sc3.BundleID == "" || sc3.BundleID == "20261214-000000-not-on-this-runner" {
+		t.Fatalf("expected fresh bundle telemetry, got %+v", sc3)
+	}
+
+	// 4. Audit 4611.6: cursor prompt leaving 256..1499 bytes (accounting for the
+	// ~1027-byte "## The change under audit" section execAgent appends) injects
+	// the short pointer.
+	shortRoom := cursorPromptLimit - len(askForJSON("Audit.\n", `{"type":"object"}`)) - 1750
+	shortPrompt := "Audit.\n" + strings.Repeat("y", shortRoom)
+	run4 := newRun(time.Hour)
+	o4 := p.execAgent(context.Background(), run4, "audit", agentJob{
+		CLI:        "cursor",
+		Model:      "grok-4.7-high",
+		Prompt:     shortPrompt,
+		Repo:       remote,
+		DiffFrom:   first,
+		JSONSchema: `{"type":"object"}`,
+		Scout: &core.AuditScout{
+			Models:        []string{"claude/haiku"},
+			Verify:        true,
+			ReuseBundleID: sc1.BundleID,
+		},
+	})
+	if o4.State != "done" {
+		t.Fatalf("cursor short-pointer audit failed: %+v\n%s", o4, run4.out.text())
+	}
+	args4, err := os.ReadFile(filepath.Join(rec, "cursor-args"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(args4), "Parallel scout probes and evidence verification ran on this checkout.") ||
+		!strings.Contains(string(args4), ".waypoint-audit/scout-report.md") {
+		t.Errorf("expected short scout pointer in cursor prompt:\n%s", string(args4))
+	}
+
+	// 5. Audit 4611.2: cursor prompt leaving <256 bytes (after the ~1027-byte
+	// change section) skips scout BEFORE spending money.
+	callsBeforeTiny := calls
+	tinyRoom := cursorPromptLimit - len(askForJSON("Audit.\n", `{"type":"object"}`)) - 1150
+	tinyPrompt := "Audit.\n" + strings.Repeat("z", tinyRoom)
+	run5 := newRun(time.Hour)
+	o5 := p.execAgent(context.Background(), run5, "audit", agentJob{
+		CLI:        "cursor",
+		Model:      "grok-4.7-high",
+		Prompt:     tinyPrompt,
+		Repo:       remote,
+		DiffFrom:   first,
+		JSONSchema: `{"type":"object"}`,
+		Scout: &core.AuditScout{
+			Models:    []string{"claude/haiku"},
+			Verify:    true,
+			MaxSlices: 1,
+		},
+	})
+	if o5.State != "done" {
+		t.Fatalf("cursor tiny-room audit failed: %+v\n%s", o5, run5.out.text())
+	}
+	if calls != callsBeforeTiny {
+		t.Fatalf("expected 0 scout calls when cursor leaves <256 bytes, got %d", calls-callsBeforeTiny)
+	}
+	sc5 := o5.Result.(map[string]any)["scout"].(*core.AuditScoutTelemetry)
+	if sc5.Status != "skipped" || !strings.Contains(run5.out.text(), "Scout skipped:") {
+		t.Fatalf("expected skipped scout telemetry and log for tiny cursor room: %+v\n%s", sc5, run5.out.text())
+	}
+}
+
+// Covers Audit 4611.3, 4611.7, 4611.8, 4611.10, 4611.13, and 4611.14:
+// default verifier behavior + env-source log, all-slices-failed & deadline/cancel
+// branches, goal extraction, non-audit scout clearing, formatting branches, and
+// uninstalled CLI checks.
+func TestRunnerAuditScoutEdgeCasesAndFormatting(t *testing.T) {
+	remote := newGitRepo(t)
+	first := gitOut(t, remote, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(remote, "app.go"), []byte("package app\nfunc Run() int { return 1 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitOut(t, remote, "add", ".")
+	gitOut(t, remote, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Add app.go")
+
+	rec := fakeCLI(t, "claude", `#!/bin/sh
+printf '%s' "$(cat)" > "$FAKE_OUT/prompt"
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"OK","structured_output":{"summary":"Done","findings":[]}}'
+`)
+
+	// 1. Audit 4611.3 + 4611.8: default verifier (WAYPOINT_SCOUT_VERIFY_MODEL unset)
+	// uses claude/haiku and logs "verify: claude/haiku" (never "cross-family"),
+	// and empty Instructions falls back cleanly to extractAuditScoutGoal.
+	t.Setenv("WAYPOINT_SCOUT_VERIFY_MODEL", "")
+	var seenVerifyModel, seenGoal string
+	p := newTestProc(t)
+	p.scoutWorker = func(_ bool) scout.WorkerRunner {
+		return runnerFakeScoutWorker{fn: func(_ context.Context, req scout.WorkerRequest) (scout.WorkerResponse, error) {
+			if req.Stage == "leaf" {
+				if seenGoal == "" {
+					seenGoal = req.Prompt
+				}
+				sev := "medium"
+				scen := "Run returns 1"
+				raw, _ := json.Marshal(scout.LeafOutput{
+					Verdict:    scout.VerdictFinding,
+					Summary:    "Found issue.",
+					Checked:    []scout.CheckedItem{{Path: "app.go", StartLine: 2, EndLine: 2, Quote: "func Run() int { return 1 }"}},
+					Claims:     []scout.LeafClaim{{Statement: "Run always returns 1", Severity: &sev, Scenario: &scen, Evidence: []scout.Evidence{{Path: "app.go", StartLine: 2, EndLine: 2, Quote: "func Run() int { return 1 }"}}}},
+					Leads:      []string{},
+					NotChecked: []string{},
+				})
+				return scout.WorkerResponse{Structured: raw, Usage: scout.TokenUsage{Input: 100, Output: 40, CostUSD: 0.001}}, nil
+			}
+			if req.Stage == "verify" {
+				seenVerifyModel = req.Model.Canonical()
+				raw, _ := json.Marshal(scout.VerifyOutput{
+					Verdict:  scout.VerifyConfirmed,
+					Reason:   "Confirmed.",
+					Evidence: []scout.Evidence{{Path: "app.go", StartLine: 2, EndLine: 2, Quote: "func Run() int { return 1 }"}},
+				})
+				return scout.WorkerResponse{Structured: raw, Usage: scout.TokenUsage{Input: 80, Output: 30, CostUSD: 0.001}}, nil
+			}
+			return scout.WorkerResponse{}, nil
+		}}
+	}
+
+	run1 := newRun(time.Hour)
+	o1 := p.execAgent(context.Background(), run1, "audit", agentJob{
+		CLI:        "claude",
+		Model:      "sonnet",
+		Prompt:     "Intro header.\n\nWhat to look for: race conditions in app.go.\n\n## The change under audit\ndiff",
+		Repo:       remote,
+		DiffFrom:   first,
+		JSONSchema: `{"type":"object"}`,
+		Scout: &core.AuditScout{
+			Models:    []string{"claude/haiku"},
+			Verify:    true,
+			MaxSlices: 1,
+		},
+	})
+	if o1.State != "done" {
+		t.Fatalf("default verifier audit failed: %+v\n%s", o1, run1.out.text())
+	}
+	if seenVerifyModel != "claude/haiku" {
+		t.Fatalf("default verify model = %q, want claude/haiku", seenVerifyModel)
+	}
+	if !strings.Contains(run1.out.text(), "verify: claude/haiku") || strings.Contains(run1.out.text(), "cross-family") {
+		t.Errorf("unexpected verifier label in log:\n%s", run1.out.text())
+	}
+	if !strings.Contains(seenGoal, "race conditions in app.go") {
+		t.Errorf("expected extracted goal in leaf prompt:\n%s", seenGoal)
+	}
+
+	// 2. Audit 4611.13: WAYPOINT_SCOUT_VERIFY_MODEL env source is logged clearly.
+	t.Setenv("WAYPOINT_SCOUT_VERIFY_MODEL", "opencode/deepseek-v4.1-flash-free")
+	runEnv := newRun(time.Hour)
+	oEnv := p.execAgent(context.Background(), runEnv, "audit", agentJob{
+		CLI:        "claude",
+		Model:      "sonnet",
+		Prompt:     "Audit.",
+		Repo:       remote,
+		DiffFrom:   first,
+		JSONSchema: `{"type":"object"}`,
+		Scout: &core.AuditScout{
+			Models:    []string{"claude/haiku"},
+			Verify:    true,
+			MaxSlices: 1,
+		},
+	})
+	if oEnv.State != "done" || !strings.Contains(runEnv.out.text(), "WAYPOINT_SCOUT_VERIFY_MODEL") {
+		t.Errorf("expected env verifier source in log (state=%s):\n%s", oEnv.State, runEnv.out.text())
+	}
+	t.Setenv("WAYPOINT_SCOUT_VERIFY_MODEL", "")
+
+	// 3. Audit 4611.8: non-audit kind clears Scout so 0 scout calls run.
+	nonAuditCalls := 0
+	p.scoutWorker = func(_ bool) scout.WorkerRunner {
+		return runnerFakeScoutWorker{fn: func(_ context.Context, _ scout.WorkerRequest) (scout.WorkerResponse, error) {
+			nonAuditCalls++
+			return scout.WorkerResponse{}, nil
+		}}
+	}
+	runNonAudit := newRun(time.Hour)
+	oNonAudit := p.execAgent(context.Background(), runNonAudit, "review", agentJob{
+		CLI:        "claude",
+		Model:      "sonnet",
+		Prompt:     "Review.",
+		Repo:       remote,
+		DiffFrom:   first,
+		JSONSchema: `{"type":"object"}`,
+		Scout: &core.AuditScout{
+			Models: []string{"claude/haiku"},
+			Verify: true,
+		},
+	})
+	if oNonAudit.State != "done" || nonAuditCalls != 0 {
+		t.Fatalf("non-audit job should clear Scout (state=%s calls=%d)", oNonAudit.State, nonAuditCalls)
+	}
+
+	// 4. Audit 4611.7: all slices failing leaves brief empty while reviewer still runs.
+	p.scoutWorker = func(_ bool) scout.WorkerRunner {
+		return runnerFakeScoutWorker{fn: func(_ context.Context, _ scout.WorkerRequest) (scout.WorkerResponse, error) {
+			return scout.WorkerResponse{}, fmt.Errorf("worker boom")
+		}}
+	}
+	runFail := newRun(time.Hour)
+	oFail := p.execAgent(context.Background(), runFail, "audit", agentJob{
+		CLI:        "claude",
+		Model:      "sonnet",
+		Prompt:     "Audit failure fallback.",
+		Repo:       remote,
+		DiffFrom:   first,
+		JSONSchema: `{"type":"object"}`,
+		Scout: &core.AuditScout{
+			Models:    []string{"claude/haiku"},
+			MaxSlices: 1,
+		},
+	})
+	if oFail.State != "done" {
+		t.Fatalf("reviewer should still finish when all scout slices fail: %+v\n%s", oFail, runFail.out.text())
+	}
+	failPrompt, _ := os.ReadFile(filepath.Join(rec, "prompt"))
+	if strings.Contains(string(failPrompt), "## Verified Scout Evidence Pack") {
+		t.Errorf("all-slices-failed scout should not inject brief:\n%s", string(failPrompt))
+	}
+	scFail := oFail.Result.(map[string]any)["scout"].(*core.AuditScoutTelemetry)
+	if scFail.Status != "failed" || scFail.SlicesOK != 0 {
+		t.Fatalf("expected failed scout telemetry, got %+v", scFail)
+	}
+
+	// 5. Audit 4611.7: context deadline exceeded & cancellation during scout stage.
+	p.scoutWorker = func(_ bool) scout.WorkerRunner {
+		return runnerFakeScoutWorker{fn: func(ctx context.Context, _ scout.WorkerRequest) (scout.WorkerResponse, error) {
+			<-ctx.Done()
+			return scout.WorkerResponse{}, ctx.Err()
+		}}
+	}
+	dlCtx, dlCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer dlCancel()
+	oDL := p.execAgent(dlCtx, newRun(time.Hour), "audit", agentJob{
+		CLI:      "claude",
+		Model:    "sonnet",
+		Prompt:   "Audit timeout.",
+		Repo:     remote,
+		DiffFrom: first,
+		Scout:    &core.AuditScout{Models: []string{"claude/haiku"}, MaxSlices: 1},
+	})
+	if oDL.State != "failed" || !strings.Contains(oDL.Error, "timed out during its scout stage") {
+		t.Fatalf("expected scout timeout failure, got %+v", oDL)
+	}
+
+	cancelCtx, doCancel := context.WithCancel(context.Background())
+	p.scoutWorker = func(_ bool) scout.WorkerRunner {
+		return runnerFakeScoutWorker{fn: func(ctx context.Context, _ scout.WorkerRequest) (scout.WorkerResponse, error) {
+			doCancel()
+			<-ctx.Done()
+			return scout.WorkerResponse{}, ctx.Err()
+		}}
+	}
+	oCan := p.execAgent(cancelCtx, newRun(time.Hour), "audit", agentJob{
+		CLI:      "claude",
+		Model:    "sonnet",
+		Prompt:   "Audit cancel.",
+		Repo:     remote,
+		DiffFrom: first,
+		Scout:    &core.AuditScout{Models: []string{"claude/haiku"}, MaxSlices: 1},
+	})
+	if oCan.State != "cancelled" || oCan.Error != "Stopped." {
+		t.Fatalf("expected scout cancellation outcome, got %+v", oCan)
+	}
+
+	// 6. Audit 4611.10 + 4611.14: scoutLine branches, hasMultipleScoutFamilies,
+	// formatScoutCost (est.), and uninstalled CLI refusal without scoutWorker.
+	for _, tc := range []struct {
+		sc   *core.AuditScoutTelemetry
+		want string
+	}{
+		{&core.AuditScoutTelemetry{Status: "skipped", Error: "claude not signed in"}, "skipped — claude not signed in"},
+		{&core.AuditScoutTelemetry{Status: "failed", Error: "boom"}, "failed — boom"},
+		{&core.AuditScoutTelemetry{Status: "partial", Models: []string{"claude/haiku"}, AgentsRan: 3, SlicesTotal: 4, SlicesOK: 2}, "partial — 3 agents"},
+	} {
+		got := (&auditView{Scout: tc.sc}).scoutLine()
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("scoutLine(%+v) = %q, want %q", tc.sc, got, tc.want)
+		}
+	}
+	haikuSpec, _ := scout.ParseModelSpec("claude/haiku")
+	deepseekSpec, _ := scout.ParseModelSpec("opencode/deepseek-v4.1-flash-free")
+	if hasMultipleScoutFamilies([]scout.ModelSpec{haikuSpec, haikuSpec}) {
+		t.Errorf("same-family models wrongly reported as multi-family")
+	}
+	if !hasMultipleScoutFamilies([]scout.ModelSpec{haikuSpec, deepseekSpec}) {
+		t.Errorf("claude + deepseek should be reported as multi-family")
+	}
+	if got := formatScoutCost(&core.AuditScoutTelemetry{CostUSD: 0.0123, Estimated: true}); got != "$0.0123 (est.)" {
+		t.Errorf("formatScoutCost(estimated) = %q", got)
+	}
+
+	// Uninstalled CLI refusal without scoutWorker hook.
+	t.Setenv("PATH", t.TempDir())
+	pReal := newTestProc(t)
+	if why := pReal.scoutModelUnavailable(haikuSpec, false); !strings.Contains(why, "isn't installed") {
+		t.Errorf("expected uninstalled CLI refusal, got %q", why)
 	}
 }
 

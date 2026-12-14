@@ -722,18 +722,14 @@ func newCLIScoutRunner(c *cli, confine bool) *cliScoutRunner {
 
 func newRunnerScoutWorker(p *runnerProc, confine bool, onActivity func()) *cliScoutRunner {
 	var prices []burnPrice
-	if p != nil && p.c != nil {
+	if p.c != nil {
 		prices = p.c.loadBurnPrices(false)
 	}
-	proc := p
-	if proc == nil {
-		proc = &runnerProc{}
-	}
 	return &cliScoutRunner{
-		c:          proc.c,
+		c:          p.c,
 		confine:    confine,
 		prices:     prices,
-		proc:       proc,
+		proc:       p,
 		onActivity: onActivity,
 	}
 }
