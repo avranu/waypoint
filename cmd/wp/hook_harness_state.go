@@ -2,12 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
@@ -1076,4 +1078,308 @@ func (c *cli) detachUsageSync(sessionID, transcriptPath string) {
 		"transcript_path": transcriptPath,
 	})
 	detachWP(payload, nil, "usage", "sync", "--hook")
+}
+
+// harnessModelState records the last observed model and recency timestamp for a
+// non-Claude session in State.SessionModels (WP-2283).
+type harnessModelState struct {
+	Model     string    `json:"model"`
+	UpdatedAt time.Time `json:"updated_at,omitzero"`
+}
+
+const (
+	// sessionModelTTL expires dormant SessionModels entries when a harness
+	// (such as standalone Antigravity) never fires SessionEnd. Active sessions
+	// stay fresh via modelTouchInterval refreshes.
+	sessionModelTTL = 24 * time.Hour
+	// modelTouchInterval throttles LRU timestamp refreshes for steady-state
+	// sessions so active long-lived sessions are not evicted ahead of idle ones
+	// without rewriting state.json on every hook call.
+	modelTouchInterval = 10 * time.Minute
+)
+
+// sameObservedModel compares two normalized model strings to avoid spurious
+// ping-pong switches when one source omits an effort suffix (e.g. Antigravity
+// wire "gemini-4-neon" vs transcript "gemini-4-neon-high"). It returns
+// same=true when the base model matches and at least one side omits effort
+// (or both share the same effort), preferring the more specific effort-bearing
+// string in keep. Genuine effort changes ("gemini-4-neon-high" -> "gemini-4-neon-low")
+// and model/variant changes ("gpt-5.1-codex" -> "gpt-5.1-codex-max") return same=false.
+func sameObservedModel(prev, next string) (same bool, keep string) {
+	if prev == next {
+		return true, prev
+	}
+	prevBase, prevEff := strength.SplitEffort(prev)
+	nextBase, nextEff := strength.SplitEffort(next)
+	if prevBase != nextBase {
+		return false, next
+	}
+	if prevEff != "" && nextEff != "" && prevEff != nextEff {
+		return false, next
+	}
+	if prevEff == "" && nextEff != "" {
+		return true, next
+	}
+	return true, prev
+}
+
+func oldestModelSession(m map[string]*harnessModelState, keep string) string {
+	var oldest string
+	var oldestAt time.Time
+	for k, v := range m {
+		if k == keep {
+			continue
+		}
+		var at time.Time
+		if v != nil {
+			at = v.UpdatedAt
+		}
+		if oldest == "" || at.Before(oldestAt) || (at.Equal(oldestAt) && k < oldest) {
+			oldest, oldestAt = k, at
+		}
+	}
+	return oldest
+}
+
+// observeHarnessModel records the resolved model for a non-Claude session.
+// When reset is true (SessionStart), it establishes or replaces the baseline
+// without emitting a switch (and clears any stale baseline when model is empty
+// unless preserveOnEmpty is set, as on resume/compact). Otherwise, when a
+// concrete model differs from the previously recorded baseline, it updates
+// State.SessionModels atomically under the state lock and returns (prev, true)
+// so two racing hooks emit a single PostModelSwitch (WP-2283).
+func (c *cli) observeHarnessModel(sessionID, model string, reset, preserveOnEmpty bool) (from string, switched bool) {
+	if sessionID == "" || c.dir == "" {
+		return "", false
+	}
+	model = normalizeObservedModel(model)
+	if model == "" {
+		if reset && !preserveOnEmpty {
+			c.clearHarnessModel(sessionID)
+		}
+		return "", false
+	}
+	now := hookNow()
+	if !reset {
+		if cur := c.loadState().SessionModels[sessionID]; cur != nil && (cur.UpdatedAt.IsZero() || now.Sub(cur.UpdatedAt) <= sessionModelTTL) {
+			if same, keep := sameObservedModel(cur.Model, model); same && keep == cur.Model && !cur.UpdatedAt.IsZero() && now.Sub(cur.UpdatedAt) < modelTouchInterval {
+				return "", false
+			}
+		}
+	}
+	err := c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		if s.SessionModels == nil {
+			s.SessionModels = map[string]*harnessModelState{}
+		}
+		for k, v := range s.SessionModels {
+			if v == nil || (!v.UpdatedAt.IsZero() && now.Sub(v.UpdatedAt) > sessionModelTTL) {
+				delete(s.SessionModels, k)
+			}
+		}
+		cur := s.SessionModels[sessionID]
+		var prev string
+		if cur != nil {
+			prev = cur.Model
+		}
+		if reset {
+			if prev == model && cur != nil && !cur.UpdatedAt.IsZero() && now.Sub(cur.UpdatedAt) < modelTouchInterval {
+				return
+			}
+			s.SessionModels[sessionID] = &harnessModelState{Model: model, UpdatedAt: now}
+		} else if prev != "" {
+			if same, keep := sameObservedModel(prev, model); same {
+				if keep != prev || cur == nil || cur.UpdatedAt.IsZero() || now.Sub(cur.UpdatedAt) >= modelTouchInterval {
+					s.SessionModels[sessionID] = &harnessModelState{Model: keep, UpdatedAt: now}
+				}
+				return
+			}
+			s.SessionModels[sessionID] = &harnessModelState{Model: model, UpdatedAt: now}
+			from, switched = prev, true
+		} else {
+			s.SessionModels[sessionID] = &harnessModelState{Model: model, UpdatedAt: now}
+		}
+		for len(s.SessionModels) > harnessStateCap {
+			delete(s.SessionModels, oldestModelSession(s.SessionModels, sessionID))
+		}
+	})
+	if err != nil {
+		return "", false
+	}
+	return from, switched
+}
+
+func (c *cli) clearHarnessModel(sessionID string) {
+	if sessionID == "" || c.dir == "" {
+		return
+	}
+	if c.loadState().SessionModels[sessionID] == nil {
+		return
+	}
+	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		delete(s.SessionModels, sessionID)
+	})
+}
+
+func resolveHarnessHookModel(cliName string, in hookEventInput, allowTranscript bool) (model, effort string) {
+	if m := normalizeObservedModel(in.Model); m != "" {
+		return m, cmpStr(in.effortLevel(), strength.Parse(m, "").Effort)
+	}
+	if !allowTranscript {
+		return "", ""
+	}
+	return harnessLatestModel(cliName, in.SessionID, in.TranscriptPath)
+}
+
+func (c *cli) baselineHarnessHookModel(adapter harness.Adapter, in hookEventInput) {
+	if adapter.Caps().NativeModelSwitch || in.SessionID == "" || in.AgentID != "" {
+		return
+	}
+	model, _ := resolveHarnessHookModel(adapter.Name(), in, true)
+	preserveOnEmpty := in.Source == "resume" || in.Source == "compact"
+	c.observeHarnessModel(in.SessionID, model, true, preserveOnEmpty)
+}
+
+// deferHarnessModelObservation returns a post-write callback that resolves the
+// hook's model, updates State.SessionModels atomically, and emits a synthetic
+// PostModelSwitch on change (WP-2283). Running observation after
+// writeAdapterReply keeps transcript reads and state-lock waits off the hook
+// reply's critical path.
+func (c *cli) deferHarnessModelObservation(adapter harness.Adapter, in hookEventInput, caps harness.Capabilities, allowTranscript, noPrompts bool) func() {
+	if caps.NativeModelSwitch || in.SessionID == "" || in.AgentID != "" {
+		return nil
+	}
+	if in.HookEventName == harness.EventSubagentStart || in.HookEventName == harness.EventSubagentStop {
+		return nil
+	}
+	return func() {
+		model, effort := resolveHarnessHookModel(adapter.Name(), in, allowTranscript)
+		if model == "" {
+			return
+		}
+		// Guard against unbound or expired Antigravity subagents (missing from
+		// SubagentLaunches) on cold-start or model-change paths without adding
+		// SQLite I/O to steady-state same-model hooks (Audit #4317.11).
+		if adapter.Name() == "antigravity" {
+			cur := c.loadState().SessionModels[in.SessionID]
+			same := false
+			if cur != nil {
+				same, _ = sameObservedModel(cur.Model, model)
+			}
+			if cur == nil || !same {
+				if antigravityParentOf(in.SessionID, in.TranscriptPath) != "" {
+					if cur != nil {
+						c.clearHarnessModel(in.SessionID)
+					}
+					return
+				}
+			}
+		}
+		from, switched := c.observeHarnessModel(in.SessionID, model, false, false)
+		if !switched {
+			return
+		}
+		c.sendModelSwitchAfter(in, caps, from, model, effort, noPrompts)
+	}
+}
+
+type modelSwitchPayload struct {
+	Harness        string          `json:"harness"`
+	SessionID      string          `json:"session_id"`
+	Cwd            string          `json:"cwd,omitempty"`
+	TranscriptPath string          `json:"transcript_path,omitempty"`
+	FromModel      string          `json:"from_model"`
+	ToModel        string          `json:"to_model"`
+	PermissionMode string          `json:"permission_mode,omitempty"`
+	EffortRaw      json.RawMessage `json:"effort,omitempty"`
+	Source         string          `json:"source,omitempty"`
+	NoPrompts      bool            `json:"no_prompts,omitempty"`
+}
+
+func buildModelSwitchPayload(in hookEventInput, from, to, effort string, noPrompts bool) modelSwitchPayload {
+	effRaw := in.EffortRaw
+	if in.effortLevel() == "" && effort != "" {
+		effRaw, _ = json.Marshal(map[string]string{"level": effort})
+	}
+	return modelSwitchPayload{
+		Harness:        in.Harness,
+		SessionID:      in.SessionID,
+		Cwd:            in.Cwd,
+		TranscriptPath: in.TranscriptPath,
+		FromModel:      from,
+		ToModel:        to,
+		PermissionMode: in.PermissionMode,
+		EffortRaw:      effRaw,
+		Source:         "inferred",
+		NoPrompts:      noPrompts,
+	}
+}
+
+// detachModelSwitchWP swaps detachWP in tests to verify detached dispatch for
+// synchronous harnesses without re-execing the test binary.
+var detachModelSwitchWP = detachWP
+
+func (c *cli) detachModelSwitch(p modelSwitchPayload) bool {
+	if c.server() == "" || c.token() == "" {
+		return true
+	}
+	payload, err := json.Marshal(p)
+	if err != nil {
+		return false
+	}
+	var env []string
+	if c.agent != "" {
+		env = append(env, "WAYPOINT_AGENT="+c.agent)
+	}
+	return detachModelSwitchWP(payload, env, "hook", "model-switch")
+}
+
+// sendModelSwitchAfter sends the synthetic PostModelSwitch after the hook has
+// written its reply. Synchronous harnesses (!caps.AsyncHooks) spawn a detached
+// `wp hook model-switch` process so network latency or a downed server never
+// stalls hook exit; throwaway test builds and async harnesses send inline.
+func (c *cli) sendModelSwitchAfter(in hookEventInput, caps harness.Capabilities, from, to, effort string, noPrompts bool) {
+	if c.server() == "" || c.token() == "" {
+		return
+	}
+	p := buildModelSwitchPayload(in, from, to, effort, noPrompts)
+	if !caps.AsyncHooks && c.detachModelSwitch(p) {
+		return
+	}
+	c.sendModelSwitch(p)
+}
+
+func (c *cli) sendModelSwitch(p modelSwitchPayload) {
+	if p.SessionID == "" || p.ToModel == "" {
+		return
+	}
+	sw := hookEventInput{
+		Harness:        p.Harness,
+		SessionID:      p.SessionID,
+		Cwd:            p.Cwd,
+		TranscriptPath: p.TranscriptPath,
+		HookEventName:  harness.EventPostModelSwitch,
+		RawEvent:       harness.EventPostModelSwitch,
+		Source:         cmpStr(p.Source, "inferred"),
+		FromModel:      p.FromModel,
+		ToModel:        p.ToModel,
+		Model:          p.ToModel,
+		PermissionMode: p.PermissionMode,
+		EffortRaw:      p.EffortRaw,
+	}
+	evalHookEvent(c, sw, p.NoPrompts)
+}
+
+func hookModelSwitch(c *cli, stdin io.Reader) {
+	var p modelSwitchPayload
+	if err := json.NewDecoder(io.LimitReader(stdin, 64<<10)).Decode(&p); err != nil {
+		return
+	}
+	if c.agent == "" && p.Harness != "" {
+		if _, set := c.explicitAgent(); !set {
+			if a := harness.ByName(p.Harness); a != nil {
+				c.agent = a.AgentIdentity()
+			}
+		}
+	}
+	c.sendModelSwitch(p)
 }
