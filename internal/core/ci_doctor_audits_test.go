@@ -705,6 +705,9 @@ func TestCIDoctorGatewayAuditsBoundaryAndRecoveryBranches(t *testing.T) {
 		if len(findings) != 1 || findings[0].Level != "warn" {
 			t.Fatalf("below recovery with no waiting: findings = %+v, want 1 warn", findings)
 		}
+		if d := findings[0].Detail; !strings.Contains(d, "if it lasts past the recovery threshold") || strings.Contains(d, "stopped it") || strings.Contains(d, "recovered") {
+			t.Fatalf("doctor below the threshold must say the server will act, not that it did: %q", d)
+		}
 		ae.s.CheckAudits(ae.ctx)
 		ae.work()
 		for _, jid := range []int64{c1.ID, c2.ID, c3.ID} {
@@ -715,12 +718,30 @@ func TestCIDoctorGatewayAuditsBoundaryAndRecoveryBranches(t *testing.T) {
 		}
 		// Advance clock 2 minutes -> all 3 cross their recovery boundaries (26m queued, 16m silent poll, 46m no-task)!
 		ae.setClock(now.Add(2 * time.Minute))
+		// The read-only doctor has stopped nothing: past the threshold it says
+		// the sweep stops the job, never that the server already did (c10131).
+		findings, err = ae.s.doctorGatewayAudits(ae.ctx, ae.admin, ae.clockNow())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(findings) != 1 || !strings.Contains(findings[0].Detail, "the next recovery sweep stops it") || strings.Contains(findings[0].Detail, "stopped it") || strings.Contains(findings[0].Detail, "recovered") {
+			t.Fatalf("doctor past the threshold, before the sweep: findings = %+v", findings)
+		}
+		for _, jid := range []int64{c1.ID, c2.ID, c3.ID} {
+			var st string
+			if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, jid).Scan(&st); err != nil || st != "running" {
+				t.Fatalf("the read-only doctor changed job %d: state=%q (%v)", jid, st, err)
+			}
+		}
 		ae.s.CheckAudits(ae.ctx)
 		ae.work()
 		for _, jid := range []int64{c1.ID, c2.ID, c3.ID} {
-			var st string
-			if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, jid).Scan(&st); err != nil || st != "failed" {
+			var st, msg string
+			if err := ae.s.db.R.QueryRow(`SELECT state, coalesce(error, '') FROM runner_jobs WHERE id = ?`, jid).Scan(&st, &msg); err != nil || st != "failed" {
 				t.Fatalf("job %d not recovered past boundary: state=%q (%v)", jid, st, err)
+			}
+			if !strings.HasSuffix(msg, "The server stopped it.") || strings.Contains(msg, "recovery sweep") {
+				t.Errorf("job %d recovered by the sweep: error = %q, want the sweep's own account", jid, msg)
 			}
 		}
 	})

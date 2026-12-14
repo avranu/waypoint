@@ -723,6 +723,10 @@ const (
 	gatewayServerNoTaskRecover     = 45 * time.Minute
 )
 
+// wedgedGatewayJob is what inspectGatewayAudits saw. It is shared by the
+// read-only doctor and the recovery sweep, so why states only the observed
+// condition; each caller adds what it did or will do about it (doctorNote,
+// recoveredNote), never the inspector.
 type wedgedGatewayJob struct {
 	jobID       int64
 	auditID     int64
@@ -730,6 +734,21 @@ type wedgedGatewayJob struct {
 	errKind     string
 	why         string
 	recoverable bool
+}
+
+// doctorNote is the read-only doctor's account: it has changed nothing, so it
+// says where the job stands against the server's recovery threshold.
+func (w wedgedGatewayJob) doctorNote() string {
+	if w.recoverable {
+		return w.why + " It is past the server's recovery threshold, so the next recovery sweep stops it."
+	}
+	return w.why + " The server stops it if it lasts past the recovery threshold."
+}
+
+// recoveredNote is the recovery sweep's account, written with the job's
+// failure only by the write that fails it.
+func (w wedgedGatewayJob) recoveredNote() string {
+	return w.why + " The server stopped it."
 }
 
 type gatewayAuditHealthReport struct {
@@ -842,11 +861,6 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 			rep.active++
 		}
 		if flagged {
-			if w.recoverable {
-				w.why += " The server recovered it."
-			} else {
-				w.why += " The server will recover it if it persists."
-			}
 			rep.flagged = append(rep.flagged, w)
 			if w.recoverable {
 				rep.recoverable = append(rep.recoverable, w)
@@ -919,9 +933,9 @@ func (s *Service) doctorGatewayAudits(ctx context.Context, actor *Actor, now tim
 			break
 		}
 		if w.auditID > 0 {
-			details = append(details, fmt.Sprintf("Audit #%d (job #%d): %s", w.auditID, w.jobID, w.why))
+			details = append(details, fmt.Sprintf("Audit #%d (job #%d): %s", w.auditID, w.jobID, w.doctorNote()))
 		} else {
-			details = append(details, fmt.Sprintf("Job #%d: %s", w.jobID, w.why))
+			details = append(details, fmt.Sprintf("Job #%d: %s", w.jobID, w.doctorNote()))
 		}
 	}
 	if sustainedErrs {
@@ -998,7 +1012,7 @@ func (s *Service) checkGatewayAuditHealth(ctx context.Context) {
 		}
 		resJSON, _ := json.Marshal(resMap)
 		if err := s.write(ctx, SystemActor(), func(t *tx) error {
-			return t.finishRunnerJob(ctx, w.jobID, "failed", nil, resJSON, w.why)
+			return t.finishRunnerJob(ctx, w.jobID, "failed", nil, resJSON, w.recoveredNote())
 		}); err != nil {
 			s.log.WarnContext(ctx, "gateway audit: recover wedged job", "job", w.jobID, "audit", w.auditID, "err", err)
 			continue
