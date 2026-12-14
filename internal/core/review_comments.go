@@ -903,8 +903,9 @@ func (s *Service) recordVerdict(ctx context.Context, t *tx, id, prID int64, to, 
 // Waypoint's bot where one is set up: the verdict's emoji (once), a reply
 // when there is something to say (always for a rejection, a partial
 // acceptance or a comment that needs a person; for a fix, only with a
-// note), and the thread resolved when it is fixed, rejected, resolved, deferred or dismissed (where the
-// forge allows). A rejected or dismissed Waypoint finding is dismissed, so
+// note), and the thread resolved when it is fixed, rejected, resolved or
+// deferred, or dismissed when it is a Waypoint finding's (where the forge
+// allows). A rejected or dismissed Waypoint finding is dismissed, so
 // it stops blocking the review gate.
 func (s *Service) markComment(ctx context.Context, pr *PullRequest, rc *PRReviewComment, to, note, fixSHA string, by rcBy, round int) error {
 	return s.markCommentWithReply(ctx, pr, rc, to, note, fixSHA, "", by, round)
@@ -939,7 +940,10 @@ func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc 
 		}
 	}
 	onForge := false
-	if (to == VerdictFixed || to == VerdictRejected || to == VerdictResolved || to == VerdictDeferred || to == VerdictDismissed) && rc.Kind == "inline" && rc.threadID != "" {
+	// A dismissal resolves the thread only of a Waypoint finding's comment: a
+	// person's conversation stays open on the forge (WP-2379).
+	resolveOn := to == VerdictFixed || to == VerdictRejected || to == VerdictResolved || to == VerdictDeferred || (to == VerdictDismissed && rc.FindingID != 0)
+	if resolveOn && rc.Kind == "inline" && rc.threadID != "" {
 		if th, ok := s.Forges.(ForgeThreads); ok {
 			fp := &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA}
 			err := th.ResolveThread(ctx, bot, pr.Repo, fp, ReviewThread{ID: rc.threadID, Path: rc.Path, Line: rc.Line})

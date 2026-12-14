@@ -232,6 +232,126 @@ func TestReopenFindingRacesDismissalResolve(t *testing.T) {
 	}
 }
 
+// A reopen in Waypoint is not undone by a resolve Waypoint's own account
+// makes on the forge afterwards (a dismissal's background resolve, a second
+// concurrent reopen, a withdrawal or a verdict landing late): the next check
+// keeps the finding open. A person resolving the thread still resolves it.
+func TestReopenedFindingSurvivesWaypointsOwnLateResolve(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.gate("P2")
+	se.pullHook("opened", testPR)
+	se.drain()
+	fs := se.findings(5)
+	if len(fs) != 1 {
+		t.Fatalf("findings = %+v", fs)
+	}
+	if _, err := se.s.DismissFinding(se.ctx, se.admin, fs[0].ID, "false positive"); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	if _, err := se.s.ReopenFinding(se.ctx, se.admin, fs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	pr := se.pr(5)
+	f, err := se.s.forgeByID(se.ctx, pr.ForgeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	th := ReviewThread{ID: fs[0].threadID}
+	if err := se.sg.ResolveThread(se.ctx, botForge(f), pr.Repo, &ForgePR{Number: pr.Number}, th); err != nil {
+		t.Fatal(err)
+	}
+	se.s.checkPR(se.ctx, pr.ID, "test")
+	if got := se.findings(5); got[0].State != FindingOpen {
+		t.Fatalf("finding after Waypoint's late resolve = %s, want open", got[0].State)
+	}
+
+	se.sg.sm.Lock()
+	se.sg.threads[0].ResolvedBy = "sam"
+	se.sg.sm.Unlock()
+	se.s.checkPR(se.ctx, pr.ID, "test")
+	if got := se.findings(5); got[0].State != FindingResolved {
+		t.Fatalf("finding after a person resolved the thread = %s, want resolved", got[0].State)
+	}
+}
+
+// A close scheduled for a finding that is open again by the time it runs (a
+// dismissal reopened before its background close) neither replies nor
+// resolves: the thread must not say "Dismissed" over an open finding.
+func TestCloseFindingThreadSkipsReopenedFinding(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.gate("P2")
+	se.pullHook("opened", testPR)
+	se.drain()
+	fs := se.findings(5)
+	if len(fs) != 1 || fs[0].State != FindingOpen || fs[0].threadID == "" {
+		t.Fatalf("findings = %+v", fs)
+	}
+	se.sg.sm.Lock()
+	replies := len(se.sg.replies)
+	se.sg.sm.Unlock()
+	dismissed := *fs[0]
+	dismissed.State = FindingDismissed // what the close was scheduled for
+	se.s.closeFindingThread(se.ctx, se.pr(5), &dismissed, "Dismissed in Waypoint by Ada.", true)
+	se.sg.sm.Lock()
+	defer se.sg.sm.Unlock()
+	if len(se.sg.replies) != replies {
+		t.Errorf("replies = %v, want none added for an open finding", se.sg.replies[replies:])
+	}
+	if se.sg.threads[0].Resolved {
+		t.Errorf("an open finding's thread was resolved")
+	}
+}
+
+// Dismissing a person's own inline comment (no finding behind it) leaves
+// their conversation open on the forge; only a finding's thread is resolved.
+func TestDismissPersonsInlineCommentLeavesThreadOpen(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.gate("P2")
+	se.pullHook("opened", testPR)
+	se.drain()
+	se.sg.sm.Lock()
+	se.sg.threads = append(se.sg.threads, ReviewThread{ID: "TX", Path: "app/login.go", Line: 12,
+		Comments: []ThreadComment{{ID: "9", Author: "alice", Body: "Consider logging the user id here.", At: se.s.now()}}})
+	se.sg.sm.Unlock()
+	pr := se.pr(5)
+	if _, err := se.s.syncReviewComments(se.ctx, pr); err != nil {
+		t.Fatal(err)
+	}
+	// alice's comment is held as outside text until a person lets it through.
+	if _, err := se.s.db.W.Exec(`UPDATE outside_pr_text SET state = 'approved' WHERE pr_id = ? AND external_id = '9'`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.syncReviewComments(se.ctx, pr); err != nil {
+		t.Fatal(err)
+	}
+	list, err := se.s.ListReviewComments(se.ctx, se.admin, pr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ref string
+	for _, rc := range list {
+		if rc.Kind == "inline" && rc.FindingID == 0 && rc.Author == "alice" {
+			ref = rc.Ref
+		}
+	}
+	if ref == "" {
+		t.Fatalf("no inline comment from alice in %d comments", len(list))
+	}
+	rc, err := se.s.DismissReviewComment(se.ctx, se.admin, ref, "not applicable")
+	if err != nil || rc.Verdict != VerdictDismissed {
+		t.Fatalf("DismissReviewComment = %+v %v", rc, err)
+	}
+	se.sg.sm.Lock()
+	defer se.sg.sm.Unlock()
+	for _, th := range se.sg.threads {
+		if th.ID == "TX" && th.Resolved {
+			t.Fatalf("a person's dismissed inline comment had its thread resolved")
+		}
+	}
+}
+
 // A forge without an unresolve route (Forgejo before 18) still lets the
 // finding reopen in Waypoint.
 func TestReopenFindingOnForgeWithoutUnresolve(t *testing.T) {

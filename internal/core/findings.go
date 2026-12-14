@@ -341,6 +341,19 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 			}
 			switch {
 			case th.Resolved && fnd.State == FindingOpen:
+				if voice.isBot(th.ResolvedBy) {
+					// Waypoint resolves a finding's thread only to mirror a
+					// state it already wrote. Once someone reopened the
+					// finding in Waypoint, a resolve by its own account is
+					// stale (it raced the reopen) and must not undo it.
+					reopened, err := s.reopenedInWaypoint(ctx, t, fnd.ID)
+					if err != nil {
+						return err
+					}
+					if reopened {
+						break
+					}
+				}
 				ch, err := s.setFindingState(ctx, t, fnd.ID, FindingResolved, byForge(th.ResolvedBy), "", "resolved the thread")
 				if err != nil {
 					return err
@@ -458,6 +471,20 @@ func (s *Service) resolvedOnForge(ctx context.Context, t *tx, id int64) (bool, e
 	return kind == "forge", nil
 }
 
+// reopenedInWaypoint reports whether an open finding was last opened by a
+// person or agent in Waypoint (a reopen), not by the forge or at creation.
+func (s *Service) reopenedInWaypoint(ctx context.Context, t *tx, id int64) (bool, error) {
+	var state, kind string
+	err := t.QueryRowContext(ctx, `SELECT state, by_kind FROM finding_events WHERE finding_id = ? AND old_state != state ORDER BY id DESC LIMIT 1`, id).Scan(&state, &kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return state == FindingOpen && (kind == "person" || kind == "agent"), nil
+}
+
 // projectsOfRepo are the projects a repo is attached to.
 func (s *Service) projectsOfRepo(ctx context.Context, forgeID int64, repo string) ([]int64, error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT project_id FROM project_repos WHERE forge_id = ? AND repo = ? COLLATE NOCASE ORDER BY project_id`, forgeID, repo)
@@ -555,43 +582,19 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 	if to == FindingOpen && fnd.State != FindingDismissed && fnd.State != FindingWithdrawn && fnd.State != FindingResolved {
 		return nil, invalid("only a dismissed, withdrawn or resolved finding can be reopened")
 	}
-	// Reopening unresolves the forge thread first and holds threadMu until the
-	// write is done, so a dismissal's background resolve can't land between
-	// the two (it re-reads the state under the same lock). A refusal that is
-	// not "unsupported" stops the reopen: the next check would see the thread
-	// still resolved and put the finding back (WP-2379).
-	var unlock func()
-	var reresolve func()
+	// Reopening unresolves the forge thread first and holds threadMu through
+	// the write, so a dismissal's background resolve (which re-reads the state
+	// under the same lock) can't land between the two. A refusal that is not
+	// "unsupported" stops the reopen, with nothing written. Nothing is rolled
+	// back after the write: a thread left open over a finding that didn't
+	// change is harmless, and a resolve by Waypoint's own account can't undo a
+	// reopen (syncFindings, reopenedInWaypoint) (WP-2379).
 	if to == FindingOpen && fnd.threadID != "" {
-		if cl, ok := s.Forges.(ForgeThreads); ok {
-			f, ferr := s.forgeByID(ctx, pr.ForgeID)
-			if ferr != nil {
-				s.log.WarnContext(ctx, "unresolve finding thread: forge", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", ferr)
-			} else {
-				th := ReviewThread{ID: fnd.threadID, Path: fnd.Path, Comments: []ThreadComment{{ID: fnd.commentID, SHA: fnd.headSHA}}}
-				if fnd.Line != nil {
-					th.Line = *fnd.Line
-				}
-				fp := &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA, URL: pr.URL}
-				s.threadMu.Lock()
-				unlock = s.threadMu.Unlock
-				uerr := cl.UnresolveThread(ctx, botForge(f), pr.Repo, fp, th)
-				switch {
-				case uerr == nil:
-					if fnd.State != FindingWithdrawn {
-						reresolve = func() {
-							if rerr := cl.ResolveThread(context.WithoutCancel(ctx), botForge(f), pr.Repo, fp, th); rerr != nil {
-								s.log.WarnContext(ctx, "re-resolve finding thread after a failed reopen", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", rerr)
-							}
-						}
-					}
-				case errors.Is(uerr, ErrUnsupported):
-					s.log.InfoContext(ctx, "forge cannot unresolve threads; reopening the finding in Waypoint only", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID)
-				default:
-					s.threadMu.Unlock()
-					s.log.WarnContext(ctx, "unresolve finding thread", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", uerr)
-					return nil, fmt.Errorf("the forge would not reopen the finding's thread, so the finding stays %s: %w", fnd.State, uerr)
-				}
+		if _, ok := s.Forges.(ForgeThreads); ok {
+			s.threadMu.Lock()
+			defer s.threadMu.Unlock()
+			if err := s.unresolveFindingThread(ctx, pr, fnd); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -611,14 +614,6 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 		t.emit(&Event{Kind: EvPRActivity, ProjectID: projectID, New: "finding", Data: map[string]any{"pr_id": pr.ID}})
 		return nil
 	})
-	if unlock != nil {
-		// The forge thread was reopened for a write that did not land: put it
-		// back, so the forge and Waypoint agree.
-		if (err != nil || !changed) && reresolve != nil {
-			reresolve()
-		}
-		unlock()
-	}
 	if err != nil {
 		return nil, err
 	}
@@ -630,7 +625,9 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 		s.goBG(func() {
 			bg := context.WithoutCancel(ctx)
 			if to == FindingDismissed {
-				s.closeFindingThread(bg, pr, fnd, msg, true)
+				closed := *fnd
+				closed.State = FindingDismissed
+				s.closeFindingThread(bg, pr, &closed, msg, true)
 			}
 			s.checkPR(bg, pr.ID, "dismiss")
 		})
@@ -640,6 +637,40 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 		return nil, err
 	}
 	return &out.BotFinding, nil
+}
+
+// unresolveFindingThread reopens a finding's thread on the forge, for a
+// reopen in Waypoint. A forge with no unresolve route (Forgejo before 18) is
+// not an error: the finding reopens in Waypoint only.
+func (s *Service) unresolveFindingThread(ctx context.Context, pr *PullRequest, fnd *findingRow) error {
+	cl, ok := s.Forges.(ForgeThreads)
+	if !ok {
+		return nil
+	}
+	f, err := s.forgeByID(ctx, pr.ForgeID)
+	if err != nil {
+		return fmt.Errorf("read the forge to reopen the finding's thread: %w", err)
+	}
+	err = cl.UnresolveThread(ctx, botForge(f), pr.Repo, &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA, URL: pr.URL}, findingThread(fnd))
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, ErrUnsupported):
+		s.log.InfoContext(ctx, "forge cannot unresolve threads; reopening the finding in Waypoint only", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID)
+		return nil
+	}
+	s.log.WarnContext(ctx, "unresolve finding thread", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", err)
+	return fmt.Errorf("the forge would not reopen the finding's thread, so the finding stays %s: %w", fnd.State, err)
+}
+
+// findingThread is the thread a finding sits in, from what Waypoint stored
+// (for when the forge's threads weren't read).
+func findingThread(fnd *findingRow) ReviewThread {
+	th := ReviewThread{ID: fnd.threadID, Path: fnd.Path, Comments: []ThreadComment{{ID: fnd.commentID, SHA: fnd.headSHA}}}
+	if fnd.Line != nil {
+		th.Line = *fnd.Line
+	}
+	return th
 }
 
 func findingPlace(f *findingRow) string {
@@ -674,6 +705,8 @@ func threadHasWaypointReplyMatching(th ReviewThread, pred func(string) bool) boo
 
 // closeFindingThread replies in a finding's thread and resolves it where
 // the forge lets Waypoint. Best effort: the finding's state is what counts.
+// fnd.State is the state it closes the thread for: a finding that has
+// changed state since is skipped (findingMovedOn).
 func (s *Service) closeFindingThread(ctx context.Context, pr *PullRequest, fnd *findingRow, msg string, resolve bool) {
 	s.closeFindingThreads(ctx, pr, []findingThreadClose{{finding: fnd, msg: msg, resolve: resolve}})
 }
@@ -723,12 +756,12 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 	resolved := make([]resolveItem, 0, len(active))
 	for _, it := range active {
 		fnd := it.finding
+		if s.findingMovedOn(ctx, pr, fnd) {
+			continue
+		}
 		th, found := byThreadID[fnd.threadID]
 		if !found {
-			th = ReviewThread{ID: fnd.threadID, Path: fnd.Path, Comments: []ThreadComment{{ID: fnd.commentID, SHA: fnd.headSHA}}}
-			if fnd.Line != nil {
-				th.Line = *fnd.Line
-			}
+			th = findingThread(fnd)
 		}
 		if it.msg != "" {
 			// The same note twice is a duplicate; a new one ("Fixed in <new-sha>"
@@ -808,10 +841,12 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 	}
 	// Under threadMu with the state read again: a finding reopened since
 	// (decideFinding unresolves under the same lock) must not be resolved.
+	// The replies above read it too, without the lock: a reopen racing them
+	// at worst leaves a note, which a resolve can't be taken back as easily.
 	s.threadMu.Lock()
 	defer s.threadMu.Unlock()
 	for _, rt := range resolved {
-		if cur, err := s.findingByID(ctx, s.db.R, rt.fnd.ID); err == nil && cur.State == FindingOpen {
+		if s.findingMovedOn(ctx, pr, rt.fnd) {
 			continue
 		}
 		if err := cl.ResolveThread(ctx, bf, pr.Repo, fp, rt.th); err != nil {
@@ -824,6 +859,19 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 			s.log.WarnContext(ctx, "resolve finding thread", "repo", pr.Repo, "number", pr.Number, "finding", rt.fnd.ID, "err", err)
 		}
 	}
+}
+
+// findingMovedOn reads a finding's state again before Waypoint replies in or
+// resolves its thread: fnd.State is the state the close was scheduled for,
+// and a finding that has left it since (reopened after a dismissal, say) is
+// left alone, as is one whose state can't be read.
+func (s *Service) findingMovedOn(ctx context.Context, pr *PullRequest, fnd *findingRow) bool {
+	cur, err := s.findingByID(ctx, s.db.R, fnd.ID)
+	if err != nil {
+		s.log.WarnContext(ctx, "read a finding before closing its thread", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", err)
+		return true
+	}
+	return cur.State != fnd.State
 }
 
 // findingThreadComments is where a finding's thread is among the review
