@@ -79,7 +79,7 @@ func cmdScoutRun(c *cli, args []string) error {
 	timeout := fs.Duration("timeout", scout.DefaultSliceTimeout, "per-slice timeout")
 	batchTimeout := fs.Duration("batch-timeout", scout.DefaultBatchTimeout, "overall batch timeout")
 	maxSlices := fs.Int("max-slices", scout.DefaultMaxSlices, "hard cap on total slice×model runs")
-	budget := fs.Float64("budget", scout.DefaultBudgetUSD, "soft dispatch budget cap in USD on reported or priced spend (unpriced and failed calls are listed, not counted)")
+	budget := fs.Float64("budget", scout.DefaultBudgetUSD, "soft dispatch budget cap in USD (calls that report no cost or have no price are charged an estimate)")
 	baseRef := fs.String("base", "", "git base `REF` for merge-base diff-scope tagging")
 	noConfine := fs.Bool("no-confine", false, "allow CLIs that cannot be confined (e.g. codex, antigravity) and read the live checkout instead of a snapshot of its tracked and unignored files")
 	dryRun := fs.Bool("dry-run", false, "check what would stop a real run (manifest, cheap-model rules, confinement, a pause, the snapshot listing) and CLI binaries on PATH, without invoking models")
@@ -722,11 +722,11 @@ func newCLIScoutRunner(c *cli, confine bool) *cliScoutRunner {
 func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scout.WorkerResponse, error) {
 	bin, ok := cliBinaries[req.Model.CLI]
 	if !ok {
-		return scout.WorkerResponse{}, fmt.Errorf("unknown scout CLI %q", req.Model.CLI)
+		return scout.WorkerResponse{NotStarted: true}, fmt.Errorf("unknown scout CLI %q", req.Model.CLI)
 	}
 	binPath, err := exec.LookPath(bin)
 	if err != nil {
-		return scout.WorkerResponse{}, fmt.Errorf("scout CLI %q (%s) not found on PATH: %w", req.Model.CLI, bin, err)
+		return scout.WorkerResponse{NotStarted: true}, fmt.Errorf("scout CLI %q (%s) not found on PATH: %w", req.Model.CLI, bin, err)
 	}
 
 	job := agentJob{
@@ -744,7 +744,7 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	if (req.Model.CLI == "antigravity" || req.Model.CLI == "codex") && req.SchemaJSON != "" {
 		f, terr := os.CreateTemp("", "wp-scout-schema-*.json")
 		if terr != nil {
-			return scout.WorkerResponse{}, fmt.Errorf("create temp schema file: %w", terr)
+			return scout.WorkerResponse{NotStarted: true}, fmt.Errorf("create temp schema file: %w", terr)
 		}
 		schemaTmp = f.Name()
 		_ = f.Close()
@@ -753,7 +753,7 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	}
 
 	if r.confine && !confinedCLIs[req.Model.CLI] {
-		return scout.WorkerResponse{}, fmt.Errorf("CLI %q cannot be confined to the checkout; use claude or opencode, or pass --no-confine", req.Model.CLI)
+		return scout.WorkerResponse{NotStarted: true}, fmt.Errorf("CLI %q cannot be confined to the checkout; use claude or opencode, or pass --no-confine", req.Model.CLI)
 	}
 
 	var drv *cliDriver
@@ -767,10 +767,10 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	case "codex":
 		drv, err = codexDriver(job, job.Prompt, req.WorkDir)
 	default:
-		return scout.WorkerResponse{}, fmt.Errorf("unsupported scout CLI %q", req.Model.CLI)
+		return scout.WorkerResponse{NotStarted: true}, fmt.Errorf("unsupported scout CLI %q", req.Model.CLI)
 	}
 	if err != nil {
-		return scout.WorkerResponse{}, err
+		return scout.WorkerResponse{NotStarted: true}, err
 	}
 
 	drvEnv := make(map[string]string, len(drv.env)+2)

@@ -725,3 +725,13 @@ func TestScoutAllSlicesFailedPrintsReportAndExitsNonZero(t *testing.T) {
 		t.Errorf("expected valid partial bundle JSON in stdout, got err=%v partial=%v out=%s", err, bundle.Meta.Partial, out)
 	}
 }
+
+// A scout call that fails before launching a model spent nothing, so it must
+// say so: --budget charges every other cost-less failure an estimate.
+func TestScoutRunnerMarksPreLaunchFailuresNotStarted(t *testing.T) {
+	r := &cliScoutRunner{}
+	resp, err := r.Run(context.Background(), scout.WorkerRequest{Model: scout.ModelSpec{CLI: "no-such-cli"}})
+	if err == nil || !resp.NotStarted {
+		t.Errorf("unknown CLI: want an error and NotStarted, got resp=%+v err=%v", resp, err)
+	}
+}

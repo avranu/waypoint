@@ -1103,25 +1103,24 @@ func TestScoutRateLimitWithNilErrorHasMessage(t *testing.T) {
 	}
 }
 
-// A failed, timed-out or unpriced call reports no cost; it must not be
-// charged a made-up amount (its reserved share is a per-call cap, the whole
-// remaining budget at Parallel=1), and the bundle must say that some spend
-// went unmeasured instead.
-func TestScoutUnmeasuredSpendIsReportedNotCharged(t *testing.T) {
+// A call that ran but reported no cost (it timed out, or its model has no
+// price) is charged an estimate, not its reserved share (the whole remaining
+// budget at Parallel=1); one that never launched a model is charged nothing.
+// The bundle keeps the estimate apart from CostUSD and the report says so.
+func TestScoutUnknownSpendIsChargedAnEstimate(t *testing.T) {
 	root := t.TempDir()
 	writeTestFile(t, root, "app.go", "package app\nfunc CheckAccessControl(role string) bool { return role == \"admin\" }\n")
+	payload := `{"verdict":"CLEAN","summary":"ok","checked":[{"path":"app.go","start_line":2,"end_line":2,"quote":"func CheckAccessControl(role string) bool"}],"claims":[],"leads":[],"not_checked":[]}`
 	var calls int32
 	runner := funcRunner{fn: func(ctx context.Context, req WorkerRequest) (WorkerResponse, error) {
 		switch atomic.AddInt32(&calls, 1) {
 		case 1:
-			return WorkerResponse{}, errors.New("scout CLI \"claude\" (claude) not found on PATH")
+			return WorkerResponse{NotStarted: true}, errors.New("scout CLI \"claude\" (claude) not found on PATH")
 		case 2:
 			return WorkerResponse{ErrorKind: StatusTimeout}, context.DeadlineExceeded
 		case 3:
-			payload := `{"verdict":"CLEAN","summary":"ok","checked":[{"path":"app.go","start_line":2,"end_line":2,"quote":"func CheckAccessControl(role string) bool"}],"claims":[],"leads":[],"not_checked":[]}`
-			return WorkerResponse{Structured: json.RawMessage(payload), Usage: TokenUsage{Input: 10, Unpriced: true}}, nil
+			return WorkerResponse{Structured: json.RawMessage(payload), Usage: TokenUsage{Input: 10000, Output: 1000, Unpriced: true}}, nil
 		}
-		payload := `{"verdict":"CLEAN","summary":"ok","checked":[{"path":"app.go","start_line":2,"end_line":2,"quote":"func CheckAccessControl(role string) bool"}],"claims":[],"leads":[],"not_checked":[]}`
 		return WorkerResponse{Structured: json.RawMessage(payload), Usage: TokenUsage{CostUSD: 0.01}}, nil
 	}}
 	haiku, _ := ParseModelSpec("haiku")
@@ -1136,17 +1135,90 @@ func TestScoutUnmeasuredSpendIsReportedNotCharged(t *testing.T) {
 	}
 	for _, sr := range b.Slices {
 		if sr.Status == StatusBudgetSkipped {
-			t.Errorf("slice %s was budget_skipped though only $0.01 was spent: %+v", sr.SliceID, b.Slices)
+			t.Errorf("slice %s was budget_skipped though the estimates are far below $1: %+v", sr.SliceID, b.Slices)
 		}
 	}
 	if got := atomic.LoadInt32(&calls); got != 4 {
 		t.Errorf("want 4 calls, got %d", got)
 	}
-	if !b.Meta.TotalUsage.Unpriced || !b.Meta.TotalUsage.Unmeasured {
-		t.Errorf("bundle should record unpriced and unmeasured spend, got %+v", b.Meta.TotalUsage)
+	u := b.Meta.TotalUsage
+	if !u.Unpriced || !u.Unmeasured {
+		t.Errorf("bundle should record unpriced and unmeasured spend, got %+v", u)
 	}
-	if md := RenderMarkdown(b); !strings.Contains(md, "not counted toward --budget") {
-		t.Errorf("report should say unmeasured spend is not counted toward --budget:\n%s", md)
+	// The timeout is charged the no-figure floor; the unpriced call its
+	// tokens at the fallback rate; the not-started call nothing.
+	floor := priceUnknownTokens(unknownToolReadTokens, unknownAnswerTokens, 0)
+	tokens := priceUnknownTokens(10000, 1000, 0)
+	if u.BudgetEstimateUSD < floor+tokens-1e-9 || u.BudgetEstimateUSD > 0.5 {
+		t.Errorf("BudgetEstimateUSD = %f, want about %f (timeout) + %f (unpriced tokens)", u.BudgetEstimateUSD, floor, tokens)
+	}
+	if u.CostUSD < 0.01-1e-9 || u.CostUSD > 0.01+1e-9 {
+		t.Errorf("CostUSD should hold only the reported $0.01, got %f", u.CostUSD)
+	}
+	if md := RenderMarkdown(b); !strings.Contains(md, "charged to --budget at an estimated $") {
+		t.Errorf("report should say unknown spend was charged to --budget at an estimate:\n%s", md)
+	}
+}
+
+// --budget must still stop a batch whose CLI reports no usage at all
+// (opencode's plain-text finish) or whose model has no price.
+func TestScoutBudgetBoundsUnmeasuredAndUnpricedRuns(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "app.go", "package app\nfunc CheckAccessControl(role string) bool { return role == \"admin\" }\n")
+	payload := `{"verdict":"CLEAN","summary":"ok","checked":[{"path":"app.go","start_line":2,"end_line":2,"quote":"func CheckAccessControl(role string) bool"}],"claims":[],"leads":[],"not_checked":[]}`
+	for name, usage := range map[string]TokenUsage{
+		"unmeasured": {Unmeasured: true},
+		"unpriced":   {Input: 50000, Output: 5000, Unpriced: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls int32
+			runner := funcRunner{fn: func(ctx context.Context, req WorkerRequest) (WorkerResponse, error) {
+				atomic.AddInt32(&calls, 1)
+				return WorkerResponse{Structured: json.RawMessage(payload), Usage: usage}, nil
+			}}
+			haiku, _ := ParseModelSpec("haiku")
+			var m Manifest
+			for i := range 50 {
+				m.Slices = append(m.Slices, Slice{ID: fmt.Sprintf("s%d", i), Question: "q"})
+			}
+			b, err := Run(context.Background(), RunConfig{
+				RepoRoot: root, Models: []ModelSpec{haiku}, Parallel: 1,
+				SliceTimeout: 5 * time.Second, BatchTimeout: 20 * time.Second,
+				BudgetUSD: 0.01, NoDedup: true,
+			}, m, runner, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			skipped := 0
+			for _, sr := range b.Slices {
+				if sr.Status == StatusBudgetSkipped {
+					skipped++
+				}
+			}
+			if got := atomic.LoadInt32(&calls); got != 1 || skipped != 49 || !b.Meta.Partial {
+				t.Errorf("a $0.01 budget should stop after the first estimated call: calls=%d budget_skipped=%d partial=%v", got, skipped, b.Meta.Partial)
+			}
+		})
+	}
+}
+
+// A call with no figure is charged at least the batch's mean measured call.
+func TestScoutUnknownSpendEstimateUsesMeasuredMean(t *testing.T) {
+	bs := newBatchState(RunConfig{Parallel: 1, BudgetUSD: 10})
+	floor := bs.unknownSpendEstimate(TokenUsage{Unmeasured: true}, "")
+	if want := priceUnknownTokens(unknownToolReadTokens, unknownAnswerTokens, 0); floor != want {
+		t.Errorf("no measured calls: estimate %f, want the floor %f", floor, want)
+	}
+	share, _, err := bs.reserveBudget(context.Background(), "claude")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs.reconcileBudget("claude", share, 0.9, true)
+	if got := bs.unknownSpendEstimate(TokenUsage{Unmeasured: true}, ""); got != 0.9 {
+		t.Errorf("after a measured $0.90 call: estimate %f, want 0.9", got)
+	}
+	if got := bs.unknownSpendEstimate(TokenUsage{Input: 1000, Unpriced: true}, ""); got != priceUnknownTokens(1000, 0, 0) {
+		t.Errorf("unpriced tokens should be priced at the fallback rate, got %f", got)
 	}
 }
 

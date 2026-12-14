@@ -149,9 +149,11 @@ type TokenUsage struct {
 	Estimated bool    `json:"estimated,omitempty"`
 	Unpriced  bool    `json:"unpriced,omitempty"`
 	// Unmeasured: a call didn't report what it spent (it failed, timed out,
-	// or its CLI's output carried no usage), so CostUSD (and --budget) leave
-	// that spend out.
+	// or its CLI's output carried no usage), so CostUSD leaves that spend out.
 	Unmeasured bool `json:"unmeasured,omitempty"`
+	// BudgetEstimateUSD is what --budget was charged for Unpriced and
+	// Unmeasured spend, on top of CostUSD.
+	BudgetEstimateUSD float64 `json:"budget_estimate_usd,omitempty"`
 }
 
 // Add accumulates another TokenUsage into u.
@@ -160,6 +162,7 @@ func (u *TokenUsage) Add(o TokenUsage) {
 	u.Output += o.Output
 	u.CacheRead += o.CacheRead
 	u.CostUSD += o.CostUSD
+	u.BudgetEstimateUSD += o.BudgetEstimateUSD
 	if o.Estimated {
 		u.Estimated = true
 	}

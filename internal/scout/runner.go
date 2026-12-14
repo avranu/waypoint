@@ -45,6 +45,9 @@ type WorkerResponse struct {
 	RateLimited bool
 	PlanLimit   bool
 	ErrorKind   string // optional: "timeout" | "rate_limited" | "canceled" | "error"
+	// NotStarted: the call failed before any model process was launched
+	// (unknown or missing CLI, refused confinement), so nothing was spent.
+	NotStarted bool
 }
 
 // WorkerRunner abstracts the underlying CLI execution so tests can substitute
@@ -166,6 +169,8 @@ type batchState struct {
 	spentUSD      float64
 	reservedUSD   float64
 	budgetUSD     float64
+	measuredUSD   float64 // reported or priced spend, for the mean an unknown call is charged
+	measuredCalls int
 	inFlightByCLI map[string]int
 	budgetWake    chan struct{}
 	fallback      *ModelSpec
@@ -252,7 +257,10 @@ func (bs *batchState) reserveBudget(ctx context.Context, cli string) (share floa
 	}
 }
 
-func (bs *batchState) reconcileBudget(cli string, reserved, actual float64) {
+// reconcileBudget releases a call's reservation and charges it actual, which
+// is its reported or priced cost when measured is set and otherwise the
+// estimate unknownSpendEstimate gave.
+func (bs *batchState) reconcileBudget(cli string, reserved, actual float64, measured bool) {
 	bs.mu.Lock()
 	if bs.inFlightByCLI[cli] > 0 {
 		bs.inFlightByCLI[cli]--
@@ -263,10 +271,51 @@ func (bs *batchState) reconcileBudget(cli string, reserved, actual float64) {
 	}
 	if actual > 0 {
 		bs.spentUSD += actual
+		if measured {
+			bs.measuredUSD += actual
+			bs.measuredCalls++
+		}
 	}
 	close(bs.budgetWake)
 	bs.budgetWake = make(chan struct{})
 	bs.mu.Unlock()
+}
+
+// Spend a call ran up but didn't report (it failed, timed out, its CLI gave
+// no usage, or its model has no price) is charged to --budget at an estimate,
+// so the cap still bounds a batch on such a CLI, without charging the call's
+// reserved share (the whole remaining budget at Parallel=1). Tokens are priced
+// at a Sonnet-class rate, above the cheap models scout runs, and a call with
+// no token figure at all is charged the larger of the batch's mean measured
+// call and its prompt plus a typical leaf's tool reads and answer.
+const (
+	unknownInputUSDPerMTok     = 3.00
+	unknownOutputUSDPerMTok    = 15.00
+	unknownCacheReadUSDPerMTok = 0.30
+	unknownToolReadTokens      = 8000
+	unknownAnswerTokens        = 2000
+)
+
+func priceUnknownTokens(input, output, cacheRead int64) float64 {
+	return float64(input)*unknownInputUSDPerMTok/1e6 +
+		float64(output)*unknownOutputUSDPerMTok/1e6 +
+		float64(cacheRead)*unknownCacheReadUSDPerMTok/1e6
+}
+
+// unknownSpendEstimate is what --budget charges a call whose usage u carries
+// no cost (Unpriced or Unmeasured) for prompt.
+func (bs *batchState) unknownSpendEstimate(u TokenUsage, prompt string) float64 {
+	est := priceUnknownTokens(u.Input, u.Output, u.CacheRead)
+	if !u.Unmeasured {
+		return est
+	}
+	est = max(est, priceUnknownTokens(int64(len(prompt)/4)+unknownToolReadTokens, unknownAnswerTokens, 0))
+	bs.mu.Lock()
+	if bs.measuredCalls > 0 {
+		est = max(est, bs.measuredUSD/float64(bs.measuredCalls))
+	}
+	bs.mu.Unlock()
+	return est
 }
 
 func (bs *batchState) isSpent(m ModelSpec) bool {
@@ -897,9 +946,9 @@ func runWithResilience(
 		if exceeded {
 			return WorkerResponse{}, StatusBudgetSkipped, nil
 		}
-		actualCost := 0.0
+		actualCost, measured := 0.0, false
 		defer func() {
-			bs.reconcileBudget(m.CLI, share, actualCost)
+			bs.reconcileBudget(m.CLI, share, actualCost, measured)
 		}()
 
 		callCtx, cancel := context.WithTimeout(ctx, cfg.SliceTimeout)
@@ -915,17 +964,26 @@ func runWithResilience(
 			Timeout:      cfg.SliceTimeout,
 			MaxBudgetUSD: share,
 		})
-		// --budget counts only spend that was reported or priced. share is
-		// the per-call cap handed to the CLI, not an estimate of spend (at
-		// Parallel=1 it is the whole remaining budget), so a call whose spend
-		// is unknown is not charged a guess: it is marked so the report
-		// says the total leaves it out (Unpriced for tokens with no price,
-		// Unmeasured for a call that failed or timed out without a figure,
-		// or whose worker reported no usage at all).
-		// --max-slices, --timeout and the CLI's own per-call cap bound it.
+		// --budget is charged reported or priced spend as it is. A call that
+		// ran but whose spend is unknown (Unpriced: tokens with no price;
+		// Unmeasured: it failed or timed out without a figure, or its
+		// worker reported no usage) is charged unknownSpendEstimate, capped
+		// at its share, and the estimate is kept apart from CostUSD so the
+		// report can say so. A call that never launched a model, or that a
+		// rate or plan limit refused, spent nothing and is charged nothing.
 		actualCost = r.Usage.CostUSD
-		if err != nil && actualCost <= 0 && !r.RateLimited && !r.PlanLimit && r.ErrorKind != StatusRateLimited {
+		measured = actualCost > 0
+		limited := r.RateLimited || r.PlanLimit || r.ErrorKind == StatusRateLimited
+		if err != nil && actualCost <= 0 && !limited && !r.NotStarted {
 			r.Usage.Unmeasured = true
+		}
+		if actualCost <= 0 && (r.Usage.Unpriced || r.Usage.Unmeasured) && !r.NotStarted {
+			est := bs.unknownSpendEstimate(r.Usage, p)
+			if share > 0 && est > share {
+				est = share
+			}
+			actualCost = est
+			r.Usage.BudgetEstimateUSD = est
 		}
 		totalUsage.Add(r.Usage)
 		totalToolCalls += r.ToolCalls
