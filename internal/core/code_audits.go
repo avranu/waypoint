@@ -1253,12 +1253,12 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			if a.Weakest != reviewFloorBar || m.Model == gatewayAuditModel {
 				in.GatewayWeakest = a.Weakest
 			}
-			// Only an audit with a model to go on to stops waiting on a
-			// backed-up gateway; any other waits as long as its job has.
-			later := slices.ContainsFunc(a.chain[a.Slot+1:], func(x AgentModel) bool { return x.CLI != GatewayCLI })
-			if later || a.Slot == len(a.chain)-1 && s.localAuditFallback(ctx, a, repo) {
-				in.GatewayQueueMax = int64(gatewayQueueMax / time.Second)
-			}
+			// Always bound how long a gateway audit may wait queued at the
+			// gateway regardless of whether a local fallback model exists: an
+			// unbounded queue wait lets wedged tasks sit for hours holding
+			// slots (WP-2362). Without a local fallback, queued_too_long maps
+			// to busy and requeues cleanly with backoff.
+			in.GatewayQueueMax = int64(GatewayQueueMax / time.Second)
 		}
 		if m.CLI != GatewayCLI && a.Slot < len(a.chain)-1 {
 			now := s.now()
@@ -1578,6 +1578,9 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			if att.Outcome = gatewayOutcome(kind); att.Outcome == "unreadable" {
 				a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
 			}
+			if kind == gatewayQueuedTooLong || kind == "unreachable" {
+				s.log.InfoContext(ctx, "gateway audit fast-failed", "audit", a.ID, "job", jobID, "task", anyString(j.Result["gateway_task"]), "kind", kind, "err", att.Error)
+			}
 		}
 		if att.Outcome == "spent" && m.CLI != "" && m.CLI != GatewayCLI && planUsageSpentError(j) {
 			s.auditSpent.note(s.now(), a.ownerID, m.CLI, m.Model)
@@ -1662,8 +1665,16 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 	if roundID == 0 {
 		return false
 	}
+	targetSHA := strings.TrimSpace(a.ToSHA)
+	if targetSHA == "" {
+		if bp := roundBeforePR(ctx, s.db.R, roundID); bp != nil {
+			targetSHA = strings.TrimSpace(bp.HeadSHA)
+		}
+	}
 	k1, k2, k3 := roundAuditKeys(roundID)
-	rows, err := s.db.R.QueryContext(ctx, `SELECT model, models, slot FROM code_audits
+	rows, err := s.db.R.QueryContext(ctx, `SELECT status, model, models, slot, coalesce(to_sha, ''), coalesce(attempts, '[]'),
+		  (SELECT count(*) FROM code_audit_findings f WHERE f.audit_id = code_audits.id)
+		FROM code_audits
 		WHERE id != ? AND status IN ('queued','running','done')
 		  AND (request_key IN (?, ?, ?) OR request_key LIKE ?)`,
 		a.ID, k1, k2, k3, roundFamilyPrefix(roundID))
@@ -1675,10 +1686,23 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var model, modelsJSON string
-		var slot int
-		if rows.Scan(&model, &modelsJSON, &slot) != nil {
+		var status, model, modelsJSON, sibToSHA, sibAttemptsJSON string
+		var slot, findings int
+		if rows.Scan(&status, &model, &modelsJSON, &slot, &sibToSHA, &sibAttemptsJSON, &findings) != nil {
 			continue
+		}
+		// A sibling that audited a different head commit does not cover a
+		// re-review on a newer head SHA (WP-2362).
+		if targetSHA != "" && sibToSHA != "" && !kernel.SameSHA(sibToSHA, targetSHA) {
+			continue
+		}
+		// A finished sibling that found nothing to read does not suppress a
+		// fallback audit.
+		if status == AuditDone && findings == 0 {
+			var sibAttempts []AuditAttempt
+			if json.Unmarshal([]byte(sibAttemptsJSON), &sibAttempts) == nil && (&CodeAudit{Attempts: sibAttempts}).readNothing() {
+				continue
+			}
 		}
 		if model != "" {
 			if strings.EqualFold(model, wantModel) {
@@ -1696,8 +1720,8 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 	return false
 }
 
-// localAuditFallback says whether a's chain, which ends at the gateway, may
-// fall back to claude/sonnet on its owner's own runner when the gateway
+// localAuditFallbackAllowed says whether a's chain, which ends at the gateway,
+// may fall back to claude/sonnet on its owner's own runner when the gateway
 // fails it (WP-2101): only the built-in chain (or a non-targeted paired :2 PR
 // audit carved out of the built-in chain, Audit #2850.3), which no admin
 // replaced and which doesn't name claude/sonnet already, never for a
@@ -1707,10 +1731,6 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 // unless allowSameFamily is set for standalone no_model_at_bar fallback, and
 // not already covered by a paired first-head audit), and
 // only with a runner online that would take the job. repo is a's, nil to read it.
-func (s *Service) localAuditFallback(ctx context.Context, a *CodeAudit, repo *stepRepo) bool {
-	return s.localAuditFallbackAllowed(ctx, a, repo, false)
-}
-
 func (s *Service) localAuditFallbackAllowed(ctx context.Context, a *CodeAudit, repo *stepRepo, allowSameFamily bool) bool {
 	n := len(a.chain)
 	if n == 0 || n >= auditMaxModels || a.chain[n-1].CLI != GatewayCLI || slices.Contains(a.chain, claudeSonnetAuditModel) {
@@ -2193,6 +2213,7 @@ func (s *Service) CheckAudits(ctx context.Context) {
 			s.passQueuedAudit(ctx, r.id, r.job)
 		}
 	}
+	s.checkGatewayAuditHealth(ctx)
 	s.sweepVerifyingFollowUpAudits(ctx)
 	if s.supersededSweeping.CompareAndSwap(false, true) {
 		bg := withoutLineLocks(context.WithoutCancel(ctx))
@@ -3206,6 +3227,7 @@ func (s *Service) cancelAudit(ctx context.Context, actor *Actor, id int64, reaso
 		return nil, err
 	}
 	if a.JobID != nil {
+		s.cancelGatewayTaskForJob(ctx, *a.JobID)
 		s.cancelStepJob(context.WithoutCancel(ctx), *a.JobID, jobReason)
 	}
 	return s.GetAudit(ctx, actor, id)

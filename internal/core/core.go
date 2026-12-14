@@ -178,10 +178,12 @@ type Service struct {
 	enqueueJobFn func(ctx context.Context, s *Service, a *Actor, in RunnerJobInput) (*RunnerJob, error)
 	lookupJobFn  func(ctx context.Context, s *Service, id int64) (*RunnerJob, error)
 
-	baseUpdated     sync.Map
-	gatewayRefused  sync.Map
-	gatewayLimits   sync.Map
-	staleChecksRead sync.Map
+	baseUpdated             sync.Map
+	gatewayRefused          sync.Map
+	gatewayLimits           sync.Map
+	gatewayLimitsRefreshing atomic.Bool
+	gwHealth                gatewayHealth
+	staleChecksRead         sync.Map
 
 	footprintUnknown sync.Map
 

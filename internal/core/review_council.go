@@ -351,8 +351,8 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 	if maxGW <= 0 {
 		maxGW = pipeline.DefaultMultiModelMaxConcurrentGateway
 	}
-	if maxGW > GatewayTasksInFlight {
-		maxGW = GatewayTasksInFlight
+	if gwLim := s.gatewayTaskLimit(ctx); maxGW > gwLim {
+		maxGW = gwLim
 	}
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
 
@@ -510,8 +510,8 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 	if maxGW <= 0 {
 		maxGW = pipeline.DefaultMultiModelMaxConcurrentGateway
 	}
-	if maxGW > GatewayTasksInFlight {
-		maxGW = GatewayTasksInFlight
+	if gwLim := s.gatewayTaskLimit(ctx); maxGW > gwLim {
+		maxGW = gwLim
 	}
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
 	gate := s.claudeGateFor(ctx, st)
