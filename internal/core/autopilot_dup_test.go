@@ -767,3 +767,104 @@ func TestStartingDispatchRefusesConcurrentForeignSessionExplicitTake(t *testing.
 		t.Fatalf("concurrent session hijacked StepStarting next_session = %d, want NULL", bound.Int64)
 	}
 }
+
+// TestStartingDispatchOwnTakeSurvivesReservationLapse covers audit 4346.1: a
+// runner whose prestart wp next KEY comes after HandoffReserve (10 minutes,
+// say it waited for a slot) still takes its own task, because the step's
+// active_issue lock, not the reservation lease, keeps others off it; another
+// agent identity is still refused.
+func TestStartingDispatchOwnTakeSurvivesReservationLapse(t *testing.T) {
+	a := newSweepEnv(t)
+	next := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Slow start", Agent: "claude"})
+	a.tick(time.Minute)
+	st := a.ownStep()
+	if st.state != StepStarting || !st.nextIssue.Valid || st.nextIssue.Int64 != next.ID {
+		t.Fatalf("expected StepStarting for %d, got %+v", next.ID, st)
+	}
+	a.setClock(a.clockNow().Add(HandoffReserve + 20*time.Minute))
+
+	other := *a.ag
+	other.Session = 0
+	other.Agent = "codex"
+	if _, err := a.s.AgentTake(a.ctx, &other, next.Key, ""); err == nil {
+		t.Fatalf("another agent identity took %s from a starting autopilot dispatch", next.Key)
+	}
+	prestarted := *a.ag
+	prestarted.Session = 0
+	if _, err := a.s.AgentTake(a.ctx, &prestarted, next.Key, ""); err != nil {
+		t.Fatalf("autopilot's own prestart take after the reservation lapsed: %v", err)
+	}
+}
+
+// TestOldOrPersonSessionOnStartBranchDoesNotBind covers audit 4346.2 and the
+// same gap in an explicit take: a session that began before the start, or one
+// a person typed into, does not become autopilot's session by being on the
+// start's branch or in its worktree, through the hook, the sweep or wp next KEY.
+func TestOldOrPersonSessionOnStartBranchDoesNotBind(t *testing.T) {
+	a := newSweepEnv(t)
+	oldRes, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "old-1", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.Branch = "main"
+		h.Cwd = "/work/main"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.setClock(a.clockNow().Add(30 * time.Minute))
+	next, st := t3StartStep(a, "autopilot-app-2", "/work/wt-app-2")
+	bound := func() sql.NullInt64 {
+		var b sql.NullInt64
+		_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&b)
+		return b
+	}
+
+	// The old session moves onto the start's branch and worktree and prompts.
+	oldActor := *a.ag
+	oldActor.Session = oldRes.Session
+	if _, err := a.s.SessionHook(a.ctx, &oldActor, []HookEvent{hook("box", "old-1", "UserPromptSubmit", func(h *HookEvent) {
+		h.Branch = "autopilot-app-2"
+		h.Cwd = "/work/wt-app-2"
+		h.Prompt = "keep going"
+	})}); err != nil {
+		t.Fatal(err)
+	}
+	if b := bound(); b.Valid {
+		t.Fatalf("hook bound session %d that began before the start", b.Int64)
+	}
+	if _, err := a.s.AgentTake(a.ctx, &oldActor, next.Key, ""); err == nil {
+		t.Fatalf("session %d that began before the start took %s by being on its branch", oldRes.Session, next.Key)
+	}
+
+	// A new session whose first prompt is a person's, on the start's branch.
+	a.tick(time.Minute)
+	personRes, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "person-1", "UserPromptSubmit", func(h *HookEvent) {
+		h.Branch = "autopilot-app-2"
+		h.Cwd = "/work/wt-app-2"
+		h.Prompt = "what is on this branch?"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := bound(); b.Valid {
+		t.Fatalf("hook bound session %d on a person's prompt", b.Int64)
+	}
+	if err := a.s.bindOwnSessions(a.ctx, a.admin.User.ID, a.p.ID, a.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if b := bound(); b.Valid {
+		t.Fatalf("sweep bound session %d (old %d, person %d)", b.Int64, oldRes.Session, personRes.Session)
+	}
+
+	// The start's own session still binds at SessionStart.
+	realRes, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-real", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.Branch = "autopilot-app-2"
+		h.Cwd = "/work/wt-app-2"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := bound(); !b.Valid || b.Int64 != realRes.Session {
+		t.Fatalf("next_session = %v, want the start's own session %d", b, realRes.Session)
+	}
+}

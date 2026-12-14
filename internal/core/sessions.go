@@ -1665,7 +1665,8 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		return err
 	}
 	if ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" {
-		if err := s.bindSessionToStepTx(ctx, t, x, typedStepID, s.nowMS()); err != nil {
+		personPrompt := ev.Event == "UserPromptSubmit" && personTypedPrompt(x, ev)
+		if err := s.bindSessionToStepTx(ctx, t, x, typedStepID, personPrompt, s.nowMS()); err != nil {
 			return err
 		}
 	}

@@ -125,43 +125,30 @@ func releaseOwnTask(ctx context.Context, q interface {
 	return err
 }
 
-// bindT3StartBranchSQL binds a T3 start to an open session whose initial branch
-// (start_branch, never overwritten on checkout) matches next_branch.
+// bindT3SQL binds a T3 start to the open session that fits it
+// (startSessionFitSQL, the rule the hook bind and an explicit take use too)
+// and is on its branch or in its worktree (match), for steps whose col
+// (next_branch or next_worktree) is known.
 // Args: skewMS, user, project, StepStarted, since.
-const bindT3StartBranchSQL = `UPDATE autopilot_steps SET next_session = (
+func bindT3SQL(col, match string) string {
+	return `UPDATE autopilot_steps SET next_session = (
 			SELECT x.id FROM agent_sessions x
-			WHERE x.user_id = autopilot_steps.user_id AND x.start_branch = autopilot_steps.next_branch AND x.ended_at IS NULL
-			  AND x.started_at >= autopilot_steps.created_at - ?
-			  AND (x.issue_id IS NULL OR x.issue_id = autopilot_steps.next_issue)
-			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id)
+			WHERE ` + match + ` AND ` + startSessionFitSQL + `
 			ORDER BY x.id LIMIT 1),
 			next_session_at = coalesce(next_session_at, updated_at)
-		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_branch != '' AND next_issue IS NOT NULL AND updated_at > ?`
+		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND ` + col + ` != '' AND next_issue IS NOT NULL AND updated_at > ?`
+}
 
-// bindT3BranchSQL binds a T3 start to an open session currently on next_branch
-// (covers sessions created before start_branch existed).
-// Args: skewMS, user, project, StepStarted, since.
-const bindT3BranchSQL = `UPDATE autopilot_steps SET next_session = (
-			SELECT x.id FROM agent_sessions x
-			WHERE x.user_id = autopilot_steps.user_id AND x.branch = autopilot_steps.next_branch AND x.ended_at IS NULL
-			  AND x.started_at >= autopilot_steps.created_at - ?
-			  AND (x.issue_id IS NULL OR x.issue_id = autopilot_steps.next_issue)
-			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id)
-			ORDER BY x.id LIMIT 1),
-			next_session_at = coalesce(next_session_at, updated_at)
-		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_branch != '' AND next_issue IS NOT NULL AND updated_at > ?`
-
-// bindT3WorktreeSQL binds a T3 start to an open session running in its reported
-// worktree directory. Args: skewMS, user, project, StepStarted, since.
-const bindT3WorktreeSQL = `UPDATE autopilot_steps SET next_session = (
-			SELECT x.id FROM agent_sessions x
-			WHERE x.user_id = autopilot_steps.user_id AND x.cwd = autopilot_steps.next_worktree AND x.ended_at IS NULL
-			  AND x.started_at >= autopilot_steps.created_at - ?
-			  AND (x.issue_id IS NULL OR x.issue_id = autopilot_steps.next_issue)
-			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id)
-			ORDER BY x.id LIMIT 1),
-			next_session_at = coalesce(next_session_at, updated_at)
-		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_worktree != '' AND next_issue IS NOT NULL AND updated_at > ?`
+var (
+	// bindT3StartBranchSQL: the session's first branch (start_branch, kept
+	// when it checks out another) is the start's.
+	bindT3StartBranchSQL = bindT3SQL("next_branch", `x.start_branch = autopilot_steps.next_branch`)
+	// bindT3BranchSQL: the session is on the start's branch now (sessions
+	// from before start_branch existed).
+	bindT3BranchSQL = bindT3SQL("next_branch", `x.branch = autopilot_steps.next_branch`)
+	// bindT3WorktreeSQL: the session runs in the start's reported worktree.
+	bindT3WorktreeSQL = bindT3SQL("next_worktree", `x.cwd = autopilot_steps.next_worktree`)
+)
 
 // bindPrestartedSQL binds the step of a prestarted T3 session (see bindOwnSessions).
 const bindPrestartedSQL = `UPDATE autopilot_steps SET next_session = (
