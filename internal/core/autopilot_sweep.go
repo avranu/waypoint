@@ -105,24 +105,29 @@ func (s *Service) ownStartAgent(ctx context.Context, userID, projectID int64) st
 // session) that didn't happen, unless a session has taken it up or the
 // reservation lapsed and someone else holds the task now. Also closes any
 // unbound prestart run opened for that failed start (WP-1075) and clears
-// active_issue so the task is freed at once.
+// active_issue so the task is freed at once. None of it touches the task
+// while another step holds it (active_issue): the open prestart run and
+// claim are that dispatch's then, and the step's own lock goes only while it
+// hasn't started a session (c10226).
 func releaseOwnTask(ctx context.Context, q interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }, stepID, now int64) error {
 	if _, err := q.ExecContext(ctx, `UPDATE agent_runs SET ended_at = ?, outcome = 'released'
 		WHERE issue_id = (SELECT next_issue FROM autopilot_steps WHERE id = ? AND next_session IS NULL)
 		  AND session_id IS NULL AND ended_at IS NULL
-		  AND started_at >= (SELECT created_at FROM autopilot_steps WHERE id = ?)`,
-		now, stepID, stepID); err != nil {
+		  AND started_at >= (SELECT created_at FROM autopilot_steps WHERE id = ?)
+		  AND NOT EXISTS (SELECT 1 FROM autopilot_steps o WHERE o.active_issue = agent_runs.issue_id AND o.id != ?)`,
+		now, stepID, stepID, stepID); err != nil {
 		return err
 	}
 	if _, err := q.ExecContext(ctx, `UPDATE issues SET claimed_by = '', claimed_until = NULL, claimed_at = NULL
 		WHERE id = (SELECT next_issue FROM autopilot_steps WHERE id = ?)
 		  AND claimed_by != '' AND claimed_by = (SELECT agent FROM autopilot_steps WHERE id = ?)
-		  AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.issue_id = issues.id AND r.ended_at IS NULL)`, stepID, stepID); err != nil {
+		  AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.issue_id = issues.id AND r.ended_at IS NULL)
+		  AND NOT EXISTS (SELECT 1 FROM autopilot_steps o WHERE o.active_issue = issues.id AND o.id != ?)`, stepID, stepID, stepID); err != nil {
 		return err
 	}
-	_, err := q.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL WHERE id = ?`, stepID)
+	_, err := q.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL WHERE id = ? AND state != ?`, stepID, StepStarted)
 	return err
 }
 
@@ -423,7 +428,8 @@ func (s *Service) startOwnSession(ctx context.Context, st *stepRow, actor *Actor
 	job, err := enqueueRunnerJob(ctx, s, &Actor{User: user}, RunnerJobInput{Kind: JobAutopilotStart, OwnerID: st.userID, RunnerID: place.RunnerID, Input: raw,
 		Source: autopilotSource, SourceID: st.id, ProjectID: st.projectID})
 	if err != nil {
-		_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL WHERE id = ?`, st.id)
+		// Nothing was queued: ownStartFailed's stepUpdate drops the step's
+		// lock while it is still starting.
 		s.releaseReserved(ctx, next.ID, actor.Agent)
 		s.ownStartFailed(ctx, st, WaitRunner, next.Key, "couldn't queue the runner job: "+err.Error())
 		return nil
@@ -431,13 +437,14 @@ func (s *Service) startOwnSession(ctx context.Context, st *stepRow, actor *Actor
 	res, err := s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET reason = '', detail = ?, next_issue = ?, active_issue = ?, job_id = ?, agent = ?, updated_at = ? WHERE id = ? AND state = ?`,
 		"starting a session of its own for "+next.Key+spendWords(st.spend), next.ID, next.ID, job.ID, actor.Agent, now, st.id, StepStarting)
 	if err != nil {
-		_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL WHERE id = ?`, st.id)
+		// The queued job isn't the step's, so it finds the step unwanted
+		// before it claims anything; ownStartFailed's stepUpdate drops the
+		// lock while the step is still starting.
 		s.releaseReserved(ctx, next.ID, actor.Agent)
 		s.ownStartFailed(ctx, st, WaitRunner, next.Key, "couldn't record the runner job: "+err.Error())
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL WHERE id = ?`, st.id)
+	if n, _ := res.RowsAffected(); n == 0 && s.dropDeadStepLock(ctx, next.ID) {
 		s.releaseReserved(ctx, next.ID, actor.Agent)
 	}
 	return nil
@@ -534,7 +541,10 @@ func (s *Service) ownStartFinished(ctx context.Context, st *stepRow, job *Runner
 			}
 		}
 	case job.State == "done" && res.Outcome == "unwanted":
-		_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL WHERE id = ?`, st.id)
+		// Only reached for the step's own job while it is starting: the
+		// runner may already have claimed the task with its prestart take
+		// when it found the step unwanted, so give that back too (c10225).
+		_ = releaseOwnTask(ctx, s.db.W, st.id, now)
 	default:
 		_ = releaseOwnTask(ctx, s.db.W, st.id, now)
 		reason := WaitJob
@@ -548,16 +558,24 @@ func (s *Service) ownStartFinished(ctx context.Context, st *stepRow, job *Runner
 // ownStartLanded: the start was stopped too late and its job reports a
 // session all the same. It is running and took its task with wp next, so the
 // step points at it and it counts against the limit; the step stays stopped.
+// A job that started nothing gives back what it may have claimed.
 func (s *Service) ownStartLanded(ctx context.Context, st *stepRow, jobID int64) {
 	if st.sessionID != 0 || st.state != StepStopped {
 		return
 	}
 	job, err := lookupRunnerJob(ctx, s, jobID)
-	if err != nil || job.State != "done" {
+	if err != nil {
 		return
 	}
 	var res AutopilotJobResult
-	if json.Unmarshal(job.Result, &res) != nil || res.Outcome != "started" {
+	if job.State != "done" || json.Unmarshal(job.Result, &res) != nil || res.Outcome != "started" {
+		// stopOwnStart gave back what the start held when it stopped it, but
+		// the job may have claimed the task with its prestart take after
+		// that and then found the step unwanted, or failed: give that back
+		// too, or it stays claimed with nothing at work on it (c10225).
+		if job.State == "done" || job.State == "failed" || job.State == "cancelled" {
+			_ = releaseOwnTask(ctx, s.db.W, st.id, s.nowMS())
+		}
 		return
 	}
 	if res.Branch != "" || res.T3ThreadID != "" || res.Worktree != "" {

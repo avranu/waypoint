@@ -2272,21 +2272,20 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	n, err := s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, reason = '', detail = ?, next_issue = ?, active_issue = ?, job_id = ?, updated_at = ? WHERE id = ? AND state = ?`,
 		StepStarting, "restarting the session for "+next.Key, next.ID, next.ID, job.ID, now, st.id, StepStarting)
 	if err != nil {
-		if _, clearErr := s.writeRows(ctx, `UPDATE autopilot_steps SET active_issue = NULL WHERE id = ?`, st.id); clearErr != nil {
-			s.log.WarnContext(ctx, "autopilot: clear active_issue after job update error", "step", st.id, "err", clearErr)
-		}
+		s.dropDeadStepLock(ctx, next.ID)
 		return err
 	}
-	if n == 0 {
-		if _, clearErr := s.writeRows(ctx, `UPDATE autopilot_steps SET active_issue = NULL WHERE id = ?`, st.id); clearErr != nil {
-			s.log.WarnContext(ctx, "autopilot: clear active_issue after stale step update", "step", st.id, "err", clearErr)
-		}
-		if freshStage == nil {
-			s.releaseReserved(ctx, next.ID, agent)
-		}
+	if n == 0 && s.dropDeadStepLock(ctx, next.ID) && freshStage == nil {
+		s.releaseReserved(ctx, next.ID, agent)
 	}
 	return nil
 }
+
+// unwantedStepLockSQL clears the lock of a step whose job found it no longer
+// wanted and started nothing, only while the step is still the starting one
+// that job was for: a step that has moved on since holds its own lock, which
+// activeDispatchLive decides (c10226). Args: step, StepStarting, job.
+const unwantedStepLockSQL = `UPDATE autopilot_steps SET active_issue = NULL WHERE id = ? AND state = ? AND job_id = ?`
 
 const autopilotSource = "autopilot"
 
@@ -2544,7 +2543,7 @@ func (s *Service) reviewJobFinished(ctx context.Context, st *stepRow, job *Runne
 			}
 		}
 	case job.State == "done" && res.Outcome == "unwanted":
-		s.writeLogged(ctx, "clear active dispatch on unwanted step", `UPDATE autopilot_steps SET active_issue = NULL WHERE id = ?`, st.id)
+		s.writeLogged(ctx, "clear active dispatch on unwanted step", unwantedStepLockSQL, st.id, StepStarting, job.ID)
 		s.unwarmReview(ctx, st.sessionID)
 		if res.Warning != "" {
 			s.log.WarnContext(ctx, "autopilot: the review job found the step unwanted", "task", review.label(), "step", st.id, "warning", res.Warning)
@@ -3163,7 +3162,7 @@ func (s *Service) autopilotJobFinished(ctx context.Context, e *Event) {
 			}
 		}
 	case job.State == "done" && res.Outcome == "unwanted":
-		s.writeLogged(ctx, "clear active dispatch on unwanted step", `UPDATE autopilot_steps SET active_issue = NULL WHERE id = ?`, st.id)
+		s.writeLogged(ctx, "clear active dispatch on unwanted step", unwantedStepLockSQL, st.id, StepStarting, job.ID)
 	case job.State == "done" && res.Outcome == "cleared":
 		if res.Via == "restart" && res.NewCLI == "" {
 			if err := s.stepUpdate(ctx, st.id, StepFailed, WaitJob, "exited the session to restart it, but "+res.Detail, 0); err != nil {

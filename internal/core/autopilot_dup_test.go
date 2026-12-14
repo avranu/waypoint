@@ -394,6 +394,9 @@ func TestBindT3QueriesUseOpenSessionIndexes(t *testing.T) {
 			t.Fatalf("%s doesn't use agent_sessions_t3_thread:\n%s", name, got)
 		}
 	}
+	if got := plan(t, startPlaceSessionSQL, 0, 1, 0); !strings.Contains(got, "agent_sessions_worktree_started") || strings.Contains(got, "SCAN x") {
+		t.Fatalf("an unbound start's worktree hold doesn't use agent_sessions_worktree_started:\n%s", got)
+	}
 }
 
 // TestExplicitWpNextBlockedByLiveActiveDispatchAndCannotHijack covers 4293.3:
@@ -1371,5 +1374,184 @@ func TestTypedBoundSessionWithHeldRunAndAnotherTaskCountsOnce(t *testing.T) {
 	}
 	if len(got) != 1 {
 		t.Fatalf("at_once = %v, want the one session counted once", got)
+	}
+}
+
+// TestStartWithoutThreadHeldBySessionInItsWorktree (audit 4576.1): a start
+// whose job reported no T3 thread can't bind a session by where it runs, but
+// a session still open in the worktree it made keeps the task held past
+// UnboundStartHold; once that session ends, the ceiling applies again.
+func TestStartWithoutThreadHeldBySessionInItsWorktree(t *testing.T) {
+	a := newSweepEnv(t)
+	next := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "No thread", Agent: "claude"})
+	a.tick(time.Minute)
+	st := a.ownStep()
+	if _, err := a.s.AgentTake(a.ctx, prestartActor(a, st), next.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	a.ownDone(1, st, AutopilotJobResult{Outcome: "started", Via: "t3", Branch: "autopilot-app-2", Worktree: "/work/wt-app-2"})
+	in := func(event string) {
+		t.Helper()
+		if _, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "quiet-1", event, func(h *HookEvent) {
+			h.Source = "startup"
+			h.Branch = "autopilot-app-2"
+			h.Cwd = "/work/wt-app-2"
+			h.Worktree = true
+			h.EndReason = "other"
+		})}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	in("SessionStart")
+	if err := a.s.bindOwnSessions(a.ctx, a.admin.User.ID, a.p.ID, a.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	var bound sql.NullInt64
+	_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&bound)
+	if bound.Valid {
+		t.Fatalf("precondition: a session with no thread bound by its worktree (next_session %d)", bound.Int64)
+	}
+	// Past the claim and UnboundStartHold, the session still heard from.
+	for range 4 {
+		a.setClock(a.clockNow().Add(UnboundStartHold / 3))
+		in("PostToolUse")
+	}
+	if err := a.s.expireRuns(a.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.reconcileActiveDispatches(a.ctx, a.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := a.s.activeDispatchHeld(a.ctx, a.s.db.R, next.ID, 0, a.clockNow().UnixMilli()); err != nil || !held {
+		t.Fatalf("an open session in the start's worktree past UnboundStartHold: held=%v err=%v, want held", held, err)
+	}
+	in("SessionEnd")
+	if err := a.s.reconcileActiveDispatches(a.ctx, a.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	var active sql.NullInt64
+	_ = a.s.db.R.QueryRow(`SELECT active_issue FROM autopilot_steps WHERE id = ?`, st.id).Scan(&active)
+	if active.Valid {
+		t.Fatalf("once the worktree's session ended past UnboundStartHold, active_issue = %v, want NULL", active)
+	}
+}
+
+// TestOtherEndedSessionInStartThreadDoesNotEndIt (audit 4576.3): a session in
+// the start's T3 thread that ended but was about another task is not the
+// start's, so it doesn't end the start before its own session hooks.
+func TestOtherEndedSessionInStartThreadDoesNotEndIt(t *testing.T) {
+	a := newSweepEnv(t)
+	next, st := t3StartStep(a, "autopilot-app-2", "")
+	other := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Other", Agent: "claude"})
+	now := a.clockNow().UnixMilli()
+	if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions (user_id, machine, cli_id, cwd, branch, state, started_at, last_seen_at, ended_at, t3_thread_id, issue_id)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?)`, a.admin.User.ID, "box", "earlier-1", "/work/app", "autopilot-app-2", SessionWorking, now, now, now, "thr_abc", other.ID); err != nil {
+		t.Fatal(err)
+	}
+	d := activeDispatchRow{stepID: st.id, userID: a.admin.User.ID, projectID: a.p.ID, issueID: next.ID, state: StepStarted,
+		createdAt: st.createdAt, updatedAt: now, nextThread: "thr_abc"}
+	live, why, err := a.s.activeDispatchLiveReason(a.ctx, a.s.db.R, d, now+1)
+	if err != nil || !live {
+		t.Fatalf("activeDispatchLiveReason = (%v, %q, %v), want live", live, why, err)
+	}
+}
+
+// TestRunningForSpendLeavesOutSessionAPersonTookOver (audit 4576.2): a bound
+// dispatch's session a person typed into since it started is the person's:
+// the week's-end plan's Running (autopilotRunning) leaves it out, while
+// at_once still counts it once.
+func TestRunningForSpendLeavesOutSessionAPersonTookOver(t *testing.T) {
+	a := newSweepEnv(t)
+	_, st := t3StartStep(a, "autopilot-app-2", "")
+	res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-taken", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.T3ThreadID = "thr_abc"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bound sql.NullInt64
+	_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&bound)
+	if !bound.Valid || bound.Int64 != res.Session {
+		t.Fatalf("precondition: next_session = %v, want %d", bound, res.Session)
+	}
+	now := a.clockNow().UnixMilli()
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET typed_at = ?, last_seen_at = ? WHERE id = ?`, now+1, now+1, res.Session); err != nil {
+		t.Fatal(err)
+	}
+	a.setClock(a.clockNow().Add(time.Minute))
+	nowMs := a.clockNow().UnixMilli()
+	running, err := a.s.autopilotRunning(a.ctx, a.s.db.R, a.admin.User.ID, a.p.ID, 0, true, nowMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(running) != 0 {
+		t.Fatalf("autopilotRunning = %v, want the session the person took over left out", running)
+	}
+	atOnce, err := a.s.atOnceCount(a.ctx, a.s.db.R, a.admin.User.ID, a.p.ID, 0, true, nowMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(atOnce) != 1 {
+		t.Fatalf("at_once = %v, want the session counted once", atOnce)
+	}
+}
+
+// TestDropDeadStepLockKeepsALiveDispatch (c10226): a caller whose guarded
+// step update matched nothing drops the step's lock only when the dispatch
+// it holds now is over, and gives its reservation back only then.
+func TestDropDeadStepLockKeepsALiveDispatch(t *testing.T) {
+	a := newSweepEnv(t)
+	next, st := t3StartStep(a, "autopilot-app-2", "")
+	if _, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-live", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.T3ThreadID = "thr_abc"
+	})}); err != nil {
+		t.Fatal(err)
+	}
+	if a.s.dropDeadStepLock(a.ctx, next.ID) {
+		t.Fatal("dropDeadStepLock freed the task of a live started dispatch")
+	}
+	var active sql.NullInt64
+	_ = a.s.db.R.QueryRow(`SELECT active_issue FROM autopilot_steps WHERE id = ?`, st.id).Scan(&active)
+	if !active.Valid {
+		t.Fatal("dropDeadStepLock cleared a live started dispatch's lock")
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE autopilot_steps SET state = ? WHERE id = ?`, StepStopped, st.id); err != nil {
+		t.Fatal(err)
+	}
+	if !a.s.dropDeadStepLock(a.ctx, next.ID) {
+		t.Fatal("dropDeadStepLock kept the lock of a stopped step")
+	}
+}
+
+// TestStoppedStartGivesBackLateClaim (c10225): autopilot stopped a start
+// before its job's prestart take; the job claimed the task all the same, then
+// found the step unwanted and started nothing. The claim and the prestart
+// run go back once the job reports.
+func TestStoppedStartGivesBackLateClaim(t *testing.T) {
+	a := newSweepEnv(t)
+	next := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Late claim", Agent: "claude"})
+	a.tick(time.Minute)
+	st := a.ownStep()
+	if err := a.s.write(a.ctx, SystemActor(), func(t *tx) error {
+		return a.s.stopOwnStart(a.ctx, t, st.id, "off", "autopilot was turned off")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.AgentTake(a.ctx, prestartActor(a, st), next.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	var claimedBy string
+	_ = a.s.db.R.QueryRow(`SELECT claimed_by FROM issues WHERE id = ?`, next.ID).Scan(&claimedBy)
+	if claimedBy == "" {
+		t.Fatal("precondition: the late prestart take didn't claim the task")
+	}
+	a.ownDone(1, st, AutopilotJobResult{Outcome: "unwanted"})
+	var openRuns int
+	_ = a.s.db.R.QueryRow(`SELECT count(*) FROM agent_runs WHERE issue_id = ? AND ended_at IS NULL`, next.ID).Scan(&openRuns)
+	_ = a.s.db.R.QueryRow(`SELECT claimed_by FROM issues WHERE id = ?`, next.ID).Scan(&claimedBy)
+	if openRuns != 0 || claimedBy != "" {
+		t.Fatalf("after the stopped start's job found it unwanted: openRuns=%d claimedBy=%q, want 0, \"\"", openRuns, claimedBy)
 	}
 }

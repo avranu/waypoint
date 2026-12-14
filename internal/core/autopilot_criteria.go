@@ -519,7 +519,7 @@ type handOnTask struct {
 // a task by hand and then turns autopilot on wants one task under way, not
 // two.
 func (s *Service) atOnceCount(ctx context.Context, q queryer, userID, projectID, notSession int64, countWaiting bool, now int64) ([]string, error) {
-	running, err := s.autopilotRunningBy(ctx, q, userID, projectID, notSession, countWaiting, now)
+	running, err := s.autopilotRunningBy(ctx, q, userID, projectID, notSession, countWaiting, true, now)
 	if err != nil {
 		return nil, err
 	}
@@ -632,7 +632,7 @@ func (s *Service) spendGoesOnForPool(ctx context.Context, userID int64, pool str
 // q is a transaction when the count decides a start: Waypoint has one writer,
 // so a count and the claim in one transaction can't race another.
 func (s *Service) autopilotRunning(ctx context.Context, q queryer, userID, projectID, notSession int64, countWaiting bool, now int64) ([]string, error) {
-	running, err := s.autopilotRunningBy(ctx, q, userID, projectID, notSession, countWaiting, now)
+	running, err := s.autopilotRunningBy(ctx, q, userID, projectID, notSession, countWaiting, false, now)
 	if err != nil {
 		return nil, err
 	}
@@ -641,7 +641,14 @@ func (s *Service) autopilotRunning(ctx context.Context, q queryer, userID, proje
 
 // autopilotRunningBy is autopilotRunning keyed by what each entry is: a
 // session's id, or minus the id of a step no session is bound to yet.
-func (s *Service) autopilotRunningBy(ctx context.Context, q queryer, userID, projectID, notSession int64, countWaiting bool, now int64) (map[int64]string, error) {
+//
+// withTaken also counts a live dispatch whose bound session a person has
+// typed in since it started: the person took it over, so it isn't
+// autopilot's (autopilotRunning, the week's-end spend plan's Running, leaves
+// it out: audit 4576.2), but its lock still holds a task, so at_once counts
+// it once, as the person's if handsOnTasks does and otherwise as the
+// dispatch (atOnceCount; c10180).
+func (s *Service) autopilotRunningBy(ctx context.Context, q queryer, userID, projectID, notSession int64, countWaiting, withTaken bool, now int64) (map[int64]string, error) {
 	running := map[int64]string{}
 	rows, err := q.QueryContext(ctx, `SELECT DISTINCT x.id, x.state, x.last_seen_at, x.title, coalesce(x.machine, ''),
 		EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = x.id AND r.ended_at IS NULL),
@@ -703,7 +710,9 @@ func (s *Service) autopilotRunningBy(ctx context.Context, q queryer, userID, pro
 	// above (including unbound T3 starts, or a bound session whose typed_at
 	// hasn't been cleared yet). Single source of truth: activeDispatchLive.
 	rows, err = q.QueryContext(ctx, `SELECT st.id, st.user_id, st.project_id, st.active_issue, st.state, st.created_at, st.updated_at, st.next_session, st.next_thread_id,
-		p.key || '-' || i.number
+		p.key || '-' || i.number,
+		EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = st.next_session AND x.typed_at IS NOT NULL
+		  AND (st.next_session_at IS NULL OR x.typed_at >= st.next_session_at))
 		FROM autopilot_steps st
 		JOIN issues i ON i.id = st.active_issue JOIN projects p ON p.id = i.project_id
 		WHERE st.user_id = ? AND st.project_id = ? AND st.state = ? AND st.active_issue IS NOT NULL`,
@@ -712,14 +721,15 @@ func (s *Service) autopilotRunningBy(ctx context.Context, q queryer, userID, pro
 		return nil, err
 	}
 	type activeItem struct {
-		d   activeDispatchRow
-		key string
+		d     activeDispatchRow
+		key   string
+		taken bool
 	}
 	var actives []activeItem
 	for rows.Next() {
 		var item activeItem
 		if err := rows.Scan(&item.d.stepID, &item.d.userID, &item.d.projectID, &item.d.issueID, &item.d.state, &item.d.createdAt, &item.d.updatedAt,
-			&item.d.nextSession, &item.d.nextThread, &item.key); err != nil {
+			&item.d.nextSession, &item.d.nextThread, &item.key, &item.taken); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -735,7 +745,7 @@ func (s *Service) autopilotRunningBy(ctx context.Context, q queryer, userID, pro
 		// 4507.2); an unbound one as its step.
 		key := -item.d.stepID
 		if item.d.nextSession.Valid {
-			if item.d.nextSession.Int64 == notSession || running[item.d.nextSession.Int64] != "" {
+			if item.d.nextSession.Int64 == notSession || running[item.d.nextSession.Int64] != "" || item.taken && !withTaken {
 				continue
 			}
 			key = item.d.nextSession.Int64

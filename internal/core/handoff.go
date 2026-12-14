@@ -481,10 +481,10 @@ func (s *Service) activeDispatchLiveReason(ctx context.Context, q queryer, d act
 	}
 	// Unbound start: a live session in the T3 thread its runner launched
 	// (startSessionFitSQL, the session the hook and sweep would bind) holds
-	// it. Otherwise, if a session in that thread already ran and ended (or
-	// went silent past sessionEndedAfter without SessionEnd), the dispatch is
-	// dead immediately. Sessions elsewhere, in its worktree or on its branch
-	// included, are not the start's and say nothing either way.
+	// it. Otherwise, if the start's own session in that thread already ran
+	// and ended (or went silent past sessionEndedAfter without SessionEnd),
+	// the dispatch is dead immediately. Sessions elsewhere, in its worktree
+	// or on its branch included, are not the start's: they never end it.
 	aliveCutoff := now - sessionEndedAfter.Milliseconds()
 	if d.nextThread != "" {
 		var open, ended bool
@@ -497,6 +497,16 @@ func (s *Service) activeDispatchLiveReason(ctx context.Context, q queryer, d act
 		if ended {
 			return false, "thread_session_ended", nil
 		}
+	}
+	// A session open in the worktree or on the branch the start made keeps
+	// it held, whoever's it is (startPlaceSessionSQL): never past its thread
+	// session's end above, and never by itself releasing anything.
+	var placed bool
+	if err := q.QueryRowContext(ctx, startPlaceSessionSQL, t3BindClockSkew.Milliseconds(), d.stepID, aliveCutoff).Scan(&placed); err != nil {
+		return false, "", err
+	}
+	if placed {
+		return true, "", nil
 	}
 	// If any live session holds an open run on this issue, it stays held.
 	var liveRun bool
@@ -539,6 +549,34 @@ func (s *Service) reconcileActiveIssueTx(ctx context.Context, t *tx, issueID, no
 		}
 	}
 	return err
+}
+
+// dropDeadStepLock is for a caller whose guarded update of a step's start
+// matched nothing or failed: it no longer knows what the step is doing, so
+// whatever the step is doing now decides its lock. The lock on issueID goes
+// only when activeDispatchLive says that dispatch is over
+// (reconcileActiveIssueTx), never by the step's id alone, which would free
+// the task of a dispatch the step has since made live for a second one
+// (c10226). Reports whether no step holds issueID afterwards, so the caller
+// gives its reservation of the task back only then.
+func (s *Service) dropDeadStepLock(ctx context.Context, issueID int64) bool {
+	free := false
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		if err := s.reconcileActiveIssueTx(ctx, t, issueID, s.nowMS()); err != nil {
+			return err
+		}
+		var held bool
+		if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM autopilot_steps WHERE active_issue = ?)`, issueID).Scan(&held); err != nil {
+			return err
+		}
+		free = !held
+		return nil
+	})
+	if err != nil {
+		s.log.WarnContext(ctx, "autopilot: drop a dead step's lock", "issue", issueID, "err", err)
+		return false
+	}
+	return free
 }
 
 // reconcileActiveDispatches sweeps all active_issue locks (a small set via the
@@ -691,7 +729,14 @@ func clearActiveDispatchForRunTx(ctx context.Context, q interface {
 // recorded for the step (typed_prompts.step_id), the session a tmux start's
 // job names (NewCLI), and a take under the start's own job token.
 // Args: skewMS.
-const startSessionFitSQL = `x.user_id = autopilot_steps.user_id AND x.ended_at IS NULL
+const startSessionFitSQL = `x.ended_at IS NULL AND ` + startSessionOfSQL
+
+// startSessionOfSQL is startSessionFitSQL open or not: session x was the
+// start's (its person's, begun for this dispatch, about no other task, bound
+// to no other step, in its T3 thread). An unbound start's liveness asks it of
+// a session that has ended, so only the start's own session ending ends the
+// start, never another in the same thread (audit 4576.3). Args: skewMS.
+const startSessionOfSQL = `x.user_id = autopilot_steps.user_id
 			  AND x.started_at >= autopilot_steps.created_at - ?
 			  AND (x.issue_id IS NULL OR x.issue_id = autopilot_steps.next_issue)
 			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id AND other.id != autopilot_steps.id)
@@ -708,18 +753,36 @@ const startSessionFitSQL = `x.user_id = autopilot_steps.user_id AND x.ended_at I
 // Branch, worktree and "nobody typed in it yet" are where a session is and
 // what it has done, not who started it, so they never stand in for this.
 // A start with no thread recorded (still starting, or T3 didn't report one)
-// binds only by its exact records (see startSessionFitSQL) and is held by
-// UnboundStartHold until then.
+// binds only by its exact records (see startSessionFitSQL); until then a
+// session open where it runs (startPlaceSessionSQL), an open run or
+// UnboundStartHold holds it.
 const startSessionHostSQL = `(autopilot_steps.next_thread_id != '' AND x.t3_thread_id != '' AND x.t3_thread_id = autopilot_steps.next_thread_id)`
 
 // liveStartSessionSQL: whether an unbound start has a session in its thread
-// (startSessionFitSQL) heard from since the cutoff, and whether one there
-// has already ended or gone silent past it. Args from liveStartSessionArgs.
+// (startSessionFitSQL) heard from since the cutoff, and whether the start's
+// own session there (startSessionOfSQL) has already ended or gone silent past
+// it. Args from liveStartSessionArgs.
 const liveStartSessionSQL = `SELECT
 	EXISTS(SELECT 1 FROM agent_sessions x WHERE ` + startSessionFitSQL + ` AND x.last_seen_at > ?),
-	EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = autopilot_steps.user_id AND ` + startSessionHostSQL + `
-	  AND x.started_at >= autopilot_steps.created_at - ? AND (x.ended_at IS NOT NULL OR x.last_seen_at <= ?))
+	EXISTS(SELECT 1 FROM agent_sessions x WHERE ` + startSessionOfSQL + ` AND (x.ended_at IS NOT NULL OR x.last_seen_at <= ?))
 	FROM autopilot_steps WHERE autopilot_steps.id = ?`
+
+// startPlaceSessionSQL: whether a session of the start's person, begun for
+// this dispatch, is still open and heard from since the cutoff in the
+// worktree or on the branch the start made (next_worktree, next_branch).
+// That says nothing of whose session it is (startSessionHostSQL), so it
+// never binds a start and never ends one: it only keeps the task held. A
+// start with no thread recorded (a tmux start whose session wasn't found,
+// an older runner, a host that doesn't report T3CODE_THREAD_ID) has nothing
+// else to show its session is still at work once it holds no open run, and
+// a person working in that worktree is at the task too; either way a
+// second dispatch of it would be a duplicate (audits 4293.5, 4576.1).
+// Through agent_sessions_worktree_started: a start's worktree is a linked
+// git worktree. Args: stepID, skewMS, cutoff.
+const startPlaceSessionSQL = `SELECT EXISTS(SELECT 1 FROM autopilot_steps st JOIN agent_sessions x
+	  ON x.user_id = st.user_id AND x.worktree = 1 AND x.started_at >= st.created_at - ?
+	WHERE st.id = ? AND x.ended_at IS NULL AND x.last_seen_at > ?
+	  AND ((st.next_worktree != '' AND x.cwd = st.next_worktree) OR (st.next_branch != '' AND x.branch = st.next_branch)))`
 
 func liveStartSessionArgs(stepID, aliveCutoff int64) []any {
 	skew := t3BindClockSkew.Milliseconds()
