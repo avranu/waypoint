@@ -926,7 +926,7 @@ func TestGuardStoppedStopPreservesDecisionsAndPassiveNews(t *testing.T) {
 	}
 	now := time.Now()
 	c.withBurnState("sess-1", func(st *burnState) bool {
-		st.Guard = &guardLocal{Stopped: "hours", AutoAt: now.Add(-20 * time.Hour), Told: map[string]float64{"hours": 0}}
+		st.Guard = &guardLocal{Stopped: "hours", AutoAt: now.Add(-20 * time.Hour)}
 		return true
 	})
 	if c.guardStopped("sess-1") != "hours" {
@@ -1120,7 +1120,7 @@ func TestHookBundleAndWaitSkipWhenGuardStopped(t *testing.T) {
 	}
 	now := time.Now()
 	c.withBurnState("sess-1", func(st *burnState) bool {
-		st.Guard = &guardLocal{Stopped: "hours", AutoAt: now.Add(-20 * time.Hour), Told: map[string]float64{"hours": 0}}
+		st.Guard = &guardLocal{Stopped: "hours", AutoAt: now.Add(-20 * time.Hour)}
 		return true
 	})
 

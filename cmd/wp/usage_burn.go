@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -587,31 +586,14 @@ func (t *burnTree) behind(files []burnFile) bool {
 	return false
 }
 
-const (
-	burnAlertDefault = 100.0
-	burnAlertRepeat  = 30 * time.Minute
-)
-
-// burnAlertLimit is the $/h line (WP_BURN_ALERT_PER_HOUR); 0 turns the alert off.
-func burnAlertLimit() float64 {
-	if v := strings.TrimSpace(os.Getenv("WP_BURN_ALERT_PER_HOUR")); v != "" {
-		if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 {
-			return f
-		}
-	}
-	return burnAlertDefault
-}
-
 // burnNow is the clock of the hook (a test swaps it).
 var burnNow = time.Now
 
 // burnState is what the hook keeps per session, in <config>/burn/<id>.json.
 type burnState struct {
-	Tree      *burnTree `json:"tree"`
-	AlertRate float64   `json:"alert_rate,omitempty"` // $/h at the last alert
-	AlertAt   time.Time `json:"alert_at,omitzero"`
-	// A fan-out package's session (WP-148): told to hand off at its budget,
-	// stopped at 1.5 times it.
+	Tree *burnTree `json:"tree"`
+	// A fan-out package's session (WP-148): told to hand off at its budget
+	// (WP-2396 may drop this), stopped at 1.5 times it.
 	BudgetSaid    bool `json:"budget_said,omitempty"`
 	BudgetStopped bool `json:"budget_stopped,omitempty"`
 	// Guard: the live quota guard's counts (WP-932).
@@ -690,8 +672,8 @@ func evalHookBurn(c *cli, in hookEventInput) (harness.Reply, func(), func()) {
 }
 
 func evalHookBurnOpts(c *cli, in hookEventInput, opts burnHookOpts) (harness.Reply, func(), func()) {
-	burn, stop := c.burnText(&in)
-	if stop != "" {
+	burn, stop, note := c.burnText(&in)
+	if stop != "" || note != "" {
 		post := func() {
 			// endBackgroundSession runs `claude stop`; another harness's
 			// session can't be ended that way, but its package still ends.
@@ -700,7 +682,18 @@ func evalHookBurnOpts(c *cli, in hookEventInput, opts burnHookOpts) (harness.Rep
 			}
 			fanoutEnded("budget", in.TranscriptPath, c.sessionCost(in.SessionID))
 		}
-		return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, StopTurn: true, StopReason: stop}, post, nil
+		rep := harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, StopTurn: true, StopReason: stop}
+		if stop == "" {
+			// The guard's stop: the person reads the reason (systemMessage);
+			// the stop reason Claude Code keeps in the conversation says
+			// nothing of spend (WP-2396). Other harnesses show StopReason
+			// to the person only.
+			rep.StopReason, rep.StopNote = guardStopQuiet, note
+			if in.Harness != "" && in.Harness != "claude" {
+				rep.StopReason, rep.StopNote = note, ""
+			}
+		}
+		return rep, post, nil
 	}
 	text := strings.TrimSpace(c.hookCILint(&in) + "\n" + burn)
 	if in.AgentID == "" {
@@ -764,17 +757,18 @@ func hookClaudeBurn(c *cli, stdin io.Reader, stdout io.Writer) {
 	}
 }
 
-// burnText is the burn meter's part of the hook: "" unless the tree burns
-// fast, or a fan-out package's session reached its budget; stop, when it
-// must stop now.
+// burnText is the burn meter's part of the hook. text for the model is a
+// fan-out package's budget line only (not ruled on, WP-2396): the burn
+// alert and the quota guard tell the model nothing. stop: a fan-out
+// package's session must stop now; note: the guard stopped the session,
+// and the person is told why.
 //
 // Every harness runs it: the meter prices what it can read of the transcript
 // (Claude Code's and Antigravity's), and the quota guard's hold and hours
 // rules and the .live file for its pulse need no prices.
-func (c *cli) burnText(in *hookEventInput) (text, stop string) {
-	quiet := os.Getenv("WAYPOINT_NO_BURN") != ""
+func (c *cli) burnText(in *hookEventInput) (text, stop, note string) {
 	if in.SessionID == "" {
-		return "", ""
+		return "", "", ""
 	}
 	if !filepath.IsAbs(in.TranscriptPath) {
 		if in.ToolName == "CronCreate" || in.ToolName == "ScheduleWakeup" || in.ToolName == "CronDelete" {
@@ -782,7 +776,7 @@ func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 				return guardNoteScheduledTool(in, st, burnNow())
 			})
 		}
-		return "", ""
+		return "", "", ""
 	}
 	prices := c.loadBurnPrices(false)
 	c.withBurnState(in.SessionID, func(st *burnState) bool {
@@ -794,25 +788,15 @@ func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 		if st.Tree.behind(files) {
 			return changed || schedChanged
 		}
-		var mutated bool
-		if !quiet {
-			text, mutated = st.decide(burnNow())
-		}
 		said, halt, budgetChanged := fanoutBudgetLine(st, st.Tree.totals().Cost)
-		if said != "" {
-			text = strings.TrimSpace(text + "\n" + said)
-		}
-		stop = halt
-		guardText, guardStop, guardChanged := c.guardBurn(in, st, prices)
+		text, stop = said, halt
+		guardStop, guardChanged := c.guardBurn(in, st, prices)
 		if stop == "" {
-			stop = guardStop
-		} else if guardStop != "" {
-			guardText = strings.TrimSpace(guardText + "\n" + guardStop)
+			note = guardStop
 		}
-		text = strings.TrimSpace(text + "\n" + guardText)
-		return changed || schedChanged || mutated || budgetChanged || guardChanged
+		return changed || schedChanged || budgetChanged || guardChanged
 	})
-	return text, stop
+	return text, stop, note
 }
 
 // sessionCost is what the burn hook last counted for a session.
@@ -823,30 +807,4 @@ func (c *cli) sessionCost(session string) float64 {
 		return 0
 	}
 	return st.Tree.totals().Cost
-}
-
-// decide says what the hook adds to the context: nothing, unless the last 10
-// minutes run above the alert line. It speaks once, then again only when the
-// rate has doubled since the last alert or 30 minutes later while still above
-// the line. The bool: whether the state changed.
-func (st *burnState) decide(now time.Time) (string, bool) {
-	limit := burnAlertLimit()
-	rate := st.Tree.recentRate(now)
-	if limit <= 0 || rate <= limit {
-		if st.AlertRate != 0 && rate < limit/2 {
-			st.AlertRate, st.AlertAt = 0, time.Time{}
-			return "", true
-		}
-		return "", false
-	}
-	if st.AlertRate != 0 && rate < 2*st.AlertRate && now.Sub(st.AlertAt) < burnAlertRepeat {
-		return "", false
-	}
-	st.AlertRate, st.AlertAt = rate, now
-	s := st.Tree.totals()
-	who := "this session is"
-	if s.Agents > 0 {
-		who = fmt.Sprintf("this session and %d agents are", s.Agents)
-	}
-	return fmt.Sprintf("Unusual spend: %s running at $%.0f/h (avg context %s). If that's not intended, stop or narrow the agents; `wp report usage --session` shows which.", who, rate, kTokens(s.avgCtx())), true
 }

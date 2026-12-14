@@ -176,6 +176,12 @@ func TestGuardTripStopsAndBacksOff(t *testing.T) {
 	if len(n) != 1 || !strings.Contains(n[0], "stopped session t-1") || !strings.Contains(n[0], issue.Key+" waits") || !strings.Contains(n[0], "/agents/sessions/") {
 		t.Errorf("notes %q", n)
 	}
+	// The agent was never told to hand off, so the task carries a comment
+	// naming the stopped session for whoever takes it next.
+	cs, err := l.s.ListComments(l.ctx, l.me, issue.Key)
+	if err != nil || len(cs) != 1 || !strings.Contains(cs[0].Body, "wp transcript t-1") || !strings.Contains(cs[0].Body, "churn") {
+		t.Errorf("comments %+v (%v)", cs, err)
+	}
 	l.pulse([]GuardTripInput{{Session: "t-2", Rule: "drop tables", Action: "stopped"}, {Session: "ghost", Rule: GuardRuleHours, Action: "stopped"}})
 	var trips int
 	_ = l.s.db.R.QueryRow(`SELECT count(*) FROM quota_guard_trips WHERE user_id = ?`, l.me.User.ID).Scan(&trips)

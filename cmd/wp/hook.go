@@ -153,7 +153,7 @@ report. Without a server answer a prompt reads as a person's. --uninstall remove
 				hookClaudeNudge(c, os.Stdin, c.out)
 				return nil
 			}},
-		{name: "claude-burn", hidden: true, summary: "the burn meter (run by Claude Code): silent unless the session tree burns irregularly fast (over $100/h)",
+		{name: "claude-burn", hidden: true, summary: "the burn meter (run by Claude Code): tells the model nothing; ends a session the quota guard or a fan-out budget stops",
 			run: func(c *cli, args []string) error {
 				hookClaudeBurn(c, os.Stdin, c.out)
 				return nil

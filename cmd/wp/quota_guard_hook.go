@@ -108,11 +108,9 @@ type guardLocal struct {
 	PersonAt   time.Time `json:"person_at,omitzero"`
 	PersonCost float64   `json:"person_cost,omitempty"`
 	ModelCost  float64   `json:"model_cost,omitempty"` // spent on an unusual model since AutoAt
-	// Told: rule → the cost when the session was told.
-	Told     map[string]float64 `json:"told,omitempty"`
-	HoldTold time.Time          `json:"hold_told,omitzero"` // told of the hold that began at HoldSince
-	HoldAt   time.Time          `json:"hold_at,omitzero"`
-	HoldCost float64            `json:"hold_cost,omitempty"`
+	HoldTold   time.Time `json:"hold_told,omitzero"`   // when the clock of the hold that began at HoldSince started
+	HoldAt     time.Time `json:"hold_at,omitzero"`
+	HoldCost   float64   `json:"hold_cost,omitempty"`
 	// Stopped: the rule that stopped the session; until a person types, or
 	// the guard as it is now no longer calls for it (stopStands).
 	Stopped   string `json:"stopped,omitempty"`
@@ -169,7 +167,6 @@ type guardLook struct {
 	policy   *guardPolicyCopy
 	hold     *guardHoldCopy
 	prices   []burnPrice
-	task     string
 }
 
 // guardRuleText says where a line came from.
@@ -183,23 +180,24 @@ func guardFrom(p *guardPolicyCopy, field string) string {
 	return "the default"
 }
 
-// handOff is how the session is told to hand its work back.
-func (l guardLook) handOff() string {
-	key := cmpStr(l.task, "KEY")
-	return fmt.Sprintf("hand the task off now: commit what is worth keeping, note what you tried and what is left (`wp release %s -m \"…\"`), and stop", key)
-}
+// guardStopTail ends every stop's reason, which only the person sees.
+const guardStopTail = " A prompt you type carries the session on. `wp report usage guard` shows the guard."
 
-// guardStopTail ends every stop's reason, which the person sees.
-const guardStopTail = " A prompt you type carries the session on. `wp report usage guard` shows the guard; `wp guard set` changes its lines or turns it off."
+// guardStopQuiet is the stop reason of a guard stop: Claude Code keeps it in
+// the conversation, where a model reads it if a person types the session on,
+// so it says nothing of spend or the guard. The person's reason goes in the
+// systemMessage (Reply.StopNote).
+const guardStopQuiet = "Stopped by a hook."
 
-// decide runs the rules: text to tell the session, stop to stop it now,
-// and the trip to report.
-func (g *guardLocal) decide(l guardLook) (text, stop string, trip *guardTrip) {
+// decide runs the rules: stop, when the session must stop now (the reason
+// is for the person; the model is told nothing, WP-2396), and the trip to
+// report. A line crossed below the stop threshold does nothing.
+func (g *guardLocal) decide(l guardLook) (stop string, trip *guardTrip) {
 	delta := max(0, l.cost-g.LastCost)
 	g.LastCost = l.cost
 	if g.Stopped != "" {
 		if g.stopStands(l.policy, l.hold, l.now, l.cost) {
-			return "", "Quota guard: this session was stopped (" + g.Stopped + ") and stays stopped." + guardStopTail, nil
+			return "Quota guard: this session was stopped (" + g.Stopped + ") and stays stopped." + guardStopTail, nil
 		}
 		g.Stopped, g.StopModel = "", ""
 	}
@@ -211,31 +209,24 @@ func (g *guardLocal) decide(l guardLook) (text, stop string, trip *guardTrip) {
 	}
 	if l.progress {
 		g.ProgAt, g.ProgCost = l.now, l.cost
-		delete(g.Told, "churn")
 	}
 	p := l.policy
 	type rule struct {
 		name       string
 		v, line, x float64
-		tell, halt string
+		halt       string
 	}
 	var rules []rule
 	if d := l.cost - g.ProgCost; p.ChurnUSD > 0 {
 		rules = append(rules, rule{"churn", d, p.ChurnUSD, 1.5,
-			fmt.Sprintf("Quota guard: this session has spent $%.0f since its last change (an edit, commit or ship), at the $%.0f line (%s) for automation going round in circles. If you are stuck, %s. At $%.0f with no change the guard stops the session.",
-				d, p.ChurnUSD, guardFrom(p, "churn_usd"), l.handOff(), 1.5*p.ChurnUSD),
 			fmt.Sprintf("Quota guard stopped this session: $%.0f since its last change, 1.5 times the $%.0f line (%s).", d, p.ChurnUSD, guardFrom(p, "churn_usd"))})
 	}
 	if d := l.cost - g.AutoCost; p.SessionUSD > 0 {
 		rules = append(rules, rule{"session", d, p.SessionUSD, 1.5,
-			fmt.Sprintf("Quota guard: this session has spent $%.0f on its task, at the $%.0f line (%s) for one automation session. Finish the step you are on, then %s. At $%.0f the guard stops the session.",
-				d, p.SessionUSD, guardFrom(p, "session_usd"), l.handOff(), 1.5*p.SessionUSD),
 			fmt.Sprintf("Quota guard stopped this session: $%.0f on its task, 1.5 times the $%.0f line (%s).", d, p.SessionUSD, guardFrom(p, "session_usd"))})
 	}
 	if h := l.now.Sub(g.AutoAt).Hours(); p.Hours > 0 {
 		rules = append(rules, rule{"hours", h, p.Hours, 1.5,
-			fmt.Sprintf("Quota guard: automation has driven this session for %.0f hours, at the %.0f-hour line (%s). Finish the step you are on, then %s. At %.0f hours the guard stops the session.",
-				h, p.Hours, guardFrom(p, "hours"), l.handOff(), 1.5*p.Hours),
 			fmt.Sprintf("Quota guard stopped this session: automation drove it for %.0f hours, 1.5 times the %.0f-hour line (%s).", h, p.Hours, guardFrom(p, "hours"))})
 	}
 	if guardUnusualModel(l.model, p.Models, l.prices) {
@@ -243,8 +234,6 @@ func (g *guardLocal) decide(l guardLook) (text, stop string, trip *guardTrip) {
 	}
 	if p.ModelUSD > 0 && g.ModelCost > 0 {
 		rules = append(rules, rule{"model", g.ModelCost, p.ModelUSD, 3,
-			fmt.Sprintf("Quota guard: this session runs on %s, priced above every model automation usually uses (%s), and has spent $%.0f on it. If nothing asked for it, finish the step you are on and %s. At $%.0f on it the guard stops the session.",
-				l.model, strings.Join(p.Models, ", "), g.ModelCost, l.handOff(), 3*p.ModelUSD),
 			fmt.Sprintf("Quota guard stopped this session: $%.0f on %s, which automation doesn't usually use (%s), 3 times the $%.0f line.", g.ModelCost, l.model, strings.Join(p.Models, ", "), p.ModelUSD)})
 	}
 	for _, r := range rules {
@@ -253,34 +242,21 @@ func (g *guardLocal) decide(l guardLook) (text, stop string, trip *guardTrip) {
 			if r.name == "model" {
 				g.StopModel = l.model
 			}
-			return "", r.halt + guardStopTail, &guardTrip{Rule: r.name, Action: "stopped", Cost: l.cost, Detail: r.halt, At: l.now}
+			return r.halt + guardStopTail, &guardTrip{Rule: r.name, Action: "stopped", Cost: l.cost, Detail: r.halt, At: l.now}
 		}
 	}
 	if h := l.hold; h != nil {
 		if g.HoldAt.IsZero() || g.HoldAt.Before(h.Since) {
 			g.HoldAt, g.HoldTold, g.HoldCost = h.Since, l.now, l.cost
-			msg := "Quota guard: automation is held back: " + strings.TrimSuffix(h.Reason, ".") + ". Put down the step you are on and " + l.handOff() + ". In 10 minutes the guard stops the session."
-			return msg, "", &guardTrip{Rule: "hold", Action: "told", Cost: l.cost, Detail: h.Reason, At: l.now}
+			return "", nil
 		}
 		if l.now.Sub(g.HoldTold) >= 10*time.Minute || l.cost-g.HoldCost >= 2 {
 			g.Stopped = "hold"
 			halt := "Quota guard stopped this session: automation is held back (" + strings.TrimSuffix(h.Reason, ".") + ")."
-			return "", halt + guardStopTail, &guardTrip{Rule: "hold", Action: "stopped", Cost: l.cost, Detail: halt, At: l.now}
+			return halt + guardStopTail, &guardTrip{Rule: "hold", Action: "stopped", Cost: l.cost, Detail: halt, At: l.now}
 		}
 	}
-	for _, r := range rules {
-		if r.v >= r.line {
-			if _, told := g.Told[r.name]; told {
-				continue
-			}
-			if g.Told == nil {
-				g.Told = map[string]float64{}
-			}
-			g.Told[r.name] = l.cost
-			return r.tell, "", &guardTrip{Rule: r.name, Action: "told", Cost: l.cost, Detail: r.tell, At: l.now}
-		}
-	}
-	return "", "", nil
+	return "", nil
 }
 
 // stopStands: the guard as it is now still calls for the stop. A person
@@ -309,31 +285,19 @@ func (g *guardLocal) stopStands(p *guardPolicyCopy, hold *guardHoldCopy, now tim
 
 // idle is the person's own session's rule: spend since their last prompt,
 // once it is IdleHours old.
-func (g *guardLocal) idle(l guardLook) (text, stop string, trip *guardTrip) {
+func (g *guardLocal) idle(l guardLook) (stop string, trip *guardTrip) {
 	p := l.policy
 	if g.PersonAt.IsZero() {
 		g.PersonAt, g.PersonCost = l.now, l.cost
 	}
 	idle := l.now.Sub(g.PersonAt).Hours()
 	d := l.cost - g.PersonCost
-	if p.IdleHours <= 0 || p.SessionUSD <= 0 || idle < p.IdleHours || d < p.SessionUSD {
-		return "", "", nil
+	if p.IdleHours <= 0 || p.SessionUSD <= 0 || idle < p.IdleHours || d < 1.5*p.SessionUSD {
+		return "", nil
 	}
-	if d >= 1.5*p.SessionUSD {
-		g.Stopped = "idle"
-		halt := fmt.Sprintf("Quota guard stopped this session: $%.0f in the %.0f hours since you last typed in it, 1.5 times the $%.0f line (%s).", d, idle, p.SessionUSD, guardFrom(p, "session_usd"))
-		return "", halt + guardStopTail, &guardTrip{Rule: "idle", Action: "stopped", Cost: l.cost, Detail: halt, At: l.now}
-	}
-	if _, told := g.Told["idle"]; told {
-		return "", "", nil
-	}
-	if g.Told == nil {
-		g.Told = map[string]float64{}
-	}
-	g.Told["idle"] = l.cost
-	msg := fmt.Sprintf("Quota guard: nobody has typed in this session for %.0f hours and it has spent $%.0f since, at the $%.0f line (%s). Finish the step you are on, note what is left in your final message, and stop; at $%.0f the guard stops the session.",
-		idle, d, p.SessionUSD, guardFrom(p, "session_usd"), 1.5*p.SessionUSD)
-	return msg, "", &guardTrip{Rule: "idle", Action: "told", Cost: l.cost, Detail: msg, At: l.now}
+	g.Stopped = "idle"
+	halt := fmt.Sprintf("Quota guard stopped this session: $%.0f in the %.0f hours since you last typed in it, 1.5 times the $%.0f line (%s).", d, idle, p.SessionUSD, guardFrom(p, "session_usd"))
+	return halt + guardStopTail, &guardTrip{Rule: "idle", Action: "stopped", Cost: l.cost, Detail: halt, At: l.now}
 }
 
 // guardUnusualModel: model isn't one automation usually uses and is
@@ -443,7 +407,7 @@ func pruneGuardCrons(crons []guardCron, now time.Time) []guardCron {
 // guardBurn is the guard's part of the burn hook, under the burn state's
 // lock: text to tell, stop to stop now. It writes the session's pulse file
 // and queues the trip.
-func (c *cli) guardBurn(in *hookEventInput, st *burnState, prices []burnPrice) (text, stop string, changed bool) {
+func (c *cli) guardBurn(in *hookEventInput, st *burnState, prices []burnPrice) (stop string, changed bool) {
 	now := burnNow()
 	t := st.Tree.totals()
 	model := ""
@@ -460,20 +424,15 @@ func (c *cli) guardBurn(in *hookEventInput, st *burnState, prices []burnPrice) (
 	if policy == nil {
 		moved := st.Guard.LastCost != t.Cost
 		st.Guard.LastCost = t.Cost
-		return "", "", fresh || moved
+		return "", fresh || moved
 	}
 	before, _ := json.Marshal(st.Guard)
 	defer func() {
 		after, _ := json.Marshal(st.Guard)
 		changed = fresh || string(before) != string(after)
 	}()
-	keys := splitKeys(os.Getenv("WP_TASK"))
-	task := ""
-	if len(keys) > 0 {
-		task = keys[0]
-	}
-	text, stop, trip := st.Guard.decide(guardLook{now: now, cost: t.Cost, auto: auto, model: model, progress: guardProgress(in),
-		policy: policy, hold: hold, prices: prices, task: task})
+	stop, trip := st.Guard.decide(guardLook{now: now, cost: t.Cost, auto: auto, model: model, progress: guardProgress(in),
+		policy: policy, hold: hold, prices: prices})
 	if trip != nil {
 		trip.Session = in.SessionID
 		c.queueGuardTrip(*trip)
@@ -481,7 +440,7 @@ func (c *cli) guardBurn(in *hookEventInput, st *burnState, prices []burnPrice) (
 			spawnGuardPulse()
 		}
 	}
-	return text, stop, changed
+	return stop, changed
 }
 
 // guardLive is a session's spend for the pulse: <dir>/burn/<id>.live.
@@ -647,12 +606,12 @@ func applyGuardPrompt(g *guardLocal, policy *guardPolicyCopy, hold *guardHoldCop
 			g.Stopped, g.StopModel = "", ""
 		}
 		if g.AutoAt.IsZero() || g.Person {
-			g.AutoAt, g.AutoCost, g.ProgAt, g.ProgCost, g.ModelCost, g.Told = now, cost, now, cost, 0, nil
+			g.AutoAt, g.AutoCost, g.ProgAt, g.ProgCost, g.ModelCost = now, cost, now, cost, 0
 		}
 		g.Person = false
 		return true
 	}
-	g.PersonAt, g.PersonCost, g.Stopped, g.StopModel, g.Told, g.Person = now, cost, "", "", nil, true
+	g.PersonAt, g.PersonCost, g.Stopped, g.StopModel, g.Person = now, cost, "", "", true
 	g.AutoAt, g.AutoCost, g.ModelCost = time.Time{}, 0, 0
 	return true
 }

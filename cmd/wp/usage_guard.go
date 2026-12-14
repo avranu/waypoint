@@ -28,14 +28,15 @@ pasted) is judged on its machine:
   hold     a hold the server set (below)
 
 and a session of yours nobody typed in for idle_hours, on its spend since.
-At a line the session is told to hand its task off; at 1.5 times it (3
-times for the model rule) the guard stops it, ends a task session, backs
-its task off before autopilot takes it again, and tells you. A prompt you
+The session is never told of the guard, its lines or its spend. At 1.5
+times a line (3 times for the model rule) the guard stops it, ends a task
+session, backs its task off before autopilot takes it again (a comment on
+the task names the stopped session, for wp transcript), and tells you. A prompt you
 type carries a stopped session on; a session you typed in is yours, and
 only the idle rule applies to it.
 
 Each minute the server holds automation back (no autopilot starts; running
-automation sessions told, then stopped 10 minutes or $2 later) when:
+automation sessions stopped 10 minutes or $2 later) when:
 
   burst    automation spent more in the last hour than burst_usd
   pace     your autopilot limits hold it back and the week still rose 3

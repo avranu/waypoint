@@ -76,8 +76,7 @@ tab. Without --user it is your own spend.
 --session [ID] shows one session and its subagents: per agent, kind, model,
 calls, average and largest context per call and cost, then totals and $/hour.
 The session is the ID (or a transcript path), else this shell's, else the
-newest for this directory. A hook warns once when the last 10 minutes run
-above $100/h (WP_BURN_ALERT_PER_HOUR; 0: off).
+newest for this directory.
 
 Also: wp report usage machines (whether each machine's transcripts reached
 the server) and wp report usage guard (the quota guard).`,

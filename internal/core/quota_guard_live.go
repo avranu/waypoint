@@ -405,7 +405,7 @@ func (s *Service) guardTrip(ctx context.Context, t *tx, actor *Actor, machine st
 			return nil, err
 		}
 	}
-	keys, err := s.guardBackOff(ctx, t, sid.Int64)
+	keys, err := s.guardBackOff(ctx, t, sid.Int64, in.Session, in.Rule)
 	if err != nil {
 		return nil, err
 	}
@@ -417,21 +417,24 @@ func (s *Service) guardTrip(ctx context.Context, t *tx, actor *Actor, machine st
 
 // guardBackOff keeps the tasks session sid was working on from being
 // handed out again for a release's wait, so a task that churned doesn't
-// start over at once; their keys.
-func (s *Service) guardBackOff(ctx context.Context, t *tx, sid int64) ([]string, error) {
-	rows, err := t.QueryContext(ctx, `SELECT r.id, r.issue_id, r.agent, p.key || '-' || i.number FROM agent_runs r JOIN issues i ON i.id = r.issue_id JOIN projects p ON p.id = i.project_id
+// start over at once; their keys. Each task gets a comment naming the
+// stopped session (cliID), since the agent was not asked to hand it off and
+// so left no release note: whoever takes the task next reads that
+// session's transcript.
+func (s *Service) guardBackOff(ctx context.Context, t *tx, sid int64, cliID, rule string) ([]string, error) {
+	rows, err := t.QueryContext(ctx, `SELECT r.id, r.issue_id, r.agent, p.key || '-' || i.number, p.id FROM agent_runs r JOIN issues i ON i.id = r.issue_id JOIN projects p ON p.id = i.project_id
 		WHERE r.session_id = ? AND r.ended_at IS NULL`, sid)
 	if err != nil {
 		return nil, err
 	}
 	type run struct {
-		id, issue  int64
-		agent, key string
+		id, issue, project int64
+		agent, key         string
 	}
 	var runs []run
 	for rows.Next() {
 		var r run
-		if err := rows.Scan(&r.id, &r.issue, &r.agent, &r.key); err != nil {
+		if err := rows.Scan(&r.id, &r.issue, &r.agent, &r.key, &r.project); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -449,6 +452,10 @@ func (s *Service) guardBackOff(ctx context.Context, t *tx, sid int64) ([]string,
 		until := s.nowMS() + wait.Milliseconds()
 		if _, err := t.ExecContext(ctx, `INSERT INTO task_releases(issue_id, agent, session_id, run_id, released_at, until_at) VALUES (?,?,?,?,?,?)`,
 			r.issue, r.agent, sid, r.id, s.nowMS(), until); err != nil {
+			return nil, err
+		}
+		note := fmt.Sprintf("A session working on this task was stopped before it finished (%s rule; session %s). It was not asked to hand the task off, so no release note was written: read what it did with `wp transcript %s`.", rule, cliID, cliID)
+		if _, err := s.addComment(ctx, t, SystemActor(), &Issue{ID: r.issue, ProjectID: r.project, Key: r.key}, note); err != nil {
 			return nil, err
 		}
 		keys = append(keys, r.key)

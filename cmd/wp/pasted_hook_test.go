@@ -42,7 +42,7 @@ func TestGuardReadsAPastesText(t *testing.T) {
 	burnNow = func() time.Time { return guardT0 }
 	defer func() { burnNow = old }()
 	c.withBurnState("s1", func(st *burnState) bool {
-		st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour), Told: map[string]float64{"hours": 0}}
+		st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
 		return true
 	})
 	prompt := func(p string) string {

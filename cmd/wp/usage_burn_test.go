@@ -171,66 +171,22 @@ func TestBurnHookStaysSilentAtNormalRates(t *testing.T) {
 	}
 }
 
-func TestBurnHookFiresOnceThenOnDoubling(t *testing.T) {
+// The burn alert is gone from the model's context (WP-2396): however fast
+// the tree burns, the hook prints nothing, whatever WP_BURN_ALERT_PER_HOUR says.
+func TestBurnHookTellsTheModelNothing(t *testing.T) {
 	main, t0 := burnFixture(t)
 	c := &cli{dir: t.TempDir()}
 	appendBurn(t, main, burnLine("big1", opus, t0.Add(5*time.Minute), 0, 1_200_000, 0, 0, 0))
 	now := t0.Add(6 * time.Minute)
-	out := burnRun(t, c, "fast", main, now)
-	var o struct {
-		S struct {
-			Name string `json:"hookEventName"`
-			Ctx  string `json:"additionalContext"`
-		} `json:"hookSpecificOutput"`
-	}
-	if err := json.Unmarshal([]byte(out), &o); err != nil || o.S.Name != "PostToolUse" {
-		t.Fatalf("output %q: %v", out, err)
-	}
-	if !strings.HasPrefix(o.S.Ctx, "Unusual spend: this session and 2 agents are running at $146/h (avg context ") || !strings.Contains(o.S.Ctx, "`wp report usage --session` shows which.") {
-		t.Fatalf("line: %s", o.S.Ctx)
-	}
-	if got := burnRun(t, c, "fast", main, now.Add(time.Minute)); got != "" {
-		t.Fatalf("it fires once: %s", got)
-	}
-	appendBurn(t, main, burnLine("big2", opus, t0.Add(7*time.Minute), 0, 400_000, 0, 0, 0))
-	if got := burnRun(t, c, "fast", main, t0.Add(8*time.Minute)); got != "" {
-		t.Fatalf("not doubled: %s", got)
+	for _, limit := range []string{"", "10", "0"} {
+		t.Setenv("WP_BURN_ALERT_PER_HOUR", limit)
+		if got := burnRun(t, c, "fast"+limit, main, now); got != "" {
+			t.Fatalf("limit %q: the burn hook printed %s", limit, got)
+		}
 	}
 	appendBurn(t, main, burnLine("big3", opus, t0.Add(9*time.Minute), 0, 3_000_000, 0, 0, 0))
-	if got := burnRun(t, c, "fast", main, t0.Add(10*time.Minute)); !strings.Contains(got, "Unusual spend") {
-		t.Fatalf("doubled rate must fire again: %q", got)
-	}
-}
-
-func TestBurnHookRepeatsAfterThirtyMinutes(t *testing.T) {
-	st := &burnState{Tree: newBurnTree()}
-	now := time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC)
-	st.Tree.Agents["main"] = &burnAgent{Kind: "main", Calls: 1, CtxSum: 100_000}
-	st.Tree.Minutes[now.Unix()/60] = 20
-	if line, _ := st.decide(now); line == "" {
-		t.Fatal("first")
-	}
-	st.Tree.Minutes[now.Add(29*time.Minute).Unix()/60] = 20
-	if line, _ := st.decide(now.Add(29 * time.Minute)); line != "" {
-		t.Fatalf("too soon: %s", line)
-	}
-	st.Tree.Minutes[now.Add(31*time.Minute).Unix()/60] = 20
-	if line, _ := st.decide(now.Add(31 * time.Minute)); line == "" {
-		t.Fatal("30 minutes above the line speaks again")
-	}
-}
-
-func TestBurnHookCanBeTurnedOff(t *testing.T) {
-	t.Setenv("WP_BURN_ALERT_PER_HOUR", "0")
-	main, t0 := burnFixture(t)
-	c := &cli{dir: t.TempDir()}
-	appendBurn(t, main, burnLine("big1", opus, t0.Add(5*time.Minute), 0, 3_000_000, 0, 0, 0))
-	if got := burnRun(t, c, "off", main, t0.Add(6*time.Minute)); got != "" {
-		t.Fatalf("0 turns it off: %s", got)
-	}
-	t.Setenv("WP_BURN_ALERT_PER_HOUR", "5000")
-	if got := burnRun(t, c, "off", main, t0.Add(6*time.Minute)); got != "" {
-		t.Fatalf("a higher line is not crossed: %s", got)
+	if got := burnRun(t, c, "fast", main, t0.Add(10*time.Minute)); got != "" {
+		t.Fatalf("a doubled rate: %s", got)
 	}
 }
 
@@ -267,7 +223,6 @@ func TestBurnHookCatchesUpInBoundedSteps(t *testing.T) {
 	defer func() { burnHookBudget = old }()
 	main, t0 := burnFixture(t)
 	appendBurn(t, main, burnLine("big", opus, t0.Add(5*time.Minute), 0, 300_000, 0, 0, 0))
-	t.Setenv("WP_BURN_ALERT_PER_HOUR", "10")
 	old2 := burnNow
 	burnNow = func() time.Time { return t0.Add(6 * time.Minute) }
 	defer func() { burnNow = old2 }()
@@ -275,16 +230,19 @@ func TestBurnHookCatchesUpInBoundedSteps(t *testing.T) {
 	in := fmt.Sprintf(`{"session_id":"cu","transcript_path":%q}`, main)
 	var out bytes.Buffer
 	calls := 0
-	for ; calls < 20 && out.Len() == 0; calls++ {
+	for ; calls < 20; calls++ {
 		hookClaudeBurn(c, strings.NewReader(in), &out)
 		st := &burnState{}
 		_ = readJSON(c.burnPath("cu"), st)
-		if calls == 0 && (out.Len() != 0 || len(st.Tree.Offsets) == 0) {
-			t.Fatalf("the first call must save its offsets and stay silent while behind: %q", out.String())
+		if calls == 0 && len(st.Tree.Offsets) == 0 {
+			t.Fatal("the first call must save its offsets")
+		}
+		if !st.Tree.behind(burnFiles(main)) {
+			break
 		}
 	}
-	if calls < 2 || !strings.Contains(out.String(), "Unusual spend") {
-		t.Fatalf("caught up after %d calls: %q", calls, out.String())
+	if calls < 2 || calls == 20 || out.Len() != 0 {
+		t.Fatalf("caught up after %d calls, output %q", calls, out.String())
 	}
 }
 

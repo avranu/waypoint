@@ -140,7 +140,11 @@ func (claudeAdapter) Encode(r Reply) []byte {
 		return nil
 	}
 	if r.StopTurn {
-		b, _ := json.Marshal(map[string]any{"continue": false, "stopReason": r.StopReason})
+		out := map[string]any{"continue": false, "stopReason": r.StopReason}
+		if r.StopNote != "" {
+			out["systemMessage"] = r.StopNote
+		}
+		b, _ := json.Marshal(out)
 		return append(b, '\n')
 	}
 	switch r.Event {

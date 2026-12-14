@@ -83,7 +83,7 @@ func guardLiveText(l *guardLiveReport, now time.Time) string {
 		_, _ = fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", r[0], r[1], r[2], r[3])
 	}
 	_ = tw.Flush()
-	b.WriteString("A session is told at a line and stopped at 1.5 times it (3 times for model); list prices.\n")
+	b.WriteString("A session is stopped at 1.5 times a line (3 times for model), without being told; list prices.\n")
 	if bl := l.Baseline; bl != nil {
 		fmt.Fprintf(&b, "Usual usage (%d days to %s UTC): %d automation sessions, p50 $%.2f, p90 $%.2f; %d hours, p95 $%.2f, max $%.2f.\n",
 			bl.Days, bl.At.UTC().Format("Jan 2 15:04"), bl.Sessions, bl.SessionP50, bl.SessionP90, bl.Hours, bl.HourP95, bl.HourMax)

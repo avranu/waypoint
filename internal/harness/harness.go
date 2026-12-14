@@ -176,6 +176,11 @@ type Reply struct {
 	SystemMessage string // banner/note shown to the user
 	StopTurn      bool   // stop the turn before calling the model (/wp, quota guard)
 	StopReason    string // message shown to the user when StopTurn is true
+	// StopNote: with StopTurn, the reason for the person, sent as systemMessage
+	// (Claude Code shows it to the person, not the model). StopReason then
+	// stays neutral: Claude Code keeps it in the conversation, where a model
+	// reads it if a person types the session on.
+	StopNote string
 }
 
 // Empty reports whether Reply carries no directive or output.

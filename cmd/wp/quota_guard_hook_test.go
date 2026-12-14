@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -31,36 +32,33 @@ var guardTestPrices = []burnPrice{
 // look is one tool call at minute m with the tree at cost.
 func guardAt(m int, cost float64) guardLook {
 	return guardLook{now: guardT0.Add(time.Duration(m) * time.Minute), cost: cost, auto: true, model: "claude-sonnet-5-5",
-		policy: guardPolicyForTest(), prices: guardTestPrices, task: "WP-1"}
+		policy: guardPolicyForTest(), prices: guardTestPrices}
 }
 
-func TestGuardChurnTellsThenStops(t *testing.T) {
+func TestGuardChurnStopsWithoutTelling(t *testing.T) {
 	g := &guardLocal{LastCost: 5}
-	if text, stop, trip := g.decide(guardAt(0, 5)); text != "" || stop != "" || trip != nil {
-		t.Fatalf("first look spoke: %q %q %+v", text, stop, trip)
+	if stop, trip := g.decide(guardAt(0, 5)); stop != "" || trip != nil {
+		t.Fatalf("first look spoke: %q %+v", stop, trip)
 	}
-	if text, _, _ := g.decide(guardAt(10, 20)); text != "" {
-		t.Fatalf("$15 without a change told: %s", text)
-	}
-	text, stop, trip := g.decide(guardAt(20, 26))
-	if stop != "" || !strings.Contains(text, "spent $21 since its last change") || !strings.Contains(text, "wp release WP-1") || trip == nil || trip.Rule != "churn" || trip.Action != "told" {
-		t.Fatalf("at the line: %q %q %+v", text, stop, trip)
-	}
-	if text, _, trip := g.decide(guardAt(21, 27)); text != "" || trip != nil {
-		t.Fatalf("told twice: %q", text)
+	// $21 is over the $20 line and under 1.5 times it: nothing happens.
+	if stop, trip := g.decide(guardAt(20, 26)); stop != "" || trip != nil {
+		t.Fatalf("at the line: %q %+v", stop, trip)
 	}
 	l := guardAt(22, 28)
 	l.progress = true
 	g.decide(l)
-	if text, stop, _ := g.decide(guardAt(30, 50)); !strings.Contains(text, "spent $22 since its last change") || stop != "" {
-		t.Fatalf("$22 after a change is told again, not stopped: %q %q", text, stop)
+	if stop, trip := g.decide(guardAt(30, 50)); stop != "" || trip != nil {
+		t.Fatalf("$22 after a change: %q %+v", stop, trip)
 	}
-	text, stop, trip = g.decide(guardAt(31, 60))
-	if text != "" || !strings.HasPrefix(stop, "Quota guard stopped this session: $32 since its last change") || !strings.HasSuffix(stop, guardStopTail) || trip.Action != "stopped" || g.Stopped != "churn" {
-		t.Fatalf("past 1.5 times: %q %q %+v", text, stop, trip)
+	stop, trip := g.decide(guardAt(31, 60))
+	if !strings.HasPrefix(stop, "Quota guard stopped this session: $32 since its last change") || !strings.HasSuffix(stop, guardStopTail) || trip.Action != "stopped" || g.Stopped != "churn" {
+		t.Fatalf("past 1.5 times: %q %+v", stop, trip)
 	}
-	if _, stop, trip := g.decide(guardAt(32, 61)); !strings.Contains(stop, "stays stopped") || trip != nil {
+	if stop, trip := g.decide(guardAt(32, 61)); !strings.Contains(stop, "stays stopped") || trip != nil {
 		t.Fatalf("after the stop: %q %+v", stop, trip)
+	}
+	if strings.Contains(guardStopTail, "turns it off") || strings.Contains(guardStopTail, "guard set") {
+		t.Errorf("the stop reason names the off switch: %q", guardStopTail)
 	}
 }
 
@@ -70,23 +68,22 @@ func TestGuardSessionHoursAndModel(t *testing.T) {
 	for i, cost := range []float64{20, 40, 61} {
 		l := guardAt(i+1, cost)
 		l.progress = true
-		text, stop, _ := g.decide(l)
-		if cost == 61 && (!strings.Contains(text, "$61 on its task") || stop != "") {
-			t.Fatalf("session line: %q %q", text, stop)
+		if stop, trip := g.decide(l); stop != "" || trip != nil {
+			t.Fatalf("session line at $%.0f: %q %+v", cost, stop, trip)
 		}
 	}
 	l := guardAt(5, 91)
 	l.progress = true
-	if _, stop, trip := g.decide(l); !strings.Contains(stop, "$91 on its task") || trip.Rule != "session" {
+	if stop, trip := g.decide(l); !strings.Contains(stop, "$91 on its task") || trip.Rule != "session" {
 		t.Fatalf("session stop: %q", stop)
 	}
 
 	g = &guardLocal{}
 	g.decide(guardAt(0, 0))
-	if text, _, _ := g.decide(guardAt(12*60, 1)); !strings.Contains(text, "for 12 hours") {
-		t.Fatalf("hours line: %q", text)
+	if stop, trip := g.decide(guardAt(12*60, 1)); stop != "" || trip != nil {
+		t.Fatalf("hours line: %q %+v", stop, trip)
 	}
-	if _, stop, _ := g.decide(guardAt(18*60, 2)); !strings.Contains(stop, "drove it for 18 hours") {
+	if stop, _ := g.decide(guardAt(18*60, 2)); !strings.Contains(stop, "drove it for 18 hours") {
 		t.Fatalf("hours stop: %q", stop)
 	}
 
@@ -96,18 +93,18 @@ func TestGuardSessionHoursAndModel(t *testing.T) {
 		l := guardAt(i, float64(i)*10)
 		l.model = "claude-haiku-5-5"
 		l.progress = true
-		if text, stop, _ := g.decide(l); strings.Contains(text+stop, "runs on") || strings.Contains(stop, "doesn't usually use") {
-			t.Fatalf("a cheaper model: %q %q", text, stop)
+		if stop, _ := g.decide(l); stop != "" {
+			t.Fatalf("a cheaper model: %q", stop)
 		}
 	}
 	l = guardAt(5, 44)
 	l.model, l.progress = "claude-opus-5-5", true
-	if text, _, _ := g.decide(l); !strings.Contains(text, "runs on claude-opus-5-5") || !strings.Contains(text, "spent $4 on it") {
-		t.Fatalf("model line: %q", text)
+	if stop, trip := g.decide(l); stop != "" || trip != nil {
+		t.Fatalf("model line: %q %+v", stop, trip)
 	}
 	l = guardAt(6, 50)
 	l.model, l.progress = "claude-opus-5-5", true
-	if _, stop, trip := g.decide(l); !strings.Contains(stop, "$10 on claude-opus-5-5") || trip.Rule != "model" {
+	if stop, trip := g.decide(l); !strings.Contains(stop, "$10 on claude-opus-5-5") || trip.Rule != "model" {
 		t.Fatalf("model stop: %q", stop)
 	}
 
@@ -119,24 +116,23 @@ func TestGuardSessionHoursAndModel(t *testing.T) {
 	}
 }
 
-func TestGuardHoldTellsThenStops(t *testing.T) {
+func TestGuardHoldStopsAfterTenMinutes(t *testing.T) {
 	g := &guardLocal{}
 	g.decide(guardAt(0, 0))
 	hold := &guardHoldCopy{Rule: "burst", Reason: "automation spent $200 in the last hour, above the $60 line.", Since: guardT0, Until: guardT0.Add(time.Hour)}
 	l := guardAt(1, 1)
 	l.hold = hold
-	text, stop, trip := g.decide(l)
-	if stop != "" || !strings.Contains(text, "held back: automation spent $200 in the last hour, above the $60 line. Put down") || trip.Rule != "hold" {
-		t.Fatalf("hold tell: %q %q", text, stop)
+	if stop, trip := g.decide(l); stop != "" || trip != nil {
+		t.Fatalf("a hold begins silently: %q %+v", stop, trip)
 	}
 	l = guardAt(5, 2)
 	l.hold = hold
-	if text, stop, _ := g.decide(l); text != "" || stop != "" {
-		t.Fatalf("within 10 minutes and $2: %q %q", text, stop)
+	if stop, _ := g.decide(l); stop != "" {
+		t.Fatalf("within 10 minutes and $2: %q", stop)
 	}
 	l = guardAt(11, 2.5)
 	l.hold = hold
-	if _, stop, trip := g.decide(l); !strings.Contains(stop, "automation is held back (automation spent $200") || trip.Action != "stopped" {
+	if stop, trip := g.decide(l); !strings.Contains(stop, "automation is held back (automation spent $200") || trip.Action != "stopped" {
 		t.Fatalf("hold stop: %q", stop)
 	}
 
@@ -147,8 +143,8 @@ func TestGuardHoldTellsThenStops(t *testing.T) {
 	g.decide(l)
 	l = guardAt(2, 3.5)
 	l.hold = hold
-	if _, stop, _ := g.decide(l); stop == "" {
-		t.Fatal("$2.50 after the tell didn't stop it")
+	if stop, _ := g.decide(l); stop == "" {
+		t.Fatal("$2.50 after the hold began didn't stop it")
 	}
 }
 
@@ -160,25 +156,122 @@ func TestGuardIdleAndPerson(t *testing.T) {
 		return l
 	}
 	g.decide(person(0, 0))
-	if text, stop, _ := g.decide(person(60, 200)); text != "" || stop != "" {
-		t.Fatalf("an hour of heavy use by a person: %q %q", text, stop)
+	if stop, _ := g.decide(person(60, 200)); stop != "" {
+		t.Fatalf("an hour of heavy use by a person: %q", stop)
 	}
 	g = &guardLocal{}
 	g.decide(person(0, 0))
-	if text, _, _ := g.decide(person(9*60, 70)); !strings.Contains(text, "nobody has typed in this session for 9 hours") {
-		t.Fatalf("idle line: %q", text)
+	if stop, trip := g.decide(person(9*60, 70)); stop != "" || trip != nil {
+		t.Fatalf("idle line: %q %+v", stop, trip)
 	}
-	if _, stop, trip := g.decide(person(9*60+5, 95)); !strings.Contains(stop, "$95 in the 9 hours since you last typed") || trip.Rule != "idle" {
+	if stop, trip := g.decide(person(9*60+5, 95)); !strings.Contains(stop, "$95 in the 9 hours since you last typed") || trip.Rule != "idle" {
 		t.Fatalf("idle stop: %q", stop)
 	}
 
 	g = &guardLocal{Person: true}
-	if text, stop, _ := g.decide(guardAt(0, 0)); text != "" || stop != "" {
-		t.Fatal(text, stop)
+	if stop, _ := g.decide(guardAt(0, 0)); stop != "" {
+		t.Fatal(stop)
 	}
-	if text, stop, _ := g.decide(guardAt(60, 500)); text != "" || stop != "" {
-		t.Fatalf("a person's prompt didn't take the session back: %q %q", text, stop)
+	if stop, _ := g.decide(guardAt(60, 500)); stop != "" {
+		t.Fatalf("a person's prompt didn't take the session back: %q", stop)
 	}
+}
+
+// The hook tells a model nothing about the guard: over a line it says
+// nothing at all, and at the stop threshold it ends the session with
+// fields Claude Code shows the person (systemMessage) and a stop reason
+// that names neither spend nor the guard (WP-2396).
+func TestGuardHookTellsTheModelNothing(t *testing.T) {
+	main, t0 := burnFixture(t)
+	t.Setenv("WAYPOINT_UNATTENDED", "1")
+	t.Setenv("WAYPOINT_SESSION", "")
+	c := &cli{dir: t.TempDir()}
+	step := func(id string, at time.Time) { appendBurn(t, main, burnLine(id, opus, at, 0, 1_000_000, 0, 0, 0)) }
+	run := func(session string, at time.Time) string { return burnRun(t, c, session, main, at) }
+	policy := func(churn, session, hours float64) {
+		c.saveGuard(json.RawMessage(fmt.Sprintf(`{"policy":{"churn_usd":%v,"session_usd":%v,"hours":%v,"idle_hours":0,"model_usd":0,"burst_usd":0,"pace":false}}`, churn, session, hours)))
+	}
+	assertQuiet := func(what, out string) {
+		t.Helper()
+		if out != "" {
+			t.Fatalf("%s: the hook printed %q", what, out)
+		}
+	}
+	assertStop := func(what, session, out string) {
+		t.Helper()
+		var o map[string]any
+		if err := json.Unmarshal([]byte(out), &o); err != nil {
+			t.Fatalf("%s: %q: %v", what, out, err)
+		}
+		if o["continue"] != false || o["decision"] != nil || o["hookSpecificOutput"] != nil || len(o) != 3 {
+			t.Fatalf("%s: stop output has fields a model may read: %q", what, out)
+		}
+		reason, _ := o["stopReason"].(string)
+		if low := strings.ToLower(reason); strings.Contains(low, "guard") || strings.Contains(low, "quota") || strings.Contains(reason, "$") {
+			t.Errorf("%s: stopReason (kept in the conversation) says %q", what, reason)
+		}
+		msg, _ := o["systemMessage"].(string)
+		if !strings.HasPrefix(msg, "Quota guard: this session was stopped (") && (!strings.HasPrefix(msg, "Quota guard stopped this session: ") || !strings.Contains(msg, "1.5 times the ")) {
+			t.Errorf("%s: the person's reason is %q", what, msg)
+		}
+		if c.guardStopped(session) == "" {
+			t.Errorf("%s: the session is not marked stopped", what)
+		}
+	}
+
+	// Baseline, then a step whose cost X is read from the burn state.
+	assertQuiet("baseline", run("churn", t0.Add(time.Minute)))
+	step("s1", t0.Add(2*time.Minute))
+	run("churn", t0.Add(3*time.Minute))
+	x := c.sessionCost("churn") - func() float64 { var st burnState; _ = readJSON(c.burnPath("churn"), &st); return st.Guard.ProgCost }()
+	if x < 1 {
+		t.Fatalf("a step cost $%.2f", x)
+	}
+	// churn: over the line (X is 1.25 lines) is silent, at 1.5 lines it stops.
+	policy(x/1.25, 100000, 1000)
+	assertQuiet("over the churn line", run("churn", t0.Add(4*time.Minute)))
+	policy(x/1.5, 100000, 1000)
+	assertStop("churn stop", "churn", run("churn", t0.Add(5*time.Minute)))
+	// A hook that fires again on a stopped session adds no model text.
+	assertStop("churn stays stopped", "churn", run("churn", t0.Add(6*time.Minute)))
+	// The prompt a person types lifts it, and nothing is printed.
+	if c.guardPrompt("churn", false) != "" || c.guardStopped("churn") != "" {
+		t.Error("a person's prompt did not lift the stop")
+	}
+
+	// session: the same, on spend since automation gave the session its work.
+	assertQuiet("session baseline", run("sess", t0.Add(time.Minute)))
+	step("s2", t0.Add(7*time.Minute))
+	policy(100000, x/1.25, 1000)
+	assertQuiet("over the session line", run("sess", t0.Add(8*time.Minute)))
+	policy(100000, x/1.5, 1000)
+	assertStop("session stop", "sess", run("sess", t0.Add(9*time.Minute)))
+
+	// hours: 13 hours is over the 12-hour line, 19 is over 1.5 times it.
+	policy(100000, 100000, 12)
+	assertQuiet("hours baseline", run("hrs", t0.Add(time.Minute)))
+	assertQuiet("over the hours line", run("hrs", t0.Add(13*time.Hour)))
+	assertStop("hours stop", "hrs", run("hrs", t0.Add(19*time.Hour)))
+}
+
+// A server hold (burst, pace, trips) tells the session nothing either; it
+// stops it after 10 minutes.
+func TestGuardHoldHookTellsTheModelNothing(t *testing.T) {
+	main, t0 := burnFixture(t)
+	t.Setenv("WAYPOINT_UNATTENDED", "1")
+	t.Setenv("WAYPOINT_SESSION", "")
+	c := &cli{dir: t.TempDir()}
+	now := time.Now()
+	c.saveGuard(json.RawMessage(`{"policy":{"churn_usd":1000,"session_usd":1000,"hours":1000,"idle_hours":0,"model_usd":0,"burst_usd":60,"pace":true},
+		"hold":{"rule":"burst","reason":"automation spent $200 in the last hour, over the guard's $60 line","since":"` + now.Add(-time.Minute).Format(time.RFC3339) + `","until":"` + now.Add(time.Hour).Format(time.RFC3339) + `"}}`))
+	if out := burnRun(t, c, "held", main, now); out != "" {
+		t.Fatalf("the hold told the session: %q", out)
+	}
+	out := burnRun(t, c, "held", main, now.Add(11*time.Minute))
+	if !strings.Contains(out, `"continue":false`) || !strings.Contains(out, "automation spent $200") || strings.Contains(out, "additionalContext") || strings.Contains(strings.SplitN(out, "systemMessage", 2)[0], "$200") {
+		t.Fatalf("hold stop: %q", out)
+	}
+	_ = t0
 }
 
 func TestGuardPrompt(t *testing.T) {
@@ -187,7 +280,7 @@ func TestGuardPrompt(t *testing.T) {
 	burnNow = func() time.Time { return guardT0 }
 	defer func() { burnNow = old }()
 	c.withBurnState("s1", func(st *burnState) bool {
-		st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour), Told: map[string]float64{"hours": 0}}
+		st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
 		return true
 	})
 	if c.guardStopped("s1") != "hours" {
@@ -203,7 +296,7 @@ func TestGuardPrompt(t *testing.T) {
 		t.Fatalf("automation after the person: %q", r)
 	}
 	var st burnState
-	if err := readJSON(c.burnPath("s1"), &st); err != nil || st.Guard.Person || !st.Guard.AutoAt.Equal(guardT0) || st.Guard.Told != nil {
+	if err := readJSON(c.burnPath("s1"), &st); err != nil || st.Guard.Person || !st.Guard.AutoAt.Equal(guardT0) {
 		t.Fatalf("automation's prompt didn't start the counts: %+v", st.Guard)
 	}
 	burnNow = func() time.Time { return guardT0.Add(3 * time.Hour) }
@@ -328,7 +421,7 @@ func TestGuardPulse(t *testing.T) {
 	t.Setenv("WAYPOINT_TOKEN", "tok")
 	c := &cli{dir: t.TempDir()}
 	c.writeGuardLive("s1", guardLive{Cost: 12.5, Auto: true, Model: "claude-sonnet-5-5", At: time.Now()})
-	c.queueGuardTrip(guardTrip{Session: "s1", Rule: "churn", Action: "told", Cost: 12.5, At: time.Now()})
+	c.queueGuardTrip(guardTrip{Session: "s1", Rule: "churn", Action: "stopped", Cost: 12.5, At: time.Now()})
 
 	hookClaudePause(c, strings.NewReader(`{}`), false)
 	sessions, _ := got["sessions"].([]any)
@@ -394,7 +487,7 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 
 		// Stopped session still refuses autopilot prompts, but a person's typed question lifts the stop.
 		c.withBurnState("s-stop", func(st *burnState) bool {
-			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour), Told: map[string]float64{"hours": 0}}
+			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
 			return true
 		})
 		if out := submit(c, "s-stop", autopilotReviewMark+"WP-1: findings"); !strings.Contains(out, "takes no prompts from automation") || strings.Contains(out, "other words") || c.guardStopped("s-stop") != "hours" {
