@@ -377,9 +377,12 @@ func previewPort(want int) int {
 
 // startPreviewKeeper starts wp preview serve DIR on its own, outliving this wp.
 func startPreviewKeeper(dir string) (int, error) {
-	self, err := os.Executable()
+	self, err := selfExe()
 	if err != nil {
 		return 0, err
+	}
+	if throwawayBuild(self) {
+		return 0, fmt.Errorf("cannot start detached preview keeper from throwaway build %s", self)
 	}
 	logf, err := os.OpenFile(filepath.Join(dir, "server.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) // #nosec G304 -- our own log
 	if err != nil {
@@ -428,6 +431,11 @@ func stopPreviewServer(dir string, st *previewState) {
 		}
 		for i := 0; i < 75 && (previewProc(st.PID, dir, st) || st.listening()); i++ {
 			time.Sleep(200 * time.Millisecond)
+		}
+		if previewProc(st.PID, dir, st) {
+			if p, err := os.FindProcess(st.PID); err == nil {
+				_ = p.Kill()
+			}
 		}
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "server.pid")); err == nil { // #nosec G304 -- our own pid file
@@ -662,12 +670,25 @@ func cmdPreviewServe(c *cli, args []string) error {
 	srv := exec.Command(filepath.Join(dir, "waypoint"), "serve") // #nosec G204 G702 -- the binary wp preview built
 	srv.Env = env
 	srv.Stdout, srv.Stderr = c.out, c.err
-	if err := srv.Start(); err != nil {
+	// Put the server in its own process group with Pdeathsig on Linux (held via
+	// slotLockOSThread for the child's lifetime) so an abrupt SIGKILL to this
+	// keeper never orphans `waypoint serve` (WP-2413).
+	setSlotProcGroup(srv, true)
+	started := make(chan error, 1)
+	exited := make(chan error, 1)
+	go func() {
+		defer slotLockOSThread(true)()
+		if err := srv.Start(); err != nil {
+			started <- err
+			return
+		}
+		started <- nil
+		exited <- srv.Wait()
+	}()
+	if err := <-started; err != nil {
 		return err
 	}
 	_ = os.WriteFile(filepath.Join(dir, "server.pid"), []byte(strconv.Itoa(srv.Process.Pid)), 0o600)
-	exited := make(chan error, 1)
-	go func() { exited <- srv.Wait() }()
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
 	lapsed := false
@@ -675,6 +696,7 @@ func cmdPreviewServe(c *cli, args []string) error {
 	for !lapsed {
 		select {
 		case err := <-exited:
+			killGroup(srv)
 			_ = os.Remove(filepath.Join(dir, "server.pid"))
 			return err
 		case <-ctx.Done():
@@ -722,17 +744,20 @@ func (st *previewState) topOr(def string) string {
 	return st.Top
 }
 
-// stopServer asks the server to stop and kills it if it hasn't in 10s.
+// stopServer asks the server to stop and kills its process group if it hasn't in 10s.
 func stopServer(srv *exec.Cmd, exited <-chan error) {
 	if srv.Process.Signal(syscall.SIGTERM) != nil {
+		killGroup(srv)
 		_ = srv.Process.Kill()
 	}
 	select {
 	case err := <-exited:
 		_ = err
 	case <-time.After(10 * time.Second):
+		killGroup(srv)
 		_ = srv.Process.Kill()
 		err := <-exited
 		_ = err
 	}
+	killGroup(srv)
 }

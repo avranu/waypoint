@@ -87,8 +87,8 @@ func (c *cli) maybeUpload(ix *codeindex.Index) {
 	if !uploadDue(readUploadStamp(stamp), time.Now()) || !onDefaultBranch(ix.Root) {
 		return
 	}
-	exe, err := os.Executable()
-	if err != nil {
+	exe, err := selfExe()
+	if err != nil || throwawayBuild(exe) {
 		return
 	}
 	writeUploadStamp(stamp, uploadStamp{At: time.Now(), OK: true})
@@ -105,7 +105,7 @@ func (c *cli) maybeUpload(ix *codeindex.Index) {
 		_ = logf.Close()
 		return
 	}
-	go func() { _ = cmd.Wait() }()
+	_ = cmd.Process.Release()
 	_ = logf.Close()
 }
 

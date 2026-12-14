@@ -33,6 +33,7 @@ func TestMain(m *testing.M) {
 	if os.Getenv("WP_TEST_MAIN") == "1" {
 		os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 	}
+	runningTests = true
 	users.SetPasswordCostForTesting(1, 8)
 	processAge = func() time.Duration { return 0 }
 	snapshotProc = func() (string, int) { return "", 0 }

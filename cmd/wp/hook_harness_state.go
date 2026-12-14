@@ -64,10 +64,15 @@ func detachWP(payload []byte, env []string, args ...string) bool {
 	if err := cmd.Start(); err != nil {
 		return false
 	}
-	_, werr := inPipe.Write(payload)
+	if _, werr := inPipe.Write(payload); werr != nil {
+		_ = inPipe.Close()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return false
+	}
 	_ = inPipe.Close()
 	_ = cmd.Process.Release()
-	return werr == nil
+	return true
 }
 
 // Deferred advisory notes for harnesses whose PreToolUse/PostToolUse hooks

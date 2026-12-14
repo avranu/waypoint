@@ -347,21 +347,33 @@ func TestRunLoopUpdatesDrainsAndRestarts(t *testing.T) {
 		}
 		proxy.ServeHTTP(w, r)
 	}))
-	defer front.Close()
+	t.Cleanup(front.Close)
 	t.Setenv("WAYPOINT_SERVER", front.URL)
 
 	if _, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", AllowedDirs: []string{dir}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("touch "+started+"; while [ ! -f "+flag+" ]; do sleep 0.1; done", dir)}); err != nil {
+	if _, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("touch "+started+"; while [ -d "+dir+" ] && [ ! -f "+flag+" ]; do sleep 0.1; done", dir)}); err != nil {
 		t.Fatal(err)
 	}
+	rctx, cancel := context.WithCancel(ctx)
 	var out syncBuffer
 	c := &cli{dir: e.dir, out: &out, err: &out}
 	done := make(chan error, 1)
+	exited := make(chan struct{})
 	go func() {
-		done <- runRunner(ctx, c, runnerOpts{Name: "box", Allow: []string{dir}, MaxJobs: 3, PollWait: -1, NoUsageSync: true})
+		defer close(exited)
+		done <- runRunner(rctx, c, runnerOpts{Name: "box", Allow: []string{dir}, MaxJobs: 3, PollWait: -1, NoUsageSync: true})
 	}()
+	t.Cleanup(func() {
+		_ = os.WriteFile(flag, nil, 0o644)
+		cancel()
+		select {
+		case <-exited:
+		case <-time.After(15 * time.Second):
+			t.Errorf("runner did not stop during cleanup\n%s", out.String())
+		}
+	})
 	waitFor(t, "the binary to be replaced with the job running", 30*time.Second, func() bool {
 		b, _ := os.ReadFile(exe)
 		return strings.Contains(string(b), "wp v1.2.0")

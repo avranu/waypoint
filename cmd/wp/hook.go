@@ -380,9 +380,36 @@ var hookExe = func() string {
 	return exe
 }
 
+// runningTests is set by TestMain in wp_test.go so isTestBinary also catches
+// renamed test binaries (e.g. `go test -c -o /tmp/runner`) without importing
+// package testing into the production binary.
+var runningTests bool
+
+// isTestBinary reports whether exe is a Go test binary (which ignores
+// positional CLI arguments and runs the test suite instead).
+func isTestBinary(exe string) bool {
+	if strings.HasSuffix(strings.TrimSuffix(exe, ".exe"), ".test") {
+		return true
+	}
+	if runningTests {
+		if cur, err := os.Executable(); err == nil {
+			if r, err := filepath.EvalSymlinks(cur); err == nil {
+				cur = r
+			}
+			if r, err := filepath.EvalSymlinks(exe); err == nil {
+				exe = r
+			}
+			if exe == cur {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // throwawayBuild is a binary that won't be there tomorrow: go run, go test.
 func throwawayBuild(exe string) bool {
-	return strings.Contains(exe, "go-build") || strings.HasSuffix(strings.TrimSuffix(exe, ".exe"), ".test")
+	return strings.Contains(exe, "go-build") || isTestBinary(exe)
 }
 
 // installClaudeHooks adds (or removes) the Claude Code hooks and the usage

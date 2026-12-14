@@ -173,27 +173,7 @@ func maybePostStatus(c *cli, payload []byte, info *statusInfo) {
 }
 
 func spawnStatusPost(payload []byte) {
-	exe, err := os.Executable()
-	if err != nil {
-		return
-	}
-	cmd := exec.Command(exe, "statusline", "--post") // #nosec G204 -- our own binary
-	cmd.SysProcAttr = detachedProc()
-	in, err := cmd.StdinPipe()
-	if err != nil {
-		return
-	}
-	if err := cmd.Start(); err != nil {
-		return
-	}
-	if _, err := in.Write(payload); err != nil {
-		_ = in.Close()
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return
-	}
-	_ = in.Close()
-	_ = cmd.Process.Release()
+	_ = detachWP(payload, nil, "statusline", "--post")
 }
 
 // statusPost sends the quota windows (the detached process's work). Short

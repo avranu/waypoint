@@ -31,6 +31,8 @@ if [ "${1:-start}" = start ] && curl -sf "127.0.0.1:$PORT/healthz" >/dev/null; t
   echo "port $PORT is already served by something else; set PORT to a free one" >&2
   exit 1
 fi
+trap 'stop; exit 143' TERM
+trap 'stop; exit 130' INT
 WAYPOINT_DB="$DIR/wp.db" WAYPOINT_ADDR="127.0.0.1:$PORT" WAYPOINT_BASE_URL="http://127.0.0.1:$PORT" \
   WAYPOINT_BACKUP_DIR=off WAYPOINT_LOG_FORMAT=text WAYPOINT_TRUST_PROXY=127.0.0.1 \
   "$BIN" serve >>"$DIR/server.log" 2>&1 </dev/null &
@@ -42,7 +44,9 @@ echo $! >"$DIR/pid"
 show_log() { echo "--- last lines of $DIR/server.log:" >&2; tail -n 20 "$DIR/server.log" >&2 || true; }
 for _ in $(seq 1 $((wait_s * 5))); do
   kill -0 "$(cat "$DIR/pid")" 2>/dev/null || { echo "server exited at start; see $DIR/server.log" >&2; show_log; exit 1; }
-  curl -sf "127.0.0.1:$PORT/healthz" >/dev/null && exit 0; sleep 0.2; done
+  if curl -sf "127.0.0.1:$PORT/healthz" >/dev/null; then trap - TERM INT; exit 0; fi
+  sleep 0.2
+done
 echo "server didn't start in ${wait_s}s; see $DIR/server.log" >&2
 show_log
 stop

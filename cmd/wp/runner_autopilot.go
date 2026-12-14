@@ -104,9 +104,12 @@ var (
 	// who handed it over (how: --assigned for autopilot, --started for a
 	// task session), the task, how to finish it and where to start.
 	runWpNext = func(ctx context.Context, dir string, env []string, key, how string) (string, error) {
-		exe, err := os.Executable()
+		exe, err := selfExe()
 		if err != nil {
 			return "", err
+		}
+		if isTestBinary(exe) {
+			return "", fmt.Errorf("cannot run wp next from test binary %s", exe)
 		}
 		cmd := exec.CommandContext(ctx, exe, "next", key, "-p", claimProject(key), how) // #nosec G204 -- this wp, with a validated key and one of two flags
 		cmd.Dir, cmd.Env = dir, env

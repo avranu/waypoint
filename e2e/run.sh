@@ -28,10 +28,16 @@ if [ "${1:-}" = --shard ]; then
     for pid in "${pids[@]}"; do
       kill "$pid" 2>/dev/null || true
     done
+    for d in "$DIR/seed" "$DIR"/lane*; do
+      if [ -f "$d/pid" ]; then
+        DIR="$d" PORT=1 ./server.sh stop || true
+      fi
+    done
     exit "$code"
   }
   trap 'cleanup_shard' EXIT
-  trap 'trap - TERM INT; kill 0 2>/dev/null; exit 143' TERM INT
+  trap 'trap - TERM INT; exit 143' TERM
+  trap 'trap - TERM INT; exit 130' INT
 
   # Start one shared Chromium browser server for the shard so suites connect
   # instead of cold-launching Chromium 25-55 times per shard.
@@ -74,7 +80,7 @@ if [ "${1:-}" = --shard ]; then
   # shards) and let the shard's lanes pull dynamically from a shared work queue
   # via atomic mkdir claims. This prevents one shard from getting all of the
   # heaviest suites and eliminates idle straggler lanes at the tail of a shard.
-  list=$(node shard.mjs "$i/$n") || { trap '' TERM INT EXIT; kill 0 2>/dev/null; exit 2; }
+  list=$(node shard.mjs "$i/$n") || exit 2
   mapfile -t picked <<<"$list"
   [ -n "$list" ] || picked=()
   [ ${#picked[@]} -gt 0 ] || { echo "shard.mjs picked no suites" >&2; exit 2; }
@@ -111,7 +117,16 @@ if [ "${1:-}" = --shard ]; then
   exit $fail
 fi
 export PORT=${PORT:-$(free_port)}
-trap './server.sh stop' EXIT
+# shellcheck disable=SC2329 # invoked by trap EXIT
+cleanup_lane() {
+  local code=$?
+  trap - EXIT TERM INT
+  ./server.sh stop
+  exit "$code"
+}
+trap 'cleanup_lane' EXIT
+trap 'trap - TERM INT; exit 143' TERM
+trap 'trap - TERM INT; exit 130' INT
 ./server.sh start
 base=http://127.0.0.1:$PORT
 invite=$(grep -o "$base/invite/[A-Za-z0-9_-]*" "$DIR/server.log" | head -1 || true)
