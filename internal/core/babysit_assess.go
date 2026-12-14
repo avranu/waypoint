@@ -126,12 +126,12 @@ func planRound(b *Babysit, head string, stuck bool, worst string, worstN int, wh
 	case stuck:
 		last := b.Rounds[len(b.Rounds)-1]
 		why := fmt.Sprintf("round %d (%s) left %s on %s", last.N, cmp(last.Outcome, "no outcome"), what, short(head))
-		if b.Model == escalateModel || onHead(func(r BabysitRound) bool { return r.Model == escalateModel || r.Assessor }) {
+		if onHead(func(r BabysitRound) bool { return r.Strong || r.Assessor }) {
 			plan = roundPlan{rung: rungAssessor, why: why}
 		} else {
 			plan = roundPlan{rung: rungStrong, prev: &last}
 		}
-	case worstN >= 2 && b.Model != escalateModel && !strongerTried(b, worst):
+	case worstN >= 2 && !strongerTried(b, worst):
 		if prev := pushedFixFor(b, worst); prev != nil {
 			plan = roundPlan{rung: rungStrong, prev: prev}
 		}
@@ -187,7 +187,7 @@ func raiseForLedger(b *Babysit, plan roundPlan, round *BabysitRound) roundPlan {
 		switch {
 		case fixer != nil && fixer.Assessor && !answeredSince(b, fixer.N):
 			return roundPlan{rung: rungPark, why: fmt.Sprintf("%s came back after the assessor's fix in round %d", ledgerWhat(e), fixer.N)}
-		case fixer != nil && fixer.Model == escalateModel && plan.rung < rungAssessor:
+		case fixer != nil && fixer.Strong && plan.rung < rungAssessor:
 			plan = roundPlan{rung: rungAssessor, why: fmt.Sprintf("%s came back after the stronger model's fix in round %d", ledgerWhat(e), fixer.N)}
 		case plan.rung < rungStrong:
 			plan.rung = rungStrong
@@ -1641,7 +1641,7 @@ func parkStats(rounds []BabysitRound) (strong, assessor, parked, rested int) {
 		switch {
 		case r.Assessor:
 			assessor++
-		case r.Model == escalateModel:
+		case r.Strong:
 			strong++
 		}
 		switch {

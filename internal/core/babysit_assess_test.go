@@ -171,7 +171,7 @@ func TestPlanRoundBudget(t *testing.T) {
 		t.Fatalf("3 stalled: %+v", p)
 	}
 	b.Round++
-	b.Rounds = append(b.Rounds, BabysitRound{N: b.Round, SHA: "zzz", Assessor: true, Model: escalateModel, Class: RoundRepeat, Pushed: true})
+	b.Rounds = append(b.Rounds, BabysitRound{N: b.Round, SHA: "zzz", Assessor: true, Model: assessorModel, Class: RoundRepeat, Pushed: true})
 	if p := planRound(b, "yyy", false, "", 0, "work"); p.rung != rungBase {
 		t.Fatalf("after the assessor: %+v", p)
 	}
@@ -208,8 +208,8 @@ func TestAssessorBlocked(t *testing.T) {
 func TestRaiseForLedger(t *testing.T) {
 	b := &Babysit{Model: babysitModel, Rounds: []BabysitRound{
 		{N: 1, SHA: "aaa", Pushed: true},
-		{N: 2, SHA: "bbb", Pushed: true, Model: escalateModel},
-		{N: 3, SHA: "ccc", Pushed: true, Model: escalateModel, Assessor: true},
+		{N: 2, SHA: "bbb", Pushed: true, Strong: true},
+		{N: 3, SHA: "ccc", Pushed: true, Model: assessorModel, Assessor: true},
 	}}
 	round := func(of int) *BabysitRound {
 		return &BabysitRound{Ledger: []LedgerEntry{{ID: "ci / test", Kind: "check", Class: RoundRepeat, Round: of}}}

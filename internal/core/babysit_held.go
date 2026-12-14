@@ -380,9 +380,17 @@ func claudeFamily(name string) bool {
 	return strings.Contains(l, "claude") || strings.Contains(l, "anthropic")
 }
 
-// verifyHeld asks another model than the round's (Claude Code) what to do
-// with a held change (WP-ADR169): the review chain without Claude's models,
-// with the gateway told to leave them out too. It is shown the held files
+// geminiFamily: a model or CLI name of Google's family, which made an
+// assessor round's change (WP-2394).
+func geminiFamily(name string) bool {
+	l := strings.ToLower(name)
+	return strings.Contains(l, "gemini") || strings.Contains(l, "antigravity") || strings.Contains(l, "google")
+}
+
+// verifyHeld asks another model than the round's (Claude Code, or Gemini via
+// Antigravity for the assessor) what to do with a held change (WP-ADR169):
+// the review chain without the round's family, with the gateway told to
+// leave it out too. It is shown the held files
 // whole as they were, read by Waypoint, and gets the repository's read-only
 // tools where its provider takes them, to read further. own says the pull
 // request changes the files itself. It fails closed: an answer that can't be
@@ -398,9 +406,13 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 	if err != nil {
 		return reject("no other model could check it: " + err.Error())
 	}
-	chain = slices.DeleteFunc(chain, func(m ChainModel) bool { return claudeFamily(m.Model + " " + m.CLI) })
+	maker, makerName, exclude := claudeFamily, "Claude", []string{"*claude*", "*anthropic*"}
+	if r.Assessor {
+		maker, makerName, exclude = geminiFamily, "Gemini", []string{"*gemini*", "*google*"}
+	}
+	chain = slices.DeleteFunc(chain, func(m ChainModel) bool { return maker(m.Model + " " + m.CLI) })
 	if len(chain) == 0 {
-		return reject("no model other than Claude is set up for pull request reviews, so none could check it")
+		return reject("no model other than " + makerName + " is set up for pull request reviews, so none could check it")
 	}
 	if n := len(h.Patch) + len(h.Merge); n > heldCheckMax {
 		return reject(fmt.Sprintf("the change is %d KB, more than the check reads whole (%d KB)", n>>10, heldCheckMax>>10))
@@ -443,7 +455,7 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 		return heldVerdict{decision: heldUnchecked, why: "the protected files couldn't be read to check the change against: " + kernel.Excerpt(err.Error(), 200)}
 	}
 	prompt := s.heldPrompt(ctx, pr, r, h, own, patch, before)
-	ctx = withGatewayExclude(withGatewayRouting(aiContext(ctx, "held_edit"), heldRouting(pr.ID)), []string{"*claude*", "*anthropic*"})
+	ctx = withGatewayExclude(withGatewayRouting(aiContext(ctx, "held_edit"), heldRouting(pr.ID)), exclude)
 	// The read-only tools are pinned to ref (the round's commit) for reading
 	// further (helpers, scripts, the pull request's diff) where the provider
 	// takes them.
@@ -455,7 +467,7 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 	if err != nil {
 		return heldVerdict{decision: heldUnchecked, why: "no other model answered: " + kernel.Excerpt(err.Error(), 200)}
 	}
-	if claudeFamily(used.Model + " " + used.CLI) {
+	if maker(used.Model + " " + used.CLI) {
 		return heldVerdict{decision: heldUnchecked, why: "the check was answered by " + used.Model + ", of the family that made the change, so it doesn't count"}
 	}
 	return ans.settle(used.Model)

@@ -151,12 +151,15 @@ type BabysitRound struct {
 	Class     string        `json:"class,omitempty"`
 	WorkClass string        `json:"work_class,omitempty"`
 	Ledger    []LedgerEntry `json:"ledger,omitempty"` // what it was given, each with its class
-	// The ladder (WP-439): Assessor marks the assessor's round (the stronger
-	// model at Effort, fresh, with everything); Question is the question its
+	// The ladder (WP-439): Assessor marks the assessor's round (on
+	// Antigravity with Gemini 4 Neon at Effort, fresh, with everything);
+	// Strong marks a strong-rung round, which runs on the babysit's model
+	// (WP-2394); Question is the question its
 	// answer ended with for a person. Parked says why Waypoint took the pull
 	// request out of the merge line after this round to ask its owner, on the
 	// head ParkSHA; Reply is their answer, which the next round is told.
 	Assessor bool   `json:"assessor,omitempty"`
+	Strong   bool   `json:"strong,omitempty"`
 	Effort   string `json:"effort,omitempty"`
 	Question string `json:"question,omitempty"`
 	Parked   string `json:"parked,omitempty"`
@@ -209,9 +212,12 @@ type BabysitRound struct {
 	Running []string `json:"running,omitempty"`
 }
 
-// escalateModel takes one more round on a head whose round found nothing
-// to fix while its checks still fail there.
-const escalateModel = "opus"
+// The assessor rung runs on Antigravity with Gemini 4 Neon, not on Claude
+// Code (WP-2394): the id is `agy models`'. Its effort is assessorEffort.
+const (
+	assessorCLI   = "antigravity"
+	assessorModel = "gemini-4-neon-high"
+)
 
 // BabysitView is a pull request's babysitting as the web and `wp pr babysit
 // --status` show it: the latest babysit (nil when there was none) and the
@@ -2170,7 +2176,7 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	// Move a 0-runner owner onto the project fallback owner before the
 	// wait and the dispatch gate read b.ownerID (WP-2152).
 	s.maybeRecoverBabysitOwner(ctx, b, pr)
-	wait := s.roundRunnerWait(ctx, b, pr)
+	wait := s.roundRunnerWait(ctx, b, pr, roundCLI(plan.rung == rungAssessor))
 	var jobID int64
 	var why string
 	var recoverable bool
@@ -2483,7 +2489,7 @@ func (s *Service) waitForCancelled(ctx context.Context, b *Babysit, pr *PullRequ
 // strongerTried: a round on the stronger model already dealt with the check.
 func strongerTried(b *Babysit, check string) bool {
 	return slices.ContainsFunc(b.Rounds, func(r BabysitRound) bool {
-		return r.Model == escalateModel && slices.Contains(r.Checks, check)
+		return r.Strong && slices.Contains(r.Checks, check)
 	})
 }
 
@@ -2587,22 +2593,17 @@ func (s *Service) babysitGateRead(ctx context.Context, pr *PullRequest) (why str
 // come back before it goes to a person (WP-501).
 const babysitRunnerGrace = 30 * time.Minute
 
-// claudeReady: the runner is online with Claude Code signed in (or its
-// sign-in unknown), so it can take a round.
-func claudeReady(r *Runner) bool {
-	return runnerCLIReady(r, "claude")
-}
-
 // roundRunnerWait says what a round waits for when its owner has runners
 // but none can take it now, or "" when it needn't wait. A runner restarting
 // on a new wp, missing a heartbeat while Waypoint deploys, or reading as
 // signed out after a sign-in check that ran slow on a loaded machine is back
 // within minutes; handing the round to a person for that left pull requests
 // waiting on them for nothing (WP-501). After babysitRunnerGrace it hands
-// over as before. An owner with no runner that has Claude Code at all hands
+// over as before. An owner with no runner that has the round's CLI (Claude
+// Code, or Antigravity for the assessor) at all hands
 // over at once: that won't change by itself, and neither will a pull request
 // the dispatch gate refuses.
-func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullRequest) string {
+func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullRequest, cli string) string {
 	if wait := cmp(s.faultWait(ctx, b), s.limitWait(ctx, b)); wait != "" {
 		return wait
 	}
@@ -2610,22 +2611,22 @@ func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullReque
 		return ""
 	}
 	runners, err := s.ownerRunners(ctx, b.ownerID)
-	hasClaude := func(r *Runner) bool {
-		return runnerHasCLI(r, "claude")
+	has := func(r *Runner) bool {
+		return runnerHasCLI(r, cli)
 	}
-	if err == nil && (!slices.ContainsFunc(runners, hasClaude) || slices.ContainsFunc(runners, claudeReady)) {
+	if err == nil && (!slices.ContainsFunc(runners, has) || slices.ContainsFunc(runners, cliReady(cli))) {
 		return ""
 	}
-	return s.runnerWaitFor(b, runners)
+	return s.runnerWaitFor(b, runners, cli)
 }
 
 // runnerWaitFor is the wait message for a round that can't go to a runner
 // yet, or "" once it has waited babysitRunnerGrace.
-func (s *Service) runnerWaitFor(b *Babysit, runners []*Runner) string {
+func (s *Service) runnerWaitFor(b *Babysit, runners []*Runner, cli string) string {
 	if s.runnerGraceSpent(b) {
 		return ""
 	}
-	return claudeRunnerWaitText(cmp(b.Owner.DisplayName, "its owner"), runners)
+	return runnerWaitText(cli, cmp(b.Owner.DisplayName, "its owner"), runners)
 }
 
 // gateRetryWait is the wait message for a round whose runner gate couldn't
@@ -2655,8 +2656,10 @@ type dispatched struct {
 }
 
 // dispatchRound queues a round's agent job on the owner's runner: Claude
-// Code in a checkout of the pull request's branch, the work packet as its
-// task, on the plan's rung, which the round's ledger may raise.
+// Code (Antigravity with Gemini 4 Neon for the assessor rung) in a checkout
+// of the pull request's branch, the work packet as its task, on the plan's
+// rung, which the round's ledger may raise. The strong rung runs on the
+// babysit's model like the first round (WP-2394).
 func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan *roundPlan, churn *PRChurnStatus) dispatched {
 	n := round.N
 	// The caller has already recovered the owner (babysitRoundBy); the gate
@@ -2668,11 +2671,19 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	if err != nil {
 		return dispatched{why: err.Error()}
 	}
-	if !slices.ContainsFunc(runners, claudeReady) {
-		why := claudeRunnerUnavailableWhy(cmp(b.Owner.DisplayName, "its owner"), runners)
-		if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, "claude") }) {
+	// noRunner is why no runner of the owner can take a round on cli, or "".
+	noRunner := func(cli string) string {
+		if slices.ContainsFunc(runners, cliReady(cli)) {
+			return ""
+		}
+		why := runnerUnavailableWhy(cli, cmp(b.Owner.DisplayName, "its owner"), runners)
+		if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, cli) }) {
 			why += fmt.Sprintf(" (waited %d minutes for one)", int(babysitRunnerGrace.Minutes()))
 		}
+		return why
+	}
+	cli := roundCLI(plan.rung == rungAssessor)
+	if why := noRunner(cli); why != "" {
 		return dispatched{why: why, recoverable: true}
 	}
 	var packet *PRTodo
@@ -2686,6 +2697,11 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	}
 	s.classifyLiveRound(ctx, b, pr, packet, round)
 	if *plan = raiseForLedger(b, *plan, round); plan.rung == rungAssessor {
+		// The ledger can raise a round to the assessor after the gate read
+		// the runners for Claude Code: it needs an Antigravity one.
+		if why := noRunner(assessorCLI); why != "" {
+			return dispatched{why: why, recoverable: true}
+		}
 		if why := assessorBlockedFor(b, pr.HeadSHA, round, churn); why != "" {
 			*plan = roundPlan{rung: rungPark, why: why}
 		}
@@ -2711,17 +2727,17 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	var prompt string
 	switch plan.rung {
 	case rungAssessor:
-		model, effort, timeout = escalateModel, assessorEffort, assessorJobTimeout
-		round.Model, round.Assessor, round.Effort = escalateModel, true, assessorEffort
+		cli, model, effort, timeout = assessorCLI, assessorModel, assessorEffort, assessorJobTimeout
+		round.Model, round.Assessor, round.Effort = assessorModel, true, assessorEffort
 		prompt = s.assessorPrompt(ctx, b, pr, round, packet, plan.why)
 		commit = fmt.Sprintf("Assess and fix what the babysitting rounds left (round %d)", n)
 	case rungStrong:
-		model, round.Model = escalateModel, escalateModel
+		round.Strong, round.Model = true, model
 		prompt = babysitPrompt(pr, b, round, packet, plan.prev)
 	default:
 		prompt = babysitPrompt(pr, b, round, packet, nil)
 	}
-	in := AgentJob{CLI: "claude", Model: model, Effort: effort, Prompt: prompt, Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef,
+	in := AgentJob{CLI: cli, Model: model, Effort: effort, Prompt: prompt, Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef,
 		Push: true, Permission: AgentEditRun, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, WorkTimeout: timeout, KeepOnTimeout: true}
 	raw, _ := json.Marshal(in)
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)

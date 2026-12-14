@@ -303,7 +303,7 @@ func TestEarlyRoundThenNewFailureIsOrdinaryRound(t *testing.T) {
 	if r.Early || strings.Contains(be.jobInput(be.jobs()[1]).Prompt, "CI has not finished") {
 		t.Error("the round after CI ended is told it hadn't")
 	}
-	if !slices.Contains(r.Checks, "ci / lint") || r.Model == escalateModel || r.Assessor {
+	if !slices.Contains(r.Checks, "ci / lint") || r.Strong || r.Assessor {
 		t.Errorf("round 2 = checks %v model %q assessor %v, want the ordinary model carrying ci / lint", r.Checks, r.Model, r.Assessor)
 	}
 }
@@ -324,7 +324,7 @@ func TestEarlyRoundThenSameFailureClimbsTheLadder(t *testing.T) {
 	be.setCI(CommitCheck{Name: "ci / test", State: CheckFailed}, CommitCheck{Name: "ci / lint", State: CheckSuccess})
 	be.step()
 	b := be.babysit()
-	if len(b.Rounds) != 2 || b.Rounds[1].Model != escalateModel {
+	if len(b.Rounds) != 2 || !b.Rounds[1].Strong {
 		t.Fatalf("rounds = %+v: %s %q", b.Rounds, b.State, b.Wait)
 	}
 }

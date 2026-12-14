@@ -135,7 +135,7 @@ func TestLimitLifts(t *testing.T) {
 	be := newBabysitEnv(t)
 	uid := be.admin.User.ID
 	now := be.clockNow()
-	if got, known := be.s.limitLifts(be.ctx, uid, "rate limit"); known || !got.Equal(now.Add(limitRetry)) {
+	if got, known := be.s.limitLifts(be.ctx, uid, "rate limit", true); known || !got.Equal(now.Add(limitRetry)) {
 		t.Errorf("no reset known: %v, %v", got, known)
 	}
 	week := now.Add(30 * time.Hour).Truncate(time.Millisecond)
@@ -143,11 +143,11 @@ func TestLimitLifts(t *testing.T) {
 		uid, now.UnixMilli(), week.UnixMilli(), uid, now.UnixMilli(), now.Add(time.Hour).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	if got, known := be.s.limitLifts(be.ctx, uid, "usage limit"); !known || !got.Equal(week) {
+	if got, known := be.s.limitLifts(be.ctx, uid, "usage limit", true); !known || !got.Equal(week) {
 		t.Errorf("the full week: %v, want %v", got, week)
 	}
 	want, _ := limitResetIn("You've hit your weekly limit · resets 5pm (UTC)", now)
-	if got, known := be.s.limitLifts(be.ctx, uid, "You've hit your weekly limit · resets 5pm (UTC)"); !known || !got.Equal(want) {
+	if got, known := be.s.limitLifts(be.ctx, uid, "You've hit your weekly limit · resets 5pm (UTC)", true); !known || !got.Equal(want) {
 		t.Error("the message's reset doesn't come first")
 	}
 }
