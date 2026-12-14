@@ -23,12 +23,14 @@ import (
 const (
 	transcriptExt   = ".jsonl"
 	transcriptGzExt = ".jsonl.gz"
+	// transcriptReadBuf is the buffer transcript readers read through.
+	transcriptReadBuf = 1 << 20
 	// transcriptGzWindow is how much of what a gzip reader produced is kept,
 	// so that a reader which steps back a little (the archiver's tail hash
 	// after a piece, a buffered section reader restarting at a line end) does
-	// not make it decompress again from the start. Derived: more than the 1 MiB
-	// buffer archive pieces are read through.
-	transcriptGzWindow = 2 << 20
+	// not make it decompress again from the start. Derived: twice the buffer
+	// archive pieces are read through.
+	transcriptGzWindow = 2 * transcriptReadBuf
 	// transcriptMaxUnpacked bounds a gzip transcript: one over 4 GiB unpacked
 	// is not one Claude Code wrote (and the trailer's size field is 32 bits).
 	transcriptMaxUnpacked = 4 << 30
@@ -98,7 +100,10 @@ func statTranscript(logical string) (transcriptInfo, error) {
 }
 
 // gzUnpackedSize reads the size a gzip file says it unpacks to (ISIZE, the
-// last 4 bytes, modulo 2^32).
+// last 4 bytes, modulo 2^32). It is the size of the last member only, and not
+// checked against the stream: an estimate, good for ordering and for skipping
+// a file that is settled. Whoever sends or counts the bytes of a file gets its
+// true size from verifyUnpacked first.
 func gzUnpackedSize(path string, packed int64) (int64, error) {
 	if packed < 18 {
 		return 0, fmt.Errorf("%s is too short to be a gzip file", path)
@@ -125,9 +130,34 @@ type transcriptHandle struct {
 
 func (h *transcriptHandle) Close() error { return h.close() }
 
-// Reader reads the whole unpacked transcript from the start.
+// Reader reads the whole unpacked transcript from the start. A gzip one is
+// read to the end of its stream, not to the size its trailer gives (which is
+// the last member's, or wraps past 4 GiB).
 func (h *transcriptHandle) Reader() io.Reader {
+	if h.Gz {
+		return io.NewSectionReader(h.ReaderAt, 0, transcriptMaxUnpacked)
+	}
 	return io.NewSectionReader(h.ReaderAt, 0, h.Size)
+}
+
+// verifyUnpacked sets and returns the true size of a gzip transcript by
+// decompressing it to the end, which also finds a stream cut short or
+// corrupt (an error), or one over transcriptMaxUnpacked. A plain transcript's
+// size is already true.
+func (h *transcriptHandle) verifyUnpacked() (int64, error) {
+	g, ok := h.ReaderAt.(*gzReaderAt)
+	if !ok {
+		return h.Size, nil
+	}
+	n, err := g.unpackedLen()
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", h.Real, err)
+	}
+	if n > transcriptMaxUnpacked {
+		return 0, fmt.Errorf("%s unpacks to more than %d bytes", h.Real, int64(transcriptMaxUnpacked))
+	}
+	h.Size = n
+	return n, nil
 }
 
 // openTranscriptFile opens a transcript by its logical path, preferring the
@@ -187,6 +217,33 @@ func (g *gzReaderAt) Close() error {
 	return g.f.Close()
 }
 
+// unpackedLen decompresses the stream to its end and says how long it is.
+func (g *gzReaderAt) unpackedLen() (int64, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err := g.restart(); err != nil {
+		return 0, err
+	}
+	n, err := io.Copy(io.Discard, g.zr)
+	g.pos, g.winOff, g.win = n, n, g.win[:0]
+	return n, err
+}
+
+// readStream fills p from the stream. It ends with io.EOF when the stream
+// ends cleanly, and with the reader's own error (io.ErrUnexpectedEOF for one
+// cut short) when it does not: io.ReadFull would call both unexpected.
+func readStream(zr io.Reader, p []byte) (int, error) {
+	n := 0
+	for n < len(p) {
+		k, err := zr.Read(p[n:])
+		n += k
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
 func (g *gzReaderAt) restart() error {
 	if _, err := g.f.Seek(0, io.SeekStart); err != nil {
 		return err
@@ -228,13 +285,13 @@ func (g *gzReaderAt) ReadAt(p []byte, off int64) (int, error) {
 			g.pos += skipped
 			g.winOff, g.win = g.pos, g.win[:0]
 			if err != nil {
-				return n, unpackEOF(err)
+				return n, err
 			}
 		}
 		want := len(p) - n
 		start := len(g.win)
 		g.win = append(g.win, make([]byte, want)...)
-		k, err := io.ReadFull(g.zr, g.win[start:])
+		k, err := readStream(g.zr, g.win[start:])
 		g.win = g.win[:start+k]
 		g.pos += int64(k)
 		n += copy(p[n:], g.win[start:start+k])
@@ -243,15 +300,8 @@ func (g *gzReaderAt) ReadAt(p []byte, off int64) (int, error) {
 			g.winOff += int64(over)
 		}
 		if err != nil {
-			return n, unpackEOF(err)
+			return n, err
 		}
 	}
 	return n, nil
-}
-
-func unpackEOF(err error) error {
-	if errors.Is(err, io.ErrUnexpectedEOF) {
-		return io.EOF
-	}
-	return err
 }

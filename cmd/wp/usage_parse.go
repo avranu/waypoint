@@ -470,7 +470,7 @@ func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) strin
 	}
 	p := newUsageParser(f, &out.State)
 	out.State.applyMeta(f)
-	br := bufio.NewReaderSize(io.NewSectionReader(fh, st.Off, size-st.Off), 1<<20)
+	br := bufio.NewReaderSize(io.NewSectionReader(fh, st.Off, size-st.Off), transcriptReadBuf)
 	var long []byte
 	consumed := int64(0)
 	for {

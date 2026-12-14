@@ -175,7 +175,7 @@ func readSuggestFile(f usageFile, cut int64, inRepo func(cwd string) bool) (*sug
 	open := map[string]int{}
 	nudged := map[string]bool{}
 	decided, recent := false, false
-	br := bufio.NewReaderSize(fh.Reader(), 1<<20)
+	br := bufio.NewReaderSize(fh.Reader(), transcriptReadBuf)
 	var long []byte
 	for {
 		line, err := br.ReadSlice('\n')

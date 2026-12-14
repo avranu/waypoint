@@ -554,7 +554,7 @@ func (sc *whScan) readFile(f usageFile, prices []burnPrice) error {
 	n := 0       // the line being read
 	var at int64 // the last time a record gave
 	toolNames := map[string]string{}
-	br := bufio.NewReaderSize(fh.Reader(), 1<<20)
+	br := bufio.NewReaderSize(fh.Reader(), transcriptReadBuf)
 	var long []byte
 	for {
 		line, rerr := br.ReadSlice('\n')

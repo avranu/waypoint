@@ -492,8 +492,9 @@ type TranscriptStatus struct {
 	PendingFiles int64            `json:"pending_files"`
 	Dropped      map[string]int64 `json:"dropped,omitempty"` // reason -> count, since the machine began
 	// DroppedFiles names the latest files behind Dropped's file-level
-	// reasons (WP-2397). nil: the client did not say (an older wp), and the
-	// server keeps what it has.
+	// reasons (WP-2397), newest last. nil: the client did not say (an older
+	// wp), and the server keeps what it has; empty: it has none, and the
+	// server forgets what it had.
 	DroppedFiles []TranscriptDroppedFile `json:"dropped_files,omitempty"`
 	// The last pass: how long it took and the longest reported (ms), why it
 	// stopped before the end ("" ran to the end), the passes cut short since
@@ -518,8 +519,10 @@ type TranscriptDroppedFile struct {
 	At      int64  `json:"at"` // ms
 }
 
-// maxDroppedFiles bounds the files kept per machine report.
-const maxDroppedFiles = 50
+// MaxTranscriptDroppedFiles bounds the files kept per machine report. Chosen,
+// not measured: enough to name a bad day's drops, small enough that the state
+// file and the status post stay small. The client keeps the same many.
+const MaxTranscriptDroppedFiles = 50
 
 // ReportTranscriptStatus records a machine's archive health: what still
 // waits to upload and every piece that failed, was refused or was skipped.
@@ -558,11 +561,9 @@ func (s *Service) ReportTranscriptStatus(ctx context.Context, actor *Actor, in T
 	if err != nil {
 		return err
 	}
+	// The client lists the newest last: a list over the bound keeps its end.
 	files := []TranscriptDroppedFile{}
-	for i, f := range in.DroppedFiles {
-		if i >= maxDroppedFiles {
-			break
-		}
+	for _, f := range in.DroppedFiles[max(len(in.DroppedFiles)-MaxTranscriptDroppedFiles, 0):] {
 		files = append(files, TranscriptDroppedFile{Reason: clip(f.Reason, 60), Path: clip(f.Path, 500), Session: clip(f.Session, 100), Size: max(f.Size, 0), Off: max(f.Off, 0), At: max(f.At, 0)})
 	}
 	filesRaw, err := json.Marshal(files)

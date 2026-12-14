@@ -426,7 +426,7 @@ func TestUserDeleteRemovalFailureIsAudited(t *testing.T) {
 func TestTranscriptStatusKeepsDroppedFiles(t *testing.T) {
 	e := transcriptEnv(t)
 	var files []TranscriptDroppedFile
-	for i := range maxDroppedFiles + 5 {
+	for i := range MaxTranscriptDroppedFiles + 5 {
 		files = append(files, TranscriptDroppedFile{Reason: "deleted_unsent", Path: fmt.Sprintf("/p/%d.jsonl", i), Session: "s", Size: 10, Off: 4, At: 1})
 	}
 	if err := e.s.ReportTranscriptStatus(e.ctx, e.admin, TranscriptStatus{Machine: "box", Dropped: map[string]int64{"deleted_unsent": 55}, DroppedFiles: files}); err != nil {
@@ -436,7 +436,15 @@ func TestTranscriptStatusKeepsDroppedFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	ms, err := e.s.usageMachines(e.ctx, &usageScope{uids: []int64{e.admin.User.ID}})
-	if err != nil || len(ms) != 1 || len(ms[0].Transcripts.DroppedFiles) != maxDroppedFiles || ms[0].Transcripts.DroppedFiles[0].Path != "/p/0.jsonl" {
-		t.Errorf("dropped files: %+v %v", ms, err)
+	if err != nil || len(ms) != 1 || len(ms[0].Transcripts.DroppedFiles) != MaxTranscriptDroppedFiles || ms[0].Transcripts.DroppedFiles[0].Path != "/p/5.jsonl" {
+		t.Errorf("dropped files (the newest kept): %+v %v", ms, err)
+	}
+	// an empty list, not a missing one, clears what was said
+	if err := e.s.ReportTranscriptStatus(e.ctx, e.admin, TranscriptStatus{Machine: "box", DroppedFiles: []TranscriptDroppedFile{}}); err != nil {
+		t.Fatal(err)
+	}
+	ms, err = e.s.usageMachines(e.ctx, &usageScope{uids: []int64{e.admin.User.ID}})
+	if err != nil || len(ms) != 1 || len(ms[0].Transcripts.DroppedFiles) != 0 {
+		t.Errorf("after an empty list: %+v %v", ms, err)
 	}
 }

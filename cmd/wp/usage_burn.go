@@ -192,10 +192,13 @@ func burnFiles(main string) []burnFile {
 	fs := []burnFile{{path: main, id: "main"}}
 	dir := strings.TrimSuffix(main, ".jsonl") + string(filepath.Separator) + "subagents"
 	ents, _ := os.ReadDir(dir)
+	seen := map[string]bool{}
 	for _, e := range ents {
-		n := e.Name()
-		if strings.HasPrefix(n, "agent-") && strings.HasSuffix(n, ".jsonl") {
-			fs = append(fs, burnFile{path: filepath.Join(dir, n), id: strings.TrimSuffix(strings.TrimPrefix(n, "agent-"), ".jsonl")})
+		// a compressed one is the same transcript, listed under its .jsonl name
+		stem, _, ok := transcriptName(e.Name())
+		if ok && strings.HasPrefix(stem, "agent-") && !seen[stem] {
+			seen[stem] = true
+			fs = append(fs, burnFile{path: filepath.Join(dir, stem+transcriptExt), id: strings.TrimPrefix(stem, "agent-")})
 		}
 	}
 	return fs
@@ -209,11 +212,11 @@ func (t *burnTree) update(files []burnFile, prices []burnPrice) bool {
 		if t.bounded && t.budget < 0 {
 			break
 		}
-		fi, err := os.Stat(f.path)
-		if err != nil || fi.Size() == t.Offsets[f.id] {
+		fi, err := statTranscript(f.path)
+		if err != nil || fi.Size == t.Offsets[f.id] {
 			continue
 		}
-		if fi.Size() < t.Offsets[f.id] {
+		if fi.Size < t.Offsets[f.id] {
 			t.Offsets[f.id] = 0
 		}
 		if t.read(f, prices) {
@@ -249,17 +252,17 @@ var burnUsageMark = []byte(`"usage"`)
 // read parses one file from its offset; the first line of a Claude message
 // id wins, the last line of an Antigravity step.
 func (t *burnTree) read(f burnFile, prices []burnPrice) bool {
-	fh, err := os.Open(f.path) // #nosec G304 -- a Claude Code transcript
+	fh, err := openTranscriptFile(f.path)
 	if err != nil {
 		return false
 	}
 	defer func() { _ = fh.Close() }()
 	off := t.Offsets[f.id]
-	if _, err := fh.Seek(off, 0); err != nil {
+	if off > fh.Size {
 		return false
 	}
 	a := t.agent(f)
-	br := bufio.NewReaderSize(fh, 256<<10)
+	br := bufio.NewReaderSize(io.NewSectionReader(fh, off, fh.Size-off), 256<<10)
 	for {
 		line, err := br.ReadBytes('\n')
 		if len(line) > 0 && line[len(line)-1] == '\n' {
@@ -421,6 +424,10 @@ func transcriptOfSession(id string) string {
 	if len(m) > 0 {
 		return m[0]
 	}
+	// compressed since: the same transcript, named by its .jsonl path
+	if m, _ = filepath.Glob(filepath.Join(claudeConfigDir(), "projects", "*", id+transcriptGzExt)); len(m) > 0 {
+		return logicalTranscript(m[0])
+	}
 	if home, err := harnessHomeFn(); err == nil && home != "" && reSafeID.MatchString(id) && id != "." && id != ".." {
 		for _, brainDir := range antigravityBrainRoots(home) {
 			for _, name := range []string{"transcript.jsonl", "transcript_full.jsonl"} {
@@ -439,8 +446,9 @@ func transcriptOfSession(id string) string {
 // this directory, else the newest transcript for it.
 func (c *cli) currentTranscript(session, cwd string) (string, error) {
 	pick := func(s string) string {
-		if strings.HasSuffix(s, ".jsonl") {
-			if _, err := os.Stat(s); err == nil { // #nosec G703 -- the user named the transcript
+		if _, _, ok := transcriptName(s); ok {
+			s = logicalTranscript(s)
+			if _, err := statTranscript(s); err == nil { // #nosec G703 -- the user named the transcript
 				return s
 			}
 			return ""
@@ -476,8 +484,9 @@ func (c *cli) currentTranscript(session, cwd string) (string, error) {
 	var best string
 	var bt time.Time
 	for _, e := range ents {
-		if fi, err := e.Info(); err == nil && strings.HasSuffix(e.Name(), ".jsonl") && fi.ModTime().After(bt) {
-			best, bt = filepath.Join(dir, e.Name()), fi.ModTime()
+		stem, _, ok := transcriptName(e.Name())
+		if fi, err := e.Info(); err == nil && ok && fi.ModTime().After(bt) {
+			best, bt = filepath.Join(dir, stem+transcriptExt), fi.ModTime()
 		}
 	}
 	if best == "" {
@@ -580,7 +589,7 @@ var burnHookBudget int64 = 8 << 20
 // behind says whether some file has more to read than the tree has.
 func (t *burnTree) behind(files []burnFile) bool {
 	for _, f := range files {
-		if fi, err := os.Stat(f.path); err == nil && fi.Size() > t.Offsets[f.id] {
+		if fi, err := statTranscript(f.path); err == nil && fi.Size > t.Offsets[f.id] {
 			return true
 		}
 	}

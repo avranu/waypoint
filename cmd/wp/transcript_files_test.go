@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -293,5 +294,206 @@ func TestUsageMachinesTextNamesDroppedFiles(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in\n%s", want, out)
 		}
+	}
+}
+
+// gzipMembers writes path+".gz" as one gzip member per part.
+func gzipMembers(t *testing.T, path string, parts ...string) string {
+	t.Helper()
+	var buf bytes.Buffer
+	for _, part := range parts {
+		zw := gzip.NewWriter(&buf)
+		_, _ = zw.Write([]byte(part))
+		_ = zw.Close()
+	}
+	if err := os.WriteFile(path+".gz", buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path + ".gz"
+}
+
+// A gzip file of several members is sent whole: its trailer gives only the
+// last member's size.
+func TestArchiveSendsMultiMemberGzip(t *testing.T) {
+	e, _ := tappedEnv(t)
+	me := e.login()
+	dir := emptyDir(t)
+	p := putTranscript(t, dir, "s1", userLine("one"))
+	_ = os.Remove(p)
+	gzipMembers(t, p, userLine("one")+"\n", userLine("two")+"\n", userLine("three")+"\n")
+	res := archiveSync(t, e, dir)
+	if res.ArchiveError != "" || len(res.Archive.Dropped) != 0 {
+		t.Fatalf("pass: %+v err %q", res.Archive, res.ArchiveError)
+	}
+	if got, want := archived(t, e, me, "s1", "main"), userLine("one")+"\n"+userLine("two")+"\n"+userLine("three")+"\n"; got != want {
+		t.Errorf("archived %q, want %q", got, want)
+	}
+	if h, err := openTranscriptFile(p); err != nil {
+		t.Fatal(err)
+	} else {
+		b, _ := io.ReadAll(h.Reader())
+		_ = h.Close()
+		if !strings.Contains(string(b), userLine("one")) || !strings.Contains(string(b), userLine("three")) {
+			t.Errorf("Reader gave %q", b)
+		}
+	}
+}
+
+// A gzip file cut short is not a clean end: it is named as unreadable, once,
+// however many passes find it, and nothing of it is half-sent as complete.
+func TestArchiveNamesTruncatedGzip(t *testing.T) {
+	e, _ := tappedEnv(t)
+	e.login()
+	dir := emptyDir(t)
+	p := putTranscript(t, dir, "s1", userLine("one"), userLine("two"), userLine("three"))
+	gz := gzipFile(t, p)
+	raw, _ := os.ReadFile(gz)
+	if err := os.WriteFile(gz, raw[:len(raw)-12], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		res := archiveSync(t, e, dir)
+		if res.Archive.Pieces != 0 || res.Archive.Dropped["unreadable_file"] == 0 {
+			t.Fatalf("pass: %+v err %q", res.Archive, res.ArchiveError)
+		}
+	}
+	st, _ := loadArchiveState(e.dir)
+	if len(st.DroppedFiles) != 1 || st.DroppedFiles[0].Reason != "unreadable_file" || st.DroppedFiles[0].Path != p {
+		t.Errorf("named: %+v", st.DroppedFiles)
+	}
+}
+
+// A drop that repeats every pass does not push out the name of a one-off.
+func TestArchiveRepeatedDropKeepsOtherNames(t *testing.T) {
+	a := &archiver{st: archiveState{}}
+	a.nameDrop("deleted_unsent", "/p/gone.jsonl", "gone", 10, 4)
+	for i := range 3 * archiveDroppedKeep {
+		a.nameDrop("unreadable_file", "/p/stuck.jsonl", "stuck", int64(i), 0)
+	}
+	if n := len(a.st.DroppedFiles); n != 2 || a.st.DroppedFiles[0].Reason != "deleted_unsent" || a.st.DroppedFiles[1].Size != int64(3*archiveDroppedKeep-1) {
+		t.Errorf("named: %+v", a.st.DroppedFiles)
+	}
+}
+
+// The names of out-of-sync, refused and unreadable files reach the state with
+// their reason.
+func TestNameDropFillsEveryField(t *testing.T) {
+	a := &archiver{st: archiveState{}}
+	for _, r := range []string{"refused", "out_of_sync", "unreadable_file"} {
+		a.nameDrop(r, "/p/abc.jsonl", "", 9, 3)
+	}
+	for i, r := range []string{"refused", "out_of_sync", "unreadable_file"} {
+		d := a.st.DroppedFiles[i]
+		if d.Reason != r || d.Session != "abc" && d.Session != "" || d.Size != 9 || d.Off != 3 || d.At == 0 {
+			t.Errorf("%s: %+v", r, d)
+		}
+	}
+}
+
+// A symlink named X.jsonl.gz is not a transcript, as a symlink X.jsonl is not:
+// it is neither sized through its target nor sent.
+func TestArchiveIgnoresSymlinkedGzip(t *testing.T) {
+	e, _ := tappedEnv(t)
+	e.login()
+	dir := emptyDir(t)
+	p := putTranscript(t, dir, "real", userLine("one"))
+	gz := gzipFile(t, p)
+	link := filepath.Join(filepath.Dir(p), "linked.jsonl.gz")
+	if err := os.Symlink(gz, link); err != nil {
+		t.Fatal(err)
+	}
+	res := archiveSync(t, e, dir)
+	if len(res.Archive.Dropped) != 0 || res.Archive.Files != 1 || res.Archive.Pieces != 1 {
+		t.Errorf("pass: %+v err %q", res.Archive, res.ArchiveError)
+	}
+}
+
+// X.jsonl and X.jsonl.gz together are one transcript through discovery and
+// the archive.
+func TestBothFormsAreOneTranscript(t *testing.T) {
+	e, _ := tappedEnv(t)
+	me := e.login()
+	dir := emptyDir(t)
+	p := putTranscript(t, dir, "s1", userLine("one"))
+	if err := os.MkdirAll(filepath.Join(filepath.Dir(p), "s1", "subagents"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(filepath.Dir(p), "s1", "subagents", "agent-a.jsonl")
+	if err := os.WriteFile(sub, []byte(userLine("sub")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{p, sub} {
+		raw, _ := os.ReadFile(f)
+		gzipMembers(t, f, string(raw))
+	}
+	files, err := discoverTranscripts(dir, 0, nil)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("discover: %+v %v", files, err)
+	}
+	if got := subagentFiles(filepath.Join(filepath.Dir(p), "s1", "subagents")); len(got) != 1 {
+		t.Errorf("subagents: %v", got)
+	}
+	res := archiveSync(t, e, dir)
+	if res.Archive.Files != 2 || len(res.Archive.Dropped) != 0 {
+		t.Errorf("pass: %+v", res.Archive)
+	}
+	if got := archived(t, e, me, "s1", "main"); got != userLine("one")+"\n" {
+		t.Errorf("main: %q", got)
+	}
+}
+
+// Workers of usageSync each open and size compressed transcripts at once (run
+// with -race).
+func TestCompressedTranscriptsReadConcurrently(t *testing.T) {
+	dir := emptyDir(t)
+	var paths []string
+	for i := range 6 {
+		p := putTranscript(t, dir, "s"+strings.Repeat("x", i), userLine("a"), userLine("b"), userLine("c"))
+		gzipFile(t, p)
+		paths = append(paths, p)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 64)
+	for range 4 {
+		for _, p := range paths {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ti, err := statTranscript(p)
+				if err != nil || !ti.Gz {
+					errs <- err
+					return
+				}
+				h, err := openTranscriptFile(p)
+				if err != nil {
+					errs <- err
+					return
+				}
+				defer func() { _ = h.Close() }()
+				if b, _ := io.ReadAll(h.Reader()); int64(len(b)) != ti.Size {
+					errs <- io.ErrShortBuffer
+				}
+			}()
+		}
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Errorf("concurrent read: %v", err)
+	}
+}
+
+// wp burn finds a session whose transcript is compressed, and its subagents.
+func TestBurnReadsCompressedTranscript(t *testing.T) {
+	dir := emptyDir(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", dir)
+	p := putTranscript(t, dir, "burnme", userLine("one"))
+	gzipFile(t, p)
+	if got := transcriptOfSession("burnme"); got != p {
+		t.Errorf("transcriptOfSession = %q, want %q", got, p)
+	}
+	tree := &burnTree{Offsets: map[string]int64{}}
+	if !tree.behind([]burnFile{{path: p, id: "main"}}) {
+		t.Error("a compressed transcript with unread bytes is not behind")
 	}
 }

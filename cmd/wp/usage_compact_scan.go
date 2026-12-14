@@ -256,7 +256,7 @@ func readCompactFile(path string) ([]cmpEvent, error) {
 	texts := map[string]bool{}
 	byLine := map[string][]int{}
 	lastBoundary, pendingSummary := -1, 0
-	br := bufio.NewReaderSize(fh.Reader(), 1<<20)
+	br := bufio.NewReaderSize(fh.Reader(), transcriptReadBuf)
 	var long []byte
 	for {
 		line, err := br.ReadSlice('\n')
