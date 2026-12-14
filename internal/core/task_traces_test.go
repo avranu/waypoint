@@ -119,6 +119,9 @@ func TestTaskTracesIngest(t *testing.T) {
 func TestIngestUsageUploadIsAtomic(t *testing.T) {
 	e := newAnalyticsEnv(t)
 	p := e.project(e.admin, "Web", "")
+	if err := e.s.SetMember(e.ctx, e.admin, p.Key, "pat", "editor"); err != nil {
+		t.Fatal(err)
+	}
 	i := e.issue(e.admin, IssueInput{Project: p.Key, Title: "first"})
 	var landed [][]int64
 	e.s.tracesLanded = func(ids []int64) { landed = append(landed, ids) }
