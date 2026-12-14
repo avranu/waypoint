@@ -13,11 +13,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/url"
 	"os"
 	"runtime"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -26,25 +28,44 @@ import (
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-// checkpointInterval is how often the background checkpointer runs
-// PRAGMA wal_checkpoint(PASSIVE) on a production DB's dedicated connection.
-var checkpointInterval = 5 * time.Second
+var (
+	// checkpointInterval is how often the background checkpointer runs
+	// PRAGMA wal_checkpoint(PASSIVE) on a production DB's dedicated connection.
+	checkpointInterval = 5 * time.Second
+	// checkpointDrainDelay is the pause between retries when a PASSIVE
+	// checkpoint leaves frames uncheckpointed past the drain threshold.
+	checkpointDrainDelay = 100 * time.Millisecond
+	// checkpointWarnPages is the WAL page high-watermark (~32 MiB at 4 KiB
+	// pages) above which a reader-blocked PASSIVE checkpoint triggers a warning.
+	checkpointWarnPages = 8000
+	// checkpointWarnEvery rate-limits repeated checkpoint error/starvation alerts.
+	checkpointWarnEvery = time.Minute
+)
+
+// CheckpointIssue reports a WAL checkpoint error or high-watermark starvation
+// when an active reader prevents PASSIVE checkpoints from draining the WAL.
+type CheckpointIssue struct {
+	Busy         int
+	LogPages     int
+	Checkpointed int
+	Err          error
+}
 
 const (
 	checkpointDrainPages    = 2000
-	checkpointDrainDelay    = 100 * time.Millisecond
 	checkpointDrainMaxRetry = 5
 )
 
 // DB holds the write, read, and checkpoint pools for one database file.
 type DB struct {
-	W          *sql.DB // single connection, all writes
-	R          *sql.DB // concurrent reads
-	ckpt       *sql.DB // dedicated connection for PASSIVE WAL checkpoints (nil in testMode)
-	ckptCancel context.CancelFunc
-	ckptDone   chan struct{}
-	path       string
-	mon        *monitor
+	W           *sql.DB // single connection, all writes
+	R           *sql.DB // concurrent reads
+	ckpt        *sql.DB // dedicated connection for PASSIVE WAL checkpoints (nil in testMode)
+	ckptCancel  context.CancelFunc
+	ckptDone    chan struct{}
+	ckptHandler atomic.Pointer[func(CheckpointIssue)]
+	path        string
+	mon         *monitor
 }
 
 func escapeURIPath(path string) string {
@@ -190,6 +211,16 @@ func (d *DB) Checkpoint(ctx context.Context) (busy, log, checkpointed int, err e
 	return busy, log, checkpointed, err
 }
 
+// SetCheckpointHandler sets what receives WAL checkpoint errors and
+// high-watermark starvation events from the background checkpointer.
+func (d *DB) SetCheckpointHandler(f func(CheckpointIssue)) {
+	if f == nil {
+		d.ckptHandler.Store(nil)
+		return
+	}
+	d.ckptHandler.Store(&f)
+}
+
 func (d *DB) runCheckpointer(ctx context.Context, interval time.Duration) {
 	defer close(d.ckptDone)
 	if interval <= 0 {
@@ -197,26 +228,40 @@ func (d *DB) runCheckpointer(ctx context.Context, interval time.Duration) {
 	}
 	t := time.NewTicker(interval)
 	defer t.Stop()
+	var lastWarn time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			d.checkpointTick(ctx)
+			d.checkpointTick(ctx, &lastWarn)
 		}
 	}
 }
 
-func (d *DB) checkpointTick(ctx context.Context) {
+func (d *DB) checkpointTick(ctx context.Context, lastWarn *time.Time) {
 	for i := 0; i <= checkpointDrainMaxRetry; i++ {
 		busy, logPages, checkpointed, err := d.Checkpoint(ctx)
-		if err != nil || ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return
 		}
-		if busy != 0 || logPages < checkpointDrainPages || checkpointed >= logPages {
+		if err != nil {
+			d.reportCheckpointIssue(lastWarn, CheckpointIssue{Err: err})
+			return
+		}
+		if busy != 0 {
+			if logPages >= checkpointWarnPages {
+				d.reportCheckpointIssue(lastWarn, CheckpointIssue{Busy: busy, LogPages: logPages, Checkpointed: checkpointed})
+			}
+			return
+		}
+		if checkpointed >= logPages || (logPages < checkpointDrainPages && logPages < checkpointWarnPages) {
 			return
 		}
 		if i == checkpointDrainMaxRetry {
+			if logPages >= checkpointWarnPages {
+				d.reportCheckpointIssue(lastWarn, CheckpointIssue{Busy: busy, LogPages: logPages, Checkpointed: checkpointed})
+			}
 			return
 		}
 		timer := time.NewTimer(checkpointDrainDelay)
@@ -227,6 +272,24 @@ func (d *DB) checkpointTick(ctx context.Context) {
 		case <-timer.C:
 		}
 	}
+}
+
+func (d *DB) reportCheckpointIssue(lastWarn *time.Time, ev CheckpointIssue) {
+	if lastWarn != nil && !lastWarn.IsZero() && time.Since(*lastWarn) < checkpointWarnEvery {
+		return
+	}
+	if lastWarn != nil {
+		*lastWarn = time.Now()
+	}
+	if hp := d.ckptHandler.Load(); hp != nil && *hp != nil {
+		(*hp)(ev)
+		return
+	}
+	if ev.Err != nil {
+		slog.Warn("sqlite: WAL checkpoint failed", "err", ev.Err)
+		return
+	}
+	slog.Warn("sqlite: WAL checkpoint blocked by active reader", "busy", ev.Busy, "log_pages", ev.LogPages, "checkpointed", ev.Checkpointed)
 }
 
 func (d *DB) Close() error {

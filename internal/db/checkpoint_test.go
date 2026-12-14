@@ -351,3 +351,180 @@ func TestCheckpointFallbackInTestMode(t *testing.T) {
 		t.Fatalf("Close in testMode: %v", err)
 	}
 }
+
+func TestCheckpointHandlerReportsStarvationAndRateLimits(t *testing.T) {
+	ctx := context.Background()
+	origPages := checkpointWarnPages
+	origEvery := checkpointWarnEvery
+	origDelay := checkpointDrainDelay
+	t.Cleanup(func() {
+		checkpointWarnPages = origPages
+		checkpointWarnEvery = origEvery
+		checkpointDrainDelay = origDelay
+	})
+	checkpointWarnPages = 50
+	checkpointWarnEvery = 150 * time.Millisecond
+	checkpointDrainDelay = 5 * time.Millisecond
+
+	d := openProdForTest(t, 15*time.Millisecond)
+
+	if _, err := d.W.ExecContext(ctx, `CREATE TABLE wal_starve (id INTEGER PRIMARY KEY, payload BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu     sync.Mutex
+		issues []CheckpointIssue
+	)
+	d.SetCheckpointHandler(func(ev CheckpointIssue) {
+		mu.Lock()
+		issues = append(issues, ev)
+		mu.Unlock()
+	})
+	countIssues := func() (int, []CheckpointIssue) {
+		mu.Lock()
+		defer mu.Unlock()
+		cp := append([]CheckpointIssue(nil), issues...)
+		return len(cp), cp
+	}
+
+	// Hold an active read snapshot so PASSIVE checkpoints cannot advance past it.
+	rtx, err := d.R.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rtx.Rollback() }()
+	var n int
+	if err := rtx.QueryRowContext(ctx, `SELECT count(*) FROM wal_starve`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write > checkpointWarnPages (50 pages) while the reader holds its snapshot.
+	blob := bytes.Repeat([]byte("s"), 4000)
+	tx, err := d.W.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 80; i++ {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO wal_starve(payload) VALUES (?)`, blob); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Expect first starvation alert.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if c, _ := countIssues(); c >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	c, got := countIssues()
+	if c == 0 {
+		busy, logPages, checkpointed, cerr := d.Checkpoint(ctx)
+		t.Fatalf("expected starvation CheckpointIssue from background checkpointer, got none (Checkpoint returned busy=%d log=%d checkpointed=%d err=%v)", busy, logPages, checkpointed, cerr)
+	}
+	first := got[0]
+	if first.Err != nil {
+		t.Fatalf("first issue had unexpected Err: %v", first.Err)
+	}
+	if first.LogPages < checkpointWarnPages || (first.Busy == 0 && first.Checkpointed >= first.LogPages) {
+		t.Fatalf("first issue = %+v, want LogPages >= %d and blocked (Busy != 0 or Checkpointed < LogPages)", first, checkpointWarnPages)
+	}
+
+	// Rate limit: within checkpointWarnEvery (150ms), multiple 15ms ticks must not emit again.
+	time.Sleep(60 * time.Millisecond)
+	if c2, _ := countIssues(); c2 != c {
+		t.Fatalf("rate limit failed: issue count grew from %d to %d within 60ms (< %v)", c, c2, checkpointWarnEvery)
+	}
+
+	// After checkpointWarnEvery elapses, starvation still persists so a second alert fires.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if c3, _ := countIssues(); c3 > c {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if c3, _ := countIssues(); c3 <= c {
+		t.Fatalf("expected second alert after %v cooldown, still have %d", checkpointWarnEvery, c3)
+	}
+}
+
+func TestCheckpointHandlerReportsErrorAndRateLimits(t *testing.T) {
+	ctx := context.Background()
+	origEvery := checkpointWarnEvery
+	t.Cleanup(func() {
+		checkpointWarnEvery = origEvery
+	})
+	checkpointWarnEvery = 150 * time.Millisecond
+
+	d := openProdForTest(t, 15*time.Millisecond)
+
+	var (
+		mu     sync.Mutex
+		issues []CheckpointIssue
+	)
+	d.SetCheckpointHandler(func(ev CheckpointIssue) {
+		mu.Lock()
+		issues = append(issues, ev)
+		mu.Unlock()
+	})
+	countIssues := func() (int, []CheckpointIssue) {
+		mu.Lock()
+		defer mu.Unlock()
+		cp := append([]CheckpointIssue(nil), issues...)
+		return len(cp), cp
+	}
+
+	// Cancelled context must return quietly without firing the handler.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	var lastWarn time.Time
+	d.checkpointTick(canceledCtx, &lastWarn)
+	if c, got := countIssues(); c != 0 {
+		t.Fatalf("canceled context triggered handler: %+v", got)
+	}
+
+	// Force d.Checkpoint to fail on the background checkpointer by closing d.ckpt.
+	if err := d.ckpt.Close(); err != nil {
+		t.Fatalf("close ckpt pool: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if c, _ := countIssues(); c >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	c, got := countIssues()
+	if c == 0 {
+		t.Fatal("expected error CheckpointIssue from background checkpointer, got none")
+	}
+	if got[0].Err == nil {
+		t.Fatalf("expected non-nil Err in CheckpointIssue, got %+v", got[0])
+	}
+
+	// Rate limit suppresses repeated alerts within checkpointWarnEvery.
+	time.Sleep(60 * time.Millisecond)
+	if c2, _ := countIssues(); c2 != c {
+		t.Fatalf("rate limit failed: error count grew from %d to %d within 60ms (< %v)", c, c2, checkpointWarnEvery)
+	}
+
+	// After checkpointWarnEvery, a follow-up error alert is emitted.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if c3, _ := countIssues(); c3 > c {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if c3, _ := countIssues(); c3 <= c {
+		t.Fatalf("expected second error alert after %v cooldown, still have %d", checkpointWarnEvery, c3)
+	}
+}

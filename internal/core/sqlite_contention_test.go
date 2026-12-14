@@ -819,6 +819,20 @@ func TestContentionAndDoctorQueryPlans(t *testing.T) {
 			wantIdx: []string{"ci_job_usage_unnamed"},
 			forbid:  []string{"SCAN ci_job_usage"},
 		},
+		{
+			name:    "babysits_job",
+			query:   `SELECT 1 FROM babysits WHERE job_id = ?`,
+			args:    []any{int64(1)},
+			wantIdx: []string{"babysits_job"},
+			forbid:  []string{"SCAN babysits"},
+		},
+		{
+			name:    "code_audits_job",
+			query:   `SELECT 1 FROM code_audits WHERE job_id = ?`,
+			args:    []any{int64(1)},
+			wantIdx: []string{"code_audits_job"},
+			forbid:  []string{"SCAN code_audits"},
+		},
 	}
 
 	for _, tc := range cases {

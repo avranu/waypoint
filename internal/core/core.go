@@ -353,6 +353,13 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	forgeEgress := cfg.Egress
 	forgeEgress.AllowLoopback = true
 	d.SetSlowHandler(func(ss db.SlowStatement) { s.log.Info(ss.String()) })
+	d.SetCheckpointHandler(func(ev db.CheckpointIssue) {
+		if ev.Err != nil {
+			s.log.Warn("sqlite: WAL checkpoint failed", "err", ev.Err)
+			return
+		}
+		s.log.Warn("sqlite: WAL checkpoint blocked by active reader", "busy", ev.Busy, "log_pages", ev.LogPages, "checkpointed", ev.Checkpointed)
+	})
 	s.Forges = &httpForgeClient{http: forgeEgress.client(forgeTimeout), patient: forgeEgress.client(forgePatientTimeout)}
 	s.LLM = &httpLLM{http: forgeEgress.streamClient(llmHeaderTimeout)}
 	if strings.TrimSpace(cfg.MeaningURL) != "" {
