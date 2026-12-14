@@ -1758,14 +1758,15 @@ func TestPlanReviewCancelsQueuedOrStalledGatewaySiblingWhenReviewerWins(t *testi
 		jobState   string
 		taskStatus string
 		taskAge    time.Duration
-		unreach    bool
+		unreach    int
 		wantCancel bool
 	}{
-		{"queued at gateway cancelled", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "queued", 0, false, true},
-		{"unreachable at gateway cancelled", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", 0, true, true},
-		{"stalled running at gateway cancelled", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", GatewayRunStallMax + time.Minute, false, true},
-		{"actively running healthy gateway preserved", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", 10 * time.Minute, false, false},
-		{"non-gateway queued audit preserved", "cursor", "grok-4.7-high", AuditQueued, "queued", "", 0, false, false},
+		{"queued at gateway cancelled", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "queued", 0, 0, true},
+		{"unreachable at gateway cancelled", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", 0, gatewayJobFlapThreshold, true},
+		{"single transient unreachable poll preserved", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", 10 * time.Minute, 1, false},
+		{"stalled running at gateway cancelled", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", GatewayRunStallMax + time.Minute, 0, true},
+		{"actively running healthy gateway preserved", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", 10 * time.Minute, 0, false},
+		{"non-gateway queued audit preserved", "cursor", "grok-4.7-high", AuditQueued, "queued", "", 0, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, box := auditAPEnv(t)
@@ -1810,7 +1811,7 @@ func TestPlanReviewCancelsQueuedOrStalledGatewaySiblingWhenReviewerWins(t *testi
 					t.Fatal(err)
 				}
 			}
-			if tc.unreach {
+			for range tc.unreach {
 				a.s.gwHealth.notePollUnreachable(a.clockNow(), jobID, "task_sib", "502 Bad Gateway")
 			}
 			// Insert completed sibling Sonnet reviewer.

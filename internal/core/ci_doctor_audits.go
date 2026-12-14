@@ -792,7 +792,7 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 				auditID:     auditID,
 				taskID:      taskID,
 				errKind:     "unreachable",
-				why:         fmt.Sprintf("The gateway stayed unreachable for task %s (%s, %d errors; last: %s) and was recovered by the server.", cmp(taskID, "unknown"), ShortDuration(cl.dur), cl.unreachCount, cmp(cl.unreachErr, "unreachable")),
+				why:         fmt.Sprintf("The gateway stayed unreachable for task %s (%s, %d errors; last: %s).", cmp(taskID, "unknown"), ShortDuration(cl.dur), cl.unreachCount, cmp(cl.unreachErr, "unreachable")),
 				recoverable: cl.dur >= gatewayServerUnreachRecover,
 			}
 			flagged = true
@@ -802,7 +802,7 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 				auditID:     auditID,
 				taskID:      taskID,
 				errKind:     "unreachable",
-				why:         fmt.Sprintf("Gateway task %s had no successful status poll for %s and was recovered by the server.", taskID, ShortDuration(cl.dur)),
+				why:         fmt.Sprintf("Gateway task %s had no successful status poll for %s.", taskID, ShortDuration(cl.dur)),
 				recoverable: cl.dur >= gatewayServerSilentPollRecover,
 			}
 			flagged = true
@@ -813,7 +813,7 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 					auditID:     auditID,
 					taskID:      taskID,
 					errKind:     gatewayQueuedTooLong,
-					why:         fmt.Sprintf("Gateway task %s stayed queued for %s without starting and was recovered by the server.", taskID, ShortDuration(cl.dur)),
+					why:         fmt.Sprintf("Gateway task %s stayed queued for %s without starting.", taskID, ShortDuration(cl.dur)),
 					recoverable: cl.dur >= gatewayServerQueuedRecover,
 				}
 				flagged = true
@@ -824,7 +824,7 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 				auditID:     auditID,
 				taskID:      taskID,
 				errKind:     gatewayStalled,
-				why:         fmt.Sprintf("Gateway task %s stayed running for %s with no progress and was recovered by the server.", taskID, ShortDuration(cl.dur)),
+				why:         fmt.Sprintf("Gateway task %s stayed running for %s with no progress.", taskID, ShortDuration(cl.dur)),
 				recoverable: cl.dur >= gatewayServerRunStallRecover,
 			}
 			flagged = true
@@ -834,7 +834,7 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 				auditID:     auditID,
 				taskID:      "",
 				errKind:     "unreachable",
-				why:         fmt.Sprintf("Gateway audit job #%d ran for %s without creating a gateway task and was recovered by the server.", jobID, ShortDuration(cl.dur)),
+				why:         fmt.Sprintf("Gateway audit job #%d ran for %s without creating a gateway task.", jobID, ShortDuration(cl.dur)),
 				recoverable: true,
 			}
 			flagged = true
@@ -842,6 +842,11 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 			rep.active++
 		}
 		if flagged {
+			if w.recoverable {
+				w.why += " The server recovered it."
+			} else {
+				w.why += " The server will recover it if it persists."
+			}
 			rep.flagged = append(rep.flagged, w)
 			if w.recoverable {
 				rep.recoverable = append(rep.recoverable, w)

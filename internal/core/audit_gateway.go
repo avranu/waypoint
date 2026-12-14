@@ -1803,7 +1803,13 @@ func (s *Service) isQueuedOrStalledGatewayAudit(ctx context.Context, a *CodeAudi
 	_ = s.db.R.QueryRowContext(ctx, `SELECT task_id, status, created_at, polled_at, grew_at FROM gateway_tasks
 		WHERE job_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`, jobID).
 		Scan(&taskID, &status, &createdAt, &polledAt, &grewAt)
-	cls := s.classifyGatewayJob(s.now(), jobID, startedAt, taskID, status, createdAt, polledAt, grewAt).class
+	cl := s.classifyGatewayJob(s.now(), jobID, startedAt, taskID, status, createdAt, polledAt, grewAt)
+	cls := cl.class
+	// One transient poll error marks a job unreachable until the next good
+	// poll; cancelling a sibling needs a sustained outage or repeated errors.
+	if cls == gwJobUnreachable && cl.dur < gatewayPollStaleAfter && cl.unreachCount < gatewayJobFlapThreshold {
+		return false
+	}
 	// Leave running jobs with no gateway task row yet (gwJobNoTask) alone here:
 	// sibling-cancellation targets tasks known to be queued, unreachable, or
 	// stalled at the gateway (CheckAudits independently recovers 45m no-task zombies).
