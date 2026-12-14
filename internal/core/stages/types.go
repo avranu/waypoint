@@ -31,9 +31,14 @@ const (
 	StateRevising  = "revising"
 	StateDone      = "done"
 	StateSkipped   = "skipped"
+	StateFallback  = "fallback"
 	StateFailed    = "failed"
 	StateAborted   = "aborted"
 )
+
+// AutoRecoveredStageReasonPrefix marks structured stage batches that were
+// autonomously archived when a fresh session reclaimed a stale failed stage (WP-2353).
+const AutoRecoveredStageReasonPrefix = "auto-recovered stale failed stage"
 
 // Strategy decision outcomes recorded for evidence-based efficacy tracking.
 const (
@@ -154,6 +159,8 @@ type StrategyDecision struct {
 // and injected back into the revision prompt when the stage loops.
 type ReflexionEntry struct {
 	Round    int      `json:"round"`
+	Kind     string   `json:"kind,omitempty"`     // "" for normal review rounds, "arbiter" for independent arbiter adjudication
+	Decision string   `json:"decision,omitempty"` // "pass", "retry", "fallback_ship", "fail"
 	Model    string   `json:"model,omitempty"`
 	AuditID  int64    `json:"audit_id,omitempty"`
 	Findings int      `json:"findings"`

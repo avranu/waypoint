@@ -106,9 +106,10 @@ type Service struct {
 	started time.Time
 	jobs    *jobLedger
 
-	feedbackBusy      atomic.Bool
-	watchSweep        bgCoalescer
-	babysitStaleSweep bgCoalescer
+	feedbackBusy         atomic.Bool
+	watchSweep           bgCoalescer
+	babysitStaleSweep    bgCoalescer
+	stageArbiterInFlight sync.Map
 
 	// syncMiss is the repos whose forge sync last answered 404, by repo id:
 	// the periodic sync waits longer after each one (repoMissBackoff). Kept in

@@ -184,6 +184,14 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			if msg := s.checkStructuredShipGate(ctx, iss.ID, iss.Key); msg != "" {
 				return nil, invalid("%s", msg)
 			}
+			if s.structuredRequiresShipReview(ctx, iss.ID) && !isDirectPerson(actor) {
+				if in.Review == ShipSkip {
+					return nil, invalid("Cannot skip adversarial review on %s: its structured workflow fell back to full pre-PR review; run `wp ship --review`", iss.Key)
+				}
+				if in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR {
+					in.Review = ShipReview
+				}
+			}
 			if !seenShipIssue[iss.ID] {
 				seenShipIssue[iss.ID] = true
 				shipIssueIDs = append(shipIssueIDs, iss.ID)
