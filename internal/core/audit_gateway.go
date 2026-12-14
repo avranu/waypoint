@@ -59,8 +59,11 @@ const (
 	// deadline. So nothing Waypoint sees tells a slow attempt from a wedged
 	// one before that deadline, and the deadline is the bound: the runner
 	// cancels the task at the gateway when it passes (and a restarted
-	// runner keeps the first one's deadline), and a runner that stops
-	// polling is caught by gatewayPollStaleAfter.
+	// runner keeps the first one's deadline), CheckRunners expires the job
+	// at its timeout plus runnerExpireAfter, and a runner that stops polling
+	// is caught by gatewayPollStaleAfter. A tighter bound needs a liveness
+	// signal from the gateway that moves within an attempt (WP-2382); a
+	// clock on tokens either cuts off healthy attempts or never fires.
 
 	// gatewayPollStaleAfter is how long a running gateway job may go without
 	// a successful status poll once a task exists before its slot is treated

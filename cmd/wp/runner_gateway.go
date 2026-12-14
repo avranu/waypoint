@@ -315,7 +315,8 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 		// A running task has no bound here but the job's deadline: the
 		// gateway counts its tokens only as an attempt ends, so they don't
 		// show progress, and it ends a stalled agent itself (OpenLLMs ADR
-		// 0079) and the task at the run time Waypoint gave it.
+		// 0079) and the task at the run time Waypoint gave it. A tighter
+		// bound waits on a gateway liveness signal (WP-2382).
 		queueMax := time.Duration(in.GatewayQueueMax) * time.Second
 		if queueMax <= 0 {
 			queueMax = gatewayDefaultQueueMax
