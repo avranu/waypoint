@@ -83,6 +83,17 @@ func releaseAfter(a, b string) bool {
 	return false
 }
 
+// routineRollingUpdate reports whether moving from release from to release to
+// is a routine forward upgrade within the same major version (for example
+// v0.188.2 -> v0.189.0 or v1.1.0 -> v1.2.0). Rollbacks/downgrades,
+// major-version jumps, and non-release builds return false.
+func routineRollingUpdate(from, to string) bool {
+	if !releaseAfter(to, from) {
+		return false
+	}
+	return releaseParts(from)[0] == releaseParts(to)[0]
+}
+
 // autoUpdateOff: the person asked for wp to stay as it is.
 func autoUpdateOff() bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv("WAYPOINT_NO_AUTO_UPDATE")))

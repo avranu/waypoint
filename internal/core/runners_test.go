@@ -917,3 +917,105 @@ func TestRunnerPollRemovalAndCancellation(t *testing.T) {
 		t.Fatalf("FinishRunnerJob missing job: got %v, want ErrRunnerJobNotFound", err)
 	}
 }
+
+// WP-2415: server derives RunnerCapacity.DrainingLight from poll lanes and
+// capacity so status/waiting diagnostics and review failover accurately
+// distinguish light-open draining (waiting on agent jobs) from full draining.
+func TestRunnerPollDerivesDrainingLightAndWaitingReason(t *testing.T) {
+	e := newEnv(t)
+	r, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+		Name:        "chiron",
+		AllowedDirs: []string{"/work"},
+		CLIs:        []RunnerCLI{{Name: "claude"}},
+		Features:    []string{FeatureConfine, FeatureLightLane, FeatureAgentLane, FeatureStaggerDrain},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Draining poll with light lane open -> DrainingLight=true.
+	three := 3
+	e.poll(e.admin, r, RunnerPoll{
+		Free:  &three,
+		Lanes: []string{LaneLight},
+		Capacity: &RunnerCapacity{
+			Level:       "calm",
+			Max:         3,
+			Limit:       3,
+			MaxLight:    3,
+			Light:       0,
+			MaxAgents:   3,
+			Agents:      1,
+			DrainingFor: "v0.189.0",
+		},
+	})
+	if c := e.s.capacityOf(r.ID); c == nil || !c.DrainingLight || c.DrainingFor != "v0.189.0" {
+		t.Fatalf("after light-open drain poll: cap=%+v, want DrainingLight=true", c)
+	}
+
+	// Waiting explanation: a queued heavy command sees the light-only drain
+	// message, while a queued light review sees normal online readiness.
+	heavyJob := e.enqueue(e.admin, RunnerJobInput{Kind: JobCommand, Input: cmdInput("make", "/work")})
+	gotHeavy, err := e.s.GetRunnerJob(e.ctx, e.admin, heavyJob.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotHeavy.Waiting, "only takes light audits/reviews") {
+		t.Fatalf("heavy job waiting = %q, want light-only drain reason", gotHeavy.Waiting)
+	}
+	revIn, _ := json.Marshal(AgentJob{CLI: "claude", Prompt: "review", Repo: "https://x.test/a/b.git", ReadOnly: true})
+	lightJob := e.enqueue(e.admin, RunnerJobInput{Kind: JobReview, Input: revIn})
+	gotLight, err := e.s.GetRunnerJob(e.ctx, e.admin, lightJob.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(gotLight.Waiting, "draining") {
+		t.Fatalf("light job waiting = %q, must not report draining while light lane is open", gotLight.Waiting)
+	}
+
+	// All 3 light slots momentarily full while agent still runs -> preserves DrainingLight=true.
+	zero := 0
+	e.poll(e.admin, r, RunnerPoll{
+		Free:  &zero,
+		Lanes: []string{},
+		Capacity: &RunnerCapacity{
+			Level:       "calm",
+			Max:         3,
+			Limit:       3,
+			MaxLight:    3,
+			Light:       3,
+			MaxAgents:   3,
+			Agents:      1,
+			DrainingFor: "v0.189.0",
+		},
+	})
+	if c := e.s.capacityOf(r.ID); c == nil || !c.DrainingLight {
+		t.Fatalf("at 3/3 light slots with agent running: cap=%+v, want DrainingLight=true", c)
+	}
+
+	// Agent finishes (Agents=0) -> DrainingLight clears immediately to false.
+	e.poll(e.admin, r, RunnerPoll{
+		Free:  &zero,
+		Lanes: []string{},
+		Capacity: &RunnerCapacity{
+			Level:       "calm",
+			Max:         3,
+			Limit:       3,
+			MaxLight:    3,
+			Light:       3,
+			MaxAgents:   3,
+			Agents:      0,
+			DrainingFor: "v0.189.0",
+		},
+	})
+	if c := e.s.capacityOf(r.ID); c == nil || c.DrainingLight {
+		t.Fatalf("after agent finished: cap=%+v, want DrainingLight=false", c)
+	}
+	gotLight, err = e.s.GetRunnerJob(e.ctx, e.admin, lightJob.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotLight.Waiting, "takes no new jobs") {
+		t.Fatalf("light job waiting after full drain = %q, want full drain message", gotLight.Waiting)
+	}
+}

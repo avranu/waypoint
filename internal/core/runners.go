@@ -693,7 +693,11 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 		free = 0
 	}
 	if in.Capacity != nil {
-		s.noteCapacity(r.ID, in.Capacity)
+		prev := s.capacityOf(r.ID)
+		c := *in.Capacity
+		c.DrainingLight = c.DrainingFor != "" && (slices.Contains(in.Lanes, LaneLight) && free > 0 ||
+			prev != nil && prev.DrainingLight && prev.DrainingFor == c.DrainingFor && c.Agents > 0 && c.MaxLight > 0 && c.Light >= c.MaxLight && c.LightStopped == "")
+		s.noteCapacity(r.ID, &c)
 	} else {
 		s.clearCapacity(r.ID)
 	}
@@ -817,6 +821,7 @@ func (s *Service) coordinateDrain(ctx context.Context, r *Runner, wantDrain, alr
 		if alreadyDraining {
 			if c, ok := s.runners.capacity[r.ID]; ok && c.DrainingFor != "" {
 				c.DrainingFor = ""
+				c.DrainingLight = false
 				s.runners.capacity[r.ID] = c
 			}
 		}

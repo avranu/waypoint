@@ -1093,3 +1093,110 @@ func TestReplyFallbackSkipsDrainingRunners(t *testing.T) {
 		t.Fatalf("replyRun enqueued %d runner_jobs on a draining runner, want 0", replyJobs)
 	}
 }
+
+// WP-2415: a runner draining for a routine update while waiting on long agent
+// jobs keeps LaneLight open (DrainingLight=true), so localReviewFallback still
+// dispatches inline PR reviews to it instead of deferring them.
+func TestReviewFallbackUsesDrainingRunnerWithLightLaneOpen(t *testing.T) {
+	clearModelLists(t)
+	oldPoll := runnerPollEvery
+	runnerPollEvery = 5 * time.Millisecond
+	t.Cleanup(func() { runnerPollEvery = oldPoll })
+
+	pe := newPREnv(t, "forgejo")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "review", "free": true}, {"id": "free", "free": true}}})
+		case "/v1/key":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "k", "policy": map[string]any{"limits": map[string]any{"rpd": 20000}}, "usage": map[string]any{"day_requests": 100}})
+		default:
+			w.Header().Set("Retry-After", "3600")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"nothing at the quality bar","type":"api_error","code":"no_model_at_bar"}}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	pe.s.LLM = gatewayClient()
+	if err := pe.s.EnsureLLMGateway(pe.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pe.s.SetAITask(pe.ctx, pe.admin, "review", pe.s.gatewayID(pe.ctx), "review", []ChainModel{{ProviderID: pe.s.gatewayID(pe.ctx), Model: "free"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	box, err := pe.s.RegisterRunner(pe.ctx, pe.admin, RunnerRegistration{
+		Name:     "chiron-light-drain",
+		CLIs:     []RunnerCLI{{Name: "claude"}},
+		Features: []string{FeatureConfine, FeatureLightLane, FeatureAgentLane},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mark box draining while keeping LaneLight open (agent job running).
+	if _, err := pe.s.RunnerPoll(pe.ctx, pe.admin, RunnerPoll{
+		Runner: box.ID,
+		Free:   ptr(3),
+		Lanes:  []string{LaneLight},
+		Wait:   ptr(0.0),
+		Capacity: &RunnerCapacity{
+			Level:       "calm",
+			MaxLight:    3,
+			MaxAgents:   3,
+			Agents:      1,
+			DrainingFor: "v0.189.0",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	claimsCh := make(chan []*RunnerClaim, 1)
+	go func() {
+		var claims []*RunnerClaim
+		defer func() { claimsCh <- claims }()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			w, err := pe.s.RunnerPoll(pe.ctx, pe.admin, RunnerPoll{
+				Runner: box.ID,
+				Free:   ptr(3),
+				Lanes:  []string{LaneLight},
+				Wait:   ptr(0.0),
+				Capacity: &RunnerCapacity{
+					Level:       "calm",
+					MaxLight:    3,
+					MaxAgents:   3,
+					Agents:      1,
+					DrainingFor: "v0.189.0",
+				},
+			})
+			if err == nil && w != nil && w.Job != nil {
+				claims = append(claims, w.Job)
+				empty, _ := json.Marshal(map[string]any{"structured": map[string]any{"findings": []any{}}})
+				_, _ = pe.s.FinishRunnerJob(pe.ctx, pe.admin, w.Job.ID, RunnerFinish{State: "done", Result: empty})
+				continue
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	pe.pullHook("opened", ForgePR{
+		Number:   91,
+		Title:    "Light-open drain review",
+		Author:   pe.admin.User.Username,
+		HeadRef:  "light-drain",
+		HeadRepo: "me/app",
+		HeadSHA:  "ddddddd4444",
+		State:    "open",
+	})
+	done := pe.drain()
+	close(stop)
+	claims := <-claimsCh
+	if len(done) != 1 || done[0].Status != "done" || len(claims) != 1 {
+		t.Fatalf("light-open drain review: done=%+v claims=%d, want done with 1 claim", done, len(claims))
+	}
+}
