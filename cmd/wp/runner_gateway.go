@@ -79,11 +79,6 @@ var (
 	gatewayRunStallMax         = core.GatewayRunStallMax
 )
 
-type gatewayPollMiss struct {
-	at  time.Time
-	dur time.Duration
-}
-
 // gatewayPollState carries the execution context shared between a fresh
 // gateway audit and one resumed from a restart checkpoint (WP-2154).
 type gatewayPollState struct {
@@ -336,10 +331,8 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			}
 		}
 
-		said, misses := view.Status, 0
-		var missSince time.Time
-		var lastMissErr string
-		var missWindow []gatewayPollMiss
+		said := view.Status
+		misses := newGatewayMissTracker(p.clock(), gatewayPollEvery)
 		// Always bound how long a task may wait in the gateway's queue
 		// (GatewayQueueMax, falling back to gatewayDefaultQueueMax, WP-2101,
 		// WP-2362) and bound running tasks with zero progress past
@@ -353,39 +346,6 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 		if run.claimed != nil && (st.hx == nil || st.hx.panelDone()) {
 			p.markHandoffReady(run.job)
 			markedReady = true
-		}
-
-		recordMiss := func(pollStart, now time.Time, errText string) (detail string, tooLong bool) {
-			if misses++; misses == 1 {
-				missSince = now
-			}
-			lastMissErr = errText
-			stepDur := now.Sub(pollStart)
-			if stepDur < gatewayPollEvery {
-				stepDur = gatewayPollEvery
-			}
-			cutoff := now.Add(-gatewayPollWindow)
-			kept := 0
-			var winDur time.Duration
-			for _, m := range missWindow {
-				if !m.at.Before(cutoff) {
-					missWindow[kept] = m
-					kept++
-					winDur += m.dur
-				}
-			}
-			missWindow = append(missWindow[:kept], gatewayPollMiss{at: now, dur: stepDur})
-			winDur += stepDur
-			winCount := len(missWindow)
-
-			if misses >= gatewayPollMaxMisses || (misses >= gatewayPollMinMisses && !missSince.IsZero() && now.Sub(missSince) >= gatewayPollFailAfter) {
-				waited := now.Sub(missSince).Round(time.Second)
-				return fmt.Sprintf("%d consecutive errors over %s; last: %s", misses, waited, lastMissErr), true
-			}
-			if winCount >= gatewayPollWindowMaxMisses || (winCount >= gatewayPollWindowMinMisses && winDur >= gatewayPollWindowFailAfter) {
-				return fmt.Sprintf("%d unreachable polls (%s cumulative) within %s; last: %s", winCount, winDur.Round(time.Second), gatewayPollWindow.Round(time.Second), lastMissErr), true
-			}
-			return "", false
 		}
 
 		for view.Status == "queued" || view.Status == "running" || view.Status == "unknown" {
@@ -415,7 +375,6 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 					return out
 				}
 			}
-			pollStart := p.clock()
 			var next gatewayTaskView
 			if err := p.c.callInto(ctx, "GET", path, nil, &next); err != nil {
 				if ctx.Err() != nil {
@@ -434,10 +393,10 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 					return failed("Waypoint no longer knows the audit's task: %v", err)
 				}
 				now := p.clock()
-				if misses == 0 {
+				if !misses.inStreak() {
 					fmt.Fprintf(run.out, "Can't ask Waypoint about the task (%v); asking again\n", err)
 				}
-				if detail, failNow := recordMiss(pollStart, now, err.Error()); failNow {
+				if detail, failNow := misses.missed(now, err.Error()); failNow {
 					if !p.leaveHandoffReady(run.job) {
 						return saveCheckpoint(view, sent, queuedSince, runningProgressAt, lastTokens, lastModel)
 					}
@@ -458,10 +417,10 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 				// resets any prior error streak and keeps polling (WP-2154).
 				if view.ErrorKind == "unreachable" {
 					now := p.clock()
-					if misses == 0 {
+					if !misses.inStreak() {
 						fmt.Fprintf(run.out, "Waypoint can't reach the gateway about task %s (%s); asking again\n", view.ID, orStr(view.Error, view.ErrorKind))
 					}
-					if detail, failNow := recordMiss(pollStart, now, orStr(view.Error, view.ErrorKind)); failNow {
+					if detail, failNow := misses.missed(now, orStr(view.Error, view.ErrorKind)); failNow {
 						if !p.leaveHandoffReady(run.job) {
 							return saveCheckpoint(view, sent, queuedSince, runningProgressAt, lastTokens, lastModel)
 						}
@@ -470,15 +429,11 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 						return gave(view, "unreachable", "The gateway stayed unreachable for task %s (%s).", view.ID, detail)
 					}
 				} else {
-					misses = 0
-					missSince = time.Time{}
-					lastMissErr = ""
+					misses.answered(p.clock())
 				}
 				continue
 			}
-			misses = 0
-			missSince = time.Time{}
-			lastMissErr = ""
+			misses.answered(p.clock())
 			if view.Status != said && (view.Status == "queued" || view.Status == "running") {
 				fmt.Fprintf(run.out, "Task %s is %s\n", view.ID, view.Status)
 				said = view.Status
@@ -488,9 +443,13 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			case "running":
 				queuedSince = time.Time{}
 				curTokens := view.InputTokens + view.OutputTokens
-				if runningProgressAt.IsZero() || curTokens > lastTokens || (view.Model != "" && view.Model != lastModel) {
+				modelChanged := view.Model != "" && view.Model != lastModel
+				if runningProgressAt.IsZero() || curTokens > lastTokens || modelChanged {
 					runningProgressAt = now
-					if curTokens > lastTokens {
+					// A new model or attempt reports its own usage, which can
+					// start below the last one's peak: baseline on it, so its
+					// growth counts as progress (c10127).
+					if curTokens > lastTokens || modelChanged {
 						lastTokens = curTokens
 					}
 					if view.Model != "" {

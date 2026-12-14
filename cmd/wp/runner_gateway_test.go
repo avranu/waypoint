@@ -1016,6 +1016,88 @@ func TestGatewayAuditRunningStallDetection(t *testing.T) {
 			t.Fatalf("progressing task should succeed: outcome=%+v cancels=%d", o, cancels)
 		}
 	})
+	t.Run("growth after a failover below the old peak counts as progress", func(t *testing.T) {
+		// c10127: model A peaks at 9000 tokens; model B starts at 100 and grows,
+		// but never past A's peak. Each poll is 15m, so B would be cancelled as
+		// stalled at 90m if its growth were measured against A's peak.
+		a := gatewayTaskView{ID: "task_fo", Status: "running", Model: "m/a", InputTokens: 9000}
+		polls := []any{a, a}
+		for i := range 8 {
+			polls = append(polls, gatewayTaskView{ID: "task_fo", Status: "running", Model: "m/b", InputTokens: int64(100 + 500*i)})
+		}
+		polls = append(polls, gatewayTaskView{ID: "task_fo", Status: "succeeded", Model: "m/b", Text: "Clean."})
+		o, res, cancels := runWithClock(t, &fakeRelay{starts: []any{a}, polls: polls}, 15*time.Minute)
+		if o.State != "done" || cancels != 0 {
+			t.Fatalf("the failover model's growth must count as progress: outcome=%+v res=%v cancels=%d", o, res, cancels)
+		}
+	})
+}
+
+// gatewayMissTracker charges each unanswered poll the wall time since the
+// previous poll ended (c10128), floored at one poll interval (c10130).
+func TestGatewayMissTracker(t *testing.T) {
+	base := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	const every = 10 * time.Second
+
+	t.Run("slow polls flapping with successes trip the window", func(t *testing.T) {
+		// c10128: each poll takes 10s on top of the 10s timer, and every third
+		// poll answers, so the streak never reaches gatewayPollMinMisses. Two
+		// thirds of 20 minutes unanswered is past the 12m window budget.
+		m := newGatewayMissTracker(base, every)
+		now := base
+		for i := 1; ; i++ {
+			now = now.Add(2 * every)
+			if i%3 == 0 {
+				m.answered(now)
+				continue
+			}
+			if detail, tooLong := m.missed(now, "502"); tooLong {
+				if !strings.Contains(detail, "cumulative") || now.Sub(base) > gatewayPollWindow {
+					t.Fatalf("tripped on %q after %s, want the window's duration budget within %s", detail, now.Sub(base), gatewayPollWindow)
+				}
+				return
+			}
+			if now.Sub(base) > 2*gatewayPollWindow {
+				t.Fatalf("never tripped after %s of two-thirds unreachability", now.Sub(base))
+			}
+		}
+	})
+
+	t.Run("a clock stepping backward charges a full interval", func(t *testing.T) {
+		m := newGatewayMissTracker(base, every)
+		now := base
+		for range 10 {
+			now = now.Add(-time.Second)
+			m.missed(now, "502")
+			m.answered(now)
+		}
+		var total time.Duration
+		for _, w := range m.window {
+			total += w.dur
+		}
+		if total != 10*every {
+			t.Fatalf("window charged %s for 10 misses on a backward clock, want %s", total, 10*every)
+		}
+	})
+
+	t.Run("a long gap between polls is capped", func(t *testing.T) {
+		m := newGatewayMissTracker(base, every)
+		m.missed(base.Add(time.Hour), "502")
+		if got := m.window[0].dur; got != gatewayMissSpanMax {
+			t.Fatalf("a poll an hour after the last charged %s, want %s", got, gatewayMissSpanMax)
+		}
+	})
+
+	t.Run("a short outage passes", func(t *testing.T) {
+		m := newGatewayMissTracker(base, every)
+		now := base
+		for range 30 {
+			now = now.Add(2 * every)
+			if _, tooLong := m.missed(now, "502"); tooLong {
+				t.Fatalf("a %s outage tripped", now.Sub(base))
+			}
+		}
+	})
 }
 
 // WP-2154: repeated HTTP 502s (or consecutive "unknown" answers) on
@@ -1163,7 +1245,7 @@ func TestGatewayAuditFailsFastOnRepeatedPoll502AndUnknown(t *testing.T) {
 		}
 	})
 
-	t.Run("backward clock jump does not underflow sliding window duration", func(t *testing.T) {
+	t.Run("backward clock jump does not fail a healthy task", func(t *testing.T) {
 		base := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
 		var polls []any
 		for range 10 {
@@ -1173,7 +1255,8 @@ func TestGatewayAuditFailsFastOnRepeatedPoll502AndUnknown(t *testing.T) {
 		relay := &fakeRelay{starts: []any{taken}, polls: polls}
 		clock := func() time.Time {
 			_, asked, _ := relay.counts()
-			// Simulate clock stepping backward 1s per poll: stepDur must floor at gatewayPollEvery, never underflow.
+			// Clock steps backward 1s per poll; TestGatewayMissTracker checks the
+			// floor itself, this checks the poll loop still finishes cleanly.
 			return base.Add(-time.Duration(asked) * time.Second)
 		}
 		o, _, _, cancels := runCase(t, relay, clock)
