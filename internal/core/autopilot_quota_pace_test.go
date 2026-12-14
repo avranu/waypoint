@@ -270,9 +270,7 @@ func TestSweepProjectRespectsProjectWeekEndHoursOverride(t *testing.T) {
 	if err := a.s.db.R.QueryRow(`SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?`, st.nextIssue.Int64).Scan(&pickedKey); err != nil {
 		t.Fatal(err)
 	}
-	prestarted := *a.ag
-	prestarted.Session = 0
-	if _, err := a.s.AgentTake(a.ctx, &prestarted, pickedKey, ""); err != nil {
+	if _, err := a.s.AgentTake(a.ctx, prestartActor(a, st), pickedKey, ""); err != nil {
 		t.Fatal(err)
 	}
 	a.ownDone(1, st, AutopilotJobResult{Outcome: "started", Via: "start"})

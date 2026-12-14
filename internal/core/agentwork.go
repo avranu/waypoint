@@ -695,7 +695,7 @@ func (s *Service) claimIssueTx(ctx context.Context, t *tx, actor *Actor, issueID
 			return invalid("%s is being worked on by %s (claimed until %s)", i.Key, i.ClaimedBy, i.ClaimedUntil.Format("15:04 MST"))
 		}
 		claimActive := i.ClaimedBy == id && i.ClaimedUntil != nil && i.ClaimedUntil.UnixMilli() > now
-		allowed, mayBind, err := s.activeDispatchAllowsExplicitTake(ctx, t, i.ID, actor.ID(), actor.Session, id, claimActive, now)
+		allowed, mayBind, err := s.activeDispatchAllowsExplicitTake(ctx, t, i.ID, actor.ID(), actor.Session, actor.RunnerJob, claimActive, now)
 		if err != nil {
 			return err
 		}

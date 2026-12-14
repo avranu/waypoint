@@ -477,41 +477,42 @@ func (s *Service) activeDispatchLiveReason(ctx context.Context, q queryer, d act
 		}
 		return true, "", nil
 	}
-	// Unbound start: if a session on its unique branch/worktree already ran and
-	// ended (or went silent past sessionEndedAfter without SessionEnd), with no
-	// live open session on it, the dispatch is dead immediately.
+	// Unbound start: a live session that fits it (startSessionFitSQL on its
+	// unique branch or worktree, the sessions the sweep and hook would bind)
+	// holds it. Otherwise, if a session on its branch/worktree already ran and
+	// ended (or went silent past sessionEndedAfter without SessionEnd), the
+	// dispatch is dead immediately.
 	skewSince := d.createdAt - t3BindClockSkew.Milliseconds()
 	aliveCutoff := now - sessionEndedAfter.Milliseconds()
-	if d.nextBranch != "" {
-		var openOnBranch, endedOnBranch bool
-		if err := q.QueryRowContext(ctx, `SELECT
-			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND (x.start_branch = ? OR x.branch = ?) AND x.ended_at IS NULL AND x.last_seen_at > ? AND x.started_at >= ?),
-			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND (x.start_branch = ? OR x.branch = ?) AND (x.ended_at IS NOT NULL OR x.last_seen_at <= ?) AND x.started_at >= ?)`,
-			d.userID, d.nextBranch, d.nextBranch, aliveCutoff, skewSince,
-			d.userID, d.nextBranch, d.nextBranch, aliveCutoff, skewSince).Scan(&openOnBranch, &endedOnBranch); err != nil {
+	if d.nextBranch != "" || d.nextWorktree != "" {
+		var open bool
+		if err := q.QueryRowContext(ctx, liveStartSessionSQL, liveStartSessionArgs(d.stepID, aliveCutoff)...).Scan(&open); err != nil {
 			return false, "", err
 		}
-		if endedOnBranch && !openOnBranch {
-			return false, "branch_session_ended", nil
-		}
-		if openOnBranch {
+		if open {
 			return true, "", nil
 		}
 	}
-	if d.nextWorktree != "" {
-		var openOnWT, endedOnWT bool
+	if d.nextBranch != "" {
+		var endedOnBranch bool
 		if err := q.QueryRowContext(ctx, `SELECT
-			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND x.cwd = ? AND x.ended_at IS NULL AND x.last_seen_at > ? AND x.started_at >= ?),
-			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND x.cwd = ? AND (x.ended_at IS NOT NULL OR x.last_seen_at <= ?) AND x.started_at >= ?)`,
-			d.userID, d.nextWorktree, aliveCutoff, skewSince,
-			d.userID, d.nextWorktree, aliveCutoff, skewSince).Scan(&openOnWT, &endedOnWT); err != nil {
+			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND (x.start_branch = ? OR x.branch = ?) AND (x.ended_at IS NOT NULL OR x.last_seen_at <= ?) AND x.started_at >= ?)`,
+			d.userID, d.nextBranch, d.nextBranch, aliveCutoff, skewSince).Scan(&endedOnBranch); err != nil {
 			return false, "", err
 		}
-		if endedOnWT && !openOnWT {
-			return false, "worktree_session_ended", nil
+		if endedOnBranch {
+			return false, "branch_session_ended", nil
 		}
-		if openOnWT {
-			return true, "", nil
+	}
+	if d.nextWorktree != "" {
+		var endedOnWT bool
+		if err := q.QueryRowContext(ctx, `SELECT
+			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND x.cwd = ? AND (x.ended_at IS NOT NULL OR x.last_seen_at <= ?) AND x.started_at >= ?)`,
+			d.userID, d.nextWorktree, aliveCutoff, skewSince).Scan(&endedOnWT); err != nil {
+			return false, "", err
+		}
+		if endedOnWT {
+			return false, "worktree_session_ended", nil
 		}
 	}
 	// If any live session holds an open run on this issue, it stays held.
@@ -696,24 +697,55 @@ func clearActiveDispatchForRunTx(ctx context.Context, q interface {
 // startSessionFitSQL is the one rule for whether session x may be the session
 // autopilot launched for the unbound start autopilot_steps (WP-2334, PR #777):
 // the same person's, still open, started for this dispatch (not before it,
-// within t3BindClockSkew), never prompted by a person (typed_at, WP-644: a
-// session someone typed into is theirs), not about another task, and not
-// already bound to another step. Every path that binds a session to a start
-// or lets a session adopt one uses it: the hook bind (bindSessionToStepTx),
-// an explicit wp next KEY (activeDispatchAllowsExplicitTake) and the minute
-// sweep (bindT3*SQL), so they cannot drift apart. Each adds what identifies
-// the start (branch, worktree, kickoff). Args: skewMS.
+// within t3BindClockSkew), not about another task, and not already bound to
+// another step. Every path that binds a session to a start, lets a session
+// adopt one, or counts a session as holding one uses it: the hook bind
+// (bindSessionToStepTx), an explicit wp next KEY
+// (activeDispatchAllowsExplicitTake), the minute sweep (bindT3*SQL) and an
+// unbound start's liveness (liveStartSessionSQL), so they cannot drift apart.
+// Each adds what identifies the start: its kickoff, or its branch or worktree
+// (startSessionBy*). Args: skewMS.
+//
+// Whether a person has typed into x (typed_at) is not part of it: an
+// autopilot kickoff that wasn't recognised as one (its record lapsed, its
+// wrapper changed) counts as typed, and so does a person answering in
+// autopilot's own thread, yet both are the start's session. What identifies
+// it is where and when it began: the start's own branch (one worktree at a
+// time can have it checked out) or worktree, after the start.
 const startSessionFitSQL = `x.user_id = autopilot_steps.user_id AND x.ended_at IS NULL
 			  AND x.started_at >= autopilot_steps.created_at - ?
-			  AND x.typed_at IS NULL
 			  AND (x.issue_id IS NULL OR x.issue_id = autopilot_steps.next_issue)
 			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id AND other.id != autopilot_steps.id)`
 
-// startSessionMatchSQL: x is on the start's own branch or worktree, or the
-// start has neither recorded yet (still starting, or an older runner).
-const startSessionMatchSQL = `((autopilot_steps.next_branch = '' AND autopilot_steps.next_worktree = '')
-			  OR (autopilot_steps.next_branch != '' AND (x.start_branch = autopilot_steps.next_branch OR x.branch = autopilot_steps.next_branch))
-			  OR (autopilot_steps.next_worktree != '' AND x.cwd = autopilot_steps.next_worktree))`
+// What ties session x to the start autopilot_steps: the branch it began on
+// (start_branch, kept when it checks out another), the branch it is on now
+// (sessions from before start_branch existed), or the worktree it runs in.
+const (
+	startSessionByStartBranch = `autopilot_steps.next_branch != '' AND x.start_branch = autopilot_steps.next_branch`
+	startSessionByBranch      = `autopilot_steps.next_branch != '' AND x.branch = autopilot_steps.next_branch`
+	startSessionByWorktree    = `autopilot_steps.next_worktree != '' AND x.cwd = autopilot_steps.next_worktree`
+)
+
+// startSessionMatchSQL: x is tied to the start by its branch or worktree. A
+// start that has recorded neither (still starting, or an older runner) has
+// no such evidence, so any session fits it that no person has typed into.
+const startSessionMatchSQL = `((autopilot_steps.next_branch = '' AND autopilot_steps.next_worktree = '' AND x.typed_at IS NULL)
+			  OR (` + startSessionByStartBranch + `) OR (` + startSessionByBranch + `) OR (` + startSessionByWorktree + `))`
+
+// liveStartSessionSQL: an unbound start has a session the sweep would bind
+// (startSessionFitSQL on its branch or worktree) that was heard from since
+// the cutoff. One EXISTS per tie so each uses its index. Args from
+// liveStartSessionArgs.
+const liveStartSessionSQL = `SELECT
+	EXISTS(SELECT 1 FROM agent_sessions x WHERE ` + startSessionByStartBranch + ` AND ` + startSessionFitSQL + ` AND x.last_seen_at > ?)
+	OR EXISTS(SELECT 1 FROM agent_sessions x WHERE ` + startSessionByBranch + ` AND ` + startSessionFitSQL + ` AND x.last_seen_at > ?)
+	OR EXISTS(SELECT 1 FROM agent_sessions x WHERE ` + startSessionByWorktree + ` AND ` + startSessionFitSQL + ` AND x.last_seen_at > ?)
+	FROM autopilot_steps WHERE autopilot_steps.id = ?`
+
+func liveStartSessionArgs(stepID, aliveCutoff int64) []any {
+	skew := t3BindClockSkew.Milliseconds()
+	return []any{skew, aliveCutoff, skew, aliveCutoff, skew, aliveCutoff, stepID}
+}
 
 // sessionFitsStart applies startSessionFitSQL and startSessionMatchSQL to one
 // session and one step.
@@ -726,28 +758,33 @@ func sessionFitsStart(ctx context.Context, q queryer, stepID, sessionID int64) (
 }
 
 // activeDispatchAllowsExplicitTake reports whether an explicit `wp next KEY`
-// (AgentTake) by agent from (userID, sessionID) may claim issueID while an
-// active autopilot dispatch holds it, and whether it may bind to an unbound step.
+// (AgentTake) from (userID, sessionID), made with runner job runnerJob's
+// token if any, may claim issueID while an active autopilot dispatch holds
+// it, and whether it may bind to an unbound step.
 //
 // The dispatch's active_issue lock, not the issue's claim lease, is what keeps
 // other starts off the task, so a starting dispatch does not lapse with its
 // 10-minute reservation (HandoffReserve): a runner that waited for a slot or a
-// slow worktree still takes its own task (PR #777 audit 4346.1).
+// slow worktree still takes its own task (PR #777 audit 4346.1). What lets
+// that take through is the job it runs in, not the agent name it shares
+// with a person's CLI or a task session (audit 4427.2): the step records
+// its launch job (job_id), and the runner's prestart wp next runs with that
+// job's own token.
 //
 //   - Bound live dispatch: allowed ONLY for the bound session itself.
-//   - Starting step, no session (the runner's prestart take): allowed for the
-//     agent the step reserved the task as.
 //   - Starting step, its own in-session step's session: allowed.
-//   - Any other session adopting an unbound step: allowed (and bound) only if
-//     sessionFitsStart; a started step with no branch/worktree to match also
-//     needs the take's claim still held by this agent.
-func (s *Service) activeDispatchAllowsExplicitTake(ctx context.Context, q queryer, issueID, userID, sessionID int64, agent string, claimActive bool, now int64) (allowed, mayBind bool, err error) {
+//   - Starting step, from the step's own launch job: allowed with no session
+//     (T3's prestart take); with one, only if sessionFitsStart (and bound).
+//     Anyone else waits until the start ends.
+//   - Started step, a session adopting it: allowed (and bound) only if
+//     sessionFitsStart; with no branch/worktree to match, the take's claim
+//     must also still be held by this agent.
+func (s *Service) activeDispatchAllowsExplicitTake(ctx context.Context, q queryer, issueID, userID, sessionID, runnerJob int64, claimActive bool, now int64) (allowed, mayBind bool, err error) {
 	var d activeDispatchRow
-	var stepSession sql.NullInt64
-	var stepAgent string
-	err = q.QueryRowContext(ctx, `SELECT id, user_id, project_id, active_issue, state, created_at, updated_at, session_id, agent, next_session, next_branch, next_worktree
+	var stepSession, stepJob sql.NullInt64
+	err = q.QueryRowContext(ctx, `SELECT id, user_id, project_id, active_issue, state, created_at, updated_at, session_id, job_id, next_session, next_branch, next_worktree
 		FROM autopilot_steps WHERE active_issue = ?`, issueID).
-		Scan(&d.stepID, &d.userID, &d.projectID, &d.issueID, &d.state, &d.createdAt, &d.updatedAt, &stepSession, &stepAgent, &d.nextSession, &d.nextBranch, &d.nextWorktree)
+		Scan(&d.stepID, &d.userID, &d.projectID, &d.issueID, &d.state, &d.createdAt, &d.updatedAt, &stepSession, &stepJob, &d.nextSession, &d.nextBranch, &d.nextWorktree)
 	if err == sql.ErrNoRows {
 		return true, false, nil
 	}
@@ -768,7 +805,7 @@ func (s *Service) activeDispatchAllowsExplicitTake(ctx context.Context, q querye
 		if sessionID != 0 && stepSession.Valid && stepSession.Int64 == sessionID {
 			return true, false, nil
 		}
-		if stepAgent == "" || normalizeAgent(agent) != normalizeAgent(stepAgent) {
+		if runnerJob == 0 || !stepJob.Valid || stepJob.Int64 != runnerJob {
 			return false, false, nil
 		}
 		if sessionID == 0 {
@@ -785,9 +822,8 @@ func (s *Service) activeDispatchAllowsExplicitTake(ctx context.Context, q querye
 // its autopilot step (by explicit stepID from typed_prompts, or by matching
 // next_branch / next_worktree on an unbound active step under the same
 // startSessionFitSQL rule the sweep uses), along with its open prestart run and
-// session issue_id. A prompt a person typed never binds by branch or worktree:
-// that session is theirs (it would set typed_at just after this).
-func (s *Service) bindSessionToStepTx(ctx context.Context, t *tx, x *AgentSession, stepID int64, personPrompt bool, now int64) error {
+// session issue_id.
+func (s *Service) bindSessionToStepTx(ctx context.Context, t *tx, x *AgentSession, stepID int64, now int64) error {
 	if x == nil || x.ID == 0 || x.userID == 0 {
 		return nil
 	}
@@ -814,12 +850,12 @@ func (s *Service) bindSessionToStepTx(ctx context.Context, t *tx, x *AgentSessio
 		}
 		return err
 	}
-	if matchedStep == 0 && !personPrompt && x.Branch != "" {
+	if matchedStep == 0 && x.Branch != "" {
 		if err := byStart("next_branch", x.Branch); err != nil {
 			return err
 		}
 	}
-	if matchedStep == 0 && !personPrompt && x.Cwd != "" {
+	if matchedStep == 0 && x.Cwd != "" {
 		if err := byStart("next_worktree", x.Cwd); err != nil {
 			return err
 		}

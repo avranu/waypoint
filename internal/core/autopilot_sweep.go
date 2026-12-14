@@ -142,12 +142,12 @@ func bindT3SQL(col, match string) string {
 var (
 	// bindT3StartBranchSQL: the session's first branch (start_branch, kept
 	// when it checks out another) is the start's.
-	bindT3StartBranchSQL = bindT3SQL("next_branch", `x.start_branch = autopilot_steps.next_branch`)
+	bindT3StartBranchSQL = bindT3SQL("next_branch", startSessionByStartBranch)
 	// bindT3BranchSQL: the session is on the start's branch now (sessions
 	// from before start_branch existed).
-	bindT3BranchSQL = bindT3SQL("next_branch", `x.branch = autopilot_steps.next_branch`)
+	bindT3BranchSQL = bindT3SQL("next_branch", startSessionByBranch)
 	// bindT3WorktreeSQL: the session runs in the start's reported worktree.
-	bindT3WorktreeSQL = bindT3SQL("next_worktree", `x.cwd = autopilot_steps.next_worktree`)
+	bindT3WorktreeSQL = bindT3SQL("next_worktree", startSessionByWorktree)
 )
 
 // bindPrestartedSQL binds the step of a prestarted T3 session (see bindOwnSessions).

@@ -15,13 +15,25 @@ func t3StartStep(a *apEnv, branch, worktree string) (*IssueDetail, *stepRow) {
 		a.t.Fatalf("first start: %d jobs", a.ownJobs())
 	}
 	st := a.ownStep()
-	prestarted := *a.ag
-	prestarted.Session = 0
-	if _, err := a.s.AgentTake(a.ctx, &prestarted, next.Key, ""); err != nil {
+	if _, err := a.s.AgentTake(a.ctx, prestartActor(a, st), next.Key, ""); err != nil {
 		a.t.Fatal(err)
 	}
 	a.ownDone(1, st, AutopilotJobResult{Outcome: "started", Via: "t3", Branch: branch, ThreadID: "thr_abc", Worktree: worktree})
 	return next, st
+}
+
+// prestartActor is the runner's prestart wp next KEY for step st: autopilot's
+// agent with no session yet, under the step's launch job's own token.
+func prestartActor(a *apEnv, st *stepRow) *Actor {
+	a.t.Helper()
+	if !st.jobID.Valid {
+		a.t.Fatalf("step %d has no launch job", st.id)
+	}
+	pre := *a.ag
+	pre.Session = 0
+	pre.Prestart = true
+	pre.RunnerJob = st.jobID.Int64
+	return &pre
 }
 
 // TestActiveDispatchUniqueIndexPreventsDuplicateByConstruction proves that
@@ -57,9 +69,7 @@ func TestT3WrappedKickoffBindsSessionImmediately(t *testing.T) {
 		a.t.Fatalf("jobs = %d, want 1", a.ownJobs())
 	}
 	st := a.ownStep()
-	prestarted := *a.ag
-	prestarted.Session = 0
-	if _, err := a.s.AgentTake(a.ctx, &prestarted, next.Key, ""); err != nil {
+	if _, err := a.s.AgentTake(a.ctx, prestartActor(a, st), next.Key, ""); err != nil {
 		a.t.Fatal(err)
 	}
 	kickoff := AutopilotPromptMark + " started this session for " + next.Key + ".\n\nHandle " + next.Key + "."
@@ -333,9 +343,7 @@ func TestFailedT3StartReleasesPrestartRunAndClaim(t *testing.T) {
 	a.tick(time.Minute)
 	st := a.ownStep()
 
-	prestarted := *a.ag
-	prestarted.Session = 0
-	if _, err := a.s.AgentTake(a.ctx, &prestarted, next.Key, ""); err != nil {
+	if _, err := a.s.AgentTake(a.ctx, prestartActor(a, st), next.Key, ""); err != nil {
 		t.Fatal(err)
 	}
 	// Now the runner job fails (e.g. t3 thread start errored).
@@ -385,6 +393,28 @@ func TestBindT3QueriesUseOpenSessionIndexes(t *testing.T) {
 			}
 		})
 	}
+	t.Run("liveness", func(t *testing.T) {
+		rows, err := e.s.db.R.Query(`EXPLAIN QUERY PLAN `+liveStartSessionSQL, liveStartSessionArgs(1, 0)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var plan []string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan = append(plan, detail)
+		}
+		got := strings.Join(plan, "\n")
+		for _, idx := range []string{"agent_sessions_open_start_branch", "agent_sessions_open_branch", "agent_sessions_open_cwd"} {
+			if !strings.Contains(got, idx) || strings.Contains(got, "SCAN x") {
+				t.Fatalf("unbound start liveness doesn't use %s:\n%s", idx, got)
+			}
+		}
+	})
 }
 
 // TestExplicitWpNextBlockedByLiveActiveDispatchAndCannotHijack covers 4293.3:
@@ -768,11 +798,13 @@ func TestStartingDispatchRefusesConcurrentForeignSessionExplicitTake(t *testing.
 	}
 }
 
-// TestStartingDispatchOwnTakeSurvivesReservationLapse covers audit 4346.1: a
-// runner whose prestart wp next KEY comes after HandoffReserve (10 minutes,
-// say it waited for a slot) still takes its own task, because the step's
-// active_issue lock, not the reservation lease, keeps others off it; another
-// agent identity is still refused.
+// TestStartingDispatchOwnTakeSurvivesReservationLapse covers audits 4346.1
+// and 4427.2: a runner whose prestart wp next KEY comes after HandoffReserve
+// (10 minutes, say it waited for a slot) still takes its own task, because
+// the step's active_issue lock, not the reservation lease, keeps others off
+// it. What lets it through is the step's own launch job, not the agent name:
+// another agent, the same agent from a person's CLI (no job token, with or
+// without the prestart header), and another runner job are all refused.
 func TestStartingDispatchOwnTakeSurvivesReservationLapse(t *testing.T) {
 	a := newSweepEnv(t)
 	next := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Slow start", Agent: "claude"})
@@ -783,24 +815,35 @@ func TestStartingDispatchOwnTakeSurvivesReservationLapse(t *testing.T) {
 	}
 	a.setClock(a.clockNow().Add(HandoffReserve + 20*time.Minute))
 
-	other := *a.ag
-	other.Session = 0
-	other.Agent = "codex"
-	if _, err := a.s.AgentTake(a.ctx, &other, next.Key, ""); err == nil {
-		t.Fatalf("another agent identity took %s from a starting autopilot dispatch", next.Key)
+	refused := func(name string, who *Actor) {
+		t.Helper()
+		if _, err := a.s.AgentTake(a.ctx, who, next.Key, ""); err == nil {
+			t.Fatalf("%s took %s from a starting autopilot dispatch", name, next.Key)
+		}
 	}
-	prestarted := *a.ag
-	prestarted.Session = 0
-	if _, err := a.s.AgentTake(a.ctx, &prestarted, next.Key, ""); err != nil {
+	other := *prestartActor(a, st)
+	other.Agent = "codex"
+	other.RunnerJob = 0
+	refused("another agent identity", &other)
+	cli := *a.ag
+	cli.Session = 0
+	refused("the same agent from a person's CLI", &cli)
+	cli.Prestart = true
+	refused("the same agent's wp start (prestart, no job token)", &cli)
+	elsewhere := *prestartActor(a, st)
+	elsewhere.RunnerJob = st.jobID.Int64 + 1000
+	refused("another runner job", &elsewhere)
+
+	if _, err := a.s.AgentTake(a.ctx, prestartActor(a, st), next.Key, ""); err != nil {
 		t.Fatalf("autopilot's own prestart take after the reservation lapsed: %v", err)
 	}
 }
 
-// TestOldOrPersonSessionOnStartBranchDoesNotBind covers audit 4346.2 and the
-// same gap in an explicit take: a session that began before the start, or one
-// a person typed into, does not become autopilot's session by being on the
-// start's branch or in its worktree, through the hook, the sweep or wp next KEY.
-func TestOldOrPersonSessionOnStartBranchDoesNotBind(t *testing.T) {
+// TestOldSessionOnStartBranchDoesNotBind covers audit 4346.2 and the same
+// gap in an explicit take: a session that began before the start does not
+// become autopilot's session by moving onto the start's branch or into its
+// worktree, through the hook, the sweep or wp next KEY.
+func TestOldSessionOnStartBranchDoesNotBind(t *testing.T) {
 	a := newSweepEnv(t)
 	oldRes, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "old-1", "SessionStart", func(h *HookEvent) {
 		h.Source = "startup"
@@ -831,31 +874,18 @@ func TestOldOrPersonSessionOnStartBranchDoesNotBind(t *testing.T) {
 	if b := bound(); b.Valid {
 		t.Fatalf("hook bound session %d that began before the start", b.Int64)
 	}
-	if _, err := a.s.AgentTake(a.ctx, &oldActor, next.Key, ""); err == nil {
-		t.Fatalf("session %d that began before the start took %s by being on its branch", oldRes.Session, next.Key)
-	}
-
-	// A new session whose first prompt is a person's, on the start's branch.
-	a.tick(time.Minute)
-	personRes, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "person-1", "UserPromptSubmit", func(h *HookEvent) {
-		h.Branch = "autopilot-app-2"
-		h.Cwd = "/work/wt-app-2"
-		h.Prompt = "what is on this branch?"
-	})})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if b := bound(); b.Valid {
-		t.Fatalf("hook bound session %d on a person's prompt", b.Int64)
-	}
 	if err := a.s.bindOwnSessions(a.ctx, a.admin.User.ID, a.p.ID, a.clockNow().UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	if b := bound(); b.Valid {
-		t.Fatalf("sweep bound session %d (old %d, person %d)", b.Int64, oldRes.Session, personRes.Session)
+		t.Fatalf("sweep bound session %d that began before the start", b.Int64)
+	}
+	if _, err := a.s.AgentTake(a.ctx, &oldActor, next.Key, ""); err == nil {
+		t.Fatalf("session %d that began before the start took %s by being on its branch", oldRes.Session, next.Key)
 	}
 
 	// The start's own session still binds at SessionStart.
+	a.tick(time.Minute)
 	realRes, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-real", "SessionStart", func(h *HookEvent) {
 		h.Source = "startup"
 		h.Branch = "autopilot-app-2"
@@ -867,4 +897,78 @@ func TestOldOrPersonSessionOnStartBranchDoesNotBind(t *testing.T) {
 	if b := bound(); !b.Valid || b.Int64 != realRes.Session {
 		t.Fatalf("next_session = %v, want the start's own session %d", b, realRes.Session)
 	}
+}
+
+// TestUnrecognisedKickoffSessionBindsAndTakesItsTask covers audit 4427.1: the
+// start's own session, whose first prompt Waypoint didn't recognise as the
+// kickoff (its typed_prompts record lapsed, or T3 wrapped it in a way the
+// unwrap doesn't know) and so counts as typed by a person, is still tied to
+// the start by its branch and worktree. The hook binds it, the sweep binds
+// it when the hook couldn't, and its own wp next KEY takes its task.
+func TestUnrecognisedKickoffSessionBindsAndTakesItsTask(t *testing.T) {
+	kickoff := "Waypoint started this session for the task. Continue where you left off."
+	typedAt := func(a *apEnv, session int64) sql.NullInt64 {
+		var v sql.NullInt64
+		_ = a.s.db.R.QueryRow(`SELECT typed_at FROM agent_sessions WHERE id = ?`, session).Scan(&v)
+		return v
+	}
+	check := func(t *testing.T, a *apEnv, next *IssueDetail, st *stepRow, session int64) {
+		t.Helper()
+		var b sql.NullInt64
+		_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&b)
+		if !b.Valid || b.Int64 != session {
+			t.Fatalf("next_session = %v, want the start's own session %d", b, session)
+		}
+		own := *a.ag
+		own.Session = session
+		if _, err := a.s.AgentTake(a.ctx, &own, next.Key, ""); err != nil {
+			t.Fatalf("the start's own session couldn't take %s: %v", next.Key, err)
+		}
+	}
+
+	t.Run("hook", func(t *testing.T) {
+		a := newSweepEnv(t)
+		next, st := t3StartStep(a, "autopilot-app-2", "/work/wt-app-2")
+		a.tick(time.Minute)
+		res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{
+			hook("box", "t3-unrec", "SessionStart", func(h *HookEvent) { h.Source = "startup" }),
+			hook("box", "t3-unrec", "UserPromptSubmit", func(h *HookEvent) {
+				h.Branch = "autopilot-app-2"
+				h.Cwd = "/work/wt-app-2"
+				h.Prompt = kickoff
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !typedAt(a, res.Session).Valid {
+			t.Fatal("test premise: the unrecognised kickoff should count as typed")
+		}
+		check(t, a, next, st, res.Session)
+	})
+
+	t.Run("sweep", func(t *testing.T) {
+		a := newSweepEnv(t)
+		next, st := t3StartStep(a, "autopilot-app-2", "/work/wt-app-2")
+		a.tick(time.Minute)
+		// Its prompt came with no branch or cwd, so the hook had nothing to
+		// bind by; a later tool call reports where it runs.
+		res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{
+			hook("box", "t3-unrec", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = kickoff }),
+			hook("box", "t3-unrec", "PostToolUse", func(h *HookEvent) {
+				h.Branch = "autopilot-app-2"
+				h.Cwd = "/work/wt-app-2"
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !typedAt(a, res.Session).Valid {
+			t.Fatal("test premise: the unrecognised kickoff should count as typed")
+		}
+		if err := a.s.bindOwnSessions(a.ctx, a.admin.User.ID, a.p.ID, a.clockNow().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		check(t, a, next, st, res.Session)
+	})
 }
