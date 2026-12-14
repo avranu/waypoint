@@ -2187,6 +2187,8 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		case d.park != "":
 			s.parkBabysit(ctx, b, pr, d.park, "", failed, conflict, comments, findings)
 			return
+		case d.wait != "":
+			wait = d.wait
 		case d.transient:
 			// The gate couldn't be read: say why while it is retried, and
 			// after babysitRunnerGrace hand the round over (recoverable) as
@@ -2486,10 +2488,10 @@ func (s *Service) waitForCancelled(ctx context.Context, b *Babysit, pr *PullRequ
 	s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("every failed check was cancelled (%s); Waypoint re-ran %d job%s (%d of %d)", what, n, plural(n), st.n, cancelledReruns))
 }
 
-// strongerTried: a round on the stronger model already dealt with the check.
+// strongerTried: a strong or assessor round already dealt with the check.
 func strongerTried(b *Babysit, check string) bool {
 	return slices.ContainsFunc(b.Rounds, func(r BabysitRound) bool {
-		return r.Strong && slices.Contains(r.Checks, check)
+		return (r.Strong || r.Assessor) && slices.Contains(r.Checks, check)
 	})
 }
 
@@ -2649,6 +2651,7 @@ func (s *Service) runnerGraceSpent(b *Babysit) bool {
 // out), or why the pull request parks instead.
 type dispatched struct {
 	job         int64
+	wait        string // the round waits for a runner with its CLI, as roundRunnerWait would say
 	why         string
 	transient   bool
 	recoverable bool
@@ -2700,6 +2703,11 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		// The ledger can raise a round to the assessor after the gate read
 		// the runners for Claude Code: it needs an Antigravity one.
 		if why := noRunner(assessorCLI); why != "" {
+			if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, assessorCLI) }) {
+				if wait := s.runnerWaitFor(b, runners, assessorCLI); wait != "" {
+					return dispatched{why: why, wait: wait}
+				}
+			}
 			return dispatched{why: why, recoverable: true}
 		}
 		if why := assessorBlockedFor(b, pr.HeadSHA, round, churn); why != "" {
