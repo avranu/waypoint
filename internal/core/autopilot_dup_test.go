@@ -1108,3 +1108,35 @@ func TestT3StartFinishDoesNotBindPersonSessionInWorktree(t *testing.T) {
 		t.Fatalf("the finished start took the person's session %d (next_session %v, its thread %q)", person.Session, b, thread)
 	}
 }
+
+// TestPersonSessionEndingInStartWorktreeKeepsDispatch: the other side of
+// audit 4451.1. A person's session in an unbound start's worktree is not
+// the start's, so its ending doesn't count as the start's session having
+// run and ended: the dispatch stays held and autopilot doesn't start the
+// task again while its own session is still on its way.
+func TestPersonSessionEndingInStartWorktreeKeepsDispatch(t *testing.T) {
+	a := newSweepEnv(t)
+	next, st := t3StartStep(a, "autopilot-app-2", "/work/wt-app-2")
+	a.tick(time.Minute)
+	if _, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{
+		hook("box", "person-1", "UserPromptSubmit", func(h *HookEvent) {
+			h.Branch = "autopilot-app-2"
+			h.Cwd = "/work/wt-app-2"
+			h.Prompt = "what is on this branch?"
+		}),
+		hook("box", "person-1", "SessionEnd", func(h *HookEvent) {
+			h.Cwd = "/work/wt-app-2"
+			h.EndReason = "other"
+		}),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var active sql.NullInt64
+	_ = a.s.db.R.QueryRow(`SELECT active_issue FROM autopilot_steps WHERE id = ?`, st.id).Scan(&active)
+	if !active.Valid {
+		t.Fatal("a person's session ending in the start's worktree freed its dispatch")
+	}
+	if held, err := a.s.activeDispatchHeld(a.ctx, a.s.db.R, next.ID, 0, a.clockNow().UnixMilli()); err != nil || !held {
+		t.Fatalf("activeDispatchHeld = (%v, %v) after a person's session ended in the worktree, want held", held, err)
+	}
+}

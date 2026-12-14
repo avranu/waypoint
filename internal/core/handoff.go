@@ -479,9 +479,10 @@ func (s *Service) activeDispatchLiveReason(ctx context.Context, q queryer, d act
 	}
 	// Unbound start: a live session that fits it (startSessionFitSQL on its
 	// unique branch or worktree, the sessions the sweep and hook would bind)
-	// holds it. Otherwise, if a session on its branch/worktree already ran and
-	// ended (or went silent past sessionEndedAfter without SessionEnd), the
-	// dispatch is dead immediately.
+	// holds it. Otherwise, if autopilot's session on its branch/worktree
+	// (startSessionHostSQL: not a person's) already ran and ended (or went
+	// silent past sessionEndedAfter without SessionEnd), the dispatch is dead
+	// immediately.
 	skewSince := d.createdAt - t3BindClockSkew.Milliseconds()
 	aliveCutoff := now - sessionEndedAfter.Milliseconds()
 	if d.nextBranch != "" || d.nextWorktree != "" {
@@ -496,8 +497,10 @@ func (s *Service) activeDispatchLiveReason(ctx context.Context, q queryer, d act
 	if d.nextBranch != "" {
 		var endedOnBranch bool
 		if err := q.QueryRowContext(ctx, `SELECT
-			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND (x.start_branch = ? OR x.branch = ?) AND (x.ended_at IS NOT NULL OR x.last_seen_at <= ?) AND x.started_at >= ?)`,
-			d.userID, d.nextBranch, d.nextBranch, aliveCutoff, skewSince).Scan(&endedOnBranch); err != nil {
+			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND (x.start_branch = ? OR x.branch = ?) AND (x.ended_at IS NOT NULL OR x.last_seen_at <= ?) AND x.started_at >= ?
+			  AND `+startSessionHostSQL+`)
+			FROM autopilot_steps WHERE autopilot_steps.id = ?`,
+			d.userID, d.nextBranch, d.nextBranch, aliveCutoff, skewSince, d.stepID).Scan(&endedOnBranch); err != nil {
 			return false, "", err
 		}
 		if endedOnBranch {
@@ -507,8 +510,10 @@ func (s *Service) activeDispatchLiveReason(ctx context.Context, q queryer, d act
 	if d.nextWorktree != "" {
 		var endedOnWT bool
 		if err := q.QueryRowContext(ctx, `SELECT
-			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND x.cwd = ? AND (x.ended_at IS NOT NULL OR x.last_seen_at <= ?) AND x.started_at >= ?)`,
-			d.userID, d.nextWorktree, aliveCutoff, skewSince).Scan(&endedOnWT); err != nil {
+			EXISTS(SELECT 1 FROM agent_sessions x WHERE x.user_id = ? AND x.cwd = ? AND (x.ended_at IS NOT NULL OR x.last_seen_at <= ?) AND x.started_at >= ?
+			  AND `+startSessionHostSQL+`)
+			FROM autopilot_steps WHERE autopilot_steps.id = ?`,
+			d.userID, d.nextWorktree, aliveCutoff, skewSince, d.stepID).Scan(&endedOnWT); err != nil {
 			return false, "", err
 		}
 		if endedOnWT {
