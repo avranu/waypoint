@@ -553,6 +553,14 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		a, box := auditAPEnv(t)
 		id := start(a)
 		a.tick(61 * time.Second)
+		// A runner takes the audit before any reviewer is asked, so the
+		// audit runs its own Haiku panel (one taken while the reviewer holds
+		// the panel waits for it: TestReviewPanelGoesToReviewerBesideUnlikelyAudit).
+		a.s.Wait()
+		w := a.poll(a.admin, box, RunnerPoll{})
+		if w.Job == nil || agentJobOf(t, w.Job).CLI != GatewayCLI {
+			t.Fatalf("no audit job: %+v", w.Job)
+		}
 		for range 7 {
 			a.tick(10 * time.Minute)
 		}
@@ -560,7 +568,7 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		if err != nil || rv == nil {
 			t.Fatalf("no reviewer: %+v %v", rv, err)
 		}
-		a.endAudit(box, "done", "Merge reads a nil map")
+		a.finishAudit(w.Job, "done", "Merge reads a nil map")
 		a.tick(time.Second)
 		var in AutopilotJob
 		if len(a.jobs) != 1 || json.Unmarshal(a.jobs[0].Input, &in) != nil || !strings.Contains(in.Review, "Merge reads a nil map") || strings.Contains(in.Review, "Claude Code session") {
