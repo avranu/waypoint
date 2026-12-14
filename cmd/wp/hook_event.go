@@ -817,7 +817,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 					return harness.Reply{
 						Event:    harness.EventSessionStart,
 						RawEvent: in.RawEvent,
-						Context:  truncateUTF8(text, maxSessionContext),
+						Context:  c.cutHookContext(in.HookEventName, text),
 					}, nil
 				}
 				return harness.Reply{}, nil
@@ -825,7 +825,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			return harness.Reply{
 				Event:    harness.EventSessionStart,
 				RawEvent: in.RawEvent,
-				Context:  buildSessionStartContext(c.withTidyHint("", in), kit),
+				Context:  c.sessionStartContext(c.withTidyHint("", in), kit),
 			}, nil
 		}
 		if shipText != "" {
@@ -856,7 +856,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 				return harness.Reply{
 					Event:    harness.EventSessionStart,
 					RawEvent: in.RawEvent,
-					Context:  truncateUTF8(text, maxSessionContext),
+					Context:  c.cutHookContext(in.HookEventName, text),
 				}, nil
 			}
 			return harness.Reply{}, nil
@@ -864,11 +864,11 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		return harness.Reply{
 			Event:    harness.EventSessionStart,
 			RawEvent: in.RawEvent,
-			Context:  buildSessionStartContext(joinParts(res.Instructions, text), kit),
+			Context:  c.sessionStartContext(joinParts(res.Instructions, text), kit),
 		}, nil
 	case "SubagentStart":
 		if res.Instructions != "" {
-			return harness.Reply{Event: harness.EventSubagentStart, RawEvent: in.RawEvent, Context: truncateUTF8(res.Instructions, maxSessionContext)}, nil
+			return harness.Reply{Event: harness.EventSubagentStart, RawEvent: in.RawEvent, Context: c.cutHookContext(in.HookEventName, res.Instructions)}, nil
 		}
 	case "UserPromptSubmit":
 		c.saveEnvHosts(ev.Repo, res.EnvHosts)
@@ -908,19 +908,54 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 
 // buildSessionStartContext builds the combined startup context text for any harness.
 func buildSessionStartContext(text, kit string) string {
+	ctx, _ := buildSessionStartContextTracked(text, kit)
+	return ctx
+}
+
+func (c *cli) sessionStartContext(text, kit string) string {
+	ctx, cut := buildSessionStartContextTracked(text, kit)
+	if cut {
+		c.countDrop("context_cut", "SessionStart", 1)
+	}
+	return ctx
+}
+
+func (c *cli) cutHookContext(event, s string) string {
+	if len(s) > maxSessionContext {
+		c.countDrop("context_cut", event, 1)
+	}
+	return cutContext(s)
+}
+
+func buildSessionStartContextTracked(text, kit string) (string, bool) {
 	ctx := sessionHint
+	cut := false
 	if text = strings.TrimSpace(text); text != "" {
-		ctx = text + "\n\n" + ctx
+		if room := maxSessionContext - len(ctx) - 2; room < len(text) {
+			text = cutContextTo(text, max(room, 0))
+			cut = true
+		}
+		if text != "" {
+			ctx = text + "\n\n" + ctx
+		}
 	}
 	if kit = strings.TrimSpace(kit); kit != "" {
+		const kitEllipsis = "…"
 		if room := maxSessionContext - len(ctx) - 2; room < len(kit) {
-			kit = truncateUTF8(kit, max(room-1, 0)) + "…"
+			cut = true
+			if room <= len(kitEllipsis) {
+				kit = ""
+			} else if clipped := truncateUTF8(kit, room-len(kitEllipsis)); clipped != "" {
+				kit = clipped + kitEllipsis
+			} else {
+				kit = ""
+			}
 		}
-		if strings.TrimSuffix(kit, "…") != "" {
+		if kit != "" {
 			ctx += "\n\n" + kit
 		}
 	}
-	return ctx
+	return ctx, cut
 }
 
 // askHint is the one line every session starts with (WP-96): questions end
@@ -930,16 +965,37 @@ const askHint = "Prefer `wp ask \"…\" -c option -c option` to asking in chat; 
 // sessionHint is what every session starts with: askHint and commonSyntax.
 var sessionHint = askHint + "\n\nwp syntax (wp X -h for the rest):\n- " + strings.Join(commonSyntax, "\n- ")
 
-// sessionStartOutput is what the SessionStart hook prints: the server's text
-// (decisions that arrived, messages), sessionHint and the agent kit's
-// part, as the additionalContext Claude Code adds to the session.
-// Claude Code keeps 10,000 characters of it; the kit's part is cut to fit.
+// sessionStartOutput wraps buildSessionStartContext in the Claude Code
+// SessionStart hook JSON envelope (used by tests and Claude-format callers).
 func sessionStartOutput(text, kit string) []byte {
 	return hookContext("SessionStart", buildSessionStartContext(text, kit))
 }
 
 // maxSessionContext is what Claude Code keeps of a hook's additionalContext.
 const maxSessionContext = 10000
+
+// contextCutNote marks truncated hook context so the agent knows instructions
+// were cut instead of silently missing.
+const contextCutNote = "\n… [truncated: exceeded hook context limit]"
+
+// cutContext cuts s to maxSessionContext bytes (UTF-8 safe) and marks the cut.
+func cutContext(s string) string {
+	return cutContextTo(s, maxSessionContext)
+}
+
+// cutContextTo cuts s to at most maxBytes bytes (UTF-8 safe) and marks the cut.
+func cutContextTo(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	if maxBytes <= len(contextCutNote) {
+		return truncateUTF8(s, maxBytes)
+	}
+	return truncateUTF8(s, maxBytes-len(contextCutNote)) + contextCutNote
+}
 
 // truncateUTF8 cuts s to at most n bytes without splitting a character.
 func truncateUTF8(s string, n int) string {

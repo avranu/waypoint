@@ -378,8 +378,26 @@ func TestKitSessionStart(t *testing.T) {
 			Ctx string `json:"additionalContext"`
 		} `json:"hookSpecificOutput"`
 	}
-	if err := json.Unmarshal(out, &v); err != nil || len(v.H.Ctx) > maxSessionContext+3 || !strings.HasSuffix(v.H.Ctx, "…") || !strings.Contains(v.H.Ctx, sessionHint) {
+	if err := json.Unmarshal(out, &v); err != nil || len(v.H.Ctx) > maxSessionContext || !strings.HasSuffix(v.H.Ctx, "…") || !strings.Contains(v.H.Ctx, sessionHint) {
 		t.Fatalf("capped: %d %v", len(v.H.Ctx), err)
+	}
+
+	// Oversized server text must itself be truncated with a marker so sessionHint
+	// stays intact and the combined context never exceeds maxSessionContext.
+	bigOut := sessionStartOutput(strings.Repeat("y", maxSessionContext+500), "From the agent kit:\n- dropped")
+	var big struct {
+		H struct {
+			Ctx string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(bigOut, &big); err != nil {
+		t.Fatalf("oversized unmarshal: %v", err)
+	}
+	if len(big.H.Ctx) > maxSessionContext {
+		t.Fatalf("oversized SessionStart len = %d, want <= %d", len(big.H.Ctx), maxSessionContext)
+	}
+	if !strings.Contains(big.H.Ctx, contextCutNote) || !strings.Contains(big.H.Ctx, sessionHint) || strings.Contains(big.H.Ctx, "From the agent kit") {
+		t.Fatalf("oversized SessionStart should mark truncation, preserve sessionHint, and drop overflowing kit; len=%d", len(big.H.Ctx))
 	}
 }
 
