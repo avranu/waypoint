@@ -112,7 +112,10 @@ func IsNonHumanPrompt(text string) bool {
 // isNonHumanHookPrompt is the single source of truth shared by attendance
 // (warmPromptStarted) and verified human-prompt provenance so prompt_typed and
 // active_human_prompt_id never disagree on whether a hook prompt came from an
-// agent, subagent, runner, or automation.
+// agent, subagent, runner, or automation. It does not judge whether the words
+// were recorded: a withheld (--no-prompts) prompt a person typed still counts
+// as theirs for attendance, while provenance, which needs the verbatim text,
+// rejects it separately (prompt_withheld).
 func isNonHumanHookPrompt(actor *Actor, ev *HookEvent) bool {
 	if ev == nil {
 		return true

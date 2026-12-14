@@ -222,7 +222,9 @@ func TestHumanPromptCarryoverEndToEndAndPrivacy(t *testing.T) {
 			t.Errorf("%s: GetDesign: %v", name, err)
 		} else {
 			hidden("design note", n.HumanPrompt)
-			if len(n.History) > 0 {
+			if len(n.History) == 0 {
+				t.Errorf("%s: GetDesign returned no revisions, want the one carrying the prompt", name)
+			} else {
 				hidden("design revision", n.History[len(n.History)-1].HumanPrompt)
 			}
 		}
@@ -407,6 +409,17 @@ func TestNonHumanPromptsFailClosedAcrossAllSources(t *testing.T) {
 				})
 				if err != nil {
 					t.Fatal(err)
+				}
+				// No words to verify, but a person typed it: attendance
+				// (what autopilot reads to stay out of their way) counts
+				// it while provenance, checked below, does not.
+				var typed bool
+				var typedAt sql.NullInt64
+				if err := e.s.db.R.QueryRow(`SELECT prompt_typed, typed_at FROM agent_sessions WHERE id = ?`, res.Session).Scan(&typed, &typedAt); err != nil {
+					t.Fatal(err)
+				}
+				if !typed || !typedAt.Valid {
+					t.Fatalf("withheld prompt: prompt_typed = %v, typed_at = %v; want the person counted as typing", typed, typedAt)
 				}
 				a := *agent
 				a.Session = res.Session
