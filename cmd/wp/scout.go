@@ -81,7 +81,7 @@ func cmdScoutRun(c *cli, args []string) error {
 	timeout := fs.Duration("timeout", scout.DefaultSliceTimeout, "per-slice timeout")
 	batchTimeout := fs.Duration("batch-timeout", scout.DefaultBatchTimeout, "overall batch timeout")
 	maxSlices := fs.Int("max-slices", scout.DefaultMaxSlices, "hard cap on total slice×model runs")
-	budget := fs.Float64("budget", scout.DefaultBudgetUSD, "soft dispatch budget cap in USD")
+	budget := fs.Float64("budget", scout.DefaultBudgetUSD, "soft dispatch budget cap in USD on reported or priced spend (unpriced and failed calls are listed, not counted)")
 	baseRef := fs.String("base", "", "git base `REF` for merge-base diff-scope tagging")
 	noConfine := fs.Bool("no-confine", false, "allow CLIs or checkouts that cannot be confined (e.g. codex, antigravity)")
 	dryRun := fs.Bool("dry-run", false, "validate manifest, cheap-model rules, and CLI binary availability on PATH without invoking models")

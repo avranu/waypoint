@@ -902,13 +902,16 @@ func runWithResilience(
 			Timeout:      cfg.SliceTimeout,
 			MaxBudgetUSD: share,
 		})
+		// --budget counts only spend that was reported or priced. share is
+		// the per-call cap handed to the CLI, not an estimate of spend (at
+		// Parallel=1 it is the whole remaining budget), so a call whose spend
+		// is unknown is not charged a guess: it is marked so the report
+		// says the total leaves it out (Unpriced for tokens with no price,
+		// Unmeasured for a call that failed or timed out without a figure).
+		// --max-slices, --timeout and the CLI's own per-call cap bound it.
 		actualCost = r.Usage.CostUSD
-		// Spend we cannot measure (unpriced model, or a call that failed or
-		// timed out before reporting cost) is charged at its reserved share,
-		// so --budget still bounds the batch.
-		if actualCost <= 0 && share > 0 && !r.RateLimited && !r.PlanLimit && r.ErrorKind != StatusRateLimited && r.ErrorKind != "canceled" &&
-			(r.Usage.Unpriced || err != nil || r.ErrorKind != "") {
-			actualCost = share
+		if err != nil && actualCost <= 0 && !r.RateLimited && !r.PlanLimit && r.ErrorKind != StatusRateLimited {
+			r.Usage.Unmeasured = true
 		}
 		totalUsage.Add(r.Usage)
 		totalToolCalls += r.ToolCalls

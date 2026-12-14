@@ -829,8 +829,8 @@ func TestScoutVerifyFamilyFailureConfirmedDowngradeAndReportFormatting(t *testin
 	if !strings.Contains(md, "[VERIFY FAILED: timeout]") {
 		t.Errorf("report missing [VERIFY FAILED: timeout] badge:\n%s", md)
 	}
-	if !strings.Contains(md, "(+ unpriced tokens)") {
-		t.Errorf("report missing (+ unpriced tokens) annotation:\n%s", md)
+	if !strings.Contains(md, "+ unpriced tokens") {
+		t.Errorf("report missing + unpriced tokens annotation:\n%s", md)
 	}
 	// Quote with backticks rendered as multi-backtick Markdown code span: ``const BacktickSample = `hello_world_raw_string` ``
 	if !strings.Contains(md, "`` const BacktickSample = `hello_world_raw_string` ``") && !strings.Contains(md, "``const BacktickSample = `hello_world_raw_string` ``") {
@@ -1100,5 +1100,52 @@ func TestScoutRateLimitWithNilErrorHasMessage(t *testing.T) {
 	sr := runLeafTask(context.Background(), newBatchState(cfg), cfg, "g", Slice{ID: "s1", Question: "q"}, m, runner)
 	if sr.Status != StatusRateLimited || !strings.Contains(sr.Error, "rate or plan limit") {
 		t.Errorf("rate-limited slice should carry a message, got status=%s error=%q", sr.Status, sr.Error)
+	}
+}
+
+// A failed, timed-out or unpriced call reports no cost; it must not be
+// charged a made-up amount (its reserved share is a per-call cap, the whole
+// remaining budget at Parallel=1), and the bundle must say that some spend
+// went unmeasured instead.
+func TestScoutUnmeasuredSpendIsReportedNotCharged(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "app.go", "package app\nfunc CheckAccessControl(role string) bool { return role == \"admin\" }\n")
+	var calls int32
+	runner := funcRunner{fn: func(ctx context.Context, req WorkerRequest) (WorkerResponse, error) {
+		switch atomic.AddInt32(&calls, 1) {
+		case 1:
+			return WorkerResponse{}, errors.New("scout CLI \"claude\" (claude) not found on PATH")
+		case 2:
+			return WorkerResponse{ErrorKind: StatusTimeout}, context.DeadlineExceeded
+		case 3:
+			payload := `{"verdict":"CLEAN","summary":"ok","checked":[{"path":"app.go","start_line":2,"end_line":2,"quote":"func CheckAccessControl(role string) bool"}],"claims":[],"leads":[],"not_checked":[]}`
+			return WorkerResponse{Structured: json.RawMessage(payload), Usage: TokenUsage{Input: 10, Unpriced: true}}, nil
+		}
+		payload := `{"verdict":"CLEAN","summary":"ok","checked":[{"path":"app.go","start_line":2,"end_line":2,"quote":"func CheckAccessControl(role string) bool"}],"claims":[],"leads":[],"not_checked":[]}`
+		return WorkerResponse{Structured: json.RawMessage(payload), Usage: TokenUsage{CostUSD: 0.01}}, nil
+	}}
+	haiku, _ := ParseModelSpec("haiku")
+	m := Manifest{Slices: []Slice{{ID: "s1", Question: "q"}, {ID: "s2", Question: "q"}, {ID: "s3", Question: "q"}, {ID: "s4", Question: "q"}}}
+	b, err := Run(context.Background(), RunConfig{
+		RepoRoot: root, Models: []ModelSpec{haiku}, Parallel: 1,
+		SliceTimeout: 5 * time.Second, BatchTimeout: 20 * time.Second,
+		BudgetUSD: 1.0, NoDedup: true,
+	}, m, runner, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sr := range b.Slices {
+		if sr.Status == StatusBudgetSkipped {
+			t.Errorf("slice %s was budget_skipped though only $0.01 was spent: %+v", sr.SliceID, b.Slices)
+		}
+	}
+	if got := atomic.LoadInt32(&calls); got != 4 {
+		t.Errorf("want 4 calls, got %d", got)
+	}
+	if !b.Meta.TotalUsage.Unpriced || !b.Meta.TotalUsage.Unmeasured {
+		t.Errorf("bundle should record unpriced and unmeasured spend, got %+v", b.Meta.TotalUsage)
+	}
+	if md := RenderMarkdown(b); !strings.Contains(md, "not counted toward --budget") {
+		t.Errorf("report should say unmeasured spend is not counted toward --budget:\n%s", md)
 	}
 }

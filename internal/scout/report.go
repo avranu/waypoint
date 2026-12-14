@@ -140,8 +140,13 @@ func RenderMarkdown(b *Bundle) string {
 	if b.Meta.TotalUsage.Estimated {
 		costLabel += " (est.)"
 	}
-	if b.Meta.TotalUsage.Unpriced {
-		costLabel += " (+ unpriced tokens)"
+	switch u := b.Meta.TotalUsage; {
+	case u.Unpriced && u.Unmeasured:
+		costLabel += " (+ unpriced tokens and failed or timed-out calls' spend, not counted toward --budget)"
+	case u.Unpriced:
+		costLabel += " (+ unpriced tokens, not counted toward --budget)"
+	case u.Unmeasured:
+		costLabel += " (+ failed or timed-out calls' spend, not counted toward --budget)"
 	}
 	verifySummary := ""
 	if verifyTotal > 0 {
