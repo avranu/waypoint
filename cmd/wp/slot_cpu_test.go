@@ -27,9 +27,9 @@ func TestSlotCPUQuota(t *testing.T) {
 		on    bool
 		warn  bool
 	}{
-		{"", 200, true, false}, {"300", 300, true, false}, {"150%", 150, true, false},
+		{"", 150, true, false}, {"300", 300, true, false}, {"150%", 150, true, false},
 		{"off", 0, false, false}, {"OFF", 0, false, false},
-		{"lots", 200, true, true}, {"-5", 200, true, true}, {"0", 200, true, true},
+		{"lots", 150, true, true}, {"-5", 150, true, true}, {"0", 150, true, true},
 	} {
 		warn.Reset()
 		t.Setenv(slotCPUEnv, c.env)
@@ -825,5 +825,19 @@ func TestRunSlotBoundScopeCancelDeliversTermBeforeKill(t *testing.T) {
 	}
 	if len(events) < 2 || events[0] != "TERM-done" || events[1] != "KILL" {
 		t.Errorf("scope stop order = %v, want [TERM-done KILL]", events)
+	}
+}
+
+// WP-2414: default per-slot CPU quota leaves at least 25% host CPU headroom
+// across all multi-core counts when paired with defaultSlots() = cores/2.
+func TestSlotCPUDefaultLeavesHostHeadroom(t *testing.T) {
+	if slotCPUDefault != 150 {
+		t.Fatalf("slotCPUDefault = %d, want 150", slotCPUDefault)
+	}
+	for cores := 2; cores <= 32; cores++ {
+		slots := max(1, cores/2)
+		if got, maxAllowed := slots*slotCPUDefault, cores*75; got > maxAllowed {
+			t.Errorf("%d cores: %d slots * %d%% = %d%% > %d%% (75%% cap)", cores, slots, slotCPUDefault, got, maxAllowed)
+		}
 	}
 }

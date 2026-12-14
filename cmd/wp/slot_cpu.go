@@ -22,10 +22,11 @@ import (
 const (
 	// slotCPUEnv is the quota of a run as a percent of one core, or "off".
 	slotCPUEnv = "WAYPOINT_SLOT_CPU"
-	// slotCPUDefault is that quota unset: two cores. It is a starting value
-	// that has not been measured against run times or waits; set it with
-	// WAYPOINT_SLOT_CPU.
-	slotCPUDefault = 200
+	// slotCPUDefault is that quota unset: 1.5 cores. With defaultSlots() at half
+	// the host cores, defaultSlots() * 150% <= 75% of host CPU on multi-core
+	// machines (e.g. 4 * 150% = 600% on 8 cores), reserving 25% headroom for the
+	// OS, agents, hooks, and server (WP-2414); set it with WAYPOINT_SLOT_CPU.
+	slotCPUDefault = 150
 	// slotCPUSlice holds every scope this makes.
 	slotCPUSlice = "waypoint-tests.slice"
 )
@@ -65,7 +66,7 @@ func slotCPUQuota() (quota int, on bool) {
 		if _, again := slotCPUWarned.LoadOrStore(said{slotCPUWarn, v}, true); again {
 			return slotCPUDefault, true
 		}
-		_, _ = fmt.Fprintf(slotCPUWarn, "wp slot: %s=%q is not a percent of one core (for example 200) or off; using %d\n", slotCPUEnv, v, slotCPUDefault)
+		_, _ = fmt.Fprintf(slotCPUWarn, "wp slot: %s=%q is not a percent of one core (for example 150) or off; using %d\n", slotCPUEnv, v, slotCPUDefault)
 		return slotCPUDefault, true
 	}
 	return n, true

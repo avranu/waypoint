@@ -63,6 +63,10 @@ func replayClasses(jobs, hist []core.SlotHold, threshold time.Duration) []string
 			if i < len(hist) {
 				continue
 			}
+			if slotIsScopedCmd(all[i].Cmd) {
+				out[i-len(hist)] = slotClassShort
+				continue
+			}
 			queued := all[i].QueuedAt
 			pos := sort.Search(len(idx), func(k int) bool { return replayEnd(all[idx[k]]) > queued })
 			var secs []int64
@@ -82,9 +86,10 @@ func replayClasses(jobs, hist []core.SlotHold, threshold time.Duration) []string
 // and wait. hist is earlier holds that only classes are decided from. Jobs
 // arrive at queued_at and hold a slot for hold_ms. A long job may only use
 // the lowest longSlots slots (p.LongSlots, else p.LongShare of n), taking the
-// lowest free; a short one takes the highest free of all. A long job whose tree (when it has one)
-// already has a long job running waits for it. Among the jobs that could
-// start, the one that queued first does.
+// lowest free; a short one takes the highest free of all. Each tree (when
+// recorded) runs at most one long job and one short job at a time. Among
+// eligible jobs, repos holding no running slot go ahead of repos that already
+// hold one, with first-come order within each tier (WP-2414).
 func replaySim(jobs, hist []core.SlotHold, n int, p replayParams) []replayOut {
 	n = max(1, n)
 	longSlots := replayLongSlots(n, p.LongShare)
@@ -100,6 +105,8 @@ func replaySim(jobs, hist []core.SlotHold, n int, p replayParams) []replayOut {
 	out := make([]replayOut, len(jobs))
 	busyUntil := make([]int64, n)
 	slotTree := make([]string, n)
+	slotShortTree := make([]string, n)
+	slotRepo := make([]string, n)
 	slotJob := make([]int, n)
 	for i := range slotJob {
 		slotJob[i] = -1
@@ -113,35 +120,64 @@ func replaySim(jobs, hist []core.SlotHold, n int, p replayParams) []replayOut {
 	for done < len(jobs) {
 		for s := range busyUntil {
 			if slotJob[s] >= 0 && busyUntil[s] <= now {
-				slotJob[s], slotTree[s] = -1, ""
+				slotJob[s], slotTree[s], slotShortTree[s], slotRepo[s] = -1, "", "", ""
 			}
 		}
 		for next < len(order) && jobs[order[next]].QueuedAt <= now {
 			waiting = append(waiting, order[next])
 			next++
 		}
-		for w := 0; w < len(waiting); {
-			j := waiting[w]
-			long := classes[j] == slotClassLong
-			s := replayPick(long, n, longSlots, slotJob)
-			if s >= 0 && long && jobs[j].Tree != "" {
-				for o := range slotTree {
-					if slotTree[o] == jobs[j].Tree {
-						s = -1
-					}
+		for {
+			activeRepos := map[string]bool{}
+			for s := range slotJob {
+				if slotJob[s] >= 0 && slotRepo[s] != "" {
+					activeRepos[slotRepo[s]] = true
 				}
 			}
-			if s < 0 {
-				w++
-				continue
+			pickedW, pickedS := -1, -1
+			for _, activeTier := range []bool{false, true} {
+				for w, j := range waiting {
+					repoActive := jobs[j].Repo != "" && activeRepos[jobs[j].Repo]
+					if repoActive != activeTier {
+						continue
+					}
+					long := classes[j] == slotClassLong
+					s := replayPick(long, n, longSlots, slotJob)
+					if s >= 0 && jobs[j].Tree != "" {
+						trees := slotShortTree
+						if long {
+							trees = slotTree
+						}
+						for o := range trees {
+							if trees[o] == jobs[j].Tree {
+								s = -1
+								break
+							}
+						}
+					}
+					if s >= 0 {
+						pickedW, pickedS = w, s
+						break
+					}
+				}
+				if pickedW >= 0 {
+					break
+				}
 			}
-			slotJob[s], busyUntil[s] = j, now+jobs[j].HoldMS
+			if pickedW < 0 {
+				break
+			}
+			j := waiting[pickedW]
+			long := classes[j] == slotClassLong
+			slotJob[pickedS], busyUntil[pickedS], slotRepo[pickedS] = j, now+jobs[j].HoldMS, jobs[j].Repo
 			if long {
-				slotTree[s] = jobs[j].Tree
+				slotTree[pickedS] = jobs[j].Tree
+			} else {
+				slotShortTree[pickedS] = jobs[j].Tree
 			}
 			out[j] = replayOut{Class: classes[j], WaitMS: now - jobs[j].QueuedAt}
 			done++
-			waiting = append(waiting[:w], waiting[w+1:]...)
+			waiting = append(waiting[:pickedW], waiting[pickedW+1:]...)
 		}
 		t := int64(math.MaxInt64)
 		if next < len(order) {
