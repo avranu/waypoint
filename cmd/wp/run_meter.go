@@ -73,7 +73,6 @@ func (t *burnTree) runLine(line []byte) {
 		Message *struct {
 			Content []struct {
 				Type  string          `json:"type"`
-				ID    string          `json:"id"`
 				Name  string          `json:"name"`
 				Input json.RawMessage `json:"input"`
 			} `json:"content"`
@@ -85,16 +84,6 @@ func (t *burnTree) runLine(line []byte) {
 	for _, b := range l.Message.Content {
 		if b.Type != "tool_use" {
 			continue
-		}
-		// A tool call is counted once, however many records repeat it.
-		if b.ID != "" {
-			if t.Seen == nil {
-				t.Seen = map[string]bool{}
-			}
-			if t.Seen["tu:"+b.ID] {
-				continue
-			}
-			t.Seen["tu:"+b.ID] = true
 		}
 		switch b.Name {
 		case "Agent", "Task":
