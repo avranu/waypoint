@@ -546,7 +546,7 @@ func (s *Service) GetPeriodicReviewRun(ctx context.Context, actor *Actor, runID 
 	pub := rec.toPublic()
 	if !actor.IsAdmin() {
 		periodicreview.StripServerWide(pub.Snapshot)
-		periodicreview.StripServerWideDelta(pub.Delta)
+		periodicreview.StripServerWideDelta(pub.Delta, pub.Snapshot)
 	}
 	return pub, nil
 }
@@ -568,7 +568,7 @@ func (s *Service) CancelPeriodicReviewRun(ctx context.Context, actor *Actor, run
 		pub := rec.toPublic()
 		if !actor.IsAdmin() {
 			periodicreview.StripServerWide(pub.Snapshot)
-			periodicreview.StripServerWideDelta(pub.Delta)
+			periodicreview.StripServerWideDelta(pub.Delta, pub.Snapshot)
 		}
 		return pub, nil
 	}
@@ -2205,7 +2205,7 @@ func renderPeriodicReviewPageBody(
 			// admin-only server-wide telemetry (host resources, global problems, cross-user usage).
 			periodicreview.StripServerWide(&pageSnap)
 			if delta != nil {
-				periodicreview.StripServerWideDelta(&pageDelta)
+				periodicreview.StripServerWideDelta(&pageDelta, &pageSnap)
 			}
 			b.WriteString("_Project-scoped telemetry shown below. Instance admins can inspect full host/server telemetry via `wp report health`._\n\n")
 		}

@@ -561,7 +561,7 @@ func TestComputeDeltaSkipsMissingFixProofRateAndStripServerWide(t *testing.T) {
 	d := ComputeDelta(nil, full)
 
 	StripServerWide(&full)
-	StripServerWideDelta(&d)
+	StripServerWideDelta(&d, &full)
 
 	if full.Problems.UnackedProblems != 0 || full.Problems.StalledCollectors != 0 || len(full.Problems.Problems) != 0 {
 		t.Fatalf("Problems not stripped: %+v", full.Problems)
@@ -599,16 +599,19 @@ func TestStripServerWidePreservesProjectProblemsAndBaselineDelta(t *testing.T) {
 		CapturedAt: t0,
 		Problems: ProblemsSnapshot{
 			UnackedProblems:   3,
-			StalledJobs:       3, // 2 project stalled_jobs + 1 server-wide unhealthy job_health
+			StalledJobs:       3, // 2 project stalled_jobs + 1 server-wide stalled job_health
 			StalledCollectors: 1,
 			FailingAITasks:    2,
 			DroppedSessions:   4,
 			StaleBabysits:     2,
 			StuckSessions:     1,
 			Problems:          []ProblemItem{{Kind: "forge", Summary: "global err"}},
-			Jobs:              []JobHealthItem{{Name: "forge sync", Status: "failed"}},
-			Collectors:        []CollectorItem{{Name: "session_facts", Status: "stalled"}},
-			AITaskFailures:    []AITaskFailure{{Kind: "review", Model: "grok-4", Count: 2}},
+			Jobs: []JobHealthItem{
+				{Name: "forge sync", Status: "stalled", StalledSince: t0.Add(-2 * time.Hour)},
+				{Name: "backup", Status: "failed"}, // listed, not counted in StalledJobs
+			},
+			Collectors:     []CollectorItem{{Name: "session_facts", Status: "stalled"}},
+			AITaskFailures: []AITaskFailure{{Kind: "review", Model: "grok-4", Count: 2}},
 		},
 		Resources: ResourcesSnapshot{DiskFreeMB: 1024, MemFreeMB: 256},
 		Errors: []CheckError{
@@ -688,7 +691,7 @@ func TestStripServerWidePreservesProjectProblemsAndBaselineDelta(t *testing.T) {
 		},
 		ResolvedAnomalies: []string{"stalled_collectors", "stalled_jobs", "stuck_sessions_or_babysits"},
 	}
-	StripServerWideDelta(&d)
+	StripServerWideDelta(&d, nil)
 	if len(d.NewAnomalies) != 2 || d.NewAnomalies[0].Code != "stalled_jobs" || d.NewAnomalies[1].Code != "stuck_sessions_or_babysits" {
 		t.Fatalf("StripServerWideDelta NewAnomalies = %+v, want stalled_jobs & stuck_sessions_or_babysits", d.NewAnomalies)
 	}
@@ -702,13 +705,74 @@ func TestStripServerWidePreservesProjectProblemsAndBaselineDelta(t *testing.T) {
 		CapturedAt: t0,
 		Problems: ProblemsSnapshot{
 			StalledJobs: 1,
-			Jobs:        []JobHealthItem{{Name: "forge sync", Status: "failed"}},
+			Jobs: []JobHealthItem{
+				{Name: "forge sync", Status: "stalled", StalledSince: t0.Add(-2 * time.Hour)},
+				// Failed but not stalled: listed, never counted in StalledJobs.
+				{Name: "backup", Status: "failed"},
+			},
 		},
 	}
 	DetectAnomalies(&onlyServerJob)
+	onlyServerDelta := ComputeDelta(nil, onlyServerJob)
 	StripServerWide(&onlyServerJob)
 	if onlyServerJob.Problems.StalledJobs != 0 || len(onlyServerJob.Anomalies) != 0 {
 		t.Fatalf("server-only job_health stalled_jobs should strip cleanly: problems=%+v anomalies=%+v", onlyServerJob.Problems, onlyServerJob.Anomalies)
+	}
+	// The delta must drop the same stalled_jobs anomaly and, with nothing left
+	// behind it, must not report a significant change.
+	StripServerWideDelta(&onlyServerDelta, &onlyServerJob)
+	if len(onlyServerDelta.NewAnomalies) != 0 || onlyServerDelta.HasSignificantChange {
+		t.Fatalf("server-only stalled_jobs leaked through the delta: %+v", onlyServerDelta)
+	}
+
+	// A project-scoped stall survives next to a failed (unstalled) server job.
+	mixed := Snapshot{
+		ProjectKey: "WP",
+		CapturedAt: t0,
+		Problems: ProblemsSnapshot{
+			StalledJobs: 1,
+			Jobs:        []JobHealthItem{{Name: "backup", Status: "failed"}},
+		},
+	}
+	StripServerWide(&mixed)
+	if mixed.Problems.StalledJobs != 1 {
+		t.Fatalf("failed job_health entry was subtracted from project stalled_jobs: %+v", mixed.Problems)
+	}
+}
+
+func TestStripServerWideDeltaRecomputesSignificance(t *testing.T) {
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	prev := Snapshot{ProjectKey: "WP", CapturedAt: t0, Resources: ResourcesSnapshot{DiskFreeMB: 50000}, Requests: RequestsSnapshot{OpenCount: 1}}
+	curr := prev
+	curr.CapturedAt = t0.Add(24 * time.Hour)
+	curr.Resources.DiskFreeMB = 20000 // significant, but server-wide
+	curr.Requests.OpenCount = 2       // project-scoped, below its threshold
+
+	d := ComputeDelta(&prev, curr)
+	if !d.HasSignificantChange {
+		t.Fatalf("disk drop should be significant before stripping: %+v", d)
+	}
+	StripServerWide(&curr)
+	StripServerWideDelta(&d, &curr)
+	if d.HasSignificantChange {
+		t.Fatalf("only server-wide changes were significant; stripped delta still says significant: %+v", d)
+	}
+
+	// A significant project-scoped metric keeps it significant.
+	curr.Requests.OpenCount = 5
+	d = ComputeDelta(&prev, curr)
+	StripServerWideDelta(&d, &curr)
+	if !d.HasSignificantChange {
+		t.Fatalf("project-scoped significant change lost after stripping: %+v", d)
+	}
+
+	// Project-scoped collector errors keep it significant.
+	d = ComputeDelta(&prev, prev)
+	errSnap := prev
+	errSnap.Errors = []CheckError{{Source: "ci.runs", Error: "boom"}}
+	StripServerWideDelta(&d, &errSnap)
+	if !d.HasSignificantChange {
+		t.Fatalf("project-scoped collector error should be significant: %+v", d)
 	}
 }
 

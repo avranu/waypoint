@@ -196,8 +196,11 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 	exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count)
 		VALUES ('forge sync', 'connection refused', 'me/app', 'error', ?, ?, 5, ?, 5)`,
 		nowMS-5*hourMS, nowMS-hourMS, nowMS-5*hourMS)
+	// A failed job_health entry is listed but not stalled; a busy one is stalled.
 	exec(`INSERT INTO job_health(name, last_result, last_note, last_end)
 		VALUES ('forge sync', 'failed', 'timeout', ?)`, nowMS-hourMS)
+	exec(`INSERT INTO job_health(name, last_result, last_note, last_end, busy_since)
+		VALUES ('ci poll', 'clean', '', ?, ?)`, nowMS-3*hourMS, nowMS-2*hourMS)
 	exec(`INSERT INTO collector_health(name, stalled_since, waiting, oldest_wait_at, last_output_at, checked_at, dropped, off)
 		VALUES ('session_facts', ?, 4, ?, ?, ?, 3, 0)`,
 		nowMS-3*hourMS, nowMS-4*hourMS, nowMS-5*hourMS, nowMS)
@@ -325,12 +328,16 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 		t.Errorf("CI SlowestTests = %+v", snap.CI.SlowestTests)
 	}
 
-	// Verify Problems metrics (settled stalled_jobs row must be ignored -> StalledJobs == 2: 1 active stalled_job + 1 failed job_health).
+	// Verify Problems metrics (settled stalled_jobs row and the failed, unstalled job_health
+	// entry are not counted -> StalledJobs == 2: 1 active stalled_job + 1 busy job_health).
 	if snap.Problems.UnackedProblems != 1 || snap.Problems.StalledCollectors != 1 || snap.Problems.DroppedSessions != 3 {
 		t.Errorf("Problems = %+v", snap.Problems)
 	}
 	if snap.Problems.StalledJobs != 2 || snap.Problems.FailingAITasks != 2 || snap.Problems.StaleBabysits != 1 || snap.Problems.StuckSessions != 1 {
 		t.Errorf("Problems details = %+v", snap.Problems)
+	}
+	if len(snap.Problems.Jobs) != 2 {
+		t.Errorf("Problems.Jobs = %+v, want the failed and the busy job_health entries", snap.Problems.Jobs)
 	}
 
 	// Verify Duplicates metrics (retry 5h apart on issStaleTodo is NOT flagged).

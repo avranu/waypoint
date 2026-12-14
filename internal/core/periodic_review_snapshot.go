@@ -398,7 +398,11 @@ func (s *Service) collectProblemsSnapshot(
 				}
 			}
 			out.Jobs = append(out.Jobs, item)
-			out.StalledJobs++
+			// Failed or crashed jobs that are not busy or stuck are listed but
+			// not counted as stalled.
+			if !item.StalledSince.IsZero() {
+				out.StalledJobs++
+			}
 		}
 		recordErr("problems.job_health", rows.Err())
 		_ = rows.Close()

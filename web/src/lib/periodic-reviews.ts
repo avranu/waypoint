@@ -289,6 +289,7 @@ export interface PeriodicReviewMetricDelta {
   unit?: string
   worse: boolean
   improved: boolean
+  significant?: boolean
 }
 
 export interface PeriodicReviewDelta {

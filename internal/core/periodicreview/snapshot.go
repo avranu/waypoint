@@ -274,6 +274,8 @@ type MetricDelta struct {
 	Unit     string  `json:"unit,omitempty"`
 	Worse    bool    `json:"worse"`
 	Improved bool    `json:"improved"`
+	// Significant is set when this worsening alone makes the delta significant.
+	Significant bool `json:"significant,omitempty"`
 }
 
 // Delta summarizes metric and anomaly changes from a previous baseline snapshot.
@@ -632,16 +634,18 @@ func ComputeDelta(prev *Snapshot, curr Snapshot) Delta {
 			Worse:    worse,
 			Improved: !worse,
 		}
-		d.Metrics = append(d.Metrics, md)
-
 		if worse {
 			absDiff := math.Abs(diff)
 			if sp.sigAbsDelta > 0 && absDiff >= sp.sigAbsDelta {
-				d.HasSignificantChange = true
+				md.Significant = true
 			} else if sp.sigRelPct > 0 && sp.prevVal >= sp.sigMinBase && (absDiff/sp.prevVal)*100 >= sp.sigRelPct {
-				d.HasSignificantChange = true
+				md.Significant = true
 			}
 		}
+		if md.Significant {
+			d.HasSignificantChange = true
+		}
+		d.Metrics = append(d.Metrics, md)
 	}
 
 	prevCodes := make(map[string]bool, len(prev.Anomalies))
@@ -677,10 +681,15 @@ func StripServerWide(s *Snapshot) {
 	if s == nil {
 		return
 	}
+	// StalledJobs counts the server-wide job_health entries that are stalled
+	// or stuck (those with StalledSince); take them out to leave the project's.
 	projectStalledJobs := s.Problems.StalledJobs
-	if len(s.Problems.Jobs) > 0 {
-		projectStalledJobs = max(0, projectStalledJobs-len(s.Problems.Jobs))
+	for _, j := range s.Problems.Jobs {
+		if !j.StalledSince.IsZero() {
+			projectStalledJobs--
+		}
 	}
+	projectStalledJobs = max(0, projectStalledJobs)
 	s.Problems = ProblemsSnapshot{
 		StalledJobs:   projectStalledJobs,
 		StaleBabysits: s.Problems.StaleBabysits,
@@ -721,10 +730,21 @@ func StripServerWide(s *Snapshot) {
 	}
 }
 
-// StripServerWideDelta removes server-wide metric deltas and anomalies from d.
-func StripServerWideDelta(d *Delta) {
+// StripServerWideDelta removes server-wide metric deltas and anomalies from d
+// and recomputes HasSignificantChange from what is left, so a non-admin viewer
+// never sees a significant change with nothing visible behind it. snap is the
+// run's snapshot after StripServerWide (nil when there is none): its remaining
+// errors count as significant, and a stalled_jobs anomaly is dropped when no
+// project-scoped stalled job is left, as StripServerWide does.
+func StripServerWideDelta(d *Delta, snap *Snapshot) {
 	if d == nil {
 		return
+	}
+	keepAnomaly := func(code string) bool {
+		if isServerWideAnomalyCode(code) {
+			return false
+		}
+		return code != "stalled_jobs" || snap == nil || snap.Problems.StalledJobs > 0
 	}
 	if len(d.Metrics) > 0 {
 		filtered := make([]MetricDelta, 0, len(d.Metrics))
@@ -738,7 +758,7 @@ func StripServerWideDelta(d *Delta) {
 	if len(d.NewAnomalies) > 0 {
 		filtered := make([]Anomaly, 0, len(d.NewAnomalies))
 		for _, a := range d.NewAnomalies {
-			if !isServerWideAnomalyCode(a.Code) {
+			if keepAnomaly(a.Code) {
 				filtered = append(filtered, a)
 			}
 		}
@@ -753,6 +773,10 @@ func StripServerWideDelta(d *Delta) {
 		}
 		d.ResolvedAnomalies = filtered
 	}
+
+	d.HasSignificantChange = len(d.NewAnomalies) > 0 || len(d.ResolvedAnomalies) > 0 ||
+		(snap != nil && len(snap.Errors) > 0) ||
+		slices.ContainsFunc(d.Metrics, func(m MetricDelta) bool { return m.Significant })
 }
 
 func isServerWideErrorSource(src string) bool {
