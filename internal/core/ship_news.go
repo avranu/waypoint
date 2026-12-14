@@ -188,6 +188,27 @@ func (w *shipWaits) held(session int64, key shipWaitKey, now time.Time) bool {
 	return e != nil && (e.open > 0 || now.Before(e.until))
 }
 
+// reviewHeld reports whether a wp ship review wait (AwaitShipNewsFor) for key
+// is open or within its reconnect linger window (distinct from a checks wait).
+func (w *shipWaits) reviewHeld(session int64, key shipWaitKey, now time.Time) bool {
+	if session == 0 || (key.task == 0 && key.branch == "") {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	e := w.by[session][key]
+	return e != nil && (e.open > e.checksOpen || now.Before(e.reviewUntil))
+}
+
+// roundShipWaiting reports whether session is actively waiting in wp ship's
+// AwaitShipNewsFor for review's task or branch.
+func (s *Service) roundShipWaiting(sessionID int64, r *roundRow, now time.Time) bool {
+	if sessionID == 0 || r == nil {
+		return false
+	}
+	return s.shipWaits.reviewHeld(sessionID, waitKey(r.issueID, r.branch), now)
+}
+
 // openShipWait registers a wait of the session on the task's round; the
 // returned func ends the call's hold, which lasts shipWaitLinger more.
 func (s *Service) openShipWait(session, task int64) func() {
@@ -393,6 +414,7 @@ func (s *Service) AwaitShipNewsFor(ctx context.Context, actor *Actor, cliID, mac
 	defer func() { end(linger) }()
 	ch := s.stopWaits.addShip(session)
 	defer s.stopWaits.removeShip(session, ch)
+	s.wakeShipWaitingStep(ctx, session, task, br)
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
 	recheck := time.NewTicker(shipNewsRecheck)
@@ -419,6 +441,45 @@ func (s *Service) AwaitShipNewsFor(ctx context.Context, actor *Actor, cliID, mac
 			return &ShipNews{Outcome: ShipNewsWaiting}, nil
 		}
 	}
+}
+
+// wakeShipWaitingStep: a session entering AwaitShipNewsFor for its pending
+// review round is actively waiting for that round's outcome, not in an
+// interactive turn. If its autopilot step was parked in WaitPrompted before
+// the wait opened, make the step due now and advance it so findings or a
+// clean PR wake this AwaitShipNewsFor call immediately (WP-2418).
+func (s *Service) wakeShipWaitingStep(ctx context.Context, session, task int64, branch string) {
+	st, err := scanStep(s.db.R.QueryRowContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps
+		WHERE session_id = ? AND state IN (?, ?) AND reason = ? AND review_id IS NOT NULL`,
+		session, StepDue, StepWaiting, WaitPrompted))
+	if err != nil {
+		return
+	}
+	r, err := roundByID(ctx, s.db.R, st.reviewID.Int64)
+	if err != nil || r == nil || r.state != RoundPending || waitKey(r.issueID, r.branch) != waitKey(task, branch) {
+		return
+	}
+	now := s.nowMS()
+	x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, session), now)
+	if err != nil || (!cliPolledSession(x) && x.State != SessionWorking) {
+		return
+	}
+	if st.dueAt > now {
+		if _, err := s.writeRows(ctx, `UPDATE autopilot_steps SET due_at = ?, updated_at = ? WHERE id = ? AND state IN (?, ?) AND reason = ? AND due_at > ?`,
+			now, now, st.id, StepDue, StepWaiting, WaitPrompted, now); err != nil {
+			return
+		}
+		st.dueAt = now
+	} else if !cliPolledSession(x) {
+		return
+	}
+	s.goBG(func() {
+		if err := s.advanceStep(context.WithoutCancel(ctx), st); err != nil {
+			if readFault(err) && !missingOrDenied(err) {
+				s.log.WarnContext(context.WithoutCancel(ctx), "autopilot: wake ship-waiting step", "step", st.id, "err", err)
+			}
+		}
+	})
 }
 
 // shipNewsNow is the answer if there is one: the round's news first (read,
