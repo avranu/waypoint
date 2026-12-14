@@ -693,6 +693,10 @@ differences (a message written again with more tokens). Cost is API-equivalent, 
     GET  /usage/task/KEY            one task's usage, each run's versions, the tools it used and (admins) its experiment arms
     GET  /usage/no-task             spend no task was found for, split into carry-over to earlier runs and sessions that never had one (?days=N&user=)
     GET  /usage/summary             this week's tokens, cache hit rate and quota, for the overview page
+    GET  /usage/alignment?days=N|since=WHEN&until=WHEN&kind=K&mode=M&project=KEY&recent=N   behavioral
+                                    alignment runs (WP-2277): counts per stage, kind, mode and backend,
+                                    derived same-session repeat rate, feedback precision, and up to 100 recent runs
+    POST /usage/alignment/{id}/feedback {"feedback":"helpful|false_positive|missed","note"}   rate a run (direct human admins)
     GET  /usage/breakdown?by=repo|machine|session|kind|model&limit=100   more rows than the overview shows
     GET  /usage/refusals?before=ID&limit=25     older refused calls, with their excerpts
     GET  /usage/risky?level=high|medium&kind=K&outcome=ran|refused&before=ID&limit=50   risky shell commands
@@ -1469,6 +1473,12 @@ browser; API tokens are refused, whatever their permissions. Admins connect them
                                     {passed, failed, errors, cases:[{name, label, want, verdict,
                                     flags, model, pass}]}, models:[{model, passed, total}], next_at};
                                     POST runs one now in the background
+    GET|PUT /ai/alignment/settings  behavioral alignment settings (WP-2277): {mode: off|shadow|nudge,
+                                    sample_rate_pct, stage1_threshold, nudge_confidence,
+                                    allow_paid_decider, max_nudge_per_hour, kind_cooldown_minutes};
+                                    PUT atomically updates only the fields sent (direct human admins)
+    POST /ai/alignment-drill        run a read-only diagnostic drill of the 12 golden cases at the
+                                    current thresholds without mutating settings (direct human admins)
 
 ## Other
 

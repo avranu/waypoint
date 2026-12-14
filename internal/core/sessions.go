@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"git.jmann.me/claude/waypoint/internal/core/alignment"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -232,6 +233,9 @@ type HookEvent struct {
 	// DropsID names one report of Drops (random, at most 64 characters), so
 	// one the client sent again after a lost reply is counted once.
 	DropsID string `json:"drops_id,omitempty"`
+	// Citations carries stateless local file:line verification checks extracted
+	// from the Stop message against the git workspace (WP-2277).
+	Citations []alignment.CitationCheck `json:"citations,omitempty"`
 
 	quiet   bool
 	typed   string
@@ -2066,6 +2070,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 				return err
 			}
 		}
+		s.emitAlignmentEval(t, x, ev)
 		return setState(SessionIdle, "")
 	case "SubagentStart", "SubagentStop":
 		if err := s.sessionTimeline(ctx, t, x.ID, at, "subagent", "", 0, "", "", strings.ToLower(strings.TrimPrefix(ev.Event, "Subagent"))+" "+ev.AgentType, x.projectID,
