@@ -646,3 +646,46 @@ func TestExpireOrphanNewsCleansStaleHooklessReviewMessages(t *testing.T) {
 		t.Fatalf("idle Claude session message became %q, want queued", st)
 	}
 }
+
+// A follow-up's tell_agent types into a standalone tmux pane only while the
+// session is idle: one whose stored state is still idle but which was last
+// seen past sessionEndedAfter is ended, and its pane is left alone (c10134).
+// x.State is already the effective state (scanSession).
+func TestTellAgentStandaloneTmuxSkipsEndedIdleSession(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		seen   time.Duration // how long before now the session was last seen
+		posted bool
+	}{
+		{"idle", sessionIdleAfter + time.Minute, true},
+		{"ended", sessionEndedAfter + time.Hour, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFUEnv(t)
+			box := f.runner(f.admin, "box", nil)
+			if _, err := f.s.db.W.Exec(`UPDATE runners SET features = '["tmux_message"]' WHERE id = ?`, box.ID); err != nil {
+				t.Fatal(err)
+			}
+			seen := f.clockNow().Add(-tc.seen).UnixMilli()
+			if _, err := f.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'codex', tmux_pane = '%7', cwd = '/work/app', state = 'idle', last_seen_at = ?, ended_at = NULL WHERE id = ?`, seen, f.sid); err != nil {
+				t.Fatal(err)
+			}
+			f.queue(step("tell_agent", map[string]any{"message": "Open a PR.", "wait": false}))
+			if _, err := f.s.RunFollowUpNow(f.ctx, f.admin, f.sid); err != nil {
+				t.Fatal(err)
+			}
+			f.work()
+			w := f.poll(f.admin, box, RunnerPoll{})
+			if posted := w.Job != nil && w.Job.Kind == JobMessage; posted != tc.posted {
+				t.Fatalf("message job posted = %v, want %v (job %+v)", posted, tc.posted, w.Job)
+			}
+			if !tc.posted {
+				return
+			}
+			var in MessageJob
+			if err := json.Unmarshal(w.Job.Input, &in); err != nil || in.TmuxPane != "%7" || !in.Type || in.Cwd != "/work/app" {
+				t.Fatalf("tmux message job: %+v %v", in, err)
+			}
+		})
+	}
+}
