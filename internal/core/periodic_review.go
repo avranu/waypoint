@@ -1273,7 +1273,7 @@ func (s *Service) finishPrimaryReview(
 		}
 	}
 
-	filedIssues, filedRequests := s.checkFiledItems(ctx, rec, cfg, ownerID, &rep)
+	filedIssues, filedRequests := s.checkFiledItems(ctx, rec, cfg, &rep)
 
 	repBytes, _ := json.Marshal(rep)
 	issuesBytes, _ := json.Marshal(filedIssues)
@@ -1483,7 +1483,7 @@ func (s *Service) finishPrimaryReview(
 
 // checkFiledItems keeps only the filed items the reviewer reported that it
 // made: a task or request in the run's project (a request may also be the
-// runner owner's own) created since the run started, or a comment made since
+// job owner's own) created since the run started, or a comment made since
 // then on one of the project's issues, each written by the reviewer's job (see
 // periodicReviewer), not by a person or another agent. It splits them into issues and requests and
 // clears a finding's filed_key that names nothing kept. What it drops, anything
@@ -1492,11 +1492,11 @@ func (s *Service) finishPrimaryReview(
 // prompt alone can't stop the agent, and a filed item is readable by whoever
 // joins the project later, while the run's report is withheld from non-admins)
 // is added to rep as a finding, so owners see it instead of a link to nothing.
-func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, cfg periodicreview.Config, ownerID int64, rep *periodicreview.ReviewReport) (issues, requests []periodicreview.FiledItem) {
+func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, cfg periodicreview.Config, rep *periodicreview.ReviewReport) (issues, requests []periodicreview.FiledItem) {
 	issues, requests = []periodicreview.FiledItem{}, []periodicreview.FiledItem{}
 	since := rec.StartedAt.UnixMilli()
 	markers := periodicreview.ServerWideMarkers(unmarshalSnapshot(rec.SnapshotJSON))
-	by, byErr := s.periodicReviewer(ctx, rec, ownerID)
+	by, byErr := s.periodicReviewer(ctx, rec)
 	if byErr != nil {
 		s.log.WarnContext(ctx, "read periodic review job's agent", "run", rec.ID, "err", byErr)
 	}
@@ -1602,27 +1602,30 @@ func quotesAny(text string, markers []string) bool {
 	return false
 }
 
-// periodicReviewer is who wrote what a review run's agent filed: the runner
-// owner's account, under the agent identity its job's token carries
-// (jobTokenAgent). A run without a runner job (the gateway's) or whose job got
-// no token could file nothing, so its agent is "".
+// periodicReviewer is who wrote what a review run's agent filed: the account
+// and agent identity its job's token carries. Both come from the job itself:
+// its token is minted for the job's owner (only a runner of the job's owner
+// claims it) as jobTokenAgent's agent. The config's owner at finish time is
+// not it: a save or a demotion while the run was in flight changes that
+// without changing who filed. A run without a runner job (the gateway's) or
+// whose job got no token could file nothing, so its agent is "".
 type periodicReviewer struct {
 	user  int64
 	agent string
 }
 
-func (s *Service) periodicReviewer(ctx context.Context, rec *periodicRunRecord, ownerID int64) (periodicReviewer, error) {
-	by := periodicReviewer{user: ownerID}
-	if rec.RunnerJobID == nil || ownerID == 0 {
+func (s *Service) periodicReviewer(ctx context.Context, rec *periodicRunRecord) (periodicReviewer, error) {
+	var by periodicReviewer
+	if rec.RunnerJobID == nil {
 		return by, nil
 	}
 	var kind, input string
-	err := s.db.R.QueryRowContext(ctx, `SELECT kind, input FROM runner_jobs WHERE id = ?`, *rec.RunnerJobID).Scan(&kind, &input)
+	err := s.db.R.QueryRowContext(ctx, `SELECT owner_id, kind, input FROM runner_jobs WHERE id = ?`, *rec.RunnerJobID).Scan(&by.user, &kind, &input)
 	if errors.Is(err, sql.ErrNoRows) {
-		return by, nil
+		return periodicReviewer{}, nil
 	}
 	if err != nil {
-		return by, err
+		return periodicReviewer{}, err
 	}
 	by.agent, _ = jobTokenAgent(kind, json.RawMessage(input))
 	return by, nil

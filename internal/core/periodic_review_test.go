@@ -768,6 +768,56 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 		}
 	})
 
+	// The reviewer is whoever its job's token acts as, fixed when the job was
+	// enqueued: another owner saving the config while the run is in flight
+	// changes the config's owner, not who filed the run's items.
+	t.Run("config_saved_mid_run_keeps_reviewers_filed_items", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		ae.s.diskSpace = healthyDiskSpace
+		coOwner := ae.user("co_owner", false)
+		if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, "co_owner", "owner"); err != nil {
+			t.Fatal(err)
+		}
+		cfg := periodicreview.DefaultConfig()
+		cfg.Enabled = false
+		if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+			t.Fatal(err)
+		}
+		run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+		if err != nil || run.Status != periodicreview.StatusRunning {
+			t.Fatalf("trigger: run %+v err %v", run, err)
+		}
+		claim := ae.take()
+		reviewer, err := ae.s.TokenActor(ae.ctx, claim.Token)
+		if err != nil || reviewer.Agent == "" {
+			t.Fatalf("reviewer's job token: actor %+v err %v", reviewer, err)
+		}
+		filed := ae.issue(reviewer, IssueInput{Project: ae.p.Key, Title: "Filed by the reviewer"})
+
+		if v, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, coOwner, ae.p.Key, cfg); err != nil || v.OwnerUserID != coOwner.ID() {
+			t.Fatalf("co-owner's save: owner %d err %v", v.OwnerUserID, err)
+		}
+
+		ae.finish(claim.ID, "done", map[string]any{"answer": "Done.", "structured": map[string]any{
+			"summary": "Filed one task.", "overall_status": "attention", "check_results": []map[string]any{}, "findings": []map[string]any{},
+			"filed_items": []map[string]any{{"kind": "task", "key": filed.Key, "title": "Filed by the reviewer", "check_id": "ci_backlog"}},
+		}}, "")
+		ae.s.CheckPeriodicReviews(ae.ctx)
+
+		got, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.FiledIssues) != 1 || got.FiledIssues[0].Key != filed.Key {
+			t.Fatalf("filed issues after a mid-run config save = %+v, want %s", got.FiledIssues, filed.Key)
+		}
+		for _, f := range got.Report.Findings {
+			if f.CheckID == "filed_items" {
+				t.Fatalf("the reviewer's own item was reported missing: %+v", f)
+			}
+		}
+	})
+
 	t.Run("fallback_to_claude_opus_when_only_claude_runner_online", func(t *testing.T) {
 		ae := newAgentEnv(t)
 		ae.s.diskSpace = healthyDiskSpace
