@@ -157,7 +157,7 @@ func TestRoundStatsText(t *testing.T) {
 	}
 	st = roundStats{Days: 7, PRs: 4, Rounds: 20, Strong: 4, Assessor: 2, Parked: 1, Rested: 2, Merged: 3, MergedRounds: 9}
 	got = st.text()
-	for _, want := range []string{"Merged: 3, after 3.0 rounds each.", "Stronger model: 4 rounds (20%); assessor: 2 (10%); parked for a person after 1; rested, nobody asked, after 2."} {
+	for _, want := range []string{"Merged: 3, after 3.0 rounds each.", "Strong rung: 4 rounds (20%); assessor: 2 (10%); parked for a person after 1; rested, nobody asked, after 2."} {
 		if !strings.Contains(got, want) {
 			t.Errorf("stats lack %q:\n%s", want, got)
 		}
