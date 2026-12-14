@@ -714,9 +714,9 @@ const (
 	// Recovery bounds include grace past the runner's own timeouts so healthy
 	// runners always cancel cleanly first; the server steps in when a runner
 	// is wedged, flapping, or running an older binary.
-	gatewayDoctorQueuedStall       = gatewayQueueMax
+	gatewayDoctorQueuedStall       = GatewayQueueMax
 	gatewayDoctorWaitStall         = 20 * time.Minute
-	gatewayServerQueuedRecover     = gatewayQueueMax + 5*time.Minute
+	gatewayServerQueuedRecover     = GatewayQueueMax + 5*time.Minute
 	gatewayServerUnreachRecover    = 10 * time.Minute
 	gatewayServerSilentPollRecover = 15 * time.Minute
 	gatewayServerRunStallRecover   = GatewayRunStallMax + 10*time.Minute
@@ -782,81 +782,63 @@ func (s *Service) inspectGatewayAudits(ctx context.Context, ownerFilter int64, n
 			return rep, serr
 		}
 		rep.totalRunning++
-		unreachSince, unreachErr, unreachN, unreachActive := s.gwHealth.jobUnreachable(now, jobID)
-		stalePollDur := time.Duration(0)
-		if taskID != "" && (status == "" || status == "queued" || status == "running") && polledAt > 0 {
-			stalePollDur = time.Duration(nowMS-polledAt) * time.Millisecond
-		}
-		queuedDur := time.Duration(0)
-		if status == "queued" && createdAt > 0 {
-			queuedDur = time.Duration(nowMS-createdAt) * time.Millisecond
-		}
-		runStallDur := time.Duration(0)
-		if status == "running" {
-			if progressAt := max(grewAt, createdAt); progressAt > 0 {
-				runStallDur = time.Duration(nowMS-progressAt) * time.Millisecond
-			}
-		}
-		noTaskDur := time.Duration(0)
-		if taskID == "" && startedAt > 0 {
-			noTaskDur = time.Duration(nowMS-startedAt) * time.Millisecond
-		}
-
+		cl := s.classifyGatewayJob(now, jobID, startedAt, taskID, status, createdAt, polledAt, grewAt)
 		var w wedgedGatewayJob
 		flagged := false
-		switch {
-		case unreachActive:
-			dur := now.Sub(unreachSince)
+		switch cl.class {
+		case gwJobUnreachable:
 			w = wedgedGatewayJob{
 				jobID:       jobID,
 				auditID:     auditID,
 				taskID:      taskID,
 				errKind:     "unreachable",
-				why:         fmt.Sprintf("The gateway stayed unreachable for task %s (%s, %d errors; last: %s) and was recovered by the server.", cmp(taskID, "unknown"), ShortDuration(dur), unreachN, cmp(unreachErr, "unreachable")),
-				recoverable: dur >= gatewayServerUnreachRecover,
+				why:         fmt.Sprintf("The gateway stayed unreachable for task %s (%s, %d errors; last: %s) and was recovered by the server.", cmp(taskID, "unknown"), ShortDuration(cl.dur), cl.unreachCount, cmp(cl.unreachErr, "unreachable")),
+				recoverable: cl.dur >= gatewayServerUnreachRecover,
 			}
 			flagged = true
-		case stalePollDur >= gatewayPollStaleAfter:
+		case gwJobSilentPoll:
 			w = wedgedGatewayJob{
 				jobID:       jobID,
 				auditID:     auditID,
 				taskID:      taskID,
 				errKind:     "unreachable",
-				why:         fmt.Sprintf("Gateway task %s had no successful status poll for %s and was recovered by the server.", taskID, ShortDuration(stalePollDur)),
-				recoverable: stalePollDur >= gatewayServerSilentPollRecover,
+				why:         fmt.Sprintf("Gateway task %s had no successful status poll for %s and was recovered by the server.", taskID, ShortDuration(cl.dur)),
+				recoverable: cl.dur >= gatewayServerSilentPollRecover,
 			}
 			flagged = true
-		case status == "queued" && queuedDur >= gatewayDoctorQueuedStall:
-			w = wedgedGatewayJob{
-				jobID:       jobID,
-				auditID:     auditID,
-				taskID:      taskID,
-				errKind:     gatewayQueuedTooLong,
-				why:         fmt.Sprintf("Gateway task %s stayed queued for %s without starting and was recovered by the server.", taskID, ShortDuration(queuedDur)),
-				recoverable: queuedDur >= gatewayServerQueuedRecover,
+		case gwJobQueued:
+			if cl.dur >= gatewayDoctorQueuedStall {
+				w = wedgedGatewayJob{
+					jobID:       jobID,
+					auditID:     auditID,
+					taskID:      taskID,
+					errKind:     gatewayQueuedTooLong,
+					why:         fmt.Sprintf("Gateway task %s stayed queued for %s without starting and was recovered by the server.", taskID, ShortDuration(cl.dur)),
+					recoverable: cl.dur >= gatewayServerQueuedRecover,
+				}
+				flagged = true
 			}
-			flagged = true
-		case status == "running" && runStallDur >= GatewayRunStallMax:
+		case gwJobStalled:
 			w = wedgedGatewayJob{
 				jobID:       jobID,
 				auditID:     auditID,
 				taskID:      taskID,
 				errKind:     gatewayStalled,
-				why:         fmt.Sprintf("Gateway task %s stayed running for %s with no progress and was recovered by the server.", taskID, ShortDuration(runStallDur)),
-				recoverable: runStallDur >= gatewayServerRunStallRecover,
+				why:         fmt.Sprintf("Gateway task %s stayed running for %s with no progress and was recovered by the server.", taskID, ShortDuration(cl.dur)),
+				recoverable: cl.dur >= gatewayServerRunStallRecover,
 			}
 			flagged = true
-		case taskID == "" && noTaskDur >= gatewayServerNoTaskRecover:
+		case gwJobNoTask:
 			w = wedgedGatewayJob{
 				jobID:       jobID,
 				auditID:     auditID,
 				taskID:      "",
 				errKind:     "unreachable",
-				why:         fmt.Sprintf("Gateway audit job #%d ran for %s without creating a gateway task and was recovered by the server.", jobID, ShortDuration(noTaskDur)),
+				why:         fmt.Sprintf("Gateway audit job #%d ran for %s without creating a gateway task and was recovered by the server.", jobID, ShortDuration(cl.dur)),
 				recoverable: true,
 			}
 			flagged = true
-		case status != "queued":
+		case gwJobActive:
 			rep.active++
 		}
 		if flagged {

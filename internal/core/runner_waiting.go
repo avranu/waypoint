@@ -106,11 +106,11 @@ func (s *Service) queuedWhy(ctx context.Context, j *RunnerJobInfo) string {
 				why = "busy"
 			}
 			return fmt.Sprintf("The gateway asked to wait (%s) until %s; a runner takes this one then.", why, st.backpressureUntil.UTC().Format("15:04 UTC"))
-		case st.active >= st.limit:
-			return fmt.Sprintf("The gateway runs %d of Waypoint's audits at once and %d are running; a runner takes this one when one ends.", st.limit, st.active)
-		case st.total >= st.maxTotal:
-			return fmt.Sprintf("The gateway lane holds %d active and %d queued/unreachable tasks (ceiling %d); a runner takes this one when one frees.", st.active, st.total-st.active, st.maxTotal)
-		case j.needs.source == prepAgentSource && st.active >= st.limit-prepAgentReserve:
+		case st.active >= st.effectiveLimit():
+			return fmt.Sprintf("The gateway runs %d of Waypoint's audits at once and %d are running; a runner takes this one when one ends.", st.effectiveLimit(), st.active)
+		case st.active+st.queuedAtGateway >= st.maxTotal:
+			return fmt.Sprintf("The gateway lane holds %d active and %d queued tasks (ceiling %d); a runner takes this one when one frees.", st.active, st.queuedAtGateway, st.maxTotal)
+		case j.needs.source == prepAgentSource && st.active >= st.effectiveLimit()-prepAgentReserve:
 			return fmt.Sprintf("A prep trial leaves the gateway's last %d task places to audits and %d audits are running; a runner takes it when one ends.", prepAgentReserve, st.active)
 		}
 	}

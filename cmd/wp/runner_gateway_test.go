@@ -1126,7 +1126,7 @@ func TestGatewayAuditFailsFastOnRepeatedPoll502AndUnknown(t *testing.T) {
 	t.Run("slow flapping 502s fail fast on sliding window duration cap", func(t *testing.T) {
 		base := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
 		var polls []any
-		for range 4 {
+		for range 5 {
 			polls = append(polls, http.StatusBadGateway, http.StatusBadGateway, gatewayTaskView{ID: "task_502", Status: "running"})
 		}
 		polls = append(polls, gatewayTaskView{ID: "task_502", Status: "succeeded", Model: "m/x", Text: "Clean."})
@@ -1134,13 +1134,51 @@ func TestGatewayAuditFailsFastOnRepeatedPoll502AndUnknown(t *testing.T) {
 		clock := func() time.Time {
 			_, asked, _ := relay.counts()
 			// Each poll advances 2m so consecutive misses stay at 2 (< 3) while
-			// cumulative unreachable duration crosses gatewayPollWindowFailAfter (8m)
-			// on the 6th unreachable poll (within 15m window).
+			// cumulative unreachable duration crosses gatewayPollWindowFailAfter (12m)
+			// on the 6th unreachable poll (within 20m window).
 			return base.Add(time.Duration(asked) * 2 * time.Minute)
 		}
 		o, res, _, cancels := runCase(t, relay, clock)
 		if o.State != "failed" || res["gateway_error"] != "unreachable" || cancels != 1 {
 			t.Fatalf("slow flapping should fail fast: outcome=%+v res=%v cancels=%d", o, res, cancels)
+		}
+	})
+
+	t.Run("7-minute deploy outage recovers cleanly under 10m consecutive window", func(t *testing.T) {
+		base := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+		var polls []any
+		// 42 consecutive 502s at 10s simulated intervals = 7m (< 10m gatewayPollFailAfter, < 60 misses).
+		for range 42 {
+			polls = append(polls, http.StatusBadGateway)
+		}
+		polls = append(polls, gatewayTaskView{ID: "task_502", Status: "succeeded", Model: "m/x", Text: "Clean."})
+		relay := &fakeRelay{starts: []any{taken}, polls: polls}
+		clock := func() time.Time {
+			_, asked, _ := relay.counts()
+			return base.Add(time.Duration(asked) * 10 * time.Second)
+		}
+		o, _, _, cancels := runCase(t, relay, clock)
+		if o.State != "done" || cancels != 0 {
+			t.Fatalf("7m outage should recover cleanly: outcome=%+v cancels=%d", o, cancels)
+		}
+	})
+
+	t.Run("backward clock jump does not underflow sliding window duration", func(t *testing.T) {
+		base := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+		var polls []any
+		for range 10 {
+			polls = append(polls, http.StatusBadGateway)
+		}
+		polls = append(polls, gatewayTaskView{ID: "task_502", Status: "succeeded", Model: "m/x", Text: "Clean."})
+		relay := &fakeRelay{starts: []any{taken}, polls: polls}
+		clock := func() time.Time {
+			_, asked, _ := relay.counts()
+			// Simulate clock stepping backward 1s per poll: stepDur must floor at gatewayPollEvery, never underflow.
+			return base.Add(-time.Duration(asked) * time.Second)
+		}
+		o, _, _, cancels := runCase(t, relay, clock)
+		if o.State != "done" || cancels != 0 {
+			t.Fatalf("backward clock jump caused false failure: outcome=%+v cancels=%d", o, cancels)
 		}
 	})
 }

@@ -1934,7 +1934,7 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 		}
 		gw := gatewayJob(ae, box)
 		// WP-2362: GatewayQueueMax is ALWAYS bounded even when local fallback is suppressed.
-		if job := agentJobOf(t, gw); job.GatewayQueueMax != int64(gatewayQueueMax/time.Second) {
+		if job := agentJobOf(t, gw); job.GatewayQueueMax != int64(GatewayQueueMax/time.Second) {
 			t.Fatalf("gateway job missing hard GatewayQueueMax bound: %+v", job)
 		}
 		ae.finish(gw.ID, "failed", map[string]any{"gateway_error": "excluded_model"}, "The gateway ran the audit on a Claude model.")
@@ -1967,7 +1967,7 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 			t.Fatal(err)
 		}
 		gw := gatewayJob(ae, box)
-		if job := agentJobOf(t, gw); job.GatewayQueueMax != int64(gatewayQueueMax/time.Second) {
+		if job := agentJobOf(t, gw); job.GatewayQueueMax != int64(GatewayQueueMax/time.Second) {
 			t.Fatalf("gateway job without fallback missing GatewayQueueMax bound: %+v", job)
 		}
 		ae.finish(gw.ID, "failed", map[string]any{"gateway_error": gatewayQueuedTooLong}, "The audit stayed queued at the gateway.")
@@ -1983,7 +1983,7 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 			t.Fatal(err)
 		}
 		gw := gatewayJob(ae, box)
-		if job := agentJobOf(t, gw); job.GatewayQueueMax != int64(gatewayQueueMax/time.Second) {
+		if job := agentJobOf(t, gw); job.GatewayQueueMax != int64(GatewayQueueMax/time.Second) {
 			t.Fatalf("a gateway job with a fallback waits unbounded in the queue: %+v", job)
 		}
 		ae.finish(gw.ID, "failed", map[string]any{"gateway_error": gatewayQueuedTooLong}, "The audit stayed queued at the gateway.")
@@ -2426,22 +2426,54 @@ func TestSpentCLIModelCooldownSkipsWastedRetries(t *testing.T) {
 	}
 }
 
-// WP-2005 / WP-2362: httpLLM.TaskLimits reads gateway concurrency ceilings
-// (policy.limits.tasks_in_flight, task_limits.max_concurrent, sandbox.max_concurrent)
-// and applies the tighter positive bound.
+// WP-2005 / WP-2362: httpLLM.TaskLimits reads documented gateway concurrency
+// ceilings (policy.limits.tasks_in_flight, task_limits.tasks_in_flight,
+// task_limits.max_concurrent, sandbox.max_concurrent) and applies the tighter
+// positive bound, returning 0 when unreported.
 func TestHTTPLLMTaskLimitsConcurrency(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, `{"task_limits":{"archive_bytes":67108864,"file_bytes":8388608},"policy":{"limits":{"tasks_in_flight":6}},"sandbox":{"max_concurrent":4}}`)
-	}))
-	defer srv.Close()
-	p := &AIProvider{Kind: "openai", BaseURL: srv.URL + "/v1", apiKey: "olm_test"}
-	got, err := gatewayClient().TaskLimits(context.Background(), p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := GatewayLimits{ArchiveBytes: 64 << 20, FileBytes: 8 << 20, TasksInFlight: 4}
-	if got != want {
-		t.Fatalf("TaskLimits = %+v, want %+v", got, want)
+	for name, tc := range map[string]struct {
+		body string
+		want GatewayLimits
+	}{
+		"policy and sandbox min": {
+			body: `{"task_limits":{"archive_bytes":67108864,"file_bytes":8388608},"policy":{"limits":{"tasks_in_flight":6}},"sandbox":{"max_concurrent":4}}`,
+			want: GatewayLimits{ArchiveBytes: 64 << 20, FileBytes: 8 << 20, TasksInFlight: 4},
+		},
+		"task_limits tasks_in_flight": {
+			body: `{"task_limits":{"archive_bytes":20971520,"file_bytes":5242880,"tasks_in_flight":8}}`,
+			want: GatewayLimits{ArchiveBytes: 20 << 20, FileBytes: 5 << 20, TasksInFlight: 8},
+		},
+		"task_limits max_concurrent tighter than policy": {
+			body: `{"task_limits":{"max_concurrent":3},"policy":{"limits":{"tasks_in_flight":6}}}`,
+			want: GatewayLimits{TasksInFlight: 3},
+		},
+		"policy only": {
+			body: `{"policy":{"limits":{"tasks_in_flight":10}}}`,
+			want: GatewayLimits{TasksInFlight: 10},
+		},
+		"zero fallback when unreported": {
+			body: `{"task_limits":{"archive_bytes":20971520,"file_bytes":5242880}}`,
+			want: GatewayLimits{ArchiveBytes: 20 << 20, FileBytes: 5 << 20, TasksInFlight: 0},
+		},
+		"unverified tasks wrapper ignored": {
+			body: `{"tasks":{"max_concurrent":1,"tasks_in_flight":1}}`,
+			want: GatewayLimits{TasksInFlight: 0},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			p := &AIProvider{Kind: "openai", BaseURL: srv.URL + "/v1", apiKey: "olm_test"}
+			got, err := gatewayClient().TaskLimits(context.Background(), p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("TaskLimits = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -2611,8 +2643,8 @@ func TestGatewayQueueMaxDecoupledFromSiblingSonnetAndNewHeadSHA(t *testing.T) {
 	}
 	// Even with sibling Sonnet on the same round, GatewayQueueMax MUST still be bounded!
 	claim := ae.takeOn(box)
-	if in := agentJobOf(t, claim); in.GatewayQueueMax != int64(gatewayQueueMax/time.Second) {
-		t.Fatalf("GatewayQueueMax = %d, want %d even when sibling Sonnet suppresses local fallback", in.GatewayQueueMax, int64(gatewayQueueMax/time.Second))
+	if in := agentJobOf(t, claim); in.GatewayQueueMax != int64(GatewayQueueMax/time.Second) {
+		t.Fatalf("GatewayQueueMax = %d, want %d even when sibling Sonnet suppresses local fallback", in.GatewayQueueMax, int64(GatewayQueueMax/time.Second))
 	}
 	// On the same head SHA (aaa111), sibling Sonnet suppresses duplicate fallback.
 	aRow, err := ae.s.auditRow(ae.ctx, a.ID)
@@ -2628,4 +2660,174 @@ func TestGatewayQueueMaxDecoupledFromSiblingSonnetAndNewHeadSHA(t *testing.T) {
 	if ae.s.roundHasSiblingModelAudit(ae.ctx, aRow, "claude/sonnet") {
 		t.Errorf("sibling Sonnet on stale head SHA must not suppress fallback on new head SHA")
 	}
+}
+
+// Audit 4380.1, 4380.4, 4380.5, 4380.6, 4380.16:
+//   - 16+ unreachable/stalled jobs with active==0 must NOT trip gatewayFull.
+//   - noteGatewayProgress advances grew_at on queued->running transition and on
+//     served_by model changes so queue time and model failovers don't falsely
+//     trigger server-side running-stall detection.
+//   - gatewayInFlightCount fails safe (never returns 0) on DB read errors.
+//   - gatewayHealth flapping window, 10m pruning, and warn threshold/cooldown.
+func TestGatewayAudit4380Regressions(t *testing.T) {
+	t.Run("unreachable and stalled jobs past maxTotal do not block active claims", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		gw := taskGateway(t, ae.s)
+		box := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+		})
+		now := ae.clockNow()
+		// Insert GatewayLaneSlots (16) running gateway jobs whose tasks are unreachable.
+		raw, _ := json.Marshal(AgentJob{CLI: GatewayCLI, Model: gatewayAuditModel, Prompt: "audit", Repo: "https://x.test/a/b.git"})
+		for i := range GatewayLaneSlots {
+			var aid int64
+			if err := ae.s.db.W.QueryRow(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, title, status, purpose, owner_id, created_at)
+				VALUES (?, ?, 'me/app', 'repo', 'main', 'main', 'unreach', 'running', 'audit', ?, ?) RETURNING id`,
+				ae.p.ID, ae.f.ID, ae.admin.User.ID, now.UnixMilli()).Scan(&aid); err != nil {
+				t.Fatal(err)
+			}
+			res, err := ae.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, created_by, kind, title, input, timeout, source, source_id, cli, state, created_at, started_at)
+				VALUES (?, ?, ?, 'unreach', ?, 3600, 'audit', ?, ?, 'running', ?, ?)`,
+				ae.admin.User.ID, ae.admin.User.ID, JobAudit, string(raw), aid, GatewayCLI, now.UnixMilli(), now.UnixMilli())
+			if err != nil {
+				t.Fatal(err)
+			}
+			jid, _ := res.LastInsertId()
+			tid := fmt.Sprintf("task_unreach_%d", i)
+			if _, err := ae.s.db.W.Exec(`INSERT INTO gateway_tasks(task_id, audit_id, job_id, model, status, created_at, polled_at) VALUES (?, ?, ?, 'audit', 'running', ?, ?)`,
+				tid, aid, jid, now.UnixMilli(), now.UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			ae.s.gwHealth.notePollUnreachable(now, jid, tid, "502 Bad Gateway")
+		}
+		// Queue a fresh 17th gateway audit — active==0, so it MUST still be claimable!
+		_ = gw
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"gateway"}}); err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		st, err := ae.s.gatewaySlotState(ae.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.active != 0 || st.unreachable != GatewayLaneSlots || st.gatewayFull() {
+			t.Fatalf("slotState = %+v, gatewayFull=%v (want active=0 unreachable=%d gatewayFull=false)", st, st.gatewayFull(), GatewayLaneSlots)
+		}
+		if w := ae.env.poll(ae.admin, box, RunnerPoll{Lanes: []string{LaneGateway}}); w.Job == nil {
+			t.Fatal("17th audit was blocked by 16 unreachable jobs even though active=0")
+		}
+	})
+
+	t.Run("queued->running transition and model change advance server stall clock", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		gw := taskGateway(t, ae.s)
+		box := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+		})
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"gateway"}}); err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		claim := ae.takeOn(box)
+		v := ae.startTask(claim.ID) // starts queued at t=0
+		// Spend 18m queued, then transition to running at t=18m.
+		tRun := ae.clockNow().Add(18 * time.Minute)
+		ae.setClock(tRun)
+		gw.mu.Lock()
+		gw.tasks[v.ID].Status = "running"
+		gw.tasks[v.ID].ServedBy = "vendor/model-a"
+		gw.mu.Unlock()
+		if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+			t.Fatal(err)
+		}
+		// At t=95m (77m running < 90m stall max, even though 95m since created_at), must still be active!
+		ae.setClock(tRun.Add(77 * time.Minute))
+		if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+			t.Fatal(err)
+		}
+		st, err := ae.s.gatewaySlotState(ae.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.active != 1 || st.stalled != 0 {
+			t.Fatalf("77m running after 18m queued misclassified as stalled: %+v", st)
+		}
+		// gatewayTaskLine must still say "(none reported yet)" when tokens are 0.
+		if line := ae.s.gatewayTaskLine(ae.ctx, claim.ID, ae.clockNow().UnixMilli()); !strings.Contains(line, "(none reported yet)") {
+			t.Errorf("gatewayTaskLine with 0 tokens = %q, want '(none reported yet)'", line)
+		}
+		// At tRun+80m, gateway fails over to vendor/model-b (no tokens yet) -> resets stall clock!
+		tFailover := tRun.Add(80 * time.Minute)
+		ae.setClock(tFailover)
+		gw.mu.Lock()
+		gw.tasks[v.ID].ServedBy = "vendor/model-b"
+		gw.mu.Unlock()
+		if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+			t.Fatal(err)
+		}
+		// 50m after failover (130m since tRun, 148m since created_at), still < 90m since model change -> active!
+		ae.setClock(tFailover.Add(50 * time.Minute))
+		if _, err := ae.s.GatewayTask(ae.ctx, ae.admin, claim.ID); err != nil {
+			t.Fatal(err)
+		}
+		st, err = ae.s.gatewaySlotState(ae.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.active != 1 || st.stalled != 0 {
+			t.Fatalf("50m after model failover misclassified as stalled: %+v", st)
+		}
+	})
+
+	t.Run("gatewayInFlightCount fails safe on cancelled context", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		cancelled, cancel := context.WithCancel(ae.ctx)
+		cancel()
+		if n := ae.s.gatewayInFlightCount(cancelled, ae.admin.User.ID); n < GatewayTasksInFlight {
+			t.Fatalf("gatewayInFlightCount on cancelled ctx = %d, want >= %d (fail-safe)", n, GatewayTasksInFlight)
+		}
+	})
+
+	t.Run("gatewayHealth flap window, 10m prune, and warn threshold/cooldown", func(t *testing.T) {
+		var h gatewayHealth
+		t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+		var warns int
+		for i := range gatewayJobFlapThreshold {
+			w, _ := h.notePollUnreachable(t0.Add(time.Duration(i)*10*time.Second), 42, "task_flap", "502")
+			if w {
+				warns++
+			}
+		}
+		// 6 errors >= gatewayWarnErrThreshold (5): should warn once (2m cooldown suppresses 6th).
+		if warns != 1 {
+			t.Fatalf("warns = %d, want 1 (threshold 5 with 2m cooldown)", warns)
+		}
+		// A single reachable poll clears unreachableAt, but flapping window still marks job unreachable within 2m!
+		h.notePollReachable(t0.Add(time.Minute), 42, "task_flap")
+		_, _, n, active := h.jobUnreachable(t0.Add(time.Minute+10*time.Second), 42)
+		if !active || n != gatewayJobFlapThreshold {
+			t.Fatalf("flapping job after 1 reachable poll: active=%v n=%d, want true/%d", active, n, gatewayJobFlapThreshold)
+		}
+		// After 2m quiet, flapping clears; after 10m window, windowErrs prune to 0.
+		_, _, nQuiet, activeQuiet := h.jobUnreachable(t0.Add(3*time.Minute), 42)
+		if activeQuiet || nQuiet != gatewayJobFlapThreshold {
+			t.Fatalf("after 2m quiet: active=%v n=%d, want false/%d", activeQuiet, nQuiet, gatewayJobFlapThreshold)
+		}
+		_, _, nPruned, _ := h.jobUnreachable(t0.Add(gatewayHealthWindow+2*time.Minute), 42)
+		if nPruned != 0 {
+			t.Fatalf("after 10m prune: n=%d, want 0", nPruned)
+		}
+		// After 2m cooldown with >= 5 fresh errors, warn fires again.
+		tLater := t0.Add(gatewayHealthWindow + 3*time.Minute)
+		warns = 0
+		for i := range gatewayWarnErrThreshold {
+			w, _ := h.notePollUnreachable(tLater.Add(time.Duration(i)*time.Second), 42, "task_flap", "503")
+			if w {
+				warns++
+			}
+		}
+		if warns != 1 {
+			t.Fatalf("warns after cooldown = %d, want 1", warns)
+		}
+	})
 }

@@ -283,16 +283,12 @@ func (s *Service) auditProgress(ctx context.Context, auditID int64, alt string, 
 					if readFault(rerr) {
 						s.log.WarnContext(ctx, "gateway running failed", "audit", auditID, "err", rerr)
 					}
-					gwState.limit = GatewayTasksInFlight
 				}
 			}
 		}
 		line := fmt.Sprintf("  %s: queued %s ago", name, ago(since))
+		limit := gwState.effectiveLimit()
 		if j.cli == GatewayCLI {
-			limit := gwState.limit
-			if limit <= 0 {
-				limit = GatewayTasksInFlight
-			}
 			line += fmt.Sprintf("; the gateway runs %d of Waypoint's audits at once, %d running now, %d queued ahead of it", limit, gwState.active, ahead)
 			if nonActive := gwState.queuedAtGateway + gwState.unreachable + gwState.stalled; nonActive > 0 {
 				line += fmt.Sprintf(" (%d queued/unreachable/stalled at the gateway)", nonActive)
@@ -306,10 +302,6 @@ func (s *Service) auditProgress(ctx context.Context, auditID int64, alt string, 
 		lines = append(lines, line+".")
 		lines = append(lines, "  Audits like it: "+runs.String()+".")
 		wait := time.Duration(0)
-		limit := gwState.limit
-		if limit <= 0 {
-			limit = GatewayTasksInFlight
-		}
 		if j.cli == GatewayCLI && gwState.active+ahead >= limit && runs.n > 0 {
 			wait = time.Duration((ahead+1+limit-1)/limit) * runs.p50
 		}
@@ -353,7 +345,7 @@ func (s *Service) gatewayTaskLine(ctx context.Context, jobID, now int64) string 
 	}
 	line += fmt.Sprintf("; %s tokens in, %s out", kTokens(in), kTokens(out))
 	switch {
-	case grew > 0:
+	case grew > 0 && in+out > 0:
 		line += ", last grew " + ago(grew) + " ago"
 	case in+out == 0:
 		line += " (none reported yet)"

@@ -1752,13 +1752,20 @@ func TestPlanReviewCancelsDuplicateOwnedAuditOnly(t *testing.T) {
 func TestPlanReviewCancelsQueuedOrStalledGatewaySiblingWhenReviewerWins(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
+		cli        string
+		model      string
+		auditState string
+		jobState   string
 		taskStatus string
+		taskAge    time.Duration
 		unreach    bool
 		wantCancel bool
 	}{
-		{"queued at gateway cancelled", "queued", false, true},
-		{"unreachable at gateway cancelled", "running", true, true},
-		{"actively running healthy gateway preserved", "running", false, false},
+		{"queued at gateway cancelled", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "queued", 0, false, true},
+		{"unreachable at gateway cancelled", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", 0, true, true},
+		{"stalled running at gateway cancelled", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", GatewayRunStallMax + time.Minute, false, true},
+		{"actively running healthy gateway preserved", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", 10 * time.Minute, false, false},
+		{"non-gateway queued audit preserved", "cursor", "grok-4.7-high", AuditQueued, "queued", "", 0, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, box := auditAPEnv(t)
@@ -1774,8 +1781,7 @@ func TestPlanReviewCancelsQueuedOrStalledGatewaySiblingWhenReviewerWins(t *testi
 			if err != nil || ra.id == 0 {
 				t.Fatalf("roundAuditOf = %+v, %v", ra, err)
 			}
-			// Claim the primary audit's job and attach a gateway_tasks row.
-			gwModels, _ := json.Marshal([]AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}})
+			modelsJSON, _ := json.Marshal([]AgentModel{{CLI: tc.cli, Model: tc.model}})
 			var jobID int64
 			if err := a.s.db.R.QueryRowContext(a.ctx, `SELECT coalesce(job_id, 0) FROM code_audits WHERE id = ?`, ra.id).Scan(&jobID); err != nil {
 				t.Fatal(err)
@@ -1790,16 +1796,19 @@ func TestPlanReviewCancelsQueuedOrStalledGatewaySiblingWhenReviewerWins(t *testi
 				t.Fatal("no runner job for primary audit")
 			}
 			nowMS := a.clockNow().UnixMilli()
-			if _, err := a.s.db.W.ExecContext(a.ctx, `UPDATE runner_jobs SET state = 'running', cli = ?, started_at = ? WHERE id = ?`, GatewayCLI, nowMS, jobID); err != nil {
+			if _, err := a.s.db.W.ExecContext(a.ctx, `UPDATE runner_jobs SET state = ?, cli = ?, started_at = ? WHERE id = ?`, tc.jobState, tc.cli, nowMS, jobID); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := a.s.db.W.ExecContext(a.ctx, `UPDATE code_audits SET purpose = ?, models = ?, slot = 0, status = ? WHERE id = ?`,
-				AuditReview, string(gwModels), AuditRunning, ra.id); err != nil {
+				AuditReview, string(modelsJSON), tc.auditState, ra.id); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := a.s.db.W.ExecContext(a.ctx, `INSERT INTO gateway_tasks(task_id, audit_id, job_id, model, status, created_at, polled_at) VALUES ('task_sib', ?, ?, 'audit', ?, ?, ?)`,
-				ra.id, jobID, tc.taskStatus, nowMS, nowMS); err != nil {
-				t.Fatal(err)
+			if tc.taskStatus != "" {
+				taskCreated := a.clockNow().Add(-tc.taskAge).UnixMilli()
+				if _, err := a.s.db.W.ExecContext(a.ctx, `INSERT INTO gateway_tasks(task_id, audit_id, job_id, model, status, created_at, polled_at) VALUES ('task_sib', ?, ?, 'audit', ?, ?, ?)`,
+					ra.id, jobID, tc.taskStatus, taskCreated, nowMS); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if tc.unreach {
 				a.s.gwHealth.notePollUnreachable(a.clockNow(), jobID, "task_sib", "502 Bad Gateway")
@@ -1822,17 +1831,17 @@ func TestPlanReviewCancelsQueuedOrStalledGatewaySiblingWhenReviewerWins(t *testi
 			if tc.wantCancel && gotStatus != AuditCancelled {
 				t.Fatalf("primary audit status = %q, want %q", gotStatus, AuditCancelled)
 			}
-			if !tc.wantCancel && gotStatus != AuditRunning {
-				t.Fatalf("healthy active primary audit status = %q, want %q", gotStatus, AuditRunning)
+			if !tc.wantCancel && gotStatus != tc.auditState {
+				t.Fatalf("preserved primary audit status = %q, want %q", gotStatus, tc.auditState)
 			}
 			gw.mu.Lock()
 			cancels := slices.Clone(gw.cancels)
 			gw.mu.Unlock()
-			if tc.wantCancel && !slices.Contains(cancels, "task_sib") {
+			if tc.wantCancel && tc.taskStatus != "" && !slices.Contains(cancels, "task_sib") {
 				t.Errorf("expected remote CancelTask for task_sib, got %v", cancels)
 			}
 			if !tc.wantCancel && len(cancels) != 0 {
-				t.Errorf("unexpected CancelTask for healthy active task: %v", cancels)
+				t.Errorf("unexpected CancelTask for preserved task: %v", cancels)
 			}
 		})
 	}

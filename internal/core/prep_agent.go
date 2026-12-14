@@ -297,7 +297,7 @@ func (s *Service) startPrepAgent(ctx context.Context, issueID, projectID int64, 
 	}
 	in := AgentJob{CLI: GatewayCLI, Model: prepAgentModel, Prompt: prepAgentPrompt(i.Key, i.Type, title, desc, comments, &b), Repo: repo.cloneURL(), Base: commit,
 		ReadOnly: true, Permission: AgentRead, JSONSchema: string(schema), GatewayPriority: prioritySurplus, GatewayPaid: "never", GatewayArm: prepAgentArm,
-		GatewayQueueMax: int64(gatewayQueueMax / time.Second)}
+		GatewayQueueMax: int64(GatewayQueueMax / time.Second)}
 	raw2, err := json.Marshal(in)
 	if err != nil {
 		return err

@@ -572,13 +572,10 @@ func TestCIDoctorGatewayAuditsAndAutoRecovery(t *testing.T) {
 	//  2. wedged running with no progress for 110m (recoverable)
 	//  3. healthy running for 45m with fresh poll (must NOT be recovered)
 	//  4. waiting in runner_jobs queue behind them
-	var audits []*CodeAudit
 	for range 4 {
-		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"gateway"}})
-		if err != nil {
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"gateway"}}); err != nil {
 			t.Fatal(err)
 		}
-		audits = append(audits, a)
 	}
 	ae.work()
 	c1 := ae.takeOn(box)
@@ -657,8 +654,123 @@ func TestCIDoctorGatewayAuditsAndAutoRecovery(t *testing.T) {
 	if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, c3.ID).Scan(&j3State); err != nil || j3State != "running" {
 		t.Errorf("healthy job %d state = %q, want running (%v)", c3.ID, j3State, err)
 	}
-	// Audit 1 (queued_too_long -> busy) should have been requeued cleanly by settleAudit.
-	if a1 := ae.audit(audits[0].ID); a1.Status != AuditQueued || a1.RetryAt == nil {
-		t.Errorf("recovered queued_too_long audit #1 = %s retry=%v, want queued with backoff", a1.Status, a1.RetryAt)
+	// Audit of c1 (queued_too_long -> busy) should have been requeued cleanly by settleAudit.
+	var c1AuditID int64
+	if err := ae.s.db.R.QueryRow(`SELECT source_id FROM runner_jobs WHERE id = ?`, c1.ID).Scan(&c1AuditID); err != nil {
+		t.Fatal(err)
 	}
+	if a1 := ae.audit(c1AuditID); a1.Status != AuditQueued || a1.RetryAt == nil {
+		t.Errorf("recovered queued_too_long audit #%d (job #%d) = %s retry=%v, want queued with backoff", c1AuditID, c1.ID, a1.Status, a1.RetryAt)
+	}
+}
+
+// Audit 4380.12 / 4380.17: boundary coverage for unreachable, silent-poll,
+// no-task recovery branches, warn-vs-problem doctor levels, and sustainedErrs.
+func TestCIDoctorGatewayAuditsBoundaryAndRecoveryBranches(t *testing.T) {
+	t.Run("warn level without waiting backlog and exact recovery boundaries", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		box := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+		})
+		now := ae.clockNow()
+		// 3 running jobs just BELOW recovery thresholds:
+		//  1. queued 24m (flagged >=20m, NOT recoverable <25m)
+		//  2. silent poll 14m (flagged >=5m, NOT recoverable <15m)
+		//  3. no task 44m (NOT flagged/recoverable <45m)
+		for range 3 {
+			if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"gateway"}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ae.work()
+		c1, c2, c3 := ae.takeOn(box), ae.takeOn(box), ae.takeOn(box)
+		v1, v2 := ae.startTask(c1.ID), ae.startTask(c2.ID)
+		if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'queued', created_at = ?, polled_at = ? WHERE task_id = ?`,
+			now.Add(-24*time.Minute).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), v1.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'running', created_at = ?, polled_at = ? WHERE task_id = ?`,
+			now.Add(-20*time.Minute).UnixMilli(), now.Add(-14*time.Minute).UnixMilli(), v2.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ae.s.db.W.Exec(`UPDATE runner_jobs SET started_at = ? WHERE id = ?`, now.Add(-44*time.Minute).UnixMilli(), c3.ID); err != nil {
+			t.Fatal(err)
+		}
+		// With 0 waiting backlog, doctor reports Level == "warn" (not "problem"), and CheckAudits recovers 0 jobs.
+		findings, err := ae.s.doctorGatewayAudits(ae.ctx, ae.admin, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(findings) != 1 || findings[0].Level != "warn" {
+			t.Fatalf("below recovery with no waiting: findings = %+v, want 1 warn", findings)
+		}
+		ae.s.CheckAudits(ae.ctx)
+		ae.work()
+		for _, jid := range []int64{c1.ID, c2.ID, c3.ID} {
+			var st string
+			if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, jid).Scan(&st); err != nil || st != "running" {
+				t.Fatalf("job %d prematurely recovered below boundary: state=%q (%v)", jid, st, err)
+			}
+		}
+		// Advance clock 2 minutes -> all 3 cross their recovery boundaries (26m queued, 16m silent poll, 46m no-task)!
+		ae.setClock(now.Add(2 * time.Minute))
+		ae.s.CheckAudits(ae.ctx)
+		ae.work()
+		for _, jid := range []int64{c1.ID, c2.ID, c3.ID} {
+			var st string
+			if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, jid).Scan(&st); err != nil || st != "failed" {
+				t.Fatalf("job %d not recovered past boundary: state=%q (%v)", jid, st, err)
+			}
+		}
+	})
+
+	t.Run("unreachable recovery and sustainedErrs problem path", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		capLog := &captureWarnHandler{}
+		ae.s.log = slog.New(capLog)
+		box := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+		})
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"gateway"}}); err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		c1 := ae.takeOn(box)
+		v1 := ae.startTask(c1.ID)
+		t0 := ae.clockNow()
+		// Record 5 unreachable polls starting at t0 -> triggers sustainedErrs.
+		for i := range gatewayWarnErrThreshold {
+			ae.s.gwHealth.notePollUnreachable(t0.Add(time.Duration(i)*time.Minute), c1.ID, v1.ID, "502 Bad Gateway")
+		}
+		// At t0+9m (< 10m unreachable recovery), doctor reports "problem" via sustainedErrs, job NOT yet recovered.
+		ae.setClock(t0.Add(9 * time.Minute))
+		findings, err := ae.s.doctorGatewayAudits(ae.ctx, ae.admin, ae.clockNow())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(findings) != 1 || findings[0].Level != "problem" || !strings.Contains(findings[0].Detail, "Gateway reachability:") {
+			t.Fatalf("sustainedErrs doctor findings = %+v", findings)
+		}
+		ae.s.CheckAudits(ae.ctx)
+		var st string
+		if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, c1.ID).Scan(&st); err != nil || st != "running" {
+			t.Fatalf("job prematurely recovered at 9m unreachable: %q", st)
+		}
+		// At t0+11m (>= 10m unreachable recovery), CheckAudits recovers job and logs sustained errors WARN.
+		ae.setClock(t0.Add(11 * time.Minute))
+		ae.s.gwHealth.notePollUnreachable(ae.clockNow(), c1.ID, v1.ID, "502 Bad Gateway")
+		ae.s.CheckAudits(ae.ctx)
+		ae.work()
+		if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, c1.ID).Scan(&st); err != nil || st != "failed" {
+			t.Fatalf("job not recovered at 11m unreachable: %q", st)
+		}
+		capLog.mu.Lock()
+		msgs := slices.Clone(capLog.msgs)
+		capLog.mu.Unlock()
+		if !slices.Contains(msgs, "gateway audit: sustained gateway errors") {
+			t.Errorf("expected WARN 'gateway audit: sustained gateway errors', got %v", msgs)
+		}
+	})
 }

@@ -56,23 +56,26 @@ var gatewayPollEvery = 10 * time.Second
 
 // gatewayPollMaxMisses, gatewayPollMinMisses and gatewayPollFailAfter bound
 // consecutive poll failures (HTTP 5xx such as 502, transport errors, or
-// status "unknown" with error_kind "unreachable"). gatewayPollWindow* add a
+// status "unknown" with error_kind "unreachable"). The 10-minute consecutive
+// window matches gatewayAdmitWait so normal Waypoint or gateway deploys still
+// recover cleanly (WP-2154, Audit #4380.2). gatewayPollWindow* add a
 // sliding-window cap so flapping reachability (where an occasional HTTP 200
 // resets the consecutive counter) cannot keep a wedged task alive indefinitely
-// (WP-2154, WP-2362).
-// gatewayDefaultQueueMax enforces a hard queued bound even if an older server
-// leaves GatewayQueueMax unset. gatewayRunStallMax bounds a running task with
-// zero progress (no token growth or model change) past 90m while preserving
-// slow single-turn models that only report tokens at attempt end.
+// (WP-2362).
+// gatewayDefaultQueueMax enforces a hard queued bound (matching
+// core.GatewayQueueMax) even if an older server leaves GatewayQueueMax unset.
+// gatewayRunStallMax bounds a running task with zero progress (no token growth
+// or model change) past 90m while preserving slow single-turn models that only
+// report tokens at attempt end.
 var (
-	gatewayPollMaxMisses       = 30
+	gatewayPollMaxMisses       = 60
 	gatewayPollMinMisses       = 3
-	gatewayPollFailAfter       = 5 * time.Minute
-	gatewayPollWindow          = 15 * time.Minute
-	gatewayPollWindowMaxMisses = 45
+	gatewayPollFailAfter       = 10 * time.Minute
+	gatewayPollWindow          = 20 * time.Minute
+	gatewayPollWindowMaxMisses = 75
 	gatewayPollWindowMinMisses = 6
-	gatewayPollWindowFailAfter = 8 * time.Minute
-	gatewayDefaultQueueMax     = 20 * time.Minute
+	gatewayPollWindowFailAfter = 12 * time.Minute
+	gatewayDefaultQueueMax     = core.GatewayQueueMax
 	gatewayRunStallMax         = core.GatewayRunStallMax
 )
 
@@ -438,6 +441,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 					if !p.leaveHandoffReady(run.job) {
 						return saveCheckpoint(view, sent, queuedSince, runningProgressAt, lastTokens, lastModel)
 					}
+					p.logf("Job #%d: gateway task %s failed fast as unreachable (%s)", run.id, view.ID, detail)
 					p.gatewayCancel(run)
 					return gave(view, "unreachable", "Couldn't ask Waypoint about gateway task %s (%s).", view.ID, detail)
 				}
@@ -461,6 +465,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 						if !p.leaveHandoffReady(run.job) {
 							return saveCheckpoint(view, sent, queuedSince, runningProgressAt, lastTokens, lastModel)
 						}
+						p.logf("Job #%d: gateway task %s failed fast as unreachable (%s)", run.id, view.ID, detail)
 						p.gatewayCancel(run)
 						return gave(view, "unreachable", "The gateway stayed unreachable for task %s (%s).", view.ID, detail)
 					}
@@ -495,6 +500,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 					if !p.leaveHandoffReady(run.job) {
 						return saveCheckpoint(view, sent, queuedSince, runningProgressAt, lastTokens, lastModel)
 					}
+					p.logf("Job #%d: gateway task %s cancelled as stalled after %s with no progress", run.id, view.ID, waited.Round(time.Second))
 					p.gatewayCancel(run)
 					return gave(view, "stalled", "The audit stayed running at the gateway for %s with no progress (%d tokens in, %d out) and was stopped.", waited.Round(time.Second), view.InputTokens, view.OutputTokens)
 				}
@@ -507,6 +513,7 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 					if !p.leaveHandoffReady(run.job) {
 						return saveCheckpoint(view, sent, queuedSince, runningProgressAt, lastTokens, lastModel)
 					}
+					p.logf("Job #%d: gateway task %s cancelled after staying queued for %s", run.id, view.ID, waited.Round(time.Second))
 					p.gatewayCancel(run)
 					return gave(view, "queued_too_long", "The audit stayed queued at the gateway for %s without starting and was stopped, so Waypoint can go on to another model.", waited.Round(time.Second))
 				}

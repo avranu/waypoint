@@ -291,9 +291,9 @@ type AgentJob struct {
 	GatewayNoFeedback bool `json:"gateway_no_feedback,omitempty"`
 	// GatewayQueueMax, for such a job (seconds): how long its task may wait
 	// in the gateway's queue before the runner stops it and reports
-	// gateway_error queued_too_long. Waypoint sets it only on an audit with a
-	// local model to fall back to (localAuditFallback, WP-2101); 0: the task
-	// waits as long as the job has.
+	// gateway_error queued_too_long. Waypoint sets it on every gateway audit
+	// (GatewayQueueMax, WP-2101, WP-2362); when 0 (older servers), the runner
+	// enforces its own default (core.GatewayQueueMax).
 	GatewayQueueMax int64 `json:"gateway_queue_max,omitempty"`
 	// Helpers, for an audit: the Haiku checks the runner runs around its
 	// model in the same checkout (WP-1320, review_helpers.go); nil: none.

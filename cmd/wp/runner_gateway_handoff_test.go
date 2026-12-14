@@ -747,3 +747,43 @@ func TestSendTimeoutOverridesDefaultClient(t *testing.T) {
 		t.Fatalf("sendTimeout took %s; explicit 80ms timeout was ignored", elapsed)
 	}
 }
+
+// Audit 4380.18: resuming a checkpointed gateway job restores RunningProgressAt,
+// LastTokens, and LastModel so a runner restart does not reset the 90m stall timer.
+func TestGatewayCheckpointPreservesRunningStallClock(t *testing.T) {
+	quickGatewayPolls(t)
+	base := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+	running := gatewayTaskView{ID: "task_cp", Status: "running", Model: "vendor/m1", InputTokens: 500, OutputTokens: 100}
+	relay := &fakeRelay{polls: []any{running}}
+	relay.serve(t)
+
+	work := t.TempDir()
+	p := newTestProc(t)
+	// Checkpoint was saved 70m after progress; resume at t=80m, then advance 15m -> 95m >= 90m stall cap!
+	p.now = func() time.Time {
+		_, asked, _ := relay.counts()
+		return base.Add(80*time.Minute + time.Duration(asked)*15*time.Minute)
+	}
+	inRaw, _ := json.Marshal(agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200})
+	cp := gatewayCheckpoint{
+		Job:               claimedJob{ID: 7, Kind: "audit", Timeout: 15000, Input: inRaw},
+		Lane:              laneGateway,
+		WorkDir:           work,
+		Prompt:            "Audit it.",
+		Result:            map[string]any{"cli": gatewayCLI},
+		View:              running,
+		RunningProgressAt: base,
+		LastTokens:        600,
+		LastModel:         "vendor/m1",
+		StartedAt:         base,
+	}
+	run := newRun(15000 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	o := p.execResumedGatewayAudit(ctx, run, cp)
+	res, _ := o.Result.(map[string]any)
+	_, asked, cancels := relay.counts()
+	if o.State != "failed" || res["gateway_error"] != "stalled" || cancels != 1 || asked > 2 {
+		t.Fatalf("resumed checkpoint should inherit RunningProgressAt and stall promptly: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
+	}
+}

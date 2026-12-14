@@ -1452,12 +1452,8 @@ func (s *Service) auditLandingChance(ctx context.Context, a *CodeAudit, job *Run
 				if readFault(rerr) {
 					s.log.WarnContext(ctx, "gateway running failed", "audit", a.ID, "err", rerr)
 				}
-				gwState.limit = GatewayTasksInFlight
 			}
-			limit := gwState.limit
-			if limit <= 0 {
-				limit = GatewayTasksInFlight
-			}
+			limit := gwState.effectiveLimit()
 			_ = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs WHERE kind = ? AND source != ? AND cli = ? AND state = 'queued' AND id < ?`,
 				JobAudit, prepAgentSource, cli, job.ID).Scan(&ahead)
 			if gwState.active+ahead >= limit {

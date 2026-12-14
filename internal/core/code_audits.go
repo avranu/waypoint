@@ -1257,7 +1257,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			// unbounded queue wait lets wedged tasks sit for hours holding
 			// slots (WP-2362). Without a local fallback, queued_too_long maps
 			// to busy and requeues cleanly with backoff.
-			in.GatewayQueueMax = int64(gatewayQueueMax / time.Second)
+			in.GatewayQueueMax = int64(GatewayQueueMax / time.Second)
 		}
 		if m.CLI != GatewayCLI && a.Slot < len(a.chain)-1 {
 			now := s.now()
@@ -1576,6 +1576,9 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		if kind := anyString(j.Result["gateway_error"]); m.CLI == GatewayCLI && kind != "" {
 			if att.Outcome = gatewayOutcome(kind); att.Outcome == "unreadable" {
 				a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
+			}
+			if kind == gatewayStalled || kind == gatewayQueuedTooLong || kind == "unreachable" {
+				s.log.InfoContext(ctx, "gateway audit fast-failed", "audit", a.ID, "job", jobID, "task", anyString(j.Result["gateway_task"]), "kind", kind, "err", att.Error)
 			}
 		}
 		if att.Outcome == "spent" && m.CLI != "" && m.CLI != GatewayCLI && planUsageSpentError(j) {
