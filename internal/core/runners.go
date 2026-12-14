@@ -1160,6 +1160,11 @@ func (s *Service) frontRounds(ctx context.Context, r *Runner, lanes []string) ([
 // round's finished panel runs set in its input as it is claimed
 // (withPriorPanel), one read of the round's helper runs per such claim.
 func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, lanes []string) (*RunnerClaim, error) {
+	// A second pass runs only when every candidate was deferred inside the
+	// write transaction: claimable already filtered deferred audits, so that
+	// means a sibling's state changed between its read and the transaction. One
+	// retry re-reads claimable against the new state; a second deferral is a
+	// real one and the poll simply finds nothing this time (WP-2398).
 	for attempt := range 2 {
 		var ids []int64
 		var err error

@@ -590,7 +590,7 @@ func (s *Service) priorPanelQ(ctx context.Context, q queryer, auditID int64) []A
 // siblingPanelDeferWindow bounds how long a queued reviewer audit with a Haiku
 // panel defers claiming while a sibling audit of the same round is running its
 // own panel (and no prior panel runs have been recorded yet). Matches the
-// baseline panel stage budget (helperPanelBudget = 14m30s) and stays below
+// runner's baseline panel stage budget (14m30s, cmd/wp) and stays below
 // auditRunnerWait (20m) so passQueuedAudit never skips a deferred model.
 // Once this window elapses (from either the sibling's start or this job's
 // creation), the queued sibling claims with its full panel intact rather than
