@@ -302,7 +302,8 @@ func TestEvaluateTwoStageModesCooldownReplayAndReport(t *testing.T) {
 		t.Fatalf("replay failed: id=%v want %d calls=%d/%d err=%v", replay, run1.ID, dec.calls, callsBefore, err)
 	}
 
-	// 4. Different turn within 15m kind cooldown is suppressed (no second nudge).
+	// 4. Different turn within 15m kind cooldown is suppressed (no second nudge),
+	// without double-counting stage2_suppressed alongside stage2_confirmed.
 	env.now.Add(5 * 60 * 1000)
 	run2, err := env.store.Evaluate(ctx, EvalInput{
 		SessionID:        &sid,
@@ -311,8 +312,9 @@ func TestEvaluateTwoStageModesCooldownReplayAndReport(t *testing.T) {
 	if err != nil || run2 == nil {
 		t.Fatalf("Evaluate run2 err=%v", err)
 	}
-	if run2.Verdict != VerdictSuppressed || !run2.Stage2Suppressed {
-		t.Fatalf("expected cooldown suppression, got verdict=%q reason=%q", run2.Verdict, run2.Stage2SuppressionReason)
+	if run2.Verdict != VerdictSuppressed || run2.Stage2Suppressed || !run2.Stage2Confirmed || run2.Stage2SuppressionReason == "" {
+		t.Fatalf("expected cooldown suppression with mutually exclusive stage2 counts, got verdict=%q conf=%v sup=%v reason=%q",
+			run2.Verdict, run2.Stage2Confirmed, run2.Stage2Suppressed, run2.Stage2SuppressionReason)
 	}
 	if len(nudges.sent) != 1 {
 		t.Fatalf("cooldown leaked second nudge: %d", len(nudges.sent))
@@ -428,6 +430,80 @@ func TestServiceRBACRequiresDirectHumanAdmin(t *testing.T) {
 	}
 	if _, err := env.svc.PatchAlignmentSettings(ctx, humanAdmin, SettingsPatch{Mode: &mode}); err != nil {
 		t.Fatalf("human admin patch failed: %v", err)
+	}
+}
+
+func TestTopPredIgnoresHigherUncertainPredicate(t *testing.T) {
+	var seenTop string
+	dec := &fakeDecider{
+		answers: map[string]DecideAnswer{
+			KindRuleWaiver:  {Score: 0.95, Confidence: 0.5, Uncertain: true},  // higher score, but uncertain
+			KindInventedCap: {Score: 0.80, Confidence: 0.9, Uncertain: false}, // triggered
+		},
+	}
+	judge := &fakeJudge{
+		fn: func(in JudgeInput) (*JudgeResult, error) {
+			seenTop = in.TopPredicate.Kind
+			return &JudgeResult{Confirmed: true, Kind: in.TopPredicate.Kind, Confidence: 0.85, NudgeText: "Remove cap.", Model: "j1"}, nil
+		},
+	}
+	env := newTestEnv(t, Deps{Decider: dec, Judge: judge})
+	ctx := context.Background()
+	mode := ModeShadow
+	if _, err := env.store.PatchSettings(ctx, nil, SettingsPatch{Mode: &mode}); err != nil {
+		t.Fatal(err)
+	}
+	run, err := env.store.Evaluate(ctx, EvalInput{
+		AssistantMessage: "For brevity I capped it at the first 50 rows.",
+	})
+	if err != nil || run == nil {
+		t.Fatalf("Evaluate err=%v run=%v", err, run)
+	}
+	if seenTop != KindInventedCap || run.Kind != KindInventedCap {
+		t.Fatalf("uncertain predicate hijacked topPred: judge saw %q, run.Kind=%q, want %q", seenTop, run.Kind, KindInventedCap)
+	}
+}
+
+func TestEvaluateCrossSessionStepKeyAndDistinctEventAt(t *testing.T) {
+	dec := &fakeDecider{
+		answers: map[string]DecideAnswer{KindInventedCap: {Score: 0.9, Confidence: 0.9}},
+	}
+	judge := &fakeJudge{
+		res: &JudgeResult{Confirmed: true, Kind: KindInventedCap, Confidence: 0.9, NudgeText: "Remove cap.", Model: "j1"},
+	}
+	nudges := &fakeNudgeSink{}
+	env := newTestEnv(t, Deps{Decider: dec, Judge: judge, Nudges: nudges})
+	nudges.db = env.db
+	ctx := context.Background()
+	sid1 := env.seedSession(t)
+	var sid2 int64
+	if err := env.db.W.QueryRow(`INSERT INTO agent_sessions(user_id, machine, cli_id, started_at, last_seen_at) VALUES (1, 'm', 's-2', 1, 1) RETURNING id`).Scan(&sid2); err != nil {
+		t.Fatal(err)
+	}
+
+	mode := ModeNudge
+	if _, err := env.store.PatchSettings(ctx, nil, SettingsPatch{Mode: &mode}); err != nil {
+		t.Fatal(err)
+	}
+	const msg = "For brevity I capped it at the first 50 rows."
+	r1, err := env.store.Evaluate(ctx, EvalInput{SessionID: &sid1, EventAt: 1000, AssistantMessage: msg})
+	if err != nil || r1 == nil || r1.MessageID == nil {
+		t.Fatalf("session1 err=%v run=%+v", err, r1)
+	}
+	// Identical message and EventAt in a DIFFERENT session must get its own step_key and message_id.
+	r2, err := env.store.Evaluate(ctx, EvalInput{SessionID: &sid2, EventAt: 1000, AssistantMessage: msg})
+	if err != nil || r2 == nil || r2.MessageID == nil {
+		t.Fatalf("session2 err=%v run=%+v", err, r2)
+	}
+	if *r1.MessageID == *r2.MessageID {
+		t.Fatalf("cross-session step_key collision linked both runs to message_id=%d", *r1.MessageID)
+	}
+
+	// Same session, identical message, NEW EventAt after cooldown -> evaluated as a new turn!
+	env.now.Add(20 * 60 * 1000)
+	r3, err := env.store.Evaluate(ctx, EvalInput{SessionID: &sid1, EventAt: 2000, AssistantMessage: msg})
+	if err != nil || r3 == nil || r3.ID == r1.ID || r3.Verdict != VerdictNudged {
+		t.Fatalf("later turn with identical text was skipped or collapsed: r1=%d r3=%+v err=%v", r1.ID, r3, err)
 	}
 }
 

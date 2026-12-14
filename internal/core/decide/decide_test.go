@@ -35,17 +35,6 @@ type recorder struct {
 	paths  []string
 }
 
-func (r *recorder) keysOf(i int) []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	var ks []string
-	for k := range r.bodies[i]["questions"].(map[string]any) {
-		ks = append(ks, k)
-	}
-	slices.Sort(ks)
-	return ks
-}
-
 func (r *recorder) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()

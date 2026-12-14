@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"strings"
 	"sync"
@@ -39,6 +40,7 @@ const EvAlignmentEvaluate = "alignment.evaluate"
 const (
 	alignmentCallTimeout  = 25 * time.Second
 	alignmentJudgeTimeout = 35 * time.Second
+	alignmentDrillTimeout = 2 * time.Minute
 	alignmentMaxSlots     = 2
 	alignmentSemWait      = 2 * time.Second
 )
@@ -49,6 +51,7 @@ type alignmentEvalJob struct {
 	IssueID   *int64
 	ProjectID *int64
 	AgentID   string
+	EventAt   int64
 	Message   string
 	Citations []alignment.CitationCheck
 }
@@ -152,6 +155,33 @@ func (s *Service) alignmentFreeChain(ctx context.Context) ([]ChainModel, error) 
 	return nil, nil
 }
 
+// parseDecideEndpoint splits a configured WAYPOINT_DECIDE_URL into a base URL,
+// endpoint path, and whether it targets /v1/decisions (vs System One). Both
+// base URLs ("http://h:8080", "http://h:8080/v1") and full endpoint URLs
+// ("http://h:8080/systemone", "http://h:8080/v1/decisions") are accepted
+// without doubling the path.
+func parseDecideEndpoint(raw string) (baseURL, endpointPath string, isDecisionsV1 bool, err error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", "", false, err
+	}
+	trimmed := strings.TrimRight(u.Path, "/")
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.HasSuffix(lower, "/v1/decisions"):
+		u.Path = trimmed[:len(trimmed)-len("/v1/decisions")]
+		return u.String(), "/v1/decisions", true, nil
+	case strings.HasSuffix(lower, "/decisions"):
+		u.Path = trimmed[:len(trimmed)-len("/decisions")]
+		return u.String(), "/decisions", true, nil
+	case strings.HasSuffix(lower, "/systemone"):
+		u.Path = trimmed[:len(trimmed)-len("/systemone")]
+		return u.String(), "/systemone", false, nil
+	default:
+		return raw, "", false, nil
+	}
+}
+
 // configuredDecider returns the cached WAYPOINT_DECIDE_URL adapter (if set),
 // wrapped so every local/configured decision call records an ai_calls row.
 func (s *Service) configuredDecider() (decide.Decider, error) {
@@ -160,16 +190,17 @@ func (s *Service) configuredDecider() (decide.Decider, error) {
 		if raw == "" {
 			return
 		}
-		u, err := url.Parse(raw)
+		baseURL, endpointPath, isV1, err := parseDecideEndpoint(raw)
 		if err != nil {
 			s.decideErr = err
 			return
 		}
 		var d decide.Decider
-		if strings.Contains(strings.ToLower(u.Path), "/decisions") {
+		if isV1 {
 			d, err = decide.NewDecisionsV1Adapter(decide.DecisionsV1Config{
 				Name:            "decide-local",
-				BaseURL:         raw,
+				BaseURL:         baseURL,
+				Path:            endpointPath,
 				APIKey:          s.cfg.DecideToken,
 				Paid:            false,
 				FlattenCriteria: true,
@@ -180,7 +211,8 @@ func (s *Service) configuredDecider() (decide.Decider, error) {
 		} else {
 			d, err = decide.NewSystemOneAdapter(decide.SystemOneConfig{
 				Name:            "decide-local",
-				BaseURL:         raw,
+				BaseURL:         baseURL,
+				Path:            endpointPath,
 				APIKey:          s.cfg.DecideToken,
 				Paid:            false,
 				FlattenCriteria: true,
@@ -401,6 +433,9 @@ func (j *alignmentJudgeClient) Judge(ctx context.Context, in alignment.JudgeInpu
 	if err != nil {
 		return nil, err
 	}
+	if math.IsNaN(out.Confidence) || math.IsInf(out.Confidence, 0) || out.Confidence < 0 || out.Confidence > 1 {
+		return nil, fmt.Errorf("alignment judge returned invalid confidence %v", out.Confidence)
+	}
 	return &alignment.JudgeResult{
 		Confirmed:         out.Confirmed,
 		Suppressed:        out.Suppressed,
@@ -584,7 +619,8 @@ func (g *alignmentGrounder) LoadGrounding(ctx context.Context, sessionID int64, 
 		arows, err := g.s.db.R.QueryContext(ctx,
 			`SELECT title, body FROM design_notes
 			 WHERE kind = 'decision' AND status = 'active'
-			   AND (requested_issue_id = ? OR project_id = ?)
+			   AND (approved_at IS NOT NULL OR requested_by IS NOT NULL)
+			   AND (requested_issue_id = ? OR project_id = ? OR project_id IS NULL)
 			 ORDER BY CASE WHEN requested_issue_id = ? THEN 0 ELSE 1 END, id DESC LIMIT 20`,
 			reqIssue, projectID, reqIssue)
 		if err != nil {
@@ -672,8 +708,9 @@ func (n *alignmentNudgeSink) EnqueuePassive(ctx context.Context, sessionID int64
 	var msgID int64
 	err := n.s.write(ctx, nil, func(t *tx) error {
 		res, err := t.ExecContext(ctx,
-			`INSERT OR IGNORE INTO session_messages(session_id, body, step_key, created_by, created_at, passive, agent, automation_id)
-			 VALUES (?, ?, ?, NULL, ?, 1, '', NULL)`,
+			`INSERT INTO session_messages(session_id, body, step_key, created_by, created_at, passive, agent, automation_id)
+			 VALUES (?, ?, ?, NULL, ?, 1, '', NULL)
+			 ON CONFLICT(step_key) WHERE step_key != '' DO NOTHING`,
 			sessionID, body, stepKey, n.s.nowMS())
 		if err != nil {
 			return err
@@ -686,13 +723,15 @@ func (n *alignmentNudgeSink) EnqueuePassive(ctx context.Context, sessionID int64
 			msgID, err = res.LastInsertId()
 			return err
 		}
-		err = t.QueryRowContext(ctx, `SELECT id FROM session_messages WHERE step_key = ?`, stepKey).Scan(&msgID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		return err
+		return t.QueryRowContext(ctx, `SELECT id FROM session_messages WHERE session_id = ? AND step_key = ?`, sessionID, stepKey).Scan(&msgID)
 	})
-	return msgID, err
+	if err != nil {
+		return 0, err
+	}
+	if msgID == 0 {
+		return 0, errors.New("passive nudge was not persisted")
+	}
+	return msgID, nil
 }
 
 // emitAlignmentEval emits a private EvAlignmentEvaluate event for a Stop turn.
@@ -719,6 +758,7 @@ func (s *Service) emitAlignmentEval(t *tx, x *AgentSession, ev *HookEvent) {
 		IssueID:   issueID,
 		ProjectID: projectID,
 		AgentID:   ev.AgentID,
+		EventAt:   ev.At,
 		Message:   msg,
 		Citations: ev.Citations,
 	}
@@ -749,7 +789,7 @@ func (s *Service) onAlignmentEvaluate(ctx context.Context, e *Event) {
 		case s.alignmentSlots <- struct{}{}:
 			defer func() { <-s.alignmentSlots }()
 		case <-waitCtx.Done():
-			s.log.Warn("alignment evaluation skipped: concurrency slots busy", "session_id", job.SessionID)
+			s.log.WarnContext(waitCtx, "alignment evaluation skipped: concurrency slots busy", "session_id", job.SessionID)
 			return
 		}
 
@@ -763,6 +803,7 @@ func (s *Service) onAlignmentEvaluate(ctx context.Context, e *Event) {
 			ProjectID:        job.ProjectID,
 			TriggerEvent:     alignment.TriggerStop,
 			AgentID:          job.AgentID,
+			EventAt:          job.EventAt,
 			AssistantMessage: job.Message,
 			Citations:        job.Citations,
 		})
@@ -774,13 +815,19 @@ func (s *Service) onAlignmentEvaluate(ctx context.Context, e *Event) {
 
 // RunAlignmentDrill runs the stateless, read-only diagnostic drill under a
 // single-flight guard so concurrent requests receive a clean Conflict instead
-// of piling up duplicate model calls.
+// of piling up duplicate model calls. Authorization runs before acquiring the
+// lock so unauthorized callers cannot contend with or probe an active drill.
 func (s *Service) RunAlignmentDrill(ctx context.Context, actor *Actor) (*AlignmentDrillRun, error) {
+	if err := alignment.CanRunDrill(actor); err != nil {
+		return nil, err
+	}
 	if !s.alignmentDrillMu.TryLock() {
 		return nil, fmt.Errorf("an alignment drill is already running: %w", kernel.ErrConflict)
 	}
 	defer s.alignmentDrillMu.Unlock()
-	return s.alignmentService.RunAlignmentDrill(ctx, actor)
+	dctx, cancel := context.WithTimeout(ctx, alignmentDrillTimeout)
+	defer cancel()
+	return s.alignmentService.RunAlignmentDrill(dctx, actor)
 }
 
 // SetAlignmentDeps replaces the alignment store's dependencies; for tests.

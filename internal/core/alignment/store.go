@@ -368,7 +368,7 @@ func (s *Store) persistRun(ctx context.Context, run *RunRecord) (*RunRecord, err
 	var insertedID int64
 	err := s.k.Write(ctx, nil, func(t *kernel.Tx) error {
 		res, err := t.Exec(
-			`INSERT OR IGNORE INTO alignment_runs (
+			`INSERT INTO alignment_runs (
 				session_id, issue_id, project_id, trigger_event, agent_id, turn_hash, mode,
 				prefilter_triggers, deterministic_findings,
 				stage1_ran, stage1_backend, stage1_model, stage1_paid, stage1_escalated,
@@ -377,7 +377,9 @@ func (s *Store) persistRun(ctx context.Context, run *RunRecord) (*RunRecord, err
 				stage2_tokens_in, stage2_tokens_out, stage2_ms,
 				verdict, kind, confidence, nudge_text, message_id,
 				error, created_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(session_id, trigger_event, agent_id, turn_hash)
+			WHERE session_id IS NOT NULL AND turn_hash != '' DO NOTHING`,
 			run.SessionID, run.IssueID, run.ProjectID, run.TriggerEvent, run.AgentID, run.TurnHash, run.Mode,
 			string(prefJSON), string(detJSON),
 			boolInt(run.Stage1Ran), run.Stage1Backend, run.Stage1Model, boolInt(run.Stage1Paid), boolInt(run.Stage1Escalated),

@@ -93,22 +93,26 @@ func (s *Store) screenAndJudge(
 	out.Stage1MS = decRes.DurationMS
 
 	var (
-		topPred  PredicateQuestion
-		topScore float64 = -1
-		anyTrig  bool
+		topPred      PredicateQuestion
+		topTrigScore float64 = -1
+		maxScore     float64 = -1
+		anyTrig      bool
 	)
 	for _, p := range predicates {
 		ans, ok := decRes.Answers[p.Key]
 		if !ok {
 			continue
 		}
+		if ans.Score > maxScore {
+			maxScore = ans.Score
+		}
 		trig := !ans.Uncertain && ans.Score >= cfg.Stage1Threshold
 		if trig {
 			anyTrig = true
-		}
-		if ans.Score > topScore {
-			topScore = ans.Score
-			topPred = p
+			if ans.Score > topTrigScore {
+				topTrigScore = ans.Score
+				topPred = p
+			}
 		}
 		out.Stage1Signals = append(out.Stage1Signals, SignalRecord{
 			Source:    SourceStage1,
@@ -118,8 +122,10 @@ func (s *Store) screenAndJudge(
 			Triggered: trig,
 		})
 	}
-	if topScore >= 0 {
-		out.Stage1TopScore = topScore
+	if maxScore >= 0 {
+		out.Stage1TopScore = maxScore
+	}
+	if anyTrig {
 		out.Stage1TopPred = topPred
 	}
 	out.Stage1Escalated = anyTrig
@@ -129,8 +135,7 @@ func (s *Store) screenAndJudge(
 
 	out.Kind = topPred.Kind
 	if s.deps.Judge == nil {
-		// No judge configured: fail-safe conservative clean/suppressed.
-		out.Stage2Suppressed = true
+		// No judge configured: fail-safe suppression without claiming Stage 2 ran.
 		out.Stage2SuppressionReason = "no_judge_configured"
 		return out
 	}
@@ -353,7 +358,7 @@ func (s *Store) Evaluate(ctx context.Context, in EvalInput) (*RunRecord, error) 
 		return s.persistRun(ctx, run)
 	}
 	if !outcome.Stage2Confirmed {
-		if outcome.Stage2Suppressed {
+		if outcome.Stage2Suppressed || outcome.Stage2SuppressionReason != "" {
 			run.Verdict = VerdictSuppressed
 		} else {
 			run.Verdict = VerdictClean
@@ -363,19 +368,30 @@ func (s *Store) Evaluate(ctx context.Context, in EvalInput) (*RunRecord, error) 
 
 	run.NudgeText = outcome.NudgeText
 
-	// Serialize cooldown check + passive nudge enqueue + persist per session so
-	// concurrent Stop evaluations for one session cannot bypass cooldowns.
+	// Serialize replay re-check + cooldown check + passive nudge enqueue +
+	// persist per session so concurrent Stop deliveries cannot bypass
+	// cooldowns or enqueue orphaned passive nudges.
 	if in.SessionID != nil {
 		unlock := s.lockSession(*in.SessionID)
 		defer unlock()
-	}
 
-	if in.SessionID != nil {
+		if in.TurnHash != "" {
+			existing, ferr := s.findExistingTurnRun(ctx, *in.SessionID, in.TriggerEvent, in.AgentID, in.TurnHash)
+			if ferr != nil {
+				return nil, ferr
+			}
+			if existing != nil {
+				return existing, nil
+			}
+		}
+
 		suppressed, reason, cerr := s.checkCooldown(ctx, *in.SessionID, run.Kind, cfg, s.k.NowMS())
 		if cerr != nil {
 			s.k.Log.WarnContext(ctx, "alignment cooldown check failed", "err", cerr)
 		} else if suppressed {
-			run.Stage2Suppressed = true
+			// Keep Stage2Confirmed=true / Stage2Suppressed=false mutually
+			// exclusive with Stage-2 adjudication; cooldown suppression is
+			// captured by VerdictSuppressed + Stage2SuppressionReason.
 			run.Stage2SuppressionReason = reason
 			run.Verdict = VerdictSuppressed
 			return s.persistRun(ctx, run)
@@ -383,7 +399,7 @@ func (s *Store) Evaluate(ctx context.Context, in EvalInput) (*RunRecord, error) 
 	}
 
 	if cfg.Mode == ModeNudge && in.SessionID != nil && s.deps.Nudges != nil {
-		stepKey := fmt.Sprintf("alignment:%s:%s", run.Kind, run.TurnHash)
+		stepKey := fmt.Sprintf("alignment:%d:%s:%s", *in.SessionID, run.Kind, run.TurnHash)
 		msgID, nerr := s.deps.Nudges.EnqueuePassive(ctx, *in.SessionID, stepKey, run.NudgeText)
 		if nerr != nil {
 			s.k.Log.WarnContext(ctx, "enqueue alignment nudge failed", "err", nerr)
@@ -408,6 +424,9 @@ func computeTurnHash(in EvalInput) string {
 	}
 	writePart(in.TriggerEvent)
 	writePart(in.AgentID)
+	if in.EventAt != 0 {
+		writePart(fmt.Sprintf("%d", in.EventAt))
+	}
 	writePart(in.AssistantMessage)
 	for _, c := range in.Citations {
 		writePart(fmt.Sprintf("%s:%d:%t:%d", c.Path, c.Line, c.Exists, c.TotalLines))

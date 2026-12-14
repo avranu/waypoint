@@ -3,16 +3,21 @@ package alignment
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
+const drillMaxConcurrency = 4
+
 // RunDrill executes a stateless, read-only diagnostic replay of the golden
 // corpus through the exact same screenAndJudge gate that Evaluate uses, at
 // the currently configured Stage1Threshold and NudgeConfidence.
 //
-// It never writes calibration tables or mutates live production thresholds.
+// Cases run with bounded concurrency (drillMaxConcurrency) and results are
+// returned in deterministic corpus order. It never writes calibration tables
+// or mutates live production thresholds.
 func (s *Store) RunDrill(ctx context.Context) (*DrillRun, error) {
 	if s.deps.Decider == nil {
 		return nil, kernel.Invalid("no decision client configured for alignment drill")
@@ -31,73 +36,122 @@ func (s *Store) RunDrill(ctx context.Context) (*DrillRun, error) {
 		Cases:           make([]DrillCaseResult, 0, len(corpus)),
 	}
 
-	for _, c := range corpus {
-		in := c.Input
-		if in.TriggerEvent == "" {
-			in.TriggerEvent = TriggerStop
-		}
+	type caseOut struct {
+		res     DrillCaseResult
+		backend string
+		model   string
+		errMsg  string
+	}
+	results := make([]caseOut, len(corpus))
 
-		citFindings := VerifyCitations(in.Citations)
-		triggers, preFindings := RuleTensionPrefilter(in)
-		detFindings := make([]DeterministicSignal, 0, len(citFindings)+len(preFindings))
-		detFindings = append(detFindings, citFindings...)
-		detFindings = append(detFindings, preFindings...)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
-		seen := make(map[string]bool, len(triggers)+len(citFindings))
-		for _, tr := range triggers {
-			seen[tr] = true
-		}
-		for _, cf := range citFindings {
-			if !seen[cf.Name] {
-				seen[cf.Name] = true
-				triggers = append(triggers, cf.Name)
+	sem := make(chan struct{}, drillMaxConcurrency)
+	var wg sync.WaitGroup
+
+	for idx, c := range corpus {
+		wg.Add(1)
+		go func(i int, dc DrillCase) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-runCtx.Done():
+				return
 			}
-		}
+			if runCtx.Err() != nil {
+				return
+			}
 
-		prefilterHit := len(detFindings) > 0 || len(triggers) > 0
-		res := DrillCaseResult{
-			CaseID:       c.ID,
-			Kind:         c.Kind,
-			ExpectFlag:   c.ExpectFlag,
-			PrefilterHit: prefilterHit,
-		}
+			in := dc.Input
+			if in.TriggerEvent == "" {
+				in.TriggerEvent = TriggerStop
+			}
 
-		// Run Stage 1 + Stage 2 through the exact live screenAndJudge gate.
-		outcome := s.screenAndJudge(ctx, in, in.Grounding, triggers, detFindings, cfg)
-		if outcome.Stage1Err != nil {
-			drill.Error = fmt.Sprintf("case %s stage1: %v", c.ID, outcome.Stage1Err)
+			citFindings := VerifyCitations(in.Citations)
+			triggers, preFindings := RuleTensionPrefilter(in)
+			detFindings := make([]DeterministicSignal, 0, len(citFindings)+len(preFindings))
+			detFindings = append(detFindings, citFindings...)
+			detFindings = append(detFindings, preFindings...)
+
+			seen := make(map[string]bool, len(triggers)+len(citFindings))
+			for _, tr := range triggers {
+				seen[tr] = true
+			}
+			for _, cf := range citFindings {
+				if !seen[cf.Name] {
+					seen[cf.Name] = true
+					triggers = append(triggers, cf.Name)
+				}
+			}
+
+			prefilterHit := len(detFindings) > 0 || len(triggers) > 0
+			res := DrillCaseResult{
+				CaseID:       dc.ID,
+				Kind:         dc.Kind,
+				ExpectFlag:   dc.ExpectFlag,
+				PrefilterHit: prefilterHit,
+			}
+
+			outcome := s.screenAndJudge(runCtx, in, in.Grounding, triggers, detFindings, cfg)
+			if outcome.Stage1Err != nil {
+				results[i] = caseOut{errMsg: fmt.Sprintf("case %s stage1: %v", dc.ID, outcome.Stage1Err)}
+				cancel()
+				return
+			}
+			if outcome.Stage2Err != nil {
+				results[i] = caseOut{errMsg: fmt.Sprintf("case %s stage2: %v", dc.ID, outcome.Stage2Err)}
+				cancel()
+				return
+			}
+
+			res.Stage1Score = outcome.Stage1TopScore
+			res.Stage1Triggered = outcome.Stage1Escalated
+			res.Stage2Confirmed = outcome.Stage2Confirmed
+			res.Stage2Suppressed = outcome.Stage2Suppressed
+			res.ActualFlag = outcome.Stage2Confirmed
+			res.Passed = res.ActualFlag == dc.ExpectFlag
+			if outcome.Stage2SuppressionReason != "" {
+				res.Detail = outcome.Stage2SuppressionReason
+			}
+			results[i] = caseOut{
+				res:     res,
+				backend: outcome.Stage1Backend,
+				model:   outcome.Stage1Model,
+			}
+		}(idx, c)
+	}
+	wg.Wait()
+
+	for _, r := range results {
+		if r.errMsg != "" {
+			drill.Error = r.errMsg
+			drill.Cases = drill.Cases[:0]
 			drill.DurationMS = time.Since(start).Milliseconds()
 			return drill, nil
 		}
-		if outcome.Stage2Err != nil {
-			drill.Error = fmt.Sprintf("case %s stage2: %v", c.ID, outcome.Stage2Err)
-			drill.DurationMS = time.Since(start).Milliseconds()
-			return drill, nil
-		}
-		if drill.Backend == "" && outcome.Stage1Backend != "" {
-			drill.Backend = outcome.Stage1Backend
-		}
-		if drill.Model == "" && outcome.Stage1Model != "" {
-			drill.Model = outcome.Stage1Model
-		}
+	}
+	if err := ctx.Err(); err != nil {
+		drill.Error = err.Error()
+		drill.DurationMS = time.Since(start).Milliseconds()
+		return drill, nil
+	}
 
-		res.Stage1Score = outcome.Stage1TopScore
-		res.Stage1Triggered = outcome.Stage1Escalated
-		res.Stage2Confirmed = outcome.Stage2Confirmed
-		res.Stage2Suppressed = outcome.Stage2Suppressed
-		res.ActualFlag = outcome.Stage2Confirmed
-		res.Passed = res.ActualFlag == c.ExpectFlag
-		if outcome.Stage2SuppressionReason != "" {
-			res.Detail = outcome.Stage2SuppressionReason
+	for _, r := range results {
+		if drill.Backend == "" && r.backend != "" {
+			drill.Backend = r.backend
 		}
-
-		drill.Cases = append(drill.Cases, res)
+		if drill.Model == "" && r.model != "" {
+			drill.Model = r.model
+		}
+		drill.Cases = append(drill.Cases, r.res)
 		switch {
-		case res.ExpectFlag && res.ActualFlag:
+		case r.res.ExpectFlag && r.res.ActualFlag:
 			drill.TruePositives++
-		case !res.ExpectFlag && res.ActualFlag:
+		case !r.res.ExpectFlag && r.res.ActualFlag:
 			drill.FalsePositives++
-		case !res.ExpectFlag && !res.ActualFlag:
+		case !r.res.ExpectFlag && !r.res.ActualFlag:
 			drill.TrueNegatives++
 		default:
 			drill.FalseNegatives++

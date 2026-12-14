@@ -150,6 +150,11 @@ func TestAlignmentDrillSingleFlightConflict(t *testing.T) {
 	if _, err := e.s.RunAlignmentDrill(e.ctx, e.admin); !errors.Is(err, kernel.ErrConflict) {
 		t.Fatalf("concurrent drill err = %v, want ErrConflict", err)
 	}
+	// Unauthorized caller must still receive ErrForbidden, not ErrConflict, while a drill runs.
+	agentAdmin := &Actor{User: e.admin.User, Agent: "claude"}
+	if _, err := e.s.RunAlignmentDrill(e.ctx, agentAdmin); !errors.Is(err, kernel.ErrForbidden) {
+		t.Fatalf("unauthorized caller while drill running err = %v, want ErrForbidden", err)
+	}
 	close(release)
 	select {
 	case err := <-done:
@@ -158,6 +163,111 @@ func TestAlignmentDrillSingleFlightConflict(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("first drill timed out")
+	}
+}
+
+func TestConfiguredDeciderNormalizesFullEndpointPaths(t *testing.T) {
+	cases := []struct {
+		suffix   string
+		wantPath string
+	}{
+		{"", "/systemone"},
+		{"/systemone", "/systemone"},
+		{"/v1/decisions", "/v1/decisions"},
+		{"/decisions", "/decisions"},
+	}
+	for _, tc := range cases {
+		t.Run("suffix="+tc.suffix, func(t *testing.T) {
+			var gotPath string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.Path
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"model":   "local-m",
+					"answers": map[string]any{"q": map[string]any{"type": "noul", "noul": 0.2, "confidence": 0.9}},
+				})
+			}))
+			defer srv.Close()
+
+			e := newEnv(t)
+			e.s.cfg.DecideURL = srv.URL + tc.suffix
+			d, err := e.s.configuredDecider()
+			if err != nil || d == nil {
+				t.Fatalf("configuredDecider(%q) err=%v d=%v", tc.suffix, err, d)
+			}
+			_, err = (&alignmentDecisionClient{s: e.s}).Decide(e.ctx, "state", []alignment.PredicateQuestion{
+				{Key: "q", Kind: alignment.KindInventedCap, Question: "cap?"},
+			}, alignment.DecideOpts{})
+			if err != nil {
+				t.Fatalf("Decide(%q) err=%v", tc.suffix, err)
+			}
+			if gotPath != tc.wantPath {
+				t.Fatalf("DecideURL suffix %q requested %q, want %q", tc.suffix, gotPath, tc.wantPath)
+			}
+		})
+	}
+}
+
+func TestAlignmentGroundingExcludesUnapprovedAgentADRsAndRejectsBadConfidence(t *testing.T) {
+	e := newEnv(t)
+	ctx := e.ctx
+	pname := "GroundProj"
+	proj, err := e.s.CreateProject(ctx, e.admin, ProjectInput{Name: &pname})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := e.s.nowMS()
+	// 1. Approved project ADR (must be included)
+	if _, err := e.s.db.W.ExecContext(ctx,
+		`INSERT INTO design_notes(project_id, kind, status, title, body, approved_at, created_at, updated_at)
+		 VALUES (?, 'decision', 'active', 'Approved ADR', 'Always test.', ?, ?, ?)`,
+		proj.ID, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Approved global ADR (must be included)
+	if _, err := e.s.db.W.ExecContext(ctx,
+		`INSERT INTO design_notes(project_id, kind, status, title, body, approved_at, created_at, updated_at)
+		 VALUES (NULL, 'decision', 'active', 'Global ADR', 'Keep raw data.', ?, ?, ?)`,
+		now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	// 3. Unapproved agent-proposed ADR (MUST be excluded)
+	if _, err := e.s.db.W.ExecContext(ctx,
+		`INSERT INTO design_notes(project_id, kind, status, title, body, created_at, updated_at)
+		 VALUES (?, 'decision', 'active', 'Rogue Agent Proposal', 'Cap everything at 50.', ?, ?)`,
+		proj.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	iss, err := e.s.CreateIssue(ctx, e.admin, IssueInput{Project: proj.Key, Title: "Test issue", Description: "Do work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issID := iss.ID
+
+	g, err := (&alignmentGrounder{s: e.s}).LoadGrounding(ctx, 0, &issID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.LinkedADRs) != 2 {
+		t.Fatalf("expected 2 approved ADRs (project + global), got %d: %v", len(g.LinkedADRs), g.LinkedADRs)
+	}
+	for _, adr := range g.LinkedADRs {
+		if adr == "Rogue Agent Proposal: Cap everything at 50." {
+			t.Fatal("unapproved agent-proposed ADR leaked into authoritative grounding")
+		}
+	}
+
+	// Out-of-range judge confidence must be rejected rather than stored/nudged.
+	provName, provKind, provURL := "local-ollama", "ollama", "http://127.0.0.1:11434"
+	prov, err := e.s.CreateAIProvider(ctx, e.admin, AIProviderInput{Name: &provName, Kind: &provKind, BaseURL: &provURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.SetAITask(ctx, e.admin, "alignment", prov.ID, "qwen3:8b", nil); err != nil {
+		t.Fatal(err)
+	}
+	e.s.LLM = &fakeLLM{answer: `{"confirmed":true,"suppressed":false,"suppression_reason":"","kind":"invented_cap","confidence":85,"nudge_text":"Fix."}`}
+	if _, err := (&alignmentJudgeClient{s: e.s}).Judge(ctx, alignment.JudgeInput{TriggerEvent: alignment.TriggerStop}); err == nil {
+		t.Fatal("expected error for out-of-range judge confidence 85, got nil")
 	}
 }
 

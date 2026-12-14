@@ -188,11 +188,14 @@ type Deps struct {
 
 // EvalInput is the input to Evaluate for one Stop turn.
 type EvalInput struct {
-	SessionID        *int64
-	IssueID          *int64
-	ProjectID        *int64
-	TriggerEvent     string
-	AgentID          string
+	SessionID    *int64
+	IssueID      *int64
+	ProjectID    *int64
+	TriggerEvent string
+	AgentID      string
+	// EventAt is the hook event's timestamp (ms), giving each distinct Stop
+	// turn its own turn_hash while keeping retries of the same event idempotent.
+	EventAt          int64
 	TurnHash         string
 	AssistantMessage string
 	Citations        []CitationCheck
@@ -375,17 +378,17 @@ type Report struct {
 
 // DrillCaseResult records one golden diagnostic case outcome.
 type DrillCaseResult struct {
-	CaseID          string  `json:"case_id"`
-	Kind            string  `json:"kind"`
-	ExpectFlag      bool    `json:"expect_flag"`
-	PrefilterHit    bool    `json:"prefilter_hit"`
-	Stage1Score     float64 `json:"stage1_score"`
-	Stage1Triggered bool    `json:"stage1_triggered"`
-	Stage2Confirmed bool    `json:"stage2_confirmed"`
-	Stage2Suppressed bool   `json:"stage2_suppressed"`
-	ActualFlag      bool    `json:"actual_flag"`
-	Passed          bool    `json:"passed"`
-	Detail          string  `json:"detail,omitempty"`
+	CaseID           string  `json:"case_id"`
+	Kind             string  `json:"kind"`
+	ExpectFlag       bool    `json:"expect_flag"`
+	PrefilterHit     bool    `json:"prefilter_hit"`
+	Stage1Score      float64 `json:"stage1_score"`
+	Stage1Triggered  bool    `json:"stage1_triggered"`
+	Stage2Confirmed  bool    `json:"stage2_confirmed"`
+	Stage2Suppressed bool    `json:"stage2_suppressed"`
+	ActualFlag       bool    `json:"actual_flag"`
+	Passed           bool    `json:"passed"`
+	Detail           string  `json:"detail,omitempty"`
 }
 
 // DrillRun is the result of a read-only diagnostic drill against the configured

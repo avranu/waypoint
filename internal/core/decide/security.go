@@ -159,6 +159,19 @@ type ipResolver interface {
 }
 
 func safeDialContext(resolver ipResolver, dialer *net.Dialer, allowLoopback, loopbackOnly bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if dialer == nil {
+		dialer = &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	}
+	return safeDialContextWith(resolver, dialer.DialContext, allowLoopback, loopbackOnly)
+}
+
+func safeDialContextWith(resolver ipResolver, dialFn func(context.Context, string, string) (net.Conn, error), allowLoopback, loopbackOnly bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	if dialFn == nil {
+		dialFn = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	}
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -220,7 +233,7 @@ func safeDialContext(resolver ipResolver, dialer *net.Dialer, allowLoopback, loo
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			conn, dialErr := dialFn(ctx, network, net.JoinHostPort(ip.String(), port))
 			if dialErr == nil {
 				return conn, nil
 			}
@@ -282,7 +295,13 @@ func NewSafeHTTPClient(base *http.Client, baseURL *url.URL, bearerToken string, 
 	if base != nil {
 		c = *base
 		if base.Transport != nil {
-			rt = base.Transport
+			if tr, ok := base.Transport.(*http.Transport); ok {
+				cl := tr.Clone()
+				cl.DialContext = safeDialContextWith(net.DefaultResolver, cl.DialContext, allowLoopback, loopbackOnly)
+				rt = cl
+			} else {
+				rt = base.Transport
+			}
 		} else {
 			rt = newSafeTransport(allowLoopback, loopbackOnly, net.DefaultResolver)
 		}

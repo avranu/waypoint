@@ -91,10 +91,15 @@ func (s *Service) PatchAlignmentSettings(ctx context.Context, actor *kernel.Acto
 	return &cfg, nil
 }
 
+// CanRunDrill reports whether actor is allowed to run a diagnostic alignment drill.
+func CanRunDrill(actor *kernel.Actor) error {
+	return canManageAlignment(actor, "running an alignment drill")
+}
+
 // RunAlignmentDrill runs a read-only diagnostic drill against the current
 // configured thresholds (direct human admins only, since it makes model calls).
 func (s *Service) RunAlignmentDrill(ctx context.Context, actor *kernel.Actor) (*DrillRun, error) {
-	if err := canManageAlignment(actor, "running an alignment drill"); err != nil {
+	if err := CanRunDrill(actor); err != nil {
 		return nil, err
 	}
 	return s.st.RunDrill(ctx)

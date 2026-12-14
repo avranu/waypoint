@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
 )
@@ -38,7 +40,7 @@ and derived repeat rates, record human feedback, and run read-only diagnostic dr
 			run:      cmdUsageAlignment,
 		},
 		{
-			name: "settings",
+			name:     "settings",
 			summary:  "show current behavioral alignment settings (admins)",
 			examples: []string{"wp alignment settings"},
 			run:      cmdAlignmentSettings,
@@ -50,7 +52,7 @@ and derived repeat rates, record human feedback, and run read-only diagnostic dr
 			run:      cmdAlignmentSet,
 		},
 		{
-			name: "drill",
+			name:     "drill",
 			summary:  "run a read-only diagnostic drill against the 12 golden cases (direct human admins)",
 			examples: []string{"wp alignment drill"},
 			run:      cmdAlignmentDrill,
@@ -168,8 +170,13 @@ func alignmentReportText(r *core.AlignmentReport) string {
 }
 
 func cmdAlignmentSettings(c *cli, args []string) error {
-	if len(args) > 0 {
-		return c.usage("unexpected %q", joinArgs(args))
+	fs := c.flags()
+	pos, err := c.parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) > 0 {
+		return c.usage("unexpected %q", joinArgs(pos))
 	}
 	raw, err := c.call("GET", "/api/v1/ai/alignment/settings", nil)
 	if err != nil {
@@ -262,10 +269,15 @@ func cmdAlignmentSet(c *cli, args []string) error {
 }
 
 func cmdAlignmentDrill(c *cli, args []string) error {
-	if len(args) > 0 {
-		return c.usage("unexpected %q", joinArgs(args))
+	fs := c.flags()
+	pos, err := c.parse(fs, args)
+	if err != nil {
+		return err
 	}
-	raw, err := c.call("POST", "/api/v1/ai/alignment-drill", nil)
+	if len(pos) > 0 {
+		return c.usage("unexpected %q", joinArgs(pos))
+	}
+	raw, err := c.sendTimeout(context.Background(), 150*time.Second, "POST", "/api/v1/ai/alignment-drill", "", nil)
 	if err != nil {
 		return err
 	}
