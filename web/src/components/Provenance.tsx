@@ -2,13 +2,14 @@ import { Fragment } from 'react'
 import { Link } from '@tanstack/react-router'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import clsx from 'clsx'
-import { Bot, Check, GitFork, ShieldAlert } from 'lucide-react'
+import { Bot, Check, GitFork, MessageSquareQuote, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { api, enc, qs } from '@/lib/api'
 import { agentLabel } from '@/lib/agents'
+import { dateTime, relativeTime } from '@/lib/format'
 import { invalidateProject } from '@/lib/queries'
 import { Badge } from '@/components/ui/misc'
 import { toastError } from '@/components/ui/toast'
-import type { Lineage, ProvenanceRisk, UserRef } from '@/lib/types'
+import type { HumanPrompt, Lineage, ProvenanceRisk, UserRef } from '@/lib/types'
 
 export type ReviewType = 'issue' | 'comment' | 'close' | 'page' | 'glossary'
 
@@ -166,6 +167,7 @@ const riskFactor: Record<string, string> = {
   no_task: 'no task asked for it',
   no_goal: 'traces to no goal',
   loose_goal: 'loosely tied to a goal',
+  human_prompt: 'backed by a verified human prompt',
 }
 
 /**
@@ -245,5 +247,105 @@ export function LineageNote({ lineage, className }: { lineage?: Lineage; classNa
       ))}
       <span>· depth {lineage.depth}</span>
     </p>
+  )
+}
+
+/**
+ * Server-verified interactive human prompt captured from the calling session
+ * when an agent wrote an item or comment (WP-2352).
+ */
+export function HumanPromptNote({
+  prompt,
+  defaultOpen = false,
+  compact = false,
+  className,
+}: {
+  prompt?: HumanPrompt
+  defaultOpen?: boolean
+  compact?: boolean
+  className?: string
+}) {
+  if (!prompt) return null
+  const asker = prompt.by?.display_name || prompt.by?.username || 'a person'
+  const preview = prompt.text?.trim()
+    ? prompt.text
+        .trim()
+        .replace(/\s+/g, ' ')
+        .slice(0, compact ? 90 : 120)
+    : ''
+  const truncated = !!(
+    prompt.text && prompt.text.trim().replace(/\s+/g, ' ').length > preview.length
+  )
+
+  return (
+    <details
+      open={defaultOpen || undefined}
+      className={clsx(
+        'group min-w-0 rounded-md border border-line bg-panel/60 text-xs',
+        compact ? 'px-2.5 py-1.5' : 'px-3 py-2',
+        className,
+      )}
+      data-testid="human-prompt-note"
+    >
+      <summary className="flex min-w-0 cursor-pointer list-none flex-wrap items-center gap-x-1.5 gap-y-1 text-muted hover:text-fg">
+        <span className="inline-flex shrink-0 items-center gap-1 font-medium text-ok">
+          <ShieldCheck className="size-3.5 shrink-0" aria-hidden />
+          Verified human prompt
+        </span>
+        <span aria-hidden className="text-subtle">
+          ·
+        </span>
+        <span className="inline-flex min-w-0 items-center gap-1">
+          <MessageSquareQuote className="size-3 shrink-0 text-subtle" aria-hidden />
+          <span>by {asker}</span>
+        </span>
+        {prompt.session_id > 0 && (
+          <>
+            <span aria-hidden className="text-subtle">
+              ·
+            </span>
+            <Link
+              to="/agents/sessions/$id"
+              params={{ id: String(prompt.session_id) }}
+              className="shrink-0 hover:underline"
+              onClick={(e) => e.stopPropagation()}
+            >
+              session #{prompt.session_id}
+            </Link>
+          </>
+        )}
+        <span className="shrink-0 text-subtle" title={dateTime(prompt.at)}>
+          {relativeTime(prompt.at)}
+        </span>
+        {preview && (
+          <span className="min-w-0 truncate text-subtle group-open:hidden">
+            “{preview}
+            {truncated ? '…' : ''}”
+          </span>
+        )}
+      </summary>
+      <div className="mt-2 space-y-1.5">
+        {prompt.text_hidden || !prompt.text ? (
+          <p className="italic text-subtle">
+            The prompt's text is shown to the person who typed it, admins and the project's editors.
+          </p>
+        ) : (
+          <blockquote
+            className="max-h-64 overflow-auto whitespace-pre-wrap break-words border-l-2 border-line pl-3 text-[13px] text-fg"
+            data-testid="human-prompt-text"
+          >
+            {prompt.text}
+          </blockquote>
+        )}
+        <p className="text-[11px] text-subtle">
+          Recorded verbatim on the server from the interactive session
+          {prompt.harness ? ` (${prompt.harness})` : ''}
+          {prompt.truncated && prompt.original_len
+            ? ` (truncated from ${prompt.original_len.toLocaleString()} chars)`
+            : ''}
+          . The agent’s written text still requires human review.
+        </p>
+      </div>
+    </details>
   )
 }

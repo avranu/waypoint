@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"git.jmann.me/claude/waypoint/internal/core/alignment"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -232,6 +233,9 @@ type HookEvent struct {
 	// DropsID names one report of Drops (random, at most 64 characters), so
 	// one the client sent again after a lost reply is counted once.
 	DropsID string `json:"drops_id,omitempty"`
+	// Citations carries stateless local file:line verification checks extracted
+	// from the Stop message against the git workspace (WP-2277).
+	Citations []alignment.CitationCheck `json:"citations,omitempty"`
 
 	quiet   bool
 	typed   string
@@ -1616,9 +1620,9 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		if initT3 != "" {
 			initPane = ""
 		}
-		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, started_at, last_seen_at, kind, task_keys, started_server, started_wp, t3_thread_id, tmux_pane)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			actor.ID(), machine, ev.SessionID, cmp(ev.CLI, "claude"), agentLabel(actor, ev.CLI), at, at, kind, keys, s.cfg.Version, actor.ClientVersion, initT3, initPane)
+		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, started_at, last_seen_at, kind, task_keys, started_server, started_wp, spawned_by, t3_thread_id, tmux_pane)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			actor.ID(), machine, ev.SessionID, cmp(ev.CLI, "claude"), agentLabel(actor, ev.CLI), at, at, kind, keys, s.cfg.Version, actor.ClientVersion, strings.TrimSpace(ev.SpawnedBy), initT3, initPane)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1630,6 +1634,9 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		return nil, false, err
 	}
 	sets, args := []string{"last_seen_at = max(last_seen_at, ?)"}, []any{at}
+	if sp := strings.TrimSpace(ev.SpawnedBy); sp != "" {
+		sets, args = append(sets, "spawned_by = CASE WHEN spawned_by = '' THEN ? ELSE spawned_by END"), append(args, sp)
+	}
 	tid := cleanT3ThreadID(ev.T3ThreadID)
 	pane := cleanTmuxPane(ev.TmuxPane)
 	if tid != "" {
@@ -1924,7 +1931,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 			}
 			return s.warmKept(ctx, t, x, at)
 		}
-		if err := s.warmPromptStarted(ctx, t, x, ev, at); err != nil {
+		if err := s.warmPromptStarted(ctx, t, actor, x, ev, at); err != nil {
 			return err
 		}
 		sets, args := []string{}, []any{}
@@ -2016,7 +2023,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		if err := s.recordWorkState(ctx, t, x, ev, at); err != nil {
 			return err
 		}
-		sets, args := []string{}, []any{}
+		sets, args := []string{"active_human_prompt_id = NULL"}, []any{}
 		if m := strings.TrimSpace(ev.LastMessage); m != "" && !ev.quiet {
 			sets, args = append(sets, "last_update = ?"), append(args, excerpt(m, 2000))
 		}
@@ -2026,11 +2033,9 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		if ev.ContextTokens > 0 {
 			sets, args = append(sets, "context_tokens = ?"), append(args, ev.ContextTokens)
 		}
-		if len(sets) > 0 {
-			// #nosec G202 -- fixed column assignments; values are bound
-			if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET `+strings.Join(sets, ", ")+` WHERE id = ?`, append(args, x.ID)...); err != nil {
-				return err
-			}
+		// #nosec G202 -- fixed column assignments; values are bound
+		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET `+strings.Join(sets, ", ")+` WHERE id = ?`, append(args, x.ID)...); err != nil {
+			return err
 		}
 		if ev.quiet {
 			return setState(SessionIdle, "")
@@ -2066,6 +2071,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 				return err
 			}
 		}
+		s.emitAlignmentEval(t, x, ev)
 		return setState(SessionIdle, "")
 	case "SubagentStart", "SubagentStop":
 		if err := s.sessionTimeline(ctx, t, x.ID, at, "subagent", "", 0, "", "", strings.ToLower(strings.TrimPrefix(ev.Event, "Subagent"))+" "+ev.AgentType, x.projectID,
@@ -2088,7 +2094,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 				return err
 			}
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET state = 'ended', wait_reason = '', ended_at = ? WHERE id = ?`, at, x.ID); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET state = 'ended', wait_reason = '', ended_at = ?, active_human_prompt_id = NULL WHERE id = ?`, at, x.ID); err != nil {
 			return err
 		}
 		if err := s.sessionTimeline(ctx, t, x.ID, at, "ended", "", 0, "", "", ev.EndReason, x.projectID, nil); err != nil {

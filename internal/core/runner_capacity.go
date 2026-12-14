@@ -34,8 +34,9 @@ import (
 // to hours for the gateway's agent while the machine does nothing for it.
 // In the light lane two of them held its slots for hours while the machine
 // sat calm and other audits queued, so they have GatewayLaneSlots of their
-// own that the governor never holds; how many run at once across every
-// runner is the gateway's to bound (GatewayTasksInFlight). A runner whose
+// own that the governor never holds; active concurrency across every runner is
+// dynamically gated from the gateway's reported limit (defaulting to
+// GatewayTasksInFlight) and HTTP 429/503 backpressure (WP-2005, WP-2362). A runner whose
 // wp has no gateway lane takes them in the light lane.
 //
 // A runner with FeatureLightLane (WP-1943) runs light jobs in LightLaneSlots

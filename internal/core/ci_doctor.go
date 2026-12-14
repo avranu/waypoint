@@ -662,7 +662,15 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 		t.step(s, ctx, "audits", "the stranded pre-PR audits", bud.Audits, func(c context.Context) error {
 			var err error
 			auditFindings, err = s.doctorStrandedAudits(c, actor, now)
-			return err
+			if err != nil {
+				return err
+			}
+			gwFindings, gerr := s.doctorGatewayAudits(c, actor, now)
+			if gerr != nil {
+				return gerr
+			}
+			auditFindings = append(auditFindings, gwFindings...)
+			return nil
 		})
 		t.step(s, ctx, "churn", "pull requests in review churn", bud.Churn, func(c context.Context) error {
 			var err error

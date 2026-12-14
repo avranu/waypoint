@@ -257,7 +257,8 @@ func (s *Service) auditProgress(ctx context.Context, auditID int64, alt string, 
 	case a.status == AuditQueued && a.retryAt.Valid && a.retryAt.Int64 > now:
 		return append(lines, fmt.Sprintf("  %s: every model was busy; it tries again in %s.", name, ShortDuration(time.Duration(a.retryAt.Int64-now)*time.Millisecond))), 0
 	case !hasJob || j.state == "queued":
-		var ahead, running int
+		var ahead int
+		var gwState gatewaySlotStats
 		since := a.created
 		if hasJob {
 			since = j.created
@@ -280,7 +281,7 @@ func (s *Service) auditProgress(ctx context.Context, auditID int64, alt string, 
 			}
 			if j.cli == GatewayCLI {
 				var rerr error
-				running, rerr = s.gatewayRunning(ctx)
+				gwState, rerr = s.gatewaySlotState(ctx)
 				if rerr != nil {
 					if readFault(rerr) {
 						s.log.WarnContext(ctx, "gateway running failed", "audit", auditID, "err", rerr)
@@ -289,16 +290,23 @@ func (s *Service) auditProgress(ctx context.Context, auditID int64, alt string, 
 			}
 		}
 		line := fmt.Sprintf("  %s: queued %s ago", name, ago(since))
+		limit := gwState.effectiveLimit()
 		if j.cli == GatewayCLI {
-			line += fmt.Sprintf("; the gateway runs %d of Waypoint's audits at once, %d running now, %d queued ahead of it", GatewayTasksInFlight, running, ahead)
+			line += fmt.Sprintf("; the gateway runs %d of Waypoint's audits at once, %d running now, %d queued ahead of it", limit, gwState.active, ahead)
+			if nonActive := gwState.queuedAtGateway + gwState.unreachable; nonActive > 0 {
+				line += fmt.Sprintf(" (%d queued or unreachable at the gateway)", nonActive)
+			}
+			if gwState.backpressure {
+				line += fmt.Sprintf("; gateway backpressure (%s) until %s", cmp(gwState.backpressureKind, "busy"), gwState.backpressureUntil.UTC().Format("15:04 UTC"))
+			}
 		} else if hasJob {
 			line += fmt.Sprintf(", %d audits queued ahead of it", ahead)
 		}
 		lines = append(lines, line+".")
 		lines = append(lines, "  Audits like it: "+runs.String()+".")
 		wait := time.Duration(0)
-		if j.cli == GatewayCLI && running+ahead >= GatewayTasksInFlight && runs.n > 0 {
-			wait = time.Duration((ahead+1+GatewayTasksInFlight-1)/GatewayTasksInFlight) * runs.p50
+		if j.cli == GatewayCLI && gwState.active+ahead >= limit && runs.n > 0 {
+			wait = time.Duration((ahead+1+limit-1)/limit) * runs.p50
 		}
 		return lines, wait + runs.p50
 	case j.state == "running":
@@ -340,13 +348,16 @@ func (s *Service) gatewayTaskLine(ctx context.Context, jobID, now int64) string 
 	}
 	line += fmt.Sprintf("; %s tokens in, %s out", kTokens(in), kTokens(out))
 	switch {
-	case grew > 0:
+	case grew > 0 && in+out > 0:
 		line += ", last grew " + ago(grew) + " ago"
 	case in+out == 0:
 		line += " (none reported yet)"
 	}
 	if polled > 0 {
 		line += "; the runner last asked " + ago(polled) + " ago"
+	}
+	if since, errMsg, n, unreach := s.gwHealth.jobUnreachable(msTime(now), jobID); unreach {
+		line += fmt.Sprintf("; gateway unreachable for %s (%d errors: %s)", ago(since.UnixMilli()), n, cmp(errMsg, "no details"))
 	}
 	return line + "."
 }
