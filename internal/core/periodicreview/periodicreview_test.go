@@ -155,6 +155,39 @@ func TestNormalizeConfigDefaultsAndMerging(t *testing.T) {
 	}
 }
 
+// A weekly schedule sent without a weekday gets the default (Monday), not
+// Sunday, which is what a zero weekday means.
+func TestNormalizeConfigOmittedWeekday(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want int
+	}{
+		{`{"weekly": {"enabled": true, "at": "09:00"}}`, int(time.Monday)},
+		{`{"weekly": {"enabled": true, "at": "09:00", "weekday": null}}`, int(time.Monday)},
+		{`{"weekly": {"enabled": true, "at": "09:00", "weekday": 0}}`, int(time.Sunday)},
+		{`{"weekly": {"enabled": true, "at": "09:00", "weekday": 5}}`, int(time.Friday)},
+	} {
+		var cfg Config
+		if err := json.Unmarshal([]byte(tc.body), &cfg); err != nil {
+			t.Fatalf("%s: %v", tc.body, err)
+		}
+		norm, err := NormalizeConfig(cfg)
+		if err != nil {
+			t.Fatalf("%s: NormalizeConfig: %v", tc.body, err)
+		}
+		if norm.Weekly.Weekday != tc.want {
+			t.Errorf("%s: weekday = %d, want %d", tc.body, norm.Weekly.Weekday, tc.want)
+		}
+	}
+	var cfg Config
+	if err := json.Unmarshal([]byte(`{"daily": {"enabled": true, "at": "07:00"}}`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if norm, err := NormalizeConfig(cfg); err != nil || norm.Daily.Weekday != 0 {
+		t.Errorf("daily schedule without a weekday: weekday %d err %v, want 0", norm.Daily.Weekday, err)
+	}
+}
+
 func TestNormalizeConfigValidationErrors(t *testing.T) {
 	base := func() Config { return DefaultConfig() }
 

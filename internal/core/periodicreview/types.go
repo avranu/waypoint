@@ -6,7 +6,9 @@
 package periodicreview
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -133,10 +135,26 @@ type CheckConfig struct {
 type CadenceSchedule struct {
 	Enabled          bool   `json:"enabled"`
 	At               string `json:"at"`
-	Weekday          int    `json:"weekday"`
+	Weekday          int    `json:"weekday"` // 0 (Sunday) to 6; omitted: Monday
 	MonthDay         int    `json:"month_day,omitempty"`
 	ExtraPrompt      string `json:"extra_prompt,omitempty"`
 	WakeOnlyOnChange bool   `json:"wake_only_on_change,omitempty"`
+}
+
+// weekdayUnset marks a schedule decoded without a weekday, which 0 can't:
+// that is Sunday.
+const weekdayUnset = math.MinInt
+
+// UnmarshalJSON tells an omitted (or null) weekday from Sunday, so
+// NormalizeConfig gives it the default weekday instead.
+func (c *CadenceSchedule) UnmarshalJSON(b []byte) error {
+	type plain CadenceSchedule
+	p := plain{Weekday: weekdayUnset}
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	*c = CadenceSchedule(p)
+	return nil
 }
 
 // Config stores the per-project periodic review configuration.
@@ -404,6 +422,12 @@ func normalizeSchedule(cadence string, in CadenceSchedule, defaultAt string) (Ca
 		return CadenceSchedule{}, fmt.Errorf("%s.extra_prompt exceeds %d characters", cadence, maxExtraPromptLen)
 	}
 
+	if out.Weekday == weekdayUnset {
+		out.Weekday = 0
+		if cadence == CadenceWeekly {
+			out.Weekday = int(time.Monday)
+		}
+	}
 	if cadence == CadenceWeekly {
 		if out.Weekday < 0 || out.Weekday > 6 {
 			return CadenceSchedule{}, fmt.Errorf("weekly.weekday %d: must be between 0 (Sunday) and 6 (Saturday)", out.Weekday)
