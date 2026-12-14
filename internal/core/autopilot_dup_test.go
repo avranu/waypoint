@@ -902,9 +902,11 @@ func TestOldSessionOnStartBranchDoesNotBind(t *testing.T) {
 // TestUnrecognisedKickoffSessionBindsAndTakesItsTask covers audit 4427.1: the
 // start's own session, whose first prompt Waypoint didn't recognise as the
 // kickoff (its typed_prompts record lapsed, or T3 wrapped it in a way the
-// unwrap doesn't know) and so counts as typed by a person, is still tied to
-// the start by its branch and worktree. The hook binds it, the sweep binds
-// it when the hook couldn't, and its own wp next KEY takes its task.
+// unwrap doesn't know) and so counts as typed by a person, is still the
+// start's: it runs in the T3 thread the runner started for it
+// (startSessionHostSQL), on the start's branch and in its worktree. The hook
+// binds it, the sweep binds it when the hook couldn't, and its own wp next
+// KEY takes its task.
 func TestUnrecognisedKickoffSessionBindsAndTakesItsTask(t *testing.T) {
 	kickoff := "Waypoint started this session for the task. Continue where you left off."
 	typedAt := func(a *apEnv, session int64) sql.NullInt64 {
@@ -931,11 +933,12 @@ func TestUnrecognisedKickoffSessionBindsAndTakesItsTask(t *testing.T) {
 		next, st := t3StartStep(a, "autopilot-app-2", "/work/wt-app-2")
 		a.tick(time.Minute)
 		res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{
-			hook("box", "t3-unrec", "SessionStart", func(h *HookEvent) { h.Source = "startup" }),
+			hook("box", "t3-unrec", "SessionStart", func(h *HookEvent) { h.Source = "startup"; h.T3ThreadID = "thr_abc" }),
 			hook("box", "t3-unrec", "UserPromptSubmit", func(h *HookEvent) {
 				h.Branch = "autopilot-app-2"
 				h.Cwd = "/work/wt-app-2"
 				h.Prompt = kickoff
+				h.T3ThreadID = "thr_abc"
 			}),
 		})
 		if err != nil {
@@ -954,10 +957,11 @@ func TestUnrecognisedKickoffSessionBindsAndTakesItsTask(t *testing.T) {
 		// Its prompt came with no branch or cwd, so the hook had nothing to
 		// bind by; a later tool call reports where it runs.
 		res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{
-			hook("box", "t3-unrec", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = kickoff }),
+			hook("box", "t3-unrec", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = kickoff; h.T3ThreadID = "thr_abc" }),
 			hook("box", "t3-unrec", "PostToolUse", func(h *HookEvent) {
 				h.Branch = "autopilot-app-2"
 				h.Cwd = "/work/wt-app-2"
+				h.T3ThreadID = "thr_abc"
 			}),
 		})
 		if err != nil {
@@ -971,4 +975,136 @@ func TestUnrecognisedKickoffSessionBindsAndTakesItsTask(t *testing.T) {
 		}
 		check(t, a, next, st, res.Session)
 	})
+}
+
+// TestPersonSessionInStartWorktreeDoesNotBind covers audit 4451.1 (4346.2's
+// point again): a person's own session in an unbound start's worktree or on
+// its branch never becomes autopilot's. Not one whose first prompt is the
+// person's and that reports no T3 thread, nor one in another T3 thread even
+// before anyone types; not through the hook, the minute sweep, an explicit
+// wp next KEY or the start's liveness; and not through the job's own bind
+// when it finishes (ownStartFinished's same-worktree fallback).
+func TestPersonSessionInStartWorktreeDoesNotBind(t *testing.T) {
+	a := newSweepEnv(t)
+	next, st := t3StartStep(a, "autopilot-app-2", "/work/wt-app-2")
+	bound := func() sql.NullInt64 {
+		var b sql.NullInt64
+		_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&b)
+		return b
+	}
+	sweep := func() {
+		t.Helper()
+		if err := a.s.bindOwnSessions(a.ctx, a.admin.User.ID, a.p.ID, a.clockNow().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	live := func() bool {
+		t.Helper()
+		var open bool
+		if err := a.s.db.R.QueryRow(liveStartSessionSQL, liveStartSessionArgs(st.id, a.clockNow().Add(-sessionEndedAfter).UnixMilli())...).Scan(&open); err != nil {
+			t.Fatal(err)
+		}
+		return open
+	}
+	a.tick(time.Minute)
+
+	// The audit's case: a new session whose first prompt is a person's, on
+	// the start's branch and in its worktree, with no T3 thread.
+	person, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "person-1", "UserPromptSubmit", func(h *HookEvent) {
+		h.Branch = "autopilot-app-2"
+		h.Cwd = "/work/wt-app-2"
+		h.Prompt = "what is on this branch?"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := bound(); b.Valid {
+		t.Fatalf("hook bound session %d on a person's prompt", b.Int64)
+	}
+	sweep()
+	if b := bound(); b.Valid {
+		t.Fatalf("sweep bound the person's session %d", b.Int64)
+	}
+	if live() {
+		t.Fatal("the person's session keeps the unbound start live")
+	}
+	personActor := *a.ag
+	personActor.Session = person.Session
+	if _, err := a.s.AgentTake(a.ctx, &personActor, next.Key, ""); err == nil {
+		t.Fatalf("the person's session %d took %s by being in its worktree", person.Session, next.Key)
+	}
+
+	// A person opens their own T3 thread on the start's worktree: not
+	// autopilot's thread, so not its session, typed into or not.
+	mine, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "person-t3", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.Branch = "autopilot-app-2"
+		h.Cwd = "/work/wt-app-2"
+		h.T3ThreadID = "thr_mine"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := bound(); b.Valid {
+		t.Fatalf("hook bound session %d in another T3 thread", b.Int64)
+	}
+	sweep()
+	if b := bound(); b.Valid {
+		t.Fatalf("sweep bound session %d in another T3 thread (person's T3 %d)", b.Int64, mine.Session)
+	}
+	if live() {
+		t.Fatal("a session in another T3 thread keeps the unbound start live")
+	}
+
+	// The start's own session, in autopilot's thread, still binds and holds it.
+	own, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-own", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.Branch = "autopilot-app-2"
+		h.Cwd = "/work/wt-app-2"
+		h.T3ThreadID = "thr_abc"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := bound(); !b.Valid || b.Int64 != own.Session {
+		t.Fatalf("next_session = %v, want the start's own session %d", b, own.Session)
+	}
+}
+
+// TestT3StartFinishDoesNotBindPersonSessionInWorktree: when a T3 start's job
+// finishes before its session has reported its thread, ownStartFinished
+// falls back to an open session in the start's worktree on the runner's
+// machine with no thread. A session there that a person has typed into is
+// theirs (audit 4451.1), so the fallback leaves it alone.
+func TestT3StartFinishDoesNotBindPersonSessionInWorktree(t *testing.T) {
+	a := newSweepEnv(t)
+	next := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "T3 Task", Agent: "claude"})
+	a.tick(time.Minute)
+	st := a.ownStep()
+	if _, err := a.s.AgentTake(a.ctx, prestartActor(a, st), next.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(time.Minute)
+	person, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "person-1", "UserPromptSubmit", func(h *HookEvent) {
+		h.Cwd = "/work/wt-app-2"
+		h.Prompt = "what is in this worktree?"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runner int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM runners WHERE name = 'box'`).Scan(&runner); err != nil {
+		t.Fatal(err)
+	}
+	st = a.ownStep()
+	a.s.ownStartFinished(a.ctx, st, &RunnerJob{ID: st.jobID.Int64, State: "done", RunnerID: &runner}, AutopilotJobResult{
+		Outcome: "started", Via: "t3", Branch: "autopilot-app-2", T3ThreadID: "thr_abc", Worktree: "/work/wt-app-2",
+	}, a.clockNow().UnixMilli())
+	var b sql.NullInt64
+	var thread string
+	_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&b)
+	_ = a.s.db.R.QueryRow(`SELECT t3_thread_id FROM agent_sessions WHERE id = ?`, person.Session).Scan(&thread)
+	if b.Valid || thread != "" {
+		t.Fatalf("the finished start took the person's session %d (next_session %v, its thread %q)", person.Session, b, thread)
+	}
 }

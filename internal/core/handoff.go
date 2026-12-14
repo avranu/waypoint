@@ -697,25 +697,35 @@ func clearActiveDispatchForRunTx(ctx context.Context, q interface {
 // startSessionFitSQL is the one rule for whether session x may be the session
 // autopilot launched for the unbound start autopilot_steps (WP-2334, PR #777):
 // the same person's, still open, started for this dispatch (not before it,
-// within t3BindClockSkew), not about another task, and not already bound to
-// another step. Every path that binds a session to a start, lets a session
-// adopt one, or counts a session as holding one uses it: the hook bind
+// within t3BindClockSkew), not about another task, not already bound to
+// another step, and autopilot's rather than a person's (startSessionHostSQL).
+// Every path that binds a session to a start, lets a session adopt one, or
+// counts a session as holding one uses it: the hook bind
 // (bindSessionToStepTx), an explicit wp next KEY
 // (activeDispatchAllowsExplicitTake), the minute sweep (bindT3*SQL) and an
 // unbound start's liveness (liveStartSessionSQL), so they cannot drift apart.
-// Each adds what identifies the start: its kickoff, or its branch or worktree
-// (startSessionBy*). Args: skewMS.
-//
-// Whether a person has typed into x (typed_at) is not part of it: an
-// autopilot kickoff that wasn't recognised as one (its record lapsed, its
-// wrapper changed) counts as typed, and so does a person answering in
-// autopilot's own thread, yet both are the start's session. What identifies
-// it is where and when it began: the start's own branch (one worktree at a
-// time can have it checked out) or worktree, after the start.
+// Each adds what ties the session to the start: its kickoff, or its branch or
+// worktree (startSessionBy*). Args: skewMS.
 const startSessionFitSQL = `x.user_id = autopilot_steps.user_id AND x.ended_at IS NULL
 			  AND x.started_at >= autopilot_steps.created_at - ?
 			  AND (x.issue_id IS NULL OR x.issue_id = autopilot_steps.next_issue)
-			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id AND other.id != autopilot_steps.id)`
+			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id AND other.id != autopilot_steps.id)
+			  AND ` + startSessionHostSQL
+
+// startSessionHostSQL: whose session x is, by the one thing autopilot itself
+// made for it, the T3 thread the runner started it in (next_thread_id, which
+// the session's hooks report as t3_thread_id). A session in that thread is
+// the start's even if it counts as typed: a kickoff Waypoint didn't recognise
+// (its record lapsed, T3 wrapped it differently) or a person answering in
+// autopilot's own thread (PR #777 audit 4427.1). A session in another T3
+// thread is not, even untyped: a person opened it, if only to look. Where
+// the thread can't settle it (not reported yet, or a host that doesn't
+// report one), a session a person has typed into is theirs (typed_at,
+// WP-644; audits 4346.2, 4451.1): a person's own session in the start's
+// worktree or on its branch never becomes autopilot's.
+const startSessionHostSQL = `(CASE WHEN autopilot_steps.next_thread_id != '' AND x.t3_thread_id != ''
+			    THEN x.t3_thread_id = autopilot_steps.next_thread_id
+			    ELSE x.typed_at IS NULL END)`
 
 // What ties session x to the start autopilot_steps: the branch it began on
 // (start_branch, kept when it checks out another), the branch it is on now
@@ -728,8 +738,9 @@ const (
 
 // startSessionMatchSQL: x is tied to the start by its branch or worktree. A
 // start that has recorded neither (still starting, or an older runner) has
-// no such evidence, so any session fits it that no person has typed into.
-const startSessionMatchSQL = `((autopilot_steps.next_branch = '' AND autopilot_steps.next_worktree = '' AND x.typed_at IS NULL)
+// no such evidence, so any session fits it that startSessionFitSQL lets
+// through (with no thread recorded either, one no person has typed into).
+const startSessionMatchSQL = `((autopilot_steps.next_branch = '' AND autopilot_steps.next_worktree = '')
 			  OR (` + startSessionByStartBranch + `) OR (` + startSessionByBranch + `) OR (` + startSessionByWorktree + `))`
 
 // liveStartSessionSQL: an unbound start has a session the sweep would bind
@@ -825,8 +836,10 @@ func (s *Service) activeDispatchAllowsExplicitTake(ctx context.Context, q querye
 // its autopilot step (by explicit stepID from typed_prompts, or by matching
 // next_branch / next_worktree on an unbound active step under the same
 // startSessionFitSQL rule the sweep uses), along with its open prestart run and
-// session issue_id.
-func (s *Service) bindSessionToStepTx(ctx context.Context, t *tx, x *AgentSession, stepID int64, now int64) error {
+// session issue_id. A prompt a person typed (personPrompt) sets typed_at only
+// after this, so it binds by branch or worktree only in the start's own T3
+// thread (startSessionHostSQL); anywhere else the session is the person's.
+func (s *Service) bindSessionToStepTx(ctx context.Context, t *tx, x *AgentSession, stepID int64, personPrompt bool, now int64) error {
 	if x == nil || x.ID == 0 || x.userID == 0 {
 		return nil
 	}
@@ -840,25 +853,31 @@ func (s *Service) bindSessionToStepTx(ctx context.Context, t *tx, x *AgentSessio
 		}
 	}
 	skew := t3BindClockSkew.Milliseconds()
+	thread := ""
+	if personPrompt {
+		thread = x.T3ThreadID
+	}
+	tie := !personPrompt || thread != ""
 	byStart := func(col, val string) error {
 		err := t.QueryRowContext(ctx, `SELECT autopilot_steps.id, coalesce(autopilot_steps.next_issue, 0) FROM autopilot_steps JOIN agent_sessions x ON x.id = ?
 			WHERE autopilot_steps.user_id = ? AND autopilot_steps.session_id IS NULL AND autopilot_steps.state IN (?, ?) AND autopilot_steps.next_session IS NULL
 			  AND autopilot_steps.`+col+` = ? AND autopilot_steps.next_issue IS NOT NULL
 			  AND autopilot_steps.created_at <= ?
+			  AND (? = '' OR autopilot_steps.next_thread_id = ?)
 			  AND `+startSessionFitSQL+`
 			ORDER BY autopilot_steps.id DESC LIMIT 1`,
-			x.ID, x.userID, StepStarting, StepStarted, val, now+skew, skew).Scan(&matchedStep, &matchedIssue)
+			x.ID, x.userID, StepStarting, StepStarted, val, now+skew, thread, thread, skew).Scan(&matchedStep, &matchedIssue)
 		if err == sql.ErrNoRows {
 			return nil
 		}
 		return err
 	}
-	if matchedStep == 0 && x.Branch != "" {
+	if matchedStep == 0 && tie && x.Branch != "" {
 		if err := byStart("next_branch", x.Branch); err != nil {
 			return err
 		}
 	}
-	if matchedStep == 0 && x.Cwd != "" {
+	if matchedStep == 0 && tie && x.Cwd != "" {
 		if err := byStart("next_worktree", x.Cwd); err != nil {
 			return err
 		}

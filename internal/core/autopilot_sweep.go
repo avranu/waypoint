@@ -501,10 +501,12 @@ func (s *Service) ownStartFinished(ctx context.Context, st *stepRow, job *Runner
 							s.log.WarnContext(ctx, "autopilot: the machine of a T3 start", "step", st.id, "err", err)
 						}
 					}
-					// A session already in another T3 thread is not this one.
+					// A session already in another T3 thread is not this one,
+					// nor is one with no thread a person typed into (it is
+					// theirs: startSessionHostSQL).
 					if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
 						WHERE user_id = ? AND started_at >= (SELECT created_at FROM autopilot_steps WHERE id = ?)
-						  AND (t3_thread_id = ? OR (t3_thread_id = '' AND ? != '' AND ? != '' AND cwd = ? AND machine = ?))
+						  AND (t3_thread_id = ? OR (t3_thread_id = '' AND typed_at IS NULL AND ? != '' AND ? != '' AND cwd = ? AND machine = ?))
 						ORDER BY (t3_thread_id = ?) DESC, id DESC LIMIT 1`,
 						st.userID, st.id, tid, wt, mach, wt, mach, tid).Scan(&next); err != nil && !errors.Is(err, sql.ErrNoRows) {
 						s.log.WarnContext(ctx, "autopilot: the session of a T3 start", "step", st.id, "err", err)
