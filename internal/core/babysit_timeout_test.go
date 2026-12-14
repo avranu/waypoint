@@ -118,7 +118,7 @@ func TestBabysitTimedOutRoundTellsTheNext(t *testing.T) {
 	if r := b.Rounds[0]; r.Pushed || !strings.Contains(r.Outcome, "It had committed nothing.") {
 		t.Fatalf("round 1 = %+v", r)
 	}
-	if len(be.jobs()) != 2 || b.Rounds[1].Model != escalateModel {
+	if len(be.jobs()) != 2 || !b.Rounds[1].Strong {
 		t.Fatalf("no stronger round after the timeout: %+v", b)
 	}
 	in := be.jobInput(b.JobID)

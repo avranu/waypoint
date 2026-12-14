@@ -50,7 +50,13 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		}
 		return true
 	}
-	until, known := s.limitLifts(ctx, b.ownerID, msg)
+	var jobCLI string
+	if cliErr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(cli, '') FROM runner_jobs WHERE id = ?`, jobID).Scan(&jobCLI); cliErr != nil {
+		s.log.WarnContext(ctx, "babysit limit: read runner job cli", "job", jobID, "err", cliErr)
+	}
+	// Only a Claude Code round's limit is the owner's Claude quota: an
+	// Antigravity (assessor) round's isn't read off it (WP-2394).
+	until, known := s.limitLifts(ctx, b.ownerID, msg, jobCLI == "claude")
 	tries := b.limitTries
 	if !known {
 		if tries >= limitTries {
@@ -69,10 +75,6 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		return true
 	}
 	s.log.Info("babysit round hit a usage limit; not counted", "babysit", b.ID, "round", r.N, "job", jobID, "until", until, "err", excerpt(msg, 200))
-	var jobCLI string
-	if cliErr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(cli, '') FROM runner_jobs WHERE id = ?`, jobID).Scan(&jobCLI); cliErr != nil {
-		s.log.WarnContext(ctx, "babysit limit: read runner job cli", "job", jobID, "err", cliErr)
-	}
 	if jobCLI == "claude" {
 		var prRepo, prBranch string
 		if prErr := s.db.R.QueryRowContext(ctx, `SELECT repo, head_ref FROM pull_requests WHERE id = ?`, b.PRID).Scan(&prRepo, &prBranch); prErr != nil {
@@ -109,15 +111,19 @@ func restoreStreaks(b *Babysit, r BabysitRound) {
 }
 
 // limitLifts is when the owner's limit lifts: as the error said, else the
-// reset of a quota window their status line last read as full, else in
+// reset of a quota window their status line last read as full (a Claude Code
+// round's limit only), else in
 // limitRetry, which reports known false.
-func (s *Service) limitLifts(ctx context.Context, uid int64, msg string) (time.Time, bool) {
+func (s *Service) limitLifts(ctx context.Context, uid int64, msg string, claude bool) (time.Time, bool) {
 	now := s.now()
 	if t, ok := limitResetIn(msg, now); ok && t.Sub(now) <= 8*24*time.Hour {
 		return t, true
 	}
 	var until time.Time
 	for _, sp := range quotaSpans {
+		if !claude {
+			break
+		}
 		l, err := s.currentQuota(ctx, uid, sp.span, now)
 		if err != nil {
 			s.log.WarnContext(ctx, "read the quota", "user", uid, "err", err)

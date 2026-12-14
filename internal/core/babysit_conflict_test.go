@@ -19,7 +19,7 @@ func TestBabysitConflictAfterRoundOnSameHead(t *testing.T) {
 	be.ci("7777777aaaa", CheckFailed)
 	be.finish(be.babysit().JobID, false)
 	b := be.babysit()
-	if b.State != BabysitWorking || b.Round != 2 || b.Rounds[1].Model != escalateModel || b.Rounds[0].Conflict {
+	if b.State != BabysitWorking || b.Round != 2 || !b.Rounds[1].Strong || b.Rounds[0].Conflict {
 		t.Fatalf("after a round with nothing pushed: %+v", b)
 	}
 	be.finish(b.JobID, false)

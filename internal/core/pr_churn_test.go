@@ -312,7 +312,7 @@ func TestPRChurnBabysitEscalatesDirectlyToAssessor(t *testing.T) {
 		t.Fatalf("expected 1 round dispatched, got %d", len(b.Rounds))
 	}
 	r := b.Rounds[0]
-	if !r.Assessor || r.Model != escalateModel || r.Effort != assessorEffort {
+	if !r.Assessor || r.Model != assessorModel || r.Effort != assessorEffort {
 		t.Fatalf("expected direct escalation to high-effort Assessor on round 1, got assessor=%v model=%q effort=%q", r.Assessor, r.Model, r.Effort)
 	}
 	in := be.jobInput(b.JobID)
@@ -735,7 +735,7 @@ func TestPRChurnBabysitStepDispatchesAssessorWithGreenCIAndLateComment(t *testin
 				t.Fatalf("expected BabysitWorking, got state=%q wait=%q", b.State, b.Wait)
 			}
 			last := b.Rounds[len(b.Rounds)-1]
-			if !last.Assessor || last.Model != escalateModel || last.Effort != assessorEffort {
+			if !last.Assessor || last.Model != assessorModel || last.Effort != assessorEffort {
 				t.Fatalf("expected high-effort Assessor round, got assessor=%v model=%q effort=%q", last.Assessor, last.Model, last.Effort)
 			}
 			if !slices.Contains(last.Comments, lateRef) {

@@ -75,6 +75,7 @@ type babysitView struct {
 			WorkClass string   `json:"work_class"`
 			Model     string   `json:"model"`
 			Assessor  bool     `json:"assessor"`
+			Strong    bool     `json:"strong"`
 			Parked    string   `json:"parked"`
 			RestUntil string   `json:"rest_until"`
 			Reply     string   `json:"reply"`
@@ -127,6 +128,8 @@ func (v *babysitView) text(n int) string {
 		switch {
 		case r.Assessor:
 			fmt.Fprintf(&s, " (assessor, %s)", r.Model)
+		case r.Strong:
+			fmt.Fprintf(&s, " (strong, %s)", r.Model)
 		case r.Model != "":
 			fmt.Fprintf(&s, " (%s)", r.Model)
 		}
@@ -635,7 +638,7 @@ func (st *roundStats) classText() string {
 		b.WriteString("\n")
 	}
 	if st.Rounds > 0 {
-		fmt.Fprintf(&b, "Stronger model: %d rounds (%.0f%%); assessor: %d (%.0f%%); parked for a person after %d; rested, nobody asked, after %d.\n",
+		fmt.Fprintf(&b, "Strong rung: %d rounds (%.0f%%); assessor: %d (%.0f%%); parked for a person after %d; rested, nobody asked, after %d.\n",
 			st.Strong, 100*float64(st.Strong)/float64(st.Rounds), st.Assessor, 100*float64(st.Assessor)/float64(st.Rounds), st.Parked, st.Rested)
 	}
 	if st.Classed == 0 {

@@ -69,7 +69,7 @@ func TestBabysitRoundFaultIsNotCounted(t *testing.T) {
 		be.runnerOnline()
 		be.step()
 		b = be.babysit()
-		if n := len(be.jobs()); n != i+2 || b.Round != 1 || b.JobID == 0 || b.Rounds[0].Model == escalateModel {
+		if n := len(be.jobs()); n != i+2 || b.Round != 1 || b.JobID == 0 || b.Rounds[0].Strong {
 			t.Fatalf("fault %d: after the wait %d jobs, round %d, model %q", i+1, n, b.Round, b.Rounds[0].Model)
 		}
 	}
@@ -91,7 +91,7 @@ func TestBabysitDoneNothingPushedStillEscalates(t *testing.T) {
 	be.failedCheck()
 	be.finish(be.babysit().JobID, false)
 	b := be.babysit()
-	if b.Round != 2 || b.Rounds[1].Model != escalateModel || b.limitedUntil != 0 {
+	if b.Round != 2 || !b.Rounds[1].Strong || b.limitedUntil != 0 {
 		t.Fatalf("round %d, model %q, until %d", b.Round, b.Rounds[1].Model, b.limitedUntil)
 	}
 }
@@ -105,7 +105,7 @@ func TestBabysitRefusedPushDoesNotEscalate(t *testing.T) {
 	be.failedCheck()
 	be.endRound(be.babysit().JobID, "failed", "pushing add-export failed: git push: ! [rejected] add-export -> add-export (fetch first)", map[string]any{"commits": []string{"abc"}})
 	b := be.babysit()
-	if b.Round != 2 || !b.Rounds[0].PushFailed || b.Rounds[1].Model == escalateModel {
+	if b.Round != 2 || !b.Rounds[0].PushFailed || b.Rounds[1].Strong {
 		t.Fatalf("round %d, push failed %v, model %q", b.Round, b.Rounds[0].PushFailed, b.Rounds[1].Model)
 	}
 }

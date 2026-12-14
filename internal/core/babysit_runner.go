@@ -41,67 +41,92 @@ func (s *Service) ownerHasClaudeRunner(ctx context.Context, ownerID int64) (bool
 	return slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, "claude") }), nil
 }
 
+// cliReady is the test for a runner that can take a round on cli.
+func cliReady(cli string) func(*Runner) bool {
+	return func(r *Runner) bool { return runnerCLIReady(r, cli) }
+}
+
 func runnerCLIReady(r *Runner, cli string) bool {
 	return r.Online && slices.ContainsFunc(r.CLIs, func(c RunnerCLI) bool {
 		return c.Name == cli && (c.SignedIn == nil || *c.SignedIn)
 	})
 }
 
-// claudeRunnerUnavailableWhy explains why none of owner's runners can take a
-// Claude Code babysit round, distinguishing 0 registered runners, all runners
-// offline, Claude-equipped runner(s) offline while another runner lacks Claude,
-// online runners without Claude Code signed in, and online runners without
-// Claude Code installed (WP-2152).
-func claudeRunnerUnavailableWhy(owner string, runners []*Runner) string {
+// roundCLI is the CLI a round on rung r runs on: Antigravity for the
+// assessor, Claude Code for every other rung.
+func roundCLI(assessor bool) string {
+	if assessor {
+		return assessorCLI
+	}
+	return "claude"
+}
+
+// cliLabel is a CLI's name as the unavailable and wait texts say it.
+func cliLabel(cli string) string {
+	if cli == assessorCLI {
+		return "Antigravity"
+	}
+	return "Claude Code"
+}
+
+// runnerUnavailableWhy explains why none of owner's runners can take a
+// babysit round that runs on cli, distinguishing 0 registered runners, all
+// runners offline, runner(s) with the CLI offline while another runner lacks
+// it, online runners without it signed in, and online runners without it
+// installed (WP-2152).
+func runnerUnavailableWhy(cli, owner string, runners []*Runner) string {
 	if len(runners) == 0 {
 		return "no runner of " + owner + " is registered"
 	}
-	var online, onlineHasClaude, anyHasClaude bool
+	name := cliLabel(cli)
+	var online, onlineHas, anyHas bool
 	for _, r := range runners {
-		has := runnerHasCLI(r, "claude")
+		has := runnerHasCLI(r, cli)
 		if has {
-			anyHasClaude = true
+			anyHas = true
 		}
 		if r.Online {
 			online = true
 			if has {
-				onlineHasClaude = true
+				onlineHas = true
 			}
 		}
 	}
 	switch {
-	case !online && !anyHasClaude:
-		return "no runner of " + owner + " is online (and none has Claude Code installed)"
+	case !online && !anyHas:
+		return "no runner of " + owner + " is online (and none has " + name + " installed)"
 	case !online:
 		return "no runner of " + owner + " is online"
-	case onlineHasClaude:
-		return "no runner of " + owner + " has Claude Code signed in"
-	case anyHasClaude:
-		return "no runner of " + owner + " with Claude Code is online"
+	case onlineHas:
+		return "no runner of " + owner + " has " + name + " signed in"
+	case anyHas:
+		return "no runner of " + owner + " with " + name + " is online"
 	default:
-		return "no online runner of " + owner + " has Claude Code installed"
+		return "no online runner of " + owner + " has " + name + " installed"
 	}
 }
 
-// claudeRunnerWaitText is the wait text while a round waits during
-// babysitRunnerGrace for one of owner's runners to come online or sign in.
-func claudeRunnerWaitText(owner string, runners []*Runner) string {
-	var online, onlineHasClaude bool
+// runnerWaitText is the wait text while a round that runs on cli waits
+// during babysitRunnerGrace for one of owner's runners to come online or
+// sign in.
+func runnerWaitText(cli, owner string, runners []*Runner) string {
+	var online, onlineHas bool
 	for _, r := range runners {
 		if r.Online {
 			online = true
-			if runnerHasCLI(r, "claude") {
-				onlineHasClaude = true
+			if runnerHasCLI(r, cli) {
+				onlineHas = true
 			}
 		}
 	}
+	name := cliLabel(cli)
 	switch {
 	case !online:
 		return runnerWaitPrefix + owner + " to come online to take the next round"
-	case onlineHasClaude:
-		return runnerWaitPrefix + owner + " with Claude Code signed in to take the next round"
+	case onlineHas:
+		return runnerWaitPrefix + owner + " with " + name + " signed in to take the next round"
 	default:
-		return runnerWaitPrefix + owner + " with Claude Code to come online to take the next round"
+		return runnerWaitPrefix + owner + " with " + name + " to come online to take the next round"
 	}
 }
 
@@ -491,7 +516,7 @@ func (s *Service) canRecoverSessionRound(ctx context.Context, b *Babysit, pr *Pu
 	if err != nil {
 		return false, err
 	}
-	return slices.ContainsFunc(runners, claudeReady), nil
+	return slices.ContainsFunc(runners, cliReady(roundCLI(last.Assessor))), nil
 }
 
 // strandedSessionWait builds a clear needs_person wait message when a round
@@ -504,8 +529,8 @@ func (s *Service) strandedSessionWait(ctx context.Context, b *Babysit, pr *PullR
 			if readFault(err) {
 				s.log.WarnContext(ctx, "read runners for stranded babysit wait", "babysit", b.ID, "owner", b.ownerID, "err", err)
 			}
-		} else if !slices.ContainsFunc(runners, claudeReady) {
-			reason = claudeRunnerUnavailableWhy(cmp(b.Owner.DisplayName, "its owner"), runners)
+		} else if cli := roundCLI(last.Assessor); !slices.ContainsFunc(runners, cliReady(cli)) {
+			reason = runnerUnavailableWhy(cli, cmp(b.Owner.DisplayName, "its owner"), runners)
 		}
 	}
 	if reason == "" {
