@@ -401,17 +401,6 @@ func (s burnTotals) perHour() float64 {
 	return 0
 }
 
-// recentRate is $/h over the 10 minutes up to now, from the per-minute costs.
-func (t *burnTree) recentRate(now time.Time) float64 {
-	cur := now.Unix() / 60
-	var sum float64
-	for m, c := range t.Minutes {
-		if m > cur-10 && m <= cur {
-			sum += c
-		}
-	}
-	return sum * 6
-}
 
 // transcriptOfSession finds <config>/projects/*/<id>.jsonl or an Antigravity
 // brain/<id>/.system_generated/logs/transcript.jsonl.
