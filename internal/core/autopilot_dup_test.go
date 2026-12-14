@@ -589,14 +589,37 @@ func TestSilentCrashedSessionOnUnboundBranchAndDeadUnboundAtOnce(t *testing.T) {
 			VALUES (?,?,?,?,?,?,?,?)`, a.admin.User.ID, "box", "crashed-1", "autopilot-app-2", "autopilot-app-2", SessionWorking, now, now); err != nil {
 			t.Fatal(err)
 		}
-		// Advance past sessionEndedAfter (24h).
-		a.setClock(a.clockNow().Add(sessionEndedAfter + time.Minute))
+		// Keep the step's own updated_at fresh at each check so UnboundStartHold's 6h
+		// ceiling can't release the lock: only the session's silence may.
+		touch := func() {
+			if _, err := a.s.db.W.Exec(`UPDATE autopilot_steps SET updated_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), st.id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		activeIssue := func() sql.NullInt64 {
+			var active sql.NullInt64
+			_ = a.s.db.R.QueryRow(`SELECT active_issue FROM autopilot_steps WHERE id = ?`, st.id).Scan(&active)
+			return active
+		}
+
+		// Silent for 23h (< sessionEndedAfter): the open session still holds the task,
+		// well past the 6h ceiling.
+		a.setClock(a.clockNow().Add(sessionEndedAfter - time.Hour))
+		touch()
 		if err := a.s.reconcileActiveDispatches(a.ctx, a.clockNow().UnixMilli()); err != nil {
 			t.Fatal(err)
 		}
-		var active sql.NullInt64
-		_ = a.s.db.R.QueryRow(`SELECT active_issue FROM autopilot_steps WHERE id = ?`, st.id).Scan(&active)
-		if active.Valid {
+		if active := activeIssue(); !active.Valid {
+			t.Fatal("open session silent for less than sessionEndedAfter lost active_issue, want held")
+		}
+
+		// Past sessionEndedAfter (24h) without SessionEnd: the silence releases it.
+		a.setClock(a.clockNow().Add(2 * time.Hour))
+		touch()
+		if err := a.s.reconcileActiveDispatches(a.ctx, a.clockNow().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		if active := activeIssue(); active.Valid {
 			t.Fatalf("crashed silent session on unbound branch kept active_issue = %v forever, want NULL", active)
 		}
 	})
@@ -1138,5 +1161,41 @@ func TestPersonSessionEndingInStartWorktreeKeepsDispatch(t *testing.T) {
 	}
 	if held, err := a.s.activeDispatchHeld(a.ctx, a.s.db.R, next.ID, 0, a.clockNow().UnixMilli()); err != nil || !held {
 		t.Fatalf("activeDispatchHeld = (%v, %v) after a person's session ended in the worktree, want held", held, err)
+	}
+}
+
+// TestTypedInBoundSessionWithoutOpenRunStillCountsAtOnce: a person typed into a bound
+// session after the step started, but its run ended paused (so handsOnTasks, which needs
+// an open run, doesn't count it). The active_issue lock still holds the task, so
+// autopilotRunning must count it: at_once can't undercount a live lock.
+func TestTypedInBoundSessionWithoutOpenRunStillCountsAtOnce(t *testing.T) {
+	a := newSweepEnv(t)
+	next, st := t3StartStep(a, "autopilot-app-2", "")
+	res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{hook("box", "t3-typed", "SessionStart", func(h *HookEvent) {
+		h.Source = "startup"
+		h.Branch = "autopilot-app-2"
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := a.clockNow().UnixMilli()
+	// The person typed into the bound session; its run (if any) is paused, none is open.
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET typed_at = ?, last_seen_at = ? WHERE id = ?`, now+1, now+1, res.Session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_runs SET ended_at = ?, outcome = 'paused' WHERE issue_id = ? AND ended_at IS NULL`, now+1, next.ID); err != nil {
+		t.Fatal(err)
+	}
+	a.setClock(a.clockNow().Add(time.Minute))
+	nowMs := a.clockNow().UnixMilli()
+	if held, err := a.s.activeDispatchHeld(a.ctx, a.s.db.R, next.ID, 0, nowMs); err != nil || !held {
+		t.Fatalf("precondition: lock must still be live: held=%v err=%v", held, err)
+	}
+	got, err := a.s.atOnceCount(a.ctx, a.s.db.R, a.admin.User.ID, a.p.ID, 0, true, nowMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("at_once = %v (step %d), want the live lock counted once", got, st.id)
 	}
 }

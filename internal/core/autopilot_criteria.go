@@ -704,12 +704,21 @@ func (s *Service) autopilotRunning(ctx context.Context, q queryer, userID, proje
 				continue
 			}
 			// If a person took over this bound session (typed into it after it started),
-			// handsOnTasks counts it instead so it isn't counted twice or treated as autopilot's.
-			var typedAfter bool
-			_ = q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_sessions x JOIN autopilot_steps st ON st.id = ?
-				WHERE x.id = ? AND x.typed_at IS NOT NULL AND x.typed_at >= coalesce(st.next_session_at, st.updated_at))`,
-				item.d.stepID, item.d.nextSession.Int64).Scan(&typedAfter)
-			if typedAfter {
+			// handsOnTasks counts it instead so it isn't counted twice, but only when
+			// handsOnTasks really does (an open run held on the issue, heard from within
+			// sessionIdleAfter). A typed-in session it doesn't count falls through to
+			// activeDispatchLive, so a live lock is never counted by neither.
+			var handsCount bool
+			if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM agent_runs
+				JOIN agent_sessions x ON x.id = agent_runs.session_id
+				JOIN autopilot_steps st ON st.id = ?
+				WHERE x.id = ? AND x.typed_at IS NOT NULL AND x.typed_at >= coalesce(st.next_session_at, st.updated_at)
+				  AND agent_runs.issue_id = ? AND agent_runs.ended_at IS NULL AND NOT `+runHeldForReview+`
+				  AND x.ended_at IS NULL AND x.last_seen_at > ?)`,
+				item.d.stepID, item.d.nextSession.Int64, item.d.issueID, now-sessionIdleAfter.Milliseconds()).Scan(&handsCount); err != nil {
+				return nil, err
+			}
+			if handsCount {
 				continue
 			}
 		}
