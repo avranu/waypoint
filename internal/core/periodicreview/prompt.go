@@ -282,6 +282,9 @@ func buildReviewPrompt(projectKey, projectName, cadence string, cfg Config, snap
 		} else {
 			b.WriteString("- **Auto-file requests (`auto_file_requests=false`)**: Do NOT file `wp request` items automatically. Flag findings requiring human input with `needs_human_decision: true`.\n")
 		}
+		if snap.ServerWide {
+			b.WriteString("- **Server-wide telemetry stays out of filed items**: This snapshot includes server-wide data only Waypoint admins may see (Operations & Problems apart from stalled jobs, stale babysits and stuck sessions; Host Resources; compaction, wp CLI error, 429, cost and quota figures; and their anomalies and collector errors). Tasks, comments and requests you file are readable by everyone in the project, including people who join later, so never quote, cite or summarize that data in them: file only for project-scoped evidence, and report server-wide problems in `findings` alone (with `filed_key` empty), which only admins read. Waypoint checks filed items for server-wide values and flags any it finds.\n")
+		}
 	}
 
 	// Deterministic snapshot & delta data block.

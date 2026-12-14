@@ -860,6 +860,9 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 	if !strings.Contains(adminJob.Prompt, "secret-host-job") || !strings.Contains(adminJob.Prompt, "unacked_problems") {
 		t.Errorf("admin-only scheduled run prompt missing server-wide telemetry")
 	}
+	if !strings.Contains(adminJob.Prompt, "Server-wide telemetry stays out of filed items") {
+		t.Errorf("server-wide run prompt doesn't keep server-wide telemetry out of filed items")
+	}
 	adminManualRun, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceWeekly)
 	if err != nil {
 		t.Fatalf("admin manual TriggerPeriodicReview on admin-only project: %v", err)
@@ -880,6 +883,12 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 		t.Fatal(err)
 	}
 	filedTask := ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: "Free disk on host-1"})
+	// The reviewer ignores the prompt: a task and a comment quote the
+	// server-wide problem, which the late owner can read on them.
+	leakyTask := ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: "Fix a failing host job", Description: "secret-host-job keeps failing"})
+	if _, err := ae.s.AddComment(ae.ctx, ae.admin, filedTask.Key, "Seen: INTERNAL HOST ERROR again."); err != nil {
+		t.Fatal(err)
+	}
 	ae.finish(adminClaim.ID, "done", map[string]any{
 		"answer": "Done",
 		"structured": map[string]any{
@@ -893,6 +902,8 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 			}},
 			"filed_items": []map[string]any{
 				{"kind": "task", "key": filedTask.Key, "title": "Free disk on host-1", "reason": "secret-host-job", "check_id": "alerts_and_problems"},
+				{"kind": "task", "key": leakyTask.Key, "title": "Fix a failing host job", "check_id": "alerts_and_problems"},
+				{"kind": "comment", "key": filedTask.Key, "title": "Seen again", "check_id": "alerts_and_problems"},
 			},
 		},
 	}, "")
@@ -905,8 +916,20 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 		t.Fatalf("server-wide run should finish without a project Page: status=%q page=%v/%q err=%q",
 			adminSchedDone.Status, adminSchedDone.PageID, adminSchedDone.PageCode, adminSchedDone.Error)
 	}
-	if adminSchedDone.Report == nil || !strings.Contains(adminSchedDone.Report.Summary, "secret-host-job") || len(adminSchedDone.FiledIssues) != 1 {
-		t.Errorf("admin should read the server-wide run's report on the run: %+v", adminSchedDone)
+	if adminSchedDone.Report == nil || !strings.Contains(adminSchedDone.Report.Summary, "secret-host-job") || len(adminSchedDone.FiledIssues) != 3 {
+		t.Fatalf("admin should read the server-wide run's report on the run: %+v", adminSchedDone)
+	}
+	// The filed items the project can read that quote server-wide telemetry
+	// (the leaky task, and the comment on the clean one) are flagged for the
+	// admin; the clean task's own text quotes none.
+	var disclosure *periodicreview.Finding
+	for i, f := range adminSchedDone.Report.Findings {
+		if f.CheckID == "server_wide_disclosure" {
+			disclosure = &adminSchedDone.Report.Findings[i]
+		}
+	}
+	if want := leakyTask.Key + ", " + filedTask.Key; disclosure == nil || disclosure.Severity != "high" || disclosure.Evidence != want {
+		t.Errorf("server_wide_disclosure finding = %+v, want high with evidence %q", disclosure, want)
 	}
 	if pages, err := ae.s.ListPages(ae.ctx, lateOwner, PageQuery{Project: ae.p.Key, Text: "secret"}); err != nil || len(pages) != 0 {
 		t.Errorf("a project Page holds the server-wide report: pages=%+v err=%v", pages, err)

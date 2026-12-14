@@ -791,6 +791,43 @@ func StripServerWideDelta(d *Delta, snap *Snapshot) {
 		slices.ContainsFunc(d.Metrics, func(m MetricDelta) bool { return m.Significant })
 }
 
+// ServerWideMarkers lists distinctive values from s's server-wide telemetry
+// (problem sources, targets and messages; job, collector and AI task names and
+// errors) that a project-visible text quoting it would contain. It is empty
+// unless s was collected with server-wide telemetry. Values shorter than 8
+// characters are left out, as too likely to turn up by chance.
+func ServerWideMarkers(s *Snapshot) []string {
+	if s == nil || !s.ServerWide {
+		return nil
+	}
+	var out []string
+	add := func(vals ...string) {
+		for _, v := range vals {
+			if v = strings.TrimSpace(v); len(v) >= 8 && !slices.Contains(out, v) {
+				out = append(out, v)
+			}
+		}
+	}
+	for _, p := range s.Problems.Problems {
+		add(p.Kind, p.Subject, p.Summary)
+	}
+	for _, j := range s.Problems.Jobs {
+		add(j.Name, j.LastError)
+	}
+	for _, c := range s.Problems.Collectors {
+		add(c.Name, c.LastError)
+	}
+	for _, f := range s.Problems.AITaskFailures {
+		add(f.LastError)
+	}
+	for _, ce := range s.Errors {
+		if isServerWideErrorSource(ce.Source) {
+			add(ce.Error)
+		}
+	}
+	return out
+}
+
 // stalledJobsText is the stalled_jobs anomaly's summary and value for n jobs.
 func stalledJobsText(n int) (summary, value string) {
 	return fmt.Sprintf("%d stalled background job(s)", n), strconv.Itoa(n)

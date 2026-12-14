@@ -1062,3 +1062,39 @@ func TestScheduleDuePeriodKeyNextAndOverdue(t *testing.T) {
 		t.Fatalf("monthly overdue check failed")
 	}
 }
+
+func TestServerWideMarkersAndPromptRule(t *testing.T) {
+	snap := Snapshot{
+		ProjectKey: "WP",
+		ServerWide: true,
+		Problems: ProblemsSnapshot{
+			Problems:       []ProblemItem{{Kind: "secret-host-job", Subject: "host-1", Summary: "internal host error"}},
+			Jobs:           []JobHealthItem{{Name: "forge sync", LastError: "dial tcp: refused"}},
+			AITaskFailures: []AITaskFailure{{Kind: "review", LastError: "quota exhausted"}},
+		},
+		Errors: []CheckError{
+			{Source: "resources.disk", Error: "statfs /srv/data failed"},
+			{Source: "problems.stalled_jobs", Error: "project query failed"},
+		},
+	}
+	got := ServerWideMarkers(&snap)
+	want := []string{"secret-host-job", "internal host error", "forge sync", "dial tcp: refused", "quota exhausted", "statfs /srv/data failed"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ServerWideMarkers = %q, want %q (short values and project-scoped errors left out)", got, want)
+	}
+	project := snap
+	project.ServerWide = false
+	if m := ServerWideMarkers(&project); len(m) != 0 {
+		t.Fatalf("a snapshot without server-wide telemetry has markers: %q", m)
+	}
+
+	cfg := DefaultConfig()
+	cfg.AutoFileTasks = true
+	const rule = "Server-wide telemetry stays out of filed items"
+	if p := BuildReviewPrompt("WP", "", CadenceDaily, cfg, snap, Delta{}); !strings.Contains(p, rule) {
+		t.Errorf("server-wide review prompt lacks the filed-items rule")
+	}
+	if p := BuildReviewPrompt("WP", "", CadenceDaily, cfg, project, Delta{}); strings.Contains(p, rule) {
+		t.Errorf("project-only review prompt carries the server-wide filed-items rule")
+	}
+}

@@ -1485,23 +1485,28 @@ func (s *Service) finishPrimaryReview(
 // a task or request in the run's project (a request may also be the runner
 // owner's own) created since the run started, or a comment made since then on
 // one of the project's issues. It splits them into issues and requests and
-// clears a finding's filed_key that names nothing kept. What it drops, and anything filed while
-// that kind of auto-filing is off (the prompt alone can't stop the agent), is
-// added to rep as a finding, so owners see it instead of a link to nothing.
+// clears a finding's filed_key that names nothing kept. What it drops, anything
+// filed while that kind of auto-filing is off, and, when the run was collected
+// with server-wide telemetry, any project-visible item that quotes it (the
+// prompt alone can't stop the agent, and a filed item is readable by whoever
+// joins the project later, while the run's report is withheld from non-admins)
+// is added to rep as a finding, so owners see it instead of a link to nothing.
 func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, cfg periodicreview.Config, ownerID int64, rep *periodicreview.ReviewReport) (issues, requests []periodicreview.FiledItem) {
 	issues, requests = []periodicreview.FiledItem{}, []periodicreview.FiledItem{}
 	since := rec.StartedAt.UnixMilli()
+	markers := periodicreview.ServerWideMarkers(unmarshalSnapshot(rec.SnapshotJSON))
 	kept := map[string]bool{}
-	var missing, offPolicy []string
+	var missing, offPolicy, quotesServer []string
 	for _, fi := range rep.FiledItems {
 		fi.Key = strings.TrimSpace(fi.Key)
 		kind := strings.ToLower(strings.TrimSpace(fi.Kind))
 		var ok bool
+		var text string
 		var err error
 		if kind == "request" {
-			ok, err = s.filedRequestExists(ctx, rec, ownerID, fi.Key, since)
+			ok, text, err = s.filedRequestExists(ctx, rec, ownerID, fi.Key, since)
 		} else {
-			ok, err = s.filedIssueExists(ctx, rec.ProjectID, fi.Key, since, kind == "comment")
+			ok, text, err = s.filedIssueExists(ctx, rec.ProjectID, fi.Key, since, kind == "comment")
 		}
 		if err != nil {
 			// Waypoint couldn't look: keep what the reviewer said rather than call it made up.
@@ -1513,6 +1518,9 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 			continue
 		}
 		kept[strings.ToUpper(fi.Key)] = true
+		if quotesAny(text, markers) {
+			quotesServer = append(quotesServer, fi.Key)
+		}
 		switch kind {
 		case "request":
 			requests = append(requests, fi)
@@ -1556,49 +1564,82 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 			NeedsHumanDecision: true,
 		})
 	}
+	if len(quotesServer) > 0 {
+		rep.Findings = append(rep.Findings, periodicreview.Finding{
+			CheckID:            "server_wide_disclosure",
+			Title:              "Reviewer quoted admin-only server-wide telemetry in filed items",
+			Severity:           "high",
+			Confidence:         "high",
+			Recurrence:         "new",
+			Summary:            "This review read server-wide telemetry that only admins may see, and these filed items, which everyone in the project can read (including members who join later), contain its values.",
+			Evidence:           strings.Join(quotesServer, ", "),
+			RecommendedAction:  "Edit these items to take out the server-wide details before anyone who isn't an admin joins the project.",
+			NeedsHumanDecision: true,
+		})
+	}
 	return issues, requests
+}
+
+// quotesAny reports whether text contains any of markers, ignoring case.
+func quotesAny(text string, markers []string) bool {
+	if text == "" {
+		return false
+	}
+	text = strings.ToLower(text)
+	for _, m := range markers {
+		if strings.Contains(text, strings.ToLower(m)) {
+			return true
+		}
+	}
+	return false
 }
 
 // filedIssueExists: key names an issue of the project created since since,
 // or for a comment, one that has a comment created since since. Like a
-// request, every kind must have been made during the run. The error is only
-// for a failed lookup, not for a key that names nothing.
-func (s *Service) filedIssueExists(ctx context.Context, projectID int64, key string, since int64, comment bool) (bool, error) {
+// request, every kind must have been made during the run. text is what the
+// project can read of it: the issue's title and description, or the comments
+// made since since. The error is only for a failed lookup, not for a key that
+// names nothing.
+func (s *Service) filedIssueExists(ctx context.Context, projectID int64, key string, since int64, comment bool) (ok bool, text string, err error) {
 	if key == "" {
-		return false, nil
+		return false, "", nil
 	}
 	id, err := s.resolveIssueID(ctx, s.db.R, key)
 	if errors.Is(err, ErrNotFound) || IsInvalid(err) {
-		return false, nil
+		return false, "", nil
 	}
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	var pid, created int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT project_id, created_at FROM issues WHERE id = ?`, id).Scan(&pid, &created); err != nil {
-		return false, err
+	var title, desc string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT project_id, created_at, title, description FROM issues WHERE id = ?`, id).Scan(&pid, &created, &title, &desc); err != nil {
+		return false, "", err
 	}
 	if pid != projectID {
-		return false, nil
+		return false, "", nil
 	}
 	if !comment {
-		return created >= since, nil
+		return created >= since, title + "\n" + desc, nil
 	}
 	var n int
-	err = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM comments WHERE issue_id = ? AND created_at >= ?`, id, since).Scan(&n)
-	return n > 0, err
+	var bodies string
+	err = s.db.R.QueryRowContext(ctx, `SELECT count(*), coalesce(group_concat(body, char(10)), '') FROM comments WHERE issue_id = ? AND created_at >= ?`, id, since).Scan(&n, &bodies)
+	return n > 0, bodies, err
 }
 
 // filedRequestExists: key ("R-3", "KEY:R-3", "me:R-3") names a request of
-// the run's project, or of the runner owner's own, created since since.
-func (s *Service) filedRequestExists(ctx context.Context, rec *periodicRunRecord, ownerID int64, key string, since int64) (bool, error) {
+// the run's project, or of the runner owner's own, created since since. text
+// is a project request's title, body and payload; a request of the owner's
+// own has none, since only the owner reads it.
+func (s *Service) filedRequestExists(ctx context.Context, rec *periodicRunRecord, ownerID int64, key string, since int64) (ok bool, text string, err error) {
 	m := requestRefRE.FindStringSubmatch(key)
 	if m == nil {
-		return false, nil
+		return false, "", nil
 	}
 	number, err := strconv.Atoi(m[2])
 	if err != nil {
-		return false, nil //nolint:nilerr // a number too big to be a request's names none
+		return false, "", nil //nolint:nilerr // a number too big to be a request's names none
 	}
 	prefix := strings.TrimSpace(m[1])
 	var n int
@@ -1607,12 +1648,14 @@ func (s *Service) filedRequestExists(ctx context.Context, rec *periodicRunRecord
 		err = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests WHERE project_id IS NULL AND user_id = ? AND number = ? AND created_at >= ?`,
 			ownerID, number, since).Scan(&n)
 	case prefix == "" || strings.EqualFold(prefix, rec.ProjectKey):
-		err = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests WHERE project_id = ? AND number = ? AND created_at >= ?`,
-			rec.ProjectID, number, since).Scan(&n)
+		err = s.db.R.QueryRowContext(ctx, `
+			SELECT count(*), coalesce(group_concat(title || char(10) || body || char(10) || payload, char(10)), '')
+			FROM requests WHERE project_id = ? AND number = ? AND created_at >= ?`,
+			rec.ProjectID, number, since).Scan(&n, &text)
 	default:
-		return false, nil
+		return false, "", nil
 	}
-	return n > 0, err
+	return n > 0, text, err
 }
 
 func (s *Service) pollVerifyingPeriodicReviews(ctx context.Context) {
