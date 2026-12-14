@@ -1275,15 +1275,15 @@ func (s *Service) applyPriorPanelQ(ctx context.Context, q queryer, jobID int64, 
 	prior := s.priorPanel(ctx, auditID)
 	strippedPanel := false
 	if len(prior) == 0 {
-		busy, err := s.roundPanelSiblingRunningQ(ctx, q, auditID, jobID)
+		held, err := s.roundPanelHeldElsewhereQ(ctx, q, auditID, jobID)
 		if err != nil {
-			s.log.WarnContext(ctx, "read whether a sibling panel is running", "audit", auditID, "err", err)
+			s.log.WarnContext(ctx, "read whether another audit of the round holds the panel", "audit", auditID, "err", err)
 		}
-		if busy {
+		if held {
 			delete(h, "panel")
 			delete(h, "prior")
 			strippedPanel = true
-			s.log.InfoContext(ctx, "sibling panel already running; skipping duplicate panel at claim", "audit", auditID)
+			s.log.InfoContext(ctx, "another audit of the round holds the panel; skipping duplicate panel at claim", "audit", auditID)
 		} else {
 			if _, stale := h["prior"]; !stale {
 				return input, false

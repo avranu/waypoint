@@ -1682,16 +1682,14 @@ func TestPlanReviewSameAsReviewerDropsOrCancelsQueuedDuplicate(t *testing.T) {
 	})
 }
 
-// TestPlanReviewFlipsPanelToSonnetOnUnlikelyPrimaryOdds verifies WP-2123:
-// when the primary audit's first runnable CLI has unlikely landing odds at
-// round start and a Claude reviewer (:sonnet) will start beside it, planReview
-// still launches the primary (keeping recovery samples arriving) with
-// helpers.Panel == nil, helpers.PanelFlipped == true, and helpers.Verify == true,
-// while :sonnet owns the full Haiku panel — so even when primary is claimed
-// first, :sonnet is not stripped of panel coverage by primary running.
-// When primary odds are healthy, unknown, at the 0.5 boundary, or :sonnet will
-// not launch, primary keeps the Haiku panel unchanged.
-func TestPlanReviewFlipsPanelToSonnetOnUnlikelyPrimaryOdds(t *testing.T) {
+// TestReviewPanelGoesToReviewerBesideUnlikelyAudit covers WP-2123: when a
+// round's audit likely won't end in time, the Claude reviewer that starts
+// beside it owns the Haiku panel. Neither audit loses its panel when it is
+// asked for; a runner taking the round's audit while the reviewer is queued
+// or running with the panel runs the audit without it (still verifying its
+// findings), and the reviewer keeps it whichever is taken first. A reviewer
+// that is gone by then holds nothing, and the round's audit runs its panel.
+func TestReviewPanelGoesToReviewerBesideUnlikelyAudit(t *testing.T) {
 	seedRuns := func(t *testing.T, a *apEnv, cli string, n int, state string, took time.Duration) {
 		t.Helper()
 		at := a.clockNow().UnixMilli()
@@ -1712,64 +1710,79 @@ func TestPlanReviewFlipsPanelToSonnetOnUnlikelyPrimaryOdds(t *testing.T) {
 		a.stopWith("Shipped as #7.")
 		return a.step().reviewID.Int64
 	}
-
-	t.Run("unlikely gateway odds flips panel to sonnet and survives primary claiming first", func(t *testing.T) {
-		t.Parallel()
+	// unlikelyRound starts a round whose gateway audit likely won't end in
+	// time, so its reviewer starts beside it at once.
+	unlikelyRound := func(t *testing.T) (*apEnv, *Runner, int64, *CodeAudit, *CodeAudit) {
+		t.Helper()
 		a, box := auditAPEnv(t)
 		seedRuns(t, a, GatewayCLI, reviewerMinRuns+2, "failed", 2*time.Minute)
 		roundID := startRound(a)
-
 		a.tick(61 * time.Second)
 		a.s.Wait()
-
 		_, au := a.roundAuditRow(roundID)
 		if au == nil {
-			t.Fatal("expected primary audit to still launch for recovery samples")
-		}
-		if au.Helpers == nil || !au.Helpers.Verify || !au.Helpers.PanelFlipped || len(au.Helpers.Panel) != 0 {
-			t.Fatalf("primary audit helpers = %+v, want Verify=true, PanelFlipped=true, and empty Panel", au.Helpers)
-		}
-		if au.Helpers.Context != "" {
-			t.Errorf("primary audit helpers.Context should be empty when Panel is omitted, got %d bytes", len(au.Helpers.Context))
+			t.Fatal("the round's audit wasn't asked for")
 		}
 		rv, err := a.s.roundReviewer(a.ctx, roundID)
 		if err != nil || rv == nil {
-			t.Fatalf("expected :sonnet sibling to launch on unlikely odds: rv=%+v err=%v", rv, err)
+			t.Fatalf("no reviewer beside an audit that likely won't end in time: %+v, %v", rv, err)
 		}
-		if rv.Helpers == nil || !rv.Helpers.Verify || rv.Helpers.PanelFlipped || len(rv.Helpers.Panel) == 0 {
-			t.Fatalf(":sonnet helpers = %+v, want Verify=true, PanelFlipped=false, and full Haiku Panel", rv.Helpers)
+		// Both audits ask for the whole panel: who runs it is settled when
+		// a runner takes each.
+		for _, x := range []*CodeAudit{au, rv} {
+			if x.Helpers == nil || !x.Helpers.Verify || len(x.Helpers.Panel) == 0 {
+				t.Fatalf("audit #%d helpers = %+v, want Verify and the full panel", x.ID, x.Helpers)
+			}
 		}
-		wantPanelLen := len(rv.Helpers.Panel)
+		return a, box, roundID, au, rv
+	}
+	claim := func(t *testing.T, a *apEnv, box *Runner, cli string) (*RunnerClaim, AgentJob) {
+		t.Helper()
+		a.s.Wait()
+		c := a.poll(a.admin, box, RunnerPoll{}).Job
+		if c == nil {
+			t.Fatalf("no job for the %s claim", cli)
+		}
+		j := agentJobOf(t, c)
+		if j.CLI != cli {
+			t.Fatalf("claimed job CLI = %q, want %q", j.CLI, cli)
+		}
+		return c, j
+	}
+	reviewOf := func(t *testing.T, a *apEnv) string {
+		t.Helper()
+		if len(a.jobs) != 1 {
+			t.Fatalf("want one review prompt, got %+v", a.jobs)
+		}
+		var in AutopilotJob
+		if err := json.Unmarshal(a.jobs[0].Input, &in); err != nil {
+			t.Fatal(err)
+		}
+		return in.Review
+	}
 
-		// Claim primary FIRST, then claim :sonnet while primary is actively running.
-		// Without WP-2123, applyPriorPanelQ would strip :sonnet's panel because
-		// primary was running with a panel.
-		primaryClaim := a.poll(a.admin, box, RunnerPoll{}).Job
-		if primaryClaim == nil {
-			t.Fatal("expected primary job to be claimed first")
+	t.Run("audit taken first leaves the panel to the queued reviewer", func(t *testing.T) {
+		t.Parallel()
+		a, box, _, au, rv := unlikelyRound(t)
+		c, j := claim(t, a, box, GatewayCLI)
+		if j.Helpers == nil || !j.Helpers.Verify || len(j.Helpers.Panel) != 0 {
+			t.Fatalf("the round's audit job helpers = %+v, want Verify and no panel", j.Helpers)
 		}
-		primaryJob := agentJobOf(t, primaryClaim)
-		if primaryJob.CLI != GatewayCLI {
-			t.Fatalf("first claimed job CLI = %q, want %q", primaryJob.CLI, GatewayCLI)
+		// The claim records what the job ran; the audit still asks for the panel.
+		var ran string
+		if err := a.s.db.R.QueryRow(`SELECT coalesce(json_extract(input, '$.helpers.panel'), '') FROM runner_jobs WHERE id = ?`, c.ID).Scan(&ran); err != nil || ran != "" {
+			t.Fatalf("recorded panel of the audit's job = %q (%v), want none", ran, err)
 		}
-		if primaryJob.Helpers == nil || !primaryJob.Helpers.Verify || len(primaryJob.Helpers.Panel) != 0 {
-			t.Fatalf("claimed primary job helpers = %+v, want Verify=true and empty Panel", primaryJob.Helpers)
+		if again, err := a.s.auditRow(a.ctx, au.ID); err != nil || again.Helpers == nil || len(again.Helpers.Panel) == 0 {
+			t.Fatalf("the round's audit lost its panel: %+v, %v", again, err)
 		}
-
-		sonnetClaim := a.poll(a.admin, box, RunnerPoll{}).Job
-		if sonnetClaim == nil {
-			t.Fatal("expected :sonnet job to be claimed second")
-		}
-		sonnetJob := agentJobOf(t, sonnetClaim)
-		if sonnetJob.CLI != "claude" {
-			t.Fatalf("second claimed job CLI = %q, want claude", sonnetJob.CLI)
-		}
-		if sonnetJob.Helpers == nil || !sonnetJob.Helpers.Verify || len(sonnetJob.Helpers.Panel) != wantPanelLen {
-			t.Fatalf("claimed :sonnet job helpers = %+v, want Verify=true and %d panel checks (not stripped)", sonnetJob.Helpers, wantPanelLen)
+		_, sj := claim(t, a, box, "claude")
+		if sj.Helpers == nil || !sj.Helpers.Verify || len(sj.Helpers.Panel) != len(rv.Helpers.Panel) {
+			t.Fatalf("reviewer job helpers = %+v, want the full %d-check panel", sj.Helpers, len(rv.Helpers.Panel))
 		}
 	})
 
-	t.Run("unlikely cursor primary odds flips panel to sonnet even when gateway is healthy", func(t *testing.T) {
+	t.Run("unlikely cursor audit leaves the panel to the reviewer though the gateway is healthy", func(t *testing.T) {
 		t.Parallel()
 		a := reviewAPEnv(t)
 		taskGateway(t, a.s)
@@ -1778,438 +1791,125 @@ func TestPlanReviewFlipsPanelToSonnetOnUnlikelyPrimaryOdds(t *testing.T) {
 			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
 		})
 		a.s.Forges = newPRForge()
-		// Mirror live Audit #4473/#4474: cursor has 1/40 success (chance=0.025)
-		// while gateway has healthy 10/10 runs.
 		seedRuns(t, a, "cursor", 1, "done", 20*time.Minute)
 		seedRuns(t, a, "cursor", 39, "failed", 2*time.Minute)
 		seedRuns(t, a, GatewayCLI, reviewerMinRuns+2, "done", 20*time.Minute)
 		roundID := startRound(a)
-
 		a.tick(61 * time.Second)
 		a.s.Wait()
-
-		_, au := a.roundAuditRow(roundID)
-		if au == nil {
-			t.Fatal("expected primary cursor audit to launch")
-		}
-		if au.Helpers == nil || !au.Helpers.Verify || !au.Helpers.PanelFlipped || len(au.Helpers.Panel) != 0 {
-			t.Fatalf("primary cursor audit helpers = %+v, want Verify=true, PanelFlipped=true, and empty Panel", au.Helpers)
-		}
 		rv, err := a.s.roundReviewer(a.ctx, roundID)
 		if err != nil || rv == nil {
-			t.Fatalf("expected :sonnet sibling to launch: rv=%+v err=%v", rv, err)
+			t.Fatalf("no reviewer beside the cursor audit: %+v, %v", rv, err)
 		}
-		if rv.Helpers == nil || !rv.Helpers.Verify || len(rv.Helpers.Panel) == 0 {
-			t.Fatalf(":sonnet helpers = %+v, want Verify=true and full Haiku Panel", rv.Helpers)
+		if _, j := claim(t, a, box, "cursor"); j.Helpers == nil || !j.Helpers.Verify || len(j.Helpers.Panel) != 0 {
+			t.Fatalf("cursor audit job helpers = %+v, want Verify and no panel", j.Helpers)
 		}
-
-		// Primary claims first on cursor, :sonnet claims second and retains its panel.
-		primaryClaim := a.poll(a.admin, box, RunnerPoll{}).Job
-		if primaryClaim == nil || agentJobOf(t, primaryClaim).CLI != "cursor" {
-			t.Fatalf("first claimed job = %+v, want cursor primary", primaryClaim)
-		}
-		if h := agentJobOf(t, primaryClaim).Helpers; h == nil || !h.Verify || len(h.Panel) != 0 {
-			t.Fatalf("claimed primary cursor helpers = %+v, want Verify=true and empty Panel", h)
-		}
-		sonnetClaim := a.poll(a.admin, box, RunnerPoll{}).Job
-		if sonnetClaim == nil || agentJobOf(t, sonnetClaim).CLI != "claude" {
-			t.Fatalf("second claimed job = %+v, want claude :sonnet", sonnetClaim)
-		}
-		if h := agentJobOf(t, sonnetClaim).Helpers; h == nil || !h.Verify || len(h.Panel) != len(rv.Helpers.Panel) {
-			t.Fatalf("claimed :sonnet helpers = %+v, want full %d-check panel", h, len(rv.Helpers.Panel))
+		if _, j := claim(t, a, box, "claude"); j.Helpers == nil || len(j.Helpers.Panel) != len(rv.Helpers.Panel) {
+			t.Fatalf("reviewer job helpers = %+v, want the full panel", j.Helpers)
 		}
 	})
 
-	t.Run("pre-PR branch round flips panel to sonnet on unlikely odds", func(t *testing.T) {
-		t.Parallel()
-		a, _, _ := firstEnv(t)
-		seedRuns(t, a, GatewayCLI, reviewerMinRuns+2, "failed", 2*time.Minute)
-		first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Branch first", Agent: "claude", Priority: "urgent"})
-		if _, err := a.s.AgentTake(a.ctx, a.ag, first.Key, ""); err != nil {
-			t.Fatal(err)
-		}
-		a.setClock(a.clockNow().Add(time.Minute))
-		if _, err := a.ship(first.Key, ShipAuto); err != nil {
-			t.Fatal(err)
-		}
-		a.stopWith("Pushed; the review comes first.")
-		roundID := a.step().reviewID.Int64
-
-		a.tick(61 * time.Second)
-		a.s.Wait()
-
-		_, au := a.roundAuditRow(roundID)
-		if au == nil {
-			t.Fatal("expected primary branch audit to launch")
-		}
-		if au.Target != "branch" {
-			t.Fatalf("primary audit target = %q, want branch", au.Target)
-		}
-		if au.Helpers == nil || !au.Helpers.Verify || !au.Helpers.PanelFlipped || len(au.Helpers.Panel) != 0 {
-			t.Fatalf("primary branch audit helpers = %+v, want Verify=true, PanelFlipped=true, and empty Panel", au.Helpers)
-		}
-		rv, err := a.s.roundReviewer(a.ctx, roundID)
-		if err != nil || rv == nil {
-			t.Fatalf("expected :sonnet sibling on branch round: rv=%+v err=%v", rv, err)
-		}
-		if rv.Helpers == nil || !rv.Helpers.Verify || len(rv.Helpers.Panel) == 0 {
-			t.Fatalf(":sonnet helpers = %+v, want Verify=true and full Haiku Panel", rv.Helpers)
-		}
-	})
-
-	t.Run("persisted PanelFlipped still launches sonnet on retry tick after primary claimed and odds recover", func(t *testing.T) {
+	t.Run("healthy odds keep the panel on the round's audit", func(t *testing.T) {
 		t.Parallel()
 		a, box := auditAPEnv(t)
-		// Start with healthy odds so initial tick creates primary without :sonnet.
 		seedRuns(t, a, GatewayCLI, reviewerMinRuns+2, "done", 20*time.Minute)
 		roundID := startRound(a)
 		a.tick(61 * time.Second)
 		a.s.Wait()
-
-		// Simulate a prior pass that flipped primary's panel (PanelFlipped=true, Panel=nil)
-		// and linked work_log.audit_id before hitting a transient error before askReviewer(),
-		// and a runner already claimed primary while odds are now healthy.
-		ra, au := a.roundAuditRow(roundID)
-		if au == nil {
-			t.Fatal("expected primary audit")
-		}
-		flippedHelpers := helpersJSON(&AuditHelpers{Verify: true, PanelFlipped: true, CLI: helperCLI, Model: helperModel})
-		if _, err := a.s.db.W.Exec(`UPDATE code_audits SET helpers = ? WHERE id = ?`, flippedHelpers, ra.id); err != nil {
-			t.Fatal(err)
-		}
-		if job := a.poll(a.admin, box, RunnerPoll{}).Job; job == nil {
-			t.Fatal("expected runner to claim primary")
-		}
-		st := a.step()
-		round := a.round(roundID)
-		if _, err := a.s.planReview(a.ctx, st, round, a.clockNow().UnixMilli()); err != nil {
-			t.Fatal(err)
-		}
-		rv, err := a.s.roundReviewer(a.ctx, roundID)
-		if err != nil || rv == nil {
-			t.Fatalf("expected persisted PanelFlipped to launch :sonnet on retry tick even with healthy odds: rv=%+v err=%v", rv, err)
-		}
-		if rv.Helpers == nil || len(rv.Helpers.Panel) == 0 {
-			t.Fatalf("retry-launched :sonnet helpers = %+v, want full Panel", rv.Helpers)
-		}
-	})
-
-	t.Run("non-flipped empty panel does not spuriously launch sonnet on healthy odds", func(t *testing.T) {
-		t.Parallel()
-		a, _ := auditAPEnv(t)
-		seedRuns(t, a, GatewayCLI, reviewerMinRuns+2, "done", 20*time.Minute)
-		roundID := startRound(a)
-		a.tick(61 * time.Second)
-		a.s.Wait()
-
-		ra, au := a.roundAuditRow(roundID)
-		if au == nil {
-			t.Fatal("expected primary audit")
-		}
-		// Simulate a 0-check pipeline / docs-only diff: empty Panel, PanelFlipped=false.
-		emptyHelpers := helpersJSON(&AuditHelpers{Verify: true, PanelFlipped: false, CLI: helperCLI, Model: helperModel})
-		if _, err := a.s.db.W.Exec(`UPDATE code_audits SET helpers = ? WHERE id = ?`, emptyHelpers, ra.id); err != nil {
-			t.Fatal(err)
-		}
-		st := a.step()
-		round := a.round(roundID)
-		if _, err := a.s.planReview(a.ctx, st, round, a.clockNow().UnixMilli()); err != nil {
-			t.Fatal(err)
-		}
 		if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv != nil {
-			t.Fatalf("non-flipped empty panel should not launch :sonnet on healthy odds: rv=%+v err=%v", rv, err)
+			t.Fatalf("reviewer beside a healthy audit: %+v, %v", rv, err)
+		}
+		if _, j := claim(t, a, box, GatewayCLI); j.Helpers == nil || len(j.Helpers.Panel) == 0 {
+			t.Fatalf("audit job helpers = %+v, want the panel", j.Helpers)
 		}
 	})
 
-	t.Run("healthy primary odds keeps panel on primary", func(t *testing.T) {
+	t.Run("a reviewer gone before the audit is taken leaves it the panel", func(t *testing.T) {
 		t.Parallel()
-		a, _ := auditAPEnv(t)
-		seedRuns(t, a, GatewayCLI, reviewerMinRuns+2, "done", 20*time.Minute)
-		roundID := startRound(a)
-
-		a.tick(61 * time.Second)
-		a.s.Wait()
-
-		_, au := a.roundAuditRow(roundID)
-		if au == nil {
-			t.Fatal("expected primary audit")
+		a, box, _, _, rv := unlikelyRound(t)
+		if _, err := a.s.CancelAudit(a.ctx, SystemActor(), rv.ID); err != nil {
+			t.Fatal(err)
 		}
-		if au.Helpers == nil || !au.Helpers.Verify || au.Helpers.PanelFlipped || len(au.Helpers.Panel) == 0 {
-			t.Fatalf("primary audit helpers = %+v, want Verify=true, PanelFlipped=false, and full Panel on healthy odds", au.Helpers)
-		}
-		if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv != nil {
-			t.Fatalf("unexpected :sonnet reviewer on healthy primary odds: rv=%+v err=%v", rv, err)
+		if _, j := claim(t, a, box, GatewayCLI); j.Helpers == nil || len(j.Helpers.Panel) == 0 {
+			t.Fatalf("audit job helpers = %+v, want the panel once its reviewer is gone", j.Helpers)
 		}
 	})
 
-	t.Run("no Claude runner available keeps panel on primary", func(t *testing.T) {
+	t.Run("no Claude runner means no reviewer and the audit keeps the panel", func(t *testing.T) {
 		t.Parallel()
 		a := reviewAPEnv(t)
 		taskGateway(t, a.s)
-		a.runner(a.admin, "gwonly", func(r *RunnerRegistration) {
+		box := a.runner(a.admin, "gwonly", func(r *RunnerRegistration) {
 			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
 		})
 		a.s.Forges = newPRForge()
 		seedRuns(t, a, GatewayCLI, reviewerMinRuns+2, "failed", 2*time.Minute)
 		roundID := startRound(a)
-
 		a.tick(61 * time.Second)
 		a.s.Wait()
-
-		_, au := a.roundAuditRow(roundID)
-		if au == nil {
-			t.Fatal("expected primary audit")
-		}
-		if au.Helpers == nil || !au.Helpers.Verify || au.Helpers.PanelFlipped || len(au.Helpers.Panel) == 0 {
-			t.Fatalf("primary audit helpers = %+v, want full Panel when no Claude runner can launch :sonnet", au.Helpers)
-		}
 		if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv != nil {
-			t.Fatalf("unexpected :sonnet reviewer without Claude runner: rv=%+v err=%v", rv, err)
+			t.Fatalf("reviewer with no Claude runner: %+v, %v", rv, err)
+		}
+		if _, j := claim(t, a, box, GatewayCLI); j.Helpers == nil || len(j.Helpers.Panel) == 0 {
+			t.Fatalf("audit job helpers = %+v, want the panel", j.Helpers)
 		}
 	})
 
-	t.Run("primary same model as reviewer keeps panel on primary", func(t *testing.T) {
+	t.Run("an audit ended without its panel waits for the reviewer and takes its findings", func(t *testing.T) {
 		t.Parallel()
-		a, _ := auditAPEnv(t)
-		if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
-			Merge:  true,
-			Limits: AutopilotLimits{ReviewModel: ptrOf("claude/sonnet")},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		seedRuns(t, a, "claude", reviewerMinRuns+2, "failed", 2*time.Minute)
-		roundID := startRound(a)
-
-		a.tick(61 * time.Second)
-		a.s.Wait()
-
-		_, au := a.roundAuditRow(roundID)
-		if au == nil {
-			t.Fatal("expected primary audit")
-		}
-		if au.Helpers == nil || !au.Helpers.Verify || au.Helpers.PanelFlipped || len(au.Helpers.Panel) == 0 {
-			t.Fatalf("primary audit helpers = %+v, want full Panel when primary is already the reviewer model", au.Helpers)
-		}
-		if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv != nil {
-			t.Fatalf("unexpected duplicate :sonnet reviewer: rv=%+v err=%v", rv, err)
-		}
-	})
-
-	t.Run("paused Claude gate keeps panel on primary", func(t *testing.T) {
-		t.Parallel()
-		a, _ := auditAPEnv(t)
-		seedRuns(t, a, GatewayCLI, reviewerMinRuns+2, "failed", 2*time.Minute)
-		fiveReset := a.clockNow().Add(3 * time.Hour).UTC().Truncate(time.Second)
-		if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
-			a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 100.0, fiveReset.UnixMilli(), "box"); err != nil {
-			t.Fatal(err)
-		}
-		roundID := startRound(a)
-
-		a.tick(61 * time.Second)
-		a.s.Wait()
-
-		_, au := a.roundAuditRow(roundID)
-		if au == nil {
-			t.Fatal("expected primary audit")
-		}
-		if au.Helpers == nil || !au.Helpers.Verify || au.Helpers.PanelFlipped || len(au.Helpers.Panel) == 0 {
-			t.Fatalf("primary audit helpers = %+v, want full Panel when Claude gate is paused", au.Helpers)
-		}
-		if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv != nil {
-			t.Fatalf("unexpected :sonnet reviewer under paused Claude gate: rv=%+v err=%v", rv, err)
-		}
-	})
-
-	t.Run("low-quota skip keeps panel on primary", func(t *testing.T) {
-		t.Parallel()
-		a, _ := auditAPEnv(t)
-		seedRuns(t, a, GatewayCLI, reviewerMinRuns+2, "failed", 2*time.Minute)
-		fiveReset := a.clockNow().Add(3 * time.Hour).UTC().Truncate(time.Second)
-		if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
-			a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 87.0, fiveReset.UnixMilli(), "box"); err != nil {
-			t.Fatal(err)
-		}
-		roundID := startRound(a)
-
-		a.tick(61 * time.Second)
-		a.s.Wait()
-
-		_, au := a.roundAuditRow(roundID)
-		if au == nil {
-			t.Fatal("expected primary audit")
-		}
-		if au.Helpers == nil || !au.Helpers.Verify || au.Helpers.PanelFlipped || len(au.Helpers.Panel) == 0 {
-			t.Fatalf("primary audit helpers = %+v, want full Panel when low-quota skip suppresses :sonnet", au.Helpers)
-		}
-		if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv != nil {
-			t.Fatalf("unexpected :sonnet reviewer when low-quota skip fired: rv=%+v err=%v", rv, err)
-		}
-	})
-
-	t.Run("flipped primary finishing first waits for sonnet panel instead of dropping it", func(t *testing.T) {
-		t.Parallel()
-		a, box := auditAPEnv(t)
-		seedRuns(t, a, GatewayCLI, reviewerMinRuns+2, "failed", 2*time.Minute)
-		roundID := startRound(a)
-
-		a.tick(61 * time.Second)
-		a.s.Wait()
-
-		// Primary finishes first while :sonnet (carrying the Haiku panel) is still queued/running.
+		a, box, roundID, _, rv := unlikelyRound(t)
 		a.endAudit(box, "done", "Primary finding")
 		a.tick(time.Second)
-
-		rv, err := a.s.roundReviewer(a.ctx, roundID)
-		if err != nil || rv == nil {
-			t.Fatalf("expected :sonnet to exist: rv=%+v err=%v", rv, err)
-		}
-		if rv.Status == AuditCancelled {
-			t.Fatalf("flipped primary finishing first must not cancel panel-owning :sonnet (status=%s)", rv.Status)
-		}
 		if len(a.jobs) != 0 {
-			t.Fatalf("should wait for :sonnet panel before prompting session, got jobs=%+v", a.jobs)
+			t.Fatalf("prompted before the reviewer holding the panel ended: %+v", a.jobs)
 		}
-		if st := a.step(); !strings.Contains(st.detail, "carries the Haiku panel") {
-			t.Errorf("step detail = %q, want mention of waiting for Haiku panel", st.detail)
+		if got, err := a.s.auditRow(a.ctx, rv.ID); err != nil || got.Status == AuditCancelled {
+			t.Fatalf("the reviewer holding the panel was cancelled: %+v, %v", got, err)
 		}
-
-		// Once :sonnet finishes, the round hands off to :sonnet's findings and
-		// effectiveRoundAuditID resolves to :sonnet.
+		if st := a.step(); !strings.Contains(st.detail, "Haiku checks") {
+			t.Errorf("step detail = %q, want it to say the reviewer runs the Haiku checks", st.detail)
+		}
 		a.endReviewer(box, "done", "Sonnet panel finding")
 		a.tick(time.Second)
-		if len(a.jobs) != 1 {
-			t.Fatalf("expected 1 review prompt after :sonnet finished, got %+v", a.jobs)
+		if review := reviewOf(t, a); !strings.Contains(review, "Sonnet panel finding") {
+			t.Fatalf("review prompt = %q, want the reviewer's finding", review)
 		}
-		var in AutopilotJob
-		if err := json.Unmarshal(a.jobs[0].Input, &in); err != nil || !strings.Contains(in.Review, "Sonnet panel finding") {
-			t.Fatalf("review prompt = %+v (err %v), want Sonnet panel finding", in, err)
-		}
-		effID, err := a.s.effectiveRoundAuditID(a.ctx, a.s.db.R, roundID)
-		if err != nil || effID != rv.ID {
-			t.Fatalf("effectiveRoundAuditID = %d (err %v), want :sonnet #%d", effID, err, rv.ID)
+		if eff, err := a.s.effectiveRoundAuditID(a.ctx, a.s.db.R, roundID); err != nil || eff != rv.ID {
+			t.Fatalf("effectiveRoundAuditID = %d (%v), want the reviewer #%d", eff, err, rv.ID)
 		}
 	})
 
-	t.Run("flipped primary finishing first falls back to primary findings when sonnet fails", func(t *testing.T) {
+	t.Run("an audit ended without its panel answers when the reviewer fails", func(t *testing.T) {
 		t.Parallel()
-		a, box := auditAPEnv(t)
-		seedRuns(t, a, GatewayCLI, reviewerMinRuns+2, "failed", 2*time.Minute)
-		startRound(a)
-
-		a.tick(61 * time.Second)
-		a.s.Wait()
-
+		a, box, roundID, _, rv := unlikelyRound(t)
 		a.endAudit(box, "done", "Primary verified finding")
 		a.tick(time.Second)
 		if len(a.jobs) != 0 {
-			t.Fatalf("should wait while :sonnet is active, got %+v", a.jobs)
+			t.Fatalf("prompted while the reviewer runs: %+v", a.jobs)
 		}
-
 		a.endReviewer(box, "failed")
 		a.tick(time.Second)
-		if len(a.jobs) != 1 {
-			t.Fatalf("expected fallback to primary verified findings after :sonnet failed, got %+v", a.jobs)
+		if review := reviewOf(t, a); !strings.Contains(review, "Primary verified finding") {
+			t.Fatalf("review prompt = %q, want the audit's finding", review)
 		}
-		var in AutopilotJob
-		if err := json.Unmarshal(a.jobs[0].Input, &in); err != nil || !strings.Contains(in.Review, "Primary verified finding") {
-			t.Fatalf("review prompt = %+v (err %v), want Primary verified finding", in, err)
-		}
-	})
-
-	t.Run("unknown odds below reviewerMinRuns keeps panel on primary", func(t *testing.T) {
-		t.Parallel()
-		a, _ := auditAPEnv(t)
-		seedRuns(t, a, GatewayCLI, reviewerMinRuns-1, "failed", 2*time.Minute)
-		roundID := startRound(a)
-
-		a.tick(61 * time.Second)
-		a.s.Wait()
-
-		_, au := a.roundAuditRow(roundID)
-		if au == nil {
-			t.Fatal("expected primary audit")
-		}
-		if au.Helpers == nil || !au.Helpers.Verify || au.Helpers.PanelFlipped || len(au.Helpers.Panel) == 0 {
-			t.Fatalf("primary audit helpers = %+v, want full Panel on unknown odds", au.Helpers)
-		}
-		if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv != nil {
-			t.Fatalf("unexpected :sonnet reviewer on unknown odds: rv=%+v err=%v", rv, err)
+		// Nothing asks a fresh reviewer after the one holding the panel failed.
+		if now, err := a.s.roundReviewer(a.ctx, roundID); err != nil || (now != nil && now.ID != rv.ID) {
+			t.Fatalf("a new reviewer was asked for: %+v, %v", now, err)
 		}
 	})
 
-	t.Run("exact 0.5 odds boundary keeps panel on primary", func(t *testing.T) {
+	t.Run("an audit that ran its own panel doesn't wait for the reviewer", func(t *testing.T) {
 		t.Parallel()
-		a, _ := auditAPEnv(t)
-		seedRuns(t, a, GatewayCLI, 5, "done", 20*time.Minute)
-		seedRuns(t, a, GatewayCLI, 5, "failed", 2*time.Minute)
-		roundID := startRound(a)
-
-		a.tick(61 * time.Second)
-		a.s.Wait()
-
-		_, au := a.roundAuditRow(roundID)
-		if au == nil {
-			t.Fatal("expected primary audit")
-		}
-		if au.Helpers == nil || !au.Helpers.Verify || au.Helpers.PanelFlipped || len(au.Helpers.Panel) == 0 {
-			t.Fatalf("primary audit helpers = %+v, want full Panel at exact 0.5 boundary", au.Helpers)
-		}
-		if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv != nil {
-			t.Fatalf("unexpected :sonnet reviewer at exact 0.5 boundary: rv=%+v err=%v", rv, err)
-		}
-	})
-
-	t.Run("spent cursor skips to healthy gateway and keeps panel on primary", func(t *testing.T) {
-		t.Parallel()
-		a := reviewAPEnv(t)
-		taskGateway(t, a.s)
-		a.runner(a.admin, "cursorbox", func(r *RunnerRegistration) {
-			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
-			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
-		})
-		a.s.Forges = newPRForge()
-		// Cursor has terrible odds AND both Cursor models are recently spent,
-		// so advanceAuditNow skips Cursor and runs on healthy Gateway.
-		seedRuns(t, a, "cursor", reviewerMinRuns+2, "failed", 2*time.Minute)
-		seedRuns(t, a, GatewayCLI, reviewerMinRuns+2, "done", 20*time.Minute)
-		a.s.auditSpent.note(a.clockNow(), a.admin.User.ID, "cursor", "grok-4.7-high")
-		a.s.auditSpent.note(a.clockNow(), a.admin.User.ID, "cursor", "grok-4.7-medium")
-		roundID := startRound(a)
-
-		a.tick(61 * time.Second)
-		a.s.Wait()
-
-		_, au := a.roundAuditRow(roundID)
-		if au == nil {
-			t.Fatal("expected primary audit")
-		}
-		if au.Helpers == nil || !au.Helpers.Verify || au.Helpers.PanelFlipped || len(au.Helpers.Panel) == 0 {
-			t.Fatalf("primary audit helpers = %+v, want full Panel when spent cursor skips to healthy gateway", au.Helpers)
-		}
-		if rv, err := a.s.roundReviewer(a.ctx, roundID); err != nil || rv != nil {
-			t.Fatalf("unexpected :sonnet reviewer when healthy gateway took the audit: rv=%+v err=%v", rv, err)
-		}
-	})
-
-	t.Run("auditForRound with flip disabled keeps panel on unlikely odds", func(t *testing.T) {
-		t.Parallel()
-		a, _ := auditAPEnv(t)
-		seedRuns(t, a, GatewayCLI, reviewerMinRuns+2, "failed", 2*time.Minute)
-		roundID := startRound(a)
-		st := a.step()
-		round := a.round(roundID)
-
-		id, err := a.s.auditForRound(a.ctx, st, round, nil, reviewOtherAuditKey)
-		if err != nil {
+		a, box, _, _, rv := unlikelyRound(t)
+		// The reviewer is gone when a runner takes the audit, so the audit
+		// runs the panel; a reviewer asked again later holds none of it.
+		if _, err := a.s.CancelAudit(a.ctx, SystemActor(), rv.ID); err != nil {
 			t.Fatal(err)
 		}
-		other, err := a.s.auditRow(a.ctx, id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if other.Helpers == nil || !other.Helpers.Verify || other.Helpers.PanelFlipped || len(other.Helpers.Panel) == 0 {
-			t.Fatalf(":other audit helpers = %+v, want full Panel when flipPrimaryPanel is false", other.Helpers)
+		a.endAudit(box, "done", "Primary panel finding")
+		a.tick(time.Second)
+		if review := reviewOf(t, a); !strings.Contains(review, "Primary panel finding") {
+			t.Fatalf("review prompt = %q, want the audit's finding", review)
 		}
 	})
 }

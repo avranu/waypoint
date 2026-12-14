@@ -581,11 +581,25 @@ func (s *Service) priorPanel(ctx context.Context, auditID int64) []AuditHelperRu
 	return s.roundPanelRuns(ctx, round)
 }
 
-// roundPanelSiblingRunningQ reports whether another reviewer audit of the same
-// review round currently has a running job (excluding excludeJobID) with a
-// Haiku panel attached (WP-1544, WP-2021). Accepts a queryer so claimRunnerJob
-// can run it atomically inside its write transaction.
-func (s *Service) roundPanelSiblingRunningQ(ctx context.Context, q queryer, auditID, excludeJobID int64) (bool, error) {
+// roundPanelHeldElsewhereQ reports whether the Haiku panel of a job of
+// auditID that a runner is taking (excludeJobID) belongs to another audit of
+// the same review round, so the job runs without it:
+//
+//   - another reviewer audit of the round has a running job with a panel
+//     attached (WP-1544, WP-2021);
+//   - the job is the round's own audit (its first or :other) and the round's
+//     Claude reviewer has a queued or running job with a panel (WP-2123).
+//     A reviewer starts beside the round's audit when that audit likely
+//     won't end in time (planReview), so the reviewer, which likely answers
+//     the round, owns the panel even when a runner takes the audit first.
+//     The reviewer's own claim then finds no running sibling with a panel.
+//
+// Ownership is read from the jobs as they are at the claim: a reviewer that
+// was never asked for, or already failed, was cancelled or withdrawn, holds
+// nothing, and every new job of the audit (a retry, the chain's next model)
+// asks again. Accepts a queryer so claimRunnerJob can run it atomically
+// inside its write transaction.
+func (s *Service) roundPanelHeldElsewhereQ(ctx context.Context, q queryer, auditID, excludeJobID int64) (bool, error) {
 	var key string
 	if err := q.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, auditID).Scan(&key); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -598,14 +612,34 @@ func (s *Service) roundPanelSiblingRunningQ(ctx context.Context, q queryer, audi
 		return false, nil
 	}
 	num := strconv.FormatInt(round, 10)
-	var siblingRunning bool
+	reviewer := fmt.Sprintf(reviewerAuditKey, round)
+	roundOwn := key == fmt.Sprintf(reviewAuditKey, round) || key == fmt.Sprintf(reviewOtherAuditKey, round)
+	var held bool
 	err := q.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM code_audits a
 		JOIN runner_jobs j ON j.id = a.job_id
-		WHERE (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?) AND a.id != ? AND j.id != ? AND j.state = 'running'
+		WHERE (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?) AND a.id != ? AND j.id != ?
+			AND (j.state = 'running' OR (? AND a.request_key = ? AND a.status IN (?, ?) AND j.state = 'queued'))
 			AND coalesce(json_extract(j.input, '$.helpers.panel'), '') NOT IN ('', '[]')
-	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(round), auditID, excludeJobID).Scan(&siblingRunning)
-	return siblingRunning, err
+	)`, "review-round:"+num, reviewer, "review-round:"+num+":other", roundFamilyPrefix(round), auditID, excludeJobID,
+		roundOwn, reviewer, AuditQueued, AuditRunning).Scan(&held)
+	return held, err
+}
+
+// ranWithoutPanel reports whether a's current job ran without the Haiku
+// panel its audit asks for: a runner took it while another audit of the
+// round held the panel, and the claim recorded the input it ran
+// (roundPanelHeldElsewhereQ, claimRunnerJob).
+func (s *Service) ranWithoutPanel(ctx context.Context, a *CodeAudit) (bool, error) {
+	if a == nil || a.Helpers == nil || len(a.Helpers.Panel) == 0 || a.JobID == nil {
+		return false, nil
+	}
+	var stripped bool
+	err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(input, '$.helpers.panel'), '') IN ('', '[]') FROM runner_jobs WHERE id = ?`, *a.JobID).Scan(&stripped)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return stripped, err
 }
 
 // settleRoundSiblings reads in the finished jobs of the round's other

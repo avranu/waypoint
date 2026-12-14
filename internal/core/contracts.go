@@ -327,20 +327,13 @@ type AgentJob struct {
 // a check of each of its findings against the code after it. Model is the
 // helpers' model on CLI (claude/haiku).
 type AuditHelpers struct {
-	Panel []PanelCheck `json:"panel,omitempty"`
-	// PanelFlipped records that WP-2123 intentionally omitted Panel from this
-	// primary round audit because primary landing odds were unlikely at round
-	// start and Haiku panel ownership was handed to the sibling :sonnet
-	// reviewer. Persisted so retries/later ticks still launch :sonnet and so a
-	// flipped primary finishing first waits for :sonnet's panel instead of
-	// dropping it; never set when a pipeline naturally configures zero checks.
-	PanelFlipped bool   `json:"panel_flipped,omitempty"`
-	Context      string `json:"context,omitempty"`
-	Verify       bool   `json:"verify,omitempty"`
-	CLI          string `json:"cli"`
-	Model        string `json:"model"`
-	MaxFindings  int    `json:"max_findings,omitempty"`
-	DiffType     string `json:"diff_type,omitempty"`
+	Panel       []PanelCheck `json:"panel,omitempty"`
+	Context     string       `json:"context,omitempty"`
+	Verify      bool         `json:"verify,omitempty"`
+	CLI         string       `json:"cli"`
+	Model       string       `json:"model"`
+	MaxFindings int          `json:"max_findings,omitempty"`
+	DiffType    string       `json:"diff_type,omitempty"`
 	// Prior are done, unanswered panel runs of the round's reviewer audits, from an attempt
 	// that failed, with the range each read (Row: its record). The runner
 	// takes a run whose range is its own as it is and runs the other

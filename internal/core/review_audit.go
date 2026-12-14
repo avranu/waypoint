@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 	"time"
@@ -421,11 +420,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		return s.planByReviewer(ctx, st, review, rv, first, own, ra.note, ra.at, now)
 	}
 	if ra.id == 0 {
-		id, err := s.requestRoundAuditForKey(ctx, st, review, first, reviewAuditKey, roundAuditOpts{
-			gate:             &gate,
-			now:              now,
-			flipPrimaryPanel: rv == nil,
-		})
+		id, err := s.auditForRound(ctx, st, review, first, reviewAuditKey)
 		switch {
 		case errors.Is(err, errNoRoundPR):
 			return fallback("the task has no open pull request to audit", false)
@@ -489,6 +484,24 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		if err := s.loadFindings(ctx, a); err != nil {
 			return reviewPlan{}, err
 		}
+		// The audit ran without its Haiku panel, which the round's Claude
+		// reviewer held when a runner took the audit (roundPanelHeldElsewhereQ,
+		// WP-2123): its findings alone would leave the round with no panel, so
+		// the reviewer answers while it can. It is waited for (reviewerFault
+		// bounds it), and once done it answers with any council siblings
+		// settled onto it (planByReviewer), not onto this audit. A reviewer
+		// that can't answer leaves this audit's findings, as before.
+		if ours && rv != nil {
+			yielded, err := s.ranWithoutPanel(ctx, a)
+			if err != nil {
+				return reviewPlan{}, err
+			}
+			if yielded {
+				if plan, ok, err := s.planOnPanelHolder(ctx, st, review, a, rv, first, own, who, note, ra.at, now); err != nil || ok {
+					return plan, err
+				}
+			}
+		}
 		if waitCouncil, cerr := s.settleCouncilSiblings(ctx, st, review, first, a, ra.at, now); cerr != nil {
 			return reviewPlan{}, cerr
 		} else if waitCouncil != "" {
@@ -496,48 +509,6 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 		if a.readNothing() && len(a.Findings) == 0 {
 			return fallback(fmt.Sprintf("%s audit #%d found nothing to read in the change", upperFirst(who), a.ID), false)
-		}
-		// WP-2123: if Haiku panel ownership was flipped from this primary audit
-		// to :sonnet, do not cancel an active :sonnet reviewer carrying the
-		// panel when primary finishes without one. Wait for :sonnet (bounded by
-		// reviewerFault), hand off to :sonnet once it finishes cleanly, or fall
-		// back to primary's verified findings if :sonnet failed, faulted, or
-		// read nothing.
-		if ours && a.Helpers != nil && a.Helpers.PanelFlipped {
-			sameAsReviewer := strings.EqualFold(auditActiveModel(a), auditModelName(stakes.reviewer()))
-			if rv == nil && !sameAsReviewer && !gate.paused() && !quotaSkipOnly(ctx) && now < review.createdAt+reviewAuditPatience.Milliseconds() {
-				if refused, rerr := askReviewer(); rerr != nil {
-					return reviewPlan{}, rerr
-				} else if refused != "" {
-					s.log.Info("review round: flipped primary finished without reviewer; using primary findings", "round", review.id, "audit", a.ID, "why", refused)
-				}
-			}
-			if rv != nil {
-				switch rv.Status {
-				case AuditQueued, AuditRunning:
-					fault, ferr := s.reviewerFault(ctx, rv, review.createdAt, now)
-					if ferr != nil {
-						return reviewPlan{}, ferr
-					}
-					if fault == "" {
-						return reviewPlan{wait: fmt.Sprintf("waiting for %s (which carries the Haiku panel after %s audit #%d finished without one) of %s",
-							reviewerLabel(rv), who, a.ID, review.label())}, nil
-					}
-					s.log.Info("review round: panel-owning Claude review couldn't go on after flipped primary finished", "round", review.id, "audit", a.ID, "reviewer", rv.ID, "why", fault)
-					s.dropReviewer(ctx, rv)
-				case AuditDone:
-					if err := s.loadFindings(ctx, rv); err != nil {
-						return reviewPlan{}, err
-					}
-					if !rv.readNothing() || len(rv.Findings) > 0 {
-						why := fmt.Sprintf("%s audit #%d finished without the Haiku panel; using %s", upperFirst(who), a.ID, reviewerLabel(rv))
-						if err := note(why); err != nil {
-							return reviewPlan{}, err
-						}
-						return s.planFromFindings(ctx, review, rv, first, now)
-					}
-				}
-			}
 		}
 		s.dropReviewer(ctx, rv)
 		return s.planFromFindings(ctx, review, a, first, now)
@@ -597,8 +568,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			s.log.Info("review round: no off-Claude audit could replace its audit; the audit stays", "round", review.id, "audit", a.ID, "why", refused)
 			offClaudeOther, skipUnlikely = false, true
 		}
-		panelFlipped := ours && a.Helpers != nil && a.Helpers.PanelFlipped
-		if rv == nil && !waitOnIt && (now >= patience || (!skipUnlikely && (odds.unlikely() || panelFlipped))) {
+		if rv == nil && !waitOnIt && (now >= patience || (!skipUnlikely && odds.unlikely())) {
 			// A finished council sibling stands in only where the old flow
 			// used one: when no Claude reviewer can start, or (as the skip's
 			// beforeSkip) when low quota would otherwise drop the review.
@@ -751,6 +721,43 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 		return another(why, false, tried)
 	}
+}
+
+// planOnPanelHolder is the plan of a round whose audit a ended without its
+// Haiku panel because the round's reviewer rv held it (ranWithoutPanel): a
+// wait for rv while it runs, or rv's findings once it is done. ok is false
+// when rv can't answer (it ended otherwise, read nothing, or reviewerFault
+// gave up on it, which drops it); the round then goes on a's findings.
+func (s *Service) planOnPanelHolder(ctx context.Context, st *stepRow, review *roundRow, a, rv *CodeAudit, first *beforePR, own reviewPlan, who string, note func(string) error, roundAuditAt, now int64) (plan reviewPlan, ok bool, err error) {
+	switch rv.Status {
+	case AuditQueued, AuditRunning:
+		fault, err := s.reviewerFault(ctx, rv, review.createdAt, now)
+		if err != nil {
+			return reviewPlan{}, false, err
+		}
+		if fault == "" {
+			return reviewPlan{wait: fmt.Sprintf("waiting for %s (a new Claude Code session) of %s: it runs the Haiku checks %s audit #%d, which has ended, left to it",
+				reviewerLabel(rv), review.label(), who, a.ID)}, true, nil
+		}
+		s.log.Info("review round: the Claude review holding the Haiku checks can't go on; using its audit's findings", "round", review.id, "audit", a.ID, "reviewer", rv.ID, "why", fault)
+		s.dropReviewer(ctx, rv)
+		return reviewPlan{}, false, nil
+	case AuditDone:
+		if err := s.loadFindings(ctx, rv); err != nil {
+			return reviewPlan{}, false, err
+		}
+		if rv.readNothing() && len(rv.Findings) == 0 {
+			return reviewPlan{}, false, nil
+		}
+		why := fmt.Sprintf("%s audit #%d ended without the Haiku checks, which %s ran; the round uses its findings", upperFirst(who), a.ID, reviewerLabel(rv))
+		if err := note(why); err != nil {
+			return reviewPlan{}, false, err
+		}
+		plan, err := s.planByReviewer(ctx, st, review, rv, first, own, why, roundAuditAt, now)
+		return plan, true, err
+	}
+	s.log.Info("review round: the Claude review holding the Haiku checks didn't answer; using its audit's findings", "round", review.id, "audit", a.ID, "reviewer", rv.ID, "status", rv.Status)
+	return reviewPlan{}, false, nil
 }
 
 // planFromFindings is the plan of a round whose audit a (the round's, or
@@ -1751,30 +1758,7 @@ func (e auditRefused) Unwrap() error { return e.error }
 // else a new one of the audits' own models (defaultAuditChain), held to the
 // round's bar (roundStakes), of the branch b before the pull request;
 // for key reviewerAuditKey, the round's reviewer (roundStakes.reviewer).
-// roundAuditOpts carries optional round-start context for
-// requestRoundAuditForKey so callers do not pass positional booleans or
-// sentinel zero timestamps.
-type roundAuditOpts struct {
-	gate             *claudeGate
-	now              int64
-	flipPrimaryPanel bool
-}
-
 func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundRow, b *beforePR, key string) (int64, error) {
-	return s.requestRoundAuditForKey(ctx, st, review, b, key, roundAuditOpts{})
-}
-
-// requestRoundAuditForKey is auditForRound with round-start panel-ownership
-// flip support (WP-2123): when creating a new primary audit (key ==
-// reviewAuditKey, opts.flipPrimaryPanel == true) whose primary CLI already has
-// unlikely landing odds and pre-checks show a Claude reviewer (:sonnet) can
-// launch beside it, the primary audit is requested with helpers.Panel = nil and
-// helpers.PanelFlipped = true (keeping Verify: true) so the sibling reviewer
-// owns the full Haiku panel and no panel runs are wasted on a doomed primary.
-// Persisting PanelFlipped on the audit ensures planReview still launches
-// :sonnet across retries or later ticks and waits for :sonnet's panel if
-// primary finishes first.
-func (s *Service) requestRoundAuditForKey(ctx context.Context, st *stepRow, review *roundRow, b *beforePR, key string, opts roundAuditOpts) (int64, error) {
 	var model string
 	if err := s.db.R.QueryRowContext(ctx, `SELECT model FROM agent_sessions WHERE id = ?`, st.sessionID).Scan(&model); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
@@ -1783,12 +1767,7 @@ func (s *Service) requestRoundAuditForKey(ctx context.Context, st *stepRow, revi
 	if err != nil {
 		return 0, err
 	}
-	var gate claudeGate
-	if opts.gate != nil {
-		gate = *opts.gate
-	} else {
-		gate = s.claudeGateFor(ctx, st)
-	}
+	gate := s.claudeGateFor(ctx, st)
 	bar := stakes.barFor(key)
 	if key == reviewOtherAuditKey && bar != "" && gate.paused() {
 		bar = reviewFloorBar
@@ -1846,29 +1825,9 @@ func (s *Service) requestRoundAuditForKey(ctx context.Context, st *stepRow, revi
 		in.chain = chain
 		return nil
 	}
-	maybeFlipPanel := func(repo string) error {
-		if key != reviewAuditKey || !opts.flipPrimaryPanel || in.helpers == nil || len(in.helpers.Panel) == 0 {
-			return nil
-		}
-		now := opts.now
-		if now == 0 {
-			now = s.nowMS()
-		}
-		flip, err := s.shouldFlipPrimaryPanel(ctx, st, review, repo, gate, stakes, in.requestKey, in.chain, in.targetFamily, now)
-		if err != nil || !flip {
-			return err
-		}
-		in.helpers.Panel = nil
-		in.helpers.Context = ""
-		in.helpers.PanelFlipped = true
-		return nil
-	}
 	if b != nil {
 		applyCouncilPrimary(b.Repo)
 		if err := filterOffClaude(); err != nil {
-			return 0, err
-		}
-		if err := maybeFlipPanel(b.Repo); err != nil {
 			return 0, err
 		}
 		in.Project, in.Repo, in.Target, in.Ref, in.Base = b.Project, b.Repo, "branch", b.Branch, b.Base
@@ -1890,138 +1849,8 @@ func (s *Service) requestRoundAuditForKey(ctx context.Context, st *stepRow, revi
 	if err := filterOffClaude(); err != nil {
 		return 0, err
 	}
-	if err := maybeFlipPanel(pr.Repo); err != nil {
-		return 0, err
-	}
 	in.PRID = pr.ID
 	return s.requestRoundAudit(ctx, review, in)
-}
-
-// shouldFlipPrimaryPanel reports whether a newly-launched primary audit at
-// round start should drop its Haiku panel (keeping Verify: true) so the
-// immediately-launched Claude reviewer (:sonnet) owns the panel instead
-// (WP-2123). Returns false whenever a Claude reviewer will not actually start
-// beside the primary (paused Claude gate, quota-skip-only mode, low-quota skip,
-// primary already on the reviewer's own model, or no Claude runner available)
-// or when the primary CLI's landing odds are healthy or unknown.
-func (s *Service) shouldFlipPrimaryPanel(ctx context.Context, st *stepRow, review *roundRow, repo string, gate claudeGate, stakes roundStakes, requestKey string, chain []AgentModel, targetFamily string, now int64) (bool, error) {
-	if gate.paused() || quotaSkipOnly(ctx) || len(chain) == 0 {
-		return false, nil
-	}
-	firstSlot, ok := s.firstPrimaryAuditSlot(ctx, st.userID, requestKey, chain, targetFamily)
-	if !ok {
-		return false, nil
-	}
-	reviewer := stakes.reviewer()
-	if strings.EqualFold(auditModelName(firstSlot), auditModelName(reviewer)) {
-		return false, nil
-	}
-	if s.auditRunnersWhy(ctx, st.userID, []AgentModel{reviewer}) != "" {
-		return false, nil
-	}
-	skip, err := s.willLowQuotaSkipReview(ctx, st, review, repo)
-	if err != nil || skip {
-		return false, err
-	}
-	if now == 0 {
-		now = s.nowMS()
-	}
-	patience := review.createdAt + reviewAuditPatience.Milliseconds()
-	probeAudit := &CodeAudit{Models: []string{auditModelName(firstSlot)}}
-	probeJob := &RunnerJobInfo{ID: math.MaxInt64, State: "queued", needs: jobNeeds{cli: firstSlot.CLI}}
-	odds := s.auditLandingChance(ctx, probeAudit, probeJob, patience, now)
-	if !odds.unlikely() {
-		return false, nil
-	}
-	s.log.Info("review round: flipping Haiku panel ownership to Claude reviewer on unlikely primary odds",
-		"round", review.id, "primary_cli", firstSlot.CLI, "primary_model", auditModelName(firstSlot),
-		"reviewer", auditModelName(reviewer), "chance", odds.chance, "in", odds.in, "runs", odds.runs)
-	return true, nil
-}
-
-// firstPrimaryAuditSlot returns the first slot of chain that advanceAuditNow
-// will enqueue for ownerID, skipping sibling-covered models, cooled-down
-// gateway slots, recently-spent non-gateway slots with another runnable CLI,
-// and slots without a matching online runner (matching advanceAuditNow's slot
-// selection).
-func (s *Service) firstPrimaryAuditSlot(ctx context.Context, ownerID int64, requestKey string, chain []AgentModel, targetFamily string) (AgentModel, bool) {
-	if len(chain) == 0 {
-		return AgentModel{}, false
-	}
-	now := s.now()
-	probeAudit := &CodeAudit{Purpose: AuditReview, requestKey: requestKey}
-	probe := func(m AgentModel) json.RawMessage {
-		raw, _ := json.Marshal(AgentJob{
-			CLI:        m.CLI,
-			Model:      m.Model,
-			Prompt:     "probe",
-			Repo:       "https://example.invalid/probe.git",
-			Base:       "main",
-			ReadOnly:   true,
-			Permission: AgentRead,
-		})
-		return raw
-	}
-	hasOtherRunnableCLI := func(after int, cli string) bool {
-		for _, x := range chain[after+1:] {
-			if x.CLI == cli {
-				continue
-			}
-			if x.CLI == GatewayCLI {
-				if s.gatewayAuditWhyFor(ctx, x.Model, targetFamily) != "" {
-					continue
-				}
-			} else if s.auditSpent.active(now, ownerID, x.CLI, x.Model) {
-				continue
-			}
-			if s.hasOnlineRunner(ctx, ownerID, JobAudit, probe(x)) {
-				return true
-			}
-		}
-		return false
-	}
-	for i, m := range chain {
-		if m.CLI != GatewayCLI && s.roundHasSiblingModelAudit(ctx, probeAudit, auditModelName(m)) {
-			continue
-		}
-		if m.CLI == GatewayCLI {
-			if s.gatewayAuditWhyFor(ctx, m.Model, targetFamily) != "" {
-				continue
-			}
-			if s.auditRunnersWhy(ctx, ownerID, []AgentModel{m}) != "" {
-				continue
-			}
-			return m, true
-		}
-		if i < len(chain)-1 {
-			if s.auditSpent.active(now, ownerID, m.CLI, m.Model) && hasOtherRunnableCLI(i, m.CLI) {
-				continue
-			}
-			if !s.hasOnlineRunner(ctx, ownerID, JobAudit, probe(m)) {
-				continue
-			}
-		}
-		if s.auditRunnersWhy(ctx, ownerID, []AgentModel{m}) != "" {
-			continue
-		}
-		return m, true
-	}
-	return AgentModel{}, false
-}
-
-// willLowQuotaSkipReview reports (read-only, with no side effects) whether
-// maybeQuotaSkipReviewAfter would skip the Claude fallback for low quota
-// instead of launching a Claude reviewer.
-func (s *Service) willLowQuotaSkipReview(ctx context.Context, st *stepRow, review *roundRow, repo string) (bool, error) {
-	dec, _, err := s.roundQuotaDecision(ctx, st.userID, st.projectID)
-	if err != nil || !dec.Low {
-		return false, err
-	}
-	projectID := s.resolveQuotaProjectID(ctx, st.projectID, review.issueID, repo)
-	if projectID == 0 {
-		return false, nil
-	}
-	return s.repoAllowsLowQuotaReviewSkip(ctx, projectID, repo)
 }
 
 // roundAsks is what a review round's audit asks beyond any audit of the
