@@ -989,7 +989,7 @@ func (s *Service) dispatchPeriodicReviewRun(
 				lastErr = err
 				continue
 			}
-			if !s.markPeriodicRunRunning(ctx, runID, p.ID, m.Label(), job.ID) {
+			if !s.markPeriodicRunRunning(ctx, runID, p.ID, m.Label(), job.ID, true) {
 				s.cancelStepJob(ctx, job.ID, "periodic review already finalized or cancelled")
 			}
 			return
@@ -1015,9 +1015,9 @@ func (s *Service) dispatchPeriodicReviewRun(
 				res, err := t.ExecContext(ctx, `
 					UPDATE periodic_review_runs
 					SET status = ?, model = ?
-					WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
+					WHERE id = ? AND status = ?`,
 					periodicreview.StatusRunning, cmp(modelName, "gateway/automation"), runID,
-					periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
+					periodicreview.StatusQueued,
 				)
 				if err != nil {
 					return err
@@ -1053,13 +1053,19 @@ func (s *Service) dispatchPeriodicReviewRun(
 	s.failPeriodicReviewRun(ctx, runID, p.ID, p.Key, cadence, ownerID, why)
 }
 
-func (s *Service) markPeriodicRunRunning(ctx context.Context, runID, projectID int64, model string, jobID int64) bool {
+// markPeriodicRunRunning moves a run to running. With firstDispatch the run must
+// still be queued, so a manual trigger and the queued-run sweep cannot both claim it.
+func (s *Service) markPeriodicRunRunning(ctx context.Context, runID, projectID int64, model string, jobID int64, firstDispatch bool) bool {
 	var updated bool
+	onlyFrom := ""
+	if firstDispatch {
+		onlyFrom = " AND status = '" + periodicreview.StatusQueued + "'"
+	}
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		res, err := t.ExecContext(ctx, `
 			UPDATE periodic_review_runs
 			SET status = ?, model = ?, runner_job_id = ?
-			WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
+			WHERE id = ? AND status NOT IN (?, ?, ?, ?)`+onlyFrom,
 			periodicreview.StatusRunning, model, jobID, runID,
 			periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
 		)
@@ -1211,7 +1217,7 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 			s.log.WarnContext(ctx, "enqueue fallback periodic review job", "run", rec.ID, "model", m.Label(), "err", err)
 			continue
 		}
-		if !s.markPeriodicRunRunning(ctx, rec.ID, rec.ProjectID, m.Label(), job.ID) {
+		if !s.markPeriodicRunRunning(ctx, rec.ID, rec.ProjectID, m.Label(), job.ID, false) {
 			s.cancelStepJob(ctx, job.ID, "periodic review already finalized or cancelled")
 			return true
 		}

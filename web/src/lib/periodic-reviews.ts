@@ -588,8 +588,8 @@ export function verifyStatusMeta(status: string): { label: string; tone: BadgeTo
 
 export function formatSeconds(sec: number): string {
   if (!Number.isFinite(sec) || sec <= 0) return '0s'
-  if (sec < 60) return `${Math.round(sec)}s`
   const total = Math.round(sec)
+  if (total < 60) return `${total}s`
   const m = Math.floor(total / 60)
   const s = total % 60
   if (m < 60) return s > 0 ? `${m}m ${s}s` : `${m}m`
@@ -600,8 +600,8 @@ export function formatSeconds(sec: number): string {
 
 export function formatMinutes(min: number): string {
   if (!Number.isFinite(min) || min <= 0) return '0m'
-  if (min < 60) return `${Math.round(min)}m`
   const total = Math.round(min)
+  if (total < 60) return `${total}m`
   const h = Math.floor(total / 60)
   const m = total % 60
   return m > 0 ? `${h}h ${m}m` : `${h}h`
