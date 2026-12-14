@@ -758,9 +758,9 @@ func sessionFitsStart(ctx context.Context, q queryer, stepID, sessionID int64) (
 }
 
 // activeDispatchAllowsExplicitTake reports whether an explicit `wp next KEY`
-// (AgentTake) from (userID, sessionID), made with runner job runnerJob's
-// token if any, may claim issueID while an active autopilot dispatch holds
-// it, and whether it may bind to an unbound step.
+// (AgentTake) by agent from (userID, sessionID), made with runner job
+// runnerJob's token if any, may claim issueID while an active autopilot
+// dispatch holds it, and whether it may bind to an unbound step.
 //
 // The dispatch's active_issue lock, not the issue's claim lease, is what keeps
 // other starts off the task, so a starting dispatch does not lapse with its
@@ -773,18 +773,20 @@ func sessionFitsStart(ctx context.Context, q queryer, stepID, sessionID int64) (
 //
 //   - Bound live dispatch: allowed ONLY for the bound session itself.
 //   - Starting step, its own in-session step's session: allowed.
-//   - Starting step, from the step's own launch job: allowed with no session
-//     (T3's prestart take); with one, only if sessionFitsStart (and bound).
-//     Anyone else waits until the start ends.
+//   - Starting step, no session (T3's prestart take): allowed only from the
+//     step's own launch job.
+//   - Starting step, a new session taking it (a tmux start's): allowed (and
+//     bound) from that job or as the step's agent, only if sessionFitsStart.
 //   - Started step, a session adopting it: allowed (and bound) only if
 //     sessionFitsStart; with no branch/worktree to match, the take's claim
 //     must also still be held by this agent.
-func (s *Service) activeDispatchAllowsExplicitTake(ctx context.Context, q queryer, issueID, userID, sessionID, runnerJob int64, claimActive bool, now int64) (allowed, mayBind bool, err error) {
+func (s *Service) activeDispatchAllowsExplicitTake(ctx context.Context, q queryer, issueID, userID, sessionID, runnerJob int64, agent string, claimActive bool, now int64) (allowed, mayBind bool, err error) {
 	var d activeDispatchRow
 	var stepSession, stepJob sql.NullInt64
-	err = q.QueryRowContext(ctx, `SELECT id, user_id, project_id, active_issue, state, created_at, updated_at, session_id, job_id, next_session, next_branch, next_worktree
+	var stepAgent string
+	err = q.QueryRowContext(ctx, `SELECT id, user_id, project_id, active_issue, state, created_at, updated_at, session_id, job_id, agent, next_session, next_branch, next_worktree
 		FROM autopilot_steps WHERE active_issue = ?`, issueID).
-		Scan(&d.stepID, &d.userID, &d.projectID, &d.issueID, &d.state, &d.createdAt, &d.updatedAt, &stepSession, &stepJob, &d.nextSession, &d.nextBranch, &d.nextWorktree)
+		Scan(&d.stepID, &d.userID, &d.projectID, &d.issueID, &d.state, &d.createdAt, &d.updatedAt, &stepSession, &stepJob, &stepAgent, &d.nextSession, &d.nextBranch, &d.nextWorktree)
 	if err == sql.ErrNoRows {
 		return true, false, nil
 	}
@@ -805,11 +807,12 @@ func (s *Service) activeDispatchAllowsExplicitTake(ctx context.Context, q querye
 		if sessionID != 0 && stepSession.Valid && stepSession.Int64 == sessionID {
 			return true, false, nil
 		}
-		if runnerJob == 0 || !stepJob.Valid || stepJob.Int64 != runnerJob {
-			return false, false, nil
-		}
+		ownJob := runnerJob != 0 && stepJob.Valid && stepJob.Int64 == runnerJob
 		if sessionID == 0 {
-			return true, false, nil
+			return ownJob, false, nil
+		}
+		if !ownJob && (stepAgent == "" || normalizeAgent(agent) != normalizeAgent(stepAgent)) {
+			return false, false, nil
 		}
 	} else if sessionID == 0 || (d.nextBranch == "" && d.nextWorktree == "" && !claimActive) {
 		return false, false, nil
