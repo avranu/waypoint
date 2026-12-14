@@ -1122,7 +1122,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 	ran := false
 	for a.Slot < len(a.chain) {
 		m := a.chain[a.Slot]
-		if m.CLI != GatewayCLI && s.roundHasSiblingModelAudit(ctx, a, auditModelName(m)) {
+		if m.CLI != GatewayCLI && !s.isPanelSynthesizerSlot(ctx, a, m) && s.roundHasSiblingModelAudit(ctx, a, auditModelName(m)) {
 			a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: "sibling review-round audit already runs " + auditModelName(m), At: s.nowMS()})
 			a.Slot++
 			continue
@@ -1325,6 +1325,9 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		s.endAuditChain(ctx, a, last)
 		return
 	}
+	if s.tryPanelSynthesizerFallback(ctx, a, repo) {
+		return
+	}
 	s.failAudit(ctx, a, "no model of the chain could be started: "+last)
 }
 
@@ -1357,6 +1360,12 @@ func (s *Service) failAudit(ctx context.Context, a *CodeAudit, why string) {
 // endAudit records a final status (and, when done, the findings).
 func (s *Service) endAudit(ctx context.Context, a *CodeAudit, status, why string, found *auditAnswer) {
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		var promotedHelperRows []int64
+		if (status == AuditFailed || status == AuditLimited) && found == nil {
+			if pf, rows := s.promoteConfirmedPanelOnFailureTx(ctx, t, a, status, why); pf != nil {
+				status, why, found, promotedHelperRows = AuditDone, "", pf, rows
+			}
+		}
 		count := -1
 		if a.CommitCount != nil {
 			count = *a.CommitCount
@@ -1381,6 +1390,11 @@ func (s *Service) endAudit(ctx context.Context, a *CodeAudit, status, why string
 		}
 		if err := s.insertHelperRuns(ctx, t, a.ID, a.HelperRuns, found != nil, s.nowMS()); err != nil {
 			return err
+		}
+		if len(promotedHelperRows) > 0 {
+			if err := s.markPromotedHelperRunsAnswered(ctx, t, a.ID, promotedHelperRows, s.nowMS()); err != nil {
+				return err
+			}
 		}
 		if len(a.HelperRuns) > 0 || a.Helpers != nil {
 			t.emit(&Event{Kind: EvReviewLoopRecorded, ProjectID: a.projectID})
@@ -1817,6 +1831,9 @@ func unreadableTries(a *CodeAudit) int {
 // being why it did: the whole chain again later when a model was busy, or
 // the audit's end.
 func (s *Service) endAuditChain(ctx context.Context, a *CodeAudit, last string) {
+	if s.tryPanelSynthesizerFallback(ctx, a, nil) {
+		return
+	}
 	var busy, spent, unreadable bool
 	for _, x := range a.Attempts {
 		if x.Round != a.Retries {
@@ -1852,6 +1869,9 @@ func (s *Service) endAuditChain(ctx context.Context, a *CodeAudit, last string) 
 // would hold it twice as long.
 // A pass that hit a usage limit is not run again either.
 func (s *Service) endAuditFailed(ctx context.Context, a *CodeAudit, why string) {
+	if s.tryPanelSynthesizerFallback(ctx, a, nil) {
+		return
+	}
 	own, err := s.isPRAudit(ctx, a)
 	var rerun bool
 	if err == nil && own {
