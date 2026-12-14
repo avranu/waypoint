@@ -45,6 +45,7 @@ const (
 	StructuredStageRevising  = stages.StateRevising
 	StructuredStageDone      = stages.StateDone
 	StructuredStageSkipped   = stages.StateSkipped
+	StructuredStageFallback  = stages.StateFallback
 	StructuredStageFailed    = stages.StateFailed
 	StructuredStageAborted   = stages.StateAborted
 

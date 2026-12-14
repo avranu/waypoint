@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 )
 
@@ -197,6 +198,9 @@ func (s *Service) AgentNext(ctx context.Context, actor *Actor, q AgentQuery) (*A
 			skipped = append(skipped, i.Key+" ("+where+")")
 			continue
 		}
+		if s.hasFailedStage(ctx, i.ID) {
+			continue
+		}
 		if !q.Peek {
 			if err := s.renewClaim(ctx, actor, iid, id); err != nil {
 				return nil, err
@@ -244,11 +248,15 @@ func (s *Service) AgentNext(ctx context.Context, actor *Actor, q AgentQuery) (*A
 			why = whyQueued(i, 0, nil, today, qi.planned, qi.unblocks)
 		}
 		if !q.Peek {
-			switch err := s.claim(ctx, actor, i.ID, id); {
+			recovered, err := s.claimIssueRecoverable(ctx, actor, i.ID, id, false)
+			switch {
 			case errors.Is(err, errAlreadyClaimed), errors.Is(err, ErrForbidden), errors.Is(err, ErrNotFound):
 				continue
 			case err != nil:
 				return nil, err
+			}
+			if recovered {
+				s.archiveStaleFailedBatch(ctx, i.ProjectID, i.ID)
 			}
 		}
 		via := "next"
@@ -299,8 +307,12 @@ func (s *Service) AgentBatch(ctx context.Context, actor *Actor, q AgentQuery) (*
 			}
 		}
 		if !q.Peek {
-			if err := s.claim(ctx, actor, i.ID, id); err != nil {
+			recovered, err := s.claimIssueRecoverable(ctx, actor, i.ID, id, false)
+			if err != nil {
 				continue
+			}
+			if recovered {
+				s.archiveStaleFailedBatch(ctx, i.ProjectID, i.ID)
 			}
 			if i, err = s.issueByID(ctx, s.db.R, rid, false); err != nil {
 				return nil, err
@@ -330,15 +342,20 @@ func (s *Service) AgentTake(ctx context.Context, actor *Actor, ref, agent string
 	}
 	sameAgent := i.ClaimedBy == id
 	resumed := sameAgent && i.ClaimedUntil != nil && i.ClaimedUntil.UnixMilli() > s.nowMS()
-	if err := s.claimIssue(ctx, actor, i.ID, id, true); err != nil {
+	recovered, err := s.claimIssueRecoverable(ctx, actor, i.ID, id, true)
+	if err != nil {
 		if errors.Is(err, errAlreadyClaimed) {
 			return nil, invalid("%s was just taken by another agent", i.Key)
 		}
 		return nil, err
 	}
+	if recovered {
+		s.archiveStaleFailedBatch(ctx, i.ProjectID, i.ID)
+	}
 	// Do not re-evaluate/convert an already-in-progress task held (or just
-	// lease-lapsed) by the same agent into a structured workflow mid-work (2547.8).
-	t, err := s.agentTaskOpts(ctx, actor, i.ID, true, "take", !sameAgent)
+	// lease-lapsed) by the same agent into a structured workflow mid-work (2547.8),
+	// except when we just auto-recovered a stale failed stage batch (WP-2353).
+	t, err := s.agentTaskOpts(ctx, actor, i.ID, true, "take", !sameAgent || recovered)
 	if err != nil {
 		return nil, err
 	}
@@ -378,7 +395,7 @@ func (s *Service) agentCanTake(ctx context.Context, i *Issue, id string, now int
 	if handed, err := s.handedOn(ctx, s.db.R, i); handed || err != nil {
 		return false
 	}
-	if s.fanoutOf(ctx, i.ID) != 0 || s.stageBlocksTake(ctx, i.ID) || !s.agentEligible(ctx, i, id, now) {
+	if s.fanoutOf(ctx, i.ID) != 0 || s.stageBlocksTake(ctx, i) || !s.agentEligible(ctx, i, id, now) {
 		return false
 	}
 	d, _ := s.safetyWait(ctx, s.db.R, i)
@@ -656,22 +673,29 @@ func (s *Service) dropClaim(ctx context.Context, actor *Actor, issueID int64, id
 
 var errAlreadyClaimed = errors.New("claimed by another agent")
 
-// claim takes the lease, starts a run, and moves the issue into progress.
-func (s *Service) claim(ctx context.Context, actor *Actor, issueID int64, id string) error {
-	return s.claimIssue(ctx, actor, issueID, id, false)
+// claimIssue takes the lease, starts a run, and moves the issue into progress;
+// explicit skips the delegation rules (a person named the task), keeping only
+// "open and not held by another agent".
+func (s *Service) claimIssue(ctx context.Context, actor *Actor, issueID int64, id string, explicit bool) error {
+	_, err := s.claimIssueRecoverable(ctx, actor, issueID, id, explicit)
+	return err
 }
 
-// claimIssue is claim; explicit skips the delegation rules (a person named
-// the task), keeping only "open and not held by another agent".
-func (s *Service) claimIssue(ctx context.Context, actor *Actor, issueID int64, id string, explicit bool) error {
-	return s.write(ctx, actor, func(t *tx) error {
-		return s.claimIssueTx(ctx, t, actor, issueID, id, explicit)
+func (s *Service) claimIssueRecoverable(ctx context.Context, actor *Actor, issueID int64, id string, explicit bool) (bool, error) {
+	recovered := false
+	err := s.write(ctx, actor, func(t *tx) error {
+		return s.claimIssueTxRecoverable(ctx, t, actor, issueID, id, explicit, &recovered)
 	})
+	return recovered, err
 }
 
 // claimIssueTx is claimIssue inside a write already open (AgentDone takes
 // what the agent never took, then finishes it, in one transaction).
 func (s *Service) claimIssueTx(ctx context.Context, t *tx, actor *Actor, issueID int64, id string, explicit bool) error {
+	return s.claimIssueTxRecoverable(ctx, t, actor, issueID, id, explicit, nil)
+}
+
+func (s *Service) claimIssueTxRecoverable(ctx context.Context, t *tx, actor *Actor, issueID int64, id string, explicit bool, recovered *bool) error {
 	i, _, err := s.getIssueFor(ctx, t, actor, itoa64(issueID), RoleEditor, false)
 	if err != nil {
 		return err
@@ -695,6 +719,21 @@ func (s *Service) claimIssueTx(ctx context.Context, t *tx, actor *Actor, issueID
 		}
 	} else if !s.agentCanTake(ctx, i, id, now) {
 		return errAlreadyClaimed
+	}
+	if hasFailed, recoverable, failed := s.staleFailedStageStatus(ctx, actor, id, i); hasFailed {
+		if !recoverable {
+			if !explicit {
+				return errAlreadyClaimed
+			}
+			if failed.Blind && actor != nil && actor.IsAgent() {
+				return invalid("Cannot take %s: its structured workflow is stopped and cannot be automatically recovered. Wait for a person.", i.Key)
+			}
+			return invalid("Cannot take %s: structured stage %q failed (%s) and cannot be automatically recovered. A person must review or abort it (`wp stage abort %s`).",
+				i.Key, failed.StageName, kernel.FirstNonEmpty(failed.LastSummary, "max rounds reached"), i.Key)
+		}
+		if recovered != nil {
+			*recovered = true
+		}
 	}
 	if explicit {
 		if err := s.explicitStepRefusal(ctx, i, id); err != nil {
@@ -1125,6 +1164,9 @@ func (s *Service) AgentDone(ctx context.Context, actor *Actor, ref string, in Ag
 		if pre, _, perr := s.getIssueFor(ctx, s.db.R, actor, ref, RoleEditor, false); perr == nil && pre != nil {
 			if gate := s.checkStructuredShipGate(ctx, pre.ID, pre.Key); gate != "" {
 				return nil, invalid("%s", gate)
+			}
+			if s.structuredRequiresShipReview(ctx, pre.ID) && !isDirectPerson(actor) {
+				return nil, invalid("Cannot mark %s done directly: its structured workflow fell back to full pre-PR review and CI; ship via `wp ship --review`", pre.Key)
 			}
 		}
 	}
