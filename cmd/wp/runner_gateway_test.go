@@ -1112,6 +1112,24 @@ func TestGatewayMissTracker(t *testing.T) {
 		}
 	})
 
+	t.Run("a long pause inside a streak is capped too", func(t *testing.T) {
+		// c10139: two misses, then the runner sleeps 15m; the third miss
+		// after waking must charge the streak at most gatewayMissSpanMax
+		// for the gap, not the 15m of wall clock since the streak began.
+		m := newGatewayMissTracker(base, every)
+		now := base.Add(every)
+		m.missed(now, "502")
+		now = now.Add(every)
+		m.missed(now, "502")
+		now = now.Add(15 * time.Minute)
+		if detail, tooLong := m.missed(now, "502"); tooLong {
+			t.Fatalf("a streak of 3 across a 15m pause tripped: %s", detail)
+		}
+		if want := every + gatewayMissSpanMax; m.streakDur != want {
+			t.Fatalf("streak charged %s, want %s", m.streakDur, want)
+		}
+	})
+
 	t.Run("a short outage passes", func(t *testing.T) {
 		m := newGatewayMissTracker(base, every)
 		now := base
@@ -1163,13 +1181,16 @@ func TestGatewayAuditFailsFastOnRepeatedPoll502AndUnknown(t *testing.T) {
 		relay := &fakeRelay{starts: []any{taken}, polls: []any{http.StatusBadGateway}}
 		clock := func() time.Time {
 			_, asked, _ := relay.counts()
-			// Simulate each 502 poll taking 5m: miss 1 at t=0, miss 2 at 5m,
-			// miss 3 at 10m (>= gatewayPollFailAfter).
-			return base.Add(time.Duration(max(asked-1, 0)) * 5 * time.Minute)
+			// Each 502 poll takes gatewayMissSpanMax, the longest a poll can
+			// honestly take (a longer gap is the runner's, not the gateway's,
+			// c10139): the streak spends gatewayPollFailAfter after its
+			// first miss plus that many such polls, rounded up.
+			return base.Add(time.Duration(max(asked-1, 0)) * gatewayMissSpanMax)
 		}
+		want := 1 + int((gatewayPollFailAfter+gatewayMissSpanMax-1)/gatewayMissSpanMax)
 		o, res, asked, cancels := runCase(t, relay, clock)
-		if o.State != "failed" || res["gateway_error"] != "unreachable" || cancels != 1 || asked != gatewayPollMinMisses {
-			t.Fatalf("outcome=%+v res=%v asked=%d cancels=%d (want %d)", o, res, asked, cancels, gatewayPollMinMisses)
+		if o.State != "failed" || res["gateway_error"] != "unreachable" || cancels != 1 || asked != want || want >= gatewayPollMaxMisses {
+			t.Fatalf("outcome=%+v res=%v asked=%d cancels=%d (want %d)", o, res, asked, cancels, want)
 		}
 	})
 

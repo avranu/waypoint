@@ -24,14 +24,16 @@ type gatewayPollMiss struct {
 // Each miss is charged the wall time since the previous poll ended, which is
 // the span the task went unanswered: the poll timer and the call together.
 // The charge is floored at one poll interval (a clock stepping backward
-// cannot make it negative) and capped at gatewayMissSpanMax.
+// cannot make it negative) and capped at gatewayMissSpanMax. Both budgets
+// add up these charges, never the wall clock between misses, so a runner
+// that slept or stalled between polls spends neither on the gap (c10139).
 type gatewayMissTracker struct {
-	every    time.Duration
-	streak   int
-	since    time.Time
-	lastErr  string
-	lastPoll time.Time
-	window   []gatewayPollMiss
+	every     time.Duration
+	streak    int
+	streakDur time.Duration
+	lastErr   string
+	lastPoll  time.Time
+	window    []gatewayPollMiss
 }
 
 func newGatewayMissTracker(start time.Time, every time.Duration) *gatewayMissTracker {
@@ -41,7 +43,7 @@ func newGatewayMissTracker(start time.Time, every time.Duration) *gatewayMissTra
 // answered records a poll that reached the gateway: the streak ends, the
 // window keeps its misses until they age out.
 func (m *gatewayMissTracker) answered(now time.Time) {
-	m.streak, m.since, m.lastErr, m.lastPoll = 0, time.Time{}, "", now
+	m.streak, m.streakDur, m.lastErr, m.lastPoll = 0, 0, "", now
 }
 
 // missed records an unanswered poll at now and reports whether either budget
@@ -49,8 +51,10 @@ func (m *gatewayMissTracker) answered(now time.Time) {
 func (m *gatewayMissTracker) missed(now time.Time, errText string) (detail string, tooLong bool) {
 	span := min(max(now.Sub(m.lastPoll), m.every), gatewayMissSpanMax)
 	m.lastPoll = now
-	if m.streak++; m.streak == 1 {
-		m.since = now
+	// The streak runs from its first miss, as the window's spans do from
+	// theirs: the first miss starts it, each later one adds its span.
+	if m.streak++; m.streak > 1 {
+		m.streakDur += span
 	}
 	m.lastErr = errText
 
@@ -68,8 +72,8 @@ func (m *gatewayMissTracker) missed(now time.Time, errText string) (detail strin
 	winDur += span
 	winCount := len(m.window)
 
-	if m.streak >= gatewayPollMaxMisses || (m.streak >= gatewayPollMinMisses && now.Sub(m.since) >= gatewayPollFailAfter) {
-		return fmt.Sprintf("%d consecutive errors over %s; last: %s", m.streak, now.Sub(m.since).Round(time.Second), m.lastErr), true
+	if m.streak >= gatewayPollMaxMisses || (m.streak >= gatewayPollMinMisses && m.streakDur >= gatewayPollFailAfter) {
+		return fmt.Sprintf("%d consecutive errors over %s; last: %s", m.streak, m.streakDur.Round(time.Second), m.lastErr), true
 	}
 	if winCount >= gatewayPollWindowMaxMisses || (winCount >= gatewayPollWindowMinMisses && winDur >= gatewayPollWindowFailAfter) {
 		return fmt.Sprintf("%d unreachable polls (%s cumulative) within %s; last: %s", winCount, winDur.Round(time.Second), gatewayPollWindow.Round(time.Second), m.lastErr), true
