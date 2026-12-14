@@ -747,3 +747,40 @@ func TestSendTimeoutOverridesDefaultClient(t *testing.T) {
 		t.Fatalf("sendTimeout took %s; explicit 80ms timeout was ignored", elapsed)
 	}
 }
+
+// A running task has no stall bound but the job's deadline (4462.1), so a
+// runner that resumes a checkpointed job must keep the first runner's
+// deadline rather than start a fresh one: a frozen running task is still
+// cancelled at the gateway when the job's own time is up.
+func TestGatewayCheckpointKeepsTheJobDeadline(t *testing.T) {
+	quickGatewayPolls(t)
+	running := gatewayTaskView{ID: "task_cp", Status: "running", Model: "vendor/m1"}
+	relay := &fakeRelay{polls: []any{running}}
+	relay.serve(t)
+
+	p := newTestProc(t)
+	inRaw, _ := json.Marshal(agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200})
+	const timeout = 15000 * time.Second
+	cp := gatewayCheckpoint{
+		Job:     claimedJob{ID: 7, Kind: "audit", Timeout: int(timeout / time.Second), Input: inRaw},
+		Lane:    laneGateway,
+		WorkDir: t.TempDir(),
+		Prompt:  "Audit it.",
+		Result:  map[string]any{"cli": gatewayCLI},
+		View:    running,
+		// The first runner started the job all but 300ms of its time ago.
+		StartedAt: time.Now().Add(-timeout + 300*time.Millisecond),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	began := time.Now()
+	o := p.execResumedGatewayAudit(ctx, newRun(timeout), cp)
+	res, _ := o.Result.(map[string]any)
+	_, asked, cancels := relay.counts()
+	if o.State != "failed" || res["gateway_error"] != "timeout" || cancels != 1 || asked == 0 {
+		t.Fatalf("resumed frozen task should end at the first runner's deadline: outcome=%+v res=%v asked=%d cancels=%d", o, res, asked, cancels)
+	}
+	if took := time.Since(began); took > 5*time.Second {
+		t.Fatalf("resumed job ran %s, past the 300ms its first runner had left", took)
+	}
+}

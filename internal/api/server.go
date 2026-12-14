@@ -428,6 +428,7 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 		}
 		if sid := strings.TrimSpace(r.Header.Get("X-Waypoint-Session")); sid != "" && a.User != nil {
 			machine := strings.TrimSpace(r.Header.Get("X-Waypoint-Machine"))
+			a.SessionMachine = machine
 			cliName := strings.TrimSpace(r.Header.Get("X-Waypoint-Session-CLI"))
 			t3Thread := strings.TrimSpace(r.Header.Get("X-Waypoint-T3-Thread"))
 			tmuxPane := strings.TrimSpace(r.Header.Get("X-Waypoint-Tmux-Pane"))
