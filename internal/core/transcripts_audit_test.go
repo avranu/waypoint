@@ -420,3 +420,23 @@ func TestUserDeleteRemovalFailureIsAudited(t *testing.T) {
 		t.Errorf("entry: detail %q target %q by %d", detail, target, by)
 	}
 }
+
+// The files behind a machine's drop counts are kept, bounded, and an older
+// client that sends none leaves what the server has (WP-2397).
+func TestTranscriptStatusKeepsDroppedFiles(t *testing.T) {
+	e := transcriptEnv(t)
+	var files []TranscriptDroppedFile
+	for i := range maxDroppedFiles + 5 {
+		files = append(files, TranscriptDroppedFile{Reason: "deleted_unsent", Path: fmt.Sprintf("/p/%d.jsonl", i), Session: "s", Size: 10, Off: 4, At: 1})
+	}
+	if err := e.s.ReportTranscriptStatus(e.ctx, e.admin, TranscriptStatus{Machine: "box", Dropped: map[string]int64{"deleted_unsent": 55}, DroppedFiles: files}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.ReportTranscriptStatus(e.ctx, e.admin, TranscriptStatus{Machine: "box", Dropped: map[string]int64{"deleted_unsent": 55}}); err != nil {
+		t.Fatal(err)
+	}
+	ms, err := e.s.usageMachines(e.ctx, &usageScope{uids: []int64{e.admin.User.ID}})
+	if err != nil || len(ms) != 1 || len(ms[0].Transcripts.DroppedFiles) != maxDroppedFiles || ms[0].Transcripts.DroppedFiles[0].Path != "/p/0.jsonl" {
+		t.Errorf("dropped files: %+v %v", ms, err)
+	}
+}

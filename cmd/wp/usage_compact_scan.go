@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -246,7 +245,7 @@ var markBoundary = []byte(`"compact_boundary"`)
 
 // readCompactFile reads a main transcript into its events.
 func readCompactFile(path string) ([]cmpEvent, error) {
-	fh, err := os.Open(path) // #nosec G304 -- a transcript Claude Code wrote
+	fh, err := openTranscriptFile(path)
 	if err != nil {
 		return nil, err
 	}
@@ -257,7 +256,7 @@ func readCompactFile(path string) ([]cmpEvent, error) {
 	texts := map[string]bool{}
 	byLine := map[string][]int{}
 	lastBoundary, pendingSummary := -1, 0
-	br := bufio.NewReaderSize(fh, 1<<20)
+	br := bufio.NewReaderSize(fh.Reader(), 1<<20)
 	var long []byte
 	for {
 		line, err := br.ReadSlice('\n')

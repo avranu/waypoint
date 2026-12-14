@@ -159,7 +159,7 @@ type sugRawInput struct {
 // readSuggestFile reads one transcript, or returns nil when its directory
 // is not in the repository or nothing in it is recent enough.
 func readSuggestFile(f usageFile, cut int64, inRepo func(cwd string) bool) (*sugSession, error) {
-	fh, err := os.Open(f.Path) // #nosec G304 -- a transcript Claude Code wrote
+	fh, err := openTranscriptFile(f.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +175,7 @@ func readSuggestFile(f usageFile, cut int64, inRepo func(cwd string) bool) (*sug
 	open := map[string]int{}
 	nudged := map[string]bool{}
 	decided, recent := false, false
-	br := bufio.NewReaderSize(fh, 1<<20)
+	br := bufio.NewReaderSize(fh.Reader(), 1<<20)
 	var long []byte
 	for {
 		line, err := br.ReadSlice('\n')

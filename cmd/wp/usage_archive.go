@@ -122,6 +122,26 @@ type archiveFileState struct {
 	Session string `json:"session,omitempty"` // recorded session id (avoids path-guessing on recovery)
 	Kind    string `json:"kind,omitempty"`    // recorded transcript kind
 	FileKey string `json:"file_key,omitempty"`
+	// ZSize is the size of the .jsonl.gz this entry was last settled against
+	// (0: the transcript was plain). A compressed file never changes, so a
+	// complete one whose size is still ZSize is skipped without being opened.
+	ZSize int64 `json:"zsize,omitempty"`
+}
+
+// archiveDroppedKeep bounds the files named in the state. Chosen, not
+// measured: enough to name a bad day's drops, small enough that the state
+// file and the status post stay small.
+const archiveDroppedKeep = 50
+
+// archiveDroppedFile names one file that something was dropped from, so a
+// count ("22 deleted_unsent") can be traced to what was lost (WP-2397).
+type archiveDroppedFile struct {
+	Reason  string `json:"reason"`
+	Path    string `json:"path"`
+	Session string `json:"session,omitempty"`
+	Size    int64  `json:"size"` // the file's size (uncompressed) when last seen
+	Off     int64  `json:"off"`  // where the server's copy ended
+	At      int64  `json:"at"`   // ms
 }
 
 type archiveState struct {
@@ -129,6 +149,10 @@ type archiveState struct {
 	OpenCode map[string]*archiveOpenCodeState `json:"opencode,omitempty"`
 	// Dropped counts, since this machine began, what was not archived and why.
 	Dropped map[string]int64 `json:"dropped,omitempty"`
+	// DroppedFiles names the latest files behind Dropped's file-level reasons
+	// (deleted_unsent, unreadable_file, refused, out_of_sync), newest last, at
+	// most archiveDroppedKeep. Counts in Dropped keep their meaning.
+	DroppedFiles []archiveDroppedFile `json:"dropped_files,omitempty"`
 	// Reported is the last status the server was told.
 	Reported string `json:"reported,omitempty"`
 	// ReportedAt is when (ms) a status was last posted, for the refresh.
@@ -282,6 +306,17 @@ func (a *archiver) drop(reason string) {
 	a.res.Dropped[reason]++
 }
 
+// nameDrop remembers which file a drop was of (the count is drop's).
+func (a *archiver) nameDrop(reason, path, session string, size, off int64) {
+	if session == "" {
+		session = archiveFileOfPath(path).Session
+	}
+	a.st.DroppedFiles = append(a.st.DroppedFiles, archiveDroppedFile{Reason: reason, Path: path, Session: session, Size: size, Off: off, At: archiveNow().UnixMilli()})
+	if over := len(a.st.DroppedFiles) - archiveDroppedKeep; over > 0 {
+		a.st.DroppedFiles = append([]archiveDroppedFile(nil), a.st.DroppedFiles[over:]...)
+	}
+}
+
 func (a *archiver) save() error {
 	return writeJSON(filepath.Join(a.c.dir, archiveStateFile), a.st)
 }
@@ -432,7 +467,8 @@ func (a *archiver) pass(o usageSyncOptions, root string) error {
 		if hf, ok := harnessFileOfPath(p); ok {
 			hooked[hf.Session] = true
 		} else {
-			hooked[strings.TrimSuffix(filepath.Base(p), ".jsonl")] = true
+			stem, _, _ := transcriptName(filepath.Base(p))
+			hooked[stem] = true
 		}
 	}
 	seen := map[string]bool{}
@@ -441,10 +477,25 @@ func (a *archiver) pass(o usageSyncOptions, root string) error {
 		if seen[f.Path] {
 			return
 		}
-		if fi, err := os.Lstat(f.Path); err == nil {
-			seen[f.Path] = true
-			todo = append(todo, sized{f, fi.Size(), fi.ModTime(), hooked[f.Session]})
+		fi, real, gz, err := lstatTranscript(f.Path)
+		if err != nil {
+			return
 		}
+		seen[f.Path] = true
+		size := fi.Size()
+		if gz {
+			// A compressed file does not change: one settled and complete
+			// is skipped without being opened.
+			if s := a.st.Files[f.Path]; s != nil && s.ZSize == size && s.Size > 0 && s.Off >= s.Size && s.Held == "" {
+				return
+			}
+			if size, err = gzUnpackedSize(real, size); err != nil {
+				a.drop("unreadable_file")
+				a.nameDrop("unreadable_file", f.Path, f.Session, 0, 0)
+				return
+			}
+		}
+		todo = append(todo, sized{f, size, fi.ModTime(), hooked[f.Session]})
 	}
 	for _, f := range files {
 		add(f)
@@ -453,14 +504,17 @@ func (a *archiver) pass(o usageSyncOptions, root string) error {
 		if seen[p] || o.OnlyFiles {
 			continue
 		}
-		fi, err := os.Lstat(p)
+		// The state is keyed by the .jsonl name: a transcript compressed
+		// since is still there, as X.jsonl.gz, and is not a deletion.
+		fi, err := statTranscript(p)
 		switch {
 		case errors.Is(err, os.ErrNotExist):
 			if fs.Size > fs.Off {
 				a.drop("deleted_unsent")
+				a.nameDrop("deleted_unsent", p, fs.Session, fs.Size, fs.Off)
 			}
 			delete(a.st.Files, p)
-		case err == nil && fi.Size() > fs.Off:
+		case err == nil && fi.Size > fs.Off:
 			f := archiveFileFromState(p, fs)
 			if !includeHarnesses && isHarnessFile(f) {
 				continue
@@ -514,7 +568,7 @@ func (a *archiver) countOlder(root string, seen map[string]bool, includeHarnesse
 		if seen[f.Path] || a.st.Files[f.Path] != nil {
 			continue
 		}
-		if fi, err := os.Lstat(f.Path); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+		if fi, _, _, err := lstatTranscript(f.Path); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
 			a.res.OlderFiles++
 			a.res.OlderBytes += fi.Size()
 		}
@@ -541,6 +595,9 @@ func (a *archiver) report(c *cli, res *archiveResult) error {
 	}
 	body := map[string]any{"machine": machineName(), "pending_bytes": res.PendingBytes, "pending_files": res.PendingFiles,
 		"dropped": a.st.Dropped, "pass_max_ms": a.st.PassMax, "stop": a.stop, "cut": a.st.Cut, "off": false}
+	if len(a.st.DroppedFiles) > 0 {
+		body["dropped_files"] = a.st.DroppedFiles
+	}
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return err
@@ -682,15 +739,17 @@ func (a *archiver) file(f usageFile, size int64) {
 	if st.Held != "" && time.Since(time.UnixMilli(st.HeldAt)) < archiveRetryHeld {
 		return
 	}
-	fh, err := openRegularTranscript(key)
+	fh, err := openTranscriptFile(key)
 	if err != nil {
 		a.drop("unreadable_file")
+		a.nameDrop("unreadable_file", key, f.Session, size, st.Off)
 		return
 	}
 	defer func() { _ = fh.Close() }()
 	fp, err := firstLineHash(fh, size)
 	if err != nil {
 		a.drop("unreadable_file")
+		a.nameDrop("unreadable_file", key, f.Session, size, st.Off)
 		return
 	}
 	if fp == "" {
@@ -698,10 +757,13 @@ func (a *archiver) file(f usageFile, size int64) {
 	}
 	if st.Off > 0 {
 		changed := size < st.Off || st.FP != fp
-		if !changed && st.Tail != "" {
+		// A compressed file that is all sent has nothing to resume: its tail
+		// would cost reading it from the start for no use.
+		if !changed && st.Tail != "" && (!fh.Gz || size != st.Off) {
 			tail, err := tailHash(fh, st.Off)
 			if err != nil {
 				a.drop("unreadable_file")
+				a.nameDrop("unreadable_file", key, f.Session, size, st.Off)
 				return
 			}
 			changed = tail != st.Tail
@@ -713,6 +775,10 @@ func (a *archiver) file(f usageFile, size int64) {
 	}
 	st.FP = fp
 	st.Size = size
+	st.ZSize = 0
+	if fh.Gz {
+		st.ZSize = fh.Info.Size()
+	}
 	st.Session = f.Session
 	st.Kind = f.Kind
 	st.FileKey = archiveFileKey(f)
@@ -749,6 +815,7 @@ func (a *archiver) file(f usageFile, size int64) {
 		}
 		ans, to, act := a.postTranscriptPiece(f.Session, archiveFileKey(f), f.Kind, fmt.Sprintf("%s#%d", st.FP, st.Gen), st.Off, &piece, shrunk, func(msg string) {
 			st.Held, st.HeldAt = msg, archiveNow().UnixMilli()
+			a.nameDrop("refused", key, f.Session, size, st.Off)
 		})
 		switch act {
 		case pieceUploadRetry413:
@@ -780,6 +847,7 @@ func (a *archiver) file(f usageFile, size int64) {
 			a.res.Rewritten++
 		case ans.Have == st.Off && ans.Gen <= st.Gen:
 			a.drop("out_of_sync")
+			a.nameDrop("out_of_sync", key, f.Session, size, st.Off)
 			return
 		default:
 			tail, err := tailHash(fh, ans.Have)
@@ -950,7 +1018,7 @@ func lineTooLargeStub(n int64) []byte {
 // archiveMaxLine becomes a stub of its own, or ends the piece when lines come
 // before it. to is the file offset after the last whole line read. A read
 // error is an error.
-func readArchivePiece(fh *os.File, off, size int64, known []string, maxLines, maxBytes int) (archivePiece, int64, error) {
+func readArchivePiece(fh io.ReaderAt, off, size int64, known []string, maxLines, maxBytes int) (archivePiece, int64, error) {
 	var p archivePiece
 	br := bufio.NewReaderSize(io.NewSectionReader(fh, off, size-off), 1<<20)
 	var long []byte
@@ -1019,7 +1087,7 @@ func gzipBytes(b []byte) []byte {
 // firstLineHash identifies a file by its first line (at most 256 bytes): ""
 // until that line is whole, or the file is 256 bytes or more without a line
 // end, when the first 256 bytes are hashed.
-func firstLineHash(fh *os.File, size int64) (string, error) {
+func firstLineHash(fh io.ReaderAt, size int64) (string, error) {
 	n := min(size, 256)
 	b := make([]byte, n)
 	if _, err := fh.ReadAt(b, 0); err != nil && !errors.Is(err, io.EOF) {
@@ -1040,7 +1108,7 @@ func firstLineHash(fh *os.File, size int64) (string, error) {
 // in-place edit elsewhere before the offset that keeps all three is not seen.
 // Claude Code transcripts are append-only, so hashing the whole prefix on every
 // pass for that case is not worth it (audit 1218.21).
-func tailHash(fh *os.File, off int64) (string, error) {
+func tailHash(fh io.ReaderAt, off int64) (string, error) {
 	n := min(off, archiveTailLen)
 	if n <= 0 {
 		return "", nil
