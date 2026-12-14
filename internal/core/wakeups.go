@@ -381,11 +381,14 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	}
 	// Cap repeated automated push failures (e.g. deleted T3 thread or closed
 	// tmux pane) without blocking human messages or request decisions (WP-2361).
+	// A job that ended done but delivered nothing is a failed push too: its
+	// batch goes back to the queue just the same (sessionMessageJobFinished).
 	if isNonClaude && len(autoMsgs) > 0 {
 		var recentFails int
 		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM message_batches b
 			JOIN runner_jobs j ON j.source = ? AND j.source_id = b.id
-			WHERE b.session_id = ? AND j.state = 'failed' AND b.created_at > ?`,
+			WHERE b.session_id = ? AND b.created_at > ?
+			  AND (j.state = 'failed' OR (j.state = 'done' AND CASE WHEN json_valid(j.result) THEN json_extract(j.result, '$.delivered') END = 0))`,
 			sessionBatchSource, sessionID, nowMS-pushFailureWindow.Milliseconds()).Scan(&recentFails); err == nil && recentFails >= maxPushFailuresPerHour {
 			s.log.WarnContext(ctx, "push delivery paused: failure cap reached for this hour",
 				"session", sessionID, "cli", cliName, "recent_failures", recentFails, "queued_auto", len(autoMsgs))

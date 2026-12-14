@@ -236,8 +236,59 @@ func TestExecMessageStandaloneTmuxPane(t *testing.T) {
 	if loaded != "fix the test" {
 		t.Fatalf("tmux buffer = %q, want 'fix the test'", loaded)
 	}
-	if len(calls) != 4 || calls[0][0] != "display-message" || calls[1][0] != "load-buffer" || calls[2][0] != "paste-buffer" || calls[3][0] != "send-keys" {
-		t.Fatalf("unexpected tmux calls: %v", calls)
+	if len(calls) != 5 || calls[0][0] != "display-message" || calls[1][0] != "load-buffer" || calls[2][0] != "display-message" || calls[3][0] != "paste-buffer" || calls[4][0] != "send-keys" {
+		t.Fatalf("unexpected tmux calls (want check, load, check again, paste, enter): %v", calls)
+	}
+
+	// The pane going to a shell between the first check and the paste
+	// (c10106): the second check refuses, the loaded buffer is dropped,
+	// nothing is pasted, and the Posted digest is taken back.
+	calls = nil
+	checks := 0
+	runTmux = func(_ context.Context, _ string, stdin []byte, args ...string) (string, error) {
+		calls = append(calls, slices.Clone(args))
+		if len(args) > 0 && args[0] == "display-message" {
+			checks++
+			if checks > 1 {
+				return "0\t0\tbash\t" + workDir + "\n", nil
+			}
+			return "0\t0\tcodex\t" + workDir + "\n", nil
+		}
+		return "", nil
+	}
+	raced := p.execMessage(context.Background(), newRun(time.Minute), messageJob{
+		CLIID: "codex-1", CLI: "codex", TmuxPane: "%7", Cwd: workDir, Type: true, Body: "raced paste",
+	})
+	if raced.State != "failed" || !strings.Contains(raced.Error, "shell") {
+		t.Fatalf("pane gone to a shell before the paste = %+v, want failed", raced)
+	}
+	for _, c := range calls {
+		if c[0] == "paste-buffer" || c[0] == "send-keys" {
+			t.Fatalf("pasted into a pane that went to a shell: %v", calls)
+		}
+	}
+	if last := calls[len(calls)-1]; last[0] != "delete-buffer" {
+		t.Fatalf("loaded buffer not dropped after the refused paste: %v", calls)
+	}
+	if p.c.takeRunnerMessage("codex-1", "raced paste") {
+		t.Error("refused paste left its Posted digest behind")
+	}
+	runTmux = func(_ context.Context, _ string, stdin []byte, args ...string) (string, error) {
+		calls = append(calls, slices.Clone(args))
+		if len(args) > 0 && args[0] == "display-message" {
+			return metaReply, nil
+		}
+		return "", nil
+	}
+
+	// An idle-only post to a non-Claude session is held, not typed (c10108):
+	// a bare tmux pane or T3 thread can't say whether its agent is idle.
+	calls = nil
+	idleOnly := p.execMessage(context.Background(), newRun(time.Minute), messageJob{
+		CLIID: "codex-1", CLI: "codex", TmuxPane: "%7", Cwd: workDir, Type: true, IfIdle: true, Body: "keep-warm",
+	})
+	if r, _ := idleOnly.Result.(map[string]any); idleOnly.State != "done" || r["delivered"] != false || len(calls) != 0 {
+		t.Fatalf("idle-only post to a tmux codex session = %+v (calls=%v), want held with no tmux call", idleOnly, calls)
 	}
 
 	// Copy-mode, dead pane, interactive shells (including nu/pwsh), and cwd mismatch all fail cleanly without pasting.
@@ -316,6 +367,22 @@ func TestShipWorkActionNoticeNeverSaysNothingMoreToRun(t *testing.T) {
 	if !strings.Contains(rewritten, "Handle the notice above, then run `wp ship` again") {
 		t.Fatalf("heldWithNoticeAction missing guidance: %q", rewritten)
 	}
+	// Stop wording followed by more than a period or a ", and" tail (c10107).
+	for _, held := range []string{
+		"The deliverable is still processing. End your turn and wait.",
+		"WP-9's review round hasn't started: end your turn and its review comes to you",
+		"Pushed t3/abc; findings come to this session: end your turn\nWaypoint carries the round on.",
+		"Pushed t3/abc. Nothing more to run\nend your turn; Waypoint opens the pull request.",
+		"Pushed t3/abc. Nothing more to run! End your turn while the review runs.",
+	} {
+		got := heldWithNoticeAction(held)
+		if l := strings.ToLower(got); strings.Contains(l, "nothing more to run") || strings.Contains(l, "end your turn") {
+			t.Errorf("heldWithNoticeAction(%q) left stop wording behind: %q", held, got)
+		}
+		if !strings.Contains(got, "Pushed t3/abc") && strings.HasPrefix(held, "Pushed") {
+			t.Errorf("heldWithNoticeAction(%q) dropped the text before the stop wording: %q", held, got)
+		}
+	}
 }
 
 func TestWaitHeldShipPullNoticeCarryOverAndErrorPrint(t *testing.T) {
@@ -355,5 +422,23 @@ func TestWaitHeldShipPullNoticeCarryOverAndErrorPrint(t *testing.T) {
 	}
 	if !strings.Contains(out2.String(), "Notice: Stacked on main") {
 		t.Fatalf("pull error path dropped Notice:\n%s", out2.String())
+	}
+
+	// 3. A reopened ship with a notice of its own keeps the held one too
+	// (c10109), and asks the agent when the held one did.
+	yes := true
+	c3, out3, _ := waitEnv(t, say(map[string]any{"outcome": "pull", "text": "PR #12 opened"}))
+	reopenPR = func(_ *cli, _ prOpenFlags) (*openedPR, []byte, error) {
+		return &openedPR{Existing: true, Notice: "Linked WP-9", NoticeNeedsAgent: &no}, []byte(`{}`), nil
+	}
+	o3, _, done3, err := c3.waitHeldShip(prOpenFlags{review: &review, force: &force}, so, &openedPR{
+		Notice:           "Run `wp relate WP-9 follows WP-1`",
+		NoticeNeedsAgent: &yes,
+	}, []byte(`{}`), "WP-9", "")
+	if err != nil || done3 || o3 == nil || !strings.Contains(o3.Notice, "wp relate") || !strings.Contains(o3.Notice, "Linked WP-9") {
+		t.Fatalf("both notices = (o3=%+v, done=%v, err=%v), want both kept\n%s", o3, done3, err, out3.String())
+	}
+	if o3.NoticeNeedsAgent == nil || !*o3.NoticeNeedsAgent {
+		t.Fatalf("merged notice lost the held one's ask: %+v", o3.NoticeNeedsAgent)
 	}
 }

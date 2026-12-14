@@ -374,10 +374,13 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		if in.CLIID != "" && !cliSessionRE.MatchString(in.CLIID) {
 			return n, "", nil, invalid("a message job's cli_id is invalid")
 		}
-		if in.CLIID == "" && in.T3ThreadID == "" {
+		nonClaude := in.CLI != "" && in.CLI != "claude"
+		// Only a non-Claude T3 job is addressed by its thread alone: a Claude
+		// (or cli-less) job carries no feature need and goes to the session's
+		// inbox, which only its cli_id names.
+		if in.CLIID == "" && (in.T3ThreadID == "" || !nonClaude) {
 			return n, "", nil, invalid("a message job needs the session's id")
 		}
-		nonClaude := in.CLI != "" && in.CLI != "claude"
 		if nonClaude && in.T3ThreadID == "" && in.TmuxPane != "" && in.Cwd == "" {
 			return n, "", nil, invalid("a standalone tmux message job needs the session's cwd")
 		}

@@ -1657,6 +1657,12 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 				sets = append(sets, "t3_thread_id = ''")
 				x.T3ThreadID = ""
 			}
+		} else if !created && at >= x.LastSeenAt.UnixMilli() && (x.T3ThreadID != "" || x.TmuxPane != "") {
+			// Started or resumed outside T3 and tmux: no host to push to any
+			// more. An older SessionStart replayed late from an outbox says
+			// nothing about where the session runs now, so it clears nothing.
+			sets = append(sets, "t3_thread_id = ''", "tmux_pane = ''")
+			x.T3ThreadID, x.TmuxPane = "", ""
 		}
 	} else {
 		if tid != "" && x.T3ThreadID == "" {

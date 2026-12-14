@@ -204,8 +204,10 @@ func (o *openedPR) heldLines(withHeld bool) []string {
 // "Nothing more to run" instructions when wp ship returns early for an
 // action-required Notice (WP-2361).
 var (
-	nothingMoreToRunRE = lazyre.New(`(?i)\s*nothing more to run(?:[:.][^.\n]*)?(?:\.\s*|,\s*and\s*|$)`)
-	endYourTurnRE      = lazyre.New(`(?i)(?:[:,]\s*|\s+)end your turn(?:,\s*and\s+[^.\n]*)?(?:\.\s*|$)`)
+	// Each takes its clause to the end of the sentence or line, whatever
+	// follows the words ("end your turn and wait.", a line break).
+	nothingMoreToRunRE = lazyre.New(`(?i)\s*nothing more to run[^.!\n]*(?:[.!]\s*|\n\s*|$)`)
+	endYourTurnRE      = lazyre.New(`(?i)(?:[:,;]\s*|\s+|^)end your turn[^.!\n]*(?:[.!]\s*|\n\s*|$)`)
 )
 
 // heldWithNoticeAction rewrites a wait-style Held message when wp ship

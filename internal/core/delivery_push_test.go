@@ -67,6 +67,26 @@ func TestT3AndTmuxDeliveryCapture(t *testing.T) {
 		t.Fatalf("SessionStart switch to tmux: t3=%q pane=%q, want '' and %%15", sess.T3ThreadID, sess.TmuxPane)
 	}
 
+	// A SessionStart older than the session's last sighting (replayed late
+	// from an outbox) says nothing about its host now: the pane stays.
+	bare := func(at time.Time) {
+		t.Helper()
+		if _, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{{
+			Event: "SessionStart", SessionID: "agy-hook-1", Machine: "box", CLI: "antigravity", Cwd: "/work/app", At: at.UnixMilli(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bare(a.clockNow().Add(time.Second))
+	if sess, _ = a.s.sessionByID(a.ctx, a.s.db.R, a.admin, res.Session); sess.TmuxPane != "%15" {
+		t.Fatalf("a replayed older SessionStart cleared the pane: t3=%q pane=%q", sess.T3ThreadID, sess.TmuxPane)
+	}
+	// Resumed outside T3 and tmux: the old host is cleared (c10070).
+	bare(a.clockNow().Add(3 * time.Second))
+	if sess, _ = a.s.sessionByID(a.ctx, a.s.db.R, a.admin, res.Session); sess.T3ThreadID != "" || sess.TmuxPane != "" {
+		t.Fatalf("SessionStart outside T3 and tmux kept the old host: t3=%q pane=%q", sess.T3ThreadID, sess.TmuxPane)
+	}
+
 	// 2. EnsureCLISessionWithDelivery captures targets on insert and binds once (never ping-pongs).
 	agActor := &Actor{User: a.admin.User, Agent: "google/antigravity"}
 	id2 := a.s.EnsureCLISessionWithDelivery(a.ctx, agActor, "agy-hdr-1", "box", "antigravity", "/work/app", "gemini-4-neon", "high", "7b424380-c7b9-4d46-94e6-d3001db8f88b", "")
@@ -108,7 +128,8 @@ func TestT3AndTmuxDeliveryCapture(t *testing.T) {
 	}
 	stepID, _ := stepRes.LastInsertId()
 	// Unrelated session on another machine working on the same issue must NOT be matched.
-	otherSessID := a.s.EnsureCLISessionWithDelivery(a.ctx, agActor, "agy-other-box", "other-box", "antigravity", "/work/other", "", "", "", "")
+	// Same worktree path, so only the machine tells them apart (c10110).
+	otherSessID := a.s.EnsureCLISessionWithDelivery(a.ctx, agActor, "agy-other-box", "other-box", "antigravity", "/work/wt-t3", "", "", "", "")
 	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET issue_id = ? WHERE id = ?`, issue.ID, otherSessID); err != nil {
 		t.Fatal(err)
 	}
@@ -167,6 +188,23 @@ func TestT3AndTmuxDeliveryCapture(t *testing.T) {
 	if nomachSess.T3ThreadID != "" {
 		t.Fatalf("ownStartFinished with empty machine bound t3_thread_id = %q by cwd alone", nomachSess.T3ThreadID)
 	}
+	// A job with no runner whose label happens to read like the machine:
+	// a label names a runner group, never a machine (c10079).
+	labelRes, err := a.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, title, input, label, timeout, state, created_at)
+		VALUES (?, ?, 'start', '{}', 'box', 60, 'done', ?)`, a.admin.ID(), JobAutopilotStart, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	labelJobID, _ := labelRes.LastInsertId()
+	a.s.ownStartFinished(a.ctx, stNoMach, &RunnerJob{ID: labelJobID, State: "done"}, AutopilotJobResult{
+		Outcome:    "started",
+		Via:        "t3",
+		T3ThreadID: "thr-label-98",
+		Worktree:   "/work/wt-nomach",
+	}, now+1000)
+	if nomachSess, _ = a.s.sessionByID(a.ctx, a.s.db.R, a.admin, nomachSessID); nomachSess.T3ThreadID != "" {
+		t.Fatalf("ownStartFinished took the job's label for a machine and bound t3_thread_id = %q by cwd", nomachSess.T3ThreadID)
+	}
 
 	var boxRunnerID int64
 	if err := a.s.db.R.QueryRow(`SELECT id FROM runners WHERE name = 'box'`).Scan(&boxRunnerID); err != nil {
@@ -185,6 +223,30 @@ func TestT3AndTmuxDeliveryCapture(t *testing.T) {
 	otherSess, _ := a.s.sessionByID(a.ctx, a.s.db.R, a.admin, otherSessID)
 	if otherSess.T3ThreadID != "" {
 		t.Fatalf("ownStartFinished mis-attached t3_thread_id = %q to unrelated session on other-box", otherSess.T3ThreadID)
+	}
+
+	// The session the runner names (by its cli id) takes the thread it was
+	// just started in, over a stale one and its old tmux pane (c10080).
+	staleID := a.s.EnsureCLISessionWithDelivery(a.ctx, agActor, "agy-stale-t3", "box", "antigravity", "/work/wt-stale", "", "", "thr-old-1", "")
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET worktree = 1, issue_id = ?, tmux_pane = '%4' WHERE id = ?`, issue.ID, staleID); err != nil {
+		t.Fatal(err)
+	}
+	stepStaleRes, err := a.s.db.W.Exec(`INSERT INTO autopilot_steps(user_id, project_id, session_id, stop_at, state, due_at, next_issue, created_at, updated_at)
+		VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)`, a.admin.ID(), a.p.ID, now, StepStarting, now, issue.ID, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stepStaleID, _ := stepStaleRes.LastInsertId()
+	stStale, _ := scanStep(a.s.db.R.QueryRow(`SELECT `+stepCols+` FROM autopilot_steps WHERE id = ?`, stepStaleID))
+	a.s.ownStartFinished(a.ctx, stStale, &RunnerJob{ID: 78, State: "done", RunnerID: &boxRunnerID}, AutopilotJobResult{
+		Outcome:    "started",
+		Via:        "t3",
+		NewCLI:     "agy-stale-t3",
+		T3ThreadID: "thr-new-2",
+		Worktree:   "/work/wt-stale",
+	}, now+1000)
+	if staleSess, _ := a.s.sessionByID(a.ctx, a.s.db.R, a.admin, staleID); staleSess.T3ThreadID != "thr-new-2" || staleSess.TmuxPane != "" {
+		t.Fatalf("ownStartFinished left the old host: t3=%q pane=%q, want thr-new-2 and ''", staleSess.T3ThreadID, staleSess.TmuxPane)
 	}
 }
 
@@ -390,6 +452,18 @@ func TestStandaloneTmuxNonClaudeDeliveryAndUnpushableSkip(t *testing.T) {
 	if _, _, _, err := checkRunnerInput(JobMessage, json.RawMessage(`{"cli_id":"bad cli id!","cli":"antigravity","t3_thread_id":"thr-1","body":"hi"}`)); err == nil {
 		t.Fatal("checkRunnerInput accepted malformed non-empty cli_id with valid t3_thread_id")
 	}
+	// Only a non-Claude T3 job goes by its thread alone (c10072).
+	for _, in := range []string{
+		`{"cli":"claude","t3_thread_id":"thr-1","body":"hi"}`,
+		`{"t3_thread_id":"thr-1","body":"hi"}`,
+	} {
+		if _, _, _, err := checkRunnerInput(JobMessage, json.RawMessage(in)); err == nil {
+			t.Fatalf("checkRunnerInput accepted a Claude/cli-less message job with no cli_id: %s", in)
+		}
+	}
+	if _, _, _, err := checkRunnerInput(JobMessage, json.RawMessage(`{"cli":"antigravity","t3_thread_id":"thr-1","body":"hi"}`)); err != nil {
+		t.Fatalf("checkRunnerInput refused a non-Claude T3 job with no cli_id: %v", err)
+	}
 
 	// 4c. Waiting standalone tmux session with state='working' and stopped_at set still pushes (Audit 4389.20).
 	aWaitTmux, _, roundWaitTmux := shipNewsEnv(t)
@@ -448,18 +522,22 @@ func TestStandaloneTmuxNonClaudeDeliveryAndUnpushableSkip(t *testing.T) {
 	if _, err := a4.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundRunning, round4); err != nil {
 		t.Fatal(err)
 	}
-	insertFail := func(state string, at int64) {
+	insertJob := func(state, result string, at int64) {
 		res, err := a4.s.db.W.Exec(`INSERT INTO message_batches(session_id, created_at) VALUES (?,?)`, a4.session, at)
 		if err != nil {
 			t.Fatal(err)
 		}
 		bid, _ := res.LastInsertId()
-		if _, err := a4.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, title, input, label, timeout, state, source, source_id, created_at)
-			VALUES (?, ?, 'fail', '{}', 'box', 60, ?, ?, ?, ?)`,
-			a4.admin.ID(), JobMessage, state, sessionBatchSource, bid, at); err != nil {
+		if _, err := a4.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, title, input, label, timeout, state, result, source, source_id, created_at)
+			VALUES (?, ?, 'fail', '{}', 'box', 60, ?, ?, ?, ?, ?)`,
+			a4.admin.ID(), JobMessage, state, result, sessionBatchSource, bid, at); err != nil {
 			t.Fatal(err)
 		}
 	}
+	insertFail := func(state string, at int64) { insertJob(state, "", at) }
+	// Delivered pushes and unparsable results don't count.
+	insertJob("done", `{"delivered":true,"via":"t3"}`, now4-200)
+	insertJob("done", `not json`, now4-200)
 	// 5 failures older than pushFailureWindow + 5 recent cancelled + 4 recent failed -> still below cap (4 < 5).
 	for i := 0; i < maxPushFailuresPerHour; i++ {
 		insertFail("failed", now4-pushFailureWindow.Milliseconds()-int64(i+1)*1000)
@@ -478,7 +556,9 @@ func TestStandaloneTmuxNonClaudeDeliveryAndUnpushableSkip(t *testing.T) {
 	if _, err := a4.s.db.W.Exec(`UPDATE session_messages SET state = 'queued' WHERE session_id = ?`, a4.session); err != nil {
 		t.Fatal(err)
 	}
-	insertFail("failed", now4-500)
+	// The 5th is a job that ended done but delivered nothing: its batch was
+	// requeued like a failed one's, so it counts (c10071).
+	insertJob("done", `{"delivered":false,"held":"thread gone"}`, now4-500)
 	if a4.s.postToSession(a4.ctx, a4.session, true) {
 		t.Fatal("expected postToSession to cap automated news after hitting maxPushFailuresPerHour")
 	}
@@ -525,9 +605,18 @@ func TestExpireOrphanNewsCleansStaleHooklessReviewMessages(t *testing.T) {
 	}
 
 	// A stale hookless session past sessionEndedAfter (ended_at still NULL) also expires its queued news.
+	// The round runs again, and the message stays queued while the session
+	// is fresh, so only the session's staleness can cancel it (c10111).
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundRunning, round); err != nil {
+		t.Fatal(err)
+	}
 	staleKey := "shipped:" + itoa64(round)
 	if _, err := a.s.storeMessage(a.ctx, a.session, "shipped notice", staleKey, messageFrom{}, true); err != nil {
 		t.Fatal(err)
+	}
+	a.s.expireOrphanNews(a.ctx)
+	if st, _ := a.messageState(staleKey); st != MessageQueued {
+		t.Fatalf("fresh hookless session message became %q, want queued", st)
 	}
 	old := a.clockNow().Add(-sessionEndedAfter - time.Hour).UnixMilli()
 	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET last_seen_at = ?, ended_at = NULL WHERE id = ?`, old, a.session); err != nil {

@@ -276,6 +276,12 @@ func (p *runnerProc) execMessage(ctx context.Context, run *jobRun, in messageJob
 	cliName := strings.ToLower(strings.TrimSpace(in.CLI))
 	isNonClaude := cliName != "" && cliName != "claude"
 	if isNonClaude {
+		// Neither T3 nor a bare tmux pane says whether its agent is idle, so
+		// an idle-only post is held rather than queued as an extra turn or
+		// typed into a busy pane.
+		if in.IfIdle {
+			return heldMessage(run, "a %s session can't be checked for idle: nothing posted", cliName)
+		}
 		switch {
 		case strings.TrimSpace(in.T3ThreadID) != "":
 			return p.execT3Message(ctx, run, in)
@@ -453,27 +459,8 @@ func (p *runnerProc) execTmuxPaneMessage(ctx context.Context, run *jobRun, in me
 	if strings.TrimSpace(in.Cwd) == "" {
 		return failed("standalone tmux message requires session cwd verification")
 	}
-	meta, err := runTmux(ctx, "", nil, "display-message", "-p", "-t", pane, "#{pane_dead}\t#{pane_in_mode}\t#{pane_current_command}\t#{pane_current_path}")
-	if err != nil {
-		return failed("can't reach tmux pane %s: %v", pane, err)
-	}
-	parts := strings.SplitN(strings.TrimRight(meta, "\r\n"), "\t", 4)
-	if len(parts) < 4 {
-		return failed("unexpected tmux pane metadata for %s: %q", pane, strings.TrimSpace(meta))
-	}
-	if parts[0] == "1" {
-		return failed("tmux pane %s is dead", pane)
-	}
-	if parts[1] == "1" {
-		return failed("tmux pane %s is in copy/scroll mode", pane)
-	}
-	cmdName := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(parts[2]), "-"))
-	if cmdName == "" || tmuxShellCommands[cmdName] {
-		return failed("tmux pane %s is running a shell (%q), not the agent CLI", pane, strings.TrimSpace(parts[2]))
-	}
-	panePath := strings.TrimSpace(parts[3])
-	if panePath == "" || realDir(panePath) != realDir(in.Cwd) {
-		return failed("tmux pane %s cwd %q does not match session cwd %q", pane, panePath, in.Cwd)
+	if o, ok := checkAgentPane(ctx, pane, in.Cwd); !ok {
+		return o
 	}
 	if !in.FromPerson && in.CLIID != "" {
 		if err := p.c.noteRunnerMessage(in.CLIID, in.Body); err != nil {
@@ -490,6 +477,14 @@ func (p *runnerProc) execTmuxPaneMessage(ctx context.Context, run *jobRun, in me
 		undo()
 		return failed("the text couldn't be loaded: %v", err)
 	}
+	// The pane is checked again right before the paste: noting the message
+	// went through the server, long enough for the agent to exit to a shell
+	// or the pane to go to another program.
+	if o, ok := checkAgentPane(ctx, pane, in.Cwd); !ok {
+		_, _ = runTmux(ctx, "", nil, "delete-buffer", "-b", buf)
+		undo()
+		return o
+	}
 	if _, err := runTmux(ctx, "", nil, "paste-buffer", "-p", "-d", "-b", buf, "-t", pane); err != nil {
 		undo()
 		return failed("the text couldn't be pasted: %v", err)
@@ -500,6 +495,35 @@ func (p *runnerProc) execTmuxPaneMessage(ctx context.Context, run *jobRun, in me
 	}
 	fmt.Fprintf(run.out, "typed %d bytes into %s session %s (tmux pane %s)\n", len(in.Body), cmpStr(in.CLI, "CLI"), in.CLIID, pane)
 	return outcome{State: "done", Result: map[string]any{"delivered": true, "via": "tmux", "typed": true, "pane": pane}}
+}
+
+// checkAgentPane reports whether a standalone tmux pane still hosts an agent
+// CLI in cwd: alive, not in copy mode, not at a shell, in the session's
+// directory. Not ok, the outcome says why.
+func checkAgentPane(ctx context.Context, pane, cwd string) (outcome, bool) {
+	meta, err := runTmux(ctx, "", nil, "display-message", "-p", "-t", pane, "#{pane_dead}\t#{pane_in_mode}\t#{pane_current_command}\t#{pane_current_path}")
+	if err != nil {
+		return failed("can't reach tmux pane %s: %v", pane, err), false
+	}
+	parts := strings.SplitN(strings.TrimRight(meta, "\r\n"), "\t", 4)
+	if len(parts) < 4 {
+		return failed("unexpected tmux pane metadata for %s: %q", pane, strings.TrimSpace(meta)), false
+	}
+	if parts[0] == "1" {
+		return failed("tmux pane %s is dead", pane), false
+	}
+	if parts[1] == "1" {
+		return failed("tmux pane %s is in copy/scroll mode", pane), false
+	}
+	cmdName := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(parts[2]), "-"))
+	if cmdName == "" || tmuxShellCommands[cmdName] {
+		return failed("tmux pane %s is running a shell (%q), not the agent CLI", pane, strings.TrimSpace(parts[2])), false
+	}
+	panePath := strings.TrimSpace(parts[3])
+	if panePath == "" || realDir(panePath) != realDir(cwd) {
+		return failed("tmux pane %s cwd %q does not match session cwd %q", pane, panePath, cwd), false
+	}
+	return outcome{}, true
 }
 
 // idlePane finds the tmux pane of session s, when s is idle with its input
