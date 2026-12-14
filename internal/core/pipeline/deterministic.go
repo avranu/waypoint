@@ -499,7 +499,233 @@ var (
 	issueKeyRE       = lazyre.New(`\b[A-Z][A-Z0-9]{1,9}-[0-9]+\b`)
 	notImplementedRE = lazyre.New(`panic\(\s*"(?:not implemented|todo|unimplemented)"\s*\)|throw new Error\(\s*['"](?:not implemented|todo)['"]\s*\)`)
 	testAssertionRE  = lazyre.New(`\b(?:t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(|assert\.|require\.|expect\s*\(|assertEqual|assertRaises)`)
+
+	// Test-integrity and silent-shortcut rules (WP-2277). Each is meant to be
+	// near-zero false positive: simulate.go runs scanDiffHygiene over whole
+	// diffs, so a noisy rule here is noisy everywhere.
+
+	// focusedJSRE: a focused JS/TS test (it.only, fit, ...) that makes the runner
+	// skip every other test. Group 1 captures the *.only token and group 2
+	// captures fit/fdescribe (which must not follow ".", "$" or a word char, so
+	// a method call like model.fit(...) is not one). Capturing the token lets
+	// insideQuotes inspect the token's own start offset, not a preceding quote.
+	focusedJSRE     = lazyre.New(`(?:\b((?:it|test|describe)(?:\.concurrent)?\.only(?:\.each\s*(?:\(|` + "`" + `)|\s*\())|(?:^|[^\w.$])((?:fit|fdescribe))\s*\()`)
+	focusedJSDeclRE = lazyre.New(`(?:\b(?:function|async|static|public|private|protected|override|abstract|get|set)\s*\*?|\*)\s*$`)
+	focusedPyRE     = lazyre.New(`@pytest\.mark\.only\b`)
+	// Language-scoped placeholders for code not written yet.
+	rsStubRE = lazyre.New(`\b(?:todo|unimplemented)!\s*\(`)
+	// commentedAssertRE: a comment whose body begins with an assertion call, i.e.
+	// an assertion that was commented out rather than prose that mentions one.
+	commentedAssertRE = lazyre.New(`^\s*(?://+|#+)\s*(?:assert\s*\(|assert\.\w+\s*\(|assert\s+[^#]*?(?:==|!=|<=|>=|\()|expect\(|t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(|require\.\w+\s*\(|(?:self\.)?(?:assertEqual|assertRaises)\s*\()`)
+	// removedAssertRE: a removed line that was an assertion (testAssertionRE plus
+	// a Python assert statement).
+	removedAssertRE = lazyre.New(`^\s*assert\b`)
+	// Python: a broad except whose whole body is pass or ..., with no comment.
+	pyBroadExceptRE = `except(?:\s+(?:Exception|BaseException)(?:\s+as\s+\w+)?|\s*\(\s*(?:Exception|BaseException)\s*\))?\s*:`
+	pyExceptPassRE  = lazyre.New(`^\s*` + pyBroadExceptRE + `\s*(?:pass|\.\.\.)\s*$`)
+	pyExceptOpenRE  = lazyre.New(`^\s*` + pyBroadExceptRE + `\s*$`)
+	pyBodyPassRE    = lazyre.New(`^\s*(?:pass|\.\.\.)\s*$`)
+	// Go: an error check whose block is empty.
+	goEmptyErrIfRE = lazyre.New(`^\s*if\s+(?:[^;{}]*;\s*)?err\s*!=\s*nil\s*\{\s*\}\s*$`)
+	goErrIfOpenRE  = lazyre.New(`^\s*if\s+(?:[^;{}]*;\s*)?err\s*!=\s*nil\s*\{\s*$`)
+	goCloseBraceRE = lazyre.New(`^\s*\}\s*$`)
 )
+
+// ScanDiffHygiene reports the diff-hygiene findings (suppressions, skipped or
+// focused tests, stubs, silent error swallowing, deleted or commented-out
+// assertions, ...) on a unified diff's added and removed lines.
+func ScanDiffHygiene(diff string) []DeterministicFinding { return scanDiffHygiene(diff) }
+
+func isHashCommentFile(file string) bool {
+	base := strings.ToLower(path.Base(file))
+	if base == "makefile" || strings.HasPrefix(base, "makefile.") || base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") {
+		return true
+	}
+	switch strings.ToLower(path.Ext(base)) {
+	case ".py", ".sh", ".rb", ".yaml", ".yml", ".toml", ".pl", ".r":
+		return true
+	}
+	return false
+}
+
+// isCommentOnly says a line is nothing but a comment in file's language.
+// Go pointer dereferences (*p = x), JS private fields (#priv), and Rust
+// attributes (#[derive(...)]) are not treated as comments.
+func isCommentOnly(file, line string) bool {
+	t := strings.TrimSpace(line)
+	if t == "" {
+		return false
+	}
+	if strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*/") {
+		return true
+	}
+	if t == "*" || strings.HasPrefix(t, "* ") || strings.HasPrefix(t, "*\t") {
+		return true
+	}
+	if strings.HasPrefix(t, "#") && isHashCommentFile(file) {
+		return true
+	}
+	return false
+}
+
+func insideQuoteChars(line string, idx int, quotes string) bool {
+	var q byte
+	for i := 0; i < idx && i < len(line); i++ {
+		c := line[i]
+		switch {
+		case c == '\\' && q != 0 && q != '`':
+			i++
+		case q == 0 && strings.IndexByte(quotes, c) >= 0:
+			q = c
+		case q == c:
+			q = 0
+		}
+	}
+	return q != 0
+}
+
+// stripLineComment returns line with any unquoted trailing line comment
+// starting with prefix (e.g. "//" or "#") removed.
+func stripLineComment(line, prefix, quotes string) string {
+	var q byte
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case c == '\\' && q != 0 && q != '`':
+			i++
+		case q == 0 && strings.IndexByte(quotes, c) >= 0:
+			q = c
+		case q == c:
+			q = 0
+		case q == 0 && strings.HasPrefix(line[i:], prefix):
+			return line[:i]
+		}
+	}
+	return line
+}
+
+// lineCode returns line with any unquoted trailing line comment stripped
+// according to file's language.
+func lineCode(file, line string) string {
+	switch path.Ext(strings.ToLower(file)) {
+	case ".py", ".rb", ".sh":
+		return stripLineComment(line, "#", `"'`)
+	case ".rs":
+		return stripLineComment(line, "//", `"`)
+	default:
+		return stripLineComment(line, "//", "\"'`")
+	}
+}
+
+// isJSMethodDef says code[openParen:] (starting at '(') closes its parameter
+// list on this line and is followed by a method body "{" (optionally after a
+// TypeScript return type annotation ": ... {").
+func isJSMethodDef(code string, openParen int) bool {
+	if openParen < 0 || openParen >= len(code) || code[openParen] != '(' {
+		return false
+	}
+	depth := 0
+	var q byte
+	closeParen := -1
+	for i := openParen; i < len(code); i++ {
+		c := code[i]
+		switch {
+		case c == '\\' && q != 0 && q != '`':
+			i++
+		case q == 0 && (c == '"' || c == '\'' || c == '`'):
+			q = c
+		case q == c:
+			q = 0
+		case q == 0 && c == '(':
+			depth++
+		case q == 0 && c == ')':
+			depth--
+			if depth == 0 {
+				closeParen = i
+			}
+		}
+		if closeParen >= 0 {
+			break
+		}
+	}
+	if closeParen < 0 {
+		return false
+	}
+	rest := strings.TrimSpace(code[closeParen+1:])
+	if strings.HasPrefix(rest, "{") {
+		return true
+	}
+	if strings.HasPrefix(rest, ":") {
+		return strings.Contains(rest, "{")
+	}
+	return false
+}
+
+// isFocusedTestLine says an added test line focuses the test run: it.only,
+// test.only, describe.only, fit, fdescribe in a JS/TS file, or
+// @pytest.mark.only in a Python one. Comments, string literals, and JS/TS
+// function or method declarations named fit/fdescribe are ignored.
+func isFocusedTestLine(file, line string) bool {
+	if isCommentOnly(file, line) {
+		return false
+	}
+	switch path.Ext(strings.ToLower(file)) {
+	case ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts":
+		code := stripLineComment(line, "//", "\"'`")
+		for _, m := range focusedJSRE.FindAllStringSubmatchIndex(code, -1) {
+			if m[2] >= 0 {
+				if !insideQuoteChars(code, m[2], "\"'`") {
+					return true
+				}
+				continue
+			}
+			if m[4] >= 0 {
+				tokStart := m[4]
+				if insideQuoteChars(code, tokStart, "\"'`") {
+					continue
+				}
+				if focusedJSDeclRE.MatchString(code[:tokStart]) {
+					continue
+				}
+				if isJSMethodDef(code, m[1]-1) {
+					continue
+				}
+				return true
+			}
+		}
+		return false
+	case ".py":
+		code := stripLineComment(line, "#", `"'`)
+		for _, loc := range focusedPyRE.FindAllStringIndex(code, -1) {
+			if !insideQuoteChars(code, loc[0], `"'`) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// isExtraStubLine says an added non-test line is a Rust unimplemented
+// placeholder (todo!/unimplemented! in .rs), ignoring comments and string
+// literals.
+func isExtraStubLine(file, line string) bool {
+	if isCommentOnly(file, line) {
+		return false
+	}
+	if path.Ext(strings.ToLower(file)) != ".rs" {
+		return false
+	}
+	const commentPrefix, quotes = "//", `"`
+	code := stripLineComment(line, commentPrefix, quotes)
+	for _, loc := range rsStubRE.FindAllStringIndex(code, -1) {
+		if !insideQuoteChars(code, loc[0], quotes) {
+			return true
+		}
+	}
+	return false
+}
 
 func scanDiffHygiene(diff string) []DeterministicFinding {
 	hunks := parseDiffHunks(diff)
@@ -550,6 +776,16 @@ func scanDiffHygiene(diff string) []DeterministicFinding {
 				}) {
 					return findings
 				}
+			case isTest && isFocusedTestLine(al.path, line):
+				if !add(DeterministicFinding{
+					Check:   "diff_hygiene",
+					Path:    al.path,
+					Line:    al.line,
+					Rule:    "focused_test",
+					Message: fmt.Sprintf("Focused test (.only/fit/fdescribe) added at %s:%d: the runner skips every other test", al.path, al.line),
+				}) {
+					return findings
+				}
 			case !isTest && debugPrintRE.MatchString(line):
 				if !add(DeterministicFinding{
 					Check:   "diff_hygiene",
@@ -561,6 +797,16 @@ func scanDiffHygiene(diff string) []DeterministicFinding {
 					return findings
 				}
 			case notImplementedRE.MatchString(line):
+				if !add(DeterministicFinding{
+					Check:   "diff_hygiene",
+					Path:    al.path,
+					Line:    al.line,
+					Rule:    "stub",
+					Message: fmt.Sprintf("Unimplemented stub/panic added at %s:%d", al.path, al.line),
+				}) {
+					return findings
+				}
+			case !isTest && isExtraStubLine(al.path, line):
 				if !add(DeterministicFinding{
 					Check:   "diff_hygiene",
 					Path:    al.path,
@@ -585,9 +831,30 @@ func scanDiffHygiene(diff string) []DeterministicFinding {
 			}
 		}
 
+		commentedCount := 0
+		if isTest {
+			if f, n := commentedOutAssertion(h); n > 0 {
+				commentedCount = n
+				if !add(f) {
+					return findings
+				}
+			}
+		} else {
+			for _, f := range silentErrorSwallows(h) {
+				if !add(f) {
+					return findings
+				}
+			}
+		}
+
 		// Accumulate removed vs added test assertions per file across hunks so
 		// moving/refactoring assertions within a test file does not false-positive,
 		// while deleting assertions (or deleting an entire test file) is caught.
+		// Comment-only lines and trailing comments are ignored so commented-out
+		// assertions neither count as replacements nor trigger false deletions.
+		// When a hunk comments out some assertions, only subtract the commented-out
+		// assertion count from that hunk's removed count so 1 commented-out
+		// assertion cannot mask additional deleted assertions in the same hunk.
 		if isTest {
 			d, ok := assertDeltas[h.path]
 			if !ok {
@@ -595,13 +862,23 @@ func scanDiffHygiene(diff string) []DeterministicFinding {
 				assertDeltas[h.path] = d
 				assertOrder = append(assertOrder, h.path)
 			}
+			hunkRemoved := 0
 			for _, r := range h.removed {
-				if testAssertionRE.MatchString(r) {
-					d.removed++
+				if isCommentOnly(h.path, r) {
+					continue
+				}
+				if testAssertionRE.MatchString(lineCode(h.path, r)) {
+					hunkRemoved++
 				}
 			}
+			if hunkRemoved > commentedCount {
+				d.removed += hunkRemoved - commentedCount
+			}
 			for _, a := range h.added {
-				if testAssertionRE.MatchString(a.text) {
+				if isCommentOnly(h.path, a.text) {
+					continue
+				}
+				if testAssertionRE.MatchString(lineCode(h.path, a.text)) {
 					d.added++
 				}
 			}
@@ -623,6 +900,94 @@ func scanDiffHygiene(diff string) []DeterministicFinding {
 		}
 	}
 	return findings
+}
+
+// commentedOutAssertion reports a hunk of a test file that removes an
+// assertion and adds one or more comments holding an assertion call: the check
+// was switched off, not replaced. Returns one finding at the first such comment
+// and the total count of commented-out assertion lines added in the hunk.
+func commentedOutAssertion(h diffHunk) (DeterministicFinding, int) {
+	removed := false
+	for _, r := range h.removed {
+		if isCommentOnly(h.path, r) {
+			continue
+		}
+		code := lineCode(h.path, r)
+		if testAssertionRE.MatchString(code) || removedAssertRE.MatchString(code) {
+			removed = true
+			break
+		}
+	}
+	if !removed {
+		return DeterministicFinding{}, 0
+	}
+	var first DeterministicFinding
+	count := 0
+	for _, al := range h.added {
+		if commentedAssertRE.MatchString(al.text) {
+			if count == 0 {
+				first = DeterministicFinding{
+					Check:   "diff_hygiene",
+					Path:    al.path,
+					Line:    al.line,
+					Rule:    "commented_out_assertion",
+					Message: fmt.Sprintf("Assertion commented out at %s:%d instead of fixed or removed", al.path, al.line),
+				}
+			}
+			count++
+		}
+	}
+	return first, count
+}
+
+// silentErrorSwallows reports added lines of a non-test Python or Go file that
+// catch an error and do nothing, with no comment saying why: a broad
+// "except: pass" (or "except Exception:" with "pass"/"..." on the next added
+// line), and Go's empty "if err != nil {}". JS/TS "catch {}" is not reported:
+// an intentionally empty catch is common there.
+func silentErrorSwallows(h diffHunk) []DeterministicFinding {
+	var out []DeterministicFinding
+	report := func(al addedDiffLine, what string) {
+		out = append(out, DeterministicFinding{
+			Check:   "diff_hygiene",
+			Path:    al.path,
+			Line:    al.line,
+			Rule:    "silent_error_swallow",
+			Message: fmt.Sprintf("%s at %s:%d swallows the error with no comment saying why", what, al.path, al.line),
+		})
+	}
+	// next is the added line right after i in the new file, if there is one.
+	next := func(i int) (addedDiffLine, bool) {
+		if i+1 < len(h.added) && h.added[i+1].line == h.added[i].line+1 {
+			return h.added[i+1], true
+		}
+		return addedDiffLine{}, false
+	}
+	switch path.Ext(strings.ToLower(h.path)) {
+	case ".py":
+		for i, al := range h.added {
+			switch {
+			case pyExceptPassRE.MatchString(al.text):
+				report(al, "Empty except block")
+			case pyExceptOpenRE.MatchString(al.text):
+				if n, ok := next(i); ok && pyBodyPassRE.MatchString(n.text) {
+					report(al, "Empty except block")
+				}
+			}
+		}
+	case ".go":
+		for i, al := range h.added {
+			switch {
+			case goEmptyErrIfRE.MatchString(al.text):
+				report(al, "Empty error check")
+			case goErrIfOpenRE.MatchString(al.text):
+				if n, ok := next(i); ok && goCloseBraceRE.MatchString(n.text) {
+					report(al, "Empty error check")
+				}
+			}
+		}
+	}
+	return out
 }
 
 // --- Deterministic Gate Evaluation ---
