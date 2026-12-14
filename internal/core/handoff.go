@@ -289,6 +289,13 @@ func (s *Service) boundRemaining(ctx context.Context, q queryer, sessionID int64
 	return rem, nil
 }
 
+// runLapsedOutcomes are the outcomes of a run that stopped without its
+// session being done with the task: the claim lapsed (expired), the agent
+// went idle waiting for its person (paused, AgentPause), or its clock ran
+// past AgentTimerLimit (timeout). Such a run doesn't end an autopilot start
+// (WP-2334); a SQL list for NOT IN.
+const runLapsedOutcomes = `('expired', 'paused', 'timeout')`
+
 // UnboundStartHold is how long a start no session was bound to still holds
 // its task (WP-2334). Sessions here ran past the 2h claim lease, and a second
 // session on a task a live one works costs more than a late restart, so the
@@ -305,10 +312,10 @@ const UnboundStartHold = 6 * time.Hour
 // still be at work), or when a session's open run is on the task (the
 // liveness guards decide from then on). Its one argument is
 // now - UnboundStartHold, in ms.
-const unboundStartHeldSQL = `st.state = 'started' AND st.session_id IS NULL AND st.next_session IS NULL
+const unboundStartHeldSQL = `st.state = '` + StepStarted + `' AND st.session_id IS NULL AND st.next_session IS NULL
 	AND st.updated_at > ?
-	AND EXISTS (SELECT 1 FROM issues hi JOIN statuses hs ON hs.id = hi.status_id WHERE hi.id = st.next_issue AND hs.category = 'in_progress')
-	AND NOT EXISTS (SELECT 1 FROM agent_runs hr WHERE hr.issue_id = st.next_issue AND hr.ended_at >= st.updated_at AND hr.outcome NOT IN ('expired', 'paused', 'timeout'))
+	AND EXISTS (SELECT 1 FROM issues hi JOIN statuses hs ON hs.id = hi.status_id WHERE hi.id = st.next_issue AND hs.category = '` + CatInProgress + `')
+	AND NOT EXISTS (SELECT 1 FROM agent_runs hr WHERE hr.issue_id = st.next_issue AND hr.ended_at >= st.updated_at AND hr.outcome NOT IN ` + runLapsedOutcomes + `)
 	AND NOT EXISTS (SELECT 1 FROM agent_runs hb WHERE hb.issue_id = st.next_issue AND hb.ended_at IS NULL AND hb.session_id IS NOT NULL)
 	AND NOT EXISTS (SELECT 1 FROM autopilot_steps later WHERE later.next_issue = st.next_issue AND later.id > st.id)`
 

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 func initTestGitRepo(t *testing.T) string {
@@ -111,6 +113,19 @@ func TestExecAutopilotStartT3(t *testing.T) {
 	res, ok := out.Result.(autopilotResult)
 	if !ok || res.Outcome != "started" || res.Via != "t3" {
 		t.Fatalf("result = %+v, want Outcome=started Via=t3", out.Result)
+	}
+	// WP-2334: the server binds the start to its session by the branch the
+	// job reports, so the branch has to reach core's result over the wire.
+	wire, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got core.AutopilotJobResult
+	if err := json.Unmarshal(wire, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Branch != "autopilot-wp-2241" {
+		t.Errorf("server sees branch %q, want autopilot-wp-2241 (wire %s)", got.Branch, wire)
 	}
 	if !slices.Contains(nextEnv, "WAYPOINT_PRESTART=1") {
 		t.Errorf("wp next env missing WAYPOINT_PRESTART=1: %v", nextEnv)

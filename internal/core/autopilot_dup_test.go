@@ -216,3 +216,82 @@ func TestUnboundStartHoldSurvivesAPause(t *testing.T) {
 		t.Fatal("a paused run released the hold")
 	}
 }
+
+// (g) The session T3 started goes idle waiting for its person: its tool
+// pauses the run (AgentPause ends it 'paused' and renews the claim for one
+// lease only). Past that lease, with room under at_once, the sweep reaches
+// reserve() for the task, and the unbound-start hold must refuse it: a pause
+// is not the end of the start (audit 4229.1).
+func TestSweepDoesNotRestartAPausedUnboundStart(t *testing.T) {
+	a := newSweepEnv(t)
+	next := t3Start(a, "")
+	a.setLimits(AutopilotLimits{AtOnce: ptrOf(5)})
+	a.tick(10 * time.Minute)
+	if _, err := a.s.AgentPause(a.ctx, a.ag, next.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	for range 18 {
+		a.tick(10 * time.Minute)
+		if err := a.s.expireRuns(a.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a.ownJobs() != 1 {
+		t.Fatalf("%d jobs 3h after a pause: autopilot started %s again while its session waits for its person", a.ownJobs(), next.Key)
+	}
+	if !a.held(next.ID) {
+		t.Fatal("a paused unbound start isn't held")
+	}
+}
+
+// (h) The branch bind takes only the start's own session: not one that ended,
+// one that began before the step, one of another user, or one another step
+// already has.
+func TestT3BranchBindSkipsSessionsThatArentTheStarts(t *testing.T) {
+	a := newSweepEnv(t)
+	early := t3Session(a, "t3-early", "autopilot-app-2")
+	a.tick(time.Minute)
+	t3Start(a, "autopilot-app-2")
+	ended := t3Session(a, "t3-ended", "autopilot-app-2")
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET ended_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), ended.Session); err != nil {
+		t.Fatal(err)
+	}
+	stranger := t3Session(a, "t3-stranger", "autopilot-app-2")
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET user_id = ? WHERE id = ?`, a.user("stranger", false).User.ID, stranger.Session); err != nil {
+		t.Fatal(err)
+	}
+	taken := t3Session(a, "t3-taken", "autopilot-app-2")
+	// A step of the person's own session (session_id set) already bound it.
+	if _, err := a.s.db.W.Exec(`INSERT INTO autopilot_steps (user_id, project_id, session_id, stop_at, state, due_at, next_session, created_at, updated_at)
+		SELECT user_id, project_id, ?, created_at, 'done', created_at, ?, created_at, updated_at FROM autopilot_steps WHERE id = ?`, taken.Session, taken.Session, a.ownStep().id); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(time.Minute)
+	if got := a.stepSession(); got.Valid {
+		t.Fatalf("step bound to session %d (early %d, ended %d, stranger %d, taken %d)", got.Int64, early.Session, ended.Session, stranger.Session, taken.Session)
+	}
+	live := t3Session(a, "t3-1", "autopilot-app-2")
+	a.tick(time.Minute)
+	if got := a.stepSession(); !got.Valid || got.Int64 != live.Session {
+		t.Fatalf("step bound to %v, want %d", got, live.Session)
+	}
+}
+
+// (i) A later step on the task ends the earlier start's hold: once autopilot
+// has moved on from a start (it was sent back and started again, and that
+// start failed), the old start doesn't hold the task again.
+func TestUnboundStartHoldEndsAtALaterStep(t *testing.T) {
+	a := newSweepEnv(t)
+	next := t3Start(a, "")
+	if !a.held(next.ID) {
+		t.Fatal("not held right after the start")
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO autopilot_steps (user_id, project_id, stop_at, state, due_at, next_issue, created_at, updated_at)
+		SELECT user_id, project_id, ?, 'failed', ?, next_issue, ?, ? FROM autopilot_steps WHERE id = ?`,
+		a.clockNow().UnixMilli(), a.clockNow().UnixMilli(), a.clockNow().UnixMilli(), a.clockNow().UnixMilli(), a.ownStep().id); err != nil {
+		t.Fatal(err)
+	}
+	if a.held(next.ID) {
+		t.Fatal("an earlier start still holds the task after a later step on it")
+	}
+}

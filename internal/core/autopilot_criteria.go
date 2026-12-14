@@ -551,7 +551,7 @@ func (s *Service) handsOnTasks(ctx context.Context, q queryer, userID, projectID
 		      st.state = ? AND st.session_id IS NOT ?
 		      OR st.state = ? AND st.next_session IS NULL
 		        AND (st.updated_at > ? OR x.typed_at IS NULL OR x.typed_at < st.updated_at)
-		        AND NOT EXISTS (SELECT 1 FROM agent_runs d WHERE d.issue_id = st.next_issue AND d.ended_at >= st.updated_at AND d.outcome NOT IN ('expired', 'paused', 'timeout'))))
+		        AND NOT EXISTS (SELECT 1 FROM agent_runs d WHERE d.issue_id = st.next_issue AND d.ended_at >= st.updated_at AND d.outcome NOT IN `+runLapsedOutcomes+`)))
 		GROUP BY x.id ORDER BY x.id`,
 		userID, projectID, notSession, now-sessionIdleAfter.Milliseconds(),
 		userID, projectID, StepStarting, notSession, StepStarted, now-HandoffReserve.Milliseconds())
@@ -674,7 +674,7 @@ func (s *Service) autopilotRunning(ctx context.Context, q queryer, userID, proje
 		WHERE st.user_id = ? AND st.project_id = ? AND st.state = ? AND st.next_session IS NULL
 		  AND (st.updated_at > ? OR (`+unboundStartHeldSQL+`) OR EXISTS (SELECT 1 FROM agent_runs r JOIN agent_sessions y ON y.id = r.session_id
 		    WHERE r.issue_id = st.next_issue AND r.ended_at IS NULL AND (y.typed_at IS NULL OR y.typed_at < st.updated_at)))
-		  AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.issue_id = st.next_issue AND r.ended_at >= st.updated_at AND r.outcome NOT IN ('expired', 'paused', 'timeout'))`,
+		  AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.issue_id = st.next_issue AND r.ended_at >= st.updated_at AND r.outcome NOT IN `+runLapsedOutcomes+`)`,
 		userID, projectID, StepStarted, now-HandoffReserve.Milliseconds(), now-UnboundStartHold.Milliseconds())
 	if err != nil {
 		return nil, err

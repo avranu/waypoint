@@ -160,9 +160,11 @@ func (s *Service) bindOwnSessions(ctx context.Context, userID, projectID, now in
 	// t3BranchName). Its hooks carry that branch, and no other session can:
 	// the session must be the user's, begun after the step, still open, on
 	// that branch, and not bound to another step (WP-2334).
-	if _, err := s.db.W.ExecContext(ctx, bindT3BranchSQL,
+	if res, err := s.db.W.ExecContext(ctx, bindT3BranchSQL,
 		userID, projectID, StepStarted, since); err != nil {
 		return err
+	} else if n, _ := res.RowsAffected(); n > 0 {
+		s.log.InfoContext(ctx, "autopilot: bound T3 starts to their sessions by branch", "user", userID, "project", projectID, "starts", n)
 	}
 	if _, err := s.db.W.ExecContext(ctx, `UPDATE agent_runs SET session_id = (
 			SELECT st.next_session FROM autopilot_steps st
@@ -430,6 +432,11 @@ func (s *Service) ownStartFinished(ctx context.Context, st *stepRow, job *Runner
 		}
 		_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET state = ?, reason = '', notified = '', detail = ?, next_session = ?, next_session_at = ?, next_branch = ?, attempts = 0, updated_at = ? WHERE id = ? AND state = ?`,
 			StepStarted, excerpt(detail, 300), next, now, res.Branch, now, st.id, StepStarting)
+		if res.Via == "t3" && res.Branch == "" && !next.Valid {
+			// A runner older than WP-2334: nothing can bind this start, so only
+			// UnboundStartHold keeps its task from a second start.
+			s.log.InfoContext(ctx, "autopilot: T3 start reported no branch; its session can't be bound", "step", st.id, "issue", nextKey)
+		}
 		if next.Valid {
 			project := sql.NullInt64{Int64: st.projectID, Valid: true}
 			if err := s.write(ctx, SystemActor(), func(t *tx) error {
