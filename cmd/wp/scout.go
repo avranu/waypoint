@@ -883,9 +883,16 @@ func scoutUsageFromTokens(tokens tokenUse, model string, prices []burnPrice) sco
 		CacheRead: tokens.CacheRead,
 		CostUSD:   tokens.CostUSD,
 	}
-	if u.CostUSD == 0 && (u.Input > 0 || u.Output > 0 || u.CacheRead > 0) {
+	if u.CostUSD == 0 {
 		low := strings.ToLower(strings.TrimSpace(model))
 		if strings.HasSuffix(low, "-free") || strings.HasSuffix(low, ":free") {
+			return u
+		}
+		if u.Input == 0 && u.Output == 0 && u.CacheRead == 0 {
+			// A model call always spends tokens, so none reported means the
+			// driver couldn't read them (opencode's plain-text finish), not
+			// that the call was free.
+			u.Unmeasured = true
 			return u
 		}
 		p, known := scoutPriceKnown(prices, model)

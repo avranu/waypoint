@@ -39,6 +39,36 @@ func TestScoutSnapshotSkipsPathsUnderLinkedDirectories(t *testing.T) {
 	}
 }
 
+// A regular file swapped for a link out after Lstat saw it (the race between
+// the type check and the copy) must not have the outside file copied in.
+func TestCopyScoutFileRefusesFileSwappedForLinkOut(t *testing.T) {
+	repo, outside, dst := t.TempDir(), t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(repo, "f.txt"), "inside\n")
+	writeFile(t, filepath.Join(outside, "secret.txt"), "top secret\n")
+	root, err := os.OpenRoot(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = root.Close() }()
+	fi, err := root.Lstat("f.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(repo, "f.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "secret.txt"), filepath.Join(repo, "f.txt")); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dst, "f.txt")
+	if err := copyScoutFile(root, "f.txt", out, fi); err == nil {
+		t.Error("copy through a link out of the checkout should fail")
+	}
+	if b, err := os.ReadFile(out); err == nil {
+		t.Errorf("copied the outside file into the snapshot: %q", b)
+	}
+}
+
 // Outside a git checkout there is nothing to list, so a confined scout
 // fails closed rather than running somewhere unconfined.
 func TestScoutSnapshotFailsClosedOutsideGit(t *testing.T) {

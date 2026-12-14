@@ -3,29 +3,34 @@
 package scout
 
 import (
-	"context"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
 
-// A FIFO in the checkout must not hang the worktree hash (git itself does
-// not list one today; the hash skips non-regular files in case it does).
+// A FIFO among the untracked paths must not hang the worktree hash. git
+// doesn't list one today, so this hands the path to the per-entry hash
+// directly, as ComputeWorktreeState would if it did.
 func TestScoutWorktreeStateSkipsFIFO(t *testing.T) {
-	dir := initTestGitRepo(t)
+	dir := t.TempDir()
 	if err := syscall.Mkfifo(filepath.Join(dir, "pipe"), 0o600); err != nil {
 		t.Skipf("mkfifo: %v", err)
 	}
-	done := make(chan WorktreeState, 1)
-	go func() { done <- ComputeWorktreeState(context.Background(), dir, "main") }()
+	done := make(chan string, 1)
+	go func() {
+		var b strings.Builder
+		hashUntrackedEntry(&b, dir, "pipe")
+		done <- b.String()
+	}()
 	select {
-	case st := <-done:
-		if st.Unknown || st.DirtyHash == "" {
-			t.Errorf("unexpected state with FIFO: %+v", st)
+	case got := <-done:
+		if !strings.Contains(got, "untracked:pipe") || !strings.Contains(got, "mode:") || strings.Contains(got, "bytes:") || strings.Contains(got, "unreadable:") {
+			t.Errorf("FIFO should be hashed by name and mode only, got %q", got)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatal("ComputeWorktreeState blocked on a FIFO")
+		t.Fatal("the worktree hash blocked opening a FIFO")
 	}
 }
 

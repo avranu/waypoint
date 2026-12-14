@@ -750,32 +750,38 @@ func ComputeWorktreeState(ctx context.Context, root, _ string) WorktreeState {
 	_, _ = fmt.Fprintf(h, "diff:%d\x00", len(diffOut))
 	_, _ = h.Write(diffOut)
 	for _, rel := range untracked {
-		_, _ = fmt.Fprintf(h, "\x00untracked:%s\x00", rel)
-		full := filepath.Join(root, filepath.FromSlash(rel))
-		fi, lerr := os.Lstat(full)
-		if lerr != nil {
-			_, _ = fmt.Fprintf(h, "err:%s", lerr.Error())
-			continue
-		}
-		_, _ = fmt.Fprintf(h, "mode:%o\x00", fi.Mode())
-		if fi.Mode()&os.ModeSymlink != 0 {
-			link, _ := os.Readlink(full)
-			_, _ = fmt.Fprintf(h, "link:%d:%s", len(link), link)
-			continue
-		}
-		// FIFOs, sockets and devices would block or never end; hash only
-		// their mode. Oversized files contribute size and mtime.
-		if !fi.Mode().IsRegular() {
-			continue
-		}
-		if fi.Size() > maxWorktreeHashFileBytes {
-			_, _ = fmt.Fprintf(h, "big:%d:%d", fi.Size(), fi.ModTime().UnixNano())
-			continue
-		}
-		hashUntrackedFile(h, full, fi)
+		hashUntrackedEntry(h, root, rel)
 	}
 	st.DirtyHash = hex.EncodeToString(h.Sum(nil))
 	return st
+}
+
+// hashUntrackedEntry writes one untracked path to the worktree hash: its
+// name and mode, then a link's target or a regular file's bytes.
+func hashUntrackedEntry(h io.Writer, root, rel string) {
+	_, _ = fmt.Fprintf(h, "\x00untracked:%s\x00", rel)
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	fi, lerr := os.Lstat(full)
+	if lerr != nil {
+		_, _ = fmt.Fprintf(h, "err:%s", lerr.Error())
+		return
+	}
+	_, _ = fmt.Fprintf(h, "mode:%o\x00", fi.Mode())
+	if fi.Mode()&os.ModeSymlink != 0 {
+		link, _ := os.Readlink(full)
+		_, _ = fmt.Fprintf(h, "link:%d:%s", len(link), link)
+		return
+	}
+	// FIFOs, sockets and devices would block or never end; hash only
+	// their mode. Oversized files contribute size and mtime.
+	if !fi.Mode().IsRegular() {
+		return
+	}
+	if fi.Size() > maxWorktreeHashFileBytes {
+		_, _ = fmt.Fprintf(h, "big:%d:%d", fi.Size(), fi.ModTime().UnixNano())
+		return
+	}
+	hashUntrackedFile(h, full, fi)
 }
 
 // hashUntrackedFile writes one regular file's bytes framed by their length,

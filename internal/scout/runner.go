@@ -917,7 +917,8 @@ func runWithResilience(
 		// Parallel=1 it is the whole remaining budget), so a call whose spend
 		// is unknown is not charged a guess: it is marked so the report
 		// says the total leaves it out (Unpriced for tokens with no price,
-		// Unmeasured for a call that failed or timed out without a figure).
+		// Unmeasured for a call that failed or timed out without a figure,
+		// or whose worker reported no usage at all).
 		// --max-slices, --timeout and the CLI's own per-call cap bound it.
 		actualCost = r.Usage.CostUSD
 		if err != nil && actualCost <= 0 && !r.RateLimited && !r.PlanLimit && r.ErrorKind != StatusRateLimited {

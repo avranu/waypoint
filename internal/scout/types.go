@@ -148,8 +148,9 @@ type TokenUsage struct {
 	CostUSD   float64 `json:"cost_usd,omitempty"`
 	Estimated bool    `json:"estimated,omitempty"`
 	Unpriced  bool    `json:"unpriced,omitempty"`
-	// Unmeasured: a call failed or timed out without reporting what it
-	// spent, so CostUSD (and --budget) leave that spend out.
+	// Unmeasured: a call didn't report what it spent (it failed, timed out,
+	// or its CLI's output carried no usage), so CostUSD (and --budget) leave
+	// that spend out.
 	Unmeasured bool `json:"unmeasured,omitempty"`
 }
 

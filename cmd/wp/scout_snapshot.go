@@ -33,7 +33,7 @@ func scoutSnapshot(ctx context.Context, repoRoot string) (dir string, cleanup fu
 	if err != nil {
 		return "", nil, err
 	}
-	out, err := exec.CommandContext(ctx, "git", "-C", realRoot, "ls-files", "-z", "--cached", "--others", "--exclude-standard").Output()
+	out, err := exec.CommandContext(ctx, "git", "-C", realRoot, "ls-files", "-z", "--cached", "--others", "--exclude-standard").Output() // #nosec G204 -- fixed git argv; the checkout's path is a -C argument, no shell
 	if err != nil {
 		return "", nil, fmt.Errorf("list the checkout's files for the confined snapshot (pass --no-confine to read %s in place): %w", realRoot, err)
 	}
@@ -53,7 +53,15 @@ func scoutSnapshot(ctx context.Context, repoRoot string) (dir string, cleanup fu
 	return dir, cleanup, nil
 }
 
+// fillScoutSnapshot reads the checkout through an os.Root, so a file or
+// directory swapped for a link between the checks below and the copy can't
+// pull in a file from outside it: the Root refuses to resolve the link.
 func fillScoutSnapshot(realRoot, dir string, paths []string) error {
+	root, err := os.OpenRoot(realRoot)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
 	parentOK := map[string]bool{".": true}
 	for _, rel := range paths {
 		if rel == "" {
@@ -76,8 +84,8 @@ func fillScoutSnapshot(realRoot, dir string, paths []string) error {
 		if !ok {
 			continue
 		}
-		src, dst := filepath.Join(realRoot, rel), filepath.Join(dir, rel)
-		fi, err := os.Lstat(src)
+		dst := filepath.Join(dir, rel)
+		fi, err := root.Lstat(rel)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue // deleted in the worktree, or listed twice while unmerged
 		}
@@ -92,11 +100,11 @@ func fillScoutSnapshot(realRoot, dir string, paths []string) error {
 			if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 				return err
 			}
-			if err := copyScoutFile(src, dst, fi.Mode().Perm()); err != nil {
+			if err := copyScoutFile(root, rel, dst, fi); err != nil {
 				return err
 			}
 		case fi.Mode()&os.ModeSymlink != 0:
-			target, err := os.Readlink(src)
+			target, err := root.Readlink(rel)
 			if err != nil {
 				return err
 			}
@@ -114,13 +122,21 @@ func fillScoutSnapshot(realRoot, dir string, paths []string) error {
 	return nil
 }
 
-func copyScoutFile(src, dst string, perm fs.FileMode) error {
-	in, err := os.Open(src) // #nosec G304 -- a path git listed inside the checkout
+// copyScoutFile copies the regular file rel from root to dst with fi's
+// permissions. The Root keeps the open inside the checkout; if rel was
+// replaced by something other than a regular file since Lstat, it is left out.
+func copyScoutFile(root *os.Root, rel, dst string, fi fs.FileInfo) error {
+	in, err := root.Open(rel)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = in.Close() }()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm&0o700|0o400) // #nosec G304 -- inside our own temp dir
+	if st, err := in.Stat(); err != nil {
+		return err
+	} else if !st.Mode().IsRegular() {
+		return nil
+	}
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fi.Mode().Perm()&0o700|0o400) // #nosec G304 -- inside our own temp dir
 	if err != nil {
 		return err
 	}

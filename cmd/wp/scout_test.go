@@ -225,6 +225,16 @@ func TestScoutCostEstimationFallback(t *testing.T) {
 	if uUnknown.CostUSD != 0 || uUnknown.Estimated || !uUnknown.Unpriced {
 		t.Errorf("unknown model should be $0 with Unpriced=true, got %+v", uUnknown)
 	}
+
+	// A call whose driver reported no tokens and no cost spent something
+	// unknown: it must not count as a measured $0.
+	uNone := scoutUsageFromTokens(tokenUse{}, "claude-haiku-5-5", nil)
+	if uNone.CostUSD != 0 || uNone.Estimated || !uNone.Unmeasured {
+		t.Errorf("unreported usage should be Unmeasured, got %+v", uNone)
+	}
+	if uFreeNone := scoutUsageFromTokens(tokenUse{}, "opencode/deepseek-v4.1-flash-free", nil); uFreeNone.Unmeasured {
+		t.Errorf("a free model's unreported usage is still $0, got %+v", uFreeNone)
+	}
 }
 
 func TestScoutAgentJobRejectsUntrustedJSONBudgetAndSchemaFile(t *testing.T) {

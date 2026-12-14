@@ -142,11 +142,11 @@ func RenderMarkdown(b *Bundle) string {
 	}
 	switch u := b.Meta.TotalUsage; {
 	case u.Unpriced && u.Unmeasured:
-		costLabel += " (+ unpriced tokens and failed or timed-out calls' spend, not counted toward --budget)"
+		costLabel += " (+ unpriced tokens and unreported calls' spend, not counted toward --budget)"
 	case u.Unpriced:
 		costLabel += " (+ unpriced tokens, not counted toward --budget)"
 	case u.Unmeasured:
-		costLabel += " (+ failed or timed-out calls' spend, not counted toward --budget)"
+		costLabel += " (+ unreported calls' spend, not counted toward --budget)"
 	}
 	verifySummary := ""
 	if verifyTotal > 0 {
