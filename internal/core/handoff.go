@@ -370,13 +370,13 @@ func isUniqueConstraintErr(err error) bool {
 }
 
 type activeDispatchRow struct {
-	stepID       int64
-	userID       int64
-	projectID    int64
-	issueID      int64
-	state        string
-	createdAt    int64
-	updatedAt    int64
+	stepID      int64
+	userID      int64
+	projectID   int64
+	issueID     int64
+	state       string
+	createdAt   int64
+	updatedAt   int64
 	nextSession sql.NullInt64
 	// nextThread is the T3 thread the start's runner launched its session in
 	// (next_thread_id): the one thing that says which session is the start's
