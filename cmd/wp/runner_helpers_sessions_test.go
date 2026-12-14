@@ -28,6 +28,7 @@ printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$sid"
 case "$*" in
   *haiku*)
     if mkdir "$proj/.fail-once" 2>/dev/null; then
+      printf '%s' "$sid" > "$proj/.failed-sid"
       # First helper fails before emitting a result event; init already carried session_id.
       exit 1
     fi
@@ -81,11 +82,25 @@ esac
 	}
 	allIDs := toStringSlice(res["session_ids"])
 	helperIDs := toStringSlice(res["helper_session_ids"])
-	if len(helperIDs) < 2 {
-		t.Fatalf("helper_session_ids = %v, want at least 2 (including failed helper)\nresult=%+v\nlog:\n%s", helperIDs, res, run.out.text())
+	proj, _ := res["transcript_dir"].(string)
+	failedRaw, err := os.ReadFile(filepath.Join(proj, ".failed-sid"))
+	if err != nil {
+		t.Fatalf("failed helper did not record .failed-sid: %v", err)
 	}
-	if len(allIDs) < 3 {
-		t.Fatalf("session_ids = %v, want main + 2 helpers", allIDs)
+	failedSID := string(failedRaw)
+	var diskIDs []string
+	for _, f := range jobTranscripts(proj) {
+		diskIDs = append(diskIDs, filepath.Base(f[:len(f)-len(".jsonl")]))
+	}
+	slices.Sort(diskIDs)
+	if len(helperIDs) != 2 {
+		t.Fatalf("helper_session_ids = %v, want exactly 2 (including failed helper %q)\nresult=%+v\nlog:\n%s", helperIDs, failedSID, res, run.out.text())
+	}
+	if !slices.Contains(helperIDs, failedSID) {
+		t.Fatalf("failed helper session %q missing from helper_session_ids %v", failedSID, helperIDs)
+	}
+	if !slices.Equal(allIDs, diskIDs) || len(allIDs) != 3 {
+		t.Fatalf("session_ids = %v, disk = %v, want exact match of 3 sessions", allIDs, diskIDs)
 	}
 	mainID, _ := res["session_id"].(string)
 	if mainID == "" || !slices.Contains(allIDs, mainID) {
@@ -95,6 +110,29 @@ esac
 		if !slices.Contains(allIDs, hid) {
 			t.Errorf("helper session %q missing from session_ids %v", hid, allIDs)
 		}
+	}
+}
+
+// keepTranscripts with no project directory on disk still merges main and
+// extra helper session ids into result.session_ids (4589.19).
+func TestKeepTranscriptsNoDirLinksHelperSessionIDs(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+	p := newTestProc(t)
+	p.opts.NoUsageSync = true
+	work := filepath.Join(t.TempDir(), "job7-missing")
+	o := p.keepTranscripts(context.Background(), keepRun(time.Minute),
+		agentJob{CLI: "claude", Helpers: &auditHelpers{CLI: "claude"}},
+		work, time.Now(), &cliDriver{sessionID: "m1"}, outcome{State: "done"}, "h2", "h1")
+	res, _ := o.Result.(map[string]any)
+	if res["session_id"] != "m1" {
+		t.Errorf("session_id = %v, want m1", res["session_id"])
+	}
+	if got := toStringSlice(res["session_ids"]); !slices.Equal(got, []string{"h1", "h2", "m1"}) {
+		t.Errorf("session_ids = %v, want [h1 h2 m1]", got)
+	}
+	if _, has := res["transcript_dir"]; has {
+		t.Errorf("unexpected transcript_dir in %+v", res)
 	}
 }
 
@@ -187,6 +225,106 @@ func TestResumedGatewayAuditPreservesHelperSessionIDs(t *testing.T) {
 	if res["transcript_dir"] != proj {
 		t.Errorf("transcript_dir = %v, want %q", res["transcript_dir"], proj)
 	}
+
+	// Timeout path on resumed gateway audit must also preserve helper_session_ids
+	// and session_ids through keepTranscripts (4589.7, 4589.16).
+	t.Run("timeout preserves helper sessions", func(t *testing.T) {
+		workTO := filepath.Join(t.TempDir(), "job7-timeout")
+		if err := os.MkdirAll(workTO, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		projTO := filepath.Join(cfg, "projects", "-x-job7-timeout")
+		writeAt(t, filepath.Join(projTO, "h-disk.jsonl"), tline("m1", "h-disk"))
+		cpTO := gatewayCheckpoint{
+			Job:              claimedJob{ID: 7, Kind: "audit", Input: inRaw, Timeout: 60, Lane: laneGateway},
+			WorkDir:          workTO,
+			Result:           map[string]any{"cli": gatewayCLI},
+			View:             gatewayTaskView{ID: "task_to", Status: "running"},
+			StartedAt:        time.Now().Add(-2 * time.Hour), // expired -> remaining <= 0
+			HelperRuns:       []helperRun{{Check: "quality", State: "done", CostUSD: 0.4}},
+			HelperSessionIDs: []string{"h-cp"},
+		}
+		runTO := keepRun(time.Minute)
+		runTO.id = 7
+		runTO.kind = "audit"
+		outTO := p.execResumedGatewayAudit(context.Background(), runTO, cpTO)
+		if outTO.State != "failed" {
+			t.Fatalf("timeout outcome = %+v, want failed", outTO)
+		}
+		resTO, _ := outTO.Result.(map[string]any)
+		if got := toStringSlice(resTO["helper_session_ids"]); !slices.Equal(got, []string{"h-cp"}) {
+			t.Errorf("timeout helper_session_ids = %v, want [h-cp]", got)
+		}
+		if got := toStringSlice(resTO["session_ids"]); !slices.Equal(got, []string{"h-cp", "h-disk"}) {
+			t.Errorf("timeout session_ids = %v, want [h-cp h-disk]", got)
+		}
+		if resTO["transcript_dir"] != projTO {
+			t.Errorf("timeout transcript_dir = %v, want %q", resTO["transcript_dir"], projTO)
+		}
+	})
+
+	// Round-trip saveCheckpoint through JSON persistence to disk (4589.15).
+	t.Run("checkpoint save round-trips helper_session_ids", func(t *testing.T) {
+		p2 := newTestProc(t)
+		p2.id = 42
+		hx := &helperEnv{h: &auditHelpers{CLI: "claude"}}
+		hx.noteSession("hs-2")
+		hx.noteSession("hs-1")
+		aj := &activeJob{id: 9, lane: laneGateway}
+		runS := keepRun(10 * time.Minute)
+		runS.id = 9
+		runS.kind = "audit"
+		runS.job = aj
+		runS.claimed = &claimedJob{ID: 9, Kind: "audit", Input: inRaw, Timeout: 600, Lane: laneGateway}
+
+		relay2 := &fakeRelay{
+			starts: []any{gatewayTaskView{ID: "task_rt", Status: "running"}},
+			polls:  []any{gatewayTaskView{ID: "task_rt", Status: "running"}},
+		}
+		relay2.serve(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		aj.cancel = cancel
+		go func() {
+			for range 100 {
+				p2.mu.Lock()
+				ready := aj.handoff == handoffReady
+				if ready {
+					aj.handoff = handoffClaimed
+					cancel()
+				}
+				p2.mu.Unlock()
+				if ready {
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+		o := p2.runGatewayPoll(ctx, runS, agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit."}, &gatewayPollState{
+			hx:        hx,
+			work:      work,
+			prompt:    "Audit.",
+			result:    map[string]any{"cli": gatewayCLI},
+			view:      &gatewayTaskView{ID: "task_rt", Status: "running"},
+			startedAt: time.Now(),
+		})
+		if !o.handoff || aj.checkpoint == nil {
+			t.Fatalf("expected handoff checkpoint, got outcome=%+v cp=%+v", o, aj.checkpoint)
+		}
+		if err := p2.writeGatewayCheckpoints([]gatewayCheckpoint{*aj.checkpoint}); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := os.ReadFile(p2.handoffPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var loaded []gatewayCheckpoint
+		if err := json.Unmarshal(raw, &loaded); err != nil || len(loaded) != 1 {
+			t.Fatalf("loaded=%+v err=%v", loaded, err)
+		}
+		if !slices.Equal(loaded[0].HelperSessionIDs, []string{"hs-1", "hs-2"}) {
+			t.Fatalf("round-tripped HelperSessionIDs = %v, want [hs-1 hs-2]", loaded[0].HelperSessionIDs)
+		}
+	})
 }
 
 func toStringSlice(v any) []string {

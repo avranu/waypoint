@@ -273,7 +273,7 @@ func (e *helperEnv) attach(o outcome) outcome {
 	}
 	if len(helperIDs) > 0 {
 		m["helper_session_ids"] = helperIDs
-		m["session_ids"] = mergeSessionIDs(anyStringSlice(m["session_ids"]), helperIDs)
+		mergeResultSessionIDs(m, helperIDs)
 	}
 	o.Result = m
 	return o

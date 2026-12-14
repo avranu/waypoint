@@ -88,7 +88,16 @@ func anyStringSlice(v any) []string {
 	return nil
 }
 
-// withLink puts link (the session id(s), the directory) in the job's result.
+// mergeResultSessionIDs merges ids into m["session_ids"] (sorted, deduplicated).
+func mergeResultSessionIDs(m map[string]any, ids []string) {
+	if merged := mergeSessionIDs(anyStringSlice(m["session_ids"]), ids); len(merged) > 0 {
+		m["session_ids"] = merged
+	}
+}
+
+// withLink puts link (session_id, session_ids, transcript_dir) in the job's
+// result. Unlike other keys, session_ids is merged (sorted and deduplicated)
+// with any existing session_ids on the result rather than overwritten.
 func withLink(o outcome, link map[string]any) outcome {
 	if len(link) == 0 {
 		return o
@@ -99,9 +108,7 @@ func withLink(o outcome, link map[string]any) outcome {
 	case map[string]any:
 		for k, v := range link {
 			if k == "session_ids" {
-				if merged := mergeSessionIDs(anyStringSlice(m[k]), anyStringSlice(v)); len(merged) > 0 {
-					m[k] = merged
-				}
+				mergeResultSessionIDs(m, anyStringSlice(v))
 				continue
 			}
 			m[k] = v

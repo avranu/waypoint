@@ -243,6 +243,8 @@ func (s *Service) RunQuotaGuard(ctx context.Context) {
 			s.log.WarnContext(ctx, "quota guard", "user", uid, "err", err)
 			continue
 		}
+		s.log.InfoContext(ctx, "quota guard check", "user", uid, "from", c.From.UTC().Format(time.RFC3339), "to", c.To.UTC().Format(time.RFC3339),
+			"cost_usd", c.CostUSD, "automation_usd", c.AutomationUSD, "points", c.Points, "automation", c.Automation, "person", c.Person, "unexplained", c.Unexplained, "breach", c.Breach)
 		if err := s.storeQuotaGuard(ctx, uid, c); err != nil {
 			s.log.WarnContext(ctx, "quota guard", "user", uid, "err", err)
 		}
@@ -674,7 +676,7 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 		}
 		return id
 	}
-	nonClaude, err := s.guardNonClaudeSessions(ctx, uid)
+	nonClaude, err := guardNonClaudeSessionsWith(ctx, s.db.R, uid, first-7*24*time.Hour.Milliseconds())
 	if err != nil {
 		return nil, err
 	}
@@ -865,12 +867,17 @@ func guardJobClaudeInfo(cli, input, result string) (cost float64, sessions []str
 	return cost, sessions
 }
 
-// runnerJobIDFromCwd extracts the runner job ID from a runner worktree path
-// such as ".../waypoint-runner/work/job12345-987654" (or a subdirectory of it),
-// returning 0 if cwd does not match a runner job worktree.
+// sqlGuardClaudeRunnerJob is the shared SQL predicate selecting runner_jobs
+// rows that ran Claude as their main driver and/or via Claude helpers
+// (used identically by guardJobs, RunGuardWatch, and guardSpend).
+const sqlGuardClaudeRunnerJob = `(cli = 'claude' OR json_extract(result, '$.helpers') IS NOT NULL OR json_extract(result, '$.helper_session_ids') IS NOT NULL OR json_extract(result, '$.session_ids') IS NOT NULL OR json_extract(input, '$.helpers.cli') = 'claude')`
+
+// runnerJobIDFromCwd extracts the runner job ID from a waypoint-runner
+// worktree path such as ".../waypoint-runner/work/job12345-987654" (or a
+// subdirectory of it), returning 0 for non-runner paths (e.g. ~/work/job12-notes).
 func runnerJobIDFromCwd(cwd string) int64 {
 	s := strings.ReplaceAll(cwd, "\\", "/")
-	const marker = "/work/job"
+	const marker = "/waypoint-runner/work/job"
 	for {
 		i := strings.Index(s, marker)
 		if i < 0 {
@@ -890,11 +897,12 @@ func runnerJobIDFromCwd(cwd string) int64 {
 	}
 }
 
-// guardNonClaudeSessions returns the set of (machine, cli_id) sessions
+// guardNonClaudeSessionsWith returns the set of (machine, cli_id) sessions
 // registered under a non-Claude CLI (e.g. antigravity, codex, opencode, cursor)
-// that do not draw from the Claude Code quota pool.
-func (s *Service) guardNonClaudeSessions(ctx context.Context, uid int64) (map[[2]string]bool, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT machine, cli_id FROM agent_sessions WHERE user_id = ? AND cli != '' AND cli != 'claude'`, uid)
+// that do not draw from the Claude Code quota pool, bounded to sessions still
+// open or seen at or after since.
+func guardNonClaudeSessionsWith(ctx context.Context, q queryer, uid, since int64) (map[[2]string]bool, error) {
+	rows, err := q.QueryContext(ctx, `SELECT machine, cli_id FROM agent_sessions WHERE user_id = ? AND cli != '' AND cli != 'claude' AND (ended_at IS NULL OR last_seen_at >= ?)`, uid, since)
 	if err != nil {
 		return nil, err
 	}
@@ -914,9 +922,10 @@ func (s *Service) guardNonClaudeSessions(ctx context.Context, uid int64) (map[[2
 // helpers) overlapping [first, before), with all linked Claude session IDs
 // (recorded on the job result or matched via legacy runner worktree cwd).
 func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]guardJob, error) {
+	// #nosec G202 -- sqlGuardClaudeRunnerJob is a constant SQL predicate
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id, cli, started_at, finished_at, coalesce(input, ''), coalesce(result, '') FROM runner_jobs
 		WHERE owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
-		AND (cli = 'claude' OR json_extract(result, '$.helpers') IS NOT NULL OR json_extract(result, '$.helper_session_ids') IS NOT NULL OR json_extract(result, '$.session_ids') IS NOT NULL OR json_extract(input, '$.helpers.cli') = 'claude')
+		AND `+sqlGuardClaudeRunnerJob+`
 		AND started_at IS NOT NULL AND finished_at IS NOT NULL AND started_at < ? AND finished_at >= ?`,
 		uid, JobAgent, JobReview, JobAudit, before, first)
 	if err != nil {
@@ -947,9 +956,9 @@ func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]gu
 	// Link legacy runner sessions (e.g. helper sessions from older runner
 	// versions before session_ids was recorded on runner_jobs.result) by
 	// matching usage_sessions.cwd against the runner worktree directory
-	// .../work/job<ID>-... for jobs in this set.
+	// .../waypoint-runner/work/job<ID>-... for jobs in this set.
 	srows, err := s.db.R.QueryContext(ctx, `SELECT session, cwd FROM usage_sessions
-		WHERE user_id = ? AND (last_at IS NULL OR last_at >= ?) AND (cwd LIKE '%/work/job%' OR cwd LIKE '%\work\job%')`,
+		WHERE user_id = ? AND (last_at IS NULL OR last_at >= ?) AND (cwd LIKE '%/waypoint-runner/work/job%' OR cwd LIKE '%\waypoint-runner\work\job%')`,
 		uid, first-24*time.Hour.Milliseconds())
 	if err != nil {
 		return nil, err

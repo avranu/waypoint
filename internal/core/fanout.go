@@ -335,8 +335,8 @@ func (s *Service) medianTaskCalls(ctx context.Context, userID, now int64) (int, 
 	return calls[len(calls)/2], true
 }
 
-// usdPerWeekPct is this week's API-equivalent spend over the share of the
-// weekly quota it used, once at least 5% is used.
+// usdPerWeekPct is this week's Claude Code API-equivalent spend over the share
+// of the Claude weekly quota it used, once at least 5% is used.
 func (s *Service) usdPerWeekPct(ctx context.Context, book *priceBook, userID, now int64) (float64, bool) {
 	l, err := s.currentQuota(ctx, userID, "seven_day", msTime(now))
 	if err != nil || l == nil || l.Reset < now {
@@ -346,17 +346,31 @@ func (s *Service) usdPerWeekPct(ctx context.Context, book *priceBook, userID, no
 	if pct < 5 {
 		return 0, false
 	}
-	byFam, err := s.usageCost(ctx, book, `user_id = ? AND hour >= ? AND hour <= ?`, userID, l.Start, l.SeenAt)
+	nonClaude, err := guardNonClaudeSessionsWith(ctx, s.db.R, userID, l.Start-7*24*time.Hour.Milliseconds())
 	if err != nil {
 		return 0, false
 	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT machine, session, model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
+		FROM usage_hours WHERE user_id = ? AND hour >= ? AND hour <= ? GROUP BY machine, session, model`, userID, l.Start, l.SeenAt)
+	if err != nil {
+		return 0, false
+	}
+	defer rows.Close()
 	var spend float64
-	for fam, v := range byFam {
-		if isClaudeModel(fam) {
-			spend += v[0]
+	for rows.Next() {
+		var machine, session, model string
+		var in, outT, cw5, cw1, cr int64
+		if err := rows.Scan(&machine, &session, &model, &in, &outT, &cw5, &cw1, &cr); err != nil {
+			return 0, false
+		}
+		if !isClaudeModel(model) || nonClaude[[2]string{machine, session}] {
+			continue
+		}
+		if p, ok := book.find(model); ok {
+			spend += p.Cost(in, outT, cw5, cw1, cr)
 		}
 	}
-	if spend <= 0 {
+	if err := rows.Err(); err != nil || spend <= 0 {
 		return 0, false
 	}
 	return spend / pct, true

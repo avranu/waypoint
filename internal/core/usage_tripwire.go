@@ -76,15 +76,19 @@ func (s *Service) checkQuotaJump(ctx context.Context, t *tx, uid, at int64, rese
 	text := fmt.Sprintf("+%.0f%% of your week in %d min", rise, mins)
 	var machine, repo string
 	hour := lowAt - lowAt%3_600_000
-	if rows, rerr := t.QueryContext(ctx, `SELECT machine, repo, model, SUM(input + output + cache_write_5m + cache_write_1h) FROM usage_hours WHERE user_id = ? AND hour >= ?
-		GROUP BY machine, repo, model`, uid, hour); rerr == nil {
+	nonClaude, _ := guardNonClaudeSessionsWith(ctx, t, uid, hour-7*24*time.Hour.Milliseconds())
+	if rows, rerr := t.QueryContext(ctx, `SELECT machine, session, repo, model, SUM(input + output + cache_write_5m + cache_write_1h) FROM usage_hours WHERE user_id = ? AND hour >= ?
+		GROUP BY machine, session, repo, model`, uid, hour); rerr == nil {
 		type mrKey struct{ machine, repo string }
 		claudeToks := map[mrKey]int64{}
 		otherToks := map[mrKey]int64{}
 		for rows.Next() {
-			var m, r, model string
+			var m, sess, r, model string
 			var toks int64
-			if rows.Scan(&m, &r, &model, &toks) != nil || m == "" {
+			if rows.Scan(&m, &sess, &r, &model, &toks) != nil || m == "" {
+				continue
+			}
+			if nonClaude[[2]string{m, sess}] {
 				continue
 			}
 			if isClaudeModel(model) {

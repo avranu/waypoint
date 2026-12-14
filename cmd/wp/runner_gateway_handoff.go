@@ -445,7 +445,7 @@ func (p *runnerProc) execResumedGatewayAudit(ctx context.Context, run *jobRun, c
 		}
 		if len(cp.HelperSessionIDs) > 0 {
 			res["helper_session_ids"] = cp.HelperSessionIDs
-			res["session_ids"] = mergeSessionIDs(anyStringSlice(res["session_ids"]), cp.HelperSessionIDs)
+			mergeResultSessionIDs(res, cp.HelperSessionIDs)
 		}
 		res["gateway_error"] = "timeout"
 		res["gateway_task"] = cp.View.ID
