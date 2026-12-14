@@ -234,16 +234,44 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 		}
 		e.finishAuditAtSHA(checkClaim.Job, lineageSHA2, "low")
 		e.s.Wait()
-		// Server-side ship opens PR on C2, recorded as AgainCap, UNARMED!
-		if len(e.g.created) != 1 {
-			t.Fatalf("opened %d PRs after clean round 10 check, want 1", len(e.g.created))
+		// WP-2392: at the 25-round emergency failsafe cap with standing
+		// critical/high defects, Waypoint MUST NOT open an unarmed PR — it
+		// keeps the branch pushed, records AgainCap, and escalates via a human
+		// wp request!
+		if len(e.g.created) != 0 {
+			t.Fatalf("opened %d PRs at failsafe cap with standing high defect, want 0", len(e.g.created))
 		}
 		if arm, _, _, _, next := e.decision(r10); arm != AgainCap || next != 0 {
-			t.Fatalf("round 10 decision arm=%q next=%d, want %q 0", arm, next, AgainCap)
+			t.Fatalf("cap decision arm=%q next=%d, want %q 0", arm, next, AgainCap)
 		}
-		var prID int64
+		var capReqs int
+		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id = ?`, fmt.Sprintf("%s%d", reviewCapRequestKey, r10)).Scan(&capReqs); err != nil || capReqs != 1 {
+			t.Fatalf("expected 1 human escalation request at cap, got %d (err=%v)", capReqs, err)
+		}
+		// Retrying wp ship at cap must STILL refuse to open an unarmed PR.
+		resRetryNoPR, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
+			in.HeadSHA = lineageSHA2
+			in.HeadTime = e.clockNow().Unix()
+		})
+		if err != nil {
+			t.Fatalf("retry wp ship at cap: %v", err)
+		}
+		if resRetryNoPR.Pull != nil || !strings.Contains(resRetryNoPR.Held, "did not open an unarmed pull request") {
+			t.Fatalf("retry wp ship at cap leaked PR: %+v", resRetryNoPR)
+		}
+		// Even if a PR is subsequently opened by hand (ShipSkip), downstream
+		// branchUnarmedBlock / MergePR / armByLabel fail-closed guards still hold.
+		resSkip, err := e.ship(e.task.Key, ShipSkip, func(in *OpenPRInput) {
+			in.Reason = "open manually after human review"
+			in.HeadSHA = lineageSHA2
+			in.HeadTime = e.clockNow().Unix()
+		})
+		if err != nil || resSkip.Pull == nil {
+			t.Fatalf("manual ShipSkip open = %+v, %v", resSkip, err)
+		}
+		prID := resSkip.Pull.ID
 		var armedAt *int64
-		if err := e.s.db.R.QueryRow(`SELECT id, armed_at FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&prID, &armedAt); err != nil {
+		if err := e.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, prID).Scan(&armedAt); err != nil {
 			t.Fatal(err)
 		}
 		if armedAt != nil {
@@ -251,11 +279,7 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 		}
 		var carried int
 		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE id = ? AND pr_id = ?`, sonnetID, prID).Scan(&carried); err != nil || carried != 1 {
-			t.Fatalf("round 10 audit not carried to PR gate (carried=%d, err=%v)", carried, err)
-		}
-		var notices int
-		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&notices); err != nil || notices == 0 {
-			t.Fatalf("expected person notification explaining round cap without convergence, got %d (err=%v)", notices, err)
+			t.Fatalf("round audit not carried to PR gate (carried=%d, err=%v)", carried, err)
 		}
 		var armDeclined int
 		if err := e.s.db.R.QueryRow(`SELECT arm_declined FROM pull_requests WHERE id = ?`, prID).Scan(&armDeclined); err != nil || armDeclined != 1 {
@@ -389,15 +413,15 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 		}
 		e.finishAuditAtSHA(checkClaim.Job, lineageSHA2, "low")
 		e.s.Wait()
-		var prID int64
-		if err := e.s.db.R.QueryRow(`SELECT id FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&prID); err != nil {
-			t.Fatal(err)
+		if len(e.g.created) != 0 {
+			t.Fatalf("failsafe cap must not open an unarmed PR: got %d", len(e.g.created))
 		}
-		if _, blk, err := e.s.branchCapBlockingRound(e.ctx, "acme/app", "wp-1-first", prID); err != nil || blk == 0 {
+		if _, blk, err := e.s.branchCapBlockingRound(e.ctx, "acme/app", "wp-1-first", 0); err != nil || blk == 0 {
 			t.Fatalf("expected active cap block before clean review, got blk=%d err=%v", blk, err)
 		}
-		// Now run a clean later review round (wp ship --review, 0 findings) on the same branch.
+		// Now run a clean later review round (wp ship --review, 0 findings) on a fixed commit.
 		e.setClock(e.clockNow().Add(time.Minute))
+		e.exec(`UPDATE runners SET last_seen_at = ?`, e.s.nowMS())
 		e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
 		e.g.heads = map[string]string{"wp-1-first": lineageSHA3}
 		resRev, err := e.ship(e.task.Key, ShipReview, func(in *OpenPRInput) {
@@ -417,27 +441,27 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 		e.s.Wait()
 		rClean := e.newestRoundID()
 		e.exec(`UPDATE work_log SET state = 'done' WHERE id = ?`, rClean)
-		// Clean review must lift the cap block.
-		if _, blk, err := e.s.branchCapBlockingRound(e.ctx, "acme/app", "wp-1-first", prID); err != nil || blk != 0 {
+		// Clean review must lift the cap block and allow opening and arming the PR.
+		if _, blk, err := e.s.branchCapBlockingRound(e.ctx, "acme/app", "wp-1-first", 0); err != nil || blk != 0 {
 			t.Fatalf("clean later review failed to lift cap block: blk=%d err=%v", blk, err)
 		}
 		resClean, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
 			in.HeadSHA = lineageSHA3
 			in.HeadTime = e.clockNow().Unix()
 		})
-		if err != nil {
-			t.Fatalf("ship after clean review: %v", err)
+		if err != nil || resClean.Pull == nil {
+			t.Fatalf("ship after clean review: res=%+v err=%v", resClean, err)
 		}
 		if resClean.UnarmedReason != "" {
 			t.Fatalf("ship after clean review still reported UnarmedReason=%q", resClean.UnarmedReason)
 		}
-		mr, err := e.s.MergePR(e.ctx, e.ag, prID, MergeInput{WhenReady: true})
+		mr, err := e.s.MergePR(e.ctx, e.ag, resClean.Pull.ID, MergeInput{WhenReady: true})
 		if err != nil || mr == nil || mr.ByHand || !mr.Armed {
 			t.Fatalf("agent MergePR after clean review = %+v, %v; want armed", mr, err)
 		}
 	})
 
-	t.Run("forge 502 retry at cap preserves unarmed reason and carries audit", func(t *testing.T) {
+	t.Run("retry at cap never opens unarmed PR and escalates once via human request", func(t *testing.T) {
 		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 		r10, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Critical data race on retry")
 		for i := 1; i < reviewRoundsCap; i++ {
@@ -466,33 +490,27 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 		if checkClaim.Job == nil {
 			t.Fatal("expected check job")
 		}
-		// Inject a forge 502 on the first CreatePR attempt (when reviewAgain records AgainCap).
-		e.g.createErr = &forgeAPIError{status: 502, body: "bad gateway"}
 		e.finishAuditAtSHA(checkClaim.Job, lineageSHA2, "low")
 		e.s.Wait()
 		if len(e.g.created) != 0 {
-			t.Fatalf("unexpected PR created during 502: %d", len(e.g.created))
+			t.Fatalf("unexpected PR created at failsafe cap: %d", len(e.g.created))
 		}
-		// Clear the forge error and retry wp ship: reviewAgain sees the existing
-		// AgainCap decision, yet OpenPullRequest MUST still carry the audit, set
-		// UnarmedReason, and mark arm_declined=1!
-		e.g.createErr = nil
+		// Retry wp ship: reviewAgain sees the existing AgainCap decision with
+		// cap_blocking > 0 and MUST still keep the branch pushed with NO PR
+		// opened and exactly 1 human escalation request.
 		resRetry, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
 			in.HeadSHA = lineageSHA2
 			in.HeadTime = e.clockNow().Unix()
 		})
 		if err != nil {
-			t.Fatalf("retry wp ship after 502: %v", err)
+			t.Fatalf("retry wp ship at cap: %v", err)
 		}
-		if resRetry.Pull == nil || resRetry.UnarmedReason == "" {
-			t.Fatalf("retry after forge 502 lost UnarmedReason: %+v", resRetry)
+		if resRetry.Pull != nil || !strings.Contains(resRetry.Held, "did not open an unarmed pull request") {
+			t.Fatalf("retry at cap must hold without opening PR: %+v", resRetry)
 		}
-		var carried, armDeclined int
-		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE id = ? AND pr_id = ?`, sonnetID, resRetry.Pull.ID).Scan(&carried); err != nil || carried != 1 {
-			t.Fatalf("retry after forge 502 did not carry audit (carried=%d, err=%v)", carried, err)
-		}
-		if err := e.s.db.R.QueryRow(`SELECT arm_declined FROM pull_requests WHERE id = ?`, resRetry.Pull.ID).Scan(&armDeclined); err != nil || armDeclined != 1 {
-			t.Fatalf("retry after forge 502 arm_declined=%d, want 1 (err=%v)", armDeclined, err)
+		var reqCount int
+		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id = ?`, fmt.Sprintf("%s%d", reviewCapRequestKey, r10)).Scan(&reqCount); err != nil || reqCount != 1 {
+			t.Fatalf("expected exactly 1 cap escalation request across retries, got %d (err=%v)", reqCount, err)
 		}
 	})
 
@@ -903,9 +921,10 @@ func TestWP2121ExternalPushPreservesCheckVerifiedRejections(t *testing.T) {
 	}
 }
 
-// Audit 2855.3: at reviewRoundsCap with standing critical/high findings, if
-// CreatePR fails transiently, Waypoint must NOT send a false "opened the pull
-// request unarmed" notification; when the retry succeeds, it sends the notice once.
+// WP-2392: at reviewRoundsCap with standing critical/high findings, Waypoint
+// never opens an unarmed PR, never sends a false "opened unarmed" notification,
+// and escalates cleanly via exactly one idempotent human wp request across
+// retries.
 func TestWP2121CapNotificationSentOnlyAfterPRCreated(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
 	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Standing race")
@@ -929,46 +948,34 @@ func TestWP2121CapNotificationSentOnlyAfterPRCreated(t *testing.T) {
 	if chk.Job == nil {
 		t.Fatal("expected check job")
 	}
-	e.g.createErr = &forgeAPIError{status: 502, body: "bad gateway"}
 	e.finishAuditAtSHA(chk.Job, lineageSHA2, "low")
 	e.s.Wait()
-	// CreatePR failed: ZERO cap-opened notification must exist yet!
-	var before int
-	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&before); err != nil {
+	// Zero PRs opened and zero false "opened unarmed" cap notifications!
+	if len(e.g.created) != 0 {
+		t.Fatalf("opened %d PRs at failsafe cap, want 0", len(e.g.created))
+	}
+	var capNotice int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&capNotice); err != nil {
 		t.Fatal(err)
 	}
-	if before != 0 {
-		t.Fatalf("sent %d cap-opened notifications even though CreatePR failed", before)
+	if capNotice != 0 {
+		t.Fatalf("sent %d false cap-opened notifications even though no PR opened", capNotice)
 	}
-	// Retry succeeds: exactly ONE cap-opened notification sent!
-	e.g.createErr = nil
+	var reqCount int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id = ?`, fmt.Sprintf("%s%d", reviewCapRequestKey, r1)).Scan(&reqCount); err != nil || reqCount != 1 {
+		t.Fatalf("expected 1 human escalation request at cap, got %d (err=%v)", reqCount, err)
+	}
+	// Retry wp ship: still no PR opened and still exactly 1 human request!
 	res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
 		in.HeadSHA = lineageSHA2
 		in.HeadTime = e.clockNow().Unix()
 	})
-	if err != nil || res.Pull == nil || res.UnarmedReason == "" {
-		t.Fatalf("retry at cap = %+v, %v; want unarmed PR", res, err)
+	if err != nil || res.Pull != nil || !strings.Contains(res.Held, "did not open an unarmed pull request") {
+		t.Fatalf("retry at cap = %+v, %v; want held with no PR", res, err)
 	}
-	var after int
-	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&after); err != nil {
-		t.Fatal(err)
-	}
-	if after != 1 {
-		t.Fatalf("expected exactly 1 cap-opened notification after retry succeeded, got %d", after)
-	}
-	// Subsequent ship on already-open PR must not send a duplicate notification.
-	if _, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
-		in.HeadSHA = lineageSHA2
-		in.HeadTime = e.clockNow().Unix()
-	}); err != nil {
-		t.Fatal(err)
-	}
-	var afterSecond int
-	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&afterSecond); err != nil {
-		t.Fatal(err)
-	}
-	if afterSecond != 1 {
-		t.Fatalf("expected still 1 cap-opened notification after second ship, got %d", afterSecond)
+	var reqCountAfter int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id = ?`, fmt.Sprintf("%s%d", reviewCapRequestKey, r1)).Scan(&reqCountAfter); err != nil || reqCountAfter != 1 {
+		t.Fatalf("expected still 1 cap escalation request after retry, got %d (err=%v)", reqCountAfter, err)
 	}
 }
 

@@ -279,6 +279,29 @@ func (s *Service) councilPrimarySettings(ctx context.Context, st *stepRow, revie
 	return "", nil, noFeedback
 }
 
+// councilRunsForRound reports whether a multi-model council should run for a
+// review round at stakes tier and 1-based roundIdx. Beyond normal
+// MultiModelConfig.ShouldRunMultiModel, an escalated pre-PR loop (WP-2392)
+// triggers periodic cross-family council checkpoints (on an early churn trip
+// at round <= 4, or every 4th round starting at round 4: 4, 8, 12, ...) when
+// multi-model is enabled for this stakes tier, avoiding runaway multi-family
+// spend on every single intermediate round.
+func councilRunsForRound(mm pipeline.MultiModelConfig, tier string, roundIdx int, b *beforePR) bool {
+	if mm.ShouldRunMultiModel(tier, roundIdx) {
+		return true
+	}
+	if b == nil || b.LoopEscalation == nil || !b.LoopEscalation.Tripped {
+		return false
+	}
+	if !mm.ShouldRunMultiModel(tier, 1) {
+		return false
+	}
+	if roundIdx <= prePRLoopDiagnosisRound {
+		return b.LoopEscalation.EscalatedAtRound == roundIdx
+	}
+	return (roundIdx-prePRLoopDiagnosisRound)%prePRLoopDiagnosisRound == 0
+}
+
 // ensureCouncilSiblings launches missing multi-model council sibling audits for
 // a review round, relaunches any previously deferred siblings once gateway
 // slots open up, and performs one floor-bar retry for an elevated- or
@@ -322,7 +345,7 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 		return nil
 	}
 	roundIdx := s.roundIndexInRun(ctx, review)
-	if !mm.ShouldRunMultiModel(tier, roundIdx) {
+	if !councilRunsForRound(mm, tier, roundIdx, b) {
 		return nil
 	}
 
@@ -495,7 +518,7 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 		return nil
 	}
 	tier, err := s.roundRisk(ctx, review.id)
-	if err != nil || !mm.ShouldRunMultiModel(tier, s.roundIndexInRun(ctx, review)) {
+	if err != nil || !councilRunsForRound(mm, tier, s.roundIndexInRun(ctx, review), b) {
 		return nil
 	}
 	primaryFamily := primary.targetFamily

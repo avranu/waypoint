@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -715,6 +716,36 @@ func (s *Service) planFromFindings(ctx context.Context, review *roundRow, a *Cod
 	switch {
 	case len(todo) > 0:
 		prompt = grokReviewPrompt(a, todo)
+		if first != nil {
+			explicitIdx := 0
+			if first.LoopEscalation != nil && first.LoopEscalation.EscalatedAtRound > 0 {
+				explicitIdx = first.LoopEscalation.EscalatedAtRound
+			}
+			if churn, cerr := s.loadPrePRLoopChurn(ctx, review.id, review.runID.Int64, true, first, explicitIdx); cerr == nil && churn != nil && churn.report.Tripped {
+				roundIdx := churn.roundIndex
+				if roundIdx < 1 {
+					roundIdx = 1
+				}
+				var authorModel string
+				var userID int64
+				if review.sessionID.Valid {
+					_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(model, ''), coalesce(user_id, 0) FROM agent_sessions WHERE id = ?`, review.sessionID.Int64).Scan(&authorModel, &userID)
+				}
+				var crossHint string
+				if first.LoopEscalation != nil && first.LoopEscalation.TargetFamily != "" {
+					crossHint = formatCrossFamilyHint(first.LoopEscalation.TargetFamily, true, modelFamilyOf(authorModel), first.LoopEscalation.PreviousFamilies)
+				} else {
+					var gate claudeGate
+					if userID != 0 {
+						gate = s.claudeGateFor(ctx, &stepRow{userID: userID, projectID: review.projectID, sessionID: review.sessionID.Int64})
+					}
+					_, _, crossHint = s.selectCrossFamilyEscalation(ctx, userID, review.projectID, first.Repo, authorModel, churn.reviewerFamilies, gate)
+				}
+				if diag := prchurn.RenderPrePRDiagnosisSection(review.label(), roundIdx, churn.report, churn.findings, crossHint, 8000, untrusted); diag != "" {
+					prompt = promptText(diag + prompt)
+				}
+			}
+		}
 		if line := s.delegationRoundLine(ctx, review.issueID, review.sessionID.Int64); line != "" {
 			prompt = promptText(prompt + "\n\n" + line)
 		}
@@ -1772,6 +1803,16 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	}
 	if b != nil {
 		applyCouncilPrimary(b.Repo)
+		if key == reviewAuditKey && !isNamed && b.LoopEscalation != nil && b.LoopEscalation.Tripped && b.LoopEscalation.TargetFamily != "" {
+			if escChain, ok := s.resolveEscalationAuditChain(ctx, st, b.Repo, b.LoopEscalation.TargetFamily, gate); ok {
+				in.targetFamily = b.LoopEscalation.TargetFamily
+				in.chain = escChain
+				if in.weakest == "" || in.weakest == reviewFloorBar {
+					in.weakest = elevatedAuditBar
+				}
+				s.log.InfoContext(ctx, "review round: cross-family escalation rotated reviewer", "round", review.id, "family", in.targetFamily, "weakest", in.weakest)
+			}
+		}
 		if err := filterOffClaude(); err != nil {
 			return 0, err
 		}

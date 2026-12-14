@@ -1216,13 +1216,14 @@ func TestWP2120FollowupCheckCapBoundsLoop(t *testing.T) {
 	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 0"}); err != nil {
 		t.Fatal(err)
 	}
-	// Run 5 commit-keyed checks, each returning a disputed finding that the
-	// session marks fixed and pushes a new SHA for.
-	for i := 1; i <= 5; i++ {
+	// Run maxRoundChecks commit-keyed checks, each returning a disputed finding
+	// that the session marks fixed and pushes a new SHA for.
+	for i := 1; i <= maxRoundChecks; i++ {
 		sha := fmt.Sprintf("%07d%033d", i+1, i)
 		e.g.tips = map[string]string{"wp-1-first": sha}
 		e.g.heads = map[string]string{"wp-1-first": sha}
 		e.setClock(e.clockNow().Add(2 * time.Second))
+		e.exec(`UPDATE runners SET last_seen_at = ?`, e.s.nowMS())
 		res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
 			in.HeadSHA = sha
 			in.HeadTime = e.clockNow().Unix()
@@ -1250,21 +1251,23 @@ func TestWP2120FollowupCheckCapBoundsLoop(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// 6th ship pushes a new SHA: must hit maxRoundChecks, fail closed, and reach
-	// AgainCap (opening unarmed with notification) instead of queueing check #6!
-	sha6 := "9999999000000000000000000000000000000006"
-	e.g.tips = map[string]string{"wp-1-first": sha6}
-	e.g.heads = map[string]string{"wp-1-first": sha6}
+	// Next ship pushes a new SHA: must hit maxRoundChecks, fail closed, and reach
+	// AgainCap (holding with NO unarmed PR + human request, WP-2392) instead of
+	// queueing another check!
+	shaNext := "9999999000000000000000000000000000000006"
+	e.g.tips = map[string]string{"wp-1-first": shaNext}
+	e.g.heads = map[string]string{"wp-1-first": shaNext}
 	e.setClock(e.clockNow().Add(2 * time.Second))
+	e.exec(`UPDATE runners SET last_seen_at = ?`, e.s.nowMS())
 	res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
-		in.HeadSHA = sha6
+		in.HeadSHA = shaNext
 		in.HeadTime = e.clockNow().Unix()
 	})
 	if err != nil {
 		t.Fatalf("ship at follow-up check cap: %v", err)
 	}
-	if res.Pull == nil || res.UnarmedReason == "" {
-		t.Fatalf("expected unarmed cap PR at follow-up check cap, got %+v", res)
+	if res.Pull != nil || res.Held == "" || !strings.Contains(res.Held, "did not open an unarmed pull request") {
+		t.Fatalf("expected no-PR cap hold at follow-up check cap, got %+v", res)
 	}
 	var arm string
 	if err := e.s.db.R.QueryRow(`SELECT arm FROM review_again_decisions WHERE round_id = ?`, r1).Scan(&arm); err != nil || arm != AgainCap {
@@ -1272,8 +1275,8 @@ func TestWP2120FollowupCheckCapBoundsLoop(t *testing.T) {
 	}
 	var checkCount int
 	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE purpose = ? OR request_key LIKE ?`, AuditCheck, fmt.Sprintf("review-round:%d:check%%", r1)).Scan(&checkCount)
-	if checkCount > 5 {
-		t.Fatalf("check loop was not bounded: %d checks created", checkCount)
+	if checkCount > maxRoundChecks {
+		t.Fatalf("check loop was not bounded: %d checks created (max %d)", checkCount, maxRoundChecks)
 	}
 }
 
@@ -1463,17 +1466,20 @@ func TestWP2120SecondShipDoesNotReopenPRGateRejections(t *testing.T) {
 	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "rejected", Note: "Guarded upstream"}); err != nil {
 		t.Fatal(err)
 	}
-	// Make check fail to queue so check_err + unchecked_post_check are set on r1.
+	// Make check fail to queue so check_err + unchecked_post_check are set on r1,
+	// then open the PR via ShipSkip so the unchecked round is carried to the PR gate.
 	e.exec(`CREATE TRIGGER fail_check_2843_1 BEFORE INSERT ON code_audits WHEN NEW.request_key LIKE 'review-round:%:check%' BEGIN SELECT RAISE(ABORT, 'runner offline'); END`)
 	e.g.tips = map[string]string{"wp-1-first": lineageSHA1}
 	e.g.heads = map[string]string{"wp-1-first": lineageSHA1}
-	res1, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+	res1, err := e.ship(e.task.Key, ShipSkip, func(in *OpenPRInput) {
+		in.Reason = "open for human PR-gate review"
 		in.HeadSHA = lineageSHA1
 		in.HeadTime = e.clockNow().Unix()
 	})
 	if err != nil || res1.Pull == nil {
 		t.Fatalf("first ship = %+v, %v", res1, err)
 	}
+	e.s.noteCheckNotAsked(e.ctx, r1, errors.New("runner offline"))
 	// Persist unchecked_post_check so branchUnarmedBlock stays active on subsequent ships.
 	e.s.noteUncheckedPostCheck(e.ctx, r1)
 	// First carry must have handed over the audit and reopened the critical rejection.
@@ -1595,13 +1601,14 @@ func TestWP2120PostStopRecheckRespectsMaxRoundChecksCap(t *testing.T) {
 	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 0"}); err != nil {
 		t.Fatal(err)
 	}
-	// Run 5 commit-keyed checks via wp ship, each disputing and being marked fixed.
+	// Run maxRoundChecks commit-keyed checks via wp ship, each disputing and being marked fixed.
 	var lastCheckID int64
 	for i := 1; i <= maxRoundChecks; i++ {
 		sha := fmt.Sprintf("%07d%033d", i+1, i)
 		e.g.tips = map[string]string{"wp-1-first": sha}
 		e.g.heads = map[string]string{"wp-1-first": sha}
 		e.setClock(e.clockNow().Add(2 * time.Second))
+		e.exec(`UPDATE runners SET last_seen_at = ?`, e.s.nowMS())
 		res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
 			in.HeadSHA = sha
 			in.HeadTime = e.clockNow().Unix()

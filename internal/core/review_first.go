@@ -131,11 +131,12 @@ type beforePR struct {
 	// DecidedHeadSHA records the exact commit SHA decided by reviewAgain so a
 	// retry after a transient CreatePR error when check_err != "" (cid == 0)
 	// isn't wrongly rejected as a moved branch (Audit #2825.6).
-	CapBlocking        int    `json:"cap_blocking,omitempty"`
-	CapNotified        bool   `json:"cap_notified,omitempty"`
-	UncheckedPostCheck bool   `json:"unchecked_post_check,omitempty"`
-	QuotaUnreviewed    string `json:"quota_unreviewed,omitempty"`
-	DecidedHeadSHA     string `json:"decided_head_sha,omitempty"`
+	CapBlocking        int                  `json:"cap_blocking,omitempty"`
+	CapNotified        bool                 `json:"cap_notified,omitempty"`
+	UncheckedPostCheck bool                 `json:"unchecked_post_check,omitempty"`
+	QuotaUnreviewed    string               `json:"quota_unreviewed,omitempty"`
+	DecidedHeadSHA     string               `json:"decided_head_sha,omitempty"`
+	LoopEscalation     *prePRLoopEscalation `json:"loop_escalation,omitempty"`
 }
 
 // shipFacts says what a ship's two texts need of the agent, set by the code

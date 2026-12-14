@@ -315,7 +315,7 @@ func uncheckedPostCheckPR(t *testing.T) (e *loopEnv, pull *PRDetail, verifyAudit
 	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 0"}); err != nil {
 		t.Fatal(err)
 	}
-	// Exhaust maxRoundChecks (5) checks so check #5 disputes and the 6th
+	// Exhaust maxRoundChecks checks so the final check disputes and the next
 	// post-fix push hits maxRoundChecks and opens PR unarmed with
 	// before_pr.unchecked_post_check = true.
 	var lastCheckID int64
@@ -325,6 +325,7 @@ func uncheckedPostCheckPR(t *testing.T) (e *loopEnv, pull *PRDetail, verifyAudit
 		e.g.tips = map[string]string{"wp-1-first": sha}
 		e.g.heads = map[string]string{"wp-1-first": sha}
 		e.setClock(e.clockNow().Add(2 * time.Second))
+		e.exec(`UPDATE runners SET last_seen_at = ?`, e.s.nowMS())
 		res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
 			in.HeadSHA = sha
 			in.HeadTime = e.clockNow().Unix()
