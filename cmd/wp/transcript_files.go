@@ -71,12 +71,12 @@ type transcriptInfo struct {
 // size is the file's own (compressed for a .gz).
 func lstatTranscript(logical string) (os.FileInfo, string, bool, error) {
 	logical = logicalTranscript(logical)
-	fi, err := os.Lstat(logical)
+	fi, err := os.Lstat(logical) // #nosec G703 -- a transcript path Claude Code gave, or the user named
 	if err == nil || !errors.Is(err, os.ErrNotExist) || !strings.HasSuffix(logical, transcriptExt) {
 		return fi, logical, false, err
 	}
 	gp := logical + ".gz"
-	gi, gerr := os.Lstat(gp)
+	gi, gerr := os.Lstat(gp) // #nosec G703 -- the transcript path plus .gz
 	if gerr != nil {
 		return nil, logical, false, err // the .jsonl's error: that is the name that was asked for
 	}
@@ -108,7 +108,7 @@ func gzUnpackedSize(path string, packed int64) (int64, error) {
 	if packed < 18 {
 		return 0, fmt.Errorf("%s is too short to be a gzip file", path)
 	}
-	f, err := os.Open(path) // #nosec G304 -- a transcript Claude Code's host compressed
+	f, err := os.Open(path) // #nosec G304 G703 -- a transcript Claude Code's host compressed
 	if err != nil {
 		return 0, err
 	}
