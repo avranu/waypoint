@@ -675,8 +675,8 @@ func (s *Service) verifyFixes(ctx context.Context, pr *PullRequest) {
 // with a long backlog of verified comments doesn't flood its thread.
 const verifiedRepliesPerSync = 5
 
-// verifiedReply says on the forge what a reaction doesn't: Forgejo has no way
-// to resolve a thread from its API, so a verified comment with no reply reads
+// verifiedReply says on the forge what a reaction doesn't: Forgejo before 18 has no way
+// to resolve a thread from its API (and a resolve may fail), so a verified comment with no reply reads
 // as ignored (WP-750).
 const verifiedReply = "Fixed and checked: a later review of the fix didn't raise this again."
 
@@ -903,7 +903,7 @@ func (s *Service) recordVerdict(ctx context.Context, t *tx, id, prID int64, to, 
 // Waypoint's bot where one is set up: the verdict's emoji (once), a reply
 // when there is something to say (always for a rejection, a partial
 // acceptance or a comment that needs a person; for a fix, only with a
-// note), and the thread resolved when it is fixed or rejected (where the
+// note), and the thread resolved when it is fixed, rejected, resolved, deferred or dismissed (where the
 // forge allows). A rejected or dismissed Waypoint finding is dismissed, so
 // it stops blocking the review gate.
 func (s *Service) markComment(ctx context.Context, pr *PullRequest, rc *PRReviewComment, to, note, fixSHA string, by rcBy, round int) error {

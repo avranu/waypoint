@@ -89,6 +89,10 @@ type Service struct {
 	pushHTTP *http.Client
 	Hub      *Hub
 
+	// threadMu orders forge resolve/unresolve calls on finding threads against
+	// a finding's state change (WP-2379).
+	threadMu sync.Mutex
+
 	k         *kernel.Kernel
 	mailer    *email.Mailer   // no access checks: automation sends through it
 	users     *users.Store    // no access checks: sign-in, and what other domains need

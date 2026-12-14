@@ -458,7 +458,7 @@ func TestCloseFindingThreadsShortCircuitsOnUnsupported(t *testing.T) {
 	var threads []ReviewThread
 	for i, f := range run.Findings {
 		tid := "t" + string(rune('1'+i))
-		if _, err := re.s.db.W.Exec(`UPDATE bot_findings SET thread_id = ?, comment_id = ? WHERE id = ?`, tid, tid, f.ID); err != nil {
+		if _, err := re.s.db.W.Exec(`UPDATE bot_findings SET thread_id = ?, comment_id = ?, state = 'dismissed' WHERE id = ?`, tid, tid, f.ID); err != nil {
 			t.Fatal(err)
 		}
 		fnd, err := re.s.findingByID(re.ctx, re.s.db.R, f.ID)

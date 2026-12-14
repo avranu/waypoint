@@ -555,16 +555,42 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 	if to == FindingOpen && fnd.State != FindingDismissed && fnd.State != FindingWithdrawn && fnd.State != FindingResolved {
 		return nil, invalid("only a dismissed, withdrawn or resolved finding can be reopened")
 	}
+	// Reopening unresolves the forge thread first and holds threadMu until the
+	// write is done, so a dismissal's background resolve can't land between
+	// the two (it re-reads the state under the same lock). A refusal that is
+	// not "unsupported" stops the reopen: the next check would see the thread
+	// still resolved and put the finding back (WP-2379).
+	var unlock func()
+	var reresolve func()
 	if to == FindingOpen && fnd.threadID != "" {
 		if cl, ok := s.Forges.(ForgeThreads); ok {
-			if f, ferr := s.forgeByID(ctx, pr.ForgeID); ferr == nil {
+			f, ferr := s.forgeByID(ctx, pr.ForgeID)
+			if ferr != nil {
+				s.log.WarnContext(ctx, "unresolve finding thread: forge", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", ferr)
+			} else {
 				th := ReviewThread{ID: fnd.threadID, Path: fnd.Path, Comments: []ThreadComment{{ID: fnd.commentID, SHA: fnd.headSHA}}}
 				if fnd.Line != nil {
 					th.Line = *fnd.Line
 				}
 				fp := &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA, URL: pr.URL}
-				if uerr := cl.UnresolveThread(ctx, botForge(f), pr.Repo, fp, th); uerr != nil && !errors.Is(uerr, ErrUnsupported) {
+				s.threadMu.Lock()
+				unlock = s.threadMu.Unlock
+				uerr := cl.UnresolveThread(ctx, botForge(f), pr.Repo, fp, th)
+				switch {
+				case uerr == nil:
+					if fnd.State != FindingWithdrawn {
+						reresolve = func() {
+							if rerr := cl.ResolveThread(context.WithoutCancel(ctx), botForge(f), pr.Repo, fp, th); rerr != nil {
+								s.log.WarnContext(ctx, "re-resolve finding thread after a failed reopen", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", rerr)
+							}
+						}
+					}
+				case errors.Is(uerr, ErrUnsupported):
+					s.log.InfoContext(ctx, "forge cannot unresolve threads; reopening the finding in Waypoint only", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID)
+				default:
+					s.threadMu.Unlock()
 					s.log.WarnContext(ctx, "unresolve finding thread", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", uerr)
+					return nil, fmt.Errorf("the forge would not reopen the finding's thread, so the finding stays %s: %w", fnd.State, uerr)
 				}
 			}
 		}
@@ -585,6 +611,14 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 		t.emit(&Event{Kind: EvPRActivity, ProjectID: projectID, New: "finding", Data: map[string]any{"pr_id": pr.ID}})
 		return nil
 	})
+	if unlock != nil {
+		// The forge thread was reopened for a write that did not land: put it
+		// back, so the forge and Waypoint agree.
+		if (err != nil || !changed) && reresolve != nil {
+			reresolve()
+		}
+		unlock()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -682,7 +716,11 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 		msg string
 	}
 	var toReply []pendingReply
-	resolved := make([]ReviewThread, 0, len(active))
+	type resolveItem struct {
+		fnd *findingRow
+		th  ReviewThread
+	}
+	resolved := make([]resolveItem, 0, len(active))
 	for _, it := range active {
 		fnd := it.finding
 		th, found := byThreadID[fnd.threadID]
@@ -708,7 +746,7 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 			}
 		}
 		if it.resolve {
-			resolved = append(resolved, th)
+			resolved = append(resolved, resolveItem{fnd: fnd, th: th})
 		}
 	}
 
@@ -768,12 +806,22 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 			}
 		}
 	}
-	for _, th := range resolved {
-		if err := cl.ResolveThread(ctx, bf, pr.Repo, fp, th); err != nil {
+	// Under threadMu with the state read again: a finding reopened since
+	// (decideFinding unresolves under the same lock) must not be resolved.
+	s.threadMu.Lock()
+	defer s.threadMu.Unlock()
+	for _, rt := range resolved {
+		if cur, err := s.findingByID(ctx, s.db.R, rt.fnd.ID); err == nil && cur.State == FindingOpen {
+			continue
+		}
+		if err := cl.ResolveThread(ctx, bf, pr.Repo, fp, rt.th); err != nil {
 			if errors.Is(err, ErrUnsupported) {
+				// The forge has no resolve route (Forgejo before 18): the rest
+				// of the batch would be refused the same way.
+				s.log.InfoContext(ctx, "forge cannot resolve threads; leaving them open", "repo", pr.Repo, "number", pr.Number, "err", err)
 				break
 			}
-			s.log.Debug("resolve finding thread", "repo", pr.Repo, "number", pr.Number, "err", err)
+			s.log.WarnContext(ctx, "resolve finding thread", "repo", pr.Repo, "number", pr.Number, "finding", rt.fnd.ID, "err", err)
 		}
 	}
 }

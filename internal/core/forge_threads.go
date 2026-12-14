@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // ErrUnsupported: the forge has no API for this (for example Forgejo before
@@ -280,7 +282,7 @@ func (c *httpForgeClient) UnresolveThread(ctx context.Context, f *Forge, repo st
 }
 
 func (c *httpForgeClient) fgSetThreadResolved(ctx context.Context, f *Forge, repo string, th ReviewThread, resolve bool) error {
-	id := cmp(th.ID, th.root().ID)
+	id := kernel.FirstNonEmpty(th.ID, th.root().ID)
 	if id == "" {
 		return errors.New("missing review comment id")
 	}
