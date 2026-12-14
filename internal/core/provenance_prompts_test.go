@@ -188,8 +188,10 @@ func TestHumanPromptCarryoverEndToEndAndPrivacy(t *testing.T) {
 	// An admin reads another person's prompt only as themselves: their
 	// agents are held to the editors' rule (4434.1).
 	otherAdmin := e.user("dana", true)
-	if d, err := e.s.GetIssue(e.ctx, otherAdmin, iss.Key); err != nil || d.HumanPrompt == nil || d.HumanPrompt.Text != wantVerbatim {
-		t.Fatalf("another admin acting as themselves: HumanPrompt = %+v (err=%v), want the text", d.HumanPrompt, err)
+	if d, err := e.s.GetIssue(e.ctx, otherAdmin, iss.Key); err != nil {
+		t.Fatalf("another admin acting as themselves: GetIssue: %v", err)
+	} else if d.HumanPrompt == nil || d.HumanPrompt.Text != wantVerbatim {
+		t.Fatalf("another admin acting as themselves: HumanPrompt = %+v, want the text", d.HumanPrompt)
 	}
 	for name, who := range map[string]*Actor{
 		"viewer":                        viewer,

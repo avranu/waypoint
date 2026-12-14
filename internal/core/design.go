@@ -1316,21 +1316,36 @@ func (s *Service) DesignReview(ctx context.Context, actor *Actor, project string
 		if err != nil {
 			return nil, err
 		}
+		var revs []*DesignRevision
+		var hpIDs []int64
 		for rows.Next() {
 			r, err := s.scanRevision(ctx, cache, rows)
 			if err != nil {
 				rows.Close()
 				return nil, err
 			}
+			if r.humanPromptID.Valid && r.humanPromptID.Int64 != 0 {
+				hpIDs = append(hpIDs, r.humanPromptID.Int64)
+			}
+			revs = append(revs, r)
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+		// Prompts load after the cursor closes, in one query per note,
+		// so a read connection isn't held while another is taken.
+		hps, err := s.humanPromptsForBatch(ctx, s.db.R, actor, n.ProjectID, hpIDs)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range revs {
 			if r.humanPromptID.Valid {
-				if r.HumanPrompt, err = s.humanPromptFor(ctx, s.db.R, actor, n.ProjectID, r.humanPromptID); err != nil {
-					rows.Close()
-					return nil, err
-				}
+				r.HumanPrompt = hps[r.humanPromptID.Int64]
 			}
 			out = append(out, ReviewItem{Note: n.Ref(), Revision: r, Agent: r.Agent, CreatedAt: r.CreatedAt, NoteUpdatedAt: n.UpdatedAt})
 		}
-		rows.Close()
 	}
 	slices.SortStableFunc(out, func(a, b ReviewItem) int { return a.CreatedAt.Compare(b.CreatedAt) })
 	return out, nil
