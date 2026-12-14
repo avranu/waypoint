@@ -39,23 +39,24 @@ var restartJobWait = 20 * time.Second
 // Unexported helperRun fields (dropWhy, rereadLeads) are only used for logs
 // emitted before checkpointing and need not be persisted.
 type gatewayCheckpoint struct {
-	Job         claimedJob      `json:"job"`
-	Lane        string          `json:"lane,omitempty"`
-	BareDir     string          `json:"bare_dir"`
-	BaseSHA     string          `json:"base_sha"`
-	DiffFrom    string          `json:"diff_from,omitempty"`
-	WorkDir     string          `json:"work_dir"`
-	Changed     []string        `json:"changed,omitempty"`
-	Prompt      string          `json:"prompt"`
-	Result      map[string]any  `json:"result"`
-	View        gatewayTaskView `json:"view"`
-	Sent        int             `json:"sent"`
-	QueuedSince time.Time       `json:"queued_since,omitzero"`
-	StartedAt   time.Time       `json:"started_at"`
-	LogOffset   int64           `json:"log_offset"`
-	HelperRuns  []helperRun     `json:"helper_runs,omitempty"`
-	PanelLeads  []panelLead     `json:"panel_leads,omitempty"`
-	SavedAt     time.Time       `json:"saved_at"`
+	Job              claimedJob      `json:"job"`
+	Lane             string          `json:"lane,omitempty"`
+	BareDir          string          `json:"bare_dir"`
+	BaseSHA          string          `json:"base_sha"`
+	DiffFrom         string          `json:"diff_from,omitempty"`
+	WorkDir          string          `json:"work_dir"`
+	Changed          []string        `json:"changed,omitempty"`
+	Prompt           string          `json:"prompt"`
+	Result           map[string]any  `json:"result"`
+	View             gatewayTaskView `json:"view"`
+	Sent             int             `json:"sent"`
+	QueuedSince      time.Time       `json:"queued_since,omitzero"`
+	StartedAt        time.Time       `json:"started_at"`
+	LogOffset        int64           `json:"log_offset"`
+	HelperRuns       []helperRun     `json:"helper_runs,omitempty"`
+	HelperSessionIDs []string        `json:"helper_session_ids,omitempty"`
+	PanelLeads       []panelLead     `json:"panel_leads,omitempty"`
+	SavedAt          time.Time       `json:"saved_at"`
 }
 
 // handoffPath keys the checkpoint file by both server URL hash and runner ID
@@ -419,6 +420,19 @@ func (p *runnerProc) execResumedGatewayAudit(ctx context.Context, run *jobRun, c
 	if startedAt.IsZero() {
 		startedAt = p.clock()
 	}
+	var hx *helperEnv
+	defer func() {
+		if handedOff {
+			return
+		}
+		var helperIDs []string
+		if hx != nil {
+			helperIDs = hx.sessions()
+		} else if len(cp.HelperSessionIDs) > 0 {
+			helperIDs = cp.HelperSessionIDs
+		}
+		o = p.keepTranscripts(ctx, run, in, work, startedAt, nil, o, helperIDs...)
+	}()
 	remaining := startedAt.Add(run.timeout).Sub(p.clock())
 	if remaining <= 0 {
 		p.gatewayCancel(run)
@@ -428,6 +442,10 @@ func (p *runnerProc) execResumedGatewayAudit(ctx context.Context, run *jobRun, c
 		}
 		if len(cp.HelperRuns) > 0 {
 			res["helpers"] = cp.HelperRuns
+		}
+		if len(cp.HelperSessionIDs) > 0 {
+			res["helper_session_ids"] = cp.HelperSessionIDs
+			res["session_ids"] = mergeSessionIDs(anyStringSlice(res["session_ids"]), cp.HelperSessionIDs)
 		}
 		res["gateway_error"] = "timeout"
 		res["gateway_task"] = cp.View.ID
@@ -479,10 +497,10 @@ func (p *runnerProc) execResumedGatewayAudit(ctx context.Context, run *jobRun, c
 		}
 	}
 
-	var hx *helperEnv
 	if in.Helpers != nil {
 		hx = p.newHelpers(run, in.Helpers, work)
 		hx.restorePanel(cp.HelperRuns, cp.PanelLeads)
+		hx.restoreSessions(cp.HelperSessionIDs)
 		defer func() {
 			if !handedOff {
 				o = hx.attach(o)

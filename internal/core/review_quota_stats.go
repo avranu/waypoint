@@ -991,15 +991,15 @@ func (s *Service) quotaDeltaInInterval(ctx context.Context, uid, startMS, endMS 
 	var firstPct, lastPct float64
 	var firstReset int64
 	err1 := s.db.R.QueryRowContext(ctx, `SELECT percent, resets_at FROM quota_samples
-		WHERE user_id = ? AND span = 'five_hour' AND at <= ? AND at >= ? ORDER BY at DESC, id DESC LIMIT 1`,
-		uid, startMS+5*60_000, startMS-30*60_000).Scan(&firstPct, &firstReset)
+		WHERE user_id = ? AND pool = ? AND span = 'five_hour' AND at <= ? AND at >= ? ORDER BY at DESC, id DESC LIMIT 1`,
+		uid, QuotaPoolClaude, startMS+5*60_000, startMS-30*60_000).Scan(&firstPct, &firstReset)
 	if err1 != nil {
 		return 0, false
 	}
 	err2 := s.db.R.QueryRowContext(ctx, `SELECT percent FROM quota_samples
-		WHERE user_id = ? AND span = 'five_hour' AND resets_at = ? AND at >= ? AND at <= ?
+		WHERE user_id = ? AND pool = ? AND span = 'five_hour' AND resets_at = ? AND at >= ? AND at <= ?
 		ORDER BY abs(at - ?) ASC, id DESC LIMIT 1`,
-		uid, firstReset, startMS, endMS+15*60_000, endMS).Scan(&lastPct)
+		uid, QuotaPoolClaude, firstReset, startMS, endMS+15*60_000, endMS).Scan(&lastPct)
 	if err2 != nil {
 		return 0, false
 	}
@@ -1011,5 +1011,5 @@ func (s *Service) quotaDeltaInInterval(ctx context.Context, uid, startMS, endMS 
 
 func isClaudeModel(model string) bool {
 	m := strings.ToLower(model)
-	return strings.Contains(m, "claude") || strings.Contains(m, "sonnet") || strings.Contains(m, "opus") || strings.Contains(m, "haiku") || strings.Contains(m, "fable")
+	return strings.Contains(m, "claude") || strings.Contains(m, "sonnet") || strings.Contains(m, "opus") || strings.Contains(m, "haiku") || strings.Contains(m, "fable") || strings.Contains(m, "mythos")
 }

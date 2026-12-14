@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -586,41 +588,56 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 		return nil, err
 	}
 	// CLI session id -> the runner jobs that ran it, oldest first: a resumed
-	// session is run by more than one job.
+	// session is run by more than one job, and an audit job can own both its
+	// main session and many Claude helper sessions (WP-2403).
 	bySess := map[string][]guardJob{}
 	for _, j := range jobs {
-		if j.session != "" {
-			bySess[j.session] = append(bySess[j.session], j)
+		for _, sess := range j.sessions {
+			if sess != "" {
+				bySess[sess] = append(bySess[sess], j)
+			}
 		}
 	}
-	for _, list := range bySess {
-		sort.SliceStable(list, func(a, b int) bool { return list[a].start < list[b].start })
-	}
-	// A session's jobs count as the larger of their cost_usd and the
-	// session's priced hours: the hours carry what they can, and what they do
-	// not cover (a model with no price, hours not uploaded yet) is added from
-	// cost_usd below. sessCost is the part of each job's cost_usd the hours
-	// cover, the oldest job's first, so jobs sharing a session do not each
-	// subtract (or fail to subtract) the same hours. They are the session's
-	// hours anywhere, not the range this call reads, so the check and the
-	// split decide it alike.
-	sessCost := map[int64]float64{}
+	sessKeys := make([]string, 0, len(bySess))
 	for sess, list := range bySess {
-		mrows, err := s.db.R.QueryContext(ctx, `SELECT model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
-			FROM usage_hours WHERE user_id = ? AND session = ? GROUP BY model`, uid, sess)
+		sort.SliceStable(list, func(a, b int) bool { return list[a].start < list[b].start })
+		sessKeys = append(sessKeys, sess)
+	}
+	sort.Strings(sessKeys)
+	// A job's Claude cost counts as the larger of its reported Claude cost_usd
+	// (main driver + non-reused Claude helpers) and its linked sessions' priced
+	// Claude hours: the hours carry what they can, and what they do not cover
+	// (a model with no price, hours not uploaded yet) is added from cost_usd
+	// below. sessCost is the part of each job's cost_usd the hours cover, the
+	// oldest job's first, so jobs sharing a session do not each subtract (or
+	// fail to subtract) the same hours. They are the session's hours anywhere,
+	// not the range this call reads, so the check and the split decide it alike.
+	sessHours := map[string]float64{}
+	for start := 0; start < len(sessKeys); start += 500 {
+		chunk := sessKeys[start:min(start+500, len(sessKeys))]
+		qargs := make([]any, 0, 1+len(chunk))
+		qargs = append(qargs, uid)
+		for _, sess := range chunk {
+			qargs = append(qargs, sess)
+		}
+		// #nosec G202 -- only ? placeholders are joined; values are bound
+		mrows, err := s.db.R.QueryContext(ctx, `SELECT session, model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
+			FROM usage_hours WHERE user_id = ? AND session IN (`+placeholders(len(chunk))+`) GROUP BY session, model`, qargs...)
 		if err != nil {
 			return nil, err
 		}
-		hours := 0.0
 		for mrows.Next() {
-			var model string
+			var sess, model string
 			var in, outT, cw5, cw1, cr int64
-			if err := mrows.Scan(&model, &in, &outT, &cw5, &cw1, &cr); err != nil {
+			if err := mrows.Scan(&sess, &model, &in, &outT, &cw5, &cw1, &cr); err != nil {
 				_ = mrows.Close()
 				return nil, err
 			}
+			if !isClaudeModel(model) {
+				continue
+			}
 			if p, ok := book.find(model); ok {
-				hours += p.Cost(in, outT, cw5, cw1, cr)
+				sessHours[sess] += p.Cost(in, outT, cw5, cw1, cr)
 			}
 		}
 		if err := mrows.Close(); err != nil {
@@ -629,10 +646,21 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 		if err := mrows.Err(); err != nil {
 			return nil, err
 		}
-		for _, j := range list {
-			covered := min(max(j.cost, 0), hours)
-			sessCost[j.id] = covered
-			hours -= covered
+	}
+	sessCost := map[int64]float64{}
+	for _, sess := range sessKeys {
+		rem := sessHours[sess]
+		if rem <= 0 {
+			continue
+		}
+		for _, j := range bySess[sess] {
+			need := max(j.cost-sessCost[j.id], 0)
+			covered := min(need, rem)
+			sessCost[j.id] += covered
+			rem -= covered
+			if rem <= 0 {
+				break
+			}
 		}
 	}
 	// jobOf is the job a session's hour is counted under: the last of its
@@ -645,6 +673,10 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			}
 		}
 		return id
+	}
+	nonClaude, err := s.guardNonClaudeSessions(ctx, uid)
+	if err != nil {
+		return nil, err
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT hour, machine, session, model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
 		FROM usage_hours WHERE user_id = ? AND hour >= ? AND hour < ? GROUP BY hour, machine, session, model`, uid, first, before)
@@ -665,6 +697,9 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			_ = rows.Close()
 			return nil, err
 		}
+		if !isClaudeModel(model) {
+			continue
+		}
 		p, ok := book.find(model)
 		if !ok {
 			continue
@@ -673,13 +708,13 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 		if cost <= 0 {
 			continue
 		}
-		get(hour).cost += cost
 		if list, ok := bySess[session]; ok {
+			get(hour).cost += cost
 			id := jobOf(list, hour)
-			// A runner job's session reports its hours like any other, and
-			// the job's own cost_usd is the same dollars: count them once,
-			// here, as the job's, and leave the session out of the CLI part
-			// and out of autoShare (the job is already automation's).
+			// A runner job's session (main or Claude helper) reports its hours
+			// like any other, and the job's own cost_usd is the same dollars:
+			// count them once, here, as the job's, and leave the session out of
+			// the CLI part and out of autoShare (the job is already automation's).
 			g := get(hour)
 			g.auto += cost
 			g.jobs += cost
@@ -697,6 +732,12 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			}
 			continue
 		}
+		// Skip sessions registered under a non-Claude CLI (e.g. Antigravity 3P
+		// running Claude models draws from antigravity:3p, not Claude Code).
+		if nonClaude[[2]string{machine, session}] {
+			continue
+		}
+		get(hour).cost += cost
 		get(hour).machines[machine] += cost
 		if hour < from || hour >= to {
 			continue
@@ -751,32 +792,181 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 	return out, nil
 }
 
-// guardJob is a runner job that ran Claude for automation.
+// guardJob is a runner job that ran Claude (main driver and/or Claude helpers)
+// for automation.
 type guardJob struct {
 	id, start, end int64
 	cost           float64
-	session        string // the CLI session id the runner recorded in the result; "" on older jobs
+	sessions       []string // all Claude CLI session ids (main + helpers)
 }
 
-// guardJobs is the automation's claude runner jobs that overlap [first, before).
+// guardJobClaudeInfo extracts the Claude-only reported cost (USD) and all
+// Claude CLI session IDs for a runner job. Non-Claude jobs (e.g. gateway) only
+// contribute their non-reused Claude helper costs and helper session IDs, never
+// their main model's tokens.cost_usd.
+func guardJobClaudeInfo(cli, input, result string) (cost float64, sessions []string) {
+	var res struct {
+		Tokens struct {
+			CostUSD float64 `json:"cost_usd"`
+		} `json:"tokens"`
+		SessionID        string   `json:"session_id"`
+		SessionIDs       []string `json:"session_ids"`
+		HelperSessionIDs []string `json:"helper_session_ids"`
+		Helpers          []struct {
+			CostUSD float64 `json:"cost_usd"`
+			Reused  bool    `json:"reused"`
+		} `json:"helpers"`
+	}
+	if result != "" {
+		_ = json.Unmarshal([]byte(result), &res)
+	}
+	helpersClaude := true
+	if input != "" {
+		var in struct {
+			Helpers *struct {
+				CLI string `json:"cli"`
+			} `json:"helpers"`
+		}
+		if json.Unmarshal([]byte(input), &in) == nil && in.Helpers != nil && in.Helpers.CLI != "" && in.Helpers.CLI != "claude" {
+			helpersClaude = false
+		}
+	}
+	if cli == "claude" && res.Tokens.CostUSD > 0 {
+		cost += res.Tokens.CostUSD
+	}
+	if helpersClaude {
+		for _, h := range res.Helpers {
+			if !h.Reused && h.CostUSD > 0 {
+				cost += h.CostUSD
+			}
+		}
+	}
+	seen := map[string]bool{}
+	add := func(id string) {
+		id = strings.TrimSpace(id)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			sessions = append(sessions, id)
+		}
+	}
+	if cli == "claude" {
+		add(res.SessionID)
+	}
+	if cli == "claude" || helpersClaude {
+		for _, id := range res.SessionIDs {
+			add(id)
+		}
+	}
+	if helpersClaude {
+		for _, id := range res.HelperSessionIDs {
+			add(id)
+		}
+	}
+	return cost, sessions
+}
+
+// runnerJobIDFromCwd extracts the runner job ID from a runner worktree path
+// such as ".../waypoint-runner/work/job12345-987654" (or a subdirectory of it),
+// returning 0 if cwd does not match a runner job worktree.
+func runnerJobIDFromCwd(cwd string) int64 {
+	s := strings.ReplaceAll(cwd, "\\", "/")
+	const marker = "/work/job"
+	for {
+		i := strings.Index(s, marker)
+		if i < 0 {
+			return 0
+		}
+		rest := s[i+len(marker):]
+		j := 0
+		for j < len(rest) && rest[j] >= '0' && rest[j] <= '9' {
+			j++
+		}
+		if j > 0 && j < len(rest) && rest[j] == '-' && j+1 < len(rest) && rest[j+1] != '/' {
+			if id, err := strconv.ParseInt(rest[:j], 10, 64); err == nil && id > 0 {
+				return id
+			}
+		}
+		s = rest
+	}
+}
+
+// guardNonClaudeSessions returns the set of (machine, cli_id) sessions
+// registered under a non-Claude CLI (e.g. antigravity, codex, opencode, cursor)
+// that do not draw from the Claude Code quota pool.
+func (s *Service) guardNonClaudeSessions(ctx context.Context, uid int64) (map[[2]string]bool, error) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT machine, cli_id FROM agent_sessions WHERE user_id = ? AND cli != '' AND cli != 'claude'`, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[[2]string]bool{}
+	for rows.Next() {
+		var machine, cliID string
+		if err := rows.Scan(&machine, &cliID); err != nil {
+			return nil, err
+		}
+		out[[2]string{machine, cliID}] = true
+	}
+	return out, rows.Err()
+}
+
+// guardJobs is automation's runner jobs that used Claude (main driver or Claude
+// helpers) overlapping [first, before), with all linked Claude session IDs
+// (recorded on the job result or matched via legacy runner worktree cwd).
 func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]guardJob, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, started_at, finished_at, coalesce(json_extract(result, '$.tokens.cost_usd'), 0), coalesce(json_extract(result, '$.session_id'), '') FROM runner_jobs
-		WHERE owner_id = ? AND cli = 'claude' AND kind IN (?,?,?) AND source != 'manual'
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, cli, started_at, finished_at, coalesce(input, ''), coalesce(result, '') FROM runner_jobs
+		WHERE owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
+		AND (cli = 'claude' OR json_extract(result, '$.helpers') IS NOT NULL OR json_extract(result, '$.helper_session_ids') IS NOT NULL OR json_extract(result, '$.session_ids') IS NOT NULL OR json_extract(input, '$.helpers.cli') = 'claude')
 		AND started_at IS NOT NULL AND finished_at IS NOT NULL AND started_at < ? AND finished_at >= ?`,
 		uid, JobAgent, JobReview, JobAudit, before, first)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	var out []guardJob
+	byID := map[int64]int{}
 	for rows.Next() {
-		var j guardJob
-		if err := rows.Scan(&j.id, &j.start, &j.end, &j.cost, &j.session); err != nil {
+		var id, start, end int64
+		var cli, input, result string
+		if err := rows.Scan(&id, &cli, &start, &end, &input, &result); err != nil {
+			_ = rows.Close()
 			return nil, err
 		}
-		out = append(out, j)
+		cost, sessions := guardJobClaudeInfo(cli, input, result)
+		byID[id] = len(out)
+		out = append(out, guardJob{id: id, start: start, end: end, cost: cost, sessions: sessions})
 	}
-	return out, rows.Err()
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return out, nil
+	}
+	// Link legacy runner sessions (e.g. helper sessions from older runner
+	// versions before session_ids was recorded on runner_jobs.result) by
+	// matching usage_sessions.cwd against the runner worktree directory
+	// .../work/job<ID>-... for jobs in this set.
+	srows, err := s.db.R.QueryContext(ctx, `SELECT session, cwd FROM usage_sessions
+		WHERE user_id = ? AND (last_at IS NULL OR last_at >= ?) AND (cwd LIKE '%/work/job%' OR cwd LIKE '%\work\job%')`,
+		uid, first-24*time.Hour.Milliseconds())
+	if err != nil {
+		return nil, err
+	}
+	defer srows.Close()
+	for srows.Next() {
+		var sess, cwd string
+		if err := srows.Scan(&sess, &cwd); err != nil {
+			return nil, err
+		}
+		if jid := runnerJobIDFromCwd(cwd); jid > 0 {
+			if idx, ok := byID[jid]; ok && sess != "" && !slices.Contains(out[idx].sessions, sess) {
+				out[idx].sessions = append(out[idx].sessions, sess)
+			}
+		}
+	}
+	return out, srows.Err()
 }
 
 // sessionOwner is who a session worked for from at on.

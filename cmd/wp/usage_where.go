@@ -545,7 +545,7 @@ func (sc *whScan) readFile(f usageFile, prices []burnPrice) error {
 	if ses.project == "" {
 		ses.project, ses.dir = dirName, dirName
 	}
-	if f.Main && strings.Contains(dirName, "waypoint-runner-work-job") {
+	if f.Main && (strings.Contains(dirName, "waypoint-runner-work-job") || strings.Contains(dirName, "-work-job")) {
 		ses.jobKind = whJobKind(filepath.Dir(f.Path), f.Session)
 	}
 	// a script one transcript kept says nothing of another's run of that name

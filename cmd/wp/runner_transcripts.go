@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -54,7 +55,40 @@ type jobMeta struct {
 	WPVersion string   `json:"wp_version"`
 }
 
-// withLink puts link (the session id, the directory) in the job's result.
+// mergeSessionIDs returns the sorted, deduplicated non-empty session ids across lists.
+func mergeSessionIDs(lists ...[]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, list := range lists {
+		for _, id := range list {
+			id = strings.TrimSpace(id)
+			if id != "" && !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func anyStringSlice(v any) []string {
+	switch x := v.(type) {
+	case []string:
+		return x
+	case []any:
+		out := make([]string, 0, len(x))
+		for _, item := range x {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// withLink puts link (the session id(s), the directory) in the job's result.
 func withLink(o outcome, link map[string]any) outcome {
 	if len(link) == 0 {
 		return o
@@ -64,6 +98,12 @@ func withLink(o outcome, link map[string]any) outcome {
 		o.Result = link
 	case map[string]any:
 		for k, v := range link {
+			if k == "session_ids" {
+				if merged := mergeSessionIDs(anyStringSlice(m[k]), anyStringSlice(v)); len(merged) > 0 {
+					m[k] = merged
+				}
+				continue
+			}
 			m[k] = v
 		}
 	}
@@ -101,27 +141,40 @@ func jobTranscripts(proj string) []string {
 	return out
 }
 
-// keepTranscripts is what a claude job does as it ends, before its checkout
-// is removed. It returns o with the session's id and directory in the result.
-// It never fails the job: a transcript it can't keep is logged and the job's
-// outcome stands.
-func (p *runnerProc) keepTranscripts(ctx context.Context, run *jobRun, in agentJob, work string, started time.Time, drv *cliDriver, o outcome) outcome {
-	if in.CLI != "claude" {
+// keepTranscripts is what a job that ran Claude (main driver or Claude helpers)
+// does as it ends, before its checkout is removed. It returns o with the
+// session id(s) and directory in the result. It never fails the job: a
+// transcript it can't keep is logged and the job's outcome stands.
+func (p *runnerProc) keepTranscripts(ctx context.Context, run *jobRun, in agentJob, work string, started time.Time, drv *cliDriver, o outcome, extraSessions ...string) outcome {
+	usesClaudeHelpers := in.Helpers != nil && in.Helpers.CLI == "claude"
+	extra := mergeSessionIDs(extraSessions)
+	if in.CLI != "claude" && !usesClaudeHelpers && len(extra) == 0 {
 		return o
 	}
 	dir := claudeDir(p.opts.UsageDir)
 	if dir == "" {
+		if len(extra) > 0 {
+			o = withLink(o, map[string]any{"session_ids": extra})
+		}
 		return o
 	}
 	proj := jobProjectDir(dir, work)
 	if proj == "" {
+		link := map[string]any{}
 		if drv != nil {
 			fmt.Fprintf(run.out, "No transcript found for this job (session id %q) under %s\n", drv.sessionID, filepath.Join(dir, "projects"))
 			if drv.sessionID != "" {
-				o = withLink(o, map[string]any{"session_id": drv.sessionID})
+				link["session_id"] = drv.sessionID
 			}
 		}
-		return o
+		if len(extra) > 0 {
+			all := extra
+			if drv != nil && drv.sessionID != "" {
+				all = mergeSessionIDs([]string{drv.sessionID}, extra)
+			}
+			link["session_ids"] = all
+		}
+		return withLink(o, link)
 	}
 	mains := jobTranscripts(proj)
 	o = settleOutcome(ctx, run.cancelled, o)
@@ -134,8 +187,12 @@ func (p *runnerProc) keepTranscripts(ctx context.Context, run *jobRun, in agentJ
 	if drv != nil {
 		meta.SessionID = drv.sessionID
 	}
+	var diskSessions []string
 	for _, m := range mains {
-		meta.Sessions = append(meta.Sessions, strings.TrimSuffix(filepath.Base(m), ".jsonl"))
+		diskSessions = append(diskSessions, strings.TrimSuffix(filepath.Base(m), ".jsonl"))
+	}
+	if merged := mergeSessionIDs(diskSessions, extra); len(merged) > 0 {
+		meta.Sessions = merged
 	}
 	writeSidecar := func() {
 		if b, err := json.MarshalIndent(meta, "", "  "); err == nil {
@@ -156,6 +213,9 @@ func (p *runnerProc) keepTranscripts(ctx context.Context, run *jobRun, in agentJ
 	link := map[string]any{}
 	if meta.SessionID != "" {
 		link["session_id"] = meta.SessionID
+	}
+	if all := mergeSessionIDs([]string{meta.SessionID}, meta.Sessions); len(all) > 0 {
+		link["session_ids"] = all
 	}
 	if len(mains) > 0 {
 		link["transcript_dir"] = proj

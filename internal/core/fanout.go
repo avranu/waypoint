@@ -351,8 +351,10 @@ func (s *Service) usdPerWeekPct(ctx context.Context, book *priceBook, userID, no
 		return 0, false
 	}
 	var spend float64
-	for _, v := range byFam {
-		spend += v[0]
+	for fam, v := range byFam {
+		if isClaudeModel(fam) {
+			spend += v[0]
+		}
 	}
 	if spend <= 0 {
 		return 0, false

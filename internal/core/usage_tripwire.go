@@ -76,8 +76,39 @@ func (s *Service) checkQuotaJump(ctx context.Context, t *tx, uid, at int64, rese
 	text := fmt.Sprintf("+%.0f%% of your week in %d min", rise, mins)
 	var machine, repo string
 	hour := lowAt - lowAt%3_600_000
-	if t.QueryRowContext(ctx, `SELECT machine, repo FROM usage_hours WHERE user_id = ? AND hour >= ?
-		GROUP BY machine, repo ORDER BY SUM(input + output + cache_write_5m + cache_write_1h) DESC LIMIT 1`, uid, hour).Scan(&machine, &repo) == nil && machine != "" {
+	if rows, rerr := t.QueryContext(ctx, `SELECT machine, repo, model, SUM(input + output + cache_write_5m + cache_write_1h) FROM usage_hours WHERE user_id = ? AND hour >= ?
+		GROUP BY machine, repo, model`, uid, hour); rerr == nil {
+		type mrKey struct{ machine, repo string }
+		claudeToks := map[mrKey]int64{}
+		otherToks := map[mrKey]int64{}
+		for rows.Next() {
+			var m, r, model string
+			var toks int64
+			if rows.Scan(&m, &r, &model, &toks) != nil || m == "" {
+				continue
+			}
+			if isClaudeModel(model) {
+				claudeToks[mrKey{m, r}] += toks
+			} else if modelFamilyOf(model) == "" {
+				// Keep unrecognised/legacy model labels as fallback only when no
+				// Claude rows exist, while excluding known non-Claude families
+				// (Gemini, GPT, DeepSeek, etc.).
+				otherToks[mrKey{m, r}] += toks
+			}
+		}
+		_ = rows.Close()
+		pick := claudeToks
+		if len(pick) == 0 {
+			pick = otherToks
+		}
+		var best int64 = -1
+		for k, v := range pick {
+			if v > best || (v == best && (k.machine < machine || (k.machine == machine && k.repo < repo))) {
+				best, machine, repo = v, k.machine, k.repo
+			}
+		}
+	}
+	if machine != "" {
 		busy := machine
 		if repo != "" {
 			busy += ", " + repo + " session"
