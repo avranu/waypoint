@@ -29,6 +29,8 @@ type doctorActiveAuditRow struct {
 	ref       string
 	toSHA     string
 	createdAt int64
+	retries   int
+	retryAt   int64 // ms; 0 when no retry is scheduled
 }
 
 // doctorVerifyAuditHolds inspects open/draft armed pull requests via pure DB
@@ -161,6 +163,14 @@ func (s *Service) doctorVerifyAuditHolds(ctx context.Context, now time.Time, vis
 			}
 			detail := fmt.Sprintf("%s audit #%d has been %s for %s.",
 				strings.ToUpper(label[:1])+label[1:], a.id, a.status, ShortDuration(age))
+			// The age is the pull request's hold, retries included; say when
+			// the audit is only waiting out a scheduled retry, so a backoff
+			// that is going to plan reads apart from one stuck for good.
+			if retryAt := time.UnixMilli(a.retryAt); a.status == AuditQueued && a.retryAt > 0 && retryAt.After(now) {
+				detail += fmt.Sprintf(" It is waiting on retry %d, scheduled in %s.", a.retries, ShortDuration(retryAt.Sub(now)))
+			} else if a.retries > 0 {
+				detail += fmt.Sprintf(" It has run its chain %d times.", a.retries+1)
+			}
 			if stacked := doctorStackedNote(pr, stackedByBranch); stacked != "" {
 				detail += " " + stacked
 			}
@@ -218,7 +228,7 @@ func (s *Service) doctorOpenPRStacks(ctx context.Context) (map[doctorStackKey][]
 
 // doctorActivePRAudits reads queued/running PR and footprint audits for prID.
 func (s *Service) doctorActivePRAudits(ctx context.Context, prID int64) ([]doctorActiveAuditRow, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, purpose, status, ref, to_sha, created_at FROM code_audits
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, purpose, status, ref, to_sha, created_at, retries, coalesce(retry_at, 0) FROM code_audits
 		WHERE pr_id = ? AND purpose IN ('', ?) AND status IN (?, ?) AND requeued_as IS NULL
 		ORDER BY id`, prID, AuditFootprint, AuditQueued, AuditRunning)
 	if err != nil {
@@ -228,7 +238,7 @@ func (s *Service) doctorActivePRAudits(ctx context.Context, prID int64) ([]docto
 	var out []doctorActiveAuditRow
 	for rows.Next() {
 		var r doctorActiveAuditRow
-		if err := rows.Scan(&r.id, &r.purpose, &r.status, &r.ref, &r.toSHA, &r.createdAt); err != nil {
+		if err := rows.Scan(&r.id, &r.purpose, &r.status, &r.ref, &r.toSHA, &r.createdAt, &r.retries, &r.retryAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

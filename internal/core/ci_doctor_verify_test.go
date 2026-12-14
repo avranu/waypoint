@@ -91,6 +91,15 @@ func TestCIDoctorVerifyAuditHolds(t *testing.T) {
 	pr81 := mkPR("me/app", 81, "feat/footprint-81", "main", sha81, true)
 	slowFootprintID := mkAudit(be.p.ID, "me/app", pr81, 81, sha81, "", AuditRunning, AuditFootprint, fmt.Sprintf("pr-footprint:%d:%s", pr81, sha81), -2*time.Hour, nil)
 
+	// Case B2: Armed PR #84 whose PR audit, 2h old, waits out a scheduled
+	// retry: still a slow hold, and the detail says it is a retry's backoff.
+	sha84 := "8888888888888888888888888888888888888888"
+	pr84 := mkPR("me/app", 84, "feat/retry-84", "main", sha84, true)
+	retryingID := mkAudit(be.p.ID, "me/app", pr84, 84, sha84, sha84, AuditQueued, "", fmt.Sprintf(prAuditKey, pr84, sha84), -2*time.Hour, nil)
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE code_audits SET retries = 2, retry_at = ? WHERE id = ?`, ms(20*time.Minute), retryingID); err != nil {
+		t.Fatal(err)
+	}
+
 	// Case C1: Fresh (<90m) active footprint audit on armed PR #82 -> no finding.
 	sha82 := "5555555555555555555555555555555555555555"
 	pr82 := mkPR("me/app", 82, "feat/fresh-82", "main", sha82, true)
@@ -140,10 +149,13 @@ func TestCIDoctorVerifyAuditHolds(t *testing.T) {
 		t.Errorf("exhausted next %q should include audit #%d", fe.Next, failedAuditID)
 	}
 
-	if len(slow) != 1 {
-		t.Fatalf("audit_hold_slow findings = %d (%+v), want 1", len(slow), slow)
+	if len(slow) != 2 {
+		t.Fatalf("audit_hold_slow findings = %d (%+v), want 2 (#81, #84)", len(slow), slow)
 	}
-	fs := slow[0]
+	fs, fr := slow[0], slow[1]
+	if fr.PR != 84 || !strings.Contains(fr.Detail, "waiting on retry 2, scheduled in 20m") || !strings.Contains(fr.Title, fmt.Sprintf("#%d", retryingID)) {
+		t.Errorf("retrying slow finding = %+v, want #84 audit #%d noting retry 2 in 20m", fr, retryingID)
+	}
 	if fs.Level != "warn" || fs.Repo != "me/app" || fs.PR != 81 {
 		t.Errorf("slow finding = %+v, want warn me/app #81", fs)
 	}

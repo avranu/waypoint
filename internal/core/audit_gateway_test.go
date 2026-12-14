@@ -2290,8 +2290,33 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 			t.Fatalf("expected immediate claude/sonnet fallback for footprint audit, got %+v", ljob)
 		}
 		ae.finish(local.ID, "done", map[string]any{"answer": "In scope.", "structured": map[string]any{"summary": "In scope.", "findings": []any{}}}, "")
-		if got := ae.audit(a.ID); got.Status != AuditDone || got.Model != "claude/sonnet" {
+		got := ae.audit(a.ID)
+		if got.Status != AuditDone || got.Model != "claude/sonnet" {
 			t.Fatalf("footprint audit = %s model=%q, want done claude/sonnet", got.Status, got.Model)
+		}
+		if !slices.ContainsFunc(got.Attempts, func(x AuditAttempt) bool {
+			return strings.Contains(x.Error, "same-family exclusion waived on footprint check")
+		}) {
+			t.Fatalf("footprint same-family fallback must be noted on its attempt, got %+v", got.Attempts)
+		}
+	})
+
+	t.Run("footprint audit at a bar above Sonnet keeps the author's family out of its fallback", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project:     ae.p.Key,
+			purpose:     AuditFootprint,
+			authorModel: "claude-opus-5-5",
+			weakest:     "claude-opus-5-5",
+			prContext:   "footprint scope check",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": "rate_limit"}, "HTTP 429: rate limited")
+		noMoreJobs(ae, box)
+		if got := ae.audit(a.ID); slices.Contains(got.Models, "claude/sonnet") {
+			t.Fatalf("footprint audit at an Opus bar must not fall back to claude/sonnet: status=%s models=%v", got.Status, got.Models)
 		}
 	})
 
@@ -2408,6 +2433,40 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 			}
 		})
 	})
+}
+
+// The cross-family retry waiver needs every earlier pass to have reached the
+// gateway and found it busy: a pass run again only because another model was
+// busy, or endAuditFailed's rerun after a gateway error, never tried the
+// gateway's cross-family models and found them all out (review c10186).
+func TestCrossFamilyRetriesFailed(t *testing.T) {
+	gw := func(round int, outcome string) AuditAttempt {
+		return AuditAttempt{Model: "gateway/audit", Job: 7, Round: round, Outcome: outcome}
+	}
+	other := func(round int, outcome string) AuditAttempt {
+		return AuditAttempt{Model: "cursor/grok-4.7-high", Job: 8, Round: round, Outcome: outcome}
+	}
+	for _, tc := range []struct {
+		name  string
+		a     CodeAudit
+		gwErr string
+		want  bool
+	}{
+		{"gateway busy on every earlier pass", CodeAudit{Retries: 2, Attempts: []AuditAttempt{gw(0, "busy"), gw(1, "busy")}}, "server", true},
+		{"first pass", CodeAudit{Retries: 0, Attempts: []AuditAttempt{gw(0, "busy")}}, "rate_limit", false},
+		{"excluded_model now", CodeAudit{Retries: 1, Attempts: []AuditAttempt{gw(0, "busy")}}, "excluded_model", false},
+		{"no gateway error now", CodeAudit{Retries: 1, Attempts: []AuditAttempt{gw(0, "busy")}}, "", false},
+		{"only another model busy", CodeAudit{Retries: 1, Attempts: []AuditAttempt{other(0, "busy"), {Model: "gateway/audit", Round: 0, Outcome: "skipped"}}}, "rate_limit", false},
+		{"rerun after a gateway error", CodeAudit{Retries: 1, Attempts: []AuditAttempt{gw(0, "model")}}, "rate_limit", false},
+		{"gateway never taken", CodeAudit{Retries: 1, Attempts: []AuditAttempt{{Model: "gateway/audit", Round: 0, Outcome: "busy"}}}, "rate_limit", false},
+		{"one pass without the gateway", CodeAudit{Retries: 2, Attempts: []AuditAttempt{gw(0, "busy"), other(1, "busy")}}, "rate_limit", false},
+		{"footprint", CodeAudit{Purpose: AuditFootprint, Retries: 1, Attempts: []AuditAttempt{gw(0, "busy")}}, "rate_limit", false},
+		{"review", CodeAudit{Purpose: AuditReview, Retries: 1, Attempts: []AuditAttempt{gw(0, "busy")}}, "rate_limit", false},
+	} {
+		if got := crossFamilyRetriesFailed(&tc.a, tc.gwErr); got != tc.want {
+			t.Errorf("%s: crossFamilyRetriesFailed = %v, want %v", tc.name, got, tc.want)
+		}
+	}
 }
 
 // When a non-gateway CLI model (e.g. cursor/grok-4.7-high and medium) hits a
