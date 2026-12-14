@@ -676,9 +676,9 @@ func TestSiblingPanelDeferralIsBoundedAndNeverStrips(t *testing.T) {
 		j2 := fx.enqueue(SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: fx.admin.User.ID, Input: in, Source: auditSource, SourceID: second})
 		fx.exec(`UPDATE code_audits SET job_id = ? WHERE id = ?`, j2.ID, second)
 
-		busy, err := fx.s.roundPanelSiblingRunningQ(fx.ctx, fx.s.db.R, second, j2.ID)
+		busy, err := fx.s.roundPanelSiblingInDeferWindowQ(fx.ctx, fx.s.db.R, 69, second, j2.ID)
 		if err != nil || busy {
-			t.Fatalf("roundPanelSiblingRunningQ on malformed json = (%v, %v), want (false, nil)", busy, err)
+			t.Fatalf("roundPanelSiblingInDeferWindowQ on malformed json = (%v, %v), want (false, nil)", busy, err)
 		}
 		zero := 0.0
 		w := fx.poll(fx.admin, r, RunnerPoll{Wait: &zero})
@@ -686,12 +686,45 @@ func TestSiblingPanelDeferralIsBoundedAndNeverStrips(t *testing.T) {
 			t.Fatalf("poll with malformed sibling = %+v, want job %d", w.Job, j2.ID)
 		}
 	})
+
+	t.Run("claimable skips more than 10 deferred siblings without starving later claimable jobs", func(t *testing.T) {
+		fx := newHelperFixture(t)
+		r := fx.runner(fx.admin, "devhost", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "cursor"}}
+			r.Features = []string{FeatureAudit}
+		})
+		in, _ := json.Marshal(AgentJob{CLI: "cursor", Prompt: "audit", Repo: "https://x.test/a/b.git",
+			Helpers: &AuditHelpers{Panel: []PanelCheck{{Name: "goals"}}, CLI: "cursor", Model: "m"}})
+		// Create 12 rounds where each round's primary is already running with a
+		// panel and its :sonnet sibling is queued (all 12 deferred).
+		for i := range 12 {
+			round := 100 + i
+			prim := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', 0, 1, ?, 'running')`, fmt.Sprintf("review-round:%d", round))
+			sib := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', 0, 1, ?, 'running')`, fmt.Sprintf("review-round:%d:sonnet", round))
+			jPrim := fx.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, state, input, timeout, source, source_id, created_at, started_at) VALUES (?, ?, 'prim', 'cursor', 'running', ?, 600, ?, ?, ?, ?)`,
+				fx.admin.User.ID, JobAudit, string(in), auditSource, prim, fx.s.nowMS(), fx.s.nowMS())
+			fx.exec(`UPDATE code_audits SET job_id = ? WHERE id = ?`, jPrim, prim)
+			jSib := fx.enqueue(SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: fx.admin.User.ID, Input: in, Source: auditSource, SourceID: sib})
+			fx.exec(`UPDATE code_audits SET job_id = ? WHERE id = ?`, jSib.ID, sib)
+		}
+		// Queue a 13th independent audit behind the 12 deferred siblings: it
+		// must NOT be hidden by the 10-candidate cap.
+		readyAudit := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', 0, 1, 'review-round:200', 'running')`)
+		jReady := fx.enqueue(SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: fx.admin.User.ID, Input: in, Source: auditSource, SourceID: readyAudit})
+		fx.exec(`UPDATE code_audits SET job_id = ? WHERE id = ?`, jReady.ID, readyAudit)
+
+		zero := 0.0
+		w := fx.poll(fx.admin, r, RunnerPoll{Wait: &zero})
+		if w.Job == nil || w.Job.ID != jReady.ID {
+			t.Fatalf("poll behind 12 deferred siblings = %+v, want ready job %d", w.Job, jReady.ID)
+		}
+	})
 }
 
-// WP-2398: two runners polling simultaneously for two siblings of the same
-// round must never race through claimable() and both claim (either duplicating
-// the panel or running blind): the write-transaction check guarantees at most
-// one sibling claims with its panel while the second stays queued intact.
+// WP-2398: deterministically force two runners past claimable() before either
+// writes so the second runner hits the in-transaction deferral guard on attempt
+// 0 and retries on attempt 1 to claim lower-tier unrelated work instead of
+// claiming the sibling blind or returning nil.
 func TestConcurrentPollRaceDoesNotClaimBlindSibling(t *testing.T) {
 	fx := newHelperFixture(t)
 	r1 := fx.runner(fx.admin, "host1", func(r *RunnerRegistration) {
@@ -702,37 +735,67 @@ func TestConcurrentPollRaceDoesNotClaimBlindSibling(t *testing.T) {
 		r.CLIs = []RunnerCLI{{Name: "cursor"}}
 		r.Features = []string{FeatureAudit}
 	})
-	first := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', 0, 1, 'review-round:67', 'running')`)
-	second := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', 0, 1, 'review-round:67:sonnet', 'running')`)
+	// Put j1 and j2 in the PR-audit tier (higher than standalone audit jOther)
+	// so attempt 0 selects [j1, j2], r1 claims j1 inside s.write(), r2 hits
+	// the in-tx deferral guard on j2, and r2 retries attempt 1 to fall through
+	// to jOther.
+	prID := fx.exec(`INSERT INTO pull_requests(forge_id, repo, number, title, state, head_ref, head_sha, base_ref, url, created_at, updated_at) VALUES (0, 'me/app', 1, 'PR', 'open', 'feat', 'aaa', 'main', 'https://x.test/1', 1, 1)`)
+	first := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, pr_id, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', ?, 0, 1, 'review-round:67', 'running')`, prID)
+	second := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, pr_id, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', ?, 0, 1, 'review-round:67:sonnet', 'running')`, prID)
+	other := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', 0, 1, 'review-round:68', 'running')`)
 	in, _ := json.Marshal(AgentJob{CLI: "cursor", Prompt: "audit", Repo: "https://x.test/a/b.git",
 		Helpers: &AuditHelpers{Panel: []PanelCheck{{Name: "goals"}}, CLI: "cursor", Model: "m"}})
 	j1 := fx.enqueue(SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: fx.admin.User.ID, Input: in, Source: auditSource, SourceID: first})
 	j2 := fx.enqueue(SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: fx.admin.User.ID, Input: in, Source: auditSource, SourceID: second})
+	jOther := fx.enqueue(SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: fx.admin.User.ID, Input: in, Source: auditSource, SourceID: other})
 	fx.exec(`UPDATE code_audits SET job_id = ? WHERE id = ?`, j1.ID, first)
 	fx.exec(`UPDATE code_audits SET job_id = ? WHERE id = ?`, j2.ID, second)
+	fx.exec(`UPDATE code_audits SET job_id = ? WHERE id = ?`, jOther.ID, other)
+
+	// Barrier: force both pollers to finish claimable() on attempt 0 before
+	// either enters s.write(), guaranteeing the second poller exercises the
+	// in-transaction deferral guard and attempt-1 retry.
+	reached := make(chan struct{}, 2)
+	release := make(chan struct{})
+	fx.s.runners.claimBeforeWrite = func(attempt int) {
+		if attempt == 0 {
+			reached <- struct{}{}
+			<-release
+		}
+	}
+	defer func() { fx.s.runners.claimBeforeWrite = nil }()
 
 	zero := 0.0
-	startCh := make(chan struct{})
 	resCh := make(chan *RunnerClaim, 2)
 	for _, r := range []*Runner{r1, r2} {
 		go func(runner *Runner) {
-			<-startCh
 			w := fx.poll(fx.admin, runner, RunnerPoll{Wait: &zero})
 			resCh <- w.Job
 		}(r)
 	}
-	close(startCh)
-	var claimed []*RunnerClaim
+	<-reached
+	<-reached
+	close(release)
+
+	claimedIDs := map[int64]*RunnerClaim{}
 	for range 2 {
-		if c := <-resCh; c != nil {
-			claimed = append(claimed, c)
+		c := <-resCh
+		if c == nil {
+			t.Fatal("expected second poller to retry attempt 1 and claim jOther, got nil")
 		}
+		claimedIDs[c.ID] = c
 	}
-	if len(claimed) != 1 {
-		t.Fatalf("concurrent polls claimed %d sibling jobs (%+v), want exactly 1", len(claimed), claimed)
+	if _, gotJ2 := claimedIDs[j2.ID]; gotJ2 {
+		t.Fatalf("second poller claimed deferred sibling j2 (%d) despite in-tx guard: %+v", j2.ID, claimedIDs)
+	}
+	if _, gotJ1 := claimedIDs[j1.ID]; !gotJ1 {
+		t.Fatalf("expected j1 (%d) to be claimed, got %+v", j1.ID, claimedIDs)
+	}
+	if _, gotOther := claimedIDs[jOther.ID]; !gotOther {
+		t.Fatalf("expected attempt-1 retry to claim lower-tier jOther (%d), got %+v", jOther.ID, claimedIDs)
 	}
 	var got AgentJob
-	if err := json.Unmarshal(claimed[0].Input, &got); err != nil {
+	if err := json.Unmarshal(claimedIDs[j1.ID].Input, &got); err != nil {
 		t.Fatal(err)
 	}
 	if got.Helpers == nil || len(got.Helpers.Panel) != 1 {

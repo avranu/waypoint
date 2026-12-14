@@ -589,29 +589,41 @@ func (s *Service) priorPanelQ(ctx context.Context, q queryer, auditID int64) []A
 
 // siblingPanelDeferWindow bounds how long a queued reviewer audit with a Haiku
 // panel defers claiming while a sibling audit of the same round is running its
-// own panel (and no prior panel runs have been recorded yet). Matches the
-// baseline panel stage budget (helperPanelBudget = 14m30s) and stays below
-// auditRunnerWait (20m) so passQueuedAudit never skips a deferred model.
-// Once this window elapses (from either the sibling's start or this job's
-// creation), the queued sibling claims with its full panel intact rather than
-// stalling behind a slow multi-hour sibling or running blind (WP-2398).
+// own panel (and no prior panel runs have been recorded yet). Chosen to cover
+// cmd/wp/runner_helpers.go's baseline helperPanelBudget (14m30s; expanded
+// >9-check panels may run longer up to helperPanelBudgetMax=25m) while staying
+// strictly below auditRunnerWait (20m, code_audits.go) so passQueuedAudit never
+// skips a deferred model. Once this window elapses — from either the sibling's
+// start (e.g. a multi-hour gateway audit that has already been running >=15m)
+// or this job's creation — the queued sibling claims WITH its full panel intact
+// rather than stalling behind the slow sibling or running blind (WP-2398).
 const siblingPanelDeferWindow = 15 * time.Minute
 
-// roundPanelSiblingRunningQ reports whether another active, non-cancelling
-// reviewer audit of the same review round currently has a running job
-// (excluding excludeJobID) with a Haiku panel attached that started within
-// siblingPanelDeferWindow (WP-1544, WP-2021, WP-2398). Accepts a queryer so
-// claimRunnerJob can run it atomically inside its write transaction.
-func (s *Service) roundPanelSiblingRunningQ(ctx context.Context, q queryer, auditID, excludeJobID int64) (bool, error) {
-	var key string
-	if err := q.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, auditID).Scan(&key); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
-		}
-		return false, err
+// jobHasPanelSQL is the shared SQL predicate (for a runner_jobs table aliased
+// as j) checking whether j.input is valid JSON carrying a non-empty
+// helpers.panel array. CASE guarantees json_valid is evaluated before
+// json_type/json_array_length under every SQLite query plan (WP-2398).
+const jobHasPanelSQL = `CASE WHEN json_valid(j.input) THEN json_type(j.input, '$.helpers.panel') = 'array' AND json_array_length(j.input, '$.helpers.panel') > 0 ELSE 0 END`
+
+// hasRunningAuditForOwnerQ reports whether ownerID has any currently running
+// audit job, letting claimable and jobsAhead skip per-candidate sibling-panel
+// deferral checks in O(1) when no audit is running for the owner (WP-2398).
+func (s *Service) hasRunningAuditForOwnerQ(ctx context.Context, q queryer, ownerID int64) bool {
+	var running bool
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM runner_jobs WHERE owner_id = ? AND kind = ? AND source = ? AND state = 'running' AND cancel_requested = 0
+	)`, ownerID, JobAudit, auditSource).Scan(&running); err != nil {
+		return true
 	}
-	round := roundOfKey(key)
-	if round == 0 {
+	return running
+}
+
+// roundPanelSiblingInDeferWindowQ reports whether another active,
+// non-cancelling reviewer audit of review round round currently has a running
+// job (excluding excludeJobID) with a non-empty Haiku panel attached that
+// started within siblingPanelDeferWindow (WP-1544, WP-2021, WP-2398).
+func (s *Service) roundPanelSiblingInDeferWindowQ(ctx context.Context, q queryer, round, auditID, excludeJobID int64) (bool, error) {
+	if round <= 0 {
 		return false, nil
 	}
 	num := strconv.FormatInt(round, 10)
@@ -623,9 +635,37 @@ func (s *Service) roundPanelSiblingRunningQ(ctx context.Context, q queryer, audi
 		WHERE (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?) AND a.id != ? AND j.id != ?
 			AND a.status = 'running' AND j.state = 'running' AND j.cancel_requested = 0
 			AND coalesce(j.started_at, j.created_at) > ?
-			AND CASE WHEN json_valid(j.input) THEN json_type(j.input, '$.helpers.panel') = 'array' AND json_array_length(j.input, '$.helpers.panel') > 0 ELSE 0 END
+			AND `+jobHasPanelSQL+`
 	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(round), auditID, excludeJobID, cutoff).Scan(&siblingRunning)
 	return siblingRunning, err
+}
+
+// roundPanelSiblingRunningPastWindowQ reports whether another active,
+// non-cancelling reviewer audit of auditID's review round currently has a
+// running panel job (excluding excludeJobID) regardless of start time. Used
+// only for observability logging when a sibling claims its full panel after
+// siblingPanelDeferWindow elapses (WP-2398).
+func (s *Service) roundPanelSiblingRunningPastWindowQ(ctx context.Context, q queryer, auditID, excludeJobID int64) bool {
+	var key string
+	if q.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, auditID).Scan(&key) != nil {
+		return false
+	}
+	round := roundOfKey(key)
+	if round == 0 {
+		return false
+	}
+	num := strconv.FormatInt(round, 10)
+	var siblingRunning bool
+	if q.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM code_audits a
+		JOIN runner_jobs j ON j.id = a.job_id
+		WHERE (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?) AND a.id != ? AND j.id != ?
+			AND a.status = 'running' AND j.state = 'running' AND j.cancel_requested = 0
+			AND `+jobHasPanelSQL+`
+	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(round), auditID, excludeJobID).Scan(&siblingRunning) != nil {
+		return false
+	}
+	return siblingRunning
 }
 
 // auditJobDeferredForSiblingPanelQ reports whether queued audit job jobID
@@ -634,19 +674,25 @@ func (s *Service) roundPanelSiblingRunningQ(ctx context.Context, q queryer, audi
 // prior panel runs are available to attach yet (WP-2398). Failing open on read
 // errors avoids stranding jobs on transient faults.
 func (s *Service) auditJobDeferredForSiblingPanelQ(ctx context.Context, q queryer, jobID int64) bool {
-	var kind, source string
+	var kind, source, key string
 	var auditID, createdAt int64
 	var hasPanel bool
-	err := q.QueryRowContext(ctx, `SELECT kind, source, source_id, created_at,
-		CASE WHEN json_valid(input) THEN json_type(input, '$.helpers.panel') = 'array' AND json_array_length(input, '$.helpers.panel') > 0 ELSE 0 END
-		FROM runner_jobs WHERE id = ? AND state = 'queued'`, jobID).Scan(&kind, &source, &auditID, &createdAt, &hasPanel)
+	err := q.QueryRowContext(ctx, `SELECT j.kind, j.source, j.source_id, j.created_at, coalesce(a.request_key, ''),
+		`+jobHasPanelSQL+`
+		FROM runner_jobs j
+		LEFT JOIN code_audits a ON a.id = j.source_id
+		WHERE j.id = ? AND j.state = 'queued'`, jobID).Scan(&kind, &source, &auditID, &createdAt, &key, &hasPanel)
 	if err != nil || kind != JobAudit || source != auditSource || auditID == 0 || !hasPanel {
+		return false
+	}
+	round := roundOfKey(key)
+	if round == 0 {
 		return false
 	}
 	if createdAt > 0 && s.nowMS()-createdAt >= siblingPanelDeferWindow.Milliseconds() {
 		return false
 	}
-	busy, err := s.roundPanelSiblingRunningQ(ctx, q, auditID, jobID)
+	busy, err := s.roundPanelSiblingInDeferWindowQ(ctx, q, round, auditID, jobID)
 	if err != nil {
 		s.log.WarnContext(ctx, "read whether a sibling panel is running", "audit", auditID, "job", jobID, "err", err)
 		return false
@@ -654,7 +700,7 @@ func (s *Service) auditJobDeferredForSiblingPanelQ(ctx context.Context, q querye
 	if !busy {
 		return false
 	}
-	return len(s.priorPanelQ(ctx, q, auditID)) == 0
+	return len(s.roundPanelRunsQ(ctx, q, round)) == 0
 }
 
 // settleRoundSiblings reads in the finished jobs of the round's other
