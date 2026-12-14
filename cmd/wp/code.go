@@ -23,10 +23,11 @@ it) and say what was left out.`,
 	examples: []string{"wp code find MergeReady", "wp code show internal/core/merge.go", "wp code show merge.go:MergeReady --callers"},
 	subs: []*command{
 		{name: "find", args: "QUERY… [--mode symbol|path|text] [--budget N]", summary: "find code by identifier, path or words",
-			about: `QUERY is an identifier (MergeReady, Service.Merge: definitions, then
-users), a path or glob (cmd/wp/), or words. Prints a digest per file, best
-first, with matching lines and their symbols. HOTSPOT marks files that
-change a lot; "N fixes" counts past bug-fix commits.`,
+			about: `QUERY is an identifier (MergeReady, Service.Merge: every line naming
+it, definitions first with their last line), a path or glob (cmd/wp/), or
+words. Prints a digest per file, best first, with matching lines and their
+symbols; a file whose lines did not all fit says how many it left out.
+HOTSPOT marks files that change a lot; "N fixes" counts past bug-fix commits.`,
 			examples: []string{"wp code find MergeReady", "wp code find 'retry backoff'", "wp code find 'cmd/wp/pr_*.go'"},
 			run:      cmdCodeFind},
 		{name: "show", args: "REF...", summary: "read one or more file outlines, symbols or line ranges",

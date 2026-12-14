@@ -566,6 +566,9 @@ func (r *ShowResult) Render(budget int) string {
 				}
 				b.WriteByte('\n')
 			}
+			if f.More > 0 {
+				fmt.Fprintf(&b, "    … +%d more line%s in this file\n", f.More, plural(f.More))
+			}
 		}
 	}
 	if len(r.Candidates) > 0 {

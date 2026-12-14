@@ -26,6 +26,7 @@ const (
 const (
 	DefaultBudget  = 2500
 	defaultPerFile = 3
+	symbolPerFile  = 25 // lines per file in symbol mode, when PerFile is unset
 	defaultFiles   = 12
 	maxLineWidth   = 150
 )
@@ -34,7 +35,7 @@ const (
 type FindOptions struct {
 	Mode    string // auto (default), symbol, path or text
 	Budget  int    // approximate tokens the rendered answer may use
-	PerFile int    // lines shown per file
+	PerFile int    // lines shown per file (default 3; 25 in symbol mode)
 	Files   int    // files considered
 }
 
@@ -44,6 +45,7 @@ type LineHit struct {
 	Text string `json:"text"`
 	In   string `json:"in,omitempty"`  // the symbol containing the line
 	Def  string `json:"def,omitempty"` // the kind, when the line declares a symbol that matches
+	End  int    `json:"end,omitempty"` // last line of the definition, when it spans several
 }
 
 // FileHit is one file in a Find answer.
@@ -55,7 +57,8 @@ type FileHit struct {
 	Hotspot bool      `json:"hotspot,omitempty"`
 	Fixes   int       `json:"fixes,omitempty"`
 	Hits    []LineHit `json:"hits,omitempty"`
-	Symbols []string  `json:"symbols,omitempty"` // path hits: the file's main symbols
+	More    int       `json:"more_lines,omitempty"` // matching lines in this file that are not shown
+	Symbols []string  `json:"symbols,omitempty"`    // path hits: the file's main symbols
 }
 
 // FindResult is a ranked per-file digest of the matches.
@@ -114,15 +117,18 @@ func (ix *Index) Find(ctx context.Context, q string, o FindOptions) (*FindResult
 	if o.Budget <= 0 {
 		o.Budget = DefaultBudget
 	}
-	if o.PerFile <= 0 {
-		o.PerFile = defaultPerFile
-	}
 	if o.Files <= 0 {
 		o.Files = defaultFiles
 	}
 	mode := o.Mode
 	if mode == "" || mode == ModeAuto {
 		mode = Classify(q)
+	}
+	if o.PerFile <= 0 {
+		o.PerFile = defaultPerFile
+		if mode == ModeSymbol {
+			o.PerFile = symbolPerFile
+		}
 	}
 	var res *FindResult
 	var err error
@@ -322,7 +328,8 @@ func (ix *Index) fileHit(c cand, terms []string, ident string, skip map[int]bool
 	if err != nil {
 		return fh, err
 	}
-	picked := pickLines(lines, terms, ident, skip, perFile)
+	picked, total := pickLines(lines, terms, ident, skip, perFile)
+	fh.More = max(0, total-len(picked))
 	for _, l := range picked {
 		h := LineHit{Line: l, Text: clip(lines[l-1], terms, ident)}
 		h.In = containing(syms, l, true)
@@ -341,20 +348,20 @@ func (ix *Index) fileHit(c cand, terms []string, ident string, skip map[int]bool
 }
 
 // pickLines scores lines by how many of the terms they hold and returns the
-// best perFile of them in file order.
-func pickLines(lines, terms []string, ident string, skip map[int]bool, perFile int) []int {
+// best perFile of them in file order, and how many lines qualified in all.
+func pickLines(lines, terms []string, ident string, skip map[int]bool, perFile int) ([]int, int) {
 	need := 1
 	if len(terms) > 2 {
 		need = (len(terms) + 1) / 2
 	}
-	if out := pickLinesNeed(lines, terms, ident, skip, perFile, need); len(out) > 0 || need == 1 {
-		return out
+	if out, n := pickLinesNeed(lines, terms, ident, skip, perFile, need); len(out) > 0 || need == 1 {
+		return out, n
 	}
 	return pickLinesNeed(lines, terms, ident, skip, perFile, 1)
 }
 
 // pickLinesNeed is pickLines for lines holding at least need of the terms.
-func pickLinesNeed(lines, terms []string, ident string, skip map[int]bool, perFile, need int) []int {
+func pickLinesNeed(lines, terms []string, ident string, skip map[int]bool, perFile, need int) ([]int, int) {
 	type sl struct {
 		line  int
 		score float64
@@ -403,6 +410,7 @@ func pickLinesNeed(lines, terms []string, ident string, skip map[int]bool, perFi
 		all = append(all, sl{i + 1, score})
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].score > all[j].score })
+	total := len(all)
 	if len(all) > perFile {
 		all = all[:perFile]
 	}
@@ -411,7 +419,7 @@ func pickLinesNeed(lines, terms []string, ident string, skip map[int]bool, perFi
 		out[i] = a.line
 	}
 	sort.Ints(out)
-	return out
+	return out, total
 }
 
 var defLikeRE = lazyre.New(`^(?:export\s+|pub\s+|public\s+|private\s+|async\s+|static\s+)*(?:func|def|class|type|struct|interface|fn|const|var|let|enum|trait|impl|object|fun)\b`)
@@ -794,7 +802,7 @@ func (ix *Index) findSymbol(ctx context.Context, q string, o FindOptions) (*Find
 			fh.Hotspot, fh.Fixes = sig.Hotspot, sig.Fixes
 		}
 		for i, h := range g.syms {
-			if i >= o.PerFile+1 {
+			if i >= o.PerFile {
 				break
 			}
 			text := h.Symbol.Sig
@@ -802,10 +810,26 @@ func (ix *Index) findSymbol(ctx context.Context, q string, o FindOptions) (*Find
 				text = h.Symbol.Name
 			}
 			lh := LineHit{Line: h.Symbol.Decl, Text: clip(text, nil, ""), Def: h.Symbol.Kind}
+			if h.Symbol.End > h.Symbol.Decl {
+				lh.End = h.Symbol.End
+			}
 			if h.Symbol.Doc != "" {
 				lh.Text = clip(text+"  // "+h.Symbol.Doc, nil, "")
 			}
 			fh.Hits = append(fh.Hits, lh)
+		}
+		skip := map[int]bool{}
+		for _, h := range fh.Hits {
+			skip[h.Line] = true
+		}
+		for _, sh := range g.syms { // the doc comment is already in the definition's text
+			for l := sh.Symbol.Start; l < sh.Symbol.Decl; l++ {
+				skip[l] = true
+			}
+		}
+		if use, err := ix.fileHit(g.cand, terms, name, skip, o.PerFile); err == nil {
+			fh.Hits = append(fh.Hits, use.Hits...)
+			fh.More = use.More
 		}
 		sort.SliceStable(fh.Hits, func(i, j int) bool { return fh.Hits[i].Line < fh.Hits[j].Line })
 		res.Files = append(res.Files, fh)
@@ -815,7 +839,7 @@ func (ix *Index) findSymbol(ctx context.Context, q string, o FindOptions) (*Find
 			res.More = append(res.More, c.path)
 			continue
 		}
-		fh, err := ix.fileHit(c, terms, name, nil, 2)
+		fh, err := ix.fileHit(c, terms, name, nil, o.PerFile)
 		if err != nil {
 			return nil, err
 		}
@@ -832,8 +856,34 @@ func (ix *Index) findSymbol(ctx context.Context, q string, o FindOptions) (*Find
 // Tokens is the rough token count of a rendered answer (4 bytes a token).
 func Tokens(s string) int { return (len(s) + 3) / 4 }
 
-// fit drops files, then lines, until the rendering fits the budget.
+// fit keeps the answer inside the budget. It trims the longest files' lines
+// first (keeping definitions and at least 3 hits a file), then drops files,
+// then trims the last file; whatever is cut is counted in More.
 func fit(res *FindResult, budget int) {
+	for Tokens(res.Render()) > budget {
+		best := -1
+		for i, f := range res.Files {
+			if len(f.Hits) > 3 && (best < 0 || len(f.Hits) > len(res.Files[best].Hits)) {
+				best = i
+			}
+		}
+		if best < 0 {
+			break
+		}
+		f := &res.Files[best]
+		cut := -1
+		for k := len(f.Hits) - 1; k >= 0; k-- {
+			if f.Hits[k].Def == "" {
+				cut = k
+				break
+			}
+		}
+		if cut < 0 {
+			break
+		}
+		f.Hits = append(f.Hits[:cut], f.Hits[cut+1:]...)
+		f.More++
+	}
 	for {
 		if Tokens(res.Render()) <= budget {
 			return
@@ -846,6 +896,7 @@ func fit(res *FindResult, budget int) {
 		}
 		if n == 1 && len(res.Files[0].Hits) > 1 {
 			res.Files[0].Hits = res.Files[0].Hits[:len(res.Files[0].Hits)-1]
+			res.Files[0].More++
 			continue
 		}
 		if n == 1 && len(res.Files[0].Symbols) > 1 {
@@ -889,10 +940,16 @@ func (r *FindResult) Render() string {
 		}
 		for _, h := range f.Hits {
 			fmt.Fprintf(&b, "  %*d  %s", width, h.Line, h.Text)
+			if h.End > 0 {
+				fmt.Fprintf(&b, "   [to line %d]", h.End)
+			}
 			if h.In != "" {
 				fmt.Fprintf(&b, "   [in %s]", h.In)
 			}
 			b.WriteByte('\n')
+		}
+		if f.More > 0 {
+			fmt.Fprintf(&b, "  … +%d more line%s in this file\n", f.More, plural(f.More))
 		}
 	}
 	if len(r.More) > 0 {

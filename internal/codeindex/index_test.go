@@ -566,11 +566,11 @@ func TestSplitWordsAndSkip(t *testing.T) {
 // of them, once (it used to recurse forever).
 func TestPickLinesFallsBackToAnyTerm(t *testing.T) {
 	lines := []string{"func mark() {", "babysitter := 1", "return draft"}
-	got := pickLines(lines, []string{"babysitter", "mark", "draft", "ready"}, "", nil, 3)
+	got, _ := pickLines(lines, []string{"babysitter", "mark", "draft", "ready"}, "", nil, 3)
 	if fmt.Sprint(got) != "[1 2 3]" {
 		t.Fatalf("got %v, want [1 2 3]", got)
 	}
-	if got := pickLines(lines, []string{"nothing", "here", "at"}, "", nil, 3); len(got) != 0 {
+	if got, _ := pickLines(lines, []string{"nothing", "here", "at"}, "", nil, 3); len(got) != 0 {
 		t.Fatalf("got %v, want none", got)
 	}
 }
@@ -595,5 +595,76 @@ func TestTaskCommits(t *testing.T) {
 	}
 	if len(got) != 2 || got[0].Subject != "Drafts never merge (WP-9, WP-7)" || strings.Join(got[0].Keys, ",") != "WP-9,WP-7" || len(got[0].Files) != 2 || got[1].Keys[0] != "WP-7" {
 		t.Fatalf("task commits = %+v", got)
+	}
+}
+
+// A symbol find lists every line naming it, also inside its defining file,
+// and says how many lines it left out; trimming lines comes before dropping files.
+func TestFindSymbolUsesAndTrim(t *testing.T) {
+	r := newRepo(t)
+	var b strings.Builder
+	b.WriteString("package p\n\nconst expireAfter = 5\n\nfunc Check() {\n\t_ = expireAfter\n}\n")
+	r.write("p/def.go", b.String())
+	b.Reset()
+	b.WriteString("package p\n\nfunc many() {\n")
+	for i := range 40 {
+		fmt.Fprintf(&b, "\t_ = expireAfter + %d\n", i)
+	}
+	b.WriteString("}\n")
+	r.write("p/many_test.go", b.String())
+	for i := range 6 {
+		r.write(fmt.Sprintf("p/use%d.go", i), fmt.Sprintf("package p\n\nfunc u%d() {\n\t_ = expireAfter\n\t_ = expireAfter + 1\n\t_ = expireAfter + 2\n\t_ = expireAfter + 3\n\t_ = expireAfter + 4\n}\n", i))
+	}
+	r.write("p/span.go", "package p\n\nfunc Span() {\n\ta := 1\n\t_ = a\n}\n")
+	r.commit("x", 1)
+	ix := r.open()
+	update(t, ix)
+	ctx := context.Background()
+
+	res, err := ix.Find(ctx, "expireAfter", FindOptions{Mode: ModeSymbol, Budget: 100000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var def, many *FileHit
+	for i, f := range res.Files {
+		switch f.Path {
+		case "p/def.go":
+			def = &res.Files[i]
+		case "p/many_test.go":
+			many = &res.Files[i]
+		}
+	}
+	if def == nil || len(def.Hits) != 2 || def.Hits[0].Def == "" || def.Hits[1].Line != 6 || def.Hits[1].Def != "" {
+		t.Fatalf("defining file uses: %s", res.Render())
+	}
+	if many == nil || len(many.Hits) != symbolPerFile || many.More <= 0 {
+		t.Fatalf("many: %+v", many)
+	}
+	if out := res.Render(); !strings.Contains(out, fmt.Sprintf("… +%d more lines in this file", many.More)) {
+		t.Errorf("no more-lines note:\n%s", out)
+	}
+
+	res, err = ix.Find(ctx, "Span", FindOptions{Mode: ModeSymbol})
+	if err != nil || res.Files[0].Hits[0].End != 6 || !strings.Contains(res.Render(), "[to line 6]") {
+		t.Errorf("definition span: %v\n%s", err, res.Render())
+	}
+
+	full, _ := ix.Find(ctx, "expireAfter", FindOptions{Mode: ModeSymbol, Budget: 100000})
+	budget := Tokens(full.Render()) / 2
+	res, err = ix.Find(ctx, "expireAfter", FindOptions{Mode: ModeSymbol, Budget: budget})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if Tokens(res.Render()) > budget {
+		t.Errorf("over budget %d:\n%s", budget, res.Render())
+	}
+	trimmed := 0
+	for _, f := range res.Files {
+		if f.More > 0 {
+			trimmed++
+		}
+	}
+	if trimmed == 0 || len(res.Files) < 5 {
+		t.Errorf("lines should be trimmed before files are dropped (%d files, %d trimmed):\n%s", len(res.Files), trimmed, res.Render())
 	}
 }
