@@ -939,21 +939,10 @@ func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc 
 			}
 		}
 	}
-	onForge := false
 	// A dismissal resolves the thread only of a Waypoint finding's comment: a
 	// person's conversation stays open on the forge (WP-2379).
 	resolveOn := to == VerdictFixed || to == VerdictRejected || to == VerdictResolved || to == VerdictDeferred || (to == VerdictDismissed && rc.FindingID != 0)
-	if resolveOn && rc.Kind == "inline" && rc.threadID != "" {
-		if th, ok := s.Forges.(ForgeThreads); ok {
-			fp := &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA}
-			err := th.ResolveThread(ctx, bot, pr.Repo, fp, ReviewThread{ID: rc.threadID, Path: rc.Path, Line: rc.Line})
-			onForge = err == nil
-			if err != nil && !errors.Is(err, ErrUnsupported) {
-				s.log.WarnContext(ctx, "resolve a review thread", "pr", pr.ID, "comment", rc.Ref, "err", err)
-			}
-		}
-	}
-	return s.write(ctx, SystemActor(), func(t *tx) error {
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		if err := s.recordVerdict(ctx, t, rc.id, pr.ID, to, note, fixSHA, posted, by, round, ""); err != nil {
 			return err
 		}
@@ -971,12 +960,6 @@ func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc 
 			if _, err := t.ExecContext(ctx, `UPDATE review_comment_events SET replied = 1 WHERE id = (SELECT max(id) FROM review_comment_events WHERE comment_id = ?)`, rc.id); err != nil {
 				return err
 			}
-		}
-		if onForge {
-			if _, err := t.ExecContext(ctx, `UPDATE review_comments SET resolved = 1 WHERE id = ?`, rc.id); err != nil {
-				return err
-			}
-			rc.Resolved = true
 		}
 		if rc.FindingID != 0 && slices.Contains([]string{VerdictRejected, VerdictDismissed, VerdictResolved, VerdictDeferred}, to) && rc.findingState == FindingOpen {
 			fb := findingBy(by)
@@ -999,7 +982,38 @@ func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc 
 		}
 		t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, New: to, Data: map[string]any{"pr_id": pr.ID, "comment": rc.Ref}})
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	// The thread is resolved once the verdict and the finding's state are
+	// committed, so a refused write leaves the forge as it was, and under
+	// threadMu with the finding's state read again: one reopened since is
+	// left open (WP-2379).
+	if resolveOn && rc.Kind == "inline" && rc.threadID != "" {
+		if th, ok := s.Forges.(ForgeThreads); ok {
+			s.threadMu.Lock()
+			defer s.threadMu.Unlock()
+			if rc.FindingID != 0 && s.findingMovedOn(ctx, pr, &findingRow{ID: rc.FindingID, State: rc.findingState}) {
+				return nil
+			}
+			fp := &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA}
+			if err := th.ResolveThread(ctx, bot, pr.Repo, fp, ReviewThread{ID: rc.threadID, Path: rc.Path, Line: rc.Line}); err != nil {
+				if !errors.Is(err, ErrUnsupported) {
+					s.log.WarnContext(ctx, "resolve a review thread", "pr", pr.ID, "comment", rc.Ref, "err", err)
+				}
+				return nil
+			}
+			if err := s.write(ctx, SystemActor(), func(t *tx) error {
+				_, err := t.ExecContext(ctx, `UPDATE review_comments SET resolved = 1 WHERE id = ?`, rc.id)
+				return err
+			}); err != nil {
+				s.log.WarnContext(ctx, "record a resolved review thread", "pr", pr.ID, "comment", rc.Ref, "err", err)
+				return nil
+			}
+			rc.Resolved = true
+		}
+	}
+	return nil
 }
 
 // packetCommentChars is how much of a comment the work packet shows;
