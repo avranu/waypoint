@@ -261,16 +261,19 @@ func (s *Service) auditProgress(ctx context.Context, auditID int64, alt string, 
 		since := a.created
 		if hasJob {
 			since = j.created
-			var urgent, prAudit bool
+			var urgent, armedPRAudit, prAudit bool
 			// #nosec G202 -- fixed SQL fragments; values are bound
-			_ = q.QueryRowContext(ctx, `SELECT `+urgentAuditJob+`, `+prAuditJob+` FROM runner_jobs WHERE id = ?`, a.jobID.Int64).Scan(&urgent, &prAudit)
+			_ = q.QueryRowContext(ctx, `SELECT `+urgentAuditJob+`, `+armedPRAuditJob+`, `+prAuditJob+` FROM runner_jobs WHERE id = ?`, a.jobID.Int64).Scan(&urgent, &armedPRAudit, &prAudit)
 			switch {
 			case urgent:
 				// #nosec G202 -- fixed SQL fragment; values are bound
 				_ = q.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs WHERE owner_id = ? AND state = 'queued' AND kind = ? AND source != ? AND cli = ? AND `+urgentAuditJob+` AND id < ?`, j.ownerID, JobAudit, prepAgentSource, j.cli, a.jobID.Int64).Scan(&ahead)
+			case armedPRAudit:
+				// #nosec G202 -- fixed SQL fragments; values are bound
+				_ = q.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs WHERE owner_id = ? AND state = 'queued' AND kind = ? AND source != ? AND cli = ? AND id != ? AND (`+urgentAuditJob+` OR (`+armedPRAuditJob+` AND id < ?))`, j.ownerID, JobAudit, prepAgentSource, j.cli, a.jobID.Int64, a.jobID.Int64).Scan(&ahead)
 			case prAudit:
 				// #nosec G202 -- fixed SQL fragments; values are bound
-				_ = q.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs WHERE owner_id = ? AND state = 'queued' AND kind = ? AND source != ? AND cli = ? AND id != ? AND (`+urgentAuditJob+` OR (`+prAuditJob+` AND id < ?))`, j.ownerID, JobAudit, prepAgentSource, j.cli, a.jobID.Int64, a.jobID.Int64).Scan(&ahead)
+				_ = q.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs WHERE owner_id = ? AND state = 'queued' AND kind = ? AND source != ? AND cli = ? AND id != ? AND (`+urgentAuditJob+` OR `+armedPRAuditJob+` OR (`+prAuditJob+` AND id < ?))`, j.ownerID, JobAudit, prepAgentSource, j.cli, a.jobID.Int64, a.jobID.Int64).Scan(&ahead)
 			default:
 				// #nosec G202 -- fixed SQL fragments; values are bound
 				_ = q.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs WHERE owner_id = ? AND state = 'queued' AND kind = ? AND source != ? AND cli = ? AND id != ? AND (`+urgentAuditJob+` OR `+prAuditJob+` OR id < ?)`, j.ownerID, JobAudit, prepAgentSource, j.cli, a.jobID.Int64, a.jobID.Int64).Scan(&ahead)

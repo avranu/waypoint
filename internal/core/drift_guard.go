@@ -549,7 +549,7 @@ func (m footprintRounds) grew(ref footprintAt) bool {
 // known; an earlier check's audit that can't be read is an error.
 func (s *Service) footprintNow(ctx context.Context, b *Babysit, pr *PullRequest) (prFootprint, string, bool, error) {
 	fp := s.footprintOf(ctx, pr.ID)
-	if b == nil || fp.Ship == nil || !fp.Ship.Known || pr.HeadSHA == "" {
+	if b == nil || fp.Ship == nil || !fp.Ship.Known || pr.HeadSHA == "" || (pr.State == "draft" && pr.ArmedAt == nil) {
 		return fp, "", false, nil
 	}
 	// The head's own audit is a follow-up that answers the scope question
