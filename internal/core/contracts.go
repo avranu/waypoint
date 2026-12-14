@@ -225,13 +225,18 @@ type AgentJob struct {
 	Model string `json:"model,omitempty"` // passed to the CLI
 	// Effort is the reasoning effort the CLI runs at (low … max; "" = the
 	// CLI's own). Only claude takes it; other CLIs ignore it.
-	Effort   string `json:"effort,omitempty"`
-	Prompt   string `json:"prompt"`
-	Repo     string `json:"repo"`             // clone URL
-	Base     string `json:"base,omitempty"`   // ref to start from; default branch if empty
-	Branch   string `json:"branch,omitempty"` // create this branch
-	Push     bool   `json:"push,omitempty"`
-	ReadOnly bool   `json:"read_only,omitempty"`
+	Effort string `json:"effort,omitempty"`
+	// EscalatedFrom and EscalatedReason are written by Waypoint when a complex
+	// runner job is temporarily escalated to another model (WP-2405), so runner
+	// logs, transcripts, and the quota guard record and recognize it cleanly.
+	EscalatedFrom   string `json:"escalated_from,omitempty"`
+	EscalatedReason string `json:"escalated_reason,omitempty"`
+	Prompt          string `json:"prompt"`
+	Repo            string `json:"repo"`             // clone URL
+	Base            string `json:"base,omitempty"`   // ref to start from; default branch if empty
+	Branch          string `json:"branch,omitempty"` // create this branch
+	Push            bool   `json:"push,omitempty"`
+	ReadOnly        bool   `json:"read_only,omitempty"`
 	// Permission is what the agent may do in its checkout: AgentRead (look,
 	// change nothing), AgentEdit (the default: change files) or AgentEditRun
 	// (change files and run commands such as the tests). ReadOnly is the

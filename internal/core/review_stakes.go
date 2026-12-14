@@ -129,7 +129,19 @@ func (r roundStakes) reviewer() AgentModel {
 
 // reviewerName is the reviewer's name in text: "Sonnet review".
 func (r roundStakes) reviewerName() string {
-	return upperFirst(r.reviewer().Model) + " review"
+	return reviewerNameFor(r.reviewer())
+}
+
+// reviewerNameFor names a Claude reviewer model in text ("Sonnet review",
+// "Haiku review", "Fable review").
+func reviewerNameFor(m AgentModel) string {
+	low := strings.ToLower(m.Model)
+	for _, n := range []string{"fable", "opus", "sonnet", "haiku"} {
+		if strings.Contains(low, n) {
+			return upperFirst(n) + " review"
+		}
+	}
+	return upperFirst(m.Model) + " review"
 }
 
 // barFor is the bar of the round's audit asked under key: the tier's, but

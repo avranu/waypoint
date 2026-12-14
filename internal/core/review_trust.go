@@ -18,6 +18,7 @@ const trustFloor = 0.75
 var trustedReviewerSeeds = []string{
 	"claude-sonnet-5-5",
 	"claude-opus-5-5",
+	"claude-fable-5",
 	"grok-4.7",
 }
 
@@ -32,7 +33,7 @@ type reviewerTrust struct {
 }
 
 // runnerAliases are the short names the claude CLI takes for a seeded model.
-var runnerAliases = map[string]string{"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5"}
+var runnerAliases = map[string]string{"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5", "fable": "claude-fable-5-2"}
 
 // runnerModel is the model in a runner entry's name ("claude sonnet
 // (runner)", runnerEntryName); any other name is already the model.

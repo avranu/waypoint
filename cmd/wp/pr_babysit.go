@@ -65,20 +65,22 @@ type babysitView struct {
 			Username string `json:"username"`
 		} `json:"owner"`
 		Rounds []struct {
-			N         int      `json:"n"`
-			SHA       string   `json:"sha"`
-			To        string   `json:"to"`
-			Why       string   `json:"why"`
-			Outcome   string   `json:"outcome"`
-			Checks    []string `json:"checks"`
-			Class     string   `json:"class"`
-			WorkClass string   `json:"work_class"`
-			Model     string   `json:"model"`
-			Assessor  bool     `json:"assessor"`
-			Parked    string   `json:"parked"`
-			RestUntil string   `json:"rest_until"`
-			Reply     string   `json:"reply"`
-			Ledger    []struct {
+			N               int      `json:"n"`
+			SHA             string   `json:"sha"`
+			To              string   `json:"to"`
+			Why             string   `json:"why"`
+			Outcome         string   `json:"outcome"`
+			Checks          []string `json:"checks"`
+			Class           string   `json:"class"`
+			WorkClass       string   `json:"work_class"`
+			Model           string   `json:"model"`
+			Assessor        bool     `json:"assessor"`
+			Strong          bool     `json:"strong"`
+			EscalatedReason string   `json:"escalated_reason"`
+			Parked          string   `json:"parked"`
+			RestUntil       string   `json:"rest_until"`
+			Reply           string   `json:"reply"`
+			Ledger          []struct {
 				ID    string `json:"id"`
 				Class string `json:"class"`
 				Of    string `json:"of"`
@@ -127,8 +129,13 @@ func (v *babysitView) text(n int) string {
 		switch {
 		case r.Assessor:
 			fmt.Fprintf(&s, " (assessor, %s)", r.Model)
+		case r.Strong:
+			fmt.Fprintf(&s, " (strong, %s)", r.Model)
 		case r.Model != "":
 			fmt.Fprintf(&s, " (%s)", r.Model)
+		}
+		if r.EscalatedReason != "" {
+			fmt.Fprintf(&s, " [temp escalation: %s]", r.EscalatedReason)
 		}
 		if r.Why != "" {
 			fmt.Fprintf(&s, " (%s)", r.Why)

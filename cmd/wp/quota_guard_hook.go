@@ -17,15 +17,17 @@ import (
 
 // guardPolicyCopy is the server's GuardPolicy.
 type guardPolicyCopy struct {
-	ChurnUSD   float64           `json:"churn_usd"`
-	SessionUSD float64           `json:"session_usd"`
-	Hours      float64           `json:"hours"`
-	IdleHours  float64           `json:"idle_hours"`
-	ModelUSD   float64           `json:"model_usd"`
-	Models     []string          `json:"models,omitempty"`
-	BurstUSD   float64           `json:"burst_usd"`
-	Pace       bool              `json:"pace"`
-	From       map[string]string `json:"from,omitempty"`
+	ChurnUSD          float64           `json:"churn_usd"`
+	SessionUSD        float64           `json:"session_usd"`
+	Hours             float64           `json:"hours"`
+	IdleHours         float64           `json:"idle_hours"`
+	ModelUSD          float64           `json:"model_usd"`
+	Models            []string          `json:"models,omitempty"`
+	TempAllowedModels []string          `json:"temp_allowed_models,omitempty"`
+	TempAllowedUntil  *time.Time        `json:"temp_allowed_until,omitempty"`
+	BurstUSD          float64           `json:"burst_usd"`
+	Pace              bool              `json:"pace"`
+	From              map[string]string `json:"from,omitempty"`
 }
 
 // guardDefaults is the policy before the server has sent one: the server's
@@ -161,15 +163,16 @@ func guardProgress(in *hookEventInput) bool {
 
 // guardLook is what the burn hook knows at a tool call.
 type guardLook struct {
-	now      time.Time
-	cost     float64
-	auto     bool
-	model    string
-	progress bool
-	policy   *guardPolicyCopy
-	hold     *guardHoldCopy
-	prices   []burnPrice
-	task     string
+	now       time.Time
+	cost      float64
+	auto      bool
+	runnerJob bool
+	model     string
+	progress  bool
+	policy    *guardPolicyCopy
+	hold      *guardHoldCopy
+	prices    []burnPrice
+	task      string
 }
 
 // guardRuleText says where a line came from.
@@ -198,7 +201,7 @@ func (g *guardLocal) decide(l guardLook) (text, stop string, trip *guardTrip) {
 	delta := max(0, l.cost-g.LastCost)
 	g.LastCost = l.cost
 	if g.Stopped != "" {
-		if g.stopStands(l.policy, l.hold, l.now, l.cost) {
+		if g.stopStandsFor(l.policy, l.hold, l.now, l.cost, l.runnerJob) {
 			return "", "Quota guard: this session was stopped (" + g.Stopped + ") and stays stopped." + guardStopTail, nil
 		}
 		g.Stopped, g.StopModel = "", ""
@@ -238,7 +241,7 @@ func (g *guardLocal) decide(l guardLook) (text, stop string, trip *guardTrip) {
 				h, p.Hours, guardFrom(p, "hours"), l.handOff(), 1.5*p.Hours),
 			fmt.Sprintf("Quota guard stopped this session: automation drove it for %.0f hours, 1.5 times the %.0f-hour line (%s).", h, p.Hours, guardFrom(p, "hours"))})
 	}
-	if guardUnusualModel(l.model, p.Models, l.prices) {
+	if guardUnusualModel(l.model, p.Models, l.prices) && !guardTempModelAllowed(l.model, l.now, l.runnerJob, p) {
 		g.ModelCost += delta
 	}
 	if p.ModelUSD > 0 && g.ModelCost > 0 {
@@ -287,6 +290,10 @@ func (g *guardLocal) decide(l guardLook) (text, stop string, trip *guardTrip) {
 // who turned the guard off, lifted the hold, or raised or turned off the
 // rule's line has let the session go on.
 func (g *guardLocal) stopStands(p *guardPolicyCopy, hold *guardHoldCopy, now time.Time, cost float64) bool {
+	return g.stopStandsFor(p, hold, now, cost, inRunnerJob())
+}
+
+func (g *guardLocal) stopStandsFor(p *guardPolicyCopy, hold *guardHoldCopy, now time.Time, cost float64, runnerJob bool) bool {
 	if p == nil || g.Stopped == "" {
 		return false
 	}
@@ -298,7 +305,7 @@ func (g *guardLocal) stopStands(p *guardPolicyCopy, hold *guardHoldCopy, now tim
 	case "hours":
 		return p.Hours > 0 && now.Sub(g.AutoAt).Hours() >= 1.5*p.Hours
 	case "model":
-		return p.ModelUSD > 0 && g.ModelCost >= 3*p.ModelUSD && !slices.Contains(p.Models, g.StopModel)
+		return p.ModelUSD > 0 && g.ModelCost >= 3*p.ModelUSD && !slices.Contains(p.Models, g.StopModel) && !guardTempModelAllowed(g.StopModel, now, runnerJob, p)
 	case "hold":
 		return hold != nil
 	case "idle":
@@ -354,6 +361,21 @@ func guardUnusualModel(model string, usual []string, prices []burnPrice) bool {
 	}
 	p, known := burnPriceKnown(prices, model)
 	return known && p.Output > top
+}
+
+// guardTempModelAllowed reports whether model is authorized for a runner job
+// under a time-bounded temporary escalation window (WP-2405). Non-runner
+// sessions, unrelated models, and expired windows return false.
+func guardTempModelAllowed(model string, now time.Time, runnerJob bool, p *guardPolicyCopy) bool {
+	if !runnerJob || model == "" || p == nil || p.TempAllowedUntil == nil || !now.Before(*p.TempAllowedUntil) {
+		return false
+	}
+	for _, a := range p.TempAllowedModels {
+		if a != "" && (strings.HasPrefix(model, a) || strings.HasPrefix(a, model)) {
+			return true
+		}
+	}
+	return false
 }
 
 // maxGuardCrons bounds the per-session scheduled-prompt list in burn state
@@ -472,7 +494,7 @@ func (c *cli) guardBurn(in *hookEventInput, st *burnState, prices []burnPrice) (
 	if len(keys) > 0 {
 		task = keys[0]
 	}
-	text, stop, trip := st.Guard.decide(guardLook{now: now, cost: t.Cost, auto: auto, model: model, progress: guardProgress(in),
+	text, stop, trip := st.Guard.decide(guardLook{now: now, cost: t.Cost, auto: auto, runnerJob: inRunnerJob(), model: model, progress: guardProgress(in),
 		policy: policy, hold: hold, prices: prices, task: task})
 	if trip != nil {
 		trip.Session = in.SessionID

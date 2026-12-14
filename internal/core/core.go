@@ -70,6 +70,10 @@ type Config struct {
 	// (WAYPOINT_DECIDE_URL) for Stage-1 behavioral alignment screening (WP-2277).
 	// DecideToken, when set, is sent as a bearer token (WAYPOINT_DECIDE_TOKEN).
 	DecideURL, DecideToken string
+	// FableEscalateUntil overrides the expiry of the temporary Fable escalation
+	// window for complex Claude runner jobs (WAYPOINT_FABLE_ESCALATE_UNTIL,
+	// WP-2405). Empty defaults to 2027-01-14T18:00:00Z; "off" disables it.
+	FableEscalateUntil string
 }
 
 // emailService is the email domain's operations; Service embeds it, so their

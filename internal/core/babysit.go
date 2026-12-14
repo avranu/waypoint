@@ -156,10 +156,12 @@ type BabysitRound struct {
 	// answer ended with for a person. Parked says why Waypoint took the pull
 	// request out of the merge line after this round to ask its owner, on the
 	// head ParkSHA; Reply is their answer, which the next round is told.
-	Assessor bool   `json:"assessor,omitempty"`
-	Effort   string `json:"effort,omitempty"`
-	Question string `json:"question,omitempty"`
-	Parked   string `json:"parked,omitempty"`
+	Assessor        bool   `json:"assessor,omitempty"`
+	Strong          bool   `json:"strong,omitempty"`
+	EscalatedReason string `json:"escalated_reason,omitempty"`
+	Effort          string `json:"effort,omitempty"`
+	Question        string `json:"question,omitempty"`
+	Parked          string `json:"parked,omitempty"`
 	// ParkedOn are the review comments its park's question is about.
 	ParkedOn []string `json:"parked_on,omitempty"`
 	// ParkNamed are the comments and audit findings its park's reason names
@@ -2480,10 +2482,16 @@ func (s *Service) waitForCancelled(ctx context.Context, b *Babysit, pr *PullRequ
 	s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("every failed check was cancelled (%s); Waypoint re-ran %d job%s (%d of %d)", what, n, plural(n), st.n, cancelledReruns))
 }
 
+// isStrongRound reports whether r ran on the strong rung, whether recorded via
+// Strong or via an older escalated model string (opus or temporary fable).
+func isStrongRound(r BabysitRound) bool {
+	return r.Strong || (!r.Assessor && (r.Model == escalateModel || r.Model == tempFableModel))
+}
+
 // strongerTried: a round on the stronger model already dealt with the check.
 func strongerTried(b *Babysit, check string) bool {
 	return slices.ContainsFunc(b.Rounds, func(r BabysitRound) bool {
-		return r.Model == escalateModel && slices.Contains(r.Checks, check)
+		return isStrongRound(r) && slices.Contains(r.Checks, check)
 	})
 }
 
@@ -2708,6 +2716,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	}
 	protectGlobs, _ := babysitProtectPaths(pr)
 	commit := fmt.Sprintf("Deal with review comments, audit findings and checks (babysitting round %d)", n)
+	cli := "claude"
 	var prompt string
 	switch plan.rung {
 	case rungAssessor:
@@ -2716,13 +2725,21 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		prompt = s.assessorPrompt(ctx, b, pr, round, packet, plan.why)
 		commit = fmt.Sprintf("Assess and fix what the babysitting rounds left (round %d)", n)
 	case rungStrong:
-		model, round.Model = escalateModel, escalateModel
+		model, round.Strong, round.Model = escalateModel, true, escalateModel
 		prompt = babysitPrompt(pr, b, round, packet, plan.prev)
 	default:
 		prompt = babysitPrompt(pr, b, round, packet, nil)
 	}
-	in := AgentJob{CLI: "claude", Model: model, Effort: effort, Prompt: prompt, Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef,
+	var esc *fableEscalation
+	if nextModel, e := s.tempFableForBabysit(cli, plan.rung, b.Model, model); e != nil {
+		model, round.Model, round.EscalatedReason, esc = nextModel, nextModel, e.Reason, e
+	}
+	in := AgentJob{CLI: cli, Model: model, Effort: effort, Prompt: prompt, Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef,
 		Push: true, Permission: AgentEditRun, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, WorkTimeout: timeout, KeepOnTimeout: true}
+	if esc != nil {
+		in.EscalatedFrom, in.EscalatedReason = esc.BaseModel, esc.Reason
+		s.logFableEscalation("babysit", esc, "babysit", b.ID, "pr", pr.Number, "round", n)
+	}
 	raw, _ := json.Marshal(in)
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
 	if err != nil {

@@ -192,6 +192,12 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		if !slices.Contains(sessionEfforts, in.Effort) {
 			return n, "", nil, invalid("effort must be one of %s", strings.Join(sessionEfforts[1:], ", "))
 		}
+		if len(in.EscalatedFrom) > 100 || strings.ContainsFunc(in.EscalatedFrom, unicode.IsControl) {
+			return n, "", nil, invalid("escalated_from is invalid")
+		}
+		if len(in.EscalatedReason) > 200 || strings.ContainsFunc(in.EscalatedReason, unicode.IsControl) {
+			return n, "", nil, invalid("escalated_reason is invalid")
+		}
 		if in.JSONSchema != "" && (len(in.JSONSchema) > 64<<10 || !json.Valid([]byte(in.JSONSchema))) {
 			return n, "", nil, invalid("json_schema must be JSON, up to 64 KB")
 		}
@@ -657,6 +663,15 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 	if needs.kind == JobAudit && needs.cli == GatewayCLI {
 		if input, err = s.withGatewayLimits(ctx, input); err != nil {
 			return nil, err
+		}
+	}
+	// Temporary escalation metadata is Waypoint's to write, never a user's or
+	// manual caller's, so untrusted callers cannot spoof quota-guard exemptions.
+	if (in.Kind == JobAgent || in.Kind == JobReview || in.Kind == JobAudit) && (a.User != nil && a.User.ID != 0 || a.IsAgent() || a.Automation != nil) {
+		var aj AgentJob
+		if json.Unmarshal(input, &aj) == nil && (aj.EscalatedFrom != "" || aj.EscalatedReason != "") {
+			aj.EscalatedFrom, aj.EscalatedReason = "", ""
+			input, _ = json.Marshal(aj)
 		}
 	}
 	if needs.patch && (a.User == nil || a.User.ID != 0 || a.IsAgent() || a.Automation != nil || in.Source != babysitHeldSource) {

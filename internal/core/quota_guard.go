@@ -637,14 +637,14 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 	}
 	// jobOf is the job a session's hour is counted under: the last of its
 	// jobs started by the end of that hour, else its first.
-	jobOf := func(list []guardJob, hour int64) int64 {
-		id := list[0].id
+	jobOf := func(list []guardJob, hour int64) guardJob {
+		chosen := list[0]
 		for _, j := range list {
 			if j.start < hour+time.Hour.Milliseconds() {
-				id = j.id
+				chosen = j
 			}
 		}
-		return id
+		return chosen
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT hour, machine, session, model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
 		FROM usage_hours WHERE user_id = ? AND hour >= ? AND hour < ? GROUP BY hour, machine, session, model`, uid, first, before)
@@ -675,7 +675,7 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 		}
 		get(hour).cost += cost
 		if list, ok := bySess[session]; ok {
-			id := jobOf(list, hour)
+			job := jobOf(list, hour)
 			// A runner job's session reports its hours like any other, and
 			// the job's own cost_usd is the same dollars: count them once,
 			// here, as the job's, and leave the session out of the CLI part
@@ -683,13 +683,18 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			g := get(hour)
 			g.auto += cost
 			g.jobs += cost
-			key := fmt.Sprintf("job:%d", id)
+			key := fmt.Sprintf("job:%d", job.id)
 			g.sources[key] += cost
 			if hour >= from && hour < to {
 				// Inside the window it is also a session and a model of
 				// automation's, as the CLI sessions below are (guardBaseline
-				// reads both).
-				g.models[model] += cost
+				// reads both). Temporarily escalated runner jobs (WP-2405)
+				// keep their dollar spend in g.auto/g.sources but do not
+				// teach the 28-day baseline to treat the escalated model as
+				// usual after the temporary window expires.
+				if !job.escalated {
+					g.models[model] += cost
+				}
 				if g.jobSessions == nil {
 					g.jobSessions = map[string]bool{}
 				}
@@ -756,11 +761,12 @@ type guardJob struct {
 	id, start, end int64
 	cost           float64
 	session        string // the CLI session id the runner recorded in the result; "" on older jobs
+	escalated      bool   // temporary model escalation (WP-2405): keep cost, don't pollute baseline models
 }
 
 // guardJobs is the automation's claude runner jobs that overlap [first, before).
 func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]guardJob, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, started_at, finished_at, coalesce(json_extract(result, '$.tokens.cost_usd'), 0), coalesce(json_extract(result, '$.session_id'), '') FROM runner_jobs
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, started_at, finished_at, coalesce(json_extract(result, '$.tokens.cost_usd'), 0), coalesce(json_extract(result, '$.session_id'), ''), coalesce(json_extract(input, '$.escalated_reason'), '') != '' FROM runner_jobs
 		WHERE owner_id = ? AND cli = 'claude' AND kind IN (?,?,?) AND source != 'manual'
 		AND started_at IS NOT NULL AND finished_at IS NOT NULL AND started_at < ? AND finished_at >= ?`,
 		uid, JobAgent, JobReview, JobAudit, before, first)
@@ -771,7 +777,7 @@ func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]gu
 	var out []guardJob
 	for rows.Next() {
 		var j guardJob
-		if err := rows.Scan(&j.id, &j.start, &j.end, &j.cost, &j.session); err != nil {
+		if err := rows.Scan(&j.id, &j.start, &j.end, &j.cost, &j.session, &j.escalated); err != nil {
 			return nil, err
 		}
 		out = append(out, j)

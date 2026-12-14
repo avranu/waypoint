@@ -65,6 +65,9 @@ func guardLiveText(l *guardLiveReport, now time.Time) string {
 	if len(p.Models) > 0 {
 		models = "spend on a model priced above " + strings.Join(p.Models, ", ")
 	}
+	if p.TempAllowedUntil != nil && p.TempAllowedUntil.After(now) && len(p.TempAllowedModels) > 0 {
+		models += fmt.Sprintf(" (temp runner escalation: %s until %s UTC)", strings.Join(p.TempAllowedModels, ", "), p.TempAllowedUntil.UTC().Format("2006-01-02 15:04"))
+	}
 	pace := "off"
 	if p.Pace {
 		pace = "on"

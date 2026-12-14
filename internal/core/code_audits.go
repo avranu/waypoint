@@ -1151,7 +1151,12 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				}
 			}
 		}
+		m, esc := s.tempFableForAudit(a, m)
 		in := auditJob(a, repo, m)
+		if esc != nil {
+			in.EscalatedFrom, in.EscalatedReason = esc.BaseModel, esc.Reason
+			s.logFableEscalation("audit", esc, "audit", a.ID, "purpose", a.Purpose, "weakest", a.Weakest, "retries", a.Retries)
+		}
 		timeout := auditTimeout + a.Helpers.extraTimeout()
 		if m.CLI == GatewayCLI {
 			if outcome, why := s.gatewaySkip(ctx, a, m); why != "" {
@@ -1455,6 +1460,16 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 	m := AgentModel{}
 	if a.Slot < len(a.chain) {
 		m = a.chain[a.Slot]
+	}
+	if m.CLI == "claude" {
+		if jm := strings.TrimSpace(anyString(j.Result["model"])); jm != "" {
+			m.Model = jm
+		} else {
+			var inputModel string
+			if s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(input, '$.model'), '') FROM runner_jobs WHERE id = ?`, jobID).Scan(&inputModel) == nil && inputModel != "" {
+				m.Model = inputModel
+			}
+		}
 	}
 	att := AuditAttempt{Model: auditModelName(m), Job: jobID, Round: a.Retries, At: s.nowMS(), QueuedAt: j.CreatedAt, TakenAt: j.StartedAt}
 	if m.CLI == GatewayCLI {
