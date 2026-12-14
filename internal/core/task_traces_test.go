@@ -115,7 +115,8 @@ func TestTaskTracesIngest(t *testing.T) {
 // An upload is all or nothing: the client advances its offsets only after a
 // successful POST and its chunk ids hash the byte range, so a failure late in
 // the upload must leave nothing behind. Otherwise a retry over a grown range
-// counts the early rows twice and their traces never land (WP-2401).
+// counts the early rows twice and their traces never land. Shortening the
+// writer's hold by committing an upload in batches breaks this.
 func TestIngestUsageUploadIsAtomic(t *testing.T) {
 	e := newAnalyticsEnv(t)
 	p := e.project(e.admin, "Web", "")
