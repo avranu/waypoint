@@ -2381,6 +2381,32 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 				t.Fatalf("explicit bar above Sonnet on retry 1 must not downgrade to claude/sonnet: status=%s models=%v", got.Status, got.Models)
 			}
 		})
+
+		t.Run("retry 1 with no runnable gateway runner does not waive in advanceAuditNow", func(t *testing.T) {
+			ae, box := setup(t, "cursor", "claude")
+			a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+				Project:     ae.p.Key,
+				authorModel: "claude-opus-5-5",
+				weakest:     reviewFloorBar,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": "rate_limit"}, "HTTP 429: rate limited")
+			ae.work()
+			// Remove FeatureGatewayAudit from the runner before retry 1 so advanceAuditNow
+			// reaches its trailing tryLocalAuditFallback without running a gateway attempt.
+			if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE runners SET features = '["confine","audit"]' WHERE id = ?`, box.ID); err != nil {
+				t.Fatal(err)
+			}
+			ae.setClock(ae.clockNow().Add(auditRetryStep + time.Minute))
+			ae.runnerSeen(box, true)
+			ae.s.CheckAudits(ae.ctx)
+			noMoreJobs(ae, box)
+			if got := ae.audit(a.ID); got.Status != AuditFailed || slices.Contains(got.Models, "claude/sonnet") {
+				t.Fatalf("advanceAuditNow on retry 1 without a gateway failure must not waive same-family exclusion: status=%s models=%v attempts=%+v", got.Status, got.Models, got.Attempts)
+			}
+		})
 	})
 }
 

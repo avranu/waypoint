@@ -1303,11 +1303,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		s.failAudit(ctx, a, "no model of the chain could be started: its chain names none left to try")
 		return
 	}
-	var waiverReason string
-	if a.Retries > 0 && roundOfKey(a.requestKey) == 0 && sonnetMeetsBar(a.Weakest) {
-		waiverReason = "cross-family retries failed"
-	}
-	if s.tryLocalAuditFallback(ctx, a, repo, waiverReason) {
+	if s.tryLocalAuditFallback(ctx, a, repo, "") {
 		return
 	}
 	last := a.Attempts[len(a.Attempts)-1].Error
