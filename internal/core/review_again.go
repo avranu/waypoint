@@ -1898,7 +1898,19 @@ func (s *Service) prQuotaSkipArmHold(ctx context.Context, prID int64) (held bool
 			AND NOT EXISTS (SELECT 1 FROM code_audits a
 				WHERE a.pr_id = p.id AND a.status = ? AND lower(a.ref) = lower(p.head_sha)
 					AND a.created_at >= e.created_at)
-		ORDER BY e.id DESC LIMIT 1`, prID, QuotaStrategySkipped, AuditDone).Scan(&roundID)
+			AND NOT EXISTS (SELECT 1 FROM work_log w
+				JOIN code_audits a ON (a.id = w.audit_id OR a.request_key = 'review-round:' || w.id || ':sonnet')
+				WHERE w.kind = 'review' AND w.state = 'done'
+					AND w.id > coalesce(e.round_id, 0)
+					AND w.audit_note NOT LIKE ?
+					AND w.before_pr != '' AND json_valid(w.before_pr)
+					AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(p.repo)
+					AND coalesce(json_extract(w.before_pr, '$.branch'), '') = p.head_ref
+					AND a.status = ? AND coalesce(a.commit_count, -1) != 0
+					AND a.created_at >= e.created_at
+					AND (lower(a.to_sha) = lower(p.head_sha)
+						OR (a.to_sha = '' AND lower(coalesce(json_extract(w.before_pr, '$.head_sha'), '')) = lower(p.head_sha))))
+		ORDER BY e.id DESC LIMIT 1`, prID, QuotaStrategySkipped, AuditDone, "%"+quotaSkippedNote+"%", AuditDone).Scan(&roundID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, 0, nil
 	}

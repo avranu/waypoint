@@ -357,10 +357,18 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
 
 	// A sibling is beside the round's own audit, never its last resort, so
-	// it draws on no paused Claude pool (claudeGate.beside).
+	// it draws on no paused or near-exhaustion Claude pool (claudeGate.beside, WP-2393).
 	gate := s.claudeGateFor(ctx, st)
+	lowQuota, lerr := s.lowQuotaSkipOn(ctx, st, review, b)
+	if lerr != nil {
+		s.log.WarnContext(ctx, "review council: check low Claude quota", "round", review.id, "err", lerr)
+	}
 	filterCouncilChain := func(chain []AgentModel) ([]AgentModel, bool) {
-		chain = gate.beside(chain)
+		if lowQuota {
+			chain = withoutClaudeModels(chain)
+		} else {
+			chain = gate.beside(chain)
+		}
 		if len(chain) == 0 {
 			return nil, false
 		}
@@ -515,6 +523,10 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 	}
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
 	gate := s.claudeGateFor(ctx, st)
+	lowQuota, lerr := s.lowQuotaSkipOn(ctx, st, review, b)
+	if lerr != nil {
+		s.log.WarnContext(ctx, "review council: check low Claude quota for missing families", "round", review.id, "err", lerr)
+	}
 
 	var out []missingCouncilFamily
 	for _, rawFam := range mm.Families {
@@ -528,7 +540,12 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 			continue
 		}
 		rawChain, usesGW := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
-		chain := gate.beside(rawChain)
+		var chain []AgentModel
+		if lowQuota {
+			chain = withoutClaudeModels(rawChain)
+		} else {
+			chain = gate.beside(rawChain)
+		}
 		claudeFiltered := len(rawChain) > 0 && len(chain) == 0
 		if len(chain) != len(rawChain) {
 			usesGW = len(chain) > 0 && chain[0].CLI == GatewayCLI
@@ -536,7 +553,7 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 		var reason string
 		switch {
 		case claudeFiltered:
-			reason = fmt.Sprintf("%s council audit skipped: claude quota paused (%s)", fam, gate.why)
+			reason = fmt.Sprintf("%s council audit skipped: claude quota low/paused (%s)", fam, cmp(gate.why, "near exhaustion"))
 		case len(chain) == 0:
 			reason = fmt.Sprintf("%s council audit skipped: no runnable model target", fam)
 		case usesGW:

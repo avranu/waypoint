@@ -660,6 +660,17 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	if sh.quotaSkipped, sh.retroKey, sh.quotaTrigger, err = s.roundQuotaSkipInfo(ctx, r.id); err != nil {
 		return true, err
 	}
+	// Defense-in-depth (WP-2393): never open a brand-new unreviewed pull
+	// request for a low-quota skipped/unreviewed round. If no PR is open on
+	// the branch yet, stop the ship cleanly without creating a PR.
+	if (sh.quotaSkipped || bp.QuotaUnreviewed != "") && s.openPROfBranch(ctx, bp) == 0 {
+		why := cmp(bp.QuotaUnreviewed, "pre-PR adversarial review was deferred for low Claude quota")
+		body := fmt.Sprintf("Waypoint did not open a pull request for pushed branch %s because %s.", cmp(bp.Branch, r.label()), why)
+		if sh.retroKey != "" {
+			body += fmt.Sprintf(" Follow-up task %s will resume review and ship once quota resets.", sh.retroKey)
+		}
+		return true, s.stopShipWith(ctx, r, in, body, "review deferred for low Claude quota", why)
+	}
 	in2 := OpenPRInput{
 		Project: bp.Project, Repo: bp.Repo, Head: bp.Branch, Base: base, StackedOn: stackedOn,
 		HeadSHA: headSHA, HeadTime: headTime, Message: msgPtr, Summary: sumPtr,
@@ -1153,7 +1164,7 @@ func heldOwed(ctx context.Context, q queryer, roundID int64) (string, error) {
 		WHERE w.id = ? AND w.before_pr != ''
 		  AND ((w.issue_id IS NOT NULL AND w.run_id IS NOT NULL AND r.ended_at IS NULL AND i.resolved_at IS NULL
 		        AND NOT EXISTS (SELECT 1 FROM external_links l WHERE l.issue_id = w.issue_id AND l.kind = 'pull'))
-		       OR (w.issue_id IS NULL AND w.run_id IS NULL AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+		       OR (w.issue_id IS NULL AND w.run_id IS NULL AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0 AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
 		        AND NOT EXISTS (SELECT 1 FROM pull_requests pr WHERE pr.repo = json_extract(w.before_pr, '$.repo') COLLATE NOCASE
 		            AND pr.head_ref = `+roundBranchSQL("w")+` AND pr.state IN ('open', 'draft'))))`, roundID).Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
