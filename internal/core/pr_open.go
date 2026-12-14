@@ -710,7 +710,10 @@ func (s *Service) unreviewedRelease(ctx context.Context, in OpenPRInput, repo st
 }
 
 // recordOpened stores a pull request just opened and remembers an agent as
-// its author. unarmed keeps Merge automatically off it.
+// its author. One adopted (found already open on the forge) may be a person's,
+// so naming its agent is audited as pr.adopt, never pr.open: agent supersede
+// trusts the one and distrusts the other (agentOpenRecord). unarmed keeps
+// Merge automatically off it.
 func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int64, f *Forge, repo string, fp *ForgePR, adopted bool, stackedOn int, unarmed bool) (int64, error) {
 	pr, err := s.recordPR(ctx, f, repo, fp, true)
 	if err != nil {
@@ -735,10 +738,19 @@ func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int6
 			}
 		}
 		err = s.write(ctx, actor, func(t *tx) error {
-			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET agent = ? WHERE id = ? AND agent = ''`, agent, pr.ID); err != nil {
+			res, err := t.ExecContext(ctx, `UPDATE pull_requests SET agent = ? WHERE id = ? AND agent = ''`, agent, pr.ID)
+			if err != nil {
 				return err
 			}
-			t.audit(AuditEntry{Action: "pr.open", Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
+			action := "pr.open"
+			if adopted {
+				// One its description already named is left as it was.
+				if n, err := res.RowsAffected(); err != nil || n == 0 {
+					return err
+				}
+				action, detail = "pr.adopt", "found already open: “"+excerpt(pr.Title, 120)+"”"
+			}
+			t.audit(AuditEntry{Action: action, Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
 				Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: pr.URL, Detail: detail, About: agent})
 			return nil
 		})

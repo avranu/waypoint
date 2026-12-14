@@ -228,7 +228,7 @@ func TestResumeBabysitsPreservesPendingHeldApprovalAndHonorsPushIt(t *testing.T)
 	be, pr, job := protHeldEnv(t)
 	be.exec(fmt.Sprintf(`UPDATE pull_requests SET armed_at = %d, armed_by = %d, armed_style = 'merge' WHERE id = %d`,
 		be.s.nowMS(), be.admin.User.ID, pr.ID))
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It changes CI timeout."}`
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
 	be.finishHeld(job, protHeldCI, false)
 
 	if h := be.heldOf(); h == nil || h.State != heldAsked {
@@ -271,7 +271,7 @@ func TestResumeBabysitsPreservesPendingHeldApprovalAndHonorsPushIt(t *testing.T)
 func TestHeldApprovalStillAppliesWhenOldBabysitWasEndedByRestartResume(t *testing.T) {
 	t.Run("orphaned by restart resume", func(t *testing.T) {
 		be, pr, job := protHeldEnv(t)
-		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It changes CI timeout."}`
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
 		be.finishHeld(job, protHeldCI, false)
 
 		// Simulate the pre-fix state where ResumeBabysits ended the old babysit.
@@ -314,7 +314,7 @@ func TestHeldApprovalStillAppliesWhenOldBabysitWasEndedByRestartResume(t *testin
 
 	t.Run("stopped by person is not applied", func(t *testing.T) {
 		be, pr, job := protHeldEnv(t)
-		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It changes CI timeout."}`
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
 		be.finishHeld(job, protHeldCI, false)
 
 		oldID := be.babysit().ID
@@ -348,7 +348,7 @@ func TestHeldApprovalStillAppliesWhenOldBabysitWasEndedByRestartResume(t *testin
 
 	t.Run("newer babysit stopped by person blocks orphaned approval", func(t *testing.T) {
 		be, pr, job := protHeldEnv(t)
-		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It changes CI timeout."}`
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
 		be.finishHeld(job, protHeldCI, false)
 
 		oldID := be.babysit().ID
@@ -378,7 +378,7 @@ func TestHeldApprovalStillAppliesWhenOldBabysitWasEndedByRestartResume(t *testin
 
 	t.Run("moved head skips orphaned approval", func(t *testing.T) {
 		be, pr, job := protHeldEnv(t)
-		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It changes CI timeout."}`
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
 		be.finishHeld(job, protHeldCI, false)
 
 		oldID := be.babysit().ID
@@ -1054,7 +1054,7 @@ func TestHeldEditPushAndApplyingHeadHandling(t *testing.T) {
 		be, pr, job := protHeldEnv(t)
 		be.exec(fmt.Sprintf(`UPDATE pull_requests SET armed_at = %d, armed_by = %d, armed_style = 'merge' WHERE id = %d`,
 			be.s.nowMS(), be.admin.User.ID, pr.ID))
-		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "Changes CI."}`
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
 		// finishHeld sets Pushed=true, PushSHA="abc1234", and Held=heldAsked on r.SHA="7777777aaaa".
 		be.finishHeld(job, protHeldCI, false)
 
@@ -1079,7 +1079,7 @@ func TestHeldEditPushAndApplyingHeadHandling(t *testing.T) {
 
 	t.Run("applying held edit blocks new round after head moves", func(t *testing.T) {
 		be, _, job := protHeldEnv(t)
-		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": false, "reason": "Safe cleanup."}`
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldSays(heldAllow, false, true, true, "Safe cleanup.")
 		be.finishHeld(job, protHeldCI, false)
 		if h := be.heldOf(); h == nil || h.State != heldApplying {
 			t.Fatalf("expected heldApplying, got %+v", h)
@@ -1133,7 +1133,7 @@ func TestLostDeclinedOrDismissedHeldRequestRecoversOnStep(t *testing.T) {
 		be, pr, job := protHeldEnv(t)
 		be.exec(fmt.Sprintf(`UPDATE pull_requests SET armed_at = %d, armed_by = %d, armed_style = 'merge' WHERE id = %d`,
 			be.s.nowMS(), be.admin.User.ID, pr.ID))
-		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "Changes CI."}`
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
 		be.finishHeld(job, protHeldCI, true)
 		if h := be.heldOf(); h == nil || h.State != heldAsked {
 			t.Fatalf("expected heldAsked, got %+v", h)
@@ -1156,7 +1156,7 @@ func TestLostDeclinedOrDismissedHeldRequestRecoversOnStep(t *testing.T) {
 		be, pr, job := protHeldEnv(t)
 		be.exec(fmt.Sprintf(`UPDATE pull_requests SET armed_at = %d, armed_by = %d, armed_style = 'merge' WHERE id = %d`,
 			be.s.nowMS(), be.admin.User.ID, pr.ID))
-		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "Changes CI."}`
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
 		be.finishHeld(job, protHeldCI, true)
 
 		old := be.babysit()

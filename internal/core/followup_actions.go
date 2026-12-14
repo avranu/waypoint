@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -240,13 +241,42 @@ func runTellAgent(c *StepCtx) error {
 }
 
 // tellBySocket hands a message to the person's runner on the session's
-// machine. A message it couldn't post goes back in the queue.
+// machine (via Claude inbox socket, T3 thread send, or standalone tmux pane).
+// A message it couldn't post goes back in the queue.
 func (c *StepCtx) tellBySocket(x *AgentSession, m *SessionMessage) error {
+	t3Thread := cleanT3ThreadID(x.T3ThreadID)
+	tmuxPane := cleanTmuxPane(x.TmuxPane)
+	isNonClaude := cliPolledSession(x)
+	if isNonClaude && t3Thread == "" && tmuxPane == "" {
+		return nil
+	}
+	if isNonClaude && t3Thread == "" && tmuxPane != "" {
+		// Standalone tmux typing must not paste over a busy agent or user
+		// input, and requires a valid cwd so the runner can verify the pane
+		// still hosts this session's directory (WP-2361). x.State is already
+		// the effective state (scanSession): a stored-idle session last seen
+		// past sessionEndedAfter reads ended here, and is left alone.
+		if x.State != SessionIdle {
+			return nil
+		}
+		if _, ok := cleanDir(x.Cwd); !ok {
+			return nil
+		}
+	}
 	if m.State == MessageQueued {
 		owner := automationRunnerOwner(c.Automation)
 		r := c.S.runnerOnMachine(c.Ctx, owner, x.Machine)
 		if r == nil || !r.Online {
 			return nil
+		}
+		if isNonClaude {
+			need := FeatureTmuxMessage
+			if t3Thread != "" {
+				need = FeatureT3Message
+			}
+			if !slices.Contains(r.Features, need) {
+				return nil
+			}
 		}
 		res, err := c.S.db.W.ExecContext(c.Ctx, `UPDATE session_messages SET state = 'sending' WHERE id = ? AND state = 'queued'`, m.ID)
 		if err != nil {
@@ -271,7 +301,21 @@ func (c *StepCtx) tellBySocket(x *AgentSession, m *SessionMessage) error {
 		return unqueue("no runner on " + x.Machine)
 	}
 	fromPerson := messageFromPerson(m)
-	raw, _ := json.Marshal(MessageJob{CLIID: x.CLIID, Body: MessagesText([]*SessionMessage{m}), FromPerson: fromPerson})
+	msgJob := MessageJob{
+		CLIID:      x.CLIID,
+		CLI:        x.CLI,
+		Body:       MessagesText([]*SessionMessage{m}),
+		FromPerson: fromPerson,
+		T3ThreadID: t3Thread,
+	}
+	if isNonClaude && t3Thread == "" && tmuxPane != "" {
+		msgJob.TmuxPane = tmuxPane
+		msgJob.Type = true
+		if d, ok := cleanDir(x.Cwd); ok {
+			msgJob.Cwd = d
+		}
+	}
+	raw, _ := json.Marshal(msgJob)
 	markPosted(c.Ctx, c.S, x.ID)
 	job, err := c.RunnerJob(1, RunnerJobInput{Kind: JobMessage, RunnerID: r.ID, Input: raw})
 	if err != nil {
@@ -284,12 +328,21 @@ func (c *StepCtx) tellBySocket(x *AgentSession, m *SessionMessage) error {
 	if job.State != "done" {
 		return unqueue(cmp(cmp(job.Error, excerpt(tailOutput(job), 200)), job.State))
 	}
+	via := "socket"
+	if job.Result != nil {
+		if del, ok := job.Result["delivered"].(bool); ok && !del {
+			return unqueue("the runner held the message")
+		}
+		if v, ok := job.Result["via"].(string); ok && (v == "t3" || v == "tmux" || v == "socket") {
+			via = v
+		}
+	}
 	var posted int64
 	if err := c.S.db.R.QueryRowContext(c.Ctx, `SELECT coalesce(started_at, created_at) FROM runner_jobs WHERE id = ?`, job.ID).Scan(&posted); err != nil {
 		return err
 	}
 	return c.S.write(c.Ctx, SystemActor(), func(t *tx) error {
-		res, err := t.ExecContext(c.Ctx, `UPDATE session_messages SET state = 'delivered', via = 'socket', delivered_at = ? WHERE id = ? AND state = 'sending'`, posted, m.ID)
+		res, err := t.ExecContext(c.Ctx, `UPDATE session_messages SET state = 'delivered', via = ?, delivered_at = ? WHERE id = ? AND state = 'sending'`, via, posted, m.ID)
 		if err != nil {
 			return err
 		}
@@ -298,7 +351,7 @@ func (c *StepCtx) tellBySocket(x *AgentSession, m *SessionMessage) error {
 				WHERE id = ? AND (finished_at IS NULL OR finished_at < ?)`, x.ID, posted); err != nil {
 				return err
 			}
-			t.emit(sessionEvent(EvSessionMessage, x, map[string]any{"message": m.ID, "via": "socket"}))
+			t.emit(sessionEvent(EvSessionMessage, x, map[string]any{"message": m.ID, "via": via}))
 		}
 		return nil
 	})

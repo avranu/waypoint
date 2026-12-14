@@ -990,9 +990,10 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 // of urgent pull requests and urgent pre-PR tasks/branches (WP-686, WP-2287),
 // then the rounds at the front of a merge line, which claimRunnerJob takes by
 // frontRounds, not from this list (WP-1618, WP-ADR149), every non-audit kind,
-// then non-urgent audits of pull requests, then the other audits. Each lists
-// its jobs oldest first; the parameters are the owner, the runner, JobAudit,
-// auditSource, the id to start after and a page size.
+// non-urgent audits of armed open/draft pull requests (WP-2349), then
+// non-urgent audits of unarmed/closed pull requests, then the other audits.
+// Each lists its jobs oldest first; the parameters are the owner, the runner,
+// JobAudit, auditSource, the id to start after and a page size.
 const claimUrgent = 0
 
 var claimOrder = []string{
@@ -1001,7 +1002,9 @@ var claimOrder = []string{
 	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
 		AND kind != ?3 AND id > ?5 ORDER BY id LIMIT ?6`,
 	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
-		AND kind = ?3 AND source = ?4 AND source_id IN (SELECT id FROM code_audits WHERE pr_id IS NOT NULL) AND id > ?5 ORDER BY id LIMIT ?6`,
+		AND ` + armedPRAuditJob + ` AND id > ?5 ORDER BY id LIMIT ?6`,
+	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
+		AND kind = ?3 AND source = ?4 AND source_id IN (SELECT id FROM code_audits WHERE pr_id IS NOT NULL) AND NOT ` + armedPRAuditJob + ` AND id > ?5 ORDER BY id LIMIT ?6`,
 	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
 		AND kind = ?3 AND NOT (source = ?4 AND source_id IN (SELECT id FROM code_audits WHERE pr_id IS NOT NULL)) AND id > ?5 ORDER BY id LIMIT ?6`,
 }
@@ -1127,11 +1130,12 @@ func (s *Service) frontRounds(ctx context.Context, r *Runner, lanes []string) ([
 // round of a pull request at the front of its merge
 // line, the line served least recently first (frontRounds): a round of a
 // pull request further back must not hold up the one the line waits for
-// (WP-1618, WP-ADR149). Non-urgent audits come after every other kind, and
-// an audit of a pull request before other audits: those are background
-// reads, and a batch of them queued at once would otherwise hold the runner
-// for hours while babysit rounds, autopilot steps, sessions and the audit a
-// pull request waits for queue behind them (WP-356). Only jobs of the
+// (WP-1618, WP-ADR149). Non-urgent audits come after every other kind, with
+// audits of armed open/draft pull requests ahead of unarmed pull request
+// audits (WP-2349), and pull request audits ahead of other audits: those are
+// background reads, and a batch of them queued at once would otherwise hold
+// the runner for hours while babysit rounds, autopilot steps, sessions and the
+// audit an armed pull request waits for queue behind them (WP-356). Only jobs
 // poll's lanes, when it names some (WP-366). A round audit's job gets the
 // round's finished panel runs set in its input as it is claimed
 // (withPriorPanel), one read of the round's helper runs per such claim.

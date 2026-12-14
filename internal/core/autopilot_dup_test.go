@@ -18,7 +18,7 @@ func t3StartStep(a *apEnv, branch, worktree string) (*IssueDetail, *stepRow) {
 	if _, err := a.s.AgentTake(a.ctx, prestartActor(a, st), next.Key, ""); err != nil {
 		a.t.Fatal(err)
 	}
-	a.ownDone(1, st, AutopilotJobResult{Outcome: "started", Via: "t3", Branch: branch, ThreadID: "thr_abc", Worktree: worktree})
+	a.ownDone(1, st, AutopilotJobResult{Outcome: "started", Via: "t3", Branch: branch, T3ThreadID: "thr_abc", Worktree: worktree})
 	return next, st
 }
 
@@ -101,7 +101,7 @@ func TestT3WrappedKickoffBindsSessionImmediately(t *testing.T) {
 	}
 	// Now the runner job reports "started" with no NewCLI (as T3 does).
 	// ownStartFinished must preserve the already-bound next_session.
-	a.ownDone(1, st, AutopilotJobResult{Outcome: "started", Via: "t3", Branch: "autopilot-app-2", ThreadID: "thr_wrap"})
+	a.ownDone(1, st, AutopilotJobResult{Outcome: "started", Via: "t3", Branch: "autopilot-app-2", T3ThreadID: "thr_wrap"})
 
 	var nextSess, runSess, sessIssue, typedAt sql.NullInt64
 	_ = a.s.db.R.QueryRow(`SELECT next_session FROM autopilot_steps WHERE id = ?`, st.id).Scan(&nextSess)

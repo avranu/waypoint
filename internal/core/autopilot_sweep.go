@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -482,8 +483,45 @@ func (s *Service) ownStartFinished(ctx context.Context, st *stepRow, job *Runner
 	switch {
 	case job.State == "done" && res.Outcome == "started":
 		var next sql.NullInt64
+		var t3Warning string
 		if res.NewCLI != "" {
 			_ = s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions WHERE user_id = ? AND cli_id = ? AND worktree = 1 AND started_at >= (SELECT created_at FROM autopilot_steps WHERE id = ?) AND (issue_id = ? OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = agent_sessions.id AND r.issue_id = ?)) ORDER BY id DESC LIMIT 1`, st.userID, res.NewCLI, st.id, st.nextIssue.Int64, st.nextIssue.Int64).Scan(&next)
+		}
+		if res.Via == "t3" {
+			if tid := cleanT3ThreadID(res.T3ThreadID); tid != "" {
+				if !next.Valid {
+					// Only the name of the runner that ran the job is the
+					// machine its sessions report (a job's label names a
+					// runner group, not a machine): with no runner, match by
+					// the thread alone, never by cwd on any machine (4389.8).
+					wt := strings.TrimSpace(res.Worktree)
+					var mach string
+					if job.RunnerID != nil && *job.RunnerID != 0 {
+						if err := s.db.R.QueryRowContext(ctx, `SELECT name FROM runners WHERE id = ?`, *job.RunnerID).Scan(&mach); err != nil && !errors.Is(err, sql.ErrNoRows) {
+							s.log.WarnContext(ctx, "autopilot: the machine of a T3 start", "step", st.id, "err", err)
+						}
+					}
+					// A session already in another T3 thread is not this one.
+					if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
+						WHERE user_id = ? AND started_at >= (SELECT created_at FROM autopilot_steps WHERE id = ?)
+						  AND (t3_thread_id = ? OR (t3_thread_id = '' AND ? != '' AND ? != '' AND cwd = ? AND machine = ?))
+						ORDER BY (t3_thread_id = ?) DESC, id DESC LIMIT 1`,
+						st.userID, st.id, tid, wt, mach, wt, mach, tid).Scan(&next); err != nil && !errors.Is(err, sql.ErrNoRows) {
+						s.log.WarnContext(ctx, "autopilot: the session of a T3 start", "step", st.id, "err", err)
+					}
+				}
+				if next.Valid {
+					// The thread the runner just started the session in is
+					// where it runs now: it replaces whatever host was
+					// recorded before, as a SessionStart does.
+					if _, err := s.db.W.ExecContext(ctx, `UPDATE agent_sessions SET t3_thread_id = ?, tmux_pane = '' WHERE id = ?`, tid, next.Int64); err != nil {
+						s.log.WarnContext(ctx, "autopilot: record a T3 start's thread", "step", st.id, "session", next.Int64, "err", err)
+						t3Warning = "its T3 thread couldn't be recorded, so review findings reach it only when it runs wp"
+					}
+				} else {
+					s.log.InfoContext(ctx, "autopilot: no session yet for a T3 start's thread; its hooks record it", "step", st.id, "thread", tid)
+				}
+			}
 		}
 		detail := nextKey + " started in a session of its own" + spendWords(st.spend)
 		if res.Via == "t3" {
@@ -495,8 +533,11 @@ func (s *Service) ownStartFinished(ctx context.Context, st *stepRow, job *Runner
 		if res.Warning != "" {
 			detail += " (" + res.Warning + ")"
 		}
+		if t3Warning != "" {
+			detail += " (" + t3Warning + ")"
+		}
 		_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET state = ?, reason = '', notified = '', detail = ?, next_session = coalesce(?, next_session), next_session_at = coalesce(next_session_at, ?), next_branch = ?, next_thread_id = ?, next_worktree = ?, active_issue = coalesce(active_issue, next_issue), attempts = 0, updated_at = ? WHERE id = ? AND state = ?`,
-			StepStarted, excerpt(detail, 300), next, now, res.Branch, res.ThreadID, res.Worktree, now, st.id, StepStarting)
+			StepStarted, excerpt(detail, 300), next, now, res.Branch, res.T3ThreadID, res.Worktree, now, st.id, StepStarting)
 		if next.Valid {
 			project := sql.NullInt64{Int64: st.projectID, Valid: true}
 			if err := s.write(ctx, SystemActor(), func(t *tx) error {
@@ -534,9 +575,9 @@ func (s *Service) ownStartLanded(ctx context.Context, st *stepRow, jobID int64) 
 	if json.Unmarshal(job.Result, &res) != nil || res.Outcome != "started" {
 		return
 	}
-	if res.Branch != "" || res.ThreadID != "" || res.Worktree != "" {
+	if res.Branch != "" || res.T3ThreadID != "" || res.Worktree != "" {
 		_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET next_branch = coalesce(NULLIF(?, ''), next_branch), next_thread_id = coalesce(NULLIF(?, ''), next_thread_id), next_worktree = coalesce(NULLIF(?, ''), next_worktree) WHERE id = ?`,
-			res.Branch, res.ThreadID, res.Worktree, st.id)
+			res.Branch, res.T3ThreadID, res.Worktree, st.id)
 	}
 	if res.NewCLI == "" {
 		return

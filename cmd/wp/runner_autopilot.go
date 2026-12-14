@@ -60,21 +60,21 @@ type autopilotHeld struct {
 
 // autopilotResult is core.AutopilotJobResult.
 type autopilotResult struct {
-	Outcome  string `json:"outcome"` // started, reviewing, held, gone, unwanted, cleared
-	Reason   string `json:"reason,omitempty"`
-	Detail   string `json:"detail,omitempty"`
-	NewCLI   string `json:"new_cli_id,omitempty"`
-	Warning  string `json:"warning,omitempty"`
-	Via      string `json:"via,omitempty"` // restart
-	Branch   string `json:"branch,omitempty"`
-	ThreadID string `json:"thread_id,omitempty"`
-	Worktree string `json:"worktree,omitempty"`
+	Outcome string `json:"outcome"` // started, reviewing, held, gone, unwanted, cleared
+	Reason  string `json:"reason,omitempty"`
+	Detail  string `json:"detail,omitempty"`
+	NewCLI  string `json:"new_cli_id,omitempty"`
+	Warning string `json:"warning,omitempty"`
+	Via     string `json:"via,omitempty"` // restart
+	Branch  string `json:"branch,omitempty"`
 	// Kept: worktrees that stayed because they still hold work, not reported
 	// before (WP-ADR57).
 	Kept []string `json:"kept,omitempty"`
 	// Unshipped: other work the repository holds that nothing has shipped,
 	// not reported before (WP-ADR74).
-	Unshipped []string `json:"unshipped,omitempty"`
+	Unshipped  []string `json:"unshipped,omitempty"`
+	T3ThreadID string   `json:"t3_thread_id,omitempty"`
+	Worktree   string   `json:"worktree,omitempty"`
 }
 
 // autopilotPromptMark starts every prompt autopilot pastes (core's

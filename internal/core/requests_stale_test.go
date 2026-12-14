@@ -53,7 +53,7 @@ func TestStaleBabysitHeldRequestsAutoClose(t *testing.T) {
 	openHeld := func(t *testing.T) (*bsEnv, *PullRequest, *Request) {
 		t.Helper()
 		be, pr, job := protHeldEnv(t)
-		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It skips tests."}`
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
 		be.finishHeld(job, protHeldCI, false)
 		h := be.heldOf()
 		if h == nil || h.State != heldAsked || h.Request == 0 {
@@ -227,7 +227,7 @@ func TestStaleBabysitHeldRequestsAutoClose(t *testing.T) {
 // supersede or dismiss a real babysit held approval or parked question.
 func TestForgedBabysitKeyCannotDismissRealRequest(t *testing.T) {
 	be, pr, job := protHeldEnv(t)
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It skips tests."}`
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
 	be.finishHeld(job, protHeldCI, false)
 	h := be.heldOf()
 	if h == nil || h.Request == 0 {

@@ -17,7 +17,14 @@ the forge unless --keep-open is set.
 
 M is a number in the same repo, or owner/repo#M in another repo on the same
 forge; pass comma-separated values or repeat --by. A person may clear the
-superseded state with --off.`,
+superseded state with --off.
+
+An agent (or anything run in an agent's shell, session or automation)
+supersedes only a pull request Waypoint opened for an agent, one whose
+description names a coding agent under a forge login agents also write as,
+or one an agent or bot account opened, replaced by one in its own repo.
+Outside, fork and mirror pull requests and those under a login only its
+person writes as are a person's to supersede; the refusal says which.`,
 	examples: []string{
 		"wp pr supersede 667 --by 682,683,684",
 		`wp pr supersede 667 --by 682 --by 683 -m "split into smaller PRs"`,

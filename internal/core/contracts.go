@@ -90,6 +90,13 @@ const (
 	JobSession = "session"
 	JobMessage = "message"
 	JobAudit   = "audit"
+
+	// FeatureT3Message: the runner's wp can deliver a MessageJob to a T3 Code
+	// thread via `t3 thread send <threadId> -` (WP-2361).
+	FeatureT3Message = "t3_message"
+	// FeatureTmuxMessage: the runner's wp can deliver a MessageJob to a
+	// standalone non-Claude CLI session's tmux pane (WP-2361).
+	FeatureTmuxMessage = "tmux_message"
 )
 
 // Permission levels of an agent job.
@@ -174,6 +181,20 @@ type MessageJob struct {
 	// or a message no automation sent; a follow-up's message is automation),
 	// so the quota guard treats it as the person (WP-1359, c8275).
 	FromPerson bool `json:"from_person,omitempty"`
+	// T3ThreadID delivers Body directly to a T3 Code thread via `t3 thread send`
+	// (primary for non-Claude T3 sessions, fallback for Claude-in-T3 when no
+	// native inbox socket is found; WP-2361).
+	T3ThreadID string `json:"t3_thread_id,omitempty"`
+	// TmuxPane delivers Body into a standalone tmux pane ("%<digits>") for
+	// non-Claude CLI sessions running inside tmux without T3 (WP-2361).
+	TmuxPane string `json:"tmux_pane,omitempty"`
+	// Cwd is the session's working directory so standalone tmux delivery can
+	// verify the pane still hosts this session's directory before pasting.
+	Cwd string `json:"cwd,omitempty"`
+	// CLI is the session's harness name ("claude", "antigravity", "codex",
+	// "opencode", "gemini-cli", etc.) so the runner selects the matching
+	// transport (WP-2361).
+	CLI string `json:"cli,omitempty"`
 }
 
 // Session permission modes a session job may start with.

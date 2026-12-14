@@ -205,14 +205,16 @@ func waitETA(command, cwd, session string) string {
 // command ETAs and outstanding work, returning a canonical harness.Reply and
 // an optional callback to mark items told after the output is emitted.
 func evalHookWait(c *cli, in hookEventInput) (harness.Reply, func()) {
-	return evalHookWaitOpts(c, in, true)
+	return evalHookWaitOpts(c, in, true, 0)
 }
 
 // evalHookWaitOpts is evalHookWait; allowServer is false on harnesses that
 // cannot emit PostToolUse context directly (Antigravity), so wait hooks never
 // fetch or ack server items into DeferredNotes where eviction or turn-end
-// could drop them (WP-1869); PreInvocation delivers them instead.
-func evalHookWaitOpts(c *cli, in hookEventInput, allowServer bool) (harness.Reply, func()) {
+// could drop them (WP-1869); PreInvocation delivers them instead. existingLen
+// is the byte length of context already queued for this same hook reply so
+// acked findings and messages stay inside maxSessionContext.
+func evalHookWaitOpts(c *cli, in hookEventInput, allowServer bool, existingLen int) (harness.Reply, func()) {
 	if in.HookEventName != "PostToolUse" || in.ToolName != "Bash" || in.SessionID == "" || !waitStarts(in.ToolInput, in.ToolResponse) {
 		return harness.Reply{}, nil
 	}
@@ -234,6 +236,7 @@ func evalHookWaitOpts(c *cli, in hookEventInput, allowServer bool) (harness.Repl
 	// outstanding work and bundled messages (WP-1869). Guard-stopped or paused
 	// sessions stay quiet until resumed/typed.
 	canFetch := in.AgentID == "" && c.server() != "" && c.token() != "" && c.activePause() == nil && c.guardStopped(in.SessionID) == ""
+	room := hookContextRoom(existingLen)
 	if !allowServer {
 		// Harnesses without PostToolContext (Antigravity) cannot emit context
 		// here without risking DeferredNotes eviction; arm WantFindings so the
@@ -242,12 +245,16 @@ func evalHookWaitOpts(c *cli, in hookEventInput, allowServer bool) (harness.Repl
 		if canFetch {
 			c.markBundleWaitFindings(in.SessionID)
 		}
+	} else if canFetch && room < bundleMinRoom {
+		// Another note already filled this hook reply; re-arm WantFindings so
+		// findings aren't truncated or acked blind.
+		c.markBundleWaitFindings(in.SessionID)
 	} else if canFetch {
 		var wasPending bool
 		claimBundle, wasPending = c.claimWaitBundle(in.SessionID)
-		reqBody := map[string]any{"findings_only": true}
+		reqBody := map[string]any{"findings_only": true, "room": room}
 		if claimBundle {
-			reqBody = map[string]any{"with_messages": true}
+			reqBody = map[string]any{"with_messages": true, "room": room}
 		}
 		b, err := c.callForSession(in.SessionID, waitHTTPTimeout, "POST", "/api/v1/sessions/outstanding", reqBody)
 		if err != nil {
@@ -282,16 +289,32 @@ func evalHookWaitOpts(c *cli, in hookEventInput, allowServer bool) (harness.Repl
 	case <-deadline:
 	}
 	if lines != "" {
-		if text != "" {
-			text += "\n\n"
+		cand := text
+		if cand != "" {
+			cand += "\n\n"
 		}
 		head := "Work of yours to do while it runs (leave anything that needs its result):\n"
 		if len(named) == 0 && len(told) == 0 && len(msgIDs) > 0 {
 			head = "Updates from Waypoint while it runs:\n"
 		}
-		text += head + lines
+		cand += head + lines
+		if hookContextTotal(existingLen, len(cand)) > maxSessionContext {
+			lines, told, msgIDs, named = "", nil, nil, nil
+			if claimBundle {
+				c.clearBundleInFlight(in.SessionID)
+				claimBundle = false
+			}
+			c.countDrop("wait_oversize", "PostToolUse", 1)
+			c.rearmBundleRetry(in.SessionID, existingLen > 0, true)
+		} else {
+			text = cand
+		}
 	}
 	if text == "" {
+		return harness.Reply{}, nil
+	}
+	if lines == "" && existingLen > 0 && hookContextTotal(existingLen, len(text)) > maxSessionContext {
+		c.countDrop("wait_oversize", "PostToolUse", 1)
 		return harness.Reply{}, nil
 	}
 	sid := in.SessionID
