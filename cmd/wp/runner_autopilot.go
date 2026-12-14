@@ -103,19 +103,7 @@ var (
 	// runWpNext takes task key for a new session and returns the answer:
 	// who handed it over (how: --assigned for autopilot, --started for a
 	// task session), the task, how to finish it and where to start.
-	runWpNext = func(ctx context.Context, dir string, env []string, key, how string) (string, error) {
-		exe, err := selfExe()
-		if err != nil {
-			return "", err
-		}
-		if isTestBinary(exe) {
-			return "", fmt.Errorf("cannot run wp next from test binary %s", exe)
-		}
-		cmd := exec.CommandContext(ctx, exe, "next", key, "-p", claimProject(key), how) // #nosec G204 -- this wp, with a validated key and one of two flags
-		cmd.Dir, cmd.Env = dir, env
-		out, err := cmd.CombinedOutput()
-		return string(out), err
-	}
+	runWpNext     = runWpNextDefault
 	autopilotPoll = 500 * time.Millisecond
 	// autopilotSettle is how long a new session must stay ready before its
 	// prompt is pasted: one that has just come up may still be loading.
@@ -141,6 +129,24 @@ var (
 )
 
 var errNoTmux = errors.New("tmux isn't installed on this machine")
+
+// runWpNextDefault is the production runWpNext implementation. Uses
+// isTestBinary rather than throwawayBuild because this is a synchronous call
+// (valid under `go run`, whose binary lives until the parent returns; only a
+// Go test binary ignores CLI args and would recursively re-run tests).
+func runWpNextDefault(ctx context.Context, dir string, env []string, key, how string) (string, error) {
+	exe, err := selfExe()
+	if err != nil {
+		return "", err
+	}
+	if isTestBinary(exe) {
+		return "", fmt.Errorf("cannot run wp next from test binary %s", exe)
+	}
+	cmd := exec.CommandContext(ctx, exe, "next", key, "-p", claimProject(key), how) // #nosec G204 -- this wp, with a validated key and one of two flags
+	cmd.Dir, cmd.Env = dir, env
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
 
 func (p *runnerProc) execAutopilot(ctx context.Context, run *jobRun, in autopilotJob) outcome {
 	say := func(format string, a ...any) { fmt.Fprintf(run.out, format+"\n", a...) }

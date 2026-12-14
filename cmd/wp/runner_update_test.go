@@ -353,7 +353,8 @@ func TestRunLoopUpdatesDrainsAndRestarts(t *testing.T) {
 	if _, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", AllowedDirs: []string{dir}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("touch "+started+"; while [ -d "+dir+" ] && [ ! -f "+flag+" ]; do sleep 0.1; done", dir)}); err != nil {
+	shellPIDFile := filepath.Join(dir, "shell.pid")
+	if _, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{Kind: core.JobCommand, Input: cmdJobInput("echo $$ > "+shellPIDFile+"; touch "+started+"; while [ -d "+dir+" ] && [ ! -f "+flag+" ]; do sleep 0.1; done", dir)}); err != nil {
 		t.Fatal(err)
 	}
 	rctx, cancel := context.WithCancel(ctx)
@@ -372,6 +373,20 @@ func TestRunLoopUpdatesDrainsAndRestarts(t *testing.T) {
 		case <-exited:
 		case <-time.After(15 * time.Second):
 			t.Errorf("runner did not stop during cleanup\n%s", out.String())
+		}
+		if b, err := os.ReadFile(shellPIDFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 {
+				deadline := time.Now().Add(5 * time.Second)
+				for slotPidRunning(pid) && time.Now().Before(deadline) {
+					time.Sleep(25 * time.Millisecond)
+				}
+				if slotPidRunning(pid) {
+					if p, err := os.FindProcess(pid); err == nil {
+						_ = p.Kill()
+					}
+					t.Errorf("child shell pid %d still running after cleanup", pid)
+				}
+			}
 		}
 	})
 	waitFor(t, "the binary to be replaced with the job running", 30*time.Second, func() bool {

@@ -17,27 +17,31 @@ if [ "${1:-}" = --shard ]; then
   [[ ${2:-} =~ ^([0-9]+)/([0-9]+)$ ]] || { echo "--shard I/N, not '${2:-}'" >&2; exit 2; }
   i=${BASH_REMATCH[1]} n=${BASH_REMATCH[2]}
   pids=() ports=" " browser_pid=""
-  # shellcheck disable=SC2329 # invoked by trap EXIT
+  # shellcheck disable=SC2329 # invoked by trap EXIT/TERM/INT
   cleanup_shard() {
-    local code=$?
-    trap - TERM INT EXIT
+    local code=${1:-$?}
+    trap '' TERM INT EXIT
     if [ -n "$browser_pid" ]; then
       kill "$browser_pid" 2>/dev/null || true
       wait "$browser_pid" 2>/dev/null || true
     fi
     for pid in "${pids[@]}"; do
+      pkill -TERM -P "$pid" 2>/dev/null || true
       kill "$pid" 2>/dev/null || true
     done
+    if [ "${2:-}" = sig ]; then
+      kill -TERM 0 2>/dev/null || true
+    fi
     for d in "$DIR/seed" "$DIR"/lane*; do
       if [ -f "$d/pid" ]; then
-        DIR="$d" PORT=1 ./server.sh stop || true
+        DIR="$d" ./server.sh stop || true
       fi
     done
     exit "$code"
   }
   trap 'cleanup_shard' EXIT
-  trap 'trap - TERM INT; exit 143' TERM
-  trap 'trap - TERM INT; exit 130' INT
+  trap 'cleanup_shard 143 sig' TERM
+  trap 'cleanup_shard 130 sig' INT
 
   # Start one shared Chromium browser server for the shard so suites connect
   # instead of cold-launching Chromium 25-55 times per shard.
@@ -117,16 +121,21 @@ if [ "${1:-}" = --shard ]; then
   exit $fail
 fi
 export PORT=${PORT:-$(free_port)}
-# shellcheck disable=SC2329 # invoked by trap EXIT
+suite_pid=""
+# shellcheck disable=SC2329 # invoked by trap EXIT/TERM/INT
 cleanup_lane() {
-  local code=$?
-  trap - EXIT TERM INT
+  local code=${1:-$?}
+  trap '' EXIT TERM INT
+  if [ -n "$suite_pid" ]; then
+    kill "$suite_pid" 2>/dev/null || true
+    wait "$suite_pid" 2>/dev/null || true
+  fi
   ./server.sh stop
   exit "$code"
 }
 trap 'cleanup_lane' EXIT
-trap 'trap - TERM INT; exit 143' TERM
-trap 'trap - TERM INT; exit 130' INT
+trap 'cleanup_lane 143' TERM
+trap 'cleanup_lane 130' INT
 ./server.sh start
 base=http://127.0.0.1:$PORT
 invite=$(grep -o "$base/invite/[A-Za-z0-9_-]*" "$DIR/server.log" | head -1 || true)
@@ -141,10 +150,14 @@ run_suite() {
   esac
   mkdir -p "$DIR/${f%.mjs}"
   start=$SECONDS
-  if ! node --import ./guard.mjs "$f" "${args[@]}" 2>&1 | tee "$DIR/${f%.mjs}.log"; then
+  node --import ./guard.mjs "$f" "${args[@]}" > >(tee "$DIR/${f%.mjs}.log") 2>&1 &
+  suite_pid=$!
+  if ! wait "$suite_pid"; then
+    suite_pid=""
     echo "FAILED: $f"
     fail=1
   fi
+  suite_pid=""
   echo "$((SECONDS - start)) ${f%.mjs}" >>"$DIR/timings.txt"
   echo "-- $f took $((SECONDS - start))s"
 }

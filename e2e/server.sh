@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-: "${DIR:?}" "${PORT:?}" "${BIN:?}"
+: "${DIR:?}"
 stop() {
   if [ -f "$DIR/pid" ]; then
     local pid
@@ -24,6 +24,7 @@ case "${1:-start}" in
 stop) stop; exit 0 ;;
 restart) stop ;;
 esac
+: "${PORT:?}" "${BIN:?}"
 # Checked before the server starts, so a bad value leaves nothing running.
 wait_s=${E2E_SERVER_WAIT:-120}
 [[ $wait_s =~ ^[1-9][0-9]*$ ]] || { echo "E2E_SERVER_WAIT=$wait_s?" >&2; exit 2; }

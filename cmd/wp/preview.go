@@ -53,7 +53,12 @@ func init() {
 }
 
 // previewIdle is how long a preview runs after its last use.
-var previewIdle = 2 * time.Hour
+var (
+	previewIdle             = 2 * time.Hour
+	previewStopGrace        = 10 * time.Second
+	previewStopPolls        = 75
+	previewStopPollInterval = 200 * time.Millisecond
+)
 
 // previewState is a preview's state.json, in its directory under wp's cache.
 type previewState struct {
@@ -429,8 +434,8 @@ func stopPreviewServer(dir string, st *previewState) {
 				_ = p.Kill()
 			}
 		}
-		for i := 0; i < 75 && (previewProc(st.PID, dir, st) || st.listening()); i++ {
-			time.Sleep(200 * time.Millisecond)
+		for i := 0; i < previewStopPolls && (previewProc(st.PID, dir, st) || st.listening()); i++ {
+			time.Sleep(previewStopPollInterval)
 		}
 		if previewProc(st.PID, dir, st) {
 			if p, err := os.FindProcess(st.PID); err == nil {
@@ -696,7 +701,6 @@ func cmdPreviewServe(c *cli, args []string) error {
 	for !lapsed {
 		select {
 		case err := <-exited:
-			killGroup(srv)
 			_ = os.Remove(filepath.Join(dir, "server.pid"))
 			return err
 		case <-ctx.Done():
@@ -744,7 +748,8 @@ func (st *previewState) topOr(def string) string {
 	return st.Top
 }
 
-// stopServer asks the server to stop and kills its process group if it hasn't in 10s.
+// stopServer asks the server to stop and kills its process group if it hasn't
+// within previewStopGrace (before reaping srv, while its pgid is still held).
 func stopServer(srv *exec.Cmd, exited <-chan error) {
 	if srv.Process.Signal(syscall.SIGTERM) != nil {
 		killGroup(srv)
@@ -753,11 +758,10 @@ func stopServer(srv *exec.Cmd, exited <-chan error) {
 	select {
 	case err := <-exited:
 		_ = err
-	case <-time.After(10 * time.Second):
+	case <-time.After(previewStopGrace):
 		killGroup(srv)
 		_ = srv.Process.Kill()
 		err := <-exited
 		_ = err
 	}
-	killGroup(srv)
 }

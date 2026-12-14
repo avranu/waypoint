@@ -695,6 +695,8 @@ var shipScopedCheck = func(c *cli) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	// Synchronous self-call: valid under `go run` (binary stays alive while
+	// this process waits), so only refuse Go test binaries that ignore args.
 	if isTestBinary(exe) {
 		return 0, fmt.Errorf("cannot run wp test from test binary %s", exe)
 	}

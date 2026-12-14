@@ -41,7 +41,11 @@ func TestRunnerSyncsUsageOnATimer(t *testing.T) {
 	}()
 	t.Cleanup(func() {
 		stop()
-		<-exited
+		select {
+		case <-exited:
+		case <-time.After(15 * time.Second):
+			t.Errorf("runner did not stop during cleanup\n%s", out.String())
+		}
 	})
 	waitFor(t, "the first usage sync", 20*time.Second, func() bool { return messages() == 3 })
 
@@ -89,7 +93,11 @@ func TestRunnerUsageSyncCanBeTurnedOffAndNeedsAClaudeDir(t *testing.T) {
 		}()
 		t.Cleanup(func() {
 			stop()
-			<-exited
+			select {
+			case <-exited:
+			case <-time.After(15 * time.Second):
+				t.Errorf("runner did not stop during cleanup\n%s", out.String())
+			}
 		})
 		waitFor(t, "the runner to register", 10*time.Second, func() bool {
 			rs, _ := e.svc.ListRunners(ctx, me, false)

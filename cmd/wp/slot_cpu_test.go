@@ -451,7 +451,11 @@ func TestSlotLsShowsTheBoundOfARunningHoldAndUnboundRuns(t *testing.T) {
 	}()
 	t.Cleanup(func() {
 		_ = os.WriteFile(stop, nil, 0o600)
-		<-done
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			t.Errorf("slot child did not stop during cleanup")
+		}
 	})
 	<-started
 	ctxLs, ls, _ := sqCLI()
@@ -543,7 +547,11 @@ func TestSlotLsShowsTheBoundOfARunThatDiffersFromTheOneDecidedWhileItRuns(t *tes
 			}()
 			t.Cleanup(func() {
 				_ = os.WriteFile(stop, nil, 0o600)
-				<-done
+				select {
+				case <-done:
+				case <-time.After(15 * time.Second):
+					t.Errorf("slot child did not stop during cleanup")
+				}
 			})
 			for i := 0; i < 200; i++ {
 				if _, err := os.Stat(running); err == nil {

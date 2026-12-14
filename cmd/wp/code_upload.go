@@ -105,7 +105,7 @@ func (c *cli) maybeUpload(ix *codeindex.Index) {
 		_ = logf.Close()
 		return
 	}
-	_ = cmd.Process.Release()
+	go func() { _ = cmd.Wait() }()
 	_ = logf.Close()
 }
 
