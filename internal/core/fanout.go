@@ -407,7 +407,7 @@ func checkFanout(in *FanoutInput) error {
 		if utf8.RuneCountInString(p.Title) > maxTitleLen {
 			return invalid("%s: the title is over %d characters; put the detail in its body", where, maxTitleLen)
 		}
-		if len(p.Body) > maxDescriptionLen-1000 {
+		if len(p.Body) > maxDescriptionLen {
 			return invalid("%s: the body is too long", where)
 		}
 		if p.Model == "" {
@@ -544,13 +544,7 @@ func (s *Service) CreateFanout(ctx context.Context, actor *Actor, in FanoutInput
 		status = st.Name
 	}
 	for n, pk := range in.Packages {
-		body := pk.Body
-		if body != "" {
-			body += "\n\n"
-		}
-		body += fmt.Sprintf("---\nPackage %d of %d of fan-out #%d (`wp fanout status %d`): %s, budget $%.2f. It runs as its own task session in its own worktree; at its budget it hands off and stops.",
-			n+1, len(in.Packages), f.ID, f.ID, items[n].Model, items[n].Budget)
-		d, err := s.CreateIssue(ctx, actor, IssueInput{Project: p.Key, Parent: in.Parent, Title: pk.Title, Description: body, Status: status})
+		d, err := s.CreateIssue(ctx, actor, IssueInput{Project: p.Key, Parent: in.Parent, Title: pk.Title, Description: pk.Body, Status: status})
 		if err != nil {
 			s.abandonFanout(ctx, f.ID, items[:n])
 			return nil, fmt.Errorf("package %d: %w", n+1, err)

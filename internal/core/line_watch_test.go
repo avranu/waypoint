@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -102,7 +103,7 @@ func TestResumeBabysitsRetriesAFailedStart(t *testing.T) {
 }
 
 func TestStalledLineRequest(t *testing.T) {
-	be, _ := armedBabysit(t)
+	be, pr := armedBabysit(t)
 	open := func() []string {
 		t.Helper()
 		be.s.Wait()
@@ -172,8 +173,16 @@ func TestStalledLineRequest(t *testing.T) {
 	be.s.ResumeBabysits(be.ctx)
 	be.babysit()
 	be.s.watchLines(be.ctx)
+	if r := open(); len(r) != 1 {
+		t.Fatalf("a babysit started again closed the request before anything merged: %q", r)
+	}
+	// A pull request merging closes it.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ?, armed_at = NULL WHERE id = ?`, be.s.nowMS()+1, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.expireClearedLines(be.ctx)
 	if r := open(); len(r) != 0 {
-		t.Fatalf("moving again: %q", r)
+		t.Fatalf("merged: %q", r)
 	}
 	var reason string
 	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT result FROM requests WHERE tool_use_id LIKE ?`, lineStalledKey+"%").Scan(&reason); err != nil || !strings.Contains(reason, lineMovingAgain) {
@@ -291,7 +300,11 @@ func TestStalledLineLeavesAnOutsidersPullRequestToAPerson(t *testing.T) {
 	if err != nil || len(prs) != 1 {
 		t.Fatalf("armed: %v %v", prs, err)
 	}
-	body := be.s.stalledLineBody(be.ctx, line, prs, be.clockNow())
+	told, err := be.s.stalledLineTelling(be.ctx, prs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := stalledLineBody(pr.Repo, line.base, be.clockNow(), told)
 	if !strings.Contains(body, "isn't a member of this project") || strings.Contains(body, "wp pr babysit N") {
 		t.Fatalf("body:\n%s", body)
 	}
@@ -312,7 +325,11 @@ func TestStalledLineSaysWhatApplies(t *testing.T) {
 		t.Fatalf("armed: %v %v", prs, err)
 	}
 	since := time.Date(2026, 11, 2, 4, 12, 0, 0, time.UTC)
-	body := be.s.stalledLineBody(be.ctx, line, prs, since)
+	told, err := be.s.stalledLineTelling(be.ctx, prs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := stalledLineBody(pr.Repo, line.base, since, told)
 	if !strings.Contains(body, "since 2 Nov 04:12 UTC") || !strings.Contains(body, "It has one armed pull request") || !strings.Contains(body, "wp pr comments N") {
 		t.Fatalf("body:\n%s", body)
 	}
@@ -407,5 +424,266 @@ func TestResumeBabysitPassesOverALockedBabysit(t *testing.T) {
 	}()
 	if !be.s.resumeBabysit(be.ctx, pr.ID) || be.babysitCount() != before+1 {
 		t.Fatalf("not resumed once the step was over: %d babysits", be.babysitCount())
+	}
+}
+
+func stalledLineRequests(t *testing.T, be *bsEnv) (open, all int) {
+	t.Helper()
+	be.s.Wait()
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT coalesce(sum(state = 'open'), 0), count(*) FROM requests WHERE tool_use_id LIKE ?`, lineStalledKey+"%").Scan(&open, &all); err != nil {
+		t.Fatal(err)
+	}
+	return open, all
+}
+
+// openLineRequest is the line's open request's id and body.
+func openLineRequest(t *testing.T, be *bsEnv) (int64, string) {
+	t.Helper()
+	be.s.Wait()
+	var id int64
+	var body string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id, body FROM requests WHERE tool_use_id LIKE ? AND state = 'open'`, lineStalledKey+"%").Scan(&id, &body); err != nil {
+		t.Fatal(err)
+	}
+	return id, body
+}
+
+// stallAgain has the babysit come out of its wait for a round and go back to
+// wait, then lets the line be quiet long enough to be asked about again.
+func (be *bsEnv) stallAgain(state, wait string, ended bool) {
+	be.t.Helper()
+	be.setBabysitState(BabysitWatching, "", false)
+	be.s.watchLines(be.ctx)
+	be.setBabysitState(state, wait, ended)
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	be.s.watchLines(be.ctx)
+}
+
+// mergeOnLine records another pull request merged into the line now.
+func (be *bsEnv) mergeOnLine(pr *PullRequest) {
+	be.t.Helper()
+	now := be.s.nowMS()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, state, author, head_ref, base_ref, head_sha, url, created_at, updated_at, merged_at)
+		VALUES (?, ?, 900, 'Other', 'merged', 'someone', 'other', ?, 'abc', 'u', ?, ?, ?)`, pr.ForgeID, pr.Repo, pr.BaseRef, now, now, now); err != nil {
+		be.t.Fatal(err)
+	}
+}
+
+// A babysit round that comes and goes (the watchdog's every 6 hours) neither
+// expires the line's request nor files it again, and whatever the pull
+// request comes to wait for is told in the same request, its time kept
+// (WP-2336).
+func TestStalledLineRequestSurvivesARound(t *testing.T) {
+	be, _ := armedBabysit(t)
+	wait := "audit #3489 has 2 findings marked fixed by an agent without a verifying follow-up audit"
+	be.setBabysitState(BabysitNeedsPerson, wait, false)
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	be.s.watchLines(be.ctx)
+	if open, all := stalledLineRequests(t, be); open != 1 || all != 1 {
+		t.Fatalf("stalled: %d open of %d", open, all)
+	}
+	first, body := openLineRequest(t, be)
+	for range 3 {
+		be.setClock(be.clockNow().Add(resumeEvery))
+		be.stallAgain(BabysitNeedsPerson, wait, false)
+	}
+	if open, all := stalledLineRequests(t, be); open != 1 || all != 1 {
+		t.Fatalf("after rounds: %d open of %d requests", open, all)
+	}
+	if id, again := openLineRequest(t, be); id != first || again != body {
+		t.Fatalf("request %d, want #%d unchanged:\n%s", id, first, again)
+	}
+	head, _, _ := strings.Cut(body, "\n\n")
+	for _, c := range []struct {
+		state, wait, says string
+		ended             bool
+	}{
+		{BabysitNeedsPerson, "couldn't merge: the forge refused", "the forge refused", false},
+		{BabysitNeedsPerson, "round 3 needs a person (no live session): nothing to run it", "round 3 needs a person", false},
+		{BabysitNeedsPerson, "full run hasn't finished since it was marked ready (6 of 7 checks) in 45m (the default)", "6 of 7 checks", false},
+		{BabysitStopped, "by hand", "its babysitting was stopped", true},
+	} {
+		be.stallAgain(c.state, c.wait, c.ended)
+		if open, all := stalledLineRequests(t, be); open != 1 || all != 1 {
+			t.Fatalf("waiting on %q: %d open of %d", c.wait, open, all)
+		}
+		id, again := openLineRequest(t, be)
+		if id != first || !strings.Contains(again, c.says) || !strings.HasPrefix(again, head+"\n\n") {
+			t.Fatalf("request %d, want #%d telling %q since its first time:\n%s", id, first, c.says, again)
+		}
+	}
+}
+
+// A line whose every pull request waits for an answer already asked needs no
+// request of its own, and one filed before that goes.
+func TestStalledLineLeavesPersonsAnswerToItsQuestion(t *testing.T) {
+	be, pr := armedBabysit(t)
+	be.setBabysitState(BabysitNeedsPerson, "couldn't merge: the forge refused", false)
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	be.s.watchLines(be.ctx)
+	if open, _ := stalledLineRequests(t, be); open != 1 {
+		t.Fatalf("a stuck line: %d open", open)
+	}
+	be.parkOn(pr)
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	be.s.watchLines(be.ctx)
+	if open, _ := stalledLineRequests(t, be); open != 0 {
+		t.Fatalf("the question is asked: %d line requests open", open)
+	}
+	be.setClock(be.clockNow().Add(24 * time.Hour))
+	be.s.watchLines(be.ctx)
+	if _, all := stalledLineRequests(t, be); all != 1 {
+		t.Fatalf("filed again: %d line requests", all)
+	}
+}
+
+// parkOn parks the armed pull request's babysit on a question put to its owner.
+func (be *bsEnv) parkOn(pr *PullRequest) {
+	be.t.Helper()
+	be.setBabysitState(BabysitNeedsPerson, "couldn't merge: the forge refused", false)
+	b := be.babysit()
+	b.Rounds = append(b.Rounds, BabysitRound{N: 1, SHA: pr.HeadSHA, Because: "no agent can settle it"})
+	r := lastRound(b)
+	r.Parked, r.ParkSHA = "needs a call", pr.HeadSHA
+	raw, _ := json.Marshal(b.Rounds)
+	if err := be.s.setBabysit(be.ctx, b, map[string]any{"rounds": string(raw)}); err != nil {
+		be.t.Fatal(err)
+	}
+	be.s.setState(be.ctx, b, pr, BabysitNeedsPerson, parkWait+"Which one?")
+	be.s.askAboutPark(be.ctx, b, pr, r, "Which one?")
+}
+
+// A line whose pull request already waits on an open question gets no request
+// at all, and one comes once that question is no longer open (WP-2336).
+func TestStalledLineNotFiledWhileEveryPullRequestIsAsked(t *testing.T) {
+	be, pr := armedBabysit(t)
+	be.parkOn(pr)
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	be.s.watchLines(be.ctx)
+	if _, all := stalledLineRequests(t, be); all != 0 {
+		t.Fatalf("filed beside the question: %d", all)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE requests SET state = 'dismissed' WHERE tool_use_id LIKE ?`, parkRequestKey+"%"); err != nil {
+		t.Fatal(err)
+	}
+	be.s.watchLines(be.ctx)
+	if open, _ := stalledLineRequests(t, be); open != 1 {
+		t.Fatalf("the question is closed and the line still stuck: %d open", open)
+	}
+}
+
+// The question covers the wait whoever it was put to: the babysit's owner may
+// not be the line's recipient (review c9988).
+func TestStalledLineCountsAQuestionToAnyone(t *testing.T) {
+	be, pr := armedBabysit(t)
+	be.parkOn(pr)
+	other := be.user("line-other", false).User.ID
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE requests SET user_id = ? WHERE tool_use_id LIKE ?`, other, parkRequestKey+"%"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET owner_id = ?`, other); err != nil {
+		t.Fatal(err)
+	}
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	be.s.watchLines(be.ctx)
+	if _, all := stalledLineRequests(t, be); all != 0 {
+		t.Fatalf("filed beside a question to someone else: %d", all)
+	}
+}
+
+// What can't be read keeps the line's request as it is rather than tell a
+// part of it (review c9989): here the review comments.
+func TestStalledLineTellsNothingItCantRead(t *testing.T) {
+	be, _ := armedBabysit(t)
+	be.setBabysitState(BabysitNeedsPerson, "couldn't merge: the forge refused", false)
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	restore := be.breakTable("review_comments")
+	be.s.watchLines(be.ctx)
+	if _, all := stalledLineRequests(t, be); all != 0 {
+		t.Fatalf("filed without its review comments: %d", all)
+	}
+	restore()
+	be.s.watchLines(be.ctx)
+	if open, all := stalledLineRequests(t, be); open != 1 || all != 1 {
+		t.Fatalf("once they can be read: %d open of %d", open, all)
+	}
+	id, body := openLineRequest(t, be)
+	be.setBabysitState(BabysitNeedsPerson, "couldn't merge: the base moved", false)
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	restore = be.breakTable("review_comments")
+	be.s.watchLines(be.ctx)
+	restore()
+	if again, now := openLineRequest(t, be); again != id || now != body {
+		t.Fatalf("told in part: #%d\n%s", again, now)
+	}
+}
+
+// A request a person decided on isn't filed again while the stall it was
+// filed in lasts, whatever the line comes to wait for; once a pull request
+// merges, or the line empties and fills again, a new stall is asked about.
+func TestStalledLineDecidedRequestIsNotFiledAgain(t *testing.T) {
+	be, pr := armedBabysit(t)
+	be.setBabysitState(BabysitNeedsPerson, "couldn't merge: the forge refused", false)
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	be.s.watchLines(be.ctx)
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE requests SET state = 'done' WHERE tool_use_id LIKE ?`, lineStalledKey+"%"); err != nil {
+		t.Fatal(err)
+	}
+	be.stallAgain(BabysitNeedsPerson, "couldn't merge: the forge refused 3a22c7a (2 of 3 checks)", false)
+	be.stallAgain(BabysitStopped, "by hand", true)
+	if _, all := stalledLineRequests(t, be); all != 1 {
+		t.Fatalf("asked again in the same stall: %d requests", all)
+	}
+	be.setClock(be.clockNow().Add(time.Minute))
+	be.mergeOnLine(pr)
+	be.stallAgain(BabysitStopped, "by hand", true)
+	if open, all := stalledLineRequests(t, be); open != 1 || all != 2 {
+		t.Fatalf("a stall after a merge: %d open of %d", open, all)
+	}
+
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE requests SET state = 'dismissed' WHERE tool_use_id LIKE ? AND state = 'open'`, lineStalledKey+"%"); err != nil {
+		t.Fatal(err)
+	}
+	be.setClock(be.clockNow().Add(time.Minute))
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET armed_at = ? WHERE id = ?`, be.s.nowMS(), pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.stallAgain(BabysitStopped, "by hand", true)
+	if open, all := stalledLineRequests(t, be); open != 1 || all != 3 {
+		t.Fatalf("a line armed again: %d open of %d", open, all)
+	}
+}
+
+// The line's request goes to whoever its first pull request's owner is now,
+// in one write: one that can't be filed (here a body over the limit) leaves
+// the old one open, and the next pass replaces it once one can.
+func TestStalledLineRequestFollowsItsOwner(t *testing.T) {
+	be, _ := armedBabysit(t)
+	be.setBabysitState(BabysitNeedsPerson, "couldn't merge: the forge refused", false)
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	be.s.watchLines(be.ctx)
+	first, _ := openLineRequest(t, be)
+	robin := be.user("line-before", false).User.ID
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE requests SET user_id = ? WHERE id = ?`, robin, first); err != nil {
+		t.Fatal(err)
+	}
+	be.setBabysitState(BabysitNeedsPerson, "couldn't merge: "+strings.Repeat("x", maxRequestBody), false)
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	be.s.watchLines(be.ctx)
+	if id, _ := openLineRequest(t, be); id != first {
+		t.Fatalf("a request that can't be filed took #%d's place: #%d", first, id)
+	}
+	if _, all := stalledLineRequests(t, be); all != 1 {
+		t.Fatalf("filed: %d", all)
+	}
+	be.setBabysitState(BabysitNeedsPerson, "couldn't merge: the base moved", false)
+	be.setClock(be.clockNow().Add(lineStalledAfter + time.Minute))
+	be.s.watchLines(be.ctx)
+	if open, all := stalledLineRequests(t, be); open != 1 || all != 2 {
+		t.Fatalf("once it can be filed: %d open of %d", open, all)
+	}
+	var user int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT user_id FROM requests WHERE tool_use_id LIKE ? AND state = 'open'`, lineStalledKey+"%").Scan(&user); err != nil || user != be.admin.User.ID {
+		t.Fatalf("filed for %d (%v), want %d", user, err, be.admin.User.ID)
 	}
 }

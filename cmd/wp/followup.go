@@ -106,29 +106,53 @@ func (c *cli) followupSession(pos []string) (int64, error) {
 	return x.ID, nil
 }
 
-// thisSession is the CLI's id of the agent session this runs in: the
-// environment's (SessionStart put it there), else the one that started in
-// this directory or above, else a deterministic session id for non-Claude
-// agent harnesses (Antigravity, Codex, OpenCode, Gemini CLI; WP-2021).
+// resolveSession resolves the CLI session id and optional non-Claude harness
+// name for the current process using one canonical precedence shared by
+// X-Waypoint-Session headers (addSessionHeaders) and direct session calls
+// (thisSession, ship-news, followup; WP-2361):
+//  1. explicit c.session (tests or hook handlers)
+//  2. WAYPOINT_SESSION env var
+//  3. native harness env session ID (e.g. ANTIGRAVITY_CONVERSATION_ID,
+//     CODEX_THREAD_ID, GEMINI_SESSION_ID) — checked before cwd state so a
+//     sibling/subagent Claude session in the same worktree never shadows this
+//     process's own harness session
+//  4. c.state.sessionIn(cwd) (Claude Code and harnesses without an env ID)
+//  5. deterministic cwd-derived harness session ID (when agentHeader != "")
+func (c *cli) resolveSession(cwd string, requireAgent bool) (id, hcli string) {
+	id = c.session
+	if id == "" {
+		if requireAgent && c.agentHeader() == "" {
+			return "", ""
+		}
+		id = strings.TrimSpace(os.Getenv("WAYPOINT_SESSION"))
+	}
+	if id == "" && c.agentHeader() != "" {
+		if envID, envCLI := harness.DetectEnvSessionID(os.Getenv); envID != "" {
+			id, hcli = envID, envCLI
+		}
+	}
+	if id == "" && cwd != "" {
+		c.stateMu.Lock()
+		id = c.state.sessionIn(cwd)
+		c.stateMu.Unlock()
+	}
+	if id == "" && c.agentHeader() != "" {
+		id, hcli = harnessSessionID(os.Getenv, cwd)
+	} else if id != "" && hcli == "" {
+		if h := detectHarness(os.Getenv); h != "" && h != "claude" {
+			hcli = h
+		}
+	}
+	return id, hcli
+}
+
+// thisSession is the CLI's id of the agent session this runs in: shares the
+// exact resolution precedence as addSessionHeaders so pulls/open and ship-news
+// never disagree on which session owns the review round (WP-2021, WP-2361).
 func (c *cli) thisSession() string {
-	if c.session != "" {
-		return c.session
-	}
-	if id := strings.TrimSpace(os.Getenv("WAYPOINT_SESSION")); id != "" {
-		return id
-	}
 	cwd, _ := os.Getwd()
-	if cwd != "" {
-		if id := c.state.sessionIn(cwd); id != "" {
-			return id
-		}
-	}
-	if c.agentHeader() != "" {
-		if id, _ := harnessSessionID(os.Getenv, cwd); id != "" {
-			return id
-		}
-	}
-	return ""
+	id, _ := c.resolveSession(cwd, false)
+	return id
 }
 
 // harnessSessionID derives a stable CLI session id and harness name for

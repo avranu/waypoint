@@ -82,4 +82,35 @@ func TestSessionStartResumeSkipsDuplicateHint(t *testing.T) {
 	if got := call("resume"); !strings.Contains(got, "New standing rule") || strings.Contains(got, "wp syntax") {
 		t.Fatalf("resume should pass on new instructions without the kit, got %q", got)
 	}
+
+	// Oversized resume/SubagentStart context must be truncated inside maxSessionContext
+	// with an explicit truncation marker rather than silently cut.
+	big := strings.Repeat("é", 6000) // 12,000 UTF-8 bytes
+	b, _ := json.Marshal(map[string]string{"instructions": big})
+	reply = string(b)
+	for _, ev := range []map[string]string{
+		{"session_id": "sess-resume", "hook_event_name": "SessionStart", "source": "resume", "cwd": dir},
+		{"session_id": "sess-resume", "hook_event_name": "SubagentStart", "agent_id": "sub-1", "cwd": dir},
+	} {
+		in, _ := json.Marshal(ev)
+		var out bytes.Buffer
+		hookClaudeEvent(c, bytes.NewReader(in), &out, false)
+		var parsed struct {
+			H struct {
+				Ctx string `json:"additionalContext"`
+			} `json:"hookSpecificOutput"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+			t.Fatalf("%s unmarshal: %v (%q)", ev["hook_event_name"], err, out.String())
+		}
+		if len(parsed.H.Ctx) > maxSessionContext {
+			t.Errorf("%s context len = %d, want <= %d", ev["hook_event_name"], len(parsed.H.Ctx), maxSessionContext)
+		}
+		if !strings.HasSuffix(parsed.H.Ctx, contextCutNote) {
+			t.Errorf("%s truncated context lacks cut marker", ev["hook_event_name"])
+		}
+		if c.loadState().Drops["context_cut/"+ev["hook_event_name"]] < 1 {
+			t.Errorf("%s truncated context was not counted in Drops: %+v", ev["hook_event_name"], c.loadState().Drops)
+		}
+	}
 }

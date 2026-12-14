@@ -363,3 +363,31 @@ func TestReapWorkdirProcsFakeProcFixture(t *testing.T) {
 		t.Errorf("killed = %v, want %v", killed, want)
 	}
 }
+
+func TestSampleWorkdirProcsIncludesDescendantOutsideWorkdir(t *testing.T) {
+	work := t.TempDir()
+	other := t.TempDir()
+
+	// Parent shell stays in work; child subshell changes cwd to other and sleeps.
+	parent := exec.Command("sh", "-c", "(cd \"$1\" && sleep 10) & wait", "_", other)
+	parent.Dir = work
+	if err := parent.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		reapWorkdirProcs(work)
+		_ = parent.Process.Kill()
+		_ = parent.Wait()
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s, ok := sampleWorkdirProcs(work)
+		if ok && s.hasChild && len(s.procs) >= 2 {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	s, ok := sampleWorkdirProcs(work)
+	t.Fatalf("sampleWorkdirProcs did not include child that cd'd outside workdir: ok=%v hasChild=%v procs=%d", ok, s.hasChild, len(s.procs))
+}

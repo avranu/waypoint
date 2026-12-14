@@ -152,19 +152,29 @@ func excerpt(s string, n int) string {
 // callClock times an agent's tool calls, so a job that runs out of time
 // can say where the time went (WP-1597): an hour spent waiting for a test
 // slot and an hour spent on the work call for different fixes, and the log
-// alone has no times in it.
+// alone has no times in it. It also tracks currently open calls and
+// consecutive byte-for-byte identical calls for liveness/spin-loop checks.
 type callClock struct {
-	mu    sync.Mutex
-	open  map[string]timedCall
-	done  []timedCall
-	total int
-	now   func() time.Time
+	mu            sync.Mutex
+	open          map[string]timedCall
+	done          []timedCall
+	total         int
+	now           func() time.Time
+	lastSig       string
+	lastWhat      string
+	lastSigID     string
+	lastResultSig string
+	hasResultSig  bool
+	streakStart   time.Time
+	repeatRuns    int
+	spinWhat      string
 }
 
 type timedCall struct {
-	what  string
-	start time.Time
-	took  time.Duration
+	what   string
+	start  time.Time
+	took   time.Duration
+	waiter bool // decided from the whole command when the call began, not from what
 }
 
 // slowCalls is how many ended calls the clock keeps, and slowCallMin the
@@ -174,6 +184,27 @@ const (
 	slowCallMin = 2 * time.Minute
 )
 
+// spinLoopLimit is how many consecutive byte-for-byte identical tool calls
+// producing identical results (with no other tool calls or git progress in
+// between) indicate a wedged spin loop. spinRapidWindow distinguishes tight
+// non-error spin loops from slow legitimate status polling; repeated identical
+// tool errors (is_error: true) trip regardless of pacing. Vars for tests.
+var (
+	spinLoopLimit   = 15
+	spinRapidWindow = 5 * time.Minute
+)
+
+func toolCallSig(name string, input map[string]any) string {
+	if name == "" || len(input) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(input)
+	if err != nil {
+		return ""
+	}
+	return name + ":" + string(b)
+}
+
 func (c *callClock) clock() time.Time {
 	if c.now != nil {
 		return c.now()
@@ -182,16 +213,184 @@ func (c *callClock) clock() time.Time {
 }
 
 func (c *callClock) begin(id, what string) {
-	if c == nil || id == "" {
+	c.beginSig(id, what, "", isWaiterWhat(what))
+}
+
+// beginSig opens call id. waiter says whether it runs a Waypoint waiter,
+// decided by the caller from the call's whole input: what is cut for the log
+// (hint, excerpt) and loses newlines, so it can't be parsed for that later.
+func (c *callClock) beginSig(id, what, sig string, waiter bool) {
+	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.open == nil {
-		c.open = map[string]timedCall{}
+	now := c.clock()
+	if id != "" {
+		if c.open == nil {
+			c.open = map[string]timedCall{}
+		}
+		c.total++
+		c.open[id] = timedCall{what: excerpt(what, 120), start: now, waiter: waiter}
 	}
-	c.total++
-	c.open[id] = timedCall{what: excerpt(what, 120), start: c.clock()}
+	if sig != "" {
+		if sig == c.lastSig {
+			c.lastSigID = id
+			c.lastWhat = excerpt(what, 120)
+		} else {
+			c.lastSig = sig
+			c.lastWhat = excerpt(what, 120)
+			c.lastSigID = id
+			c.lastResultSig = ""
+			c.hasResultSig = false
+			c.streakStart = now
+			c.repeatRuns = 0
+			c.spinWhat = ""
+		}
+	} else {
+		c.lastSig = ""
+		c.lastWhat = ""
+		c.lastSigID = ""
+		c.lastResultSig = ""
+		c.hasResultSig = false
+		c.streakStart = time.Time{}
+		c.repeatRuns = 0
+		c.spinWhat = ""
+	}
+}
+
+// endResult finishes a tool call and compares its result signature against the
+// previous identical call's result: spinWhat is armed only after the call's
+// result arrives and matches, and only when the call is failing (is_error) or
+// the streak occurred rapidly (inside spinRapidWindow), so slow legitimate
+// non-error polling and calls whose results change are never killed.
+func (c *callClock) endResult(id, resultSig string) {
+	if c == nil {
+		return
+	}
+	c.end(id)
+	if id == "" || resultSig == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if id != c.lastSigID || c.lastSig == "" {
+		return
+	}
+	now := c.clock()
+	if !c.hasResultSig || resultSig != c.lastResultSig {
+		c.lastResultSig = resultSig
+		c.hasResultSig = true
+		c.streakStart = now
+		c.repeatRuns = 1
+		c.spinWhat = ""
+		return
+	}
+	c.repeatRuns++
+	isErr := strings.HasPrefix(resultSig, "true:")
+	if c.repeatRuns >= spinLoopLimit && (isErr || now.Sub(c.streakStart) < spinRapidWindow) {
+		c.spinWhat = c.lastWhat
+	}
+}
+
+func (c *callClock) resetSpin() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.lastSig = ""
+	c.lastWhat = ""
+	c.lastSigID = ""
+	c.lastResultSig = ""
+	c.hasResultSig = false
+	c.streakStart = time.Time{}
+	c.repeatRuns = 0
+	c.spinWhat = ""
+}
+
+// hasWaiter reports whether any currently open tool call is running a known
+// Waypoint waiter command (wp pr wait, wp ci wait, wp request wait, wp slot,
+// wp testsum, wp test), so silent server-held waits are never treated as hung.
+func (c *callClock) hasWaiter() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, t := range c.open {
+		if t.waiter {
+			return true
+		}
+	}
+	return false
+}
+
+func isWaiterWhat(what string) bool {
+	cmd, ok := strings.CutPrefix(strings.TrimSpace(what), "Bash ")
+	if !ok {
+		return false
+	}
+	return isWaiterCmd(cmd)
+}
+
+// toolIsWaiter reports whether a tool call runs a Waypoint waiter, read from
+// its whole uncut input.
+func toolIsWaiter(name string, input map[string]any) bool {
+	cmd, _ := input["command"].(string)
+	return name == "Bash" && isWaiterCmd(cmd)
+}
+
+func isWaiterCmd(cmd string) bool {
+	if strings.TrimSpace(cmd) == "" {
+		return false
+	}
+	for _, sc := range parseShell(cmd) {
+		if len(sc.Words) >= 2 && wpWaiter(&procEntry{args: sc.Words}) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *callClock) spun() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.spinWhat
+}
+
+func (c *callClock) openCount() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.open)
+}
+
+// activeWhat names the currently open tool call(s) (earliest first), or "".
+func (c *callClock) activeWhat() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.open) == 0 {
+		return ""
+	}
+	running := make([]timedCall, 0, len(c.open))
+	for _, t := range c.open {
+		running = append(running, t)
+	}
+	sort.Slice(running, func(i, j int) bool { return running[i].start.Before(running[j].start) })
+	var names []string
+	for _, t := range running[:min(len(running), slowCalls)] {
+		names = append(names, "`"+excerpt(t.what, 120)+"`")
+	}
+	return strings.Join(names, ", ")
 }
 
 // Total returns the number of tool calls started on this clock.
@@ -270,8 +469,10 @@ type claudeEvent struct {
 			Name  string         `json:"name"`
 			Input map[string]any `json:"input"`
 			// A tool call's id, and on its result the call it answers.
-			ID        string `json:"id"`
-			ToolUseID string `json:"tool_use_id"`
+			ID        string          `json:"id"`
+			ToolUseID string          `json:"tool_use_id"`
+			Content   json.RawMessage `json:"content"`
+			IsError   bool            `json:"is_error"`
 		} `json:"content"`
 	} `json:"message"`
 	IsError          bool            `json:"is_error"`
@@ -333,14 +534,19 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 						fmt.Fprintf(out, "%s\n", t)
 					}
 				case "tool_use":
-					fmt.Fprintf(out, "→ %s %s\n", c.Name, hint(c.Input))
-					d.calls.begin(c.ID, c.Name+" "+hint(c.Input))
+					h := hint(c.Input)
+					fmt.Fprintf(out, "→ %s %s\n", c.Name, h)
+					d.calls.beginSig(c.ID, strings.TrimSpace(c.Name+" "+h), toolCallSig(c.Name, c.Input), toolIsWaiter(c.Name, c.Input))
 				}
 			}
 		case "user":
 			for _, c := range ev.Message.Content {
 				if c.Type == "tool_result" {
-					d.calls.end(c.ToolUseID)
+					resSig := ""
+					if len(c.Content) > 0 {
+						resSig = strconv.FormatBool(c.IsError) + ":" + string(bytes.TrimSpace(c.Content))
+					}
+					d.calls.endResult(c.ToolUseID, resSig)
 				}
 			}
 		case "result":

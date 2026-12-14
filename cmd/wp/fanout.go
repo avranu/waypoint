@@ -399,7 +399,7 @@ func launchFanoutItem(f *fanoutView, it *fanoutItemView, tmpl string, prefs *ses
 	l := taskLaunch{tasks: []string{it.Key}, bg: true, model: it.Model, fanout: f.ID, budget: it.Budget,
 		name: strings.TrimSpace(it.Key + " " + truncRunes(it.Title, 60))}
 	prefs.forDir(wt).fill(&l)
-	l.prompt = fanoutPrompt(f, it, startKickoff(context.Background(), wt, l.sessionEnv(os.Environ()), it.Key, it.Title, tmpl))
+	l.prompt = startKickoff(context.Background(), wt, l.sessionEnv(os.Environ()), it.Key, it.Title, tmpl)
 	warnTypedStart(os.Stderr, note(context.Background(), l.prompt))
 	id, text, err := launchBackground(bin, wt, l)
 	if err != nil {
@@ -409,13 +409,6 @@ func launchFanoutItem(f *fanoutView, it *fanoutItemView, tmpl string, prefs *ses
 		return "", errors.New("claude --bg said nothing")
 	}
 	return id, nil
-}
-
-// fanoutPrompt is a package session's first prompt: its kickoff, then
-// what the package is.
-func fanoutPrompt(f *fanoutView, it *fanoutItemView, kickoff string) string {
-	return kickoff + fmt.Sprintf("\n\nThis session is package %d of fan-out #%d: it has its own worktree (branch %s) and a $%.2f budget; if it runs out, you will be told to hand off.",
-		it.Pos, f.ID, it.Branch, it.Budget)
 }
 
 func fanoutID(c *cli, s string) (int64, error) {

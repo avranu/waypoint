@@ -127,8 +127,15 @@ const urgentAuditJob = `(kind = '` + JobAudit + `' AND source = '` + auditSource
 // and urgent pull requests' / pre-PR tasks' audits (WP-686, WP-2287).
 const urgentJob = `(` + urgentRoundJob + ` OR ` + urgentAuditJob + `)`
 
+// armedPRAuditJob is SQL true for a runner_jobs row (table runner_jobs, no
+// alias) that is a code audit attached to an armed open/draft pull request
+// (WP-2349). Armed PR audits are claimed ahead of unarmed PR audits so
+// unarmed drafts cannot starve the merge pipeline.
+const armedPRAuditJob = `(kind = '` + JobAudit + `' AND source = '` + auditSource + `' AND EXISTS (SELECT 1 FROM code_audits a JOIN pull_requests p ON p.id = a.pr_id WHERE a.id = runner_jobs.source_id AND p.armed_at IS NOT NULL AND p.state IN ('open', 'draft')))`
+
 // prAuditJob is SQL true for a runner_jobs row (table runner_jobs, no alias)
-// that is a code audit attached to a pull request, matching claimOrder[2].
+// that is a code audit attached to a pull request, matching claimOrder's PR
+// audit tiers.
 const prAuditJob = `(kind = '` + JobAudit + `' AND source = '` + auditSource + `' AND EXISTS (SELECT 1 FROM code_audits a WHERE a.id = runner_jobs.source_id AND a.pr_id IS NOT NULL))`
 
 // earlyCI is what a round sent before CI finished is told about it.
