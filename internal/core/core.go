@@ -130,6 +130,10 @@ type Service struct {
 	// expireRoundNewsAfterID is the last session_messages id the ended-round
 	// sweep in expireOrphanNews checked (0: from the start; WP-2361).
 	expireRoundNewsAfterID atomic.Int64
+	// shipClaimMu serializes shipNewsNowFor's queued-message read against
+	// enqueueSessionBatch's holder re-check + 'sending' claim so AwaitShipNews
+	// and push delivery never double-deliver the same message (WP-2361).
+	shipClaimMu sync.Mutex
 
 	rnd             func() float64
 	beta            func(a, b float64) float64

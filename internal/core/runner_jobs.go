@@ -371,10 +371,16 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			}
 			in.Cwd = dir
 		}
-		if !cliSessionRE.MatchString(in.CLIID) && in.T3ThreadID == "" {
+		if in.CLIID != "" && !cliSessionRE.MatchString(in.CLIID) {
+			return n, "", nil, invalid("a message job's cli_id is invalid")
+		}
+		if in.CLIID == "" && in.T3ThreadID == "" {
 			return n, "", nil, invalid("a message job needs the session's id")
 		}
 		nonClaude := in.CLI != "" && in.CLI != "claude"
+		if nonClaude && in.T3ThreadID == "" && in.TmuxPane != "" && in.Cwd == "" {
+			return n, "", nil, invalid("a standalone tmux message job needs the session's cwd")
+		}
 		if in.Compact {
 			if nonClaude {
 				return n, "", nil, invalid("a compact job is only for Claude Code sessions")

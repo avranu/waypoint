@@ -126,7 +126,7 @@ func (c *cli) resolveSession(cwd string, requireAgent bool) (id, hcli string) {
 		}
 		id = strings.TrimSpace(os.Getenv("WAYPOINT_SESSION"))
 	}
-	if id == "" && (!requireAgent || c.agentHeader() != "") {
+	if id == "" && c.agentHeader() != "" {
 		if envID, envCLI := harness.DetectEnvSessionID(os.Getenv); envID != "" {
 			id, hcli = envID, envCLI
 		}

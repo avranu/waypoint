@@ -59,6 +59,12 @@ func TestThisSessionMatchesAddSessionHeadersWithSiblingClaudeSession(t *testing.
 	if got := gotHeaders.Get("X-Waypoint-Tmux-Pane"); got != "%9" {
 		t.Errorf("X-Waypoint-Tmux-Pane = %q, want %%9", got)
 	}
+	// With WAYPOINT_AGENT=none (a person running inside an agent shell),
+	// thisSession() must NOT return the Antigravity env session id (Audit 4389.10).
+	t.Setenv("WAYPOINT_AGENT", "none")
+	if got := c.thisSession(); got != "claude-subagent-999" {
+		t.Fatalf("WAYPOINT_AGENT=none thisSession() = %q, want cwd session claude-subagent-999 (not agy-conv-123)", got)
+	}
 }
 
 func TestExecMessageT3DeliveryAndFallback(t *testing.T) {
@@ -152,6 +158,42 @@ func TestExecMessageT3DeliveryAndFallback(t *testing.T) {
 	if !slices.Equal(gotArgs, []string{"thread", "send", "thr-claude-fallback", "-"}) {
 		t.Fatalf("claude fallback args = %v", gotArgs)
 	}
+
+	// 5. Claude session with IfIdle=true skips T3 fallback (keep-warm ping must not queue on a busy T3 thread).
+	gotArgs = nil
+	ifIdle := p.execMessage(context.Background(), newRun(time.Minute), messageJob{
+		CLIID:      "claude-in-t3",
+		CLI:        "claude",
+		T3ThreadID: "thr-claude-fallback",
+		IfIdle:     true,
+		Body:       "keep-warm",
+	})
+	if ifIdle.State != "failed" || len(gotArgs) != 0 {
+		t.Fatalf("IfIdle claude T3 fallback = %+v (args=%v), want failed with no t3 call", ifIdle, gotArgs)
+	}
+
+	// 6. Empty CLIID with valid T3ThreadID succeeds cleanly without recording a note.
+	gotArgs = nil
+	noCLI := p.execMessage(context.Background(), newRun(time.Minute), messageJob{
+		CLI:        "antigravity",
+		T3ThreadID: "thr-no-cliid",
+		Body:       "findings",
+	})
+	if noCLI.State != "done" || !slices.Equal(gotArgs, []string{"thread", "send", "thr-no-cliid", "-"}) {
+		t.Fatalf("empty CLIID T3 = %+v (args=%v), want done", noCLI, gotArgs)
+	}
+
+	// 7. Missing t3 binary fails cleanly with errNoT3.
+	lookPathT3 = func() (string, error) { return "", errors.New("not found") }
+	noT3 := p.execMessage(context.Background(), newRun(time.Minute), messageJob{
+		CLIID:      "agy-1",
+		CLI:        "antigravity",
+		T3ThreadID: "thr-1",
+		Body:       "hi",
+	})
+	if noT3.State != "failed" || !strings.Contains(noT3.Error, "t3") {
+		t.Fatalf("missing t3 binary = %+v, want failed with errNoT3", noT3)
+	}
 }
 
 func TestExecMessageStandaloneTmuxPane(t *testing.T) {
@@ -198,23 +240,28 @@ func TestExecMessageStandaloneTmuxPane(t *testing.T) {
 		t.Fatalf("unexpected tmux calls: %v", calls)
 	}
 
-	// Copy-mode, dead pane, interactive shell, and cwd mismatch all fail cleanly without pasting.
+	// Copy-mode, dead pane, interactive shells (including nu/pwsh), and cwd mismatch all fail cleanly without pasting.
 	for _, tc := range []struct {
 		name string
 		meta string
+		cwd  string
 	}{
-		{"copy-mode", "0\t1\tcodex\t" + workDir},
-		{"dead", "1\t0\tcodex\t" + workDir},
-		{"bash", "0\t0\tbash\t" + workDir},
-		{"login-zsh", "0\t0\t-zsh\t" + workDir},
-		{"cwd-mismatch", "0\t0\tcodex\t" + otherDir},
+		{"copy-mode", "0\t1\tcodex\t" + workDir, workDir},
+		{"dead", "1\t0\tcodex\t" + workDir, workDir},
+		{"bash", "0\t0\tbash\t" + workDir, workDir},
+		{"login-zsh", "0\t0\t-zsh\t" + workDir, workDir},
+		{"nu", "0\t0\tnu\t" + workDir, workDir},
+		{"pwsh", "0\t0\tpwsh\t" + workDir, workDir},
+		{"cwd-mismatch", "0\t0\tcodex\t" + otherDir, workDir},
+		{"empty-cwd", "0\t0\tcodex\t" + workDir, ""},
 	} {
 		calls = nil
 		metaReply = tc.meta
-		if out := p.execMessage(context.Background(), newRun(time.Minute), messageJob{
-			CLIID: "codex-1", CLI: "codex", TmuxPane: "%7", Cwd: workDir, Type: true, Body: "no paste",
-		}); out.State != "failed" || len(calls) != 1 {
-			t.Fatalf("%s pane = %+v (calls=%v), want failed after display-message", tc.name, out, calls)
+		out := p.execMessage(context.Background(), newRun(time.Minute), messageJob{
+			CLIID: "codex-1", CLI: "codex", TmuxPane: "%7", Cwd: tc.cwd, Type: true, Body: "no paste",
+		})
+		if out.State != "failed" || len(calls) > 1 {
+			t.Fatalf("%s pane = %+v (calls=%v), want failed without pasting", tc.name, out, calls)
 		}
 	}
 }
@@ -254,10 +301,59 @@ func TestShipWorkActionNoticeNeverSaysNothingMoreToRun(t *testing.T) {
 	if calls.Load() != 0 {
 		t.Fatalf("expected no wait when NoticeNeedsAgent=true, got %d calls", calls.Load())
 	}
-	if strings.Contains(s, "Nothing more to run: end your turn") {
-		t.Fatalf("early-return ship output still told agent 'Nothing more to run: end your turn':\n%s", s)
+	if strings.Contains(s, "Nothing more to run") || strings.Contains(s, "end your turn") {
+		t.Fatalf("early-return ship output still told agent 'Nothing more to run'/'end your turn':\n%s", s)
 	}
-	if !strings.Contains(s, "Notice: Run `wp relate WP-9 follows WP-1`") || !strings.Contains(s, "Handle the notice above") {
+	if !strings.Contains(s, "Notice: Run `wp relate WP-9 follows WP-1`") || !strings.Contains(s, "Handle the notice above, then run `wp ship` again") {
 		t.Fatalf("missing notice or recovery guidance:\n%s", s)
+	}
+
+	// Also verify review_again.go's doWait wording ("end your turn, and ... Nothing more to run." without a colon).
+	rewritten := heldWithNoticeAction("audit #42, WP-9's adversarial review round, is still going: end your turn, and Waypoint carries the round on — fixes or the pull request. Nothing more to run.")
+	if strings.Contains(strings.ToLower(rewritten), "nothing more to run") || strings.Contains(strings.ToLower(rewritten), "end your turn") {
+		t.Fatalf("heldWithNoticeAction left stop wording behind: %q", rewritten)
+	}
+	if !strings.Contains(rewritten, "Handle the notice above, then run `wp ship` again") {
+		t.Fatalf("heldWithNoticeAction missing guidance: %q", rewritten)
+	}
+}
+
+func TestWaitHeldShipPullNoticeCarryOverAndErrorPrint(t *testing.T) {
+	origReopen := reopenPR
+	t.Cleanup(func() { reopenPR = origReopen })
+	no := false
+
+	// 1. Pull outcome carries o.Notice onto o2 when o2.Notice is empty (no duplicate).
+	c, out, _ := waitEnv(t, say(map[string]any{"outcome": "pull", "text": "PR #12 opened"}))
+	reopenPR = func(_ *cli, _ prOpenFlags) (*openedPR, []byte, error) {
+		return &openedPR{Existing: true}, []byte(`{}`), nil
+	}
+	review, force := false, false
+	waitTO := 5 * time.Second
+	so := shipOpts{noWait: &no, waitTimeout: &waitTO}
+	o2, _, done, err := c.waitHeldShip(prOpenFlags{review: &review, force: &force}, so, &openedPR{
+		Notice:           "Stacked on main",
+		NoticeNeedsAgent: &no,
+	}, []byte(`{}`), "WP-9", "")
+	if err != nil || done || o2 == nil || o2.Notice != "Stacked on main" {
+		t.Fatalf("pull carry-over = (o2=%+v, done=%v, err=%v), want Notice='Stacked on main'", o2, done, err)
+	}
+	if strings.Contains(out.String(), "Notice: Stacked on main") {
+		t.Fatalf("pull success printed Notice early before caller prints o2:\n%s", out.String())
+	}
+
+	// 2. Pull outcome prints o.Notice when reopenPR returns an error.
+	c2, out2, _ := waitEnv(t, say(map[string]any{"outcome": "pull", "text": "PR #12 opened"}))
+	reopenPR = func(_ *cli, _ prOpenFlags) (*openedPR, []byte, error) {
+		return nil, nil, errors.New("forge timeout")
+	}
+	if _, _, _, err := c2.waitHeldShip(prOpenFlags{review: &review, force: &force}, so, &openedPR{
+		Notice:           "Stacked on main",
+		NoticeNeedsAgent: &no,
+	}, []byte(`{}`), "WP-9", ""); err == nil {
+		t.Fatal("expected error from reopenPR")
+	}
+	if !strings.Contains(out2.String(), "Notice: Stacked on main") {
+		t.Fatalf("pull error path dropped Notice:\n%s", out2.String())
 	}
 }

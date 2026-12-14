@@ -121,6 +121,53 @@ func TestT3AndTmuxDeliveryCapture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Invalid thread id and pane are rejected by both SessionHook and EnsureCLISessionWithDelivery (Audit 4389.17).
+	badHookRes, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{{
+		Event:      "SessionStart",
+		SessionID:  "agy-bad-vals",
+		Machine:    "box",
+		CLI:        "antigravity",
+		Cwd:        "/work/app",
+		T3ThreadID: "--evil-flag",
+		TmuxPane:   "not-a-pane",
+		At:         a.clockNow().UnixMilli(),
+	}})
+	if err != nil || badHookRes.Session == 0 {
+		t.Fatalf("bad-vals SessionHook: session=%d err=%v", badHookRes.Session, err)
+	}
+	badHookSess, _ := a.s.sessionByID(a.ctx, a.s.db.R, a.admin, badHookRes.Session)
+	if badHookSess.T3ThreadID != "" || badHookSess.TmuxPane != "" {
+		t.Fatalf("invalid hook values were stored: t3=%q pane=%q", badHookSess.T3ThreadID, badHookSess.TmuxPane)
+	}
+	badHdrID := a.s.EnsureCLISessionWithDelivery(a.ctx, agActor, "agy-bad-hdr", "box", "antigravity", "/work/app", "", "", "--inject", "bad-pane")
+	if badHdrID == 0 {
+		t.Fatal("EnsureCLISessionWithDelivery with bad delivery headers should still register session")
+	}
+	badHdrSess, _ := a.s.sessionByID(a.ctx, a.s.db.R, a.admin, badHdrID)
+	if badHdrSess.T3ThreadID != "" || badHdrSess.TmuxPane != "" {
+		t.Fatalf("invalid header values were stored: t3=%q pane=%q", badHdrSess.T3ThreadID, badHdrSess.TmuxPane)
+	}
+
+	// ownStartFinished with no runner/machine must NOT match by cwd alone (Audit 4389.8).
+	nomachSessID := a.s.EnsureCLISessionWithDelivery(a.ctx, agActor, "agy-nomach", "box", "antigravity", "/work/wt-nomach", "", "", "", "")
+	stepNoMachRes, err := a.s.db.W.Exec(`INSERT INTO autopilot_steps(user_id, project_id, session_id, stop_at, state, due_at, next_issue, created_at, updated_at)
+		VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?)`, a.admin.ID(), a.p.ID, now, StepStarting, now, issue.ID, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stepNoMachID, _ := stepNoMachRes.LastInsertId()
+	stNoMach, _ := scanStep(a.s.db.R.QueryRow(`SELECT `+stepCols+` FROM autopilot_steps WHERE id = ?`, stepNoMachID))
+	a.s.ownStartFinished(a.ctx, stNoMach, &RunnerJob{ID: 0, State: "done"}, AutopilotJobResult{
+		Outcome:    "started",
+		Via:        "t3",
+		T3ThreadID: "thr-nomach-99",
+		Worktree:   "/work/wt-nomach",
+	}, now+1000)
+	nomachSess, _ := a.s.sessionByID(a.ctx, a.s.db.R, a.admin, nomachSessID)
+	if nomachSess.T3ThreadID != "" {
+		t.Fatalf("ownStartFinished with empty machine bound t3_thread_id = %q by cwd alone", nomachSess.T3ThreadID)
+	}
+
 	var boxRunnerID int64
 	if err := a.s.db.R.QueryRow(`SELECT id FROM runners WHERE name = 'box'`).Scan(&boxRunnerID); err != nil {
 		t.Fatal(err)
@@ -321,6 +368,46 @@ func TestStandaloneTmuxNonClaudeDeliveryAndUnpushableSkip(t *testing.T) {
 		t.Fatalf("tmux MessageJob = %+v, want CLI=codex TmuxPane=%%14 Type=true non-empty Cwd", mj)
 	}
 
+	// 4b. Standalone tmux session with empty cwd skips in postToSession, and
+	// checkRunnerInput rejects empty cwd on standalone tmux and malformed non-empty CLIID (Audit 4389.5, 4389.26).
+	aCwd, _, roundCwd := shipNewsEnv(t)
+	enableDeliveryFeatures(t, aCwd)
+	if _, err := aCwd.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'codex', tmux_pane = '%19', cwd = '', state = 'idle' WHERE id = ?`, aCwd.session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aCwd.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundRunning, roundCwd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aCwd.s.storeMessage(aCwd.ctx, aCwd.session, "no cwd", "review:"+itoa64(roundCwd), messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if aCwd.s.postToSession(aCwd.ctx, aCwd.session, true) {
+		t.Fatal("expected postToSession to skip standalone tmux session with empty cwd")
+	}
+	if _, _, _, err := checkRunnerInput(JobMessage, json.RawMessage(`{"cli_id":"codex-1","cli":"codex","tmux_pane":"%19","body":"hi"}`)); err == nil {
+		t.Fatal("checkRunnerInput accepted standalone tmux MessageJob without cwd")
+	}
+	if _, _, _, err := checkRunnerInput(JobMessage, json.RawMessage(`{"cli_id":"bad cli id!","cli":"antigravity","t3_thread_id":"thr-1","body":"hi"}`)); err == nil {
+		t.Fatal("checkRunnerInput accepted malformed non-empty cli_id with valid t3_thread_id")
+	}
+
+	// 4c. Waiting standalone tmux session with state='working' and stopped_at set still pushes (Audit 4389.20).
+	aWaitTmux, _, roundWaitTmux := shipNewsEnv(t)
+	enableDeliveryFeatures(t, aWaitTmux)
+	nowWT := aWaitTmux.clockNow().UnixMilli()
+	if _, err := aWaitTmux.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'codex', tmux_pane = '%21', cwd = '/work/app', state = 'working', stopped_at = ?, last_seen_at = ? WHERE id = ?`, nowWT, nowWT, aWaitTmux.session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aWaitTmux.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundRunning, roundWaitTmux); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := aWaitTmux.s.storeMessage(aWaitTmux.ctx, aWaitTmux.session, "stopped-working finding", "review:"+itoa64(roundWaitTmux), messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if !aWaitTmux.s.postToSession(aWaitTmux.ctx, aWaitTmux.session, true) {
+		t.Fatal("expected postToSession(waiting=true) to push to working+stopped_at standalone tmux session")
+	}
+
 	// 5. Taskless branch-keyed ship wait protects its review round from duplicate push.
 	a3, _, round3 := shipNewsEnv(t)
 	enableDeliveryFeatures(t, a3)
@@ -349,7 +436,9 @@ func TestStandaloneTmuxNonClaudeDeliveryAndUnpushableSkip(t *testing.T) {
 		t.Fatalf("deliverCLIReview pushed JobMessage while branch-keyed ship wait was active: %+v", a3.jobs[jobsBefore3:])
 	}
 
-	// 6. Push delivery caps repeated permanent failures within pushFailureWindow.
+	// 6. Push delivery caps repeated automated failures within pushFailureWindow
+	// (boundary: old >1h failures, cancelled jobs, and 4 recent failures still push;
+	// 5 recent failures cap automated news while still allowing human messages; Audit 4389.6/14/16).
 	a4, _, round4 := shipNewsEnv(t)
 	enableDeliveryFeatures(t, a4)
 	now4 := a4.clockNow().UnixMilli()
@@ -359,23 +448,51 @@ func TestStandaloneTmuxNonClaudeDeliveryAndUnpushableSkip(t *testing.T) {
 	if _, err := a4.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundRunning, round4); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a4.s.storeMessage(a4.ctx, a4.session, "retry finding", "review:"+itoa64(round4), messageFrom{}, false); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < maxPushFailuresPerHour; i++ {
-		res, err := a4.s.db.W.Exec(`INSERT INTO message_batches(session_id, created_at) VALUES (?,?)`, a4.session, now4-int64(i)*1000)
+	insertFail := func(state string, at int64) {
+		res, err := a4.s.db.W.Exec(`INSERT INTO message_batches(session_id, created_at) VALUES (?,?)`, a4.session, at)
 		if err != nil {
 			t.Fatal(err)
 		}
 		bid, _ := res.LastInsertId()
 		if _, err := a4.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, title, input, label, timeout, state, source, source_id, created_at)
-			VALUES (?, ?, 'fail', '{}', 'box', 60, 'failed', ?, ?, ?)`,
-			a4.admin.ID(), JobMessage, sessionBatchSource, bid, now4-int64(i)*1000); err != nil {
+			VALUES (?, ?, 'fail', '{}', 'box', 60, ?, ?, ?, ?)`,
+			a4.admin.ID(), JobMessage, state, sessionBatchSource, bid, at); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// 5 failures older than pushFailureWindow + 5 recent cancelled + 4 recent failed -> still below cap (4 < 5).
+	for i := 0; i < maxPushFailuresPerHour; i++ {
+		insertFail("failed", now4-pushFailureWindow.Milliseconds()-int64(i+1)*1000)
+		insertFail("cancelled", now4-int64(i+1)*1000)
+	}
+	for i := 0; i < maxPushFailuresPerHour-1; i++ {
+		insertFail("failed", now4-int64(i+1)*1000)
+	}
+	if _, err := a4.s.storeMessage(a4.ctx, a4.session, "below cap finding", "review:"+itoa64(round4), messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if !a4.s.postToSession(a4.ctx, a4.session, true) {
+		t.Fatal("expected postToSession to push when below maxPushFailuresPerHour (old + cancelled + 4 recent)")
+	}
+	// Reset message to queued and add the 5th recent failure -> automated news now capped.
+	if _, err := a4.s.db.W.Exec(`UPDATE session_messages SET state = 'queued' WHERE session_id = ?`, a4.session); err != nil {
+		t.Fatal(err)
+	}
+	insertFail("failed", now4-500)
 	if a4.s.postToSession(a4.ctx, a4.session, true) {
-		t.Fatal("expected postToSession to stop pushing after hitting maxPushFailuresPerHour")
+		t.Fatal("expected postToSession to cap automated news after hitting maxPushFailuresPerHour")
+	}
+	// Human message still pushes even when automated failure cap is tripped.
+	if _, err := a4.s.storeMessage(a4.ctx, a4.session, "human note", "", messageFrom{by: a4.admin.ID()}, false); err != nil {
+		t.Fatal(err)
+	}
+	jobsBeforeHuman := len(a4.jobs)
+	if !a4.s.postToSession(a4.ctx, a4.session, true) || len(a4.jobs) != jobsBeforeHuman+1 {
+		t.Fatalf("expected human message to bypass automated failure cap (jobs=%d)", len(a4.jobs)-jobsBeforeHuman)
+	}
+	var humanJob MessageJob
+	if err := json.Unmarshal(a4.jobs[jobsBeforeHuman].Input, &humanJob); err != nil || !humanJob.FromPerson || !strings.Contains(humanJob.Body, "human note") {
+		t.Fatalf("human bypass job = %+v (err=%v), want FromPerson=true with human note", humanJob, err)
 	}
 }
 

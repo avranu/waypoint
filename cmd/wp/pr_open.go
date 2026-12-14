@@ -200,17 +200,23 @@ func (o *openedPR) heldLines(withHeld bool) []string {
 	return l
 }
 
-// nothingMoreToRunRE strips any server "Nothing more to run: ..." clause when
-// wp ship returns early for an action-required Notice (WP-2361).
-var nothingMoreToRunRE = lazyre.New(`(?i)\s*nothing more to run:[^.\n]*(?:\.\s*|,\s*and\s*|$)`)
+// nothingMoreToRunRE and endYourTurnRE strip server "end your turn" /
+// "Nothing more to run" instructions when wp ship returns early for an
+// action-required Notice (WP-2361).
+var (
+	nothingMoreToRunRE = lazyre.New(`(?i)\s*nothing more to run(?:[:.][^.\n]*)?(?:\.\s*|,\s*and\s*|$)`)
+	endYourTurnRE      = lazyre.New(`(?i)(?:[:,]\s*|\s+)end your turn(?:,\s*and\s+[^.\n]*)?(?:\.\s*|$)`)
+)
 
 // heldWithNoticeAction rewrites a wait-style Held message when wp ship
 // returns early without waiting because a Notice asks the agent to act
-// (WP-2361): never tell the agent "Nothing more to run: end your turn."
+// (WP-2361): never tell the agent "Nothing more to run" or "end your turn"
 // when there is an action-required notice and the review is still running.
 func heldWithNoticeAction(held string) string {
-	s := strings.TrimSpace(nothingMoreToRunRE.ReplaceAllString(held, " "))
-	note := "Handle the notice above; the review is still running and findings will come to this session (once handled, run `wp ship` again if you want to wait here)."
+	s := nothingMoreToRunRE.ReplaceAllString(held, " ")
+	s = endYourTurnRE.ReplaceAllString(s, ". ")
+	s = strings.TrimSpace(strings.ReplaceAll(s, " .", "."))
+	note := "Handle the notice above, then run `wp ship` again to wait for the review's findings."
 	if s == "" {
 		return note
 	}

@@ -377,10 +377,12 @@ func cleanTmuxPane(s string) string {
 }
 
 // cliPolledSession reports whether x is any non-Claude coding agent harness
-// (e.g. Antigravity, Codex, OpenCode, Gemini CLI) that does not use
-// Waypoint's tmux prompt-typing runner and instead receives review findings
-// via wp ship's AwaitShipNews or, when unheld, via UserPromptSubmit
-// (marked delivered directly by the hook without AckShipNews; WP-2021, WP-2139).
+// (e.g. Antigravity, Codex, OpenCode, Gemini CLI) that does not use Claude
+// Code's native inbox socket or ~/.claude/sessions/ autopilot restart path.
+// It receives review findings via wp ship's AwaitShipNews while held, via T3
+// thread push (`t3 thread send`) or standalone tmux pane push when unheld and
+// a target is recorded, or via UserPromptSubmit hooks when available
+// (WP-2021, WP-2139, WP-2361).
 func cliPolledSession(x *AgentSession) bool {
 	return x != nil && x.CLI != "" && x.CLI != "claude"
 }

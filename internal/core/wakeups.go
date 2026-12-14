@@ -303,6 +303,10 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 				skip("the tmux session has no valid cli_id")
 				return false
 			}
+			if _, ok := cleanDir(cwd); !ok {
+				skip("the tmux session has no valid cwd")
+				return false
+			}
 		default:
 			s.cancelSessionEndedRoundNews(ctx, sessionID)
 			skip("non-Claude session has no T3 thread or tmux pane for push delivery")
@@ -344,14 +348,6 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 				return false
 			}
 		}
-		var recentFails int
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM message_batches b
-			JOIN runner_jobs j ON j.source = ? AND j.source_id = b.id
-			WHERE b.session_id = ? AND j.state IN ('failed', 'cancelled') AND b.created_at > ?`,
-			sessionBatchSource, sessionID, nowMS-pushFailureWindow.Milliseconds()).Scan(&recentFails); err == nil && recentFails >= maxPushFailuresPerHour {
-			skip("push delivery reached failure cap for this hour")
-			return false
-		}
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
 		WHERE m.session_id = ? AND m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NULL ORDER BY m.id`, sessionID)
@@ -383,6 +379,19 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 			autoMsgs = append(autoMsgs, m)
 		}
 	}
+	// Cap repeated automated push failures (e.g. deleted T3 thread or closed
+	// tmux pane) without blocking human messages or request decisions (WP-2361).
+	if isNonClaude && len(autoMsgs) > 0 {
+		var recentFails int
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM message_batches b
+			JOIN runner_jobs j ON j.source = ? AND j.source_id = b.id
+			WHERE b.session_id = ? AND j.state = 'failed' AND b.created_at > ?`,
+			sessionBatchSource, sessionID, nowMS-pushFailureWindow.Milliseconds()).Scan(&recentFails); err == nil && recentFails >= maxPushFailuresPerHour {
+			s.log.WarnContext(ctx, "push delivery paused: failure cap reached for this hour",
+				"session", sessionID, "cli", cliName, "recent_failures", recentFails, "queued_auto", len(autoMsgs))
+			autoMsgs = nil
+		}
+	}
 	// Keep person words/decisions and automated news in separate batches so
 	// automated news never piggybacks on FromPerson=true and cannot lift a
 	// quota-guard stop or disarm the command guard (2902.1 / 2903.2).
@@ -406,7 +415,12 @@ func (s *Service) enqueueSessionBatch(ctx context.Context, sessionID, user int64
 		return false
 	}
 	var sentMsgs []*SessionMessage
+	s.shipClaimMu.Lock()
+	held := s.shipWaits.holder(ctx, s.db.R, s.now(), sessionID)
 	for _, m := range msgs {
+		if held(m) {
+			continue
+		}
 		res, err := s.db.W.ExecContext(ctx, `UPDATE session_messages SET state = 'sending', sent_with = ? WHERE id = ? AND state = 'queued'`, batch, m.ID)
 		if err != nil {
 			continue
@@ -415,6 +429,7 @@ func (s *Service) enqueueSessionBatch(ctx context.Context, sessionID, user int64
 			sentMsgs = append(sentMsgs, m)
 		}
 	}
+	s.shipClaimMu.Unlock()
 	var sentReqs []*Request
 	for _, rq := range reqs {
 		res, err := s.db.W.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, sent_with = ? WHERE id = ? AND delivered_at IS NULL`, s.nowMS(), batch, rq.ID)
@@ -658,10 +673,12 @@ const repostNewsBatchMax = 50
 // tries, posted to or not.
 const repostNewsScanMax = 200
 
-// repostQueuedNews posts the audit and check news still queued to the idle
-// sessions that can take it now (WP-1370): the news a round waits on must
-// not depend on the one try made when it was queued. Sessions that are still
-// actively working (no Stop recorded), left alone, missing a CLI id, or timed
+// repostQueuedNews posts the review, audit, check and stage news still queued
+// to the sessions that can take it now (WP-1370, WP-2361): the news a round
+// waits on must not depend on the one try made when it was queued. Claude and
+// standalone tmux sessions require a CLI id and an idle/stopped state; T3
+// non-Claude sessions route by t3_thread_id (t3 thread send queues without
+// interrupting). Sessions that are left alone, lack a push target, or timed
 // out as ended are filtered out up front. Each pass then tries at most
 // repostNewsScanMax sessions, resuming after the last session the previous
 // pass tried (repostNewsAfterID) and wrapping at the end, and posts to at most

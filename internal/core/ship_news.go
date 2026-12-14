@@ -429,9 +429,11 @@ func (s *Service) shipNewsNow(ctx context.Context, session, task int64) (*ShipNe
 }
 
 func (s *Service) shipNewsNowFor(ctx context.Context, session, task int64, branch string) (*ShipNews, error) {
+	s.shipClaimMu.Lock()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
 		WHERE m.session_id = ? AND m.state = 'queued' AND `+shipReviewNewsSQL+` ORDER BY m.id`, session)
 	if err != nil {
+		s.shipClaimMu.Unlock()
 		return nil, err
 	}
 	var mine []*SessionMessage
@@ -439,11 +441,13 @@ func (s *Service) shipNewsNowFor(ctx context.Context, session, task int64, branc
 		m, err := scanMessage(rows)
 		if err != nil {
 			rows.Close()
+			s.shipClaimMu.Unlock()
 			return nil, err
 		}
 		mine = append(mine, m)
 	}
 	rows.Close()
+	s.shipClaimMu.Unlock()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}

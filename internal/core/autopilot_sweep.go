@@ -415,9 +415,9 @@ func (s *Service) ownStartFinished(ctx context.Context, st *stepRow, job *Runner
 					}
 					_ = s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
 						WHERE user_id = ? AND started_at >= (SELECT created_at FROM autopilot_steps WHERE id = ?)
-						  AND (t3_thread_id = ? OR (? != '' AND cwd = ? AND (? = '' OR machine = ?)))
+						  AND (t3_thread_id = ? OR (? != '' AND ? != '' AND cwd = ? AND machine = ?))
 						ORDER BY (t3_thread_id = ?) DESC, id DESC LIMIT 1`,
-						st.userID, st.id, tid, wt, wt, mach, mach, tid).Scan(&next)
+						st.userID, st.id, tid, wt, mach, wt, mach, tid).Scan(&next)
 				}
 				if next.Valid {
 					_, _ = s.db.W.ExecContext(ctx, `UPDATE agent_sessions SET t3_thread_id = ? WHERE id = ? AND t3_thread_id = ''`, tid, next.Int64)

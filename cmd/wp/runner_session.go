@@ -435,18 +435,23 @@ func (p *runnerProc) execT3Message(ctx context.Context, run *jobRun, in messageJ
 // execTmuxPaneMessage must never paste review text + Enter (WP-2361).
 var tmuxShellCommands = map[string]bool{
 	"sh": true, "bash": true, "zsh": true, "dash": true, "fish": true,
-	"csh": true, "tcsh": true, "ksh": true, "ash": true, "login": true,
+	"csh": true, "tcsh": true, "ksh": true, "ash": true, "nu": true,
+	"nushell": true, "pwsh": true, "xonsh": true, "elvish": true, "ion": true,
+	"osh": true, "ysh": true, "oil": true, "rc": true, "login": true,
 	"su": true, "sudo": true,
 }
 
 // execTmuxPaneMessage pastes Body into a standalone tmux pane ("%<digits>")
 // hosting a non-Claude CLI session (WP-2361). Refuses dead panes, copy mode,
-// interactive shells, and panes whose working directory no longer matches the
-// session's cwd.
+// interactive shells, missing cwd, and panes whose working directory no longer
+// matches the session's cwd.
 func (p *runnerProc) execTmuxPaneMessage(ctx context.Context, run *jobRun, in messageJob) outcome {
 	pane := strings.TrimSpace(in.TmuxPane)
 	if !core.ValidTmuxPane(pane) {
 		return failed("invalid tmux pane %q", pane)
+	}
+	if strings.TrimSpace(in.Cwd) == "" {
+		return failed("standalone tmux message requires session cwd verification")
 	}
 	meta, err := runTmux(ctx, "", nil, "display-message", "-p", "-t", pane, "#{pane_dead}\t#{pane_in_mode}\t#{pane_current_command}\t#{pane_current_path}")
 	if err != nil {
@@ -466,11 +471,9 @@ func (p *runnerProc) execTmuxPaneMessage(ctx context.Context, run *jobRun, in me
 	if cmdName == "" || tmuxShellCommands[cmdName] {
 		return failed("tmux pane %s is running a shell (%q), not the agent CLI", pane, strings.TrimSpace(parts[2]))
 	}
-	if in.Cwd != "" {
-		panePath := strings.TrimSpace(parts[3])
-		if panePath == "" || realDir(panePath) != realDir(in.Cwd) {
-			return failed("tmux pane %s cwd %q does not match session cwd %q", pane, panePath, in.Cwd)
-		}
+	panePath := strings.TrimSpace(parts[3])
+	if panePath == "" || realDir(panePath) != realDir(in.Cwd) {
+		return failed("tmux pane %s cwd %q does not match session cwd %q", pane, panePath, in.Cwd)
 	}
 	if !in.FromPerson && in.CLIID != "" {
 		if err := p.c.noteRunnerMessage(in.CLIID, in.Body); err != nil {

@@ -252,9 +252,13 @@ func (c *StepCtx) tellBySocket(x *AgentSession, m *SessionMessage) error {
 	}
 	if isNonClaude && t3Thread == "" && tmuxPane != "" {
 		// Standalone tmux typing must not paste over a busy agent or user
-		// input; wait until the session is idle (WP-2361).
+		// input, and requires a valid cwd so the runner can verify the pane
+		// still hosts this session's directory (WP-2361).
 		effState := sessionState(x.State, x.LastSeenAt.UnixMilli(), c.S.nowMS())
 		if x.State != SessionIdle && effState != SessionIdle {
+			return nil
+		}
+		if _, ok := cleanDir(x.Cwd); !ok {
 			return nil
 		}
 	}
