@@ -903,6 +903,13 @@ func runWithResilience(
 			MaxBudgetUSD: share,
 		})
 		actualCost = r.Usage.CostUSD
+		// Spend we cannot measure (unpriced model, or a call that failed or
+		// timed out before reporting cost) is charged at its reserved share,
+		// so --budget still bounds the batch.
+		if actualCost <= 0 && share > 0 && !r.RateLimited && !r.PlanLimit && r.ErrorKind != StatusRateLimited && r.ErrorKind != "canceled" &&
+			(r.Usage.Unpriced || err != nil || r.ErrorKind != "") {
+			actualCost = share
+		}
 		totalUsage.Add(r.Usage)
 		totalToolCalls += r.ToolCalls
 		if r.PlanLimit || r.RateLimited || r.ErrorKind == StatusRateLimited {

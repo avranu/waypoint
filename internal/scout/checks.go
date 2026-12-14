@@ -223,6 +223,11 @@ func VerifyEvidence(root string, ev Evidence) QuoteCheck {
 		out.Reason = "path is a directory"
 		return out
 	}
+	if !fi.Mode().IsRegular() {
+		out.Status = QuoteMissingFile
+		out.Reason = "path is not a regular file"
+		return out
+	}
 	if fi.Size() > maxEvidenceFileBytes {
 		out.Status = QuoteFileTooLarge
 		out.Reason = fmt.Sprintf("file size %d exceeds %d byte limit", fi.Size(), maxEvidenceFileBytes)

@@ -254,6 +254,10 @@ func (s *Store) List(repoSlug string, all bool, limit int) ([]BundleMeta, error)
 // preserving keepID. Only directories containing a readable bundle.json whose
 // Meta.RepoSlug matches repoSlug are ever considered; non-bundle directories
 // and other repositories' bundles are never touched.
+// inFlightGrace protects partial bundles of runs that may still be running;
+// older partials are treated as crashed and prunable.
+const inFlightGrace = 12 * time.Hour
+
 func (s *Store) Prune(keepID, repoSlug string) {
 	maxKeep := s.MaxBundles
 	if maxKeep <= 0 {
@@ -267,6 +271,7 @@ func (s *Store) Prune(keepID, repoSlug string) {
 		dirName   string
 		bundleID  string
 		createdAt time.Time
+		inFlight  bool
 	}
 	var items []bundleItem
 	for _, e := range entries {
@@ -291,6 +296,7 @@ func (s *Store) Prune(keepID, repoSlug string) {
 			dirName:   dirName,
 			bundleID:  header.Meta.ID,
 			createdAt: header.Meta.CreatedAt,
+			inFlight:  header.Meta.Partial && time.Since(header.Meta.CreatedAt) < inFlightGrace,
 		})
 	}
 	if len(items) <= maxKeep {
@@ -303,7 +309,7 @@ func (s *Store) Prune(keepID, repoSlug string) {
 		return items[i].dirName > items[j].dirName
 	})
 	for _, it := range items[maxKeep:] {
-		if it.dirName == keepID || (it.bundleID != "" && it.bundleID == keepID) {
+		if it.inFlight || it.dirName == keepID || (it.bundleID != "" && it.bundleID == keepID) {
 			continue
 		}
 		_ = os.RemoveAll(filepath.Join(s.Root, it.dirName))

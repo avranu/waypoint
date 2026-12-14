@@ -686,11 +686,7 @@ func checkScoutConfinement(models []scout.ModelSpec, confine bool) error {
 }
 
 var scoutSymlinkSkipDirs = map[string]bool{
-	".git":         true,
-	"node_modules": true,
-	"vendor":       true,
-	".venv":        true,
-	".cache":       true,
+	".git": true,
 }
 
 func isWithinDir(root, target string) bool {
@@ -731,7 +727,8 @@ func symlinkEscapesRoot(realRoot, linkPath string) bool {
 }
 
 // findEscapingSymlinks performs a fast read-only scan of repoRoot (skipping
-// .git, node_modules, vendor, .venv, .cache) and returns sorted repo-relative
+// .git only: dependency directories are scanned because the model's
+// tools can follow their symlinks too) and returns sorted repo-relative
 // paths of any symlinks pointing outside the resolved repoRoot.
 func findEscapingSymlinks(repoRoot string) ([]string, error) {
 	absRoot, err := filepath.Abs(repoRoot)

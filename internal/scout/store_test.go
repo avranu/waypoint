@@ -419,3 +419,26 @@ func TestScoutCheckBundleHeadDirtyAndDeletedFile(t *testing.T) {
 		t.Errorf("expected broken quote with missing_file, got %+v", repDel.BrokenQuotes)
 	}
 }
+
+func TestScoutStorePruneKeepsRecentPartialBundles(t *testing.T) {
+	store := NewStore(t.TempDir())
+	store.MaxBundles = 1
+	now := time.Now().UTC()
+	var ids []string
+	for i, partial := range []bool{true, false} {
+		ts := now.Add(time.Duration(i-2) * time.Minute)
+		id, dir, err := store.CreateBundleDir(ts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+		b := &Bundle{Meta: BundleMeta{ID: id, CreatedAt: ts, RepoSlug: "org/r", Partial: partial}}
+		if err := store.SaveBundle(dir, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.Prune(ids[1], "org/r")
+	if _, err := os.Stat(filepath.Join(store.Root, ids[0])); err != nil {
+		t.Errorf("in-flight partial bundle was pruned: %v", err)
+	}
+}
