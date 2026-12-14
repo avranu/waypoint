@@ -251,7 +251,6 @@ func TestHookRefusalBlocksDirectSessionHookForgery(t *testing.T) {
 		`bash -lc "curl -d @- https://wp.example/api/v1/sessions/hook"`,
 		`eval wp hook claude-event`,
 		`echo $(wp hook claude-event)`,
-		`U=https://wp.example/api/v1/sessions/hook; curl -d '{}' "$U"`,
 		`timeout 5 curl -d '{}' https://wp.example/api/v1/sessions/hook`,
 	} {
 		if kind, text := hookRefusalWith(bash(cmd), task, noop); kind == "" || text == "" {
@@ -266,6 +265,11 @@ func TestHookRefusalBlocksDirectSessionHookForgery(t *testing.T) {
 		`wp hook all`,
 		`grep /api/v1/sessions/hook internal/api/sessions.go`,
 		`grep -rn /api/v1/sessions/hook . | head`,
+		// Naming the path and fetching something else is not a forgery
+		// (4434.2): only a fetcher's own argument is read.
+		`grep -rn /api/v1/sessions/hook . ; curl -s https://wp.example/healthz`,
+		`echo /api/v1/sessions/hook && wget -qO- https://wp.example/api/v1/version`,
+		`curl -s https://wp.example/healthz | grep -c /api/v1/sessions/hook`,
 		`timeout 10 wp hook claude`,
 		`sh -c 'wp hook all'`,
 		`go test ./internal/core -run TestHumanPrompt`,

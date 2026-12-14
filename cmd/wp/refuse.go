@@ -100,22 +100,19 @@ func (c *cli) countNudge(kind string, wait time.Duration) {
 // Waypoint's internal session-hook runners or send HTTP requests to
 // /api/v1/sessions/hook (WP-2352). Only the harness itself invokes hooks;
 // an agent running them from Bash could attempt to forge session events.
-// It reads through the wrappers the guard reads through (env, timeout,
-// nohup, nice, xargs, wp slot run…), root wrappers and sh -c / eval bodies,
-// and refuses a fetch on a command line that names the hook path anywhere,
-// such as in a variable it set first. A URL built out of pieces, or a script
-// file that posts the event, is past what a static read of the command can
-// see; the server refuses agent-bound tokens, and harness attestation for a
-// person's own token is WP-2356.
+//
+// It is a guardrail for the plain forms, not the boundary: no static read of
+// a shell command can see a URL built from pieces or kept in a variable, a
+// script file or an interpreter that posts the event. So it reads only what
+// the command line itself runs: `wp hook <runner>` and a fetcher whose own
+// argument names the hook path, through the guard's wrappers (env, timeout,
+// nohup, nice, xargs, wp slot run…), root wrappers, substitutions and
+// sh -c / eval bodies. It never refuses on the path merely appearing
+// elsewhere in the line (4434.2). The boundary is the server: it refuses
+// agent-bound tokens, and harness attestation for a person's own token in
+// the agent's shell is WP-2356.
 func sessionHookForgeRefusal(command string) string {
-	cmds := parseShell(command)
-	if msg := sessionHookForgeCmds(cmds, 0); msg != "" {
-		return msg
-	}
-	if strings.Contains(command, sessionHookPath) && hookFetches(cmds, 0) {
-		return sessionHookFetchRefusal
-	}
-	return ""
+	return sessionHookForgeCmds(parseShell(command), 0)
 }
 
 const (
@@ -221,32 +218,4 @@ func sessionHookForgeCmds(cmds []*guardCmd, depth int) string {
 		}
 	}
 	return ""
-}
-
-// hookFetches: a command of cmds, through wrappers, substitutions and shell
-// bodies, sends an HTTP request.
-func hookFetches(cmds []*guardCmd, depth int) bool {
-	if depth > sessionHookMaxDepth {
-		return false
-	}
-	for _, c := range cmds {
-		for _, sub := range c.Subs {
-			if hookFetches(sub, depth+1) {
-				return true
-			}
-		}
-		words := hookForgeWords(c)
-		if len(words) == 0 {
-			continue
-		}
-		if bin := path.Base(words[0]); isFetcher(bin) || bin == "http" || bin == "httpie" {
-			return true
-		}
-		for _, body := range shellBodies(words) {
-			if hookFetches(body, depth+1) {
-				return true
-			}
-		}
-	}
-	return false
 }
