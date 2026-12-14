@@ -236,6 +236,23 @@ func TestHookRefusalBlocksDirectSessionHookForgery(t *testing.T) {
 		`curl -X POST https://wp.example/api/v1/sessions/hook -d '{}'`,
 		`curl -s https://wp.example/api/v1/sessions/hook`,
 		`wget --post-data='{}' https://wp.example/api/v1/sessions/hook`,
+		// Wrappers with their own positional arguments and flags (4342.1).
+		`timeout 10 wp hook claude-event`,
+		`timeout -s KILL 10 wp hook claude-event`,
+		`env -u X wp hook run antigravity event`,
+		`nohup wp hook claude-event`,
+		`nice -n 5 wp hook claude-event`,
+		`setsid wp hook antigravity-event`,
+		`time wp hook claude-event`,
+		`sudo -u me wp hook claude-event`,
+		`xargs wp hook claude-event < /dev/null`,
+		`echo x | xargs -I{} wp hook claude-event`,
+		`sh -c 'wp hook claude-event'`,
+		`bash -lc "curl -d @- https://wp.example/api/v1/sessions/hook"`,
+		`eval wp hook claude-event`,
+		`echo $(wp hook claude-event)`,
+		`U=https://wp.example/api/v1/sessions/hook; curl -d '{}' "$U"`,
+		`timeout 5 curl -d '{}' https://wp.example/api/v1/sessions/hook`,
 	} {
 		if kind, text := hookRefusalWith(bash(cmd), task, noop); kind == "" || text == "" {
 			t.Errorf("expected refusal for forged hook command %q, got kind=%q text=%q", cmd, kind, text)
@@ -248,6 +265,9 @@ func TestHookRefusalBlocksDirectSessionHookForgery(t *testing.T) {
 		`wp hook antigravity`,
 		`wp hook all`,
 		`grep /api/v1/sessions/hook internal/api/sessions.go`,
+		`grep -rn /api/v1/sessions/hook . | head`,
+		`timeout 10 wp hook claude`,
+		`sh -c 'wp hook all'`,
 		`go test ./internal/core -run TestHumanPrompt`,
 	} {
 		if kind, text := hookRefusalWith(bash(cmd), task, noop); kind != "" {

@@ -100,30 +100,89 @@ func (c *cli) countNudge(kind string, wait time.Duration) {
 // Waypoint's internal session-hook runners or send HTTP requests to
 // /api/v1/sessions/hook (WP-2352). Only the harness itself invokes hooks;
 // an agent running them from Bash could attempt to forge session events.
+// It reads through the wrappers the guard reads through (env, timeout,
+// nohup, nice, xargs, wp slot run…), root wrappers and sh -c / eval bodies,
+// and refuses a fetch on a command line that names the hook path anywhere,
+// such as in a variable it set first. A URL built out of pieces, or a script
+// file that posts the event, is past what a static read of the command can
+// see; the server refuses agent-bound tokens, and harness attestation for a
+// person's own token is WP-2356.
 func sessionHookForgeRefusal(command string) string {
-	return sessionHookForgeCmds(parseShell(command))
+	cmds := parseShell(command)
+	if msg := sessionHookForgeCmds(cmds, 0); msg != "" {
+		return msg
+	}
+	if strings.Contains(command, sessionHookPath) && hookFetches(cmds, 0) {
+		return sessionHookFetchRefusal
+	}
+	return ""
 }
 
-func sessionHookForgeCmds(cmds []*guardCmd) string {
-	for _, c := range cmds {
-		if len(c.Words) == 0 {
+const (
+	sessionHookPath         = "/api/v1/sessions/hook"
+	sessionHookFetchRefusal = "Waypoint refuses direct HTTP calls to `/api/v1/sessions/hook` from an agent shell: only the coding-agent harness may report session hook events (WP-2352)."
+	sessionHookMaxDepth     = 8
+)
+
+// hookForgeWords is a command's words with its wrappers stripped.
+func hookForgeWords(c *guardCmd) []string {
+	g := &guard{}
+	words := c.Words
+	for range 4 {
+		rest, _, _, _, _, h := g.unwrap(words, nil)
+		if h != nil {
+			// The guard refuses what it can't read; here fall back to the
+			// words past their assignments so the checks below still run.
+			rest = words
+			for len(rest) > 0 && isAssignment(rest[0]) {
+				rest = rest[1:]
+			}
+		}
+		if len(rest) == 0 {
+			return nil
+		}
+		switch path.Base(rest[0]) {
+		case "sudo", "doas", "run0":
+			args, _ := dropFlagsOpen(rest[1:], nil, "-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U",
+				"--user", "--group", "--chdir", "--host", "--prompt", "--role", "--type", "--other-user")
+			words = args
 			continue
 		}
-		words := c.Words
-		for len(words) > 0 && isAssignment(words[0]) {
-			words = words[1:]
-		}
-		for len(words) > 1 {
-			base := path.Base(words[0])
-			if base == "env" || base == "command" || base == "exec" || base == "timeout" {
-				words = words[1:]
-				for len(words) > 0 && (isAssignment(words[0]) || strings.HasPrefix(words[0], "-")) {
-					words = words[1:]
-				}
-				continue
+		return rest
+	}
+	return words
+}
+
+// shellBodies are the scripts a command runs as code: sh -c's string, eval's words.
+func shellBodies(words []string) [][]*guardCmd {
+	if len(words) == 0 {
+		return nil
+	}
+	name, args := path.Base(words[0]), words[1:]
+	switch {
+	case name == "eval":
+		return [][]*guardCmd{parseShell(strings.Join(args, " "))}
+	case shellNames[name]:
+		for i, a := range args {
+			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "c") && i+1 < len(args) {
+				return [][]*guardCmd{parseShell(args[i+1])}
 			}
-			break
 		}
+	}
+	return nil
+}
+
+func sessionHookForgeCmds(cmds []*guardCmd, depth int) string {
+	if depth > sessionHookMaxDepth {
+		return ""
+	}
+	for _, c := range cmds {
+		for _, sub := range c.Subs {
+			if msg := sessionHookForgeCmds(sub, depth+1); msg != "" {
+				return msg
+			}
+		}
+		words := hookForgeWords(c)
 		if len(words) == 0 {
 			continue
 		}
@@ -150,16 +209,44 @@ func sessionHookForgeCmds(cmds []*guardCmd) string {
 		}
 		if isFetcher(bin) || bin == "http" || bin == "httpie" {
 			for _, a := range args {
-				if strings.Contains(a, "/api/v1/sessions/hook") {
-					return "Waypoint refuses direct HTTP calls to `/api/v1/sessions/hook` from an agent shell: only the coding-agent harness may report session hook events (WP-2352)."
+				if strings.Contains(a, sessionHookPath) {
+					return sessionHookFetchRefusal
 				}
 			}
 		}
-		for _, sub := range c.Subs {
-			if msg := sessionHookForgeCmds(sub); msg != "" {
+		for _, body := range shellBodies(words) {
+			if msg := sessionHookForgeCmds(body, depth+1); msg != "" {
 				return msg
 			}
 		}
 	}
 	return ""
+}
+
+// hookFetches: a command of cmds, through wrappers, substitutions and shell
+// bodies, sends an HTTP request.
+func hookFetches(cmds []*guardCmd, depth int) bool {
+	if depth > sessionHookMaxDepth {
+		return false
+	}
+	for _, c := range cmds {
+		for _, sub := range c.Subs {
+			if hookFetches(sub, depth+1) {
+				return true
+			}
+		}
+		words := hookForgeWords(c)
+		if len(words) == 0 {
+			continue
+		}
+		if bin := path.Base(words[0]); isFetcher(bin) || bin == "http" || bin == "httpie" {
+			return true
+		}
+		for _, body := range shellBodies(words) {
+			if hookFetches(body, depth+1) {
+				return true
+			}
+		}
+	}
+	return false
 }

@@ -543,7 +543,7 @@ func humanPromptLine(hp *core.HumanPrompt) string {
 	}
 	head := core.FormatHumanPromptMeta(hp)
 	if hp.TextHidden || strings.TrimSpace(hp.Text) == "" {
-		return head + ": prompt text hidden\n"
+		return head + ": prompt text shown to its person, admins and the project's editors\n"
 	}
 	pt := core.ClipText(strings.TrimSpace(hp.Text), 800, "…")
 	return fmt.Sprintf("%s:\n  %s\n", head, strings.ReplaceAll(pt, "\n", "\n  "))

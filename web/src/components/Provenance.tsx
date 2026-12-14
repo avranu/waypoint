@@ -326,7 +326,9 @@ export function HumanPromptNote({
       </summary>
       <div className="mt-2 space-y-1.5">
         {prompt.text_hidden || !prompt.text ? (
-          <p className="italic text-subtle">Verbatim prompt text is unavailable.</p>
+          <p className="italic text-subtle">
+            The prompt's text is shown to the person who typed it, admins and the project's editors.
+          </p>
         ) : (
           <blockquote
             className="max-h-64 overflow-auto whitespace-pre-wrap break-words border-l-2 border-line pl-3 text-[13px] text-fg"

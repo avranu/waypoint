@@ -461,10 +461,10 @@ func (s *Service) GetDesign(ctx context.Context, actor *Actor, id int64) (*Desig
 		return nil, err
 	}
 	n.Children = s.readableRefs(ctx, actor, n.Children)
-	if n.HumanPrompt, err = s.humanPromptFor(ctx, q, actor, n.humanPromptID); err != nil {
+	if n.HumanPrompt, err = s.humanPromptFor(ctx, q, actor, n.ProjectID, n.humanPromptID); err != nil {
 		return nil, err
 	}
-	revs, err := s.designRevisions(ctx, actor, cache, id)
+	revs, err := s.designRevisions(ctx, actor, cache, n.ProjectID, id)
 	if err != nil {
 		return nil, err
 	}
@@ -516,7 +516,7 @@ func (s *Service) readableRefs(ctx context.Context, actor *Actor, refs []DesignR
 }
 
 // designRevisions lists a note's revisions, newest first.
-func (s *Service) designRevisions(ctx context.Context, actor *Actor, cache map[int64]*UserRef, noteID int64) ([]DesignRevision, error) {
+func (s *Service) designRevisions(ctx context.Context, actor *Actor, cache map[int64]*UserRef, projectID *int64, noteID int64) ([]DesignRevision, error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id, note_id, kind, title, body, base_id, state, user_id, agent, created_at, reviewed_by, reviewed_at, review_note, human_prompt_id
 		FROM design_revisions WHERE note_id = ? ORDER BY id DESC LIMIT 500`, noteID)
 	if err != nil {
@@ -540,7 +540,7 @@ func (s *Service) designRevisions(ctx context.Context, actor *Actor, cache map[i
 	}
 	rows.Close()
 	if len(hpIDs) > 0 {
-		hps, err := s.humanPromptsForBatch(ctx, s.db.R, actor, hpIDs)
+		hps, err := s.humanPromptsForBatch(ctx, s.db.R, actor, projectID, hpIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -1323,8 +1323,9 @@ func (s *Service) DesignReview(ctx context.Context, actor *Actor, project string
 				return nil, err
 			}
 			if r.humanPromptID.Valid {
-				if hp, err := s.humanPromptFor(ctx, s.db.R, actor, r.humanPromptID); err == nil {
-					r.HumanPrompt = hp
+				if r.HumanPrompt, err = s.humanPromptFor(ctx, s.db.R, actor, n.ProjectID, r.humanPromptID); err != nil {
+					rows.Close()
+					return nil, err
 				}
 			}
 			out = append(out, ReviewItem{Note: n.Ref(), Revision: r, Agent: r.Agent, CreatedAt: r.CreatedAt, NoteUpdatedAt: n.UpdatedAt})

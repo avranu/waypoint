@@ -41,7 +41,7 @@ func CommentLine(c Comment, more string) string {
 	if hp := c.HumanPrompt; hp != nil {
 		meta := FormatHumanPromptMeta(hp)
 		if hp.TextHidden || strings.TrimSpace(hp.Text) == "" {
-			line += fmt.Sprintf("    ↳ %s: prompt text hidden\n", meta)
+			line += fmt.Sprintf("    ↳ %s: prompt text shown to its person, admins and the project's editors\n", meta)
 		} else {
 			pt := ClipText(strings.TrimSpace(hp.Text), 800, "…")
 			line += fmt.Sprintf("    ↳ %s: %q\n", meta, pt)

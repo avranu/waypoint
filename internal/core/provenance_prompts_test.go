@@ -171,8 +171,62 @@ func TestHumanPromptCarryoverEndToEndAndPrivacy(t *testing.T) {
 		t.Fatalf("project member page HumanPrompt = %+v (err=%v)", alicePage, err)
 	}
 	// Nil actor still fails closed in humanPromptFor.
-	if nilHP, err := e.s.humanPromptFor(e.ctx, e.s.db.R, nil, sql.NullInt64{Int64: iss.HumanPrompt.ID, Valid: true}); err != nil || nilHP == nil || !nilHP.TextHidden || nilHP.Text != "" {
+	if nilHP, err := e.s.humanPromptFor(e.ctx, e.s.db.R, nil, &p.ID, sql.NullInt64{Int64: iss.HumanPrompt.ID, Valid: true}); err != nil || nilHP == nil || !nilHP.TextHidden || nilHP.Text != "" {
 		t.Fatalf("nil actor humanPromptFor = %+v (err=%v), want TextHidden", nilHP, err)
+	}
+
+	// 6. A prompt can hold what its person pasted (secrets, unrelated
+	// context), so reading the item is not enough to read it (4342.2): a
+	// project viewer, an editor's coding agent and a permission token
+	// without sessions.read get the provenance with the text hidden.
+	viewer := e.user("bob", false)
+	if err := e.s.SetMember(e.ctx, e.admin, p.Key, "bob", "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	restricted := *member
+	restricted.TokenID, restricted.Permissions = 9, PermissionSet{PermIssuesRead: true, PermDesignRead: true, PermPagesRead: true}
+	for name, who := range map[string]*Actor{
+		"viewer":                 viewer,
+		"editor's agent":         agentActor(member, "anthropic/claude"),
+		"editor's agent session": {User: member.User, Session: res.Session},
+		"token without sessions": &restricted,
+	} {
+		hidden := func(what string, hp *HumanPrompt) {
+			t.Helper()
+			if hp == nil || !hp.TextHidden || hp.Text != "" || hp.TextSHA256 == "" || hp.SessionID != res.Session {
+				t.Errorf("%s: %s HumanPrompt = %+v, want provenance with text hidden", name, what, hp)
+			}
+		}
+		if d, err := e.s.GetIssue(e.ctx, who, iss.Key); err != nil {
+			t.Errorf("%s: GetIssue: %v", name, err)
+		} else {
+			hidden("issue", d.HumanPrompt)
+		}
+		if cs, err := e.s.ListComments(e.ctx, who, iss.Key); err != nil || len(cs) != 1 {
+			t.Errorf("%s: ListComments = %d (err=%v)", name, len(cs), err)
+		} else {
+			hidden("comment", cs[0].HumanPrompt)
+		}
+		if n, err := e.s.GetDesign(e.ctx, who, dn.ID); err != nil {
+			t.Errorf("%s: GetDesign: %v", name, err)
+		} else {
+			hidden("design note", n.HumanPrompt)
+			if len(n.History) > 0 {
+				hidden("design revision", n.History[len(n.History)-1].HumanPrompt)
+			}
+		}
+		if pgv, err := e.s.GetPage(e.ctx, who, pg.ID); err != nil {
+			t.Errorf("%s: GetPage: %v", name, err)
+		} else {
+			hidden("page", pgv.HumanPrompt)
+			if pgv.Prompt != nil {
+				t.Errorf("%s: page Prompt = %+v, want nil", name, pgv.Prompt)
+			}
+		}
+	}
+	// The safety screen still reads the full text.
+	if hp, _, err := e.s.humanPromptByID(e.ctx, e.s.db.R, iss.HumanPrompt.ID); err != nil || hp == nil || hp.Text != wantVerbatim {
+		t.Fatalf("humanPromptByID = %+v (err=%v)", hp, err)
 	}
 }
 

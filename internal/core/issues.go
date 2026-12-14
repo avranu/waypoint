@@ -750,7 +750,7 @@ func (s *Service) GetIssue(ctx context.Context, actor *Actor, ref string) (*Issu
 	if err := q.QueryRowContext(ctx, `SELECT intent, intent_agent, human_prompt_id FROM issues WHERE id = ?`, i.ID).Scan(&d.Intent, &d.IntentAgent, &hpID); err != nil {
 		return nil, err
 	}
-	if d.HumanPrompt, err = s.humanPromptFor(ctx, q, actor, hpID); err != nil {
+	if d.HumanPrompt, err = s.humanPromptFor(ctx, q, actor, &i.ProjectID, hpID); err != nil {
 		return nil, err
 	}
 	s.goalContextRead(ctx, q, actor, d)
@@ -3088,7 +3088,7 @@ func (s *Service) ListComments(ctx context.Context, actor *Actor, ref string) ([
 	}
 	rows.Close()
 	if len(hpIDs) > 0 {
-		hps, err := s.humanPromptsForBatch(ctx, s.db.R, actor, hpIDs)
+		hps, err := s.humanPromptsForBatch(ctx, s.db.R, actor, &i.ProjectID, hpIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -3172,7 +3172,7 @@ func (s *Service) addComment(ctx context.Context, t *tx, actor *Actor, i *Issue,
 		return nil, err
 	}
 	if humanPrompt.Valid {
-		if c.HumanPrompt, err = s.humanPromptFor(ctx, t, actor, humanPrompt); err != nil {
+		if c.HumanPrompt, err = s.humanPromptFor(ctx, t, actor, &i.ProjectID, humanPrompt); err != nil {
 			return nil, err
 		}
 	}

@@ -404,29 +404,80 @@ func (s *Service) humanPromptByID(ctx context.Context, q queryer, id int64) (*Hu
 	return &hp, userID.Int64, nil
 }
 
-// humanPromptFor loads a verified human prompt for an authenticated viewer who
-// has already passed read-access checks on the parent item (issue, comment,
-// design note, or page). Verbatim text is shown to authorized item viewers
-// (people, reviewers, and downstream agents per WP-2352); nil/unauthenticated
-// actors fail closed with TextHidden set.
-func (s *Service) humanPromptFor(ctx context.Context, q queryer, actor *Actor, id sql.NullInt64) (*HumanPrompt, error) {
+// humanPromptFor loads a verified human prompt for a viewer who has already
+// passed read-access checks on the parent item (issue, comment, design note
+// or page) in projectID (nil for a global item). The verbatim text is shown
+// only to viewers promptTextVisible lets see it; everyone else gets the
+// provenance (who, when, session, hash) with TextHidden set.
+func (s *Service) humanPromptFor(ctx context.Context, q queryer, actor *Actor, projectID *int64, id sql.NullInt64) (*HumanPrompt, error) {
 	if !id.Valid || id.Int64 == 0 {
 		return nil, nil
 	}
-	hp, _, err := s.humanPromptByID(ctx, q, id.Int64)
+	hp, author, err := s.humanPromptByID(ctx, q, id.Int64)
 	if err != nil || hp == nil {
 		return nil, err
 	}
-	if actor == nil || actor.User == nil || actor.User.ID == 0 {
+	vis := promptVisibility{s: s, q: q, actor: actor, projectID: projectID}
+	ok, err := vis.sees(ctx, author)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
 		hp.Text = ""
 		hp.TextHidden = true
 	}
 	return hp, nil
 }
 
-// humanPromptsForBatch loads verified human prompts for a set of ids, applying
-// viewer access consistently with humanPromptFor.
-func (s *Service) humanPromptsForBatch(ctx context.Context, q queryer, actor *Actor, ids []int64) (map[int64]*HumanPrompt, error) {
+// promptVisibility decides who may read a verified prompt's verbatim text.
+// A prompt is what a person typed into their own session, so it can hold
+// pasted secrets or context unrelated to the item; reading the item is not
+// enough (WP-2352). The text is shown to:
+//   - the person who typed it, and their own tokens and agents;
+//   - admins;
+//   - people (not agents, not a coding agent's shell) with editor role or
+//     better in the item's project: those who can release its safety hold,
+//     so they can check the item against the exact words (4327.3).
+//
+// Restricted tokens also need sessions.read, as session prompts do.
+// Viewers, other people's agents and nil actors get it hidden. The safety
+// screen reads the text through humanPromptByID, not through this.
+type promptVisibility struct {
+	s         *Service
+	q         queryer
+	actor     *Actor
+	projectID *int64
+	role      int
+	roleDone  bool
+}
+
+func (v *promptVisibility) sees(ctx context.Context, author int64) (bool, error) {
+	a := v.actor
+	if a == nil || a.User == nil || a.User.ID == 0 || !a.Allows(PermSessionsRead) {
+		return false, nil
+	}
+	if author != 0 && a.User.ID == author {
+		return true, nil
+	}
+	if a.IsAdmin() {
+		return true, nil
+	}
+	if !a.ActsAsPerson() || v.projectID == nil {
+		return false, nil
+	}
+	if !v.roleDone {
+		r, err := v.s.projectRole(ctx, v.q, a, *v.projectID)
+		if err != nil {
+			return false, err
+		}
+		v.role, v.roleDone = r, true
+	}
+	return v.role >= RoleEditor, nil
+}
+
+// humanPromptsForBatch loads verified human prompts for a set of ids on items
+// in projectID, hiding text as humanPromptFor does.
+func (s *Service) humanPromptsForBatch(ctx context.Context, q queryer, actor *Actor, projectID *int64, ids []int64) (map[int64]*HumanPrompt, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
@@ -450,6 +501,7 @@ func (s *Service) humanPromptsForBatch(ctx context.Context, q queryer, actor *Ac
 	defer rows.Close()
 	out := make(map[int64]*HumanPrompt, len(uniq))
 	users := map[int64]*UserRef{}
+	authors := make(map[int64]int64, len(uniq))
 	for rows.Next() {
 		var hp HumanPrompt
 		var sessID, userID sql.NullInt64
@@ -462,12 +514,25 @@ func (s *Service) humanPromptsForBatch(ctx context.Context, q queryer, actor *Ac
 		hp.Truncated = truncated != 0
 		hp.At = msTime(at)
 		hp.By = s.cachedUser(ctx, users, userID)
-		if actor == nil || actor.User == nil || actor.User.ID == 0 {
-			hp.Text = ""
-			hp.TextHidden = true
-		}
+		authors[hp.ID] = userID.Int64
 		cp := hp
 		out[hp.ID] = &cp
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	// Decided after the rows close: the role lookup is a query of its own.
+	vis := promptVisibility{s: s, q: q, actor: actor, projectID: projectID}
+	for id, hp := range out {
+		ok, err := vis.sees(ctx, authors[id])
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			hp.Text = ""
+			hp.TextHidden = true
+		}
+	}
+	return out, nil
 }

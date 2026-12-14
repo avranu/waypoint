@@ -345,7 +345,7 @@ func (s *Service) GetPage(ctx context.Context, actor *Actor, id int64) (*Page, e
 	}
 	pg.ReviewedBy = s.userRefByID(ctx, q, pg.reviewedBy)
 	pg.StoryBy = s.userRefByID(ctx, q, pg.storyBy)
-	if pg.HumanPrompt, err = s.humanPromptFor(ctx, q, actor, pg.humanPromptID); err != nil {
+	if pg.HumanPrompt, err = s.humanPromptFor(ctx, q, actor, pg.ProjectID, pg.humanPromptID); err != nil {
 		return nil, err
 	}
 	pg.Prompt = s.pagePrompt(ctx, actor, pg)
