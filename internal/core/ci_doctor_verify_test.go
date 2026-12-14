@@ -168,11 +168,6 @@ func TestCIDoctorVerifyAuditHolds(t *testing.T) {
 	if !strings.Contains(fe.Next, fmt.Sprintf("wp audit show %d", failedAuditID)) {
 		t.Errorf("exhausted next %q should include audit #%d", fe.Next, failedAuditID)
 	}
-	// An exhausted hold waits on a person, so the sweep tells the admins
-	// (audit 4475.4); a slow hold is a warning the board and the doctor show.
-	if !ciNotifyKinds[fe.Kind] || ciNotifyKinds["audit_hold_slow"] {
-		t.Errorf("ciNotifyKinds: verify_audit_exhausted=%v audit_hold_slow=%v, want true and false", ciNotifyKinds[fe.Kind], ciNotifyKinds["audit_hold_slow"])
-	}
 
 	if len(slow) != 2 {
 		t.Fatalf("audit_hold_slow findings = %d (%+v), want 2 (#81, #84)", len(slow), slow)

@@ -314,10 +314,9 @@ const (
 )
 
 // ciNotifyKinds are the findings worth a notification: a CI job or line
-// that won't move by itself, a host that is unfit, or an armed pull request
-// whose verifying audit gave up (verify_audit_exhausted: its merge waits on a
-// person). The rest wait on the board and `wp ci doctor`.
-var ciNotifyKinds = map[string]bool{"line_stalled": true, "host_no_progress": true, "pool_no_progress": true, "pool": true, "verify_audit_exhausted": true}
+// that won't move by itself, or a host that is unfit. The rest wait on the
+// board and `wp ci doctor`.
+var ciNotifyKinds = map[string]bool{"line_stalled": true, "host_no_progress": true, "pool_no_progress": true, "pool": true}
 
 // SweepCIHealth reads the doctor's findings on a clock and tells the admins
 // about the ones nobody would otherwise notice (WP-838).
