@@ -117,7 +117,8 @@ var experimentDefs = []ExperimentDef{
 		Primary:  "cost_usd",
 		Client:   true,
 		Caveats: []string{
-			"Only Fable and Opus main threads whose run writes 400 lines of code can differ; most tasks never get there, so the effect per metered task is larger than the average shown.",
+			"Only Fable and Opus main threads whose run writes 400 lines of code and costs $5 can differ; most tasks never get there, so the effect per metered task is larger than the average shown.",
+			"Arms are per task: a session with no claimed task, or whose arm fetch failed, has no arm, gets the meter like the on arm, and is outside the experiment.",
 			"A session that carries on to another task keeps the first task's arm until wp next is run again.",
 		},
 	},

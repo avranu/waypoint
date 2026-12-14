@@ -139,3 +139,21 @@ func TestShellLinesWritten(t *testing.T) {
 		}
 	}
 }
+
+// A record Claude Code writes again (a resumed session repeats its history)
+// is one tool call: its lines are counted once, as its cost is.
+func TestRunMeterCountsRepeatedRecordOnce(t *testing.T) {
+	t.Setenv("WAYPOINT_NO_BURN", "")
+	main := filepath.Join(t.TempDir(), "proj", "s.jsonl")
+	t0 := time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC)
+	w := toolLine("r1", opus, t0, "Write", map[string]any{"file_path": "/w/x.go", "content": codeLines(250)})
+	writeBurnFile(t, main, w, w, w)
+	c := &cli{dir: t.TempDir()}
+	if got := burnRunAs(t, c, "r", main, ""); strings.Contains(got, "Run meter") {
+		t.Fatalf("one 250-line write repeated is not 750 lines: %s", got)
+	}
+	appendBurn(t, main, w, toolLine("r2", opus, t0, "Write", map[string]any{"file_path": "/w/y.go", "content": codeLines(150)}))
+	if got := burnRunAs(t, c, "r", main, ""); !strings.Contains(got, "written 400 lines of code in 2 edits") {
+		t.Fatalf("want the two distinct writes counted: %s", got)
+	}
+}
