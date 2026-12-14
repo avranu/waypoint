@@ -2549,14 +2549,29 @@ func TestGatewayDynamicLimitAndNoHeadOfLineBlocking(t *testing.T) {
 		gw.mu.Lock()
 		gw.taskErr = errors.New("502 Bad Gateway")
 		gw.mu.Unlock()
-		for i := 2; i < GatewayTasksInFlight; i++ {
-			v, err := ae.s.GatewayTask(ae.ctx, ae.admin, claims[i].ID)
-			if err != nil || v.Status != GatewayTaskUnknown || v.ErrorKind != "unreachable" {
-				t.Fatalf("GatewayTask(%d) = %+v, %v", claims[i].ID, v, err)
+		pollAll := func() {
+			for i := 2; i < GatewayTasksInFlight; i++ {
+				v, err := ae.s.GatewayTask(ae.ctx, ae.admin, claims[i].ID)
+				if err != nil || v.Status != GatewayTaskUnknown || v.ErrorKind != "unreachable" {
+					t.Fatalf("GatewayTask(%d) = %+v, %v", claims[i].ID, v, err)
+				}
 			}
 		}
-		// Now 2 are queued at gateway and 4 are unreachable (0 active!) -> 7th audit MUST be claimable.
+		pollAll()
+		// 4423.1: one failed poll is a blip, and those tasks still run at the
+		// gateway: they keep their active places, so nothing is over-admitted.
 		st, err := ae.s.gatewaySlotState(ae.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.active != 4 || st.unreachable != 0 {
+			t.Fatalf("after one failed poll each, slotState = %+v, want the 4 still active", st)
+		}
+		for range gatewayJobFlapThreshold - 1 {
+			pollAll()
+		}
+		// Now 2 are queued at gateway and 4 are unreachable (0 active!) -> 7th audit MUST be claimable.
+		st, err = ae.s.gatewaySlotState(ae.ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -2698,6 +2713,8 @@ func TestGatewayAudit4380Regressions(t *testing.T) {
 				tid, aid, jid, now.UnixMilli(), now.UnixMilli()); err != nil {
 				t.Fatal(err)
 			}
+			// Sustained: one failed poll alone is a blip and stays active.
+			ae.s.gwHealth.notePollUnreachable(now.Add(-gatewayPollStaleAfter), jid, tid, "502 Bad Gateway")
 			ae.s.gwHealth.notePollUnreachable(now, jid, tid, "502 Bad Gateway")
 		}
 		// Queue a fresh 17th gateway audit — active==0, so it MUST still be claimable!
@@ -2819,8 +2836,10 @@ func TestGatewayAudit4380Regressions(t *testing.T) {
 		ae := newAgentEnv(t)
 		cancelled, cancel := context.WithCancel(ae.ctx)
 		cancel()
-		if n := ae.s.gatewayInFlightCount(cancelled, ae.admin.User.ID); n < GatewayTasksInFlight {
-			t.Fatalf("gatewayInFlightCount on cancelled ctx = %d, want >= %d (fail-safe)", n, GatewayTasksInFlight)
+		// Both reads fail; each term fails safe on its own (4424.1: the
+		// queued count must not read as zero when only it fails).
+		if n := ae.s.gatewayInFlightCount(cancelled, ae.admin.User.ID); n < 2*GatewayTasksInFlight {
+			t.Fatalf("gatewayInFlightCount on cancelled ctx = %d, want >= %d (fail-safe)", n, 2*GatewayTasksInFlight)
 		}
 	})
 

@@ -518,8 +518,9 @@ func gatewayRefusalKey(model, targetFamily string) string {
 // council launches) plus Waypoint-queued gateway audit jobs owned by ownerID
 // so another user's offline-runner queue never starves this user's council
 // while this user's own queued launches stay capped (WP-2067, 2459.11, WP-2362).
-// On a DB read fault, fails safe by falling back to gatewayTaskLimit(ctx) so
-// council callers never over-launch past the gateway cap (Audit #4380.5).
+// When either read fails, its term fails safe as gatewayTaskLimit(ctx), so
+// council callers never over-launch past the gateway cap on a guess of zero
+// (Audit #4380.5, 4424.1).
 func (s *Service) gatewayInFlightCount(ctx context.Context, ownerID int64) int {
 	st, err := s.gatewaySlotState(ctx)
 	active := st.active
@@ -532,8 +533,11 @@ func (s *Service) gatewayInFlightCount(ctx context.Context, ownerID int64) int {
 	var queued int
 	if qerr := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs
 		WHERE kind = ? AND cli = ? AND state = 'queued' AND owner_id = ?`,
-		JobAudit, GatewayCLI, ownerID).Scan(&queued); qerr != nil && readFault(qerr) {
-		s.log.WarnContext(ctx, "gateway in-flight count: read queued jobs", "owner", ownerID, "err", qerr)
+		JobAudit, GatewayCLI, ownerID).Scan(&queued); qerr != nil {
+		if readFault(qerr) {
+			s.log.WarnContext(ctx, "gateway in-flight count: read queued jobs", "owner", ownerID, "err", qerr)
+		}
+		queued = s.gatewayTaskLimit(ctx)
 	}
 	return active + queued
 }
@@ -1647,7 +1651,13 @@ type gatewayJobClassification struct {
 // (Audit #4380.21).
 func (s *Service) classifyGatewayJob(now time.Time, jobID, startedAt int64, taskID, status string, createdAt, polledAt, grewAt int64) gatewayJobClassification {
 	nowMS := now.UnixMilli()
-	if since, errMsg, n, unreach := s.gwHealth.jobUnreachable(now, jobID); unreach {
+	// One failed poll marks a job unreachable until its next good poll, and
+	// a short Waypoint or gateway blip fails every job's poll at once while
+	// their tasks keep running. Only a sustained outage (gatewayPollStaleAfter)
+	// or repeated errors (gatewayJobFlapThreshold) makes a job unreachable, for
+	// every caller: the slot gate, sibling cancellation and the doctor (4423.1).
+	if since, errMsg, n, unreach := s.gwHealth.jobUnreachable(now, jobID); unreach &&
+		(now.Sub(since) >= gatewayPollStaleAfter || n >= gatewayJobFlapThreshold) {
 		return gatewayJobClassification{
 			class:        gwJobUnreachable,
 			dur:          now.Sub(since),
@@ -1811,13 +1821,7 @@ func (s *Service) isQueuedOrStalledGatewayAudit(ctx context.Context, a *CodeAudi
 	_ = s.db.R.QueryRowContext(ctx, `SELECT task_id, status, created_at, polled_at, grew_at FROM gateway_tasks
 		WHERE job_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1`, jobID).
 		Scan(&taskID, &status, &createdAt, &polledAt, &grewAt)
-	cl := s.classifyGatewayJob(s.now(), jobID, startedAt, taskID, status, createdAt, polledAt, grewAt)
-	cls := cl.class
-	// One transient poll error marks a job unreachable until the next good
-	// poll; cancelling a sibling needs a sustained outage or repeated errors.
-	if cls == gwJobUnreachable && cl.dur < gatewayPollStaleAfter && cl.unreachCount < gatewayJobFlapThreshold {
-		return false
-	}
+	cls := s.classifyGatewayJob(s.now(), jobID, startedAt, taskID, status, createdAt, polledAt, grewAt).class
 	// Leave running jobs with no gateway task row yet (gwJobNoTask) alone here:
 	// sibling-cancellation targets tasks known to be queued, unreachable, or
 	// stalled at the gateway (CheckAudits independently recovers 45m no-task zombies).
