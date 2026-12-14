@@ -1247,7 +1247,8 @@ func (s *Service) settleCandidateAuditSiblings(ctx context.Context, ids []int64)
 }
 
 // withPriorPanel returns an audit job's input with prior panel runs attached
-// (or stripped when a sibling panel is running). Used by tests; claimRunnerJob
+// (or stripped when another audit of the round holds the panel,
+// roundPanelHeldElsewhereQ). Used by tests; claimRunnerJob
 // calls applyPriorPanelQ directly inside its write transaction.
 func (s *Service) withPriorPanel(ctx context.Context, input json.RawMessage, auditID int64) json.RawMessage {
 	s.settleRoundSiblings(ctx, auditID)
