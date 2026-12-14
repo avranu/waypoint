@@ -1492,8 +1492,8 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 			continue
 		}
 		kept[strings.ToUpper(fi.Key)] = true
-		switch {
-		case kind == "request":
+		switch kind {
+		case "request":
 			requests = append(requests, fi)
 			if !cfg.AutoFileRequests {
 				offPolicy = append(offPolicy, fi.Key)
