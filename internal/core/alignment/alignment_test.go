@@ -532,8 +532,11 @@ func TestRunDrillReportsRootCauseInsteadOfSiblingCancellation(t *testing.T) {
 			}
 			return nil, errors.New("upstream 503")
 		default:
-			<-ctx.Done()
-			return nil, ctx.Err()
+			// Finish at once (no result, no error). RunDrill runs at most
+			// drillMaxConcurrency cases at a time: if these blocked too, the
+			// first slots could all go to cases that never fail and the
+			// WP-102 case that raises the root cause would never start.
+			return nil, nil
 		}
 	})
 	env := newTestEnv(t, Deps{Decider: dec})
