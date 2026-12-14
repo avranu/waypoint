@@ -541,8 +541,13 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		if w := a.poll(a.admin, box, RunnerPoll{}); w.Job == nil || agentJobOf(t, w.Job).CLI != GatewayCLI {
 			t.Fatalf("no audit job: %+v", w.Job)
 		}
-		// Advance past siblingPanelDeferWindow so the beside-it reviewer claims
-		// with its panel intact rather than deferring to the just-started primary (WP-2398).
+		// While the just-started primary owns the panel, the beside-it reviewer
+		// defers instead of claiming blind; once siblingPanelDeferWindow elapses
+		// it claims with its panel intact (WP-2398).
+		zero := 0.0
+		if w := a.poll(a.admin, box, RunnerPoll{Wait: &zero}); w.Job != nil {
+			t.Fatalf("beside-it reviewer claimed before defer window elapsed: %+v", w.Job)
+		}
 		a.setClock(a.clockNow().Add(siblingPanelDeferWindow))
 		a.endReviewer(box, "done", "Merge reads a nil map")
 		a.tick(time.Second)
@@ -769,8 +774,13 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		if audit == nil || agentJobOf(t, audit).CLI != GatewayCLI {
 			t.Fatalf("no audit job: %+v", audit)
 		}
-		// Advance past siblingPanelDeferWindow so the early reviewer claims
-		// with its panel intact while the primary is still running (WP-2398).
+		// While the just-started primary owns the panel, the early reviewer
+		// defers instead of claiming blind; after siblingPanelDeferWindow it
+		// claims with its panel intact (WP-2398).
+		zero := 0.0
+		if w := a.poll(a.admin, box, RunnerPoll{Wait: &zero}); w.Job != nil {
+			t.Fatalf("early reviewer claimed before defer window elapsed: %+v", w.Job)
+		}
 		a.setClock(a.clockNow().Add(siblingPanelDeferWindow))
 		a.endReviewer(box, "failed")
 		a.tick(time.Second)

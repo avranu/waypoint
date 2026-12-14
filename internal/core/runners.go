@@ -167,12 +167,13 @@ var runnerFeatures = []string{FeatureWorkClock, FeatureConfine, FeatureAutopilot
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
 type runnerState struct {
-	mu          sync.Mutex
-	wake        chan struct{}
-	lastEmit    map[int64]time.Time
-	pruned      time.Time
-	capacity    map[int64]RunnerCapacity
-	drainLeases map[int64]drainLease
+	mu               sync.Mutex
+	wake             chan struct{}
+	lastEmit         map[int64]time.Time
+	pruned           time.Time
+	capacity         map[int64]RunnerCapacity
+	drainLeases      map[int64]drainLease
+	claimBeforeWrite func(attempt int) // test-only hook before claimRunnerJob enters s.write
 }
 
 // drainLease records which runner of an owner currently holds permission to
@@ -1065,8 +1066,12 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 		if err := rows.Err(); err != nil {
 			return nil, err
 		}
+		hasRunningAudit := false
+		if slices.ContainsFunc(pageCands, func(c cand) bool { return c.isAudit }) {
+			hasRunningAudit = s.hasRunningAuditForOwnerQ(ctx, s.db.R, r.Owner.ID)
+		}
 		for _, c := range pageCands {
-			if c.isAudit && s.auditJobDeferredForSiblingPanelQ(ctx, s.db.R, c.id) {
+			if c.isAudit && hasRunningAudit && s.auditJobDeferredForSiblingPanelQ(ctx, s.db.R, c.id) {
 				continue
 			}
 			ids = append(ids, c.id)
@@ -1160,11 +1165,10 @@ func (s *Service) frontRounds(ctx context.Context, r *Runner, lanes []string) ([
 // round's finished panel runs set in its input as it is claimed
 // (withPriorPanel), one read of the round's helper runs per such claim.
 func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, lanes []string) (*RunnerClaim, error) {
-	// A second pass runs only when every candidate was deferred inside the
-	// write transaction: claimable already filtered deferred audits, so that
-	// means a sibling's state changed between its read and the transaction. One
-	// retry re-reads claimable against the new state; a second deferral is a
-	// real one and the poll simply finds nothing this time (WP-2398).
+	// Retry once if every candidate in a higher tier was freshly deferred
+	// inside the write tx (e.g. a concurrent runner claimed the panel-owning
+	// sibling between claimable() and s.write()), so this runner can fall
+	// through to claimable lower-tier work in the same poll (WP-2398).
 	for attempt := range 2 {
 		var ids []int64
 		var err error
@@ -1182,6 +1186,9 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 			return nil, err
 		}
 		s.settleCandidateAuditSiblings(ctx, ids)
+		if hook := s.runners.claimBeforeWrite; hook != nil {
+			hook(attempt)
+		}
 		signer := s.sandboxSigner(ctx, r)
 		var claim *RunnerClaim
 		deferred := false
@@ -1189,6 +1196,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 			for _, id := range ids {
 				if s.auditJobDeferredForSiblingPanelQ(ctx, t, id) {
 					deferred = true
+					s.log.InfoContext(ctx, "deferring sibling audit claim while sibling panel runs", "job", id)
 					continue
 				}
 				var c RunnerClaim
@@ -1206,7 +1214,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				}
 				c.Input = json.RawMessage(input)
 				if c.Kind == JobAudit && source == auditSource {
-					updated := s.applyPriorPanelQ(ctx, t, c.Input, sid)
+					updated := s.applyPriorPanelQ(ctx, t, c.ID, c.Input, sid)
 					if !slices.Contains(r.Features, FeatureTieredHelpers) {
 						updated = stripTieredJudgeChecks(updated)
 					}
@@ -1281,14 +1289,14 @@ func (s *Service) settleCandidateAuditSiblings(ctx context.Context, ids []int64)
 // applyPriorPanelQ directly inside its write transaction.
 func (s *Service) withPriorPanel(ctx context.Context, input json.RawMessage, auditID int64) json.RawMessage {
 	s.settleRoundSiblings(ctx, auditID)
-	return s.applyPriorPanelQ(ctx, s.db.R, input, auditID)
+	return s.applyPriorPanelQ(ctx, s.db.R, 0, input, auditID)
 }
 
 // applyPriorPanelQ computes the panel payload for a newly claimed audit job
 // using queryer q so claimRunnerJob can run it atomically inside its
 // single-writer transaction without ever stripping helpers.panel or mutating
 // runner_jobs.input in SQLite (WP-1481, WP-2398).
-func (s *Service) applyPriorPanelQ(ctx context.Context, q queryer, input json.RawMessage, auditID int64) json.RawMessage {
+func (s *Service) applyPriorPanelQ(ctx context.Context, q queryer, jobID int64, input json.RawMessage, auditID int64) json.RawMessage {
 	var in map[string]json.RawMessage
 	if json.Unmarshal(input, &in) != nil {
 		return input
@@ -1303,6 +1311,9 @@ func (s *Service) applyPriorPanelQ(ctx context.Context, q queryer, input json.Ra
 	}
 	prior := s.priorPanelQ(ctx, q, auditID)
 	if len(prior) == 0 {
+		if jobID != 0 && s.roundPanelSiblingRunningPastWindowQ(ctx, q, auditID, jobID) {
+			s.log.InfoContext(ctx, "sibling panel still running past defer window; claiming with full panel", "audit", auditID, "job", jobID)
+		}
 		if _, stale := h["prior"]; !stale {
 			return input
 		}
