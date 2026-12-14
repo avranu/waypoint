@@ -359,29 +359,10 @@ func TestShipWorkActionNoticeNeverSaysNothingMoreToRun(t *testing.T) {
 		t.Fatalf("missing notice or recovery guidance:\n%s", s)
 	}
 
-	// Also verify review_again.go's doWait wording ("end your turn, and ... Nothing more to run." without a colon).
-	rewritten := heldWithNoticeAction("audit #42, WP-9's adversarial review round, is still going: end your turn, and Waypoint carries the round on — fixes or the pull request. Nothing more to run.")
-	if strings.Contains(strings.ToLower(rewritten), "nothing more to run") || strings.Contains(strings.ToLower(rewritten), "end your turn") {
-		t.Fatalf("heldWithNoticeAction left stop wording behind: %q", rewritten)
-	}
-	if !strings.Contains(rewritten, "Handle the notice above, then run `wp ship` again") {
-		t.Fatalf("heldWithNoticeAction missing guidance: %q", rewritten)
-	}
-	// Stop wording followed by more than a period or a ", and" tail (c10107).
-	for _, held := range []string{
-		"The deliverable is still processing. End your turn and wait.",
-		"WP-9's review round hasn't started: end your turn and its review comes to you",
-		"Pushed t3/abc; findings come to this session: end your turn\nWaypoint carries the round on.",
-		"Pushed t3/abc. Nothing more to run\nend your turn; Waypoint opens the pull request.",
-		"Pushed t3/abc. Nothing more to run! End your turn while the review runs.",
-	} {
-		got := heldWithNoticeAction(held)
-		if l := strings.ToLower(got); strings.Contains(l, "nothing more to run") || strings.Contains(l, "end your turn") {
-			t.Errorf("heldWithNoticeAction(%q) left stop wording behind: %q", held, got)
-		}
-		if !strings.Contains(got, "Pushed t3/abc") && strings.HasPrefix(held, "Pushed") {
-			t.Errorf("heldWithNoticeAction(%q) dropped the text before the stop wording: %q", held, got)
-		}
+	// The held answer is replaced whole, not edited: none of the server's
+	// wait text reaches the agent, whatever its wording.
+	if strings.Contains(s, "Pushed t3/abc") || !strings.Contains(s, heldForNotice) {
+		t.Fatalf("held text not replaced by heldForNotice:\n%s", s)
 	}
 }
 

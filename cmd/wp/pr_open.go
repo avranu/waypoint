@@ -181,7 +181,7 @@ func (o *openedPR) heldLines(withHeld bool) []string {
 	if withHeld {
 		held := o.Held
 		if o.Notice != "" && factAsks(o.NoticeNeedsAgent) && !factAsks(o.HeldNeedsAgent) {
-			held = heldWithNoticeAction(held)
+			held = heldForNotice
 		}
 		l = append(l, held)
 	}
@@ -200,30 +200,13 @@ func (o *openedPR) heldLines(withHeld bool) []string {
 	return l
 }
 
-// nothingMoreToRunRE and endYourTurnRE strip server "end your turn" /
-// "Nothing more to run" instructions when wp ship returns early for an
-// action-required Notice (WP-2361).
-var (
-	// Each takes its clause to the end of the sentence or line, whatever
-	// follows the words ("end your turn and wait.", a line break).
-	nothingMoreToRunRE = lazyre.New(`(?i)\s*nothing more to run[^.!\n]*(?:[.!]\s*|\n\s*|$)`)
-	endYourTurnRE      = lazyre.New(`(?i)(?:[:,;]\s*|\s+|^)end your turn[^.!\n]*(?:[.!]\s*|\n\s*|$)`)
-)
-
-// heldWithNoticeAction rewrites a wait-style Held message when wp ship
-// returns early without waiting because a Notice asks the agent to act
-// (WP-2361): never tell the agent "Nothing more to run" or "end your turn"
-// when there is an action-required notice and the review is still running.
-func heldWithNoticeAction(held string) string {
-	s := nothingMoreToRunRE.ReplaceAllString(held, " ")
-	s = endYourTurnRE.ReplaceAllString(s, ". ")
-	s = strings.TrimSpace(strings.ReplaceAll(s, " .", "."))
-	note := "Handle the notice above, then run `wp ship` again to wait for the review's findings."
-	if s == "" {
-		return note
-	}
-	return s + " " + note
-}
+// heldForNotice stands in for a wait-style Held when a Notice asks the agent
+// to act (WP-2361): wp ship doesn't wait then, so the server's words for
+// waiting ("Nothing more to run: end your turn") would send the agent away
+// from the notice. Which text is which comes from the server's typed facts
+// (HeldNeedsAgent, NoticeNeedsAgent), never from reading its prose: the
+// held text is replaced whole, not edited.
+const heldForNotice = "The branch is pushed and its adversarial review runs before the pull request. Handle the notice above, then run `wp ship` again to wait for the review's findings."
 
 // withTested adds the test evidence to the server's answer, for --json.
 func withTested(raw []byte, tested *shipEvidence) []byte {
