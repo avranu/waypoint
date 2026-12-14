@@ -421,7 +421,11 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		return s.planByReviewer(ctx, st, review, rv, first, own, ra.note, ra.at, now)
 	}
 	if ra.id == 0 {
-		id, err := s.auditForRoundPlan(ctx, st, review, first, reviewAuditKey, gate, now, rv == nil)
+		id, err := s.requestRoundAuditForKey(ctx, st, review, first, reviewAuditKey, roundAuditOpts{
+			gate:             &gate,
+			now:              now,
+			flipPrimaryPanel: rv == nil,
+		})
 		switch {
 		case errors.Is(err, errNoRoundPR):
 			return fallback("the task has no open pull request to audit", false)
@@ -492,6 +496,48 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 		if a.readNothing() && len(a.Findings) == 0 {
 			return fallback(fmt.Sprintf("%s audit #%d found nothing to read in the change", upperFirst(who), a.ID), false)
+		}
+		// WP-2123: if Haiku panel ownership was flipped from this primary audit
+		// to :sonnet, do not cancel an active :sonnet reviewer carrying the
+		// panel when primary finishes without one. Wait for :sonnet (bounded by
+		// reviewerFault), hand off to :sonnet once it finishes cleanly, or fall
+		// back to primary's verified findings if :sonnet failed, faulted, or
+		// read nothing.
+		if ours && a.Helpers != nil && a.Helpers.PanelFlipped {
+			sameAsReviewer := strings.EqualFold(auditActiveModel(a), auditModelName(stakes.reviewer()))
+			if rv == nil && !sameAsReviewer && !gate.paused() && !quotaSkipOnly(ctx) && now < review.createdAt+reviewAuditPatience.Milliseconds() {
+				if refused, rerr := askReviewer(); rerr != nil {
+					return reviewPlan{}, rerr
+				} else if refused != "" {
+					s.log.Info("review round: flipped primary finished without reviewer; using primary findings", "round", review.id, "audit", a.ID, "why", refused)
+				}
+			}
+			if rv != nil {
+				switch rv.Status {
+				case AuditQueued, AuditRunning:
+					fault, ferr := s.reviewerFault(ctx, rv, review.createdAt, now)
+					if ferr != nil {
+						return reviewPlan{}, ferr
+					}
+					if fault == "" {
+						return reviewPlan{wait: fmt.Sprintf("waiting for %s (which carries the Haiku panel after %s audit #%d finished without one) of %s",
+							reviewerLabel(rv), who, a.ID, review.label())}, nil
+					}
+					s.log.Info("review round: panel-owning Claude review couldn't go on after flipped primary finished", "round", review.id, "audit", a.ID, "reviewer", rv.ID, "why", fault)
+					s.dropReviewer(ctx, rv)
+				case AuditDone:
+					if err := s.loadFindings(ctx, rv); err != nil {
+						return reviewPlan{}, err
+					}
+					if !rv.readNothing() || len(rv.Findings) > 0 {
+						why := fmt.Sprintf("%s audit #%d finished without the Haiku panel; using %s", upperFirst(who), a.ID, reviewerLabel(rv))
+						if err := note(why); err != nil {
+							return reviewPlan{}, err
+						}
+						return s.planFromFindings(ctx, review, rv, first, now)
+					}
+				}
+			}
 		}
 		s.dropReviewer(ctx, rv)
 		return s.planFromFindings(ctx, review, a, first, now)
@@ -1705,19 +1751,30 @@ func (e auditRefused) Unwrap() error { return e.error }
 // else a new one of the audits' own models (defaultAuditChain), held to the
 // round's bar (roundStakes), of the branch b before the pull request;
 // for key reviewerAuditKey, the round's reviewer (roundStakes.reviewer).
-func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundRow, b *beforePR, key string) (int64, error) {
-	return s.auditForRoundPlan(ctx, st, review, b, key, s.claudeGateFor(ctx, st), 0, false)
+// roundAuditOpts carries optional round-start context for
+// requestRoundAuditForKey so callers do not pass positional booleans or
+// sentinel zero timestamps.
+type roundAuditOpts struct {
+	gate             *claudeGate
+	now              int64
+	flipPrimaryPanel bool
 }
 
-// auditForRoundPlan is auditForRound with round-start panel-ownership flip
-// support (WP-2123): when creating a new primary audit (key == reviewAuditKey,
-// canFlipPanel == true) whose primary CLI already has unlikely landing odds and
-// pre-checks show a Claude reviewer (:sonnet) can launch beside it, the primary
-// audit is requested with helpers.Panel = nil and helpers.PanelFlipped = true
-// (keeping Verify: true) so the sibling reviewer owns the full Haiku panel and
-// no panel runs are wasted on a doomed primary. Persisting PanelFlipped on the
-// audit ensures planReview still launches :sonnet across retries or later ticks.
-func (s *Service) auditForRoundPlan(ctx context.Context, st *stepRow, review *roundRow, b *beforePR, key string, gate claudeGate, now int64, canFlipPanel bool) (int64, error) {
+func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundRow, b *beforePR, key string) (int64, error) {
+	return s.requestRoundAuditForKey(ctx, st, review, b, key, roundAuditOpts{})
+}
+
+// requestRoundAuditForKey is auditForRound with round-start panel-ownership
+// flip support (WP-2123): when creating a new primary audit (key ==
+// reviewAuditKey, opts.flipPrimaryPanel == true) whose primary CLI already has
+// unlikely landing odds and pre-checks show a Claude reviewer (:sonnet) can
+// launch beside it, the primary audit is requested with helpers.Panel = nil and
+// helpers.PanelFlipped = true (keeping Verify: true) so the sibling reviewer
+// owns the full Haiku panel and no panel runs are wasted on a doomed primary.
+// Persisting PanelFlipped on the audit ensures planReview still launches
+// :sonnet across retries or later ticks and waits for :sonnet's panel if
+// primary finishes first.
+func (s *Service) requestRoundAuditForKey(ctx context.Context, st *stepRow, review *roundRow, b *beforePR, key string, opts roundAuditOpts) (int64, error) {
 	var model string
 	if err := s.db.R.QueryRowContext(ctx, `SELECT model FROM agent_sessions WHERE id = ?`, st.sessionID).Scan(&model); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
@@ -1725,6 +1782,12 @@ func (s *Service) auditForRoundPlan(ctx context.Context, st *stepRow, review *ro
 	stakes, err := s.roundStakes(ctx, review.id)
 	if err != nil {
 		return 0, err
+	}
+	var gate claudeGate
+	if opts.gate != nil {
+		gate = *opts.gate
+	} else {
+		gate = s.claudeGateFor(ctx, st)
 	}
 	bar := stakes.barFor(key)
 	if key == reviewOtherAuditKey && bar != "" && gate.paused() {
@@ -1784,8 +1847,12 @@ func (s *Service) auditForRoundPlan(ctx context.Context, st *stepRow, review *ro
 		return nil
 	}
 	maybeFlipPanel := func(repo string) error {
-		if key != reviewAuditKey || !canFlipPanel || in.helpers == nil || len(in.helpers.Panel) == 0 {
+		if key != reviewAuditKey || !opts.flipPrimaryPanel || in.helpers == nil || len(in.helpers.Panel) == 0 {
 			return nil
+		}
+		now := opts.now
+		if now == 0 {
+			now = s.nowMS()
 		}
 		flip, err := s.shouldFlipPrimaryPanel(ctx, st, review, repo, gate, stakes, in.requestKey, in.chain, in.targetFamily, now)
 		if err != nil || !flip {
