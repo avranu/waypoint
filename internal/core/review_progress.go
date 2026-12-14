@@ -244,7 +244,7 @@ func (s *Service) auditProgress(ctx context.Context, auditID int64, alt string, 
 		logSize            int64
 		runnerSeen         sql.NullInt64
 	}
-	hasJob := a.jobID.Valid && q.QueryRowContext(ctx, `SELECT j.owner_id, j.state, j.cli, j.runner_name, j.created_at, j.started_at, j.log_size, r.last_seen_at
+	hasJob := a.jobID.Valid && q.QueryRowContext(ctx, `SELECT j.owner_id, j.state, j.cli, j.runner_name, j.created_at, j.started_at, `+jobLogSizeExpr+`, r.last_seen_at
 		FROM runner_jobs j LEFT JOIN runners r ON r.id = j.runner_id WHERE j.id = ?`, a.jobID.Int64).
 		Scan(&j.ownerID, &j.state, &j.cli, &j.runner, &j.created, &j.started, &j.logSize, &j.runnerSeen) == nil
 	runs := durationsOf(ctx, q, `SELECT started_at, finished_at FROM runner_jobs WHERE kind = ? AND source != ? AND state = 'done' AND started_at IS NOT NULL

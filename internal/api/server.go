@@ -544,7 +544,7 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	msg := "internal error"
 	var ie *core.InvalidError
 	switch {
-	case errors.Is(err, context.Canceled) && (r.Context().Err() != nil || s.shuttingDown()):
+	case (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) && (r.Context().Err() != nil || s.shuttingDown()):
 		status, msg = statusClientClosed, "the request was cancelled"
 	case errors.As(err, &ie):
 		status, msg = http.StatusBadRequest, ie.Msg

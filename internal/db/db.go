@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -25,12 +26,29 @@ import (
 //go:embed migrations/*.sql
 var migrations embed.FS
 
-// DB holds the write and read pools for one database file.
+// checkpointInterval is how often the background checkpointer runs
+// PRAGMA wal_checkpoint(PASSIVE) on a production DB's dedicated connection.
+var checkpointInterval = 5 * time.Second
+
+const (
+	checkpointDrainPages    = 2000
+	checkpointDrainDelay    = 100 * time.Millisecond
+	checkpointDrainMaxRetry = 5
+)
+
+// DB holds the write, read, and checkpoint pools for one database file.
 type DB struct {
-	W    *sql.DB // single connection, all writes
-	R    *sql.DB // concurrent reads
-	path string
-	mon  *monitor
+	W          *sql.DB // single connection, all writes
+	R          *sql.DB // concurrent reads
+	ckpt       *sql.DB // dedicated connection for PASSIVE WAL checkpoints (nil in testMode)
+	ckptCancel context.CancelFunc
+	ckptDone   chan struct{}
+	path       string
+	mon        *monitor
+}
+
+func escapeURIPath(path string) string {
+	return strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(path)
 }
 
 func dsn(path string, readOnly bool) string {
@@ -53,7 +71,10 @@ func dsnMode(path string, readOnly, testMode bool) string {
 		pragmas = append(pragmas, "cache_size(-4000)")
 	} else {
 		if !readOnly {
-			pragmas = append(pragmas, "synchronous(NORMAL)")
+			// WP-2377: disable synchronous auto-checkpoints on the single writer
+			// connection W; a dedicated connection runs PASSIVE checkpoints in
+			// the background so writers never stall behind a WAL flush + fsync.
+			pragmas = append(pragmas, "synchronous(NORMAL)", "wal_autocheckpoint(0)", "journal_size_limit(67108864)")
 		}
 		pragmas = append(pragmas, "cache_size(-32000)", "mmap_size(268435456)")
 	}
@@ -65,8 +86,22 @@ func dsnMode(path string, readOnly, testMode bool) string {
 	} else {
 		q.Set("_txlock", "immediate")
 	}
-	esc := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(path)
-	return "file:" + esc + "?" + q.Encode()
+	return "file:" + escapeURIPath(path) + "?" + q.Encode()
+}
+
+func checkpointDSN(path string) string {
+	q := url.Values{}
+	for _, p := range []string{
+		"busy_timeout(5000)",
+		"temp_store(MEMORY)",
+		"synchronous(NORMAL)",
+		"cache_size(-8000)",
+		"wal_autocheckpoint(0)",
+		"journal_size_limit(67108864)",
+	} {
+		q.Add("_pragma", p)
+	}
+	return "file:" + escapeURIPath(path) + "?" + q.Encode()
 }
 
 // Open opens (creating if needed) the database at path and migrates it.
@@ -111,17 +146,107 @@ func open(ctx context.Context, path string, runMigrate, testMode bool) (*DB, err
 		r.SetMaxOpenConns(n)
 		r.SetMaxIdleConns(n)
 	}
+	d := &DB{W: w, R: r, path: path, mon: mon}
+	if !testMode {
+		ckpt, err := sql.Open("sqlite", checkpointDSN(path))
+		if err != nil {
+			_ = r.Close()
+			_ = w.Close()
+			return nil, fmt.Errorf("open checkpoint pool %s: %w", path, err)
+		}
+		ckpt.SetMaxOpenConns(1)
+		ckpt.SetMaxIdleConns(1)
+		ckpt.SetConnMaxLifetime(0)
+		if err := ckpt.PingContext(ctx); err != nil {
+			_ = ckpt.Close()
+			_ = r.Close()
+			_ = w.Close()
+			return nil, fmt.Errorf("ping checkpoint pool %s: %w", path, err)
+		}
+		ckptCtx, ckptCancel := context.WithCancel(context.Background())
+		d.ckpt = ckpt
+		d.ckptCancel = ckptCancel
+		d.ckptDone = make(chan struct{})
+		interval := checkpointInterval
+		go d.runCheckpointer(ckptCtx, interval)
+	}
 	for _, f := range []string{path, path + "-wal", path + "-shm"} {
 		_ = os.Chmod(f, 0o600)
 	}
-	return &DB{W: w, R: r, path: path, mon: mon}, nil
+	return d, nil
 }
 
 // Path is the database file.
 func (d *DB) Path() string { return d.path }
 
+// Checkpoint runs a PASSIVE WAL checkpoint on the dedicated checkpoint
+// connection (or on W if the database was opened in test mode).
+func (d *DB) Checkpoint(ctx context.Context) (busy, log, checkpointed int, err error) {
+	pool := d.ckpt
+	if pool == nil {
+		pool = d.W
+	}
+	err = pool.QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &log, &checkpointed)
+	return busy, log, checkpointed, err
+}
+
+func (d *DB) runCheckpointer(ctx context.Context, interval time.Duration) {
+	defer close(d.ckptDone)
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			d.checkpointTick(ctx)
+		}
+	}
+}
+
+func (d *DB) checkpointTick(ctx context.Context) {
+	for i := 0; i <= checkpointDrainMaxRetry; i++ {
+		busy, logPages, checkpointed, err := d.Checkpoint(ctx)
+		if err != nil || ctx.Err() != nil {
+			return
+		}
+		if busy != 0 || logPages < checkpointDrainPages || checkpointed >= logPages {
+			return
+		}
+		if i == checkpointDrainMaxRetry {
+			return
+		}
+		timer := time.NewTimer(checkpointDrainDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
 func (d *DB) Close() error {
-	return errors.Join(d.R.Close(), d.W.Close())
+	if d.ckptCancel != nil {
+		d.ckptCancel()
+	}
+	if d.ckptDone != nil {
+		<-d.ckptDone
+	}
+	var errs []error
+	if d.ckpt != nil {
+		errs = append(errs, d.ckpt.Close())
+	}
+	if d.R != nil {
+		errs = append(errs, d.R.Close())
+	}
+	if d.W != nil {
+		errs = append(errs, d.W.Close())
+	}
+	return errors.Join(errs...)
 }
 
 func migrate(ctx context.Context, w *sql.DB) error {

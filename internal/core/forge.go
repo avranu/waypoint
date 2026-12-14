@@ -998,18 +998,19 @@ func (s *Service) applyLinkState(ctx context.Context, linkURL string, item *Forg
 		item.Title, item.State, linkURL, item.Title, item.State); err != nil {
 		s.log.WarnContext(ctx, "apply link state", "err", err)
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT el.id, el.issue_id, el.kind, el.state FROM external_links el WHERE el.url = ?`, linkURL)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT el.id, el.issue_id, el.kind, el.state, el.title, el.synced_at FROM external_links el WHERE el.url = ?`, linkURL)
 	if err != nil {
 		return
 	}
 	type row struct {
-		id, issueID int64
-		kind, state string
+		id, issueID        int64
+		kind, state, title string
+		syncedAt           sql.NullInt64
 	}
 	var list []row
 	for rows.Next() {
 		var r row
-		if err := rows.Scan(&r.id, &r.issueID, &r.kind, &r.state); err != nil {
+		if err := rows.Scan(&r.id, &r.issueID, &r.kind, &r.state, &r.title, &r.syncedAt); err != nil {
 			s.log.WarnContext(ctx, "apply link state", "err", err)
 			continue
 		}
@@ -1018,6 +1019,9 @@ func (s *Service) applyLinkState(ctx context.Context, linkURL string, item *Forg
 	rows.Close()
 	for _, r := range list {
 		if r.state == item.State {
+			if r.title == item.Title && r.syncedAt.Valid {
+				continue
+			}
 			if _, err := s.db.W.ExecContext(ctx, `UPDATE external_links SET title = ?, synced_at = ? WHERE id = ?`, item.Title, s.nowMS(), r.id); err != nil {
 				s.log.WarnContext(ctx, "apply link state", "err", err)
 			}

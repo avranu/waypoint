@@ -1437,8 +1437,22 @@ func (s *Service) CheckRunners(ctx context.Context) {
 	}
 	s.runners.mu.Unlock()
 	if prune {
-		if _, err := s.db.W.ExecContext(ctx, `DELETE FROM runner_jobs WHERE state NOT IN ('queued','running') AND finished_at < ?`, now-runnerKeepJobs.Milliseconds()); err != nil {
-			s.log.WarnContext(ctx, "prune runner jobs", "err", err)
+		cut := now - runnerKeepJobs.Milliseconds()
+		const batch = 200
+		for ctx.Err() == nil {
+			res, err := s.db.W.ExecContext(ctx, `DELETE FROM runner_jobs WHERE id IN (
+				SELECT id FROM runner_jobs
+				WHERE state NOT IN ('queued','running') AND finished_at IS NOT NULL AND finished_at < ?
+				LIMIT ?
+			)`, cut, batch)
+			if err != nil {
+				s.log.WarnContext(ctx, "prune runner jobs", "err", err)
+				break
+			}
+			n, _ := res.RowsAffected()
+			if n < batch {
+				break
+			}
 		}
 	}
 }

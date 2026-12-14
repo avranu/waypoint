@@ -206,8 +206,9 @@ func (t *tx) sessionHasTranscript(ctx context.Context, uid int64, session string
 	return false, nil
 }
 
-// dropOTLPFor removes the OTLP rows of the sessions a transcript chunk covers.
-func (t *tx) dropOTLPFor(ctx context.Context, uid int64, c UsageChunk) error {
+// dropOTLPFor removes the OTLP rows of the sessions a transcript chunk covers,
+// skipping sessions already dropped earlier in the same upload.
+func (t *tx) dropOTLPFor(ctx context.Context, uid int64, c UsageChunk, dropped map[string]bool, newlyDropped *[]string) error {
 	sessions := map[string]bool{}
 	for _, m := range c.Messages {
 		sessions[clip(m.Session, 80)] = true
@@ -222,13 +223,19 @@ func (t *tx) dropOTLPFor(ctx context.Context, uid int64, c UsageChunk) error {
 		sessions[clip(m.Session, 80)] = true
 	}
 	for sess := range sessions {
-		if sess == "" {
+		if sess == "" || dropped[sess] {
 			continue
 		}
 		for _, tbl := range []string{"usage_hours", "tool_hours", "permission_events"} {
 			if _, err := t.ExecContext(ctx, `DELETE FROM `+tbl+` WHERE user_id = ? AND session = ? AND via = 'otlp'`, uid, sess); err != nil { // #nosec G202 -- fixed table names
 				return err
 			}
+		}
+		if dropped != nil {
+			dropped[sess] = true
+		}
+		if newlyDropped != nil {
+			*newlyDropped = append(*newlyDropped, sess)
 		}
 	}
 	return nil
