@@ -445,7 +445,12 @@ func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) strin
 	}
 	defer func() { _ = fh.Close() }()
 	fi := fh.Info
-	size := fh.Size
+	// A compressed transcript's trailer size is only an estimate (last member,
+	// modulo 2^32): get the true size before reading to it.
+	size, err := fh.verifyUnpacked()
+	if err != nil {
+		return nil, err
+	}
 	fp := fingerprint(fh, size)
 	if st.FP != "" && (st.FP != fp || size < st.Off) {
 		st = usageFileState{}

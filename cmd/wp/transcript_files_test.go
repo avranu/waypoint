@@ -497,3 +497,29 @@ func TestBurnReadsCompressedTranscript(t *testing.T) {
 		t.Error("a compressed transcript with unread bytes is not behind")
 	}
 }
+
+// The usage parser and the burn reader read a multi-member gzip transcript to
+// the end of its stream, not to the size its trailer gives (the last member's).
+func TestUsageAndBurnReadMultiMemberGzipToTheEnd(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s1.jsonl")
+	parts := []string{userLine("one") + "\n", userLine("two") + "\n", userLine("three") + "\n"}
+	gzipMembers(t, path, parts...)
+	total := int64(len(strings.Join(parts, "")))
+
+	if est, err := statTranscript(path); err != nil || est.Size >= total {
+		t.Fatalf("trailer size %d (%v) should understate %d", est.Size, err, total)
+	}
+	out, err := readUsageFile(usageFile{Path: path, Session: "s1", Main: true}, usageFileState{}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.To != total || out.State.Off != total || out.State.Size != total {
+		t.Errorf("usage read to %d (state off %d size %d), want %d", out.To, out.State.Off, out.State.Size, total)
+	}
+
+	tree := newBurnTree()
+	tree.read(burnFile{path: path, id: "main"}, burnFallbackPrices)
+	if got := tree.Offsets["main"]; got != total {
+		t.Errorf("burn offset %d, want %d", got, total)
+	}
+}

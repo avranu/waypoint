@@ -257,12 +257,18 @@ func (t *burnTree) read(f burnFile, prices []burnPrice) bool {
 		return false
 	}
 	defer func() { _ = fh.Close() }()
+	// a compressed transcript's trailer size is only an estimate: read to the
+	// true end of the stream
+	size, err := fh.verifyUnpacked()
+	if err != nil {
+		return false
+	}
 	off := t.Offsets[f.id]
-	if off > fh.Size {
+	if off > size {
 		return false
 	}
 	a := t.agent(f)
-	br := bufio.NewReaderSize(io.NewSectionReader(fh, off, fh.Size-off), 256<<10)
+	br := bufio.NewReaderSize(io.NewSectionReader(fh, off, size-off), 256<<10)
 	for {
 		line, err := br.ReadBytes('\n')
 		if len(line) > 0 && line[len(line)-1] == '\n' {
