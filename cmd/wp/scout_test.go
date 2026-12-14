@@ -79,7 +79,7 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":120,"cache":{
 		t.Fatalf("dry-run exit %d: out=%s err=%s", code, out, errOut)
 	}
 	var dry map[string]any
-	if err := json.Unmarshal([]byte(out), &dry); err != nil || dry["dry_run"] != true || dry["total_runs"] != float64(2) {
+	if err := json.Unmarshal([]byte(out), &dry); err != nil || dry["dry_run"] != true || dry["total_runs"] != float64(2) || dry["snapshot_files"] == nil {
 		t.Fatalf("unexpected dry-run JSON: %s (%v)", out, err)
 	}
 	if _, err := os.Stat(filepath.Join(claudeRec, "args")); err == nil {
@@ -99,7 +99,20 @@ echo '{"type":"step_finish","part":{"tokens":{"input":800,"output":120,"cache":{
 	if _, err := os.Stat(filepath.Join(claudeRec, "args")); err == nil {
 		t.Fatalf("activePause should have prevented claude invocation")
 	}
+	// A dry run refuses what the real run would: it must not pass while
+	// the real run is paused.
+	code, _, errOut = runWPInDir(t, repo, "scout", manifestPath, "--models", "haiku", "--dry-run")
+	if code == 0 || !strings.Contains(errOut, "weekly cap reached") {
+		t.Fatalf("expected the dry run to report the pause, got code=%d err=%q", code, errOut)
+	}
 	_ = os.Remove(cPause.pausePath())
+
+	// 2b. A confined dry run outside a git checkout fails as the real run's
+	// snapshot would, rather than passing.
+	code, _, errOut = runWPInDir(t, t.TempDir(), "scout", manifestPath, "--models", "haiku", "--dry-run")
+	if code == 0 || !strings.Contains(errOut, "--no-confine") {
+		t.Fatalf("expected the confined dry run outside git to fail, got code=%d err=%q", code, errOut)
+	}
 
 	// 3. Unconfined CLI (codex) refused by default confinement.
 	code, _, errOut = runWPInDir(t, repo, "scout", manifestPath, "--models", "codex/gpt-5-mini", "--dry-run")

@@ -33,20 +33,16 @@ import (
 // neither a file outside the checkout nor an ignored one inside it is copied
 // in under a tracked name.
 func scoutSnapshot(ctx context.Context, repoRoot string) (dir string, cleanup func(), err error) {
-	realRoot, err := filepath.EvalSymlinks(repoRoot)
+	realRoot, paths, err := listScoutSnapshot(ctx, repoRoot)
 	if err != nil {
 		return "", nil, err
-	}
-	out, err := exec.CommandContext(ctx, "git", "-C", realRoot, "ls-files", "-z", "--cached", "--others", "--exclude-standard").Output() // #nosec G204 -- fixed git argv; the checkout's path is a -C argument, no shell
-	if err != nil {
-		return "", nil, fmt.Errorf("list the checkout's files for the confined snapshot (pass --no-confine to read %s in place): %w", realRoot, err)
 	}
 	dir, err = os.MkdirTemp("", "wp-scout-snapshot-")
 	if err != nil {
 		return "", nil, err
 	}
 	cleanup = func() { _ = os.RemoveAll(dir) }
-	if err := fillScoutSnapshot(realRoot, dir, strings.Split(string(out), "\x00")); err != nil {
+	if err := fillScoutSnapshot(realRoot, dir, paths); err != nil {
 		cleanup()
 		return "", nil, fmt.Errorf("copy the checkout into the confined snapshot: %w", err)
 	}
@@ -55,6 +51,24 @@ func scoutSnapshot(ctx context.Context, repoRoot string) (dir string, cleanup fu
 		return "", nil, fmt.Errorf("remove links leaving the confined snapshot: %w", err)
 	}
 	return dir, cleanup, nil
+}
+
+// listScoutSnapshot resolves repoRoot and lists the paths a confined
+// snapshot of it copies. wp scout --dry-run calls it alone to check that a snapshot can be
+// made.
+func listScoutSnapshot(ctx context.Context, repoRoot string) (realRoot string, paths []string, err error) {
+	realRoot, err = filepath.EvalSymlinks(repoRoot)
+	if err != nil {
+		return "", nil, err
+	}
+	out, err := exec.CommandContext(ctx, "git", "-C", realRoot, "ls-files", "-z", "--cached", "--others", "--exclude-standard").Output() // #nosec G204 -- fixed git argv; the checkout's path is a -C argument, no shell
+	if err != nil {
+		return "", nil, fmt.Errorf("list the checkout's files for the confined snapshot (pass --no-confine to read %s in place): %w", realRoot, err)
+	}
+	if len(out) == 0 {
+		return realRoot, nil, nil
+	}
+	return realRoot, strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00"), nil
 }
 
 // fillScoutSnapshot copies paths from realRoot into dir. It reads the

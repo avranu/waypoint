@@ -1149,3 +1149,24 @@ func TestScoutUnmeasuredSpendIsReportedNotCharged(t *testing.T) {
 		t.Errorf("report should say unmeasured spend is not counted toward --budget:\n%s", md)
 	}
 }
+
+// CheckRunConfig is what a dry run shares with Run, so it must refuse a
+// premium fallback, verify or dedup model however the spec was built.
+func TestScoutCheckRunConfigRejectsPremiumSideModels(t *testing.T) {
+	m := Manifest{Goal: "g", Slices: []Slice{{ID: "s1", Question: "q"}}}
+	premium := ModelSpec{CLI: "claude", Model: "claude-opus-4", Raw: "claude/opus"}
+	base := RunConfig{Models: []ModelSpec{{CLI: "claude", Model: "haiku", Raw: "haiku"}}}
+	if err := CheckRunConfig(base, &m); err != nil {
+		t.Fatalf("cheap config refused: %v", err)
+	}
+	for name, cfg := range map[string]RunConfig{
+		"fallback": {Models: base.Models, Fallback: &premium},
+		"verify":   {Models: base.Models, VerifyModel: &premium},
+		"dedup":    {Models: base.Models, DedupModel: &premium},
+		"budget":   {Models: base.Models, BudgetUSD: -1},
+	} {
+		if err := CheckRunConfig(cfg, &m); err == nil {
+			t.Errorf("%s: CheckRunConfig accepted it", name)
+		}
+	}
+}

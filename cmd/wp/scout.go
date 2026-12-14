@@ -82,7 +82,7 @@ func cmdScoutRun(c *cli, args []string) error {
 	budget := fs.Float64("budget", scout.DefaultBudgetUSD, "soft dispatch budget cap in USD on reported or priced spend (unpriced and failed calls are listed, not counted)")
 	baseRef := fs.String("base", "", "git base `REF` for merge-base diff-scope tagging")
 	noConfine := fs.Bool("no-confine", false, "allow CLIs that cannot be confined (e.g. codex, antigravity) and read the live checkout instead of a snapshot of its tracked and unignored files")
-	dryRun := fs.Bool("dry-run", false, "validate manifest, cheap-model rules, and CLI binary availability on PATH without invoking models")
+	dryRun := fs.Bool("dry-run", false, "check what would stop a real run (manifest, cheap-model rules, confinement, a pause, the snapshot listing) and CLI binaries on PATH, without invoking models")
 
 	pos, err := c.parse(fs, args)
 	if err != nil {
@@ -193,7 +193,28 @@ func cmdScoutRun(c *cli, args []string) error {
 		dedupModel = &dm
 	}
 
-	if err := scout.ValidateManifest(&manifest, models, *maxSlices); err != nil {
+	repoRoot, repoSlug := scoutRepoContext()
+	cfg := scout.RunConfig{
+		RepoRoot:       repoRoot,
+		RepoSlug:       repoSlug,
+		Models:         models,
+		Fallback:       fallback,
+		Verify:         verifyEnabled,
+		VerifyModel:    verifyModel,
+		Dedup:          dedupEnabled,
+		NoDedup:        noDedup,
+		DedupModel:     dedupModel,
+		DedupThreshold: threshold,
+		Parallel:       *parallel,
+		SliceTimeout:   *timeout,
+		BatchTimeout:   *batchTimeout,
+		MaxSlices:      *maxSlices,
+		BudgetUSD:      *budget,
+		BaseRef:        strings.TrimSpace(*baseRef),
+	}
+	// Everything below up to scout.Run is what a dry run checks too: what
+	// would stop the real run before it pays a model must stop the dry run.
+	if err := scout.CheckRunConfig(cfg, &manifest); err != nil {
 		return err
 	}
 
@@ -219,11 +240,6 @@ func cmdScoutRun(c *cli, args []string) error {
 		return err
 	}
 
-	repoRoot, repoSlug := scoutRepoContext()
-	if *dryRun {
-		return c.emitScoutDryRun(manifest, models, fallback, verifyEnabled, verifyModel, dedupEnabled, noDedup, dedupModel, threshold, repoRoot, repoSlug, confine)
-	}
-
 	if p := c.activePause(); p != nil {
 		msg := "sessions are paused"
 		if strings.TrimSpace(p.Note) != "" {
@@ -238,42 +254,36 @@ func cmdScoutRun(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	store := scout.NewStore(storeRoot)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	workDir := repoRoot
+	if *dryRun {
+		// The confined run copies what git lists; a checkout git can't list
+		// would stop it, so the dry run lists it too (without copying).
+		snapshotFiles := -1
+		if confine {
+			_, paths, lerr := listScoutSnapshot(ctx, repoRoot)
+			if lerr != nil {
+				return lerr
+			}
+			snapshotFiles = len(paths)
+		}
+		return c.emitScoutDryRun(manifest, models, fallback, verifyEnabled, verifyModel, dedupEnabled, noDedup, dedupModel, threshold, repoRoot, repoSlug, confine, snapshotFiles)
+	}
+
+	store := scout.NewStore(storeRoot)
+	cfg.WorkDir = repoRoot
 	if confine {
 		snap, cleanup, serr := scoutSnapshot(ctx, repoRoot)
 		if serr != nil {
 			return serr
 		}
 		defer cleanup()
-		workDir = snap
+		cfg.WorkDir = snap
 	}
 
 	runner := newCLIScoutRunner(c, confine)
-	cfg := scout.RunConfig{
-		RepoRoot:       repoRoot,
-		WorkDir:        workDir,
-		RepoSlug:       repoSlug,
-		Models:         models,
-		Fallback:       fallback,
-		Verify:         verifyEnabled,
-		VerifyModel:    verifyModel,
-		Dedup:          dedupEnabled,
-		NoDedup:        noDedup,
-		DedupModel:     dedupModel,
-		DedupThreshold: threshold,
-		Parallel:       *parallel,
-		SliceTimeout:   *timeout,
-		BatchTimeout:   *batchTimeout,
-		MaxSlices:      *maxSlices,
-		BudgetUSD:      *budget,
-		BaseRef:        strings.TrimSpace(*baseRef),
-	}
-
 	bundle, err := scout.Run(ctx, cfg, manifest, runner, store)
 	if err != nil {
 		return err
@@ -314,6 +324,7 @@ func (c *cli) emitScoutDryRun(
 	dedupThreshold int,
 	repoRoot, repoSlug string,
 	confine bool,
+	snapshotFiles int,
 ) error {
 	cliStatus := map[string]string{}
 	var missing []string
@@ -377,6 +388,9 @@ func (c *cli) emitScoutDryRun(
 	if fallback != nil {
 		payload["fallback"] = fallback.Canonical()
 	}
+	if snapshotFiles >= 0 {
+		payload["snapshot_files"] = snapshotFiles
+	}
 	if len(missing) > 0 {
 		payload["missing_clis"] = missing
 	}
@@ -397,6 +411,9 @@ func (c *cli) emitScoutDryRun(
 			fmt.Fprintf(c.out, "Fallback: %s\n", fallback.Canonical())
 		}
 		fmt.Fprintf(c.out, "Confine: %v | Verify: %v | Dedup: %v (no-dedup=%v, threshold=%d)\n", confine, verify, dedup, noDedup, dedupThreshold)
+		if snapshotFiles >= 0 {
+			fmt.Fprintf(c.out, "Snapshot: %d files git lists would be copied\n", snapshotFiles)
+		}
 		for cliName, loc := range cliStatus {
 			fmt.Fprintf(c.out, "  CLI %-12s %s\n", cliName+":", loc)
 		}

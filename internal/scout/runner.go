@@ -309,6 +309,28 @@ func (bs *batchState) fallbackFor(active, primary ModelSpec) (ModelSpec, bool) {
 	return fb, true
 }
 
+// CheckRunConfig is everything Run refuses a configuration for before it
+// starts: the manifest, the budget, and the cheap-model rule on every model it
+// may call (slice, fallback, verify and dedup models). wp scout --dry-run calls
+// it too, so a dry run passes only what a real run would start.
+func CheckRunConfig(cfg RunConfig, manifest *Manifest) error {
+	if cfg.BudgetUSD < 0 {
+		return errors.New("budget must be >= 0")
+	}
+	if err := ValidateManifest(manifest, cfg.Models, cfg.MaxSlices); err != nil {
+		return err
+	}
+	for _, m := range []*ModelSpec{cfg.Fallback, cfg.VerifyModel, cfg.DedupModel} {
+		if m == nil {
+			continue
+		}
+		if err := CheckCheapModel(*m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Run executes the 4-stage scout pipeline:
 //  1. Parallel read-only leaf probes with per-provider concurrency, circuit
 //     breaker + fallback, soft budget cap, and strict JSON validation (+1 repair).
@@ -339,30 +361,11 @@ func Run(ctx context.Context, cfg RunConfig, manifest Manifest, runner WorkerRun
 	if cfg.DedupThreshold <= 0 {
 		cfg.DedupThreshold = DefaultDedupThreshold
 	}
-	if cfg.BudgetUSD < 0 {
-		return nil, errors.New("budget must be >= 0")
+	if err := CheckRunConfig(cfg, &manifest); err != nil {
+		return nil, err
 	}
 	if cfg.BudgetUSD == 0 {
 		cfg.BudgetUSD = DefaultBudgetUSD
-	}
-
-	if err := ValidateManifest(&manifest, cfg.Models, cfg.MaxSlices); err != nil {
-		return nil, err
-	}
-	if cfg.Fallback != nil {
-		if err := CheckCheapModel(*cfg.Fallback); err != nil {
-			return nil, err
-		}
-	}
-	if cfg.VerifyModel != nil {
-		if err := CheckCheapModel(*cfg.VerifyModel); err != nil {
-			return nil, err
-		}
-	}
-	if cfg.DedupModel != nil {
-		if err := CheckCheapModel(*cfg.DedupModel); err != nil {
-			return nil, err
-		}
 	}
 
 	effectiveBase := cfg.BaseRef
