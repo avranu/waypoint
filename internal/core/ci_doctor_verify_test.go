@@ -100,6 +100,16 @@ func TestCIDoctorVerifyAuditHolds(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Case B3: Armed PR #85 whose PR audit, 2h old, finished one pass
+	// without an answer and is queued for its second with the retry already
+	// due (waiting on a runner): it is on pass 2, not past it (audit 4578.2).
+	sha85 := "9999999999999999999999999999999999999999"
+	pr85 := mkPR("me/app", 85, "feat/pass-85", "main", sha85, true)
+	secondPassID := mkAudit(be.p.ID, "me/app", pr85, 85, sha85, sha85, AuditQueued, "", fmt.Sprintf(prAuditKey, pr85, sha85), -2*time.Hour, nil)
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE code_audits SET retries = 1, retry_at = ? WHERE id = ?`, ms(-5*time.Minute), secondPassID); err != nil {
+		t.Fatal(err)
+	}
+
 	// Case C1: Fresh (<90m) active footprint audit on armed PR #82 -> no finding.
 	sha82 := "5555555555555555555555555555555555555555"
 	pr82 := mkPR("me/app", 82, "feat/fresh-82", "main", sha82, true)
@@ -169,10 +179,13 @@ func TestCIDoctorVerifyAuditHolds(t *testing.T) {
 		t.Errorf("exhausted next %q should include audit #%d", fe.Next, failedAuditID)
 	}
 
-	if len(slow) != 2 {
-		t.Fatalf("audit_hold_slow findings = %d (%+v), want 2 (#81, #84)", len(slow), slow)
+	if len(slow) != 3 {
+		t.Fatalf("audit_hold_slow findings = %d (%+v), want 3 (#81, #84, #85)", len(slow), slow)
 	}
-	fs, fr := slow[0], slow[1]
+	fs, fr, fp := slow[0], slow[1], slow[2]
+	if fp.PR != 85 || !strings.Contains(fp.Detail, "on pass 2 of its chain: 1 ended without an answer") || strings.Contains(fp.Detail, "waiting on retry") {
+		t.Errorf("second-pass slow finding = %+v, want #85 audit #%d on pass 2 with 1 ended", fp, secondPassID)
+	}
 	if fr.PR != 84 || !strings.Contains(fr.Detail, "waiting on retry 2, scheduled in 20m") || !strings.Contains(fr.Title, fmt.Sprintf("#%d", retryingID)) {
 		t.Errorf("retrying slow finding = %+v, want #84 audit #%d noting retry 2 in 20m", fr, retryingID)
 	}

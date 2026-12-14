@@ -1665,7 +1665,12 @@ const (
 // why. Every caller that offers the fallback asks it, so the gateway's
 // queue bound, the fallback after a gateway job fails and the fallback
 // after the gateway is passed over all agree. noBar: this pass's gateway
-// had no model at a's bar (settleAuditMode's guards). gatewayOut: this
+// had no model at a's bar (settleAuditMode's guards: not a review round's
+// key, a bar claude/sonnet meets). That waiver is main's, and takes any
+// purpose those guards let through, stage reviews and objective judges
+// included: with no model at the bar it is claude/sonnet or no review,
+// which is authorFamilyLast's own last resort for a stage. Only the
+// cross-family waiver is kept to standalone and PR audits. gatewayOut: this
 // pass's gateway failed a at the gateway (any of its errors but
 // excluded_model, which says the only model left is the author's family),
 // or passed it over (gatewaySkip). A runner that can't take the job, or a

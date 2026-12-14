@@ -2564,6 +2564,12 @@ func TestAuditFamilyWaiver(t *testing.T) {
 		{"footprint", CodeAudit{Purpose: AuditFootprint}, false, false, waiverFootprint},
 		{"footprint above Sonnet's bar", CodeAudit{Purpose: AuditFootprint, Weakest: "claude-opus-5-5", Retries: 1, Attempts: busy1}, false, true, ""},
 		{"no model at the bar", CodeAudit{Purpose: AuditFootprint}, true, true, waiverNoModelAtBar},
+		// no_model_at_bar is main's waiver, for whatever settleAuditMode's
+		// guards let through: a stage review or objective judge with no
+		// model at its bar falls back to claude/sonnet rather than going
+		// unreviewed (audit 4578.1). Their cross-family waiver stays off.
+		{"stage review, no model at the bar", CodeAudit{Purpose: AuditStageReview, requestKey: "stage-review:4:r1:a1:1", Retries: 1, Attempts: busy1}, true, true, waiverNoModelAtBar},
+		{"objective, no model at the bar", CodeAudit{Purpose: AuditObjective}, true, true, waiverNoModelAtBar},
 	} {
 		if got := auditFamilyWaiver(&tc.a, tc.noBar, tc.gatewayOut); got != tc.want {
 			t.Errorf("%s: auditFamilyWaiver = %q, want %q", tc.name, got, tc.want)

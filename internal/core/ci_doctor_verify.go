@@ -169,7 +169,9 @@ func (s *Service) doctorVerifyAuditHolds(ctx context.Context, now time.Time, vis
 			if retryAt := time.UnixMilli(a.retryAt); a.status == AuditQueued && a.retryAt > 0 && retryAt.After(now) {
 				detail += fmt.Sprintf(" It is waiting on retry %d, scheduled in %s.", a.retries, ShortDuration(retryAt.Sub(now)))
 			} else if a.retries > 0 {
-				detail += fmt.Sprintf(" It has run its chain %d times.", a.retries+1)
+				// retries counts the passes that ended without an answer;
+				// the audit is queued for, or running, the next one.
+				detail += fmt.Sprintf(" It is on pass %d of its chain: %d ended without an answer.", a.retries+1, a.retries)
 			}
 			if stacked := doctorStackedNote(pr, stackedByBranch); stacked != "" {
 				detail += " " + stacked
