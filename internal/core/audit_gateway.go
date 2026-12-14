@@ -101,6 +101,12 @@ const (
 // quality bar can take.
 const gatewayNoModelAtBar = "no_model_at_bar"
 
+// gatewayExcludedModel is the relay's kind for a task the gateway ran on a
+// model the job's exclude list kept out (or outside its council family): the
+// gateway answered, so it is no sign that its other models are out, and
+// never a reason to waive the author's family (auditFamilyWaiver).
+const gatewayExcludedModel = "excluded_model"
+
 // gatewayTaskSpec is what Waypoint asks of a task, beyond the repository.
 type gatewayTaskSpec struct {
 	Model   string
@@ -1101,7 +1107,7 @@ func (s *Service) gatewayView(ctx context.Context, j *gatewayJob, t *gatewayTask
 	case GatewayTaskSucceeded:
 		for _, g := range j.in.GatewayExclude {
 			if gatewayGlobMatch(g, v.Model) {
-				v.Status, v.ErrorKind = GatewayTaskFailed, "excluded_model"
+				v.Status, v.ErrorKind = GatewayTaskFailed, gatewayExcludedModel
 				v.Error = fmt.Sprintf("The gateway ran the audit on %s, which the job left out (%s): it is the family of the model that wrote the code.", v.Model, g)
 				v.Text, v.JSON = "", nil
 				break
@@ -1111,7 +1117,7 @@ func (s *Service) gatewayView(ctx context.Context, j *gatewayJob, t *gatewayTask
 		// (Audit #2544.1).
 		if v.Status == GatewayTaskSucceeded && j.in.GatewayTargetFamily != "" {
 			if gotFam := modelFamilyOf(v.Model); gotFam != j.in.GatewayTargetFamily {
-				v.Status, v.ErrorKind = GatewayTaskFailed, "excluded_model"
+				v.Status, v.ErrorKind = GatewayTaskFailed, gatewayExcludedModel
 				v.Error = fmt.Sprintf("The gateway ran the audit on %s (family %q), not the requested council family %q.", cmp(v.Model, "a model it didn't name"), cmp(gotFam, "other"), j.in.GatewayTargetFamily)
 				v.Text, v.JSON = "", nil
 			}
