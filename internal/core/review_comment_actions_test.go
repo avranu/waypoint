@@ -178,10 +178,11 @@ func TestDismissFindingResolvesAndReopenUnresolvesThread(t *testing.T) {
 	}
 }
 
-// A forge that refuses to reopen the thread stops the reopen: otherwise the
-// next check sees the thread resolved and puts the finding back to resolved,
-// undoing the person's reopen without a word.
-func TestReopenFindingStopsWhenForgeRefusesUnresolve(t *testing.T) {
+// A forge that won't reopen the thread (a refusal, or the 404 of a deleted
+// comment) doesn't stop the reopen: the finding's state is what the gate
+// reads. The thread still resolved from before the reopen doesn't put the
+// finding back on the next checks; a resolve after it does.
+func TestReopenFindingWhenForgeRefusesUnresolve(t *testing.T) {
 	se := newShipEnv(t, "forgejo")
 	se.gate("P2")
 	se.pullHook("opened", testPR)
@@ -195,17 +196,62 @@ func TestReopenFindingStopsWhenForgeRefusesUnresolve(t *testing.T) {
 	}
 	se.s.Wait()
 	se.sg.sm.Lock()
-	se.sg.unresolveErr = errors.New("403 forbidden")
+	se.sg.unresolveErr = errors.New(`404 {"message":"comment not found"}`)
 	se.sg.sm.Unlock()
-	if _, err := se.s.ReopenFinding(se.ctx, se.admin, fs[0].ID); err == nil {
-		t.Fatalf("ReopenFinding succeeded though the forge refused to unresolve")
+	if got, err := se.s.ReopenFinding(se.ctx, se.admin, fs[0].ID); err != nil || got.State != FindingOpen {
+		t.Fatalf("ReopenFinding = %+v %v, want open though the forge refused to unresolve", got, err)
 	}
 	se.s.Wait()
-	if got := se.findings(5); got[0].State != FindingDismissed {
-		t.Fatalf("finding after a refused reopen = %+v, want dismissed", got[0])
+	pr := se.pr(5)
+	for i := 0; i < 2; i++ {
+		se.s.checkPR(se.ctx, pr.ID, "test")
+		if got := se.findings(5); got[0].State != FindingOpen {
+			t.Fatalf("check %d after a reopen the forge refused: finding %s, want open", i, got[0].State)
+		}
 	}
 	if !se.sg.threads[0].Resolved {
-		t.Fatalf("thread should stay resolved with the finding dismissed")
+		t.Fatalf("the forge refused to unresolve, so the thread should still be resolved")
+	}
+
+	// Someone reopens the thread on the forge and resolves it again.
+	se.sg.sm.Lock()
+	se.sg.threads[0].Resolved, se.sg.threads[0].ResolvedBy = false, ""
+	se.sg.sm.Unlock()
+	se.s.checkPR(se.ctx, pr.ID, "test")
+	se.sg.sm.Lock()
+	se.sg.threads[0].Resolved, se.sg.threads[0].ResolvedBy = true, "sam"
+	se.sg.sm.Unlock()
+	se.s.checkPR(se.ctx, pr.ID, "test")
+	if got := se.findings(5); got[0].State != FindingResolved {
+		t.Fatalf("finding after the thread was resolved again = %s, want resolved", got[0].State)
+	}
+}
+
+// On a forge with no unresolve route (Forgejo before 18), a finding a person
+// resolved on the forge and then reopened in Waypoint stays open: the check
+// the reopen schedules reads the same old resolve, not a new one.
+func TestReopenFindingResolvedOnForgeWithoutUnresolve(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.gate("P2")
+	se.pullHook("opened", testPR)
+	se.drain()
+	pr := se.pr(5)
+	se.sg.sm.Lock()
+	se.sg.noResolv = true
+	se.sg.threads[0].Resolved, se.sg.threads[0].ResolvedBy = true, "sam"
+	se.sg.sm.Unlock()
+	se.s.checkPR(se.ctx, pr.ID, "test")
+	fs := se.findings(5)
+	if len(fs) != 1 || fs[0].State != FindingResolved {
+		t.Fatalf("findings after a person resolved the thread = %+v, want resolved", fs)
+	}
+	if got, err := se.s.ReopenFinding(se.ctx, se.admin, fs[0].ID); err != nil || got.State != FindingOpen {
+		t.Fatalf("ReopenFinding = %+v %v", got, err)
+	}
+	se.s.Wait()
+	se.s.checkPR(se.ctx, pr.ID, "test")
+	if got := se.findings(5); got[0].State != FindingOpen {
+		t.Fatalf("finding after the reopen's check = %s, want open", got[0].State)
 	}
 }
 
@@ -232,11 +278,10 @@ func TestReopenFindingRacesDismissalResolve(t *testing.T) {
 	}
 }
 
-// A reopen in Waypoint is not undone by a resolve Waypoint's own account
-// makes on the forge afterwards (a dismissal's background resolve, a second
-// concurrent reopen, a withdrawal or a verdict landing late): the next check
-// keeps the finding open. A person resolving the thread still resolves it.
-func TestReopenedFindingSurvivesWaypointsOwnLateResolve(t *testing.T) {
+// After a reopen in Waypoint, a resolve that comes later counts, whoever
+// makes it: an agent marking the finding's comment fixed resolves the thread
+// with Waypoint's account, and the next check resolves the finding.
+func TestReopenedFindingFollowsALaterResolve(t *testing.T) {
 	se := newShipEnv(t, "forgejo")
 	se.gate("P2")
 	se.pullHook("opened", testPR)
@@ -254,25 +299,25 @@ func TestReopenedFindingSurvivesWaypointsOwnLateResolve(t *testing.T) {
 	}
 	se.s.Wait()
 	pr := se.pr(5)
-	f, err := se.s.forgeByID(se.ctx, pr.ForgeID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	th := ReviewThread{ID: fs[0].threadID}
-	if err := se.sg.ResolveThread(se.ctx, botForge(f), pr.Repo, &ForgePR{Number: pr.Number}, th); err != nil {
-		t.Fatal(err)
-	}
 	se.s.checkPR(se.ctx, pr.ID, "test")
 	if got := se.findings(5); got[0].State != FindingOpen {
-		t.Fatalf("finding after Waypoint's late resolve = %s, want open", got[0].State)
+		t.Fatalf("finding after the reopen's check = %s, want open", got[0].State)
 	}
-
-	se.sg.sm.Lock()
-	se.sg.threads[0].ResolvedBy = "sam"
-	se.sg.sm.Unlock()
+	list, err := se.s.ListReviewComments(se.ctx, se.admin, pr.ID)
+	if err != nil || len(list) != 1 {
+		t.Fatalf("list = %+v %v", list, err)
+	}
+	agent := agentActorFor(se.admin, "anthropic/claude-opus-5-5")
+	if _, err := se.s.FixedReviewComments(se.ctx, agent, FixedInput{IDs: []string{list[0].Ref}, SHA: pr.HeadSHA}); err != nil {
+		t.Fatal(err)
+	}
+	if !se.sg.threads[0].Resolved {
+		t.Fatalf("marking the comment fixed should resolve its thread")
+	}
+	se.s.Wait()
 	se.s.checkPR(se.ctx, pr.ID, "test")
-	if got := se.findings(5); got[0].State != FindingResolved {
-		t.Fatalf("finding after a person resolved the thread = %s, want resolved", got[0].State)
+	if got := se.findings(5); got[0].State == FindingOpen {
+		t.Fatalf("finding after its thread was resolved for a fix = %s, want it closed", got[0].State)
 	}
 }
 

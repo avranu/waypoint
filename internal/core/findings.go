@@ -93,6 +93,9 @@ type findingRow struct {
 	checkedSHA  string
 	repliesSeen int
 	private     bool
+	// threadResolved: its forge thread was resolved when Waypoint last read
+	// it, or Waypoint left it so on a reopen (syncFindings, WP-2379).
+	threadResolved bool
 }
 
 // The reads of one review run's findings: each is by run_id, which has an
@@ -105,7 +108,7 @@ const (
 
 const findingCols = `f.id, f.run_id, f.pr_id, f.path, f.line, f.severity, f.claim, f.model, f.placement, f.state, f.ordinal, f.thread_id, f.comment_id,
 	f.head_sha, f.checked_sha, f.replies_seen, f.private, f.created_at, f.updated_at, f.agreed, f.verified_by,
-	f.prompt_version, f.strategy, f.verify, f.verify_reason`
+	f.prompt_version, f.strategy, f.verify, f.verify_reason, f.thread_resolved`
 
 func scanFindingRow(sc interface{ Scan(...any) error }) (*findingRow, error) {
 	var f findingRow
@@ -113,7 +116,7 @@ func scanFindingRow(sc interface{ Scan(...any) error }) (*findingRow, error) {
 	var created, updated int64
 	if err := sc.Scan(&f.ID, &f.runID, &f.prID, &f.Path, &line, &f.Severity, &f.Claim, &f.Model, &f.Placement, &f.State, &f.ordinal, &f.threadID, &f.commentID,
 		&f.headSHA, &f.checkedSHA, &f.repliesSeen, &f.private, &created, &updated, &f.Agreed, &f.VerifiedBy,
-		&f.PromptVersion, &f.Strategy, &f.Verify, &f.VerifyReason); err != nil {
+		&f.PromptVersion, &f.Strategy, &f.Verify, &f.VerifyReason, &f.threadResolved); err != nil {
 		return nil, err
 	}
 	if line.Valid {
@@ -339,21 +342,22 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 				}
 				fnd.threadID, fnd.commentID = th.ID, root.ID
 			}
-			switch {
-			case th.Resolved && fnd.State == FindingOpen:
-				if voice.isBot(th.ResolvedBy) {
-					// Waypoint resolves a finding's thread only to mirror a
-					// state it already wrote. Once someone reopened the
-					// finding in Waypoint, a resolve by its own account is
-					// stale (it raced the reopen) and must not undo it.
-					reopened, err := s.reopenedInWaypoint(ctx, t, fnd.ID)
-					if err != nil {
-						return err
-					}
-					if reopened {
-						break
-					}
+			// An open finding follows its thread when the thread turns
+			// resolved, not whenever it reads as resolved: a thread still
+			// resolved from before a reopen in Waypoint (one the forge
+			// wouldn't or couldn't reopen) must not close the finding again.
+			// Waypoint's own resolves count like anyone's; those mirroring a
+			// state written earlier are ordered against reopens (threadMu)
+			// (WP-2379).
+			turnedResolved := th.Resolved && !fnd.threadResolved
+			if !th.resolveUnchecked && th.Resolved != fnd.threadResolved {
+				if _, err := t.ExecContext(ctx, `UPDATE bot_findings SET thread_resolved = ? WHERE id = ?`, th.Resolved, fnd.ID); err != nil {
+					return err
 				}
+				fnd.threadResolved = th.Resolved
+			}
+			switch {
+			case turnedResolved && fnd.State == FindingOpen:
 				ch, err := s.setFindingState(ctx, t, fnd.ID, FindingResolved, byForge(th.ResolvedBy), "", "resolved the thread")
 				if err != nil {
 					return err
@@ -471,20 +475,6 @@ func (s *Service) resolvedOnForge(ctx context.Context, t *tx, id int64) (bool, e
 	return kind == "forge", nil
 }
 
-// reopenedInWaypoint reports whether an open finding was last opened by a
-// person or agent in Waypoint (a reopen), not by the forge or at creation.
-func (s *Service) reopenedInWaypoint(ctx context.Context, t *tx, id int64) (bool, error) {
-	var state, kind string
-	err := t.QueryRowContext(ctx, `SELECT state, by_kind FROM finding_events WHERE finding_id = ? AND old_state != state ORDER BY id DESC LIMIT 1`, id).Scan(&state, &kind)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return state == FindingOpen && (kind == "person" || kind == "agent"), nil
-}
-
 // projectsOfRepo are the projects a repo is attached to.
 func (s *Service) projectsOfRepo(ctx context.Context, forgeID int64, repo string) ([]int64, error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT project_id FROM project_repos WHERE forge_id = ? AND repo = ? COLLATE NOCASE ORDER BY project_id`, forgeID, repo)
@@ -584,17 +574,19 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 	}
 	// Reopening unresolves the forge thread first and holds threadMu through
 	// the write, so a dismissal's background resolve (which re-reads the state
-	// under the same lock) can't land between the two. A refusal that is not
-	// "unsupported" stops the reopen, with nothing written. Nothing is rolled
-	// back after the write: a thread left open over a finding that didn't
-	// change is harmless, and a resolve by Waypoint's own account can't undo a
-	// reopen (syncFindings, reopenedInWaypoint) (WP-2379).
+	// under the same lock) can't land between the two. A forge that won't
+	// reopen the thread (no route before Forgejo 18, a deleted comment, a
+	// refusal) doesn't stop the reopen: the finding's state is what the gate
+	// reads, and the thread is recorded as still resolved, so the next sync
+	// doesn't take it for a new resolve (syncFindings) (WP-2379).
+	threadResolved := -1 // left as the sync last read it
 	if to == FindingOpen && fnd.threadID != "" {
 		if _, ok := s.Forges.(ForgeThreads); ok {
 			s.threadMu.Lock()
 			defer s.threadMu.Unlock()
-			if err := s.unresolveFindingThread(ctx, pr, fnd); err != nil {
-				return nil, err
+			threadResolved = 1
+			if s.unresolveFindingThread(ctx, pr, fnd) {
+				threadResolved = 0
 			}
 		}
 	}
@@ -603,6 +595,11 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 		changed, err = s.setFindingState(ctx, t, id, to, by, "", note)
 		if err != nil || !changed {
 			return err
+		}
+		if threadResolved >= 0 {
+			if _, err := t.ExecContext(ctx, `UPDATE bot_findings SET thread_resolved = ? WHERE id = ?`, threadResolved, id); err != nil {
+				return err
+			}
 		}
 		verb := map[string]string{FindingDismissed: "dismissed", FindingOpen: "reopened"}[to]
 		detail := fmt.Sprintf("%s a %s finding at %s", verb, fnd.Severity, findingPlace(fnd))
@@ -640,27 +637,27 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 }
 
 // unresolveFindingThread reopens a finding's thread on the forge, for a
-// reopen in Waypoint. A forge with no unresolve route (Forgejo before 18) is
-// not an error: the finding reopens in Waypoint only.
-func (s *Service) unresolveFindingThread(ctx context.Context, pr *PullRequest, fnd *findingRow) error {
+// reopen in Waypoint, and says whether it did. It never stops the reopen: a
+// forge with no unresolve route (Forgejo before 18) is noted, any other
+// failure (a deleted comment's 404, a refusal) warned about.
+func (s *Service) unresolveFindingThread(ctx context.Context, pr *PullRequest, fnd *findingRow) bool {
 	cl, ok := s.Forges.(ForgeThreads)
 	if !ok {
-		return nil
+		return false
 	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
-	if err != nil {
-		return fmt.Errorf("read the forge to reopen the finding's thread: %w", err)
+	if err == nil {
+		err = cl.UnresolveThread(ctx, botForge(f), pr.Repo, &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA, URL: pr.URL}, findingThread(fnd))
 	}
-	err = cl.UnresolveThread(ctx, botForge(f), pr.Repo, &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA, URL: pr.URL}, findingThread(fnd))
 	switch {
 	case err == nil:
-		return nil
+		return true
 	case errors.Is(err, ErrUnsupported):
 		s.log.InfoContext(ctx, "forge cannot unresolve threads; reopening the finding in Waypoint only", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID)
-		return nil
+	default:
+		s.log.WarnContext(ctx, "unresolve finding thread; reopening the finding in Waypoint only", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", err)
 	}
-	s.log.WarnContext(ctx, "unresolve finding thread", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", err)
-	return fmt.Errorf("the forge would not reopen the finding's thread, so the finding stays %s: %w", fnd.State, err)
+	return false
 }
 
 // findingThread is the thread a finding sits in, from what Waypoint stored

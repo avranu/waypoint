@@ -228,6 +228,7 @@ func (s *Service) UnresolveReviewComments(ctx context.Context, actor *Actor, ids
 	by := rcByActor(actor)
 	for _, rc := range list {
 		pr := prs[rc.prID]
+		unresolved := false
 		if rc.Resolved && rc.Kind == "inline" && rc.threadID != "" {
 			if th, ok := s.Forges.(ForgeThreads); ok {
 				f, err := s.forgeByID(ctx, pr.ForgeID)
@@ -238,6 +239,7 @@ func (s *Service) UnresolveReviewComments(ctx context.Context, actor *Actor, ids
 				if err != nil {
 					return nil, invalid("%s's thread is resolved on the forge and it can't be reopened from here (%v): reopen it there", rc.Ref, err)
 				}
+				unresolved = true
 			}
 		}
 		if rc.Verdict == VerdictNew && !rc.Resolved {
@@ -256,6 +258,11 @@ func (s *Service) UnresolveReviewComments(ctx context.Context, actor *Actor, ids
 					fb.kind = "system"
 				}
 				if _, err := s.setFindingState(ctx, t, rc.FindingID, FindingOpen, fb, pr.HeadSHA, "reopened"); err != nil {
+					return err
+				}
+				// As for a reopen of the finding (decideFinding): only a
+				// resolve after this one closes the finding again (WP-2379).
+				if _, err := t.ExecContext(ctx, `UPDATE bot_findings SET thread_resolved = ? WHERE id = ?`, !unresolved, rc.FindingID); err != nil {
 					return err
 				}
 			}
