@@ -1334,16 +1334,30 @@ func (s *Service) finishPrimaryReview(
 	} else if pg != nil {
 		pageID = &pg.ID
 		rec.PageID = pageID
+		var linked bool
 		if err := s.write(ctx, SystemActor(), func(t *tx) error {
-			_, err := t.ExecContext(ctx, `
+			res, err := t.ExecContext(ctx, `
 				UPDATE periodic_review_runs SET page_id = ?
 				WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
 				pg.ID, rec.ID,
 				periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
 			)
-			return err
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				linked = true
+			}
+			return nil
 		}); err != nil {
 			s.log.WarnContext(ctx, "link periodic review report page", "run", rec.ID, "page", pg.ID, "err", err)
+		} else if !linked {
+			// The run was cancelled after the report save: don't leave an orphan Page.
+			if derr := s.DeletePage(ctx, SystemActor(), pg.ID); derr != nil {
+				s.log.WarnContext(ctx, "delete orphan periodic review report page", "run", rec.ID, "page", pg.ID, "err", derr)
+			}
+			rec.PageID = nil
+			return
 		}
 	}
 

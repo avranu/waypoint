@@ -609,9 +609,10 @@ export function formatMinutes(min: number): string {
 
 export function formatMB(mb: number): string {
   if (!Number.isFinite(mb) || mb <= 0) return '0 MB'
-  if (mb >= 1024 * 1024) return `${(mb / (1024 * 1024)).toFixed(1)} TB`
-  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`
-  return `${Math.round(mb)} MB`
+  const rounded = Math.round(mb)
+  if (rounded >= 1024 * 1024) return `${(mb / (1024 * 1024)).toFixed(1)} TB`
+  if (rounded >= 1024) return `${(mb / 1024).toFixed(1)} GB`
+  return `${rounded} MB`
 }
 
 export function formatMetricValue(v: number, unit?: string): string {
