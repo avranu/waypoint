@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/url"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
@@ -17,6 +19,7 @@ import (
 const (
 	maxCitationFiles     = 20
 	maxCitationFileBytes = 2 * 1024 * 1024
+	citationGitTimeout   = 2 * time.Second
 )
 
 // hookCitationCheck matches core.AlignmentCitationCheck on the wire.
@@ -69,7 +72,9 @@ func hasExistingTopDir(root, rel string) bool {
 }
 
 func citationRepoRoot(absCwd string) string {
-	cmd := exec.Command("git", "-C", absCwd, "rev-parse", "--show-toplevel") // #nosec G204 -- fixed arguments; absCwd is the hook's cwd
+	ctx, cancel := context.WithTimeout(context.Background(), citationGitTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-C", absCwd, "rev-parse", "--show-toplevel") // #nosec G204 -- fixed arguments; absCwd is the hook's cwd
 	if out, err := cmd.Output(); err == nil {
 		if top := strings.TrimSpace(string(out)); top != "" {
 			if r := realPath(top); r != "" {
@@ -238,7 +243,9 @@ func checkLocalCitations(cwd, msg string) []hookCitationCheck {
 }
 
 func citationRepoFiles(root string) []string {
-	cmd := exec.Command("git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard") // #nosec G204 -- fixed arguments; root is the hook's repo
+	ctx, cancel := context.WithTimeout(context.Background(), citationGitTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard") // #nosec G204 -- fixed arguments; root is the hook's repo
 	out, err := cmd.Output()
 	if err != nil {
 		return nil

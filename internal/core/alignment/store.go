@@ -319,8 +319,9 @@ func (s *Store) findExistingTurnRun(ctx context.Context, sessionID int64, trigge
 	row := s.k.DB.R.QueryRowContext(ctx,
 		`SELECT `+runCols+` FROM alignment_runs
 		 WHERE session_id = ? AND trigger_event = ? AND agent_id = ? AND turn_hash = ?
+		   AND verdict != ?
 		 LIMIT 1`,
-		sessionID, trigger, agentID, turnHash,
+		sessionID, trigger, agentID, turnHash, VerdictError,
 	)
 	r, err := scanRun(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -330,30 +331,50 @@ func (s *Store) findExistingTurnRun(ctx context.Context, sessionID int64, trigge
 }
 
 func (s *Store) checkCooldown(ctx context.Context, sessionID int64, kind string, cfg Settings, nowMS int64) (bool, string, error) {
-	// Per-kind cooldown (checked against both shadow_flag and nudged so shadow
-	// telemetry mirrors nudge rate-limiting accurately).
+	// In nudge mode, only actual delivered nudges count toward cooldowns so
+	// earlier shadow_flag runs never suppress real nudges after opting in.
+	// In shadow mode, count both shadow_flag and nudged so shadow telemetry
+	// mirrors nudge rate-limiting accurately.
 	kindWindowMS := int64(cfg.KindCooldownMinutes) * 60 * 1000
-	var kindCount int
-	if err := s.k.DB.R.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM alignment_runs
-		 WHERE session_id = ? AND kind = ? AND verdict IN (?, ?) AND created_at >= ?`,
-		sessionID, kind, VerdictShadowFlag, VerdictNudged, nowMS-kindWindowMS,
-	).Scan(&kindCount); err != nil {
-		return false, "", err
-	}
-	if kindCount > 0 {
-		return true, fmt.Sprintf("cooldown_kind_%dm", cfg.KindCooldownMinutes), nil
-	}
-
-	// Hourly per-session cap.
 	const hourMS = int64(60 * 60 * 1000)
-	var hourCount int
-	if err := s.k.DB.R.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM alignment_runs
-		 WHERE session_id = ? AND verdict IN (?, ?) AND created_at >= ?`,
-		sessionID, VerdictShadowFlag, VerdictNudged, nowMS-hourMS,
-	).Scan(&hourCount); err != nil {
-		return false, "", err
+
+	var kindCount, hourCount int
+	if cfg.Mode == ModeNudge {
+		if err := s.k.DB.R.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM alignment_runs
+			 WHERE session_id = ? AND kind = ? AND verdict = ? AND created_at >= ?`,
+			sessionID, kind, VerdictNudged, nowMS-kindWindowMS,
+		).Scan(&kindCount); err != nil {
+			return false, "", err
+		}
+		if kindCount > 0 {
+			return true, fmt.Sprintf("cooldown_kind_%dm", cfg.KindCooldownMinutes), nil
+		}
+		if err := s.k.DB.R.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM alignment_runs
+			 WHERE session_id = ? AND verdict = ? AND created_at >= ?`,
+			sessionID, VerdictNudged, nowMS-hourMS,
+		).Scan(&hourCount); err != nil {
+			return false, "", err
+		}
+	} else {
+		if err := s.k.DB.R.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM alignment_runs
+			 WHERE session_id = ? AND kind = ? AND verdict IN (?, ?) AND created_at >= ?`,
+			sessionID, kind, VerdictShadowFlag, VerdictNudged, nowMS-kindWindowMS,
+		).Scan(&kindCount); err != nil {
+			return false, "", err
+		}
+		if kindCount > 0 {
+			return true, fmt.Sprintf("cooldown_kind_%dm", cfg.KindCooldownMinutes), nil
+		}
+		if err := s.k.DB.R.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM alignment_runs
+			 WHERE session_id = ? AND verdict IN (?, ?) AND created_at >= ?`,
+			sessionID, VerdictShadowFlag, VerdictNudged, nowMS-hourMS,
+		).Scan(&hourCount); err != nil {
+			return false, "", err
+		}
 	}
 	if hourCount >= cfg.MaxNudgePerHour {
 		return true, fmt.Sprintf("cooldown_hourly_cap_%d", cfg.MaxNudgePerHour), nil
@@ -379,7 +400,7 @@ func (s *Store) persistRun(ctx context.Context, run *RunRecord) (*RunRecord, err
 				error, created_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(session_id, trigger_event, agent_id, turn_hash)
-			WHERE session_id IS NOT NULL AND turn_hash != '' DO NOTHING`,
+			WHERE session_id IS NOT NULL AND turn_hash != '' AND verdict != 'error' DO NOTHING`,
 			run.SessionID, run.IssueID, run.ProjectID, run.TriggerEvent, run.AgentID, run.TurnHash, run.Mode,
 			string(prefJSON), string(detJSON),
 			boolInt(run.Stage1Ran), run.Stage1Backend, run.Stage1Model, boolInt(run.Stage1Paid), boolInt(run.Stage1Escalated),

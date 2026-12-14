@@ -50,7 +50,7 @@ CREATE INDEX idx_alignment_runs_project      ON alignment_runs(project_id, creat
 CREATE INDEX idx_alignment_runs_kind_verdict ON alignment_runs(kind, verdict, created_at);
 CREATE UNIQUE INDEX idx_alignment_runs_session_turn
     ON alignment_runs(session_id, trigger_event, agent_id, turn_hash)
-    WHERE session_id IS NOT NULL AND turn_hash != '';
+    WHERE session_id IS NOT NULL AND turn_hash != '' AND verdict != 'error';
 
 CREATE TABLE alignment_signals (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,

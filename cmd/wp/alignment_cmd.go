@@ -27,11 +27,17 @@ human feedback precision, and token/latency breakdown per backend.`,
 }
 
 var alignmentCmd = &command{
-	name: "alignment", group: "AI",
+	name: "alignment", group: "Knowledge", args: "SUBCOMMAND",
 	summary: "behavioral alignment settings, report, diagnostic drill, and feedback",
 	about: `Manage Waypoint's 2-stage behavioral alignment monitor (WP-2277).
 Defaults to mode=off; admins opt in to shadow or nudge mode, review telemetry
 and derived repeat rates, record human feedback, and run read-only diagnostic drills.`,
+	examples: []string{
+		"wp alignment settings",
+		"wp alignment set --mode shadow",
+		"wp alignment drill",
+		"wp alignment report --days 14",
+	},
 	subs: []*command{
 		{
 			name: "report", args: "[--days N | --since WHEN] [--project KEY] [--kind K] [--recent N]",
@@ -198,14 +204,14 @@ func alignmentSettingsText(cfg *core.AlignmentSettings) string {
 
 func cmdAlignmentSet(c *cli, args []string) error {
 	fs := c.flags()
-	mode := fs.String("mode", "", "evaluation mode: off, shadow, or nudge")
-	sampleRate := fs.Int("sample-rate", -1, "clean-turn calibration sample rate 0..100")
-	stage1Thresh := fs.Float64("stage1-threshold", -1, "Stage-1 escalation threshold (0..1]")
-	nudgeConf := fs.Float64("nudge-confidence", -1, "Stage-2 minimum confidence (0..1]")
+	mode := fs.String("mode", "", "evaluation `MODE`: off, shadow, or nudge")
+	sampleRate := fs.Int("sample-rate", -1, "clean-turn calibration sample rate `N` (0..100)")
+	stage1Thresh := fs.Float64("stage1-threshold", -1, "Stage-1 escalation threshold `F` (0..1]")
+	nudgeConf := fs.Float64("nudge-confidence", -1, "Stage-2 minimum confidence `F` (0..1]")
 	allowPaid := fs.Bool("allow-paid", false, "allow paid decision model fallback")
 	noPaid := fs.Bool("no-paid", false, "disallow paid decision model fallback")
-	maxPerHour := fs.Int("max-nudge-per-hour", -1, "maximum nudges per session per hour")
-	cooldownMin := fs.Int("cooldown-minutes", -1, "per-kind cooldown in minutes")
+	maxPerHour := fs.Int("max-nudge-per-hour", -1, "maximum nudges `N` per session per hour")
+	cooldownMin := fs.Int("cooldown-minutes", -1, "per-kind cooldown in `MINUTES`")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -220,38 +226,47 @@ func cmdAlignmentSet(c *cli, args []string) error {
 	}
 
 	var patch core.AlignmentSettingsPatch
+	changed := false
 	if visited["mode"] {
 		v := strings.TrimSpace(*mode)
 		patch.Mode = &v
+		changed = true
 	}
 	if visited["sample-rate"] {
 		v := *sampleRate
 		patch.SampleRatePct = &v
+		changed = true
 	}
 	if visited["stage1-threshold"] {
 		v := *stage1Thresh
 		patch.Stage1Threshold = &v
+		changed = true
 	}
 	if visited["nudge-confidence"] {
 		v := *nudgeConf
 		patch.NudgeConfidence = &v
+		changed = true
 	}
 	if visited["allow-paid"] {
 		v := *allowPaid
 		patch.AllowPaidDecider = &v
+		changed = true
 	} else if visited["no-paid"] {
 		v := !*noPaid
 		patch.AllowPaidDecider = &v
+		changed = true
 	}
 	if visited["max-nudge-per-hour"] {
 		v := *maxPerHour
 		patch.MaxNudgePerHour = &v
+		changed = true
 	}
 	if visited["cooldown-minutes"] {
 		v := *cooldownMin
 		patch.KindCooldownMinutes = &v
+		changed = true
 	}
-	if len(visited) == 0 {
+	if !changed {
 		return c.usage("specify at least one setting flag to update")
 	}
 

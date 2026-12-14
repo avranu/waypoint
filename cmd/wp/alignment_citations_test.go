@@ -22,7 +22,7 @@ func TestCheckLocalCitations(t *testing.T) {
 	}
 
 	msg := "Updated pkg/foo.go:2 and pkg/foo.go:99, plus pkg/missing.go:5 and ..notes/x.go:1.\n" +
-		"Ignore https://example.com:8443/foo.go:1 and host.io:443 and ../outside.go:1.\n" +
+		"Ignore https://example.com:8443/foo.go:1, host.io:443, ../outside.go:1, and /other/repo/foo.go:10.\n" +
 		"```\nfake/inside_fence.go:42\n```\n"
 
 	got := checkLocalCitations(dir, msg)

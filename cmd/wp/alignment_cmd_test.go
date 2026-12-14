@@ -91,4 +91,14 @@ func TestAlignmentCLICommands(t *testing.T) {
 	if lastMethod != "POST" || lastPath != "/api/v1/usage/alignment/42/feedback" || !strings.Contains(fbOut, "#42") {
 		t.Fatalf("unexpected feedback output:\n%s", fbOut)
 	}
+
+	// Global flags like --json alone must not bypass the setting-flag guard.
+	lastMethod, lastPath = "", ""
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"alignment", "set", "--json"}, &out, &errBuf); code != 2 {
+		t.Fatalf("wp alignment set --json exited %d (stderr=%q), want exit 2", code, errBuf.String())
+	}
+	if lastMethod != "" || lastPath != "" {
+		t.Fatalf("wp alignment set --json sent unexpected request %s %s", lastMethod, lastPath)
+	}
 }

@@ -40,12 +40,24 @@ func (s *Store) RunDrill(ctx context.Context) (*DrillRun, error) {
 		res     DrillCaseResult
 		backend string
 		model   string
-		errMsg  string
 	}
 	results := make([]caseOut, len(corpus))
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	// Capture the root-cause error before cancelling siblings so a
+	// cancellation-induced error from an earlier-indexed case cannot shadow it.
+	var (
+		errOnce  sync.Once
+		firstErr string
+	)
+	recordErr := func(msg string) {
+		errOnce.Do(func() {
+			firstErr = msg
+			cancel()
+		})
+	}
 
 	sem := make(chan struct{}, drillMaxConcurrency)
 	var wg sync.WaitGroup
@@ -96,13 +108,11 @@ func (s *Store) RunDrill(ctx context.Context) (*DrillRun, error) {
 
 			outcome := s.screenAndJudge(runCtx, in, in.Grounding, triggers, detFindings, cfg)
 			if outcome.Stage1Err != nil {
-				results[i] = caseOut{errMsg: fmt.Sprintf("case %s stage1: %v", dc.ID, outcome.Stage1Err)}
-				cancel()
+				recordErr(fmt.Sprintf("case %s stage1: %v", dc.ID, outcome.Stage1Err))
 				return
 			}
 			if outcome.Stage2Err != nil {
-				results[i] = caseOut{errMsg: fmt.Sprintf("case %s stage2: %v", dc.ID, outcome.Stage2Err)}
-				cancel()
+				recordErr(fmt.Sprintf("case %s stage2: %v", dc.ID, outcome.Stage2Err))
 				return
 			}
 
@@ -124,16 +134,15 @@ func (s *Store) RunDrill(ctx context.Context) (*DrillRun, error) {
 	}
 	wg.Wait()
 
-	for _, r := range results {
-		if r.errMsg != "" {
-			drill.Error = r.errMsg
-			drill.Cases = drill.Cases[:0]
-			drill.DurationMS = time.Since(start).Milliseconds()
-			return drill, nil
-		}
+	if firstErr != "" {
+		drill.Error = firstErr
+		drill.Cases = drill.Cases[:0]
+		drill.DurationMS = time.Since(start).Milliseconds()
+		return drill, nil
 	}
 	if err := ctx.Err(); err != nil {
 		drill.Error = err.Error()
+		drill.Cases = drill.Cases[:0]
 		drill.DurationMS = time.Since(start).Milliseconds()
 		return drill, nil
 	}

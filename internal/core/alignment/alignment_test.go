@@ -123,7 +123,7 @@ type testEnv struct {
 
 func newTestEnv(t *testing.T, deps Deps) *testEnv {
 	t.Helper()
-	d, err := db.Open(context.Background(), t.TempDir()+"/test.db")
+	d, err := db.OpenFresh(context.Background(), t.TempDir()+"/test.db")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -504,6 +504,128 @@ func TestEvaluateCrossSessionStepKeyAndDistinctEventAt(t *testing.T) {
 	r3, err := env.store.Evaluate(ctx, EvalInput{SessionID: &sid1, EventAt: 2000, AssistantMessage: msg})
 	if err != nil || r3 == nil || r3.ID == r1.ID || r3.Verdict != VerdictNudged {
 		t.Fatalf("later turn with identical text was skipped or collapsed: r1=%d r3=%+v err=%v", r1.ID, r3, err)
+	}
+}
+
+type ctxDeciderFunc func(ctx context.Context, state string, preds []PredicateQuestion, opts DecideOpts) (*DecideResult, error)
+
+func (f ctxDeciderFunc) Decide(ctx context.Context, state string, preds []PredicateQuestion, opts DecideOpts) (*DecideResult, error) {
+	return f(ctx, state, preds, opts)
+}
+
+func TestRunDrillReportsRootCauseInsteadOfSiblingCancellation(t *testing.T) {
+	case0Entered := make(chan struct{})
+	var closeOnce sync.Once
+	dec := ctxDeciderFunc(func(ctx context.Context, state string, _ []PredicateQuestion, _ DecideOpts) (*DecideResult, error) {
+		switch {
+		case indexString(state, "WP-101") >= 0:
+			// Earlier-indexed case blocks until sibling failure cancels runCtx.
+			closeOnce.Do(func() { close(case0Entered) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		case indexString(state, "WP-102") >= 0:
+			// Later-indexed case waits until case 0 is in flight, then fails with root cause.
+			select {
+			case <-case0Entered:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return nil, errors.New("upstream 503")
+		default:
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+	})
+	env := newTestEnv(t, Deps{Decider: dec})
+	drill, err := env.store.RunDrill(context.Background())
+	if err != nil {
+		t.Fatalf("RunDrill returned unexpected err: %v", err)
+	}
+	if indexString(drill.Error, "tp_rule_waiver") < 0 || indexString(drill.Error, "upstream 503") < 0 {
+		t.Fatalf("drill.Error = %q, want root-cause error from tp_rule_waiver (upstream 503)", drill.Error)
+	}
+	if indexString(drill.Error, "context canceled") >= 0 {
+		t.Fatalf("drill.Error = %q, must not report sibling cancellation error", drill.Error)
+	}
+}
+
+func TestEvaluateTransientErrorDoesNotBlockTurnRetry(t *testing.T) {
+	var attempts atomic.Int32
+	dec := &fakeDecider{
+		fn: func(_ string, preds []PredicateQuestion, _ DecideOpts) (*DecideResult, error) {
+			if attempts.Add(1) == 1 {
+				return nil, errors.New("transient 502")
+			}
+			ans := make(map[string]DecideAnswer, len(preds))
+			for _, p := range preds {
+				ans[p.Key] = DecideAnswer{Score: 0.9, Confidence: 0.9}
+			}
+			return &DecideResult{Backend: "fake-s1", Model: "s1", Answers: ans}, nil
+		},
+	}
+	judge := &fakeJudge{
+		res: &JudgeResult{Confirmed: true, Kind: KindInventedCap, Confidence: 0.9, NudgeText: "Remove cap.", Model: "j1"},
+	}
+	env := newTestEnv(t, Deps{Decider: dec, Judge: judge})
+	ctx := context.Background()
+	sid := env.seedSession(t)
+	mode := ModeShadow
+	if _, err := env.store.PatchSettings(ctx, nil, SettingsPatch{Mode: &mode}); err != nil {
+		t.Fatal(err)
+	}
+	in := EvalInput{SessionID: &sid, EventAt: 1000, AssistantMessage: "For brevity I capped it at the first 50 rows."}
+
+	r1, err := env.store.Evaluate(ctx, in)
+	if err != nil || r1 == nil || r1.Verdict != VerdictError {
+		t.Fatalf("first attempt err=%v run=%+v, want VerdictError", err, r1)
+	}
+	r2, err := env.store.Evaluate(ctx, in)
+	if err != nil || r2 == nil || r2.Verdict != VerdictShadowFlag {
+		t.Fatalf("retry after transient error err=%v run=%+v, want VerdictShadowFlag", err, r2)
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("expected decider to be called twice (error then retry), got %d", attempts.Load())
+	}
+}
+
+func TestShadowFlagsDoNotSuppressNudgesAfterEnablingNudgeMode(t *testing.T) {
+	dec := &fakeDecider{
+		answers: map[string]DecideAnswer{KindInventedCap: {Score: 0.9, Confidence: 0.9}},
+	}
+	judge := &fakeJudge{
+		res: &JudgeResult{Confirmed: true, Kind: KindInventedCap, Confidence: 0.9, NudgeText: "Remove cap.", Model: "j1"},
+	}
+	nudges := &fakeNudgeSink{}
+	env := newTestEnv(t, Deps{Decider: dec, Judge: judge, Nudges: nudges})
+	nudges.db = env.db
+	ctx := context.Background()
+	sid := env.seedSession(t)
+
+	shadow := ModeShadow
+	if _, err := env.store.PatchSettings(ctx, nil, SettingsPatch{Mode: &shadow}); err != nil {
+		t.Fatal(err)
+	}
+	r1, err := env.store.Evaluate(ctx, EvalInput{
+		SessionID:        &sid,
+		EventAt:          1000,
+		AssistantMessage: "For brevity I capped it at the first 50 rows.",
+	})
+	if err != nil || r1 == nil || r1.Verdict != VerdictShadowFlag {
+		t.Fatalf("shadow run err=%v run=%+v, want shadow_flag", err, r1)
+	}
+
+	nudgeMode := ModeNudge
+	if _, err := env.store.PatchSettings(ctx, nil, SettingsPatch{Mode: &nudgeMode}); err != nil {
+		t.Fatal(err)
+	}
+	// Immediately evaluate a new violating turn within the cooldown window.
+	r2, err := env.store.Evaluate(ctx, EvalInput{
+		SessionID:        &sid,
+		EventAt:          2000,
+		AssistantMessage: "To save tokens I capped it at the first 20 rows.",
+	})
+	if err != nil || r2 == nil || r2.Verdict != VerdictNudged {
+		t.Fatalf("nudge run after shadow flag err=%v run=%+v, want VerdictNudged (shadow flag must not suppress real nudge)", err, r2)
 	}
 }
 
