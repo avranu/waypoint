@@ -32,6 +32,7 @@ func llmSchemas(t *testing.T) map[string]map[string]any {
 		"held_edit": weakeningSchema, "automation_judge": judgeStepSchema, "automation_judge_structured": judgeStructuredSchema,
 		"again_chat_fallback": againChatFallbackSchema, "transcript_quality": transcriptReviewSchema,
 		"alignment_classify": alignmentClassifierSchema, "alignment_judge": alignmentJudgeSchema,
+		"stage_arbiter": stageArbiterSchema,
 	}
 }
 
