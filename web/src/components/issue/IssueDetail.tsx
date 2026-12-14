@@ -83,7 +83,13 @@ import {
   activeClaim,
   claimWorked,
 } from './agentPickers'
-import { LineageNote, RiskNote, WrittenBy, useReleaseSafetyScreen } from '@/components/Provenance'
+import {
+  HumanPromptNote,
+  LineageNote,
+  RiskNote,
+  WrittenBy,
+  useReleaseSafetyScreen,
+} from '@/components/Provenance'
 import { GoalTrace } from '@/components/goals'
 import { DraftBanner } from '@/components/Drafts'
 import { HoldBanner, HoldDialog } from '@/components/Hold'
@@ -326,6 +332,11 @@ function Loaded({
             )}
             <LineageNote lineage={issue.lineage} className="mt-1" />
             <RiskNote risk={issue.risk} className="mt-1" />
+            <HumanPromptNote
+              prompt={issue.human_prompt}
+              defaultOpen={safetyShown}
+              className="mt-2"
+            />
             <GoalTrace
               issueKey={issue.key}
               project={issue.project_key}

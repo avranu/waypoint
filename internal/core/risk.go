@@ -36,6 +36,7 @@ const (
 	riskTask          = "task"
 	riskNoGoal        = "no_goal"
 	riskLooseGoal     = "loose_goal"
+	riskHumanPrompt   = "human_prompt"
 )
 
 var riskFactorLevel = map[string]string{
@@ -50,6 +51,7 @@ var riskFactorLevel = map[string]string{
 	riskNoTask:        RiskMedium,
 	riskNoGoal:        RiskMedium,
 	riskLooseGoal:     RiskLow,
+	riskHumanPrompt:   RiskLow,
 }
 
 // ProvenanceRisk is an object's provenance risk: its level and why.
@@ -191,6 +193,9 @@ type issueRiskFacts struct {
 	// Grounding is its trace to a goal (WP-ADR50), when its project has a
 	// goal and an agent wrote it ("" otherwise).
 	Grounding string
+	// HumanPrompt: unreviewed agent text or comments carry a server-verified
+	// human prompt from the calling session (WP-2352); informational low reason.
+	HumanPrompt bool
 }
 
 func issueRisk(f issueRiskFacts) *ProvenanceRisk {
@@ -215,6 +220,9 @@ func issueRisk(f issueRiskFacts) *ProvenanceRisk {
 	}
 	if f.CloseAgent != "" {
 		rs = append(rs, riskReason(riskAgentClose, "agent "+f.CloseAgent+" closed it and no person has reviewed the close"))
+	}
+	if f.HumanPrompt && (f.TextAgent != "" || f.Comments > 0) {
+		rs = append(rs, riskReason(riskHumanPrompt, "backed by a server-verified human prompt; the agent's text itself is still unreviewed"))
 	}
 	rs = append(rs, goalRisk("it", f.Grounding)...)
 	return riskOf(rs)
@@ -377,7 +385,7 @@ func (s *Service) issueRiskFacts(ctx context.Context, q queryer, actor *Actor, i
 	var textAgent, closeAgent, outsideBy, heldReason, commentAgents, grounding string
 	var agentText bool
 	var projectID int64
-	dest = append(dest, &textAgent, &closeAgent, &outsideBy, &heldReason, &commentAgents, &f.Comments, &agentText, &projectID)
+	dest = append(dest, &textAgent, &closeAgent, &outsideBy, &heldReason, &commentAgents, &f.Comments, &agentText, &projectID, &f.HumanPrompt)
 	// #nosec G202 -- the conditions are fixed SQL; the id is bound
 	err := q.QueryRowContext(ctx, `SELECT `+strings.Join(cols, ", ")+`,
 		i.text_agent, i.resolved_agent,
@@ -385,7 +393,9 @@ func (s *Service) issueRiskFacts(ctx context.Context, q queryer, actor *Actor, i
 		coalesce((SELECT ts.reason FROM task_safety ts WHERE ts.issue_id = i.id), ''),
 		coalesce((SELECT group_concat(agent, ', ') FROM (SELECT DISTINCT agent FROM comments WHERE issue_id = i.id AND agent != '' AND reviewed_at IS NULL ORDER BY agent)), ''),
 		(SELECT count(*) FROM comments WHERE issue_id = i.id AND agent != '' AND reviewed_at IS NULL),
-		i.text_agent != '' AND i.reviewed_at IS NULL, i.project_id
+		i.text_agent != '' AND i.reviewed_at IS NULL, i.project_id,
+		((i.text_agent != '' AND i.reviewed_at IS NULL AND i.human_prompt_id IS NOT NULL)
+			OR EXISTS (SELECT 1 FROM comments c WHERE c.issue_id = i.id AND c.agent != '' AND c.reviewed_at IS NULL AND c.human_prompt_id IS NOT NULL))
 		FROM issues i WHERE i.id = ?`, issueID).Scan(dest...)
 	if err != nil {
 		return f, err
@@ -498,9 +508,9 @@ func (s *Service) RiskOf(ctx context.Context, actor *Actor, kind, ref, project s
 	case RiskKindComment:
 		var issueID int64
 		var agent string
-		var reviewed sql.NullInt64
+		var reviewed, hpID sql.NullInt64
 		id := parseID(ref)
-		if err := q.QueryRowContext(ctx, `SELECT issue_id, agent, reviewed_at FROM comments WHERE id = ?`, id).Scan(&issueID, &agent, &reviewed); err != nil {
+		if err := q.QueryRowContext(ctx, `SELECT issue_id, agent, reviewed_at, human_prompt_id FROM comments WHERE id = ?`, id).Scan(&issueID, &agent, &reviewed, &hpID); err != nil {
 			return nil, notFound("comment")
 		}
 		if _, _, err := s.getIssueFor(ctx, q, actor, itoa64(issueID), RoleViewer, false); err != nil {
@@ -512,7 +522,11 @@ func (s *Service) RiskOf(ctx context.Context, actor *Actor, kind, ref, project s
 		if reviewed.Valid {
 			agent = ""
 		}
-		return riskOf(textRisk("this comment", agent, nil)), nil
+		rs := textRisk("this comment", agent, nil)
+		if agent != "" && hpID.Valid {
+			rs = append(rs, riskReason(riskHumanPrompt, "backed by a server-verified human prompt; the agent's text itself is still unreviewed"))
+		}
+		return riskOf(rs), nil
 	case RiskKindPage:
 		id, err := s.ResolvePage(ctx, actor, ref, project)
 		if err != nil {
@@ -527,6 +541,9 @@ func (s *Service) RiskOf(ctx context.Context, actor *Actor, kind, ref, project s
 			agent = pg.TextAgent
 		}
 		rs := textRisk("its text", agent, nil)
+		if agent != "" && pg.humanPromptID.Valid {
+			rs = append(rs, riskReason(riskHumanPrompt, "backed by a server-verified human prompt; the agent's text itself is still unreviewed"))
+		}
 		if agent != "" {
 			rs = append(rs, goalRisk("the page", s.itemGroundingOrPending(ctx, q, KPage, pg.ID, derefInt(pg.ProjectID)))...)
 		}
@@ -541,6 +558,9 @@ func (s *Service) RiskOf(ctx context.Context, actor *Actor, kind, ref, project s
 			return nil, err
 		}
 		r := designRisk(n)
+		if !n.Approved && n.Requested == nil && cmp(n.UpdatedAgent, n.CreatedAgent) != "" && n.humanPromptID.Valid {
+			r = riskOf(append(r.Reasons, riskReason(riskHumanPrompt, "backed by a server-verified human prompt; the agent's text itself is still unapproved")))
+		}
 		if n.Kind != "goal" && !n.Approved && n.Requested == nil && cmp(n.UpdatedAgent, n.CreatedAgent) != "" {
 			r = riskOf(append(r.Reasons, goalRisk("the note", s.itemGroundingOrPending(ctx, q, KDesign, n.ID, derefInt(n.ProjectID)))...))
 		}

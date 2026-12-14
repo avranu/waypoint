@@ -681,10 +681,11 @@ func (s *Store) ActorFor(ctx context.Context, hash string, tokenID int64, touch 
 		}
 	}
 	ps := NewPermissionSet(ParsePermissions(perms))
+	tokenAgent := agent
 	if ps != nil && agent == "" {
 		agent = "token/" + name
 	}
-	a := &kernel.Actor{User: u, ReadOnly: ro, Agent: agent, Permissions: ps, TokenID: id, RunnerJob: job.Int64}
+	a := &kernel.Actor{User: u, ReadOnly: ro, Agent: agent, TokenAgent: tokenAgent, Permissions: ps, TokenID: id, RunnerJob: job.Int64}
 	if job.Valid {
 		if s.hooks.JobScope != nil {
 			if a.Scope, err = s.hooks.JobScope(ctx, job.Int64, u); err != nil {
