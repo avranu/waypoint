@@ -1205,7 +1205,7 @@ func TestScoutBudgetBoundsUnmeasuredAndUnpricedRuns(t *testing.T) {
 // A call with no figure is charged at least the batch's mean measured call.
 func TestScoutUnknownSpendEstimateUsesMeasuredMean(t *testing.T) {
 	bs := newBatchState(RunConfig{Parallel: 1, BudgetUSD: 10})
-	floor := bs.unknownSpendEstimate(TokenUsage{Unmeasured: true}, "")
+	floor := bs.unknownSpendEstimate(spendUnknown, TokenUsage{Unmeasured: true}, "")
 	if want := priceUnknownTokens(unknownToolReadTokens, unknownAnswerTokens, 0); floor != want {
 		t.Errorf("no measured calls: estimate %f, want the floor %f", floor, want)
 	}
@@ -1214,10 +1214,10 @@ func TestScoutUnknownSpendEstimateUsesMeasuredMean(t *testing.T) {
 		t.Fatal(err)
 	}
 	bs.reconcileBudget("claude", share, 0.9, true)
-	if got := bs.unknownSpendEstimate(TokenUsage{Unmeasured: true}, ""); got != 0.9 {
+	if got := bs.unknownSpendEstimate(spendUnknown, TokenUsage{Unmeasured: true}, ""); got != 0.9 {
 		t.Errorf("after a measured $0.90 call: estimate %f, want 0.9", got)
 	}
-	if got := bs.unknownSpendEstimate(TokenUsage{Input: 1000, Unpriced: true}, ""); got != priceUnknownTokens(1000, 0, 0) {
+	if got := bs.unknownSpendEstimate(spendUnpricedTokens, TokenUsage{Input: 1000, Unpriced: true}, ""); got != priceUnknownTokens(1000, 0, 0) {
 		t.Errorf("unpriced tokens should be priced at the fallback rate, got %f", got)
 	}
 }
@@ -1239,6 +1239,89 @@ func TestScoutCheckRunConfigRejectsPremiumSideModels(t *testing.T) {
 	} {
 		if err := CheckRunConfig(cfg, &m); err == nil {
 			t.Errorf("%s: CheckRunConfig accepted it", name)
+		}
+	}
+}
+
+// A rate or plan limit that refused a call before it reported any usage
+// spent nothing, however its worker labeled the missing figure (the CLI
+// driver marks a finish with no tokens Unmeasured): it is charged nothing,
+// and the bundle doesn't claim unreported spend for it (4482.1). A limited
+// call that did report tokens spent them, priced or not, and is charged.
+func TestScoutLimitedCallsAreChargedOnlyWhatTheyReported(t *testing.T) {
+	root := t.TempDir()
+	writeTestFile(t, root, "app.go", "package app\nfunc CheckAccessControl(role string) bool { return role == \"admin\" }\n")
+	haiku, _ := ParseModelSpec("haiku")
+	for name, tc := range map[string]struct {
+		resp       WorkerResponse
+		wantCharge bool
+	}{
+		"rate-limited, unmeasured": {WorkerResponse{RateLimited: true, ErrorKind: StatusRateLimited, Usage: TokenUsage{Unmeasured: true}}, false},
+		"plan-limited, unmeasured": {WorkerResponse{RateLimited: true, PlanLimit: true, ErrorKind: StatusRateLimited, Usage: TokenUsage{Unmeasured: true}}, false},
+		"rate-limited, no usage":   {WorkerResponse{RateLimited: true, ErrorKind: StatusRateLimited}, false},
+		"rate-limited, unpriced":   {WorkerResponse{RateLimited: true, ErrorKind: StatusRateLimited, Usage: TokenUsage{Input: 50000, Output: 5000, Unpriced: true}}, true},
+		"rate-limited, priced":     {WorkerResponse{RateLimited: true, ErrorKind: StatusRateLimited, Usage: TokenUsage{CostUSD: 0.02}}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var calls int32
+			runner := funcRunner{fn: func(ctx context.Context, req WorkerRequest) (WorkerResponse, error) {
+				atomic.AddInt32(&calls, 1)
+				return tc.resp, errors.New("429 Too Many Requests")
+			}}
+			m := Manifest{Slices: []Slice{{ID: "s1", Question: "q"}, {ID: "s2", Question: "q"}}}
+			b, err := Run(context.Background(), RunConfig{
+				RepoRoot: root, Models: []ModelSpec{haiku}, Parallel: 1,
+				SliceTimeout: 5 * time.Second, BatchTimeout: 20 * time.Second,
+				BudgetUSD: 0.01, NoDedup: true,
+			}, m, runner, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			skipped := 0
+			for _, sr := range b.Slices {
+				if sr.Status == StatusBudgetSkipped {
+					skipped++
+				}
+			}
+			u := b.Meta.TotalUsage
+			charged := u.CostUSD+u.BudgetEstimateUSD > 0
+			if charged != tc.wantCharge {
+				t.Errorf("charged=%v, want %v: %+v", charged, tc.wantCharge, u)
+			}
+			if !tc.wantCharge && (skipped != 0 || u.Unmeasured || u.Unpriced) {
+				t.Errorf("a refused call that reported nothing must not use budget or be reported as unmeasured spend: budget_skipped=%d usage=%+v", skipped, u)
+			}
+			if tc.wantCharge && skipped != 1 {
+				t.Errorf("a limited call that reported spend over a $0.01 budget should stop the batch: budget_skipped=%d usage=%+v", skipped, u)
+			}
+		})
+	}
+}
+
+// classifySpend is the one rule for what a call is charged; every way a
+// worker can end a call lands in exactly one kind.
+func TestScoutClassifySpend(t *testing.T) {
+	fail := errors.New("boom")
+	for name, tc := range map[string]struct {
+		r    WorkerResponse
+		err  error
+		want spendKind
+	}{
+		"priced":                 {WorkerResponse{Usage: TokenUsage{CostUSD: 0.01}}, nil, spendMeasured},
+		"free model":             {WorkerResponse{Usage: TokenUsage{Input: 10}}, nil, spendMeasured},
+		"unpriced":               {WorkerResponse{Usage: TokenUsage{Input: 10, Unpriced: true}}, nil, spendUnpricedTokens},
+		"no usage reported":      {WorkerResponse{Usage: TokenUsage{Unmeasured: true}}, nil, spendUnknown},
+		"timeout":                {WorkerResponse{ErrorKind: StatusTimeout}, context.DeadlineExceeded, spendUnknown},
+		"failed after launch":    {WorkerResponse{}, fail, spendUnknown},
+		"not started":            {WorkerResponse{NotStarted: true, Usage: TokenUsage{Unmeasured: true}}, fail, spendNothing},
+		"limited, no figure":     {WorkerResponse{RateLimited: true, Usage: TokenUsage{Unmeasured: true}}, fail, spendNothing},
+		"plan limit, nil err":    {WorkerResponse{PlanLimit: true}, nil, spendNothing},
+		"limit kind, no figure":  {WorkerResponse{ErrorKind: StatusRateLimited, Usage: TokenUsage{Unmeasured: true}}, fail, spendNothing},
+		"limited after priced":   {WorkerResponse{RateLimited: true, Usage: TokenUsage{CostUSD: 0.02}}, fail, spendMeasured},
+		"limited after unpriced": {WorkerResponse{RateLimited: true, Usage: TokenUsage{Input: 10, Unpriced: true}}, fail, spendUnpricedTokens},
+	} {
+		if got := classifySpend(tc.r, tc.err); got != tc.want {
+			t.Errorf("%s: classifySpend = %d, want %d", name, got, tc.want)
 		}
 	}
 }

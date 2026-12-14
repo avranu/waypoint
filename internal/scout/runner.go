@@ -302,11 +302,72 @@ func priceUnknownTokens(input, output, cacheRead int64) float64 {
 		float64(cacheRead)*unknownCacheReadUSDPerMTok/1e6
 }
 
-// unknownSpendEstimate is what --budget charges a call whose usage u carries
-// no cost (Unpriced or Unmeasured) for prompt.
-func (bs *batchState) unknownSpendEstimate(u TokenUsage, prompt string) float64 {
+// spendKind is what a finished call is charged to --budget. classifySpend
+// is the one place that decides it; invoke charges and labels the call's
+// usage from its answer alone.
+type spendKind int
+
+const (
+	// spendNothing: no model was launched, or a rate or plan limit refused
+	// the call before it reported any usage.
+	spendNothing spendKind = iota
+	// spendMeasured: the call's reported or priced CostUSD ($0 for a free
+	// model's tokens).
+	spendMeasured
+	// spendUnpricedTokens: tokens reported for a model with no price.
+	spendUnpricedTokens
+	// spendUnknown: a model ran but reported no figure (it failed, timed
+	// out, or its CLI's output carried no usage).
+	spendUnknown
+)
+
+// classifySpend decides what call r (ending with err) spent. Spend a call
+// reported is charged whatever ended it, a limit included; a limit that
+// refused it with no figure spent nothing, however the worker labeled the
+// missing figure.
+func classifySpend(r WorkerResponse, err error) spendKind {
+	u := r.Usage
+	switch {
+	case u.CostUSD > 0:
+		return spendMeasured
+	case r.NotStarted:
+		return spendNothing
+	case u.Unpriced:
+		return spendUnpricedTokens
+	case r.RateLimited || r.PlanLimit || r.ErrorKind == StatusRateLimited:
+		return spendNothing
+	case err != nil || u.Unmeasured:
+		return spendUnknown
+	}
+	return spendMeasured
+}
+
+// charge settles what --budget is charged for a call of kind k with usage
+// u for prompt, capped at the call's share when share > 0, and returns u
+// labeled to match: Unmeasured only for spendUnknown, Unpriced only for
+// spendUnpricedTokens, and BudgetEstimateUSD holding any estimate.
+func (bs *batchState) charge(k spendKind, u TokenUsage, prompt string, share float64) (TokenUsage, float64) {
+	u.Unmeasured = k == spendUnknown
+	u.Unpriced = k == spendUnpricedTokens
+	switch k {
+	case spendMeasured:
+		return u, u.CostUSD
+	case spendNothing:
+		return u, 0
+	}
+	est := bs.unknownSpendEstimate(k, u, prompt)
+	if share > 0 && est > share {
+		est = share
+	}
+	u.BudgetEstimateUSD = est
+	return u, est
+}
+
+// unknownSpendEstimate is what --budget charges a call of kind
+// spendUnpricedTokens or spendUnknown with usage u for prompt.
+func (bs *batchState) unknownSpendEstimate(k spendKind, u TokenUsage, prompt string) float64 {
 	est := priceUnknownTokens(u.Input, u.Output, u.CacheRead)
-	if !u.Unmeasured {
+	if k != spendUnknown {
 		return est
 	}
 	est = max(est, priceUnknownTokens(int64(len(prompt)/4)+unknownToolReadTokens, unknownAnswerTokens, 0))
@@ -964,27 +1025,9 @@ func runWithResilience(
 			Timeout:      cfg.SliceTimeout,
 			MaxBudgetUSD: share,
 		})
-		// --budget is charged reported or priced spend as it is. A call that
-		// ran but whose spend is unknown (Unpriced: tokens with no price;
-		// Unmeasured: it failed or timed out without a figure, or its
-		// worker reported no usage) is charged unknownSpendEstimate, capped
-		// at its share, and the estimate is kept apart from CostUSD so the
-		// report can say so. A call that never launched a model, or that a
-		// rate or plan limit refused, spent nothing and is charged nothing.
-		actualCost = r.Usage.CostUSD
-		measured = actualCost > 0
-		limited := r.RateLimited || r.PlanLimit || r.ErrorKind == StatusRateLimited
-		if err != nil && actualCost <= 0 && !limited && !r.NotStarted {
-			r.Usage.Unmeasured = true
-		}
-		if actualCost <= 0 && (r.Usage.Unpriced || r.Usage.Unmeasured) && !r.NotStarted {
-			est := bs.unknownSpendEstimate(r.Usage, p)
-			if share > 0 && est > share {
-				est = share
-			}
-			actualCost = est
-			r.Usage.BudgetEstimateUSD = est
-		}
+		kind := classifySpend(r, err)
+		measured = kind == spendMeasured
+		r.Usage, actualCost = bs.charge(kind, r.Usage, p, share)
 		totalUsage.Add(r.Usage)
 		totalToolCalls += r.ToolCalls
 		if r.PlanLimit || r.RateLimited || r.ErrorKind == StatusRateLimited {
