@@ -11,10 +11,11 @@ import (
 const (
 	expNextBrief   = "next_brief"
 	expSearchNudge = "search_nudge"
+	expRunMeter    = "run_meter"
 )
 
 // clientExperiments are the experiments wp itself carries out.
-var clientExperiments = []string{expNextBrief, expSearchNudge}
+var clientExperiments = []string{expNextBrief, expSearchNudge, expRunMeter}
 
 // fetchArms asks for the arms of the task just taken here and keeps them on
 // its claim. It never fails the command that called it.

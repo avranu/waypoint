@@ -155,6 +155,9 @@ type burnTree struct {
 	// AgySteps is what each Antigravity step was counted at: agy rewrites a
 	// step's line as its tokens grow, and the last line is the step's cost.
 	AgySteps map[string]burnStep `json:"agy_steps,omitempty"`
+	// Run is the main thread's current implementation run, for the run
+	// meter (WP-1400).
+	Run *mainRun `json:"run,omitempty"`
 
 	bounded bool
 	budget  int64
@@ -215,6 +218,9 @@ func (t *burnTree) update(files []burnFile, prices []burnPrice) bool {
 		}
 		if fi.Size() < t.Offsets[f.id] {
 			t.Offsets[f.id] = 0
+			if f.id == "main" {
+				t.Run = nil // read anew; its calls' cost is not counted twice
+			}
 		}
 		if t.read(f, prices) {
 			changed = true
@@ -280,6 +286,9 @@ func (t *burnTree) read(f burnFile, prices []burnPrice) bool {
 
 // add counts one transcript line (Claude Code rawLine or Antigravity PLANNER_RESPONSE).
 func (t *burnTree) add(fileID string, a *burnAgent, line []byte, prices []burnPrice) {
+	if fileID == "main" {
+		t.runLine(line)
+	}
 	if bytes.Contains(line, burnUsageMark) {
 		var l rawLine
 		if json.Unmarshal(line, &l) == nil && l.Type == "assistant" && l.Message != nil && l.Message.Usage != nil && l.Message.ID != "" {
@@ -302,6 +311,9 @@ func (t *burnTree) add(fileID string, a *burnAgent, line []byte, prices []burnPr
 				float64(cw5)*p.CacheWrite5m/1e6 + float64(cw1)*p.CacheWrite1h/1e6 + cr
 			ctx := u.Input + u.CacheRead + u.CacheCreation
 			t.recordBurn(a, model, ctx, cost, cr, parseTS(l.Timestamp))
+			if fileID == "main" {
+				t.runCost(cost, u.Input, u.Output, u.CacheRead, cw5, cw1)
+			}
 			return
 		}
 	}
@@ -785,6 +797,8 @@ func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 		return "", ""
 	}
 	prices := c.loadBurnPrices(false)
+	// The run meter speaks to the main thread only, at its own tool calls.
+	meter := in.AgentID == "" && c.sessionArm(in.Cwd, in.SessionID, expRunMeter) != "off"
 	c.withBurnState(in.SessionID, func(st *burnState) bool {
 		schedChanged := guardNoteScheduledTool(in, st, burnNow())
 		files := burnFiles(in.TranscriptPath)
@@ -797,6 +811,11 @@ func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 		var mutated bool
 		if !quiet {
 			text, mutated = st.decide(burnNow())
+			if meter {
+				if line, told := st.Tree.runNote(prices); told {
+					text, mutated = strings.TrimSpace(text+"\n"+line), true
+				}
+			}
 		}
 		said, halt, budgetChanged := fanoutBudgetLine(st, st.Tree.totals().Cost)
 		if said != "" {

@@ -19,6 +19,7 @@ const (
 	ExpNextBrief       = "next_brief"
 	ExpSearchNudge     = "search_nudge"
 	ExpAutopilotPhrase = "autopilot_phrase"
+	ExpRunMeter        = "run_meter"
 )
 
 // ExperimentArm is one way of doing it.
@@ -104,6 +105,20 @@ var experimentDefs = []ExperimentDef{
 		Caveats: []string{
 			"Most tasks never build a long enough search chain, so most units can't differ: the effect per nudged task is larger than the average shown.",
 			"A session that carries on to another task (/clear carry-over, bundled tasks) keeps the first task's arm until wp next is run again.",
+		},
+	},
+	{
+		Key: ExpRunMeter, Title: "Run meter",
+		Question: "Does telling a Fable or Opus main thread what its own implementation run has cost (lines of code written, reads, compactions and list-price cost since it last started an agent that edits), once at 400 lines, move implementation off it and cut cost?",
+		Arms:     []ExperimentArm{{Key: "on", Label: "Meter on", Control: true}, {Key: "off", Label: "Meter off"}},
+		Weights:  map[string]int{"on": 1, "off": 1},
+		Where:    "The PostToolUse hook states the run's figures to the main thread once per run, or stays quiet; it counts the run either way.",
+		Exposure: "an agent's wp took the task and asked for its arms",
+		Primary:  "cost_usd",
+		Client:   true,
+		Caveats: []string{
+			"Only Fable and Opus main threads whose run writes 400 lines of code can differ; most tasks never get there, so the effect per metered task is larger than the average shown.",
+			"A session that carries on to another task keeps the first task's arm until wp next is run again.",
 		},
 	},
 	{
