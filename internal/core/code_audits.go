@@ -268,6 +268,7 @@ type CodeAuditFinding struct {
 	// DecidedModel and DecidedEffort the model an agent that rejected it ran
 	// as, and DecidedStrength how that compared with the finder's (WP-1825).
 	Evidence        string `json:"evidence,omitempty"`
+	DecidedAgent    string `json:"decided_agent,omitempty"`
 	DecidedModel    string `json:"decided_model,omitempty"`
 	DecidedEffort   string `json:"decided_effort,omitempty"`
 	DecidedStrength string `json:"decided_strength,omitempty"`
@@ -1262,15 +1263,12 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			if a.Weakest != reviewFloorBar || m.Model == gatewayAuditModel {
 				in.GatewayWeakest = a.Weakest
 			}
-			// Only an audit with a model to go on to stops waiting on a
-			// backed-up gateway; any other waits as long as its job has.
-			// The fallback is the one this job's failing at the gateway
-			// would leave it (the runner stops a queued task on
-			// queued_too_long, a gateway error), waiver and all.
-			later := slices.ContainsFunc(a.chain[a.Slot+1:], func(x AgentModel) bool { return x.CLI != GatewayCLI })
-			if later || a.Slot == len(a.chain)-1 && s.localAuditFallbackAllowed(ctx, a, repo, auditFamilyWaiver(a, false, true)) {
-				in.GatewayQueueMax = int64(gatewayQueueMax / time.Second)
-			}
+			// Always bound how long a gateway audit may wait queued at the
+			// gateway regardless of whether a local fallback model exists: an
+			// unbounded queue wait lets wedged tasks sit for hours holding
+			// slots (WP-2362). Without a local fallback, queued_too_long maps
+			// to busy and requeues cleanly with backoff.
+			in.GatewayQueueMax = int64(GatewayQueueMax / time.Second)
 		}
 		if m.CLI != GatewayCLI && a.Slot < len(a.chain)-1 {
 			now := s.now()
@@ -1590,6 +1588,9 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			if att.Outcome = gatewayOutcome(kind); att.Outcome == "unreadable" {
 				a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
 			}
+			if kind == gatewayQueuedTooLong || kind == "unreachable" {
+				s.log.InfoContext(ctx, "gateway audit fast-failed", "audit", a.ID, "job", jobID, "task", anyString(j.Result["gateway_task"]), "kind", kind, "err", att.Error)
+			}
 		}
 		if att.Outcome == "spent" && m.CLI != "" && m.CLI != GatewayCLI && planUsageSpentError(j) {
 			s.auditSpent.note(s.now(), a.ownerID, m.CLI, m.Model)
@@ -1664,9 +1665,9 @@ const (
 
 // auditFamilyWaiver is the one place that decides whether a's local
 // claude/sonnet fallback is let past its author's family exclusion, and
-// why. Every caller that offers the fallback asks it, so the gateway's
-// queue bound, the fallback after a gateway job fails and the fallback
-// after the gateway is passed over all agree. An audit that keeps no
+// why. Every caller that offers the fallback asks it, so the fallback after
+// a gateway job fails (settleAuditMode) and the one after the gateway is
+// passed over (advanceAuditNow) agree. An audit that keeps no
 // family away (authorFamilyExclude: a footprint check, or an author
 // outside Claude's family) needs no waiver at all. noBar: this pass's gateway
 // had no model at a's bar (settleAuditMode's guards: not a review round's
@@ -1771,8 +1772,16 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 	if roundID == 0 {
 		return false
 	}
+	targetSHA := strings.TrimSpace(a.ToSHA)
+	if targetSHA == "" {
+		if bp := roundBeforePR(ctx, s.db.R, roundID); bp != nil {
+			targetSHA = strings.TrimSpace(bp.HeadSHA)
+		}
+	}
 	k1, k2, k3 := roundAuditKeys(roundID)
-	rows, err := s.db.R.QueryContext(ctx, `SELECT model, models, slot FROM code_audits
+	rows, err := s.db.R.QueryContext(ctx, `SELECT status, model, models, slot, coalesce(to_sha, ''), coalesce(attempts, '[]'),
+		  (SELECT count(*) FROM code_audit_findings f WHERE f.audit_id = code_audits.id)
+		FROM code_audits
 		WHERE id != ? AND status IN ('queued','running','done')
 		  AND (request_key IN (?, ?, ?) OR request_key LIKE ?)`,
 		a.ID, k1, k2, k3, roundFamilyPrefix(roundID))
@@ -1784,10 +1793,23 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var model, modelsJSON string
-		var slot int
-		if rows.Scan(&model, &modelsJSON, &slot) != nil {
+		var status, model, modelsJSON, sibToSHA, sibAttemptsJSON string
+		var slot, findings int
+		if rows.Scan(&status, &model, &modelsJSON, &slot, &sibToSHA, &sibAttemptsJSON, &findings) != nil {
 			continue
+		}
+		// A sibling that audited a different head commit does not cover a
+		// re-review on a newer head SHA (WP-2362).
+		if targetSHA != "" && sibToSHA != "" && !kernel.SameSHA(sibToSHA, targetSHA) {
+			continue
+		}
+		// A finished sibling that found nothing to read does not suppress a
+		// fallback audit.
+		if status == AuditDone && findings == 0 {
+			var sibAttempts []AuditAttempt
+			if json.Unmarshal([]byte(sibAttemptsJSON), &sibAttempts) == nil && (&CodeAudit{Attempts: sibAttempts}).readNothing() {
+				continue
+			}
 		}
 		if model != "" {
 			if strings.EqualFold(model, wantModel) {
@@ -2304,6 +2326,7 @@ func (s *Service) CheckAudits(ctx context.Context) {
 			s.passQueuedAudit(ctx, r.id, r.job)
 		}
 	}
+	s.checkGatewayAuditHealth(ctx)
 	s.sweepVerifyingFollowUpAudits(ctx)
 	if s.supersededSweeping.CompareAndSwap(false, true) {
 		bg := withoutLineLocks(context.WithoutCancel(ctx))
@@ -2998,7 +3021,7 @@ func (s *Service) auditCounts(ctx context.Context, id int64) AuditCounts {
 
 func (s *Service) loadFindings(ctx context.Context, a *CodeAudit) error {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT f.id, f.ordinal, f.title, f.path, f.line, f.severity, f.problem, f.confirm, f.state, f.note,
-		coalesce(ip.key || '-' || i.number, ''), i.id IS NOT NULL AND `+filingVoidOfIssue+`, coalesce(nullif(u.display_name, ''), u.username, f.decided_agent, ''), f.decided_by IS NOT NULL, f.decided_at, f.verdict, f.verdict_note, f.lead, f.evidence, f.decided_model, f.decided_effort, f.decided_strength, f.refers_to
+		coalesce(ip.key || '-' || i.number, ''), i.id IS NOT NULL AND `+filingVoidOfIssue+`, coalesce(nullif(u.display_name, ''), u.username, f.decided_agent, ''), f.decided_by IS NOT NULL, f.decided_at, f.verdict, f.verdict_note, f.lead, f.evidence, coalesce(f.decided_agent, ''), f.decided_model, f.decided_effort, f.decided_strength, f.refers_to
 		FROM code_audit_findings f LEFT JOIN issues i ON i.id = f.issue_id LEFT JOIN projects ip ON ip.id = i.project_id
 		LEFT JOIN users u ON u.id = f.decided_by WHERE f.audit_id = ? ORDER BY f.ordinal`, a.ID)
 	if err != nil {
@@ -3009,7 +3032,7 @@ func (s *Service) loadFindings(ctx context.Context, a *CodeAudit) error {
 	for rows.Next() {
 		var f CodeAuditFinding
 		var at sql.NullInt64
-		if err := rows.Scan(&f.rowID, &f.Ordinal, &f.Title, &f.Path, &f.Line, &f.Severity, &f.Problem, &f.Confirm, &f.State, &f.Note, &f.Issue, &f.FilingVoid, &f.By, &f.decidedByPerson, &at, &f.Verdict, &f.VerdictNote, &f.Lead, &f.Evidence, &f.DecidedModel, &f.DecidedEffort, &f.DecidedStrength, &f.RefersTo); err != nil {
+		if err := rows.Scan(&f.rowID, &f.Ordinal, &f.Title, &f.Path, &f.Line, &f.Severity, &f.Problem, &f.Confirm, &f.State, &f.Note, &f.Issue, &f.FilingVoid, &f.By, &f.decidedByPerson, &at, &f.Verdict, &f.VerdictNote, &f.Lead, &f.Evidence, &f.DecidedAgent, &f.DecidedModel, &f.DecidedEffort, &f.DecidedStrength, &f.RefersTo); err != nil {
 			return err
 		}
 		f.ID = fmt.Sprintf("%d.%d", a.ID, f.Ordinal)
@@ -3317,6 +3340,7 @@ func (s *Service) cancelAudit(ctx context.Context, actor *Actor, id int64, reaso
 		return nil, err
 	}
 	if a.JobID != nil {
+		s.cancelGatewayTaskForJob(ctx, *a.JobID)
 		s.cancelStepJob(context.WithoutCancel(ctx), *a.JobID, jobReason)
 	}
 	return s.GetAudit(ctx, actor, id)

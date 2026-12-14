@@ -64,6 +64,9 @@ func (s *Service) subscriptionPlan() subscriptionPlan {
 						s.deliverNotification(ctx, n)
 					}
 				}},
+				{"alignmentEvaluate", kinds(EvAlignmentEvaluate), func(ctx context.Context, _ *Actor, e *Event) {
+					s.onAlignmentEvaluate(ctx, e)
+				}},
 			}},
 			{"live", kernel.SeesEvery, []subscription{
 				{"hub", nil, func(_ context.Context, _ *Actor, e *Event) { s.Hub.Publish(e) }},
