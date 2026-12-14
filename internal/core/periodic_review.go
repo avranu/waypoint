@@ -1481,10 +1481,11 @@ func (s *Service) finishPrimaryReview(
 	s.finalizePeriodicReviewRun(ctx, rec, ownerID, &rep, filedRequests, nil)
 }
 
-// checkFiledItems keeps only the filed items the reviewer reported that exist:
-// a task or request in the run's project (a request may also be the runner
-// owner's own) created since the run started, or a comment made since then on
-// one of the project's issues. It splits them into issues and requests and
+// checkFiledItems keeps only the filed items the reviewer reported that it
+// made: a task or request in the run's project (a request may also be the
+// runner owner's own) created since the run started, or a comment made since
+// then on one of the project's issues, each written by the reviewer's job (see
+// periodicReviewer), not by a person or another agent. It splits them into issues and requests and
 // clears a finding's filed_key that names nothing kept. What it drops, anything
 // filed while that kind of auto-filing is off, and, when the run was collected
 // with server-wide telemetry, any project-visible item that quotes it (the
@@ -1495,6 +1496,10 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 	issues, requests = []periodicreview.FiledItem{}, []periodicreview.FiledItem{}
 	since := rec.StartedAt.UnixMilli()
 	markers := periodicreview.ServerWideMarkers(unmarshalSnapshot(rec.SnapshotJSON))
+	by, byErr := s.periodicReviewer(ctx, rec, ownerID)
+	if byErr != nil {
+		s.log.WarnContext(ctx, "read periodic review job's agent", "run", rec.ID, "err", byErr)
+	}
 	kept := map[string]bool{}
 	var missing, offPolicy, quotesServer []string
 	for _, fi := range rep.FiledItems {
@@ -1503,10 +1508,13 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 		var ok bool
 		var text string
 		var err error
-		if kind == "request" {
-			ok, text, err = s.filedRequestExists(ctx, rec, ownerID, fi.Key, since)
-		} else {
-			ok, text, err = s.filedIssueExists(ctx, rec.ProjectID, fi.Key, since, kind == "comment")
+		switch {
+		case byErr != nil:
+			err = byErr
+		case kind == "request":
+			ok, text, err = s.filedRequestExists(ctx, rec, by, fi.Key, since)
+		default:
+			ok, text, err = s.filedIssueExists(ctx, rec.ProjectID, by, fi.Key, since, kind == "comment")
 		}
 		if err != nil {
 			// Waypoint couldn't look: keep what the reviewer said rather than call it made up.
@@ -1594,13 +1602,56 @@ func quotesAny(text string, markers []string) bool {
 	return false
 }
 
+// periodicReviewer is who wrote what a review run's agent filed: the runner
+// owner's account, under the agent identity its job's token carries
+// (jobTokenAgent). A run without a runner job (the gateway's) or whose job got
+// no token could file nothing, so its agent is "".
+type periodicReviewer struct {
+	user  int64
+	agent string
+}
+
+func (s *Service) periodicReviewer(ctx context.Context, rec *periodicRunRecord, ownerID int64) (periodicReviewer, error) {
+	by := periodicReviewer{user: ownerID}
+	if rec.RunnerJobID == nil || ownerID == 0 {
+		return by, nil
+	}
+	var kind, input string
+	err := s.db.R.QueryRowContext(ctx, `SELECT kind, input FROM runner_jobs WHERE id = ?`, *rec.RunnerJobID).Scan(&kind, &input)
+	if errors.Is(err, sql.ErrNoRows) {
+		return by, nil
+	}
+	if err != nil {
+		return by, err
+	}
+	by.agent, _ = jobTokenAgent(kind, json.RawMessage(input))
+	return by, nil
+}
+
+// wroteSQL is the condition that a row of table alias t was written by the
+// reviewer, with its arguments: its user column and agent column match. When
+// the job's agent is a tool's generic name (a job naming no model), Waypoint
+// may have recorded the session's model in its place, so any agent on the
+// owner's account counts. Nothing matches when the run's agent could file
+// nothing.
+func (by periodicReviewer) wroteSQL(userCol, agentCol string) (string, []any) {
+	switch {
+	case by.agent == "" || by.user == 0:
+		return "0", nil
+	case agentTools[by.agent]:
+		return userCol + " = ? AND " + agentCol + " <> ''", []any{by.user}
+	}
+	return userCol + " = ? AND " + agentCol + " = ?", []any{by.user, by.agent}
+}
+
 // filedIssueExists: key names an issue of the project created since since,
-// or for a comment, one that has a comment created since since. Like a
-// request, every kind must have been made during the run. text is what the
-// project can read of it: the issue's title and description, or the comments
-// made since since. The error is only for a failed lookup, not for a key that
-// names nothing.
-func (s *Service) filedIssueExists(ctx context.Context, projectID int64, key string, since int64, comment bool) (ok bool, text string, err error) {
+// or for a comment, one that has a comment created since since; either written
+// by the reviewer (by), not by a person or another agent. Like a request, every
+// kind must have been made during the run. text is what the project can read
+// of it: the issue's title and description, or the reviewer's comments made
+// since since. The error is only for a failed lookup, not for a key that names
+// nothing.
+func (s *Service) filedIssueExists(ctx context.Context, projectID int64, by periodicReviewer, key string, since int64, comment bool) (ok bool, text string, err error) {
 	if key == "" {
 		return false, "", nil
 	}
@@ -1611,28 +1662,32 @@ func (s *Service) filedIssueExists(ctx context.Context, projectID int64, key str
 	if err != nil {
 		return false, "", err
 	}
-	var pid, created int64
-	var title, desc string
-	if err := s.db.R.QueryRowContext(ctx, `SELECT project_id, created_at, title, description FROM issues WHERE id = ?`, id).Scan(&pid, &created, &title, &desc); err != nil {
-		return false, "", err
-	}
-	if pid != projectID {
-		return false, "", nil
-	}
 	if !comment {
-		return created >= since, title + "\n" + desc, nil
+		wrote, args := by.wroteSQL("coalesce(reporter_id, 0)", "reporter_agent")
+		var title, desc string
+		err := s.db.R.QueryRowContext(ctx, `SELECT title, description FROM issues WHERE id = ? AND project_id = ? AND created_at >= ? AND `+wrote,
+			append([]any{id, projectID, since}, args...)...).Scan(&title, &desc)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, "", nil
+		}
+		return err == nil, title + "\n" + desc, err
 	}
+	wrote, args := by.wroteSQL("coalesce(c.author_id, 0)", "c.agent")
 	var n int
 	var bodies string
-	err = s.db.R.QueryRowContext(ctx, `SELECT count(*), coalesce(group_concat(body, char(10)), '') FROM comments WHERE issue_id = ? AND created_at >= ?`, id, since).Scan(&n, &bodies)
+	err = s.db.R.QueryRowContext(ctx, `
+		SELECT count(*), coalesce(group_concat(c.body, char(10)), '')
+		FROM comments c JOIN issues i ON i.id = c.issue_id
+		WHERE c.issue_id = ? AND i.project_id = ? AND c.created_at >= ? AND `+wrote,
+		append([]any{id, projectID, since}, args...)...).Scan(&n, &bodies)
 	return n > 0, bodies, err
 }
 
 // filedRequestExists: key ("R-3", "KEY:R-3", "me:R-3") names a request of
-// the run's project, or of the runner owner's own, created since since. text
-// is a project request's title, body and payload; a request of the owner's
-// own has none, since only the owner reads it.
-func (s *Service) filedRequestExists(ctx context.Context, rec *periodicRunRecord, ownerID int64, key string, since int64) (ok bool, text string, err error) {
+// the run's project, or of the runner owner's own, created since since by the
+// reviewer (by). text is a project request's title, body and payload; a
+// request of the owner's own has none, since only the owner reads it.
+func (s *Service) filedRequestExists(ctx context.Context, rec *periodicRunRecord, by periodicReviewer, key string, since int64) (ok bool, text string, err error) {
 	m := requestRefRE.FindStringSubmatch(key)
 	if m == nil {
 		return false, "", nil
@@ -1642,16 +1697,18 @@ func (s *Service) filedRequestExists(ctx context.Context, rec *periodicRunRecord
 		return false, "", nil //nolint:nilerr // a number too big to be a request's names none
 	}
 	prefix := strings.TrimSpace(m[1])
+	// A request's user_id is whoever filed it (and whom its answer is for).
+	wrote, args := by.wroteSQL("user_id", "agent")
 	var n int
 	switch {
 	case strings.EqualFold(prefix, "me"):
-		err = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests WHERE project_id IS NULL AND user_id = ? AND number = ? AND created_at >= ?`,
-			ownerID, number, since).Scan(&n)
+		err = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests WHERE project_id IS NULL AND number = ? AND created_at >= ? AND `+wrote,
+			append([]any{number, since}, args...)...).Scan(&n)
 	case prefix == "" || strings.EqualFold(prefix, rec.ProjectKey):
 		err = s.db.R.QueryRowContext(ctx, `
 			SELECT count(*), coalesce(group_concat(title || char(10) || body || char(10) || payload, char(10)), '')
-			FROM requests WHERE project_id = ? AND number = ? AND created_at >= ?`,
-			rec.ProjectID, number, since).Scan(&n, &text)
+			FROM requests WHERE project_id = ? AND number = ? AND created_at >= ? AND `+wrote,
+			append([]any{rec.ProjectID, number, since}, args...)...).Scan(&n, &text)
 	default:
 		return false, "", nil
 	}

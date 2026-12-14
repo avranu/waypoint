@@ -619,15 +619,29 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 			t.Fatalf("unexpected primary AgentJob: %+v", in)
 		}
 
-		// The reviewer files a task and a request; it also reports a key it never filed.
-		filedTask := ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: "Fix CI queue stall"})
+		// The reviewer, with its job's token, files a task, a request and a
+		// comment; it also reports a key it never filed. During the run a
+		// person files a task and comments on the issue the reviewer never
+		// touched: neither is the reviewer's, so neither counts as filed by it.
+		reviewer, err := ae.s.TokenActor(ae.ctx, work.Job.Token)
+		if err != nil || reviewer.Agent == "" {
+			t.Fatalf("reviewer's job token: actor %+v err %v", reviewer, err)
+		}
+		filedTask := ae.issue(reviewer, IssueInput{Project: ae.p.Key, Title: "Fix CI queue stall"})
+		humanTask := ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: "Filed by a person during the run"})
 		nowMS := ae.s.nowMS()
-		if _, err := ae.s.db.W.Exec(`INSERT INTO requests(project_id, number, user_id, kind, title, state, created_at, updated_at)
-			VALUES (?, 42, ?, 'question', 'Approve runner scaling budget', 'open', ?, ?)`, ae.p.ID, ae.admin.User.ID, nowMS, nowMS); err != nil {
+		if _, err := ae.s.db.W.Exec(`INSERT INTO requests(project_id, number, user_id, agent, kind, title, state, created_at, updated_at)
+			VALUES (?, 42, ?, ?, 'question', 'Approve runner scaling budget', 'open', ?, ?)`, ae.p.ID, ae.admin.User.ID, reviewer.Agent, nowMS, nowMS); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ae.s.db.W.Exec(`INSERT INTO comments(issue_id, author_id, body, created_at, updated_at) VALUES (?, ?, 'Seen again in the review.', ?, ?)`,
-			commented.ID, ae.admin.User.ID, nowMS, nowMS); err != nil {
+		if _, err := ae.s.db.W.Exec(`INSERT INTO requests(project_id, number, user_id, kind, title, state, created_at, updated_at)
+			VALUES (?, 43, ?, 'question', 'Asked by a person', 'open', ?, ?)`, ae.p.ID, ae.admin.User.ID, nowMS, nowMS); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ae.s.AddComment(ae.ctx, reviewer, commented.Key, "Seen again in the review."); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ae.s.AddComment(ae.ctx, ae.admin, uncommented.Key, "A person's comment during the run."); err != nil {
 			t.Fatal(err)
 		}
 
@@ -657,6 +671,8 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 				{"kind": "task", "key": ae.p.Key + "-9999", "title": "Never filed", "check_id": "ci_backlog"},
 				{"kind": "comment", "key": commented.Key, "title": "Seen again", "check_id": "ci_backlog"},
 				{"kind": "comment", "key": uncommented.Key, "title": "Never commented", "check_id": "ci_backlog"},
+				{"kind": "task", "key": humanTask.Key, "title": "A person's", "check_id": "ci_backlog"},
+				{"kind": "request", "key": "R-43", "title": "A person's", "check_id": "ci_backlog"},
 			},
 		}
 		ae.finish(work.Job.ID, "done", map[string]any{"answer": "Completed daily review.", "structured": primaryStructured}, "")
@@ -674,13 +690,15 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 		if mid.PageID == nil || mid.PageCode == "" {
 			t.Fatalf("expected persistent report Page, got id=%v code=%q", mid.PageID, mid.PageCode)
 		}
-		// The made-up key and the comment never made are dropped and become a finding of their own.
+		// The made-up key, the comment never made and the person's task and
+		// request are dropped and become a finding of their own.
 		if mid.FindingsCount != 2 || len(mid.FiledIssues) != 2 || len(mid.FiledRequests) != 1 {
 			t.Fatalf("parsed counts = findings=%d issues=%d reqs=%d", mid.FindingsCount, len(mid.FiledIssues), len(mid.FiledRequests))
 		}
 		if mid.FiledIssues[0].Key != filedTask.Key || mid.FiledIssues[1].Key != commented.Key || mid.Report.Findings[0].FiledKey != filedTask.Key ||
 			mid.Report.Findings[1].CheckID != "filed_items" || !strings.Contains(mid.Report.Findings[1].Evidence, ae.p.Key+"-9999") ||
-			!strings.Contains(mid.Report.Findings[1].Evidence, uncommented.Key) {
+			!strings.Contains(mid.Report.Findings[1].Evidence, uncommented.Key) || !strings.Contains(mid.Report.Findings[1].Evidence, humanTask.Key) ||
+			!strings.Contains(mid.Report.Findings[1].Evidence, "R-43") {
 			t.Fatalf("filed items not checked against Waypoint: issues=%+v findings=%+v", mid.FiledIssues, mid.Report.Findings)
 		}
 
@@ -882,11 +900,24 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 	if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, "late_owner", "owner"); err != nil {
 		t.Fatal(err)
 	}
-	filedTask := ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: "Free disk on host-1"})
+	reviewer, err := ae.s.TokenActor(ae.ctx, adminClaim.Token)
+	if err != nil || reviewer.Agent == "" {
+		t.Fatalf("reviewer's job token: actor %+v err %v", reviewer, err)
+	}
+	filedTask := ae.issue(reviewer, IssueInput{Project: ae.p.Key, Title: "Free disk on host-1"})
 	// The reviewer ignores the prompt: a task and a comment quote the
 	// server-wide problem, which the late owner can read on them.
-	leakyTask := ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: "Fix a failing host job", Description: "secret-host-job keeps failing"})
-	if _, err := ae.s.AddComment(ae.ctx, ae.admin, filedTask.Key, "Seen: INTERNAL HOST ERROR again."); err != nil {
+	leakyTask := ae.issue(reviewer, IssueInput{Project: ae.p.Key, Title: "Fix a failing host job", Description: "secret-host-job keeps failing"})
+	if _, err := ae.s.AddComment(ae.ctx, reviewer, filedTask.Key, "Seen: INTERNAL HOST ERROR again."); err != nil {
+		t.Fatal(err)
+	}
+	// On another issue the reviewer's comment is clean, but a person's, made
+	// during the run, names the server-wide job: that isn't the reviewer's.
+	cleanComment := ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: "Slow builds"})
+	if _, err := ae.s.AddComment(ae.ctx, ae.admin, cleanComment.Key, "I think secret-host-job is slow."); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.AddComment(ae.ctx, reviewer, cleanComment.Key, "Builds wait on the runner queue."); err != nil {
 		t.Fatal(err)
 	}
 	ae.finish(adminClaim.ID, "done", map[string]any{
@@ -904,6 +935,7 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 				{"kind": "task", "key": filedTask.Key, "title": "Free disk on host-1", "reason": "secret-host-job", "check_id": "alerts_and_problems"},
 				{"kind": "task", "key": leakyTask.Key, "title": "Fix a failing host job", "check_id": "alerts_and_problems"},
 				{"kind": "comment", "key": filedTask.Key, "title": "Seen again", "check_id": "alerts_and_problems"},
+				{"kind": "comment", "key": cleanComment.Key, "title": "Queue wait", "check_id": "alerts_and_problems"},
 			},
 		},
 	}, "")
@@ -916,12 +948,13 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 		t.Fatalf("server-wide run should finish without a project Page: status=%q page=%v/%q err=%q",
 			adminSchedDone.Status, adminSchedDone.PageID, adminSchedDone.PageCode, adminSchedDone.Error)
 	}
-	if adminSchedDone.Report == nil || !strings.Contains(adminSchedDone.Report.Summary, "secret-host-job") || len(adminSchedDone.FiledIssues) != 3 {
+	if adminSchedDone.Report == nil || !strings.Contains(adminSchedDone.Report.Summary, "secret-host-job") || len(adminSchedDone.FiledIssues) != 4 {
 		t.Fatalf("admin should read the server-wide run's report on the run: %+v", adminSchedDone)
 	}
 	// The filed items the project can read that quote server-wide telemetry
 	// (the leaky task, and the comment on the clean one) are flagged for the
-	// admin; the clean task's own text quotes none.
+	// admin; the clean task's own text quotes none, and the person's comment
+	// isn't the reviewer's.
 	var disclosure *periodicreview.Finding
 	for i, f := range adminSchedDone.Report.Findings {
 		if f.CheckID == "server_wide_disclosure" {
