@@ -864,14 +864,20 @@ func (s *Service) isPanelSynthesizerSlot(ctx context.Context, a *CodeAudit, m Ag
 		s.auditHasUnansweredConfirmedLeads(ctx, a) && !s.roundHasActiveModelSibling(ctx, a, auditModelName(m))
 }
 
-// tryPanelSynthesizerFallback hands off an audit with confirmed unanswered
-// Haiku panel leads to local claude/sonnet when its reviewing model failed,
-// rate-limited, or skipped, so confirmed leads are synthesized immediately
-// instead of stranded across retry backoffs (WP-2391, Audit #4473). Respects
-// council family isolation, model bar floor, Claude quota exhaustion, PR peer
-// family isolation, and active sibling deduplication.
+// tryPanelSynthesizerFallback hands off a review-round audit with confirmed
+// unanswered Haiku panel leads to local claude/sonnet when its reviewing model
+// failed, rate-limited, or skipped, so confirmed leads are carried via
+// priorPanel and synthesized immediately instead of stranded across retry
+// backoffs (WP-2391, Audit #4473, #4582.1). Non-round audits (where priorPanel
+// returns nil) skip this handoff so their stored leads are instead preserved
+// by promoteConfirmedPanelOnFailureTx if the audit ends failed/limited.
+// Respects council family isolation, model bar floor, Claude quota exhaustion,
+// and active sibling deduplication.
 func (s *Service) tryPanelSynthesizerFallback(ctx context.Context, a *CodeAudit, repo *stepRepo) bool {
 	if a == nil || len(a.Attempts) == 0 || len(a.chain) == 0 || len(a.chain) >= auditMaxModels {
+		return false
+	}
+	if roundOfKey(a.requestKey) == 0 {
 		return false
 	}
 	if a.targetFamily != "" || isFamilyAuditKey(a.requestKey) {
@@ -897,12 +903,6 @@ func (s *Service) tryPanelSynthesizerFallback(ctx context.Context, a *CodeAudit,
 	if s.roundHasActiveModelSibling(ctx, a, name) {
 		s.log.InfoContext(ctx, "deferring panel synthesizer fallback: sibling review-round audit actively runs model", "audit", a.ID, "model", name)
 		return false
-	}
-	if a.Purpose == "" {
-		peer := s.prAuditPeerState(ctx, a)
-		if peer.fam == modelFamilyOf(name) {
-			return false
-		}
 	}
 	if repo == nil {
 		f, err := s.forgeByID(ctx, a.forgeID)
@@ -934,9 +934,10 @@ func (s *Service) tryPanelSynthesizerFallback(ctx context.Context, a *CodeAudit,
 // pendingRoundOwnsPanelQ reports whether a pending review round is actively
 // waiting to surface a's confirmed Haiku panel leads (either via a :sonnet
 // reviewer spawned on failure, an :other replacement audit, or ownWithPanel
-// when :sonnet itself fails). When false (e.g. a non-round/PR audit, or a
-// primary audit handed over to the PR after a sibling finished first), no
-// pending round will rescue a's panel leads if a ends failed/limited.
+// when :sonnet itself fails or couldn't start). Returns false only when the
+// round is no longer pending, or when :sonnet already finished AuditDone after
+// outwaiting the primary audit so the primary goes on as the pull request's
+// audit (WP-2391, Audit #4582.3).
 func (s *Service) pendingRoundOwnsPanelQ(ctx context.Context, q queryer, a *CodeAudit) bool {
 	if a == nil {
 		return false
@@ -956,7 +957,25 @@ func (s *Service) pendingRoundOwnsPanelQ(ctx context.Context, q queryer, a *Code
 	if a.requestKey == fmt.Sprintf(reviewerAuditKey, roundID) || a.requestKey == fmt.Sprintf(reviewOtherAuditKey, roundID) {
 		return true
 	}
-	return auditID.Valid && auditID.Int64 == a.ID && auditNote == ""
+	if !auditID.Valid || auditID.Int64 != a.ID {
+		return false
+	}
+	if auditNote == "" {
+		return true
+	}
+	// If audit_note was written while the round is still pending (e.g. a
+	// fallback reviewer is still queued/running, or no reviewer started and
+	// ownWithPanel still reads currentPanelRuns), keep ownership with the
+	// pending round unless :sonnet already finished AuditDone and took over.
+	var rvStatus string
+	err := q.QueryRowContext(ctx, `SELECT status FROM code_audits WHERE request_key = ?`, fmt.Sprintf(reviewerAuditKey, roundID)).Scan(&rvStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true
+	}
+	if err != nil {
+		return true
+	}
+	return rvStatus != AuditDone
 }
 
 // panelProblemMatchesFinding reports whether a deduplicated panel problem

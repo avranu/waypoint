@@ -528,16 +528,31 @@ func TestPanelHandoffGuardsAndEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("spent claude quota or stale head SHA skips synthesizer fallback", func(t *testing.T) {
+	t.Run("spent claude quota, non-round key, or stale head SHA skips synthesizer fallback", func(t *testing.T) {
 		ae := newAgentEnv(t)
 		taskGateway(t, ae.s)
 		ae.runner(ae.admin, "box2", func(r *RunnerRegistration) {
 			r.CLIs = []RunnerCLI{{Name: "claude"}}
 			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
 		})
+		// Non-round (PR/standalone) audit has no priorPanel path; must not run
+		// synthesizer fallback and strand attempt-1 leads (Audit #4582.1).
+		prAudit := &CodeAudit{
+			ID: 11, projectID: ae.p.ID, forgeID: ae.f.ID, Repo: "me/app", ownerID: ae.admin.User.ID,
+			requestKey: "pr-audit:99:1", ToSHA: "oldhead",
+			chain:    []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}},
+			Attempts: []AuditAttempt{{Model: "gateway/audit", Outcome: "busy", Error: "rate_limit"}},
+			HelperRuns: []AuditHelperRun{{
+				Check: "claims", State: "done", From: "aaaaaaa", To: "oldhead",
+				Leads: []PanelLead{{ID: "claims.1", Title: "Bug", Severity: "high", Path: "a.go", Line: 1, Problem: "p", Confirmed: true}},
+			}},
+		}
+		if ae.s.tryPanelSynthesizerFallback(ae.ctx, prAudit, nil) {
+			t.Fatal("non-round audit must not trigger synthesizer fallback without priorPanel support")
+		}
 		a := &CodeAudit{
 			ID: 10, projectID: ae.p.ID, forgeID: ae.f.ID, Repo: "me/app", ownerID: ae.admin.User.ID,
-			ToSHA:    "newhead",
+			requestKey: "review-round:88", ToSHA: "newhead",
 			chain:    []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}},
 			Attempts: []AuditAttempt{{Model: "gateway/audit", Outcome: "busy", Error: "rate_limit"}},
 			HelperRuns: []AuditHelperRun{{
@@ -552,6 +567,40 @@ func TestPanelHandoffGuardsAndEdgeCases(t *testing.T) {
 		ae.s.auditSpent.note(ae.s.now(), ae.admin.User.ID, "claude", "sonnet")
 		if ae.s.tryPanelSynthesizerFallback(ae.ctx, a, nil) {
 			t.Fatal("spent claude/sonnet quota must skip synthesizer fallback")
+		}
+	})
+
+	t.Run("pending round with non-empty audit_note and running :sonnet reviewer retains panel ownership", func(t *testing.T) {
+		// Audit #4582.3: when primary fails while the round is still pending
+		// with audit_note set and :sonnet is still running, endAudit must leave
+		// the helper runs unanswered so promoteRoundPanelLeads or ownWithPanel
+		// delivers them to the round rather than flipping answered=1 on primary.
+		fx := newHelperFixture(t)
+		proj := fx.project(fx.admin, "PendingHandover", "kanban")
+		issue := fx.issue(fx.admin, IssueInput{Project: proj.Key, Title: "Handover", Agent: "claude"})
+		roundID := fx.exec(`INSERT INTO work_log(issue_id, project_id, kind, state, prompt, audit_note, created_at, updated_at)
+			VALUES (?, ?, 'review', 'pending', 'review', 'Slow audit: started reviewer', 1, 1)`, issue.ID, proj.ID)
+		primID := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, request_key, purpose, owner_id, created_at, from_sha, to_sha)
+			VALUES (?, 0, 'me/app', 'branch', 'feat', 'running', ?, ?, ?, 1, 'aaaaaaa', 'bbbbbbb')`,
+			proj.ID, fmt.Sprintf("review-round:%d", roundID), AuditReview, fx.admin.User.ID)
+		fx.exec(`UPDATE work_log SET audit_id = ? WHERE id = ?`, primID, roundID)
+		// :sonnet reviewer is still running!
+		fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, request_key, purpose, owner_id, created_at)
+			VALUES (?, 0, 'me/app', 'branch', 'feat', 'running', ?, ?, ?, 2)`,
+			proj.ID, fmt.Sprintf("review-round:%d:sonnet", roundID), AuditReview, fx.admin.User.ID)
+
+		prim, _ := fx.s.auditRow(fx.ctx, primID)
+		prim.HelperRuns = []AuditHelperRun{{
+			Check: "claims", State: "done", From: "aaaaaaa", To: "bbbbbbb",
+			Leads: []PanelLead{{ID: "claims.1", Title: "Real bug", Severity: "high", Path: "a.go", Line: 5, Problem: "p", Confirmed: true}},
+		}}
+		fx.s.endAudit(fx.ctx, prim, AuditFailed, "gateway failed", nil)
+		got, _ := fx.s.auditRow(fx.ctx, primID)
+		if got.Status != AuditFailed {
+			t.Fatalf("primary status = %q, want failed while :sonnet is still running on pending round", got.Status)
+		}
+		if n, _ := fx.s.panelConfirmed(fx.ctx, roundID); n != 1 {
+			t.Fatalf("panelConfirmed = %d, want 1 unanswered confirmed lead still available to the pending round", n)
 		}
 	})
 
