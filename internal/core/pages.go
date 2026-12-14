@@ -72,16 +72,18 @@ type Page struct {
 	// SessionID is the agent session that created the page; Prompt what
 	// its person typed last before (only for whoever may read the
 	// session's prompts).
-	SessionID *int64      `json:"session_id,omitempty"`
-	Prompt    *PagePrompt `json:"prompt,omitempty"`
+	SessionID   *int64       `json:"session_id,omitempty"`
+	Prompt      *PagePrompt  `json:"prompt,omitempty"`
+	HumanPrompt *HumanPrompt `json:"human_prompt,omitempty"`
 	// Notice says something about what the caller just did (WP-113): a
 	// decision page was made, though decisions belong in design notes.
 	Notice string `json:"notice,omitempty"`
 
-	reviewedBy  sql.NullInt64
-	storyBy     sql.NullInt64
-	storyBase   string
-	promptEvent sql.NullInt64
+	reviewedBy    sql.NullInt64
+	storyBy       sql.NullInt64
+	storyBase     string
+	promptEvent   sql.NullInt64
+	humanPromptID sql.NullInt64
 }
 
 // DecisionPageNotice is what creating a decision-category page tells the
@@ -97,7 +99,7 @@ const pageCols = `pg.id, pg.parent_id, pg.project_id, coalesce(p.key, ''), pg.ti
 	u.id, u.username, u.display_name, u.avatar_version,
 	(SELECT count(*) FROM pages c WHERE c.parent_id = pg.id), pg.created_at, pg.updated_at,
 	pg.number, pg.created_agent, pg.text_agent, tb.id, tb.username, tb.display_name, tb.avatar_version, pg.reviewed_by, pg.reviewed_at, pg.draft,
-	pg.story, pg.story_agent, pg.story_model, pg.story_by, pg.story_at, pg.story_base, %s, pg.session_id, pg.prompt_event, pg.reviewed_on_story`
+	pg.story, pg.story_agent, pg.story_model, pg.story_by, pg.story_at, pg.story_base, %s, pg.session_id, pg.prompt_event, pg.reviewed_on_story, pg.human_prompt_id`
 
 const pageFrom = ` FROM pages pg LEFT JOIN projects p ON p.id = pg.project_id LEFT JOIN users u ON u.id = pg.owner_id
 	LEFT JOIN users tb ON tb.id = pg.text_by`
@@ -119,7 +121,7 @@ func scanPage(sc interface{ Scan(...any) error }) (*Page, error) {
 	if err := sc.Scan(&pg.ID, &parent, &project, &pg.ProjectKey, &pg.Title, &pg.Body, &pg.Category, &pg.Position,
 		&uid, &uname, &dname, &av, &pg.ChildCount, &c, &u,
 		&number, &pg.CreatedAgent, &pg.TextAgent, &tid, &tname, &tdname, &tav, &pg.reviewedBy, &reviewedAt, &pg.Draft,
-		&pg.Story, &pg.StoryAgent, &pg.StoryModel, &pg.storyBy, &storyAt, &pg.storyBase, &body, &session, &pg.promptEvent, &pg.ReviewedOnStory); err != nil {
+		&pg.Story, &pg.StoryAgent, &pg.StoryModel, &pg.storyBy, &storyAt, &pg.storyBase, &body, &session, &pg.promptEvent, &pg.ReviewedOnStory, &pg.humanPromptID); err != nil {
 		return nil, err
 	}
 	pg.StoryAt, pg.SessionID = ptrTime(storyAt), ptrInt(session)
@@ -343,6 +345,9 @@ func (s *Service) GetPage(ctx context.Context, actor *Actor, id int64) (*Page, e
 	}
 	pg.ReviewedBy = s.userRefByID(ctx, q, pg.reviewedBy)
 	pg.StoryBy = s.userRefByID(ctx, q, pg.storyBy)
+	if pg.HumanPrompt, err = s.humanPromptFor(ctx, q, actor, pg.ProjectID, pg.humanPromptID); err != nil {
+		return nil, err
+	}
 	pg.Prompt = s.pagePrompt(ctx, actor, pg)
 	if pg.OtherCodes, err = s.otherCodes(ctx, pg); err != nil {
 		return nil, err
@@ -549,10 +554,16 @@ func (s *Service) CreatePage(ctx context.Context, actor *Actor, in PageInput) (*
 		if err != nil {
 			return err
 		}
+		var humanPrompt sql.NullInt64
+		if actor.AgentName() != "" {
+			if humanPrompt, err = s.activeHumanPrompt(ctx, t, actor); err != nil {
+				return err
+			}
+		}
 		res, err := t.ExecContext(ctx, `INSERT INTO pages(parent_id, project_id, owner_id, title, body, category, position, created_at, updated_at, updated_by,
-			created_agent, text_by, text_agent, draft, session_id, prompt_event, session_issue_id)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, nullInt(parentID), nullInt(projectID), nullUser(actor.ID()), title, body, cat, pos, now, now, nullUser(actor.ID()),
-			actor.AgentName(), nullUser(actor.ID()), actor.AgentName(), in.Draft, session, prompt, pageTask)
+			created_agent, text_by, text_agent, draft, session_id, prompt_event, session_issue_id, human_prompt_id)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, nullInt(parentID), nullInt(projectID), nullUser(actor.ID()), title, body, cat, pos, now, now, nullUser(actor.ID()),
+			actor.AgentName(), nullUser(actor.ID()), actor.AgentName(), in.Draft, session, prompt, pageTask, humanPrompt)
 		if err != nil {
 			return err
 		}
@@ -680,8 +691,14 @@ func (s *Service) UpdatePage(ctx context.Context, actor *Actor, id int64, in Pag
 			sets, args = append(sets, "body = ?"), append(args, *in.Body)
 		}
 		if (in.Title != nil && strings.TrimSpace(*in.Title) != pg.Title) || (in.Body != nil && *in.Body != pg.Body) {
-			sets = append(sets, "text_by = ?", "text_agent = ?", "reviewed_by = NULL", "reviewed_at = NULL", "reviewed_on_story = 0")
-			args = append(args, nullUser(actor.ID()), actor.AgentName())
+			var humanPrompt sql.NullInt64
+			if actor.AgentName() != "" {
+				if humanPrompt, err = s.activeHumanPrompt(ctx, t, actor); err != nil {
+					return err
+				}
+			}
+			sets = append(sets, "text_by = ?", "text_agent = ?", "reviewed_by = NULL", "reviewed_at = NULL", "reviewed_on_story = 0", "human_prompt_id = ?")
+			args = append(args, nullUser(actor.ID()), actor.AgentName(), humanPrompt)
 		}
 		if in.Story != nil {
 			ss, sa, notice, err := s.storySets(actor, pg, *in.Story, in.Body)
