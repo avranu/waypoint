@@ -509,14 +509,17 @@ var (
 	// captures fit/fdescribe (which must not follow ".", "$" or a word char, so
 	// a method call like model.fit(...) is not one). Capturing the token lets
 	// insideQuotes inspect the token's own start offset, not a preceding quote.
-	focusedJSRE     = lazyre.New(`(?:\b((?:it|test|describe)(?:\.concurrent)?\.only(?:\.each\s*(?:\(|` + "`" + `)|\s*\())|(?:^|[^\w.$])((?:fit|fdescribe))\s*\()`)
+	focusedJSRE     = lazyre.New(`(?:\b((?:it|test|describe)(?:\.concurrent)?\.only(?:\.(?:each|failing))*\s*(?:\(|` + "`" + `))|(?:^|[^\w.$])((?:fit|fdescribe)(?:\.each)?\s*(?:\(|` + "`" + `)))`)
 	focusedJSDeclRE = lazyre.New(`(?:\b(?:function|async|static|public|private|protected|override|abstract|get|set)\s*\*?|\*)\s*$`)
 	focusedPyRE     = lazyre.New(`@pytest\.mark\.only\b`)
 	// Language-scoped placeholders for code not written yet.
 	rsStubRE = lazyre.New(`\b(?:todo|unimplemented)!\s*\(`)
-	// commentedAssertRE: a comment whose body begins with an assertion call, i.e.
-	// an assertion that was commented out rather than prose that mentions one.
-	commentedAssertRE = lazyre.New(`^\s*(?://+|#+)\s*(?:assert\s*\(|assert\.\w+\s*\(|assert\s+[^#]*?(?:==|!=|<=|>=|\()|expect\(|t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(|require\.\w+\s*\(|(?:self\.)?(?:assertEqual|assertRaises)\s*\()`)
+	// commentedAssertRE matches the body of a comment (marker already removed, see
+	// commentBody) that begins with an assertion call, i.e. an assertion that was
+	// commented out rather than prose that mentions one. A Python-style
+	// "assert x == 1" needs a single operand followed by a comparison operator,
+	// so "assert that foo(bar) is covered" stays prose.
+	commentedAssertRE = lazyre.New(`^(?:assert\s*\(|assert\.\w+\s*\(|assert\s+[\w.\[\]'"]+(?:\([^()]*\))?\s*(?:==|!=|<=|>=|<|>)|expect\(|t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(|require\.\w+\s*\(|(?:self\.)?(?:assertEqual|assertRaises)\s*\()`)
 	// removedAssertRE: a removed line that was an assertion (testAssertionRE plus
 	// a Python assert statement).
 	removedAssertRE = lazyre.New(`^\s*assert\b`)
@@ -833,8 +836,8 @@ func scanDiffHygiene(diff string) []DeterministicFinding {
 
 		commentedCount := 0
 		if isTest {
-			if f, n := commentedOutAssertion(h); n > 0 {
-				commentedCount = n
+			if f, n, sub := commentedOutAssertion(h); n > 0 {
+				commentedCount = sub
 				if !add(f) {
 					return findings
 				}
@@ -905,8 +908,10 @@ func scanDiffHygiene(diff string) []DeterministicFinding {
 // commentedOutAssertion reports a hunk of a test file that removes an
 // assertion and adds one or more comments holding an assertion call: the check
 // was switched off, not replaced. Returns one finding at the first such comment
-// and the total count of commented-out assertion lines added in the hunk.
-func commentedOutAssertion(h diffHunk) (DeterministicFinding, int) {
+// and two counts of commented-out assertion lines added in the hunk: all of
+// them, and those whose uncommented form deleted_assertion would have counted
+// (testAssertionRE), the only ones that may offset removed lines there.
+func commentedOutAssertion(h diffHunk) (DeterministicFinding, int, int) {
 	removed := false
 	for _, r := range h.removed {
 		if isCommentOnly(h.path, r) {
@@ -919,12 +924,16 @@ func commentedOutAssertion(h diffHunk) (DeterministicFinding, int) {
 		}
 	}
 	if !removed {
-		return DeterministicFinding{}, 0
+		return DeterministicFinding{}, 0, 0
 	}
 	var first DeterministicFinding
-	count := 0
+	count, offset := 0, 0
 	for _, al := range h.added {
-		if commentedAssertRE.MatchString(al.text) {
+		body, ok := commentBody(al.path, al.text)
+		if ok && commentedAssertRE.MatchString(body) {
+			if testAssertionRE.MatchString(body) {
+				offset++
+			}
 			if count == 0 {
 				first = DeterministicFinding{
 					Check:   "diff_hygiene",
@@ -937,7 +946,22 @@ func commentedOutAssertion(h diffHunk) (DeterministicFinding, int) {
 			count++
 		}
 	}
-	return first, count
+	return first, count, offset
+}
+
+// commentBody returns the text of a comment-only line after its marker: "#" in
+// files where isHashCommentFile holds, "//" elsewhere. ok is false when the
+// line is not a comment in file's language.
+func commentBody(file, line string) (string, bool) {
+	t := strings.TrimSpace(line)
+	marker := "//"
+	if isHashCommentFile(file) {
+		marker = "#"
+	}
+	if !strings.HasPrefix(t, marker) {
+		return "", false
+	}
+	return strings.TrimSpace(strings.TrimLeft(t, marker[:1])), true
 }
 
 // silentErrorSwallows reports added lines of a non-test Python or Go file that
