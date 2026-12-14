@@ -605,19 +605,6 @@ const siblingPanelDeferWindow = 15 * time.Minute
 // json_type/json_array_length under every SQLite query plan (WP-2398).
 const jobHasPanelSQL = `CASE WHEN json_valid(j.input) THEN json_type(j.input, '$.helpers.panel') = 'array' AND json_array_length(j.input, '$.helpers.panel') > 0 ELSE 0 END`
 
-// hasRunningAuditForOwnerQ reports whether ownerID has any currently running
-// audit job, letting claimable and jobsAhead skip per-candidate sibling-panel
-// deferral checks in O(1) when no audit is running for the owner (WP-2398).
-func (s *Service) hasRunningAuditForOwnerQ(ctx context.Context, q queryer, ownerID int64) bool {
-	var running bool
-	if err := q.QueryRowContext(ctx, `SELECT EXISTS (
-		SELECT 1 FROM runner_jobs WHERE owner_id = ? AND kind = ? AND source = ? AND state = 'running' AND cancel_requested = 0
-	)`, ownerID, JobAudit, auditSource).Scan(&running); err != nil {
-		return true
-	}
-	return running
-}
-
 // roundPanelSiblingInDeferWindowQ reports whether another active,
 // non-cancelling reviewer audit of review round round currently has a running
 // job (excluding excludeJobID) with a non-empty Haiku panel attached that
@@ -638,34 +625,6 @@ func (s *Service) roundPanelSiblingInDeferWindowQ(ctx context.Context, q queryer
 			AND `+jobHasPanelSQL+`
 	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(round), auditID, excludeJobID, cutoff).Scan(&siblingRunning)
 	return siblingRunning, err
-}
-
-// roundPanelSiblingRunningPastWindowQ reports whether another active,
-// non-cancelling reviewer audit of auditID's review round currently has a
-// running panel job (excluding excludeJobID) regardless of start time. Used
-// only for observability logging when a sibling claims its full panel after
-// siblingPanelDeferWindow elapses (WP-2398).
-func (s *Service) roundPanelSiblingRunningPastWindowQ(ctx context.Context, q queryer, auditID, excludeJobID int64) bool {
-	var key string
-	if q.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, auditID).Scan(&key) != nil {
-		return false
-	}
-	round := roundOfKey(key)
-	if round == 0 {
-		return false
-	}
-	num := strconv.FormatInt(round, 10)
-	var siblingRunning bool
-	if q.QueryRowContext(ctx, `SELECT EXISTS (
-		SELECT 1 FROM code_audits a
-		JOIN runner_jobs j ON j.id = a.job_id
-		WHERE (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?) AND a.id != ? AND j.id != ?
-			AND a.status = 'running' AND j.state = 'running' AND j.cancel_requested = 0
-			AND `+jobHasPanelSQL+`
-	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(round), auditID, excludeJobID).Scan(&siblingRunning) != nil {
-		return false
-	}
-	return siblingRunning
 }
 
 // auditJobDeferredForSiblingPanelQ reports whether queued audit job jobID

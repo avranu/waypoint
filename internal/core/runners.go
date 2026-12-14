@@ -1066,12 +1066,8 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 		if err := rows.Err(); err != nil {
 			return nil, err
 		}
-		hasRunningAudit := false
-		if slices.ContainsFunc(pageCands, func(c cand) bool { return c.isAudit }) {
-			hasRunningAudit = s.hasRunningAuditForOwnerQ(ctx, s.db.R, r.Owner.ID)
-		}
 		for _, c := range pageCands {
-			if c.isAudit && hasRunningAudit && s.auditJobDeferredForSiblingPanelQ(ctx, s.db.R, c.id) {
+			if c.isAudit && s.auditJobDeferredForSiblingPanelQ(ctx, s.db.R, c.id) {
 				continue
 			}
 			ids = append(ids, c.id)
@@ -1311,9 +1307,6 @@ func (s *Service) applyPriorPanelQ(ctx context.Context, q queryer, jobID int64, 
 	}
 	prior := s.priorPanelQ(ctx, q, auditID)
 	if len(prior) == 0 {
-		if jobID != 0 && s.roundPanelSiblingRunningPastWindowQ(ctx, q, auditID, jobID) {
-			s.log.InfoContext(ctx, "sibling panel still running past defer window; claiming with full panel", "audit", auditID, "job", jobID)
-		}
 		if _, stale := h["prior"]; !stale {
 			return input
 		}

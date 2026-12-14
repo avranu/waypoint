@@ -466,15 +466,9 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 		return 0, err
 	}
 	_ = rows.Close()
-	if len(auditIDsAhead) > 0 {
-		if !s.hasRunningAuditForOwnerQ(ctx, s.db.R, j.OwnerID) {
-			ahead += len(auditIDsAhead)
-		} else {
-			for _, id := range auditIDsAhead {
-				if !s.auditJobDeferredForSiblingPanelQ(ctx, s.db.R, id) {
-					ahead++
-				}
-			}
+	for _, id := range auditIDsAhead {
+		if !s.auditJobDeferredForSiblingPanelQ(ctx, s.db.R, id) {
+			ahead++
 		}
 	}
 	return ahead, nil
