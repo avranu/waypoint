@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -362,9 +363,8 @@ func DetectAnomalies(s *Snapshot) {
 			fmt.Sprintf("%d", s.Problems.StalledCollectors))
 	}
 	if s.Problems.StalledJobs > 0 {
-		add("stalled_jobs", "operations", "high",
-			fmt.Sprintf("%d stalled background job(s)", s.Problems.StalledJobs),
-			fmt.Sprintf("%d", s.Problems.StalledJobs))
+		summary, value := stalledJobsText(s.Problems.StalledJobs)
+		add("stalled_jobs", "operations", "high", summary, value)
 	}
 	if s.Problems.FailingAITasks > 0 {
 		sev := "medium"
@@ -723,9 +723,13 @@ func StripServerWide(s *Snapshot) {
 			if isServerWideAnomalyCode(a.Code) {
 				continue
 			}
-			// If stalled_jobs only came from server-wide job_health entries, strip it too.
-			if a.Code == "stalled_jobs" && s.Problems.StalledJobs == 0 {
-				continue
+			if a.Code == "stalled_jobs" {
+				// Its count took in the server-wide job_health entries: drop it
+				// when only those were stalled, else restate the project's count.
+				if s.Problems.StalledJobs == 0 {
+					continue
+				}
+				a.Summary, a.Value = stalledJobsText(s.Problems.StalledJobs)
 			}
 			filtered = append(filtered, a)
 		}
@@ -737,8 +741,9 @@ func StripServerWide(s *Snapshot) {
 // and recomputes HasSignificantChange from what is left, so a non-admin viewer
 // never sees a significant change with nothing visible behind it. snap is the
 // run's snapshot after StripServerWide (nil when there is none): its remaining
-// errors count as significant, and a stalled_jobs anomaly is dropped when no
-// project-scoped stalled job is left, as StripServerWide does.
+// errors count as significant, and a stalled_jobs anomaly, as in
+// StripServerWide, is dropped when no project-scoped stalled job is left (or
+// there is no snapshot to count them) and otherwise restates the project's count.
 func StripServerWideDelta(d *Delta, snap *Snapshot) {
 	if d == nil {
 		return
@@ -747,7 +752,7 @@ func StripServerWideDelta(d *Delta, snap *Snapshot) {
 		if isServerWideAnomalyCode(code) {
 			return false
 		}
-		return code != "stalled_jobs" || snap == nil || snap.Problems.StalledJobs > 0
+		return code != "stalled_jobs" || (snap != nil && snap.Problems.StalledJobs > 0)
 	}
 	if len(d.Metrics) > 0 {
 		filtered := make([]MetricDelta, 0, len(d.Metrics))
@@ -761,9 +766,13 @@ func StripServerWideDelta(d *Delta, snap *Snapshot) {
 	if len(d.NewAnomalies) > 0 {
 		filtered := make([]Anomaly, 0, len(d.NewAnomalies))
 		for _, a := range d.NewAnomalies {
-			if keepAnomaly(a.Code) {
-				filtered = append(filtered, a)
+			if !keepAnomaly(a.Code) {
+				continue
 			}
+			if a.Code == "stalled_jobs" {
+				a.Summary, a.Value = stalledJobsText(snap.Problems.StalledJobs)
+			}
+			filtered = append(filtered, a)
 		}
 		d.NewAnomalies = filtered
 	}
@@ -780,6 +789,11 @@ func StripServerWideDelta(d *Delta, snap *Snapshot) {
 	d.HasSignificantChange = len(d.NewAnomalies) > 0 || len(d.ResolvedAnomalies) > 0 ||
 		(snap != nil && len(snap.Errors) > 0) ||
 		slices.ContainsFunc(d.Metrics, func(m MetricDelta) bool { return m.Significant })
+}
+
+// stalledJobsText is the stalled_jobs anomaly's summary and value for n jobs.
+func stalledJobsText(n int) (summary, value string) {
+	return fmt.Sprintf("%d stalled background job(s)", n), strconv.Itoa(n)
 }
 
 func isServerWideErrorSource(src string) bool {

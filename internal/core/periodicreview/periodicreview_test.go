@@ -3,6 +3,7 @@ package periodicreview
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -690,6 +691,13 @@ func TestStripServerWidePreservesProjectProblemsAndBaselineDelta(t *testing.T) {
 			t.Fatalf("server-wide anomaly %q leaked after StripServerWide: %+v", forbidden, baseline.Anomalies)
 		}
 	}
+	// The kept stalled_jobs anomaly states the project's count, not the
+	// server-wide total DetectAnomalies counted.
+	for _, a := range baseline.Anomalies {
+		if a.Code == "stalled_jobs" && (a.Summary != "2 stalled background job(s)" || a.Value != "2") {
+			t.Fatalf("stalled_jobs anomaly after StripServerWide = %+v, want the project's 2", a)
+		}
+	}
 
 	// Next day's project-scoped snapshot still has the same persistent stalled_jobs & stale babysits:
 	// ComputeDelta against the stripped baseline must NOT report stalled_jobs or stuck_sessions_or_babysits as [NEW]!
@@ -719,14 +727,25 @@ func TestStripServerWidePreservesProjectProblemsAndBaselineDelta(t *testing.T) {
 		HasBaseline: true,
 		NewAnomalies: []Anomaly{
 			{Code: "unacked_problems", Severity: "high"},
-			{Code: "stalled_jobs", Severity: "high"},
+			// Counted before the strip, with the server-wide stalled job.
+			{Code: "stalled_jobs", Severity: "high", Summary: "3 stalled background job(s)", Value: "3"},
 			{Code: "stuck_sessions_or_babysits", Severity: "medium"},
 		},
 		ResolvedAnomalies: []string{"stalled_collectors", "stalled_jobs", "stuck_sessions_or_babysits"},
 	}
-	StripServerWideDelta(&d, nil)
+	noSnap := d
+	noSnap.NewAnomalies = slices.Clone(d.NewAnomalies)
+	StripServerWideDelta(&d, &baseline)
 	if len(d.NewAnomalies) != 2 || d.NewAnomalies[0].Code != "stalled_jobs" || d.NewAnomalies[1].Code != "stuck_sessions_or_babysits" {
 		t.Fatalf("StripServerWideDelta NewAnomalies = %+v, want stalled_jobs & stuck_sessions_or_babysits", d.NewAnomalies)
+	}
+	if a := d.NewAnomalies[0]; a.Summary != "2 stalled background job(s)" || a.Value != "2" {
+		t.Fatalf("StripServerWideDelta kept the server-wide stalled_jobs count: %+v, want the project's 2", a)
+	}
+	// With no snapshot to count the project's stalled jobs, the anomaly goes.
+	StripServerWideDelta(&noSnap, nil)
+	if len(noSnap.NewAnomalies) != 1 || noSnap.NewAnomalies[0].Code != "stuck_sessions_or_babysits" {
+		t.Fatalf("StripServerWideDelta without a snapshot NewAnomalies = %+v, want only stuck_sessions_or_babysits", noSnap.NewAnomalies)
 	}
 	if len(d.ResolvedAnomalies) != 2 || d.ResolvedAnomalies[0] != "stalled_jobs" || d.ResolvedAnomalies[1] != "stuck_sessions_or_babysits" {
 		t.Fatalf("StripServerWideDelta ResolvedAnomalies = %+v, want stalled_jobs & stuck_sessions_or_babysits", d.ResolvedAnomalies)
