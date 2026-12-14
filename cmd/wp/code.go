@@ -91,7 +91,7 @@ func cmdCodeFind(c *cli, args []string) error {
 	fs, db := c.codeFlags()
 	mode := fs.String("mode", "auto", "read the query as `MODE`: auto, symbol, path, text")
 	budget := fs.Int("budget", codeindex.DefaultBudget, "answer size in `TOKENS`")
-	perFile := fs.Int("per-file", 3, "lines shown per file")
+	perFile := fs.Int("per-file", 0, "lines shown per file (default 25 for a symbol, 3 otherwise)")
 	files := fs.Int("files", 12, "files considered")
 	hideFlags(fs, "per-file", "files")
 	pos, err := c.parse(fs, args)

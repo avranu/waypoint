@@ -121,6 +121,11 @@ func TestOutlineHint(t *testing.T) {
 	if kind, text := bigReadFor("Bash", repo, "", 0, "sed -n '100,600p' x/merge.go | head"); kind != "big-sed" || !strings.Contains(text, "wp code show x/merge.go") {
 		t.Errorf("sed: %q %q", kind, text)
 	}
+	for _, cmd := range []string{`sed -n '100,600p' "x/merge.go"`, `sed -n '100,600p' -- x/merge.go`, `sed -n '100,600p' 'x/merge.go' > out.txt`} {
+		if kind, text := bigReadFor("Bash", repo, "", 0, cmd); kind != "big-sed" || !strings.Contains(text, "wp code show x/merge.go") {
+			t.Errorf("%s: %q %q", cmd, kind, text)
+		}
+	}
 	for _, p := range []string{filepath.Join(repo, "out.log"), filepath.Join(repo, "notes.txt"), filepath.Join(t.TempDir(), "a.go"), ""} {
 		if h := outlineHint(p, repo); h != "" {
 			t.Errorf("%s: %q", p, h)

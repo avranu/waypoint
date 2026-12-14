@@ -19,8 +19,8 @@ const (
 var (
 	// cat [-flags] FILE as a whole command: not piped on, not redirected.
 	reCatFile = lazyre.New("(?:^|[;&]\\s*)cat\\s+(?:-[A-Za-z]+\\s+)*([^\\s|;&<>$`\"'*?]+)\\s*(?:$|;|&&)")
-	// sed -n 'A,Bp' [FILE]; FILE is group 3 when it is a plain word.
-	reSedRange = lazyre.New(`\bsed\s+(?:-[A-Za-z]+\s+)*-n\s*['"]?(\d+),(\d+)p['"]?(?:\s+([^\s|;&<>$` + "`" + `"'*?]+))?`)
+	// sed -n 'A,Bp' [FILE]; FILE is group 3 (double-quoted), 4 (single-quoted) or 5 (plain word).
+	reSedRange = lazyre.New(`\bsed\s+(?:-[A-Za-z]+\s+)*-n\s*['"]?(\d+),(\d+)p['"]?(?:\s+(?:--\s+)?(?:"([^"$` + "`" + `]+)"|'([^']+)'|([^\s|;&<>$` + "`" + `"'*?]+)))?`)
 )
 
 // fileLines is the line count of path, exact up to bigReadSample bytes and an
@@ -89,8 +89,8 @@ func bigReadFor(tool, cwd, path string, limit int, cmd string) (kind, text strin
 			b, _ := strconv.Atoi(m[2])
 			if b-a+1 > bigSedLines {
 				file := ""
-				if m[3] != "" {
-					file = bigReadPath(m[3], cwd)
+				if f := m[3] + m[4] + m[5]; f != "" {
+					file = bigReadPath(f, cwd)
 				}
 				return "big-sed", bigReadNote(fmt.Sprintf("sed %d,%dp spans %d lines", a, b, b-a+1), file, cwd)
 			}

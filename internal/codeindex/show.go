@@ -499,20 +499,30 @@ func (ix *Index) callers(ctx context.Context, file string, s Symbol, perFile int
 				skip[l] = true
 			}
 		}
-		fh, err := ix.fileHit(c, []string{strings.ToLower(name)}, name, skip, perFile)
+		method := s.Parent != "" && narrow
+		want := perFile
+		if method {
+			want = 200 // the filter below drops bare calls: look past the top lines
+		}
+		fh, err := ix.fileHit(c, []string{strings.ToLower(name)}, name, skip, want)
 		if err != nil || len(fh.Hits) == 0 {
 			continue
 		}
-		if s.Parent != "" && narrow {
+		if method {
 			kept := fh.Hits[:0]
 			for _, h := range fh.Hits {
 				if strings.Contains(h.Text, "."+name) {
 					kept = append(kept, h)
 				}
 			}
-			if fh.Hits = kept; len(kept) == 0 {
+			if len(kept) == 0 {
 				continue
 			}
+			if len(kept) > perFile {
+				fh.More += len(kept) - perFile
+				kept = kept[:perFile]
+			}
+			fh.Hits = kept
 		}
 		out = append(out, fh)
 		if len(out) >= 15 {

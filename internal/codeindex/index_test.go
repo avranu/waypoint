@@ -668,3 +668,66 @@ func TestFindSymbolUsesAndTrim(t *testing.T) {
 		t.Errorf("lines should be trimmed before files are dropped (%d files, %d trimmed):\n%s", len(res.Files), trimmed, res.Render())
 	}
 }
+
+func TestFitKeepsDefinitionsAndTrimsUses(t *testing.T) {
+	mk := func(path string, def bool, n int) FileHit {
+		f := FileHit{Path: path, Lang: "go", Lines: 100}
+		for i := 1; i <= n; i++ {
+			h := LineHit{Line: i, Text: "x := thing + " + strings.Repeat("y", 20)}
+			if def {
+				h.Def = "func"
+			}
+			f.Hits = append(f.Hits, h)
+		}
+		return f
+	}
+	// A file of only definitions is the longest: the uses file is still trimmed line by line.
+	res := &FindResult{Query: "thing", Mode: ModeSymbol, Files: []FileHit{mk("defs.go", true, 25), mk("use.go", false, 25)}}
+	full := Tokens(res.Render())
+	fit(res, full-40)
+	if len(res.Files) != 2 || len(res.Files[0].Hits) != 25 || len(res.Files[1].Hits) >= 25 || res.Files[1].More == 0 {
+		t.Errorf("uses file should be trimmed, not dropped:\n%s", res.Render())
+	}
+	// The last file trimmed down keeps its definition even when uses come first.
+	one := FileHit{Path: "a.go", Hits: []LineHit{{Line: 2, Text: "use"}, {Line: 3, Text: "use"}, {Line: 20, Text: "const thing = 1", Def: "const"}}}
+	res = &FindResult{Query: "thing", Mode: ModeSymbol, Files: []FileHit{one}}
+	fit(res, Tokens(res.Render())-3)
+	last := res.Files[0].Hits
+	if len(last) == 0 || last[len(last)-1].Def == "" || res.Files[0].More == 0 {
+		t.Errorf("definition cut before a use: %+v", res.Files[0])
+	}
+}
+
+func TestFindSymbolLongLineAndManyDefinitionFiles(t *testing.T) {
+	r := newRepo(t)
+	r.write("p/def.go", "package p\n\nconst longName = 5\n")
+	r.write("p/long.go", "package p\n\nvar s = \""+strings.Repeat("a", 700)+" longName\"\n")
+	for i := range 30 {
+		r.write(fmt.Sprintf("q/d%d.go", i), fmt.Sprintf("package q\n\nfunc Handler%d() {}\n", i))
+	}
+	r.write("q/caller.go", "package q\n\nfunc c() { Handler7() }\n")
+	r.commit("x", 1)
+	ix := r.open()
+	update(t, ix)
+	ctx := context.Background()
+	res, err := ix.Find(ctx, "longName", FindOptions{Mode: ModeSymbol, Budget: 100000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var long *FileHit
+	for i, f := range res.Files {
+		if f.Path == "p/long.go" {
+			long = &res.Files[i]
+		}
+	}
+	if long == nil || long.More != 1 {
+		t.Errorf("a line too long to show is still counted:\n%s", res.Render())
+	}
+	res, err = ix.Find(ctx, "Handler7", FindOptions{Mode: ModeSymbol, Files: 2, Budget: 100000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := res.Render(); !strings.Contains(out, "q/caller.go") {
+		t.Errorf("uses are listed beside many definition files:\n%s", out)
+	}
+}

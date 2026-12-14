@@ -368,8 +368,13 @@ func pickLinesNeed(lines, terms []string, ident string, skip map[int]bool, perFi
 	}
 	var all []sl
 	lowIdent := strings.ToLower(ident)
+	tooLong := 0 // naming lines too long to show, still counted as left out
 	for i, l := range lines {
-		if len(l) > 600 || skip[i+1] {
+		if skip[i+1] {
+			continue
+		}
+		long := len(l) > 600
+		if long && (ident == "" || len(l) > 64<<10) { // minified or generated: not worth scanning
 			continue
 		}
 		low := strings.ToLower(l)
@@ -400,6 +405,10 @@ func pickLinesNeed(lines, terms []string, ident string, skip map[int]bool, perFi
 		if matched < need {
 			continue
 		}
+		if long {
+			tooLong++
+			continue
+		}
 		t := strings.TrimSpace(l)
 		if defLikeRE.MatchString(t) {
 			score += 1
@@ -410,7 +419,7 @@ func pickLinesNeed(lines, terms []string, ident string, skip map[int]bool, perFi
 		all = append(all, sl{i + 1, score})
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].score > all[j].score })
-	total := len(all)
+	total := len(all) + tooLong
 	if len(all) > perFile {
 		all = all[:perFile]
 	}
@@ -773,7 +782,7 @@ func (ix *Index) findSymbol(ctx context.Context, q string, o FindOptions) (*Find
 	sort.SliceStable(order, func(i, j int) bool { return order[i].score > order[j].score })
 	terms := queryTerms(name)
 	var uses []cand
-	if len(order) < o.Files*2 {
+	{
 		cs, err := ix.ftsFiles(ctx, terms, name, 60)
 		if err != nil {
 			return nil, err
@@ -822,7 +831,10 @@ func (ix *Index) findSymbol(ctx context.Context, q string, o FindOptions) (*Find
 		for _, h := range fh.Hits {
 			skip[h.Line] = true
 		}
-		for _, sh := range g.syms { // the doc comment is already in the definition's text
+		for i, sh := range g.syms { // the doc comment is already in the definition's text
+			if i >= o.PerFile {
+				break
+			}
 			for l := sh.Symbol.Start; l < sh.Symbol.Decl; l++ {
 				skip[l] = true
 			}
@@ -843,7 +855,7 @@ func (ix *Index) findSymbol(ctx context.Context, q string, o FindOptions) (*Find
 		if err != nil {
 			return nil, err
 		}
-		if len(fh.Hits) == 0 {
+		if len(fh.Hits) == 0 && fh.More == 0 {
 			res.Total--
 			continue
 		}
@@ -861,26 +873,19 @@ func Tokens(s string) int { return (len(s) + 3) / 4 }
 // then trims the last file; whatever is cut is counted in More.
 func fit(res *FindResult, budget int) {
 	for Tokens(res.Render()) > budget {
-		best := -1
+		best, cut := -1, -1
 		for i, f := range res.Files {
-			if len(f.Hits) > 3 && (best < 0 || len(f.Hits) > len(res.Files[best].Hits)) {
-				best = i
+			if len(f.Hits) <= 3 || (best >= 0 && len(f.Hits) <= len(res.Files[best].Hits)) {
+				continue
+			}
+			if k := lastUse(f.Hits); k >= 0 { // a file of only definitions has nothing to trim
+				best, cut = i, k
 			}
 		}
 		if best < 0 {
 			break
 		}
 		f := &res.Files[best]
-		cut := -1
-		for k := len(f.Hits) - 1; k >= 0; k-- {
-			if f.Hits[k].Def == "" {
-				cut = k
-				break
-			}
-		}
-		if cut < 0 {
-			break
-		}
 		f.Hits = append(f.Hits[:cut], f.Hits[cut+1:]...)
 		f.More++
 	}
@@ -895,7 +900,12 @@ func fit(res *FindResult, budget int) {
 			continue
 		}
 		if n == 1 && len(res.Files[0].Hits) > 1 {
-			res.Files[0].Hits = res.Files[0].Hits[:len(res.Files[0].Hits)-1]
+			h := res.Files[0].Hits
+			k := lastUse(h)
+			if k < 0 {
+				k = len(h) - 1
+			}
+			res.Files[0].Hits = append(h[:k], h[k+1:]...)
 			res.Files[0].More++
 			continue
 		}
@@ -905,6 +915,16 @@ func fit(res *FindResult, budget int) {
 		}
 		return
 	}
+}
+
+// lastUse is the index of the last hit that is not a definition, or -1.
+func lastUse(hits []LineHit) int {
+	for k := len(hits) - 1; k >= 0; k-- {
+		if hits[k].Def == "" {
+			return k
+		}
+	}
+	return -1
 }
 
 // Render is the plain-text digest.
