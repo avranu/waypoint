@@ -52,11 +52,16 @@ const (
 	gatewayTasksInFlightCeiling = 32
 
 	// GatewayRunStallMax is how long a gateway task may stay in status
-	// "running" with zero progress (no token growth, model change, or status
-	// change) before being considered stalled (WP-2362). Set to 90m so slow
-	// single-turn models that report tokens only at attempt end (typically
-	// 20-60m) are never cut off falsely, while multi-hour zombies are bounded.
-	GatewayRunStallMax = 90 * time.Minute
+	// "running" with no progress Waypoint can see (no token change, model
+	// change, or status change) before it is treated as stalled (WP-2362).
+	// The gateway counts a task's tokens only as an attempt ends, so a
+	// healthy attempt shows none for as long as it runs; the gateway itself
+	// ends an agent that stalls (OpenLLMs ADR 0079) and every task at
+	// gatewayTaskRunMax. So no shorter bound can tell a slow attempt from a
+	// wedged one: only a task still running past the gateway's own cap, plus
+	// gatewayRunCapGrace for its clock and ours, is one it failed to end.
+	GatewayRunStallMax = gatewayTaskRunMax*time.Second + gatewayRunCapGrace
+	gatewayRunCapGrace = 15 * time.Minute
 
 	// gatewayPollStaleAfter is how long a running gateway job may go without
 	// a successful status poll once a task exists before its slot is treated
@@ -1210,7 +1215,7 @@ func (s *Service) gatewayView(ctx context.Context, j *gatewayJob, t *gatewayTask
 }
 
 // noteGatewayProgress keeps how a task goes as its runner just heard it:
-// its status, its tokens and when progress last happened (token growth,
+// its status, its tokens and when progress last happened (token change,
 // entering running from queued/empty, or served_by model change so queue time
 // and model failovers align with the runner's stall clock, Audit #4380.4,
 // #4380.6). Bookkeeping only: a failed write loses one look.
@@ -1220,13 +1225,16 @@ func (s *Service) noteGatewayProgress(ctx context.Context, v *GatewayTaskView) {
 	}
 	now := s.nowMS()
 	in, out := int64(v.InputTokens), int64(v.OutputTokens)
+	// Any change in the tokens is progress, a drop included: a new attempt
+	// on the same model starts its own count, and becomes the baseline
+	// (c10138, as the runner's stall clock does).
 	if _, err := s.db.W.ExecContext(ctx, `UPDATE gateway_tasks SET status = ?, polled_at = ?,
 		grew_at = CASE
-			WHEN ? + ? > input_tokens + output_tokens
+			WHEN ? + ? != input_tokens + output_tokens
 			  OR (? = 'running' AND status != 'running')
 			  OR (? != '' AND served_by != '' AND ? != served_by)
 			THEN ? ELSE grew_at END,
-		input_tokens = max(input_tokens, ?), output_tokens = max(output_tokens, ?) WHERE task_id = ?`,
+		input_tokens = ?, output_tokens = ? WHERE task_id = ?`,
 		v.Status, now, in, out, v.Status, v.Model, v.Model, now, in, out, v.ID); err != nil {
 		s.log.WarnContext(ctx, "gateway audit: note the task's progress", "task", v.ID, "err", err)
 	}

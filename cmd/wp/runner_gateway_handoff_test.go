@@ -749,7 +749,7 @@ func TestSendTimeoutOverridesDefaultClient(t *testing.T) {
 }
 
 // Audit 4380.18: resuming a checkpointed gateway job restores RunningProgressAt,
-// LastTokens, and LastModel so a runner restart does not reset the 90m stall timer.
+// LastTokens, and LastModel so a runner restart does not reset the stall timer.
 func TestGatewayCheckpointPreservesRunningStallClock(t *testing.T) {
 	quickGatewayPolls(t)
 	base := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
@@ -759,10 +759,11 @@ func TestGatewayCheckpointPreservesRunningStallClock(t *testing.T) {
 
 	work := t.TempDir()
 	p := newTestProc(t)
-	// Checkpoint was saved 70m after progress; resume at t=80m, then advance 15m -> 95m >= 90m stall cap!
+	// Resume 10m short of the stall max since the checkpoint's progress;
+	// the first poll, 15m on, is past it.
 	p.now = func() time.Time {
 		_, asked, _ := relay.counts()
-		return base.Add(80*time.Minute + time.Duration(asked)*15*time.Minute)
+		return base.Add(gatewayRunStallMax - 10*time.Minute + time.Duration(asked)*15*time.Minute)
 	}
 	inRaw, _ := json.Marshal(agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: 1200})
 	cp := gatewayCheckpoint{

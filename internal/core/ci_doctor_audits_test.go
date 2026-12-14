@@ -569,7 +569,7 @@ func TestCIDoctorGatewayAuditsAndAutoRecovery(t *testing.T) {
 	now := ae.clockNow()
 	// Create 4 gateway audits:
 	//  1. wedged queued at gateway for 30m (recoverable)
-	//  2. wedged running with no progress for 110m (recoverable)
+	//  2. wedged running with no progress past the gateway's own run cap (recoverable)
 	//  3. healthy running for 45m with fresh poll (must NOT be recovered)
 	//  4. waiting in runner_jobs queue behind them
 	for range 4 {
@@ -594,7 +594,7 @@ func TestCIDoctorGatewayAuditsAndAutoRecovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'running', created_at = ?, polled_at = ?, grew_at = 0 WHERE task_id = ?`,
-		now.Add(-110*time.Minute).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), v2.ID); err != nil {
+		now.Add(-gatewayServerRunStallRecover-5*time.Minute).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), v2.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'running', created_at = ?, polled_at = ?, grew_at = 0 WHERE task_id = ?`,

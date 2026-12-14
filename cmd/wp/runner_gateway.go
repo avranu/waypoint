@@ -64,9 +64,10 @@ var gatewayPollEvery = 10 * time.Second
 // (WP-2362).
 // gatewayDefaultQueueMax enforces a hard queued bound (matching
 // core.GatewayQueueMax) even if an older server leaves GatewayQueueMax unset.
-// gatewayRunStallMax bounds a running task with zero progress (no token growth
-// or model change) past 90m while preserving slow single-turn models that only
-// report tokens at attempt end.
+// gatewayRunStallMax bounds a running task with no visible progress (no token
+// change or model change) at the gateway's own run cap plus grace: the
+// gateway reports tokens only as an attempt ends, so only a task it failed to
+// end at its cap is known to be wedged (core.GatewayRunStallMax).
 var (
 	gatewayPollMaxMisses       = 60
 	gatewayPollMinMisses       = 3
@@ -335,8 +336,9 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 		misses := newGatewayMissTracker(p.clock(), gatewayPollEvery)
 		// Always bound how long a task may wait in the gateway's queue
 		// (GatewayQueueMax, falling back to gatewayDefaultQueueMax, WP-2101,
-		// WP-2362) and bound running tasks with zero progress past
-		// gatewayRunStallMax so wedged tasks cancel promptly.
+		// WP-2362). A running task is bounded by the gateway's own run cap;
+		// one still running with no visible progress past it is wedged and
+		// cancelled (gatewayRunStallMax).
 		queueMax := time.Duration(in.GatewayQueueMax) * time.Second
 		if queueMax <= 0 {
 			queueMax = gatewayDefaultQueueMax
@@ -444,14 +446,12 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 				queuedSince = time.Time{}
 				curTokens := view.InputTokens + view.OutputTokens
 				modelChanged := view.Model != "" && view.Model != lastModel
-				if runningProgressAt.IsZero() || curTokens > lastTokens || modelChanged {
+				// Any change in the tokens is progress: growth, or a drop as
+				// a new attempt on the same model starts its own count
+				// (c10127, c10138). Each attempt is the new baseline.
+				if runningProgressAt.IsZero() || curTokens != lastTokens || modelChanged {
 					runningProgressAt = now
-					// A new model or attempt reports its own usage, which can
-					// start below the last one's peak: baseline on it, so its
-					// growth counts as progress (c10127).
-					if curTokens > lastTokens || modelChanged {
-						lastTokens = curTokens
-					}
+					lastTokens = curTokens
 					if view.Model != "" {
 						lastModel = view.Model
 					}
