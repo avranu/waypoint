@@ -2337,6 +2337,69 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 		}
 	})
 
+	t.Run("footprint audit falls back where an audit of other-family code would, gateway failing or not", func(t *testing.T) {
+		// The runner can't take the gateway's job, so the gateway never
+		// fails the pass. A PR audit of non-Claude code falls back to
+		// claude/sonnet here (main's WP-2101 fallback); a footprint check
+		// keeps no family away, so it does the same with no waiver to earn
+		// (review c10251). A Claude-authored PR audit doesn't (audit 4475.15).
+		for _, tc := range []struct {
+			name     string
+			purpose  string
+			author   string
+			fallback bool
+		}{
+			{"footprint of Claude's code", AuditFootprint, "claude-opus-5-5", true},
+			{"PR audit of other-family code", "", "gpt-5", true},
+			{"PR audit of Claude's code", "", "claude-opus-5-5", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ae, box := setup(t, "cursor", "claude")
+				features, _ := json.Marshal([]string{FeatureConfine, FeatureAudit})
+				if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE runners SET features = ? WHERE id = ?`, string(features), box.ID); err != nil {
+					t.Fatal(err)
+				}
+				ae.runnerSeen(box, true)
+				a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+					Project:     ae.p.Key,
+					purpose:     tc.purpose,
+					authorModel: tc.author,
+					weakest:     reviewFloorBar,
+					prContext:   "scope check",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !tc.fallback {
+					ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
+					ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
+					noMoreJobs(ae, box)
+					if got := ae.audit(a.ID); slices.Contains(got.Models, "claude/sonnet") {
+						t.Fatalf("models=%v attempts=%+v, want no claude/sonnet fallback", got.Models, got.Attempts)
+					}
+					return
+				}
+				local := nextLocalJob(ae, box)
+				ae.finish(local.ID, "done", map[string]any{"answer": "In scope.", "structured": map[string]any{"summary": "In scope.", "findings": []any{}}}, "")
+				got := ae.audit(a.ID)
+				if got.Status != AuditDone || got.Model != "claude/sonnet" {
+					t.Fatalf("audit = %s model=%q attempts=%+v, want done claude/sonnet", got.Status, got.Model, got.Attempts)
+				}
+				if !slices.ContainsFunc(got.Attempts, func(x AuditAttempt) bool {
+					return x.Model == "gateway/audit" && x.Outcome == "unavailable" && x.Job == 0 && x.FellBackTo == "claude/sonnet"
+				}) {
+					t.Fatalf("the fallback should follow the gateway's untaken job, got %+v", got.Attempts)
+				}
+				noted := slices.ContainsFunc(got.Attempts, func(x AuditAttempt) bool {
+					return strings.Contains(x.Error, "same-family exclusion waived on footprint check")
+				})
+				if noted != (tc.purpose == AuditFootprint) {
+					t.Fatalf("footprint note on the attempts = %v, want %v: %+v", noted, tc.purpose == AuditFootprint, got.Attempts)
+				}
+			})
+		}
+	})
+
 	t.Run("Claude-authored PR audit enforces same-family on retry 0 then waives on retry 1", func(t *testing.T) {
 		ae, box := setup(t, "cursor", "claude")
 		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
@@ -2561,7 +2624,9 @@ func TestAuditFamilyWaiver(t *testing.T) {
 		{"review", CodeAudit{Purpose: AuditReview, Retries: 1, Attempts: busy1}, false, true, ""},
 		{"stage review", CodeAudit{Purpose: AuditStageReview, requestKey: "stage-review:4:1", Retries: 1, Attempts: busy1}, false, true, ""},
 		{"objective", CodeAudit{Purpose: AuditObjective, Retries: 1, Attempts: busy1}, false, true, ""},
-		{"footprint", CodeAudit{Purpose: AuditFootprint}, false, false, waiverFootprint},
+		// A footprint check needs no waiver: authorFamilyExclude keeps no
+		// family away from it (TestAuthorFamilyExclude). Its retries earn none.
+		{"footprint", CodeAudit{Purpose: AuditFootprint, Retries: 1, Attempts: busy1}, false, true, ""},
 		{"footprint above Sonnet's bar", CodeAudit{Purpose: AuditFootprint, Weakest: "claude-opus-5-5", Retries: 1, Attempts: busy1}, false, true, ""},
 		{"no model at the bar", CodeAudit{Purpose: AuditFootprint}, true, true, waiverNoModelAtBar},
 		// no_model_at_bar is main's waiver, for whatever settleAuditMode's
@@ -2573,6 +2638,33 @@ func TestAuditFamilyWaiver(t *testing.T) {
 	} {
 		if got := auditFamilyWaiver(&tc.a, tc.noBar, tc.gatewayOut); got != tc.want {
 			t.Errorf("%s: auditFamilyWaiver = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// authorFamilyExclude is the one family rule the gateway's exclude list and
+// the local fallback read: a footprint check at a bar claude/sonnet meets
+// keeps no family away, so its fallback needs no waiver and no failed
+// gateway pass to earn one (review c10251); anything else keeps
+// auditFamilyExclude's.
+func TestAuthorFamilyExclude(t *testing.T) {
+	const author = "claude-opus-5-5"
+	for _, tc := range []struct {
+		name        string
+		a           CodeAudit
+		keepsClaude bool
+	}{
+		{"PR audit", CodeAudit{authorModel: author}, true},
+		{"footprint", CodeAudit{Purpose: AuditFootprint, authorModel: author}, false},
+		{"footprint above Sonnet's bar", CodeAudit{Purpose: AuditFootprint, authorModel: author, Weakest: author}, true},
+		{"stage review", CodeAudit{Purpose: AuditStageReview, authorModel: author}, true},
+	} {
+		got := authorFamilyExclude(&tc.a)
+		if keeps := gatewayExcludes(got, "claude/sonnet"); keeps != tc.keepsClaude {
+			t.Errorf("%s: authorFamilyExclude = %v, keeps claude/sonnet out %v, want %v", tc.name, got, keeps, tc.keepsClaude)
+		}
+		if !tc.keepsClaude && len(got) != 0 {
+			t.Errorf("%s: authorFamilyExclude = %v, want none", tc.name, got)
 		}
 	}
 }

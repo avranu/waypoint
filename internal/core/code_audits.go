@@ -1119,10 +1119,15 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 	}
 	repo := &stepRepo{Forge: f, Repo: a.Repo}
 	ran := false
-	// gatewayOut: the gateway passed this audit over on this pass (it
-	// refused the model, or met it busy or out of allowance just before).
-	// A runner that can't take the gateway's job isn't the gateway's doing.
-	gatewayOut := false
+	// gatewayPassedOver: gatewaySkip passed the gateway over on this pass (it
+	// refused the model, or met it busy or out of allowance just before),
+	// which is this pass's gateway failing the audit for auditFamilyWaiver.
+	// It is the only way the gateway fails in here: a gateway job that is
+	// queued returns, and settleAuditMode judges its failure; one no runner
+	// can take isn't the gateway's doing (audit 4475.15). The built-in
+	// chain, the only one with the fallback, has the gateway last, so the
+	// skip and the fallback below are always in the same call.
+	gatewayPassedOver := false
 	for a.Slot < len(a.chain) {
 		m := a.chain[a.Slot]
 		if m.CLI != GatewayCLI && s.roundHasSiblingModelAudit(ctx, a, auditModelName(m)) {
@@ -1161,7 +1166,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: outcome, Error: excerpt(why, 300), At: s.nowMS()})
 				a.Slot++
 				ran = ran || outcome != "unavailable"
-				gatewayOut = true
+				gatewayPassedOver = true
 				continue
 			}
 			var exclude []string
@@ -1186,9 +1191,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				}
 				in.GatewayTargetFamily = a.targetFamily
 			} else {
-				if !footprintFamilyExempt(a) {
-					exclude = slices.Clone(auditFamilyExclude(a.Weakest, a.authorModel))
-				}
+				exclude = slices.Clone(authorFamilyExclude(a))
 				if a.Purpose == "" && a.Weakest != trustedAuditBar && m.Model == gatewayAuditModel {
 					peer := s.prAuditPeerState(ctx, a)
 					if peer.deferWait {
@@ -1311,7 +1314,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		s.failAudit(ctx, a, "no model of the chain could be started: its chain names none left to try")
 		return
 	}
-	if s.tryLocalAuditFallback(ctx, a, repo, auditFamilyWaiver(a, false, gatewayOut)) {
+	if s.tryLocalAuditFallback(ctx, a, repo, auditFamilyWaiver(a, false, gatewayPassedOver)) {
 		return
 	}
 	last := a.Attempts[len(a.Attempts)-1].Error
@@ -1645,8 +1648,9 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 
 // familyWaiver is why an audit's local claude/sonnet fallback may run
 // though the audit keeps its author's family away from the code
-// (auditFamilyExclude): one of the waivers below, "" for none. It is noted
-// on the attempt the fallback follows.
+// (authorFamilyExclude): one of the waivers below, "" for none. Both are
+// earned by this pass's gateway failing the audit. It is noted on the
+// attempt the fallback follows.
 type familyWaiver string
 
 const (
@@ -1656,15 +1660,15 @@ const (
 	// waiverCrossFamily: the gateway's cross-family models were out on
 	// every pass of the chain (crossFamilyRetriesFailed).
 	waiverCrossFamily familyWaiver = "cross-family retries failed"
-	// waiverFootprint: a footprint check (footprintFamilyExempt).
-	waiverFootprint familyWaiver = "footprint check"
 )
 
 // auditFamilyWaiver is the one place that decides whether a's local
 // claude/sonnet fallback is let past its author's family exclusion, and
 // why. Every caller that offers the fallback asks it, so the gateway's
 // queue bound, the fallback after a gateway job fails and the fallback
-// after the gateway is passed over all agree. noBar: this pass's gateway
+// after the gateway is passed over all agree. An audit that keeps no
+// family away (authorFamilyExclude: a footprint check, or an author
+// outside Claude's family) needs no waiver at all. noBar: this pass's gateway
 // had no model at a's bar (settleAuditMode's guards: not a review round's
 // key, a bar claude/sonnet meets). That waiver is main's, and takes any
 // purpose those guards let through, stage reviews and objective judges
@@ -1679,8 +1683,6 @@ func auditFamilyWaiver(a *CodeAudit, noBar, gatewayOut bool) familyWaiver {
 	switch {
 	case noBar:
 		return waiverNoModelAtBar
-	case footprintFamilyExempt(a):
-		return waiverFootprint
 	case gatewayOut && crossFamilyRetriesFailed(a):
 		return waiverCrossFamily
 	}
@@ -1719,12 +1721,23 @@ func isGatewayAttempt(x AuditAttempt) bool {
 	return x.Model == GatewayCLI || strings.HasPrefix(x.Model, GatewayCLI+"/")
 }
 
+// authorFamilyExclude is the gateway globs that keep a's author's family away
+// from its code: auditFamilyExclude's, and none for a footprint check
+// (footprintFamilyExempt). It is the one family rule: the gateway's exclude
+// list (advanceAuditNow) and the local fallback (localAuditFallbackAllowed)
+// both read it, so a footprint check falls back to claude/sonnet wherever an
+// audit of code outside Claude's family would, with no waiver to earn.
+func authorFamilyExclude(a *CodeAudit) []string {
+	if footprintFamilyExempt(a) {
+		return nil
+	}
+	return auditFamilyExclude(a.Weakest, a.authorModel)
+}
+
 // footprintFamilyExempt says whether a doesn't keep its author's family away
 // at all: a footprint check (it compares the change's scope with its task
 // rather than reviewing the author's code adversarially), at a bar
-// claude/sonnet meets so the local fallback doesn't lower it. It is the one
-// footprint rule: the gateway's exclude list (advanceAuditNow) and the local
-// fallback (auditFamilyWaiver) both read it.
+// claude/sonnet meets so the local fallback doesn't lower it.
 func footprintFamilyExempt(a *CodeAudit) bool {
 	return a.Purpose == AuditFootprint && sonnetMeetsBar(a.Weakest)
 }
@@ -1799,9 +1812,9 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 // no admin replaced and which doesn't name claude/sonnet already, never for a
 // council-targeted family audit (Audit #2838.5), no sibling review-round audit
 // already running claude/sonnet, only when Claude's family may audit the code
-// (auditFamilyExclude: not a Claude session's, below the high-stakes bar)
-// unless waiver lets it past that (auditFamilyWaiver decides it, for every
-// caller), not already covered by a paired first-head audit, and only with a
+// (authorFamilyExclude: not a Claude session's, below the high-stakes bar, or
+// a footprint check) unless waiver lets it past that (auditFamilyWaiver
+// decides it, for every caller), not already covered by a paired first-head audit, and only with a
 // runner online that would take the job. repo is a's, nil to read it.
 func (s *Service) localAuditFallbackAllowed(ctx context.Context, a *CodeAudit, repo *stepRepo, waiver familyWaiver) bool {
 	n := len(a.chain)
@@ -1816,7 +1829,7 @@ func (s *Service) localAuditFallbackAllowed(ctx context.Context, a *CodeAudit, r
 		s.log.InfoContext(ctx, "skipping duplicate local audit fallback: sibling review-round audit already runs model", "audit", a.ID, "model", fallbackName)
 		return false
 	}
-	if waiver == "" && gatewayExcludes(auditFamilyExclude(a.Weakest, a.authorModel), fallbackName) {
+	if waiver == "" && gatewayExcludes(authorFamilyExclude(a), fallbackName) {
 		return false
 	}
 	if a.Purpose == "" {
@@ -1851,19 +1864,24 @@ func (s *Service) localAuditFallbackAllowed(ctx context.Context, a *CodeAudit, r
 // tryLocalAuditFallback adds claude/sonnet to the end of a's chain and
 // queues it, when the gateway's failure just ended the chain and
 // localAuditFallbackAllowed allows, so Waypoint still audits the change rather
-// than failing or skipping it. waiver is auditFamilyWaiver's for this pass:
-// when it lets claude/sonnet past the author's family exclusion, that is
-// noted on the attempt the fallback follows.
+// than failing or skipping it. waiver is auditFamilyWaiver's for this pass.
+// When claude/sonnet is the author's family, what let it run anyway (the
+// waiver, or a footprint check's exemption) is noted on the attempt the
+// fallback follows.
 func (s *Service) tryLocalAuditFallback(ctx context.Context, a *CodeAudit, repo *stepRepo, waiver familyWaiver) bool {
 	if len(a.Attempts) == 0 || !s.localAuditFallbackAllowed(ctx, a, repo, waiver) {
 		return false
 	}
 	name := auditModelName(claudeSonnetAuditModel)
-	waivedFamily := waiver != "" && gatewayExcludes(auditFamilyExclude(a.Weakest, a.authorModel), name)
+	why := string(waiver)
+	if why == "" && footprintFamilyExempt(a) {
+		why = "footprint check"
+	}
+	waivedFamily := why != "" && gatewayExcludes(auditFamilyExclude(a.Weakest, a.authorModel), name)
 	last := &a.Attempts[len(a.Attempts)-1]
 	last.FellBackTo = name
 	if waivedFamily {
-		note := fmt.Sprintf("same-family exclusion waived on %s", waiver)
+		note := "same-family exclusion waived on " + why
 		if last.Error != "" {
 			last.Error += " (" + note + ")"
 		} else {
@@ -1873,7 +1891,7 @@ func (s *Service) tryLocalAuditFallback(ctx context.Context, a *CodeAudit, repo 
 	slot := len(a.chain)
 	a.chain = append(a.chain, claudeSonnetAuditModel)
 	a.Models = append(a.Models, name)
-	s.log.InfoContext(ctx, "gateway audit failed; falling back to a local model", "audit", a.ID, "fallback", name, "family_waiver", waivedFamily, "waiver_reason", string(waiver), "purpose", a.Purpose)
+	s.log.InfoContext(ctx, "gateway audit failed; falling back to a local model", "audit", a.ID, "fallback", name, "family_waiver", waivedFamily, "waiver_reason", why, "purpose", a.Purpose)
 	s.requeueAudit(ctx, a, slot, a.Retries, nil)
 	return true
 }
