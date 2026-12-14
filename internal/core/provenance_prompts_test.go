@@ -185,11 +185,20 @@ func TestHumanPromptCarryoverEndToEndAndPrivacy(t *testing.T) {
 	}
 	restricted := *member
 	restricted.TokenID, restricted.Permissions = 9, PermissionSet{PermIssuesRead: true, PermDesignRead: true, PermPagesRead: true}
+	// An admin reads another person's prompt only as themselves: their
+	// agents are held to the editors' rule (4434.1).
+	otherAdmin := e.user("dana", true)
+	if d, err := e.s.GetIssue(e.ctx, otherAdmin, iss.Key); err != nil || d.HumanPrompt == nil || d.HumanPrompt.Text != wantVerbatim {
+		t.Fatalf("another admin acting as themselves: HumanPrompt = %+v (err=%v), want the text", d.HumanPrompt, err)
+	}
 	for name, who := range map[string]*Actor{
-		"viewer":                 viewer,
-		"editor's agent":         agentActor(member, "anthropic/claude"),
-		"editor's agent session": {User: member.User, Session: res.Session},
-		"token without sessions": &restricted,
+		"viewer":                        viewer,
+		"editor's agent":                agentActor(member, "anthropic/claude"),
+		"editor's agent session":        {User: member.User, Session: res.Session},
+		"token without sessions":        &restricted,
+		"another admin's agent":         agentActor(otherAdmin, "anthropic/claude"),
+		"another admin's agent session": {User: otherAdmin.User, Session: res.Session},
+		"another admin's agent shell":   {User: otherAdmin.User, AgentEnv: "claude"},
 	} {
 		hidden := func(what string, hp *HumanPrompt) {
 			t.Helper()

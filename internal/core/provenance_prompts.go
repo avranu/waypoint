@@ -434,13 +434,18 @@ func (s *Service) humanPromptFor(ctx context.Context, q queryer, actor *Actor, p
 // pasted secrets or context unrelated to the item; reading the item is not
 // enough (WP-2352). The text is shown to:
 //   - the person who typed it, and their own tokens and agents;
-//   - admins;
-//   - people (not agents, not a coding agent's shell) with editor role or
-//     better in the item's project: those who can release its safety hold,
-//     so they can check the item against the exact words (4327.3).
+//   - to anyone else only acting as themselves (not an agent, not a coding
+//     agent's shell, session or automation, whosever account it runs on,
+//     an admin's included: what an agent reads lands in its context, 4434.1):
+//     admins, and people with editor role or better in the item's project,
+//     those who can release its safety hold, so they can check the item
+//     against the exact words (4327.3).
 //
 // Restricted tokens also need sessions.read, as session prompts do.
-// Viewers, other people's agents and nil actors get it hidden. The safety
+// Viewers, other people's agents and nil actors get it hidden. Every reader
+// of a verified prompt's text on an item goes through this (humanPromptFor,
+// humanPromptsForBatch); the page's asking prompt keeps its narrower rule
+// (pagePromptReader). The safety
 // screen reads the text through humanPromptByID, not through this.
 type promptVisibility struct {
 	s         *Service
@@ -459,10 +464,13 @@ func (v *promptVisibility) sees(ctx context.Context, author int64) (bool, error)
 	if author != 0 && a.User.ID == author {
 		return true, nil
 	}
+	if !a.ActsAsPerson() {
+		return false, nil
+	}
 	if a.IsAdmin() {
 		return true, nil
 	}
-	if !a.ActsAsPerson() || v.projectID == nil {
+	if v.projectID == nil {
 		return false, nil
 	}
 	if !v.roleDone {
