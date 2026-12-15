@@ -120,6 +120,33 @@ func TestE2EServerShTeardown(t *testing.T) {
 			t.Fatalf("server.sh stop did not kill pid %d", srv.Process.Pid)
 		}
 	})
+
+	t.Run("server.sh stop doesn't wait for a zombie", func(t *testing.T) {
+		dir := t.TempDir()
+		// Not waited for until the end: a zombie, as a server is whose PID 1
+		// doesn't reap.
+		srv := exec.Command("sleep", "60") // #nosec G204 -- fixed test command
+		if err := srv.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = srv.Process.Kill()
+			_ = srv.Wait()
+		})
+		if err := os.WriteFile(filepath.Join(dir, "pid"), []byte(strconv.Itoa(srv.Process.Pid)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stopCmd := exec.Command(serverSh, "stop") // #nosec G204 -- repo script under test
+		stopCmd.Env = []string{"PATH=" + os.Getenv("PATH"), "DIR=" + dir}
+		begun := time.Now()
+		if out, err := stopCmd.CombinedOutput(); err != nil {
+			t.Fatalf("server.sh stop: %v\n%s", err, out)
+		}
+		// Taken for running, it costs the whole 15s wait and 3s after the KILL.
+		if took := time.Since(begun); took > 10*time.Second {
+			t.Errorf("server.sh stop took %s over a server that had ended", took)
+		}
+	})
 }
 
 // fakeE2E lays out a copy of e2e/run.sh and e2e/server.sh beside stand-ins for

@@ -1,19 +1,26 @@
 #!/bin/bash
 set -euo pipefail
 : "${DIR:?}"
+# running PID: it runs and isn't a zombie. The server outlives the server.sh
+# that started it, so where PID 1 doesn't reap (a container without an init) it
+# stays a zombie once it ends, which kill -0 takes for running.
+running() {
+  local stat
+  stat=$(ps -o stat= -p "$1" 2>/dev/null) && [[ $stat != Z* ]]
+}
 stop() {
   if [ -f "$DIR/pid" ]; then
     local pid
     pid=$(cat "$DIR/pid")
     kill "$pid" 2>/dev/null || true
     for _ in $(seq 1 150); do
-      kill -0 "$pid" 2>/dev/null || break
+      running "$pid" || break
       sleep 0.1
     done
-    if kill -0 "$pid" 2>/dev/null; then
+    if running "$pid"; then
       kill -9 "$pid" 2>/dev/null || true
       for _ in $(seq 1 30); do
-        kill -0 "$pid" 2>/dev/null || break
+        running "$pid" || break
         sleep 0.1
       done
     fi

@@ -37,13 +37,11 @@ below() {
     }'
 }
 # shellcheck disable=SC2329
-# alive PID...: those of PID... still running. kill -0 is enough: bash reaps
-# its own children as they end, and init reaps the rest.
+# alive PID...: those of PID... still running. Not by kill -0, which a zombie
+# answers: one that moved to a PID 1 that doesn't reap (a container without an
+# init) stays a zombie. ps fails when none of them is left.
 alive() {
-  local pid
-  for pid; do
-    if kill -0 "$pid" 2>/dev/null; then echo "$pid"; fi
-  done
+  { ps -o pid= -o stat= -p "$*" || true; } | awk '$2 !~ /^Z/ { print $1 }'
 }
 # shellcheck disable=SC2329
 # stop_tree GRACE: TERM everything below this shell, wait up to GRACE seconds
