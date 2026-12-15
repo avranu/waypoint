@@ -470,3 +470,87 @@ func TestGolangciLintRealFlagsAndUntrackedNewFromRev(t *testing.T) {
 		t.Errorf("expected pre-existing oldUnused before --new-from-rev=%s to be filtered out, got:\n%s", base, got)
 	}
 }
+
+// Real refs are accepted by the WP_TEST_BASE allowlist and reach golangci-lint
+// as --new-from-rev=<ref> (WP-2423); a regression that dropped '/', '~', '^' or
+// '@' from the allowlist would refuse them.
+func TestWaypointTestScriptAcceptsRealBaseRefs(t *testing.T) {
+	script := requireWaypointTestScript(t)
+	for _, base := range []string{"origin/main", "HEAD~1", "HEAD^", "feature/x-1.2+3", "deadbeef1234"} {
+		list := filepath.Join(t.TempDir(), "changed")
+		if err := os.WriteFile(list, []byte("internal/cilint/cilint.go\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		env, traceFile := stubLintEnv(t, true, "WP_TEST_CHANGED="+list, "WP_TEST_BASE="+base)
+		cmd := exec.Command("sh", script)
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("%q: want accepted, got %v: %s", base, err, out)
+			continue
+		}
+		gcl := filterLines(readTraceLines(t, traceFile), "golangci-lint ")
+		if len(gcl) != 1 || !strings.Contains(gcl[0], "--new-from-rev="+base+" ") {
+			t.Errorf("%q: want --new-from-rev=%s, got %q", base, base, gcl)
+		}
+	}
+	for _, base := range []string{"a'b", "a&b", "a|b", "a>b", "a*b", `a\b`, "a=b", "$HOME", "hé"} {
+		list := filepath.Join(t.TempDir(), "changed")
+		if err := os.WriteFile(list, []byte("internal/cilint/cilint.go\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sh", script)
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "WP_TEST_CHANGED=" + list, "WP_TEST_BASE=" + base, "HOME=" + t.TempDir()}
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "WP_TEST_BASE has unsafe characters") {
+			t.Errorf("%q: want a refusal, got %v: %s", base, err, out)
+		}
+	}
+}
+
+// The make variables that narrow the lint ignore the environment, and the
+// bounds take make command-line overrides.
+func TestMakefileGolintEnvAndOverrides(t *testing.T) {
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(t *testing.T, extraEnv []string, args ...string) []string {
+		t.Helper()
+		env, traceFile := stubLintEnv(t, true, extraEnv...)
+		cmd := exec.Command("make", append([]string{"golint"}, args...)...)
+		cmd.Dir = repoRoot
+		cmd.Env = env
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("make golint %v: %v\n%s", args, err, out)
+		}
+		return readTraceLines(t, traceFile)
+	}
+
+	t.Run("stale environment does not skip vet or scope lint", func(t *testing.T) {
+		lines := run(t, []string{"GOLINT_SKIP_VET=1", "GOLANGCI_FLAGS=--new-from-rev=HEAD"})
+		if len(filterLines(lines, "go vet ")) != 1 {
+			t.Errorf("env GOLINT_SKIP_VET must not skip go vet, got %q", lines)
+		}
+		if gcl := filterLines(lines, "golangci-lint "); len(gcl) != 1 || strings.Contains(gcl[0], "--new-from-rev") {
+			t.Errorf("env GOLANGCI_FLAGS must not scope the lint, got %q", gcl)
+		}
+	})
+
+	t.Run("command line skips vet and still runs gofmt", func(t *testing.T) {
+		lines := run(t, nil, "GOLINT_SKIP_VET=1")
+		if len(filterLines(lines, "go vet ")) != 0 {
+			t.Errorf("GOLINT_SKIP_VET=1 must skip go vet, got %q", lines)
+		}
+		if len(filterLines(lines, "gofmt ")) != 1 {
+			t.Errorf("gofmt must still run, got %q", lines)
+		}
+	})
+
+	t.Run("concurrency and memory limit overrides reach golangci-lint", func(t *testing.T) {
+		lines := run(t, nil, "GOLANGCI_CONCURRENCY=4", "GOLANGCI_MEMLIMIT=1GiB")
+		gcl := filterLines(lines, "golangci-lint ")
+		if len(gcl) != 1 || !strings.Contains(gcl[0], "--concurrency=4") || !strings.Contains(gcl[0], "GOMEMLIMIT=1GiB") {
+			t.Errorf("want --concurrency=4 and GOMEMLIMIT=1GiB, got %q", gcl)
+		}
+	})
+}

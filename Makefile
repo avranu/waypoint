@@ -41,12 +41,21 @@ WEBDEPS = { [ -x node_modules/.bin/tsc ] || npm ci --no-audit --no-fund; }
 # 1.52M major page faults vs GOMEMLIMIT=2GiB 1.81 GB avg / 3.10 GB Max RSS /
 # 30 major faults; WP-2423). Unslotted callers (e.g. GitHub CI) run unthrottled.
 # --allow-parallel-runners avoids lock failures across concurrent worktrees (WP-2117).
+# The 2 is a fixed default for the default 200% slot quota; it does not follow
+# WAYPOINT_SLOT_CPU, so set GOLANGCI_CONCURRENCY to match when that is changed.
+# An exported GOMEMLIMIT wins over GOLANGCI_MEMLIMIT (empty disables it).
 SLOT ?= $(shell echo ",$$WAYPOINT_SLOTS_HELD" | grep -q ",tests=" || { wp slot -h >/dev/null 2>&1 && echo wp slot run tests --; })
 SLOTTED := $(or $(SLOT),$(WAYPOINT_SLOTS_HELD))
 GOLANGCI_CONCURRENCY ?= $(if $(SLOTTED),2,)
 GOLANGCI_MEMLIMIT ?= $(if $(SLOTTED),2GiB,)
-GOLANGCI_FLAGS ?=
-GOLINT_SKIP_VET ?=
+# These two narrow what golint checks, so only a make command line (as
+# .waypoint/test passes them) sets them; a stale value exported in a shell or
+# CI environment must not skip vet or scope the lint unnoticed.
+# GOLANGCI_FLAGS=--new-from-rev=BASE reports only issues on changed lines:
+# findings a change causes on lines it left alone (an unused helper after its
+# last caller is removed) show up in CI's full lint, not in wp test.
+GOLANGCI_FLAGS :=
+GOLINT_SKIP_VET :=
 GOLANGCI_RUN = $(GOTOOLS) $(if $(GOLANGCI_MEMLIMIT),GOMEMLIMIT="$${GOMEMLIMIT-$(GOLANGCI_MEMLIMIT)}") $(SLOT) golangci-lint run --allow-parallel-runners $(if $(GOLANGCI_CONCURRENCY),--concurrency=$(GOLANGCI_CONCURRENCY)) $(GOLANGCI_FLAGS)
 
 TESTSUM ?= $(if $(SLOT),$(shell wp testsum -h >/dev/null 2>&1 && echo wp testsum -- || echo '$(SLOT)'))
