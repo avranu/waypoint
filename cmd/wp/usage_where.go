@@ -917,9 +917,9 @@ type whNotKnown struct {
 	Notes         []string       `json:"notes"`
 	LaunchByDir   string         `json:"launch_kind_basis"`
 	UnreadableCnt int            `json:"unreadable_count"`
-	// AssumedPrices are the models in the window with no known price, left out
+	// UnpricedModels are the models in the window with no known price, left out
 	// of dollar totals (matching the server's priceBook).
-	AssumedPrices []string `json:"models_priced_by_assumption,omitempty"`
+	UnpricedModels []string `json:"unpriced_models,omitempty"`
 }
 
 type whReport struct {
@@ -1209,9 +1209,9 @@ func (sc *whScan) report(top int) *whReport {
 		},
 	}
 	for m := range assumed {
-		r.NotKnown.AssumedPrices = append(r.NotKnown.AssumedPrices, m)
+		r.NotKnown.UnpricedModels = append(r.NotKnown.UnpricedModels, m)
 	}
-	sort.Strings(r.NotKnown.AssumedPrices)
+	sort.Strings(r.NotKnown.UnpricedModels)
 	return r
 }
 

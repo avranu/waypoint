@@ -1,14 +1,19 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"math"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/db"
 )
 
 func TestBurnPriceForTopModels(t *testing.T) {
-	for _, model := range []string{"fable", "claude-fable-5-2", "claude-fable-5-2-20261101", "mythos", "claude-mythos-5-2"} {
+	for _, model := range []string{"fable", "claude-fable-5-2", "claude-fable-5-2-20261101", "anthropic/claude-fable-5-2", "mythos", "claude-mythos-5-2"} {
 		p, known := burnPriceKnown(nil, model)
 		if !known || p.Input != 8 || p.Output != 40 || p.CacheWrite5m != 10 || p.CacheWrite1h != 16 || p.CacheRead != 0.2 {
 			t.Errorf("burnPriceKnown(nil, %q) = %+v (known=%v), want Fable 5.2 price (8/40/10/16/0.2)", model, p, known)
@@ -32,23 +37,42 @@ func TestBurnPriceForTopModels(t *testing.T) {
 	if p, known := burnPriceKnown(nil, "claude-sonnet-5-5"); !known || p.Output != 10 || p.CacheRead != 0.1 {
 		t.Errorf("sonnet fallback: %+v (known=%v), want output=10 cache_read=0.1", p, known)
 	}
-	if p, known := burnPriceKnown(nil, "gemini-5-flash"); !known || p.Output != 2.5 || p.CacheRead != 0.03 {
-		t.Errorf("gemini flash family fallback: %+v (known=%v)", p, known)
+	if p, known := burnPriceKnown(nil, "claude/haiku"); !known || p.Model != "claude-haiku-5-5" || p.Output != 0.5 {
+		t.Errorf("haiku alias fallback: %+v (known=%v)", p, known)
 	}
-	// Unknown and non-Claude/non-Gemini models must remain unpriced ($0), never
-	// defaulting to Fable or falsely matching Gemini "flash".
-	for _, model := range []string{"some-future-model", "deepseek-v4.1-flash", "opencode/deepseek-v4.1-flash", "llama-4-scout-high", ""} {
+	// Unknown and unseeded versioned models must remain unpriced ($0), matching
+	// core.priceBook.find: never defaulting to Fable, never matching another
+	// generation's row, and never matching Gemini "flash".
+	for _, model := range []string{
+		"some-future-model",
+		"deepseek-v4.1-flash",
+		"opencode/deepseek-v4.1-flash",
+		"llama-4-scout-high",
+		"claude-3-5-haiku-20241022",
+		"claude-opus-6",
+		"claude-haiku-5-1",
+		"",
+	} {
 		if p, known := burnPriceKnown(nil, model); known || p != (burnPrice{}) {
 			t.Errorf("burnPriceKnown(nil, %q) = %+v (known=%v), want zero unpriced", model, p, known)
 		}
 	}
-	table := []burnPrice{{Model: "claude-fable-5", Input: 1, Output: 2}, {Model: "claude-fable-5-2", Input: 3, Output: 4}}
-	if p := burnPriceFor(table, "claude-fable-5-2-20261101"); p.Input != 3 {
-		t.Errorf("a fetched row wins by longest prefix: %+v", p)
+	// Mixed-case table rows, empty Model entries, and zero-priced overrides.
+	table := []burnPrice{
+		{Model: "", Input: 99, Output: 99},
+		{Model: "Claude-Fable-5", Input: 1, Output: 2},
+		{Model: "Claude-Fable-5-2", Input: 3, Output: 4},
+		{Model: "claude-opus-5-5", Input: 0, Output: 0},
 	}
-	for _, f := range burnFallbackFamily {
-		if p := burnFallbackByID(f.ID); p.Input == 0 && p.Output == 0 {
-			t.Errorf("burnFallbackFamily %+v references missing fallback id %q", f, f.ID)
+	if p, known := burnPriceKnown(table, "claude-fable-5-2-20261101"); !known || p.Input != 3 {
+		t.Errorf("mixed-case fetched row wins by longest prefix: %+v (known=%v)", p, known)
+	}
+	if _, known := burnPriceKnown(table, "claude-opus-5-5"); known {
+		t.Error("zero-priced table override must mark model unpriced")
+	}
+	for alias, id := range burnFallbackAliases {
+		if p := burnFallbackByID(id); p.Input == 0 && p.Output == 0 {
+			t.Errorf("burnFallbackAliases[%q] references missing fallback id %q", alias, id)
 		}
 	}
 }
@@ -73,25 +97,98 @@ func TestGuardUnusualModelUnknown(t *testing.T) {
 	if guardUnusualModel("claude-sonnet-5-5", []string{"some-future-model"}, nil) {
 		t.Error("a model cannot be proven dearer than a usual model whose price is unknown")
 	}
+	if guardUnusualModel("claude-fable-5-2", []string{"claude-opus-5-5", "some-future-model"}, nil) {
+		t.Error("mixed usual list containing an unknown model must return false")
+	}
 	table := []burnPrice{{Model: "some-future", Output: 99}}
 	if !guardUnusualModel("some-future-model", usual, table) {
 		t.Error("a fetched price above the usual models makes it unusual")
 	}
 }
 
-// The fallback rows agree with the rows the server seeds under the same id
-// (migrations 0026_usage.sql and 0308_claude_model_prices.sql), so a price
-// does not depend on the fetch.
+// Every row seeded in model_prices (0026_usage.sql, 0226_antigravity_model_prices.sql,
+// 0308_claude_model_prices.sql) must agree with burnFallbackPrices across all
+// five rate columns so offline CLI pricing never drifts from the server seed.
 func TestBurnFallbackMatchesSeed(t *testing.T) {
-	if p := burnPriceFor(nil, "claude-fable-5"); p.CacheRead != 1 {
-		t.Errorf("claude-fable-5 cache read %v, seeded at 1", p.CacheRead)
+	ctx := context.Background()
+	d, err := db.OpenFresh(ctx, filepath.Join(t.TempDir(), "seed.db"))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if p := burnPriceFor(nil, "claude-fable-5-2"); p.Input != 8 || p.Output != 40 || p.CacheWrite5m != 10 || p.CacheWrite1h != 16 || p.CacheRead != 0.2 {
-		t.Errorf("claude-fable-5-2 = %+v, seeded at 8/40/10/16/0.2", p)
+	defer d.Close()
+
+	rows, err := d.R.QueryContext(ctx, `SELECT model, input, output, cache_write_5m, cache_write_1h, cache_read FROM model_prices ORDER BY model`)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if p := burnPriceFor(nil, "claude-sonnet-5-5"); p.CacheRead != 0.1 {
-		t.Errorf("claude-sonnet-5-5 cache read %v, seeded at 0.1", p.CacheRead)
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var want burnPrice
+		if err := rows.Scan(&want.Model, &want.Input, &want.Output, &want.CacheWrite5m, &want.CacheWrite1h, &want.CacheRead); err != nil {
+			t.Fatal(err)
+		}
+		count++
+		got, known := burnPriceKnown(nil, want.Model)
+		if !known {
+			t.Errorf("seeded model %q is unpriced in burnFallbackPrices", want.Model)
+			continue
+		}
+		if got.Input != want.Input || got.Output != want.Output || got.CacheWrite5m != want.CacheWrite5m || got.CacheWrite1h != want.CacheWrite1h || got.CacheRead != want.CacheRead {
+			t.Errorf("seeded model %q: fallback=%+v, seed=%+v", want.Model, got, want)
+		}
 	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if count < 20 {
+		t.Fatalf("expected >= 20 seeded model_prices rows, got %d", count)
+	}
+}
+
+func TestLongContextMultiplierBoundaryAndBuckets(t *testing.T) {
+	cases := []struct {
+		model string
+		ctx   int64
+		want  float64
+	}{
+		{"claude-haiku-5-5", 100_000, 1},
+		{"claude-haiku-5-5", 100_001, 5},
+		{"CLAUDE-HAIKU-5-5-20261001", 100_001, 5},
+		{"anthropic/claude-haiku-5-5", 100_001, 5},
+		{"  anthropic/CLAUDE-HAIKU-5-5  ", 100_001, 5},
+		{"claude-haiku-5-5", 99_999, 1},
+		{"claude-sonnet-5-5", 150_000, 1},
+		{"claude-fable-5-2", 180_000, 1},
+		{"claude-opus-5-5", 160_000, 1},
+	}
+	for _, tc := range cases {
+		if got := longContextMultiplier(tc.model, tc.ctx); got != tc.want {
+			t.Errorf("longContextMultiplier(%q, %d) = %v, want %v", tc.model, tc.ctx, got, tc.want)
+		}
+	}
+	// Verify all 5 token buckets (input, output, 5m cache write, 1h cache write,
+	// cache read) scale by 5x at ctx = 100,001 and stay 1x at ctx = 100,000,
+	// including through the short "haiku" alias (resolved p.Model == "claude-haiku-5-5").
+	p := burnPriceFor(nil, "haiku")
+	in1, out1, cw5_1, cw1_1, cr1 := p.costParts("haiku", 100, 200, 300, 400, 99_200) // ctx = 100,000 -> 1x
+	in5, out5, cw5_5, cw1_5, cr5 := p.costParts("haiku", 100, 200, 300, 400, 99_201) // ctx = 100,001 -> 5x
+	check := func(name string, got, want float64) {
+		t.Helper()
+		if math.Abs(got-want) > 1e-12 {
+			t.Errorf("%s = %.12f, want %.12f", name, got, want)
+		}
+	}
+	check("in 1x", in1, 100*0.1/1e6)
+	check("out 1x", out1, 200*0.5/1e6)
+	check("cw5 1x", cw5_1, 300*0.125/1e6)
+	check("cw1 1x", cw1_1, 400*0.2/1e6)
+	check("cr 1x", cr1, 99_200*0.01/1e6)
+	check("in 5x", in5, 5*100*0.1/1e6)
+	check("out 5x", out5, 5*200*0.5/1e6)
+	check("cw5 5x", cw5_5, 5*300*0.125/1e6)
+	check("cw1 5x", cw1_5, 5*400*0.2/1e6)
+	check("cr 5x", cr5, 5*99_201*0.01/1e6)
 }
 
 func TestBurnUnknownModelDoesNotTriggerFalseAlert(t *testing.T) {
@@ -118,40 +215,71 @@ func TestBurnAndWhereHaikuLongContextAndVerifiedRates(t *testing.T) {
 	root := t.TempDir()
 	main := filepath.Join(root, "proj", "rates.jsonl")
 	writeBurnFile(t, main,
-		// Haiku 5.5 at ctx = 100,000 (standard 1x rate):
-		// (10*0.1 + 1000*0.5 + 99990*0.01) / 1e6 = 0.0015009
-		burnLine("h1", "claude-haiku-5-5", t0, 10, 1000, 99_990, 0, 0),
-		// Haiku 5.5 at ctx = 101,807 (>100k -> 5x rate, exact local cost-state call):
+		// Haiku 5.5 with 5m cache write at ctx = 100,000 (standard 1x rate, cw5 = 0.125):
+		// (10*0.1 + 1000*0.5 + 1000*0.125 + 98990*0.01) / 1e6 = 0.0016159
+		burnLine("h1", "claude-haiku-5-5", t0, 10, 1000, 98_990, 1000, 0),
+		// Haiku 5.5 with 5m cache write at ctx = 100,001 (>100k -> 5x rate, cw5 = 0.625):
+		// 5 * (10*0.1 + 1000*0.5 + 2000*0.125 + 97991*0.01) / 1e6 = 5 * 0.00173091 = 0.00865455
+		burnLine("h2", "claude-haiku-5-5", t0.Add(30*time.Second), 10, 1000, 97_991, 2000, 0),
+		// Haiku 5.5 with 1h cache write at ctx = 101,807 (>100k -> 5x rate):
 		// 5 * (2*0.1 + 5402*0.5 + 5646*0.2 + 96159*0.01) / 1e6 = 5 * 0.00479199 = 0.02395995
-		burnLine("h2", "claude-haiku-5-5", t0.Add(time.Minute), 2, 5402, 96_159, 0, 5646),
-		// Sonnet 5.5 exact local cost-state vector -> $0.1577294
+		burnLine("h3", "claude-haiku-5-5", t0.Add(time.Minute), 2, 5402, 96_159, 0, 5646),
+		// Sonnet 5.5 verified cost-state vector -> $0.1577294
 		burnLine("s1", "claude-sonnet-5-5", t0.Add(2*time.Minute), 10, 2122, 123_414, 0, 31_037),
 		// Fable 5.2: (100*8 + 1000*40 + 5000*10 + 10000*16 + 100000*0.2) / 1e6 = 0.2708
 		burnLine("f1", "claude-fable-5-2", t0.Add(3*time.Minute), 100, 1000, 100_000, 5000, 10_000),
 	)
-	wantTotal := 0.0015009 + 0.02395995 + 0.1577294 + 0.2708
+	wantHaiku := 0.0016159 + 0.00865455 + 0.02395995
+	wantTotal := wantHaiku + 0.1577294 + 0.2708
 	tree := newBurnTree()
 	tree.update(burnFiles(main), nil)
 	if got := tree.totals().Cost; math.Abs(got-wantTotal) > 1e-8 {
 		t.Fatalf("burnTree cost = %.8f, want %.8f", got, wantTotal)
 	}
 
-	// Verify wp report usage (whRun) applies the exact same rates and Haiku >100k 5x tier.
+	// Verify Antigravity PLANNER_RESPONSE path also applies Haiku >100k 5x tier.
+	agyFile := filepath.Join(root, "proj", "agy-haiku.jsonl")
+	writeBurnFile(t, agyFile,
+		// ctx = 100 + 100_000 = 100,100 (>100k -> 5x):
+		// 5 * (100*0.1 + 1000*0.5 + 100000*0.01) / 1e6 = 5 * 0.00151 = 0.00755
+		`{"step_index":1,"type":"PLANNER_RESPONSE","model":"claude-haiku-5-5","created_at":"2026-12-15T08:00:00Z","input_tokens":100,"output_tokens":1000,"cache_read_tokens":100000}`+"\n",
+	)
+	agyTree := newBurnTree()
+	agyTree.update(burnFiles(agyFile), nil)
+	if got := agyTree.totals().Cost; math.Abs(got-0.00755) > 1e-8 {
+		t.Fatalf("agy burnTree haiku >100k cost = %.8f, want 0.00755", got)
+	}
+
+	// Verify wp report usage (whRun) applies the exact same rates, Haiku >100k 5x tier,
+	// and reports unpriced models under JSON key unpriced_models at $0.
 	dir := t.TempDir()
 	whWrite(t, filepath.Join(dir, "projects", "-work-proj", "rates.jsonl"),
-		burnLine("h1", "claude-haiku-5-5", t0, 10, 1000, 99_990, 0, 0)+
-			burnLine("h2", "claude-haiku-5-5", t0.Add(time.Minute), 2, 5402, 96_159, 0, 5646)+
+		burnLine("h1", "claude-haiku-5-5", t0, 10, 1000, 98_990, 1000, 0)+
+			burnLine("h2", "claude-haiku-5-5", t0.Add(30*time.Second), 10, 1000, 97_991, 2000, 0)+
+			burnLine("h3", "claude-haiku-5-5", t0.Add(time.Minute), 2, 5402, 96_159, 0, 5646)+
 			burnLine("s1", "claude-sonnet-5-5", t0.Add(2*time.Minute), 10, 2122, 123_414, 0, 31_037)+
-			burnLine("f1", "claude-fable-5-2", t0.Add(3*time.Minute), 100, 1000, 100_000, 5000, 10_000),
+			burnLine("f1", "claude-fable-5-2", t0.Add(3*time.Minute), 100, 1000, 100_000, 5000, 10_000)+
+			burnLine("u1", "acme-unknown-1", t0.Add(4*time.Minute), 1000, 1000, 10_000, 0, 0),
 	)
 	rep, _ := whRun(t, dir, "--since=2026-12-15T00:00:00Z", "--until=2026-12-16T00:00:00Z")
 	if math.Abs(rep.Cost-wantTotal) > 1e-8 {
 		t.Fatalf("whRun Cost = %.8f, want %.8f (models=%+v)", rep.Cost, wantTotal, rep.Models)
 	}
+	rawJSON, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawJSON), `"unpriced_models":["acme-unknown-1"]`) {
+		t.Errorf("JSON must emit unpriced_models, got %s", rawJSON)
+	}
+	if strings.Contains(string(rawJSON), `"models_priced_by_assumption"`) {
+		t.Errorf("JSON must not emit misleading models_priced_by_assumption key: %s", rawJSON)
+	}
 	wantByModel := map[string]float64{
-		"claude-haiku-5-5":  0.0015009 + 0.02395995,
+		"claude-haiku-5-5":  wantHaiku,
 		"claude-sonnet-5-5": 0.1577294,
 		"claude-fable-5-2":  0.2708,
+		"acme-unknown-1":    0,
 	}
 	for _, row := range rep.Models {
 		want, ok := wantByModel[row.Model]

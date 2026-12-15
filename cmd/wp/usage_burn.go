@@ -28,9 +28,10 @@ type burnPrice struct {
 	CacheRead    float64 `json:"cache_read"`
 }
 
-// burnFallbackPrices are used when the server's table was never fetched.
-// Values agree with the seeded rows in model_prices (0026_usage.sql,
-// 0226_antigravity_model_prices.sql, 0308_claude_model_prices.sql).
+// burnFallbackPrices are used when a model has no prefix match in the server's
+// price table (or when the table has not been fetched). Values agree with the
+// seeded rows in model_prices (0026_usage.sql, 0226_antigravity_model_prices.sql,
+// 0308_claude_model_prices.sql).
 var burnFallbackPrices = []burnPrice{
 	{"claude-fable-5-2", 8, 40, 10, 16, 0.2},
 	{"claude-mythos-5-2", 8, 40, 10, 16, 0.2},
@@ -55,26 +56,34 @@ var burnFallbackPrices = []burnPrice{
 	{"gpt-oss-120b", 0.2, 0.8, 0, 0, 0.02},
 }
 
-// burnFallbackFamily is the fallback row a model name falls to by family.
-// Ordered, dearest first, so a name with two families prices the same every time.
-// Require scopes generic sub-family names (such as "flash") to their provider
-// so non-Gemini models like deepseek-v4.1-flash do not match Gemini Flash.
-var burnFallbackFamily = []struct{ Require, Family, ID string }{
-	{"", "fable", "claude-fable-5-2"}, {"", "mythos", "claude-mythos-5-2"},
-	{"", "opus", "claude-opus-5-5"}, {"", "sonnet", "claude-sonnet-5-5"}, {"", "haiku", "claude-haiku-5-5"},
-	{"gemini", "neon", "gemini-4-neon"}, {"gemini", "hydrogen", "gemini-4-hydrogen"},
-	{"gemini", "carbon", "gemini-4-carbon"}, {"gemini", "argon", "gemini-4-argon"},
-	{"gemini", "orchestrator", "gemini-pro-orchestrator"}, {"gemini", "flash", "gemini-3.8-flash"},
-	{"", "gemini", "gemini-4-carbon"}, {"", "gpt-oss", "gpt-oss-120b"},
+// burnFallbackAliases maps short family aliases (such as "fable", "opus",
+// "sonnet", "haiku", or "claude/haiku") to their current seeded model id.
+// Versioned model ids that match no prefix row remain unpriced (matching
+// core.priceBook.find) rather than being guessed at another generation's rate.
+var burnFallbackAliases = map[string]string{
+	"fable":        "claude-fable-5-2",
+	"mythos":       "claude-mythos-5-2",
+	"opus":         "claude-opus-5-5",
+	"sonnet":       "claude-sonnet-5-5",
+	"haiku":        "claude-haiku-5-5",
+	"neon":         "gemini-4-neon",
+	"hydrogen":     "gemini-4-hydrogen",
+	"carbon":       "gemini-4-carbon",
+	"argon":        "gemini-4-argon",
+	"orchestrator": "gemini-pro-orchestrator",
+	"gemini":       "gemini-4-carbon",
+	"gpt-oss":      "gpt-oss-120b",
 }
 
 // longContextMultiplier returns the per-call API price multiplier when a
-// model's prompt context exceeds its long-context tier threshold.
-// Empirically verified across 2,116 local claude-haiku-5-5 sessions (149
-// crossing 100k, plus subagents): ctx > 100,000 is billed at 5x across all
-// token buckets.
+// model's prompt context exceeds its long-context tier threshold (WP-2454).
+// For claude-haiku-5-5, calls with prompt context > 100,000 tokens are billed
+// at 5x across input, output, 5m/1h cache write, and cache read buckets.
 func longContextMultiplier(model string, ctx int64) float64 {
-	low := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "anthropic/")
+	low := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.IndexByte(low, '/'); i >= 0 {
+		low = low[i+1:]
+	}
 	if ctx > 100_000 && strings.HasPrefix(low, "claude-haiku-5-5") {
 		return 5
 	}
@@ -84,7 +93,11 @@ func longContextMultiplier(model string, ctx int64) float64 {
 // costParts splits one call's list-price USD across input, output, 5m cache
 // write, 1h cache write, and cache read, applying any long-context multiplier.
 func (p burnPrice) costParts(model string, input, output, cw5, cw1, cr int64) (inUSD, outUSD, cw5USD, cw1USD, crUSD float64) {
-	scale := longContextMultiplier(model, input+cr+cw5+cw1) / 1e6
+	id := p.Model
+	if id == "" {
+		id = model
+	}
+	scale := longContextMultiplier(id, input+cr+cw5+cw1) / 1e6
 	return float64(input) * p.Input * scale,
 		float64(output) * p.Output * scale,
 		float64(cw5) * p.CacheWrite5m * scale,
@@ -92,9 +105,9 @@ func (p burnPrice) costParts(model string, input, output, cw5, cw1, cr int64) (i
 		float64(cr) * p.CacheRead * scale
 }
 
-// burnPriceFor finds the price of a model: the longest id prefix in the
-// table, else the longest prefix in burnFallbackPrices, else the fallback row
-// by family name, else zero (unpriced, matching core.priceBook.find).
+// burnPriceFor finds the price of a model: the longest id prefix in table,
+// else the longest prefix in burnFallbackPrices, else an exact short alias in
+// burnFallbackAliases, else zero (unpriced, matching core.priceBook.find).
 func burnPriceFor(table []burnPrice, model string) burnPrice {
 	p, _ := burnPriceKnown(table, model)
 	return p
@@ -106,17 +119,29 @@ func burnPriceKnown(table []burnPrice, model string) (burnPrice, bool) {
 	if low == "" {
 		return burnPrice{}, false
 	}
+	bare := low
+	if i := strings.IndexByte(low, '/'); i >= 0 {
+		bare = low[i+1:]
+	}
 	if p, matched := burnPriceByPrefix(table, low); matched {
 		return p, p.Input > 0 || p.Output > 0
+	}
+	if bare != low {
+		if p, matched := burnPriceByPrefix(table, bare); matched {
+			return p, p.Input > 0 || p.Output > 0
+		}
 	}
 	if p, matched := burnPriceByPrefix(burnFallbackPrices, low); matched {
 		return p, p.Input > 0 || p.Output > 0
 	}
-	for _, f := range burnFallbackFamily {
-		if (f.Require == "" || strings.Contains(low, f.Require)) && strings.Contains(low, f.Family) {
-			p := burnFallbackByID(f.ID)
+	if bare != low {
+		if p, matched := burnPriceByPrefix(burnFallbackPrices, bare); matched {
 			return p, p.Input > 0 || p.Output > 0
 		}
+	}
+	if id, ok := burnFallbackAliases[bare]; ok {
+		p := burnFallbackByID(id)
+		return p, p.Input > 0 || p.Output > 0
 	}
 	return burnPrice{}, false
 }

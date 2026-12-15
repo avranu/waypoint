@@ -127,8 +127,8 @@ func whereText(r *whReport) string {
 	p("  %d <synthetic> records (no usage) left out; they ran %s", n.Synthetic, whClassCounts(n.ScriptTools))
 	p("  %d compaction boundaries: their model calls carry no usage in transcripts", n.Compactions)
 	p("  %d of %d files unreadable", n.UnreadableCnt, n.FilesRead)
-	if len(n.AssumedPrices) > 0 {
-		p("  no price is known for %s: left out of dollar totals", strings.Join(n.AssumedPrices, ", "))
+	if len(n.UnpricedModels) > 0 {
+		p("  no price is known for %s: left out of dollar totals", strings.Join(n.UnpricedModels, ", "))
 	}
 	for _, line := range n.Notes {
 		if !strings.HasPrefix(line, "<synthetic>") && !strings.HasPrefix(line, "compaction") {

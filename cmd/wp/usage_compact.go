@@ -707,7 +707,11 @@ func (a *cmpAcc) compaction(ev []cmpEvent, from, at, to int, before, after []int
 		a.rows[placebo].add(cmpFollow(ev, before[len(before)-cmpWindowCalls]-1, at, seen, usd))
 	}
 
-	mult := longContextMultiplier(model, c.pre)
+	priceModel := price.Model
+	if priceModel == "" {
+		priceModel = model
+	}
+	mult := longContextMultiplier(priceModel, c.pre)
 	read := float64(c.pre) * price.CacheRead * mult / 1e6
 	if cold {
 		read = float64(c.pre) * price.Input * mult / 1e6
@@ -740,7 +744,7 @@ func (a *cmpAcc) compaction(ev []cmpEvent, from, at, to int, before, after []int
 	}
 	t.RewriteUSD += usd(first).Write
 	if dropped := held - first.ctx(); dropped > 0 {
-		t.LaterReadsUSD += float64(dropped) * float64(len(after)) * price.CacheRead / 1e6
+		t.LaterReadsUSD += float64(dropped) * float64(len(after)) * price.CacheRead * mult / 1e6
 	}
 	if late {
 		t.ColdStartUSD += float64(c.pre) * write * mult / 1e6

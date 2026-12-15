@@ -336,11 +336,10 @@ func (g *guardLocal) idle(l guardLook) (text, stop string, trip *guardTrip) {
 	return msg, "", &guardTrip{Rule: "idle", Action: "told", Cost: l.cost, Detail: msg, At: l.now}
 }
 
-// guardUnusualModel: model isn't one automation usually uses and is
-// priced above all of them (a cheaper one is never a problem). No usual
-// models known: the rule is off. A model (or usual model) of no known price
-// is not called unusual: the rule can stop a session, so it needs known
-// prices, not assumptions.
+// guardUnusualModel: model isn't one automation usually uses and is priced
+// above all of them (a cheaper one is never a problem). When no usual models
+// are configured, or any usual model or the candidate has no known price, the
+// rule returns false: stopping a session requires known prices, not assumptions.
 func guardUnusualModel(model string, usual []string, prices []burnPrice) bool {
 	if model == "" || len(usual) == 0 {
 		return false

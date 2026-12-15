@@ -875,10 +875,6 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	return resp, nil
 }
 
-func scoutPriceKnown(prices []burnPrice, model string) (burnPrice, bool) {
-	return burnPriceKnown(prices, model)
-}
-
 func scoutUsageFromTokens(tokens tokenUse, model string, prices []burnPrice) scout.TokenUsage {
 	u := scout.TokenUsage{
 		Input:     tokens.Input,
@@ -898,7 +894,7 @@ func scoutUsageFromTokens(tokens tokenUse, model string, prices []burnPrice) sco
 			u.Unmeasured = true
 			return u
 		}
-		p, known := scoutPriceKnown(prices, model)
+		p, known := burnPriceKnown(prices, model)
 		if !known {
 			u.Unpriced = true
 			return u
