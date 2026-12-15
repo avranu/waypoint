@@ -61,6 +61,15 @@ func roundCLI(assessor bool) string {
 	return "claude"
 }
 
+// roundNeededCLI returns the CLI a recorded round ran on or needed when it
+// was handed over to a session (WP-2394).
+func roundNeededCLI(r BabysitRound) string {
+	if r.CLI != "" {
+		return r.CLI
+	}
+	return roundCLI(r.Assessor)
+}
+
 // cliLabel is a CLI's name as the unavailable and wait texts say it.
 func cliLabel(cli string) string {
 	if cli == assessorCLI {
@@ -516,7 +525,7 @@ func (s *Service) canRecoverSessionRound(ctx context.Context, b *Babysit, pr *Pu
 	if err != nil {
 		return false, err
 	}
-	return slices.ContainsFunc(runners, cliReady(roundCLI(last.Assessor))), nil
+	return slices.ContainsFunc(runners, cliReady(roundNeededCLI(last))), nil
 }
 
 // strandedSessionWait builds a clear needs_person wait message when a round
@@ -529,7 +538,7 @@ func (s *Service) strandedSessionWait(ctx context.Context, b *Babysit, pr *PullR
 			if readFault(err) {
 				s.log.WarnContext(ctx, "read runners for stranded babysit wait", "babysit", b.ID, "owner", b.ownerID, "err", err)
 			}
-		} else if cli := roundCLI(last.Assessor); !slices.ContainsFunc(runners, cliReady(cli)) {
+		} else if cli := roundNeededCLI(last); !slices.ContainsFunc(runners, cliReady(cli)) {
 			reason = runnerUnavailableWhy(cli, cmp(b.Owner.DisplayName, "its owner"), runners)
 		}
 	}

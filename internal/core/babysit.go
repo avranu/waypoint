@@ -160,6 +160,7 @@ type BabysitRound struct {
 	// head ParkSHA; Reply is their answer, which the next round is told.
 	Assessor bool   `json:"assessor,omitempty"`
 	Strong   bool   `json:"strong,omitempty"`
+	CLI      string `json:"cli,omitempty"`
 	Effort   string `json:"effort,omitempty"`
 	Question string `json:"question,omitempty"`
 	Parked   string `json:"parked,omitempty"`
@@ -2086,6 +2087,7 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	stuck := false
 	recoveringSession := false
 	recoveredFromRound := 0
+	recoveredAssessor := false
 	if forced == nil && sameSHA(b.RoundSHA, pr.HeadSHA) && !newWorkSince(b, pr.HeadSHA, failed, conflict, comments, findings, churnHold) {
 		if n := len(b.Rounds); n > 0 && b.Rounds[n-1].To == "session" {
 			last := b.Rounds[n-1]
@@ -2101,6 +2103,7 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 				if ok {
 					recoveringSession = true
 					recoveredFromRound = last.N
+					recoveredAssessor = roundNeededCLI(last) == assessorCLI
 				} else {
 					s.setState(ctx, b, pr, BabysitNeedsPerson, s.strandedSessionWait(ctx, b, pr, last))
 					return
@@ -2156,6 +2159,9 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		plan = *forced
 	} else {
 		plan = escalateForChurn(plan, churn)
+		if recoveredAssessor && plan.rung < rungAssessor {
+			plan = roundPlan{rung: rungAssessor, why: fmt.Sprintf("recovering assessor round %d onto Antigravity", recoveredFromRound)}
+		}
 	}
 	if plan.rung == rungAssessor {
 		probe := BabysitRound{Checks: failed, Conflict: conflict, Comments: comments, Findings: findings, ChurnHold: churnHold}
@@ -2180,9 +2186,10 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	var jobID int64
 	var why string
 	var recoverable bool
+	var needCLI string
 	if wait == "" {
 		d := s.dispatchRound(ctx, b, pr, &round, &plan, churn)
-		jobID, why, recoverable = d.job, d.why, d.recoverable
+		jobID, why, recoverable, needCLI = d.job, d.why, d.recoverable, d.cli
 		switch {
 		case d.park != "":
 			s.parkBabysit(ctx, b, pr, d.park, "", failed, conflict, comments, findings)
@@ -2215,7 +2222,7 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	if jobID != 0 {
 		round.To, round.Job = "runner", jobID
 	} else {
-		round.To, round.Why, round.Recoverable = "session", why, recoverable
+		round.To, round.Why, round.Recoverable, round.CLI = "session", why, recoverable, needCLI
 		if round.Ledger == nil {
 			if packet, err := s.workPacket(ctx, SystemActor(), pr, false); err == nil {
 				s.classifyLiveRound(ctx, b, pr, packet, &round)
@@ -2653,6 +2660,7 @@ type dispatched struct {
 	job         int64
 	wait        string // the round waits for a runner with its CLI, as roundRunnerWait would say
 	why         string
+	cli         string // CLI that failed the runner gate on a session handover
 	transient   bool
 	recoverable bool
 	park        string
@@ -2687,7 +2695,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	}
 	cli := roundCLI(plan.rung == rungAssessor)
 	if why := noRunner(cli); why != "" {
-		return dispatched{why: why, recoverable: true}
+		return dispatched{why: why, recoverable: true, cli: cli}
 	}
 	var packet *PRTodo
 	if plan.rung == rungAssessor {
@@ -2700,18 +2708,17 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	}
 	s.classifyLiveRound(ctx, b, pr, packet, round)
 	if *plan = raiseForLedger(b, *plan, round); plan.rung == rungAssessor {
-		// The ledger can raise a round to the assessor after the gate read
-		// the runners for Claude Code: it needs an Antigravity one.
-		if why := noRunner(assessorCLI); why != "" {
+		if why := assessorBlockedFor(b, pr.HeadSHA, round, churn); why != "" {
+			*plan = roundPlan{rung: rungPark, why: why}
+		} else if why := noRunner(assessorCLI); why != "" {
+			// The ledger can raise a round to the assessor after the gate read
+			// the runners for Claude Code: it needs an Antigravity one.
 			if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, assessorCLI) }) {
 				if wait := s.runnerWaitFor(b, runners, assessorCLI); wait != "" {
 					return dispatched{why: why, wait: wait}
 				}
 			}
-			return dispatched{why: why, recoverable: true}
-		}
-		if why := assessorBlockedFor(b, pr.HeadSHA, round, churn); why != "" {
-			*plan = roundPlan{rung: rungPark, why: why}
+			return dispatched{why: why, recoverable: true, cli: assessorCLI}
 		}
 	}
 	if plan.rung == rungPark {
@@ -2745,6 +2752,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	default:
 		prompt = babysitPrompt(pr, b, round, packet, nil)
 	}
+	round.CLI = cli
 	in := AgentJob{CLI: cli, Model: model, Effort: effort, Prompt: prompt, Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef,
 		Push: true, Permission: AgentEditRun, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, WorkTimeout: timeout, KeepOnTimeout: true}
 	raw, _ := json.Marshal(in)
