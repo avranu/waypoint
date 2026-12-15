@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -212,8 +213,10 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"S
 					Usage:      scout.TokenUsage{Input: 500, Output: 100, CostUSD: 0.0005},
 				}, nil
 			}
-			t.Fatalf("unexpected scout stage %q", req.Stage)
-			return scout.WorkerResponse{}, nil
+			// Run calls the worker from its own goroutines, where t.Fatalf
+			// would only exit that goroutine: report and return an error.
+			t.Errorf("unexpected scout stage %q", req.Stage)
+			return scout.WorkerResponse{}, fmt.Errorf("unexpected scout stage %q", req.Stage)
 		}}
 	}
 
@@ -325,7 +328,7 @@ func TestRunnerAuditScoutSubprocessCLIEndToEnd(t *testing.T) {
 prompt=$(cat)
 case "$*" in
 *"--model haiku"*)
-  printf '%s\n' "$*" >> "$FAKE_OUT/haiku-args"
+  printf '%s' "$*" > "$(mktemp "$FAKE_OUT/haiku-args.XXXXXX")"
   case "$*" in
   *'"verdict"'*'"reason"'*)
     printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"verdict":"CONFIRMED","reason":"Verified directly on disk.","evidence":[{"path":"app.go","start_line":2,"end_line":2,"quote":"func RunTask(x int) int { return 10 / x }"}]},"usage":{"input_tokens":500,"output_tokens":90},"total_cost_usd":0.001}'
@@ -384,13 +387,23 @@ esac
 		t.Fatalf("outcome = %+v\nlog:\n%s", o, run.out.text())
 	}
 
-	// Confined read-only flags must be present on every Haiku subprocess call.
-	haikuArgs, err := os.ReadFile(filepath.Join(rec, "haiku-args"))
+	// Confined read-only flags must be present on every Haiku subprocess call:
+	// the fake CLI records each call's arguments in a file of its own.
+	haikuCalls, err := filepath.Glob(filepath.Join(rec, "haiku-args.*"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(haikuArgs), "--tools Read,Grep,Glob") || !strings.Contains(string(haikuArgs), "--permission-mode dontAsk") {
-		t.Errorf("haiku subprocess missing read-only confinement flags:\n%s", haikuArgs)
+	if len(haikuCalls) != 4 {
+		t.Fatalf("expected 4 haiku subprocess calls (one per scout agent run), got %d", len(haikuCalls))
+	}
+	for _, f := range haikuCalls {
+		args, err := os.ReadFile(f) // #nosec G304 -- a file the test's fake CLI wrote
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(args), "--tools Read,Grep,Glob") || !strings.Contains(string(args), "--permission-mode dontAsk") {
+			t.Errorf("haiku subprocess call missing read-only confinement flags:\n%s", args)
+		}
 	}
 	// Verify unconfined antigravity verifier was refused under Confine: true.
 	if !strings.Contains(run.out.text(), "cannot be confined") {
@@ -413,6 +426,12 @@ esac
 }
 
 func TestRunnerAuditScoutSkippedWhenClaudeSignedOutStillRunsReviewer(t *testing.T) {
+	// An installed but signed-out claude: without it on PATH (as on CI) the
+	// scout is refused as not installed before sign-in is ever checked.
+	fakeCLI(t, "claude", `#!/bin/sh
+echo "claude must not run while signed out" >&2
+exit 1
+`)
 	fakeCLI(t, "cursor-agent", `#!/bin/sh
 printf '%s\n' '{"result":"{\"summary\":\"Direct review.\",\"findings\":[]}","usage":{"inputTokens":100,"outputTokens":20}}'
 `)
@@ -453,7 +472,7 @@ func TestAuditShowExposesScoutTelemetry(t *testing.T) {
 			BundleID:         "20261214-120000-abc123",
 			Status:           "done",
 			Models:           []string{"claude/haiku"},
-			VerifyModel:      "opencode/deepseek-v4.1-flash-free",
+			VerifyModel:      "opencode/opencode/deepseek-v4.1-flash-free", // ModelSpec.Canonical of opencode/deepseek-v4.1-flash-free
 			AgentsRan:        12,
 			SlicesTotal:      8,
 			SlicesOK:         8,
@@ -474,7 +493,7 @@ func TestAuditShowExposesScoutTelemetry(t *testing.T) {
 	}
 	out := a.text()
 	for _, want := range []string{
-		"Scout: done — 12 agents (8/8 slices on claude/haiku, verifier opencode/deepseek-v4.1-flash-free)",
+		"Scout: done — 12 agents (8/8 slices on claude/haiku, verifier opencode/opencode/deepseek-v4.1-flash-free)",
 		"5 verified findings; 4 dedup groups; verify: 4 confirmed, 1 contested; 2 unverified; 24/26 quotes verified",
 		"42,100 in / 6,800 out / 180,000 cache, $0.0842, 47s",
 	} {
@@ -797,10 +816,10 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"O
 	t.Setenv("WAYPOINT_SCOUT_VERIFY_MODEL", "")
 
 	// 3. Audit 4611.8: non-audit kind clears Scout so 0 scout calls run.
-	nonAuditCalls := 0
+	var nonAuditCalls atomic.Int32 // scout.Run calls the worker from one goroutine per leaf
 	p.scoutWorker = func(_ bool) scout.WorkerRunner {
 		return runnerFakeScoutWorker{fn: func(_ context.Context, _ scout.WorkerRequest) (scout.WorkerResponse, error) {
-			nonAuditCalls++
+			nonAuditCalls.Add(1)
 			return scout.WorkerResponse{}, nil
 		}}
 	}
@@ -817,8 +836,8 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"O
 			Verify: true,
 		},
 	})
-	if oNonAudit.State != "done" || nonAuditCalls != 0 {
-		t.Fatalf("non-audit job should clear Scout (state=%s calls=%d)", oNonAudit.State, nonAuditCalls)
+	if oNonAudit.State != "done" || nonAuditCalls.Load() != 0 {
+		t.Fatalf("non-audit job should clear Scout (state=%s calls=%d)", oNonAudit.State, nonAuditCalls.Load())
 	}
 
 	// 4. Audit 4611.7: all slices failing leaves brief empty while reviewer still runs.
@@ -826,6 +845,10 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"O
 		return runnerFakeScoutWorker{fn: func(_ context.Context, _ scout.WorkerRequest) (scout.WorkerResponse, error) {
 			return scout.WorkerResponse{}, fmt.Errorf("worker boom")
 		}}
+	}
+	// Drop the earlier runs' reviewer prompt so the check below reads this run's.
+	if err := os.Remove(filepath.Join(rec, "prompt")); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
 	}
 	runFail := newRun(time.Hour)
 	oFail := p.execAgent(context.Background(), runFail, "audit", agentJob{
@@ -843,7 +866,10 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"O
 	if oFail.State != "done" {
 		t.Fatalf("reviewer should still finish when all scout slices fail: %+v\n%s", oFail, runFail.out.text())
 	}
-	failPrompt, _ := os.ReadFile(filepath.Join(rec, "prompt"))
+	failPrompt, err := os.ReadFile(filepath.Join(rec, "prompt"))
+	if err != nil {
+		t.Fatalf("reviewer prompt not written: %v", err)
+	}
 	if strings.Contains(string(failPrompt), "## Verified Scout Evidence Pack") {
 		t.Errorf("all-slices-failed scout should not inject brief:\n%s", string(failPrompt))
 	}
