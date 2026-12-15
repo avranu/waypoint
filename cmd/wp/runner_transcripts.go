@@ -160,8 +160,19 @@ func (p *runnerProc) keepTranscripts(ctx context.Context, run *jobRun, in agentJ
 	}
 	dir := claudeDir(p.opts.UsageDir)
 	if dir == "" {
-		if len(extra) > 0 {
-			o = withLink(o, map[string]any{"session_ids": extra})
+		link := map[string]any{}
+		if drv != nil && drv.sessionID != "" {
+			link["session_id"] = drv.sessionID
+		}
+		var mainSession []string
+		if in.CLI == "claude" && drv != nil && drv.sessionID != "" {
+			mainSession = []string{drv.sessionID}
+		}
+		if all := mergeSessionIDs(mainSession, extra); len(all) > 0 {
+			link["session_ids"] = all
+		}
+		if len(link) > 0 {
+			o = withLink(o, link)
 		}
 		return o
 	}

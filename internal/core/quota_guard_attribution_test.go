@@ -548,4 +548,46 @@ func TestQuotaGuardNonClaudeMainWithClaudeHelpersAndMalformedJSON(t *testing.T) 
 		t.Fatalf("guardSpend = (%.2f, %.2f), want (~1.50, ~1.50)", autoLive, allLive)
 	}
 	g.s.RunGuardWatch(g.ctx)
+
+	// Finding 61603: a non-Claude job with NO helpers in input and bare session_ids
+	// must NOT attribute non-Claude sub-sessions to Claude automation.
+	// Finding 61604: sessHours must skip non-Claude CLI rows just like the main
+	// loop so a non-Claude session colliding on session ID does not cancel out a
+	// job's remaining Claude cost_usd.
+	t.Run("non-claude bare session_ids and sessHours nonClaude skip", func(t *testing.T) {
+		g2 := newGuardEnv(t)
+		uid2 := g2.me.User.ID
+		h := g2.h(2 * time.Hour)
+		g2.reading(-time.Hour, 20)
+		g2.reading(2*time.Hour, 20)
+		g2.reading(3*time.Hour, 30)
+		// Codex job with empty input (no helpers) and extra session_ids entry cx-sub.
+		g2.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES
+			(?, 'agent', 'codex multi', 'codex', '{}', 'done', 600, 'automation_step', ?, ?, ?, ?),
+			(?, 'audit', 'claude job', 'claude', '{}', 'done', 600, 'automation_step', ?, ?, ?, ?)`,
+			uid2, `{"session_id":"cx-main","session_ids":["cx-main","cx-sub"]}`, h, h+10_000, h+20_000,
+			uid2, `{"session_id":"cl-main","session_ids":["cl-main","non-cl-coll"],"tokens":{"cost_usd":3.0}}`, h, h+10_000, h+20_000)
+		// non-cl-coll is registered as an Antigravity 3P session with $3 of Claude hours
+		// (must NOT zero out cl-main's $3.0 job cost via sessHours!).
+		g2.exec(`INSERT INTO agent_sessions(user_id, machine, cli, cli_id, model, title, repo, started_at, last_seen_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+			uid2, "devbox", "antigravity", "non-cl-coll", "claude-sonnet-5-5", "agy 3p", "acme/app", h, h)
+		g2.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES
+			(?,?,?,?,?,?,?),
+			(?,?,?,?,?,?,?)`,
+			uid2, h, "devbox", "non-cl-coll", "acme/app", "claude-sonnet-5-5", 300_000, // $3 (antigravity:3p -> ignored)
+			uid2, h, "devbox", "cx-sub", "acme/app", "claude-sonnet-5-5", 500_000) // $5 (person/unlinked, NOT codex automation)
+
+		rep2, err := g2.s.QuotaGuard(g2.ctx, g2.me, UsageQuery{}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Automation should be exactly $3.0 (cl-main's job cost, not zeroed by non-cl-coll
+		// and not inflated by cx-sub's $5). Total Claude cost = $3 + $5 = $8.
+		if rep2.Now.AutomationUSD != 3.0 {
+			t.Fatalf("AutomationUSD = %.2f, want 3.00 (cost=%.2f)", rep2.Now.AutomationUSD, rep2.Now.CostUSD)
+		}
+		if rep2.Now.CostUSD != 8.0 {
+			t.Fatalf("CostUSD = %.2f, want 8.00", rep2.Now.CostUSD)
+		}
+	})
 }

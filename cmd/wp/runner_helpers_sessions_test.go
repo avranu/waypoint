@@ -134,6 +134,26 @@ func TestKeepTranscriptsNoDirLinksHelperSessionIDs(t *testing.T) {
 	if _, has := res["transcript_dir"]; has {
 		t.Errorf("unexpected transcript_dir in %+v", res)
 	}
+
+	// Finding 61606: when claudeDir is empty (no CLAUDE_CONFIG_DIR and no HOME),
+	// keepTranscripts must still merge the Claude main session ID with extra helpers.
+	t.Run("empty claudeDir still links main Claude session", func(t *testing.T) {
+		t.Setenv("CLAUDE_CONFIG_DIR", "")
+		t.Setenv("HOME", "")
+		p2 := newTestProc(t)
+		p2.opts.NoUsageSync = true
+		p2.opts.UsageDir = ""
+		o2 := p2.keepTranscripts(context.Background(), keepRun(time.Minute),
+			agentJob{CLI: "claude", Helpers: &auditHelpers{CLI: "claude"}},
+			work, time.Now(), &cliDriver{sessionID: "m-nodir"}, outcome{State: "done"}, "h-nodir")
+		res2, _ := o2.Result.(map[string]any)
+		if res2["session_id"] != "m-nodir" {
+			t.Errorf("session_id = %v, want m-nodir", res2["session_id"])
+		}
+		if got := toStringSlice(res2["session_ids"]); !slices.Equal(got, []string{"h-nodir", "m-nodir"}) {
+			t.Errorf("session_ids = %v, want [h-nodir m-nodir]", got)
+		}
+	})
 }
 
 // A non-Claude (e.g. gateway) job that runs Claude helpers must keep its

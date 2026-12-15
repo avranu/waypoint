@@ -614,6 +614,10 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 	// oldest job's first, so jobs sharing a session do not each subtract (or
 	// fail to subtract) the same hours. They are the session's hours anywhere,
 	// not the range this call reads, so the check and the split decide it alike.
+	nonClaude, err := guardNonClaudeSessionsWith(ctx, s.db.R, uid, first-7*24*time.Hour.Milliseconds())
+	if err != nil {
+		return nil, err
+	}
 	sessHours := map[string]float64{}
 	for start := 0; start < len(sessKeys); start += 500 {
 		chunk := sessKeys[start:min(start+500, len(sessKeys))]
@@ -623,19 +627,19 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			qargs = append(qargs, sess)
 		}
 		// #nosec G202 -- only ? placeholders are joined; values are bound
-		mrows, err := s.db.R.QueryContext(ctx, `SELECT session, model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
-			FROM usage_hours WHERE user_id = ? AND session IN (`+placeholders(len(chunk))+`) GROUP BY session, model`, qargs...)
+		mrows, err := s.db.R.QueryContext(ctx, `SELECT machine, session, model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
+			FROM usage_hours WHERE user_id = ? AND session IN (`+placeholders(len(chunk))+`) GROUP BY machine, session, model`, qargs...)
 		if err != nil {
 			return nil, err
 		}
 		for mrows.Next() {
-			var sess, model string
+			var machine, sess, model string
 			var in, outT, cw5, cw1, cr int64
-			if err := mrows.Scan(&sess, &model, &in, &outT, &cw5, &cw1, &cr); err != nil {
+			if err := mrows.Scan(&machine, &sess, &model, &in, &outT, &cw5, &cw1, &cr); err != nil {
 				_ = mrows.Close()
 				return nil, err
 			}
-			if !isClaudeModel(model) {
+			if !isClaudeModel(model) || nonClaude[[2]string{machine, sess}] {
 				continue
 			}
 			if p, ok := book.find(model); ok {
@@ -675,10 +679,6 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			}
 		}
 		return id
-	}
-	nonClaude, err := guardNonClaudeSessionsWith(ctx, s.db.R, uid, first-7*24*time.Hour.Milliseconds())
-	if err != nil {
-		return nil, err
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT hour, machine, session, model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
 		FROM usage_hours WHERE user_id = ? AND hour >= ? AND hour < ? GROUP BY hour, machine, session, model`, uid, first, before)
@@ -811,7 +811,7 @@ type guardJob struct {
 // Claude helper costs and Claude helper session IDs, never their main driver's
 // tokens.cost_usd or non-Claude session_id.
 func guardJobClaudeFields(cli, helpersCLI string, tokensCost float64, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON string) (cost float64, sessions []string) {
-	helpersClaude := helpersCLI == "" || helpersCLI == "claude"
+	helpersClaude := helpersCLI == "claude" || (helpersCLI == "" && (helpersJSON != "" || helperSessionIDsJSON != ""))
 	if cli == "claude" && tokensCost > 0 {
 		cost += tokensCost
 	}
