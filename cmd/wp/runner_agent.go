@@ -28,16 +28,22 @@ import (
 
 // tokenUse is what a CLI reports about its use, when it reports.
 type tokenUse struct {
-	Input     int64   `json:"input"`
-	Output    int64   `json:"output"`
-	CacheRead int64   `json:"cache_read,omitempty"`
-	CostUSD   float64 `json:"cost_usd,omitempty"`
+	Input        int64   `json:"input"`
+	Output       int64   `json:"output"`
+	CacheRead    int64   `json:"cache_read,omitempty"`
+	CacheWrite   int64   `json:"cache_write,omitempty"`
+	CacheWrite5m int64   `json:"cache_write_5m,omitempty"`
+	CacheWrite1h int64   `json:"cache_write_1h,omitempty"`
+	CostUSD      float64 `json:"cost_usd,omitempty"`
 }
 
 func (t *tokenUse) add(o tokenUse) {
 	t.Input += o.Input
 	t.Output += o.Output
 	t.CacheRead += o.CacheRead
+	t.CacheWrite += o.CacheWrite
+	t.CacheWrite5m += o.CacheWrite5m
+	t.CacheWrite1h += o.CacheWrite1h
 	t.CostUSD += o.CostUSD
 }
 

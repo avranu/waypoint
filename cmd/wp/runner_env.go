@@ -76,9 +76,18 @@ func jobEnvKeeps(k string, keepKeys bool) bool {
 // person drives what a runner runs, so the guard (WP-270) is on in it and in
 // whatever it launches.
 func jobEnv(base []string, extra map[string]string, keepKeys bool) []string {
+	override := make(map[string]bool, len(extra))
+	for k := range extra {
+		if u := strings.ToUpper(k); u != "WAYPOINT_UNATTENDED" && u != updateOptOutVar {
+			override[u] = true
+		}
+	}
 	var out []string
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
+		if override[strings.ToUpper(k)] {
+			continue
+		}
 		if jobEnvKeeps(k, keepKeys) {
 			out = append(out, kv)
 		}

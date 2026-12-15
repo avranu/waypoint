@@ -42,12 +42,12 @@ func TestRunJudgeStageStrictMatchingAndNoFailOpen(t *testing.T) {
 				]}`), 0.012, nil
 			},
 		}
-		kept, cut, omitted, jm, cost, err := e.runJudgeStage(context.Background(), chk, candidates)
+		kept, cut, omitted, jm, jres, err := e.runJudgeStage(context.Background(), chk, candidates)
 		if err != nil {
 			t.Fatalf("runJudgeStage: %v", err)
 		}
-		if calledModel != "sonnet" || jm != "sonnet" || cost != 0.012 || omitted != 1 {
-			t.Fatalf("unexpected judge model/cost/omitted: called=%q jm=%q cost=%v omitted=%d", calledModel, jm, cost, omitted)
+		if calledModel != "sonnet" || jm != "sonnet" || jres.tokens.CostUSD != 0.012 || omitted != 1 {
+			t.Fatalf("unexpected judge model/cost/omitted: called=%q jm=%q cost=%v omitted=%d", calledModel, jm, jres.tokens.CostUSD, omitted)
 		}
 		if len(kept) != 1 || kept[0].Title != "Real boundary bug" || kept[0].Severity != "high" {
 			t.Fatalf("unexpected kept leads: %+v", kept)

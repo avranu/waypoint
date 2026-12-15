@@ -28,7 +28,14 @@ func (p *runnerProc) buildDriver(ctx context.Context, in agentJob, path, work st
 	}
 	switch in.CLI {
 	case "claude":
-		return claudeDriver(in, prompt, work)
+		d, err := claudeDriver(in, prompt, work)
+		if err != nil {
+			return nil, err
+		}
+		if in.perm() == "read" && p.claudeExcludeDynamic() {
+			d.args = append(d.args, "--exclude-dynamic-system-prompt-sections")
+		}
+		return d, nil
 	case "codex":
 		return codexDriver(in, prompt, work)
 	case "opencode":
@@ -458,6 +465,37 @@ func (c *callClock) spent() string {
 	return strings.Join(parts, " ")
 }
 
+// claudePromptCacheTTLEnv and claudeSubagentPromptCacheTTLEnv control Claude
+// Code's ephemeral prompt-cache TTL ("5m" vs "1h"). Short-lived read-only -p
+// runner jobs (reviews, audits, and Haiku panel/2nd-read/verify/combine helpers)
+// use "5m" so throwaway sessions do not pay the 1h cache-write surcharge (2x vs
+// 1.25x input tokens; WP-2404). Edit/edit_run sessions that may pause >5m on
+// test slots keep the default TTL.
+const (
+	claudePromptCacheTTLEnv         = "CLAUDE_CODE_PROMPT_CACHE_TTL"
+	claudeSubagentPromptCacheTTLEnv = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"
+	claudeShortCacheTTL             = "5m"
+)
+
+// claudeExcludeDynamic reports whether the detected claude CLI supports
+// --exclude-dynamic-system-prompt-sections, which moves per-checkout values
+// (cwd, git status, env info) out of the system prompt into the first user
+// message so read-only jobs across different temporary worktrees share the
+// same system-prompt cache prefix (WP-2404). The flag is probed during
+// detectCLIs at startup so job execution never spawns an extra probe process.
+func (p *runnerProc) claudeExcludeDynamic() bool {
+	if p == nil {
+		return false
+	}
+	if c := p.cliInfo("claude"); c != nil && c.excludeDynamicKnown {
+		return c.excludeDynamic
+	}
+	p.mu.Lock()
+	ok := p.claudeExcludeDynKnown && p.claudeExcludeDyn
+	p.mu.Unlock()
+	return ok
+}
+
 type claudeEvent struct {
 	Type      string `json:"type"`
 	Subtype   string `json:"subtype"`
@@ -484,7 +522,47 @@ type claudeEvent struct {
 		Output        int64 `json:"output_tokens"`
 		CacheCreation int64 `json:"cache_creation_input_tokens"`
 		CacheRead     int64 `json:"cache_read_input_tokens"`
+		CacheDetails  struct {
+			E5m int64 `json:"ephemeral_5m_input_tokens"`
+			E1h int64 `json:"ephemeral_1h_input_tokens"`
+		} `json:"cache_creation"`
 	} `json:"usage"`
+	ModelUsage map[string]struct {
+		InputTokens              int64   `json:"inputTokens"`
+		OutputTokens             int64   `json:"outputTokens"`
+		CacheReadInputTokens     int64   `json:"cacheReadInputTokens"`
+		CacheCreationInputTokens int64   `json:"cacheCreationInputTokens"`
+		CacheWrite5mTokens       int64   `json:"cacheCreationEphemeral5mInputTokens"`
+		CacheWrite1hTokens       int64   `json:"cacheCreationEphemeral1hInputTokens"`
+		CostUSD                  float64 `json:"costUSD"`
+	} `json:"modelUsage"`
+}
+
+func claudeTokenUse(res *claudeEvent) tokenUse {
+	if res == nil {
+		return tokenUse{}
+	}
+	cw := res.Usage.CacheCreation
+	cw5 := res.Usage.CacheDetails.E5m
+	cw1 := res.Usage.CacheDetails.E1h
+	if cw5 == 0 && cw1 == 0 && len(res.ModelUsage) > 0 {
+		for _, mu := range res.ModelUsage {
+			cw5 += mu.CacheWrite5mTokens
+			cw1 += mu.CacheWrite1hTokens
+		}
+	}
+	if cw == 0 && (cw5 > 0 || cw1 > 0) {
+		cw = cw5 + cw1
+	}
+	return tokenUse{
+		Input:        res.Usage.Input + cw,
+		Output:       res.Usage.Output,
+		CacheRead:    res.Usage.CacheRead,
+		CacheWrite:   cw,
+		CacheWrite5m: cw5,
+		CacheWrite1h: cw1,
+		CostUSD:      res.TotalCostUSD,
+	}
 }
 
 func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
@@ -502,6 +580,7 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	if in.MaxBudgetUSD > 0 {
 		args = append(args, "--max-budget-usd", strconv.FormatFloat(in.MaxBudgetUSD, 'f', 4, 64))
 	}
+	env := map[string]string{runnerJobEnv: "1"}
 	switch in.perm() {
 	case "read":
 		more, err := claudeReadArgs(work)
@@ -509,13 +588,15 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			return nil, err
 		}
 		args = append(args, more...)
+		env[claudePromptCacheTTLEnv] = claudeShortCacheTTL
+		env[claudeSubagentPromptCacheTTLEnv] = claudeShortCacheTTL
 	case "edit_run":
 		args = append(args, "--permission-mode", "acceptEdits", "--allowedTools", "Read,Grep,Glob,Edit,Write,Bash")
 	default:
 		args = append(args, "--permission-mode", "acceptEdits")
 	}
 	var res *claudeEvent
-	d := &cliDriver{args: args, stdin: prompt, isStream: true, calls: &callClock{}, env: map[string]string{runnerJobEnv: "1"}}
+	d := &cliDriver{args: args, stdin: prompt, isStream: true, calls: &callClock{}, env: env}
 	d.line = func(line []byte, out *logSink) {
 		var ev claudeEvent
 		if json.Unmarshal(line, &ev) != nil {
@@ -557,7 +638,7 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		if res == nil {
 			return "", nil, tokenUse{}, errors.New("claude ended without an answer")
 		}
-		t := tokenUse{Input: res.Usage.Input + res.Usage.CacheCreation, Output: res.Usage.Output, CacheRead: res.Usage.CacheRead, CostUSD: res.TotalCostUSD}
+		t := claudeTokenUse(res)
 		if res.IsError {
 			return res.Result, nil, t, fmt.Errorf("claude reported an error: %s", excerpt(orStr(res.Result, res.Subtype), 300))
 		}

@@ -50,6 +50,10 @@ func isNonDefectClaim(claim string) bool {
 	return nonDefectClaimRE.MatchString(strings.TrimSpace(claim))
 }
 
+// IsNonDefectClaim is isNonDefectClaim for the runner's deterministic
+// pre-filtering of self-negating panel leads before calling Haiku (WP-2404).
+func IsNonDefectClaim(claim string) bool { return isNonDefectClaim(claim) }
+
 // reviewerChains are the chains a review runs: the action's models (else
 // Admin → AI's review models) and its extra reviewers, without repeats.
 func reviewerChains(first []ChainModel, more [][]ChainModel, gateway int64) [][]ChainModel {
