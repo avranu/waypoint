@@ -25,11 +25,8 @@ func TestBurnPriceForTopModels(t *testing.T) {
 			t.Errorf("burnPriceKnown(nil, %q) = %+v (known=%v), want 5.1 price", model, p, known)
 		}
 	}
-	for _, model := range []string{"claude-fable-5", "claude-mythos-5"} {
-		p, known := burnPriceKnown(nil, model)
-		if !known || p.Input != 10 || p.Output != 50 || p.CacheWrite5m != 12.5 || p.CacheWrite1h != 20 || p.CacheRead != 1 {
-			t.Errorf("burnPriceKnown(nil, %q) = %+v (known=%v), want 5.0 price", model, p, known)
-		}
+	if p, known := burnPriceKnown(nil, "claude-fable-5"); !known || p.Input != 10 || p.Output != 50 || p.CacheWrite5m != 12.5 || p.CacheWrite1h != 20 || p.CacheRead != 1 {
+		t.Errorf("burnPriceKnown(nil, claude-fable-5) = %+v (known=%v), want 5.0 price", p, known)
 	}
 	if p, known := burnPriceKnown(nil, "claude-opus-5-5"); !known || p.Output != 20 || p.CacheRead != 0.2 {
 		t.Errorf("opus fallback: %+v (known=%v)", p, known)
@@ -51,6 +48,12 @@ func TestBurnPriceForTopModels(t *testing.T) {
 		"claude-3-5-haiku-20241022",
 		"claude-opus-6",
 		"claude-haiku-5-1",
+		// Not seeded on the server, so not priced by the CLI either.
+		"claude-mythos-5",
+		"claude-opus-4-1-20250805",
+		"claude-opus-4-20250514",
+		"claude-sonnet-4-20250514",
+		"claude-haiku-4-0",
 		"",
 	} {
 		if p, known := burnPriceKnown(nil, model); known || p != (burnPrice{}) {
@@ -144,6 +147,59 @@ func TestBurnFallbackMatchesSeed(t *testing.T) {
 	if count < 20 {
 		t.Fatalf("expected >= 20 seeded model_prices rows, got %d", count)
 	}
+	// And no fallback row the server lacks: the CLI must not price an id the
+	// server leaves unpriced.
+	var n int
+	for _, p := range burnFallbackPrices {
+		if err := d.R.QueryRowContext(ctx, `SELECT count(*) FROM model_prices WHERE model = ?`, p.Model).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 1 {
+			t.Errorf("fallback row %q is not seeded in model_prices", p.Model)
+		}
+	}
+}
+
+// An unpriced Claude id (a model newer than the price table) still counts in
+// the burn tree, at the dearest Claude row, so the burn alert, fan-out budget
+// and quota guard do not go blind to it; the report names it.
+func TestBurnUnknownClaudeModelCountsAtDearest(t *testing.T) {
+	root := t.TempDir()
+	main := filepath.Join(root, "proj", "new.jsonl")
+	t0 := time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC)
+	writeBurnFile(t, main,
+		burnLine("n1", "claude-newname-6-0", t0, 100_000, 1_500_000, 500_000, 0, 0),
+		burnLine("n2", "anthropic/claude-opus-6", t0.Add(30*time.Second), 0, 1_000_000, 0, 0, 0),
+	)
+	tree := newBurnTree()
+	tree.update(burnFiles(main), nil)
+	// Dearest Claude row is claude-fable-5 (10/50, cache read 1):
+	// (100000*10 + 1500000*50 + 500000*1)/1e6 + 1000000*50/1e6 = 76.5 + 50
+	if got := tree.totals().Cost; math.Abs(got-126.5) > 1e-9 {
+		t.Fatalf("unknown Claude ids cost $%.4f, want $126.5 at the dearest Claude rate", got)
+	}
+	rep := tree.report(main)
+	if strings.Join(rep.AssumedPrices, ",") != "anthropic/claude-opus-6,claude-newname-6-0" {
+		t.Fatalf("assumed prices = %v", rep.AssumedPrices)
+	}
+	if !strings.Contains(rep.text(), "no price is known for anthropic/claude-opus-6, claude-newname-6-0") {
+		t.Fatalf("burn text does not name the assumed models:\n%s", rep.text())
+	}
+	c := &cli{dir: t.TempDir()}
+	if out := burnRun(t, c, "new", main, t0.Add(2*time.Minute)); out == "" {
+		t.Fatal("a runaway session on an unpriced Claude model must still trip the burn alert")
+	}
+
+	// A table row that matches with a zero price is honoured, not assumed.
+	zero := newBurnTree()
+	zero.update(burnFiles(main), []burnPrice{{Model: "claude-newname"}, {Model: "anthropic/claude-opus-6"}})
+	if got := zero.totals().Cost; got != 0 || len(zero.Assumed) != 0 {
+		t.Fatalf("zero-priced rows: cost $%.4f, assumed %v", got, zero.Assumed)
+	}
+	// Known Claude ids are never assumed.
+	if _, assumed := burnGuardPrice(nil, "claude-sonnet-5-5"); assumed {
+		t.Fatal("a priced model is not assumed")
+	}
 }
 
 func TestLongContextMultiplierBoundaryAndBuckets(t *testing.T) {
@@ -202,7 +258,10 @@ func TestBurnUnknownModelDoesNotTriggerFalseAlert(t *testing.T) {
 	tree := newBurnTree()
 	tree.update(burnFiles(main), nil)
 	if got := tree.totals().Cost; got != 0 {
-		t.Fatalf("unknown models must not accumulate fake Fable cost: got $%.4f", got)
+		t.Fatalf("unknown non-Claude models must not accumulate fake Fable cost: got $%.4f", got)
+	}
+	if len(tree.Assumed) != 0 {
+		t.Fatalf("non-Claude models are not costed by assumption: %v", tree.Assumed)
 	}
 	c := &cli{dir: t.TempDir()}
 	if out := burnRun(t, c, "unk", main, t0.Add(2*time.Minute)); out != "" {

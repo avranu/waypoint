@@ -29,24 +29,28 @@ type burnPrice struct {
 }
 
 // burnFallbackPrices are used when a model has no prefix match in the server's
-// price table (or when the table has not been fetched). Values agree with the
-// seeded rows in model_prices (0026_usage.sql, 0226_antigravity_model_prices.sql,
-// 0308_claude_model_prices.sql).
+// price table (or when the table has not been fetched). They are exactly the
+// rows seeded in model_prices (0026_usage.sql, 0226_antigravity_model_prices.sql,
+// 0308_claude_model_prices.sql), no more and no less, so the CLI prices no id
+// the server leaves unpriced (TestBurnFallbackMatchesSeed checks both ways).
 var burnFallbackPrices = []burnPrice{
 	{"claude-fable-5-2", 8, 40, 10, 16, 0.2},
 	{"claude-mythos-5-2", 8, 40, 10, 16, 0.2},
 	{"claude-fable-5-1", 10, 50, 12.5, 20, 0.25},
 	{"claude-mythos-5-1", 10, 50, 12.5, 20, 0.25},
 	{"claude-fable-5", 10, 50, 12.5, 20, 1},
-	{"claude-mythos-5", 10, 50, 12.5, 20, 1},
 	{"claude-opus-5-5", 4, 20, 5, 8, 0.2},
 	{"claude-opus-5", 5, 25, 6.25, 10, 0.5},
-	{"claude-opus-4", 5, 25, 6.25, 10, 0.5},
+	{"claude-opus-4-8", 5, 25, 6.25, 10, 0.5},
+	{"claude-opus-4-7", 5, 25, 6.25, 10, 0.5},
+	{"claude-opus-4-6", 5, 25, 6.25, 10, 0.5},
+	{"claude-opus-4-5", 5, 25, 6.25, 10, 0.5},
 	{"claude-sonnet-5-5", 2, 10, 2.5, 4, 0.1},
 	{"claude-sonnet-5", 2, 10, 2.5, 4, 0.2},
-	{"claude-sonnet-4", 3, 15, 3.75, 6, 0.3},
+	{"claude-sonnet-4-6", 3, 15, 3.75, 6, 0.3},
+	{"claude-sonnet-4-5", 3, 15, 3.75, 6, 0.3},
 	{"claude-haiku-5-5", 0.1, 0.5, 0.125, 0.2, 0.01},
-	{"claude-haiku-4", 1, 5, 1.25, 2, 0.1},
+	{"claude-haiku-4-5", 1, 5, 1.25, 2, 0.1},
 	{"gemini-4-neon", 2.5, 15, 0, 0, 0.25},
 	{"gemini-4-hydrogen", 2.5, 15, 0, 0, 0.25},
 	{"gemini-4-carbon", 1.25, 10, 0, 0, 0.125},
@@ -169,6 +173,47 @@ func burnFallbackByID(id string) burnPrice {
 	return burnPrice{}
 }
 
+// burnGuardPrice is the price the burn tree counts a call at: burn alerts,
+// fan-out budgets and the quota guard all read it. A Claude id that matches
+// no row at all, most likely a model released since the price table was
+// last updated, is counted at the dearest Claude row (assumed=true): a spend
+// guard must not go blind to it. Reports (wp report usage, the server) still
+// leave it unpriced. Other unpriced models (Llama, DeepSeek) stay at zero,
+// since a Claude rate would be far above their real one, and a row that
+// matches with a zero price is honoured as set.
+func burnGuardPrice(table []burnPrice, model string) (p burnPrice, assumed bool) {
+	p, known := burnPriceKnown(table, model)
+	if known || p.Model != "" {
+		return p, false
+	}
+	bare := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.IndexByte(bare, '/'); i >= 0 {
+		bare = bare[i+1:]
+	}
+	if !strings.HasPrefix(bare, "claude-") {
+		return p, false
+	}
+	return burnDearestClaude(table), true
+}
+
+// burnDearestClaude is the dearest priced claude-* row of table and the
+// fallbacks: by output, then input, then cache read, so the pick is stable.
+func burnDearestClaude(table []burnPrice) burnPrice {
+	var top burnPrice
+	for _, rows := range [][]burnPrice{table, burnFallbackPrices} {
+		for _, r := range rows {
+			if !strings.HasPrefix(strings.ToLower(r.Model), "claude-") {
+				continue
+			}
+			if r.Output > top.Output ||
+				(r.Output == top.Output && (r.Input > top.Input || (r.Input == top.Input && r.CacheRead > top.CacheRead))) {
+				top = r
+			}
+		}
+	}
+	return top
+}
+
 // burnPricesFile caches the server's price table.
 type burnPricesFile struct {
 	Fetched time.Time   `json:"fetched"`
@@ -232,6 +277,9 @@ type burnTree struct {
 	// AgySteps is what each Antigravity step was counted at: agy rewrites a
 	// step's line as its tokens grow, and the last line is the step's cost.
 	AgySteps map[string]burnStep `json:"agy_steps,omitempty"`
+	// Assumed are the Claude ids of no known price, counted at the dearest
+	// Claude row (burnGuardPrice).
+	Assumed map[string]bool `json:"assumed,omitempty"`
 
 	bounded bool
 	budget  int64
@@ -373,7 +421,7 @@ func (t *burnTree) add(fileID string, a *burnAgent, line []byte, prices []burnPr
 					cw5 += rest
 				}
 			}
-			p := burnPriceFor(prices, model)
+			p := t.price(prices, model)
 			inUSD, outUSD, cw5USD, cw1USD, cr := p.costParts(model, u.Input, u.Output, cw5, cw1, u.CacheRead)
 			cost := inUSD + outUSD + cw5USD + cw1USD + cr
 			ctx := u.Input + u.CacheRead + u.CacheCreation
@@ -394,7 +442,7 @@ func (t *burnTree) add(fileID string, a *burnAgent, line []byte, prices []burnPr
 		return
 	}
 	id := fmt.Sprintf("%s:agy-step-%d", fileID, agy.StepIndex)
-	p := burnPriceFor(prices, model)
+	p := t.price(prices, model)
 	inUSD, outUSD, _, _, cr := p.costParts(model, agy.InputTokens, outTok, 0, 0, agy.CacheReadTokens)
 	cost := inUSD + outUSD + cr
 	ctx := agy.InputTokens + agy.CacheReadTokens
@@ -417,6 +465,18 @@ func (t *burnTree) add(fileID string, a *burnAgent, line []byte, prices []burnPr
 	t.Seen[id] = true
 	t.AgySteps[id] = burnStep{Ctx: ctx, Cost: cost, CR: cr, TS: ts}
 	t.recordBurn(a, model, ctx, cost, cr, ts)
+}
+
+// price is burnGuardPrice, noting the models whose price was assumed.
+func (t *burnTree) price(prices []burnPrice, model string) burnPrice {
+	p, assumed := burnGuardPrice(prices, model)
+	if assumed {
+		if t.Assumed == nil {
+			t.Assumed = map[string]bool{}
+		}
+		t.Assumed[model] = true
+	}
+	return p
 }
 
 func (t *burnTree) recordBurn(a *burnAgent, model string, ctx int64, cost, cr float64, ts int64) {
@@ -582,6 +642,9 @@ type burnReport struct {
 	Cost       float64   `json:"cost"`
 	Minutes    float64   `json:"minutes"`
 	PerHour    float64   `json:"per_hour"`
+	// AssumedPrices are the Claude ids of no known price, counted at the
+	// dearest Claude model's price.
+	AssumedPrices []string `json:"assumed_prices,omitempty"`
 }
 
 func cmdBurn(c *cli, args []string) error {
@@ -619,6 +682,10 @@ func (t *burnTree) report(path string) burnReport {
 	})
 	s := t.totals()
 	r.Calls, r.AvgContext, r.Cost, r.Minutes, r.PerHour = s.Calls, s.avgCtx(), s.Cost, s.minutes(), s.perHour()
+	for m := range t.Assumed {
+		r.AssumedPrices = append(r.AssumedPrices, m)
+	}
+	sort.Strings(r.AssumedPrices)
 	return r
 }
 
@@ -637,6 +704,9 @@ func (r burnReport) text() string {
 		rate = fmt.Sprintf("$%.0f/h", r.PerHour)
 	}
 	fmt.Fprintf(&b, "TOTAL: %d agents, %d calls, avg context %s, $%.2f in %.0f min (%s)", max(len(r.Agents)-1, 0), r.Calls, kTokens(r.AvgContext), r.Cost, r.Minutes, rate)
+	if len(r.AssumedPrices) > 0 {
+		fmt.Fprintf(&b, "\nno price is known for %s: counted at the dearest Claude model's", strings.Join(r.AssumedPrices, ", "))
+	}
 	return b.String()
 }
 
