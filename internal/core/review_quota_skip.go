@@ -739,7 +739,7 @@ func (s *Service) carryDeferredBeforePR(ctx context.Context, bp *beforePR, exist
 		return
 	}
 	var prev beforePR
-	if json.Unmarshal([]byte(raw), &prev) != nil || !(prev.QuotaDeferred || prev.QuotaFollowup != "") {
+	if json.Unmarshal([]byte(raw), &prev) != nil || (!prev.QuotaDeferred && prev.QuotaFollowup == "") {
 		return
 	}
 	if bp.Message == "" {
