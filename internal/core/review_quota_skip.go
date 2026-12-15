@@ -703,32 +703,43 @@ func quotaFollowupMarker(dedupeKey string) string {
 }
 
 // carryDeferredBeforePR fills in any omitted ship intent/metadata on bp from
-// the most recent quota-deferred pre-PR round on the same (repo, branch) when
-// no merged or closed PR intervened since (WP-2393), so resuming with a bare
-// `wp ship` preserves the original message, summary, title, base, and flags.
-func (s *Service) carryDeferredBeforePR(ctx context.Context, bp *beforePR, existing bool) {
+// the quota-deferred pre-PR round this ship resumes (WP-2393), so resuming
+// with a bare `wp ship` preserves the original message, summary, title, base
+// and flags. It resumes one only if it is the newest pre-PR round on (repo,
+// branch) of the same task (issueID, or the follow-up task the deferral
+// filed; a taskless ship, of the branch's taskless rounds) and no pull request
+// from the branch was opened, merged or closed since: another task's ship, a
+// later ship that went on, or a pull request since is not this ship's to
+// inherit from (audit 4647.2).
+func (s *Service) carryDeferredBeforePR(ctx context.Context, bp *beforePR, existing bool, issueID int64) {
 	if bp == nil || bp.Repo == "" || bp.Branch == "" {
 		return
 	}
-	var raw string
-	err := s.db.R.QueryRowContext(ctx, `SELECT w.before_pr
+	var (
+		raw, state string
+		at         int64
+	)
+	key := s.issueKeyByID(ctx, issueID)
+	err := s.db.R.QueryRowContext(ctx, `SELECT w.state, w.before_pr, w.created_at
 		FROM work_log w
-		WHERE w.kind = 'review' AND w.state = ?
-			AND w.before_pr != '' AND json_valid(w.before_pr)
-			AND (coalesce(json_extract(w.before_pr, '$.quota_deferred'), 0) != 0
-				OR coalesce(json_extract(w.before_pr, '$.quota_followup'), '') != '')
+		WHERE w.kind = 'review' AND w.before_pr != '' AND json_valid(w.before_pr)
 			AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(?)
 			AND coalesce(json_extract(w.before_pr, '$.branch'), '') = ?
-			AND NOT EXISTS (SELECT 1 FROM pull_requests p
-				WHERE p.repo = json_extract(w.before_pr, '$.repo') COLLATE NOCASE
-					AND p.head_ref = ? AND p.state IN ('merged', 'closed')
-					AND p.updated_at >= w.created_at)
-		ORDER BY w.id DESC LIMIT 1`, RoundSkipped, bp.Repo, bp.Branch, bp.Branch).Scan(&raw)
-	if err != nil || raw == "" {
+			AND CASE WHEN ? = 0 THEN w.issue_id IS NULL
+				ELSE w.issue_id = ? OR (? != '' AND coalesce(json_extract(w.before_pr, '$.quota_followup'), '') = ?) END
+		ORDER BY w.id DESC LIMIT 1`, bp.Repo, bp.Branch, issueID, issueID, key, key).Scan(&state, &raw, &at)
+	if err != nil || raw == "" || state != RoundSkipped {
+		return
+	}
+	var since bool
+	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pull_requests p
+		WHERE p.repo = ? COLLATE NOCASE AND p.head_ref = ?
+			AND (p.created_at >= ? OR (p.state IN ('merged', 'closed') AND p.updated_at >= ?)))`,
+		bp.Repo, bp.Branch, at, at).Scan(&since); err != nil || since {
 		return
 	}
 	var prev beforePR
-	if json.Unmarshal([]byte(raw), &prev) != nil {
+	if json.Unmarshal([]byte(raw), &prev) != nil || !(prev.QuotaDeferred || prev.QuotaFollowup != "") {
 		return
 	}
 	if bp.Message == "" {

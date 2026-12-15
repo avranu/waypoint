@@ -451,7 +451,10 @@ func TestLowClaudeQuotaNoCompetentModelPushesAndFilesIdempotentFollowup(t *testi
 	a.stopWith("Resuming review after reset.")
 	resumedRoundID := a.step().reviewID.Int64
 	resumedBP := roundBeforePR(a.ctx, a.s.db.R, resumedRoundID)
-	if resumedBP == nil || resumedBP.Message != msg || resumedBP.Summary != summary {
+	if resumedBP == nil {
+		t.Fatalf("resumed round %d has no before_pr", resumedRoundID)
+	}
+	if resumedBP.Message != msg || resumedBP.Summary != summary {
 		t.Fatalf("resumed before_pr lost preserved intent: got msg=%q summary=%q, want msg=%q summary=%q",
 			resumedBP.Message, resumedBP.Summary, msg, summary)
 	}
@@ -1104,6 +1107,74 @@ func TestLowQuotaRoundRunsOffClaudeWithItsSessionRunnerOffline(t *testing.T) {
 	}
 	if armedAt == nil {
 		t.Fatal("the reviewed pull request wasn't armed")
+	}
+}
+
+// TestCarryDeferredBeforePROnlyResumesItsOwnDeferral: a bare wp ship takes
+// the omitted intent of the quota-deferred round it resumes, the newest
+// pre-PR round of the same task (or of the follow-up task the deferral filed)
+// on the branch, and of no other: not another task's, not one a later round
+// went on from, not one a pull request from the branch was opened since
+// (audit 4647.2).
+func TestCarryDeferredBeforePROnlyResumesItsOwnDeferral(t *testing.T) {
+	a, _, _ := firstEnv(t)
+	taskA := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Deferred task"})
+	taskC := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Another task on the branch"})
+	followup := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Follow-up"})
+	now := a.clockNow().UnixMilli()
+	deferred := func(id, issueID, at int64) {
+		t.Helper()
+		bp := fmt.Sprintf(`{"repo":"acme/app","branch":"wp-carry","head_sha":"%s","message":"M1","summary":"S1","title":"T1","draft":true,"quota_deferred":true,"quota_followup":"%s"}`, shippedHead, followup.Key)
+		a.exec2(`INSERT INTO work_log(id, issue_id, project_id, kind, state, before_pr, created_at, updated_at) VALUES (?, ?, ?, 'review', ?, ?, ?, ?)`,
+			id, issueID, a.p.ID, RoundSkipped, bp, at, at)
+	}
+	carry := func(issueID int64) beforePR {
+		t.Helper()
+		bp := beforePR{Repo: "acme/app", Branch: "wp-carry"}
+		a.s.carryDeferredBeforePR(a.ctx, &bp, false, issueID)
+		return bp
+	}
+	deferred(100, taskA.ID, now)
+	if bp := carry(taskA.ID); bp.Message != "M1" || bp.Summary != "S1" || bp.Title != "T1" || !bp.Draft {
+		t.Fatalf("the deferred task's own resume = %+v, want M1/S1/T1 draft", bp)
+	}
+	if bp := carry(followup.ID); bp.Message != "M1" {
+		t.Fatalf("a resume from the deferral's follow-up task = %+v, want M1", bp)
+	}
+	if bp := carry(taskC.ID); bp.Message != "" || bp.Title != "" || bp.Draft {
+		t.Fatalf("another task's ship of the branch = %+v, want nothing carried", bp)
+	}
+	if bp := carry(0); bp.Message != "" {
+		t.Fatalf("a taskless ship of the branch = %+v, want nothing carried from a task's deferral", bp)
+	}
+	explicit := beforePR{Repo: "acme/app", Branch: "wp-carry", Message: "M2", Ready: true}
+	a.s.carryDeferredBeforePR(a.ctx, &explicit, false, taskA.ID)
+	if explicit.Message != "M2" || explicit.Draft || !explicit.Ready || explicit.Summary != "S1" {
+		t.Fatalf("a resume naming its own message and ready = %+v, want M2 ready with S1 carried", explicit)
+	}
+
+	// A pull request opened from the branch since: the deferral isn't resumed.
+	var forgeID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM forges LIMIT 1`).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	a.exec2(`INSERT INTO pull_requests(forge_id, repo, number, title, head_ref, base_ref, head_sha, state, created_at, updated_at)
+		VALUES (?, 'acme/app', 7, 'Opened since', 'wp-carry', 'main', ?, 'open', ?, ?)`, forgeID, shippedHead, now+10, now+10)
+	if bp := carry(taskA.ID); bp.Message != "" {
+		t.Fatalf("resume after a pull request opened from the branch = %+v, want nothing carried", bp)
+	}
+	a.exec2(`DELETE FROM pull_requests WHERE number = 7`)
+
+	// A later round of the task on the branch went on from the deferral.
+	a.exec2(`INSERT INTO work_log(id, issue_id, project_id, kind, state, before_pr, created_at, updated_at) VALUES (101, ?, ?, 'review', ?, ?, ?, ?)`,
+		taskA.ID, a.p.ID, RoundDone, `{"repo":"acme/app","branch":"wp-carry","message":"later"}`, now+20, now+20)
+	if bp := carry(taskA.ID); bp.Message != "" {
+		t.Fatalf("resume after a later round went on = %+v, want nothing carried", bp)
+	}
+	// Deferred again after it: that newest deferral is resumed.
+	deferred(102, taskA.ID, now+30)
+	if bp := carry(taskA.ID); bp.Message != "M1" {
+		t.Fatalf("resume of the newest deferral = %+v, want M1", bp)
 	}
 }
 
