@@ -1603,8 +1603,7 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 	// Only Claude Code sends PostModelSwitch, so on another harness it is a
 	// bare claim (bareSwitch), held to the rule CLI headers follow: the first
 	// model unless the session stopped without one, after that only a
-	// downgrade. Even on Claude Code, PostModelSwitch cannot fill an empty
-	// row that stopped without a model.
+	// downgrade.
 	if evModel := strings.TrimSpace(ev.Model); evModel != "" && !strings.EqualFold(evModel, "auto") && len(evModel) <= 100 && evModel != x.Model {
 		allowModel := false
 		nonClaude := x.CLI != "" && x.CLI != "claude"
@@ -1612,15 +1611,9 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		claim := ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || ev.Event == "Stop" || bareSwitch
 		switch {
 		case ev.Event == "PostModelSwitch" && !nonClaude:
-			if x.Model != "" {
-				allowModel = true
-			} else if created || x.stored == SessionWorking {
-				locked, err := modelUnknownLocked(ctx, t, x.ID)
-				if err != nil {
-					return nil, false, err
-				}
-				allowModel = !locked
-			}
+			// Claude Code's own /model switch: always the session's model now
+			// (a Claude session is never model_unknown-locked).
+			allowModel = true
 		case ev.Event == "SessionStart" && created:
 			allowModel = true
 		case claim && x.Model != "" &&

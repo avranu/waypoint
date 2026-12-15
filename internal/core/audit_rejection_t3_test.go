@@ -10,9 +10,10 @@ import (
 // SessionStart, leaving agent_sessions.model empty so rejections of Haiku
 // findings were refused as "doesn't know which model". Claude sessions now
 // accept their first model from an active hook or X-Waypoint-Model header
-// (populated from the local transcript) before any Stop without a model, while
-// enforcing the same downgrade-only, Stop model_unknown-lock, and snapshot
-// anti-spoofing guards as non-Claude harnesses (WP-2036, WP-2228).
+// (populated from the local transcript), while enforcing the same
+// downgrade-only and snapshot anti-spoofing guards as non-Claude harnesses
+// (WP-2036, WP-2228). Unlike them, a Claude session is not locked unknown by a
+// model-less Stop or SessionEnd.
 
 func refusedUnknown(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "doesn't know which model")
@@ -117,33 +118,81 @@ func TestClaudeEmptySessionStartFillsModelOnHeaderOrHookAndEnforcesDowngradeOnly
 	}
 }
 
-func TestClaudeStopWithoutModelLocksOutAllLaterClaims(t *testing.T) {
+// A Claude session whose Stop (or SessionEnd) carried no model — the transcript
+// was unreadable or not yet flushed — is not locked unknown: the model the
+// CLI's headers or a /model switch report later still ranks it (audit 4685).
+func TestClaudeStopWithoutModelDoesNotLockLaterClaims(t *testing.T) {
 	re := newRejectionEnv(t, "claude/haiku")
 	ag := *re.admin
 	ag.Agent = "anthropic/claude-code"
 
+	modelOf := func(id int64) string {
+		t.Helper()
+		var m string
+		if err := re.s.db.R.QueryRow(`SELECT model FROM agent_sessions WHERE id = ?`, id).Scan(&m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
 	for _, tc := range []struct {
 		name   string
 		events []HookEvent
+		fill   func(sid string, id int64) // the later claim that must now rank the session
 	}{
 		{
-			name: "stop_first",
+			name: "stop_first_then_header",
 			events: []HookEvent{
 				hook("devhost", "claude-stop-first", "Stop", func(ev *HookEvent) { ev.CLI = "claude" }),
 			},
+			fill: func(sid string, id int64) {
+				re.s.ObserveSessionHeaderModel(re.ctx, &ag, id, sid, "devhost", "claude-opus-5-5", "high")
+			},
 		},
 		{
-			name: "empty_start_then_empty_stop",
+			name: "empty_start_empty_stop_then_header",
 			events: []HookEvent{
 				hook("devhost", "claude-empty-stop", "SessionStart", func(ev *HookEvent) { ev.CLI = "claude" }),
 				hook("devhost", "claude-empty-stop", "Stop", func(ev *HookEvent) { ev.CLI = "claude" }),
 			},
+			fill: func(sid string, id int64) {
+				re.s.ObserveSessionHeaderModel(re.ctx, &ag, id, sid, "devhost", "claude-opus-5-5", "high")
+			},
 		},
 		{
-			name: "empty_start_then_session_end",
+			// An idle Claude session still takes the user's /model switch.
+			name: "empty_start_empty_stop_then_model_switch",
+			events: []HookEvent{
+				hook("devhost", "claude-idle-switch", "SessionStart", func(ev *HookEvent) { ev.CLI = "claude" }),
+				hook("devhost", "claude-idle-switch", "Stop", func(ev *HookEvent) { ev.CLI = "claude" }),
+			},
+			fill: func(sid string, id int64) {
+				if _, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
+					hook("devhost", sid, "PostModelSwitch", func(ev *HookEvent) {
+						ev.CLI = "claude"
+						ev.Model = "claude-opus-5-5"
+					}),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "empty_start_then_session_end_then_header",
 			events: []HookEvent{
 				hook("devhost", "claude-empty-end", "SessionStart", func(ev *HookEvent) { ev.CLI = "claude" }),
 				hook("devhost", "claude-empty-end", "SessionEnd", func(ev *HookEvent) { ev.CLI = "claude" }),
+			},
+			fill: func(sid string, id int64) {
+				// The row was ended; a resumed session's hook reopens it.
+				if _, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
+					hook("devhost", sid, "SessionStart", func(ev *HookEvent) { ev.CLI = "claude"; ev.Source = "resume" }),
+					hook("devhost", sid, "PostModelSwitch", func(ev *HookEvent) {
+						ev.CLI = "claude"
+						ev.Model = "claude-opus-5-5"
+					}),
+				}); err != nil {
+					t.Fatal(err)
+				}
 			},
 		},
 	} {
@@ -153,40 +202,14 @@ func TestClaudeStopWithoutModelLocksOutAllLaterClaims(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			fable := "claude-fable-5-2"
-			// None of SessionStart, UserPromptSubmit, PostModelSwitch, a
-			// Snapshot, or X-Waypoint-Model may unlock a Stop-locked session.
-			if _, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
-				hook("devhost", sid, "SessionStart", func(ev *HookEvent) {
-					ev.CLI = "claude"
-					ev.Model = fable
-				}),
-				hook("devhost", sid, "UserPromptSubmit", func(ev *HookEvent) {
-					ev.CLI = "claude"
-					ev.Prompt = "reopen"
-					ev.Model = fable
-					ev.Snapshot = &HookSnapshot{Model: &fable}
-				}),
-				hook("devhost", sid, "PostModelSwitch", func(ev *HookEvent) {
-					ev.CLI = "claude"
-					ev.Model = fable
-				}),
-			}); err != nil {
-				t.Fatal(err)
-			}
-			re.s.ObserveSessionHeaderModel(re.ctx, &ag, res.Session, sid, "devhost", fable, "max")
-
-			var stored string
-			if err := re.s.db.R.QueryRow(`SELECT model FROM agent_sessions WHERE id = ?`, res.Session).Scan(&stored); err != nil {
-				t.Fatal(err)
-			}
-			if stored != "" {
-				t.Fatalf("Stop-locked session model = %q, want empty", stored)
-			}
 			actor := ag
 			actor.Session = res.Session
 			if err := re.reject(&actor, 1, "a.go:1"); !refusedUnknown(err) {
-				t.Fatalf("Stop-locked session was not refused as unknown: err = %v", err)
+				t.Fatalf("before any model: not refused as unknown: err = %v", err)
+			}
+			tc.fill(sid, res.Session)
+			if m := modelOf(res.Session); m != "claude-opus-5-5" {
+				t.Fatalf("after the later claim: model = %q, want claude-opus-5-5", m)
 			}
 		})
 	}
