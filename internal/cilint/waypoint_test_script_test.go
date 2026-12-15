@@ -417,7 +417,7 @@ func TestGolangciLintRealFlagsAndUntrackedNewFromRev(t *testing.T) {
 		}
 	}
 	if bin == "" {
-		return
+		t.Skip("golangci-lint is not installed")
 	}
 
 	dir := t.TempDir()
