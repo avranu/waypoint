@@ -792,3 +792,882 @@ func TestRecordSessionActivityReadVsWriteSemantics(t *testing.T) {
 		t.Fatalf("ended session was revived: state=%q ended=%v branch=%q", sess.stored, sess.EndedAt, sess.Branch)
 	}
 }
+
+// Audit 4743.2 & 4743.9: A repo-less session or session on another repo never
+// defers a PR with pr.Repo != "", and an unauthorized user's session never
+// defers a PR while an active project editor or global admin does.
+func TestBabysitLiveSessionRepoMatchAndAuthorization(t *testing.T) {
+	t.Run("repo-less and different-repo sessions do not defer PR with repo", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			repo string
+		}{
+			{"repo-less session", ""},
+			{"different repo session", "other/repo"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				be := newBabysitEnv(t)
+				be.runnerOnline()
+				be.sg.noRetry = true
+				pr := be.open()
+				be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "test", State: CheckFailed})
+				if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := be.s.StartBabysit(be.ctx, be.admin, pr.ID, BabysitInput{Via: "manual"}); err != nil {
+					t.Fatal(err)
+				}
+				be.s.Wait()
+
+				agy := *be.admin
+				agy.Agent = "google/antigravity"
+				if sid := be.s.EnsureCLISessionWithContext(be.ctx, &agy, CLISessionContext{
+					CLIID: "agy-repo-" + tc.name, Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: pr.HeadRef, Repo: tc.repo,
+				}); sid == 0 {
+					t.Fatal("EnsureCLISessionWithContext returned 0")
+				}
+
+				be.s.babysitStep(be.ctx, pr.ID, false)
+				cur := be.babysit()
+				if cur.JobID == 0 || cur.Round == 0 || isLiveSessionWait(cur.Wait) {
+					t.Fatalf("%s unexpectedly deferred babysit: state=%q wait=%q round=%d job=%d",
+						tc.name, cur.State, cur.Wait, cur.Round, cur.JobID)
+				}
+			})
+		}
+	})
+
+	t.Run("user authorization on PR project", func(t *testing.T) {
+		type userCase struct {
+			name      string
+			isAdmin   bool
+			role      string // "", "viewer", "editor", "owner"
+			disabled  bool
+			wantDefer bool
+		}
+		cases := []userCase{
+			{"non-member user cannot defer", false, "", false, false},
+			{"project viewer cannot defer", false, "viewer", false, false},
+			{"disabled project editor cannot defer", false, "editor", true, false},
+			{"disabled global admin cannot defer", true, "", true, false},
+			{"active project editor defers", false, "editor", false, true},
+			{"active project owner defers", false, "owner", false, true},
+			{"active global admin defers", true, "", false, true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				be := newBabysitEnv(t)
+				be.runnerOnline()
+				be.sg.noRetry = true
+				pr := be.open()
+				be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "test", State: CheckFailed})
+				if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := be.s.StartBabysit(be.ctx, be.admin, pr.ID, BabysitInput{Via: "manual"}); err != nil {
+					t.Fatal(err)
+				}
+				be.s.Wait()
+
+				u := be.user("otheruser", tc.isAdmin)
+				if tc.role != "" {
+					if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, "otheruser", tc.role); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.disabled {
+					if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE users SET disabled = 1 WHERE id = ?`, u.User.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				now := be.s.nowMS()
+				if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, title, repo, branch, state, started_at, last_seen_at)
+					VALUES (?, 'box', 'auth-sess', 'antigravity', 'google/antigravity', 'Other user session', ?, ?, 'working', ?, ?)`,
+					u.User.ID, pr.Repo, pr.HeadRef, now, now); err != nil {
+					t.Fatal(err)
+				}
+
+				be.s.babysitStep(be.ctx, pr.ID, false)
+				cur := be.babysit()
+				gotDefer := cur.JobID == 0 && cur.Round == 0 && cur.State == BabysitWatching && isLiveSessionWait(cur.Wait)
+				if gotDefer != tc.wantDefer {
+					t.Fatalf("%s: defer=%v want %v (state=%q wait=%q round=%d job=%d)",
+						tc.name, gotDefer, tc.wantDefer, cur.State, cur.Wait, cur.Round, cur.JobID)
+				}
+			})
+		}
+	})
+}
+
+// Audit 4743.5: Server ignores "(detached ...)" in CLI session headers and
+// heartbeats so older wp binaries cannot clobber agent_sessions.branch, and
+// liveSessionOnPRQ preserves linked-issue/PR-claim deferral during detached HEAD.
+func TestBabysitLiveSessionDetachedHeadTolerance(t *testing.T) {
+	t.Run("server ignores detached branch in headers and heartbeats", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		agy := *be.admin
+		agy.Agent = "google/antigravity"
+
+		// Creating with "(detached abc1234)" leaves branch empty.
+		sidNew := be.s.EnsureCLISessionWithContext(be.ctx, &agy, CLISessionContext{
+			CLIID: "agy-det-new", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: "(detached abc1234)", Repo: "me/app",
+		})
+		if sidNew == 0 {
+			t.Fatal("EnsureCLISessionWithContext returned 0")
+		}
+		sessNew, err := be.s.sessionByID(be.ctx, be.s.db.R, be.admin, sidNew)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sessNew.Branch != "" {
+			t.Fatalf("new session stored detached branch %q, want empty", sessNew.Branch)
+		}
+
+		// Existing session with real branch is NOT clobbered by EnsureCLISessionWithContext,
+		// RecordSessionActivity, or HeartbeatSession sending "(detached ...)".
+		sid := be.s.EnsureCLISessionWithContext(be.ctx, &agy, CLISessionContext{
+			CLIID: "agy-det-keep", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: "feat/real", Repo: "me/app",
+		})
+		if sid == 0 {
+			t.Fatal("EnsureCLISessionWithContext returned 0")
+		}
+		agy.Session = sid
+		be.setClock(be.s.now().Add(2 * time.Minute))
+		be.s.EnsureCLISessionWithContext(be.ctx, &agy, CLISessionContext{
+			CLIID: "agy-det-keep", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: "(detached deadbee)", Repo: "me/app",
+		})
+		be.setClock(be.s.now().Add(2 * time.Minute))
+		be.s.RecordSessionActivity(be.ctx, &agy, sid, "agy-det-keep", "box", "", "", "(detached 1234567)", "me/app", true)
+		be.setClock(be.s.now().Add(2 * time.Minute))
+		if err := be.s.HeartbeatSession(be.ctx, &agy, "agy-det-keep", "box", "(detached 89abcde)", "me/app"); err != nil {
+			t.Fatal(err)
+		}
+		sess, err := be.s.sessionByID(be.ctx, be.s.db.R, be.admin, sid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sess.Branch != "feat/real" {
+			t.Fatalf("detached header clobbered branch: got %q, want feat/real", sess.Branch)
+		}
+	})
+
+	t.Run("hook-recorded detached HEAD keeps linked-issue and PR-claim deferral", func(t *testing.T) {
+		for _, mode := range []string{"agent_runs", "session_issue", "pr_claims"} {
+			t.Run(mode, func(t *testing.T) {
+				be := newBabysitEnv(t)
+				be.runnerOnline()
+				be.sg.noRetry = true
+				pr := be.open()
+				be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "test", State: CheckFailed})
+				if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := be.s.StartBabysit(be.ctx, be.admin, pr.ID, BabysitInput{Via: "manual"}); err != nil {
+					t.Fatal(err)
+				}
+				be.s.Wait()
+
+				now := be.s.nowMS()
+				var issueID any
+				var createdIssue *IssueDetail
+				if mode != "pr_claims" {
+					var err error
+					createdIssue, err = be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Linked task " + mode})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO external_links(issue_id, kind, repo, number, url, created_at) VALUES (?, 'pull', ?, ?, ?, ?)`,
+						createdIssue.ID, pr.Repo, pr.Number, pr.URL, now); err != nil {
+						t.Fatal(err)
+					}
+					if mode == "session_issue" {
+						issueID = createdIssue.ID
+					}
+				}
+				res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, title, repo, branch, issue_id, state, started_at, last_seen_at)
+					VALUES (?, 'box', 'det-fallback', 'claude', 'anthropic/claude-code', 'Mid-rebase session', ?, '(detached abc1234)', ?, 'working', ?, ?)`,
+					be.admin.User.ID, pr.Repo, issueID, now, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sid, _ := res.LastInsertId()
+				switch mode {
+				case "agent_runs":
+					if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO agent_runs(issue_id, session_id, agent, started_at) VALUES (?, ?, 'claude', ?)`,
+						createdIssue.ID, sid, now); err != nil {
+						t.Fatal(err)
+					}
+				case "pr_claims":
+					if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO pr_claims(pull_id, session_id, claimed_at, expires_at) VALUES (?, ?, ?, ?)`,
+						pr.ID, sid, now, now+int64(time.Hour/time.Millisecond)); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				be.s.babysitStep(be.ctx, pr.ID, false)
+				cur := be.babysit()
+				if cur.JobID != 0 || cur.State != BabysitWatching || !isLiveSessionWait(cur.Wait) {
+					t.Fatalf("%s with detached HEAD did not defer: state=%q wait=%q job=%d", mode, cur.State, cur.Wait, cur.JobID)
+				}
+			})
+		}
+	})
+}
+
+// Audit 4743.6: Held protected-file pushes (applyHeld and already-queued
+// babysitHeldSource jobs) defer while a live session is active and resume cleanly.
+func TestBabysitHeldEditDefersToLiveSession(t *testing.T) {
+	t.Run("applyHeld defers auto-allowed held edit without overwriting wait then resumes", func(t *testing.T) {
+		be, pr, job := protHeldEnv(t)
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldSays(heldAllow, false, true, true, "A cleaned-up command.")
+
+		agy := *be.admin
+		agy.Agent = "google/antigravity"
+		be.s.EnsureCLISessionWithContext(be.ctx, &agy, CLISessionContext{
+			CLIID: "agy-held-auto", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: pr.HeadRef, Repo: pr.Repo,
+		})
+
+		be.finishHeld(job, protHeldCI, false)
+		h := be.heldOf()
+		if h == nil || h.State != heldVerified || len(be.heldJobs()) != 0 {
+			t.Fatalf("expected held edit deferred in heldVerified with 0 jobs, got held=%+v jobs=%v", h, be.heldJobs())
+		}
+		b := be.babysit()
+		if b.State != BabysitWatching || !isLiveSessionWait(b.Wait) {
+			t.Fatalf("expected live-session wait after applyHeld defer, got state=%q wait=%q", b.State, b.Wait)
+		}
+
+		// Re-running step via heldWait must preserve live-session wait (never overwrite with "owner's access can be read").
+		be.step()
+		b2 := be.babysit()
+		if !isLiveSessionWait(b2.Wait) || strings.Contains(b2.Wait, "owner's access") || len(be.heldJobs()) != 0 {
+			t.Fatalf("heldWait overwrote wait or queued job while live session active: wait=%q jobs=%v", b2.Wait, be.heldJobs())
+		}
+
+		// Ending the live session lets heldWait enqueue the held push job.
+		if _, err := be.s.SessionHook(be.ctx, &agy, []HookEvent{{
+			Event: "SessionEnd", SessionID: "agy-held-auto", Machine: "box", CLI: "antigravity", At: be.s.now().Add(time.Second).UnixMilli(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.s.Wait()
+		h = be.heldOf()
+		if h == nil || h.State != heldApplying || len(be.heldJobs()) != 1 {
+			t.Fatalf("expected held edit to resume applying after SessionEnd, got held=%+v jobs=%v", h, be.heldJobs())
+		}
+	})
+
+	t.Run("applyHeld defers person-approved held edit without overwriting wait then resumes", func(t *testing.T) {
+		be, pr, job := protHeldEnv(t)
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
+		be.finishHeld(job, protHeldCI, false)
+		h := be.heldOf()
+		if h == nil || h.State != heldAsked {
+			t.Fatalf("expected heldAsked, got %+v", h)
+		}
+
+		agy := *be.admin
+		agy.Agent = "google/antigravity"
+		be.s.EnsureCLISessionWithContext(be.ctx, &agy, CLISessionContext{
+			CLIID: "agy-held-approved", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: pr.HeadRef, Repo: pr.Repo,
+		})
+
+		var reqID int64
+		if err := be.s.db.R.QueryRow(`SELECT id FROM requests WHERE tool_use_id LIKE ?`, heldRequestKey+"%").Scan(&reqID); err != nil {
+			t.Fatal(err)
+		}
+		q := be.request(reqID)
+		if _, err := be.s.DecideRequest(be.ctx, be.admin, q.Ref, RequestDecision{Decision: "answer", Text: heldPush}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.s.Wait()
+
+		h = be.heldOf()
+		b := be.babysit()
+		if h == nil || h.State != heldAsked || len(be.heldJobs()) != 0 || !isLiveSessionWait(b.Wait) {
+			t.Fatalf("approved held edit did not defer cleanly: held=%+v jobs=%v state=%q wait=%q", h, be.heldJobs(), b.State, b.Wait)
+		}
+		// Another step through heldWait must NOT overwrite live-session wait.
+		be.step()
+		if b2 := be.babysit(); !isLiveSessionWait(b2.Wait) || strings.Contains(b2.Wait, "owner's access") {
+			t.Fatalf("approved heldWait overwrote wait: %q", b2.Wait)
+		}
+
+		// Ending the live session resumes and queues the held push job.
+		if _, err := be.s.SessionHook(be.ctx, &agy, []HookEvent{{
+			Event: "SessionEnd", SessionID: "agy-held-approved", Machine: "box", CLI: "antigravity", At: be.s.now().Add(time.Second).UnixMilli(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.s.Wait()
+		h = be.heldOf()
+		if h == nil || h.State != heldApplying || len(be.heldJobs()) != 1 {
+			t.Fatalf("expected approved held edit to apply after SessionEnd, got held=%+v jobs=%v", h, be.heldJobs())
+		}
+	})
+
+	t.Run("queued babysitHeldSource job is skipped by RunnerPoll during live session and claimed after", func(t *testing.T) {
+		be, pr, job := protHeldEnv(t)
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldSays(heldAllow, false, true, true, "clean")
+		be.finishHeld(job, protHeldCI, false)
+		heldJobs := be.heldJobs()
+		if len(heldJobs) != 1 {
+			t.Fatalf("expected 1 queued held job, got %v", heldJobs)
+		}
+		heldJobID := heldJobs[0]
+
+		unrelated, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+			Kind:    JobAgent,
+			OwnerID: be.admin.User.ID,
+			Input:   json.RawMessage(`{"cli":"claude","prompt":"hi","repo":"https://git.example.com/me/app.git"}`),
+			Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		agy := *be.admin
+		agy.Agent = "google/antigravity"
+		be.s.EnsureCLISessionWithContext(be.ctx, &agy, CLISessionContext{
+			CLIID: "agy-held-claim", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: pr.HeadRef, Repo: pr.Repo,
+		})
+
+		runners, err := be.s.ownerRunners(be.ctx, be.admin.User.ID)
+		if err != nil || len(runners) == 0 {
+			t.Fatalf("ownerRunners: %v, %d", err, len(runners))
+		}
+		zero := 0.0
+		work, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: runners[0].ID, Wait: &zero})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if work.Job == nil || work.Job.ID != unrelated.ID {
+			t.Fatalf("RunnerPoll claimed %+v, want unrelated job #%d (skipping held job #%d)", work.Job, unrelated.ID, heldJobID)
+		}
+		be.s.Wait()
+
+		// Ending the live session lets RunnerPoll claim the queued held push job.
+		if _, err := be.s.SessionHook(be.ctx, &agy, []HookEvent{{
+			Event: "SessionEnd", SessionID: "agy-held-claim", Machine: "box", CLI: "antigravity", At: be.s.now().Add(time.Second).UnixMilli(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		work2, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: runners[0].ID, Wait: &zero})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if work2.Job == nil || work2.Job.ID != heldJobID {
+			t.Fatalf("RunnerPoll after SessionEnd claimed %+v, want held job #%d", work2.Job, heldJobID)
+		}
+	})
+}
+
+// Audit 4743.8, 4743.19, 4743.20: Dedicated Prometheus metrics for live-session
+// withdrawals (separate from push withdrawals), deferrals, and cap releases.
+func TestBabysitLiveSessionMetrics(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	be.sg.noRetry = true
+	pr := be.open()
+	be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "test", State: CheckFailed})
+	if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
+		t.Fatal(err)
+	}
+	be.start(pr)
+	be.step()
+	if be.babysit().JobID == 0 {
+		t.Fatal("expected queued babysit round")
+	}
+
+	beforePushWithdrawn := counterValue(t, babysitRoundsWithdrawn)
+	beforeLiveWithdrawn := counterValue(t, babysitLiveSessionWithdrawals)
+	beforeStepDefer := counterValue(t, babysitLiveSessionDeferrals.WithLabelValues("step"))
+	beforeCapRelease := counterValue(t, babysitLiveSessionCapReleases)
+
+	// Start a live session and withdraw the queued round via babysitStep.
+	agy := *be.admin
+	agy.Agent = "google/antigravity"
+	sid := be.s.EnsureCLISessionWithContext(be.ctx, &agy, CLISessionContext{
+		CLIID: "agy-metrics", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: pr.HeadRef, Repo: pr.Repo,
+	})
+	agy.Session = sid
+	be.step()
+
+	if got := counterValue(t, babysitRoundsWithdrawn) - beforePushWithdrawn; got != 0 {
+		t.Fatalf("live-session withdrawal incremented babysitRoundsWithdrawn by %v, want 0", got)
+	}
+	if got := counterValue(t, babysitLiveSessionWithdrawals) - beforeLiveWithdrawn; got != 1 {
+		t.Fatalf("babysitLiveSessionWithdrawals delta = %v, want 1", got)
+	}
+	if got := counterValue(t, babysitLiveSessionDeferrals.WithLabelValues("step")) - beforeStepDefer; got != 1 {
+		t.Fatalf("babysitLiveSessionDeferrals[step] delta = %v, want 1", got)
+	}
+
+	// Expire liveSessionDeferMax and verify cap release counter increments ONCE.
+	later := be.babysit().WaitSince.Add(liveSessionDeferMax + time.Minute)
+	be.setClock(later)
+	if err := be.s.HeartbeatSession(be.ctx, &agy, "agy-metrics", "box", pr.HeadRef, pr.Repo); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ?`, later.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	be.step()
+	if got := counterValue(t, babysitLiveSessionCapReleases) - beforeCapRelease; got != 1 {
+		t.Fatalf("babysitLiveSessionCapReleases delta = %v, want 1", got)
+	}
+	// A subsequent step and RunnerPoll after moving to BabysitWorking must NOT re-increment.
+	be.step()
+	runners, _ := be.s.ownerRunners(be.ctx, be.admin.User.ID)
+	zero := 0.0
+	if _, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: runners[0].ID, Wait: &zero}); err != nil {
+		t.Fatal(err)
+	}
+	if got := counterValue(t, babysitLiveSessionCapReleases) - beforeCapRelease; got != 1 {
+		t.Fatalf("babysitLiveSessionCapReleases re-incremented to %v, want 1", got)
+	}
+}
+
+// Audit 4743.10-17: Negative cases (other branch, idle session, running job not
+// withdrawn), isolated EnsureCLISessionWithContext cadence, two-session end,
+// exact freshness/cap boundaries, linked-issue/PR-claim fallbacks, armed PR
+// frontRounds deferral, and combined early-round wait wakeup on SessionEnd.
+func TestBabysitLiveSessionEdgeCases(t *testing.T) {
+	t.Run("other branch and idle session do not defer", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			branch string
+			state  string
+		}{
+			{"session on another branch", "feat/unrelated", SessionWorking},
+			{"idle session on same branch", bsPR.HeadRef, SessionIdle},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				be := newBabysitEnv(t)
+				be.runnerOnline()
+				be.sg.noRetry = true
+				pr := be.open()
+				be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "test", State: CheckFailed})
+				if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := be.s.StartBabysit(be.ctx, be.admin, pr.ID, BabysitInput{Via: "manual"}); err != nil {
+					t.Fatal(err)
+				}
+				be.s.Wait()
+
+				now := be.s.nowMS()
+				if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, title, repo, branch, state, started_at, last_seen_at)
+					VALUES (?, 'box', 'neg-1', 'antigravity', 'google/antigravity', 'Neg', ?, ?, ?, ?, ?)`,
+					be.admin.User.ID, pr.Repo, tc.branch, tc.state, now, now); err != nil {
+					t.Fatal(err)
+				}
+				be.step()
+				cur := be.babysit()
+				if cur.JobID == 0 || cur.Round == 0 || isLiveSessionWait(cur.Wait) {
+					t.Fatalf("%s deferred unexpectedly: state=%q wait=%q round=%d job=%d", tc.name, cur.State, cur.Wait, cur.Round, cur.JobID)
+				}
+			})
+		}
+	})
+
+	t.Run("already-running babysit job is not withdrawn when live session appears", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		be.sg.noRetry = true
+		pr := be.open()
+		be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "test", State: CheckFailed})
+		if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		be.start(pr)
+		be.step()
+		jobID := be.babysit().JobID
+		if jobID == 0 {
+			t.Fatal("expected queued job")
+		}
+
+		// Claim the job so it transitions to 'running'.
+		runners, _ := be.s.ownerRunners(be.ctx, be.admin.User.ID)
+		zero := 0.0
+		work, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: runners[0].ID, Wait: &zero})
+		if err != nil || work.Job == nil || work.Job.ID != jobID {
+			t.Fatalf("expected runner to claim job #%d, got %+v (%v)", jobID, work, err)
+		}
+
+		// Start a live session on the branch and step babysit; running job stays untouched.
+		agy := *be.admin
+		agy.Agent = "google/antigravity"
+		be.s.EnsureCLISessionWithContext(be.ctx, &agy, CLISessionContext{
+			CLIID: "agy-running", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: pr.HeadRef, Repo: pr.Repo,
+		})
+		be.step()
+
+		var state string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state FROM runner_jobs WHERE id = ?`, jobID).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		cur := be.babysit()
+		if state != "running" || cur.JobID != jobID || cur.State != BabysitWorking {
+			t.Fatalf("running job was disturbed: jobState=%q babysit.State=%q babysit.JobID=%d", state, cur.State, cur.JobID)
+		}
+	})
+
+	t.Run("isolated EnsureCLISessionWithContext cadence alone avoids 5m cache cliff", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		be.sg.noRetry = true
+		pr := be.open()
+		be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "test", State: CheckFailed})
+		if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.StartBabysit(be.ctx, be.admin, pr.ID, BabysitInput{Via: "manual"}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+
+		agy := *be.admin
+		agy.Agent = "google/antigravity"
+		ctxIn := CLISessionContext{
+			CLIID: "agy-ensure-only", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: pr.HeadRef, Repo: pr.Repo,
+		}
+		sid := be.s.EnsureCLISessionWithContext(be.ctx, &agy, ctxIn)
+		if sid == 0 {
+			t.Fatal("EnsureCLISessionWithContext returned 0")
+		}
+		be.step()
+		if !isLiveSessionWait(be.babysit().Wait) {
+			t.Fatalf("expected initial defer, got %q", be.babysit().Wait)
+		}
+
+		// Advance clock by 2m steps past LiveSessionFresh (10m) using ONLY
+		// EnsureCLISessionWithContext (no HeartbeatSession calls).
+		t0 := be.s.now()
+		for _, mins := range []int{2, 4, 6, 8, 10, 12, 14} {
+			now := t0.Add(time.Duration(mins) * time.Minute)
+			be.setClock(now)
+			if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ?`, now.UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			if got := be.s.EnsureCLISessionWithContext(be.ctx, &agy, ctxIn); got != sid {
+				t.Fatalf("at +%dm EnsureCLISessionWithContext = %d, want %d", mins, got, sid)
+			}
+			be.step()
+			cur := be.babysit()
+			if cur.JobID != 0 || !isLiveSessionWait(cur.Wait) {
+				t.Fatalf("at +%dm EnsureCLISessionWithContext alone failed to keep session fresh: state=%q wait=%q job=%d",
+					mins, cur.State, cur.Wait, cur.JobID)
+			}
+		}
+	})
+
+	t.Run("two live sessions: ending one stays deferred, ending second resumes", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		be.sg.noRetry = true
+		pr := be.open()
+		be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "test", State: CheckFailed})
+		if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.StartBabysit(be.ctx, be.admin, pr.ID, BabysitInput{Via: "manual"}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+
+		live := *be.admin
+		live.Agent = "anthropic/claude-code"
+		for _, id := range []string{"two-1", "two-2"} {
+			if _, err := be.s.SessionHook(be.ctx, &live, []HookEvent{{
+				Event: "SessionStart", SessionID: id, Machine: "box", CLI: "claude",
+				Cwd: "/work/app", Repo: pr.Repo, Branch: pr.HeadRef, At: be.s.nowMS(),
+			}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		be.step()
+		if !isLiveSessionWait(be.babysit().Wait) {
+			t.Fatalf("expected defer with 2 live sessions, got %q", be.babysit().Wait)
+		}
+
+		// End session 1 -> must STILL stay deferred because session 2 is active.
+		if _, err := be.s.SessionHook(be.ctx, &live, []HookEvent{{
+			Event: "SessionEnd", SessionID: "two-1", Machine: "box", CLI: "claude",
+			At: be.s.now().Add(time.Second).UnixMilli(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if cur := be.babysit(); cur.JobID != 0 || !isLiveSessionWait(cur.Wait) {
+			t.Fatalf("ended 1 of 2 sessions and resumed early: state=%q wait=%q job=%d", cur.State, cur.Wait, cur.JobID)
+		}
+
+		// End session 2 -> resumes immediately.
+		if _, err := be.s.SessionHook(be.ctx, &live, []HookEvent{{
+			Event: "SessionEnd", SessionID: "two-2", Machine: "box", CLI: "claude",
+			At: be.s.now().Add(2 * time.Second).UnixMilli(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if cur := be.babysit(); cur.JobID == 0 || cur.Round == 0 {
+			t.Fatalf("did not resume after both sessions ended: state=%q wait=%q round=%d job=%d", cur.State, cur.Wait, cur.Round, cur.JobID)
+		}
+	})
+
+	t.Run("exact freshness and cap boundaries", func(t *testing.T) {
+		// Freshness: liveSessionFresh - 1s defers; liveSessionFresh + 1s resumes.
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		be.sg.noRetry = true
+		pr := be.open()
+		be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "test", State: CheckFailed})
+		if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.StartBabysit(be.ctx, be.admin, pr.ID, BabysitInput{Via: "manual"}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+
+		t0 := be.s.now()
+		agy := *be.admin
+		agy.Agent = "google/antigravity"
+		be.s.EnsureCLISessionWithContext(be.ctx, &agy, CLISessionContext{
+			CLIID: "agy-fresh-bound", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: pr.HeadRef, Repo: pr.Repo,
+		})
+		be.setClock(t0.Add(LiveSessionFresh - time.Second))
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ?`, be.s.nowMS()); err != nil {
+			t.Fatal(err)
+		}
+		be.step()
+		if cur := be.babysit(); cur.JobID != 0 || !isLiveSessionWait(cur.Wait) {
+			t.Fatalf("at LiveSessionFresh-1s expected defer, got state=%q wait=%q job=%d", cur.State, cur.Wait, cur.JobID)
+		}
+
+		be.setClock(t0.Add(LiveSessionFresh + time.Second))
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ?`, be.s.nowMS()); err != nil {
+			t.Fatal(err)
+		}
+		be.step()
+		if cur := be.babysit(); cur.JobID == 0 || cur.Round == 0 {
+			t.Fatalf("at LiveSessionFresh+1s expected resume, got state=%q wait=%q round=%d job=%d", cur.State, cur.Wait, cur.Round, cur.JobID)
+		}
+
+		// Cap: liveSessionDeferMax - 1s defers; liveSessionDeferMax resumes.
+		be2 := newBabysitEnv(t)
+		be2.runnerOnline()
+		be2.sg.noRetry = true
+		pr2 := be2.open()
+		be2.sg.setChecks(pr2.HeadSHA, CommitCheck{Name: "test", State: CheckFailed})
+		if err := be2.s.refreshHead(be2.ctx, be2.f, "me/app", pr2.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be2.s.StartBabysit(be2.ctx, be2.admin, pr2.ID, BabysitInput{Via: "manual"}); err != nil {
+			t.Fatal(err)
+		}
+		be2.s.Wait()
+		agy2 := *be2.admin
+		agy2.Agent = "google/antigravity"
+		sid2 := be2.s.EnsureCLISessionWithContext(be2.ctx, &agy2, CLISessionContext{
+			CLIID: "agy-cap-bound", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: pr2.HeadRef, Repo: pr2.Repo,
+		})
+		agy2.Session = sid2
+		be2.step()
+		start := be2.babysit().WaitSince
+
+		atBeforeCap := start.Add(liveSessionDeferMax - time.Second)
+		be2.setClock(atBeforeCap)
+		if err := be2.s.HeartbeatSession(be2.ctx, &agy2, "agy-cap-bound", "box", pr2.HeadRef, pr2.Repo); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be2.s.db.W.ExecContext(be2.ctx, `UPDATE runners SET last_seen_at = ?`, atBeforeCap.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		be2.step()
+		if cur := be2.babysit(); cur.JobID != 0 || !isLiveSessionWait(cur.Wait) {
+			t.Fatalf("at liveSessionDeferMax-1s expected defer, got state=%q wait=%q job=%d", cur.State, cur.Wait, cur.JobID)
+		}
+
+		atCap := start.Add(liveSessionDeferMax)
+		be2.setClock(atCap)
+		if err := be2.s.HeartbeatSession(be2.ctx, &agy2, "agy-cap-bound", "box", pr2.HeadRef, pr2.Repo); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be2.s.db.W.ExecContext(be2.ctx, `UPDATE runners SET last_seen_at = ?`, atCap.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		be2.step()
+		if cur := be2.babysit(); cur.JobID == 0 || cur.Round == 0 {
+			t.Fatalf("at liveSessionDeferMax expected resume, got state=%q wait=%q round=%d job=%d", cur.State, cur.Wait, cur.Round, cur.JobID)
+		}
+	})
+
+	t.Run("agent_runs and session.issue_id external_links URL match and branch-mismatch exclusion", func(t *testing.T) {
+		for _, via := range []string{"agent_runs", "session_issue"} {
+			for _, tc := range []struct {
+				name      string
+				byURL     bool
+				branch    string
+				wantDefer bool
+			}{
+				{"empty branch defers via el.url", true, "", true},
+				{"matching branch defers via el.url", true, bsPR.HeadRef, true},
+				{"matching branch defers via repo+number", false, bsPR.HeadRef, true},
+				{"switched to other branch does not defer", true, "feat/other", false},
+			} {
+				t.Run(via+"/"+tc.name, func(t *testing.T) {
+					be := newBabysitEnv(t)
+					be.runnerOnline()
+					be.sg.noRetry = true
+					prURL := "https://git.example.com/me/app/pulls/7"
+					fp := bsPR
+					fp.URL = prURL
+					be.pullHook("opened", fp)
+					be.s.Wait()
+					be.drain()
+					pr := be.pr(7)
+					be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "test", State: CheckFailed})
+					if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := be.s.StartBabysit(be.ctx, be.admin, pr.ID, BabysitInput{Via: "manual"}); err != nil {
+						t.Fatal(err)
+					}
+					be.s.Wait()
+
+					now := be.s.nowMS()
+					iss, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Link " + via})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if tc.byURL {
+						// Link solely by URL (kind='link', repo='', number=0) to test el.url matching.
+						if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO external_links(issue_id, kind, repo, number, url, created_at) VALUES (?, 'link', '', 0, ?, ?)`,
+							iss.ID, prURL, now); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO external_links(issue_id, kind, repo, number, url, created_at) VALUES (?, 'pull', ?, ?, '', ?)`,
+							iss.ID, pr.Repo, pr.Number, now); err != nil {
+							t.Fatal(err)
+						}
+					}
+					var colIssue any
+					if via == "session_issue" {
+						colIssue = iss.ID
+					}
+					res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, title, repo, branch, issue_id, state, started_at, last_seen_at)
+						VALUES (?, 'box', 'url-link-1', 'claude', 'anthropic/claude-code', 'URL link sess', '', ?, ?, 'working', ?, ?)`,
+						be.admin.User.ID, tc.branch, colIssue, now, now)
+					if err != nil {
+						t.Fatal(err)
+					}
+					sid, _ := res.LastInsertId()
+					if via == "agent_runs" {
+						if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO agent_runs(issue_id, session_id, agent, started_at) VALUES (?, ?, 'claude', ?)`,
+							iss.ID, sid, now); err != nil {
+							t.Fatal(err)
+						}
+					}
+					be.step()
+					cur := be.babysit()
+					gotDefer := cur.JobID == 0 && isLiveSessionWait(cur.Wait)
+					if gotDefer != tc.wantDefer {
+						t.Fatalf("%s/%s: defer=%v want %v (state=%q wait=%q job=%d)", via, tc.name, gotDefer, tc.wantDefer, cur.State, cur.Wait, cur.JobID)
+					}
+				})
+			}
+		}
+	})
+
+	t.Run("armed PR in frontRounds defers at claim without blocking unrelated job", func(t *testing.T) {
+		be, pr := armedBabysit(t)
+		be.sg.noRetry = true
+		be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "test", State: CheckFailed})
+		if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
+		be.step()
+		frontJobID := be.babysit().JobID
+		if frontJobID == 0 {
+			t.Fatal("expected armed PR queued round")
+		}
+		// Confirm this armed PR's job is indeed in queuedFrontRounds.
+		front, err := be.s.queuedFrontRounds(be.ctx, be.admin.User.ID)
+		if err != nil || len(front) != 1 || front[0].id != frontJobID {
+			t.Fatalf("expected job #%d in queuedFrontRounds, got %+v (%v)", frontJobID, front, err)
+		}
+
+		unrelated, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+			Kind:    JobAgent,
+			OwnerID: be.admin.User.ID,
+			Input:   json.RawMessage(`{"cli":"claude","prompt":"unrelated","repo":"https://git.example.com/me/app.git"}`),
+			Timeout: 600,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		agy := *be.admin
+		agy.Agent = "google/antigravity"
+		be.s.EnsureCLISessionWithContext(be.ctx, &agy, CLISessionContext{
+			CLIID: "agy-front", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: pr.HeadRef, Repo: pr.Repo,
+		})
+
+		runners, _ := be.s.ownerRunners(be.ctx, be.admin.User.ID)
+		zero := 0.0
+		work, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: runners[0].ID, Wait: &zero})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if work.Job == nil || work.Job.ID != unrelated.ID {
+			t.Fatalf("frontRounds RunnerPoll claimed %+v, want unrelated job #%d (skipping front job #%d)", work.Job, unrelated.ID, frontJobID)
+		}
+		be.s.Wait()
+		if cur := be.babysit(); cur.JobID != 0 || !isLiveSessionWait(cur.Wait) {
+			t.Fatalf("armed front babysit not withdrawn after claim skip: state=%q wait=%q job=%d", cur.State, cur.Wait, cur.JobID)
+		}
+	})
+
+	t.Run("combined early-round wait wakes immediately on SessionEnd", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		be.sg.threads = []ReviewThread{{ID: "T1", Path: "app/export.go", Line: 4, Comments: []ThreadComment{
+			{ID: "501", Author: "alice", Body: "This loop never ends when rows is empty.", SHA: bsPR.HeadSHA, At: be.clockNow().Add(-time.Minute)}}}}
+		pr := be.open()
+		live := *be.admin
+		live.Agent = "anthropic/claude-code"
+		if _, err := be.s.SessionHook(be.ctx, &live, []HookEvent{{
+			Event: "SessionStart", SessionID: "early-wake-1", Machine: "box", CLI: "claude",
+			Cwd: "/work/app", Repo: pr.Repo, Branch: pr.HeadRef, At: be.s.nowMS(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		be.start(pr)
+		be.setCI(CommitCheck{Name: "ci / test", State: CheckPending})
+		be.step()
+		b := be.babysit()
+		if b.JobID != 0 || !strings.Contains(b.Wait, earlyRoundHeldSep+liveSessionWaitPrefix) {
+			t.Fatalf("expected combined early-round live-session wait, got state=%q wait=%q job=%d", b.State, b.Wait, b.JobID)
+		}
+
+		// SessionEnd emits EvSessionEnded; onBabysitEvent must match the combined wait and wake immediately.
+		if _, err := be.s.SessionHook(be.ctx, &live, []HookEvent{{
+			Event: "SessionEnd", SessionID: "early-wake-1", Machine: "box", CLI: "claude",
+			At: be.s.now().Add(time.Second).UnixMilli(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if cur := be.babysit(); cur.JobID == 0 || cur.Round == 0 {
+			t.Fatalf("combined early-round wait did not wake on SessionEnd: state=%q wait=%q round=%d job=%d",
+				cur.State, cur.Wait, cur.Round, cur.JobID)
+		}
+	})
+}

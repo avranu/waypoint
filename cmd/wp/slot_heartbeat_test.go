@@ -8,10 +8,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 func initSlotHeartbeatGitRepo(t *testing.T, branch, remote string) string {
@@ -198,6 +201,374 @@ func TestSlotHeartbeatSkipsInRunnerJobAndStopsOn404(t *testing.T) {
 		}
 		if n := hits.Load(); n != 1 {
 			t.Fatalf("expected heartbeat loop to stop after single 404, got %d requests", n)
+		}
+	})
+}
+
+func runGitIn(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+func initCommittedGitRepo(t *testing.T, branch, remote string) string {
+	t.Helper()
+	dir := t.TempDir()
+	runGitIn(t, dir, "init", "-b", branch)
+	runGitIn(t, dir, "config", "user.email", "test@example.com")
+	runGitIn(t, dir, "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hi\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitIn(t, dir, "add", "README.md")
+	runGitIn(t, dir, "commit", "-m", "init")
+	if remote != "" {
+		runGitIn(t, dir, "remote", "add", "origin", remote)
+	}
+	return dir
+}
+
+// Audit 4743.27: Heartbeat cadence must stay well under half of core.LiveSessionFresh
+// so a single missed tick cannot cause a false stale-session window.
+func TestSlotHeartbeatIntervalUnderHalfLiveSessionFresh(t *testing.T) {
+	if slotHeartbeatInterval <= 0 || slotHeartbeatInterval*2 >= core.LiveSessionFresh {
+		t.Fatalf("slotHeartbeatInterval=%v must satisfy 0 < 2*interval < core.LiveSessionFresh (%v)",
+			slotHeartbeatInterval, core.LiveSessionFresh)
+	}
+}
+
+// Audit 4743.7: Switching branches mid-run is reflected on the next heartbeat tick
+// in both the JSON payload and X-Waypoint-Branch header.
+func TestSlotHeartbeatRefreshesBranchMidRun(t *testing.T) {
+	slotEnv(t)
+	t.Setenv(slotHeldEnv, "")
+	t.Setenv(runnerJobEnv, "")
+	t.Setenv(slotHeartbeatEnv, "")
+	t.Setenv("WAYPOINT_AGENT", "google/antigravity")
+	t.Setenv("WAYPOINT_SESSION", "slot-hb-branch-switch")
+	t.Setenv("WAYPOINT_TOKEN", "tok-test")
+
+	repoDir := initCommittedGitRepo(t, "feat/before-switch", "https://git.example.com/me/app.git")
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(repoDir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	oldInit, oldInt := slotHeartbeatInitial, slotHeartbeatInterval
+	slotHeartbeatInitial = 15 * time.Millisecond
+	slotHeartbeatInterval = 25 * time.Millisecond
+	t.Cleanup(func() {
+		slotHeartbeatInitial = oldInit
+		slotHeartbeatInterval = oldInt
+	})
+
+	sawBefore := make(chan struct{}, 1)
+	sawAfter := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Branch string `json:"branch"`
+			Repo   string `json:"repo"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		hdrBranch := r.Header.Get("X-Waypoint-Branch")
+		if body.Branch == "feat/before-switch" && hdrBranch == "feat/before-switch" {
+			select {
+			case sawBefore <- struct{}{}:
+			default:
+			}
+		}
+		if body.Branch == "feat/after-switch" && hdrBranch == "feat/after-switch" {
+			select {
+			case sawAfter <- struct{}{}:
+			default:
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"session":1}`))
+	}))
+	defer srv.Close()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+
+	var out, errb bytes.Buffer
+	c := &cli{out: &out, err: &errb}
+	code, err := c.runInSlotDoWith("hbswitch", 1, slotRun{}, "", nil, nil, func(ctx context.Context, env []string) (int, error) {
+		select {
+		case <-sawBefore:
+		case <-time.After(2 * time.Second):
+			t.Error("timed out waiting for initial branch heartbeat")
+			return 0, nil
+		}
+		runGitIn(t, repoDir, "checkout", "-b", "feat/after-switch")
+		select {
+		case <-sawAfter:
+		case <-time.After(2 * time.Second):
+			t.Error("timed out waiting for switched branch heartbeat")
+		}
+		return 0, nil
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("runInSlotDoWith: code=%d err=%v", code, err)
+	}
+}
+
+// Audit 4743.11: WAYPOINT_SLOT_HEARTBEAT=off opt-out, 5xx continue-on-error, and
+// concurrent -race safety with sessionGitHeaders/harnessModelEffort.
+func TestSlotHeartbeatOptOut5xxAndConcurrentRace(t *testing.T) {
+	slotEnv(t)
+	t.Setenv(slotHeldEnv, "")
+	t.Setenv(runnerJobEnv, "")
+	t.Setenv("WAYPOINT_AGENT", "google/antigravity")
+	t.Setenv("WAYPOINT_SESSION", "slot-hb-misc")
+	t.Setenv("WAYPOINT_TOKEN", "tok-test")
+
+	oldInit, oldInt := slotHeartbeatInitial, slotHeartbeatInterval
+	slotHeartbeatInitial = 15 * time.Millisecond
+	slotHeartbeatInterval = 20 * time.Millisecond
+	t.Cleanup(func() {
+		slotHeartbeatInitial = oldInit
+		slotHeartbeatInterval = oldInt
+	})
+
+	t.Run("WAYPOINT_SLOT_HEARTBEAT=off disables heartbeats", func(t *testing.T) {
+		t.Setenv(slotHeartbeatEnv, "off")
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+
+		var out, errb bytes.Buffer
+		c := &cli{out: &out, err: &errb}
+		_, err := c.runInSlotDoWith("hboff", 1, slotRun{}, "", nil, nil, func(ctx context.Context, env []string) (int, error) {
+			time.Sleep(80 * time.Millisecond)
+			return 0, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := hits.Load(); n != 0 {
+			t.Fatalf("expected 0 heartbeats with WAYPOINT_SLOT_HEARTBEAT=off, got %d", n)
+		}
+	})
+
+	t.Run("continues sending after transient 5xx response", func(t *testing.T) {
+		t.Setenv(slotHeartbeatEnv, "")
+		var hits atomic.Int32
+		gotRetry := make(chan struct{}, 1)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := hits.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"transient"}`))
+				return
+			}
+			select {
+			case gotRetry <- struct{}{}:
+			default:
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"session":1}`))
+		}))
+		defer srv.Close()
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+
+		var out, errb bytes.Buffer
+		c := &cli{out: &out, err: &errb}
+		_, err := c.runInSlotDoWith("hb5xx", 1, slotRun{}, "", nil, nil, func(ctx context.Context, env []string) (int, error) {
+			select {
+			case <-gotRetry:
+			case <-time.After(2 * time.Second):
+				t.Error("heartbeat loop stopped after transient 500")
+			}
+			return 0, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hits.Load() < 2 {
+			t.Fatalf("expected >=2 requests across 500, got %d", hits.Load())
+		}
+	})
+
+	t.Run("concurrent overlap with sessionGitHeaders and harnessModelEffort", func(t *testing.T) {
+		t.Setenv(slotHeartbeatEnv, "")
+		repoDir := initCommittedGitRepo(t, "feat/race", "https://git.example.com/me/app.git")
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(repoDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true,"session":1}`))
+		}))
+		defer srv.Close()
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+
+		var out, errb bytes.Buffer
+		c := &cli{out: &out, err: &errb}
+		stop := c.startSlotHeartbeat(context.Background())
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for range 20 {
+					_, _ = c.sessionGitHeaders(repoDir)
+					_, _ = c.harnessModelEffort("antigravity", "slot-hb-misc")
+				}
+			}()
+		}
+		time.Sleep(80 * time.Millisecond)
+		wg.Wait()
+		stop()
+		if hits.Load() == 0 {
+			t.Fatal("expected at least one heartbeat during concurrent test")
+		}
+	})
+}
+
+// Audit 4743.5 & 4743.17: Unit tests for readGitHeaders/sessionGitHeaders and
+// addSessionHeaders covering mid-rebase head-name recovery, truly detached HEAD,
+// repo without remote, non-git cwd, per-dir caching, and WAYPOINT_RUNNER_JOB.
+func TestSessionGitHeadersAndAddSessionHeaders(t *testing.T) {
+	t.Run("mid-rebase recovers branch from rebase-merge and rebase-apply", func(t *testing.T) {
+		for _, sub := range []string{"rebase-merge", "rebase-apply"} {
+			t.Run(sub, func(t *testing.T) {
+				dir := initCommittedGitRepo(t, "feat/rebasing", "https://git.example.com/me/app.git")
+				runGitIn(t, dir, "checkout", "--detach", "HEAD")
+				rebaseDir := filepath.Join(dir, ".git", sub)
+				if err := os.MkdirAll(rebaseDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(rebaseDir, "head-name"), []byte("refs/heads/feat/rebasing\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				repo, branch := readGitHeaders(dir)
+				if repo != "me/app" || branch != "feat/rebasing" {
+					t.Fatalf("readGitHeaders(%s) = (%q, %q), want (me/app, feat/rebasing)", sub, repo, branch)
+				}
+			})
+		}
+	})
+
+	t.Run("truly detached HEAD returns empty branch and omits X-Waypoint-Branch", func(t *testing.T) {
+		dir := initCommittedGitRepo(t, "feat/detached", "https://git.example.com/me/app.git")
+		runGitIn(t, dir, "checkout", "--detach", "HEAD")
+		repo, branch := readGitHeaders(dir)
+		if repo != "me/app" || branch != "" {
+			t.Fatalf("truly detached readGitHeaders = (%q, %q), want (me/app, \"\")", repo, branch)
+		}
+
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(dir); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+		t.Setenv(runnerJobEnv, "")
+		t.Setenv("WAYPOINT_SESSION", "det-sess")
+		t.Setenv("WAYPOINT_AGENT", "google/antigravity")
+
+		c := &cli{}
+		req, err := http.NewRequest("GET", "http://example.test/api/v1/issues", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer tok")
+		c.addSessionHeaders(req)
+		if got := req.Header.Get("X-Waypoint-Branch"); got != "" {
+			t.Fatalf("expected empty X-Waypoint-Branch on detached HEAD, got %q", got)
+		}
+		if got := req.Header.Get("X-Waypoint-Repo"); got != "me/app" {
+			t.Fatalf("X-Waypoint-Repo = %q, want me/app", got)
+		}
+	})
+
+	t.Run("repo without remote returns branch and empty repo", func(t *testing.T) {
+		dir := initCommittedGitRepo(t, "feat/no-remote", "")
+		repo, branch := readGitHeaders(dir)
+		if repo != "" || branch != "feat/no-remote" {
+			t.Fatalf("no-remote readGitHeaders = (%q, %q), want (\"\", feat/no-remote)", repo, branch)
+		}
+	})
+
+	t.Run("non-git cwd returns empty repo and branch", func(t *testing.T) {
+		dir := t.TempDir()
+		repo, branch := readGitHeaders(dir)
+		if repo != "" || branch != "" {
+			t.Fatalf("non-git readGitHeaders = (%q, %q), want (\"\", \"\")", repo, branch)
+		}
+	})
+
+	t.Run("per-dir cache hit until refresh or dir change", func(t *testing.T) {
+		dir1 := initCommittedGitRepo(t, "feat/cache-1", "https://git.example.com/me/app1.git")
+		dir2 := initCommittedGitRepo(t, "feat/cache-2", "https://git.example.com/me/app2.git")
+		c := &cli{}
+		repo, branch := c.sessionGitHeaders(dir1)
+		if repo != "me/app1" || branch != "feat/cache-1" {
+			t.Fatalf("first sessionGitHeaders = (%q, %q)", repo, branch)
+		}
+		// Switch branch on disk; cached call must return old branch until refreshed.
+		runGitIn(t, dir1, "checkout", "-b", "feat/cache-1-new")
+		repo, branch = c.sessionGitHeaders(dir1)
+		if repo != "me/app1" || branch != "feat/cache-1" {
+			t.Fatalf("expected cached branch feat/cache-1, got (%q, %q)", repo, branch)
+		}
+		repo, branch = c.refreshSessionGitHeaders(dir1)
+		if repo != "me/app1" || branch != "feat/cache-1-new" {
+			t.Fatalf("refreshSessionGitHeaders = (%q, %q), want (me/app1, feat/cache-1-new)", repo, branch)
+		}
+		// Different directory bypasses cache.
+		repo, branch = c.sessionGitHeaders(dir2)
+		if repo != "me/app2" || branch != "feat/cache-2" {
+			t.Fatalf("dir2 sessionGitHeaders = (%q, %q), want (me/app2, feat/cache-2)", repo, branch)
+		}
+	})
+
+	t.Run("WAYPOINT_RUNNER_JOB suppresses git headers", func(t *testing.T) {
+		dir := initCommittedGitRepo(t, "feat/runner-suppress", "https://git.example.com/me/app.git")
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(dir); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chdir(origWD) })
+		t.Setenv(runnerJobEnv, "99")
+		t.Setenv("WAYPOINT_SESSION", "runner-sess")
+		t.Setenv("WAYPOINT_AGENT", "google/antigravity")
+
+		c := &cli{}
+		req, err := http.NewRequest("GET", "http://example.test/api/v1/issues", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer tok")
+		c.addSessionHeaders(req)
+		if req.Header.Get("X-Waypoint-Session") != "runner-sess" {
+			t.Fatalf("expected X-Waypoint-Session still set, got %q", req.Header.Get("X-Waypoint-Session"))
+		}
+		if req.Header.Get("X-Waypoint-Branch") != "" || req.Header.Get("X-Waypoint-Repo") != "" {
+			t.Fatalf("expected git headers suppressed under WAYPOINT_RUNNER_JOB, got branch=%q repo=%q",
+				req.Header.Get("X-Waypoint-Branch"), req.Header.Get("X-Waypoint-Repo"))
 		}
 	})
 }

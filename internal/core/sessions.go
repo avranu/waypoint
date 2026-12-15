@@ -437,6 +437,14 @@ func cleanSessionGitField(s string) string {
 	return s
 }
 
+func cleanSessionBranchHeader(s string) string {
+	s = cleanSessionGitField(s)
+	if strings.HasPrefix(s, "(detached ") {
+		return ""
+	}
+	return s
+}
+
 // EnsureCLISession returns (creating if absent) the lightweight agent_sessions
 // row for a non-Claude agent harness identified by X-Waypoint-Session and
 // X-Waypoint-Session-CLI (WP-2021). Claude Code sessions still register via
@@ -514,7 +522,7 @@ func (s *Service) EnsureCLISessionWithContext(ctx context.Context, actor *Actor,
 		// T3 and standalone tmux are mutually exclusive delivery targets.
 		tmuxPane = ""
 	}
-	branch := cleanSessionGitField(in.Branch)
+	branch := cleanSessionBranchHeader(in.Branch)
 	repo := cleanSessionGitField(in.Repo)
 	key := fmt.Sprintf("%d|%s|%s", actor.User.ID, machine, cliID)
 	now := s.now()
@@ -756,7 +764,7 @@ func (s *Service) RecordSessionActivity(ctx context.Context, actor *Actor, sessi
 	if t3Thread != "" {
 		tmuxPane = ""
 	}
-	branch = cleanSessionGitField(branch)
+	branch = cleanSessionBranchHeader(branch)
 	repo = cleanSessionGitField(repo)
 	machine = strings.TrimSpace(machine)
 	cliID = strings.TrimSpace(cliID)
@@ -887,7 +895,7 @@ func (s *Service) HeartbeatSession(ctx context.Context, actor *Actor, cliID, mac
 	if actor.Session == 0 {
 		return invalid("no active session")
 	}
-	branch = cleanSessionGitField(branch)
+	branch = cleanSessionBranchHeader(branch)
 	repo = cleanSessionGitField(repo)
 	machine = strings.TrimSpace(machine)
 	cliID = strings.TrimSpace(cliID)
@@ -973,11 +981,8 @@ func (s *Service) invalidateSessionCache(userID int64, machine, cliID string) {
 	id := strings.TrimSpace(cliID)
 	s.sessCache.mu.Lock()
 	delete(s.sessCache.m, fmt.Sprintf("%d|%s|%s", userID, m, id))
-	if m == "" {
-		delete(s.sessCache.m, fmt.Sprintf("%d|unknown|%s", userID, id))
-	} else {
-		delete(s.sessCache.m, fmt.Sprintf("%d||%s", userID, id))
-	}
+	delete(s.sessCache.m, fmt.Sprintf("%d|unknown|%s", userID, id))
+	delete(s.sessCache.m, fmt.Sprintf("%d||%s", userID, id))
 	s.sessCache.mu.Unlock()
 }
 

@@ -459,9 +459,9 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 					Branch:   branch,
 					Repo:     repo,
 				})
-			} else if a.RunnerJob == 0 {
+			} else {
 				a.Session = s.svc.SessionForHeader(r.Context(), a.User.ID, sid, machine)
-				if a.Session != 0 {
+				if a.Session != 0 && a.RunnerJob == 0 {
 					if !sessionPollPath {
 						s.svc.RecordSessionActivity(r.Context(), a, a.Session, sid, machine, t3Thread, tmuxPane, branch, repo, isWrite)
 					} else if (t3Thread != "" || tmuxPane != "") && isWrite && r.URL.Path != "/api/v1/sessions/hook" && r.URL.Path != "/api/v1/sessions/heartbeat" {

@@ -177,6 +177,9 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 		if h.State != heldVerified {
 			return s.heldWait(ctx, b, pr, r)
 		}
+		if isLiveSessionWait(b.Wait) {
+			return true
+		}
 		s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) was checked, and pushing it waits until its owner's access can be read (the next step tries again)", r.N, files))
 	case heldUnasked:
 		err := s.askHeld(ctx, b, pr, r)
@@ -201,6 +204,9 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 			s.applyHeld(ctx, b, pr, r, true)
 			if h.State != heldAsked {
 				return s.heldWait(ctx, b, pr, r)
+			}
+			if isLiveSessionWait(b.Wait) {
+				return true
 			}
 			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) was approved, and pushing it waits until its owner's access can be read (the next step tries again)", r.N, files))
 			return true
@@ -1071,6 +1077,15 @@ func (s *Service) applyHeld(ctx context.Context, b *Babysit, pr *PullRequest, r 
 		default:
 			cant(why)
 		}
+		return
+	}
+	if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
+		if approved {
+			h.State = heldAsked
+		} else {
+			h.State = heldVerified
+		}
+		s.deferToLiveSession(ctx, b, pr, "held", who)
 		return
 	}
 	job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: b.ownerID, Input: raw, Source: babysitHeldSource, SourceID: b.ID,

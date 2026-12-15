@@ -151,6 +151,66 @@ func TestSessionBranchHeadersAndHeartbeat(t *testing.T) {
 	if code := runnerClient.json("POST", "/api/v1/sessions/heartbeat", map[string]any{"branch": "feat/wp-2458"}, nil); code != http.StatusForbidden {
 		t.Fatalf("runner job heartbeat = %d, want 403", code)
 	}
+
+	// 6. Audit 4743.1: Runner job token with X-Waypoint-Session pointing to an
+	// existing session STILL resolves actor.Session (e.g. GET /api/v1/sessions/current
+	// with no cli_id query param) without modifying last_seen_at/branch/repo.
+	staleSeen := time.Now().Add(-7 * time.Minute).UnixMilli()
+	if _, err := d.W.Exec(`UPDATE agent_sessions SET last_seen_at = ?, branch = 'feat/original', repo = 'acme/original' WHERE id = ?`, staleSeen, agySessID); err != nil {
+		t.Fatal(err)
+	}
+	runnerExistingSess := &reqClient{
+		t:     t,
+		base:  e.ts,
+		token: work.Job.Token,
+		headers: map[string]string{
+			"X-Waypoint-Machine":     "box",
+			"X-Waypoint-Session":     "agy-branch-1",
+			"X-Waypoint-Session-CLI": "antigravity",
+			"X-Waypoint-Branch":      "feat/should-not-overwrite",
+			"X-Waypoint-Repo":        "acme/should-not-overwrite",
+		},
+	}
+	var curSess core.AgentSession
+	if code := runnerExistingSess.json("GET", "/api/v1/sessions/current", nil, &curSess); code != http.StatusOK {
+		t.Fatalf("runner job GET /api/v1/sessions/current = %d, want 200", code)
+	}
+	if curSess.ID != agySessID {
+		t.Fatalf("runner job resolved session = %d, want %d", curSess.ID, agySessID)
+	}
+	var runnerIssue2 core.Issue
+	if code := runnerExistingSess.json("POST", "/api/v1/issues", map[string]any{"project": e.project.Key, "title": "From runner job with existing session"}, &runnerIssue2); code != 200 && code != 201 {
+		t.Fatalf("runner job create issue with existing session: %d", code)
+	}
+	var gotSeen int64
+	if err := d.R.QueryRow(`SELECT last_seen_at, branch, repo FROM agent_sessions WHERE id = ?`, agySessID).Scan(&gotSeen, &gotBranch, &gotRepo); err != nil {
+		t.Fatal(err)
+	}
+	if gotSeen != staleSeen || gotBranch != "feat/original" || gotRepo != "acme/original" {
+		t.Fatalf("runner job mutated existing session: seen=%d (want %d) branch=%q repo=%q", gotSeen, staleSeen, gotBranch, gotRepo)
+	}
+
+	// 7. Audit 4743.10: Poll endpoints (GET /api/v1/sessions/current and
+	// GET /api/v1/sessions/pause) must NOT refresh last_seen_at or branch.
+	pollSeen := time.Now().Add(-6 * time.Minute).UnixMilli()
+	if _, err := d.W.Exec(`UPDATE agent_sessions SET last_seen_at = ?, branch = 'feat/poll-orig' WHERE id = ?`, pollSeen, claudeSessID); err != nil {
+		t.Fatal(err)
+	}
+	e.agent.headers["X-Waypoint-Branch"] = "feat/poll-should-not-write"
+	var curClaude core.AgentSession
+	if code := e.agent.json("GET", "/api/v1/sessions/current", nil, &curClaude); code != http.StatusOK || curClaude.ID != claudeSessID {
+		t.Fatalf("GET /api/v1/sessions/current: code=%d id=%d want %d", code, curClaude.ID, claudeSessID)
+	}
+	var pauseResp any
+	if code := e.agent.json("GET", "/api/v1/sessions/pause", nil, &pauseResp); code != http.StatusOK {
+		t.Fatalf("GET /api/v1/sessions/pause: code=%d want 200", code)
+	}
+	if err := d.R.QueryRow(`SELECT last_seen_at, branch FROM agent_sessions WHERE id = ?`, claudeSessID).Scan(&gotSeen, &gotBranch); err != nil {
+		t.Fatal(err)
+	}
+	if gotSeen != pollSeen || gotBranch != "feat/poll-orig" {
+		t.Fatalf("session poll endpoints mutated session: seen=%d (want %d) branch=%q (want feat/poll-orig)", gotSeen, pollSeen, gotBranch)
+	}
 }
 
 // WP-2458: POST /api/v1/sessions/heartbeat does not revive an explicitly ended

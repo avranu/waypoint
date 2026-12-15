@@ -395,6 +395,69 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 	}
 }
 
+// readGitHeaders resolves the repository slug and current branch for cwd
+// without caching (WP-2458). During an active git rebase (detached HEAD with
+// rebase-merge/head-name or rebase-apply/head-name), it recovers the real
+// branch name. For a truly detached HEAD (not rebasing), branch is empty so
+// X-Waypoint-Branch never clobbers a recorded branch with "(detached <sha>)".
+// Outside a git work tree both are empty.
+func readGitHeaders(cwd string) (repo, branch string) {
+	if cwd == "" {
+		return "", ""
+	}
+	git := func(args ...string) string {
+		cmd := exec.Command("git", append([]string{"-C", cwd}, args...)...) // #nosec G204 -- fixed subcommand; cwd is the working directory
+		out, err := cmd.Output()
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(out))
+	}
+	branch = git("symbolic-ref", "--short", "-q", "HEAD")
+	if branch == "" {
+		if git("rev-parse", "--is-inside-work-tree") != "true" {
+			return "", ""
+		}
+		if gitDir := git("rev-parse", "--git-dir"); gitDir != "" {
+			if !filepath.IsAbs(gitDir) {
+				gitDir = filepath.Join(cwd, gitDir)
+			}
+			for _, sub := range []string{"rebase-merge", "rebase-apply"} {
+				// #nosec G304 -- path derived from git rev-parse --git-dir
+				if raw, err := os.ReadFile(filepath.Join(gitDir, sub, "head-name")); err == nil {
+					if rest, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "refs/heads/"); ok && rest != "" {
+						branch = rest
+						break
+					}
+				}
+			}
+		}
+	}
+	remote := git("remote", "get-url", "origin")
+	if remote == "" {
+		if first := strings.Fields(git("remote")); len(first) > 0 && codeindex.CheckRef(first[0]) == nil {
+			remote = git("remote", "get-url", first[0])
+		}
+	}
+	if r, err := repoFromRemote(remote); err == nil {
+		repo = r
+	}
+	return repo, branch
+}
+
+// refreshSessionGitHeaders re-reads git branch/repo for cwd and updates the
+// per-directory cache on c (WP-2458).
+func (c *cli) refreshSessionGitHeaders(cwd string) (repo, branch string) {
+	if cwd == "" {
+		return "", ""
+	}
+	repo, branch = readGitHeaders(cwd)
+	c.gitHeaderMu.Lock()
+	c.gitHeaderDir, c.gitHeaderRepo, c.gitHeaderBranch, c.gitHeaderSet = cwd, repo, branch, true
+	c.gitHeaderMu.Unlock()
+	return repo, branch
+}
+
 // sessionGitHeaders resolves the repository slug and current branch for cwd,
 // caching per directory on c so repeated HTTP calls in one wp invocation do
 // not re-run git (WP-2458). Outside a git work tree both are empty.
@@ -409,41 +472,7 @@ func (c *cli) sessionGitHeaders(cwd string) (repo, branch string) {
 		return repo, branch
 	}
 	c.gitHeaderMu.Unlock()
-
-	git := func(args ...string) string {
-		cmd := exec.Command("git", append([]string{"-C", cwd}, args...)...) // #nosec G204 -- fixed subcommand; cwd is the working directory
-		out, err := cmd.Output()
-		if err != nil {
-			return ""
-		}
-		return strings.TrimSpace(string(out))
-	}
-	branch = git("symbolic-ref", "--short", "-q", "HEAD")
-	if branch == "" {
-		if git("rev-parse", "--is-inside-work-tree") != "true" {
-			c.gitHeaderMu.Lock()
-			c.gitHeaderDir, c.gitHeaderRepo, c.gitHeaderBranch, c.gitHeaderSet = cwd, "", "", true
-			c.gitHeaderMu.Unlock()
-			return "", ""
-		}
-		if sha := git("rev-parse", "--short", "HEAD"); sha != "" {
-			branch = "(detached " + sha + ")"
-		}
-	}
-	remote := git("remote", "get-url", "origin")
-	if remote == "" {
-		if first := strings.Fields(git("remote")); len(first) > 0 && codeindex.CheckRef(first[0]) == nil {
-			remote = git("remote", "get-url", first[0])
-		}
-	}
-	if r, err := repoFromRemote(remote); err == nil {
-		repo = r
-	}
-
-	c.gitHeaderMu.Lock()
-	c.gitHeaderDir, c.gitHeaderRepo, c.gitHeaderBranch, c.gitHeaderSet = cwd, repo, branch, true
-	c.gitHeaderMu.Unlock()
-	return repo, branch
+	return c.refreshSessionGitHeaders(cwd)
 }
 
 // sessionIn is the session a command run in dir belongs to: the one that

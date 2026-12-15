@@ -359,7 +359,6 @@ func (c *cli) startSlotHeartbeat(ctx context.Context) func() {
 	if id, _ := c.resolveSession(cwd, true); id == "" {
 		return func() {}
 	}
-	repo, branch := c.sessionGitHeaders(cwd)
 	hbCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	initial := slotHeartbeatInitial
@@ -367,6 +366,7 @@ func (c *cli) startSlotHeartbeat(ctx context.Context) func() {
 	go func() {
 		defer close(done)
 		send := func() bool {
+			repo, branch := c.refreshSessionGitHeaders(cwd)
 			rctx, rcancel := context.WithTimeout(hbCtx, 5*time.Second)
 			defer rcancel()
 			_, err := c.callCtx(rctx, "POST", "/api/v1/sessions/heartbeat", map[string]any{
