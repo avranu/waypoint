@@ -55,16 +55,7 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		s.log.WarnContext(ctx, "babysit limit: read runner job cli", "job", jobID, "err", cliErr)
 	}
 	if jobCLI == "" {
-		// Fall back to the round's recorded CLI (or pre-WP-2394 Claude for
-		// non-assessor and legacy Model=="opus" rounds) if runner_jobs.cli
-		// could not be read or was empty.
-		if b.Rounds[i].CLI != "" {
-			jobCLI = b.Rounds[i].CLI
-		} else if !b.Rounds[i].Assessor || b.Rounds[i].Model == "opus" {
-			jobCLI = claudeCLI
-		} else {
-			jobCLI = assessorCLI
-		}
+		jobCLI = roundRanCLI(b.Rounds[i])
 	}
 	// Only a Claude Code round's limit is the owner's Claude quota: an
 	// Antigravity (assessor) round's isn't read off it (WP-2394).

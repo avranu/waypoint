@@ -129,7 +129,7 @@ func TestBabysitViewStrongText(t *testing.T) {
 			"round": 3,
 			"max_rounds": 15,
 			"model": "sonnet",
-			"owner": {"username": "jess"},
+			"owner": {"username": "robin"},
 			"rounds": [
 				{"n": 1, "sha": "1111111aaaa", "to": "runner", "outcome": "nothing pushed"},
 				{"n": 2, "sha": "1111111aaaa", "to": "runner", "strong": true, "model": "sonnet", "outcome": "nothing pushed"},

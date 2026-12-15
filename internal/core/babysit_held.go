@@ -421,7 +421,7 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 		return reject("no other model could check it: " + err.Error())
 	}
 	fam := heldMakerClaude
-	if roundNeededCLI(*r) == assessorCLI {
+	if roundRanCLI(*r) == assessorCLI {
 		fam = heldMakerGemini
 	}
 	maker, makerName, exclude := fam.matches, fam.name, fam.excludeGlobs()

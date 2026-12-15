@@ -61,8 +61,24 @@ func roundCLI(r rung) string {
 	return claudeCLI
 }
 
-// roundNeededCLI returns the CLI a recorded round ran on or needed when it
-// was handed over to a session (WP-2394).
+// roundRanCLI returns the CLI that executed historical round r. Pre-WP-2394
+// assessor rounds stored Model=="opus" with an empty CLI and ran on Claude
+// Code, so maker-family checks and usage-limit attribution treat them as
+// Claude rather than Antigravity (WP-2394).
+func roundRanCLI(r BabysitRound) string {
+	if r.CLI != "" {
+		return r.CLI
+	}
+	if !r.Assessor || r.Model == "opus" {
+		return claudeCLI
+	}
+	return assessorCLI
+}
+
+// roundNeededCLI returns the CLI required to recover or re-dispatch round r
+// now (WP-2394): post-WP-2394 assessor rounds always require Antigravity even
+// if an older session handover has no CLI recorded, avoiding recovery loops on
+// Claude-only owners.
 func roundNeededCLI(r BabysitRound) string {
 	if r.CLI != "" {
 		return r.CLI
@@ -132,14 +148,10 @@ func runnerWaitText(cli, owner string, runners []*Runner) string {
 		}
 	}
 	name := cliLabel(cli)
-	switch {
-	case !online:
-		return runnerWaitPrefix + owner + " to come online to take the next round"
-	case onlineHas:
+	if online && onlineHas {
 		return runnerWaitPrefix + owner + " with " + name + " signed in to take the next round"
-	default:
-		return runnerWaitPrefix + owner + " with " + name + " to come online to take the next round"
 	}
+	return runnerWaitPrefix + owner + " with " + name + " to come online to take the next round"
 }
 
 // projectFallbackRunnerOwner selects an active owner of projectID who has a
@@ -272,9 +284,6 @@ func (s *Service) maybeRecoverBabysitOwner(ctx context.Context, b *Babysit, pr *
 	}
 	wantCLI := cmp(cli, claudeCLI)
 	fb, err := s.projectFallbackRunnerOwner(ctx, projectID, wantCLI)
-	if err == nil && fb == 0 && wantCLI != claudeCLI {
-		fb, err = s.projectFallbackRunnerOwner(ctx, projectID, claudeCLI)
-	}
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read project fallback runner owner", "project", projectID, "babysit", b.ID, "err", err)

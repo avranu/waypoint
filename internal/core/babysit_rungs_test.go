@@ -247,6 +247,59 @@ func TestHeldEditAssessorEmptyChain(t *testing.T) {
 	}
 }
 
+// A legacy pre-WP-2394 assessor round (Assessor:true, Model:"opus", CLI:"")
+// was made by Claude, so verifyHeld must exclude Claude rather than Gemini
+// (c10444, 4754.8).
+func TestHeldEditLegacyOpusAssessorExcludesClaude(t *testing.T) {
+	g := &fakeGateway{answer: heldSays(heldAllow, false, true, true, "fine"), served: "anthropic/claude-sonnet-5-5"}
+	e, _ := floorEnv(t, g)
+	pr := &PullRequest{ID: 9, Repo: "acme/app", Number: 9}
+	v := e.s.verifyHeld(e.ctx, pr, &BabysitRound{N: 3, Assessor: true, Model: "opus"}, &HeldEdit{Files: []string{".forgejo/workflows/ci.yml"}, Patch: heldCIPatch}, true)
+	if v.decision != heldUnchecked {
+		t.Fatalf("legacy opus assessor verified by Claude = %+v, want heldUnchecked", v)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for i, body := range g.bodies {
+		if fmt.Sprint(body["exclude"]) != "[*claude* *anthropic*]" {
+			t.Errorf("request %d: exclude = %v, want [*claude* *anthropic*]", i, body["exclude"])
+		}
+	}
+}
+
+// When no project owner has an Antigravity runner yet, maybeRecoverBabysitOwner
+// for an assessor round leaves the 0-runner owner unpinned rather than pinning
+// the babysit to a Claude-only owner (c10446), and offline wait text names
+// Antigravity (c10448).
+func TestBabysitOwnerFallbackDoesNotPinAssessorToClaudeOnly(t *testing.T) {
+	be := newBabysitEnv(t)
+	yes := true
+	claudeOnly := be.user("claude-only", false)
+	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, claudeOnly.User.Username, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	be.runner(claudeOnly, "box-c", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+	})
+	pr := be.open()
+	be.start(pr)
+	b := be.babysit()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET owner_id = ? WHERE id = ?`, be.admin.User.ID, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	b = be.babysit()
+	if be.s.maybeRecoverBabysitOwner(be.ctx, b, pr, assessorCLI) {
+		t.Fatalf("should not pin assessor round to Claude-only owner, got owner=%d", b.ownerID)
+	}
+	if b.ownerID != be.admin.User.ID {
+		t.Fatalf("owner changed to %d, want %d", b.ownerID, be.admin.User.ID)
+	}
+	// Offline wait text must name Antigravity when all runners are offline (c10448).
+	if got := runnerWaitText(assessorCLI, "robin", []*Runner{{Online: false, CLIs: []RunnerCLI{{Name: assessorCLI}}}}); !strings.Contains(got, "Antigravity") {
+		t.Errorf("offline assessor wait text = %q, want Antigravity named", got)
+	}
+}
+
 // Pre-WP-2394 stored rounds with Model=="opus" and Strong==false must still be
 // recognized as strong rounds across planRound, strongerTried, raiseForLedger,
 // and parkStats (4755.1, 4755.26).
