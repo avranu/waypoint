@@ -189,24 +189,26 @@ func (w *shipWaits) held(session int64, key shipWaitKey, now time.Time) bool {
 }
 
 // reviewHeld reports whether a wp ship review wait (AwaitShipNewsFor) for key
-// is open or within its reconnect linger window (distinct from a checks wait).
-func (w *shipWaits) reviewHeld(session int64, key shipWaitKey, now time.Time) bool {
+// is open now (distinct from a checks wait). The reconnect linger doesn't
+// count: once the call returned, the agent is no longer blocked on Waypoint,
+// so a prompt then is a person's turn and keeps its WaitPrompted protection.
+func (w *shipWaits) reviewHeld(session int64, key shipWaitKey) bool {
 	if session == 0 || (key.task == 0 && key.branch == "") {
 		return false
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	e := w.by[session][key]
-	return e != nil && (e.open > e.checksOpen || now.Before(e.reviewUntil))
+	return e != nil && (e.open > e.checksOpen)
 }
 
-// roundShipWaiting reports whether session is actively waiting in wp ship's
-// AwaitShipNewsFor for review's task or branch.
-func (s *Service) roundShipWaiting(sessionID int64, r *roundRow, now time.Time) bool {
+// roundShipWaiting reports whether session is blocked in an open call of wp
+// ship's AwaitShipNewsFor for review's task or branch.
+func (s *Service) roundShipWaiting(sessionID int64, r *roundRow) bool {
 	if sessionID == 0 || r == nil {
 		return false
 	}
-	return s.shipWaits.reviewHeld(sessionID, waitKey(r.issueID, r.branch), now)
+	return s.shipWaits.reviewHeld(sessionID, waitKey(r.issueID, r.branch))
 }
 
 // openShipWait registers a wait of the session on the task's round; the
@@ -443,11 +445,13 @@ func (s *Service) AwaitShipNewsFor(ctx context.Context, actor *Actor, cliID, mac
 	}
 }
 
-// wakeShipWaitingStep: a session entering AwaitShipNewsFor for its pending
-// review round is actively waiting for that round's outcome, not in an
+// wakeShipWaitingStep: a CLI-polled session entering AwaitShipNewsFor for its
+// pending review round is blocked on that round's outcome, not in an
 // interactive turn. If its autopilot step was parked in WaitPrompted before
 // the wait opened, make the step due now and advance it so findings or a
-// clean PR wake this AwaitShipNewsFor call immediately (WP-2418).
+// clean PR wake this AwaitShipNewsFor call at once (WP-2418). The step is not
+// leased: a sweep may advance it at the same moment, and deliverCLIReview's
+// guarded round update lets only one of them deliver.
 func (s *Service) wakeShipWaitingStep(ctx context.Context, session, task int64, branch string) {
 	st, err := scanStep(s.db.R.QueryRowContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps
 		WHERE session_id = ? AND state IN (?, ?) AND reason = ? AND review_id IS NOT NULL`,
@@ -461,17 +465,16 @@ func (s *Service) wakeShipWaitingStep(ctx context.Context, session, task int64, 
 	}
 	now := s.nowMS()
 	x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, session), now)
-	if err != nil || (!cliPolledSession(x) && x.State != SessionWorking) {
+	if err != nil || !cliPolledSession(x) {
 		return
 	}
 	if st.dueAt > now {
+		// The reason stays WaitPrompted until advanceStep rewrites the step.
 		if _, err := s.writeRows(ctx, `UPDATE autopilot_steps SET due_at = ?, updated_at = ? WHERE id = ? AND state IN (?, ?) AND reason = ? AND due_at > ?`,
 			now, now, st.id, StepDue, StepWaiting, WaitPrompted, now); err != nil {
 			return
 		}
 		st.dueAt = now
-	} else if !cliPolledSession(x) {
-		return
 	}
 	s.goBG(func() {
 		if err := s.advanceStep(context.WithoutCancel(ctx), st); err != nil {
