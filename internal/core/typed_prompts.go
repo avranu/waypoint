@@ -7,12 +7,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // Kinds of text Waypoint types into a session.
@@ -32,9 +33,11 @@ const (
 // waits for a busy session before it types (runnerTimeouts).
 const typedSlack = 5 * time.Minute
 
-// typedKickoffTTL is how long a kickoff the runner reports stays good: the
-// autopilot job's timeout (runnerTimeouts) and its slack.
-const typedKickoffTTL = 15*time.Minute + typedSlack
+// typedKickoffTTL is how long a kickoff the runner reports stays good: long
+// enough to cover a slow or queued T3 thread startup (up to ClaimLease) so the
+// first prompt still binds to its step instead of being misclassified as a
+// human prompt.
+const typedKickoffTTL = 2 * time.Hour
 
 // typedKinds is the one table of who owns the words of each kind of text
 // Waypoint types: true carries a person's words (a message or decision a
@@ -66,10 +69,11 @@ func TypedWaypointAlone(kind string) bool {
 }
 
 var (
-	pasteOpen  = regexp.MustCompile(`^<pasted_content(?:\s[^>]*)?>`)
-	pasteEnd   = regexp.MustCompile(`</pasted_content(?:\s[^>]*)?>$`)
-	ansiSeq    = regexp.MustCompile("\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b]*(?:\x07|\x1b\\\\)?|[ -/]*[0-~]?)")
-	ansiEscape = "\x1b"
+	pasteOpen       = lazyre.New(`^<pasted_content(?:\s[^>]*)?>`)
+	pasteEnd        = lazyre.New(`</pasted_content(?:\s[^>]*)?>$`)
+	t3UserRequestRE = lazyre.New(`^(?:<t3_code_instructions>.*?</t3_code_instructions>\s*)?<user_request>(.*?)</user_request>(?:\s*<runtime_info>.*?</runtime_info>)?$`)
+	ansiSeq         = lazyre.New("\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b]*(?:\x07|\x1b\\\\)?|[ -/]*[0-~]?)")
+	ansiEscape      = "\x1b"
 )
 
 // NormalisePrompt is a prompt as Waypoint compares it, the one function both
@@ -146,19 +150,33 @@ func PromptSums(text string) []string {
 	}
 	sum := func(x string) string { h := sha256.Sum256([]byte(x)); return hex.EncodeToString(h[:]) }
 	out := []string{sum(n)}
-	for cur := n; ; {
-		open, end := pasteOpen.FindString(cur), pasteEnd.FindStringIndex(cur)
-		if open == "" || end == nil || end[0] < len(open) {
-			return out
-		}
-		cur = NormalisePrompt(cur[len(open):end[0]])
-		if cur == "" {
-			return out
-		}
-		if x := sum(cur); !slices.Contains(out, x) {
-			out = append(out, x)
+	addPasted := func(start string) {
+		for cur := start; ; {
+			open, end := pasteOpen.FindString(cur), pasteEnd.FindStringIndex(cur)
+			if open == "" || end == nil || end[0] < len(open) {
+				return
+			}
+			cur = NormalisePrompt(cur[len(open):end[0]])
+			if cur == "" {
+				return
+			}
+			if x := sum(cur); !slices.Contains(out, x) {
+				out = append(out, x)
+			}
 		}
 	}
+	addPasted(n)
+	// T3 Code wraps thread prompts in <t3_code_instructions>…<user_request>BODY</user_request><runtime_info>….
+	// Include the unwrapped user_request body so T3 autopilot kickoffs match their TypedKickoff record.
+	if m := t3UserRequestRE.FindStringSubmatch(n); len(m) == 2 {
+		if inner := NormalisePrompt(m[1]); inner != "" {
+			if x := sum(inner); !slices.Contains(out, x) {
+				out = append(out, x)
+			}
+			addPasted(inner)
+		}
+	}
+	return out
 }
 
 // recordTyped notes that text is being handed to a runner to type into
@@ -177,12 +195,20 @@ func recordTyped(ctx context.Context, q queryer, sessionID int64, kind, text str
 // text is held for the user, and the first prompt of one of their new
 // sessions that is exactly this text binds it (recogniseTyped).
 func recordTypedUnbound(ctx context.Context, q queryer, userID int64, kind, text string, now int64, ttl time.Duration) error {
+	return recordTypedUnboundForStep(ctx, q, userID, 0, kind, text, now, ttl)
+}
+
+func recordTypedUnboundForStep(ctx context.Context, q queryer, userID, stepID int64, kind, text string, now int64, ttl time.Duration) error {
 	sum := PromptSum(text)
 	if sum == "" {
 		return nil
 	}
-	_, err := q.ExecContext(ctx, `INSERT INTO typed_prompts(session_id, user_id, hash, kind, created_at, expires_at) VALUES (NULL,?,?,?,?,?)`,
-		userID, sum, kind, now, now+ttl.Milliseconds())
+	var step any
+	if stepID != 0 {
+		step = stepID
+	}
+	_, err := q.ExecContext(ctx, `INSERT INTO typed_prompts(session_id, user_id, step_id, hash, kind, created_at, expires_at) VALUES (NULL,?,?,?,?,?,?)`,
+		userID, step, sum, kind, now, now+ttl.Milliseconds())
 	return err
 }
 
@@ -293,7 +319,7 @@ func (s *Service) AutopilotTyped(ctx context.Context, a *Actor, step, job int64,
 			return ErrForbidden
 		}
 		if strings.TrimSpace(cliID) == "" {
-			return recordTypedUnbound(ctx, t, a.ID(), TypedKickoff, text, s.nowMS(), typedKickoffTTL)
+			return recordTypedUnboundForStep(ctx, t, a.ID(), step, TypedKickoff, text, s.nowMS(), typedKickoffTTL)
 		}
 		sid, err := sessionByCLI(ctx, t, a.ID(), cliID)
 		if err != nil {
@@ -319,6 +345,11 @@ func (s *Service) AutopilotTyped(ctx context.Context, a *Actor, step, job int64,
 // has no record, so it reads as the person's, once, and is logged if it
 // carried the mark.
 func (s *Service) recogniseTyped(ctx context.Context, t *tx, sessionID int64, ev *HookEvent) (kind string, err error) {
+	kind, _, err = s.recogniseTypedWithStep(ctx, t, sessionID, ev)
+	return kind, err
+}
+
+func (s *Service) recogniseTypedWithStep(ctx context.Context, t *tx, sessionID int64, ev *HookEvent) (kind string, stepID int64, err error) {
 	var sums []string
 	if ev.PromptSum != "" {
 		sums = append(sums, ev.PromptSum)
@@ -333,30 +364,31 @@ func (s *Service) recogniseTyped(ctx context.Context, t *tx, sessionID int64, ev
 		sum = sums[0]
 	}
 	if len(sums) == 0 && ev.TypedID == 0 {
-		return "", nil
+		return "", 0, nil
 	}
 	at := min(s.hookTime(ev), s.nowMS())
+	var step sql.NullInt64
 	if ev.Key != "" {
-		q, args := `SELECT kind FROM typed_prompts WHERE session_id = ? AND consumed_key = ?`, []any{sessionID, ev.Key}
+		q, args := `SELECT kind, step_id FROM typed_prompts WHERE session_id = ? AND consumed_key = ?`, []any{sessionID, ev.Key}
 		if len(sums) > 0 {
 			q += ` AND hash IN (?` + strings.Repeat(`,?`, len(sums)-1) + `)`
 			for _, x := range sums {
 				args = append(args, x)
 			}
 		}
-		err = t.QueryRowContext(ctx, q+` ORDER BY id LIMIT 1`, args...).Scan(&kind)
+		err = t.QueryRowContext(ctx, q+` ORDER BY id LIMIT 1`, args...).Scan(&kind, &step)
 		if err == nil {
-			return kind, nil
+			return kind, step.Int64, nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
-			return "", err
+			return "", 0, err
 		}
 	}
 	var pending, held int
 	if err := t.QueryRowContext(ctx, `SELECT coalesce(sum(session_id IS NOT NULL), 0), coalesce(sum(session_id IS NULL), 0) FROM typed_prompts
 		WHERE consumed_at IS NULL AND expires_at > ? AND (session_id = ? OR (session_id IS NULL AND user_id = (SELECT user_id FROM agent_sessions WHERE id = ?)))`,
 		at, sessionID, sessionID).Scan(&pending, &held); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	err = sql.ErrNoRows
 	if pending+held == 0 {
@@ -364,22 +396,22 @@ func (s *Service) recogniseTyped(ctx context.Context, t *tx, sessionID int64, ev
 	} else if ev.TypedID != 0 {
 		err = t.QueryRowContext(ctx, `UPDATE typed_prompts SET consumed_at = ?, consumed_key = ?, session_id = ? WHERE consumed_at IS NULL AND id = ? AND expires_at > ? AND (
 			session_id = ? OR (session_id IS NULL AND user_id = (SELECT user_id FROM agent_sessions WHERE id = ?)
-			  AND NOT EXISTS (SELECT 1 FROM session_events WHERE session_id = ? AND kind = 'prompt'))) RETURNING kind`,
-			s.nowMS(), ev.Key, sessionID, ev.TypedID, at, sessionID, sessionID, sessionID).Scan(&kind)
+			  AND NOT EXISTS (SELECT 1 FROM session_events WHERE session_id = ? AND kind = 'prompt'))) RETURNING kind, step_id`,
+			s.nowMS(), ev.Key, sessionID, ev.TypedID, at, sessionID, sessionID, sessionID).Scan(&kind, &step)
 	}
 	for _, sm := range sums {
 		if !errors.Is(err, sql.ErrNoRows) {
 			break
 		}
 		err = t.QueryRowContext(ctx, `UPDATE typed_prompts SET consumed_at = ?, consumed_key = ? WHERE consumed_at IS NULL AND id = (
-		SELECT id FROM typed_prompts WHERE session_id = ? AND hash = ? AND consumed_at IS NULL AND expires_at > ? ORDER BY id LIMIT 1) RETURNING kind`,
-			s.nowMS(), ev.Key, sessionID, sm, at).Scan(&kind)
+		SELECT id FROM typed_prompts WHERE session_id = ? AND hash = ? AND consumed_at IS NULL AND expires_at > ? ORDER BY id LIMIT 1) RETURNING kind, step_id`,
+			s.nowMS(), ev.Key, sessionID, sm, at).Scan(&kind, &step)
 		if errors.Is(err, sql.ErrNoRows) {
 			err = t.QueryRowContext(ctx, `UPDATE typed_prompts SET consumed_at = ?, consumed_key = ?, session_id = ? WHERE consumed_at IS NULL AND id = (
 			SELECT id FROM typed_prompts WHERE session_id IS NULL AND hash = ? AND consumed_at IS NULL AND expires_at > ?
 			  AND user_id = (SELECT user_id FROM agent_sessions WHERE id = ?)
-			  AND NOT EXISTS (SELECT 1 FROM session_events WHERE session_id = ? AND kind = 'prompt') ORDER BY id LIMIT 1) RETURNING kind`,
-				s.nowMS(), ev.Key, sessionID, sm, at, sessionID, sessionID).Scan(&kind)
+			  AND NOT EXISTS (SELECT 1 FROM session_events WHERE session_id = ? AND kind = 'prompt') ORDER BY id LIMIT 1) RETURNING kind, step_id`,
+				s.nowMS(), ev.Key, sessionID, sm, at, sessionID, sessionID).Scan(&kind, &step)
 		}
 	}
 	if errors.Is(err, sql.ErrNoRows) {
@@ -393,12 +425,12 @@ func (s *Service) recogniseTyped(ctx context.Context, t *tx, sessionID int64, ev
 			now := s.nowMS()
 			if _, err := t.ExecContext(ctx, `INSERT INTO typed_prompts(session_id, hash, kind, created_at, expires_at, consumed_at, consumed_key) VALUES (?,?,'',?,?,?,?)`,
 				sessionID, sum, now, now, now, ev.Key); err != nil {
-				return "", err
+				return "", 0, err
 			}
 		}
-		return "", nil
+		return "", 0, nil
 	}
-	return kind, err
+	return kind, step.Int64, err
 }
 
 // PendingTyped is a record a hook may match itself: the digest to compare

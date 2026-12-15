@@ -19,6 +19,7 @@ All configuration is environment variables.
 | `WAYPOINT_AI_OPENCODE_URL` | none (compose: `http://opencode:4096`) | an `opencode serve` URL to set up as the default AI provider at startup, if none is configured yet |
 | `WAYPOINT_AI_OPENCODE_PASSWORD` | none | that server's `OPENCODE_SERVER_PASSWORD` |
 | `WAYPOINT_AI_MEANING_URL` | none (compose: `http://meaning:8080`) | a meaning server (the compose `meaning` service, or any server with the same API: `/v1/embeddings` and `/v1/nli`) that judges how goals and tasks relate in meaning. Empty turns it off |
+| `WAYPOINT_DECIDE_URL` | none | a free or local decision endpoint (System One or `/v1/decisions`) for behavioral alignment's Stage-1 screen (WP-2277). Empty: the screen uses the alignment AI chain. `WAYPOINT_DECIDE_TOKEN`, when set, is sent to it as a bearer token |
 | `LLM_GATEWAY_URL` | none | an LLM gateway's OpenAI-compatible API (LiteLLM, OpenRouter, a self-hosted proxy, OpenLLMs, …); its root also works (`/v1` is added). With `LLM_GATEWAY_API_KEY`, startup adds it as the *LLM gateway* provider, first for every AI task, and keeps its URL, key and extensions in step on later starts (a start with only the key keeps the URL it has) |
 | `LLM_GATEWAY_API_KEY` | none | Waypoint's key for the gateway. Without it, no gateway is set up |
 | `LLM_GATEWAY_MODEL` | none | the model every AI task asks the gateway for when it has no `routes` extension: needed by a first setup without it, and by a start that drops it if none was named before; unset keeps the one named before |

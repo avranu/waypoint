@@ -138,7 +138,7 @@ func init() {
 	reportUsageCmd.subs = []*command{usageMachinesCmd, usageGuardCmd}
 	reportAICmd.subs = []*command{aiSurplusCmd}
 	reportBehaviorCmd.subs = []*command{usageCLICmd, usageRiskyCmd, usageStalledCmd, usageWarmCmd, usageCompactCmd,
-		usageDelegationCmd, usageSubagentsCmd, usageSuggestCmd, usageGoalContextCmd, usageFactsCmd}
+		usageDelegationCmd, usageSubagentsCmd, usageSuggestCmd, usageGoalContextCmd, usageFactsCmd, usageAlignmentCmd}
 	usageTranscriptCmd.group = "Tasks"
 	quotaGuardCmd.about = usageGuardCmd.about
 	quotaGuardCmd.examples = []string{"wp guard", "wp guard set --churn 40 --session 150", "wp guard lift --for 6h"}
@@ -161,7 +161,7 @@ type legacyRoute struct {
 	args func(rest []string) []string
 }
 
-var behaviorTopics = []string{"cli", "risky", "stalled", "warm", "compact", "delegation", "subagents", "suggest", "goal-context", "facts"}
+var behaviorTopics = []string{"cli", "risky", "stalled", "warm", "compact", "delegation", "subagents", "suggest", "goal-context", "facts", "alignment"}
 
 var legacyRoutes = func() []legacyRoute {
 	rs := []legacyRoute{

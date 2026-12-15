@@ -97,17 +97,44 @@ func (s *Service) promptText(ctx context.Context, event int64) (p *PagePrompt, u
 	return p, userID, nil
 }
 
-// pagePrompt is the page's asking prompt for actor: prompts are their
-// session's person's, as on the session page.
-func (s *Service) pagePrompt(ctx context.Context, actor *Actor, pg *Page) *PagePrompt {
+// resolvePagePrompt returns the page's asking prompt, preferring the immutable
+// verified session_human_prompts row when present and falling back to legacy
+// prompt_event only for pre-WP-2352 pages. A nil actor is the story writer,
+// which reads it whole; a viewer reads it if pagePromptReader says so.
+func (s *Service) resolvePagePrompt(ctx context.Context, actor *Actor, pg *Page) *PagePrompt {
+	if pg.humanPromptID.Valid {
+		if hp, uid, err := s.humanPromptByID(ctx, s.db.R, pg.humanPromptID.Int64); err == nil && hp != nil && strings.TrimSpace(hp.Text) != "" {
+			if actor != nil && !pagePromptReader(actor, uid) {
+				return nil
+			}
+			return &PagePrompt{Text: hp.Text, At: hp.At, SessionID: hp.SessionID}
+		}
+	}
 	if !pg.promptEvent.Valid {
 		return nil
 	}
 	p, uid, err := s.promptText(ctx, pg.promptEvent.Int64)
-	if err != nil || (uid != actor.ID() && !actor.IsAdmin()) {
+	if err != nil {
+		return nil
+	}
+	if actor != nil && !pagePromptReader(actor, uid) {
 		return nil
 	}
 	return p
+}
+
+// pagePromptReader: actor may read the page's asking prompt that author
+// typed, as on the session page: its person, or an admin acting as
+// themselves. An admin's agent, session, shell or automation doesn't: what an
+// agent reads lands in its context, and the prompt can hold what its person
+// pasted (4434.1, as promptVisibility).
+func pagePromptReader(actor *Actor, author int64) bool {
+	return (author != 0 && author == actor.ID()) || (actor.IsAdmin() && actor.ActsAsPerson())
+}
+
+// pagePrompt is the page's asking prompt for actor.
+func (s *Service) pagePrompt(ctx context.Context, actor *Actor, pg *Page) *PagePrompt {
+	return s.resolvePagePrompt(ctx, actor, pg)
 }
 
 // storySets are the columns a story edit sets. Only a person writes or
@@ -408,9 +435,9 @@ func (s *Service) storyPrompt(ctx context.Context, pg *Page) (string, error) {
 	if pg.Owner != nil {
 		fmt.Fprintf(&b, "The person it is for: %s\n", pg.Owner.DisplayName)
 	}
-	if pg.promptEvent.Valid {
-		if p, _, err := s.promptText(ctx, pg.promptEvent.Int64); err == nil && strings.TrimSpace(p.Text) != "" {
-			fmt.Fprintf(&b, "\nWhat the person typed to the agent before it wrote the plan:\n<<<\n%s\n>>>\n", truncateBytes(strings.TrimSpace(p.Text), storyPromptMax))
+	if p := s.resolvePagePrompt(ctx, nil, pg); p != nil {
+		if promptBody := strings.TrimSpace(p.Text); promptBody != "" {
+			fmt.Fprintf(&b, "\nWhat the person typed to the agent before it wrote the plan:\n<<<\n%s\n>>>\n", truncateBytes(promptBody, storyPromptMax))
 		}
 	}
 	tasks, err := s.loadIssues(ctx, s.db.R, issueSelect(true)+` WHERE i.id IN (SELECT issue_id FROM page_issues WHERE page_id = ?) ORDER BY i.id LIMIT 10`, pg.ID)

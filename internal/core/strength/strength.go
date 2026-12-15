@@ -79,6 +79,21 @@ var (
 	effortSuff  = regexp.MustCompile(`(?:[\s._:-]+)(minimal|low|medium|high|xhigh|max)(?:[\s._-]+fast)?$`)
 )
 
+// SplitEffort strips trailing context-window brackets and reasoning-effort
+// suffixes (such as -high, -medium, -low, -xhigh, -max, optionally followed
+// by -fast) from a model name, returning the lowercased base name and the
+// extracted effort ("" when none). "-max" after "codex" (gpt-5.1-codex-max)
+// is preserved as a model variant, not treated as an effort.
+func SplitEffort(name string) (base, effort string) {
+	low := strings.ToLower(strings.TrimSpace(name))
+	low = strings.TrimSpace(bracketSuff.ReplaceAllString(low, ""))
+	if g := effortSuff.FindStringSubmatchIndex(low); g != nil && (low[g[2]:g[3]] != "max" || !strings.HasSuffix(low[:g[0]], "codex")) {
+		// "-max" after "codex" (gpt-5.1-codex-max) is a model variant, not an effort.
+		return low[:g[0]], low[g[2]:g[3]]
+	}
+	return low, ""
+}
+
 // Parse reads a model name ("claude-sonnet-5-5", "anthropic/claude-code
 // sonnet 5.5", "gemini-4-neon-high", "cursor/grok-4.7-high", "gpt-5.2-codex")
 // and the effort it runs at, "" when not known. When effort is empty or
@@ -89,14 +104,9 @@ func Parse(name, effort string) Model {
 	if e := strings.ToLower(strings.TrimSpace(effort)); slices.Contains(Efforts, e) {
 		m.Effort = e
 	}
-	low := strings.ToLower(m.Name)
-	low = strings.TrimSpace(bracketSuff.ReplaceAllString(low, ""))
-	if g := effortSuff.FindStringSubmatchIndex(low); g != nil && (low[g[2]:g[3]] != "max" || !strings.HasSuffix(low[:g[0]], "codex")) {
-		// "-max" after "codex" (gpt-5.1-codex-max) is a model variant, not an effort.
-		if m.Effort == "" {
-			m.Effort = low[g[2]:g[3]]
-		}
-		low = low[:g[0]]
+	low, suffEff := SplitEffort(m.Name)
+	if m.Effort == "" {
+		m.Effort = suffEff
 	}
 	fam, at, kwLen := matchFamily(low)
 	if fam == "" {

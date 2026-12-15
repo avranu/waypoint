@@ -1,9 +1,12 @@
 package core
 
 import (
+	"context"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -525,4 +528,335 @@ func TestCIDoctorStrandedAuditsBudgetMiss(t *testing.T) {
 	if !slices.ContainsFunc(d.Missing, func(m string) bool { return strings.Contains(m, "the stranded pre-PR audits") }) {
 		t.Fatalf("missing = %q, want 'the stranded pre-PR audits'", d.Missing)
 	}
+}
+
+type captureWarnHandler struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (h *captureWarnHandler) Enabled(_ context.Context, lvl slog.Level) bool {
+	return lvl >= slog.LevelWarn
+}
+func (h *captureWarnHandler) Handle(_ context.Context, r slog.Record) error {
+	h.mu.Lock()
+	h.msgs = append(h.msgs, r.Message)
+	h.mu.Unlock()
+	return nil
+}
+func (h *captureWarnHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *captureWarnHandler) WithGroup(string) slog.Handler      { return h }
+
+// WP-2362: CIDoctor surfaces wedged gateway audits and backlog as read-only
+// problem findings, and CheckAudits logs structured WARN problems and
+// auto-recovers wedged gateway jobs (cancelling remote tasks and failing the
+// runner jobs so settleAudit fails over or requeues cleanly) while leaving
+// healthy running gateway audits untouched.
+func TestCIDoctorGatewayAuditsAndAutoRecovery(t *testing.T) {
+	if !ciNotifyKinds["gateway_audit_stalled"] {
+		t.Fatal("gateway_audit_stalled must be in ciNotifyKinds")
+	}
+
+	ae := newAgentEnv(t)
+	gw := taskGateway(t, ae.s)
+	capLog := &captureWarnHandler{}
+	ae.s.log = slog.New(capLog)
+	box := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude"}}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+	})
+
+	now := ae.clockNow()
+	// Create 4 gateway audits:
+	//  1. wedged queued at gateway for 30m (recoverable)
+	//  2. running, but no runner has polled it past the silent-poll bound (recoverable)
+	//  3. running for 4h with no tokens yet but a fresh poll: the gateway
+	//     reports tokens only as an attempt ends, so it is not wedged (must
+	//     NOT be recovered)
+	//  4. waiting in runner_jobs queue behind them
+	for range 4 {
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"gateway"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ae.work()
+	c1 := ae.takeOn(box)
+	c2 := ae.takeOn(box)
+	c3 := ae.takeOn(box)
+	// Leave audit 4's job queued in runner_jobs (backdated 25m).
+	if _, err := ae.s.db.W.Exec(`UPDATE runner_jobs SET created_at = ? WHERE state = 'queued' AND cli = ?`, now.Add(-25*time.Minute).UnixMilli(), GatewayCLI); err != nil {
+		t.Fatal(err)
+	}
+	v1 := ae.startTask(c1.ID) // status: queued
+	v2 := ae.startTask(c2.ID)
+	v3 := ae.startTask(c3.ID)
+	// Set gateway_tasks timestamps/states directly to simulate ages.
+	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'queued', created_at = ?, polled_at = ? WHERE task_id = ?`,
+		now.Add(-30*time.Minute).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), v1.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'running', created_at = ?, polled_at = ?, grew_at = 0 WHERE task_id = ?`,
+		now.Add(-time.Hour).UnixMilli(), now.Add(-gatewayServerSilentPollRecover-time.Minute).UnixMilli(), v2.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'running', created_at = ?, polled_at = ?, grew_at = 0 WHERE task_id = ?`,
+		now.Add(-gatewayTaskRunMax*time.Second).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), v3.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Read-only doctor check must flag the 2 wedged jobs + waiting backlog as "problem" without mutating state.
+	findings, err := ae.s.doctorGatewayAudits(ae.ctx, ae.admin, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(findings) != 1 || findings[0].Kind != "gateway_audit_stalled" || findings[0].Level != "problem" {
+		t.Fatalf("doctorGatewayAudits = %+v, want 1 problem gateway_audit_stalled", findings)
+	}
+	if !strings.Contains(findings[0].Title, "2 wedged gateway audit jobs") || !strings.Contains(findings[0].Title, "1 waiting") {
+		t.Errorf("unexpected doctor title: %q", findings[0].Title)
+	}
+	// Verify read-only: jobs 1 and 2 are still running before CheckAudits.
+	for _, jid := range []int64{c1.ID, c2.ID} {
+		var st string
+		if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, jid).Scan(&st); err != nil || st != "running" {
+			t.Fatalf("doctorGatewayAudits mutated job %d state = %q (%v)", jid, st, err)
+		}
+	}
+
+	// 2. CheckAudits logs structured WARN problems and self-heals the 2 wedged jobs while keeping job 3 healthy.
+	ae.s.CheckAudits(ae.ctx)
+	ae.work()
+
+	capLog.mu.Lock()
+	warnMsgs := slices.Clone(capLog.msgs)
+	capLog.mu.Unlock()
+	if !slices.Contains(warnMsgs, "gateway audit queue stalled") {
+		t.Errorf("expected WARN 'gateway audit queue stalled', got %v", warnMsgs)
+	}
+	if !slices.Contains(warnMsgs, "gateway audit: recovered wedged job") {
+		t.Errorf("expected WARN 'gateway audit: recovered wedged job', got %v", warnMsgs)
+	}
+
+	// Remote CancelTask called for wedged tasks v1 and v2, NOT healthy task v3.
+	gw.mu.Lock()
+	cancels := slices.Clone(gw.cancels)
+	gw.mu.Unlock()
+	if !slices.Contains(cancels, v1.ID) || !slices.Contains(cancels, v2.ID) || slices.Contains(cancels, v3.ID) {
+		t.Errorf("remote cancels = %v, want %s and %s (not %s)", cancels, v1.ID, v2.ID, v3.ID)
+	}
+
+	// Jobs 1 and 2 failed (and audit 1 requeued with backoff cleanly); job 3 still running!
+	for _, jid := range []int64{c1.ID, c2.ID} {
+		var st string
+		if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, jid).Scan(&st); err != nil || st != "failed" {
+			t.Errorf("wedged job %d state = %q, want failed (%v)", jid, st, err)
+		}
+	}
+	var j3State string
+	if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, c3.ID).Scan(&j3State); err != nil || j3State != "running" {
+		t.Errorf("healthy job %d state = %q, want running (%v)", c3.ID, j3State, err)
+	}
+	// Audit of c1 (queued_too_long -> busy) should have been requeued cleanly by settleAudit.
+	var c1AuditID int64
+	if err := ae.s.db.R.QueryRow(`SELECT source_id FROM runner_jobs WHERE id = ?`, c1.ID).Scan(&c1AuditID); err != nil {
+		t.Fatal(err)
+	}
+	if a1 := ae.audit(c1AuditID); a1.Status != AuditQueued || a1.RetryAt == nil {
+		t.Errorf("recovered queued_too_long audit #%d (job #%d) = %s retry=%v, want queued with backoff", c1AuditID, c1.ID, a1.Status, a1.RetryAt)
+	}
+}
+
+// c10169: a job the recovery sweep found wedged may end before the sweep's
+// write (its runner reports, or a person cancels it). The sweep then neither
+// counts a recovery nor cancels the job's gateway task.
+func TestGatewayRecoverySweepSkipsAJobThatAlreadyEnded(t *testing.T) {
+	ae := newAgentEnv(t)
+	gw := taskGateway(t, ae.s)
+	capLog := &captureWarnHandler{}
+	ae.s.log = slog.New(capLog)
+	box := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+		r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+	})
+	if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"gateway"}}); err != nil {
+		t.Fatal(err)
+	}
+	ae.work()
+	c := ae.takeOn(box)
+	v := ae.startTask(c.ID)
+	now := ae.clockNow()
+	if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'queued', created_at = ?, polled_at = ? WHERE task_id = ?`,
+		now.Add(-gatewayServerQueuedRecover-time.Minute).UnixMilli(), now.UnixMilli(), v.ID); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := ae.s.inspectGatewayAudits(ae.ctx, 0, now)
+	if err != nil || len(rep.recoverable) != 1 {
+		t.Fatalf("inspect = %+v, %v; want the queued job recoverable", rep, err)
+	}
+	// The job ends on its own after the inspection; ending it again changes
+	// nothing.
+	var first, again bool
+	if err := ae.s.write(ae.ctx, SystemActor(), func(t *tx) (err error) {
+		if first, err = t.endRunnerJob(ae.ctx, c.ID, "done", nil, nil, ""); err != nil {
+			return err
+		}
+		again, err = t.endRunnerJob(ae.ctx, c.ID, "failed", nil, nil, "late")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !first || again {
+		t.Fatalf("endRunnerJob = %v then %v, want true then false", first, again)
+	}
+	if n := ae.s.recoverWedgedGatewayJobs(ae.ctx, rep.recoverable); n != 0 {
+		t.Errorf("recovered %d, want 0: the job had already ended", n)
+	}
+	ae.s.Wait()
+	capLog.mu.Lock()
+	msgs := slices.Clone(capLog.msgs)
+	capLog.mu.Unlock()
+	if slices.Contains(msgs, "gateway audit: recovered wedged job") {
+		t.Errorf("sweep logged a recovery of a job that had already ended: %v", msgs)
+	}
+	gw.mu.Lock()
+	cancels := slices.Clone(gw.cancels)
+	gw.mu.Unlock()
+	if len(cancels) != 0 {
+		t.Errorf("sweep cancelled %v for a job that had already ended", cancels)
+	}
+	var state, why string
+	if err := ae.s.db.R.QueryRow(`SELECT state, coalesce(error, '') FROM runner_jobs WHERE id = ?`, c.ID).Scan(&state, &why); err != nil || state != "done" || why != "" {
+		t.Errorf("job = %s %q (%v), want done with no error", state, why, err)
+	}
+}
+
+// Audit 4380.12 / 4380.17: boundary coverage for unreachable, silent-poll,
+// no-task recovery branches, warn-vs-problem doctor levels, and sustainedErrs.
+func TestCIDoctorGatewayAuditsBoundaryAndRecoveryBranches(t *testing.T) {
+	t.Run("warn level without waiting backlog and exact recovery boundaries", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		box := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+		})
+		now := ae.clockNow()
+		// 3 running jobs just BELOW recovery thresholds:
+		//  1. queued 24m (flagged >=20m, NOT recoverable <25m)
+		//  2. silent poll 14m (flagged >=5m, NOT recoverable <15m)
+		//  3. no task 44m (NOT flagged/recoverable <45m)
+		for range 3 {
+			if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"gateway"}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ae.work()
+		c1, c2, c3 := ae.takeOn(box), ae.takeOn(box), ae.takeOn(box)
+		v1, v2 := ae.startTask(c1.ID), ae.startTask(c2.ID)
+		if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'queued', created_at = ?, polled_at = ? WHERE task_id = ?`,
+			now.Add(-24*time.Minute).UnixMilli(), now.Add(-10*time.Second).UnixMilli(), v1.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ae.s.db.W.Exec(`UPDATE gateway_tasks SET status = 'running', created_at = ?, polled_at = ? WHERE task_id = ?`,
+			now.Add(-20*time.Minute).UnixMilli(), now.Add(-14*time.Minute).UnixMilli(), v2.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ae.s.db.W.Exec(`UPDATE runner_jobs SET started_at = ? WHERE id = ?`, now.Add(-44*time.Minute).UnixMilli(), c3.ID); err != nil {
+			t.Fatal(err)
+		}
+		// With 0 waiting backlog, doctor reports Level == "warn" (not "problem"), and CheckAudits recovers 0 jobs.
+		findings, err := ae.s.doctorGatewayAudits(ae.ctx, ae.admin, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(findings) != 1 || findings[0].Level != "warn" {
+			t.Fatalf("below recovery with no waiting: findings = %+v, want 1 warn", findings)
+		}
+		if d := findings[0].Detail; !strings.Contains(d, "if it lasts past the recovery threshold") || strings.Contains(d, "stopped it") || strings.Contains(d, "recovered") {
+			t.Fatalf("doctor below the threshold must say the server will act, not that it did: %q", d)
+		}
+		ae.s.CheckAudits(ae.ctx)
+		ae.work()
+		for _, jid := range []int64{c1.ID, c2.ID, c3.ID} {
+			var st string
+			if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, jid).Scan(&st); err != nil || st != "running" {
+				t.Fatalf("job %d prematurely recovered below boundary: state=%q (%v)", jid, st, err)
+			}
+		}
+		// Advance clock 2 minutes -> all 3 cross their recovery boundaries (26m queued, 16m silent poll, 46m no-task)!
+		ae.setClock(now.Add(2 * time.Minute))
+		// The read-only doctor has stopped nothing: past the threshold it says
+		// the sweep stops the job, never that the server already did (c10131).
+		findings, err = ae.s.doctorGatewayAudits(ae.ctx, ae.admin, ae.clockNow())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(findings) != 1 || !strings.Contains(findings[0].Detail, "the next recovery sweep stops it") || strings.Contains(findings[0].Detail, "stopped it") || strings.Contains(findings[0].Detail, "recovered") {
+			t.Fatalf("doctor past the threshold, before the sweep: findings = %+v", findings)
+		}
+		for _, jid := range []int64{c1.ID, c2.ID, c3.ID} {
+			var st string
+			if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, jid).Scan(&st); err != nil || st != "running" {
+				t.Fatalf("the read-only doctor changed job %d: state=%q (%v)", jid, st, err)
+			}
+		}
+		ae.s.CheckAudits(ae.ctx)
+		ae.work()
+		for _, jid := range []int64{c1.ID, c2.ID, c3.ID} {
+			var st, msg string
+			if err := ae.s.db.R.QueryRow(`SELECT state, coalesce(error, '') FROM runner_jobs WHERE id = ?`, jid).Scan(&st, &msg); err != nil || st != "failed" {
+				t.Fatalf("job %d not recovered past boundary: state=%q (%v)", jid, st, err)
+			}
+			if !strings.HasSuffix(msg, "The server stopped it.") || strings.Contains(msg, "recovery sweep") {
+				t.Errorf("job %d recovered by the sweep: error = %q, want the sweep's own account", jid, msg)
+			}
+		}
+	})
+
+	t.Run("unreachable recovery and sustainedErrs problem path", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		capLog := &captureWarnHandler{}
+		ae.s.log = slog.New(capLog)
+		box := ae.runner(ae.admin, "gwbox", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureGatewayAudit, FeatureGatewayLane}
+		})
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"gateway"}}); err != nil {
+			t.Fatal(err)
+		}
+		ae.work()
+		c1 := ae.takeOn(box)
+		v1 := ae.startTask(c1.ID)
+		t0 := ae.clockNow()
+		// Record 5 unreachable polls starting at t0 -> triggers sustainedErrs.
+		for i := range gatewayWarnErrThreshold {
+			ae.s.gwHealth.notePollUnreachable(t0.Add(time.Duration(i)*time.Minute), c1.ID, v1.ID, "502 Bad Gateway")
+		}
+		// At t0+9m (< 10m unreachable recovery), doctor reports "problem" via sustainedErrs, job NOT yet recovered.
+		ae.setClock(t0.Add(9 * time.Minute))
+		findings, err := ae.s.doctorGatewayAudits(ae.ctx, ae.admin, ae.clockNow())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(findings) != 1 || findings[0].Level != "problem" || !strings.Contains(findings[0].Detail, "Gateway reachability:") {
+			t.Fatalf("sustainedErrs doctor findings = %+v", findings)
+		}
+		ae.s.CheckAudits(ae.ctx)
+		var st string
+		if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, c1.ID).Scan(&st); err != nil || st != "running" {
+			t.Fatalf("job prematurely recovered at 9m unreachable: %q", st)
+		}
+		// At t0+11m (>= 10m unreachable recovery), CheckAudits recovers job and logs sustained errors WARN.
+		ae.setClock(t0.Add(11 * time.Minute))
+		ae.s.gwHealth.notePollUnreachable(ae.clockNow(), c1.ID, v1.ID, "502 Bad Gateway")
+		ae.s.CheckAudits(ae.ctx)
+		ae.work()
+		if err := ae.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, c1.ID).Scan(&st); err != nil || st != "failed" {
+			t.Fatalf("job not recovered at 11m unreachable: %q", st)
+		}
+		capLog.mu.Lock()
+		msgs := slices.Clone(capLog.msgs)
+		capLog.mu.Unlock()
+		if !slices.Contains(msgs, "gateway audit: sustained gateway errors") {
+			t.Errorf("expected WARN 'gateway audit: sustained gateway errors', got %v", msgs)
+		}
+	})
 }

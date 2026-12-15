@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"path"
+	"strings"
 	"time"
 )
 
@@ -44,6 +46,9 @@ func hookRefusalWith(in hookEventInput, task func(cmd string) (kind, text string
 	}
 	if json.Unmarshal(in.ToolInput, &ti) != nil || ti.Command == "" {
 		return "", ""
+	}
+	if text := sessionHookForgeRefusal(ti.Command); text != "" {
+		return "session-hook-forge", text
 	}
 	if text := grokCutShort(ti.Command, ti.Bg, ti.Timeout); text != "" {
 		return "grok-cut-short", text
@@ -89,4 +94,136 @@ func (c *cli) countNudge(kind string, wait time.Duration) {
 		st.Shown++
 		st.Last = time.Now()
 	})
+}
+
+// sessionHookForgeRefusal refuses Bash tool calls that directly invoke
+// Waypoint's internal session-hook runners or send HTTP requests to
+// /api/v1/sessions/hook (WP-2352). Only the harness itself invokes hooks;
+// an agent running them from Bash could attempt to forge session events.
+//
+// It is a guardrail for the plain forms, not the boundary: no static read of
+// a shell command can see a URL built from pieces or kept in a variable, a
+// script file or an interpreter that posts the event. So it reads only what
+// the command line itself runs: `wp hook <runner>` and a fetcher whose own
+// argument names the hook path, through the guard's wrappers (env, timeout,
+// nohup, nice, xargs, wp slot run…), root wrappers, substitutions and
+// sh -c / eval bodies. It never refuses on the path merely appearing
+// elsewhere in the line (4434.2). The boundary is the server: it refuses
+// agent-bound tokens, and harness attestation for a person's own token in
+// the agent's shell is WP-2356.
+func sessionHookForgeRefusal(command string) string {
+	return sessionHookForgeCmds(parseShell(command), 0)
+}
+
+const (
+	sessionHookPath         = "/api/v1/sessions/hook"
+	sessionHookFetchRefusal = "Waypoint refuses direct HTTP calls to `/api/v1/sessions/hook` from an agent shell: only the coding-agent harness may report session hook events (WP-2352)."
+	sessionHookMaxDepth     = 8
+)
+
+// hookForgeWords is a command's words with its wrappers stripped.
+func hookForgeWords(c *guardCmd) []string {
+	g := &guard{}
+	words := c.Words
+	for range 4 {
+		rest, _, _, _, _, h := g.unwrap(words, nil)
+		if h != nil {
+			// The guard refuses what it can't read; here fall back to the
+			// words past their assignments so the checks below still run.
+			rest = words
+			for len(rest) > 0 && isAssignment(rest[0]) {
+				rest = rest[1:]
+			}
+		}
+		if len(rest) == 0 {
+			return nil
+		}
+		switch path.Base(rest[0]) {
+		case "sudo", "doas", "run0":
+			args, _ := dropFlagsOpen(rest[1:], nil, "-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U",
+				"--user", "--group", "--chdir", "--host", "--prompt", "--role", "--type", "--other-user")
+			words = args
+			continue
+		}
+		return rest
+	}
+	return words
+}
+
+// shellBodies are the scripts a command runs as code: sh -c's string, eval's words.
+func shellBodies(words []string) [][]*guardCmd {
+	if len(words) == 0 {
+		return nil
+	}
+	name, args := path.Base(words[0]), words[1:]
+	switch {
+	case name == "eval":
+		return [][]*guardCmd{parseShell(strings.Join(args, " "))}
+	case shellNames[name]:
+		for i, a := range args {
+			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "c") && i+1 < len(args) {
+				return [][]*guardCmd{parseShell(args[i+1])}
+			}
+		}
+	}
+	return nil
+}
+
+// wpHookRunner names the session-hook runner a wp line's arguments run, or
+// is "". It reads the words the way run dispatches them: wp has no global
+// flags, so the command is the first word (after commandWords drops a
+// leading issue/task and maps old names) and the hook subcommand the next.
+// A `hook run` later among a command's own arguments (`wp comment WP-5 hook
+// run`) runs nothing and isn't refused.
+func wpHookRunner(args []string) string {
+	words, _ := commandWords(args)
+	if len(words) < 2 || findCommand(words[0]) != hookCmd {
+		return ""
+	}
+	sub := hookCmd.sub(words[1])
+	if sub == nil {
+		return ""
+	}
+	switch sub.name {
+	case "claude-event", "antigravity-event", "run":
+		return sub.name
+	}
+	return ""
+}
+
+func sessionHookForgeCmds(cmds []*guardCmd, depth int) string {
+	if depth > sessionHookMaxDepth {
+		return ""
+	}
+	for _, c := range cmds {
+		for _, sub := range c.Subs {
+			if msg := sessionHookForgeCmds(sub, depth+1); msg != "" {
+				return msg
+			}
+		}
+		words := hookForgeWords(c)
+		if len(words) == 0 {
+			continue
+		}
+		bin := path.Base(words[0])
+		args := words[1:]
+		if bin == "wp" {
+			if name := wpHookRunner(args); name != "" {
+				return "Waypoint refuses direct Bash calls to internal session-hook runners (`wp hook " + name + "`): only the coding-agent harness may report session hook events (WP-2352)."
+			}
+		}
+		if isFetcher(bin) || bin == "http" || bin == "httpie" {
+			for _, a := range args {
+				if strings.Contains(a, sessionHookPath) {
+					return sessionHookFetchRefusal
+				}
+			}
+		}
+		for _, body := range shellBodies(words) {
+			if msg := sessionHookForgeCmds(body, depth+1); msg != "" {
+				return msg
+			}
+		}
+	}
+	return ""
 }

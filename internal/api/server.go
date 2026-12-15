@@ -428,18 +428,25 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 		}
 		if sid := strings.TrimSpace(r.Header.Get("X-Waypoint-Session")); sid != "" && a.User != nil {
 			machine := strings.TrimSpace(r.Header.Get("X-Waypoint-Machine"))
+			a.SessionMachine = machine
 			cliName := strings.TrimSpace(r.Header.Get("X-Waypoint-Session-CLI"))
+			t3Thread := strings.TrimSpace(r.Header.Get("X-Waypoint-T3-Thread"))
+			tmuxPane := strings.TrimSpace(r.Header.Get("X-Waypoint-Tmux-Pane"))
 			hookPath := strings.HasPrefix(r.URL.Path, "/api/v1/sessions/hook") ||
 				strings.HasPrefix(r.URL.Path, "/api/v1/sessions/outstanding") ||
 				strings.HasPrefix(r.URL.Path, "/api/v1/sessions/bundle")
 			if cliName != "" && cliName != "claude" && a.IsAgent() && r.Method != http.MethodGet && r.Method != http.MethodHead &&
 				r.URL.Path != "/api/v1/sessions/hook" && r.URL.Path != "/api/v1/sessions/hook/await" {
-				a.Session = s.svc.EnsureCLISessionWithModel(r.Context(), a, sid, machine, cliName,
+				a.Session = s.svc.EnsureCLISessionWithDelivery(r.Context(), a, sid, machine, cliName,
 					strings.TrimSpace(r.Header.Get("X-Waypoint-Cwd")),
 					strings.TrimSpace(r.Header.Get("X-Waypoint-Model")),
-					strings.TrimSpace(r.Header.Get("X-Waypoint-Effort")))
+					strings.TrimSpace(r.Header.Get("X-Waypoint-Effort")),
+					t3Thread, tmuxPane)
 			} else {
 				a.Session = s.svc.SessionForHeader(r.Context(), a.User.ID, sid, machine)
+				if a.Session != 0 && (t3Thread != "" || tmuxPane != "") && r.Method != http.MethodGet && r.Method != http.MethodHead && r.URL.Path != "/api/v1/sessions/hook" {
+					s.svc.RecordSessionDelivery(r.Context(), a, a.Session, sid, machine, t3Thread, tmuxPane)
+				}
 			}
 			if a.Session == 0 && r.Method != http.MethodGet && r.Method != http.MethodHead && !hookPath {
 				if n := noteFrom(r); n != nil {

@@ -259,8 +259,25 @@ try {
     const sent = page.waitForRequest(
       (r) => r.method() === "PUT" && r.url().includes("/pipeline"),
     );
+    // The request can leave before React renders the saving state, so wait
+    // for that render (the PUT stays held, so it lasts) before reading it.
+    const disabledSoon = (locs) =>
+      Promise.all(locs.map((l) => l.elementHandle())).then((els) =>
+        page
+          .waitForFunction(
+            (els) =>
+              els.every(
+                (el) =>
+                  el.matches(":disabled") || el.closest('[aria-disabled="true"]'),
+              ),
+            els,
+            { timeout: 5000 },
+          )
+          .catch(() => {}),
+      );
     await page.getByRole("button", { name: "Save override" }).click();
     await sent;
+    await disabledSoon([expanded, scopeSelect]);
     ok(
       (await expanded.isDisabled()) && (await scopeSelect.isDisabled()),
       `form controls and scope selector are disabled while saving (${tag})`,
@@ -304,6 +321,7 @@ try {
     );
     await page.getByRole("button", { name: "Reset override" }).click();
     await deleted;
+    await disabledSoon([expanded, quality, scopeSelect]);
     ok(
       (await expanded.isDisabled()) &&
         (await quality.isDisabled()) &&

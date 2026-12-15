@@ -372,16 +372,15 @@ func reapTaggedProcs(tag string) {
 	})
 }
 
-// reapWorkdirProcs SIGKILLs any live processes owned by this user whose
-// /proc/<pid>/cwd is work or inside work (including Linux's " (deleted)"
-// suffix), so escaped grandchildren cannot survive worktree deletion (WP-2245).
-func reapWorkdirProcs(work string) {
+// workdirRoots returns the cleaned path(s) (original and symlink-resolved)
+// identifying a job's checkout directory.
+func workdirRoots(work string) []string {
 	if work == "" {
-		return
+		return nil
 	}
 	clean := filepath.Clean(work)
 	if !filepath.IsAbs(clean) || clean == "/" {
-		return
+		return nil
 	}
 	roots := []string{clean}
 	if realPath, err := filepath.EvalSymlinks(clean); err == nil {
@@ -395,9 +394,111 @@ func reapWorkdirProcs(work string) {
 			roots = append(roots, cand)
 		}
 	}
+	return roots
+}
+
+// reapWorkdirProcs SIGKILLs any live processes owned by this user whose
+// /proc/<pid>/cwd is work or inside work (including Linux's " (deleted)"
+// suffix), so escaped grandchildren cannot survive worktree deletion (WP-2245).
+func reapWorkdirProcs(work string) {
+	roots := workdirRoots(work)
+	if len(roots) == 0 {
+		return
+	}
 	reapMatchingProcs(func(_ int, pidDir string) bool {
 		return procInWorkdir(pidDir, roots)
 	})
+}
+
+// sampleWorkdirProcs reads CPU ticks, I/O bytes, live process identities, and
+// Waypoint waiter detection for all non-zombie processes owned by this user
+// whose cwd is inside work or that descend from such a process (so children
+// that cd outside work are still observed). ok is false when /proc cannot be
+// read or work is empty.
+func sampleWorkdirProcs(work string) (workdirProcSample, bool) {
+	roots := workdirRoots(work)
+	if len(roots) == 0 {
+		return workdirProcSample{}, false
+	}
+	entries, err := os.ReadDir(procRootDir)
+	if err != nil {
+		return workdirProcSample{}, false
+	}
+	self := os.Getpid()
+	uid := uint32(os.Getuid()) // #nosec G115 -- Linux UIDs are non-negative 32-bit integers
+	type scanned struct {
+		pe     *procEntry
+		pidDir string
+		inWork bool
+	}
+	byPID := map[int]*scanned{}
+	kids := map[int][]int{}
+	var seeds []int
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 1 || pid == self {
+			continue
+		}
+		pidDir := filepath.Join(procRootDir, e.Name())
+		if !procOwnedBy(pidDir, uid) || procIsZombie(pidDir) {
+			continue
+		}
+		stat, err := os.ReadFile(filepath.Join(pidDir, "stat")) // #nosec G304 G703 -- /proc/<pid>/stat
+		if err != nil {
+			continue
+		}
+		pe := parseProcStat(string(stat))
+		if pe == nil || pe.pid != pid {
+			continue
+		}
+		inWork := procInWorkdir(pidDir, roots)
+		byPID[pid] = &scanned{pe: pe, pidDir: pidDir, inWork: inWork}
+		kids[pe.ppid] = append(kids[pe.ppid], pid)
+		if inWork {
+			seeds = append(seeds, pid)
+		}
+	}
+	out := workdirProcSample{procs: map[procKey]uint64{}, io: map[procKey]uint64{}}
+	seen := map[int]bool{}
+	for len(seeds) > 0 && len(seen) < 500 {
+		pid := seeds[0]
+		seeds = seeds[1:]
+		if seen[pid] {
+			continue
+		}
+		sc := byPID[pid]
+		if sc == nil {
+			continue
+		}
+		seen[pid] = true
+		k := sc.pe.key()
+		out.procs[k] = sc.pe.cpu
+		out.cpu += sc.pe.cpu
+		if b, err := os.ReadFile(filepath.Join(sc.pidDir, "io")); err == nil { // #nosec G304 G703 -- /proc/<pid>/io
+			n := parseProcIO(string(b))
+			out.io[k] = n
+			out.ioSum += n
+		}
+		if b, err := os.ReadFile(filepath.Join(sc.pidDir, "cmdline")); err == nil { // #nosec G304 G703 -- /proc/<pid>/cmdline
+			args := strings.Split(strings.TrimRight(string(b), "\x00"), "\x00")
+			if len(args) > 0 && args[0] != "" {
+				sc.pe.args = args
+				if wpWaiter(sc.pe) != "" {
+					out.waiting = true
+				}
+			}
+		}
+		for _, child := range kids[pid] {
+			if !seen[child] {
+				seeds = append(seeds, child)
+			}
+		}
+	}
+	out.hasChild = len(out.procs) > 1
+	return out, true
 }
 
 func reapMatchingProcs(match func(pid int, pidDir string) bool) {

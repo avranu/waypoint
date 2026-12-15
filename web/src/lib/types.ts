@@ -584,6 +584,8 @@ export interface IssueDetail extends Issue {
   written?: Written
   /** the tasks an agent wrote its text while working on (WP-275) */
   lineage?: Lineage
+  /** server-verified interactive human prompt from the calling session (WP-2352) */
+  human_prompt?: HumanPrompt
 }
 
 /** The chain of tasks an issue's text was written while working on, nearest first (WP-275). */
@@ -735,12 +737,28 @@ export interface Page {
   session_id?: number
   /** what its person typed last before it (to them and admins only) */
   prompt?: PagePrompt
+  /** server-verified interactive human prompt from the calling session (WP-2352) */
+  human_prompt?: HumanPrompt
 }
 
 export interface PagePrompt {
   text: string
   at: string
   session_id: number
+}
+
+export interface HumanPrompt {
+  id: number
+  session_id: number
+  by?: UserRef
+  harness?: string
+  origin: string
+  text?: string
+  text_sha256?: string
+  truncated?: boolean
+  original_len?: number
+  text_hidden?: boolean
+  at: string
 }
 
 export interface WorkflowStep {
@@ -805,6 +823,8 @@ export interface Comment {
   reviewed_by?: UserRef
   /** files attached to the comment itself (WP-D16) */
   attachments?: Attachment[]
+  /** server-verified interactive human prompt from the calling session (WP-2352) */
+  human_prompt?: HumanPrompt
   created_at: string
   updated_at: string
 }
@@ -1627,6 +1647,7 @@ export interface DesignNote extends KScope {
   proposals?: DesignRevision[]
   history?: DesignRevision[]
   links?: KLink[]
+  human_prompt?: HumanPrompt
 }
 
 export type RevisionState = 'approved' | 'pending' | 'rejected' | 'merged' | 'applied'
@@ -1647,6 +1668,7 @@ export interface DesignRevision {
   reviewed_by?: UserRef
   reviewed_at?: string
   review_note?: string
+  human_prompt?: HumanPrompt
 }
 
 /** Something waiting for a person: a proposed note (no revision) or a pending addition or edit. */

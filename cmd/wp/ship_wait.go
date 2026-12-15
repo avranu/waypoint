@@ -267,7 +267,23 @@ func (c *cli) waitHeldShip(f prOpenFlags, so shipOpts, o *openedPR, raw []byte, 
 		*f.review, *f.force = false, false
 		o2, raw2, err := reopenPR(c, f)
 		if err != nil {
+			if o.Notice != "" {
+				c.println("Notice: " + o.Notice)
+			}
 			return nil, nil, true, err
+		}
+		// The held ship's notice was never printed: it goes with the
+		// reopened one's, and asks the agent if either does (unknown asks).
+		switch {
+		case o.Notice == "" || o.Notice == o2.Notice:
+		case o2.Notice == "":
+			o2.Notice = o.Notice
+			o2.NoticeNeedsAgent = o.NoticeNeedsAgent
+		default:
+			o2.Notice = o.Notice + "\n" + o2.Notice
+			if asks := func(p *bool) bool { return p == nil || *p }; asks(o.NoticeNeedsAgent) && !asks(o2.NoticeNeedsAgent) {
+				o2.NoticeNeedsAgent = o.NoticeNeedsAgent
+			}
 		}
 		return o2, raw2, false, nil
 	}

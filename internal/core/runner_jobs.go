@@ -350,10 +350,44 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		if err := json.Unmarshal(raw, &in); err != nil {
 			return n, "", nil, invalid("message input: %v", err)
 		}
-		if !cliSessionRE.MatchString(in.CLIID) {
+		in.CLI = strings.ToLower(strings.TrimSpace(in.CLI))
+		if len(in.CLI) > 40 {
+			return n, "", nil, invalid("message cli is too long")
+		}
+		if in.T3ThreadID != "" {
+			if !ValidT3ThreadID(in.T3ThreadID) {
+				return n, "", nil, invalid("a message job's t3_thread_id is invalid")
+			}
+		}
+		if in.TmuxPane != "" {
+			if !ValidTmuxPane(in.TmuxPane) {
+				return n, "", nil, invalid("a message job's tmux_pane is invalid")
+			}
+		}
+		if in.Cwd != "" {
+			dir, ok := cleanDir(in.Cwd)
+			if !ok {
+				return n, "", nil, invalid("a message job's cwd must be an absolute directory without ..")
+			}
+			in.Cwd = dir
+		}
+		if in.CLIID != "" && !cliSessionRE.MatchString(in.CLIID) {
+			return n, "", nil, invalid("a message job's cli_id is invalid")
+		}
+		nonClaude := in.CLI != "" && in.CLI != "claude"
+		// Only a non-Claude T3 job is addressed by its thread alone: a Claude
+		// (or cli-less) job carries no feature need and goes to the session's
+		// inbox, which only its cli_id names.
+		if in.CLIID == "" && (in.T3ThreadID == "" || !nonClaude) {
 			return n, "", nil, invalid("a message job needs the session's id")
 		}
+		if nonClaude && in.T3ThreadID == "" && in.TmuxPane != "" && in.Cwd == "" {
+			return n, "", nil, invalid("a standalone tmux message job needs the session's cwd")
+		}
 		if in.Compact {
+			if nonClaude {
+				return n, "", nil, invalid("a compact job is only for Claude Code sessions")
+			}
 			if in.Body != "" {
 				return n, "", nil, invalid("a compact job takes no text")
 			}
@@ -361,10 +395,19 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		} else if strings.TrimSpace(in.Body) == "" || len(in.Body) > 200<<10 {
 			return n, "", nil, invalid("a message job needs text (up to 200 KB)")
 		}
+		if nonClaude {
+			switch {
+			case in.T3ThreadID != "":
+				n.feature = FeatureT3Message
+			case in.TmuxPane != "":
+				n.feature = FeatureTmuxMessage
+			}
+		}
 		v = in
-		title = "Tell session " + excerpt(in.CLIID, 8) + ": " + excerpt(in.Body, 80)
+		labelID := excerpt(cmp(in.CLIID, in.T3ThreadID), 8)
+		title = "Tell session " + labelID + ": " + excerpt(in.Body, 80)
 		if in.Compact {
-			title = "Compact session " + excerpt(in.CLIID, 8)
+			title = "Compact session " + labelID
 		}
 	case JobAutopilot:
 		var in AutopilotJob
@@ -1057,6 +1100,13 @@ func (s *Service) FinishRunnerJob(ctx context.Context, actor *Actor, id int64, i
 
 // finishRunnerJob ends a queued or running job and announces it.
 func (t *tx) finishRunnerJob(ctx context.Context, id int64, state string, exit *int, result json.RawMessage, msg string) error {
+	_, err := t.endRunnerJob(ctx, id, state, exit, result, msg)
+	return err
+}
+
+// endRunnerJob is finishRunnerJob, and reports whether it ended the job: not
+// when the job had already left queued and running.
+func (t *tx) endRunnerJob(ctx context.Context, id int64, state string, exit *int, result json.RawMessage, msg string) (bool, error) {
 	var res any
 	if len(result) > 0 {
 		res = string(result)
@@ -1068,17 +1118,17 @@ func (t *tx) finishRunnerJob(ctx context.Context, id int64, state string, exit *
 		WHERE id = ? AND state IN ('queued','running') RETURNING owner_id, kind, source, source_id, runner_id, log_size`,
 		state, exit, res, msg, t.s.nowMS(), id).Scan(&owner, &kind, &source, &sid, &runner, &size)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := t.dropJobTokens(ctx, id); err != nil {
-		return err
+		return false, err
 	}
 	if source == sandboxDrillSource && sid != 0 {
 		if err := t.finishSandboxDrill(ctx, sid, state, result, msg); err != nil {
-			return err
+			return false, err
 		}
 	}
 	data := map[string]any{"job": id, "kind": kind, "state": state, "source": source, "source_id": sid}
@@ -1094,7 +1144,8 @@ func (t *tx) finishRunnerJob(ctx context.Context, id int64, state string, exit *
 	t.s.runners.mu.Lock()
 	delete(t.s.runners.lastEmit, id)
 	t.s.runners.mu.Unlock()
-	return nil
+	t.s.gwHealth.clearJob(id)
+	return true, nil
 }
 
 // CancelRunnerJob stops a job: a waiting one is cancelled at once; a running
