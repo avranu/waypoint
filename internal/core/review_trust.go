@@ -18,7 +18,6 @@ const trustFloor = 0.75
 var trustedReviewerSeeds = []string{
 	"claude-sonnet-5-5",
 	"claude-opus-5-5",
-	"claude-fable-5",
 	"grok-4.7",
 }
 
@@ -84,6 +83,12 @@ func (s *Service) reviewerTrust(ctx context.Context) (reviewerTrust, error) {
 	seeds := s.trustSeeds
 	if seeds == nil {
 		seeds = trustedReviewerSeeds
+		// During the temporary Fable escalation window (WP-2405), seed
+		// claude-fable-5 as a trusted reviewer so its medium/low findings do
+		// not get treated as an untrusted fast model; reverts automatically on expiry.
+		if _, active := s.tempFableWindowActive(); active {
+			seeds = append(append([]string(nil), seeds...), "claude-fable-5")
+		}
 	}
 	return s.reviewerTrustWith(ctx, seeds, trustFloor)
 }

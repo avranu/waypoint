@@ -298,6 +298,11 @@ type guardHour struct {
 	// jobSessions are the sources (job:N) of runner jobs whose cost came from
 	// their session's usage hours, so a baseline counts each as a session.
 	jobSessions map[string]bool
+	// escalatedAuto and escalatedSessions track temporary Fable escalation
+	// spend (WP-2405) so daily QuotaGuardCheck counts it accurately while
+	// 28-day guardBaseline excludes it from usual hour/session/model baselines.
+	escalatedAuto     float64
+	escalatedSessions map[string]float64
 }
 
 // quotaGuardCheck judges [from, to): whole hours.
@@ -688,11 +693,17 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			if hour >= from && hour < to {
 				// Inside the window it is also a session and a model of
 				// automation's, as the CLI sessions below are (guardBaseline
-				// reads both). Temporarily escalated runner jobs (WP-2405)
-				// keep their dollar spend in g.auto/g.sources but do not
-				// teach the 28-day baseline to treat the escalated model as
-				// usual after the temporary window expires.
-				if !job.escalated {
+				// reads both). Temporarily escalated Fable rows (WP-2405) keep
+				// their dollar spend in g.auto/g.sources for daily checks, while
+				// guardBaseline excludes them from hour, session, and model
+				// baselines; usual-model rows in the same session-hour stay in.
+				if job.escalated && strings.Contains(strings.ToLower(model), "fable") {
+					g.escalatedAuto += cost
+					if g.escalatedSessions == nil {
+						g.escalatedSessions = map[string]float64{}
+					}
+					g.escalatedSessions[key] += cost
+				} else {
 					g.models[model] += cost
 				}
 				if g.jobSessions == nil {
@@ -751,6 +762,13 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			g.auto += part
 			g.jobs += part
 			g.sources[key] += part
+			if j.escalated && h >= from && h < to {
+				g.escalatedAuto += part
+				if g.escalatedSessions == nil {
+					g.escalatedSessions = map[string]float64{}
+				}
+				g.escalatedSessions[key] += part
+			}
 		}
 	}
 	return out, nil

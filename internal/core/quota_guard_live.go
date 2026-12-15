@@ -785,8 +785,8 @@ func (s *Service) guardBaseline(ctx context.Context, uid int64, now time.Time) (
 	var hourly []float64
 	var modelTotal float64
 	for _, h := range hours {
-		if h.auto > 0.01 {
-			hourly = append(hourly, h.auto)
+		if baseAuto := max(0, h.auto-h.escalatedAuto); baseAuto > 0.01 {
+			hourly = append(hourly, baseAuto)
 		}
 		for k, c := range h.sources {
 			if strings.HasPrefix(k, "session:") {
@@ -794,7 +794,9 @@ func (s *Service) guardBaseline(ctx context.Context, uid int64, now time.Time) (
 			}
 		}
 		for k := range h.jobSessions {
-			sessions[k] += h.sources[k]
+			if baseCost := max(0, h.sources[k]-h.escalatedSessions[k]); baseCost > 0 {
+				sessions[k] += baseCost
+			}
 		}
 		for m, c := range h.models {
 			b.Models[m] += c

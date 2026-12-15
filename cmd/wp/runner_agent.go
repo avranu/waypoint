@@ -453,6 +453,9 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	drvEnv := make(map[string]string, len(drv.env)+1)
 	maps.Copy(drvEnv, drv.env)
 	drvEnv[runnerJobEnv] = "1"
+	if in.EscalatedReason != "" && in.Model != "" {
+		drvEnv[escalatedModelEnv] = in.Model
+	}
 	if in.ReadOnly {
 		drvEnv[runnerReadJobEnv] = "1"
 	}

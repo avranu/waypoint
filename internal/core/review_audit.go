@@ -523,7 +523,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		odds := s.auditLandingChance(ctx, a, job, patience, now)
 		rvModel, _ := s.tempFableForReviewer(stakes)
 		rvName := reviewerNameFor(rvModel)
-		sameAsReviewer := strings.EqualFold(auditActiveModel(a), auditModelName(rvModel))
+		sameAsReviewer := strings.EqualFold(s.effectiveAuditModel(a), auditModelName(rvModel))
 		// Under a Claude quota pause (claudeGate) an audit that runs long
 		// never brings in a Claude reviewer while a route off Claude is left:
 		//   - the round's audit is the person's named reviewer: it stands
@@ -1745,11 +1745,8 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	}
 	switch {
 	case key == reviewerAuditKey:
-		rvModel, esc := s.tempFableForReviewer(stakes)
+		rvModel, _ := s.tempFableForReviewer(stakes)
 		in.chain, in.weakest = []AgentModel{rvModel}, ""
-		if esc != nil {
-			s.logFableEscalation("review_round", esc, "round", review.id, "stakes", stakes.tier)
-		}
 	case key == reviewAuditKey && isNamed:
 		in.chain, in.weakest = []AgentModel{named}, ""
 		s.log.Info("review round: the person's named reviewer", "round", review.id, "model", auditModelName(named))

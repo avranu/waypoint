@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/db"
 	"git.jmann.me/claude/waypoint/internal/testnet"
 )
@@ -159,5 +160,55 @@ func TestChatURL(t *testing.T) {
 		if strings.Contains(logs.String(), tc.secret) {
 			t.Errorf("chatURL warning leaked secret %q in %q", tc.secret, logs.String())
 		}
+	}
+}
+
+// WAYPOINT_FABLE_ESCALATE_UNTIL flows through open() into core.Config:
+// a future RFC3339 timestamp activates the temporary Fable window, "off"
+// disables it, and malformed values fail closed with a warning (WP-2405).
+func TestFableEscalateUntilEnvWiring(t *testing.T) {
+	ctx := context.Background()
+	actor := &core.Actor{User: &core.User{ID: 1, Username: "admin"}}
+	cases := []struct {
+		name      string
+		envVal    string
+		wantUntil string
+		wantWarn  bool
+	}{
+		{name: "future RFC3339 enables window", envVal: "2099-01-01T00:00:00Z", wantUntil: "2099-01-01T00:00:00Z"},
+		{name: "off disables window", envVal: "off"},
+		{name: "malformed fails closed with warning", envVal: "not-a-date", wantWarn: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("WAYPOINT_DB", filepath.Join(t.TempDir(), "waypoint.db"))
+			t.Setenv("WAYPOINT_FABLE_ESCALATE_UNTIL", tc.envVal)
+			var logs strings.Builder
+			log := slog.New(slog.NewTextHandler(&logs, nil))
+			svc, d, err := open(ctx, log, nil)
+			if err != nil {
+				t.Fatalf("open: %v", err)
+			}
+			defer func() { _ = d.Close() }()
+			live, err := svc.QuotaGuardLiveState(ctx, actor, "", 7)
+			if err != nil {
+				t.Fatalf("QuotaGuardLiveState: %v", err)
+			}
+			if tc.wantUntil == "" {
+				if live.Policy.TempAllowedUntil != nil || len(live.Policy.TempAllowedModels) != 0 {
+					t.Errorf("env=%q: expected disabled temp policy, got models=%v until=%v", tc.envVal, live.Policy.TempAllowedModels, live.Policy.TempAllowedUntil)
+				}
+			} else {
+				if live.Policy.TempAllowedUntil == nil || live.Policy.TempAllowedUntil.UTC().Format(time.RFC3339) != tc.wantUntil {
+					t.Errorf("env=%q: TempAllowedUntil = %v, want %s", tc.envVal, live.Policy.TempAllowedUntil, tc.wantUntil)
+				}
+				if !slices.Contains(live.Policy.TempAllowedModels, "claude-fable-5-2") {
+					t.Errorf("env=%q: TempAllowedModels = %v, want claude-fable-5-2", tc.envVal, live.Policy.TempAllowedModels)
+				}
+			}
+			if tc.wantWarn && !strings.Contains(logs.String(), "invalid FableEscalateUntil") {
+				t.Errorf("env=%q: expected warning log, got %q", tc.envVal, logs.String())
+			}
+		})
 	}
 }

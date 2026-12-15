@@ -1,7 +1,9 @@
 package core
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -70,13 +72,13 @@ func TestTempFableBabysitActiveWindowAndAutoRevert(t *testing.T) {
 			t.Fatalf("round 3 job = %+v", in3)
 		}
 
-		// RoundStats metrics count the Fable strong round accurately.
+		// RoundStats metrics count the Fable strong round and escalated rounds accurately (4613.21).
 		st, err := be.s.GetRoundStats(be.ctx, be.admin, "", 7, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if st.Rounds != 3 || st.Strong != 1 || st.Assessor != 1 {
-			t.Fatalf("round stats = %+v, want rounds=3 strong=1 assessor=1", st)
+		if st.Rounds != 3 || st.Strong != 1 || st.Assessor != 1 || st.Escalated != 2 {
+			t.Fatalf("round stats = %+v, want rounds=3 strong=1 assessor=1 escalated=2", st)
 		}
 	})
 
@@ -99,7 +101,7 @@ func TestTempFableBabysitActiveWindowAndAutoRevert(t *testing.T) {
 		}
 	})
 
-	t.Run("explicit haiku downgrade is not overridden on strong rung", func(t *testing.T) {
+	t.Run("explicit haiku downgrade is not overridden on strong or assessor rung", func(t *testing.T) {
 		be := newBabysitEnv(t)
 		be.setClock(time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC))
 		be.runnerOnline()
@@ -110,12 +112,15 @@ func TestTempFableBabysitActiveWindowAndAutoRevert(t *testing.T) {
 		}
 		be.ci("7777777aaaa", CheckFailed)
 		be.finish(be.jobs()[0], false)
+		be.finish(be.jobs()[1], false)
 		jobs := be.jobs()
-		if len(jobs) != 2 {
+		if len(jobs) != 3 {
 			t.Fatalf("jobs = %v", jobs)
 		}
-		if in := be.jobInput(jobs[1]); in.Model == tempFableModel || in.EscalatedReason != "" {
-			t.Fatalf("explicit haiku babysit should not escalate to fable: %+v", in)
+		for _, idx := range []int{1, 2} {
+			if in := be.jobInput(jobs[idx]); in.Model == tempFableModel || in.EscalatedReason != "" {
+				t.Fatalf("explicit haiku babysit round %d should not escalate to fable: %+v", idx+1, in)
+			}
 		}
 	})
 
@@ -155,7 +160,7 @@ func TestTempFableBabysitActiveWindowAndAutoRevert(t *testing.T) {
 		}
 	})
 
-	t.Run("pre-window and config off disable temporary escalation", func(t *testing.T) {
+	t.Run("pre-window, config off, and malformed config fail closed", func(t *testing.T) {
 		be := newBabysitEnv(t)
 		be.setClock(tempFableStart.Add(-time.Second))
 		if _, active := be.s.tempFableWindowActive(); active {
@@ -165,9 +170,18 @@ func TestTempFableBabysitActiveWindowAndAutoRevert(t *testing.T) {
 		if _, active := be.s.tempFableWindowActive(); !active {
 			t.Fatal("window inactive 1s before expiry")
 		}
-		be.s.cfg.FableEscalateUntil = "off"
-		if _, active := be.s.tempFableWindowActive(); active {
-			t.Fatal("window active when config is off")
+		for _, off := range []string{"off", "disable", "disabled", "0", "false", "none"} {
+			be.s.cfg.FableEscalateUntil = off
+			if _, active := be.s.tempFableWindowActive(); active {
+				t.Fatalf("window active when config is %q", off)
+			}
+		}
+		// Malformed values fail closed so a typo like "of" or "2027-01-14" never keeps escalation on (4613.13, 4613.27).
+		for _, bad := range []string{"of", "2027-01-14", "not-a-date"} {
+			be.s.cfg.FableEscalateUntil = bad
+			if _, active := be.s.tempFableWindowActive(); active {
+				t.Fatalf("malformed FableEscalateUntil %q failed open", bad)
+			}
 		}
 		be.s.cfg.FableEscalateUntil = "2026-12-31T00:00:00Z"
 		be.setClock(time.Date(2026, 12, 30, 23, 59, 59, 0, time.UTC))
@@ -202,12 +216,27 @@ func TestTempFableReviewerAndAuditEscalation(t *testing.T) {
 	if got := reviewerLabel(&CodeAudit{ID: 42, Model: "claude/" + tempFableModel}); got != "Fable review #42" {
 		t.Errorf("reviewerLabel(fable) = %q, want Fable review #42", got)
 	}
-	trust := reviewerTrust{seeds: trustedReviewerSeeds, measured: map[string]bool{}}
+	// Fable trust seed is active only inside the temporary window and reverts at expiry (4613.3).
+	trust, err := e.s.reviewerTrust(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"claude-fable-5-2", "claude fable (runner)", "claude claude-fable-5-2 (runner)"} {
 		if !trust.trusts(name) {
-			t.Errorf("trustedReviewerSeeds did not trust %q", name)
+			t.Errorf("reviewerTrust during window did not trust %q", name)
 		}
 	}
+	e.setClock(tempFableDefaultUntil)
+	expiredTrust, err := e.s.reviewerTrust(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"claude-fable-5-2", "claude fable (runner)", "claude claude-fable-5-2 (runner)"} {
+		if expiredTrust.trusts(name) {
+			t.Errorf("reviewerTrust after expiry still trusted %q", name)
+		}
+	}
+	e.setClock(active)
 
 	// Complex Claude audits escalate; routine/haiku/auxiliary audits do not.
 	sonnet := AgentModel{CLI: "claude", Model: "sonnet"}
@@ -277,13 +306,48 @@ func TestTempFableReviewerAndAuditEscalation(t *testing.T) {
 		t.Fatalf("settled audit model = %q attempts = %+v, want claude/%s", got.Model, got.Attempts, tempFableModel)
 	}
 
-	// Post-expiry reverts reviewer and audit to sonnet.
+	// Post-expiry reverts reviewer, audit, and already-queued Fable reviewer chains to sonnet (4613.5).
 	e.setClock(tempFableDefaultUntil)
 	if m, esc := e.s.tempFableForReviewer(roundStakes{tier: StakesHigh}); m.Model != "sonnet" || esc != nil {
 		t.Errorf("post-expiry reviewer = (%+v, %+v), want sonnet", m, esc)
 	}
 	if m, esc := e.s.tempFableForAudit(&CodeAudit{Weakest: trustedAuditBar, Retries: 2}, sonnet); m.Model != "sonnet" || esc != nil {
 		t.Errorf("post-expiry audit = (%+v, %+v), want sonnet", m, esc)
+	}
+	fableModel := AgentModel{CLI: "claude", Model: tempFableModel}
+	if m, esc := e.s.tempFableForAudit(&CodeAudit{Purpose: AuditReview, requestKey: "review-round:7:sonnet"}, fableModel); m.Model != "sonnet" || esc != nil {
+		t.Errorf("post-expiry queued Fable reviewer chain = (%+v, %+v), want reverted sonnet", m, esc)
+	}
+
+	// settleAudit also honors explicit result["model"] when present (4613.26).
+	ae.setClock(active)
+	au2, err := ae.s.RequestAudit(ae.ctx, SystemActor(), AuditInput{
+		Project: ae.p.Key, Target: "branch", Ref: "feat2", Base: "main",
+		Via: "system", owner: ae.admin.User.ID, weakest: trustedAuditBar,
+		chain: []AgentModel{sonnet},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.work()
+	got2, err := ae.s.GetAudit(ae.ctx, ae.admin, au2.ID)
+	if err != nil || got2.JobID == nil {
+		t.Fatalf("audit2 = %+v err=%v", got2, err)
+	}
+	resWithModel, _ := json.Marshal(map[string]any{
+		"model":      tempFableModel,
+		"structured": map[string]any{"summary": "Clean.", "findings": []any{}},
+	})
+	if _, err := ae.s.db.W.Exec(`UPDATE runner_jobs SET state = 'done', result = ?, finished_at = ? WHERE id = ?`, string(resWithModel), ae.s.nowMS(), *got2.JobID); err != nil {
+		t.Fatal(err)
+	}
+	ae.s.settleAudit(ae.ctx, au2.ID, *got2.JobID)
+	got2, err = ae.s.GetAudit(ae.ctx, ae.admin, au2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.Model != "claude/"+tempFableModel {
+		t.Fatalf("settled audit2 model = %q, want claude/%s", got2.Model, tempFableModel)
 	}
 }
 
@@ -350,27 +414,53 @@ func TestTempFableQuotaGuardPolicyAndBaselineIsolation(t *testing.T) {
 		t.Fatalf("live state missing temp allowed models: %+v", live.Policy)
 	}
 
-	// Insert one normal sonnet runner job and one temporarily escalated fable
-	// runner job in the baseline window, each with uploaded usage_hours.
+	// Insert one normal sonnet runner job, one temporarily escalated fable
+	// runner job, and a shared-session hour with both sonnet and escalated fable
+	// usage to verify:
+	// 1. Daily QuotaGuardCheck counts all automation spend accurately.
+	// 2. 28-day guardBaseline excludes temporary escalated Fable spend from
+	//    Sessions, HourMax/HourP95, SessionP50/P90, and Models (4613.2).
+	// 3. Usual-model (sonnet) spend in the same session-hour as an escalated
+	//    Fable job is NOT dropped from Baseline.Models (4613.8).
 	hour := active.Add(-2 * time.Hour).Truncate(time.Hour)
 	sonnetIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: "sonnet", Prompt: "r1", Repo: "https://x.test/a/b.git"})
 	fableIn, _ := json.Marshal(AgentJob{CLI: "claude", Model: tempFableModel, EscalatedFrom: "opus", EscalatedReason: "babysit strong rung", Prompt: "r2", Repo: "https://x.test/a/b.git"})
 	l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		l.me.User.ID, JobAgent, "round 1", "claude", string(sonnetIn), "done", 600, babysitSource, `{"session_id":"sess-sonnet","tokens":{"cost_usd":5}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(10*time.Minute).UnixMilli())
+		l.me.User.ID, JobAgent, "round 1", "claude", string(sonnetIn), "done", 600, babysitSource, `{"session_id":"sess-sonnet","tokens":{"cost_usd":10}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(10*time.Minute).UnixMilli())
 	l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		l.me.User.ID, JobAgent, "round 2", "claude", string(fableIn), "done", 600, babysitSource, `{"session_id":"sess-fable","tokens":{"cost_usd":25}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(20*time.Minute).UnixMilli())
-	// usage_hours: 1M output tokens on sonnet ($10) + 1M output tokens on fable ($50).
+		l.me.User.ID, JobAgent, "round 2", "claude", string(fableIn), "done", 600, babysitSource, `{"session_id":"sess-fable","tokens":{"cost_usd":50}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(20*time.Minute).UnixMilli())
+	// Same session ("sess-shared") runs sonnet then escalated fable in the same hour.
+	l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		l.me.User.ID, JobAgent, "shared 1", "claude", string(sonnetIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":10}}`, hour.UnixMilli(), hour.UnixMilli(), hour.Add(5*time.Minute).UnixMilli())
+	l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		l.me.User.ID, JobAgent, "shared 2", "claude", string(fableIn), "done", 600, babysitSource, `{"session_id":"sess-shared","tokens":{"cost_usd":50}}`, hour.Add(10*time.Minute).UnixMilli(), hour.Add(10*time.Minute).UnixMilli(), hour.Add(20*time.Minute).UnixMilli())
+	// usage_hours: 1M output on sonnet ($10) + 1M output on fable ($50) + shared ($10 sonnet + $50 fable).
 	l.exec(`INSERT INTO usage_hours(user_id, machine, hour, repo, model, kind, session, messages, input, output, cache_write_5m, cache_write_1h, cache_read) VALUES
 		(?, 'box', ?, 'acme/app', 'claude-sonnet-5-5', 'main', 'sess-sonnet', 1, 0, 1000000, 0, 0, 0),
-		(?, 'box', ?, 'acme/app', 'claude-fable-5-2', 'main', 'sess-fable', 1, 0, 1000000, 0, 0, 0)`,
-		l.me.User.ID, hour.UnixMilli(), l.me.User.ID, hour.UnixMilli())
+		(?, 'box', ?, 'acme/app', 'claude-fable-5-2', 'main', 'sess-fable', 1, 0, 1000000, 0, 0, 0),
+		(?, 'box', ?, 'acme/app', 'claude-sonnet-5-5', 'main', 'sess-shared', 1, 0, 1000000, 0, 0, 0),
+		(?, 'box', ?, 'acme/app', 'claude-fable-5-2', 'main', 'sess-shared', 1, 0, 1000000, 0, 0, 0)`,
+		l.me.User.ID, hour.UnixMilli(), l.me.User.ID, hour.UnixMilli(), l.me.User.ID, hour.UnixMilli(), l.me.User.ID, hour.UnixMilli())
 
+	// Daily check still records total spend ($120 = $20 sonnet + $100 fable).
+	chk, err := l.s.quotaGuardCheck(l.ctx, l.me.User.ID, hour, hour.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chk.AutomationUSD < 119.9 || chk.AutomationUSD > 120.1 {
+		t.Fatalf("daily check AutomationUSD = %v, want 120", chk.AutomationUSD)
+	}
+
+	// 28-day guardBaseline excludes escalated Fable spend ($100) while keeping both Sonnet runs ($20).
 	bl, err := l.s.guardBaseline(l.ctx, l.me.User.ID, active)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bl.Sessions != 2 || bl.HourMax < 59 {
-		t.Fatalf("baseline should count both jobs' spend: %+v", bl)
+	if bl.HourMax < 19.9 || bl.HourMax > 20.1 {
+		t.Fatalf("baseline HourMax = %v, want 20 (escalated fable spend must not inflate baseline)", bl.HourMax)
+	}
+	if bl.Sessions != 2 {
+		t.Fatalf("baseline Sessions = %d, want 2 non-escalated sonnet sessions (bl=%+v)", bl.Sessions, bl)
 	}
 	if _, polluted := bl.Models[tempFableModel]; polluted {
 		t.Fatalf("temporarily escalated fable job polluted baseline models: %+v", bl.Models)
@@ -388,4 +478,107 @@ func TestTempFableQuotaGuardPolicyAndBaselineIsolation(t *testing.T) {
 	if strings.Contains(strings.Join(res.Guard.Policy.Models, ","), "fable") {
 		t.Fatalf("expired guard policy usual models polluted with fable: %+v", res.Guard.Policy.Models)
 	}
+}
+
+// End-to-end review-round dispatch during the active window (4613.7, 4613.22,
+// 4613.25, 4613.28):
+//  1. A slow high-stakes gateway audit spawns a Fable Claude reviewer with
+//     escalated_from/escalated_reason set and logs "temporary fable escalation"
+//     once (not twice) with structured attributes.
+//  2. A running high-stakes claude/sonnet primary audit is recognized by
+//     sameAsReviewer so no duplicate Fable reviewer spawns beside it.
+func TestTempFableReviewRoundDispatchAndServerLogs(t *testing.T) {
+	active := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	t.Run("high-stakes slow audit spawns Fable reviewer and logs once", func(t *testing.T) {
+		a, box := auditAPEnv(t)
+		var logs bytes.Buffer
+		a.s.log = slog.New(slog.NewTextHandler(&logs, nil))
+		a.setClock(active)
+		// Refresh runner heartbeat at the active-window timestamp so the runner stays online.
+		a.poll(a.admin, box, RunnerPoll{})
+
+		first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Auth change", Agent: "claude", Priority: "urgent"})
+		a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Second", Agent: "claude"})
+		a.finish(first.Key)
+		a.grokPR(first.ID, 7, "aaa")
+		a.stopWith("Shipped as #7.")
+		st := a.step()
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET model = 'claude-opus-5-5' WHERE id = ?`, st.sessionID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`INSERT INTO review_triage(round_id, issue_id, project_id, repo, head, rule, action, features, created_at)
+			VALUES (?, ?, ?, 'acme/app', 'aaa', 'floor:sensitive_path', 'review', '{"files":1,"added":10,"sensitive":["internal/auth/login.go"]}', ?)`,
+			st.reviewID.Int64, first.ID, a.p.ID, active.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		a.tick(61 * time.Second)
+		if d := a.step().detail; !strings.Contains(d, "a Fable review in a new session starts beside it") {
+			t.Fatalf("wait detail = %q, want Fable review", d)
+		}
+		for range 7 {
+			a.tick(10 * time.Minute)
+		}
+		a.s.Wait()
+		rv, err := a.s.roundReviewer(a.ctx, st.reviewID.Int64)
+		if err != nil || rv == nil || rv.JobID == nil {
+			t.Fatalf("roundReviewer = %+v err=%v", rv, err)
+		}
+		var rawIn string
+		if err := a.s.db.R.QueryRow(`SELECT input FROM runner_jobs WHERE id = ?`, *rv.JobID).Scan(&rawIn); err != nil {
+			t.Fatal(err)
+		}
+		var aj AgentJob
+		if err := json.Unmarshal([]byte(rawIn), &aj); err != nil {
+			t.Fatal(err)
+		}
+		if aj.CLI != "claude" || aj.Model != tempFableModel || aj.EscalatedFrom != "sonnet" || aj.EscalatedReason != fableReasonHighStakesReviewer {
+			t.Fatalf("reviewer runner job = %+v", aj)
+		}
+		logOut := logs.String()
+		if n := strings.Count(logOut, `msg="temporary fable escalation"`); n != 1 {
+			t.Fatalf("expected 1 temporary fable escalation server log, got %d:\n%s", n, logOut)
+		}
+		for _, want := range []string{`from=sonnet`, `to=claude-fable-5-2`, `reason="high-stakes Claude reviewer"`, `until=2027-01-14T18:00:00Z`} {
+			if !strings.Contains(logOut, want) {
+				t.Errorf("server log missing %s:\n%s", want, logOut)
+			}
+		}
+	})
+
+	t.Run("running high-stakes sonnet primary audit matches sameAsReviewer", func(t *testing.T) {
+		a, box := auditAPEnv(t)
+		a.setClock(active)
+		a.poll(a.admin, box, RunnerPoll{})
+		if _, err := a.s.SetAuditModelSettings(a.ctx, a.admin, AuditModelSettingsInput{Models: &[]string{"claude/sonnet"}}); err != nil {
+			t.Fatal(err)
+		}
+		first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Auth change", Agent: "claude", Priority: "urgent"})
+		a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Second", Agent: "claude"})
+		a.finish(first.Key)
+		a.grokPR(first.ID, 8, "bbb")
+		a.stopWith("Shipped as #8.")
+		st := a.step()
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET model = 'claude-opus-5-5' WHERE id = ?`, st.sessionID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`INSERT INTO review_triage(round_id, issue_id, project_id, repo, head, rule, action, features, created_at)
+			VALUES (?, ?, ?, 'acme/app', 'bbb', 'floor:sensitive_path', 'review', '{"files":1,"added":10,"sensitive":["internal/auth/login.go"]}', ?)`,
+			st.reviewID.Int64, first.ID, a.p.ID, active.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		a.tick(61 * time.Second)
+		_, primary := a.roundAuditRow(st.reviewID.Int64)
+		if primary == nil || primary.JobID == nil {
+			t.Fatalf("expected running primary audit, got %+v", primary)
+		}
+		// Past patience: the running primary claude/sonnet audit was escalated to Fable,
+		// so sameAsReviewer must match and NOT spawn a duplicate Fable reviewer.
+		for range 7 {
+			a.tick(10 * time.Minute)
+		}
+		if rv, _ := a.s.roundReviewer(a.ctx, st.reviewID.Int64); rv != nil {
+			t.Fatalf("duplicate Fable reviewer spawned beside running high-stakes sonnet audit: %+v", rv)
+		}
+	})
 }
