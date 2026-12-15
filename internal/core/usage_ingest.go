@@ -286,13 +286,13 @@ func (s *Service) pruneUserMarkers(ctx context.Context, what, probe, del string,
 		return
 	}
 	if err != nil {
-		s.log.WarnContext(ctx, "prune "+what, "err", err)
+		s.log.WarnContext(ctx, "prune expired markers", "markers", what, "err", err)
 		return
 	}
 	for ctx.Err() == nil {
 		r, err := s.db.W.ExecContext(ctx, del, uid, cut, usagePruneBatch)
 		if err != nil {
-			s.log.WarnContext(ctx, "prune "+what, "err", err)
+			s.log.WarnContext(ctx, "prune expired markers", "markers", what, "err", err)
 			return
 		}
 		if n, _ := r.RowsAffected(); n < usagePruneBatch {
