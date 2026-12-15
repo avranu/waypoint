@@ -752,6 +752,9 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 		args = append(args, "--dir", work)
 	}
 	model := strings.TrimSpace(in.Model)
+	if strings.HasPrefix(strings.ToLower(model), "opencode/") {
+		return nil, fmt.Errorf("direct OpenCode Zen model %q is not allowed; route through OpenLLMs (openllms/<model>) instead", model)
+	}
 	openLLMsID, useOpenLLMs := openLLMsModelID(model)
 	if useOpenLLMs {
 		model = openLLMsProviderPrefix + openLLMsID

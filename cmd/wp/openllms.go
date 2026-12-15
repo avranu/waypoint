@@ -9,10 +9,7 @@ import (
 	"strings"
 )
 
-const (
-	defaultOpenLLMsBaseURL = "https://llm.jmann.me/v1"
-	openLLMsProviderPrefix = "openllms/"
-)
+const openLLMsProviderPrefix = "openllms/"
 
 // openLLMsConfig holds the resolved OpenLLMs gateway endpoint and API key
 // used when routing OpenCode-backed models (such as `wp scout --models deepseek`
@@ -22,7 +19,10 @@ type openLLMsConfig struct {
 	APIKey  string
 }
 
-func openLLMsKeyFilePath() string {
+func openLLMsConfigDir() string {
+	if d := strings.TrimSpace(os.Getenv("WAYPOINT_CONFIG_DIR")); d != "" {
+		return d
+	}
 	base := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME"))
 	if base == "" {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
@@ -32,13 +32,30 @@ func openLLMsKeyFilePath() string {
 	if base == "" {
 		return ""
 	}
-	return filepath.Join(base, "urbanlens-llm", "openllms-key")
+	return filepath.Join(base, "waypoint")
+}
+
+func readTrimmedConfigFile(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ""
+	}
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = root.Close() }()
+	b, err := root.ReadFile(filepath.Base(path))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 func normalizeOpenLLMsBaseURL(raw string) (string, error) {
 	base := strings.TrimRight(strings.TrimSpace(raw), "/")
 	if base == "" {
-		return defaultOpenLLMsBaseURL, nil
+		return "", fmt.Errorf("OpenLLMs base URL is not configured: set OPENLLMS_BASE_URL (or LLM_GATEWAY_URL)")
 	}
 	u, err := url.Parse(base)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -52,12 +69,17 @@ func normalizeOpenLLMsBaseURL(raw string) (string, error) {
 
 // resolveOpenLLMsConfig resolves the OpenLLMs gateway URL and API key from
 // environment variables (OPENLLMS_BASE_URL / LLM_GATEWAY_URL, OPENLLMS_API_KEY /
-// LLM_GATEWAY_API_KEY) and falls back to llm-task's key file
-// ($XDG_CONFIG_HOME/urbanlens-llm/openllms-key).
+// LLM_GATEWAY_API_KEY / OPENLLMS_API_KEY_FILE) and falls back to files in
+// Waypoint's config directory (openllms-url, openllms-key).
 func resolveOpenLLMsConfig() (openLLMsConfig, error) {
+	cfgDir := openLLMsConfigDir()
+
 	rawBase := strings.TrimSpace(os.Getenv("OPENLLMS_BASE_URL"))
 	if rawBase == "" {
 		rawBase = strings.TrimSpace(os.Getenv("LLM_GATEWAY_URL"))
+	}
+	if rawBase == "" && cfgDir != "" {
+		rawBase = readTrimmedConfigFile(filepath.Join(cfgDir, "openllms-url"))
 	}
 	baseURL, err := normalizeOpenLLMsBaseURL(rawBase)
 	if err != nil {
@@ -68,20 +90,23 @@ func resolveOpenLLMsConfig() (openLLMsConfig, error) {
 	if key == "" {
 		key = strings.TrimSpace(os.Getenv("LLM_GATEWAY_API_KEY"))
 	}
-	keyPath := openLLMsKeyFilePath()
-	if key == "" && keyPath != "" {
-		if root, rerr := os.OpenRoot(filepath.Dir(keyPath)); rerr == nil {
-			defer func() { _ = root.Close() }()
-			if b, ferr := root.ReadFile(filepath.Base(keyPath)); ferr == nil {
-				key = strings.TrimSpace(string(b))
-			}
+	if key == "" {
+		if kf := strings.TrimSpace(os.Getenv("OPENLLMS_API_KEY_FILE")); kf != "" {
+			key = readTrimmedConfigFile(kf)
+		}
+	}
+	var keyPath string
+	if cfgDir != "" {
+		keyPath = filepath.Join(cfgDir, "openllms-key")
+		if key == "" {
+			key = readTrimmedConfigFile(keyPath)
 		}
 	}
 	if key == "" {
 		if keyPath != "" {
-			return openLLMsConfig{}, fmt.Errorf("OpenLLMs API key is not configured: set OPENLLMS_API_KEY (or LLM_GATEWAY_API_KEY) or place the key in %s", keyPath)
+			return openLLMsConfig{}, fmt.Errorf("OpenLLMs API key is not configured: set OPENLLMS_API_KEY (or LLM_GATEWAY_API_KEY / OPENLLMS_API_KEY_FILE) or place the key in %s", keyPath)
 		}
-		return openLLMsConfig{}, fmt.Errorf("OpenLLMs API key is not configured: set OPENLLMS_API_KEY (or LLM_GATEWAY_API_KEY)")
+		return openLLMsConfig{}, fmt.Errorf("OpenLLMs API key is not configured: set OPENLLMS_API_KEY (or LLM_GATEWAY_API_KEY / OPENLLMS_API_KEY_FILE)")
 	}
 	return openLLMsConfig{BaseURL: baseURL, APIKey: key}, nil
 }

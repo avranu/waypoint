@@ -818,18 +818,25 @@ echo '{"type":"step_finish","part":{"tokens":{"input":100,"output":20,"cache":{"
 		}
 	}
 
-	// 2. Missing OpenLLMs API key fails fast in --dry-run and real run (even with no key file).
-	emptyXDG := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", emptyXDG)
+	// 2. Missing OpenLLMs config fails fast in --dry-run and real run.
+	emptyCfgDir := t.TempDir()
+	t.Setenv("WAYPOINT_CONFIG_DIR", emptyCfgDir)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("OPENLLMS_API_KEY", "")
 	t.Setenv("LLM_GATEWAY_API_KEY", "")
+	t.Setenv("OPENLLMS_API_KEY_FILE", "")
 	t.Setenv("OPENLLMS_BASE_URL", "")
 	t.Setenv("LLM_GATEWAY_URL", "")
 	code, _, errOut := runWPInDir(t, repo, "scout", manifestPath, "--models", "deepseek", "--dry-run")
+	if code == 0 || !strings.Contains(errOut, "OPENLLMS_BASE_URL") {
+		t.Fatalf("expected missing OpenLLMs base URL error in dry-run, got code=%d err=%q", code, errOut)
+	}
+	t.Setenv("LLM_GATEWAY_URL", "https://gateway.example.test")
+	code, _, errOut = runWPInDir(t, repo, "scout", manifestPath, "--models", "deepseek", "--dry-run")
 	if code == 0 || !strings.Contains(errOut, "OPENLLMS_API_KEY") {
 		t.Fatalf("expected missing OpenLLMs API key error in dry-run, got code=%d err=%q", code, errOut)
 	}
-	runner := newCLIScoutRunner(&cli{dir: t.TempDir()}, true)
+	runner := newCLIScoutRunner(&cli{dir: emptyCfgDir}, true)
 	dsSpec, err := scout.ParseModelSpec("deepseek")
 	if err != nil {
 		t.Fatal(err)
@@ -846,10 +853,9 @@ echo '{"type":"step_finish","part":{"tokens":{"input":100,"output":20,"cache":{"
 		t.Fatalf("expected NotStarted OpenLLMs key error, got resp=%+v err=%v", resp, runErr)
 	}
 
-	// 3. Key file fallback ($XDG_CONFIG_HOME/urbanlens-llm/openllms-key) + LLM_GATEWAY_URL + OpenCode v2 flags.
-	keyPath := filepath.Join(emptyXDG, "urbanlens-llm", "openllms-key")
+	// 3. Key file fallback ($WAYPOINT_CONFIG_DIR/openllms-key) + LLM_GATEWAY_URL + OpenCode v2 flags.
+	keyPath := filepath.Join(emptyCfgDir, "openllms-key")
 	writeFile(t, keyPath, "file-key-secret\n")
-	t.Setenv("LLM_GATEWAY_URL", "https://gateway.example.test")
 	t.Setenv("ANTHROPIC_API_KEY", "should-not-leak-to-openllms")
 
 	recV2 := t.TempDir()

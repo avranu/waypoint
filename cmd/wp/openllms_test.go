@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"strings"
@@ -8,29 +9,44 @@ import (
 )
 
 func TestOpenLLMsConfigResolutionAndOpenCodePayload(t *testing.T) {
-	xdg := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", xdg)
+	cfgDir := t.TempDir()
+	t.Setenv("WAYPOINT_CONFIG_DIR", cfgDir)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	t.Setenv("OPENLLMS_BASE_URL", "")
 	t.Setenv("LLM_GATEWAY_URL", "")
 	t.Setenv("OPENLLMS_API_KEY", "")
 	t.Setenv("LLM_GATEWAY_API_KEY", "")
+	t.Setenv("OPENLLMS_API_KEY_FILE", "")
 
-	// Missing API key everywhere returns an actionable error.
-	if _, err := resolveOpenLLMsConfig(); err == nil || !strings.Contains(err.Error(), "OPENLLMS_API_KEY") {
-		t.Fatalf("expected missing key error, got %v", err)
+	// Missing URL returns an actionable error.
+	if _, err := resolveOpenLLMsConfig(); err == nil || !strings.Contains(err.Error(), "OPENLLMS_BASE_URL") {
+		t.Fatalf("expected missing URL error, got %v", err)
 	}
 
-	// Key file fallback + default URL.
-	writeFile(t, filepath.Join(xdg, "urbanlens-llm", "openllms-key"), "  file-secret-key \n")
+	// Config directory fallback files (openllms-url + openllms-key).
+	writeFile(t, filepath.Join(cfgDir, "openllms-url"), "https://llm.example.net\n")
+	if _, err := resolveOpenLLMsConfig(); err == nil || !strings.Contains(err.Error(), "OPENLLMS_API_KEY") {
+		t.Fatalf("expected missing key error once URL is set, got %v", err)
+	}
+	writeFile(t, filepath.Join(cfgDir, "openllms-key"), "  file-secret-key \n")
 	cfg, err := resolveOpenLLMsConfig()
 	if err != nil {
-		t.Fatalf("resolveOpenLLMsConfig with key file: %v", err)
+		t.Fatalf("resolveOpenLLMsConfig with config files: %v", err)
 	}
-	if cfg.BaseURL != defaultOpenLLMsBaseURL || cfg.APIKey != "file-secret-key" {
-		t.Fatalf("got %+v, want BaseURL=%q APIKey=%q", cfg, defaultOpenLLMsBaseURL, "file-secret-key")
+	if cfg.BaseURL != "https://llm.example.net/v1" || cfg.APIKey != "file-secret-key" {
+		t.Fatalf("got %+v, want BaseURL=https://llm.example.net/v1 APIKey=file-secret-key", cfg)
 	}
 
-	// LLM_GATEWAY_* fallback normalizes root URL by adding /v1.
+	// OPENLLMS_API_KEY_FILE overrides config-dir openllms-key.
+	altKeyFile := filepath.Join(t.TempDir(), "custom-openllms-key")
+	writeFile(t, altKeyFile, "env-file-key\n")
+	t.Setenv("OPENLLMS_API_KEY_FILE", altKeyFile)
+	cfg, err = resolveOpenLLMsConfig()
+	if err != nil || cfg.APIKey != "env-file-key" {
+		t.Fatalf("OPENLLMS_API_KEY_FILE: got %+v (%v), want env-file-key", cfg, err)
+	}
+
+	// LLM_GATEWAY_* overrides files and normalizes root URL by adding /v1.
 	t.Setenv("LLM_GATEWAY_URL", "https://gw.example.test/")
 	t.Setenv("LLM_GATEWAY_API_KEY", "gw-key")
 	cfg, err = resolveOpenLLMsConfig()
@@ -59,7 +75,7 @@ func TestOpenLLMsConfigResolutionAndOpenCodePayload(t *testing.T) {
 	}
 
 	// opencodeOpenLLMsConfigJSON disables built-in opencode Zen provider and registers openllms.
-	raw, err := opencodeOpenLLMsConfigJSON(openLLMsConfig{BaseURL: "https://llm.jmann.me/v1", APIKey: "k1"}, "orcarouter/deepseek/deepseek-v4.1-flash-free")
+	raw, err := opencodeOpenLLMsConfigJSON(openLLMsConfig{BaseURL: "https://llm.example.net/v1", APIKey: "k1"}, "orcarouter/deepseek/deepseek-v4.1-flash-free")
 	if err != nil {
 		t.Fatalf("opencodeOpenLLMsConfigJSON: %v", err)
 	}
@@ -72,6 +88,20 @@ func TestOpenLLMsConfigResolutionAndOpenCodePayload(t *testing.T) {
 	}
 	if dp, _ := parsed["disabled_providers"].([]any); len(dp) != 1 || dp[0] != "opencode" {
 		t.Errorf("disabled_providers = %v, want [opencode]", parsed["disabled_providers"])
+	}
+}
+
+func TestOpencodeDriverRejectsDirectOpenCodeZen(t *testing.T) {
+	p := &runnerProc{ocFormatKnown: true, ocFormat: true}
+	for _, zen := range []string{
+		"opencode/deepseek-v4.1-flash-free",
+		"OPENCODE/muse-spark-1.3-contributor-free",
+		"opencode/beam-free",
+	} {
+		_, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", Model: zen, ReadOnly: true, Permission: "read"}, "p", "/bin/opencode", "/w/job1")
+		if err == nil || !strings.Contains(err.Error(), "OpenCode Zen") || !strings.Contains(err.Error(), "openllms/") {
+			t.Errorf("opencodeDriver(%q) = %v, want direct OpenCode Zen error", zen, err)
+		}
 	}
 }
 
