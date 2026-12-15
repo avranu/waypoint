@@ -101,13 +101,13 @@ func (s *Service) doctorVerifyAuditHolds(ctx context.Context, now time.Time, vis
 			}
 			recordErr(pr, "read unverified follow-up audit state", err)
 		} else if needed {
-			if failedID, retries, limited, exhausted := s.verifyingRetriesExhaustedWhy(ctx, pr); exhausted {
+			if failedID, retries, class, exhausted := s.verifyingRetriesExhaustedWhy(ctx, pr); exhausted {
 				retryWord := "retries"
 				if retries == 1 {
 					retryWord = "retry"
 				}
 				detail := fmt.Sprintf("Verifying follow-up audit #%d %s after %d automatic %s; merge is held until a person intervenes or reruns it.",
-					failedID, verifyEndedWhy(limited), retries, retryWord)
+					failedID, verifyEndedWhy(class), retries, retryWord)
 				if stacked := doctorStackedNote(pr, stackedByBranch); stacked != "" {
 					detail += " " + stacked
 				}
