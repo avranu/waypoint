@@ -200,7 +200,7 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 	t.Run("blocking high finding at cap checks marks and opens nothing for an agent", func(t *testing.T) {
 		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 		r10, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Critical data race in commit")
-		// Seed 9 earlier completed rounds so r10 is index == reviewRoundsCap.
+		// Seed the earlier completed rounds so r10 is index == reviewRoundsCap.
 		for i := 1; i < reviewRoundsCap; i++ {
 			e.exec(`INSERT INTO work_log(id, issue_id, kind, state, body, created_at, updated_at, run_id, before_pr)
 				SELECT ?, issue_id, 'review', 'done', '', created_at, updated_at, run_id, before_pr FROM work_log WHERE id = ?`, -i, r10)
@@ -223,13 +223,13 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 		}
 		// Must NOT skip checkMarks at cap!
 		if res.Pull != nil || !strings.Contains(res.Held, "checking your marks") {
-			t.Fatalf("round 10 ship skipped checkMarks: %+v", res)
+			t.Fatalf("cap round ship skipped checkMarks: %+v", res)
 		}
-		e.stopWith("Waiting for round 10 check.")
+		e.stopWith("Waiting for cap round check.")
 		e.s.Wait()
 		checkClaim := e.poll(e.admin, e.box, RunnerPoll{})
 		if checkClaim.Job == nil {
-			t.Fatal("expected checkMarks job at round 10")
+			t.Fatal("expected checkMarks job at the cap round")
 		}
 		e.finishAuditAtSHA(checkClaim.Job, lineageSHA2, "low")
 		e.s.Wait()
@@ -405,9 +405,9 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 			in.HeadSHA = lineageSHA2
 			in.HeadTime = e.clockNow().Unix()
 		}); err != nil || !strings.Contains(res.Held, "checking your marks") {
-			t.Fatalf("round 10 ship = %+v, %v", res, err)
+			t.Fatalf("cap round ship = %+v, %v", res, err)
 		}
-		e.stopWith("Waiting for round 10 check.")
+		e.stopWith("Waiting for cap round check.")
 		e.s.Wait()
 		checkClaim := e.poll(e.admin, e.box, RunnerPoll{})
 		if checkClaim.Job == nil {
@@ -538,18 +538,18 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 			in.HeadTime = e.clockNow().Unix()
 		})
 		if err != nil || res.Pull != nil || !strings.Contains(res.Held, "checking your marks") {
-			t.Fatalf("round 10 ship = %+v, %v; want held for checkMarks", res, err)
+			t.Fatalf("cap round ship = %+v, %v; want held for checkMarks", res, err)
 		}
-		e.stopWith("Waiting for round 10 check.")
+		e.stopWith("Waiting for cap round check.")
 		e.s.Wait()
 		checkClaim := e.poll(e.admin, e.box, RunnerPoll{})
 		if checkClaim.Job == nil {
-			t.Fatal("expected checkMarks job at round 10")
+			t.Fatal("expected checkMarks job at the cap round")
 		}
 		e.finishAuditAtSHA(checkClaim.Job, lineageSHA2, "low")
 		e.s.Wait()
 		if len(e.g.created) != 1 {
-			t.Fatalf("opened %d PRs after clean round 10 check, want 1", len(e.g.created))
+			t.Fatalf("opened %d PRs after clean cap round check, want 1", len(e.g.created))
 		}
 		var armedAt *int64
 		if err := e.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&armedAt); err != nil {

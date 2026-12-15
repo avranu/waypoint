@@ -176,6 +176,15 @@ func TestPrePRFailsafeCapIs25AndNeverOpensUnarmedPR(t *testing.T) {
 		if !strings.Contains(holdNotice, "Automatic human escalation request could not be filed") {
 			t.Fatalf("expected holdOnly fallback notice when escalation fails, got: %q", holdNotice)
 		}
+		// Once requests work again, the next ship asks, and still opens nothing.
+		e.exec(`DROP TRIGGER fail_cap_req_4594`)
+		res, err = e.ship(e.task.Key, ShipPR)
+		if err != nil || res.Pull != nil || !strings.Contains(res.Held, "Escalated to a person via request") {
+			t.Fatalf("retry once requests work = %+v, %v, want it held and a person asked", res, err)
+		}
+		if bp := roundBeforePR(e.ctx, e.s.db.R, r); bp == nil || bp.ShipStop == "" {
+			t.Fatalf("no ship_stop once a person was asked: %+v", bp)
+		}
 	})
 
 	t.Run("retry at cap with CapBlocking == 0 falls through and opens PR cleanly", func(t *testing.T) {
