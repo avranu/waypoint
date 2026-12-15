@@ -779,7 +779,10 @@ func hunkLocation(h HunkChurn) string {
 
 // findingClassSpecs defines deterministic architectural defect classes used by
 // detectRecurringClasses in pre-PR loops (zero LLM calls). Each finding is
-// matched against whole-word / phrase cues in its normalized title + body.
+// matched against whole-word / phrase cues in its title only: the title names
+// the defect, while a body quotes code and mentions rollbacks, transactions or
+// concurrent callers of whatever it is about. Cues are defects ("data race",
+// "missing rollback"), never a subject alone ("concurrent", "rollback").
 // A trailing '*' marks a word-prefix cue (matches inflections/plurals like
 // "regex*" -> "regex", "regexes", "regexp"; "deadlock*" -> "deadlock",
 // "deadlocks") while still enforcing a word boundary on the left so substrings
@@ -790,19 +793,21 @@ var findingClassSpecs = []struct {
 }{
 	{
 		name: "regex/heuristic parsing",
-		cues: []string{"regexp*", "regex*", "lazyre*", "heuristic*", "brittle pattern*", "pattern matching bug*", "false positive*", "false negative*"},
+		cues: []string{"regexp*", "regex*", "lazyre*", "heuristic*", "brittle pattern*", "pattern matching bug*"},
 	},
 	{
 		name: "concurrency/locking",
-		cues: []string{"race condition*", "data race*", "deadlock*", "mutex*", "toctou", "concurrent*", "racy", "lock ordering", "lock contention"},
+		cues: []string{"race condition*", "data race*", "deadlock*", "mutex*", "toctou", "racy", "lock ordering", "lock contention",
+			"concurrency bug*", "concurrency issue*", "concurrent map*", "concurrent write*", "concurrent modif*", "concurrent mutat*", "concurrently mutat*", "concurrently modif*", "concurrently writ*", "unsynchronized", "unsynchronised"},
 	},
 	{
 		name: "transaction/sql isolation",
-		cues: []string{"transaction boundary*", "transaction leak*", "nested transaction*", "sqlite lock*", "sqlite busy*", "stale read*", "write closure*", "foreign key*", "unique constraint*", "check constraint*", "partial write*", "rollback*"},
+		cues: []string{"transaction boundary*", "transaction leak*", "nested transaction*", "sqlite lock*", "sqlite busy*", "stale read*", "write closure*", "foreign key violation*", "foreign keys broken", "broken foreign key*", "unique constraint violation*", "check constraint violation*", "partial write*",
+			"missing rollback*", "rollback missing", "no rollback", "not rolled back", "never rolled back", "without rollback*"},
 	},
 	{
 		name: "auth/access boundary",
-		cues: []string{"permission bypass*", "missing permission*", "permission check*", "unauthorized", "authorization", "auth bypass*", "privilege escalation*", "access check*", "cross-tenant*", "tenant isolation*", "acl"},
+		cues: []string{"permission bypass*", "missing permission*", "permission check*", "missing authorization", "authorization bypass*", "authorization check*", "unauthorized access*", "auth bypass*", "privilege escalation*", "access check*", "cross-tenant*", "tenant isolation*", "acl"},
 	},
 	{
 		name: "state-transition/idempotency",
@@ -815,7 +820,7 @@ var findingClassSpecs = []struct {
 }
 
 func classifyFindingClasses(f Finding) []string {
-	text := strings.ToLower(CleanText(f.Title + " " + f.Body))
+	text := strings.ToLower(CleanText(f.Title))
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
@@ -923,22 +928,10 @@ func detectRecurringClasses(findings []Finding, th Thresholds) []RecurringClassC
 // file across >= th.HeuristicChurnRounds distinct rounds even when commit diffs
 // are not yet persisted (e.g., pre-PR branch review loops). Files already
 // flagged by diff-based regex churn are skipped to avoid duplicate signals.
-// To avoid tripping on unrelated findings that merely mention a regex helper in
-// passing in a body, a finding matches only when it names a regex constructor,
-// names a regex/heuristic cue in its Title, or combines a regex/heuristic cue
-// with a pattern/matching defect cue in its text.
+// Only a finding whose title names the regex or heuristic counts: co-occurring
+// body words ("regex" here, "parses" there) say nothing about what is wrong.
 func detectTextHeuristicChurn(findings []Finding, already map[string][]RegexChurn, th Thresholds) []RegexChurn {
-	ctorCues := []string{"regexp.mustcompile", "regexp.compile", "lazyre.new", "re.compile", "new regexp"}
-	regexWordCues := []string{"regex*", "regexp*", "heuristic*", "lazyre*"}
-	defectCues := []string{"false positive*", "false negative*", "bypass*", "edge case*", "brittle", "backtrack*", "redos", "misclassif*", "mismatch*", "escap*", "pars*", "whack-a-mole", "pattern*"}
-	hasAny := func(text string, cues []string) bool {
-		for _, cue := range cues {
-			if hasWordCue(text, cue) {
-				return true
-			}
-		}
-		return false
-	}
+	cues := []string{"regex*", "heuristic*", "lazyre*", "re.compile"}
 	type fileHit struct {
 		rounds   map[string]bool
 		lastLine int
@@ -949,11 +942,7 @@ func detectTextHeuristicChurn(findings []Finding, already map[string][]RegexChur
 			continue
 		}
 		title := strings.ToLower(CleanText(f.Title))
-		text := strings.ToLower(CleanText(f.Title + " " + f.Body))
-		matched := hasAny(text, ctorCues) ||
-			hasAny(title, regexWordCues) ||
-			(hasAny(text, regexWordCues) && hasAny(text, defectCues))
-		if !matched {
+		if !slices.ContainsFunc(cues, func(cue string) bool { return hasWordCue(title, cue) }) {
 			continue
 		}
 		h := byFile[f.Path]

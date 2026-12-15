@@ -1,6 +1,7 @@
 package prchurn
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -97,14 +98,58 @@ func TestAnalyzePrePRThresholds(t *testing.T) {
 		}
 	})
 
+	t.Run("incidental words do not make a recurring class or heuristic churn", func(t *testing.T) {
+		analyze := func(titles, bodies [3]string) Report {
+			in := Input{RoundCount: 3, Thresholds: PrePRThresholds()}
+			for i := range titles {
+				in.Findings = append(in.Findings, Finding{ID: fmt.Sprintf("%d.1", i+1), RoundKey: fmt.Sprintf("round-%d", i+1),
+					Path: "internal/store.go", Line: 10 + 200*i, Severity: "medium", Title: titles[i], Body: bodies[i], At: base.Add(time.Duration(i) * time.Minute)})
+			}
+			return Analyze(in)
+		}
+		for name, c := range map[string]struct{ titles, bodies [3]string }{
+			"subjects in titles": {
+				titles: [3]string{"Limit on concurrent uploads is undocumented", "Rollback guide is out of date", "Authorization header name is misspelled"},
+			},
+			"one subject every round": {
+				titles: [3]string{"Concurrent uploads need a doc", "Concurrent job count is unused", "Rename the concurrent helper"},
+			},
+			"defect words only in bodies": {
+				titles: [3]string{"Log line lacks the id", "Counter has no unit", "Timeout is hard-coded"},
+				bodies: [3]string{"Two concurrent callers, a mutex and a data race test nearby.", "The rollback runs after a deadlock retry.", "Same mutex, concurrent map use elsewhere."},
+			},
+			"regex and parsing in bodies": {
+				titles: [3]string{"Log line lacks the id", "Counter has no unit", "Timeout is hard-coded"},
+				bodies: [3]string{"regexp.MustCompile is above; this parses the config.", "The regex helper escapes patterns, a mismatch in units.", "A heuristic picks it; the bypass flag is parsed."},
+			},
+		} {
+			if rep := analyze(c.titles, c.bodies); len(rep.RecurringClasses) != 0 || len(rep.HeuristicChurn) != 0 {
+				t.Errorf("%s: classes=%+v heuristic=%+v", name, rep.RecurringClasses, rep.HeuristicChurn)
+			}
+		}
+		// The same class named as the defect still counts, however it is phrased.
+		rep := analyze([3]string{"Concurrency bug in the cache", "Unsynchronized access to the pool", "Concurrent writes corrupt the index"}, [3]string{})
+		if len(rep.RecurringClasses) != 1 || rep.RecurringClasses[0].Class != "concurrency/locking" || rep.RecurringClasses[0].Rounds != 3 {
+			t.Errorf("concurrency defects in three rounds: %+v", rep.RecurringClasses)
+		}
+		// Two rounds stay under the recurring-class threshold of three.
+		rep = Analyze(Input{RoundCount: 2, Thresholds: PrePRThresholds(), Findings: []Finding{
+			{ID: "1.1", RoundKey: "round-1", Path: "internal/a.go", Title: "Data race in cache", At: base},
+			{ID: "2.1", RoundKey: "round-2", Path: "internal/b.go", Title: "Deadlock on close", At: base.Add(time.Minute)},
+		}})
+		if rep.Tripped || len(rep.RecurringClasses) != 0 {
+			t.Errorf("two rounds of one class tripped: %+v", rep)
+		}
+	})
+
 	t.Run("all six recurring defect classes match inflected forms and skip empty RoundKey", func(t *testing.T) {
 		cases := []struct {
 			wantClass string
 			titles    [3]string
 		}{
-			{"regex/heuristic parsing", [3]string{"Regexes are brittle", "Heuristics miss cases", "False positives on escaped input"}},
+			{"regex/heuristic parsing", [3]string{"Regexes are brittle", "Heuristics miss cases", "Regexp drops escaped input"}},
 			{"concurrency/locking", [3]string{"Data races in cache", "Deadlocks under mutexes", "Concurrently mutating map"}},
-			{"transaction/sql isolation", [3]string{"Stale reads across tx", "Foreign keys broken on delete", "Partial writes need rollbacks"}},
+			{"transaction/sql isolation", [3]string{"Stale reads across tx", "Foreign keys broken on delete", "Partial writes on error"}},
 			{"auth/access boundary", [3]string{"Cross-tenant leak", "Auth bypasses on admin route", "Missing permission checks"}},
 			{"state-transition/idempotency", [3]string{"Broken idempotency on retry", "Invalid state transitions", "Duplicate inserts on replay"}},
 			{"error-handling/nil-safety", [3]string{"Nil pointers in handler", "Unchecked errors in worker", "Swallowed errors cause silent failures"}},
@@ -202,7 +247,11 @@ func TestAnalyzePrePRThresholds(t *testing.T) {
 		}
 		// diffPaths filter keeps only files in the current diff.
 		revFiltered := RenderPrePRReviewerSection(4, rep, []string{"internal/other.go"})
-		if strings.Contains(revFiltered, "Hot files already edited") {
+		hot := "- internal/parse.go ("
+		if !strings.Contains(rev, hot) {
+			t.Fatalf("unfiltered reviewer section lists no hot file %q:\n%s", hot, rev)
+		}
+		if strings.Contains(revFiltered, hot) {
 			t.Errorf("expected diffPaths filter to omit non-diff hot file:\n%s", revFiltered)
 		}
 		// Reasons fallback when no hot files or recurring classes match.
@@ -218,6 +267,14 @@ func TestAnalyzePrePRThresholds(t *testing.T) {
 			if !strings.Contains(diag, want) {
 				t.Errorf("diagnosis section missing %q:\n%s", want, diag)
 			}
+		}
+		// A long history is cut with a count of what was left out.
+		var many []Finding
+		for i := range 40 {
+			many = append(many, Finding{ID: fmt.Sprintf("9.%d", i), RoundKey: "round-12", Path: "internal/parse.go", Line: i + 1, Title: "Regex misses case " + strings.Repeat("x", 80), At: base.Add(time.Duration(i) * time.Second)})
+		}
+		if cut := RenderPrePRDiagnosisSection("WP-2392", 4, rep, many, "", 1000, fence); !strings.Contains(cut, "more findings truncated)") || strings.Contains(cut, "internal/parse.go:40") {
+			t.Errorf("long timeline wasn't cut with a count:\n%s", cut)
 		}
 	})
 }
