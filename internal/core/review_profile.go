@@ -407,17 +407,21 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 		b.WriteString("\n</earlier>\n\n")
 	}
 	if len(ledger.earlier) >= 1 {
-		roundIdx := len(ledger.earlier) + 1
-		if bp != nil && bp.LoopEscalation != nil && bp.LoopEscalation.EscalatedAtRound > roundIdx {
+		roundIdx := 0
+		if bp != nil && bp.LoopEscalation != nil {
 			roundIdx = bp.LoopEscalation.EscalatedAtRound
 		}
-		if churn, cerr := s.loadPrePRLoopChurn(ctx, review.id, review.runID.Int64, false, bp, roundIdx); cerr == nil && churn != nil && churn.report.Tripped {
+		churn, cerr := s.loadPrePRLoopChurn(ctx, review.id, review.runID.Int64, false, bp, roundIdx)
+		if cerr != nil {
+			s.log.WarnContext(ctx, "pre-PR loop churn read; the round's reviewer isn't told of it", "round", review.id, "err", cerr)
+		}
+		if cerr == nil && churn != nil && churn.report.Tripped {
 			var diffPaths []string
 			if bp != nil && len(bp.Paths) > 0 {
 				diffPaths = bp.Paths
 			}
-			if sec := prchurn.RenderPrePRReviewerSection(roundIdx, churn.report, diffPaths); sec != "" {
-				b.WriteString(strings.TrimLeft(strings.TrimRight(fmt.Sprintf(promptChurn, untrusted(sec)), "\n"), "\n"))
+			if sec := prchurn.RenderPrePRReviewerSection(churn.roundIndex, churn.report, diffPaths); sec != "" {
+				b.WriteString(strings.TrimLeft(strings.TrimRight(fmt.Sprintf(promptLoopChurn, untrusted(sec)), "\n"), "\n"))
 				b.WriteString("\n\n")
 			}
 		}

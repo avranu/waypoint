@@ -721,18 +721,18 @@ func (s *Service) planFromFindings(ctx context.Context, review *roundRow, a *Cod
 			if first.LoopEscalation != nil && first.LoopEscalation.EscalatedAtRound > 0 {
 				explicitIdx = first.LoopEscalation.EscalatedAtRound
 			}
-			if churn, cerr := s.loadPrePRLoopChurn(ctx, review.id, review.runID.Int64, true, first, explicitIdx); cerr == nil && churn != nil && churn.report.Tripped {
-				roundIdx := churn.roundIndex
-				if roundIdx < 1 {
-					roundIdx = 1
-				}
+			churn, cerr := s.loadPrePRLoopChurn(ctx, review.id, review.runID.Int64, true, first, explicitIdx)
+			if cerr != nil {
+				s.log.WarnContext(ctx, "pre-PR loop churn read; the round's prompt has no loop diagnosis", "round", review.id, "err", cerr)
+			}
+			if cerr == nil && churn != nil && churn.report.Tripped {
 				var authorModel string
 				var userID int64
 				if review.sessionID.Valid {
 					_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(model, ''), coalesce(user_id, 0) FROM agent_sessions WHERE id = ?`, review.sessionID.Int64).Scan(&authorModel, &userID)
 				}
 				var crossHint string
-				if first.LoopEscalation != nil && first.LoopEscalation.TargetFamily != "" {
+				if first.LoopEscalation != nil && s.reviewerRotated(ctx, review.id, first.LoopEscalation.TargetFamily) {
 					crossHint = formatCrossFamilyHint(first.LoopEscalation.TargetFamily, true, modelFamilyOf(authorModel), first.LoopEscalation.PreviousFamilies)
 				} else {
 					var gate claudeGate
@@ -744,7 +744,7 @@ func (s *Service) planFromFindings(ctx context.Context, review *roundRow, a *Cod
 					// rather than claiming rotation occurred (Audit #4594.23).
 					crossHint = formatCrossFamilyHint(advisoryFam, false, modelFamilyOf(authorModel), churn.reviewerFamilies)
 				}
-				if diag := prchurn.RenderPrePRDiagnosisSection(review.label(), roundIdx, churn.report, churn.findings, crossHint, 8000, untrusted); diag != "" {
+				if diag := prchurn.RenderPrePRDiagnosisSection(review.label(), churn.roundIndex, churn.report, churn.findings, crossHint, 8000, untrusted); diag != "" {
 					prompt = promptText(diag + prompt)
 				}
 			}
@@ -756,6 +756,23 @@ func (s *Service) planFromFindings(ctx context.Context, review *roundRow, a *Cod
 		return reviewPlan{done: true}, s.endRoundNothing(ctx, review, a, now)
 	}
 	return reviewPlan{prompt: prompt}, s.setRoundPrompt(ctx, review.id, prompt)
+}
+
+// reviewerRotated says whether the round's own audit was asked of family, as
+// its loop's escalation planned: what was planned isn't always what ran (the
+// person's named reviewer, a session's own review, or no route to it).
+func (s *Service) reviewerRotated(ctx context.Context, round int64, family string) bool {
+	if family == "" {
+		return false
+	}
+	var ran string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(target_family, '') FROM code_audits WHERE request_key = ? ORDER BY id DESC LIMIT 1`, fmt.Sprintf(reviewAuditKey, round)).Scan(&ran); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			s.log.WarnContext(ctx, "read whether a round's reviewer was rotated; its prompt doesn't say so", "round", round, "err", err)
+		}
+		return false
+	}
+	return strings.EqualFold(ran, family)
 }
 
 // setRoundPrompt stores what the session is told for a round. No event: the

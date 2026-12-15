@@ -37,6 +37,9 @@ const (
 	maxEscalationReasons = 6
 )
 
+// promptLoopChurn is promptChurn for a review round before the pull request.
+const promptLoopChurn = "\nThis change's review churn, in the rounds before its pull request (data computed by Waypoint from earlier findings, which quote untrusted text; its policy lines are Waypoint's own):\n<untrusted>\n%s</untrusted>\n"
+
 // capEscMu serializes escalateCapRequest's lookup-and-create sequence so
 // concurrent wp ship calls for the same round cannot create duplicate human
 // escalation requests.
@@ -49,7 +52,50 @@ type prePRLoopEscalation struct {
 	Reasons          []string `json:"reasons,omitempty"`
 	TargetFamily     string   `json:"target_family,omitempty"`
 	PreviousFamilies []string `json:"previous_families,omitempty"`
-	EscalatedAtRound int      `json:"escalated_at_round,omitempty"`
+	// EscalatedAtRound is the loop round this record was made for;
+	// FirstAtRound the loop's first escalated round, carried from round to
+	// round (0 on records written before it was kept).
+	EscalatedAtRound int `json:"escalated_at_round,omitempty"`
+	FirstAtRound     int `json:"first_at_round,omitempty"`
+}
+
+// councilCheckpoint says whether a multi-model council checkpoint is due in
+// the loop round the record was made for: the loop's first escalated
+// round, whichever it is, and every prePRCouncilCheckpointEvery-th round.
+// runRound, the round's number in its run, stands in on a record that names
+// no round.
+func (e *prePRLoopEscalation) councilCheckpoint(runRound int) bool {
+	if e == nil || !e.Tripped {
+		return false
+	}
+	round, first := e.EscalatedAtRound, e.firstRound()
+	if round == 0 {
+		round = runRound
+	}
+	return first == 0 || round == first || round%prePRCouncilCheckpointEvery == 0
+}
+
+// firstRound is the loop's first escalated round, as far as the record says:
+// its own on one that doesn't name another, 0 on one that names neither.
+func (e *prePRLoopEscalation) firstRound() int {
+	if e.FirstAtRound != 0 {
+		return e.FirstAtRound
+	}
+	return e.EscalatedAtRound
+}
+
+// capLimit is the failsafe cap a loop hit: so many review rounds before a
+// pull request, or so many checks of one round's marks.
+type capLimit struct {
+	n      int
+	checks bool
+}
+
+func (c capLimit) String() string {
+	if c.checks {
+		return fmt.Sprintf("%d-check failsafe cap on checks of one review round's marks", c.n)
+	}
+	return fmt.Sprintf("%d-round pre-PR review failsafe cap", c.n)
 }
 
 // prePRLoopChurnData bundles deterministic churn inputs, the computed report,
@@ -95,9 +141,16 @@ func (s *Service) loadPrePRLoopChurn(ctx context.Context, roundID, runID int64, 
 	if includeCurrent {
 		roundIDs = append(roundIDs, roundID)
 	}
-	roundCount := len(roundIDs)
-	if explicitRoundCount > roundCount {
-		roundCount = explicitRoundCount
+	// The round's number comes from the loop, not from the rounds whose
+	// findings are read: those include interrupted and restarted ones, which
+	// the loop doesn't count (earlierFindingsRounds).
+	loop, err := s.againLoopOf(ctx, roundID, runID)
+	if err != nil {
+		return nil, err
+	}
+	roundCount := max(1, explicitRoundCount)
+	if loop != nil {
+		roundCount = max(roundCount, len(loop.earlier)+1)
 	}
 	if len(roundIDs) == 0 && roundCount < prePRLoopDiagnosisRound {
 		return &prePRLoopChurnData{roundIndex: roundCount}, nil
@@ -206,8 +259,8 @@ func (s *Service) loadPrePRLoopChurn(ctx context.Context, roundID, runID int64, 
 
 	var pushes []prchurn.Push
 	if bp != nil && bp.PRID != 0 {
-		if p, perr := s.loadPRChurnPushes(ctx, bp.PRID); perr == nil {
-			pushes = p
+		if pushes, err = s.loadPRChurnPushes(ctx, bp.PRID); err != nil {
+			s.log.WarnContext(ctx, "pre-PR loop churn: read the pull request's pushes", "round", roundID, "pr", bp.PRID, "err", err)
 		}
 	}
 
@@ -226,12 +279,12 @@ func (s *Service) loadPrePRLoopChurn(ctx context.Context, roundID, runID int64, 
 }
 
 // selectCrossFamilyEscalation chooses the next distinct model family to rotate
-// into a stuck/churning pre-PR review loop (WP-2392). It prefers families that
-// differ from both the author session's family and the most recent reviewer's
-// family, favoring families least used so far in the loop and preferring ones
-// with an available gateway or online runner route. runnable reports whether
-// an automated audit route for targetFamily is currently available; callers
-// only promise automated rotation when runnable is true.
+// into a stuck/churning pre-PR review loop (WP-2392): one that is neither the
+// author session's nor the most recent reviewer's, with an available gateway
+// or online runner route first, then the least used so far in the loop. With
+// no such family there is nothing to rotate to, and targetFamily is "".
+// runnable reports whether an automated audit route for targetFamily is
+// currently available; callers only promise automated rotation when it is.
 func (s *Service) selectCrossFamilyEscalation(ctx context.Context, userID, projectID int64, repo, authorModel string, priorFamilies []string, gate claudeGate) (targetFamily string, runnable bool, hint string) {
 	families := pipeline.DefaultCouncilFamilies
 	var familyTargets map[string]string
@@ -258,8 +311,6 @@ func (s *Service) selectCrossFamilyEscalation(ctx context.Context, userID, proje
 	type cand struct {
 		fam      string
 		runnable bool
-		sameAuth bool
-		sameLast bool
 		uses     int
 		orderIdx int
 	}
@@ -271,15 +322,13 @@ func (s *Service) selectCrossFamilyEscalation(ctx context.Context, userID, proje
 			continue
 		}
 		seen[f] = true
-		if f == "claude" && gate.paused() {
+		if f == authorFam || f == lastFam || f == "claude" && gate.paused() {
 			continue
 		}
 		canRun := s.escalationFamilyRunnable(ctx, userID, f, familyTargets[f], reportOpenLLMs, gate)
 		cands = append(cands, cand{
 			fam:      f,
 			runnable: canRun,
-			sameAuth: authorFam != "" && f == authorFam,
-			sameLast: lastFam != "" && f == lastFam,
 			uses:     usedCount[f],
 			orderIdx: i,
 		})
@@ -295,21 +344,7 @@ func (s *Service) selectCrossFamilyEscalation(ctx context.Context, userID, proje
 			}
 			return 1
 		}
-		// 2. Prefer a family different from the author's family.
-		if a.sameAuth != b.sameAuth {
-			if !a.sameAuth {
-				return -1
-			}
-			return 1
-		}
-		// 3. Prefer a family different from the immediately preceding round's reviewer.
-		if a.sameLast != b.sameLast {
-			if !a.sameLast {
-				return -1
-			}
-			return 1
-		}
-		// 4. Prefer the least-used family in this loop so far.
+		// 2. Prefer the least-used family in this loop so far.
 		if a.uses != b.uses {
 			return a.uses - b.uses
 		}
@@ -408,7 +443,7 @@ func (s *Service) resolveEscalationAuditChain(ctx context.Context, st *stepRow, 
 // when a pre-PR review loop reaches its emergency failsafe cap with standing
 // critical/high defects so the branch stays pushed (no unarmed PR) and a person
 // is asked how to proceed (WP-2392).
-func (s *Service) escalateCapRequest(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, round int64, capRounds, capBlocking int, churn *prePRLoopChurnData) string {
+func (s *Service) escalateCapRequest(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, round int64, limit capLimit, capBlocking int, churn *prePRLoopChurnData) string {
 	if round == 0 || capBlocking <= 0 {
 		return ""
 	}
@@ -469,8 +504,8 @@ func (s *Service) escalateCapRequest(ctx context.Context, actor *Actor, g *revie
 	cleanRepo := strings.ReplaceAll(prchurn.CleanText(bp.Repo), "`", "'")
 
 	var body strings.Builder
-	fmt.Fprintf(&body, "%s reached the %d-round pre-PR adversarial review failsafe cap with %s still standing.\n\n",
-		label, capRounds, plural1(capBlocking, "critical or high finding"))
+	fmt.Fprintf(&body, "%s reached the %s with %s still standing.\n\n",
+		label, limit, plural1(capBlocking, "critical or high finding"))
 	fmt.Fprintf(&body, "Branch `%s` in `%s` remains pushed; Waypoint did NOT open an unarmed pull request.\n\n",
 		cleanBranch, cleanRepo)
 	if churn != nil && churn.report.Tripped {
@@ -501,7 +536,7 @@ func (s *Service) escalateCapRequest(ctx context.Context, actor *Actor, g *revie
 		Kind:      RequestAction,
 		Project:   bp.Project,
 		Issue:     issueKey,
-		Title:     fmt.Sprintf("%s reached %d-round pre-PR review failsafe cap with %s", label, capRounds, plural1(capBlocking, "blocking finding")),
+		Title:     fmt.Sprintf("%s reached %s with %s", label, limit, plural1(capBlocking, "blocking finding")),
 		Body:      body.String(),
 		ToolUseID: key,
 		Blocking:  true,
@@ -519,14 +554,14 @@ func (s *Service) escalateCapRequest(ctx context.Context, actor *Actor, g *revie
 // round if still running, and persists ship_stop once the human escalation
 // succeeded (so a transient escalation failure can still be retried while a
 // completed escalation halts background shipSettledRounds retries cleanly).
-func (s *Service) finalizeCapHalt(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, round int64, total, fixed, rejected, capRounds, capBlocking int, churn *prePRLoopChurnData) (held, notice string) {
-	reqRef := s.escalateCapRequest(ctx, actor, g, bp, round, capRounds, capBlocking, churn)
+func (s *Service) finalizeCapHalt(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, round int64, total, fixed, rejected int, limit capLimit, capBlocking int, churn *prePRLoopChurnData) (held, notice string) {
+	reqRef := s.escalateCapRequest(ctx, actor, g, bp, round, limit, capBlocking, churn)
 	if bp.facts != nil {
 		bp.facts.capNoOpen = true
 		bp.facts.capBlocking = capBlocking
 		if bp.facts.holdOnly {
-			holdMsg := fmt.Sprintf("%s reached the %d-round pre-PR review failsafe cap with %s still standing, and its latest commit wasn't verified by a mark check; Waypoint did not open a pull request or start another review round.",
-				g.label(), capRounds, plural1(capBlocking, "critical or high finding"))
+			holdMsg := fmt.Sprintf("%s reached the %s with %s still standing, and its latest commit wasn't verified by a mark check; Waypoint did not open a pull request or start another review round.",
+				g.label(), limit, plural1(capBlocking, "critical or high finding"))
 			if reqRef != "" {
 				holdMsg += fmt.Sprintf(" Escalated to a person via request %s.", reqRef)
 			} else {
@@ -536,7 +571,7 @@ func (s *Service) finalizeCapHalt(ctx context.Context, actor *Actor, g *reviewGa
 		}
 		bp.facts.idleHeld()
 	}
-	msg := capHeldMessage(g.label(), bp.Branch, capRounds, capBlocking, reqRef, churn)
+	msg := capHeldMessage(g.label(), bp.Branch, limit, capBlocking, reqRef, churn)
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		now := s.nowMS()
 		res, err := t.ExecContext(ctx, `UPDATE work_log SET state = 'done',
@@ -567,8 +602,8 @@ func (s *Service) finalizeCapHalt(ctx context.Context, actor *Actor, g *reviewGa
 		s.log.WarnContext(ctx, "finalize pre-PR review failsafe cap halt", "round", round, "err", err)
 	}
 	if reqRef == "" {
-		return msg, fmt.Sprintf("Manual escalation required: %s reached the %d-round pre-PR review failsafe cap with %s standing and automatic human request creation failed.",
-			prchurn.CleanText(g.label()), capRounds, plural1(capBlocking, "critical or high finding"))
+		return msg, fmt.Sprintf("Manual escalation required: %s reached the %s with %s standing and automatic human request creation failed.",
+			prchurn.CleanText(g.label()), limit, plural1(capBlocking, "critical or high finding"))
 	}
 	return msg, ""
 }
@@ -576,10 +611,10 @@ func (s *Service) finalizeCapHalt(ctx context.Context, actor *Actor, g *reviewGa
 // capHeldMessage builds the clear held message returned by reviewAgain when
 // the emergency failsafe cap is hit with standing blocking defects (WP-2392).
 // Uses only fixed-vocabulary signal kind names (never untrusted paths or regexes).
-func capHeldMessage(label, branch string, capRounds, capBlocking int, reqRef string, churn *prePRLoopChurnData) string {
+func capHeldMessage(label, branch string, limit capLimit, capBlocking int, reqRef string, churn *prePRLoopChurnData) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s reached the %d-round pre-PR review failsafe cap with %s still standing. Branch %s remains pushed; Waypoint did not open an unarmed pull request.",
-		prchurn.CleanText(label), capRounds, plural1(capBlocking, "critical or high finding"), prchurn.CleanText(branch))
+	fmt.Fprintf(&b, "%s reached the %s with %s still standing. Branch %s remains pushed; Waypoint did not open an unarmed pull request.",
+		prchurn.CleanText(label), limit, plural1(capBlocking, "critical or high finding"), prchurn.CleanText(branch))
 	if reqRef != "" {
 		fmt.Fprintf(&b, " Escalated to a person via request %s.", reqRef)
 	} else {
@@ -590,6 +625,109 @@ func capHeldMessage(label, branch string, capRounds, capBlocking int, reqRef str
 			fmt.Fprintf(&b, " Loop signals: %s.", strings.Join(kinds, ", "))
 		}
 	}
-	b.WriteString(" Wait for human guidance, or fix the root cause on a new commit and run `wp ship --review --force`.")
+	if reqRef != "" {
+		b.WriteString(" Wait for their guidance, or fix the root cause on a new commit and run `wp ship --review --force`.")
+	} else {
+		b.WriteString(" No one was asked yet, so don't wait for an answer: tell a person, or fix the root cause on a new commit and run `wp ship --review --force`.")
+	}
 	return b.String()
+}
+
+// agentShip reports whether a ship is an agent's, which a review loop's cap
+// holds: a person may ship what they like by hand.
+func agentShip(actor *Actor) bool {
+	return actor != nil && (actor.Session != 0 || actor.SessionErr != "" || actor.AgentName() != "")
+}
+
+// capHold is why an agent's ship of branch can't open its pull request,
+// whatever the ship says of the review (--skip-review, or no runner to
+// review it): its review loop is at a failsafe cap with critical or high
+// findings standing (WP-2392). That is so when the cap was decided and no
+// clean review came since (branchReviewHold), or when the newest round is at
+// the cap and its findings were never decided, as when the first ship there
+// skips the review. Either way a person is asked, once a round. "" lets the
+// ship go on.
+func (s *Service) capHold(ctx context.Context, actor *Actor, p *Project, task, repo, branch string) (string, error) {
+	g := &reviewGate{key: task, branch: branch, taskPID: p.ID}
+	policy, err := s.againPolicyFor(ctx, actor.User.ID, p.ID, repo)
+	if err != nil {
+		return "", err
+	}
+	round, blocking, limit, err := s.undecidedCapRound(ctx, repo, branch, policy.cap)
+	if err != nil {
+		return "", err
+	}
+	if blocking == 0 {
+		if round, blocking, _, err = s.branchReviewHold(ctx, repo, branch, 0); err != nil || blocking == 0 {
+			return "", err
+		}
+		// The branch name is used again: its pull request from after the cap
+		// was merged by a person, findings and all.
+		var merged bool
+		var index int
+		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests p WHERE p.repo = w.repo AND p.head_ref = ? AND p.state = 'merged' AND p.created_at >= w.created_at),
+				coalesce((SELECT d.round_index FROM review_again_decisions d WHERE d.round_id = w.id), 0)
+			FROM (SELECT id, created_at, ? AS repo FROM work_log WHERE id = ?) w`, branch, repo, round).Scan(&merged, &index); err != nil || merged {
+			return "", err
+		}
+		limit = decidedCapLimit(index, policy.cap)
+	}
+	bp := roundBeforePR(ctx, s.db.R, round)
+	if bp == nil {
+		return "", nil
+	}
+	ref := s.escalateCapRequest(ctx, actor, g, *bp, round, limit, blocking, nil)
+	return capHeldMessage(g.label(), branch, limit, blocking, ref, nil), nil
+}
+
+// decidedCapLimit is the cap a round decided as AgainCap hit: it is the
+// checks' when the loop hadn't come to its last round.
+func decidedCapLimit(index, rounds int) capLimit {
+	if index < rounds {
+		return capLimit{n: maxRoundChecks, checks: true}
+	}
+	return capLimit{n: rounds}
+}
+
+// undecidedCapRound is the branch's newest review round when it ran to a
+// failsafe cap and no ship decided it yet, with how many critical or high
+// findings stand in it; blocking is 0 when there is nothing of the kind.
+func (s *Service) undecidedCapRound(ctx context.Context, repo, branch string, rounds int) (round int64, blocking int, limit capLimit, err error) {
+	var run int64
+	err = s.db.R.QueryRowContext(ctx, `SELECT w.id, coalesce(w.run_id, 0) FROM work_log w
+		WHERE w.kind = 'review' AND w.before_pr != '' AND json_valid(w.before_pr)
+			AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(?)
+			AND coalesce(json_extract(w.before_pr, '$.branch'), '') = ?
+		ORDER BY w.id DESC LIMIT 1`, repo, branch).Scan(&round, &run)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, limit, nil
+	}
+	if err != nil {
+		return 0, 0, limit, err
+	}
+	in, err := s.roundInOf(ctx, round)
+	if err != nil || in.Decisions > 0 || in.AuditID == 0 || !roundDecidable(in.State, in.Started) {
+		return 0, 0, limit, err
+	}
+	loop, err := s.againLoopOf(ctx, round, run)
+	if err != nil || loop == nil {
+		return 0, 0, limit, err
+	}
+	checks, err := s.allRoundCheckIDs(ctx, s.db.R, round, true)
+	if err != nil {
+		return 0, 0, limit, err
+	}
+	switch {
+	case len(loop.earlier)+1 >= rounds:
+		limit.n = rounds
+	case len(checks) >= maxRoundChecks:
+		limit = capLimit{n: maxRoundChecks, checks: true}
+	default:
+		return 0, 0, limit, nil
+	}
+	findings, err := s.againFindings(ctx, in.AuditID, checks...)
+	if err != nil {
+		return 0, 0, limit, err
+	}
+	return round, capBlockingCount(findings, in.AuditID, len(checks) == 0), limit, nil
 }

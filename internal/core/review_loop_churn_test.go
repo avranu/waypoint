@@ -172,7 +172,7 @@ func TestPrePRFailsafeCapIs25AndNeverOpensUnarmedPR(t *testing.T) {
 		}
 		// Also verify holdOnly returns an explicit failure notice when reqRef == "".
 		bpHold := beforePR{Branch: "wp-1-first", Repo: "acme/app", Project: e.p.Key, facts: &shipFacts{holdOnly: true}}
-		_, holdNotice := e.s.finalizeCapHalt(e.ctx, e.ag, &reviewGate{key: e.task.Key, issueID: e.task.ID, taskPID: e.p.ID}, bpHold, r, 1, 1, 0, reviewRoundsCap, 1, nil)
+		_, holdNotice := e.s.finalizeCapHalt(e.ctx, e.ag, &reviewGate{key: e.task.Key, issueID: e.task.ID, taskPID: e.p.ID}, bpHold, r, 1, 1, 0, capLimit{n: reviewRoundsCap}, 1, nil)
 		if !strings.Contains(holdNotice, "Automatic human escalation request could not be filed") {
 			t.Fatalf("expected holdOnly fallback notice when escalation fails, got: %q", holdNotice)
 		}
@@ -537,30 +537,42 @@ func TestPrePREarlyLoopDiagnosisAndCrossFamilyEscalation(t *testing.T) {
 			TriggerStakes:  []string{"high", "elevated"},
 			FirstRoundOnly: true,
 		}
-		esc4 := &beforePR{LoopEscalation: &prePRLoopEscalation{Tripped: true, EscalatedAtRound: 4}}
-		if !councilRunsForRound(mm, StakesHigh, 4, esc4) {
-			t.Fatal("expected council checkpoint to run on escalated round 4 for high stakes")
+		// at is the record of a loop's round, whose first escalated one was first.
+		at := func(round, first int) *beforePR {
+			return &beforePR{LoopEscalation: &prePRLoopEscalation{Tripped: true, EscalatedAtRound: round, FirstAtRound: first}}
 		}
-		if councilRunsForRound(mm, StakesHigh, 5, esc4) || councilRunsForRound(mm, StakesHigh, 6, esc4) || councilRunsForRound(mm, StakesHigh, 7, esc4) {
-			t.Fatal("expected intermediate escalated rounds 5..7 not to force full multi-model council")
+		for _, c := range []struct {
+			name         string
+			round, first int
+			want         bool
+		}{
+			{"first trip at 2", 2, 2, true},
+			{"first trip at 3", 3, 3, true},
+			{"first trip at 4", 4, 4, true},
+			{"first trip past 4", 5, 5, true},
+			{"round 3 after a trip at 2", 3, 2, false},
+			{"round 4 after a trip at 2", 4, 2, true},
+			{"round 4 after a trip at 3", 4, 3, true},
+			{"round 5 after a trip at 4", 5, 4, false},
+			{"round 6 after a trip at 4", 6, 4, false},
+			{"round 7 after a trip at 4", 7, 4, false},
+			{"round 8 after a trip at 4", 8, 4, true},
+			{"round 8 after a trip at 5", 8, 5, true},
+			{"round 9 after a trip at 2", 9, 2, false},
+		} {
+			// The run's own count is the loop's, and then is ahead of it, as
+			// when the run had an earlier loop: the loop's decides.
+			for _, runRound := range []int{c.round, c.round + 1, c.round + 3} {
+				if got := councilRunsForRound(mm, StakesHigh, runRound, at(c.round, c.first)); got != c.want {
+					t.Errorf("%s, round %d of its run: council = %v, want %v", c.name, runRound, got, c.want)
+				}
+			}
+			if councilRunsForRound(mm, StakesNormal, c.round, at(c.round, c.first)) {
+				t.Errorf("%s: council ran at stakes outside TriggerStakes", c.name)
+			}
 		}
-		if !councilRunsForRound(mm, StakesHigh, 8, esc4) {
-			t.Fatal("expected periodic council checkpoint to run on escalated round 8")
-		}
-		if councilRunsForRound(mm, StakesNormal, 4, esc4) {
-			t.Fatal("expected normal-stakes change outside TriggerStakes not to force full multi-model council")
-		}
-		// Early-round escalation (rounds 2 and 3) runs only when EscalatedAtRound matches (Audit #4594.16).
-		esc2 := &beforePR{LoopEscalation: &prePRLoopEscalation{Tripped: true, EscalatedAtRound: 2}}
-		if !councilRunsForRound(mm, StakesHigh, 2, esc2) {
-			t.Fatal("expected council checkpoint on matching early EscalatedAtRound=2")
-		}
-		if councilRunsForRound(mm, StakesHigh, 3, esc2) || councilRunsForRound(mm, StakesHigh, 4, esc2) {
-			t.Fatal("expected mismatched early rounds 3..4 not to re-run council for EscalatedAtRound=2")
-		}
-		esc3 := &beforePR{LoopEscalation: &prePRLoopEscalation{Tripped: true, EscalatedAtRound: 3}}
-		if councilRunsForRound(mm, StakesHigh, 2, esc3) || !councilRunsForRound(mm, StakesHigh, 3, esc3) || councilRunsForRound(mm, StakesHigh, 4, esc3) {
-			t.Fatal("expected early EscalatedAtRound=3 to match round 3 only within <=4")
+		if councilRunsForRound(mm, StakesHigh, 4, &beforePR{}) || councilRunsForRound(mm, StakesHigh, 4, nil) {
+			t.Error("council ran on a later round of a loop that wasn't escalated")
 		}
 	})
 
@@ -573,6 +585,283 @@ func TestPrePREarlyLoopDiagnosisAndCrossFamilyEscalation(t *testing.T) {
 		bp.clearShip()
 		if bp.LoopEscalation != nil {
 			t.Fatalf("expected clearShip to reset LoopEscalation, got %+v", bp.LoopEscalation)
+		}
+	})
+}
+
+// seedRounds puts n finished rounds before round r in its loop.
+func (e *loopEnv) seedRounds(r int64, n int) {
+	e.t.Helper()
+	for i := 1; i <= n; i++ {
+		e.exec(`INSERT INTO work_log(id, issue_id, kind, state, body, created_at, updated_at, run_id, before_pr)
+			SELECT ?, issue_id, 'review', 'done', '', created_at, updated_at, run_id, before_pr FROM work_log WHERE id = ?`, -i, r)
+	}
+}
+
+// capRequests counts what was asked of a person about a review loop's cap.
+func (e *loopEnv) capRequests() (n int) {
+	e.t.Helper()
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id LIKE ?`, reviewCapRequestKey+"%").Scan(&n); err != nil {
+		e.t.Fatal(err)
+	}
+	return n
+}
+
+// An agent's ship can't get past the failsafe cap by not asking for the
+// review: the round at the cap was never decided when its first ship skips
+// the review, so nothing else would hold it or its pull request (Audit
+// #4607.1). A person's ship opens what it likes.
+func TestCapHoldsShipsThatSkipTheReview(t *testing.T) {
+	atCap := func(t *testing.T) (*loopEnv, int64) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		r := e.review("Auth check bypassed on empty token")
+		e.mark(r, "fixed")
+		e.seedRounds(r, reviewRoundsCap-1)
+		return e, r
+	}
+	skip := func(in *OpenPRInput) { in.Reason = "The review has gone on long enough." }
+	held := func(t *testing.T, e *loopEnv, res *OpenPRResult, err error) {
+		t.Helper()
+		if err != nil || res.Pull != nil || len(e.g.created) != 0 || !strings.Contains(res.Held, "25-round pre-PR review failsafe cap") {
+			t.Fatalf("ship at the cap = %+v, %v (%d opened), want it held", res, err, len(e.g.created))
+		}
+		if res.HeldNeedsAgent {
+			t.Error("the hold waits on a person, not on the agent")
+		}
+		if n := e.capRequests(); n != 1 {
+			t.Errorf("%d requests ask a person about the cap, want 1", n)
+		}
+	}
+	t.Run("the first ship at the cap, and the next", func(t *testing.T) {
+		e, _ := atCap(t)
+		res, err := e.ship(e.task.Key, ShipSkip, skip)
+		held(t, e, res, err)
+		res, err = e.ship(e.task.Key, ShipSkip, skip)
+		held(t, e, res, err)
+	})
+	t.Run("a round short of the cap", func(t *testing.T) {
+		e, _ := atCap(t)
+		e.exec(`DELETE FROM work_log WHERE id = -1`)
+		if res, err := e.ship(e.task.Key, ShipSkip, skip); err != nil || res.Pull == nil {
+			t.Fatalf("ship = %+v, %v, want it opened", res, err)
+		}
+	})
+	t.Run("only low findings at the cap", func(t *testing.T) {
+		e, r := atCap(t)
+		_, au := e.roundAuditRow(r)
+		e.exec(`UPDATE code_audit_findings SET severity = 'low' WHERE audit_id = ?`, au.ID)
+		if res, err := e.ship(e.task.Key, ShipSkip, skip); err != nil || res.Pull == nil || e.capRequests() != 0 {
+			t.Fatalf("ship = %+v, %v, %d requests, want it opened and nobody asked", res, err, e.capRequests())
+		}
+	})
+	t.Run("reviews turned off meanwhile", func(t *testing.T) {
+		e, _ := atCap(t)
+		if _, err := e.s.SetAutopilot(e.ctx, e.admin, e.p.Key, AutopilotSettingInput{Merge: true, Limits: AutopilotLimits{Review: ptrOf(false)}}); err != nil {
+			t.Fatal(err)
+		}
+		res, err := e.ship(e.task.Key, ShipAuto)
+		held(t, e, res, err)
+	})
+	t.Run("a person's ship", func(t *testing.T) {
+		e, _ := atCap(t)
+		res, err := e.s.OpenPullRequest(e.ctx, e.admin, OpenPRInput{Project: e.p.Key, Repo: "acme/app", Head: "wp-1-first", Title: "First", Issue: e.task.Key, For: e.task.Key,
+			Ready: true, Review: ShipSkip, Reason: "I read it.", HeadSHA: shippedHead, HeadTime: shippedHeadTime})
+		if err != nil || res.Pull == nil {
+			t.Fatalf("person's ship = %+v, %v, want it opened", res, err)
+		}
+	})
+	t.Run("the branch's later pull request was merged", func(t *testing.T) {
+		e, r := atCap(t)
+		if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Pull != nil {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		if arm, _, _, _, _ := e.decision(r); arm != AgainCap {
+			t.Fatalf("arm = %q", arm)
+		}
+		res, err := e.ship(e.task.Key, ShipSkip, skip)
+		held(t, e, res, err)
+		_, au := e.roundAuditRow(r)
+		now := e.clockNow().UnixMilli()
+		e.exec(`INSERT INTO pull_requests(forge_id, repo, number, title, url, state, head_ref, base_ref, head_sha, created_at, updated_at)
+			SELECT forge_id, 'acme/app', 404, 'By hand', 'https://git.example/acme/app/pull/404', 'merged', 'wp-1-first', 'main', ?, ?, ? FROM code_audits WHERE id = ?`, shippedHead, now, now, au.ID)
+		if res, err := e.ship(e.task.Key, ShipSkip, skip); err != nil || res.Pull == nil {
+			t.Fatalf("ship after the merge = %+v, %v, want it opened", res, err)
+		}
+	})
+}
+
+// The cap on checks of one round's marks holds as the round cap does: the
+// last fix of a high finding is one nothing will check (Audit #4593.5). With
+// only low ones the pull request still opens, unarmed (uncheckedPostCheckPR).
+func TestCheckCapHoldsStandingBlockingFindings(t *testing.T) {
+	for _, decided := range []bool{false, true} {
+		t.Run(fmt.Sprintf("decided before=%v", decided), func(t *testing.T) {
+			e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+			r, _, auditID := e.sonnetWinsRound(lineageSHA1, "high", "Auth bypass")
+			e.exec(`UPDATE code_audit_findings SET state = 'fixed' WHERE audit_id = ?`, auditID)
+			for c := 1; c <= maxRoundChecks; c++ {
+				res, err := e.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, base, to_sha, title, instructions, models, model, status, purpose, request_key, created_at, finished_at)
+					SELECT project_id, forge_id, owner_id, repo, target, ref, base, ?, 'Check', instructions, models, model, 'done', ?, ?, created_at, finished_at FROM code_audits WHERE id = ?`,
+					fmt.Sprintf("%040d", c), AuditCheck, fmt.Sprintf(checkAuditKey, r)+fmt.Sprintf(":%d", c), auditID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				id, _ := res.LastInsertId()
+				e.exec(`INSERT INTO code_audit_findings(audit_id, ordinal, path, line, severity, title, problem, state) VALUES (?, 1, 'internal/a.go', 1, 'high', ?, 'Still open', 'fixed')`,
+					id, fmt.Sprintf("[%d.1] Fix %d incomplete", auditID, c))
+			}
+			if decided {
+				e.exec(`INSERT INTO review_again_decisions(round_id, audit_id, issue_id, project_id, round_index, arm, findings, fixed, rejected, created_at)
+					VALUES (?, ?, ?, ?, 1, ?, 1, 1, 0, ?)`, r, auditID, e.task.ID, e.p.ID, AgainEnough, e.s.nowMS())
+			}
+			e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+			e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+			e.setClock(e.clockNow().Add(time.Minute))
+			for try := 1; try <= 2; try++ {
+				res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) { in.HeadSHA, in.HeadTime = lineageSHA2, e.clockNow().Unix() })
+				if err != nil || res.Pull != nil || len(e.g.created) != 0 || !strings.Contains(res.Held, "25-check failsafe cap") {
+					t.Fatalf("ship %d past the last check = %+v, %v, want it held at the check cap", try, res, err)
+				}
+			}
+			if arm, index, _, _, next := e.decision(r); arm != AgainCap || index != 1 || next != 0 {
+				t.Errorf("decision = %s at round %d, next %d; want %s at 1, none", arm, index, next, AgainCap)
+			}
+			if bp := roundBeforePR(e.ctx, e.s.db.R, r); bp == nil || bp.CapBlocking == 0 {
+				t.Errorf("no blocking findings recorded: %+v", bp)
+			}
+			if n := e.capRequests(); n != 1 {
+				t.Errorf("%d requests ask a person, want 1", n)
+			}
+		})
+	}
+}
+
+// A hold that could ask no one doesn't tell the agent to wait for an answer.
+func TestCapHeldMessageWithoutARequest(t *testing.T) {
+	asked := capHeldMessage("WP-1", "b", capLimit{n: 25}, 1, "R-7", nil)
+	if !strings.Contains(asked, "R-7") || !strings.Contains(asked, "Wait for their guidance") {
+		t.Errorf("asked: %q", asked)
+	}
+	alone := capHeldMessage("WP-1", "b", capLimit{n: 25}, 1, "", nil)
+	if strings.Contains(alone, "Wait for their guidance") || !strings.Contains(alone, "No one was asked yet") {
+		t.Errorf("not asked: %q", alone)
+	}
+}
+
+// What the next round's reviewer is told and which model it is must be what
+// happens.
+func TestLoopEscalationSaysWhatRan(t *testing.T) {
+	// trip runs a round whose ship schedules an escalated one, and returns
+	// that round's record.
+	trip := func(t *testing.T, e *loopEnv, titles ...string) *beforePR {
+		t.Helper()
+		r := e.review(titles...)
+		marks := make([]string, len(titles))
+		for i := range marks {
+			marks[i] = "fixed"
+		}
+		e.mark(r, marks...)
+		e.seedRounds(r, 3)
+		if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Pull != nil {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		_, _, _, _, next := e.decision(r)
+		bp := roundBeforePR(e.ctx, e.s.db.R, next)
+		if next == 0 || bp == nil || bp.LoopEscalation == nil || !bp.LoopEscalation.Tripped {
+			t.Fatalf("round %d wasn't escalated: %+v", next, bp)
+		}
+		return bp
+	}
+
+	t.Run("a reviewer the person named isn't rotated", func(t *testing.T) {
+		for _, c := range []struct {
+			model   string
+			rotates bool
+		}{{ReviewModelAuto, true}, {ReviewModelSession, false}} {
+			e := newLoopEnv(t, map[string]string{"": "serious", "fixes": "complete"})
+			taskGateway(t, e.s)
+			r := e.review("Unclosed transaction on retry path")
+			e.mark(r, "fixed")
+			e.seedRounds(r, 3)
+			if _, err := e.s.SetAutopilot(e.ctx, e.admin, e.p.Key, AutopilotSettingInput{Merge: true,
+				Limits: AutopilotLimits{Review: ptrOf(true), SpacingMinutes: ptrOf(120), ReviewModel: ptrOf(c.model)}}); err != nil {
+				t.Fatal(err)
+			}
+			if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Pull != nil {
+				t.Fatalf("%s: ship = %+v, %v", c.model, res, err)
+			}
+			_, _, _, _, next := e.decision(r)
+			bp := roundBeforePR(e.ctx, e.s.db.R, next)
+			if bp == nil || bp.LoopEscalation == nil {
+				t.Fatalf("%s: round not escalated: %+v", c.model, bp)
+			}
+			if got := bp.LoopEscalation.TargetFamily != ""; got != c.rotates {
+				t.Errorf("%s: target family %q, want one: %v", c.model, bp.LoopEscalation.TargetFamily, c.rotates)
+			}
+		}
+	})
+
+	t.Run("the first escalated round is carried on", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "serious", "fixes": "complete"})
+		bp := trip(t, e, "Unclosed transaction on retry path")
+		if bp.LoopEscalation.EscalatedAtRound != 5 || bp.LoopEscalation.FirstAtRound != 5 {
+			t.Errorf("first trip: %+v, want round 5, first 5", bp.LoopEscalation)
+		}
+		e = newLoopEnv(t, map[string]string{"": "serious", "fixes": "complete"})
+		r := e.review("Unclosed transaction on retry path")
+		e.mark(r, "fixed")
+		e.seedRounds(r, 3)
+		e.exec(`UPDATE work_log SET before_pr = json_set(before_pr, '$.loop_escalation', json('{"tripped":true,"escalated_at_round":2,"first_at_round":2}')) WHERE id = -2`)
+		if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Pull != nil {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		_, _, _, _, next := e.decision(r)
+		if bp := roundBeforePR(e.ctx, e.s.db.R, next); bp == nil || bp.LoopEscalation == nil || bp.LoopEscalation.EscalatedAtRound != 5 || bp.LoopEscalation.FirstAtRound != 2 {
+			t.Errorf("later trip: %+v, want round 5, first 2", bp)
+		}
+	})
+
+	t.Run("a restarted round isn't counted", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "serious", "fixes": "complete"})
+		r := e.review("Unclosed transaction on retry path")
+		_, au := e.roundAuditRow(r)
+		e.seedRounds(r, 2)
+		// Both earlier rounds have an audit; one was restarted, so r is the
+		// loop's second round and the one after it the third.
+		e.exec(`UPDATE work_log SET audit_id = ? WHERE id IN (-1, -2)`, au.ID)
+		e.exec(`UPDATE work_log SET state = ?, reason = ? WHERE id = -2`, RoundInterrupted, roundRestarted)
+		churn, err := e.s.loadPrePRLoopChurn(e.ctx, r, e.round(r).runID.Int64, true, nil, 0)
+		if err != nil || churn == nil || churn.roundIndex != 2 {
+			t.Fatalf("churn = %+v, %v, want round 2", churn, err)
+		}
+	})
+
+	t.Run("no rotation to the author's or the last reviewer's family", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "serious", "fixes": "complete"})
+		taskGateway(t, e.s)
+		fams := []string{"grok", "claude"}
+		if _, err := e.s.SavePipeline(e.ctx, e.admin, e.p.Key, "", pipeline.SaveOverrideInput{
+			Overrides: pipeline.ConfigOverride{MultiModel: &pipeline.MultiModelOverride{Families: &fams}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		fam, runnable, hint := e.s.selectCrossFamilyEscalation(e.ctx, e.admin.User.ID, e.p.ID, "acme/app", "claude-sonnet-5-5", []string{"gemini", "grok"}, claudeGate{})
+		if fam != "" || runnable || strings.Contains(hint, "rotated") {
+			t.Errorf("rotates to %q (runnable %v): %q, want none", fam, runnable, hint)
+		}
+	})
+
+	t.Run("the prompt goes by the audit that ran", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "serious", "fixes": "complete"})
+		r := e.review("Unclosed transaction on retry path")
+		for _, c := range []struct {
+			ran, planned string
+			want         bool
+		}{{"", "gemini", false}, {"grok", "gemini", false}, {"gemini", "", false}, {"gemini", "gemini", true}} {
+			e.exec(`UPDATE code_audits SET target_family = ? WHERE request_key = ?`, c.ran, fmt.Sprintf(reviewAuditKey, r))
+			if got := e.s.reviewerRotated(e.ctx, r, c.planned); got != c.want {
+				t.Errorf("ran %q, planned %q: rotated = %v, want %v", c.ran, c.planned, got, c.want)
+			}
 		}
 	})
 }

@@ -282,24 +282,17 @@ func (s *Service) councilPrimarySettings(ctx context.Context, st *stepRow, revie
 // councilRunsForRound reports whether a multi-model council should run for a
 // review round at stakes tier and 1-based roundIdx. Beyond normal
 // MultiModelConfig.ShouldRunMultiModel, an escalated pre-PR loop (WP-2392)
-// triggers periodic cross-family council checkpoints (on an early churn trip
-// at round <= 4, or every 4th round starting at round 4: 4, 8, 12, ...) when
-// multi-model is enabled for this stakes tier, avoiding runaway multi-family
-// spend on every single intermediate round.
+// triggers periodic cross-family council checkpoints (its first escalated
+// round, then rounds 4, 8, 12, ... of the loop) when multi-model is enabled
+// for this stakes tier, avoiding runaway multi-family spend on every single
+// intermediate round. roundIdx counts the run's rounds; the checkpoints go by
+// the loop's own (councilCheckpoint), which differs once a run has had
+// another loop before this one.
 func councilRunsForRound(mm pipeline.MultiModelConfig, tier string, roundIdx int, b *beforePR) bool {
 	if mm.ShouldRunMultiModel(tier, roundIdx) {
 		return true
 	}
-	if b == nil || b.LoopEscalation == nil || !b.LoopEscalation.Tripped {
-		return false
-	}
-	if !mm.ShouldRunMultiModel(tier, 1) {
-		return false
-	}
-	if roundIdx <= prePRLoopDiagnosisRound {
-		return b.LoopEscalation.EscalatedAtRound == roundIdx
-	}
-	return (roundIdx-prePRLoopDiagnosisRound)%prePRCouncilCheckpointEvery == 0
+	return b != nil && mm.ShouldRunMultiModel(tier, 1) && b.LoopEscalation.councilCheckpoint(roundIdx)
 }
 
 // ensureCouncilSiblings launches missing multi-model council sibling audits for

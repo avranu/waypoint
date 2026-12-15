@@ -193,12 +193,11 @@ func TestWP2121InterruptedRoundPreservesLedgerWithoutInflatingLoop(t *testing.T)
 	}
 }
 
-// WP-2121: at reviewRoundsCap (round 10), reviewAgain must NEVER skip
-// checkMarks, and when critical/high defects still stand it must open the PR
-// UNARMED with findings carried to the PR gate and notify a person. When zero
-// blocking defects stand at round 10, it opens and arms normally.
+// WP-2121: at reviewRoundsCap, reviewAgain must NEVER skip checkMarks. When
+// critical/high defects still stand it opens no pull request and asks a person
+// (WP-2392); when none do, it opens and arms normally.
 func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T) {
-	t.Run("blocking high finding at cap checks marks and opens unarmed", func(t *testing.T) {
+	t.Run("blocking high finding at cap checks marks and opens nothing for an agent", func(t *testing.T) {
 		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 		r10, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Critical data race in commit")
 		// Seed 9 earlier completed rounds so r10 is index == reviewRoundsCap.
@@ -259,15 +258,18 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 		if resRetryNoPR.Pull != nil || !strings.Contains(resRetryNoPR.Held, "did not open an unarmed pull request") {
 			t.Fatalf("retry wp ship at cap leaked PR: %+v", resRetryNoPR)
 		}
-		// Even if a PR is subsequently opened by hand (ShipSkip), downstream
+		// Nor may the agent skip the review to get past it.
+		skip := OpenPRInput{Project: e.p.Key, Repo: "acme/app", Head: "wp-1-first", Title: "First", Issue: e.task.Key, For: e.task.Key, Ready: true,
+			Review: ShipSkip, Reason: "open manually after human review", HeadSHA: lineageSHA2, HeadTime: e.clockNow().Unix()}
+		agentSkip, err := e.s.OpenPullRequest(e.ctx, e.ag, skip)
+		if err != nil || agentSkip.Pull != nil || !strings.Contains(agentSkip.Held, "did not open an unarmed pull request") {
+			t.Fatalf("agent's --skip-review at the cap = %+v, %v, want it held", agentSkip, err)
+		}
+		// Even if a person then opens the PR by hand, downstream
 		// branchUnarmedBlock / MergePR / armByLabel fail-closed guards still hold.
-		resSkip, err := e.ship(e.task.Key, ShipSkip, func(in *OpenPRInput) {
-			in.Reason = "open manually after human review"
-			in.HeadSHA = lineageSHA2
-			in.HeadTime = e.clockNow().Unix()
-		})
+		resSkip, err := e.s.OpenPullRequest(e.ctx, e.admin, skip)
 		if err != nil || resSkip.Pull == nil {
-			t.Fatalf("manual ShipSkip open = %+v, %v", resSkip, err)
+			t.Fatalf("person's ShipSkip open = %+v, %v", resSkip, err)
 		}
 		prID := resSkip.Pull.ID
 		var armedAt *int64
@@ -809,6 +811,28 @@ func TestWP2121HoldOnlyCapDoesNotClaimOpenedOrSchedulePastCap(t *testing.T) {
 	}
 	if goodNotice == 0 {
 		t.Fatal("expected accurate cap-without-PR notification")
+	}
+	// The halt is final: the round is over, its ship stopped so the server
+	// doesn't try it again, and one request asks a person, however often the
+	// settled rounds are looked at.
+	for range 3 {
+		e.setClock(e.clockNow().Add(10 * time.Minute))
+		e.s.shipSettledRounds(e.ctx)
+		e.s.Wait()
+	}
+	if rd := e.round(r1); rd.state != RoundDone {
+		t.Errorf("holdOnly cap left the round %q, want %q", rd.state, RoundDone)
+	}
+	if bp := roundBeforePR(e.ctx, e.s.db.R, r1); bp == nil || bp.ShipStop == "" {
+		t.Errorf("holdOnly cap left no ship_stop: %+v", bp)
+	}
+	var reqs, notices int
+	if err := e.s.db.R.QueryRow(`SELECT (SELECT count(*) FROM requests WHERE tool_use_id LIKE ?),
+		(SELECT count(*) FROM notifications WHERE body LIKE '%did not open a pull request or start another review round%')`, reviewCapRequestKey+"%").Scan(&reqs, &notices); err != nil {
+		t.Fatal(err)
+	}
+	if reqs != 1 || notices != goodNotice {
+		t.Errorf("holdOnly cap asked %d times and noticed %d (first pass %d), want one request and no more notices", reqs, notices, goodNotice)
 	}
 }
 

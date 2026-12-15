@@ -353,6 +353,14 @@ func (g *reviewGate) label() string {
 	return g.branch
 }
 
+// userID is the person whose session the gate is for, 0 with no session.
+func (g *reviewGate) userID() int64 {
+	if g.x == nil {
+		return 0
+	}
+	return g.x.userID
+}
+
 // gateFor finds the run a ship's review belongs to. The gate holds only
 // what autopilot can see through: an agent session of the person's (not a
 // task session) with reviews on in its project, a runner on its
@@ -681,7 +689,40 @@ func (s *Service) ReviewsFirst(ctx context.Context, actor *Actor, task string) b
 // is what to tell the agent, the branch pushed and no pull request opened.
 // notice goes before either: what happened that the intent didn't say, and
 // how to get the other thing.
+//
+// An agent's ship opens nothing while the branch's review loop stands at a
+// failsafe cap with critical or high findings (capHold): asked before a skip,
+// which would end the round, and after the rest, for a ship that goes on
+// because nothing here can review it.
 func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in OpenPRInput, repo, head, base string, existingPR int64) (open bool, held, notice string, err error) {
+	capped := func() (bool, error) {
+		if existingPR != 0 || in.byWaypoint || !agentShip(actor) || actor.User == nil {
+			return false, nil
+		}
+		msg, err := s.capHold(ctx, actor, p, kernel.FirstNonEmpty(in.For, in.Issue), repo, head)
+		if err != nil || msg == "" {
+			return false, err
+		}
+		open, held = false, msg
+		in.facts.idleHeld()
+		return true, nil
+	}
+	if in.Review == ShipSkip && strings.TrimSpace(in.Reason) != "" {
+		if stop, err := capped(); err != nil || stop {
+			return false, held, "", err
+		}
+	}
+	if open, held, notice, err = s.reviewFirstIntent(ctx, actor, p, in, repo, head, base, existingPR); err != nil || !open {
+		return open, held, notice, err
+	}
+	if stop, err := capped(); err != nil || stop {
+		return false, held, "", err
+	}
+	return open, held, notice, nil
+}
+
+// reviewFirstIntent is reviewFirst without the cap's hold.
+func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Project, in OpenPRInput, repo, head, base string, existingPR int64) (open bool, held, notice string, err error) {
 	existing := existingPR != 0
 	intent := kernel.FirstNonEmpty(in.Review, ShipAuto)
 	if intent == ShipPR {
