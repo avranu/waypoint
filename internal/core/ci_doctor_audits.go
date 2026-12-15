@@ -117,7 +117,7 @@ func (s *Service) doctorStrandedAudits(ctx context.Context, actor *Actor, now ti
 		  (SELECT count(*) FROM code_audit_findings f WHERE f.audit_id = a.id AND `+findingToDoSQL+`),
 		  (SELECT count(*) FROM code_audit_findings f WHERE f.audit_id = a.id)
 		FROM code_audits a
-		WHERE a.status = ?
+		WHERE a.status = 'done'
 		  AND a.requeued_as IS NULL
 		  AND a.pr_id IS NULL
 		  AND a.purpose NOT IN (?, ?)
@@ -126,7 +126,7 @@ func (s *Service) doctorStrandedAudits(ctx context.Context, actor *Actor, now ti
 		  AND coalesce(a.finished_at, a.created_at) <= ?
 		  AND EXISTS (SELECT 1 FROM code_audit_findings f WHERE f.audit_id = a.id AND `+findingToDoSQL+`)
 		ORDER BY a.id`,
-		AuditDone, AuditFootprint, AuditObjective, AuditReview, AuditCheck, AuditStageReview, sinceMS, cutoffMS)
+		AuditFootprint, AuditObjective, AuditReview, AuditCheck, AuditStageReview, sinceMS, cutoffMS)
 	if err != nil {
 		return nil, err
 	}
@@ -529,33 +529,47 @@ func (s *Service) strandedAuditSuperseded(ctx context.Context, a strandedAuditRo
 	}
 
 	if branch != "" {
-		rows, err := s.db.R.QueryContext(ctx, `SELECT n.request_key, n.purpose FROM code_audits n
-			LEFT JOIN pull_requests pr ON pr.id = n.pr_id
-			WHERE n.id > ? AND n.forge_id = ? AND n.repo = ? COLLATE NOCASE
-			  AND n.status IN (?, ?, ?) AND n.purpose NOT IN (?, ?)
-			  AND ((n.target = 'branch' AND n.ref = ?) OR (n.target = 'pr' AND pr.head_ref = ?))`,
-			a.id, a.forgeID, a.repo, AuditQueued, AuditRunning, AuditDone, AuditFootprint, AuditObjective, branch, branch)
-		if err != nil {
-			return false, err
-		}
-		sup := false
-		for rows.Next() {
-			var rk, purp string
-			if err := rows.Scan(&rk, &purp); err != nil {
-				_ = rows.Close()
+		checkSuperseded := func(query string, args ...any) (bool, error) {
+			rows, err := s.db.R.QueryContext(ctx, query, args...)
+			if err != nil {
 				return false, err
 			}
-			if !isSameRoundSibling(rk, purp) {
-				sup = true
-				break
+			sup := false
+			for rows.Next() {
+				var rk, purp string
+				if err := rows.Scan(&rk, &purp); err != nil {
+					_ = rows.Close()
+					return false, err
+				}
+				if !isSameRoundSibling(rk, purp) {
+					sup = true
+					break
+				}
 			}
+			rerr := rows.Err()
+			_ = rows.Close()
+			if rerr != nil {
+				return false, rerr
+			}
+			return sup, nil
 		}
-		rerr := rows.Err()
-		_ = rows.Close()
-		if rerr != nil {
-			return false, rerr
+		if sup, err := checkSuperseded(`SELECT n.request_key, n.purpose FROM code_audits n
+			WHERE n.target = 'branch' AND n.forge_id = ? AND n.repo = ? COLLATE NOCASE AND n.ref = ? AND n.id > ?
+			  AND n.status IN (?, ?, ?) AND n.purpose NOT IN (?, ?)`,
+			a.forgeID, a.repo, branch, a.id, AuditQueued, AuditRunning, AuditDone, AuditFootprint, AuditObjective); err != nil {
+			return false, err
+		} else if sup {
+			return true, nil
 		}
-		if sup {
+		if sup, err := checkSuperseded(`SELECT n.request_key, n.purpose FROM pull_requests pr
+			JOIN code_audits n ON n.pr_id = pr.id
+			WHERE pr.forge_id = ? AND pr.repo = ? COLLATE NOCASE AND pr.head_ref = ?
+			  AND n.id > ? AND n.target = 'pr'
+			  AND n.forge_id = ? AND n.repo = ? COLLATE NOCASE
+			  AND n.status IN (?, ?, ?) AND n.purpose NOT IN (?, ?)`,
+			a.forgeID, a.repo, branch, a.id, a.forgeID, a.repo, AuditQueued, AuditRunning, AuditDone, AuditFootprint, AuditObjective); err != nil {
+			return false, err
+		} else if sup {
 			return true, nil
 		}
 	}
@@ -647,9 +661,12 @@ func (s *Service) strandedAuditSessionIdle(ctx context.Context, a strandedAuditR
 	}
 	if issueID != 0 {
 		live, err := s.strandedAuditLiveSession(ctx, `SELECT x.id, x.last_seen_at FROM agent_sessions x
-			WHERE x.ended_at IS NULL AND x.state != ?
-			  AND (x.issue_id = ? OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = x.id AND r.issue_id = ? AND r.ended_at IS NULL))`, now,
-			SessionEnded, issueID, issueID)
+			WHERE x.ended_at IS NULL AND x.state != ? AND x.issue_id = ?
+			UNION
+			SELECT x.id, x.last_seen_at FROM agent_runs r
+			JOIN agent_sessions x ON x.id = r.session_id
+			WHERE r.issue_id = ? AND r.ended_at IS NULL AND x.ended_at IS NULL AND x.state != ?`, now,
+			SessionEnded, issueID, issueID, SessionEnded)
 		if err != nil {
 			return time.Time{}, false, "", err
 		}
