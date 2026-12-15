@@ -89,6 +89,41 @@ func TestTrailingQuestion(t *testing.T) {
 		{"decide then status with already", "Decide between A and B. I already prototyped both.", "Decide between A and B."},
 		{"reply with", "Ready to deploy.\n\nReply with the target environment.", "Reply with the target environment."},
 		{"say the word", "I verified it locally. Say the word and I'll roll it to staging.", "Say the word and I'll roll it to staging."},
+
+		// Status-only waiting recaps (WP-2459: WP:R-674) ask no new question.
+		{"waiting unchanged recap", "The WP-2396 worker is still running. The items waiting on you are unchanged: the guard is still off, and R-672, R-671, R-670 and R-669 are open.", ""},
+		{"waiting same recap", "Nothing else changed, and the items waiting on you are the same as in my earlier summary.", ""},
+		{"no new waiting", "Build passed. No new items are waiting on you.", ""},
+		{"waiting head unchanged", "Waiting on you: unchanged from earlier.", ""},
+		{"bold waiting head unchanged", "**Waiting on you:** unchanged from earlier.", ""},
+		{"open questions none", "Open questions: none.", ""},
+		{"waiting has not changed", "What's waiting on you hasn't changed.", ""},
+		// A genuine question after or alongside a status recap still files.
+		{"unchanged then question", "The items waiting on you are unchanged. Should I start WP-2400?", "Should I start WP-2400?"},
+		{"unchanged with decision phrase", "The items waiting on you are unchanged, but let me know whether to release v2.", "The items waiting on you are unchanged, but let me know whether to release v2."},
+		{"no new waiting, short", "Build passed. No new items waiting on you.", ""},
+		{"no changes to what waits", "Build passed. No changes to what's waiting on you.", ""},
+		// What only looks like a recap still asks (audits 4700.3, 4709.2).
+		{"no changes, then an ask", "No changes to the plan; still waiting on your approval to merge.", "No changes to the plan; still waiting on your approval to merge."},
+		{"no new, then an ask", "No new test failures, waiting on your call.", "No new test failures, waiting on your call."},
+		{"ask, then nothing else", "Still waiting on you to pick a region; nothing else is blocked.", "Still waiting on you to pick a region; nothing else is blocked."},
+		{"ask, then none of the others", "Still waiting on you to approve the deploy, none of the others matter.", "Still waiting on you to approve the deploy, none of the others matter."},
+		{"none of", "Waiting on you: none of the replicas can go without your approval.", "Waiting on you: none of the replicas can go without your approval."},
+		{"unchanged, then an imperative", "The items waiting on you are unchanged; approve the v2 deploy.", "The items waiting on you are unchanged; approve the v2 deploy."},
+		{"unchanged, but one more", "The items waiting on you are unchanged, but the deploy needs your approval too.", "The items waiting on you are unchanged, but the deploy needs your approval too."},
+		{"head unchanged, then an ask", "Waiting on you: same as before, and waiting on your call for v2.", "Waiting on you: same as before, and waiting on your call for v2."},
+		{"question, then unchanged", "Should I start WP-2400? The items waiting on you are unchanged.", "Should I start WP-2400?"},
+		// Real asks that mention "nothing"/"none"/"no changes" in another clause must NOT be suppressed (Audit 4700.3).
+		{"waiting with second-clause none", "Still waiting on you to approve the deploy; none of the others matter.", "Still waiting on you to approve the deploy; none of the others matter."},
+		{"no changes then waiting", "No changes to the repo; still waiting on your decision.", "No changes to the repo; still waiting on your decision."},
+		// Shared header vocabulary covers plural "Open questions:" too (Audit 4700.14).
+		{"open questions plural header", "Open questions: which database backend to ship.", "Open questions: which database backend to ship."},
+		// "None" and its kin answer a heading only as whole words (c10406).
+		{"none is the start of a word", "Waiting on you: Name the tab.", "Waiting on you: Name the tab."},
+		{"none starts nonexistent", "Waiting on you: nonexistent token in prod, please rotate it.", "Waiting on you: nonexistent token in prod, please rotate it."},
+		{"n/a starts a name", "Decision needed: NAS or cloud storage.", "Decision needed: NAS or cloud storage."},
+		{"nothing under the heading", "All green.\n\nOpen questions:\n- None.", ""},
+		{"one thing under the heading", "All green.\n\nOpen questions:\n- None from the review.\n- Which region to ship first.", "Open questions: Which region to ship first."},
 	}
 	for _, c := range cases {
 		got, ok := trailingQuestion(c.msg)

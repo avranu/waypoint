@@ -1010,6 +1010,5 @@ func (s *Service) quotaDeltaInInterval(ctx context.Context, uid, startMS, endMS 
 }
 
 func isClaudeModel(model string) bool {
-	m := strings.ToLower(model)
-	return strings.Contains(m, "claude") || strings.Contains(m, "sonnet") || strings.Contains(m, "opus") || strings.Contains(m, "haiku") || strings.Contains(m, "fable")
+	return modelFamilyOf(model) == "claude"
 }

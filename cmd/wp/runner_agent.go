@@ -316,7 +316,16 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	}()
 	started := time.Now()
 	var jobDrv *cliDriver
-	defer func() { o = p.keepTranscripts(ctx, run, in, work, started, jobDrv, o) }()
+	defer func() {
+		if handedOff {
+			return
+		}
+		var helperIDs []string
+		if hx != nil {
+			helperIDs = hx.sessions()
+		}
+		o = p.keepTranscripts(ctx, run, in, work, started, jobDrv, o, helperIDs...)
+	}()
 	if _, err := p.git(ctx, bare, "worktree", "add", "--detach", "--quiet", work, baseSHA); err != nil {
 		return p.agentError(ctx, run, "%v", err)
 	}

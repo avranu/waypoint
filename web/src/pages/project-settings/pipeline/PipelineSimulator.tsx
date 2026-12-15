@@ -80,7 +80,7 @@ export function PipelineSimulator({ projectKey, repo, scopeVersion, overrides, i
   const parsedRound = (raw: string): number => {
     const n = parseInt(raw, 10)
     if (!Number.isFinite(n)) return 1
-    return Math.max(1, Math.min(20, n))
+    return Math.max(1, Math.min(50, n))
   }
 
   const runSimulation = (opts?: {
@@ -247,7 +247,7 @@ export function PipelineSimulator({ projectKey, repo, scopeVersion, overrides, i
                   id="sim-round"
                   type="number"
                   min={1}
-                  max={20}
+                  max={50}
                   aria-label="Simulated review round"
                   value={roundText}
                   onChange={(e) => setRoundText(e.target.value)}
