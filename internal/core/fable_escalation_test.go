@@ -361,10 +361,10 @@ func TestFableRefusesAnAudit(t *testing.T) {
 }
 
 // Answers out of form count against the cap whichever model gave them, so a
-// raised audit ends as any other does.
+// raised audit, here one asked for by its full model id, ends as any other does.
 func TestFableEscalationKeepsTheUnreadableCap(t *testing.T) {
 	a := newFableAuditEnv(t)
-	id := a.fableAudit("feat", trustedAuditBar, "", AgentModel{CLI: "claude", Model: "sonnet"})
+	id := a.fableAudit("feat", trustedAuditBar, "", AgentModel{CLI: "claude", Model: "claude-sonnet-5-5"})
 	for i := range 6 {
 		w := a.rpoll(a.admin, a.box)
 		if w.Job == nil {
@@ -373,7 +373,7 @@ func TestFableEscalationKeepsTheUnreadableCap(t *testing.T) {
 			}
 			break
 		}
-		wantModel(t, "audit", agentJobOf(t, w.Job), tempFableModel, "sonnet")
+		wantModel(t, "audit", agentJobOf(t, w.Job), tempFableModel, "claude-sonnet-5-5")
 		a.finish(w.Job.ID, "done", map[string]any{"answer": "Looks fine to me."}, "")
 		a.work()
 	}
