@@ -726,24 +726,7 @@ func (s *Service) planFromFindings(ctx context.Context, review *roundRow, a *Cod
 				s.log.WarnContext(ctx, "pre-PR loop churn read; the round's prompt has no loop diagnosis", "round", review.id, "err", cerr)
 			}
 			if cerr == nil && churn != nil && churn.report.Tripped {
-				var authorModel string
-				var userID int64
-				if review.sessionID.Valid {
-					_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(model, ''), coalesce(user_id, 0) FROM agent_sessions WHERE id = ?`, review.sessionID.Int64).Scan(&authorModel, &userID)
-				}
-				var crossHint string
-				if first.LoopEscalation != nil && s.reviewerRotated(ctx, review.id, first.LoopEscalation.TargetFamily) {
-					crossHint = formatCrossFamilyHint(first.LoopEscalation.TargetFamily, true, modelFamilyOf(authorModel), first.LoopEscalation.PreviousFamilies)
-				} else {
-					var gate claudeGate
-					if userID != 0 {
-						gate = s.claudeGateFor(ctx, &stepRow{userID: userID, projectID: review.projectID, sessionID: review.sessionID.Int64})
-					}
-					advisoryFam, _, _ := s.selectCrossFamilyEscalation(ctx, userID, review.projectID, first.Repo, authorModel, churn.reviewerFamilies, gate)
-					// No automated rotation ran for this round; always emit an advisory hint
-					// rather than claiming rotation occurred (Audit #4594.23).
-					crossHint = formatCrossFamilyHint(advisoryFam, false, modelFamilyOf(authorModel), churn.reviewerFamilies)
-				}
+				crossHint := s.loopRotationHint(ctx, review, first.LoopEscalation, churn.reviewerFamilies)
 				if diag := prchurn.RenderPrePRDiagnosisSection(review.label(), churn.roundIndex, churn.report, churn.findings, crossHint, 8000, untrusted); diag != "" {
 					prompt = promptText(diag + prompt)
 				}
@@ -758,21 +741,39 @@ func (s *Service) planFromFindings(ctx context.Context, review *roundRow, a *Cod
 	return reviewPlan{prompt: prompt}, s.setRoundPrompt(ctx, review.id, prompt)
 }
 
-// reviewerRotated says whether the round's own audit was asked of family, as
-// its loop's escalation planned: what was planned isn't always what ran (the
-// person's named reviewer, a session's own review, or no route to it).
-func (s *Service) reviewerRotated(ctx context.Context, round int64, family string) bool {
-	if family == "" {
-		return false
+// loopRotationHint is the cross-family line of a churning loop's diagnosis:
+// what the loop's escalation planned for the round (esc's TargetFamily, set
+// when the round was scheduled and never changed after) against what the
+// round's audit ran on, with the families of the loop's reviews. It names no
+// family picked from routes as they stand now: that pick can differ from
+// anything that ran, so the line says only what the loop did.
+func (s *Service) loopRotationHint(ctx context.Context, review *roundRow, esc *prePRLoopEscalation, reviewerFamilies []string) string {
+	var authorModel string
+	if review.sessionID.Valid {
+		if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(model, '') FROM agent_sessions WHERE id = ?`, review.sessionID.Int64).Scan(&authorModel); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			s.log.WarnContext(ctx, "read a round's author model; its loop diagnosis names no author family", "round", review.id, "err", err)
+		}
 	}
+	var planned string
+	if esc != nil {
+		planned = esc.TargetFamily
+	}
+	return formatCrossFamilyHint(planned, s.roundReviewFamily(ctx, review.id), modelFamilyOf(authorModel), reviewerFamilies)
+}
+
+// roundReviewFamily is the family the round's own audit was asked of
+// (code_audits.target_family): "" when none or there is no audit. What the
+// loop's escalation planned isn't always what ran (the person's named
+// reviewer, a session's own review, or no route to it at launch).
+func (s *Service) roundReviewFamily(ctx context.Context, round int64) string {
 	var ran string
 	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(target_family, '') FROM code_audits WHERE request_key = ? ORDER BY id DESC LIMIT 1`, fmt.Sprintf(reviewAuditKey, round)).Scan(&ran); err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
-			s.log.WarnContext(ctx, "read whether a round's reviewer was rotated; its prompt doesn't say so", "round", round, "err", err)
+			s.log.WarnContext(ctx, "read the family a round's reviewer ran on; its prompt doesn't say it rotated", "round", round, "err", err)
 		}
-		return false
+		return ""
 	}
-	return strings.EqualFold(ran, family)
+	return ran
 }
 
 // setRoundPrompt stores what the session is told for a round. No event: the
@@ -1832,18 +1833,11 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 				}
 				s.log.InfoContext(ctx, "review round: cross-family escalation rotated reviewer", "round", review.id, "family", in.targetFamily, "weakest", in.weakest)
 			} else {
-				// Audit #4594.3: rotation target became unavailable between ship
-				// scheduling and audit launch; log clearly and clear stored
-				// target_family so downstream prompts emit an advisory hint rather
-				// than falsely claiming automated rotation ran.
-				s.log.WarnContext(ctx, "review round: cross-family escalation rotation unavailable; keeping default chain", "round", review.id, "family", b.LoopEscalation.TargetFamily)
-				b.LoopEscalation.TargetFamily = ""
-				if werr := s.write(ctx, SystemActor(), func(t *tx) error {
-					_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.loop_escalation.target_family', '') WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, review.id)
-					return err
-				}); werr != nil {
-					s.log.WarnContext(ctx, "review round: clear unavailable escalation target_family", "round", review.id, "err", werr)
-				}
+				// The plan stands: the stored target is what the loop's
+				// escalation chose, and a later launch of this audit tries its
+				// route again. The prompt goes by the family the audit ran on
+				// (loopRotationHint), so it claims no rotation that didn't run.
+				s.log.WarnContext(ctx, "review round: no route to the cross-family escalation target now; this audit runs on the default chain", "round", review.id, "family", b.LoopEscalation.TargetFamily)
 			}
 		}
 		if err := filterOffClaude(); err != nil {

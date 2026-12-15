@@ -704,7 +704,11 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		var nextRound int64
 		var decidedArm string
 		var decidedIndex int
-		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(next_round_id, 0), coalesce(arm, ''), coalesce(round_index, 0) FROM review_again_decisions WHERE round_id = ?`, round).Scan(&nextRound, &decidedArm, &decidedIndex)
+		// The arm decides whether a cap holds the ship: a failed read is an
+		// error, never "no decision", which would let the ship past the cap.
+		if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(next_round_id, 0), coalesce(arm, ''), coalesce(round_index, 0) FROM review_again_decisions WHERE round_id = ?`, round).Scan(&nextRound, &decidedArm, &decidedIndex); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", "", err
+		}
 		if nextRound == 0 {
 			// WP-2392: never open an unarmed PR on retry after hitting the
 			// pre-PR failsafe cap with standing critical/high defects.
@@ -1086,7 +1090,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		// nothing rotates it, so nothing says so.
 		rotatedFam := ""
 		if g.lim.reviewModel() == ReviewModelAuto {
-			if fam, runnable, _ := s.selectCrossFamilyEscalation(ctx, userID, g.taskPID, bp.Repo, authorModel, loopChurn.reviewerFamilies, gate); runnable {
+			if fam, runnable := s.selectCrossFamilyEscalation(ctx, userID, g.taskPID, bp.Repo, authorModel, loopChurn.reviewerFamilies, gate); runnable {
 				rotatedFam = fam
 			}
 		}

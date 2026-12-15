@@ -284,8 +284,8 @@ func (s *Service) loadPrePRLoopChurn(ctx context.Context, roundID, runID int64, 
 // or online runner route first, then the least used so far in the loop. With
 // no such family there is nothing to rotate to, and targetFamily is "".
 // runnable reports whether an automated audit route for targetFamily is
-// currently available; callers only promise automated rotation when it is.
-func (s *Service) selectCrossFamilyEscalation(ctx context.Context, userID, projectID int64, repo, authorModel string, priorFamilies []string, gate claudeGate) (targetFamily string, runnable bool, hint string) {
+// currently available; callers only schedule a rotation when it is.
+func (s *Service) selectCrossFamilyEscalation(ctx context.Context, userID, projectID int64, repo, authorModel string, priorFamilies []string, gate claudeGate) (targetFamily string, runnable bool) {
 	families := pipeline.DefaultCouncilFamilies
 	var familyTargets map[string]string
 	reportOpenLLMs := true
@@ -334,7 +334,7 @@ func (s *Service) selectCrossFamilyEscalation(ctx context.Context, userID, proje
 		})
 	}
 	if len(cands) == 0 {
-		return "", false, formatCrossFamilyHint("", false, authorFam, priorFamilies)
+		return "", false
 	}
 	slices.SortStableFunc(cands, func(a, b cand) int {
 		// 1. Prefer runnable routes first so rotation actually executes.
@@ -350,8 +350,7 @@ func (s *Service) selectCrossFamilyEscalation(ctx context.Context, userID, proje
 		}
 		return a.orderIdx - b.orderIdx
 	})
-	picked := cands[0]
-	return picked.fam, picked.runnable, formatCrossFamilyHint(picked.fam, picked.runnable, authorFam, priorFamilies)
+	return cands[0].fam, cands[0].runnable
 }
 
 func (s *Service) escalationFamilyRunnable(ctx context.Context, userID int64, fam, explicitTarget string, reportOpenLLMs bool, gate claudeGate) bool {
@@ -373,33 +372,34 @@ func (s *Service) escalationFamilyRunnable(ctx context.Context, userID int64, fa
 	return s.chainHasOnlineRunner(ctx, userID, chain)
 }
 
-func formatCrossFamilyHint(targetFamily string, rotated bool, authorFam string, priorFamilies []string) string {
+// formatCrossFamilyHint says what a churning loop's cross-family escalation
+// did for a round: planned is the family it scheduled the round's review on
+// ("" for none), ran the family the review was asked of, reviewerFamilies
+// the families the loop's reviews ran on. Every family it names is one of
+// those; it never suggests a family nothing ran or planned.
+func formatCrossFamilyHint(planned, ran, authorFam string, reviewerFamilies []string) string {
 	var parts []string
-	var uniqPrior []string
-	for _, f := range priorFamilies {
+	var uniq []string
+	for _, f := range reviewerFamilies {
 		f = strings.ToLower(strings.TrimSpace(f))
-		if f != "" && !slices.Contains(uniqPrior, f) {
-			uniqPrior = append(uniqPrior, f)
+		if f != "" && !slices.Contains(uniq, f) {
+			uniq = append(uniq, f)
 		}
 	}
-	if targetFamily != "" {
-		if rotated {
-			if len(uniqPrior) > 0 {
-				parts = append(parts, fmt.Sprintf("Earlier review rounds used [%s]; Waypoint rotated escalation review to the %s model family", strings.Join(uniqPrior, ", "), targetFamily))
-			} else {
-				parts = append(parts, fmt.Sprintf("Waypoint rotated escalation review to the %s model family", targetFamily))
-			}
-		} else {
-			if len(uniqPrior) > 0 {
-				parts = append(parts, fmt.Sprintf("Earlier review rounds used [%s]; consider consulting the %s model family", strings.Join(uniqPrior, ", "), targetFamily))
-			} else {
-				parts = append(parts, fmt.Sprintf("Consider consulting the %s model family", targetFamily))
-			}
+	if len(uniq) > 0 {
+		parts = append(parts, fmt.Sprintf("This loop's reviews ran on the [%s] model families.", strings.Join(uniq, ", ")))
+	}
+	planned = strings.ToLower(strings.TrimSpace(planned))
+	switch {
+	case planned == "":
+	case strings.EqualFold(strings.TrimSpace(ran), planned):
+		line := fmt.Sprintf("Waypoint rotated this round's review to the %s model family", planned)
+		if authorFam != "" && authorFam != planned {
+			line += fmt.Sprintf(" (distinct from author family %s)", authorFam)
 		}
-		if authorFam != "" && authorFam != targetFamily {
-			parts[len(parts)-1] += fmt.Sprintf(" (distinct from author family %s)", authorFam)
-		}
-		parts[len(parts)-1] += "."
+		parts = append(parts, line+".")
+	default:
+		parts = append(parts, fmt.Sprintf("Waypoint planned to rotate this round's review to the %s model family, but it didn't run there.", planned))
 	}
 	parts = append(parts, "If this design still isn't converging cleanly, consult a different model family or stronger architectural reviewer to challenge your core assumptions before pushing another incremental fix.")
 	return strings.Join(parts, " ")

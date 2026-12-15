@@ -136,9 +136,7 @@ func TestPrePRFailsafeCapIs25AndNeverOpensUnarmedPR(t *testing.T) {
 		if err != nil || res.Held != "" || res.Pull == nil {
 			t.Fatalf("cap with low-only finding should open cleanly: res=%+v err=%v", res, err)
 		}
-		var reqCount int
-		_ = e.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id LIKE ?`, reviewCapRequestKey+"%").Scan(&reqCount)
-		if reqCount != 0 {
+		if reqCount := e.capRequests(); reqCount != 0 {
 			t.Fatalf("expected 0 cap escalation requests when capBlocking==0, got %d", reqCount)
 		}
 	})
@@ -450,49 +448,49 @@ func TestPrePREarlyLoopDiagnosisAndCrossFamilyEscalation(t *testing.T) {
 		}
 	})
 
-	t.Run("auditForRound falls back cleanly when target_family becomes unavailable and does not claim rotation", func(t *testing.T) {
+	t.Run("an unroutable escalation target keeps its plan, says it didn't run, and rotates on a retry", func(t *testing.T) {
 		e := newLoopEnv(t, map[string]string{"": "serious", "fixes": "complete"})
-		// Map target family "gemini" to a CLI runner model ("cursor/grok-4") that no
-		// online runner provides, while keeping the gateway active for the default chain.
-		cursorTarget := "cursor/grok-4"
-		if _, err := e.s.SavePipeline(e.ctx, e.admin, e.p.Key, "", pipeline.SaveOverrideInput{
-			Overrides: pipeline.ConfigOverride{MultiModel: &pipeline.MultiModelOverride{
-				FamilyTargets: map[string]*string{"gemini": &cursorTarget},
-			}},
-		}); err != nil {
-			t.Fatal(err)
+		setGemini := func(target string) {
+			t.Helper()
+			if _, err := e.s.SavePipeline(e.ctx, e.admin, e.p.Key, "", pipeline.SaveOverrideInput{
+				Overrides: pipeline.ConfigOverride{MultiModel: &pipeline.MultiModelOverride{
+					FamilyTargets: map[string]*string{"gemini": &target},
+				}},
+			}); err != nil {
+				t.Fatal(err)
+			}
 		}
+		// Gemini goes to a CLI runner model no online runner provides.
+		setGemini("cursor/grok-4")
 		if res, err := e.ship(e.task.Key, ShipAuto); err != nil || res.Held == "" {
 			t.Fatalf("ship = %+v, %v", res, err)
 		}
 		e.stopWith("Pushed.")
 		roundID := e.step().reviewID.Int64
-		// Persist a LoopEscalation targeting gemini, which is unresolvable at audit launch.
 		e.exec(`UPDATE work_log SET before_pr = json_set(before_pr, '$.loop_escalation', json('{"tripped":true,"target_family":"gemini","previous_families":["grok"],"escalated_at_round":4}')) WHERE id = ?`, roundID)
-		bp := roundBeforePR(e.ctx, e.s.db.R, roundID)
-		if bp == nil || bp.LoopEscalation == nil || bp.LoopEscalation.TargetFamily != "gemini" {
-			t.Fatalf("unexpected seeded before_pr: %+v", bp)
-		}
 		st := &stepRow{userID: e.admin.User.ID, projectID: e.p.ID, sessionID: e.ag.Session}
-		aid, err := e.s.auditForRound(e.ctx, st, e.round(roundID), bp, reviewAuditKey)
-		if err != nil || aid == 0 {
-			t.Fatalf("auditForRound fallback = %d, %v", aid, err)
+		launch := func() (int64, string) {
+			t.Helper()
+			bp := roundBeforePR(e.ctx, e.s.db.R, roundID)
+			if bp == nil || bp.LoopEscalation == nil || bp.LoopEscalation.TargetFamily != "gemini" {
+				t.Fatalf("the escalation's planned target is gone: %+v", bp)
+			}
+			aid, err := e.s.auditForRound(e.ctx, st, e.round(roundID), bp, reviewAuditKey)
+			if err != nil || aid == 0 {
+				t.Fatalf("auditForRound = %d, %v", aid, err)
+			}
+			var fam string
+			if err := e.s.db.R.QueryRow(`SELECT coalesce(target_family, '') FROM code_audits WHERE id = ?`, aid).Scan(&fam); err != nil {
+				t.Fatal(err)
+			}
+			return aid, fam
 		}
-		var targetFam string
-		if err := e.s.db.R.QueryRow(`SELECT coalesce(target_family, '') FROM code_audits WHERE id = ?`, aid).Scan(&targetFam); err != nil {
-			t.Fatal(err)
+		aid, fam := launch()
+		if fam == "gemini" {
+			t.Fatalf("the unroutable gemini target was assigned")
 		}
-		if targetFam == "gemini" {
-			t.Fatalf("unavailable gemini target should not have been assigned, got %q", targetFam)
-		}
-		// Stored target_family must be cleared so planFromFindings does not falsely claim rotation.
-		bpAfter := roundBeforePR(e.ctx, e.s.db.R, roundID)
-		if bpAfter == nil || bpAfter.LoopEscalation == nil || bpAfter.LoopEscalation.TargetFamily != "" {
-			t.Fatalf("expected stored target_family cleared on fallback, got %+v", bpAfter)
-		}
-		// Even though other families are runnable on the gateway when planFromFindings
-		// runs, the prompt must NOT claim automated rotation ran for this round
-		// (Audit #4594.3, #4594.23).
+		// The prompt says what the round's audit did: gemini was planned and
+		// didn't run, and no family nothing ran on is suggested.
 		e.exec(`UPDATE work_log SET audit_id = ? WHERE id = ?`, aid, roundID)
 		e.exec(`UPDATE code_audits SET status = 'done', finished_at = ? WHERE id = ?`, e.s.nowMS(), aid)
 		e.exec(`INSERT INTO code_audit_findings(audit_id, ordinal, path, line, severity, title, problem, state) VALUES (?, 1, 'internal/a.go', 10, 'high', 'Still racing', 'Problem', 'open')`, aid)
@@ -500,42 +498,45 @@ func TestPrePREarlyLoopDiagnosisAndCrossFamilyEscalation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		plan, err := e.s.planFromFindings(e.ctx, e.round(roundID), aRow, bpAfter, e.s.nowMS())
+		plan, err := e.s.planFromFindings(e.ctx, e.round(roundID), aRow, roundBeforePR(e.ctx, e.s.db.R, roundID), e.s.nowMS())
 		if err != nil {
 			t.Fatalf("planFromFindings: %v", err)
 		}
-		if strings.Contains(plan.prompt, "Waypoint rotated") {
-			t.Fatalf("prompt falsely claimed rotation after fallback:\n%s", plan.prompt)
+		if strings.Contains(plan.prompt, "Waypoint rotated") || strings.Contains(strings.ToLower(plan.prompt), "consider consulting") {
+			t.Fatalf("prompt claims a rotation or suggests a family:\n%s", plan.prompt)
 		}
-		if !strings.Contains(strings.ToLower(plan.prompt), "consider consulting") {
-			t.Fatalf("expected advisory cross-family hint in prompt after fallback:\n%s", plan.prompt)
+		if !strings.Contains(plan.prompt, "planned to rotate this round's review to the gemini model family, but it didn't run there") {
+			t.Fatalf("prompt doesn't say the planned rotation didn't run:\n%s", plan.prompt)
+		}
+		// The route comes back and the audit is launched again (a retry
+		// renames the old one's key): it runs on the planned family.
+		e.exec(`UPDATE code_audits SET status = 'failed', request_key = request_key || ':rerun:' || id WHERE id = ?`, aid)
+		e.exec(`DELETE FROM code_audit_findings WHERE audit_id = ?`, aid)
+		taskGateway(t, e.s)
+		setGemini("gateway/audit")
+		if _, fam = launch(); fam != "gemini" {
+			t.Fatalf("retried audit ran on %q, want the planned gemini", fam)
 		}
 	})
 
 	t.Run("selectCrossFamilyEscalation respects paused claudeGate and offline routes", func(t *testing.T) {
 		e := newLoopEnv(t, map[string]string{"": "serious", "fixes": "complete"})
 		// With paused claudeGate and active gateway, claude must be excluded and another runnable family picked.
-		fam, runnable, hint := e.s.selectCrossFamilyEscalation(e.ctx, e.admin.User.ID, e.p.ID, "acme/app", "grok-4", []string{"grok"}, claudeGate{why: "paused", hard: true})
+		fam, runnable := e.s.selectCrossFamilyEscalation(e.ctx, e.admin.User.ID, e.p.ID, "acme/app", "grok-4", []string{"grok"}, claudeGate{why: "paused", hard: true})
 		if !runnable || fam == "claude" || fam == "grok" || fam == "" {
 			t.Fatalf("with paused claudeGate + gateway: got fam=%q runnable=%v, want runnable non-claude/non-grok", fam, runnable)
-		}
-		if !strings.Contains(hint, "Waypoint rotated") {
-			t.Fatalf("runnable rotation hint should announce rotation: %q", hint)
 		}
 
 		// With gateway disabled and all runners offline: runnable must be false (advisory hint only).
 		e.exec(`DELETE FROM server_settings WHERE key = ?`, settingGatewayProvider)
 		e.s.LLM = nil
 		e.exec(`UPDATE runners SET last_seen_at = 0`)
-		fam, runnable, hint = e.s.selectCrossFamilyEscalation(e.ctx, e.admin.User.ID, e.p.ID, "acme/app", "claude-sonnet-5-5", []string{"grok"}, claudeGate{why: "paused", hard: true})
+		fam, runnable = e.s.selectCrossFamilyEscalation(e.ctx, e.admin.User.ID, e.p.ID, "acme/app", "claude-sonnet-5-5", []string{"grok"}, claudeGate{why: "paused", hard: true})
 		if runnable {
 			t.Fatalf("expected runnable=false when gateway unavailable and runners offline, got fam=%q runnable=true", fam)
 		}
 		if fam == "claude" || fam == "grok" || fam == "" {
 			t.Fatalf("expected non-claude/non-grok advisory family, got %q", fam)
-		}
-		if strings.Contains(hint, "Waypoint rotated") || !strings.Contains(hint, "consider consulting") {
-			t.Fatalf("non-runnable hint should be advisory, not claim automated rotation: %q", hint)
 		}
 	})
 
@@ -854,22 +855,42 @@ func TestLoopEscalationSaysWhatRan(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		fam, runnable, hint := e.s.selectCrossFamilyEscalation(e.ctx, e.admin.User.ID, e.p.ID, "acme/app", "claude-sonnet-5-5", []string{"gemini", "grok"}, claudeGate{})
-		if fam != "" || runnable || strings.Contains(hint, "rotated") {
-			t.Errorf("rotates to %q (runnable %v): %q, want none", fam, runnable, hint)
+		if fam, runnable := e.s.selectCrossFamilyEscalation(e.ctx, e.admin.User.ID, e.p.ID, "acme/app", "claude-sonnet-5-5", []string{"gemini", "grok"}, claudeGate{}); fam != "" || runnable {
+			t.Errorf("rotates to %q (runnable %v), want none", fam, runnable)
 		}
 	})
 
 	t.Run("the prompt goes by the audit that ran", func(t *testing.T) {
 		e := newLoopEnv(t, map[string]string{"": "serious", "fixes": "complete"})
 		r := e.review("Unclosed transaction on retry path")
+		for _, ran := range []string{"", "grok", "gemini"} {
+			e.exec(`UPDATE code_audits SET target_family = ? WHERE request_key = ?`, ran, fmt.Sprintf(reviewAuditKey, r))
+			if got := e.s.roundReviewFamily(e.ctx, r); got != ran {
+				t.Errorf("round's review family = %q, want %q", got, ran)
+			}
+		}
+		prior := []string{"grok", "grok", "openai"}
 		for _, c := range []struct {
-			ran, planned string
-			want         bool
-		}{{"", "gemini", false}, {"grok", "gemini", false}, {"gemini", "", false}, {"gemini", "gemini", true}} {
-			e.exec(`UPDATE code_audits SET target_family = ? WHERE request_key = ?`, c.ran, fmt.Sprintf(reviewAuditKey, r))
-			if got := e.s.reviewerRotated(e.ctx, r, c.planned); got != c.want {
-				t.Errorf("ran %q, planned %q: rotated = %v, want %v", c.ran, c.planned, got, c.want)
+			planned, ran string
+			want, not    []string
+		}{
+			{"gemini", "gemini", []string{"rotated this round's review to the gemini model family (distinct from author family claude)", "[grok, openai]"}, []string{"didn't run"}},
+			{"gemini", "", []string{"planned to rotate this round's review to the gemini model family, but it didn't run there"}, []string{"rotated this"}},
+			{"gemini", "grok", []string{"but it didn't run there"}, []string{"rotated this"}},
+			// No plan: only the families that ran are named, none suggested.
+			{"", "", []string{"[grok, openai]", "consult a different model family"}, []string{"gemini", "rotate", "mistral", "consider"}},
+			{"", "grok", []string{"[grok, openai]"}, []string{"rotate", "consider"}},
+		} {
+			hint := formatCrossFamilyHint(c.planned, c.ran, "claude", prior)
+			for _, w := range c.want {
+				if !strings.Contains(hint, w) {
+					t.Errorf("planned %q, ran %q: hint lacks %q: %s", c.planned, c.ran, w, hint)
+				}
+			}
+			for _, n := range c.not {
+				if strings.Contains(hint, n) {
+					t.Errorf("planned %q, ran %q: hint has %q: %s", c.planned, c.ran, n, hint)
+				}
 			}
 		}
 	})
