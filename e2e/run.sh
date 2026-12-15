@@ -47,22 +47,30 @@ alive() {
 }
 # shellcheck disable=SC2329
 # stop_tree GRACE: TERM everything below this shell, wait up to GRACE seconds
-# for it to end, then KILL what is left of it.
+# (by the clock: on a loaded machine each round of the loop is slow) for it
+# to end, then KILL what is left of it. Called from the traps, with SIGPIPE
+# ignored: whatever reads this shell's output may be among what it stopped,
+# and a write must not end the cleanup half-way.
 stop_tree() {
-  local grace=$1 pids left
+  local grace=$1 pids left end
   pids=$(below $$)
   [ -n "$pids" ] || return 0
   # shellcheck disable=SC2086 # one pid per word
   kill -TERM $pids 2>/dev/null || true
-  for _ in $(seq 1 $((grace * 10))); do
+  end=$((SECONDS + grace))
+  while :; do
     # shellcheck disable=SC2086
     left=$(alive $pids)
     [ -n "$left" ] || return 0
+    [ "$SECONDS" -lt "$end" ] || break
     sleep 0.1
   done
-  echo "run.sh: still running after ${grace}s, killing: ${left//$'\n'/ }" >&2
   # shellcheck disable=SC2086
   kill -KILL $left 2>/dev/null || true
+  echo "run.sh: still running after ${grace}s, killed: ${left//$'\n'/ }" >&2 || true
+  end=$((SECONDS + 2))
+  # shellcheck disable=SC2086
+  while [ -n "$(alive $left)" ] && [ "$SECONDS" -lt "$end" ]; do sleep 0.1; done
 }
 if [ "${1:-}" = --shard ]; then
   lanes=${E2E_LANES:-3}
@@ -73,10 +81,11 @@ if [ "${1:-}" = --shard ]; then
   # shellcheck disable=SC2329 # invoked by trap EXIT/TERM/INT
   cleanup_shard() {
     local code=${1:-$?}
-    trap '' TERM INT EXIT
-    # Lanes stop their own suites and servers in E2E_STOP_GRACE (plus up to
-    # 18s for server.sh stop), so the shard waits longer before it KILLs.
-    stop_tree $((stop_grace * 2 + 20))
+    trap '' TERM INT EXIT PIPE
+    # The shard's snapshot is the one that counts: by the time a lane lists
+    # what is below it, a suite's children may already have moved to init.
+    # Lane servers are not below the shard; they are stopped next.
+    stop_tree "$stop_grace"
     for d in "$DIR/seed" "$DIR"/lane*; do
       if [ -f "$d/pid" ]; then
         DIR="$d" ./server.sh stop || true
@@ -172,9 +181,9 @@ export PORT=${PORT:-$(free_port)}
 # shellcheck disable=SC2329 # invoked by trap EXIT/TERM/INT
 cleanup_lane() {
   local code=${1:-$?}
-  trap '' EXIT TERM INT
+  trap '' EXIT TERM INT PIPE
   stop_tree "$stop_grace"
-  ./server.sh stop
+  ./server.sh stop || true
   exit "$code"
 }
 trap 'cleanup_lane' EXIT
