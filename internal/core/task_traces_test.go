@@ -203,3 +203,30 @@ func TestIngestUsagePrunesAllExpiredChunks(t *testing.T) {
 		t.Fatalf("usage_chunks after ingest: mine=%d (want 1 fresh) theirs=%d (want 1201 untouched)", mine, theirs)
 	}
 }
+
+// The expired otlp_seen prune, like the usage_chunks one, removes every
+// expired marker of the exporting user in batches after the export commits,
+// and keeps fresh ones and other users'.
+func TestIngestOTLPPrunesAllExpiredMarkers(t *testing.T) {
+	e := newAnalyticsEnv(t)
+	old := e.clockNow().Add(-otlpSeenKeep - time.Hour).UnixMilli()
+	for n := range 1201 {
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO otlp_seen(user_id, key, created_at) VALUES (?,?,?), (?,?,?)`,
+			e.me.User.ID, fmt.Sprintf("old-%d", n), old, e.admin.User.ID, fmt.Sprintf("old-%d", n), old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := e.otlp(e.me, apiReq(e.hour(-1)+5000, "s1", "100", "40")); r.Ignored != 0 || r.Rejected != 0 {
+		t.Fatalf("export result %+v, want the event applied", r)
+	}
+	count := func(uid int64) (n int) {
+		t.Helper()
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM otlp_seen WHERE user_id = ?`, uid).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if mine, theirs := count(e.me.User.ID), count(e.admin.User.ID); mine != 1 || theirs != 1201 {
+		t.Fatalf("otlp_seen after export: mine=%d (want 1 fresh) theirs=%d (want 1201 untouched)", mine, theirs)
+	}
+}

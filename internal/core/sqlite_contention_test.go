@@ -190,7 +190,8 @@ func TestCheckRunnersBatchedPrune(t *testing.T) {
 	oldFin := now.Add(-runnerKeepJobs - time.Hour).UnixMilli()
 	freshFin := now.Add(-time.Hour).UnixMilli()
 
-	// Insert 250 expired finished jobs (> batch size 200), 3 recent finished jobs, 1 running job.
+	// Insert 250 expired finished jobs (> batch size 200) with 1250 log chunks
+	// (> chunk batch 1000), 3 recent finished jobs, 1 running job.
 	tx, err := e.s.db.W.BeginTx(e.ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -202,13 +203,21 @@ func TestCheckRunnersBatchedPrune(t *testing.T) {
 			t.Fatal(err)
 		}
 		id, _ := res.LastInsertId()
-		if _, err := tx.ExecContext(e.ctx, `INSERT INTO runner_job_log_chunks(job_id, offset, text) VALUES (?, 0, 'ok')`, id); err != nil {
-			t.Fatal(err)
+		// Five chunks a job: 1250 in all, more than one chunk-prune batch.
+		for off := range 5 {
+			if _, err := tx.ExecContext(e.ctx, `INSERT INTO runner_job_log_chunks(job_id, offset, text) VALUES (?, ?, 'ok')`, id, off*2); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	for i := range 3 {
-		if _, err := tx.ExecContext(e.ctx, `INSERT INTO runner_jobs(owner_id, kind, title, state, input, timeout, created_at, finished_at)
-			VALUES (?, 'command', ?, 'done', '{}', 600, ?, ?)`, e.admin.User.ID, fmt.Sprintf("fresh-%d", i), freshFin-1000, freshFin); err != nil {
+		res, err := tx.ExecContext(e.ctx, `INSERT INTO runner_jobs(owner_id, kind, title, state, input, timeout, created_at, finished_at)
+			VALUES (?, 'command', ?, 'done', '{}', 600, ?, ?)`, e.admin.User.ID, fmt.Sprintf("fresh-%d", i), freshFin-1000, freshFin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, _ := res.LastInsertId()
+		if _, err := tx.ExecContext(e.ctx, `INSERT INTO runner_job_log_chunks(job_id, offset, text) VALUES (?, 0, 'kept')`, id); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -229,8 +238,8 @@ func TestCheckRunnersBatchedPrune(t *testing.T) {
 	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM runner_job_log_chunks`).Scan(&chunks); err != nil {
 		t.Fatal(err)
 	}
-	if remaining != 4 || chunks != 0 {
-		t.Fatalf("after batched prune: remaining jobs=%d (want 4), log chunks=%d (want 0)", remaining, chunks)
+	if remaining != 4 || chunks != 3 {
+		t.Fatalf("after batched prune: remaining jobs=%d (want 4), log chunks=%d (want the 3 fresh jobs')", remaining, chunks)
 	}
 }
 
@@ -788,11 +797,25 @@ func TestContentionAndDoctorQueryPlans(t *testing.T) {
 			forbid:  []string{"SCAN runner_jobs"},
 		},
 		{
+			name:    "CheckRunners_prune_log_chunks",
+			query:   `DELETE FROM runner_job_log_chunks WHERE rowid IN (SELECT c.rowid FROM runner_jobs j JOIN runner_job_log_chunks c ON c.job_id = j.id WHERE j.state NOT IN ('queued','running') AND j.finished_at IS NOT NULL AND j.finished_at < ? LIMIT 1000)`,
+			args:    []any{int64(1)},
+			wantIdx: []string{"runner_jobs_prune"},
+			forbid:  []string{"SCAN runner_jobs", "SCAN c"},
+		},
+		{
 			name:    "usage_chunks_prune",
-			query:   `DELETE FROM usage_chunks WHERE user_id = ? AND created_at < ?`,
+			query:   `DELETE FROM usage_chunks WHERE rowid IN (SELECT rowid FROM usage_chunks WHERE user_id = ? AND created_at < ? LIMIT 500)`,
 			args:    []any{int64(1), int64(1)},
 			wantIdx: []string{"usage_chunks_user_time"},
 			forbid:  []string{"SCAN usage_chunks"},
+		},
+		{
+			name:    "otlp_seen_prune",
+			query:   `DELETE FROM otlp_seen WHERE user_id = ?1 AND key IN (SELECT key FROM otlp_seen WHERE user_id = ?1 AND created_at < ?2 LIMIT 500)`,
+			args:    []any{int64(1), int64(1)},
+			wantIdx: []string{"otlp_seen_user_time"},
+			forbid:  []string{"SCAN otlp_seen"},
 		},
 		{
 			name:    "dropOTLPFor_usage_hours",

@@ -179,12 +179,17 @@ func (s *Service) IngestOTLP(ctx context.Context, actor *Actor, events []OTLPEve
 				return err
 			}
 		}
-		_, err := t.ExecContext(ctx, `DELETE FROM otlp_seen WHERE user_id = ? AND created_at < ?`, uid, now-otlpSeenKeep.Milliseconds())
-		return err
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
+	// The expired-marker prune runs after the commit in its own short writes,
+	// so a backlog never rides on an export's transaction.
+	s.pruneUserMarkers(ctx, "otlp seen",
+		`SELECT 1 FROM otlp_seen WHERE user_id = ? AND created_at < ? LIMIT 1`,
+		`DELETE FROM otlp_seen WHERE user_id = ?1 AND key IN (SELECT key FROM otlp_seen WHERE user_id = ?1 AND created_at < ?2 LIMIT ?3)`,
+		uid, now-otlpSeenKeep.Milliseconds())
 	return res, nil
 }
 

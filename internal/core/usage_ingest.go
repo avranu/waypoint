@@ -204,9 +204,12 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 	var landed []int64
 	// One transaction per upload: the client advances its offsets only after
 	// a successful POST and its chunk ids hash the byte range, so a partial
-	// commit would let a retry over a grown range count rows twice. The
-	// client already bounds a POST (usageBatchRows, usageBatchChunks), which
-	// bounds how long this holds the writer.
+	// commit would let a retry over a grown range count rows twice. That
+	// holds the writer for the whole upload, which usageMaxChunks and
+	// usageMaxRows cap; cmd/wp sends far less (it flushes once a POST reaches
+	// usageBatchRows or usageBatchChunks, so only a single large transcript
+	// chunk overshoots). Work whose size the upload does not set, the
+	// expired-marker prune, runs after the commit in its own short writes.
 	err = s.write(ctx, actor, func(t *tx) error {
 		res, landed = &UsageIngestResult{}, nil
 		var notable []UsageRisky
@@ -244,11 +247,7 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 		if len(in.Chunks) > 0 && res.Accepted == 0 {
 			parsed.Parsed, parsed.Skipped, parsed.Unknown = 0, 0, nil
 		}
-		if err := t.touchMachine(ctx, uid, parsed, now); err != nil {
-			return err
-		}
-		_, err := t.ExecContext(ctx, `DELETE FROM usage_chunks WHERE user_id = ? AND created_at < ?`, uid, now-usageChunkKeep.Milliseconds())
-		return err
+		return t.touchMachine(ctx, uid, parsed, now)
 	})
 	if err != nil {
 		return nil, err
@@ -256,7 +255,50 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 	if len(landed) > 0 {
 		s.taskTracesLanded(ctx, landed)
 	}
+	s.pruneUsageChunks(ctx, uid, now-usageChunkKeep.Milliseconds())
 	return res, nil
+}
+
+// usagePruneBatch is how many expired dedup markers (usage_chunks,
+// otlp_seen) one prune write deletes.
+const usagePruneBatch = 500
+
+// pruneUsageChunks deletes a user's chunk markers created before cut. It runs
+// after the upload's transaction so a backlog (the first upload after a long
+// absence) never rides on it; see pruneUserMarkers.
+func (s *Service) pruneUsageChunks(ctx context.Context, uid, cut int64) {
+	s.pruneUserMarkers(ctx, "usage chunks",
+		`SELECT 1 FROM usage_chunks WHERE user_id = ? AND created_at < ? LIMIT 1`,
+		`DELETE FROM usage_chunks WHERE rowid IN (SELECT rowid FROM usage_chunks WHERE user_id = ? AND created_at < ? LIMIT ?)`,
+		uid, cut)
+}
+
+// pruneUserMarkers deletes one user's expired dedup markers in writes of
+// usagePruneBatch rows until a short one, each its own transaction, so how
+// many have piled up never sets how long one write holds the writer. probe
+// (a read, no writer) skips the writes when nothing has expired; del takes
+// uid, cut and the batch size. Best-effort: the markers only dedupe retries
+// of recent uploads, and the next upload resumes an interrupted prune.
+func (s *Service) pruneUserMarkers(ctx context.Context, what, probe, del string, uid, cut int64) {
+	var one int
+	err := s.db.R.QueryRowContext(ctx, probe, uid, cut).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return
+	}
+	if err != nil {
+		s.log.WarnContext(ctx, "prune "+what, "err", err)
+		return
+	}
+	for ctx.Err() == nil {
+		r, err := s.db.W.ExecContext(ctx, del, uid, cut, usagePruneBatch)
+		if err != nil {
+			s.log.WarnContext(ctx, "prune "+what, "err", err)
+			return
+		}
+		if n, _ := r.RowsAffected(); n < usagePruneBatch {
+			return
+		}
+	}
 }
 
 // rowSkip says why an uploaded hour row cannot be kept ("" keeps it): an hour

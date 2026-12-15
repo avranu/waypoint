@@ -24,6 +24,8 @@ CREATE INDEX IF NOT EXISTS ci_job_packages_prune
     ON ci_job_packages(at);
 CREATE INDEX IF NOT EXISTS usage_chunks_user_time
     ON usage_chunks(user_id, created_at);
+CREATE INDEX IF NOT EXISTS otlp_seen_user_time
+    ON otlp_seen(user_id, created_at);
 CREATE INDEX IF NOT EXISTS usage_hours_otlp
     ON usage_hours(user_id, session) WHERE via = 'otlp';
 CREATE INDEX IF NOT EXISTS tool_hours_otlp
