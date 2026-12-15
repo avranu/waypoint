@@ -251,13 +251,60 @@ func TestQuotaGuardLinksLegacySessionsOnTheJobsRunner(t *testing.T) {
 	session("DEVBOX", "resolved-h2", "/private"+work+"/cmd", 50_000)                         // $1, automation's
 	session("laptop", "other-machine", work, 100_000)                                        // $2, the person's
 	session("devbox", "not-a-worktree", fmt.Sprintf("/var/wp/job%d-345", autoJobID), 50_000) // $1, the person's
+	// A job<ID>-<n> directory outside the runner's work dir on its own
+	// machine is the person's (4745.1).
+	session("devbox", "home-lookalike", fmt.Sprintf("/home/pat/work/job%d-1", autoJobID), 50_000) // $1, the person's
 
 	rep, err := g.s.QuotaGuard(g.ctx, g.me, UsageQuery{}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c := rep.Now; c.CostUSD != 6 || c.AutomationUSD != 3 {
-		t.Fatalf("cost=%v automation_usd=%v; want 6 and 3", c.CostUSD, c.AutomationUSD)
+	if c := rep.Now; c.CostUSD != 7 || c.AutomationUSD != 3 {
+		t.Fatalf("cost=%v automation_usd=%v; want 7 and 3", c.CostUSD, c.AutomationUSD)
+	}
+}
+
+// A session's machine is what WAYPOINT_MACHINE or the host name said where
+// its usage was read, which need not be the runner's name or host name: the
+// machine the job's own main session was read on is the runner's too, for a
+// job whose runner is gone as well (4745.2).
+func TestQuotaGuardLinksLegacySessionsOnTheMainSessionsMachine(t *testing.T) {
+	g := newGuardEnv(t)
+	g.reading(-time.Hour, 40)
+	g.reading(2*time.Hour, 40)
+	g.reading(4*time.Hour, 44)
+	runner := g.exec(`INSERT INTO runners(owner_id, name, hostname, created_at) VALUES (?,?,?,?)`,
+		g.me.User.ID, "wp-a", "hostB", g.h(0))
+	job := func(runner any, main string) int64 {
+		return g.exec(`INSERT INTO runner_jobs(owner_id, runner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			g.me.User.ID, runner, JobAudit, "legacy audit", "gateway",
+			`{"helpers":{"cli":"claude","model":"haiku"}}`,
+			"done", 600, "automation_step",
+			fmt.Sprintf(`{"session_id":%q,"tokens":{"cost_usd":50},"helpers":[{"check":"quality","cost_usd":1}]}`, main),
+			g.h(2*time.Hour), g.h(2*time.Hour), g.h(2*time.Hour+20*time.Minute))
+	}
+	onRunner := job(runner, "main-1")
+	orphan := job(nil, "main-2")
+	session := func(machine, sess, cwd string, toks int) {
+		g.exec(`INSERT INTO usage_sessions(user_id, machine, session, cwd, last_at) VALUES (?,?,?,?,?)`,
+			g.me.User.ID, machine, sess, cwd, g.h(2*time.Hour))
+		if toks > 0 {
+			g.usedOn(machine, sess, 2*time.Hour, toks)
+		}
+	}
+	work := "/home/u/.cache/waypoint/runner/work"
+	session("custom-env", "main-1", fmt.Sprintf("%s/job%d-1", work, onRunner), 0)
+	session("custom-env", "main-2", fmt.Sprintf("%s/job%d-1", work, orphan), 0)
+	session("custom-env", "h1", fmt.Sprintf("%s/job%d-1/src", work, onRunner), 100_000) // $2, automation's
+	session("custom-env", "h2", fmt.Sprintf("%s/job%d-1", work, orphan), 100_000)       // $2, automation's
+	session("laptop", "elsewhere", fmt.Sprintf("%s/job%d-1", work, onRunner), 50_000)   // $1, the person's
+
+	rep, err := g.s.QuotaGuard(g.ctx, g.me, UsageQuery{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := rep.Now; c.CostUSD != 5 || c.AutomationUSD != 4 {
+		t.Fatalf("cost=%v automation_usd=%v; want 5 and 4", c.CostUSD, c.AutomationUSD)
 	}
 }
 
@@ -676,9 +723,9 @@ func TestQuotaGuardNonClaudeMainWithClaudeHelpersAndMalformedJSON(t *testing.T) 
 	})
 }
 
-// jobWorktreeID reads the job id from a work/job<ID>-<n> directory, a runner's
+// jobWorktreeOf reads the job id from a work/job<ID>-<n> directory, a runner's
 // worktree under any cache dir, and nothing else (4588.15, 4589.11, 4674.1).
-func TestJobWorktreeID(t *testing.T) {
+func TestJobWorktreeOf(t *testing.T) {
 	for cwd, want := range map[string]int64{
 		"/home/u/.cache/waypoint/runner/work/job12-345":         12,
 		"/home/u/.cache/waypoint/runner/work/job12-345/cmd/wp":  12,
@@ -698,8 +745,36 @@ func TestJobWorktreeID(t *testing.T) {
 		"/var/wp/work/jobs/job12-345":                           0,
 		"":                                                      0,
 	} {
-		if got := jobWorktreeID(cwd); got != want {
-			t.Errorf("jobWorktreeID(%q) = %d, want %d", cwd, got, want)
+		if got, _ := jobWorktreeOf(cwd); got != want {
+			t.Errorf("jobWorktreeOf(%q) = %d, want %d", cwd, got, want)
+		}
+	}
+}
+
+// inJobWorkDir takes the default cache layout, or the runner's reported work
+// dir also through a symlink or resolved path, and nothing else (4689.1,
+// 4745.1).
+func TestInJobWorkDir(t *testing.T) {
+	for _, tc := range []struct {
+		cwd, reported string
+		want          bool
+	}{
+		{"/home/u/.cache/waypoint/runner/work/job12-345/cmd", "", true},
+		{`C:\Users\u\AppData\Local\waypoint\runner\work\job9-55`, "", true},
+		{"/var/wp/work/job12-345", "/var/wp/work", true},
+		{"/var/wp/work/job12-345", "/var/wp/work/", true},
+		{"/private/var/wp/work/job12-345", "/var/wp/work", true},
+		{"/mnt/big/wp/work/job12-345", "/home/u/wp/work", true},
+		{`D:\wp\work\job8-1\src`, "D:/wp/work", true},
+		{"/var/wp/work/job12-345", "", false},
+		{"/home/pat/work/job12-1", "/var/wp/work", false},
+		{"/home/pat/work/job12-1", "", false},
+		{"/home/pat/work/job12-1", "/work", false},
+		{"/work/job12-1", "/work", true},
+	} {
+		_, dir := jobWorktreeOf(tc.cwd)
+		if got := inJobWorkDir(dir, tc.reported); got != tc.want {
+			t.Errorf("inJobWorkDir(%q, %q) = %v, want %v", dir, tc.reported, got, tc.want)
 		}
 	}
 }
