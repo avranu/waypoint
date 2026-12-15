@@ -88,9 +88,12 @@ func (c *cli) maybeUpload(ix *codeindex.Index) {
 		return
 	}
 	exe, err := selfExe()
-	if err != nil {
-		return
+	if err != nil || throwawayBuild(exe) {
+		return // startDetached would refuse it, after the stamp
 	}
+	// Stamped before the start: the stamp is what keeps the next command from
+	// starting a second upload, and the upload writes its own when it ends.
+	writeUploadStamp(stamp, uploadStamp{At: time.Now(), OK: true})
 	logf, err := os.OpenFile(filepath.Join(filepath.Dir(ix.DBPath), "upload.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) // #nosec G304 -- git dir
 	if err != nil {
 		return
@@ -103,9 +106,6 @@ func (c *cli) maybeUpload(ix *codeindex.Index) {
 		_ = logf.Close()
 		return
 	}
-	// Stamped once it started: a build that may not start one (go run, go
-	// test) doesn't put off the next upload.
-	writeUploadStamp(stamp, uploadStamp{At: time.Now(), OK: true})
 	go func() { _ = cmd.Wait() }()
 	_ = logf.Close()
 }

@@ -27,6 +27,9 @@ import (
 	"git.jmann.me/claude/waypoint/internal/testnet"
 )
 
+// realRunWpNext is runWpNext as wp has it; TestMain stubs that one.
+var realRunWpNext func(context.Context, string, []string, string, string) (string, error)
+
 // TestMain keeps the agent detection out of the tests: they may run
 // inside a coding agent's shell.
 func TestMain(m *testing.M) {
@@ -51,6 +54,7 @@ func TestMain(m *testing.M) {
 	_ = os.Setenv(slotCPUEnv, "off") // tests that want a bound set it
 	sandboxHelperSocket = "/nonexistent/waypoint-sandboxd.sock"
 	testnet.Guard()
+	realRunWpNext = runWpNext
 	runWpNext = func(context.Context, string, []string, string, string) (string, error) {
 		return "", errors.New("wp next isn't run in tests")
 	}

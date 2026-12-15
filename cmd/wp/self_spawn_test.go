@@ -163,15 +163,32 @@ func TestDetachedSelfSpawnsRefuseThrowawayBuild(t *testing.T) {
 }
 
 // WP-2413: a run of wp that the caller waits for isn't made of a go test
-// binary either (it would run the test suite, not wp).
+// binary either (it would run the test suite, not wp). The error must be the
+// refusal: a run that was started fails here too, for want of a repository.
 func TestSelfRunsRefuseTestBinary(t *testing.T) {
 	c, _ := selfSpawnEnv(t)
 	t.Chdir(t.TempDir())
-	if _, err := shipScopedCheck(c); err == nil {
-		t.Errorf("shipScopedCheck ran the test binary; want an error")
+	const refusal = "won't run the test binary"
+	if _, err := shipScopedCheck(c); err == nil || !strings.Contains(err.Error(), refusal) {
+		t.Errorf("shipScopedCheck: %v; want %q", err, refusal)
 	}
-	if _, err := runWpNext(context.Background(), t.TempDir(), os.Environ(), "WP-2413", "--assigned"); err == nil {
-		t.Errorf("runWpNext ran the test binary; want an error")
+	if _, err := realRunWpNext(context.Background(), t.TempDir(), os.Environ(), "WP-2413", "--assigned"); err == nil || !strings.Contains(err.Error(), refusal) {
+		t.Errorf("runWpNext: %v; want %q", err, refusal)
+	}
+}
+
+// WP-2413: maybeUpload stamps the upload before it starts it, so a command
+// that runs meanwhile doesn't start a second one, and the stamp the upload
+// writes when it ends isn't overwritten. A start that fails shows the order:
+// the stamp is there all the same.
+func TestMaybeUploadStampsBeforeStart(t *testing.T) {
+	c, ix := selfSpawnEnv(t)
+	old := selfExe
+	selfExe = func() (string, error) { return filepath.Join(ix.Root, "no-such-wp"), nil }
+	t.Cleanup(func() { selfExe = old })
+	c.maybeUpload(ix)
+	if s := readUploadStamp(uploadStampPath(ix)); uploadDue(s, time.Now()) {
+		t.Errorf("stamp after maybeUpload = %+v; the next command would start another upload", s)
 	}
 }
 
