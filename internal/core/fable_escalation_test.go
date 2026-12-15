@@ -483,6 +483,9 @@ func TestFableEscalationRaisesAHighStakesReviewer(t *testing.T) {
 	box := a.fableBox("auditbox", FeatureGatewayAudit)
 	j, in := a.claimAs(box)
 	for j.ID != *rv.JobID {
+		// The round's own audit holds its panel while it runs, and the
+		// reviewer's audit waits for it for a quarter hour (WP-2398).
+		a.tick(siblingPanelDeferWindow)
 		j, in = a.claimAs(box)
 	}
 	wantModel(t, "reviewer", in, tempFableModel, "sonnet")
