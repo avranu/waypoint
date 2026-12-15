@@ -562,12 +562,11 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 	}
 	// Reopening reopens the forge thread first (or is refused while it stays
 	// resolved: the next check would close the finding again) and holds
-	// threadMu through the write, so a dismissal's background resolve (which
+	// lockThreads through the write, so a dismissal's background resolve (which
 	// re-reads the state under the same lock) can't land between the two
 	// (WP-2379).
 	if to == FindingOpen {
-		s.threadMu.Lock()
-		defer s.threadMu.Unlock()
+		defer s.lockThreads(pr.ID)()
 		if err := s.reopenFindingThread(ctx, pr, fnd); err != nil {
 			return nil, err
 		}
@@ -613,12 +612,22 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 	return &out.BotFinding, nil
 }
 
+// lockThreads serialises, for one pull request, resolving and unresolving
+// finding threads on the forge with the state changes they go with. It is held
+// across forge calls, so it is per pull request: a slow forge holds up only
+// that pull request's threads (WP-2379).
+func (s *Service) lockThreads(prID int64) (unlock func()) {
+	return s.threadLocks.lock(strconv.FormatInt(prID, 10))
+}
+
 // reopenFindingThread makes sure a finding being reopened in Waypoint has
 // no resolved thread on the forge, since syncFindings closes an open finding
 // whose thread reads as resolved. It reopens the thread; when the forge won't
 // (no route before Forgejo 18, a refusal, a comment deleted since), it reads
 // the thread the way syncFindings does and refuses the reopen only if the
-// thread is there and still resolved. Callers hold threadMu.
+// thread is there and still resolved, or is resolved by someone it can't look
+// up just now (a later check that can would close the finding again). Callers
+// hold lockThreads.
 func (s *Service) reopenFindingThread(ctx context.Context, pr *PullRequest, fnd *findingRow) error {
 	if fnd.threadID == "" && fnd.commentID == "" {
 		return nil
@@ -651,6 +660,10 @@ func (s *Service) reopenFindingThread(ctx context.Context, pr *PullRequest, fnd 
 		}
 		if m := matchThread(th, findings, ours); m == nil || m.ID != fnd.ID {
 			continue
+		}
+		if th.resolveUnchecked {
+			s.log.WarnContext(ctx, "unresolve finding thread", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", uerr, "resolver", "unchecked")
+			return invalid("the forge didn't reopen the finding's thread (%v) and who resolved it couldn't be checked: try again, or reopen the conversation there first", uerr)
 		}
 		if th.Resolved {
 			s.log.WarnContext(ctx, "unresolve finding thread", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", uerr)
@@ -839,12 +852,11 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 			}
 		}
 	}
-	// Under threadMu with the state read again: a finding reopened since
+	// Under lockThreads with the state read again: a finding reopened since
 	// (decideFinding unresolves under the same lock) must not be resolved.
 	// The replies above read it too, without the lock: a reopen racing them
 	// at worst leaves a note, which a resolve can't be taken back as easily.
-	s.threadMu.Lock()
-	defer s.threadMu.Unlock()
+	defer s.lockThreads(pr.ID)()
 	for _, rt := range resolved {
 		if s.findingMovedOn(ctx, pr, rt.fnd) {
 			continue

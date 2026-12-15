@@ -236,12 +236,11 @@ func (s *Service) UnresolveReviewComments(ctx context.Context, actor *Actor, ids
 }
 
 // unresolveReviewComment reopens one comment: its forge thread, then (under
-// threadMu, like a finding's reopen in decideFinding) its verdict and its
+// lockThreads, like a finding's reopen in decideFinding) its verdict and its
 // finding. A finding reopened with it must not keep a resolved thread on the
 // forge, or the next check would close it again (reopenFindingThread).
 func (s *Service) unresolveReviewComment(ctx context.Context, rc *PRReviewComment, pr *PullRequest, by rcBy) error {
-	s.threadMu.Lock()
-	defer s.threadMu.Unlock()
+	defer s.lockThreads(pr.ID)()
 	reopened := false
 	if rc.Resolved && rc.Kind == "inline" && rc.threadID != "" {
 		if th, ok := s.Forges.(ForgeThreads); ok {

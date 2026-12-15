@@ -99,9 +99,9 @@ type Service struct {
 	pushHTTP *http.Client
 	Hub      *Hub
 
-	// threadMu orders forge resolve/unresolve calls on finding threads against
-	// a finding's state change (WP-2379).
-	threadMu sync.Mutex
+	// threadLocks orders forge resolve/unresolve calls on a pull request's
+	// finding threads against the findings' state changes (lockThreads).
+	threadLocks keyedMutex
 
 	k              *kernel.Kernel
 	mailer         *email.Mailer    // no access checks: automation sends through it

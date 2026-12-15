@@ -180,18 +180,18 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 		return res, err
 	}
 	if ans.Action == "withdraw" {
-		// Under threadMu with the state read again, like closeFindingThreads:
+		// Under lockThreads with the state read again, like closeFindingThreads:
 		// a finding reopened in Waypoint since the withdrawal keeps its
 		// thread open (WP-2379).
 		withdrawn := *fnd
 		withdrawn.State = FindingWithdrawn
-		s.threadMu.Lock()
+		unlock := s.lockThreads(pr.ID)
 		if !s.findingMovedOn(ctx, pr, &withdrawn) {
 			if err := cl.ResolveThread(ctx, bf, pr.Repo, fp, *th); err != nil && !errors.Is(err, ErrUnsupported) {
 				s.log.WarnContext(ctx, "resolve a withdrawn finding's thread", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", err)
 			}
 		}
-		s.threadMu.Unlock()
+		unlock()
 	}
 	res.summary = map[string]string{
 		"stand_by":    "Stood by the finding",

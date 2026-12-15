@@ -275,6 +275,116 @@ func TestReopenFindingResolvedOnForgeWithoutUnresolve(t *testing.T) {
 	}
 }
 
+// A resolved thread whose resolver can't be looked up just now refuses the
+// reopen too: the check that can look them up would close the finding again.
+func TestReopenFindingRefusedWhileResolverUnchecked(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.gate("P2")
+	se.pullHook("opened", testPR)
+	se.drain()
+	fs := se.findings(5)
+	if _, err := se.s.DismissFinding(se.ctx, se.admin, fs[0].ID, "false positive"); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	se.sg.resolve(0, "sam")
+	se.sg.sm.Lock()
+	se.sg.unresolveErr = errors.New("403 forbidden")
+	se.sg.sm.Unlock()
+	if _, err := se.s.db.W.Exec(`ALTER TABLE forge_people RENAME TO forge_people_away`); err != nil {
+		t.Fatal(err)
+	}
+	_, err := se.s.ReopenFinding(se.ctx, se.admin, fs[0].ID)
+	se.s.Wait()
+	if _, rerr := se.s.db.W.Exec(`ALTER TABLE forge_people_away RENAME TO forge_people`); rerr != nil {
+		t.Fatal(rerr)
+	}
+	if !IsInvalid(err) || !strings.Contains(err.Error(), "who resolved it couldn't be checked") {
+		t.Fatalf("ReopenFinding = %v, want refused while the resolver can't be checked", err)
+	}
+	if got := se.findings(5); got[0].State != FindingDismissed {
+		t.Fatalf("finding after a refused reopen = %s, want dismissed", got[0].State)
+	}
+}
+
+// A forge that hangs on one pull request's thread holds up only that pull
+// request's threads, not every other's.
+func TestThreadLockIsPerPullRequest(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	defer se.s.lockThreads(1)()
+	done := make(chan struct{})
+	go func() {
+		se.s.lockThreads(2)()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("another pull request's thread lock waited for this one's")
+	}
+}
+
+// A verdict given on a comment loaded before its finding changed state
+// doesn't overwrite the newer state: a finding settled since keeps how it was
+// settled, and one reopened since stays open with its thread unresolved.
+func TestVerdictOnStaleCommentKeepsNewerFindingState(t *testing.T) {
+	load := func(se *shipEnv) *PRReviewComment {
+		t.Helper()
+		list, err := se.s.ListReviewComments(se.ctx, se.admin, se.pr(5).ID)
+		if err != nil || len(list) != 1 || list[0].Kind != "inline" || list[0].FindingID == 0 {
+			t.Fatalf("list = %+v %v", list, err)
+		}
+		return list[0]
+	}
+	start := func() *shipEnv {
+		se := newShipEnv(t, "forgejo")
+		se.gate("P2")
+		se.pullHook("opened", testPR)
+		se.drain()
+		return se
+	}
+	by := rcBy{kind: "person", name: "ada"}
+
+	t.Run("settled since", func(t *testing.T) {
+		se := start()
+		stale := load(se)
+		if _, err := se.s.DismissFinding(se.ctx, se.admin, stale.FindingID, "false positive"); err != nil {
+			t.Fatal(err)
+		}
+		se.s.Wait()
+		if err := se.s.markComment(se.ctx, se.pr(5), stale, VerdictResolved, "done", "", by, 0); err != nil {
+			t.Fatal(err)
+		}
+		if got := se.findings(5); got[0].State != FindingDismissed {
+			t.Fatalf("finding = %s, want the dismissal kept", got[0].State)
+		}
+	})
+
+	t.Run("reopened since", func(t *testing.T) {
+		se := start()
+		id := load(se).FindingID
+		if _, err := se.s.DismissFinding(se.ctx, se.admin, id, "false positive"); err != nil {
+			t.Fatal(err)
+		}
+		se.s.Wait()
+		stale := load(se)
+		if _, err := se.s.ReopenFinding(se.ctx, se.admin, id); err != nil {
+			t.Fatal(err)
+		}
+		se.s.Wait()
+		if err := se.s.markComment(se.ctx, se.pr(5), stale, VerdictResolved, "done", "", by, 0); err != nil {
+			t.Fatal(err)
+		}
+		if se.sg.threads[0].Resolved {
+			t.Fatal("the reopened finding's thread was resolved by a verdict on its older state")
+		}
+		se.s.checkPR(se.ctx, se.pr(5).ID, "test")
+		if got := se.findings(5); got[0].State != FindingOpen {
+			t.Fatalf("finding = %s, want it still open", got[0].State)
+		}
+	})
+}
+
 // A reopen right after a dismissal must win over the dismissal's background
 // resolve, whichever reaches the forge first.
 func TestReopenFindingRacesDismissalResolve(t *testing.T) {

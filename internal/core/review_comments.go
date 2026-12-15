@@ -942,7 +942,20 @@ func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc 
 	// A dismissal resolves the thread only of a Waypoint finding's comment: a
 	// person's conversation stays open on the forge (WP-2379).
 	resolveOn := to == VerdictFixed || to == VerdictRejected || to == VerdictResolved || to == VerdictDeferred || (to == VerdictDismissed && rc.FindingID != 0)
+	// The finding's state is read again in the write: rc may have been loaded
+	// a while ago, and a verdict settles only a finding that is still as it was
+	// then. One someone else closed since keeps their decision; one reopened
+	// since stays open, thread included.
+	findingState, reopened := rc.findingState, false
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		if rc.FindingID != 0 {
+			cur, err := s.findingByID(ctx, t, rc.FindingID)
+			if err != nil {
+				return err
+			}
+			findingState = cur.State
+			reopened = cur.State == FindingOpen && rc.findingState != FindingOpen
+		}
 		if err := s.recordVerdict(ctx, t, rc.id, pr.ID, to, note, fixSHA, posted, by, round, ""); err != nil {
 			return err
 		}
@@ -961,7 +974,7 @@ func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc 
 				return err
 			}
 		}
-		if rc.FindingID != 0 && slices.Contains([]string{VerdictRejected, VerdictDismissed, VerdictResolved, VerdictDeferred}, to) && rc.findingState == FindingOpen {
+		if rc.FindingID != 0 && slices.Contains([]string{VerdictRejected, VerdictDismissed, VerdictResolved, VerdictDeferred}, to) && findingState == FindingOpen && !reopened {
 			fb := findingBy(by)
 			if fb.kind == "babysitter" {
 				fb.kind = "system"
@@ -973,7 +986,7 @@ func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc 
 			if _, err := s.setFindingState(ctx, t, rc.FindingID, state, fb, pr.HeadSHA, cmp(note, state)); err != nil {
 				return err
 			}
-			rc.findingState = state
+			findingState = state
 		}
 		rc.Verdict = to
 		projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo)
@@ -985,14 +998,14 @@ func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc 
 	}); err != nil {
 		return err
 	}
+	rc.findingState = findingState
 	// The thread is resolved once the verdict and the finding's state are
 	// committed, so a refused write leaves the forge as it was, and under
-	// threadMu with the finding's state read again: one reopened since is
+	// lockThreads with the finding's state read again: one reopened since is
 	// left open (WP-2379).
-	if resolveOn && rc.Kind == "inline" && rc.threadID != "" {
+	if resolveOn && !reopened && rc.Kind == "inline" && rc.threadID != "" {
 		if th, ok := s.Forges.(ForgeThreads); ok {
-			s.threadMu.Lock()
-			defer s.threadMu.Unlock()
+			defer s.lockThreads(pr.ID)()
 			if rc.FindingID != 0 && s.findingMovedOn(ctx, pr, &findingRow{ID: rc.FindingID, State: rc.findingState}) {
 				return nil
 			}
