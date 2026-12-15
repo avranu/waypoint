@@ -61,6 +61,11 @@ var (
 	// me:R-3) inside a candidate auto-question title, avoiding hyphenated or
 	// path tokens like foo-R-12.
 	autoRequestRefRE = lazyre.New(`(?i)(?:^|[^\p{L}\p{N}_/-])(?:([a-z][a-z0-9]{0,9}|me):)?r-(\d+)\b`)
+
+	// directRequestImperativeRE matches a bare imperative whose only object is
+	// one or more request references (e.g. "Please approve R-672."), distinct
+	// from a new imperative ask that merely mentions an open request as context.
+	directRequestImperativeRE = lazyre.New(`(?i)^(?:please\s+)?(?:approve|confirm|decide|answer|review)\s+(?:request\s+)?(?:(?:[a-z][a-z0-9]{0,9}|me):)?r-\d+(?:\s*(?:,|and)\s*(?:(?:[a-z][a-z0-9]{0,9}|me):)?r-\d+)*\s*[.!]?$`)
 )
 
 func parsePromptEventData(detail, rawData string) (text string, nonHuman bool) {
@@ -170,16 +175,11 @@ func similarTitles(a, b string) bool {
 	return union > 0 && float64(inter)/float64(union) >= 0.6
 }
 
-// reiteratesOpenRequest reports whether title only points at requests that are
-// already open for userID without asking a new question (e.g. "Still waiting
-// on you: R-672 and R-669 are open" or "Please approve WP:R-672"). Explicit
-// questions ending in '?' or decisionRE phrasing ("Should I withdraw R-471?")
-// still file.
-func reiteratesOpenRequest(ctx context.Context, t *tx, userID int64, title string) (bool, error) {
-	if endsWithQuestionMark(title) || decisionRE.MatchString(title) {
-		return false, nil
-	}
-	matches := autoRequestRefRE.FindAllStringSubmatch(title, -1)
+// clauseRefsOpenRequest reports whether clause names at least one currently
+// open request for userID. Bare R-N references stay scoped to sessionProjectID
+// when the session belongs to a project, preventing cross-project collisions.
+func clauseRefsOpenRequest(ctx context.Context, t *tx, userID int64, sessionProjectID sql.NullInt64, clause string) (bool, error) {
+	matches := autoRequestRefRE.FindAllStringSubmatch(clause, -1)
 	if len(matches) == 0 {
 		return false, nil
 	}
@@ -195,6 +195,8 @@ func reiteratesOpenRequest(ctx context.Context, t *tx, userID int64, title strin
 			err = t.QueryRowContext(ctx, `SELECT 1 FROM requests WHERE user_id = ? AND project_id IS NULL AND state = 'open' AND number = ? LIMIT 1`, userID, num).Scan(&one)
 		case projKey != "":
 			err = t.QueryRowContext(ctx, `SELECT 1 FROM requests r JOIN projects p ON p.id = r.project_id WHERE r.user_id = ? AND r.state = 'open' AND r.number = ? AND lower(p.key) = lower(?) LIMIT 1`, userID, num, projKey).Scan(&one)
+		case sessionProjectID.Valid:
+			err = t.QueryRowContext(ctx, `SELECT 1 FROM requests WHERE user_id = ? AND project_id = ? AND state = 'open' AND number = ? LIMIT 1`, userID, sessionProjectID.Int64, num).Scan(&one)
 		default:
 			err = t.QueryRowContext(ctx, `SELECT 1 FROM requests WHERE user_id = ? AND state = 'open' AND number = ? LIMIT 1`, userID, num).Scan(&one)
 		}
@@ -206,6 +208,47 @@ func reiteratesOpenRequest(ctx context.Context, t *tx, userID int64, title strin
 		}
 	}
 	return false, nil
+}
+
+// reiteratesOpenRequest reports whether title only points at requests that are
+// already open for userID without asking a new question (e.g. "Still waiting
+// on you: R-672 and R-669 are open" or "Please approve WP:R-672"). Explicit
+// questions ending in '?', decisionRE phrasing ("Should I withdraw R-471?"),
+// non-bare imperatives ("Confirm whether the R-12 fix covers WP-99"), and
+// asking clauses that don't themselves reference an open request still file.
+func reiteratesOpenRequest(ctx context.Context, t *tx, userID int64, sessionProjectID sql.NullInt64, title string) (bool, error) {
+	if endsWithQuestionMark(title) || decisionRE.MatchString(title) {
+		return false, nil
+	}
+	clauses := strings.Split(title, ";")
+	sawAskClause := false
+	for _, rawClause := range clauses {
+		c := strings.TrimLeft(strings.TrimSpace(strings.ReplaceAll(rawClause, "**", "")), "*_ ")
+		if c == "" {
+			continue
+		}
+		isAskClause := len(clauses) == 1 ||
+			directRequestImperativeRE.MatchString(c) ||
+			waitingRE.MatchString(c) ||
+			headRE.MatchString(c) ||
+			needsColonRE.MatchString(c) ||
+			imperativeRE.MatchString(c)
+		if !isAskClause {
+			continue
+		}
+		sawAskClause = true
+		if imperativeRE.MatchString(c) && !directRequestImperativeRE.MatchString(c) {
+			return false, nil
+		}
+		hasOpen, err := clauseRefsOpenRequest(ctx, t, userID, sessionProjectID, c)
+		if err != nil {
+			return false, err
+		}
+		if !hasOpen {
+			return false, nil
+		}
+	}
+	return sawAskClause, nil
 }
 
 // autoFileQuestion files the question msg ends on, unless the turn belongs to
@@ -228,7 +271,7 @@ func (s *Service) autoFileQuestion(ctx context.Context, t *tx, actor *Actor, x *
 	if err != nil || skip {
 		return err
 	}
-	reit, err := reiteratesOpenRequest(ctx, t, actor.ID(), title)
+	reit, err := reiteratesOpenRequest(ctx, t, actor.ID(), x.projectID, title)
 	if err != nil || reit {
 		return err
 	}

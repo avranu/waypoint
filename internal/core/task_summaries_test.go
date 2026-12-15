@@ -29,6 +29,8 @@ func TestSummaryAsks(t *testing.T) {
 		{"a paragraph under the heading", "Done.\n\nWaiting on you:\nRotate the forge token before Friday.\n\nCI is green.", []string{"Rotate the forge token before Friday."}},
 		{"a table", "Waiting on you:\n\n| What | Why |\n|---|---|\n| Rotate the token | it expires |\n", []string{"Rotate the token: it expires"}},
 		{"negations", "Waiting on you: no action needed.\n\n## Open questions\n- N/A\n\nWaiting on you: nobody.", nil},
+		{"status recaps unchanged", "The items waiting on you are unchanged: the guard is still off, and R-672 is open.\n\n**Waiting on you:** unchanged from earlier.\n\nOpen questions: none.", nil},
+		{"waiting with second-clause nothing", "Still waiting on you to pick a region; nothing else is blocked.", []string{"Still waiting on you to pick a region; nothing else is blocked."}},
 	}
 	for _, c := range cases {
 		got := summaryAsks(c.msg)

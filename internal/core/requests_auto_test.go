@@ -859,13 +859,78 @@ The WP-2396 worker is still running. The items waiting on you are unchanged: the
 		t.Fatalf("decisionRE ask mentioning open request did not file: got %d open, want 5", got)
 	}
 
-	// Once a request is closed, mentioning a non-open code does not falsely
-	// suppress a waiting statement.
+	// New imperative or multi-clause asks that cite an open request as context
+	// must NOT be suppressed (Audit 4700.4).
+	stopOther("sup-ask-imp1", "Please approve the WP-2400 scope; it depends on "+q1.Code+" staying open.")
+	if got := len(r.requests("open")); got != 6 {
+		t.Fatalf("imperative ask citing open request did not file: got %d open, want 6", got)
+	}
+	stopOther("sup-ask-imp2", "Confirm whether the "+q1.Code+" fix also covers WP-99 before I ship.")
+	if got := len(r.requests("open")); got != 7 {
+		t.Fatalf("confirm ask citing open request did not file: got %d open, want 7", got)
+	}
+	stopOther("sup-ask-clause", "Waiting on your approval of the deploy; same blocker as "+q1.Code+".")
+	if got := len(r.requests("open")); got != 8 {
+		t.Fatalf("waiting ask with open ref only in second clause did not file: got %d open, want 8", got)
+	}
+
+	// A bare R-1 in a DIFFERENT project must NOT be suppressed by an open R-1
+	// in r.p (Audit 4700.2).
+	p2 := r.project(r.admin, "Beta", "kanban")
+	if err := r.s.SetMember(r.ctx, r.admin, p2.Key, "ana", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	tick(time.Second)
+	resP2, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+		hook("box", "beta-1", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = "status check" }),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET project_id = ? WHERE id = ?`, p2.ID, resP2.Session); err != nil {
+		t.Fatal(err)
+	}
+	tick(time.Second)
+	if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+		hook("box", "beta-1", "Stop", func(h *HookEvent) { h.LastMessage = "Waiting on your approval of R-1." }),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(r.requests("open")); got != 9 {
+		t.Fatalf("bare R-1 in another project was falsely suppressed: got %d open, want 9", got)
+	}
+
+	// Once a request is closed, mentioning that closed request ref (q2.Ref),
+	// its bare code inside its own project (q2.Code), or a non-existent code
+	// (R-999) must not suppress filing (Audit 4700.2, 4700.16).
 	if _, err := r.s.DecideRequest(r.ctx, r.ana, q2.Ref, RequestDecision{Decision: "dismiss"}); err != nil {
 		t.Fatal(err)
 	}
-	stopOther("sup-ask-3", "Waiting on your call for R-999.")
-	if got := len(r.requests("open")); got != 5 {
-		t.Fatalf("non-open ref should not suppress: got %d open, want 5", got)
+	stopOther("sup-ask-closed-ref", "Waiting on your call for "+q2.Ref+".")
+	if got := len(r.requests("open")); got != 9 {
+		t.Fatalf("closed request ref %s falsely suppressed: got %d open, want 9", q2.Ref, got)
+	}
+	tick(time.Second)
+	resSameProj, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+		hook("box", "acme-closed-ref", "UserPromptSubmit", func(h *HookEvent) { h.Prompt = "status check" }),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET project_id = ? WHERE id = ?`, r.p.ID, resSameProj.Session); err != nil {
+		t.Fatal(err)
+	}
+	tick(time.Second)
+	if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+		hook("box", "acme-closed-ref", "Stop", func(h *HookEvent) { h.LastMessage = "Waiting on your call for " + q2.Code + "." }),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(r.requests("open")); got != 10 {
+		t.Fatalf("closed bare ref %s in same project falsely suppressed: got %d open, want 10", q2.Code, got)
+	}
+	stopOther("sup-ask-missing", "Waiting on your call for R-999.")
+	if got := len(r.requests("open")); got != 11 {
+		t.Fatalf("non-existent ref R-999 falsely suppressed: got %d open, want 11", got)
 	}
 }

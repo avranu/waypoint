@@ -101,6 +101,12 @@ func TestTrailingQuestion(t *testing.T) {
 		// A genuine question after or alongside a status recap still files.
 		{"unchanged then question", "The items waiting on you are unchanged. Should I start WP-2400?", "Should I start WP-2400?"},
 		{"unchanged with decision phrase", "The items waiting on you are unchanged, but let me know whether to release v2.", "The items waiting on you are unchanged, but let me know whether to release v2."},
+		// Real asks that mention "nothing"/"none"/"no changes" in another clause must NOT be suppressed (Audit 4700.3).
+		{"waiting with second-clause nothing", "Still waiting on you to pick a region; nothing else is blocked.", "Still waiting on you to pick a region; nothing else is blocked."},
+		{"waiting with second-clause none", "Still waiting on you to approve the deploy; none of the others matter.", "Still waiting on you to approve the deploy; none of the others matter."},
+		{"no changes then waiting", "No changes to the repo; still waiting on your decision.", "No changes to the repo; still waiting on your decision."},
+		// Shared header vocabulary covers plural "Open questions:" too (Audit 4700.14).
+		{"open questions plural header", "Open questions: which database backend to ship.", "Open questions: which database backend to ship."},
 	}
 	for _, c := range cases {
 		got, ok := trailingQuestion(c.msg)
