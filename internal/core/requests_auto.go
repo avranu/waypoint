@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,6 +56,11 @@ var (
 	// (e.g. `claude --agent adversarial-review`), without matching general
 	// custom coding agents passed via `--agent <name>`.
 	reviewAgentTypeRE = lazyre.New(`(?i)^(?:adversarial[- ]?(?:review(?:er)?|audit(?:or)?)|(?:read[- ]?only[- ]?)?(?:code|pr)[ -]?reviewer)$`)
+
+	// autoRequestRefRE matches explicit request references (R-672, WP:R-669,
+	// me:R-3) inside a candidate auto-question title, avoiding hyphenated or
+	// path tokens like foo-R-12.
+	autoRequestRefRE = lazyre.New(`(?i)(?:^|[^\p{L}\p{N}_/-])(?:([a-z][a-z0-9]{0,9}|me):)?r-(\d+)\b`)
 )
 
 func parsePromptEventData(detail, rawData string) (text string, nonHuman bool) {
@@ -163,10 +170,49 @@ func similarTitles(a, b string) bool {
 	return union > 0 && float64(inter)/float64(union) >= 0.6
 }
 
+// reiteratesOpenRequest reports whether title only points at requests that are
+// already open for userID without asking a new question (e.g. "Still waiting
+// on you: R-672 and R-669 are open" or "Please approve WP:R-672"). Explicit
+// questions ending in '?' or decisionRE phrasing ("Should I withdraw R-471?")
+// still file.
+func reiteratesOpenRequest(ctx context.Context, t *tx, userID int64, title string) (bool, error) {
+	if endsWithQuestionMark(title) || decisionRE.MatchString(title) {
+		return false, nil
+	}
+	matches := autoRequestRefRE.FindAllStringSubmatch(title, -1)
+	if len(matches) == 0 {
+		return false, nil
+	}
+	for _, m := range matches {
+		projKey := strings.TrimSpace(m[1])
+		num, err := strconv.Atoi(m[2])
+		if err != nil || num <= 0 {
+			continue
+		}
+		var one int
+		switch {
+		case strings.EqualFold(projKey, "me"):
+			err = t.QueryRowContext(ctx, `SELECT 1 FROM requests WHERE user_id = ? AND project_id IS NULL AND state = 'open' AND number = ? LIMIT 1`, userID, num).Scan(&one)
+		case projKey != "":
+			err = t.QueryRowContext(ctx, `SELECT 1 FROM requests r JOIN projects p ON p.id = r.project_id WHERE r.user_id = ? AND r.state = 'open' AND r.number = ? AND lower(p.key) = lower(?) LIMIT 1`, userID, num, projKey).Scan(&one)
+		default:
+			err = t.QueryRowContext(ctx, `SELECT 1 FROM requests WHERE user_id = ? AND state = 'open' AND number = ? LIMIT 1`, userID, num).Scan(&one)
+		}
+		if err == nil {
+			return true, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
 // autoFileQuestion files the question msg ends on, unless the turn belongs to
 // a subagent, read-only runner job, or review session, the agent
 // asked something in this turn already (a request of its own, or
-// AskUserQuestion), an earlier Stop of the turn did, or the session has the
+// AskUserQuestion), an earlier Stop of the turn did, the sentence only
+// reiterates already-open requests, or the session has the
 // same question open or decided (or expired) within a day: agents restate what
 // is still open every turn.
 func (s *Service) autoFileQuestion(ctx context.Context, t *tx, actor *Actor, x *AgentSession, ev *HookEvent, at int64) error {
@@ -180,6 +226,10 @@ func (s *Service) autoFileQuestion(ctx context.Context, t *tx, actor *Actor, x *
 	}
 	skip, err := s.nonHumanTurn(ctx, t, x, ev, at)
 	if err != nil || skip {
+		return err
+	}
+	reit, err := reiteratesOpenRequest(ctx, t, actor.ID(), title)
+	if err != nil || reit {
 		return err
 	}
 	start, exclusive, err := turnBoundary(ctx, t, x.ID, at)

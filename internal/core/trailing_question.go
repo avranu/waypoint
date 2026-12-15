@@ -32,7 +32,11 @@ var (
 	headRE = lazyre.New(`(?i)^(?:(?:still )?(?:waiting on you|open question|questions? for you|decisions? for you|decision needed)\s*[:—–-]|still yours to decide[^:]{0,20}:|still (?:open|outstanding)[^:]{0,40}:\s*(?:whether|should|do you|your|the question)|(?:your call|your decision)(?:\s*[:—–-]|\s+on\b)|needs? your (?:decision|call|approval|input)\b)`)
 	// Restating what waits on a person.
 	waitingRE    = lazyre.New(`(?i)(?:\bwaiting (?:on|for) your\b|\bwaiting on you\b\s*(?:is|are|:)|\b(?:still|is|are|only thing)\b[^.]{0,20}\bwaiting on you\b|\byou need to (?:decide|choose|pick|approve)\b|\bsay if you\b)`)
-	notWaitingRE = lazyre.New(`(?i)\b(?:nothing|nobody|no one|none)\b[^.]{0,40}\bwaiting\b`)
+	notWaitingRE = lazyre.New(`(?i)\b(?:nothing|nobody|no one|none|no new(?:\s+\w+){0,2}|no changes?(?:\s+to)?)\b[^.]{0,40}\bwaiting\b`)
+	// Status-only recaps saying what waits on a person hasn't changed, or a
+	// "Waiting on you:" / "Open questions:" header answered with none/unchanged.
+	unchangedWaitingRE = lazyre.New(`(?i)\bwaiting (?:on|for) you\b[^.]{0,30}\b(?:unchanged|the same|same as|remain(?:s)? (?:the )?same|hasn['’]t changed|haven['’]t changed|has not changed|have not changed|not changed|nothing|none)\b`)
+	noneHeadRE         = lazyre.New(`(?i)^(?:(?:still )?(?:waiting on you|open questions?|questions? for you|decisions? for you|decision needed))\s*[:—–-]\s*(?:nothing|none|n/?a|unchanged|same as|the same|no new\b|no changes?\b)`)
 	// What may follow a question without answering it.
 	followRE = lazyre.New(`(?i)^(?:once|until|when|then|otherwise|meanwhile|in the meantime|i['’]ll|i will|after)\b`)
 	// "needs your decision: …" anywhere is a request to decide.
@@ -146,19 +150,30 @@ func onlyWaiting(rest []string) bool {
 	return true
 }
 
+func endsWithQuestionMark(s string) bool {
+	return strings.HasSuffix(strings.TrimRight(strings.TrimSpace(s), "*_\")]”’' `"), "?")
+}
+
+func isWaitingStatusRecap(plain string) bool {
+	return notWaitingRE.MatchString(plain) || unchangedWaitingRE.MatchString(plain) || noneHeadRE.MatchString(plain)
+}
+
 func isAsk(u qUnit) bool {
 	plain := strings.TrimSpace(strings.ReplaceAll(u.text, "**", ""))
 	plain = strings.TrimLeft(plain, "*_ ")
 	if u.heading && !u.inLast {
 		return false
 	}
-	if strings.HasSuffix(strings.TrimRight(plain, "*_\")]”’' `"), "?") {
+	if endsWithQuestionMark(plain) {
 		return u.endOfRun
 	}
 	if courtesyRE.MatchString(plain) {
 		return false
 	}
-	if waitingRE.MatchString(plain) && !notWaitingRE.MatchString(plain) {
+	if isWaitingStatusRecap(plain) {
+		return decisionRE.MatchString(plain) || needsColonRE.MatchString(plain) || imperativeRE.MatchString(plain)
+	}
+	if waitingRE.MatchString(plain) {
 		return true
 	}
 	return decisionRE.MatchString(plain) || headRE.MatchString(plain) || needsColonRE.MatchString(plain) || imperativeRE.MatchString(plain)

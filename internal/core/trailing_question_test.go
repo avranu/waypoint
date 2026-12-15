@@ -89,6 +89,18 @@ func TestTrailingQuestion(t *testing.T) {
 		{"decide then status with already", "Decide between A and B. I already prototyped both.", "Decide between A and B."},
 		{"reply with", "Ready to deploy.\n\nReply with the target environment.", "Reply with the target environment."},
 		{"say the word", "I verified it locally. Say the word and I'll roll it to staging.", "Say the word and I'll roll it to staging."},
+
+		// Status-only waiting recaps (WP-2459: WP:R-674) ask no new question.
+		{"waiting unchanged recap", "The WP-2396 worker is still running. The items waiting on you are unchanged: the guard is still off, and R-672, R-671, R-670 and R-669 are open.", ""},
+		{"waiting same recap", "Nothing else changed, and the items waiting on you are the same as in my earlier summary.", ""},
+		{"no new waiting", "Build passed. No new items are waiting on you.", ""},
+		{"waiting head unchanged", "Waiting on you: unchanged from earlier.", ""},
+		{"bold waiting head unchanged", "**Waiting on you:** unchanged from earlier.", ""},
+		{"open questions none", "Open questions: none.", ""},
+		{"waiting has not changed", "What's waiting on you hasn't changed.", ""},
+		// A genuine question after or alongside a status recap still files.
+		{"unchanged then question", "The items waiting on you are unchanged. Should I start WP-2400?", "Should I start WP-2400?"},
+		{"unchanged with decision phrase", "The items waiting on you are unchanged, but let me know whether to release v2.", "The items waiting on you are unchanged, but let me know whether to release v2."},
 	}
 	for _, c := range cases {
 		got, ok := trailingQuestion(c.msg)

@@ -798,3 +798,74 @@ func TestIsDelegatedPrompt(t *testing.T) {
 		}
 	}
 }
+
+// Turn-end auto-question extraction must not file status-only recaps or
+// summaries that only reiterate already-open requests (WP-2459: WP:R-674),
+// while still filing genuine new questions that mention an open request.
+func TestStopSkipsStatusOnlyAndOpenRequestReiterations(t *testing.T) {
+	r := newReqEnv(t)
+	tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
+	ag := agentActor(r.ana, "anthropic/claude-code")
+
+	// Seed two open project requests (R-1, R-2) and one open personal request (me:R-1)
+	// from session cli-1.
+	q1 := r.ask(RequestInput{Kind: RequestQuestion, Title: "What should happen to WP-1401?", Questions: choiceQ()})
+	q2 := r.ask(RequestInput{Kind: RequestQuestion, Title: "Turn the guard back on?", Questions: choiceQ()})
+	qMe := r.ask(RequestInput{Kind: RequestQuestion, Project: "me", Title: "Personal check?", Questions: choiceQ()})
+	if q1.Code != "R-1" || q2.Code != "R-2" || qMe.Ref != "me:R-1" {
+		t.Fatalf("seeded refs: %s %s %s", q1.Ref, q2.Ref, qMe.Ref)
+	}
+
+	// A second human-driven session (cli-2, like a supervisor thread) ends its
+	// turn with status-only recaps or references to those already-open requests.
+	stopOther := func(sid, msg string) {
+		t.Helper()
+		tick(time.Second)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", sid, "UserPromptSubmit", func(h *HookEvent) { h.Prompt = "status check" }),
+			hook("box", sid, "Stop", func(h *HookEvent) { h.LastMessage = msg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const wpR674Body = `## Defects filed
+- **WP-2424 (high):** quota guard mixes Gemini dollars.
+
+The WP-2396 worker is still running. The items waiting on you are unchanged: the guard is still off, and R-1 and R-2 are open.`
+
+	for i, msg := range []string{
+		wpR674Body,
+		"All workers healthy. The items waiting on you are unchanged: the guard is still off.",
+		"Still waiting on you: R-1 and R-2 are open.",
+		"Waiting on your approval of " + q1.Ref + ".",
+		"Please approve " + q2.Code + ".",
+		"Still waiting on you: me:R-1 is open.",
+		"Still waiting on you:\n\n- R-1 (WP-1401 scope)\n- R-2 (guard)",
+	} {
+		stopOther("sup-skip-"+string(rune('a'+i)), msg)
+		if got := len(r.requests("open")); got != 3 {
+			t.Fatalf("case %d (%q) filed a duplicate request: got %d open, want 3", i, msg, got)
+		}
+	}
+
+	// Genuine new questions mentioning an open request MUST still file.
+	stopOther("sup-ask-1", "Should I withdraw "+q1.Code+" and file one wider request instead?")
+	if got := len(r.requests("open")); got != 4 {
+		t.Fatalf("explicit '?' question mentioning open request did not file: got %d open, want 4", got)
+	}
+	stopOther("sup-ask-2", "Let me know whether to keep "+q2.Ref+" open or close it.")
+	if got := len(r.requests("open")); got != 5 {
+		t.Fatalf("decisionRE ask mentioning open request did not file: got %d open, want 5", got)
+	}
+
+	// Once a request is closed, mentioning a non-open code does not falsely
+	// suppress a waiting statement.
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, q2.Ref, RequestDecision{Decision: "dismiss"}); err != nil {
+		t.Fatal(err)
+	}
+	stopOther("sup-ask-3", "Waiting on your call for R-999.")
+	if got := len(r.requests("open")); got != 5 {
+		t.Fatalf("non-open ref should not suppress: got %d open, want 5", got)
+	}
+}

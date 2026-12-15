@@ -1900,7 +1900,7 @@ func (s *Service) DecideRequest(ctx context.Context, actor *Actor, ref string, i
 	in.Decision = strings.ToLower(strings.TrimSpace(in.Decision))
 	if !actor.ActsAsPerson() {
 		if in.Decision == "done" || in.Decision == "dismiss" {
-			r, err := s.WithdrawRequest(ctx, actor, ref, in.Note)
+			r, err := s.withdrawRequest(ctx, actor, ref, in.Note, false)
 			var perm *PermissionError
 			if errors.Is(err, ErrForbidden) && !errors.As(err, &perm) {
 				return nil, fmt.Errorf("deciding a request is for people, not agents: %w", err)
@@ -2204,10 +2204,55 @@ func (s *Service) SnoozeRequest(ctx context.Context, actor *Actor, ref string, u
 	return s.GetRequest(ctx, actor, strconv.FormatInt(id, 10), 0)
 }
 
+// canWithdrawEndedAsk reports whether actor (a different agent on the same
+// user's account) may withdraw r as a moot agent-filed question whose asking
+// session has ended (WP-2459). Change, permission, command, action, env-vouch,
+// and server/babysit requests are never withdrawable by another agent.
+func (s *Service) canWithdrawEndedAsk(ctx context.Context, t *tx, actor *Actor, r *Request, now int64) (bool, error) {
+	if actor == nil || actor.User == nil || r.userID != actor.ID() {
+		return false, nil
+	}
+	if actor.Restricted() || actor.Scope != nil || actor.RunnerJob != 0 || actor.Automation != nil || actor.MCP {
+		return false, nil
+	}
+	if r.Kind != RequestQuestion || r.EnvRead != nil {
+		return false, nil
+	}
+	if r.Agent == "" || strings.HasPrefix(r.Agent, "waypoint/") || !r.sessionID.Valid {
+		return false, nil
+	}
+	var toolUseID string
+	if err := t.QueryRowContext(ctx, `SELECT tool_use_id FROM requests WHERE id = ?`, r.ID).Scan(&toolUseID); err != nil {
+		return false, err
+	}
+	if isReservedAutoToolUseID(toolUseID) {
+		return false, nil
+	}
+	var state string
+	var lastSeen int64
+	var endedAt sql.NullInt64
+	err := t.QueryRowContext(ctx, `SELECT state, last_seen_at, ended_at FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&state, &lastSeen, &endedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return endedAt.Valid || sessionState(state, lastSeen, now) == SessionEnded, nil
+}
+
 // WithdrawRequest takes back an open request: the agent that asked, or the
-// person it is for, no longer needs the answer. reason, if given, is kept
-// as the request's note for the person to read (WP-198).
+// person it is for, no longer needs the answer. Another authorized agent on
+// the same user's account may also withdraw a moot agent-filed question once
+// its asking session has ended, citing the resolution in reason (WP-2459);
+// change, permission, command, action, env-vouch, and server-filed requests
+// remain forbidden. reason, if given, is kept as the request's note for the
+// person to read (WP-198).
 func (s *Service) WithdrawRequest(ctx context.Context, actor *Actor, ref, reason string) (*Request, error) {
+	return s.withdrawRequest(ctx, actor, ref, reason, true)
+}
+
+func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason string, allowEndedOtherAgent bool) (*Request, error) {
 	if err := actor.Need(PermRequestsCreate); err != nil {
 		return nil, err
 	}
@@ -2227,19 +2272,39 @@ func (s *Service) WithdrawRequest(ctx context.Context, actor *Actor, ref, reason
 		if err != nil {
 			return err
 		}
-		if r.userID != actor.ID() || ((actor.Restricted() || actor.AgentName() != "") && r.Agent != actor.AgentName()) {
+		now := s.nowMS()
+		crossAgent := false
+		if r.userID != actor.ID() {
 			return fmt.Errorf("only the agent that asked can withdraw %s: %w", r.Code, ErrForbidden)
+		}
+		if (actor.Restricted() || actor.AgentName() != "") && r.Agent != actor.AgentName() {
+			ok := false
+			if allowEndedOtherAgent {
+				ok, err = s.canWithdrawEndedAsk(ctx, t, actor, r, now)
+				if err != nil {
+					return err
+				}
+			}
+			if !ok {
+				return fmt.Errorf("only the agent that asked can withdraw %s: %w", r.Code, ErrForbidden)
+			}
+			crossAgent = true
 		}
 		if r.State != RequestOpen {
 			return invalid("%s is already %s", r.Code, r.State)
 		}
-		now := s.nowMS()
+		if crossAgent && reason == "" {
+			return invalid("withdrawing another agent's moot question %s requires a reason (-m WHY)", r.Code)
+		}
 		if _, err := t.ExecContext(ctx, `UPDATE requests SET state = 'withdrawn', decision = 'withdraw', note = ?, delivered_at = ?, snoozed_until = NULL, updated_at = ? WHERE id = ?`,
 			reason, now, now, r.ID); err != nil {
 			return err
 		}
 		e := requestEvent(EvRequestUpdated, r.ID, r.Ref, r.Number, r.Kind, RequestWithdrawn, r.userID, r.projectID, r.sessionID, r.Title, r.Agent)
 		e.Data["decision"] = "withdrawn"
+		if crossAgent {
+			e.Data["withdrawn_by"] = actor.AgentName()
+		}
 		t.emit(e)
 		if reason != "" {
 			t.audit(AuditEntry{Action: "request.withdraw", Category: AuditApproval, ProjectID: derefInt(ptrInt(r.projectID)), TargetType: "request", TargetID: r.ID,
