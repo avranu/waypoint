@@ -349,7 +349,12 @@ func TestHealthReviewStatusAndConfigCLI(t *testing.T) {
 		t.Fatalf("ci_backlog check missing after edit")
 	}
 
-	// Config: add custom check combined with schedule flags applies BOTH the check and the schedule flags!
+	// Config: add custom check combined with schedule flags applies BOTH the
+	// check and the schedule flags; --on is the new check's, so it leaves the
+	// monthly schedule off (c10279, c10060).
+	if _, errb, code := runCLIWithMock(t, srv, "WP", "health-review", "config", "--cadence", "monthly", "--off"); code != 0 || cfg.Monthly.Enabled {
+		t.Fatalf("config --cadence monthly --off: code=%d err=%s monthly=%+v", code, errb, cfg.Monthly)
+	}
 	_, errb, code = runCLIWithMock(t, srv, "WP", "health-review", "config",
 		"--add-check", "dep_drift", "--title", "Dependency drift", "--cadence", "monthly", "--check-prompt", "Audit outdated Go deps",
 		"--on", "--at", "08:30", "--month-day", "15", "--wake-on-change", "--extra-prompt", "Check Go security advisories",
@@ -366,12 +371,18 @@ func TestHealthReviewStatusAndConfigCLI(t *testing.T) {
 	if !hasCustom {
 		t.Fatalf("custom check dep_drift not persisted: %+v", cfg.Checks)
 	}
-	if !cfg.Monthly.Enabled || cfg.Monthly.At != "08:30" || cfg.Monthly.MonthDay != 15 || !cfg.Monthly.WakeOnlyOnChange || cfg.Monthly.ExtraPrompt != "Check Go security advisories" {
+	if cfg.Monthly.At != "08:30" || cfg.Monthly.MonthDay != 15 || !cfg.Monthly.WakeOnlyOnChange || cfg.Monthly.ExtraPrompt != "Check Go security advisories" {
 		t.Fatalf("schedule flags alongside --add-check were not applied: %+v", cfg.Monthly)
+	}
+	if cfg.Monthly.Enabled {
+		t.Fatalf("--on with --add-check turned the monthly schedule on: %+v", cfg.Monthly)
+	}
+	if _, errb, code := runCLIWithMock(t, srv, "WP", "health-review", "config", "--cadence", "monthly", "--on"); code != 0 || !cfg.Monthly.Enabled {
+		t.Fatalf("config --cadence monthly --on: code=%d err=%s monthly=%+v", code, errb, cfg.Monthly)
 	}
 
 	// --add-check --off disables only the new check, whichever cadence flags
-	// accompany it; the cadence schedule is left as it was.
+	// accompany it; the cadence schedule is left as it was, as with --on.
 	for _, tc := range []struct {
 		id   string
 		args []string

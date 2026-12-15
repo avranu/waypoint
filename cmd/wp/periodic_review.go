@@ -61,7 +61,9 @@ manual review run, list past runs, and inspect findings and coverage verificatio
 			summary: "view or update periodic review schedules, checks, models, and filing settings",
 			about: `Without edit flags, prints the project's current periodic review configuration
 and all configured checks. With edit flags, reads the current config, applies
-the requested changes, and saves it via PUT.`,
+the requested changes, and saves it via PUT. --on/--off act on the check
+named by --check or --add-check when there is one, and otherwise on the
+--cadence schedule.`,
 			examples: []string{
 				"wp health-review config",
 				"wp health-review config --enable --timezone America/Chicago",
@@ -193,8 +195,8 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 	disable := fs.Bool("disable", false, "disable scheduled periodic reviews for this project")
 
 	cadence := fs.String("cadence", "", "`CADENCE`: daily, weekly, or monthly")
-	on := fs.Bool("on", false, "turn the named --cadence or --check on")
-	off := fs.Bool("off", false, "turn the named --cadence or --check off (with --add-check: add the new check disabled)")
+	on := fs.Bool("on", false, "turn on the check named by --check or --add-check, else the --cadence schedule")
+	off := fs.Bool("off", false, "turn off the check named by --check or --add-check (adding it disabled), else the --cadence schedule")
 	at := fs.String("at", "", "`HH:MM`: schedule time for --cadence (00:00..23:59)")
 	weekday := fs.Int("weekday", -1, "`0-6`: day of week for --cadence weekly (0=Sun..6=Sat)")
 	monthDay := fs.Int("month-day", 0, "`1-28`: day of month for --cadence monthly")
@@ -345,8 +347,7 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 				return fmt.Errorf("check %q already exists; use --check %s to edit it", id, id)
 			}
 		}
-		// With --add-check, --off always disables the new check (never the
-		// cadence schedule), whichever of --cadence/--check-cadence is given.
+		// --on/--off name the check being added, never a schedule.
 		cfg.Checks = append(cfg.Checks, core.PeriodicReviewCheckConfig{
 			ID:      id,
 			Title:   t,
@@ -418,7 +419,11 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 		return c.usage("--on/--off requires --cadence or --check")
 	}
 
-	if strings.TrimSpace(*cadence) != "" && (*addCheckID == "" || hasSchedFlags || *on) {
+	// --on/--off turn a schedule on or off only when no check is named: with
+	// --check or --add-check they are the check's, and --cadence then only
+	// carries schedule flags (or, for --add-check, the check's cadence).
+	checkNamed := *checkID != "" || *addCheckID != ""
+	if strings.TrimSpace(*cadence) != "" && (!checkNamed || hasSchedFlags) {
 		cad := strings.ToLower(strings.TrimSpace(*cadence))
 		if !core.ValidPeriodicReviewCadence(cad) {
 			return c.usage("--cadence must be daily, weekly, or monthly")
@@ -432,13 +437,12 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 		case core.PeriodicCadenceMonthly:
 			sched = &cfg.Monthly
 		}
-		if *checkID == "" {
+		if !checkNamed {
 			if *on {
 				sched.Enabled = true
 				modified = true
 			}
-			// With --add-check, --off disables the new check only.
-			if *off && *addCheckID == "" {
+			if *off {
 				sched.Enabled = false
 				modified = true
 			}
