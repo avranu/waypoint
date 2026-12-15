@@ -100,10 +100,15 @@ func (s *Service) checkQuotaJump(ctx context.Context, t *tx, uid, at int64, rese
 				otherToks[mrKey{m, r}] += toks
 			}
 		}
+		readErr := rows.Err()
 		_ = rows.Close()
 		pick := claudeToks
 		if len(pick) == 0 {
 			pick = otherToks
+		}
+		if readErr != nil {
+			// A read cut short would name the busiest of what it got: name none.
+			pick = nil
 		}
 		var best int64 = -1
 		for k, v := range pick {

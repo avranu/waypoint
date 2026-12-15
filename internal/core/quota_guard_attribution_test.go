@@ -109,7 +109,7 @@ func TestQuotaGuardAttributesRunnerHelperSessions(t *testing.T) {
 		g.me.User.ID, JobAudit, "audit PR #10", "claude",
 		`{"helpers":{"cli":"claude","model":"haiku"}}`,
 		"done", 600, "automation_step",
-		`{"session_id":"main-1","session_ids":["main-1","helper-1","helper-2"],"helper_session_ids":["helper-1","helper-2"],"tokens":{"cost_usd":2},"helpers":[{"check":"quality","cost_usd":0.5},{"check":"verify","cost_usd":0.5},{"check":"reused","cost_usd":9,"reused":true}]}`,
+		`{"session_id":"main-1","session_ids":["main-1","helper-1","helper-2"],"helper_session_ids":["helper-1","helper-2"],"tokens":{"cost_usd":2},"helpers":[{"check":"quality","cost_usd":0.5},{"check":"verify","cost_usd":0.5},{"check":"reused","reused":true}]}`,
 		g.h(2*time.Hour), g.h(2*time.Hour), g.h(2*time.Hour+30*time.Minute))
 	g.usedOn("devbox", "main-1", 2*time.Hour, 100_000)  // $2 Opus
 	g.usedOn("devbox", "helper-1", 2*time.Hour, 25_000) // $0.50 Opus (arbitrary Claude model for exact $0.50)
@@ -282,16 +282,17 @@ func TestGuardLiveSpendFiltersNonClaudeAndCountsHelpers(t *testing.T) {
 		l.me.User.ID, JobAudit, "gw audit", "gateway",
 		`{"helpers":{"cli":"claude","model":"haiku"}}`,
 		"done", 600, "automation_step",
-		`{"tokens":{"cost_usd":80},"helpers":[{"check":"quality","cost_usd":3},{"check":"verify","cost_usd":2},{"check":"old","cost_usd":7,"reused":true}]}`,
+		`{"tokens":{"cost_usd":80},"helpers":[{"check":"quality","cost_usd":3},{"check":"verify","cost_usd":2},{"check":"old","cost_usd":1,"reused":true}]}`,
 		now.Add(-10*time.Minute).UnixMilli(), now.Add(-10*time.Minute).UnixMilli(), now.UnixMilli())
 
 	live, err := l.s.QuotaGuardLiveState(l.ctx, l.me, "", 7)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Expect $10 (claude-auto rise) + $5 (gateway Claude helpers) = $15.
-	if live.HourUSD != 15 {
-		t.Fatalf("live HourUSD = %v, want 15 (gemini/agy-3p/gateway leaked?)", live.HourUSD)
+	// Expect $10 (claude-auto rise) + $6 (gateway Claude helpers, including the
+	// $1 of second reads this job ran on its reused run) = $16 (4588.7).
+	if live.HourUSD != 16 {
+		t.Fatalf("live HourUSD = %v, want 16 (gemini/agy-3p/gateway leaked, or reused run's new reads dropped?)", live.HourUSD)
 	}
 	// Burst floor is $60; must NOT hold despite $490 Gemini + $390 Antigravity 3P spend.
 	if w := l.watch(); w.Hold != nil {

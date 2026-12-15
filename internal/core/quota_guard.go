@@ -607,7 +607,7 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 	}
 	sort.Strings(sessKeys)
 	// A job's Claude cost counts as the larger of its reported Claude cost_usd
-	// (main driver + non-reused Claude helpers) and its linked sessions' priced
+	// (main driver + Claude helpers) and its linked sessions' priced
 	// Claude hours: the hours carry what they can, and what they do not cover
 	// (a model with no price, hours not uploaded yet) is added from cost_usd
 	// below. sessCost is the part of each job's cost_usd the hours cover, the
@@ -807,9 +807,11 @@ type guardJob struct {
 // guardJobClaudeFields extracts the Claude-only reported cost (USD) and all
 // Claude CLI session IDs from the SQL-projected fields of a runner job (avoiding
 // transferring/parsing large input prompts or result answers/findings).
-// Non-Claude jobs (e.g. gateway, antigravity) only contribute their non-reused
-// Claude helper costs and Claude helper session IDs, never their main driver's
-// tokens.cost_usd or non-Claude session_id.
+// Non-Claude jobs (e.g. gateway, antigravity) only contribute their Claude
+// helper costs and Claude helper session IDs, never their main driver's
+// tokens.cost_usd or non-Claude session_id. A reused helper run counts too: the
+// runner carries no cost over from the run it reuses (reuse() leaves cost_usd
+// at 0), so its cost_usd is only the second reads this job ran on it.
 func guardJobClaudeFields(cli, helpersCLI string, tokensCost float64, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON string) (cost float64, sessions []string) {
 	helpersClaude := helpersCLI == "claude" || (helpersCLI == "" && (helpersJSON != "" || helperSessionIDsJSON != ""))
 	if cli == "claude" && tokensCost > 0 {
@@ -818,11 +820,10 @@ func guardJobClaudeFields(cli, helpersCLI string, tokensCost float64, sessionID,
 	if helpersClaude && helpersJSON != "" {
 		var helpers []struct {
 			CostUSD float64 `json:"cost_usd"`
-			Reused  bool    `json:"reused"`
 		}
 		if json.Unmarshal([]byte(helpersJSON), &helpers) == nil {
 			for _, h := range helpers {
-				if !h.Reused && h.CostUSD > 0 {
+				if h.CostUSD > 0 {
 					cost += h.CostUSD
 				}
 			}
