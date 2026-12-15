@@ -178,11 +178,12 @@ func discoverTranscripts(root string, since time.Duration, only []string) ([]usa
 		cut = time.Now().Add(-since)
 	}
 	add := func(f usageFile) {
-		if fi, err := os.Lstat(f.Path); err == nil && fi.Mode().IsRegular() && (cut.IsZero() || fi.ModTime().After(cut)) {
+		if fi, _, _, err := lstatTranscript(f.Path); err == nil && fi.Mode().IsRegular() && (cut.IsZero() || fi.ModTime().After(cut)) {
 			files = append(files, f)
 		}
 	}
 	addSession := func(path string) {
+		path = logicalTranscript(path)
 		base := strings.TrimSuffix(filepath.Base(path), ".jsonl")
 		add(usageFile{Path: path, Session: base, Kind: "main", Main: true})
 		for _, sp := range subagentFiles(filepath.Join(filepath.Dir(path), base, "subagents")) {
@@ -203,7 +204,7 @@ func discoverTranscripts(root string, since time.Duration, only []string) ([]usa
 	if _, err := os.Stat(projects); err != nil {
 		return nil, fmt.Errorf("no Claude Code transcripts at %s (use --dir if your config lives elsewhere)", projects)
 	}
-	mains, err := filepath.Glob(filepath.Join(projects, "*", "*.jsonl"))
+	mains, err := globTranscripts(filepath.Join(projects, "*"))
 	if err != nil {
 		return nil, err
 	}
@@ -237,7 +238,7 @@ func outdatedTranscripts(root string, st *usageState, have []usageFile) []usageF
 	old := map[string]bool{}
 	for p, s := range st.Files {
 		if s != nil && s.outdated() && strings.HasPrefix(p, under) {
-			if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() {
+			if fi, _, gz, err := lstatTranscript(p); err == nil && fi.Mode().IsRegular() && !s.refused(gz, fi.Size()) {
 				old[p] = true
 			}
 		}
@@ -261,13 +262,44 @@ func outdatedTranscripts(root string, st *usageState, have []usageFile) []usageF
 	return out
 }
 
+// globTranscripts lists the transcripts directly in each directory matching
+// dirPattern, as logical (.jsonl) paths: a .jsonl.gz counts as its .jsonl, and
+// when both exist the transcript is listed once.
+func globTranscripts(dirPattern string) ([]string, error) {
+	plain, err := filepath.Glob(dirPattern + string(filepath.Separator) + "*" + transcriptExt)
+	if err != nil {
+		return nil, err
+	}
+	packed, err := filepath.Glob(dirPattern + string(filepath.Separator) + "*" + transcriptGzExt)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(plain)+len(packed))
+	out := make([]string, 0, len(plain)+len(packed))
+	for _, p := range append(plain, packed...) {
+		if p = logicalTranscript(p); !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
 // subagentFiles lists a session's subagent transcripts, including those a
-// workflow started (subagents/workflows/<id>/agent-*.jsonl).
+// workflow started (subagents/workflows/<id>/agent-*.jsonl), as logical
+// (.jsonl) paths; a compressed one is listed under its .jsonl name.
 func subagentFiles(dir string) []string {
 	var out []string
+	seen := map[string]bool{}
 	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
-		if err == nil && d.Type().IsRegular() && strings.HasPrefix(d.Name(), "agent-") && strings.HasSuffix(d.Name(), ".jsonl") {
-			out = append(out, p)
+		if err != nil || !d.Type().IsRegular() || !strings.HasPrefix(d.Name(), "agent-") {
+			return nil
+		}
+		if _, _, ok := transcriptName(d.Name()); ok {
+			if p = logicalTranscript(p); !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
 		}
 		return nil
 	})
@@ -451,12 +483,13 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 			defer wg.Done()
 			for f := range jobs {
 				prev := prevs[f.Path]
-				if fi, err := os.Stat(f.Path); err == nil && prev.FP != "" && prev.Off == fi.Size() && prev.Size == fi.Size() && !prev.outdated() && !prev.metaOutdated(f) {
+				if prev.settled(f) {
 					results <- &usageParsed{File: f, State: prev, From: prev.Off, To: prev.Off}
 					continue
 				}
 				p, err := readUsageFile(f, cloneFileState(prev), repos.of, shared != nil)
 				if err != nil {
+					prev.refuse(err)
 					results <- &usageParsed{File: f, State: prev, From: prev.Off, To: prev.Off, Stats: usageStats{Unknown: map[string]int64{"(unreadable file)": 1}, Skipped: 1}}
 					continue
 				}
@@ -640,6 +673,26 @@ var errUsageBusy = errors.New("another wp record usage --from-transcripts is run
 // outdated says this wp would count rows the last read of the file didn't.
 func (s *usageFileState) outdated() bool {
 	return s.LV < usageLedgerVersion || s.RV < usageRiskyVersion || s.CV < usageCLIVersion || s.TV < usageTraceVersion
+}
+
+// settled says the file has nothing new for this wp to read: it ends where
+// the last read did, or it is the .jsonl.gz that read finished or refused.
+func (s *usageFileState) settled(f usageFile) bool {
+	fi, _, gz, err := lstatTranscript(f.Path)
+	if err != nil {
+		return false
+	}
+	if s.refused(gz, fi.Size()) {
+		return true
+	}
+	if s.FP == "" || s.outdated() || s.metaOutdated(f) {
+		return false
+	}
+	if s.accepted(gz, fi.Size()) {
+		return true
+	}
+	t, err := statTranscript(f.Path)
+	return err == nil && s.Off == t.Size && s.Size == t.Size
 }
 
 func cloneFileState(s usageFileState) usageFileState {

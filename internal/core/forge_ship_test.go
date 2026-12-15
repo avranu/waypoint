@@ -121,6 +121,102 @@ func TestForgejoThreads(t *testing.T) {
 	}
 }
 
+func TestForgejoResolveAndUnresolveThread(t *testing.T) {
+	t.Run("supported on Forgejo 18+", func(t *testing.T) {
+		a, f, c := newAPIFake(t, "forgejo")
+		a.reply["POST /repos/me/app/pulls/comments/10/resolve"] = map[string]any{"id": 10, "resolver": map[string]any{"login": "bot"}}
+		a.reply["POST /repos/me/app/pulls/comments/10/unresolve"] = map[string]any{"id": 10}
+		a.reply["POST /repos/me/app/pulls/comments/25/resolve"] = map[string]any{"id": 25, "resolver": map[string]any{"login": "bot"}}
+
+		pr := &ForgePR{Number: 5}
+		if err := c.ResolveThread(context.Background(), f, "me/app", pr, ReviewThread{ID: "10"}); err != nil {
+			t.Fatalf("ResolveThread: %v", err)
+		}
+		if a.call("POST", "/repos/me/app/pulls/comments/10/resolve") == nil {
+			t.Fatalf("expected POST .../comments/10/resolve, got %+v", a.got)
+		}
+		if err := c.UnresolveThread(context.Background(), f, "me/app", pr, ReviewThread{ID: "10"}); err != nil {
+			t.Fatalf("UnresolveThread: %v", err)
+		}
+		if a.call("POST", "/repos/me/app/pulls/comments/10/unresolve") == nil {
+			t.Fatalf("expected POST .../comments/10/unresolve, got %+v", a.got)
+		}
+		// Falls back to root comment ID when thread ID is empty.
+		if err := c.ResolveThread(context.Background(), f, "me/app", pr, ReviewThread{Comments: []ThreadComment{{ID: "25"}}}); err != nil {
+			t.Fatalf("ResolveThread fallback root id: %v", err)
+		}
+		if a.call("POST", "/repos/me/app/pulls/comments/25/resolve") == nil {
+			t.Fatalf("expected POST .../comments/25/resolve, got %+v", a.got)
+		}
+	})
+
+	t.Run("older Forgejo returns ErrUnsupported", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{"Forgejo 17 wildcard 405", http.StatusMethodNotAllowed, ""},
+			{"older plain 404", http.StatusNotFound, "404 page not found\n"},
+			{"empty 404", http.StatusNotFound, ""},
+			{"501 not implemented", http.StatusNotImplemented, ""},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer srv.Close()
+				f := &Forge{ID: 1, Kind: "forgejo", BaseURL: srv.URL, token: "tok"}
+				c := &httpForgeClient{http: srv.Client()}
+				if err := c.ResolveThread(context.Background(), f, "me/app", &ForgePR{Number: 5}, ReviewThread{ID: "10"}); !errors.Is(err, ErrUnsupported) {
+					t.Errorf("ResolveThread status %d = %v, want ErrUnsupported", tc.status, err)
+				}
+				if err := c.UnresolveThread(context.Background(), f, "me/app", &ForgePR{Number: 5}, ReviewThread{ID: "10"}); !errors.Is(err, ErrUnsupported) {
+					t.Errorf("UnresolveThread status %d = %v, want ErrUnsupported", tc.status, err)
+				}
+			})
+		}
+	})
+
+	t.Run("real API errors are preserved", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{"JSON 404 missing comment", http.StatusNotFound, `{"message":"The target couldn't be found.","url":"https://git.example/api/swagger"}`},
+			{"403 forbidden", http.StatusForbidden, `{"message":"user is not allowed to resolve this conversation"}`},
+			{"422 not a code comment", http.StatusUnprocessableEntity, `{"message":"comment is not part of a review conversation"}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer srv.Close()
+				f := &Forge{ID: 1, Kind: "forgejo", BaseURL: srv.URL, token: "tok"}
+				c := &httpForgeClient{http: srv.Client()}
+				err := c.ResolveThread(context.Background(), f, "me/app", &ForgePR{Number: 5}, ReviewThread{ID: "10"})
+				if err == nil || errors.Is(err, ErrUnsupported) || !isStatus(err, tc.status) {
+					t.Errorf("ResolveThread = %v, want HTTP %d (not ErrUnsupported)", err, tc.status)
+				}
+			})
+		}
+	})
+
+	t.Run("missing comment id is not ErrUnsupported", func(t *testing.T) {
+		_, f, c := newAPIFake(t, "forgejo")
+		err := c.ResolveThread(context.Background(), f, "me/app", &ForgePR{Number: 5}, ReviewThread{})
+		if err == nil || errors.Is(err, ErrUnsupported) {
+			t.Errorf("ResolveThread empty id = %v, want non-ErrUnsupported error", err)
+		}
+	})
+}
+
 func TestGitHubThreads(t *testing.T) {
 	a, f, c := newAPIFake(t, "github")
 	f.BaseURL = a.srv.URL

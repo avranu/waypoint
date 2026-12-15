@@ -65,10 +65,10 @@ var panelCheckPrompts = map[string]panelCheckPrompt{
 	"claims":             {ask: "Reference point: <author_claims>, the commit messages, the pull request description, and comments in the diff (\"fixes X\", \"tested\", \"never happens\", \"N of M\", \"same as before\", \"measured\"). For each claim, read the actual code and verify whether it holds. Report each claim the code does not bear out, and each claim of a measurement or test that nothing in the change or repository backs."},
 	"regressions":        {ask: "Find where the change undoes or breaks what earlier work did without saying so: behaviour removed or weakened, a test deleted or loosened (a tolerance widened, an assertion dropped, a case skipped), a guard or check taken out, a default changed. Use the changed files' recent history above to see what earlier commits put there and why. Report each with the earlier commit it undoes."},
 	"complete":           {ask: "Reference point: the explicit task description and the person's prompts in <prompts>. List each explicit requirement asked for, and check whether the change delivers it end-to-end. Report each requirement that is missing, stubbed, half-wired, or put off with no filed task key (a TODO, \"later\", or \"follow-up\" without a task key). Leave unstated human expectations and project-goal conflicts to other checks."},
-	"tests":              {ask: "Check the change's tests thoroughly against the changed behaviour and the WP-2064 checklist below: does each new or changed behaviour have a test that would fail if that behaviour broke, covering happy path, negative cases, edges, and applicable domain hazards? Report behaviour with no test, vacuous tests that cannot fail, and missing critical cases."},
+	"tests":              {ask: "Check the change's tests against the changed behaviour and the WP-2064 checklist below, scoped strictly to the diff's changed functions and their corresponding test files: does each new or changed behaviour have a test that would fail if that behaviour broke, covering happy path, negative cases, edges, and applicable domain hazards? Report behaviour with no test, vacuous tests that cannot fail, and missing critical cases; skip untouched code and inapplicable checklist items."},
 	"efficacy":           {ask: "Check whether the change can be shown to work in use, not only in tests. Where its worth depends on outcomes (a model's choice, a threshold, a policy, a heuristic, a new check or guard, or a user-facing workflow): is lightweight, zero-token telemetry/metrics recorded automatically so efficacy can be measured without extra LLM spend, and does something notice and alert (a task, notification, alarm, or report) when it isn't working? Report each such part with no record, no automatic assessment, or no alarm."},
 	"design":             {ask: "Identify any architectural or design decisions made by the agent (not explicitly specified by a human) and evaluate whether they are the right long-term designs: are they maintainable and extensible for future features? Check for bypassed repository layers (read AGENTS.md or CLAUDE.md), duplicated state kept in two places, special cases where a general mechanism exists, misleading names, and hard-coded choices that will fight the next change. Report concrete maintainability or extensibility defects and where."},
-	"quality":            {ask: "Check the change's code for what a careful reader would catch: a wrong condition, an off-by-one, a nil or empty case, an error dropped, a resource not closed, a race, misleading code or comments, dead code, and anything the repository's own rules (its AGENTS.md or CLAUDE.md, if it has one) forbid. Report each with its line."},
+	"quality":            {ask: "Check the diff's changed code (and only its direct callers/callees and AGENTS.md/CLAUDE.md rules) for what a careful reader would catch: a wrong condition, an off-by-one, a nil or empty case, an error dropped, a resource not closed, a race, misleading code or comments, dead code, and anything the repository's own rules forbid. Do not wander into unrelated files or sibling implementations. Report each with its line."},
 	"transcript_quality": {ask: "Server-side cross-family transcript review (internal/core/review_transcript.go): inspects the authoring session's transcript on a separate model family (excluding the author's family) for missing TDD (red-before-green / fail-without-fix), well-defined deferred work for a Sonnet agent, untested assumptions, reasoning gaps, and adopted poor architecture."},
 
 	// Expanded 11 opt-in checks (active when ExpandedChecks=true; WP-2077, WP-2068)
@@ -822,15 +822,19 @@ func (s *Service) currentPanelRuns(ctx context.Context, round int64) (runs []Aud
 		newest[r.Check] = r
 	}
 	per := map[int64]int{}
+	// An unanswered run's joins went with the answer that wasn't kept: its
+	// leads cut as joined are confirmed problems the session must get, and
+	// counting, promotion and the prompt all read Leads (WP-2391, 4581.19).
 	best := 0
 	for _, k := range order {
 		r := newest[k]
 		if r.Answered {
 			continue
 		}
-		runs = append(runs, r.AuditHelperRun)
+		u := unjoined(r.AuditHelperRun)
+		runs = append(runs, u)
 		c := 0
-		for _, l := range r.Leads {
+		for _, l := range u.Leads {
 			if l.Confirmed {
 				c++
 			}
@@ -851,6 +855,573 @@ func (s *Service) currentPanelRuns(ctx context.Context, round int64) (runs []Aud
 func (s *Service) panelConfirmed(ctx context.Context, round int64) (n int, audit int64) {
 	_, n, audit = s.currentPanelRuns(ctx, round)
 	return n, audit
+}
+
+// panelRunHasConfirmed reports whether r is a done/partial panel check run
+// carrying at least one confirmed lead. It reads Leads only, as
+// dedupPanelLeads does, so a caller passes an unanswered run unjoined: a run
+// it counts is one whose confirmed problems promotion carries (4581.19).
+func panelRunHasConfirmed(r AuditHelperRun) bool {
+	if (r.State != "done" && r.State != "partial") || r.Check == helperVerify || r.Check == helperCombine {
+		return false
+	}
+	for _, l := range r.Leads {
+		if l.Confirmed {
+			return true
+		}
+	}
+	return false
+}
+
+// auditHasUnansweredConfirmedLeads reports whether audit a holds any confirmed
+// Haiku panel leads on its current commit range that have not yet been
+// answered/synthesized (using the same range rules as promotion so the trigger
+// and promoter never disagree on stale heads; WP-2391).
+func (s *Service) auditHasUnansweredConfirmedLeads(ctx context.Context, a *CodeAudit) bool {
+	runs, _ := s.collectAuditUnansweredPanelRunsQ(ctx, s.db.R, a)
+	return len(runs) > 0
+}
+
+// roundHasActiveModelSibling reports whether another reviewer audit of the
+// same review round (for the same head commit, when known) is currently queued
+// or running on wantModel. Unlike roundHasSiblingModelAudit, an already-done
+// sibling does not count: a done sibling that finished without synthesizing
+// this audit's confirmed Haiku panel leads must not strand them (WP-2391,
+// Audit #4473).
+func (s *Service) roundHasActiveModelSibling(ctx context.Context, a *CodeAudit, wantModel string) bool {
+	if a == nil || wantModel == "" {
+		return false
+	}
+	roundID := roundOfKey(a.requestKey)
+	if roundID == 0 {
+		return false
+	}
+	targetSHA := strings.TrimSpace(a.ToSHA)
+	if targetSHA == "" {
+		if bp := roundBeforePR(ctx, s.db.R, roundID); bp != nil {
+			targetSHA = strings.TrimSpace(bp.HeadSHA)
+		}
+	}
+	k1, k2, k3 := roundAuditKeys(roundID)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT model, models, slot, coalesce(to_sha, '') FROM code_audits
+		WHERE id != ? AND status IN ('queued','running')
+		  AND (request_key IN (?, ?, ?) OR request_key LIKE ?)`,
+		a.ID, k1, k2, k3, roundFamilyPrefix(roundID))
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "check active sibling review-round audits", "audit", a.ID, "round", roundID, "err", err)
+		}
+		return false
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var model, modelsJSON, sibToSHA string
+		var slot int
+		if rows.Scan(&model, &modelsJSON, &slot, &sibToSHA) != nil {
+			continue
+		}
+		if targetSHA != "" && sibToSHA != "" && !sameSHA(sibToSHA, targetSHA) {
+			continue
+		}
+		if model != "" {
+			if strings.EqualFold(model, wantModel) {
+				return true
+			}
+			continue
+		}
+		var chain []AgentModel
+		if json.Unmarshal([]byte(modelsJSON), &chain) == nil && slot >= 0 && slot < len(chain) {
+			if strings.EqualFold(auditModelName(chain[slot]), wantModel) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isPanelSynthesizerSlot reports whether slot a.Slot (model m) is the local
+// claude/sonnet fallback appended by tryPanelSynthesizerFallback to synthesize
+// unanswered confirmed Haiku panel leads, so advanceAuditNow does not skip it
+// over an already-done sibling that finished without those leads (WP-2391).
+func (s *Service) isPanelSynthesizerSlot(ctx context.Context, a *CodeAudit, m AgentModel) bool {
+	return a != nil && m == claudeSonnetAuditModel && a.Slot == len(a.chain)-1 && fellBack(a) &&
+		s.auditHasUnansweredConfirmedLeads(ctx, a) && !s.roundHasActiveModelSibling(ctx, a, auditModelName(m))
+}
+
+// tryPanelSynthesizerFallback hands off a review-round audit with confirmed
+// unanswered Haiku panel leads to local claude/sonnet when its reviewing model
+// failed, rate-limited, or skipped, so confirmed leads are carried via
+// priorPanel and synthesized immediately instead of stranded across retry
+// backoffs (WP-2391, Audit #4473, #4582.1). Non-round audits (where priorPanel
+// returns nil) skip this handoff so their stored leads are instead preserved
+// by promoteConfirmedPanelOnFailureTx if the audit ends failed/limited.
+// Respects council family isolation, model bar floor, Claude quota exhaustion,
+// and active sibling deduplication.
+func (s *Service) tryPanelSynthesizerFallback(ctx context.Context, a *CodeAudit, repo *stepRepo) bool {
+	if a == nil || len(a.Attempts) == 0 || len(a.chain) == 0 || len(a.chain) >= auditMaxModels {
+		return false
+	}
+	if roundOfKey(a.requestKey) == 0 {
+		return false
+	}
+	if a.targetFamily != "" || isFamilyAuditKey(a.requestKey) {
+		return false
+	}
+	if !sonnetMeetsBar(a.Weakest) {
+		return false
+	}
+	if slices.Contains(a.chain, claudeSonnetAuditModel) {
+		return false
+	}
+	last := &a.Attempts[len(a.Attempts)-1]
+	if last.Outcome == "spent" && isClaudeModel(last.Model) {
+		return false
+	}
+	if s.auditSpent.active(s.now(), a.ownerID, claudeSonnetAuditModel.CLI, claudeSonnetAuditModel.Model) {
+		return false
+	}
+	if !s.auditHasUnansweredConfirmedLeads(ctx, a) {
+		return false
+	}
+	name := auditModelName(claudeSonnetAuditModel)
+	if s.roundHasActiveModelSibling(ctx, a, name) {
+		s.log.InfoContext(ctx, "deferring panel synthesizer fallback: sibling review-round audit actively runs model", "audit", a.ID, "model", name)
+		return false
+	}
+	if repo == nil {
+		f, err := s.forgeByID(ctx, a.forgeID)
+		if err != nil {
+			s.log.WarnContext(ctx, "read forge for panel synthesizer fallback", "audit", a.ID, "repo", a.Repo, "err", err)
+			return false
+		}
+		repo = &stepRepo{Forge: f, Repo: a.Repo}
+	}
+	raw, _ := json.Marshal(auditJob(a, repo, claudeSonnetAuditModel))
+	if !s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {
+		return false
+	}
+	last.FellBackTo = name
+	const note = "synthesizing confirmed Haiku panel leads on local fallback"
+	if last.Error != "" {
+		last.Error += " (" + note + ")"
+	} else {
+		last.Error = note
+	}
+	slot := len(a.chain)
+	a.chain = append(a.chain, claudeSonnetAuditModel)
+	a.Models = append(a.Models, name)
+	s.log.InfoContext(ctx, "primary audit failed with confirmed Haiku panel leads; handing off to local synthesizer", "audit", a.ID, "fallback", name)
+	s.requeueAudit(ctx, a, slot, a.Retries, nil)
+	return true
+}
+
+// pendingRoundOwnsPanelQ reports whether a pending review round is actively
+// waiting to surface a's confirmed Haiku panel leads (either via a :sonnet
+// reviewer spawned on failure, an :other replacement audit, or ownWithPanel
+// when :sonnet itself fails or couldn't start). Returns false only when the
+// round is no longer pending, or when :sonnet already finished AuditDone after
+// outwaiting the primary audit so the primary goes on as the pull request's
+// audit (WP-2391, Audit #4582.3).
+func (s *Service) pendingRoundOwnsPanelQ(ctx context.Context, q queryer, a *CodeAudit) bool {
+	if a == nil {
+		return false
+	}
+	roundID := roundOfKey(a.requestKey)
+	if roundID == 0 {
+		return false
+	}
+	var state, auditNote string
+	var auditID sql.NullInt64
+	if err := q.QueryRowContext(ctx, `SELECT state, coalesce(audit_note, ''), audit_id FROM work_log WHERE id = ? AND kind = 'review'`, roundID).Scan(&state, &auditNote, &auditID); err != nil {
+		return false
+	}
+	if state != "pending" {
+		return false
+	}
+	if a.requestKey == fmt.Sprintf(reviewerAuditKey, roundID) || a.requestKey == fmt.Sprintf(reviewOtherAuditKey, roundID) {
+		return true
+	}
+	if !auditID.Valid || auditID.Int64 != a.ID {
+		return false
+	}
+	if auditNote == "" {
+		return true
+	}
+	// If audit_note was written while the round is still pending (e.g. a
+	// fallback reviewer is still queued/running, or no reviewer started and
+	// ownWithPanel still reads currentPanelRuns), keep ownership with the
+	// pending round unless :sonnet already finished AuditDone and took over.
+	var rvStatus string
+	err := q.QueryRowContext(ctx, `SELECT status FROM code_audits WHERE request_key = ?`, fmt.Sprintf(reviewerAuditKey, roundID)).Scan(&rvStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true
+	}
+	if err != nil {
+		return true
+	}
+	return rvStatus != AuditDone
+}
+
+// panelProblemMatchesFinding reports whether a deduplicated panel problem
+// describes the same defect as an existing non-refuted audit finding.
+func panelProblemMatchesFinding(p panelProblem, title, path string, line int, problem, verdict, lead string) bool {
+	if strings.EqualFold(strings.TrimSpace(verdict), VerdictRefuted) {
+		return false
+	}
+	fPath := strings.TrimPrefix(strings.TrimSpace(path), "./")
+	if p.normPath != fPath {
+		return false
+	}
+	// Lead IDs are per-run ordinals (claims.1), so the same ID on another
+	// file names another lead: an ID match only counts on the same path.
+	if len(p.leadIDs) > 0 && lead != "" {
+		existingIDs := leadIDs(lead)
+		for _, id := range p.leadIDs {
+			if slices.Contains(existingIDs, id) {
+				return true
+			}
+		}
+	}
+	sameTitle := strings.EqualFold(strings.TrimSpace(p.title), strings.TrimSpace(title))
+	if p.normPath == "" {
+		return sameTitle
+	}
+	if p.line > 0 && line > 0 && absInt(p.line-line) > panelDedupLines {
+		return false
+	}
+	if sameTitle {
+		return true
+	}
+	fGist := strings.Fields(gistOf(title + " " + problem))
+	if gistAlike(p.gist, fGist) {
+		return true
+	}
+	closeLines := p.line == 0 || line == 0 || absInt(p.line-line) <= 5
+	return closeLines && similarClaim(problem, p.problem)
+}
+
+// promoteRoundPanelLeads merges any unanswered confirmed Haiku panel leads
+// from the review round's current commit range onto finished audit a,
+// deduplicating across panel checks (WP-1520) and against a's own findings,
+// and atomically flipping the promoted audit_helper_runs rows to answered=1
+// so confirmed panel defects are never stranded when a sibling reviewer
+// finishes without the panel (WP-2391, Audit #4473).
+func (s *Service) promoteRoundPanelLeads(ctx context.Context, review *roundRow, a *CodeAudit) error {
+	if review == nil || a == nil || a.ID == 0 {
+		return nil
+	}
+	runs, n, _ := s.currentPanelRuns(ctx, review.id)
+	if n == 0 || len(runs) == 0 {
+		return nil
+	}
+	// Never attach panel leads produced against a different head commit.
+	var panelTo string
+	for _, r := range runs {
+		if r.To != "" {
+			panelTo = r.To
+			break
+		}
+	}
+	if a.ToSHA != "" && panelTo != "" && !sameSHA(a.ToSHA, panelTo) {
+		return nil
+	}
+	var candidateRows []int64
+	for _, r := range runs {
+		if r.Row > 0 && panelRunHasConfirmed(r) {
+			candidateRows = append(candidateRows, r.Row)
+		}
+	}
+	if len(candidateRows) == 0 {
+		return nil
+	}
+
+	now := s.nowMS()
+	promotedCount := 0
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		var liveRuns []AuditHelperRun
+		for _, rowID := range candidateRows {
+			var r AuditHelperRun
+			var leadsJSON, cutJSON string
+			var answered bool
+			err := t.QueryRowContext(ctx, `SELECT id, check_name, state, error, leads, cut, dropped, cost_usd, ms, answered, from_sha, to_sha, coalesce(model, ''), coalesce(judge_model, ''), coalesce(diff_type, '')
+				FROM audit_helper_runs WHERE id = ?`, rowID).
+				Scan(&r.Row, &r.Check, &r.State, &r.Error, &leadsJSON, &cutJSON, &r.Dropped, &r.CostUSD, &r.MS, &answered, &r.From, &r.To, &r.Model, &r.JudgeModel, &r.DiffType)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					continue
+				}
+				return err
+			}
+			if answered {
+				continue
+			}
+			_ = json.Unmarshal([]byte(leadsJSON), &r.Leads)
+			_ = json.Unmarshal([]byte(cutJSON), &r.Cut)
+			// Marked answered below, so every confirmed problem it holds,
+			// those cut as joined to an answer not kept too, must reach
+			// dedupPanelLeads first (4581.19).
+			liveRuns = append(liveRuns, unjoined(r))
+		}
+		if len(liveRuns) == 0 {
+			return nil
+		}
+
+		items := dedupPanelLeads(liveRuns)
+		if len(items) == 0 {
+			return nil
+		}
+
+		type existingFinding struct {
+			title, path, problem, verdict, lead string
+			line                                int
+		}
+		var existing []existingFinding
+		maxOrd := 0
+		fRows, err := t.QueryContext(ctx, `SELECT ordinal, title, path, line, problem, verdict, lead FROM code_audit_findings WHERE audit_id = ?`, a.ID)
+		if err != nil {
+			return err
+		}
+		for fRows.Next() {
+			var ord int
+			var ef existingFinding
+			if serr := fRows.Scan(&ord, &ef.title, &ef.path, &ef.line, &ef.problem, &ef.verdict, &ef.lead); serr != nil {
+				_ = fRows.Close()
+				return serr
+			}
+			if ord > maxOrd {
+				maxOrd = ord
+			}
+			existing = append(existing, ef)
+		}
+		if rerr := fRows.Err(); rerr != nil {
+			_ = fRows.Close()
+			return rerr
+		}
+		_ = fRows.Close()
+
+		for _, item := range items {
+			dup := false
+			for _, ef := range existing {
+				if panelProblemMatchesFinding(item, ef.title, ef.path, ef.line, ef.problem, ef.verdict, ef.lead) {
+					dup = true
+					break
+				}
+			}
+			if dup {
+				continue
+			}
+			maxOrd++
+			p, line := cleanAuditPath(item.path, item.line)
+			if _, err := t.ExecContext(ctx, `INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, confirm, verdict, verdict_note, lead, refers_to)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+				a.ID, maxOrd, excerpt(item.title, 200), p, line, AuditSeverity(item.sev), excerpt(item.problem, 4000), "",
+				VerdictConfirmed, excerpt(item.evidence, 2000), strings.Join(item.leadIDs, ","), ""); err != nil {
+				return err
+			}
+			promotedCount++
+		}
+
+		for _, r := range liveRuns {
+			res, err := t.ExecContext(ctx, `UPDATE audit_helper_runs SET answered = 1 WHERE id = ? AND answered = 0`, r.Row)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				mirrorRun := r
+				mirrorRun.CostUSD = 0 // Original cost already recorded; avoid double-counting.
+				if err := s.mirrorReusedHelperCheckRun(ctx, t, a.ID, mirrorRun, true, now); err != nil {
+					return err
+				}
+			}
+		}
+		if promotedCount > 0 {
+			note := fmt.Sprintf(" (+%d confirmed Haiku panel finding%s promoted)", promotedCount, plural(promotedCount))
+			if _, err := t.ExecContext(ctx, `UPDATE code_audits SET summary = trim(coalesce(summary, '') || ?) WHERE id = ?`, note, a.ID); err != nil {
+				return err
+			}
+			t.emit(&Event{Kind: EvReviewLoopRecorded, ProjectID: a.projectID})
+			t.emit(&Event{Kind: EvCodeAudit, ProjectID: a.projectID, Field: "findings", Data: map[string]any{"audit": a.ID, "promoted_panel_findings": promotedCount}})
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if promotedCount > 0 {
+		s.log.InfoContext(ctx, "promoted unanswered round Haiku panel leads onto finished audit", "round", review.id, "audit", a.ID, "promoted", promotedCount)
+		if err := s.loadFindings(ctx, a); err != nil {
+			return err
+		}
+		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(summary, '') FROM code_audits WHERE id = ?`, a.ID).Scan(&a.Summary)
+	}
+	return nil
+}
+
+// collectAuditUnansweredPanelRunsQ returns the newest unanswered done/partial
+// panel runs for audit a (combining stored audit_helper_runs from prior
+// attempts with a.HelperRuns from this attempt on the newest commit range
+// matching a.ToSHA when known), plus the DB row IDs of stored rows to mark
+// answered=1. Accepts queryer q so endAudit can run it atomically inside its
+// write transaction (WP-2391).
+func (s *Service) collectAuditUnansweredPanelRunsQ(ctx context.Context, q queryer, a *CodeAudit) (runs []AuditHelperRun, existingRows []int64) {
+	if a == nil {
+		return nil, nil
+	}
+	type tagged struct {
+		r        AuditHelperRun
+		fromDB   bool
+		answered bool
+	}
+	var all []tagged
+	var newestFrom, newestTo string
+	// Every run is unjoined: a stored row still unanswered, or this
+	// attempt's run, had no answer kept, so leads it cut as joined are
+	// confirmed problems dedupPanelLeads must read (4581.19).
+	stored := map[int64]bool{}
+	if a.ID > 0 {
+		if rows, err := s.helperRunsQ(ctx, q, a.ID); err == nil {
+			for _, r := range rows {
+				stored[r.Row] = r.Answered
+				all = append(all, tagged{r: unjoined(r), fromDB: true, answered: r.Answered})
+				if r.From != "" && r.To != "" {
+					newestFrom, newestTo = r.From, r.To
+				}
+			}
+		}
+	}
+	for _, r := range a.HelperRuns {
+		u := unjoined(r)
+		// Answered is read from the record only, never from a job's result.
+		t := tagged{r: u}
+		if ans, ok := stored[r.Row]; ok && r.Row > 0 {
+			// The stored row itself (a loaded audit lists its rows, a reused
+			// run names its row): its row is the one to mark answered, and
+			// an answered row is not promoted again (WP-2391).
+			if !r.Reused {
+				continue
+			}
+			t.fromDB, t.answered = true, ans
+		}
+		all = append(all, t)
+		if u.From != "" && u.To != "" {
+			newestFrom, newestTo = u.From, u.To
+		}
+	}
+	if a.ToSHA != "" && newestTo != "" && !sameSHA(a.ToSHA, newestTo) {
+		return nil, nil
+	}
+	newest := map[string]tagged{}
+	var order []string
+	for _, t := range all {
+		partial := t.r.State == "partial" && t.r.Check != helperVerify && t.r.Check != helperCombine
+		if (!livePanelRun(t.r) && !partial) || (newestTo != "" && (t.r.From != newestFrom || t.r.To != newestTo)) {
+			continue
+		}
+		if _, seen := newest[t.r.Check]; !seen {
+			order = append(order, t.r.Check)
+		}
+		newest[t.r.Check] = t
+	}
+	for _, k := range order {
+		t := newest[k]
+		if t.answered || !panelRunHasConfirmed(t.r) {
+			continue
+		}
+		runs = append(runs, t.r)
+		if t.fromDB && t.r.Row > 0 {
+			existingRows = append(existingRows, t.r.Row)
+		}
+	}
+	return runs, existingRows
+}
+
+// promoteConfirmedPanelOnFailureTx preserves confirmed Haiku panel leads as
+// real deduplicated findings atomically inside endAudit's write transaction
+// when an audit is about to terminate failed/limited and no pending review
+// round owns the panel fallback (e.g. standalone/PR audits, or primary round
+// audits handed over to the PR like Audit #4478; WP-2391, WP-1520). Council
+// family siblings are never promoted so a failed family never fabricates a
+// council vote.
+func (s *Service) promoteConfirmedPanelOnFailureTx(ctx context.Context, t *tx, a *CodeAudit, status, why string) (*auditAnswer, []int64) {
+	if a == nil || (status != AuditFailed && status != AuditLimited) {
+		return nil, nil
+	}
+	if a.targetFamily != "" || isFamilyAuditKey(a.requestKey) {
+		return nil, nil
+	}
+	// A bar demanding a stronger model than Haiku/Sonnet must not end done on
+	// Haiku-only findings: it stays failed/limited at the requested bar.
+	if !sonnetMeetsBar(a.Weakest) {
+		return nil, nil
+	}
+	if s.pendingRoundOwnsPanelQ(ctx, t, a) {
+		return nil, nil
+	}
+	runs, existingRows := s.collectAuditUnansweredPanelRunsQ(ctx, t, a)
+	if len(runs) == 0 {
+		return nil, nil
+	}
+	items := dedupPanelLeads(runs)
+	if len(items) == 0 {
+		return nil, nil
+	}
+	findings := make([]CodeAuditFinding, 0, len(items))
+	for _, item := range items {
+		p, line := cleanAuditPath(item.path, item.line)
+		findings = append(findings, CodeAuditFinding{
+			Title:       excerpt(item.title, 200),
+			Path:        p,
+			Line:        line,
+			Severity:    AuditSeverity(item.sev),
+			Problem:     excerpt(item.problem, 4000),
+			Verdict:     VerdictConfirmed,
+			VerdictNote: excerpt(item.evidence, 2000),
+			Lead:        strings.Join(item.leadIDs, ","),
+		})
+	}
+	summary := fmt.Sprintf("Reviewing model %s (%s); promoted %d confirmed Haiku panel finding%s.",
+		status, excerpt(strings.TrimSpace(why), 200), len(findings), plural(len(findings)))
+	a.Model = "claude/haiku"
+	a.Summary = summary
+	s.log.InfoContext(ctx, "audit terminated without reviewer answer; promoted confirmed Haiku panel leads as findings",
+		"audit", a.ID, "orig_status", status, "findings", len(findings))
+	return &auditAnswer{Summary: summary, Findings: findings, raised: len(findings)}, existingRows
+}
+
+// markPromotedHelperRunsAnswered flips stored audit_helper_runs rows promoted
+// by promoteConfirmedPanelOnFailure to answered=1 inside endAudit's write
+// transaction and updates their quality_check_runs telemetry.
+func (s *Service) markPromotedHelperRunsAnswered(ctx context.Context, t *tx, auditID int64, rowIDs []int64, at int64) error {
+	for _, rowID := range rowIDs {
+		var r AuditHelperRun
+		var leadsJSON, cutJSON string
+		var answered bool
+		err := t.QueryRowContext(ctx, `SELECT id, check_name, state, error, leads, cut, dropped, ms, answered, from_sha, to_sha, coalesce(model, ''), coalesce(judge_model, ''), coalesce(diff_type, '')
+			FROM audit_helper_runs WHERE id = ?`, rowID).
+			Scan(&r.Row, &r.Check, &r.State, &r.Error, &leadsJSON, &cutJSON, &r.Dropped, &r.MS, &answered, &r.From, &r.To, &r.Model, &r.JudgeModel, &r.DiffType)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return err
+		}
+		if answered {
+			continue
+		}
+		_ = json.Unmarshal([]byte(leadsJSON), &r.Leads)
+		_ = json.Unmarshal([]byte(cutJSON), &r.Cut)
+		res, err := t.ExecContext(ctx, `UPDATE audit_helper_runs SET answered = 1 WHERE id = ? AND answered = 0`, rowID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			r.CostUSD = 0 // Original cost already recorded; avoid double-counting.
+			if err := s.mirrorReusedHelperCheckRun(ctx, t, auditID, r, true, at); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // helperContext is what the panel reads besides the change: the round's

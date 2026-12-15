@@ -8,7 +8,7 @@ import "strings"
 // and each matching domain-specific checklist across all 8 WP-2064 domains.
 func BuildTestChecklist(p DiffProfile) string {
 	var b strings.Builder
-	b.WriteString("\n\nApply this WP-2064 test coverage checklist to the changed code (report concrete gaps backed by the code, not generic boilerplate; a clean pass with no leads is valid when tests thoroughly cover the change):\n")
+	b.WriteString("\n\nUse this WP-2064 test coverage checklist as a focused lens over ONLY the changed code paths and their direct test files (skip bullets that do not apply to this diff; do not audit untouched modules; report concrete gaps backed by the code, not generic boilerplate; a clean pass with no leads is valid when tests thoroughly cover the change):\n")
 
 	b.WriteString("\n### Always check — Test levels\n")
 	b.WriteString("- Unit tests: functions, classes, and components in isolation\n")
