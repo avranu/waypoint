@@ -55,6 +55,52 @@ var (
 	verdictsWithWhy = []string{VerdictRejected, VerdictPartial, VerdictNeedsPerson, VerdictDeferred}
 )
 
+// settlingVerdicts are the verdicts after which nothing more is owed on a
+// comment (dealt). One given on a finding's comment is only good for the
+// finding as it was read: it is refused once the finding was reopened
+// (findingReopenedError), and taken back when the finding is reopened
+// (reopenFindingComments), so a comment never reads settled over a finding
+// someone reopened (WP-2379).
+var settlingVerdicts = []string{VerdictFixed, VerdictVerified, VerdictDismissed, VerdictRejected, VerdictResolved, VerdictDeferred, VerdictPartial}
+
+// findingReopenedError refuses a verdict on a comment whose finding was
+// reopened after the comment was read. It is a validation error.
+type findingReopenedError struct{ ref string }
+
+func (e *findingReopenedError) Error() string {
+	return e.ref + "'s finding was reopened since this verdict was decided, so nothing was recorded: read it again, then give a verdict"
+}
+
+func (e *findingReopenedError) Unwrap() error { return invalid("%s", e.Error()) }
+
+// keepReopened collects the refusals of a batch of verdicts: a comment whose
+// finding was reopened doesn't stop the others' verdicts, whose replies may
+// be on the forge already. Any other error does (stop).
+func keepReopened(refused *error, err error) (stop bool) {
+	var re *findingReopenedError
+	if err == nil {
+		return false
+	}
+	if !errors.As(err, &re) {
+		return true
+	}
+	*refused = cmpErr(*refused, err)
+	return false
+}
+
+// findingReopened says whether rc's finding is open now and wasn't when rc
+// was read.
+func (s *Service) findingReopened(ctx context.Context, q queryer, rc *PRReviewComment) (bool, error) {
+	if rc.FindingID == 0 || rc.findingState == FindingOpen {
+		return false, nil
+	}
+	cur, err := s.findingByID(ctx, q, rc.FindingID)
+	if err != nil {
+		return false, err
+	}
+	return cur.State == FindingOpen, nil
+}
+
 // PRReviewComment is one review comment and what was done about it.
 type PRReviewComment struct {
 	Ref        string    `json:"id"`   // c<id>: what `wp pr ack` and `wp pr fixed` take
@@ -906,7 +952,8 @@ func (s *Service) recordVerdict(ctx context.Context, t *tx, id, prID int64, to, 
 // note), and the thread resolved when it is fixed, rejected, resolved or
 // deferred, or dismissed when it is a Waypoint finding's (where the forge
 // allows). A rejected or dismissed Waypoint finding is dismissed, so
-// it stops blocking the review gate.
+// it stops blocking the review gate. A verdict that settles a comment whose
+// finding was reopened since rc was read is refused (findingReopenedError).
 func (s *Service) markComment(ctx context.Context, pr *PullRequest, rc *PRReviewComment, to, note, fixSHA string, by rcBy, round int) error {
 	return s.markCommentWithReply(ctx, pr, rc, to, note, fixSHA, "", by, round)
 }
@@ -915,6 +962,18 @@ func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc 
 	f, err := s.forgeByID(ctx, pr.ForgeID)
 	if err != nil {
 		return err
+	}
+	settles := slices.Contains(settlingVerdicts, to)
+	if settles {
+		// Held from the check of the finding to the thread's resolve, over the
+		// reply, the emoji and the write: a reopen in Waypoint (under the same
+		// lock) comes before all of them or after (WP-2379).
+		defer s.lockThreads(pr.ID)()
+		if reopened, err := s.findingReopened(ctx, s.db.R, rc); err != nil {
+			return err
+		} else if reopened {
+			return &findingReopenedError{ref: rc.Ref}
+		}
 	}
 	bot := botForge(f)
 	text := note
@@ -945,16 +1004,18 @@ func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc 
 	// The finding's state is read again in the write: rc may have been loaded
 	// a while ago, and a verdict settles only a finding that is still as it was
 	// then. One someone else closed since keeps their decision; one reopened
-	// since stays open, thread included.
-	findingState, reopened := rc.findingState, false
+	// since (on the forge, which takes no lock) refuses the verdict.
+	findingState := rc.findingState
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		if rc.FindingID != 0 {
 			cur, err := s.findingByID(ctx, t, rc.FindingID)
 			if err != nil {
 				return err
 			}
+			if settles && cur.State == FindingOpen && rc.findingState != FindingOpen {
+				return &findingReopenedError{ref: rc.Ref}
+			}
 			findingState = cur.State
-			reopened = cur.State == FindingOpen && rc.findingState != FindingOpen
 		}
 		if err := s.recordVerdict(ctx, t, rc.id, pr.ID, to, note, fixSHA, posted, by, round, ""); err != nil {
 			return err
@@ -974,7 +1035,7 @@ func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc 
 				return err
 			}
 		}
-		if rc.FindingID != 0 && slices.Contains([]string{VerdictRejected, VerdictDismissed, VerdictResolved, VerdictDeferred}, to) && findingState == FindingOpen && !reopened {
+		if rc.FindingID != 0 && slices.Contains([]string{VerdictRejected, VerdictDismissed, VerdictResolved, VerdictDeferred}, to) && findingState == FindingOpen {
 			fb := findingBy(by)
 			if fb.kind == "babysitter" {
 				fb.kind = "system"
@@ -1000,12 +1061,10 @@ func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc 
 	}
 	rc.findingState = findingState
 	// The thread is resolved once the verdict and the finding's state are
-	// committed, so a refused write leaves the forge as it was, and under
-	// lockThreads with the finding's state read again: one reopened since is
-	// left open (WP-2379).
-	if resolveOn && !reopened && rc.Kind == "inline" && rc.threadID != "" {
+	// committed, so a refused write leaves it as it was, and with the finding's
+	// state read again: one reopened on the forge since is left open (WP-2379).
+	if resolveOn && rc.Kind == "inline" && rc.threadID != "" {
 		if th, ok := s.Forges.(ForgeThreads); ok {
-			defer s.lockThreads(pr.ID)()
 			if rc.FindingID != 0 && s.findingMovedOn(ctx, pr, &findingRow{ID: rc.FindingID, State: rc.findingState}) {
 				return nil
 			}
@@ -1297,6 +1356,10 @@ func (s *Service) preBatchVerdictReplies(ctx context.Context, items []struct {
 			if e.rc.Replied {
 				continue
 			}
+			// markCommentWithReply refuses this one: no reply either (WP-2379).
+			if reopened, err := s.findingReopened(ctx, s.db.R, e.rc); err != nil || reopened {
+				continue
+			}
 			for _, t := range threads {
 				if (t.ID != "" && t.ID == e.rc.threadID) || slices.ContainsFunc(t.Comments, func(c ThreadComment) bool { return c.ID != "" && c.ID == e.rc.extID }) {
 					if threadHasWaypointReplyMatching(t, func(body string) bool {
@@ -1363,10 +1426,11 @@ func (s *Service) AckReviewComments(ctx context.Context, actor *Actor, in AckInp
 		return nil, err
 	}
 	if in.Verdict == VerdictDeferred {
-		if err := s.deferComments(ctx, actor, list, prs, in.Note); err != nil {
+		err := s.deferComments(ctx, actor, list, prs, in.Note)
+		s.nudgeBabysits(prs)
+		if err != nil {
 			return nil, err
 		}
-		s.nudgeBabysits(prs)
 		return list, nil
 	}
 	by := rcByActor(actor)
@@ -1387,13 +1451,17 @@ func (s *Service) AckReviewComments(ctx context.Context, actor *Actor, in AckInp
 		}{pr: prs[rc.prID], rc: rc, to: in.Verdict, note: in.Note})
 	}
 	replied := s.preBatchVerdictReplies(ctx, batchIn)
+	var refused error
 	for _, rc := range list {
 		pr := prs[rc.prID]
-		if err := s.markCommentWithReply(ctx, pr, rc, in.Verdict, in.Note, "", replied[rc.id], by, s.roundOf(ctx, pr.ID)); err != nil {
+		if err := s.markCommentWithReply(ctx, pr, rc, in.Verdict, in.Note, "", replied[rc.id], by, s.roundOf(ctx, pr.ID)); keepReopened(&refused, err) {
 			return nil, err
 		}
 	}
 	s.nudgeBabysits(prs)
+	if refused != nil {
+		return nil, refused
+	}
 	return list, nil
 }
 
@@ -1434,12 +1502,16 @@ func (s *Service) FixedReviewComments(ctx context.Context, actor *Actor, in Fixe
 		}{pr: pr, rc: rc, to: to, note: in.Note, fixSHA: in.SHA})
 	}
 	replied := s.preBatchVerdictReplies(ctx, batchIn)
+	var refused error
 	for _, it := range batchIn {
-		if err := s.markCommentWithReply(ctx, it.pr, it.rc, it.to, it.note, it.fixSHA, replied[it.rc.id], by, s.roundOf(ctx, it.pr.ID)); err != nil {
+		if err := s.markCommentWithReply(ctx, it.pr, it.rc, it.to, it.note, it.fixSHA, replied[it.rc.id], by, s.roundOf(ctx, it.pr.ID)); keepReopened(&refused, err) {
 			return nil, err
 		}
 	}
 	s.nudgeBabysits(prs)
+	if refused != nil {
+		return nil, refused
+	}
 	return list, nil
 }
 

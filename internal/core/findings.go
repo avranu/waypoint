@@ -363,6 +363,9 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 				if err != nil {
 					return err
 				}
+				if err := s.reopenFindingComments(ctx, t, pr.ID, fnd.ID, rcBy{kind: "forge"}, 0); err != nil {
+					return err
+				}
 				fnd.State, res.changed = FindingOpen, res.changed || ch
 			}
 			if who, ok := downvoted[fnd.ID]; ok && fnd.State == FindingOpen {
@@ -572,10 +575,16 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 		}
 	}
 	var changed bool
+	round := s.roundOf(ctx, pr.ID)
 	err = s.write(ctx, actor, func(t *tx) error {
 		changed, err = s.setFindingState(ctx, t, id, to, by, "", note)
 		if err != nil || !changed {
 			return err
+		}
+		if to == FindingOpen {
+			if err := s.reopenFindingComments(ctx, t, pr.ID, id, rcByActor(actor), round); err != nil {
+				return err
+			}
 		}
 		verb := map[string]string{FindingDismissed: "dismissed", FindingOpen: "reopened"}[to]
 		detail := fmt.Sprintf("%s a %s finding at %s", verb, fnd.Severity, findingPlace(fnd))
@@ -767,6 +776,10 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 		th  ReviewThread
 	}
 	resolved := make([]resolveItem, 0, len(active))
+	// Under lockThreads from the read of each finding's state to the last
+	// resolve: a finding reopened in Waypoint (decideFinding holds the same
+	// lock) gets neither a closing reply nor a resolve after it.
+	defer s.lockThreads(pr.ID)()
 	for _, it := range active {
 		fnd := it.finding
 		if s.findingMovedOn(ctx, pr, fnd) {
@@ -852,11 +865,8 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 			}
 		}
 	}
-	// Under lockThreads with the state read again: a finding reopened since
-	// (decideFinding unresolves under the same lock) must not be resolved.
-	// The replies above read it too, without the lock: a reopen racing them
-	// at worst leaves a note, which a resolve can't be taken back as easily.
-	defer s.lockThreads(pr.ID)()
+	// The state is read again: a sync may have seen the finding reopened on
+	// the forge, which takes no lock, while the replies went out.
 	for _, rt := range resolved {
 		if s.findingMovedOn(ctx, pr, rt.fnd) {
 			continue

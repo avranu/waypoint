@@ -360,29 +360,86 @@ func TestVerdictOnStaleCommentKeepsNewerFindingState(t *testing.T) {
 		}
 	})
 
-	t.Run("reopened since", func(t *testing.T) {
-		se := start()
-		id := load(se).FindingID
-		if _, err := se.s.DismissFinding(se.ctx, se.admin, id, "false positive"); err != nil {
-			t.Fatal(err)
+	// said counts Waypoint's replies on the forge.
+	said := func(se *shipEnv) int {
+		se.sg.sm.Lock()
+		defer se.sg.sm.Unlock()
+		return len(se.sg.replies)
+	}
+	for _, to := range settlingVerdicts {
+		t.Run("reopened since, "+to, func(t *testing.T) {
+			se := start()
+			id := load(se).FindingID
+			if _, err := se.s.DismissFinding(se.ctx, se.admin, id, "false positive"); err != nil {
+				t.Fatal(err)
+			}
+			se.s.Wait()
+			stale := load(se)
+			if !stale.Dealt {
+				t.Fatalf("comment of a dismissed finding = %+v, want dealt with", stale)
+			}
+			if _, err := se.s.ReopenFinding(se.ctx, se.admin, id); err != nil {
+				t.Fatal(err)
+			}
+			se.s.Wait()
+			before := said(se)
+			var re *findingReopenedError
+			if err := se.s.markComment(se.ctx, se.pr(5), stale, to, "done", "", by, 0); !errors.As(err, &re) || !IsInvalid(err) {
+				t.Fatalf("markComment = %v, want it refused: the finding was reopened", err)
+			}
+			if n := said(se); n != before {
+				t.Errorf("%d replies posted for a refused verdict", n-before)
+			}
+			if se.sg.threads[0].Resolved {
+				t.Error("the reopened finding's thread was resolved by a verdict on its older state")
+			}
+			se.s.checkPR(se.ctx, se.pr(5).ID, "test")
+			if got := se.findings(5); got[0].State != FindingOpen {
+				t.Errorf("finding = %s, want it still open", got[0].State)
+			}
+			// Nothing settled is left on the comment: it is owed again, and
+			// a verdict on it as it is now is taken.
+			now := load(se)
+			if now.Verdict != VerdictNew || now.Dealt {
+				t.Fatalf("comment = verdict %s, dealt %v; want it owed again", now.Verdict, now.Dealt)
+			}
+			if err := se.s.markComment(se.ctx, se.pr(5), now, VerdictResolved, "done", "", by, 0); err != nil {
+				t.Fatalf("a verdict on the reopened finding = %v", err)
+			}
+			if got := load(se); got.Verdict != VerdictResolved || !got.Dealt {
+				t.Errorf("comment = verdict %s, dealt %v; want resolved", got.Verdict, got.Dealt)
+			}
+		})
+	}
+}
+
+// A finding reopened by reopening its conversation on the forge has its
+// comment owed again too, not left with the verdict it was settled with.
+func TestReopenOnForgeReopensTheComment(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	se.gate("P2")
+	se.pullHook("opened", testPR)
+	se.drain()
+	pr := se.pr(5)
+	check := func(state, verdict string, dealt bool) {
+		t.Helper()
+		se.s.checkPR(se.ctx, pr.ID, "test")
+		list, err := se.s.ListReviewComments(se.ctx, se.admin, pr.ID)
+		if err != nil || len(list) != 1 {
+			t.Fatalf("list = %+v %v", list, err)
 		}
-		se.s.Wait()
-		stale := load(se)
-		if _, err := se.s.ReopenFinding(se.ctx, se.admin, id); err != nil {
-			t.Fatal(err)
+		if got := se.findings(5); got[0].State != state || list[0].Verdict != verdict || list[0].Dealt != dealt {
+			t.Fatalf("finding %s, comment %s, dealt %v; want %s, %s, %v", got[0].State, list[0].Verdict, list[0].Dealt, state, verdict, dealt)
 		}
-		se.s.Wait()
-		if err := se.s.markComment(se.ctx, se.pr(5), stale, VerdictResolved, "done", "", by, 0); err != nil {
-			t.Fatal(err)
-		}
-		if se.sg.threads[0].Resolved {
-			t.Fatal("the reopened finding's thread was resolved by a verdict on its older state")
-		}
-		se.s.checkPR(se.ctx, se.pr(5).ID, "test")
-		if got := se.findings(5); got[0].State != FindingOpen {
-			t.Fatalf("finding = %s, want it still open", got[0].State)
-		}
-	})
+	}
+	se.sg.sm.Lock()
+	se.sg.threads[0].Resolved, se.sg.threads[0].ResolvedBy = true, "sam"
+	se.sg.sm.Unlock()
+	check(FindingResolved, VerdictDismissed, true)
+	se.sg.sm.Lock()
+	se.sg.threads[0].Resolved, se.sg.threads[0].ResolvedBy = false, ""
+	se.sg.sm.Unlock()
+	check(FindingOpen, VerdictNew, false)
 }
 
 // A reopen right after a dismissal must win over the dismissal's background
