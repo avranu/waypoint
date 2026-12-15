@@ -17,17 +17,15 @@ const (
 	prePRFixSource = "review_fix"
 	// prePRFixMaxAttempts bounds pre-PR runner fixer attempts per round before
 	// escalating to a person via wp request (branch kept pushed, no PR opened).
+	// Two attempts correspond directly to Waypoint's 2-tier model escalation
+	// ladder (attempt 1: babysitModel/Sonnet, attempt 2: escalateModel/Opus,
+	// matching babysitting's 2-rung escalation before human handoff).
 	prePRFixMaxAttempts = 2
 	// prePRRequestKey keys deduplicated human requests filed when a pre-PR
 	// review round cannot settle (auto:review-held:<roundID>).
 	prePRRequestKey = "auto:review-held:"
 )
 
-// dispatchPrePRFixer queues a bounded runner agent job on the round's pushed
-// branch to address undecided pre-PR review findings (or check disagreements /
-// unpushed post-check fixes) so review & ship can finish and open an armed PR.
-// If bounded attempts are exhausted or no fixer can be dispatched, it escalates
-// cleanly with a deduplicated human request and opens NO unarmed PR (WP-2378).
 // lookupPrePRFixJob reads a pre-PR fixer runner job from runner_jobs first
 // (where EnqueueRunnerJob always persists it), falling back to lookupRunnerJob
 // for mocked test seams.
@@ -44,6 +42,11 @@ func (s *Service) lookupPrePRFixJob(ctx context.Context, id int64) (*RunnerJob, 
 	return lookupRunnerJob(ctx, s, id)
 }
 
+// dispatchPrePRFixer queues a bounded runner agent job on the round's pushed
+// branch to address undecided pre-PR review findings (or check disagreements /
+// unpushed post-check fixes) so review & ship can finish and open an armed PR.
+// If bounded attempts are exhausted or no fixer can be dispatched, it escalates
+// cleanly with a deduplicated human request and opens NO unarmed PR (WP-2378).
 func (s *Service) dispatchPrePRFixer(ctx context.Context, roundID int64, why string) error {
 	defer s.shipLocks.lock(roundID)()
 	r, err := roundByID(ctx, s.db.R, roundID)
@@ -245,6 +248,7 @@ func (s *Service) dispatchPrePRFixer(ctx context.Context, roundID int64, why str
 			TargetType: "work_log",
 			TargetID:   roundID,
 			Target:     r.label(),
+			Actor:      "pre-PR review",
 			Detail: fmt.Sprintf("dispatched pre-PR review fixer job #%d (%s, attempt %d/%d) on %s: %s",
 				job.ID, model, next.FixAttempts, prePRFixMaxAttempts, bp.Branch, why),
 		})
@@ -327,8 +331,14 @@ func (s *Service) handlePrePRFixJobFinished(ctx context.Context, roundID, jobID 
 			Commit  string   `json:"commit"`
 			Pushed  bool     `json:"pushed"`
 		}
-		if jerr == nil && job != nil && len(job.Result) > 0 {
-			_ = json.Unmarshal(job.Result, &res)
+		jobState := "unknown"
+		if jerr == nil && job != nil {
+			if job.State != "" {
+				jobState = job.State
+			}
+			if len(job.Result) > 0 {
+				_ = json.Unmarshal(job.Result, &res)
+			}
 		}
 		var newHead string
 		if res.Pushed {
@@ -343,6 +353,12 @@ func (s *Service) handlePrePRFixJobFinished(ctx context.Context, roundID, jobID 
 						newHead = tip
 					}
 				}
+			}
+		}
+		var projectID int64
+		if bp.Project != "" {
+			if p, perr := s.projectByRef(ctx, s.db.R, bp.Project); perr == nil && p != nil {
+				projectID = p.ID
 			}
 		}
 		now := s.nowMS()
@@ -366,8 +382,20 @@ func (s *Service) handlePrePRFixJobFinished(ctx context.Context, roundID, jobID 
 			if merr != nil {
 				return merr
 			}
-			_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = ? WHERE id = ?`, string(enc), roundID)
-			return err
+			if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = ? WHERE id = ?`, string(enc), roundID); err != nil {
+				return err
+			}
+			t.audit(AuditEntry{
+				Action:     "review.fix_finished",
+				Category:   AuditControl,
+				ProjectID:  projectID,
+				TargetType: "work_log",
+				TargetID:   roundID,
+				Target:     r.label(),
+				Actor:      "pre-PR review",
+				Detail:     fmt.Sprintf("pre-PR fixer job #%d finished (%s; pushed=%v, head=%s)", jobID, jobState, res.Pushed, short(newHead)),
+			})
+			return nil
 		}); err != nil {
 			s.log.WarnContext(ctx, "review: record pre-PR fixer finish", "round", roundID, "job", jobID, "err", err)
 			return
@@ -514,6 +542,31 @@ func (s *Service) escalateUnsettledRoundLocked(ctx context.Context, roundID int6
 	}
 	if r.issueID != 0 {
 		s.holdEscalatedIssue(ctx, r.issueID, reqID, reqRef, why)
+	}
+	var projectID int64
+	if bp.Project != "" {
+		if p, perr := s.projectByRef(ctx, s.db.R, bp.Project); perr == nil && p != nil {
+			projectID = p.ID
+		}
+	}
+	detail := fmt.Sprintf("escalated unsettled pre-PR review on %s (attempts=%d/%d): %s", bp.Branch, bp.FixAttempts, prePRFixMaxAttempts, why)
+	if reqID != 0 {
+		detail += fmt.Sprintf(" (request #%d)", reqID)
+	}
+	if aerr := s.write(ctx, SystemActor(), func(t *tx) error {
+		t.audit(AuditEntry{
+			Action:     "review.escalated",
+			Category:   AuditControl,
+			ProjectID:  projectID,
+			TargetType: "work_log",
+			TargetID:   roundID,
+			Target:     r.label(),
+			Actor:      "pre-PR review",
+			Detail:     detail,
+		})
+		return nil
+	}); aerr != nil {
+		s.log.WarnContext(ctx, "review: record escalation audit entry", "round", roundID, "err", aerr)
 	}
 	s.cancelEndedRoundNews(ctx, roundID, r)
 	return nil

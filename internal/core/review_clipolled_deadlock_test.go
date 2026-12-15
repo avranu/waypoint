@@ -73,12 +73,13 @@ func cliPolledRunningEnv(t *testing.T, branch string, withTask bool) (a *apEnv, 
 	return a, g, ag, sid, task, roundID, auditID
 }
 
-// WP-2258 Bug 1: a cliPolledSession RoundRunning past reviewRunMax+autopilotNothingRetry
-// (3h05m) must release/open the PR unarmed (WP-ADR147/WP-ADR166 fail-closed), carry its
-// audit findings, end the round and run, cancel stale review news, and stop the
-// autopilot step instead of looping in StepWaiting forever.
-func TestCLIPolledRoundRunningPastDeadlineReleasesUnarmed(t *testing.T) {
-	a, g, _, sid, task, roundID, auditID := cliPolledRunningEnv(t, "wp-2258-timeout", true)
+// WP-2258 Bug 1 / WP-2378 Path 3.1: a cliPolledSession RoundRunning past
+// reviewRunMax+autopilotNothingRetry (3h05m) must escalate cleanly without
+// opening an unarmed fallback PR, filing a deduplicated human request, ending
+// the round and run, cancelling stale review news, and stopping the autopilot
+// step instead of looping in StepWaiting forever.
+func TestCLIPolledRoundRunningPastDeadlineEscalatesWithoutPR(t *testing.T) {
+	a, g, _, sid, task, roundID, _ := cliPolledRunningEnv(t, "wp-2258-timeout", true)
 
 	// Still within the 3h05m window (including 1m before the boundary): must
 	// keep waiting with the CLI-session detail and not open a PR yet.
@@ -150,7 +151,6 @@ func TestCLIPolledRoundRunningPastDeadlineReleasesUnarmed(t *testing.T) {
 	if stepState != StepStopped {
 		t.Errorf("step = %q, want %q", stepState, StepStopped)
 	}
-	_ = auditID
 }
 
 // WP-2258 Bug 1 (transient forge failure on reviewed ship): when the forge

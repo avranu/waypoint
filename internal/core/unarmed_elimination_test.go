@@ -1187,3 +1187,504 @@ func TestPath31CleanRoundDoneLiveSessionRunEndedStillNotifiesSession(t *testing.
 		t.Fatalf("shipped session message count = %d, want 1 for live session with ended run", queued)
 	}
 }
+
+// emptyHeadCreateForge wraps strandedForge to simulate a forge CreatePR response
+// that omits HeadSHA so RescueStrandedBranches must populate fp.HeadSHA = tip.
+type emptyHeadCreateForge struct {
+	*strandedForge
+}
+
+func (f *emptyHeadCreateForge) CreatePR(ctx context.Context, fg *Forge, repo string, in NewPR) (*ForgePR, error) {
+	fp, err := f.strandedForge.CreatePR(ctx, fg, repo, in)
+	if err == nil && fp != nil {
+		fp.HeadSHA = ""
+	}
+	return fp, err
+}
+
+// Audit #4654.2: When AuditPRs is on, RescueStrandedBranches must populate
+// fp.HeadSHA = tip if empty, synchronously queue a PR audit BEFORE arming so
+// readiness holds "waiting for audit", and fail closed (leave UNARMED) when
+// AuditPRs is on yet no audit can be queued and the head is not already audited.
+func TestPath36RescueAuditPRsQueuesAuditBeforeArmAndFailsClosedWithoutAudit(t *testing.T) {
+	setup := func(t *testing.T, branch, createAuthor string, withAuditRunner, emptyHead bool) (*shipEnv, *strandedForge) {
+		t.Helper()
+		se := newShipEnv(t, "forgejo")
+		se.policy(MergePolicyInput{AutoMerge: ptrOf(true), ReviewWaitMinutes: ptrOf(0), QuietMinutes: ptrOf(0)})
+		p, err := se.s.GetProject(se.ctx, se.admin, se.p.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st := p.Settings
+		st.AuditPRs = true
+		if _, err := se.s.UpdateProject(se.ctx, se.admin, se.p.Key, ProjectInput{Settings: &st}); err != nil {
+			t.Fatal(err)
+		}
+		if withAuditRunner {
+			if _, err := se.s.RegisterRunner(se.ctx, se.admin, RunnerRegistration{
+				Name:     "auditbox",
+				CLIs:     []RunnerCLI{{Name: "claude"}, {Name: "cursor"}},
+				Features: []string{FeatureConfine, FeatureAudit},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		se.sg.createAuthor = createAuthor
+		sf := &strandedForge{
+			shipForge: se.sg,
+			branches:  []ForgeBranch{{Name: branch, SHA: "deadbeef1234", Protected: false}},
+			ahead:     map[string]int{"deadbeef1234": 2},
+		}
+		sf.afterCreate = func(pr ForgePR) error {
+			pr.HeadRepo = "me/app"
+			pr.HeadSHA = "deadbeef1234"
+			se.sg.setPR(se.f, "me/app", pr, sampleDiff)
+			return nil
+		}
+		if emptyHead {
+			se.s.Forges = &emptyHeadCreateForge{strandedForge: sf}
+		} else {
+			se.s.Forges = sf
+		}
+		parentAt := se.s.nowMS() - int64(2*time.Hour/time.Millisecond)
+		childAt := se.s.nowMS() - int64(time.Hour/time.Millisecond)
+		se.prHook("opened", ForgePR{Number: 10, Title: "Parent", Author: "sam", HeadRef: branch, HeadSHA: "1111aaaa", BaseRef: "main", State: "open"})
+		se.prHook("opened", ForgePR{Number: 11, Title: "Child", Author: "sam", HeadRef: "child", HeadSHA: "2222bbbb", BaseRef: branch, State: "open"})
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ?, opened_at = ? WHERE number = 10`, parentAt, parentAt, parentAt-1000); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ?, opened_at = ? WHERE number = 11`, childAt, childAt, parentAt-500); err != nil {
+			t.Fatal(err)
+		}
+		return se, sf
+	}
+
+	t.Run("synchronously queues PR audit on tip before arming and holds readiness", func(t *testing.T) {
+		// CreatePR returns empty HeadSHA; RescueStrandedBranches must fill fp.HeadSHA = tip,
+		// synchronously queue a PR audit BEFORE arming, and readiness must hold "waiting for audit".
+		se, sf := setup(t, "feat-audit-rescue", "robin", true, true)
+		se.s.RescueStrandedBranches(se.ctx)
+		// Check synchronously BEFORE se.s.Wait() that the code_audits row already exists!
+		if len(sf.created) != 1 {
+			t.Fatalf("created = %d, want 1", len(sf.created))
+		}
+		var prID int64
+		var headSHA string
+		var armedAt *int64
+		if err := se.s.db.R.QueryRow(`SELECT id, head_sha, armed_at FROM pull_requests WHERE head_ref = 'feat-audit-rescue' AND state IN ('open', 'draft') ORDER BY id DESC LIMIT 1`).Scan(&prID, &headSHA, &armedAt); err != nil {
+			t.Fatal(err)
+		}
+		if !sameSHA(headSHA, "deadbeef1234") {
+			t.Fatalf("recorded rescue PR head_sha = %q, want deadbeef1234 (fallback to tip)", headSHA)
+		}
+		var auditID int64
+		var auditRef, auditStatus string
+		if err := se.s.db.R.QueryRow(`SELECT id, ref, status FROM code_audits WHERE pr_id = ? ORDER BY id DESC LIMIT 1`, prID).Scan(&auditID, &auditRef, &auditStatus); err != nil {
+			t.Fatalf("expected PR audit row synchronously persisted before arming: %v", err)
+		}
+		if !sameSHA(auditRef, "deadbeef1234") || (auditStatus != AuditQueued && auditStatus != AuditRunning) {
+			t.Fatalf("PR audit #%d = (ref=%q, status=%q), want (deadbeef1234, queued|running)", auditID, auditRef, auditStatus)
+		}
+		if armedAt == nil {
+			t.Fatal("rescue PR with queued PR audit was not armed")
+		}
+		pr, err := se.s.prByID(se.ctx, se.s.db.R, prID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rd, err := se.s.readiness(se.ctx, pr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		joined := strings.Join(rd.Reasons, "; ")
+		if !strings.Contains(joined, "waiting for audit") {
+			t.Fatalf("readiness reasons = %q, want 'waiting for audit' hold", joined)
+		}
+		se.s.Wait()
+	})
+
+	t.Run("fails closed and stays unarmed when AuditPRs is on and no audit can be queued", func(t *testing.T) {
+		// Author "wp-bot" has no mapped project member (babysitOwnerErr == 0) and no audit runner.
+		se, sf := setup(t, "feat-no-audit-owner", "wp-bot", false, false)
+		se.s.RescueStrandedBranches(se.ctx)
+		se.s.Wait()
+		if len(sf.created) != 1 {
+			t.Fatalf("created = %d, want 1", len(sf.created))
+		}
+		var prID int64
+		var armedAt *int64
+		if err := se.s.db.R.QueryRow(`SELECT id, armed_at FROM pull_requests WHERE head_ref = 'feat-no-audit-owner' AND state IN ('open', 'draft') ORDER BY id DESC LIMIT 1`).Scan(&prID, &armedAt); err != nil {
+			t.Fatal(err)
+		}
+		if armedAt != nil {
+			t.Fatalf("rescue PR #%d was armed despite AuditPRs=true with no queued audit and unaudited head", prID)
+		}
+	})
+}
+
+// Audit #4654.5 & #4654.6: RescueStrandedBranches and armRescuePR respect
+// arm_declined=1 (human disarm), branchUnarmedBlock (cap_blocking > 0),
+// autoMergeBaseSkip (AutoMergeInto: IntoOthers), and quota_unreviewed, and
+// use accurate PR body wording.
+func TestPath36RescueRespectsArmDeclinedAndBranchUnarmedBlockAndBaseScope(t *testing.T) {
+	setup := func(t *testing.T, branch string, pol MergePolicyInput) (*shipEnv, *strandedForge) {
+		t.Helper()
+		se := newShipEnv(t, "forgejo")
+		se.policy(pol)
+		if _, err := se.s.RegisterRunner(se.ctx, se.admin, RunnerRegistration{
+			Name:     "box",
+			CLIs:     []RunnerCLI{{Name: "claude"}},
+			Features: []string{FeatureAudit},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sf := &strandedForge{
+			shipForge: se.sg,
+			branches:  []ForgeBranch{{Name: branch, SHA: "deadbeef1234", Protected: false}},
+			ahead:     map[string]int{"deadbeef1234": 2},
+		}
+		sf.afterCreate = func(pr ForgePR) error {
+			pr.HeadRepo = "me/app"
+			se.sg.setPR(se.f, "me/app", pr, sampleDiff)
+			return nil
+		}
+		se.s.Forges = sf
+		parentAt := se.s.nowMS() - int64(2*time.Hour/time.Millisecond)
+		childAt := se.s.nowMS() - int64(time.Hour/time.Millisecond)
+		se.prHook("opened", ForgePR{Number: 10, Title: "Parent", Author: "sam", HeadRef: branch, HeadSHA: "1111aaaa", BaseRef: "main", State: "open"})
+		se.prHook("opened", ForgePR{Number: 11, Title: "Child", Author: "sam", HeadRef: "child", HeadSHA: "2222bbbb", BaseRef: branch, State: "open"})
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ?, opened_at = ? WHERE number = 10`, parentAt, parentAt, parentAt-1000); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ?, opened_at = ? WHERE number = 11`, childAt, childAt, parentAt-500); err != nil {
+			t.Fatal(err)
+		}
+		return se, sf
+	}
+
+	t.Run("armRescuePR refuses to override arm_declined=1", func(t *testing.T) {
+		se, sf := setup(t, "feat-declined-rescue", MergePolicyInput{AutoMerge: ptrOf(true), ReviewWaitMinutes: ptrOf(0), QuietMinutes: ptrOf(0)})
+		se.s.RescueStrandedBranches(se.ctx)
+		se.s.Wait()
+		if len(sf.created) != 1 {
+			t.Fatalf("created = %d, want 1", len(sf.created))
+		}
+		if strings.Contains(sf.created[0].Body, "Close this PR if the branch is intentionally kept separate") {
+			t.Errorf("rescue PR body still has stale close-if-separate wording: %q", sf.created[0].Body)
+		}
+		if !strings.Contains(sf.created[0].Body, "Opened automatically by Waypoint so these merged changes flow through CI and the review gate into") {
+			t.Errorf("rescue PR body missing updated wording: %q", sf.created[0].Body)
+		}
+		var prID int64
+		if err := se.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE head_ref = 'feat-declined-rescue' AND state IN ('open', 'draft') ORDER BY id DESC LIMIT 1`).Scan(&prID); err != nil {
+			t.Fatal(err)
+		}
+		// Human disarms the PR (sets armed_at = NULL, arm_declined = 1).
+		if err := se.s.DisarmMerge(se.ctx, se.admin, prID); err != nil {
+			t.Fatal(err)
+		}
+		pr, err := se.s.prByID(se.ctx, se.s.db.R, prID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pr.armDeclined != 1 {
+			t.Fatalf("fixture bug: expected armDeclined=1 after DisarmMerge, got %d", pr.armDeclined)
+		}
+		// Even if passed a stale struct with armDeclined=0, SQL WHERE arm_declined = 0 must refuse!
+		stale := *pr
+		stale.armDeclined = 0
+		if se.s.armRescuePR(se.ctx, &stale) {
+			t.Fatal("armRescuePR returned true and overrode arm_declined=1 in SQL")
+		}
+		if se.s.armRescuePR(se.ctx, pr) {
+			t.Fatal("armRescuePR returned true for pr with armDeclined=1")
+		}
+		after, err := se.s.prByID(se.ctx, se.s.db.R, prID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.ArmedAt != nil || after.armDeclined != 1 {
+			t.Fatalf("after armRescuePR: armed_at=%v arm_declined=%d, want nil / 1", after.ArmedAt, after.armDeclined)
+		}
+	})
+
+	t.Run("stays unarmed when branchUnarmedBlock cap_blocking holds", func(t *testing.T) {
+		se, sf := setup(t, "feat-cap-blocked", MergePolicyInput{AutoMerge: ptrOf(true), ReviewWaitMinutes: ptrOf(0), QuietMinutes: ptrOf(0)})
+		bpRaw, _ := json.Marshal(beforePR{
+			Project: se.p.Key, Repo: "me/app", Branch: "feat-cap-blocked", Base: "main", CapBlocking: 2,
+		})
+		resW, err := se.s.db.W.Exec(`INSERT INTO work_log(kind, project_id, state, before_pr, created_at, updated_at) VALUES ('review', ?, 'done', ?, ?, ?)`,
+			se.p.ID, string(bpRaw), se.s.nowMS(), se.s.nowMS())
+		if err != nil {
+			t.Fatal(err)
+		}
+		wID, _ := resW.LastInsertId()
+		if _, err := se.s.db.W.Exec(`INSERT INTO review_again_decisions(round_id, arm, created_at) VALUES (?, ?, ?)`, wID, AgainCap, se.s.nowMS()); err != nil {
+			t.Fatal(err)
+		}
+		se.s.RescueStrandedBranches(se.ctx)
+		se.s.Wait()
+		if len(sf.created) != 1 {
+			t.Fatalf("created = %d, want 1", len(sf.created))
+		}
+		var armedAt *int64
+		if err := se.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE head_ref = 'feat-cap-blocked' AND state IN ('open', 'draft') ORDER BY id DESC LIMIT 1`).Scan(&armedAt); err != nil {
+			t.Fatal(err)
+		}
+		if armedAt != nil {
+			t.Fatalf("rescue PR was armed despite cap_blocking=2: armed_at=%d", *armedAt)
+		}
+	})
+
+	t.Run("stays unarmed when autoMergeBaseSkip rejects default base branch", func(t *testing.T) {
+		into := IntoOthers
+		se, sf := setup(t, "feat-base-skip", MergePolicyInput{AutoMerge: ptrOf(true), AutoMergeInto: &into, ReviewWaitMinutes: ptrOf(0), QuietMinutes: ptrOf(0)})
+		se.s.RescueStrandedBranches(se.ctx)
+		se.s.Wait()
+		if len(sf.created) != 1 {
+			t.Fatalf("created = %d, want 1", len(sf.created))
+		}
+		var armedAt *int64
+		if err := se.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE head_ref = 'feat-base-skip' AND state IN ('open', 'draft') ORDER BY id DESC LIMIT 1`).Scan(&armedAt); err != nil {
+			t.Fatal(err)
+		}
+		if armedAt != nil {
+			t.Fatalf("rescue PR into main was armed despite AutoMergeInto=IntoOthers: armed_at=%d", *armedAt)
+		}
+	})
+
+	t.Run("stays unarmed when branch has quota_unreviewed", func(t *testing.T) {
+		se, sf := setup(t, "feat-quota-unrev", MergePolicyInput{AutoMerge: ptrOf(true), ReviewWaitMinutes: ptrOf(0), QuietMinutes: ptrOf(0)})
+		bpRaw, _ := json.Marshal(beforePR{
+			Project: se.p.Key, Repo: "me/app", Branch: "feat-quota-unrev", Base: "main", QuotaUnreviewed: "usage limit held the review",
+		})
+		if _, err := se.s.db.W.Exec(`INSERT INTO work_log(kind, project_id, state, before_pr, created_at, updated_at) VALUES ('review', ?, 'skipped', ?, ?, ?)`,
+			se.p.ID, string(bpRaw), se.s.nowMS(), se.s.nowMS()); err != nil {
+			t.Fatal(err)
+		}
+		se.s.RescueStrandedBranches(se.ctx)
+		se.s.Wait()
+		if len(sf.created) != 1 {
+			t.Fatalf("created = %d, want 1", len(sf.created))
+		}
+		var armedAt *int64
+		if err := se.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE head_ref = 'feat-quota-unrev' AND state IN ('open', 'draft') ORDER BY id DESC LIMIT 1`).Scan(&armedAt); err != nil {
+			t.Fatal(err)
+		}
+		if armedAt != nil {
+			t.Fatalf("rescue PR was armed despite quota_unreviewed: armed_at=%d", *armedAt)
+		}
+	})
+}
+
+// Audit #4654: Explicit --skip-review still respects a review_quota_events
+// QuotaStrategySkipped hold when an agent calls MergePR(WhenReady: true).
+func TestPath35SkipReviewStillRespectsQuotaSkipEventHold(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	branch := "wp-1-quota-skip-event"
+	e.g.heads = map[string]string{branch: tipAudited}
+
+	res, err := e.s.OpenPullRequest(e.ctx, e.ag, OpenPRInput{
+		Project: e.p.Key, Head: branch, Title: "Skip review with quota event",
+		Issue: e.task.Key, For: e.task.Key, Review: ShipSkip, Reason: "trivial tweak",
+	})
+	if err != nil || res.Pull == nil {
+		t.Fatalf("OpenPullRequest(--skip-review) = (%+v, %v)", res, err)
+	}
+	now := e.s.nowMS()
+	if _, err := e.s.db.W.Exec(`INSERT INTO review_quota_events(project_id, pr_id, user_id, repo, branch, head_sha, strategy, trigger_source, reset_at, created_at)
+		VALUES (?, ?, ?, 'acme/app', ?, ?, ?, 'five_hour', ?, ?)`,
+		e.p.ID, res.Pull.ID, e.admin.User.ID, branch, tipAudited, QuotaStrategySkipped, now+3600_000, now); err != nil {
+		t.Fatal(err)
+	}
+
+	mr, err := e.s.MergePR(e.ctx, e.ag, res.Pull.ID, MergeInput{WhenReady: true})
+	if err != nil {
+		t.Fatalf("MergePR(WhenReady: true): %v", err)
+	}
+	if !mr.ByHand || !strings.Contains(strings.Join(mr.Reasons, "; "), quotaSkipArmHold) {
+		t.Fatalf("MergePR = %+v, want ByHand=true holding on %q", mr, quotaSkipArmHold)
+	}
+	var armedAt *int64
+	if err := e.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, res.Pull.ID).Scan(&armedAt); err != nil {
+		t.Fatal(err)
+	}
+	if armedAt != nil {
+		t.Fatalf("PR was armed despite review_quota_events QuotaStrategySkipped hold: armed_at=%d", *armedAt)
+	}
+}
+
+// Audit #4654.7 & #4654.14: handlePrePRFixJobFinished records review.fix_finished
+// in audit_log; escalateUnsettledRound records review.escalated in audit_log AND
+// stopShipWith falls back to the enabled project owner for a taskless round with
+// a disabled/missing session user.
+func TestPath31EscalationAuditLogAndOwnerNoticeFallback(t *testing.T) {
+	t.Run("handlePrePRFixJobFinished writes review.fix_finished and escalation writes review.escalated", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		ensureClaudeRunner(t, e)
+		round := e.review("Merge loses an update")
+		e.doneRound(round)
+		e.endSession()
+
+		if _, err := e.s.advanceRound(e.ctx, round); err != nil {
+			t.Fatal(err)
+		}
+		bp1 := roundBeforePR(e.ctx, e.s.db.R, round)
+		if bp1 == nil || bp1.FixJobID == 0 {
+			t.Fatalf("expected attempt 1 FixJobID, got %+v", bp1)
+		}
+		finishPrePRFixJob(t, e, bp1.FixJobID, "failed", map[string]any{"pushed": false}, "tests failed")
+
+		var fixDetail string
+		if err := e.s.db.R.QueryRow(`SELECT detail FROM audit_log WHERE action = 'review.fix_finished' AND target_type = 'work_log' AND target_id = ? ORDER BY id DESC LIMIT 1`, round).Scan(&fixDetail); err != nil {
+			t.Fatalf("expected review.fix_finished audit_log entry for round %d: %v", round, err)
+		}
+		if !strings.Contains(fixDetail, fmt.Sprintf("pre-PR fixer job #%d finished", bp1.FixJobID)) || !strings.Contains(fixDetail, "failed") {
+			t.Errorf("review.fix_finished detail = %q, want job #%d and state failed", fixDetail, bp1.FixJobID)
+		}
+
+		// Exhaust attempt 2 -> escalation writes review.escalated in audit_log.
+		bp2 := roundBeforePR(e.ctx, e.s.db.R, round)
+		if bp2 == nil || bp2.FixJobID == 0 {
+			t.Fatalf("expected attempt 2 FixJobID, got %+v", bp2)
+		}
+		finishPrePRFixJob(t, e, bp2.FixJobID, "failed", map[string]any{"pushed": false}, "still failing")
+
+		var escDetail string
+		if err := e.s.db.R.QueryRow(`SELECT detail FROM audit_log WHERE action = 'review.escalated' AND target_type = 'work_log' AND target_id = ? ORDER BY id DESC LIMIT 1`, round).Scan(&escDetail); err != nil {
+			t.Fatalf("expected review.escalated audit_log entry for round %d: %v", round, err)
+		}
+		if !strings.Contains(escDetail, "wp-1-first") || !strings.Contains(escDetail, "request #") {
+			t.Errorf("review.escalated detail = %q, want branch and request ID", escDetail)
+		}
+	})
+
+	t.Run("stopShipWith falls back to enabled project owner on taskless round with disabled user", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		bob, err := e.s.CreateUser(e.ctx, e.admin, CreateUserInput{Username: "bob", Email: "bob@example.com", Password: "password1234"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.SetMember(e.ctx, e.admin, e.p.Key, "bob", "editor"); err != nil {
+			t.Fatal(err)
+		}
+		// Disable bob so session user is deactivated; admin remains enabled project owner.
+		if _, err := e.s.db.W.Exec(`UPDATE users SET disabled = 1 WHERE id = ?`, bob.ID); err != nil {
+			t.Fatal(err)
+		}
+		bpRaw, _ := json.Marshal(beforePR{
+			Project: e.p.Key, Repo: "acme/app", Branch: "taskless-branch", Base: "main", Title: "Taskless fix",
+		})
+		res, err := e.s.db.W.Exec(`INSERT INTO work_log(kind, project_id, user_id, state, before_pr, created_at, updated_at) VALUES ('review', ?, ?, 'failed', ?, ?, ?)`,
+			e.p.ID, bob.ID, string(bpRaw), e.s.nowMS(), e.s.nowMS())
+		if err != nil {
+			t.Fatal(err)
+		}
+		roundID, _ := res.LastInsertId()
+
+		beforeNotices := 0
+		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ?`, e.admin.User.ID, NotifyAutopilot).Scan(&beforeNotices); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.escalateUnsettledRound(e.ctx, roundID, nil, "runner timed out"); err != nil {
+			t.Fatalf("escalateUnsettledRound: %v", err)
+		}
+		afterNotices := 0
+		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ?`, e.admin.User.ID, NotifyAutopilot).Scan(&afterNotices); err != nil {
+			t.Fatal(err)
+		}
+		if afterNotices != beforeNotices+1 {
+			t.Fatalf("project owner autopilot notices = %d (before %d), want +1 via stopShipWith fallback", afterNotices, beforeNotices)
+		}
+		var escDetail string
+		if err := e.s.db.R.QueryRow(`SELECT detail FROM audit_log WHERE action = 'review.escalated' AND target_type = 'work_log' AND target_id = ? ORDER BY id DESC LIMIT 1`, roundID).Scan(&escDetail); err != nil {
+			t.Fatalf("expected review.escalated audit entry on taskless escalation: %v", err)
+		}
+		if !strings.Contains(escDetail, "taskless-branch") {
+			t.Errorf("review.escalated detail = %q, want taskless-branch", escDetail)
+		}
+	})
+}
+
+// Audit #4654.10: OpenPullRequest with expectedHeadSHA fails closed (returns
+// error, creates 0 PRs) when BranchHead returns an empty tip ("", nil).
+func TestPath34ExpectedHeadSHAEmptyTipFailsClosed(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	e.g.tips = map[string]string{"wp-1-first": ""}
+
+	res, err := e.s.OpenPullRequest(e.ctx, e.ag, OpenPRInput{
+		Project: e.p.Key, Head: "wp-1-first", Title: "Should fail closed on empty tip",
+		Issue: e.task.Key, For: e.task.Key, Review: ShipSkip, Reason: "test empty tip fail closed",
+		expectedHeadSHA: tipAudited,
+	})
+	if err == nil {
+		t.Fatalf("OpenPullRequest succeeded (%+v) despite empty BranchHead tip; want fail-closed error", res)
+	}
+	if !strings.Contains(err.Error(), "empty tip") {
+		t.Fatalf("unexpected error = %v, want empty tip error", err)
+	}
+	if len(e.g.created) != 0 {
+		t.Fatalf("CreatePR called %d times despite empty BranchHead tip, want 0", len(e.g.created))
+	}
+}
+
+// Audit #4654.12: Behavioral coverage for auditHolds on carried pre-PR audit
+// findings: holds merge while an open critical/high finding stands, holds on an
+// unverified agent fix, and clears once verified by a person or follow-up audit.
+func TestCarriedAuditHoldsMergeUntilFixedAndVerified(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	round := e.review("SQL injection in filter")
+	ra, _ := e.roundAuditRow(round)
+	e.g.heads = map[string]string{"wp-1-first": tipAudited}
+
+	res, err := e.s.OpenPullRequest(e.ctx, e.admin, OpenPRInput{
+		Project: e.p.Key, Head: "wp-1-first", Title: "PR with carried audit",
+		Issue: e.task.Key, For: e.task.Key, Review: ShipSkip, Reason: "carry audit test",
+	})
+	if err != nil || res.Pull == nil {
+		t.Fatalf("OpenPullRequest = (%+v, %v)", res, err)
+	}
+	prID := res.Pull.ID
+	// Carry the pre-PR round audit (with high severity finding) onto the PR via
+	// carryAudits, and add a newer clean PR audit so ra.id is evaluated via carriedAudits.
+	e.exec(`UPDATE code_audits SET to_sha = ? WHERE id = ?`, tipAudited, ra.id)
+	e.exec(`UPDATE code_audit_findings SET severity = 'high' WHERE audit_id = ?`, ra.id)
+	e.s.carryAudits(e.ctx, round, prID, res.Pull.Number)
+	now := e.s.nowMS()
+	e.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, pr_id, purpose, status, model, owner_id, request_key, created_at, finished_at, settled_at)
+		VALUES (?, 1, 'acme/app', 'pr', ?, ?, ?, '', 'done', 'claude-sonnet-5-5', ?, ?, ?, ?, ?)`,
+		e.p.ID, tipAudited, tipAudited, prID, e.admin.User.ID, fmt.Sprintf(prAuditKey, prID, strings.ToLower(tipAudited)), now+1000, now+2000, now+2000)
+
+	holds, _, err := e.s.auditHolds(e.ctx, prID, 0)
+	if err != nil {
+		t.Fatalf("auditHolds (open finding): %v", err)
+	}
+	if !strings.Contains(strings.Join(holds, "; "), "carried from the review before the pull request opened") {
+		t.Fatalf("expected auditHolds to block on open carried high finding, got %v", holds)
+	}
+
+	// Agent marks finding fixed -> still held until verified (person confirm or follow-up audit).
+	fid := fmt.Sprintf("%d.1", ra.id)
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{fid}, State: "fixed", Note: "Parameterized query"}); err != nil {
+		t.Fatalf("MarkAuditFindings(agent): %v", err)
+	}
+	holds, _, err = e.s.auditHolds(e.ctx, prID, 0)
+	if err != nil {
+		t.Fatalf("auditHolds (agent fixed, unverified): %v", err)
+	}
+	if !strings.Contains(strings.Join(holds, "; "), "without a verifying follow-up audit") {
+		t.Fatalf("expected auditHolds to block on unverified agent fix, got %v", holds)
+	}
+
+	// Person confirms the fix -> auditHolds clears!
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.admin, MarkFindings{IDs: []string{fid}, State: "fixed", Note: "Verified parameterized query"}); err != nil {
+		t.Fatalf("MarkAuditFindings(person): %v", err)
+	}
+	holds, _, err = e.s.auditHolds(e.ctx, prID, 0)
+	if err != nil {
+		t.Fatalf("auditHolds (person verified): %v", err)
+	}
+	if len(holds) != 0 {
+		t.Fatalf("expected auditHolds cleared after person verification, got %v", holds)
+	}
+}

@@ -559,6 +559,37 @@ func TestCLIPROpenAndShip(t *testing.T) {
 		t.Errorf("the review task wasn't linked:\n%s", out)
 	}
 
+	// Path 3.5 (WP-2378 / Audit #4654.15): shipping a second task onto another
+	// task's UNARMED PR must arm and babysit it instead of leaving it stranded.
+	unarmedOwner, err := e.svc.CreateIssue(ctx, me, core.IssueInput{Project: p.Key, Title: "First task on unarmed shared PR"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unarmedJoiner, err := e.svc.CreateIssue(ctx, me, core.IssueInput{Project: p.Key, Title: "Second task arms shared PR"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch("shared-unarmed-pr")
+	e.wp("take", unarmedOwner.Key)
+	unarmedNum := prNum(e.wp("pr", "open"))
+	if out := e.wp("pr", "show", unarmedNum); strings.Contains(out, "Armed by") {
+		t.Fatalf("fixture bug: PR #%s already armed before second task shipped:\n%s", unarmedNum, out)
+	}
+	e.wp("take", unarmedJoiner.Key)
+	out = e.wp("ship", "-m", "Finish second task on shared PR")
+	if !strings.Contains(out, "shared pull request with "+unarmedOwner.Key) || !strings.Contains(out, "armed") || !strings.Contains(out, "babysitting") {
+		t.Errorf("shipping second task onto another task's unarmed PR did not arm and babysit:\n%s", out)
+	}
+	if out := e.wp("pr", "show", unarmedNum); !strings.Contains(out, "Armed by") || !strings.Contains(out, unarmedJoiner.Key) {
+		t.Errorf("shared PR #%s not armed or missing second task %s:\n%s", unarmedNum, unarmedJoiner.Key, out)
+	}
+	if out := e.wp("pr", "babysit", unarmedNum, "--status"); !strings.Contains(out, "#"+unarmedNum+": babysitting") {
+		t.Errorf("shared PR #%s not babysitting:\n%s", unarmedNum, out)
+	}
+	if out := e.wp("show", unarmedJoiner.Key); !strings.Contains(out, "[In Review]") {
+		t.Errorf("second task %s not In Review:\n%s", unarmedJoiner.Key, out)
+	}
+
 	if out = e.wp("pr", "link", n, task.Key); !strings.Contains(out, "Linked") {
 		t.Errorf("pr link:\n%s", out)
 	}

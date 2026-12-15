@@ -154,8 +154,14 @@ func shipEnvOnForgeHost(t *testing.T) (*apEnv, *shipForge) {
 // review: the pull request is linked to both, both are In Review, and both
 // are Done on the merge (WP-1426).
 func TestHeldShipOfSeveralTasksLinksAndMovesEvery(t *testing.T) {
-	a, g := shipEnvOnForgeHost(t)
-	_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'auditbox'`)
+	a, box, g := firstEnv(t)
+	var fid int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM forges`).Scan(&fid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.UpdateForge(a.ctx, a.admin, fid, ForgeInput{BaseURL: str("https://git.example.com")}); err != nil {
+		t.Fatal(err)
+	}
 	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude"})
 	second := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Second"})
 	if _, err := a.s.AgentTake(a.ctx, a.ag, first.Key, ""); err != nil {
@@ -167,12 +173,12 @@ func TestHeldShipOfSeveralTasksLinksAndMovesEvery(t *testing.T) {
 	}
 	a.stopWith("Waiting for the review.")
 	a.tick(61 * time.Second)
-	if len(a.jobs) != 1 {
-		t.Fatalf("jobs = %+v", a.jobs)
-	}
-	// The review can't run, so Waypoint opens the pull request itself.
-	a.failJob(1, "failed", "tmux went away")
-	a.tick(2 * time.Minute)
+	// The review finishes clean, so Waypoint opens and arms the pull request itself.
+	g.tips = map[string]string{"wp-1-first": shippedHead}
+	g.heads = map[string]string{"wp-1-first": shippedHead}
+	a.endAudit(box, "done")
+	a.tick(time.Second)
+	a.s.Wait()
 	if len(g.created) != 1 {
 		t.Fatalf("created %d pull requests", len(g.created))
 	}

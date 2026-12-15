@@ -701,7 +701,10 @@ func openHeadTime(bp *beforePR, headSHA string) int64 {
 // was opened and stopped, or held. done: nothing more is shipped.
 func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err error) {
 	r, bp, in, reviewed, actor := sh.r, sh.bp, sh.in, sh.reviewed, sh.actor
-	title, unchecked, given, panel, ran := sh.title, sh.unchecked, sh.given, sh.panel, sh.ran
+	if !reviewed {
+		return true, s.escalateUnsettledRoundLocked(ctx, r.id, r, bp, in.why)
+	}
+	title, unchecked := sh.title, sh.unchecked
 	if !sh.holdOnly {
 		if freshBP := roundBeforePR(ctx, s.db.R, r.id); freshBP != nil && freshBP.CapBlocking > 0 {
 			why := fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing", plural1(freshBP.CapBlocking, "critical or high finding"))
@@ -737,36 +740,24 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		Title: title, Draft: bp.Draft, Ready: bp.Ready, Urgent: bp.Urgent,
 		Issue: r.key, For: r.key, Also: bp.Also, noSweep: true, byWaypoint: true, holdOnly: sh.holdOnly, BodyInputs: bp.BodyInputs,
 	}
-	if reviewed && !sh.holdOnly && sh.pin != "" {
+	if !sh.holdOnly && sh.pin != "" {
 		in2.expectedHeadSHA = sh.pin
 	}
 	if sh.quotaSkipped {
 		// Strictly zero tokens when shipping a low-quota skipped round (WP-1081).
 		in2.BodyInputs = nil
 	}
-	if reviewed {
-		in2.Review, in2.Body = ShipAuto, body
-		if unchecked != "" {
-			in2.Body = strings.TrimSpace(body + "\n\n" + uncheckedLines(unchecked).Body)
+	in2.Review, in2.Body = ShipAuto, body
+	if unchecked != "" {
+		in2.Body = strings.TrimSpace(body + "\n\n" + uncheckedLines(unchecked).Body)
+	}
+	if sh.quotaSkipped {
+		note := "Pre-PR adversarial review was skipped because " + quotaSkipTriggerPhrase(sh.quotaTrigger) + " while Claude Code quota was nearing exhaustion."
+		if sh.retroKey != "" {
+			note += " Retrospective adversarial review queued as " + sh.retroKey + " (held until quota resets)."
 		}
-		if sh.quotaSkipped {
-			note := "Pre-PR adversarial review was skipped because " + quotaSkipTriggerPhrase(sh.quotaTrigger) + " while Claude Code quota was nearing exhaustion."
-			if sh.retroKey != "" {
-				note += " Retrospective adversarial review queued as " + sh.retroKey + " (held until quota resets)."
-			}
-			note += " Because its pre-PR adversarial review didn't complete, it was left unarmed and won't auto-merge."
-			in2.Body = strings.TrimSpace(in2.Body + "\n\n" + note)
-		}
-	} else {
-		in2.Review, in2.Reason = ShipSkip, in.why
-		lead := "without an adversarial review"
-		if ran {
-			lead = "before its adversarial review was settled"
-		}
-		if !given {
-			lead = "without the adversarial review's findings being given to the session"
-		}
-		in2.Body = strings.TrimSpace(body + "\n\nWaypoint opened this " + lead + ": " + in.why + ". Because its pre-PR adversarial review didn't complete, it was left unarmed and won't auto-merge." + panel)
+		note += " Because its pre-PR adversarial review didn't complete, it was left unarmed and won't auto-merge."
+		in2.Body = strings.TrimSpace(in2.Body + "\n\n" + note)
 	}
 	again := in
 	again.user = nil

@@ -348,7 +348,10 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 				if tipErr != nil {
 					return nil, fmt.Errorf("read %s tip before opening pull request: %w", in.Head, tipErr)
 				}
-				if tip != "" && !sameSHA(tip, in.expectedHeadSHA) {
+				if strings.TrimSpace(tip) == "" {
+					return nil, fmt.Errorf("forge returned empty tip for %s before opening pull request", in.Head)
+				}
+				if !sameSHA(tip, in.expectedHeadSHA) {
 					return &OpenPRResult{HeadMoved: tip}, nil
 				}
 			}
