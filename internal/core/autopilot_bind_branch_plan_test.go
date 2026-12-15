@@ -10,7 +10,7 @@ import (
 // the user ever had (WP-2338).
 func TestBindT3BranchUsesTheOpenBranchIndex(t *testing.T) {
 	e := newEnv(t)
-	rows, err := e.s.db.R.Query(`EXPLAIN QUERY PLAN `+bindT3BranchSQL, 1, 1, StepStarted, 0)
+	rows, err := e.s.db.R.Query(`EXPLAIN QUERY PLAN `+bindT3BranchSQL, 1, 1, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

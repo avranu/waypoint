@@ -111,21 +111,33 @@ func releaseOwnTask(ctx context.Context, q interface {
 }
 
 // t3BranchSession is the open session on the branch a T3 start made: the
-// user's, begun after the step, and not bound to another step.
+// user's, in the step's project (or none yet), begun after the step, and not
+// bound to another step. The branch is the runner's pick, unused in its
+// checkout when the start made it (t3BranchName), and git checks a branch out
+// in one worktree only, so the first such session is the start's.
 const t3BranchSession = `SELECT x.id FROM agent_sessions x
 			WHERE x.user_id = autopilot_steps.user_id AND x.branch = autopilot_steps.next_branch AND x.ended_at IS NULL
+			  AND (x.project_id IS NULL OR x.project_id = autopilot_steps.project_id)
 			  AND x.started_at >= autopilot_steps.created_at
 			  AND (x.issue_id IS NULL OR x.issue_id = autopilot_steps.next_issue)
 			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id)
 			ORDER BY x.id LIMIT 1`
 
+// ownStartLaunched: a start of autopilot's that did start a session, so the
+// session's binds apply to it: one started, or one stopped too late whose job
+// started a session all the same (ownStartLanded). Own starts stop only while
+// waiting or starting (stopOwnStart), so a stopped one with a session or a
+// branch is such a start.
+const ownStartLaunched = `(state = '` + StepStarted + `' OR state = '` + StepStopped + `' AND (next_session IS NOT NULL OR next_branch != ''))`
+
 // bindT3BranchSQL binds a T3 start to the open session on the branch the
-// start made (WP-2334). Only starts whose session has appeared are changed,
-// so a start still waiting for its session isn't rewritten (nor counted as
-// bound) every minute. Args: user, project, StepStarted, since.
+// start made (WP-2334), a start stopped too late included. Only starts whose
+// session has appeared are changed, so a start still waiting for its session
+// isn't rewritten (nor counted as bound) every minute. Args: user, project,
+// since.
 const bindT3BranchSQL = `UPDATE autopilot_steps SET next_session = (` + t3BranchSession + `),
 			next_session_at = coalesce(next_session_at, updated_at)
-		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_branch != '' AND next_issue IS NOT NULL AND updated_at > ?
+		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND ` + ownStartLaunched + ` AND next_session IS NULL AND next_branch != '' AND next_issue IS NOT NULL AND updated_at > ?
 		  AND EXISTS (` + t3BranchSession + `)`
 
 // bindOwnSessions fills in the session of a start whose session Waypoint
@@ -166,20 +178,20 @@ func (s *Service) bindOwnSessions(ctx context.Context, userID, projectID, now in
 	// t3BranchName). Its hooks carry that branch, and no other session can
 	// (t3BranchSession, WP-2334).
 	if res, err := s.db.W.ExecContext(ctx, bindT3BranchSQL,
-		userID, projectID, StepStarted, since); err != nil {
+		userID, projectID, since); err != nil {
 		return err
 	} else if n, _ := res.RowsAffected(); n > 0 {
 		s.log.InfoContext(ctx, "autopilot: bound T3 starts to their sessions by branch", "user", userID, "project", projectID, "starts", n)
 	}
 	if _, err := s.db.W.ExecContext(ctx, `UPDATE agent_runs SET session_id = (
 			SELECT st.next_session FROM autopilot_steps st
-			WHERE st.user_id = ? AND st.project_id = ? AND st.session_id IS NULL AND st.state = ?
+			WHERE st.user_id = ? AND st.project_id = ? AND st.session_id IS NULL AND `+ownStartLaunched+`
 			  AND st.next_session IS NOT NULL AND st.next_issue = agent_runs.issue_id AND st.updated_at > ?
 			ORDER BY st.id DESC LIMIT 1)
 		WHERE session_id IS NULL AND ended_at IS NULL AND user_id = ? AND issue_id IN (
 			SELECT next_issue FROM autopilot_steps
-			WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NOT NULL AND next_issue IS NOT NULL AND updated_at > ?)`,
-		userID, projectID, StepStarted, since, userID, userID, projectID, StepStarted, since); err != nil {
+			WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND `+ownStartLaunched+` AND next_session IS NOT NULL AND next_issue IS NOT NULL AND updated_at > ?)`,
+		userID, projectID, since, userID, userID, projectID, since); err != nil {
 		return err
 	}
 	_, err := s.db.W.ExecContext(ctx, `UPDATE agent_sessions SET issue_id = (
@@ -187,8 +199,8 @@ func (s *Service) bindOwnSessions(ctx context.Context, userID, projectID, now in
 			WHERE st.next_session = agent_sessions.id AND st.next_issue IS NOT NULL ORDER BY st.id DESC LIMIT 1)
 		WHERE issue_id IS NULL AND id IN (
 			SELECT next_session FROM autopilot_steps
-			WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NOT NULL AND next_issue IS NOT NULL AND updated_at > ?)`,
-		userID, projectID, StepStarted, since)
+			WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND `+ownStartLaunched+` AND next_session IS NOT NULL AND next_issue IS NOT NULL AND updated_at > ?)`,
+		userID, projectID, since)
 	return err
 }
 
@@ -475,7 +487,15 @@ func (s *Service) ownStartLanded(ctx context.Context, st *stepRow, jobID int64) 
 		return
 	}
 	var res AutopilotJobResult
-	if json.Unmarshal(job.Result, &res) != nil || res.Outcome != "started" || res.NewCLI == "" {
+	if json.Unmarshal(job.Result, &res) != nil || res.Outcome != "started" {
+		return
+	}
+	if res.NewCLI == "" {
+		// A T3 start names no session, only the branch it made for one: the
+		// sweep binds the session by that branch once it appears (bindT3BranchSQL).
+		if res.Branch != "" {
+			_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET next_branch = ? WHERE id = ? AND next_issue IS NOT NULL AND next_session IS NULL`, res.Branch, st.id)
+		}
 		return
 	}
 	_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET next_session = (SELECT id FROM agent_sessions WHERE user_id = ? AND cli_id = ? AND worktree = 1 AND started_at >= autopilot_steps.created_at AND (issue_id = autopilot_steps.next_issue OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = agent_sessions.id AND r.issue_id = autopilot_steps.next_issue)) ORDER BY id DESC LIMIT 1), next_session_at = coalesce(next_session_at, updated_at) WHERE id = ? AND next_issue IS NOT NULL`, st.userID, res.NewCLI, st.id)

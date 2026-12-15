@@ -183,7 +183,7 @@ func TestT3BranchBindTouchesOnlyStartsItBinds(t *testing.T) {
 	t3Start(a, "autopilot-app-2")
 	bind := func() int64 {
 		t.Helper()
-		res, err := a.s.db.W.Exec(bindT3BranchSQL, a.admin.User.ID, a.p.ID, StepStarted, 0)
+		res, err := a.s.db.W.Exec(bindT3BranchSQL, a.admin.User.ID, a.p.ID, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -304,6 +304,60 @@ func TestT3BranchBindSkipsSessionsThatArentTheStarts(t *testing.T) {
 	a.tick(time.Minute)
 	if got := a.stepSession(); !got.Valid || got.Int64 != live.Session {
 		t.Fatalf("step bound to %v, want %d", got, live.Session)
+	}
+}
+
+// (j) A T3 start stopped too late: the job was past its "still wanted?" check,
+// so T3 started the session and its prestart claimed the task all the same.
+// The stopped step is bound to that session by the branch the job reports, as
+// a started one is, so the live session keeps its task past the 2h lease
+// instead of the sweep starting it a second time (WP-2334).
+func TestT3StartStoppedTooLateIsBound(t *testing.T) {
+	a := newSweepEnv(t)
+	next := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Next", Agent: "claude"})
+	a.tick(time.Minute)
+	st := a.ownStep()
+	if err := a.s.AutopilotStepAction(a.ctx, a.admin, st.id, "stop"); err != nil {
+		t.Fatal(err)
+	}
+	prestarted := *a.ag
+	prestarted.Session = 0
+	if _, err := a.s.AgentTake(a.ctx, &prestarted, next.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	a.ownDone(1, st, AutopilotJobResult{Outcome: "started", Via: "t3", Branch: "autopilot-app-2"})
+	live := t3Session(a, "t3-1", "autopilot-app-2")
+	a.tick(time.Minute)
+	if got := a.stepSession(); !got.Valid || got.Int64 != live.Session {
+		t.Fatalf("stopped step bound to %v, want %d", got, live.Session)
+	}
+	if st := a.ownStep(); st.state != StepStopped {
+		t.Fatalf("step %s, want it to stay stopped", st.state)
+	}
+	var run sql.NullInt64
+	_ = a.s.db.R.QueryRow(`SELECT session_id FROM agent_runs WHERE issue_id = ? AND ended_at IS NULL`, next.ID).Scan(&run)
+	if run.Int64 != live.Session {
+		t.Fatalf("run session %v, want %d", run, live.Session)
+	}
+	a.work(live, "t3-1", 4*time.Hour)
+	if a.ownJobs() != 1 {
+		t.Fatalf("%d jobs after 4h: autopilot started %s again while the session it started too late works it", a.ownJobs(), next.Key)
+	}
+}
+
+// (k) The branch bind takes a session in the step's project only: one of
+// another project on a branch of the same name isn't the start's.
+func TestT3BranchBindSkipsAnotherProjectsSession(t *testing.T) {
+	a := newSweepEnv(t)
+	t3Start(a, "autopilot-app-2")
+	elsewhere := t3Session(a, "t3-elsewhere", "autopilot-app-2")
+	other := a.project(a.admin, "Other", "")
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET project_id = ? WHERE id = ?`, other.ID, elsewhere.Session); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(time.Minute)
+	if got := a.stepSession(); got.Valid {
+		t.Fatalf("step bound to session %d of another project", got.Int64)
 	}
 }
 
