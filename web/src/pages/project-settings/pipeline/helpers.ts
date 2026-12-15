@@ -109,7 +109,7 @@ function mergePipelineLayers(
     checks,
     deterministic,
     loop: {
-      max_rounds: 10,
+      max_rounds: 25,
       yield_floor: 0.25,
       need_base: 1,
       need_growth: 2,

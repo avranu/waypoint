@@ -542,6 +542,14 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		if w := a.poll(a.admin, box, RunnerPoll{}); w.Job == nil || agentJobOf(t, w.Job).CLI != GatewayCLI {
 			t.Fatalf("no audit job: %+v", w.Job)
 		}
+		// While the just-started primary owns the panel, the beside-it reviewer
+		// defers instead of claiming blind; once siblingPanelDeferWindow elapses
+		// it claims with its panel intact (WP-2398).
+		zero := 0.0
+		if w := a.poll(a.admin, box, RunnerPoll{Wait: &zero}); w.Job != nil {
+			t.Fatalf("beside-it reviewer claimed before defer window elapsed: %+v", w.Job)
+		}
+		a.setClock(a.clockNow().Add(siblingPanelDeferWindow))
 		a.endReviewer(box, "done", "Merge reads a nil map")
 		a.tick(time.Second)
 		reviewed(t, a, id, roundAuditOutwaited)
@@ -767,6 +775,14 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		if audit == nil || agentJobOf(t, audit).CLI != GatewayCLI {
 			t.Fatalf("no audit job: %+v", audit)
 		}
+		// While the just-started primary owns the panel, the early reviewer
+		// defers instead of claiming blind; after siblingPanelDeferWindow it
+		// claims with its panel intact (WP-2398).
+		zero := 0.0
+		if w := a.poll(a.admin, box, RunnerPoll{Wait: &zero}); w.Job != nil {
+			t.Fatalf("early reviewer claimed before defer window elapsed: %+v", w.Job)
+		}
+		a.setClock(a.clockNow().Add(siblingPanelDeferWindow))
 		a.endReviewer(box, "failed")
 		a.tick(time.Second)
 		if ra, _ := a.roundAuditRow(id); len(a.jobs) != 0 || ra.note != "" || !strings.Contains(a.step().detail, "if the audit hasn't ended") {
@@ -1465,7 +1481,7 @@ func TestReviewRoundPanelWithoutReviewer(t *testing.T) {
 	if len(a.jobs) != 1 || json.Unmarshal(a.jobs[0].Input, &in) != nil {
 		t.Fatalf("the session wasn't asked for its own review: %+v", a.jobs)
 	}
-	for _, want := range []string{"No reviewing model answered. Before it failed, Waypoint's Haiku checks confirmed these problems", "Reads a nil map (a.go:4, high)", "a.go:4 writes m[k]", "b.go:8"} {
+	for _, want := range []string{"No reviewing model's answer covered these. Waypoint's Haiku checks confirmed these problems", "Reads a nil map (a.go:4, high)", "a.go:4 writes m[k]", "b.go:8"} {
 		if !strings.Contains(in.Review, want) {
 			t.Errorf("the session's prompt lacks %q: %q", want, in.Review)
 		}

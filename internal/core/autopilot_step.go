@@ -961,7 +961,7 @@ func (s *Service) stopLiveStep(ctx context.Context, q *tx, sessionID int64, reas
 			return true, err
 		}
 	}
-	if _, err := q.ExecContext(ctx, `UPDATE autopilot_steps SET state = ?, reason = ?, detail = ?, updated_at = ? WHERE session_id = ? AND state IN (?, ?, ?)`,
+	if _, err := q.ExecContext(ctx, `UPDATE autopilot_steps SET state = ?, reason = ?, detail = ?, active_issue = NULL, updated_at = ? WHERE session_id = ? AND state IN (?, ?, ?)`,
 		StepStopped, reason, detail, s.nowMS(), sessionID, StepDue, StepWaiting, StepStarting); err != nil {
 		return true, err
 	}
@@ -1055,7 +1055,7 @@ func (s *Service) autopilotOnPrompt(ctx context.Context, t *tx, x *AgentSession,
 		}
 		return s.stopStep(ctx, t, x.ID, "working", "a background task reported back to the session")
 	}
-	if waits, err := s.reviewWaitsForPerson(ctx, t, x.ID); waits || err != nil {
+	if waits, err := s.reviewWaitsForPerson(ctx, t, x); waits || err != nil {
 		return err
 	}
 	stopped, err := s.stopLiveStep(ctx, t, x.ID, "prompted", "you prompted the session")
@@ -1080,8 +1080,10 @@ func squeezeSpace(s string) string { return strings.Join(strings.Fields(s), " ")
 // keeps the session). A review job on its way stands down, as it asks before
 // it types; an early compaction not yet run is called off, and the review's
 // job compacts the session from its transcript when it comes. It says whether
-// there was such a review.
-func (s *Service) reviewWaitsForPerson(ctx context.Context, t *tx, sessionID int64) (bool, error) {
+// there was such a review, or a CLI session's open ship wait to take it
+// (which leaves the step as it is).
+func (s *Service) reviewWaitsForPerson(ctx context.Context, t *tx, x *AgentSession) (bool, error) {
+	sessionID := x.ID
 	var id int64
 	var review, run, next sql.NullInt64
 	var state, reason string
@@ -1097,6 +1099,17 @@ func (s *Service) reviewWaitsForPerson(ctx context.Context, t *tx, sessionID int
 	if err != nil || r == nil || r.state != RoundPending {
 		return false, err
 	}
+	// A CLI-polled session blocked in an open wp ship AwaitShipNewsFor for this
+	// pending round isn't in an interactive turn: the prompt that began its
+	// turn is already behind it, and the findings go to the wait, not to tmux.
+	// Leave the step as it is (neither WaitPrompted nor a later due_at) and
+	// skip stopLiveStep, so the review isn't held up for a person who isn't
+	// typing (WP-2418). A StepStarting step has a job on its way that must
+	// stand down, so it takes the path below.
+	if state != StepStarting && s.cliShipWaiting(x, r) {
+		s.log.InfoContext(ctx, "autopilot: keeping pending review step for active ship wait", "step", id, "round", r.id, "session", sessionID)
+		return true, nil
+	}
 	if state == StepStarting && next.Valid {
 		agent, _ := s.stepAgent(ctx, t, run, sessionID)
 		if err := releaseStepTask(ctx, t, next.Int64, agent); err != nil {
@@ -1105,12 +1118,12 @@ func (s *Service) reviewWaitsForPerson(ctx context.Context, t *tx, sessionID int
 	}
 	now := s.nowMS()
 	if reason == WaitAudit && state != StepStarting {
-		if _, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET job_id = NULL, next_issue = NULL, updated_at = ? WHERE id = ?`, now, id); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET job_id = NULL, next_issue = NULL, active_issue = NULL, updated_at = ? WHERE id = ?`, now, id); err != nil {
 			return false, err
 		}
 		return true, s.stopReviewCompact(ctx, t, sessionID, review.Int64)
 	}
-	if _, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET state = ?, reason = ?, detail = ?, due_at = ?, job_id = NULL, next_issue = NULL, updated_at = ? WHERE id = ?`,
+	if _, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET state = ?, reason = ?, detail = ?, due_at = ?, job_id = NULL, next_issue = NULL, active_issue = NULL, updated_at = ? WHERE id = ?`,
 		StepWaiting, WaitPrompted, reviewWaitsForYou(r.label()), now+reviewStartDelay, now, id); err != nil {
 		return false, err
 	}
@@ -1190,6 +1203,9 @@ func (s *Service) autopilotSessionNote(ctx context.Context, sessionID, orProject
 func (s *Service) RunAutopilot(ctx context.Context) {
 	s.sweepTypedPrompts(ctx)
 	s.reconcileReviewingStages(ctx)
+	if err := s.reconcileActiveDispatches(ctx, s.nowMS()); err != nil {
+		s.log.WarnContext(ctx, "autopilot: reconcile active dispatches", "err", err)
+	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps WHERE state IN (?, ?) AND due_at <= ? AND session_id IS NOT NULL ORDER BY due_at LIMIT 50`,
 		StepDue, StepWaiting, s.nowMS())
 	if err != nil {
@@ -1271,7 +1287,7 @@ func (s *Service) unstickSteps(ctx context.Context) {
 			var run sql.NullInt64
 			_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(next_issue, 0), run_id, coalesce(session_id, 0) FROM autopilot_steps WHERE id = ?`, x.id).Scan(&issue, &run, &sessionID)
 			if sessionID == 0 {
-				if err := releaseOwnTask(ctx, s.db.W, x.id); err != nil {
+				if err := releaseOwnTask(ctx, s.db.W, x.id, now); err != nil {
 					continue
 				}
 				if err := s.stepUpdate(ctx, x.id, StepFailed, WaitJob, "its runner job is gone", 0); err != nil {
@@ -1415,8 +1431,12 @@ func (s *Service) stepUpdateOf(ctx context.Context, id, onlyRound int64, state, 
 		(onlyRound == 0 || round.Int64 == onlyRound) {
 		s.log.InfoContext(ctx, "autopilot step changed", "step", id, "round", round.Int64, "from", was, "from_why", wasWhy, "to", state, "why", reason, "due", due)
 	}
-	n, err := s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, reason = ?, detail = ?, due_at = CASE WHEN ? > 0 THEN ? ELSE due_at END, updated_at = ?
-		WHERE id = ? AND state IN (?, ?, ?) AND (? = 0 OR review_id = ?)`, state, reason, excerpt(detail, 300), due, due, s.nowMS(), id, StepDue, StepWaiting, StepStarting, onlyRound, onlyRound)
+	n, err := s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, reason = ?, detail = ?,
+		due_at = CASE WHEN ? > 0 THEN ? ELSE due_at END,
+		active_issue = CASE WHEN ? IN (?, ?) THEN active_issue ELSE NULL END,
+		updated_at = ?
+		WHERE id = ? AND state IN (?, ?, ?) AND (? = 0 OR review_id = ?)`,
+		state, reason, excerpt(detail, 300), due, due, state, StepStarting, StepStarted, s.nowMS(), id, StepDue, StepWaiting, StepStarting, onlyRound, onlyRound)
 	if onlyRound != 0 && n == 0 {
 		if err == nil {
 			s.log.InfoContext(ctx, "autopilot step left to the next round", "step", id, "round", onlyRound, "step_round", round.Int64)
@@ -1471,9 +1491,6 @@ const NotifyAutopilot = "autopilot"
 // person once.
 func (s *Service) pauseStep(ctx context.Context, st *stepRow, m *AutopilotMeter, why string, recheck time.Time) error {
 	reason := pauseReason(why)
-	if stale := quotaSampleStaleAt(m, reason); !stale.IsZero() && stale.Before(recheck) {
-		recheck = maxTime(stale, s.now().Add(time.Minute))
-	}
 	if st.reviewID.Valid && roundBeforePR(ctx, s.db.R, st.reviewID.Int64) != nil {
 		if r, _ := roundByID(ctx, s.db.R, st.reviewID.Int64); r != nil && r.state == RoundPending {
 			for _, d := range []time.Duration{heldScreenWait, heldScreenWait + roundLimitWait} {
@@ -1772,8 +1789,14 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	if pending != nil && prompted == 0 && now-st.stopAt <= autopilotNewsWait.Milliseconds() && s.blockingNews(ctx, s.db.R, x.ID) {
 		return s.stepUpdate(ctx, st.id, StepWaiting, WaitNews, "news it is blocked on is about to wake it; "+pending.label()+"'s adversarial review is typed in after it", now+autopilotRetry.Milliseconds())
 	}
+	// A CLI-polled session blocked in an open wp ship AwaitShipNewsFor for this
+	// pending round waits on Waypoint to deliver the round's outcome; it isn't
+	// in an interactive turn (WP-2418). deliverCLIReview feeds the wait without
+	// typing into tmux, so a prompt doesn't hold the review back.
 	if prompted != 0 {
-		if x.State == SessionWorking || now-prompted < autopilotIdleHold.Milliseconds() {
+		if s.cliShipWaiting(x, pending) {
+			s.log.InfoContext(ctx, "autopilot: bypassing WaitPrompted for active ship wait", "step", st.id, "round", pending.id, "session", x.ID)
+		} else if x.State == SessionWorking || now-prompted < autopilotIdleHold.Milliseconds() {
 			due := max(now+autopilotRetry.Milliseconds(), prompted+autopilotIdleHold.Milliseconds())
 			return s.stepUpdate(ctx, st.id, StepWaiting, WaitPrompted, reviewWaitsForYou(pending.label()), due)
 		}
@@ -2201,6 +2224,26 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		}
 		return nil
 	}
+	if freshStage != nil && next != nil {
+		// Transfer active_issue atomically from the session handing off its own
+		// structured stage to this step so the unique index covers stage handoffs too.
+		err := s.write(ctx, SystemActor(), func(t *tx) error {
+			if err := s.reconcileActiveIssueTx(ctx, t, next.ID, now); err != nil {
+				return err
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL WHERE active_issue = ? AND next_session = ?`, next.ID, st.sessionID); err != nil {
+				return err
+			}
+			_, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET next_issue = ?, active_issue = ?, updated_at = ? WHERE id = ? AND state = ?`, next.ID, next.ID, now, st.id, StepStarting)
+			return err
+		})
+		if err != nil {
+			if isUniqueConstraintErr(err) {
+				return s.stepUpdate(ctx, st.id, StepWaiting, WaitAtOnce, "another autopilot session already holds "+next.Key, now+autopilotRetry.Milliseconds())
+			}
+			return err
+		}
+	}
 	doneKey := ""
 	if d, err := s.issueByID(ctx, s.db.R, doneIssue, false); err == nil {
 		doneKey = d.Key
@@ -2219,16 +2262,23 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		}
 		return s.stepUpdate(ctx, st.id, StepWaiting, WaitRunner, "couldn't queue the runner job: "+err.Error(), now+autopilotNothingRetry.Milliseconds())
 	}
-	n, err := s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, reason = '', detail = ?, next_issue = ?, job_id = ?, updated_at = ? WHERE id = ? AND state = ?`,
-		StepStarting, "restarting the session for "+next.Key, next.ID, job.ID, now, st.id, StepStarting)
+	n, err := s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, reason = '', detail = ?, next_issue = ?, active_issue = ?, job_id = ?, updated_at = ? WHERE id = ? AND state = ?`,
+		StepStarting, "restarting the session for "+next.Key, next.ID, next.ID, job.ID, now, st.id, StepStarting)
 	if err != nil {
+		s.dropDeadStepLock(ctx, next.ID)
 		return err
 	}
-	if n == 0 && freshStage == nil {
+	if n == 0 && s.dropDeadStepLock(ctx, next.ID) && freshStage == nil {
 		s.releaseReserved(ctx, next.ID, agent)
 	}
 	return nil
 }
+
+// unwantedStepLockSQL clears the lock of a step whose job found it no longer
+// wanted and started nothing, only while the step is still the starting one
+// that job was for: a step that has moved on since holds its own lock, which
+// activeDispatchLive decides (c10226). Args: step, StepStarting, job.
+const unwantedStepLockSQL = `UPDATE autopilot_steps SET active_issue = NULL WHERE id = ? AND state = ? AND job_id = ?`
 
 const autopilotSource = "autopilot"
 
@@ -2255,6 +2305,11 @@ func (s *Service) deliverCLIReview(ctx context.Context, st *stepRow, x *AgentSes
 	text := reviewPromptText(label, prompt)
 	stepKey := fmt.Sprintf("review:%d", review.id)
 	started := false
+	// Only a session blocked in the round's open AwaitShipNewsFor takes the
+	// findings inside the turn its prompt began; for it, that prompt isn't a
+	// person stepping in. Any other session keeps its prompts, so a person
+	// who is driving it still stops the step.
+	waiting := s.cliShipWaiting(x, review)
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
 		res, err := t.ExecContext(ctx, `UPDATE work_log SET state = ?, prompt = ?, started_at = coalesce(started_at, ?), updated_at = ?
 			WHERE id = ? AND kind = 'review' AND state = ?`,
@@ -2270,6 +2325,15 @@ func (s *Service) deliverCLIReview(ctx context.Context, st *stepRow, x *AgentSes
 		if _, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO session_messages(session_id, body, step_key, created_by, created_at, passive, agent, automation_id)
 			VALUES (?,?,?,NULL,?,0,'',NULL)`, x.ID, text, stepKey, now); err != nil {
 			return err
+		}
+		if waiting {
+			// Advance stop_at past the prompts already recorded, so the one
+			// that began this turn doesn't stop the RoundRunning step on the
+			// next advanceStep tick (WP-2418).
+			if _, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET stop_at = max(stop_at, ?, coalesce((SELECT max(created_at) FROM session_events WHERE session_id = ? AND kind = 'prompt'), 0)), updated_at = ? WHERE id = ?`,
+				now, x.ID, now, st.id); err != nil {
+				return err
+			}
 		}
 		started = true
 		s.emitWorkLog(ctx, t, review.issueID, review.id, RoundRunning)
@@ -2338,7 +2402,7 @@ func (s *Service) startReviewJob(ctx context.Context, st *stepRow, x *AgentSessi
 	if compacted || smallCtx {
 		detail = "starting the adversarial review of " + label
 	}
-	n, err = s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, reason = '', detail = ?, next_issue = NULL, job_id = ?, updated_at = ? WHERE id = ? AND state = ?`,
+	n, err = s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, reason = '', detail = ?, next_issue = NULL, active_issue = NULL, job_id = ?, updated_at = ? WHERE id = ? AND state = ?`,
 		StepStarting, detail, job.ID, now, st.id, StepStarting)
 	if err != nil {
 		return err
@@ -2486,6 +2550,7 @@ func (s *Service) reviewJobFinished(ctx context.Context, st *stepRow, job *Runne
 			}
 		}
 	case job.State == "done" && res.Outcome == "unwanted":
+		s.writeLogged(ctx, "clear active dispatch on unwanted step", unwantedStepLockSQL, st.id, StepStarting, job.ID)
 		s.unwarmReview(ctx, st.sessionID)
 		if res.Warning != "" {
 			s.log.WarnContext(ctx, "autopilot: the review job found the step unwanted", "task", review.label(), "step", st.id, "warning", res.Warning)
@@ -2599,7 +2664,7 @@ func (s *Service) pickAutopilotTask(ctx context.Context, actor *Actor, st *stepR
 		}
 		var picked *Issue
 		err := s.write(ctx, actor, func(t *tx) error {
-			ok, err := s.reserve(ctx, t, qi.issue.ID, actor.Agent)
+			ok, err := s.reserveForStep(ctx, t, qi.issue.ID, actor.Agent, st.id, 0)
 			if err != nil || !ok {
 				return err
 			}
@@ -2881,6 +2946,10 @@ type AutopilotJobResult struct {
 	// (/clear) from a runner older than WP-ADR57; either way the prompt is
 	// pasted once the session is ready.
 	Via string `json:"via,omitempty"`
+	// Branch: the branch a T3 start made for its session, kept on the step
+	// (next_branch) as a record. What binds the step to its session is the
+	// thread (T3ThreadID, below), never the branch (WP-2334).
+	Branch string `json:"branch,omitempty"`
 	// Kept: worktrees the runner left in place because they still hold work,
 	// each reported once (WP-ADR57).
 	Kept []string `json:"kept,omitempty"`
@@ -2889,7 +2958,8 @@ type AutopilotJobResult struct {
 	// few days (WP-843).
 	Unshipped []string `json:"unshipped,omitempty"`
 	// T3ThreadID and Worktree are reported by execAutopilotStartT3 so the
-	// server records the thread id on the new agent_sessions row (WP-2361).
+	// server records the thread id on the new agent_sessions row (WP-2361)
+	// and on the step (next_thread_id, next_worktree; WP-2334).
 	T3ThreadID string `json:"t3_thread_id,omitempty"`
 	Worktree   string `json:"worktree,omitempty"`
 }
@@ -3067,7 +3137,7 @@ func (s *Service) autopilotJobFinished(ctx context.Context, e *Event) {
 		if res.Warning != "" {
 			detail += " (" + res.Warning + ")"
 		}
-		s.writeLogged(ctx, "write a step's bookkeeping; the sweep tries again", `UPDATE autopilot_steps SET state = ?, reason = '', notified = '', detail = ?, next_session = ?, next_session_at = ?, attempts = 0, updated_at = ? WHERE id = ? AND state = ?`,
+		s.writeLogged(ctx, "write a step's bookkeeping; the sweep tries again", `UPDATE autopilot_steps SET state = ?, reason = '', notified = '', detail = ?, next_session = coalesce(?, next_session), next_session_at = coalesce(next_session_at, ?), active_issue = coalesce(active_issue, next_issue), attempts = 0, updated_at = ? WHERE id = ? AND state = ?`,
 			StepStarted, excerpt(detail, 300), next, now, now, st.id, StepStarting)
 		if st.nextIssue.Valid {
 			// Hand off active structured stage session ownership to the newly restarted session (2465.3).
@@ -3099,6 +3169,7 @@ func (s *Service) autopilotJobFinished(ctx context.Context, e *Event) {
 			}
 		}
 	case job.State == "done" && res.Outcome == "unwanted":
+		s.writeLogged(ctx, "clear active dispatch on unwanted step", unwantedStepLockSQL, st.id, StepStarting, job.ID)
 	case job.State == "done" && res.Outcome == "cleared":
 		if res.Via == "restart" && res.NewCLI == "" {
 			if err := s.stepUpdate(ctx, st.id, StepFailed, WaitJob, "exited the session to restart it, but "+res.Detail, 0); err != nil {

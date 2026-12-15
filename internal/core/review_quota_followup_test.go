@@ -604,13 +604,13 @@ func TestLocalAuditFallbackBlockedUnderLowClaudeQuota(t *testing.T) {
 	// Control: the same fixture may fall back while Claude quota is fine, so
 	// the refusal below is the quota gate's, not the fixture's (review c10342).
 	repo := &stepRepo{Forge: &Forge{BaseURL: "https://git.example"}, Repo: "acme/app"}
-	if !a.s.localAuditFallbackAllowed(a.ctx, fixture(), repo, true) {
+	if !a.s.localAuditFallbackAllowed(a.ctx, fixture(), repo, waiverNoModelAtBar) {
 		t.Fatalf("localAuditFallbackAllowed = false with no Claude quota pressure, want true (control)")
 	}
 	a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
 		a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "five_hour", 87.0, now.Add(2*time.Hour).UnixMilli(), "box")
 
-	if a.s.localAuditFallbackAllowed(a.ctx, fixture(), repo, true) {
+	if a.s.localAuditFallbackAllowed(a.ctx, fixture(), repo, waiverNoModelAtBar) {
 		t.Fatalf("localAuditFallbackAllowed = true under 87%% five_hour Claude quota, want false")
 	}
 }

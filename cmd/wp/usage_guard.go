@@ -55,7 +55,7 @@ runner jobs that ran Claude), and in which phase of the week:
 
   under    below an even pace
   ahead    at or ahead of an even pace, within autopilot's limits
-  end      the week's last 2×week_end_hours, within the raised limits
+  end      the week's last week_end_hours, within the raised limits
   over     autopilot's limits (week_ahead, week_max) hold it back
   off      you turned the quota limits off
   unknown  no reading of the week
