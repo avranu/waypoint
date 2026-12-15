@@ -457,6 +457,12 @@ func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, 
 			case <-timer.C:
 			case <-stage.Done():
 				timer.Stop()
+				// Record the check that never started, so the panel still lists it.
+				r := helperRun{Check: checks[i].Name, Model: e.h.Model, DiffType: e.h.DiffType, State: "failed", Error: "the panel's time ran out before this check started"}
+				if ctx.Err() != nil {
+					r.State, r.Error = "stopped", errHelperStopped.Error()
+				}
+				runs[i] = r
 				return
 			}
 		}
@@ -1594,7 +1600,7 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 				}
 				vv := strings.ToLower(strings.TrimSpace(v.Verdict))
 				if vv != "confirmed" && vv != "refuted" && vv != "unsupported" {
-					parsed[id] = parsedVerdict{err: fmt.Errorf("verdict %q isn't one asked for", v.Verdict)}
+					// Left out, so the finding gets the single-read fallback below.
 					continue
 				}
 				parsed[id] = parsedVerdict{verdict: vv, note: strings.TrimSpace(v.Evidence)}

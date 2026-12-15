@@ -533,8 +533,8 @@ func TestVerifyFindings(t *testing.T) {
 		}
 	}
 	r := e.runs[0]
-	// 100 findings on a.go batch into ceil(100/6)=17 calls + 1 single fallback for omitted f1 = 18 calls.
-	if r.State != "partial" || !strings.Contains(r.Error, "2 of 100 checks failed") || !strings.Contains(r.Error, "5 finding(s) past the first 100") || r.LLMCalls != 18 || r.CostUSD < 0.179 || r.CostUSD > 0.181 {
+	// 100 findings on a.go batch into ceil(100/6)=17 calls + 1 single fallback for omitted f1 = 18 calls, plus 1 single read for f2, whose batch verdict was invalid = 19 calls.
+	if r.State != "partial" || !strings.Contains(r.Error, "2 of 100 checks failed") || !strings.Contains(r.Error, "5 finding(s) past the first 100") || r.LLMCalls != 19 || r.CostUSD < 0.189 || r.CostUSD > 0.191 {
 		t.Errorf("run = %+v", r)
 	}
 	var doc struct {
