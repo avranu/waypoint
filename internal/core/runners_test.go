@@ -838,13 +838,17 @@ func TestRunnerPollStaggersUpgradeDrains(t *testing.T) {
 	}
 	longWait := 5.0
 	start = time.Now()
-	if w, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: runner2.ID, Free: &zero, Lanes: []string{}, Wait: &longWait, Capacity: &RunnerCapacity{DrainingFor: "v1.2.0"}}); err != nil {
+	if w, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: runner2.ID, Free: &zero, Lanes: []string{}, Wait: &longWait, Capacity: &RunnerCapacity{DrainingFor: "v1.2.0", Agents: 1, DrainingLight: true}}); err != nil {
 		t.Fatalf("new runner yield poll: %v", err)
 	} else if !w.HoldDrain {
 		t.Fatalf("draining new runner must yield when a legacy peer reports DrainingFor: %+v", w)
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("yielding new runner should return immediately, took %s", elapsed)
+	}
+	// The yield clears the whole drain, the light-open claim with it (WP-2415).
+	if cap := e.s.capacityOf(runner2.ID); cap == nil || cap.DrainingFor != "" || cap.DrainingLight {
+		t.Fatalf("yielded runner still reports a drain: %+v", cap)
 	}
 
 	// Offline expiry: if the draining runner goes silent past runnerOnlineFor,

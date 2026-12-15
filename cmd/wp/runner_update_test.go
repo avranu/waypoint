@@ -748,6 +748,9 @@ func TestRoutineRollingUpdate(t *testing.T) {
 		{"dev", "v0.189.0", false},
 		{"v0.188.2-dirty", "v0.189.0", false},
 		{"v0.188.2-3-gabc123", "v0.189.0", false},
+		{"v0.188.2", "v0.189.0-3-gabc1234", false},
+		{"v0.188.2", "v0.189.0-dirty", false},
+		{"v0.188.2", "dev", false},
 		{"v0.188.2", "", false},
 		{"", "v0.189.0", false},
 	} {
@@ -809,6 +812,53 @@ func TestDrainingPollSendsLightClaimAtCeiling(t *testing.T) {
 	u.p.gov.observe(lowMem, u.now, 0)
 	if claim() {
 		t.Fatal("memory stops the light lane: the poll still says it is open")
+	}
+	u.p.gov.observe(calmSample(), u.now, 0)
+	if !claim() {
+		t.Fatal("memory recovered: the poll doesn't say the light lane is open again")
+	}
+	// Every other way the lane closes at the ceiling sends no claim either,
+	// so the server never counts the runner as taking reviews it won't claim.
+	for _, sv := range []string{"v1.0.0", "v0.188.1"} {
+		u.p.serverVersion = sv
+		if claim() {
+			t.Fatalf("server moved to %s mid-drain: the poll still says the light lane is open", sv)
+		}
+	}
+	u.p.serverVersion = "v0.189.0"
+	delete(u.p.jobs, 1)
+	if claim() {
+		t.Fatal("the last agent job ended: the poll still says the light lane is open")
+	}
+}
+
+// WP-2415: wp runner status reads draining_light and tells a light-open
+// drain from a full one.
+func TestRunnerStatusShowsLightOpenDrain(t *testing.T) {
+	e := cliServer(t, "v0.189.0", "v0.189.0", false)
+	me := e.runnerUser("robin")
+	ctx := context.Background()
+	box, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", Version: "v0.188.2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero, wait := 0, 0.0
+	status := func(light bool) string {
+		t.Helper()
+		if _, err := e.svc.RunnerPoll(ctx, me, core.RunnerPoll{Runner: box.ID, Free: &zero, Lanes: []string{}, Wait: &wait, Capacity: &core.RunnerCapacity{
+			Level: "calm", Max: 3, Limit: 3, MaxLight: 3, Light: 3, MaxAgents: 3, Agents: 1,
+			DrainingFor: "v0.189.0", DrainingLight: light,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		out, _ := e.run("runner", "status")
+		return out
+	}
+	if out := status(true); !strings.Contains(out, "draining: waiting to restart on wp v0.189.0 (taking only light audits/reviews until agent jobs finish)") {
+		t.Errorf("light-open drain not shown:\n%s", out)
+	}
+	if out := status(false); !strings.Contains(out, "draining: waiting to restart on wp v0.189.0 (taking no new jobs)") || strings.Contains(out, "only light") {
+		t.Errorf("full drain not shown:\n%s", out)
 	}
 }
 

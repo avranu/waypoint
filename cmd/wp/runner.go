@@ -647,8 +647,7 @@ func (p *runnerProc) applyDrainAnswer(a *pollAnswer, sentWantDrain bool) {
 	if a.HoldDrain {
 		p.drainGranted = false
 		p.draining = false
-		p.drainLoggedFor = ""
-		p.drainLoggedLight = false
+		p.forgetDrainLog()
 		target := p.updatedTo
 		if target == "" {
 			target = p.serverVersion
@@ -1009,11 +1008,25 @@ func (p *runnerProc) routineUpgradePending() bool {
 // while an agent job blocks restart; rollbacks, major-version jumps, and
 // drains with no running agent job close every lane so restart is not delayed.
 func (p *runnerProc) drainingAcceptsLight() bool {
-	if !p.draining || !p.routineUpgradePending() {
+	return p.draining && p.drainKeepsLight()
+}
+
+// drainKeepsLight is the one rule for whether a drain keeps the light lane
+// open: a routine upgrade is pending and an agent job still runs. The
+// lanes, the drain log line and the poll's draining_light claim all follow
+// it; the server only stores the claim (WP-2415).
+func (p *runnerProc) drainKeepsLight() bool {
+	if !p.routineUpgradePending() {
 		return false
 	}
 	agents, _ := p.agents()
 	return agents > 0
+}
+
+// forgetDrainLog clears what drainDue last logged, so the next drain logs
+// afresh.
+func (p *runnerProc) forgetDrainLog() {
+	p.drainLoggedFor, p.drainLoggedLight = "", false
 }
 
 // drainDue: a restart has been pending since longer than runnerDrainAfter
@@ -1030,7 +1043,7 @@ func (p *runnerProc) drainDue() bool {
 		return false
 	}
 	agents, _ := p.agents()
-	lightOpen := agents > 0 && p.routineUpgradePending() && p.lightStopped() == ""
+	lightOpen := p.drainKeepsLight() && p.lightStopped() == ""
 	if ready := p.updatedTo; p.drainLoggedFor != ready || (p.drainLoggedLight && !lightOpen) {
 		p.drainLoggedFor = ready
 		p.drainLoggedLight = lightOpen
@@ -1058,8 +1071,8 @@ func (p *runnerProc) diskStill() bool {
 	if p.updateTriedFor == p.updatedTo {
 		p.updateTriedFor = "" // it got there: no failure to back off from
 	}
-	p.updatedTo, p.updatedExe, p.updatedSum, p.drainLoggedFor = "", "", "", ""
-	p.drainLoggedLight = false
+	p.updatedTo, p.updatedExe, p.updatedSum = "", "", ""
+	p.forgetDrainLog()
 	p.diskLookedAt = time.Time{}
 	return false
 }
@@ -1087,8 +1100,8 @@ func (p *runnerProc) startDownload(ctx context.Context, sv string) {
 // on). The drain's wait starts when a restart first becomes pending.
 func (p *runnerProc) onDisk(v, exe, sum string) (other bool) {
 	if v == version {
-		p.updatedTo, p.updatedExe, p.updatedSum, p.drainLoggedFor = "", "", "", ""
-		p.drainLoggedLight = false
+		p.updatedTo, p.updatedExe, p.updatedSum = "", "", ""
+		p.forgetDrainLog()
 		return false
 	}
 	if p.updatedTo == "" {
