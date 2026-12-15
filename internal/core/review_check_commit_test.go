@@ -1223,6 +1223,7 @@ func TestWP2120FollowupCheckCapBoundsLoop(t *testing.T) {
 		e.g.tips = map[string]string{"wp-1-first": sha}
 		e.g.heads = map[string]string{"wp-1-first": sha}
 		e.setClock(e.clockNow().Add(2 * time.Second))
+		// Keep the test runner within runnerOnlineFor (90s) across 25 fake-clock iterations.
 		e.exec(`UPDATE runners SET last_seen_at = ?`, e.s.nowMS())
 		res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
 			in.HeadSHA = sha
@@ -1258,6 +1259,7 @@ func TestWP2120FollowupCheckCapBoundsLoop(t *testing.T) {
 	e.g.tips = map[string]string{"wp-1-first": shaNext}
 	e.g.heads = map[string]string{"wp-1-first": shaNext}
 	e.setClock(e.clockNow().Add(2 * time.Second))
+	// Refresh runner heartbeat after the 25-check fake-clock loop so the runner stays online.
 	e.exec(`UPDATE runners SET last_seen_at = ?`, e.s.nowMS())
 	res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
 		in.HeadSHA = shaNext
@@ -1453,12 +1455,6 @@ func TestWP2120CheckResolvedFixedEndedRunReleasePersistsUnarmedBlock(t *testing.
 func TestWP2120SecondShipDoesNotReopenPRGateRejections(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
 	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "critical", "Critical auth check")
-	// Seed reviewRoundsCap-1 earlier rounds so r1 opens the PR unarmed at cap
-	// with check_err set rather than scheduling round 2.
-	for i := 1; i < reviewRoundsCap; i++ {
-		e.exec(`INSERT INTO work_log(id, issue_id, kind, state, body, created_at, updated_at, run_id, before_pr)
-			SELECT ?, issue_id, 'review', 'done', '', created_at, updated_at, run_id, before_pr FROM work_log WHERE id = ?`, -i, r1)
-	}
 	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
 	if err != nil || len(full.Findings) != 1 {
 		t.Fatalf("sonnet audit = %+v, %v", full, err)
@@ -1466,11 +1462,23 @@ func TestWP2120SecondShipDoesNotReopenPRGateRejections(t *testing.T) {
 	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "rejected", Note: "Guarded upstream"}); err != nil {
 		t.Fatal(err)
 	}
-	// Make check fail to queue so check_err + unchecked_post_check are set on r1,
-	// then open the PR via ShipSkip so the unchecked round is carried to the PR gate.
+	// Make check fail to queue during real ShipPR so startRoundCheck genuinely
+	// records check_err via noteCheckNotAsked (Audit #4594.27). Because WP-2392
+	// holds at cap with standing critical defects instead of opening an unarmed
+	// PR, open the PR via ShipSkip after verifying check_err was recorded so r1's
+	// unchecked critical rejection is carried to the PR gate.
 	e.exec(`CREATE TRIGGER fail_check_2843_1 BEFORE INSERT ON code_audits WHEN NEW.request_key LIKE 'review-round:%:check%' BEGIN SELECT RAISE(ABORT, 'runner offline'); END`)
 	e.g.tips = map[string]string{"wp-1-first": lineageSHA1}
 	e.g.heads = map[string]string{"wp-1-first": lineageSHA1}
+	if _, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA1
+		in.HeadTime = e.clockNow().Unix()
+	}); err != nil {
+		t.Fatalf("ship exercising failed check queue: %v", err)
+	}
+	if bp1 := roundBeforePR(e.ctx, e.s.db.R, r1); bp1 == nil || bp1.CheckErr == "" {
+		t.Fatalf("real ShipPR failed check queue did not record check_err on r1: %+v", bp1)
+	}
 	res1, err := e.ship(e.task.Key, ShipSkip, func(in *OpenPRInput) {
 		in.Reason = "open for human PR-gate review"
 		in.HeadSHA = lineageSHA1
@@ -1479,11 +1487,8 @@ func TestWP2120SecondShipDoesNotReopenPRGateRejections(t *testing.T) {
 	if err != nil || res1.Pull == nil {
 		t.Fatalf("first ship = %+v, %v", res1, err)
 	}
-	e.s.noteCheckNotAsked(e.ctx, r1, errors.New("runner offline"))
-	// Persist unchecked_post_check so branchUnarmedBlock stays active on subsequent ships.
-	e.s.noteUncheckedPostCheck(e.ctx, r1)
-	// First carry must have handed over the audit and reopened the critical rejection.
 	e.s.carryAudits(e.ctx, r1, res1.Pull.ID, res1.Pull.Number)
+	// First carry must have handed over the audit and reopened the critical rejection.
 	var state string
 	if err := e.s.db.R.QueryRow(`SELECT state FROM code_audit_findings WHERE audit_id = ?`, sonnetID).Scan(&state); err != nil || state != "open" {
 		t.Fatalf("first carry did not reopen unchecked critical rejection: state=%q, err=%v", state, err)
@@ -1588,7 +1593,7 @@ func TestWP2120PostDecisionRejectedCheckDisputeStaysUnarmed(t *testing.T) {
 	}
 }
 
-// Audit 2843.4: recheckFixedAfterStop must enforce maxRoundChecks (5) just like
+// Audit 2843.4: recheckFixedAfterStop must enforce maxRoundChecks (25) just like
 // checkMarks so a fix -> git push -> Stop loop without wp ship cannot launch
 // unbounded check audits.
 func TestWP2120PostStopRecheckRespectsMaxRoundChecksCap(t *testing.T) {
@@ -1608,6 +1613,7 @@ func TestWP2120PostStopRecheckRespectsMaxRoundChecksCap(t *testing.T) {
 		e.g.tips = map[string]string{"wp-1-first": sha}
 		e.g.heads = map[string]string{"wp-1-first": sha}
 		e.setClock(e.clockNow().Add(2 * time.Second))
+		// Keep the test runner within runnerOnlineFor (90s) across 25 fake-clock iterations.
 		e.exec(`UPDATE runners SET last_seen_at = ?`, e.s.nowMS())
 		res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
 			in.HeadSHA = sha

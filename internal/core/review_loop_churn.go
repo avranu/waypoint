@@ -24,6 +24,10 @@ const (
 	// diagnosis and cross-family escalation activate in pre-PR review loops
 	// (WP-2392, well before the 25-round emergency failsafe).
 	prePRLoopDiagnosisRound = prchurn.DefaultPrePRLoopRounds
+	// prePRCouncilCheckpointEvery is the cadence (in rounds) for periodic
+	// multi-model council checkpoints once a pre-PR loop has escalated beyond
+	// prePRLoopDiagnosisRound (e.g., rounds 4, 8, 12, ...).
+	prePRCouncilCheckpointEvery = 4
 	// checkSpinDiagnosisCount is the number of mark-check disputes within a
 	// single pre-PR review round at which Waypoint injects early root-cause
 	// guidance instead of silently spinning until maxRoundChecks.
@@ -436,12 +440,12 @@ func (s *Service) escalateCapRequest(ctx context.Context, actor *Actor, g *revie
 		userID = s.leftoverOwner(ctx, s.db.R, g.taskPID)
 	}
 	if userID == 0 {
-		s.log.WarnContext(ctx, "review cap escalation skipped: no recipient user", "round", round)
+		s.log.ErrorContext(ctx, "review cap escalation skipped: no recipient user", "round", round)
 		return ""
 	}
 	u, err := s.userByID(ctx, s.db.R, userID)
 	if err != nil || u == nil || u.Disabled {
-		s.log.WarnContext(ctx, "review cap escalation skipped: user unavailable", "round", round, "user", userID, "err", err)
+		s.log.ErrorContext(ctx, "review cap escalation skipped: user unavailable", "round", round, "user", userID, "err", err)
 		return ""
 	}
 
@@ -504,7 +508,7 @@ func (s *Service) escalateCapRequest(ctx context.Context, actor *Actor, g *revie
 	}
 	req, _, cerr := s.CreateRequest(ctx, reqActor, in)
 	if cerr != nil {
-		s.log.WarnContext(ctx, "review cap escalation: create request failed", "round", round, "err", cerr)
+		s.log.ErrorContext(ctx, "review cap escalation: create request failed", "round", round, "err", cerr)
 		return ""
 	}
 	return req.Ref
@@ -525,6 +529,8 @@ func (s *Service) finalizeCapHalt(ctx context.Context, actor *Actor, g *reviewGa
 				g.label(), capRounds, plural1(capBlocking, "critical or high finding"))
 			if reqRef != "" {
 				holdMsg += fmt.Sprintf(" Escalated to a person via request %s.", reqRef)
+			} else {
+				holdMsg += " Automatic human escalation request could not be filed; manual human attention is required."
 			}
 			return "", holdMsg
 		}
@@ -560,6 +566,10 @@ func (s *Service) finalizeCapHalt(ctx context.Context, actor *Actor, g *reviewGa
 	}); err != nil {
 		s.log.WarnContext(ctx, "finalize pre-PR review failsafe cap halt", "round", round, "err", err)
 	}
+	if reqRef == "" {
+		return msg, fmt.Sprintf("Manual escalation required: %s reached the %d-round pre-PR review failsafe cap with %s standing and automatic human request creation failed.",
+			prchurn.CleanText(g.label()), capRounds, plural1(capBlocking, "critical or high finding"))
+	}
 	return msg, ""
 }
 
@@ -572,6 +582,8 @@ func capHeldMessage(label, branch string, capRounds, capBlocking int, reqRef str
 		prchurn.CleanText(label), capRounds, plural1(capBlocking, "critical or high finding"), prchurn.CleanText(branch))
 	if reqRef != "" {
 		fmt.Fprintf(&b, " Escalated to a person via request %s.", reqRef)
+	} else {
+		b.WriteString(" Automatic human escalation request could not be filed; notify a person directly (e.g. via `wp request ask`).")
 	}
 	if churn != nil && churn.report.Tripped {
 		if kinds := prchurn.SignalKinds(churn.report.Signals); len(kinds) > 0 {

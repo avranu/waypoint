@@ -739,7 +739,10 @@ func (s *Service) planFromFindings(ctx context.Context, review *roundRow, a *Cod
 					if userID != 0 {
 						gate = s.claudeGateFor(ctx, &stepRow{userID: userID, projectID: review.projectID, sessionID: review.sessionID.Int64})
 					}
-					_, _, crossHint = s.selectCrossFamilyEscalation(ctx, userID, review.projectID, first.Repo, authorModel, churn.reviewerFamilies, gate)
+					advisoryFam, _, _ := s.selectCrossFamilyEscalation(ctx, userID, review.projectID, first.Repo, authorModel, churn.reviewerFamilies, gate)
+					// No automated rotation ran for this round; always emit an advisory hint
+					// rather than claiming rotation occurred (Audit #4594.23).
+					crossHint = formatCrossFamilyHint(advisoryFam, false, modelFamilyOf(authorModel), churn.reviewerFamilies)
 				}
 				if diag := prchurn.RenderPrePRDiagnosisSection(review.label(), roundIdx, churn.report, churn.findings, crossHint, 8000, untrusted); diag != "" {
 					prompt = promptText(diag + prompt)
@@ -1811,6 +1814,19 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 					in.weakest = elevatedAuditBar
 				}
 				s.log.InfoContext(ctx, "review round: cross-family escalation rotated reviewer", "round", review.id, "family", in.targetFamily, "weakest", in.weakest)
+			} else {
+				// Audit #4594.3: rotation target became unavailable between ship
+				// scheduling and audit launch; log clearly and clear stored
+				// target_family so downstream prompts emit an advisory hint rather
+				// than falsely claiming automated rotation ran.
+				s.log.WarnContext(ctx, "review round: cross-family escalation rotation unavailable; keeping default chain", "round", review.id, "family", b.LoopEscalation.TargetFamily)
+				b.LoopEscalation.TargetFamily = ""
+				if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+					_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.loop_escalation.target_family', '') WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, review.id)
+					return err
+				}); werr != nil {
+					s.log.WarnContext(ctx, "review round: clear unavailable escalation target_family", "round", review.id, "err", werr)
+				}
 			}
 		}
 		if err := filterOffClaude(); err != nil {

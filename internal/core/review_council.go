@@ -299,7 +299,7 @@ func councilRunsForRound(mm pipeline.MultiModelConfig, tier string, roundIdx int
 	if roundIdx <= prePRLoopDiagnosisRound {
 		return b.LoopEscalation.EscalatedAtRound == roundIdx
 	}
-	return (roundIdx-prePRLoopDiagnosisRound)%prePRLoopDiagnosisRound == 0
+	return (roundIdx-prePRLoopDiagnosisRound)%prePRCouncilCheckpointEvery == 0
 }
 
 // ensureCouncilSiblings launches missing multi-model council sibling audits for

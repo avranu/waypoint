@@ -421,6 +421,7 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 		}
 		// Now run a clean later review round (wp ship --review, 0 findings) on a fixed commit.
 		e.setClock(e.clockNow().Add(time.Minute))
+		// Refresh runner heartbeat so the 1-minute fake-clock jump stays within runnerOnlineFor (90s).
 		e.exec(`UPDATE runners SET last_seen_at = ?`, e.s.nowMS())
 		e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
 		e.g.heads = map[string]string{"wp-1-first": lineageSHA3}

@@ -90,6 +90,21 @@ func TestValidateOverrideRejectsBadInputsAndCLIFlags(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("unexpected validation error for valid model: %v", err)
 	}
+	// Boundary checks for loop.max_rounds: [1, MaxLoopRounds (50)].
+	for _, valid := range []int{1, DefaultLoopMaxRounds, MaxLoopRounds} {
+		if err := ValidateOverride(ConfigOverride{
+			Loop: &LoopPolicyOverride{MaxRounds: ptrInt(valid)},
+		}); err != nil {
+			t.Fatalf("expected loop.max_rounds=%d to be accepted, got %v", valid, err)
+		}
+	}
+	for _, invalid := range []int{0, -1, MaxLoopRounds + 1} {
+		if err := ValidateOverride(ConfigOverride{
+			Loop: &LoopPolicyOverride{MaxRounds: ptrInt(invalid)},
+		}); err == nil {
+			t.Fatalf("expected loop.max_rounds=%d to be rejected", invalid)
+		}
+	}
 }
 
 func TestNormalizeRepo(t *testing.T) {

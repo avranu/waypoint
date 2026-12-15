@@ -118,7 +118,8 @@ type beforePR struct {
 	Paths   []string `json:"paths,omitempty"`
 	Domains []string `json:"domains,omitempty"`
 	// CapBlocking is >0 when the round hit reviewRoundsCap with critical/high
-	// defects still standing: the PR opens unarmed with audits carried (WP-2121).
+	// defects still standing: Waypoint holds the branch without opening an
+	// unarmed PR and escalates via a human request (WP-2392).
 	// UncheckedPostCheck is true when a follow-up mark check on a post-fix
 	// commit failed to run or expired (WP-2120, Audit #2815.1): MergePR,
 	// autoArm, and armByLabel also refuse to arm it until reviewed.
@@ -151,9 +152,12 @@ type shipFacts struct {
 	heldIdle, noticeAsks bool
 	holdOnly, capNoOpen  bool
 	released             int64
-	capUnarmed           int64
-	capBlocking          int
-	uncheckedPostCheck   int64
+	// capUnarmed is unused for new WP-2392 cap halts (which never open an
+	// unarmed PR); retained temporarily for pr_open.go compatibility until
+	// post-WP-2378 cleanup removes the legacy branch there.
+	capUnarmed         int64
+	capBlocking        int
+	uncheckedPostCheck int64
 }
 
 func (f *shipFacts) idleHeld() {

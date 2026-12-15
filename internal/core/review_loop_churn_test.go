@@ -80,20 +80,21 @@ func TestPrePRFailsafeCapIs25AndNeverOpensUnarmedPR(t *testing.T) {
 		if arm != AgainCap || next != 0 {
 			t.Fatalf("decision arm=%q next=%d, want %q and 0", arm, next, AgainCap)
 		}
-		var reqCount int
-		var reqKind, reqTitle, reqBody string
+		var reqCount, reqNum int
+		var reqKind, reqTitle, reqBody, reqProj string
 		var reqBlocking bool
-		err = e.s.db.R.QueryRow(`SELECT count(*), coalesce(min(kind), ''), coalesce(min(title), ''), coalesce(min(body), ''), coalesce(min(blocking), 0)
-			FROM requests WHERE tool_use_id = ?`, fmt.Sprintf("%s%d", reviewCapRequestKey, r)).
-			Scan(&reqCount, &reqKind, &reqTitle, &reqBody, &reqBlocking)
+		err = e.s.db.R.QueryRow(`SELECT count(*), coalesce(min(r.number), 0), coalesce(min(p.key), ''), coalesce(min(r.kind), ''), coalesce(min(r.title), ''), coalesce(min(r.body), ''), coalesce(min(r.blocking), 0)
+			FROM requests r LEFT JOIN projects p ON p.id = r.project_id WHERE r.tool_use_id = ?`, fmt.Sprintf("%s%d", reviewCapRequestKey, r)).
+			Scan(&reqCount, &reqNum, &reqProj, &reqKind, &reqTitle, &reqBody, &reqBlocking)
 		if err != nil || reqCount != 1 {
 			t.Fatalf("expected exactly 1 human escalation request, got count=%d err=%v", reqCount, err)
 		}
 		if reqKind != RequestAction || !reqBlocking || !strings.Contains(reqTitle, "25-round") || !strings.Contains(reqBody, "did NOT open an unarmed pull request") {
 			t.Fatalf("unexpected escalation request: kind=%q blocking=%v title=%q body=%q", reqKind, reqBlocking, reqTitle, reqBody)
 		}
-		if !strings.Contains(res.Held, ":R-") && !strings.Contains(res.Held, "R-") {
-			t.Fatalf("held message did not cite escalation request ref: %q", res.Held)
+		wantRef := requestRef(reqProj, reqNum)
+		if !strings.Contains(res.Held, wantRef) {
+			t.Fatalf("held message did not cite created escalation request ref %q: %q", wantRef, res.Held)
 		}
 		// Postconditions: halted round transitioned to RoundDone and persisted ship_stop.
 		if rd := e.round(r); rd.state != RoundDone {
@@ -139,6 +140,57 @@ func TestPrePRFailsafeCapIs25AndNeverOpensUnarmedPR(t *testing.T) {
 		_ = e.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id LIKE ?`, reviewCapRequestKey+"%").Scan(&reqCount)
 		if reqCount != 0 {
 			t.Fatalf("expected 0 cap escalation requests when capBlocking==0, got %d", reqCount)
+		}
+	})
+
+	t.Run("failed human escalation at cap still refuses unarmed PR, skips ship_stop, and surfaces manual escalation notice", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		r := e.review("Critical token verification bypass")
+		e.mark(r, "fixed")
+		for i := 1; i < reviewRoundsCap; i++ {
+			e.exec(`INSERT INTO work_log(id, issue_id, kind, state, body, created_at, updated_at, run_id, before_pr)
+				SELECT ?, issue_id, 'review', 'done', '', created_at, updated_at, run_id, before_pr FROM work_log WHERE id = ?`, -i, r)
+		}
+		// Force CreateRequest to fail so escalateCapRequest returns "".
+		e.exec(`CREATE TRIGGER fail_cap_req_4594 BEFORE INSERT ON requests WHEN NEW.tool_use_id LIKE 'auto:review-cap:%' BEGIN SELECT RAISE(ABORT, 'requests unavailable'); END`)
+		res, err := e.shipChecked(e.box, e.task.Key)
+		if err != nil {
+			t.Fatalf("ship with failed escalation: %v", err)
+		}
+		if res.Pull != nil || len(e.g.created) != 0 {
+			t.Fatalf("failed escalation at cap must still refuse unarmed PR: pull=%+v created=%d", res.Pull, len(e.g.created))
+		}
+		if !strings.Contains(res.Held, "Automatic human escalation request could not be filed") {
+			t.Fatalf("expected failed-escalation warning in held message, got: %q", res.Held)
+		}
+		if !strings.Contains(res.Notice, "Manual escalation required") {
+			t.Fatalf("expected non-empty fallback notice when escalation fails, got: %q", res.Notice)
+		}
+		// ship_stop must NOT be set when escalation failed so a retry can still file the request.
+		if bp := roundBeforePR(e.ctx, e.s.db.R, r); bp == nil || bp.ShipStop != "" {
+			t.Fatalf("expected empty ship_stop when escalation failed, got: %+v", bp)
+		}
+		// Also verify holdOnly returns an explicit failure notice when reqRef == "".
+		bpHold := beforePR{Branch: "wp-1-first", Repo: "acme/app", Project: e.p.Key, facts: &shipFacts{holdOnly: true}}
+		_, holdNotice := e.s.finalizeCapHalt(e.ctx, e.ag, &reviewGate{key: e.task.Key, issueID: e.task.ID, taskPID: e.p.ID}, bpHold, r, 1, 1, 0, reviewRoundsCap, 1, nil)
+		if !strings.Contains(holdNotice, "Automatic human escalation request could not be filed") {
+			t.Fatalf("expected holdOnly fallback notice when escalation fails, got: %q", holdNotice)
+		}
+	})
+
+	t.Run("retry at cap with CapBlocking == 0 falls through and opens PR cleanly", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "moderate", "fixes": "complete"})
+		r := e.review("Minor naming suggestion")
+		_, au := e.roundAuditRow(r)
+		e.exec(`UPDATE code_audit_findings SET severity = 'low' WHERE audit_id = ?`, au.ID)
+		e.mark(r, "fixed")
+		// Seed a prior AgainCap decision (in.Decisions > 0) with CapBlocking == 0
+		// to simulate a retry after a transient CreatePR failure at cap.
+		e.exec(`INSERT INTO review_again_decisions(round_id, audit_id, issue_id, project_id, round_index, arm, findings, fixed, rejected, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, 1, 1, 0, ?)`, r, au.ID, e.task.ID, e.p.ID, reviewRoundsCap, AgainCap, e.s.nowMS())
+		res, err := e.ship(e.task.Key, ShipPR)
+		if err != nil || res.Held != "" || res.Pull == nil {
+			t.Fatalf("retry at cap with CapBlocking==0 should open PR cleanly: res=%+v err=%v", res, err)
 		}
 	})
 }
@@ -193,7 +245,7 @@ func TestPrePREarlyLoopDiagnosisAndCrossFamilyEscalation(t *testing.T) {
 		if err := e.s.db.R.QueryRow(`SELECT body FROM work_log WHERE id = ?`, r3).Scan(&r3Body); err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(r3Body, "Early loop diagnosis triggered") || !strings.Contains(r3Body, "cross-family rotation to") {
+		if !strings.Contains(r3Body, "Early loop diagnosis triggered") || !strings.Contains(r3Body, "cross-family rotation scheduled for") {
 			t.Fatalf("expected early loop-breaking + cross-family rotation in r3 work_log body, got: %q", r3Body)
 		}
 		bp4 := roundBeforePR(e.ctx, e.s.db.R, r4)
@@ -284,7 +336,7 @@ func TestPrePREarlyLoopDiagnosisAndCrossFamilyEscalation(t *testing.T) {
 		}
 	})
 
-	t.Run("intra-round mark-check spin injects root-cause guidance at check 3+ before cap 25", func(t *testing.T) {
+	t.Run("intra-round mark-check spin counts only disputed checks (ignores clean checks) and injects guidance at 3+", func(t *testing.T) {
 		e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
 		r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Auth bypass")
 		full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
@@ -293,6 +345,13 @@ func TestPrePREarlyLoopDiagnosisAndCrossFamilyEscalation(t *testing.T) {
 		}
 		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 0"}); err != nil {
 			t.Fatal(err)
+		}
+		// Seed two clean AuditDone check audits (0 findings) on r1 to prove clean
+		// checks do NOT inflate the disputed-check spin counter (Audit #4594.5).
+		for c := 1; c <= 2; c++ {
+			e.exec(`INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, base, title, instructions, models, model, status, purpose, request_key, created_at, finished_at)
+				SELECT project_id, forge_id, owner_id, repo, target, ref, base, 'Clean check', instructions, models, model, 'done', ?, ?, created_at, finished_at
+				FROM code_audits WHERE id = ?`, AuditCheck, fmt.Sprintf(checkAuditKey+":clean%d", r1, c), sonnetID)
 		}
 		var lastCheckID int64
 		for i := 1; i <= checkSpinDiagnosisCount; i++ {
@@ -317,7 +376,20 @@ func TestPrePREarlyLoopDiagnosisAndCrossFamilyEscalation(t *testing.T) {
 			if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE purpose = ? ORDER BY id DESC LIMIT 1`, AuditCheck).Scan(&lastCheckID); err != nil {
 				t.Fatal(err)
 			}
+			// Ship while the disputed finding is still open: disputes 1 and 2 must
+			// NOT trigger Loop diagnosis (even with 2 clean checks already done), and
+			// dispute 3 MUST trigger it with exact count 3 (Audit #4594.5, #4594.15).
+			resDisp, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+				in.HeadSHA = sha
+				in.HeadTime = e.clockNow().Unix()
+			})
+			if err != nil {
+				t.Fatalf("ship with disputed check #%d: %v", i, err)
+			}
 			if i < checkSpinDiagnosisCount {
+				if strings.Contains(resDisp.Held, "Loop diagnosis:") {
+					t.Fatalf("dispute #%d (with 2 clean checks) should not trigger Loop diagnosis yet: %q", i, resDisp.Held)
+				}
 				cf, err := e.s.GetAudit(e.ctx, e.admin, lastCheckID)
 				if err != nil || len(cf.Findings) != 1 {
 					t.Fatalf("check %d findings = %+v, %v", i, cf, err)
@@ -326,21 +398,10 @@ func TestPrePREarlyLoopDiagnosisAndCrossFamilyEscalation(t *testing.T) {
 				if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{cf.Findings[0].ID}, State: "fixed", Note: fmt.Sprintf("Fix %d", i)}); err != nil {
 					t.Fatal(err)
 				}
+			} else if !strings.Contains(resDisp.Held, "Loop diagnosis: mark verification has already disputed fixes 3 times") {
+				t.Fatalf("expected intra-round spin diagnosis guidance (count 3) in held text, got: %q", resDisp.Held)
 			}
 		}
-		// Shipping while check #3's disputed finding is still open MUST surface
-		// intra-round loop diagnosis guidance (long before maxRoundChecks=25)!
-		res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
-			in.HeadSHA = fmt.Sprintf("%07d%033d", checkSpinDiagnosisCount+1, checkSpinDiagnosisCount)
-			in.HeadTime = e.clockNow().Unix()
-		})
-		if err != nil {
-			t.Fatalf("ship with disputed check #3: %v", err)
-		}
-		if !strings.Contains(res.Held, "Loop diagnosis: mark verification has already disputed fixes 3 times") {
-			t.Fatalf("expected intra-round spin diagnosis guidance in held text, got: %q", res.Held)
-		}
-		_ = r1
 	})
 
 	t.Run("auditForRound rotates target_family and elevates bar on escalated round", func(t *testing.T) {
@@ -377,6 +438,68 @@ func TestPrePREarlyLoopDiagnosisAndCrossFamilyEscalation(t *testing.T) {
 		}
 		if weakest == "" || weakest == reviewFloorBar {
 			t.Fatalf("expected escalated audit weakest bar elevated above floor, got %q", weakest)
+		}
+	})
+
+	t.Run("auditForRound falls back cleanly when target_family becomes unavailable and does not claim rotation", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "serious", "fixes": "complete"})
+		// Map target family "gemini" to a CLI runner model ("cursor/grok-4") that no
+		// online runner provides, while keeping the gateway active for the default chain.
+		cursorTarget := "cursor/grok-4"
+		if _, err := e.s.SavePipeline(e.ctx, e.admin, e.p.Key, "", pipeline.SaveOverrideInput{
+			Overrides: pipeline.ConfigOverride{MultiModel: &pipeline.MultiModelOverride{
+				FamilyTargets: map[string]*string{"gemini": &cursorTarget},
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := e.ship(e.task.Key, ShipAuto); err != nil || res.Held == "" {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		e.stopWith("Pushed.")
+		roundID := e.step().reviewID.Int64
+		// Persist a LoopEscalation targeting gemini, which is unresolvable at audit launch.
+		e.exec(`UPDATE work_log SET before_pr = json_set(before_pr, '$.loop_escalation', json('{"tripped":true,"target_family":"gemini","previous_families":["grok"],"escalated_at_round":4}')) WHERE id = ?`, roundID)
+		bp := roundBeforePR(e.ctx, e.s.db.R, roundID)
+		if bp == nil || bp.LoopEscalation == nil || bp.LoopEscalation.TargetFamily != "gemini" {
+			t.Fatalf("unexpected seeded before_pr: %+v", bp)
+		}
+		st := &stepRow{userID: e.admin.User.ID, projectID: e.p.ID, sessionID: e.ag.Session}
+		aid, err := e.s.auditForRound(e.ctx, st, e.round(roundID), bp, reviewAuditKey)
+		if err != nil || aid == 0 {
+			t.Fatalf("auditForRound fallback = %d, %v", aid, err)
+		}
+		var targetFam string
+		if err := e.s.db.R.QueryRow(`SELECT coalesce(target_family, '') FROM code_audits WHERE id = ?`, aid).Scan(&targetFam); err != nil {
+			t.Fatal(err)
+		}
+		if targetFam == "gemini" {
+			t.Fatalf("unavailable gemini target should not have been assigned, got %q", targetFam)
+		}
+		// Stored target_family must be cleared so planFromFindings does not falsely claim rotation.
+		bpAfter := roundBeforePR(e.ctx, e.s.db.R, roundID)
+		if bpAfter == nil || bpAfter.LoopEscalation == nil || bpAfter.LoopEscalation.TargetFamily != "" {
+			t.Fatalf("expected stored target_family cleared on fallback, got %+v", bpAfter)
+		}
+		// Even though other families are runnable on the gateway when planFromFindings
+		// runs, the prompt must NOT claim automated rotation ran for this round
+		// (Audit #4594.3, #4594.23).
+		e.exec(`UPDATE work_log SET audit_id = ? WHERE id = ?`, aid, roundID)
+		e.exec(`UPDATE code_audits SET status = 'done', finished_at = ? WHERE id = ?`, e.s.nowMS(), aid)
+		e.exec(`INSERT INTO code_audit_findings(audit_id, ordinal, path, line, severity, title, problem, state) VALUES (?, 1, 'internal/a.go', 10, 'high', 'Still racing', 'Problem', 'open')`, aid)
+		aRow, err := e.s.GetAudit(e.ctx, e.admin, aid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan, err := e.s.planFromFindings(e.ctx, e.round(roundID), aRow, bpAfter, e.s.nowMS())
+		if err != nil {
+			t.Fatalf("planFromFindings: %v", err)
+		}
+		if strings.Contains(plan.prompt, "Waypoint rotated") {
+			t.Fatalf("prompt falsely claimed rotation after fallback:\n%s", plan.prompt)
+		}
+		if !strings.Contains(strings.ToLower(plan.prompt), "consider consulting") {
+			t.Fatalf("expected advisory cross-family hint in prompt after fallback:\n%s", plan.prompt)
 		}
 	})
 
@@ -426,6 +549,30 @@ func TestPrePREarlyLoopDiagnosisAndCrossFamilyEscalation(t *testing.T) {
 		}
 		if councilRunsForRound(mm, StakesNormal, 4, esc4) {
 			t.Fatal("expected normal-stakes change outside TriggerStakes not to force full multi-model council")
+		}
+		// Early-round escalation (rounds 2 and 3) runs only when EscalatedAtRound matches (Audit #4594.16).
+		esc2 := &beforePR{LoopEscalation: &prePRLoopEscalation{Tripped: true, EscalatedAtRound: 2}}
+		if !councilRunsForRound(mm, StakesHigh, 2, esc2) {
+			t.Fatal("expected council checkpoint on matching early EscalatedAtRound=2")
+		}
+		if councilRunsForRound(mm, StakesHigh, 3, esc2) || councilRunsForRound(mm, StakesHigh, 4, esc2) {
+			t.Fatal("expected mismatched early rounds 3..4 not to re-run council for EscalatedAtRound=2")
+		}
+		esc3 := &beforePR{LoopEscalation: &prePRLoopEscalation{Tripped: true, EscalatedAtRound: 3}}
+		if councilRunsForRound(mm, StakesHigh, 2, esc3) || !councilRunsForRound(mm, StakesHigh, 3, esc3) || councilRunsForRound(mm, StakesHigh, 4, esc3) {
+			t.Fatal("expected early EscalatedAtRound=3 to match round 3 only within <=4")
+		}
+	})
+
+	t.Run("clearShip resets LoopEscalation for a fresh round", func(t *testing.T) {
+		bp := beforePR{
+			Branch:         "wp-1-first",
+			CapBlocking:    2,
+			LoopEscalation: &prePRLoopEscalation{Tripped: true, TargetFamily: "gemini", EscalatedAtRound: 4},
+		}
+		bp.clearShip()
+		if bp.LoopEscalation != nil {
+			t.Fatalf("expected clearShip to reset LoopEscalation, got %+v", bp.LoopEscalation)
 		}
 	})
 }

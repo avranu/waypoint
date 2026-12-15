@@ -325,6 +325,7 @@ func uncheckedPostCheckPR(t *testing.T) (e *loopEnv, pull *PRDetail, verifyAudit
 		e.g.tips = map[string]string{"wp-1-first": sha}
 		e.g.heads = map[string]string{"wp-1-first": sha}
 		e.setClock(e.clockNow().Add(2 * time.Second))
+		// Keep the test runner within the 90s online window across 25 fake-clock iterations.
 		e.exec(`UPDATE runners SET last_seen_at = ?`, e.s.nowMS())
 		res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
 			in.HeadSHA = sha

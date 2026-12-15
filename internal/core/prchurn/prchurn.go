@@ -780,33 +780,37 @@ func hunkLocation(h HunkChurn) string {
 // findingClassSpecs defines deterministic architectural defect classes used by
 // detectRecurringClasses in pre-PR loops (zero LLM calls). Each finding is
 // matched against whole-word / phrase cues in its normalized title + body.
+// A trailing '*' marks a word-prefix cue (matches inflections/plurals like
+// "regex*" -> "regex", "regexes", "regexp"; "deadlock*" -> "deadlock",
+// "deadlocks") while still enforcing a word boundary on the left so substrings
+// inside unrelated words never match.
 var findingClassSpecs = []struct {
 	name string
 	cues []string
 }{
 	{
 		name: "regex/heuristic parsing",
-		cues: []string{"regexp", "regex", "lazyre", "heuristic", "pattern match", "false positive", "false negative"},
+		cues: []string{"regexp*", "regex*", "lazyre*", "heuristic*", "brittle pattern*", "pattern matching bug*", "false positive*", "false negative*"},
 	},
 	{
 		name: "concurrency/locking",
-		cues: []string{"race condition", "data race", "deadlock", "mutex", "toctou", "concurrent", "racy", "lock ordering"},
+		cues: []string{"race condition*", "data race*", "deadlock*", "mutex*", "toctou", "concurrent*", "racy", "lock ordering", "lock contention"},
 	},
 	{
 		name: "transaction/sql isolation",
-		cues: []string{"transaction", "sqlite", "stale read", "write closure", "foreign key", "constraint", "partial write", "rollback"},
+		cues: []string{"transaction boundary*", "transaction leak*", "nested transaction*", "sqlite lock*", "sqlite busy*", "stale read*", "write closure*", "foreign key*", "unique constraint*", "check constraint*", "partial write*", "rollback*"},
 	},
 	{
 		name: "auth/access boundary",
-		cues: []string{"permission", "unauthorized", "authorization", "auth bypass", "privilege", "access check", "tenant", "acl"},
+		cues: []string{"permission bypass*", "missing permission*", "permission check*", "unauthorized", "authorization", "auth bypass*", "privilege escalation*", "access check*", "cross-tenant*", "tenant isolation*", "acl"},
 	},
 	{
 		name: "state-transition/idempotency",
-		cues: []string{"idempoten", "re-entrant", "state transition", "state machine", "stale state", "retry loop", "infinite loop", "duplicate"},
+		cues: []string{"idempoten*", "re-entrant", "reentrant", "state transition*", "state machine*", "stale state*", "retry loop*", "infinite loop*", "duplicate row*", "duplicate insert*", "duplicate key*", "duplicate record*"},
 	},
 	{
 		name: "error-handling/nil-safety",
-		cues: []string{"nil pointer", "nil deref", "swallow", "unchecked error", "silent failure", "fail open", "fail-open", "panic"},
+		cues: []string{"nil pointer*", "nil deref*", "nil-deref*", "swallowed error*", "swallows error*", "unchecked error*", "silent failure*", "fail open", "fail-open", "nil panic*", "panic on nil*", "unrecovered panic*"},
 	},
 }
 
@@ -827,15 +831,20 @@ func classifyFindingClasses(f Finding) []string {
 	return out
 }
 
-// hasWordCue matches cue in lowercased text only on non-alphanumeric word
-// boundaries (allowing prefix cues like "idempoten" to match "idempotent" /
-// "idempotency" without matching inside unrelated words like "acl" in "oracle"
-// or "tenant" in "lieutenant").
+// hasWordCue matches cue in lowercased text on non-alphanumeric word
+// boundaries. A trailing '*' allows inflected/plural word suffixes (e.g.
+// "idempoten*" matches "idempotent"/"idempotency", "regex*" matches "regex"/
+// "regexes"/"regexp") while keeping left-boundary protection so substrings
+// inside unrelated words ("acl" in "oracle", "tenant" in "lieutenant") never
+// match.
 func hasWordCue(text, cue string) bool {
+	prefixMatch := strings.HasSuffix(cue, "*")
+	if prefixMatch {
+		cue = strings.TrimSuffix(cue, "*")
+	}
 	if cue == "" {
 		return false
 	}
-	prefixMatch := strings.HasSuffix(cue, "idempoten")
 	for off := 0; off < len(text); {
 		idx := strings.Index(text[off:], cue)
 		if idx < 0 {
@@ -914,8 +923,22 @@ func detectRecurringClasses(findings []Finding, th Thresholds) []RecurringClassC
 // file across >= th.HeuristicChurnRounds distinct rounds even when commit diffs
 // are not yet persisted (e.g., pre-PR branch review loops). Files already
 // flagged by diff-based regex churn are skipped to avoid duplicate signals.
+// To avoid tripping on unrelated findings that merely mention a regex helper in
+// passing in a body, a finding matches only when it names a regex constructor,
+// names a regex/heuristic cue in its Title, or combines a regex/heuristic cue
+// with a pattern/matching defect cue in its text.
 func detectTextHeuristicChurn(findings []Finding, already map[string][]RegexChurn, th Thresholds) []RegexChurn {
-	regexCues := []string{"regexp.mustcompile", "regexp.compile", "lazyre.new", "re.compile", "new regexp", "regex", "regexp", "heuristic"}
+	ctorCues := []string{"regexp.mustcompile", "regexp.compile", "lazyre.new", "re.compile", "new regexp"}
+	regexWordCues := []string{"regex*", "regexp*", "heuristic*", "lazyre*"}
+	defectCues := []string{"false positive*", "false negative*", "bypass*", "edge case*", "brittle", "backtrack*", "redos", "misclassif*", "mismatch*", "escap*", "pars*", "whack-a-mole", "pattern*"}
+	hasAny := func(text string, cues []string) bool {
+		for _, cue := range cues {
+			if hasWordCue(text, cue) {
+				return true
+			}
+		}
+		return false
+	}
 	type fileHit struct {
 		rounds   map[string]bool
 		lastLine int
@@ -925,14 +948,11 @@ func detectTextHeuristicChurn(findings []Finding, already map[string][]RegexChur
 		if f.Path == "" || f.RoundKey == "" || len(already[f.Path]) > 0 {
 			continue
 		}
+		title := strings.ToLower(CleanText(f.Title))
 		text := strings.ToLower(CleanText(f.Title + " " + f.Body))
-		matched := false
-		for _, cue := range regexCues {
-			if hasWordCue(text, cue) {
-				matched = true
-				break
-			}
-		}
+		matched := hasAny(text, ctorCues) ||
+			hasAny(title, regexWordCues) ||
+			(hasAny(text, regexWordCues) && hasAny(text, defectCues))
 		if !matched {
 			continue
 		}

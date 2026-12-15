@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
@@ -31,13 +32,15 @@ const (
 	// says so, and againState says how many of the round's follow.
 	reviewAgainFindings = findingsGuard + checkClaimsMax + checkLeftOutMax
 	// reviewRoundsCap: high emergency failsafe backstop for pre-PR review
-	// rounds (WP-2392). Never the normal exit path: early loop breaking
-	// triggers at round 4+ or on deterministic churn signals (architectural
-	// diagnosis + cross-family escalation), and repeats/yield guard routine
-	// convergence. If this emergency cap is ever reached with standing
-	// critical/high defects, Waypoint keeps the branch pushed (no unarmed PR)
-	// and escalates via a human request.
-	reviewRoundsCap = 25
+	// rounds (WP-2392, sourced from pipeline.DefaultLoopMaxRounds = 25). Also
+	// shared by review_held.go as the held-round branch-move restart failsafe.
+	// Never the normal exit path: early loop breaking triggers at round 4+ or
+	// on deterministic churn signals (architectural diagnosis + cross-family
+	// escalation), and repeats/yield guard routine convergence. If this
+	// emergency cap is ever reached with standing critical/high defects,
+	// Waypoint keeps the branch pushed (no unarmed PR) and escalates via a
+	// human request.
+	reviewRoundsCap = pipeline.DefaultLoopMaxRounds
 	// againNeedBase, againNeedGrowth: the weight of signals another round
 	// needs after the k-th is againNeedBase * againNeedGrowth^(k-1) (WP-1569).
 	againNeedBase, againNeedGrowth = 1, 2
@@ -707,12 +710,11 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			// pre-PR failsafe cap with standing critical/high defects.
 			if decidedArm == AgainCap {
 				if storedBP := roundBeforePR(ctx, s.db.R, round); storedBP != nil && storedBP.CapBlocking > 0 {
-					capRounds := decidedIndex
-					if p, perr := s.againPolicyFor(ctx, g.x.userID, g.taskPID, bp.Repo); perr == nil && p.cap > 0 {
+					capRounds := reviewRoundsCap
+					if p, perr := s.againPolicyFor(ctx, g.x.userID, g.taskPID, bp.Repo); perr != nil {
+						s.log.WarnContext(ctx, "pre-PR cap retry: policy lookup failed, using failsafe cap", "round", round, "err", perr)
+					} else if p.cap > 0 {
 						capRounds = p.cap
-					}
-					if capRounds <= 0 {
-						capRounds = reviewRoundsCap
 					}
 					churn, cerr := s.loadPrePRLoopChurn(ctx, round, g.run, true, &bp, max(decidedIndex, capRounds))
 					if cerr != nil {
@@ -1060,12 +1062,13 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		body = fmt.Sprintf("The session reported that its review raised nothing and ran wp ship. %s, so adversarial review round %d comes before the pull request (WP-1320).", upperFirst(why), index+1)
 	}
 	if loopEsc != nil {
+		s.log.InfoContext(ctx, "review round: early pre-PR loop diagnosis triggered", "round", round, "next_round_index", index+1, "signals", loopSignalKinds, "target_family", loopEsc.TargetFamily)
 		body += " Early loop diagnosis triggered"
 		if len(loopSignalKinds) > 0 {
 			body += " (" + strings.Join(loopSignalKinds, ", ") + ")"
 		}
 		if loopEsc.TargetFamily != "" {
-			body += fmt.Sprintf(" with cross-family rotation to %s", loopEsc.TargetFamily)
+			body += fmt.Sprintf(" with cross-family rotation scheduled for %s", loopEsc.TargetFamily)
 		}
 		body += "."
 	}
@@ -3065,8 +3068,19 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 					kinds += ", or what your review raised that your report of it left out or made milder"
 				}
 				spinNote := ""
-				if len(doneChecks) >= checkSpinDiagnosisCount {
-					spinNote = fmt.Sprintf("\n\nLoop diagnosis: mark verification has already disputed fixes %d times in this review round. Stop making incremental surface patches—reproduce the failure with a targeted behavioral test, diagnose the root architectural cause, and fix it structurally (or consult a different model family / escalate via `wp request ask` if requirements are unclear).", len(doneChecks))
+				base := fmt.Sprintf(checkAuditKey, round)
+				var disputedChecks int
+				if derr := s.db.R.QueryRowContext(ctx, `SELECT count(DISTINCT ca.id)
+					FROM code_audits ca
+					JOIN code_audit_findings f ON f.audit_id = ca.id
+					WHERE ca.request_key >= ? AND ca.request_key < ? AND (ca.request_key = ? OR ca.request_key >= ?)
+						AND ca.status = ?`,
+					base, base+";", base, base+":", AuditDone).Scan(&disputedChecks); derr != nil {
+					s.log.WarnContext(ctx, "count disputed mark checks", "round", round, "err", derr)
+				}
+				if disputedChecks >= checkSpinDiagnosisCount {
+					s.log.InfoContext(ctx, "review round: intra-round check-spin diagnosis injected", "round", round, "audit", id, "disputed_checks", disputedChecks)
+					spinNote = fmt.Sprintf("\n\nLoop diagnosis: mark verification has already disputed fixes %d times in this review round. Stop making incremental surface patches—reproduce the failure with a targeted behavioral test, diagnose the root architectural cause, and fix it structurally (or consult a different model family / escalate via `wp request ask` if requirements are unclear).", disputedChecks)
 				}
 				return nil, 0, fmt.Sprintf("The check of your marks on %s's adversarial review round (audit #%d) found %s still to decide, %s:\n%s\nMark each (%s), then run `wp ship`.%s",
 					g.label(), id, plural1(len(todo), "finding"), kinds, lines, markHint(todo[0], "why your mark stands"), spinNote), false, false, nil
@@ -3719,7 +3733,7 @@ func (s *Service) noteUncheckedPostCheck(ctx context.Context, round int64) {
 // recheckFixedAfterStop so a dispute/fix/push loop cannot spin forever
 // (Audit #2825.2, #2843.4, WP-2392). Early intra-round diagnosis guidance
 // triggers at check 3+ long before this failsafe is reached.
-const maxRoundChecks = 25
+const maxRoundChecks = reviewRoundsCap
 
 // hasUnverifiedPostCheckFix reports whether round has an unverified post-check
 // fix (even when undecided findings put in.Check in checkDisagreed) or an
