@@ -285,6 +285,11 @@ type AuditAttempt struct {
 	Round   int    `json:"round"`   // 0, then 1… for each retry of a busy chain
 	Outcome string `json:"outcome"` // answered, unreadable, busy, spent, timeout, model, unavailable, error, cancelled
 	Error   string `json:"error,omitempty"`
+	// Outage: the model gave no answer because its provider, its allowance
+	// or a runner for it was out, not because it did the work badly. It is
+	// set where the attempt is recorded, from what is known there, so nothing
+	// reads Error to find out (verifyAuditOutage, WP-2457).
+	Outage bool `json:"outage,omitempty"`
 	// LeftOut says what the runner left out of the checkout it sent a
 	// gateway model (binary files, large ones, files out of scope), e.g.
 	// "350 binary files (16.9 MiB)"; "" when nothing, or no gateway model.
@@ -1164,7 +1169,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		timeout := auditTimeout + a.Helpers.extraTimeout()
 		if m.CLI == GatewayCLI {
 			if outcome, why := s.gatewaySkip(ctx, a, m); why != "" {
-				a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: outcome, Error: excerpt(why, 300), At: s.nowMS()})
+				a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: outcome, Error: excerpt(why, 300), Outage: outcome != "unavailable", At: s.nowMS()})
 				a.Slot++
 				ran = ran || outcome != "unavailable"
 				gatewayPassedOver = true
@@ -1273,14 +1278,14 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		if m.CLI != GatewayCLI && a.Slot < len(a.chain)-1 {
 			now := s.now()
 			if s.auditSpent.active(now, a.ownerID, m.CLI, m.Model) && s.hasRunnableOtherCLI(ctx, a, repo, m.CLI, now) {
-				a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: auditModelName(m) + " hit a usage limit recently; skipping to the next model", At: s.nowMS()})
+				a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: auditModelName(m) + " hit a usage limit recently; skipping to the next model", Outage: true, At: s.nowMS()})
 				a.Slot++
 				continue
 			}
 		}
 		raw, _ := json.Marshal(in)
 		if m.CLI != GatewayCLI && a.Slot < len(a.chain)-1 && !s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {
-			a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "unavailable", Error: "no runner with " + m.CLI + " is online", At: s.nowMS()})
+			a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "unavailable", Error: "no runner with " + m.CLI + " is online", Outage: true, At: s.nowMS()})
 			a.Slot++
 			continue
 		}
@@ -1301,11 +1306,11 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			}
 			return
 		}
-		why := "no runner can take it"
-		if !errors.Is(err, ErrNoRunner) {
+		why, noRunner := "no runner can take it", errors.Is(err, ErrNoRunner)
+		if !noRunner {
 			why = PublicError(err)
 		}
-		a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "unavailable", Error: excerpt(why, 300), At: s.nowMS()})
+		a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "unavailable", Error: excerpt(why, 300), Outage: noRunner, At: s.nowMS()})
 		a.Slot++
 	}
 	if len(a.Attempts) == 0 {
@@ -1558,7 +1563,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		att.Outcome, att.Error = "unreadable", err.Error()
 	case "cancelled":
 		if j.Error == runnerStoppedError {
-			att.Outcome, att.Error = "stopped", j.Error
+			att.Outcome, att.Error, att.Outage = "stopped", j.Error, true
 			a.Attempts = append(a.Attempts, att)
 			stops := 0
 			for _, x := range a.Attempts {
@@ -1578,7 +1583,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		s.endAudit(ctx, a, AuditCancelled, att.Error, nil)
 		return
 	case "expired":
-		att.Outcome, att.Error = "unavailable", runnerUntakenError
+		att.Outcome, att.Error, att.Outage = "unavailable", runnerUntakenError, true
 		if j.StartedAt > 0 {
 			att.Error = runnerSilentError
 		}
@@ -1592,6 +1597,8 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 				s.log.InfoContext(ctx, "gateway audit fast-failed", "audit", a.ID, "job", jobID, "task", anyString(j.Result["gateway_task"]), "kind", kind, "err", att.Error)
 			}
 		}
+		att.Outage = att.Outcome == "busy" || att.Outcome == "spent" ||
+			m.CLI == GatewayCLI && anyString(j.Result["gateway_error"]) == gatewayServerError
 		if att.Outcome == "spent" && m.CLI != "" && m.CLI != GatewayCLI && planUsageSpentError(j) {
 			s.auditSpent.note(s.now(), a.ownerID, m.CLI, m.Model)
 		}
@@ -2350,7 +2357,7 @@ func (s *Service) passQueuedAudit(ctx context.Context, id, jobID int64) {
 		return
 	}
 	a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(a.chain[a.Slot]), Job: jobID, Round: a.Retries, Outcome: "unavailable",
-		Error: "no runner took it in " + ShortDuration(auditRunnerWait), At: s.nowMS()})
+		Error: "no runner took it in " + ShortDuration(auditRunnerWait), Outage: true, At: s.nowMS()})
 	var taken bool
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		var state string

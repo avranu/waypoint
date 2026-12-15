@@ -36,7 +36,8 @@ type doctorActiveAuditRow struct {
 // doctorVerifyAuditHolds inspects open/draft armed pull requests via pure DB
 // reads and surfaces:
 //  1. `verify_audit_exhausted` (problem): an armed PR with unverified
-//     agent-marked fixes whose verifying follow-up audit retries are exhausted.
+//     agent-marked fixes whose verifying follow-up audit asks for a person:
+//     its retries are exhausted, or an outage outlasted the first few.
 //  2. `audit_hold_slow` (warn): an armed PR waiting at least doctorAuditHoldSlow
 //     on an active PR or footprint audit for its current head.
 //
@@ -101,17 +102,17 @@ func (s *Service) doctorVerifyAuditHolds(ctx context.Context, now time.Time, vis
 			}
 			recordErr(pr, "read unverified follow-up audit state", err)
 		} else if needed {
-			if failedID, retries, class, canRecover, exhausted := s.verifyingRetriesExhaustedWhy(ctx, pr); exhausted {
+			if plan, ok := s.verifyRetryPlanFor(ctx, pr); ok && plan.asks {
 				retryWord := "retries"
-				if retries == 1 {
+				if plan.retries == 1 {
 					retryWord = "retry"
 				}
-				until := "a person intervenes or reruns it"
-				if canRecover {
-					until = "a qualifying verifier recovers or a person intervenes or reruns it"
+				until := "merge is held until a person intervenes or reruns it."
+				if note := s.verifyingRetryNote(ctx, pr, plan); note != "" {
+					until = "merge is held until a retry succeeds or a person intervenes: " + note + "."
 				}
-				detail := fmt.Sprintf("Verifying follow-up audit #%d %s after %d automatic %s; merge is held until %s.",
-					failedID, verifyEndedWhy(class), retries, retryWord, until)
+				detail := fmt.Sprintf("Verifying follow-up audit #%d %s after %d automatic %s; %s",
+					plan.auditID, plan.endedWhy(), plan.retries, retryWord, until)
 				if stacked := doctorStackedNote(pr, stackedByBranch); stacked != "" {
 					detail += " " + stacked
 				}
@@ -122,7 +123,7 @@ func (s *Service) doctorVerifyAuditHolds(ctx context.Context, now time.Time, vis
 					PR:     pr.Number,
 					Title:  fmt.Sprintf("%s #%d is stuck on an exhausted verifying follow-up audit", pr.Repo, pr.Number),
 					Detail: detail,
-					Next:   fmt.Sprintf("wp pr show %d -p %s && wp audit show %d", pr.Number, pr.Repo, failedID),
+					Next:   fmt.Sprintf("wp pr show %d -p %s && wp audit show %d", pr.Number, pr.Repo, plan.auditID),
 					URL:    pr.URL,
 					key:    fmt.Sprintf("verify_audit_exhausted:%s:%d", strings.ToLower(pr.Repo), pr.Number),
 				})
