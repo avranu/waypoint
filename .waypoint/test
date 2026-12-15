@@ -23,11 +23,18 @@ if [ -z "${WP_TEST_CHANGED:-}" ] || [ ! -r "$WP_TEST_CHANGED" ]; then
 fi
 changed=$(cat "$WP_TEST_CHANGED")
 
-# The changed Go files and their folders go into make variables below, which
-# make and its recipe shell expand unquoted: a file name with $(...), ; or a
-# space would run as a command. Such a path is refused before anything runs.
+# The changed Go files, their folders and WP_TEST_BASE go into make variables
+# below, which make and its recipe shell expand unquoted: a value with $(...),
+# ; or a space would run as a command. Such a value is refused before anything runs.
 if printf '%s\n' "$changed" | grep '\.go$' | LC_ALL=C grep -q -v -E '^[A-Za-z0-9_.+@][A-Za-z0-9_./+@-]*$'; then
   echo ".waypoint/test: a changed Go file's path has characters other than letters, digits and _ . / + @ -, or starts with - or /, so nothing was checked: rename it" >&2
+  exit 1
+fi
+if [ -n "${WP_TEST_BASE:-}" ] && {
+  [ "$(printf '%sx' "$WP_TEST_BASE" | tr -d '\n')" != "${WP_TEST_BASE}x" ] ||
+    printf '%s\n' "$WP_TEST_BASE" | LC_ALL=C grep -q -v -E '^[A-Za-z0-9_.+@~^][A-Za-z0-9_./+@~^-]*$'
+}; then
+  echo ".waypoint/test: WP_TEST_BASE has unsafe characters, so nothing was checked" >&2
   exit 1
 fi
 
@@ -68,12 +75,23 @@ if any '(\.go$|^go\.(mod|sum)$|^\.golangci\.yml$)'; then
   # vet type-checks every package and test (about 4 s wall, 9 CPU seconds with a warm build cache; no test runs):
   # a signature change that breaks another package's tests fails here without
   # running them.
-  if any '(\.go$|^go\.(mod|sum)$)'; then step vet go vet ./...; fi
+  vet_ran=
+  if any '(\.go$|^go\.(mod|sum)$)'; then
+    step vet go vet ./...
+    vet_ran=1
+  fi
   if any '^\.golangci\.yml$'; then
-    # A lint configuration change reaches every package.
-    step lint make golint
+    # A lint configuration change reaches every package (no --new-from-rev).
+    set --
+    [ -z "$vet_ran" ] || set -- "$@" GOLINT_SKIP_VET=1
+    step lint make golint "$@"
   elif [ -n "$pkgs" ]; then
-    step lint make golint GOPKGS="$(spaced "$pkgs")" GOFMTPATHS="$(spaced "${gofiles:-$pkgs}")"
+    set -- GOPKGS="$(spaced "$pkgs")" GOFMTPATHS="$(spaced "${gofiles:-$pkgs}")"
+    [ -z "$vet_ran" ] || set -- "$@" GOLINT_SKIP_VET=1
+    if [ -n "${WP_TEST_BASE:-}" ] && [ "${WP_TEST_ALL:-}" != 1 ]; then
+      set -- "$@" GOLANGCI_FLAGS="--new-from-rev=$WP_TEST_BASE"
+    fi
+    step lint make golint "$@"
   fi
   if [ -n "$pkgs" ]; then
     step sast make sast GOPKGS="$(spaced "$pkgs")"

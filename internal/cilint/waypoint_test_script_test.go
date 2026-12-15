@@ -88,3 +88,285 @@ func TestWaypointTestScriptRefusesUnsafeGoPaths(t *testing.T) {
 		}
 	}
 }
+
+// WP_TEST_BASE is passed into a make variable (GOLANGCI_FLAGS=--new-from-rev=...)
+// that make and its recipe shell expand unquoted, so unsafe values must be refused
+// before any step runs (WP-2423).
+func TestWaypointTestScriptRefusesUnsafeBase(t *testing.T) {
+	script, err := filepath.Abs("../../.waypoint/test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(script); os.IsNotExist(err) {
+		t.Skip("this checkout has no .waypoint/test")
+	}
+	for _, base := range []string{"HEAD;echo PWNED", "$(shell echo PWNED)", "a`id`", "a b", "-x", "HEAD\nHEAD", "HEAD\n"} {
+		list := filepath.Join(t.TempDir(), "changed")
+		if err := os.WriteFile(list, []byte("internal/cilint/cilint.go\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sh", script)
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "WP_TEST_CHANGED=" + list, "WP_TEST_BASE=" + base, "HOME=" + t.TempDir()}
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "WP_TEST_BASE has unsafe characters") {
+			t.Errorf("%q: want a refusal, got %v: %s", base, err, out)
+		}
+	}
+}
+
+// stubLintEnv installs stub go, gofmt, wp, golangci-lint, and gosec binaries
+// that log every invocation (and GOMEMLIMIT for golangci-lint) to a trace file,
+// so .waypoint/test and Makefile recipes can be tested end-to-end without
+// running real linters or taking host test slots.
+func stubLintEnv(t *testing.T, extraEnv ...string) (env []string, traceFile string) {
+	t.Helper()
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	gopath := filepath.Join(tmp, "gopath")
+	gopathBin := filepath.Join(gopath, "bin")
+	for _, d := range []string{binDir, gopathBin} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	traceFile = filepath.Join(tmp, "trace.log")
+
+	writeStub := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeStub(filepath.Join(binDir, "go"), `#!/bin/sh
+if [ "${1:-}" = "env" ] && [ "${2:-}" = "GOPATH" ]; then
+  printf '%s\n' "`+gopath+`"
+  exit 0
+fi
+printf 'go %s\n' "$*" >> "$WP_TRACE"
+exit 0
+`)
+	writeStub(filepath.Join(binDir, "gofmt"), `#!/bin/sh
+printf 'gofmt %s\n' "$*" >> "$WP_TRACE"
+exit 0
+`)
+	writeStub(filepath.Join(binDir, "wp"), `#!/bin/sh
+printf 'wp %s\n' "$*" >> "$WP_TRACE"
+exit 0
+`)
+	writeStub(filepath.Join(gopathBin, "golangci-lint"), `#!/bin/sh
+printf 'golangci-lint GOMEMLIMIT=%s %s\n' "${GOMEMLIMIT:-}" "$*" >> "$WP_TRACE"
+exit 0
+`)
+	writeStub(filepath.Join(gopathBin, "gosec"), `#!/bin/sh
+printf 'gosec %s\n' "$*" >> "$WP_TRACE"
+exit 0
+`)
+
+	env = []string{
+		"PATH=" + binDir + ":/usr/bin:/bin",
+		"HOME=" + filepath.Join(tmp, "home"),
+		"WP_TRACE=" + traceFile,
+		"WP_TEST_WP=" + filepath.Join(binDir, "wp"),
+		"WAYPOINT_SLOTS_HELD=tests=1",
+	}
+	env = append(env, extraEnv...)
+	return env, traceFile
+}
+
+func readTraceLines(t *testing.T, path string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read trace %s: %v", path, err)
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return nil
+	}
+	return strings.Split(trimmed, "\n")
+}
+
+func filterLines(lines []string, prefix string) []string {
+	var out []string
+	for _, l := range lines {
+		if strings.HasPrefix(l, prefix) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// TestWaypointTestScriptGolintScopingAndBounds verifies WP-2423 and WP-2117
+// behavior through the real .waypoint/test script and Makefile golint target:
+// scoped --new-from-rev when WP_TEST_BASE is set (omitted on .golangci.yml or
+// unset base), --concurrency=2, --allow-parallel-runners, default GOMEMLIMIT=2GiB
+// (preserving caller overrides), and no duplicate go vet when vet already ran.
+func TestWaypointTestScriptGolintScopingAndBounds(t *testing.T) {
+	script, err := filepath.Abs("../../.waypoint/test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(script); os.IsNotExist(err) {
+		t.Skip("this checkout has no .waypoint/test")
+	}
+
+	runScript := func(t *testing.T, changed string, extraEnv ...string) []string {
+		t.Helper()
+		list := filepath.Join(t.TempDir(), "changed")
+		if err := os.WriteFile(list, []byte(changed), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		env, traceFile := stubLintEnv(t, append([]string{"WP_TEST_CHANGED=" + list}, extraEnv...)...)
+		cmd := exec.Command("sh", script)
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf(".waypoint/test failed: %v\n%s", err, out)
+		}
+		return readTraceLines(t, traceFile)
+	}
+
+	t.Run("scoped Go change with WP_TEST_BASE", func(t *testing.T) {
+		lines := runScript(t, "internal/cilint/cilint.go\n", "WP_TEST_BASE=deadbeef1234")
+		vets := filterLines(lines, "go vet ")
+		if len(vets) != 1 || vets[0] != "go vet ./..." {
+			t.Errorf("want exactly one go vet (go vet ./...), got %q", vets)
+		}
+		gcl := filterLines(lines, "golangci-lint ")
+		if len(gcl) != 1 {
+			t.Fatalf("want 1 golangci-lint call, got %q", gcl)
+		}
+		for _, want := range []string{
+			"GOMEMLIMIT=2GiB",
+			"--allow-parallel-runners",
+			"--concurrency=2",
+			"--new-from-rev=deadbeef1234",
+			"./internal/cilint",
+		} {
+			if !strings.Contains(gcl[0], want) {
+				t.Errorf("golangci-lint call %q missing %q", gcl[0], want)
+			}
+		}
+	})
+
+	t.Run("preserves caller GOMEMLIMIT", func(t *testing.T) {
+		lines := runScript(t, "internal/cilint/cilint.go\n", "WP_TEST_BASE=deadbeef1234", "GOMEMLIMIT=3GiB")
+		gcl := filterLines(lines, "golangci-lint ")
+		if len(gcl) != 1 || !strings.Contains(gcl[0], "GOMEMLIMIT=3GiB") {
+			t.Errorf("want caller GOMEMLIMIT=3GiB preserved, got %q", gcl)
+		}
+	})
+
+	t.Run("scoped Go change without WP_TEST_BASE", func(t *testing.T) {
+		lines := runScript(t, "internal/cilint/cilint.go\n")
+		vets := filterLines(lines, "go vet ")
+		if len(vets) != 1 || vets[0] != "go vet ./..." {
+			t.Errorf("want exactly one go vet (go vet ./...), got %q", vets)
+		}
+		gcl := filterLines(lines, "golangci-lint ")
+		if len(gcl) != 1 {
+			t.Fatalf("want 1 golangci-lint call, got %q", gcl)
+		}
+		if strings.Contains(gcl[0], "--new-from-rev") {
+			t.Errorf("golangci-lint call %q should omit --new-from-rev when WP_TEST_BASE is unset", gcl[0])
+		}
+		for _, want := range []string{"GOMEMLIMIT=2GiB", "--allow-parallel-runners", "--concurrency=2", "./internal/cilint"} {
+			if !strings.Contains(gcl[0], want) {
+				t.Errorf("golangci-lint call %q missing %q", gcl[0], want)
+			}
+		}
+	})
+
+	t.Run("golangci.yml change alone runs full tree without new-from-rev and keeps go vet", func(t *testing.T) {
+		lines := runScript(t, ".golangci.yml\n", "WP_TEST_BASE=deadbeef1234")
+		vets := filterLines(lines, "go vet ")
+		if len(vets) != 1 || vets[0] != "go vet ./cmd/... ./internal/... ./web" {
+			t.Errorf("want make golint to run go vet over GOPKGS when step vet did not run, got %q", vets)
+		}
+		gcl := filterLines(lines, "golangci-lint ")
+		if len(gcl) != 1 {
+			t.Fatalf("want 1 golangci-lint call, got %q", gcl)
+		}
+		if strings.Contains(gcl[0], "--new-from-rev") {
+			t.Errorf("golangci.yml change should lint whole tree without --new-from-rev, got %q", gcl[0])
+		}
+		if !strings.Contains(gcl[0], "./cmd/... ./internal/... ./web") {
+			t.Errorf("golangci.yml change should lint full GOPKGS, got %q", gcl[0])
+		}
+	})
+
+	t.Run("golangci.yml alongside Go change skips redundant go vet and omits new-from-rev", func(t *testing.T) {
+		lines := runScript(t, ".golangci.yml\ninternal/cilint/cilint.go\n", "WP_TEST_BASE=deadbeef1234")
+		vets := filterLines(lines, "go vet ")
+		if len(vets) != 1 || vets[0] != "go vet ./..." {
+			t.Errorf("want only step vet (go vet ./...) without duplicate golint go vet, got %q", vets)
+		}
+		gcl := filterLines(lines, "golangci-lint ")
+		if len(gcl) != 1 || strings.Contains(gcl[0], "--new-from-rev") || !strings.Contains(gcl[0], "./cmd/... ./internal/... ./web") {
+			t.Errorf("want full-tree golangci-lint without --new-from-rev, got %q", gcl)
+		}
+	})
+
+	t.Run("WP_TEST_ALL=1 delegates to make check-all without scoped flags", func(t *testing.T) {
+		tmp := t.TempDir()
+		trace := filepath.Join(tmp, "make.log")
+		stubMake := filepath.Join(tmp, "make")
+		if err := os.WriteFile(stubMake, []byte("#!/bin/sh\nprintf 'make %s\\n' \"$*\" >> \"$WP_TRACE\"\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sh", script)
+		cmd.Env = []string{"PATH=" + tmp + ":/usr/bin:/bin", "WP_TEST_ALL=1", "WP_TEST_BASE=deadbeef1234", "WP_TRACE=" + trace, "HOME=" + tmp}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf(".waypoint/test with WP_TEST_ALL=1 failed: %v\n%s", err, out)
+		}
+		lines := readTraceLines(t, trace)
+		if len(lines) != 1 || lines[0] != "make check-all" {
+			t.Errorf("want WP_TEST_ALL=1 to exec make check-all, got %q", lines)
+		}
+	})
+}
+
+// TestMakefileGolintAndPrepushGoBounds verifies direct make golint and make
+// prepush-go invocations (used by CI, pre-push hooks, and developers) keep
+// go vet while bounding golangci-lint memory, concurrency, and parallel locks.
+func TestMakefileGolintAndPrepushGoBounds(t *testing.T) {
+	repoRoot, err := filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{"golint", "prepush-go"} {
+		t.Run(target, func(t *testing.T) {
+			env, traceFile := stubLintEnv(t)
+			cmd := exec.Command("make", target)
+			cmd.Dir = repoRoot
+			cmd.Env = env
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("make %s failed: %v\n%s", target, err, out)
+			}
+			lines := readTraceLines(t, traceFile)
+			vets := filterLines(lines, "go vet ")
+			if len(vets) != 1 || vets[0] != "go vet ./cmd/... ./internal/... ./web" {
+				t.Errorf("make %s: want direct go vet over GOPKGS, got %q", target, vets)
+			}
+			gcl := filterLines(lines, "golangci-lint ")
+			if len(gcl) != 1 {
+				t.Fatalf("make %s: want 1 golangci-lint call, got %q", target, gcl)
+			}
+			for _, want := range []string{
+				"GOMEMLIMIT=2GiB",
+				"--allow-parallel-runners",
+				"--concurrency=2",
+				"./cmd/... ./internal/... ./web",
+			} {
+				if !strings.Contains(gcl[0], want) {
+					t.Errorf("make %s: golangci-lint call %q missing %q", target, gcl[0], want)
+				}
+			}
+			if strings.Contains(gcl[0], "--new-from-rev") {
+				t.Errorf("make %s: direct invocation should not pass --new-from-rev, got %q", target, gcl[0])
+			}
+		})
+	}
+}
