@@ -156,6 +156,80 @@ func TestKeepTranscriptsNoDirLinksHelperSessionIDs(t *testing.T) {
 	})
 }
 
+// Every branch of keepTranscripts links a Claude job's main session in
+// session_ids, helpers or none (c10305, c10327), and never another CLI's.
+func TestKeepTranscriptsLinksMainSessionInEveryBranch(t *testing.T) {
+	cfg := t.TempDir()
+	work := filepath.Join(t.TempDir(), "job8-1")
+	branches := []struct {
+		name string
+		set  func(t *testing.T, p *runnerProc)
+	}{
+		{"no claude dir", func(t *testing.T, p *runnerProc) {
+			t.Setenv("CLAUDE_CONFIG_DIR", "")
+			t.Setenv("HOME", "")
+			p.opts.UsageDir = ""
+		}},
+		{"no project dir", func(t *testing.T, p *runnerProc) { t.Setenv("CLAUDE_CONFIG_DIR", cfg) }},
+		{"project dir", func(t *testing.T, p *runnerProc) {
+			t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+			writeAt(t, filepath.Join(cfg, "projects", "-x-job8-1", "m1.jsonl"), tline("a", "m1"))
+		}},
+	}
+	for _, b := range branches {
+		t.Run(b.name, func(t *testing.T) {
+			p := newTestProc(t)
+			p.opts.NoUsageSync = true
+			b.set(t, p)
+			o := p.keepTranscripts(context.Background(), keepRun(time.Minute), agentJob{CLI: "claude"},
+				work, time.Now(), &cliDriver{sessionID: "m1"}, outcome{State: "done"})
+			res, _ := o.Result.(map[string]any)
+			if res["session_id"] != "m1" || !slices.Equal(toStringSlice(res["session_ids"]), []string{"m1"}) {
+				t.Errorf("claude job without helpers: result = %+v, want session_id m1 and session_ids [m1]", res)
+			}
+			o = p.keepTranscripts(context.Background(), keepRun(time.Minute),
+				agentJob{CLI: "antigravity", Helpers: &auditHelpers{CLI: "claude"}},
+				work, time.Now(), &cliDriver{sessionID: "agy"}, outcome{State: "done"}, "h1")
+			res, _ = o.Result.(map[string]any)
+			if got := toStringSlice(res["session_ids"]); slices.Contains(got, "agy") || !slices.Contains(got, "h1") {
+				t.Errorf("antigravity job with claude helpers: session_ids = %v, want h1 and not agy", got)
+			}
+		})
+	}
+}
+
+// A transcript left in the job's project directory from before the job
+// started is not linked to it (c10325); the recorded helper ids still are.
+func TestKeepTranscriptsSkipsTranscriptsOlderThanTheJob(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+	p := newTestProc(t)
+	p.opts.NoUsageSync = true
+	work := filepath.Join(t.TempDir(), "job9-1")
+	proj := filepath.Join(cfg, "projects", "-x-job9-1")
+	old := writeAt(t, filepath.Join(proj, "old.jsonl"), tline("a", "old"))
+	writeAt(t, filepath.Join(proj, "new.jsonl"), tline("b", "new"))
+	started := time.Now()
+	if err := os.Chtimes(old, started.Add(-2*time.Hour), started.Add(-2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	o := p.keepTranscripts(context.Background(), keepRun(time.Minute),
+		agentJob{CLI: "gateway", Helpers: &auditHelpers{CLI: "claude"}},
+		work, started, nil, outcome{State: "done"}, "h-recorded")
+	res, _ := o.Result.(map[string]any)
+	if got := toStringSlice(res["session_ids"]); !slices.Equal(got, []string{"h-recorded", "new"}) {
+		t.Errorf("session_ids = %v, want [h-recorded new]", got)
+	}
+	b, err := os.ReadFile(filepath.Join(proj, jobSidecarFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta jobMeta
+	if err := json.Unmarshal(b, &meta); err != nil || !slices.Equal(meta.Sessions, []string{"h-recorded", "new"}) {
+		t.Errorf("sidecar sessions = %v (err %v), want [h-recorded new]", meta.Sessions, err)
+	}
+}
+
 // A non-Claude (e.g. gateway) job that runs Claude helpers must keep its
 // Claude helper transcripts, write wp-job.json, and link session_ids and
 // transcript_dir in the job result (WP-2403).

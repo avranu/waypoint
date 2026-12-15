@@ -272,8 +272,9 @@ func (e *helperEnv) attach(o outcome) outcome {
 		m["helpers"] = e.runs
 	}
 	if len(helperIDs) > 0 {
+		// session_ids is keepTranscripts' to build (jobSessionLink); it is
+		// handed these same ids.
 		m["helper_session_ids"] = helperIDs
-		mergeResultSessionIDs(m, helperIDs)
 	}
 	o.Result = m
 	return o
