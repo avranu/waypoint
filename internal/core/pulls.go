@@ -1188,7 +1188,7 @@ func (s *Service) claimRun(ctx context.Context) (*BotRun, error) {
 // Queued runs would otherwise wait behind slow runs and hold the review gate;
 // running runs would keep burning model/runner tokens on a dead head (WP-2404).
 func (s *Service) skipStaleRuns(ctx context.Context) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT b.id, b.status, p.state, p.head_sha, p.superseded_at IS NOT NULL FROM bot_runs b JOIN pull_requests p ON p.id = b.pr_id
+	rows, err := s.db.R.QueryContext(ctx, `SELECT b.id, b.status, b.head_sha, p.state, p.head_sha, p.superseded_at IS NOT NULL FROM bot_runs b JOIN pull_requests p ON p.id = b.pr_id
 		WHERE b.status IN ('queued','running') AND (p.state IN ('closed','merged') OR p.superseded_at IS NOT NULL OR (b.kind = 'review' AND p.head_sha != '' AND b.head_sha != p.head_sha))`)
 	if err != nil {
 		s.log.WarnContext(ctx, "look for stale bot runs", "err", err)
@@ -1202,9 +1202,9 @@ func (s *Service) skipStaleRuns(ctx context.Context) {
 	var list []stale
 	for rows.Next() {
 		var id int64
-		var status, state, head string
+		var status, runHead, state, head string
 		var superseded bool
-		if err := rows.Scan(&id, &status, &state, &head, &superseded); err != nil {
+		if err := rows.Scan(&id, &status, &runHead, &state, &head, &superseded); err != nil {
 			break
 		}
 		why := "the pull request was " + state
@@ -1213,6 +1213,9 @@ func (s *Service) skipStaleRuns(ctx context.Context) {
 		case superseded:
 			why = "the pull request was superseded"
 		default:
+			if kernel.SameSHA(runHead, head) {
+				continue
+			}
 			why = "a newer push (" + short(head) + ") replaced this run's head"
 		}
 		list = append(list, stale{id: id, running: status == "running", why: why})
@@ -1249,7 +1252,7 @@ func (s *Service) staleReviewWhy(ctx context.Context, prID int64, headSHA string
 		return "the pull request was " + cur.State
 	case cur.SupersededAt != nil:
 		return "superseded by " + cur.supersededByText()
-	case cur.HeadSHA != "" && headSHA != "" && !sameSHA(cur.HeadSHA, headSHA):
+	case cur.HeadSHA != "" && headSHA != "" && !kernel.SameSHA(cur.HeadSHA, headSHA):
 		return "a newer push (" + short(cur.HeadSHA) + ") replaced " + short(headSHA)
 	}
 	return ""

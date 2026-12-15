@@ -1385,13 +1385,13 @@ func mergeLeads(runs []helperRun) {
 				continue
 			}
 			claim := l.Title + " " + l.Problem
-			if l.Path != "" {
+			if l.Path != "" && l.Line > 0 {
 				dupBy := ""
 				for _, prev := range byPath[l.Path] {
 					if prev.check == r.Check {
 						continue
 					}
-					if prev.line > 0 && l.Line > 0 && abs(prev.line-l.Line) > restatedLines {
+					if prev.line <= 0 || abs(prev.line-l.Line) > restatedLines {
 						continue
 					}
 					if core.SimilarClaim(prev.claim, claim) {
