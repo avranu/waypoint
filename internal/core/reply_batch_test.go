@@ -521,7 +521,7 @@ func TestBatchVerdictRepliesSkipReopenedFinding(t *testing.T) {
 		if id == "t1" { // read while dismissed; the finding is open now
 			rc.FindingID, rc.findingState = run.Findings[0].ID, FindingDismissed
 		}
-		items = append(items, item{pr: pr, rc: rc, to: VerdictRejected, note: "not a bug " + id})
+		items = append(items, item{pr: pr, rc: rc, to: VerdictRejected, note: "not a bug " + id, fixSHA: pr.HeadSHA})
 		threads = append(threads, ReviewThread{ID: id, Path: "app/login.go", Line: 5 + i, Comments: []ThreadComment{{ID: id}}})
 	}
 	forge := &batchMockForge{ForgeClient: re.s.Forges, threads: threads}
