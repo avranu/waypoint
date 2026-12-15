@@ -360,6 +360,20 @@ func TestFableRefusesAnAudit(t *testing.T) {
 	}
 }
 
+// A slot of a chain that ran on Fable and failed for another reason hands the
+// audit to the next slot on its own model: the chain exists to give a second
+// model's view.
+func TestFableLeavesTheChainsSecondModel(t *testing.T) {
+	a := newFableAuditEnv(t)
+	a.fableAudit("feat", trustedAuditBar, "", AgentModel{CLI: "claude", Model: "sonnet"}, AgentModel{CLI: "claude", Model: "opus"})
+	j, in := a.claimAs(a.box)
+	wantModel(t, "first slot", in, tempFableModel, "sonnet")
+	a.finish(j.ID, "failed", nil, "claude reported an error: the agent timed out")
+	a.work()
+	_, in = a.claimAs(a.box)
+	wantModel(t, "second slot", in, "opus", "")
+}
+
 // Answers out of form count against the cap whichever model gave them, so a
 // raised audit, here one asked for by its full model id, ends as any other does.
 func TestFableEscalationKeepsTheUnreadableCap(t *testing.T) {
@@ -510,5 +524,22 @@ func TestFableEscalationStaysOutOfTheBaseline(t *testing.T) {
 	}
 	if share := bl.Models["claude-sonnet-5-5"]; share != 1 {
 		t.Fatalf("baseline sonnet share = %v, want 1 (models=%+v)", share, bl.Models)
+	}
+}
+
+// Only an agent's own error says Fable couldn't be had: a runner's failure
+// that names the model, or an agent's overload, doesn't.
+func TestFableRefusedReadsTheAgentsError(t *testing.T) {
+	for msg, want := range map[string]bool{
+		"claude reported an error: You've hit your weekly limit · resets Dec 24, 5pm (UTC)":                        true,
+		"claude reported an error: There's an issue with the selected model (claude-fable-5-2). It may not exist.": true,
+		"claude reported an error: API Error: 529 overloaded (model claude-fable-5-2)":                             false,
+		"pushing claude-fable-5-2 work to the branch: push rejected":                                               false,
+		"the runner can't run claude --model claude-fable-5-2: You've hit your limit":                              false,
+		"claude reported an error: claude --model claude-fable-5-2 exited with status 1":                           false,
+	} {
+		if got := fableRefused(msg); got != want {
+			t.Errorf("fableRefused(%q) = %v, want %v", msg, got, want)
+		}
 	}
 }

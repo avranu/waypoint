@@ -39,7 +39,7 @@ func roundLimited(job *RunnerJob) bool {
 		return false
 	}
 	if _, ok := escalationOf(job.Input); ok {
-		return fableRefused(job.Error[at[1]:])
+		return fableRefused(job.Error)
 	}
 	return limitText(job.Error[at[1]:])
 }
@@ -60,6 +60,11 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 	}
 	until, known := s.now(), true
 	_, escalated := escalationOf(input)
+	if escalated && s.quotaFullUntil(ctx, b.ownerID, s.now()).After(s.now()) {
+		// The owner's whole Claude quota is spent, not Fable alone: another
+		// model would fail the same way, so it waits like any limited round.
+		escalated = false
+	}
 	if !escalated {
 		until, known = s.limitLifts(ctx, b.ownerID, msg)
 	}
@@ -131,6 +136,16 @@ func (s *Service) limitLifts(ctx context.Context, uid int64, msg string) (time.T
 	if t, ok := limitResetIn(msg, now); ok && t.Sub(now) <= 8*24*time.Hour {
 		return t, true
 	}
+	until := s.quotaFullUntil(ctx, uid, now)
+	if until.IsZero() {
+		return now.Add(limitRetry), false
+	}
+	return until, true
+}
+
+// quotaFullUntil is the latest reset of a quota window the owner's status line
+// last read as full, or the zero time when none is.
+func (s *Service) quotaFullUntil(ctx context.Context, uid int64, now time.Time) time.Time {
 	var until time.Time
 	for _, sp := range quotaSpans {
 		l, err := s.currentQuota(ctx, uid, sp.span, now)
@@ -144,10 +159,7 @@ func (s *Service) limitLifts(ctx context.Context, uid int64, msg string) (time.T
 			until = t
 		}
 	}
-	if until.IsZero() {
-		return now.Add(limitRetry), false
-	}
-	return until, true
+	return until
 }
 
 // limitWait is what the next round waits for while the owner's limit

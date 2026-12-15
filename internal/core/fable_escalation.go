@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // The temporary Fable escalation (WP-2405): until tempFableDefaultUntil a
@@ -71,13 +73,17 @@ func complexRound(r rung, babysitOn string) string {
 
 // complexAuditJob is why the job of a's model m counts as complex, or "": the
 // audit's bar is the one for high stakes, or it is the Claude reviewer of a
-// high-stakes round. Once Fable refused a pass of the chain, the pass goes on
-// without it.
+// high-stakes round. Once Fable refused a pass of the chain, the pass goes
+// on without it; and once another slot of the pass ran on it, this slot runs
+// on its own model, which the chain names to give a different review.
 func (s *Service) complexAuditJob(ctx context.Context, a *CodeAudit, m AgentModel) string {
 	if m.CLI != "claude" || a.Purpose == AuditFootprint || a.Purpose == AuditCheck || a.Purpose == AuditObjective {
 		return ""
 	}
-	if slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool { return x.Round == a.Retries && refusedEscalation(x) }) {
+	name := auditModelName(m)
+	if slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
+		return x.Round == a.Retries && x.Ran != "" && (refusedEscalation(x) || x.Model != name)
+	}) {
 		return ""
 	}
 	if a.Weakest == trustedAuditBar {
@@ -105,10 +111,19 @@ func refusedEscalation(x AuditAttempt) bool {
 	return x.Ran != "" && (x.Outcome == "spent" || x.Outcome == "busy" || x.Outcome == "model")
 }
 
-// fableRefused: the error of an escalated job says Fable couldn't be had: a
-// limit, or the plan has no such model (Claude Code then names it).
+// fableGone are Claude Code's words for a model the plan can't use.
+var fableGone = lazyre.New(`(?i)issue with the selected model|may not exist|not have access|model[_ ]not[_ ]found|invalid model|unknown model`)
+
+// fableRefused: the error of an escalated job is its agent's, and says Fable
+// couldn't be had: a limit, or the plan has no such model. A runner's own
+// failure (a push, a clone) isn't one, whatever it names.
 func fableRefused(msg string) bool {
-	return limitText(msg) || strings.Contains(msg, tempFableModel)
+	at := agentFailure.FindStringIndex(msg)
+	if at == nil {
+		return false
+	}
+	msg = msg[at[1]:]
+	return limitText(msg) || strings.Contains(msg, tempFableModel) && fableGone.MatchString(msg)
 }
 
 // withComplex writes why a job is complex in its input, as checkRunnerInput
