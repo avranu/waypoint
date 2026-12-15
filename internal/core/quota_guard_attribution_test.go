@@ -219,6 +219,61 @@ func TestQuotaGuardLinksLegacyRunnerWorktreeSessions(t *testing.T) {
 	}
 }
 
+// A runner with its own cache dir keeps its worktrees in <cache>/work, not
+// .../runner/work: its reported work directory links the sessions run there,
+// and only there (4674.1).
+func TestQuotaGuardLinksCustomCacheRunnerWorktreeSessions(t *testing.T) {
+	g := newGuardEnv(t)
+	g.reading(-time.Hour, 40)
+	g.reading(2*time.Hour, 40)
+	g.reading(4*time.Hour, 44)
+	g.exec(`INSERT INTO runners(owner_id, name, work_dir, created_at) VALUES (?,?,?,?)`,
+		g.me.User.ID, "devbox", "/var/wp/work", g.h(0))
+	autoJobID := g.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		g.me.User.ID, JobAudit, "custom cache audit", "gateway",
+		`{"helpers":{"cli":"claude","model":"haiku"}}`,
+		"done", 600, "automation_step",
+		`{"tokens":{"cost_usd":50},"helpers":[{"check":"quality","cost_usd":2}]}`,
+		g.h(2*time.Hour), g.h(2*time.Hour), g.h(2*time.Hour+20*time.Minute))
+	g.exec(`INSERT INTO usage_sessions(user_id, machine, session, cwd, last_at) VALUES (?,?,?,?,?)`,
+		g.me.User.ID, "devbox", "custom-h1", fmt.Sprintf("/var/wp/work/job%d-345", autoJobID), g.h(2*time.Hour))
+	g.usedOn("devbox", "custom-h1", 2*time.Hour, 100_000) // $2
+	// The same shape outside the reported work dir is the person's.
+	g.exec(`INSERT INTO usage_sessions(user_id, machine, session, cwd, last_at) VALUES (?,?,?,?,?)`,
+		g.me.User.ID, "devbox", "elsewhere", fmt.Sprintf("/home/pat/work/job%d-345", autoJobID), g.h(2*time.Hour))
+	g.usedOn("devbox", "elsewhere", 2*time.Hour, 50_000) // $1
+
+	rep, err := g.s.QuotaGuard(g.ctx, g.me, UsageQuery{}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := rep.Now; c.CostUSD != 3 || c.AutomationUSD != 2 {
+		t.Fatalf("cost=%v automation_usd=%v; want 3 and 2", c.CostUSD, c.AutomationUSD)
+	}
+}
+
+// runnerJobIDFromCwd also reads a worktree under a work directory a runner
+// reported, whatever its cache dir is called (4674.1).
+func TestRunnerJobIDFromCwdReportedWorkDir(t *testing.T) {
+	work := []string{"/var/wp/work", `D:\wp\work\`}
+	for cwd, want := range map[string]int64{
+		"/var/wp/work/job12-345":      12,
+		"/var/wp/work/job12-345/cmd":  12,
+		"/VAR/wp/work/job12-345":      12,
+		`D:\wp\work\job8-1\src`:       8,
+		"/var/wp/work/job12-notes":    0,
+		"/var/wp/work/jobs/job12-345": 0,
+		"/var/wp/work/job12-345x":     0,
+		"/var/wp/workjob12-345":       0,
+		"/var/wp/job12-345":           0,
+		"/home/pat/work/job12-345":    0,
+	} {
+		if got := runnerJobIDFromCwd(cwd, work...); got != want {
+			t.Errorf("runnerJobIDFromCwd(%q) = %d, want %d", cwd, got, want)
+		}
+	}
+}
+
 // guardSpending batches session hour lookups in chunks of 500; verify >500
 // linked sessions are all counted accurately across chunk boundaries (4589.21).
 func TestQuotaGuardManyLinkedSessionsChunking(t *testing.T) {

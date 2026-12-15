@@ -885,12 +885,26 @@ const sqlGuardJobFields = `
 	CASE WHEN json_valid(result) THEN coalesce(CAST(json_extract(result, '$.helpers') AS TEXT), '') ELSE '' END`
 
 // runnerJobIDFromCwd extracts the runner job ID from a runner job worktree
-// path, the runner's cache dir's work/job<ID>-<digits> (by default
-// ".../waypoint/runner/work/job12345-987654", the layout wp's isRunnerJobDir
-// knows), or a subdirectory of it. It returns 0 for any other path, such as
-// ~/work/job12-notes.
-func runnerJobIDFromCwd(cwd string) int64 {
+// path, or a subdirectory of it: <work>/job<ID>-<digits> for a work directory
+// in workDirs (what the owner's runners reported, so a runner with its own
+// cache dir is found), or ".../runner/work/job12345-987654" in the default
+// cache layout, the one wp's isRunnerJobDir knows. It returns 0 for any other
+// path, such as ~/work/job12-notes.
+func runnerJobIDFromCwd(cwd string, workDirs ...string) int64 {
 	s := strings.ReplaceAll(cwd, "\\", "/")
+	for _, w := range workDirs {
+		w = strings.TrimSuffix(strings.ReplaceAll(w, "\\", "/"), "/")
+		if w == "" || len(s) <= len(w)+1 || !strings.EqualFold(s[:len(w)], w) || s[len(w)] != '/' {
+			continue
+		}
+		seg, _, _ := strings.Cut(s[len(w)+1:], "/")
+		if rest, ok := strings.CutPrefix(seg, "job"); ok && isJobWorktreeName(seg) {
+			id, _, _ := strings.Cut(rest, "-")
+			if n, err := strconv.ParseInt(id, 10, 64); err == nil && n > 0 {
+				return n
+			}
+		}
+	}
 	const marker = "/runner/work/job"
 	for {
 		i := strings.Index(s, marker)
@@ -907,6 +921,25 @@ func runnerJobIDFromCwd(cwd string) int64 {
 		}
 		s = rest
 	}
+}
+
+// guardRunnerWorkDirs is the work directories uid's runners reported, where
+// their job worktrees live.
+func (s *Service) guardRunnerWorkDirs(ctx context.Context, uid int64) ([]string, error) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT work_dir FROM runners WHERE owner_id = ? AND work_dir != ''`, uid)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var w string
+		if err := rows.Scan(&w); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
 }
 
 // guardNonClaudeSessionsWith returns the set of (machine, cli_id) sessions
@@ -969,9 +1002,16 @@ func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]gu
 	// Link legacy runner sessions (e.g. helper sessions from older runner
 	// versions before session_ids was recorded on runner_jobs.result) by
 	// matching usage_sessions.cwd against the runner worktree directory
-	// .../waypoint/runner/work/job<ID>-<n> for jobs in this set.
+	// <work dir>/job<ID>-<n> (by default .../waypoint/runner/work/job<ID>-<n>,
+	// else the work directory the owner's runner reported) for jobs in this
+	// set. The SQL only narrows to paths with a job<...> segment; the path
+	// check is runnerJobIDFromCwd's.
+	workDirs, err := s.guardRunnerWorkDirs(ctx, uid)
+	if err != nil {
+		return nil, err
+	}
 	srows, err := s.db.R.QueryContext(ctx, `SELECT session, cwd FROM usage_sessions
-		WHERE user_id = ? AND (last_at IS NULL OR last_at >= ?) AND (cwd LIKE '%/runner/work/job%' OR cwd LIKE '%\runner\work\job%')`,
+		WHERE user_id = ? AND (last_at IS NULL OR last_at >= ?) AND (instr(cwd, '/job') > 0 OR instr(cwd, '\job') > 0)`,
 		uid, first-24*time.Hour.Milliseconds())
 	if err != nil {
 		return nil, err
@@ -982,7 +1022,7 @@ func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]gu
 		if err := srows.Scan(&sess, &cwd); err != nil {
 			return nil, err
 		}
-		if jid := runnerJobIDFromCwd(cwd); jid > 0 {
+		if jid := runnerJobIDFromCwd(cwd, workDirs...); jid > 0 {
 			if idx, ok := byID[jid]; ok && sess != "" && !slices.Contains(out[idx].sessions, sess) {
 				out[idx].sessions = append(out[idx].sessions, sess)
 			}
