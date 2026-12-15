@@ -119,6 +119,12 @@ func (p *runnerProc) runAuditScout(
 		goal = extractAuditScoutGoal(basePrompt)
 	}
 	scoutCtxText := p.auditScoutContext(ctx, work, in.Scout.Context, changeRange)
+	// The change files exist only when execAgent computed a diff; a repo-target
+	// audit has none, so don't send leaves looking for a diff that isn't there.
+	changeDir := ""
+	if changeRange != nil && !changeRange.empty {
+		changeDir = auditChangeDir
+	}
 	manifest := scout.BuildAuditManifest(scout.AuditManifestInput{
 		Instructions: goal,
 		Context:      scoutCtxText,
@@ -126,7 +132,7 @@ func (p *runnerProc) runAuditScout(
 		BaseRef:      baseRef,
 		Focus:        in.Scout.Focus,
 		Paths:        in.DiffPaths,
-		ChangeDir:    auditChangeDir,
+		ChangeDir:    changeDir,
 		SinceDiff:    overMade != "",
 		MaxSlices:    in.Scout.MaxSlices,
 		ModelCount:   len(models),
@@ -287,7 +293,7 @@ func renderAuditScoutBrief(run *jobRun, b *scout.Bundle, in agentJob, reportPath
 			fmt.Fprintf(run.out, "Scout brief omitted: cursor-agent prompt leaves only %d bytes under the 100 KB limit\n", max(room, 0))
 			return ""
 		}
-		if room < 1500 {
+		if room < scout.MinReviewerBriefBytes {
 			if reportPath == "" {
 				fmt.Fprintf(run.out, "Scout brief omitted: cursor-agent prompt leaves only %d bytes and %s could not be written\n", room, auditScoutReportRelPath)
 				return ""
@@ -346,7 +352,7 @@ func (p *runnerProc) resolveAuditScoutModels(run *jobRun, in agentJob) (models [
 			reasons = append(reasons, err.Error())
 			continue
 		}
-		if why := p.scoutModelUnavailable(spec, in.Confine); why != "" {
+		if why := p.scoutModelUnavailable(spec); why != "" {
 			reasons = append(reasons, why)
 			continue
 		}
@@ -375,7 +381,7 @@ func (p *runnerProc) resolveAuditScoutModels(run *jobRun, in agentJob) (models [
 		vm, err := scout.ParseModelSpec(verifyRaw)
 		if err != nil {
 			fmt.Fprintf(run.out, "Scout verify model %q rejected (%v); falling back to default verifier\n", verifyRaw, err)
-		} else if why := p.scoutModelUnavailable(vm, in.Confine); why != "" {
+		} else if why := p.scoutModelUnavailable(vm); why != "" {
 			fmt.Fprintf(run.out, "Scout verify model %q unavailable (%s); falling back to default verifier\n", vm.Canonical(), why)
 		} else {
 			verifyModel = &vm
@@ -386,7 +392,7 @@ func (p *runnerProc) resolveAuditScoutModels(run *jobRun, in agentJob) (models [
 	fbRaw := strings.TrimSpace(in.Scout.Fallback)
 	if fbRaw != "" {
 		fb, err := scout.ParseModelSpec(fbRaw)
-		if err == nil && p.scoutModelUnavailable(fb, in.Confine) == "" {
+		if err == nil && p.scoutModelUnavailable(fb) == "" {
 			fallback = &fb
 		}
 	}
@@ -397,8 +403,11 @@ func (p *runnerProc) resolveAuditScoutModels(run *jobRun, in agentJob) (models [
 	return models, verifyModel, verifyFromEnv, fallback, ""
 }
 
-func (p *runnerProc) scoutModelUnavailable(spec scout.ModelSpec, confine bool) string {
-	if confine && !confinedCLIs[spec.CLI] {
+// scoutModelUnavailable says why a scout model can't run here. Whatever the
+// reviewer CLI, scout only uses CLIs that can be confined to the checkout (as
+// wp scout does by default): its output is compiled into the reviewer's prompt.
+func (p *runnerProc) scoutModelUnavailable(spec scout.ModelSpec) string {
+	if !confinedCLIs[spec.CLI] {
 		return fmt.Sprintf("CLI %q cannot be confined to the checkout", spec.CLI)
 	}
 	if p.scoutWorker != nil {

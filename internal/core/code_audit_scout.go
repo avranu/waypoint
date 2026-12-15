@@ -201,7 +201,9 @@ func mergeScoutTelemetry(prev, cur *AuditScoutTelemetry) *AuditScoutTelemetry {
 		if cur.Reused {
 			return prev
 		}
-		if prev.AgentsRan > 0 && cur.AgentsRan == 0 && (cur.Status == "skipped" || cur.Status == "failed") {
+		// A later attempt that ran no scout agents (skipped, failed or an empty
+		// partial) must not zero out what an earlier attempt already spent.
+		if prev.AgentsRan > 0 && cur.AgentsRan == 0 {
 			return prev
 		}
 		if prev.AgentsRan > 0 && cur.AgentsRan > 0 {

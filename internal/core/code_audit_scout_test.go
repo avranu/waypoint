@@ -385,6 +385,12 @@ func TestAuditScoutMergeAccumulationAndReuseGates(t *testing.T) {
 		t.Fatalf("expected cost quality flags preserved, got %+v", merged)
 	}
 
+	// A later partial run with zero agents must not erase the earlier spend.
+	empty := &AuditScoutTelemetry{BundleID: "b3", Status: "partial"}
+	if kept := mergeScoutTelemetry(prev, empty); kept != prev {
+		t.Fatalf("zero-agent partial retry overwrote earlier telemetry: %+v", kept)
+	}
+
 	// Failed or 0-ok-slice bundles must not set ReuseBundleID.
 	for _, sc := range []*AuditScoutTelemetry{
 		{BundleID: "fail1", Status: "failed", SlicesOK: 0},

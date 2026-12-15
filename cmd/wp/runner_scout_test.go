@@ -923,8 +923,16 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"O
 	// Uninstalled CLI refusal without scoutWorker hook.
 	t.Setenv("PATH", t.TempDir())
 	pReal := newTestProc(t)
-	if why := pReal.scoutModelUnavailable(haikuSpec, false); !strings.Contains(why, "isn't installed") {
+	if why := pReal.scoutModelUnavailable(haikuSpec); !strings.Contains(why, "isn't installed") {
 		t.Errorf("expected uninstalled CLI refusal, got %q", why)
+	}
+
+	// CLIs that can't be confined are refused whatever the reviewer's
+	// Confine setting (Audit 4610.2).
+	for _, cli := range []string{"codex", "antigravity"} {
+		if why := pReal.scoutModelUnavailable(scout.ModelSpec{CLI: cli, Model: "x"}); !strings.Contains(why, "cannot be confined") {
+			t.Errorf("%s: expected confinement refusal, got %q", cli, why)
+		}
 	}
 }
 

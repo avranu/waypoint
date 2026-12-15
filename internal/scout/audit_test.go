@@ -3,6 +3,7 @@ package scout
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -267,8 +268,10 @@ func TestSummarizeExactCallCountsAndStrictVerifiedFindings(t *testing.T) {
 				// Simulate a verifier timeout/failure.
 				return WorkerResponse{ErrorKind: StatusTimeout, Usage: TokenUsage{Input: 50, Output: 0, Unmeasured: true}}, context.DeadlineExceeded
 			default:
-				t.Fatalf("unexpected stage %q", req.Stage)
-				return WorkerResponse{}, nil
+				// Run calls the worker from its own goroutines, where t.Fatalf
+				// would only exit that goroutine: report and return an error.
+				t.Errorf("unexpected stage %q", req.Stage)
+				return WorkerResponse{}, fmt.Errorf("unexpected stage %q", req.Stage)
 			}
 		},
 	}
@@ -380,6 +383,12 @@ func TestSummarizeAndRenderReviewerBrief(t *testing.T) {
 	brief := RenderReviewerBrief(b, 2200, ".waypoint-audit/scout-report.md")
 	if len(brief) > 2200 {
 		t.Fatalf("brief length = %d, exceeds maxBytes 2200", len(brief))
+	}
+	// Too little room for the framing plus a useful body: no brief, never an overshoot.
+	for _, tiny := range []int{200, 1000, 1500, 1531} {
+		if got := RenderReviewerBrief(b, tiny, ".waypoint-audit/scout-report.md"); len(got) > tiny {
+			t.Fatalf("brief length = %d, exceeds maxBytes %d", len(got), tiny)
+		}
 	}
 	if strings.Count(strings.ToLower(brief), "</scout_report") != 1 {
 		t.Fatalf("unescaped closing tag in brief:\n%s", brief)
