@@ -15,7 +15,7 @@ const (
 
 	// waitingHeads are the headings of what waits on a person that headRE
 	// files from and recapRE reads "none" and "unchanged" after.
-	waitingHeads = `(?:waiting on you|questions? for you|decisions? for you|decision needed)`
+	waitingHeads = `(?:waiting on you|open questions?|questions? for you|decisions? for you|decision needed)`
 )
 
 var (
@@ -33,7 +33,7 @@ var (
 	decisionRE = lazyre.New(`(?i)\b(?:should i|shall i|want me to|do you want|would you like|which do you prefer|which would you prefer|let me know (?:if|whether|which|what|how)|or tell me to|tell me (?:to|if|whether|which|what))\b`)
 	// "Your call: …" and its kin head an ask; inside a statement ("that's
 	// your call, and I won't …", "WP-80 needs your decision on …") they don't.
-	headRE = lazyre.New(`(?i)^(?:(?:still )?(?:` + waitingHeads + `|open question)\s*[:—–-]|still yours to decide[^:]{0,20}:|still (?:open|outstanding)[^:]{0,40}:\s*(?:whether|should|do you|your|the question)|(?:your call|your decision)(?:\s*[:—–-]|\s+on\b)|needs? your (?:decision|call|approval|input)\b)`)
+	headRE = lazyre.New(`(?i)^(?:(?:still )?(?:` + waitingHeads + `)\s*[:—–-]|still yours to decide[^:]{0,20}:|still (?:open|outstanding)[^:]{0,40}:\s*(?:whether|should|do you|your|the question)|(?:your call|your decision)(?:\s*[:—–-]|\s+on\b)|needs? your (?:decision|call|approval|input)\b)`)
 	// Restating what waits on a person.
 	waitingRE    = lazyre.New(`(?i)(?:\bwaiting (?:on|for) your\b|\bwaiting on you\b\s*(?:is|are|:)|\b(?:still|is|are|only thing)\b[^.]{0,20}\bwaiting on you\b|\byou need to (?:decide|choose|pick|approve)\b|\bsay if you\b)`)
 	notWaitingRE = lazyre.New(`(?i)\b(?:nothing|nobody|no one|none)\b[^.]{0,40}\bwaiting\b`)
@@ -44,7 +44,7 @@ var (
 	recapRE = lazyre.New(`(?i)(?:\bwaiting (?:on|for) you\s+(?:(?:is|are|remains?|stays?)\s+(?:still\s+|all\s+)?(?:unchanged|(?:the\s+)?same)|(?:hasn['’]t|haven['’]t|has not|have not)\s+changed)\b` +
 		`|\bno new(?:\s+[\w-]+){1,3}?\s+(?:(?:is|are)\s+)?waiting (?:on|for) you\b` +
 		`|\bno changes? (?:to|in) (?:what(?:['’]s| is)|the(?:\s+[\w-]+){1,3}?)\s+(?:still\s+)?waiting (?:on|for) you\b` +
-		`|^(?:(?:still )?` + waitingHeads + `|what(?:['’]s| is) waiting on you|open questions?)\s*[:—–-]\s*` +
+		`|^(?:(?:still )?` + waitingHeads + `|what(?:['’]s| is) waiting on you)\s*[:—–-]\s*` +
 		`(?:nothing|none|n/?a|unchanged|no changes?|(?:the\s+)?same|no new(?:\s+[\w-]+){1,3}?)(?:\s+(?:new|else))?(?:\s+(?:from|since|as)\b[^.,;:—–]*)?(?:\s+(?:right now|now|yet|today|at the moment|for now))?\s*(?:[.,;:—–(]|$))`)
 	// What sets something apart from the recap beside it: "unchanged, but …".
 	apartRE = lazyre.New(`(?i)\b(?:but|except|however|although|plus|also|apart from|aside from|besides|new|newly)\b`)
@@ -146,6 +146,9 @@ func trailingNewQuestion(msg string, restates func(string) bool) (title string, 
 		}
 		flush()
 	}
+	settled := func(s string) bool {
+		return isStatusRecap(strings.TrimSpace(strings.ReplaceAll(s, "**", ""))) || restates(s)
+	}
 	for i := len(units) - 1; i >= 0; i-- {
 		u := units[i]
 		if !isAsk(u) {
@@ -162,13 +165,13 @@ func trailingNewQuestion(msg string, restates func(string) bool) (title string, 
 				if item.more {
 					continue
 				}
-				if full := head + " " + item.text; !restates(full) {
+				if full := head + " " + item.text; !settled(full) {
 					t = full
 					break
 				}
 			}
 		}
-		if restates(t) {
+		if settled(t) {
 			continue
 		}
 		return questionTitle(t), true

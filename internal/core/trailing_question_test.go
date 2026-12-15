@@ -113,6 +113,17 @@ func TestTrailingQuestion(t *testing.T) {
 		{"unchanged, but one more", "The items waiting on you are unchanged, but the deploy needs your approval too.", "The items waiting on you are unchanged, but the deploy needs your approval too."},
 		{"head unchanged, then an ask", "Waiting on you: same as before, and waiting on your call for v2.", "Waiting on you: same as before, and waiting on your call for v2."},
 		{"question, then unchanged", "Should I start WP-2400? The items waiting on you are unchanged.", "Should I start WP-2400?"},
+		// Real asks that mention "nothing"/"none"/"no changes" in another clause must NOT be suppressed (Audit 4700.3).
+		{"waiting with second-clause none", "Still waiting on you to approve the deploy; none of the others matter.", "Still waiting on you to approve the deploy; none of the others matter."},
+		{"no changes then waiting", "No changes to the repo; still waiting on your decision.", "No changes to the repo; still waiting on your decision."},
+		// Shared header vocabulary covers plural "Open questions:" too (Audit 4700.14).
+		{"open questions plural header", "Open questions: which database backend to ship.", "Open questions: which database backend to ship."},
+		// "None" and its kin answer a heading only as whole words (c10406).
+		{"none is the start of a word", "Waiting on you: Name the tab.", "Waiting on you: Name the tab."},
+		{"none starts nonexistent", "Waiting on you: nonexistent token in prod, please rotate it.", "Waiting on you: nonexistent token in prod, please rotate it."},
+		{"n/a starts a name", "Decision needed: NAS or cloud storage.", "Decision needed: NAS or cloud storage."},
+		{"nothing under the heading", "All green.\n\nOpen questions:\n- None.", ""},
+		{"one thing under the heading", "All green.\n\nOpen questions:\n- None from the review.\n- Which region to ship first.", "Open questions: Which region to ship first."},
 	}
 	for _, c := range cases {
 		got, ok := trailingQuestion(c.msg)

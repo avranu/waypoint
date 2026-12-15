@@ -1235,6 +1235,26 @@ func TestSupervisorWithdrawsMootEndedAskAndForbidsChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Session-bearing requests exercising the waypoint/ prefix and reserved
+	// auto: tool_use_id guards independently of session_id IS NULL (Audit 4700.8/4700.9).
+	wpAgentSess := &Actor{User: r.ana.User, Agent: "waypoint/babysit", Session: r.session}
+	wpSessQ, _, err := r.s.CreateRequest(r.ctx, wpAgentSess, RequestInput{
+		Kind:      RequestQuestion,
+		Title:     "Babysit question on session?",
+		Questions: choiceQ(),
+		Project:   r.p.Key,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	autoIDSessQ := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Title:     "Reserved auto-key question on session?",
+		Questions: choiceQ(),
+	})
+	if _, err := r.s.db.W.Exec(`UPDATE requests SET tool_use_id = 'auto:babysit-held:99:1' WHERE id = ?`, autoIDSessQ.ID); err != nil {
+		t.Fatal(err)
+	}
 
 	// While the asking session is still active, even a plain question is forbidden.
 	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, q.Ref, "WP-1401 retargeted"); !errors.Is(err, ErrForbidden) {
@@ -1260,6 +1280,8 @@ func TestSupervisorWithdrawsMootEndedAskAndForbidsChange(t *testing.T) {
 		{"action", act.Ref},
 		{"env-vouch", envVouch.Ref},
 		{"babysit-system", sysQ.Ref},
+		{"waypoint-prefix-on-ended-session", wpSessQ.Ref},
+		{"reserved-auto-id-on-ended-session", autoIDSessQ.Ref},
 	} {
 		if _, err := r.s.WithdrawRequest(r.ctx, supervisor, tc.ref, "resolved"); !errors.Is(err, ErrForbidden) {
 			t.Fatalf("supervisor withdrew %s (%s): got %v, want ErrForbidden", tc.name, tc.ref, err)
@@ -1315,13 +1337,35 @@ func TestSupervisorWithdrawsMootEndedAskAndForbidsChange(t *testing.T) {
 		t.Fatalf("withdraw without reason: got %v, want invalid", err)
 	}
 
-	// With a concrete resolution reason, the authorized supervisor withdraws q.
+	// With a concrete resolution reason, the authorized supervisor withdraws q,
+	// recording withdrawn_by on the event and the withdrawer/asker in audit_log.
+	sub := r.s.Hub.Subscribe(r.ana.User.ID)
+	defer r.s.Hub.Unsubscribe(sub)
 	got, err := r.s.WithdrawRequest(r.ctx, supervisor, q.Ref, "WP-1401 retargeted per #6945")
 	if err != nil {
 		t.Fatalf("supervisor withdraw ended ask: %v", err)
 	}
 	if got.State != RequestWithdrawn || got.Decision != "withdraw" || got.Note != "WP-1401 retargeted per #6945" || got.DecidedBy != nil || got.DeliveredAt == nil {
 		t.Fatalf("withdrawn state: %+v", got)
+	}
+	sawWithdrawnBy := false
+	for {
+		select {
+		case ev := <-sub.C:
+			if ev.Kind == EvRequestUpdated && ev.Data["withdrawn_by"] == "google/antigravity" {
+				sawWithdrawnBy = true
+			}
+		default:
+			goto checkedEvent
+		}
+	}
+checkedEvent:
+	if !sawWithdrawnBy {
+		t.Fatalf("EvRequestUpdated missing withdrawn_by=google/antigravity")
+	}
+	// Withdrawing an already-withdrawn request cross-agent returns invalid (Audit 4700.9).
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, q.Ref, "again"); !IsInvalid(err) {
+		t.Fatalf("second cross-agent withdraw: got %v, want invalid", err)
 	}
 	var auditAgent, auditAbout, auditDetail string
 	if err := r.s.db.R.QueryRow(`SELECT agent, about_agent, detail FROM audit_log WHERE action = 'request.withdraw' AND target_id = ? ORDER BY id DESC LIMIT 1`, q.ID).
@@ -1332,7 +1376,8 @@ func TestSupervisorWithdrawsMootEndedAskAndForbidsChange(t *testing.T) {
 		t.Fatalf("audit row = agent:%q about:%q detail:%q", auditAgent, auditAbout, auditDetail)
 	}
 
-	// A quiet session (> sessionEndedAfter) also counts as ended.
+	// A session idle between 30m and 24h stays forbidden; once >= 24h quiet
+	// (sessionEndedAfter), it counts as ended (Audit 4700.9).
 	ag2 := agentActor(r.ana, "anthropic/claude-code")
 	res2, err := r.s.SessionHook(r.ctx, ag2, []HookEvent{hook("box", "cli-quiet", "SessionStart", nil)})
 	if err != nil {
@@ -1350,39 +1395,38 @@ func TestSupervisorWithdrawsMootEndedAskAndForbidsChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, qQuiet.Ref, "superseded"); !errors.Is(err, ErrForbidden) {
-		t.Fatalf("withdraw before quiet expiry: got %v, want ErrForbidden", err)
+		t.Fatalf("withdraw while working: got %v, want ErrForbidden", err)
 	}
-	r.setClock(r.clockNow().Add(sessionEndedAfter + time.Minute))
+	r.setClock(r.clockNow().Add(sessionIdleAfter + time.Minute))
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, qQuiet.Ref, "superseded while idle"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("withdraw while merely idle (< 24h): got %v, want ErrForbidden", err)
+	}
+	r.setClock(r.clockNow().Add(sessionEndedAfter))
 	got2, err := r.s.WithdrawRequest(r.ctx, supervisor, qQuiet.Ref, "superseded after 24h")
 	if err != nil || got2.State != RequestWithdrawn || got2.Note != "superseded after 24h" {
 		t.Fatalf("withdraw after quiet expiry: %v %+v", err, got2)
 	}
 
-	// Waypoint's own questions are for the person even when they name an ended
-	// session: by the agent that filed one, and by its reserved auto: id.
-	ended := *ag2
-	ended.Session = res2.Session
-	for _, tc := range []struct{ name, agent, tool string }{
-		{"server agent", "waypoint/babysit", ""},
-		{"reserved id", "anthropic/claude-code", "auto:babysit-held:43:1"},
-		{"no session row", "anthropic/claude-code", ""},
-	} {
-		sq, _, err := r.s.CreateRequest(r.ctx, &ended, RequestInput{Kind: RequestQuestion, Project: r.p.Key, Title: "Held: " + tc.name, Questions: choiceQ()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := r.s.db.W.Exec(`UPDATE requests SET agent = ?, tool_use_id = ? WHERE id = ?`, tc.agent, tc.tool, sq.ID); err != nil {
-			t.Fatal(err)
-		}
-		r.setClock(r.clockNow().Add(sessionEndedAfter + time.Minute))
-		if tc.name == "no session row" {
-			// Nothing says the asker ended, so it isn't taken to have.
-			if _, err := r.s.db.W.Exec(`DELETE FROM agent_sessions WHERE id = ?`, res2.Session); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if _, err := r.s.WithdrawRequest(r.ctx, supervisor, sq.Ref, "superseded"); !errors.Is(err, ErrForbidden) {
-			t.Fatalf("withdraw %s: got %v, want ErrForbidden", tc.name, err)
-		}
+	// Missing agent_sessions row must fail closed (ErrForbidden, Audit 4700.13).
+	res3, err := r.s.SessionHook(r.ctx, ag2, []HookEvent{hook("box", "cli-gone", "SessionStart", nil)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	asker3 := *ag2
+	asker3.Session = res3.Session
+	qGone, _, err := r.s.CreateRequest(r.ctx, &asker3, RequestInput{
+		Kind:      RequestQuestion,
+		Project:   r.p.Key,
+		Title:     "Orphaned session ask?",
+		Questions: choiceQ(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.db.W.Exec(`PRAGMA foreign_keys = OFF; DELETE FROM agent_sessions WHERE id = ?; PRAGMA foreign_keys = ON`, res3.Session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.WithdrawRequest(r.ctx, supervisor, qGone.Ref, "session row missing"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("missing session row must fail closed: got %v, want ErrForbidden", err)
 	}
 }

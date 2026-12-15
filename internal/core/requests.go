@@ -1900,7 +1900,7 @@ func (s *Service) DecideRequest(ctx context.Context, actor *Actor, ref string, i
 	in.Decision = strings.ToLower(strings.TrimSpace(in.Decision))
 	if !actor.ActsAsPerson() {
 		if in.Decision == "done" || in.Decision == "dismiss" {
-			r, err := s.withdrawRequest(ctx, actor, ref, in.Note, false)
+			r, err := s.withdrawRequest(ctx, actor, ref, in.Note, withdrawOwnOnly)
 			var perm *PermissionError
 			if errors.Is(err, ErrForbidden) && !errors.As(err, &perm) {
 				return nil, fmt.Errorf("deciding a request is for people, not agents: %w", err)
@@ -2204,10 +2204,21 @@ func (s *Service) SnoozeRequest(ctx context.Context, actor *Actor, ref string, u
 	return s.GetRequest(ctx, actor, strconv.FormatInt(id, 10), 0)
 }
 
+// withdrawScope controls whether withdrawRequest accepts only the asking
+// agent/person (DecideRequest done/dismiss) or also another unrestricted agent
+// withdrawing an ended-session moot question (WithdrawRequest).
+type withdrawScope int
+
+const (
+	withdrawOwnOnly withdrawScope = iota
+	withdrawEndedMootAsk
+)
+
 // canWithdrawEndedAsk reports whether actor (a different agent on the same
 // user's account) may withdraw r as a moot agent-filed question whose asking
 // session has ended (WP-2459). Change, permission, command, action, env-vouch,
-// and server/babysit requests are never withdrawable by another agent.
+// and server/babysit requests are never withdrawable by another agent. Fails
+// closed if the asking session row is missing.
 func (s *Service) canWithdrawEndedAsk(ctx context.Context, t *tx, actor *Actor, r *Request, now int64) (bool, error) {
 	if actor == nil || actor.User == nil || r.userID != actor.ID() {
 		return false, nil
@@ -2233,7 +2244,7 @@ func (s *Service) canWithdrawEndedAsk(ctx context.Context, t *tx, actor *Actor, 
 	var endedAt sql.NullInt64
 	err := t.QueryRowContext(ctx, `SELECT state, last_seen_at, ended_at FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&state, &lastSeen, &endedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil // nothing says the asker ended
+		return false, nil
 	}
 	if err != nil {
 		return false, err
@@ -2242,18 +2253,18 @@ func (s *Service) canWithdrawEndedAsk(ctx context.Context, t *tx, actor *Actor, 
 }
 
 // WithdrawRequest takes back an open request: the agent that asked, or the
-// person it is for, no longer needs the answer. Another authorized agent on
+// person it is for, no longer needs the answer. Another unrestricted agent on
 // the same user's account may also withdraw a moot agent-filed question once
-// its asking session has ended (WP-2459). That needs a reason, which should
-// cite the resolution; only its presence is checked, and the note and the audit
-// log keep it for the person. Change, permission, command, action, env-vouch, and server-filed requests
-// remain forbidden. reason, if given, is kept as the request's note for the
-// person to read (WP-198).
+// its asking session has ended, supplying a non-empty reason (stored on the
+// request note and audited for the person to review, WP-2459); change,
+// permission, command, action, env-vouch, and server-filed requests remain
+// forbidden. reason, if given, is kept as the request's note for the person
+// to read (WP-198).
 func (s *Service) WithdrawRequest(ctx context.Context, actor *Actor, ref, reason string) (*Request, error) {
-	return s.withdrawRequest(ctx, actor, ref, reason, true)
+	return s.withdrawRequest(ctx, actor, ref, reason, withdrawEndedMootAsk)
 }
 
-func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason string, allowEndedOtherAgent bool) (*Request, error) {
+func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason string, scope withdrawScope) (*Request, error) {
 	if err := actor.Need(PermRequestsCreate); err != nil {
 		return nil, err
 	}
@@ -2280,7 +2291,7 @@ func (s *Service) withdrawRequest(ctx context.Context, actor *Actor, ref, reason
 		}
 		if (actor.Restricted() || actor.AgentName() != "") && r.Agent != actor.AgentName() {
 			ok := false
-			if allowEndedOtherAgent {
+			if scope == withdrawEndedMootAsk {
 				ok, err = s.canWithdrawEndedAsk(ctx, t, actor, r, now)
 				if err != nil {
 					return err

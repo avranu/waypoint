@@ -34,6 +34,8 @@ func TestSummaryAsks(t *testing.T) {
 		{"no changes, then an ask", "No changes to the plan; still waiting on your approval to merge.", []string{"No changes to the plan; still waiting on your approval to merge."}},
 		{"no new, then an ask", "No new test failures, waiting on your call.", []string{"No new test failures, waiting on your call."}},
 		{"unchanged, then an ask", "Waiting on you: same as before, pick a region.", []string{"same as before, pick a region."}},
+		{"status recaps unchanged", "The items waiting on you are unchanged: the guard is still off, and R-672 is open.\n\n**Waiting on you:** unchanged from earlier.\n\nOpen questions: none.", nil},
+		{"waiting with second-clause nothing", "Still waiting on you to pick a region; nothing else is blocked.", []string{"Still waiting on you to pick a region; nothing else is blocked."}},
 	}
 	for _, c := range cases {
 		got := summaryAsks(c.msg)

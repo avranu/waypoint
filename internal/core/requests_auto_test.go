@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -861,18 +862,34 @@ The WP-2396 worker is still running. The items waiting on you are unchanged: the
 		t.Fatalf("decisionRE ask mentioning open request did not file: got %d open, want 5", got)
 	}
 
-	// Once a request is closed, mentioning it (or a code that never existed)
-	// does not suppress a waiting statement.
+	// New imperative or multi-clause asks that cite an open request as context
+	// must not be suppressed (audit 4700.4).
+	for i, msg := range []string{
+		"Please approve the WP-2400 scope; it depends on " + q1.Code + " staying open.",
+		"Confirm whether the " + q1.Code + " fix also covers WP-99 before I ship.",
+		"Waiting on your approval of the deploy; same blocker as " + q1.Code + ".",
+	} {
+		stopOther("sup-ask-cite-"+strconv.Itoa(i), msg)
+		if got := len(r.requests("open")); got != 6+i {
+			t.Fatalf("%q did not file: got %d open, want %d", msg, got, 6+i)
+		}
+	}
+
+	// Once a request is closed, neither its code nor one that never existed
+	// suppresses a waiting statement (audits 4700.2, 4700.16).
 	if _, err := r.s.DecideRequest(r.ctx, r.ana, q2.Ref, RequestDecision{Decision: "dismiss"}); err != nil {
 		t.Fatal(err)
 	}
-	stopOther("sup-ask-3", "Waiting on your call for R-999.")
-	if got := len(r.requests("open")); got != 5 {
-		t.Fatalf("non-open ref should not suppress: got %d open, want 5", got)
-	}
-	stopOther("sup-ask-4", "Please approve "+q2.Code+".")
-	if got := len(r.requests("open")); got != 6 {
-		t.Fatalf("a closed request's code should not suppress: got %d open, want 6", got)
+	for i, msg := range []string{
+		"Waiting on your call for " + q2.Ref + ".",
+		"Waiting on your call for " + q2.Code + ".",
+		"Please approve " + q2.Code + ".",
+		"Waiting on your call for R-999.",
+	} {
+		stopOther("sup-ask-closed-"+strconv.Itoa(i), msg)
+		if got := len(r.requests("open")); got != 8+i {
+			t.Fatalf("%q was suppressed: got %d open, want %d", msg, got, 8+i)
+		}
 	}
 }
 
@@ -920,6 +937,8 @@ func TestStopFilesAsksThatOnlyCiteARequest(t *testing.T) {
 		{"no project, the code is personal", "Please approve R-1.", nil, "Please approve R-1."},
 		{"new ask citing it", "Please approve the rollout; blocked like R-1.", r.p, "Please approve the rollout; blocked like R-1."},
 		{"new ask after it", "Waiting on your approval of R-1, and of the prod deploy.", r.p, "Waiting on your approval of R-1, and of the prod deploy."},
+		{"single clause citing it", "Waiting on your approval of the prod deploy, blocked like R-1.", r.p, "Waiting on your approval of the prod deploy, blocked like R-1."},
+		{"single clause, see it", "Needs your decision: pick a region (see R-1).", r.p, "Needs your decision: pick a region (see R-1)."},
 		{"new ask in its note", "Please approve R-1 (and pick a region).", r.p, "Please approve R-1 (and pick a region)."},
 		{"a different ask about it", "Confirm R-1 is not needed.", r.p, "Confirm R-1 is not needed."},
 		{"one of two not open", "Please approve R-1 and R-99.", r.p, "Please approve R-1 and R-99."},
