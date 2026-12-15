@@ -695,6 +695,9 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 		if mid.FindingsCount != 2 || len(mid.FiledIssues) != 2 || len(mid.FiledRequests) != 1 {
 			t.Fatalf("parsed counts = findings=%d issues=%d reqs=%d", mid.FindingsCount, len(mid.FiledIssues), len(mid.FiledRequests))
 		}
+		if mid.Report == nil || len(mid.Report.Findings) < 2 {
+			t.Fatalf("mid run report = %+v, want the reviewer's finding and the filed_items one", mid.Report)
+		}
 		if mid.FiledIssues[0].Key != filedTask.Key || mid.FiledIssues[1].Key != commented.Key || mid.Report.Findings[0].FiledKey != filedTask.Key ||
 			mid.Report.Findings[1].CheckID != "filed_items" || !strings.Contains(mid.Report.Findings[1].Evidence, ae.p.Key+"-9999") ||
 			!strings.Contains(mid.Report.Findings[1].Evidence, uncommented.Key) || !strings.Contains(mid.Report.Findings[1].Evidence, humanTask.Key) ||
@@ -810,6 +813,9 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 		}
 		if len(got.FiledIssues) != 1 || got.FiledIssues[0].Key != filed.Key {
 			t.Fatalf("filed issues after a mid-run config save = %+v, want %s", got.FiledIssues, filed.Key)
+		}
+		if got.Report == nil {
+			t.Fatalf("run finished without its report: status %q error %q", got.Status, got.Error)
 		}
 		for _, f := range got.Report.Findings {
 			if f.CheckID == "filed_items" {
@@ -999,8 +1005,9 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 	if adminSchedDone.Report == nil || !strings.Contains(adminSchedDone.Report.Summary, "secret-host-job") || len(adminSchedDone.FiledIssues) != 4 {
 		t.Fatalf("admin should read the server-wide run's report on the run: %+v", adminSchedDone)
 	}
-	if pages, err := ae.s.ListPages(ae.ctx, lateOwner, PageQuery{Project: ae.p.Key, Text: "secret"}); err != nil || len(pages) != 0 {
-		t.Errorf("a project Page holds the server-wide report: pages=%+v err=%v", pages, err)
+	// No page at all, whatever its text: the project had none before the run.
+	if pages, err := ae.s.ListPages(ae.ctx, lateOwner, PageQuery{Project: ae.p.Key}); err != nil || len(pages) != 0 {
+		t.Errorf("the server-wide run left a project Page: pages=%+v err=%v", pages, err)
 	}
 	notices := func(a *Actor) []Notification {
 		t.Helper()
