@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"runtime"
 	"strconv"
 	"strings"
@@ -668,12 +669,6 @@ func (a *cmpAcc) compaction(ev []cmpEvent, from, at, to int, before, after []int
 			model = first.model
 		}
 	}
-	price := burnPriceFor(a.prices, model)
-	write := price.CacheWrite5m
-	if ttl > 300_000 {
-		write = price.CacheWrite1h
-	}
-
 	cold, bucket := false, -1
 	if last != nil && last.ts > 0 && c.ts > 0 {
 		idle := c.ts - c.durMs - last.ts
@@ -707,16 +702,18 @@ func (a *cmpAcc) compaction(ev []cmpEvent, from, at, to int, before, after []int
 		a.rows[placebo].add(cmpFollow(ev, before[len(before)-cmpWindowCalls]-1, at, seen, usd))
 	}
 
-	priceModel := price.Model
-	if priceModel == "" {
-		priceModel = model
-	}
-	mult := longContextMultiplier(priceModel, c.pre)
-	read := float64(c.pre) * price.CacheRead * mult / 1e6
+	// Each estimate below is priced as the call it stands for, by usd like
+	// every real call, so a long-context tier follows that call's own prompt.
+	// The compaction call reads the pre-compaction context (uncached when
+	// the cache died) and writes the analysis and summary.
+	call := cmpEvent{model: model, out: int64(math.Round(float64(summary) * cmpAnalysisFactor))}
 	if cold {
-		read = float64(c.pre) * price.Input * mult / 1e6
+		call.in = c.pre
+	} else {
+		call.cr = c.pre
 	}
-	out := float64(summary) * cmpAnalysisFactor * price.Output * mult / 1e6
+	cu := usd(&call)
+	read, out := cu.In+cu.Read, cu.Out
 	t.ReadUSD += read
 	t.SummaryUSD += out
 	c.usd = read + out
@@ -743,11 +740,19 @@ func (a *cmpAcc) compaction(ev []cmpEvent, from, at, to int, before, after []int
 		t.First.NoRead++
 	}
 	t.RewriteUSD += usd(first).Write
+	// Later reads compaction spared: each later call as it would have been,
+	// still holding the context compaction dropped, less the call as it was.
 	if dropped := held - first.ctx(); dropped > 0 {
-		t.LaterReadsUSD += float64(dropped) * float64(len(after)) * price.CacheRead * mult / 1e6
+		for _, j := range after {
+			was := ev[j]
+			was.cr += dropped
+			t.LaterReadsUSD += usd(&was).total() - usd(&ev[j]).total()
+		}
 	}
+	// The cold restart spared: a call after the cache died rewriting the
+	// whole pre-compaction context.
 	if late {
-		t.ColdStartUSD += float64(c.pre) * write * mult / 1e6
+		t.ColdStartUSD += usd(&cmpEvent{model: model, cw: c.pre}).Write
 	}
 
 	w := cmpFollow(ev, at, to, seen, usd)

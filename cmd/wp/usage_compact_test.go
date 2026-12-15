@@ -554,12 +554,16 @@ func TestCompactHaikuLongContext5x(t *testing.T) {
 	// Expected with 5x long-context multiplier on Haiku 5.5 (in=0.1, out=0.5, cw5=0.125, cr=0.01):
 	// ReadUSD: 120,000 * 0.01 * 5 / 1e6 = 0.006
 	// SummaryUSD: 1,000 * 1.35 * 0.5 * 5 / 1e6 = 0.003375
-	// LaterReadsUSD: dropped (120,000 - 20,000 = 100,000) * 1 call * 0.01 * 5 / 1e6 = 0.005
-	// ColdStartUSD: 120,000 * 0.125 * 5 / 1e6 = 0.075
+	// LaterReadsUSD: the later call as it would have been, still holding the
+	// dropped 100,000 (120,000 - 20,000), has a 120,000 prompt, so 5x on all of
+	// it: (100,000*0.01 + 20,000*0.125 + 100*0.5) * 5 / 1e6 = 0.01775; less the
+	// call as it was, a 20,000 prompt at 1x: (20,000*0.125 + 100*0.5) / 1e6 =
+	// 0.00255. Spared: 0.0152.
+	// ColdStartUSD: the spared rewrite of the 120,000 context, 120,000 * 0.125 * 5 / 1e6 = 0.075
 	for name, tc := range map[string][2]float64{
 		"ReadUSD":       {c.ReadUSD, 0.006},
 		"SummaryUSD":    {c.SummaryUSD, 0.003375},
-		"LaterReadsUSD": {c.LaterReadsUSD, 0.005},
+		"LaterReadsUSD": {c.LaterReadsUSD, 0.0152},
 		"ColdStartUSD":  {c.ColdStartUSD, 0.075},
 	} {
 		if math.Abs(tc[0]-tc[1]) > 1e-9 {

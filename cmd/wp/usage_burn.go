@@ -173,36 +173,63 @@ func burnFallbackByID(id string) burnPrice {
 	return burnPrice{}
 }
 
-// burnGuardPrice is the price the burn tree counts a call at: burn alerts,
-// fan-out budgets and the quota guard all read it. A Claude id that matches
-// no row at all, most likely a model released since the price table was
-// last updated, is counted at the dearest Claude row (assumed=true): a spend
-// guard must not go blind to it. Reports (wp report usage, the server) still
-// leave it unpriced. Other unpriced models (Llama, DeepSeek) stay at zero,
-// since a Claude rate would be far above their real one, and a row that
-// matches with a zero price is honoured as set.
-func burnGuardPrice(table []burnPrice, model string) (p burnPrice, assumed bool) {
+// burnBasis says how burnGuardPrice found a model's price.
+type burnBasis int
+
+const (
+	// burnListed: a price row matched (burnPriceKnown), or nothing did and
+	// the model is not Claude, so it counts at zero.
+	burnListed burnBasis = iota
+	// burnFamily: an unlisted Claude id of a known family (claude-opus-4-1,
+	// claude-3-5-haiku-20241022, claude-opus-6), counted at that family's
+	// dearest row.
+	burnFamily
+	// burnBlind: an unlisted Claude id of no known family, counted at the
+	// dearest Claude row.
+	burnBlind
+)
+
+// burnClaudeFamilies are the Claude families an unlisted id is priced by,
+// dearest first, so an id naming two prices the same every time.
+var burnClaudeFamilies = []string{"fable", "mythos", "opus", "sonnet", "haiku"}
+
+// burnGuardPrice is the price every spend guard counts a call at: the burn
+// tree (burn alerts, fan-out budgets, the quota guard's spend rules) and the
+// quota guard's unusual-model rule. Reports (wp report usage, the server)
+// use burnPriceKnown and leave an unlisted id unpriced; a guard must not go
+// blind to it, so an unlisted Claude id counts at its family's dearest row
+// (an old or new Opus at Opus's rate), else at the dearest Claude row. An
+// unlisted non-Claude id (Llama, DeepSeek) stays at zero, since a Claude
+// rate would be far above its real one, and a row that matches with a zero
+// price is honoured as set.
+func burnGuardPrice(table []burnPrice, model string) (burnPrice, burnBasis) {
 	p, known := burnPriceKnown(table, model)
-	if known || p.Model != "" {
-		return p, false
-	}
 	bare := strings.ToLower(strings.TrimSpace(model))
-	if i := strings.IndexByte(bare, '/'); i >= 0 {
+	if i := strings.LastIndexByte(bare, '/'); i >= 0 {
 		bare = bare[i+1:]
 	}
-	if !strings.HasPrefix(bare, "claude-") {
-		return p, false
+	if known || p.Model != "" || !strings.Contains(bare, "claude-") {
+		return p, burnListed
 	}
-	return burnDearestClaude(table), true
+	for _, f := range burnClaudeFamilies {
+		if strings.Contains(bare, f) {
+			if top := burnDearestClaude(table, f); top.Model != "" {
+				return top, burnFamily
+			}
+		}
+	}
+	return burnDearestClaude(table, ""), burnBlind
 }
 
 // burnDearestClaude is the dearest priced claude-* row of table and the
-// fallbacks: by output, then input, then cache read, so the pick is stable.
-func burnDearestClaude(table []burnPrice) burnPrice {
+// fallbacks whose id names family ("" any): by output, then input, then
+// cache read, so the pick is stable.
+func burnDearestClaude(table []burnPrice, family string) burnPrice {
 	var top burnPrice
 	for _, rows := range [][]burnPrice{table, burnFallbackPrices} {
 		for _, r := range rows {
-			if !strings.HasPrefix(strings.ToLower(r.Model), "claude-") {
+			id := strings.ToLower(r.Model)
+			if !strings.HasPrefix(id, "claude-") || !strings.Contains(id, family) || r.Output <= 0 {
 				continue
 			}
 			if r.Output > top.Output ||
@@ -277,9 +304,9 @@ type burnTree struct {
 	// AgySteps is what each Antigravity step was counted at: agy rewrites a
 	// step's line as its tokens grow, and the last line is the step's cost.
 	AgySteps map[string]burnStep `json:"agy_steps,omitempty"`
-	// Assumed are the Claude ids of no known price, counted at the dearest
-	// Claude row (burnGuardPrice).
-	Assumed map[string]bool `json:"assumed,omitempty"`
+	// Assumed maps each Claude id of no listed price to the row it was
+	// counted at (burnGuardPrice).
+	Assumed map[string]string `json:"assumed_as,omitempty"`
 
 	bounded bool
 	budget  int64
@@ -469,12 +496,12 @@ func (t *burnTree) add(fileID string, a *burnAgent, line []byte, prices []burnPr
 
 // price is burnGuardPrice, noting the models whose price was assumed.
 func (t *burnTree) price(prices []burnPrice, model string) burnPrice {
-	p, assumed := burnGuardPrice(prices, model)
-	if assumed {
+	p, basis := burnGuardPrice(prices, model)
+	if basis != burnListed {
 		if t.Assumed == nil {
-			t.Assumed = map[string]bool{}
+			t.Assumed = map[string]string{}
 		}
-		t.Assumed[model] = true
+		t.Assumed[model] = p.Model
 	}
 	return p
 }
@@ -642,8 +669,8 @@ type burnReport struct {
 	Cost       float64   `json:"cost"`
 	Minutes    float64   `json:"minutes"`
 	PerHour    float64   `json:"per_hour"`
-	// AssumedPrices are the Claude ids of no known price, counted at the
-	// dearest Claude model's price.
+	// AssumedPrices are the Claude ids of no listed price, each with the
+	// row it was counted at ("claude-opus-4-1 as claude-opus-4-8").
 	AssumedPrices []string `json:"assumed_prices,omitempty"`
 }
 
@@ -682,8 +709,8 @@ func (t *burnTree) report(path string) burnReport {
 	})
 	s := t.totals()
 	r.Calls, r.AvgContext, r.Cost, r.Minutes, r.PerHour = s.Calls, s.avgCtx(), s.Cost, s.minutes(), s.perHour()
-	for m := range t.Assumed {
-		r.AssumedPrices = append(r.AssumedPrices, m)
+	for m, as := range t.Assumed {
+		r.AssumedPrices = append(r.AssumedPrices, m+" as "+as)
 	}
 	sort.Strings(r.AssumedPrices)
 	return r
@@ -705,7 +732,7 @@ func (r burnReport) text() string {
 	}
 	fmt.Fprintf(&b, "TOTAL: %d agents, %d calls, avg context %s, $%.2f in %.0f min (%s)", max(len(r.Agents)-1, 0), r.Calls, kTokens(r.AvgContext), r.Cost, r.Minutes, rate)
 	if len(r.AssumedPrices) > 0 {
-		fmt.Fprintf(&b, "\nno price is known for %s: counted at the dearest Claude model's", strings.Join(r.AssumedPrices, ", "))
+		fmt.Fprintf(&b, "\nno price is listed for %s: counted at the dearest row of its family, else of any Claude model", strings.Join(r.AssumedPrices, ", "))
 	}
 	return b.String()
 }
