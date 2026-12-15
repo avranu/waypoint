@@ -1070,6 +1070,12 @@ func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, 
 	if err != nil {
 		return false, "", err
 	}
+	// An audit that ran without its Haiku panel, which the round's reviewer
+	// holds and may still answer with, isn't the round's review yet: the
+	// round waits for the reviewer (planOnPanelHolder), and so does the ship.
+	if live, err := s.panelHolderLive(ctx, roundID, a); err != nil || live {
+		return false, "", err
+	}
 	in := roundIn{State: RoundPending, ShipAudited: true, Audit: a.Status}
 	var todo []CodeAuditFinding
 	if a.Status == AuditDone {

@@ -642,6 +642,25 @@ func (s *Service) ranWithoutPanel(ctx context.Context, a *CodeAudit) (bool, erro
 	return stripped, err
 }
 
+// panelHolderLive reports whether a, a round's own audit, ran without its
+// Haiku panel while the round's Claude reviewer, which held it, is still
+// queued or running: the round waits for that reviewer (planOnPanelHolder),
+// so a ship that reads a's findings doesn't end the round on them
+// (shipAudited, audit 4635.2).
+func (s *Service) panelHolderLive(ctx context.Context, roundID int64, a *CodeAudit) (bool, error) {
+	if a == nil || a.Purpose != AuditReview {
+		return false, nil
+	}
+	if yielded, err := s.ranWithoutPanel(ctx, a); err != nil || !yielded {
+		return false, err
+	}
+	rv, err := s.roundReviewer(ctx, roundID)
+	if err != nil || rv == nil {
+		return false, err
+	}
+	return rv.Status == AuditQueued || rv.Status == AuditRunning, nil
+}
+
 // settleRoundSiblings reads in the finished jobs of the round's other
 // reviewer audits that no one has read in yet, before a claim looks up the
 // round's panel runs. A finished attempt's runs are recorded by settleAudit,
