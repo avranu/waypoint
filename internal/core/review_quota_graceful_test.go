@@ -1029,7 +1029,7 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if gotID != capRoundID || blk != 2 || !strings.Contains(why, "round cap") {
+		if gotID != capRoundID || blk != 2 || !strings.Contains(why, "failsafe cap") {
 			t.Fatalf("branchUnarmedBlock = (%d, %d, %q), want cap round %d with blocking=2", gotID, blk, why, capRoundID)
 		}
 	})
