@@ -101,6 +101,18 @@ func TestTrailingQuestion(t *testing.T) {
 		// A genuine question after or alongside a status recap still files.
 		{"unchanged then question", "The items waiting on you are unchanged. Should I start WP-2400?", "Should I start WP-2400?"},
 		{"unchanged with decision phrase", "The items waiting on you are unchanged, but let me know whether to release v2.", "The items waiting on you are unchanged, but let me know whether to release v2."},
+		{"no new waiting, short", "Build passed. No new items waiting on you.", ""},
+		{"no changes to what waits", "Build passed. No changes to what's waiting on you.", ""},
+		// What only looks like a recap still asks (audits 4700.3, 4709.2).
+		{"no changes, then an ask", "No changes to the plan; still waiting on your approval to merge.", "No changes to the plan; still waiting on your approval to merge."},
+		{"no new, then an ask", "No new test failures, waiting on your call.", "No new test failures, waiting on your call."},
+		{"ask, then nothing else", "Still waiting on you to pick a region; nothing else is blocked.", "Still waiting on you to pick a region; nothing else is blocked."},
+		{"ask, then none of the others", "Still waiting on you to approve the deploy, none of the others matter.", "Still waiting on you to approve the deploy, none of the others matter."},
+		{"none of", "Waiting on you: none of the replicas can go without your approval.", "Waiting on you: none of the replicas can go without your approval."},
+		{"unchanged, then an imperative", "The items waiting on you are unchanged; approve the v2 deploy.", "The items waiting on you are unchanged; approve the v2 deploy."},
+		{"unchanged, but one more", "The items waiting on you are unchanged, but the deploy needs your approval too.", "The items waiting on you are unchanged, but the deploy needs your approval too."},
+		{"head unchanged, then an ask", "Waiting on you: same as before, and waiting on your call for v2.", "Waiting on you: same as before, and waiting on your call for v2."},
+		{"question, then unchanged", "Should I start WP-2400? The items waiting on you are unchanged.", "Should I start WP-2400?"},
 	}
 	for _, c := range cases {
 		got, ok := trailingQuestion(c.msg)

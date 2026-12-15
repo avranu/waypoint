@@ -1357,4 +1357,32 @@ func TestSupervisorWithdrawsMootEndedAskAndForbidsChange(t *testing.T) {
 	if err != nil || got2.State != RequestWithdrawn || got2.Note != "superseded after 24h" {
 		t.Fatalf("withdraw after quiet expiry: %v %+v", err, got2)
 	}
+
+	// Waypoint's own questions are for the person even when they name an ended
+	// session: by the agent that filed one, and by its reserved auto: id.
+	ended := *ag2
+	ended.Session = res2.Session
+	for _, tc := range []struct{ name, agent, tool string }{
+		{"server agent", "waypoint/babysit", ""},
+		{"reserved id", "anthropic/claude-code", "auto:babysit-held:43:1"},
+		{"no session row", "anthropic/claude-code", ""},
+	} {
+		sq, _, err := r.s.CreateRequest(r.ctx, &ended, RequestInput{Kind: RequestQuestion, Project: r.p.Key, Title: "Held: " + tc.name, Questions: choiceQ()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.s.db.W.Exec(`UPDATE requests SET agent = ?, tool_use_id = ? WHERE id = ?`, tc.agent, tc.tool, sq.ID); err != nil {
+			t.Fatal(err)
+		}
+		r.setClock(r.clockNow().Add(sessionEndedAfter + time.Minute))
+		if tc.name == "no session row" {
+			// Nothing says the asker ended, so it isn't taken to have.
+			if _, err := r.s.db.W.Exec(`DELETE FROM agent_sessions WHERE id = ?`, res2.Session); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := r.s.WithdrawRequest(r.ctx, supervisor, sq.Ref, "superseded"); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("withdraw %s: got %v, want ErrForbidden", tc.name, err)
+		}
+	}
 }

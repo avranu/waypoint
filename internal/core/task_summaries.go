@@ -287,7 +287,9 @@ func summaryAsks(msg string) []string {
 		bullet := bulletRE.MatchString(l)
 		item := strings.TrimSpace(bulletRE.ReplaceAllString(l, ""))
 		cleanItem := strings.TrimSpace(strings.ReplaceAll(item, "**", ""))
-		if m := askHeadRE.FindStringSubmatch(cleanItem); m != nil && !isWaitingStatusRecap(cleanItem) {
+		if m := askHeadRE.FindStringSubmatch(cleanItem); m != nil && isStatusRecap(cleanItem) {
+			inSection = false // nothing new is under it
+		} else if m != nil && !notWaitingRE.MatchString(cleanItem) {
 			inSection, blank = true, false
 			if rest := strings.TrimSpace(m[1]); rest != "" {
 				add(rest)
@@ -311,7 +313,7 @@ func summaryAsks(msg string) []string {
 		inSection, blank = false, false
 		for _, sentence := range splitSentences(item) {
 			plain := strings.TrimLeft(strings.TrimSpace(strings.ReplaceAll(sentence, "**", "")), "*_ ")
-			if courtesyRE.MatchString(plain) || isWaitingStatusRecap(plain) {
+			if courtesyRE.MatchString(plain) || notWaitingRE.MatchString(plain) || isStatusRecap(plain) {
 				continue
 			}
 			if decisionRE.MatchString(plain) || needsColonRE.MatchString(plain) || (waitingRE.MatchString(plain) && !strings.HasPrefix(strings.ToLower(plain), "nothing")) {

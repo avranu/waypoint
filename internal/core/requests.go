@@ -2233,7 +2233,7 @@ func (s *Service) canWithdrawEndedAsk(ctx context.Context, t *tx, actor *Actor, 
 	var endedAt sql.NullInt64
 	err := t.QueryRowContext(ctx, `SELECT state, last_seen_at, ended_at FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&state, &lastSeen, &endedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return true, nil
+		return false, nil // nothing says the asker ended
 	}
 	if err != nil {
 		return false, err
@@ -2244,8 +2244,9 @@ func (s *Service) canWithdrawEndedAsk(ctx context.Context, t *tx, actor *Actor, 
 // WithdrawRequest takes back an open request: the agent that asked, or the
 // person it is for, no longer needs the answer. Another authorized agent on
 // the same user's account may also withdraw a moot agent-filed question once
-// its asking session has ended, citing the resolution in reason (WP-2459);
-// change, permission, command, action, env-vouch, and server-filed requests
+// its asking session has ended (WP-2459). That needs a reason, which should
+// cite the resolution; only its presence is checked, and the note and the audit
+// log keep it for the person. Change, permission, command, action, env-vouch, and server-filed requests
 // remain forbidden. reason, if given, is kept as the request's note for the
 // person to read (WP-198).
 func (s *Service) WithdrawRequest(ctx context.Context, actor *Actor, ref, reason string) (*Request, error) {

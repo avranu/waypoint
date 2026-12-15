@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"slices"
 	"strconv"
 	"strings"
@@ -61,7 +60,30 @@ var (
 	// me:R-3) inside a candidate auto-question title, avoiding hyphenated or
 	// path tokens like foo-R-12.
 	autoRequestRefRE = lazyre.New(`(?i)(?:^|[^\p{L}\p{N}_/-])(?:([a-z][a-z0-9]{0,9}|me):)?r-(\d+)\b`)
+
+	// refNoteRE matches what a recap says a request is about, right after its
+	// code (here refMark): "R-1 (the guard)", "R-1: the guard".
+	refNoteRE = lazyre.New(string(refMark) + `[*_\]]*\s*(?:\(([^()]*)\)|(?:[:—–]|-\s)([^,;]*)$)`)
+	// A note that says more than what its request is about.
+	noteMoreRE = lazyre.New(`(?i)\?|\b(?:and|also|plus|but|or|not|then|instead)\b`)
 )
+
+const refMark = '\ue002'
+
+// pointerWords are the words of a sentence that only points at requests:
+// "Still waiting on you: R-1 and R-2 are open", "Please approve R-1".
+var pointerWords = wordSet(`still waiting on for you your yours of to the a all and is are am i m we re it s this that these those both only
+	open pending outstanding unanswered unchanged remain remains same as before now need needs needed please just
+	request requests item items question questions ask asks thing things decision decisions approval call input answer
+	approve confirm decide choose pick reply with`)
+
+func wordSet(words string) map[string]bool {
+	m := map[string]bool{}
+	for _, w := range strings.Fields(words) {
+		m[w] = true
+	}
+	return m
+}
 
 func parsePromptEventData(detail, rawData string) (text string, nonHuman bool) {
 	if rawData != "" && rawData != "{}" {
@@ -170,51 +192,79 @@ func similarTitles(a, b string) bool {
 	return union > 0 && float64(inter)/float64(union) >= 0.6
 }
 
-// reiteratesOpenRequest reports whether title only points at requests that are
-// already open for userID without asking a new question (e.g. "Still waiting
-// on you: R-672 and R-669 are open" or "Please approve WP:R-672"). Explicit
-// questions ending in '?' or decisionRE phrasing ("Should I withdraw R-471?")
-// still file.
-func reiteratesOpenRequest(ctx context.Context, t *tx, userID int64, title string) (bool, error) {
-	if endsWithQuestionMark(title) || decisionRE.MatchString(title) {
-		return false, nil
+// openRefs are the codes of userID's open requests as x's agent writes them
+// (lower case): KEY:R-12, me:R-12, and the bare R-12, which is the session's
+// project's (numbers are per project), or the person's own when the session
+// has no project.
+func openRefs(ctx context.Context, t *tx, userID int64, x *AgentSession) (map[string]bool, error) {
+	rows, err := t.QueryContext(ctx, `SELECT r.number, r.project_id, coalesce(p.key, '') FROM requests r LEFT JOIN projects p ON p.id = r.project_id WHERE r.user_id = ? AND r.state = 'open'`, userID)
+	if err != nil {
+		return nil, err
 	}
-	matches := autoRequestRefRE.FindAllStringSubmatch(title, -1)
-	if len(matches) == 0 {
-		return false, nil
-	}
-	for _, m := range matches {
-		projKey := strings.TrimSpace(m[1])
-		num, err := strconv.Atoi(m[2])
-		if err != nil || num <= 0 {
-			continue
+	defer func() { _ = rows.Close() }()
+	open := map[string]bool{}
+	for rows.Next() {
+		var number int
+		var project sql.NullInt64
+		var key string
+		if err := rows.Scan(&number, &project, &key); err != nil {
+			return nil, err
 		}
-		var one int
-		switch {
-		case strings.EqualFold(projKey, "me"):
-			err = t.QueryRowContext(ctx, `SELECT 1 FROM requests WHERE user_id = ? AND project_id IS NULL AND state = 'open' AND number = ? LIMIT 1`, userID, num).Scan(&one)
-		case projKey != "":
-			err = t.QueryRowContext(ctx, `SELECT 1 FROM requests r JOIN projects p ON p.id = r.project_id WHERE r.user_id = ? AND r.state = 'open' AND r.number = ? AND lower(p.key) = lower(?) LIMIT 1`, userID, num, projKey).Scan(&one)
-		default:
-			err = t.QueryRowContext(ctx, `SELECT 1 FROM requests WHERE user_id = ? AND state = 'open' AND number = ? LIMIT 1`, userID, num).Scan(&one)
-		}
-		if err == nil {
-			return true, nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return false, err
+		open[strings.ToLower(requestRef(key, number))] = true
+		if project == x.projectID {
+			open["r-"+strconv.Itoa(number)] = true
 		}
 	}
-	return false, nil
+	return open, rows.Err()
+}
+
+// onlyPointsAtOpen reports whether text does nothing but point at requests
+// that are open already ("Still waiting on you: R-672 and R-669 are open",
+// "Please approve WP:R-672"). Anything else it says makes it an ask of its
+// own, which files: one request too many can be dismissed, a lost one can't
+// be answered.
+func onlyPointsAtOpen(text string, open map[string]bool) bool {
+	if endsWithQuestionMark(text) || decisionRE.MatchString(text) {
+		return false
+	}
+	refs := autoRequestRefRE.FindAllStringSubmatch(text, -1)
+	if len(refs) == 0 {
+		return false
+	}
+	for _, m := range refs {
+		number, err := strconv.Atoi(m[2])
+		if err != nil {
+			return false
+		}
+		ref := "r-" + strconv.Itoa(number)
+		if m[1] != "" {
+			ref = strings.ToLower(m[1]) + ":" + ref
+		}
+		if !open[ref] {
+			return false
+		}
+	}
+	rest := autoRequestRefRE.ReplaceAllString(text, " "+string(refMark))
+	for _, m := range refNoteRE.FindAllStringSubmatch(rest, -1) {
+		if note := m[1] + m[2]; noteMoreRE.MatchString(note) || clauseAsks(note) {
+			return false
+		}
+	}
+	for _, w := range wordRE.FindAllString(strings.ToLower(refNoteRE.ReplaceAllString(rest, " ")), -1) {
+		if !pointerWords[w] {
+			return false
+		}
+	}
+	return true
 }
 
 // autoFileQuestion files the question msg ends on, unless the turn belongs to
 // a subagent, read-only runner job, or review session, the agent
 // asked something in this turn already (a request of its own, or
-// AskUserQuestion), an earlier Stop of the turn did, the sentence only
-// reiterates already-open requests, or the session has the
+// AskUserQuestion), an earlier Stop of the turn did, or the session has the
 // same question open or decided (or expired) within a day: agents restate what
-// is still open every turn.
+// is still open every turn. An ask that only points at open requests is passed
+// over for the one before it.
 func (s *Service) autoFileQuestion(ctx context.Context, t *tx, actor *Actor, x *AgentSession, ev *HookEvent, at int64) error {
 	msg := ""
 	if ev != nil {
@@ -228,9 +278,14 @@ func (s *Service) autoFileQuestion(ctx context.Context, t *tx, actor *Actor, x *
 	if err != nil || skip {
 		return err
 	}
-	reit, err := reiteratesOpenRequest(ctx, t, actor.ID(), title)
-	if err != nil || reit {
-		return err
+	if autoRequestRefRE.MatchString(msg) {
+		open, err := openRefs(ctx, t, actor.ID(), x)
+		if err != nil {
+			return err
+		}
+		if title, ok = trailingNewQuestion(msg, func(text string) bool { return onlyPointsAtOpen(text, open) }); !ok {
+			return nil
+		}
 	}
 	start, exclusive, err := turnBoundary(ctx, t, x.ID, at)
 	if err != nil {

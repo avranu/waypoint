@@ -821,6 +821,7 @@ func TestStopSkipsStatusOnlyAndOpenRequestReiterations(t *testing.T) {
 	stopOther := func(sid, msg string) {
 		t.Helper()
 		tick(time.Second)
+		r.sessionIn(sid, r.p)
 		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
 			hook("box", sid, "UserPromptSubmit", func(h *HookEvent) { h.Prompt = "status check" }),
 			hook("box", sid, "Stop", func(h *HookEvent) { h.LastMessage = msg }),
@@ -842,6 +843,7 @@ The WP-2396 worker is still running. The items waiting on you are unchanged: the
 		"Please approve " + q2.Code + ".",
 		"Still waiting on you: me:R-1 is open.",
 		"Still waiting on you:\n\n- R-1 (WP-1401 scope)\n- R-2 (guard)",
+		"Still waiting on you:\n\n- R-1: WP-1401 scope. It blocks the release.\n- **R-2** — the guard",
 	} {
 		stopOther("sup-skip-"+string(rune('a'+i)), msg)
 		if got := len(r.requests("open")); got != 3 {
@@ -859,13 +861,87 @@ The WP-2396 worker is still running. The items waiting on you are unchanged: the
 		t.Fatalf("decisionRE ask mentioning open request did not file: got %d open, want 5", got)
 	}
 
-	// Once a request is closed, mentioning a non-open code does not falsely
-	// suppress a waiting statement.
+	// Once a request is closed, mentioning it (or a code that never existed)
+	// does not suppress a waiting statement.
 	if _, err := r.s.DecideRequest(r.ctx, r.ana, q2.Ref, RequestDecision{Decision: "dismiss"}); err != nil {
 		t.Fatal(err)
 	}
 	stopOther("sup-ask-3", "Waiting on your call for R-999.")
 	if got := len(r.requests("open")); got != 5 {
 		t.Fatalf("non-open ref should not suppress: got %d open, want 5", got)
+	}
+	stopOther("sup-ask-4", "Please approve "+q2.Code+".")
+	if got := len(r.requests("open")); got != 6 {
+		t.Fatalf("a closed request's code should not suppress: got %d open, want 6", got)
+	}
+}
+
+// sessionIn starts session sid on box in project p (none when nil).
+func (r *reqEnv) sessionIn(sid string, p *Project) {
+	r.t.Helper()
+	res, err := r.s.SessionHook(r.ctx, agentActor(r.ana, "anthropic/claude-code"), []HookEvent{hook("box", sid, "SessionStart", nil)})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	var project any
+	if p != nil {
+		project = p.ID
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET project_id = ? WHERE id = ?`, project, res.Session); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// A code in an ask drops it only when the ask is nothing but a pointer to a
+// request that is open where the code points: request numbers are per
+// project, so a bare R-1 is the session's project's (the person's own when it
+// has none), and an ask that merely cites an open request is still an ask.
+func TestStopFilesAsksThatOnlyCiteARequest(t *testing.T) {
+	r := newReqEnv(t)
+	other := r.project(r.admin, "Other", "kanban")
+	if err := r.s.SetMember(r.ctx, r.admin, other.Key, "ana", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	open := r.ask(RequestInput{Kind: RequestQuestion, Title: "What should happen to the import?", Questions: choiceQ()})
+	if open.Code != "R-1" {
+		t.Fatalf("seeded %s", open.Ref)
+	}
+	ag := agentActor(r.ana, "anthropic/claude-code")
+	for i, c := range []struct {
+		name, msg string
+		in        *Project
+		want      string // the filed title, "" for none
+	}{
+		{"same project", "Please approve R-1.", r.p, ""},
+		{"same project, another's code", "Please approve " + other.Key + ":R-1.", r.p, "Please approve " + other.Key + ":R-1."},
+		{"another project, only the code", "Please approve R-1.", other, "Please approve R-1."},
+		{"another project's bare code", "Please approve R-1 in the migration branch.", other, "Please approve R-1 in the migration branch."},
+		{"another project, full code", "Please approve " + open.Ref + ".", other, ""},
+		{"no project, the code is personal", "Please approve R-1.", nil, "Please approve R-1."},
+		{"new ask citing it", "Please approve the rollout; blocked like R-1.", r.p, "Please approve the rollout; blocked like R-1."},
+		{"new ask after it", "Waiting on your approval of R-1, and of the prod deploy.", r.p, "Waiting on your approval of R-1, and of the prod deploy."},
+		{"new ask in its note", "Please approve R-1 (and pick a region).", r.p, "Please approve R-1 (and pick a region)."},
+		{"a different ask about it", "Confirm R-1 is not needed.", r.p, "Confirm R-1 is not needed."},
+		{"one of two not open", "Please approve R-1 and R-99.", r.p, "Please approve R-1 and R-99."},
+		{"another item of the list", "Still waiting on you:\n\n- R-1 (the import)\n- the DNS change for prod", r.p, "Still waiting on you: the DNS change for prod"},
+		{"a question before the recap", "Should I deploy v2 tonight?\n\nStill waiting on you: R-1 is open.", r.p, "Should I deploy v2 tonight?"},
+		{"a question in the recap's paragraph", "Should I deploy v3 tonight? Still waiting on you: R-1 is open.", r.p, "Should I deploy v3 tonight?"},
+	} {
+		r.setClock(r.clockNow().Add(time.Second))
+		sid := "cite-" + string(rune('a'+i))
+		r.sessionIn(sid, c.in)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", sid, "UserPromptSubmit", func(h *HookEvent) { h.Prompt = "go on" }),
+			hook("box", sid, "Stop", func(h *HookEvent) { h.LastMessage = c.msg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var got string
+		if err := r.s.db.R.QueryRow(`SELECT coalesce(max(q.title), '') FROM requests q JOIN agent_sessions x ON x.id = q.session_id WHERE x.cli_id = ?`, sid).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != c.want {
+			t.Errorf("%s: %q filed %q, want %q", c.name, c.msg, got, c.want)
+		}
 	}
 }
