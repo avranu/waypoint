@@ -7,10 +7,10 @@ import (
 	"time"
 )
 
-// WP-2404: a PR diff containing only binary files or pure file-mode changes
-// carries zero reviewable code lines and is deterministically skipped without
-// calling any LLM, while real hunks/deletions/new files are still reviewed.
-func TestReviewPRSkipsTrivialBinaryAndModeOnlyDiffs(t *testing.T) {
+// WP-2404: a PR that changes only binary files is skipped without calling any
+// LLM. Code is reviewed, and so is a change of mode alone: it can make a file
+// executable (audit 4639.5).
+func TestReviewPRSkipsBinaryOnlyDiffs(t *testing.T) {
 	binaryDiff := "diff --git a/assets/logo.png b/assets/logo.png\nindex 1111111..2222222 100644\nBinary files a/assets/logo.png and b/assets/logo.png differ\n"
 	modeOnlyDiff := "diff --git a/scripts/run.sh b/scripts/run.sh\nold mode 100644\nnew mode 100755\n"
 	mixedDiff := binaryDiff + "\n" + sampleDiff
@@ -20,8 +20,8 @@ func TestReviewPRSkipsTrivialBinaryAndModeOnlyDiffs(t *testing.T) {
 		wantSkip bool
 	}{
 		"binary only":   {binaryDiff, true},
-		"mode only":     {modeOnlyDiff, true},
-		"binary + mode": {binaryDiff + "\n" + modeOnlyDiff, true},
+		"mode only":     {modeOnlyDiff, false},
+		"binary + mode": {binaryDiff + "\n" + modeOnlyDiff, false},
 		"binary + code": {mixedDiff, false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -44,7 +44,7 @@ func TestReviewPRSkipsTrivialBinaryAndModeOnlyDiffs(t *testing.T) {
 				}
 			} else {
 				if got[0].Status != "done" || len(pe.llm.calls) == 0 {
-					t.Errorf("code diff was not reviewed: %+v calls=%d", got[0], len(pe.llm.calls))
+					t.Errorf("reviewable diff was not reviewed: %+v calls=%d", got[0], len(pe.llm.calls))
 				}
 			}
 		})
