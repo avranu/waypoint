@@ -391,6 +391,32 @@ func TestAuditScoutMergeAccumulationAndReuseGates(t *testing.T) {
 		t.Fatalf("zero-agent partial retry overwrote earlier telemetry: %+v", kept)
 	}
 
+	// Audit 4645.1: a fresh retry that spent agents but failed, or finished
+	// with no good slice, keeps the earlier good bundle's identity and counts
+	// (so a later attempt can still reuse it) while adding its spend.
+	for _, bad := range []*AuditScoutTelemetry{
+		{BundleID: "b4", Status: "failed", AgentsRan: 3, InputTokens: 100, CostUSD: 0.01, DurationMS: 1000},
+		{BundleID: "b5", Status: "partial", AgentsRan: 3, SlicesOK: 0, InputTokens: 100, CostUSD: 0.01, DurationMS: 1000},
+		{BundleID: "b6", Status: "done", AgentsRan: 3, SlicesOK: 0, InputTokens: 100, CostUSD: 0.01, DurationMS: 1000},
+	} {
+		got := mergeScoutTelemetry(prev, bad)
+		if got.BundleID != "b1" || got.Status != "done" || got.SlicesOK != 4 {
+			t.Fatalf("%s retry replaced the earlier good bundle: %+v", bad.BundleID, got)
+		}
+		if got.AgentsRan != 8 || got.InputTokens != 1100 || got.CostUSD < 0.0299 || got.DurationMS != 13000 {
+			t.Fatalf("%s retry's spend not accumulated: %+v", bad.BundleID, got)
+		}
+		cfg := auditScoutFor(&CodeAudit{Purpose: AuditReview, Scout: got}, AgentModel{CLI: "claude", Model: "sonnet"})
+		if cfg == nil || cfg.ReuseBundleID != "b1" {
+			t.Fatalf("%s retry hid the good bundle from reuse: %+v", bad.BundleID, cfg)
+		}
+	}
+	// With no reusable earlier bundle, the fresh run's identity still wins.
+	failedPrev := &AuditScoutTelemetry{BundleID: "f1", Status: "failed", AgentsRan: 2}
+	if got := mergeScoutTelemetry(failedPrev, fresh); got.BundleID != "b2" || got.AgentsRan != 8 {
+		t.Fatalf("fresh run after a failed one: %+v", got)
+	}
+
 	// Failed or 0-ok-slice bundles must not set ReuseBundleID.
 	for _, sc := range []*AuditScoutTelemetry{
 		{BundleID: "fail1", Status: "failed", SlicesOK: 0},

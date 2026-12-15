@@ -91,7 +91,7 @@ func auditScoutFor(a *CodeAudit, m AgentModel) *AuditScout {
 		Instructions:   clipText(strings.TrimSpace(a.Instructions), 1200),
 		Focus:          slices.Clone(a.Focus),
 	}
-	if a.Scout != nil && a.Scout.BundleID != "" && (a.Scout.Status == "done" || a.Scout.Status == "partial") && a.Scout.SlicesOK > 0 {
+	if a.Scout.reusable() {
 		sc.ReuseBundleID = a.Scout.BundleID
 	}
 	var ctxText string
@@ -104,6 +104,12 @@ func auditScoutFor(a *CodeAudit, m AgentModel) *AuditScout {
 		sc.Context = clipText(ctxText, 4000)
 	}
 	return sc
+}
+
+// reusable reports whether t names a scout bundle worth handing to a later
+// attempt: one that finished (done or partial) with at least one good slice.
+func (t *AuditScoutTelemetry) reusable() bool {
+	return t != nil && t.BundleID != "" && (t.Status == "done" || t.Status == "partial") && t.SlicesOK > 0
 }
 
 func isCheapAuditReviewer(m AgentModel) bool {
@@ -190,39 +196,46 @@ func scoutTelemetryOf(result map[string]any) *AuditScoutTelemetry {
 // mergeScoutTelemetry preserves earlier attempt scout telemetry when a later
 // fallback or retry attempt runs without scout, reuses an earlier bundle, or
 // skips scout after an earlier attempt already paid for one. When a retry on
-// another runner executes a fresh scout, it keeps the fresh run's bundle and
-// verdicts while accumulating prior agents, tokens, spend, and duration so no
-// earlier scout spend is lost (WP-2400).
+// another runner executes a fresh scout, the record keeps the better of the two
+// bundles (the fresh one, unless it failed or has no good slice while the
+// earlier one is reusable) and accumulates the other run's agents, tokens,
+// spend and duration so no scout spend is lost and a failed retry can't hide a
+// good bundle from later attempts (WP-2400, Audits 4610.3 and 4645.1).
 func mergeScoutTelemetry(prev, cur *AuditScoutTelemetry) *AuditScoutTelemetry {
 	if cur == nil {
 		return prev
 	}
-	if prev != nil {
-		if cur.Reused {
-			return prev
-		}
-		// A later attempt that ran no scout agents (skipped, failed or an empty
-		// partial) must not zero out what an earlier attempt already spent.
-		if prev.AgentsRan > 0 && cur.AgentsRan == 0 {
-			return prev
-		}
-		if prev.AgentsRan > 0 && cur.AgentsRan > 0 {
-			merged := *cur
-			merged.Models = slices.Clone(cur.Models)
-			merged.AgentsRan += prev.AgentsRan
-			merged.InputTokens += prev.InputTokens
-			merged.OutputTokens += prev.OutputTokens
-			merged.CacheReadTokens += prev.CacheReadTokens
-			merged.CostUSD += prev.CostUSD
-			merged.BudgetEstimateUSD += prev.BudgetEstimateUSD
-			merged.DurationMS += prev.DurationMS
-			merged.Estimated = merged.Estimated || prev.Estimated
-			merged.Unpriced = merged.Unpriced || prev.Unpriced
-			merged.Unmeasured = merged.Unmeasured || prev.Unmeasured
-			return &merged
-		}
+	if prev == nil {
+		return cur
 	}
-	return cur
+	if cur.Reused {
+		return prev
+	}
+	// A later attempt that ran no scout agents (skipped, failed or an empty
+	// partial) must not zero out what an earlier attempt already spent.
+	if prev.AgentsRan > 0 && cur.AgentsRan == 0 {
+		return prev
+	}
+	base, extra := cur, prev
+	if prev.reusable() && !cur.reusable() {
+		base, extra = prev, cur
+	}
+	if extra.AgentsRan == 0 {
+		return base
+	}
+	merged := *base
+	merged.Models = slices.Clone(base.Models)
+	merged.AgentsRan += extra.AgentsRan
+	merged.InputTokens += extra.InputTokens
+	merged.OutputTokens += extra.OutputTokens
+	merged.CacheReadTokens += extra.CacheReadTokens
+	merged.CostUSD += extra.CostUSD
+	merged.BudgetEstimateUSD += extra.BudgetEstimateUSD
+	merged.DurationMS += extra.DurationMS
+	merged.Estimated = merged.Estimated || extra.Estimated
+	merged.Unpriced = merged.Unpriced || extra.Unpriced
+	merged.Unmeasured = merged.Unmeasured || extra.Unmeasured
+	return &merged
 }
 
 func scoutJSON(t *AuditScoutTelemetry) string {
