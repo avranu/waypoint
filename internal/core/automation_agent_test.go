@@ -512,7 +512,7 @@ func TestWeeklyReviewIntoAPullRequest(t *testing.T) {
 
 	claim := ae.take()
 	in := agentJobOf(t, claim)
-	if in.CLI != "opencode" || in.Model != "opencode/muse-spark-1.3-contributor-free" || in.Permission != AgentEdit || in.Branch != "review/2026-10-06" || !in.Push ||
+	if in.CLI != "opencode" || in.Model != "openllms/free" || in.Permission != AgentEdit || in.Branch != "review/2026-10-06" || !in.Push ||
 		!strings.Contains(in.Prompt, "careful senior engineer") {
 		t.Fatalf("review job = %+v", in)
 	}
@@ -532,7 +532,7 @@ func TestWeeklyReviewIntoAPullRequest(t *testing.T) {
 	}
 	fixClaim := ae.take()
 	fin := agentJobOf(t, fixClaim)
-	if fin.Permission != AgentEditRun || fin.Base != "review/2026-10-06" || fin.Branch != "review/2026-10-06" || !fin.Push || fin.Model != "opencode/muse-spark-1.3-contributor-free" ||
+	if fin.Permission != AgentEditRun || fin.Base != "review/2026-10-06" || fin.Branch != "review/2026-10-06" || !fin.Push || fin.Model != "openllms/free" ||
 		!strings.Contains(fin.Prompt, "unexpected token") || !slices.Contains(fin.ProtectPaths, ".forgejo/**") {
 		t.Fatalf("fix job = %+v", fin)
 	}

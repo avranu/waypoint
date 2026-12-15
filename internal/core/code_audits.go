@@ -438,6 +438,9 @@ func parseAuditModel(v string) (AgentModel, error) {
 			return m, invalid("say which CLI runs %q: cli/model, with cli one of %s (or gateway/audit: the gateway's own agent)", v, strings.Join(runnerCLIs, ", "))
 		}
 	}
+	if m.CLI == "opencode" && strings.HasPrefix(strings.ToLower(m.Model), "opencode/") {
+		return m, invalid("direct OpenCode Zen model %q isn't allowed; route through gateway/audit or openllms/<model> instead", m.Model)
+	}
 	if m.Model != "" && !modelRE.MatchString(m.Model) {
 		return m, invalid("model %q isn't allowed", m.Model)
 	}

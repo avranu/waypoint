@@ -24,7 +24,7 @@ func TestLiveConfinement(t *testing.T) {
 	if want == "" {
 		t.Skip("set WP_LIVE_CONFINE=claude,opencode to run against the real CLIs")
 	}
-	model := map[string]string{"claude": "haiku", "opencode": "opencode/beam-free", "codex": "", "cursor": "grok-4.7-medium"}
+	model := map[string]string{"claude": "haiku", "opencode": "openllms/free", "codex": "", "cursor": "grok-4.7-medium"}
 	for _, cli := range strings.Split(want, ",") {
 		t.Run(cli, func(t *testing.T) {
 			root := t.TempDir()

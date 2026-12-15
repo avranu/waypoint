@@ -239,6 +239,9 @@ func cmdScoutRun(c *cli, args []string) error {
 	if err := checkScoutConfinement(allModels, confine); err != nil {
 		return err
 	}
+	if err := checkScoutOpenLLMs(allModels); err != nil {
+		return err
+	}
 
 	if p := c.activePause(); p != nil {
 		msg := "sessions are paused"
@@ -701,6 +704,24 @@ func checkScoutConfinement(models []scout.ModelSpec, confine bool) error {
 	return nil
 }
 
+func checkScoutOpenLLMs(models []scout.ModelSpec) error {
+	checkedOpenLLMs := false
+	for _, m := range models {
+		if scout.IsDirectOpenCodeZen(m) {
+			return scout.CheckCheapModel(m)
+		}
+		if !checkedOpenLLMs {
+			if _, ok := scout.OpenLLMsModelID(m); ok {
+				if _, err := resolveOpenLLMsConfig(); err != nil {
+					return fmt.Errorf("model %q requires OpenLLMs configuration: %w", m.Canonical(), err)
+				}
+				checkedOpenLLMs = true
+			}
+		}
+	}
+	return nil
+}
+
 // cliScoutRunner executes scout WorkerRequests using Waypoint's existing
 // read-only CLI drivers from runner_drivers.go.
 type cliScoutRunner struct {
@@ -720,6 +741,9 @@ func newCLIScoutRunner(c *cli, confine bool) *cliScoutRunner {
 }
 
 func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scout.WorkerResponse, error) {
+	if scout.IsDirectOpenCodeZen(req.Model) {
+		return scout.WorkerResponse{NotStarted: true}, scout.CheckCheapModel(req.Model)
+	}
 	bin, ok := cliBinaries[req.Model.CLI]
 	if !ok {
 		return scout.WorkerResponse{NotStarted: true}, fmt.Errorf("unknown scout CLI %q", req.Model.CLI)
@@ -761,7 +785,7 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 	case "claude":
 		drv, err = claudeDriver(job, job.Prompt, req.WorkDir)
 	case "opencode":
-		drv = r.proc.opencodeDriver(ctx, job, job.Prompt, binPath, req.WorkDir)
+		drv, err = r.proc.opencodeDriver(ctx, job, job.Prompt, binPath, req.WorkDir)
 	case "antigravity":
 		drv, err = antigravityDriver(job, job.Prompt, req.WorkDir)
 	case "codex":
@@ -902,7 +926,7 @@ func scoutUsageFromTokens(tokens tokenUse, model string, prices []burnPrice) sco
 	}
 	if u.CostUSD == 0 {
 		low := strings.ToLower(strings.TrimSpace(model))
-		if strings.HasSuffix(low, "-free") || strings.HasSuffix(low, ":free") {
+		if strings.HasSuffix(low, "-free") || strings.HasSuffix(low, ":free") || strings.HasSuffix(low, "/free") {
 			return u
 		}
 		if u.Input == 0 && u.Output == 0 && u.CacheRead == 0 {
