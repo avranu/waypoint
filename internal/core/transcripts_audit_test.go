@@ -448,3 +448,28 @@ func TestTranscriptStatusKeepsDroppedFiles(t *testing.T) {
 		t.Errorf("after an empty list: %+v %v", ms, err)
 	}
 }
+
+// Two reports of one machine name (one machine under two users) merge their
+// dropped files newest last and within the bound, as one report's are.
+func TestMergeDroppedFilesKeepsOrderAndBound(t *testing.T) {
+	var a, b []TranscriptDroppedFile
+	for i := range MaxTranscriptDroppedFiles {
+		a = append(a, TranscriptDroppedFile{Path: "a", At: int64(2 * i)})
+		b = append(b, TranscriptDroppedFile{Path: "b", At: int64(2*i + 1)})
+	}
+	got := mergeDroppedFiles(a, b)
+	if len(got) != MaxTranscriptDroppedFiles {
+		t.Fatalf("kept %d", len(got))
+	}
+	for i := 1; i < len(got); i++ {
+		if got[i].At < got[i-1].At {
+			t.Fatalf("not newest last at %d: %+v", i, got)
+		}
+	}
+	if last := got[len(got)-1]; last.Path != "b" || last.At != int64(2*MaxTranscriptDroppedFiles-1) {
+		t.Errorf("newest: %+v", last)
+	}
+	if len(a) != MaxTranscriptDroppedFiles || a[1].Path != "a" {
+		t.Error("merge changed its input")
+	}
+}

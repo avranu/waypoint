@@ -642,7 +642,7 @@ func (s *Service) usageMachines(ctx context.Context, sc *usageScope) ([]UsageMac
 				for k, v := range m.Transcripts.Dropped {
 					o.Transcripts.Dropped[k] += v
 				}
-				o.Transcripts.DroppedFiles = append(o.Transcripts.DroppedFiles, m.Transcripts.DroppedFiles...)
+				o.Transcripts.DroppedFiles = mergeDroppedFiles(o.Transcripts.DroppedFiles, m.Transcripts.DroppedFiles)
 				if t := m.Transcripts.LastPieceAt; t != nil && (o.Transcripts.LastPieceAt == nil || t.After(*o.Transcripts.LastPieceAt)) {
 					o.Transcripts.LastPieceAt = t
 				}
@@ -1096,4 +1096,20 @@ func sumKnown(a, b *int64) *int64 {
 	}
 	n := *a + *b
 	return &n
+}
+
+// mergeDroppedFiles joins the dropped-file lists of two reports of one machine
+// name, keeping their contract: newest last, at most MaxTranscriptDroppedFiles.
+func mergeDroppedFiles(a, b []TranscriptDroppedFile) []TranscriptDroppedFile {
+	out := append(append([]TranscriptDroppedFile(nil), a...), b...)
+	slices.SortStableFunc(out, func(x, y TranscriptDroppedFile) int {
+		switch {
+		case x.At < y.At:
+			return -1
+		case x.At > y.At:
+			return 1
+		}
+		return 0
+	})
+	return out[max(len(out)-MaxTranscriptDroppedFiles, 0):]
 }
