@@ -32,7 +32,7 @@ type reviewerTrust struct {
 }
 
 // runnerAliases are the short names the claude CLI takes for a seeded model.
-var runnerAliases = map[string]string{"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5", "fable": "claude-fable-5-2"}
+var runnerAliases = map[string]string{"haiku": "claude-haiku-5-5", "sonnet": "claude-sonnet-5-5", "opus": "claude-opus-5-5"}
 
 // runnerModel is the model in a runner entry's name ("claude sonnet
 // (runner)", runnerEntryName); any other name is already the model.
@@ -83,12 +83,6 @@ func (s *Service) reviewerTrust(ctx context.Context) (reviewerTrust, error) {
 	seeds := s.trustSeeds
 	if seeds == nil {
 		seeds = trustedReviewerSeeds
-		// During the temporary Fable escalation window (WP-2405), seed
-		// claude-fable-5 as a trusted reviewer so its medium/low findings do
-		// not get treated as an untrusted fast model; reverts automatically on expiry.
-		if _, active := s.tempFableWindowActive(); active {
-			seeds = append(append([]string(nil), seeds...), "claude-fable-5")
-		}
 	}
 	return s.reviewerTrustWith(ctx, seeds, trustFloor)
 }

@@ -17,17 +17,15 @@ import (
 
 // guardPolicyCopy is the server's GuardPolicy.
 type guardPolicyCopy struct {
-	ChurnUSD          float64           `json:"churn_usd"`
-	SessionUSD        float64           `json:"session_usd"`
-	Hours             float64           `json:"hours"`
-	IdleHours         float64           `json:"idle_hours"`
-	ModelUSD          float64           `json:"model_usd"`
-	Models            []string          `json:"models,omitempty"`
-	TempAllowedModels []string          `json:"temp_allowed_models,omitempty"`
-	TempAllowedUntil  *time.Time        `json:"temp_allowed_until,omitempty"`
-	BurstUSD          float64           `json:"burst_usd"`
-	Pace              bool              `json:"pace"`
-	From              map[string]string `json:"from,omitempty"`
+	ChurnUSD   float64           `json:"churn_usd"`
+	SessionUSD float64           `json:"session_usd"`
+	Hours      float64           `json:"hours"`
+	IdleHours  float64           `json:"idle_hours"`
+	ModelUSD   float64           `json:"model_usd"`
+	Models     []string          `json:"models,omitempty"`
+	BurstUSD   float64           `json:"burst_usd"`
+	Pace       bool              `json:"pace"`
+	From       map[string]string `json:"from,omitempty"`
 }
 
 // guardDefaults is the policy before the server has sent one: the server's
@@ -119,11 +117,6 @@ type guardLocal struct {
 	// the guard as it is now no longer calls for it (stopStands).
 	Stopped   string `json:"stopped,omitempty"`
 	StopModel string `json:"stop_model,omitempty"` // the model a model stop was for
-	// RunnerJob and EscalatedModel record the session's own runner/escalation
-	// markers so stopStands re-checks the stopped session rather than the
-	// checking process's environment (WP-2405).
-	RunnerJob      bool   `json:"runner_job,omitempty"`
-	EscalatedModel string `json:"escalated_model,omitempty"`
 	// Person: a person typed the session's last prompt (into an autopilot
 	// session they attached to, say), so it is theirs: only the idle rule
 	// applies until automation prompts it again.
@@ -166,24 +159,30 @@ func guardProgress(in *hookEventInput) bool {
 	return false
 }
 
-// escalatedModelEnv carries the model Waypoint temporarily escalated a complex
-// runner job to (WP-2405), set only by runnerProc.execAgent when the server
-// attached EscalatedReason to the job.
+// escalatedModelEnv names the model Waypoint raised a runner job to (WP-2405).
+// The runner sets it for such a job only, and no agent may (guardMarkers).
 const escalatedModelEnv = "WAYPOINT_ESCALATED_MODEL"
+
+// escalatedModel is the model Waypoint raised this runner job to, or "".
+func escalatedModel() string {
+	if !inRunnerJob() {
+		return ""
+	}
+	return os.Getenv(escalatedModelEnv)
+}
 
 // guardLook is what the burn hook knows at a tool call.
 type guardLook struct {
-	now            time.Time
-	cost           float64
-	auto           bool
-	runnerJob      bool
-	escalatedModel string
-	model          string
-	progress       bool
-	policy         *guardPolicyCopy
-	hold           *guardHoldCopy
-	prices         []burnPrice
-	task           string
+	now      time.Time
+	cost     float64
+	auto     bool
+	model    string
+	raised   string // the model Waypoint raised this job to (escalatedModel)
+	progress bool
+	policy   *guardPolicyCopy
+	hold     *guardHoldCopy
+	prices   []burnPrice
+	task     string
 }
 
 // guardRuleText says where a line came from.
@@ -212,12 +211,11 @@ func (g *guardLocal) decide(l guardLook) (text, stop string, trip *guardTrip) {
 	delta := max(0, l.cost-g.LastCost)
 	g.LastCost = l.cost
 	if g.Stopped != "" {
-		if g.stopStandsFor(l.policy, l.hold, l.now, l.cost, l.runnerJob, l.escalatedModel) {
+		if g.stopStands(l.policy, l.hold, l.now, l.cost) {
 			return "", "Quota guard: this session was stopped (" + g.Stopped + ") and stays stopped." + guardStopTail, nil
 		}
 		g.Stopped, g.StopModel = "", ""
 	}
-	g.RunnerJob, g.EscalatedModel = l.runnerJob, l.escalatedModel
 	if !l.auto || g.Person {
 		return g.idle(l)
 	}
@@ -253,7 +251,7 @@ func (g *guardLocal) decide(l guardLook) (text, stop string, trip *guardTrip) {
 				h, p.Hours, guardFrom(p, "hours"), l.handOff(), 1.5*p.Hours),
 			fmt.Sprintf("Quota guard stopped this session: automation drove it for %.0f hours, 1.5 times the %.0f-hour line (%s).", h, p.Hours, guardFrom(p, "hours"))})
 	}
-	if guardUnusualModel(l.model, p.Models, l.prices) && !guardTempModelAllowed(l.model, l.now, l.runnerJob, l.escalatedModel, p) {
+	if guardUnusualModel(l.model, p.Models, l.prices) && !guardRaisedModel(l.model, l.raised) {
 		g.ModelCost += delta
 	}
 	if p.ModelUSD > 0 && g.ModelCost > 0 {
@@ -302,10 +300,6 @@ func (g *guardLocal) decide(l guardLook) (text, stop string, trip *guardTrip) {
 // who turned the guard off, lifted the hold, or raised or turned off the
 // rule's line has let the session go on.
 func (g *guardLocal) stopStands(p *guardPolicyCopy, hold *guardHoldCopy, now time.Time, cost float64) bool {
-	return g.stopStandsFor(p, hold, now, cost, g.RunnerJob, g.EscalatedModel)
-}
-
-func (g *guardLocal) stopStandsFor(p *guardPolicyCopy, hold *guardHoldCopy, now time.Time, cost float64, runnerJob bool, escalatedModel string) bool {
 	if p == nil || g.Stopped == "" {
 		return false
 	}
@@ -317,7 +311,7 @@ func (g *guardLocal) stopStandsFor(p *guardPolicyCopy, hold *guardHoldCopy, now 
 	case "hours":
 		return p.Hours > 0 && now.Sub(g.AutoAt).Hours() >= 1.5*p.Hours
 	case "model":
-		return p.ModelUSD > 0 && g.ModelCost >= 3*p.ModelUSD && !slices.Contains(p.Models, g.StopModel) && !guardTempModelAllowed(g.StopModel, now, runnerJob, escalatedModel, p)
+		return p.ModelUSD > 0 && g.ModelCost >= 3*p.ModelUSD && !slices.Contains(p.Models, g.StopModel)
 	case "hold":
 		return hold != nil
 	case "idle":
@@ -375,33 +369,10 @@ func guardUnusualModel(model string, usual []string, prices []burnPrice) bool {
 	return known && p.Output > top
 }
 
-// guardModelMatchesAllowed reports whether model is exactly allowed or a
-// dated/context variant of it (e.g. "claude-fable-5-2-20261201" or
-// "claude-fable-5-2[1m]"), never a shorter prefix like "claude" or "claude-fable".
-func guardModelMatchesAllowed(model, allowed string) bool {
-	if model == "" || allowed == "" {
-		return false
-	}
-	return model == allowed || strings.HasPrefix(model, allowed+"-") || strings.HasPrefix(model, allowed+"[")
-}
-
-// guardTempModelAllowed reports whether model is authorized for a Waypoint-
-// escalated runner job under a time-bounded temporary escalation window
-// (WP-2405). Non-runner sessions, manual (non-escalated) runner jobs, unrelated
-// models, shorter prefixes, and expired windows all return false.
-func guardTempModelAllowed(model string, now time.Time, runnerJob bool, escalatedModel string, p *guardPolicyCopy) bool {
-	if !runnerJob || escalatedModel == "" || model == "" || p == nil || p.TempAllowedUntil == nil || !now.Before(*p.TempAllowedUntil) {
-		return false
-	}
-	if !guardModelMatchesAllowed(model, escalatedModel) {
-		return false
-	}
-	for _, a := range p.TempAllowedModels {
-		if guardModelMatchesAllowed(model, a) {
-			return true
-		}
-	}
-	return false
+// guardRaisedModel: model is the one Waypoint raised the job to, with or
+// without Claude Code's context suffix ("[1m]").
+func guardRaisedModel(model, raised string) bool {
+	return raised != "" && (model == raised || strings.HasPrefix(model, raised+"["))
 }
 
 // maxGuardCrons bounds the per-session scheduled-prompt list in burn state
@@ -520,7 +491,7 @@ func (c *cli) guardBurn(in *hookEventInput, st *burnState, prices []burnPrice) (
 	if len(keys) > 0 {
 		task = keys[0]
 	}
-	text, stop, trip := st.Guard.decide(guardLook{now: now, cost: t.Cost, auto: auto, runnerJob: inRunnerJob(), escalatedModel: os.Getenv(escalatedModelEnv), model: model, progress: guardProgress(in),
+	text, stop, trip := st.Guard.decide(guardLook{now: now, cost: t.Cost, auto: auto, model: model, raised: escalatedModel(), progress: guardProgress(in),
 		policy: policy, hold: hold, prices: prices, task: task})
 	if trip != nil {
 		trip.Session = in.SessionID

@@ -5,114 +5,49 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
-
-	"git.jmann.me/claude/waypoint/internal/core"
 )
 
-func TestGuardTempFableRunnerExemptionAndAutoRevert(t *testing.T) {
-	expiry := time.Date(2027, 1, 14, 18, 0, 0, 0, time.UTC)
-	active := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
-
-	// Cross-boundary JSON round-trip: server core.GuardPolicy -> CLI guardPolicyCopy (4613.24).
-	srvPol := core.GuardPolicy{
-		ChurnUSD:          20,
-		SessionUSD:        60,
-		Hours:             12,
-		IdleHours:         8,
-		ModelUSD:          3,
-		Models:            []string{"claude-sonnet-5-5"},
-		TempAllowedModels: []string{"claude-fable-5-2"},
-		TempAllowedUntil:  &expiry,
-		BurstUSD:          60,
-		Pace:              true,
-	}
-	rawPol, err := json.Marshal(srvPol)
-	if err != nil {
-		t.Fatal(err)
-	}
-	policy := func() *guardPolicyCopy {
-		var p guardPolicyCopy
-		if err := json.Unmarshal(rawPol, &p); err != nil {
-			t.Fatal(err)
-		}
-		return &p
-	}
-	if p := policy(); !slices.Equal(p.TempAllowedModels, []string{"claude-fable-5-2"}) || p.TempAllowedUntil == nil || !p.TempAllowedUntil.Equal(expiry) {
-		t.Fatalf("server->CLI GuardPolicy JSON mismatch: %+v", p)
-	}
-
-	// Escalated runner job on claude-fable-5-2 during the authorized window: no model alert or stop.
-	g := &guardLocal{}
-	g.decide(guardLook{now: active, cost: 0, auto: true, runnerJob: true, escalatedModel: "claude-fable-5-2", model: "claude-fable-5-2", policy: policy(), prices: burnFallbackPrices, task: "WP-2405"})
-	if text, stop, trip := g.decide(guardLook{now: active.Add(time.Minute), cost: 15, auto: true, runnerJob: true, escalatedModel: "claude-fable-5-2", progress: true, model: "claude-fable-5-2", policy: policy(), prices: burnFallbackPrices, task: "WP-2405"}); text != "" || stop != "" || trip != nil || g.ModelCost != 0 {
-		t.Fatalf("authorized escalated runner job on fable tripped guard: text=%q stop=%q trip=%+v modelCost=%v", text, stop, trip, g.ModelCost)
-	}
-
-	// Non-escalated (manual) runner job on claude-fable-5-2 during the window: NOT exempt (4613.4).
-	g = &guardLocal{}
-	g.decide(guardLook{now: active, cost: 0, auto: true, runnerJob: true, escalatedModel: "", model: "claude-fable-5-2", policy: policy(), prices: burnFallbackPrices, task: "WP-2405"})
-	if _, stop, trip := g.decide(guardLook{now: active.Add(time.Minute), cost: 12, auto: true, runnerJob: true, escalatedModel: "", progress: true, model: "claude-fable-5-2", policy: policy(), prices: burnFallbackPrices, task: "WP-2405"}); !strings.Contains(stop, "claude-fable-5-2") || trip == nil || trip.Rule != "model" || trip.Action != "stopped" {
-		t.Fatalf("non-escalated manual runner job on fable should still stop: stop=%q trip=%+v", stop, trip)
-	}
-
-	// Non-runner automation session on claude-fable-5-2 during the window: still flagged and stopped.
-	g = &guardLocal{}
-	g.decide(guardLook{now: active, cost: 0, auto: true, runnerJob: false, escalatedModel: "claude-fable-5-2", model: "claude-fable-5-2", policy: policy(), prices: burnFallbackPrices, task: "WP-2405"})
-	if text, stop, trip := g.decide(guardLook{now: active.Add(time.Minute), cost: 4, auto: true, runnerJob: false, escalatedModel: "claude-fable-5-2", progress: true, model: "claude-fable-5-2", policy: policy(), prices: burnFallbackPrices, task: "WP-2405"}); !strings.Contains(text, "runs on claude-fable-5-2") || stop != "" || trip == nil || trip.Rule != "model" {
-		t.Fatalf("non-runner session on fable should still tell: text=%q stop=%q trip=%+v", text, stop, trip)
-	}
-	if _, stop, trip := g.decide(guardLook{now: active.Add(2 * time.Minute), cost: 12, auto: true, runnerJob: false, escalatedModel: "claude-fable-5-2", progress: true, model: "claude-fable-5-2", policy: policy(), prices: burnFallbackPrices, task: "WP-2405"}); !strings.Contains(stop, "claude-fable-5-2") || trip == nil || trip.Rule != "model" || trip.Action != "stopped" {
-		t.Fatalf("non-runner session on fable should still stop: stop=%q trip=%+v", stop, trip)
-	}
-	// stopStands uses the session's stored runner flag, not the checking process's env (4613.6, 4613.23).
-	t.Setenv(runnerJobEnv, "1")
-	t.Setenv(escalatedModelEnv, "claude-fable-5-2")
-	if !g.stopStands(policy(), nil, active.Add(3*time.Minute), 12) {
-		t.Fatal("non-runner session model stop was wrongly cleared by checking process env")
-	}
-
-	// Strict model matching: reject reverse-prefixes ("claude", "claude-fable"), allow exact and dated/context suffixes (4613.14).
-	for _, bad := range []string{"claude", "claude-f", "claude-fable", "claude-fable-5", "claude-fable-5-20"} {
-		if guardTempModelAllowed(bad, active, true, "claude-fable-5-2", policy()) {
-			t.Errorf("guardTempModelAllowed wrongly accepted %q", bad)
-		}
-	}
-	for _, ok := range []string{"claude-fable-5-2", "claude-fable-5-2-20261201", "claude-fable-5-2[1m]"} {
-		if !guardTempModelAllowed(ok, active, true, "claude-fable-5-2", policy()) {
-			t.Errorf("guardTempModelAllowed rejected valid variant %q", ok)
-		}
-	}
-
-	// Unrelated expensive models (mythos, opus) in an escalated runner job are NOT exempted.
-	for _, other := range []string{"claude-mythos-5-2", "claude-opus-5-5"} {
-		g = &guardLocal{}
-		g.decide(guardLook{now: active, cost: 0, auto: true, runnerJob: true, escalatedModel: "claude-fable-5-2", model: other, policy: policy(), prices: burnFallbackPrices, task: "WP-2405"})
-		if _, stop, trip := g.decide(guardLook{now: active.Add(time.Minute), cost: 12, auto: true, runnerJob: true, escalatedModel: "claude-fable-5-2", progress: true, model: other, policy: policy(), prices: burnFallbackPrices, task: "WP-2405"}); !strings.Contains(stop, other) || trip == nil || trip.Rule != "model" || trip.Action != "stopped" {
-			t.Fatalf("runner job on unauthorized %s should still trip model rule: stop=%q trip=%+v", other, stop, trip)
-		}
-	}
-
-	// At exact expiry (2027-01-14T18:00:00Z), even a cached policy stops exempting fable.
-	g = &guardLocal{}
-	g.decide(guardLook{now: expiry, cost: 0, auto: true, runnerJob: true, escalatedModel: "claude-fable-5-2", model: "claude-fable-5-2", policy: policy(), prices: burnFallbackPrices, task: "WP-2405"})
-	if text, stop, trip := g.decide(guardLook{now: expiry.Add(time.Minute), cost: 4, auto: true, runnerJob: true, escalatedModel: "claude-fable-5-2", progress: true, model: "claude-fable-5-2", policy: policy(), prices: burnFallbackPrices, task: "WP-2405"}); !strings.Contains(text, "runs on claude-fable-5-2") || stop != "" || trip == nil || trip.Rule != "model" {
-		t.Fatalf("expired runner job on fable should tell: text=%q stop=%q trip=%+v", text, stop, trip)
-	}
-	if _, stop, trip := g.decide(guardLook{now: expiry.Add(2 * time.Minute), cost: 12, auto: true, runnerJob: true, escalatedModel: "claude-fable-5-2", progress: true, model: "claude-fable-5-2", policy: policy(), prices: burnFallbackPrices, task: "WP-2405"}); !strings.Contains(stop, "claude-fable-5-2") || trip == nil || trip.Rule != "model" || trip.Action != "stopped" {
-		t.Fatalf("expired runner job on fable should stop: stop=%q trip=%+v", stop, trip)
-	}
-
-	// CLI live guard display shows temporary runner escalation while active and hides it after expiry.
-	rep := guardLiveReport{Who: "jess", Policy: policy(), Days: 7}
-	if txt := guardLiveText(&rep, active); !strings.Contains(txt, "temp runner escalation: claude-fable-5-2 until 2027-01-14 18:00 UTC") {
-		t.Errorf("active guardLiveText missing temp escalation note:\n%s", txt)
-	}
-	if txt := guardLiveText(&rep, expiry); strings.Contains(txt, "temp runner escalation") {
-		t.Errorf("expired guardLiveText still showed temp escalation note:\n%s", txt)
+// The quota guard leaves alone the model Waypoint raised a runner job to, and
+// nothing else: another model, or a session no runner started, is told of and
+// stopped as before. It goes by the job, not the clock, so a job that outlives
+// the escalation's end isn't stopped for what Waypoint started it on.
+func TestQuotaGuardLeavesARaisedModelAlone(t *testing.T) {
+	const fable = "claude-fable-5-2"
+	now := time.Date(2027, 1, 14, 17, 59, 0, 0, time.UTC)
+	policy := &guardPolicyCopy{ModelUSD: 3, Models: []string{"claude-sonnet-5-5"}}
+	for name, tc := range map[string]struct {
+		job, env, model string
+		stopped         bool
+	}{
+		"the raised model":                  {"1", fable, fable, false},
+		"with its context suffix":           {"1", fable, fable + "[1m]", false},
+		"another dear model in that job":    {"1", fable, "claude-mythos-5-2", true},
+		"a newer model of the same family":  {"1", fable, fable + "-1", true},
+		"a job nobody raised":               {"1", "", fable, true},
+		"the marker outside a runner's job": {"", fable, fable, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(runnerJobEnv, tc.job)
+			t.Setenv(escalatedModelEnv, tc.env)
+			look := func(at time.Time, cost float64) guardLook {
+				return guardLook{now: at, cost: cost, auto: true, progress: true, model: tc.model, raised: escalatedModel(), policy: policy, prices: burnFallbackPrices, task: "WP-2405"}
+			}
+			g := &guardLocal{}
+			g.decide(look(now, 0))
+			text, stop, trip := g.decide(look(now.Add(5*time.Minute), 12))
+			if !tc.stopped {
+				if text != "" || stop != "" || trip != nil || g.ModelCost != 0 {
+					t.Fatalf("text %q, stop %q, trip %+v, model cost %v: want none", text, stop, trip, g.ModelCost)
+				}
+				return
+			}
+			if !strings.Contains(stop, tc.model) || trip == nil || trip.Rule != "model" || trip.Action != "stopped" {
+				t.Fatalf("stop %q, trip %+v: want the model rule's stop", stop, trip)
+			}
+		})
 	}
 }
 
@@ -140,10 +75,6 @@ func TestRunnerExecAgentLogsTemporaryFableEscalation(t *testing.T) {
 		if !strings.Contains(logText, want) {
 			t.Errorf("job log missing %q:\n%s", want, logText)
 		}
-	}
-	res := o.Result.(map[string]any)
-	if res["model"] != "claude-fable-5-2" || res["escalated_from"] != "opus" || res["escalated_reason"] != "babysit strong rung" {
-		t.Errorf("result missing escalation fields: %+v", res)
 	}
 	args, _ := os.ReadFile(filepath.Join(rec, "args"))
 	if !strings.Contains(string(args), "--model claude-fable-5-2") || !strings.Contains(string(args), "--effort high") {

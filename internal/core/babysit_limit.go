@@ -35,14 +35,22 @@ func roundLimited(job *RunnerJob) bool {
 		return false
 	}
 	at := agentFailure.FindStringIndex(job.Error)
-	return at != nil && limitText(job.Error[at[1]:])
+	if at == nil {
+		return false
+	}
+	if _, ok := escalationOf(job.Input); ok {
+		return fableRefused(job.Error[at[1]:])
+	}
+	return limitText(job.Error[at[1]:])
 }
 
 // uncountLimitedRound drops the limited round with job jobID from the
 // babysit and sets when the next may go. It reports false, dropping
 // nothing, once limitTries rounds in a row hit a limit nothing put a reset
-// on: that one counts.
-func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int64, msg string) bool {
+// on: that one counts. A round Fable refused (input is its job's) says
+// nothing of the model it was asked for, so it goes again at once on that
+// one: escalateClaim leaves Fable out meanwhile.
+func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int64, msg string, input json.RawMessage) bool {
 	i := slices.IndexFunc(b.Rounds, func(r BabysitRound) bool { return r.Job == jobID })
 	if i < 0 {
 		if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET job_id = NULL, updated_at = ? WHERE id = ?`, s.nowMS(), b.ID); err != nil {
@@ -50,7 +58,11 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		}
 		return true
 	}
-	until, known := s.limitLifts(ctx, b.ownerID, msg)
+	until, known := s.now(), true
+	_, escalated := escalationOf(input)
+	if !escalated {
+		until, known = s.limitLifts(ctx, b.ownerID, msg)
+	}
 	tries := b.limitTries
 	if !known {
 		if tries >= limitTries {
@@ -69,6 +81,9 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		return true
 	}
 	s.log.Info("babysit round hit a usage limit; not counted", "babysit", b.ID, "round", r.N, "job", jobID, "until", until, "err", excerpt(msg, 200))
+	if escalated {
+		return true
+	}
 	var jobCLI string
 	if cliErr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(cli, '') FROM runner_jobs WHERE id = ?`, jobID).Scan(&jobCLI); cliErr != nil {
 		s.log.WarnContext(ctx, "babysit limit: read runner job cli", "job", jobID, "err", cliErr)

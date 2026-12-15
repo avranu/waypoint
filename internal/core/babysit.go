@@ -126,11 +126,15 @@ type BabysitRound struct {
 	Why         string    `json:"why,omitempty"`         // why it was handed over
 	Recoverable bool      `json:"recoverable,omitempty"` // handed over due to runner/gate unavailability; auto-recovers once ready (WP-2152)
 	Outcome     string    `json:"outcome,omitempty"`
-	Pushed      bool      `json:"pushed,omitempty"`   // its agent's commits were pushed
-	Model       string    `json:"model,omitempty"`    // set when it isn't the babysit's own
-	Answer      string    `json:"answer,omitempty"`   // how its agent ended, shortened
-	Diff        string    `json:"diff,omitempty"`     // what it pushed, as the runner reported it (capped)
-	PushSHA     string    `json:"push_sha,omitempty"` // the head its push made
+	Pushed      bool      `json:"pushed,omitempty"` // its agent's commits were pushed
+	Model       string    `json:"model,omitempty"`  // set when it isn't the babysit's own
+	// Ran is the model its job ran on when Waypoint raised it from Model, and
+	// EscalatedReason why (WP-2405); the ladder goes by Model.
+	Ran             string `json:"ran,omitempty"`
+	EscalatedReason string `json:"escalated_reason,omitempty"`
+	Answer          string `json:"answer,omitempty"`   // how its agent ended, shortened
+	Diff            string `json:"diff,omitempty"`     // what it pushed, as the runner reported it (capped)
+	PushSHA         string `json:"push_sha,omitempty"` // the head its push made
 	// Files and Lines are what its agent changed: the files, and the lines
 	// added and removed, without what a merge of the base brought in
 	// (WP-1939). Measured says the runner counted them; an older runner's
@@ -156,12 +160,10 @@ type BabysitRound struct {
 	// answer ended with for a person. Parked says why Waypoint took the pull
 	// request out of the merge line after this round to ask its owner, on the
 	// head ParkSHA; Reply is their answer, which the next round is told.
-	Assessor        bool   `json:"assessor,omitempty"`
-	Strong          bool   `json:"strong,omitempty"`
-	EscalatedReason string `json:"escalated_reason,omitempty"`
-	Effort          string `json:"effort,omitempty"`
-	Question        string `json:"question,omitempty"`
-	Parked          string `json:"parked,omitempty"`
+	Assessor bool   `json:"assessor,omitempty"`
+	Effort   string `json:"effort,omitempty"`
+	Question string `json:"question,omitempty"`
+	Parked   string `json:"parked,omitempty"`
 	// ParkedOn are the review comments its park's question is about.
 	ParkedOn []string `json:"parked_on,omitempty"`
 	// ParkNamed are the comments and audit findings its park's reason names
@@ -897,7 +899,7 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 		// when the repository has none (cmd/wp/runner_prepush.go).
 		PrePush string `json:"pre_push"`
 	}
-	if roundLimited(job) && s.uncountLimitedRound(ctx, b, jobID, job.Error) {
+	if roundLimited(job) && s.uncountLimitedRound(ctx, b, jobID, job.Error, job.Input) {
 		return
 	}
 	fault := roundFault(job)
@@ -926,6 +928,9 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 	for i := range b.Rounds {
 		if b.Rounds[i].Job == jobID {
 			b.Rounds[i].Outcome, b.Rounds[i].Pushed, b.Rounds[i].EndedAt = outcome, delivered && res.Pushed, jobEnd(job, s.now())
+			if e, ok := escalationOf(job.Input); ok {
+				b.Rounds[i].Ran, b.Rounds[i].EscalatedReason = e.Model, e.Reason
+			}
 			b.Rounds[i].PushFailed = job.State == "failed" && pushRefused.MatchString(job.Error)
 			b.Rounds[i].Answer = excerpt(res.Answer, 1500)
 			if b.Rounds[i].Assessor {
@@ -2482,16 +2487,10 @@ func (s *Service) waitForCancelled(ctx context.Context, b *Babysit, pr *PullRequ
 	s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("every failed check was cancelled (%s); Waypoint re-ran %d job%s (%d of %d)", what, n, plural(n), st.n, cancelledReruns))
 }
 
-// isStrongRound reports whether r ran on the strong rung, whether recorded via
-// Strong or via an older escalated model string (opus or temporary fable).
-func isStrongRound(r BabysitRound) bool {
-	return r.Strong || (!r.Assessor && (r.Model == escalateModel || r.Model == tempFableModel))
-}
-
 // strongerTried: a round on the stronger model already dealt with the check.
 func strongerTried(b *Babysit, check string) bool {
 	return slices.ContainsFunc(b.Rounds, func(r BabysitRound) bool {
-		return isStrongRound(r) && slices.Contains(r.Checks, check)
+		return r.Model == escalateModel && slices.Contains(r.Checks, check)
 	})
 }
 
@@ -2716,7 +2715,6 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	}
 	protectGlobs, _ := babysitProtectPaths(pr)
 	commit := fmt.Sprintf("Deal with review comments, audit findings and checks (babysitting round %d)", n)
-	cli := "claude"
 	var prompt string
 	switch plan.rung {
 	case rungAssessor:
@@ -2725,21 +2723,13 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		prompt = s.assessorPrompt(ctx, b, pr, round, packet, plan.why)
 		commit = fmt.Sprintf("Assess and fix what the babysitting rounds left (round %d)", n)
 	case rungStrong:
-		model, round.Strong, round.Model = escalateModel, true, escalateModel
+		model, round.Model = escalateModel, escalateModel
 		prompt = babysitPrompt(pr, b, round, packet, plan.prev)
 	default:
 		prompt = babysitPrompt(pr, b, round, packet, nil)
 	}
-	var esc *fableEscalation
-	if nextModel, e := s.tempFableForBabysit(cli, plan.rung, b.Model, model); e != nil {
-		model, round.Model, round.EscalatedReason, esc = nextModel, nextModel, e.Reason, e
-	}
-	in := AgentJob{CLI: cli, Model: model, Effort: effort, Prompt: prompt, Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef,
+	in := AgentJob{CLI: "claude", Model: model, Effort: effort, Prompt: prompt, Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef,
 		Push: true, Permission: AgentEditRun, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, WorkTimeout: timeout, KeepOnTimeout: true}
-	if esc != nil {
-		in.EscalatedFrom, in.EscalatedReason = esc.BaseModel, esc.Reason
-		s.logFableEscalation("babysit", esc, "babysit", b.ID, "pr", pr.Number, "round", n)
-	}
 	raw, _ := json.Marshal(in)
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
 	if err != nil {
@@ -2749,7 +2739,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		return dispatched{why: "its project couldn't be read"}
 	}
 	job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: b.ownerID, Input: raw, Source: babysitSource, SourceID: b.ID,
-		Timeout: roundWallTimeout(timeout), ProjectID: projectID})
+		Timeout: roundWallTimeout(timeout), ProjectID: projectID, Complex: complexRound(plan.rung, b.Model)})
 	if err != nil {
 		if errors.Is(err, ErrNoRunner) {
 			return dispatched{why: "no runner of " + cmp(b.Owner.DisplayName, "its owner") + " can take it", recoverable: true}

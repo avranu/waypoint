@@ -1116,7 +1116,7 @@ doneDrain:
 		ownerProject: a.p.ID,
 		Rounds:       rounds,
 	}
-	if !a.s.uncountLimitedRound(a.ctx, b, codexJobID, "You've hit your limit · resets 5pm (UTC)") {
+	if !a.s.uncountLimitedRound(a.ctx, b, codexJobID, "You've hit your limit · resets 5pm (UTC)", nil) {
 		t.Fatalf("expected uncountLimitedRound to handle limit error")
 	}
 	var babysitEx int

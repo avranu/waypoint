@@ -521,9 +521,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 		patience := patienceBase + reviewAuditPatience.Milliseconds()
 		odds := s.auditLandingChance(ctx, a, job, patience, now)
-		rvModel, _ := s.tempFableForReviewer(stakes)
-		rvName := reviewerNameFor(rvModel)
-		sameAsReviewer := strings.EqualFold(s.effectiveAuditModel(a), auditModelName(rvModel))
+		sameAsReviewer := strings.EqualFold(auditActiveModel(a), auditModelName(stakes.reviewer()))
 		// Under a Claude quota pause (claudeGate) an audit that runs long
 		// never brings in a Claude reviewer while a route off Claude is left:
 		//   - the round's audit is the person's named reviewer: it stands
@@ -581,7 +579,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 				return own, nil
 			}
 			s.log.Info("review round: Claude review started beside its audit", "round", review.id, "audit", a.ID, "reviewer", rv.ID,
-				"model", rvModel.Model, "stakes", cmp(stakes.tier, StakesUnknown), "odds_known", odds.known, "chance", odds.chance, "in", odds.in, "runs", odds.runs, "past_patience", now >= patience)
+				"model", stakes.reviewer().Model, "stakes", cmp(stakes.tier, StakesUnknown), "odds_known", odds.known, "chance", odds.chance, "in", odds.in, "runs", odds.runs, "past_patience", now >= patience)
 		}
 		what := "waiting for a runner to take"
 		if running {
@@ -609,9 +607,9 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 						what, who, a.ID, review.label(), gate.why)}, nil
 				}
 				return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d (%s) before the adversarial review of %s",
-					what, who, a.ID, rvName, review.label())}, nil
+					what, who, a.ID, stakes.reviewerName(), review.label())}, nil
 			}
-			then := "a " + rvName + " in a new session starts beside it"
+			then := "a " + stakes.reviewerName() + " in a new session starts beside it"
 			switch {
 			case offClaudeOther:
 				then = "an audit off Claude takes its place (Claude quota is paused: " + gate.why + ")"
@@ -735,9 +733,9 @@ func (s *Service) setRoundPrompt(ctx context.Context, roundID int64, prompt stri
 
 // reviewerLabel names a round's reviewer in text: "Haiku review #12".
 func reviewerLabel(rv *CodeAudit) string {
-	m := strings.ToLower(cmp(rv.Model, strings.Join(rv.Models, " ")))
+	m := cmp(rv.Model, strings.Join(rv.Models, " "))
 	name := "Claude"
-	for _, n := range []string{"fable", "opus", "sonnet", "haiku"} {
+	for _, n := range []string{"haiku", "sonnet", "opus", "fable"} {
 		if strings.Contains(m, n) {
 			name = upperFirst(n)
 			break
@@ -1745,8 +1743,7 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	}
 	switch {
 	case key == reviewerAuditKey:
-		rvModel, _ := s.tempFableForReviewer(stakes)
-		in.chain, in.weakest = []AgentModel{rvModel}, ""
+		in.chain, in.weakest = []AgentModel{stakes.reviewer()}, ""
 	case key == reviewAuditKey && isNamed:
 		in.chain, in.weakest = []AgentModel{named}, ""
 		s.log.Info("review round: the person's named reviewer", "round", review.id, "model", auditModelName(named))

@@ -77,14 +77,8 @@ type GuardPolicy struct {
 	IdleHours  float64  `json:"idle_hours"`
 	ModelUSD   float64  `json:"model_usd"`
 	Models     []string `json:"models,omitempty"`
-	// TempAllowedModels are models authorized for temporary runner-job
-	// escalation until TempAllowedUntil (WP-2405). Only matching runner jobs
-	// are exempt from the unusual-model rule; non-runner sessions and unrelated
-	// models stay under Models.
-	TempAllowedModels []string   `json:"temp_allowed_models,omitempty"`
-	TempAllowedUntil  *time.Time `json:"temp_allowed_until,omitempty"`
-	BurstUSD          float64    `json:"burst_usd"`
-	Pace              bool       `json:"pace"`
+	BurstUSD   float64  `json:"burst_usd"`
+	Pace       bool     `json:"pace"`
 	// From says where each line came from: set (by the person), usual (the
 	// baseline) or default (no baseline yet).
 	From map[string]string `json:"from"`
@@ -238,18 +232,6 @@ func (w *guardWatch) activeHold(now time.Time) *GuardHold {
 	return w.Hold
 }
 
-// guardPolicyFor returns guardPolicy with any active temporary runner-job
-// escalation model exemption attached (WP-2405). Once the window expires, both
-// TempAllowedModels and TempAllowedUntil are omitted automatically.
-func (s *Service) guardPolicyFor(set QuotaGuardSettings, b *GuardBaseline) *GuardPolicy {
-	p := guardPolicy(set, b)
-	if until, active := s.tempFableWindowActive(); active {
-		p.TempAllowedModels = []string{tempFableModel}
-		p.TempAllowedUntil = ptrOf(until)
-	}
-	return p
-}
-
 // guardState is what uid's session hooks are sent; nil when it can't be
 // read, which leaves their copy as it is.
 func (s *Service) guardState(ctx context.Context, uid int64) *GuardState {
@@ -264,7 +246,7 @@ func (s *Service) guardState(ctx context.Context, uid int64) *GuardState {
 	if err != nil {
 		return nil
 	}
-	return &GuardState{Policy: s.guardPolicyFor(set, w.Baseline), Hold: w.activeHold(s.now())}
+	return &GuardState{Policy: guardPolicy(set, w.Baseline), Hold: w.activeHold(s.now())}
 }
 
 // guardHoldFor is the hold that keeps uid's autopilot from starting
@@ -522,7 +504,7 @@ func (s *Service) guardWatchUser(ctx context.Context, uid int64, now time.Time) 
 	if set.Off {
 		w.Hold, w.OverSince = nil, nil
 	} else {
-		pol := s.guardPolicyFor(set, w.Baseline)
+		pol := guardPolicy(set, w.Baseline)
 		if hold, err = s.guardJudge(ctx, uid, now, w, pol); err != nil {
 			return err
 		}
@@ -873,7 +855,7 @@ func (s *Service) QuotaGuardLiveState(ctx context.Context, actor *Actor, who str
 		return nil, err
 	}
 	now := s.now()
-	out := &QuotaGuardLive{Who: label, Settings: set, Policy: s.guardPolicyFor(set, w.Baseline), Baseline: w.Baseline, Days: days, Trips: []QuotaGuardTrip{}}
+	out := &QuotaGuardLive{Who: label, Settings: set, Policy: guardPolicy(set, w.Baseline), Baseline: w.Baseline, Days: days, Trips: []QuotaGuardTrip{}}
 	if !set.Off {
 		out.Hold, out.OverSince = w.activeHold(now), w.OverSince
 		if w.QuietUntil != nil && w.QuietUntil.After(now) {

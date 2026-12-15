@@ -425,26 +425,11 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		return failed("%v", err)
 	}
 	jobDrv = drv
-	var runAttrs []string
-	if perm := map[string]string{"read": "read only", "edit_run": "may run commands"}[in.perm()]; perm != "" {
-		runAttrs = append(runAttrs, perm)
+	fmt.Fprintf(run.out, "Running %s%s\n", bin, map[string]string{"read": " (read only)", "edit_run": " (may run commands)"}[in.perm()])
+	if in.EscalatedFrom != "" {
+		fmt.Fprintf(run.out, "Temporary Fable escalation: %s -> %s (%s)\n", in.EscalatedFrom, in.Model, in.EscalatedReason)
 	}
-	if in.Model != "" {
-		runAttrs = append(runAttrs, "model "+in.Model)
-	}
-	if in.Effort != "" {
-		runAttrs = append(runAttrs, "effort "+in.Effort)
-	}
-	if len(runAttrs) > 0 {
-		fmt.Fprintf(run.out, "Running %s (%s)\n", bin, strings.Join(runAttrs, ", "))
-	} else {
-		fmt.Fprintf(run.out, "Running %s\n", bin)
-	}
-	if in.EscalatedReason != "" {
-		from := orStr(in.EscalatedFrom, "default")
-		fmt.Fprintf(run.out, "Temporary Fable escalation: %s -> %s (%s)\n", from, in.Model, in.EscalatedReason)
-	}
-	fmt.Fprintf(run.out, "\n")
+	fmt.Fprintln(run.out)
 
 	runCtx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
@@ -453,7 +438,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	drvEnv := make(map[string]string, len(drv.env)+1)
 	maps.Copy(drvEnv, drv.env)
 	drvEnv[runnerJobEnv] = "1"
-	if in.EscalatedReason != "" && in.Model != "" {
+	if in.EscalatedFrom != "" {
 		drvEnv[escalatedModelEnv] = in.Model
 	}
 	if in.ReadOnly {
@@ -534,15 +519,6 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	}
 
 	result := map[string]any{"answer": answer, "cli": in.CLI, "base": baseSHA, "commits": []string{}, "tokens": tokens}
-	if in.Model != "" {
-		result["model"] = in.Model
-	}
-	if in.EscalatedFrom != "" {
-		result["escalated_from"] = in.EscalatedFrom
-	}
-	if in.EscalatedReason != "" {
-		result["escalated_reason"] = in.EscalatedReason
-	}
 	if diffFrom != "" {
 		result["diff_from"] = diffFrom
 	}
