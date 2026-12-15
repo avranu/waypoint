@@ -583,6 +583,16 @@ func (s *Service) ownStartLanded(ctx context.Context, st *stepRow, jobID int64) 
 			res.Branch, res.T3ThreadID, res.Worktree, st.id)
 	}
 	if res.NewCLI == "" {
+		if res.Via == "t3" && st.nextIssue.Valid {
+			// A T3 start has no session to point at yet: the step goes back to
+			// started, holding its task like any other T3 start (thread bind,
+			// liveness, the unbound-start ceiling). Left stopped it held
+			// nothing, and once the claim's lease lapsed the sweep started the
+			// task again (WP-2334, audit 4660.1). Another step holding the
+			// task (active_issue's unique index) keeps it: nothing changes.
+			_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET state = ?, active_issue = coalesce(active_issue, next_issue), updated_at = ? WHERE id = ? AND state = ?`,
+				StepStarted, s.nowMS(), st.id, StepStopped)
+		}
 		return
 	}
 	_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET next_session = (SELECT id FROM agent_sessions WHERE user_id = ? AND cli_id = ? AND worktree = 1 AND started_at >= autopilot_steps.created_at AND (issue_id = autopilot_steps.next_issue OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = agent_sessions.id AND r.issue_id = autopilot_steps.next_issue)) ORDER BY id DESC LIMIT 1), next_session_at = coalesce(next_session_at, updated_at) WHERE id = ? AND next_issue IS NOT NULL`, st.userID, res.NewCLI, st.id)

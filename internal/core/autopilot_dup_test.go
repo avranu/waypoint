@@ -1555,3 +1555,32 @@ func TestStoppedStartGivesBackLateClaim(t *testing.T) {
 		t.Fatalf("after the stopped start's job found it unwanted: openRuns=%d claimedBy=%q, want 0, \"\"", openRuns, claimedBy)
 	}
 }
+
+// TestStoppedTooLateT3StartHoldsItsTask (audit 4660.1): autopilot stopped a T3
+// start, but its job started the session all the same and no session has
+// appeared in Waypoint. The task stays held like any unbound T3 start, so the
+// claim's lease lapsing doesn't hand it to a second session.
+func TestStoppedTooLateT3StartHoldsItsTask(t *testing.T) {
+	a := newSweepEnv(t)
+	next := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "T3 Task", Agent: "claude"})
+	a.tick(time.Minute)
+	st := a.ownStep()
+	if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error {
+		return a.s.stopOwnStart(a.ctx, tx, st.id, "prompted", "you prompted the session")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.AgentTake(a.ctx, prestartActor(a, st), next.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	a.ownDone(1, st, AutopilotJobResult{Outcome: "started", Via: "t3", Branch: "b-1", T3ThreadID: "thr_x"})
+	for range 20 {
+		a.tick(11 * time.Minute)
+		if err := a.s.expireRuns(a.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a.ownJobs() != 1 {
+		t.Fatalf("%d jobs 3h40m after a stopped-too-late T3 start: %s was started again", a.ownJobs(), next.Key)
+	}
+}
