@@ -71,6 +71,15 @@ func killGroup(cmd *exec.Cmd) {
 	}
 }
 
+// killPidGroup KILLs the process group pid leads, or pid alone when it leads
+// none (a preview server that an older wp started). For a process this wp
+// didn't start: the caller has checked that pid is the one it means.
+func killPidGroup(pid int) {
+	if pid > 1 && syscall.Kill(-pid, syscall.SIGKILL) != nil {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	}
+}
+
 // processAlive: a process with that id runs (signal 0 checks without
 // sending). Not 0 or below: kill(0) and kill(-n) reach process groups.
 func processAlive(pid int) bool {

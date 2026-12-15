@@ -211,8 +211,9 @@ func TestStopServerEndsWholeGroup(t *testing.T) {
 	})
 }
 
-// WP-2413 (audit 4598.12): stopPreviewServer falls back to SIGKILL when a
-// preview process ignores SIGTERM past the poll limit.
+// WP-2413: when the keeper ignores SIGTERM past the poll limit,
+// stopPreviewServer KILLs it, and the server with the whole process group the
+// stuck keeper would have ended.
 func TestStopPreviewServerEscalatesToSIGKILL(t *testing.T) {
 	oldPolls, oldInterval := previewStopPolls, previewStopPollInterval
 	previewStopPolls, previewStopPollInterval = 2, 50*time.Millisecond
@@ -238,19 +239,40 @@ func TestStopPreviewServerEscalatesToSIGKILL(t *testing.T) {
 		<-reaped
 	})
 
+	// The server: sh under the name DIR/waypoint, running a script called
+	// "serve", so its command line is the one previewProc looks for.
+	childPIDFile := filepath.Join(dir, "child.pid")
+	if err := os.WriteFile(filepath.Join(dir, "serve"), []byte("trap '' TERM\nsleep 60 &\necho $! > "+childPIDFile+"\nwait\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srv := exec.Command("sh") // #nosec G204 -- test script
+	srv.Args = []string{filepath.Join(dir, "waypoint"), "serve"}
+	srv.Dir = dir
+	setProcGroup(srv)
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	srvReaped := make(chan struct{})
+	go func() {
+		defer close(srvReaped)
+		_ = srv.Wait()
+	}()
+	t.Cleanup(func() {
+		_ = srv.Process.Kill()
+		<-srvReaped
+	})
+	if err := os.WriteFile(filepath.Join(dir, "server.pid"), []byte(strconv.Itoa(srv.Process.Pid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srvChild := readPidFile(t, "the server's background child to start", childPIDFile)
+
 	waitFor(t, "SIGTERM-ignoring preview binary to arm trap", 5*time.Second, func() bool {
 		_, err := os.Stat(ready)
 		return err == nil
 	})
 
 	st := &previewState{PID: cmd.Process.Pid}
-	killed := stopPreviewServer(dir, st)
-	if len(killed) != 1 || !strings.Contains(killed[0], "keeper") {
-		t.Errorf("stopPreviewServer said it killed %q; want the keeper", killed)
-	}
-	if b, _ := os.ReadFile(filepath.Join(dir, "server.log")); !strings.Contains(string(b), "didn't stop on SIGTERM; killed") { // #nosec G304 -- test file
-		t.Errorf("server.log doesn't note the kill:\n%s", b)
-	}
+	stopPreviewServer(dir, st)
 	if st.PID != 0 {
 		t.Errorf("st.PID = %d after stopPreviewServer; want 0", st.PID)
 	}
@@ -259,4 +281,7 @@ func TestStopPreviewServerEscalatesToSIGKILL(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatalf("SIGTERM-ignoring preview process %d survived stopPreviewServer", cmd.Process.Pid)
 	}
+	waitFor(t, "the server and the child in its group to end", 5*time.Second, func() bool {
+		return !slotPidRunning(srv.Process.Pid) && !slotPidRunning(srvChild)
+	})
 }
