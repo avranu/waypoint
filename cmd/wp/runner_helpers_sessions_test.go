@@ -170,6 +170,28 @@ func TestKeepTranscriptsRunsForNonClaudeJobWithClaudeHelpers(t *testing.T) {
 	if err := json.Unmarshal(b, &meta); err != nil || !slices.Equal(meta.Sessions, []string{"h1", "h2"}) {
 		t.Errorf("sidecar = %+v, err=%v", meta, err)
 	}
+
+	// Non-Claude main driver with its own sessionID + Claude helpers must NOT
+	// put the non-Claude main driver's sessionID into session_ids (Audit #4600.1).
+	t.Run("non-Claude main driver sessionID stays out of session_ids", func(t *testing.T) {
+		inAgy := agentJob{
+			CLI:     "antigravity",
+			Helpers: &auditHelpers{CLI: "claude", Model: "haiku"},
+		}
+		drv := &cliDriver{sessionID: "agy-main-99"}
+		oAgy := p.keepTranscripts(context.Background(), keepRun(time.Minute), inAgy, work, time.Now(), drv, outcome{State: "done", Result: map[string]any{"cli": "antigravity"}})
+		resAgy, _ := oAgy.Result.(map[string]any)
+		if resAgy["session_id"] != "agy-main-99" {
+			t.Errorf("session_id = %v, want agy-main-99", resAgy["session_id"])
+		}
+		gotAgy := toStringSlice(resAgy["session_ids"])
+		if slices.Contains(gotAgy, "agy-main-99") {
+			t.Fatalf("session_ids leaked non-Claude main sessionID: %v", gotAgy)
+		}
+		if !slices.Equal(gotAgy, []string{"h1", "h2"}) {
+			t.Fatalf("session_ids = %v, want [h1 h2]", gotAgy)
+		}
+	})
 }
 
 // A resumed gateway audit checkpoint preserves helper_session_ids and

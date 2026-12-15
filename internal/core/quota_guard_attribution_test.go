@@ -17,17 +17,17 @@ func TestQuotaGuardExcludesNonClaudeUsage(t *testing.T) {
 	// Huge Gemini usage in the person's hour (hour 10) and automation's hour (hour 2).
 	// gemini-4-neon output is $15/M; 20,000,000 tokens = $300.
 	g.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
-		g.me.User.ID, g.h(2*time.Hour), "chiron", "agy-gemini-1", "acme/app", "gemini-4-neon", 20_000_000)
+		g.me.User.ID, g.h(2*time.Hour), "devbox", "agy-gemini-1", "acme/app", "gemini-4-neon", 20_000_000)
 	g.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
-		g.me.User.ID, g.h(10*time.Hour), "chiron", "agy-gemini-2", "acme/app", "gemini-4-carbon", 20_000_000)
+		g.me.User.ID, g.h(10*time.Hour), "devbox", "agy-gemini-2", "acme/app", "gemini-4-carbon", 20_000_000)
 	g.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
-		g.me.User.ID, g.h(10*time.Hour), "chiron", "agy-gpt-1", "acme/app", "gpt-oss-120b", 100_000_000)
+		g.me.User.ID, g.h(10*time.Hour), "devbox", "agy-gpt-1", "acme/app", "gpt-oss-120b", 100_000_000)
 
 	// An Antigravity 3P session running Claude draws from antigravity:3p, not Claude Code.
 	g.exec(`INSERT INTO agent_sessions(user_id, machine, cli, cli_id, model, title, repo, started_at, last_seen_at) VALUES (?,?,?,?,?,?,?,?,?)`,
-		g.me.User.ID, "chiron", "antigravity", "agy-3p-claude", "claude-sonnet-5-5", "agy 3p", "acme/app", g.h(0), g.h(2*time.Hour))
+		g.me.User.ID, "devbox", "antigravity", "agy-3p-claude", "claude-sonnet-5-5", "agy 3p", "acme/app", g.h(0), g.h(2*time.Hour))
 	g.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
-		g.me.User.ID, g.h(2*time.Hour), "chiron", "agy-3p-claude", "acme/app", "claude-sonnet-5-5", 10_000_000)
+		g.me.User.ID, g.h(2*time.Hour), "devbox", "agy-3p-claude", "acme/app", "claude-sonnet-5-5", 10_000_000)
 
 	rep, err := g.s.QuotaGuard(g.ctx, g.me, UsageQuery{}, true)
 	if err != nil {
@@ -41,7 +41,7 @@ func TestQuotaGuardExcludesNonClaudeUsage(t *testing.T) {
 		t.Fatalf("cost=%v automation_usd=%v; want 7.5, 5.5", c.CostUSD, c.AutomationUSD)
 	}
 	for _, p := range c.Split.Parts {
-		if p.Machine == "chiron" {
+		if p.Machine == "devbox" {
 			t.Errorf("non-Claude / Antigravity usage leaked into split: %+v", c.Split.Parts)
 		}
 	}
@@ -111,8 +111,8 @@ func TestQuotaGuardAttributesRunnerHelperSessions(t *testing.T) {
 		"done", 600, "automation_step",
 		`{"session_id":"main-1","session_ids":["main-1","helper-1","helper-2"],"helper_session_ids":["helper-1","helper-2"],"tokens":{"cost_usd":2},"helpers":[{"check":"quality","cost_usd":0.5},{"check":"verify","cost_usd":0.5},{"check":"reused","cost_usd":9,"reused":true}]}`,
 		g.h(2*time.Hour), g.h(2*time.Hour), g.h(2*time.Hour+30*time.Minute))
-	g.usedOn("chiron", "main-1", 2*time.Hour, 100_000)  // $2 Opus
-	g.usedOn("chiron", "helper-1", 2*time.Hour, 25_000) // $0.50 Opus (arbitrary Claude model for exact $0.50)
+	g.usedOn("devbox", "main-1", 2*time.Hour, 100_000)  // $2 Opus
+	g.usedOn("devbox", "helper-1", 2*time.Hour, 25_000) // $0.50 Opus (arbitrary Claude model for exact $0.50)
 
 	// 2. A Gateway audit job in hour 3 whose main model is non-Claude ($99 gateway cost),
 	// with 2 Claude Haiku helper sessions ($1 each, both uploaded).
@@ -122,8 +122,8 @@ func TestQuotaGuardAttributesRunnerHelperSessions(t *testing.T) {
 		"done", 600, "automation_step",
 		`{"session_ids":["gw-h1","gw-h2"],"helper_session_ids":["gw-h1","gw-h2"],"tokens":{"cost_usd":99},"helpers":[{"check":"quality","cost_usd":1},{"check":"verify","cost_usd":1}]}`,
 		g.h(3*time.Hour), g.h(3*time.Hour), g.h(3*time.Hour+30*time.Minute))
-	g.usedOn("chiron", "gw-h1", 3*time.Hour, 50_000) // $1
-	g.usedOn("chiron", "gw-h2", 3*time.Hour, 50_000) // $1
+	g.usedOn("devbox", "gw-h1", 3*time.Hour, 50_000) // $1
+	g.usedOn("devbox", "gw-h2", 3*time.Hour, 50_000) // $1
 
 	// 3. A non-Claude job with non-Claude helpers (helpers.cli = "codex") must
 	// NOT contribute helper cost or link sessions to Claude automation (4589.17).
@@ -136,7 +136,7 @@ func TestQuotaGuardAttributesRunnerHelperSessions(t *testing.T) {
 
 	// 4. A person's own interactive Claude session in hour 3 ($2).
 	g.session("person-1", 3*time.Hour, "help me debug")
-	g.usedOn("chiron", "person-1", 3*time.Hour, 100_000) // $2
+	g.usedOn("devbox", "person-1", 3*time.Hour, 100_000) // $2
 
 	rep, err := g.s.QuotaGuard(g.ctx, g.me, UsageQuery{}, true)
 	if err != nil {
@@ -159,8 +159,8 @@ func TestQuotaGuardAttributesRunnerHelperSessions(t *testing.T) {
 	for _, p := range c.Split.Parts {
 		gotParts[p.Source+"/"+p.Machine] = p.CostUSD
 	}
-	if gotParts["runner/"] != 5 || gotParts["cli/chiron"] != 2 || len(gotParts) != 2 {
-		t.Errorf("split parts = %v, want runner/=5 and cli/chiron=2", gotParts)
+	if gotParts["runner/"] != 5 || gotParts["cli/devbox"] != 2 || len(gotParts) != 2 {
+		t.Errorf("split parts = %v, want runner/=5 and cli/devbox=2", gotParts)
 	}
 	if c.Split.RemainderUSD != 0 {
 		t.Errorf("remainder = %v, want 0", c.Split.RemainderUSD)
@@ -185,14 +185,14 @@ func TestQuotaGuardLinksLegacyRunnerWorktreeSessions(t *testing.T) {
 
 	// Legacy helper session recorded only via usage_sessions.cwd (not in result JSON).
 	g.exec(`INSERT INTO usage_sessions(user_id, machine, session, cwd, last_at) VALUES (?,?,?,?,?)`,
-		g.me.User.ID, "chiron", "legacy-h1", fmt.Sprintf("/home/claude/.cache/waypoint-runner/work/job%d-98765", autoJobID), g.h(2*time.Hour))
-	g.usedOn("chiron", "legacy-h1", 2*time.Hour, 100_000) // $2
+		g.me.User.ID, "devbox", "legacy-h1", fmt.Sprintf("/home/claude/.cache/waypoint-runner/work/job%d-98765", autoJobID), g.h(2*time.Hour))
+	g.usedOn("devbox", "legacy-h1", 2*time.Hour, 100_000) // $2
 
 	// Unrelated personal directory containing /work/job<ID>-notes (NOT under
 	// waypoint-runner) must NOT be stolen from the person (4589.11).
 	g.exec(`INSERT INTO usage_sessions(user_id, machine, session, cwd, last_at) VALUES (?,?,?,?,?)`,
-		g.me.User.ID, "chiron", "personal-notes", fmt.Sprintf("/home/pat/work/job%d-notes", autoJobID), g.h(3*time.Hour))
-	g.usedOn("chiron", "personal-notes", 3*time.Hour, 50_000) // $1
+		g.me.User.ID, "devbox", "personal-notes", fmt.Sprintf("/home/pat/work/job%d-notes", autoJobID), g.h(3*time.Hour))
+	g.usedOn("devbox", "personal-notes", 3*time.Hour, 50_000) // $1
 
 	// Manual runner job must NOT be treated as automation.
 	manJobID := g.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -202,8 +202,8 @@ func TestQuotaGuardLinksLegacyRunnerWorktreeSessions(t *testing.T) {
 		`{"session_id":"manual-s1","tokens":{"cost_usd":2}}`,
 		g.h(3*time.Hour), g.h(3*time.Hour), g.h(3*time.Hour+20*time.Minute))
 	g.exec(`INSERT INTO usage_sessions(user_id, machine, session, cwd, last_at) VALUES (?,?,?,?,?)`,
-		g.me.User.ID, "chiron", "manual-s1", fmt.Sprintf("/home/claude/.cache/waypoint-runner/work/job%d-11111", manJobID), g.h(3*time.Hour))
-	g.usedOn("chiron", "manual-s1", 3*time.Hour, 100_000) // $2
+		g.me.User.ID, "devbox", "manual-s1", fmt.Sprintf("/home/claude/.cache/waypoint-runner/work/job%d-11111", manJobID), g.h(3*time.Hour))
+	g.usedOn("devbox", "manual-s1", 3*time.Hour, 100_000) // $2
 
 	rep, err := g.s.QuotaGuard(g.ctx, g.me, UsageQuery{}, true)
 	if err != nil {
@@ -231,7 +231,7 @@ func TestQuotaGuardManyLinkedSessionsChunking(t *testing.T) {
 	for i := range n {
 		ids[i] = fmt.Sprintf("chunk-h-%03d", i)
 		// 500 output tokens of Opus ($20/M) = $0.01 per session -> $5.05 total.
-		g.usedOn("chiron", ids[i], 2*time.Hour, 500)
+		g.usedOn("devbox", ids[i], 2*time.Hour, 500)
 	}
 	var quoted []string
 	for _, id := range ids {
@@ -350,8 +350,8 @@ func TestUsageQueryAgentFilterAndQuotaAdvicePoolIsolation(t *testing.T) {
 	if _, err := e.s.db.W.Exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, messages, input, output) VALUES
 		(?,?,?,?,?,?,?,?,?),
 		(?,?,?,?,?,?,?,?,?)`,
-		uid, e.hour(0), "chiron", "sg", "acme/app", "gemini-4-neon", 50, 5_000_000, 1_000_000,
-		uid, e.hour(0), "chiron", "sc", "acme/app", "claude-sonnet-5-5", 10, 100_000, 50_000); err != nil {
+		uid, e.hour(0), "devbox", "sg", "acme/app", "gemini-4-neon", 50, 5_000_000, 1_000_000,
+		uid, e.hour(0), "devbox", "sc", "acme/app", "claude-sonnet-5-5", 10, 100_000, 50_000); err != nil {
 		t.Fatal(err)
 	}
 	ov, err := e.s.UsageOverview(e.ctx, e.me, UsageQuery{Days: 7, Agent: "anthropic"})
@@ -381,8 +381,8 @@ func TestUsageQueryAgentFilterAndQuotaAdvicePoolIsolation(t *testing.T) {
 	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES
 		(?,?,?,?,?,?,?),
 		(?,?,?,?,?,?,?)`,
-		uid, now.Add(-24*time.Hour).UnixMilli(), QuotaPoolClaude, "seven_day", 20, reset, "chiron",
-		uid, now.Add(-1*time.Hour).UnixMilli(), QuotaPoolClaude, "seven_day", 70, reset, "chiron"); err != nil {
+		uid, now.Add(-24*time.Hour).UnixMilli(), QuotaPoolClaude, "seven_day", 20, reset, "devbox",
+		uid, now.Add(-1*time.Hour).UnixMilli(), QuotaPoolClaude, "seven_day", 70, reset, "devbox"); err != nil {
 		t.Fatal(err)
 	}
 	allOv, err := e.s.UsageOverview(e.ctx, e.me, UsageQuery{Days: 7})
@@ -416,13 +416,13 @@ func TestUsdPerWeekPctExcludesNonClaudeModels(t *testing.T) {
 	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES
 		(?,?,?,?,?,?,?),
 		(?,?,?,?,?,?,?)`,
-		uid, now.Add(-10*time.Hour).UnixMilli(), QuotaPoolClaude, "seven_day", 10, reset, "chiron",
-		uid, now.Add(-1*time.Hour).UnixMilli(), QuotaPoolClaude, "seven_day", 20, reset, "chiron"); err != nil {
+		uid, now.Add(-10*time.Hour).UnixMilli(), QuotaPoolClaude, "seven_day", 10, reset, "devbox",
+		uid, now.Add(-1*time.Hour).UnixMilli(), QuotaPoolClaude, "seven_day", 20, reset, "devbox"); err != nil {
 		t.Fatal(err)
 	}
 	// Antigravity 3P session running Claude Opus ($200) must not count against Claude Code quota.
 	if _, err := e.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli, cli_id, model, title, repo, started_at, last_seen_at) VALUES (?,?,?,?,?,?,?,?,?)`,
-		uid, "chiron", "antigravity", "s3p", "claude-opus-5-5", "3p", "acme/app", e.hour(-2), e.hour(-2)); err != nil {
+		uid, "devbox", "antigravity", "s3p", "claude-opus-5-5", "3p", "acme/app", e.hour(-2), e.hour(-2)); err != nil {
 		t.Fatal(err)
 	}
 	// $20 of Claude Code Opus + $200 of Antigravity 3P Opus + $300 of Gemini Neon.
@@ -430,9 +430,9 @@ func TestUsdPerWeekPctExcludesNonClaudeModels(t *testing.T) {
 		(?,?,?,?,?,?,?),
 		(?,?,?,?,?,?,?),
 		(?,?,?,?,?,?,?)`,
-		uid, e.hour(-2), "chiron", "sc", "acme/app", "claude-opus-5-5", 1_000_000, // $20
-		uid, e.hour(-2), "chiron", "s3p", "acme/app", "claude-opus-5-5", 10_000_000, // $200 (antigravity:3p)
-		uid, e.hour(-2), "chiron", "sg", "acme/app", "gemini-4-neon", 20_000_000); err != nil { // $300
+		uid, e.hour(-2), "devbox", "sc", "acme/app", "claude-opus-5-5", 1_000_000, // $20
+		uid, e.hour(-2), "devbox", "s3p", "acme/app", "claude-opus-5-5", 10_000_000, // $200 (antigravity:3p)
+		uid, e.hour(-2), "devbox", "sg", "acme/app", "gemini-4-neon", 20_000_000); err != nil { // $300
 		t.Fatal(err)
 	}
 	book, _, err := e.s.loadPrices(e.ctx)
@@ -465,9 +465,9 @@ func TestReviewQuotaDeltaPoolIsolationAndMythos(t *testing.T) {
 		(?,?,?,?,?,?,?),
 		(?,?,?,?,?,?,?),
 		(?,?,?,?,?,?,?)`,
-		uid, startMS-2*60_000, QuotaPoolClaude, "five_hour", 20, claudeReset, "chiron",
-		uid, startMS, QuotaPoolAntigravityGemini, "five_hour", 80, agyReset, "chiron",
-		uid, endMS, QuotaPoolClaude, "five_hour", 25, claudeReset, "chiron"); err != nil {
+		uid, startMS-2*60_000, QuotaPoolClaude, "five_hour", 20, claudeReset, "devbox",
+		uid, startMS, QuotaPoolAntigravityGemini, "five_hour", 80, agyReset, "devbox",
+		uid, endMS, QuotaPoolClaude, "five_hour", 25, claudeReset, "devbox"); err != nil {
 		t.Fatal(err)
 	}
 	pts, ok := e.s.quotaDeltaInInterval(e.ctx, uid, startMS, endMS)
@@ -480,4 +480,72 @@ func TestReviewQuotaDeltaPoolIsolationAndMythos(t *testing.T) {
 	if isClaudeModel("gemini-4-neon") || isClaudeModel("gpt-oss-120b") {
 		t.Errorf("isClaudeModel falsely matched non-Claude model")
 	}
+	// Antigravity 3P pool only covers Claude and GPT models, not grok/deepseek/muse (4600.6).
+	if !modelInQuotaPool("claude-sonnet-5-5", QuotaPoolAntigravity3P) || !modelInQuotaPool("gpt-5.4", QuotaPoolAntigravity3P) {
+		t.Errorf("modelInQuotaPool must include claude and gpt in antigravity:3p")
+	}
+	if modelInQuotaPool("grok-4", QuotaPoolAntigravity3P) || modelInQuotaPool("deepseek-v4.1-flash", QuotaPoolAntigravity3P) || modelInQuotaPool("gemini-4-neon", QuotaPoolAntigravity3P) {
+		t.Errorf("modelInQuotaPool falsely included non-3P model in antigravity:3p")
+	}
+}
+
+// A non-Claude runner job (e.g. antigravity) with Claude helpers must NOT have
+// its non-Claude main driver session attributed to Claude Code automation even
+// when session_ids includes the main driver session, and malformed/empty JSON
+// in non-Claude runner_jobs rows must not break guardJobs, guardSpend, or
+// RunGuardWatch (WP-2403, PR #798 #10220, Audit #4600.1).
+func TestQuotaGuardNonClaudeMainWithClaudeHelpersAndMalformedJSON(t *testing.T) {
+	g := newGuardEnv(t)
+	uid := g.me.User.ID
+	h0 := g.h(2 * time.Hour)
+	g.reading(-time.Hour, 20)
+	g.reading(2*time.Hour, 20)
+	g.reading(3*time.Hour, 30)
+	// Seed non-Claude jobs with empty/malformed result & input JSON — SQLite
+	// json_extract without json_valid fails with "malformed JSON".
+	g.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES
+		(?, 'agent', 'codex fail', 'codex', '', 'failed', 600, 'automation_step', '', ?, ?, ?),
+		(?, 'agent', 'agy fail', 'antigravity', 'not-json', 'failed', 600, 'automation_step', 'plain text error', ?, ?, ?),
+		(?, 'audit', 'agy audit', 'antigravity', ?, 'done', 600, 'automation_step', ?, ?, ?, ?)`,
+		uid, h0, h0+10_000, h0+20_000,
+		uid, h0, h0+10_000, h0+20_000,
+		uid,
+		`{"helpers":{"cli":"claude","model":"haiku"}}`,
+		`{"tokens":{"cost_usd":20.0},"session_id":"agy-main-303","session_ids":["agy-main-303","helper-cl-303"],"helper_session_ids":["helper-cl-303"],"helpers":[{"cost_usd":1.5}]}`,
+		h0, h0+30_000, h0+90_000)
+	// Register agy-main-303 under cli='antigravity' (Antigravity 3P pool).
+	g.exec(`INSERT INTO agent_sessions(user_id, machine, cli, cli_id, model, title, repo, started_at, last_seen_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+		uid, "devbox", "antigravity", "agy-main-303", "claude-sonnet-5-5", "agy audit", "acme/app", h0, h0)
+	// Usage hours: $20 of Antigravity 3P Claude on agy-main-303 (must be excluded)
+	// + $1.5 of Claude Haiku helper on helper-cl-303 (must be automation)
+	// + $10 of person's Claude Sonnet.
+	g.exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES
+		(?,?,?,?,?,?,?),
+		(?,?,?,?,?,?,?),
+		(?,?,?,?,?,?,?)`,
+		uid, h0, "devbox", "agy-main-303", "acme/app", "claude-sonnet-5-5", 2_000_000, // $20 (Antigravity 3P)
+		uid, h0, "devbox", "helper-cl-303", "acme/app", "claude-haiku-5-5", 300_000, // $1.5 (Claude helper)
+		uid, h0, "devbox", "person-s1", "acme/app", "claude-sonnet-5-5", 1_000_000) // $10 (person)
+
+	rep, err := g.s.QuotaGuard(g.ctx, g.me, UsageQuery{}, true)
+	if err != nil {
+		t.Fatalf("QuotaGuard failed (malformed JSON?): %v", err)
+	}
+	c := rep.Now
+	// Total Claude Code spend should be ~$11.5 ($1.5 helper + $10 person), NOT ~$31.5!
+	if c.CostUSD < 11.0 || c.CostUSD > 12.0 {
+		t.Fatalf("CostUSD = %.2f, want ~11.50 (Antigravity 3P main leaked into Claude quota?)", c.CostUSD)
+	}
+	if c.AutomationUSD < 1.4 || c.AutomationUSD > 1.6 {
+		t.Fatalf("AutomationUSD = %.2f, want ~1.50", c.AutomationUSD)
+	}
+	// Live guardSpend and RunGuardWatch must also succeed with malformed JSON rows present.
+	autoLive, allLive, err := g.s.guardSpend(g.ctx, uid, time.UnixMilli(h0), time.UnixMilli(h0).Add(time.Hour))
+	if err != nil {
+		t.Fatalf("guardSpend failed on malformed JSON rows: %v", err)
+	}
+	if autoLive < 1.4 || autoLive > 1.6 || allLive < 1.4 || allLive > 1.6 {
+		t.Fatalf("guardSpend = (%.2f, %.2f), want (~1.50, ~1.50)", autoLive, allLive)
+	}
+	g.s.RunGuardWatch(g.ctx)
 }

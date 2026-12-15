@@ -679,8 +679,8 @@ func (s *Service) guardSpend(ctx context.Context, uid int64, from, to time.Time)
 	if err := rows.Close(); err != nil {
 		return 0, 0, err
 	}
-	// #nosec G202 -- sqlGuardClaudeRunnerJob is a constant SQL predicate
-	jrows, err := s.db.R.QueryContext(ctx, `SELECT cli, started_at, finished_at, coalesce(input, ''), coalesce(result, '') FROM runner_jobs
+	// #nosec G202 -- sqlGuardJobFields and sqlGuardClaudeRunnerJob are constant SQL fragments
+	jrows, err := s.db.R.QueryContext(ctx, `SELECT cli, started_at, finished_at, `+sqlGuardJobFields+` FROM runner_jobs
 		WHERE `+sqlGuardClaudeRunnerJob+`
 		AND finished_at >= ? AND owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
 		AND started_at IS NOT NULL AND started_at <= ?`,
@@ -690,12 +690,13 @@ func (s *Service) guardSpend(ctx context.Context, uid int64, from, to time.Time)
 	}
 	defer jrows.Close()
 	for jrows.Next() {
-		var cli, input, result string
+		var cli, helpersCLI, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON string
+		var tokensCost float64
 		var start, end int64
-		if err := jrows.Scan(&cli, &start, &end, &input, &result); err != nil {
+		if err := jrows.Scan(&cli, &start, &end, &helpersCLI, &tokensCost, &sessionID, &sessionIDsJSON, &helperSessionIDsJSON, &helpersJSON); err != nil {
 			return 0, 0, err
 		}
-		cost, _ := guardJobClaudeInfo(cli, input, result)
+		cost, _ := guardJobClaudeFields(cli, helpersCLI, tokensCost, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON)
 		if cost <= 0 {
 			continue
 		}

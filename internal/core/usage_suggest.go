@@ -176,7 +176,8 @@ func modelInQuotaPool(model, pool string) bool {
 	case QuotaPoolAntigravityGemini:
 		return modelFamilyOf(model) == "gemini"
 	case QuotaPoolAntigravity3P:
-		return modelFamilyOf(model) != "gemini"
+		fam := modelFamilyOf(model)
+		return fam == "claude" || fam == "gpt"
 	default:
 		return true
 	}

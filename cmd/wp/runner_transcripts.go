@@ -176,7 +176,7 @@ func (p *runnerProc) keepTranscripts(ctx context.Context, run *jobRun, in agentJ
 		}
 		if len(extra) > 0 {
 			all := extra
-			if drv != nil && drv.sessionID != "" {
+			if in.CLI == "claude" && drv != nil && drv.sessionID != "" {
 				all = mergeSessionIDs([]string{drv.sessionID}, extra)
 			}
 			link["session_ids"] = all
@@ -221,7 +221,11 @@ func (p *runnerProc) keepTranscripts(ctx context.Context, run *jobRun, in agentJ
 	if meta.SessionID != "" {
 		link["session_id"] = meta.SessionID
 	}
-	if all := mergeSessionIDs([]string{meta.SessionID}, meta.Sessions); len(all) > 0 {
+	var mainSession []string
+	if in.CLI == "claude" && meta.SessionID != "" {
+		mainSession = []string{meta.SessionID}
+	}
+	if all := mergeSessionIDs(mainSession, meta.Sessions); len(all) > 0 {
 		link["session_ids"] = all
 	}
 	if len(mains) > 0 {

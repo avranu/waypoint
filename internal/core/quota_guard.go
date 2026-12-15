@@ -710,6 +710,13 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 		if cost <= 0 {
 			continue
 		}
+		// Skip sessions registered under a non-Claude CLI (e.g. Antigravity 3P
+		// running Claude models draws from antigravity:3p, not Claude Code),
+		// even if the session ran inside a runner worktree or appeared in a
+		// non-Claude job's session_ids.
+		if nonClaude[[2]string{machine, session}] {
+			continue
+		}
 		if list, ok := bySess[session]; ok {
 			get(hour).cost += cost
 			id := jobOf(list, hour)
@@ -732,11 +739,6 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 				}
 				g.jobSessions[key] = true
 			}
-			continue
-		}
-		// Skip sessions registered under a non-Claude CLI (e.g. Antigravity 3P
-		// running Claude models draws from antigravity:3p, not Claude Code).
-		if nonClaude[[2]string{machine, session}] {
 			continue
 		}
 		get(hour).cost += cost
@@ -802,47 +804,31 @@ type guardJob struct {
 	sessions       []string // all Claude CLI session ids (main + helpers)
 }
 
-// guardJobClaudeInfo extracts the Claude-only reported cost (USD) and all
-// Claude CLI session IDs for a runner job. Non-Claude jobs (e.g. gateway) only
-// contribute their non-reused Claude helper costs and helper session IDs, never
-// their main model's tokens.cost_usd.
-func guardJobClaudeInfo(cli, input, result string) (cost float64, sessions []string) {
-	var res struct {
-		Tokens struct {
-			CostUSD float64 `json:"cost_usd"`
-		} `json:"tokens"`
-		SessionID        string   `json:"session_id"`
-		SessionIDs       []string `json:"session_ids"`
-		HelperSessionIDs []string `json:"helper_session_ids"`
-		Helpers          []struct {
+// guardJobClaudeFields extracts the Claude-only reported cost (USD) and all
+// Claude CLI session IDs from the SQL-projected fields of a runner job (avoiding
+// transferring/parsing large input prompts or result answers/findings).
+// Non-Claude jobs (e.g. gateway, antigravity) only contribute their non-reused
+// Claude helper costs and Claude helper session IDs, never their main driver's
+// tokens.cost_usd or non-Claude session_id.
+func guardJobClaudeFields(cli, helpersCLI string, tokensCost float64, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON string) (cost float64, sessions []string) {
+	helpersClaude := helpersCLI == "" || helpersCLI == "claude"
+	if cli == "claude" && tokensCost > 0 {
+		cost += tokensCost
+	}
+	if helpersClaude && helpersJSON != "" {
+		var helpers []struct {
 			CostUSD float64 `json:"cost_usd"`
 			Reused  bool    `json:"reused"`
-		} `json:"helpers"`
-	}
-	if result != "" {
-		_ = json.Unmarshal([]byte(result), &res)
-	}
-	helpersClaude := true
-	if input != "" {
-		var in struct {
-			Helpers *struct {
-				CLI string `json:"cli"`
-			} `json:"helpers"`
 		}
-		if json.Unmarshal([]byte(input), &in) == nil && in.Helpers != nil && in.Helpers.CLI != "" && in.Helpers.CLI != "claude" {
-			helpersClaude = false
-		}
-	}
-	if cli == "claude" && res.Tokens.CostUSD > 0 {
-		cost += res.Tokens.CostUSD
-	}
-	if helpersClaude {
-		for _, h := range res.Helpers {
-			if !h.Reused && h.CostUSD > 0 {
-				cost += h.CostUSD
+		if json.Unmarshal([]byte(helpersJSON), &helpers) == nil {
+			for _, h := range helpers {
+				if !h.Reused && h.CostUSD > 0 {
+					cost += h.CostUSD
+				}
 			}
 		}
 	}
+	mainID := strings.TrimSpace(sessionID)
 	seen := map[string]bool{}
 	add := func(id string) {
 		id = strings.TrimSpace(id)
@@ -852,16 +838,28 @@ func guardJobClaudeInfo(cli, input, result string) (cost float64, sessions []str
 		}
 	}
 	if cli == "claude" {
-		add(res.SessionID)
+		add(mainID)
 	}
-	if cli == "claude" || helpersClaude {
-		for _, id := range res.SessionIDs {
-			add(id)
+	if (cli == "claude" || helpersClaude) && sessionIDsJSON != "" {
+		var ids []string
+		if json.Unmarshal([]byte(sessionIDsJSON), &ids) == nil {
+			for _, id := range ids {
+				if cli != "claude" && strings.TrimSpace(id) == mainID && mainID != "" {
+					continue
+				}
+				add(id)
+			}
 		}
 	}
-	if helpersClaude {
-		for _, id := range res.HelperSessionIDs {
-			add(id)
+	if helpersClaude && helperSessionIDsJSON != "" {
+		var ids []string
+		if json.Unmarshal([]byte(helperSessionIDsJSON), &ids) == nil {
+			for _, id := range ids {
+				if cli != "claude" && strings.TrimSpace(id) == mainID && mainID != "" {
+					continue
+				}
+				add(id)
+			}
 		}
 	}
 	return cost, sessions
@@ -869,8 +867,21 @@ func guardJobClaudeInfo(cli, input, result string) (cost float64, sessions []str
 
 // sqlGuardClaudeRunnerJob is the shared SQL predicate selecting runner_jobs
 // rows that ran Claude as their main driver and/or via Claude helpers
-// (used identically by guardJobs, RunGuardWatch, and guardSpend).
-const sqlGuardClaudeRunnerJob = `(cli = 'claude' OR json_extract(result, '$.helpers') IS NOT NULL OR json_extract(result, '$.helper_session_ids') IS NOT NULL OR json_extract(result, '$.session_ids') IS NOT NULL OR json_extract(input, '$.helpers.cli') = 'claude')`
+// (used identically by guardJobs, RunGuardWatch, and guardSpend). json_valid
+// guards every json_extract so malformed or empty result/input columns never
+// abort the query.
+const sqlGuardClaudeRunnerJob = `(cli = 'claude' OR (json_valid(result) AND (json_extract(result, '$.helpers') IS NOT NULL OR json_extract(result, '$.helper_session_ids') IS NOT NULL OR json_extract(result, '$.session_ids') IS NOT NULL)) OR (json_valid(input) AND json_extract(input, '$.helpers.cli') = 'claude'))`
+
+// sqlGuardJobFields projects only the small JSON subfields needed by
+// guardJobClaudeFields, avoiding transferring full input prompts and audit
+// result answers/findings from SQLite.
+const sqlGuardJobFields = `
+	CASE WHEN json_valid(input) THEN coalesce(CAST(json_extract(input, '$.helpers.cli') AS TEXT), '') ELSE '' END,
+	CASE WHEN json_valid(result) THEN coalesce(CAST(json_extract(result, '$.tokens.cost_usd') AS REAL), 0) ELSE 0 END,
+	CASE WHEN json_valid(result) THEN coalesce(CAST(json_extract(result, '$.session_id') AS TEXT), '') ELSE '' END,
+	CASE WHEN json_valid(result) THEN coalesce(CAST(json_extract(result, '$.session_ids') AS TEXT), '') ELSE '' END,
+	CASE WHEN json_valid(result) THEN coalesce(CAST(json_extract(result, '$.helper_session_ids') AS TEXT), '') ELSE '' END,
+	CASE WHEN json_valid(result) THEN coalesce(CAST(json_extract(result, '$.helpers') AS TEXT), '') ELSE '' END`
 
 // runnerJobIDFromCwd extracts the runner job ID from a waypoint-runner
 // worktree path such as ".../waypoint-runner/work/job12345-987654" (or a
@@ -922,8 +933,8 @@ func guardNonClaudeSessionsWith(ctx context.Context, q queryer, uid, since int64
 // helpers) overlapping [first, before), with all linked Claude session IDs
 // (recorded on the job result or matched via legacy runner worktree cwd).
 func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]guardJob, error) {
-	// #nosec G202 -- sqlGuardClaudeRunnerJob is a constant SQL predicate
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, cli, started_at, finished_at, coalesce(input, ''), coalesce(result, '') FROM runner_jobs
+	// #nosec G202 -- sqlGuardJobFields and sqlGuardClaudeRunnerJob are constant SQL fragments
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, cli, started_at, finished_at, `+sqlGuardJobFields+` FROM runner_jobs
 		WHERE owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
 		AND `+sqlGuardClaudeRunnerJob+`
 		AND started_at IS NOT NULL AND finished_at IS NOT NULL AND started_at < ? AND finished_at >= ?`,
@@ -935,12 +946,13 @@ func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]gu
 	byID := map[int64]int{}
 	for rows.Next() {
 		var id, start, end int64
-		var cli, input, result string
-		if err := rows.Scan(&id, &cli, &start, &end, &input, &result); err != nil {
+		var cli, helpersCLI, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON string
+		var tokensCost float64
+		if err := rows.Scan(&id, &cli, &start, &end, &helpersCLI, &tokensCost, &sessionID, &sessionIDsJSON, &helperSessionIDsJSON, &helpersJSON); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
-		cost, sessions := guardJobClaudeInfo(cli, input, result)
+		cost, sessions := guardJobClaudeFields(cli, helpersCLI, tokensCost, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON)
 		byID[id] = len(out)
 		out = append(out, guardJob{id: id, start: start, end: end, cost: cost, sessions: sessions})
 	}
