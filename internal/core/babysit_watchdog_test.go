@@ -205,6 +205,14 @@ func TestWatchdogLeavesAlone(t *testing.T) {
 		{"review gate", BabysitNeedsPerson, "review gate: audit #3 found something", 30 * time.Hour},
 		{"change request", BabysitNeedsPerson, "carol asked for changes", 30 * time.Hour},
 		{"watching for something else", BabysitWatching, "waiting for a runner", 30 * time.Hour},
+		{"outside PR", BabysitNeedsPerson, "from outside; waiting for a person to approve it", 30 * time.Hour},
+		{"waiting for a person", BabysitNeedsPerson, "waiting for a person to decide", 30 * time.Hour},
+		{"goal drift stop", BabysitNeedsPerson, driftStopReason + `drifts from goal "ship v2"`, 30 * time.Hour},
+		{"stacked on closed PR", BabysitNeedsPerson, stackClosedPrefix + ": main", 30 * time.Hour},
+		{"human draft PR", BabysitNeedsPerson, reasonDraft, 30 * time.Hour},
+		{"merge refused", BabysitNeedsPerson, mergeFailedNote + "the person who armed it is gone", 30 * time.Hour},
+		{"cancelled checks", BabysitNeedsPerson, cancelledChecksWait + "ci / test), not failed by the code; Waypoint re-ran them 3 times and they were cancelled again.", 30 * time.Hour},
+		{"full run stalled", BabysitNeedsPerson, "full run hasn't finished since it was marked ready (1 of 3 checks) in 120m (default)", 30 * time.Hour},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			be := startRested(t, tc.state, tc.wait, tc.rest)
@@ -607,4 +615,76 @@ func TestWatchdogAlertsWhenNoCIRunStarted(t *testing.T) {
 			t.Fatalf("after late CI pass, babysit state = %q, want queued or merged", b.State)
 		}
 	})
+}
+
+// WP-2456: the 6h watchdog must not flip an outside PR out of needs_person or
+// loop appending dead session rounds every 6h on a permanent gate refusal
+// (such as a fork PR).
+func TestWatchdogDoesNotReviveOutsidePROrLoopPermanentSessionHandover(t *testing.T) {
+	t.Run("outside PR stays untouched in needs_person", func(t *testing.T) {
+		be := startRested(t, BabysitNeedsPerson, "from outside; waiting for a person to approve it", 8*time.Hour)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET outside = 1 WHERE id = ?`, be.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+		be.revive()
+		b := be.babysit()
+		if b.State != BabysitNeedsPerson || len(be.jobs()) != 0 || len(b.Rounds) != 0 {
+			t.Fatalf("watchdog acted on outside PR: state=%s wait=%q jobs=%v rounds=%+v", b.State, b.Wait, be.jobs(), b.Rounds)
+		}
+	})
+
+	t.Run("permanent gate refusal does not append dead session rounds every 6h", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		// Turn PR #7 into a fork on the forge so babysitGateFor permanently refuses runner dispatch.
+		be.sg.mu.Lock()
+		fp := bsPR
+		fp.HeadRepo = "other/app"
+		be.sg.prs[mk(be.f, pr.Repo, pr.Number)] = &fp
+		be.sg.mu.Unlock()
+
+		// Record round 1 handed over to session (non-recoverable) on the same head.
+		roundsJSON := `[{"n":1,"sha":"7777777aaaa","to":"session","why":"it comes from a fork","recoverable":false}]`
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, round = 1, round_sha = '7777777aaaa', rounds = ?, job_id = NULL, wait_at = ? WHERE pr_id = ?`,
+			BabysitNeedsPerson, "round 1 needs a person (no live session): it comes from a fork", roundsJSON, be.s.now().Add(-8*time.Hour).UnixMilli(), pr.ID); err != nil {
+			t.Fatal(err)
+		}
+
+		be.revive()
+		be.rested(8 * time.Hour)
+		be.revive()
+		b := be.babysit()
+		if len(b.Rounds) != 1 || len(be.jobs()) != 0 {
+			t.Fatalf("watchdog appended dead rounds on fork PR: rounds=%+v jobs=%v", b.Rounds, be.jobs())
+		}
+	})
+}
+
+// WP-2456: cancelled-only checks and stalled full runs refresh checks hourly
+// without firing an LLM assessor round, so a late CI pass recovers cleanly.
+func TestWatchdogRefreshesCancelledAndStalledFullRunWithoutFiringAssessor(t *testing.T) {
+	for _, tc := range []struct {
+		name, wait string
+	}{
+		{"cancelled checks", cancelledChecksWait + "ci / test), not failed by the code; Waypoint re-ran them 3 times and they were cancelled again."},
+		{"stalled full run", "full run hasn't finished since it was marked ready (1 of 3 checks) in 120m (default)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := startRested(t, BabysitNeedsPerson, tc.wait, 8*time.Hour)
+			be.sg.setChecks("7777777aaaa", CommitCheck{Name: "ci / test", State: CheckSuccess})
+			be.revive()
+			if len(be.jobs()) != 0 {
+				t.Fatalf("watchdog fired an assessor job on %s: %v", tc.name, be.jobs())
+			}
+			var ciState string
+			if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state FROM ci_heads WHERE sha = '7777777aaaa'`).Scan(&ciState); err != nil {
+				t.Fatal(err)
+			}
+			if ciState != "passed" {
+				t.Fatalf("expected hourly check refresh to update ci_heads to passed, got %q", ciState)
+			}
+		})
+	}
 }

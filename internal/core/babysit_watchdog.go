@@ -36,6 +36,9 @@ const (
 	joinLineChecksError = ": its checks haven't passed on its head"
 	// noCIRunWait starts the wait of a babysit whose head never got a CI run.
 	noCIRunWait = "no CI run started on "
+	// cancelledChecksWait starts the wait of a babysit whose failed checks were
+	// all cancelled by the forge/CI runner rather than failing in code (WP-354).
+	cancelledChecksWait = "every failed check was cancelled ("
 	// readyUpdatesAtOnce is how many ready, unarmed pull requests of one base
 	// run checks at once on being brought up to date: one repository's full
 	// suite can take two hours, and every update starts one.
@@ -183,12 +186,15 @@ func (s *Service) reviveRound(ctx context.Context, prID int64) (readChecks bool)
 	if err != nil || (pr.State != "open" && pr.State != "draft") {
 		return false
 	}
+	if pr.Outside {
+		return false
+	}
 	idle := s.now().Sub(b.WaitSince)
 	s.noticeRest(ctx, b, pr, idle)
 	if b.State == BabysitWatching {
 		return (watchingStaleChecks(b.Wait) || (missingCIHead(pr) && !personsWait(b.Wait))) && idle >= babysitChecksStale
 	}
-	if b.State == BabysitNeedsPerson && strings.HasPrefix(b.Wait, noCIRunWait) {
+	if b.State == BabysitNeedsPerson && (strings.HasPrefix(b.Wait, noCIRunWait) || isFullRunReason(b.Wait) || strings.HasPrefix(b.Wait, cancelledChecksWait)) {
 		return idle >= babysitChecksStale
 	}
 	if b.State != BabysitNeedsPerson || idle < babysitStaleAfter || parkedOn(b, pr.HeadSHA) {
@@ -204,10 +210,22 @@ func (s *Service) reviveRound(ctx context.Context, prID int64) (readChecks bool)
 		}
 		return false
 	}
-	if r := lastRound(b); r != nil && r.To == "session" && sameSHA(b.RoundSHA, pr.HeadSHA) && isRecoverableSessionRound(*r) {
-		// Don't loop appending dead "session" rounds every 6h when no runner
-		// can take it; CheckBabysits recovers automatically once a runner is ready.
-		return false
+	if r := lastRound(b); r != nil && r.To == "session" && sameSHA(b.RoundSHA, pr.HeadSHA) {
+		if isRecoverableSessionRound(*r) {
+			// Don't loop appending dead "session" rounds every 6h when no runner
+			// can take it; CheckBabysits recovers automatically once a runner is ready.
+			return false
+		}
+		if s.babysitSessionActive(ctx, b.sessionID) {
+			// A live session already owns the handover on this head.
+			return false
+		}
+		if why, _ := s.babysitGateFor(ctx, b, pr); why != "" {
+			// A permanent gate refusal (fork, unauthorized author, etc.) still
+			// blocks runner dispatch; firing the watchdog would only append another
+			// dead "session" round every 6h (WP-2456).
+			return false
+		}
 	}
 	var findings []string
 	if auditHoldReason(b.Wait) {
@@ -321,11 +339,23 @@ func (s *Service) handoffStall(ctx context.Context, pr *PullRequest, wait string
 // staleWaitRevivable: a needs_person wait the watchdog may act on. A parked
 // question already asks someone; a protected-file handoff already has a task
 // for a session (refusedOutsideDiff makes the exception, for a refusal whose
-// files the pull request doesn't change); a person's review gate or change
-// request is theirs to lift.
+// files the pull request doesn't change); a person's review gate, change
+// request, outside-PR approval, draft status, goal-drift stop, closed stack
+// base, forge merge refusal, or external CI cancellation/stall is not fixed
+// by firing an LLM assessor round (WP-2456).
 func staleWaitRevivable(wait string) bool {
-	return !strings.HasPrefix(wait, parkWait) && !strings.Contains(wait, "protected files") &&
-		!strings.HasPrefix(wait, "review gate: ") && !strings.HasSuffix(wait, " asked for changes")
+	return !strings.HasPrefix(wait, parkWait) &&
+		!strings.Contains(wait, "protected files") &&
+		!strings.HasPrefix(wait, "review gate: ") &&
+		!strings.HasSuffix(wait, " asked for changes") &&
+		!strings.HasPrefix(wait, "from outside;") &&
+		!strings.HasPrefix(wait, "waiting for a person") &&
+		!strings.HasPrefix(wait, driftStopReason) &&
+		!strings.HasPrefix(wait, stackClosedPrefix) &&
+		wait != reasonDraft &&
+		!strings.HasPrefix(wait, mergeFailedNote) &&
+		!strings.HasPrefix(wait, cancelledChecksWait) &&
+		!isFullRunReason(wait)
 }
 
 // refusedOutsideDiff: the babysit waits on a round's fix refused for

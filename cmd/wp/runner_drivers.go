@@ -152,22 +152,30 @@ func excerpt(s string, n int) string {
 // callClock times an agent's tool calls, so a job that runs out of time
 // can say where the time went (WP-1597): an hour spent waiting for a test
 // slot and an hour spent on the work call for different fixes, and the log
-// alone has no times in it. It also tracks currently open calls and
-// consecutive byte-for-byte identical calls for liveness/spin-loop checks.
+// alone has no times in it. It also tracks currently open calls, consecutive
+// byte-for-byte identical calls, and repeated polling/wait loops with no file
+// edits or git progress for liveness/circuit-breaker checks.
 type callClock struct {
-	mu            sync.Mutex
-	open          map[string]timedCall
-	done          []timedCall
-	total         int
-	now           func() time.Time
-	lastSig       string
-	lastWhat      string
-	lastSigID     string
-	lastResultSig string
-	hasResultSig  bool
-	streakStart   time.Time
-	repeatRuns    int
-	spinWhat      string
+	mu              sync.Mutex
+	open            map[string]timedCall
+	done            []timedCall
+	total           int
+	now             func() time.Time
+	lastSig         string
+	lastWhat        string
+	lastSigID       string
+	lastResultSig   string
+	hasResultSig    bool
+	streakStart     time.Time
+	repeatRuns      int
+	spinWhat        string
+	pollShellLoops  int
+	pollWaitCalls   int
+	pollStatusCalls int
+	totalPollCalls  int
+	pollLastWhat    string
+	pollTripReason  string
+	pollTrippedKind string
 }
 
 type timedCall struct {
@@ -188,11 +196,288 @@ const (
 // producing identical results (with no other tool calls or git progress in
 // between) indicate a wedged spin loop. spinRapidWindow distinguishes tight
 // non-error spin loops from slow legitimate status polling; repeated identical
-// tool errors (is_error: true) trip regardless of pacing. Vars for tests.
+// tool errors (is_error: true) trip regardless of pacing.
+//
+// pollShellLoopLimit, pollWaitToolLimit, and pollStatusLimit bound unattended
+// polling/wait loops (Bash while/until/for+sleep loops, Monitor/sleep/watch
+// calls, or repeated remote CI/PR status polls) with no intervening file edits
+// or git progress (WP-2456). Vars for tests.
 var (
-	spinLoopLimit   = 15
-	spinRapidWindow = 5 * time.Minute
+	spinLoopLimit      = 15
+	spinRapidWindow    = 5 * time.Minute
+	pollShellLoopLimit = 3
+	pollWaitToolLimit  = 10
+	pollStatusLimit    = 15
 )
+
+type pollKind uint8
+
+const (
+	pollNone pollKind = iota
+	pollWaitTool
+	pollShellLoop
+	pollBashWait
+	pollRemoteStatus
+)
+
+func isEditTool(name string) bool {
+	switch name {
+	case "Edit", "Write", "MultiEdit", "NotebookEdit", "ApplyPatch",
+		"write_file", "edit_file", "replace_file_content", "multi_replace_file_content":
+		return true
+	}
+	return false
+}
+
+func toolPollKind(name string, input map[string]any) pollKind {
+	switch name {
+	case "Monitor", "ScheduleWakeup", "Sleep", "TaskOutput", "BashOutput", "schedule":
+		return pollWaitTool
+	case "Bash":
+		cmd, _ := input["command"].(string)
+		return bashPollKind(cmd)
+	}
+	return pollNone
+}
+
+// bashPollKind classifies a Bash command for polling/wait circuit-breaker
+// checks without false positives on quoted strings or local test-slot commands
+// (wp slot, wp test, wp testsum).
+func bashPollKind(cmd string) pollKind {
+	return bashPollKindDepth(cmd, 0)
+}
+
+func bashPollKindDepth(cmd string, depth int) pollKind {
+	if strings.TrimSpace(cmd) == "" || depth > 3 {
+		return pollNone
+	}
+	hasLoop := bashHasLoopKeyword(cmd)
+	var hasSleep, hasRemoteWatch, hasRemoteStatus bool
+	var walk func(cmds []*guardCmd)
+	walk = func(cmds []*guardCmd) {
+		for _, sc := range cmds {
+			for _, sub := range sc.Subs {
+				walk(sub)
+			}
+			words := skipEnvPrefix(sc.Words)
+			if len(words) == 0 {
+				continue
+			}
+			prog := filepath.Base(words[0])
+			switch prog {
+			case "sleep":
+				hasSleep = true
+			case "watch":
+				hasRemoteWatch = true
+			case "gh":
+				subs, watchFlag := cmdSubwords(words[1:])
+				if len(subs) >= 2 {
+					two := subs[0] + " " + subs[1]
+					switch two {
+					case "run watch":
+						hasRemoteWatch = true
+					case "pr checks":
+						if watchFlag {
+							hasRemoteWatch = true
+						} else {
+							hasRemoteStatus = true
+						}
+					case "run view", "run list", "pr view", "pr status":
+						hasRemoteStatus = true
+					}
+				}
+			case "wp":
+				subs, _ := cmdSubwords(words[1:])
+				if len(subs) >= 2 {
+					two := subs[0] + " " + subs[1]
+					switch two {
+					case "pr wait", "ci wait", "request wait":
+						hasRemoteWatch = true
+					case "pr show", "pr status", "ci status":
+						hasRemoteStatus = true
+					}
+				}
+			case "sh", "bash", "zsh", "dash":
+				if script := shellDashCArg(words[1:]); script != "" {
+					switch bashPollKindDepth(script, depth+1) {
+					case pollShellLoop:
+						hasLoop, hasSleep = true, true
+					case pollBashWait:
+						hasRemoteWatch = true
+					case pollRemoteStatus:
+						hasRemoteStatus = true
+					}
+				}
+			}
+		}
+	}
+	walk(parseShell(cmd))
+	switch {
+	case hasSleep && hasLoop:
+		return pollShellLoop
+	case hasSleep || hasRemoteWatch:
+		return pollBashWait
+	case hasRemoteStatus:
+		return pollRemoteStatus
+	default:
+		return pollNone
+	}
+}
+
+func skipEnvPrefix(words []string) []string {
+	i := 0
+	for i < len(words) {
+		w := words[i]
+		if w == "env" {
+			i++
+			for i < len(words) && strings.HasPrefix(words[i], "-") {
+				i++
+			}
+			continue
+		}
+		if eq := strings.IndexByte(w, '='); eq > 0 && isShellIdent(w[:eq]) {
+			i++
+			continue
+		}
+		break
+	}
+	return words[i:]
+}
+
+func isShellIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || (i > 0 && r >= '0' && r <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func cmdSubwords(args []string) (subs []string, watchFlag bool) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--watch" || a == "-w" {
+			watchFlag = true
+			continue
+		}
+		switch a {
+		case "-R", "--repo", "-p", "--project", "-C":
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			continue
+		}
+		if len(subs) < 2 {
+			subs = append(subs, a)
+		}
+	}
+	return subs, watchFlag
+}
+
+func shellDashCArg(args []string) string {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return ""
+		}
+		if a == "-c" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c')) {
+			if i+1 < len(args) {
+				return args[i+1]
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+// bashHasLoopKeyword reports whether s contains an unquoted, uncommented shell
+// loop keyword (while, until, or for) in command position.
+func bashHasLoopKeyword(s string) bool {
+	var inSingle, inDouble, escaped, inComment bool
+	atCmdPos := true
+	var tok strings.Builder
+	flush := func() bool {
+		if tok.Len() == 0 {
+			return false
+		}
+		w := tok.String()
+		tok.Reset()
+		if atCmdPos {
+			switch w {
+			case "while", "until", "for":
+				return true
+			case "then", "do", "else", "elif", "if", "!":
+				return false
+			}
+			if eq := strings.IndexByte(w, '='); eq > 0 && isShellIdent(w[:eq]) {
+				return false
+			}
+			atCmdPos = false
+		}
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inComment {
+			if c == '\n' {
+				inComment = false
+				atCmdPos = true
+			}
+			continue
+		}
+		if escaped {
+			escaped = false
+			tok.WriteByte(c)
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '#':
+			if tok.Len() == 0 {
+				inComment = true
+			} else {
+				tok.WriteByte(c)
+			}
+		case ' ', '\t', '\r':
+			if flush() {
+				return true
+			}
+		case '\n', ';', '&', '|', '(', ')', '{', '}':
+			if flush() {
+				return true
+			}
+			atCmdPos = true
+		default:
+			tok.WriteByte(c)
+		}
+	}
+	return flush()
+}
 
 func toolCallSig(name string, input map[string]any) string {
 	if name == "" || len(input) == 0 {
@@ -213,13 +498,35 @@ func (c *callClock) clock() time.Time {
 }
 
 func (c *callClock) begin(id, what string) {
-	c.beginSig(id, what, "", isWaiterWhat(what))
+	name, rest, _ := strings.Cut(strings.TrimSpace(what), " ")
+	var input map[string]any
+	if name == "Bash" && rest != "" {
+		input = map[string]any{"command": rest}
+	}
+	c.beginCall(id, what, "", isWaiterWhat(what), isEditTool(name), toolPollKind(name, input))
+}
+
+// beginTool records a tool call with its structured name and uncut input so
+// waiter detection, exact spin-loop detection, and polling-loop detection all
+// see the complete call.
+func (c *callClock) beginTool(id, name string, input map[string]any, h string) {
+	what := strings.TrimSpace(name + " " + h)
+	c.beginCall(id, what, toolCallSig(name, input), toolIsWaiter(name, input), isEditTool(name), toolPollKind(name, input))
 }
 
 // beginSig opens call id. waiter says whether it runs a Waypoint waiter,
 // decided by the caller from the call's whole input: what is cut for the log
 // (hint, excerpt) and loses newlines, so it can't be parsed for that later.
 func (c *callClock) beginSig(id, what, sig string, waiter bool) {
+	name, rest, _ := strings.Cut(strings.TrimSpace(what), " ")
+	var input map[string]any
+	if name == "Bash" && rest != "" {
+		input = map[string]any{"command": rest}
+	}
+	c.beginCall(id, what, sig, waiter, isEditTool(name), toolPollKind(name, input))
+}
+
+func (c *callClock) beginCall(id, what, sig string, waiter, isEdit bool, pk pollKind) {
 	if c == nil {
 		return
 	}
@@ -257,6 +564,54 @@ func (c *callClock) beginSig(id, what, sig string, waiter bool) {
 		c.repeatRuns = 0
 		c.spinWhat = ""
 	}
+	c.recordPollLocked(isEdit, pk, what)
+}
+
+func (c *callClock) recordPollLocked(isEdit bool, pk pollKind, what string) {
+	if isEdit {
+		c.resetPollLocked()
+		return
+	}
+	switch pk {
+	case pollShellLoop:
+		c.pollShellLoops++
+		c.pollWaitCalls++
+		c.totalPollCalls++
+		c.pollLastWhat = excerpt(what, 120)
+	case pollWaitTool, pollBashWait:
+		c.pollWaitCalls++
+		c.totalPollCalls++
+		c.pollLastWhat = excerpt(what, 120)
+	case pollRemoteStatus:
+		c.pollStatusCalls++
+		c.totalPollCalls++
+		c.pollLastWhat = excerpt(what, 120)
+	default:
+		return
+	}
+	if c.pollTripReason != "" {
+		return
+	}
+	switch {
+	case pollShellLoopLimit > 0 && c.pollShellLoops >= pollShellLoopLimit:
+		c.pollTrippedKind = "shell_loop"
+		c.pollTripReason = fmt.Sprintf("ran %d shell sleep/polling loops without editing files or committing (last: `%s`)", c.pollShellLoops, c.pollLastWhat)
+	case pollWaitToolLimit > 0 && c.pollWaitCalls >= pollWaitToolLimit:
+		c.pollTrippedKind = "wait_tool"
+		c.pollTripReason = fmt.Sprintf("made %d polling/wait tool calls without editing files or committing (last: `%s`)", c.pollWaitCalls, c.pollLastWhat)
+	case pollStatusLimit > 0 && c.pollStatusCalls >= pollStatusLimit:
+		c.pollTrippedKind = "status_poll"
+		c.pollTripReason = fmt.Sprintf("made %d remote status-polling calls without editing files or committing (last: `%s`)", c.pollStatusCalls, c.pollLastWhat)
+	}
+}
+
+func (c *callClock) resetPollLocked() {
+	c.pollShellLoops = 0
+	c.pollWaitCalls = 0
+	c.pollStatusCalls = 0
+	c.pollLastWhat = ""
+	c.pollTripReason = ""
+	c.pollTrippedKind = ""
 }
 
 // endResult finishes a tool call and compares its result signature against the
@@ -307,6 +662,52 @@ func (c *callClock) resetSpin() {
 	c.streakStart = time.Time{}
 	c.repeatRuns = 0
 	c.spinWhat = ""
+	c.resetPollLocked()
+}
+
+func (c *callClock) resetPoll() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.resetPollLocked()
+}
+
+func (c *callClock) pollTripped() (reason, kind string) {
+	if c == nil {
+		return "", ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pollTripReason, c.pollTrippedKind
+}
+
+func (c *callClock) pollActive() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pollShellLoops > 0 || c.pollWaitCalls > 0 || c.pollStatusCalls > 0
+}
+
+func (c *callClock) inPollStreak() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pollShellLoops >= 2 || c.pollWaitCalls >= 3 || c.pollStatusCalls >= 5
+}
+
+func (c *callClock) TotalPollCalls() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.totalPollCalls
 }
 
 // hasWaiter reports whether any currently open tool call is running a known
@@ -536,7 +937,7 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 				case "tool_use":
 					h := hint(c.Input)
 					fmt.Fprintf(out, "→ %s %s\n", c.Name, h)
-					d.calls.beginSig(c.ID, strings.TrimSpace(c.Name+" "+h), toolCallSig(c.Name, c.Input), toolIsWaiter(c.Name, c.Input))
+					d.calls.beginTool(c.ID, c.Name, c.Input, h)
 				}
 			}
 		case "user":

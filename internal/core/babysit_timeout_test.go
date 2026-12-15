@@ -161,3 +161,27 @@ func TestBabysitPromptGuidesFollowUpWithoutFor(t *testing.T) {
 		}
 	}
 }
+
+// WP-2456: both babysitter and assessor prompts explicitly instruct agents not
+// to sit in internal polling/Monitor/sleep/while/until loops waiting on remote
+// CI or background jobs, and instead verify locally, commit, and exit cleanly.
+func TestBabysitAndAssessorPromptsForbidInternalPollingLoops(t *testing.T) {
+	be := newBabysitEnv(t)
+	pr := be.open()
+	b := &Babysit{ID: 1, PRID: pr.ID, ownerID: be.admin.User.ID}
+	round := &BabysitRound{N: 1}
+	bp := babysitPrompt(pr, b, round, &PRTodo{}, nil)
+	ap := be.s.assessorPrompt(be.ctx, b, pr, round, &PRTodo{}, "still failing")
+	for _, tc := range []struct {
+		name, prompt string
+	}{
+		{"babysitPrompt", bp},
+		{"assessorPrompt", ap},
+	} {
+		for _, want := range []string{"Monitor", "sleep", "while`/`until", "verify locally with bounded commands", "exit cleanly", noPollLoopRule} {
+			if !strings.Contains(tc.prompt, want) {
+				t.Errorf("%s missing %q:\n%s", tc.name, want, tc.prompt)
+			}
+		}
+	}
+}
