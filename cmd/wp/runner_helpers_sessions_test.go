@@ -386,12 +386,13 @@ func TestResumedGatewayAuditPreservesHelperSessionIDs(t *testing.T) {
 		hx := &helperEnv{h: &auditHelpers{CLI: "claude"}}
 		hx.noteSession("hs-2")
 		hx.noteSession("hs-1")
-		aj := &activeJob{id: 9, lane: laneGateway}
+		// Job 7: the id fakeRelay serves the gateway task's polls for.
+		aj := &activeJob{id: 7, lane: laneGateway}
 		runS := keepRun(10 * time.Minute)
-		runS.id = 9
+		runS.id = 7
 		runS.kind = "audit"
 		runS.job = aj
-		runS.claimed = &claimedJob{ID: 9, Kind: "audit", Input: inRaw, Timeout: 600, Lane: laneGateway}
+		runS.claimed = &claimedJob{ID: 7, Kind: "audit", Input: inRaw, Timeout: 600, Lane: laneGateway}
 
 		relay2 := &fakeRelay{
 			starts: []any{gatewayTaskView{ID: "task_rt", Status: "running"}},
