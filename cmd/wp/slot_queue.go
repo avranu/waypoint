@@ -306,12 +306,25 @@ func classifyRunStats(recs []waitRec, name, repo, cmd string) (class string, med
 	return class, median, len(secs)
 }
 
+// The tests-slot keys of wp's own diff-scoped checks: wp test go, and plain
+// wp test in a repository without a .waypoint/test (the built-in Go check,
+// which narrows to the changed packages itself). A repository's own
+// .waypoint/test runs under "wp test": wp can't tell whether the script
+// narrows, so it follows its history like any other command (WP-2414).
+const (
+	slotKeyTestGo      = "wp test go"
+	slotKeyTestBuiltin = "wp test (go check)"
+	slotKeyTestScript  = "wp test"
+)
+
 // slotIsScopedCmd reports whether cmd is a diff-scoped test command whose work
 // depends on the worktree's diff rather than a fixed suite, so repo-wide
-// history must not lock it into long (WP-2414).
+// history must not lock it into long (WP-2414): one wp narrowed itself (its
+// own checks above, or a run marked narrowedMark), not a command that merely
+// may narrow, such as a repository's .waypoint/test.
 func slotIsScopedCmd(cmd string) bool {
 	k := slotHistoryKey(cmd)
-	return k == "wp test go" || k == "wp test" || strings.HasSuffix(strings.TrimSpace(cmd), narrowedMark)
+	return k == slotKeyTestGo || k == slotKeyTestBuiltin || strings.HasSuffix(strings.TrimSpace(cmd), narrowedMark)
 }
 
 // slotClassFor is the class of a run. Inputs: the recorded runs (recs) of the

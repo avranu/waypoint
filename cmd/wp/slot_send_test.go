@@ -447,13 +447,21 @@ func TestSlotSendBatchFitsTheServerLimit(t *testing.T) {
 // rule without a bump fails here.
 func TestSlotPolicyVersionPinnedToTheRules(t *testing.T) {
 	var b strings.Builder
-	fmt.Fprintf(&b, "long=%s runs=%d minRuns=%d cpu=%d fairAge=%s", slotLongRun, slotClassRuns, slotClassMinRuns, slotCPUDefault, slotRepoFairMaxAge)
+	fmt.Fprintf(&b, "long=%s runs=%d minRuns=%d cpu=%d share=%d fairAge=%s", slotLongRun, slotClassRuns, slotClassMinRuns, slotCPUDefault, slotHostCPUShare, slotRepoFairMaxAge)
 	for _, class := range []string{slotClassShort, slotClassLong} {
 		for n := 1; n <= 8; n++ {
 			fmt.Fprintf(&b, " %s/%d=%v", class, n, slotOrder(class, n))
 		}
 	}
-	const golden = "long=5m0s runs=5 minRuns=3 cpu=150 fairAge=2m0s short/1=[0] short/2=[1 0] short/3=[2 1 0] short/4=[3 2 1 0] short/5=[4 3 2 1 0] short/6=[5 4 3 2 1 0] short/7=[6 5 4 3 2 1 0] short/8=[7 6 5 4 3 2 1 0] long/1=[0] long/2=[0] long/3=[0] long/4=[0 1] long/5=[0 1] long/6=[0 1 2] long/7=[0 1 2] long/8=[0 1 2 3]"
+	// The default quota and slot count by core count, and which commands
+	// stay short whatever their history (WP-2414).
+	for _, cores := range []int{1, 2, 3, 4, 8, 16} {
+		fmt.Fprintf(&b, " cores/%d=%dx%d", cores, defaultSlotsFor(cores), defaultSlotCPUQuota(cores))
+	}
+	for _, cmd := range []string{slotKeyTestGo, slotKeyTestBuiltin, slotKeyTestScript, "wp test --all", "go test ./x", "go test ./x" + narrowedMark} {
+		fmt.Fprintf(&b, " scoped(%s)=%v", cmd, slotIsScopedCmd(cmd))
+	}
+	const golden = "long=5m0s runs=5 minRuns=3 cpu=150 share=75 fairAge=2m0s short/1=[0] short/2=[1 0] short/3=[2 1 0] short/4=[3 2 1 0] short/5=[4 3 2 1 0] short/6=[5 4 3 2 1 0] short/7=[6 5 4 3 2 1 0] short/8=[7 6 5 4 3 2 1 0] long/1=[0] long/2=[0] long/3=[0] long/4=[0 1] long/5=[0 1] long/6=[0 1 2] long/7=[0 1 2] long/8=[0 1 2 3] cores/1=1x75 cores/2=1x150 cores/3=1x150 cores/4=2x150 cores/8=4x150 cores/16=8x150 scoped(wp test go)=true scoped(wp test (go check))=true scoped(wp test)=false scoped(wp test --all)=false scoped(go test ./x)=false scoped(go test ./x (narrowed))=true"
 	if b.String() != golden {
 		t.Errorf("the slot rules changed: bump slotPolicyVersion and update this test\ngot %q", b.String())
 	}

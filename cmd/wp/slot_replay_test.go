@@ -440,6 +440,17 @@ func TestReplayMinRunsAndScopedStayShort(t *testing.T) {
 	if got := replayClasses(scopedJobs, scopedHist, 5*time.Minute); got[0] != slotClassShort || got[1] != slotClassShort {
 		t.Errorf("scoped commands promoted: %v, want [short short]", got)
 	}
+
+	// Plain wp test: the built-in Go check is wp's own narrowing and stays
+	// short; a repository's .waypoint/test follows its history (WP-2414).
+	testHist := append(rhist(slotKeyTestBuiltin, 900, 5), rhist(slotKeyTestScript, 900, 5)...)
+	testJobs := []core.SlotHold{
+		rj(1000, 60, slotKeyTestBuiltin, ""),
+		rj(1001, 900, slotKeyTestScript, ""),
+	}
+	if got := replayClasses(testJobs, testHist, 5*time.Minute); got[0] != slotClassShort || got[1] != slotClassLong {
+		t.Errorf("wp test classes %v, want [short long]", got)
+	}
 }
 
 // WP-2414: replay serializes short runs within the same worktree independently
