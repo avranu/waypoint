@@ -364,7 +364,7 @@ func staleWaitRevivable(pr *PullRequest, wait string) bool {
 		!strings.HasPrefix(wait, "waiting for a person") &&
 		!strings.HasPrefix(wait, driftStopReason) &&
 		!strings.HasPrefix(wait, stackClosedPrefix) &&
-		!(wait == reasonDraft && isPersonalReason(pr, wait)) &&
+		(wait != reasonDraft || !isPersonalReason(pr, wait)) &&
 		!strings.HasPrefix(wait, mergeFailedNote) &&
 		!strings.HasPrefix(wait, cancelledChecksWait) &&
 		!isFullRunReason(wait)
