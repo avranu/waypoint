@@ -567,53 +567,65 @@ func (s *Service) RescueStrandedBranches(ctx context.Context) {
 		latestChildMergedAt int64
 	}
 	rows, err := s.db.R.QueryContext(ctx, `
-		WITH latest_parent AS (
-			SELECT forge_id, repo, head_ref, base_ref, number, coalesce(merged_at, updated_at) AS merged_at,
-			       ROW_NUMBER() OVER (PARTITION BY forge_id, lower(repo), head_ref, base_ref ORDER BY coalesce(merged_at, updated_at) DESC, id DESC) AS rn,
-			       COUNT(*) OVER (PARTITION BY forge_id, lower(repo), head_ref) AS promotions
-			FROM pull_requests
-			WHERE state = 'merged'
-			  AND head_ref != '' AND base_ref != '' AND head_ref != base_ref
-			  AND (head_repo = '' OR head_repo = repo COLLATE NOCASE)
-		)
-		SELECT p.forge_id, p.repo, p.head_ref, p.base_ref, p.number, p.merged_at,
-		       (SELECT max(coalesce(c.merged_at, c.updated_at)) FROM pull_requests c
-		        WHERE c.forge_id = p.forge_id AND c.repo = p.repo COLLATE NOCASE
-		          AND c.base_ref = p.head_ref AND c.state = 'merged'
-		          AND coalesce(c.merged_at, c.updated_at) > p.merged_at
-		          AND coalesce(c.merged_at, c.updated_at) >= ?) AS latest_child
-		FROM latest_parent p
-		WHERE p.rn = 1
-		  AND p.promotions < 2
-		  AND EXISTS (
-			SELECT 1 FROM project_repos r
-			WHERE r.forge_id = p.forge_id AND r.repo = p.repo COLLATE NOCASE AND r.bots = 1
-		  )
-		  AND EXISTS (
-			SELECT 1 FROM pull_requests c
-			WHERE c.forge_id = p.forge_id AND c.repo = p.repo COLLATE NOCASE
-			  AND c.base_ref = p.head_ref AND c.state = 'merged'
-			  AND coalesce(c.merged_at, c.updated_at) > p.merged_at
+		WITH recent_children AS MATERIALIZED (
+			SELECT c.forge_id, c.repo, c.base_ref,
+			       coalesce(c.merged_at, c.updated_at) AS merged_at,
+			       coalesce(c.opened_at, c.created_at) AS opened_at
+			FROM pull_requests c
+			WHERE c.state = 'merged'
 			  AND coalesce(c.merged_at, c.updated_at) >= ?
-			  AND coalesce(c.opened_at, c.created_at) <= p.merged_at
+			  AND c.base_ref != ''
+			  AND EXISTS (
+				SELECT 1 FROM project_repos r
+				WHERE r.forge_id = c.forge_id AND r.repo = c.repo COLLATE NOCASE AND r.bots = 1
+			  )
+		),
+		recent_bases AS (
+			SELECT forge_id, min(repo) AS repo, base_ref AS branch, max(merged_at) AS latest_child
+			FROM recent_children
+			GROUP BY forge_id, lower(repo), base_ref
+		),
+		latest_parent AS (
+			SELECT p.forge_id, p.repo, p.head_ref, p.base_ref, p.number,
+			       coalesce(p.merged_at, p.updated_at) AS merged_at,
+			       rb.latest_child,
+			       ROW_NUMBER() OVER (PARTITION BY p.forge_id, lower(p.repo), p.head_ref, p.base_ref ORDER BY coalesce(p.merged_at, p.updated_at) DESC, p.id DESC) AS rn,
+			       COUNT(*) OVER (PARTITION BY p.forge_id, lower(p.repo), p.head_ref) AS promotions
+			FROM recent_bases rb
+			JOIN pull_requests p
+			  ON p.forge_id = rb.forge_id AND p.repo = rb.repo COLLATE NOCASE AND p.head_ref = rb.branch
+			WHERE p.state = 'merged'
+			  AND p.head_ref != '' AND p.base_ref != '' AND p.head_ref != p.base_ref
+			  AND (p.head_repo = '' OR p.head_repo = p.repo COLLATE NOCASE)
+		)
+		SELECT lp.forge_id, lp.repo, lp.head_ref, lp.base_ref, lp.number, lp.merged_at, lp.latest_child
+		FROM latest_parent lp
+		WHERE lp.rn = 1
+		  AND lp.promotions < 2
+		  AND EXISTS (
+			SELECT 1 FROM recent_children c
+			WHERE c.forge_id = lp.forge_id AND c.repo = lp.repo COLLATE NOCASE
+			  AND c.base_ref = lp.head_ref
+			  AND c.merged_at > lp.merged_at
+			  AND c.opened_at <= lp.merged_at
 		  )
 		  AND NOT EXISTS (
 			SELECT 1 FROM pull_requests o
-			WHERE o.forge_id = p.forge_id AND o.repo = p.repo COLLATE NOCASE
-			  AND o.head_ref = p.head_ref AND o.base_ref = p.base_ref
+			WHERE o.forge_id = lp.forge_id AND o.repo = lp.repo COLLATE NOCASE
+			  AND o.head_ref = lp.head_ref AND o.base_ref = lp.base_ref
 			  AND (o.head_repo = '' OR o.head_repo = o.repo COLLATE NOCASE)
 			  AND o.state IN ('open','draft')
 		  )
 		  AND NOT EXISTS (
 			SELECT 1 FROM pull_requests cl
-			WHERE cl.forge_id = p.forge_id AND cl.repo = p.repo COLLATE NOCASE
-			  AND cl.head_ref = p.head_ref AND cl.base_ref = p.base_ref
+			WHERE cl.forge_id = lp.forge_id AND cl.repo = lp.repo COLLATE NOCASE
+			  AND cl.head_ref = lp.head_ref AND cl.base_ref = lp.base_ref
 			  AND (cl.head_repo = '' OR cl.head_repo = cl.repo COLLATE NOCASE)
 			  AND cl.state = 'closed'
 			  AND cl.title LIKE 'Rescue stranded PRs on %'
-			  AND cl.created_at > p.merged_at
+			  AND cl.created_at > lp.merged_at
 		  )
-		ORDER BY p.forge_id, p.repo, p.head_ref`, cutoff, cutoff)
+		ORDER BY lp.forge_id, lp.repo, lp.head_ref`, cutoff)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "rescue stranded branches: query candidates", "err", err)

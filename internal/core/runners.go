@@ -1437,8 +1437,40 @@ func (s *Service) CheckRunners(ctx context.Context) {
 	}
 	s.runners.mu.Unlock()
 	if prune {
-		if _, err := s.db.W.ExecContext(ctx, `DELETE FROM runner_jobs WHERE state NOT IN ('queued','running') AND finished_at < ?`, now-runnerKeepJobs.Milliseconds()); err != nil {
-			s.log.WarnContext(ctx, "prune runner jobs", "err", err)
+		cut := now - runnerKeepJobs.Milliseconds()
+		// Delete the expired jobs' log chunks first, in bounded writes: a
+		// job streams one chunk per append, so letting the job delete
+		// cascade would size each write by how chatty 200 jobs were.
+		const chunkBatch = 1000
+		for ctx.Err() == nil {
+			res, err := s.db.W.ExecContext(ctx, `DELETE FROM runner_job_log_chunks WHERE rowid IN (
+				SELECT c.rowid FROM runner_jobs j JOIN runner_job_log_chunks c ON c.job_id = j.id
+				WHERE j.state NOT IN ('queued','running') AND j.finished_at IS NOT NULL AND j.finished_at < ?
+				LIMIT ?
+			)`, cut, chunkBatch)
+			if err != nil {
+				s.log.WarnContext(ctx, "prune runner job logs", "err", err)
+				break
+			}
+			if n, _ := res.RowsAffected(); n < chunkBatch {
+				break
+			}
+		}
+		const batch = 200
+		for ctx.Err() == nil {
+			res, err := s.db.W.ExecContext(ctx, `DELETE FROM runner_jobs WHERE id IN (
+				SELECT id FROM runner_jobs
+				WHERE state NOT IN ('queued','running') AND finished_at IS NOT NULL AND finished_at < ?
+				LIMIT ?
+			)`, cut, batch)
+			if err != nil {
+				s.log.WarnContext(ctx, "prune runner jobs", "err", err)
+				break
+			}
+			n, _ := res.RowsAffected()
+			if n < batch {
+				break
+			}
 		}
 	}
 }

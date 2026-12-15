@@ -1,8 +1,10 @@
 package core
 
 import (
+	"fmt"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func (e *uaEnv) trace(key, session string, seq int, started int64, calls int64, ended string) UsageTrace {
@@ -107,5 +109,124 @@ func TestTaskTracesIngest(t *testing.T) {
 	r = e.ingest(e.me, "c7", "m1", UsageChunk{Messages: []UsageMessageRow{msg(h, "s9", "a/b", "claude-opus-5-5", "main", 1, 1, 1, 0, 0, 0)}})
 	if r.Traces != 0 || len(landed) != before+3 {
 		t.Errorf("no traces: %+v", r)
+	}
+}
+
+// An upload is all or nothing: the client advances its offsets only after a
+// successful POST and its chunk ids hash the byte range, so a failure late in
+// the upload must leave nothing behind. Otherwise a retry over a grown range
+// counts the early rows twice and their traces never land. Shortening the
+// writer's hold by committing an upload in batches breaks this.
+func TestIngestUsageUploadIsAtomic(t *testing.T) {
+	e := newAnalyticsEnv(t)
+	p := e.project(e.admin, "Web", "")
+	if err := e.s.SetMember(e.ctx, e.admin, p.Key, "pat", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	i := e.issue(e.admin, IssueInput{Project: p.Key, Title: "first"})
+	var landed [][]int64
+	e.s.tracesLanded = func(ids []int64) { landed = append(landed, ids) }
+	h := e.hour(-3)
+	chunks := func(prefix string) []UsageChunk {
+		var cs []UsageChunk
+		for n := range 60 {
+			c := UsageChunk{ID: fmt.Sprintf("%s-%02d", prefix, n), Messages: []UsageMessageRow{{Hour: h, Session: "s1", Model: "claude-opus-5-5", N: 1, Input: 10}}}
+			if n == 0 {
+				c.Traces = []UsageTrace{e.trace(i.Key, "s1", 1, h+500, 3, "")}
+			}
+			cs = append(cs, c)
+		}
+		cs[59].Messages[0].Session = "boom"
+		return cs
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `CREATE TRIGGER fail_ingest BEFORE INSERT ON usage_hours WHEN NEW.session = 'boom' BEGIN SELECT RAISE(ABORT, 'boom'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.IngestUsage(e.ctx, e.me, UsageIngest{Machine: "m1", Chunks: chunks("a"), Parsed: 7}); err == nil {
+		t.Fatal("IngestUsage succeeded past the failing trigger")
+	}
+	var msgs, chunkRows, traceRows int64
+	sum := func() {
+		t.Helper()
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT coalesce(sum(messages), 0) FROM usage_hours WHERE user_id = ?`, e.me.User.ID).Scan(&msgs); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM usage_chunks WHERE user_id = ?`, e.me.User.ID).Scan(&chunkRows); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM task_traces`).Scan(&traceRows); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sum()
+	if msgs != 0 || chunkRows != 0 || traceRows != 0 || len(landed) != 0 {
+		t.Fatalf("after failed upload: messages=%d chunks=%d traces=%d landed=%v, want nothing kept", msgs, chunkRows, traceRows, landed)
+	}
+
+	if _, err := e.s.db.W.ExecContext(e.ctx, `DROP TRIGGER fail_ingest`); err != nil {
+		t.Fatal(err)
+	}
+	// The retry covers a grown range, so every chunk id is new.
+	r, err := e.s.IngestUsage(e.ctx, e.me, UsageIngest{Machine: "m1", Chunks: chunks("b"), Parsed: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum()
+	if r.Accepted != 60 || msgs != 60 || traceRows != 1 {
+		t.Fatalf("retry: res=%+v messages=%d traces=%d, want 60 accepted, 60 messages, 1 trace", r, msgs, traceRows)
+	}
+	if want := [][]int64{{i.ID}}; !reflect.DeepEqual(landed, want) {
+		t.Fatalf("landed = %v, want %v", landed, want)
+	}
+}
+
+// The expired usage_chunks prune removes every expired marker of the user in
+// one ingest, however many there are, and keeps fresh ones and other users'.
+func TestIngestUsagePrunesAllExpiredChunks(t *testing.T) {
+	e := newAnalyticsEnv(t)
+	old := e.clockNow().Add(-usageChunkKeep - time.Hour).UnixMilli()
+	for n := range 1201 {
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO usage_chunks(user_id, id, created_at) VALUES (?,?,?), (?,?,?)`,
+			e.me.User.ID, fmt.Sprintf("old-%d", n), old, e.admin.User.ID, fmt.Sprintf("old-%d", n), old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.ingest(e.me, "fresh", "m1", UsageChunk{})
+	count := func(uid int64) (n int) {
+		t.Helper()
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM usage_chunks WHERE user_id = ?`, uid).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if mine, theirs := count(e.me.User.ID), count(e.admin.User.ID); mine != 1 || theirs != 1201 {
+		t.Fatalf("usage_chunks after ingest: mine=%d (want 1 fresh) theirs=%d (want 1201 untouched)", mine, theirs)
+	}
+}
+
+// The expired otlp_seen prune, like the usage_chunks one, removes every
+// expired marker of the exporting user in batches after the export commits,
+// and keeps fresh ones and other users'.
+func TestIngestOTLPPrunesAllExpiredMarkers(t *testing.T) {
+	e := newAnalyticsEnv(t)
+	old := e.clockNow().Add(-otlpSeenKeep - time.Hour).UnixMilli()
+	for n := range 1201 {
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO otlp_seen(user_id, key, created_at) VALUES (?,?,?), (?,?,?)`,
+			e.me.User.ID, fmt.Sprintf("old-%d", n), old, e.admin.User.ID, fmt.Sprintf("old-%d", n), old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r := e.otlp(e.me, apiReq(e.hour(-1)+5000, "s1", "100", "40")); r.Ignored != 0 || r.Rejected != 0 {
+		t.Fatalf("export result %+v, want the event applied", r)
+	}
+	count := func(uid int64) (n int) {
+		t.Helper()
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM otlp_seen WHERE user_id = ?`, uid).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if mine, theirs := count(e.me.User.ID), count(e.admin.User.ID); mine != 1 || theirs != 1201 {
+		t.Fatalf("otlp_seen after export: mine=%d (want 1 fresh) theirs=%d (want 1201 untouched)", mine, theirs)
 	}
 }
