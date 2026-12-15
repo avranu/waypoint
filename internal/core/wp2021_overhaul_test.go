@@ -1297,3 +1297,48 @@ func TestEnsureCLISessionRevivalAndDailyCreationBounds(t *testing.T) {
 		t.Fatalf("daily creation bound not enforced: sid=%d err=%q", got, over.SessionErr)
 	}
 }
+
+// WP-2398 (audit #4609.1): whether a queued sibling defers depends only on its
+// round, never on who owns the panel-holding job. When the running panel
+// owner belongs to another owner, the poller's own queue has no running
+// audit, and a check scoped to it would hand the deferred sibling to the
+// claim, which the claim transaction then defers on both passes, idling the
+// poll. The poll must fall through to lower-tier work instead, and jobsAhead
+// must not count the deferred sibling.
+func TestSiblingDeferralIgnoresPanelOwnersOwner(t *testing.T) {
+	fx := newHelperFixture(t)
+	r := fx.runner(fx.admin, "devhost", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}}
+		r.Features = []string{FeatureAudit}
+	})
+	in, _ := json.Marshal(AgentJob{CLI: "cursor", Prompt: "audit", Repo: "https://x.test/a/b.git",
+		Helpers: &AuditHelpers{Panel: []PanelCheck{{Name: "goals"}}, CLI: "cursor", Model: "m"}})
+	prID := fx.exec(`INSERT INTO pull_requests(forge_id, repo, number, title, state, head_ref, head_sha, base_ref, url, created_at, updated_at) VALUES (0, 'me/app', 1, 'PR', 'open', 'feat', 'aaa', 'main', 'https://x.test/1', 1, 1)`)
+	first := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, pr_id, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', ?, 0, 1, 'review-round:71', 'running')`, prID)
+	second := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, pr_id, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', ?, 0, 1, 'review-round:71:sonnet', 'running')`, prID)
+	other := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', 0, 1, 'review-round:72', 'running')`)
+	jPrim := fx.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, state, input, timeout, source, source_id, created_at, started_at) VALUES (?, ?, 'prim', 'cursor', 'running', ?, 600, ?, ?, ?, ?)`,
+		fx.admin.User.ID+1000, JobAudit, string(in), auditSource, first, fx.s.nowMS(), fx.s.nowMS())
+	fx.exec(`UPDATE code_audits SET job_id = ? WHERE id = ?`, jPrim, first)
+	j2 := fx.enqueue(SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: fx.admin.User.ID, Input: in, Source: auditSource, SourceID: second})
+	jOther := fx.enqueue(SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: fx.admin.User.ID, Input: in, Source: auditSource, SourceID: other})
+	fx.exec(`UPDATE code_audits SET job_id = ? WHERE id = ?`, j2.ID, second)
+	fx.exec(`UPDATE code_audits SET job_id = ? WHERE id = ?`, jOther.ID, other)
+
+	info, err := fx.s.GetRunnerJob(fx.ctx, fx.admin, jOther.ID, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(info.Waiting, "This job is next.") {
+		t.Fatalf("lower-tier job waiting = %q, want the deferred sibling not counted ahead", info.Waiting)
+	}
+	zero := 0.0
+	w := fx.poll(fx.admin, r, RunnerPoll{Wait: &zero})
+	if w.Job == nil || w.Job.ID != jOther.ID {
+		t.Fatalf("poll beside another owner's panel = %+v, want lower-tier job %d", w.Job, jOther.ID)
+	}
+	var state string
+	if err := fx.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE id = ?`, j2.ID).Scan(&state); err != nil || state != "queued" {
+		t.Fatalf("deferred sibling state = %q (%v), want queued", state, err)
+	}
+}
