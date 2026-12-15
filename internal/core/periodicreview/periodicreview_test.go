@@ -3,7 +3,6 @@ package periodicreview
 import (
 	"encoding/json"
 	"fmt"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -592,10 +591,8 @@ func TestComputeDeltaSkipsMissingFixProofRateAndStripServerWide(t *testing.T) {
 		},
 	}
 	DetectAnomalies(&full)
-	d := ComputeDelta(nil, full)
 
 	StripServerWide(&full)
-	StripServerWideDelta(&d, &full)
 
 	if full.Problems.UnackedProblems != 0 || full.Problems.StalledCollectors != 0 || len(full.Problems.Problems) != 0 {
 		t.Fatalf("Problems not stripped: %+v", full.Problems)
@@ -615,11 +612,6 @@ func TestComputeDeltaSkipsMissingFixProofRateAndStripServerWide(t *testing.T) {
 	for _, a := range full.Anomalies {
 		if a.Code == "unacked_problems" || a.Code == "low_disk_space" || a.Code == "high_wp_error_rate" || a.Code == "collector_error:problems.job_problems" {
 			t.Fatalf("server-wide anomaly %q leaked after StripServerWide", a.Code)
-		}
-	}
-	for _, a := range d.NewAnomalies {
-		if a.Code == "unacked_problems" || a.Code == "low_disk_space" {
-			t.Fatalf("server-wide delta anomaly %q leaked after StripServerWideDelta", a.Code)
 		}
 	}
 }
@@ -722,35 +714,6 @@ func TestStripServerWidePreservesProjectProblemsAndBaselineDelta(t *testing.T) {
 		t.Fatalf("FormatSnapshotMarkdown falsely tagged persistent stalled_jobs as [NEW]:\n%s", md)
 	}
 
-	// Also verify StripServerWideDelta preserves project-scoped anomalies in delta while stripping server-wide ones.
-	d := Delta{
-		HasBaseline: true,
-		NewAnomalies: []Anomaly{
-			{Code: "unacked_problems", Severity: "high"},
-			// Counted before the strip, with the server-wide stalled job.
-			{Code: "stalled_jobs", Severity: "high", Summary: "3 stalled background job(s)", Value: "3"},
-			{Code: "stuck_sessions_or_babysits", Severity: "medium"},
-		},
-		ResolvedAnomalies: []string{"stalled_collectors", "stalled_jobs", "stuck_sessions_or_babysits"},
-	}
-	noSnap := d
-	noSnap.NewAnomalies = slices.Clone(d.NewAnomalies)
-	StripServerWideDelta(&d, &baseline)
-	if len(d.NewAnomalies) != 2 || d.NewAnomalies[0].Code != "stalled_jobs" || d.NewAnomalies[1].Code != "stuck_sessions_or_babysits" {
-		t.Fatalf("StripServerWideDelta NewAnomalies = %+v, want stalled_jobs & stuck_sessions_or_babysits", d.NewAnomalies)
-	}
-	if a := d.NewAnomalies[0]; a.Summary != "2 stalled background job(s)" || a.Value != "2" {
-		t.Fatalf("StripServerWideDelta kept the server-wide stalled_jobs count: %+v, want the project's 2", a)
-	}
-	// With no snapshot to count the project's stalled jobs, the anomaly goes.
-	StripServerWideDelta(&noSnap, nil)
-	if len(noSnap.NewAnomalies) != 1 || noSnap.NewAnomalies[0].Code != "stuck_sessions_or_babysits" {
-		t.Fatalf("StripServerWideDelta without a snapshot NewAnomalies = %+v, want only stuck_sessions_or_babysits", noSnap.NewAnomalies)
-	}
-	if len(d.ResolvedAnomalies) != 2 || d.ResolvedAnomalies[0] != "stalled_jobs" || d.ResolvedAnomalies[1] != "stuck_sessions_or_babysits" {
-		t.Fatalf("StripServerWideDelta ResolvedAnomalies = %+v, want stalled_jobs & stuck_sessions_or_babysits", d.ResolvedAnomalies)
-	}
-
 	// If stalled_jobs came ONLY from server-wide job_health (0 project stalled_jobs), StripServerWide zeroes it and drops stalled_jobs anomaly.
 	onlyServerJob := Snapshot{
 		ProjectKey: "WP",
@@ -765,16 +728,16 @@ func TestStripServerWidePreservesProjectProblemsAndBaselineDelta(t *testing.T) {
 		},
 	}
 	DetectAnomalies(&onlyServerJob)
-	onlyServerDelta := ComputeDelta(nil, onlyServerJob)
 	StripServerWide(&onlyServerJob)
 	if onlyServerJob.Problems.StalledJobs != 0 || len(onlyServerJob.Anomalies) != 0 {
 		t.Fatalf("server-only job_health stalled_jobs should strip cleanly: problems=%+v anomalies=%+v", onlyServerJob.Problems, onlyServerJob.Anomalies)
 	}
-	// The delta must drop the same stalled_jobs anomaly and, with nothing left
-	// behind it, must not report a significant change.
-	StripServerWideDelta(&onlyServerDelta, &onlyServerJob)
-	if len(onlyServerDelta.NewAnomalies) != 0 || onlyServerDelta.HasSignificantChange {
-		t.Fatalf("server-only stalled_jobs leaked through the delta: %+v", onlyServerDelta)
+	// A project-scoped run whose baseline is that stripped snapshot never
+	// reports stalled_jobs as resolved: the baseline never had it (c10278).
+	cleared := Snapshot{ProjectKey: "WP", CapturedAt: t1}
+	DetectAnomalies(&cleared)
+	if d := ComputeDelta(&onlyServerJob, cleared); len(d.ResolvedAnomalies) != 0 || d.HasSignificantChange {
+		t.Fatalf("server-only stalled_jobs resolved in a project-scoped delta: %+v", d)
 	}
 
 	// A project-scoped stall survives next to a failed (unstalled) server job.
@@ -789,42 +752,6 @@ func TestStripServerWidePreservesProjectProblemsAndBaselineDelta(t *testing.T) {
 	StripServerWide(&mixed)
 	if mixed.Problems.StalledJobs != 1 {
 		t.Fatalf("failed job_health entry was subtracted from project stalled_jobs: %+v", mixed.Problems)
-	}
-}
-
-func TestStripServerWideDeltaRecomputesSignificance(t *testing.T) {
-	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
-	prev := Snapshot{ProjectKey: "WP", CapturedAt: t0, Resources: ResourcesSnapshot{DiskFreeMB: 50000}, Requests: RequestsSnapshot{OpenCount: 1}}
-	curr := prev
-	curr.CapturedAt = t0.Add(24 * time.Hour)
-	curr.Resources.DiskFreeMB = 20000 // significant, but server-wide
-	curr.Requests.OpenCount = 2       // project-scoped, below its threshold
-
-	d := ComputeDelta(&prev, curr)
-	if !d.HasSignificantChange {
-		t.Fatalf("disk drop should be significant before stripping: %+v", d)
-	}
-	StripServerWide(&curr)
-	StripServerWideDelta(&d, &curr)
-	if d.HasSignificantChange {
-		t.Fatalf("only server-wide changes were significant; stripped delta still says significant: %+v", d)
-	}
-
-	// A significant project-scoped metric keeps it significant.
-	curr.Requests.OpenCount = 5
-	d = ComputeDelta(&prev, curr)
-	StripServerWideDelta(&d, &curr)
-	if !d.HasSignificantChange {
-		t.Fatalf("project-scoped significant change lost after stripping: %+v", d)
-	}
-
-	// Project-scoped collector errors keep it significant.
-	d = ComputeDelta(&prev, prev)
-	errSnap := prev
-	errSnap.Errors = []CheckError{{Source: "ci.runs", Error: "boom"}}
-	StripServerWideDelta(&d, &errSnap)
-	if !d.HasSignificantChange {
-		t.Fatalf("project-scoped collector error should be significant: %+v", d)
 	}
 }
 
@@ -1063,7 +990,7 @@ func TestScheduleDuePeriodKeyNextAndOverdue(t *testing.T) {
 	}
 }
 
-func TestServerWideMarkersAndPromptRule(t *testing.T) {
+func TestServerWidePromptRule(t *testing.T) {
 	snap := Snapshot{
 		ProjectKey: "WP",
 		ServerWide: true,
@@ -1081,17 +1008,8 @@ func TestServerWideMarkersAndPromptRule(t *testing.T) {
 			{Code: "stalled_jobs", Summary: "2 stalled background job(s)", Value: "2"},
 		},
 	}
-	got := ServerWideMarkers(&snap)
-	want := []string{"secret-host-job", "internal host error", "forge sync", "dial tcp: refused", "quota exhausted", "statfs /srv/data failed",
-		"Disk free space critically low: 900 MB"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("ServerWideMarkers = %q, want %q (short values, bare figures and project-scoped errors and anomalies left out)", got, want)
-	}
 	project := snap
 	project.ServerWide = false
-	if m := ServerWideMarkers(&project); len(m) != 0 {
-		t.Fatalf("a snapshot without server-wide telemetry has markers: %q", m)
-	}
 
 	cfg := DefaultConfig()
 	cfg.AutoFileTasks = true

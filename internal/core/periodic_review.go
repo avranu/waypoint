@@ -560,20 +560,21 @@ func periodicReportWithheld(actor *Actor, serverWide bool) bool {
 	return serverWide && !actor.IsAdmin()
 }
 
-// redactPeriodicRun takes out of pub what a non-admin may not see: server-wide
-// telemetry, and when the run was collected with it, everything the reviewer
-// wrote.
+// redactPeriodicRun withholds from a non-admin a run collected with
+// server-wide telemetry: its snapshot, its delta and everything the reviewer
+// wrote. Nothing is edited out piece by piece: a count, summary or resolved
+// anomaly derived from that telemetry can't leak through what isn't sent. A run
+// collected without it holds only project-scoped data (its baseline is
+// stripped before the delta is taken, latestPeriodicSnapshot), so it is shown
+// as it is.
 func redactPeriodicRun(actor *Actor, pub *PeriodicReviewRun) *PeriodicReviewRun {
-	if actor.IsAdmin() {
+	if !periodicReportWithheld(actor, pub.Snapshot != nil && pub.Snapshot.ServerWide) {
 		return pub
 	}
-	if periodicReportWithheld(actor, pub.Snapshot != nil && pub.Snapshot.ServerWide) {
-		pub.Report, pub.ReportText, pub.Verification = nil, "", nil
-		pub.FiledIssues, pub.FiledRequests = []periodicreview.FiledItem{}, []periodicreview.FiledItem{}
-		pub.ReportWithheld = true
-	}
-	periodicreview.StripServerWide(pub.Snapshot)
-	periodicreview.StripServerWideDelta(pub.Delta, pub.Snapshot)
+	pub.Snapshot, pub.Delta = nil, nil
+	pub.Report, pub.ReportText, pub.Verification = nil, "", nil
+	pub.FiledIssues, pub.FiledRequests = []periodicreview.FiledItem{}, []periodicreview.FiledItem{}
+	pub.ReportWithheld = true
 	return pub
 }
 
@@ -1485,36 +1486,37 @@ func (s *Service) finishPrimaryReview(
 // made: a task or request in the run's project (a request may also be the
 // job owner's own) created since the run started, or a comment made since
 // then on one of the project's issues, each written by the reviewer's job (see
-// periodicReviewer), not by a person or another agent. It splits them into issues and requests and
-// clears a finding's filed_key that names nothing kept. What it drops, anything
-// filed while that kind of auto-filing is off, and, when the run was collected
-// with server-wide telemetry, any project-visible item that quotes it (the
-// prompt alone can't stop the agent, and a filed item is readable by whoever
-// joins the project later, while the run's report is withheld from non-admins)
-// is added to rep as a finding, so owners see it instead of a link to nothing.
+// periodicReviewer), not by a person or another agent. It splits them into
+// issues and requests and clears a finding's filed_key that names nothing kept.
+// What it drops, and anything filed while that kind of auto-filing is off (the
+// prompt alone can't stop the agent), is added to rep as a finding, so owners
+// see it instead of a link to nothing.
+//
+// It checks only facts the database records (who wrote a row, where and when),
+// never the text the reviewer wrote: whether that text quotes server-wide
+// telemetry can't be told by matching strings (a figure or a paraphrase
+// passes), so a server-wide run's prompt is what keeps it out of filed items.
 func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, cfg periodicreview.Config, rep *periodicreview.ReviewReport) (issues, requests []periodicreview.FiledItem) {
 	issues, requests = []periodicreview.FiledItem{}, []periodicreview.FiledItem{}
 	since := rec.StartedAt.UnixMilli()
-	markers := periodicreview.ServerWideMarkers(unmarshalSnapshot(rec.SnapshotJSON))
 	by, byErr := s.periodicReviewer(ctx, rec)
 	if byErr != nil {
 		s.log.WarnContext(ctx, "read periodic review job's agent", "run", rec.ID, "err", byErr)
 	}
 	kept := map[string]bool{}
-	var missing, offPolicy, quotesServer []string
+	var missing, offPolicy []string
 	for _, fi := range rep.FiledItems {
 		fi.Key = strings.TrimSpace(fi.Key)
 		kind := strings.ToLower(strings.TrimSpace(fi.Kind))
 		var ok bool
-		var text string
 		var err error
 		switch {
 		case byErr != nil:
 			err = byErr
 		case kind == "request":
-			ok, text, err = s.filedRequestExists(ctx, rec, by, fi.Key, since)
+			ok, err = s.filedRequestExists(ctx, rec, by, fi.Key, since)
 		default:
-			ok, text, err = s.filedIssueExists(ctx, rec.ProjectID, by, fi.Key, since, kind == "comment")
+			ok, err = s.filedIssueExists(ctx, rec.ProjectID, by, fi.Key, since, kind == "comment")
 		}
 		if err != nil {
 			// Waypoint couldn't look: keep what the reviewer said rather than call it made up.
@@ -1526,9 +1528,6 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 			continue
 		}
 		kept[strings.ToUpper(fi.Key)] = true
-		if quotesAny(text, markers) {
-			quotesServer = append(quotesServer, fi.Key)
-		}
 		switch kind {
 		case "request":
 			requests = append(requests, fi)
@@ -1572,34 +1571,7 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 			NeedsHumanDecision: true,
 		})
 	}
-	if len(quotesServer) > 0 {
-		rep.Findings = append(rep.Findings, periodicreview.Finding{
-			CheckID:            "server_wide_disclosure",
-			Title:              "Reviewer quoted admin-only server-wide telemetry in filed items",
-			Severity:           "high",
-			Confidence:         "high",
-			Recurrence:         "new",
-			Summary:            "This review read server-wide telemetry that only admins may see, and these filed items, which everyone in the project can read (including members who join later), contain its values.",
-			Evidence:           strings.Join(quotesServer, ", "),
-			RecommendedAction:  "Edit these items to take out the server-wide details before anyone who isn't an admin joins the project.",
-			NeedsHumanDecision: true,
-		})
-	}
 	return issues, requests
-}
-
-// quotesAny reports whether text contains any of markers, ignoring case.
-func quotesAny(text string, markers []string) bool {
-	if text == "" {
-		return false
-	}
-	text = strings.ToLower(text)
-	for _, m := range markers {
-		if strings.Contains(text, strings.ToLower(m)) {
-			return true
-		}
-	}
-	return false
 }
 
 // periodicReviewer is who wrote what a review run's agent filed: the account
@@ -1650,54 +1622,46 @@ func (by periodicReviewer) wroteSQL(userCol, agentCol string) (string, []any) {
 // filedIssueExists: key names an issue of the project created since since,
 // or for a comment, one that has a comment created since since; either written
 // by the reviewer (by), not by a person or another agent. Like a request, every
-// kind must have been made during the run. text is what the project can read
-// of it: the issue's title and description, or the reviewer's comments made
-// since since. The error is only for a failed lookup, not for a key that names
-// nothing.
-func (s *Service) filedIssueExists(ctx context.Context, projectID int64, by periodicReviewer, key string, since int64, comment bool) (ok bool, text string, err error) {
+// kind must have been made during the run. The error is only for a failed
+// lookup, not for a key that names nothing.
+func (s *Service) filedIssueExists(ctx context.Context, projectID int64, by periodicReviewer, key string, since int64, comment bool) (bool, error) {
 	if key == "" {
-		return false, "", nil
+		return false, nil
 	}
 	id, err := s.resolveIssueID(ctx, s.db.R, key)
 	if errors.Is(err, ErrNotFound) || IsInvalid(err) {
-		return false, "", nil
+		return false, nil
 	}
 	if err != nil {
-		return false, "", err
+		return false, err
 	}
+	var n int
 	if !comment {
 		wrote, args := by.wroteSQL("coalesce(reporter_id, 0)", "reporter_agent")
-		var title, desc string
-		err := s.db.R.QueryRowContext(ctx, `SELECT title, description FROM issues WHERE id = ? AND project_id = ? AND created_at >= ? AND `+wrote,
-			append([]any{id, projectID, since}, args...)...).Scan(&title, &desc)
-		if errors.Is(err, sql.ErrNoRows) {
-			return false, "", nil
-		}
-		return err == nil, title + "\n" + desc, err
+		err = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM issues WHERE id = ? AND project_id = ? AND created_at >= ? AND `+wrote,
+			append([]any{id, projectID, since}, args...)...).Scan(&n)
+		return n > 0, err
 	}
 	wrote, args := by.wroteSQL("coalesce(c.author_id, 0)", "c.agent")
-	var n int
-	var bodies string
 	err = s.db.R.QueryRowContext(ctx, `
-		SELECT count(*), coalesce(group_concat(c.body, char(10)), '')
+		SELECT count(*)
 		FROM comments c JOIN issues i ON i.id = c.issue_id
 		WHERE c.issue_id = ? AND i.project_id = ? AND c.created_at >= ? AND `+wrote,
-		append([]any{id, projectID, since}, args...)...).Scan(&n, &bodies)
-	return n > 0, bodies, err
+		append([]any{id, projectID, since}, args...)...).Scan(&n)
+	return n > 0, err
 }
 
 // filedRequestExists: key ("R-3", "KEY:R-3", "me:R-3") names a request of
 // the run's project, or of the runner owner's own, created since since by the
-// reviewer (by). text is a project request's title, body and payload; a
-// request of the owner's own has none, since only the owner reads it.
-func (s *Service) filedRequestExists(ctx context.Context, rec *periodicRunRecord, by periodicReviewer, key string, since int64) (ok bool, text string, err error) {
+// reviewer (by).
+func (s *Service) filedRequestExists(ctx context.Context, rec *periodicRunRecord, by periodicReviewer, key string, since int64) (bool, error) {
 	m := requestRefRE.FindStringSubmatch(key)
 	if m == nil {
-		return false, "", nil
+		return false, nil
 	}
 	number, err := strconv.Atoi(m[2])
 	if err != nil {
-		return false, "", nil //nolint:nilerr // a number too big to be a request's names none
+		return false, nil //nolint:nilerr // a number too big to be a request's names none
 	}
 	prefix := strings.TrimSpace(m[1])
 	// A request's user_id is whoever filed it (and whom its answer is for).
@@ -1708,14 +1672,12 @@ func (s *Service) filedRequestExists(ctx context.Context, rec *periodicRunRecord
 		err = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests WHERE project_id IS NULL AND number = ? AND created_at >= ? AND `+wrote,
 			append([]any{number, since}, args...)...).Scan(&n)
 	case prefix == "" || strings.EqualFold(prefix, rec.ProjectKey):
-		err = s.db.R.QueryRowContext(ctx, `
-			SELECT count(*), coalesce(group_concat(title || char(10) || body || char(10) || payload, char(10)), '')
-			FROM requests WHERE project_id = ? AND number = ? AND created_at >= ? AND `+wrote,
-			append([]any{rec.ProjectID, number, since}, args...)...).Scan(&n, &text)
+		err = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM requests WHERE project_id = ? AND number = ? AND created_at >= ? AND `+wrote,
+			append([]any{rec.ProjectID, number, since}, args...)...).Scan(&n)
 	default:
-		return false, "", nil
+		return false, nil
 	}
-	return n > 0, text, err
+	return n > 0, err
 }
 
 func (s *Service) pollVerifyingPeriodicReviews(ctx context.Context) {
@@ -2451,20 +2413,16 @@ func renderPeriodicReviewPageBody(
 	}
 
 	if snap != nil {
-		pageSnap := *snap
 		var pageDelta periodicreview.Delta
 		if delta != nil {
 			pageDelta = *delta
 		}
 		b.WriteString("\n## Deterministic Health Snapshot\n\n")
 		// A project page is readable by any member, now or later: only a run
-		// without server-wide telemetry gets one, and this strip is a backstop.
-		periodicreview.StripServerWide(&pageSnap)
-		if delta != nil {
-			periodicreview.StripServerWideDelta(&pageDelta, &pageSnap)
-		}
+		// collected without server-wide telemetry gets one
+		// (finishPrimaryReview), so its snapshot and delta are project-scoped.
 		b.WriteString("_Project-scoped telemetry shown below. Instance admins can inspect full host/server telemetry via `wp report health`._\n\n")
-		b.WriteString(periodicreview.FormatSnapshotMarkdown(pageSnap, pageDelta))
+		b.WriteString(periodicreview.FormatSnapshotMarkdown(*snap, pageDelta))
 	}
 
 	return b.String()

@@ -955,16 +955,14 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 		t.Fatalf("reviewer's job token: actor %+v err %v", reviewer, err)
 	}
 	filedTask := ae.issue(reviewer, IssueInput{Project: ae.p.Key, Title: "Free disk on host-1"})
-	// The reviewer ignores the prompt: a task and a comment quote the
-	// server-wide problem, which the late owner can read on them.
-	leakyTask := ae.issue(reviewer, IssueInput{Project: ae.p.Key, Title: "Fix a failing host job", Description: "secret-host-job keeps failing"})
-	if _, err := ae.s.AddComment(ae.ctx, reviewer, filedTask.Key, "Seen: INTERNAL HOST ERROR again."); err != nil {
+	otherTask := ae.issue(reviewer, IssueInput{Project: ae.p.Key, Title: "Fix a failing host job"})
+	if _, err := ae.s.AddComment(ae.ctx, reviewer, filedTask.Key, "Seen again."); err != nil {
 		t.Fatal(err)
 	}
-	// On another issue the reviewer's comment is clean, but a person's, made
-	// during the run, names the server-wide job: that isn't the reviewer's.
+	// On another issue a person comments during the run as well as the
+	// reviewer: the reviewer's comment is what makes the filed item count.
 	cleanComment := ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: "Slow builds"})
-	if _, err := ae.s.AddComment(ae.ctx, ae.admin, cleanComment.Key, "I think secret-host-job is slow."); err != nil {
+	if _, err := ae.s.AddComment(ae.ctx, ae.admin, cleanComment.Key, "I think builds are slow."); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ae.s.AddComment(ae.ctx, reviewer, cleanComment.Key, "Builds wait on the runner queue."); err != nil {
@@ -983,7 +981,7 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 			}},
 			"filed_items": []map[string]any{
 				{"kind": "task", "key": filedTask.Key, "title": "Free disk on host-1", "reason": "secret-host-job", "check_id": "alerts_and_problems"},
-				{"kind": "task", "key": leakyTask.Key, "title": "Fix a failing host job", "check_id": "alerts_and_problems"},
+				{"kind": "task", "key": otherTask.Key, "title": "Fix a failing host job", "check_id": "alerts_and_problems"},
 				{"kind": "comment", "key": filedTask.Key, "title": "Seen again", "check_id": "alerts_and_problems"},
 				{"kind": "comment", "key": cleanComment.Key, "title": "Queue wait", "check_id": "alerts_and_problems"},
 			},
@@ -1000,19 +998,6 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 	}
 	if adminSchedDone.Report == nil || !strings.Contains(adminSchedDone.Report.Summary, "secret-host-job") || len(adminSchedDone.FiledIssues) != 4 {
 		t.Fatalf("admin should read the server-wide run's report on the run: %+v", adminSchedDone)
-	}
-	// The filed items the project can read that quote server-wide telemetry
-	// (the leaky task, and the comment on the clean one) are flagged for the
-	// admin; the clean task's own text quotes none, and the person's comment
-	// isn't the reviewer's.
-	var disclosure *periodicreview.Finding
-	for i, f := range adminSchedDone.Report.Findings {
-		if f.CheckID == "server_wide_disclosure" {
-			disclosure = &adminSchedDone.Report.Findings[i]
-		}
-	}
-	if want := leakyTask.Key + ", " + filedTask.Key; disclosure == nil || disclosure.Severity != "high" || disclosure.Evidence != want {
-		t.Errorf("server_wide_disclosure finding = %+v, want high with evidence %q", disclosure, want)
 	}
 	if pages, err := ae.s.ListPages(ae.ctx, lateOwner, PageQuery{Project: ae.p.Key, Text: "secret"}); err != nil || len(pages) != 0 {
 		t.Errorf("a project Page holds the server-wide report: pages=%+v err=%v", pages, err)
@@ -1048,7 +1033,10 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Defensive read-time stripping on historical admin-only run for newly added non-admin viewer.
+	// A non-admin who joins later gets none of the server-wide run: not its
+	// report, and not its snapshot or delta either, rather than an edited copy
+	// whose derived counts, summaries or resolved anomalies could still carry
+	// server-wide state (c10278).
 	asViewerOld, err := ae.s.GetPeriodicReviewRun(ae.ctx, viewer, adminSchedDone.ID)
 	if err != nil {
 		t.Fatalf("viewer GetPeriodicReviewRun: %v", err)
@@ -1066,16 +1054,13 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 			t.Errorf("viewer ListPeriodicReviewRuns leaked the server-wide run's report: %+v", r)
 		}
 	}
-	if asViewerOld.Snapshot.Problems.UnackedProblems != 0 || len(asViewerOld.Snapshot.Problems.Problems) != 0 ||
-		asViewerOld.Snapshot.Resources.DiskFreeMB != 0 || asViewerOld.Snapshot.Usage.MultiCompactionSessions != 0 {
-		t.Errorf("viewer GetPeriodicReviewRun leaked server-wide data: snap=%+v", asViewerOld.Snapshot)
+	if asViewerOld.Snapshot != nil || asViewerOld.Delta != nil {
+		t.Errorf("viewer GetPeriodicReviewRun sent the server-wide run's snapshot or delta: snap=%+v delta=%+v", asViewerOld.Snapshot, asViewerOld.Delta)
 	}
-	if asViewerOld.Delta != nil {
-		for _, a := range asViewerOld.Delta.NewAnomalies {
-			if a.Code == "unacked_problems" {
-				t.Errorf("viewer GetPeriodicReviewRun leaked server-wide anomaly in Delta: %+v", asViewerOld.Delta)
-			}
-		}
+	if cancelled, err := ae.s.CancelPeriodicReviewRun(ae.ctx, editor, adminSchedDone.ID); err != nil {
+		t.Fatalf("editor CancelPeriodicReviewRun on a finished run: %v", err)
+	} else if !cancelled.ReportWithheld || cancelled.Snapshot != nil || cancelled.Delta != nil || cancelled.Report != nil {
+		t.Errorf("CancelPeriodicReviewRun sent a non-admin the server-wide run: %+v", cancelled)
 	}
 
 	// 3. Live HealthSnapshot: viewer never sees server-wide telemetry; admin still sees it live.

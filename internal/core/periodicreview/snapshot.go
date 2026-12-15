@@ -679,7 +679,8 @@ func ComputeDelta(prev *Snapshot, curr Snapshot) Delta {
 // cross-user usage telemetry from s so non-admin project viewers and
 // viewer-readable project pages never see server-wide data.
 // Project-scoped problem signals (StalledJobs, StaleBabysits, StuckSessions)
-// and their anomalies are preserved.
+// are preserved. Its anomalies are detected again from what is left, so none
+// of them, nor its count or summary, can carry server-wide data.
 func StripServerWide(s *Snapshot) {
 	if s == nil {
 		return
@@ -717,125 +718,7 @@ func StripServerWide(s *Snapshot) {
 		}
 		s.Errors = filtered
 	}
-	if len(s.Anomalies) > 0 {
-		filtered := make([]Anomaly, 0, len(s.Anomalies))
-		for _, a := range s.Anomalies {
-			if isServerWideAnomalyCode(a.Code) {
-				continue
-			}
-			if a.Code == "stalled_jobs" {
-				// Its count took in the server-wide job_health entries: drop it
-				// when only those were stalled, else restate the project's count.
-				if s.Problems.StalledJobs == 0 {
-					continue
-				}
-				a.Summary, a.Value = stalledJobsText(s.Problems.StalledJobs)
-			}
-			filtered = append(filtered, a)
-		}
-		s.Anomalies = filtered
-	}
-}
-
-// StripServerWideDelta removes server-wide metric deltas and anomalies from d
-// and recomputes HasSignificantChange from what is left, so a non-admin viewer
-// never sees a significant change with nothing visible behind it. snap is the
-// run's snapshot after StripServerWide (nil when there is none): its remaining
-// errors count as significant, and a stalled_jobs anomaly, as in
-// StripServerWide, is dropped when no project-scoped stalled job is left (or
-// there is no snapshot to count them) and otherwise restates the project's count.
-func StripServerWideDelta(d *Delta, snap *Snapshot) {
-	if d == nil {
-		return
-	}
-	keepAnomaly := func(code string) bool {
-		if isServerWideAnomalyCode(code) {
-			return false
-		}
-		return code != "stalled_jobs" || (snap != nil && snap.Problems.StalledJobs > 0)
-	}
-	if len(d.Metrics) > 0 {
-		filtered := make([]MetricDelta, 0, len(d.Metrics))
-		for _, m := range d.Metrics {
-			if !isServerWideMetricKey(m.Key) {
-				filtered = append(filtered, m)
-			}
-		}
-		d.Metrics = filtered
-	}
-	if len(d.NewAnomalies) > 0 {
-		filtered := make([]Anomaly, 0, len(d.NewAnomalies))
-		for _, a := range d.NewAnomalies {
-			if !keepAnomaly(a.Code) {
-				continue
-			}
-			if a.Code == "stalled_jobs" {
-				a.Summary, a.Value = stalledJobsText(snap.Problems.StalledJobs)
-			}
-			filtered = append(filtered, a)
-		}
-		d.NewAnomalies = filtered
-	}
-	if len(d.ResolvedAnomalies) > 0 {
-		filtered := make([]string, 0, len(d.ResolvedAnomalies))
-		for _, code := range d.ResolvedAnomalies {
-			if !isServerWideAnomalyCode(code) {
-				filtered = append(filtered, code)
-			}
-		}
-		d.ResolvedAnomalies = filtered
-	}
-
-	d.HasSignificantChange = len(d.NewAnomalies) > 0 || len(d.ResolvedAnomalies) > 0 ||
-		(snap != nil && len(snap.Errors) > 0) ||
-		slices.ContainsFunc(d.Metrics, func(m MetricDelta) bool { return m.Significant })
-}
-
-// ServerWideMarkers lists distinctive values from s's server-wide telemetry
-// (problem sources, targets and messages; job, collector and AI task names and
-// errors; server-wide collector errors; and the summaries of server-wide
-// anomalies, which state its disk, memory, error-rate, compaction and 429
-// figures) that a project-visible text quoting it would contain. It is empty
-// unless s was collected with server-wide telemetry. Values shorter than 8
-// characters are left out, as too likely to turn up by chance, and so are bare
-// figures (a disk size or a cost reads like any other number): a text that
-// states them in its own words, or paraphrases a message, isn't caught, which
-// the review prompt tells the reviewer.
-func ServerWideMarkers(s *Snapshot) []string {
-	if s == nil || !s.ServerWide {
-		return nil
-	}
-	var out []string
-	add := func(vals ...string) {
-		for _, v := range vals {
-			if v = strings.TrimSpace(v); len(v) >= 8 && !slices.Contains(out, v) {
-				out = append(out, v)
-			}
-		}
-	}
-	for _, p := range s.Problems.Problems {
-		add(p.Kind, p.Subject, p.Summary)
-	}
-	for _, j := range s.Problems.Jobs {
-		add(j.Name, j.LastError)
-	}
-	for _, c := range s.Problems.Collectors {
-		add(c.Name, c.LastError)
-	}
-	for _, f := range s.Problems.AITaskFailures {
-		add(f.LastError)
-	}
-	for _, ce := range s.Errors {
-		if isServerWideErrorSource(ce.Source) {
-			add(ce.Error)
-		}
-	}
-	for _, a := range s.Anomalies {
-		if isServerWideAnomalyCode(a.Code) {
-			add(a.Summary)
-		}
-	}
-	return out
+	DetectAnomalies(s)
 }
 
 // stalledJobsText is the stalled_jobs anomaly's summary and value for n jobs.
@@ -854,41 +737,6 @@ func isServerWideErrorSource(src string) bool {
 		s == "usage.compactions" ||
 		s == "usage.fact_tool_calls" ||
 		s == "usage.cli_hours"
-}
-
-func isServerWideAnomalyCode(code string) bool {
-	if src, ok := strings.CutPrefix(code, "collector_error:"); ok {
-		return isServerWideErrorSource(src)
-	}
-	switch code {
-	case "unacked_problems",
-		"stalled_collectors",
-		"failing_ai_tasks",
-		"dropped_sessions",
-		"low_disk_space",
-		"disk_headroom_shrinking",
-		"low_memory",
-		"high_wp_error_rate",
-		"high_compaction_sessions",
-		"rate_limit_429s":
-		return true
-	default:
-		return false
-	}
-}
-
-func isServerWideMetricKey(key string) bool {
-	switch key {
-	case "unacked_problems",
-		"stalled_collectors",
-		"failing_ai_tasks",
-		"disk_free_mb",
-		"multi_compaction_sessions",
-		"wp_error_rate_pct":
-		return true
-	default:
-		return false
-	}
 }
 
 // FormatSnapshotMarkdown renders a compact, deterministic Markdown summary of
