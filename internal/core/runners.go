@@ -693,10 +693,10 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 		free = 0
 	}
 	if in.Capacity != nil {
-		prev := s.capacityOf(r.ID)
 		c := *in.Capacity
-		c.DrainingLight = c.DrainingFor != "" && (slices.Contains(in.Lanes, LaneLight) && free > 0 ||
-			prev != nil && prev.DrainingLight && prev.DrainingFor == c.DrainingFor && c.Agents > 0 && c.MaxLight > 0 && c.Light >= c.MaxLight && c.LightStopped == "")
+		// The runner says whether its drain keeps the light lane open (it
+		// can be open with every light slot busy, which its lanes alone
+		// can't show); clean() drops the claim when nothing backs it.
 		s.noteCapacity(r.ID, &c)
 	} else {
 		s.clearCapacity(r.ID)

@@ -732,6 +732,86 @@ func TestDrainingWithAgentJobKeepsLightLaneOpenThenClosesOnAgentFinish(t *testin
 	}
 }
 
+// WP-2415: a drain is routine only for a forward move inside one major version.
+func TestRoutineRollingUpdate(t *testing.T) {
+	for _, tc := range []struct {
+		from, to string
+		want     bool
+	}{
+		{"v0.188.2", "v0.189.0", true},
+		{"v0.188.2", "v0.188.3", true},
+		{"v1.1.0", "v1.2.0", true},
+		{"v0.189.0", "v0.189.0", false},
+		{"v0.189.0", "v0.188.2", false},
+		{"v0.189.0", "v1.0.0", false},
+		{"v1.9.0", "v2.0.0", false},
+		{"dev", "v0.189.0", false},
+		{"v0.188.2-dirty", "v0.189.0", false},
+		{"v0.188.2-3-gabc123", "v0.189.0", false},
+		{"v0.188.2", "", false},
+		{"", "v0.189.0", false},
+	} {
+		if got := routineRollingUpdate(tc.from, tc.to); got != tc.want {
+			t.Errorf("routineRollingUpdate(%q, %q) = %v, want %v", tc.from, tc.to, got, tc.want)
+		}
+	}
+}
+
+// WP-2415: a draining runner whose light slots are all busy still tells the
+// server it keeps the light lane open (its lanes are empty then), unless a
+// non-routine release or memory closes the lane.
+func TestDrainingPollSendsLightClaimAtCeiling(t *testing.T) {
+	e := cliServer(t, "v0.189.0", "v0.189.0", false)
+	u := newUpdRunner(t, e, "v0.189.0")
+	setVersion(t, "v0.188.2")
+	u.p.gov = newGovernor(3, nil)
+	u.p.gov.lightMax = lightSlots
+	u.p.gov.observe(calmSample(), u.now, 0)
+	u.p.jobs[1] = &activeJob{id: 1, lane: laneAgent}
+	u.step()
+	u.now = u.now.Add(runnerDrainAfter + time.Minute)
+	u.step()
+	for i := int64(2); i < 2+lightSlots; i++ {
+		u.p.jobs[i] = &activeJob{id: i, lane: laneLight}
+	}
+	lanes, free := u.p.lanesNow()
+	if len(lanes) != 0 || free != 0 {
+		t.Fatalf("at the light ceiling: lanes=%v free=%d, want none", lanes, free)
+	}
+	var mu sync.Mutex
+	var sent map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&m)
+		mu.Lock()
+		sent, _ = m["capacity"].(map[string]any)
+		mu.Unlock()
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer srv.Close()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	claim := func() bool {
+		if _, err := u.p.poll(context.Background(), free, lanes); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if sent["draining_for"] != "v0.189.0" {
+			t.Fatalf("capacity sent = %v, want draining_for v0.189.0", sent)
+		}
+		return sent["draining_light"] == true
+	}
+	if !claim() {
+		t.Fatal("light lane open but full: the poll doesn't say so, so the server reports a full drain")
+	}
+	lowMem := calmSample()
+	lowMem.MemFree = 0.05
+	u.p.gov.observe(lowMem, u.now, 0)
+	if claim() {
+		t.Fatal("memory stops the light lane: the poll still says it is open")
+	}
+}
+
 // WP-2415: rollbacks/downgrades, breaking major-version jumps, mid-drain
 // escalations to a breaking release, and light-only drains close every lane
 // immediately so restart is never delayed or livelocked.
@@ -882,7 +962,7 @@ echo '{"type":"result","subtype":"success","result":"Agent done."}'
 			if json.Unmarshal(b, &m) == nil {
 				cp, _ := m["capacity"].(map[string]any)
 				lanes, _ := m["lanes"].([]any)
-				if cp != nil && cp["draining_for"] == "v0.189.0" && len(lanes) == 1 && lanes[0] == laneLight {
+				if cp != nil && cp["draining_for"] == "v0.189.0" && cp["draining_light"] == true && len(lanes) == 1 && lanes[0] == laneLight {
 					mu.Lock()
 					drainingLightPollSeen = true
 					mu.Unlock()
@@ -896,7 +976,7 @@ echo '{"type":"result","subtype":"success","result":"Agent done."}'
 
 	ctx := context.Background()
 	if _, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{
-		Name:        "chiron-sim",
+		Name:        "runner-sim",
 		AllowedDirs: []string{dir},
 		CLIs:        []core.RunnerCLI{{Name: "claude", Version: "9.9.9", SignedIn: boolp(true)}},
 		Features:    runnerFeatureList(),
@@ -918,7 +998,7 @@ echo '{"type":"result","subtype":"success","result":"Agent done."}'
 	done := make(chan error, 1)
 	go func() {
 		done <- runRunner(ctx, c, runnerOpts{
-			Name:            "chiron-sim",
+			Name:            "runner-sim",
 			Allow:           []string{dir},
 			MaxJobs:         3,
 			PollWait:        0.2,

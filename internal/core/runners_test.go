@@ -918,13 +918,15 @@ func TestRunnerPollRemovalAndCancellation(t *testing.T) {
 	}
 }
 
-// WP-2415: server derives RunnerCapacity.DrainingLight from poll lanes and
-// capacity so status/waiting diagnostics and review failover accurately
-// distinguish light-open draining (waiting on agent jobs) from full draining.
+// WP-2415: the runner says it keeps the light lane open while draining
+// (RunnerCapacity.DrainingLight); the server keeps the claim only when an
+// agent job runs and memory doesn't stop the lane, so status/waiting
+// diagnostics and review failover distinguish light-open draining from full
+// draining.
 func TestRunnerPollDerivesDrainingLightAndWaitingReason(t *testing.T) {
 	e := newEnv(t)
 	r, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
-		Name:        "chiron",
+		Name:        "runner1",
 		AllowedDirs: []string{"/work"},
 		CLIs:        []RunnerCLI{{Name: "claude"}},
 		Features:    []string{FeatureConfine, FeatureLightLane, FeatureAgentLane, FeatureStaggerDrain},
@@ -947,6 +949,8 @@ func TestRunnerPollDerivesDrainingLightAndWaitingReason(t *testing.T) {
 			MaxAgents:   3,
 			Agents:      1,
 			DrainingFor: "v0.189.0",
+
+			DrainingLight: true,
 		},
 	})
 	if c := e.s.capacityOf(r.ID); c == nil || !c.DrainingLight || c.DrainingFor != "v0.189.0" {
@@ -973,43 +977,29 @@ func TestRunnerPollDerivesDrainingLightAndWaitingReason(t *testing.T) {
 		t.Fatalf("light job waiting = %q, must not report draining while light lane is open", gotLight.Waiting)
 	}
 
-	// All 3 light slots momentarily full while agent still runs -> preserves DrainingLight=true.
 	zero := 0
-	e.poll(e.admin, r, RunnerPoll{
-		Free:  &zero,
-		Lanes: []string{},
-		Capacity: &RunnerCapacity{
-			Level:       "calm",
-			Max:         3,
-			Limit:       3,
-			MaxLight:    3,
-			Light:       3,
-			MaxAgents:   3,
-			Agents:      1,
-			DrainingFor: "v0.189.0",
-		},
-	})
-	if c := e.s.capacityOf(r.ID); c == nil || !c.DrainingLight {
-		t.Fatalf("at 3/3 light slots with agent running: cap=%+v, want DrainingLight=true", c)
-	}
-
-	// Agent finishes (Agents=0) -> DrainingLight clears immediately to false.
-	e.poll(e.admin, r, RunnerPoll{
-		Free:  &zero,
-		Lanes: []string{},
-		Capacity: &RunnerCapacity{
-			Level:       "calm",
-			Max:         3,
-			Limit:       3,
-			MaxLight:    3,
-			Light:       3,
-			MaxAgents:   3,
-			Agents:      0,
-			DrainingFor: "v0.189.0",
-		},
-	})
-	if c := e.s.capacityOf(r.ID); c == nil || c.DrainingLight {
-		t.Fatalf("after agent finished: cap=%+v, want DrainingLight=false", c)
+	for _, tc := range []struct {
+		name string
+		cap  RunnerCapacity
+		want bool
+	}{
+		{"claim without draining", RunnerCapacity{Light: 1, Agents: 1, DrainingLight: true, DrainingFor: "-"}, false},
+		{"all light slots busy, agent running, runner says open", RunnerCapacity{Light: 3, Agents: 1, DrainingLight: true}, true},
+		{"runner sends no claim (major jump, rollback)", RunnerCapacity{Light: 3, Agents: 1}, false},
+		{"claim with no agent job left", RunnerCapacity{Light: 3, Agents: 0, DrainingLight: true}, false},
+		{"claim while memory stops the light lane", RunnerCapacity{Light: 1, Agents: 1, LightStopped: "memory is short", DrainingLight: true}, false},
+	} {
+		c := tc.cap
+		c.Level, c.Max, c.Limit, c.MaxLight, c.MaxAgents = "calm", 3, 3, 3, 3
+		if c.DrainingFor == "" {
+			c.DrainingFor = "v0.189.0"
+		} else {
+			c.DrainingFor = ""
+		}
+		e.poll(e.admin, r, RunnerPoll{Free: &zero, Lanes: []string{}, Capacity: &c})
+		if got := e.s.capacityOf(r.ID); got == nil || got.DrainingLight != tc.want {
+			t.Fatalf("%s: cap=%+v, want DrainingLight=%v", tc.name, got, tc.want)
+		}
 	}
 	gotLight, err = e.s.GetRunnerJob(e.ctx, e.admin, lightJob.ID, 0)
 	if err != nil {

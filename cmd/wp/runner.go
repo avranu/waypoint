@@ -561,6 +561,13 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 			}
 			cp["draining_for"] = target
 			sentDraining = true
+			if p.drainingAcceptsLight() && p.lightStopped() == "" {
+				// The runner says it keeps the light lane open (WP-2415):
+				// every light slot may be busy, which its lanes can't show.
+				// Only sent while the server is newer than this release, so
+				// it has the field too.
+				cp["draining_light"] = true
+			}
 		}
 	}
 	if cp != nil {
@@ -706,7 +713,10 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 		}
 		lanes, free := p.lanesNow()
 		pctx, pcancel := context.WithCancel(ctx)
-		if free <= 0 {
+		// A draining runner that keeps the light lane open wakes too: when
+		// its last agent job ends, the held poll's light lane is stale and
+		// must not claim a job that would delay the restart.
+		if free <= 0 || p.draining {
 			go func() {
 				select {
 				case <-p.freed:
@@ -872,8 +882,9 @@ var updateHoldRecheck = time.Minute
 // running too: that download runs beside the loop, which goes on polling
 // and applying cancels, and a later pass collects it. It returns the path to
 // restart on once idle. A runner whose restart has been pending longer than
-// runnerDrainAfter sets p.draining: lanesNow then asks for no jobs, until
-// it restarts.
+// runnerDrainAfter sets p.draining: lanesNow then asks for no jobs (but
+// light ones, during a routine upgrade while an agent job runs), until it
+// restarts.
 //
 // What it decides on is the wp on disk, not only what its own downloads
 // did: while a download runs beside the loop it doesn't restart (that
@@ -884,8 +895,8 @@ var updateHoldRecheck = time.Minute
 //
 // Whether it drains is decided on every pass that doesn't restart, whatever
 // that pass did (started or waited for a download, its own or another
-// wp's, or was held back): no pass lets a poll take a job while a restart
-// is pending past the wait (1788.1, c6972).
+// wp's, or was held back): no pass lets a poll take a heavy or agent job
+// while a restart is pending past the wait (1788.1, c6972).
 func (p *runnerProc) updateStep(ctx context.Context) (restart string) {
 	p.collectUpdate()
 	if !p.mayUpdate() {
@@ -1019,7 +1030,7 @@ func (p *runnerProc) drainDue() bool {
 		return false
 	}
 	agents, _ := p.agents()
-	lightOpen := agents > 0 && p.routineUpgradePending()
+	lightOpen := agents > 0 && p.routineUpgradePending() && p.lightStopped() == ""
 	if ready := p.updatedTo; p.drainLoggedFor != ready || (p.drainLoggedLight && !lightOpen) {
 		p.drainLoggedFor = ready
 		p.drainLoggedLight = lightOpen

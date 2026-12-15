@@ -1126,7 +1126,7 @@ func TestReviewFallbackUsesDrainingRunnerWithLightLaneOpen(t *testing.T) {
 	}
 
 	box, err := pe.s.RegisterRunner(pe.ctx, pe.admin, RunnerRegistration{
-		Name:     "chiron-light-drain",
+		Name:     "light-drain",
 		CLIs:     []RunnerCLI{{Name: "claude"}},
 		Features: []string{FeatureConfine, FeatureLightLane, FeatureAgentLane},
 	})
@@ -1144,7 +1144,7 @@ func TestReviewFallbackUsesDrainingRunnerWithLightLaneOpen(t *testing.T) {
 			MaxLight:    3,
 			MaxAgents:   3,
 			Agents:      1,
-			DrainingFor: "v0.189.0",
+			DrainingFor: "v0.189.0", DrainingLight: true,
 		},
 	}); err != nil {
 		t.Fatal(err)
@@ -1171,7 +1171,7 @@ func TestReviewFallbackUsesDrainingRunnerWithLightLaneOpen(t *testing.T) {
 					MaxLight:    3,
 					MaxAgents:   3,
 					Agents:      1,
-					DrainingFor: "v0.189.0",
+					DrainingFor: "v0.189.0", DrainingLight: true,
 				},
 			})
 			if err == nil && w != nil && w.Job != nil {
