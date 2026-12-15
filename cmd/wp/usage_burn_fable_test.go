@@ -234,6 +234,16 @@ func TestBurnGuardPriceOlderClaudeIDsByFamily(t *testing.T) {
 		basis     burnBasis
 	}{
 		{"claude-sonnet-5-5", "claude-sonnet-5-5", 2, 10, burnListed},
+		// A listed model keeps its own row behind any provider prefix (audit
+		// 4757.1: two prefixes priced Haiku 5.5 at Haiku 4.5's 10x rate).
+		{"anthropic/claude-haiku-5-5", "claude-haiku-5-5", 0.1, 0.5, burnListed},
+		{"openrouter/anthropic/claude-haiku-5-5", "claude-haiku-5-5", 0.1, 0.5, burnListed},
+		{"gateway/anthropic/claude-sonnet-5-5", "claude-sonnet-5-5", 2, 10, burnListed},
+		{"us.anthropic.claude-haiku-5-5-v1:0", "claude-haiku-5-5", 0.1, 0.5, burnListed},
+		{"bedrock/us.anthropic.claude-sonnet-5-5-v1:0", "claude-sonnet-5-5", 2, 10, burnListed},
+		{"openrouter/google/gemini-3.8-flash", "gemini-3.8-flash", 0.3, 2.5, burnListed},
+		{"openrouter/anthropic/claude-opus-4-1", "claude-opus-5", 5, 25, burnFamily},
+		{"openrouter/meta/llama-4-maverick", "", 0, 0, burnListed},
 		{"claude-3-5-haiku-20241022", "claude-haiku-4-5", 1, 5, burnFamily},
 		{"claude-haiku-4-0", "claude-haiku-4-5", 1, 5, burnFamily},
 		{"claude-opus-4-1-20250805", "claude-opus-5", 5, 25, burnFamily},
@@ -271,6 +281,8 @@ func TestLongContextMultiplierBoundaryAndBuckets(t *testing.T) {
 		{"CLAUDE-HAIKU-5-5-20261001", 100_001, 5},
 		{"anthropic/claude-haiku-5-5", 100_001, 5},
 		{"  anthropic/CLAUDE-HAIKU-5-5  ", 100_001, 5},
+		{"openrouter/anthropic/claude-haiku-5-5", 100_001, 5},
+		{"us.anthropic.claude-haiku-5-5-v1:0", 100_001, 5},
 		{"claude-haiku-5-5", 99_999, 1},
 		{"claude-sonnet-5-5", 150_000, 1},
 		{"claude-fable-5-2", 180_000, 1},

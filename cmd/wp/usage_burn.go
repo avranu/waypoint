@@ -79,16 +79,40 @@ var burnFallbackAliases = map[string]string{
 	"gpt-oss":      "gpt-oss-120b",
 }
 
+// burnModelIDs are the lowercased ids to look a model up by, as given first
+// and bare last: with each provider prefix stripped in turn
+// (openrouter/anthropic/claude-opus-5-5), then Bedrock's
+// (us.anthropic.claude-opus-5-5-v1:0). Every price lookup here reads a model
+// id through it, so they can't disagree on which model an id names.
+func burnModelIDs(model string) []string {
+	id := strings.ToLower(strings.TrimSpace(model))
+	ids := []string{id}
+	for {
+		_, rest, ok := strings.Cut(id, "/")
+		if !ok {
+			break
+		}
+		id = rest
+		ids = append(ids, id)
+	}
+	if i := strings.Index(id, ".claude-"); i >= 0 {
+		ids = append(ids, id[i+1:])
+	}
+	return ids
+}
+
+// burnBareID is the model's id without any provider prefix.
+func burnBareID(model string) string {
+	ids := burnModelIDs(model)
+	return ids[len(ids)-1]
+}
+
 // longContextMultiplier returns the per-call API price multiplier when a
 // model's prompt context exceeds its long-context tier threshold (WP-2454).
 // For claude-haiku-5-5, calls with prompt context > 100,000 tokens are billed
 // at 5x across input, output, 5m/1h cache write, and cache read buckets.
 func longContextMultiplier(model string, ctx int64) float64 {
-	low := strings.ToLower(strings.TrimSpace(model))
-	if i := strings.IndexByte(low, '/'); i >= 0 {
-		low = low[i+1:]
-	}
-	if ctx > 100_000 && strings.HasPrefix(low, "claude-haiku-5-5") {
+	if ctx > 100_000 && strings.HasPrefix(burnBareID(model), "claude-haiku-5-5") {
 		return 5
 	}
 	return 1
@@ -109,8 +133,8 @@ func (p burnPrice) costParts(model string, input, output, cw5, cw1, cr int64) (i
 		float64(cr) * p.CacheRead * scale
 }
 
-// burnPriceFor finds the price of a model: the longest id prefix in table,
-// else the longest prefix in burnFallbackPrices, else an exact short alias in
+// burnPriceFor finds the price of a model, whatever provider prefixes its id
+// has (burnModelIDs): the longest id prefix in table, else the longest prefix in burnFallbackPrices, else an exact short alias in
 // burnFallbackAliases, else zero (unpriced, matching core.priceBook.find).
 func burnPriceFor(table []burnPrice, model string) burnPrice {
 	p, _ := burnPriceKnown(table, model)
@@ -119,31 +143,15 @@ func burnPriceFor(table []burnPrice, model string) burnPrice {
 
 // burnPriceKnown is burnPriceFor, and whether a price was found.
 func burnPriceKnown(table []burnPrice, model string) (burnPrice, bool) {
-	low := strings.ToLower(strings.TrimSpace(model))
-	if low == "" {
-		return burnPrice{}, false
-	}
-	bare := low
-	if i := strings.IndexByte(low, '/'); i >= 0 {
-		bare = low[i+1:]
-	}
-	if p, matched := burnPriceByPrefix(table, low); matched {
-		return p, p.Input > 0 || p.Output > 0
-	}
-	if bare != low {
-		if p, matched := burnPriceByPrefix(table, bare); matched {
-			return p, p.Input > 0 || p.Output > 0
+	ids := burnModelIDs(model)
+	for _, rows := range [][]burnPrice{table, burnFallbackPrices} {
+		for _, id := range ids {
+			if p, matched := burnPriceByPrefix(rows, id); matched {
+				return p, p.Input > 0 || p.Output > 0
+			}
 		}
 	}
-	if p, matched := burnPriceByPrefix(burnFallbackPrices, low); matched {
-		return p, p.Input > 0 || p.Output > 0
-	}
-	if bare != low {
-		if p, matched := burnPriceByPrefix(burnFallbackPrices, bare); matched {
-			return p, p.Input > 0 || p.Output > 0
-		}
-	}
-	if id, ok := burnFallbackAliases[bare]; ok {
+	if id, ok := burnFallbackAliases[ids[len(ids)-1]]; ok {
 		p := burnFallbackByID(id)
 		return p, p.Input > 0 || p.Output > 0
 	}
@@ -204,10 +212,7 @@ var burnClaudeFamilies = []string{"fable", "mythos", "opus", "sonnet", "haiku"}
 // price is honoured as set.
 func burnGuardPrice(table []burnPrice, model string) (burnPrice, burnBasis) {
 	p, known := burnPriceKnown(table, model)
-	bare := strings.ToLower(strings.TrimSpace(model))
-	if i := strings.LastIndexByte(bare, '/'); i >= 0 {
-		bare = bare[i+1:]
-	}
+	bare := burnBareID(model)
 	if known || p.Model != "" || !strings.Contains(bare, "claude-") {
 		return p, burnListed
 	}
