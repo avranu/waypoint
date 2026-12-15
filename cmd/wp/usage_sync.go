@@ -238,7 +238,7 @@ func outdatedTranscripts(root string, st *usageState, have []usageFile) []usageF
 	old := map[string]bool{}
 	for p, s := range st.Files {
 		if s != nil && s.outdated() && strings.HasPrefix(p, under) {
-			if fi, _, _, err := lstatTranscript(p); err == nil && fi.Mode().IsRegular() {
+			if fi, _, gz, err := lstatTranscript(p); err == nil && fi.Mode().IsRegular() && !s.refused(gz, fi.Size()) {
 				old[p] = true
 			}
 		}
@@ -483,12 +483,13 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 			defer wg.Done()
 			for f := range jobs {
 				prev := prevs[f.Path]
-				if fi, err := statTranscript(f.Path); err == nil && prev.FP != "" && prev.Off == fi.Size && prev.Size == fi.Size && !prev.outdated() && !prev.metaOutdated(f) {
+				if prev.settled(f) {
 					results <- &usageParsed{File: f, State: prev, From: prev.Off, To: prev.Off}
 					continue
 				}
 				p, err := readUsageFile(f, cloneFileState(prev), repos.of, shared != nil)
 				if err != nil {
+					prev.refuse(err)
 					results <- &usageParsed{File: f, State: prev, From: prev.Off, To: prev.Off, Stats: usageStats{Unknown: map[string]int64{"(unreadable file)": 1}, Skipped: 1}}
 					continue
 				}
@@ -672,6 +673,26 @@ var errUsageBusy = errors.New("another wp record usage --from-transcripts is run
 // outdated says this wp would count rows the last read of the file didn't.
 func (s *usageFileState) outdated() bool {
 	return s.LV < usageLedgerVersion || s.RV < usageRiskyVersion || s.CV < usageCLIVersion || s.TV < usageTraceVersion
+}
+
+// settled says the file has nothing new for this wp to read: it ends where
+// the last read did, or it is the .jsonl.gz that read finished or refused.
+func (s *usageFileState) settled(f usageFile) bool {
+	fi, _, gz, err := lstatTranscript(f.Path)
+	if err != nil {
+		return false
+	}
+	if s.refused(gz, fi.Size()) {
+		return true
+	}
+	if s.FP == "" || s.outdated() || s.metaOutdated(f) {
+		return false
+	}
+	if s.accepted(gz, fi.Size()) {
+		return true
+	}
+	t, err := statTranscript(f.Path)
+	return err == nil && s.Off == t.Size && s.Size == t.Size
 }
 
 func cloneFileState(s usageFileState) usageFileState {

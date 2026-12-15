@@ -621,7 +621,9 @@ the archive and every local reader (`wp report usage`, `wp record usage
 the uncompressed text, so a file part-sent as `.jsonl` resumes after it is
 compressed. Where both exist the `.jsonl` is used. Reading a `.gz` from partway
 means unpacking from its start, so a compressed file that is all sent is skipped
-without being opened. `wp report usage machines` names the latest files behind
+without being opened. A `.gz` that is not one whole gzip member ending where its
+trailer says (several members, cut short, corrupt, over 4 GiB) is not read: it is counted
+once as `unreadable_file` and left alone until its size changes. `wp report usage machines` names the latest files behind
 `deleted_unsent`, `unreadable_file`, `refused` and `out_of_sync` (when, session,
 path, bytes sent of bytes).
 

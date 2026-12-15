@@ -122,14 +122,9 @@ type archiveFileState struct {
 	Session string `json:"session,omitempty"` // recorded session id (avoids path-guessing on recovery)
 	Kind    string `json:"kind,omitempty"`    // recorded transcript kind
 	FileKey string `json:"file_key,omitempty"`
-	// ZSize is the size of the .jsonl.gz this entry was last settled against
-	// (0: the transcript was plain). A compressed file never changes, so a
-	// complete one whose size is still ZSize is skipped without being opened.
-	ZSize int64 `json:"zsize,omitempty"`
-	// ZBad is the size of a .jsonl.gz that failed verify (named once as
-	// unreadable_file): while it is still that size it is not decompressed
-	// again on every pass.
-	ZBad int64 `json:"zbad,omitempty"`
+	// The .jsonl.gz that was checked: an accepted one that is all sent, and a
+	// refused one (named once as unreadable_file), are not opened again.
+	gzMark
 }
 
 // archiveDroppedKeep bounds the files named in the state: the bound the
@@ -471,7 +466,8 @@ func (a *archiver) pass(o usageSyncOptions, root string) error {
 	type sized struct {
 		f     usageFile
 		size  int64
-		mod   time.Time
+		fi    os.FileInfo
+		gz    bool
 		first bool
 	}
 	hooked := map[string]bool{}
@@ -498,18 +494,16 @@ func (a *archiver) pass(o usageSyncOptions, root string) error {
 		// A link is sized as the plain file's is, by itself, and file()
 		// refuses it: its target's trailer is not the transcript's size.
 		if gz && fi.Mode().IsRegular() {
-			// A compressed file does not change: one settled and complete,
-			// or one already refused, is skipped without being opened.
-			if s := a.st.Files[f.Path]; s != nil && (s.ZSize == size && s.Size > 0 && s.Off >= s.Size && s.Held == "" || s.ZBad == size) {
+			if s := a.st.Files[f.Path]; s != nil && (s.refused(gz, size) || s.accepted(gz, size) && s.Size > 0 && s.Off >= s.Size && s.Held == "") {
 				return
 			}
+			// One without a size goes to file() too, which fails to open it
+			// and names it.
 			if size, err = gzUnpackedSize(real, size); err != nil {
-				a.drop("unreadable_file")
-				a.nameDrop("unreadable_file", f.Path, f.Session, 0, 0)
-				return
+				size = 0
 			}
 		}
-		todo = append(todo, sized{f, size, fi.ModTime(), hooked[f.Session]})
+		todo = append(todo, sized{f, size, fi, gz, hooked[f.Session]})
 	}
 	for _, f := range files {
 		add(f)
@@ -528,7 +522,9 @@ func (a *archiver) pass(o usageSyncOptions, root string) error {
 				a.nameDrop("deleted_unsent", p, fs.Session, fs.Size, fs.Off)
 			}
 			delete(a.st.Files, p)
-		case err == nil && fi.Size > fs.Off:
+		// A .gz that ends before what was sent, or has no size, is a broken
+		// one: file() says so.
+		case err == nil && (fi.Size > fs.Off || fi.Gz && fi.Size < fs.Off), new(gzMark).refuse(err):
 			f := archiveFileFromState(p, fs)
 			if !includeHarnesses && isHarnessFile(f) {
 				continue
@@ -540,16 +536,18 @@ func (a *archiver) pass(o usageSyncOptions, root string) error {
 		if todo[i].first != todo[j].first {
 			return todo[i].first
 		}
-		return todo[i].mod.After(todo[j].mod)
+		return todo[i].fi.ModTime().After(todo[j].fi.ModTime())
 	})
 	res.Files = len(todo)
 	for _, t := range todo {
-		if a.stop == "" {
+		// An empty .jsonl has nothing to send; a .gz that says it is empty
+		// is checked like any other.
+		if a.stop == "" && (t.size > 0 || t.gz) {
 			a.file(t.f, t.size)
 		}
 		off := int64(0)
 		if s := a.st.Files[t.f.Path]; s != nil {
-			if s.ZBad != 0 {
+			if s.refused(t.gz, t.fi.Size()) {
 				continue // refused and named: it does not wait
 			}
 			off = s.Off
@@ -753,37 +751,38 @@ func (a *archiver) file(f usageFile, size int64) {
 	if st == nil {
 		st = &archiveFileState{}
 	}
-	if size == 0 {
-		return
-	}
 	if st.Held != "" && time.Since(time.UnixMilli(st.HeldAt)) < archiveRetryHeld {
 		return
 	}
-	fh, err := openTranscriptFile(key)
-	if err != nil {
+	// A refusal is kept, so the file is counted and named once; any other
+	// failure is tried again on the next pass.
+	unreadable := func(err error) {
 		a.drop("unreadable_file")
 		a.nameDrop("unreadable_file", key, f.Session, size, st.Off)
+		if st.refuse(err) {
+			st.Size, st.Session, st.Kind, st.FileKey = size, f.Session, f.Kind, archiveFileKey(f)
+			a.st.Files[key] = st
+		}
+	}
+	fh, err := openTranscriptFile(key)
+	if err != nil {
+		unreadable(err)
 		return
 	}
 	defer func() { _ = fh.Close() }()
-	if fh.Gz && st.ZSize != fh.Info.Size() {
+	if !st.accepted(fh.Gz, fh.Info.Size()) {
 		// First time this compressed file is read: check once that its
 		// stream ends where its trailer says, so one in several members, cut
 		// short or corrupt is named rather than sent short or pending for
-		// ever. It is remembered by its packed size, not checked again.
+		// ever.
 		if err := fh.verify(); err != nil {
-			a.drop("unreadable_file")
-			a.nameDrop("unreadable_file", key, f.Session, size, st.Off)
-			st.ZBad, st.Size = fh.Info.Size(), size
-			st.Session, st.Kind, st.FileKey = f.Session, f.Kind, archiveFileKey(f)
-			a.st.Files[key] = st
+			unreadable(err)
 			return
 		}
 	}
 	fp, err := firstLineHash(fh, size)
 	if err != nil {
-		a.drop("unreadable_file")
-		a.nameDrop("unreadable_file", key, f.Session, size, st.Off)
+		unreadable(err)
 		return
 	}
 	if fp == "" {
@@ -796,8 +795,7 @@ func (a *archiver) file(f usageFile, size int64) {
 		if !changed && st.Tail != "" && (!fh.Gz || size != st.Off) {
 			tail, err := tailHash(fh, st.Off)
 			if err != nil {
-				a.drop("unreadable_file")
-				a.nameDrop("unreadable_file", key, f.Session, size, st.Off)
+				unreadable(err)
 				return
 			}
 			changed = tail != st.Tail
@@ -809,10 +807,7 @@ func (a *archiver) file(f usageFile, size int64) {
 	}
 	st.FP = fp
 	st.Size = size
-	st.ZSize, st.ZBad = 0, 0
-	if fh.Gz {
-		st.ZSize = fh.Info.Size()
-	}
+	st.accept(fh.transcriptInfo)
 	st.Session = f.Session
 	st.Kind = f.Kind
 	st.FileKey = archiveFileKey(f)
@@ -841,8 +836,7 @@ func (a *archiver) file(f usageFile, size int64) {
 		}
 		piece, _, err := readArchivePiece(fh, st.Off, size, a.known, maxLines, a.pieceCap)
 		if err != nil {
-			a.drop("unreadable_file")
-			a.nameDrop("unreadable_file", key, f.Session, size, st.Off)
+			unreadable(err)
 			return
 		}
 		if len(piece.lines) == 0 {
@@ -866,8 +860,7 @@ func (a *archiver) file(f usageFile, size int64) {
 			sent = true
 			tail, err := tailHash(fh, to)
 			if err != nil {
-				a.drop("unreadable_file")
-				a.nameDrop("unreadable_file", key, f.Session, size, st.Off)
+				unreadable(err)
 				return
 			}
 			st.Tail = tail
@@ -888,8 +881,7 @@ func (a *archiver) file(f usageFile, size int64) {
 		default:
 			tail, err := tailHash(fh, ans.Have)
 			if err != nil {
-				a.drop("unreadable_file")
-				a.nameDrop("unreadable_file", key, f.Session, size, st.Off)
+				unreadable(err)
 				return
 			}
 			st.Gen, st.Off, st.Tail = max(st.Gen, ans.Gen), ans.Have, tail

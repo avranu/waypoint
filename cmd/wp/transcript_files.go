@@ -22,10 +22,13 @@ import (
 //
 // A .jsonl.gz has one size: the one its gzip trailer gives. That is exact
 // for a file of one member under 4 GiB, which is what the compressor writes
-// (every one of 2,298 found on a machine). A file whose stream does not end
+// (every one of 25,629 found on a machine). A file whose stream does not end
 // where its trailer says (several members, over 4 GiB, cut short, corrupt)
-// is not read at all: verify refuses it, and the archiver names it as
-// unreadable_file. So a reader never has to tell an estimate from a size.
+// is refused, with a *refusedTranscript, by every reader that keeps its place
+// in a file: the archiver (which names it as unreadable_file), the usage sync
+// and the burn meter. Each keeps a gzMark beside its offset, because an offset
+// cannot say that a refused file has nothing more to give: without the mark
+// the file looks unread for ever.
 
 const (
 	transcriptExt   = ".jsonl"
@@ -113,7 +116,7 @@ func statTranscript(logical string) (transcriptInfo, error) {
 // bytes of a file checks first, with verify, that the stream agrees.
 func gzUnpackedSize(path string, packed int64) (int64, error) {
 	if packed < 18 {
-		return 0, fmt.Errorf("%s is too short to be a gzip file", path)
+		return 0, &refusedTranscript{packed, fmt.Errorf("%s is too short to be a gzip file", path)}
 	}
 	f, err := os.Open(path) // #nosec G304 G703 -- a transcript Claude Code's host compressed
 	if err != nil {
@@ -125,6 +128,55 @@ func gzUnpackedSize(path string, packed int64) (int64, error) {
 		return 0, err
 	}
 	return int64(binary.LittleEndian.Uint32(b[:])), nil
+}
+
+// refusedTranscript is the error for a .jsonl.gz that is not one whole gzip
+// member ending where its trailer says. It stays so until the file changes; a
+// failure to read the disk is not one.
+type refusedTranscript struct {
+	packed int64 // the .gz's own size
+	why    error
+}
+
+func (r *refusedTranscript) Error() string { return r.why.Error() }
+func (r *refusedTranscript) Unwrap() error { return r.why }
+
+// gzMark is what a reader that keeps its place in a transcript remembers of
+// its .jsonl.gz. A compressed file does not change, so one that still has the
+// size it was marked at is as it was found.
+type gzMark struct {
+	// ZSize is the .gz's own size when it was checked (0: never, or the
+	// transcript was plain).
+	ZSize int64 `json:"zsize,omitempty"`
+	// ZRefused: it was refused, and has nothing to give.
+	ZRefused bool `json:"zrefused,omitempty"`
+}
+
+// accept marks a .gz that verify passed; a plain transcript clears the mark.
+func (m *gzMark) accept(t transcriptInfo) {
+	*m = gzMark{}
+	if t.Gz {
+		m.ZSize = t.Info.Size()
+	}
+}
+
+// refuse marks the .gz when err is a refusal of it, and says whether it is.
+func (m *gzMark) refuse(err error) bool {
+	var r *refusedTranscript
+	if !errors.As(err, &r) {
+		return false
+	}
+	*m = gzMark{ZSize: r.packed, ZRefused: true}
+	return true
+}
+
+// accepted and refused say whether the .gz of that size is the one marked.
+func (m gzMark) accepted(gz bool, packed int64) bool {
+	return gz && !m.ZRefused && m.ZSize != 0 && m.ZSize == packed
+}
+
+func (m gzMark) refused(gz bool, packed int64) bool {
+	return gz && m.ZRefused && m.ZSize == packed
 }
 
 // transcriptHandle is an open transcript, plain or gzipped: random access
@@ -150,22 +202,28 @@ func (h *transcriptHandle) Reader() io.Reader {
 // verify checks that a gzip transcript's stream is whole and ends exactly at
 // Size, its trailer's size, by decompressing it: at most Size+1 bytes, so a
 // stream that runs on (several members, over 4 GiB) costs no more than one
-// that does not. A plain transcript has nothing to check.
+// that does not. One that does not is a *refusedTranscript. A plain transcript
+// has nothing to check.
 func (h *transcriptHandle) verify() error {
 	g, ok := h.ReaderAt.(*gzReaderAt)
 	if !ok {
 		return nil
 	}
 	n, err := g.unpackedLen(h.Size + 1)
+	var disk *os.PathError
 	switch {
+	case errors.As(err, &disk):
+		return err // the file could not be read: it may be whole
 	case err != nil:
-		return fmt.Errorf("%s: %w", h.Real, err)
+		err = fmt.Errorf("%s: %w", h.Real, err)
 	case n > h.Size:
-		return fmt.Errorf("%s unpacks to more than the %d bytes its trailer gives (several gzip members, or over 4 GiB)", h.Real, h.Size)
+		err = fmt.Errorf("%s unpacks to more than the %d bytes its trailer gives (several gzip members, or over 4 GiB)", h.Real, h.Size)
 	case n < h.Size:
-		return fmt.Errorf("%s unpacks to %d bytes, its trailer gives %d", h.Real, n, h.Size)
+		err = fmt.Errorf("%s unpacks to %d bytes, its trailer gives %d", h.Real, n, h.Size)
+	default:
+		return nil
 	}
-	return nil
+	return &refusedTranscript{h.Info.Size(), err}
 }
 
 // openTranscriptFile opens a transcript by its logical path, preferring the

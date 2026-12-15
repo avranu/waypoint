@@ -178,6 +178,8 @@ type usageFileState struct {
 	// file, which is gone; only those still in Last are read again.
 	AgyNext  int `json:"an,omitempty"`
 	AgyFloor int `json:"af,omitempty"`
+	// The .jsonl.gz that was read to its end, or refused.
+	gzMark
 }
 
 type usageSeenMsg struct {
@@ -445,7 +447,6 @@ func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) strin
 	}
 	defer func() { _ = fh.Close() }()
 	fi := fh.Info
-	// a compressed transcript whose stream does not end at its size is not read
 	if err := fh.verify(); err != nil {
 		return nil, err
 	}
@@ -464,6 +465,10 @@ func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) strin
 	}
 	st.LV, st.RV, st.CV, st.TV = usageLedgerVersion, usageRiskyVersion, usageCLIVersion, usageTraceVersion
 	st.FP, st.Ino, st.Size = fp, inodeOf(fi), fh.Size
+	st.gzMark = gzMark{}
+	if size == fh.Size { // not a second reading of the part already read
+		st.accept(fh.transcriptInfo)
+	}
 	out := &usageParsed{File: f, From: st.Off, State: st, LedgerOnly: ledgerOnly, RiskyOnly: riskyOnly, CLIOnly: cliOnly, TraceOnly: traceOnly}
 	if st.Off >= size {
 		out.To = st.Off
@@ -487,6 +492,9 @@ func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) strin
 			line, long = append(long, line...), nil
 		}
 		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				out.State.gzMark = gzMark{}
+			}
 			break
 		}
 		consumed += int64(len(line))

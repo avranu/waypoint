@@ -437,7 +437,7 @@ func TestNameDropFillsEveryField(t *testing.T) {
 	}
 	for i, r := range []string{"refused", "out_of_sync", "unreadable_file"} {
 		d := a.st.DroppedFiles[i]
-		if d.Reason != r || d.Session != "abc" && d.Session != "" || d.Size != 9 || d.Off != 3 || d.At == 0 {
+		if d.Reason != r || d.Session != "abc" || d.Size != 9 || d.Off != 3 || d.At == 0 {
 			t.Errorf("%s: %+v", r, d)
 		}
 	}
@@ -523,8 +523,8 @@ func TestCompressedTranscriptsReadConcurrently(t *testing.T) {
 					return
 				}
 				defer func() { _ = h.Close() }()
-				if b, _ := io.ReadAll(h.Reader()); int64(len(b)) != ti.Size {
-					errs <- io.ErrShortBuffer
+				if b, err := io.ReadAll(h.Reader()); err != nil || int64(len(b)) != ti.Size {
+					errs <- fmt.Errorf("%s: read %d of %d bytes: %w", p, len(b), ti.Size, err)
 				}
 			}()
 		}
@@ -561,8 +561,12 @@ func TestUsageAndBurnRefuseMultiMemberGzip(t *testing.T) {
 		t.Error("usage read a multi-member gzip")
 	}
 	tree := newBurnTree()
-	if tree.update([]burnFile{{path: path, id: "main"}}, burnFallbackPrices) || tree.Offsets["main"] != 0 {
-		t.Errorf("burn read a multi-member gzip to %d", tree.Offsets["main"])
+	files := []burnFile{{path: path, id: "main"}}
+	if !tree.update(files, burnFallbackPrices) { // a change: the refusal is to be saved
+		t.Error("the refusal is not a change to the tree")
+	}
+	if tree.Offsets["main"] != 0 || len(tree.Agents) != 0 || tree.behind(files) || tree.update(files, burnFallbackPrices) {
+		t.Errorf("burn read a multi-member gzip to %d, or reads it again", tree.Offsets["main"])
 	}
 }
 
@@ -593,5 +597,161 @@ func TestBurnCatchesUpOnCompressedTranscriptOverHooks(t *testing.T) {
 	tree.bounded, tree.budget = true, burnHookBudget
 	if tree.update(files, burnFallbackPrices) || tree.Offsets["main"] != size {
 		t.Errorf("a settled file was read again: offset %d", tree.Offsets["main"])
+	}
+}
+
+// refusedGzips are the ways a .jsonl.gz can be one verify refuses, each
+// written at path+".gz".
+var refusedGzips = map[string]func(t *testing.T, path string){
+	"several members": func(t *testing.T, path string) {
+		gzipMembers(t, path, userLine("one")+"\n"+userLine("two")+"\n", userLine("three")+"\n")
+	},
+	"cut short": func(t *testing.T, path string) {
+		gz := gzipMembers(t, path, userLine("one")+"\n"+userLine("two")+"\n")
+		raw, _ := os.ReadFile(gz)
+		if err := os.WriteFile(gz, raw[:len(raw)-12], 0o600); err != nil {
+			t.Fatal(err)
+		}
+	},
+	"a trailer of zeros": func(t *testing.T, path string) {
+		gz := gzipMembers(t, path, userLine("one")+"\n"+userLine("two")+"\n")
+		raw, _ := os.ReadFile(gz)
+		copy(raw[len(raw)-4:], []byte{0, 0, 0, 0})
+		if err := os.WriteFile(gz, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	},
+	"too short for gzip": func(t *testing.T, path string) {
+		if err := os.WriteFile(path+".gz", []byte{0x1f, 0x8b, 8}, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	},
+}
+
+// The archiver names each kind of refused file, once, and nothing of it waits.
+func TestArchiveNamesEveryRefusedGzipOnce(t *testing.T) {
+	for name, write := range refusedGzips {
+		t.Run(name, func(t *testing.T) {
+			e, _ := tappedEnv(t)
+			e.login()
+			dir := emptyDir(t)
+			p := filepath.Join(dir, "projects", "-work-app", "bad.jsonl")
+			write(t, p)
+			for i, want := range []int64{1, 0, 0} {
+				res := archiveSync(t, e, dir)
+				if res.Archive.Dropped["unreadable_file"] != want || res.Archive.Pieces != 0 || res.Archive.PendingBytes != 0 || res.Archive.PendingFiles != 0 {
+					t.Errorf("pass %d: %+v err %q", i, res.Archive, res.ArchiveError)
+				}
+			}
+			st, _ := loadArchiveState(e.dir)
+			if len(st.DroppedFiles) != 1 || st.DroppedFiles[0].Path != p || st.DroppedFiles[0].Reason != "unreadable_file" {
+				t.Errorf("named: %+v", st.DroppedFiles)
+			}
+		})
+	}
+}
+
+// The usage sync counts a refused file once, does not look at it again while
+// it stays the same, and reads a whole one put in its place.
+func TestUsageSyncRemembersRefusedGzip(t *testing.T) {
+	for name, write := range refusedGzips {
+		t.Run(name, func(t *testing.T) {
+			e, _ := tappedEnv(t)
+			e.login()
+			dir := emptyDir(t)
+			p := filepath.Join(dir, "projects", "-work-app", "bad.jsonl")
+			write(t, p)
+			for i, want := range []int64{1, 0, 0} {
+				if res := archiveSync(t, e, dir); res.Unknown["(unreadable file)"] != want || res.FilesRead != 0 {
+					t.Errorf("pass %d: unknown %v, %d read", i, res.Unknown, res.FilesRead)
+				}
+			}
+			var st usageState
+			if err := readJSON(filepath.Join(e.dir, usageStateFile), &st); err != nil {
+				t.Fatal(err)
+			}
+			if old := outdatedTranscripts(dir, &st, nil); len(old) != 0 {
+				t.Errorf("a refused file is read again for new kinds of row: %+v", old)
+			}
+			gzipMembers(t, p, userLine("one")+"\n"+userLine("two")+"\n"+userLine("three")+"\n"+userLine("four")+"\n")
+			if res := archiveSync(t, e, dir); res.FilesRead != 1 || len(res.Unknown) != 0 {
+				t.Errorf("whole again: %d read, unknown %v", res.FilesRead, res.Unknown)
+			}
+		})
+	}
+}
+
+// A subagent's .jsonl.gz that has nothing more to give (refused, or whole but
+// without a last line end) does not leave the tree behind: the hook goes on
+// to the alert, the budget and the guard, and does not read the file again.
+func TestBurnHookGoesOnBesideFinishedGzip(t *testing.T) {
+	finished := map[string]func(t *testing.T, path string){
+		"no last line end": func(t *testing.T, path string) { gzipMembers(t, path, userLine("one")+"\n"+userLine("two")) },
+	}
+	for name, write := range refusedGzips {
+		finished[name] = write
+	}
+	for name, write := range finished {
+		t.Run(name, func(t *testing.T) {
+			main, t0 := burnFixture(t)
+			bad := filepath.Join(strings.TrimSuffix(main, ".jsonl"), "subagents", "agent-bad.jsonl")
+			write(t, bad)
+			c := &cli{dir: t.TempDir()}
+			appendBurn(t, main, burnLine("big1", opus, t0.Add(5*time.Minute), 0, 1_200_000, 0, 0, 0))
+			if got := burnRun(t, c, "s", main, t0.Add(6*time.Minute)); !strings.Contains(got, "Unusual spend") {
+				t.Fatalf("the alert is not said: %q", got)
+			}
+			var st burnState
+			if err := readJSON(c.burnPath("s"), &st); err != nil {
+				t.Fatal(err)
+			}
+			if files := burnFiles(main); st.Tree.behind(files) || st.Tree.update(files, nil) {
+				t.Error("the saved tree reads the finished file again")
+			}
+			// a whole file put in its place is read
+			gzipMembers(t, bad, burnLine("late1", sonnet, t0.Add(5*time.Minute), 10, 10, 0, 0, 0)+burnLine("late2", sonnet, t0.Add(5*time.Minute), 10, 10, 0, 0, 0))
+			if files := burnFiles(main); !st.Tree.behind(files) || !st.Tree.update(files, nil) || !st.Tree.Seen["late2"] || st.Tree.behind(files) {
+				t.Errorf("whole again: not read: %+v", st.Tree.Offsets)
+			}
+		})
+	}
+}
+
+// A file that could not be read off the disk is not one refused for good.
+func TestDiskErrorIsNotARefusal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s1.jsonl")
+	gzipMembers(t, path, userLine("one")+"\n")
+	h, err := openTranscriptFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = h.Close()
+	var m gzMark
+	if err := h.verify(); err == nil || m.refuse(err) {
+		t.Errorf("verify of a closed file: %v, mark %+v", err, m)
+	}
+}
+
+// Reading a file's old part again for a new kind of row does not mark a
+// compressed one as read to its end: what came after is still to be read.
+func TestUsageRereadLeavesRestOfCompressedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s1.jsonl")
+	f := usageFile{Path: path, Session: "s1", Kind: "main", Main: true}
+	first := userLine("one") + "\n"
+	if err := os.WriteFile(path, []byte(first+strings.Repeat(userLine("x")+"\n", 20)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := readUsageFile(f, usageFileState{}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, whole := p.State, p.State.Off
+	st.Off, st.RV = int64(len(first))+int64(len(userLine("x"))+1)*10, 0
+	gzipFile(t, path)
+	if p, err = readUsageFile(f, st, nil, false); err != nil || !p.RiskyOnly || p.State.Off != st.Off || p.State.settled(f) {
+		t.Fatalf("read again: %v to %d, settled %v", err, p.State.Off, p.State.settled(f))
+	}
+	if p, err = readUsageFile(f, p.State, nil, false); err != nil || p.State.Off != whole || !p.State.settled(f) {
+		t.Errorf("the rest: %v to %d of %d, settled %v", err, p.State.Off, whole, p.State.settled(f))
 	}
 }
