@@ -232,7 +232,7 @@ func TestMergeRefusalNamesScheduledLimitedRetry(t *testing.T) {
 // A retry that's already due, held back for a while, isn't promised for a
 // time that has passed (audit 4227.1).
 func TestDueRetryNotPromisedForAPastTime(t *testing.T) {
-	p := verifyRetryPlan{limited: true, try: 1, of: testLimitedCap, notBeforeMS: 1_000}
+	p := verifyRetryPlan{failClass: verifyFailLimited, try: 1, of: testLimitedCap, notBeforeMS: 1_000}
 	if got := p.scheduledNote(2_000); strings.Contains(got, " UTC") || !strings.Contains(got, "on its next check") {
 		t.Fatalf("note for a due retry = %q", got)
 	}

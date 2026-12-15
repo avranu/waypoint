@@ -20,7 +20,7 @@ func (be *bsEnv) endVerifyWith(id int64, status, errText string, attempts []Audi
 	if _, err := be.s.db.W.Exec(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = ?`, id); err != nil {
 		be.t.Fatal(err)
 	}
-	if _, err := be.s.db.W.Exec(`UPDATE code_audits SET status = ?, error = ?, attempts = ?, finished_at = ? WHERE id = ?`,
+	if _, err := be.s.db.W.Exec(`UPDATE code_audits SET status = ?, job_id = NULL, error = ?, attempts = ?, finished_at = ? WHERE id = ?`,
 		status, errText, string(raw), at.UnixMilli(), id); err != nil {
 		be.t.Fatal(err)
 	}
@@ -43,6 +43,140 @@ func (be *bsEnv) recordDoneQualifyingAudit(model string) int64 {
 	return id
 }
 
+func infraBackoffSchedule() []time.Duration {
+	out := make([]time.Duration, verifyInfraMaxRetries)
+	for i := range verifyInfraMaxRetries {
+		out[i] = verifyInfraBackoff(i)
+	}
+	return out
+}
+
+func TestClassifyVerifyAuditFailureEdgeCases(t *testing.T) {
+	cases := []struct {
+		name     string
+		status   string
+		attempts []AuditAttempt
+		want     verifyFailClass
+	}{
+		{
+			name:   "limited status always limited",
+			status: AuditLimited,
+			want:   verifyFailLimited,
+		},
+		{
+			name:   "empty attempts failed is hard",
+			status: AuditFailed,
+			want:   verifyFailHard,
+		},
+		{
+			name:   "busy only is infra",
+			status: AuditFailed,
+			attempts: []AuditAttempt{
+				{Model: "gateway/audit", Round: 0, Outcome: "busy", Error: "rate_limit"},
+			},
+			want: verifyFailInfra,
+		},
+		{
+			name:   "plain no_model_at_bar is infra",
+			status: AuditFailed,
+			attempts: []AuditAttempt{
+				{Model: "gateway/audit", Round: 0, Outcome: "model", Error: "no_model_at_bar"},
+			},
+			want: verifyFailInfra,
+		},
+		{
+			name:   "runner timeout is hard not infra",
+			status: AuditFailed,
+			attempts: []AuditAttempt{
+				{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "timeout", Error: "the runner job didn't finish within 30m and was cancelled"},
+			},
+			want: verifyFailHard,
+		},
+		{
+			name:   "permanent runner setup error as unavailable is hard",
+			status: AuditFailed,
+			attempts: []AuditAttempt{
+				{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "unavailable", Error: "this rule has no owner for runners: save it yourself to use your runners"},
+			},
+			want: verifyFailHard,
+		},
+		{
+			name:   "bare number 1500 does not match 500",
+			status: AuditFailed,
+			attempts: []AuditAttempt{
+				{Model: "gateway/audit", Round: 0, Outcome: "model", Error: "diff has 1500 changed lines"},
+			},
+			want: verifyFailHard,
+		},
+		{
+			name:   "word thereof does not match eof",
+			status: AuditFailed,
+			attempts: []AuditAttempt{
+				{Model: "gateway/audit", Round: 0, Outcome: "model", Error: "invalid schema thereof"},
+			},
+			want: verifyFailHard,
+		},
+		{
+			name:   "permanent marker overrides transient marker in model error",
+			status: AuditFailed,
+			attempts: []AuditAttempt{
+				{Model: "gateway/audit", Round: 0, Outcome: "model", Error: "body_too_large: upstream 502"},
+			},
+			want: verifyFailHard,
+		},
+		{
+			name:   "hard model attempt beats later transient attempt in same round",
+			status: AuditFailed,
+			attempts: []AuditAttempt{
+				{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "model", Error: "invalid model"},
+				{Model: "gateway/audit", Round: 0, Outcome: "busy", Error: "rate_limit"},
+			},
+			want: verifyFailHard,
+		},
+		{
+			name:   "only max round decides classification",
+			status: AuditFailed,
+			attempts: []AuditAttempt{
+				{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "error", Error: "transient git glitch"},
+				{Model: "gateway/audit", Round: 1, Outcome: "busy", Error: "queue_full"},
+			},
+			want: verifyFailInfra,
+		},
+		{
+			name:   "permanent gateway unconfigured alone is hard",
+			status: AuditFailed,
+			attempts: []AuditAttempt{
+				{Model: "gateway/audit", Round: 0, Outcome: "unavailable", Error: "no LLM gateway that runs agent tasks is set up on this Waypoint"},
+			},
+			want: verifyFailHard,
+		},
+		{
+			name:   "offline cursor runner with unconfigured gateway is infra",
+			status: AuditFailed,
+			attempts: []AuditAttempt{
+				{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "unavailable", Error: "no runner with cursor is online"},
+				{Model: "gateway/audit", Round: 0, Outcome: "unavailable", Error: "no LLM gateway that runs agent tasks is set up on this Waypoint"},
+			},
+			want: verifyFailInfra,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyVerifyAuditFailure(tc.status, 0, tc.attempts); got != tc.want {
+				t.Fatalf("classifyVerifyAuditFailure(%q, 0, %+v) = %v, want %v", tc.status, tc.attempts, got, tc.want)
+			}
+		})
+	}
+	t.Run("missing active job outcome treated as hard", func(t *testing.T) {
+		got := classifyVerifyAuditFailure(AuditFailed, 42, []AuditAttempt{
+			{Model: "cursor/grok-4.7-high", Job: 0, Round: 0, Outcome: "unavailable", Error: "no runner with cursor is online"},
+		})
+		if got != verifyFailHard {
+			t.Fatalf("classifyVerifyAuditFailure with unrecorded active job 42 = %v, want hard", got)
+		}
+	})
+}
+
 func TestInfraFailedVerifyingAuditUsesExponentialBackoffAndStaysWatching(t *testing.T) {
 	be, id := limitedVerifyEnv(t)
 	infraAttempts := []AuditAttempt{
@@ -51,14 +185,7 @@ func TestInfraFailedVerifyingAuditUsesExponentialBackoffAndStaysWatching(t *test
 	}
 
 	at := be.endVerifyWith(id, AuditFailed, infraAttempts[1].Error, infraAttempts)
-	wantBackoffs := []time.Duration{
-		30 * time.Minute,
-		1 * time.Hour,
-		2 * time.Hour,
-		4 * time.Hour,
-		6 * time.Hour,
-		6 * time.Hour,
-	}
+	wantBackoffs := infraBackoffSchedule()
 
 	// Must NOT stop at verifyAuditMaxRetries (2) or park in needs_person while
 	// retrying with exponential backoff across a multi-hour provider outage.
@@ -102,33 +229,37 @@ func TestVerifyingAuditRetryCarriesAcrossSameChangeRenumberCommit(t *testing.T) 
 		{Model: "gateway/audit", Round: 0, Outcome: "busy", Error: "rate_limit: all providers cooling down"},
 	}
 	at := be.endVerifyWith(id, AuditFailed, infraAttempts[1].Error, infraAttempts)
-
-	// Simulate a Waypoint migration-renumber commit carrying the same change
-	// (sameChangeHeads = ["9999999cccc", "8888888bbbb"]) without triggering a
-	// fresh uncarried push audit.
-	pr := be.pr(7)
-	be.sg.setChecks("9999999cccc", CommitCheck{Name: "ci", State: CheckSuccess})
-	be.exec(fmt.Sprintf(`UPDATE pull_requests SET head_sha = '9999999cccc', carried_sha = '9999999cccc', carried_from_sha = '8888888bbbb', ci_sha = '9999999cccc', ci_state = '%s' WHERE id = %d`,
-		CIPassed, pr.ID))
-	be.exec(fmt.Sprintf(`INSERT INTO reviewed_heads(pr_id, automation_id, head_sha, diff_hash, summary, content_sha, content_at, carried, from_sha, created_at)
-		VALUES (%d, 0, '9999999cccc', 'hash-same', '', '8888888bbbb', 0, 1, '8888888bbbb', %d)`,
-		pr.ID, be.clockNow().UnixMilli()))
-
-	// Before cooldown: must stay watching (not orphaned into needs_person).
-	be.setClock(at.Add(10 * time.Minute))
-	be.step()
-	if b := be.babysit(); b.State != BabysitWatching {
-		t.Fatalf("after same-change renumber during cooldown, babysit = %s %q, want watching", b.State, b.Wait)
-	}
-	if got := be.audits(); len(got) != 2 {
-		t.Fatalf("retried before cooldown on renumbered head: %v", got)
-	}
-
-	// After cooldown: must retry onto the new head SHA's canonical key.
-	be.setClock(at.Add(verifyAuditRetryCooldown))
+	// Spend retry #1 (30m) on 8888888bbbb so the next retry requires a 1h backoff.
+	be.setClock(at.Add(verifyInfraBackoff(0)))
 	be.step()
 	if got := be.audits(); len(got) != 3 {
-		t.Fatalf("expected verifying retry after cooldown on renumbered head, got audits %v", got)
+		t.Fatalf("first retry on pre-renumber head did not start: %v", got)
+	}
+	at = be.endVerifyWith(be.auditID(), AuditFailed, infraAttempts[1].Error, infraAttempts)
+
+	// Drive the real production renumber path (recordRenumber -> pushMine -> applyRenumberCarryTx)
+	// so sameChangeHeads = ["9999999cccc", "8888888bbbb"] is written by production code.
+	be.s.recordRenumber(be.ctx, be.pr(7), "9999999cccc", "0200 -> 0201")
+	be.s.Wait()
+	be.pushMine("9999999cccc")
+	be.ci("9999999cccc", CheckSuccess)
+
+	// At +35m (past 30m first-retry cooldown, before 1h second-retry backoff):
+	// must NOT reset the retry budget to 0 and must stay watching (not needs_person).
+	be.setClock(at.Add(35 * time.Minute))
+	be.step()
+	if b := be.babysit(); b.State != BabysitWatching {
+		t.Fatalf("after same-change renumber during carried 1h backoff, babysit = %s %q, want watching", b.State, b.Wait)
+	}
+	if got := be.audits(); len(got) != 3 {
+		t.Fatalf("renumber reset retry budget or retried before carried 1h backoff: %v", got)
+	}
+
+	// After the carried 1h backoff: must retry onto the new head SHA's canonical key.
+	be.setClock(at.Add(verifyInfraBackoff(1)))
+	be.step()
+	if got := be.audits(); len(got) != 4 {
+		t.Fatalf("expected verifying retry after carried 1h backoff on renumbered head, got audits %v", got)
 	}
 	var gotKey, gotRef string
 	if err := be.s.db.R.QueryRow(`SELECT coalesce(request_key, ''), ref FROM code_audits WHERE id = ?`, be.auditID()).Scan(&gotKey, &gotRef); err != nil {
@@ -157,15 +288,7 @@ func TestExhaustedInfraVerifyingAuditAutoRequeuesOnVerifierRecoveryAndClears(t *
 		at := be.endVerifyWith(id, AuditFailed, "Every model was still busy", infraAttempts)
 
 		// Exhaust all scheduled infra retries during the prolonged outage.
-		wantBackoffs := []time.Duration{
-			30 * time.Minute,
-			1 * time.Hour,
-			2 * time.Hour,
-			4 * time.Hour,
-			6 * time.Hour,
-			6 * time.Hour,
-		}
-		for _, wait := range wantBackoffs {
+		for _, wait := range infraBackoffSchedule() {
 			be.setClock(at.Add(wait))
 			be.step()
 			at = be.endVerifyWith(be.auditID(), AuditFailed, "Every model was still busy", infraAttempts)
@@ -182,9 +305,9 @@ func TestExhaustedInfraVerifyingAuditAutoRequeuesOnVerifierRecoveryAndClears(t *
 			t.Fatalf("after exhaustion during ongoing outage babysit = %s %q, want needs_person", b.State, b.Wait)
 		}
 
-		// Provider recovers: another qualifying audit completes cleanly.
+		// Provider recovers: another qualifying audit on the chain completes cleanly.
 		be.setClock(at.Add(13 * time.Hour))
-		be.recordDoneQualifyingAudit("gateway/deepseek-v4.1-flash")
+		be.recordDoneQualifyingAudit("cursor/grok-4.7-high")
 		be.s.CheckBabysits(be.ctx)
 
 		if got := be.audits(); len(got) != exhaustedCount+1 {
@@ -217,15 +340,7 @@ func TestExhaustedInfraVerifyingAuditAutoRequeuesOnVerifierRecoveryAndClears(t *
 		}
 		at := be.endVerifyWith(id, AuditFailed, "no model of the chain could be started: no runner with cursor is online", unavailAttempts)
 
-		wantBackoffs := []time.Duration{
-			30 * time.Minute,
-			1 * time.Hour,
-			2 * time.Hour,
-			4 * time.Hour,
-			6 * time.Hour,
-			6 * time.Hour,
-		}
-		for _, wait := range wantBackoffs {
+		for _, wait := range infraBackoffSchedule() {
 			be.setClock(at.Add(wait))
 			be.step()
 			at = be.endVerifyWith(be.auditID(), AuditFailed, "no model of the chain could be started: no runner with cursor is online", unavailAttempts)
@@ -268,15 +383,7 @@ func TestParkedAuditVerifyAutoRequeuesAndUnparksOnVerifierRecovery(t *testing.T)
 		{Model: "gateway/audit", Round: 0, Outcome: "busy", Error: "rate_limit"},
 	}
 	at := be.endVerifyWith(id, AuditFailed, "Every model was still busy", infraAttempts)
-	wantBackoffs := []time.Duration{
-		30 * time.Minute,
-		1 * time.Hour,
-		2 * time.Hour,
-		4 * time.Hour,
-		6 * time.Hour,
-		6 * time.Hour,
-	}
-	for _, wait := range wantBackoffs {
+	for _, wait := range infraBackoffSchedule() {
 		be.setClock(at.Add(wait))
 		be.step()
 		at = be.endVerifyWith(be.auditID(), AuditFailed, "Every model was still busy", infraAttempts)
@@ -308,9 +415,9 @@ func TestParkedAuditVerifyAutoRequeuesAndUnparksOnVerifierRecovery(t *testing.T)
 	}
 	req := be.parkRequest(1)
 
-	// Provider recovers: another qualifying audit completes cleanly.
+	// Provider recovers: another qualifying audit on the chain completes cleanly.
 	be.setClock(at.Add(2 * time.Hour))
-	be.recordDoneQualifyingAudit("gateway/deepseek-v4.1-flash")
+	be.recordDoneQualifyingAudit("cursor/grok-4.7-high")
 	be.s.CheckBabysits(be.ctx)
 
 	if got := be.audits(); len(got) != exhaustedCount+1 {
@@ -347,7 +454,7 @@ func TestHardFailedVerifyingAuditDoesNotAutoRecoverOnHealthyVerifier(t *testing.
 
 	// Even if another audit succeeds later, a hard/non-transient failure must NOT auto-recover.
 	be.setClock(at.Add(2 * time.Hour))
-	be.recordDoneQualifyingAudit("gateway/deepseek-v4.1-flash")
+	be.recordDoneQualifyingAudit("cursor/grok-4.7-high")
 	be.s.CheckBabysits(be.ctx)
 	if got := be.audits(); len(got) != 2+verifyAuditMaxRetries {
 		t.Fatalf("hard-failed audit must not auto-recover: got %d audits, want %d", len(got), 2+verifyAuditMaxRetries)
@@ -375,9 +482,9 @@ func TestInfraBackoffWakesEarlyWhenQualifyingVerifierRecovers(t *testing.T) {
 	beforeCount := len(be.audits())
 
 	// At +35m (past 30m minimum cooldown, well before 2h backoff), another
-	// qualifying audit finishes done -> must wake early and retry immediately.
+	// qualifying audit on the chain finishes done -> must wake early and retry immediately.
 	be.setClock(at.Add(35 * time.Minute))
-	be.recordDoneQualifyingAudit("gateway/deepseek-v4.1-flash")
+	be.recordDoneQualifyingAudit("cursor/grok-4.7-high")
 	be.step()
 	if got := be.audits(); len(got) != beforeCount+1 {
 		t.Fatalf("expected early recovery retry before 2h backoff, got %d audits (want %d)", len(got), beforeCount+1)
@@ -395,15 +502,7 @@ func TestCheckAuditsSweepsInfraBackoffAndRecoveryWithoutBabysit(t *testing.T) {
 	at := be.endVerifyWith(id, AuditFailed, "rate_limit", infraAttempts)
 
 	// Sweep through all 6 infra backoff retries via CheckAudits alone (past verifyAuditMaxRetries=2).
-	wantBackoffs := []time.Duration{
-		30 * time.Minute,
-		1 * time.Hour,
-		2 * time.Hour,
-		4 * time.Hour,
-		6 * time.Hour,
-		6 * time.Hour,
-	}
-	for i, wait := range wantBackoffs {
+	for i, wait := range infraBackoffSchedule() {
 		be.setClock(at.Add(wait))
 		be.s.CheckAudits(be.ctx)
 		if got := be.audits(); len(got) != 2+i+1 {
@@ -422,9 +521,257 @@ func TestCheckAuditsSweepsInfraBackoffAndRecoveryWithoutBabysit(t *testing.T) {
 	}
 
 	be.setClock(at.Add(13 * time.Hour))
-	be.recordDoneQualifyingAudit("gateway/deepseek-v4.1-flash")
+	be.recordDoneQualifyingAudit("cursor/grok-4.7-high")
 	be.s.CheckAudits(be.ctx)
 	if got := be.audits(); len(got) != exhaustedCount+1 {
 		t.Fatalf("CheckAudits did not auto-requeue after verifier recovery: got %d, want %d", len(got), exhaustedCount+1)
+	}
+}
+
+func TestRegisteredOfflineRunnerDoesNotTriggerAutoRecovery(t *testing.T) {
+	be, id := limitedVerifyEnv(t)
+	unavailAttempts := []AuditAttempt{
+		{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "unavailable", Error: "no runner with cursor is online"},
+	}
+	// Runner is registered (from limitedVerifyEnv) but offline (stale heartbeat before failure).
+	stale := be.clockNow().Add(-10 * time.Minute).UnixMilli()
+	be.exec(fmt.Sprintf(`UPDATE runners SET last_seen_at = %d`, stale))
+	at := be.endVerifyWith(id, AuditFailed, "no runner with cursor is online", unavailAttempts)
+	for _, wait := range infraBackoffSchedule() {
+		be.setClock(at.Add(wait))
+		be.step()
+		at = be.endVerifyWith(be.auditID(), AuditFailed, "no runner with cursor is online", unavailAttempts)
+	}
+	exhaustedCount := len(be.audits())
+
+	// Still registered but offline (and heartbeat older than failure): must NOT auto-requeue.
+	be.setClock(at.Add(2 * time.Hour))
+	be.s.CheckBabysits(be.ctx)
+	if got := be.audits(); len(got) != exhaustedCount {
+		t.Fatalf("registered-but-offline runner falsely triggered recovery: got %d, want %d", len(got), exhaustedCount)
+	}
+	// Even a newer heartbeat on a runner lacking cursor CLI must NOT trigger recovery.
+	be.exec(fmt.Sprintf(`UPDATE runners SET clis = '[{"name":"claude","signed_in":true}]', last_seen_at = %d`, be.clockNow().UnixMilli()))
+	be.s.CheckBabysits(be.ctx)
+	if got := be.audits(); len(got) != exhaustedCount {
+		t.Fatalf("online runner lacking required CLI falsely triggered recovery: got %d, want %d", len(got), exhaustedCount)
+	}
+}
+
+func TestRecoveryEvidenceScopedAndNegativeSignalsRejected(t *testing.T) {
+	be, id := limitedVerifyEnv(t)
+	infraAttempts := []AuditAttempt{
+		{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "spent", Error: "out of usage"},
+		{Model: "gateway/audit", Round: 0, Outcome: "busy", Error: "rate_limit"},
+	}
+	at := be.endVerifyWith(id, AuditFailed, "rate_limit", infraAttempts)
+	for _, wait := range infraBackoffSchedule() {
+		be.setClock(at.Add(wait))
+		be.step()
+		at = be.endVerifyWith(be.auditID(), AuditFailed, "rate_limit", infraAttempts)
+	}
+	exhaustedCount := len(be.audits())
+	pr := be.pr(7)
+
+	// Make PR Claude-authored and give the failed audit an explicit [cursor, gateway] chain.
+	be.exec(fmt.Sprintf(`UPDATE pull_requests SET agent = 'anthropic/claude-code' WHERE id = %d`, pr.ID))
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET models = '[{"cli":"cursor","model":"grok-4.7-high"},{"cli":"gateway","model":"audit"}]' WHERE id = %d`, be.auditID()))
+
+	// 1. Audit finished at or before plan.finishedAt -> rejected.
+	be.setClock(at)
+	be.recordDoneQualifyingAudit("gateway/deepseek-v4.1-flash")
+	// 2. Audit created before plan.finishedAt even if finished after -> rejected.
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, status, model, instructions, owner_id, purpose, created_at, finished_at)
+		VALUES (?, ?, ?, 'branch', 'main', 'deadbeef1111', 'done', 'gateway/deepseek-v4.1-flash', ?, ?, '', ?, ?)`,
+		be.p.ID, be.f.ID, pr.Repo, DefaultAuditInstructions, be.admin.User.ID, at.UnixMilli()-1000, at.Add(40*time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	// 3. readNothing() audit -> rejected.
+	be.setClock(at.Add(45 * time.Minute))
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, status, model, instructions, owner_id, purpose, attempts, created_at, finished_at)
+		VALUES (?, ?, ?, 'branch', 'main', 'deadbeef2222', 'done', 'gateway/deepseek-v4.1-flash', ?, ?, '', '[{"model":"gateway/audit","outcome":"nothing"}]', ?, ?)`,
+		be.p.ID, be.f.ID, pr.Repo, DefaultAuditInstructions, be.admin.User.ID, at.Add(44*time.Minute).UnixMilli(), at.Add(45*time.Minute).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	// 4. Weak model (haiku), ownReport, and unrelated CLI / author family (claude/sonnet) -> rejected.
+	be.recordDoneQualifyingAudit("claude/haiku")
+	be.recordDoneQualifyingAudit(ownReportModel)
+	be.recordDoneQualifyingAudit("claude/sonnet")
+
+	be.setClock(at.Add(1 * time.Hour))
+	be.step()
+	if got := be.audits(); len(got) != exhaustedCount {
+		t.Fatalf("non-qualifying/unrelated done audits falsely triggered recovery: got %d, want %d", len(got), exhaustedCount)
+	}
+
+	// 5. Qualifying gateway audit buried behind 25 newer haiku audits must still be found!
+	be.setClock(at.Add(90 * time.Minute))
+	be.recordDoneQualifyingAudit("cursor/grok-4.7-high")
+	for i := range 25 {
+		be.setClock(at.Add(91*time.Minute + time.Duration(i)*time.Second))
+		be.recordDoneQualifyingAudit("claude/haiku")
+	}
+	be.step()
+	if got := be.audits(); len(got) != exhaustedCount+1 {
+		t.Fatalf("qualifying audit buried behind >20 non-qualifying audits was missed: got %d, want %d", len(got), exhaustedCount+1)
+	}
+}
+
+func TestEarlyRecoveryRespectsCooldownBoundaryAndDoesNotCollapseShortBackoff(t *testing.T) {
+	be, id := limitedVerifyEnv(t)
+	infraAttempts := []AuditAttempt{
+		{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "spent", Error: "out of usage"},
+		{Model: "gateway/audit", Round: 0, Outcome: "busy", Error: "rate_limit"},
+	}
+	at := be.endVerifyWith(id, AuditFailed, "rate_limit", infraAttempts)
+	// Retry 1 (30m) fails -> next scheduled backoff is 1h (short backoff: must NOT be collapsed to 30m).
+	be.setClock(at.Add(30 * time.Minute))
+	be.step()
+	at = be.endVerifyWith(be.auditID(), AuditFailed, "rate_limit", infraAttempts)
+	countAfter1 := len(be.audits())
+
+	be.setClock(at.Add(35 * time.Minute))
+	be.recordDoneQualifyingAudit("cursor/grok-4.7-high")
+	be.step()
+	if got := be.audits(); len(got) != countAfter1 {
+		t.Fatalf("early wake collapsed 1h backoff to 35m: got %d, want %d", len(got), countAfter1)
+	}
+
+	// Retry 2 (1h) fails -> next scheduled backoff is 2h.
+	be.setClock(at.Add(1 * time.Hour))
+	be.step()
+	at = be.endVerifyWith(be.auditID(), AuditFailed, "rate_limit", infraAttempts)
+	countAfter2 := len(be.audits())
+
+	// Recovery signal before 30m boundary (+29m59s) must be refused.
+	be.setClock(at.Add(verifyAuditRetryCooldown - time.Second))
+	be.recordDoneQualifyingAudit("cursor/grok-4.7-high")
+	be.step()
+	if got := be.audits(); len(got) != countAfter2 {
+		t.Fatalf("early recovery fired 1s before 30m cooldown boundary: got %d, want %d", len(got), countAfter2)
+	}
+
+	// At exact 30m boundary -> allowed!
+	be.setClock(at.Add(verifyAuditRetryCooldown))
+	be.step()
+	if got := be.audits(); len(got) != countAfter2+1 {
+		t.Fatalf("early recovery did not fire at exact 30m boundary: got %d, want %d", len(got), countAfter2+1)
+	}
+}
+
+func TestRecoveryRetriesRespectSpacingCapAndLimitedRecovery(t *testing.T) {
+	t.Run("infra recovery retries space out and cap at verifyRecoveryMaxRetries", func(t *testing.T) {
+		be, id := limitedVerifyEnv(t)
+		infraAttempts := []AuditAttempt{
+			{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "spent", Error: "out of usage"},
+			{Model: "gateway/audit", Round: 0, Outcome: "busy", Error: "rate_limit"},
+		}
+		at := be.endVerifyWith(id, AuditFailed, "rate_limit", infraAttempts)
+		for _, wait := range infraBackoffSchedule() {
+			be.setClock(at.Add(wait))
+			be.step()
+			at = be.endVerifyWith(be.auditID(), AuditFailed, "rate_limit", infraAttempts)
+		}
+
+		// Recovery 1..3 each space out (30m, 2h, 6h) and fail again.
+		recoveryWaits := []time.Duration{30 * time.Minute, 2 * time.Hour, 6 * time.Hour}
+		for i, wait := range recoveryWaits {
+			before := len(be.audits())
+			if wait > 30*time.Minute {
+				be.setClock(at.Add(wait - time.Minute))
+				be.recordDoneQualifyingAudit("cursor/grok-4.7-high")
+				be.step()
+				if got := be.audits(); len(got) != before {
+					t.Fatalf("recovery %d fired before %s spacing: got %d, want %d", i+1, wait, len(got), before)
+				}
+			}
+			be.setClock(at.Add(wait))
+			be.recordDoneQualifyingAudit("cursor/grok-4.7-high")
+			be.step()
+			if got := be.audits(); len(got) != before+1 {
+				t.Fatalf("recovery %d did not fire after %s: got %d, want %d", i+1, wait, len(got), before+1)
+			}
+			at = be.endVerifyWith(be.auditID(), AuditFailed, "rate_limit", infraAttempts)
+		}
+
+		// 4th recovery must be refused even after 24h and another qualifying done audit.
+		cappedCount := len(be.audits())
+		be.setClock(at.Add(24 * time.Hour))
+		be.recordDoneQualifyingAudit("cursor/grok-4.7-high")
+		be.step()
+		if got := be.audits(); len(got) != cappedCount {
+			t.Fatalf("exceeded verifyRecoveryMaxRetries (%d): got %d audits, want %d", verifyRecoveryMaxRetries, len(got), cappedCount)
+		}
+		if b := be.babysit(); b.State != BabysitNeedsPerson {
+			t.Fatalf("after recovery cap babysit = %s %q, want needs_person", b.State, b.Wait)
+		}
+	})
+
+	t.Run("limited exhausted audit auto-recovers once qualifying audit completes", func(t *testing.T) {
+		be, id := limitedVerifyEnv(t)
+		at := be.endVerify(id, AuditLimited)
+		for range verifyLimitedMaxRetries {
+			be.setClock(at.Add(verifyLimitedRetryAfter))
+			be.step()
+			at = be.endVerify(be.auditID(), AuditLimited)
+		}
+		exhaustedCount := len(be.audits())
+		be.setClock(at.Add(2 * time.Hour))
+		be.step()
+		if b := be.babysit(); b.State != BabysitNeedsPerson {
+			t.Fatalf("exhausted limited audit babysit = %s %q, want needs_person", b.State, b.Wait)
+		}
+
+		// Qualifying audit finishes cleanly -> auto-requeues and clears.
+		be.setClock(at.Add(3 * time.Hour))
+		be.recordDoneQualifyingAudit("cursor/grok-4.7-high")
+		be.s.CheckBabysits(be.ctx)
+		if got := be.audits(); len(got) != exhaustedCount+1 {
+			t.Fatalf("exhausted limited audit did not auto-requeue on recovery: got %d, want %d", len(got), exhaustedCount+1)
+		}
+	})
+}
+
+func TestSweepHandlesHardPlusInfraRetriesAndInMemoryCap(t *testing.T) {
+	be, id := limitedVerifyEnv(t)
+	be.exec(`UPDATE babysits SET ended_at = 1, state = 'stopped'`)
+	pr := be.pr(7)
+	baseKey := fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA))
+	infraAttempts := `[{"model":"cursor/grok-4.7-high","round":0,"outcome":"busy","error":"rate_limit"}]`
+	hardAttempts := `[{"model":"cursor/grok-4.7-high","round":0,"outcome":"error","error":"git error"}]`
+	at := be.endVerifyWith(id, AuditFailed, "rate_limit", []AuditAttempt{{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "busy", Error: "rate_limit"}})
+
+	// Seed 2 hard retry rows + 7 infra retry rows (9 total non-limited rows, but infraRetries=7 < 9).
+	for i := range 2 {
+		be.exec(fmt.Sprintf(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, pr_id, status, model, instructions, owner_id, purpose, request_key, attempts, created_at, finished_at)
+			SELECT project_id, forge_id, repo, target, ref, to_sha, pr_id, 'failed', model, instructions, owner_id, '', '%s:verify-retry:h%d', '%s', %d, %d FROM code_audits WHERE id = %d`,
+			baseKey, i, hardAttempts, at.UnixMilli()-10000, at.UnixMilli()-9000, id))
+	}
+	for i := range 7 {
+		be.exec(fmt.Sprintf(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, pr_id, status, model, instructions, owner_id, purpose, request_key, attempts, created_at, finished_at)
+			SELECT project_id, forge_id, repo, target, ref, to_sha, pr_id, 'failed', model, instructions, owner_id, '', '%s:verify-retry:i%d', '%s', %d, %d FROM code_audits WHERE id = %d`,
+			baseKey, i, infraAttempts, at.UnixMilli()-8000, at.UnixMilli()-7000, id))
+	}
+	beforeCount := len(be.audits())
+
+	// After 2h recovery spacing + qualifying audit done, CheckAudits must NOT drop this PR in SQL prefilter!
+	be.setClock(at.Add(3 * time.Hour))
+	be.recordDoneQualifyingAudit("cursor/grok-4.7-high")
+	be.s.CheckAudits(be.ctx)
+	if got := be.audits(); len(got) != beforeCount+1 {
+		t.Fatalf("CheckAudits SQL prefilter dropped PR with 2 hard + 7 infra retries: got %d, want %d", len(got), beforeCount+1)
+	}
+
+	// Verify in-memory start failures still cap at verifyAuditMaxRetries (2) even on an infra plan.
+	be2, id2 := limitedVerifyEnv(t)
+	be2.endVerifyWith(id2, AuditFailed, "rate_limit", []AuditAttempt{{Model: "cursor/grok-4.7-high", Round: 0, Outcome: "busy", Error: "rate_limit"}})
+	pr2 := be2.pr(7)
+	key2 := fmt.Sprintf(prAuditKey, pr2.ID, strings.ToLower(pr2.HeadSHA))
+	for range verifyAuditMaxRetries {
+		be2.s.noteVerifyRetryFail(key2)
+	}
+	plan, ok := be2.s.verifyRetryPlanFor(be2.ctx, pr2)
+	if !ok || !plan.exhausted || plan.canRecover {
+		t.Fatalf("2 in-memory start failures on infra plan = (ok=%v exhausted=%v canRecover=%v), want (true, true, false)", ok, plan.exhausted, plan.canRecover)
 	}
 }
