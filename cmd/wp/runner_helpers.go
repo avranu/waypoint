@@ -1305,13 +1305,12 @@ func severityRank(s string) int {
 // file's); a path in the checkout that isn't a file (one the lead says
 // should exist, such as a missing test, or a directory) stays in the
 // problem, and the lead keeps no path; a line past the file's end becomes
-// 0, a severity outside the four becomes medium; a medium or low lead whose
-// title and problem both end in saying there is no defect goes (one that
-// only ends so may still describe a real one); an exact repeat (same
+// 0, a severity outside the four becomes medium; an exact repeat (same
 // path, line and title) goes. However many are left stay: no count is cut
-// (WP-1320). It returns what is kept, worst first, what was dropped (each
-// with its own why), and why in all ("2 repeats, 1 with no title or
-// problem"; "" for none).
+// (WP-1320). Nor does how a lead is worded drop it, even one that says it is
+// no defect: only a read of the code tells (audit 4641.5). It returns what is
+// kept, worst first, what was dropped (each with its own why), and why in all
+// ("2 repeats, 1 with no title or problem"; "" for none).
 //
 // WP-1320's second live run dropped 3 of 4 leads from both the tests and
 // the quality checks with no record of why; a check that names a test that
@@ -1335,10 +1334,6 @@ func pruneLeads(work string, raw []rawLead) ([]panelLead, []panelLead, string) {
 		sev := strings.ToLower(strings.TrimSpace(l.Severity))
 		if severityRank(sev) == len(leadSeverities) {
 			sev = "medium"
-		}
-		if severityRank(sev) > severityRank("high") && core.IsNonDefectClaim(title) && core.IsNonDefectClaim(problem) {
-			drop(l, "non-defect remark")
-			continue
 		}
 		line := max(l.Line, 0)
 		path, how := leadPath(work, l.Path)

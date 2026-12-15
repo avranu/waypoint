@@ -31,16 +31,18 @@ func TestMergeLeadsKeepsDefectsWordedAlike(t *testing.T) {
 	}
 }
 
-// A lead goes as a non-defect remark only when its title and its problem both
-// say so, and never a high or critical one, as core keeps those.
-func TestPruneLeadsNonDefectRemarks(t *testing.T) {
-	kept, cut, why := pruneLeads(t.TempDir(), []rawLead{
-		{Title: "No issue here.", Severity: "low", Problem: "The mapping loses nothing. No defect shown."},
-		{Title: "The lock is never released", Severity: "medium", Problem: "Close returns before Unlock. No issue here."},
-		{Title: "No defect shown.", Severity: "medium", Problem: "Close returns before Unlock, so the next caller hangs."},
+// How a lead is worded never drops it before its second read, not even one
+// whose title and problem both say it is no defect: only the code tells
+// (audit 4641.5, c10436).
+func TestPruneLeadsKeepsLeadsThatDenyADefect(t *testing.T) {
+	raw := []rawLead{
 		{Title: "Not a finding.", Severity: "critical", Problem: "The check accepts an empty token. No defect shown."},
-	})
-	if len(kept) != 3 || len(cut) != 1 || cut[0].Title != "No issue here." || cut[0].Why != "non-defect remark" || why != "1 non-defect remark" {
+		{Title: "The unlocked read matches the other getters rather than a defect", Severity: "medium", Problem: "Reading without the lock is consistent with Len rather than a bug in itself."},
+		{Title: "The lock is never released", Severity: "medium", Problem: "Close returns before Unlock. No issue here."},
+		{Title: "No issue here.", Severity: "low", Problem: "The mapping loses nothing. No defect shown."},
+	}
+	kept, cut, why := pruneLeads(t.TempDir(), raw)
+	if len(kept) != len(raw) || len(cut) != 0 || why != "" {
 		t.Errorf("kept %+v\ncut %+v (%s)", kept, cut, why)
 	}
 }
