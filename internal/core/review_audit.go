@@ -931,7 +931,7 @@ func (s *Service) planByReviewer(ctx context.Context, st *stepRow, review *round
 		// Confirmed panel leads already paid for are delivered rather than
 		// dropped by the quota skip, whose retrospective task would not carry
 		// them (WP-2391).
-		if ownClaude && !(panel && s.panelHasDeliverableLeads(ctx, review)) {
+		if ownClaude && (!panel || !s.panelHasDeliverableLeads(ctx, review)) {
 			if plan, skipped, err := s.maybeQuotaSkipReview(ctx, st, review, first, fallbackTrigger(why), skipWhy, now); err != nil || skipped {
 				return plan, err
 			}
