@@ -1026,9 +1026,10 @@ const jobFeatureCol = `CASE WHEN kind = '` + JobSession + `' AND coalesce(json_e
 const jobFeatureColJ = `CASE WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `' ELSE '' END`
 
 // claimable lists up to ten queued jobs of one claimOrder query that the
-// runner may take. It looks through the queue a page at a time: older jobs
+// runner may take, leaving out reviewer audits that defer to a sibling's
+// panel (deferrals). It looks through the queue a page at a time: older jobs
 // this runner can't take must not hide the ones it can.
-func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []string) ([]int64, error) {
+func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []string, deferrals *panelDeferrals) ([]int64, error) {
 	const page = 100
 	var ids []int64
 	inGateway, err := s.gatewayRunning(ctx)
@@ -1067,7 +1068,7 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 			return nil, err
 		}
 		for _, c := range pageCands {
-			if c.isAudit && s.auditJobDeferredForSiblingPanelQ(ctx, s.db.R, c.id) {
+			if c.isAudit && deferrals.defers(ctx, c.id) {
 				continue
 			}
 			ids = append(ids, c.id)
@@ -1168,13 +1169,14 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 	for attempt := range 2 {
 		var ids []int64
 		var err error
+		deferrals := s.panelDeferralsQ(s.db.R)
 		for i, q := range claimOrder {
 			if i == claimUrgent+1 {
 				if ids, err = s.frontRounds(ctx, r, lanes); err != nil || len(ids) > 0 {
 					break
 				}
 			}
-			if ids, err = s.claimable(ctx, r, q, lanes); err != nil || len(ids) > 0 {
+			if ids, err = s.claimable(ctx, r, q, lanes, deferrals); err != nil || len(ids) > 0 {
 				break
 			}
 		}
@@ -1189,8 +1191,9 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 		var claim *RunnerClaim
 		deferred := false
 		err = s.write(ctx, actor, func(t *tx) error {
+			inTx := s.panelDeferralsQ(t)
 			for _, id := range ids {
-				if s.auditJobDeferredForSiblingPanelQ(ctx, t, id) {
+				if inTx.defers(ctx, id) {
 					deferred = true
 					s.log.InfoContext(ctx, "deferring sibling audit claim while sibling panel runs", "job", id)
 					continue

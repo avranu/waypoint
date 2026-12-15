@@ -105,7 +105,7 @@ func (s *Service) queuedWhy(ctx context.Context, j *RunnerJobInfo) string {
 			return fmt.Sprintf("A prep trial leaves the gateway's last %d task places to audits and %d audits are running; a runner takes it when one ends.", prepAgentReserve, n)
 		}
 	}
-	if j.Kind == JobAudit && j.Source == auditSource && s.auditJobDeferredForSiblingPanelQ(ctx, s.db.R, j.ID) {
+	if j.Kind == JobAudit && j.Source == auditSource && s.panelDeferralsQ(s.db.R).defers(ctx, j.ID) {
 		return "Waiting for a sibling audit's Haiku panel to finish so this audit can reuse its leads."
 	}
 	var busy []string
@@ -466,8 +466,9 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 		return 0, err
 	}
 	_ = rows.Close()
+	deferrals := s.panelDeferralsQ(s.db.R)
 	for _, id := range auditIDsAhead {
-		if !s.auditJobDeferredForSiblingPanelQ(ctx, s.db.R, id) {
+		if !deferrals.defers(ctx, id) {
 			ahead++
 		}
 	}

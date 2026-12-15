@@ -676,9 +676,9 @@ func TestSiblingPanelDeferralIsBoundedAndNeverStrips(t *testing.T) {
 		j2 := fx.enqueue(SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: fx.admin.User.ID, Input: in, Source: auditSource, SourceID: second})
 		fx.exec(`UPDATE code_audits SET job_id = ? WHERE id = ?`, j2.ID, second)
 
-		busy, err := fx.s.roundPanelSiblingInDeferWindowQ(fx.ctx, fx.s.db.R, 69, second, j2.ID)
-		if err != nil || busy {
-			t.Fatalf("roundPanelSiblingInDeferWindowQ on malformed json = (%v, %v), want (false, nil)", busy, err)
+		d := fx.s.panelDeferralsQ(fx.s.db.R)
+		if d.defers(fx.ctx, j2.ID) || len(d.holds) != 0 {
+			t.Fatalf("panel deferrals beside malformed json = %v, want none held", d.holds)
 		}
 		zero := 0.0
 		w := fx.poll(fx.admin, r, RunnerPoll{Wait: &zero})
