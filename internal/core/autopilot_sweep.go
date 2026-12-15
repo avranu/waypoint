@@ -110,17 +110,23 @@ func releaseOwnTask(ctx context.Context, q interface {
 	return err
 }
 
-// bindT3BranchSQL binds a T3 start to the open session on the branch the
-// start made (WP-2334). Args: user, project, StepStarted, since.
-const bindT3BranchSQL = `UPDATE autopilot_steps SET next_session = (
-			SELECT x.id FROM agent_sessions x
+// t3BranchSession is the open session on the branch a T3 start made: the
+// user's, begun after the step, and not bound to another step.
+const t3BranchSession = `SELECT x.id FROM agent_sessions x
 			WHERE x.user_id = autopilot_steps.user_id AND x.branch = autopilot_steps.next_branch AND x.ended_at IS NULL
 			  AND x.started_at >= autopilot_steps.created_at
 			  AND (x.issue_id IS NULL OR x.issue_id = autopilot_steps.next_issue)
 			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id)
-			ORDER BY x.id LIMIT 1),
+			ORDER BY x.id LIMIT 1`
+
+// bindT3BranchSQL binds a T3 start to the open session on the branch the
+// start made (WP-2334). Only starts whose session has appeared are changed,
+// so a start still waiting for its session isn't rewritten (nor counted as
+// bound) every minute. Args: user, project, StepStarted, since.
+const bindT3BranchSQL = `UPDATE autopilot_steps SET next_session = (` + t3BranchSession + `),
 			next_session_at = coalesce(next_session_at, updated_at)
-		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_branch != '' AND next_issue IS NOT NULL AND updated_at > ?`
+		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_branch != '' AND next_issue IS NOT NULL AND updated_at > ?
+		  AND EXISTS (` + t3BranchSession + `)`
 
 // bindOwnSessions fills in the session of a start whose session Waypoint
 // hadn't heard of when its job finished: the first run on its task since, or
@@ -157,9 +163,8 @@ func (s *Service) bindOwnSessions(ctx context.Context, userID, projectID, now in
 		return err
 	}
 	// A T3 start reports the branch it made for its session (unique per start,
-	// t3BranchName). Its hooks carry that branch, and no other session can:
-	// the session must be the user's, begun after the step, still open, on
-	// that branch, and not bound to another step (WP-2334).
+	// t3BranchName). Its hooks carry that branch, and no other session can
+	// (t3BranchSession, WP-2334).
 	if res, err := s.db.W.ExecContext(ctx, bindT3BranchSQL,
 		userID, projectID, StepStarted, since); err != nil {
 		return err

@@ -175,6 +175,36 @@ func TestT3StartBindsASessionThatAppearsLater(t *testing.T) {
 	}
 }
 
+// (d2) While a start waits for its session the branch bind changes no row, so
+// the minute sweep neither rewrites the step nor logs a bind that didn't
+// happen; once the session appears it binds exactly that start.
+func TestT3BranchBindTouchesOnlyStartsItBinds(t *testing.T) {
+	a := newSweepEnv(t)
+	t3Start(a, "autopilot-app-2")
+	bind := func() int64 {
+		t.Helper()
+		res, err := a.s.db.W.Exec(bindT3BranchSQL, a.admin.User.ID, a.p.ID, StepStarted, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, _ := res.RowsAffected()
+		return n
+	}
+	if n := bind(); n != 0 {
+		t.Fatalf("no session yet, but the bind changed %d steps", n)
+	}
+	live := t3Session(a, "t3-1", "autopilot-app-2")
+	if n := bind(); n != 1 {
+		t.Fatalf("session on the branch: bind changed %d steps, want 1", n)
+	}
+	if got := a.stepSession(); !got.Valid || got.Int64 != live.Session {
+		t.Fatalf("step bound to %v, want %d", got, live.Session)
+	}
+	if n := bind(); n != 0 {
+		t.Fatalf("already bound, but the bind changed %d steps", n)
+	}
+}
+
 // (e) Binding rests on the branch the start made: another session of the same
 // user, on another branch, started after the step, is not bound to it.
 func TestT3StartDoesNotBindAnotherSession(t *testing.T) {
