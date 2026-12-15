@@ -181,12 +181,6 @@ const (
 	helperVerifyBatchMax = 6
 )
 
-// helperCachePrimeDelay gives the first panel check a brief head start before
-// the remaining parallel checks launch so Anthropic's 5m prompt cache is warmed
-// instead of all wave-1 checks cold-writing simultaneously (WP-2404). Only
-// applied for real CLI calls (never when exec/execModel is mocked in tests).
-var helperCachePrimeDelay = 2 * time.Second
-
 var leadSeverities = []string{"critical", "high", "medium", "low"}
 
 const panelLeadSchema = `{"type":"object","required":["leads"],"properties":{"leads":{"type":"array","items":{"type":"object","required":["title","path","line","severity","problem"],"properties":{` +
@@ -446,19 +440,10 @@ func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, 
 	stage, cancel := context.WithTimeout(ctx, budget(ctx, panelStageBudget(checks), e.after()))
 	runs := make([]helperRun, len(checks))
 	warns := make([][]string, len(checks))
-	primed := time.Now()
-	if len(checks) > 1 && e.exec == nil && e.execModel == nil {
-		primed = primed.Add(helperCachePrimeDelay)
-	}
+	// No check waits for another to fill the prompt cache: the CLI sends the
+	// change and the question as one block, so the checks share only the CLI's
+	// own system prompt, whenever they start (WP-2404, measured on 296 checks).
 	e.fanN(len(checks), panelConcurrency(checks), func(i int) {
-		if wait := time.Until(primed); i > 0 && wait > 0 {
-			timer := time.NewTimer(wait)
-			select {
-			case <-timer.C:
-			case <-stage.Done():
-				timer.Stop()
-			}
-		}
 		c := checks[i]
 		start := time.Now()
 		model := e.h.Model

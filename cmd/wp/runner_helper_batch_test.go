@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -43,21 +45,41 @@ func TestPruneLeadsNonDefectRemarks(t *testing.T) {
 	}
 }
 
-// A check still waiting for the first to fill the prompt cache when the job is
-// cancelled is recorded as stopped, under its name, with no call counted.
-func TestPanelCancelledWhileItWaitsForTheCache(t *testing.T) {
-	fakeCLI(t, "claude", "#!/bin/sh\nexec sleep 30\n")
-	e := testHelperEnv(t, &auditHelpers{CLI: "claude", Model: "haiku", DiffType: "code", Panel: []panelCheck{{Name: "goals"}, {Name: "tests"}}}, nil)
+// Every check of a cancelled panel is recorded as stopped under its name: those
+// running, and those still waiting for a slot, which make no call. The calls go
+// through the real CLI path, where a wait before each once lost them.
+func TestPanelCancelledRecordsEveryCheck(t *testing.T) {
+	out := fakeCLI(t, "claude", "#!/bin/sh\necho x >> \"$FAKE_OUT/started\"\nexec sleep 30\n")
+	var panel []panelCheck
+	for i := range helperParallel + 2 {
+		panel = append(panel, panelCheck{Name: fmt.Sprint("check", i)})
+	}
+	e := testHelperEnv(t, &auditHelpers{CLI: "claude", Model: "haiku", DiffType: "code", Panel: panel}, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	e.startPanel(ctx, "## The change", nil)
-	time.AfterFunc(200*time.Millisecond, cancel)
-	e.takePanel()
-	if len(e.runs) != 2 {
-		t.Fatalf("runs = %+v", e.runs)
+	// The first wave starts together: no check waits for the first to answer.
+	started := 0
+	for end := time.Now().Add(20 * time.Second); started < helperParallel && time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		b, _ := os.ReadFile(filepath.Join(out, "started"))
+		started = strings.Count(string(b), "x")
 	}
-	if r := e.runs[1]; r.Check != "tests" || r.State != "stopped" || r.Model != "haiku" || r.DiffType != "code" || r.LLMCalls != 0 {
-		t.Errorf("tests = %+v", r)
+	if started != helperParallel {
+		t.Errorf("%d checks running while the first hasn't answered, want %d", started, helperParallel)
+	}
+	cancel()
+	e.takePanel()
+	if len(e.runs) != len(panel) {
+		t.Fatalf("%d runs of %d checks: %+v", len(e.runs), len(panel), e.runs)
+	}
+	for i, r := range e.runs {
+		calls := 1
+		if i >= helperParallel {
+			calls = 0
+		}
+		if r.Check != panel[i].Name || r.State != "stopped" || r.Model != "haiku" || r.DiffType != "code" || r.LLMCalls != calls {
+			t.Errorf("%s = %+v, want it stopped with %d calls", panel[i].Name, r, calls)
+		}
 	}
 }
 
@@ -107,45 +129,56 @@ func TestBatchLimit(t *testing.T) {
 }
 
 // What a batch settles nothing for is asked again at once, side by side, and
-// before a milder batch still waiting.
+// before a milder batch still waiting. Items 5 to 8 hold the other slots until
+// the first retry starts; so the retries must get every slot freed then, and 9
+// and up may start only after all of them.
 func TestFanBatchesAsksAgain(t *testing.T) {
 	e := testHelperEnv(t, &auditHelpers{}, nil)
 	var mu sync.Mutex
-	var order [][]int
-	together := make(chan struct{})
-	arrived := 0
+	asked := map[int]int{}
+	retried := 0
+	var first, two, all = make(chan struct{}), make(chan struct{}), make(chan struct{})
+	wait := func(c chan struct{}, why string) {
+		select {
+		case <-c:
+		case <-time.After(10 * time.Second):
+			t.Error(why)
+		}
+	}
 	batches := [][]int{{0, 1, 2, 3, 4}}
 	for i := 5; i < 30; i++ {
 		batches = append(batches, []int{i})
 	}
 	e.fanBatches(batches, func(b []int) []int {
-		mu.Lock()
-		order = append(order, b)
-		mu.Unlock()
 		if len(b) > 1 {
 			return b
 		}
+		mu.Lock()
+		asked[b[0]]++
 		if b[0] < 5 {
-			mu.Lock()
-			if arrived++; arrived == 2 {
-				close(together)
+			switch retried++; retried {
+			case 1:
+				close(first)
+			case 2:
+				close(two)
+			case 5:
+				close(all)
 			}
-			mu.Unlock()
-			select {
-			case <-together:
-			case <-time.After(10 * time.Second):
-				t.Error("the items asked again weren't asked side by side")
-			}
+		}
+		mu.Unlock()
+		switch {
+		case b[0] < 5:
+			wait(two, "the items asked again weren't asked side by side")
+		case b[0] < 5+helperParallel-1:
+			wait(first, "no item was asked again")
+		default:
+			wait(all, fmt.Sprintf("item %d was asked before every worse one was asked again", b[0]))
 		}
 		return nil
 	})
-	if len(order) != 31 {
-		t.Fatalf("asked %d times: %v", len(order), order)
-	}
-	last := slices.IndexFunc(order, func(b []int) bool { return b[0] == 29 })
-	for k := range 5 {
-		if at := slices.IndexFunc(order, func(b []int) bool { return len(b) == 1 && b[0] == k }); at < 0 || at > last {
-			t.Errorf("item %d asked at %d, the mildest at %d", k, at, last)
+	for i := range 30 {
+		if asked[i] != 1 {
+			t.Errorf("item %d asked on its own %d times, want 1", i, asked[i])
 		}
 	}
 }
