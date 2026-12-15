@@ -1277,6 +1277,13 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				a.Slot++
 				continue
 			}
+			if strings.EqualFold(m.CLI, "claude") {
+				if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID); qerr == nil && hold != nil && s.hasRunnableOtherCLI(ctx, a, repo, m.CLI, now) {
+					a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: "Claude quota held (" + excerpt(hold.Reason, 200) + "); skipping to the next model", At: s.nowMS()})
+					a.Slot++
+					continue
+				}
+			}
 		}
 		raw, _ := json.Marshal(in)
 		if m.CLI != GatewayCLI && a.Slot < len(a.chain)-1 && !s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {
@@ -1877,6 +1884,10 @@ func (s *Service) localAuditFallbackAllowed(ctx context.Context, a *CodeAudit, r
 			return false
 		}
 		repo = &stepRepo{Forge: f, Repo: a.Repo}
+	}
+	if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID); qerr == nil && hold != nil {
+		s.log.InfoContext(ctx, "skipping local Claude audit fallback: Claude quota held", "audit", a.ID, "owner", a.ownerID, "kind", hold.Kind)
+		return false
 	}
 	// The whole job: hasOnlineRunner passes one that doesn't read as a job.
 	raw, _ := json.Marshal(auditJob(a, repo, claudeSonnetAuditModel))

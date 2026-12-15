@@ -1004,15 +1004,15 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 const claimUrgent = 0
 
 var claimOrder = []string{
-	claimUrgent: `SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
+	claimUrgent: `SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + `, coalesce(project_id, 0) FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
 		AND ` + urgentJob + ` AND id > ?5 ORDER BY id LIMIT ?6`,
-	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
+	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + `, coalesce(project_id, 0) FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
 		AND kind != ?3 AND id > ?5 ORDER BY id LIMIT ?6`,
-	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
+	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + `, coalesce(project_id, 0) FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
 		AND ` + armedPRAuditJob + ` AND id > ?5 ORDER BY id LIMIT ?6`,
-	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
+	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + `, coalesce(project_id, 0) FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
 		AND kind = ?3 AND source = ?4 AND source_id IN (SELECT id FROM code_audits WHERE pr_id IS NOT NULL) AND NOT ` + armedPRAuditJob + ` AND id > ?5 ORDER BY id LIMIT ?6`,
-	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
+	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + `, coalesce(project_id, 0) FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
 		AND kind = ?3 AND NOT (source = ?4 AND source_id IN (SELECT id FROM code_audits WHERE pr_id IS NOT NULL)) AND id > ?5 ORDER BY id LIMIT ?6`,
 }
 
@@ -1029,7 +1029,7 @@ const jobFeatureColJ = `CASE WHEN j.kind = '` + JobSession + `' AND coalesce(jso
 // runner may take, leaving out reviewer audits that defer to a sibling's
 // panel (deferrals). It looks through the queue a page at a time: older jobs
 // this runner can't take must not hide the ones it can.
-func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []string, deferrals *panelDeferrals) ([]int64, error) {
+func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []string, deferrals *panelDeferrals, qHold *claudeQuotaCache) ([]int64, error) {
 	const page = 100
 	var ids []int64
 	gwState, err := s.gatewaySlotState(ctx)
@@ -1043,15 +1043,19 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 			return nil, err
 		}
 		type cand struct {
-			id      int64
-			isAudit bool
+			id        int64
+			kind      string
+			source    string
+			cli       string
+			projectID int64
+			isAudit   bool
 		}
 		var pageCands []cand
 		seen := 0
 		for rows.Next() {
-			var id int64
+			var id, projectID int64
 			var n jobNeeds
-			if err := rows.Scan(&id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature); err != nil {
+			if err := rows.Scan(&id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &projectID); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -1060,7 +1064,10 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 				continue
 			}
 			if _, ok := claimLane(r, n, lanes); ok && runnerCanTake(r, n) {
-				pageCands = append(pageCands, cand{id: id, isAudit: n.kind == JobAudit && n.source == auditSource})
+				pageCands = append(pageCands, cand{
+					id: id, kind: n.kind, source: n.source, cli: n.cli, projectID: projectID,
+					isAudit: n.kind == JobAudit && n.source == auditSource,
+				})
 			}
 		}
 		rows.Close()
@@ -1068,6 +1075,9 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 			return nil, err
 		}
 		for _, c := range pageCands {
+			if qHold != nil && qHold.held(ctx, c.kind, c.source, c.cli, c.projectID) {
+				continue
+			}
 			if c.isAudit && deferrals.defers(ctx, c.id) {
 				continue
 			}
@@ -1086,9 +1096,10 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 // frontRound is a queued round of a babysit whose pull request is at the
 // front of its merge line, with what a runner needs to know to take it.
 type frontRound struct {
-	id     int64
-	needs  jobNeeds
-	target sql.NullInt64
+	id        int64
+	needs     jobNeeds
+	target    sql.NullInt64
+	projectID int64
 }
 
 // queuedFrontRounds lists the owner's queued rounds of the pull requests at
@@ -1099,7 +1110,7 @@ type frontRound struct {
 // claiming and jobsAhead read it, so they agree (WP-1618, WP-ADR149).
 func (s *Service) queuedFrontRounds(ctx context.Context, owner int64) ([]frontRound, error) {
 	// #nosec G202 -- fixed SQL fragments; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT j.id, j.kind, j.source, j.label, j.dir, j.cli, `+jobFeatureColJ+`, j.target_runner_id
+	rows, err := s.db.R.QueryContext(ctx, `SELECT j.id, j.kind, j.source, j.label, j.dir, j.cli, `+jobFeatureColJ+`, j.target_runner_id, coalesce(j.project_id, 0)
 		FROM runner_jobs j JOIN babysits b ON b.id = j.source_id JOIN pull_requests p ON p.id = b.pr_id
 		WHERE j.owner_id = ? AND j.state = 'queued' AND j.source = ? AND j.kind != ? AND b.ended_at IS NULL AND `+lineFrontPR+`
 		ORDER BY coalesce((SELECT max(j2.started_at) FROM runner_jobs j2 JOIN babysits b2 ON b2.id = j2.source_id JOIN pull_requests p2 ON p2.id = b2.pr_id
@@ -1113,7 +1124,7 @@ func (s *Service) queuedFrontRounds(ctx context.Context, owner int64) ([]frontRo
 	for rows.Next() {
 		var f frontRound
 		n := &f.needs
-		if err := rows.Scan(&f.id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &f.target); err != nil {
+		if err := rows.Scan(&f.id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &f.target, &f.projectID); err != nil {
 			return nil, err
 		}
 		out = append(out, f)
@@ -1127,6 +1138,10 @@ func (s *Service) queuedFrontRounds(ctx context.Context, owner int64) ([]frontRo
 // CLI for. A round is never a gateway job (EnqueueRunnerJob), so
 // claimable's limit on those has nothing to hold here.
 func (s *Service) frontRounds(ctx context.Context, r *Runner, lanes []string) ([]int64, error) {
+	return s.frontRoundsWithQuota(ctx, r, lanes, s.newClaudeQuotaCache(s.db.R, r.Owner.ID))
+}
+
+func (s *Service) frontRoundsWithQuota(ctx context.Context, r *Runner, lanes []string, qHold *claudeQuotaCache) ([]int64, error) {
 	all, err := s.queuedFrontRounds(ctx, r.Owner.ID)
 	if err != nil {
 		return nil, err
@@ -1134,6 +1149,9 @@ func (s *Service) frontRounds(ctx context.Context, r *Runner, lanes []string) ([
 	var ids []int64
 	for _, f := range all {
 		if f.target.Valid && f.target.Int64 != r.ID {
+			continue
+		}
+		if qHold != nil && qHold.held(ctx, f.needs.kind, f.needs.source, f.needs.cli, f.projectID) {
 			continue
 		}
 		if _, ok := claimLane(r, f.needs, lanes); ok && runnerCanTake(r, f.needs) {
@@ -1170,13 +1188,14 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 		var ids []int64
 		var err error
 		deferrals := s.panelDeferralsQ(s.db.R)
+		qHold := s.newClaudeQuotaCache(s.db.R, r.Owner.ID)
 		for i, q := range claimOrder {
 			if i == claimUrgent+1 {
-				if ids, err = s.frontRounds(ctx, r, lanes); err != nil || len(ids) > 0 {
+				if ids, err = s.frontRoundsWithQuota(ctx, r, lanes, qHold); err != nil || len(ids) > 0 {
 					break
 				}
 			}
-			if ids, err = s.claimable(ctx, r, q, lanes, deferrals); err != nil || len(ids) > 0 {
+			if ids, err = s.claimable(ctx, r, q, lanes, deferrals, qHold); err != nil || len(ids) > 0 {
 				break
 			}
 		}
@@ -1192,7 +1211,13 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 		deferred := false
 		err = s.write(ctx, actor, func(t *tx) error {
 			inTx := s.panelDeferralsQ(t)
+			inTxHold := s.newClaudeQuotaCache(t, r.Owner.ID)
 			for _, id := range ids {
+				if s.jobQuotaHeldQ(ctx, t, inTxHold, id) {
+					deferred = true
+					s.log.InfoContext(ctx, "deferring automated Claude runner job for Claude quota", "job", id, "owner", r.Owner.ID)
+					continue
+				}
 				if inTx.defers(ctx, id) {
 					deferred = true
 					s.log.InfoContext(ctx, "deferring sibling audit claim while sibling panel runs", "job", id)

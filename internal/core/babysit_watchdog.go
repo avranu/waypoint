@@ -220,6 +220,14 @@ func (s *Service) reviveRound(ctx context.Context, prID int64) (readChecks bool)
 		why += ". None of those protected files is in this pull request's own diff: the refused round most likely brought them in by merging its base, " +
 			"and a round may push a merge whose protected files match the base's (WP-750). Make the change the pull request needs without editing any of them"
 	}
+	if babysitRoundCLI(b, roundPlan{rung: rungAssessor}) == "claude" {
+		if hold, err := s.babysitQuotaHold(ctx, b, pr); err == nil && hold != nil {
+			s.log.InfoContext(ctx, "babysit watchdog deferred for Claude quota",
+				"repo", pr.Repo, "number", pr.Number, "babysit", b.ID, "owner", b.ownerID,
+				"kind", hold.Kind, "until", hold.Until)
+			return false
+		}
+	}
 	s.log.Info("babysit watchdog", "repo", pr.Repo, "number", pr.Number, "wait", b.Wait)
 	s.babysitRoundBy(ctx, b, pr, nil, false, nil, findings, &roundPlan{rung: rungAssessor, why: why})
 	return false
@@ -325,7 +333,8 @@ func (s *Service) handoffStall(ctx context.Context, pr *PullRequest, wait string
 // request is theirs to lift.
 func staleWaitRevivable(wait string) bool {
 	return !strings.HasPrefix(wait, parkWait) && !strings.Contains(wait, "protected files") &&
-		!strings.HasPrefix(wait, "review gate: ") && !strings.HasSuffix(wait, " asked for changes")
+		!strings.HasPrefix(wait, "review gate: ") && !strings.HasSuffix(wait, " asked for changes") &&
+		!isBabysitQuotaWait(wait)
 }
 
 // refusedOutsideDiff: the babysit waits on a round's fix refused for

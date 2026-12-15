@@ -376,6 +376,11 @@ func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prom
 	if denied != "" {
 		return fail("unavailable", denied, nil)
 	}
+	if strings.EqualFold(cm.CLI, "claude") {
+		if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, sc.owner, sc.projectID); qerr == nil && hold != nil {
+			return fail("unavailable", "Claude quota is held: "+hold.Reason, nil)
+		}
+	}
 	owner := ownerUser.DisplayName
 	runners, err := s.ownerRunners(ctx, sc.owner)
 	if err != nil {

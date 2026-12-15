@@ -117,6 +117,9 @@ func (s *Service) queuedWhy(ctx context.Context, j *RunnerJobInfo) string {
 	if j.Kind == JobAudit && j.Source == auditSource && s.panelDeferralsQ(s.db.R).defers(ctx, j.ID) {
 		return "Waiting for a sibling audit's Haiku panel to finish so this audit can reuse its leads."
 	}
+	if h := s.jobQuotaHold(ctx, j.ID, j.OwnerID, j.Kind, j.Source, j.needs.cli); h != nil {
+		return jobQuotaWaitText(h, s.now())
+	}
 	var busy []string
 	for _, r := range online {
 		why, err := s.runnerBusyWith(ctx, r, j)
@@ -433,20 +436,27 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 	}
 	mine := tier(j.Kind == JobAudit, armedPRAudit, prAudit, urgent, j.ID)
 	// #nosec G202 -- fixed SQL fragments; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, kind, source, label, dir, cli, `+jobFeatureCol+`, target_runner_id, `+urgentJob+`, `+armedPRAuditJob+`, `+prAuditJob+` FROM runner_jobs
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, kind, source, label, dir, cli, `+jobFeatureCol+`, target_runner_id, coalesce(project_id, 0), `+urgentJob+`, `+armedPRAuditJob+`, `+prAuditJob+` FROM runner_jobs
 		WHERE owner_id = ? AND state = 'queued' AND id != ? ORDER BY id LIMIT 1000`, j.OwnerID, j.ID)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
-	ahead := 0
-	var auditIDsAhead []int64
+	type aheadCand struct {
+		id        int64
+		kind      string
+		source    string
+		cli       string
+		projectID int64
+		isAudit   bool
+	}
+	var cands []aheadCand
 	for rows.Next() {
-		var id int64
+		var id, projectID int64
 		var n jobNeeds
 		var target sql.NullInt64
 		var u, armedPrA, prA bool
-		if err := rows.Scan(&id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &target, &u, &armedPrA, &prA); err != nil {
+		if err := rows.Scan(&id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &target, &projectID, &u, &armedPrA, &prA); err != nil {
 			return 0, err
 		}
 		t := tier(n.kind == JobAudit, armedPrA, prA, u, id)
@@ -464,11 +474,10 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 		if slices.ContainsFunc(online, func(r *Runner) bool {
 			return (!target.Valid || target.Int64 == r.ID) && runnerCanTake(r, n) && sameClaimPool(r, n, j.needs)
 		}) {
-			if n.kind == JobAudit && n.source == auditSource {
-				auditIDsAhead = append(auditIDsAhead, id)
-			} else {
-				ahead++
-			}
+			cands = append(cands, aheadCand{
+				id: id, kind: n.kind, source: n.source, cli: n.cli, projectID: projectID,
+				isAudit: n.kind == JobAudit && n.source == auditSource,
+			})
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -476,10 +485,16 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 	}
 	_ = rows.Close()
 	deferrals := s.panelDeferralsQ(s.db.R)
-	for _, id := range auditIDsAhead {
-		if !deferrals.defers(ctx, id) {
-			ahead++
+	qHold := s.newClaudeQuotaCache(s.db.R, j.OwnerID)
+	ahead := 0
+	for _, c := range cands {
+		if qHold.held(ctx, c.kind, c.source, c.cli, c.projectID) {
+			continue
 		}
+		if c.isAudit && deferrals.defers(ctx, c.id) {
+			continue
+		}
+		ahead++
 	}
 	return ahead, nil
 }
