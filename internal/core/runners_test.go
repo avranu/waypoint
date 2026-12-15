@@ -1009,7 +1009,16 @@ func TestRunnerPollDerivesDrainingLightAndWaitingReason(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(gotLight.Waiting, "takes no new jobs") {
+	// The last poll had memory stop the light lane: the reason shows too.
+	if !strings.Contains(gotLight.Waiting, "takes no new jobs") || !strings.Contains(gotLight.Waiting, "while memory is short (memory is short)") {
+		t.Fatalf("light job waiting after a memory-shut drain = %q, want full drain message with the memory reason", gotLight.Waiting)
+	}
+	e.poll(e.admin, r, RunnerPoll{Free: &zero, Lanes: []string{}, Capacity: &RunnerCapacity{Level: "calm", Max: 3, Limit: 3, MaxLight: 3, Light: 3, MaxAgents: 3, Agents: 1, DrainingFor: "v0.189.0"}})
+	gotLight, err = e.s.GetRunnerJob(e.ctx, e.admin, lightJob.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotLight.Waiting, "takes no new jobs") || strings.Contains(gotLight.Waiting, "memory") {
 		t.Fatalf("light job waiting after full drain = %q, want full drain message", gotLight.Waiting)
 	}
 }

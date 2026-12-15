@@ -197,6 +197,11 @@ func (s *Service) runnerBusyWith(ctx context.Context, r *Runner, j *RunnerJobInf
 	c := s.capacityOf(r.ID)
 	if c != nil && c.DrainingFor != "" {
 		if !c.DrainingLight {
+			if lane == LaneLight && c.LightStopped != "" {
+				// Memory may be all that keeps a light-open drain shut
+				// (WP-2415): say so too.
+				return fmt.Sprintf("%s is draining to restart on wp %s and takes no new jobs until its running work finishes; its light lane is also stopped while memory is short (%s).", r.Name, c.DrainingFor, c.LightStopped), nil
+			}
 			return fmt.Sprintf("%s is draining to restart on wp %s and takes no new jobs until its running work finishes.", r.Name, c.DrainingFor), nil
 		}
 		if lane != LaneLight {
