@@ -401,7 +401,6 @@ func (s burnTotals) perHour() float64 {
 	return 0
 }
 
-
 // transcriptOfSession finds <config>/projects/*/<id>.jsonl or an Antigravity
 // brain/<id>/.system_generated/logs/transcript.jsonl.
 func transcriptOfSession(id string) string {
