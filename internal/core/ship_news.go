@@ -454,10 +454,14 @@ func (s *Service) AwaitShipNewsFor(ctx context.Context, actor *Actor, cliID, mac
 // wakeShipWaitingStep: a CLI-polled session entering AwaitShipNewsFor for its
 // pending review round is blocked on that round's outcome, not in an
 // interactive turn. If its autopilot step was parked in WaitPrompted before
-// the wait opened, make the step due now and advance it so findings or a
-// clean PR wake this AwaitShipNewsFor call at once (WP-2418). The step is not
-// leased: a sweep may advance it at the same moment, and deliverCLIReview's
-// guarded round update lets only one of them deliver.
+// the wait opened (due when the prompt's idle hold ends, up to
+// autopilotIdleHold away), it is made due now. Only that: the autopilot sweep
+// advances it on its next pass, from a fresh reading, like any due step, and
+// advanceStep skips WaitPrompted for the open wait, so the findings or the
+// pull request reach this call within a sweep (WP-2418). Advancing it here
+// as well would race the sweep on an older reading of the step. The update
+// names the round and the reason it read, so a step that was stopped, moved
+// on or advanced since is left as it is.
 func (s *Service) wakeShipWaitingStep(ctx context.Context, session, task int64, branch string) {
 	st, err := scanStep(s.db.R.QueryRowContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps
 		WHERE session_id = ? AND state IN (?, ?) AND reason = ? AND review_id IS NOT NULL`,
@@ -465,32 +469,30 @@ func (s *Service) wakeShipWaitingStep(ctx context.Context, session, task int64, 
 	if err != nil {
 		return
 	}
+	now := s.nowMS()
+	if st.dueAt <= now {
+		return
+	}
 	r, err := roundByID(ctx, s.db.R, st.reviewID.Int64)
 	if err != nil || r == nil || r.state != RoundPending || waitKey(r.issueID, r.branch) != waitKey(task, branch) {
 		return
 	}
-	now := s.nowMS()
 	x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, session), now)
 	if err != nil || !s.cliShipWaiting(x, r) {
 		return
 	}
-	if st.dueAt > now {
-		// The reason stays WaitPrompted until advanceStep rewrites the step.
-		if _, err := s.writeRows(ctx, `UPDATE autopilot_steps SET due_at = ?, updated_at = ? WHERE id = ? AND state IN (?, ?) AND reason = ? AND due_at > ?`,
-			now, now, st.id, StepDue, StepWaiting, WaitPrompted, now); err != nil {
-			return
+	n, err := s.writeRows(ctx, `UPDATE autopilot_steps SET due_at = ?, updated_at = ?
+		WHERE id = ? AND review_id = ? AND state IN (?, ?) AND reason = ? AND due_at > ?`,
+		now, now, st.id, r.id, StepDue, StepWaiting, WaitPrompted, now)
+	if err != nil {
+		if readFault(err) && !missingOrDenied(err) {
+			s.log.WarnContext(ctx, "autopilot: make a ship-waiting step due", "step", st.id, "err", err)
 		}
-		st.dueAt = now
+		return
 	}
-	s.log.InfoContext(ctx, "autopilot: waking WaitPrompted step for ship wait", "step", st.id, "round", r.id, "session", session)
-	s.log.InfoContext(ctx, "autopilot: waking WaitPrompted step for ship wait", "step", st.id, "round", r.id, "session", session)
-	s.goBG(func() {
-		if err := s.advanceStep(context.WithoutCancel(ctx), st); err != nil {
-			if readFault(err) && !missingOrDenied(err) {
-				s.log.WarnContext(context.WithoutCancel(ctx), "autopilot: wake ship-waiting step", "step", st.id, "err", err)
-			}
-		}
-	})
+	if n > 0 {
+		s.log.InfoContext(ctx, "autopilot: WaitPrompted step made due for ship wait", "step", st.id, "round", r.id, "session", session)
+	}
 }
 
 // shipNewsNow is the answer if there is one: the round's news first (read,

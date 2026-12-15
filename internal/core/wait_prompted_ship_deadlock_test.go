@@ -106,13 +106,68 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 		return state, reason, detail
 	}
 
+	type waitRes struct {
+		news *ShipNews
+		err  error
+	}
+
+	// awaitUntilDue opens AwaitShipNewsFor in the background and returns once
+	// the wait made the session's WaitPrompted step due. The wait only makes
+	// it due: the step is still WaitPrompted and its round still pending,
+	// until a sweep advances it.
+	awaitUntilDue := func(t *testing.T, a *apEnv, ag *Actor, sid int64, cliID, taskKey, branch string, roundID int64) <-chan waitRes {
+		t.Helper()
+		done := make(chan waitRes, 1)
+		go func() {
+			news, err := a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", taskKey, branch, 15*time.Second)
+			done <- waitRes{news, err}
+		}()
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			var due int64
+			if err := a.s.db.R.QueryRow(`SELECT due_at FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&due); err != nil {
+				t.Fatal(err)
+			}
+			if due <= a.s.nowMS() {
+				break
+			}
+			if time.Now().After(deadline) {
+				st, reason, detail := stepOf(t, a, sid)
+				t.Fatalf("opening AwaitShipNewsFor never made the WaitPrompted step due; step = (%q, %q, %q)", st, reason, detail)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if st, reason, detail := stepOf(t, a, sid); reason != WaitPrompted {
+			t.Fatalf("the wait advanced the step itself: (%q, %q, %q), want it left WaitPrompted for the sweep", st, reason, detail)
+		}
+		var roundState string
+		if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&roundState); err != nil {
+			t.Fatal(err)
+		}
+		if roundState != RoundPending {
+			t.Fatalf("the wait moved round %d to %q before a sweep", roundID, roundState)
+		}
+		return done
+	}
+
+	recv := func(t *testing.T, a *apEnv, sid int64, done <-chan waitRes) *ShipNews {
+		t.Helper()
+		select {
+		case r := <-done:
+			if r.err != nil {
+				t.Fatalf("AwaitShipNewsFor error: %v", r.err)
+			}
+			return r.news
+		case <-time.After(5 * time.Second):
+			st, reason, detail := stepOf(t, a, sid)
+			t.Fatalf("AwaitShipNewsFor still waiting after the sweep; step = (%q, %q, %q)", st, reason, detail)
+			return nil
+		}
+	}
+
 	t.Run("task round delivers findings to active AwaitShipNews despite prompt", func(t *testing.T) {
 		a, _, ag, sid, cliID, task, roundID, _ := setupPending(t, "wp-2418-active", true, false)
 
-		type waitRes struct {
-			news *ShipNews
-			err  error
-		}
 		done := make(chan waitRes, 1)
 		go func() {
 			news, err := a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", task.Key, "", 15*time.Second)
@@ -170,7 +225,7 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 		}
 	})
 
-	t.Run("prompted step before AwaitShipNews wakes immediately when wp ship waits", func(t *testing.T) {
+	t.Run("prompted step before AwaitShipNews is made due and the sweep delivers", func(t *testing.T) {
 		a, _, ag, sid, cliID, task, roundID, _ := setupPending(t, "wp-2418-preprompt", true, false)
 
 		// Prompt lands BEFORE AwaitShipNewsFor opens, parking the step in WaitPrompted
@@ -184,12 +239,11 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 			t.Fatalf("setup: expected step parked in WaitPrompted before AwaitShipNews, got (%q, %q, %q)", st, reason, detail)
 		}
 
-		// Opening AwaitShipNewsFor must wake the WaitPrompted step immediately
-		// and return findings without waiting for autopilotIdleHold or RunAutopilot.
-		news, err := a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", task.Key, "", 15*time.Second)
-		if err != nil {
-			t.Fatalf("AwaitShipNewsFor error: %v", err)
-		}
+		// Opening AwaitShipNewsFor makes the step due now; the next sweep, with
+		// no clock moved past autopilotIdleHold, delivers the findings to it.
+		done := awaitUntilDue(t, a, ag, sid, cliID, task.Key, "", roundID)
+		a.s.RunAutopilot(a.ctx)
+		news := recv(t, a, sid, done)
 		if news == nil || news.Outcome != ShipNewsFindings || !strings.Contains(news.Text, "Deadlock on WaitPrompted") {
 			st, reason, detail := stepOf(t, a, sid)
 			t.Fatalf("AwaitShipNewsFor = %+v (step=%q/%q/%q), want ShipNewsFindings", news, st, reason, detail)
@@ -205,7 +259,7 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 
 	t.Run("taskless branch round wakes from WaitPrompted on AwaitShipNewsFor", func(t *testing.T) {
 		const br = "wp-2418-taskless"
-		a, _, ag, sid, cliID, _, _, _ := setupPending(t, br, false, false)
+		a, _, ag, sid, cliID, _, roundID, _ := setupPending(t, br, false, false)
 
 		sendPrompt(t, a, ag, cliID, "ship this branch")
 		a.tick(reviewAuditRecheck + time.Second)
@@ -213,10 +267,9 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 			t.Fatalf("setup: expected WaitPrompted, got (%q, %q)", st, reason)
 		}
 
-		news, err := a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", "", br, 15*time.Second)
-		if err != nil {
-			t.Fatalf("AwaitShipNewsFor(branch) error: %v", err)
-		}
+		done := awaitUntilDue(t, a, ag, sid, cliID, "", br, roundID)
+		a.s.RunAutopilot(a.ctx)
+		news := recv(t, a, sid, done)
 		if news == nil || news.Outcome != ShipNewsFindings || !strings.Contains(news.Text, "Deadlock on WaitPrompted") {
 			st, reason, detail := stepOf(t, a, sid)
 			t.Fatalf("AwaitShipNewsFor(branch) = %+v (step=%q/%q/%q), want ShipNewsFindings", news, st, reason, detail)
@@ -273,10 +326,9 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		news, err := a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", task.Key, "", 15*time.Second)
-		if err != nil {
-			t.Fatalf("AwaitShipNewsFor(clean) error: %v", err)
-		}
+		done := awaitUntilDue(t, a, ag, sid, cliID, task.Key, "", roundID)
+		a.s.RunAutopilot(a.ctx)
+		news := recv(t, a, sid, done)
 		if news == nil || news.Outcome != ShipNewsPull || news.Pull == nil {
 			st, reason, detail := stepOf(t, a, sid)
 			t.Fatalf("AwaitShipNewsFor(clean) = %+v (step=%q/%q/%q), want ShipNewsPull", news, st, reason, detail)
@@ -284,8 +336,6 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 		if created, _, _, _ := g.snapshot(); len(created) != 1 {
 			t.Fatalf("created PRs = %d, want 1", len(created))
 		}
-		// Wait for the wake goroutine to finish updating autopilot_steps.
-		a.s.bg.Wait()
 		if st, _, detail := stepOf(t, a, sid); st != StepStopped {
 			t.Fatalf("after clean ShipNewsPull, step = (%q, %q), want %q", st, detail, StepStopped)
 		}
@@ -619,7 +669,7 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 		}
 	})
 
-	t.Run("concurrent AwaitShipNews wakes and RunAutopilot deliver findings once", func(t *testing.T) {
+	t.Run("two ship waits and two concurrent sweeps deliver findings once", func(t *testing.T) {
 		a, _, ag, sid, cliID, task, roundID, _ := setupPending(t, "wp-2418-race", true, false)
 
 		sendPrompt(t, a, ag, cliID, "fix and ship concurrently")
@@ -628,29 +678,21 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 			t.Fatalf("setup: expected WaitPrompted, got %q", reason)
 		}
 
-		results := make([]*ShipNews, 2)
-		errs := make([]error, 2)
-		var wg sync.WaitGroup
-		wg.Add(3)
-		for i := range 2 {
-			go func(idx int) {
-				defer wg.Done()
-				results[idx], errs[idx] = a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", task.Key, "", 15*time.Second)
-			}(i)
-		}
+		first := awaitUntilDue(t, a, ag, sid, cliID, task.Key, "", roundID)
+		second := make(chan waitRes, 1)
 		go func() {
-			defer wg.Done()
-			a.s.RunAutopilot(a.ctx)
+			news, err := a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", task.Key, "", 15*time.Second)
+			second <- waitRes{news, err}
 		}()
+		var wg sync.WaitGroup
+		for range 2 {
+			wg.Go(func() { a.s.RunAutopilot(a.ctx) })
+		}
 		wg.Wait()
-		a.s.bg.Wait()
 
-		for i := range 2 {
-			if errs[i] != nil {
-				t.Fatalf("waiter %d error: %v", i, errs[i])
-			}
-			if results[i] == nil || results[i].Outcome != ShipNewsFindings {
-				t.Fatalf("waiter %d = %+v, want ShipNewsFindings", i, results[i])
+		for i, done := range []<-chan waitRes{first, second} {
+			if news := recv(t, a, sid, done); news == nil || news.Outcome != ShipNewsFindings {
+				t.Fatalf("waiter %d = %+v, want ShipNewsFindings", i, news)
 			}
 		}
 		var msgCount int
