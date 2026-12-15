@@ -2,14 +2,32 @@ package db
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
-// WP-2458: 0298 adds live_defer_sha and live_defer_at with defaults ” and 0
-// so pre-existing babysits rows migrate cleanly without NULLs or errors.
+func migrationBySuffix(t *testing.T, suffix string) string {
+	t.Helper()
+	entries, err := migrations.ReadDir("migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), suffix) {
+			return e.Name()
+		}
+	}
+	t.Fatalf("no migration matching suffix %q", suffix)
+	return ""
+}
+
+// WP-2458: babysit_live_defer adds live_defer_sha and live_defer_at with
+// defaults ” and 0 so pre-existing babysits rows migrate cleanly without
+// NULLs or errors.
 func TestBabysitLiveDeferMigration(t *testing.T) {
 	ctx := context.Background()
-	w, body := migrateBefore(ctx, t, "0298_babysit_live_defer.sql")
+	name := migrationBySuffix(t, "_babysit_live_defer.sql")
+	w, body := migrateBefore(ctx, t, name)
 	for _, q := range []string{
 		`INSERT INTO users(id, username, email, created_at, updated_at) VALUES (1, 'robin', 'r@example.com', 0, 0)`,
 		`INSERT INTO forges(id, kind, name, base_url, created_at) VALUES (1, 'forgejo', 'git', 'https://git.example.com', 0)`,
@@ -24,7 +42,7 @@ func TestBabysitLiveDeferMigration(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	if err := apply(ctx, w, "0298_babysit_live_defer.sql", body); err != nil {
+	if err := apply(ctx, w, name, body); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := w.QueryContext(ctx, `SELECT id, live_defer_sha, live_defer_at FROM babysits ORDER BY id`)
