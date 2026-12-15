@@ -244,6 +244,29 @@ func TestGatewayAuditsNeverWaitForTheGovernor(t *testing.T) {
 	}
 }
 
+// Audit 4380.26: saturating all 16 gateway lane slots must leave heavy, light,
+// agent, request, and message lanes completely unstarved.
+func TestSaturatedGatewayLaneDoesNotStarveOtherLanes(t *testing.T) {
+	p := &runnerProc{opts: runnerOpts{MaxJobs: 3}, jobs: map[int64]*activeJob{}, gov: newGovernor(3, nil)}
+	p.gov.observe(calmSample(), time.Now(), 0)
+	for i := range int64(gatewaySlots) {
+		p.jobs[100+i] = &activeJob{id: 100 + i, lane: laneGateway}
+	}
+	lanes, free := p.slotsNow()
+	if slices.Contains(lanes, laneGateway) {
+		t.Fatalf("saturated gateway lane still advertised: %v", lanes)
+	}
+	for _, want := range []string{laneHeavy, laneLight, laneRequest, laneAgent, laneMessage} {
+		if !slices.Contains(lanes, want) {
+			t.Errorf("lane %s starved when gateway lane is full (%d): lanes=%v", want, gatewaySlots, lanes)
+		}
+	}
+	wantFree := 3 + lightSlots + requestSlots + core.DefaultMaxAgents + messageSlots
+	if free != wantFree {
+		t.Fatalf("free = %d, want %d", free, wantFree)
+	}
+}
+
 func TestLanesMatchTheServer(t *testing.T) {
 	if !slices.Contains(runnerFeatureList(), core.FeatureAgentLane) || !slices.Contains(runnerFeatureList(), core.FeatureLightLane) {
 		t.Error("the runner doesn't say it has the agent lane and the light lane")

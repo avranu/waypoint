@@ -19,6 +19,7 @@ func llmSchemas(t *testing.T) map[string]map[string]any {
 	if err := json.Unmarshal([]byte(auditSchema), &audit); err != nil {
 		t.Fatal(err)
 	}
+	loadAlignmentSchemas()
 	return map[string]map[string]any{
 		"estimate": estimateSchema, "breakdown": breakdownSchema, "title": titleSchema,
 		"prep": prepSchema, "prepPick": prepPickSchema, "task_safety": screenSchema,
@@ -30,6 +31,7 @@ func llmSchemas(t *testing.T) map[string]map[string]any {
 		"goal_meaning": meaningSchema, "goal_meaning_construct": meaningConstructSchema,
 		"held_edit": weakeningSchema, "automation_judge": judgeStepSchema, "automation_judge_structured": judgeStructuredSchema,
 		"again_chat_fallback": againChatFallbackSchema, "transcript_quality": transcriptReviewSchema,
+		"alignment_classify": alignmentClassifierSchema, "alignment_judge": alignmentJudgeSchema,
 		"stage_arbiter": stageArbiterSchema,
 	}
 }

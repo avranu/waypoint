@@ -98,6 +98,12 @@ func (c *cli) noteAttendanceKind(in hookEventInput, typedKind string, answered b
 				return guardMatchRefusal(refusal)
 			}
 		}
+	case core.IsNonHumanPrompt(p):
+		if c.guardActive(id) || c.guardStopped(id) != "" || !personCanType() {
+			if refusal = c.guardPrompt(id, true); refusal != "" {
+				return refusal
+			}
+		}
 	default:
 		var byAuto bool
 		if refusal, byAuto = c.guardUserPrompt(id, p); refusal != "" {

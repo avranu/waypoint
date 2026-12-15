@@ -143,22 +143,38 @@ func (s *Service) StartAutopilotSession(ctx context.Context, a *Actor, sessionID
 	case !pid.Valid:
 		return invalid("that session's repo isn't attached to a project")
 	}
-	on, _, err := s.autopilotFor(ctx, s.db.R, a.ID(), pid.Int64)
-	if err != nil {
-		return err
-	}
-	if !on {
-		return invalid("autopilot is off in %s: turn it on there first", s.projectKeyOf(ctx, pid.Int64))
-	}
-	var open int
-	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM agent_runs WHERE session_id = ? AND ended_at IS NULL`, x.ID).Scan(&open); err != nil {
-		return err
-	}
-	if why := openSessionBusy(x, x.State == SessionWorking && s.freshSession(ctx, x.ID), open > 0); why != "" {
-		return invalid("autopilot can't start a task in that session now: %s", why)
-	}
 	var st *stepRow
 	err = s.write(ctx, a, func(t *tx) error {
+		txNow := s.nowMS()
+		var txPID sql.NullInt64
+		cur, err := scanSession(scanWith{t.QueryRowContext(ctx, `SELECT `+sessionCols+`, `+sessionProjectSQL+` FROM agent_sessions s WHERE s.id = ? AND s.user_id = ?`,
+			sessionID, a.ID()), []any{&txPID}}, txNow)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		if cur.State == SessionEnded {
+			return invalid("that session has ended")
+		}
+		if !txPID.Valid {
+			return invalid("that session's repo isn't attached to a project")
+		}
+		x, pid, now = cur, txPID, txNow
+		on, _, err := s.autopilotFor(ctx, t, a.ID(), pid.Int64)
+		if err != nil {
+			return err
+		}
+		if !on {
+			return invalid("autopilot is off in %s: turn it on there first", s.projectKeyOf(ctx, pid.Int64))
+		}
+		var open int
+		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_runs WHERE session_id = ? AND ended_at IS NULL`, x.ID).Scan(&open); err != nil {
+			return err
+		}
+		if why := openSessionBusy(x, x.State == SessionWorking && s.freshSession(ctx, x.ID), open > 0); why != "" {
+			return invalid("autopilot can't start a task in that session now: %s", why)
+		}
 		var live int
 		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM autopilot_steps WHERE session_id = ? AND state IN (?, ?, ?)`, x.ID, StepDue, StepWaiting, StepStarting).Scan(&live); err != nil {
 			return err

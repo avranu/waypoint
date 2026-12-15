@@ -148,6 +148,10 @@ func (s *Service) agentWorkAuto(ctx context.Context, actor *Actor, ids []string,
 	if err != nil {
 		return nil, nil, err
 	}
+	dispatched, err := s.activeDispatchHolds(ctx, actor.Session)
+	if err != nil {
+		return nil, nil, err
+	}
 	released, err := s.releaseWaits(ctx, s.db.R)
 	if err != nil {
 		return nil, nil, err
@@ -193,6 +197,8 @@ func (s *Service) agentWorkAuto(ctx context.Context, actor *Actor, ids []string,
 			qi.reason, qi.detail = WaitClaimed, fmt.Sprintf("%s is working on it (claimed until %s).", i.ClaimedBy, s.clock(*i.ClaimedUntil))
 		case lapsed[i.ID] != "":
 			qi.reason, qi.detail = WaitClaimed, upperFirst(lapsed[i.ID])
+		case dispatched[i.ID] != "":
+			qi.reason, qi.detail = WaitClaimed, dispatched[i.ID]
 		case paused[i.ProjectID]:
 			qi.reason, qi.detail = WaitProjectPaused, "Agents are paused in this project: they take no new work there."
 		case i.Status.Category == CatBacklog:
