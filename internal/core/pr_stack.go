@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -755,153 +754,28 @@ func (s *Service) RescueStrandedBranches(ctx context.Context) {
 		if len(strandedLines) == 0 {
 			continue
 		}
-		managed := s.draftFirstRepo(ctx, f, c.repo, c.base)
 		title := fmt.Sprintf("Rescue stranded PRs on %s (merged after #%d)", c.branch, c.parentNum)
-		body := fmt.Sprintf("Branch `%s` was already merged into `%s` in #%d, but %d pull request(s) subsequently merged into `%s` with no open PR to `%s` (`%s` is %d commit(s) ahead of `%s`, which may include pre-squash commits if #%d was squash-merged):\n\n%s\n\nOpened automatically by Waypoint so these merged changes flow through CI and the review gate into `%s`.",
-			c.branch, c.base, c.parentNum, len(strandedLines), c.branch, c.base, c.branch, ahead, c.base, c.parentNum, strings.Join(strandedLines, "\n"), c.base)
-		fp, err := dc.CreatePR(ctx, botForge(f), c.repo, NewPR{Title: title, Body: body, Head: c.branch, Base: c.base, Draft: managed})
+		body := fmt.Sprintf("Branch `%s` was already merged into `%s` in #%d, but %d pull request(s) subsequently merged into `%s` with no open PR to `%s` (`%s` is %d commit(s) ahead of `%s`, which may include pre-squash commits if #%d was squash-merged):\n\n%s\n\nOpened automatically as a draft by Waypoint so these merged changes are not lost. Close this PR if the branch is intentionally kept separate.",
+			c.branch, c.base, c.parentNum, len(strandedLines), c.branch, c.base, c.branch, ahead, c.base, c.parentNum, strings.Join(strandedLines, "\n"))
+		fp, err := dc.CreatePR(ctx, botForge(f), c.repo, NewPR{Title: title, Body: body, Head: c.branch, Base: c.base, Draft: true})
 		if err != nil {
 			s.putSetting(ctx, retryKey, strconv.FormatInt(nowMS+strandedRetryBackoff.Milliseconds(), 10))
 			s.log.WarnContext(ctx, "rescue stranded branches: create rescue PR", "repo", c.repo, "branch", c.branch, "err", err)
 			continue
 		}
-		fp.wipAuto = managed
-		if fp.HeadRepo == "" && !fp.fromFork {
-			fp.sameRepo = true
-		}
-		if fp.HeadSHA == "" {
-			fp.HeadSHA = tip
-		}
 		ref := fmt.Sprintf("#%d", fp.Number)
 		s.putSetting(ctx, key, ref)
 		s.putSetting(ctx, settledKey, ref)
 		s.dropSetting(ctx, retryKey)
-		pr, err := s.recordPR(ctx, f, c.repo, fp, true)
-		if err != nil {
+		if _, err := s.recordPR(ctx, f, c.repo, fp, true); err != nil {
 			s.log.WarnContext(ctx, "rescue stranded branches: record rescue PR", "repo", c.repo, "number", fp.Number, "err", err)
-		} else if pr != nil {
-			if pr.Agent == "" {
-				if _, werr := s.writeRows(ctx, `UPDATE pull_requests SET agent = 'stranded branches' WHERE id = ? AND agent = ''`, pr.ID); werr == nil {
-					pr.Agent = "stranded branches"
-				}
-			}
-			blockArm := s.rescueArmBlocked(ctx, pr)
-			if blockArm {
-				if derr := s.declineAutoArmAfter(ctx, SystemActor(), pr.ID, 0); derr != nil {
-					s.log.WarnContext(ctx, "rescue stranded branches: decline auto-arm", "repo", pr.Repo, "number", pr.Number, "err", derr)
-				}
-			}
-			s.afterPRRecorded(ctx, f, pr)
-			if cur, perr := s.prByID(ctx, s.db.R, pr.ID); perr == nil && cur != nil {
-				pr = cur
-			}
-			if !blockArm && pr.ArmedAt == nil && pr.armDeclined == 0 && !pr.Outside {
-				pol, ok, perr := s.repoMergePolicy(ctx, pr.ForgeID, pr.Repo)
-				if perr == nil && ok && pol.AutoMerge {
-					baseWhy, known := s.autoMergeBaseSkip(ctx, pr, pol, false)
-					_, _, whyBlock, berr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID)
-					if berr == nil && known && baseWhy == "" && whyBlock == "" {
-						if s.armRescuePR(ctx, pr) {
-							if cur, perr := s.prByID(ctx, s.db.R, pr.ID); perr == nil && cur != nil {
-								pr = cur
-							}
-						}
-					}
-				}
-			}
-			if pr.ArmedAt != nil && !s.ensureArmedBabysit(ctx, pr) && projectID != 0 {
-				if owner, oerr := s.projectFallbackRunnerOwner(ctx, projectID, "claude"); oerr == nil && owner != 0 {
-					s.babysitArmedAs(ctx, pr, owner)
-				}
-			}
 		}
-		kindLabel := "rescue PR"
-		if managed {
-			kindLabel = "managed draft rescue PR"
-		}
-		s.log.WarnContext(ctx, "rescued stranded branch with automatic pull request", "repo", c.repo, "branch", c.branch, "base", c.base, "pr", fp.Number, "ahead", ahead, "stranded_prs", len(strandedLines), "managed_draft", managed)
+		s.log.WarnContext(ctx, "rescued stranded branch with automatic pull request", "repo", c.repo, "branch", c.branch, "base", c.base, "pr", fp.Number, "ahead", ahead, "stranded_prs", len(strandedLines))
 		s.audit(ctx, SystemActor(), AuditEntry{
 			Action: "pr.rescue_stranded", Category: AuditControl, ProjectID: projectID,
 			TargetType: "repo", Target: fmt.Sprintf("%s#%d", c.repo, fp.Number), URL: fp.URL, Actor: "stranded branches",
-			Detail: fmt.Sprintf("opened %s #%d from stranded branch %s to %s (%d commit(s) ahead from %d PR(s) merged after #%d)",
-				kindLabel, fp.Number, c.branch, c.base, ahead, len(strandedLines), c.parentNum),
+			Detail: fmt.Sprintf("opened draft rescue PR #%d from stranded branch %s to %s (%d commit(s) ahead from %d PR(s) merged after #%d)",
+				fp.Number, c.branch, c.base, ahead, len(strandedLines), c.parentNum),
 		})
 	}
-}
-
-// rescueArmBlocked enforces fail-closed review guards before an automatic
-// stranded-branch rescue PR may be armed (WP-2378, Audit #4654.2, #4654.6):
-//   - blocks arming if the branch's newest pre-PR review round recorded
-//     quota_unreviewed (or cannot be read);
-//   - when project AuditPRs is enabled (or unreadable), synchronously queues
-//     the PR audit before arming and fails closed if no audit is queued/running
-//     and the head is not already audited.
-func (s *Service) rescueArmBlocked(ctx context.Context, pr *PullRequest) bool {
-	if pr == nil || pr.Outside || pr.armDeclined != 0 {
-		return true
-	}
-	var missed string
-	qerr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(before_pr, '$.quota_unreviewed'), '') FROM work_log
-		WHERE kind = 'review' AND before_pr != '' AND json_valid(before_pr)
-			AND lower(coalesce(json_extract(before_pr, '$.repo'), '')) = lower(?)
-			AND coalesce(json_extract(before_pr, '$.branch'), '') = ?
-		ORDER BY id DESC LIMIT 1`, pr.Repo, pr.HeadRef).Scan(&missed)
-	if (qerr != nil && !errors.Is(qerr, sql.ErrNoRows)) || missed != "" {
-		return true
-	}
-	auditOn, aerr := s.auditsWanted(ctx, pr)
-	if aerr != nil {
-		return true
-	}
-	if auditOn {
-		s.requestPRAudit(ctx, pr.ID)
-		going, _, gerr := s.auditGoingErr(ctx, pr.ID)
-		audited, herr := s.headAudited(ctx, pr)
-		if gerr != nil || herr != nil || (going == 0 && !audited) {
-			return true
-		}
-	}
-	return false
-}
-
-// armRescuePR arms an automatic stranded-branch rescue PR (open or managed
-// draft-first) under mergeSettingAgent so CI, the review gate, and babysitting
-// land it automatically when the repo's Merge automatically policy allows (WP-2378).
-func (s *Service) armRescuePR(ctx context.Context, pr *PullRequest) bool {
-	if pr == nil || pr.Outside || pr.armDeclined != 0 {
-		return false
-	}
-	armed := false
-	err := s.write(ctx, SystemActor(), func(t *tx) error {
-		projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo)
-		if err != nil {
-			return err
-		}
-		res, err := t.ExecContext(ctx, `UPDATE pull_requests
-			SET armed_at = ?, armed_by = NULL, armed_agent = ?, armed_style = '', armed_note = '',
-				agent = CASE WHEN agent = '' THEN 'stranded branches' ELSE agent END
-			WHERE id = ? AND armed_at IS NULL AND arm_declined = 0 AND superseded_at IS NULL AND outside = 0
-				AND (state = 'open' OR (state = 'draft' AND wip_auto = 1))`,
-			s.nowMS(), mergeSettingAgent, pr.ID)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return nil
-		}
-		armed = true
-		t.audit(AuditEntry{
-			Action: "pr.arm", Category: AuditApproval, ProjectID: projectID,
-			TargetType: "pr", TargetID: pr.ID, Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number),
-			URL: pr.URL, Detail: "set “" + pr.Title + "” to merge when ready",
-			About: "stranded branches", Actor: mergeSettingName,
-		})
-		t.emit(&Event{Kind: EvPRActivity, ProjectID: projectID, New: "armed", Data: map[string]any{"pr_id": pr.ID}})
-		return nil
-	})
-	if err != nil {
-		s.log.WarnContext(ctx, "rescue stranded branches: arm rescue PR", "repo", pr.Repo, "number", pr.Number, "err", err)
-		return false
-	}
-	return armed
 }
