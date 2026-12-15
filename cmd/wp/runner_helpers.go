@@ -247,17 +247,58 @@ type helperCallResult struct {
 
 // helperEnv runs one job's helpers.
 type helperEnv struct {
-	run       *jobRun
-	h         *auditHelpers
-	work      string
-	bin       string
-	skip      string
-	runs      []helperRun
-	pj        *panelJob
-	noJoin    atomic.Bool
-	exec      func(ctx context.Context, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error)
-	execModel func(ctx context.Context, model, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error)
-	p         *runnerProc
+	run        *jobRun
+	h          *auditHelpers
+	work       string
+	bin        string
+	skip       string
+	runs       []helperRun
+	pj         *panelJob
+	noJoin     atomic.Bool
+	mu         sync.Mutex
+	sessionIDs []string
+	exec       func(ctx context.Context, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error)
+	execModel  func(ctx context.Context, model, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error)
+	p          *runnerProc
+}
+
+// noteSession records one Claude CLI session id spawned by a helper call so
+// quota guard attributes all helper usage hours to the runner job (WP-2403).
+func (e *helperEnv) noteSession(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !slices.Contains(e.sessionIDs, id) {
+		e.sessionIDs = append(e.sessionIDs, id)
+	}
+}
+
+// sessions returns the sorted, deduplicated Claude session ids spawned by helpers.
+func (e *helperEnv) sessions() []string {
+	if e == nil {
+		return nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.sessionIDs) == 0 {
+		return nil
+	}
+	out := slices.Clone(e.sessionIDs)
+	slices.Sort(out)
+	return out
+}
+
+// restoreSessions seeds recorded helper session ids after a gateway restart handoff.
+func (e *helperEnv) restoreSessions(ids []string) {
+	if e == nil {
+		return
+	}
+	for _, id := range ids {
+		e.noteSession(id)
+	}
 }
 
 // newHelpers gets a job's helpers ready: they run only on Claude Code, and
@@ -304,9 +345,10 @@ func (e *helperEnv) callHelper(ctx context.Context, model, prompt, schema string
 	return e.haikuRunModelMetrics(ctx, model, prompt, schema, limit)
 }
 
-// attach puts the helpers' runs in a job's result.
+// attach puts the helpers' runs and Claude session ids in a job's result.
 func (e *helperEnv) attach(o outcome) outcome {
-	if len(e.runs) == 0 {
+	helperIDs := e.sessions()
+	if len(e.runs) == 0 && len(helperIDs) == 0 {
 		return o
 	}
 	m, ok := o.Result.(map[string]any)
@@ -316,7 +358,14 @@ func (e *helperEnv) attach(o outcome) outcome {
 		}
 		m = map[string]any{}
 	}
-	m["helpers"] = e.runs
+	if len(e.runs) > 0 {
+		m["helpers"] = e.runs
+	}
+	if len(helperIDs) > 0 {
+		// session_ids is keepTranscripts' to build (jobSessionLink); it is
+		// handed these same ids.
+		m["helper_session_ids"] = helperIDs
+	}
 	o.Result = m
 	return o
 }
@@ -1908,7 +1957,7 @@ func (e *helperEnv) haikuRunModelMetrics(parent context.Context, model, prompt, 
 	cmd.Stdin = strings.NewReader(drv.stdin)
 	lw := &lineWriter{fn: func(l []byte) {
 		trace.observe(l)
-		if bytes.Contains(l, []byte(`"type":"result"`)) {
+		if bytes.Contains(l, []byte(`"type":"result"`)) || bytes.Contains(l, []byte(`"type":"system"`)) {
 			drv.line(l, sink)
 		}
 	}}
@@ -1917,6 +1966,9 @@ func (e *helperEnv) haikuRunModelMetrics(parent context.Context, model, prompt, 
 	cmd.Stderr = &stderr
 	runErr := runIsolatedProc(ctx, cmd)
 	lw.flush()
+	if drv.sessionID != "" {
+		e.noteSession(drv.sessionID)
+	}
 	if ctx.Err() != nil {
 		if errors.Is(parent.Err(), context.Canceled) {
 			return helperCallResult{sessionID: drv.sessionID}, errHelperStopped
