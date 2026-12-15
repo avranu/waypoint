@@ -1456,9 +1456,9 @@ func TestReviewQuotaStatsRetroBoundedToItsWork(t *testing.T) {
 // TestLowQuotaSkipHeadMovedBeforeShipStartsOver pushes a commit after the
 // round is scheduled on one head but before its skipped review ships. The
 // skipped round has no audit, so its reviewed head is the scheduled one (the
-// head the skip records), and the round starts over rather than shipping the
-// new commit under a note and retrospective task that name the old one
-// (audit 3254.22).
+// head the skip records), and the round never ships the new commit under a
+// note that names the old one: it defers (WP-2393) to a held follow-up task
+// that picks the branch up after the reset (audit 3254.22).
 func TestLowQuotaSkipHeadMovedBeforeShipStartsOver(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
@@ -1494,6 +1494,24 @@ func TestLowQuotaSkipHeadMovedBeforeShipStartsOver(t *testing.T) {
 	}
 	if r := e.round(roundID); r.state != RoundSkipped {
 		t.Fatalf("round = %s (%s), want skipped (deferred without opening PR)", r.state, e.roundReason(roundID))
+	}
+	// The deferral is the replacement review: it files a follow-up task linked
+	// to the shipping task, names the branch and the head the skip recorded,
+	// and holds until quota resets. The moved head is not shipped meanwhile.
+	bp := roundBeforePR(e.ctx, e.s.db.R, roundID)
+	if bp == nil || bp.QuotaFollowup == "" {
+		t.Fatalf("before_pr = %+v, want a quota follow-up for the deferred round", bp)
+	}
+	fu, err := e.s.GetIssue(e.ctx, e.admin, bp.QuotaFollowup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(fu.Description, "wp-1-first") || fu.Hold == nil || fu.Hold.Until == nil || !fu.Hold.Until.Equal(fiveReset) {
+		t.Fatalf("follow-up = %q hold %+v, want branch wp-1-first held until %v", fu.Description, fu.Hold, fiveReset)
+	}
+	var follows int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM issue_relations WHERE source_id = ? AND target_id = ? AND kind = 'follows'`, fu.ID, e.task.ID).Scan(&follows); err != nil || follows != 1 {
+		t.Fatalf("follows relations to the shipping task = %d (err %v), want 1", follows, err)
 	}
 }
 
