@@ -39,6 +39,42 @@ type AIModel struct {
 type httpLLM struct {
 	http      *http.Client
 	plainJSON sync.Map
+	// noStreamUsage holds "<baseURL>\x00<model>" keys that answered 400 to stream_options, so they aren't asked again.
+	noStreamUsage sync.Map
+}
+
+func streamUsageKey(baseURL, model string) string { return baseURL + "\x00" + model }
+
+func rejectsStreamOptions(body string) bool {
+	lower := strings.ToLower(body)
+	return strings.Contains(lower, "stream_options") || strings.Contains(lower, "include_usage")
+}
+
+// tokenUsage is the usage object providers report: OpenAI's chat completions say prompt_tokens and
+// completion_tokens, the Responses-style APIs input_tokens and output_tokens.
+type tokenUsage struct {
+	PromptTokens     int64 `json:"prompt_tokens"`
+	CompletionTokens int64 `json:"completion_tokens"`
+	InputTokens      int64 `json:"input_tokens"`
+	OutputTokens     int64 `json:"output_tokens"`
+}
+
+func (u *tokenUsage) hasCounts() bool {
+	return u != nil && (u.PromptTokens > 0 || u.CompletionTokens > 0 || u.InputTokens > 0 || u.OutputTokens > 0)
+}
+
+func (u *tokenUsage) counts() (in, out int64) {
+	if u == nil {
+		return 0, 0
+	}
+	in, out = u.PromptTokens, u.CompletionTokens
+	if in <= 0 {
+		in = u.InputTokens
+	}
+	if out <= 0 {
+		out = u.OutputTokens
+	}
+	return in, out
 }
 
 func (c *httpLLM) Models(ctx context.Context, p *AIProvider) ([]AIModel, error) {
@@ -345,7 +381,18 @@ func (c *httpLLM) opencodeAsk(ctx context.Context, p *AIProvider, model, system,
 	var res struct {
 		Info struct {
 			Structured json.RawMessage `json:"structured"`
-			Error      *struct {
+			// Tokens is what the assistant message cost; Cache is read and written prompt tokens,
+			// which opencode keeps apart from Input.
+			Tokens *struct {
+				Input     int64 `json:"input"`
+				Output    int64 `json:"output"`
+				Reasoning int64 `json:"reasoning"`
+				Cache     struct {
+					Read  int64 `json:"read"`
+					Write int64 `json:"write"`
+				} `json:"cache"`
+			} `json:"tokens"`
+			Error *struct {
 				Name string `json:"name"`
 				Data struct {
 					Message string `json:"message"`
@@ -359,6 +406,10 @@ func (c *httpLLM) opencodeAsk(ctx context.Context, p *AIProvider, model, system,
 	}
 	if err := c.call(ctx, p, http.MethodPost, "/session/"+sess.ID+"/message", body, &res); err != nil {
 		return nil, err
+	}
+	if t := res.Info.Tokens; t != nil {
+		// As OpenAI counts them: the prompt includes cached tokens, the completion includes reasoning.
+		usageSinkOf(ctx).addTokens(t.Input+t.Cache.Read+t.Cache.Write, t.Output+t.Reasoning)
 	}
 	if res.Info.Error != nil {
 		return nil, &modelError{name: res.Info.Error.Name, msg: res.Info.Error.Data.Message}
@@ -460,6 +511,11 @@ func (c *httpLLM) openaiComplete(ctx context.Context, p *AIProvider, model strin
 		"stream":     true,
 		"max_tokens": maxTokensOf(ctx),
 	}
+	usageCacheKey := streamUsageKey(p.BaseURL, model)
+	if _, refused := c.noStreamUsage.Load(usageCacheKey); !refused {
+		// Without this a stream carries no usage; some proxies answer 400 to it (below).
+		body["stream_options"] = map[string]any{"include_usage": true}
+	}
 	if len(fallbacks) > 0 {
 		body["fallbacks"] = fallbacks
 	}
@@ -482,10 +538,31 @@ func (c *httpLLM) openaiComplete(ctx context.Context, p *AIProvider, model strin
 		body["exclude"] = ex
 	}
 	text, served, err := c.openaiChat(ctx, p, body)
-	var le *llmError
-	if errors.As(err, &le) && le.status == http.StatusBadRequest {
-		body["response_format"] = map[string]any{"type": "json_object"}
+	// A 400 means the provider refused the schema (response_format) or stream_options. The error says which when it
+	// can; otherwise the schema goes first, then stream_options, one retry each.
+	droppedOpts := false
+	for retry := 0; retry < 2; retry++ {
+		var le *llmError
+		if !errors.As(err, &le) || le.status != http.StatusBadRequest {
+			break
+		}
+		_, hasOpts := body["stream_options"]
+		_, strict := body["response_format"].(map[string]any)["json_schema"]
+		dropOpts := hasOpts && (rejectsStreamOptions(le.body) || !strict)
+		switch {
+		case dropOpts:
+			delete(body, "stream_options")
+			droppedOpts = true
+		case strict:
+			body["response_format"] = map[string]any{"type": "json_object"}
+		default:
+			retry = 2
+			continue
+		}
 		text, served, err = c.openaiChat(ctx, p, body)
+	}
+	if droppedOpts && err == nil {
+		c.noStreamUsage.Store(usageCacheKey, true) // it was stream_options the provider refused: don't ask it again
 	}
 	if err != nil {
 		return nil, served, err
@@ -521,10 +598,12 @@ func (c *httpLLM) openaiChat(ctx context.Context, p *AIProvider, body map[string
 					Content string `json:"content"`
 				} `json:"message"`
 			} `json:"choices"`
+			Usage *tokenUsage `json:"usage"`
 		}
 		if err := json.NewDecoder(io.LimitReader(resp.Body, maxAnswer)).Decode(&res); err != nil {
 			return "", "", err
 		}
+		usageSinkOf(ctx).addTokens(res.Usage.counts())
 		if served == "" {
 			served = res.Model
 		}
@@ -534,6 +613,9 @@ func (c *httpLLM) openaiChat(ctx context.Context, p *AIProvider, body map[string
 		return res.Choices[0].Message.Content, served, nil
 	}
 	var text strings.Builder
+	// Providers send usage once, in a last chunk, or on every chunk as a running total: keep the latest and report once.
+	var usage *tokenUsage
+	defer func() { usageSinkOf(ctx).addTokens(usage.counts()) }()
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64<<10), maxAnswer)
 	for sc.Scan() {
@@ -552,10 +634,14 @@ func (c *httpLLM) openaiChat(ctx context.Context, p *AIProvider, body map[string
 					Content string `json:"content"`
 				} `json:"delta"`
 			} `json:"choices"`
-			Error *chatError `json:"error"`
+			Error *chatError  `json:"error"`
+			Usage *tokenUsage `json:"usage"`
 		}
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			return "", served, fmt.Errorf("unreadable stream: %w", err)
+		}
+		if chunk.Usage.hasCounts() {
+			usage = chunk.Usage
 		}
 		if chunk.Error != nil {
 			name := chunk.Error.Type
@@ -633,11 +719,14 @@ func (c *httpLLM) ollamaComplete(ctx context.Context, p *AIProvider, model, syst
 		Message struct {
 			Content string `json:"content"`
 		} `json:"message"`
-		Error string `json:"error"`
+		Error           string `json:"error"`
+		PromptEvalCount int64  `json:"prompt_eval_count"`
+		EvalCount       int64  `json:"eval_count"`
 	}
 	if err := c.call(ctx, p, http.MethodPost, "/api/chat", body, &res); err != nil {
 		return nil, err
 	}
+	usageSinkOf(ctx).addTokens(res.PromptEvalCount, res.EvalCount)
 	if res.Error != "" {
 		return nil, &modelError{name: "ollama", msg: excerpt(res.Error, 300)}
 	}

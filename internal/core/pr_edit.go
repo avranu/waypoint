@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // EditPRInput is what wp pr edit changes; nil leaves a field.
@@ -40,6 +42,11 @@ func (s *Service) EditPullRequest(ctx context.Context, actor *Actor, prID int64,
 	}
 	if in.Title == nil && in.Body == nil && in.Base == nil {
 		return invalid("say what to change: a title, a description or a base")
+	}
+	// A coding-agent line in a description makes a pull request an agent's,
+	// one agents may supersede (WP-2278): an agent can't claim another's so.
+	if in.Body != nil && actor.WritesAsAgent() && pr.Agent == "" && codingAgent(*in.Body, "") != "" {
+		return kernel.Forbidden("this pull request isn't recorded as an agent's: leave the agent attribution line out of its description")
 	}
 	base := ""
 	if in.Base != nil {

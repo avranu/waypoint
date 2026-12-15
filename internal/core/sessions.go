@@ -12,8 +12,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"git.jmann.me/claude/waypoint/internal/core/alignment"
 	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/harness"
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // Session states. The stored state is what the last hook said; reading it
@@ -87,7 +89,13 @@ type AgentSession struct {
 	// Cache: its prompt cache and what Waypoint decided about keeping it
 	// warm (WP-192); nil when nothing is known.
 	Cache *SessionCache `json:"cache,omitempty"`
-	URL   string        `json:"url"`
+	// T3ThreadID is the T3 Code thread id (T3CODE_THREAD_ID) hosting this
+	// session, used to push messages via `t3 thread send` (WP-2361).
+	T3ThreadID string `json:"t3_thread_id,omitempty"`
+	// TmuxPane is the standalone tmux pane ("%<digits>") hosting this session
+	// when running inside tmux (WP-2361).
+	TmuxPane string `json:"tmux_pane,omitempty"`
+	URL      string `json:"url"`
 
 	userID    int64
 	projectID sql.NullInt64
@@ -187,6 +195,10 @@ type HookEvent struct {
 	// the session to these tasks, so it is a task session (WP-34). Every
 	// event carries it.
 	Task string `json:"task,omitempty"`
+	// T3ThreadID is T3CODE_THREAD_ID from the hook's environment (WP-2361).
+	T3ThreadID string `json:"t3_thread_id,omitempty"`
+	// TmuxPane is TMUX_PANE ("%<digits>") from the hook's environment (WP-2361).
+	TmuxPane string `json:"tmux_pane,omitempty"`
 	// ContextTokens: Stop and SessionEnd: the context the session's last
 	// model call carried (input, cache reads and writes), from its transcript.
 	ContextTokens int64 `json:"context_tokens,omitempty"`
@@ -221,6 +233,9 @@ type HookEvent struct {
 	// DropsID names one report of Drops (random, at most 64 characters), so
 	// one the client sent again after a lost reply is counted once.
 	DropsID string `json:"drops_id,omitempty"`
+	// Citations carries stateless local file:line verification checks extracted
+	// from the Stop message against the git workspace (WP-2277).
+	Citations []alignment.CitationCheck `json:"citations,omitempty"`
 
 	quiet   bool
 	typed   string
@@ -335,11 +350,43 @@ func (s *Service) SessionForHeader(ctx context.Context, userID int64, cliID, mac
 	return id
 }
 
+// t3ThreadIDRE matches T3 Code thread IDs (UUIDs and delegated thread IDs such
+// as "thread:delegated-task:..."). Must start with an alphanumeric character so
+// it can never be parsed as a CLI option by `t3 thread send`.
+var t3ThreadIDRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9_.:%-]{0,255}$`)
+
+// tmuxPaneRE matches tmux pane ids ("%0", "%42", ...).
+var tmuxPaneRE = lazyre.New(`^%[0-9]{1,10}$`)
+
+// ValidT3ThreadID reports whether s is a valid T3 Code thread identifier.
+func ValidT3ThreadID(s string) bool { return t3ThreadIDRE.MatchString(s) }
+
+// ValidTmuxPane reports whether s is a valid tmux pane identifier ("%<digits>").
+func ValidTmuxPane(s string) bool { return tmuxPaneRE.MatchString(s) }
+
+func cleanT3ThreadID(s string) string {
+	s = strings.TrimSpace(s)
+	if !t3ThreadIDRE.MatchString(s) {
+		return ""
+	}
+	return s
+}
+
+func cleanTmuxPane(s string) string {
+	s = strings.TrimSpace(s)
+	if !tmuxPaneRE.MatchString(s) {
+		return ""
+	}
+	return s
+}
+
 // cliPolledSession reports whether x is any non-Claude coding agent harness
-// (e.g. Antigravity, Codex, OpenCode, Gemini CLI) that does not use
-// Waypoint's tmux prompt-typing runner and instead receives review findings
-// via wp ship's AwaitShipNews or, when unheld, via UserPromptSubmit
-// (marked delivered directly by the hook without AckShipNews; WP-2021, WP-2139).
+// (e.g. Antigravity, Codex, OpenCode, Gemini CLI) that does not use Claude
+// Code's native inbox socket or ~/.claude/sessions/ autopilot restart path.
+// It receives review findings via wp ship's AwaitShipNews while held, via T3
+// thread push (`t3 thread send`) or standalone tmux pane push when unheld and
+// a target is recorded, or via UserPromptSubmit hooks when available
+// (WP-2021, WP-2139, WP-2361).
 func cliPolledSession(x *AgentSession) bool {
 	return x != nil && x.CLI != "" && x.CLI != "claude"
 }
@@ -385,6 +432,12 @@ func (s *Service) EnsureCLISession(ctx context.Context, actor *Actor, cliID, mac
 // a SessionStart hook; WP-2246 tracks attesting the model. Efforts are only
 // recorded, and rejecterModel takes the lowest, so they can't raise rank.
 func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, cliID, machine, cliName, cwd, model, effort string) int64 {
+	return s.EnsureCLISessionWithDelivery(ctx, actor, cliID, machine, cliName, cwd, model, effort, "", "")
+}
+
+// EnsureCLISessionWithDelivery is EnsureCLISessionWithModel plus the session's
+// push delivery targets (X-Waypoint-T3-Thread and X-Waypoint-Tmux-Pane; WP-2361).
+func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor, cliID, machine, cliName, cwd, model, effort, t3Thread, tmuxPane string) int64 {
 	if actor == nil || actor.User == nil || actor.User.ID == 0 || !actor.IsAgent() {
 		return 0
 	}
@@ -411,12 +464,22 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 	if effort == "" && model != "" {
 		effort = strength.Parse(model, "").Effort
 	}
+	t3Thread = cleanT3ThreadID(t3Thread)
+	tmuxPane = cleanTmuxPane(tmuxPane)
+	if t3Thread != "" {
+		// T3 and standalone tmux are mutually exclusive delivery targets.
+		tmuxPane = ""
+	}
 	key := fmt.Sprintf("%d|%s|%s", actor.User.ID, machine, cliID)
 	now := s.now()
 	s.sessCache.mu.Lock()
 	e, ok := s.sessCache.m[key]
 	s.sessCache.mu.Unlock()
-	if ok && e.ensured && now.Before(e.until) && (model == "" || model == e.model || model == e.reqModel) && (effort == "" || effort == e.effort || effort == e.reqEffort) {
+	if ok && e.ensured && now.Before(e.until) &&
+		(model == "" || model == e.model || model == e.reqModel) &&
+		(effort == "" || effort == e.effort || effort == e.reqEffort) &&
+		(t3Thread == "" || t3Thread == e.t3Thread || t3Thread == e.reqT3) &&
+		(tmuxPane == "" || tmuxPane == e.tmuxPane || tmuxPane == e.reqPane) {
 		actor.SessionErr = ""
 		return e.id
 	}
@@ -425,7 +488,7 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 	// existed says the row was there before, so a failure here is not an
 	// insert race SessionForHeader could recover from.
 	var capErr string
-	var recordedModel, recordedEffort string
+	var recordedModel, recordedEffort, recordedT3, recordedPane string
 	var existed bool
 	at := now.UnixMilli()
 	agent := agentLabel(actor, cliName)
@@ -437,10 +500,10 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 				actor.User.ID, SessionIdle, SessionEnded, activeCutoff).Scan(&n)
 			return n, err
 		}
-		var curState, existingCLI, existingModel string
+		var curState, existingCLI, existingModel, existingT3, existingPane string
 		var curEnded sql.NullInt64
 		var curSeen int64
-		if err := t.QueryRowContext(ctx, `SELECT id, state, ended_at, last_seen_at, cli, model FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`, actor.User.ID, machine, cliID).Scan(&id, &curState, &curEnded, &curSeen, &existingCLI, &existingModel); err == nil && id != 0 {
+		if err := t.QueryRowContext(ctx, `SELECT id, state, ended_at, last_seen_at, cli, model, t3_thread_id, tmux_pane FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`, actor.User.ID, machine, cliID).Scan(&id, &curState, &curEnded, &curSeen, &existingCLI, &existingModel, &existingT3, &existingPane); err == nil && id != 0 {
 			existed = true
 			counted := !curEnded.Valid && curState != SessionIdle && curState != SessionEnded && curSeen > activeCutoff
 			if !counted {
@@ -457,8 +520,24 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 				}
 			}
 			recordedModel = existingModel
+			recordedT3 = existingT3
+			recordedPane = existingPane
 			sets := []string{"last_seen_at = max(last_seen_at, ?)", "ended_at = NULL", "state = 'working'"}
 			args := []any{at}
+			if t3Thread != "" && existingT3 == "" {
+				sets = append(sets, "t3_thread_id = ?")
+				args = append(args, t3Thread)
+				recordedT3 = t3Thread
+				if existingPane != "" {
+					sets = append(sets, "tmux_pane = ''")
+					recordedPane = ""
+				}
+			}
+			if tmuxPane != "" && existingPane == "" && recordedT3 == "" {
+				sets = append(sets, "tmux_pane = ?")
+				args = append(args, tmuxPane)
+				recordedPane = tmuxPane
+			}
 			obsModel := false
 			if model != "" && model != existingModel && existingCLI != "" && existingCLI != "claude" {
 				allow := false
@@ -516,13 +595,15 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 			capErr = fmt.Sprintf("CLI session limit reached (%d new sessions in 24h); reuse a session id so pre-PR review can run", maxCLISessionsCreatedPerDay)
 			return nil
 		}
-		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, model, cwd, state, started_at, last_seen_at, kind, started_server, started_wp, via_header)
-			VALUES (?,?,?,?,?,?,?,'working',?,?,?, ?,?, 1)`,
-			actor.User.ID, machine, cliID, cliName, agent, model, cwd, at, at, SessionYours, s.cfg.Version, actor.ClientVersion)
+		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, model, cwd, state, started_at, last_seen_at, kind, started_server, started_wp, via_header, t3_thread_id, tmux_pane)
+			VALUES (?,?,?,?,?,?,?,'working',?,?,?, ?,?, 1, ?, ?)`,
+			actor.User.ID, machine, cliID, cliName, agent, model, cwd, at, at, SessionYours, s.cfg.Version, actor.ClientVersion, t3Thread, tmuxPane)
 		if err != nil {
 			return err
 		}
 		id, _ = res.LastInsertId()
+		recordedT3 = t3Thread
+		recordedPane = tmuxPane
 		src := "cli:" + cliName
 		if model != "" {
 			if err := s.observeValue(ctx, t, id, at, "model", model, src, map[string]string{}); err != nil {
@@ -539,6 +620,7 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 		t.emit(sessionEvent(EvSessionStarted, &AgentSession{
 			ID: id, userID: actor.User.ID, Machine: machine, CLIID: cliID, CLI: cliName,
 			Agent: agent, Model: model, Cwd: cwd, State: SessionWorking, Kind: SessionYours,
+			T3ThreadID: t3Thread, TmuxPane: tmuxPane,
 		}, nil))
 		return nil
 	})
@@ -570,9 +652,87 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 	if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
 		s.sessCache.m = map[string]sessionCacheEntry{}
 	}
-	s.sessCache.m[key] = sessionCacheEntry{id: id, model: recordedModel, effort: recordedEffort, reqModel: model, reqEffort: effort, until: now.Add(5 * time.Minute), ensured: true}
+	s.sessCache.m[key] = sessionCacheEntry{id: id, model: recordedModel, effort: recordedEffort, reqModel: model, reqEffort: effort, t3Thread: recordedT3, tmuxPane: recordedPane, reqT3: t3Thread, reqPane: tmuxPane, until: now.Add(5 * time.Minute), ensured: true}
 	s.sessCache.mu.Unlock()
 	return id
+}
+
+// RecordSessionDelivery records X-Waypoint-T3-Thread and X-Waypoint-Tmux-Pane
+// headers on an already-registered session (e.g. a Claude session hosted in T3
+// or a non-Claude session on a read/ship-news call; WP-2361). Cached via
+// sessCache so repeated identical headers incur no DB write.
+func (s *Service) RecordSessionDelivery(ctx context.Context, actor *Actor, sessionID int64, cliID, machine, t3Thread, tmuxPane string) {
+	if actor == nil || actor.User == nil || actor.User.ID == 0 || sessionID == 0 {
+		return
+	}
+	t3Thread = cleanT3ThreadID(t3Thread)
+	tmuxPane = cleanTmuxPane(tmuxPane)
+	if t3Thread != "" {
+		tmuxPane = ""
+	}
+	if t3Thread == "" && tmuxPane == "" {
+		return
+	}
+	key := fmt.Sprintf("%d|%s|%s", actor.User.ID, strings.TrimSpace(machine), strings.TrimSpace(cliID))
+	now := s.now()
+	s.sessCache.mu.Lock()
+	e, ok := s.sessCache.m[key]
+	s.sessCache.mu.Unlock()
+	if ok && e.id == sessionID && now.Before(e.until) &&
+		(t3Thread == "" || t3Thread == e.t3Thread || t3Thread == e.reqT3) &&
+		(tmuxPane == "" || tmuxPane == e.tmuxPane || tmuxPane == e.reqPane) {
+		return
+	}
+	var recT3, recPane string
+	err := s.write(ctx, actor, func(t *tx) error {
+		var curT3, curPane string
+		if err := t.QueryRowContext(ctx, `SELECT t3_thread_id, tmux_pane FROM agent_sessions WHERE id = ? AND user_id = ?`, sessionID, actor.User.ID).Scan(&curT3, &curPane); err != nil {
+			return err
+		}
+		recT3, recPane = curT3, curPane
+		var sets []string
+		var args []any
+		if t3Thread != "" && curT3 == "" {
+			sets, args = append(sets, "t3_thread_id = ?"), append(args, t3Thread)
+			recT3 = t3Thread
+			if curPane != "" {
+				sets = append(sets, "tmux_pane = ''")
+				recPane = ""
+			}
+		}
+		if tmuxPane != "" && curPane == "" && recT3 == "" {
+			sets, args = append(sets, "tmux_pane = ?"), append(args, tmuxPane)
+			recPane = tmuxPane
+		}
+		if len(sets) == 0 {
+			return nil
+		}
+		// #nosec G202 -- fixed column assignments; values are bound
+		_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET `+strings.Join(sets, ", ")+` WHERE id = ? AND user_id = ?`, append(args, sessionID, actor.User.ID)...)
+		return err
+	})
+	if err != nil {
+		return
+	}
+	s.sessCache.mu.Lock()
+	if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
+		s.sessCache.m = map[string]sessionCacheEntry{}
+	}
+	if cur, exists := s.sessCache.m[key]; exists && cur.id == sessionID {
+		cur.t3Thread = recT3
+		cur.tmuxPane = recPane
+		if t3Thread != "" {
+			cur.reqT3 = t3Thread
+		}
+		if tmuxPane != "" {
+			cur.reqPane = tmuxPane
+		}
+		cur.until = now.Add(5 * time.Minute)
+		s.sessCache.m[key] = cur
+	} else {
+		s.sessCache.m[key] = sessionCacheEntry{id: sessionID, t3Thread: recT3, tmuxPane: recPane, reqT3: t3Thread, reqPane: tmuxPane, until: now.Add(5 * time.Minute)}
+	}
+	s.sessCache.mu.Unlock()
 }
 
 type sessionCache struct {
@@ -595,6 +755,10 @@ type sessionCacheEntry struct {
 	// (non-downgrade) request is not retried against the DB on every call.
 	reqModel  string
 	reqEffort string
+	t3Thread  string
+	tmuxPane  string
+	reqT3     string
+	reqPane   string
 	until     time.Time
 	// ensured: EnsureCLISession registered or revived the row under the
 	// active cap. A lookup-only entry from SessionForHeader may name an idle
@@ -604,7 +768,7 @@ type sessionCacheEntry struct {
 
 const sessionCols = `s.id, s.user_id, s.machine, s.cli_id, s.cli, s.agent, s.model, s.cwd, s.repo, s.branch, s.worktree, s.project_id, s.issue_id,
 	s.title, s.state, s.wait_reason, s.last_prompt, s.last_update, s.input_tokens, s.output_tokens, s.started_at, s.last_seen_at, s.ended_at,
-	s.pending, s.finished_at, s.kind, s.task_keys, s.context_tokens, s.cache_ttl, s.warm_state, s.warm_note, s.warm_pings, s.warm_at`
+	s.pending, s.finished_at, s.kind, s.task_keys, s.context_tokens, s.cache_ttl, s.warm_state, s.warm_note, s.warm_pings, s.warm_at, s.t3_thread_id, s.tmux_pane`
 
 func scanSession(sc interface{ Scan(...any) error }, nowMS int64) (*AgentSession, error) {
 	var x AgentSession
@@ -615,7 +779,7 @@ func scanSession(sc interface{ Scan(...any) error }, nowMS int64) (*AgentSession
 	var c SessionCache
 	if err := sc.Scan(&x.ID, &x.userID, &x.Machine, &x.CLIID, &x.CLI, &x.Agent, &x.Model, &x.Cwd, &x.Repo, &x.Branch, &wt, &x.projectID, &x.issueID,
 		&x.Title, &x.stored, &x.WaitReason, &x.LastPrompt, &x.LastUpdate, &x.InputTokens, &x.OutputTokens, &started, &seen, &ended,
-		&x.Pending, &finished, &x.Kind, &taskKeys, &x.ContextTokens, &c.TTL, &c.Decision, &c.Note, &c.Pings, &warmAt); err != nil {
+		&x.Pending, &finished, &x.Kind, &taskKeys, &x.ContextTokens, &c.TTL, &c.Decision, &c.Note, &c.Pings, &warmAt, &x.T3ThreadID, &x.TmuxPane); err != nil {
 		return nil, err
 	}
 	if c.TTL != "" || c.Decision != "" {
@@ -1451,9 +1615,14 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		if tasks := splitTaskKeys(ev.Task); len(tasks) > 0 {
 			kind, keys = SessionTask, strings.Join(tasks, ",")
 		}
-		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, started_at, last_seen_at, kind, task_keys, started_server, started_wp)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-			actor.ID(), machine, ev.SessionID, cmp(ev.CLI, "claude"), agentLabel(actor, ev.CLI), at, at, kind, keys, s.cfg.Version, actor.ClientVersion)
+		initT3 := cleanT3ThreadID(ev.T3ThreadID)
+		initPane := cleanTmuxPane(ev.TmuxPane)
+		if initT3 != "" {
+			initPane = ""
+		}
+		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, started_at, last_seen_at, kind, task_keys, started_server, started_wp, spawned_by, t3_thread_id, tmux_pane)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			actor.ID(), machine, ev.SessionID, cmp(ev.CLI, "claude"), agentLabel(actor, ev.CLI), at, at, kind, keys, s.cfg.Version, actor.ClientVersion, strings.TrimSpace(ev.SpawnedBy), initT3, initPane)
 		if err != nil {
 			return nil, false, err
 		}
@@ -1465,6 +1634,56 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		return nil, false, err
 	}
 	sets, args := []string{"last_seen_at = max(last_seen_at, ?)"}, []any{at}
+	if sp := strings.TrimSpace(ev.SpawnedBy); sp != "" {
+		sets, args = append(sets, "spawned_by = CASE WHEN spawned_by = '' THEN ? ELSE spawned_by END"), append(args, sp)
+	}
+	tid := cleanT3ThreadID(ev.T3ThreadID)
+	pane := cleanTmuxPane(ev.TmuxPane)
+	if tid != "" {
+		pane = ""
+	}
+	if ev.Event == "SessionStart" {
+		// SessionStart is authoritative when a session starts or resumes in a
+		// new host (T3 thread vs standalone tmux): switch cleanly and clear
+		// the stale target so delivery never routes to an old host (WP-2361).
+		if tid != "" {
+			if tid != x.T3ThreadID {
+				sets, args = append(sets, "t3_thread_id = ?"), append(args, tid)
+				x.T3ThreadID = tid
+			}
+			if x.TmuxPane != "" {
+				sets = append(sets, "tmux_pane = ''")
+				x.TmuxPane = ""
+			}
+		} else if pane != "" {
+			if pane != x.TmuxPane {
+				sets, args = append(sets, "tmux_pane = ?"), append(args, pane)
+				x.TmuxPane = pane
+			}
+			if x.T3ThreadID != "" {
+				sets = append(sets, "t3_thread_id = ''")
+				x.T3ThreadID = ""
+			}
+		} else if !created && at >= x.LastSeenAt.UnixMilli() && (x.T3ThreadID != "" || x.TmuxPane != "") {
+			// Started or resumed outside T3 and tmux: no host to push to any
+			// more. An older SessionStart replayed late from an outbox says
+			// nothing about where the session runs now, so it clears nothing.
+			sets = append(sets, "t3_thread_id = ''", "tmux_pane = ''")
+			x.T3ThreadID, x.TmuxPane = "", ""
+		}
+	} else {
+		if tid != "" && x.T3ThreadID == "" {
+			sets, args = append(sets, "t3_thread_id = ?"), append(args, tid)
+			x.T3ThreadID = tid
+			if x.TmuxPane != "" {
+				sets = append(sets, "tmux_pane = ''")
+				x.TmuxPane = ""
+			}
+		} else if pane != "" && x.TmuxPane == "" && x.T3ThreadID == "" {
+			sets, args = append(sets, "tmux_pane = ?"), append(args, pane)
+			x.TmuxPane = pane
+		}
+	}
 	if ev.Cwd != "" && ev.Cwd != x.Cwd {
 		sets, args = append(sets, "cwd = ?"), append(args, ev.Cwd)
 		x.Cwd = ev.Cwd
@@ -1652,16 +1871,22 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		return err
 	}
 	var err error
+	var typedStepID int64
 	switch ev.Event {
 	case "SessionStart":
 		ev.quiet, err = s.warmSessionStart(ctx, t, x, ev, at)
 	case "UserPromptSubmit":
-		if ev.typed, err = s.recogniseTyped(ctx, t, x.ID, ev); err == nil {
+		if ev.typed, typedStepID, err = s.recogniseTypedWithStep(ctx, t, x.ID, ev); err == nil {
 			ev.quiet, err = s.warmQuietPrompt(ctx, t, x, ev)
 		}
 	}
 	if err != nil || ev.quiet {
 		return err
+	}
+	if ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" {
+		if err := s.bindSessionToStepTx(ctx, t, x, typedStepID, s.nowMS()); err != nil {
+			return err
+		}
 	}
 	switch ev.Event {
 	case "SessionStart", "UserPromptSubmit":
@@ -1712,7 +1937,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 			}
 			return s.warmKept(ctx, t, x, at)
 		}
-		if err := s.warmPromptStarted(ctx, t, x, ev, at); err != nil {
+		if err := s.warmPromptStarted(ctx, t, actor, x, ev, at); err != nil {
 			return err
 		}
 		sets, args := []string{}, []any{}
@@ -1804,7 +2029,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		if err := s.recordWorkState(ctx, t, x, ev, at); err != nil {
 			return err
 		}
-		sets, args := []string{}, []any{}
+		sets, args := []string{"active_human_prompt_id = NULL"}, []any{}
 		if m := strings.TrimSpace(ev.LastMessage); m != "" && !ev.quiet {
 			sets, args = append(sets, "last_update = ?"), append(args, excerpt(m, 2000))
 		}
@@ -1814,11 +2039,9 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		if ev.ContextTokens > 0 {
 			sets, args = append(sets, "context_tokens = ?"), append(args, ev.ContextTokens)
 		}
-		if len(sets) > 0 {
-			// #nosec G202 -- fixed column assignments; values are bound
-			if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET `+strings.Join(sets, ", ")+` WHERE id = ?`, append(args, x.ID)...); err != nil {
-				return err
-			}
+		// #nosec G202 -- fixed column assignments; values are bound
+		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET `+strings.Join(sets, ", ")+` WHERE id = ?`, append(args, x.ID)...); err != nil {
+			return err
 		}
 		if ev.quiet {
 			return setState(SessionIdle, "")
@@ -1854,6 +2077,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 				return err
 			}
 		}
+		s.emitAlignmentEval(t, x, ev)
 		return setState(SessionIdle, "")
 	case "SubagentStart", "SubagentStop":
 		if err := s.sessionTimeline(ctx, t, x.ID, at, "subagent", "", 0, "", "", strings.ToLower(strings.TrimPrefix(ev.Event, "Subagent"))+" "+ev.AgentType, x.projectID,
@@ -1876,7 +2100,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 				return err
 			}
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET state = 'ended', wait_reason = '', ended_at = ? WHERE id = ?`, at, x.ID); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET state = 'ended', wait_reason = '', ended_at = ?, active_human_prompt_id = NULL WHERE id = ?`, at, x.ID); err != nil {
 			return err
 		}
 		if err := s.sessionTimeline(ctx, t, x.ID, at, "ended", "", 0, "", "", ev.EndReason, x.projectID, nil); err != nil {
@@ -1919,6 +2143,13 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		if starting == 0 {
 			if err := s.stopStep(ctx, t, x.ID, reason, why); err != nil {
 				s.log.WarnContext(ctx, "autopilot at session end", "session", x.ID, "err", err)
+			}
+		}
+		if ev.EndReason != "clear" {
+			// A started autopilot dispatch whose session just ended releases its active_issue lock immediately.
+			if _, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL
+				WHERE active_issue IS NOT NULL AND state = ? AND next_session = ?`, StepStarted, x.ID); err != nil {
+				s.log.WarnContext(ctx, "clear active dispatch at session end", "session", x.ID, "err", err)
 			}
 		}
 		t.emit(sessionEvent(EvSessionEnded, x, map[string]any{"reason": ev.EndReason}))

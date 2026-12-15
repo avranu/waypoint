@@ -106,6 +106,8 @@ func open(ctx context.Context, log *slog.Logger, logs *core.LogRing) (*core.Serv
 		},
 		MeaningURL:   env("WAYPOINT_AI_MEANING_URL", ""),
 		MeaningToken: os.Getenv("WAYPOINT_AI_MEANING_TOKEN"),
+		DecideURL:    env("WAYPOINT_DECIDE_URL", ""),
+		DecideToken:  os.Getenv("WAYPOINT_DECIDE_TOKEN"),
 	}, log)
 	return svc, d, nil
 }

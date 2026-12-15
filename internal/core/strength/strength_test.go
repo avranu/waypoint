@@ -152,3 +152,24 @@ func TestProviderLineageAndEdgeNames(t *testing.T) {
 		t.Errorf("minimal gpt rejecting opus-high: %s", v)
 	}
 }
+
+func TestSplitEffort(t *testing.T) {
+	for _, c := range []struct {
+		in         string
+		wantBase   string
+		wantEffort string
+	}{
+		{"gemini-4-neon", "gemini-4-neon", ""},
+		{"gemini-4-neon-high", "gemini-4-neon", "high"},
+		{"Gemini-4-Neon-LOW", "gemini-4-neon", "low"},
+		{"cursor/grok-4.7-high-fast", "cursor/grok-4.7", "high"},
+		{"claude-opus-5-5-high[1m]", "claude-opus-5-5", "high"},
+		{"gpt-5.1-codex-max", "gpt-5.1-codex-max", ""},
+		{"gpt-5.2-codex-xhigh", "gpt-5.2-codex", "xhigh"},
+	} {
+		gotBase, gotEff := SplitEffort(c.in)
+		if gotBase != c.wantBase || gotEff != c.wantEffort {
+			t.Errorf("SplitEffort(%q) = (%q, %q), want (%q, %q)", c.in, gotBase, gotEff, c.wantBase, c.wantEffort)
+		}
+	}
+}

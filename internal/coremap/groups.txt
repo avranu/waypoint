@@ -130,7 +130,7 @@ nitpicks: nitpicks.go nitpicks_*.go
 round: round.go round_*.go
 ship: ship.go ship_*.go
 refusals: refusals.go refusals_*.go
-structured: structured.go
+structured: structured.go structured_arbiter.go
 put: put.go put_*.go
 verify: verify.go verify_*.go
 rewrites: rewrites.go rewrites_*.go
@@ -157,3 +157,4 @@ dashboard: dashboard.go dashboard_*.go
 catch: catch.go catch_*.go
 autopush: autopush.go autopush_*.go
 pipeline: pipeline.go pipeline_*.go
+alignment: alignment_*.go

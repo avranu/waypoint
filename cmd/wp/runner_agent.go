@@ -284,11 +284,13 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	if err != nil {
 		return p.agentError(ctx, run, "can't get the repository: %v", err)
 	}
+	clock.noteOutput()
 	env := p.gitProtocolEnv()
 	baseSHA, err := p.resolveBase(ctx, bare, in.Base, env)
 	if err != nil {
 		return p.agentError(ctx, run, "%v", err)
 	}
+	clock.noteOutput()
 	if err := os.MkdirAll(filepath.Join(p.cacheDir(), "work"), 0o750); err != nil {
 		return failed("%v", err)
 	}
@@ -318,6 +320,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	if _, err := p.git(ctx, bare, "worktree", "add", "--detach", "--quiet", work, baseSHA); err != nil {
 		return p.agentError(ctx, run, "%v", err)
 	}
+	clock.noteOutput()
 	if in.Branch != "" {
 		if _, err := p.git(ctx, work, "checkout", "--quiet", "-B", in.Branch); err != nil {
 			return p.agentError(ctx, run, "%v", err)
@@ -442,13 +445,16 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	var stdout bytes.Buffer
 	var stderrTail tailBuffer
 	if drv.isStream {
-		lw := &lineWriter{fn: func(l []byte) { drv.line(l, run.out) }}
+		lw := &lineWriter{
+			fn:         func(l []byte) { drv.line(l, run.out) },
+			onActivity: clock.noteOutput,
+		}
 		cmd.Stdout = lw
 		defer lw.flush()
 	} else {
 		cmd.Stdout = &stdout
 	}
-	cmd.Stderr = &teeWriter{a: run.out, b: &stderrTail}
+	cmd.Stderr = clock.activityWriter(&teeWriter{a: run.out, b: &stderrTail})
 	var errLines *lineWriter
 	if drv.errLine != nil {
 		errLines = &lineWriter{fn: func(l []byte) {
@@ -458,7 +464,9 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		}}
 		cmd.Stderr = io.MultiWriter(cmd.Stderr, errLines)
 	}
+	clock.attach(work, drv.isStream, drv.calls)
 	runErr := runIsolatedProc(runCtx, cmd)
+	clock.detach()
 	if lw, ok := cmd.Stdout.(*lineWriter); ok {
 		lw.flush()
 	}
@@ -467,7 +475,11 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	}
 	switch {
 	case errors.Is(ctx.Err(), context.DeadlineExceeded):
-		timedOut := outcome{State: "failed", Error: fmt.Sprintf("The %s timed out after %s and was stopped.", bin, clock.timedOutAfter())}
+		errMsg := fmt.Sprintf("The %s timed out after %s and was stopped.", bin, clock.timedOutAfter())
+		if errors.Is(context.Cause(ctx), errJobHung) {
+			errMsg = fmt.Sprintf("The %s timed out after appearing hung (%s) and was stopped.", bin, clock.hungReason())
+		}
+		timedOut := outcome{State: "failed", Error: errMsg}
 		if spent := drv.calls.spent(); spent != "" {
 			fmt.Fprintf(run.out, "\n%s\n", spent)
 			timedOut.Error += " " + spent
@@ -520,7 +532,7 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		// with the runner's environment (audit #1748.1).
 		var chk *prePushCheck
 		if in.perm() == "edit_run" && !in.Confine && in.Patch == "" {
-			chk = &prePushCheck{env: cmd.Env, fix: p.prePushFix(run, in, path, work, cmd.Env)}
+			chk = &prePushCheck{env: cmd.Env, fix: p.prePushFix(run, in, path, work, cmd.Env, clock)}
 		}
 		return p.deliver(ctx, run, in, bare, work, env, baseSHA, result, &pushed, chk)
 	}
@@ -622,10 +634,10 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 		}
 		var mc mergeCheck
 		if len(bad) > 0 {
-			bad = p.notOnBase(ctx, bare, work, env, "", bad)
+			bad = p.notOnBase(ctx, bare, work, env, baseSHA, "", bad)
 		}
 		if len(bad) > 0 && in.Target != "" {
-			bad = p.notOnBase(ctx, bare, work, env, in.Target, bad)
+			bad = p.notOnBase(ctx, bare, work, env, baseSHA, in.Target, bad)
 		}
 		if len(bad) > 0 && in.Target != "" {
 			mc = p.notMerged(ctx, bare, work, env, baseSHA, in.Target, bad)
@@ -1038,13 +1050,37 @@ func (p *runnerProc) execPatch(ctx context.Context, run *jobRun, in agentJob) ou
 	return outcome{State: "done", Result: map[string]any{"base": baseSHA, "commits": []string{sha}, "commit": sha, "branch": in.Branch, "pushed": true, "answer": ""}}
 }
 
+// targetCommit is the commit of base (the default branch when "") that HEAD
+// holds: the one a round took when it merged base into the branch from from
+// (where the job started), which is no longer base's tip if base moved on
+// since. A round that took nothing of base is judged against its tip.
+func (p *runnerProc) targetCommit(ctx context.Context, bare, work string, env []string, from, base string) (string, error) {
+	tip, err := p.resolveBase(ctx, bare, base, env)
+	if err != nil {
+		return "", err
+	}
+	taken, err := p.git(ctx, work, "merge-base", "HEAD", tip)
+	if err != nil {
+		return tip, nil
+	}
+	taken = strings.TrimSpace(taken)
+	if taken == "" {
+		return tip, nil
+	}
+	if _, err := p.git(ctx, work, "merge-base", "--is-ancestor", taken, from); err == nil {
+		return tip, nil
+	}
+	return taken, nil
+}
+
 // notOnBase is the files that differ from base (the default branch when
 // ""): a file the same as it there is the base's own, which merging it into
 // the branch brought in, not the agent's change. A pull request into a
-// release branch merges that branch, not the default one (WP-750). If the
-// base can't be told, every file stays.
-func (p *runnerProc) notOnBase(ctx context.Context, bare, work string, env []string, base string, files []string) []string {
-	main, err := p.resolveBase(ctx, bare, base, env)
+// release branch merges that branch, not the default one (WP-750). When the
+// round merged base and base has moved on since, the files are judged against
+// what it merged (WP-2082). If the base can't be told, every file stays.
+func (p *runnerProc) notOnBase(ctx context.Context, bare, work string, env []string, from, base string, files []string) []string {
+	main, err := p.targetCommit(ctx, bare, work, env, from, base)
 	if err != nil {
 		return files
 	}
@@ -1076,7 +1112,7 @@ type mergeCheck struct {
 // added or moved), or edited further. If the merge can't be made, every file
 // stays.
 func (p *runnerProc) notMerged(ctx context.Context, bare, work string, env []string, from, target string, files []string) mergeCheck {
-	main, err := p.resolveBase(ctx, bare, target, env)
+	main, err := p.targetCommit(ctx, bare, work, env, from, target)
 	if err != nil {
 		return mergeCheck{keep: files}
 	}
@@ -1115,7 +1151,7 @@ func (p *runnerProc) notMerged(ctx context.Context, bare, work string, env []str
 // a change git merged on its own set back. That drop is the agent's work,
 // held as any other. Nothing when the round didn't merge target.
 func (p *runnerProc) mergeDropped(ctx context.Context, bare, work string, env []string, from, target string, protect, files []string) mergeCheck {
-	main, err := p.resolveBase(ctx, bare, target, env)
+	main, err := p.targetCommit(ctx, bare, work, env, from, target)
 	if err != nil {
 		return mergeCheck{}
 	}
@@ -1150,38 +1186,42 @@ type held struct{ commits, files []string }
 // Without a conflict the round's other changes go as one commit with those
 // files as the merge or the branch had them (the returned held), and the
 // patch is from there to what the agent made: a round that merged its target
-// pushes the target's side of them, so the patch holds only the agent's own.
-// A conflict settled otherwise than by keeping both sides can't be split from
-// the merge it settles, so nothing is pushed and the patch is the round's
-// whole change from where it started (the returned held is nil). ok is false
-// when the change can't be held: too large, or git failed.
+// pushes the target's side of them, so the patch holds only the agent's own,
+// and the commit keeps the merge's parents, the job's start and what it took
+// of the target (WP-2082). A conflict settled otherwise than by keeping both
+// sides can't be split from the merge it settles, so nothing is pushed and
+// the patch is the round's whole change from where it started (the returned
+// held is nil). ok is false when the change can't be held: too large, or git
+// failed; result then carries nothing of what was held.
 func (p *runnerProc) holdProtected(ctx context.Context, work string, in agentJob, baseSHA string, bad []string, mc mergeCheck, result map[string]any) (*held, bool) {
 	if len(mc.conflicted) > 0 {
-		patch, err := p.gitRaw(ctx, work, nil, nil, "diff", "--binary", "--no-renames", baseSHA, "HEAD")
+		patch, err := p.gitRaw(ctx, work, nil, nil, "-c", "core.quotepath=off", "diff", "--binary", "--no-renames", baseSHA, "HEAD")
 		if err != nil || len(patch) > heldPatchMax || patch == "" {
 			return nil, false
 		}
 		result["held_patch"], result["held_files"], result["held_all"] = patch, bad, true
 		if mc.tree != "" {
-			margs := append([]string{"--literal-pathspecs", "diff", "--no-renames", mc.tree, "HEAD", "--"}, mc.conflicted...)
+			margs := append([]string{"-c", "core.quotepath=off", "--literal-pathspecs", "diff", "--no-renames", mc.tree, "HEAD", "--"}, mc.conflicted...)
 			if m, err := p.gitRaw(ctx, work, nil, nil, margs...); err == nil && m != "" {
 				result["held_merge"] = capDiff(m, heldPatchMax)
 			}
 		}
 		return nil, true
 	}
-	src := baseSHA
+	src, merged := baseSHA, ""
 	if mc.tree != "" {
 		if _, err := p.git(ctx, work, "merge-base", "--is-ancestor", mc.main, "HEAD"); err == nil {
 			src = mc.tree
+			if _, err := p.git(ctx, work, "merge-base", "--is-ancestor", mc.main, baseSHA); err != nil {
+				merged = mc.main
+			}
 		}
 	}
-	args := append([]string{"--literal-pathspecs", "diff", "--binary", "--no-renames", src, "HEAD", "--"}, bad...)
+	args := append([]string{"-c", "core.quotepath=off", "--literal-pathspecs", "diff", "--binary", "--no-renames", src, "HEAD", "--"}, bad...)
 	patch, err := p.gitRaw(ctx, work, nil, nil, args...)
 	if err != nil || len(patch) > heldPatchMax || patch == "" {
 		return nil, false
 	}
-	result["held_patch"], result["held_files"] = patch, bad
 	if _, err := p.git(ctx, work, "reset", "--soft", baseSHA); err != nil {
 		return nil, false
 	}
@@ -1198,26 +1238,43 @@ func (p *runnerProc) holdProtected(ctx context.Context, work string, in agentJob
 		_ = os.Remove(filepath.Join(work, f))
 	}
 	h := &held{commits: []string{}, files: []string{}}
+	var diff string
+	if _, err := p.git(ctx, work, "diff", "--cached", "--quiet"); err != nil || merged != "" {
+		msg := strings.TrimSpace(in.CommitMessage)
+		if msg == "" {
+			msg = "Agent changes"
+		}
+		if merged != "" {
+			// A merge keeps what it took of the target as a parent, so the
+			// branch still descends from it.
+			tree, err := p.git(ctx, work, "write-tree")
+			if err != nil {
+				return nil, false
+			}
+			args := append(p.gitIdentity(ctx, work), "commit-tree", strings.TrimSpace(tree), "-p", baseSHA, "-p", merged, "-F", "-")
+			sha, err := p.gitIn(ctx, work, []byte(msg), nil, args...)
+			if err != nil {
+				return nil, false
+			}
+			if _, err := p.git(ctx, work, "reset", "--soft", strings.TrimSpace(sha)); err != nil {
+				return nil, false
+			}
+		} else if _, err := p.commit(ctx, work, msg, true); err != nil {
+			return nil, false
+		}
+		revs, err := p.git(ctx, work, "rev-list", "--reverse", baseSHA+"..HEAD")
+		if err != nil {
+			return nil, false
+		}
+		h.commits = strings.Fields(revs)
+		if h.files, err = p.gitPaths(ctx, work, "diff", "--name-only", "--no-renames", baseSHA+"..HEAD"); err != nil {
+			return nil, false
+		}
+		diff, _ = p.git(ctx, work, "diff", baseSHA+"..HEAD")
+	}
+	result["held_patch"], result["held_files"] = patch, bad
 	delete(result, "diff")
-	if _, err := p.git(ctx, work, "diff", "--cached", "--quiet"); err == nil {
-		return h, true
-	}
-	msg := strings.TrimSpace(in.CommitMessage)
-	if msg == "" {
-		msg = "Agent changes"
-	}
-	if _, err := p.commit(ctx, work, msg, true); err != nil {
-		return nil, false
-	}
-	revs, err := p.git(ctx, work, "rev-list", "--reverse", baseSHA+"..HEAD")
-	if err != nil {
-		return nil, false
-	}
-	h.commits = strings.Fields(revs)
-	if h.files, err = p.gitPaths(ctx, work, "diff", "--name-only", "--no-renames", baseSHA+"..HEAD"); err != nil {
-		return nil, false
-	}
-	if diff, err := p.git(ctx, work, "diff", baseSHA+"..HEAD"); err == nil {
+	if diff != "" {
 		result["diff"] = capDiff(diff, maxResultDiff)
 	}
 	return h, true
@@ -1362,13 +1419,17 @@ func (p *runnerProc) cliInfo(name string) *runnerCLI {
 
 // lineWriter calls fn for each line written; lines past 4 MB are cut.
 type lineWriter struct {
-	buf []byte
-	fn  func([]byte)
-	cut bool
+	buf        []byte
+	fn         func([]byte)
+	onActivity func()
+	cut        bool
 }
 
 func (w *lineWriter) Write(b []byte) (int, error) {
 	n := len(b)
+	if w.onActivity != nil && len(bytes.TrimSpace(b)) > 0 {
+		w.onActivity()
+	}
 	for len(b) > 0 {
 		i := bytes.IndexByte(b, '\n')
 		if i < 0 {

@@ -901,7 +901,10 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 // posting live messages.
 func TestPostToSessionCancelsEndedRoundReviewNews(t *testing.T) {
 	a, _, round := shipNewsEnv(t)
-	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', state = 'idle' WHERE id = ?`, a.session); err != nil {
+	if _, err := a.s.db.W.Exec(`UPDATE runners SET features = '["autopilot","autopilot_review","t3_message","tmux_message"]' WHERE name = 'box'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', t3_thread_id = 'thr-test', state = 'idle' WHERE id = ?`, a.session); err != nil {
 		t.Fatal(err)
 	}
 	reviewKey := "review:" + itoa64(round)
@@ -928,7 +931,10 @@ func TestPostToSessionCancelsEndedRoundReviewNews(t *testing.T) {
 	// A live round's review: message alongside another ended round's message:
 	// the ended one is cancelled, and only the live one is posted.
 	a2, _, liveRound := shipNewsEnv(t)
-	if _, err := a2.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', state = 'idle' WHERE id = ?`, a2.session); err != nil {
+	if _, err := a2.s.db.W.Exec(`UPDATE runners SET features = '["autopilot","autopilot_review","t3_message","tmux_message"]' WHERE name = 'box'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a2.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', t3_thread_id = 'thr-test', state = 'idle' WHERE id = ?`, a2.session); err != nil {
 		t.Fatal(err)
 	}
 	missingKey := "review:999999"
@@ -1070,7 +1076,10 @@ func TestCheckAuditRound(t *testing.T) {
 // it is left as it is (audit 2746.8, 2746.10).
 func TestPostToSessionCancelsOnlyActiveRoundNews(t *testing.T) {
 	a, _, round := shipNewsEnv(t)
-	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', state = 'idle' WHERE id = ?`, a.session); err != nil {
+	if _, err := a.s.db.W.Exec(`UPDATE runners SET features = '["autopilot","autopilot_review","t3_message","tmux_message"]' WHERE name = 'box'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', t3_thread_id = 'thr-test', state = 'idle' WHERE id = ?`, a.session); err != nil {
 		t.Fatal(err)
 	}
 	passiveKey := "review:" + itoa64(round)
@@ -1211,7 +1220,10 @@ func TestRoundNewsEndedOutcomes(t *testing.T) {
 // (audit 2746.5, 2746.9).
 func TestPostToSessionDoneRoundNews(t *testing.T) {
 	a, _, round := shipNewsEnv(t)
-	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', state = 'idle' WHERE id = ?`, a.session); err != nil {
+	if _, err := a.s.db.W.Exec(`UPDATE runners SET features = '["autopilot","autopilot_review","t3_message","tmux_message"]' WHERE name = 'box'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', t3_thread_id = 'thr-test', state = 'idle' WHERE id = ?`, a.session); err != nil {
 		t.Fatal(err)
 	}
 	reviewKey := "review:" + itoa64(round)
@@ -1248,7 +1260,10 @@ func TestPostToSessionDoneRoundNews(t *testing.T) {
 // roundNewsEnded's decision lookup, which the message query doesn't touch.
 func TestPostToSessionHoldsRoundNewsOnReadError(t *testing.T) {
 	a, _, round := shipNewsEnv(t)
-	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', state = 'idle' WHERE id = ?`, a.session); err != nil {
+	if _, err := a.s.db.W.Exec(`UPDATE runners SET features = '["autopilot","autopilot_review","t3_message","tmux_message"]' WHERE name = 'box'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', t3_thread_id = 'thr-test', state = 'idle' WHERE id = ?`, a.session); err != nil {
 		t.Fatal(err)
 	}
 	checkKey := a.queueNews(t, "check:", round, "re-mark before ship")

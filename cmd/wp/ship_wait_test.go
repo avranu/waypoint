@@ -419,7 +419,8 @@ func TestShipWorkContinuesWithTheReopenedPullRequest(t *testing.T) {
 }
 
 // A held answer with a notice to act on: shipWork doesn't wait, and prints
-// the notice and the held answer at once.
+// the notice with heldForNotice in place of the held answer's wait wording
+// (WP-2361).
 func TestShipWorkDoesNotWaitWithANoticeToActOn(t *testing.T) {
 	c, out, calls := waitEnv(t, waitingAnswer())
 	yes := true
@@ -427,7 +428,7 @@ func TestShipWorkDoesNotWaitWithANoticeToActOn(t *testing.T) {
 	if _, err := shipWorkHeld(t, c, held); err != nil {
 		t.Fatal(err)
 	}
-	if s := out.String(); calls.Load() != 0 || !strings.Contains(s, "HELD-TEXT") || !strings.Contains(s, "Notice: act on this") || strings.Contains(s, "waiting for") {
+	if s := out.String(); calls.Load() != 0 || strings.Contains(s, "HELD-TEXT") || strings.Contains(s, "end your turn") || !strings.Contains(s, heldForNotice) || !strings.Contains(s, "Notice: act on this") || strings.Contains(s, "waiting for") {
 		t.Errorf("output after %d calls:\n%s", calls.Load(), s)
 	}
 }

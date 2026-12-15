@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -182,6 +183,14 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if ierr == nil {
 			if msg := s.checkStructuredShipGate(ctx, iss.ID, iss.Key); msg != "" {
 				return nil, invalid("%s", msg)
+			}
+			if s.structuredRequiresShipReview(ctx, iss.ID) && !isDirectPerson(actor) {
+				if in.Review == ShipSkip {
+					return nil, invalid("Cannot skip adversarial review on %s: its structured workflow fell back to full pre-PR review; run `wp ship --review`", iss.Key)
+				}
+				if in.Review == "" || in.Review == ShipAuto || in.Review == ShipPR {
+					in.Review = ShipReview
+				}
 			}
 			if !seenShipIssue[iss.ID] {
 				seenShipIssue[iss.ID] = true
@@ -367,7 +376,11 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			}
 		}
 		if fp != nil {
-			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn); err != nil {
+			// An unreviewed release is declined as it is recorded, so Merge
+			// automatically can't arm it first; the end of the open declines
+			// it again for a pull request recorded before (WP-1908).
+			unreviewed, _ := s.unreviewedRelease(ctx, in, pick.Repo)
+			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn, unreviewed); err != nil {
 				return nil, err
 			}
 			if !res.Existing {
@@ -486,6 +499,15 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		}
 		if blockBlocking > 0 {
 			s.notifyCapOpenedOnce(ctx, actor, blockRound, blockBlocking, res.Pull)
+		}
+	} else if unreviewed, why := s.unreviewedRelease(ctx, in, pick.Repo); unreviewed {
+		// Every open of an unreviewed release, not only the one that records
+		// it: a retry finds the pull request already recorded (WP-1908).
+		if res.UnarmedReason == "" {
+			res.UnarmedReason = why
+		}
+		if derr := s.declineAutoArmAfter(ctx, actor, existing, 0); derr != nil {
+			s.log.WarnContext(ctx, "decline auto-merge on an unreviewed release", "pr", existing, "err", derr)
 		}
 	}
 	res.ClaimWarning = s.claimPR(ctx, actor, existing)
@@ -666,9 +688,41 @@ func (s *Service) openOnForge(ctx context.Context, f *Forge, repo, head, base st
 	return nil
 }
 
+// unreviewedRelease says whether in opens a pull request whose pre-PR
+// adversarial review didn't run, which nothing arms on its own (WP-1908):
+// Waypoint's own release of a round that didn't complete, or a ship whose
+// newest pre-PR round a usage limit kept from running (quota_unreviewed,
+// WP-1380). Both paths of a usage limit open alike, unarmed; whether they
+// should arm instead is a person's call (WP-2325). why is for the agent's
+// own ship; Waypoint's release says its own in shipArm.
+func (s *Service) unreviewedRelease(ctx context.Context, in OpenPRInput, repo string) (unarmed bool, why string) {
+	if in.byWaypoint {
+		return in.Review == ShipSkip, ""
+	}
+	var missed string
+	err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(before_pr, '$.quota_unreviewed'), '') FROM work_log
+		WHERE kind = 'review' AND before_pr != '' AND json_valid(before_pr)
+			AND lower(coalesce(json_extract(before_pr, '$.repo'), '')) = lower(?)
+			AND coalesce(json_extract(before_pr, '$.branch'), '') = ?
+		ORDER BY id DESC LIMIT 1`, repo, in.Head).Scan(&missed)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return false, ""
+	case err != nil:
+		s.log.WarnContext(ctx, "read whether a usage limit kept the branch's review from running", "repo", repo, "branch", in.Head, "err", err)
+		return true, "couldn't read whether a usage limit kept its adversarial review from running; kept unarmed"
+	case missed == "":
+		return false, ""
+	}
+	return true, "its adversarial review didn't run (" + missed + "); a person reviews it and arms or merges it"
+}
+
 // recordOpened stores a pull request just opened and remembers an agent as
-// its author.
-func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int64, f *Forge, repo string, fp *ForgePR, adopted bool, stackedOn int) (int64, error) {
+// its author. One adopted (found already open on the forge) may be a person's,
+// so naming its agent is audited as pr.adopt, never pr.open: agent supersede
+// trusts the one and distrusts the other (agentOpenRecord). unarmed keeps
+// Merge automatically off it.
+func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int64, f *Forge, repo string, fp *ForgePR, adopted bool, stackedOn int, unarmed bool) (int64, error) {
 	pr, err := s.recordPR(ctx, f, repo, fp, true)
 	if err != nil {
 		return 0, err
@@ -692,14 +746,28 @@ func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int6
 			}
 		}
 		err = s.write(ctx, actor, func(t *tx) error {
-			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET agent = ? WHERE id = ? AND agent = ''`, agent, pr.ID); err != nil {
+			res, err := t.ExecContext(ctx, `UPDATE pull_requests SET agent = ? WHERE id = ? AND agent = ''`, agent, pr.ID)
+			if err != nil {
 				return err
 			}
-			t.audit(AuditEntry{Action: "pr.open", Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
+			action := "pr.open"
+			if adopted {
+				// One its description already named is left as it was.
+				if n, err := res.RowsAffected(); err != nil || n == 0 {
+					return err
+				}
+				action, detail = "pr.adopt", "found already open: “"+excerpt(pr.Title, 120)+"”"
+			}
+			t.audit(AuditEntry{Action: action, Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
 				Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: pr.URL, Detail: detail, About: agent})
 			return nil
 		})
 		if err != nil {
+			return 0, err
+		}
+	}
+	if unarmed {
+		if err := s.declineAutoArmAfter(ctx, actor, pr.ID, 0); err != nil {
 			return 0, err
 		}
 	}

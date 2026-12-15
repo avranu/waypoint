@@ -1,34 +1,112 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
 
-// clockEvery is how often the clock looks at the waits file: how late the
-// runner can learn that a job took a test slot or let it go.
-var clockEvery = time.Second
+// Variables so tests can shorten liveness and polling cadences cleanly.
+var (
+	// clockEvery is how often the clock checks slot waits, work limits, and liveness.
+	clockEvery = time.Second
+	// procSampleEvery is how often the clock samples /proc and worktree git state
+	// for a running agent job.
+	procSampleEvery = 30 * time.Second
+	// hangQuietTimeout is how long a streaming agent with no open tool call or
+	// background child may show no output, no git progress, and no meaningful
+	// process CPU/IO (while not waiting) before the runner stops it as hung.
+	hangQuietTimeout = stallQuiet
+	// hangToolQuietTimeout is the quiet limit while a tool call or background
+	// child process is running (covering slow silent builds/commands on any OS).
+	hangToolQuietTimeout = 30 * time.Minute
+	// hangNonStreamQuietTimeout is the quiet limit for non-streaming CLIs (whose
+	// stdout is buffered until exit) when /proc is readable and shows no activity.
+	hangNonStreamQuietTimeout = 20 * time.Minute
+	// activeWorkGrace is how recently an agent must have shown real progress to
+	// keep working past its soft WorkTimeout toward the hard wall ceiling.
+	activeWorkGrace = 5 * time.Minute
+	// hangCPUTicks and hangIOBytes are the minimum /proc deltas in a sample
+	// interval that count as real process work (reusing stallWorkCPU from
+	// stalled.go to filter idle timer noise).
+	hangCPUTicks uint64 = stallWorkCPU
+	hangIOBytes  uint64 = 4096
 
-var errWorkLimit = errors.New("the agent used up its time to work")
+	sampleWorkdirProcsFn = sampleWorkdirProcs
+)
 
-// clockCtx reports context.DeadlineExceeded when the work limit ended it, as
-// the wall limit does, so a check of this context for a timeout holds for
-// both. A context derived from it reports context.Canceled for the work
-// limit: ask this one, or context.Cause.
+var (
+	errWorkLimit = errors.New("the agent used up its time to work")
+	errJobHung   = errors.New("the agent appeared hung")
+)
+
+// workdirProcSample summarizes live non-zombie processes owned by this user
+// inside (or descending from) a job's worktree.
+type workdirProcSample struct {
+	procs    map[procKey]uint64 // pid+start -> cpu ticks (own + reaped children)
+	io       map[procKey]uint64 // pid+start -> rchar+wchar (only when /proc/<pid>/io is readable)
+	cpu      uint64             // sum of cpu ticks across matched procs
+	ioSum    uint64             // sum of io bytes across matched procs
+	waiting  bool               // any process in the job tree is an explicit wp waiter (pr/ci/request wait, slot, test)
+	hasChild bool               // more than one live process in the job tree (e.g. backgrounded Bash child)
+}
+
+// procSampleActive reports whether cur shows meaningful CPU or I/O work
+// compared to prev: either any persistent process advanced meaningfully, or
+// total CPU/I/O (which folds reaped short-lived children into their parent's
+// cutime+cstime) advanced meaningfully. Raw PID churn without CPU or I/O
+// (such as a `while :; do sleep 2; done` loop) does not count as progress.
+func procSampleActive(prev, cur workdirProcSample) bool {
+	for k, cpu := range cur.procs {
+		if was, ok := prev.procs[k]; ok && cpu >= was+hangCPUTicks {
+			return true
+		}
+	}
+	for k, n := range cur.io {
+		if was, ok := prev.io[k]; ok && n >= was+hangIOBytes {
+			return true
+		}
+	}
+	if cur.cpu >= prev.cpu+hangCPUTicks {
+		return true
+	}
+	if len(cur.io) > 0 && len(prev.io) > 0 && cur.ioSum >= prev.ioSum+hangIOBytes {
+		return true
+	}
+	return false
+}
+
+// clockCtx reports context.DeadlineExceeded when the work limit or hang
+// detector ended it, as the wall limit does, so a check of this context for a
+// timeout holds for all three. Use context.Cause to distinguish errJobHung,
+// errWorkLimit, and the wall deadline.
 type clockCtx struct{ context.Context }
 
 func (c clockCtx) Err() error {
 	err := c.Context.Err()
-	if err != nil && errors.Is(context.Cause(c.Context), errWorkLimit) {
-		return context.DeadlineExceeded
+	if err != nil {
+		cause := context.Cause(c.Context)
+		if errors.Is(cause, errWorkLimit) || errors.Is(cause, errJobHung) {
+			return context.DeadlineExceeded
+		}
 	}
 	return err
 }
+
+type clockPhase int
+
+const (
+	clockIdle clockPhase = iota
+	clockRunning
+	clockFinished
+)
 
 type jobClock struct {
 	start time.Time
@@ -39,15 +117,35 @@ type jobClock struct {
 	ctx   context.Context
 	stop  context.CancelCauseFunc
 	now   func() time.Time
+
+	mu            sync.Mutex
+	phase         clockPhase
+	workDir       string
+	gitDir        string
+	commonDir     string
+	streaming     bool
+	calls         *callClock
+	quietSince    time.Time
+	lastActivity  time.Time
+	lastSampleAt  time.Time
+	hasProcSample bool
+	procReadable  bool
+	procWaiting   bool
+	procHasChild  bool
+	prevProc      workdirProcSample
+	prevGitStamp  string
+	extended      bool
+	delivering    bool
+	hungWhy       string
 }
 
 // jobClock starts the clock of an agent job: the returned context ends at
-// the wall limit run.timeout or, when workTimeout is set and shorter, when
-// the agent has worked that long. cancel ends it and the clock's watcher,
-// logs how long the job waited, and removes the waits file. When the waits
-// file can't be made the work limit still holds, with no wait left out of it,
-// and the job counts as holding a test slot all along, since the runner can't
-// tell when it does.
+// the wall limit run.timeout, when the agent appears hung (no output, git
+// progress, or process CPU/IO while not waiting on a test slot, or a
+// degenerate identical-tool-call loop), or when the agent reaches workTimeout
+// without ongoing active progress (active work continues up to run.timeout).
+// cancel ends it and the clock's watcher, logs how long the job waited, and
+// removes the waits file.
 func (p *runnerProc) jobClock(ctx context.Context, run *jobRun, workTimeout int) (context.Context, context.CancelFunc, *jobClock) {
 	wctx, wcancel := context.WithTimeout(ctx, run.timeout)
 	cctx, stop := context.WithCancelCause(wctx)
@@ -91,15 +189,97 @@ func (p *runnerProc) jobClock(ctx context.Context, run *jobRun, workTimeout int)
 			p.setSlotState(aj, false)
 		})
 	}
-	if c.r != nil || c.work > 0 {
-		go func() {
-			defer close(watched)
-			c.watch(p, run, end)
-		}()
-	} else {
-		close(watched)
-	}
+	go func() {
+		defer close(watched)
+		c.watch(p, run, end)
+	}()
 	return clockCtx{cctx}, cancel, c
+}
+
+// attach enables liveness, progress, and hang monitoring while the CLI
+// subprocess runs in work. Starting the CLI counts as activity, so a job that
+// reaches attach already past its soft work target (a long setup, or the
+// pre-push fix run) isn't stopped on the first tick before it can print.
+// A run attached after detach (the pre-push fix run) is part of delivery: it
+// keeps hang detection and the wall limit but not the soft work limit.
+func (c *jobClock) attach(work string, streaming bool, calls *callClock) {
+	if c == nil {
+		return
+	}
+	gitDir, commonDir := resolveWorktreeGitDirs(work)
+	stamp := worktreeGitStamp(gitDir, commonDir)
+	now := c.now()
+	c.mu.Lock()
+	c.phase = clockRunning
+	c.workDir = work
+	c.gitDir = gitDir
+	c.commonDir = commonDir
+	c.streaming = streaming
+	c.calls = calls
+	c.quietSince = now
+	c.lastActivity = now
+	c.lastSampleAt = time.Time{}
+	c.hasProcSample = false
+	c.procReadable = false
+	c.procWaiting = false
+	c.procHasChild = false
+	c.prevProc = workdirProcSample{}
+	c.prevGitStamp = stamp
+	c.mu.Unlock()
+}
+
+// detach stops liveness monitoring once the CLI subprocess has exited.
+// It transitions the clock to clockFinished and marks the job delivering, so
+// the soft work limit cannot cancel post-exit commit, pre-push (including the
+// agent's fix run, which attaches again) or push while the hard wall limit
+// still holds.
+func (c *jobClock) detach() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.phase = clockFinished
+	c.delivering = true
+	c.mu.Unlock()
+}
+
+// noteOutput records observed output or stream activity from the running CLI.
+func (c *jobClock) noteOutput() {
+	if c == nil {
+		return
+	}
+	now := c.now()
+	c.mu.Lock()
+	c.lastActivity = now
+	c.quietSince = now
+	c.mu.Unlock()
+}
+
+// activityWriter wraps w so any non-whitespace write records CLI activity.
+func (c *jobClock) activityWriter(w io.Writer) io.Writer {
+	return &clockActivityWriter{w: w, clock: c}
+}
+
+type clockActivityWriter struct {
+	w     io.Writer
+	clock *jobClock
+}
+
+func (a *clockActivityWriter) Write(p []byte) (int, error) {
+	if len(bytes.TrimSpace(p)) > 0 && a.clock != nil {
+		a.clock.noteOutput()
+	}
+	return a.w.Write(p)
+}
+
+// hungReason returns why the hang detector stopped the job, or "".
+func (c *jobClock) hungReason() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hungWhy
 }
 
 // env is what puts the waits file in the agent's environment.
@@ -110,10 +290,10 @@ func (c *jobClock) env() []string {
 	return []string{slotWaitsEnv + "=" + c.path}
 }
 
-// watch looks at the waits file every clockEvery: it tells the runner whether
-// the job holds a slot (an agent job counts as heavy only then, WP-1915), and
-// ends the context once the agent has worked its limit. With no waits file
-// nothing is left out of the work.
+// watch looks at the waits file and running-process liveness every clockEvery:
+// it tells the runner whether the job holds a slot (WP-1915), stops hung or
+// spin-looping agents early, and lets actively progressing agents continue
+// past their soft work target toward the wall safety ceiling.
 func (c *jobClock) watch(p *runnerProc, run *jobRun, end <-chan struct{}) {
 	aj := run.job
 	t := time.NewTicker(clockEvery)
@@ -129,20 +309,236 @@ func (c *jobClock) watch(p *runnerProc, run *jobRun, end <-chan struct{}) {
 		}
 		now := c.now()
 		var waited time.Duration
+		var waitingSince time.Time
 		held := c.r == nil
 		if c.r != nil {
-			waited, _, held = c.r.scan(now)
+			waited, waitingSince, held = c.r.scan(now)
 		}
 		p.setSlotState(aj, held)
 		if held != holding {
 			holding = held
 			p.wake()
 		}
-		if c.work > 0 && now.Sub(c.start)-waited >= c.work {
-			c.stop(errWorkLimit)
+		if c.stepLiveness(run, now, waited, !waitingSince.IsZero()) {
 			return
 		}
 	}
+}
+
+// noteGitProgressLocked updates activity and resets spin state when the
+// worktree git stamp changed. Caller must hold c.mu.
+func (c *jobClock) noteGitProgressLocked(stamp string, now time.Time) bool {
+	if stamp == "" || stamp == c.prevGitStamp {
+		return false
+	}
+	c.prevGitStamp = stamp
+	c.lastActivity = now
+	c.quietSince = now
+	if c.calls != nil {
+		c.calls.resetSpin()
+	}
+	return true
+}
+
+// stepLiveness evaluates hang detection and the soft work limit for one tick.
+// Returns true when it stopped the job context.
+func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration, slotWaiting bool) bool {
+	c.mu.Lock()
+	running := c.phase == clockRunning
+	workDir := c.workDir
+	gitDir := c.gitDir
+	commonDir := c.commonDir
+	calls := c.calls
+	needSample := running && (c.lastSampleAt.IsZero() || now.Sub(c.lastSampleAt) >= procSampleEvery)
+	if running && slotWaiting {
+		c.quietSince = now
+	}
+	c.mu.Unlock()
+
+	if running && !slotWaiting && calls != nil {
+		if what := calls.spun(); what != "" {
+			// Check git state immediately before stopping so a commit made
+			// between periodic samples clears the spin counter rather than
+			// being beaten by the 1s tick.
+			stamp := worktreeGitStamp(gitDir, commonDir)
+			c.mu.Lock()
+			if c.phase == clockRunning {
+				if !c.noteGitProgressLocked(stamp, now) {
+					if curWhat := calls.spun(); curWhat != "" {
+						c.hungWhy = fmt.Sprintf("repeated the same tool call %d times in a row: `%s`", spinLoopLimit, curWhat)
+						c.stop(errJobHung)
+						c.mu.Unlock()
+						return true
+					}
+				}
+			}
+			c.mu.Unlock()
+		}
+	}
+
+	if needSample {
+		stamp := worktreeGitStamp(gitDir, commonDir)
+		ps, ok := sampleWorkdirProcsFn(workDir)
+		c.mu.Lock()
+		if c.phase == clockRunning {
+			c.lastSampleAt = now
+			c.noteGitProgressLocked(stamp, now)
+			if ok && len(ps.procs) > 0 {
+				c.procReadable = true
+				c.procWaiting = ps.waiting
+				c.procHasChild = ps.hasChild
+				if ps.waiting {
+					c.quietSince = now
+				}
+				if c.hasProcSample && procSampleActive(c.prevProc, ps) {
+					c.lastActivity = now
+					c.quietSince = now
+				}
+				c.prevProc = ps
+				c.hasProcSample = true
+			} else {
+				// No matched processes in worktree subtree (or /proc unreadable):
+				// do not treat an empty sample as proof of zero CPU/I/O.
+				c.procReadable = false
+				c.procWaiting = false
+				c.procHasChild = false
+				c.hasProcSample = false
+				c.prevProc = workdirProcSample{}
+			}
+		}
+		c.mu.Unlock()
+	}
+
+	var logExtended string
+	c.mu.Lock()
+	if c.phase == clockRunning {
+		explicitWait := slotWaiting || c.procWaiting || (c.calls != nil && c.calls.hasWaiter())
+		if explicitWait {
+			c.quietSince = now
+		} else {
+			quiet := now.Sub(c.quietSince)
+			openOrChild := c.procHasChild || (c.calls != nil && c.calls.openCount() > 0)
+			var limit time.Duration
+			var sigDesc string
+			switch {
+			case c.streaming && c.procReadable:
+				sigDesc = "no output, CPU, or I/O"
+				if openOrChild {
+					limit = hangToolQuietTimeout
+				} else {
+					limit = hangQuietTimeout
+				}
+			case c.streaming:
+				sigDesc = "no output"
+				if openOrChild {
+					limit = hangToolQuietTimeout
+				} else {
+					limit = hangQuietTimeout
+				}
+			case c.procReadable:
+				limit, sigDesc = hangNonStreamQuietTimeout, "no stderr, CPU, or I/O"
+			}
+			if limit > 0 && quiet >= limit {
+				reason := fmt.Sprintf("%s for %s", sigDesc, quiet.Round(time.Second))
+				if c.calls != nil {
+					if what := c.calls.activeWhat(); what != "" {
+						reason += " while running " + what
+					}
+				}
+				c.hungWhy = reason
+				c.stop(errJobHung)
+				c.mu.Unlock()
+				return true
+			}
+		}
+	}
+	if c.phase != clockFinished && !c.delivering && c.work > 0 && now.Sub(c.start)-waited >= c.work {
+		// Waiting on a PR, CI or a request (procWaiting, hasWaiter) keeps the
+		// hang detector off but isn't progress: it counts as work, as before.
+		// Only test-slot waits, already subtracted in waited, extend it.
+		active := slotWaiting || (!c.lastActivity.IsZero() && now.Sub(c.lastActivity) < activeWorkGrace)
+		if active {
+			if !c.extended {
+				c.extended = true
+				logExtended = fmt.Sprintf("\nReached %s of work, but the agent is still actively working; letting it continue toward the %s safety ceiling.\n",
+					c.work.Round(time.Second), c.wall.Round(time.Second))
+			}
+		} else {
+			c.stop(errWorkLimit)
+			c.mu.Unlock()
+			return true
+		}
+	}
+	c.mu.Unlock()
+	if logExtended != "" && run != nil && run.out != nil {
+		_, _ = fmt.Fprint(run.out, logExtended)
+	}
+	return false
+}
+
+// resolveWorktreeGitDirs resolves the gitdir and commondir of a checkout
+// without spawning git.
+func resolveWorktreeGitDirs(work string) (gitDir, commonDir string) {
+	if work == "" {
+		return "", ""
+	}
+	dotGit := filepath.Join(work, ".git")
+	fi, err := os.Stat(dotGit)
+	if err != nil {
+		return "", ""
+	}
+	if fi.IsDir() {
+		return dotGit, dotGit
+	}
+	b, err := os.ReadFile(dotGit) // #nosec G304 -- worktree .git pointer inside runner checkout
+	if err != nil {
+		return "", ""
+	}
+	line, _, _ := strings.Cut(strings.TrimSpace(string(b)), "\n")
+	raw, ok := strings.CutPrefix(strings.TrimSpace(line), "gitdir:")
+	if !ok {
+		return "", ""
+	}
+	gitDir = strings.TrimSpace(raw)
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Clean(filepath.Join(work, gitDir))
+	}
+	commonDir = gitDir
+	if cb, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil { // #nosec G304 G703 -- worktree commondir pointer inside runner checkout
+		cd := strings.TrimSpace(string(cb))
+		if cd != "" {
+			if !filepath.IsAbs(cd) {
+				cd = filepath.Clean(filepath.Join(gitDir, cd))
+			}
+			commonDir = cd
+		}
+	}
+	return gitDir, commonDir
+}
+
+// worktreeGitStamp returns a cheap fingerprint of git staging/commit state
+// (index + HEAD + active branch ref) using only stat and small file reads.
+func worktreeGitStamp(gitDir, commonDir string) string {
+	if gitDir == "" {
+		return ""
+	}
+	statPart := func(p string) string {
+		if fi, err := os.Stat(p); err == nil { // #nosec G703 -- git metadata file inside runner checkout
+			return fmt.Sprintf("%d:%d", fi.ModTime().UnixNano(), fi.Size())
+		}
+		return "-"
+	}
+	headBytes, _ := os.ReadFile(filepath.Join(gitDir, "HEAD")) // #nosec G304 G703 -- worktree HEAD inside runner checkout
+	head := strings.TrimSpace(string(headBytes))
+	refPart := "-"
+	if ref, ok := strings.CutPrefix(head, "ref:"); ok {
+		ref = strings.TrimSpace(ref)
+		rel := filepath.FromSlash(ref)
+		if ref != "" && filepath.IsLocal(rel) {
+			refPart = statPart(filepath.Join(commonDir, rel))
+		}
+	}
+	return head + "|" + refPart + "|" + statPart(filepath.Join(gitDir, "index"))
 }
 
 // timedOutAfter is what the timeout message says the job ran for.
@@ -153,7 +549,16 @@ func (c *jobClock) timedOutAfter() string {
 	}
 	waited = waited.Round(time.Second)
 	if errors.Is(context.Cause(c.ctx), errWorkLimit) {
-		s := c.work.Round(time.Second).String() + " of work"
+		c.mu.Lock()
+		extended := c.extended
+		c.mu.Unlock()
+		var s string
+		if extended {
+			worked := max((c.now().Sub(c.start) - waited).Round(time.Second), c.work.Round(time.Second))
+			s = fmt.Sprintf("%s of work (past its %s target)", worked, c.work.Round(time.Second))
+		} else {
+			s = c.work.Round(time.Second).String() + " of work"
+		}
 		if waited > 0 {
 			s += fmt.Sprintf(" (and %s waiting for a test slot)", waited)
 		}

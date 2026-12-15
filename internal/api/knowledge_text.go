@@ -358,6 +358,7 @@ func designNoteText(n *core.DesignNote) string {
 		b.WriteString("Part of: " + strings.Join(path, " › ") + "\n")
 	}
 	b.WriteString(approvalLine(n) + "\n")
+	b.WriteString(humanPromptLine(n.HumanPrompt))
 	if n.Body != "" {
 		b.WriteString("\n" + n.Body + "\n")
 	}
@@ -425,6 +426,7 @@ func specText(sp *core.Spec) string {
 	var b strings.Builder
 	b.WriteString("SPEC: " + designHeader(n) + "\n")
 	b.WriteString(approvalLine(n) + "\n")
+	b.WriteString(humanPromptLine(n.HumanPrompt))
 	if n.Status != "active" {
 		fmt.Fprintf(&b, "This note is %s: it no longer describes what's intended.\n", n.Status)
 	}

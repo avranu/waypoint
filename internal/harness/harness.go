@@ -97,6 +97,10 @@ type Capabilities struct {
 	// SubagentHooks reports whether the harness fires SubagentStart/SubagentStop
 	// lifecycle hooks so Waypoint's concurrency queue reservations are reclaimed.
 	SubagentHooks bool
+	// NativeModelSwitch reports whether the harness natively emits
+	// PostModelSwitch lifecycle hooks (so wp skips synthetic model-switch
+	// baseline tracking for it).
+	NativeModelSwitch bool
 }
 
 // Event is a canonical hook invocation decoded from a harness's stdin JSON.

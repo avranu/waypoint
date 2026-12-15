@@ -505,9 +505,9 @@ func (s *Service) quotaGuardLimits(ctx context.Context, uid int64) (lim Autopilo
 type guardOff struct{ from, until int64 }
 
 // guardPhase is the phase of the week at h, as autopilot's gates read it
-// then (quotaPaused): from the latest readings taken by h, with the week's
-// even pace when its reading was taken, and nothing from a reading older
-// than quota.Fresh. It returns the week's percent and even pace it went by.
+// then (quotaPaused): from the latest active-window readings taken by h, with
+// the week's even pace evaluated at h. It returns the week's percent and even
+// pace it went by.
 func guardPhase(lim AutopilotLimits, off guardOff, weeks, five []*quota.Line, h int64) (string, *float64, *float64) {
 	if h < off.until && h >= off.from {
 		return GuardPhaseOff, nil, nil
@@ -522,10 +522,10 @@ func guardPhase(lim AutopilotLimits, off guardOff, weeks, five []*quota.Line, h 
 		return GuardPhaseUnknown, nil, nil
 	}
 	k, ok := w.Seen(h)
-	if !ok || h-k.At >= quota.Fresh.Milliseconds() {
+	if !ok {
 		return GuardPhaseUnknown, nil, nil
 	}
-	pct, even := k.Pct, w.Even(k.From, k.At)
+	pct, even := k.Pct, w.Even(k.From, h)
 	now := msTime(h)
 	m := &AutopilotMeter{WeekResetsAt: ptrOf(msTime(w.Reset))}
 	p, e := ptrOf(round1(pct)), ptrOf(round1(even))
@@ -536,7 +536,7 @@ func guardPhase(lim AutopilotLimits, off guardOff, weeks, five []*quota.Line, h 
 		}
 	}
 	if f != nil {
-		if k, ok := f.Seen(h); ok && h-k.At < quota.Fresh.Milliseconds() {
+		if k, ok := f.Seen(h); ok {
 			if c := weekEndRamp(valueOf(lim.FiveHourMax), m, lim, now); c > 0 && k.Pct >= c {
 				return GuardPhaseOver, p, e
 			}
@@ -548,7 +548,7 @@ func guardPhase(lim AutopilotLimits, off guardOff, weeks, five []*quota.Line, h 
 	if ahead := valueOf(lim.WeekAhead); ahead > 0 && pct-even > ahead {
 		return GuardPhaseOver, p, e
 	}
-	if end := valueOf(lim.WeekEndHours); end > 0 && float64(w.Reset-h) < 2*end*float64(time.Hour.Milliseconds()) {
+	if end := valueOf(lim.WeekEndHours); end > 0 && float64(w.Reset-h) < end*float64(time.Hour.Milliseconds()) {
 		return GuardPhaseEnd, p, e
 	}
 	if pct >= even {

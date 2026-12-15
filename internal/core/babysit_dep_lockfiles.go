@@ -174,17 +174,19 @@ func babysitExemptLockfiles(pr *PullRequest) []string {
 	return exempt
 }
 
-// depLockfilePromptRule describes lockfile handling for a babysit round prompt.
+// depLockfilePromptRule describes lockfile and protected-file handling for a
+// babysit round prompt (WP-2219, WP-ADR169).
 func depLockfilePromptRule(exemptLocks []string, assessor bool) string {
+	const protectedGuidance = "a merge conflict there settled by keeping both sides' lines is the merge's own and goes. Any other change there is checked independently against the repository and CI's logs, and rejected if this pull request's own change doesn't need it or it could weaken what CI checks or reach secrets. So edit those files only when this pull request's change needs it. Don't edit CI, workflows or runner scripts to work around a failure this pull request didn't cause: diagnose it and say what CI needs fixing, and Waypoint files that as a CI task of its own."
 	if len(exemptLocks) == 0 {
 		if assessor {
 			return "Commits that change CI configuration, lockfiles or secrets are refused."
 		}
-		return "Changes to CI configuration, lockfiles or secrets are held back, not pushed with the rest: a merge conflict there settled by keeping both sides' lines is the merge's own and goes; any other change there waits for a check or a person."
+		return "Changes to CI configuration, lockfiles or secrets are held back, not pushed with the rest: " + protectedGuidance
 	}
 	list := strings.Join(exemptLocks, ", ")
 	if assessor {
 		return fmt.Sprintf("On this dependency-update pull request, regenerating the matching lockfile(s) (%s) with the package manager is allowed (never hand-edit them; run the repo's lockfile check such as `uv lock --check`, `cargo metadata --locked`, `go mod tidy -diff`, or `pnpm install --frozen-lockfile` before committing; one the runner can't verify with its package manager's own check, a package-lock.json or pnpm-lock.yaml among them, is held for a check). Commits that change CI configuration, other lockfiles or secrets are refused.", list)
 	}
-	return fmt.Sprintf("On this dependency-update pull request, regenerating the matching lockfile(s) (%s) with the package manager is allowed (never hand-edit them; run the repo's lockfile check such as `uv lock --check`, `cargo metadata --locked`, `go mod tidy -diff`, or `pnpm install --frozen-lockfile` before committing; one the runner can't verify with its package manager's own check, a package-lock.json or pnpm-lock.yaml among them, is held for a check). Changes to CI configuration, other lockfiles or secrets are held back, not pushed with the rest: a merge conflict there settled by keeping both sides' lines is the merge's own and goes; any other change there waits for a check or a person.", list)
+	return fmt.Sprintf("On this dependency-update pull request, regenerating the matching lockfile(s) (%s) with the package manager is allowed (never hand-edit them; run the repo's lockfile check such as `uv lock --check`, `cargo metadata --locked`, `go mod tidy -diff`, or `pnpm install --frozen-lockfile` before committing; one the runner can't verify with its package manager's own check, a package-lock.json or pnpm-lock.yaml among them, is held for a check). Changes to CI configuration, other lockfiles or secrets are held back, not pushed with the rest: %s", list, protectedGuidance)
 }

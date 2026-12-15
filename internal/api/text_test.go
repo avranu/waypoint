@@ -443,3 +443,61 @@ func TestSafetyReleaseHashOnlyBesideAllTheText(t *testing.T) {
 		t.Errorf("pending screen in wp show lacks the release command:\n%s", got)
 	}
 }
+
+func TestHumanPromptProvenanceInTextViews(t *testing.T) {
+	at := time.Date(2026, 12, 13, 15, 0, 0, 0, time.UTC)
+	hp := &core.HumanPrompt{
+		ID:        9,
+		SessionID: 42,
+		By:        &core.UserRef{ID: 1, Username: "robin", DisplayName: "Robin"},
+		Harness:   "antigravity",
+		Origin:    core.PromptOriginInteractiveHook,
+		Text:      "Auto-arm eligible own-repo PRs once automated reviews pass.",
+		At:        at,
+	}
+	d := &core.IssueDetail{
+		Issue:       &core.Issue{Key: "WP-2352", Title: "Carry human prompt provenance", Status: core.Status{Name: "To Do"}},
+		HumanPrompt: hp,
+	}
+	comments := []core.Comment{
+		{
+			ID:          6372,
+			Author:      &core.UserRef{ID: 1, Username: "robin", DisplayName: "Robin"},
+			Agent:       "google/antigravity",
+			Unreviewed:  true,
+			Body:        "Updated scope per Robin.",
+			CreatedAt:   at,
+			HumanPrompt: hp,
+		},
+	}
+	got := issueText(d, comments)
+	if !strings.Contains(got, "Verified human prompt (by Robin in session #42 on 2026-12-13 15:00):\n  Auto-arm eligible own-repo PRs once automated reviews pass.\n") {
+		t.Errorf("issueText missing issue human prompt:\n%s", got)
+	}
+	if !strings.Contains(got, `↳ Verified human prompt (by Robin in session #42 on 2026-12-13 15:00): "Auto-arm eligible own-repo PRs once automated reviews pass."`) {
+		t.Errorf("issueText missing comment human prompt:\n%s", got)
+	}
+
+	hidden := *hp
+	hidden.Text = ""
+	hidden.TextHidden = true
+	d.HumanPrompt = &hidden
+	gotHidden := issueText(d, nil)
+	if !strings.Contains(gotHidden, "prompt text shown to its person, admins and the project's editors") {
+		t.Errorf("issueText did not mask hidden prompt:\n%s", gotHidden)
+	}
+
+	dn := &core.DesignNote{
+		ID:           10,
+		Kind:         "decision",
+		Status:       "active",
+		Title:        "Auto-arm policy",
+		CreatedAgent: "google/antigravity",
+		CreatedAt:    at,
+		UpdatedAt:    at,
+		HumanPrompt:  hp,
+	}
+	if gotDN := designNoteText(dn); !strings.Contains(gotDN, "Verified human prompt (by Robin in session #42 on 2026-12-13 15:00):") {
+		t.Errorf("designNoteText missing human prompt:\n%s", gotDN)
+	}
+}

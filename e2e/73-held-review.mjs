@@ -53,14 +53,17 @@ async function run(width, scheme, n) {
   await start(failedCli);
   const auditCli = `e2e-held-a-${n}`;
   const runningCli = `e2e-held-r-${n}`;
+  const pausedCli = `e2e-held-p-${n}`;
   await start(auditCli);
   await start(runningCli);
+  await start(pausedCli);
 
   const db = new DatabaseSync(`${process.env.DIR}/wp.db`);
   db.exec("PRAGMA busy_timeout = 5000");
   const id = (cli) => db.prepare(`SELECT id FROM agent_sessions WHERE cli_id = ?`).get(cli).id;
   const issueID = db.prepare(`SELECT i.id FROM issues i JOIN projects p ON p.id = i.project_id WHERE p.key = ? AND i.number = ?`).get(KEY, Number(issue.key.split("-")[1])).id;
   const now = Date.now();
+  const pauseWhy = "paused: the week's quota is at 98% (the limit is 90% now)";
   const round = db.prepare(
     `INSERT INTO work_log(issue_id, kind, state, agent, prompt, session_id, reason, before_pr, created_at, updated_at)
      VALUES (?, 'review', ?, 'claude', 'Attack this.', ?, ?, '{"repo":"a/b"}', ?, ?)`,
@@ -69,6 +72,7 @@ async function run(width, scheme, n) {
   round.run(issueID, "failed", id(failedCli), why, now - 60_000, now - 30_000);
   round.run(issueID, "pending", id(auditCli), "", now - 90_000, now - 90_000);
   round.run(issueID, "running", id(runningCli), "", now - 125_000, now - 125_000);
+  round.run(issueID, "pending", id(pausedCli), "", now - 120_000, now - 120_000);
   const auditRound = db.prepare(`SELECT id FROM work_log WHERE session_id = ?`).get(id(auditCli)).id;
   const projectID = db.prepare(`SELECT id FROM projects WHERE key = ?`).get(KEY).id;
   const userID = db.prepare(`SELECT id FROM users WHERE username = 'robin'`).get().id;
@@ -81,8 +85,14 @@ async function run(width, scheme, n) {
     `INSERT INTO autopilot_steps(user_id, project_id, session_id, stop_at, state, reason, detail, due_at, created_at, updated_at, review_id)
      VALUES (?, ?, ?, ?, 'due', '', '', ?, ?, ?, ?)`,
   ).run(userID, projectID, id(queuedCli), now, now + 3_600_000, now, now, queuedRound);
+  const pausedRound = db.prepare(`SELECT id FROM work_log WHERE session_id = ?`).get(id(pausedCli)).id;
+  db.prepare(
+    `INSERT INTO autopilot_steps(user_id, project_id, session_id, stop_at, state, reason, detail, due_at, created_at, updated_at, review_id)
+     VALUES (?, ?, ?, ?, 'waiting', 'week_max', ?, ?, ?, ?, ?)`,
+  ).run(userID, projectID, id(pausedCli), now, pauseWhy, now + 3_600_000, now, now, pausedRound);
   const queuedID = id(queuedCli);
   const failedID = id(failedCli);
+  const pausedID = id(pausedCli);
   db.close();
 
   await page.goto(`${base}/agents?tab=sessions&state=all`);
@@ -115,9 +125,20 @@ async function run(width, scheme, n) {
   ok(/^\d+:\d\d$/.test(first) && mins * 60 + secs >= 125, `${tag} the clock counts from when the review was triggered: ${first}`);
   await page.waitForTimeout(2100);
   ok((await clock.textContent()) !== first, `${tag} the clock runs`);
+  const pausedChip = chips.filter({ hasText: "Review paused" }).first();
+  await pausedChip.waitFor();
+  ok(((await pausedChip.getAttribute("title")) || "").includes(pauseWhy), `${tag} the paused chip says why`);
+  ok(!(await blue(await rgb(pausedChip))), `${tag} a paused review isn't blue: ${await rgb(pausedChip)}`);
+  ok((await pausedChip.getByTestId("session-review-clock").count()) === 0, `${tag} a paused review has no clock`);
   ok((await chips.filter({ hasText: "Review failed" }).first().getByTestId("session-review-clock").count()) === 0, `${tag} a failed review has no clock`);
   ok(!(await overflow()), `${tag} the sessions list has no sideways scroll`);
   await shot("list");
+
+  await page.goto(`${base}/agents/sessions/${pausedID}`);
+  const paused = page.getByTestId("session-review").filter({ hasText: `Review paused on ${issue.key}` });
+  await paused.waitFor();
+  ok((await paused.textContent()).includes(pauseWhy), `${tag} the session page gives the pause reason`);
+  ok(!(await overflow()), `${tag} a paused review's page has no sideways scroll`);
 
   await page.goto(`${base}/agents/sessions/${queuedID}`);
   await page.getByTestId("session-review").filter({ hasText: `Review queued on ${issue.key}` }).waitFor();

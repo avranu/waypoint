@@ -22,3 +22,6 @@ func startAndWaitIsolated(_ context.Context, cmd *exec.Cmd) (started bool, err e
 
 // reapWorkdirProcs is a no-op off Linux.
 func reapWorkdirProcs(string) {}
+
+// sampleWorkdirProcs is unavailable off Linux, where /proc is absent.
+func sampleWorkdirProcs(string) (workdirProcSample, bool) { return workdirProcSample{}, false }
