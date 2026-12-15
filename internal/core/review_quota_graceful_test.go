@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strings"
 	"testing"
@@ -156,8 +155,9 @@ func TestAutopilotOwnedSessionLongQuotaPauseReleasesAndCarriesFindings(t *testin
 	a.tick(reviewAuditRecheck + time.Second)
 	a.s.Wait()
 
-	// Must NOT freeze for 26h or type into the quota-paused session: instead
-	// release immediately, open the PR, and carry the finding to the PR.
+	// Must NOT freeze for 26h, type into the quota-paused session, or open an
+	// unarmed fallback PR (WP-2378): instead record quota_unreviewed and
+	// dispatch the bounded pre-PR fixer on the pushed branch.
 	if len(a.jobs) != 0 {
 		t.Fatalf("prompted quota-paused autopilot session: jobs=%+v", a.jobs)
 	}
@@ -168,12 +168,16 @@ func TestAutopilotOwnedSessionLongQuotaPauseReleasesAndCarriesFindings(t *testin
 	if roundState != RoundFailed || !strings.Contains(roundReason, "usage limit") {
 		t.Fatalf("round = (%q, %q), want RoundFailed with usage limit reason", roundState, roundReason)
 	}
-	if created, _, _, _ := g.snapshot(); len(created) != 1 {
-		t.Fatalf("PR did not open on >30m quota pause release: created=%d", len(created))
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("opened %d unarmed PRs on >30m quota pause, want 0", len(created))
 	}
-	var prID sql.NullInt64
-	if err := a.s.db.R.QueryRow(`SELECT pr_id FROM code_audits WHERE id = ?`, ra.id).Scan(&prID); err != nil || !prID.Valid || prID.Int64 == 0 {
-		t.Fatalf("audit #%d findings not carried to opened PR: pr_id=%+v err=%v", ra.id, prID, err)
+	bp := roundBeforePR(a.ctx, a.s.db.R, roundID)
+	if bp == nil || bp.QuotaUnreviewed == "" || bp.FixJobID == 0 || bp.FixAttempts != 1 {
+		t.Fatalf("before_pr = %+v, want QuotaUnreviewed set and pre-PR fixer dispatched", bp)
+	}
+	var src string
+	if err := a.s.db.R.QueryRow(`SELECT source FROM runner_jobs WHERE id = ?`, bp.FixJobID).Scan(&src); err != nil || src != prePRFixSource {
+		t.Fatalf("fixer job #%d source = %q (err=%v), want %q", bp.FixJobID, src, err, prePRFixSource)
 	}
 }
 
@@ -207,6 +211,9 @@ func TestQuotaReleaseThatFailsToWriteDoesNotShip(t *testing.T) {
 	if created, _, _, _ := g.snapshot(); len(created) != 0 {
 		t.Fatalf("a pull request opened around a round still pending: created=%d", len(created))
 	}
+	if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp != nil && bp.FixJobID != 0 {
+		t.Fatalf("fixer dispatched before release write succeeded: before_pr=%+v", bp)
+	}
 	if st := a.step(); st.state != StepWaiting {
 		t.Fatalf("step = %+v after a failed release, want it waiting to try again", st)
 	}
@@ -220,8 +227,11 @@ func TestQuotaReleaseThatFailsToWriteDoesNotShip(t *testing.T) {
 	if state != RoundFailed {
 		t.Fatalf("round state = %q once the write goes through, want it released", state)
 	}
-	if created, _, _, _ := g.snapshot(); len(created) != 1 {
-		t.Fatalf("PR not opened once the release was written: created=%d", len(created))
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("opened %d unarmed PRs once the release was written, want 0", len(created))
+	}
+	if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp == nil || bp.QuotaUnreviewed == "" || bp.FixJobID == 0 || bp.FixAttempts != 1 {
+		t.Fatalf("before_pr = %+v once the release was written, want QuotaUnreviewed and pre-PR fixer dispatched", bp)
 	}
 }
 
@@ -257,8 +267,10 @@ func TestQuotaReleasedPullRequestIsNeverArmedByMergeAutomatically(t *testing.T) 
 	a.endAudit(box, "done", "Missing bounds check")
 	a.tick(reviewAuditRecheck + time.Second)
 	a.s.Wait()
-	if created, _, _, _ := g.snapshot(); len(created) != 1 {
-		t.Fatalf("PR not opened: created=%d", len(created))
+	// Path 3.1 (WP-2378): long quota pause never opens an unarmed fallback PR
+	// (dispatches pre-PR fixer or escalates cleanly) and Merge automatically never arms.
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("unexpected unarmed PR opened: created=%d", len(created))
 	}
 	var arms int
 	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'pr.arm'`).Scan(&arms); err != nil {
@@ -377,15 +389,20 @@ func TestExhaustedInteractiveSessionReleasesOnLongQuotaPause(t *testing.T) {
 
 	a.tick(reviewAuditRecheck + time.Second)
 	a.s.Wait()
-	if created, _, _, _ := g.snapshot(); len(created) != 1 {
-		t.Fatalf("expected PR opened when session is 100%% exhausted: created=%d", len(created))
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("opened %d unarmed PRs when session is 100%% exhausted, want 0", len(created))
+	}
+	roundID := a.newestRoundID()
+	bp := roundBeforePR(a.ctx, a.s.db.R, roundID)
+	if bp == nil || bp.QuotaUnreviewed == "" || bp.FixJobID == 0 || bp.FixAttempts != 1 {
+		t.Fatalf("before_pr = %+v, want QuotaUnreviewed and pre-PR fixer dispatched", bp)
 	}
 	news, err := a.s.AwaitShipNews(a.ctx, ag, "antigravity-thr_100", "laptop", task.Key, 50*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if news.Outcome != ShipNewsPull {
-		t.Fatalf("AwaitShipNews = %+v, want ShipNewsPull after quota release", news)
+	if news.Outcome != ShipNewsWaiting {
+		t.Fatalf("AwaitShipNews = %+v, want ShipNewsWaiting while pre-PR fixer handles findings", news)
 	}
 }
 
@@ -857,8 +874,12 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		a.endAudit(box, "done", "Null check missing")
 		a.tick(reviewAuditRecheck + time.Second)
 		a.s.Wait()
-		if created, _, _, _ := g.snapshot(); len(created) != 1 {
-			t.Fatalf("PR did not open while Claude session was SessionWorking in wp ship: created=%d", len(created))
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("opened %d unarmed PRs while Claude session was SessionWorking in wp ship, want 0", len(created))
+		}
+		roundID := a.newestRoundID()
+		if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp == nil || bp.QuotaUnreviewed == "" || bp.FixJobID == 0 || bp.FixAttempts != 1 {
+			t.Fatalf("before_pr = %+v, want QuotaUnreviewed and pre-PR fixer dispatched", bp)
 		}
 	})
 

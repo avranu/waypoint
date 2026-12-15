@@ -837,6 +837,10 @@ func (s *Service) babysitJobFinished(ctx context.Context, e *Event) {
 		s.heldJobFinished(ctx, e)
 		return
 	}
+	if src == prePRFixSource {
+		s.prePRFixJobFinished(ctx, e)
+		return
+	}
 	if src != babysitSource {
 		return
 	}

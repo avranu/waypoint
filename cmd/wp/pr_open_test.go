@@ -544,7 +544,7 @@ func TestCLIPROpenAndShip(t *testing.T) {
 	}
 	e.wp("take", review.Key)
 	out = e.wp("ship", "--urgent", "-m", "Looks right")
-	if !strings.Contains(out, "it is "+viaDone.Key+"'s work, so not armed or babysat") || len(fg.created) != before+1 {
+	if !strings.Contains(out, "shared pull request with "+viaDone.Key+", already armed") || len(fg.created) != before+1 {
 		t.Errorf("another task's pull request:\n%s", out)
 	}
 	if !strings.Contains(out, "cut the line") {

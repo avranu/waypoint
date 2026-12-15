@@ -101,6 +101,10 @@ type roundIn struct {
 	// Ages: since the round started, and since the thing it waits on last changed
 	// (the check settled, the round ended, the audit ended).
 	SinceStart, SinceChange time.Duration
+	// FixJobActive is true while a pre-PR runner fixer job is queued or running
+	// on the round's pushed branch; FixAttempts counts dispatched fixer attempts.
+	FixJobActive bool
+	FixAttempts  int
 }
 
 // outcome kinds.
@@ -115,17 +119,20 @@ const (
 	doEnd
 	doReport
 	doHold
-	// doReleaseAfterRunEnded: the run ended (or its session did) with the round
-	// done, failed, skipped or interrupted for Waypoint's own reason, and the
-	// branch has no pull request. heldUnshipped, reviveHeldRounds,
-	// reaskHeldRound and reviewFirstAtStop all need an open run, so nothing
-	// else would ever pick it up: advanceRound opens it (releaseEnded), inside
-	// the window and with the back-off the round's ship tries keep.
+	// doReleaseAfterRunEnded: legacy constant kept for compatibility; decideRound
+	// and decideEnded now route unsettled rounds through doFix / doEscalate and
+	// cleanly finished rounds through doShip (WP-2378).
 	doReleaseAfterRunEnded
 	// doSettle: the pull request that existed when the round was scheduled was
 	// merged or closed while the run is open: nothing is opened, the round
 	// ends and the run with it.
 	doSettle
+	// doFix: dispatch a bounded pre-PR runner fixer on the pushed branch to
+	// address open/disagreed findings so review & ship can complete armed (WP-2378).
+	doFix
+	// doEscalate: keep the branch pushed with NO PR opened, halt the round
+	// cleanly, notify, and file a deduplicated human wp request (WP-2378).
+	doEscalate
 )
 
 type roundOut struct {
@@ -203,16 +210,45 @@ func decideOpens(in roundIn) roundOut {
 	return roundOut{Do: doShip}
 }
 
+// fixOrEscalate routes an unsettled pre-PR review round with actionable audit
+// findings to a bounded pre-PR runner fixer on the pushed branch (or waits if
+// one is already running), and escalates via human request without opening an
+// unarmed PR once attempts are exhausted or no actionable findings exist (WP-2378).
+func fixOrEscalate(in roundIn, why string) roundOut {
+	actionable := in.Audit == AuditDone && !in.ReadNothing &&
+		(in.Undecided > 0 || in.Check == checkDisagreed || in.Check == checkResolvedFixed)
+	if actionable {
+		if in.FixJobActive {
+			return roundOut{Do: doWait, For: "the pre-PR review fixer on the pushed branch", Until: time.Duration(babysitJobTimeout) * time.Second}
+		}
+		if in.FixAttempts < prePRFixMaxAttempts {
+			return roundOut{Do: doFix, Why: why}
+		}
+	}
+	return roundOut{Do: doEscalate, Why: why}
+}
+
 // undecidedAnswer is the one answer for a round whose findings are not all
-// decided, so a ship's question and the sweep agree on the same facts: while
-// a session is there and the wait isn't over, the session is told to decide
-// them; past the wait, or with no session, the round is released with its
-// findings carried. need is what the tell asks (needMarks for a ship).
+// decided: a live wp ship (ShipOpens) ALWAYS holds and tells the session to
+// decide them; otherwise while a live session is inside heldScreenWait it tells
+// the session, and once past the wait or with no session it dispatches the
+// bounded pre-PR fixer or escalates without opening an unarmed PR (WP-2378).
 func undecidedAnswer(in roundIn, need string) roundOut {
+	if in.ShipOpens {
+		until := heldScreenWait - in.SinceChange
+		if until <= 0 {
+			until = heldScreenWait
+		}
+		return roundOut{Do: doTell, Need: need, For: "the session to decide what the review found", Until: until}
+	}
 	if in.Session && in.SinceChange < heldScreenWait {
 		return roundOut{Do: doTell, Need: need, For: "the session to decide what the review found", Until: max(heldScreenWait-in.SinceChange, 0)}
 	}
-	return roundOut{Do: doRelease, Why: fmt.Sprintf("%s the review found weren't decided in %d hours", plural1(in.Undecided, "thing"), int(heldScreenWait.Hours()))}
+	why := fmt.Sprintf("%s the review found weren't decided in %d hours", plural1(in.Undecided, "thing"), int(heldScreenWait.Hours()))
+	if !in.Session {
+		why = fmt.Sprintf("%s the review found weren't decided and no session was left to take them up", plural1(in.Undecided, "thing"))
+	}
+	return fixOrEscalate(in, why)
 }
 
 // strandedShipWindow is how long after a round ended, or after its run or
@@ -229,6 +265,8 @@ func endOf(in roundIn) (roundOut, bool) {
 		return roundOut{}, false
 	case in.Unshipped && !in.RunOpen && in.State == RoundPending:
 		return roundOut{Do: doEnd, To: RoundSkipped, Why: "the run ended before the review started"}, true
+	case in.Unshipped && !in.RunOpen && in.State == RoundRunning && (in.Check == checkAgreed || in.Check == checkResolvedNoFix):
+		return roundOut{Do: doEnd, To: RoundDone, Why: "the review and check finished before the run ended"}, true
 	case in.Unshipped && !in.RunOpen && in.State == RoundRunning:
 		return roundOut{Do: doEnd, To: RoundInterrupted, Why: "the run ended during the review"}, true
 	case in.State == RoundPending && !in.Carried:
@@ -319,7 +357,7 @@ func decideRound(in roundIn) roundOut {
 			return roundOut{Do: doWait, For: "the review round its decision scheduled", Until: heldScreenWait}
 		}
 		if in.SinceChange >= heldScreenWait {
-			return roundOut{Do: doRelease, Why: "the review round its decision scheduled never settled"}
+			return roundOut{Do: doEscalate, Why: "the review round its decision scheduled never settled"}
 		}
 		return roundOut{Do: doWait, For: "the review round its decision scheduled", Until: left(heldScreenWait, in.SinceChange)}
 	}
@@ -334,17 +372,17 @@ func decideRound(in roundIn) roundOut {
 			return roundOut{Do: doTell, For: "the session to decide the marks the check disagrees with", Until: left(heldScreenWait, in.SinceChange)}
 		}
 		if !in.Session {
-			return roundOut{Do: doRelease, Why: fmt.Sprintf("the check of its marks disagreed with %s, and no session was left to take it up", plural1(in.CheckMarks, "mark"))}
+			return fixOrEscalate(in, fmt.Sprintf("the check of its marks disagreed with %s, and no session was left to take it up", plural1(in.CheckMarks, "mark")))
 		}
-		return roundOut{Do: doRelease, Why: fmt.Sprintf("the check of its marks disagreed with %s, and the session didn't take it up in %d hours", plural1(in.CheckMarks, "mark"), int(heldScreenWait.Hours()))}
+		return fixOrEscalate(in, fmt.Sprintf("the check of its marks disagreed with %s, and the session didn't take it up in %d hours", plural1(in.CheckMarks, "mark"), int(heldScreenWait.Hours())))
 	case checkResolvedFixed:
 		if in.Session && in.SinceChange < heldScreenWait {
 			return roundOut{Do: doWait, For: "the session to push its fix after the check", Until: left(heldScreenWait, in.SinceChange)}
 		}
 		if !in.Session {
-			return roundOut{Do: doRelease, Why: "the session marked a fix after the check of its marks, and no session was left to push it"}
+			return fixOrEscalate(in, "the session marked a fix after the check of its marks, and no session was left to push it")
 		}
-		return roundOut{Do: doRelease, Why: fmt.Sprintf("the session marked a fix after the check of its marks, and didn't push it in %d hours", int(heldScreenWait.Hours()))}
+		return fixOrEscalate(in, fmt.Sprintf("the session marked a fix after the check of its marks, and didn't push it in %d hours", int(heldScreenWait.Hours())))
 	case checkResolvedNoFix:
 		if in.Session && in.SessionWorking && in.SinceChange < heldScreenWait {
 			return roundOut{Do: doWait, For: "the session to finish its turn after deciding the check's marks", Until: left(heldScreenWait, in.SinceChange)}
@@ -359,12 +397,12 @@ func decideRound(in roundIn) roundOut {
 			return roundOut{Do: doShipCarried, Why: "the check of its marks didn't run"}
 		}
 		if in.SinceStart >= reviewRunMax+autopilotNothingRetry {
-			return roundOut{Do: doRelease, Why: "no report came back"}
+			return roundOut{Do: doEscalate, Why: "no report came back"}
 		}
 		return roundOut{Do: doWait, For: "the review's report", Until: left(reviewRunMax+autopilotNothingRetry, in.SinceStart)}
 	case RoundPending:
 		if in.SinceChange >= heldScreenWait {
-			return roundOut{Do: doRelease, Why: "the review didn't finish"}
+			return roundOut{Do: doEscalate, Why: "the review didn't finish"}
 		}
 		return roundOut{Do: doWait, For: "the review", Until: left(heldScreenWait, in.SinceChange)}
 	case RoundDone:
@@ -373,10 +411,10 @@ func decideRound(in roundIn) roundOut {
 		}
 		switch {
 		case in.Read == readFailed:
-			return roundOut{Do: doRelease, Why: "Waypoint couldn't read the review's report"}
+			return roundOut{Do: doEscalate, Why: "Waypoint couldn't read the review's report"}
 		case in.Read == readPending:
 			if in.SinceChange >= readWait {
-				return roundOut{Do: doRelease, Why: "Waypoint couldn't read the review's report in time"}
+				return roundOut{Do: doEscalate, Why: "Waypoint couldn't read the review's report in time"}
 			}
 			return roundOut{Do: doWait, For: "Waypoint to read the review's report", Until: left(readWait, in.SinceChange)}
 		case in.Undecided > 0:
@@ -389,12 +427,13 @@ func decideRound(in roundIn) roundOut {
 	if in.Release == "" {
 		return roundOut{Do: doHold, Why: "the review " + in.State}
 	}
-	return roundOut{Do: doRelease, Why: in.Release}
+	return fixOrEscalate(in, in.Release)
 }
 
 // decideEnded: a round whose run has ended and that no end of its own
-// applies to. Waypoint opens the pull request it left, unless something
-// leaves it alone for good (Settled says what).
+// applies to. Cleanly finished RoundDone rounds ship armed; unsettled rounds
+// route through bounded pre-PR fixer recovery or escalate without opening an
+// unarmed PR (WP-2378).
 func decideEnded(in roundIn) roundOut {
 	left := func(why string) roundOut { return roundOut{Do: doNothing, Settled: why} }
 	switch {
@@ -421,17 +460,47 @@ func decideEnded(in roundIn) roundOut {
 	case in.SinceEnd > strandedShipWindow:
 		return left("it ended longer ago than Waypoint keeps trying")
 	}
+	if in.Check == checkQueued || in.Check == checkRunning {
+		if in.SinceChange >= checkPatience+heldScreenWait {
+			return roundOut{Do: doEscalate, Why: "the check of its marks never settled"}
+		}
+		return roundOut{Do: doWait, For: "the check of the marks", Until: max(checkPatience+heldScreenWait-in.SinceChange, 0)}
+	}
 	switch in.State {
 	case RoundDone:
 		if out, ok := noReviewAnswer(in); ok {
 			return out
 		}
-		return roundOut{Do: doReleaseAfterRunEnded, Why: "its adversarial review finished and the run ended before its pull request opened"}
+		if in.FixJobActive {
+			return roundOut{Do: doWait, For: "the pre-PR review fixer on the pushed branch", Until: time.Duration(babysitJobTimeout) * time.Second}
+		}
+		if in.Undecided > 0 {
+			return fixOrEscalate(in, fmt.Sprintf("%s the review found weren't decided and the session ended", plural1(in.Undecided, "thing")))
+		}
+		if in.Check == checkDisagreed {
+			return fixOrEscalate(in, fmt.Sprintf("the check of its marks disagreed with %s and the session ended", plural1(in.CheckMarks, "mark")))
+		}
+		if in.Check == checkResolvedFixed {
+			return fixOrEscalate(in, "the session marked a fix after the check of its marks and ended before pushing it")
+		}
+		if in.Read == readFailed {
+			return roundOut{Do: doEscalate, Why: "Waypoint couldn't read the review's report"}
+		}
+		if in.Read == readPending {
+			if in.SinceChange >= readWait {
+				return roundOut{Do: doEscalate, Why: "Waypoint couldn't read the review's report in time"}
+			}
+			return roundOut{Do: doWait, For: "Waypoint to read the review's report", Until: max(readWait-in.SinceChange, 0)}
+		}
+		if in.Check == checkDidnt {
+			return roundOut{Do: doShipCarried, Why: "the check of its marks didn't run"}
+		}
+		return roundOut{Do: doShip}
 	case RoundFailed, RoundSkipped, RoundInterrupted:
 		if in.Release == "" {
 			return left("a person's decision, or a new ask for the review, stands")
 		}
-		return roundOut{Do: doReleaseAfterRunEnded, Why: in.Release + "; the run ended before its pull request opened"}
+		return fixOrEscalate(in, in.Release)
 	}
 	return left("the round ends in its own state first")
 }
@@ -468,6 +537,16 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 	if bp := roundBeforePR(ctx, s.db.R, id); bp != nil {
 		in.Unshipped = true
 		in.Halted = bp.ShipStop != ""
+		in.FixAttempts = bp.FixAttempts
+		if bp.FixJobID != 0 {
+			job, jerr := s.lookupPrePRFixJob(ctx, bp.FixJobID)
+			if jerr != nil && !errors.Is(jerr, ErrNotFound) && !errors.Is(jerr, sql.ErrNoRows) {
+				return in, jerr
+			}
+			if jerr == nil && job != nil && (job.State == "queued" || job.State == "running") {
+				in.FixJobActive = true
+			}
+		}
 		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft') AND (head_repo = '' OR head_repo = repo COLLATE NOCASE))`, bp.Repo, bp.Branch).Scan(&in.PROpen); err != nil {
 			return in, err
 		}
@@ -880,13 +959,6 @@ func (s *Service) endedFacts(ctx context.Context, r *roundRow, in *roundIn) erro
 	return nil
 }
 
-// releaseEnded is the release of a round whose run ended
-// (doReleaseAfterRunEnded): the pull request opens without the review, or
-// with what it found carried to its gate, as it would have in an open run.
-func (s *Service) releaseEnded(ctx context.Context, id int64, out roundOut) error {
-	return s.shipRound(ctx, shipRoundIn{round: id, why: out.Why + "; its session had ended or moved on by then", ended: true})
-}
-
 // settleRound ends a round whose pull request was merged or closed while the
 // run was open (doSettle), and the run with it: nothing is opened. It also
 // clears any prior ship_first retry marker so shipSettledRounds does not
@@ -950,44 +1022,21 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 			s.cancelEndedRoundNews(ctx, id, r)
 		}
 		return out, err
-	case doReleaseAfterRunEnded:
-		unverifiedPost, uerr := s.hasUnverifiedPostCheckFix(ctx, id, in.AuditID, in.Check)
-		if uerr != nil {
-			err = uerr
-		} else {
-			if unverifiedPost {
-				// Audit #2837.1, #2865.3: ended-run release of a round with an
-				// unpushed/unverified post-check fix or unfinished follow-up commit
-				// check must persist unchecked_post_check so MergePR/autoArm/
-				// armByLabel refuse to arm the stale commit until verified.
-				s.noteUncheckedPostCheck(ctx, id)
-			}
-			err = s.releaseEnded(ctx, id, out)
+	case doFix:
+		err = s.dispatchPrePRFixer(ctx, id, out.Why)
+	case doEscalate, doRelease, doReleaseAfterRunEnded:
+		if r != nil && r.state == RoundRunning {
+			s.setRoundNow(ctx, id, []string{RoundRunning}, RoundFailed, out.Why)
+			r, _ = roundByID(ctx, s.db.R, id)
 		}
-	case doShip, doShipCarried, doFinish:
-		err = s.shipReviewed(ctx, id)
-	case doRelease:
-		unverifiedPost, uerr := s.hasUnverifiedPostCheckFix(ctx, id, in.AuditID, in.Check)
-		if uerr != nil {
-			err = uerr
-		} else {
-			if unverifiedPost {
-				// Audit #2825.1, #2865.3: releasing a round with an unpushed/unverified
-				// post-check fix or unfinished follow-up commit check must persist
-				// unchecked_post_check so MergePR/autoArm/armByLabel refuse to arm
-				// the stale commit until verified.
-				s.noteUncheckedPostCheck(ctx, id)
-			}
-			err = s.shipRound(ctx, shipRoundIn{round: id, why: out.Why})
-		}
+		err = s.escalateUnsettledRound(ctx, id, r, out.Why)
 		if err == nil {
-			if r != nil && r.state == RoundRunning {
-				s.setRoundNow(ctx, id, []string{RoundRunning}, RoundFailed, out.Why)
-			}
 			s.cancelEndedRoundNews(ctx, id, r)
 		}
+	case doShip, doShipCarried, doFinish:
+		err = s.shipRound(ctx, shipRoundIn{round: id, allowEnded: !in.RunOpen})
 	}
-	if out.Do == doShip || out.Do == doShipCarried || out.Do == doRelease || out.Do == doFinish || out.Do == doReleaseAfterRunEnded {
+	if out.Do == doShip || out.Do == doShipCarried || out.Do == doFinish {
 		key := ""
 		if r != nil {
 			key = r.label()

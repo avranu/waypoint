@@ -382,8 +382,8 @@ func TestRescueStrandedBranchOpensPRAutomatically(t *testing.T) {
 		t.Fatalf("created rescue PRs = %d (%+v), want 1", len(sf.created), sf.created)
 	}
 	got := sf.created[0]
-	if got.Head != "wp-2077-pipeline-foundation" || got.Base != "main" || !got.Draft {
-		t.Fatalf("rescue PR head=%q base=%q draft=%v, want wp-2077-pipeline-foundation -> main draft=true", got.Head, got.Base, got.Draft)
+	if got.Head != "wp-2077-pipeline-foundation" || got.Base != "main" || got.Draft {
+		t.Fatalf("rescue PR head=%q base=%q draft=%v, want wp-2077-pipeline-foundation -> main draft=false", got.Head, got.Base, got.Draft)
 	}
 	if !strings.Contains(got.Body, "#680") || !strings.Contains(got.Body, "#694") {
 		t.Errorf("rescue PR body missing stranded PR numbers: %q", got.Body)

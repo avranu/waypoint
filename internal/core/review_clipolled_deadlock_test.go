@@ -101,66 +101,37 @@ func TestCLIPolledRoundRunningPastDeadlineReleasesUnarmed(t *testing.T) {
 	}
 
 	// Cross the reviewRunMax + autopilotNothingRetry (3h05m) boundary and tick.
+	// Path 3.1 (WP-2378): escalates cleanly with NO unarmed fallback PR opened.
 	a.tick(2 * time.Minute)
 	a.s.Wait()
 
 	created, _, _, _ := g.snapshot()
-	if len(created) != 1 {
-		var stState, stReason, stDetail string
-		_ = a.s.db.R.QueryRow(`SELECT state, reason, detail FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stState, &stReason, &stDetail)
-		t.Fatalf("after 3h05m deadline, opened %d PRs (want 1); step=(%s,%s,%q)", len(created), stState, stReason, stDetail)
+	if len(created) != 0 {
+		t.Fatalf("after 3h05m deadline, opened %d PRs, want 0 (must escalate instead of opening unarmed fallback PR)", len(created))
 	}
-	if !strings.Contains(created[0].Body, "left unarmed") {
-		t.Errorf("PR body should note fail-closed unarmed release, got %q", created[0].Body)
-	}
-
-	// ADR147/ADR166 fail-closed: PR must be unarmed and babysat.
-	var prID int64
-	var armedAt sql.NullInt64
-	if err := a.s.db.R.QueryRow(`SELECT id, armed_at FROM pull_requests WHERE head_ref = ? ORDER BY id DESC LIMIT 1`, "wp-2258-timeout").Scan(&prID, &armedAt); err != nil {
-		t.Fatal(err)
-	}
-	if armedAt.Valid {
-		t.Fatalf("unreported/timed-out release armed auto-merge (armed_at=%d), must fail closed", armedAt.Int64)
-	}
-	var babysat int
-	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM babysits WHERE pr_id = ?`, prID).Scan(&babysat); err != nil {
-		t.Fatal(err)
-	}
-	if babysat != 1 {
-		t.Errorf("babysits = %d, want 1", babysat)
-	}
-
-	// Audit must be carried to the PR so undecided findings hold its review gate.
-	var carriedPR sql.NullInt64
-	if err := a.s.db.R.QueryRow(`SELECT pr_id FROM code_audits WHERE id = ?`, auditID).Scan(&carriedPR); err != nil {
-		t.Fatal(err)
-	}
-	if !carriedPR.Valid || carriedPR.Int64 != prID {
-		t.Errorf("audit %d pr_id = %v, want %d", auditID, carriedPR, prID)
-	}
-
-	// Round ended (skipped by Waypoint's ShipSkip release) with ship_done=true;
-	// run ended; task moved to In Review.
 	var reason string
 	if err := a.s.db.R.QueryRow(`SELECT state, reason FROM work_log WHERE id = ?`, roundID).Scan(&state, &reason); err != nil {
 		t.Fatal(err)
 	}
-	if (state != RoundSkipped && state != RoundFailed) || !strings.Contains(reason, "no report came back") {
-		t.Errorf("round = (%q, %q), want (skipped/failed, containing 'no report came back')", state, reason)
+	if state != RoundFailed || !strings.Contains(reason, "no report came back") {
+		t.Errorf("round = (%q, %q), want (%q, containing 'no report came back')", state, reason, RoundFailed)
 	}
-	if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp == nil || !bp.ShipDone {
-		t.Errorf("before_pr = %+v, want ShipDone=true", bp)
+	if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp == nil || bp.ShipStop == "" {
+		t.Errorf("before_pr = %+v, want ShipStop set", bp)
 	}
-	if ended, outcome := a.heldRun(); !ended.Valid || outcome != "done" {
-		t.Errorf("held run = (ended=%v, outcome=%q), want ended done", ended, outcome)
+	var reqCount int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id = ?`, fmt.Sprintf("%s%d", prePRRequestKey, roundID)).Scan(&reqCount); err != nil || reqCount != 1 {
+		t.Errorf("escalation request count = %d (%v), want 1", reqCount, err)
+	}
+	if ended, outcome := a.heldRun(); !ended.Valid || outcome != "released" {
+		t.Errorf("held run = (ended=%v, outcome=%q), want ended released", ended, outcome)
 	}
 	d, err := a.s.GetIssue(a.ctx, a.admin, task.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Status.Name != "In Review" || d.ClaimedBy != "" {
-		t.Errorf("task = (%q, claimed=%q), want In Review unclaimed", d.Status.Name, d.ClaimedBy)
+	if d.ClaimedBy != "" {
+		t.Errorf("task still claimed by %q", d.ClaimedBy)
 	}
 
 	// Stale review:<round> session message must be cancelled and step stopped.
@@ -172,24 +143,37 @@ func TestCLIPolledRoundRunningPastDeadlineReleasesUnarmed(t *testing.T) {
 	if queued != 0 {
 		t.Errorf("queued review:%d session messages = %d, want 0", roundID, queued)
 	}
-	var stepState, stepReason string
-	if err := a.s.db.R.QueryRow(`SELECT state, reason FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState, &stepReason); err != nil {
+	var stepState string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState); err != nil {
 		t.Fatal(err)
 	}
-	if stepState != StepStopped || stepReason != "shipped" {
-		t.Errorf("step = (%q, %q), want (%q, %q)", stepState, stepReason, StepStopped, "shipped")
+	if stepState != StepStopped {
+		t.Errorf("step = %q, want %q", stepState, StepStopped)
 	}
+	_ = auditID
 }
 
-// WP-2258 Bug 1 (transient forge failure on 3h05m release): when the forge
-// returns a transient error at the 3h05m release, advanceStep must keep the
-// step waiting for heldShipRetry (using ShipFirst, not stale round updated_at)
-// and ship cleanly once the forge recovers.
+// WP-2258 Bug 1 (transient forge failure on reviewed ship): when the forge
+// returns a transient error on a settled reviewed round, advanceStep keeps the
+// step waiting for heldShipRetry and ships cleanly once the forge recovers.
 func TestCLIPolledRoundRunningPastDeadlineRetriesTransientForgeError(t *testing.T) {
-	a, g, _, sid, _, roundID, _ := cliPolledRunningEnv(t, "wp-2258-retry", true)
+	a, g, _, sid, _, roundID, auditID := cliPolledRunningEnv(t, "wp-2258-retry", true)
+	now := a.s.nowMS()
+	if _, err := a.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'rejected', note = 'Safe', decided_at = ? WHERE audit_id = ?`, now, auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET before_pr = json_set(before_pr, '$.shipped_head_sha', ?, '$.shipped_head_time', ?) WHERE id = ?`,
+		shippedHead, shippedHeadTime, roundID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, purpose, status, owner_id, request_key, session_id, created_at, finished_at, settled_at)
+		VALUES (?, 1, 'acme/app', 'branch', 'wp-2258-retry', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.p.ID, shippedHead, AuditCheck, AuditDone, a.admin.User.ID, fmt.Sprintf(checkAuditKey, roundID), sid, now, now, now); err != nil {
+		t.Fatal(err)
+	}
 	g.createErr = &forgeAPIError{status: 503, body: "upstream unavailable"}
 
-	a.tick(reviewRunMax + autopilotNothingRetry + time.Minute)
+	a.tick(reviewAuditRecheck + time.Second)
 	a.s.Wait()
 	var stepState, stepReason string
 	if err := a.s.db.R.QueryRow(`SELECT state, reason FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState, &stepReason); err != nil {
@@ -199,7 +183,7 @@ func TestCLIPolledRoundRunningPastDeadlineRetriesTransientForgeError(t *testing.
 		t.Fatalf("on first transient forge error, step = (%q, %q), want (%q, %q)", stepState, stepReason, StepWaiting, WaitJob)
 	}
 
-	// Forge recovers; next retry opens the PR unarmed and stops the step.
+	// Forge recovers; next retry opens the reviewed PR and stops the step.
 	g.createErr = nil
 	a.tick(5 * time.Minute)
 	a.s.Wait()
@@ -210,8 +194,8 @@ func TestCLIPolledRoundRunningPastDeadlineRetriesTransientForgeError(t *testing.
 	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
 		t.Fatal(err)
 	}
-	if state != RoundSkipped && state != RoundFailed {
-		t.Errorf("round state = %q, want skipped or failed", state)
+	if state != RoundDone {
+		t.Errorf("round state = %q, want %q", state, RoundDone)
 	}
 	if err := a.s.db.R.QueryRow(`SELECT state FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState); err != nil {
 		t.Fatal(err)
@@ -222,15 +206,27 @@ func TestCLIPolledRoundRunningPastDeadlineRetriesTransientForgeError(t *testing.
 }
 
 // WP-2258 Bug 1 (transient forge failure past heldShipRetry): if the forge stays
-// down past heldShipRetry (30m), advanceStep stops the step and shipSettledRounds
-// continues retrying the skipped/released open-run round until the forge recovers.
+// down past heldShipRetry (30m) on a settled reviewed round, advanceStep stops
+// the step and shipSettledRounds continues retrying and respecting negative exclusions.
 func TestCLIPolledRoundRunningPastDeadlineHandsOffToShipSettledRounds(t *testing.T) {
-	a, g, _, sid, _, roundID, _ := cliPolledRunningEnv(t, "wp-2258-handoff", true)
+	a, g, _, sid, _, roundID, auditID := cliPolledRunningEnv(t, "wp-2258-handoff", true)
+	now0 := a.s.nowMS()
+	if _, err := a.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'rejected', note = 'Safe', decided_at = ? WHERE audit_id = ?`, now0, auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = 'done', ended_at = ?, before_pr = json_set(before_pr, '$.shipped_head_sha', ?, '$.shipped_head_time', ?) WHERE id = ?`,
+		now0, shippedHead, shippedHeadTime, roundID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, purpose, status, owner_id, request_key, session_id, created_at, finished_at, settled_at)
+		VALUES (?, 1, 'acme/app', 'branch', 'wp-2258-handoff', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.p.ID, shippedHead, AuditCheck, AuditDone, a.admin.User.ID, fmt.Sprintf(checkAuditKey, roundID), sid, now0, now0, now0); err != nil {
+		t.Fatal(err)
+	}
 	g.createErr = &forgeAPIError{status: 503, body: "upstream unavailable"}
 
-	// First failure at 3h05m sets ShipFirst and keeps step waiting (while
-	// skipRound already moved work_log.state to RoundSkipped).
-	a.tick(reviewRunMax + autopilotNothingRetry + time.Minute)
+	// First failure sets ShipFirst and keeps step waiting.
+	a.tick(reviewAuditRecheck + time.Second)
 	a.s.Wait()
 	// Bump work_log.updated_at mid-outage to prove the 30m heldShipRetry window
 	// stays anchored at ShipFirst rather than resetting on updated_at writes.
@@ -243,18 +239,12 @@ func TestCLIPolledRoundRunningPastDeadlineHandsOffToShipSettledRounds(t *testing
 	a.setClock(a.clockNow().Add(11 * time.Minute))
 	a.s.RunAutopilot(a.ctx)
 	a.s.Wait()
-	var stepState, stepReason, roundState string
+	var stepState, stepReason string
 	if err := a.s.db.R.QueryRow(`SELECT state, reason FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState, &stepReason); err != nil {
 		t.Fatal(err)
 	}
 	if stepState != StepStopped || stepReason != "unshipped" {
 		t.Fatalf("after heldShipRetry of forge 503s, step = (%q, %q), want (%q, %q)", stepState, stepReason, StepStopped, "unshipped")
-	}
-	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&roundState); err != nil {
-		t.Fatal(err)
-	}
-	if roundState != RoundSkipped {
-		t.Fatalf("before handoff sweep, round state = %q, want %q", roundState, RoundSkipped)
 	}
 
 	// Negative exclusion (Audit #3598.3): before ShipNext is due, shipSettledRounds
@@ -290,8 +280,8 @@ func TestCLIPolledRoundRunningPastDeadlineHandsOffToShipSettledRounds(t *testing
 		}
 		a.s.shipSettledRounds(a.ctx)
 		a.s.Wait()
-		if created, _, _, _ := g.snapshot(); len(created) != 0 {
-			t.Fatalf("shipSettledRounds shipped excluded %s round: %+v", excluded.name, created)
+		if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp != nil && bp.ShipStop != "" {
+			t.Fatalf("shipSettledRounds escalated excluded %s round: %+v", excluded.name, bp)
 		}
 	}
 
@@ -312,8 +302,8 @@ func TestCLIPolledRoundRunningPastDeadlineHandsOffToShipSettledRounds(t *testing
 	}
 	a.s.shipSettledRounds(a.ctx)
 	a.s.Wait()
-	if created, _, _, _ := g.snapshot(); len(created) != 0 {
-		t.Fatalf("at 2 real + 2 replaced/restarted interrupts, shipSettledRounds opened %+v, want 0", created)
+	if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp != nil && bp.ShipStop != "" {
+		t.Fatalf("at 2 real + 2 replaced/restarted interrupts, shipSettledRounds escalated early: %+v", bp)
 	}
 
 	// Audit #3652.3: 55 newer open-run failed rows whose ship_first is past
@@ -330,9 +320,9 @@ func TestCLIPolledRoundRunningPastDeadlineHandsOffToShipSettledRounds(t *testing
 		}
 	}
 
-	// Positive threshold test (Audit #3598.5 & #3652.5): reaching reviewInterruptsMax
+	// Positive threshold test (Audit #3598.5 & #3652.5, WP-2378): reaching reviewInterruptsMax
 	// (3) non-replaced interrupts makes the open-run interrupted row selectable and
-	// opens its PR unarmed even behind 55 newer not-yet-due open-run rows.
+	// escalates cleanly (0 PRs opened, ShipStop set) even behind 55 newer not-yet-due rows.
 	if _, err := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, project_id, kind, state, session_id, user_id, agent, reason, created_at, updated_at)
 		SELECT issue_id, project_id, 'review', 'interrupted', session_id, user_id, agent, 'session cleared', ?, ? FROM work_log WHERE id = ?`,
 		now-60_000, now-60_000, roundID); err != nil {
@@ -340,23 +330,35 @@ func TestCLIPolledRoundRunningPastDeadlineHandsOffToShipSettledRounds(t *testing
 	}
 	a.s.shipSettledRounds(a.ctx)
 	a.s.Wait()
-	if created, _, _, _ := g.snapshot(); len(created) != 1 || created[0].Head != "wp-2258-handoff" {
-		t.Fatalf("at reviewInterruptsMax interrupts, shipSettledRounds opened %+v, want 1 PR for wp-2258-handoff", created)
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("at reviewInterruptsMax interrupts, opened %+v, want 0 (must escalate instead of unarmed PR)", created)
 	}
-	if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp == nil || !bp.ShipDone {
-		t.Errorf("before_pr = %+v, want ShipDone=true", bp)
+	if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp == nil || bp.ShipStop == "" {
+		t.Errorf("before_pr = %+v, want ShipStop set after escalation", bp)
 	}
 }
 
-// WP-2258 (Audit #3598.6 & #3652.5): taskless (issue_id IS NULL, run_id IS NULL)
-// held round hitting the 3h05m deadline with a forge outage hands off cleanly to
-// shipSettledRounds' taskless open-session clause, respecting the taskless
-// reviewInterruptsMax count and replaced/restarted exclusions.
+// WP-2258 (Audit #3598.6 & #3652.5, WP-2378): taskless (issue_id IS NULL, run_id IS NULL)
+// held round hands off cleanly to shipSettledRounds' taskless open-session clause,
+// respecting the taskless reviewInterruptsMax count and replaced/restarted exclusions.
 func TestCLIPolledTasklessRoundRunningHandsOffToShipSettledRounds(t *testing.T) {
-	a, g, _, sid, _, roundID, _ := cliPolledRunningEnv(t, "wp-2258-tl-handoff", false)
+	a, g, _, sid, _, roundID, auditID := cliPolledRunningEnv(t, "wp-2258-tl-handoff", false)
+	now0 := a.s.nowMS()
+	if _, err := a.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'rejected', note = 'Safe', decided_at = ? WHERE audit_id = ?`, now0, auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = 'done', ended_at = ?, before_pr = json_set(before_pr, '$.shipped_head_sha', ?, '$.shipped_head_time', ?) WHERE id = ?`,
+		now0, shippedHead, shippedHeadTime, roundID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, purpose, status, owner_id, request_key, session_id, created_at, finished_at, settled_at)
+		VALUES (?, 1, 'acme/app', 'branch', 'wp-2258-tl-handoff', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.p.ID, shippedHead, AuditCheck, AuditDone, a.admin.User.ID, fmt.Sprintf(checkAuditKey, roundID), sid, now0, now0, now0); err != nil {
+		t.Fatal(err)
+	}
 	g.createErr = &forgeAPIError{status: 503, body: "upstream unavailable"}
 
-	a.tick(reviewRunMax + autopilotNothingRetry + time.Minute)
+	a.tick(reviewAuditRecheck + time.Second)
 	a.s.Wait()
 	a.setClock(a.clockNow().Add(heldShipRetry + time.Minute))
 	a.s.RunAutopilot(a.ctx)
@@ -373,7 +375,7 @@ func TestCLIPolledTasklessRoundRunningHandsOffToShipSettledRounds(t *testing.T) 
 	a.setClock(a.clockNow().Add(heldShipRetry + time.Minute))
 	now := a.s.nowMS()
 	// Exercise taskless RoundInterrupted count: 2 real + 2 replaced/restarted
-	// interrupts must NOT select the round; the 3rd real interrupt MUST select it.
+	// interrupts must NOT select the round; the 3rd real interrupt MUST select and escalate it.
 	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ?, reason = 'session cleared' WHERE id = ?`, RoundInterrupted, roundID); err != nil {
 		t.Fatal(err)
 	}
@@ -386,8 +388,8 @@ func TestCLIPolledTasklessRoundRunningHandsOffToShipSettledRounds(t *testing.T) 
 	}
 	a.s.shipSettledRounds(a.ctx)
 	a.s.Wait()
-	if created, _, _, _ := g.snapshot(); len(created) != 0 {
-		t.Fatalf("taskless round at 2 real + 2 replaced/restarted interrupts opened %+v, want 0", created)
+	if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp != nil && bp.ShipStop != "" {
+		t.Fatalf("taskless round at 2 real + 2 replaced/restarted interrupts escalated early: %+v", bp)
 	}
 
 	if _, err := a.s.db.W.Exec(`INSERT INTO work_log(project_id, kind, state, session_id, user_id, agent, reason, before_pr, created_at, updated_at)
@@ -397,11 +399,11 @@ func TestCLIPolledTasklessRoundRunningHandsOffToShipSettledRounds(t *testing.T) 
 	}
 	a.s.shipSettledRounds(a.ctx)
 	a.s.Wait()
-	if created, _, _, _ := g.snapshot(); len(created) != 1 || created[0].Head != "wp-2258-tl-handoff" {
-		t.Fatalf("taskless shipSettledRounds opened %+v, want 1 PR for wp-2258-tl-handoff", created)
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("taskless shipSettledRounds opened %+v, want 0 (must escalate instead of unarmed PR)", created)
 	}
-	if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp == nil || !bp.ShipDone {
-		t.Errorf("taskless before_pr = %+v, want ShipDone=true", bp)
+	if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp == nil || bp.ShipStop == "" {
+		t.Errorf("taskless before_pr = %+v, want ShipStop set after escalation", bp)
 	}
 }
 
@@ -759,16 +761,10 @@ func TestCLIPolledRoundRunningNonWaitOutcomes(t *testing.T) {
 		if state != RoundInterrupted || stepState != StepStopped {
 			t.Errorf("doEnd: round=%q step=%q, want interrupted/stopped", state, stepState)
 		}
-		// Released after run ended: opens PR unarmed so work isn't stranded.
-		if created, _, _, _ := g.snapshot(); len(created) != 1 {
-			t.Fatalf("doEnd: opened %d PRs after run ended, want 1", len(created))
-		}
-		var armedAt sql.NullInt64
-		if err := a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE head_ref = 'wp-2258-doend' ORDER BY id DESC LIMIT 1`).Scan(&armedAt); err != nil {
-			t.Fatal(err)
-		}
-		if armedAt.Valid {
-			t.Errorf("doEnd: expected unarmed release after interrupted review")
+		// Path 3.1 (WP-2378): interrupted review on ended run dispatches pre-PR
+		// fixer or escalates cleanly without opening an unarmed fallback PR.
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("doEnd: opened %d unarmed PRs after run ended, want 0", len(created))
 		}
 		var queued int
 		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key = ? AND state = 'queued'`,
@@ -939,11 +935,11 @@ func TestReviveHeldRoundsPicksOnePerSessionPerPass(t *testing.T) {
 	}
 }
 
-// WP-2258 (Audit #3552.1, #3598.2, #3598.11, #3598.16): when Waypoint releases
-// a held round (ShipSkip, byWaypoint: true), skipRound cancels any queued
-// review-compact job and stops a StepStarting step for that round immediately
-// (even if CreatePR later fails with 503), while never stopping a StepStarting
-// step carrying a different round on the same session.
+// WP-2258 (Audit #3552.1, #3598.2, #3598.11, #3598.16) & WP-2378: when Waypoint
+// halts/escalates an unsettled held round (shipRound with why != ""), it opens
+// no unarmed PR, cancels any queued review-compact job, and stops a StepStarting
+// step for that round immediately, while never stopping a StepStarting step
+// carrying a different round on the same session.
 func TestHeldReleaseStopsStartingStepAfterOpen(t *testing.T) {
 	t.Run("stops_starting_and_cancels_compact_even_on_503", func(t *testing.T) {
 		a, g, _, sid, _, roundID, _ := cliPolledRunningEnv(t, "wp-2258-starting-503", true)
@@ -957,15 +953,18 @@ func TestHeldReleaseStopsStartingStepAfterOpen(t *testing.T) {
 			t.Fatal(err)
 		}
 		g.createErr = &forgeAPIError{status: 503, body: "down"}
-		if err := a.s.shipRound(a.ctx, shipRoundIn{round: roundID, why: "no report came back"}); err == nil {
-			t.Fatal("expected 503 error from CreatePR")
+		if err := a.s.shipRound(a.ctx, shipRoundIn{round: roundID, why: "no report came back"}); err != nil {
+			t.Fatalf("unexpected error escalating unsettled round: %v", err)
+		}
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("opened %d unarmed PRs, want 0", len(created))
 		}
 		var stepState, stepReason, compactState string
 		if err := a.s.db.R.QueryRow(`SELECT state, reason FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState, &stepReason); err != nil {
 			t.Fatal(err)
 		}
-		if stepState != StepStopped || stepReason != "shipped" {
-			t.Errorf("on 503 release, StepStarting step = (%q, %q), want (%q, %q)", stepState, stepReason, StepStopped, "shipped")
+		if stepState != StepStopped || stepReason != "stopped" {
+			t.Errorf("on unsettled escalation, StepStarting step = (%q, %q), want (%q, %q)", stepState, stepReason, StepStopped, "stopped")
 		}
 		if err := a.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE source = ? AND source_id = ?`, reviewCompactSource, roundID).Scan(&compactState); err != nil {
 			t.Fatal(err)
@@ -995,8 +994,8 @@ func TestHeldReleaseStopsStartingStepAfterOpen(t *testing.T) {
 		if err := a.s.shipRound(a.ctx, shipRoundIn{round: roundID, why: "no report came back"}); err != nil {
 			t.Fatal(err)
 		}
-		if created, _, _, _ := g.snapshot(); len(created) != 1 {
-			t.Fatalf("opened %d PRs, want 1", len(created))
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("opened %d unarmed PRs, want 0", len(created))
 		}
 		var stepState string
 		var gotReview sql.NullInt64
@@ -1008,9 +1007,9 @@ func TestHeldReleaseStopsStartingStepAfterOpen(t *testing.T) {
 		}
 	})
 
-	// Audit #3622.2 / #3598.11: when the round is already RoundFailed (so
-	// skipRound does not run in reviewFirstOnce), shipRecord's stopReviewCompact
-	// cancels the queued review-compact job and stops the StepStarting step.
+	// Audit #3622.2 / #3598.11: when the round is already RoundFailed,
+	// stopShipWith still cancels the queued review-compact job and stops the
+	// StepStarting step without opening an unarmed PR.
 	t.Run("shipRecord_cancels_compact_when_skipRound_not_called", func(t *testing.T) {
 		a, g, _, sid, _, roundID, _ := cliPolledRunningEnv(t, "wp-2258-shiprecord-compact", true)
 		now := a.s.nowMS()
@@ -1028,21 +1027,21 @@ func TestHeldReleaseStopsStartingStepAfterOpen(t *testing.T) {
 		if err := a.s.shipRound(a.ctx, shipRoundIn{round: roundID, why: "no report came back"}); err != nil {
 			t.Fatal(err)
 		}
-		if created, _, _, _ := g.snapshot(); len(created) != 1 {
-			t.Fatalf("opened %d PRs, want 1", len(created))
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("opened %d unarmed PRs, want 0", len(created))
 		}
 		var stepState, stepReason, compactState string
 		if err := a.s.db.R.QueryRow(`SELECT state, reason FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState, &stepReason); err != nil {
 			t.Fatal(err)
 		}
-		if stepState != StepStopped || stepReason != "shipped" {
-			t.Errorf("step = (%q, %q), want (%q, %q)", stepState, stepReason, StepStopped, "shipped")
+		if stepState != StepStopped || stepReason != "stopped" {
+			t.Errorf("step = (%q, %q), want (%q, %q)", stepState, stepReason, StepStopped, "stopped")
 		}
 		if err := a.s.db.R.QueryRow(`SELECT state FROM runner_jobs WHERE source = ? AND source_id = ?`, reviewCompactSource, roundID).Scan(&compactState); err != nil {
 			t.Fatal(err)
 		}
 		if compactState != "cancelled" {
-			t.Errorf("queued review-compact job state = %q, want 'cancelled' via shipRecord", compactState)
+			t.Errorf("queued review-compact job state = %q, want 'cancelled' via stopShipWith", compactState)
 		}
 	})
 }
@@ -1144,15 +1143,28 @@ func TestNonCLIIdleRoundRunningAdvancesOnAgreeingCheck(t *testing.T) {
 // with StopYours ("Waypoint keeps retrying in the background") and hands off
 // cleanly to shipSettledRounds once the forge recovers.
 func TestCLIPolledEndedRunForgeOutageStopsWithBackgroundRetry(t *testing.T) {
-	a, g, _, sid, _, roundID, _ := cliPolledRunningEnv(t, "wp-2258-ended-outage", true)
+	a, g, _, sid, _, roundID, auditID := cliPolledRunningEnv(t, "wp-2258-ended-outage", true)
 	now := a.s.nowMS()
+	// Mark findings cleanly decided with agreeing mark check and RoundDone so
+	// decideEnded returns doShip (exercising ended-run forge outage retry + handoff).
+	if _, err := a.s.db.W.Exec(`UPDATE code_audit_findings SET severity = 'low', state = 'rejected', note = 'Safe', decided_at = ? WHERE audit_id = ?`, now, auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = 'done', ended_at = ?, before_pr = json_set(before_pr, '$.shipped_head_sha', ?, '$.shipped_head_time', ?) WHERE id = ?`,
+		now, shippedHead, shippedHeadTime, roundID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, purpose, status, owner_id, request_key, session_id, created_at, finished_at, settled_at)
+		VALUES (?, 1, 'acme/app', 'branch', 'wp-2258-ended-outage', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		a.p.ID, shippedHead, AuditCheck, AuditDone, a.admin.User.ID, fmt.Sprintf(checkAuditKey, roundID), sid, now, now, now); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := a.s.db.W.Exec(`UPDATE agent_runs SET ended_at = ?, outcome = 'done' WHERE id = (SELECT run_id FROM work_log WHERE id = ?)`, now, roundID); err != nil {
 		t.Fatal(err)
 	}
 	g.createErr = &forgeAPIError{status: 503, body: "upstream outage"}
 
-	// First tick: decideRound returns doEnd (run ended) -> endRunningStepRound
-	// marks RoundInterrupted -> shipOwed tries to open and hits 503 (sets ShipFirst).
+	// First tick: decideEnded returns doShip -> shipOwed tries to open and hits 503 (sets ShipFirst).
 	a.tick(reviewAuditRecheck + time.Second)
 	bp := roundBeforePR(a.ctx, a.s.db.R, roundID)
 	if bp == nil || bp.ShipFirst == 0 {
@@ -1264,7 +1276,8 @@ func TestNonCLIIdleRoundRunningReleaseEndAndWait(t *testing.T) {
 	t.Run("doRelease_falls_through_and_opens_unarmed", func(t *testing.T) {
 		a, g, roundID, _ := setupClaudeRunning(t)
 		now := a.s.nowMS()
-		// Disagreed mark check older than heldScreenWait -> decideIdle returns doRelease.
+		// Disagreed mark check older than heldScreenWait -> Path 3.1 (WP-2378) routes
+		// through doFix / escalation and NEVER opens an unarmed fallback PR.
 		old := now - (heldScreenWait + time.Minute).Milliseconds()
 		res, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, purpose, status, owner_id, request_key, session_id, created_at, finished_at)
 			VALUES (?, 1, 'acme/app', 'branch', 'wp-1-first', ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -1283,15 +1296,8 @@ func TestNonCLIIdleRoundRunningReleaseEndAndWait(t *testing.T) {
 		a.setClock(a.clockNow().Add(reviewAuditRecheck + time.Second))
 		a.s.RunAutopilot(a.ctx)
 		a.s.Wait()
-		if created, _, _, _ := g.snapshot(); len(created) != 1 {
-			t.Fatalf("non-CLI idle doRelease opened %d PRs, want 1", len(created))
-		}
-		var armedAt sql.NullInt64
-		if err := a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE head_ref = 'wp-1-first' ORDER BY id DESC LIMIT 1`).Scan(&armedAt); err != nil {
-			t.Fatal(err)
-		}
-		if armedAt.Valid {
-			t.Errorf("unreviewed doRelease armed PR (armed_at=%d), must fail closed", armedAt.Int64)
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("non-CLI idle disagreed check opened %d unarmed PRs, want 0", len(created))
 		}
 	})
 
@@ -1519,20 +1525,22 @@ func TestEndedRunShipGiveUpSelectedBeforeFutureShipNext(t *testing.T) {
 // skipped by shipDue; 55 newer ones must not fill the LIMIT 50 window ahead of
 // an older round whose next try is due.
 func TestShipSettledRoundsDueRoundNotCrowdedByBackingOffDoneRounds(t *testing.T) {
-	a, g, _, sid, _, roundID, _ := cliPolledRunningEnv(t, "wp-2258-crowded", true)
-	g.createErr = &forgeAPIError{status: 503, body: "upstream unavailable"}
-	a.tick(reviewRunMax + autopilotNothingRetry + time.Minute)
-	a.s.Wait()
-	a.setClock(a.clockNow().Add(heldShipRetry + time.Minute))
-	a.s.RunAutopilot(a.ctx)
-	a.s.Wait()
-	var stepState string
-	if err := a.s.db.R.QueryRow(`SELECT state FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stepState); err != nil {
+	a, g, _, sid, _, roundID, auditID := cliPolledRunningEnv(t, "wp-2258-crowded", true)
+	// Make roundID a cleanly reviewed RoundDone round (0 findings) so
+	// shipSettledRounds invokes shipReviewed and records retry backoff on 503.
+	if _, err := a.s.db.W.Exec(`DELETE FROM code_audit_findings WHERE audit_id = ?`, auditID); err != nil {
 		t.Fatal(err)
 	}
-	if stepState != StepStopped {
-		t.Fatalf("after heldShipRetry of forge 503s, step state = %q, want %q", stepState, StepStopped)
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ?, read_state = ?, ended_at = ?, updated_at = ? WHERE id = ?`,
+		RoundDone, readDone, a.s.nowMS(), a.s.nowMS(), roundID); err != nil {
+		t.Fatal(err)
 	}
+	if _, err := a.s.db.W.Exec(`UPDATE autopilot_steps SET state = ?, reason = 'done' WHERE session_id = ?`, StepStopped, sid); err != nil {
+		t.Fatal(err)
+	}
+	g.createErr = &forgeAPIError{status: 503, body: "upstream unavailable"}
+	a.s.shipSettledRounds(a.ctx)
+	a.s.Wait()
 	g.createErr = nil
 	a.setClock(a.clockNow().Add(heldShipRetry + time.Minute))
 	if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp == nil || bp.ShipFirst == 0 || bp.ShipNext > a.s.nowMS() {

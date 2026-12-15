@@ -32,7 +32,7 @@ func (s *Service) shipAuthority(ctx context.Context, r *roundRow, bp *beforePR, 
 		return nil, in.user.Username + " is deactivated", nil
 	}
 	session := in.session
-	if in.ended {
+	if in.ended || in.allowEnded {
 		session = 0
 	}
 	actor := &Actor{User: in.user, Agent: in.agent, Session: session}
@@ -116,13 +116,40 @@ func (s *Service) stopShip(ctx context.Context, r *roundRow, in shipRoundIn, why
 // and the person is told, title the notice's (after the task's key).
 func (s *Service) stopShipWith(ctx context.Context, r *roundRow, in shipRoundIn, body, title, why string) error {
 	now := s.nowMS()
+	nextState := RoundDone
+	if r.state == RoundFailed || r.state == RoundSkipped || r.state == RoundInterrupted {
+		nextState = r.state
+	}
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
-		if _, err := t.ExecContext(ctx, `UPDATE work_log SET state = 'done', body = ?, ended_at = coalesce(ended_at, ?),
+		if _, err := t.ExecContext(ctx, `UPDATE work_log SET state = CASE WHEN state IN ('failed', 'skipped', 'interrupted') THEN state ELSE 'done' END, body = ?, ended_at = coalesce(ended_at, ?),
 			read_state = ?, read_by = ?, read_at = ?, updated_at = ?, before_pr = CASE WHEN before_pr = '' THEN before_pr ELSE json_set(before_pr, '$.ship_stop', ?) END WHERE id = ?`,
 			body, now, readDone, readByRules, now, now, why, r.id); err != nil {
 			return err
 		}
-		s.emitWorkLog(ctx, t, r.issueID, r.id, RoundDone)
+		if in.session != 0 {
+			if err := s.stopReviewCompact(ctx, t, in.session, r.id); err != nil {
+				return err
+			}
+			var stepState string
+			if err := t.QueryRowContext(ctx, `SELECT state FROM autopilot_steps WHERE session_id = ? AND review_id = ? AND state IN (?, ?, ?)`,
+				in.session, r.id, StepDue, StepWaiting, StepStarting).Scan(&stepState); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if stepState != "" {
+				stopIt := stepState == StepStarting
+				if !stopIt {
+					if sx, serr := scanSession(t.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, in.session), now); serr == nil && cliPolledSession(sx) {
+						stopIt = true
+					}
+				}
+				if stopIt {
+					if err := s.stopStep(ctx, t, in.session, "stopped", title); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		s.emitWorkLog(ctx, t, r.issueID, r.id, nextState)
 		who := in.userID
 		if in.user != nil {
 			who = in.user.ID

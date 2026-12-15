@@ -169,13 +169,14 @@ func (s *Service) shipReviewed(ctx context.Context, roundID int64) error {
 // a review that didn't run: the pull request then opens without it, and
 // the texts say so; "" is a review that ran.
 type shipRoundIn struct {
-	round   int64
-	session int64
-	user    *User
-	userID  int64
-	agent   string
-	why     string
-	ended   bool
+	round      int64
+	session    int64
+	user       *User
+	userID     int64
+	agent      string
+	why        string
+	ended      bool
+	allowEnded bool
 }
 
 // shipRun is what one ship of a round has read and decided as it goes, so
@@ -213,6 +214,11 @@ func (s *Service) shipRound(ctx context.Context, in shipRoundIn) error {
 	if err != nil || sh == nil {
 		return err
 	}
+	if !sh.reviewed {
+		// Fail closed (WP-2378): never open an unarmed fallback PR when pre-PR
+		// review didn't complete. Escalate cleanly with branch kept pushed.
+		return s.escalateUnsettledRoundLocked(ctx, in.round, sh.r, sh.bp, sh.in.why)
+	}
 	if done, err := s.shipAuthorize(ctx, sh); err != nil || done {
 		return err
 	}
@@ -220,7 +226,12 @@ func (s *Service) shipRound(ctx context.Context, in shipRoundIn) error {
 		return err
 	}
 	if len(sh.res.OtherTasks) > 0 {
-		sh.notes = append(sh.notes, "that branch's pull request belongs to "+strings.Join(sh.res.OtherTasks, ", ")+", so it wasn't armed")
+		prRow, perr := s.prByID(ctx, s.db.R, sh.res.Pull.ID)
+		if perr != nil || !s.mayAdoptSharedPR(ctx, sh.actor, prRow, sh.res.OtherTasks, false) {
+			sh.notes = append(sh.notes, "that branch's pull request belongs to "+strings.Join(sh.res.OtherTasks, ", ")+", so it wasn't armed")
+		} else {
+			s.shipArm(ctx, sh)
+		}
 	} else {
 		s.shipArm(ctx, sh)
 	}
@@ -278,13 +289,14 @@ func (s *Service) shipRead(ctx context.Context, in shipRoundIn) (*shipRun, error
 	sh.reviewed, sh.unchecked, sh.ran = reviewed, unchecked, ran
 	sh.in = in
 	if reviewed {
-		// The run must still be open: a ship of the session's own ends it,
-		// and then there is nothing left for Waypoint to do.
+		// Normally the run must still be open: a ship of the session's own ends it,
+		// and then there is nothing left for Waypoint to do. allowEnded permits
+		// cleanly finished RoundDone rounds whose session ended to still ship armed (WP-2378).
 		open, err := roundRunOpen(ctx, s.db.R, r.id)
 		if err != nil {
 			return nil, err
 		}
-		if !open {
+		if !open && !in.allowEnded {
 			return nil, nil
 		}
 	}
@@ -385,6 +397,26 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 						s.log.WarnContext(ctx, "link a pull request Waypoint opened", "round", r.id, "pr", id, "err", lerr)
 					}
 				}
+			} else if !slices.ContainsFunc(keys, func(k string) bool { return strings.EqualFold(k, r.key) }) {
+				// Shared multi-task branch (WP-2249, WP-2378): link this task onto the
+				// already-open PR only when ownership and authority checks pass (never
+				// hijack an outside, human-opened-by-another-user, explicitly unlinked,
+				// or unauthorized cross-project PR).
+				pr, perr := s.prByID(ctx, s.db.R, id)
+				if perr != nil {
+					return true, perr
+				}
+				var unlinked bool
+				if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM issue_unlinks u WHERE u.issue_id = ? AND u.url = ?)`, r.issueID, pr.URL).Scan(&unlinked); err != nil {
+					return true, err
+				}
+				if pr.URL != "" && s.mayAdoptSharedPR(ctx, actor, pr, keys, unlinked) {
+					if _, lerr := s.AddLink(ctx, actor, r.key, pr.URL, ""); lerr == nil {
+						keys = append(keys, r.key)
+					} else {
+						s.log.WarnContext(ctx, "link task onto shared branch pull request", "round", r.id, "pr", id, "task", r.key, "err", lerr)
+					}
+				}
 			}
 			if !slices.ContainsFunc(keys, func(k string) bool { return strings.EqualFold(k, r.key) }) {
 				owner := "isn't linked to any task"
@@ -415,6 +447,37 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 	return false, nil
 }
 
+// prOwnedByUser reports whether pr's forge author matches u's Waypoint username.
+func prOwnedByUser(pr *PullRequest, u *User) bool {
+	if pr == nil || u == nil || u.Username == "" {
+		return false
+	}
+	author := strings.TrimSpace(cmp(pr.forgeAuthor, pr.Author))
+	return author != "" && strings.EqualFold(author, u.Username)
+}
+
+// mayAdoptSharedPR reports whether actor may link/arm an already-open PR on a
+// shared multi-task branch: never outside, never explicitly unlinked, must be
+// an agent-opened PR or authored by actor.User, and actor must hold RoleEditor
+// on both the PR's project and every sibling task already linked to the PR.
+func (s *Service) mayAdoptSharedPR(ctx context.Context, actor *Actor, pr *PullRequest, keys []string, unlinked bool) bool {
+	if pr == nil || actor == nil || actor.User == nil || pr.Outside || unlinked {
+		return false
+	}
+	if pr.Agent == "" && !prOwnedByUser(pr, actor.User) {
+		return false
+	}
+	if _, err := s.prAuthority(ctx, actor, pr, RoleEditor); err != nil {
+		return false
+	}
+	for _, k := range keys {
+		if _, _, err := s.getIssueFor(ctx, s.db.R, actor, k, RoleEditor, false); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // startOverAfterMove ends the round the way a ship that pushed more ends it
 // (roundRestarted, which no release follows) and tells the person. When no PR
 // was opened and the round already ran an audit with an open run/session, it
@@ -428,7 +491,7 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 		if err != nil || !moved {
 			return err
 		}
-		if opened != "" || tip == "" || !r.sessionID.Valid || r.sessionID.Int64 == 0 {
+		if tip == "" || !r.sessionID.Valid || r.sessionID.Int64 == 0 {
 			return nil
 		}
 		aid, err := s.effectiveRoundAuditID(ctx, t, r.id)
@@ -501,6 +564,7 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 		nextBP.HeadTime = at / 1000
 		nextBP.PrevHeadSHA = prevHead
 		nextBP.clearShip()
+		nextBP.FixJobID, nextBP.FixAttempts, nextBP.FixModel = 0, 0, ""
 		raw, err := json.Marshal(nextBP)
 		if err != nil {
 			return err
@@ -638,12 +702,19 @@ func openHeadTime(bp *beforePR, headSHA string) int64 {
 func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err error) {
 	r, bp, in, reviewed, actor := sh.r, sh.bp, sh.in, sh.reviewed, sh.actor
 	title, unchecked, given, panel, ran := sh.title, sh.unchecked, sh.given, sh.panel, sh.ran
+	if !sh.holdOnly {
+		if freshBP := roundBeforePR(ctx, s.db.R, r.id); freshBP != nil && freshBP.CapBlocking > 0 {
+			why := fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing", plural1(freshBP.CapBlocking, "critical or high finding"))
+			return true, s.escalateUnsettledRoundLocked(ctx, r.id, r, freshBP, why)
+		}
+	}
 	body := bp.Body
 	base, stackedOn := bp.Base, []string(nil)
 	if bp.Stacked != "" {
 		base, stackedOn = bp.Asked, []string{bp.Stacked}
 	}
-	headSHA := s.reviewedHead(ctx, r, bp)
+	sh.pin = s.reviewedHead(ctx, r, bp)
+	headSHA := sh.pin
 	if sh.holdOnly && sh.holdHead != "" {
 		headSHA = sh.holdHead
 	}
@@ -665,6 +736,9 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		HeadSHA: headSHA, HeadTime: headTime, Message: msgPtr, Summary: sumPtr,
 		Title: title, Draft: bp.Draft, Ready: bp.Ready, Urgent: bp.Urgent,
 		Issue: r.key, For: r.key, Also: bp.Also, noSweep: true, byWaypoint: true, holdOnly: sh.holdOnly, BodyInputs: bp.BodyInputs,
+	}
+	if reviewed && !sh.holdOnly && sh.pin != "" {
+		in2.expectedHeadSHA = sh.pin
 	}
 	if sh.quotaSkipped {
 		// Strictly zero tokens when shipping a low-quota skipped round (WP-1081).
@@ -707,6 +781,9 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	if err != nil {
 		return true, err
 	}
+	if res.HeadMoved != "" {
+		return true, s.startOverAfterMove(ctx, r, in, bp, "", res.HeadMoved)
+	}
 	if sh.holdOnly && res.Held == "" {
 		if res.Stopped != "" {
 			return true, s.stopShipWith(ctx, r, in, res.Stopped, "review loop hit cap without converging", "review cap reached on an unchecked commit")
@@ -715,7 +792,16 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	}
 	sh.pin = s.reviewedHead(ctx, r, bp)
 	if reviewed && res.Pull != nil && res.Held == "" && res.Stopped == "" && (!sh.quotaSkipped || sh.pin != "") && (sh.pin == "" || !sameSHA(res.Pull.HeadSHA, sh.pin)) {
-		return true, s.startOverAfterMove(ctx, r, in, bp, fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number), "")
+		keepAfter := int64(0)
+		if res.Existing {
+			if curPR, perr := s.prByID(ctx, s.db.R, res.Pull.ID); perr == nil && curPR != nil && curPR.headAt != nil {
+				keepAfter = curPR.headAt.UnixMilli()
+			}
+		}
+		if derr := s.declineAutoArmAfter(ctx, actor, res.Pull.ID, keepAfter); derr != nil {
+			s.log.WarnContext(ctx, "disarm PR after head moved during open", "round", r.id, "pr", res.Pull.ID, "err", derr)
+		}
+		return true, s.startOverAfterMove(ctx, r, in, bp, fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number), res.Pull.HeadSHA)
 	}
 	if res.Stopped != "" && res.Pull != nil {
 		body := fmt.Sprintf("Waypoint opened %s#%d, then stopped: %s. It is recorded, not armed and not watched; the task was left as it is.", res.Pull.Repo, res.Pull.Number, res.Stopped)
@@ -740,124 +826,120 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 	pr := res.Pull
 	var notes []string
 	armed, babysat := false, false
-	if len(res.OtherTasks) > 0 {
-		notes = append(notes, "that branch's pull request belongs to "+strings.Join(res.OtherTasks, ", ")+", so it wasn't armed")
-	} else {
-		if !bp.Draft && (pr.State != "draft" || pr.WipAuto) {
-			// A quota-skipped head stays unarmed whether this ship skipped
-			// it or an earlier one did (prQuotaSkipArmHold, audit 4123.4).
-			quotaHeld := sh.quotaSkipped || res.UnarmedReason == quotaSkipArmHold
-			capUnarmed := res.UnarmedReason != "" && res.UnarmedReason != quotaSkipArmHold
-			if !capUnarmed {
-				if freshBP := roundBeforePR(ctx, s.db.R, r.id); freshBP != nil && freshBP.CapBlocking > 0 {
-					capUnarmed = true
+	if !bp.Draft && (pr.State != "draft" || pr.WipAuto) {
+		// A quota-skipped head stays unarmed whether this ship skipped
+		// it or an earlier one did (prQuotaSkipArmHold, audit 4123.4).
+		quotaHeld := sh.quotaSkipped || res.UnarmedReason == quotaSkipArmHold
+		capUnarmed := res.UnarmedReason != "" && res.UnarmedReason != quotaSkipArmHold
+		if !capUnarmed {
+			if freshBP := roundBeforePR(ctx, s.db.R, r.id); freshBP != nil && freshBP.CapBlocking > 0 {
+				capUnarmed = true
+			}
+		}
+		if !reviewed || capUnarmed || quotaHeld {
+			// Fail closed on auto-merge (WP-1908, WP-2021, WP-2121, WP-1081):
+			// an unreviewed/timed-out pre-PR review, a round cap with
+			// standing critical/high defects, or a low-quota skipped review
+			// opens the PR so work isn't lost, but never arms auto-merge —
+			// and disarms any existing non-human arm on the branch's PR.
+			if capUnarmed {
+				s.carryAudits(ctx, r.id, pr.ID, pr.Number)
+			}
+			whyUnarmed := "its pre-PR adversarial review didn't complete — review it and arm or merge by hand"
+			if capUnarmed {
+				whyUnarmed = cmp(res.UnarmedReason, "the pre-PR review loop hit its round cap with critical or high defects still standing — review it and arm or merge by hand")
+			} else if quotaHeld {
+				whyUnarmed = "its pre-PR adversarial review was skipped for low Claude quota — review it and arm or merge by hand"
+				if sh.retroKey != "" {
+					whyUnarmed = fmt.Sprintf("its pre-PR adversarial review was skipped for low Claude quota (retrospective review queued as %s) — review it and arm or merge by hand", sh.retroKey)
 				}
 			}
-			if !reviewed || capUnarmed || quotaHeld {
-				// Fail closed on auto-merge (WP-1908, WP-2021, WP-2121, WP-1081):
-				// an unreviewed/timed-out pre-PR review, a round cap with
-				// standing critical/high defects, or a low-quota skipped review
-				// opens the PR so work isn't lost, but never arms auto-merge —
-				// and disarms any existing non-human arm on the branch's PR.
-				if capUnarmed {
-					s.carryAudits(ctx, r.id, pr.ID, pr.Number)
+			keepAfter := int64(0)
+			if reviewed && (capUnarmed || quotaHeld) {
+				keepAfter = s.roundDecidedAt(ctx, r.id)
+			}
+			if cur, perr := s.prByID(ctx, s.db.R, pr.ID); perr == nil && humanArmedAfter(cur, keepAfter) {
+				armed = true
+			} else if perr == nil && cur.ArmedAt != nil {
+				if err := s.declineAutoArmAfter(ctx, actor, pr.ID, keepAfter); err != nil {
+					notes = append(notes, "couldn't disarm its existing auto-merge: "+err.Error())
+				} else {
+					notes = append(notes, "disarmed its existing auto-merge because "+whyUnarmed)
 				}
-				whyUnarmed := "its pre-PR adversarial review didn't complete — review it and arm or merge by hand"
-				if capUnarmed {
-					whyUnarmed = cmp(res.UnarmedReason, "the pre-PR review loop hit its round cap with critical or high defects still standing — review it and arm or merge by hand")
-				} else if quotaHeld {
-					whyUnarmed = "its pre-PR adversarial review was skipped for low Claude quota — review it and arm or merge by hand"
-					if sh.retroKey != "" {
-						whyUnarmed = fmt.Sprintf("its pre-PR adversarial review was skipped for low Claude quota (retrospective review queued as %s) — review it and arm or merge by hand", sh.retroKey)
+			} else {
+				if capUnarmed || quotaHeld {
+					if err := s.declineAutoArmAfter(ctx, actor, pr.ID, keepAfter); err != nil {
+						s.log.WarnContext(ctx, "decline auto-merge after unarmed ship", "pr", pr.ID, "err", err)
 					}
 				}
-				keepAfter := int64(0)
-				if reviewed && (capUnarmed || quotaHeld) {
-					keepAfter = s.roundDecidedAt(ctx, r.id)
-				}
-				if cur, perr := s.prByID(ctx, s.db.R, pr.ID); perr == nil && humanArmedAfter(cur, keepAfter) {
-					armed = true
-				} else if perr == nil && cur.ArmedAt != nil {
-					if err := s.declineAutoArmAfter(ctx, actor, pr.ID, keepAfter); err != nil {
-						notes = append(notes, "couldn't disarm its existing auto-merge: "+err.Error())
-					} else {
-						notes = append(notes, "disarmed its existing auto-merge because "+whyUnarmed)
+				notes = append(notes, "wasn't armed because "+whyUnarmed)
+			}
+		} else if mr, err := s.MergePR(ctx, actor, pr.ID, MergeInput{WhenReady: true, Head: sh.pin}); err != nil {
+			notes = append(notes, "couldn't arm it: "+err.Error())
+		} else if mr != nil && mr.ByHand {
+			notes = append(notes, "wasn't armed: "+strings.Join(mr.Reasons, "; "))
+		} else {
+			armed = true
+		}
+		if _, err := s.StartBabysit(ctx, actor, pr.ID, BabysitInput{Via: "ship"}); err != nil {
+			notes = append(notes, "couldn't babysit it: "+err.Error())
+		} else {
+			babysat = true
+		}
+	}
+	if r.issueID != 0 {
+		if reviewed && strings.TrimSpace(bp.Message) != "" && !res.Existing {
+			if _, err := s.AddComment(ctx, actor, r.key, bp.Message); err != nil {
+				notes = append(notes, "couldn't post its message on the task: "+err.Error())
+			}
+		}
+		var status string
+		var resolved bool
+		statusErr := s.db.R.QueryRowContext(ctx, `SELECT s.name, i.resolved_at IS NOT NULL FROM issues i JOIN statuses s ON s.id = i.status_id WHERE i.id = ?`, r.issueID).Scan(&status, &resolved)
+		if statusErr != nil {
+			notes = append(notes, "left the task's status alone: couldn't read it: "+statusErr.Error())
+		}
+		if statusErr == nil && !resolved && status != "In Review" {
+			next := "In Review"
+			comment := fmt.Sprintf("No adversarial review ran before this pull request: %s. Waypoint opened %s so the task doesn't sit unshipped; CI and the review gate still apply.%s", in.why, pr.URL, panel)
+			if ran {
+				comment = fmt.Sprintf("The adversarial review wasn't settled before this pull request: %s. Waypoint opened %s so the task doesn't sit unshipped; what it found and nobody decided goes to the pull request's review gate, which still applies with CI.%s", in.why, pr.URL, panel)
+			}
+			if !given {
+				comment = fmt.Sprintf("The adversarial review's findings weren't given to the session before this pull request: %s. Waypoint opened %s so the task doesn't sit unshipped; CI and the review gate still apply.%s", in.why, pr.URL, panel)
+			}
+			if reviewed {
+				if sh.quotaSkipped {
+					comment = fmt.Sprintf("Skipped pre-PR Claude fallback adversarial review because Claude quota was nearing exhaustion, so Waypoint opened %s (left unarmed); CI and the review gate still apply.", pr.URL)
+					if sh.retroKey != "" {
+						comment = fmt.Sprintf("Skipped pre-PR Claude fallback adversarial review because Claude quota was nearing exhaustion, so Waypoint opened %s (left unarmed) and queued retrospective review %s for after quota resets; CI and the review gate still apply.", pr.URL, sh.retroKey)
+					}
+					if unchecked != "" {
+						comment += " " + uncheckedLines(unchecked).EndReason
 					}
 				} else {
-					if capUnarmed || quotaHeld {
-						if err := s.declineAutoArmAfter(ctx, actor, pr.ID, keepAfter); err != nil {
-							s.log.WarnContext(ctx, "decline auto-merge after unarmed ship", "pr", pr.ID, "err", err)
-						}
+					comment = fmt.Sprintf("The adversarial review left nothing for the session to do, so Waypoint opened %s; CI and the review gate still apply.", pr.URL)
+					if res.Existing {
+						comment = fmt.Sprintf("The adversarial review left nothing for the session to do; %s was already open, so Waypoint moved the task on; CI and the review gate still apply.", pr.URL)
 					}
-					notes = append(notes, "wasn't armed because "+whyUnarmed)
-				}
-			} else if mr, err := s.MergePR(ctx, actor, pr.ID, MergeInput{WhenReady: true, Head: sh.pin}); err != nil {
-				notes = append(notes, "couldn't arm it: "+err.Error())
-			} else if mr != nil && mr.ByHand {
-				notes = append(notes, "wasn't armed: "+strings.Join(mr.Reasons, "; "))
-			} else {
-				armed = true
-			}
-			if _, err := s.StartBabysit(ctx, actor, pr.ID, BabysitInput{Via: "ship"}); err != nil {
-				notes = append(notes, "couldn't babysit it: "+err.Error())
-			} else {
-				babysat = true
-			}
-		}
-		if r.issueID != 0 {
-			if reviewed && strings.TrimSpace(bp.Message) != "" && !res.Existing {
-				if _, err := s.AddComment(ctx, actor, r.key, bp.Message); err != nil {
-					notes = append(notes, "couldn't post its message on the task: "+err.Error())
-				}
-			}
-			var status string
-			var resolved bool
-			statusErr := s.db.R.QueryRowContext(ctx, `SELECT s.name, i.resolved_at IS NOT NULL FROM issues i JOIN statuses s ON s.id = i.status_id WHERE i.id = ?`, r.issueID).Scan(&status, &resolved)
-			if statusErr != nil {
-				notes = append(notes, "left the task's status alone: couldn't read it: "+statusErr.Error())
-			}
-			if statusErr == nil && !resolved && status != "In Review" {
-				next := "In Review"
-				comment := fmt.Sprintf("No adversarial review ran before this pull request: %s. Waypoint opened %s so the task doesn't sit unshipped; CI and the review gate still apply.%s", in.why, pr.URL, panel)
-				if ran {
-					comment = fmt.Sprintf("The adversarial review wasn't settled before this pull request: %s. Waypoint opened %s so the task doesn't sit unshipped; what it found and nobody decided goes to the pull request's review gate, which still applies with CI.%s", in.why, pr.URL, panel)
-				}
-				if !given {
-					comment = fmt.Sprintf("The adversarial review's findings weren't given to the session before this pull request: %s. Waypoint opened %s so the task doesn't sit unshipped; CI and the review gate still apply.%s", in.why, pr.URL, panel)
-				}
-				if reviewed {
-					if sh.quotaSkipped {
-						comment = fmt.Sprintf("Skipped pre-PR Claude fallback adversarial review because Claude quota was nearing exhaustion, so Waypoint opened %s (left unarmed); CI and the review gate still apply.", pr.URL)
-						if sh.retroKey != "" {
-							comment = fmt.Sprintf("Skipped pre-PR Claude fallback adversarial review because Claude quota was nearing exhaustion, so Waypoint opened %s (left unarmed) and queued retrospective review %s for after quota resets; CI and the review gate still apply.", pr.URL, sh.retroKey)
-						}
-						if unchecked != "" {
-							comment += " " + uncheckedLines(unchecked).EndReason
-						}
-					} else {
-						comment = fmt.Sprintf("The adversarial review left nothing for the session to do, so Waypoint opened %s; CI and the review gate still apply.", pr.URL)
-						if res.Existing {
-							comment = fmt.Sprintf("The adversarial review left nothing for the session to do; %s was already open, so Waypoint moved the task on; CI and the review gate still apply.", pr.URL)
-						}
-						if unchecked != "" {
-							comment = uncheckedLines(unchecked).Comment(pr.URL, res.Existing)
-						}
+					if unchecked != "" {
+						comment = uncheckedLines(unchecked).Comment(pr.URL, res.Existing)
 					}
 				}
-				if _, err := s.UpdateIssue(ctx, actor, r.key, IssuePatch{Status: &next, ViaLink: pr.URL, Comment: comment}); err != nil {
-					notes = append(notes, "left the task's status alone: "+err.Error())
-				}
+			}
+			if _, err := s.UpdateIssue(ctx, actor, r.key, IssuePatch{Status: &next, ViaLink: pr.URL, Comment: comment}); err != nil {
+				notes = append(notes, "left the task's status alone: "+err.Error())
 			}
 		}
-		for _, k := range res.AlsoLinked {
-			i, _, err := s.getIssueFor(ctx, s.db.R, actor, k, RoleEditor, false)
-			if err != nil || i.Closed() || i.Status.Name == "In Review" {
-				continue
-			}
-			next := "In Review"
-			if _, err := s.UpdateIssue(ctx, actor, k, IssuePatch{Status: &next, ViaLink: pr.URL, Comment: "Shipped with " + r.key + " in " + pr.URL + "; CI and the review gate still apply."}); err != nil {
-				notes = append(notes, "left "+k+"'s status alone: "+err.Error())
-			}
+	}
+	for _, k := range res.AlsoLinked {
+		i, _, err := s.getIssueFor(ctx, s.db.R, actor, k, RoleEditor, false)
+		if err != nil || i.Closed() || i.Status.Name == "In Review" {
+			continue
+		}
+		next := "In Review"
+		if _, err := s.UpdateIssue(ctx, actor, k, IssuePatch{Status: &next, ViaLink: pr.URL, Comment: "Shipped with " + r.key + " in " + pr.URL + "; CI and the review gate still apply."}); err != nil {
+			notes = append(notes, "left "+k+"'s status alone: "+err.Error())
 		}
 	}
 	sh.notes, sh.armed, sh.babysat = notes, armed, babysat

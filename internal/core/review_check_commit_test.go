@@ -1175,26 +1175,20 @@ func TestWP2120CheckResolvedFixedReleasePersistsUnarmedBlockAndFacts(t *testing.
 	if strings.Contains(facts, "the check of its marks agreed") {
 		t.Fatalf("roundFacts falsely reported check agreed despite unverified post-check fix: %q", facts)
 	}
-	// Advance past heldScreenWait and sweep so decideRound releases the stuck round.
+	// Advance past heldScreenWait and sweep: Path 3.1 (WP-2378) routes
+	// checkResolvedFixed to doFix (bounded pre-PR fixer or escalation), opening
+	// ZERO unarmed PRs for the unpushed fix.
 	e.setClock(e.clockNow().Add(heldScreenWait + time.Minute))
-	if _, err := e.s.advanceRound(e.ctx, r1); err != nil {
-		t.Fatalf("advanceRound release: %v", err)
+	out, err := e.s.advanceRound(e.ctx, r1)
+	if err != nil {
+		t.Fatalf("advanceRound: %v", err)
+	}
+	if out.Do != doFix {
+		t.Fatalf("advanceRound decision = %+v; want doFix (%d)", out, doFix)
 	}
 	e.s.Wait()
-	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
-	if bp == nil || !bp.UncheckedPostCheck {
-		t.Fatalf("before_pr.unchecked_post_check was not persisted on checkResolvedFixed release: %+v", bp)
-	}
-	var prID int64
-	if err := e.s.db.R.QueryRow(`SELECT id FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&prID); err != nil {
-		t.Fatalf("expected released PR: %v", err)
-	}
-	mr, err := e.s.MergePR(e.ctx, e.ag, prID, MergeInput{WhenReady: true})
-	if err != nil {
-		t.Fatalf("agent MergePR: %v", err)
-	}
-	if mr == nil || !mr.ByHand || mr.Armed {
-		t.Fatalf("agent MergePR armed stale released PR from checkResolvedFixed: %+v", mr)
+	if len(e.g.created) != 0 {
+		t.Fatalf("checkResolvedFixed opened %d unarmed PRs, want 0", len(e.g.created))
 	}
 }
 
@@ -1413,34 +1407,22 @@ func TestWP2120CheckResolvedFixedEndedRunReleasePersistsUnarmedBlock(t *testing.
 	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{chkFull.Findings[0].ID}, State: "fixed", Note: "Fixed locally"}); err != nil {
 		t.Fatal(err)
 	}
-	// Mark the round done (as shipAudited/roundAtStop does) then end the session
-	// and run so decideEnded produces doReleaseAfterRunEnded.
+	// Mark the round done then end the session and run: Path 3.1 (WP-2378) routes
+	// checkResolvedFixed to doFix instead of opening an unarmed PR.
 	e.exec(`UPDATE work_log SET state = ?, ended_at = ? WHERE id = ?`, RoundDone, e.s.nowMS(), r1)
 	e.endSession()
 	e.expireRun(r1)
 	e.setClock(e.clockNow().Add(2 * time.Hour))
 	out, err := e.s.advanceRound(e.ctx, r1)
 	if err != nil {
-		t.Fatalf("advanceRound ended-run release: %v", err)
+		t.Fatalf("advanceRound ended-run: %v", err)
 	}
-	if out.Do != doReleaseAfterRunEnded {
-		t.Fatalf("advanceRound decision = %+v; want doReleaseAfterRunEnded", out)
+	if out.Do != doFix {
+		t.Fatalf("advanceRound decision = %+v; want doFix (%d)", out, doFix)
 	}
 	e.s.Wait()
-	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
-	if bp == nil || !bp.UncheckedPostCheck {
-		t.Fatalf("before_pr.unchecked_post_check was not persisted on doReleaseAfterRunEnded: %+v", bp)
-	}
-	var prID int64
-	if err := e.s.db.R.QueryRow(`SELECT id FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&prID); err != nil {
-		t.Fatalf("expected released PR: %v", err)
-	}
-	mr, err := e.s.MergePR(e.ctx, e.ag, prID, MergeInput{WhenReady: true})
-	if err != nil {
-		t.Fatalf("agent MergePR: %v", err)
-	}
-	if mr == nil || !mr.ByHand || mr.Armed {
-		t.Fatalf("agent MergePR armed stale PR released via doReleaseAfterRunEnded: %+v", mr)
+	if len(e.g.created) != 0 {
+		t.Fatalf("checkResolvedFixed on ended run opened %d unarmed PRs, want 0", len(e.g.created))
 	}
 }
 
@@ -2049,21 +2031,16 @@ func TestWP2120CheckDisagreedWithUnpushedFixReleasePersistsUnarmedBlock(t *testi
 			t.Fatal(err)
 		}
 		e.setClock(e.clockNow().Add(heldScreenWait + time.Minute))
-		if _, err := e.s.advanceRound(e.ctx, r1); err != nil {
-			t.Fatalf("advanceRound release: %v", err)
+		out, err := e.s.advanceRound(e.ctx, r1)
+		if err != nil {
+			t.Fatalf("advanceRound: %v", err)
+		}
+		if out.Do != doFix {
+			t.Fatalf("advanceRound = %+v; want doFix (%d)", out, doFix)
 		}
 		e.s.Wait()
-		bp := roundBeforePR(e.ctx, e.s.db.R, r1)
-		if bp == nil || !bp.UncheckedPostCheck {
-			t.Fatalf("unchecked_post_check not persisted on checkDisagreed release with unpushed fix: %+v", bp)
-		}
-		var prID int64
-		if err := e.s.db.R.QueryRow(`SELECT id FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&prID); err != nil {
-			t.Fatal(err)
-		}
-		mr, err := e.s.MergePR(e.ctx, e.ag, prID, MergeInput{WhenReady: true})
-		if err != nil || mr == nil || !mr.ByHand || mr.Armed {
-			t.Fatalf("agent MergePR armed released PR with unpushed fix: %+v, %v", mr, err)
+		if len(e.g.created) != 0 {
+			t.Fatalf("checkDisagreed opened %d unarmed PRs, want 0", len(e.g.created))
 		}
 	})
 
@@ -2111,6 +2088,7 @@ func TestWP2120CheckDisagreedWithUnpushedFixReleasePersistsUnarmedBlock(t *testi
 			t.Fatalf("ship C3 = %+v, %v; want checking hold", res, err)
 		}
 		// Mark round done and end session/run while commit-keyed check 2 is still queued.
+		// Inside checkPatience+heldScreenWait, decideEnded waits; past it, escalates with 0 PRs (WP-2378).
 		e.exec(`UPDATE work_log SET state = ?, ended_at = ? WHERE id = ?`, RoundDone, e.s.nowMS(), r1)
 		e.endSession()
 		e.expireRun(r1)
@@ -2119,13 +2097,20 @@ func TestWP2120CheckDisagreedWithUnpushedFixReleasePersistsUnarmedBlock(t *testi
 		if err != nil {
 			t.Fatalf("advanceRound: %v", err)
 		}
-		if out.Do != doReleaseAfterRunEnded {
-			t.Fatalf("advanceRound = %+v; want doReleaseAfterRunEnded", out)
+		if out.Do != doWait {
+			t.Fatalf("advanceRound inside wait = %+v; want doWait (%d)", out, doWait)
+		}
+		e.setClock(e.clockNow().Add(checkPatience + time.Minute))
+		out, err = e.s.advanceRound(e.ctx, r1)
+		if err != nil {
+			t.Fatalf("advanceRound past wait: %v", err)
+		}
+		if out.Do != doEscalate {
+			t.Fatalf("advanceRound past wait = %+v; want doEscalate (%d)", out, doEscalate)
 		}
 		e.s.Wait()
-		bp := roundBeforePR(e.ctx, e.s.db.R, r1)
-		if bp == nil || !bp.UncheckedPostCheck {
-			t.Fatalf("unchecked_post_check not persisted when run ended during queued commit-keyed check: %+v", bp)
+		if len(e.g.created) != 0 {
+			t.Fatalf("ended run with queued check opened %d unarmed PRs, want 0", len(e.g.created))
 		}
 	})
 }

@@ -82,6 +82,7 @@ type prDetail struct {
 	Churn          *prChurnStatus   `json:"churn"`
 	WipAuto        bool             `json:"wip_auto"`
 	Urgent         bool             `json:"urgent"`
+	ArmedAt        *time.Time       `json:"armed_at"`
 	SupersededAt   string           `json:"superseded_at"`
 	SupersededBy   []prSupersedeRef `json:"superseded_by"`
 	SupersededNote string           `json:"superseded_note"`

@@ -136,6 +136,9 @@ type beforePR struct {
 	UncheckedPostCheck bool   `json:"unchecked_post_check,omitempty"`
 	QuotaUnreviewed    string `json:"quota_unreviewed,omitempty"`
 	DecidedHeadSHA     string `json:"decided_head_sha,omitempty"`
+	FixJobID           int64  `json:"fix_job_id,omitempty"`
+	FixAttempts        int    `json:"fix_attempts,omitempty"`
+	FixModel           string `json:"fix_model,omitempty"`
 }
 
 // shipFacts says what a ship's two texts need of the agent, set by the code
@@ -693,6 +696,42 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		}
 	default:
 		return false, "", "", invalid("review must be auto, review, pr or skip")
+	}
+	if intent != ShipSkip && !existing && !in.byWaypoint {
+		reqKey := kernel.FirstNonEmpty(in.For, in.Issue)
+		var reqIssueID int64
+		var resolveErr error
+		if reqKey != "" {
+			reqIssueID, resolveErr = s.resolveIssueID(ctx, s.db.R, reqKey)
+		}
+		if resolveErr == nil {
+			if otherRound, otherKey, berr := s.branchActiveReviewRound(ctx, actor, p.Key, repo, head, reqIssueID); berr != nil {
+				return false, "", "", berr
+			} else if otherRound != 0 {
+				var toJoin []string
+				if reqKey != "" {
+					toJoin = append(toJoin, reqKey)
+				}
+				toJoin = append(toJoin, in.Also...)
+				for _, k := range toJoin {
+					k = strings.TrimSpace(k)
+					if k == "" {
+						continue
+					}
+					if _, _, kerr := s.getIssueFor(ctx, s.db.R, actor, k, RoleEditor, false); kerr != nil {
+						return false, "", "", kerr
+					}
+				}
+				joined, jerr := s.joinBranchReviewRound(ctx, actor, otherRound, toJoin, in.Urgent)
+				if jerr != nil {
+					return false, "", "", jerr
+				}
+				if joined {
+					in.facts.idleHeld()
+					return false, fmt.Sprintf("Pushed %s. Linked %s onto %s's active pre-PR review round on this branch; Waypoint will open and arm the shared pull request once that review settles.", head, cmp(reqKey, "this ship"), cmp(otherKey, "the branch")), "", nil
+				}
+			}
+		}
 	}
 	g, err := s.gateForBranch(ctx, actor, p.ID, kernel.FirstNonEmpty(in.For, in.Issue), head, intent != ShipSkip, intent == ShipReview)
 	if err != nil {
@@ -1600,6 +1639,7 @@ func (s *Service) reaskHeldRound(ctx context.Context, t *tx, x *AgentSession, at
 	var parsed beforePR
 	if json.Unmarshal([]byte(bp), &parsed) == nil {
 		parsed.clearShip()
+		parsed.FixJobID, parsed.FixAttempts, parsed.FixModel = 0, 0, ""
 		if reason == roundRestarted {
 			parsed.HeadSHA, parsed.HeadTime, parsed.PrevHeadSHA = "", 0, ""
 		}

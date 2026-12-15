@@ -1980,7 +1980,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 				return waitStep()
 			case doEnd:
 				s.endRunningStepRound(ctx, review, out)
-			case doRelease, doShip, doShipCarried, doFinish, doSettle, doReleaseAfterRunEnded, doHold:
+			case doRelease, doShip, doShipCarried, doFinish, doSettle, doReleaseAfterRunEnded, doHold, doFix, doEscalate:
 				// Fall through to shipOwed / heldUnshipped.
 			default:
 				return waitStep()
@@ -2034,7 +2034,14 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't open its pull request, trying again: "+forgeSaid(errors.New(bp.ShipErr)), bp.ShipNext)
 		}
 	}
-	if _, shipErr = s.shipOwed(ctx, st.reviewID.Int64); shipErr != nil {
+	runOpen := true
+	if st.reviewID.Valid && st.runID.Valid {
+		if open, rerr := roundRunOpen(ctx, s.db.R, st.reviewID.Int64); rerr == nil {
+			runOpen = open
+		}
+	}
+	var shipOut roundOut
+	if shipOut, shipErr = s.shipOwed(ctx, st.reviewID.Int64); shipErr != nil {
 		s.log.WarnContext(ctx, "autopilot: open a reviewed pull request", "step", st.id, "err", shipErr)
 		if r, _ := roundByID(ctx, s.db.R, st.reviewID.Int64); r != nil {
 			since := r.updatedAt
@@ -2044,6 +2051,12 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			if now-since < heldShipRetry.Milliseconds() {
 				return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't open "+r.label()+"'s pull request, trying again: "+forgeSaid(shipErr), now+autopilotRetry.Milliseconds())
 			}
+		}
+	} else if shipOut.Do == doFix && runOpen && st.reviewID.Valid && s.heldCarries(ctx, st.reviewID.Int64) {
+		return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for the pre-PR review fixer on the pushed branch", now+reviewAuditRecheck.Milliseconds())
+	} else if shipOut.Do == doEscalate && st.reviewID.Valid && !st.runID.Valid {
+		if bp := roundBeforePR(ctx, s.db.R, st.reviewID.Int64); bp != nil && bp.ShipStop != "" {
+			return s.stepUpdate(ctx, st.id, StepStopped, StopYours, "pre-PR review escalated: "+bp.ShipStop, 0)
 		}
 	}
 	if s.stepMovedOn(ctx, st) {
@@ -2070,7 +2083,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		return nil
 	}
 	if cliPolled {
-		if shipErr == nil && st.reviewID.Valid && s.heldCarries(ctx, st.reviewID.Int64) {
+		if shipErr == nil && runOpen && st.reviewID.Valid && s.heldCarries(ctx, st.reviewID.Int64) {
 			return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for "+x.CLI+" session's held review", now+reviewAuditRecheck.Milliseconds())
 		}
 		if shipErr != nil {

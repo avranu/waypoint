@@ -40,14 +40,15 @@ type OpenPRInput struct {
 	// its pull request (WP-688): ShipAuto, ShipReview, ShipPR (the same as
 	// ShipAuto) or ShipSkip (Reason says why). "" is a CLI from before intents: a held pull
 	// request is its error. Force reviews again a change already reviewed.
-	Review     string
-	Reason     string
-	noSweep    bool
-	facts      *shipFacts
-	byWaypoint bool
-	holdOnly   bool
-	stillMay   func(context.Context) string
-	Force      bool
+	Review          string
+	Reason          string
+	noSweep         bool
+	facts           *shipFacts
+	byWaypoint      bool
+	holdOnly        bool
+	expectedHeadSHA string
+	stillMay        func(context.Context) string
+	Force           bool
 	// HeadTime is the branch head's commit time (unix seconds; 0: unknown),
 	// to tell whether anything was committed since a review finished.
 	HeadTime int64
@@ -127,6 +128,9 @@ type OpenPRResult struct {
 	// Stopped: why the pull request was recorded and nothing more was done
 	// with it (the opener's authority went while the forge call was out).
 	Stopped string `json:"-"`
+	// HeadMoved is set to the new branch tip when expectedHeadSHA didn't match
+	// the forge right before CreatePR, so zero PR was opened (WP-2378).
+	HeadMoved string `json:"-"`
 }
 
 // OpenPullRequest opens a pull request from a branch already pushed to the
@@ -338,6 +342,17 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if !in.Urgent && s.taskUrgent(ctx, actor, task) {
 			in.Urgent, tagged = true, task
 		}
+		if in.expectedHeadSHA != "" {
+			if kr, ok := s.Forges.(ForgeKitReader); ok {
+				tip, tipErr := kr.BranchHead(fctx, f, pick.Repo, in.Head)
+				if tipErr != nil {
+					return nil, fmt.Errorf("read %s tip before opening pull request: %w", in.Head, tipErr)
+				}
+				if tip != "" && !sameSHA(tip, in.expectedHeadSHA) {
+					return &OpenPRResult{HeadMoved: tip}, nil
+				}
+			}
+		}
 		managed := actor.AgentName() != "" && !in.Draft && !in.Ready && s.draftFirstRepo(fctx, f, pick.Repo, base)
 		if managed {
 			defer s.expectOwnDraft(f.ID, pick.Repo, in.Head)()
@@ -376,11 +391,12 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			}
 		}
 		if fp != nil {
-			// An unreviewed release is declined as it is recorded, so Merge
-			// automatically can't arm it first; the end of the open declines
-			// it again for a pull request recorded before (WP-1908).
+			// An unreviewed release or a head-move race during CreatePR is declined
+			// as it is recorded, so Merge automatically can't arm it first; the end
+			// of the open declines it again for a pull request recorded before (WP-1908, WP-2378).
 			unreviewed, _ := s.unreviewedRelease(ctx, in, pick.Repo)
-			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn, unreviewed); err != nil {
+			headMismatch := in.expectedHeadSHA != "" && fp.HeadSHA != "" && !sameSHA(fp.HeadSHA, in.expectedHeadSHA)
+			if existing, err = s.recordOpened(ctx, actor, p.ID, f, pick.Repo, fp, res.Existing, stackedOn, unreviewed || headMismatch); err != nil {
 				return nil, err
 			}
 			if !res.Existing {
@@ -698,6 +714,9 @@ func (s *Service) openOnForge(ctx context.Context, f *Forge, repo, head, base st
 func (s *Service) unreviewedRelease(ctx context.Context, in OpenPRInput, repo string) (unarmed bool, why string) {
 	if in.byWaypoint {
 		return in.Review == ShipSkip, ""
+	}
+	if in.Review == ShipSkip {
+		return false, ""
 	}
 	var missed string
 	err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(before_pr, '$.quota_unreviewed'), '') FROM work_log

@@ -411,8 +411,9 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 		note("already open")
 	}
 	theirs := len(o.Other) > 0
-	if theirs && !given {
-		c.println(fmt.Sprintf("%s#%d %s (pushed; it is %s's work, so not armed or babysat)", d.Repo, d.Number, d.URL, strings.Join(o.Other, ", ")))
+	alreadyArmed := d.ArmedAt != nil || (d.Shipping != nil && d.Shipping.Armed != nil)
+	if theirs && !given && alreadyArmed {
+		c.println(fmt.Sprintf("%s#%d %s (pushed; shared pull request with %s, already armed)", d.Repo, d.Number, d.URL, strings.Join(o.Other, ", ")))
 		if noteUrgent {
 			c.println(urgentNote(d.Number))
 		}
@@ -422,15 +423,12 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 		return true, nil
 	}
 	if theirs {
-		// A task named on the command line is shipped onto the open pull
-		// request: linked, In Review, and Done with the others on the merge,
-		// not at once (WP-1426). The pull request is armed and babysat as it
-		// was by its own ship.
-		note(fmt.Sprintf("pushed to %s's pull request, so not armed or babysat again", strings.Join(o.Other, ", ")))
+		// Shared multi-task branch (WP-1426, WP-2249, WP-2378): keep the shared
+		// pull request armed and babysat so it never sits stranded unarmed.
+		note(fmt.Sprintf("shared pull request with %s", strings.Join(o.Other, ", ")))
 	}
 	c.shipAlso(so, o, d, msg, f.also, note, problem)
 	switch {
-	case theirs:
 	case *so.noArm:
 	case o.UnarmedReason != "":
 		note("not armed: " + o.UnarmedReason)
@@ -456,7 +454,7 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 		note("on the urgent CI lane")
 	}
 	notify := *so.notify || *so.blocking
-	if !theirs && !*so.noBabysit && (d.State != "draft" || d.WipAuto) && !*f.draft {
+	if !*so.noBabysit && (d.State != "draft" || d.WipAuto) && !*f.draft {
 		if _, err := c.call("POST", fmt.Sprintf("/api/v1/pulls/%d/babysit", d.ID), map[string]any{"via": "ship", "notify": notify, "blocking": *so.blocking}); err != nil {
 			problem("not babysat: " + err.Error())
 		} else {

@@ -73,8 +73,8 @@ func (e *loopEnv) shipChecked1(round int64, found ...string) {
 
 // 2a. The session ships, the check settles with findings, the session Stops
 // without shipping: its Stop ends the round Done. The sweep must not ship it
-// as clean, and must not leave it: Waypoint opens the pull request when the
-// session had its time, with the check's findings carried and said.
+// as clean, and must not open an unarmed fallback PR: when the session had its
+// time, Waypoint dispatches a pre-PR review fixer on the pushed branch (WP-2378).
 func TestDoneRoundWithADisagreeingCheckIsNeverShippedClean(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update")
@@ -93,15 +93,12 @@ func TestDoneRoundWithADisagreeingCheckIsNeverShippedClean(t *testing.T) {
 	}
 	e.tickAll(heldScreenWait)
 	e.tickAll(10 * time.Minute)
-	if len(e.g.created) != 1 {
-		t.Fatalf("the round was left: opened %d", len(e.g.created))
+	if len(e.g.created) != 0 {
+		t.Fatalf("opened %d unarmed fallback pull requests after disagreeing check, want 0: %s", len(e.g.created), e.prBodies())
 	}
-	body := e.prBodies()
-	if strings.Contains(body, "nothing for you to do") || !strings.Contains(body, "disagreed") {
-		t.Errorf("the pull request's text isn't true of a check that disagreed:\n%s", body)
-	}
-	if e.noticeWith("disagreed") == "" {
-		t.Errorf("the person wasn't told: %q", e.notices())
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || bp.FixJobID == 0 || bp.FixAttempts != 1 {
+		t.Fatalf("expected pre-PR fixer dispatched after disagreeing check timeout; before_pr = %+v", bp)
 	}
 }
 
@@ -129,8 +126,9 @@ func TestCheckAgreesAfterTheSessionEnded(t *testing.T) {
 	}
 }
 
-// 2b, disagreeing: no live session can take it, so the pull request opens
-// at once with the check's findings carried, and the person is told.
+// 2b, disagreeing: no live session can take it, so Waypoint never opens an
+// unarmed PR; it dispatches the bounded pre-PR fixer on the pushed branch and,
+// once bounded attempts exhaust, halts cleanly and tells the person (WP-2378).
 func TestCheckDisagreesAfterTheSessionEnded(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update")
@@ -143,17 +141,36 @@ func TestCheckDisagreesAfterTheSessionEnded(t *testing.T) {
 	e.endCheck(e.box, "done", "[x.1] Merge loses an update")
 	e.s.Wait()
 	e.tickAll(2 * time.Minute)
-	if len(e.g.created) != 1 {
-		t.Fatalf("a check nobody can take is stranded: opened %d, round %s", len(e.g.created), e.round(r1).state)
+	if len(e.g.created) != 0 {
+		t.Fatalf("disagreeing check after session ended opened %d unarmed PRs, want 0", len(e.g.created))
 	}
 	if n := e.told("check:"); n != 0 {
 		t.Errorf("an ended session was told %d times", n)
 	}
-	if b := e.prBodies(); !strings.Contains(b, "disagreed") || strings.Contains(b, "nothing for you to do") {
-		t.Errorf("body: %s", b)
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || bp.FixJobID == 0 || bp.FixAttempts != 1 {
+		t.Fatalf("expected pre-PR fixer dispatched on disagreeing check after session end; before_pr = %+v", bp)
+	}
+	// Exhaust bounded fixer attempts -> clean escalation with 0 PRs opened and person told.
+	for attempt := 1; attempt <= prePRFixMaxAttempts; attempt++ {
+		cur := roundBeforePR(e.ctx, e.s.db.R, r1)
+		if cur == nil || cur.FixJobID == 0 {
+			t.Fatalf("attempt %d: expected active FixJobID, got %+v", attempt, cur)
+		}
+		finishPrePRFixJob(t, e, cur.FixJobID, "failed", nil, "fixer failed")
+	}
+	if len(e.g.created) != 0 {
+		t.Fatalf("opened %d unarmed PRs after fixer exhaustion, want 0", len(e.g.created))
+	}
+	if bp = roundBeforePR(e.ctx, e.s.db.R, r1); bp == nil || bp.ShipStop == "" {
+		t.Fatalf("expected ShipStop after fixer exhaustion; before_pr = %+v", bp)
 	}
 	if e.noticeWith(e.task.Key, "disagreed") == "" {
 		t.Errorf("the person wasn't told: %q", e.notices())
+	}
+	var reqCount int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id = ?`, fmt.Sprintf("%s%d", prePRRequestKey, r1)).Scan(&reqCount); err != nil || reqCount != 1 {
+		t.Errorf("human escalation requests = %d (err=%v), want 1", reqCount, err)
 	}
 }
 
@@ -177,8 +194,8 @@ func TestCheckNewsNotSentToAnInterruptedRound(t *testing.T) {
 	}
 }
 
-// 2d. A round whose report the model couldn't read (readGiveUp) is released
-// with the truth, its audit's findings carried.
+// 2d. A round whose report the model couldn't read (readGiveUp) escalates
+// truthfully with no unarmed pull request opened and a human request filed (WP-2378).
 func TestReadGiveUpIsReleasedTruthfully(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update", "The comment is out of date")
@@ -194,12 +211,18 @@ func TestReadGiveUpIsReleasedTruthfully(t *testing.T) {
 	}
 	e.tickAll(heldScreenWait + time.Minute)
 	e.tickAll(10 * time.Minute)
-	if len(e.g.created) != 1 {
-		t.Fatalf("a round whose report couldn't be read is stranded: opened %d", len(e.g.created))
+	if len(e.g.created) != 0 {
+		t.Fatalf("readGiveUp opened %d unarmed PRs, want 0", len(e.g.created))
 	}
-	b := e.prBodies()
-	if !strings.Contains(b, "couldn't read the review's report") || strings.Contains(b, "nothing for you to do") {
-		t.Errorf("body: %s", b)
+	if bp := roundBeforePR(e.ctx, e.s.db.R, r1); bp == nil || bp.ShipStop == "" {
+		t.Fatalf("a round whose report couldn't be read is stranded: before_pr = %+v", bp)
+	}
+	if e.noticeWith(e.task.Key, "couldn't read the review's report") == "" {
+		t.Errorf("the person wasn't told truthfully: %q", e.notices())
+	}
+	var reqCount int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id = ?`, fmt.Sprintf("%s%d", prePRRequestKey, r1)).Scan(&reqCount); err != nil || reqCount != 1 {
+		t.Errorf("human escalation requests = %d (err=%v), want 1", reqCount, err)
 	}
 }
 
@@ -246,8 +269,9 @@ func TestRunningCheckIsNotAFailedRound(t *testing.T) {
 	}
 }
 
-// 2f. No session to tell (its row gone, or the audit has none): a person is
-// told and the pull request opens with the findings carried; never silence.
+// 2f. No session to tell (its row gone, or the audit has none): Waypoint
+// dispatches the bounded pre-PR fixer on the pushed branch (never opening an
+// unarmed PR) and tells a person once bounded attempts exhaust; never silence (WP-2378).
 func TestCheckWithNoSessionTellsAPerson(t *testing.T) {
 	for _, how := range []string{"no session", "session row gone"} {
 		t.Run(how, func(t *testing.T) {
@@ -273,19 +297,40 @@ func TestCheckWithNoSessionTellsAPerson(t *testing.T) {
 			e.endCheck(e.box, "done", "[x.1] Merge loses an update")
 			e.s.Wait()
 			e.tickAll(2 * time.Minute)
-			if len(e.g.created) != 1 {
-				t.Fatalf("silent: opened %d, round %s", len(e.g.created), e.round(r1).state)
+			if len(e.g.created) != 0 {
+				t.Fatalf("opened %d unarmed PRs, want 0", len(e.g.created))
+			}
+			bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+			if bp == nil || bp.FixJobID == 0 || bp.FixAttempts != 1 {
+				t.Fatalf("silent: expected pre-PR fixer dispatched, before_pr = %+v, round %s", bp, e.round(r1).state)
+			}
+			for attempt := 1; attempt <= prePRFixMaxAttempts; attempt++ {
+				cur := roundBeforePR(e.ctx, e.s.db.R, r1)
+				if cur == nil || cur.FixJobID == 0 {
+					t.Fatalf("attempt %d: expected active FixJobID, got %+v", attempt, cur)
+				}
+				finishPrePRFixJob(t, e, cur.FixJobID, "failed", nil, "fixer failed")
+			}
+			if len(e.g.created) != 0 {
+				t.Fatalf("opened %d unarmed PRs after fixer exhaustion, want 0", len(e.g.created))
+			}
+			if bp = roundBeforePR(e.ctx, e.s.db.R, r1); bp == nil || bp.ShipStop == "" {
+				t.Fatalf("expected ShipStop after fixer exhaustion; before_pr = %+v", bp)
 			}
 			if e.noticeWith("disagreed") == "" {
 				t.Errorf("the person wasn't told: %q", e.notices())
+			}
+			var reqCount int
+			if err := e.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id = ?`, fmt.Sprintf("%s%d", prePRRequestKey, r1)).Scan(&reqCount); err != nil || reqCount != 1 {
+				t.Errorf("human escalation requests = %d (err=%v), want 1", reqCount, err)
 			}
 		})
 	}
 }
 
-// 4. A round Waypoint releases with findings nobody decided: the pull request
-// opens, its merge is held by them as by its own audit's findings, its work
-// packet lists them, and deciding them releases the merge.
+// 4. A round whose report/findings did not settle past heldScreenWait never
+// opens an unarmed PR (WP-2378): it escalates cleanly with ShipStop, a human
+// request, and preserves the 2 open findings on the round's audit.
 func TestReleasedRoundsFindingsHoldThePullRequest(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update", "Retry never backs off")
@@ -293,29 +338,20 @@ func TestReleasedRoundsFindingsHoldThePullRequest(t *testing.T) {
 	e.tickAll(10 * time.Minute)
 	e.tickAll(heldScreenWait + time.Minute)
 	e.tickAll(10 * time.Minute)
-	if len(e.g.created) != 1 {
-		t.Fatalf("opened %d (round %s, %s)", len(e.g.created), e.round(r1).state, e.roundReason(r1))
+	if len(e.g.created) != 0 {
+		t.Fatalf("opened %d unarmed PRs, want 0 (round %s, %s)", len(e.g.created), e.round(r1).state, e.roundReason(r1))
 	}
-	var prID int64
-	if err := e.s.db.R.QueryRow(`SELECT id FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&prID); err != nil {
-		t.Fatal(err)
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || bp.ShipStop == "" {
+		t.Fatalf("expected ShipStop after unsettled round timeout; before_pr = %+v", bp)
 	}
-	if _, err := e.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, pr_id, owner_id, created_at, status, finished_at, settled_at)
-		SELECT project_id, forge_id, repo, target, pr_id, owner_id, created_at + 1, 'done', coalesce(finished_at, created_at) + 60000, coalesce(finished_at, created_at) + 60000
-		FROM code_audits WHERE pr_id = ? AND request_key LIKE 'review-round:%' LIMIT 1`, prID); err != nil {
-		t.Fatal(err)
+	var openFindings int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM code_audit_findings WHERE state = 'open'`).Scan(&openFindings); err != nil || openFindings != 2 {
+		t.Fatalf("open findings = %d (err=%v), want 2 preserved on audit", openFindings, err)
 	}
-	if todo := e.s.todoFindings(e.ctx, prID); len(todo) != 2 {
-		t.Fatalf("the pull request's packet lists %d findings, want the 2 nobody decided", len(todo))
-	}
-	if reasons, _, _ := e.s.auditHolds(e.ctx, prID, 0); len(reasons) == 0 {
-		t.Fatalf("the open findings don't hold the merge")
-	}
-	if _, err := e.s.db.W.Exec(`UPDATE code_audit_findings SET state = 'fixed', decided_by = (SELECT owner_id FROM code_audits WHERE owner_id IS NOT NULL LIMIT 1) WHERE state = 'open'`); err != nil {
-		t.Fatal(err)
-	}
-	if reasons, _, _ := e.s.auditHolds(e.ctx, prID, 0); len(reasons) != 0 {
-		t.Fatalf("decided findings still hold the merge: %v", reasons)
+	var reqCount int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id = ?`, fmt.Sprintf("%s%d", prePRRequestKey, r1)).Scan(&reqCount); err != nil || reqCount != 1 {
+		t.Fatalf("human escalation requests = %d (err=%v), want 1", reqCount, err)
 	}
 }
 
@@ -323,7 +359,7 @@ func TestReleasedRoundsFindingsHoldThePullRequest(t *testing.T) {
 // claims, not decisions: when Waypoint opens the pull request around them
 // they are open again and hold its merge like its own audit's findings.
 func TestUncheckedRejectionsHoldTheReleasedPullRequest(t *testing.T) {
-	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
 	r1 := e.review("Merge loses an update", "Retry never backs off")
 	e.mark(r1, "rejected", "rejected")
 	if _, err := e.ship(e.task.Key, ShipAuto); err != nil {
@@ -332,9 +368,13 @@ func TestUncheckedRejectionsHoldTheReleasedPullRequest(t *testing.T) {
 	e.stopWith("Waiting for the check of my marks.")
 	e.endCheck(e.box, "cancelled")
 	e.s.Wait()
-	if err := e.s.shipRound(e.ctx, shipRoundIn{round: r1, why: "the review's report never came"}); err != nil {
-		t.Fatal(err)
-	}
+	// Round 2 was scheduled because the unchecked rejections met the floor;
+	// let Round 2 finish clean so the PR opens and carries Round 1's unchecked
+	// rejections onto the PR's merge gate.
+	e.tick(61 * time.Second)
+	e.endAudit(e.box, "done")
+	e.tick(time.Second)
+	e.s.Wait()
 	var prID int64
 	if err := e.s.db.R.QueryRow(`SELECT id FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&prID); err != nil {
 		t.Fatal(err)
@@ -423,13 +463,13 @@ func TestReleaseTextsAreTrue(t *testing.T) {
 		round  func(e *loopEnv, r1 int64) int64
 	}{
 		{"audit ran, no check", func(e *loopEnv, r1 int64) {},
-			[]string{"before its adversarial review was settled", "its audit found 1 thing"},
+			[]string{"did not settle", "did not open an unarmed pull request", "its audit found 1 thing"},
 			[]string{"without an adversarial review", "nothing for you to do", "isn't open"}, nil},
 		{"audit failed", func(e *loopEnv, r1 int64) {
 			if _, err := e.s.db.W.Exec(`UPDATE code_audits SET status = 'failed'`); err != nil {
 				t.Fatal(err)
 			}
-		}, []string{"without an adversarial review"}, []string{"before its adversarial review was settled", "nothing for you to do"}, nil},
+		}, []string{"did not settle", "did not open an unarmed pull request"}, []string{"before its adversarial review was settled", "nothing for you to do"}, nil},
 		{"check agreed", func(e *loopEnv, r1 int64) {
 			e.mark(r1, "rejected")
 			if _, err := e.ship(e.task.Key, ShipAuto); err != nil {

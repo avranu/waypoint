@@ -209,8 +209,14 @@ func (s *Service) continueAfterCheck(ctx context.Context, auditID int64) {
 		return
 	}
 	r, err := roundByID(ctx, s.db.R, round)
-	if err != nil || r == nil || r.state != RoundRunning {
+	if err != nil || r == nil {
 		return
+	}
+	if r.state != RoundRunning {
+		bp := roundBeforePR(ctx, s.db.R, round)
+		if r.state != RoundDone || bp == nil || bp.FixAttempts == 0 {
+			return
+		}
 	}
 	out, err := s.advanceRound(ctx, round)
 	s.log.InfoContext(ctx, "round advanced after its check", "round", round, "audit", auditID, "do", out.Do, "why", out.Why, "left", out.Settled, "err", err)
@@ -454,7 +460,7 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 			}
 			continue
 		}
-		if out.Do != doShip && out.Do != doShipCarried && out.Do != doRelease && out.Do != doFinish && out.Do != doReleaseAfterRunEnded && out.Do != doSettle && (out.Do != doEnd || (!in.ShipSpent && out.Told == "")) {
+		if out.Do != doShip && out.Do != doShipCarried && out.Do != doFix && out.Do != doEscalate && out.Do != doRelease && out.Do != doFinish && out.Do != doReleaseAfterRunEnded && out.Do != doSettle && (out.Do != doEnd || (!in.ShipSpent && out.Told == "")) {
 			continue
 		}
 		if out.Do != doEnd && !s.shipDue(ctx, id, now) {
