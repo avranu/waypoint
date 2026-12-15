@@ -454,7 +454,8 @@ func (a *cmpAcc) session(ev []cmpEvent) {
 		if !e.split && hourCache {
 			hour = e.cw
 		}
-		return cmpUSD{Write: (float64(hour)*p.CacheWrite1h + float64(e.cw-hour)*p.CacheWrite5m) / 1e6, Read: float64(e.cr) * p.CacheRead / 1e6, Out: float64(e.out) * p.Output / 1e6, In: float64(e.in) * p.Input / 1e6}
+		inUSD, outUSD, cw5USD, cw1USD, crUSD := p.costParts(e.model, e.in, e.out, e.cw-hour, hour, e.cr)
+		return cmpUSD{Write: cw5USD + cw1USD, Read: crUSD, Out: outUSD, In: inUSD}
 	}
 	end := len(ev)
 	if len(comps) > 0 {
@@ -706,11 +707,12 @@ func (a *cmpAcc) compaction(ev []cmpEvent, from, at, to int, before, after []int
 		a.rows[placebo].add(cmpFollow(ev, before[len(before)-cmpWindowCalls]-1, at, seen, usd))
 	}
 
-	read := float64(c.pre) * price.CacheRead / 1e6
+	mult := longContextMultiplier(model, c.pre)
+	read := float64(c.pre) * price.CacheRead * mult / 1e6
 	if cold {
-		read = float64(c.pre) * price.Input / 1e6
+		read = float64(c.pre) * price.Input * mult / 1e6
 	}
-	out := float64(summary) * cmpAnalysisFactor * price.Output / 1e6
+	out := float64(summary) * cmpAnalysisFactor * price.Output * mult / 1e6
 	t.ReadUSD += read
 	t.SummaryUSD += out
 	c.usd = read + out
@@ -741,7 +743,7 @@ func (a *cmpAcc) compaction(ev []cmpEvent, from, at, to int, before, after []int
 		t.LaterReadsUSD += float64(dropped) * float64(len(after)) * price.CacheRead / 1e6
 	}
 	if late {
-		t.ColdStartUSD += float64(c.pre) * write / 1e6
+		t.ColdStartUSD += float64(c.pre) * write * mult / 1e6
 	}
 
 	w := cmpFollow(ev, at, to, seen, usd)

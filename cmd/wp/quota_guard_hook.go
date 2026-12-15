@@ -338,9 +338,9 @@ func (g *guardLocal) idle(l guardLook) (text, stop string, trip *guardTrip) {
 
 // guardUnusualModel: model isn't one automation usually uses and is
 // priced above all of them (a cheaper one is never a problem). No usual
-// models known: the rule is off. A model of no known price is costed as the
-// dearest but is not called unusual: the rule can stop a session, so it
-// needs a price, not an assumption.
+// models known: the rule is off. A model (or usual model) of no known price
+// is not called unusual: the rule can stop a session, so it needs known
+// prices, not assumptions.
 func guardUnusualModel(model string, usual []string, prices []burnPrice) bool {
 	if model == "" || len(usual) == 0 {
 		return false
@@ -350,7 +350,11 @@ func guardUnusualModel(model string, usual []string, prices []burnPrice) bool {
 		if strings.HasPrefix(model, u) || strings.HasPrefix(u, model) {
 			return false
 		}
-		top = max(top, burnPriceFor(prices, u).Output)
+		up, ok := burnPriceKnown(prices, u)
+		if !ok {
+			return false
+		}
+		top = max(top, up.Output)
 	}
 	p, known := burnPriceKnown(prices, model)
 	return known && p.Output > top

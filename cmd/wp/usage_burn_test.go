@@ -103,11 +103,11 @@ func TestBurnTreeCountsForkedMessagesOnce(t *testing.T) {
 		t.Fatalf("fork cost $%.5f", f.Cost)
 	}
 	w := tree.Agents["w1"]
-	if w.Kind != "sonnet-worker" || !near(w.Cost, 0.0202) {
+	if w.Kind != "sonnet-worker" || !near(w.Cost, 0.0152) {
 		t.Fatalf("worker: %+v", w)
 	}
 	s := tree.totals()
-	if s.Agents != 2 || s.Calls != 4 || !near(s.Cost, 0.30008+0.07+0.0202) || s.minutes() != 3 {
+	if s.Agents != 2 || s.Calls != 4 || !near(s.Cost, 0.30008+0.07+0.0152) || s.minutes() != 3 {
 		t.Fatalf("totals: %+v", s)
 	}
 	txt := tree.report(main).text()
