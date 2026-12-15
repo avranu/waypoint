@@ -19,6 +19,13 @@ import (
 // and goes through statTranscript and openTranscriptFile, which find whichever
 // form is on disk. When both exist the .jsonl wins: it is the live one.
 // Offsets and sizes are always those of the uncompressed stream.
+//
+// A .jsonl.gz has one size: the one its gzip trailer gives. That is exact
+// for a file of one member under 4 GiB, which is what the compressor writes
+// (every one of 2,298 found on a machine). A file whose stream does not end
+// where its trailer says (several members, over 4 GiB, cut short, corrupt)
+// is not read at all: verify refuses it, and the archiver names it as
+// unreadable_file. So a reader never has to tell an estimate from a size.
 
 const (
 	transcriptExt   = ".jsonl"
@@ -32,7 +39,8 @@ const (
 	// archive pieces are read through.
 	transcriptGzWindow = 2 * transcriptReadBuf
 	// transcriptMaxUnpacked bounds a gzip transcript: one over 4 GiB unpacked
-	// is not one Claude Code wrote (and the trailer's size field is 32 bits).
+	// is not one Claude Code wrote (and the trailer's size field is 32 bits,
+	// so verify refuses it).
 	transcriptMaxUnpacked = 4 << 30
 )
 
@@ -84,7 +92,8 @@ func lstatTranscript(logical string) (os.FileInfo, string, bool, error) {
 }
 
 // statTranscript finds a transcript by its logical path and says how large it
-// is once unpacked. A .gz's size is read from the 4 bytes at its end.
+// is once unpacked. A .gz's size is read from the 4 bytes at its end: exact
+// for any .gz that can be read (see verify).
 func statTranscript(logical string) (transcriptInfo, error) {
 	fi, real, gz, err := lstatTranscript(logical)
 	if err != nil {
@@ -100,10 +109,8 @@ func statTranscript(logical string) (transcriptInfo, error) {
 }
 
 // gzUnpackedSize reads the size a gzip file says it unpacks to (ISIZE, the
-// last 4 bytes, modulo 2^32). It is the size of the last member only, and not
-// checked against the stream: an estimate, good for ordering and for skipping
-// a file that is settled. Whoever sends or counts the bytes of a file gets its
-// true size from verifyUnpacked first.
+// last 4 bytes). It is the transcript's size; whoever sends or counts the
+// bytes of a file checks first, with verify, that the stream agrees.
 func gzUnpackedSize(path string, packed int64) (int64, error) {
 	if packed < 18 {
 		return 0, fmt.Errorf("%s is too short to be a gzip file", path)
@@ -131,8 +138,8 @@ type transcriptHandle struct {
 func (h *transcriptHandle) Close() error { return h.close() }
 
 // Reader reads the whole unpacked transcript from the start. A gzip one is
-// read to the end of its stream, not to the size its trailer gives (which is
-// the last member's, or wraps past 4 GiB).
+// read to the end of its stream: a reader that does not verify first sees all
+// of a file that verify would refuse.
 func (h *transcriptHandle) Reader() io.Reader {
 	if h.Gz {
 		return io.NewSectionReader(h.ReaderAt, 0, transcriptMaxUnpacked)
@@ -140,24 +147,25 @@ func (h *transcriptHandle) Reader() io.Reader {
 	return io.NewSectionReader(h.ReaderAt, 0, h.Size)
 }
 
-// verifyUnpacked sets and returns the true size of a gzip transcript by
-// decompressing it to the end, which also finds a stream cut short or
-// corrupt (an error), or one over transcriptMaxUnpacked. A plain transcript's
-// size is already true.
-func (h *transcriptHandle) verifyUnpacked() (int64, error) {
+// verify checks that a gzip transcript's stream is whole and ends exactly at
+// Size, its trailer's size, by decompressing it: at most Size+1 bytes, so a
+// stream that runs on (several members, over 4 GiB) costs no more than one
+// that does not. A plain transcript has nothing to check.
+func (h *transcriptHandle) verify() error {
 	g, ok := h.ReaderAt.(*gzReaderAt)
 	if !ok {
-		return h.Size, nil
+		return nil
 	}
-	n, err := g.unpackedLen()
-	if err != nil {
-		return 0, fmt.Errorf("%s: %w", h.Real, err)
+	n, err := g.unpackedLen(h.Size + 1)
+	switch {
+	case err != nil:
+		return fmt.Errorf("%s: %w", h.Real, err)
+	case n > h.Size:
+		return fmt.Errorf("%s unpacks to more than the %d bytes its trailer gives (several gzip members, or over 4 GiB)", h.Real, h.Size)
+	case n < h.Size:
+		return fmt.Errorf("%s unpacks to %d bytes, its trailer gives %d", h.Real, n, h.Size)
 	}
-	if n > transcriptMaxUnpacked {
-		return 0, fmt.Errorf("%s unpacks to more than %d bytes", h.Real, int64(transcriptMaxUnpacked))
-	}
-	h.Size = n
-	return n, nil
+	return nil
 }
 
 // openTranscriptFile opens a transcript by its logical path, preferring the
@@ -217,15 +225,20 @@ func (g *gzReaderAt) Close() error {
 	return g.f.Close()
 }
 
-// unpackedLen decompresses the stream to its end and says how long it is.
-func (g *gzReaderAt) unpackedLen() (int64, error) {
+// unpackedLen decompresses the stream from the start, to its end or to limit
+// bytes, whichever is first, and says how many bytes that was. A stream that
+// ends cleanly before limit is no error.
+func (g *gzReaderAt) unpackedLen(limit int64) (int64, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if err := g.restart(); err != nil {
 		return 0, err
 	}
-	n, err := io.Copy(io.Discard, g.zr)
+	n, err := io.CopyN(io.Discard, g.zr, limit)
 	g.pos, g.winOff, g.win = n, n, g.win[:0]
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
 	return n, err
 }
 

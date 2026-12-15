@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -312,38 +313,46 @@ func gzipMembers(t *testing.T, path string, parts ...string) string {
 	return path + ".gz"
 }
 
-// A gzip file of several members is sent whole: its trailer gives only the
-// last member's size.
-func TestArchiveSendsMultiMemberGzip(t *testing.T) {
+// A gzip file of several members does not end where its trailer says (the
+// last member's size): it is refused and named, not sent short, and the next
+// pass does not decompress it again.
+func TestArchiveRefusesMultiMemberGzip(t *testing.T) {
 	e, _ := tappedEnv(t)
-	me := e.login()
+	e.login()
 	dir := emptyDir(t)
 	p := putTranscript(t, dir, "s1", userLine("one"))
 	_ = os.Remove(p)
 	gzipMembers(t, p, userLine("one")+"\n", userLine("two")+"\n", userLine("three")+"\n")
 	res := archiveSync(t, e, dir)
-	if res.ArchiveError != "" || len(res.Archive.Dropped) != 0 {
-		t.Fatalf("pass: %+v err %q", res.Archive, res.ArchiveError)
+	if res.Archive.Pieces != 0 || res.Archive.Dropped["unreadable_file"] != 1 || res.Archive.PendingBytes != 0 {
+		t.Fatalf("first pass: %+v err %q", res.Archive, res.ArchiveError)
 	}
-	if got, want := archived(t, e, me, "s1", "main"), userLine("one")+"\n"+userLine("two")+"\n"+userLine("three")+"\n"; got != want {
-		t.Errorf("archived %q, want %q", got, want)
+	for range 2 {
+		if res = archiveSync(t, e, dir); res.Archive.Pieces != 0 || len(res.Archive.Dropped) != 0 || res.Archive.PendingBytes != 0 {
+			t.Fatalf("later pass: %+v err %q", res.Archive, res.ArchiveError)
+		}
+	}
+	st, _ := loadArchiveState(e.dir)
+	if len(st.DroppedFiles) != 1 || st.DroppedFiles[0].Reason != "unreadable_file" || st.DroppedFiles[0].Path != p || st.Dropped["unreadable_file"] != 1 {
+		t.Errorf("named: %+v counted %v", st.DroppedFiles, st.Dropped)
 	}
 	if h, err := openTranscriptFile(p); err != nil {
 		t.Fatal(err)
 	} else {
-		b, _ := io.ReadAll(h.Reader())
+		err := h.verify()
 		_ = h.Close()
-		if !strings.Contains(string(b), userLine("one")) || !strings.Contains(string(b), userLine("three")) {
-			t.Errorf("Reader gave %q", b)
+		if err == nil || !strings.Contains(err.Error(), "several gzip members") {
+			t.Errorf("verify: %v", err)
 		}
 	}
 }
 
 // A gzip file cut short is not a clean end: it is named as unreadable, once,
-// however many passes find it, and nothing of it is half-sent as complete.
+// and nothing of it is sent; later passes do not decompress it again, until
+// the file changes.
 func TestArchiveNamesTruncatedGzip(t *testing.T) {
 	e, _ := tappedEnv(t)
-	e.login()
+	me := e.login()
 	dir := emptyDir(t)
 	p := putTranscript(t, dir, "s1", userLine("one"), userLine("two"), userLine("three"))
 	gz := gzipFile(t, p)
@@ -351,15 +360,59 @@ func TestArchiveNamesTruncatedGzip(t *testing.T) {
 	if err := os.WriteFile(gz, raw[:len(raw)-12], 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for range 3 {
-		res := archiveSync(t, e, dir)
-		if res.Archive.Pieces != 0 || res.Archive.Dropped["unreadable_file"] == 0 {
-			t.Fatalf("pass: %+v err %q", res.Archive, res.ArchiveError)
+	for i := range 3 {
+		res, want := archiveSync(t, e, dir), int64(0)
+		if i == 0 {
+			want = 1
+		}
+		if res.Archive.Pieces != 0 || res.Archive.Dropped["unreadable_file"] != want || res.Archive.PendingBytes != 0 {
+			t.Fatalf("pass %d: %+v err %q", i, res.Archive, res.ArchiveError)
 		}
 	}
 	st, _ := loadArchiveState(e.dir)
 	if len(st.DroppedFiles) != 1 || st.DroppedFiles[0].Reason != "unreadable_file" || st.DroppedFiles[0].Path != p {
 		t.Errorf("named: %+v", st.DroppedFiles)
+	}
+	// a whole file put in its place is read and sent
+	if err := os.WriteFile(gz, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if res := archiveSync(t, e, dir); res.Archive.Pieces != 1 || len(res.Archive.Dropped) != 0 {
+		t.Fatalf("whole again: %+v err %q", res.Archive, res.ArchiveError)
+	}
+	if got := archived(t, e, me, "s1", "main"); got != userLine("one")+"\n"+userLine("two")+"\n"+userLine("three")+"\n" {
+		t.Errorf("archived %q", got)
+	}
+}
+
+// A compressed transcript sent over several passes resumes where it stopped:
+// its size is the same each pass, so it is never taken for a rewritten file.
+func TestArchiveResumesCompressedTranscriptAcrossPasses(t *testing.T) {
+	e := newEnv(t)
+	me := e.login()
+	t.Setenv("WAYPOINT_MACHINE", "testbox")
+	dir := emptyDir(t)
+	lowerVar(t, &archivePieceSize, 1024)
+	lowerVar(t, &archiveMaxPieces, 2)
+	lines := manyLines("p", 40)
+	gzipFile(t, putTranscript(t, dir, "many", lines...))
+	res := archiveSync(t, e, dir)
+	if res.Archive.Pieces != 2 || res.Archive.PendingBytes == 0 {
+		t.Fatalf("first pass: %+v", res.Archive)
+	}
+	for i := 0; i < 20 && res.Archive.PendingBytes > 0; i++ {
+		if res = archiveSync(t, e, dir); res.Archive.Rewritten != 0 || len(res.Archive.Dropped) != 0 {
+			t.Fatalf("pass %d: %+v", i, res.Archive)
+		}
+	}
+	st, _ := loadArchiveState(e.dir)
+	for p, s := range st.Files {
+		if s.Gen != 0 || s.Off != s.Size || s.ZSize == 0 {
+			t.Errorf("%s: %+v", p, s)
+		}
+	}
+	if got := archived(t, e, me, "many", "main"); got != strings.Join(lines, "\n")+"\n" {
+		t.Errorf("archived %d bytes", len(got))
 	}
 }
 
@@ -498,28 +551,47 @@ func TestBurnReadsCompressedTranscript(t *testing.T) {
 	}
 }
 
-// The usage parser and the burn reader read a multi-member gzip transcript to
-// the end of its stream, not to the size its trailer gives (the last member's).
-func TestUsageAndBurnReadMultiMemberGzipToTheEnd(t *testing.T) {
+// The usage parser and the burn reader refuse a multi-member gzip transcript:
+// its trailer gives only the last member's size, so reading it would stop
+// short or disagree with every size compared against an offset.
+func TestUsageAndBurnRefuseMultiMemberGzip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "s1.jsonl")
-	parts := []string{userLine("one") + "\n", userLine("two") + "\n", userLine("three") + "\n"}
-	gzipMembers(t, path, parts...)
-	total := int64(len(strings.Join(parts, "")))
-
-	if est, err := statTranscript(path); err != nil || est.Size >= total {
-		t.Fatalf("trailer size %d (%v) should understate %d", est.Size, err, total)
+	gzipMembers(t, path, userLine("one")+"\n", userLine("two")+"\n", userLine("three")+"\n")
+	if _, err := readUsageFile(usageFile{Path: path, Session: "s1", Main: true}, usageFileState{}, nil, false); err == nil {
+		t.Error("usage read a multi-member gzip")
 	}
-	out, err := readUsageFile(usageFile{Path: path, Session: "s1", Main: true}, usageFileState{}, nil, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if out.To != total || out.State.Off != total || out.State.Size != total {
-		t.Errorf("usage read to %d (state off %d size %d), want %d", out.To, out.State.Off, out.State.Size, total)
-	}
-
 	tree := newBurnTree()
-	tree.read(burnFile{path: path, id: "main"}, burnFallbackPrices)
-	if got := tree.Offsets["main"]; got != total {
-		t.Errorf("burn offset %d, want %d", got, total)
+	if tree.update([]burnFile{{path: path, id: "main"}}, burnFallbackPrices) || tree.Offsets["main"] != 0 {
+		t.Errorf("burn read a multi-member gzip to %d", tree.Offsets["main"])
+	}
+}
+
+// A compressed transcript larger than a hook's budget is read over several
+// hooks, each from where the last stopped, and is then settled: behind says
+// no, and a further update reads nothing and keeps the offset.
+func TestBurnCatchesUpOnCompressedTranscriptOverHooks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s1.jsonl")
+	var b strings.Builder
+	for i := range 200 {
+		fmt.Fprintf(&b, `{"type":"assistant","message":{"id":"m%d","model":"claude-opus-4-5","usage":{"input_tokens":10,"output_tokens":5}}}`+"\n", i)
+	}
+	gzipMembers(t, path, b.String())
+	size := int64(b.Len())
+	lowerVar(t, &burnHookBudget, 2048)
+	files := []burnFile{{path: path, id: "main"}}
+	tree := newBurnTree()
+	hooks := 0
+	for ; hooks < 100 && tree.behind(files); hooks++ {
+		tree.bounded, tree.budget = true, burnHookBudget
+		if !tree.update(files, burnFallbackPrices) {
+			t.Fatalf("hook %d read nothing at %d of %d", hooks, tree.Offsets["main"], size)
+		}
+	}
+	if hooks < 2 || tree.Offsets["main"] != size || len(tree.Seen) != 200 {
+		t.Fatalf("after %d hooks: offset %d of %d, %d messages", hooks, tree.Offsets["main"], size, len(tree.Seen))
+	}
+	tree.bounded, tree.budget = true, burnHookBudget
+	if tree.update(files, burnFallbackPrices) || tree.Offsets["main"] != size {
+		t.Errorf("a settled file was read again: offset %d", tree.Offsets["main"])
 	}
 }

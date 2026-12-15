@@ -126,6 +126,10 @@ type archiveFileState struct {
 	// (0: the transcript was plain). A compressed file never changes, so a
 	// complete one whose size is still ZSize is skipped without being opened.
 	ZSize int64 `json:"zsize,omitempty"`
+	// ZBad is the size of a .jsonl.gz that failed verify (named once as
+	// unreadable_file): while it is still that size it is not decompressed
+	// again on every pass.
+	ZBad int64 `json:"zbad,omitempty"`
 }
 
 // archiveDroppedKeep bounds the files named in the state: the bound the
@@ -494,9 +498,9 @@ func (a *archiver) pass(o usageSyncOptions, root string) error {
 		// A link is sized as the plain file's is, by itself, and file()
 		// refuses it: its target's trailer is not the transcript's size.
 		if gz && fi.Mode().IsRegular() {
-			// A compressed file does not change: one settled and complete
-			// is skipped without being opened.
-			if s := a.st.Files[f.Path]; s != nil && s.ZSize == size && s.Size > 0 && s.Off >= s.Size && s.Held == "" {
+			// A compressed file does not change: one settled and complete,
+			// or one already refused, is skipped without being opened.
+			if s := a.st.Files[f.Path]; s != nil && (s.ZSize == size && s.Size > 0 && s.Off >= s.Size && s.Held == "" || s.ZBad == size) {
 				return
 			}
 			if size, err = gzUnpackedSize(real, size); err != nil {
@@ -545,6 +549,9 @@ func (a *archiver) pass(o usageSyncOptions, root string) error {
 		}
 		off := int64(0)
 		if s := a.st.Files[t.f.Path]; s != nil {
+			if s.ZBad != 0 {
+				continue // refused and named: it does not wait
+			}
 			off = s.Off
 			s.Size = t.size
 		}
@@ -760,17 +767,16 @@ func (a *archiver) file(f usageFile, size int64) {
 	}
 	defer func() { _ = fh.Close() }()
 	if fh.Gz && st.ZSize != fh.Info.Size() {
-		// First time this compressed file is read: its trailer is only the
-		// last member's size, so decompress it once to get its true size and
-		// to find one that is cut short or corrupt, which would otherwise
-		// look like a file with more to send for ever.
-		n, err := fh.verifyUnpacked()
-		if err != nil {
+		// First time this compressed file is read: check once that its
+		// stream ends where its trailer says, so one in several members, cut
+		// short or corrupt is named rather than sent short or pending for
+		// ever. It is remembered by its packed size, not checked again.
+		if err := fh.verify(); err != nil {
 			a.drop("unreadable_file")
 			a.nameDrop("unreadable_file", key, f.Session, size, st.Off)
-			return
-		}
-		if size = n; size == 0 {
+			st.ZBad, st.Size = fh.Info.Size(), size
+			st.Session, st.Kind, st.FileKey = f.Session, f.Kind, archiveFileKey(f)
+			a.st.Files[key] = st
 			return
 		}
 	}
@@ -803,7 +809,7 @@ func (a *archiver) file(f usageFile, size int64) {
 	}
 	st.FP = fp
 	st.Size = size
-	st.ZSize = 0
+	st.ZSize, st.ZBad = 0, 0
 	if fh.Gz {
 		st.ZSize = fh.Info.Size()
 	}

@@ -257,12 +257,12 @@ func (t *burnTree) read(f burnFile, prices []burnPrice) bool {
 		return false
 	}
 	defer func() { _ = fh.Close() }()
-	// a compressed transcript's trailer size is only an estimate: read to the
-	// true end of the stream
-	size, err := fh.verifyUnpacked()
-	if err != nil {
+	// a compressed transcript whose stream does not end at its size is not
+	// read: then the size update and behind compare with is exact
+	if err := fh.verify(); err != nil {
 		return false
 	}
+	size := fh.Size
 	off := t.Offsets[f.id]
 	if off > size {
 		return false
