@@ -3,11 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -47,6 +48,14 @@ var (
 	errWorkLimit = errors.New("the agent used up its time to work")
 	errJobHung   = errors.New("the agent appeared hung")
 	errPollLoop  = errors.New("the agent entered a polling loop")
+)
+
+const (
+	stopReasonWallTimeout = "wall_timeout"
+	stopReasonWorkLimit   = "work_limit"
+	stopReasonHung        = "hung"
+	stopReasonSpinLoop    = "spin_loop"
+	stopReasonPollLoop    = "poll_loop"
 )
 
 // workdirProcSample summarizes live non-zombie processes owned by this user
@@ -141,7 +150,8 @@ type jobClock struct {
 	extended          bool
 	delivering        bool
 	hungWhy           string
-	pollTripKind      string
+	stopKind          string
+	pollTripKind      pollKind
 }
 
 // jobClock starts the clock of an agent job: the returned context ends at
@@ -232,7 +242,8 @@ func (c *jobClock) attach(work string, streaming bool, calls *callClock) {
 	c.prevGitStamp = stamp
 	c.pollBaselineSet = false
 	c.pollBaselineDirty = ""
-	c.pollTripKind = ""
+	c.stopKind = ""
+	c.pollTripKind = pollNone
 	c.mu.Unlock()
 }
 
@@ -290,15 +301,37 @@ func (c *jobClock) hungReason() string {
 	return c.hungWhy
 }
 
-// pollKind returns the machine-readable polling-loop category when errPollLoop
-// stopped the job, or "".
-func (c *jobClock) pollKind() string {
+// pollKind returns the typed polling-loop category when errPollLoop stopped
+// the job, or pollNone.
+func (c *jobClock) pollKind() pollKind {
 	if c == nil {
-		return ""
+		return pollNone
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.pollTripKind
+}
+
+// stopReason returns the structured stop reason recorded by the clock for cause.
+func (c *jobClock) stopReason(cause error) string {
+	if c != nil {
+		c.mu.Lock()
+		k := c.stopKind
+		c.mu.Unlock()
+		if k != "" {
+			return k
+		}
+	}
+	switch {
+	case errors.Is(cause, errPollLoop):
+		return stopReasonPollLoop
+	case errors.Is(cause, errJobHung):
+		return stopReasonHung
+	case errors.Is(cause, errWorkLimit):
+		return stopReasonWorkLimit
+	default:
+		return stopReasonWallTimeout
+	}
 }
 
 // env is what puts the waits file in the agent's environment.
@@ -411,6 +444,7 @@ func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration
 				if !c.noteGitProgressLocked(stamp, now) {
 					if curWhat := calls.spun(); curWhat != "" {
 						c.hungWhy = fmt.Sprintf("repeated the same tool call %d times in a row: `%s`", spinLoopLimit, curWhat)
+						c.stopKind = stopReasonSpinLoop
 						c.stop(errJobHung)
 						c.mu.Unlock()
 						return true
@@ -429,14 +463,15 @@ func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration
 			if c.phase == clockRunning {
 				if !c.noteGitProgressLocked(stamp, now) {
 					if gitDir != "" && dirtyOK && c.pollBaselineSet && dirty != c.pollBaselineDirty {
-						// A shell command edited files in the worktree during the
-						// polling streak; treat that as real progress and reset.
+						// A shell command edited tracked files in the worktree during
+						// the polling streak; treat that as real progress and reset.
 						c.pollBaselineDirty = dirty
 						c.lastActivity = now
 						c.quietSince = now
 						calls.resetPoll()
 					} else if curReason, curKind := calls.pollTripped(); curReason != "" {
 						c.hungWhy = curReason
+						c.stopKind = stopReasonPollLoop
 						c.pollTripKind = curKind
 						c.stop(errPollLoop)
 						c.mu.Unlock()
@@ -518,6 +553,7 @@ func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration
 					}
 				}
 				c.hungWhy = reason
+				c.stopKind = stopReasonHung
 				c.stop(errJobHung)
 				c.mu.Unlock()
 				return true
@@ -539,6 +575,7 @@ func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration
 					c.work.Round(time.Second), c.wall.Round(time.Second))
 			}
 		} else {
+			c.stopKind = stopReasonWorkLimit
 			c.stop(errWorkLimit)
 			c.mu.Unlock()
 			return true
@@ -616,39 +653,25 @@ func worktreeGitStamp(gitDir, commonDir string) string {
 	return head + "|" + refPart + "|" + statPart(filepath.Join(gitDir, "index"))
 }
 
-// worktreeDirtyStamp fingerprints modified/untracked files in work using
-// git --no-optional-locks status --porcelain plus each file's mtime and size.
-// Called only when a polling streak starts or is about to trip (never on every
-// 1s tick), with a short timeout so it can never block the clock.
+// worktreeDirtyStamp fingerprints tracked working-tree edits in work by hashing
+// `git --no-optional-locks diff`. Hashing tracked diffs rather than untracked
+// files prevents polling loops that append to untracked log files from
+// resetting the poll breaker, while still recognizing shell-driven edits to
+// tracked files (such as `sed -i` or `gofmt -w`). Runs in an isolated process
+// group with a 3s timeout and WaitDelay so it cannot block the clock.
 func worktreeDirtyStamp(work string) (string, bool) {
 	if work == "" {
 		return "", false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", "--no-optional-locks", "-C", work, "status", "--porcelain", "-z", "--untracked-files=normal") // #nosec G204 -- fixed git invocation on runner checkout
-	out, err := cmd.Output()
-	if err != nil {
+	cmd := procCommand(ctx, "git", "--no-optional-locks", "-C", work, "diff", "--no-ext-diff", "--no-textconv")
+	h := sha256.New()
+	cmd.Stdout = h
+	if err := runProc(cmd); err != nil {
 		return "", false
 	}
-	if len(out) == 0 {
-		return "", true
-	}
-	var b strings.Builder
-	for _, rec := range bytes.Split(out, []byte{0}) {
-		if len(rec) < 4 {
-			continue
-		}
-		b.Write(rec[:3])
-		rel := string(rec[3:])
-		b.WriteString(rel)
-		if fi, err := os.Stat(filepath.Join(work, filepath.FromSlash(rel))); err == nil { // #nosec G703 -- path from git status inside worktree
-			fmt.Fprintf(&b, ":%d:%d;", fi.ModTime().UnixNano(), fi.Size())
-		} else {
-			b.WriteString(":-;")
-		}
-	}
-	return b.String(), true
+	return hex.EncodeToString(h.Sum(nil)), true
 }
 
 // timedOutAfter is what the timeout message says the job ran for.

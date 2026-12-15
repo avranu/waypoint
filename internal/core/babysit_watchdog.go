@@ -187,6 +187,7 @@ func (s *Service) reviveRound(ctx context.Context, prID int64) (readChecks bool)
 		return false
 	}
 	if pr.Outside {
+		s.log.DebugContext(ctx, "babysit watchdog skipping outside PR", "repo", pr.Repo, "number", pr.Number)
 		return false
 	}
 	idle := s.now().Sub(b.WaitSince)
@@ -218,12 +219,18 @@ func (s *Service) reviveRound(ctx context.Context, prID int64) (readChecks bool)
 		}
 		if s.babysitSessionActive(ctx, b.sessionID) {
 			// A live session already owns the handover on this head.
+			s.log.DebugContext(ctx, "babysit watchdog skipping live-session handover", "repo", pr.Repo, "number", pr.Number, "session", b.sessionID)
 			return false
 		}
-		if why, _ := s.babysitGateFor(ctx, b, pr); why != "" {
-			// A permanent gate refusal (fork, unauthorized author, etc.) still
-			// blocks runner dispatch; firing the watchdog would only append another
-			// dead "session" round every 6h (WP-2456).
+		if why, transient := s.babysitGateFor(ctx, b, pr); why != "" {
+			// A gate refusal (permanent such as fork/unauthorized author, or a
+			// transient forge/DB read failure that the next tick will retry)
+			// prevents runner dispatch; don't append another dead "session" round.
+			if transient {
+				s.log.WarnContext(ctx, "babysit watchdog skipped due to transient gate check failure", "repo", pr.Repo, "number", pr.Number, "why", why)
+			} else {
+				s.log.DebugContext(ctx, "babysit watchdog skipping permanent gate refusal", "repo", pr.Repo, "number", pr.Number, "why", why)
+			}
 			return false
 		}
 	}
@@ -348,7 +355,7 @@ func staleWaitRevivable(wait string) bool {
 		!strings.Contains(wait, "protected files") &&
 		!strings.HasPrefix(wait, "review gate: ") &&
 		!strings.HasSuffix(wait, " asked for changes") &&
-		!strings.HasPrefix(wait, "from outside;") &&
+		!strings.HasPrefix(wait, outsidePRWaitPrefix) &&
 		!strings.HasPrefix(wait, "waiting for a person") &&
 		!strings.HasPrefix(wait, driftStopReason) &&
 		!strings.HasPrefix(wait, stackClosedPrefix) &&

@@ -205,7 +205,7 @@ func TestWatchdogLeavesAlone(t *testing.T) {
 		{"review gate", BabysitNeedsPerson, "review gate: audit #3 found something", 30 * time.Hour},
 		{"change request", BabysitNeedsPerson, "carol asked for changes", 30 * time.Hour},
 		{"watching for something else", BabysitWatching, "waiting for a runner", 30 * time.Hour},
-		{"outside PR", BabysitNeedsPerson, "from outside; waiting for a person to approve it", 30 * time.Hour},
+		{"outside PR", BabysitNeedsPerson, outsidePRWait, 30 * time.Hour},
 		{"waiting for a person", BabysitNeedsPerson, "waiting for a person to decide", 30 * time.Hour},
 		{"goal drift stop", BabysitNeedsPerson, driftStopReason + `drifts from goal "ship v2"`, 30 * time.Hour},
 		{"stacked on closed PR", BabysitNeedsPerson, stackClosedPrefix + ": main", 30 * time.Hour},
@@ -621,8 +621,10 @@ func TestWatchdogAlertsWhenNoCIRunStarted(t *testing.T) {
 // loop appending dead session rounds every 6h on a permanent gate refusal
 // (such as a fork PR).
 func TestWatchdogDoesNotReviveOutsidePROrLoopPermanentSessionHandover(t *testing.T) {
-	t.Run("outside PR stays untouched in needs_person", func(t *testing.T) {
-		be := startRested(t, BabysitNeedsPerson, "from outside; waiting for a person to approve it", 8*time.Hour)
+	t.Run("outside PR stays untouched even with revivable wait", func(t *testing.T) {
+		// Use a normally-revivable wait string so this directly exercises the
+		// pr.Outside early guard rather than staleWaitRevivable.
+		be := startRested(t, BabysitNeedsPerson, "a round found nothing it could change", 8*time.Hour)
 		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET outside = 1 WHERE id = ?`, be.pr(7).ID); err != nil {
 			t.Fatal(err)
 		}
@@ -630,6 +632,51 @@ func TestWatchdogDoesNotReviveOutsidePROrLoopPermanentSessionHandover(t *testing
 		b := be.babysit()
 		if b.State != BabysitNeedsPerson || len(be.jobs()) != 0 || len(b.Rounds) != 0 {
 			t.Fatalf("watchdog acted on outside PR: state=%s wait=%q jobs=%v rounds=%+v", b.State, b.Wait, be.jobs(), b.Rounds)
+		}
+	})
+
+	t.Run("live session handover is not revived by watchdog", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		nowMS := be.s.nowMS()
+		res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, state, cwd, started_at, last_seen_at) VALUES (?, 'm1', 'sess-live-1', 'claude', 'claude', 'working', '/tmp', ?, ?)`,
+			be.admin.User.ID, nowMS, nowMS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessID, _ := res.LastInsertId()
+		roundsJSON := `[{"n":1,"sha":"7777777aaaa","to":"session","why":"handed to session","recoverable":false}]`
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, session_id = ?, round = 1, round_sha = '7777777aaaa', rounds = ?, job_id = NULL, wait_at = ? WHERE pr_id = ?`,
+			BabysitNeedsPerson, "round 1 handed over: handed to session", sessID, roundsJSON, be.s.now().Add(-8*time.Hour).UnixMilli(), pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.revive()
+		b := be.babysit()
+		if len(b.Rounds) != 1 || len(be.jobs()) != 0 {
+			t.Fatalf("watchdog acted on live-session handover: rounds=%+v jobs=%v", b.Rounds, be.jobs())
+		}
+	})
+
+	t.Run("transient gate read error skips tick without appending dead round", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		// Remove PR #7 from the fake forge so GetPR returns a transient error.
+		be.sg.mu.Lock()
+		delete(be.sg.prs, mk(be.f, pr.Repo, pr.Number))
+		be.sg.mu.Unlock()
+		roundsJSON := `[{"n":1,"sha":"7777777aaaa","to":"session","why":"temporary","recoverable":false}]`
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, round = 1, round_sha = '7777777aaaa', rounds = ?, job_id = NULL, wait_at = ? WHERE pr_id = ?`,
+			BabysitNeedsPerson, "round 1 needs a person (no live session): temporary", roundsJSON, be.s.now().Add(-8*time.Hour).UnixMilli(), pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.revive()
+		b := be.babysit()
+		if len(b.Rounds) != 1 || len(be.jobs()) != 0 {
+			t.Fatalf("watchdog appended round during transient gate error: rounds=%+v jobs=%v", b.Rounds, be.jobs())
 		}
 	})
 

@@ -178,10 +178,28 @@ func TestBabysitAndAssessorPromptsForbidInternalPollingLoops(t *testing.T) {
 		{"babysitPrompt", bp},
 		{"assessorPrompt", ap},
 	} {
-		for _, want := range []string{"Monitor", "sleep", "while`/`until", "verify locally with bounded commands", "exit cleanly", noPollLoopRule} {
+		for _, want := range []string{"Monitor", "sleep", "while`/`until", "Verify locally with bounded commands", "exit cleanly", noPollLoopRule} {
 			if !strings.Contains(tc.prompt, want) {
 				t.Errorf("%s missing %q:\n%s", tc.name, want, tc.prompt)
 			}
 		}
+	}
+}
+
+// WP-2456: recordRoundOutcome decodes runner stop_reason onto BabysitRound so
+// polling/spin circuit-breaker stops are recorded on the round.
+func TestBabysitRecordsRunnerStopReason(t *testing.T) {
+	be, job := timeoutRound(t)
+	be.timeOut(job, map[string]any{
+		"stop_reason":    "poll_loop",
+		"poll_loop_kind": "wait_tool",
+		"tool_calls":     14,
+		"poll_calls":     10,
+		"commits":        []string{},
+		"answer":         "",
+	})
+	b := be.babysit()
+	if b.Rounds[0].StopReason != "poll_loop" {
+		t.Fatalf("round 1 StopReason = %q, want poll_loop", b.Rounds[0].StopReason)
 	}
 }

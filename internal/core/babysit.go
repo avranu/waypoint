@@ -113,7 +113,14 @@ const followUpTaskRule = "When filing a follow-up task, run `wp new` without `--
 // babysitters must verify locally with bounded commands, commit, and exit
 // cleanly rather than sitting in internal polling/Monitor loops waiting on
 // remote CI or background jobs (WP-2456).
-const noPollLoopRule = "Never sit in polling or wait loops for remote CI, PR checks, forge runs, or long background jobs (`Monitor`, `ScheduleWakeup`, `sleep`, `while`/`until` loops, `gh run watch`, `gh pr checks --watch`, `wp pr wait`, `wp ci wait`). Make your fix, verify locally with bounded commands, commit, and exit cleanly: Waypoint pushes your commits when you end, watches CI and reviews on the server, and starts a new round only if needed. The runner stops rounds that enter polling or wait loops."
+const noPollLoopRule = "Never poll or wait on remote CI, PR checks, or background jobs (`Monitor`, `ScheduleWakeup`, `sleep`, `while`/`until` loops, `gh run watch`, `gh pr checks --watch`, `wp pr wait`, `wp ci wait`). Verify locally with bounded commands, commit, and exit cleanly: Waypoint pushes and watches CI/reviews on the server, and stops rounds that enter polling loops."
+
+// outsidePRWait is the wait message set when an outside pull request waits for
+// a person to approve it; shared with the watchdog so prefix checks never drift.
+const (
+	outsidePRWaitPrefix = "from outside;"
+	outsidePRWait       = outsidePRWaitPrefix + " waiting for a person to approve it"
+)
 
 // BabysitRound is one round: the head it was for, what it was given, who
 // got it and what came of it.
@@ -148,6 +155,9 @@ type BabysitRound struct {
 	// PushFailed: the runner's push of its commits was refused; the head
 	// is as the round found it, so what is left says nothing of its work.
 	PushFailed bool `json:"push_failed,omitempty"`
+	// StopReason records why the runner stopped the round early when it did
+	// (e.g. "poll_loop", "spin_loop", "hung", "work_limit", "wall_timeout"; WP-2456).
+	StopReason string `json:"stop_reason,omitempty"`
 	// Held is the change to protected files its agent made that the runner
 	// held back, and what became of it (WP-ADR138).
 	Held *HeldEdit `json:"held,omitempty"`
@@ -900,6 +910,12 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 		// the commits: "passed", "passed after a fix", "failed: …", or ""
 		// when the repository has none (cmd/wp/runner_prepush.go).
 		PrePush string `json:"pre_push"`
+		// Structured runner stop and polling telemetry (WP-2456).
+		StopReason        string   `json:"stop_reason"`
+		PollLoopKind      string   `json:"poll_loop_kind"`
+		ToolCalls         int      `json:"tool_calls"`
+		PollCalls         int      `json:"poll_calls"`
+		PreRoundConflicts []string `json:"pre_round_conflicts"`
 	}
 	if roundLimited(job) && s.uncountLimitedRound(ctx, b, jobID, job.Error) {
 		return
@@ -931,6 +947,7 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 		if b.Rounds[i].Job == jobID {
 			b.Rounds[i].Outcome, b.Rounds[i].Pushed, b.Rounds[i].EndedAt = outcome, delivered && res.Pushed, jobEnd(job, s.now())
 			b.Rounds[i].PushFailed = job.State == "failed" && pushRefused.MatchString(job.Error)
+			b.Rounds[i].StopReason = res.StopReason
 			b.Rounds[i].Answer = excerpt(res.Answer, 1500)
 			if b.Rounds[i].Assessor {
 				b.Rounds[i].Question, b.Rounds[i].Because, b.Rounds[i].Waiting = closingLines(res.Answer)
@@ -958,6 +975,13 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 	if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET job_id = NULL, rounds = ?, limited_tries = 0, fault_tries = CASE WHEN ? THEN fault_tries ELSE 0 END, fault_text = '', updated_at = ? WHERE id = ?`,
 		string(rounds), fault != "", s.nowMS(), bid); err != nil {
 		s.log.WarnContext(ctx, "record a babysit round", "babysit", bid, "err", err)
+	}
+	if res.StopReason == "poll_loop" || res.StopReason == "spin_loop" {
+		s.log.WarnContext(ctx, "babysit round stopped by runner circuit breaker",
+			"babysit", bid, "pr", b.PRID, "job", jobID,
+			"stop_reason", res.StopReason, "poll_loop_kind", res.PollLoopKind,
+			"tool_calls", res.ToolCalls, "poll_calls", res.PollCalls,
+			"pre_round_conflicts", len(res.PreRoundConflicts), "pushed", delivered && res.Pushed)
 	}
 	if delivered && res.Pushed {
 		s.refreshFromForge(ctx, b.PRID)
@@ -1506,10 +1530,10 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 			}
 		}
 		if pr.QueuedAt != nil {
-			s.leaveQueueWhy(ctx, pr, "from outside; waiting for a person to approve it")
+			s.leaveQueueWhy(ctx, pr, outsidePRWait)
 			s.nudgeLine(ctx, pr)
 		}
-		s.setState(ctx, b, pr, BabysitNeedsPerson, "from outside; waiting for a person to approve it")
+		s.setState(ctx, b, pr, BabysitNeedsPerson, outsidePRWait)
 		return
 	}
 	// Don't act on the comments of before a review that just arrived: the

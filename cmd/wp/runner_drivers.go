@@ -156,26 +156,27 @@ func excerpt(s string, n int) string {
 // byte-for-byte identical calls, and repeated polling/wait loops with no file
 // edits or git progress for liveness/circuit-breaker checks.
 type callClock struct {
-	mu              sync.Mutex
-	open            map[string]timedCall
-	done            []timedCall
-	total           int
-	now             func() time.Time
-	lastSig         string
-	lastWhat        string
-	lastSigID       string
-	lastResultSig   string
-	hasResultSig    bool
-	streakStart     time.Time
-	repeatRuns      int
-	spinWhat        string
-	pollShellLoops  int
-	pollWaitCalls   int
-	pollStatusCalls int
-	totalPollCalls  int
-	pollLastWhat    string
-	pollTripReason  string
-	pollTrippedKind string
+	mu               sync.Mutex
+	open             map[string]timedCall
+	done             []timedCall
+	total            int
+	now              func() time.Time
+	lastSig          string
+	lastWhat         string
+	lastSigID        string
+	lastResultSig    string
+	hasResultSig     bool
+	streakStart      time.Time
+	repeatRuns       int
+	spinWhat         string
+	pollShellLoops   int
+	pollWaitCalls    int
+	pollStatusCalls  int
+	nonPollSincePoll int
+	totalPollCalls   int
+	pollLastWhat     string
+	pollTripReason   string
+	pollTrippedKind  pollKind
 }
 
 type timedCall struct {
@@ -208,6 +209,16 @@ var (
 	pollShellLoopLimit = 3
 	pollWaitToolLimit  = 10
 	pollStatusLimit    = 15
+	// nonPollResetWindow is how many consecutive non-poll tool calls (Read,
+	// Grep, local tests, etc.) clear the polling-loop counters so scattered
+	// waits across a long productive session never accumulate into a kill,
+	// while tight/interleaved polling loops (e.g. Monitor + git status) still
+	// trip deterministically.
+	nonPollResetWindow = 10
+	// pollStreakRecentWindow is the maximum number of non-poll tool calls
+	// since the last poll for inPollStreak to stay true (withholding soft
+	// work-limit grace only while actively polling, not permanently).
+	pollStreakRecentWindow = 5
 )
 
 type pollKind uint8
@@ -220,9 +231,24 @@ const (
 	pollRemoteStatus
 )
 
+func (k pollKind) String() string {
+	switch k {
+	case pollShellLoop:
+		return "shell_loop"
+	case pollWaitTool, pollBashWait:
+		return "wait_tool"
+	case pollRemoteStatus:
+		return "status_poll"
+	default:
+		return ""
+	}
+}
+
 func isEditTool(name string) bool {
-	switch name {
-	case "Edit", "Write", "MultiEdit", "NotebookEdit", "ApplyPatch",
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case strings.ToLower(harness.ToolEdit), strings.ToLower(harness.ToolWrite),
+		strings.ToLower(harness.ToolMultiEdit), strings.ToLower(harness.ToolNotebookEdit),
+		"applypatch", "apply_patch", "patch",
 		"write_file", "edit_file", "replace_file_content", "multi_replace_file_content":
 		return true
 	}
@@ -230,10 +256,10 @@ func isEditTool(name string) bool {
 }
 
 func toolPollKind(name string, input map[string]any) pollKind {
-	switch name {
-	case "Monitor", "ScheduleWakeup", "Sleep", "TaskOutput", "BashOutput", "schedule":
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case strings.ToLower(harness.ToolMonitor), "schedulewakeup", "sleep", "taskoutput", "bashoutput", "schedule":
 		return pollWaitTool
-	case "Bash":
+	case strings.ToLower(harness.ToolBash), "shell":
 		cmd, _ := input["command"].(string)
 		return bashPollKind(cmd)
 	}
@@ -241,14 +267,14 @@ func toolPollKind(name string, input map[string]any) pollKind {
 }
 
 // bashPollKind classifies a Bash command for polling/wait circuit-breaker
-// checks without false positives on quoted strings or local test-slot commands
-// (wp slot, wp test, wp testsum).
+// checks without false positives on quoted strings, log inspection commands,
+// or local test-slot commands (wp slot, wp test, wp testsum).
 func bashPollKind(cmd string) pollKind {
 	return bashPollKindDepth(cmd, 0)
 }
 
 func bashPollKindDepth(cmd string, depth int) pollKind {
-	if strings.TrimSpace(cmd) == "" || depth > 3 {
+	if strings.TrimSpace(cmd) == "" || depth > 4 {
 		return pollNone
 	}
 	hasLoop := bashHasLoopKeyword(cmd)
@@ -259,7 +285,7 @@ func bashPollKindDepth(cmd string, depth int) pollKind {
 			for _, sub := range sc.Subs {
 				walk(sub)
 			}
-			words := skipEnvPrefix(sc.Words)
+			words := unwrapCommandWrappers(skipEnvPrefix(sc.Words))
 			if len(words) == 0 {
 				continue
 			}
@@ -270,7 +296,7 @@ func bashPollKindDepth(cmd string, depth int) pollKind {
 			case "watch":
 				hasRemoteWatch = true
 			case "gh":
-				subs, watchFlag := cmdSubwords(words[1:])
+				subs, watchFlag, logFlag := cmdSubwords(words[1:])
 				if len(subs) >= 2 {
 					two := subs[0] + " " + subs[1]
 					switch two {
@@ -282,18 +308,24 @@ func bashPollKindDepth(cmd string, depth int) pollKind {
 						} else {
 							hasRemoteStatus = true
 						}
-					case "run view", "run list", "pr view", "pr status":
+					case "run view":
+						// `gh run view --log` / `--log-failed` reads failure logs,
+						// not status polling.
+						if !logFlag {
+							hasRemoteStatus = true
+						}
+					case "run list", "pr status":
 						hasRemoteStatus = true
 					}
 				}
 			case "wp":
-				subs, _ := cmdSubwords(words[1:])
+				subs, _, _ := cmdSubwords(words[1:])
 				if len(subs) >= 2 {
 					two := subs[0] + " " + subs[1]
 					switch two {
 					case "pr wait", "ci wait", "request wait":
 						hasRemoteWatch = true
-					case "pr show", "pr status", "ci status":
+					case "pr status", "ci status":
 						hasRemoteStatus = true
 					}
 				}
@@ -322,6 +354,83 @@ func bashPollKindDepth(cmd string, depth int) pollKind {
 	default:
 		return pollNone
 	}
+}
+
+// unwrapCommandWrappers strips common POSIX/GNU wrapper utilities (timeout,
+// nice, nohup, stdbuf, time, command, exec) so wrapped polling loops like
+// `timeout 590 bash -c 'until ...; do sleep 5; done'` are inspected directly.
+func unwrapCommandWrappers(words []string) []string {
+	for range 6 {
+		words = skipEnvPrefix(words)
+		if len(words) == 0 {
+			return nil
+		}
+		prog := filepath.Base(words[0])
+		switch prog {
+		case "nohup", "time", "command", "exec":
+			i := 1
+			for i < len(words) && strings.HasPrefix(words[i], "-") {
+				if words[i] == "--" {
+					i++
+					break
+				}
+				i++
+			}
+			words = words[i:]
+		case "nice":
+			i := 1
+			for i < len(words) && strings.HasPrefix(words[i], "-") {
+				a := words[i]
+				if a == "--" {
+					i++
+					break
+				}
+				if a == "-n" || a == "--adjustment" {
+					i += 2
+					continue
+				}
+				i++
+			}
+			words = words[i:]
+		case "stdbuf":
+			i := 1
+			for i < len(words) && strings.HasPrefix(words[i], "-") {
+				a := words[i]
+				if a == "--" {
+					i++
+					break
+				}
+				if a == "-i" || a == "-o" || a == "-e" {
+					i += 2
+					continue
+				}
+				i++
+			}
+			words = words[i:]
+		case "timeout":
+			i := 1
+			for i < len(words) && strings.HasPrefix(words[i], "-") {
+				a := words[i]
+				if a == "--" {
+					i++
+					break
+				}
+				if a == "-k" || a == "--kill-after" || a == "-s" || a == "--signal" {
+					i += 2
+					continue
+				}
+				i++
+			}
+			// Skip the mandatory DURATION positional argument after flags.
+			if i < len(words) {
+				i++
+			}
+			words = words[i:]
+		default:
+			return words
+		}
+	}
+	return words
 }
 
 func skipEnvPrefix(words []string) []string {
@@ -357,11 +466,15 @@ func isShellIdent(s string) bool {
 	return true
 }
 
-func cmdSubwords(args []string) (subs []string, watchFlag bool) {
+func cmdSubwords(args []string) (subs []string, watchFlag, logFlag bool) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--watch" || a == "-w" {
 			watchFlag = true
+			continue
+		}
+		if a == "--log" || a == "--log-failed" {
+			logFlag = true
 			continue
 		}
 		switch a {
@@ -376,7 +489,7 @@ func cmdSubwords(args []string) (subs []string, watchFlag bool) {
 			subs = append(subs, a)
 		}
 	}
-	return subs, watchFlag
+	return subs, watchFlag, logFlag
 }
 
 func shellDashCArg(args []string) string {
@@ -577,16 +690,25 @@ func (c *callClock) recordPollLocked(isEdit bool, pk pollKind, what string) {
 		c.pollShellLoops++
 		c.pollWaitCalls++
 		c.totalPollCalls++
+		c.nonPollSincePoll = 0
 		c.pollLastWhat = excerpt(what, 120)
 	case pollWaitTool, pollBashWait:
 		c.pollWaitCalls++
 		c.totalPollCalls++
+		c.nonPollSincePoll = 0
 		c.pollLastWhat = excerpt(what, 120)
 	case pollRemoteStatus:
 		c.pollStatusCalls++
 		c.totalPollCalls++
+		c.nonPollSincePoll = 0
 		c.pollLastWhat = excerpt(what, 120)
 	default:
+		if c.pollShellLoops > 0 || c.pollWaitCalls > 0 || c.pollStatusCalls > 0 {
+			c.nonPollSincePoll++
+			if nonPollResetWindow > 0 && c.nonPollSincePoll >= nonPollResetWindow {
+				c.resetPollLocked()
+			}
+		}
 		return
 	}
 	if c.pollTripReason != "" {
@@ -594,13 +716,13 @@ func (c *callClock) recordPollLocked(isEdit bool, pk pollKind, what string) {
 	}
 	switch {
 	case pollShellLoopLimit > 0 && c.pollShellLoops >= pollShellLoopLimit:
-		c.pollTrippedKind = "shell_loop"
+		c.pollTrippedKind = pollShellLoop
 		c.pollTripReason = fmt.Sprintf("ran %d shell sleep/polling loops without editing files or committing (last: `%s`)", c.pollShellLoops, c.pollLastWhat)
 	case pollWaitToolLimit > 0 && c.pollWaitCalls >= pollWaitToolLimit:
-		c.pollTrippedKind = "wait_tool"
+		c.pollTrippedKind = pollWaitTool
 		c.pollTripReason = fmt.Sprintf("made %d polling/wait tool calls without editing files or committing (last: `%s`)", c.pollWaitCalls, c.pollLastWhat)
 	case pollStatusLimit > 0 && c.pollStatusCalls >= pollStatusLimit:
-		c.pollTrippedKind = "status_poll"
+		c.pollTrippedKind = pollRemoteStatus
 		c.pollTripReason = fmt.Sprintf("made %d remote status-polling calls without editing files or committing (last: `%s`)", c.pollStatusCalls, c.pollLastWhat)
 	}
 }
@@ -609,9 +731,10 @@ func (c *callClock) resetPollLocked() {
 	c.pollShellLoops = 0
 	c.pollWaitCalls = 0
 	c.pollStatusCalls = 0
+	c.nonPollSincePoll = 0
 	c.pollLastWhat = ""
 	c.pollTripReason = ""
-	c.pollTrippedKind = ""
+	c.pollTrippedKind = pollNone
 }
 
 // endResult finishes a tool call and compares its result signature against the
@@ -674,9 +797,9 @@ func (c *callClock) resetPoll() {
 	c.resetPollLocked()
 }
 
-func (c *callClock) pollTripped() (reason, kind string) {
+func (c *callClock) pollTripped() (reason string, kind pollKind) {
 	if c == nil {
-		return "", ""
+		return "", pollNone
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -698,6 +821,9 @@ func (c *callClock) inPollStreak() bool {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if pollStreakRecentWindow > 0 && c.nonPollSincePoll >= pollStreakRecentWindow {
+		return false
+	}
 	return c.pollShellLoops >= 2 || c.pollWaitCalls >= 3 || c.pollStatusCalls >= 5
 }
 
@@ -1001,7 +1127,8 @@ func codexDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	var answer string
 	var tokens tokenUse
 	var failure string
-	d := &cliDriver{args: args, stdin: prompt, isStream: true}
+	var callN int
+	d := &cliDriver{args: args, stdin: prompt, isStream: true, calls: &callClock{}}
 	d.line = func(line []byte, out *logSink) {
 		var ev struct {
 			Type string `json:"type"`
@@ -1037,10 +1164,19 @@ func codexDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 				fmt.Fprintf(out, "%s\n", strings.TrimSpace(ev.Item.Text))
 			case "command_execution":
 				fmt.Fprintf(out, "$ %s\n", strings.Join(strings.Fields(ev.Item.Command), " "))
+				callN++
+				id := fmt.Sprintf("cx%d", callN)
+				inMap := map[string]any{"command": ev.Item.Command}
+				d.calls.beginTool(id, harness.ToolBash, inMap, hint(inMap))
+				d.calls.end(id)
 			case "file_change":
 				for _, c := range ev.Item.Changes {
 					fmt.Fprintf(out, "→ edit %s\n", c.Path)
 				}
+				callN++
+				id := fmt.Sprintf("cx%d", callN)
+				d.calls.beginTool(id, harness.ToolEdit, nil, "")
+				d.calls.end(id)
 			}
 		case "turn.completed":
 			tokens.add(tokenUse{Input: ev.Usage.Input - ev.Usage.Cached, Output: ev.Usage.Output, CacheRead: ev.Usage.Cached})
@@ -1148,8 +1284,10 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	}
 	d.args = append(d.args, "--format", "json")
 	d.isStream = true
+	d.calls = &callClock{}
 	var texts []string
 	var tokens tokenUse
+	var callN int
 	d.line = func(line []byte, out *logSink) {
 		var ev struct {
 			Type string `json:"type"`
@@ -1184,7 +1322,12 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 			fmt.Fprintf(out, "%s\n", strings.TrimSpace(ev.Part.Text))
 		case "tool_use":
 			texts = nil
-			fmt.Fprintf(out, "→ %s %s\n", ev.Part.Tool, hint(ev.Part.State.Input))
+			h := hint(ev.Part.State.Input)
+			fmt.Fprintf(out, "→ %s %s\n", ev.Part.Tool, h)
+			callN++
+			id := fmt.Sprintf("oc%d", callN)
+			d.calls.beginTool(id, ev.Part.Tool, ev.Part.State.Input, h)
+			d.calls.end(id)
 		case "step_finish":
 			tokens.add(tokenUse{Input: ev.Part.Tokens.Input, Output: ev.Part.Tokens.Output, CacheRead: ev.Part.Tokens.Cache.Read, CostUSD: ev.Part.Cost})
 		case "error":
