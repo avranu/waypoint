@@ -16,13 +16,13 @@ import (
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
-// The round ladder (WP-439, WP-ADR55): rounds start on the babysit's model; a round
-// that didn't settle its head, the first repeat or caused finding, or a
-// pushed fix that didn't clear its check goes to the stronger model with the
-// history; when that doesn't settle it either, or rounds stop making
-// progress, the assessor (the stronger model at high effort, fresh, with the
-// task's intent and every round) takes it; and when the assessor didn't
-// settle it, the pull request leaves the merge line.
+// The round ladder (WP-439, WP-ADR55, WP-2394): rounds start on the babysit's
+// model; a round that didn't settle its head, the first repeat or caused
+// finding, or a pushed fix that didn't clear its check goes to the strong rung
+// (the babysit's model with the history); when that doesn't settle it either,
+// or rounds stop making progress, the assessor (Antigravity with Gemini 4 Neon
+// at high effort, fresh, with the task's intent and every round) takes it; and
+// when the assessor didn't settle it, the pull request leaves the merge line.
 //
 // Who hears about that is the assessor's judgment, not a rule's (WP-930,
 // WP-ADR107). Its owner is asked only when the assessor ends with a question
@@ -126,7 +126,7 @@ func planRound(b *Babysit, head string, stuck bool, worst string, worstN int, wh
 	case stuck:
 		last := b.Rounds[len(b.Rounds)-1]
 		why := fmt.Sprintf("round %d (%s) left %s on %s", last.N, cmp(last.Outcome, "no outcome"), what, short(head))
-		if onHead(func(r BabysitRound) bool { return r.Strong || r.Assessor }) {
+		if onHead(func(r BabysitRound) bool { return roundIsStrong(r) || r.Assessor }) {
 			plan = roundPlan{rung: rungAssessor, why: why}
 		} else {
 			plan = roundPlan{rung: rungStrong, prev: &last}
@@ -165,9 +165,9 @@ func escalateForChurn(plan roundPlan, st *PRChurnStatus) roundPlan {
 }
 
 // raiseForLedger moves a round up the ladder once its ledger is known: the
-// first repeat or caused finding goes to the stronger model; a repeat of
-// what the stronger model fixed goes to the assessor; a repeat of what the
-// assessor fixed parks.
+// first repeat or caused finding goes to the strong rung; a repeat of what the
+// strong rung fixed goes to the assessor; a repeat of what the assessor fixed
+// parks.
 func raiseForLedger(b *Babysit, plan roundPlan, round *BabysitRound) roundPlan {
 	if plan.rung == rungPark {
 		return plan
@@ -187,8 +187,8 @@ func raiseForLedger(b *Babysit, plan roundPlan, round *BabysitRound) roundPlan {
 		switch {
 		case fixer != nil && fixer.Assessor && !answeredSince(b, fixer.N):
 			return roundPlan{rung: rungPark, why: fmt.Sprintf("%s came back after the assessor's fix in round %d", ledgerWhat(e), fixer.N)}
-		case fixer != nil && fixer.Strong && plan.rung < rungAssessor:
-			plan = roundPlan{rung: rungAssessor, why: fmt.Sprintf("%s came back after the stronger model's fix in round %d", ledgerWhat(e), fixer.N)}
+		case fixer != nil && roundIsStrong(*fixer) && plan.rung < rungAssessor:
+			plan = roundPlan{rung: rungAssessor, why: fmt.Sprintf("%s came back after the strong rung's fix in round %d", ledgerWhat(e), fixer.N)}
 		case plan.rung < rungStrong:
 			plan.rung = rungStrong
 		}
@@ -1641,7 +1641,7 @@ func parkStats(rounds []BabysitRound) (strong, assessor, parked, rested int) {
 		switch {
 		case r.Assessor:
 			assessor++
-		case r.Strong:
+		case roundIsStrong(r):
 			strong++
 		}
 		switch {

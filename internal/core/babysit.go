@@ -88,6 +88,7 @@ type Babysit struct {
 	flakeRerun   string
 	limitedUntil int64
 	limitedAt    int64
+	limitedCLI   string
 	limitTries   int
 	prevStreaks  string
 	handoffs     string
@@ -214,8 +215,9 @@ type BabysitRound struct {
 }
 
 // The assessor rung runs on Antigravity with Gemini 4 Neon, not on Claude
-// Code (WP-2394): the id is `agy models`'. Its effort is assessorEffort.
+// Code (WP-2394): the model id matches `agy models`. Its effort is assessorEffort.
 const (
+	claudeCLI     = "claude"
 	assessorCLI   = "antigravity"
 	assessorModel = "gemini-4-neon-high"
 )
@@ -244,7 +246,7 @@ type BabysitInput struct {
 
 const babysitCols = `b.id, b.pr_id, b.state, b.round, b.max_rounds, b.max_repeats, b.model, b.owner_id, coalesce(o.username, ''), coalesce(nullif(o.display_name, ''), o.username, ''),
 	coalesce(s.username, ''), b.started_agent, b.started_via, coalesce(b.session_id, 0), b.head_sha, b.round_sha, coalesce(b.job_id, 0), b.wait, b.streaks, b.rounds,
-	b.told, coalesce(b.synced_at, 0), b.end_reason, b.created_at, b.updated_at, b.ended_at, b.notify_end, b.blocking, b.fault_reruns, b.flake_rerun, coalesce(b.wait_at, b.updated_at), b.limited_until, b.limited_tries, coalesce(b.prev_streaks, ''), b.limited_at, b.author_handoffs, b.owner_project_id`
+	b.told, coalesce(b.synced_at, 0), b.end_reason, b.created_at, b.updated_at, b.ended_at, b.notify_end, b.blocking, b.fault_reruns, b.flake_rerun, coalesce(b.wait_at, b.updated_at), b.limited_until, b.limited_tries, coalesce(b.prev_streaks, ''), b.limited_at, coalesce(b.limited_cli, ''), b.author_handoffs, b.owner_project_id`
 
 const babysitFrom = ` FROM babysits b LEFT JOIN users o ON o.id = b.owner_id LEFT JOIN users s ON s.id = b.started_by`
 
@@ -255,7 +257,7 @@ func scanBabysit(sc interface{ Scan(...any) error }) (*Babysit, error) {
 	var ended sql.NullInt64
 	if err := sc.Scan(&b.ID, &b.PRID, &b.State, &b.Round, &b.MaxRounds, &b.MaxRepeats, &b.Model, &b.ownerID, &b.Owner.Username, &b.Owner.DisplayName,
 		&b.StartedBy, &b.Agent, &b.Via, &b.sessionID, &b.HeadSHA, &b.RoundSHA, &b.JobID, &b.Wait, &streaks, &rounds,
-		&b.told, &b.syncedAt, &b.EndReason, &created, &updated, &ended, &b.Notify, &b.Blocking, &b.faultReruns, &b.flakeRerun, &waitAt, &b.limitedUntil, &b.limitTries, &b.prevStreaks, &b.limitedAt, &b.handoffs, &b.ownerProject); err != nil {
+		&b.told, &b.syncedAt, &b.EndReason, &created, &updated, &ended, &b.Notify, &b.Blocking, &b.faultReruns, &b.flakeRerun, &waitAt, &b.limitedUntil, &b.limitTries, &b.prevStreaks, &b.limitedAt, &b.limitedCLI, &b.handoffs, &b.ownerProject); err != nil {
 		return nil, err
 	}
 	b.Owner.ID = b.ownerID
@@ -563,7 +565,7 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 				}
 				rawRounds, _ := json.Marshal(b.Rounds)
 				if _, err := t.ExecContext(ctx, `UPDATE babysits SET state = ?, wait = 'resumed', wait_at = ?, updated_at = ?, round_sha = ?, rounds = ?,
-					streaks = '{}', fault_reruns = '', flake_rerun = '', limited_until = 0, limited_tries = 0 WHERE id = ?`,
+					streaks = '{}', fault_reruns = '', flake_rerun = '', limited_until = 0, limited_cli = '', limited_tries = 0 WHERE id = ?`,
 					BabysitWatching, now, now, roundSHA, string(rawRounds), b.ID); err != nil {
 					return err
 				}
@@ -574,7 +576,7 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 				}
 				oldState := b.State
 				b.State, b.Wait, b.WaitSince, b.RoundSHA = BabysitWatching, "resumed", msTime(now), roundSHA
-				b.streaks, b.limitedUntil, b.limitTries = map[string]int{}, 0, 0
+				b.streaks, b.limitedUntil, b.limitedCLI, b.limitTries = map[string]int{}, 0, "", 0
 				resumed = true
 				if projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo); err == nil {
 					t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, Old: oldState, New: BabysitWatching, Data: prEventData(pr, map[string]any{"babysit": b.ID, "wait": b.Wait})})
@@ -1267,7 +1269,7 @@ func (s *Service) armedOwnerFor(ctx context.Context, pr *PullRequest) int64 {
 		return 0
 	}
 	if projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); err == nil {
-		if id, err := s.projectFallbackRunnerOwner(ctx, projectID, "claude"); err == nil && id != 0 {
+		if id, err := s.projectFallbackRunnerOwner(ctx, projectID, claudeCLI); err == nil && id != 0 {
 			return id
 		}
 	}
@@ -2092,7 +2094,7 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		if n := len(b.Rounds); n > 0 && b.Rounds[n-1].To == "session" {
 			last := b.Rounds[n-1]
 			if !s.babysitSessionActive(ctx, b.sessionID) {
-				recoveredOwner := s.maybeRecoverBabysitOwner(ctx, b, pr)
+				recoveredOwner := s.maybeRecoverBabysitOwner(ctx, b, pr, roundNeededCLI(last))
 				ok, err := s.canRecoverSessionRound(ctx, b, pr, last, recoveredOwner)
 				if err != nil {
 					if readFault(err) {
@@ -2181,8 +2183,9 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	keepFront := queueHolder(pr) && pr.ArmedAt != nil && pr.QueuedAt != nil && !churnHold && (len(failed) == 0 || !lastRoundPushed(b))
 	// Move a 0-runner owner onto the project fallback owner before the
 	// wait and the dispatch gate read b.ownerID (WP-2152).
-	s.maybeRecoverBabysitOwner(ctx, b, pr)
-	wait := s.roundRunnerWait(ctx, b, pr, roundCLI(plan.rung == rungAssessor))
+	plannedCLI := roundCLI(plan.rung)
+	s.maybeRecoverBabysitOwner(ctx, b, pr, plannedCLI)
+	wait := s.roundRunnerWait(ctx, b, pr, plannedCLI)
 	var jobID int64
 	var why string
 	var recoverable bool
@@ -2495,10 +2498,16 @@ func (s *Service) waitForCancelled(ctx context.Context, b *Babysit, pr *PullRequ
 	s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("every failed check was cancelled (%s); Waypoint re-ran %d job%s (%d of %d)", what, n, plural(n), st.n, cancelledReruns))
 }
 
+// roundIsStrong reports whether r was a strong-rung round, including
+// pre-WP-2394 rounds that recorded Model == "opus" without Strong: true.
+func roundIsStrong(r BabysitRound) bool {
+	return r.Strong || (!r.Assessor && r.Model == "opus")
+}
+
 // strongerTried: a strong or assessor round already dealt with the check.
 func strongerTried(b *Babysit, check string) bool {
 	return slices.ContainsFunc(b.Rounds, func(r BabysitRound) bool {
-		return (r.Strong || r.Assessor) && slices.Contains(r.Checks, check)
+		return (roundIsStrong(r) || r.Assessor) && slices.Contains(r.Checks, check)
 	})
 }
 
@@ -2613,7 +2622,7 @@ const babysitRunnerGrace = 30 * time.Minute
 // over at once: that won't change by itself, and neither will a pull request
 // the dispatch gate refuses.
 func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullRequest, cli string) string {
-	if wait := cmp(s.faultWait(ctx, b), s.limitWait(ctx, b)); wait != "" {
+	if wait := cmp(s.faultWait(ctx, b), s.limitWait(ctx, b, cli)); wait != "" {
 		return wait
 	}
 	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" && !transient {
@@ -2673,14 +2682,15 @@ type dispatched struct {
 // babysit's model like the first round (WP-2394).
 func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan *roundPlan, churn *PRChurnStatus) dispatched {
 	n := round.N
+	cli := roundCLI(plan.rung)
 	// The caller has already recovered the owner (babysitRoundBy); the gate
 	// reads the owner the job goes to.
 	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" {
-		return dispatched{why: why, transient: transient, recoverable: transient}
+		return dispatched{why: why, transient: transient, recoverable: transient, cli: cli}
 	}
 	runners, err := s.ownerRunners(ctx, b.ownerID)
 	if err != nil {
-		return dispatched{why: err.Error()}
+		return dispatched{why: err.Error(), cli: cli}
 	}
 	// noRunner is why no runner of the owner can take a round on cli, or "".
 	noRunner := func(cli string) string {
@@ -2693,7 +2703,6 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		}
 		return why
 	}
-	cli := roundCLI(plan.rung == rungAssessor)
 	if why := noRunner(cli); why != "" {
 		return dispatched{why: why, recoverable: true, cli: cli}
 	}
@@ -2704,10 +2713,11 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		packet, err = s.workPacket(ctx, SystemActor(), pr, false)
 	}
 	if err != nil {
-		return dispatched{why: err.Error()}
+		return dispatched{why: err.Error(), cli: cli}
 	}
 	s.classifyLiveRound(ctx, b, pr, packet, round)
 	if *plan = raiseForLedger(b, *plan, round); plan.rung == rungAssessor {
+		cli = assessorCLI
 		if why := assessorBlockedFor(b, pr.HeadSHA, round, churn); why != "" {
 			*plan = roundPlan{rung: rungPark, why: why}
 		} else if why := noRunner(assessorCLI); why != "" {
@@ -2715,7 +2725,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 			// the runners for Claude Code: it needs an Antigravity one.
 			if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, assessorCLI) }) {
 				if wait := s.runnerWaitFor(b, runners, assessorCLI); wait != "" {
-					return dispatched{why: why, wait: wait}
+					return dispatched{why: why, wait: wait, cli: assessorCLI}
 				}
 			}
 			return dispatched{why: why, recoverable: true, cli: assessorCLI}
@@ -2726,7 +2736,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
 	if err != nil {
-		return dispatched{why: err.Error()}
+		return dispatched{why: err.Error(), cli: cli}
 	}
 	repo := &stepRepo{Forge: f, Repo: pr.Repo}
 	model, effort, timeout := b.Model, babysitEffort, babysitJobTimeout
@@ -2761,15 +2771,15 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read the project to start a round", "repo", pr.Repo, "number", pr.Number, "err", err)
 		}
-		return dispatched{why: "its project couldn't be read"}
+		return dispatched{why: "its project couldn't be read", cli: cli}
 	}
 	job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: b.ownerID, Input: raw, Source: babysitSource, SourceID: b.ID,
 		Timeout: roundWallTimeout(timeout), ProjectID: projectID})
 	if err != nil {
 		if errors.Is(err, ErrNoRunner) {
-			return dispatched{why: "no runner of " + cmp(b.Owner.DisplayName, "its owner") + " can take it", recoverable: true}
+			return dispatched{why: "no runner of " + cmp(b.Owner.DisplayName, "its owner") + " can take it", recoverable: true, cli: cli}
 		}
-		return dispatched{why: err.Error()}
+		return dispatched{why: err.Error(), cli: cli}
 	}
 	return dispatched{job: job.ID}
 }
@@ -3081,7 +3091,7 @@ func (s *Service) babysitTell(ctx context.Context, b *Babysit, pr *PullRequest, 
 		} else if len(runners) == 0 {
 			var fallback int64
 			if projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); err == nil {
-				if fb, err := s.projectFallbackRunnerOwner(ctx, projectID, "claude"); err != nil {
+				if fb, err := s.projectFallbackRunnerOwner(ctx, projectID, claudeCLI); err != nil {
 					if readFault(err) {
 						s.log.WarnContext(ctx, "read fallback owner for babysit notification", "project", projectID, "err", err)
 					}

@@ -38,7 +38,7 @@ func (s *Service) ownerHasClaudeRunner(ctx context.Context, ownerID int64) (bool
 	if err != nil {
 		return false, err
 	}
-	return slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, "claude") }), nil
+	return slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, claudeCLI) }), nil
 }
 
 // cliReady is the test for a runner that can take a round on cli.
@@ -54,11 +54,11 @@ func runnerCLIReady(r *Runner, cli string) bool {
 
 // roundCLI is the CLI a round on rung r runs on: Antigravity for the
 // assessor, Claude Code for every other rung.
-func roundCLI(assessor bool) string {
-	if assessor {
+func roundCLI(r rung) string {
+	if r == rungAssessor {
 		return assessorCLI
 	}
-	return "claude"
+	return claudeCLI
 }
 
 // roundNeededCLI returns the CLI a recorded round ran on or needed when it
@@ -67,7 +67,10 @@ func roundNeededCLI(r BabysitRound) string {
 	if r.CLI != "" {
 		return r.CLI
 	}
-	return roundCLI(r.Assessor)
+	if r.Assessor {
+		return assessorCLI
+	}
+	return claudeCLI
 }
 
 // cliLabel is a CLI's name as the unavailable and wait texts say it.
@@ -223,7 +226,7 @@ func (s *Service) resolveBabysitRunnerOwner(ctx context.Context, projectID, owne
 	if len(runners) > 0 {
 		return owner, nil
 	}
-	fb, err := s.projectFallbackRunnerOwner(ctx, projectID, "claude")
+	fb, err := s.projectFallbackRunnerOwner(ctx, projectID, claudeCLI)
 	if err != nil {
 		return 0, err
 	}
@@ -234,12 +237,13 @@ func (s *Service) resolveBabysitRunnerOwner(ctx context.Context, projectID, owne
 }
 
 // maybeRecoverBabysitOwner reassigns an active babysit whose current owner has
-// 0 registered runners onto an eligible project owner who has a Claude-capable
-// runner. User-defined automations (Via == "automation" with StartedBy != "")
+// 0 registered runners onto an eligible project owner who has a runner capable
+// of taking cli (falling back to a Claude-capable owner if none carries cli).
+// User-defined automations (Via == "automation" with StartedBy != "")
 // stay pinned to the person who saved them (D17). Uses compare-and-set inside
 // Service.write with an audit entry and EvBabysit event. Returns true when
-// b.ownerID changed (WP-2152).
-func (s *Service) maybeRecoverBabysitOwner(ctx context.Context, b *Babysit, pr *PullRequest) bool {
+// b.ownerID changed (WP-2152, WP-2394).
+func (s *Service) maybeRecoverBabysitOwner(ctx context.Context, b *Babysit, pr *PullRequest, cli string) bool {
 	if b == nil || b.JobID != 0 || pr == nil || pr.Outside {
 		return false
 	}
@@ -266,7 +270,11 @@ func (s *Service) maybeRecoverBabysitOwner(ctx context.Context, b *Babysit, pr *
 		}
 		return false
 	}
-	fb, err := s.projectFallbackRunnerOwner(ctx, projectID, "claude")
+	wantCLI := cmp(cli, claudeCLI)
+	fb, err := s.projectFallbackRunnerOwner(ctx, projectID, wantCLI)
+	if err == nil && fb == 0 && wantCLI != claudeCLI {
+		fb, err = s.projectFallbackRunnerOwner(ctx, projectID, claudeCLI)
+	}
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read project fallback runner owner", "project", projectID, "babysit", b.ID, "err", err)

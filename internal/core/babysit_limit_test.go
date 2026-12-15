@@ -97,12 +97,16 @@ func TestBabysitRoundAtUsageLimit(t *testing.T) {
 	}
 }
 
-// A quota reset before the time the round waits for ends the wait.
+// A Claude quota reset before the time a Claude round waits for ends the wait.
 func TestBabysitLimitEndsAtQuotaReset(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline()
 	be.start(be.open())
-	b := be.toAssessor()
+	be.sg.sm.Lock()
+	be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
+	be.sg.sm.Unlock()
+	be.ci("7777777aaaa", CheckFailed)
+	b := be.babysit()
 	msg := "claude reported an error: You've hit your weekly limit · resets 5pm (UTC)"
 	until, ok := limitResetIn(msg, be.clockNow())
 	if !ok {
@@ -120,11 +124,11 @@ func TestBabysitLimitEndsAtQuotaReset(t *testing.T) {
 		be.step()
 	}
 	read(100)
-	if n := len(be.jobs()); n != 3 {
+	if n := len(be.jobs()); n != 1 {
 		t.Fatalf("%d jobs at the limit", n)
 	}
 	read(3)
-	if b = be.babysit(); len(be.jobs()) != 4 || b.JobID == 0 {
+	if b = be.babysit(); len(be.jobs()) != 2 || b.JobID == 0 {
 		t.Fatalf("after the quota reset: %d jobs, %+v", len(be.jobs()), b)
 	}
 }

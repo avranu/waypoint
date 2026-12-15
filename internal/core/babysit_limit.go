@@ -54,9 +54,21 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 	if cliErr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(cli, '') FROM runner_jobs WHERE id = ?`, jobID).Scan(&jobCLI); cliErr != nil {
 		s.log.WarnContext(ctx, "babysit limit: read runner job cli", "job", jobID, "err", cliErr)
 	}
+	if jobCLI == "" {
+		// Fall back to the round's recorded CLI (or pre-WP-2394 Claude for
+		// non-assessor and legacy Model=="opus" rounds) if runner_jobs.cli
+		// could not be read or was empty.
+		if b.Rounds[i].CLI != "" {
+			jobCLI = b.Rounds[i].CLI
+		} else if !b.Rounds[i].Assessor || b.Rounds[i].Model == "opus" {
+			jobCLI = claudeCLI
+		} else {
+			jobCLI = assessorCLI
+		}
+	}
 	// Only a Claude Code round's limit is the owner's Claude quota: an
 	// Antigravity (assessor) round's isn't read off it (WP-2394).
-	until, known := s.limitLifts(ctx, b.ownerID, msg, jobCLI == "claude")
+	until, known := s.limitLifts(ctx, b.ownerID, msg, jobCLI == claudeCLI)
 	tries := b.limitTries
 	if !known {
 		if tries >= limitTries {
@@ -66,16 +78,16 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		tries++
 	}
 	r := takeBackRound(b, i)
-	b.limitedUntil, b.limitedAt, b.limitTries, b.JobID = until.UnixMilli(), s.nowMS(), tries, 0
+	b.limitedUntil, b.limitedAt, b.limitedCLI, b.limitTries, b.JobID = until.UnixMilli(), s.nowMS(), jobCLI, tries, 0
 	rounds, _ := json.Marshal(b.Rounds)
 	st, _ := json.Marshal(b.streaks)
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET job_id = NULL, round = ?, round_sha = ?, rounds = ?, streaks = ?, limited_until = ?, limited_at = ?, limited_tries = ?, fault_tries = 0, updated_at = ? WHERE id = ?`,
-		b.Round, b.RoundSHA, string(rounds), string(st), b.limitedUntil, b.limitedAt, b.limitTries, s.nowMS(), b.ID); err != nil {
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET job_id = NULL, round = ?, round_sha = ?, rounds = ?, streaks = ?, limited_until = ?, limited_at = ?, limited_cli = ?, limited_tries = ?, fault_tries = 0, updated_at = ? WHERE id = ?`,
+		b.Round, b.RoundSHA, string(rounds), string(st), b.limitedUntil, b.limitedAt, b.limitedCLI, b.limitTries, s.nowMS(), b.ID); err != nil {
 		s.log.WarnContext(ctx, "record a babysit round", "babysit", b.ID, "err", err)
 		return true
 	}
-	s.log.Info("babysit round hit a usage limit; not counted", "babysit", b.ID, "round", r.N, "job", jobID, "until", until, "err", excerpt(msg, 200))
-	if jobCLI == "claude" {
+	s.log.Info("babysit round hit a usage limit; not counted", "babysit", b.ID, "round", r.N, "job", jobID, "cli", jobCLI, "until", until, "err", excerpt(msg, 200))
+	if jobCLI == claudeCLI {
 		var prRepo, prBranch string
 		if prErr := s.db.R.QueryRowContext(ctx, `SELECT repo, head_ref FROM pull_requests WHERE id = ?`, b.PRID).Scan(&prRepo, &prBranch); prErr != nil {
 			s.log.WarnContext(ctx, "babysit limit: read pull request", "pr", b.PRID, "err", prErr)
@@ -141,10 +153,15 @@ func (s *Service) limitLifts(ctx context.Context, uid int64, msg string, claude 
 	return until, true
 }
 
-// limitWait is what the next round waits for while the owner's limit
-// holds, or "" once it has lifted.
-func (s *Service) limitWait(ctx context.Context, b *Babysit) string {
-	if b.limitedUntil <= s.nowMS() || s.limitWasReset(ctx, b) {
+// limitWait is what the next round on cli waits for while the owner's limit
+// for that CLI holds, or "" once it has lifted. A limit on Claude Code does
+// not hold an Antigravity assessor round and vice versa (WP-2394).
+func (s *Service) limitWait(ctx context.Context, b *Babysit, cli string) string {
+	limitCLI := cmp(b.limitedCLI, claudeCLI)
+	if cli != "" && limitCLI != cli {
+		return ""
+	}
+	if b.limitedUntil <= s.nowMS() || (limitCLI == claudeCLI && s.limitWasReset(ctx, b)) {
 		return ""
 	}
 	at := msTime(b.limitedUntil)

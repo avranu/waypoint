@@ -97,10 +97,10 @@ func (s *Service) uncountFaultedRound(ctx context.Context, b *Babysit, jobID int
 	tries++
 	r := takeBackRound(b, i)
 	until := s.now().Add(roundFaultBackoff(tries))
-	b.limitedUntil, b.JobID = until.UnixMilli(), 0
+	b.limitedUntil, b.limitedCLI, b.JobID = until.UnixMilli(), "", 0
 	rounds, _ := json.Marshal(b.Rounds)
 	st, _ := json.Marshal(b.streaks)
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET job_id = NULL, round = ?, round_sha = ?, rounds = ?, streaks = ?, limited_until = ?, fault_tries = ?, fault_text = ?, updated_at = ? WHERE id = ?`,
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET job_id = NULL, round = ?, round_sha = ?, rounds = ?, streaks = ?, limited_until = ?, limited_cli = '', fault_tries = ?, fault_text = ?, updated_at = ? WHERE id = ?`,
 		b.Round, b.RoundSHA, string(rounds), string(st), b.limitedUntil, tries, excerpt(msg, 300), s.nowMS(), b.ID); err != nil {
 		s.log.WarnContext(ctx, "record a babysit round", "babysit", b.ID, "err", err)
 		return true

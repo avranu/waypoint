@@ -12,9 +12,9 @@ var prBabysitCmd = &command{
 	name: "babysit", args: "[N...] [--stop] [--status] [--model M] [--notify | --blocking]",
 	summary: "watch the pull request until it merges, fixing failures and comments",
 	about: `Watches a pull request until merge and dispatches fresh sessions for failed
-checks, conflicts and review comments (escalating model, then assessor if
-needed). Running it on a resting, parked or backing-off babysit resumes it.
-wp ship starts this automatically. --notify wakes you on merge too;
+checks, conflicts and review comments (strong rung, then assessor on
+Antigravity if needed). Running it on a resting, parked or backing-off babysit
+resumes it. wp ship starts this automatically. --notify wakes you on merge too;
 --blocking wakes you within minutes (if other work waits on it); --stop ends it.`,
 	examples: []string{"wp pr babysit 12 --model opus", "wp pr babysit 12 --status", "wp pr babysit 12 --stop"},
 	run:      cmdPRBabysit,
@@ -128,7 +128,7 @@ func (v *babysitView) text(n int) string {
 		switch {
 		case r.Assessor:
 			fmt.Fprintf(&s, " (assessor, %s)", r.Model)
-		case r.Strong:
+		case r.Strong || r.Model == "opus":
 			fmt.Fprintf(&s, " (strong, %s)", r.Model)
 		case r.Model != "":
 			fmt.Fprintf(&s, " (%s)", r.Model)
@@ -404,7 +404,7 @@ a class, and takes the weightiest:
   nothing pushed  its agent ended without pushing (the work class says what
                   it was given)
 It also counts merged pull requests and their rounds, and the rounds the
-stronger model and the assessor took (WP-439), and what scoring review
+strong rung and the assessor took (WP-439, WP-2394), and what scoring review
 comments did (WP-695): comment-only rounds waived as nitpicks against the
 holdout that kept them, with the rounds, round tokens and hours to merge
 of each, and adversarial reviews before a pull request that got a second.

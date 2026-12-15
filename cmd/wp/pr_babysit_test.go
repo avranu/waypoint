@@ -121,6 +121,37 @@ func TestCLIBabysit(t *testing.T) {
 	}
 }
 
+func TestBabysitViewStrongText(t *testing.T) {
+	raw := `{
+		"babysit": {
+			"state": "watching",
+			"active": true,
+			"round": 3,
+			"max_rounds": 15,
+			"model": "sonnet",
+			"owner": {"username": "jess"},
+			"rounds": [
+				{"n": 1, "sha": "1111111aaaa", "to": "runner", "outcome": "nothing pushed"},
+				{"n": 2, "sha": "1111111aaaa", "to": "runner", "strong": true, "model": "sonnet", "outcome": "nothing pushed"},
+				{"n": 3, "sha": "1111111aaaa", "to": "runner", "assessor": true, "model": "gemini-4-neon-high"}
+			]
+		}
+	}`
+	var v babysitView
+	if err := json.Unmarshal([]byte(raw), &v); err != nil {
+		t.Fatal(err)
+	}
+	got := v.text(12)
+	for _, want := range []string{
+		"round 2 on 1111111: runner (strong, sonnet), nothing pushed",
+		"round 3 on 1111111: runner (assessor, gemini-4-neon-high)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("babysitView.text missing %q:\n%s", want, got)
+		}
+	}
+}
+
 func TestBabysitStatusShowsRoundClasses(t *testing.T) {
 	raw := `{"babysit":{"state":"working","active":true,"round":2,"max_rounds":5,"model":"sonnet","owner":{"username":"robin"},"rounds":[
 		{"n":1,"sha":"aaaaaaaa1","to":"laptop","outcome":"done, nothing pushed","class":"nothing_pushed","work_class":"new","ledger":[{"id":"c1","class":"new"}]},

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // failTwice takes a babysit through round 1 (nothing pushed) and round 2
@@ -223,10 +224,241 @@ func TestHeldEditAssessorExcludesGemini(t *testing.T) {
 			t.Errorf("served by %s: no gateway request sent", served)
 		}
 		for i, body := range g.bodies {
-			if fmt.Sprint(body["exclude"]) != "[*gemini* *google*]" {
-				t.Errorf("served by %s request %d: exclude = %v, want [*gemini* *google*]", served, i, body["exclude"])
+			if fmt.Sprint(body["exclude"]) != "[*gemini* *antigravity* *google*]" {
+				t.Errorf("served by %s request %d: exclude = %v, want [*gemini* *antigravity* *google*]", served, i, body["exclude"])
 			}
 		}
 		g.mu.Unlock()
+	}
+}
+
+// verifyHeld rejects an assessor held edit when the review chain has only
+// Gemini/Antigravity/Google models, naming Gemini in the reject reason (4755.16, 4755.21).
+func TestHeldEditAssessorEmptyChain(t *testing.T) {
+	g := &fakeGateway{answer: heldSays(heldAllow, false, true, true, "fine"), served: "google/gemini-4-neon-high"}
+	e, _ := floorEnv(t, g)
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE ai_tasks SET model = 'google/gemini-4-neon-high', fallbacks = '[{"model":"antigravity/neon"}]' WHERE task = 'review'`); err != nil {
+		t.Fatal(err)
+	}
+	pr := &PullRequest{ID: 9, Repo: "acme/app", Number: 9}
+	v := e.s.verifyHeld(e.ctx, pr, &BabysitRound{N: 3, Assessor: true, Model: assessorModel, CLI: assessorCLI}, &HeldEdit{Files: []string{".forgejo/workflows/ci.yml"}, Patch: heldCIPatch}, true)
+	if v.decision != heldReject || !strings.Contains(v.why, "no model other than Gemini") {
+		t.Fatalf("empty assessor chain = %+v, want reject naming Gemini", v)
+	}
+}
+
+// Pre-WP-2394 stored rounds with Model=="opus" and Strong==false must still be
+// recognized as strong rounds across planRound, strongerTried, raiseForLedger,
+// and parkStats (4755.1, 4755.26).
+func TestBabysitLegacyOpusStrongRound(t *testing.T) {
+	b := &Babysit{
+		Round:      2,
+		MaxRounds:  15,
+		MaxRepeats: 5,
+		Model:      babysitModel,
+		Rounds: []BabysitRound{
+			{N: 1, SHA: "7777777aaaa", To: "runner", Pushed: false, Checks: []string{"ci / test"}},
+			{N: 2, SHA: "7777777aaaa", To: "runner", Pushed: true, Model: "opus", Checks: []string{"ci / test"}},
+		},
+	}
+	if !strongerTried(b, "ci / test") {
+		t.Error("strongerTried missed legacy Model==opus strong round")
+	}
+	if plan := planRound(b, "7777777aaaa", true, "ci / test", 2, "failing ci / test"); plan.rung != rungAssessor {
+		t.Errorf("stuck after legacy opus strong round: rung=%v, want rungAssessor", plan.rung)
+	}
+	round := &BabysitRound{N: 3, Ledger: []LedgerEntry{{ID: "ci / test", Class: RoundRepeat, Round: 2}}}
+	if plan := raiseForLedger(b, roundPlan{rung: rungBase}, round); plan.rung != rungAssessor {
+		t.Errorf("raiseForLedger after legacy opus strong round: rung=%v, want rungAssessor", plan.rung)
+	}
+	strong, assessor, _, _ := parkStats(b.Rounds)
+	if strong != 1 || assessor != 0 {
+		t.Errorf("parkStats legacy opus round: strong=%d assessor=%d, want 1, 0", strong, assessor)
+	}
+}
+
+// If runner_jobs.cli is empty or unreadable in uncountLimitedRound, a Claude
+// round still uses the owner's Claude quota reset instead of falling back to
+// the 30-minute unknown retry (4755.4).
+func TestBabysitUncountLimitedRoundFallbackCLI(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+	be.sg.sm.Lock()
+	be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
+	be.sg.sm.Unlock()
+	be.ci("7777777aaaa", CheckFailed)
+	b := be.babysit()
+	jobID := b.JobID
+	if jobID == 0 {
+		t.Fatal("expected round 1 job")
+	}
+	week := be.clockNow().Add(24 * time.Hour).Truncate(time.Millisecond)
+	if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, session) VALUES (?, ?, 'seven_day', 100, ?, 's')`,
+		be.admin.User.ID, be.clockNow().UnixMilli(), week.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	// Clear runner_jobs.cli to simulate missing/unreadable CLI.
+	if _, err := be.s.db.W.Exec(`UPDATE runner_jobs SET cli = '' WHERE id = ?`, jobID); err != nil {
+		t.Fatal(err)
+	}
+	be.failWith(jobID, "claude reported an error: You've hit your usage limit")
+	b = be.babysit()
+	if b.limitedUntil != week.UnixMilli() || b.limitTries != 0 {
+		t.Fatalf("fallback CLI failed to read Claude quota reset: until=%v (want %v) tries=%d", msTime(b.limitedUntil), week, b.limitTries)
+	}
+}
+
+// Usage limits are scoped per CLI: an Antigravity limit does not read Claude
+// quota, does not end on a Claude quota reset, and does not hold Claude rounds;
+// a Claude limit does not hold an Antigravity assessor round (4755.7, 4755.8,
+// 4755.10, 4755.13).
+func TestBabysitLimitPerCLIIsolation(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+	now := be.clockNow()
+	week := now.Add(30 * time.Hour).Truncate(time.Millisecond)
+	if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, session) VALUES (?, ?, 'seven_day', 100, ?, 's')`,
+		be.admin.User.ID, now.UnixMilli(), week.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	// 4755.13: limitLifts with claude=false must ignore full Claude quota windows.
+	if got, known := be.s.limitLifts(be.ctx, be.admin.User.ID, "usage limit", false); known || !got.Equal(now.Add(limitRetry)) {
+		t.Fatalf("limitLifts(claude=false) = (%v, %v), want (%v, false)", got, known, now.Add(limitRetry))
+	}
+
+	// Drive to assessor round (Antigravity) and hit a limit without reset text.
+	b := be.toAssessor()
+	limitNow := be.clockNow()
+	be.failWith(b.JobID, "antigravity reported an error: You've hit your usage limit")
+	b = be.babysit()
+	wantRetry := limitNow.Add(limitRetry).UnixMilli()
+	if b.limitedUntil != wantRetry {
+		t.Fatalf("antigravity limit until=%v, want %v (not Claude weekly %v)", msTime(b.limitedUntil), msTime(wantRetry), week)
+	}
+	// 4755.7: Antigravity limit must NOT hold a Claude round.
+	if wait := be.s.roundRunnerWait(be.ctx, b, pr, "claude"); wait != "" {
+		t.Errorf("antigravity limit held claude round: %q", wait)
+	}
+	// 4755.8: Claude quota reset (100% -> 2% knot transition matching wantRetry)
+	// must NOT clear an Antigravity limit wait.
+	be.setClock(be.clockNow().Add(time.Minute))
+	if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, session) VALUES (?, ?, 'seven_day', 100, ?, 's')`,
+		be.admin.User.ID, be.clockNow().UnixMilli(), wantRetry); err != nil {
+		t.Fatal(err)
+	}
+	be.setClock(be.clockNow().Add(time.Minute))
+	if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, session) VALUES (?, ?, 'seven_day', 2, ?, 's')`,
+		be.admin.User.ID, be.clockNow().UnixMilli(), wantRetry); err != nil {
+		t.Fatal(err)
+	}
+	if wait := be.s.roundRunnerWait(be.ctx, b, pr, assessorCLI); wait == "" {
+		t.Errorf("Claude quota reset cleared Antigravity limit wait")
+	}
+
+	// 4755.10: Conversely, a Claude limit must NOT hold an Antigravity assessor round.
+	be2 := newBabysitEnv(t)
+	be2.runnerOnline()
+	pr2 := be2.open()
+	be2.start(pr2)
+	be2.sg.sm.Lock()
+	be2.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
+	be2.sg.sm.Unlock()
+	be2.ci("7777777aaaa", CheckFailed)
+	b2 := be2.babysit()
+	be2.failWith(b2.JobID, "claude reported an error: You've hit your weekly limit · resets 5pm (UTC)")
+	b2 = be2.babysit()
+	if wait := be2.s.roundRunnerWait(be2.ctx, b2, pr2, "claude"); wait == "" {
+		t.Fatalf("expected Claude limit to hold Claude round")
+	}
+	if wait := be2.s.roundRunnerWait(be2.ctx, b2, pr2, assessorCLI); wait != "" {
+		t.Errorf("Claude limit held Antigravity assessor round: %q", wait)
+	}
+}
+
+// When a 0-runner babysit recovers its owner for an assessor round, fallback
+// selects a project owner with an Antigravity runner rather than a Claude-only
+// owner (4755.5).
+func TestBabysitOwnerFallbackPicksAntigravityForAssessor(t *testing.T) {
+	be := newBabysitEnv(t)
+	yes := true
+	claudeOnly := be.user("claude-only", false)
+	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, claudeOnly.User.Username, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	agyOwner := be.user("agy-owner", false)
+	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, agyOwner.User.Username, "owner"); err != nil {
+		t.Fatal(err)
+	}
+	be.runner(claudeOnly, "box-c", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+	})
+	be.runner(agyOwner, "box-a", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}, {Name: "antigravity", Version: "1.0", SignedIn: &yes}}
+	})
+	pr := be.open()
+	be.start(pr)
+	// Put the babysit on round 2 (strong already tried on head) owned by 0-runner be.admin,
+	// so the next step plans rungAssessor and runs maybeRecoverBabysitOwner before dispatch.
+	b := be.babysit()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET owner_id = ?, round = 2, round_sha = '7777777aaaa', rounds = '[{"n":1,"sha":"7777777aaaa","to":"runner","checks":["ci / test"]},{"n":2,"sha":"7777777aaaa","to":"runner","strong":true,"checks":["ci / test"]}]' WHERE id = ?`, be.admin.User.ID, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.sg.sm.Lock()
+	be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
+	be.sg.sm.Unlock()
+	be.ci("7777777aaaa", CheckFailed)
+	b = be.babysit()
+	if b.ownerID != agyOwner.User.ID || b.State != BabysitWorking || len(be.jobs()) != 1 {
+		t.Fatalf("recovered owner=%d (%s) state=%s jobs=%d, want agy-owner %d working with 1 job", b.ownerID, b.Owner.Username, b.State, len(be.jobs()), agyOwner.User.ID)
+	}
+	if in := be.jobInput(be.jobs()[0]); in.CLI != assessorCLI {
+		t.Fatalf("job cli = %q, want %q", in.CLI, assessorCLI)
+	}
+}
+
+// Early dispatchRound returns on an assessor round (such as a transient gate
+// error or ledger-promoted handover with no Antigravity runner) must record
+// assessorCLI so recovery checks Antigravity (4755.6, 4755.15).
+func TestBabysitAssessorEarlyAndLedgerHandoverCLI(t *testing.T) {
+	be := newBabysitEnv(t)
+	yes := true
+	be.runner(be.admin, "laptop", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+	})
+	pr := be.open()
+	be.push("9999999cccc")
+	be.sg.setChecks("9999999cccc", CommitCheck{Name: "ci / test", State: CheckFailed})
+	be.sg.sm.Lock()
+	be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
+	be.sg.sm.Unlock()
+	be.poll()
+	be.start(pr)
+	pr = be.pr(pr.Number)
+	b := be.babysit()
+	b.Round = 2
+	b.RoundSHA = "8888888bbbb"
+	b.Rounds = []BabysitRound{
+		{N: 1, SHA: "7777777aaaa", Pushed: true, PushSHA: "8888888bbbb", Checks: []string{"ci / test"}},
+		{N: 2, SHA: "8888888bbbb", Pushed: true, PushSHA: "9999999cccc", Strong: true, Checks: []string{"ci / test"}},
+	}
+	// 4755.15: ledger promotes to assessor when owner has only Claude -> recoverable handover with assessorCLI.
+	round := BabysitRound{N: 3, SHA: pr.HeadSHA, Checks: []string{"ci / test"}}
+	plan := roundPlan{rung: rungBase}
+	d := be.s.dispatchRound(be.ctx, b, pr, &round, &plan, nil)
+	if !d.recoverable || d.cli != assessorCLI || d.wait != "" || d.job != 0 {
+		t.Fatalf("ledger-promoted assessor handover = %+v, want recoverable with cli=%q", d, assessorCLI)
+	}
+	// 4755.6: early gate return on assessor plan also preserves assessorCLI.
+	prFork := *pr
+	prFork.Outside = true
+	round2 := BabysitRound{N: 3, SHA: pr.HeadSHA}
+	plan2 := roundPlan{rung: rungAssessor, why: "stuck"}
+	d2 := be.s.dispatchRound(be.ctx, b, &prFork, &round2, &plan2, nil)
+	if d2.cli != assessorCLI {
+		t.Fatalf("early gate return on assessor plan: cli=%q, want %q", d2.cli, assessorCLI)
 	}
 }

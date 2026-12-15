@@ -374,7 +374,7 @@ func TestRecoveredBabysitHoldsFallbackOwner(t *testing.T) {
 		t.Fatalf("a person's own babysit is held to project %d", b.ownerProject)
 	}
 	be.runnerOnline()
-	if !be.s.maybeRecoverBabysitOwner(be.ctx, b, be.pr(7)) {
+	if !be.s.maybeRecoverBabysitOwner(be.ctx, b, be.pr(7), claudeCLI) {
 		t.Fatal("not recovered onto the project's owner")
 	}
 	if b := be.babysit(); b.ownerID != be.admin.User.ID || b.ownerProject != be.p.ID {

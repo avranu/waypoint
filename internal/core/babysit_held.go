@@ -373,19 +373,41 @@ func (a heldAnswer) settle(model string) heldVerdict {
 	return v
 }
 
+type heldMakerFamily struct {
+	name   string
+	tokens []string
+}
+
+var (
+	heldMakerClaude = heldMakerFamily{name: "Claude", tokens: []string{"claude", "anthropic"}}
+	heldMakerGemini = heldMakerFamily{name: "Gemini", tokens: []string{"gemini", "antigravity", "google"}}
+)
+
+func (f heldMakerFamily) matches(name string) bool {
+	l := strings.ToLower(name)
+	for _, tok := range f.tokens {
+		if strings.Contains(l, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f heldMakerFamily) excludeGlobs() []string {
+	out := make([]string, len(f.tokens))
+	for i, tok := range f.tokens {
+		out[i] = "*" + tok + "*"
+	}
+	return out
+}
+
 // claudeFamily: a model or CLI name of Claude's family, which made the
 // change, so can't be the one to check it (WP-820).
-func claudeFamily(name string) bool {
-	l := strings.ToLower(name)
-	return strings.Contains(l, "claude") || strings.Contains(l, "anthropic")
-}
+func claudeFamily(name string) bool { return heldMakerClaude.matches(name) }
 
 // geminiFamily: a model or CLI name of Google's family, which made an
 // assessor round's change (WP-2394).
-func geminiFamily(name string) bool {
-	l := strings.ToLower(name)
-	return strings.Contains(l, "gemini") || strings.Contains(l, "antigravity") || strings.Contains(l, "google")
-}
+func geminiFamily(name string) bool { return heldMakerGemini.matches(name) }
 
 // verifyHeld asks another model than the round's (Claude Code, or Gemini via
 // Antigravity for the assessor) what to do with a held change (WP-ADR169):
@@ -394,9 +416,9 @@ func geminiFamily(name string) bool {
 // whole as they were, read by Waypoint, and gets the repository's read-only
 // tools where its provider takes them, to read further. own says the pull
 // request changes the files itself. It fails closed: an answer that can't be
-// had, or is Claude's after all, is heldUnchecked (no verdict: checked again
-// later), and anything the check can't stand behind is "reject"; neither
-// asks a person.
+// had, or is the maker's family after all, is heldUnchecked (no verdict:
+// checked again later), and anything the check can't stand behind is "reject";
+// neither asks a person.
 func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRound, h *HeldEdit, own bool) heldVerdict {
 	reject := func(why string) heldVerdict { return heldVerdict{decision: heldReject, why: why} }
 	if pr.Outside {
@@ -406,10 +428,11 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 	if err != nil {
 		return reject("no other model could check it: " + err.Error())
 	}
-	maker, makerName, exclude := claudeFamily, "Claude", []string{"*claude*", "*anthropic*"}
-	if r.Assessor {
-		maker, makerName, exclude = geminiFamily, "Gemini", []string{"*gemini*", "*google*"}
+	fam := heldMakerClaude
+	if roundNeededCLI(*r) == assessorCLI {
+		fam = heldMakerGemini
 	}
+	maker, makerName, exclude := fam.matches, fam.name, fam.excludeGlobs()
 	chain = slices.DeleteFunc(chain, func(m ChainModel) bool { return maker(m.Model + " " + m.CLI) })
 	if len(chain) == 0 {
 		return reject("no model other than " + makerName + " is set up for pull request reviews, so none could check it")
@@ -1068,7 +1091,7 @@ func (s *Service) applyHeld(ctx context.Context, b *Babysit, pr *PullRequest, r 
 			return
 		}
 	} else {
-		s.maybeRecoverBabysitOwner(ctx, b, pr)
+		s.maybeRecoverBabysitOwner(ctx, b, pr, claudeCLI)
 	}
 	// The push goes to the owner's runner as a round does: an owner Waypoint
 	// picked who left the project since gets none (WP-2190). A failed read
