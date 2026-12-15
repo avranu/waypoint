@@ -23,6 +23,7 @@ type fileDiff struct {
 	isNew         bool
 	isDelete      bool
 	isRename      bool
+	modeChange    bool
 }
 
 var hunkRE = lazyre.New(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
@@ -59,6 +60,8 @@ func splitDiff(diff string) []fileDiff {
 			cur.isNew = true
 		case !inHunk && strings.HasPrefix(l, "deleted file mode "):
 			cur.isDelete = true
+		case !inHunk && strings.HasPrefix(l, "new mode "):
+			cur.modeChange = true
 		case !inHunk && strings.HasPrefix(l, "rename from "):
 			cur.oldPath = strings.TrimPrefix(l, "rename from ")
 			cur.isRename = true
@@ -109,11 +112,11 @@ func splitDiff(diff string) []fileDiff {
 }
 
 // isTrivialFileDiff reports whether fd carries no reviewable text diff:
-// binary-only files (images, fonts, archives, etc.) or pure file-mode-only
-// changes with no hunk additions/deletions, renames, or file creation/deletion
-// (WP-2404).
+// binary-only files (images, fonts, archives, etc.) or a section that changes
+// nothing (WP-2404). A change of mode is reviewed: it can make a file
+// executable.
 func isTrivialFileDiff(fd fileDiff) bool {
-	if fd.hasHunkChange {
+	if fd.hasHunkChange || fd.modeChange {
 		return false
 	}
 	if fd.binary {

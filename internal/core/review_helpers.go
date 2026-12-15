@@ -917,13 +917,15 @@ type AuditHelperRun struct {
 	// the runner took from AuditHelpers.Prior instead of running it; Row is
 	// that prior run's row. A reused run is not recorded again: its row is
 	// marked answered when the attempt answered.
-	From               string   `json:"from,omitempty"`
-	To                 string   `json:"to,omitempty"`
-	Reused             bool     `json:"reused,omitempty"`
-	Row                int64    `json:"row,omitempty"`
-	Model              string   `json:"model,omitempty"`
-	JudgeModel         string   `json:"judge_model,omitempty"`
-	DiffType           string   `json:"diff_type,omitempty"`
+	From       string `json:"from,omitempty"`
+	To         string `json:"to,omitempty"`
+	Reused     bool   `json:"reused,omitempty"`
+	Row        int64  `json:"row,omitempty"`
+	Model      string `json:"model,omitempty"`
+	JudgeModel string `json:"judge_model,omitempty"`
+	DiffType   string `json:"diff_type,omitempty"`
+	// InputTokens already includes both cache-write counts: a total is
+	// input + output + cache read.
 	InputTokens        int64    `json:"input_tokens,omitempty"`
 	OutputTokens       int64    `json:"output_tokens,omitempty"`
 	CacheReadTokens    int64    `json:"cache_read_tokens,omitempty"`

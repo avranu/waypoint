@@ -1955,6 +1955,12 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		}
 	}
 	o.rule = ruleTag(r.AutomationID)
+	// Again, found or not: a push may have landed while the models or the
+	// verifier ran, and neither a review nor a sign-off of the old head
+	// should follow it.
+	if why := s.staleReviewWhy(ctx, pr.ID, r.HeadSHA); why != "" {
+		return res, &errSkip{why}
+	}
 	if !signOff(o) {
 		posted, err := cl.PostReview(ctx, bf, pr.Repo, fp, reviewBody(fp.HeadSHA, o), comments)
 		if err != nil && len(comments) > 0 && ctx.Err() == nil {
@@ -1995,6 +2001,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	tidy()
 	if signOff(o) {
+		if why := s.staleReviewWhy(ctx, pr.ID, r.HeadSHA); why != "" {
+			return res, &errSkip{why}
+		}
 		if _, err := cl.React(ctx, bf, pr.Repo, pr.Number, "", "+1"); err != nil {
 			return res, fmt.Errorf("react to sign off: %w", err)
 		}
