@@ -1544,17 +1544,6 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			return res, &errSkip{carriedSummary(from, earlier)}
 		}
 	}
-	sr, err := s.syncFindings(ctx, f, pr, true)
-	if err != nil {
-		s.log.WarnContext(ctx, "read the review threads", "repo", pr.Repo, "number", pr.Number, "err", err)
-		sr = &syncResult{}
-	}
-	s.gateThreads(ctx, r.ProjectID, sr.threads)
-	var verified verifyOutcome
-	if len(chain) > 0 && len(sr.findings) > 0 {
-		verified = s.verifyFindings(ctx, r, f, cl, fp, sr, chain)
-		res.log = append(res.log, verified.log...)
-	}
 	if !opts.Force {
 		posts, err := cl.ReviewBodies(ctx, f, pr.Repo, pr.Number)
 		if err != nil {
@@ -1570,6 +1559,17 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	if len(chain) == 0 {
 		return res, &errSkip{"no model is set up to review: choose one under Admin → AI → Review pull requests"}
+	}
+	sr, err := s.syncFindings(ctx, f, pr, true)
+	if err != nil {
+		s.log.WarnContext(ctx, "read the review threads", "repo", pr.Repo, "number", pr.Number, "err", err)
+		sr = &syncResult{}
+	}
+	s.gateThreads(ctx, r.ProjectID, sr.threads)
+	var verified verifyOutcome
+	if len(sr.findings) > 0 {
+		verified = s.verifyFindings(ctx, r, f, cl, fp, sr, chain)
+		res.log = append(res.log, verified.log...)
 	}
 
 	eyes, _ := cl.React(ctx, bf, pr.Repo, pr.Number, "", "eyes")
@@ -1813,7 +1813,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		return res, errAllModelsFailed
 	}
 	o.minSev, _ = parseSeverity(opts.MinSeverity)
-	found, below := atLeast(normalizeFindings(mergeReviewers(byReviewer), 0), o.minSev)
+	found, below := atLeast(normalizeFindings(mergeDeterministicHygiene(mergeReviewers(byReviewer), hygieneFindings(files)), 0), o.minSev)
 	o.guardCut += max(0, len(found)-findingsGuard)
 	found = normalizeFindings(found, findingsGuard)
 	if o.guardCut > 0 {

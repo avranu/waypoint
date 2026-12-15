@@ -162,10 +162,11 @@ func (s *Service) decide(ctx context.Context, task, state string, questions map[
 // jevModelUnavailable reports an error from /v1/systemone that will keep
 // failing on every decision call until upstream billing or routing recovers:
 // an upstream provider quota 429 without Retry-After (when the gateway key
-// itself still has daily room, so noteWait left it unparked) or a 400 saying
-// the decision model itself is unsupported or unknown.
+// itself still has daily room, so noteWait left it unparked), a 503 service
+// unavailable without Retry-After (e.g. all decision candidates temporarily
+// resting), or a 400 saying the decision model itself is unsupported or unknown.
 func jevModelUnavailable(le *llmError) bool {
-	if le.dailyQuota() {
+	if le.dailyQuota() || le.status == http.StatusServiceUnavailable {
 		return true
 	}
 	if le.status != http.StatusBadRequest {

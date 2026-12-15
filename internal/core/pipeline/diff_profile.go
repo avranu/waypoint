@@ -81,6 +81,7 @@ var (
 	configFileExts = map[string]bool{
 		"json": true, "yaml": true, "yml": true, "toml": true, "ini": true, "env": true,
 		"tf": true, "hcl": true, "nix": true, "conf": true, "cfg": true,
+		"lock": true, "lockb": true,
 	}
 	docFileExts = map[string]bool{
 		"md": true, "mdx": true, "rst": true, "adoc": true, "txt": true,
@@ -464,14 +465,16 @@ func classifyProfileFile(p string) string {
 		return "code"
 	}
 	if configFileExts[ext] || base == "makefile" || base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") ||
-		base == "go.mod" || base == "go.sum" || strings.HasPrefix(base, ".env") {
+		base == "go.mod" || base == "go.sum" || base == "go.work" || base == "go.work.sum" ||
+		base == "package.resolved" || strings.HasPrefix(base, ".env") {
 		return "config"
 	}
 	return "other"
 }
 
 func isTestFilePath(lower, base, ext string, dirs []string) bool {
-	if strings.HasSuffix(base, "_test.go") ||
+	if ext == "snap" ||
+		strings.HasSuffix(base, "_test.go") ||
 		strings.Contains(base, ".test.") ||
 		strings.Contains(base, ".spec.") ||
 		(strings.HasPrefix(base, "test_") && ext == "py") ||

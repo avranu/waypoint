@@ -216,6 +216,11 @@ func TestDecideCoolsDownOnUpstreamQuotaAndUnsupportedModel(t *testing.T) {
 			status: http.StatusBadRequest,
 			body:   `{"error":{"message":"model \"jev-latest\" does not support chat","type":"invalid_request_error","code":"invalid_request"}}`,
 		},
+		{
+			name:   "503 decision candidates temporarily resting without Retry-After",
+			status: http.StatusServiceUnavailable,
+			body:   `{"error":{"message":"all decision candidates are temporarily resting and no chat fallback is available","type":"server_error","code":"service_unavailable"}}`,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

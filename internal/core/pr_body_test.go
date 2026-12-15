@@ -50,8 +50,26 @@ func TestPRBodies(t *testing.T) {
 		return
 	}
 
-	own := open("own", "Mine.", false)
+	// Default mode is template: opening with BodyInputs queues 0 rows and makes 0 LLM calls (WP-2455).
 	var n int
+	def := open("default-template", "Stop the redirect loop after login.", true)
+	e.s.writePRBodies(e.ctx)
+	_ = e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM pr_bodies WHERE pr_id = ?`, def.Pull.ID).Scan(&n)
+	if n != 0 {
+		t.Fatalf("default mode queued pr_bodies rows: %d, want 0", n)
+	}
+	if got := llm.with("After login the app redirects forever."); len(got) != 0 {
+		t.Fatalf("default template mode called LLM: %q", got)
+	}
+	if r, err := e.s.PRBodies(e.ctx, e.admin, 30, 5); err != nil || r.Mode != PRBodyTemplate {
+		t.Fatalf("default PRBodies report = %+v, %v; want mode %q", r, err, PRBodyTemplate)
+	}
+
+	if err := e.s.SetPRBodyMode(e.ctx, e.admin, PRBodyShadow); err != nil {
+		t.Fatal(err)
+	}
+
+	own := open("own", "Mine.", false)
 	_ = e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM pr_bodies WHERE pr_id = ?`, own.Pull.ID).Scan(&n)
 	if n != 0 {
 		t.Fatalf("a written description was queued: %d", n)

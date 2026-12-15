@@ -415,12 +415,12 @@ func carriedAt(t *testing.T, pe *prEnv) (string, string) {
 	return sha, from
 }
 
-// WP-1808: only a merge on top of the old head carries; a push with an equal
-// diff that is not one (a rebase, an amend, a force-push) is reviewed, and a
-// head that moves after its diff was read carries nothing.
+// WP-1808, WP-2455: only a clean base merge, single-parent rebase with
+// identical ChangeHash, or Waypoint renumber carries; non-carry parent shapes
+// (unknown commit, wrong-order merge, octopus, merge onto base) are reviewed,
+// and a head that moves after its diff was read carries nothing.
 func TestOnlyAMergeCarriesReview(t *testing.T) {
 	for name, parents := range map[string][]string{
-		"rebase":              {"basebase01"},
 		"unknown commit":      nil,
 		"merge of the other":  {"basebase01", "1111111aaaa"},
 		"octopus":             {"1111111aaaa", "basebase01", "basebase02"},
@@ -460,6 +460,178 @@ func TestOnlyAMergeCarriesReview(t *testing.T) {
 		pe.pullHook("synchronize", pr)
 		if sha, _ := carriedAt(t, pe); sha != "" {
 			t.Errorf("carried across a head that moved: %q", sha)
+		}
+	})
+}
+
+// WP-2455: a single-parent rebase onto a newer base whose udiff.ChangeHash
+// matches the reviewed head carries review, sign-off, contentHeadSHA/contentSince,
+// and audit coverage without calling any LLM; any substantive diff change,
+// base-branch retarget, or unfinished review rule prevents carry.
+func TestSingleParentRebaseCarriesReview(t *testing.T) {
+	t.Run("pure single-parent rebase with identical diff carries", func(t *testing.T) {
+		pe := newPREnv(t, "github")
+		pe.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"findings":[]}`
+		pe.llm.answers["opencode/nemotron-3-ultra-free"] = `{"findings":[]}`
+		pr := ForgePR{Number: 5, Title: "Fix login", Author: "sam", BaseRef: "main", HeadRef: "fix-login", HeadSHA: "1111111aaaa", State: "open"}
+		pe.pullHook("opened", pr)
+		if got := pe.drain(); len(got) != 1 || got[0].Status != "done" {
+			t.Fatalf("first review: %+v", got)
+		}
+		row := func() *PullRequest {
+			p, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 5)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+		since := row().contentSince()
+		calls := len(pe.llm.calls)
+
+		pe.setClock(pe.clockNow().Add(10 * time.Minute))
+		pe.diffs = map[string]string{"2222222bbbb": sampleDiff}
+		pe.fg.parents = map[string][]string{"2222222bbbb": {"basebase01"}}
+		pr.HeadSHA = "2222222bbbb"
+		pe.pullHook("synchronize", pr)
+		got := pe.drain()
+		if len(got) != 1 || got[0].Status != "skipped" || !strings.HasPrefix(got[0].Summary, carriedPrefix+"1111111") || !strings.Contains(got[0].Summary, signedOffSummary) {
+			t.Fatalf("single-parent rebase did not carry: %+v", got)
+		}
+		if len(pe.llm.calls) != calls {
+			t.Errorf("single-parent rebase called a model: %v", pe.llm.calls[calls:])
+		}
+		if sha, from := carriedAt(t, pe); sha != "2222222bbbb" || from != "1111111aaaa" {
+			t.Errorf("carriedAt = (%q, %q), want (2222222bbbb, 1111111aaaa)", sha, from)
+		}
+		p := row()
+		if p.contentHeadSHA() != "1111111aaaa" || p.contentSince() == nil || !p.contentSince().Equal(*since) {
+			t.Errorf("content head/since = (%s, %v), want (1111111aaaa, %v)", p.contentHeadSHA(), p.contentSince(), since)
+		}
+	})
+
+	t.Run("rebase with shifted line numbers only carries", func(t *testing.T) {
+		pe := newPREnv(t, "github")
+		pr := reviewedFirst(t, pe)
+		shifted := strings.Replace(sampleDiff, "@@ -10,4 +10,5 @@ func Login() {", "@@ -55,4 +55,5 @@ func Login() {", 1)
+		pe.diffs = map[string]string{"2222222bbbb": shifted}
+		pe.fg.parents = map[string][]string{"2222222bbbb": {"basebase01"}}
+		calls := len(pe.llm.calls)
+		pr.HeadSHA = "2222222bbbb"
+		pe.pullHook("synchronize", pr)
+		got := pe.settle()
+		if len(got) != 1 || got[0].Status != "skipped" || !strings.HasPrefix(got[0].Summary, carriedPrefix+"1111111") || len(pe.llm.calls) != calls {
+			t.Fatalf("line-shifted rebase did not carry: %+v, calls=%d", got, len(pe.llm.calls)-calls)
+		}
+		if sha, _ := carriedAt(t, pe); sha != "2222222bbbb" {
+			t.Errorf("carried_sha = %q, want 2222222bbbb", sha)
+		}
+	})
+
+	t.Run("rebase with substantive diff change does not carry", func(t *testing.T) {
+		for name, modDiff := range map[string]string{
+			"conflict resolution / changed line": strings.Replace(sampleDiff, "+		return errNoUser", "+		return errUnauthorized", 1),
+			"added file":                         sampleDiff + diffPlus("extra.txt"),
+			"changed neighbor line":              strings.Replace(sampleDiff, " 	user := find()", " 	user := lookup()", 1),
+		} {
+			t.Run(name, func(t *testing.T) {
+				pe := newPREnv(t, "github")
+				pr := reviewedFirst(t, pe)
+				pe.diffs = map[string]string{"2222222bbbb": modDiff}
+				pe.fg.parents = map[string][]string{"2222222bbbb": {"basebase01"}}
+				calls := len(pe.llm.calls)
+				pr.HeadSHA = "2222222bbbb"
+				pe.pullHook("synchronize", pr)
+				got := pe.settle()
+				if len(got) != 1 || got[0].Status != "done" || len(pe.llm.calls) == calls {
+					t.Fatalf("changed rebase carried unexpectedly: %+v, calls=%d", got, len(pe.llm.calls)-calls)
+				}
+				if sha, _ := carriedAt(t, pe); sha != "" {
+					t.Errorf("carried_sha = %q, want empty", sha)
+				}
+			})
+		}
+	})
+
+	t.Run("rebase that retargets BaseRef does not carry", func(t *testing.T) {
+		pe := newPREnv(t, "github")
+		pe.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"findings":[]}`
+		pe.llm.answers["opencode/nemotron-3-ultra-free"] = `{"findings":[]}`
+		pr := ForgePR{Number: 5, Title: "Fix login", Author: "sam", BaseRef: "main", HeadRef: "fix-login", HeadSHA: "1111111aaaa", State: "open"}
+		pe.pullHook("opened", pr)
+		pe.settle()
+
+		pe.diffs = map[string]string{"2222222bbbb": sampleDiff}
+		pe.fg.parents = map[string][]string{"2222222bbbb": {"basebase01"}}
+		calls := len(pe.llm.calls)
+		pr.BaseRef = "release"
+		pr.HeadSHA = "2222222bbbb"
+		pe.pullHook("synchronize", pr)
+		got := pe.settle()
+		if len(got) != 1 || got[0].Status != "done" || len(pe.llm.calls) == calls {
+			t.Fatalf("base-retargeted rebase carried unexpectedly: %+v, calls=%d", got, len(pe.llm.calls)-calls)
+		}
+		if sha, _ := carriedAt(t, pe); sha != "" {
+			t.Errorf("carried_sha = %q, want empty", sha)
+		}
+	})
+
+	t.Run("rebase when an applicable review rule did not finish does not carry", func(t *testing.T) {
+		pe := newPREnv(t, "github")
+		pe.onlyRule("A", Rule{Trigger: Trigger{Event: "pr_updated"}, Actions: []Action{{Type: "review"}}})
+		pe.addAuto(pe.p, "B", Rule{Trigger: Trigger{Event: "pr_updated"}, Actions: []Action{{Type: "review"}}})
+		pr := reviewedFirst(t, pe)
+		if _, err := pe.s.db.W.Exec(`DELETE FROM reviewed_heads WHERE automation_id = (SELECT max(automation_id) FROM reviewed_heads)`); err != nil {
+			t.Fatal(err)
+		}
+		pe.diffs = map[string]string{"2222222bbbb": sampleDiff}
+		pe.fg.parents = map[string][]string{"2222222bbbb": {"basebase01"}}
+		pr.HeadSHA = "2222222bbbb"
+		pe.pullHook("synchronize", pr)
+		got := pe.settle()
+		if len(got) != 2 {
+			t.Fatalf("runs = %d, want both rules to review: %+v", len(got), got)
+		}
+		for _, r := range got {
+			if r.Status != "done" {
+				t.Errorf("rule %v: %s %q, want done", r.AutomationID, r.Status, r.Summary)
+			}
+		}
+		if sha, _ := carriedAt(t, pe); sha != "" {
+			t.Errorf("carried_sha = %q, want empty", sha)
+		}
+	})
+
+	t.Run("rebase without review rules carries audit coverage", func(t *testing.T) {
+		pe := newPREnv(t, "github")
+		if _, err := pe.s.db.W.Exec(`DELETE FROM automations`); err != nil {
+			t.Fatal(err)
+		}
+		pe.diffs = map[string]string{"1111111aaaa": sampleDiff, "2222222bbbb": sampleDiff}
+		pe.fg.parents = map[string][]string{"2222222bbbb": {"basebase01"}}
+
+		pr := ForgePR{Number: 5, Title: "Fix login", Author: "sam", BaseRef: "main", HeadRef: "fix-login", HeadSHA: "1111111aaaa", State: "open"}
+		pe.pullHook("opened", pr)
+		row, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pe.s.noteAuditHeadDiff(pe.ctx, row)
+
+		pr.HeadSHA = "2222222bbbb"
+		pe.pullHook("synchronize", pr)
+		after, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.carriedSHA != "2222222bbbb" || after.contentHeadSHA() != "1111111aaaa" {
+			t.Fatalf("rebase without review rules did not carry: carried=%q content=%q", after.carriedSHA, after.contentHeadSHA())
+		}
+		heads, err := pe.s.sameChangeHeads(pe.ctx, after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(heads, "1111111aaaa") || !slices.Contains(heads, "2222222bbbb") {
+			t.Errorf("sameChangeHeads = %v, want both heads", heads)
 		}
 	})
 }
