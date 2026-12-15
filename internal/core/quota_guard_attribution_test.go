@@ -616,3 +616,82 @@ func TestRunnerJobIDFromCwd(t *testing.T) {
 		}
 	}
 }
+
+// The 7-day advice for an Antigravity pool names the pool in its title and
+// blames only that pool's models: Gemini for antigravity:gemini, Claude and
+// GPT for antigravity:3p (4588.13).
+func TestQuotaAdviceNamesThePoolAndItsModels(t *testing.T) {
+	runsOut := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	models := []UsageBreakdown{
+		{Key: "claude-sonnet-5-5", Label: "claude-sonnet-5-5", UsageTotals: UsageTotals{Output: 900}},
+		{Key: "gemini-4-neon", Label: "gemini-4-neon", UsageTotals: UsageTotals{Output: 300}},
+		{Key: "gpt-5.4", Label: "gpt-5.4", UsageTotals: UsageTotals{Output: 100}},
+	}
+	for _, tc := range []struct{ pool, label, title, blamed, notBlamed string }{
+		{QuotaPoolClaude, "Claude Code", "On pace to run out of the 7-day quota", "claude-sonnet-5-5 did 100%", "gemini"},
+		{QuotaPoolAntigravityGemini, "Antigravity · Gemini", "On pace to run out of the Antigravity · Gemini 7-day quota", "gemini-4-neon did 100%", "claude"},
+		{QuotaPoolAntigravity3P, "Antigravity · 3P", "On pace to run out of the Antigravity · 3P 7-day quota", "claude-sonnet-5-5 did 90%", "gemini"},
+	} {
+		a := adviceQuota(&UsageOverview{Models: models, Quota: &UsageQuota{Windows: []UsageQuotaWindow{{
+			Pool: tc.pool, PoolLabel: tc.label, Span: "seven_day", Status: "will_run_out", RunsOutAt: &runsOut, ResetsAt: runsOut,
+		}}}})
+		if a == nil {
+			t.Fatalf("%s: no advice", tc.pool)
+		}
+		ev := strings.Join(a.Evidence, "\n")
+		if a.Title != tc.title || !strings.Contains(ev, tc.blamed) || strings.Contains(ev, tc.notBlamed) {
+			t.Errorf("%s: title %q, evidence %q; want title %q blaming %q", tc.pool, a.Title, ev, tc.title, tc.blamed)
+		}
+	}
+	if !modelInQuotaPool("gemini-4-neon", QuotaPoolAntigravityGemini) || modelInQuotaPool("claude-sonnet-5-5", QuotaPoolAntigravityGemini) {
+		t.Errorf("antigravity:gemini must hold Gemini models only")
+	}
+}
+
+// With no Claude rows in the jump hour, the quota-jump alert falls back to an
+// unlabelled model's machine, never a known non-Claude family's; equal Claude
+// totals pick the smallest machine, then repo, so the alert is stable (4588.14).
+func TestQuotaTripwireFallbackAndTieBreak(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		rows  [][4]any // machine, repo, model, output
+		blame string
+	}{
+		{"unlabelled fallback", [][4]any{
+			{"gemini-box", "g-repo", "gemini-4-neon", 50_000_000},
+			{"legacy-box", "l-repo", "", 10_000},
+		}, "legacy-box, l-repo"},
+		{"tie break", [][4]any{
+			{"box-b", "r", "claude-sonnet-5-5", 10_000},
+			{"box-a", "z", "claude-sonnet-5-5", 10_000},
+			{"box-a", "y", "claude-sonnet-5-5", 10_000},
+		}, "box-a, y"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newAnalyticsEnv(t)
+			uid := e.me.User.ID
+			for i, r := range tc.rows {
+				if _, err := e.s.db.W.Exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
+					uid, e.hour(0), r[0], fmt.Sprintf("s%d", i), r[1], r[2], r[3]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reset := e.clockNow().Add(3 * 24 * time.Hour).UnixMilli()
+			send := func(pct float64) {
+				if err := e.s.RecordQuota(e.ctx, e.me, UsageQuotaInput{Machine: "box-a", Session: "s0", SevenDay: &QuotaWindow{Percent: pct, ResetsAt: reset}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			send(30)
+			e.setClock(e.clockNow().Add(20 * time.Minute))
+			send(38)
+			var body string
+			if err := e.s.db.R.QueryRow(`SELECT body FROM notifications WHERE kind = ? AND user_id = ?`, NotifyQuota, uid).Scan(&body); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(body, tc.blame) {
+				t.Fatalf("alert %q, want it to name %q", body, tc.blame)
+			}
+		})
+	}
+}
