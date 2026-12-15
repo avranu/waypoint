@@ -152,3 +152,46 @@ func TestReusedHelperRunAddsItsMetrics(t *testing.T) {
 		t.Errorf("after the reuse = %+v", got)
 	}
 }
+
+// The sweep ends a run whose pull request was superseded, and a running review
+// of a head a push replaced, whose work it cancels; a current one stays.
+func TestSkipStaleRuns(t *testing.T) {
+	for _, c := range []struct {
+		name, status, change, why string
+	}{
+		{"running, current", "running", `UPDATE pull_requests SET title = title`, ""},
+		{"running, head moved", "running", `UPDATE pull_requests SET head_sha = 'bbbbbbb2222'`, "newer push (bbbbbbb"},
+		{"running, superseded", "running", `UPDATE pull_requests SET superseded_at = 1`, "superseded"},
+		{"queued, superseded", "queued", `UPDATE pull_requests SET superseded_at = 1`, "superseded"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			pe := newPREnv(t, "github")
+			pe.pullHook("opened", ForgePR{Number: 5, Title: "Fix login", Author: "sam", HeadRef: "fix-login", HeadSHA: "aaaaaaa1111", State: "open"})
+			runs := pe.runs()
+			if len(runs) != 1 {
+				t.Fatalf("runs = %+v", runs)
+			}
+			for _, q := range []string{`UPDATE bot_runs SET status = '` + c.status + `'`, c.change} {
+				if _, err := pe.s.db.W.Exec(q); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cancelled := false
+			pe.s.botMu.Lock()
+			pe.s.botCancels[runs[0].ID] = func() { cancelled = true }
+			pe.s.botMu.Unlock()
+			pe.s.skipStaleRuns(pe.ctx)
+			r := pe.runs()[0]
+			want := c.status
+			if c.why != "" {
+				want = "skipped"
+			}
+			if r.Status != want || !strings.Contains(r.Summary, c.why) {
+				t.Errorf("run = %+v", r)
+			}
+			if cancelled != (c.why != "" && c.status == "running") {
+				t.Errorf("cancelled = %v", cancelled)
+			}
+		})
+	}
+}
