@@ -539,10 +539,12 @@ var (
 // assertions, ...) on a unified diff's added and removed lines.
 func ScanDiffHygiene(diff string) []DeterministicFinding { return scanDiffHygiene(diff, nil) }
 
-// ScanDiffHygieneRules is ScanDiffHygiene restricted to rules in allowed so
-// excluded heuristic rules never consume the maxHygieneFindings cap.
-func ScanDiffHygieneRules(diff string, allowed map[string]bool) []DeterministicFinding {
-	return scanDiffHygiene(diff, allowed)
+// ScanDiffHygieneRules is ScanDiffHygiene limited to the rules keep accepts.
+// A finding of a rejected rule doesn't count toward the findings cap, so a
+// diff full of ignored rules (TODOs, debug prints) can't stop the scan before
+// a rule the caller wants (WP-2455).
+func ScanDiffHygieneRules(diff string, keep func(rule string) bool) []DeterministicFinding {
+	return scanDiffHygiene(diff, keep)
 }
 
 func isHashCommentFile(file string) bool {
@@ -736,11 +738,11 @@ func isExtraStubLine(file, line string) bool {
 	return false
 }
 
-func scanDiffHygiene(diff string, allowed map[string]bool) []DeterministicFinding {
+func scanDiffHygiene(diff string, keep func(rule string) bool) []DeterministicFinding {
 	hunks := parseDiffHunks(diff)
 	var findings []DeterministicFinding
 	add := func(f DeterministicFinding) bool {
-		if allowed != nil && !allowed[f.Rule] {
+		if keep != nil && !keep(f.Rule) {
 			return true
 		}
 		if len(findings) >= maxHygieneFindings {
@@ -760,8 +762,8 @@ func scanDiffHygiene(diff string, allowed map[string]bool) []DeterministicFindin
 
 	for _, h := range hunks {
 		cls := classifyProfileFile(h.path)
-		if cls == "doc" || cls == "config" {
-			continue
+		if cls == "doc" || cls == "config" || strings.ToLower(path.Ext(h.path)) == ".snap" {
+			continue // generated snapshots hold arbitrary text, not code
 		}
 		isTest := cls == "test"
 

@@ -576,6 +576,49 @@ func TestSingleParentRebaseCarriesReview(t *testing.T) {
 		}
 	})
 
+	t.Run("a plain follow-up commit on the reviewed head does not carry", func(t *testing.T) {
+		pe := newPREnv(t, "github")
+		pr := reviewedFirst(t, pe)
+		pe.diffs = map[string]string{"2222222bbbb": sampleDiff}
+		pe.fg.parents = map[string][]string{"2222222bbbb": {"1111111aaaa"}}
+		calls := len(pe.llm.calls)
+		pr.HeadSHA = "2222222bbbb"
+		pe.pullHook("synchronize", pr)
+		got := pe.settle()
+		if len(got) != 1 || got[0].Status != "done" || len(pe.llm.calls) == calls {
+			t.Fatalf("a new commit on the old head carried: %+v, calls=%d", got, len(pe.llm.calls)-calls)
+		}
+		if sha, _ := carriedAt(t, pe); sha != "" {
+			t.Errorf("carried_sha = %q, want empty", sha)
+		}
+	})
+
+	t.Run("a base retarget landing after the webhook does not carry", func(t *testing.T) {
+		pe := newPREnv(t, "github")
+		pe.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"findings":[]}`
+		pe.llm.answers["opencode/nemotron-3-ultra-free"] = `{"findings":[]}`
+		pr := ForgePR{Number: 5, Title: "Fix login", Author: "sam", BaseRef: "main", HeadRef: "fix-login", HeadSHA: "1111111aaaa", State: "open"}
+		pe.pullHook("opened", pr)
+		pe.settle()
+		pe.diffs = map[string]string{"2222222bbbb": sampleDiff}
+		pe.fg.parents = map[string][]string{"2222222bbbb": {"basebase01"}}
+		pr.HeadSHA = "2222222bbbb"
+		pe.fg.afterDiff = func() { // the base is retargeted after the webhook was read
+			moved := pr
+			moved.BaseRef = "release"
+			pe.fg.setPR(pe.f, "me/app", moved, sampleDiff)
+		}
+		calls := len(pe.llm.calls)
+		pe.pullHook("synchronize", pr)
+		got := pe.settle()
+		if len(got) != 1 || got[0].Status != "done" || len(pe.llm.calls) == calls {
+			t.Fatalf("a retarget after the webhook carried: %+v, calls=%d", got, len(pe.llm.calls)-calls)
+		}
+		if sha, _ := carriedAt(t, pe); sha != "" {
+			t.Errorf("carried_sha = %q, want empty", sha)
+		}
+	})
+
 	t.Run("rebase when an applicable review rule did not finish does not carry", func(t *testing.T) {
 		pe := newPREnv(t, "github")
 		pe.onlyRule("A", Rule{Trigger: Trigger{Event: "pr_updated"}, Actions: []Action{{Type: "review"}}})

@@ -8,23 +8,15 @@ import (
 )
 
 // hygieneRuleSeverity maps the near-zero-false-positive diff-hygiene defect
-// rules that surface directly in PR reviews without LLM verification (WP-2455).
-// Heuristic/policy rules (unlinked_todo, debug_log, unjustified_suppression,
-// skipped_test, deleted_assertion) are omitted so PR reviews stay signal-only.
+// rules that surface in PR reviews (WP-2455). Heuristic/policy rules
+// (unlinked_todo, debug_log, unjustified_suppression, skipped_test,
+// deleted_assertion) are omitted so PR reviews stay signal-only.
 var hygieneRuleSeverity = map[string]string{
 	"focused_test":            "high",
 	"stub":                    "high",
 	"commented_out_assertion": "medium",
 	"silent_error_swallow":    "medium",
 }
-
-var hygieneRules = func() map[string]bool {
-	m := make(map[string]bool, len(hygieneRuleSeverity))
-	for k := range hygieneRuleSeverity {
-		m[k] = true
-	}
-	return m
-}()
 
 const hygieneVerifyReasonPrefix = "deterministic diff hygiene ("
 
@@ -56,7 +48,8 @@ func (s *Service) hygieneEnabledForPR(ctx context.Context, projectID int64, repo
 
 // hygieneFindings runs the deterministic diff-hygiene scanner over the
 // reviewable diff files (already filtered by noisePaths and opts.SkipFiles)
-// and converts the high-signal defect rules into VerifyTrusted Findings.
+// and converts the high-signal defect rules into Findings: VerifyTrusted for
+// the ones whose match is exact, left for the verifier for "stub".
 func hygieneFindings(files []fileDiff) []Finding {
 	if len(files) == 0 {
 		return nil
@@ -68,7 +61,10 @@ func hygieneFindings(files []fileDiff) []Finding {
 			b.WriteByte('\n')
 		}
 	}
-	raw := pipeline.ScanDiffHygieneRules(b.String(), hygieneRules)
+	raw := pipeline.ScanDiffHygieneRules(b.String(), func(rule string) bool {
+		_, ok := hygieneRuleSeverity[rule]
+		return ok
+	})
 	if len(raw) == 0 {
 		return nil
 	}
@@ -82,6 +78,13 @@ func hygieneFindings(files []fileDiff) []Finding {
 		if fd, ok := resolvePath(f.Path, files); ok {
 			evidence = strings.TrimSpace(fd.lines[f.Line])
 		}
+		verify := VerifyTrusted
+		if f.Rule == "stub" {
+			// The stub rule is a line regex that can't tell a deliberate
+			// unreachable-branch panic or a fixture string from a placeholder:
+			// the verifier reads the code before it posts.
+			verify = ""
+		}
 		out = append(out, Finding{
 			File:         f.Path,
 			Line:         f.Line,
@@ -91,7 +94,7 @@ func hygieneFindings(files []fileDiff) []Finding {
 			Model:        "deterministic",
 			Models:       []string{"deterministic"},
 			Agreed:       1,
-			Verify:       VerifyTrusted,
+			Verify:       verify,
 			VerifyReason: hygieneVerifyReasonPrefix + f.Rule + ")",
 		})
 	}
@@ -142,14 +145,14 @@ func hygieneFindingMatches(lf, df Finding) bool {
 
 // mergeDeterministicHygiene merges deterministic diff-hygiene findings into the
 // LLM findings, dropping any equal-or-lower-severity LLM finding that targets
-// the same defect (via hygieneFindingMatches) and keeping the VerifyTrusted
-// deterministic finding so verifyNewIn does not spend a verifier LLM call on it.
-// If a matching LLM finding has strictly higher severity (e.g. a critical
-// security flaw on an empty error check), the LLM finding is kept to be
-// verified and the deterministic finding is returned in deferred so
-// restoreUncoveredHygiene can restore it if the verifier drops the LLM finding
-// (WP-2455).
-func mergeDeterministicHygiene(llmFound, detFound []Finding) (merged []Finding, deferred []Finding) {
+// the same defect (via hygieneFindingMatches) and keeping the deterministic
+// finding so verifyNewIn does not spend a verifier LLM call on VerifyTrusted
+// rules. If a matching LLM finding has strictly higher severity (e.g. a
+// critical security flaw on an empty error check), the LLM finding is kept to
+// be verified and the deterministic finding is returned in deferred so
+// restoreUncoveredHygiene can restore it if the verifier drops the LLM finding.
+// Unrelated LLM findings on the same line are preserved untouched (WP-2455).
+func mergeDeterministicHygiene(llmFound, detFound []Finding) (merged, deferred []Finding) {
 	if len(detFound) == 0 {
 		return llmFound, nil
 	}
@@ -181,8 +184,8 @@ func mergeDeterministicHygiene(llmFound, detFound []Finding) (merged []Finding, 
 	return merged, deferred
 }
 
-// restoreUncoveredHygiene appends any deferred VerifyTrusted deterministic
-// finding that is no longer covered by a surviving verified LLM finding.
+// restoreUncoveredHygiene appends any deferred deterministic finding that is no
+// longer covered by a surviving verified LLM finding.
 func restoreUncoveredHygiene(verified, deferred []Finding) []Finding {
 	if len(deferred) == 0 {
 		return verified

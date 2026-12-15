@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -18,6 +19,9 @@ func TestLockfileAndSnapshotClassification(t *testing.T) {
 			"bun.lockb":                {"bun.lockb"},
 			"Package.resolved":         {"Package.resolved"},
 			"go.work + go.work.sum":    {"go.work", "go.work.sum"},
+			"package-lock.json":        {"package-lock.json"},
+			"name with a lock term":    {"internal/concurrency.lock"},
+			"nested Cargo.lock":        {"crates/app/Cargo.lock"},
 		} {
 			t.Run(name, func(t *testing.T) {
 				prof := ClassifyDiff(paths, "", "", nil)
@@ -125,6 +129,37 @@ func TestLockfileAndSnapshotClassification(t *testing.T) {
 			}
 			if len(prof.OtherFiles) != 1 || prof.OtherFiles[0] != p {
 				t.Errorf("%s: OtherFiles = %v, want [%s]", p, prof.OtherFiles, p)
+			}
+		}
+	})
+
+	t.Run("ScanDiffHygiene skips .snap diffs", func(t *testing.T) {
+		diff := "diff --git a/web/Button.snap b/web/Button.snap\n" +
+			"--- a/web/Button.snap\n+++ b/web/Button.snap\n" +
+			"@@ -1,2 +1,3 @@\n" +
+			" exports[`x`] = `1`;\n" +
+			"+  it.only('x', () => {\n" +
+			"+  panic(\"todo\")\n"
+		if got := ScanDiffHygiene(diff); len(got) != 0 {
+			t.Errorf("ScanDiffHygiene on a .snap = %+v, want 0 findings", got)
+		}
+	})
+
+	t.Run("ScanDiffHygieneRules: rejected rules don't use up the findings cap", func(t *testing.T) {
+		var b strings.Builder
+		b.WriteString("diff --git a/app/a.go b/app/a.go\n--- a/app/a.go\n+++ b/app/a.go\n@@ -1,1 +1,61 @@\n package app\n")
+		for i := 0; i < maxHygieneFindings+10; i++ {
+			b.WriteString("+// TODO later\n")
+		}
+		b.WriteString("diff --git a/web/a.test.ts b/web/a.test.ts\n--- a/web/a.test.ts\n+++ b/web/a.test.ts\n@@ -1,1 +1,2 @@\n describe('a', () => {\n+  it.only('b', () => {\n")
+		diff := b.String()
+		got := ScanDiffHygieneRules(diff, func(rule string) bool { return rule == "focused_test" })
+		if len(got) != 1 || got[0].Rule != "focused_test" {
+			t.Errorf("ScanDiffHygieneRules = %+v, want the one focused_test", got)
+		}
+		for _, f := range ScanDiffHygiene(diff) {
+			if f.Rule == "focused_test" {
+				t.Errorf("the unrestricted scan reached the focused test past the cap; this test no longer shows the cap")
 			}
 		}
 	})

@@ -10,7 +10,7 @@ import (
 )
 
 // WP-2455 (Change 1): when a head is already reviewed and opts.Force is false,
-// reviewPR skips immediately before running syncFindings/gateThreads/verifyFindings,
+// reviewPR skips before running verifyFindings (thread sync still runs),
 // so stale open findings on an already-reviewed head never trigger redundant
 // fix_check LLM calls. A force review (@waypoint full review) still runs verifyFindings.
 func TestAlreadyReviewedSkipsBeforeVerifyFindings(t *testing.T) {
@@ -109,6 +109,7 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 			diff     string
 			wantSev  string
 			wantRule string
+			verified bool // the verifier reads the finding (a stub is a line regex's guess)
 		}{
 			{
 				name:    "focused_test",
@@ -138,6 +139,7 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 					" }\n",
 				wantSev:  "high",
 				wantRule: "stub",
+				verified: true,
 			},
 			{
 				name:    "silent_error_swallow",
@@ -177,17 +179,22 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 				re.fg.mu.Unlock()
 				re.llm.answers[museModel] = `{"findings":[]}`
 				re.llm.answers[mimoModel] = `{"verdicts":[{"n":1,"verdict":"drop","reason":"no","line":0,"severity":"","claim":""}]}`
+				wantVerify := VerifyTrusted
+				if tc.verified {
+					re.llm.answers[mimoModel] = `{"verdicts":[{"n":1,"verdict":"keep","reason":"yes","line":0,"severity":"","claim":""}]}`
+					wantVerify = VerifyKept
+				}
 
 				run := re.review(t)
 				if len(run.Findings) != 1 {
 					t.Fatalf("findings = %+v, want 1 deterministic finding", run.Findings)
 				}
 				f := run.Findings[0]
-				if f.Model != "deterministic" || f.Verify != VerifyTrusted || f.Severity != tc.wantSev || !strings.Contains(f.VerifyReason, tc.wantRule) {
+				if f.Model != "deterministic" || f.Verify != wantVerify || f.Severity != tc.wantSev || (!tc.verified && !strings.Contains(f.VerifyReason, tc.wantRule)) {
 					t.Fatalf("unexpected finding: %+v", f)
 				}
-				if slices.Contains(re.llm.calls, mimoModel) {
-					t.Errorf("verifier model %s was called for deterministic finding: %v", mimoModel, re.llm.calls)
+				if called := slices.Contains(re.llm.calls, mimoModel); called != tc.verified {
+					t.Errorf("verifier model %s called = %v, want %v: %v", mimoModel, called, tc.verified, re.llm.calls)
 				}
 				if len(re.fg.lines) == 0 || len(re.fg.lines[0]) != 1 {
 					t.Fatalf("expected deterministic finding to be posted inline, got lines=%+v", re.fg.lines)
@@ -239,7 +246,7 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 		re.fg.mu.Lock()
 		re.fg.files["app/login.go"] = "package app\nfunc Login() {\n\tif err != nil {}\n}\n"
 		re.fg.mu.Unlock()
-		re.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":3,"severity":"critical","claim":"Swallowing auth verification error grants unauthenticated admin access","suggestion":"","evidence":"if err != nil {}"}]}`
+		re.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":3,"severity":"critical","claim":"Empty error check swallows the error, so a failed auth check grants unauthenticated admin access","suggestion":"","evidence":"if err != nil {}"}]}`
 		re.llm.answers[mimoModel] = `{"verdicts":[{"n":1,"verdict":"keep","reason":"verified","line":0,"severity":"","claim":""}]}`
 
 		run := re.review(t)
@@ -597,6 +604,22 @@ func TestMergeDeterministicHygiene(t *testing.T) {
 		restored := restoreUncoveredHygiene(nil, deferred)
 		if len(restored) != 1 || restored[0].Model != "deterministic" || restored[0].Verify != VerifyTrusted {
 			t.Fatalf("restored=%+v, want restored deterministic finding", restored)
+		}
+	})
+
+	// Audit #4746.1: differently-worded same-line duplicate of silent_error_swallow
+	// (word overlap < 0.4) is still matched via hygieneClaimMatchesRule and deduped.
+	t.Run("deduplicates differently-worded same-line hygiene duplicate (4746.1)", func(t *testing.T) {
+		llm := []Finding{{
+			File:     "app/login.go",
+			Line:     10,
+			Severity: "medium",
+			Claim:    "Swallowing the auth error lets a failed check pass",
+			Model:    museModel,
+		}}
+		merged, deferred := mergeDeterministicHygiene(llm, []Finding{detSwallow})
+		if len(merged) != 1 || merged[0].Model != "deterministic" || len(deferred) != 0 {
+			t.Fatalf("merged=%+v deferred=%+v, want 1 deduplicated deterministic finding", merged, deferred)
 		}
 	})
 }

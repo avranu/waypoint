@@ -254,7 +254,7 @@ func TestScanDiffHygieneRulesDoesNotStarveCap(t *testing.T) {
 		t.Fatalf("unfiltered ScanDiffHygiene len = %d, want %d", len(all), maxHygieneFindings)
 	}
 
-	got := ScanDiffHygieneRules(diff, map[string]bool{"focused_test": true})
+	got := ScanDiffHygieneRules(diff, func(rule string) bool { return rule == "focused_test" })
 	if len(got) != 1 || got[0].Rule != "focused_test" || got[0].Line != 61 {
 		t.Fatalf("ScanDiffHygieneRules(focused_test) = %+v, want 1 focused_test at line 61", got)
 	}
