@@ -486,3 +486,51 @@ func TestCloseFindingThreadsShortCircuitsOnUnsupported(t *testing.T) {
 		t.Errorf("resolved on supported forge = %d (%v), want 3 ([t1 t2 t3])", supported.resolveCalls, supported.resolvedIDs)
 	}
 }
+
+// The batched verdict replies leave out a comment whose finding was reopened
+// since it was read: its verdict is refused, so nothing may say it was given.
+func TestBatchVerdictRepliesSkipReopenedFinding(t *testing.T) {
+	re := newReviewEnv(t)
+	re.llm.answers[museModel] = `{"findings":[
+		{"file":"app/login.go","line":5,"severity":"medium","claim":"First issue.","suggestion":"","evidence":""}
+	]}`
+	run := re.review(t)
+	if len(run.Findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(run.Findings))
+	}
+	re.s.Wait()
+	var prID int64
+	if err := re.s.db.R.QueryRow(`SELECT pr_id FROM bot_runs WHERE id = ?`, run.ID).Scan(&prID); err != nil {
+		t.Fatal(err)
+	}
+	pr, err := re.s.prByID(re.ctx, re.s.db.R, prID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type item = struct {
+		pr     *PullRequest
+		rc     *PRReviewComment
+		to     string
+		note   string
+		fixSHA string
+	}
+	var items []item
+	var threads []ReviewThread
+	for i, id := range []string{"t1", "t2", "t3"} {
+		rc := &PRReviewComment{Kind: "inline", Ref: "c" + id, id: int64(i + 1), threadID: id, extID: id}
+		if id == "t1" { // read while dismissed; the finding is open now
+			rc.FindingID, rc.findingState = run.Findings[0].ID, FindingDismissed
+		}
+		items = append(items, item{pr: pr, rc: rc, to: VerdictRejected, note: "not a bug " + id})
+		threads = append(threads, ReviewThread{ID: id, Path: "app/login.go", Line: 5 + i, Comments: []ThreadComment{{ID: id}}})
+	}
+	forge := &batchMockForge{ForgeClient: re.s.Forges, threads: threads}
+	re.s.Forges = forge
+	replied := re.s.preBatchVerdictReplies(re.ctx, items)
+	if len(replied) != 2 || replied[1] != "" || len(forge.postedBodies) != 2 {
+		t.Fatalf("replied = %v, posted %q; want the two others only", replied, forge.postedBodies)
+	}
+	if slices.ContainsFunc(forge.postedBodies, func(b string) bool { return strings.Contains(b, "not a bug t1") }) {
+		t.Errorf("a reply was posted for the reopened finding: %q", forge.postedBodies)
+	}
+}
