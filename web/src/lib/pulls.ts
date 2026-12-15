@@ -260,8 +260,6 @@ export interface BabysitRound {
   outcome?: string
   /** set on the stronger model's round that takes over a head's round that found nothing to fix */
   model?: string
-  /** what its job ran on when Waypoint raised it from its own model for a while (WP-2405) */
-  ran?: string
   /** how its agent ended, shortened */
   answer?: string
   pushed?: boolean

@@ -223,7 +223,7 @@ function RoundRow({ r }: { r: BabysitRound }) {
             <Badge color="var(--wp-accent)">Assessor</Badge>
           </span>
         ) : (
-          (r.ran || r.model) && <span className="text-xs text-muted">{r.ran || r.model}</span>
+          r.model && <span className="text-xs text-muted">{r.model}</span>
         )}
         {r.outcome && <span className="text-xs text-muted">{r.outcome}</span>}
       </div>
