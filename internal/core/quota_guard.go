@@ -884,25 +884,25 @@ const sqlGuardJobFields = `
 	CASE WHEN json_valid(result) THEN coalesce(CAST(json_extract(result, '$.helper_session_ids') AS TEXT), '') ELSE '' END,
 	CASE WHEN json_valid(result) THEN coalesce(CAST(json_extract(result, '$.helpers') AS TEXT), '') ELSE '' END`
 
-// runnerJobIDFromCwd extracts the runner job ID from a waypoint-runner
-// worktree path such as ".../waypoint-runner/work/job12345-987654" (or a
-// subdirectory of it), returning 0 for non-runner paths (e.g. ~/work/job12-notes).
+// runnerJobIDFromCwd extracts the runner job ID from a runner job worktree
+// path, the runner's cache dir's work/job<ID>-<digits> (by default
+// ".../waypoint/runner/work/job12345-987654", the layout wp's isRunnerJobDir
+// knows), or a subdirectory of it. It returns 0 for any other path, such as
+// ~/work/job12-notes.
 func runnerJobIDFromCwd(cwd string) int64 {
 	s := strings.ReplaceAll(cwd, "\\", "/")
-	const marker = "/waypoint-runner/work/job"
+	const marker = "/runner/work/job"
 	for {
 		i := strings.Index(s, marker)
 		if i < 0 {
 			return 0
 		}
 		rest := s[i+len(marker):]
-		j := 0
-		for j < len(rest) && rest[j] >= '0' && rest[j] <= '9' {
-			j++
-		}
-		if j > 0 && j < len(rest) && rest[j] == '-' && j+1 < len(rest) && rest[j+1] != '/' {
-			if id, err := strconv.ParseInt(rest[:j], 10, 64); err == nil && id > 0 {
-				return id
+		id, tail, ok := strings.Cut(rest, "-")
+		tail, _, _ = strings.Cut(tail, "/")
+		if ok && allDigits(id) && allDigits(tail) {
+			if n, err := strconv.ParseInt(id, 10, 64); err == nil && n > 0 {
+				return n
 			}
 		}
 		s = rest
@@ -969,9 +969,9 @@ func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]gu
 	// Link legacy runner sessions (e.g. helper sessions from older runner
 	// versions before session_ids was recorded on runner_jobs.result) by
 	// matching usage_sessions.cwd against the runner worktree directory
-	// .../waypoint-runner/work/job<ID>-... for jobs in this set.
+	// .../waypoint/runner/work/job<ID>-<n> for jobs in this set.
 	srows, err := s.db.R.QueryContext(ctx, `SELECT session, cwd FROM usage_sessions
-		WHERE user_id = ? AND (last_at IS NULL OR last_at >= ?) AND (cwd LIKE '%/waypoint-runner/work/job%' OR cwd LIKE '%\waypoint-runner\work\job%')`,
+		WHERE user_id = ? AND (last_at IS NULL OR last_at >= ?) AND (cwd LIKE '%/runner/work/job%' OR cwd LIKE '%\runner\work\job%')`,
 		uid, first-24*time.Hour.Milliseconds())
 	if err != nil {
 		return nil, err

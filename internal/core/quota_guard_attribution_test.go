@@ -185,7 +185,7 @@ func TestQuotaGuardLinksLegacyRunnerWorktreeSessions(t *testing.T) {
 
 	// Legacy helper session recorded only via usage_sessions.cwd (not in result JSON).
 	g.exec(`INSERT INTO usage_sessions(user_id, machine, session, cwd, last_at) VALUES (?,?,?,?,?)`,
-		g.me.User.ID, "devbox", "legacy-h1", fmt.Sprintf("/home/claude/.cache/waypoint-runner/work/job%d-98765", autoJobID), g.h(2*time.Hour))
+		g.me.User.ID, "devbox", "legacy-h1", fmt.Sprintf("/home/claude/.cache/waypoint/runner/work/job%d-98765", autoJobID), g.h(2*time.Hour))
 	g.usedOn("devbox", "legacy-h1", 2*time.Hour, 100_000) // $2
 
 	// Unrelated personal directory containing /work/job<ID>-notes (NOT under
@@ -202,7 +202,7 @@ func TestQuotaGuardLinksLegacyRunnerWorktreeSessions(t *testing.T) {
 		`{"session_id":"manual-s1","tokens":{"cost_usd":2}}`,
 		g.h(3*time.Hour), g.h(3*time.Hour), g.h(3*time.Hour+20*time.Minute))
 	g.exec(`INSERT INTO usage_sessions(user_id, machine, session, cwd, last_at) VALUES (?,?,?,?,?)`,
-		g.me.User.ID, "devbox", "manual-s1", fmt.Sprintf("/home/claude/.cache/waypoint-runner/work/job%d-11111", manJobID), g.h(3*time.Hour))
+		g.me.User.ID, "devbox", "manual-s1", fmt.Sprintf("/home/claude/.cache/waypoint/runner/work/job%d-11111", manJobID), g.h(3*time.Hour))
 	g.usedOn("devbox", "manual-s1", 3*time.Hour, 100_000) // $2
 
 	rep, err := g.s.QuotaGuard(g.ctx, g.me, UsageQuery{}, true)
@@ -591,4 +591,28 @@ func TestQuotaGuardNonClaudeMainWithClaudeHelpersAndMalformedJSON(t *testing.T) 
 			t.Fatalf("CostUSD = %.2f, want 8.00", rep2.Now.CostUSD)
 		}
 	})
+}
+
+// runnerJobIDFromCwd reads the job id from a runner worktree in the runner's
+// real cache layout (…/waypoint/runner/work/job<ID>-<n>) and nothing else
+// (4588.15, 4589.11).
+func TestRunnerJobIDFromCwd(t *testing.T) {
+	for cwd, want := range map[string]int64{
+		"/home/u/.cache/waypoint/runner/work/job12-345":         12,
+		"/home/u/.cache/waypoint/runner/work/job12-345/cmd/wp":  12,
+		"/srv/cache/runner/work/job7-1":                         7,
+		`C:\Users\u\AppData\Local\waypoint\runner\work\job9-55`: 9,
+		"/x/runner/work/jobs/runner/work/job3-4":                3,
+		"/home/u/.cache/waypoint/runner/work/job12":             0,
+		"/home/u/.cache/waypoint/runner/work/job12-":            0,
+		"/home/u/.cache/waypoint/runner/work/job12-/x":          0,
+		"/home/u/.cache/waypoint/runner/work/job12-notes":       0,
+		"/home/u/.cache/waypoint/runner/work/job0-1":            0,
+		"/home/pat/work/job12-345":                              0,
+		"":                                                      0,
+	} {
+		if got := runnerJobIDFromCwd(cwd); got != want {
+			t.Errorf("runnerJobIDFromCwd(%q) = %d, want %d", cwd, got, want)
+		}
+	}
 }
