@@ -1106,7 +1106,8 @@ func (s *Service) reviewWaitsForPerson(ctx context.Context, t *tx, x *AgentSessi
 	// skip stopLiveStep, so the review isn't held up for a person who isn't
 	// typing (WP-2418). A StepStarting step has a job on its way that must
 	// stand down, so it takes the path below.
-	if state != StepStarting && cliPolledSession(x) && s.roundShipWaiting(sessionID, r) {
+	if state != StepStarting && s.cliShipWaiting(x, r) {
+		s.log.InfoContext(ctx, "autopilot: keeping pending review step for active ship wait", "step", id, "round", r.id, "session", sessionID)
 		return true, nil
 	}
 	if state == StepStarting && next.Valid {
@@ -1822,9 +1823,10 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	// pending round waits on Waypoint to deliver the round's outcome; it isn't
 	// in an interactive turn (WP-2418). deliverCLIReview feeds the wait without
 	// typing into tmux, so a prompt doesn't hold the review back.
-	shipWaiting := cliPolledSession(x) && s.roundShipWaiting(x.ID, pending)
-	if prompted != 0 && !shipWaiting {
-		if x.State == SessionWorking || now-prompted < autopilotIdleHold.Milliseconds() {
+	if prompted != 0 {
+		if s.cliShipWaiting(x, pending) {
+			s.log.InfoContext(ctx, "autopilot: bypassing WaitPrompted for active ship wait", "step", st.id, "round", pending.id, "session", x.ID)
+		} else if x.State == SessionWorking || now-prompted < autopilotIdleHold.Milliseconds() {
 			due := max(now+autopilotRetry.Milliseconds(), prompted+autopilotIdleHold.Milliseconds())
 			return s.stepUpdate(ctx, st.id, StepWaiting, WaitPrompted, reviewWaitsForYou(pending.label()), due)
 		}
@@ -2302,7 +2304,7 @@ func (s *Service) deliverCLIReview(ctx context.Context, st *stepRow, x *AgentSes
 	// findings inside the turn its prompt began; for it, that prompt isn't a
 	// person stepping in. Any other session keeps its prompts, so a person
 	// who is driving it still stops the step.
-	waiting := s.roundShipWaiting(x.ID, review)
+	waiting := s.cliShipWaiting(x, review)
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
 		res, err := t.ExecContext(ctx, `UPDATE work_log SET state = ?, prompt = ?, started_at = coalesce(started_at, ?), updated_at = ?
 			WHERE id = ? AND kind = 'review' AND state = ?`,

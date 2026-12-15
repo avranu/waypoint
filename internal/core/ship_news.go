@@ -211,6 +211,12 @@ func (s *Service) roundShipWaiting(sessionID int64, r *roundRow) bool {
 	return s.shipWaits.reviewHeld(sessionID, waitKey(r.issueID, r.branch))
 }
 
+// cliShipWaiting reports whether a CLI-polled session is blocked in an open wp
+// ship review wait (AwaitShipNewsFor) for review's task or branch (WP-2418).
+func (s *Service) cliShipWaiting(x *AgentSession, r *roundRow) bool {
+	return cliPolledSession(x) && s.roundShipWaiting(x.ID, r)
+}
+
 // openShipWait registers a wait of the session on the task's round; the
 // returned func ends the call's hold, which lasts shipWaitLinger more.
 func (s *Service) openShipWait(session, task int64) func() {
@@ -465,7 +471,7 @@ func (s *Service) wakeShipWaitingStep(ctx context.Context, session, task int64, 
 	}
 	now := s.nowMS()
 	x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, session), now)
-	if err != nil || !cliPolledSession(x) {
+	if err != nil || !s.cliShipWaiting(x, r) {
 		return
 	}
 	if st.dueAt > now {
@@ -476,6 +482,8 @@ func (s *Service) wakeShipWaitingStep(ctx context.Context, session, task int64, 
 		}
 		st.dueAt = now
 	}
+	s.log.InfoContext(ctx, "autopilot: waking WaitPrompted step for ship wait", "step", st.id, "round", r.id, "session", session)
+	s.log.InfoContext(ctx, "autopilot: waking WaitPrompted step for ship wait", "step", st.id, "round", r.id, "session", session)
 	s.goBG(func() {
 		if err := s.advanceStep(context.WithoutCancel(ctx), st); err != nil {
 			if readFault(err) && !missingOrDenied(err) {

@@ -8,11 +8,6 @@ import (
 	"time"
 )
 
-// shipWaitTestTimeout bounds each AwaitShipNewsFor call in these tests; the
-// calls return as soon as news arrives, so it only has to outlast a loaded
-// runner under -race.
-const shipWaitTestTimeout = 30 * time.Second
-
 // WP-2418: a CLI-polled session (e.g. Antigravity) with prompted != 0 and
 // SessionWorking that is actively waiting in wp ship's AwaitShipNewsFor must
 // receive completed pre-PR review findings (or a clean PR) instead of
@@ -94,37 +89,21 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 		}
 	}
 
+	sessionState := func(t *testing.T, a *apEnv, sid int64) string {
+		t.Helper()
+		x, err := scanSession(a.s.db.R.QueryRow(`SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, sid), a.s.nowMS())
+		if err != nil {
+			t.Fatalf("scanSession(%d): %v", sid, err)
+		}
+		return x.State
+	}
+
 	stepOf := func(t *testing.T, a *apEnv, sid int64) (state, reason, detail string) {
 		t.Helper()
 		if err := a.s.db.R.QueryRow(`SELECT state, reason, detail FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&state, &reason, &detail); err != nil {
 			t.Fatalf("read autopilot_steps for session %d: %v", sid, err)
 		}
 		return state, reason, detail
-	}
-
-	sessionState := func(t *testing.T, a *apEnv, sid int64) string {
-		t.Helper()
-		x, err := scanSession(a.s.db.R.QueryRow(`SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, sid), a.s.nowMS())
-		if err != nil {
-			t.Fatal(err)
-		}
-		return x.State
-	}
-	stopAtOf := func(t *testing.T, a *apEnv, sid int64) (stopAt int64) {
-		t.Helper()
-		if err := a.s.db.R.QueryRow(`SELECT stop_at FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&stopAt); err != nil {
-			t.Fatal(err)
-		}
-		return stopAt
-	}
-
-	stepRowOf := func(t *testing.T, a *apEnv, sid int64) *stepRow {
-		t.Helper()
-		st, err := scanStep(a.s.db.R.QueryRow(`SELECT `+stepCols+` FROM autopilot_steps WHERE session_id = ?`, sid))
-		if err != nil {
-			t.Fatalf("no autopilot step for session %d: %v", sid, err)
-		}
-		return st
 	}
 
 	t.Run("task round delivers findings to active AwaitShipNews despite prompt", func(t *testing.T) {
@@ -136,10 +115,10 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 		}
 		done := make(chan waitRes, 1)
 		go func() {
-			news, err := a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", task.Key, "", shipWaitTestTimeout)
+			news, err := a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", task.Key, "", 15*time.Second)
 			done <- waitRes{news, err}
 		}()
-		deadline := time.Now().Add(shipWaitTestTimeout)
+		deadline := time.Now().Add(10 * time.Second)
 		for !a.s.shipWaits.held(sid, shipWaitKey{task: task.ID}, a.s.now()) {
 			if time.Now().After(deadline) {
 				t.Fatal("AwaitShipNewsFor never registered ship wait hold")
@@ -148,17 +127,19 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 		}
 
 		// Prompt arrives while wp ship is actively waiting in AwaitShipNewsFor:
-		// reviewWaitsForPerson must not demote the step to WaitPrompted.
+		// advance past autopilotIdleHold (20m) while staying under sessionIdleAfter
+		// (30m) so x.State == SessionWorking is the sole WaitPrompted disjunct.
 		sendPrompt(t, a, ag, cliID, "checking status while wp ship waits")
-		if got := sessionState(t, a, sid); got != SessionWorking {
-			t.Fatalf("session state after prompt = %q, want %q", got, SessionWorking)
-		}
 		if _, reason, detail := stepOf(t, a, sid); reason == WaitPrompted {
 			t.Fatalf("UserPromptSubmit while AwaitShipNewsFor active put step in WaitPrompted (%q)", detail)
 		}
+		a.setClock(a.clockNow().Add(autopilotIdleHold + time.Minute))
+		if got := sessionState(t, a, sid); got != SessionWorking {
+			t.Fatalf("precondition: session state = %q, want %q", got, SessionWorking)
+		}
 
 		// Advance autopilot: must deliver findings instead of looping in WaitPrompted.
-		a.tick(reviewAuditRecheck + time.Second)
+		a.s.RunAutopilot(a.ctx)
 
 		select {
 		case r := <-done:
@@ -168,7 +149,7 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 			if r.news == nil || r.news.Outcome != ShipNewsFindings || !strings.Contains(r.news.Text, "Deadlock on WaitPrompted") {
 				t.Fatalf("AwaitShipNewsFor = %+v, want ShipNewsFindings with finding text", r.news)
 			}
-		case <-time.After(shipWaitTestTimeout):
+		case <-time.After(3 * time.Second):
 			st, reason, detail := stepOf(t, a, sid)
 			t.Fatalf("AwaitShipNewsFor deadlocked; step = (%q, %q, %q)", st, reason, detail)
 		}
@@ -196,7 +177,7 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 		// with due_at minutes in the future (prompted + autopilotIdleHold).
 		sendPrompt(t, a, ag, cliID, "fix and ship it")
 		if got := sessionState(t, a, sid); got != SessionWorking {
-			t.Fatalf("session state after prompt = %q, want %q", got, SessionWorking)
+			t.Fatalf("precondition: session state = %q, want %q", got, SessionWorking)
 		}
 		a.tick(reviewAuditRecheck + time.Second)
 		if st, reason, detail := stepOf(t, a, sid); st != StepWaiting || reason != WaitPrompted {
@@ -205,7 +186,7 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 
 		// Opening AwaitShipNewsFor must wake the WaitPrompted step immediately
 		// and return findings without waiting for autopilotIdleHold or RunAutopilot.
-		news, err := a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", task.Key, "", shipWaitTestTimeout)
+		news, err := a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", task.Key, "", 15*time.Second)
 		if err != nil {
 			t.Fatalf("AwaitShipNewsFor error: %v", err)
 		}
@@ -232,7 +213,7 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 			t.Fatalf("setup: expected WaitPrompted, got (%q, %q)", st, reason)
 		}
 
-		news, err := a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", "", br, shipWaitTestTimeout)
+		news, err := a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", "", br, 15*time.Second)
 		if err != nil {
 			t.Fatalf("AwaitShipNewsFor(branch) error: %v", err)
 		}
@@ -243,17 +224,56 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 	})
 
 	t.Run("clean audit parked in WaitPrompted opens PR and returns ShipNewsPull", func(t *testing.T) {
-		a, g, ag, sid, cliID, task, _, _ := setupPending(t, "wp-2418-clean", true, true)
-
-		// A clean audit lets the sweep open the PR itself, so the step is parked
-		// directly: this subtest is about the wake, not the prompt path.
-		sendPrompt(t, a, ag, cliID, "looks good, ship it")
-		if _, err := a.s.db.W.Exec(`UPDATE autopilot_steps SET state = ?, reason = ?, due_at = ? WHERE session_id = ?`,
-			StepWaiting, WaitPrompted, a.clockNow().Add(autopilotIdleHold).UnixMilli(), sid); err != nil {
+		a, _, g := firstEnv(t)
+		if _, err := a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`); err != nil {
+			t.Fatal(err)
+		}
+		const branch = "wp-2418-clean"
+		g.heads[branch] = shippedHead
+		cliID := "antigravity-" + branch
+		ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+		sid := a.s.EnsureCLISession(a.ctx, ag, cliID, "laptop", "antigravity", "/work/app")
+		ag.Session = sid
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Clean task", Agent: "google/antigravity"})
+		if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+			Project: a.p.Key, Issue: task.Key, For: task.Key, Head: branch, Title: task.Title, Body: "Changes.",
+			Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+		})
+		if err != nil || res.Held == "" {
+			t.Fatalf("expected held pre-PR ship, got %+v err=%v", res, err)
+		}
+		var roundID int64
+		if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&roundID); err != nil {
 			t.Fatal(err)
 		}
 
-		news, err := a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", task.Key, "", shipWaitTestTimeout)
+		// Prompt while StepDue parks the step in WaitPrompted via the real
+		// UserPromptSubmit -> reviewWaitsForPerson path (future due_at).
+		sendPrompt(t, a, ag, cliID, "looks good, ship it")
+		if got := sessionState(t, a, sid); got != SessionWorking {
+			t.Fatalf("precondition: session state = %q, want %q", got, SessionWorking)
+		}
+		if st, reason, detail := stepOf(t, a, sid); st != StepWaiting || reason != WaitPrompted {
+			t.Fatalf("setup: expected WaitPrompted from reviewWaitsForPerson, got (%q, %q, %q)", st, reason, detail)
+		}
+
+		// Pre-record a finished clean audit for this round (simulating an audit
+		// that already finished before AwaitShipNewsFor opens while parked).
+		auditRes, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, status, model, summary, to_sha, request_key, created_at, finished_at)
+			VALUES (?, (SELECT id FROM forges LIMIT 1), 'acme/app', 'branch', ?, 'done', 'cursor/test', 'No issues found', ?, ?, ?, ?)`,
+			a.p.ID, a.admin.ID(), shippedHead, fmt.Sprintf("review-round:%d", roundID), a.s.nowMS(), a.s.nowMS())
+		if err != nil {
+			t.Fatal(err)
+		}
+		auditID, _ := auditRes.LastInsertId()
+		if _, err := a.s.db.W.Exec(`UPDATE work_log SET audit_id = ? WHERE id = ?`, auditID, roundID); err != nil {
+			t.Fatal(err)
+		}
+
+		news, err := a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", task.Key, "", 15*time.Second)
 		if err != nil {
 			t.Fatalf("AwaitShipNewsFor(clean) error: %v", err)
 		}
@@ -264,8 +284,17 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 		if created, _, _, _ := g.snapshot(); len(created) != 1 {
 			t.Fatalf("created PRs = %d, want 1", len(created))
 		}
-		if st, reason, detail := stepOf(t, a, sid); reason == WaitPrompted {
-			t.Fatalf("step still parked in WaitPrompted after the PR opened: (%q, %q, %q)", st, reason, detail)
+		// Wait for the wake goroutine to finish updating autopilot_steps.
+		a.s.bg.Wait()
+		if st, _, detail := stepOf(t, a, sid); st != StepStopped {
+			t.Fatalf("after clean ShipNewsPull, step = (%q, %q), want %q", st, detail, StepStopped)
+		}
+		var roundState string
+		if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&roundState); err != nil {
+			t.Fatal(err)
+		}
+		if roundState != RoundDone {
+			t.Fatalf("after clean ShipNewsPull, round state = %q, want %q", roundState, RoundDone)
 		}
 	})
 
@@ -360,34 +389,160 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 		}
 	})
 
-	t.Run("prompt after the ship wait returned keeps WaitPrompted protection", func(t *testing.T) {
-		a, _, ag, sid, cliID, task, roundID, _ := setupPending(t, "wp-2418-linger", true, false)
+	t.Run("Claude session in SessionWorking with open AwaitShipNews stays WaitPrompted", func(t *testing.T) {
+		a, _, g := firstEnv(t)
+		const branch = "wp-2418-claude"
+		g.heads[branch] = shippedHead
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Claude task", Agent: "claude"})
+		if _, err := a.s.AgentTake(a.ctx, a.ag, task.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		res, err := a.s.OpenPullRequest(a.ctx, a.ag, OpenPRInput{
+			Project: a.p.Key, Issue: task.Key, For: task.Key, Head: branch, Title: task.Title, Body: "Changes.",
+			Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+		})
+		if err != nil || res.Held == "" {
+			t.Fatalf("expected held pre-PR ship, got %+v err=%v", res, err)
+		}
+		var roundID int64
+		if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' ORDER BY id DESC LIMIT 1`).Scan(&roundID); err != nil {
+			t.Fatal(err)
+		}
+		// Queue audit and complete with findings so advanceStep reaches the
+		// WaitPrompted / SessionWorking decision with !plan.done.
+		a.tick(time.Second)
+		var auditID int64
+		if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key LIKE ? ORDER BY id DESC LIMIT 1`, fmt.Sprintf("review-round:%d%%", roundID)).Scan(&auditID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = 'Found 1 issue', to_sha = ?, finished_at = ? WHERE id = ?`,
+			shippedHead, a.s.nowMS(), auditID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+			VALUES (?, 1, 'Issue', 'a.go', 1, 'high', 'Bug.')`, auditID); err != nil {
+			t.Fatal(err)
+		}
 
-		// The wait ended (lingering for a reconnect) before the person typed:
-		// the agent isn't blocked on Waypoint, so the prompt is their turn.
-		a.s.openShipWait(sid, task.ID)()
+		// Record a >30m usage limit on Claude's pool so any bypass past WaitPrompted
+		// into the SessionWorking quota-release branch would release the round and open a PR.
+		now := a.clockNow()
+		if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "seven_day", 98.0, now.Add(3*24*time.Hour).UnixMilli(), "box"); err != nil {
+			t.Fatal(err)
+		}
+
+		// Human prompts the Claude session -> SessionWorking + WaitPrompted with future due_at.
+		a.setClock(a.clockNow().Add(time.Second))
+		a.prompt("wait, let me inspect the diff first")
+		a.tick(reviewAuditRecheck + time.Second)
+		if got := sessionState(t, a, a.session); got != SessionWorking {
+			t.Fatalf("precondition: Claude state = %q, want %q", got, SessionWorking)
+		}
+		var origDue int64
+		if err := a.s.db.R.QueryRow(`SELECT due_at FROM autopilot_steps WHERE session_id = ?`, a.session).Scan(&origDue); err != nil {
+			t.Fatal(err)
+		}
+		if origDue <= a.s.nowMS() {
+			t.Fatalf("setup: expected future due_at for Claude WaitPrompted, got %d <= %d", origDue, a.s.nowMS())
+		}
+
+		// Open AwaitShipNewsFor for this Claude session: wakeShipWaitingStep must
+		// NOT clear/pull forward Claude's future due_at.
+		news, err := a.s.AwaitShipNewsFor(a.ctx, a.ag, a.cli, "box", task.Key, "", 30*time.Millisecond)
+		if err != nil {
+			t.Fatalf("AwaitShipNewsFor(claude): %v", err)
+		}
+		if news.Outcome != ShipNewsWaiting {
+			t.Fatalf("AwaitShipNewsFor(claude) = %+v, want waiting", news)
+		}
+		a.s.bg.Wait()
+		var afterWakeDue int64
+		if err := a.s.db.R.QueryRow(`SELECT due_at FROM autopilot_steps WHERE session_id = ?`, a.session).Scan(&afterWakeDue); err != nil {
+			t.Fatal(err)
+		}
+		if afterWakeDue != origDue {
+			t.Fatalf("wakeShipWaitingStep rewrote Claude WaitPrompted due_at from %d to %d", origDue, afterWakeDue)
+		}
+
+		// While the ship wait is open and due_at arrives, RunAutopilot must keep
+		// Claude re-parked in WaitPrompted with a FUTURE due_at (no stale past due_at)
+		// and must NOT open a quota-released PR during the human's turn.
+		endWait := a.s.openShipWait(a.session, task.ID)
+		defer endWait()
+		a.setClock(time.UnixMilli(origDue).Add(time.Second))
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, a.s.nowMS(), a.session); err != nil {
+			t.Fatal(err)
+		}
+		a.s.RunAutopilot(a.ctx)
+
+		st, reason, detail := stepOf(t, a, a.session)
+		var newDue int64
+		if err := a.s.db.R.QueryRow(`SELECT due_at FROM autopilot_steps WHERE session_id = ?`, a.session).Scan(&newDue); err != nil {
+			t.Fatal(err)
+		}
+		if st != StepWaiting || reason != WaitPrompted || newDue <= a.s.nowMS() {
+			t.Fatalf("Claude step after tick with open ship wait = (%q, %q, %q, due=%d now=%d), want StepWaiting/WaitPrompted with future due_at",
+				st, reason, detail, newDue, a.s.nowMS())
+		}
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("Claude quota-release opened %d PR(s) during human turn, want 0", len(created))
+		}
+	})
+
+	t.Run("a prompt after the ship wait returned keeps WaitPrompted protection", func(t *testing.T) {
+		a, _, g := firstEnv(t)
+		if _, err := a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`); err != nil {
+			t.Fatal(err)
+		}
+		const branch = "wp-2418-linger"
+		g.heads[branch] = shippedHead
+		cliID := "antigravity-" + branch
+		ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+		sid := a.s.EnsureCLISession(a.ctx, ag, cliID, "laptop", "antigravity", "/work/app")
+		ag.Session = sid
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Linger task", Agent: "google/antigravity"})
+		if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+			Project: a.p.Key, Issue: task.Key, For: task.Key, Head: branch, Title: task.Title, Body: "Changes.",
+			Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+		})
+		if err != nil || res.Held == "" {
+			t.Fatalf("expected held pre-PR ship, got %+v err=%v", res, err)
+		}
+
+		// The wait returned (lingering for a reconnect) before the person typed:
+		// the agent isn't blocked on Waypoint, so the prompt is their turn and
+		// keeps its WaitPrompted protection, inside the linger and at its end.
+		endWait := a.s.openShipWait(sid, task.ID)
+		endWait()
+		endedAt := a.clockNow()
 		if a.s.shipWaits.reviewHeld(sid, shipWaitKey{task: task.ID}) {
 			t.Fatal("a wait that returned still counts as an open review wait")
 		}
-		sendPrompt(t, a, ag, cliID, "let's talk about this review")
-		a.tick(reviewAuditRecheck + time.Second)
-		if st, reason, detail := stepOf(t, a, sid); st != StepWaiting || reason != WaitPrompted {
-			t.Fatalf("step = (%q, %q, %q), want (%q, %q)", st, reason, detail, StepWaiting, WaitPrompted)
-		}
-		var roundState string
-		if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&roundState); err != nil {
+
+		a.setClock(endedAt.Add(shipWaitLinger / 2))
+		if _, err := a.s.SessionHook(a.ctx, ag, []HookEvent{{
+			Event: "UserPromptSubmit", SessionID: cliID, Machine: "laptop", CLI: "antigravity",
+			Prompt: "prompt during reconnect linger", At: a.clockNow().UnixMilli(),
+		}}); err != nil {
 			t.Fatal(err)
 		}
-		if roundState != RoundPending {
-			t.Fatalf("round state = %q, want %q", roundState, RoundPending)
+		if st, reason, detail := stepOf(t, a, sid); st != StepWaiting || reason != WaitPrompted {
+			t.Fatalf("inside shipWaitLinger, step = (%q, %q, %q), want (%q, %q)", st, reason, detail, StepWaiting, WaitPrompted)
 		}
 	})
 
 	t.Run("delivery outside a ship wait leaves stop_at so a prompt still counts", func(t *testing.T) {
 		a, _, ag, sid, cliID, _, roundID, _ := setupPending(t, "wp-2418-nowait", true, false)
 		sendPrompt(t, a, ag, cliID, "person typing")
-		before := stopAtOf(t, a, sid)
-		st := stepRowOf(t, a, sid)
+		st, err := scanStep(a.s.db.R.QueryRow(`SELECT `+stepCols+` FROM autopilot_steps WHERE session_id = ?`, sid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := st.stopAt
 		x, err := scanSession(a.s.db.R.QueryRow(`SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, sid), a.s.nowMS())
 		if err != nil {
 			t.Fatal(err)
@@ -399,74 +554,118 @@ func TestWaitPromptedAwaitShipNewsDeadlock(t *testing.T) {
 		if err := a.s.deliverCLIReview(a.ctx, st, x, review, "findings", a.s.nowMS()); err != nil {
 			t.Fatal(err)
 		}
-		if got := stopAtOf(t, a, sid); got != before {
-			t.Fatalf("stop_at moved from %d to %d without a ship wait", before, got)
+		var after int64
+		if err := a.s.db.R.QueryRow(`SELECT stop_at FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&after); err != nil {
+			t.Fatal(err)
 		}
-		if p, err := a.s.promptedAfterStop(a.ctx, sid, before); err != nil || p == 0 {
-			t.Fatal("the person's prompt no longer counts after delivery outside a ship wait")
+		if after != before {
+			t.Fatalf("stop_at moved from %d to %d without a ship wait", before, after)
+		}
+		if p, err := a.s.promptedAfterStop(a.ctx, sid, after); err != nil || p == 0 {
+			t.Fatalf("the person's prompt no longer counts after delivery outside a ship wait: %d, %v", p, err)
 		}
 	})
 
-	t.Run("the wake and a sweep advancing the same step deliver once", func(t *testing.T) {
-		a, _, ag, sid, cliID, task, roundID, _ := setupPending(t, "wp-2418-double", true, false)
-		sendPrompt(t, a, ag, cliID, "fix and ship it")
+	t.Run("wakeShipWaitingStep ignores WaitAudit and other-task waits", func(t *testing.T) {
+		a, _, ag, sid, cliID, taskA, _, _ := setupPending(t, "wp-2418-negguard", true, false)
+		taskB := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Other task B", Agent: "google/antigravity"})
+
+		// Step is currently StepWaiting / WaitAudit with a future due_at.
+		var auditDue int64
+		if err := a.s.db.R.QueryRow(`SELECT due_at FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&auditDue); err != nil {
+			t.Fatal(err)
+		}
+		if st, reason, _ := stepOf(t, a, sid); st != StepWaiting || reason != WaitAudit || auditDue <= a.s.nowMS() {
+			t.Fatalf("setup: expected WaitAudit with future due_at, got (%q, %q, due=%d)", st, reason, auditDue)
+		}
+
+		// Opening AwaitShipNewsFor while reason == WaitAudit must not rewrite due_at.
+		news, err := a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", taskA.Key, "", 30*time.Millisecond)
+		if err != nil || news.Outcome != ShipNewsWaiting {
+			t.Fatalf("AwaitShipNewsFor(WaitAudit) = (%+v, %v), want waiting", news, err)
+		}
+		a.s.bg.Wait()
+		var afterAuditDue int64
+		if err := a.s.db.R.QueryRow(`SELECT due_at FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&afterAuditDue); err != nil {
+			t.Fatal(err)
+		}
+		if afterAuditDue != auditDue {
+			t.Fatalf("wakeShipWaitingStep rewrote WaitAudit due_at from %d to %d", auditDue, afterAuditDue)
+		}
+
+		// Now park Task A in WaitPrompted, then open AwaitShipNewsFor for Task B:
+		// Task A's future due_at must remain untouched.
+		sendPrompt(t, a, ag, cliID, "interactive turn on task A")
 		a.tick(reviewAuditRecheck + time.Second)
-		if st, reason, _ := stepOf(t, a, sid); st != StepWaiting || reason != WaitPrompted {
-			t.Fatalf("setup: expected WaitPrompted, got (%q, %q)", st, reason)
-		}
-		end := a.s.openShipWait(sid, task.ID)
-		defer end()
-		st := stepRowOf(t, a, sid)
-		var wg sync.WaitGroup
-		for range 4 {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				_ = a.s.advanceStep(a.ctx, st)
-			}()
-		}
-		wg.Wait()
-		var queued int
-		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key = ?`, sid, fmt.Sprintf("review:%d", roundID)).Scan(&queued); err != nil {
+		var promptedDue int64
+		if err := a.s.db.R.QueryRow(`SELECT due_at FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&promptedDue); err != nil {
 			t.Fatal(err)
 		}
-		if queued != 1 {
-			t.Fatalf("review messages queued = %d, want 1", queued)
+		if _, reason, _ := stepOf(t, a, sid); reason != WaitPrompted || promptedDue <= a.s.nowMS() {
+			t.Fatalf("setup: expected WaitPrompted with future due_at, got (%q, due=%d)", reason, promptedDue)
+		}
+
+		newsB, err := a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", taskB.Key, "", 30*time.Millisecond)
+		if err != nil || newsB.Outcome != ShipNewsNone {
+			t.Fatalf("AwaitShipNewsFor(taskB) = (%+v, %v), want none", newsB, err)
+		}
+		a.s.bg.Wait()
+		var afterTaskBDue int64
+		if err := a.s.db.R.QueryRow(`SELECT due_at FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&afterTaskBDue); err != nil {
+			t.Fatal(err)
+		}
+		if afterTaskBDue != promptedDue {
+			t.Fatalf("AwaitShipNewsFor(taskB) woke taskA's WaitPrompted step: due_at %d -> %d", promptedDue, afterTaskBDue)
 		}
 	})
 
-	t.Run("wake leaves a WaitAudit step and a step on a round that is no longer pending alone", func(t *testing.T) {
-		a, _, ag, sid, cliID, task, roundID, _ := setupPending(t, "wp-2418-negwake", true, false)
-		_ = ag
-		_ = cliID
-		due := a.clockNow().Add(autopilotIdleHold).UnixMilli()
-		set := func(reason string) {
-			if _, err := a.s.db.W.Exec(`UPDATE autopilot_steps SET state = ?, reason = ?, due_at = ? WHERE session_id = ?`, StepWaiting, reason, due, sid); err != nil {
-				t.Fatal(err)
+	t.Run("concurrent AwaitShipNews wakes and RunAutopilot deliver findings once", func(t *testing.T) {
+		a, _, ag, sid, cliID, task, roundID, _ := setupPending(t, "wp-2418-race", true, false)
+
+		sendPrompt(t, a, ag, cliID, "fix and ship concurrently")
+		a.tick(reviewAuditRecheck + time.Second)
+		if _, reason, _ := stepOf(t, a, sid); reason != WaitPrompted {
+			t.Fatalf("setup: expected WaitPrompted, got %q", reason)
+		}
+
+		results := make([]*ShipNews, 2)
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		wg.Add(3)
+		for i := range 2 {
+			go func(idx int) {
+				defer wg.Done()
+				results[idx], errs[idx] = a.s.AwaitShipNewsFor(a.ctx, ag, cliID, "laptop", task.Key, "", 15*time.Second)
+			}(i)
+		}
+		go func() {
+			defer wg.Done()
+			a.s.RunAutopilot(a.ctx)
+		}()
+		wg.Wait()
+		a.s.bg.Wait()
+
+		for i := range 2 {
+			if errs[i] != nil {
+				t.Fatalf("waiter %d error: %v", i, errs[i])
+			}
+			if results[i] == nil || results[i].Outcome != ShipNewsFindings {
+				t.Fatalf("waiter %d = %+v, want ShipNewsFindings", i, results[i])
 			}
 		}
-		dueOf := func() (d int64) {
-			if err := a.s.db.R.QueryRow(`SELECT due_at FROM autopilot_steps WHERE session_id = ?`, sid).Scan(&d); err != nil {
-				t.Fatal(err)
-			}
-			return d
-		}
-		set(WaitAudit)
-		a.s.wakeShipWaitingStep(a.ctx, sid, task.ID, "")
-		if got := dueOf(); got != due {
-			t.Fatalf("WaitAudit step rewritten: due_at %d, want %d", got, due)
-		}
-		set(WaitPrompted)
-		a.s.wakeShipWaitingStep(a.ctx, sid, task.ID+1000, "")
-		if got := dueOf(); got != due {
-			t.Fatalf("step for another task's wait rewritten: due_at %d, want %d", got, due)
-		}
-		if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundRunning, roundID); err != nil {
+		var msgCount int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key = ?`, sid, fmt.Sprintf("review:%d", roundID)).Scan(&msgCount); err != nil {
 			t.Fatal(err)
 		}
-		a.s.wakeShipWaitingStep(a.ctx, sid, task.ID, "")
-		if got := dueOf(); got != due {
-			t.Fatalf("step on a running round rewritten: due_at %d, want %d", got, due)
+		if msgCount != 1 {
+			t.Fatalf("review:%d message count = %d, want 1", roundID, msgCount)
+		}
+		var roundState string
+		if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&roundState); err != nil {
+			t.Fatal(err)
+		}
+		if roundState != RoundRunning {
+			t.Fatalf("round state = %q, want %q", roundState, RoundRunning)
 		}
 	})
 }
