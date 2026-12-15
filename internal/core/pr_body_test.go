@@ -65,6 +65,17 @@ func TestPRBodies(t *testing.T) {
 		t.Fatalf("default PRBodies report = %+v, %v; want mode %q", r, err, PRBodyTemplate)
 	}
 
+	if len(g.bodyEdits) != 0 {
+		t.Fatalf("default template mode published: %v", g.bodyEdits)
+	}
+	// A stored value that is no mode (a hand edit) reads as the default, not as shadow or model.
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO server_settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, prBodyModeKey, "Shadow"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.s.prBodyMode(e.ctx); got != PRBodyTemplate {
+		t.Fatalf("an invalid stored mode reads as %q, want %q", got, PRBodyTemplate)
+	}
+
 	if err := e.s.SetPRBodyMode(e.ctx, e.admin, PRBodyShadow); err != nil {
 		t.Fatal(err)
 	}

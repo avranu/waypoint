@@ -7,7 +7,7 @@ import (
 )
 
 // WP-2455 (Change 1): when a head is already reviewed and opts.Force is false,
-// reviewPR skips immediately before running syncFindings/gateThreads/verifyFindings,
+// reviewPR skips before running verifyFindings (thread sync still runs),
 // so stale open findings on an already-reviewed head never trigger redundant
 // fix_check LLM calls. A force review (@waypoint full review) still runs verifyFindings.
 func TestAlreadyReviewedSkipsBeforeVerifyFindings(t *testing.T) {
@@ -106,6 +106,7 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 			diff     string
 			wantSev  string
 			wantRule string
+			verified bool // the verifier reads the finding (a stub is a line regex's guess)
 		}{
 			{
 				name:    "focused_test",
@@ -135,6 +136,7 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 					" }\n",
 				wantSev:  "high",
 				wantRule: "stub",
+				verified: true,
 			},
 			{
 				name:    "silent_error_swallow",
@@ -174,17 +176,22 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 				re.fg.mu.Unlock()
 				re.llm.answers[museModel] = `{"findings":[]}`
 				re.llm.answers[mimoModel] = `{"verdicts":[{"n":1,"verdict":"drop","reason":"no","line":0,"severity":"","claim":""}]}`
+				wantVerify := VerifyTrusted
+				if tc.verified {
+					re.llm.answers[mimoModel] = `{"verdicts":[{"n":1,"verdict":"keep","reason":"yes","line":0,"severity":"","claim":""}]}`
+					wantVerify = VerifyKept
+				}
 
 				run := re.review(t)
 				if len(run.Findings) != 1 {
 					t.Fatalf("findings = %+v, want 1 deterministic finding", run.Findings)
 				}
 				f := run.Findings[0]
-				if f.Model != "deterministic" || f.Verify != VerifyTrusted || f.Severity != tc.wantSev || !strings.Contains(f.VerifyReason, tc.wantRule) {
+				if f.Model != "deterministic" || f.Verify != wantVerify || f.Severity != tc.wantSev || (!tc.verified && !strings.Contains(f.VerifyReason, tc.wantRule)) {
 					t.Fatalf("unexpected finding: %+v", f)
 				}
-				if slices.Contains(re.llm.calls, mimoModel) {
-					t.Errorf("verifier model %s was called for deterministic finding: %v", mimoModel, re.llm.calls)
+				if called := slices.Contains(re.llm.calls, mimoModel); called != tc.verified {
+					t.Errorf("verifier model %s called = %v, want %v: %v", mimoModel, called, tc.verified, re.llm.calls)
 				}
 				if len(re.fg.lines) == 0 || len(re.fg.lines[0]) != 1 {
 					t.Fatalf("expected deterministic finding to be posted inline, got lines=%+v", re.fg.lines)
@@ -236,7 +243,7 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 		re.fg.mu.Lock()
 		re.fg.files["app/login.go"] = "package app\nfunc Login() {\n\tif err != nil {}\n}\n"
 		re.fg.mu.Unlock()
-		re.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":3,"severity":"critical","claim":"Swallowing auth verification error grants unauthenticated admin access","suggestion":"","evidence":"if err != nil {}"}]}`
+		re.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":3,"severity":"critical","claim":"Empty error check swallows the error, so a failed auth check grants unauthenticated admin access","suggestion":"","evidence":"if err != nil {}"}]}`
 		re.llm.answers[mimoModel] = `{"verdicts":[{"n":1,"verdict":"keep","reason":"verified","line":0,"severity":"","claim":""}]}`
 
 		run := re.review(t)
@@ -300,6 +307,46 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 		run := re.review(t)
 		if len(run.Findings) != 0 {
 			t.Fatalf("expected 0 findings when stub is only in vendor/, got %+v", run.Findings)
+		}
+	})
+}
+
+// WP-2455: mergeDeterministicHygiene drops only an LLM finding about the same
+// problem, in the same file.
+func TestMergeDeterministicHygiene(t *testing.T) {
+	det := Finding{File: "a.go", Line: 3, Severity: "medium", Claim: "Silent error swallow: empty error check at a.go:3", Model: "deterministic", Verify: VerifyTrusted}
+	t.Run("an unrelated LLM finding on the same line is kept", func(t *testing.T) {
+		llm := Finding{File: "a.go", Line: 3, Severity: "medium", Claim: "user input reaches a SQL query unescaped"}
+		got, sup := mergeDeterministicHygiene([]Finding{llm}, []Finding{det})
+		if len(got) != 2 || len(sup) != 0 {
+			t.Fatalf("merged = %+v, superseded = %+v; want both findings", got, sup)
+		}
+	})
+	t.Run("a duplicate of equal or lower severity is dropped", func(t *testing.T) {
+		llm := Finding{File: "a.go", Line: 3, Severity: "low", Claim: "empty error check swallows the error"}
+		got, sup := mergeDeterministicHygiene([]Finding{llm}, []Finding{det})
+		if len(got) != 1 || got[0].Model != "deterministic" || len(sup) != 0 {
+			t.Fatalf("merged = %+v, superseded = %+v; want only the deterministic one", got, sup)
+		}
+	})
+	t.Run("a stricter duplicate supersedes, and is restored if verification drops it", func(t *testing.T) {
+		llm := Finding{File: "a.go", Line: 3, Severity: "critical", Claim: "empty error check swallows an auth error"}
+		got, sup := mergeDeterministicHygiene([]Finding{llm}, []Finding{det})
+		if len(got) != 1 || got[0].Model == "deterministic" || len(sup) != 1 {
+			t.Fatalf("merged = %+v, superseded = %+v; want the LLM finding, det superseded", got, sup)
+		}
+		if back := restoreSuperseded(got, sup); len(back) != 1 {
+			t.Errorf("restore with the LLM finding kept = %+v, want it as is", back)
+		}
+		if back := restoreSuperseded(nil, sup); len(back) != 1 || back[0].Model != "deterministic" {
+			t.Errorf("restore after the LLM finding was dropped = %+v, want the deterministic one back", back)
+		}
+	})
+	t.Run("another file's finding on the same line is not a duplicate", func(t *testing.T) {
+		llm := Finding{File: "b.go", Line: 3, Severity: "low", Claim: "empty error check swallows the error"}
+		got, _ := mergeDeterministicHygiene([]Finding{llm}, []Finding{det})
+		if len(got) != 2 {
+			t.Fatalf("merged = %+v, want both", got)
 		}
 	})
 }

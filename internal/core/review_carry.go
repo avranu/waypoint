@@ -174,13 +174,18 @@ func (s *Service) isRenumberCommit(ctx context.Context, prID int64, sha string) 
 	return isRenumberCommitTx(ctx, s.db.R, prID, sha)
 }
 
+// baseRetargeted reports a pull request moved to another base branch. An empty
+// BaseRef means the forge didn't say, which is not a retarget.
+func baseRetargeted(was, now string) bool { return was != "" && now != "" && was != now }
+
 // carryDecision says whether the push from old's head to fp's changed no
 // reviewable substance, so the earlier reviews and audits still hold:
 //   - a clean base merge (WP-1808): two parents whose first is old.HeadSHA,
 //     the pull request still targets the same BaseRef, every applicable review
 //     rule finished on old.HeadSHA, and udiff.ChangeHash matches; OR
-//   - a single-parent rebase (WP-2455): one parent (not a Waypoint renumber
-//     commit), the pull request still targets the same BaseRef, every
+//   - a single-parent rebase or amend (WP-2455): one parent that isn't
+//     old.HeadSHA (a plain commit on the old head is new work, and a Waypoint
+//     renumber commit is handled below), the pull request still targets the same BaseRef, every
 //     applicable review rule finished on old.HeadSHA, and udiff.ChangeHash
 //     matches; OR
 //   - a Waypoint merge-queue renumber commit (WP-2088): one parent equal to
@@ -200,7 +205,7 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 	if !ok || !ok2 || old == nil || old.HeadSHA == "" || fp.HeadSHA == "" || old.HeadSHA == fp.HeadSHA {
 		return nil
 	}
-	if old.BaseRef != "" && fp.BaseRef != "" && old.BaseRef != fp.BaseRef {
+	if baseRetargeted(old.BaseRef, fp.BaseRef) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -211,7 +216,10 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 	}
 	isMerge := len(ps) == 2 && sameSHA(ps[0], old.HeadSHA)
 	isRenumber := len(ps) == 1 && sameSHA(ps[0], old.HeadSHA) && s.isRenumberCommit(ctx, old.ID, fp.HeadSHA)
-	isRebase := len(ps) == 1 && !isRenumber
+	// A rebase or amend rewrites the head onto a parent that isn't the old head.
+	// A plain follow-up commit on the old head (parent == old.HeadSHA, not a
+	// renumber) is new work, so it is never a carry.
+	isRebase := len(ps) == 1 && !sameSHA(ps[0], old.HeadSHA)
 	if !isMerge && !isRenumber && !isRebase {
 		return nil
 	}
@@ -281,7 +289,7 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 	// The diff is read by pull request, not by commit: the forge must have the
 	// pull request at the new head before the read too, or the diff may be the
 	// old head's, which hashes like the reviewed one.
-	if cur, err := cl.GetPR(ctx, f, repo, fp.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, fp.HeadSHA) || (cur.BaseRef != "" && old.BaseRef != "" && cur.BaseRef != old.BaseRef) {
+	if cur, err := cl.GetPR(ctx, f, repo, fp.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, fp.HeadSHA) || baseRetargeted(old.BaseRef, cur.BaseRef) {
 		return nil
 	}
 	diff, err := cl.PRDiff(ctx, f, repo, fp)
@@ -289,7 +297,7 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 		s.log.InfoContext(ctx, "no carry: the diff couldn't be read", "pr", old.ID, "head", short(fp.HeadSHA), "err", err)
 		return nil
 	}
-	if cur, err := cl.GetPR(ctx, f, repo, fp.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, fp.HeadSHA) || (cur.BaseRef != "" && old.BaseRef != "" && cur.BaseRef != old.BaseRef) {
+	if cur, err := cl.GetPR(ctx, f, repo, fp.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, fp.HeadSHA) || baseRetargeted(old.BaseRef, cur.BaseRef) {
 		return nil
 	}
 	gotHash := udiff.ChangeHash(diff)

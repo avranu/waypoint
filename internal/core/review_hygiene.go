@@ -19,7 +19,8 @@ var hygieneRuleSeverity = map[string]string{
 
 // hygieneFindings runs the deterministic diff-hygiene scanner over the
 // reviewable diff files (already filtered by noisePaths and opts.SkipFiles)
-// and converts the high-signal defect rules into VerifyTrusted Findings.
+// and converts the high-signal defect rules into Findings: VerifyTrusted for
+// the ones whose match is exact, left for the verifier for "stub".
 func hygieneFindings(files []fileDiff) []Finding {
 	if len(files) == 0 {
 		return nil
@@ -31,7 +32,10 @@ func hygieneFindings(files []fileDiff) []Finding {
 			b.WriteByte('\n')
 		}
 	}
-	raw := pipeline.ScanDiffHygiene(b.String())
+	raw := pipeline.ScanDiffHygieneRules(b.String(), func(rule string) bool {
+		_, ok := hygieneRuleSeverity[rule]
+		return ok
+	})
 	if len(raw) == 0 {
 		return nil
 	}
@@ -45,6 +49,13 @@ func hygieneFindings(files []fileDiff) []Finding {
 		if fd, ok := resolvePath(f.Path, files); ok {
 			evidence = strings.TrimSpace(fd.lines[f.Line])
 		}
+		verify := VerifyTrusted
+		if f.Rule == "stub" {
+			// The stub rule is a line regex that can't tell a deliberate
+			// unreachable-branch panic or a fixture string from a placeholder:
+			// the verifier reads the code before it posts.
+			verify = ""
+		}
 		out = append(out, Finding{
 			File:         f.Path,
 			Line:         f.Line,
@@ -54,7 +65,7 @@ func hygieneFindings(files []fileDiff) []Finding {
 			Model:        "deterministic",
 			Models:       []string{"deterministic"},
 			Agreed:       1,
-			Verify:       VerifyTrusted,
+			Verify:       verify,
 			VerifyReason: "deterministic diff hygiene (" + f.Rule + ")",
 		})
 	}
@@ -71,23 +82,25 @@ func sameFindingFile(a, b string) bool {
 }
 
 // mergeDeterministicHygiene merges deterministic diff-hygiene findings into the
-// LLM findings, dropping any equal-or-lower-severity LLM finding that targets
-// the same file and line (or matches sameProblem) and keeping the VerifyTrusted
-// deterministic finding so verifyNewIn does not spend a verifier LLM call on it.
-// If an LLM finding on that line has strictly higher severity (e.g. a critical
-// security flaw on an empty error check), the LLM finding is preserved instead
-// of being downgraded by the lower-severity deterministic finding (WP-2455).
-func mergeDeterministicHygiene(llmFound, detFound []Finding) []Finding {
+// LLM findings. An LLM finding that describes the same problem as a
+// deterministic one in the same file (sameProblem: nearby line and an
+// overlapping claim) is a duplicate: when it is equal or lower in severity it
+// is dropped, and the VerifyTrusted deterministic finding stays so verifyNewIn
+// spends no verifier call on it. When the LLM finding is strictly higher in
+// severity (e.g. a critical security flaw on an empty error check) it is kept
+// instead, and the deterministic finding is returned as superseded so the
+// caller can restore it should verification drop the LLM one. An LLM finding on
+// the same line about something else is never touched (WP-2455).
+func mergeDeterministicHygiene(llmFound, detFound []Finding) (merged, superseded []Finding) {
 	if len(detFound) == 0 {
-		return llmFound
+		return llmFound, nil
 	}
 	supersededDet := make([]bool, len(detFound))
 	out := make([]Finding, 0, len(llmFound)+len(detFound))
 	for _, lf := range llmFound {
 		dropLLM := false
 		for i, df := range detFound {
-			sameLine := df.Line > 0 && lf.Line == df.Line
-			if !sameFindingFile(lf.File, df.File) || (!sameLine && !sameProblem(lf, df)) {
+			if !sameFindingFile(lf.File, df.File) || !sameProblem(lf, df) {
 				continue
 			}
 			if severityRank(lf.Severity) < severityRank(df.Severity) {
@@ -101,9 +114,30 @@ func mergeDeterministicHygiene(llmFound, detFound []Finding) []Finding {
 		}
 	}
 	for i, df := range detFound {
-		if !supersededDet[i] {
+		if supersededDet[i] {
+			superseded = append(superseded, df)
+		} else {
 			out = append(out, df)
 		}
 	}
-	return out
+	return out, superseded
+}
+
+// restoreSuperseded puts back each superseded deterministic finding that no
+// finding left in found covers any more (verification dropped the stricter LLM
+// finding that had replaced it).
+func restoreSuperseded(found, superseded []Finding) []Finding {
+	for _, df := range superseded {
+		covered := false
+		for _, f := range found {
+			if sameFindingFile(f.File, df.File) && sameProblem(f, df) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			found = append(found, df)
+		}
+	}
+	return found
 }
