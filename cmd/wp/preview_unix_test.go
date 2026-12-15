@@ -244,7 +244,13 @@ func TestStopPreviewServerEscalatesToSIGKILL(t *testing.T) {
 	})
 
 	st := &previewState{PID: cmd.Process.Pid}
-	stopPreviewServer(dir, st)
+	killed := stopPreviewServer(dir, st)
+	if len(killed) != 1 || !strings.Contains(killed[0], "keeper") {
+		t.Errorf("stopPreviewServer said it killed %q; want the keeper", killed)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "server.log")); !strings.Contains(string(b), "didn't stop on SIGTERM; killed") { // #nosec G304 -- test file
+		t.Errorf("server.log doesn't note the kill:\n%s", b)
+	}
 	if st.PID != 0 {
 		t.Errorf("st.PID = %d after stopPreviewServer; want 0", st.PID)
 	}

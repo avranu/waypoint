@@ -423,7 +423,13 @@ func waitHealthy(base string, within time.Duration) error {
 // stopPreviewServer ends the keeper (which ends the server) and waits for
 // the server to go; the database stays. A pid is signalled only while it
 // is still the preview's own process, so one since reused is left alone.
-func stopPreviewServer(dir string, st *previewState) {
+// It says which of them it had to KILL, and notes that in server.log.
+func stopPreviewServer(dir string, st *previewState) (killed []string) {
+	defer func() {
+		if len(killed) > 0 {
+			previewLogf(dir, "wp preview: %s didn't stop on SIGTERM; killed", strings.Join(killed, " and "))
+		}
+	}()
 	if st.PID > 0 && previewProc(st.PID, dir, st) {
 		if p, err := os.FindProcess(st.PID); err == nil {
 			if p.Signal(syscall.SIGTERM) != nil {
@@ -434,19 +440,31 @@ func stopPreviewServer(dir string, st *previewState) {
 			time.Sleep(previewStopPollInterval)
 		}
 		if previewProc(st.PID, dir, st) {
-			if p, err := os.FindProcess(st.PID); err == nil {
-				_ = p.Kill()
+			if p, err := os.FindProcess(st.PID); err == nil && p.Kill() == nil {
+				killed = append(killed, fmt.Sprintf("the keeper (pid %d)", st.PID))
 			}
 		}
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "server.pid")); err == nil { // #nosec G304 -- our own pid file
 		if pid, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && pid > 0 && previewProc(pid, dir, st) {
-			if p, err := os.FindProcess(pid); err == nil {
-				_ = p.Kill()
+			if p, err := os.FindProcess(pid); err == nil && p.Kill() == nil {
+				killed = append(killed, fmt.Sprintf("the server (pid %d)", pid))
 			}
 		}
 	}
 	st.PID = 0
+	return killed
+}
+
+// previewLogf adds a line to the preview's server.log, where wp preview
+// shows the end of it when a start fails.
+func previewLogf(dir, format string, a ...any) {
+	f, err := os.OpenFile(filepath.Join(dir, "server.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) // #nosec G304 -- our own log
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	_, _ = fmt.Fprintf(f, "%s "+format+"\n", append([]any{time.Now().Format(time.RFC3339)}, a...)...)
 }
 
 // previewProc says whether pid is one of dir's preview processes: its
@@ -632,7 +650,9 @@ func cmdPreviewStop(c *cli, args []string) error {
 		c.println("No preview of this checkout to stop.")
 		return nil
 	}
-	stopPreviewServer(dir, st)
+	if killed := stopPreviewServer(dir, st); len(killed) > 0 {
+		c.println("Killed " + strings.Join(killed, " and ") + ": it didn't stop when asked.")
+	}
 	if err := os.RemoveAll(dir); err != nil {
 		return err
 	}

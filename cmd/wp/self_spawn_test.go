@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -174,10 +175,9 @@ func TestSelfRunsRefuseTestBinary(t *testing.T) {
 	}
 }
 
-// WP-2413 (audit 4598.8): isTestBinary also catches a renamed test binary
-// (e.g. `go test -c -o /tmp/custom-runner`) via the runningTests + EvalSymlinks
-// check, even when the invoked path has no ".test" suffix or "go-build" segment.
-func TestIsTestBinaryCatchesRenamedSelf(t *testing.T) {
+// WP-2413: a renamed test binary (go test -c -o /tmp/runner) is refused as
+// well, though its path has neither ".test" nor "go-build" in it.
+func TestSelfRunRefusesRenamedTestBinary(t *testing.T) {
 	cur, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -186,14 +186,16 @@ func TestIsTestBinaryCatchesRenamedSelf(t *testing.T) {
 	if err := os.Symlink(cur, link); err != nil {
 		t.Fatal(err)
 	}
-	if !isTestBinary(link) {
-		t.Errorf("isTestBinary(%q) = false while runningTests=true; want true", link)
+	// Were it started after all, it runs wp's main, not the test suite again.
+	t.Setenv("WP_TEST_MAIN", "1")
+	old := selfExe
+	selfExe = func() (string, error) { return link, nil }
+	t.Cleanup(func() { selfExe = old })
+	if exe, err := selfToRun(); err == nil {
+		t.Errorf("selfToRun() = %q, a renamed test binary; want an error", exe)
 	}
-	prev := runningTests
-	runningTests = false
-	t.Cleanup(func() { runningTests = prev })
-	if isTestBinary(link) {
-		t.Errorf("isTestBinary(%q) = true while runningTests=false; want false", link)
+	if err := startDetached(exec.Command(link, "version")); err == nil { // #nosec G204 -- this test binary
+		t.Errorf("startDetached started a renamed test binary")
 	}
 }
 
