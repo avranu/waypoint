@@ -487,13 +487,8 @@ func (p *runnerProc) claudeExcludeDynamic() bool {
 	if p == nil {
 		return false
 	}
-	if c := p.cliInfo("claude"); c != nil && c.excludeDynamicKnown {
-		return c.excludeDynamic
-	}
-	p.mu.Lock()
-	ok := p.claudeExcludeDynKnown && p.claudeExcludeDyn
-	p.mu.Unlock()
-	return ok
+	c := p.cliInfo("claude")
+	return c != nil && c.excludeDynamic
 }
 
 type claudeEvent struct {

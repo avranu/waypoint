@@ -446,24 +446,17 @@ func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, 
 	stage, cancel := context.WithTimeout(ctx, budget(ctx, panelStageBudget(checks), e.after()))
 	runs := make([]helperRun, len(checks))
 	warns := make([][]string, len(checks))
-	primeDelay := time.Duration(0)
+	primed := time.Now()
 	if len(checks) > 1 && e.exec == nil && e.execModel == nil {
-		primeDelay = helperCachePrimeDelay
+		primed = primed.Add(helperCachePrimeDelay)
 	}
 	e.fanN(len(checks), panelConcurrency(checks), func(i int) {
-		if i > 0 && primeDelay > 0 {
-			timer := time.NewTimer(primeDelay)
+		if wait := time.Until(primed); i > 0 && wait > 0 {
+			timer := time.NewTimer(wait)
 			select {
 			case <-timer.C:
 			case <-stage.Done():
 				timer.Stop()
-				// Record the check that never started, so the panel still lists it.
-				r := helperRun{Check: checks[i].Name, Model: e.h.Model, DiffType: e.h.DiffType, State: "failed", Error: "the panel's time ran out before this check started"}
-				if ctx.Err() != nil {
-					r.State, r.Error = "stopped", errHelperStopped.Error()
-				}
-				runs[i] = r
-				return
 			}
 		}
 		c := checks[i]
@@ -478,9 +471,13 @@ func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, 
 				warns[i] = append(warns[i], warn)
 			}
 		}
-		callRes, err := e.callHelper(stage, model, base+"## Your question\n\n"+c.Ask+"\n", panelLeadSchema, helperPanelEach)
 		r := helperRun{Check: c.Name, Model: model, DiffType: e.h.DiffType}
-		r.addMetrics(callRes.tokens, callRes.sessionID, 1)
+		var callRes helperCallResult
+		err := stageEnded(stage)
+		if err == nil {
+			callRes, err = e.callHelper(stage, model, base+"## Your question\n\n"+c.Ask+"\n", panelLeadSchema, helperPanelEach)
+			r.addMetrics(callRes.tokens, callRes.sessionID, 1)
+		}
 		if err == nil {
 			var got struct {
 				Leads []rawLead `json:"leads"`
@@ -696,38 +693,104 @@ func (e *helperEnv) readSingle(ctx context.Context, l panelLead) secondReadResul
 	return rd
 }
 
-// groupLeadBatches groups ordered indices by file path (preserving worst-first
-// group priority) and splits large file groups into chunks of at most maxBatch.
-func groupLeadBatches[T any](items []T, pathOf func(T) string, maxBatch int) [][]int {
-	if maxBatch <= 1 {
-		out := make([][]int, len(items))
-		for i := range items {
-			out[i] = []int{i}
-		}
-		return out
+// groupLeadBatches groups indices ordered worst first into batches of at most
+// maxBatch items of one file. When they are more than start at once, a batch
+// holds one severity only, so no milder item is asked about before every worse
+// one is in a batch.
+func groupLeadBatches[T any](items []T, keyOf func(T) (severity int, path string), maxBatch int) [][]int {
+	type key struct {
+		severity int
+		path     string
 	}
-	var keys []string
-	groups := map[string][]int{}
-	for i, it := range items {
-		p := pathOf(it)
-		if _, ok := groups[p]; !ok {
-			keys = append(keys, p)
+	group := func(bySeverity bool) (batches [][]int) {
+		var keys []key
+		groups := map[key][]int{}
+		for i, it := range items {
+			var k key
+			k.severity, k.path = keyOf(it)
+			if !bySeverity {
+				k.severity = 0
+			}
+			if _, ok := groups[k]; !ok {
+				keys = append(keys, k)
+			}
+			groups[k] = append(groups[k], i)
 		}
-		groups[p] = append(groups[p], i)
-	}
-	var batches [][]int
-	for _, k := range keys {
-		idxs := groups[k]
-		for len(idxs) > 0 {
-			n := min(len(idxs), maxBatch)
-			batches = append(batches, idxs[:n])
-			idxs = idxs[n:]
+		for _, k := range keys {
+			batches = slices.AppendSeq(batches, slices.Chunk(groups[k], max(maxBatch, 1)))
 		}
+		return batches
 	}
-	return batches
+	if batches := group(false); len(batches) <= helperParallel {
+		return batches
+	}
+	return group(true)
 }
 
-// secondReads is the panel's stage b: leads (worst first, grouped by file into
+// fanBatches asks about each batch, helperParallel at a time, worst (lowest
+// index) first. ask returns the items its batch settled nothing for; each is
+// asked again on its own, ahead of any milder batch still waiting, so one
+// failed batch doesn't hold its items to one slot in turn.
+func (e *helperEnv) fanBatches(batches [][]int, ask func(batch []int) (missed []int)) {
+	var mu sync.Mutex
+	more := sync.NewCond(&mu)
+	waiting := slices.Clone(batches)
+	asking, items := 0, 0
+	for _, b := range batches {
+		items += len(b)
+	}
+	e.fan(min(helperParallel, items), func(int) {
+		mu.Lock()
+		defer mu.Unlock()
+		for {
+			for len(waiting) == 0 && asking > 0 {
+				more.Wait()
+			}
+			if len(waiting) == 0 {
+				return
+			}
+			next := 0
+			for i, b := range waiting {
+				if b[0] < waiting[next][0] {
+					next = i
+				}
+			}
+			batch := waiting[next]
+			waiting = slices.Delete(waiting, next, next+1)
+			asking++
+			mu.Unlock()
+			missed := ask(batch)
+			mu.Lock()
+			asking--
+			for _, k := range missed {
+				waiting = append(waiting, []int{k})
+			}
+			more.Broadcast()
+		}
+	})
+}
+
+// batchLimit is the time one call about n items gets: each for one, growing
+// to twice that for a full batch, which leaves the stage time to ask again.
+func batchLimit(each time.Duration, n, maxBatch int) time.Duration {
+	if n <= 1 || maxBatch <= 1 {
+		return each
+	}
+	return each + each*time.Duration(min(n, maxBatch)-1)/time.Duration(maxBatch-1)
+}
+
+// stageEnded is why nothing more of a stage can be asked, nil while it runs.
+func stageEnded(stage context.Context) error {
+	switch {
+	case stage.Err() == nil:
+		return nil
+	case errors.Is(stage.Err(), context.Canceled):
+		return errHelperStopped
+	}
+	return errors.New("not asked: the stage's time limit had passed")
+}
+
+// secondReads is the panel's stage b: leads (worst first, grouped by severity and file into
 // batches of up to helperReadBatchMax) go to Haiku second reads of the code,
 // under helperReadBudget. Batching by file shares file reads and prompt-cache
 // prefixes instead of spawning one cold process per lead, with lossless
@@ -755,67 +818,52 @@ func (e *helperEnv) secondReads(ctx context.Context, runs []helperRun) {
 		return severityRank(runs[a.run].Leads[a.lead].Severity) - severityRank(runs[b.run].Leads[b.lead].Severity)
 	})
 	reads := make([]secondReadResult, len(refs))
-	batches := groupLeadBatches(refs, func(rf ref) string {
-		return runs[rf.run].Leads[rf.lead].Path
+	batches := groupLeadBatches(refs, func(rf ref) (int, string) {
+		l := runs[rf.run].Leads[rf.lead]
+		return severityRank(l.Severity), l.Path
 	}, helperReadBatchMax)
 	stage, cancel := context.WithTimeout(ctx, budget(ctx, helperReadBudget, e.after()))
 	defer cancel()
-	e.fan(len(batches), func(bi int) {
+	e.fanBatches(batches, func(batch []int) (missed []int) {
 		if stage.Err() != nil {
-			return
+			return nil
 		}
-		batch := batches[bi]
 		if len(batch) == 1 {
 			k := batch[0]
-			reads[k] = e.readSingle(stage, runs[refs[k].run].Leads[refs[k].lead])
-			return
+			rd := e.readSingle(stage, runs[refs[k].run].Leads[refs[k].lead])
+			rd.addCall(reads[k].tokens, "", reads[k].calls)
+			for _, s := range reads[k].sessions {
+				rd.addCall(tokenUse{}, s, 0)
+			}
+			reads[k] = rd
+			return nil
 		}
 		leads := make([]panelLead, len(batch))
 		ids := make([]string, len(batch))
 		for j, k := range batch {
 			l := runs[refs[k].run].Leads[refs[k].lead]
-			id := l.ID
-			if id == "" {
-				id = fmt.Sprintf("p%d", k+1)
-				l.ID = id
+			if l.ID == "" {
+				l.ID = fmt.Sprintf("p%d", k+1)
 			}
-			leads[j] = l
-			ids[j] = normalizeBatchID(id)
+			leads[j], ids[j] = l, normalizeBatchID(l.ID)
 		}
-		callRes, err := e.callHelper(stage, e.h.Model, readBatchPrompt(leads), readBatchSchema, helperReadEach)
+		callRes, err := e.callHelper(stage, e.h.Model, readBatchPrompt(leads), readBatchSchema, batchLimit(helperReadEach, len(batch), helperReadBatchMax))
 		shares := splitTokens(callRes.tokens, len(batch))
 		for j, k := range batch {
 			calls := 0
 			if j == 0 {
 				calls = 1
 			}
-			reads[k].reached = true
 			reads[k].addCall(shares[j], callRes.sessionID, calls)
 		}
 		if err != nil {
-			if stage.Err() != nil || errors.Is(err, errHelperStopped) {
-				for _, k := range batch {
-					reads[k].err = err
-				}
-				return
+			if stage.Err() == nil && !errors.Is(err, errHelperStopped) {
+				return batch
 			}
-			// Batch call failed transiently or with bad schema handling: fall
-			// back cleanly to individual reads so no lead is lost.
-			for j, k := range batch {
-				if stage.Err() != nil {
-					reads[k].reached = false
-					continue
-				}
-				fb := e.readSingle(stage, leads[j])
-				fb.addCall(reads[k].tokens, "", reads[k].calls)
-				for _, s := range reads[k].sessions {
-					if !slices.Contains(fb.sessions, s) {
-						fb.sessions = append(fb.sessions, s)
-					}
-				}
-				reads[k] = fb
+			for _, k := range batch {
+				reads[k].reached, reads[k].err = true, err
 			}
-			return
+			return nil
 		}
 		var got struct {
 			Verdicts []struct {
@@ -856,27 +904,15 @@ func (e *helperEnv) secondReads(ctx context.Context, runs []helperRun) {
 			}
 		}
 		for j, k := range batch {
-			if rd, ok := parsed[ids[j]]; ok {
-				rd.tokens = reads[k].tokens
-				rd.calls = reads[k].calls
-				rd.sessions = reads[k].sessions
-				reads[k] = rd
+			rd, ok := parsed[ids[j]]
+			if !ok { // omitted, or no verdict asked for
+				missed = append(missed, k)
 				continue
 			}
-			if stage.Err() != nil {
-				reads[k].reached = false
-				continue
-			}
-			// Lossless fallback for any lead the batch answer omitted or malformed.
-			fb := e.readSingle(stage, leads[j])
-			fb.addCall(reads[k].tokens, "", reads[k].calls)
-			for _, s := range reads[k].sessions {
-				if !slices.Contains(fb.sessions, s) {
-					fb.sessions = append(fb.sessions, s)
-				}
-			}
-			reads[k] = fb
+			rd.tokens, rd.calls, rd.sessions = reads[k].tokens, reads[k].calls, reads[k].sessions
+			reads[k] = rd
 		}
+		return missed
 	})
 	byLead := map[ref]secondReadResult{}
 	for k, rf := range refs {
@@ -955,6 +991,15 @@ func unread(cut []panelLead) (again, rest []panelLead) {
 // in core's panelRules.
 const severityRubric = "critical: data lost or exposed, a security hole, an outage; high: wrong results people will hit; medium: wrong behaviour in some case that can happen (name the case); low: nothing behaves wrongly today (something untested, unmeasured, unrecorded or duplicated, or a design or wording preference)"
 
+// flat puts s on one line, and indented sets every line of s after its first
+// in from the margin: in a batch prompt, where a line starting with [ID] opens
+// an entry, neither can open one.
+func flat(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+func indented(s string) string {
+	return strings.NewReplacer("\r\n", "\n  ", "\r", "\n  ", "\n", "\n  ").Replace(s)
+}
+
 // readBatchPrompt asks one Haiku run for an independent second read of a batch
 // of problems on the same file (or file-less group), keeping the static
 // instructions prefix byte-identical across batches (WP-2404).
@@ -970,7 +1015,7 @@ func readBatchPrompt(leads []panelLead) string {
 		if where != "" && l.Line > 0 {
 			where += fmt.Sprintf(":%d", l.Line)
 		}
-		fmt.Fprintf(&b, "[%s]\nTitle: %s\nWhere: %s\nSeverity given: %s\nProblem: %s\n\n", esc.Replace(l.ID), esc.Replace(l.Title), esc.Replace(orStr(where, "no one file")), l.Severity, esc.Replace(l.Problem))
+		fmt.Fprintf(&b, "[%s]\nTitle: %s\nWhere: %s\nSeverity given: %s\nProblem: %s\n\n", esc.Replace(l.ID), esc.Replace(flat(l.Title)), esc.Replace(flat(orStr(where, "no one file"))), l.Severity, esc.Replace(indented(l.Problem)))
 	}
 	b.WriteString("</problems>\n")
 	return b.String()
@@ -1225,7 +1270,9 @@ func severityRank(s string) int {
 // file's); a path in the checkout that isn't a file (one the lead says
 // should exist, such as a missing test, or a directory) stays in the
 // problem, and the lead keeps no path; a line past the file's end becomes
-// 0, a severity outside the four becomes medium; an exact repeat (same
+// 0, a severity outside the four becomes medium; a medium or low lead whose
+// title and problem both end in saying there is no defect goes (one that
+// only ends so may still describe a real one); an exact repeat (same
 // path, line and title) goes. However many are left stay: no count is cut
 // (WP-1320). It returns what is kept, worst first, what was dropped (each
 // with its own why), and why in all ("2 repeats, 1 with no title or
@@ -1250,13 +1297,13 @@ func pruneLeads(work string, raw []rawLead) ([]panelLead, []panelLead, string) {
 			drop(l, "with no title or problem")
 			continue
 		}
-		if core.IsNonDefectClaim(title) || core.IsNonDefectClaim(problem) {
-			drop(l, "non-defect remark")
-			continue
-		}
 		sev := strings.ToLower(strings.TrimSpace(l.Severity))
 		if severityRank(sev) == len(leadSeverities) {
 			sev = "medium"
+		}
+		if severityRank(sev) > severityRank("high") && core.IsNonDefectClaim(title) && core.IsNonDefectClaim(problem) {
+			drop(l, "non-defect remark")
+			continue
 		}
 		line := max(l.Line, 0)
 		path, how := leadPath(work, l.Path)
@@ -1365,19 +1412,14 @@ func countLines(path string) int {
 // mergeLeads puts the checks' leads together in the checks' order (the
 // server's, by their record of problems a second read confirmed), each
 // check's worst first: a lead an earlier check gave already (exact same path,
-// line and title, OR same file within restatedLines with a similar claim via
-// core.SimilarClaim; WP-2404) goes as a repeat before calling Haiku 2nd-reads.
+// line and title) goes as a repeat. One that is only worded alike stays: two
+// defects can share most of their words, and only a read of the code tells
+// (the combine joins what the reads confirmed, keeping every id and the worst
+// severity).
 // No byte or count limit: a second read costs one Haiku run, and the budget is
 // what bounds how many are read. Each cut goes into its run's Cut with why.
 func mergeLeads(runs []helperRun) {
-	type seenLead struct {
-		check string
-		path  string
-		line  int
-		claim string
-	}
 	seen := map[string]string{}
-	byPath := map[string][]seenLead{}
 	for i := range runs {
 		r := &runs[i]
 		var kept []panelLead
@@ -1390,32 +1432,7 @@ func mergeLeads(runs []helperRun) {
 				repeats++
 				continue
 			}
-			claim := l.Title + " " + l.Problem
-			if l.Path != "" && l.Line > 0 {
-				dupBy := ""
-				for _, prev := range byPath[l.Path] {
-					if prev.check == r.Check {
-						continue
-					}
-					if prev.line <= 0 || abs(prev.line-l.Line) > restatedLines {
-						continue
-					}
-					if core.SimilarClaim(prev.claim, claim) {
-						dupBy = prev.check
-						break
-					}
-				}
-				if dupBy != "" {
-					l.Why = "repeats a lead of the " + dupBy + " check"
-					r.Cut = append(r.Cut, l)
-					repeats++
-					continue
-				}
-			}
 			seen[key] = r.Check
-			if l.Path != "" {
-				byPath[l.Path] = append(byPath[l.Path], seenLead{check: r.Check, path: l.Path, line: l.Line, claim: claim})
-			}
 			kept = append(kept, l)
 		}
 		r.Leads, r.Dropped = kept, len(r.Cut)
@@ -1496,85 +1513,56 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 		err2     error
 	}
 	items := make([]verifyItem, len(order))
-	batches := groupLeadBatches(order, func(idx int) string {
+	addCall := func(k int, t tokenUse, sessionID string, calls int) {
+		items[k].tokens.add(t)
+		items[k].calls += calls
+		if sessionID != "" && !slices.Contains(items[k].sessions, sessionID) {
+			items[k].sessions = append(items[k].sessions, sessionID)
+		}
+	}
+	batches := groupLeadBatches(order, func(idx int) (int, string) {
 		f, _ := findings[idx].(map[string]any)
 		p, _ := f["path"].(string)
-		return strings.TrimSpace(p)
+		return sev(idx), strings.TrimSpace(p)
 	}, helperVerifyBatchMax)
-	e.fan(len(batches), func(bi int) {
-		batch := batches[bi]
+	e.fanBatches(batches, func(batch []int) (missed []int) {
+		if err := stageEnded(stage); err != nil {
+			for _, k := range batch {
+				items[k].err = err
+			}
+			return nil
+		}
+		ids := make([]string, len(batch))
+		asked := make([]map[string]any, len(batch))
+		for j, k := range batch {
+			// order holds only findings with a title or a problem: objects.
+			ids[j] = fmt.Sprintf("f%d", k+1)
+			asked[j], _ = findings[order[k]].(map[string]any)
+		}
 		if len(batch) == 1 {
 			k := batch[0]
-			f, ok := findings[order[k]].(map[string]any)
-			if !ok {
-				items[k].err = errors.New("a finding isn't an object")
-				return
-			}
-			v, note, res, err := e.verdictMetrics(stage, f)
+			v, note, res, err := e.verdictMetrics(stage, asked[0])
 			items[k].verdict, items[k].note, items[k].err = v, note, err
-			items[k].tokens.add(res.tokens)
-			items[k].calls++
-			if res.sessionID != "" {
-				items[k].sessions = append(items[k].sessions, res.sessionID)
-			}
-			return
+			addCall(k, res.tokens, res.sessionID, 1)
+			return nil
 		}
-		var validPos []int
-		var batchIDs []string
-		var batchFindings []map[string]any
-		for _, k := range batch {
-			f, ok := findings[order[k]].(map[string]any)
-			if !ok {
-				items[k].err = errors.New("a finding isn't an object")
-				continue
-			}
-			validPos = append(validPos, k)
-			batchIDs = append(batchIDs, fmt.Sprintf("f%d", k+1))
-			batchFindings = append(batchFindings, f)
-		}
-		if len(validPos) == 0 {
-			return
-		}
-		if len(validPos) == 1 {
-			k := validPos[0]
-			v, note, res, err := e.verdictMetrics(stage, batchFindings[0])
-			items[k].verdict, items[k].note, items[k].err = v, note, err
-			items[k].tokens.add(res.tokens)
-			items[k].calls++
-			if res.sessionID != "" {
-				items[k].sessions = append(items[k].sessions, res.sessionID)
-			}
-			return
-		}
-		callRes, err := e.callHelper(stage, e.h.Model, verifyBatchPrompt(batchIDs, batchFindings), verifyBatchSchema, helperVerifyEach)
-		shares := splitTokens(callRes.tokens, len(validPos))
-		for j, k := range validPos {
-			items[k].tokens.add(shares[j])
+		callRes, err := e.callHelper(stage, e.h.Model, verifyBatchPrompt(ids, asked), verifyBatchSchema, batchLimit(helperVerifyEach, len(batch), helperVerifyBatchMax))
+		shares := splitTokens(callRes.tokens, len(batch))
+		for j, k := range batch {
+			calls := 0
 			if j == 0 {
-				items[k].calls++
+				calls = 1
 			}
-			if callRes.sessionID != "" && !slices.Contains(items[k].sessions, callRes.sessionID) {
-				items[k].sessions = append(items[k].sessions, callRes.sessionID)
-			}
+			addCall(k, shares[j], callRes.sessionID, calls)
 		}
 		if err != nil {
-			if stage.Err() != nil || errors.Is(err, errHelperStopped) {
-				for _, k := range validPos {
-					items[k].err = err
-				}
-				return
+			if stage.Err() == nil && !errors.Is(err, errHelperStopped) {
+				return batch
 			}
-			// Lossless single-finding fallback when a batch call fails.
-			for j, k := range validPos {
-				v, note, res, ferr := e.verdictMetrics(stage, batchFindings[j])
-				items[k].verdict, items[k].note, items[k].err = v, note, ferr
-				items[k].tokens.add(res.tokens)
-				items[k].calls++
-				if res.sessionID != "" && !slices.Contains(items[k].sessions, res.sessionID) {
-					items[k].sessions = append(items[k].sessions, res.sessionID)
-				}
+			for _, k := range batch {
+				items[k].err = err
 			}
-			return
+			return nil
 		}
 		var got struct {
 			Verdicts []struct {
@@ -1583,43 +1571,25 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 				Evidence string `json:"evidence"`
 			} `json:"verdicts"`
 		}
-		type parsedVerdict struct {
-			verdict string
-			note    string
-			err     error
-		}
-		parsed := map[string]parsedVerdict{}
+		parsed := map[string][2]string{}
 		if jerr := json.Unmarshal(callRes.out, &got); jerr == nil {
 			for _, v := range got.Verdicts {
-				id := normalizeBatchID(v.ID)
-				if id == "" {
+				id, verdict := normalizeBatchID(v.ID), strings.ToLower(strings.TrimSpace(v.Verdict))
+				if _, dup := parsed[id]; dup || (verdict != "confirmed" && verdict != "refuted" && verdict != "unsupported") {
 					continue
 				}
-				if _, dup := parsed[id]; dup {
-					continue
-				}
-				vv := strings.ToLower(strings.TrimSpace(v.Verdict))
-				if vv != "confirmed" && vv != "refuted" && vv != "unsupported" {
-					// Left out, so the finding gets the single-read fallback below.
-					continue
-				}
-				parsed[id] = parsedVerdict{verdict: vv, note: strings.TrimSpace(v.Evidence)}
+				parsed[id] = [2]string{verdict, strings.TrimSpace(v.Evidence)}
 			}
 		}
-		for j, k := range validPos {
-			if pv, ok := parsed[batchIDs[j]]; ok {
-				items[k].verdict, items[k].note, items[k].err = pv.verdict, pv.note, pv.err
+		for j, k := range batch {
+			v, ok := parsed[ids[j]]
+			if !ok { // omitted, or no verdict asked for
+				missed = append(missed, k)
 				continue
 			}
-			// Lossless fallback for any finding omitted from the batch answer.
-			v, note, res, ferr := e.verdictMetrics(stage, batchFindings[j])
-			items[k].verdict, items[k].note, items[k].err = v, note, ferr
-			items[k].tokens.add(res.tokens)
-			items[k].calls++
-			if res.sessionID != "" && !slices.Contains(items[k].sessions, res.sessionID) {
-				items[k].sessions = append(items[k].sessions, res.sessionID)
-			}
+			items[k].verdict, items[k].note = v[0], v[1]
 		}
+		return missed
 	})
 	var again []int
 	for k := range order {
@@ -1632,11 +1602,7 @@ func (e *helperEnv) verify(ctx context.Context, result map[string]any, after tim
 		k := again[i]
 		f, _ := findings[order[k]].(map[string]any)
 		v2, note2, res2, err2 := e.verdictMetrics(stage, f)
-		items[k].tokens.add(res2.tokens)
-		items[k].calls++
-		if res2.sessionID != "" && !slices.Contains(items[k].sessions, res2.sessionID) {
-			items[k].sessions = append(items[k].sessions, res2.sessionID)
-		}
+		addCall(k, res2.tokens, res2.sessionID, 1)
 		items[k].err2 = err2
 		switch {
 		case err2 != nil:
@@ -1806,9 +1772,9 @@ func verifyBatchPrompt(ids []string, findings []map[string]any) string {
 		if n, ok := f["line"].(float64); ok && n > 0 && where != "" {
 			where += fmt.Sprintf(":%d", int(n))
 		}
-		fmt.Fprintf(&b, "[%s]\nTitle: %s\nWhere: %s\nSeverity: %s\nProblem: %s\n", ids[i], esc.Replace(str("title")), esc.Replace(orStr(where, "no one file")), esc.Replace(str("severity")), esc.Replace(str("problem")))
+		fmt.Fprintf(&b, "[%s]\nTitle: %s\nWhere: %s\nSeverity: %s\nProblem: %s\n", ids[i], esc.Replace(flat(str("title"))), esc.Replace(flat(orStr(where, "no one file"))), esc.Replace(flat(str("severity"))), esc.Replace(indented(str("problem"))))
 		if c := str("confirm"); c != "" {
-			fmt.Fprintf(&b, "How to confirm it: %s\n", esc.Replace(c))
+			fmt.Fprintf(&b, "How to confirm it: %s\n", esc.Replace(indented(c)))
 		}
 		b.WriteByte('\n')
 	}

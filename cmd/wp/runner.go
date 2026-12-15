@@ -268,17 +268,15 @@ type runnerProc struct {
 	freed chan struct{}
 	gov   *governor
 	// memUnwatched: the first look couldn't measure memory (agentCeiling).
-	memUnwatched          bool
-	clis                  []runnerCLI
-	clisDirty             bool
-	repoLocks             map[string]*sync.Mutex
-	ocFormat              bool
-	ocFormatKnown         bool
-	ocLogs                bool
-	claudeExcludeDyn      bool
-	claudeExcludeDynKnown bool
-	logMu                 sync.Mutex
-	sb                    sandboxState
+	memUnwatched  bool
+	clis          []runnerCLI
+	clisDirty     bool
+	repoLocks     map[string]*sync.Mutex
+	ocFormat      bool
+	ocFormatKnown bool
+	ocLogs        bool
+	logMu         sync.Mutex
+	sb            sandboxState
 }
 
 type activeJob struct {
@@ -1253,7 +1251,8 @@ func (p *runnerProc) refreshCLIsOnce(ctx context.Context) {
 	p.mu.Unlock()
 	next := keepKnownSignIn(prev, detectCLIsFn(ctx))
 	changed := !slices.EqualFunc(next, prev, func(a, b runnerCLI) bool {
-		return a.Name == b.Name && a.Version == b.Version && a.Detail == b.Detail && (a.SignedIn == nil) == (b.SignedIn == nil) && (a.SignedIn == nil || *a.SignedIn == *b.SignedIn)
+		return a.Name == b.Name && a.Version == b.Version && a.Detail == b.Detail && (a.SignedIn == nil) == (b.SignedIn == nil) && (a.SignedIn == nil || *a.SignedIn == *b.SignedIn) &&
+			a.excludeDynamic == b.excludeDynamic && a.excludeDynamicKnown == b.excludeDynamicKnown
 	})
 	if !changed {
 		return

@@ -47,19 +47,20 @@ func TestClaudeDriverShortCacheTTLAndExcludeDynamic(t *testing.T) {
 		}
 	}
 
-	// jobEnv overrides a parent 1h TTL cleanly without leaving a duplicate entry.
+	// The job's 5m wins over a 1h the runner was started with.
 	prevPass := runnerEnvPass[claudePromptCacheTTLEnv]
 	runnerEnvPass[claudePromptCacheTTLEnv] = true
 	t.Cleanup(func() { runnerEnvPass[claudePromptCacheTTLEnv] = prevPass })
-	env := jobEnv([]string{claudePromptCacheTTLEnv + "=1h", "PATH=/bin"}, ro.env, false)
+	cmd := procCommand(context.Background(), "env")
+	cmd.Env = jobEnv([]string{claudePromptCacheTTLEnv + "=1h", "PATH=/bin"}, ro.env, false)
 	var ttlHits []string
-	for _, kv := range env {
+	for _, kv := range cmd.Environ() {
 		if strings.HasPrefix(kv, claudePromptCacheTTLEnv+"=") {
 			ttlHits = append(ttlHits, kv)
 		}
 	}
 	if !slices.Equal(ttlHits, []string{claudePromptCacheTTLEnv + "=5m"}) {
-		t.Errorf("jobEnv TTL entries = %v, want single 5m override", ttlHits)
+		t.Errorf("a job's TTL entries = %v, want the job's 5m only", ttlHits)
 	}
 
 	// detectCLIs probes --exclude-dynamic-system-prompt-sections and buildDriver /
@@ -131,59 +132,31 @@ func TestClaudeTokenUseCacheBreakdown(t *testing.T) {
 	}
 }
 
-// WP-2404: pruneLeads deterministically drops self-negating non-defect remarks
-// and mergeLeads collapses overlapping cross-check leads on the same file and
-// nearby lines (within restatedLines) before Haiku 2nd-reads run, recording
-// DetSkipped accurately.
-func TestDeterministicLeadPreChecksAndOverlapDedup(t *testing.T) {
-	work := t.TempDir()
-	if err := os.WriteFile(filepath.Join(work, "auth.go"), []byte(strings.Repeat("line\n", 100)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	kept, cut, why := pruneLeads(work, []rawLead{
-		{Title: "Session token check", Path: "auth.go", Line: 10, Severity: "low", Problem: "Checked the token parser. No defect here."},
-		{Title: "Missing nil guard on session", Path: "auth.go", Line: 20, Severity: "high", Problem: "Dereferences nil session pointer when token expires."},
-	})
-	if len(kept) != 1 || kept[0].Title != "Missing nil guard on session" {
-		t.Fatalf("kept = %+v, want only real defect", kept)
-	}
-	if len(cut) != 1 || cut[0].Why != "non-defect remark" || !strings.Contains(why, "1 non-defect remark") {
-		t.Fatalf("cut = %+v why = %q", cut, why)
-	}
-
+// WP-2404: before any second read, mergeLeads cuts only a lead that repeats an
+// earlier check's path, line and title, and counts it in DetSkipped. One that
+// is only worded alike, or near it, is read: two defects can share most of
+// their words (audits 4639.2, 4641.3).
+func TestMergeLeadsCutsOnlyExactRepeats(t *testing.T) {
 	runs := []helperRun{
-		{
-			Check: "goals",
-			State: "done",
-			Leads: []panelLead{
-				{Title: "Nil session pointer dereference", Severity: "high", Path: "auth.go", Line: 20, Problem: "handleRequest dereferences nil session pointer when token expires"},
-			},
-		},
-		{
-			Check: "error_handling",
-			State: "done",
-			Leads: []panelLead{
-				// Nearby line (23, within 5 lines) + similar claim -> collapsed before 2nd-read.
-				{Title: "Unchecked nil session dereference", Severity: "medium", Path: "auth.go", Line: 23, Problem: "when token expires handleRequest dereferences nil session pointer"},
-				// Line-0 (file-level) lead with similar wording -> kept separate so distinct defects are never silently lost (Audit 4640.2).
-				{Title: "File-level nil session handling", Severity: "medium", Path: "auth.go", Line: 0, Problem: "when token expires handleRequest dereferences nil session pointer"},
-				// Far away line (80) -> kept separate.
-				{Title: "Unchecked nil session dereference", Severity: "medium", Path: "auth.go", Line: 80, Problem: "when token expires handleRequest dereferences nil session pointer"},
-				// Same file/line, completely different defect -> kept separate.
-				{Title: "SQL query leaks connection", Severity: "high", Path: "auth.go", Line: 21, Problem: "database rows iterator is never closed on early return"},
-			},
-		},
+		{Check: "goals", State: "done", Leads: []panelLead{
+			{Title: "Nil session pointer dereference", Severity: "high", Path: "auth.go", Line: 20, Problem: "handleRequest dereferences nil session pointer when token expires"},
+		}},
+		{Check: "error_handling", State: "done", Leads: []panelLead{
+			{Title: "nil session pointer dereference", Severity: "medium", Path: "auth.go", Line: 20, Problem: "the same, in other words"},
+			{Title: "Unchecked nil session dereference", Severity: "medium", Path: "auth.go", Line: 23, Problem: "when token expires handleRequest dereferences nil session pointer"},
+			{Title: "Nil session pointer dereference", Severity: "medium", Path: "auth.go", Line: 0, Problem: "when token expires handleRequest dereferences nil session pointer"},
+		}},
 	}
 	mergeLeads(runs)
 	if len(runs[0].Leads) != 1 || runs[0].DetSkipped != 0 {
 		t.Fatalf("goals = %+v", runs[0])
 	}
 	eh := runs[1]
-	if len(eh.Leads) != 3 || len(eh.Cut) != 1 || eh.DetSkipped != 1 {
-		t.Fatalf("error_handling = leads:%d cut:%d detSkipped:%d (%+v)", len(eh.Leads), len(eh.Cut), eh.DetSkipped, eh)
+	if len(eh.Leads) != 2 || len(eh.Cut) != 1 || eh.DetSkipped != 1 {
+		t.Fatalf("error_handling = %+v", eh)
 	}
-	if eh.Cut[0].Why != "repeats a lead of the goals check" || eh.Cut[0].Line != 23 {
-		t.Errorf("unexpected cut lead: %+v", eh.Cut[0])
+	if eh.Cut[0].Why != "repeats a lead of the goals check" || eh.Cut[0].Line != 20 {
+		t.Errorf("cut = %+v", eh.Cut[0])
 	}
 }
 

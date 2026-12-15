@@ -27,6 +27,8 @@ import (
 )
 
 // tokenUse is what a CLI reports about its use, when it reports.
+// Input includes the cache writes (CacheWrite, and its 5m and 1h parts): a
+// total is Input + Output + CacheRead.
 type tokenUse struct {
 	Input        int64   `json:"input"`
 	Output       int64   `json:"output"`
