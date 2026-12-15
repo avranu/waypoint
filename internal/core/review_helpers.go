@@ -738,15 +738,19 @@ func (s *Service) currentPanelRuns(ctx context.Context, round int64) (runs []Aud
 		newest[r.Check] = r
 	}
 	per := map[int64]int{}
+	// An unanswered run's joins went with the answer that wasn't kept: its
+	// leads cut as joined are confirmed problems the session must get, and
+	// counting, promotion and the prompt all read Leads (WP-2391, 4581.19).
 	best := 0
 	for _, k := range order {
 		r := newest[k]
 		if r.Answered {
 			continue
 		}
-		runs = append(runs, r.AuditHelperRun)
+		u := unjoined(r.AuditHelperRun)
+		runs = append(runs, u)
 		c := 0
-		for _, l := range r.Leads {
+		for _, l := range u.Leads {
 			if l.Confirmed {
 				c++
 			}
@@ -770,19 +774,15 @@ func (s *Service) panelConfirmed(ctx context.Context, round int64) (n int, audit
 }
 
 // panelRunHasConfirmed reports whether r is a done/partial panel check run
-// carrying at least one confirmed lead (including leads temporarily cut as
-// joined to a reviewer's finding that unjoined will restore).
+// carrying at least one confirmed lead. It reads Leads only, as
+// dedupPanelLeads does, so a caller passes an unanswered run unjoined: a run
+// it counts is one whose confirmed problems promotion carries (4581.19).
 func panelRunHasConfirmed(r AuditHelperRun) bool {
 	if (r.State != "done" && r.State != "partial") || r.Check == helperVerify || r.Check == helperCombine {
 		return false
 	}
 	for _, l := range r.Leads {
 		if l.Confirmed {
-			return true
-		}
-	}
-	for _, c := range r.Cut {
-		if strings.HasPrefix(c.Why, cutJoined) {
 			return true
 		}
 	}
@@ -1073,7 +1073,10 @@ func (s *Service) promoteRoundPanelLeads(ctx context.Context, review *roundRow, 
 			}
 			_ = json.Unmarshal([]byte(leadsJSON), &r.Leads)
 			_ = json.Unmarshal([]byte(cutJSON), &r.Cut)
-			liveRuns = append(liveRuns, r)
+			// Marked answered below, so every confirmed problem it holds,
+			// those cut as joined to an answer not kept too, must reach
+			// dedupPanelLeads first (4581.19).
+			liveRuns = append(liveRuns, unjoined(r))
 		}
 		if len(liveRuns) == 0 {
 			return nil
@@ -1187,10 +1190,15 @@ func (s *Service) collectAuditUnansweredPanelRunsQ(ctx context.Context, q querye
 	}
 	var all []tagged
 	var newestFrom, newestTo string
+	// Every run is unjoined: a stored row still unanswered, or this
+	// attempt's run, had no answer kept, so leads it cut as joined are
+	// confirmed problems dedupPanelLeads must read (4581.19).
+	stored := map[int64]bool{}
 	if a.ID > 0 {
-		if stored, err := helperRunsQ(ctx, q, a.ID); err == nil {
-			for _, r := range stored {
-				all = append(all, tagged{r: r, fromDB: true, answered: r.Answered})
+		if rows, err := helperRunsQ(ctx, q, a.ID); err == nil {
+			for _, r := range rows {
+				stored[r.Row] = r.Answered
+				all = append(all, tagged{r: unjoined(r), fromDB: true, answered: r.Answered})
 				if r.From != "" && r.To != "" {
 					newestFrom, newestTo = r.From, r.To
 				}
@@ -1199,7 +1207,18 @@ func (s *Service) collectAuditUnansweredPanelRunsQ(ctx context.Context, q querye
 	}
 	for _, r := range a.HelperRuns {
 		u := unjoined(r)
-		all = append(all, tagged{r: u, fromDB: false, answered: false})
+		// Answered is read from the record only, never from a job's result.
+		t := tagged{r: u}
+		if ans, ok := stored[r.Row]; ok && r.Row > 0 {
+			// The stored row itself (a loaded audit lists its rows, a reused
+			// run names its row): its row is the one to mark answered, and
+			// an answered row is not promoted again (WP-2391).
+			if !r.Reused {
+				continue
+			}
+			t.fromDB, t.answered = true, ans
+		}
+		all = append(all, t)
 		if u.From != "" && u.To != "" {
 			newestFrom, newestTo = u.From, u.To
 		}

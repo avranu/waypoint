@@ -832,3 +832,101 @@ func TestPlanByReviewerLowQuotaDeliversConfirmedPanelLeads(t *testing.T) {
 		t.Fatalf("low-quota round dropped confirmed panel leads: prompt=%q", plan.prompt)
 	}
 }
+
+// TestPanelPromotionCarriesCutJoinedLeads proves a stored unanswered run whose
+// only confirmed problem sits in Cut as joined to a reviewer finding (an
+// answer not kept) reaches a finding through every promotion path, rather
+// than being counted, marked answered and lost (WP-2391, 4581.19).
+func TestPanelPromotionCarriesCutJoinedLeads(t *testing.T) {
+	joinedCut := `[{"id":"claims.1","title":"Joined lead lost","severity":"high","path":"internal/quota/pools.go","line":12,"problem":"pools.go:12 drops outside usage","evidence":"pools.go:12 verified","why":"confirmed, the same defect as the reviewer's finding R1"}]`
+	storeJoined := func(fx *helperFixture, auditID int64) int64 {
+		return fx.exec(`INSERT INTO audit_helper_runs(audit_id, check_name, state, error, leads, cut, dropped, cost_usd, ms, answered, from_sha, to_sha, created_at)
+			VALUES (?, 'claims', 'done', '', '[]', ?, 1, 0, 1, 0, 'aaaaaaa', 'bbbbbbb', 1)`, auditID, joinedCut)
+	}
+	answeredOf := func(fx *helperFixture, row int64) (ans bool) {
+		_ = fx.s.db.R.QueryRowContext(fx.ctx, `SELECT answered FROM audit_helper_runs WHERE id = ?`, row).Scan(&ans)
+		return ans
+	}
+
+	t.Run("promoteRoundPanelLeads promotes before marking answered", func(t *testing.T) {
+		fx := newHelperFixture(t)
+		proj := fx.project(fx.admin, "JoinedRound", "kanban")
+		issue := fx.issue(fx.admin, IssueInput{Project: proj.Key, Title: "Fix", Agent: "claude"})
+		roundID := fx.exec(`INSERT INTO work_log(issue_id, project_id, kind, state, prompt, created_at, updated_at) VALUES (?, ?, 'review', 'pending', 'review', 1, 1)`, issue.ID, proj.ID)
+		primID := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, request_key, purpose, owner_id, created_at, from_sha, to_sha)
+			VALUES (?, 0, 'me/app', 'branch', 'feat', 'failed', ?, ?, ?, 1, 'aaaaaaa', 'bbbbbbb')`,
+			proj.ID, fmt.Sprintf("review-round:%d", roundID), AuditReview, fx.admin.User.ID)
+		sibID := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, request_key, purpose, owner_id, created_at, from_sha, to_sha, summary)
+			VALUES (?, 0, 'me/app', 'branch', 'feat', 'done', 'claude/sonnet', ?, ?, ?, 2, 'aaaaaaa', 'bbbbbbb', 'No findings.')`,
+			proj.ID, fmt.Sprintf("review-round:%d:sonnet", roundID), AuditReview, fx.admin.User.ID)
+		row := storeJoined(fx, primID)
+
+		rr := &roundRow{id: roundID, issueID: issue.ID, projectID: proj.ID}
+		if !fx.s.panelHasDeliverableLeads(fx.ctx, rr) {
+			t.Fatal("panelHasDeliverableLeads = false, want the cut-joined lead counted")
+		}
+		sib, _ := fx.s.auditRow(fx.ctx, sibID)
+		if err := fx.s.promoteRoundPanelLeads(fx.ctx, rr, sib); err != nil {
+			t.Fatal(err)
+		}
+		if err := fx.s.loadFindings(fx.ctx, sib); err != nil {
+			t.Fatal(err)
+		}
+		if len(sib.Findings) != 1 || sib.Findings[0].Title != "Joined lead lost" || sib.Findings[0].Lead != "claims.1" {
+			t.Fatalf("findings = %+v, want the cut-joined lead promoted", sib.Findings)
+		}
+		if !answeredOf(fx, row) {
+			t.Error("row not marked answered after its lead was promoted")
+		}
+	})
+
+	t.Run("failure promotion carries stored cut-joined leads", func(t *testing.T) {
+		fx := newHelperFixture(t)
+		proj := fx.project(fx.admin, "JoinedFail", "kanban")
+		aid := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, purpose, owner_id, created_at, from_sha, to_sha)
+			VALUES (?, 0, 'me/app', 'branch', 'feat', 'running', ?, ?, 1, 'aaaaaaa', 'bbbbbbb')`,
+			proj.ID, AuditReview, fx.admin.User.ID)
+		row := storeJoined(fx, aid)
+		a, err := fx.s.auditRow(fx.ctx, aid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fx.s.endAudit(fx.ctx, a, AuditFailed, "claude exited with status 1", nil)
+		got, _ := fx.s.auditRow(fx.ctx, aid)
+		if err := fx.s.loadFindings(fx.ctx, got); err != nil {
+			t.Fatal(err)
+		}
+		if got.Status != AuditDone || len(got.Findings) != 1 || got.Findings[0].Title != "Joined lead lost" {
+			t.Fatalf("status=%s findings=%+v, want done with the cut-joined lead", got.Status, got.Findings)
+		}
+		if !answeredOf(fx, row) {
+			t.Error("row not marked answered after its lead was promoted")
+		}
+	})
+
+	t.Run("a loaded audit's runs mark their stored rows and skip answered ones", func(t *testing.T) {
+		fx := newHelperFixture(t)
+		proj := fx.project(fx.admin, "Loaded", "kanban")
+		aid := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, purpose, owner_id, created_at, from_sha, to_sha)
+			VALUES (?, 0, 'me/app', 'branch', 'feat', 'running', ?, ?, 1, 'aaaaaaa', 'bbbbbbb')`,
+			proj.ID, AuditReview, fx.admin.User.ID)
+		row := storeJoined(fx, aid)
+		answered := fx.exec(`INSERT INTO audit_helper_runs(audit_id, check_name, state, error, leads, cut, dropped, cost_usd, ms, answered, from_sha, to_sha, created_at)
+			VALUES (?, 'goals', 'done', '', ?, '[]', 0, 0, 1, 1, 'aaaaaaa', 'bbbbbbb', 1)`, aid,
+			`[{"id":"goals.1","title":"Already answered","severity":"high","path":"a.go","line":1,"problem":"p","confirmed":true}]`)
+		a, err := fx.s.auditRow(fx.ctx, aid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if a.HelperRuns, err = fx.s.helperRuns(fx.ctx, aid); err != nil {
+			t.Fatal(err)
+		}
+		runs, rows := fx.s.collectAuditUnansweredPanelRunsQ(fx.ctx, fx.s.db.R, a)
+		if len(runs) != 1 || runs[0].Check != "claims" {
+			t.Fatalf("runs = %+v, want only the unanswered claims run (answered row %d skipped)", runs, answered)
+		}
+		if !slices.Equal(rows, []int64{row}) {
+			t.Fatalf("rows to mark = %v, want [%d]", rows, row)
+		}
+	})
+}
