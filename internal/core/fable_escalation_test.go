@@ -208,6 +208,56 @@ func TestFableRefusesARound(t *testing.T) {
 	}
 }
 
+// A raised round Fable refused waits for the owner's quota only when it hit a
+// limit and their status line reads that quota as full: a plan with no Fable
+// says nothing of the quota, and a limit with room left is Fable's alone.
+func TestFableRefusalAtAFullQuota(t *testing.T) {
+	const (
+		limit = "claude reported an error: Claude AI usage limit reached"
+		gone  = "claude reported an error: There's an issue with the selected model (claude-fable-5-2). It may not exist or you may not have access to it."
+	)
+	for name, c := range map[string]struct {
+		msg  string
+		pct  float64
+		wait bool
+	}{
+		"a limit at a full quota":  {limit, 99, true},
+		"a limit with room left":   {limit, 40, false},
+		"no Fable at a full quota": {gone, 100, false},
+		"no Fable with room left":  {gone, 40, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			be := fableBabysit(t, inFableWindow, "")
+			be.finish(be.jobs()[0], false)
+			j, in := be.claimAs(be.fableBox("laptop"))
+			wantModel(t, "strong round", in, tempFableModel, escalateModel)
+			reset := be.clockNow().Add(30 * time.Hour).Truncate(time.Millisecond)
+			if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, session) VALUES (?, ?, 'five_hour', ?, ?, 's')`,
+				be.admin.User.ID, be.clockNow().UnixMilli(), c.pct, reset.UnixMilli()); err != nil {
+				t.Fatal(err)
+			}
+			be.failWith(j.ID, c.msg)
+			be.step()
+			b := be.babysit()
+			var events int
+			if err := be.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events`).Scan(&events); err != nil {
+				t.Fatal(err)
+			}
+			if c.wait {
+				if b.JobID != 0 || !msTime(b.limitedUntil).Equal(reset) || events != 1 {
+					t.Fatalf("the round doesn't wait for the quota: job %d, until %v (want %v), %d quota events", b.JobID, msTime(b.limitedUntil), reset, events)
+				}
+				return
+			}
+			if b.JobID == 0 || b.JobID == j.ID || msTime(b.limitedUntil).After(be.clockNow()) || events != 0 {
+				t.Fatalf("the round doesn't go again at once: job %d (was %d), until %v, %d quota events", b.JobID, j.ID, msTime(b.limitedUntil), events)
+			}
+			_, in = be.claimAs(be.fableBox("laptop"))
+			wantModel(t, "the round again", in, escalateModel, "")
+		})
+	}
+}
+
 func (be *bsEnv) ended(job int64) (at int64) {
 	be.t.Helper()
 	if err := be.s.db.R.QueryRow(`SELECT finished_at FROM runner_jobs WHERE id = ?`, job).Scan(&at); err != nil {

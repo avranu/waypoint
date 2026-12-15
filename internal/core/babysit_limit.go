@@ -49,7 +49,8 @@ func roundLimited(job *RunnerJob) bool {
 // nothing, once limitTries rounds in a row hit a limit nothing put a reset
 // on: that one counts. A round Fable refused (input is its job's) says
 // nothing of the model it was asked for, so it goes again at once on that
-// one: escalateClaim leaves Fable out meanwhile.
+// one: escalateClaim leaves Fable out meanwhile. Only a limit of Fable's
+// that came with the owner's quota read as full waits, as any limited round.
 func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int64, msg string, input json.RawMessage) bool {
 	i := slices.IndexFunc(b.Rounds, func(r BabysitRound) bool { return r.Job == jobID })
 	if i < 0 {
@@ -60,9 +61,11 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 	}
 	until, known := s.now(), true
 	_, escalated := escalationOf(input)
-	if escalated && s.quotaFullUntil(ctx, b.ownerID, s.now()).After(s.now()) {
-		// The owner's whole Claude quota is spent, not Fable alone: another
-		// model would fail the same way, so it waits like any limited round.
+	if escalated && !fableMissing(msg) && s.quotaFullUntil(ctx, b.ownerID, s.now()).After(s.now()) {
+		// Fable's limit came with the owner's whole Claude quota spent:
+		// another model would fail the same way, so it waits like any limited
+		// round. A plan with no Fable says nothing of the quota, however full
+		// it reads, so that round goes again at once on its own model.
 		escalated = false
 	}
 	if !escalated {

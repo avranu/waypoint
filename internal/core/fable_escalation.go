@@ -118,12 +118,31 @@ var fableGone = lazyre.New(`(?i)issue with the selected model|may not exist|not 
 // couldn't be had: a limit, or the plan has no such model. A runner's own
 // failure (a push, a clone) isn't one, whatever it names.
 func fableRefused(msg string) bool {
+	said, ok := agentSaid(msg)
+	return ok && (limitText(said) || fableUnavailable(said))
+}
+
+// fableMissing: the error of an escalated job is its agent's, and says the
+// plan has no Fable. That says nothing of the owner's quota, however full it
+// reads.
+func fableMissing(msg string) bool {
+	said, ok := agentSaid(msg)
+	return ok && fableUnavailable(said)
+}
+
+// fableUnavailable: what the agent said names Fable as a model it can't use.
+func fableUnavailable(said string) bool {
+	return strings.Contains(said, tempFableModel) && fableGone.MatchString(said)
+}
+
+// agentSaid is the part of msg its agent's CLI wrote, and whether msg is an
+// agent's error (agentFailure) at all.
+func agentSaid(msg string) (string, bool) {
 	at := agentFailure.FindStringIndex(msg)
 	if at == nil {
-		return false
+		return "", false
 	}
-	msg = msg[at[1]:]
-	return limitText(msg) || strings.Contains(msg, tempFableModel) && fableGone.MatchString(msg)
+	return msg[at[1]:], true
 }
 
 // withComplex writes why a job is complex in its input, as checkRunnerInput
