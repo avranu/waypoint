@@ -198,6 +198,9 @@ type IssueDetail struct {
 	// person), shown as a suggestion until a person keeps or rewrites it.
 	Intent      string `json:"intent,omitempty"`
 	IntentAgent string `json:"intent_agent,omitempty"`
+	// HumanPrompt is the server-verified interactive human prompt active in
+	// the calling session when an agent wrote this issue's text (WP-2352).
+	HumanPrompt *HumanPrompt `json:"human_prompt,omitempty"`
 }
 
 // Relation links two issues.
@@ -743,7 +746,11 @@ func (s *Service) GetIssue(ctx context.Context, actor *Actor, ref string) (*Issu
 		return nil, err
 	}
 	d.Goal = s.issueGoal(ctx, q, actor, i.ID, i.ProjectID)
-	if err := q.QueryRowContext(ctx, `SELECT intent, intent_agent FROM issues WHERE id = ?`, i.ID).Scan(&d.Intent, &d.IntentAgent); err != nil {
+	var hpID sql.NullInt64
+	if err := q.QueryRowContext(ctx, `SELECT intent, intent_agent, human_prompt_id FROM issues WHERE id = ?`, i.ID).Scan(&d.Intent, &d.IntentAgent, &hpID); err != nil {
+		return nil, err
+	}
+	if d.HumanPrompt, err = s.humanPromptFor(ctx, q, actor, &i.ProjectID, hpID); err != nil {
 		return nil, err
 	}
 	s.goalContextRead(ctx, q, actor, d)
@@ -1139,17 +1146,23 @@ func (s *Service) insertIssue(ctx context.Context, t *tx, actor *Actor, in *Issu
 		if err != nil {
 			return err
 		}
+		var humanPrompt sql.NullInt64
+		if author != "" {
+			if humanPrompt, err = s.activeHumanPrompt(ctx, t, actor); err != nil {
+				return err
+			}
+		}
 		sessID, sessTask := sessionStamp(ctx, t, actor)
 		res, err := t.ExecContext(ctx, `INSERT INTO issues(project_id, number, type, title, description, status_id, priority, parent_id, sprint_id,
 			reporter_id, points, start_date, due_date, rank, created_at, updated_at, resolved_at,
 			agent, reporter_agent, category, workflow_id, step, text_by, text_agent, resolved_by, resolved_agent, close_review, draft,
-			outside, outside_by, outside_forge, origin_issue_id, origin_depth, session_id, session_issue_id)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			outside, outside_by, outside_forge, origin_issue_id, origin_depth, session_id, session_issue_id, human_prompt_id)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			p.ID, number, in.Type, in.Title, in.Description, st.ID, prio, parentID, nullInt(sprintID),
 			reporter, nullFloat(in.Points), nullStr(start), nullStr(due), rank, now, now, resolved,
 			in.Agent, author, in.Category, nullInt(workflowID), step,
 			reporter, author, resolvedBy, resolvedAgent, resolvedAgent != "", in.Draft || in.outside,
-			in.outside, in.outsideBy, nullInt(in.outsideForge), origin[0], origin[1], sessID, sessTask)
+			in.outside, in.outsideBy, nullInt(in.outsideForge), origin[0], origin[1], sessID, sessTask, humanPrompt)
 		if err != nil {
 			return err
 		}
@@ -1726,10 +1739,18 @@ func (s *Service) applyPatch(ctx context.Context, t *tx, actor *Actor, i *Issue,
 	}
 	if wrote {
 		if author := authorAgent(ctx, t, actor); author == "" && actor.Automation != nil {
-			sets = append(sets, "reviewed_by = NULL", "reviewed_at = NULL")
+			sets = append(sets, "reviewed_by = NULL", "reviewed_at = NULL", "human_prompt_id = NULL")
 		} else {
 			ws, wa := textWritten(actor, author)
 			sets, args = append(sets, ws...), append(args, wa...)
+			var humanPrompt sql.NullInt64
+			if author != "" {
+				var hpErr error
+				if humanPrompt, hpErr = s.activeHumanPrompt(ctx, t, actor); hpErr != nil {
+					return hpErr
+				}
+			}
+			sets, args = append(sets, "human_prompt_id = ?"), append(args, humanPrompt)
 			originCols, originArgs, err := s.originSets(ctx, t, actor, i.ID, author)
 			if err != nil {
 				return err
@@ -1967,6 +1988,11 @@ func (s *Service) applyPatch(ctx context.Context, t *tx, actor *Actor, i *Issue,
 	if newStatus != nil {
 		if err := s.setStatus(ctx, t, i, newStatus, &sets, &args); err != nil {
 			return err
+		}
+		if newStatus.Category != CatInProgress {
+			if err := clearActiveDispatchTx(ctx, t, i.ID); err != nil {
+				return err
+			}
 		}
 		if p.ViaLink != "" {
 			if _, err := t.ExecContext(ctx, `UPDATE external_links SET moved_from = ?, moved_to = ? WHERE issue_id = ? AND url = ? AND kind = 'pull'`,
@@ -3014,6 +3040,9 @@ type Comment struct {
 	ReviewedBy *UserRef `json:"reviewed_by,omitempty"`
 	// Files are attached to the comment itself (WP-D16).
 	Files []Attachment `json:"attachments,omitempty"`
+	// HumanPrompt is the server-verified interactive human prompt active in
+	// the calling session when an agent wrote this comment (WP-2352).
+	HumanPrompt *HumanPrompt `json:"human_prompt,omitempty"`
 }
 
 // ListComments returns an issue's comments, oldest first.
@@ -3023,7 +3052,7 @@ func (s *Service) ListComments(ctx context.Context, actor *Actor, ref string) ([
 		return nil, err
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT c.id, c.body, c.created_at, c.updated_at, u.id, u.username, u.display_name, u.avatar_version,
-		c.external_author, c.external_via, c.agent, c.reviewed_at, rv.id, rv.username, rv.display_name, rv.avatar_version
+		c.external_author, c.external_via, c.agent, c.reviewed_at, rv.id, rv.username, rv.display_name, rv.avatar_version, c.human_prompt_id
 		FROM comments c LEFT JOIN users u ON u.id = c.author_id LEFT JOIN users rv ON rv.id = c.reviewed_by
 		WHERE c.issue_id = ? ORDER BY c.created_at, c.id`, i.ID)
 	if err != nil {
@@ -3031,14 +3060,16 @@ func (s *Service) ListComments(ctx context.Context, actor *Actor, ref string) ([
 	}
 	defer rows.Close()
 	out := []Comment{}
+	var hpByIdx []int64
+	var hpIDs []int64
 	for rows.Next() {
 		var c Comment
 		var created, updated int64
-		var uid, av, rid, rav, reviewedAt sql.NullInt64
+		var uid, av, rid, rav, reviewedAt, hpID sql.NullInt64
 		var uname, dname, rname, rdname sql.NullString
 		var extAuthor string
 		if err := rows.Scan(&c.ID, &c.Body, &created, &updated, &uid, &uname, &dname, &av, &extAuthor, &c.Via,
-			&c.Agent, &reviewedAt, &rid, &rname, &rdname, &rav); err != nil {
+			&c.Agent, &reviewedAt, &rid, &rname, &rdname, &rav, &hpID); err != nil {
 			return nil, err
 		}
 		if rid.Valid {
@@ -3052,11 +3083,26 @@ func (s *Service) ListComments(ctx context.Context, actor *Actor, ref string) ([
 			c.Author = &UserRef{Username: extAuthor, DisplayName: extAuthor}
 		}
 		out = append(out, c)
+		hpByIdx = append(hpByIdx, hpID.Int64)
+		if hpID.Valid && hpID.Int64 != 0 {
+			hpIDs = append(hpIDs, hpID.Int64)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	rows.Close()
+	if len(hpIDs) > 0 {
+		hps, err := s.humanPromptsForBatch(ctx, s.db.R, actor, &i.ProjectID, hpIDs)
+		if err != nil {
+			return nil, err
+		}
+		for idx, id := range hpByIdx {
+			if id != 0 {
+				out[idx].HumanPrompt = hps[id]
+			}
+		}
+	}
 	return out, s.commentFiles(ctx, i.ID, out)
 }
 
@@ -3114,14 +3160,26 @@ func (s *Service) addComment(ctx context.Context, t *tx, actor *Actor, i *Issue,
 		author = actor.ID()
 	}
 	agent := cmp(actor.TextAgent, actor.AgentName())
+	var humanPrompt sql.NullInt64
+	if agent != "" {
+		var hpErr error
+		if humanPrompt, hpErr = s.activeHumanPrompt(ctx, t, actor); hpErr != nil {
+			return nil, hpErr
+		}
+	}
 	sessID, sessTask := sessionStamp(ctx, t, actor)
-	res, err := t.ExecContext(ctx, `INSERT INTO comments(issue_id, author_id, agent, body, created_at, updated_at, session_id, session_issue_id) VALUES (?,?,?,?,?,?,?,?)`, i.ID, author, agent, body, now, now, sessID, sessTask)
+	res, err := t.ExecContext(ctx, `INSERT INTO comments(issue_id, author_id, agent, body, created_at, updated_at, session_id, session_issue_id, human_prompt_id) VALUES (?,?,?,?,?,?,?,?,?)`, i.ID, author, agent, body, now, now, sessID, sessTask, humanPrompt)
 	if err != nil {
 		return nil, err
 	}
 	c := &Comment{IssueID: i.ID, Body: body, CreatedAt: msTime(now), UpdatedAt: msTime(now), Agent: agent, Unreviewed: agent != ""}
 	if c.ID, err = res.LastInsertId(); err != nil {
 		return nil, err
+	}
+	if humanPrompt.Valid {
+		if c.HumanPrompt, err = s.humanPromptFor(ctx, t, actor, &i.ProjectID, humanPrompt); err != nil {
+			return nil, err
+		}
 	}
 	if actor.ID() != 0 {
 		r := actor.User.Ref()
@@ -3194,8 +3252,14 @@ func (s *Service) UpdateComment(ctx context.Context, actor *Actor, commentID int
 		}
 		now := s.nowMS()
 		commentAgent := cmp(actor.TextAgent, actor.AgentName())
-		if _, err := t.ExecContext(ctx, `UPDATE comments SET body = ?, updated_at = ?, agent = ?, reviewed_by = NULL, reviewed_at = NULL WHERE id = ?`,
-			body, now, commentAgent, commentID); err != nil {
+		var humanPrompt sql.NullInt64
+		if commentAgent != "" {
+			if humanPrompt, err = s.activeHumanPrompt(ctx, t, actor); err != nil {
+				return err
+			}
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE comments SET body = ?, updated_at = ?, agent = ?, reviewed_by = NULL, reviewed_at = NULL, human_prompt_id = ? WHERE id = ?`,
+			body, now, commentAgent, humanPrompt, commentID); err != nil {
 			return err
 		}
 		if _, err := t.ExecContext(ctx, `UPDATE issues SET updated_at = ? WHERE id = ?`, now, issueID); err != nil {

@@ -2,6 +2,7 @@ package kernel
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -109,6 +110,9 @@ func (k *Kernel) write(ctx context.Context, actor *Actor, skip int, f func(t *Tx
 	}()
 	if err := f(t); err != nil {
 		_ = sqlTx.Rollback()
+		if errors.Is(err, sql.ErrTxDone) && ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		if span != nil {
 			tracing.Fail(span, errorKind(err))
 		}
@@ -116,6 +120,9 @@ func (k *Kernel) write(ctx context.Context, actor *Actor, skip int, f func(t *Tx
 	}
 	t.RunDeferred()
 	if err := sqlTx.Commit(); err != nil {
+		if errors.Is(err, sql.ErrTxDone) && ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		if span != nil {
 			tracing.Fail(span, "commit")
 		}

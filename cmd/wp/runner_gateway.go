@@ -56,14 +56,23 @@ var gatewayPollEvery = 10 * time.Second
 
 // gatewayPollMaxMisses, gatewayPollMinMisses and gatewayPollFailAfter bound
 // consecutive poll failures (HTTP 5xx such as 502, transport errors, or
-// status "unknown" with error_kind "unreachable") before a gateway/audit job
-// fails fast as unreachable instead of looping until its 4h+ timeout (WP-2154).
-// The 10-minute window matches gatewayAdmitWait so normal Waypoint or gateway
-// deploys still recover cleanly.
+// status "unknown" with error_kind "unreachable"). The 10-minute consecutive
+// window matches gatewayAdmitWait so normal Waypoint or gateway deploys still
+// recover cleanly (WP-2154, Audit #4380.2). gatewayPollWindow* add a
+// sliding-window cap so flapping reachability (where an occasional HTTP 200
+// resets the consecutive counter) cannot keep a wedged task alive indefinitely
+// (WP-2362).
+// gatewayDefaultQueueMax enforces a hard queued bound (matching
+// core.GatewayQueueMax) even if an older server leaves GatewayQueueMax unset.
 var (
-	gatewayPollMaxMisses = 60
-	gatewayPollMinMisses = 3
-	gatewayPollFailAfter = 10 * time.Minute
+	gatewayPollMaxMisses       = 60
+	gatewayPollMinMisses       = 3
+	gatewayPollFailAfter       = 10 * time.Minute
+	gatewayPollWindow          = 20 * time.Minute
+	gatewayPollWindowMaxMisses = 75
+	gatewayPollWindowMinMisses = 6
+	gatewayPollWindowFailAfter = 12 * time.Minute
+	gatewayDefaultQueueMax     = core.GatewayQueueMax
 )
 
 // gatewayPollState carries the execution context shared between a fresh
@@ -295,30 +304,31 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			}
 			fmt.Fprintf(run.out, "The gateway took the audit as task %s (%s)\n", view.ID, view.Status)
 			if view.Status == "queued" {
-				queuedSince = time.Now()
+				queuedSince = p.clock()
 			}
 		}
 
-		said, misses := view.Status, 0
-		var missSince time.Time
-		var lastMissErr string
-		// When the task was first seen queued, zero once it runs; an
-		// "unknown" answer in between doesn't start the wait again. Only a
-		// job whose audit has a model to go on to bounds the wait
-		// (GatewayQueueMax, WP-2101). A running task has no such bound here:
-		// the gateway counts its tokens only as an attempt ends, so they
-		// don't show progress, and it ends a stalled agent itself (OpenLLMs
-		// ADR 0079).
+		said := view.Status
+		misses := newGatewayMissTracker(p.clock(), gatewayPollEvery)
+		// Always bound how long a task may wait in the gateway's queue
+		// (GatewayQueueMax, falling back to gatewayDefaultQueueMax, WP-2101,
+		// WP-2362). The bound is the task's time in that queue, which passes
+		// at the gateway whether or not this runner was awake to watch it, so
+		// it is read off the wall clock, not charged per poll as misses are.
+		// A running task has no bound here but the job's deadline: the
+		// gateway counts its tokens only as an attempt ends, so they don't
+		// show progress, and it ends a stalled agent itself (OpenLLMs ADR
+		// 0079) and the task at the run time Waypoint gave it. A tighter
+		// bound waits on a gateway liveness signal (WP-2382).
 		queueMax := time.Duration(in.GatewayQueueMax) * time.Second
+		if queueMax <= 0 {
+			queueMax = gatewayDefaultQueueMax
+		}
 
 		markedReady := false
 		if run.claimed != nil && (st.hx == nil || st.hx.panelDone()) {
 			p.markHandoffReady(run.job)
 			markedReady = true
-		}
-
-		pollTooLong := func() bool {
-			return misses >= gatewayPollMaxMisses || (misses >= gatewayPollMinMisses && !missSince.IsZero() && p.clock().Sub(missSince) >= gatewayPollFailAfter)
 		}
 
 		for view.Status == "queued" || view.Status == "running" || view.Status == "unknown" {
@@ -365,18 +375,17 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 					}
 					return failed("Waypoint no longer knows the audit's task: %v", err)
 				}
-				if misses++; misses == 1 {
-					missSince = p.clock()
+				now := p.clock()
+				if !misses.inStreak() {
 					fmt.Fprintf(run.out, "Can't ask Waypoint about the task (%v); asking again\n", err)
 				}
-				lastMissErr = err.Error()
-				if pollTooLong() {
+				if detail, failNow := misses.missed(now, err.Error()); failNow {
 					if !p.leaveHandoffReady(run.job) {
 						return saveCheckpoint(view, sent, queuedSince)
 					}
-					waited := p.clock().Sub(missSince).Round(time.Second)
+					p.logf("Job #%d: gateway task %s failed fast as unreachable (%s)", run.id, view.ID, detail)
 					p.gatewayCancel(run)
-					return gave(view, "unreachable", "Couldn't ask Waypoint about gateway task %s (%d consecutive errors over %s; last: %s).", view.ID, misses, waited, lastMissErr)
+					return gave(view, "unreachable", "Couldn't ask Waypoint about gateway task %s (%s).", view.ID, detail)
 				}
 				continue
 			}
@@ -390,44 +399,41 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 				// status from a newer gateway is a non-failure response that
 				// resets any prior error streak and keeps polling (WP-2154).
 				if view.ErrorKind == "unreachable" {
-					if misses++; misses == 1 {
-						missSince = p.clock()
+					now := p.clock()
+					if !misses.inStreak() {
 						fmt.Fprintf(run.out, "Waypoint can't reach the gateway about task %s (%s); asking again\n", view.ID, orStr(view.Error, view.ErrorKind))
 					}
-					lastMissErr = orStr(view.Error, view.ErrorKind)
-					if pollTooLong() {
+					if detail, failNow := misses.missed(now, orStr(view.Error, view.ErrorKind)); failNow {
 						if !p.leaveHandoffReady(run.job) {
 							return saveCheckpoint(view, sent, queuedSince)
 						}
-						waited := p.clock().Sub(missSince).Round(time.Second)
+						p.logf("Job #%d: gateway task %s failed fast as unreachable (%s)", run.id, view.ID, detail)
 						p.gatewayCancel(run)
-						return gave(view, "unreachable", "The gateway stayed unreachable for task %s (%d consecutive unknown answers over %s; last: %s).", view.ID, misses, waited, lastMissErr)
+						return gave(view, "unreachable", "The gateway stayed unreachable for task %s (%s).", view.ID, detail)
 					}
 				} else {
-					misses = 0
-					missSince = time.Time{}
-					lastMissErr = ""
+					misses.answered(p.clock())
 				}
 				continue
 			}
-			misses = 0
-			missSince = time.Time{}
-			lastMissErr = ""
+			misses.answered(p.clock())
 			if view.Status != said && (view.Status == "queued" || view.Status == "running") {
 				fmt.Fprintf(run.out, "Task %s is %s\n", view.ID, view.Status)
 				said = view.Status
 			}
+			now := p.clock()
 			switch view.Status {
 			case "running":
 				queuedSince = time.Time{}
 			case "queued":
 				if queuedSince.IsZero() {
-					queuedSince = time.Now()
+					queuedSince = now
 				}
-				if waited := time.Since(queuedSince); queueMax > 0 && waited >= queueMax {
+				if waited := now.Sub(queuedSince); queueMax > 0 && waited >= queueMax {
 					if !p.leaveHandoffReady(run.job) {
 						return saveCheckpoint(view, sent, queuedSince)
 					}
+					p.logf("Job #%d: gateway task %s cancelled after staying queued for %s", run.id, view.ID, waited.Round(time.Second))
 					p.gatewayCancel(run)
 					return gave(view, "queued_too_long", "The audit stayed queued at the gateway for %s without starting and was stopped, so Waypoint can go on to another model.", waited.Round(time.Second))
 				}

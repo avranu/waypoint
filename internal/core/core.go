@@ -99,6 +99,10 @@ type Service struct {
 	pushHTTP *http.Client
 	Hub      *Hub
 
+	// threadLocks orders forge resolve/unresolve calls on a pull request's
+	// finding threads against the findings' state changes (lockThreads).
+	threadLocks keyedMutex
+
 	k              *kernel.Kernel
 	mailer         *email.Mailer    // no access checks: automation sends through it
 	users          *users.Store     // no access checks: sign-in, and what other domains need
@@ -178,10 +182,12 @@ type Service struct {
 	enqueueJobFn func(ctx context.Context, s *Service, a *Actor, in RunnerJobInput) (*RunnerJob, error)
 	lookupJobFn  func(ctx context.Context, s *Service, id int64) (*RunnerJob, error)
 
-	baseUpdated     sync.Map
-	gatewayRefused  sync.Map
-	gatewayLimits   sync.Map
-	staleChecksRead sync.Map
+	baseUpdated             sync.Map
+	gatewayRefused          sync.Map
+	gatewayLimits           sync.Map
+	gatewayLimitsRefreshing atomic.Bool
+	gwHealth                gatewayHealth
+	staleChecksRead         sync.Map
 
 	footprintUnknown sync.Map
 
@@ -372,6 +378,13 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	forgeEgress := cfg.Egress
 	forgeEgress.AllowLoopback = true
 	d.SetSlowHandler(func(ss db.SlowStatement) { s.log.Info(ss.String()) })
+	d.SetCheckpointHandler(func(ev db.CheckpointIssue) {
+		if ev.Err != nil {
+			s.log.Warn("sqlite: WAL checkpoint failed", "err", ev.Err)
+			return
+		}
+		s.log.Warn("sqlite: WAL checkpoint blocked by active reader", "busy", ev.Busy, "log_pages", ev.LogPages, "checkpointed", ev.Checkpointed)
+	})
 	s.Forges = &httpForgeClient{http: forgeEgress.client(forgeTimeout), patient: forgeEgress.client(forgePatientTimeout)}
 	s.LLM = &httpLLM{http: forgeEgress.streamClient(llmHeaderTimeout)}
 	s.initAlignment(forgeEgress)

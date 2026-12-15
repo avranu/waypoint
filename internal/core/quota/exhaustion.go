@@ -119,10 +119,10 @@ func weekExhaustionThreshold(weekMax, weekEndHours float64, weekResetsAt *time.T
 	}
 	weekMax = min(weekMax, 100)
 	left := weekResetsAt.Sub(now).Hours()
-	if left >= 2*weekEndHours {
+	if left >= weekEndHours {
 		return base
 	}
-	rampedCap := weekMax + (100-weekMax)*min(1, (2*weekEndHours-max(left, 0))/weekEndHours)
+	rampedCap := weekMax + (100-weekMax)*min(1, (weekEndHours-max(left, 0))/weekEndHours)
 	rampedThresh := rampedCap - weekEndMarginPct
 	if rampedThresh < base {
 		return base
