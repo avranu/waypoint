@@ -409,12 +409,42 @@ const maxCLISessionsCreatedPerDay = 1024
 var activeCapErr = fmt.Sprintf("active CLI session limit reached (%d active in %dm); end stale sessions so pre-PR review can run",
 	maxActiveCLISessionsPerUser, int(sessionIdleAfter/time.Minute))
 
+// cliSessionTouchEvery bounds how often CLI header activity writes last_seen_at
+// to agent_sessions; shorter than liveSessionFresh so repeated CLI calls keep
+// the session fresh without a cache-staleness cliff (WP-2458).
+const cliSessionTouchEvery = time.Minute
+
+// CLISessionContext carries the session identity and working context headers
+// sent by a non-Claude CLI on API writes (WP-2021, WP-2228, WP-2361, WP-2458).
+type CLISessionContext struct {
+	CLIID    string
+	Machine  string
+	CLI      string
+	Cwd      string
+	Model    string
+	Effort   string
+	T3Thread string
+	TmuxPane string
+	Branch   string
+	Repo     string
+}
+
+func cleanSessionGitField(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 200 {
+		return ""
+	}
+	return s
+}
+
 // EnsureCLISession returns (creating if absent) the lightweight agent_sessions
 // row for a non-Claude agent harness identified by X-Waypoint-Session and
 // X-Waypoint-Session-CLI (WP-2021). Claude Code sessions still register via
 // SessionStart hooks.
 func (s *Service) EnsureCLISession(ctx context.Context, actor *Actor, cliID, machine, cliName, cwd string) int64 {
-	return s.EnsureCLISessionWithModel(ctx, actor, cliID, machine, cliName, cwd, "", "")
+	return s.EnsureCLISessionWithContext(ctx, actor, CLISessionContext{
+		CLIID: cliID, Machine: machine, CLI: cliName, Cwd: cwd,
+	})
 }
 
 // EnsureCLISessionWithModel is EnsureCLISession with the model and reasoning
@@ -432,54 +462,72 @@ func (s *Service) EnsureCLISession(ctx context.Context, actor *Actor, cliID, mac
 // a SessionStart hook; WP-2246 tracks attesting the model. Efforts are only
 // recorded, and rejecterModel takes the lowest, so they can't raise rank.
 func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, cliID, machine, cliName, cwd, model, effort string) int64 {
-	return s.EnsureCLISessionWithDelivery(ctx, actor, cliID, machine, cliName, cwd, model, effort, "", "")
+	return s.EnsureCLISessionWithContext(ctx, actor, CLISessionContext{
+		CLIID: cliID, Machine: machine, CLI: cliName, Cwd: cwd, Model: model, Effort: effort,
+	})
 }
 
 // EnsureCLISessionWithDelivery is EnsureCLISessionWithModel plus the session's
 // push delivery targets (X-Waypoint-T3-Thread and X-Waypoint-Tmux-Pane; WP-2361).
 func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor, cliID, machine, cliName, cwd, model, effort, t3Thread, tmuxPane string) int64 {
-	if actor == nil || actor.User == nil || actor.User.ID == 0 || !actor.IsAgent() {
+	return s.EnsureCLISessionWithContext(ctx, actor, CLISessionContext{
+		CLIID: cliID, Machine: machine, CLI: cliName, Cwd: cwd,
+		Model: model, Effort: effort, T3Thread: t3Thread, TmuxPane: tmuxPane,
+	})
+}
+
+// EnsureCLISessionWithContext returns (creating if absent) the agent_sessions
+// row for a non-Claude agent harness, recording delivery targets, model/effort,
+// and git branch/repo context while refreshing last_seen_at at least every
+// cliSessionTouchEvery (WP-2021, WP-2228, WP-2361, WP-2458).
+func (s *Service) EnsureCLISessionWithContext(ctx context.Context, actor *Actor, in CLISessionContext) int64 {
+	if actor == nil || actor.User == nil || actor.User.ID == 0 || !actor.IsAgent() || actor.RunnerJob != 0 {
 		return 0
 	}
-	cliID = strings.TrimSpace(cliID)
-	cliName = strings.ToLower(strings.TrimSpace(cliName))
+	cliID := strings.TrimSpace(in.CLIID)
+	cliName := strings.ToLower(strings.TrimSpace(in.CLI))
 	if cliID == "" || len(cliID) > 200 || cliName == "" || cliName == "claude" || len(cliName) > 40 {
 		return 0
 	}
-	machine = cmp(strings.TrimSpace(machine), "unknown")
+	machine := cmp(strings.TrimSpace(in.Machine), "unknown")
 	if len(machine) > 120 {
 		machine = machine[:120]
 	}
+	cwd := in.Cwd
 	if len(cwd) > 500 {
 		cwd = ""
 	}
-	model = strings.TrimSpace(model)
+	model := strings.TrimSpace(in.Model)
 	if len(model) > 100 || strings.EqualFold(model, "auto") {
 		model = ""
 	}
-	effort = strings.ToLower(strings.TrimSpace(effort))
+	effort := strings.ToLower(strings.TrimSpace(in.Effort))
 	if !slices.Contains(strength.Efforts, effort) {
 		effort = ""
 	}
 	if effort == "" && model != "" {
 		effort = strength.Parse(model, "").Effort
 	}
-	t3Thread = cleanT3ThreadID(t3Thread)
-	tmuxPane = cleanTmuxPane(tmuxPane)
+	t3Thread := cleanT3ThreadID(in.T3Thread)
+	tmuxPane := cleanTmuxPane(in.TmuxPane)
 	if t3Thread != "" {
 		// T3 and standalone tmux are mutually exclusive delivery targets.
 		tmuxPane = ""
 	}
+	branch := cleanSessionGitField(in.Branch)
+	repo := cleanSessionGitField(in.Repo)
 	key := fmt.Sprintf("%d|%s|%s", actor.User.ID, machine, cliID)
 	now := s.now()
 	s.sessCache.mu.Lock()
 	e, ok := s.sessCache.m[key]
 	s.sessCache.mu.Unlock()
-	if ok && e.ensured && now.Before(e.until) &&
+	if ok && e.ensured && now.Before(e.until) && !e.touchedAt.IsZero() && now.Sub(e.touchedAt) < cliSessionTouchEvery &&
 		(model == "" || model == e.model || model == e.reqModel) &&
 		(effort == "" || effort == e.effort || effort == e.reqEffort) &&
 		(t3Thread == "" || t3Thread == e.t3Thread || t3Thread == e.reqT3) &&
-		(tmuxPane == "" || tmuxPane == e.tmuxPane || tmuxPane == e.reqPane) {
+		(tmuxPane == "" || tmuxPane == e.tmuxPane || tmuxPane == e.reqPane) &&
+		(branch == "" || branch == e.branch) &&
+		(repo == "" || strings.EqualFold(repo, e.repo)) {
 		actor.SessionErr = ""
 		return e.id
 	}
@@ -488,7 +536,7 @@ func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor
 	// existed says the row was there before, so a failure here is not an
 	// insert race SessionForHeader could recover from.
 	var capErr string
-	var recordedModel, recordedEffort, recordedT3, recordedPane string
+	var recordedModel, recordedEffort, recordedT3, recordedPane, recordedBranch, recordedRepo string
 	var existed bool
 	at := now.UnixMilli()
 	agent := agentLabel(actor, cliName)
@@ -500,10 +548,11 @@ func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor
 				actor.User.ID, SessionIdle, SessionEnded, activeCutoff).Scan(&n)
 			return n, err
 		}
-		var curState, existingCLI, existingModel, existingT3, existingPane string
-		var curEnded sql.NullInt64
+		var curState, existingCLI, existingModel, existingT3, existingPane, existingCwd, existingBranch, existingRepo string
+		var curEnded, existingProject sql.NullInt64
 		var curSeen int64
-		if err := t.QueryRowContext(ctx, `SELECT id, state, ended_at, last_seen_at, cli, model, t3_thread_id, tmux_pane FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`, actor.User.ID, machine, cliID).Scan(&id, &curState, &curEnded, &curSeen, &existingCLI, &existingModel, &existingT3, &existingPane); err == nil && id != 0 {
+		if err := t.QueryRowContext(ctx, `SELECT id, state, ended_at, last_seen_at, cli, model, t3_thread_id, tmux_pane, cwd, branch, repo, project_id FROM agent_sessions WHERE user_id = ? AND machine = ? AND cli_id = ?`, actor.User.ID, machine, cliID).
+			Scan(&id, &curState, &curEnded, &curSeen, &existingCLI, &existingModel, &existingT3, &existingPane, &existingCwd, &existingBranch, &existingRepo, &existingProject); err == nil && id != 0 {
 			existed = true
 			counted := !curEnded.Valid && curState != SessionIdle && curState != SessionEnded && curSeen > activeCutoff
 			if !counted {
@@ -522,8 +571,30 @@ func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor
 			recordedModel = existingModel
 			recordedT3 = existingT3
 			recordedPane = existingPane
+			recordedBranch = existingBranch
+			recordedRepo = existingRepo
 			sets := []string{"last_seen_at = max(last_seen_at, ?)", "ended_at = NULL", "state = 'working'"}
 			args := []any{at}
+			if cwd != "" && cwd != existingCwd {
+				sets = append(sets, "cwd = ?")
+				args = append(args, cwd)
+			}
+			if branch != "" && branch != existingBranch {
+				sets = append(sets, "branch = ?")
+				args = append(args, branch)
+				recordedBranch = branch
+			}
+			if (repo != "" && !strings.EqualFold(repo, existingRepo)) || (repo != "" && !existingProject.Valid) {
+				sets = append(sets, "repo = ?")
+				args = append(args, repo)
+				recordedRepo = repo
+				var pid sql.NullInt64
+				if p := s.projectForRepo(ctx, t, actor, repo); p != 0 {
+					pid = sql.NullInt64{Int64: p, Valid: true}
+				}
+				sets = append(sets, "project_id = ?")
+				args = append(args, nullInt(ptrInt(pid)))
+			}
 			if t3Thread != "" && existingT3 == "" {
 				sets = append(sets, "t3_thread_id = ?")
 				args = append(args, t3Thread)
@@ -595,15 +666,23 @@ func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor
 			capErr = fmt.Sprintf("CLI session limit reached (%d new sessions in 24h); reuse a session id so pre-PR review can run", maxCLISessionsCreatedPerDay)
 			return nil
 		}
-		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, model, cwd, state, started_at, last_seen_at, kind, started_server, started_wp, via_header, t3_thread_id, tmux_pane)
-			VALUES (?,?,?,?,?,?,?,'working',?,?,?, ?,?, 1, ?, ?)`,
-			actor.User.ID, machine, cliID, cliName, agent, model, cwd, at, at, SessionYours, s.cfg.Version, actor.ClientVersion, t3Thread, tmuxPane)
+		var projectID sql.NullInt64
+		if repo != "" {
+			if p := s.projectForRepo(ctx, t, actor, repo); p != 0 {
+				projectID = sql.NullInt64{Int64: p, Valid: true}
+			}
+		}
+		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, model, cwd, repo, branch, project_id, state, started_at, last_seen_at, kind, started_server, started_wp, via_header, t3_thread_id, tmux_pane)
+			VALUES (?,?,?,?,?,?,?,?,?,?,'working',?,?,?, ?,?, 1, ?, ?)`,
+			actor.User.ID, machine, cliID, cliName, agent, model, cwd, repo, branch, nullInt(ptrInt(projectID)), at, at, SessionYours, s.cfg.Version, actor.ClientVersion, t3Thread, tmuxPane)
 		if err != nil {
 			return err
 		}
 		id, _ = res.LastInsertId()
 		recordedT3 = t3Thread
 		recordedPane = tmuxPane
+		recordedBranch = branch
+		recordedRepo = repo
 		src := "cli:" + cliName
 		if model != "" {
 			if err := s.observeValue(ctx, t, id, at, "model", model, src, map[string]string{}); err != nil {
@@ -619,8 +698,8 @@ func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor
 		}
 		t.emit(sessionEvent(EvSessionStarted, &AgentSession{
 			ID: id, userID: actor.User.ID, Machine: machine, CLIID: cliID, CLI: cliName,
-			Agent: agent, Model: model, Cwd: cwd, State: SessionWorking, Kind: SessionYours,
-			T3ThreadID: t3Thread, TmuxPane: tmuxPane,
+			Agent: agent, Model: model, Cwd: cwd, Repo: repo, Branch: branch, projectID: projectID,
+			State: SessionWorking, Kind: SessionYours, T3ThreadID: t3Thread, TmuxPane: tmuxPane,
 		}, nil))
 		return nil
 	})
@@ -652,9 +731,254 @@ func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor
 	if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
 		s.sessCache.m = map[string]sessionCacheEntry{}
 	}
-	s.sessCache.m[key] = sessionCacheEntry{id: id, model: recordedModel, effort: recordedEffort, reqModel: model, reqEffort: effort, t3Thread: recordedT3, tmuxPane: recordedPane, reqT3: t3Thread, reqPane: tmuxPane, until: now.Add(5 * time.Minute), ensured: true}
+	s.sessCache.m[key] = sessionCacheEntry{
+		id: id, model: recordedModel, effort: recordedEffort,
+		reqModel: model, reqEffort: effort,
+		t3Thread: recordedT3, tmuxPane: recordedPane, reqT3: t3Thread, reqPane: tmuxPane,
+		branch: recordedBranch, repo: recordedRepo,
+		touchedAt: now, until: now.Add(5 * time.Minute), ensured: true, working: true,
+	}
 	s.sessCache.mu.Unlock()
 	return id
+}
+
+// RecordSessionActivity refreshes last_seen_at and records git context and
+// delivery targets for an already-registered session on CLI API calls
+// (WP-2361, WP-2458). Reads (isWrite=false) only refresh sessions already in
+// the working state so a read never revives an idle, waiting, or ended
+// session; writes never revive an explicitly ended session.
+func (s *Service) RecordSessionActivity(ctx context.Context, actor *Actor, sessionID int64, cliID, machine, t3Thread, tmuxPane, branch, repo string, isWrite bool) {
+	if actor == nil || actor.User == nil || actor.User.ID == 0 || actor.RunnerJob != 0 || sessionID == 0 {
+		return
+	}
+	t3Thread = cleanT3ThreadID(t3Thread)
+	tmuxPane = cleanTmuxPane(tmuxPane)
+	if t3Thread != "" {
+		tmuxPane = ""
+	}
+	branch = cleanSessionGitField(branch)
+	repo = cleanSessionGitField(repo)
+	machine = strings.TrimSpace(machine)
+	cliID = strings.TrimSpace(cliID)
+	key := fmt.Sprintf("%d|%s|%s", actor.User.ID, machine, cliID)
+	now := s.now()
+	s.sessCache.mu.Lock()
+	e, ok := s.sessCache.m[key]
+	s.sessCache.mu.Unlock()
+	if ok && e.id == sessionID && now.Before(e.until) && !e.touchedAt.IsZero() && now.Sub(e.touchedAt) < cliSessionTouchEvery &&
+		((!isWrite && !e.working) ||
+			((t3Thread == "" || t3Thread == e.t3Thread || t3Thread == e.reqT3) &&
+				(tmuxPane == "" || tmuxPane == e.tmuxPane || tmuxPane == e.reqPane) &&
+				(branch == "" || branch == e.branch) &&
+				(repo == "" || strings.EqualFold(repo, e.repo)) &&
+				(!isWrite || e.working))) {
+		return
+	}
+	cacheResult := func(recT3, recPane, recBranch, recRepo string, working bool) {
+		s.sessCache.mu.Lock()
+		if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
+			s.sessCache.m = map[string]sessionCacheEntry{}
+		}
+		cur, exists := s.sessCache.m[key]
+		if !exists || cur.id != sessionID {
+			cur = sessionCacheEntry{id: sessionID}
+		}
+		cur.t3Thread = recT3
+		cur.tmuxPane = recPane
+		if working {
+			if t3Thread != "" {
+				cur.reqT3 = t3Thread
+			}
+			if tmuxPane != "" {
+				cur.reqPane = tmuxPane
+			}
+		}
+		cur.branch = recBranch
+		cur.repo = recRepo
+		cur.working = working
+		cur.touchedAt = now
+		cur.until = now.Add(5 * time.Minute)
+		s.sessCache.m[key] = cur
+		s.sessCache.mu.Unlock()
+	}
+	if !isWrite {
+		var curState, curT3, curPane, curBranch, curRepo string
+		var curEnded, curProject sql.NullInt64
+		if err := s.db.R.QueryRowContext(ctx, `SELECT state, ended_at, t3_thread_id, tmux_pane, branch, repo, project_id FROM agent_sessions WHERE id = ? AND user_id = ?`, sessionID, actor.User.ID).
+			Scan(&curState, &curEnded, &curT3, &curPane, &curBranch, &curRepo, &curProject); err != nil {
+			return
+		}
+		if curEnded.Valid || curState != SessionWorking {
+			cacheResult(curT3, curPane, curBranch, curRepo, false)
+			return
+		}
+	}
+	at := now.UnixMilli()
+	var recT3, recPane, recBranch, recRepo string
+	var isWorking bool
+	err := s.write(ctx, actor, func(t *tx) error {
+		var curState, curT3, curPane, curBranch, curRepo string
+		var curEnded, curProject sql.NullInt64
+		if err := t.QueryRowContext(ctx, `SELECT state, ended_at, t3_thread_id, tmux_pane, branch, repo, project_id FROM agent_sessions WHERE id = ? AND user_id = ?`, sessionID, actor.User.ID).
+			Scan(&curState, &curEnded, &curT3, &curPane, &curBranch, &curRepo, &curProject); err != nil {
+			return err
+		}
+		recT3, recPane, recBranch, recRepo = curT3, curPane, curBranch, curRepo
+		if curEnded.Valid || curState == SessionEnded {
+			return nil
+		}
+		if !isWrite && curState != SessionWorking {
+			return nil
+		}
+		sets := []string{"last_seen_at = max(last_seen_at, ?)"}
+		args := []any{at}
+		if isWrite && curState != SessionWorking {
+			sets = append(sets, "state = 'working'")
+		}
+		isWorking = true
+		if t3Thread != "" && curT3 == "" {
+			sets, args = append(sets, "t3_thread_id = ?"), append(args, t3Thread)
+			recT3 = t3Thread
+			if curPane != "" {
+				sets = append(sets, "tmux_pane = ''")
+				recPane = ""
+			}
+		}
+		if tmuxPane != "" && curPane == "" && recT3 == "" {
+			sets, args = append(sets, "tmux_pane = ?"), append(args, tmuxPane)
+			recPane = tmuxPane
+		}
+		if branch != "" && branch != curBranch {
+			sets, args = append(sets, "branch = ?"), append(args, branch)
+			recBranch = branch
+		}
+		if (repo != "" && !strings.EqualFold(repo, curRepo)) || (repo != "" && !curProject.Valid) {
+			sets, args = append(sets, "repo = ?"), append(args, repo)
+			recRepo = repo
+			var pid sql.NullInt64
+			if p := s.projectForRepo(ctx, t, actor, repo); p != 0 {
+				pid = sql.NullInt64{Int64: p, Valid: true}
+			}
+			sets, args = append(sets, "project_id = ?"), append(args, nullInt(ptrInt(pid)))
+		}
+		// #nosec G202 -- fixed column assignments; values are bound
+		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET `+strings.Join(sets, ", ")+` WHERE id = ? AND user_id = ?`, append(args, sessionID, actor.User.ID)...); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return
+	}
+	cacheResult(recT3, recPane, recBranch, recRepo, isWorking)
+}
+
+// HeartbeatSession records an explicit liveness heartbeat for the calling
+// agent session (e.g. while `wp test` or `wp slot run` waits for a local slot
+// or runs tests; WP-2458). Always refreshes last_seen_at in the DB without
+// reviving an explicitly ended session.
+func (s *Service) HeartbeatSession(ctx context.Context, actor *Actor, cliID, machine, branch, repo string) error {
+	if actor == nil || actor.User == nil || actor.User.ID == 0 {
+		return ErrUnauthorized
+	}
+	if !actor.IsAgent() || actor.RunnerJob != 0 {
+		return ErrForbidden
+	}
+	if actor.Session == 0 {
+		return invalid("no active session")
+	}
+	branch = cleanSessionGitField(branch)
+	repo = cleanSessionGitField(repo)
+	machine = strings.TrimSpace(machine)
+	cliID = strings.TrimSpace(cliID)
+	now := s.now()
+	at := now.UnixMilli()
+	var recBranch, recRepo string
+	var updated bool
+	err := s.write(ctx, actor, func(t *tx) error {
+		var curState, curBranch, curRepo string
+		var curEnded, curProject sql.NullInt64
+		if err := t.QueryRowContext(ctx, `SELECT state, ended_at, branch, repo, project_id FROM agent_sessions WHERE id = ? AND user_id = ?`, actor.Session, actor.User.ID).
+			Scan(&curState, &curEnded, &curBranch, &curRepo, &curProject); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return notFound("session")
+			}
+			return err
+		}
+		recBranch, recRepo = curBranch, curRepo
+		if curEnded.Valid || curState == SessionEnded {
+			return nil
+		}
+		sets := []string{"last_seen_at = max(last_seen_at, ?)", "state = 'working'"}
+		args := []any{at}
+		if branch != "" && branch != curBranch {
+			sets, args = append(sets, "branch = ?"), append(args, branch)
+			recBranch = branch
+		}
+		if (repo != "" && !strings.EqualFold(repo, curRepo)) || (repo != "" && !curProject.Valid) {
+			sets, args = append(sets, "repo = ?"), append(args, repo)
+			recRepo = repo
+			var pid sql.NullInt64
+			if p := s.projectForRepo(ctx, t, actor, repo); p != 0 {
+				pid = sql.NullInt64{Int64: p, Valid: true}
+			}
+			sets, args = append(sets, "project_id = ?"), append(args, nullInt(ptrInt(pid)))
+		}
+		// #nosec G202 -- fixed column assignments; values are bound
+		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET `+strings.Join(sets, ", ")+` WHERE id = ? AND user_id = ? AND ended_at IS NULL`, append(args, actor.Session, actor.User.ID)...); err != nil {
+			return err
+		}
+		updated = true
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if updated && cliID != "" {
+		keys := []string{fmt.Sprintf("%d|%s|%s", actor.User.ID, machine, cliID)}
+		if machine == "" {
+			keys = append(keys, fmt.Sprintf("%d|unknown|%s", actor.User.ID, cliID))
+		}
+		s.sessCache.mu.Lock()
+		if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
+			s.sessCache.m = map[string]sessionCacheEntry{}
+		}
+		for i, key := range keys {
+			cur, exists := s.sessCache.m[key]
+			if i > 0 && (!exists || cur.id != actor.Session) {
+				continue
+			}
+			if !exists || cur.id != actor.Session {
+				cur = sessionCacheEntry{id: actor.Session}
+			}
+			cur.branch = recBranch
+			cur.repo = recRepo
+			cur.touchedAt = now
+			cur.working = true
+			cur.until = now.Add(5 * time.Minute)
+			s.sessCache.m[key] = cur
+		}
+		s.sessCache.mu.Unlock()
+	}
+	return nil
+}
+
+// invalidateSessionCache drops cached entries for a session whose state changed
+// via hook (Stop / SessionEnd) so subsequent calls do not rely on stale state.
+func (s *Service) invalidateSessionCache(userID int64, machine, cliID string) {
+	if userID == 0 || cliID == "" {
+		return
+	}
+	m := strings.TrimSpace(machine)
+	id := strings.TrimSpace(cliID)
+	s.sessCache.mu.Lock()
+	delete(s.sessCache.m, fmt.Sprintf("%d|%s|%s", userID, m, id))
+	if m == "" {
+		delete(s.sessCache.m, fmt.Sprintf("%d|unknown|%s", userID, id))
+	} else {
+		delete(s.sessCache.m, fmt.Sprintf("%d||%s", userID, id))
+	}
+	s.sessCache.mu.Unlock()
 }
 
 // RecordSessionDelivery records X-Waypoint-T3-Thread and X-Waypoint-Tmux-Pane
@@ -662,7 +986,7 @@ func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor
 // or a non-Claude session on a read/ship-news call; WP-2361). Cached via
 // sessCache so repeated identical headers incur no DB write.
 func (s *Service) RecordSessionDelivery(ctx context.Context, actor *Actor, sessionID int64, cliID, machine, t3Thread, tmuxPane string) {
-	if actor == nil || actor.User == nil || actor.User.ID == 0 || sessionID == 0 {
+	if actor == nil || actor.User == nil || actor.User.ID == 0 || actor.RunnerJob != 0 || sessionID == 0 {
 		return
 	}
 	t3Thread = cleanT3ThreadID(t3Thread)
@@ -759,11 +1083,15 @@ type sessionCacheEntry struct {
 	tmuxPane  string
 	reqT3     string
 	reqPane   string
+	branch    string
+	repo      string
+	touchedAt time.Time
 	until     time.Time
 	// ensured: EnsureCLISession registered or revived the row under the
 	// active cap. A lookup-only entry from SessionForHeader may name an idle
 	// row, so EnsureCLISession must not short-circuit on it (WP-2242).
 	ensured bool
+	working bool
 }
 
 const sessionCols = `s.id, s.user_id, s.machine, s.cli_id, s.cli, s.agent, s.model, s.cwd, s.repo, s.branch, s.worktree, s.project_id, s.issue_id,
@@ -1505,6 +1833,11 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 	}
 	if res.Text != "" || res.Await > 0 {
 		res.End = false
+	}
+	for _, ev := range evs {
+		if ev.Event == "Stop" || ev.Event == "SessionEnd" || ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" {
+			s.invalidateSessionCache(actor.ID(), ev.Machine, ev.SessionID)
+		}
 	}
 	s.publishSession(ctx, res.Session)
 	return res, nil

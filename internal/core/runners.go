@@ -1025,10 +1025,37 @@ const jobFeatureCol = `CASE WHEN kind = '` + JobSession + `' AND coalesce(json_e
 // so what a job waits for (queuedWhy) agrees with what a runner may claim.
 const jobFeatureColJ = `CASE WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `' ELSE '' END`
 
+// babysitJobLiveSessionQ reports whether queued job jobID is a non-audit
+// babysit round whose PR currently has an active live agent session working on
+// its branch, linked task, or PR claim (WP-2458).
+func (s *Service) babysitJobLiveSessionQ(ctx context.Context, q queryer, jobID int64) (prID int64, deferring bool) {
+	var kind, source string
+	var sourceID int64
+	if err := q.QueryRowContext(ctx, `SELECT kind, source, source_id FROM runner_jobs WHERE id = ?`, jobID).Scan(&kind, &source, &sourceID); err != nil {
+		return 0, false
+	}
+	if source != babysitSource || kind == JobAudit || sourceID == 0 {
+		return 0, false
+	}
+	b, err := scanBabysit(q.QueryRowContext(ctx, `SELECT `+babysitCols+babysitFrom+` WHERE b.id = ? AND b.ended_at IS NULL`, sourceID))
+	if err != nil || b == nil {
+		return 0, false
+	}
+	pr, err := s.prByID(ctx, q, b.PRID)
+	if err != nil || pr == nil {
+		return 0, false
+	}
+	if _, ok := s.liveSessionOnPRQ(ctx, q, b, pr); !ok {
+		return 0, false
+	}
+	return pr.ID, true
+}
+
 // claimable lists up to ten queued jobs of one claimOrder query that the
 // runner may take, leaving out reviewer audits that defer to a sibling's
-// panel (deferrals). It looks through the queue a page at a time: older jobs
-// this runner can't take must not hide the ones it can.
+// panel (deferrals) and babysit rounds whose PR has an active live session.
+// It looks through the queue a page at a time: older jobs this runner can't
+// take must not hide the ones it can.
 func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []string, deferrals *panelDeferrals) ([]int64, error) {
 	const page = 100
 	var ids []int64
@@ -1043,8 +1070,9 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 			return nil, err
 		}
 		type cand struct {
-			id      int64
-			isAudit bool
+			id        int64
+			isAudit   bool
+			isBabysit bool
 		}
 		var pageCands []cand
 		seen := 0
@@ -1060,7 +1088,11 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 				continue
 			}
 			if _, ok := claimLane(r, n, lanes); ok && runnerCanTake(r, n) {
-				pageCands = append(pageCands, cand{id: id, isAudit: n.kind == JobAudit && n.source == auditSource})
+				pageCands = append(pageCands, cand{
+					id:        id,
+					isAudit:   n.kind == JobAudit && n.source == auditSource,
+					isBabysit: n.source == babysitSource && n.kind != JobAudit,
+				})
 			}
 		}
 		rows.Close()
@@ -1070,6 +1102,12 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 		for _, c := range pageCands {
 			if c.isAudit && deferrals.defers(ctx, c.id) {
 				continue
+			}
+			if c.isBabysit {
+				if prID, deferring := s.babysitJobLiveSessionQ(ctx, s.db.R, c.id); deferring {
+					s.nudgeBabysit(prID, false)
+					continue
+				}
 			}
 			ids = append(ids, c.id)
 			if len(ids) == 10 {
@@ -1137,6 +1175,12 @@ func (s *Service) frontRounds(ctx context.Context, r *Runner, lanes []string) ([
 			continue
 		}
 		if _, ok := claimLane(r, f.needs, lanes); ok && runnerCanTake(r, f.needs) {
+			if f.needs.source == babysitSource && f.needs.kind != JobAudit {
+				if prID, deferring := s.babysitJobLiveSessionQ(ctx, s.db.R, f.id); deferring {
+					s.nudgeBabysit(prID, false)
+					continue
+				}
+			}
 			ids = append(ids, f.id)
 			if len(ids) == 10 {
 				break
@@ -1190,12 +1234,23 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 		signer := s.sandboxSigner(ctx, r)
 		var claim *RunnerClaim
 		deferred := false
+		var nudgePRs []int64
 		err = s.write(ctx, actor, func(t *tx) error {
+			deferred = false
+			nudgePRs = nil
 			inTx := s.panelDeferralsQ(t)
 			for _, id := range ids {
 				if inTx.defers(ctx, id) {
 					deferred = true
 					s.log.InfoContext(ctx, "deferring sibling audit claim while sibling panel runs", "job", id)
+					continue
+				}
+				if prID, deferring := s.babysitJobLiveSessionQ(ctx, t, id); deferring {
+					deferred = true
+					if !slices.Contains(nudgePRs, prID) {
+						nudgePRs = append(nudgePRs, prID)
+					}
+					s.log.InfoContext(ctx, "deferring queued babysit round while live session is active on PR", "job", id, "pr", prID)
 					continue
 				}
 				var c RunnerClaim
@@ -1263,6 +1318,9 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 			}
 			return nil
 		})
+		for _, prID := range nudgePRs {
+			s.nudgeBabysit(prID, false)
+		}
 		if err != nil || claim != nil || !deferred || attempt == 1 {
 			return claim, err
 		}

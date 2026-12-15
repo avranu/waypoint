@@ -382,10 +382,16 @@ func (c *cli) harnessModelEffort(cliName, sessionID string) (model, effort strin
 		return "", ""
 	}
 	key := cliName + "|" + sessionID
+	c.harnessModelMu.Lock()
 	if c.harnessModelKey == key {
-		return c.harnessModelVal, c.harnessEffortVal
+		m, eff := c.harnessModelVal, c.harnessEffortVal
+		c.harnessModelMu.Unlock()
+		return m, eff
 	}
+	c.harnessModelMu.Unlock()
 	m, eff := harnessSessionModel(cliName, sessionID, "")
+	c.harnessModelMu.Lock()
 	c.harnessModelKey, c.harnessModelVal, c.harnessEffortVal = key, m, eff
+	c.harnessModelMu.Unlock()
 	return m, eff
 }

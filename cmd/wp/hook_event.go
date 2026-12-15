@@ -384,6 +384,66 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 		}
 	}
 	req.Header.Set("X-Waypoint-Machine", cmpStr(os.Getenv("WAYPOINT_MACHINE"), machineName()))
+	if cwd != "" && strings.TrimSpace(os.Getenv(runnerJobEnv)) == "" {
+		repo, branch := c.sessionGitHeaders(cwd)
+		if branch != "" {
+			req.Header.Set("X-Waypoint-Branch", branch)
+		}
+		if repo != "" {
+			req.Header.Set("X-Waypoint-Repo", repo)
+		}
+	}
+}
+
+// sessionGitHeaders resolves the repository slug and current branch for cwd,
+// caching per directory on c so repeated HTTP calls in one wp invocation do
+// not re-run git (WP-2458). Outside a git work tree both are empty.
+func (c *cli) sessionGitHeaders(cwd string) (repo, branch string) {
+	if cwd == "" {
+		return "", ""
+	}
+	c.gitHeaderMu.Lock()
+	if c.gitHeaderSet && c.gitHeaderDir == cwd {
+		repo, branch = c.gitHeaderRepo, c.gitHeaderBranch
+		c.gitHeaderMu.Unlock()
+		return repo, branch
+	}
+	c.gitHeaderMu.Unlock()
+
+	git := func(args ...string) string {
+		cmd := exec.Command("git", append([]string{"-C", cwd}, args...)...) // #nosec G204 -- fixed subcommand; cwd is the working directory
+		out, err := cmd.Output()
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(out))
+	}
+	branch = git("symbolic-ref", "--short", "-q", "HEAD")
+	if branch == "" {
+		if git("rev-parse", "--is-inside-work-tree") != "true" {
+			c.gitHeaderMu.Lock()
+			c.gitHeaderDir, c.gitHeaderRepo, c.gitHeaderBranch, c.gitHeaderSet = cwd, "", "", true
+			c.gitHeaderMu.Unlock()
+			return "", ""
+		}
+		if sha := git("rev-parse", "--short", "HEAD"); sha != "" {
+			branch = "(detached " + sha + ")"
+		}
+	}
+	remote := git("remote", "get-url", "origin")
+	if remote == "" {
+		if first := strings.Fields(git("remote")); len(first) > 0 && codeindex.CheckRef(first[0]) == nil {
+			remote = git("remote", "get-url", first[0])
+		}
+	}
+	if r, err := repoFromRemote(remote); err == nil {
+		repo = r
+	}
+
+	c.gitHeaderMu.Lock()
+	c.gitHeaderDir, c.gitHeaderRepo, c.gitHeaderBranch, c.gitHeaderSet = cwd, repo, branch, true
+	c.gitHeaderMu.Unlock()
+	return repo, branch
 }
 
 // sessionIn is the session a command run in dir belongs to: the one that

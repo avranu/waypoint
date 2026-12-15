@@ -98,6 +98,11 @@ type Babysit struct {
 	// Waypoint put the rounds on their runners (an automation's saver, an
 	// armer, a project's fallback owner), 0 when they started it themselves.
 	ownerProject int64
+	// liveDeferSHA and liveDeferAt record when live-session deferral first
+	// started for a head SHA so expiry survives transitioning to BabysitWorking
+	// when the replacement round is queued (WP-2458).
+	liveDeferSHA string
+	liveDeferAt  int64
 }
 
 // dependencyAgeRule is told to every round, the assessor's too: a version
@@ -237,7 +242,7 @@ type BabysitInput struct {
 
 const babysitCols = `b.id, b.pr_id, b.state, b.round, b.max_rounds, b.max_repeats, b.model, b.owner_id, coalesce(o.username, ''), coalesce(nullif(o.display_name, ''), o.username, ''),
 	coalesce(s.username, ''), b.started_agent, b.started_via, coalesce(b.session_id, 0), b.head_sha, b.round_sha, coalesce(b.job_id, 0), b.wait, b.streaks, b.rounds,
-	b.told, coalesce(b.synced_at, 0), b.end_reason, b.created_at, b.updated_at, b.ended_at, b.notify_end, b.blocking, b.fault_reruns, b.flake_rerun, coalesce(b.wait_at, b.updated_at), b.limited_until, b.limited_tries, coalesce(b.prev_streaks, ''), b.limited_at, b.author_handoffs, b.owner_project_id`
+	b.told, coalesce(b.synced_at, 0), b.end_reason, b.created_at, b.updated_at, b.ended_at, b.notify_end, b.blocking, b.fault_reruns, b.flake_rerun, coalesce(b.wait_at, b.updated_at), b.limited_until, b.limited_tries, coalesce(b.prev_streaks, ''), b.limited_at, b.author_handoffs, b.owner_project_id, b.live_defer_sha, b.live_defer_at`
 
 const babysitFrom = ` FROM babysits b LEFT JOIN users o ON o.id = b.owner_id LEFT JOIN users s ON s.id = b.started_by`
 
@@ -248,7 +253,7 @@ func scanBabysit(sc interface{ Scan(...any) error }) (*Babysit, error) {
 	var ended sql.NullInt64
 	if err := sc.Scan(&b.ID, &b.PRID, &b.State, &b.Round, &b.MaxRounds, &b.MaxRepeats, &b.Model, &b.ownerID, &b.Owner.Username, &b.Owner.DisplayName,
 		&b.StartedBy, &b.Agent, &b.Via, &b.sessionID, &b.HeadSHA, &b.RoundSHA, &b.JobID, &b.Wait, &streaks, &rounds,
-		&b.told, &b.syncedAt, &b.EndReason, &created, &updated, &ended, &b.Notify, &b.Blocking, &b.faultReruns, &b.flakeRerun, &waitAt, &b.limitedUntil, &b.limitTries, &b.prevStreaks, &b.limitedAt, &b.handoffs, &b.ownerProject); err != nil {
+		&b.told, &b.syncedAt, &b.EndReason, &created, &updated, &ended, &b.Notify, &b.Blocking, &b.faultReruns, &b.flakeRerun, &waitAt, &b.limitedUntil, &b.limitTries, &b.prevStreaks, &b.limitedAt, &b.handoffs, &b.ownerProject, &b.liveDeferSHA, &b.liveDeferAt); err != nil {
 		return nil, err
 	}
 	b.Owner.ID = b.ownerID
@@ -777,12 +782,32 @@ func eventPRID(e *Event) int64 {
 	return 0
 }
 
-// babysitEvents are what moves a babysit on: news of its pull request.
-var babysitEvents = []string{EvPRUpdated, EvPRActivity, EvPRReview, EvPRComment, EvPRCI, EvPRReviewGate, EvBotRun, EvCodeAudit, EvExternalPRMerged, EvExternalPROpened, EvExternalPRClosed}
+// babysitEvents are what moves a babysit on: news of its pull request, or an
+// agent session ending/finishing while a babysit defers to a live session.
+var babysitEvents = []string{EvPRUpdated, EvPRActivity, EvPRReview, EvPRComment, EvPRCI, EvPRReviewGate, EvBotRun, EvCodeAudit, EvExternalPRMerged, EvExternalPROpened, EvExternalPRClosed, EvSessionEnded, EvSessionFinished}
 
 // onBabysitEvent looks again at a babysat pull request an event is about.
 func (s *Service) onBabysitEvent(ctx context.Context, e *Event) {
 	if !slices.Contains(babysitEvents, e.Kind) {
+		return
+	}
+	if e.Kind == EvSessionEnded || e.Kind == EvSessionFinished {
+		rows, err := s.db.R.QueryContext(ctx, `SELECT pr_id FROM babysits WHERE ended_at IS NULL AND state = ? AND (wait LIKE ? OR wait LIKE ?)`,
+			BabysitWatching, liveSessionWaitPrefix+"%", "%"+earlyRoundHeldSep+liveSessionWaitPrefix+"%")
+		if err == nil {
+			var prIDs []int64
+			for rows.Next() {
+				var prID int64
+				if rows.Scan(&prID) == nil {
+					prIDs = append(prIDs, prID)
+				}
+			}
+			rows.Close()
+			for _, prID := range prIDs {
+				s.nudgeBabysit(prID, false)
+			}
+		}
+		s.kickRunners()
 		return
 	}
 	id := eventPRID(e)
@@ -1524,11 +1549,14 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 	}
 	if pr.HeadSHA != "" && !sameSHA(pr.HeadSHA, b.HeadSHA) {
 		s.promoteFixing(ctx, pr)
-		patch := map[string]any{"head_sha": pr.HeadSHA}
+		// A new push resets the per-head live-session deferral budget (WP-2021, WP-2458).
+		patch := map[string]any{
+			"head_sha":       pr.HeadSHA,
+			"live_defer_sha": "",
+			"live_defer_at":  int64(0),
+		}
 		if isLiveSessionWait(b.Wait) {
-			// A new push resets the per-head live-session deferral budget (WP-2021).
 			patch["wait"] = ""
-			patch["wait_at"] = int64(0)
 			b.Wait = ""
 			b.WaitSince = time.Time{}
 		}
@@ -1538,6 +1566,8 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 			}
 		}
 		b.HeadSHA = pr.HeadSHA
+		b.liveDeferSHA = ""
+		b.liveDeferAt = 0
 		s.settleHandoffs(ctx, b, pr, "")
 		sync = true
 	}
@@ -1563,6 +1593,14 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 			return
 		}
 		if err == nil && job != nil && (job.State == "queued" || job.State == "running") {
+			if job.State == "queued" {
+				if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
+					if s.withdrawQueuedRoundWhy(ctx, b, pr, b.JobID, "Withdrawn: live session "+who+" is active on the branch.") {
+						s.setState(ctx, b, pr, BabysitWatching, liveSessionWaitPrefix+who+" to finish pushing")
+						return
+					}
+				}
+			}
 			s.setState(ctx, b, pr, BabysitWorking, s.roundWait(ctx, b.Round, b.JobID))
 			return
 		}
@@ -1931,10 +1969,10 @@ func (s *Service) roundComments(ctx context.Context, b *Babysit, pr *PullRequest
 
 // liveSessionFresh is how recently a live session must have shown activity
 // to hold off a babysit round on its branch, linked task or PR claim
-// (WP-1420, WP-1982, WP-2021).
+// (WP-1420, WP-1982, WP-2021, WP-2458).
 const (
-	liveSessionFresh      = 5 * time.Minute
-	liveSessionDeferMax   = 20 * time.Minute
+	liveSessionFresh      = 10 * time.Minute
+	liveSessionDeferMax   = 30 * time.Minute
 	liveSessionWaitPrefix = "waiting for live session "
 	earlyRoundHeldSep     = "; a round for its review work is held: "
 )
@@ -1946,25 +1984,45 @@ func isLiveSessionWait(wait string) bool {
 // liveSessionOnPR reports whether an active live agent session is currently
 // working on this PR's branch, linked task or PR claim, so the babysitter
 // should defer instead of launching a competing runner round (WP-1420,
-// WP-1982, WP-2021). Bounded by liveSessionDeferMax on the same head so an
-// abandoned or stuck session never wedges a PR.
+// WP-1982, WP-2021, WP-2458). Bounded by liveSessionDeferMax on the same head
+// so an abandoned or stuck session never wedges a PR.
 func (s *Service) liveSessionOnPR(ctx context.Context, b *Babysit, pr *PullRequest) (who string, deferring bool) {
+	return s.liveSessionOnPRQ(ctx, s.db.R, b, pr)
+}
+
+func (s *Service) liveSessionOnPRQ(ctx context.Context, q queryer, b *Babysit, pr *PullRequest) (who string, deferring bool) {
+	if b == nil || pr == nil {
+		return "", false
+	}
+	if sameSHA(b.liveDeferSHA, pr.HeadSHA) && b.liveDeferAt > 0 && s.now().Sub(msTime(b.liveDeferAt)) >= liveSessionDeferMax {
+		return "", false
+	}
 	if b.State == BabysitWatching && isLiveSessionWait(b.Wait) && sameSHA(b.HeadSHA, pr.HeadSHA) && !b.WaitSince.IsZero() && s.now().Sub(b.WaitSince) >= liveSessionDeferMax {
 		return "", false
 	}
 	now := s.now()
 	cutoff := now.Add(-liveSessionFresh).UnixMilli()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT x.id, coalesce(x.title, ''), coalesce(x.agent, '')
+	rows, err := q.QueryContext(ctx, `SELECT DISTINCT x.id, coalesce(x.title, ''), coalesce(x.agent, '')
 		FROM agent_sessions x
 		WHERE x.ended_at IS NULL AND x.state = 'working' AND x.last_seen_at >= ?
 			AND (
-				(x.branch != '' AND x.branch = ? AND (x.repo = '' OR lower(x.repo) = lower(?)))
+				(? != '' AND x.branch != '' AND x.branch = ? AND (x.repo = '' OR lower(x.repo) = lower(?)))
 				OR EXISTS (
 					SELECT 1 FROM agent_runs r
 					JOIN external_links el ON el.issue_id = r.issue_id
 					WHERE r.session_id = x.id AND r.ended_at IS NULL
 						AND r.session_id != ?
-						AND ((el.kind = 'pull' AND lower(el.repo) = lower(?) AND el.number = ?) OR el.url = ?)
+						AND (x.branch = '' OR x.branch = ?)
+						AND ((el.kind = 'pull' AND lower(el.repo) = lower(?) AND el.number = ?) OR (? != '' AND el.url = ?))
+				)
+				OR (
+					x.issue_id IS NOT NULL AND x.id != ?
+					AND (x.branch = '' OR x.branch = ?)
+					AND EXISTS (
+						SELECT 1 FROM external_links el
+						WHERE el.issue_id = x.issue_id
+							AND ((el.kind = 'pull' AND lower(el.repo) = lower(?) AND el.number = ?) OR (? != '' AND el.url = ?))
+					)
 				)
 				OR EXISTS (
 					SELECT 1 FROM pr_claims c
@@ -1974,7 +2032,11 @@ func (s *Service) liveSessionOnPR(ctx context.Context, b *Babysit, pr *PullReque
 				)
 			)
 		ORDER BY x.last_seen_at DESC`,
-		cutoff, pr.HeadRef, pr.Repo, b.sessionID, pr.Repo, pr.Number, pr.URL, pr.ID, now.UnixMilli(), b.sessionID, pr.HeadRef)
+		cutoff,
+		pr.HeadRef, pr.HeadRef, pr.Repo,
+		b.sessionID, pr.HeadRef, pr.Repo, pr.Number, pr.URL, pr.URL,
+		b.sessionID, pr.HeadRef, pr.Repo, pr.Number, pr.URL, pr.URL,
+		pr.ID, now.UnixMilli(), b.sessionID, pr.HeadRef)
 	if err != nil {
 		return "", false
 	}
@@ -2064,6 +2126,15 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 	}
 	if pr.Outside {
 		s.setState(ctx, b, pr, BabysitWatching, "waiting for a person to approve this pull request from outside (WP-281)")
+		return
+	}
+	if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {
+		wait := liveSessionWaitPrefix + who + " to finish pushing"
+		if b.early != nil {
+			b.early.outcome, b.early.wait = roundHeld, wait
+			return
+		}
+		s.setState(ctx, b, pr, BabysitWatching, wait)
 		return
 	}
 	if forced == nil && churn == nil {
@@ -2903,7 +2974,7 @@ func ledgerWhat(e LedgerEntry) string {
 }
 
 // babysitSetCols are the columns setBabysit writes.
-var babysitSetCols = []string{"head_sha", "synced_at", "round", "round_sha", "rounds", "streaks", "job_id", "told", "fault_reruns", "flake_rerun", "limited_until", "prev_streaks", "author_handoffs"}
+var babysitSetCols = []string{"head_sha", "synced_at", "round", "round_sha", "rounds", "streaks", "job_id", "told", "fault_reruns", "flake_rerun", "limited_until", "prev_streaks", "author_handoffs", "wait", "live_defer_sha", "live_defer_at"}
 
 // setBabysit writes columns of a babysit.
 func (s *Service) setBabysit(ctx context.Context, b *Babysit, set map[string]any) error {
@@ -2928,7 +2999,8 @@ func (s *Service) setBabysit(ctx context.Context, b *Babysit, set map[string]any
 // setState records what a babysit is doing, and tells the page when that
 // changed.
 func (s *Service) setState(ctx context.Context, b *Babysit, pr *PullRequest, state, wait string) {
-	if b.State == state && b.Wait == wait {
+	stampDefer := isLiveSessionWait(wait) && pr != nil && pr.HeadSHA != "" && (!sameSHA(b.liveDeferSHA, pr.HeadSHA) || b.liveDeferAt == 0)
+	if b.State == state && b.Wait == wait && !stampDefer {
 		return
 	}
 	since := s.now()
@@ -2938,9 +3010,22 @@ func (s *Service) setState(ctx context.Context, b *Babysit, pr *PullRequest, sta
 		(isRunnerWait(b.Wait) && isRunnerWait(wait))) {
 		since = b.WaitSince
 	}
+	newDeferSHA, newDeferAt := b.liveDeferSHA, b.liveDeferAt
+	if stampDefer {
+		newDeferSHA = pr.HeadSHA
+		newDeferAt = since.UnixMilli()
+	}
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
-		if _, err := t.ExecContext(ctx, `UPDATE babysits SET state = ?, wait = ?, updated_at = ?, wait_at = ? WHERE id = ? AND ended_at IS NULL`, state, wait, s.nowMS(), since.UnixMilli(), b.ID); err != nil {
-			return err
+		if stampDefer {
+			if _, err := t.ExecContext(ctx, `UPDATE babysits SET state = ?, wait = ?, updated_at = ?, wait_at = ?, live_defer_sha = ?, live_defer_at = ? WHERE id = ? AND ended_at IS NULL`,
+				state, wait, s.nowMS(), since.UnixMilli(), newDeferSHA, newDeferAt, b.ID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := t.ExecContext(ctx, `UPDATE babysits SET state = ?, wait = ?, updated_at = ?, wait_at = ? WHERE id = ? AND ended_at IS NULL`,
+				state, wait, s.nowMS(), since.UnixMilli(), b.ID); err != nil {
+				return err
+			}
 		}
 		projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo)
 		if err != nil {
@@ -2957,6 +3042,9 @@ func (s *Service) setState(ctx context.Context, b *Babysit, pr *PullRequest, sta
 		return
 	}
 	b.State, b.Wait, b.WaitSince = state, wait, since
+	if stampDefer {
+		b.liveDeferSHA, b.liveDeferAt = newDeferSHA, newDeferAt
+	}
 }
 
 // endBabysit ends a babysit in a final state.

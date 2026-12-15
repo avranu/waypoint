@@ -1,0 +1,227 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"testing"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
+)
+
+func TestSessionBranchHeadersAndHeartbeat(t *testing.T) {
+	e, d, claudeSessID := newBundleAPIEnv(t)
+	ctx := context.Background()
+
+	// 1. Non-Claude CLI write records X-Waypoint-Branch + X-Waypoint-Repo on agent_sessions.
+	agyTok, _, err := e.svc.CreateToken(ctx, e.robin, core.TokenSpec{Name: "agy", Agent: "google/antigravity"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agy := &reqClient{
+		t:     t,
+		base:  e.ts,
+		token: agyTok,
+		headers: map[string]string{
+			"X-Waypoint-Machine":     "box",
+			"X-Waypoint-Session":     "agy-branch-1",
+			"X-Waypoint-Session-CLI": "antigravity",
+			"X-Waypoint-Cwd":         "/work/app",
+			"X-Waypoint-Branch":      "feat/wp-2458",
+			"X-Waypoint-Repo":        "acme/app",
+		},
+	}
+	var created core.Issue
+	if code := agy.json("POST", "/api/v1/issues", map[string]any{"project": e.project.Key, "title": "Branch header check"}, &created); code != 200 && code != 201 {
+		t.Fatalf("create issue as Antigravity: %d", code)
+	}
+	var gotBranch, gotRepo string
+	var agySessID int64
+	if err := d.R.QueryRow(`SELECT id, branch, repo FROM agent_sessions WHERE cli_id = 'agy-branch-1'`).Scan(&agySessID, &gotBranch, &gotRepo); err != nil {
+		t.Fatal(err)
+	}
+	if gotBranch != "feat/wp-2458" || gotRepo != "acme/app" {
+		t.Fatalf("antigravity session branch/repo = (%q, %q), want (feat/wp-2458, acme/app)", gotBranch, gotRepo)
+	}
+
+	// 2. Working session GET refreshes branch and last_seen_at (not skipped as poll path).
+	if _, err := d.W.Exec(`UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, time.Now().Add(-5*time.Minute).UnixMilli(), claudeSessID); err != nil {
+		t.Fatal(err)
+	}
+	var beforeSeen int64
+	if err := d.R.QueryRow(`SELECT last_seen_at FROM agent_sessions WHERE id = ?`, claudeSessID).Scan(&beforeSeen); err != nil {
+		t.Fatal(err)
+	}
+	e.agent.headers["X-Waypoint-Branch"] = "feat/working-get"
+	e.agent.headers["X-Waypoint-Repo"] = "acme/app"
+	var issuesResp struct {
+		Issues []core.Issue `json:"issues"`
+	}
+	if code := e.agent.json("GET", "/api/v1/issues?project="+e.project.Key, nil, &issuesResp); code != http.StatusOK {
+		t.Fatalf("GET issues as working Claude: %d", code)
+	}
+	var afterSeen int64
+	if err := d.R.QueryRow(`SELECT last_seen_at, branch FROM agent_sessions WHERE id = ?`, claudeSessID).Scan(&afterSeen, &gotBranch); err != nil {
+		t.Fatal(err)
+	}
+	if afterSeen <= beforeSeen || gotBranch != "feat/working-get" {
+		t.Fatalf("working GET did not refresh session: before=%d after=%d branch=%q", beforeSeen, afterSeen, gotBranch)
+	}
+
+	// 3. POST /api/v1/sessions/heartbeat updates last_seen_at and branch immediately.
+	oldSeen := time.Now().Add(-4 * time.Minute).UnixMilli()
+	if _, err := d.W.Exec(`UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, oldSeen, agySessID); err != nil {
+		t.Fatal(err)
+	}
+	var hbResp struct {
+		OK      bool  `json:"ok"`
+		Session int64 `json:"session"`
+	}
+	if code := agy.json("POST", "/api/v1/sessions/heartbeat", map[string]any{
+		"branch": "feat/hb-branch",
+		"repo":   "acme/app",
+	}, &hbResp); code != http.StatusOK || !hbResp.OK || hbResp.Session != agySessID {
+		t.Fatalf("heartbeat: code=%d resp=%+v want ok=true session=%d", code, hbResp, agySessID)
+	}
+	if err := d.R.QueryRow(`SELECT last_seen_at, branch FROM agent_sessions WHERE id = ?`, agySessID).Scan(&afterSeen, &gotBranch); err != nil {
+		t.Fatal(err)
+	}
+	if afterSeen <= oldSeen || gotBranch != "feat/hb-branch" {
+		t.Fatalf("heartbeat did not update DB: old=%d after=%d branch=%q", oldSeen, afterSeen, gotBranch)
+	}
+
+	// 4. Non-agent (human) token is forbidden on /api/v1/sessions/heartbeat.
+	if code := e.person.json("POST", "/api/v1/sessions/heartbeat", map[string]any{"branch": "main"}, nil); code != http.StatusForbidden {
+		t.Fatalf("human heartbeat = %d, want 403", code)
+	}
+
+	// 5. Runner job token cannot register a CLI session or call /api/v1/sessions/heartbeat.
+	yes := true
+	rReg, err := e.svc.RegisterRunner(ctx, e.robin, core.RunnerRegistration{
+		Name: "box-runner",
+		CLIs: []core.RunnerCLI{{Name: "claude", SignedIn: &yes}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawJob, _ := json.Marshal(core.AgentJob{
+		CLI:        "claude",
+		Prompt:     "hi",
+		Repo:       "https://git.example.com/acme/app.git",
+		Permission: core.AgentEditRun,
+	})
+	if _, err := e.svc.EnqueueRunnerJob(ctx, core.SystemActor(), core.RunnerJobInput{
+		Kind:      core.JobAgent,
+		OwnerID:   e.robin.User.ID,
+		ProjectID: e.project.ID,
+		Input:     rawJob,
+		Timeout:   600,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	zero := 0.0
+	work, err := e.svc.RunnerPoll(ctx, e.robin, core.RunnerPoll{Runner: rReg.ID, Wait: &zero})
+	if err != nil || work.Job == nil || work.Job.Token == "" {
+		t.Fatalf("RunnerPoll for job token: %v, %+v", err, work)
+	}
+	runnerClient := &reqClient{
+		t:     t,
+		base:  e.ts,
+		token: work.Job.Token,
+		headers: map[string]string{
+			"X-Waypoint-Machine":     "runner-box",
+			"X-Waypoint-Session":     "runner-should-not-register",
+			"X-Waypoint-Session-CLI": "antigravity",
+			"X-Waypoint-Branch":      "feat/wp-2458",
+			"X-Waypoint-Repo":        "acme/app",
+		},
+	}
+	var runnerIssue core.Issue
+	if code := runnerClient.json("POST", "/api/v1/issues", map[string]any{"project": e.project.Key, "title": "From runner job"}, &runnerIssue); code != 200 && code != 201 {
+		t.Fatalf("runner job create issue: %d", code)
+	}
+	var count int
+	if err := d.R.QueryRow(`SELECT count(*) FROM agent_sessions WHERE cli_id = 'runner-should-not-register'`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("runner job token registered %d CLI session rows, want 0", count)
+	}
+	if code := runnerClient.json("POST", "/api/v1/sessions/heartbeat", map[string]any{"branch": "feat/wp-2458"}, nil); code != http.StatusForbidden {
+		t.Fatalf("runner job heartbeat = %d, want 403", code)
+	}
+}
+
+// WP-2458: POST /api/v1/sessions/heartbeat does not revive an explicitly ended
+// non-Claude session, while a brand-new non-Claude session whose first request
+// is /api/v1/sessions/heartbeat is registered with branch and repo in one step.
+func TestNonClaudeHeartbeatEndedNotRevivedAndNewSessionRegistered(t *testing.T) {
+	e, d, _ := newBundleAPIEnv(t)
+	ctx := context.Background()
+
+	agyTok, _, err := e.svc.CreateToken(ctx, e.robin, core.TokenSpec{Name: "agy-hb", Agent: "google/antigravity"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Brand-new non-Claude session whose first request is POST /api/v1/sessions/heartbeat.
+	freshClient := &reqClient{
+		t:     t,
+		base:  e.ts,
+		token: agyTok,
+		headers: map[string]string{
+			"X-Waypoint-Machine":     "box",
+			"X-Waypoint-Session":     "agy-first-hb",
+			"X-Waypoint-Session-CLI": "antigravity",
+			"X-Waypoint-Cwd":         "/work/app",
+			"X-Waypoint-Branch":      "feat/header-branch",
+			"X-Waypoint-Repo":        "acme/header-repo",
+		},
+	}
+	var hbResp struct {
+		OK      bool  `json:"ok"`
+		Session int64 `json:"session"`
+	}
+	if code := freshClient.json("POST", "/api/v1/sessions/heartbeat", map[string]any{
+		"branch": "feat/first-hb",
+		"repo":   "acme/app",
+	}, &hbResp); code != http.StatusOK || !hbResp.OK || hbResp.Session == 0 {
+		t.Fatalf("first heartbeat for new non-Claude session: code=%d resp=%+v", code, hbResp)
+	}
+	var state, branch, repo string
+	var endedAt *int64
+	if err := d.R.QueryRow(`SELECT state, ended_at, branch, repo FROM agent_sessions WHERE id = ?`, hbResp.Session).
+		Scan(&state, &endedAt, &branch, &repo); err != nil {
+		t.Fatal(err)
+	}
+	if state != core.SessionWorking || endedAt != nil || branch != "feat/first-hb" || repo != "acme/app" {
+		t.Fatalf("new session row = (state=%q ended=%v branch=%q repo=%q), want (working, nil, feat/first-hb, acme/app)",
+			state, endedAt, branch, repo)
+	}
+
+	// 2. Explicitly end that non-Claude session; a subsequent heartbeat must NOT revive it.
+	endedMS := time.Now().Add(-2 * time.Minute).UnixMilli()
+	if _, err := d.W.Exec(`UPDATE agent_sessions SET state = 'ended', ended_at = ?, last_seen_at = ? WHERE id = ?`, endedMS, endedMS, hbResp.Session); err != nil {
+		t.Fatal(err)
+	}
+	var afterHB struct {
+		OK      bool  `json:"ok"`
+		Session int64 `json:"session"`
+	}
+	if code := freshClient.json("POST", "/api/v1/sessions/heartbeat", map[string]any{
+		"branch": "feat/should-not-revive",
+		"repo":   "acme/other",
+	}, &afterHB); code != http.StatusOK {
+		t.Fatalf("heartbeat on ended non-Claude session: code=%d", code)
+	}
+	var lastSeen int64
+	if err := d.R.QueryRow(`SELECT state, ended_at, last_seen_at, branch, repo FROM agent_sessions WHERE id = ?`, hbResp.Session).
+		Scan(&state, &endedAt, &lastSeen, &branch, &repo); err != nil {
+		t.Fatal(err)
+	}
+	if state != core.SessionEnded || endedAt == nil || *endedAt != endedMS || lastSeen != endedMS || branch != "feat/first-hb" || repo != "acme/app" {
+		t.Fatalf("ended non-Claude session was revived by heartbeat: state=%q ended=%v seen=%d (want %d) branch=%q repo=%q",
+			state, endedAt, lastSeen, endedMS, branch, repo)
+	}
+}
