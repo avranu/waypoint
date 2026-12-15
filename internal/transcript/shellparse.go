@@ -87,6 +87,30 @@ func ParseShell(s string) []*ShellCmd {
 // for and select stay words (see list), as a command's name.
 var shellKeywords = map[string]bool{"then": true, "do": true, "else": true, "elif": true, "if": true, "while": true, "until": true, "!": true, "{": true, "}": true, "fi": true, "done": true, "esac": true}
 
+// compoundOpeners begin a compound command, or (!) a pipeline.
+var compoundOpeners = map[string]bool{"while": true, "until": true, "for": true, "select": true, "if": true, "{": true, "!": true}
+
+// beforeCompound says words are ones after which bash still reads a compound
+// command's keyword as one: time [-p] [--], coproc, function NAME. coproc NAME
+// is not read: in coproc rm > F { x, rm is the program, which the guard must see.
+func beforeCompound(words []string) bool {
+	if len(words) == 0 {
+		return false
+	}
+	switch words[0] {
+	case "coproc":
+		return len(words) == 1
+	case "function":
+		return len(words) == 2
+	}
+	for i, w := range words {
+		if w != "time" && (i == 0 || w != "-p" && w != "--") {
+			return false
+		}
+	}
+	return true
+}
+
 func isShellMeta(c byte) bool {
 	switch c {
 	case ' ', '\t', '\r', '\n', ';', '&', '|', '(', ')', '<', '>':
@@ -243,6 +267,11 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			return out
 		default:
 			w, quoted := p.word(cur)
+			if !quoted && compoundOpeners[w] && beforeCompound(cur.Words) {
+				// time while …, function f { …: what opens here is read as it
+				// is at the start of a command.
+				cur.Words, cur.Open = nil, nil
+			}
 			if end == '}' && !quoted && len(cur.Words) == 0 {
 				switch w {
 				case "{":

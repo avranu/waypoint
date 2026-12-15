@@ -49,6 +49,16 @@ func TestToolPollKindClassification(t *testing.T) {
 		{"command -V gh is a lookup", "Bash", map[string]any{"command": "command -V gh && gh --version"}, pollNone},
 		{"exec sleep", "Bash", map[string]any{"command": "exec sleep 30"}, pollBashWait},
 		{"nice -n sleep", "Bash", map[string]any{"command": "nice -n 5 sleep 30"}, pollBashWait},
+		// Long spellings of a wrapper's options (4759.1), and a timed loop (4759.2).
+		{"timeout --kill-after loop", "Bash", map[string]any{"command": `timeout --kill-after 5 590 bash -c 'until x; do sleep 5; done'`}, pollShellLoop},
+		{"timeout --signal sleep", "Bash", map[string]any{"command": "timeout --signal KILL 60 sleep 30"}, pollBashWait},
+		{"nice --adjustment sleep", "Bash", map[string]any{"command": "nice --adjustment 5 sleep 30"}, pollBashWait},
+		{"stdbuf --output gh run watch", "Bash", map[string]any{"command": "stdbuf --output L gh run watch 1"}, pollBashWait},
+		{"env --unset sleep", "Bash", map[string]any{"command": "env --unset HOME sleep 30"}, pollBashWait},
+		{"exec -a sleep", "Bash", map[string]any{"command": "exec -a waiter sleep 30"}, pollBashWait},
+		{"command -p sleep", "Bash", map[string]any{"command": "command -p sleep 30"}, pollBashWait},
+		{"timed sleep loop", "Bash", map[string]any{"command": "time while true; do sleep 5; done"}, pollShellLoop},
+		{"sleep loop in a function", "Bash", map[string]any{"command": "function w { until x; do sleep 5; done; }; w"}, pollShellLoop},
 		// Wrappers cut short: 4741.1 panicked on each.
 		{"exec -a cut short", "Bash", map[string]any{"command": "exec -a"}, pollNone},
 		{"exec -a cut short, then sleep", "Bash", map[string]any{"command": "exec -a; sleep 5"}, pollBashWait},
