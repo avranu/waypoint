@@ -148,7 +148,8 @@ func TestAuditScoutTelemetryPersistedAndSanitized(t *testing.T) {
 		t.Fatalf("sanitized = %+v", sanitized)
 	}
 	if sanitizedNaN := scoutTelemetryOf(map[string]any{"scout": map[string]any{"status": "done", "cost_usd": math.NaN()}}); sanitizedNaN != nil {
-		// json.Marshal fails on NaN, returning nil safely.
+		// json.Marshal refuses NaN, so the whole payload is dropped: no NaN
+		// ever reaches the sign clamps.
 		t.Fatalf("expected NaN payload to fail cleanly, got %+v", sanitizedNaN)
 	}
 }

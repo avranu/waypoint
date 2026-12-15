@@ -328,8 +328,11 @@ type AgentJob struct {
 // AuditScout configures the runner's wp scout deterministic fan-out and
 // independent verification pass before a synthesizing reviewer runs (WP-2400).
 type AuditScout struct {
-	Models         []string `json:"models,omitempty"`
-	Verify         bool     `json:"verify,omitempty"`
+	Models []string `json:"models,omitempty"`
+	Verify bool     `json:"verify,omitempty"`
+	// VerifyModel is the scout claim verifier. Empty: the runner uses its own
+	// WAYPOINT_SCOUT_VERIFY_MODEL when set (logged on the job), else wp scout's
+	// default (the leaf model, or another family when Models span several).
 	VerifyModel    string   `json:"verify_model,omitempty"`
 	Fallback       string   `json:"fallback,omitempty"`
 	Dedup          bool     `json:"dedup,omitempty"`

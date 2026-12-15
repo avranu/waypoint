@@ -2,7 +2,6 @@ package core
 
 import (
 	"encoding/json"
-	"math"
 	"slices"
 	"strings"
 )
@@ -184,12 +183,9 @@ func scoutTelemetryOf(result map[string]any) *AuditScoutTelemetry {
 	t.InputTokens = max(t.InputTokens, 0)
 	t.OutputTokens = max(t.OutputTokens, 0)
 	t.CacheReadTokens = max(t.CacheReadTokens, 0)
-	if math.IsNaN(t.CostUSD) || math.IsInf(t.CostUSD, 0) || t.CostUSD < 0 {
-		t.CostUSD = 0
-	}
-	if math.IsNaN(t.BudgetEstimateUSD) || math.IsInf(t.BudgetEstimateUSD, 0) || t.BudgetEstimateUSD < 0 {
-		t.BudgetEstimateUSD = 0
-	}
+	// The JSON round trip above refuses NaN and ±Inf, so only signs need clamping.
+	t.CostUSD = max(t.CostUSD, 0)
+	t.BudgetEstimateUSD = max(t.BudgetEstimateUSD, 0)
 	return &t
 }
 

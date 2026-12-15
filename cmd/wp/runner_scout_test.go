@@ -710,6 +710,38 @@ printf '%s\n' '{"result":"{\"summary\":\"Cursor answered within 100KB limit.\",\
 	if sc5.Status != "skipped" || !strings.Contains(run5.out.text(), "Scout skipped:") {
 		t.Fatalf("expected skipped scout telemetry and log for tiny cursor room: %+v\n%s", sc5, run5.out.text())
 	}
+
+	// 6. Audit 4610.9: a saved bundle is never reused once the head has moved:
+	// the retry runs a fresh scout at the new head instead.
+	if err := os.WriteFile(filepath.Join(remote, "more.go"), []byte("package main\nfunc More() int { return 2 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitOut(t, remote, "add", ".")
+	gitOut(t, remote, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "Add More")
+	callsBeforeMoved := calls
+	run6 := newRun(time.Hour)
+	o6 := p.execAgent(context.Background(), run6, "audit", agentJob{
+		CLI:        "cursor",
+		Model:      "grok-4.7-high",
+		Prompt:     "Audit this.",
+		Repo:       remote,
+		DiffFrom:   first,
+		JSONSchema: `{"type":"object"}`,
+		Scout: &core.AuditScout{
+			Models:        []string{"claude/haiku"},
+			Verify:        true,
+			ReuseBundleID: sc1.BundleID,
+			MaxSlices:     1,
+		},
+	})
+	if o6.State != "done" {
+		t.Fatalf("moved-head audit failed: %+v\n%s", o6, run6.out.text())
+	}
+	sc6 := o6.Result.(map[string]any)["scout"].(*core.AuditScoutTelemetry)
+	if calls == callsBeforeMoved || sc6.Reused || sc6.BundleID == sc1.BundleID ||
+		!strings.Contains(run6.out.text(), "Scout bundle "+sc1.BundleID+" from an earlier attempt isn't available at") {
+		t.Fatalf("bundle from the old head was reused after the head moved (calls %d->%d): %+v\n%s", callsBeforeMoved, calls, sc6, run6.out.text())
+	}
 }
 
 // Covers Audit 4611.3, 4611.7, 4611.8, 4611.10, 4611.13, and 4611.14:
