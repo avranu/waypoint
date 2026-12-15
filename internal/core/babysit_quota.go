@@ -2,8 +2,6 @@ package core
 
 import (
 	"context"
-	"database/sql"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -14,6 +12,10 @@ import (
 // owner's Claude quota is paused (quotaPaused) or held by the live quota guard
 // (guardHoldFor). Never sent to Claude agents in prompts (WP-2396).
 const babysitQuotaWaitPrefix = "resting for Claude quota: "
+
+// jobQuotaWaitPrefix starts the waiting explanation of a queued automated
+// Claude runner job held by Claude quota.
+const jobQuotaWaitPrefix = "Held for Claude quota: "
 
 // claudeQuotaHold describes an active Claude quota pause or live quota guard
 // hold that defers automated Claude babysitter rounds and runner jobs (WP-2460).
@@ -48,7 +50,7 @@ func jobQuotaWaitText(h *claudeQuotaHold, now time.Time) string {
 	if h == nil {
 		return ""
 	}
-	msg := "Held for Claude quota: " + h.Reason
+	msg := jobQuotaWaitPrefix + h.Reason
 	if !h.Until.IsZero() {
 		msg += "; next check at " + formatClearAt(now, h.Until)
 	}
@@ -129,9 +131,13 @@ func (s *Service) guardHoldForQ(ctx context.Context, q queryer, uid int64) (*Gua
 }
 
 // claudeQuotaHoldFor checks whether automated Claude work for ownerID (in
-// projectID, or owner defaults when 0) should be held due to either:
+// projectID, or owner saved defaults when 0) should be held due to either:
 //  1. an active live quota guard hold (guardHoldFor), or
 //  2. an active Claude quota pause (quotaPaused), respecting quotaOffUntil.
+//
+// Hourly spend caps (MaxHourlyUSD) are intentionally not checked here: burst
+// spend holds arrive via guardHoldForQ above, while quotaPaused enforces
+// five-hour and weekly quota-pool pacing.
 func (s *Service) claudeQuotaHoldFor(ctx context.Context, q queryer, ownerID, projectID int64) (*claudeQuotaHold, error) {
 	if ownerID == 0 {
 		return nil, nil
@@ -148,16 +154,18 @@ func (s *Service) claudeQuotaHoldFor(ctx context.Context, q queryer, ownerID, pr
 			Until:  h.Until,
 		}, nil
 	}
-	var off int64
-	if err := q.QueryRowContext(ctx, `SELECT quota_off_until FROM autopilot_settings WHERE user_id = ? AND project_id IS NULL`, ownerID).Scan(&off); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
-	if off > now.UnixMilli() {
-		return nil, nil
-	}
-	_, lim, err := s.autopilotFor(ctx, q, ownerID, projectID)
+	rows, err := s.autopilotRows(ctx, q, ownerID)
 	if err != nil {
 		return nil, err
+	}
+	if rows[0].quotaOffUntil > now.UnixMilli() {
+		return nil, nil
+	}
+	lim := waypointAutopilotDefaults().over(rows[0].limits)
+	if projectID != 0 {
+		if p, ok := rows[projectID]; ok {
+			lim = lim.over(p.limits)
+		}
 	}
 	p, err := s.readQuotaPoolQ(ctx, q, ownerID, QuotaPoolClaude, now)
 	if err != nil {
@@ -189,13 +197,14 @@ func (s *Service) claudeQuotaHoldFor(ctx context.Context, q queryer, ownerID, pr
 }
 
 // babysitQuotaHold evaluates Claude quota holds for b on pr, resolving the
-// project for project-scoped autopilot limits.
+// repo's attached project first (matching dispatchRound and EnqueueRunnerJob)
+// and falling back to b.ownerProject for project-scoped autopilot limits.
 func (s *Service) babysitQuotaHold(ctx context.Context, b *Babysit, pr *PullRequest) (*claudeQuotaHold, error) {
 	if b == nil || b.ownerID == 0 {
 		return nil, nil
 	}
-	projectID := b.ownerProject
-	if projectID == 0 && pr != nil {
+	var projectID int64
+	if pr != nil {
 		pid, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
 		if err != nil {
 			if readFault(err) {
@@ -205,20 +214,25 @@ func (s *Service) babysitQuotaHold(ctx context.Context, b *Babysit, pr *PullRequ
 			projectID = pid
 		}
 	}
+	if projectID == 0 {
+		projectID = b.ownerProject
+	}
 	return s.claudeQuotaHoldFor(ctx, s.db.R, b.ownerID, projectID)
 }
 
 // wakeQuotaHeldBabysits nudges active babysits owned by ownerID that are
-// currently resting for Claude quota so they resume promptly when quota clears,
-// a guard hold is lifted, or quota limits are turned off.
+// currently held for Claude quota (either resting or holding an early round
+// while checks run) so they resume promptly when quota clears, a guard hold
+// is lifted, or quota limits are turned off.
 func (s *Service) wakeQuotaHeldBabysits(ctx context.Context, ownerID int64) {
 	if ownerID == 0 {
 		return
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT pr_id FROM babysits
 		WHERE owner_id = ? AND ended_at IS NULL AND coalesce(job_id, 0) = 0
-		  AND state = ? AND wait LIKE ?`,
-		ownerID, BabysitResting, babysitQuotaWaitPrefix+"%")
+		  AND state IN (?, ?) AND (wait LIKE ? OR wait LIKE ?)`,
+		ownerID, BabysitResting, BabysitWatching,
+		babysitQuotaWaitPrefix+"%", "%"+earlyRoundHeldSep+babysitQuotaWaitPrefix+"%")
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read quota-held babysits to wake", "owner", ownerID, "err", err)

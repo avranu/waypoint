@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 )
 
 // seedClaudeOverPace inserts a seven_day Claude quota sample that places the
@@ -498,4 +500,445 @@ func TestLocalAuditFallbackBlockedUnderClaudeQuotaHold(t *testing.T) {
 	if se.s.localAuditFallbackAllowed(se.ctx, a, repo, "") {
 		t.Fatal("localAuditFallbackAllowed = true during active live quota guard hold")
 	}
+}
+
+// TestQuotaReviewAuditFindingsTDD covers all confirmed findings from Audit #4727:
+//   - 4727.4: projectID == 0 honors owner's saved default limits (not only built-ins)
+//   - 4727.5: babysitQuotaHold and dispatchRound resolve the same project on multi-project repos
+//   - 4727.6: planFirstHeadPRAudits skips held Claude models when picking firstFam/secondChain
+//   - 4727.8: CheckRunners does not expire queued automated Claude jobs while held by Claude quota
+//   - 4727.9: early-round Claude quota hold surfaces in PRReadiness.Notes and wakes on RecordQuota
+//   - 4727.12–4727.20 & 4727.23: JobReview hold, expiry boundaries, in-tx claim race, frontRoundsWithQuota,
+//     runnerAttempt hold, advanceAuditNow skip, babysitHasIt WP-2396 guard, jobsAhead skip,
+//     SetQuotaGuard(Off) wake, BabysitStatus, non-Claude no-runner handover, and doctor headline.
+func TestQuotaReviewAuditFindingsTDD(t *testing.T) {
+	t.Run("4727.4 projectless jobs honor owner saved defaults", func(t *testing.T) {
+		e := newEnv(t)
+		now := time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+		e.setClock(now)
+		// Owner raises week_ahead default to 30 points (over built-in 15).
+		if _, err := e.s.SetAutopilot(e.ctx, e.admin, "", AutopilotSettingInput{
+			Merge:  true,
+			Limits: AutopilotLimits{WeekAhead: ptrOf(30.0)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// 60% vs ~37% even pace = ~23 points ahead: over built-in 15, under owner's 30!
+		seedClaudeOverPace(t, e.s, e.admin.User.ID, now)
+		h, err := e.s.claudeQuotaHoldFor(e.ctx, e.s.db.R, e.admin.User.ID, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h != nil {
+			t.Fatalf("projectID=0 ignored owner's saved week_ahead=30 default and returned hold: %+v", h)
+		}
+
+		// Owner tightens week_ahead default to 5 points -> 23 ahead MUST hold.
+		if _, err := e.s.SetAutopilot(e.ctx, e.admin, "", AutopilotSettingInput{
+			Merge:  true,
+			Limits: AutopilotLimits{WeekAhead: ptrOf(5.0)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h, err = e.s.claudeQuotaHoldFor(e.ctx, e.s.db.R, e.admin.User.ID, 0)
+		if err != nil || h == nil {
+			t.Fatalf("projectID=0 did not hold under owner's saved week_ahead=5 default: hold=%+v err=%v", h, err)
+		}
+	})
+
+	t.Run("4727.5 multi-project repo resolves quota project consistently", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		now := time.Date(2026, 12, 15, 16, 30, 0, 0, time.UTC)
+		be.setClock(now)
+		be.runnerOnline()
+		// Attach me/app to a second project B with a higher ID.
+		projB := be.project(be.admin, "Beta", "kanban")
+		if _, err := be.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, ?, ?)`, projB.ID, be.f.ID, "me/app", now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		// Attached project (lower ID = be.p) allows week_ahead=30 (NOT held at 23 ahead),
+		// while projB keeps week_ahead=5 (HELD at 23 ahead).
+		if _, err := be.s.SetAutopilot(be.ctx, be.admin, be.p.Key, AutopilotSettingInput{
+			Merge:  true,
+			Limits: AutopilotLimits{WeekAhead: ptrOf(30.0)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.SetAutopilot(be.ctx, be.admin, projB.Key, AutopilotSettingInput{
+			Merge:  true,
+			Limits: AutopilotLimits{WeekAhead: ptrOf(5.0)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		seedClaudeOverPace(t, be.s, be.admin.User.ID, now)
+		pr := be.open()
+		b := &Babysit{ID: 1, PRID: pr.ID, ownerID: be.admin.User.ID, ownerProject: projB.ID}
+		h, err := be.s.babysitQuotaHold(be.ctx, b, pr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// attachedProject (be.p, matching EnqueueRunnerJob) allows week_ahead=30, so
+		// babysitQuotaHold MUST agree with dispatchRound and return nil.
+		if h != nil {
+			t.Fatalf("babysitQuotaHold disagreed with attachedProject (dispatchRound/EnqueueRunnerJob): got hold=%+v", h)
+		}
+	})
+
+	t.Run("4727.8 CheckRunners does not expire quota-held automated Claude jobs after 24h", func(t *testing.T) {
+		e := newEnv(t)
+		proj := e.project(e.admin, "Exp", "kanban")
+		now := time.Date(2026, 12, 15, 17, 0, 0, 0, time.UTC)
+		e.setClock(now)
+		yes := true
+		r, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+			Name: "box", Hostname: "box", OS: "linux", Arch: "amd64", MaxJobs: 2,
+			Features: []string{FeatureConfine, FeatureAudit},
+			CLIs:     []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(AgentJob{CLI: "claude", Model: "sonnet", Prompt: "audit", Repo: "https://git.example/me/app.git", Base: "main", ReadOnly: true, Permission: AgentRead})
+		autoJob, err := e.s.EnqueueRunnerJob(e.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobAudit, OwnerID: e.admin.User.ID, Input: raw, Source: auditSource, SourceID: 99, ProjectID: proj.ID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		manualJob, err := e.s.EnqueueRunnerJob(e.ctx, e.admin, RunnerJobInput{
+			Kind: JobAgent, OwnerID: e.admin.User.ID, Input: raw, Source: "manual", ProjectID: proj.ID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = r
+		// Advance 25h (> runnerQueuedFor) while Claude quota is still held.
+		later := now.Add(25 * time.Hour)
+		e.setClock(later)
+		seedClaudeOverPace(t, e.s, e.admin.User.ID, later)
+		e.s.CheckRunners(e.ctx)
+
+		gotAuto, err := e.s.GetRunnerJob(e.ctx, e.admin, autoJob.ID, -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotAuto.State != "queued" {
+			t.Fatalf("quota-held automated Claude job expired prematurely: state=%q err=%q", gotAuto.State, gotAuto.Error)
+		}
+		gotManual, err := e.s.GetRunnerJob(e.ctx, e.admin, manualJob.ID, -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotManual.State != "expired" {
+			t.Fatalf("non-held manual job state = %q, want expired after 25h", gotManual.State)
+		}
+	})
+
+	t.Run("4727.9 early-round quota hold surfaces in readiness notes and wakes on RecordQuota", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		now := time.Date(2026, 12, 15, 18, 0, 0, 0, time.UTC)
+		be.setClock(now)
+		be.runnerOnline()
+		seedClaudeOverPace(t, be.s, be.admin.User.ID, now)
+
+		pr := be.open()
+		be.start(pr)
+		// Add a review comment while CI is still pending so earlyRound fires and holds for Claude quota.
+		be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "ci / test", State: CheckPending})
+		be.sg.setNotes(PRNote{Kind: "comment", ID: "c1", Author: "alice", Body: "Please handle nil", At: now})
+		be.poll()
+		be.s.Wait()
+		be.s.babysitStep(be.ctx, pr.ID, true)
+		be.s.Wait()
+
+		b := be.babysit()
+		if b.State != BabysitWatching || !isBabysitQuotaWait(b.Wait) {
+			t.Fatalf("early-round quota hold = (%q, %q), want watching with quota hold text", b.State, b.Wait)
+		}
+		if len(be.jobs()) != 0 {
+			t.Fatalf("early round dispatched %d jobs while held", len(be.jobs()))
+		}
+		rd, err := be.s.PRReadiness(be.ctx, be.admin, pr.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.Join(rd.Notes, "\n"), babysitQuotaWaitPrefix) {
+			t.Fatalf("PRReadiness.Notes = %v, want early-round Claude quota hold note", rd.Notes)
+		}
+
+		// RecordQuota clearing Claude quota must immediately wake the Watching early-round babysit.
+		be.setClock(be.clockNow().Add(time.Minute))
+		cur := be.clockNow()
+		if _, err := be.s.db.W.Exec(`UPDATE runners SET last_seen_at = ?`, cur.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		if err := be.s.RecordQuota(be.ctx, be.admin, UsageQuotaInput{
+			Machine: "laptop", Pool: QuotaPoolClaude, Session: "cli-1",
+			SevenDay: &QuotaWindow{Percent: 10, ResetsAt: cur.Add(6 * 24 * time.Hour).UnixMilli()},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if len(be.jobs()) != 1 {
+			t.Fatalf("after RecordQuota cleared, early-round babysit did not wake and dispatch: jobs=%d state=%q wait=%q", len(be.jobs()), be.babysit().State, be.babysit().Wait)
+		}
+	})
+
+	t.Run("4727.6 planFirstHeadPRAudits skips held Claude model when choosing firstFam", func(t *testing.T) {
+		se := newShipEnv(t, "github")
+		now := time.Date(2026, 12, 15, 19, 0, 0, 0, time.UTC)
+		se.setClock(now)
+		yes := true
+		se.runner(se.admin, "box", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureConfine}
+			r.CLIs = []RunnerCLI{
+				{Name: "claude", Version: "2.1", SignedIn: &yes},
+				{Name: "cursor", Version: "1.0", SignedIn: &yes},
+				{Name: "codex", Version: "1.0", SignedIn: &yes},
+			}
+		})
+		// Configure chain starting with claude/sonnet followed by cursor/grok and codex/gpt-5.
+		models := []string{"claude/sonnet", "cursor/grok-4.7-high", "codex/gpt-5"}
+		if _, err := se.s.SetAuditModelSettings(se.ctx, se.admin, AuditModelSettingsInput{
+			Models: &models,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Put Claude quota into phase=over: planner must skip claude/sonnet so
+		// firstFam is grok (not claude), preventing secondChain from picking
+		// cursor/grok-4.7-high (which would duplicate Audit 1's effective family).
+		seedClaudeOverPace(t, se.s, se.admin.User.ID, now)
+		pr := &PullRequest{ID: 7, ForgeID: se.f.ID, Repo: "me/app", Number: 7, HeadSHA: "abcdef123456"}
+		firstIn := AuditInput{Project: se.p.Key, Repo: "me/app", Target: "pr", Ref: "7"}
+		_, sec := se.s.planFirstHeadPRAudits(se.ctx, pr, se.admin.User.ID, firstIn, pipeline.MultiModelConfig{}, false)
+		if sec == nil {
+			t.Fatal("expected second audit (codex/gpt-5) to be planned alongside cursor/grok")
+		}
+		for _, m := range sec.chain {
+			if strings.EqualFold(m.CLI, "claude") {
+				t.Fatalf("second audit chain included held claude model: %+v", sec.chain)
+			}
+			if modelFamilyOf(auditModelName(m)) == "grok" {
+				t.Fatalf("second audit chain duplicated Audit 1's effective grok family after held claude skip: %+v", sec.chain)
+			}
+		}
+	})
+
+	t.Run("4727.23 doctorBottleneck attributes quota-held queued round to Claude quota", func(t *testing.T) {
+		now := time.Date(2026, 12, 15, 20, 0, 0, 0, time.UTC)
+		d := &CIDoctor{
+			Lines: []CILine{{
+				Repo: "me/app", Base: "main", Moving: 2,
+				Front: &CILinePR{
+					Number: 7,
+					Queued: &CIQueuedRound{
+						Since: now.Add(-2 * time.Hour),
+						For:   int64((2 * time.Hour).Seconds()),
+						Why:   "Held for Claude quota: the week's quota is at 60%, 23 points ahead of an even pace; next check at 23:00 UTC.",
+					},
+				},
+			}},
+		}
+		doctorBottleneck(d)
+		if d.Bottleneck.Kind != "quota" || !strings.HasPrefix(d.Bottleneck.Summary, "Claude quota:") {
+			t.Fatalf("doctorBottleneck = (%q, %q), want kind=quota and 'Claude quota:' headline", d.Bottleneck.Kind, d.Bottleneck.Summary)
+		}
+	})
+
+	t.Run("4727.12-4727.20 coverage: JobReview, expiry, in-tx race, frontRounds, runnerAttempt, advanceAuditNow, babysitHasIt, jobsAhead, guard Off, BabysitStatus, non-Claude no-runner", func(t *testing.T) {
+		// 1. JobReview + jobsAhead skip + expiry boundaries + in-tx claim race.
+		e := newEnv(t)
+		proj := e.project(e.admin, "Cov", "kanban")
+		now := time.Date(2026, 12, 15, 21, 0, 0, 0, time.UTC)
+		e.setClock(now)
+		yes := true
+		r, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+			Name: "chiron", Hostname: "chiron", OS: "linux", Arch: "amd64", MaxJobs: 4,
+			Features: []string{FeatureConfine, FeatureAudit},
+			CLIs: []RunnerCLI{
+				{Name: "claude", Version: "2.1", SignedIn: &yes},
+				{Name: "antigravity", Version: "1.0", SignedIn: &yes},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		zero := 0.0
+		if _, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero}); err != nil {
+			t.Fatal(err)
+		}
+		rawReview, _ := json.Marshal(AgentJob{CLI: "claude", Model: "sonnet", Prompt: "rev", Repo: "https://git.example/me/app.git", Base: "main", ReadOnly: true, Permission: AgentRead})
+		rawManual, _ := json.Marshal(AgentJob{CLI: "claude", Model: "sonnet", Prompt: "man", Repo: "https://git.example/me/app.git", Base: "main", Permission: AgentEditRun})
+		revJob, err := e.s.EnqueueRunnerJob(e.ctx, SystemActor(), RunnerJobInput{
+			Kind: JobReview, OwnerID: e.admin.User.ID, Input: rawReview, Source: "bot_run", SourceID: 1, ProjectID: proj.ID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		manJob, err := e.s.EnqueueRunnerJob(e.ctx, e.admin, RunnerJobInput{
+			Kind: JobAgent, OwnerID: e.admin.User.ID, Input: rawManual, Source: "manual", ProjectID: proj.ID,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Seed guard hold expiring in 1h.
+		seedGuardHold(t, e.s, e.admin.User.ID, now, now.Add(time.Hour), "burst hold")
+		// jobsAhead for manual job must skip the held automated JobReview ahead of it (4727.18).
+		manInfo, err := e.s.GetRunnerJob(e.ctx, e.admin, manJob.ID, -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ahead := e.s.aheadOf(e.ctx, manInfo); ahead != 0 {
+			t.Fatalf("aheadOf(manual) with held Claude JobReview ahead = %d, want 0", ahead)
+		}
+		// Claim skips held JobReview and takes manual job; next poll returns nil (4727.13).
+		w1, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+		if err != nil || w1.Job == nil || w1.Job.ID != manJob.ID {
+			t.Fatalf("first claim = %+v, %v; want manual job %d", w1, err, manJob.ID)
+		}
+		w2, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+		if err != nil || w2.Job != nil {
+			t.Fatalf("held JobReview claimed during guard hold: %+v, %v", w2, err)
+		}
+		// Advance clock past guard hold Until -> expiry boundary clears hold; now inject a fresh
+		// quota hold in claimBeforeWrite to test the in-tx jobQuotaHeldQ race recheck (4727.14).
+		expired := now.Add(61 * time.Minute)
+		e.setClock(expired)
+		if _, err := e.s.db.W.Exec(`UPDATE runners SET last_seen_at = ?`, expired.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		firedRace := false
+		e.s.runners.claimBeforeWrite = func(attempt int) {
+			if attempt == 0 {
+				firedRace = true
+				seedGuardHold(t, e.s, e.admin.User.ID, expired, expired.Add(time.Hour), "race hold")
+			}
+		}
+		wRace, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+		e.s.runners.claimBeforeWrite = nil
+		if err != nil || !firedRace || wRace.Job != nil {
+			t.Fatalf("in-tx quota hold race failed: fired=%v job=%+v err=%v", firedRace, wRace, err)
+		}
+		// Advance past race hold Until -> JobReview claims cleanly (expiry boundary, 4727.13).
+		afterRace := expired.Add(61 * time.Minute)
+		e.setClock(afterRace)
+		if _, err := e.s.db.W.Exec(`UPDATE runners SET last_seen_at = ?`, afterRace.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		w3, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+		if err != nil || w3.Job == nil || w3.Job.ID != revJob.ID {
+			t.Fatalf("after guard expiry, JobReview not claimed: %+v, %v", w3, err)
+		}
+
+		// 2. runnerAttempt returns unavailable under Claude quota hold (4727.15).
+		seedClaudeOverPace(t, e.s, e.admin.User.ID, afterRace)
+		sc := &runnerScope{owner: e.admin.User.ID, projectID: proj.ID, repo: "https://git.example/me/app.git", base: "main", runID: 1, attempt: 1}
+		_, att, rerr := e.s.runnerAttempt(withRunnerScope(e.ctx, sc), ChainModel{CLI: "claude", Model: "sonnet"}, "sys", "prompt", nil, nil, time.Minute)
+		if rerr == nil || att.Outcome != "unavailable" || !strings.Contains(att.Error, "Claude quota is held") {
+			t.Fatalf("runnerAttempt under quota hold = (%+v, %v), want unavailable Claude quota is held", att, rerr)
+		}
+
+		// 3. quotaOffUntil expiry boundary (4727.13).
+		offUntil := afterRace.Add(10 * time.Minute)
+		if _, err := e.s.SetAutopilot(e.ctx, e.admin, "", AutopilotSettingInput{QuotaOffUntil: &offUntil}); err != nil {
+			t.Fatal(err)
+		}
+		if h, _ := e.s.claudeQuotaHoldFor(e.ctx, e.s.db.R, e.admin.User.ID, proj.ID); h != nil {
+			t.Fatalf("before quotaOffUntil expiry, got hold=%+v", h)
+		}
+		e.setClock(offUntil.Add(time.Minute))
+		if h, _ := e.s.claudeQuotaHoldFor(e.ctx, e.s.db.R, e.admin.User.ID, proj.ID); h == nil {
+			t.Fatal("after quotaOffUntil expired, expected quota hold to resume")
+		}
+
+		// 4. BabysitStatus, babysitHasIt (WP-2396), SetQuotaGuard(Off) wake, and frontRoundsWithQuota (4727.14, 4727.17, 4727.19, 4727.20).
+		be := newBabysitEnv(t)
+		bNow := time.Date(2026, 12, 15, 22, 0, 0, 0, time.UTC)
+		be.setClock(bNow)
+		be.runnerOnline()
+		seedGuardHold(t, be.s, be.admin.User.ID, bNow, bNow.Add(time.Hour), "burst hold")
+		pr := be.open()
+		be.start(pr)
+		be.ci(pr.HeadSHA, CheckFailed)
+
+		// BabysitStatus exposes the quota wait text (4727.20).
+		view, err := be.s.BabysitStatus(be.ctx, be.admin, pr.ID)
+		if err != nil || view.Babysit == nil || view.Babysit.State != BabysitResting || !isBabysitQuotaWait(view.Babysit.Wait) {
+			t.Fatalf("BabysitStatus = %+v, %v; want resting quota wait", view, err)
+		}
+		// babysitHasIt returns a quota-free neutral message (WP-2396, 4727.17).
+		hasIt := be.s.babysitHasIt(be.ctx, pr.ID, pr.HeadSHA)
+		if !strings.Contains(hasIt, "deferred the next round") || strings.Contains(strings.ToLower(hasIt), "quota") || strings.Contains(strings.ToLower(hasIt), "guard") {
+			t.Fatalf("babysitHasIt = %q, want neutral deferred message without quota/guard (WP-2396)", hasIt)
+		}
+		// Turning quota guard Off via SetQuotaGuard wakes the held babysit (4727.19).
+		off := false
+		if _, err := be.s.SetQuotaGuard(be.ctx, be.admin, QuotaGuardSettingsInput{On: &off, Merge: true}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if jobs := be.jobs(); len(jobs) != 1 {
+			t.Fatalf("SetQuotaGuard(Off) did not wake held babysit: jobs=%d", len(jobs))
+		}
+		// frontRoundsWithQuota skips queued front-of-line Claude round while held (4727.14).
+		be.arm(pr.Number)
+		if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET queued_at = ? WHERE id = ?`, bNow.UnixMilli(), pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		seedClaudeOverPace(t, be.s, be.admin.User.ID, bNow)
+		runners, err := be.s.ownerRunners(be.ctx, be.admin.User.ID)
+		if err != nil || len(runners) == 0 {
+			t.Fatalf("ownerRunners = %v, %v", runners, err)
+		}
+		if ids, err := be.s.frontRounds(be.ctx, runners[0], nil); err != nil || len(ids) != 0 {
+			t.Fatalf("frontRounds returned held Claude job %v (err=%v)", ids, err)
+		}
+
+		// 5. Non-Claude babysit with no signed-in antigravity runner hands over as recoverable, never to Claude (4727.12).
+		beNC := newBabysitEnv(t)
+		beNC.runnerOnline() // only claude signed in, NO antigravity
+		prNC := beNC.open()
+		if _, err := beNC.s.StartBabysit(beNC.ctx, beNC.agent, prNC.ID, BabysitInput{Via: "ship", Model: "antigravity/gemini-4-neon"}); err != nil {
+			t.Fatal(err)
+		}
+		beNC.s.Wait()
+		beNC.ci(prNC.HeadSHA, CheckFailed)
+		if len(beNC.jobs()) != 0 {
+			t.Fatalf("non-Claude babysit with no antigravity runner dispatched %d Claude jobs", len(beNC.jobs()))
+		}
+		if bNC := beNC.babysit(); len(bNC.Rounds) != 1 || bNC.Rounds[0].To != "session" || !bNC.Rounds[0].Recoverable || !strings.Contains(bNC.Rounds[0].Why, "antigravity") {
+			t.Fatalf("non-Claude no-runner handover = %+v, want recoverable session handover naming antigravity", bNC.Rounds)
+		}
+
+		// 6. advanceAuditNow skips held Claude slot to next runnable CLI (4727.16).
+		seA := newShipEnv(t, "github")
+		aNow := time.Date(2026, 12, 15, 23, 0, 0, 0, time.UTC)
+		seA.setClock(aNow)
+		seA.runner(seA.admin, "box", func(r *RunnerRegistration) {
+			r.Features = []string{FeatureAudit, FeatureConfine}
+			r.CLIs = []RunnerCLI{
+				{Name: "claude", Version: "2.1", SignedIn: &yes},
+				{Name: "cursor", Version: "1.0", SignedIn: &yes},
+			}
+		})
+		auditModels := []string{"claude/sonnet", "cursor/gpt-5"}
+		if _, err := seA.s.SetAuditModelSettings(seA.ctx, seA.admin, AuditModelSettingsInput{
+			Models: &auditModels,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		seedClaudeOverPace(t, seA.s, seA.admin.User.ID, aNow)
+		au, err := seA.s.RequestAudit(seA.ctx, seA.admin, AuditInput{Project: seA.p.Key, Repo: "me/app", Target: "branch", Ref: "main"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		seA.s.Wait()
+		gotAu, err := seA.s.auditRow(seA.ctx, au.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotAu.Slot != 1 || len(gotAu.Attempts) == 0 || gotAu.Attempts[0].Outcome != "skipped" || !strings.Contains(gotAu.Attempts[0].Error, "Claude quota held") {
+			t.Fatalf("advanceAuditNow did not skip held claude slot to cursor: slot=%d attempts=%+v", gotAu.Slot, gotAu.Attempts)
+		}
+	})
 }

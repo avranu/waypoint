@@ -1437,26 +1437,48 @@ func (s *Service) CheckRunners(ctx context.Context) {
 			t.emit(runnerStatus(r.ID, r.Name, r.Owner.ID, false))
 		}
 		wentOffline = gone
-		rows, err = t.QueryContext(ctx, `SELECT id, state FROM runner_jobs WHERE (state = 'running' AND started_at + (timeout + ?) * 1000 < ?) OR (state = 'queued' AND created_at < ?)`,
+		rows, err = t.QueryContext(ctx, `SELECT id, state, owner_id, kind, source, cli, coalesce(project_id, 0) FROM runner_jobs WHERE (state = 'running' AND started_at + (timeout + ?) * 1000 < ?) OR (state = 'queued' AND created_at < ?)`,
 			int(runnerExpireAfter.Seconds()), now, now-runnerQueuedFor.Milliseconds())
 		if err != nil {
 			return err
 		}
 		type stale struct {
-			id    int64
-			state string
+			id        int64
+			state     string
+			ownerID   int64
+			kind      string
+			source    string
+			cli       string
+			projectID int64
 		}
 		var old []stale
 		for rows.Next() {
 			var o stale
-			if err := rows.Scan(&o.id, &o.state); err != nil {
+			if err := rows.Scan(&o.id, &o.state, &o.ownerID, &o.kind, &o.source, &o.cli, &o.projectID); err != nil {
 				rows.Close()
 				return err
 			}
 			old = append(old, o)
 		}
 		rows.Close()
+		var quotaCaches map[int64]*claudeQuotaCache
 		for _, o := range old {
+			if o.state == "queued" && isAutomatedClaudeJob(o.kind, o.source, o.cli) {
+				if quotaCaches == nil {
+					quotaCaches = map[int64]*claudeQuotaCache{}
+				}
+				c := quotaCaches[o.ownerID]
+				if c == nil {
+					c = s.newClaudeQuotaCache(t, o.ownerID)
+					quotaCaches[o.ownerID] = c
+				}
+				// Don't expire queued automated Claude jobs that are legitimately
+				// held by Claude quota (WP-2460); expiring them would falsely
+				// report a runner fault or unavailable audit.
+				if c.held(ctx, o.kind, o.source, o.cli, o.projectID) {
+					continue
+				}
+			}
 			msg := "No runner took this job within a day."
 			if o.state == "running" {
 				msg = "The runner didn't report back before the job's timeout (plus 5 minutes)."

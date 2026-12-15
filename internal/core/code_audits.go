@@ -1278,7 +1278,12 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				continue
 			}
 			if strings.EqualFold(m.CLI, "claude") {
-				if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID); qerr == nil && hold != nil && s.hasRunnableOtherCLI(ctx, a, repo, m.CLI, now) {
+				// Deliberate fail-open on transient DB read faults (matching claudeGateFor).
+				if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID); qerr != nil {
+					if readFault(qerr) {
+						s.log.WarnContext(ctx, "read Claude quota while advancing audit", "audit", a.ID, "owner", a.ownerID, "err", qerr)
+					}
+				} else if hold != nil && s.hasRunnableOtherCLI(ctx, a, repo, m.CLI, now) {
 					a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: "Claude quota held (" + excerpt(hold.Reason, 200) + "); skipping to the next model", At: s.nowMS()})
 					a.Slot++
 					continue
@@ -1885,7 +1890,12 @@ func (s *Service) localAuditFallbackAllowed(ctx context.Context, a *CodeAudit, r
 		}
 		repo = &stepRepo{Forge: f, Repo: a.Repo}
 	}
-	if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID); qerr == nil && hold != nil {
+	// Deliberate fail-open on transient DB read faults (matching claudeGateFor).
+	if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, a.ownerID, a.projectID); qerr != nil {
+		if readFault(qerr) {
+			s.log.WarnContext(ctx, "read Claude quota for local audit fallback", "audit", a.ID, "owner", a.ownerID, "err", qerr)
+		}
+	} else if hold != nil {
 		s.log.InfoContext(ctx, "skipping local Claude audit fallback: Claude quota held", "audit", a.ID, "owner", a.ownerID, "kind", hold.Kind)
 		return false
 	}

@@ -2636,7 +2636,11 @@ func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullReque
 		return ""
 	}
 	if cli == "claude" {
-		if hold, qerr := s.babysitQuotaHold(ctx, b, pr); qerr == nil && hold != nil {
+		if hold, qerr := s.babysitQuotaHold(ctx, b, pr); qerr != nil {
+			if readFault(qerr) {
+				s.log.WarnContext(ctx, "read Claude quota in roundRunnerWait", "repo", pr.Repo, "number", pr.Number, "owner", b.ownerID, "err", qerr)
+			}
+		} else if hold != nil {
 			// Let dispatchRound surface the Claude quota hold rather than
 			// spending runner grace or handing over to a session while held.
 			return ""
@@ -2722,7 +2726,8 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	if plan.rung == rungPark {
 		return dispatched{park: plan.why}
 	}
-	cli, model := babysitCLIModel(b.Model)
+	cli := babysitRoundCLI(b, *plan)
+	_, model := babysitCLIModel(b.Model)
 	effort, timeout := babysitEffort, babysitJobTimeout
 	if cli == "claude" && planningModel(model) {
 		model = babysitModel
@@ -2763,6 +2768,8 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		if quotaProj == 0 {
 			quotaProj = b.ownerProject
 		}
+		// Deliberate fail-open on transient DB read faults (matching claudeGateFor):
+		// a temporary SQLite read error must not freeze babysit progress.
 		if hold, qerr := s.claudeQuotaHoldFor(ctx, s.db.R, b.ownerID, quotaProj); qerr != nil {
 			if readFault(qerr) {
 				s.log.WarnContext(ctx, "read Claude quota before dispatching babysit round", "repo", pr.Repo, "number", pr.Number, "owner", b.ownerID, "err", qerr)
