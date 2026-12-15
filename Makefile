@@ -34,16 +34,20 @@ WPLINTPKGS := ./cmd/... ./internal/...
 GOTOOLS = PATH="$$(go env GOPATH)/bin:$$PATH"
 WEBDEPS = { [ -x node_modules/.bin/tsc ] || npm ci --no-audit --no-fund; }
 
-# Cap golangci-lint per-invocation CPU and memory so concurrent slotted runs
-# don't oversubscribe the 2-core slot quota or balloon to 5+ GB RSS each (WP-2423).
+# Under a tests slot (SLOT or WAYPOINT_SLOTS_HELD), bound golangci-lint to
+# --concurrency=2 (matching the 2-core slot quota) and Go's soft GOMEMLIMIT=2GiB
+# target (not a hard RSS cap; measured 2026-12-15 on a 1-line ./internal/core
+# edit with golangci-lint v2.16.0: unbounded 4.44 GB avg / 5.64 GB Max RSS /
+# 1.52M major page faults vs GOMEMLIMIT=2GiB 1.81 GB avg / 3.10 GB Max RSS /
+# 30 major faults; WP-2423). Unslotted callers (e.g. GitHub CI) run unthrottled.
 # --allow-parallel-runners avoids lock failures across concurrent worktrees (WP-2117).
-GOLANGCI_CONCURRENCY ?= 2
-GOLANGCI_MEMLIMIT ?= 2GiB
+SLOT ?= $(shell echo ",$$WAYPOINT_SLOTS_HELD" | grep -q ",tests=" || { wp slot -h >/dev/null 2>&1 && echo wp slot run tests --; })
+SLOTTED := $(or $(SLOT),$(WAYPOINT_SLOTS_HELD))
+GOLANGCI_CONCURRENCY ?= $(if $(SLOTTED),2,)
+GOLANGCI_MEMLIMIT ?= $(if $(SLOTTED),2GiB,)
 GOLANGCI_FLAGS ?=
 GOLINT_SKIP_VET ?=
-GOLANGCI_RUN = $(GOTOOLS) GOMEMLIMIT="$${GOMEMLIMIT:-$(GOLANGCI_MEMLIMIT)}" $(SLOT) golangci-lint run --allow-parallel-runners --concurrency=$(GOLANGCI_CONCURRENCY) $(GOLANGCI_FLAGS)
-
-SLOT ?= $(shell echo ",$$WAYPOINT_SLOTS_HELD" | grep -q ",tests=" || { wp slot -h >/dev/null 2>&1 && echo wp slot run tests --; })
+GOLANGCI_RUN = $(GOTOOLS) $(if $(GOLANGCI_MEMLIMIT),GOMEMLIMIT="$${GOMEMLIMIT-$(GOLANGCI_MEMLIMIT)}") $(SLOT) golangci-lint run --allow-parallel-runners $(if $(GOLANGCI_CONCURRENCY),--concurrency=$(GOLANGCI_CONCURRENCY)) $(GOLANGCI_FLAGS)
 
 TESTSUM ?= $(if $(SLOT),$(shell wp testsum -h >/dev/null 2>&1 && echo wp testsum -- || echo '$(SLOT)'))
 

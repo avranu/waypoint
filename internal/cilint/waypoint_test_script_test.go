@@ -63,10 +63,8 @@ func TestWaypointTestScriptRunNamesExist(t *testing.T) {
 	}
 }
 
-// The script hands changed Go paths to make variables its recipes expand
-// unquoted, so a path that make or the shell would read as a command must
-// stop it before any step runs.
-func TestWaypointTestScriptRefusesUnsafeGoPaths(t *testing.T) {
+func requireWaypointTestScript(t *testing.T) string {
+	t.Helper()
 	script, err := filepath.Abs("../../.waypoint/test")
 	if err != nil {
 		t.Fatal(err)
@@ -74,6 +72,14 @@ func TestWaypointTestScriptRefusesUnsafeGoPaths(t *testing.T) {
 	if _, err := os.Stat(script); os.IsNotExist(err) {
 		t.Skip("this checkout has no .waypoint/test")
 	}
+	return script
+}
+
+// The script hands changed Go paths to make variables its recipes expand
+// unquoted, so a path that make or the shell would read as a command must
+// stop it before any step runs.
+func TestWaypointTestScriptRefusesUnsafeGoPaths(t *testing.T) {
+	script := requireWaypointTestScript(t)
 	for _, path := range []string{"x;echo PWNED/a.go", "cmd/$(shell echo PWNED).go", "a`id`/a.go", "a b/a.go", "-x/a.go", "a|b/a.go"} {
 		list := filepath.Join(t.TempDir(), "changed")
 		if err := os.WriteFile(list, []byte("README.md\n"+path+"\n"), 0o600); err != nil {
@@ -93,13 +99,7 @@ func TestWaypointTestScriptRefusesUnsafeGoPaths(t *testing.T) {
 // that make and its recipe shell expand unquoted, so unsafe values must be refused
 // before any step runs (WP-2423).
 func TestWaypointTestScriptRefusesUnsafeBase(t *testing.T) {
-	script, err := filepath.Abs("../../.waypoint/test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(script); os.IsNotExist(err) {
-		t.Skip("this checkout has no .waypoint/test")
-	}
+	script := requireWaypointTestScript(t)
 	for _, base := range []string{"HEAD;echo PWNED", "$(shell echo PWNED)", "a`id`", "a b", "-x", "HEAD\nHEAD", "HEAD\n"} {
 		list := filepath.Join(t.TempDir(), "changed")
 		if err := os.WriteFile(list, []byte("internal/cilint/cilint.go\n"), 0o600); err != nil {
@@ -118,7 +118,7 @@ func TestWaypointTestScriptRefusesUnsafeBase(t *testing.T) {
 // that log every invocation (and GOMEMLIMIT for golangci-lint) to a trace file,
 // so .waypoint/test and Makefile recipes can be tested end-to-end without
 // running real linters or taking host test slots.
-func stubLintEnv(t *testing.T, extraEnv ...string) (env []string, traceFile string) {
+func stubLintEnv(t *testing.T, slotted bool, extraEnv ...string) (env []string, traceFile string) {
 	t.Helper()
 	tmp := t.TempDir()
 	binDir := filepath.Join(tmp, "bin")
@@ -149,12 +149,14 @@ exit 0
 printf 'gofmt %s\n' "$*" >> "$WP_TRACE"
 exit 0
 `)
-	writeStub(filepath.Join(binDir, "wp"), `#!/bin/sh
+	if slotted {
+		writeStub(filepath.Join(binDir, "wp"), `#!/bin/sh
 printf 'wp %s\n' "$*" >> "$WP_TRACE"
 exit 0
 `)
+	}
 	writeStub(filepath.Join(gopathBin, "golangci-lint"), `#!/bin/sh
-printf 'golangci-lint GOMEMLIMIT=%s %s\n' "${GOMEMLIMIT:-}" "$*" >> "$WP_TRACE"
+printf 'golangci-lint GOMEMLIMIT=%s %s\n' "${GOMEMLIMIT:-<unset>}" "$*" >> "$WP_TRACE"
 exit 0
 `)
 	writeStub(filepath.Join(gopathBin, "gosec"), `#!/bin/sh
@@ -166,8 +168,9 @@ exit 0
 		"PATH=" + binDir + ":/usr/bin:/bin",
 		"HOME=" + filepath.Join(tmp, "home"),
 		"WP_TRACE=" + traceFile,
-		"WP_TEST_WP=" + filepath.Join(binDir, "wp"),
-		"WAYPOINT_SLOTS_HELD=tests=1",
+	}
+	if slotted {
+		env = append(env, "WP_TEST_WP="+filepath.Join(binDir, "wp"), "WAYPOINT_SLOTS_HELD=tests=1")
 	}
 	env = append(env, extraEnv...)
 	return env, traceFile
@@ -200,15 +203,10 @@ func filterLines(lines []string, prefix string) []string {
 // behavior through the real .waypoint/test script and Makefile golint target:
 // scoped --new-from-rev when WP_TEST_BASE is set (omitted on .golangci.yml or
 // unset base), --concurrency=2, --allow-parallel-runners, default GOMEMLIMIT=2GiB
-// (preserving caller overrides), and no duplicate go vet when vet already ran.
+// (preserving caller overrides including explicit empty), and no duplicate go vet
+// when vet already ran.
 func TestWaypointTestScriptGolintScopingAndBounds(t *testing.T) {
-	script, err := filepath.Abs("../../.waypoint/test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(script); os.IsNotExist(err) {
-		t.Skip("this checkout has no .waypoint/test")
-	}
+	script := requireWaypointTestScript(t)
 
 	runScript := func(t *testing.T, changed string, extraEnv ...string) []string {
 		t.Helper()
@@ -216,7 +214,7 @@ func TestWaypointTestScriptGolintScopingAndBounds(t *testing.T) {
 		if err := os.WriteFile(list, []byte(changed), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		env, traceFile := stubLintEnv(t, append([]string{"WP_TEST_CHANGED=" + list}, extraEnv...)...)
+		env, traceFile := stubLintEnv(t, true, append([]string{"WP_TEST_CHANGED=" + list}, extraEnv...)...)
 		cmd := exec.Command("sh", script)
 		cmd.Env = env
 		out, err := cmd.CombinedOutput()
@@ -249,11 +247,16 @@ func TestWaypointTestScriptGolintScopingAndBounds(t *testing.T) {
 		}
 	})
 
-	t.Run("preserves caller GOMEMLIMIT", func(t *testing.T) {
+	t.Run("preserves caller GOMEMLIMIT and allows explicit empty disable", func(t *testing.T) {
 		lines := runScript(t, "internal/cilint/cilint.go\n", "WP_TEST_BASE=deadbeef1234", "GOMEMLIMIT=3GiB")
 		gcl := filterLines(lines, "golangci-lint ")
 		if len(gcl) != 1 || !strings.Contains(gcl[0], "GOMEMLIMIT=3GiB") {
 			t.Errorf("want caller GOMEMLIMIT=3GiB preserved, got %q", gcl)
+		}
+		lines = runScript(t, "internal/cilint/cilint.go\n", "WP_TEST_BASE=deadbeef1234", "GOMEMLIMIT=")
+		gcl = filterLines(lines, "golangci-lint ")
+		if len(gcl) != 1 || !strings.Contains(gcl[0], "GOMEMLIMIT=<unset>") {
+			t.Errorf("want explicit empty GOMEMLIMIT= to disable default 2GiB, got %q", gcl)
 		}
 	})
 
@@ -328,16 +331,17 @@ func TestWaypointTestScriptGolintScopingAndBounds(t *testing.T) {
 }
 
 // TestMakefileGolintAndPrepushGoBounds verifies direct make golint and make
-// prepush-go invocations (used by CI, pre-push hooks, and developers) keep
-// go vet while bounding golangci-lint memory, concurrency, and parallel locks.
+// prepush-go invocations keep go vet and --allow-parallel-runners, apply
+// --concurrency=2 and GOMEMLIMIT=2GiB under a tests slot, and leave unslotted
+// callers (such as GitHub CI) unthrottled.
 func TestMakefileGolintAndPrepushGoBounds(t *testing.T) {
 	repoRoot, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, target := range []string{"golint", "prepush-go"} {
-		t.Run(target, func(t *testing.T) {
-			env, traceFile := stubLintEnv(t)
+		t.Run(target+"/slotted", func(t *testing.T) {
+			env, traceFile := stubLintEnv(t, true)
 			cmd := exec.Command("make", target)
 			cmd.Dir = repoRoot
 			cmd.Env = env
@@ -368,5 +372,101 @@ func TestMakefileGolintAndPrepushGoBounds(t *testing.T) {
 				t.Errorf("make %s: direct invocation should not pass --new-from-rev, got %q", target, gcl[0])
 			}
 		})
+
+		t.Run(target+"/unslotted", func(t *testing.T) {
+			env, traceFile := stubLintEnv(t, false)
+			cmd := exec.Command("make", target)
+			cmd.Dir = repoRoot
+			cmd.Env = env
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("make %s (unslotted) failed: %v\n%s", target, err, out)
+			}
+			lines := readTraceLines(t, traceFile)
+			gcl := filterLines(lines, "golangci-lint ")
+			if len(gcl) != 1 {
+				t.Fatalf("make %s (unslotted): want 1 golangci-lint call, got %q", target, gcl)
+			}
+			for _, want := range []string{"GOMEMLIMIT=<unset>", "--allow-parallel-runners", "./cmd/... ./internal/... ./web"} {
+				if !strings.Contains(gcl[0], want) {
+					t.Errorf("make %s (unslotted): golangci-lint call %q missing %q", target, gcl[0], want)
+				}
+			}
+			for _, forbid := range []string{"--concurrency=", "--new-from-rev"} {
+				if strings.Contains(gcl[0], forbid) {
+					t.Errorf("make %s (unslotted): golangci-lint call %q should omit %q", target, gcl[0], forbid)
+				}
+			}
+		})
+	}
+}
+
+// TestGolangciLintRealFlagsAndUntrackedNewFromRev exercises the real installed
+// golangci-lint binary (when present on PATH or GOPATH/bin) in a throwaway git
+// module to prove that --allow-parallel-runners, --concurrency=2, and
+// --new-from-rev=<base> are accepted and that brand-new untracked Go files are
+// still linted while pre-existing issues before <base> are filtered out.
+func TestGolangciLintRealFlagsAndUntrackedNewFromRev(t *testing.T) {
+	bin, err := exec.LookPath("golangci-lint")
+	if err != nil {
+		if out, gerr := exec.Command("go", "env", "GOPATH").Output(); gerr == nil {
+			cand := filepath.Join(strings.TrimSpace(string(out)), "bin", "golangci-lint")
+			if st, serr := os.Stat(cand); serr == nil && st.Mode()&0o111 != 0 {
+				bin = cand
+			}
+		}
+	}
+	if bin == "" {
+		return
+	}
+
+	dir := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-q")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "test")
+
+	files := map[string]string{
+		"go.mod": "module example.com/lintcheck\n\ngo 1.24\n",
+		"old.go": "package lintcheck\n\nfunc oldUnused() int { return 1 }\n",
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runGit("add", "go.mod", "old.go")
+	runGit("commit", "-q", "-m", "base")
+	base := runGit("rev-parse", "HEAD")
+
+	// Add a brand-new untracked file containing an unused unexported function.
+	if err := os.WriteFile(filepath.Join(dir, "zz_untracked.go"), []byte("package lintcheck\n\nfunc newUnused() int { return 2 }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(bin, "run", "--no-config", "--allow-parallel-runners", "--concurrency=2", "--new-from-rev="+base, "./...")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected golangci-lint to flag unused func in untracked file, got exit 0:\n%s", out)
+	}
+	got := string(out)
+	if strings.Contains(got, "unknown flag") {
+		t.Fatalf("golangci-lint rejected a flag:\n%s", got)
+	}
+	if !strings.Contains(got, "zz_untracked.go") || !strings.Contains(got, "newUnused") {
+		t.Errorf("expected diagnostic on untracked zz_untracked.go (newUnused), got:\n%s", got)
+	}
+	if strings.Contains(got, "oldUnused") {
+		t.Errorf("expected pre-existing oldUnused before --new-from-rev=%s to be filtered out, got:\n%s", base, got)
 	}
 }
