@@ -49,19 +49,22 @@ func (c *cli) detachTaskUsage(sessionID, transcriptPath, cwd string) bool {
 // its own that outlives the hook; false when it can't.
 func detachWP(payload []byte, env []string, args ...string) bool {
 	exe, err := selfExe()
-	if err != nil || throwawayBuild(exe) {
-		return false
-	}
-	cmd := exec.Command(exe, args...) // #nosec G204 -- our own binary
-	cmd.SysProcAttr = detachedProc()
-	if len(env) > 0 {
-		cmd.Env = append(os.Environ(), env...)
-	}
-	inPipe, err := cmd.StdinPipe()
 	if err != nil {
 		return false
 	}
-	if err := cmd.Start(); err != nil {
+	cmd := exec.Command(exe, args...) // #nosec G204 -- our own binary
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
+	stdin, inPipe, err := os.Pipe()
+	if err != nil {
+		return false
+	}
+	cmd.Stdin = stdin
+	err = startDetached(cmd)
+	_ = stdin.Close()
+	if err != nil {
+		_ = inPipe.Close()
 		return false
 	}
 	if _, werr := inPipe.Write(payload); werr != nil {

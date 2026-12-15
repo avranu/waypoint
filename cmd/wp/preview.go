@@ -386,9 +386,6 @@ func startPreviewKeeper(dir string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if throwawayBuild(self) {
-		return 0, fmt.Errorf("cannot start detached preview keeper from throwaway build %s", self)
-	}
 	logf, err := os.OpenFile(filepath.Join(dir, "server.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) // #nosec G304 -- our own log
 	if err != nil {
 		return 0, err
@@ -396,8 +393,7 @@ func startPreviewKeeper(dir string) (int, error) {
 	defer func() { _ = logf.Close() }()
 	cmd := exec.Command(self, "preview", "serve", dir) // #nosec G204 G702 -- wp itself
 	cmd.Stdout, cmd.Stderr = logf, logf
-	cmd.SysProcAttr = detachedProc()
-	if err := cmd.Start(); err != nil {
+	if err := startDetached(cmd); err != nil {
 		return 0, err
 	}
 	pid := cmd.Process.Pid
@@ -702,6 +698,8 @@ func cmdPreviewServe(c *cli, args []string) error {
 	for !lapsed {
 		select {
 		case err := <-exited:
+			// What the server left running in its group goes with it.
+			killGroup(srv)
 			_ = os.Remove(filepath.Join(dir, "server.pid"))
 			return err
 		case <-ctx.Done():
@@ -749,21 +747,20 @@ func (st *previewState) topOr(def string) string {
 	return st.Top
 }
 
-// stopServer asks the server's process group to stop (SIGTERM) and escalates
-// to SIGKILL on the group if the server hasn't exited within previewStopGrace
-// (always signalling before reaping srv, while its pgid is still held).
+// stopServer asks the server's process group to stop (SIGTERM), KILLs the
+// group if the server hasn't exited within previewStopGrace, and once the
+// server is reaped KILLs whatever is left in its group: a member that ignored
+// SIGTERM outlives a server that exits at once.
 func stopServer(srv *exec.Cmd, exited <-chan error) {
 	if signalGroup(srv, syscall.SIGTERM) != nil {
-		killGroup(srv)
 		_ = srv.Process.Kill()
 	}
 	select {
-	case err := <-exited:
-		_ = err
+	case <-exited:
 	case <-time.After(previewStopGrace):
-		killGroup(srv)
+		_ = signalGroup(srv, syscall.SIGKILL)
 		_ = srv.Process.Kill()
-		err := <-exited
-		_ = err
+		<-exited
 	}
+	killGroup(srv)
 }

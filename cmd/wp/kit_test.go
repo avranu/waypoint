@@ -372,6 +372,14 @@ func TestKitSessionStart(t *testing.T) {
 		t.Fatalf("after a sync:\n%s", text)
 	}
 
+	// A sync that doesn't start (a go run binary, WP-2413) isn't reported.
+	refused := 0
+	backgroundStart = func(string, ...string) bool { refused++; return false }
+	k.c.state.Kit = nil
+	if text = k.c.kitSessionStart(k.dir, "acme/app"); refused != 1 || strings.Contains(text, "updated") || !strings.Contains(text, "Wait on CI") {
+		t.Fatalf("sync not started (%d tries):\n%s", refused, text)
+	}
+
 	out := sessionStartOutput(strings.Repeat("x", 7500), "From the agent kit:\n- "+strings.Repeat("é", 2000))
 	var v struct {
 		H struct {

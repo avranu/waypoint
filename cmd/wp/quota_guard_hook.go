@@ -612,7 +612,7 @@ func (c *cli) pulse() bool {
 // spawnGuardPulse reports a stop at once, detached: the hook returns first.
 func spawnGuardPulse() {
 	exe, err := selfExe()
-	if err != nil || throwawayBuild(exe) {
+	if err != nil {
 		return
 	}
 	backgroundStart(exe, "hook", "claude-pause", "--now")

@@ -13,9 +13,10 @@ import (
 	"time"
 )
 
-// WP-2413: Sending SIGTERM to the preview keeper (wp preview serve DIR)
-// cleanly terminates its child `DIR/waypoint serve`.
-func TestPreviewKeeperKillsServerOnSIGTERM(t *testing.T) {
+// startFakePreviewKeeper starts `wp preview serve DIR` (this test binary) on
+// a preview whose DIR/waypoint is the shell script server. It returns DIR.
+func startFakePreviewKeeper(t *testing.T, server string) (string, *exec.Cmd) {
+	t.Helper()
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
 
@@ -35,14 +36,9 @@ func TestPreviewKeeperKillsServerOnSIGTERM(t *testing.T) {
 	if err := savePreview(dir, st); err != nil {
 		t.Fatal(err)
 	}
-
-	pidFile := filepath.Join(dir, "fake.pid")
-	fakeBin := filepath.Join(dir, "waypoint")
-	script := "#!/bin/sh\necho $$ > " + pidFile + "\nexec sleep 60\n"
-	if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+	if err := os.WriteFile(filepath.Join(dir, "waypoint"), []byte("#!/bin/sh\n"+server), 0o700); err != nil { // #nosec G306 -- test executable
 		t.Fatal(err)
 	}
-
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -52,29 +48,36 @@ func TestPreviewKeeperKillsServerOnSIGTERM(t *testing.T) {
 	if err := keeper.Start(); err != nil {
 		t.Fatal(err)
 	}
-	var childPID int
 	t.Cleanup(func() {
-		if keeper.Process != nil {
-			_ = keeper.Process.Kill()
-			_ = keeper.Wait()
-		}
-		if childPID > 0 {
-			_ = syscall.Kill(childPID, syscall.SIGKILL)
-		}
+		_ = keeper.Process.Kill()
+		_ = keeper.Wait()
 	})
+	return dir, keeper
+}
 
-	waitFor(t, "fake waypoint server to start", 5*time.Second, func() bool {
-		b, err := os.ReadFile(pidFile)
+// readPidFile waits for path to hold a pid and returns it; the pid is
+// SIGKILLed when the test ends.
+func readPidFile(t *testing.T, what, path string) int {
+	t.Helper()
+	var pid int
+	waitFor(t, what, 5*time.Second, func() bool {
+		b, err := os.ReadFile(path) // #nosec G304 -- test file
 		if err != nil {
 			return false
 		}
-		pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
-		if err != nil || pid <= 0 {
-			return false
-		}
-		childPID = pid
-		return true
+		pid, err = strconv.Atoi(strings.TrimSpace(string(b)))
+		return err == nil && pid > 0
 	})
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+	return pid
+}
+
+// WP-2413: Sending SIGTERM to the preview keeper (wp preview serve DIR)
+// cleanly terminates its child `DIR/waypoint serve`.
+func TestPreviewKeeperKillsServerOnSIGTERM(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "fake.pid")
+	_, keeper := startFakePreviewKeeper(t, "echo $$ > "+pidFile+"\nexec sleep 60\n")
+	childPID := readPidFile(t, "fake waypoint server to start", pidFile)
 
 	if err := keeper.Process.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
@@ -82,6 +85,25 @@ func TestPreviewKeeperKillsServerOnSIGTERM(t *testing.T) {
 	_ = keeper.Wait()
 
 	waitFor(t, "fake waypoint server to exit after keeper SIGTERM", 5*time.Second, func() bool {
+		return !slotPidRunning(childPID)
+	})
+}
+
+// WP-2413: when the server exits by itself, the keeper ends what the server
+// left running in its process group, not only on a stop.
+func TestPreviewKeeperEndsServerGroupWhenServerExits(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	_, keeper := startFakePreviewKeeper(t, "sleep 60 &\necho $! > "+pidFile+"\nexit 3\n")
+	childPID := readPidFile(t, "server's background child to start", pidFile)
+
+	done := make(chan error, 1)
+	go func() { done <- keeper.Wait() }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("keeper still running 10s after its server exited")
+	}
+	waitFor(t, "server's background child to end with the keeper", 5*time.Second, func() bool {
 		return !slotPidRunning(childPID)
 	})
 }
@@ -145,14 +167,18 @@ func TestStopServerEscalatesToSIGKILL(t *testing.T) {
 	})
 }
 
-// WP-2413 (audit 4605.6): stopServer sends SIGTERM to the entire process group
-// before waiting, so even when the leader exits promptly on SIGTERM, any child
-// process in its group is also terminated.
-func TestStopServerSignalsWholeGroupOnSIGTERM(t *testing.T) {
+// WP-2413: stopServer ends the server's whole process group. A member that
+// ignores SIGTERM is KILLed once the server has exited, even when the server
+// exits at once and the grace period never runs out.
+func TestStopServerEndsWholeGroup(t *testing.T) {
+	old := previewStopGrace
+	previewStopGrace = time.Minute
+	t.Cleanup(func() { previewStopGrace = old })
+
 	dir := t.TempDir()
 	ready := filepath.Join(dir, "ready")
 	childPIDFile := filepath.Join(dir, "child.pid")
-	cmd := exec.Command("sh", "-c", "trap 'exit 0' TERM; sleep 60 & echo $! > "+childPIDFile+"; touch "+ready+"; wait") // #nosec G204 -- fixed test script
+	cmd := exec.Command("sh", "-c", "trap 'exit 0' TERM; (trap '' TERM; exec sleep 60) & echo $! > "+childPIDFile+"; touch "+ready+"; wait") // #nosec G204 -- fixed test script
 	setSlotProcGroup(cmd, true)
 	started := make(chan error, 1)
 	exited := make(chan error, 1)
@@ -168,36 +194,20 @@ func TestStopServerSignalsWholeGroupOnSIGTERM(t *testing.T) {
 	if err := <-started; err != nil {
 		t.Fatal(err)
 	}
-	var bgPID int
-	t.Cleanup(func() {
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		if bgPID > 0 {
-			_ = syscall.Kill(bgPID, syscall.SIGKILL)
-		}
+	t.Cleanup(func() { _ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) })
+	waitFor(t, "server to arm its trap", 5*time.Second, func() bool {
+		_, err := os.Stat(ready)
+		return err == nil
 	})
+	bgPID := readPidFile(t, "server's background child to start", childPIDFile)
 
-	waitFor(t, "server with child to arm trap", 5*time.Second, func() bool {
-		if _, err := os.Stat(ready); err != nil {
-			return false
-		}
-		b, err := os.ReadFile(childPIDFile)
-		if err != nil {
-			return false
-		}
-		pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
-		if err != nil || pid <= 0 {
-			return false
-		}
-		bgPID = pid
-		return true
-	})
-
+	begun := time.Now()
 	stopServer(cmd, exited)
-
-	waitFor(t, "background child in server group to exit on SIGTERM", 5*time.Second, func() bool {
-		return !slotPidRunning(cmd.Process.Pid) && !slotPidRunning(bgPID)
+	if took := time.Since(begun); took > 10*time.Second {
+		t.Errorf("stopServer took %s for a server that exits on SIGTERM", took)
+	}
+	waitFor(t, "SIGTERM-ignoring member of the server's group to end", 5*time.Second, func() bool {
+		return !slotPidRunning(bgPID)
 	})
 }
 

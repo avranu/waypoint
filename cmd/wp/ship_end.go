@@ -691,14 +691,9 @@ func (c *cli) runShipCheck(cmd string) error {
 // --check wasn't given (WP-ADR161): wp test, run as this binary and not
 // whichever wp is on PATH. It takes the tests slot and records itself.
 var shipScopedCheck = func(c *cli) (int, error) {
-	exe, err := selfExe()
+	exe, err := selfToRun()
 	if err != nil {
 		return 0, err
-	}
-	// Synchronous self-call: valid under `go run` (binary stays alive while
-	// this process waits), so only refuse Go test binaries that ignore args.
-	if isTestBinary(exe) {
-		return 0, fmt.Errorf("cannot run wp test from test binary %s", exe)
 	}
 	cmd := exec.Command(exe, "test") // #nosec G204 -- this binary, a fixed argument
 	cmd.Stdout, cmd.Stderr = c.err, c.err

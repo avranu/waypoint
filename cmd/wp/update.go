@@ -529,14 +529,10 @@ func (c *cli) claimAutoUpdate(seen string, due func(*updateCheck) bool) {
 
 // backgroundStart runs a command detached, with no stdio of ours, so the
 // hook's pipes close when the hook ends, and says whether it started (tests
-// swap it). Never launches a throwaway/test binary detached (WP-2413).
+// swap it).
 var backgroundStart = func(exe string, args ...string) bool {
-	if throwawayBuild(exe) {
-		return false
-	}
 	cmd := exec.Command(exe, args...) // #nosec G204 -- our own binary
-	cmd.SysProcAttr = detachedProc()
-	if cmd.Start() != nil {
+	if startDetached(cmd) != nil {
 		return false
 	}
 	_ = cmd.Process.Release()

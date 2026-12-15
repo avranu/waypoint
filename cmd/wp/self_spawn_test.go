@@ -12,8 +12,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -21,26 +19,33 @@ import (
 	"git.jmann.me/claude/waypoint/internal/codeindex"
 )
 
-// WP-2413: Detached self-spawns must never re-execute a throwaway/go-test
-// binary. Under `go test`, os.Executable() is .../go-build.../wp.test; spawning
-// it detached with CLI positional args ("hook claude-pause --now", etc.) causes
-// Go's test binary to ignore positional args and re-run the entire test suite
-// recursively in the background.
-//
-// WP_TEST_MAIN=1 is set so a regressed spawn cannot recursively invoke m.Run(),
-// and every spawner is verified synchronously with no fixed sleep window.
-func TestDetachedSelfSpawnsRefuseTestBinary(t *testing.T) {
-	var mu sync.Mutex
-	var hits []string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		hits = append(hits, r.Method+" "+r.URL.Path)
-		mu.Unlock()
+// fakeSelf makes selfExe a shell script at dir/name that appends
+// "name args|stdin" to runs when run.
+func fakeSelf(t *testing.T, runs, dir, name string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, name)
+	script := "#!/bin/sh\nstdin=$(cat)\nprintf '%s %s|%s\\n' " + name + " \"$*\" \"$stdin\" >> " + runs + "\n"
+	if err := os.WriteFile(exe, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	old := selfExe
+	selfExe = func() (string, error) { return exe, nil }
+	t.Cleanup(func() { selfExe = old })
+}
+
+// selfSpawnEnv sets up what every detached self-spawn needs to want to start:
+// a Waypoint to talk to, a fan-out package, and a checkout on its default
+// branch whose code index is due an upload. It returns that checkout's index.
+func selfSpawnEnv(t *testing.T) (*cli, *codeindex.Index) {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{}`))
 	}))
-	defer srv.Close()
-
+	t.Cleanup(srv.Close)
 	wpDir := t.TempDir()
 	t.Setenv("WP_TEST_MAIN", "1")
 	t.Setenv("XDG_CONFIG_HOME", wpDir)
@@ -48,44 +53,10 @@ func TestDetachedSelfSpawnsRefuseTestBinary(t *testing.T) {
 	t.Setenv("WAYPOINT_SERVER", srv.URL)
 	t.Setenv("WAYPOINT_TOKEN", "wpt_test_token")
 	t.Setenv("WP_CODE_UPLOAD", "")
+	t.Setenv(uploadChildEnv, "")
 	t.Setenv("WP_FANOUT", "42")
 	t.Setenv("WP_TASK", "WP-2413")
 
-	// Wrap the real backgroundStart to observe every actual return value
-	// synchronously without replacing its production throwawayBuild check.
-	origBackgroundStart := backgroundStart
-	var bgStarted atomic.Int32
-	var bgCalls atomic.Int32
-	backgroundStart = func(exe string, args ...string) bool {
-		bgCalls.Add(1)
-		ok := origBackgroundStart(exe, args...)
-		if ok {
-			bgStarted.Add(1)
-		}
-		return ok
-	}
-	t.Cleanup(func() { backgroundStart = origBackgroundStart })
-
-	// 1. spawnGuardPulse (cmd/wp/quota_guard_hook.go): must refuse before backgroundStart.
-	spawnGuardPulse()
-	if bgCalls.Load() != 0 || bgStarted.Load() != 0 {
-		t.Errorf("spawnGuardPulse attempted/started detached child under go test (calls=%d started=%d)", bgCalls.Load(), bgStarted.Load())
-	}
-
-	// 2. detachWP / spawnStatusPost (cmd/wp/hook_harness_state.go, cmd/wp/usage_statusline.go)
-	payload := []byte(`{"session_id":"s1","model":"claude-sonnet-5-5","rate_limits":{"five_hour":{"used_percentage":10,"resets_at":1900000000}}}`)
-	if detachWP(payload, nil, "statusline", "--post") {
-		t.Errorf("detachWP returned true for test binary")
-	}
-	spawnStatusPost(payload)
-
-	// 3. fanoutEnded (cmd/wp/fanout.go): delegates to real backgroundStart, which must return false.
-	fanoutEnded("budget", "", 1.25)
-	if bgStarted.Load() != 0 {
-		t.Errorf("fanoutEnded started a detached child under go test (started=%d)", bgStarted.Load())
-	}
-
-	// 4. maybeUpload (cmd/wp/code_upload.go): returns before writing upload.json or upload.log.
 	repo := t.TempDir()
 	git(t, repo, "init", "-b", "main", "-q")
 	git(t, repo, "config", "user.email", "t@example.com")
@@ -102,50 +73,104 @@ func TestDetachedSelfSpawnsRefuseTestBinary(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := &cli{dir: wpDir, out: io.Discard, err: io.Discard, cfg: Config{Server: srv.URL, Token: "wpt_test_token"}}
-	c.maybeUpload(&codeindex.Index{Root: repo, DBPath: filepath.Join(dbDir, "code.db")})
-	if _, err := os.Stat(filepath.Join(dbDir, "upload.json")); err == nil {
-		t.Errorf("maybeUpload wrote upload.json under go test (bypassed throwawayBuild)")
-	}
-	if _, err := os.Stat(filepath.Join(dbDir, "upload.log")); err == nil {
-		t.Errorf("maybeUpload created upload.log / spawned under go test")
-	}
+	return c, &codeindex.Index{Root: repo, DBPath: filepath.Join(dbDir, "code.db")}
+}
 
-	// 5. startPreviewKeeper (cmd/wp/preview.go)
-	prevDir := t.TempDir()
-	if pid, err := startPreviewKeeper(prevDir); err == nil {
-		t.Errorf("startPreviewKeeper succeeded from test binary (pid=%d); want error", pid)
+// spawnAllDetached calls every detached self-spawn of wp and returns how many
+// of them say whether they started, and how many did.
+func spawnAllDetached(t *testing.T, c *cli, ix *codeindex.Index) (said, started int) {
+	t.Helper()
+	spawnGuardPulse()
+	spawnStatusPost([]byte(`{"ok":1}`))
+	fanoutEnded("budget", "", 1.25)
+	c.maybeUpload(ix)
+	for _, ok := range []bool{
+		detachWP([]byte("x"), nil, "statusline", "--post"),
+		backgroundStart(must(selfExe()), "hook", "claude-pause", "--now"),
+	} {
+		said++
+		if ok {
+			started++
+		}
 	}
+	said++
+	if _, err := startPreviewKeeper(t.TempDir()); err == nil {
+		started++
+	}
+	return said, started
+}
 
-	// 6. backgroundStart with an explicit throwaway script path
-	throwawayDir := filepath.Join(t.TempDir(), "go-build99999", "b001")
-	if err := os.MkdirAll(throwawayDir, 0o700); err != nil {
-		t.Fatal(err)
+func must(s string, err error) string {
+	if err != nil {
+		panic(err)
 	}
-	marker := filepath.Join(t.TempDir(), "ran")
-	fakeTestBin := filepath.Join(throwawayDir, "wp.test")
-	if err := os.WriteFile(fakeTestBin, []byte("#!/bin/sh\necho ran > "+marker+"\n"), 0o700); err != nil { // #nosec G306 -- test executable
-		t.Fatal(err)
-	}
-	if origBackgroundStart(fakeTestBin, "hook", "claude-pause", "--now") {
-		t.Errorf("backgroundStart returned true for throwaway binary %s", fakeTestBin)
-	}
-	if _, err := os.Stat(marker); err == nil {
-		t.Errorf("backgroundStart executed throwaway binary %s", fakeTestBin)
-	}
+	return s
+}
 
-	// 7. shipScopedCheck and runWpNextDefault refuse to exec the test binary
+// wantSpawns is what spawnAllDetached runs of a wp that may be started.
+var wantSpawns = []string{
+	"hook claude-pause --now|",
+	`statusline --post|{"ok":1}`,
+	"fanout next 42 --ended WP-2413 --outcome budget --spent 1.2500|",
+	"code index --upload --db ",
+	"statusline --post|x",
+	"preview serve ",
+}
+
+// WP-2413: no detached self-spawn starts a throwaway build. Under go test the
+// binary is .../go-build.../wp.test, which ignores the arguments and runs the
+// whole test suite again in the background, for good. selfExe is a script
+// under a go-build directory that logs each run, so a start by any route (a
+// wrapper or a bare exec.Command) shows in its log. The same calls are then
+// made with a copy of it outside go-build, which every one of them starts:
+// once all of those have run, a refused build's runs would have shown.
+func TestDetachedSelfSpawnsRefuseThrowawayBuild(t *testing.T) {
+	c, ix := selfSpawnEnv(t)
+	base := t.TempDir()
+	runs := filepath.Join(base, "runs")
+	fakeSelf(t, runs, filepath.Join(base, "go-build123", "b001"), "throwaway")
+	if said, started := spawnAllDetached(t, c, ix); started != 0 {
+		t.Errorf("%d of %d detached self-spawns said they started a throwaway build", started, said)
+	}
+	if _, err := os.Stat(uploadStampPath(ix)); err == nil {
+		t.Errorf("maybeUpload stamped an upload it didn't start")
+	}
+	fakeSelf(t, runs, filepath.Join(base, "installed"), "real")
+	if said, started := spawnAllDetached(t, c, ix); started != said {
+		t.Errorf("%d of %d detached self-spawns started a real build", started, said)
+	}
+	var got string
+	var missing []string
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		b, _ := os.ReadFile(runs) // #nosec G304 -- test file
+		got, missing = string(b), nil
+		for _, w := range wantSpawns {
+			if !strings.Contains(got, "real "+w) {
+				missing = append(missing, w)
+			}
+		}
+		if len(missing) == 0 || time.Now().After(deadline) {
+			break
+		}
+	}
+	if len(missing) > 0 {
+		t.Fatalf("the real build's self-spawns didn't all run: missing %q in\n%s", missing, got)
+	}
+	if strings.Contains(got, "throwaway ") {
+		t.Errorf("a throwaway build was started:\n%s", got)
+	}
+}
+
+// WP-2413: a run of wp that the caller waits for isn't made of a go test
+// binary either (it would run the test suite, not wp).
+func TestSelfRunsRefuseTestBinary(t *testing.T) {
+	c, _ := selfSpawnEnv(t)
 	t.Chdir(t.TempDir())
 	if _, err := shipScopedCheck(c); err == nil {
-		t.Errorf("shipScopedCheck succeeded from test binary; want error")
+		t.Errorf("shipScopedCheck ran the test binary; want an error")
 	}
-	if _, err := runWpNextDefault(context.Background(), t.TempDir(), os.Environ(), "WP-2413", "--assigned"); err == nil {
-		t.Errorf("runWpNextDefault succeeded from test binary; want error")
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if len(hits) > 0 {
-		t.Errorf("detached self-spawn(s) executed under go test and hit server: %v", hits)
+	if _, err := runWpNext(context.Background(), t.TempDir(), os.Environ(), "WP-2413", "--assigned"); err == nil {
+		t.Errorf("runWpNext ran the test binary; want an error")
 	}
 }
 
@@ -215,32 +240,4 @@ func TestDetachWPKillsChildOnWriteFailure(t *testing.T) {
 	if slotPidRunning(childPID) {
 		t.Fatalf("detachWP left child pid %d running after write failure", childPID)
 	}
-}
-
-// Positive check: real (non-throwaway) binaries still spawn detached as expected.
-func TestDetachedSelfSpawnsAllowRealBinary(t *testing.T) {
-	dir := t.TempDir()
-	out := filepath.Join(dir, "invocations")
-	fakeWP := filepath.Join(dir, "wp")
-	script := "#!/bin/sh\nstdin=$(cat)\nprintf '%s|%s\\n' \"$*\" \"$stdin\" >> " + out + "\n"
-	if err := os.WriteFile(fakeWP, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
-		t.Fatal(err)
-	}
-
-	oldExe := selfExe
-	selfExe = func() (string, error) { return fakeWP, nil }
-	t.Cleanup(func() { selfExe = oldExe })
-
-	spawnGuardPulse()
-	spawnStatusPost([]byte(`{"ok":1}`))
-
-	waitFor(t, "fake wp detached invocations", 5*time.Second, func() bool {
-		b, err := os.ReadFile(out)
-		if err != nil {
-			return false
-		}
-		s := string(b)
-		return strings.Contains(s, "hook claude-pause --now|") &&
-			strings.Contains(s, `statusline --post|{"ok":1}`)
-	})
 }

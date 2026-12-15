@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -410,6 +411,33 @@ func isTestBinary(exe string) bool {
 // throwawayBuild is a binary that won't be there tomorrow: go run, go test.
 func throwawayBuild(exe string) bool {
 	return strings.Contains(exe, "go-build") || isTestBinary(exe)
+}
+
+// startDetached starts cmd, a run of this wp's own binary, in a session of its
+// own that outlives the caller. Every detached self-spawn goes through it, so
+// none starts a throwaway build: one that is gone before the run ends, and a
+// go test binary ignores the arguments and runs the whole test suite again,
+// in the background, for good (WP-2413).
+func startDetached(cmd *exec.Cmd) error {
+	if throwawayBuild(cmd.Path) {
+		return fmt.Errorf("won't start %s on its own: a go run or go test build", cmd.Path)
+	}
+	cmd.SysProcAttr = detachedProc()
+	return cmd.Start()
+}
+
+// selfToRun is this wp's binary for a run of it that the caller waits for.
+// A go run build is still there then; a go test binary would ignore the
+// arguments and run the test suite instead (WP-2413).
+func selfToRun() (string, error) {
+	exe, err := selfExe()
+	if err != nil {
+		return "", err
+	}
+	if isTestBinary(exe) {
+		return "", fmt.Errorf("won't run the test binary %s as wp", exe)
+	}
+	return exe, nil
 }
 
 // installClaudeHooks adds (or removes) the Claude Code hooks and the usage

@@ -88,10 +88,9 @@ func (c *cli) maybeUpload(ix *codeindex.Index) {
 		return
 	}
 	exe, err := selfExe()
-	if err != nil || throwawayBuild(exe) {
+	if err != nil {
 		return
 	}
-	writeUploadStamp(stamp, uploadStamp{At: time.Now(), OK: true})
 	logf, err := os.OpenFile(filepath.Join(filepath.Dir(ix.DBPath), "upload.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600) // #nosec G304 -- git dir
 	if err != nil {
 		return
@@ -100,11 +99,13 @@ func (c *cli) maybeUpload(ix *codeindex.Index) {
 	cmd.Dir = ix.Root
 	cmd.Env = append(os.Environ(), uploadChildEnv+"=1")
 	cmd.Stdout, cmd.Stderr = logf, logf
-	cmd.SysProcAttr = detachedProc()
-	if err := cmd.Start(); err != nil {
+	if err := startDetached(cmd); err != nil {
 		_ = logf.Close()
 		return
 	}
+	// Stamped once it started: a build that may not start one (go run, go
+	// test) doesn't put off the next upload.
+	writeUploadStamp(stamp, uploadStamp{At: time.Now(), OK: true})
 	go func() { _ = cmd.Wait() }()
 	_ = logf.Close()
 }
