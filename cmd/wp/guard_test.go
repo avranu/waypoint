@@ -525,6 +525,8 @@ func TestGuardBashRules(t *testing.T) {
 		{`env FOO=bar make check`, ""},
 		{`WP_TASK=WP-5 wp next`, ""},
 		{`wp hook claude`, ""},
+		{`wp scout manifest.json`, ""},
+		{`wp scout - --models haiku,deepseek --verify`, ""},
 		{`cd ` + other + ` && git commit -am x`, ruleRepo},
 		{`cd ` + other + ` && git push`, ruleRepo},
 		{`git -C ` + other + ` add .`, ruleRepo},

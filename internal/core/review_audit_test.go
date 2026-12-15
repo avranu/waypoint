@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -541,6 +542,14 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		if w := a.poll(a.admin, box, RunnerPoll{}); w.Job == nil || agentJobOf(t, w.Job).CLI != GatewayCLI {
 			t.Fatalf("no audit job: %+v", w.Job)
 		}
+		// While the just-started primary owns the panel, the beside-it reviewer
+		// defers instead of claiming blind; once siblingPanelDeferWindow elapses
+		// it claims with its panel intact (WP-2398).
+		zero := 0.0
+		if w := a.poll(a.admin, box, RunnerPoll{Wait: &zero}); w.Job != nil {
+			t.Fatalf("beside-it reviewer claimed before defer window elapsed: %+v", w.Job)
+		}
+		a.setClock(a.clockNow().Add(siblingPanelDeferWindow))
 		a.endReviewer(box, "done", "Merge reads a nil map")
 		a.tick(time.Second)
 		reviewed(t, a, id, roundAuditOutwaited)
@@ -766,6 +775,14 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		if audit == nil || agentJobOf(t, audit).CLI != GatewayCLI {
 			t.Fatalf("no audit job: %+v", audit)
 		}
+		// While the just-started primary owns the panel, the early reviewer
+		// defers instead of claiming blind; after siblingPanelDeferWindow it
+		// claims with its panel intact (WP-2398).
+		zero := 0.0
+		if w := a.poll(a.admin, box, RunnerPoll{Wait: &zero}); w.Job != nil {
+			t.Fatalf("early reviewer claimed before defer window elapsed: %+v", w.Job)
+		}
+		a.setClock(a.clockNow().Add(siblingPanelDeferWindow))
 		a.endReviewer(box, "failed")
 		a.tick(time.Second)
 		if ra, _ := a.roundAuditRow(id); len(a.jobs) != 0 || ra.note != "" || !strings.Contains(a.step().detail, "if the audit hasn't ended") {
@@ -1739,6 +1756,109 @@ func TestPlanReviewCancelsDuplicateOwnedAuditOnly(t *testing.T) {
 			}
 			if !tc.wantCancel && !strings.Contains(ra2.note, "the audit goes on as the pull request's") {
 				t.Errorf("note = %q, want 'the audit goes on as the pull request's'", ra2.note)
+			}
+		})
+	}
+}
+
+// WP-2362: when a round's parallel Claude reviewer finishes and wins the round
+// while the primary gateway audit is still queued at the gateway (or unreachable),
+// planReview cancels the redundant gateway audit immediately (and cancels its
+// remote gateway task), while preserving an actively executing healthy gateway audit.
+func TestPlanReviewCancelsQueuedOrUnreachableGatewaySiblingWhenReviewerWins(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cli        string
+		model      string
+		auditState string
+		jobState   string
+		taskStatus string
+		taskAge    time.Duration
+		unreach    int
+		wantCancel bool
+	}{
+		{"queued at gateway cancelled", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "queued", 0, 0, true},
+		{"unreachable at gateway cancelled", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", 0, gatewayJobFlapThreshold, true},
+		{"single transient unreachable poll preserved", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", 10 * time.Minute, 1, false},
+		{"running hours with no tokens preserved", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", gatewayTaskRunMax * time.Second, 0, false},
+		{"actively running healthy gateway preserved", GatewayCLI, gatewayAuditModel, AuditRunning, "running", "running", 10 * time.Minute, 0, false},
+		{"non-gateway queued audit preserved", "cursor", "grok-4.7-high", AuditQueued, "queued", "", 0, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, box := auditAPEnv(t)
+			gw := taskGateway(t, a.s)
+			first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude", Priority: "urgent"})
+			a.finish(first.Key)
+			a.grokPR(first.ID, 7, "aaa")
+			a.stopWith("Shipped as #7.")
+			a.tick(61 * time.Second)
+			st := a.step()
+			round := a.round(st.reviewID.Int64)
+			ra, err := a.s.roundAuditOf(a.ctx, round.id)
+			if err != nil || ra.id == 0 {
+				t.Fatalf("roundAuditOf = %+v, %v", ra, err)
+			}
+			modelsJSON, _ := json.Marshal([]AgentModel{{CLI: tc.cli, Model: tc.model}})
+			var jobID int64
+			if err := a.s.db.R.QueryRowContext(a.ctx, `SELECT coalesce(job_id, 0) FROM code_audits WHERE id = ?`, ra.id).Scan(&jobID); err != nil {
+				t.Fatal(err)
+			}
+			if jobID == 0 {
+				w := a.poll(a.admin, box, RunnerPoll{})
+				if w.Job != nil {
+					jobID = w.Job.ID
+				}
+			}
+			if jobID == 0 {
+				t.Fatal("no runner job for primary audit")
+			}
+			nowMS := a.clockNow().UnixMilli()
+			if _, err := a.s.db.W.ExecContext(a.ctx, `UPDATE runner_jobs SET state = ?, cli = ?, started_at = ? WHERE id = ?`, tc.jobState, tc.cli, nowMS, jobID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.db.W.ExecContext(a.ctx, `UPDATE code_audits SET purpose = ?, models = ?, slot = 0, status = ? WHERE id = ?`,
+				AuditReview, string(modelsJSON), tc.auditState, ra.id); err != nil {
+				t.Fatal(err)
+			}
+			if tc.taskStatus != "" {
+				taskCreated := a.clockNow().Add(-tc.taskAge).UnixMilli()
+				if _, err := a.s.db.W.ExecContext(a.ctx, `INSERT INTO gateway_tasks(task_id, audit_id, job_id, model, status, created_at, polled_at) VALUES ('task_sib', ?, ?, 'audit', ?, ?, ?)`,
+					ra.id, jobID, tc.taskStatus, taskCreated, nowMS); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for range tc.unreach {
+				a.s.gwHealth.notePollUnreachable(a.clockNow(), jobID, "task_sib", "502 Bad Gateway")
+			}
+			// Insert completed sibling Sonnet reviewer.
+			rvKey := fmt.Sprintf(reviewerAuditKey, round.id)
+			if _, err := a.s.db.W.ExecContext(a.ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, models, purpose, request_key, title, owner_id, created_at)
+				VALUES (?, 1, 'acme/app', 'branch', 'aaa', ?, 'claude/sonnet', '[{"cli":"claude","model":"sonnet"}]', ?, ?, 'Sonnet review', ?, ?)`,
+				a.p.ID, AuditDone, AuditReview, rvKey, a.admin.User.ID, round.createdAt+1000); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.planReview(a.ctx, st, round, a.clockNow().UnixMilli()+5000); err != nil {
+				t.Fatal(err)
+			}
+			a.s.Wait()
+			var gotStatus string
+			if err := a.s.db.R.QueryRowContext(a.ctx, `SELECT status FROM code_audits WHERE id = ?`, ra.id).Scan(&gotStatus); err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantCancel && gotStatus != AuditCancelled {
+				t.Fatalf("primary audit status = %q, want %q", gotStatus, AuditCancelled)
+			}
+			if !tc.wantCancel && gotStatus != tc.auditState {
+				t.Fatalf("preserved primary audit status = %q, want %q", gotStatus, tc.auditState)
+			}
+			gw.mu.Lock()
+			cancels := slices.Clone(gw.cancels)
+			gw.mu.Unlock()
+			if tc.wantCancel && tc.taskStatus != "" && !slices.Contains(cancels, "task_sib") {
+				t.Errorf("expected remote CancelTask for task_sib, got %v", cancels)
+			}
+			if !tc.wantCancel && len(cancels) != 0 {
+				t.Errorf("unexpected CancelTask for preserved task: %v", cancels)
 			}
 		})
 	}

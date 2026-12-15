@@ -116,6 +116,11 @@ type Actor struct {
 	// Agent is the acting LLM's identity ("anthropic/claude-opus-5-5"), from
 	// an agent token or the X-Waypoint-Agent header; empty for people.
 	Agent string
+	// TokenAgent is the api_tokens.agent value bound to the API token itself
+	// (empty for personal tokens even when X-Waypoint-Agent is sent on the
+	// request). Used to reject agent-bound tokens from attesting human prompts
+	// on /sessions/hook (WP-2352).
+	TokenAgent string
 	// MCP is set for requests over the MCP endpoint, which only agents use.
 	MCP bool
 	// AgentEnv names the coding agent whose shell the request came from
@@ -139,6 +144,9 @@ type Actor struct {
 	// Session is the agent session (WP-D16) the request came from, set from
 	// the X-Waypoint-Session header: what the actor does is recorded on it.
 	Session int64
+	// SessionMachine is the X-Waypoint-Machine header carried alongside
+	// X-Waypoint-Session, used to prevent cross-machine session prompt binding.
+	SessionMachine string
 	// SessionErr records why EnsureCLISession couldn't register a non-Claude
 	// CLI session (e.g. active-session cap or DB write error), so pre-PR review
 	// gating doesn't silently treat the call as a non-agent session (WP-2191).

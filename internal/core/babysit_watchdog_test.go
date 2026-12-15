@@ -363,7 +363,7 @@ func TestLateMinorClosingRoundWhenUnarmed(t *testing.T) {
 	}
 }
 
-// A comment verified with no reply gets one, once: Forgejo can't resolve a
+// A comment verified with no reply gets one, once: Forgejo before 18 can't resolve a
 // thread, and silence reads as ignored.
 func TestVerifiedCommentGetsOneReply(t *testing.T) {
 	be := newBabysitEnv(t)
