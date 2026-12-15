@@ -1903,6 +1903,7 @@ func (s *Service) prQuotaSkipArmHold(ctx context.Context, prID int64) (held bool
 				WHERE w.kind = 'review' AND w.state = 'done'
 					AND w.id > coalesce(e.round_id, 0)
 					AND w.audit_note NOT LIKE ?
+					AND NOT EXISTS (SELECT 1 FROM review_quota_events e2 WHERE e2.round_id = w.id AND e2.strategy = ?)
 					AND w.before_pr != '' AND json_valid(w.before_pr)
 					AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(p.repo)
 					AND coalesce(json_extract(w.before_pr, '$.branch'), '') = p.head_ref
@@ -1910,7 +1911,7 @@ func (s *Service) prQuotaSkipArmHold(ctx context.Context, prID int64) (held bool
 					AND a.created_at >= e.created_at
 					AND (lower(a.to_sha) = lower(p.head_sha)
 						OR (a.to_sha = '' AND lower(coalesce(json_extract(w.before_pr, '$.head_sha'), '')) = lower(p.head_sha))))
-		ORDER BY e.id DESC LIMIT 1`, prID, QuotaStrategySkipped, AuditDone, "%"+quotaSkippedNote+"%", AuditDone).Scan(&roundID)
+		ORDER BY e.id DESC LIMIT 1`, prID, QuotaStrategySkipped, AuditDone, "%"+quotaSkippedNote+"%", QuotaStrategySkipped, AuditDone).Scan(&roundID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, 0, nil
 	}

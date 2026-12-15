@@ -122,12 +122,10 @@ type beforePR struct {
 	// UncheckedPostCheck is true when a follow-up mark check on a post-fix
 	// commit failed to run or expired (WP-2120, Audit #2815.1): MergePR,
 	// autoArm, and armByLabel also refuse to arm it until reviewed.
-	// QuotaUnreviewed says why a usage limit kept the round's review from
-	// running (WP-1380): a record of the missed review for the retrospective
-	// review (WP-1081), not a hold of its own. A held round released for it
-	// and a session-only skip on it both open unarmed, as any unreviewed
-	// release does (WP-1908, unreviewedRelease), through CI and the review
-	// gate; whether they should arm is a person's call (WP-2325).
+	// QuotaUnreviewed is a legacy pre-WP-2393 field kept only so in-flight
+	// rows from older Waypoint builds stay unarmed via unreviewedRelease
+	// (WP-1380). Since WP-2393, quota-blocked pre-PR ships defer with a
+	// follow-up task (QuotaFollowup) and never open an unreviewed PR.
 	// DecidedHeadSHA records the exact commit SHA decided by reviewAgain so a
 	// retry after a transient CreatePR error when check_err != "" (cid == 0)
 	// isn't wrongly rejected as a moved branch (Audit #2825.6).
@@ -747,6 +745,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		bpDomains = tf.Domains
 	}
 	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, PRID: existingPR, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA, Paths: bpPaths, Domains: bpDomains}
+	s.carryDeferredBeforePR(ctx, &bp, existing)
 	wait := fmt.Sprintf("Pushed %s. Waypoint reviews %s before its pull request and opens the pull request itself when the review leaves nothing for you to do; findings that need you come to this session. Nothing more to run: end your turn.", head, g.label())
 	if existing {
 		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends; findings that need you come to this session. Nothing more to run: end your turn.", head, g.label())
@@ -962,7 +961,11 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 			var quotaRouteNotice string
 			if g.lim.reviewModel() == ReviewModelSession && g.x != nil {
 				if qWhy, qUntil, qMeter := s.sessionOnlyQuotaBlock(ctx, g, bp.Repo); qWhy != "" {
-					if len(s.competentOffClaudeChain(ctx, g.x.userID, g.pid, bp.Repo)) > 0 {
+					bar := reviewFloorBar
+					if tr := assess(); tr != nil && tr.features != nil && highStakes(tr.features) != "" {
+						bar = trustedAuditBar
+					}
+					if len(s.competentOffClaudeChain(ctx, g.x.userID, g.pid, bp.Repo, bar)) > 0 {
 						quotaRouteNotice = fmt.Sprintf("Claude quota is limited (%s), so Waypoint will route %s's pre-PR adversarial review to another competent non-Claude model before opening the pull request.", qWhy, g.label())
 					} else {
 						tr := *assess()
@@ -1057,7 +1060,12 @@ func (s *Service) sessionOnlyQuotaBlock(ctx context.Context, g *reviewGate, repo
 	}
 	now := s.now()
 	pWhy, recheck := autopilotPaused(m, lim, now)
-	hold := s.reviewQuotaHold(ctx, nil, g.x, on, m, pWhy, recheck)
+	var liveStep *stepRow
+	if loaded, serr := scanStep(s.db.R.QueryRowContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps WHERE session_id = ? AND state IN (?, ?, ?) ORDER BY id DESC LIMIT 1`,
+		g.x.ID, StepDue, StepWaiting, StepStarting)); serr == nil {
+		liveStep = loaded
+	}
+	hold := s.reviewQuotaHold(ctx, liveStep, g.x, on, m, pWhy, recheck)
 	if hold.long(now) {
 		return hold.why, hold.until, m
 	}

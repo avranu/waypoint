@@ -2,9 +2,7 @@ package core
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -232,9 +230,51 @@ func (s *Service) resolveQuotaProjectID(ctx context.Context, projectID, issueID 
 	return 0
 }
 
+// preferOffClaudeFor computes the shared Claude quota gate and off-Claude
+// routing decision for a review round (WP-2393), so planReview, auditForRound,
+// and council sibling checks never drift apart.
+func (s *Service) preferOffClaudeFor(ctx context.Context, st *stepRow, review *roundRow, b *beforePR) (claudeGate, bool, bool, error) {
+	gate := s.claudeGateFor(ctx, st)
+	lowQuota, err := s.lowQuotaSkipOn(ctx, st, review, b)
+	if err != nil {
+		return gate, false, gate.paused(), err
+	}
+	return gate, lowQuota, gate.paused() || lowQuota, nil
+}
+
+// nonGatewayModelMeetsBar reports whether a non-gateway CLI audit model meets
+// the round's quality bar (WP-2393). Gateway models enforce bar via
+// GatewayWeakest; for non-gateway CLIs at trustedAuditBar (high-stakes), only
+// models in cursorAuditChain (Grok 4.7 high/medium) are accepted so unrated
+// family_targets CLI models never audit a high-stakes change below its bar.
+func nonGatewayModelMeetsBar(m AgentModel, bar string) bool {
+	if m.CLI == GatewayCLI || bar == "" || bar != trustedAuditBar {
+		return true
+	}
+	return slices.ContainsFunc(cursorAuditChain, func(c AgentModel) bool {
+		return strings.EqualFold(c.CLI, m.CLI) && strings.EqualFold(c.Model, m.Model)
+	})
+}
+
+// filterNonGatewayForBar drops non-gateway models that do not meet bar while
+// keeping gateway models (which enforce bar server-side via GatewayWeakest).
+func filterNonGatewayForBar(chain []AgentModel, bar string) []AgentModel {
+	if bar != trustedAuditBar {
+		return chain
+	}
+	var out []AgentModel
+	for _, m := range chain {
+		if nonGatewayModelMeetsBar(m, bar) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
 // competentOffClaudeChain returns the ordered, deduplicated list of configured
-// competent non-Claude audit models that can currently run for (userID,
-// projectID, repo) when Claude quota is nearing exhaustion or paused (WP-2393):
+// competent non-Claude audit models meeting bar that can currently run for
+// (userID, projectID, repo) when Claude quota is nearing exhaustion or paused
+// (WP-2393):
 //  1. Non-Claude models from the configured defaultAuditChain (admin overrides).
 //  2. Non-Claude models from builtInAuditChain (Cursor/Grok + OpenLLMs gateway)
 //     in case a custom chain only named Claude models.
@@ -243,8 +283,8 @@ func (s *Service) resolveQuotaProjectID(ctx context.Context, projectID, issueID 
 //
 // Only models that can actually run right now (configured gateway not cooled
 // down with a gateway-capable online runner, or an online runner supporting
-// that CLI for JobAudit) are returned.
-func (s *Service) competentOffClaudeChain(ctx context.Context, userID, projectID int64, repo string) []AgentModel {
+// that CLI for JobAudit) and meet bar are returned.
+func (s *Service) competentOffClaudeChain(ctx context.Context, userID, projectID int64, repo, bar string) []AgentModel {
 	if userID == 0 {
 		return nil
 	}
@@ -264,6 +304,9 @@ func (s *Service) competentOffClaudeChain(ctx context.Context, userID, projectID
 	seen := map[string]bool{}
 	add := func(m AgentModel) {
 		if m.CLI == "" || strings.EqualFold(m.CLI, "claude") {
+			return
+		}
+		if !nonGatewayModelMeetsBar(m, bar) {
 			return
 		}
 		name := strings.ToLower(auditModelName(m))
@@ -385,10 +428,6 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 		}
 		return reviewPlan{}, false, nil
 	}
-	if projectID == 0 {
-		s.log.WarnContext(ctx, "review quota skip: cannot queue follow-up task without project", "round", review.id, "repo", repo)
-		return reviewPlan{}, false, nil
-	}
 	if beforeSkip != nil {
 		if plan, handled, err := beforeSkip(); err != nil || handled {
 			return plan, handled, err
@@ -402,10 +441,15 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 		return s.deferPrePRRoundForQuota(ctx, st, review, rv, first, projectID, repo, branch, headSHA, stakesTier, trigger, openllmsErr, QuotaPoolClaude, dec, meter, 0, 0, now)
 	}
 
+	if projectID == 0 {
+		s.log.WarnContext(ctx, "review quota skip: cannot queue retrospective task without project", "round", review.id, "repo", repo)
+		return reviewPlan{}, false, nil
+	}
+
 	// Post-PR round (PR already open on forge): queue/reuse an idempotent
 	// retrospective adversarial review task held until quota resets and close
 	// the round without spending Claude quota (WP-1081).
-	dedupeKey := quotaFollowupDedupeKey(review.key, repo, branch, headSHA)
+	dedupeKey := quota.FollowupDedupeKey(review.key, repo, branch, headSHA)
 	writer, in, err := s.retroReviewTaskInput(ctx, projectID, st.userID, review, repo, branch, headSHA, pr, stakesTier, trigger, dec, meter, dedupeKey)
 	if err != nil {
 		s.log.WarnContext(ctx, "review quota skip: cannot queue retrospective review task; using Claude fallback", "round", review.id, "err", err)
@@ -431,7 +475,7 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 			return errRoundSettled
 		}
 		var err error
-		if retroID, retroKey, err = s.findOpenQuotaFollowup(ctx, t, projectID, review.id, review.issueID, dedupeKey); err != nil {
+		if retroID, retroKey, err = s.findOpenQuotaFollowup(ctx, t, projectID, review.id, review.issueID, repo, branch, headSHA, dedupeKey); err != nil {
 			return fmt.Errorf("check existing follow-up task: %w", err)
 		}
 		if retroID == 0 {
@@ -509,23 +553,69 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 // pending.
 var errRoundSettled = errors.New("review round is no longer pending")
 
-// quotaFollowupDedupeKey returns a deterministic lowercase hex digest for
-// deduplicating open follow-up tasks across repeated checks on the same
-// (repo, branch, headSHA) or (origKey, repo, branch) when headSHA is empty.
-func quotaFollowupDedupeKey(origKey, repo, branch, headSHA string) string {
-	var raw string
-	if strings.TrimSpace(headSHA) != "" {
-		raw = strings.ToLower(strings.TrimSpace(repo)) + "\x00" + strings.TrimSpace(branch) + "\x00" + strings.ToLower(strings.TrimSpace(headSHA))
-	} else {
-		raw = strings.ToLower(strings.TrimSpace(origKey)) + "\x00" + strings.ToLower(strings.TrimSpace(repo)) + "\x00" + strings.TrimSpace(branch)
-	}
-	sum := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(sum[:8])
-}
+// quotaFollowupShipRecordLine is the placeholder line in quotaFollowupTaskInput
+// when roundID is not yet created (deferSessionOnlyForQuota replaces it once
+// the new review round is inserted in the transaction).
+const quotaFollowupShipRecordLine = "- Ship intent and summary: preserved on the original task's ship record\n"
 
 // quotaFollowupMarker tags a follow-up task with its deduplication key.
 func quotaFollowupMarker(dedupeKey string) string {
 	return fmt.Sprintf("<!-- wp-quota-followup:%s -->", dedupeKey)
+}
+
+// carryDeferredBeforePR fills in any omitted ship intent/metadata on bp from
+// the most recent quota-deferred pre-PR round on the same (repo, branch) when
+// no merged or closed PR intervened since (WP-2393), so resuming with a bare
+// `wp ship` preserves the original message, summary, title, base, and flags.
+func (s *Service) carryDeferredBeforePR(ctx context.Context, bp *beforePR, existing bool) {
+	if bp == nil || bp.Repo == "" || bp.Branch == "" {
+		return
+	}
+	var raw string
+	err := s.db.R.QueryRowContext(ctx, `SELECT w.before_pr
+		FROM work_log w
+		WHERE w.kind = 'review' AND w.state = ?
+			AND w.before_pr != '' AND json_valid(w.before_pr)
+			AND coalesce(json_extract(w.before_pr, '$.quota_followup'), '') != ''
+			AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(?)
+			AND coalesce(json_extract(w.before_pr, '$.branch'), '') = ?
+			AND NOT EXISTS (SELECT 1 FROM pull_requests p
+				WHERE p.repo = json_extract(w.before_pr, '$.repo') COLLATE NOCASE
+					AND p.head_ref = ? AND p.state IN ('merged', 'closed')
+					AND p.updated_at >= w.created_at)
+		ORDER BY w.id DESC LIMIT 1`, RoundSkipped, bp.Repo, bp.Branch, bp.Branch).Scan(&raw)
+	if err != nil || raw == "" {
+		return
+	}
+	var prev beforePR
+	if json.Unmarshal([]byte(raw), &prev) != nil {
+		return
+	}
+	if bp.Message == "" {
+		bp.Message = prev.Message
+	}
+	if bp.Summary == "" {
+		bp.Summary = prev.Summary
+	}
+	if bp.Title == "" {
+		bp.Title = prev.Title
+	}
+	if bp.Asked == "" {
+		bp.Asked = prev.Asked
+	}
+	if bp.Stacked == "" {
+		bp.Stacked = prev.Stacked
+	}
+	if len(bp.Also) == 0 && len(prev.Also) > 0 {
+		bp.Also = prev.Also
+	}
+	if !bp.Draft && !bp.Ready {
+		bp.Draft = prev.Draft
+		bp.Ready = prev.Ready
+	}
+	if !bp.Urgent && !existing {
+		bp.Urgent = prev.Urgent
+	}
 }
 
 // quotaDeferredRound reports whether review round id was deferred for low or
@@ -564,13 +654,15 @@ func plainInline(s string, maxLen int) string {
 	return clipText(clean, maxLen)
 }
 
-// findOpenQuotaFollowup looks up an existing open, unstarted, unclaimed
-// Waypoint-filed quota follow-up task for roundID or dedupeKey inside
-// projectID so repeated checks/retries never file duplicate follow-up tasks
-// (WP-2393). It excludes excludeIssueID (the currently shipping issue) and any
-// in-progress or claimed issue, and requires a review_quota_events provenance
-// row so arbitrary user-created issues cannot hijack deduplication.
-func (s *Service) findOpenQuotaFollowup(ctx context.Context, q queryer, projectID, roundID, excludeIssueID int64, dedupeKey string) (int64, string, error) {
+// findOpenQuotaFollowup looks up an existing open (non-done, non-canceled)
+// Waypoint-filed quota follow-up task for roundID, (repo, branch, headSHA), or
+// dedupeKey inside projectID so repeated checks/retries never file duplicate
+// follow-up tasks (WP-2393). It excludes excludeIssueID (the currently shipping
+// issue) and requires a review_quota_events provenance row so arbitrary
+// user-created issues cannot hijack deduplication, while still matching an
+// active/claimed follow-up (without yanking its claim) or one whose description
+// marker was edited out.
+func (s *Service) findOpenQuotaFollowup(ctx context.Context, q queryer, projectID, roundID, excludeIssueID int64, repo, branch, headSHA, dedupeKey string) (int64, string, error) {
 	if roundID != 0 {
 		var id int64
 		var key string
@@ -581,10 +673,48 @@ func (s *Service) findOpenQuotaFollowup(ctx context.Context, q queryer, projectI
 			JOIN statuses st ON st.id = i.status_id
 			WHERE e.round_id = ? AND e.retro_issue_id IS NOT NULL
 				AND (? = 0 OR i.id != ?)
-				AND st.category NOT IN (?, ?, ?)
-				AND i.claimed_by = ''
-				AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.issue_id = i.id AND r.ended_at IS NULL)
-			ORDER BY e.id DESC LIMIT 1`, roundID, excludeIssueID, excludeIssueID, CatDone, CatCanceled, CatInProgress).Scan(&id, &key)
+				AND st.category NOT IN (?, ?)
+			ORDER BY e.id DESC LIMIT 1`, roundID, excludeIssueID, excludeIssueID, CatDone, CatCanceled).Scan(&id, &key)
+		if err == nil && id != 0 {
+			return id, key, nil
+		}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, "", err
+		}
+	}
+	if projectID != 0 && strings.TrimSpace(repo) != "" && strings.TrimSpace(branch) != "" {
+		var id int64
+		var key string
+		var err error
+		if strings.TrimSpace(headSHA) != "" {
+			err = q.QueryRowContext(ctx, `SELECT i.id, p.key || '-' || i.number
+				FROM review_quota_events e
+				JOIN issues i ON i.id = e.retro_issue_id
+				JOIN projects p ON p.id = i.project_id
+				JOIN statuses st ON st.id = i.status_id
+				WHERE i.project_id = ?
+					AND e.retro_issue_id IS NOT NULL
+					AND (? = 0 OR i.id != ?)
+					AND st.category NOT IN (?, ?)
+					AND lower(e.repo) = lower(?)
+					AND e.branch = ?
+					AND lower(e.head_sha) = lower(?)
+				ORDER BY e.id DESC LIMIT 1`, projectID, excludeIssueID, excludeIssueID, CatDone, CatCanceled, strings.TrimSpace(repo), strings.TrimSpace(branch), strings.TrimSpace(headSHA)).Scan(&id, &key)
+		} else {
+			err = q.QueryRowContext(ctx, `SELECT i.id, p.key || '-' || i.number
+				FROM review_quota_events e
+				JOIN issues i ON i.id = e.retro_issue_id
+				JOIN projects p ON p.id = i.project_id
+				JOIN statuses st ON st.id = i.status_id
+				WHERE i.project_id = ?
+					AND e.retro_issue_id IS NOT NULL
+					AND (? = 0 OR i.id != ?)
+					AND st.category NOT IN (?, ?)
+					AND lower(e.repo) = lower(?)
+					AND e.branch = ?
+					AND e.head_sha = ''
+				ORDER BY e.id DESC LIMIT 1`, projectID, excludeIssueID, excludeIssueID, CatDone, CatCanceled, strings.TrimSpace(repo), strings.TrimSpace(branch)).Scan(&id, &key)
+		}
 		if err == nil && id != 0 {
 			return id, key, nil
 		}
@@ -608,12 +738,10 @@ func (s *Service) findOpenQuotaFollowup(ctx context.Context, q queryer, projectI
 		JOIN statuses st ON st.id = i.status_id
 		WHERE i.project_id = ?
 			AND (? = 0 OR i.id != ?)
-			AND st.category NOT IN (?, ?, ?)
-			AND i.claimed_by = ''
-			AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.issue_id = i.id AND r.ended_at IS NULL)
+			AND st.category NOT IN (?, ?)
 			AND EXISTS (SELECT 1 FROM review_quota_events e WHERE e.retro_issue_id = i.id)
 			AND (instr(i.description, ?) > 0 OR (? != '' AND instr(i.description, ?) > 0))
-		ORDER BY i.id DESC LIMIT 1`, projectID, excludeIssueID, excludeIssueID, CatDone, CatCanceled, CatInProgress, marker, roundMark, roundMark).Scan(&id, &key)
+		ORDER BY i.id DESC LIMIT 1`, projectID, excludeIssueID, excludeIssueID, CatDone, CatCanceled, marker, roundMark, roundMark).Scan(&id, &key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, "", nil
 	}
@@ -635,7 +763,9 @@ func (s *Service) isQuotaFollowupIssue(ctx context.Context, q queryer, issueID i
 // task is held until hold.Until (extending an earlier agent hold, without
 // overwriting a person's hold) and, when reopenToTodo is true, moves an
 // in-progress follow-up task back to To Do so autopilot claims it again after
-// quota resets (WP-2393).
+// quota resets (WP-2393). When reopenToTodo is false and another agent is
+// already actively working on the follow-up task, it leaves the active claim
+// untouched.
 func (s *Service) refreshQuotaFollowupHold(ctx context.Context, t *tx, writer *Actor, issueKey string, hold *HoldInput, reopenToTodo bool) error {
 	if issueKey == "" {
 		return nil
@@ -646,6 +776,9 @@ func (s *Service) refreshQuotaFollowupHold(ctx context.Context, t *tx, writer *A
 	}
 	if err != nil {
 		return err
+	}
+	if !reopenToTodo && (iss.Status.Category == CatInProgress || iss.ClaimedBy != "") {
+		return nil
 	}
 	if reopenToTodo && iss.Status.Category == CatInProgress {
 		var todoID int64
@@ -792,7 +925,7 @@ func (s *Service) quotaFollowupTaskInput(ctx context.Context, projectID, userID 
 			if review.id != 0 {
 				fmt.Fprintf(&b, "- Ship intent and summary: preserved on review round #%d (`work_log.before_pr`)\n", review.id)
 			} else {
-				b.WriteString("- Ship intent and summary: preserved on the original task's ship record\n")
+				b.WriteString(quotaFollowupShipRecordLine)
 			}
 		}
 	}
@@ -865,7 +998,7 @@ func (s *Service) deferPrePRRoundForQuota(ctx context.Context, st *stepRow, revi
 			openPR = p
 		}
 	}
-	dedupeKey := quotaFollowupDedupeKey(review.key, repo, branch, headSHA)
+	dedupeKey := quota.FollowupDedupeKey(review.key, repo, branch, headSHA)
 	poolText := quotaPoolPhrase(pool)
 	var writer *Actor
 	var in IssueInput
@@ -905,7 +1038,7 @@ func (s *Service) deferPrePRRoundForQuota(ctx context.Context, st *stepRow, revi
 		}
 		if projectID != 0 {
 			var err error
-			if followupID, followupKey, err = s.findOpenQuotaFollowup(ctx, t, projectID, review.id, review.issueID, dedupeKey); err != nil {
+			if followupID, followupKey, err = s.findOpenQuotaFollowup(ctx, t, projectID, review.id, review.issueID, repo, branch, headSHA, dedupeKey); err != nil {
 				return fmt.Errorf("check existing follow-up task: %w", err)
 			}
 			switch {
@@ -1016,6 +1149,31 @@ func (s *Service) deferPrePRRoundForQuota(ctx context.Context, st *stepRow, revi
 				return err
 			}
 		}
+		if openPR != nil {
+			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET arm_declined = 1 WHERE id = ? AND armed_at IS NULL`, openPR.ID); err != nil {
+				return err
+			}
+		}
+		if newlyFiled && review.key != "" {
+			if orig, _, oerr := s.getIssueFor(ctx, t, writer, review.key, RoleViewer, false); oerr == nil {
+				if _, cerr := s.addComment(ctx, t, writer, orig, stopMsg); cerr != nil {
+					return cerr
+				}
+			} else if !missingOrDenied(oerr) {
+				return oerr
+			}
+		}
+		if sessionID != 0 {
+			var endedAt sql.NullInt64
+			if err := t.QueryRowContext(ctx, `SELECT ended_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&endedAt); err == nil && !endedAt.Valid {
+				if _, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO session_messages(session_id, body, step_key, created_by, created_at, passive, agent, automation_id) VALUES (?,?,?,?,?,?,?,?)`,
+					sessionID, stopMsg, fmt.Sprintf("quota-deferred:%d", review.id), nil, now, true, "", nil); err != nil {
+					return err
+				}
+			} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
 		s.emitWorkLog(ctx, t, review.issueID, review.id, RoundSkipped)
 		t.emit(&Event{
 			Kind:      EvReviewQuotaSkipped,
@@ -1049,33 +1207,12 @@ func (s *Service) deferPrePRRoundForQuota(ctx context.Context, st *stepRow, revi
 	}
 	if sessionID != 0 {
 		s.unwarmReview(ctx, sessionID)
+		s.stopWaits.wakeShip(sessionID)
 	}
 	s.cancelEndedRoundNews(ctx, review.id, review)
-	if openPR != nil {
+	if openPR != nil && openPR.ArmedAt != nil {
 		if derr := s.declineAutoArmAfter(ctx, SystemActor(), openPR.ID, 0); derr != nil {
 			s.log.WarnContext(ctx, "review quota defer: disarm existing PR on deferred head", "pr", openPR.ID, "err", derr)
-		}
-	}
-	if newlyFiled && review.key != "" {
-		commentActor := &Actor{
-			User:      writer.User,
-			TextAgent: "waypoint",
-			Permissions: kernel.PermissionSet{
-				kernel.PermIssuesRead:    true,
-				kernel.PermIssuesComment: true,
-			},
-		}
-		if _, cerr := s.AddComment(ctx, commentActor, review.key, stopMsg); cerr != nil {
-			s.log.WarnContext(ctx, "review quota defer: comment on original task", "task", review.key, "followup", followupKey, "err", cerr)
-		}
-	}
-	if sessionID != 0 {
-		s.stopWaits.wakeShip(sessionID)
-		var endedAt sql.NullInt64
-		if s.db.R.QueryRowContext(ctx, `SELECT ended_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&endedAt) == nil && !endedAt.Valid {
-			if _, qerr := s.queueMessage(ctx, sessionID, stopMsg, fmt.Sprintf("quota-deferred:%d", review.id), messageFrom{}, true); qerr != nil {
-				s.log.WarnContext(ctx, "review quota defer: notify session", "round", review.id, "session", sessionID, "err", qerr)
-			}
 		}
 	}
 	s.log.Info("review round: deferred pre-PR ship for low Claude quota without opening PR",
@@ -1092,6 +1229,15 @@ func (s *Service) deferPrePRRoundForQuota(ctx context.Context, st *stepRow, revi
 func (s *Service) deferQuotaHeldRound(ctx context.Context, st *stepRow, x *AgentSession, review *roundRow, m *AutopilotMeter, why string, recheck time.Time) (bool, error) {
 	first := roundBeforePR(ctx, s.db.R, review.id)
 	if first == nil {
+		return false, nil
+	}
+	rv, err := s.roundReviewer(ctx, review.id)
+	if err != nil {
+		return false, err
+	}
+	// Never cancel an in-flight Claude reviewer and discard its work (Audit #4629.10):
+	// let it finish so its findings are decided or preserved on the follow-up task.
+	if rv != nil && (rv.Status == AuditQueued || rv.Status == AuditRunning) {
 		return false, nil
 	}
 	repo, branch, headSHA, _, err := s.roundRepoContext(ctx, review, first)
@@ -1114,10 +1260,6 @@ func (s *Service) deferQuotaHeldRound(ctx context.Context, st *stepRow, x *Agent
 		Window:  pauseReason(why),
 		Reason:  why,
 		ResetAt: recheck,
-	}
-	rv, err := s.roundReviewer(ctx, review.id)
-	if err != nil {
-		return false, err
 	}
 	stakesTier := s.storedRoundTier(ctx, review.id)
 	pool := sessionQuotaPool(x)
@@ -1148,7 +1290,7 @@ func (s *Service) deferSessionOnlyForQuota(ctx context.Context, actor *Actor, g 
 			openPR = p
 		}
 	}
-	dedupeKey := quotaFollowupDedupeKey(g.key, bp.Repo, bp.Branch, bp.HeadSHA)
+	dedupeKey := quota.FollowupDedupeKey(g.key, bp.Repo, bp.Branch, bp.HeadSHA)
 	stubRound := &roundRow{issueID: g.issueID, key: g.key, branch: bp.Branch}
 	var writer *Actor
 	var in IssueInput
@@ -1185,7 +1327,7 @@ func (s *Service) deferSessionOnlyForQuota(ctx context.Context, actor *Actor, g 
 			return err
 		}
 		if projectID != 0 {
-			if followupID, followupKey, err = s.findOpenQuotaFollowup(ctx, t, projectID, roundID, g.issueID, dedupeKey); err != nil {
+			if followupID, followupKey, err = s.findOpenQuotaFollowup(ctx, t, projectID, roundID, g.issueID, bp.Repo, bp.Branch, bp.HeadSHA, dedupeKey); err != nil {
 				return fmt.Errorf("check existing follow-up task: %w", err)
 			}
 			switch {
@@ -1209,7 +1351,7 @@ func (s *Service) deferSessionOnlyForQuota(ctx context.Context, actor *Actor, g 
 				// Embed the newly created round ID into the task description so the
 				// resuming agent can inspect its preserved ship intent/summary.
 				in.Description = strings.Replace(in.Description,
-					"- Ship intent and summary: preserved on the original task's ship record\n",
+					quotaFollowupShipRecordLine,
 					fmt.Sprintf("- Ship intent and summary: preserved on review round #%d (`work_log.before_pr`)\n", roundID), 1)
 				in.Description = retroRoundMarker(roundID) + "\n" + in.Description
 				if followupID, followupKey, err = s.createIssueIn(ctx, t, writer, in); err != nil {
@@ -1294,6 +1436,20 @@ func (s *Service) deferSessionOnlyForQuota(ctx context.Context, actor *Actor, g 
 				return err
 			}
 		}
+		if openPR != nil {
+			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET arm_declined = 1 WHERE id = ? AND armed_at IS NULL`, openPR.ID); err != nil {
+				return err
+			}
+		}
+		if newlyFiled && g.key != "" {
+			if orig, _, oerr := s.getIssueFor(ctx, t, writer, g.key, RoleViewer, false); oerr == nil {
+				if _, cerr := s.addComment(ctx, t, writer, orig, stopMsg); cerr != nil {
+					return cerr
+				}
+			} else if !missingOrDenied(oerr) {
+				return oerr
+			}
+		}
 		s.emitWorkLog(ctx, t, g.issueID, roundID, RoundSkipped)
 		t.emit(&Event{
 			Kind:      EvReviewQuotaSkipped,
@@ -1316,22 +1472,9 @@ func (s *Service) deferSessionOnlyForQuota(ctx context.Context, actor *Actor, g 
 	if err != nil {
 		return "", err
 	}
-	if openPR != nil {
+	if openPR != nil && openPR.ArmedAt != nil {
 		if derr := s.declineAutoArmAfter(ctx, SystemActor(), openPR.ID, 0); derr != nil {
 			s.log.WarnContext(ctx, "review quota defer: disarm existing PR on deferred session-only head", "pr", openPR.ID, "err", derr)
-		}
-	}
-	if newlyFiled && g.key != "" {
-		commentActor := &Actor{
-			User:      writer.User,
-			TextAgent: "waypoint",
-			Permissions: kernel.PermissionSet{
-				kernel.PermIssuesRead:    true,
-				kernel.PermIssuesComment: true,
-			},
-		}
-		if _, cerr := s.AddComment(ctx, commentActor, g.key, stopMsg); cerr != nil {
-			s.log.WarnContext(ctx, "review quota defer: comment on original task", "task", g.key, "followup", followupKey, "err", cerr)
 		}
 	}
 	return stopMsg, nil

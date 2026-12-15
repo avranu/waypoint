@@ -357,14 +357,13 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
 
 	// A sibling is beside the round's own audit, never its last resort, so
-	// it draws on no paused or near-exhaustion Claude pool (claudeGate.beside, WP-2393).
-	gate := s.claudeGateFor(ctx, st)
-	lowQuota, lerr := s.lowQuotaSkipOn(ctx, st, review, b)
+	// it draws on no paused or near-exhaustion Claude pool (WP-2393).
+	gate, _, preferOffClaude, lerr := s.preferOffClaudeFor(ctx, st, review, b)
 	if lerr != nil {
 		s.log.WarnContext(ctx, "review council: check low Claude quota", "round", review.id, "err", lerr)
 	}
 	filterCouncilChain := func(chain []AgentModel) ([]AgentModel, bool) {
-		if lowQuota {
+		if preferOffClaude {
 			chain = withoutClaudeModels(chain)
 		} else {
 			chain = gate.beside(chain)
@@ -522,8 +521,7 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 		maxGW = gwLim
 	}
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
-	gate := s.claudeGateFor(ctx, st)
-	lowQuota, lerr := s.lowQuotaSkipOn(ctx, st, review, b)
+	gate, _, preferOffClaude, lerr := s.preferOffClaudeFor(ctx, st, review, b)
 	if lerr != nil {
 		s.log.WarnContext(ctx, "review council: check low Claude quota for missing families", "round", review.id, "err", lerr)
 	}
@@ -541,7 +539,7 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 		}
 		rawChain, usesGW := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
 		var chain []AgentModel
-		if lowQuota {
+		if preferOffClaude {
 			chain = withoutClaudeModels(rawChain)
 		} else {
 			chain = gate.beside(rawChain)

@@ -3295,8 +3295,44 @@ func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRo
 				limited, limitedSession, limitedMeter, limitedUntil = hold.why, sx, m, hold.until
 			}
 		}
+		if limited == "" && pool == QuotaPoolClaude {
+			first := roundBeforePR(ctx, s.db.R, review.id)
+			if lowQuota, lerr := s.lowQuotaSkipOn(ctx, st, review, first); lerr != nil {
+				s.log.WarnContext(ctx, "autopilot: check low Claude quota on overdue round", "step", st.id, "round", review.id, "err", lerr)
+			} else if lowQuota {
+				if dec, lMeter, derr := s.roundQuotaDecision(ctx, st.userID, st.projectID); derr != nil {
+					s.log.WarnContext(ctx, "autopilot: read Claude quota decision on overdue round", "step", st.id, "round", review.id, "err", derr)
+				} else if dec.Low {
+					limited, limitedSession, limitedMeter, limitedUntil = dec.Reason, sx, lMeter, retroHoldUntil(dec, s.now())
+				}
+			}
+		}
 	}
 	if limited != "" {
+		// Before deferring an overdue quota-held pre-PR round whose session
+		// runner was offline/unavailable, try routing its review to another
+		// competent non-Claude model on any online owner runner first (WP-2393).
+		if first := roundBeforePR(ctx, s.db.R, review.id); first != nil {
+			if ra, aerr := s.roundAuditOf(ctx, review.id); aerr == nil && ra.id == 0 {
+				bar := reviewFloorBar
+				if stakes, serr := s.roundStakes(ctx, review.id); serr == nil && stakes.bar != "" {
+					bar = stakes.bar
+				}
+				if len(s.competentOffClaudeChain(ctx, st.userID, st.projectID, first.Repo, bar)) > 0 {
+					plan, perr := s.planReview(ctx, st, review, now)
+					if perr != nil {
+						s.log.WarnContext(ctx, "autopilot: try off-Claude review on overdue quota-held round", "step", st.id, "round", review.id, "err", perr)
+					} else if plan.wait != "" {
+						if uerr := s.stepUpdate(ctx, st.id, StepWaiting, WaitAudit, plan.wait, now+reviewAuditRecheck.Milliseconds()); uerr != nil {
+							s.log.WarnContext(ctx, "autopilot: update step for off-Claude audit on overdue round", "step", st.id, "round", review.id, "err", uerr)
+						}
+						return false, nil
+					} else if plan.done || plan.settled {
+						return true, nil
+					}
+				}
+			}
+		}
 		s.log.WarnContext(ctx, "review round passed its quota deadline; deferring with follow-up task instead of opening unreviewed PR", "round", review.id, "step", st.id, "session", st.sessionID, "since", since)
 		// Defer cleanly with an idempotent follow-up task and NO PR opened (WP-2393).
 		// A deferral that couldn't be written leaves the round pending so the next

@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/quota"
 )
 
 // TestLowClaudeQuotaTriesCompetentModelFirstAndShipsArmed proves Item 3.3
@@ -93,73 +95,165 @@ func TestLowClaudeQuotaTriesCompetentModelFirstAndShipsArmed(t *testing.T) {
 }
 
 // TestLowClaudeQuotaHighStakesFallsBackToCompetentOffClaudeBeforeDeferring
-// proves that on a high-stakes change under near-exhaustion Claude quota (87%,
-// below the 90% pause cap), when the primary audit at trustedAuditBar fails,
-// Waypoint first tries an off-Claude competent audit (:other at reviewFloorBar)
-// instead of spawning :sonnet or deferring immediately, and ships armed once it
-// completes cleanly (WP-2393).
+// proves that on a high-stakes pre-PR change under near-exhaustion Claude quota
+// (87%, below the 90% pause cap):
+//   - when primary audit at trustedAuditBar fails, Waypoint keeps trustedAuditBar
+//     (never downgrading high-stakes pre-PR to reviewFloorBar), strips Claude
+//     models, routes :other to a trustedAuditBar-capable off-Claude model
+//     (cursor/grok-4.7-*), and ships armed once it completes cleanly;
+//   - when no off-Claude model meets trustedAuditBar (only an unrated
+//     non-gateway model exists), it refuses to run the below-bar model and
+//     defers safely with a follow-up task and 0 PRs (WP-2393, Audit #4629.1/.6).
 func TestLowClaudeQuotaHighStakesFallsBackToCompetentOffClaudeBeforeDeferring(t *testing.T) {
-	a, box, g := firstEnv(t)
-	g.heads["wp-high-stakes-offclaude"] = shippedHead
-	a.s.Forges = sameRepoForge{g}
+	t.Run("keeps trusted bar and routes to capable off-Claude model", func(t *testing.T) {
+		a, box, g := firstEnv(t)
+		g.heads["wp-high-stakes-offclaude"] = shippedHead
+		a.s.Forges = sameRepoForge{g}
+		// Give box the cursor CLI (alongside its gateway_audit feature) so
+		// cursor/grok-4.7-* is available as a trustedAuditBar-capable
+		// off-Claude fallback when primary gateway audit fails.
+		a.exec2(`UPDATE runners SET clis = '[{"name":"claude"},{"name":"cursor"}]' WHERE id = ?`, box.ID)
+		// Include claude/sonnet in audit chain to verify off-Claude stripping is exercised.
+		if _, err := a.s.SetAuditModelSettings(a.ctx, a.admin, AuditModelSettingsInput{
+			Models: ptrOf([]string{"claude/sonnet", "gateway/audit"}),
+		}); err != nil {
+			t.Fatal(err)
+		}
 
-	fiveReset := a.clockNow().Add(2 * time.Hour).UTC().Truncate(time.Second)
-	a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
-		a.admin.User.ID, a.clockNow().UnixMilli(), QuotaPoolClaude, "five_hour", 87.0, fiveReset.UnixMilli(), "box")
+		fiveReset := a.clockNow().Add(2 * time.Hour).UTC().Truncate(time.Second)
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, a.clockNow().UnixMilli(), QuotaPoolClaude, "five_hour", 87.0, fiveReset.UnixMilli(), "box")
 
-	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "High stakes auth refactor", Agent: "claude", Priority: "urgent"})
-	a.take(task.Key, SessionHint{})
-	if res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) {
-		in.Head = "wp-high-stakes-offclaude"
-		in.Title = task.Title
-	}); err != nil || res.Held == "" {
-		t.Fatalf("ship = %+v, %v", res, err)
-	}
-	a.stopWith("Ready for high-stakes review.")
-	roundID := a.step().reviewID.Int64
-	a.exec2(`UPDATE review_triage SET rule = 'floor:sensitive_path', features = '{"files":1,"added":45,"sensitive":["internal/auth/login.go"]}' WHERE round_id = ?`, roundID)
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "High stakes auth refactor", Agent: "claude", Priority: "urgent"})
+		a.take(task.Key, SessionHint{})
+		if res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) {
+			in.Head = "wp-high-stakes-offclaude"
+			in.Title = task.Title
+		}); err != nil || res.Held == "" {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		a.stopWith("Ready for high-stakes review.")
+		roundID := a.step().reviewID.Int64
+		a.exec2(`UPDATE review_triage SET rule = 'floor:sensitive_path', features = '{"files":1,"added":45,"sensitive":["internal/auth/login.go"]}' WHERE round_id = ?`, roundID)
 
-	a.tick(61 * time.Second)
-	ra, au := a.roundAuditRow(roundID)
-	if ra.id == 0 || au == nil || au.Weakest != trustedAuditBar {
-		t.Fatalf("primary high-stakes audit = %+v (ra=%+v), want weakest=%q", au, ra, trustedAuditBar)
-	}
+		a.tick(61 * time.Second)
+		ra, au := a.roundAuditRow(roundID)
+		if ra.id == 0 || au == nil || au.Weakest != trustedAuditBar {
+			t.Fatalf("primary high-stakes audit = %+v (ra=%+v), want weakest=%q", au, ra, trustedAuditBar)
+		}
+		for _, m := range au.Models {
+			if strings.HasPrefix(strings.ToLower(m), "claude") {
+				t.Fatalf("primary high-stakes audit included Claude model %q under low quota", m)
+			}
+		}
 
-	// Primary high-stakes audit fails -> must try :other off-Claude at
-	// reviewFloorBar first (NOT :sonnet, and NOT defer yet).
-	a.endAudit(box, "failed")
-	a.tick(time.Second)
+		// Primary high-stakes audit fails -> must try :other off-Claude at
+		// trustedAuditBar (NOT downgraded to reviewFloorBar, NOT :sonnet).
+		a.endAudit(box, "failed")
+		a.tick(time.Second)
 
-	var sonnetCount int
-	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)+":sonnet").Scan(&sonnetCount); err != nil {
-		t.Fatal(err)
-	}
-	if sonnetCount != 0 {
-		t.Fatalf("spawned %d :sonnet audits under low Claude quota, want 0", sonnetCount)
-	}
-	var otherWeakest string
-	if err := a.s.db.R.QueryRow(`SELECT weakest FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)+":other").Scan(&otherWeakest); err != nil {
-		t.Fatalf("expected off-Claude :other audit at reviewFloorBar: %v", err)
-	}
-	if otherWeakest != reviewFloorBar {
-		t.Fatalf(":other weakest = %q, want %q", otherWeakest, reviewFloorBar)
-	}
+		var sonnetCount int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)+":sonnet").Scan(&sonnetCount); err != nil {
+			t.Fatal(err)
+		}
+		if sonnetCount != 0 {
+			t.Fatalf("spawned %d :sonnet audits under low Claude quota, want 0", sonnetCount)
+		}
+		var otherID int64
+		var otherWeakest string
+		if err := a.s.db.R.QueryRow(`SELECT id, weakest FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)+":other").Scan(&otherID, &otherWeakest); err != nil {
+			t.Fatalf("expected off-Claude :other audit at trustedAuditBar: %v", err)
+		}
+		if otherWeakest != trustedAuditBar {
+			t.Fatalf(":other weakest = %q, want %q (high-stakes pre-PR must not drop to floor bar)", otherWeakest, trustedAuditBar)
+		}
+		otherAudit, err := a.s.auditRow(a.ctx, otherID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range otherAudit.Models {
+			if strings.HasPrefix(strings.ToLower(m), "claude") {
+				t.Fatalf(":other high-stakes audit included Claude model %q under low quota", m)
+			}
+		}
 
-	// Complete the :other competent non-Claude audit cleanly -> opens ARMED PR.
-	a.endAudit(box, "done")
-	a.tick(reviewAuditRecheck + time.Second)
-	a.s.Wait()
+		// Complete the :other competent non-Claude audit cleanly -> opens ARMED PR.
+		a.endAudit(box, "done")
+		a.tick(reviewAuditRecheck + time.Second)
+		a.s.Wait()
 
-	if created, _, _, _ := g.snapshot(); len(created) != 1 {
-		t.Fatalf("opened %d PRs after :other off-Claude audit passed, want 1", len(created))
-	}
-	var armedAt *int64
-	if err := a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&armedAt); err != nil {
-		t.Fatal(err)
-	}
-	if armedAt == nil {
-		t.Fatalf("PR opened after clean :other off-Claude audit was NOT armed")
-	}
+		if created, _, _, _ := g.snapshot(); len(created) != 1 {
+			t.Fatalf("opened %d PRs after :other off-Claude audit passed, want 1", len(created))
+		}
+		var armedAt *int64
+		if err := a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&armedAt); err != nil {
+			t.Fatal(err)
+		}
+		if armedAt == nil {
+			t.Fatalf("PR opened after clean :other off-Claude audit was NOT armed")
+		}
+	})
+
+	t.Run("unrated non-gateway model rejected at trusted bar and defers safely", func(t *testing.T) {
+		a, box, g := firstEnv(t)
+		g.heads["wp-high-stakes-unrated"] = shippedHead
+		a.s.Forges = sameRepoForge{g}
+		// Only gateway and an unrated non-gateway CLI (opencode) are online; NO cursor.
+		a.exec2(`UPDATE runners SET clis = '[{"name":"claude"},{"name":"opencode"}]' WHERE id = ?`, box.ID)
+		if _, err := a.s.SetAuditModelSettings(a.ctx, a.admin, AuditModelSettingsInput{
+			Models: ptrOf([]string{"claude/sonnet", "gateway/audit", "opencode/small-local"}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		fiveReset := a.clockNow().Add(2 * time.Hour).UTC().Truncate(time.Second)
+		a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, a.clockNow().UnixMilli(), QuotaPoolClaude, "five_hour", 87.0, fiveReset.UnixMilli(), "box")
+
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "High stakes crypto change", Agent: "claude", Priority: "urgent"})
+		a.take(task.Key, SessionHint{})
+		if res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) {
+			in.Head = "wp-high-stakes-unrated"
+			in.Title = task.Title
+		}); err != nil || res.Held == "" {
+			t.Fatalf("ship = %+v, %v", res, err)
+		}
+		a.stopWith("Ready for high-stakes review.")
+		roundID := a.step().reviewID.Int64
+		a.exec2(`UPDATE review_triage SET rule = 'floor:sensitive_path', features = '{"files":1,"added":45,"sensitive":["internal/auth/crypto.go"]}' WHERE round_id = ?`, roundID)
+
+		a.tick(61 * time.Second)
+		_, au := a.roundAuditRow(roundID)
+		if au == nil {
+			t.Fatal("expected primary audit")
+		}
+		for _, m := range au.Models {
+			if strings.HasPrefix(strings.ToLower(m), "opencode") || strings.HasPrefix(strings.ToLower(m), "claude") {
+				t.Fatalf("high-stakes primary audit included unrated/Claude model %q: %v", m, au.Models)
+			}
+		}
+
+		// Primary gateway audit fails -> no other trustedAuditBar-capable model ->
+		// must defer with follow-up task and open 0 PRs (must not run opencode/small-local).
+		a.endAudit(box, "failed")
+		a.tick(time.Second)
+		a.s.Wait()
+
+		if created, _, _, _ := g.snapshot(); len(created) != 0 {
+			t.Fatalf("opened %d PRs when no trusted-bar model could run, want 0", len(created))
+		}
+		var opencodeAudits int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE models LIKE '%opencode%'`).Scan(&opencodeAudits); err != nil {
+			t.Fatal(err)
+		}
+		if opencodeAudits != 0 {
+			t.Fatalf("ran %d audits on unrated opencode model for high-stakes round, want 0", opencodeAudits)
+		}
+		bp := roundBeforePR(a.ctx, a.s.db.R, roundID)
+		if bp == nil || bp.QuotaFollowup == "" {
+			t.Fatalf("expected deferred round with follow-up task, got before_pr=%+v", bp)
+		}
+	})
 }
 
 // TestLowClaudeQuotaNoCompetentModelPushesAndFilesIdempotentFollowup proves the
@@ -298,14 +392,18 @@ func TestLowClaudeQuotaNoCompetentModelPushesAndFilesIdempotentFollowup(t *testi
 		t.Fatalf("opened %d PRs after repeated check under low quota, want 0", len(created))
 	}
 
-	// Before quota reset: follow-up task cannot be claimed.
-	if _, err := a.s.AgentTake(a.ctx, &Actor{User: a.admin.User, Agent: "claude"}, followupKey, "claude"); err == nil {
-		t.Fatalf("expected follow-up %s to stay held before quota reset", followupKey)
+	// Before quota reset (including 1s before exact reset): follow-up task must
+	// refuse with the hold error (Audit #4629.18).
+	a.setClock(fiveReset.Add(-time.Second))
+	if _, err := a.s.AgentTake(a.ctx, &Actor{User: a.admin.User, Agent: "claude"}, followupKey, "claude"); err == nil || !strings.Contains(err.Error(), "is on hold") {
+		t.Fatalf("AgentTake at fiveReset-1s err = %v, want 'is on hold' refusal", err)
 	}
 
-	// After quota reset: hold lifts automatically, follow-up is claimable, and
-	// resuming review + shipping opens an ARMED PR cleanly.
-	a.setClock(fiveReset.Add(2 * time.Minute))
+	// At exact quota reset instant: hold lifts automatically, follow-up is
+	// claimable, and resuming with a bare wp ship (without repeating -m or
+	// --summary) preserves the deferred round's message/summary and opens an
+	// ARMED PR cleanly (Audit #4629.13, #4629.18).
+	a.setClock(fiveReset)
 	a.exec2(`UPDATE runners SET last_seen_at = ?`, a.clockNow().UnixMilli())
 	if err := a.s.RecordQuota(a.ctx, a.admin, UsageQuotaInput{
 		Machine:  "box",
@@ -316,18 +414,21 @@ func TestLowClaudeQuotaNoCompetentModelPushesAndFilesIdempotentFollowup(t *testi
 		t.Fatal(err)
 	}
 	if _, err := a.s.AgentTake(a.ctx, &Actor{User: a.admin.User, Agent: "claude"}, followupKey, "claude"); err != nil {
-		t.Fatalf("expected follow-up %s to be claimable after quota reset: %v", followupKey, err)
+		t.Fatalf("expected follow-up %s to be claimable at exact reset instant: %v", followupKey, err)
 	}
 	a.take(task.Key, SessionHint{})
 	if res3, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) {
 		in.Head = "wp-defer-followup"
-		in.Title = task.Title
-		in.Message = &msg
-		in.Summary = &summary
 	}); err != nil || res3.Held == "" || res3.Pull != nil {
 		t.Fatalf("post-reset ship = %+v, %v; want held for review", res3, err)
 	}
 	a.stopWith("Resuming review after reset.")
+	resumedRoundID := a.step().reviewID.Int64
+	resumedBP := roundBeforePR(a.ctx, a.s.db.R, resumedRoundID)
+	if resumedBP == nil || resumedBP.Message != msg || resumedBP.Summary != summary {
+		t.Fatalf("resumed before_pr lost preserved intent: got msg=%q summary=%q, want msg=%q summary=%q",
+			resumedBP.Message, resumedBP.Summary, msg, summary)
+	}
 	a.tick(61 * time.Second)
 	a.endAudit(box, "done")
 	a.tick(reviewAuditRecheck + time.Second)
@@ -381,6 +482,11 @@ func TestSessionOnlyQuotaPauseTriesOffClaudeThenDefersWithoutPR(t *testing.T) {
 		ra, au := a.roundAuditRow(roundID)
 		if ra.id == 0 || au == nil {
 			t.Fatalf("expected off-Claude audit queued for session-only round under quota pause, ra=%+v", ra)
+		}
+		for _, m := range au.Models {
+			if strings.HasPrefix(strings.ToLower(m), "claude") {
+				t.Fatalf("session-only off-Claude audit included Claude model %q under 98%% weekly pause", m)
+			}
 		}
 		a.endAudit(box, "done")
 		a.tick(reviewAuditRecheck + time.Second)
@@ -648,7 +754,7 @@ func TestLowClaudeQuotaFollowupDedupeIgnoresSpoofedUserIssue(t *testing.T) {
 		a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "five_hour", 91.0, now.Add(2*time.Hour).UnixMilli(), "box")
 
 	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "target task", Agent: "claude"})
-	dedupeKey := quotaFollowupDedupeKey(task.Key, "acme/app", "wp-hijack-check", shippedHead)
+	dedupeKey := quota.FollowupDedupeKey(task.Key, "acme/app", "wp-hijack-check", shippedHead)
 	spoofed := a.issue(a.admin, IssueInput{
 		Project:     a.p.Key,
 		Type:        "task",
@@ -677,5 +783,204 @@ func TestLowClaudeQuotaFollowupDedupeIgnoresSpoofedUserIssue(t *testing.T) {
 	}
 	if recordedID == 0 || recordedID == spoofed.ID {
 		t.Fatalf("recorded follow-up issue id = %d, spoofed id = %d; dedupe must ignore spoofed user issue", recordedID, spoofed.ID)
+	}
+}
+
+// TestLowClaudeQuotaDedupeReusesClaimedAndMarkerlessFollowup proves Audit
+// #4629.3 and #4629.8 (WP-2393): if an open follow-up task has already been
+// claimed (In Progress) AND/OR its HTML dedupe marker comment was edited out of
+// its description, a repeat deferral on the same (repo, branch, headSHA) still
+// reuses that follow-up task (via review_quota_events provenance) without
+// creating a duplicate task and without yanking the active agent's claim.
+func TestLowClaudeQuotaDedupeReusesClaimedAndMarkerlessFollowup(t *testing.T) {
+	a, box, g := firstEnv(t)
+	g.heads["wp-claimed-dedupe"] = shippedHead
+	a.s.Forges = sameRepoForge{g}
+
+	now := a.clockNow()
+	a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "five_hour", 91.0, now.Add(2*time.Hour).UnixMilli(), "box")
+
+	orig := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "original task", Agent: "claude"})
+	a.take(orig.Key, SessionHint{})
+	if res, err := a.ship(orig.Key, ShipAuto, func(in *OpenPRInput) {
+		in.Head = "wp-claimed-dedupe"
+		in.Title = orig.Title
+	}); err != nil || res.Held == "" {
+		t.Fatalf("ship 1 = %+v, %v", res, err)
+	}
+	a.stopWith("Pushed.")
+	round1 := a.step().reviewID.Int64
+	a.tick(61 * time.Second)
+	a.endAudit(box, "failed")
+	a.tick(time.Second)
+	a.s.Wait()
+
+	var fuID int64
+	var fuKey string
+	if err := a.s.db.R.QueryRow(`SELECT e.retro_issue_id, p.key || '-' || i.number
+		FROM review_quota_events e
+		JOIN issues i ON i.id = e.retro_issue_id
+		JOIN projects p ON p.id = i.project_id
+		WHERE e.round_id = ?`, round1).Scan(&fuID, &fuKey); err != nil {
+		t.Fatalf("read follow-up: %v", err)
+	}
+
+	// Simulate someone editing away the HTML marker comment AND an agent
+	// claiming the follow-up task (moving it In Progress).
+	a.exec2(`UPDATE issues SET description = 'Edited description with no marker', hold_at = NULL, hold_until = NULL, hold_note = '' WHERE id = ?`, fuID)
+	if _, err := a.s.AgentTake(a.ctx, &Actor{User: a.admin.User, Agent: "codex"}, fuKey, "codex"); err != nil {
+		t.Fatalf("claim follow-up %s: %v", fuKey, err)
+	}
+
+	// Repeat wp ship on the original task for the same (repo, branch, headSHA)
+	// while quota is still low -> must reuse fuKey without filing a duplicate
+	// and without clearing codex's active claim or In Progress status.
+	a.take(orig.Key, SessionHint{})
+	if res2, err := a.ship(orig.Key, ShipAuto, func(in *OpenPRInput) {
+		in.Head = "wp-claimed-dedupe"
+		in.Title = orig.Title
+	}); err != nil || res2.Held == "" {
+		t.Fatalf("ship 2 = %+v, %v", res2, err)
+	}
+	a.stopWith("Retried ship.")
+	a.tick(61 * time.Second)
+	a.endAudit(box, "failed")
+	a.tick(time.Second)
+	a.s.Wait()
+
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("opened %d PRs, want 0", len(created))
+	}
+	var totalFollowups int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM issues WHERE project_id = ? AND id != ?`, a.p.ID, orig.ID).Scan(&totalFollowups); err != nil {
+		t.Fatal(err)
+	}
+	if totalFollowups != 1 {
+		t.Fatalf("follow-up task count = %d, want 1 (must reuse claimed/markerless follow-up)", totalFollowups)
+	}
+	fu, err := a.s.GetIssue(a.ctx, a.admin, fuKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fu.Status.Category != CatInProgress || fu.ClaimedBy != "codex" {
+		t.Fatalf("reusing active follow-up yanked its claim/status: category=%q claimed_by=%q", fu.Status.Category, fu.ClaimedBy)
+	}
+}
+
+// TestLowClaudeQuotaOverduePrePRRoundDefersInsteadOfOpeningUnarmedPR proves
+// Audit #4629.5 (WP-2393): when a pre-PR round becomes overdue (>2h) while
+// Claude quota is near exhaustion (87% five-hour, below the 90% pause cap) and
+// no competent off-Claude model can run, roundOverdue must defer with a
+// follow-up task and open 0 PRs instead of marking RoundFailed and releasing
+// an unreviewed unarmed PR.
+func TestLowClaudeQuotaOverduePrePRRoundDefersInsteadOfOpeningUnarmedPR(t *testing.T) {
+	a, _, g := firstEnv(t)
+	g.heads["wp-overdue-low-quota"] = shippedHead
+	a.s.Forges = sameRepoForge{g}
+
+	now := a.clockNow()
+	fiveReset := now.Add(4 * time.Hour).UTC().Truncate(time.Second)
+	a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "five_hour", 87.0, fiveReset.UnixMilli(), "box")
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Overdue low-quota task", Agent: "claude"})
+	a.take(task.Key, SessionHint{})
+	if res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) {
+		in.Head = "wp-overdue-low-quota"
+		in.Title = task.Title
+	}); err != nil || res.Held == "" {
+		t.Fatalf("ship = %+v, %v", res, err)
+	}
+	a.stopWith("Pushed.")
+	roundID := a.step().reviewID.Int64
+
+	// Take runner offline so no off-Claude audit can run and session can't be
+	// prompted, then advance past heldScreenWait (2h) while 87% quota holds.
+	a.exec2(`UPDATE runners SET last_seen_at = 0`)
+	a.setClock(now.Add(heldScreenWait + 10*time.Minute))
+	a.tick(time.Second)
+	a.s.Wait()
+
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("opened %d PRs for overdue low-quota pre-PR round, want 0", len(created))
+	}
+	var state string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != RoundSkipped {
+		t.Fatalf("round state = %q, want %q (deferred, not failed)", state, RoundSkipped)
+	}
+	bp := roundBeforePR(a.ctx, a.s.db.R, roundID)
+	if bp == nil || bp.QuotaFollowup == "" {
+		t.Fatalf("expected follow-up task recorded on overdue low-quota round, got before_pr=%+v", bp)
+	}
+}
+
+// TestPRQuotaSkipArmHoldWorkLogClausePositiveAndNegative proves Audit #4629.17
+// (WP-2393): prQuotaSkipArmHold's work_log subquery refuses to lift the hold
+// for a later quota-skipped round and DOES lift it for a later clean pre-PR
+// round whose audit covered the same (repo, branch, head_sha) with commit_count > 0.
+func TestPRQuotaSkipArmHoldWorkLogClausePositiveAndNegative(t *testing.T) {
+	a, _, g := firstEnv(t)
+	a.s.Forges = sameRepoForge{g}
+
+	now := a.clockNow().UnixMilli()
+	var forgeID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM forges LIMIT 1`).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	var prID int64
+	if err := a.s.db.W.QueryRow(`INSERT INTO pull_requests(forge_id, repo, number, title, head_ref, base_ref, head_sha, state, created_at, updated_at)
+		VALUES (?, 'acme/app', 42, 'Test PR', 'wp-arm-hold', 'main', ?, 'open', ?, ?) RETURNING id`,
+		forgeID, shippedHead, now, now).Scan(&prID); err != nil {
+		t.Fatal(err)
+	}
+	// Seed initial quota-skip event on round 10.
+	bpJSON := fmt.Sprintf(`{"repo":"acme/app","branch":"wp-arm-hold","head_sha":"%s"}`, shippedHead)
+	a.exec2(`INSERT INTO work_log(id, kind, state, audit_note, before_pr, created_at, updated_at)
+		VALUES (10, 'review', 'skipped', ?, ?, ?, ?)`,
+		quotaSkippedNote+": five-hour at 90%", bpJSON, now, now)
+	a.exec2(`INSERT INTO review_quota_events(project_id, round_id, user_id, repo, branch, head_sha, strategy, trigger_source, reason, created_at)
+		VALUES (?, 10, ?, 'acme/app', 'wp-arm-hold', ?, ?, 'openllms_failed', 'five-hour at 90%', ?)`,
+		a.p.ID, a.admin.User.ID, shippedHead, QuotaStrategySkipped, now)
+
+	held, _, err := a.s.prQuotaSkipArmHold(a.ctx, prID)
+	if err != nil || !held {
+		t.Fatalf("initial prQuotaSkipArmHold = (%v, %v), want (true, nil)", held, err)
+	}
+
+	// Negative case: a later done round marked as quota-skipped must NOT lift the hold.
+	var skippedAuditID int64
+	if err := a.s.db.W.QueryRow(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, status, commit_count, request_key, owner_id, created_at, finished_at)
+		VALUES (?, ?, 'acme/app', 'branch', 'wp-arm-hold', ?, ?, 1, 'review-round:20', ?, ?, ?) RETURNING id`,
+		a.p.ID, forgeID, shippedHead, AuditDone, a.admin.User.ID, now+1000, now+1000).Scan(&skippedAuditID); err != nil {
+		t.Fatal(err)
+	}
+	a.exec2(`INSERT INTO work_log(id, kind, state, audit_id, audit_note, before_pr, created_at, updated_at)
+		VALUES (20, 'review', 'done', ?, ?, ?, ?, ?)`,
+		skippedAuditID, quotaSkippedNote+": five-hour at 90%", bpJSON, now+1000, now+1000)
+
+	held, _, err = a.s.prQuotaSkipArmHold(a.ctx, prID)
+	if err != nil || !held {
+		t.Fatalf("prQuotaSkipArmHold after quota-skipped round = (%v, %v), want (true, nil)", held, err)
+	}
+
+	// Positive case: a later clean pre-PR round (no pr_id on audit) covering
+	// the same head_sha with commit_count > 0 MUST lift the hold.
+	var cleanAuditID int64
+	if err := a.s.db.W.QueryRow(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, status, commit_count, request_key, owner_id, created_at, finished_at)
+		VALUES (?, ?, 'acme/app', 'branch', 'wp-arm-hold', ?, ?, 2, 'review-round:30', ?, ?, ?) RETURNING id`,
+		a.p.ID, forgeID, shippedHead, AuditDone, a.admin.User.ID, now+2000, now+2000).Scan(&cleanAuditID); err != nil {
+		t.Fatal(err)
+	}
+	a.exec2(`INSERT INTO work_log(id, kind, state, audit_id, audit_note, before_pr, created_at, updated_at)
+		VALUES (30, 'review', 'done', ?, '', ?, ?, ?)`,
+		cleanAuditID, bpJSON, now+2000, now+2000)
+
+	held, _, err = a.s.prQuotaSkipArmHold(a.ctx, prID)
+	if err != nil || held {
+		t.Fatalf("prQuotaSkipArmHold after clean work_log round = (%v, %v), want (false, nil)", held, err)
 	}
 }

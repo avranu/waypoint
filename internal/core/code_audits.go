@@ -1741,9 +1741,11 @@ func (s *Service) localAuditFallbackAllowed(ctx context.Context, a *CodeAudit, r
 	// to another competent non-Claude model or defer with a follow-up task.
 	if a.Purpose == AuditReview && a.ownerID != 0 {
 		pid := s.resolveQuotaProjectID(ctx, a.projectID, 0, a.Repo)
-		if dec, _, err := s.roundQuotaDecision(ctx, a.ownerID, pid); err == nil && dec.Low {
-			if allowed, aerr := s.repoAllowsLowQuotaReviewSkip(ctx, pid, a.Repo); aerr == nil && allowed {
-				return false
+		if pid != 0 {
+			if dec, _, err := s.roundQuotaDecision(ctx, a.ownerID, pid); err == nil && dec.Low {
+				if allowed, aerr := s.repoAllowsLowQuotaReviewSkip(ctx, pid, a.Repo); aerr == nil && allowed {
+					return false
+				}
 			}
 		}
 		if g := s.claudeGateFor(ctx, &stepRow{userID: a.ownerID, projectID: pid}); g.paused() {
