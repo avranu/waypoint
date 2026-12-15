@@ -2014,15 +2014,15 @@ func TestReviewPanelGoesToReviewerBesideUnlikelyAudit(t *testing.T) {
 	// holding the panel may answer.
 	t.Run("a bare audit neither reads as reviewed nor ends the round on a ship", func(t *testing.T) {
 		t.Parallel()
-		a, box, roundID, au, _ := unlikelyRound(t)
+		a, box, roundID, au, rv := unlikelyRound(t)
 		a.endAudit(box, "done", "Primary bare finding")
 		a.tick(time.Second)
 		done, err := a.s.auditRow(a.ctx, au.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if live, err := a.s.panelHolderLive(a.ctx, roundID, done); err != nil || !live {
-			t.Fatalf("panelHolderLive = %v (%v), want the reviewer holding the panel", live, err)
+		if holder, err := a.s.panelHolder(a.ctx, roundID, done); err != nil || holder != rv.ID {
+			t.Fatalf("panelHolder = #%d (%v), want the reviewer #%d", holder, err, rv.ID)
 		}
 		g := &reviewGate{x: &AgentSession{ID: a.step().sessionID}}
 		if ended, _, err := a.s.shipAudited(a.ctx, SystemActor(), g, roundID); err != nil || ended {
@@ -2033,6 +2033,152 @@ func TestReviewPanelGoesToReviewerBesideUnlikelyAudit(t *testing.T) {
 		}
 		if ran, err := a.s.ranWithoutPanel(a.ctx, done); err != nil || !ran {
 			t.Fatalf("ranWithoutPanel = %v (%v), want true", ran, err)
+		}
+	})
+
+	// siblingHoldsPanel gives the round a council sibling whose running job
+	// holds the Haiku panel, as when a runner took it before the others.
+	siblingHoldsPanel := func(t *testing.T, a *apEnv, roundID int64, au *CodeAudit) (audit, job int64) {
+		t.Helper()
+		now := a.clockNow().UnixMilli()
+		in := mustJSON(AgentJob{CLI: GatewayCLI, Model: "audit", Prompt: "audit", Helpers: au.Helpers})
+		res, err := a.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, created_at, started_at) VALUES (?, ?, 'sibling', ?, ?, 'running', 7200, ?, ?, ?)`,
+			a.admin.User.ID, JobAudit, GatewayCLI, in, auditSource, now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		job, _ = res.LastInsertId()
+		res, err = a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, request_key, purpose, owner_id, created_at, job_id, helpers)
+			SELECT project_id, forge_id, repo, target, ref, 'running', 'gateway/mistral/mistral-large', 'mistral', ?, 'review', owner_id, ?, ?, helpers FROM code_audits WHERE id = ?`,
+			fmt.Sprintf(familyAuditKey, roundID, "mistral"), now, job, au.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		audit, _ = res.LastInsertId()
+		return audit, job
+	}
+
+	// Comment c10355: who holds the panel is who has it in its job, not
+	// whoever is the round's reviewer now.
+	t.Run("a council sibling holding the panel isn't mistaken for the reviewer", func(t *testing.T) {
+		t.Parallel()
+		a, box, roundID, au, rv := unlikelyRound(t)
+		sib, sibJob := siblingHoldsPanel(t, a, roundID, au)
+		c, j := claim(t, a, box, GatewayCLI)
+		if len(j.Helpers.Panel) != 0 {
+			t.Fatalf("the round's audit took a second panel: %+v", j.Helpers)
+		}
+		if _, rj := claim(t, a, box, "claude"); len(rj.Helpers.Panel) != 0 {
+			t.Fatalf("the reviewer took a second panel: %+v", rj.Helpers)
+		}
+		a.finishAudit(c, "done", "Primary bare finding")
+		if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state) VALUES (?, 1, 'Sibling panel finding', 'internal/other.go', 90, 'high', 'Other file breaks.', 'open')`, sib); err != nil {
+			t.Fatal(err)
+		}
+		a.sql(`UPDATE runner_jobs SET state = 'done', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sibJob)
+		a.sql(`UPDATE code_audits SET status = 'done', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sib)
+		// The reviewer, which never held the panel, is still running: neither
+		// the round nor a ship waits for it.
+		g := &reviewGate{issueID: a.round(roundID).issueID, taskPID: a.p.ID, key: a.round(roundID).key, x: &AgentSession{ID: a.step().sessionID, userID: a.admin.User.ID}}
+		if ended, notice, err := a.s.shipAudited(a.ctx, a.admin, g, roundID); err != nil || ended || !strings.Contains(notice, "Primary bare finding") || !strings.Contains(notice, "Sibling panel finding") {
+			t.Errorf("shipAudited = %v, %q (%v), want both findings to decide", ended, notice, err)
+		}
+		a.tick(time.Second)
+		review := reviewOf(t, a)
+		for _, want := range []string{"Primary bare finding", "Sibling panel finding"} {
+			if !strings.Contains(review, want) {
+				t.Errorf("review prompt lacks %q: %q", want, review)
+			}
+		}
+		if got := a.auditStatus(rv.ID); got != AuditCancelled {
+			t.Errorf("the reviewer nobody needs is %s", got)
+		}
+	})
+
+	// Audit 4666.2: a reviewer given up on while its job still runs.
+	t.Run("a reviewer that runs too long is replaced", func(t *testing.T) {
+		t.Parallel()
+		a, box, roundID, _, rv := unlikelyRound(t)
+		a.endAudit(box, "done", "Primary bare finding")
+		c, _ := claim(t, a, box, "claude")
+		a.tick(time.Second)
+		a.sql(`UPDATE runner_jobs SET started_at = ? WHERE id = ?`, a.clockNow().Add(-reviewAuditWait-time.Minute).UnixMilli(), c.ID)
+		a.tick(10 * time.Minute)
+		if got := a.auditStatus(rv.ID); got != AuditCancelled {
+			t.Errorf("the reviewer given up on is %s", got)
+		}
+		fresh, err := a.s.roundReviewer(a.ctx, roundID)
+		if err != nil || fresh == nil || fresh.ID == rv.ID || len(a.jobs) != 0 {
+			t.Fatalf("no fresh reviewer in place of #%d: %+v (%v), jobs %+v", rv.ID, fresh, err, a.jobs)
+		}
+	})
+
+	// Audit 4666.1: a ship held for the reviewer says so.
+	t.Run("a ship held for the panel's holder names it", func(t *testing.T) {
+		t.Parallel()
+		a, box, roundID, au, rv := unlikelyRound(t)
+		g := &reviewGate{key: "WP-1", x: &AgentSession{ID: a.step().sessionID}}
+		c, _ := claim(t, a, box, GatewayCLI)
+		if ended, notice, err := a.s.shipAudited(a.ctx, SystemActor(), g, roundID); err != nil || ended || notice != "" {
+			t.Fatalf("shipAudited while the audit runs = %v, %q (%v), want the plain hold", ended, notice, err)
+		}
+		a.finishAudit(c, "done", "Primary bare finding")
+		ended, notice, err := a.s.shipAudited(a.ctx, SystemActor(), g, roundID)
+		if err != nil || ended {
+			t.Fatalf("shipAudited = %v (%v), want the round left waiting", ended, err)
+		}
+		for _, want := range []string{fmt.Sprintf("audit #%d", au.ID), fmt.Sprintf("#%d", rv.ID), "Haiku checks"} {
+			if !strings.Contains(notice, want) {
+				t.Errorf("notice = %q, want %q in it", notice, want)
+			}
+		}
+	})
+
+	// The reviewer has answered and the round hasn't read it yet: a ship
+	// doesn't end the round on the bare audit in between.
+	t.Run("a ship doesn't pass over a holder that just answered", func(t *testing.T) {
+		t.Parallel()
+		a, box, roundID, _, rv := unlikelyRound(t)
+		a.endAudit(box, "done")
+		c, _ := claim(t, a, box, "claude")
+		a.finishAudit(c, "done", "Reviewer panel finding")
+		g := &reviewGate{key: "WP-1", x: &AgentSession{ID: a.step().sessionID}}
+		if ended, notice, err := a.s.shipAudited(a.ctx, SystemActor(), g, roundID); err != nil || ended || !strings.Contains(notice, fmt.Sprintf("#%d", rv.ID)) {
+			t.Fatalf("shipAudited = %v, %q (%v), want the round left to the reviewer", ended, notice, err)
+		}
+		a.tick(time.Second)
+		if review := reviewOf(t, a); !strings.Contains(review, "Reviewer panel finding") {
+			t.Errorf("review prompt lacks the reviewer's finding: %q", review)
+		}
+	})
+
+	// The sibling that held the panel died, and both the audit and the
+	// reviewer ran without it: one fresh reviewer runs the panel.
+	t.Run("a panel lost with its council sibling goes to one fresh reviewer", func(t *testing.T) {
+		t.Parallel()
+		a, box, roundID, au, rv := unlikelyRound(t)
+		sib, sibJob := siblingHoldsPanel(t, a, roundID, au)
+		c, _ := claim(t, a, box, GatewayCLI)
+		claim(t, a, box, "claude")
+		a.finishAudit(c, "done", "Primary bare finding")
+		a.sql(`UPDATE runner_jobs SET state = 'failed', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sibJob)
+		a.sql(`UPDATE code_audits SET status = 'failed', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sib)
+		a.tick(time.Second)
+		if got := a.auditStatus(rv.ID); got != AuditCancelled {
+			t.Errorf("the bare reviewer is %s", got)
+		}
+		fresh, err := a.s.roundReviewer(a.ctx, roundID)
+		if err != nil || fresh == nil || fresh.ID == rv.ID {
+			t.Fatalf("no fresh reviewer in place of #%d: %+v (%v)", rv.ID, fresh, err)
+		}
+		fc, j := claim(t, a, box, "claude")
+		if len(j.Helpers.Panel) == 0 {
+			t.Fatalf("the fresh reviewer runs no panel: %+v", j.Helpers)
+		}
+		a.finishAudit(fc, "failed")
+		a.tick(time.Second)
+		if again, err := a.s.roundReviewer(a.ctx, roundID); err != nil || again == nil || again.ID != fresh.ID {
+			t.Fatalf("the reviewer was replaced twice: %+v (%v)", again, err)
 		}
 	})
 

@@ -581,25 +581,68 @@ func (s *Service) priorPanel(ctx context.Context, auditID int64) []AuditHelperRu
 	return s.roundPanelRuns(ctx, round)
 }
 
+// panelAudit is a review round's audit whose job has the round's Haiku panel,
+// or whose next job will.
+type panelAudit struct {
+	id       int64
+	key      string // request_key
+	status   string // the audit's
+	jobState string // its current job's; "" between attempts
+}
+
+func (p panelAudit) live() bool { return p.status == AuditQueued || p.status == AuditRunning }
+
+// roundPanelAuditsQ are the round's audits that have its Haiku panel, oldest
+// first, without the audit except. What a job ran is read from the input its
+// claim recorded (applyPriorPanelQ), so an audit whose job a runner took
+// without the panel isn't one, whatever the audit asked for. An audit between
+// attempts counts by what it asks for: its next job starts with that. Both
+// rules on who holds the panel read this one list: the claim's
+// (roundPanelHeldElsewhereQ) and, after it, the round's (panelHolder).
+func (s *Service) roundPanelAuditsQ(ctx context.Context, q queryer, round, except int64) ([]panelAudit, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id, key, status, job_state FROM (
+		SELECT a.id AS id, a.request_key AS key, a.status AS status,
+			CASE WHEN j.id IS NULL OR (a.status = ? AND j.state NOT IN ('queued', 'running')) THEN '' ELSE j.state END AS job_state,
+			a.helpers AS asked, j.input AS input
+		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
+		WHERE (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?) AND a.id != ?
+	) WHERE coalesce(CASE WHEN job_state = '' THEN json_extract(nullif(asked, ''), '$.panel') ELSE json_extract(input, '$.helpers.panel') END, '') NOT IN ('', '[]')
+	ORDER BY id`, AuditQueued,
+		fmt.Sprintf(reviewAuditKey, round), fmt.Sprintf(reviewerAuditKey, round), fmt.Sprintf(reviewOtherAuditKey, round), roundFamilyPrefix(round), except)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []panelAudit
+	for rows.Next() {
+		var p panelAudit
+		if err := rows.Scan(&p.id, &p.key, &p.status, &p.jobState); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 // roundPanelHeldElsewhereQ reports whether the Haiku panel of a job of
-// auditID that a runner is taking (excludeJobID) belongs to another audit of
-// the same review round, so the job runs without it:
+// auditID that a runner is taking belongs to another audit of the same
+// review round, so the job runs without it:
 //
 //   - another reviewer audit of the round has a running job with a panel
 //     attached (WP-1544, WP-2021);
 //   - the job is the round's own audit (its first or :other) and the round's
-//     Claude reviewer has a queued or running job with a panel (WP-2123).
-//     A reviewer starts beside the round's audit when that audit likely
-//     won't end in time (planReview), so the reviewer, which likely answers
-//     the round, owns the panel even when a runner takes the audit first.
-//     The reviewer's own claim then finds no running sibling with a panel.
+//     Claude reviewer has a queued job with a panel (WP-2123). A reviewer
+//     starts beside the round's audit when that audit likely won't end in
+//     time (planReview), so the reviewer, which likely answers the round,
+//     owns the panel even when a runner takes the audit first. The
+//     reviewer's own claim then finds no running sibling with a panel.
 //
 // Ownership is read from the jobs as they are at the claim: a reviewer that
 // was never asked for, or already failed, was cancelled or withdrawn, holds
 // nothing, and every new job of the audit (a retry, the chain's next model)
 // asks again. Accepts a queryer so claimRunnerJob can run it atomically
 // inside its write transaction.
-func (s *Service) roundPanelHeldElsewhereQ(ctx context.Context, q queryer, auditID, excludeJobID int64) (bool, error) {
+func (s *Service) roundPanelHeldElsewhereQ(ctx context.Context, q queryer, auditID int64) (bool, error) {
 	var key string
 	if err := q.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, auditID).Scan(&key); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -611,19 +654,15 @@ func (s *Service) roundPanelHeldElsewhereQ(ctx context.Context, q queryer, audit
 	if round == 0 {
 		return false, nil
 	}
-	num := strconv.FormatInt(round, 10)
+	others, err := s.roundPanelAuditsQ(ctx, q, round, auditID)
+	if err != nil {
+		return false, err
+	}
 	reviewer := fmt.Sprintf(reviewerAuditKey, round)
 	roundOwn := key == fmt.Sprintf(reviewAuditKey, round) || key == fmt.Sprintf(reviewOtherAuditKey, round)
-	var held bool
-	err := q.QueryRowContext(ctx, `SELECT EXISTS (
-		SELECT 1 FROM code_audits a
-		JOIN runner_jobs j ON j.id = a.job_id
-		WHERE (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?) AND a.id != ? AND j.id != ?
-			AND (j.state = 'running' OR (? AND a.request_key = ? AND a.status IN (?, ?) AND j.state = 'queued'))
-			AND coalesce(json_extract(j.input, '$.helpers.panel'), '') NOT IN ('', '[]')
-	)`, "review-round:"+num, reviewer, "review-round:"+num+":other", roundFamilyPrefix(round), auditID, excludeJobID,
-		roundOwn, reviewer, AuditQueued, AuditRunning).Scan(&held)
-	return held, err
+	return slices.ContainsFunc(others, func(p panelAudit) bool {
+		return p.jobState == "running" || (roundOwn && p.key == reviewer && p.live() && p.jobState == "queued")
+	}), nil
 }
 
 // ranWithoutPanel reports whether a's current job ran without the Haiku
@@ -642,23 +681,71 @@ func (s *Service) ranWithoutPanel(ctx context.Context, a *CodeAudit) (bool, erro
 	return stripped, err
 }
 
-// panelHolderLive reports whether a, a round's own audit, ran without its
-// Haiku panel while the round's Claude reviewer, which held it, is still
-// queued or running: the round waits for that reviewer (planOnPanelHolder),
-// so a ship that reads a's findings doesn't end the round on them
-// (shipAudited, audit 4635.2).
-func (s *Service) panelHolderLive(ctx context.Context, roundID int64, a *CodeAudit) (bool, error) {
-	if a == nil || a.Purpose != AuditReview {
-		return false, nil
+// panelHolder is the audit of the round that has the Haiku panel which a, an
+// audit of the round, ran without (ranWithoutPanel): one that is done with it
+// before one whose job runs it, and that before one still to start, the
+// round's Claude reviewer first among equals. 0 when none has it any more
+// (its holder failed, or was cancelled or withdrawn). A round's reviewer
+// isn't the holder for being there: a council sibling may have held the panel
+// when runners took both the audit and the reviewer (comment c10355).
+func (s *Service) panelHolder(ctx context.Context, roundID int64, a *CodeAudit) (int64, error) {
+	others, err := s.roundPanelAuditsQ(ctx, s.db.R, roundID, a.ID)
+	if err != nil {
+		return 0, err
 	}
-	if yielded, err := s.ranWithoutPanel(ctx, a); err != nil || !yielded {
-		return false, err
+	reviewer := fmt.Sprintf(reviewerAuditKey, roundID)
+	var holder int64
+	best := 0
+	for _, p := range others {
+		rank := 0
+		switch {
+		case p.status == AuditDone:
+			rank = 6
+		case p.live() && p.jobState == "running":
+			rank = 4
+		case p.live():
+			rank = 2
+		default:
+			continue
+		}
+		if p.key == reviewer {
+			rank++
+		}
+		if rank > best {
+			holder, best = p.id, rank
+		}
+	}
+	return holder, nil
+}
+
+// reviewerHoldingPanel is the round's Claude reviewer when a, the round's
+// audit, ended without the Haiku panel and that reviewer has it (panelHolder)
+// and is still to answer, or has answered and the round hasn't read it yet:
+// the round goes by the reviewer (planOnPanelHolder), so a ship that reads
+// a's findings doesn't end the round on them (shipAudited, audit 4635.2).
+// nil otherwise.
+func (s *Service) reviewerHoldingPanel(ctx context.Context, roundID int64, a *CodeAudit) (*CodeAudit, error) {
+	if a == nil || a.Purpose != AuditReview || a.Status != AuditDone {
+		return nil, nil
+	}
+	if bare, err := s.ranWithoutPanel(ctx, a); err != nil || !bare {
+		return nil, err
+	}
+	holder, err := s.panelHolder(ctx, roundID, a)
+	if err != nil || holder == 0 {
+		return nil, err
 	}
 	rv, err := s.roundReviewer(ctx, roundID)
-	if err != nil || rv == nil {
-		return false, err
+	if err != nil || rv == nil || rv.ID != holder {
+		return nil, err
 	}
-	return rv.Status == AuditQueued || rv.Status == AuditRunning, nil
+	if rv.Status == AuditQueued || rv.Status == AuditRunning {
+		return rv, nil
+	}
+	if stands, err := s.reviewerStands(ctx, rv); err != nil || !stands {
+		return nil, err
+	}
+	return rv, nil
 }
 
 // settleRoundSiblings reads in the finished jobs of the round's other

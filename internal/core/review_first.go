@@ -1070,11 +1070,14 @@ func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, 
 	if err != nil {
 		return false, "", err
 	}
-	// An audit that ran without its Haiku panel, which the round's reviewer
-	// holds and may still answer with, isn't the round's review yet: the
-	// round waits for the reviewer (planOnPanelHolder), and so does the ship.
-	if live, err := s.panelHolderLive(ctx, roundID, a); err != nil || live {
+	// An audit that ended without its Haiku panel, which the round's reviewer
+	// has, isn't the round's review: the round goes by the reviewer
+	// (planOnPanelHolder), and so does the ship, which says what it waits for.
+	if rv, err := s.reviewerHoldingPanel(ctx, roundID, a); err != nil {
 		return false, "", err
+	} else if rv != nil {
+		return false, fmt.Sprintf("%s's audit #%d ended without Waypoint's Haiku checks, which %s has, so the review waits for #%d and goes by its findings. You have nothing to decide in audit #%d now.",
+			g.label(), a.ID, reviewerLabel(rv), rv.ID, a.ID), nil
 	}
 	in := roundIn{State: RoundPending, ShipAudited: true, Audit: a.Status}
 	var todo []CodeAuditFinding

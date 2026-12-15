@@ -1175,7 +1175,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 			}
 			c.Input = json.RawMessage(input)
 			if c.Kind == JobAudit && source == auditSource {
-				updated, strippedPanel := s.applyPriorPanelQ(ctx, t, c.ID, c.Input, sid)
+				updated, strippedPanel := s.applyPriorPanelQ(ctx, t, c.Input, sid)
 				if strippedPanel {
 					if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET input = ? WHERE id = ?`, string(updated), c.ID); err != nil {
 						return err
@@ -1252,7 +1252,7 @@ func (s *Service) settleCandidateAuditSiblings(ctx context.Context, ids []int64)
 // calls applyPriorPanelQ directly inside its write transaction.
 func (s *Service) withPriorPanel(ctx context.Context, input json.RawMessage, auditID int64) json.RawMessage {
 	s.settleRoundSiblings(ctx, auditID)
-	out, _ := s.applyPriorPanelQ(ctx, s.db.R, 0, input, auditID)
+	out, _ := s.applyPriorPanelQ(ctx, s.db.R, input, auditID)
 	return out
 }
 
@@ -1260,7 +1260,7 @@ func (s *Service) withPriorPanel(ctx context.Context, input json.RawMessage, aud
 // using queryer q so claimRunnerJob can run it atomically inside its
 // single-writer transaction and persist runner_jobs.input in SQLite (WP-1481,
 // WP-1544, WP-2021).
-func (s *Service) applyPriorPanelQ(ctx context.Context, q queryer, jobID int64, input json.RawMessage, auditID int64) (json.RawMessage, bool) {
+func (s *Service) applyPriorPanelQ(ctx context.Context, q queryer, input json.RawMessage, auditID int64) (json.RawMessage, bool) {
 	var in map[string]json.RawMessage
 	if json.Unmarshal(input, &in) != nil {
 		return input, false
@@ -1276,7 +1276,7 @@ func (s *Service) applyPriorPanelQ(ctx context.Context, q queryer, jobID int64, 
 	prior := s.priorPanel(ctx, auditID)
 	strippedPanel := false
 	if len(prior) == 0 {
-		held, err := s.roundPanelHeldElsewhereQ(ctx, q, auditID, jobID)
+		held, err := s.roundPanelHeldElsewhereQ(ctx, q, auditID)
 		if err != nil {
 			s.log.WarnContext(ctx, "read whether another audit of the round holds the panel", "audit", auditID, "err", err)
 		}
