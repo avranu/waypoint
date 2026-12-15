@@ -93,9 +93,6 @@ type findingRow struct {
 	checkedSHA  string
 	repliesSeen int
 	private     bool
-	// threadResolved: its forge thread was resolved when Waypoint last read
-	// it, or Waypoint left it so on a reopen (syncFindings, WP-2379).
-	threadResolved bool
 }
 
 // The reads of one review run's findings: each is by run_id, which has an
@@ -108,7 +105,7 @@ const (
 
 const findingCols = `f.id, f.run_id, f.pr_id, f.path, f.line, f.severity, f.claim, f.model, f.placement, f.state, f.ordinal, f.thread_id, f.comment_id,
 	f.head_sha, f.checked_sha, f.replies_seen, f.private, f.created_at, f.updated_at, f.agreed, f.verified_by,
-	f.prompt_version, f.strategy, f.verify, f.verify_reason, f.thread_resolved`
+	f.prompt_version, f.strategy, f.verify, f.verify_reason`
 
 func scanFindingRow(sc interface{ Scan(...any) error }) (*findingRow, error) {
 	var f findingRow
@@ -116,7 +113,7 @@ func scanFindingRow(sc interface{ Scan(...any) error }) (*findingRow, error) {
 	var created, updated int64
 	if err := sc.Scan(&f.ID, &f.runID, &f.prID, &f.Path, &line, &f.Severity, &f.Claim, &f.Model, &f.Placement, &f.State, &f.ordinal, &f.threadID, &f.commentID,
 		&f.headSHA, &f.checkedSHA, &f.repliesSeen, &f.private, &created, &updated, &f.Agreed, &f.VerifiedBy,
-		&f.PromptVersion, &f.Strategy, &f.Verify, &f.VerifyReason, &f.threadResolved); err != nil {
+		&f.PromptVersion, &f.Strategy, &f.Verify, &f.VerifyReason); err != nil {
 		return nil, err
 	}
 	if line.Valid {
@@ -342,22 +339,13 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 				}
 				fnd.threadID, fnd.commentID = th.ID, root.ID
 			}
-			// An open finding follows its thread when the thread turns
-			// resolved, not whenever it reads as resolved: a thread still
-			// resolved from before a reopen in Waypoint (one the forge
-			// wouldn't or couldn't reopen) must not close the finding again.
-			// Waypoint's own resolves count like anyone's; those mirroring a
-			// state written earlier are ordered against reopens (threadMu)
-			// (WP-2379).
-			turnedResolved := th.Resolved && !fnd.threadResolved
-			if !th.resolveUnchecked && th.Resolved != fnd.threadResolved {
-				if _, err := t.ExecContext(ctx, `UPDATE bot_findings SET thread_resolved = ? WHERE id = ?`, th.Resolved, fnd.ID); err != nil {
-					return err
-				}
-				fnd.threadResolved = th.Resolved
-			}
+			// An open finding follows a resolved thread, whoever resolved it.
+			// A reopen in Waypoint is not undone here because it never leaves
+			// a resolved thread behind: it reopens the thread on the forge, or
+			// is refused while the thread reads as resolved
+			// (reopenFindingThread) (WP-2379).
 			switch {
-			case turnedResolved && fnd.State == FindingOpen:
+			case th.Resolved && fnd.State == FindingOpen:
 				ch, err := s.setFindingState(ctx, t, fnd.ID, FindingResolved, byForge(th.ResolvedBy), "", "resolved the thread")
 				if err != nil {
 					return err
@@ -572,22 +560,16 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 	if to == FindingOpen && fnd.State != FindingDismissed && fnd.State != FindingWithdrawn && fnd.State != FindingResolved {
 		return nil, invalid("only a dismissed, withdrawn or resolved finding can be reopened")
 	}
-	// Reopening unresolves the forge thread first and holds threadMu through
-	// the write, so a dismissal's background resolve (which re-reads the state
-	// under the same lock) can't land between the two. A forge that won't
-	// reopen the thread (no route before Forgejo 18, a deleted comment, a
-	// refusal) doesn't stop the reopen: the finding's state is what the gate
-	// reads, and the thread is recorded as still resolved, so the next sync
-	// doesn't take it for a new resolve (syncFindings) (WP-2379).
-	threadResolved := -1 // left as the sync last read it
-	if to == FindingOpen && fnd.threadID != "" {
-		if _, ok := s.Forges.(ForgeThreads); ok {
-			s.threadMu.Lock()
-			defer s.threadMu.Unlock()
-			threadResolved = 1
-			if s.unresolveFindingThread(ctx, pr, fnd) {
-				threadResolved = 0
-			}
+	// Reopening reopens the forge thread first (or is refused while it stays
+	// resolved: the next check would close the finding again) and holds
+	// threadMu through the write, so a dismissal's background resolve (which
+	// re-reads the state under the same lock) can't land between the two
+	// (WP-2379).
+	if to == FindingOpen {
+		s.threadMu.Lock()
+		defer s.threadMu.Unlock()
+		if err := s.reopenFindingThread(ctx, pr, fnd); err != nil {
+			return nil, err
 		}
 	}
 	var changed bool
@@ -595,11 +577,6 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 		changed, err = s.setFindingState(ctx, t, id, to, by, "", note)
 		if err != nil || !changed {
 			return err
-		}
-		if threadResolved >= 0 {
-			if _, err := t.ExecContext(ctx, `UPDATE bot_findings SET thread_resolved = ? WHERE id = ?`, threadResolved, id); err != nil {
-				return err
-			}
 		}
 		verb := map[string]string{FindingDismissed: "dismissed", FindingOpen: "reopened"}[to]
 		detail := fmt.Sprintf("%s a %s finding at %s", verb, fnd.Severity, findingPlace(fnd))
@@ -636,28 +613,54 @@ func (s *Service) decideFinding(ctx context.Context, actor *Actor, id int64, to,
 	return &out.BotFinding, nil
 }
 
-// unresolveFindingThread reopens a finding's thread on the forge, for a
-// reopen in Waypoint, and says whether it did. It never stops the reopen: a
-// forge with no unresolve route (Forgejo before 18) is noted, any other
-// failure (a deleted comment's 404, a refusal) warned about.
-func (s *Service) unresolveFindingThread(ctx context.Context, pr *PullRequest, fnd *findingRow) bool {
+// reopenFindingThread makes sure a finding being reopened in Waypoint has
+// no resolved thread on the forge, since syncFindings closes an open finding
+// whose thread reads as resolved. It reopens the thread; when the forge won't
+// (no route before Forgejo 18, a refusal, a comment deleted since), it reads
+// the thread the way syncFindings does and refuses the reopen only if the
+// thread is there and still resolved. Callers hold threadMu.
+func (s *Service) reopenFindingThread(ctx context.Context, pr *PullRequest, fnd *findingRow) error {
+	if fnd.threadID == "" && fnd.commentID == "" {
+		return nil
+	}
 	cl, ok := s.Forges.(ForgeThreads)
 	if !ok {
-		return false
+		return nil
 	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
-	if err == nil {
-		err = cl.UnresolveThread(ctx, botForge(f), pr.Repo, &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA, URL: pr.URL}, findingThread(fnd))
+	if err != nil {
+		return fmt.Errorf("read the forge to reopen the finding's thread: %w", err)
 	}
-	switch {
-	case err == nil:
-		return true
-	case errors.Is(err, ErrUnsupported):
-		s.log.InfoContext(ctx, "forge cannot unresolve threads; reopening the finding in Waypoint only", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID)
-	default:
-		s.log.WarnContext(ctx, "unresolve finding thread; reopening the finding in Waypoint only", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", err)
+	uerr := cl.UnresolveThread(ctx, botForge(f), pr.Repo, &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA, URL: pr.URL}, findingThread(fnd))
+	if uerr == nil {
+		return nil
 	}
-	return false
+	threads, _, rerr := s.reviewThreads(ctx, cl, f, pr, false)
+	if rerr != nil {
+		s.log.WarnContext(ctx, "unresolve finding thread", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", uerr, "read_err", rerr)
+		return invalid("the forge didn't reopen the finding's thread (%v) and its threads couldn't be read (%v): try again", uerr, rerr)
+	}
+	findings, err := s.prFindings(ctx, s.db.R, pr.ID)
+	if err != nil {
+		return err
+	}
+	ours := s.waypointPosters(ctx, f)
+	for _, th := range s.screenThreads(ctx, f, pr, threads) {
+		if len(th.Comments) == 0 {
+			continue
+		}
+		if m := matchThread(th, findings, ours); m == nil || m.ID != fnd.ID {
+			continue
+		}
+		if th.Resolved {
+			s.log.WarnContext(ctx, "unresolve finding thread", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", uerr)
+			return invalid("the finding's thread is resolved on the forge and can't be reopened from here (%v): reopen the conversation there first", uerr)
+		}
+		break
+	}
+	// Gone, or not resolved: nothing on the forge would close it again.
+	s.log.InfoContext(ctx, "finding thread not reopened on the forge, and not resolved there", "repo", pr.Repo, "number", pr.Number, "finding", fnd.ID, "err", uerr)
+	return nil
 }
 
 // findingThread is the thread a finding sits in, from what Waypoint stored
