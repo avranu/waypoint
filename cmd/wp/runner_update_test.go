@@ -435,6 +435,8 @@ func TestRunLoopUpdatesDrainsAndRestarts(t *testing.T) {
 // WP-2413: Cancelling a runner's context while a polling shell loop job (like
 // TestRunLoopUpdatesDrainsAndRestarts's `while [ ! -f flag ]`) is running must
 // terminate the child shell process even when the release flag is never written.
+// That cancel is what TestRunLoopUpdatesDrainsAndRestarts's cleanup does when
+// the test fails or times out before writing its flag.
 func TestRunLoopCleansUpShellJobOnEarlyCancel(t *testing.T) {
 	e := newEnv(t)
 	me := e.runnerUser("robin")
@@ -446,10 +448,11 @@ func TestRunLoopCleansUpShellJobOnEarlyCancel(t *testing.T) {
 	if _, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", AllowedDirs: []string{dir}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{
+	job, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{
 		Kind:  core.JobCommand,
 		Input: cmdJobInput("echo $$ > "+pidFile+"; while [ -d "+dir+" ] && [ ! -f "+flag+" ]; do sleep 0.1; done", dir),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -478,6 +481,16 @@ func TestRunLoopCleansUpShellJobOnEarlyCancel(t *testing.T) {
 		}
 	})
 
+	t.Cleanup(func() {
+		if t.Failed() {
+			j, _ := e.svc.GetRunnerJob(ctx, me, job.ID, 0)
+			log := ""
+			if j.Log != nil {
+				log = *j.Log
+			}
+			t.Logf("runner output:\n%s\njob %s %q:\n%s", out.String(), j.State, j.Error, log)
+		}
+	})
 	waitFor(t, "shell loop child to write its pid", 15*time.Second, func() bool {
 		b, err := os.ReadFile(pidFile)
 		if err != nil {
