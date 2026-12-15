@@ -1,6 +1,9 @@
 package core
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -168,16 +171,18 @@ func TestQuotaGuardAttributesRunnerHelperSessions(t *testing.T) {
 }
 
 // Legacy runner jobs (stored before session_ids existed) still attribute their
-// helper sessions via usage_sessions.cwd matching the job's worktree path
-// (.../work/job<ID>-...), while manual runner jobs stay attributed to the person.
+// helper sessions run in the job's worktree (.../work/job<ID>-<n>) on the
+// machine of the runner that took it, while manual runner jobs stay
+// attributed to the person.
 func TestQuotaGuardLinksLegacyRunnerWorktreeSessions(t *testing.T) {
 	g := newGuardEnv(t)
 	g.reading(-time.Hour, 40)
 	g.reading(2*time.Hour, 40)
 	g.reading(4*time.Hour, 44) // 4 points
 
-	autoJobID := g.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		g.me.User.ID, JobAudit, "legacy gateway audit", "gateway",
+	runner := g.exec(`INSERT INTO runners(owner_id, name, hostname, created_at) VALUES (?,?,?,?)`, g.me.User.ID, "devbox", "devbox", g.h(0))
+	autoJobID := g.exec(`INSERT INTO runner_jobs(owner_id, runner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		g.me.User.ID, runner, JobAudit, "legacy gateway audit", "gateway",
 		`{"helpers":{"cli":"claude","model":"haiku"}}`,
 		"done", 600, "automation_step",
 		`{"tokens":{"cost_usd":50},"helpers":[{"check":"quality","cost_usd":2}]}`,
@@ -219,58 +224,40 @@ func TestQuotaGuardLinksLegacyRunnerWorktreeSessions(t *testing.T) {
 	}
 }
 
-// A runner with its own cache dir keeps its worktrees in <cache>/work, not
-// .../runner/work: its reported work directory links the sessions run there,
-// and only there (4674.1).
-func TestQuotaGuardLinksCustomCacheRunnerWorktreeSessions(t *testing.T) {
+// A legacy job's worktree is found by the job's own runner and id, not a path
+// prefix: under any cache dir (4674.1), through a resolved path (/private/var
+// for /var, 4689.1), on the machine whose name or host name the runner has;
+// the same path on another machine is that machine's (4689.2).
+func TestQuotaGuardLinksLegacySessionsOnTheJobsRunner(t *testing.T) {
 	g := newGuardEnv(t)
 	g.reading(-time.Hour, 40)
 	g.reading(2*time.Hour, 40)
 	g.reading(4*time.Hour, 44)
-	g.exec(`INSERT INTO runners(owner_id, name, work_dir, created_at) VALUES (?,?,?,?)`,
-		g.me.User.ID, "devbox", "/var/wp/work", g.h(0))
-	autoJobID := g.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		g.me.User.ID, JobAudit, "custom cache audit", "gateway",
+	runner := g.exec(`INSERT INTO runners(owner_id, name, hostname, work_dir, created_at) VALUES (?,?,?,?,?)`,
+		g.me.User.ID, "wp-devbox", "devbox", "/var/wp/work", g.h(0))
+	autoJobID := g.exec(`INSERT INTO runner_jobs(owner_id, runner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		g.me.User.ID, runner, JobAudit, "custom cache audit", "gateway",
 		`{"helpers":{"cli":"claude","model":"haiku"}}`,
 		"done", 600, "automation_step",
 		`{"tokens":{"cost_usd":50},"helpers":[{"check":"quality","cost_usd":2}]}`,
 		g.h(2*time.Hour), g.h(2*time.Hour), g.h(2*time.Hour+20*time.Minute))
-	g.exec(`INSERT INTO usage_sessions(user_id, machine, session, cwd, last_at) VALUES (?,?,?,?,?)`,
-		g.me.User.ID, "devbox", "custom-h1", fmt.Sprintf("/var/wp/work/job%d-345", autoJobID), g.h(2*time.Hour))
-	g.usedOn("devbox", "custom-h1", 2*time.Hour, 100_000) // $2
-	// The same shape outside the reported work dir is the person's.
-	g.exec(`INSERT INTO usage_sessions(user_id, machine, session, cwd, last_at) VALUES (?,?,?,?,?)`,
-		g.me.User.ID, "devbox", "elsewhere", fmt.Sprintf("/home/pat/work/job%d-345", autoJobID), g.h(2*time.Hour))
-	g.usedOn("devbox", "elsewhere", 2*time.Hour, 50_000) // $1
+	session := func(machine, sess, cwd string, toks int) {
+		g.exec(`INSERT INTO usage_sessions(user_id, machine, session, cwd, last_at) VALUES (?,?,?,?,?)`,
+			g.me.User.ID, machine, sess, cwd, g.h(2*time.Hour))
+		g.usedOn(machine, sess, 2*time.Hour, toks)
+	}
+	work := fmt.Sprintf("/var/wp/work/job%d-345", autoJobID)
+	session("devbox", "custom-h1", work, 100_000)                                            // $2, automation's
+	session("DEVBOX", "resolved-h2", "/private"+work+"/cmd", 50_000)                         // $1, automation's
+	session("laptop", "other-machine", work, 100_000)                                        // $2, the person's
+	session("devbox", "not-a-worktree", fmt.Sprintf("/var/wp/job%d-345", autoJobID), 50_000) // $1, the person's
 
 	rep, err := g.s.QuotaGuard(g.ctx, g.me, UsageQuery{}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c := rep.Now; c.CostUSD != 3 || c.AutomationUSD != 2 {
-		t.Fatalf("cost=%v automation_usd=%v; want 3 and 2", c.CostUSD, c.AutomationUSD)
-	}
-}
-
-// runnerJobIDFromCwd also reads a worktree under a work directory a runner
-// reported, whatever its cache dir is called (4674.1).
-func TestRunnerJobIDFromCwdReportedWorkDir(t *testing.T) {
-	work := []string{"/var/wp/work", `D:\wp\work\`}
-	for cwd, want := range map[string]int64{
-		"/var/wp/work/job12-345":      12,
-		"/var/wp/work/job12-345/cmd":  12,
-		"/VAR/wp/work/job12-345":      12,
-		`D:\wp\work\job8-1\src`:       8,
-		"/var/wp/work/job12-notes":    0,
-		"/var/wp/work/jobs/job12-345": 0,
-		"/var/wp/work/job12-345x":     0,
-		"/var/wp/workjob12-345":       0,
-		"/var/wp/job12-345":           0,
-		"/home/pat/work/job12-345":    0,
-	} {
-		if got := runnerJobIDFromCwd(cwd, work...); got != want {
-			t.Errorf("runnerJobIDFromCwd(%q) = %d, want %d", cwd, got, want)
-		}
+	if c := rep.Now; c.CostUSD != 6 || c.AutomationUSD != 3 {
+		t.Fatalf("cost=%v automation_usd=%v; want 6 and 3", c.CostUSD, c.AutomationUSD)
 	}
 }
 
@@ -395,6 +382,47 @@ func TestQuotaTripwireIgnoresNonClaudeUsage(t *testing.T) {
 	}
 	if !strings.Contains(body, "claude-box, target-repo") || strings.Contains(body, "gemini-box") || strings.Contains(body, "agy3p-box") {
 		t.Fatalf("tripwire blamed wrong provider/pool: %q", body)
+	}
+}
+
+// tableFailingQueryer fails every query that reads table, and passes the rest on.
+type tableFailingQueryer struct {
+	queryer
+	table string
+}
+
+func (f tableFailingQueryer) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
+	if strings.Contains(q, f.table) {
+		return nil, errors.New("read failed")
+	}
+	return f.queryer.QueryContext(ctx, q, args...)
+}
+
+// The quota-jump alert names a machine only when every read it needs worked:
+// without the non-Claude session list an Antigravity session running Claude
+// would look like the busiest Claude Code machine (c10381), and without the
+// hours there is nothing to name.
+func TestQuotaJumpBusiestNamesNoneWhenAReadFails(t *testing.T) {
+	e := newAnalyticsEnv(t)
+	uid := e.me.User.ID
+	if _, err := e.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli, cli_id, model, title, repo, started_at, last_seen_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+		uid, "agy3p-box", "antigravity", "s3p", "claude-sonnet-5-5", "3p", "3p-repo", e.hour(0), e.hour(0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.Exec(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?), (?,?,?,?,?,?,?)`,
+		uid, e.hour(0), "agy3p-box", "s3p", "3p-repo", "claude-sonnet-5-5", 25_000_000,
+		uid, e.hour(0), "claude-box", "sc", "target-repo", "claude-sonnet-5-5", 10_000); err != nil {
+		t.Fatal(err)
+	}
+	m, r, err := quotaJumpBusiest(e.ctx, e.s.db.R, uid, e.hour(0))
+	if err != nil || m != "claude-box" || r != "target-repo" {
+		t.Fatalf("all reads work: %q, %q, %v; want claude-box, target-repo", m, r, err)
+	}
+	for _, table := range []string{"agent_sessions", "usage_hours"} {
+		m, r, err := quotaJumpBusiest(e.ctx, tableFailingQueryer{e.s.db.R, table}, uid, e.hour(0))
+		if err == nil || m != "" || r != "" {
+			t.Errorf("%s read fails: %q, %q, %v; want no machine and the error", table, m, r, err)
+		}
 	}
 }
 
@@ -648,26 +676,30 @@ func TestQuotaGuardNonClaudeMainWithClaudeHelpersAndMalformedJSON(t *testing.T) 
 	})
 }
 
-// runnerJobIDFromCwd reads the job id from a runner worktree in the runner's
-// real cache layout (…/waypoint/runner/work/job<ID>-<n>) and nothing else
-// (4588.15, 4589.11).
-func TestRunnerJobIDFromCwd(t *testing.T) {
+// jobWorktreeID reads the job id from a work/job<ID>-<n> directory, a runner's
+// worktree under any cache dir, and nothing else (4588.15, 4589.11, 4674.1).
+func TestJobWorktreeID(t *testing.T) {
 	for cwd, want := range map[string]int64{
 		"/home/u/.cache/waypoint/runner/work/job12-345":         12,
 		"/home/u/.cache/waypoint/runner/work/job12-345/cmd/wp":  12,
-		"/srv/cache/runner/work/job7-1":                         7,
+		"/var/wp/work/job12-345":                                12,
+		"/private/var/wp/work/job12-345":                        12,
 		`C:\Users\u\AppData\Local\waypoint\runner\work\job9-55`: 9,
+		`D:\wp\work\job8-1\src`:                                 8,
 		"/x/runner/work/jobs/runner/work/job3-4":                3,
 		"/home/u/.cache/waypoint/runner/work/job12":             0,
 		"/home/u/.cache/waypoint/runner/work/job12-":            0,
 		"/home/u/.cache/waypoint/runner/work/job12-/x":          0,
 		"/home/u/.cache/waypoint/runner/work/job12-notes":       0,
 		"/home/u/.cache/waypoint/runner/work/job0-1":            0,
-		"/home/pat/work/job12-345":                              0,
+		"/var/wp/work/job12-345x":                               0,
+		"/var/wp/workjob12-345":                                 0,
+		"/var/wp/job12-345":                                     0,
+		"/var/wp/work/jobs/job12-345":                           0,
 		"":                                                      0,
 	} {
-		if got := runnerJobIDFromCwd(cwd); got != want {
-			t.Errorf("runnerJobIDFromCwd(%q) = %d, want %d", cwd, got, want)
+		if got := jobWorktreeID(cwd); got != want {
+			t.Errorf("jobWorktreeID(%q) = %d, want %d", cwd, got, want)
 		}
 	}
 }
