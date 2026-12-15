@@ -411,6 +411,30 @@ func TestHealthReviewStatusAndConfigCLI(t *testing.T) {
 		t.Errorf("schedule flag alongside --add-check --off not applied: %+v", cfg.Monthly)
 	}
 
+	// --check takes --on/--off the same way: they are the check's, and the
+	// --cadence schedule beside them is left as it was (4670.2).
+	ciBacklog := func() core.PeriodicReviewCheckConfig {
+		idx := slices.IndexFunc(cfg.Checks, func(ch core.PeriodicReviewCheckConfig) bool { return ch.ID == "ci_backlog" })
+		if idx < 0 {
+			t.Fatalf("ci_backlog check missing: %+v", cfg.Checks)
+		}
+		return cfg.Checks[idx]
+	}
+	for _, flag := range []string{"--on", "--off"} {
+		if _, errb, code := runCLIWithMock(t, srv, "WP", "health-review", "config", "--check", "ci_backlog", "--cadence", "monthly", flag); code != 0 {
+			t.Fatalf("config --check ci_backlog --cadence monthly %s: code=%d err=%s", flag, code, errb)
+		}
+		if got := ciBacklog().Enabled; got != (flag == "--on") {
+			t.Errorf("--check ci_backlog %s left the check enabled=%v", flag, got)
+		}
+		if !cfg.Monthly.Enabled {
+			t.Errorf("--check ci_backlog --cadence monthly %s turned the monthly schedule off", flag)
+		}
+	}
+	if _, errb, code := runCLIWithMock(t, srv, "WP", "health-review", "config", "--check", "ci_backlog", "--cadence", "hourly", "--on"); code == 0 || !strings.Contains(errb, "--cadence must be") {
+		t.Errorf("config --check with a bad --cadence: code=%d err=%s", code, errb)
+	}
+
 	// Refusing to remove a built-in check.
 	if _, errb, code := runCLIWithMock(t, srv, "WP", "health-review", "config", "--remove-check", "ci_backlog"); code == 0 || !strings.Contains(errb, "built-in") {
 		t.Errorf("expected error removing built-in check, got code=%d err=%s", code, errb)

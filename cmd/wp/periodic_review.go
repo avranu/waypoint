@@ -378,9 +378,7 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 		if idx < 0 {
 			return fmt.Errorf("no check with id %q", id)
 		}
-		if *cadence != "" && (*on || *off) {
-			return c.usage("--on/--off is ambiguous when both --cadence and --check are set; update them separately")
-		}
+		// --on/--off name this check, never a schedule (as with --add-check).
 		if *on {
 			cfg.Checks[idx].Enabled = true
 			modified = true
@@ -423,11 +421,11 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 	// --check or --add-check they are the check's, and --cadence then only
 	// carries schedule flags (or, for --add-check, the check's cadence).
 	checkNamed := *checkID != "" || *addCheckID != ""
+	if cad := strings.ToLower(strings.TrimSpace(*cadence)); cad != "" && !core.ValidPeriodicReviewCadence(cad) {
+		return c.usage("--cadence must be daily, weekly, or monthly")
+	}
 	if strings.TrimSpace(*cadence) != "" && (!checkNamed || hasSchedFlags) {
 		cad := strings.ToLower(strings.TrimSpace(*cadence))
-		if !core.ValidPeriodicReviewCadence(cad) {
-			return c.usage("--cadence must be daily, weekly, or monthly")
-		}
 		var sched *core.PeriodicReviewCadenceSchedule
 		switch cad {
 		case core.PeriodicCadenceDaily:
