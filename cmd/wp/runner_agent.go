@@ -1689,7 +1689,8 @@ var safeGitRefRE = lazyre.New(`^[A-Za-z0-9._/@+-]+$`)
 // checkPreRoundConflict inspects whether baseSHA conflicts with in.Target
 // without mutating the worktree (if in.Target is not already in the local bare
 // cache, resolveBase may fetch it from origin). It returns nil when the branch
-// is up to date, merges cleanly, or the target cannot be resolved.
+// is up to date, merges cleanly, the target cannot be resolved, or merge-tree
+// fails for any reason other than conflicts.
 func (p *runnerProc) checkPreRoundConflict(ctx context.Context, run *jobRun, bare, work string, env []string, in agentJob, baseSHA string) *preRoundConflict {
 	targetSHA, err := p.resolveBase(ctx, bare, in.Target, env)
 	if err != nil || targetSHA == "" || targetSHA == baseSHA {
@@ -1709,6 +1710,12 @@ func (p *runnerProc) checkPreRoundConflict(ctx context.Context, run *jobRun, bar
 	if err == nil {
 		fmt.Fprintf(run.out, "Pre-round check: %s is %d commit%s behind %s (%s) — merges cleanly with no conflicts\n",
 			branchLabel, behind, map[bool]string{true: "", false: "s"}[behind == 1], in.Target, shortTarget)
+		return nil
+	}
+	if gitExitCode(err) != 1 {
+		// Exit 1 is merge-tree's "conflicts"; anything else (an old git, a
+		// missing object, a killed process) says nothing about them.
+		fmt.Fprintf(run.out, "Pre-round check against %s skipped: %v\n", in.Target, err)
 		return nil
 	}
 	fields := strings.Split(out, "\x00")
@@ -1745,7 +1752,7 @@ func safeMergeRef(ref, fallbackSHA string) string {
 	if ref != "" && len(ref) <= 200 && !strings.HasPrefix(ref, "-") && !strings.Contains(ref, "..") && safeGitRefRE.MatchString(ref) {
 		return ref
 	}
-	return fallbackSHA[:min(len(fallbackSHA), 12)]
+	return fallbackSHA
 }
 
 // promptBanner formats pre-detected merge conflicts as an opening section

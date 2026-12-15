@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
@@ -659,27 +660,6 @@ func TestWatchdogDoesNotReviveOutsidePROrLoopPermanentSessionHandover(t *testing
 		}
 	})
 
-	t.Run("transient gate read error skips tick without appending dead round", func(t *testing.T) {
-		be := newBabysitEnv(t)
-		be.runnerOnline()
-		pr := be.open()
-		be.start(pr)
-		// Remove PR #7 from the fake forge so GetPR returns a transient error.
-		be.sg.mu.Lock()
-		delete(be.sg.prs, mk(be.f, pr.Repo, pr.Number))
-		be.sg.mu.Unlock()
-		roundsJSON := `[{"n":1,"sha":"7777777aaaa","to":"session","why":"temporary","recoverable":false}]`
-		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, round = 1, round_sha = '7777777aaaa', rounds = ?, job_id = NULL, wait_at = ? WHERE pr_id = ?`,
-			BabysitNeedsPerson, "round 1 needs a person (no live session): temporary", roundsJSON, be.s.now().Add(-8*time.Hour).UnixMilli(), pr.ID); err != nil {
-			t.Fatal(err)
-		}
-		be.revive()
-		b := be.babysit()
-		if len(b.Rounds) != 1 || len(be.jobs()) != 0 {
-			t.Fatalf("watchdog appended round during transient gate error: rounds=%+v jobs=%v", b.Rounds, be.jobs())
-		}
-	})
-
 	t.Run("permanent gate refusal does not append dead session rounds every 6h", func(t *testing.T) {
 		be := newBabysitEnv(t)
 		be.runnerOnline()
@@ -691,10 +671,18 @@ func TestWatchdogDoesNotReviveOutsidePROrLoopPermanentSessionHandover(t *testing
 		fp.HeadRepo = "other/app"
 		be.sg.prs[mk(be.f, pr.Repo, pr.Number)] = &fp
 		be.sg.mu.Unlock()
+		orig := be.s.Forges
+		origPRs := orig.(ForgePRs)
+		var reads int
+		be.s.Forges = hookGetPRForge{ForgeClient: orig, ForgePRs: origPRs,
+			onGetPR: func(ctx context.Context, fg *Forge, repo string, number int) (*ForgePR, error) {
+				reads++
+				return origPRs.GetPR(ctx, fg, repo, number)
+			}}
 
 		// Record round 1 handed over to session (non-recoverable) on the same head.
 		roundsJSON := `[{"n":1,"sha":"7777777aaaa","to":"session","why":"it comes from a fork","recoverable":false}]`
-		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, round = 1, round_sha = '7777777aaaa', rounds = ?, job_id = NULL, wait_at = ? WHERE pr_id = ?`,
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, round = 1, round_sha = '7777777aaaa', rounds = ?, job_id = NULL, session_id = NULL, wait_at = ? WHERE pr_id = ?`,
 			BabysitNeedsPerson, "round 1 needs a person (no live session): it comes from a fork", roundsJSON, be.s.now().Add(-8*time.Hour).UnixMilli(), pr.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -705,6 +693,9 @@ func TestWatchdogDoesNotReviveOutsidePROrLoopPermanentSessionHandover(t *testing
 		b := be.babysit()
 		if len(b.Rounds) != 1 || len(be.jobs()) != 0 {
 			t.Fatalf("watchdog appended dead rounds on fork PR: rounds=%+v jobs=%v", b.Rounds, be.jobs())
+		}
+		if reads == 0 {
+			t.Fatal("the watchdog never read the gate: the test didn't reach the fork refusal")
 		}
 	})
 }
@@ -733,5 +724,55 @@ func TestWatchdogRefreshesCancelledAndStalledFullRunWithoutFiringAssessor(t *tes
 				t.Fatalf("expected hourly check refresh to update ci_heads to passed, got %q", ciState)
 			}
 		})
+	}
+}
+
+// A draft waits on a person only as isPersonalReason has it: armed, and not
+// an automatic WIP draft. The watchdog still revives an auto-WIP draft's
+// needs_person rest (review c10391).
+func TestWatchdogRevivesAutoWIPDraft(t *testing.T) {
+	be := startRested(t, BabysitNeedsPerson, reasonDraft, 30*time.Hour)
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET wip_auto = 1 WHERE id = ?`, be.pr(7).ID); err != nil {
+		t.Fatal(err)
+	}
+	be.revive()
+	b := be.babysit()
+	if len(be.jobs()) != 1 || len(b.Rounds) != 1 || !b.Rounds[0].Assessor {
+		t.Fatalf("auto-WIP draft not revived: %+v jobs %v", b, be.jobs())
+	}
+}
+
+// A failed forge read at the gate is no refusal: the watchdog goes ahead, as
+// every other gate caller does, rather than leaving a dead session handover
+// where it is for as long as the read fails (audit 4697.4, 4706.2, review
+// c10390). The babysit's own session is cleared so the check is reached.
+func TestWatchdogTransientGateReadDoesNotBlockRevival(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+	roundsJSON := `[{"n":1,"sha":"7777777aaaa","to":"session","why":"no runner took it","recoverable":false}]`
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, round = 1, round_sha = '7777777aaaa', rounds = ?, job_id = NULL, session_id = NULL, wait_at = ? WHERE pr_id = ?`,
+		BabysitNeedsPerson, "round 1 needs a person (no live session): no runner took it", roundsJSON, be.s.now().Add(-8*time.Hour).UnixMilli(), pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	orig := be.s.Forges
+	origPRs := orig.(ForgePRs)
+	var reads int
+	be.s.Forges = hookGetPRForge{ForgeClient: orig, ForgePRs: origPRs,
+		onGetPR: func(ctx context.Context, fg *Forge, repo string, number int) (*ForgePR, error) {
+			reads++
+			if reads == 1 {
+				return nil, errors.New("forge unavailable")
+			}
+			return origPRs.GetPR(ctx, fg, repo, number)
+		}}
+	be.revive()
+	if reads == 0 {
+		t.Fatal("the watchdog never read the gate")
+	}
+	b := be.babysit()
+	if len(b.Rounds) < 2 {
+		t.Fatalf("a transient gate read blocked the revival: state=%s wait=%q rounds=%+v jobs=%v", b.State, b.Wait, b.Rounds, be.jobs())
 	}
 }

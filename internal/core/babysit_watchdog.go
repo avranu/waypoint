@@ -202,7 +202,7 @@ func (s *Service) reviveRound(ctx context.Context, prID int64) (readChecks bool)
 		return false
 	}
 	refusedNotMine := s.refusedOutsideDiff(ctx, b, pr)
-	if !refusedNotMine && !staleWaitRevivable(b.Wait) {
+	if !refusedNotMine && !staleWaitRevivable(pr, b.Wait) {
 		return false
 	}
 	if strings.Contains(b.Wait, personCommentsWait) {
@@ -222,16 +222,20 @@ func (s *Service) reviveRound(ctx context.Context, prID int64) (readChecks bool)
 			s.log.DebugContext(ctx, "babysit watchdog skipping live-session handover", "repo", pr.Repo, "number", pr.Number, "session", b.sessionID)
 			return false
 		}
-		if why, transient := s.babysitGateFor(ctx, b, pr); why != "" {
-			// A gate refusal (permanent such as fork/unauthorized author, or a
-			// transient forge/DB read failure that the next tick will retry)
-			// prevents runner dispatch; don't append another dead "session" round.
-			if transient {
-				s.log.WarnContext(ctx, "babysit watchdog skipped due to transient gate check failure", "repo", pr.Repo, "number", pr.Number, "why", why)
-			} else {
-				s.log.DebugContext(ctx, "babysit watchdog skipping permanent gate refusal", "repo", pr.Repo, "number", pr.Number, "why", why)
-			}
+		why, transient := s.babysitGateFor(ctx, b, pr)
+		switch {
+		case why != "" && !transient:
+			// A permanent gate refusal (fork, unauthorized author, etc.) still
+			// blocks runner dispatch; firing the watchdog would only append
+			// another dead "session" round every 6h (WP-2456).
+			s.log.DebugContext(ctx, "babysit watchdog skipping permanent gate refusal", "repo", pr.Repo, "number", pr.Number, "why", why)
 			return false
+		case why != "":
+			// A failed forge or database read says nothing about the gate, as
+			// for every other caller (roundRunnerWait, dispatchRound): the round
+			// goes ahead, and its dispatch reads the gate again and waits a
+			// still-failing read out as recoverable.
+			s.log.WarnContext(ctx, "babysit watchdog: gate read failed, reviving anyway", "repo", pr.Repo, "number", pr.Number, "why", why)
 		}
 	}
 	var findings []string
@@ -349,8 +353,9 @@ func (s *Service) handoffStall(ctx context.Context, pr *PullRequest, wait string
 // files the pull request doesn't change); a person's review gate, change
 // request, outside-PR approval, draft status, goal-drift stop, closed stack
 // base, forge merge refusal, or external CI cancellation/stall is not fixed
-// by firing an LLM assessor round (WP-2456).
-func staleWaitRevivable(wait string) bool {
+// by firing an LLM assessor round (WP-2456). A draft is a person's only as
+// isPersonalReason has it: armed and not an automatic WIP draft.
+func staleWaitRevivable(pr *PullRequest, wait string) bool {
 	return !strings.HasPrefix(wait, parkWait) &&
 		!strings.Contains(wait, "protected files") &&
 		!strings.HasPrefix(wait, "review gate: ") &&
@@ -359,7 +364,7 @@ func staleWaitRevivable(wait string) bool {
 		!strings.HasPrefix(wait, "waiting for a person") &&
 		!strings.HasPrefix(wait, driftStopReason) &&
 		!strings.HasPrefix(wait, stackClosedPrefix) &&
-		wait != reasonDraft &&
+		!(wait == reasonDraft && isPersonalReason(pr, wait)) &&
 		!strings.HasPrefix(wait, mergeFailedNote) &&
 		!strings.HasPrefix(wait, cancelledChecksWait) &&
 		!isFullRunReason(wait)

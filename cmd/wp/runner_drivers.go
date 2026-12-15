@@ -370,9 +370,18 @@ func unwrapCommandWrappers(words []string) []string {
 		case "nohup", "time", "command", "exec":
 			i := 1
 			for i < len(words) && strings.HasPrefix(words[i], "-") {
-				if words[i] == "--" {
+				a := words[i]
+				if a == "--" {
 					i++
 					break
+				}
+				if prog == "command" && a != "-p" {
+					// command -v / -V looks a program up; it doesn't run it.
+					return nil
+				}
+				if prog == "exec" && a == "-a" {
+					i += 2 // exec -a NAME: NAME is argv[0], not the program
+					continue
 				}
 				i++
 			}
@@ -785,7 +794,6 @@ func (c *callClock) resetSpin() {
 	c.streakStart = time.Time{}
 	c.repeatRuns = 0
 	c.spinWhat = ""
-	c.resetPollLocked()
 }
 
 func (c *callClock) resetPoll() {

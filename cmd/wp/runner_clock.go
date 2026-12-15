@@ -146,6 +146,7 @@ type jobClock struct {
 	prevProc          workdirProcSample
 	prevGitStamp      string
 	pollBaselineSet   bool
+	pollBaselineOK    bool
 	pollBaselineDirty string
 	extended          bool
 	delivering        bool
@@ -240,8 +241,7 @@ func (c *jobClock) attach(work string, streaming bool, calls *callClock) {
 	c.procHasChild = false
 	c.prevProc = workdirProcSample{}
 	c.prevGitStamp = stamp
-	c.pollBaselineSet = false
-	c.pollBaselineDirty = ""
+	c.clearPollBaselineLocked()
 	c.stopKind = ""
 	c.pollTripKind = pollNone
 	c.mu.Unlock()
@@ -378,20 +378,44 @@ func (c *jobClock) watch(p *runnerProc, run *jobRun, end <-chan struct{}) {
 }
 
 // noteGitProgressLocked updates activity and resets spin state when the
-// worktree git stamp changed. Caller must hold c.mu.
+// worktree git stamp changed. Only a new commit or branch move (the stamp's
+// HEAD and ref parts) also ends a polling streak and its working-tree
+// baseline: the index's stat changes whenever something refreshes it, a
+// `git status` in the polling loop included, which is no progress. Caller
+// must hold c.mu.
 func (c *jobClock) noteGitProgressLocked(stamp string, now time.Time) bool {
 	if stamp == "" || stamp == c.prevGitStamp {
 		return false
 	}
+	committed := gitStampCommitPart(stamp) != gitStampCommitPart(c.prevGitStamp)
 	c.prevGitStamp = stamp
-	c.pollBaselineSet = false
-	c.pollBaselineDirty = ""
 	c.lastActivity = now
 	c.quietSince = now
 	if c.calls != nil {
 		c.calls.resetSpin()
+		if committed {
+			c.calls.resetPoll()
+			c.clearPollBaselineLocked()
+		}
 	}
 	return true
+}
+
+// clearPollBaselineLocked forgets the polling streak's working-tree baseline.
+// Caller must hold c.mu.
+func (c *jobClock) clearPollBaselineLocked() {
+	c.pollBaselineSet = false
+	c.pollBaselineOK = false
+	c.pollBaselineDirty = ""
+}
+
+// gitStampCommitPart is the HEAD and branch-ref part of a worktreeGitStamp,
+// without the index's stat.
+func gitStampCommitPart(stamp string) string {
+	if i := strings.LastIndexByte(stamp, '|'); i >= 0 {
+		return stamp[:i]
+	}
+	return stamp
 }
 
 // stepLiveness evaluates hang detection, polling/spin-loop circuit breakers,
@@ -415,18 +439,21 @@ func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration
 		if !active && pollBaselineSet {
 			c.mu.Lock()
 			if c.phase == clockRunning {
-				c.pollBaselineSet = false
-				c.pollBaselineDirty = ""
+				c.clearPollBaselineLocked()
 			}
 			c.mu.Unlock()
 		} else if active && !pollBaselineSet {
 			// Record working-tree dirty state once when a polling streak begins,
 			// so earlier uncommitted edits don't falsely reset the breaker while
 			// new shell-driven edits made during the streak DO reset it.
+			// A failed read is recorded too (not OK), so it isn't retried
+			// every tick; without a baseline only a commit or an edit tool
+			// ends the streak.
 			dirty, ok := worktreeDirtyStamp(workDir)
 			c.mu.Lock()
-			if c.phase == clockRunning && !c.pollBaselineSet && ok {
+			if c.phase == clockRunning && !c.pollBaselineSet {
 				c.pollBaselineSet = true
+				c.pollBaselineOK = ok
 				c.pollBaselineDirty = dirty
 			}
 			c.mu.Unlock()
@@ -461,15 +488,18 @@ func (c *jobClock) stepLiveness(run *jobRun, now time.Time, waited time.Duration
 			}
 			c.mu.Lock()
 			if c.phase == clockRunning {
-				if !c.noteGitProgressLocked(stamp, now) {
-					if gitDir != "" && dirtyOK && c.pollBaselineSet && dirty != c.pollBaselineDirty {
+				// A commit made since the last sample ends the streak (and with it
+				// the trip); an index refresh alone doesn't.
+				c.noteGitProgressLocked(stamp, now)
+				if curReason, curKind := calls.pollTripped(); curReason != "" {
+					if gitDir != "" && dirtyOK && c.pollBaselineSet && c.pollBaselineOK && dirty != c.pollBaselineDirty {
 						// A shell command edited tracked files in the worktree during
 						// the polling streak; treat that as real progress and reset.
 						c.pollBaselineDirty = dirty
 						c.lastActivity = now
 						c.quietSince = now
 						calls.resetPoll()
-					} else if curReason, curKind := calls.pollTripped(); curReason != "" {
+					} else {
 						c.hungWhy = curReason
 						c.stopKind = stopReasonPollLoop
 						c.pollTripKind = curKind
@@ -653,22 +683,29 @@ func worktreeGitStamp(gitDir, commonDir string) string {
 	return head + "|" + refPart + "|" + statPart(filepath.Join(gitDir, "index"))
 }
 
-// worktreeDirtyStamp fingerprints tracked working-tree edits in work by hashing
-// `git --no-optional-locks diff`. Hashing tracked diffs rather than untracked
-// files prevents polling loops that append to untracked log files from
-// resetting the poll breaker, while still recognizing shell-driven edits to
-// tracked files (such as `sed -i` or `gofmt -w`). Runs in an isolated process
-// group with a 3s timeout and WaitDelay so it cannot block the clock.
+// worktreeDirtyStamp fingerprints the tracked content that differs from HEAD
+// in work (staged and unstaged): a hash of `git diff --binary HEAD`. Hashing
+// tracked diffs rather than untracked files keeps a polling loop that appends
+// to a log from resetting the poll breaker, while still recognizing
+// shell-driven edits to tracked files (`sed -i`, `gofmt -w`); mtimes are left
+// out, so a touch doesn't pass for progress. Git runs as the runner runs it
+// elsewhere (its own process group, the sanitised environment) with the
+// fsmonitor hook, external diff and textconv drivers off, as the checkout's
+// config is the agent's to write. Called only when a polling streak starts or
+// is about to trip (never on every 1s tick), with a 3s timeout so it can
+// never block the clock.
 func worktreeDirtyStamp(work string) (string, bool) {
 	if work == "" {
 		return "", false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	cmd := procCommand(ctx, "git", "--no-optional-locks", "-C", work, "diff", "--no-ext-diff", "--no-textconv")
+	cmd := procCommand(ctx, "git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", work,
+		"diff", "--no-ext-diff", "--no-textconv", "--binary", "--no-color", "HEAD", "--")
+	cmd.Env = append(runnerGitEnv(os.Environ()), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_PAGER=cat")
 	h := sha256.New()
 	cmd.Stdout = h
-	if err := runProc(cmd); err != nil {
+	if err := runProc(cmd); err != nil || ctx.Err() != nil {
 		return "", false
 	}
 	return hex.EncodeToString(h.Sum(nil)), true

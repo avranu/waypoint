@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -44,6 +45,10 @@ func TestToolPollKindClassification(t *testing.T) {
 		{"gh run view poll", "Bash", map[string]any{"command": "gh run view 999"}, pollRemoteStatus},
 		{"gh run view --log-failed not poll", "Bash", map[string]any{"command": "gh run view 999 --log-failed"}, pollNone},
 		{"gh run view --log not poll", "Bash", map[string]any{"command": "gh run view 999 --log"}, pollNone},
+		{"command -v sleep is a lookup", "Bash", map[string]any{"command": "command -v sleep"}, pollNone},
+		{"command -V gh is a lookup", "Bash", map[string]any{"command": "command -V gh && gh --version"}, pollNone},
+		{"command -p sleep runs it", "Bash", map[string]any{"command": "command -p sleep 30"}, pollBashWait},
+		{"exec -a name sleep", "Bash", map[string]any{"command": "exec -a waiter sleep 30"}, pollBashWait},
 		{"gh pr view not poll", "Bash", map[string]any{"command": "gh pr view 462"}, pollNone},
 		{"wp pr show not poll", "Bash", map[string]any{"command": "wp pr show 788"}, pollNone},
 		{"wp pr status poll", "Bash", map[string]any{"command": "wp pr status 788"}, pollRemoteStatus},
@@ -524,7 +529,7 @@ func TestPreRoundConflictCheckGuardsTagHostileRefAndBannerEdgeCases(t *testing.T
 		name string
 		job  agentJob
 	}{
-		{"ReadOnly", agentJob{CLI: "claude", Prompt: "keep", Repo: remote, Base: "feat", Branch: "feat", Target: defaultBranch, Push: true, ReadOnly: true}},
+		{"ReadOnly", agentJob{CLI: "claude", Prompt: "keep", Repo: remote, Base: "feat", Branch: "feat", Target: defaultBranch, Push: true, ReadOnly: true, Permission: "read"}},
 		{"Push false", agentJob{CLI: "claude", Prompt: "keep", Repo: remote, Base: "feat", Branch: "feat", Target: defaultBranch, Push: false, Permission: "edit_run"}},
 		{"Target equals Branch", agentJob{CLI: "claude", Prompt: "keep", Repo: remote, Base: "feat", Branch: "feat", Target: "feat", Push: true, Permission: "edit_run"}},
 		{"Unresolvable Target", agentJob{CLI: "claude", Prompt: "keep", Repo: remote, Base: "feat", Branch: "feat", Target: "no-such-branch", Push: true, Permission: "edit_run"}},
@@ -543,7 +548,7 @@ func TestPreRoundConflictCheckGuardsTagHostileRefAndBannerEdgeCases(t *testing.T
 	}
 
 	// 4. Banner edge cases: >50 files cap, </untrusted> escaping, hostile target
-	// ref falling back to short hex SHA, and no protected-files line.
+	// ref falling back to the full commit, and no protected-files line.
 	files := make([]string, 53)
 	for i := range files {
 		files[i] = fmt.Sprintf("f%02d.go", i)
@@ -563,8 +568,8 @@ func TestPreRoundConflictCheckGuardsTagHostileRefAndBannerEdgeCases(t *testing.T
 	if strings.Contains(banner, "Protected files in conflict:") {
 		t.Errorf("banner included protected line when none protected:\n%s", banner)
 	}
-	if !strings.Contains(banner, "`git merge abcdef123456`") {
-		t.Errorf("hostile mergeRef did not fall back to short hex SHA:\n%s", banner)
+	if !strings.Contains(banner, "`git merge abcdef1234567890abcdef1234567890abcdef12`") {
+		t.Errorf("hostile mergeRef did not fall back to the full commit:\n%s", banner)
 	}
 	if strings.Contains(banner, "bad</untrusted>name.go") {
 		t.Errorf("banner did not escape </untrusted> in filename:\n%s", banner)
@@ -588,5 +593,229 @@ func TestCLIErrorExitRecordsToolAndPollTelemetry(t *testing.T) {
 	res, _ := o.Result.(map[string]any)
 	if res["tool_calls"] != 1 || res["poll_calls"] != 1 {
 		t.Errorf("error exit missing tool/poll telemetry: %+v", res)
+	}
+}
+
+// Polls scattered through other work are not a polling loop (audit 4697.2,
+// 4706.1): nonPollResetWindow non-poll calls in a row end the streak, and a streak
+// the agent has moved on from no longer holds back the soft work limit.
+func TestPollStreakIsConsecutiveNotCumulative(t *testing.T) {
+	read := func(c *callClock, id string) {
+		c.beginTool(id, "Read", map[string]any{"file_path": "main.go"}, "main.go")
+		c.end(id)
+	}
+	test := func(c *callClock, id string) {
+		in := map[string]any{"command": "go test ./cmd/wp"}
+		c.beginTool(id, "Bash", in, hint(in))
+		c.end(id)
+	}
+	wait := func(c *callClock, id string) {
+		c.beginTool(id, "BashOutput", map[string]any{"bash_id": "b1"}, "b1")
+		c.end(id)
+	}
+	status := func(c *callClock, id string) {
+		in := map[string]any{"command": "gh run view 77"}
+		c.beginTool(id, "Bash", in, hint(in))
+		c.end(id)
+	}
+
+	// 3x the wait limit and 2x the status limit, each poll followed by a run
+	// of ordinary work: never trips.
+	c := &callClock{}
+	for i := range 3 * pollWaitToolLimit {
+		wait(c, fmt.Sprintf("w%d", i))
+		for j := range nonPollResetWindow {
+			if j%2 == 0 {
+				read(c, fmt.Sprintf("r%d-%d", i, j))
+			} else {
+				test(c, fmt.Sprintf("t%d-%d", i, j))
+			}
+		}
+	}
+	for i := range 2 * pollStatusLimit {
+		status(c, fmt.Sprintf("s%d", i))
+		for j := range nonPollResetWindow {
+			read(c, fmt.Sprintf("sr%d-%d", i, j))
+		}
+	}
+	if reason, _ := c.pollTripped(); reason != "" {
+		t.Fatalf("scattered polls tripped the breaker: %q", reason)
+	}
+
+	// A wait loop with a single read between polls is still a loop.
+	c = &callClock{}
+	for i := range pollWaitToolLimit {
+		wait(c, fmt.Sprintf("w%d", i))
+		read(c, fmt.Sprintf("r%d", i))
+	}
+	if _, kind := c.pollTripped(); kind.String() != "wait_tool" {
+		t.Fatalf("a tight wait loop with reads between didn't trip: kind %q", kind)
+	}
+
+	// inPollStreak: true right after a run of waits, false once the agent
+	// has done pollStreakRecentWindow other calls, and the counts are gone after
+	// nonPollResetWindow.
+	c = &callClock{}
+	for i := range 3 {
+		wait(c, fmt.Sprintf("w%d", i))
+	}
+	if !c.inPollStreak() {
+		t.Fatal("3 waits in a row are a polling streak")
+	}
+	for i := range pollStreakRecentWindow {
+		read(c, fmt.Sprintf("r%d", i))
+	}
+	if c.inPollStreak() {
+		t.Fatal("a streak the agent moved on from still counts as polling")
+	}
+	for i := pollStreakRecentWindow; i < nonPollResetWindow; i++ {
+		read(c, fmt.Sprintf("r%d", i))
+	}
+	if c.pollActive() {
+		t.Fatal("poll counts survived nonPollResetWindow non-poll calls")
+	}
+}
+
+// Only real progress ends a polling streak at the trip check (audit 4697.5,
+// review c10389): appending to an untracked log, touching a tracked file
+// without changing it, or refreshing the index doesn't; a commit does.
+func TestPollTripIgnoresUntrackedWritesAndIndexRefresh(t *testing.T) {
+	oldWait := pollWaitToolLimit
+	pollWaitToolLimit = 3
+	t.Cleanup(func() { pollWaitToolLimit = oldWait })
+
+	setup := func(t *testing.T) (repo string, c *jobClock, ctx context.Context, now *time.Time, calls *callClock) {
+		repo = newGitRepo(t)
+		c, ctx, now = softLimitClock(t, workdirProcSample{})
+		c.work = 0
+		calls = &callClock{}
+		c.attach(repo, true, calls)
+		calls.beginTool("p0", "Monitor", map[string]any{"description": "p0"}, "p0")
+		calls.end("p0")
+		*now = now.Add(time.Second)
+		if c.stepLiveness(nil, *now, 0, false) {
+			t.Fatalf("stopped on the first poll: %v", context.Cause(ctx))
+		}
+		return repo, c, ctx, now, calls
+	}
+	polls := func(calls *callClock, from int) {
+		for i := from; i < from+pollWaitToolLimit; i++ {
+			id := fmt.Sprintf("p%d", i)
+			calls.beginTool(id, "Monitor", map[string]any{"description": id}, id)
+			calls.end(id)
+		}
+	}
+
+	t.Run("untracked log, touch and index refresh trip", func(t *testing.T) {
+		repo, c, ctx, now, calls := setup(t)
+		for i := range 3 {
+			f, err := os.OpenFile(filepath.Join(repo, "poll.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fmt.Fprintf(f, "still waiting %d\n", i)
+			_ = f.Close()
+		}
+		later := now.Add(time.Hour)
+		if err := os.Chtimes(filepath.Join(repo, "a.txt"), later, later); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, repo, "update-index", "--refresh")
+		polls(calls, 1)
+		*now = now.Add(time.Second)
+		if !c.stepLiveness(nil, *now, 0, false) || !errors.Is(context.Cause(ctx), errPollLoop) {
+			t.Fatalf("noise passed for progress: cause %v", context.Cause(ctx))
+		}
+	})
+
+	t.Run("a commit resets", func(t *testing.T) {
+		repo, c, ctx, now, calls := setup(t)
+		if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("committed\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, repo, "commit", "-q", "-am", "progress")
+		polls(calls, 1)
+		*now = now.Add(time.Second)
+		if c.stepLiveness(nil, *now, 0, false) || ctx.Err() != nil {
+			t.Fatalf("a commit during the streak didn't reset it: %v (%s)", context.Cause(ctx), c.hungReason())
+		}
+		if calls.pollActive() {
+			t.Fatal("poll counts survived a commit")
+		}
+	})
+}
+
+// worktreeDirtyStamp runs git with the checkout's fsmonitor hook off: the
+// checkout's config is the agent's to write (audit 4706.4).
+func TestWorktreeDirtyStampSkipsFsmonitorHook(t *testing.T) {
+	repo := newGitRepo(t)
+	marker := filepath.Join(t.TempDir(), "ran")
+	gitOut(t, repo, "config", "core.fsmonitor", "touch "+marker)
+	if _, ok := worktreeDirtyStamp(repo); !ok {
+		t.Fatal("no stamp")
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("worktreeDirtyStamp ran the checkout's fsmonitor hook")
+	}
+}
+
+// conflictRepo is a repository whose branch feat conflicts with its default
+// branch in shared.go; it returns the default branch's name.
+func conflictRepo(t *testing.T, remote string) string {
+	t.Helper()
+	gitOut(t, remote, "config", "receive.denyCurrentBranch", "ignore")
+	write := func(v string) {
+		if err := os.WriteFile(filepath.Join(remote, "shared.go"), []byte("package app\nconst V = "+v+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		gitOut(t, remote, "add", "-A")
+		gitOut(t, remote, "commit", "-q", "-m", "V = "+v)
+	}
+	write("1")
+	defaultBranch := gitOut(t, remote, "symbolic-ref", "--short", "HEAD")
+	gitOut(t, remote, "checkout", "-q", "-b", "feat")
+	write("2")
+	gitOut(t, remote, "checkout", "-q", defaultBranch)
+	write("3")
+	return defaultBranch
+}
+
+// merge-tree failing for any reason but conflicts (exit 1) is no conflict,
+// whatever its output looks like (review c10388).
+func TestPreRoundConflictCheckIgnoresMergeTreeFailure(t *testing.T) {
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("no git")
+	}
+	remote := newGitRepo(t)
+	target := conflictRepo(t, remote)
+	fakeCLI(t, "git", `#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = merge-tree ]; then
+    printf '%s\0bogus.go\0' 0123456789abcdef0123456789abcdef01234567
+    exit 128
+  fi
+done
+exec `+realGit+` "$@"
+`)
+	rec := fakeCLI(t, "claude", fakeClaudeCapturePrompt)
+	p := newTestProc(t)
+	run := newRun(time.Minute)
+	o := p.execAgent(context.Background(), run, "agent", agentJob{
+		CLI: "claude", Prompt: "Fix lint.", Repo: remote,
+		Base: "feat", Branch: "feat", Target: target, Push: true, Permission: "edit_run",
+	})
+	if o.State != "done" {
+		t.Fatalf("outcome = %+v\nlog:\n%s", o, run.out.text())
+	}
+	prompt, err := os.ReadFile(filepath.Join(rec, "prompt.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(prompt) != "Fix lint." {
+		t.Errorf("a failed merge-tree made a conflict banner:\n%s", prompt)
+	}
+	if !strings.Contains(run.out.text(), "Pre-round check against "+target+" skipped") {
+		t.Errorf("log doesn't say the check was skipped:\n%s", run.out.text())
 	}
 }
