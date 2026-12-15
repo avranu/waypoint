@@ -661,15 +661,30 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		return true, err
 	}
 	// Defense-in-depth (WP-2393): never open a brand-new unreviewed pull
-	// request for a low-quota skipped/unreviewed round. If no PR is open on
-	// the branch yet, stop the ship cleanly without creating a PR.
-	if (sh.quotaSkipped || bp.QuotaUnreviewed != "") && s.openPROfBranch(ctx, bp) == 0 {
-		why := cmp(bp.QuotaUnreviewed, "pre-PR adversarial review was deferred for low Claude quota")
-		body := fmt.Sprintf("Waypoint did not open a pull request for pushed branch %s because %s.", cmp(bp.Branch, r.label()), why)
-		if sh.retroKey != "" {
-			body += fmt.Sprintf(" Follow-up task %s will resume review and ship once quota resets.", sh.retroKey)
+	// request for a low-quota skipped/unreviewed round. New deferrals stop
+	// before they get here (ship_stop); what reaches this is a row an older
+	// build skipped or released for quota. If no PR is open on the branch
+	// yet, it is deferred as a new one is: a follow-up task resumes it (filed
+	// here when it has none), and the ship stops without creating a PR
+	// (audit 4638.1, reviews c10335, c10336). A failed read of the open PR
+	// is an error, not "none": the ship is tried again.
+	if sh.quotaSkipped || bp.QuotaUnreviewed != "" {
+		open, oerr := s.openPROfBranchErr(ctx, bp)
+		if oerr != nil {
+			return true, oerr
 		}
-		return true, s.stopShipWith(ctx, r, in, body, "review deferred for low Claude quota", why)
+		if open == 0 {
+			why := cmp(bp.QuotaUnreviewed, "pre-PR adversarial review was deferred for low Claude quota")
+			key := cmp(sh.retroKey, bp.QuotaFollowup)
+			if key, err = s.deferUnreviewedShip(ctx, r, bp, in, key, why); err != nil {
+				return true, err
+			}
+			body := fmt.Sprintf("Waypoint did not open a pull request for pushed branch %s because %s.", cmp(bp.Branch, r.label()), why)
+			if key != "" {
+				body += fmt.Sprintf(" Follow-up task %s will resume review and ship once quota resets.", key)
+			}
+			return true, s.stopShipWith(ctx, r, in, body, "review deferred for low Claude quota", why)
+		}
 	}
 	in2 := OpenPRInput{
 		Project: bp.Project, Repo: bp.Repo, Head: bp.Branch, Base: base, StackedOn: stackedOn,
@@ -1164,7 +1179,7 @@ func heldOwed(ctx context.Context, q queryer, roundID int64) (string, error) {
 		WHERE w.id = ? AND w.before_pr != ''
 		  AND ((w.issue_id IS NOT NULL AND w.run_id IS NOT NULL AND r.ended_at IS NULL AND i.resolved_at IS NULL
 		        AND NOT EXISTS (SELECT 1 FROM external_links l WHERE l.issue_id = w.issue_id AND l.kind = 'pull'))
-		       OR (w.issue_id IS NULL AND w.run_id IS NULL AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0 AND coalesce(json_extract(w.before_pr, '$.ship_stop'), '') = ''
+		       OR (w.issue_id IS NULL AND w.run_id IS NULL AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0 AND coalesce(json_extract(w.before_pr, '$.quota_deferred'), 0) = 0
 		        AND NOT EXISTS (SELECT 1 FROM pull_requests pr WHERE pr.repo = json_extract(w.before_pr, '$.repo') COLLATE NOCASE
 		            AND pr.head_ref = `+roundBranchSQL("w")+` AND pr.state IN ('open', 'draft'))))`, roundID).Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1804,12 +1819,22 @@ func (s *Service) checkDidntRunErr(ctx context.Context, round int64) (string, er
 
 // openPROfBranch is the open pull request from a round's branch (0: none).
 func (s *Service) openPROfBranch(ctx context.Context, bp *beforePR) int64 {
-	var id int64
-	err := s.db.R.QueryRowContext(ctx, `SELECT id FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft') AND (head_repo = '' OR head_repo = repo COLLATE NOCASE) ORDER BY id DESC LIMIT 1`, bp.Repo, bp.Branch).Scan(&id)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	id, err := s.openPROfBranchErr(ctx, bp)
+	if err != nil {
 		s.log.WarnContext(ctx, "read the pull request open from a branch", "repo", bp.Repo, "branch", bp.Branch, "err", err)
 	}
 	return id
+}
+
+// openPROfBranchErr is openPROfBranch for a caller that must not read a
+// failed read as "none open" (0, nil: none).
+func (s *Service) openPROfBranchErr(ctx context.Context, bp *beforePR) (int64, error) {
+	var id int64
+	err := s.db.R.QueryRowContext(ctx, `SELECT id FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft') AND (head_repo = '' OR head_repo = repo COLLATE NOCASE) ORDER BY id DESC LIMIT 1`, bp.Repo, bp.Branch).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
 }
 
 // pullTaskKeys are the keys of the tasks a pull request is linked to,

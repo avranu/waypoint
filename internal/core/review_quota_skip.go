@@ -232,20 +232,38 @@ func (s *Service) resolveQuotaProjectID(ctx context.Context, projectID, issueID 
 
 // preferOffClaudeFor computes the shared Claude quota gate and off-Claude
 // routing decision for a review round (WP-2393), so planReview, auditForRound,
-// and council sibling checks never drift apart.
-func (s *Service) preferOffClaudeFor(ctx context.Context, st *stepRow, review *roundRow, b *beforePR) (claudeGate, bool, bool, error) {
-	gate := s.claudeGateFor(ctx, st)
+// and council sibling checks never drift apart. A failed read of the low-quota
+// decision is logged and counts as not low: the gate alone decides, as before
+// WP-2393, rather than abort the round's planning (audit 4638.3).
+func (s *Service) preferOffClaudeFor(ctx context.Context, st *stepRow, review *roundRow, b *beforePR) (gate claudeGate, lowQuota, preferOffClaude bool) {
+	gate = s.claudeGateFor(ctx, st)
 	lowQuota, err := s.lowQuotaSkipOn(ctx, st, review, b)
 	if err != nil {
-		return gate, false, gate.paused(), err
+		s.log.WarnContext(ctx, "review round: check low Claude quota; the quota gate alone decides", "round", review.id, "err", err)
+		lowQuota = false
 	}
-	return gate, lowQuota, gate.paused() || lowQuota, nil
+	return gate, lowQuota, gate.paused() || lowQuota
+}
+
+// roundOtherBar is the bar a round's :other audit is held to (stakes.barFor),
+// lowered to the floor under a Claude quota pause only for a round after its
+// pull request, as before WP-2393 (the pull request is open; an off-Claude
+// floor audit stands in for a Claude reviewer the pause refuses). A pre-PR
+// round keeps its bar, a high-stakes one trustedAuditBar, and defers when
+// nothing meets it (WP-2393, audit 4629.1). planReview and auditForRound both
+// read it here so what tried compares with is what the audit asks.
+func roundOtherBar(bar string, gate claudeGate, first *beforePR) string {
+	if bar != "" && gate.paused() && first == nil {
+		return reviewFloorBar
+	}
+	return bar
 }
 
 // nonGatewayModelMeetsBar reports whether a non-gateway CLI audit model meets
 // the round's quality bar (WP-2393). Gateway models enforce bar via
-// GatewayWeakest; for non-gateway CLIs at trustedAuditBar (high-stakes), only
-// models in cursorAuditChain (Grok 4.7 high/medium) are accepted so unrated
+// GatewayWeakest (gatewayMeetsBar says whether one is there to meet it); for
+// non-gateway CLIs at trustedAuditBar (high-stakes), only models in
+// cursorAuditChain (Grok 4.7 high/medium) are accepted so unrated
 // family_targets CLI models never audit a high-stakes change below its bar.
 func nonGatewayModelMeetsBar(m AgentModel, bar string) bool {
 	if m.CLI == GatewayCLI || bar == "" || bar != trustedAuditBar {
@@ -256,15 +274,141 @@ func nonGatewayModelMeetsBar(m AgentModel, bar string) bool {
 	})
 }
 
-// filterNonGatewayForBar drops non-gateway models that do not meet bar while
-// keeping gateway models (which enforce bar server-side via GatewayWeakest).
-func filterNonGatewayForBar(chain []AgentModel, bar string) []AgentModel {
-	if bar != trustedAuditBar {
-		return chain
+// gatewayBarKey is the gatewayRefused key under which a gateway audit's
+// no_model_at_bar answer parks its bar (settleAudit).
+func gatewayBarKey(bar string) string { return "bar:" + strings.ToLower(strings.TrimSpace(bar)) }
+
+// gatewayMeetsBar says whether the gateway may have a model at bar: false for
+// gatewayRefusedFor after a gateway audit held to bar was answered
+// no_model_at_bar. The gateway never runs an audit below its bar (the job's
+// GatewayWeakest), so a gateway entry counted as competent at a bar it has no
+// model for only sends the round to the same refusal before it defers
+// (review c10337).
+func (s *Service) gatewayMeetsBar(bar string) bool {
+	if bar == "" || bar == reviewFloorBar {
+		return true
 	}
+	v, ok := s.gatewayRefused.Load(gatewayBarKey(bar))
+	if !ok {
+		return true
+	}
+	if r, _ := v.(gatewayRefusedModel); s.now().Before(r.until) {
+		return false
+	}
+	s.gatewayRefused.Delete(gatewayBarKey(bar))
+	return true
+}
+
+// offClaudeRunnable is the test every off-Claude audit model is held to
+// under low or paused Claude quota (WP-2393): not Claude, meets bar
+// (nonGatewayModelMeetsBar, gatewayMeetsBar), and can run right now — a
+// gateway entry with the gateway taking tasks, the model not refused and a
+// gateway-capable runner online; any other CLI with an online runner that
+// takes its audit jobs.
+func (s *Service) offClaudeRunnable(ctx context.Context, userID int64, bar string) func(AgentModel) bool {
+	if userID == 0 {
+		return func(AgentModel) bool { return false }
+	}
+	runners, err := s.ownerRunners(ctx, userID)
+	if err != nil {
+		s.log.WarnContext(ctx, "review round: read runners for off-Claude models", "user", userID, "err", err)
+		return func(AgentModel) bool { return false }
+	}
+	hasOnlineFor := func(cli string) bool {
+		return slices.ContainsFunc(runners, func(r *Runner) bool {
+			return r.Online && runnerCanTake(r, jobNeeds{kind: JobAudit, cli: cli})
+		})
+	}
+	_, _, gwWhy := s.gatewayTasksLLM(ctx)
+	hasGW := gwWhy == "" && hasOnlineFor(GatewayCLI) && s.gatewayMeetsBar(bar)
+	return func(m AgentModel) bool {
+		if m.CLI == "" || strings.EqualFold(m.CLI, "claude") || !nonGatewayModelMeetsBar(m, bar) {
+			return false
+		}
+		if m.CLI == GatewayCLI {
+			return hasGW && s.gatewayAuditWhyFor(ctx, m.Model, "") == ""
+		}
+		return hasOnlineFor(m.CLI)
+	}
+}
+
+// offClaudeChainFrom is what an audit asked with chain may run under low or
+// paused Claude quota (WP-2393): chain's models that pass offClaudeRunnable,
+// in its order; with none, competentOffClaudeChain. auditForRound asks it for
+// the round's own audits and planReview reads it for what a :other audit
+// would ask, so the two never disagree on what was tried (reviews c10338,
+// c10340).
+func (s *Service) offClaudeChainFrom(ctx context.Context, userID, projectID int64, repo, bar string, chain []AgentModel) []AgentModel {
+	ok := s.offClaudeRunnable(ctx, userID, bar)
 	var out []AgentModel
+	seen := map[string]bool{}
+	add := func(m AgentModel) {
+		name := strings.ToLower(auditModelName(m))
+		if seen[name] || !ok(m) {
+			return
+		}
+		seen[name] = true
+		out = append(out, m)
+	}
 	for _, m := range chain {
-		if nonGatewayModelMeetsBar(m, bar) {
+		add(m)
+	}
+	if len(out) > 0 {
+		return out
+	}
+	for _, m := range s.defaultAuditChain(ctx) {
+		add(m)
+	}
+	for _, m := range s.builtInAuditChain(ctx) {
+		add(m)
+	}
+	if projectID != 0 && userID != 0 {
+		if mm, _, found := s.councilConfigFor(ctx, userID, projectID, repo); found {
+			for _, rawFam := range mm.Families {
+				fam := strings.ToLower(strings.TrimSpace(rawFam))
+				if fam == "" || fam == "claude" {
+					continue
+				}
+				if target := strings.TrimSpace(mm.FamilyTargets[fam]); target != "" {
+					if m, err := parseAuditModel(target); err == nil {
+						add(m)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// offClaudeOtherChain is what a round's :other audit asks under low or paused
+// Claude quota (WP-2393): chain's models that pass offClaudeRunnable, then
+// the other competent ones (competentOffClaudeChain), those the round's
+// audit hasn't run (ran) first. planReview's tried is whether it holds
+// anything ran doesn't, and auditForRound asks it for the :other audit, so
+// "tried" means exactly that every competent model was asked (review c10340).
+func (s *Service) offClaudeOtherChain(ctx context.Context, userID, projectID int64, repo, bar string, chain []AgentModel, ran []string) []AgentModel {
+	all := s.offClaudeChainFrom(ctx, userID, projectID, repo, bar, chain)
+	seen := map[string]bool{}
+	for _, m := range all {
+		seen[strings.ToLower(auditModelName(m))] = true
+	}
+	for _, m := range s.competentOffClaudeChain(ctx, userID, projectID, repo, bar) {
+		if name := strings.ToLower(auditModelName(m)); !seen[name] {
+			seen[name] = true
+			all = append(all, m)
+		}
+	}
+	isRan := func(m AgentModel) bool {
+		return slices.ContainsFunc(ran, func(r string) bool { return strings.EqualFold(r, auditModelName(m)) })
+	}
+	out := make([]AgentModel, 0, len(all))
+	for _, m := range all {
+		if !isRan(m) {
+			out = append(out, m)
+		}
+	}
+	for _, m := range all {
+		if isRan(m) {
 			out = append(out, m)
 		}
 	}
@@ -281,70 +425,9 @@ func filterNonGatewayForBar(chain []AgentModel, bar string) []AgentModel {
 //  3. Non-Claude explicit family_targets from the multi-model council pipeline
 //     (e.g. gateway/gemini-..., cursor/grok-..., opencode/...).
 //
-// Only models that can actually run right now (configured gateway not cooled
-// down with a gateway-capable online runner, or an online runner supporting
-// that CLI for JobAudit) and meet bar are returned.
+// Only models that pass offClaudeRunnable are returned.
 func (s *Service) competentOffClaudeChain(ctx context.Context, userID, projectID int64, repo, bar string) []AgentModel {
-	if userID == 0 {
-		return nil
-	}
-	runners, err := s.ownerRunners(ctx, userID)
-	if err != nil {
-		return nil
-	}
-	hasOnlineFor := func(cli string) bool {
-		return slices.ContainsFunc(runners, func(r *Runner) bool {
-			return r.Online && runnerCanTake(r, jobNeeds{kind: JobAudit, cli: cli})
-		})
-	}
-	_, _, gwWhy := s.gatewayTasksLLM(ctx)
-	hasGW := gwWhy == "" && hasOnlineFor(GatewayCLI)
-
-	var candidates []AgentModel
-	seen := map[string]bool{}
-	add := func(m AgentModel) {
-		if m.CLI == "" || strings.EqualFold(m.CLI, "claude") {
-			return
-		}
-		if !nonGatewayModelMeetsBar(m, bar) {
-			return
-		}
-		name := strings.ToLower(auditModelName(m))
-		if seen[name] {
-			return
-		}
-		if m.CLI == GatewayCLI {
-			if !hasGW || s.gatewayAuditWhyFor(ctx, m.Model, "") != "" {
-				return
-			}
-		} else if !hasOnlineFor(m.CLI) {
-			return
-		}
-		seen[name] = true
-		candidates = append(candidates, m)
-	}
-	for _, m := range withoutClaudeModels(s.defaultAuditChain(ctx)) {
-		add(m)
-	}
-	for _, m := range withoutClaudeModels(s.builtInAuditChain(ctx)) {
-		add(m)
-	}
-	if projectID != 0 {
-		if mm, _, ok := s.councilConfigFor(ctx, userID, projectID, repo); ok {
-			for _, rawFam := range mm.Families {
-				fam := strings.ToLower(strings.TrimSpace(rawFam))
-				if fam == "" || fam == "claude" {
-					continue
-				}
-				if target := strings.TrimSpace(mm.FamilyTargets[fam]); target != "" {
-					if m, err := parseAuditModel(target); err == nil {
-						add(m)
-					}
-				}
-			}
-		}
-	}
-	return candidates
+	return s.offClaudeChainFrom(ctx, userID, projectID, repo, bar, nil)
 }
 
 // maybeQuotaSkipReview checks (with zero tokens) whether a review round that
@@ -368,6 +451,9 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 	dec, meter, err := s.roundQuotaDecision(ctx, st.userID, st.projectID)
 	if err != nil || !dec.Low {
 		return reviewPlan{}, false, err
+	}
+	if meter == nil {
+		meter = &AutopilotMeter{}
 	}
 	// The skip stands in for the Claude review a round turns to when no other
 	// competent model can do it. A round the person set to review itself never
@@ -482,6 +568,10 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 			if retroID, retroKey, err = s.createIssueIn(ctx, t, writer, in); err != nil {
 				return fmt.Errorf("file retrospective review task: %w", err)
 			}
+		} else if err := s.refreshQuotaFollowupHold(ctx, t, writer, retroKey, in.Hold, false); err != nil {
+			// A reused retro task is held until this quota resets too, or
+			// it could be taken while quota is still low (review c10295).
+			return fmt.Errorf("refresh retrospective task hold: %w", err)
 		}
 		if review.key != "" {
 			if err := s.relateRetroTask(ctx, t, writer, retroKey, review.key); err != nil {
@@ -553,6 +643,55 @@ func (s *Service) maybeQuotaSkipReviewAfter(ctx context.Context, st *stepRow, re
 // pending.
 var errRoundSettled = errors.New("review round is no longer pending")
 
+// deferredHeadPR is the pull request open from bp's branch (nil: none). A
+// failed read is an error, not "none": the deferral couldn't tell whether an
+// armed pull request on the deferred head must be disarmed, so the round stays
+// pending for the next look (review c10296).
+func (s *Service) deferredHeadPR(ctx context.Context, bp *beforePR) (*PullRequest, error) {
+	id, err := s.openPROfBranchErr(ctx, bp)
+	if err != nil || id == 0 {
+		return nil, err
+	}
+	pr, err := s.prByID(ctx, s.db.R, id)
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil
+	}
+	return pr, err
+}
+
+// stopDeferredRoundSteps stops every live autopilot step carrying roundID,
+// whichever session it is in: a deferred round is over, and advanceStep
+// doesn't ship it, so a step left live would only be picked up again
+// (audit 4638.5). The round's own session needn't be known.
+func (s *Service) stopDeferredRoundSteps(ctx context.Context, t *tx, roundID int64, detail string) error {
+	rows, err := t.QueryContext(ctx, `SELECT DISTINCT session_id FROM autopilot_steps WHERE review_id = ? AND state IN (?, ?, ?)`,
+		roundID, StepDue, StepWaiting, StepStarting)
+	if err != nil {
+		return err
+	}
+	var sessions []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		sessions = append(sessions, id)
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range sessions {
+		if err := s.stopStep(ctx, t, id, "working", detail); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // quotaFollowupShipRecordLine is the placeholder line in quotaFollowupTaskInput
 // when roundID is not yet created (deferSessionOnlyForQuota replaces it once
 // the new review round is inserted in the transaction).
@@ -576,7 +715,8 @@ func (s *Service) carryDeferredBeforePR(ctx context.Context, bp *beforePR, exist
 		FROM work_log w
 		WHERE w.kind = 'review' AND w.state = ?
 			AND w.before_pr != '' AND json_valid(w.before_pr)
-			AND coalesce(json_extract(w.before_pr, '$.quota_followup'), '') != ''
+			AND (coalesce(json_extract(w.before_pr, '$.quota_deferred'), 0) != 0
+				OR coalesce(json_extract(w.before_pr, '$.quota_followup'), '') != '')
 			AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(?)
 			AND coalesce(json_extract(w.before_pr, '$.branch'), '') = ?
 			AND NOT EXISTS (SELECT 1 FROM pull_requests p
@@ -626,7 +766,7 @@ func (s *Service) quotaDeferredRound(ctx context.Context, roundID int64) (bool, 
 	if roundID == 0 {
 		return false, nil
 	}
-	if bp := roundBeforePR(ctx, s.db.R, roundID); bp != nil && (bp.QuotaFollowup != "" || bp.ShipStop != "") {
+	if bp := roundBeforePR(ctx, s.db.R, roundID); bp != nil && (bp.QuotaDeferred || bp.QuotaFollowup != "") {
 		return true, nil
 	}
 	var deferred bool
@@ -781,13 +921,27 @@ func (s *Service) refreshQuotaFollowupHold(ctx context.Context, t *tx, writer *A
 		return nil
 	}
 	if reopenToTodo && iss.Status.Category == CatInProgress {
+		// Through setStatus, as any status change: its status event (and so
+		// the task's history, feeds and webhooks) records the move back
+		// (audit 4638.4).
 		var todoID int64
-		if err := t.QueryRowContext(ctx, `SELECT id FROM statuses WHERE project_id = ? AND category = ? ORDER BY position, id LIMIT 1`, iss.ProjectID, CatTodo).Scan(&todoID); err == nil && todoID != 0 {
-			if _, err := t.ExecContext(ctx, `UPDATE issues SET status_id = ?, updated_at = ? WHERE id = ?`, todoID, s.nowMS(), iss.ID); err != nil {
+		if err := t.QueryRowContext(ctx, `SELECT id FROM statuses WHERE project_id = ? AND category = ? ORDER BY position, id LIMIT 1`, iss.ProjectID, CatTodo).Scan(&todoID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if todoID != 0 {
+			todo, err := s.statusByID(ctx, t, todoID)
+			if err != nil {
 				return err
 			}
-		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
+			var sets []string
+			var args []any
+			if err := s.setStatus(ctx, t, iss, todo, &sets, &args); err != nil {
+				return err
+			}
+			sets, args = append(sets, "updated_at = ?"), append(args, s.nowMS(), iss.ID)
+			if _, err := t.ExecContext(ctx, `UPDATE issues SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...); err != nil {
+				return err
+			}
 		}
 	}
 	if hold == nil || strings.TrimSpace(hold.Until) == "" {
@@ -992,17 +1146,17 @@ func (s *Service) quotaFollowupTaskInput(ctx context.Context, projectID, userID 
 // session and the user are notified clearly with the pushed branch and follow-up
 // task key.
 func (s *Service) deferPrePRRoundForQuota(ctx context.Context, st *stepRow, review *roundRow, rv *CodeAudit, first *beforePR, projectID int64, repo, branch, headSHA, stakesTier, trigger, openllmsErr, pool string, dec quota.ExhaustionDecision, meter *AutopilotMeter, auditID int64, undecided int, now int64) (reviewPlan, bool, error) {
-	var openPR *PullRequest
-	if openPRID := s.openPROfBranch(ctx, first); openPRID != 0 {
-		if p, perr := s.prByID(ctx, s.db.R, openPRID); perr == nil {
-			openPR = p
-		}
+	if meter == nil {
+		meter = &AutopilotMeter{}
+	}
+	openPR, err := s.deferredHeadPR(ctx, first)
+	if err != nil {
+		return reviewPlan{}, false, err
 	}
 	dedupeKey := quota.FollowupDedupeKey(review.key, repo, branch, headSHA)
 	poolText := quotaPoolPhrase(pool)
 	var writer *Actor
 	var in IssueInput
-	var err error
 	if projectID != 0 {
 		writer, in, err = s.quotaFollowupTaskInput(ctx, projectID, st.userID, review, first, repo, branch, headSHA, openPR, stakesTier, trigger, pool, dec, meter, dedupeKey, auditID, undecided)
 	} else {
@@ -1088,7 +1242,7 @@ func (s *Service) deferPrePRRoundForQuota(ctx context.Context, st *stepRow, revi
 				found = 0, fixed = 0, rejected = 0, items = '[]',
 				read_state = ?, read_by = ?, read_at = ?, updated_at = ?,
 				before_pr = CASE WHEN before_pr != '' AND json_valid(before_pr)
-					THEN json_set(before_pr, '$.ship_stop', ?, '$.quota_followup', ?)
+					THEN json_set(before_pr, '$.ship_stop', ?, '$.quota_followup', ?, '$.quota_deferred', json('true'))
 					ELSE before_pr END
 			WHERE id = ? AND state = 'pending'`,
 			noteText, RoundSkipped, reason, quotaDeferredRoundBody(trigger, openllmsErr, pool, dec, branch, followupKey),
@@ -1115,14 +1269,12 @@ func (s *Service) deferPrePRRoundForQuota(ctx context.Context, st *stepRow, revi
 			nullInt(resetMS), now); err != nil {
 			return err
 		}
-		if sessionID != 0 {
-			stepWhy := fmt.Sprintf("deferred until %s resets", poolText)
-			if followupKey != "" {
-				stepWhy += "; follow-up " + followupKey
-			}
-			if err := s.stopRoundStep(ctx, t, sessionID, review.id, stepWhy); err != nil {
-				return err
-			}
+		stepWhy := fmt.Sprintf("deferred until %s resets", poolText)
+		if followupKey != "" {
+			stepWhy += "; follow-up " + followupKey
+		}
+		if err := s.stopDeferredRoundSteps(ctx, t, review.id, stepWhy); err != nil {
+			return err
 		}
 		if review.issueID != 0 {
 			var open int
@@ -1220,6 +1372,108 @@ func (s *Service) deferPrePRRoundForQuota(ctx context.Context, st *stepRow, revi
 	return reviewPlan{done: true}, true, nil
 }
 
+// deferUnreviewedShip marks a round shipOpen won't open for quota (one an
+// older build skipped or released unreviewed for quota) as deferred, and
+// files or reuses its follow-up task when it has none (key ""), as
+// deferPrePRRoundForQuota does for a new deferral: held until Claude quota
+// resets, linked via follows, with a review_quota_events row as its
+// provenance so a later deferral of the same head finds it. It returns the
+// follow-up's key ("": no project or owner to file one in). An error leaves
+// the round as it was, and the ship is tried again.
+func (s *Service) deferUnreviewedShip(ctx context.Context, r *roundRow, bp *beforePR, in shipRoundIn, key, why string) (string, error) {
+	userID := in.userID
+	if in.user != nil {
+		userID = in.user.ID
+	}
+	if userID == 0 && r.sessionID.Int64 != 0 {
+		if err := s.db.R.QueryRowContext(ctx, `SELECT user_id FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&userID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+	}
+	projectID := s.resolveQuotaProjectID(ctx, r.projectID, r.issueID, bp.Repo)
+	mark := func(t *tx, followup string) error {
+		_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.quota_deferred', json('true'), '$.quota_followup', ?)
+			WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, followup, r.id)
+		return err
+	}
+	if key != "" || projectID == 0 || userID == 0 {
+		return key, s.write(ctx, SystemActor(), func(t *tx) error { return mark(t, key) })
+	}
+	dec, meter, err := s.roundQuotaDecision(ctx, userID, projectID)
+	if err != nil {
+		return "", err
+	}
+	if meter == nil {
+		meter = &AutopilotMeter{}
+	}
+	if !dec.Low {
+		dec.Reason = why
+	}
+	var auditID int64
+	var undecided int
+	if aid, aerr := s.effectiveRoundAuditID(ctx, s.db.R, r.id); aerr != nil {
+		return "", aerr
+	} else if aid != 0 {
+		auditID = aid
+		if todo, terr := s.findingsToDo(ctx, aid, false); terr == nil {
+			undecided = len(todo)
+		}
+	}
+	stakesTier := s.storedRoundTier(ctx, r.id)
+	dedupeKey := quota.FollowupDedupeKey(r.key, bp.Repo, bp.Branch, bp.HeadSHA)
+	writer, issueIn, err := s.quotaFollowupTaskInput(ctx, projectID, userID, r, bp, bp.Repo, bp.Branch, bp.HeadSHA, nil, stakesTier, QuotaTriggerSessionHeld, QuotaPoolClaude, dec, meter, dedupeKey, auditID, undecided)
+	if err != nil {
+		return "", err
+	}
+	var resetMS *int64
+	if !dec.ResetAt.IsZero() {
+		ms := dec.ResetAt.UnixMilli()
+		resetMS = &ms
+	}
+	now := s.nowMS()
+	err = s.write(ctx, writer, func(t *tx) error {
+		id, k, err := s.findOpenQuotaFollowup(ctx, t, projectID, r.id, r.issueID, bp.Repo, bp.Branch, bp.HeadSHA, dedupeKey)
+		if err != nil {
+			return fmt.Errorf("check existing follow-up task: %w", err)
+		}
+		if id == 0 {
+			if id, k, err = s.createIssueIn(ctx, t, writer, issueIn); err != nil {
+				return fmt.Errorf("file quota follow-up task: %w", err)
+			}
+		} else if err := s.refreshQuotaFollowupHold(ctx, t, writer, k, issueIn.Hold, false); err != nil {
+			return fmt.Errorf("refresh follow-up hold: %w", err)
+		}
+		if r.key != "" && !strings.EqualFold(k, r.key) {
+			if err := s.relateRetroTask(ctx, t, writer, k, r.key); err != nil {
+				return err
+			}
+		}
+		if _, err := t.ExecContext(ctx, `INSERT INTO review_quota_events(
+				project_id, issue_id, round_id, pr_id, retro_issue_id, session_id, user_id,
+				repo, branch, head_sha, stakes_tier, strategy, trigger_source, reason, openllms_error,
+				quota_window, five_hour_pct, five_hour_resets, week_pct, week_even_pct, week_resets,
+				reset_at, created_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(round_id, strategy) WHERE round_id IS NOT NULL
+				DO UPDATE SET retro_issue_id = coalesce(review_quota_events.retro_issue_id, excluded.retro_issue_id)`,
+			nullZero(projectID), nullZero(r.issueID), r.id, nil, id,
+			nullZero(r.sessionID.Int64), userID,
+			bp.Repo, bp.Branch, bp.HeadSHA, stakesTier, QuotaStrategySkipped, QuotaTriggerSessionHeld, dec.Reason, "",
+			dec.Window, nullFloatPtr(meter.FiveHour), nullTimePtrMS(meter.FiveResetsAt),
+			nullFloatPtr(meter.WeekPercent), nullFloatPtr(meter.WeekEven), nullTimePtrMS(meter.WeekResetsAt),
+			nullInt(resetMS), now); err != nil {
+			return err
+		}
+		key = k
+		return mark(t, k)
+	})
+	if err != nil {
+		return "", err
+	}
+	s.log.Info("review round: deferred an older build's quota-unreviewed ship with a follow-up task", "round", r.id, "task", r.label(), "followup", key)
+	return key, nil
+}
+
 // deferQuotaHeldRound defers a pending pre-PR round whose session cannot be
 // reached due to a long quota pause (>maxReviewQuotaWait) instead of releasing
 // it to open an unreviewed unarmed PR (WP-2393). It keeps the branch pushed,
@@ -1284,11 +1538,12 @@ func (s *Service) deferSessionOnlyForQuota(ctx context.Context, actor *Actor, g 
 		Reason:  why,
 		ResetAt: until,
 	}
-	var openPR *PullRequest
-	if openPRID := s.openPROfBranch(ctx, &bp); openPRID != 0 {
-		if p, perr := s.prByID(ctx, s.db.R, openPRID); perr == nil {
-			openPR = p
-		}
+	if meter == nil {
+		meter = &AutopilotMeter{}
+	}
+	openPR, err := s.deferredHeadPR(ctx, &bp)
+	if err != nil {
+		return "", err
 	}
 	dedupeKey := quota.FollowupDedupeKey(g.key, bp.Repo, bp.Branch, bp.HeadSHA)
 	stubRound := &roundRow{issueID: g.issueID, key: g.key, branch: bp.Branch}
@@ -1368,6 +1623,7 @@ func (s *Service) deferSessionOnlyForQuota(ctx context.Context, actor *Actor, g 
 		stopMsg = quotaDeferredShipStop(bp.Branch, bp.HeadSHA, followupKey, pool, dec, openPR, s.now())
 		bp.ShipStop = stopMsg
 		bp.QuotaFollowup = followupKey
+		bp.QuotaDeferred = true
 		raw, _ := json.Marshal(bp)
 		safeBranch := "the branch"
 		if bp.Branch != "" && allPlain([]string{bp.Branch}) {

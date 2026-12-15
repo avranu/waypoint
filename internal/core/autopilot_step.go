@@ -1722,7 +1722,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		}
 		early = plan
 		if plan != nil && plan.done {
-			if bp := roundBeforePR(ctx, s.db.R, st.reviewID.Int64); bp != nil && bp.ShipStop != "" {
+			if bp := roundBeforePR(ctx, s.db.R, st.reviewID.Int64); bp != nil && bp.QuotaDeferred {
 				return nil
 			}
 			pending, early = nil, nil
@@ -1975,7 +1975,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			default:
 				s.dropReviewCompact(ctx, user, review.id)
 				s.unwarmReview(ctx, x.ID)
-				if bp := roundBeforePR(ctx, s.db.R, review.id); bp != nil && bp.ShipStop != "" {
+				if bp := roundBeforePR(ctx, s.db.R, review.id); bp != nil && bp.QuotaDeferred {
 					return nil
 				}
 			}
@@ -3266,7 +3266,7 @@ func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRo
 	if now-since <= heldScreenWait.Milliseconds() {
 		return false, nil
 	}
-	limited := ""
+	limited, shortHeld, shortKey := "", "", ""
 	var limitedSession *AgentSession
 	var limitedMeter *AutopilotMeter
 	var limitedUntil time.Time
@@ -3288,11 +3288,20 @@ func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRo
 				longQuota := hold.long(s.now())
 				if !longQuota && now-since <= (heldScreenWait+roundLimitWait).Milliseconds() {
 					s.tellOnce(ctx, st, key, "A review is waiting on a usage limit",
-						fmt.Sprintf("%s's adversarial review has waited more than %d hours on a limit: %s. Waypoint holds the review rather than open the pull request around it, and goes on once the limit lifts, or defers with a follow-up task after %d more hours.",
+						fmt.Sprintf("%s's adversarial review has waited more than %d hours on a limit: %s. Waypoint holds the review rather than open the pull request around it, and goes on once the limit lifts; after %d more hours it opens the pull request without it, or, while Claude quota is low, defers it with a follow-up task.",
 							s.projectKeyOf(ctx, st.projectID), int(heldScreenWait.Hours()), why, int(roundLimitWait.Hours())))
 					return false, nil
 				}
-				limited, limitedSession, limitedMeter, limitedUntil = hold.why, sx, m, hold.until
+				if longQuota {
+					limited, limitedSession, limitedMeter, limitedUntil = hold.why, sx, m, hold.until
+				} else {
+					// A short hold past roundLimitWait isn't quota keeping the
+					// review from running: the session stayed busy across
+					// brief pauses. It fails the round as a busy session's
+					// does, unless Claude quota is low (below), which defers
+					// (audit 4638.2).
+					shortHeld, shortKey = why, key
+				}
 			}
 		}
 		if limited == "" && pool == QuotaPoolClaude {
@@ -3350,6 +3359,11 @@ func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRo
 	reason := fmt.Sprintf("the session wasn't free to take it for %d hours (it kept working, or its person did)", int(heldScreenWait.Hours()))
 	if st.reason == WaitScreen && st.detail != "" {
 		reason = fmt.Sprintf("the session stayed busy for %d hours, so it couldn't be started: %s", int(heldScreenWait.Hours()), st.detail)
+	}
+	if shortHeld != "" {
+		reason = fmt.Sprintf("a usage limit held it: %s", shortHeld)
+		s.tellOnce(ctx, st, shortKey, "A review gave up waiting on a usage limit",
+			fmt.Sprintf("%s's adversarial review isn't waiting on this limit any longer: %s. Waypoint opens the pull request without it.", s.projectKeyOf(ctx, st.projectID), shortHeld))
 	}
 	if aid, err := s.effectiveRoundAuditID(ctx, s.db.R, review.id); err != nil {
 		s.log.WarnContext(ctx, "read a round's effective audit on deadline", "round", review.id, "err", err)

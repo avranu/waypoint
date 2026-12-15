@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -179,8 +180,10 @@ func TestAutopilotOwnedSessionLongQuotaPauseReleasesAndCarriesFindings(t *testin
 	if !strings.Contains(fu.Description, "wp-auto-weekmax") || !strings.Contains(fu.Description, fmt.Sprintf("#%d", ra.id)) {
 		t.Fatalf("follow-up task description missing pushed branch or completed audit #%d: %q", ra.id, fu.Description)
 	}
-	if fu.Hold == nil || fu.Hold.Until == nil {
-		t.Fatalf("follow-up task %s not held until quota reset: %+v", followupKey, fu.Hold)
+	// Held until the weekly limit clears (its ramp crossing, at most the
+	// reset 3 days out), not briefly (review c10346).
+	if fu.Hold == nil || fu.Hold.Until == nil || fu.Hold.Until.Before(now.Add(24*time.Hour)) || fu.Hold.Until.After(now.Add(3*24*time.Hour)) {
+		t.Fatalf("follow-up task %s hold = %+v, want held until the weekly limit clears (between %v and %v)", followupKey, fu.Hold, now.Add(24*time.Hour), now.Add(3*24*time.Hour))
 	}
 }
 
@@ -434,6 +437,20 @@ func TestSessionOnlyReviewSkipsImmediatelyOnLongQuotaPause(t *testing.T) {
 	}
 	if created, _, _, _ := g.snapshot(); len(created) != 0 {
 		t.Fatalf("opened %d unreviewed pull requests, want 0", len(created))
+	}
+	// The held round's review actually goes to an off-Claude model: the step
+	// starts an audit for it with no Claude model, rather than waiting on the
+	// blocked session (review c10344).
+	a.stopWith("Waiting for review.")
+	roundID := a.step().reviewID.Int64
+	a.tick(61 * time.Second)
+	if ra, au := a.roundAuditRow(roundID); ra.id == 0 || au == nil {
+		t.Fatalf("no off-Claude audit started for session-only round %d under a long quota pause: ra=%+v step=%+v", roundID, ra, a.step())
+	} else if slices.ContainsFunc(au.Models, func(m string) bool { return strings.HasPrefix(m, "claude/") }) {
+		t.Fatalf("session-only round %d audit models = %v, want no Claude model", roundID, au.Models)
+	}
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("opened %d unreviewed pull requests after routing, want 0", len(created))
 	}
 
 	// Once quota drops back under the limit, a subsequent ship on a new branch

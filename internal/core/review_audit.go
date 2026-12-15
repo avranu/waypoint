@@ -297,10 +297,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 	if rv, err = s.withdrawIdleReviewer(ctx, st, review, first, rv); err != nil {
 		return reviewPlan{}, err
 	}
-	gate, lowQuota, preferOffClaude, err := s.preferOffClaudeFor(ctx, st, review, first)
-	if err != nil {
-		return reviewPlan{}, err
-	}
+	gate, lowQuota, preferOffClaude := s.preferOffClaudeFor(ctx, st, review, first)
 	if ra.id == 0 && ra.note == "" && rv == nil && lim.reviewModel() == ReviewModelSession {
 		if !s.sessionBlockedForOwnReview(ctx, st, review, first, lowQuota) {
 			if _, err := s.writeRows(ctx, `UPDATE work_log SET audit_note = ?, updated_at = ? WHERE id = ? AND audit_note = ''`,
@@ -486,17 +483,16 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 	if err != nil {
 		return reviewPlan{}, err
 	}
-	otherBar := stakes.barFor(reviewOtherAuditKey)
-	if otherBar != "" && gate.paused() && first == nil {
-		otherBar = reviewFloorBar
-	}
+	otherBar := roundOtherBar(stakes.barFor(reviewOtherAuditKey), gate, first)
 	// otherChain is what a :other audit would run (auditForRound: the audits'
-	// own models through the gate, or competentOffClaudeChain at otherBar under
-	// low/paused Claude quota), so tried compares with what it would ask, not
-	// with Claude models the gate keeps it from.
+	// own models through the gate, or under low/paused Claude quota the same
+	// offClaudeChainFrom at otherBar), so tried compares with what it would
+	// ask, not with Claude models the gate keeps it from. Under low quota an
+	// empty otherChain leaves nothing off Claude to try: swapOther would be
+	// refused, so the round goes to its fallback either way (review c10340).
 	var otherChain []AgentModel
 	if preferOffClaude {
-		otherChain = s.competentOffClaudeChain(ctx, st.userID, st.projectID, a.Repo, otherBar)
+		otherChain = s.offClaudeOtherChain(ctx, st.userID, st.projectID, a.Repo, otherBar, s.defaultAuditChain(ctx), a.Models)
 	} else {
 		otherChain, _ = gate.chain(s.defaultAuditChain(ctx))
 	}
@@ -1782,13 +1778,10 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	if err != nil {
 		return 0, err
 	}
-	gate, _, preferOffClaude, err := s.preferOffClaudeFor(ctx, st, review, b)
-	if err != nil {
-		return 0, err
-	}
+	gate, _, preferOffClaude := s.preferOffClaudeFor(ctx, st, review, b)
 	bar := stakes.barFor(key)
-	if key == reviewOtherAuditKey && bar != "" && gate.paused() && b == nil {
-		bar = reviewFloorBar
+	if key == reviewOtherAuditKey {
+		bar = roundOtherBar(bar, gate, b)
 	}
 	if key != reviewerAuditKey {
 		s.log.Info("review round: its audit's stakes", "round", review.id, "stakes", cmp(stakes.tier, StakesUnknown), "rule", StakesRule,
@@ -1834,19 +1827,19 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 		}
 	}
 	// Under low or paused Claude quota, non-reviewer, non-named audits (primary
-	// and :other) strip Claude models and fall back to competentOffClaudeChain
+	// and :other) run only off-Claude models that meet the bar and can run now
+	// (offClaudeChainFrom: the chain's own first, else competentOffClaudeChain)
 	// so another competent non-Claude model is always tried before giving up
 	// (WP-2393). An explicitly named Claude reviewer still obeys gate.chain
 	// (kept under soft reserve ceiling with autopilot off, bypassed under hard
 	// pause above).
 	filterOffClaude := func(repo string) error {
 		if key != reviewerAuditKey && (key != reviewAuditKey || !isNamed) && preferOffClaude {
-			offChain := withoutClaudeModels(in.chain)
-			if bar == trustedAuditBar {
-				offChain = filterNonGatewayForBar(offChain, bar)
-			}
-			if len(offChain) == 0 {
-				offChain = s.competentOffClaudeChain(ctx, st.userID, st.projectID, repo, bar)
+			var offChain []AgentModel
+			if key == reviewOtherAuditKey {
+				offChain = s.offClaudeOtherChain(ctx, st.userID, st.projectID, repo, bar, in.chain, s.roundAuditModels(ctx, review.id))
+			} else {
+				offChain = s.offClaudeChainFrom(ctx, st.userID, st.projectID, repo, bar, in.chain)
 			}
 			if len(offChain) == 0 {
 				if gate.hard {
@@ -1890,6 +1883,20 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	}
 	in.PRID = pr.ID
 	return s.requestRoundAudit(ctx, review, in)
+}
+
+// roundAuditModels is the models the round's current audit has asked (nil:
+// none, or unreadable, which only orders an off-Claude :other chain).
+func (s *Service) roundAuditModels(ctx context.Context, roundID int64) []string {
+	ra, err := s.roundAuditOf(ctx, roundID)
+	if err != nil || ra.id == 0 {
+		return nil
+	}
+	a, err := s.auditRow(ctx, ra.id)
+	if err != nil || a == nil {
+		return nil
+	}
+	return a.Models
 }
 
 // roundAsks is what a review round's audit asks beyond any audit of the

@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -376,10 +377,35 @@ func TestLowClaudeQuotaNoCompetentModelPushesAndFilesIdempotentFollowup(t *testi
 		t.Fatalf("second ship under low quota = %+v, %v; want held, no PR", res2, err)
 	}
 	a.stopWith("Retrying ship.")
+	roundID2 := a.step().reviewID.Int64
+	if roundID2 == 0 || roundID2 == roundID {
+		t.Fatalf("second ship carried round %d, want a new round after deferred round %d", roundID2, roundID)
+	}
 	a.tick(61 * time.Second)
+	// The repeat ship re-evaluates: its own off-Claude audit starts for the new round.
+	var audit2 int64
+	if err := a.s.db.R.QueryRow(`SELECT coalesce(audit_id, 0) FROM work_log WHERE id = ?`, roundID2).Scan(&audit2); err != nil {
+		t.Fatal(err)
+	}
+	if audit2 == 0 {
+		t.Fatalf("second round %d started no audit, want a fresh off-Claude audit before re-deferring", roundID2)
+	}
+	if au2, err := a.s.auditRow(a.ctx, audit2); err != nil {
+		t.Fatal(err)
+	} else if slices.ContainsFunc(au2.Models, func(m string) bool { return strings.HasPrefix(m, "claude/") }) {
+		t.Fatalf("second round's audit #%d models = %v, want no Claude model under low quota", audit2, au2.Models)
+	}
 	a.endAudit(box, "failed")
 	a.tick(time.Second)
 	a.s.Wait()
+	bp2 := roundBeforePR(a.ctx, a.s.db.R, roundID2)
+	if bp2 == nil || !bp2.QuotaDeferred || bp2.ShipStop == "" || bp2.QuotaFollowup != followupKey {
+		t.Fatalf("second round before_pr = %+v, want re-deferred with the same follow-up %s", bp2, followupKey)
+	}
+	var state2 string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID2).Scan(&state2); err != nil || state2 != RoundSkipped {
+		t.Fatalf("second round state = %q (err=%v), want %q", state2, err, RoundSkipped)
+	}
 
 	var followupCount int
 	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM issues WHERE project_id = ? AND id != ?`, a.p.ID, task.ID).Scan(&followupCount); err != nil {
@@ -559,21 +585,29 @@ func TestSessionOnlyQuotaPauseTriesOffClaudeThenDefersWithoutPR(t *testing.T) {
 func TestLocalAuditFallbackBlockedUnderLowClaudeQuota(t *testing.T) {
 	a, _ := auditAPEnv(t)
 	now := a.clockNow()
+	chain := a.s.defaultAuditChain(a.ctx)
+	fixture := func() *CodeAudit {
+		return &CodeAudit{
+			ID:          1,
+			projectID:   a.p.ID,
+			ownerID:     a.admin.User.ID,
+			Repo:        "acme/app",
+			Purpose:     AuditReview,
+			chain:       chain,
+			Models:      auditModelNames(chain),
+			authorModel: "gemini-4-neon",
+		}
+	}
+	// Control: the same fixture may fall back while Claude quota is fine, so
+	// the refusal below is the quota gate's, not the fixture's (review c10342).
+	repo := &stepRepo{Forge: &Forge{BaseURL: "https://git.example"}, Repo: "acme/app"}
+	if !a.s.localAuditFallbackAllowed(a.ctx, fixture(), repo, true) {
+		t.Fatalf("localAuditFallbackAllowed = false with no Claude quota pressure, want true (control)")
+	}
 	a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
 		a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "five_hour", 87.0, now.Add(2*time.Hour).UnixMilli(), "box")
 
-	chain := a.s.defaultAuditChain(a.ctx)
-	au := &CodeAudit{
-		ID:          1,
-		projectID:   a.p.ID,
-		ownerID:     a.admin.User.ID,
-		Repo:        "acme/app",
-		Purpose:     AuditReview,
-		chain:       chain,
-		Models:      auditModelNames(chain),
-		authorModel: "gemini-4-neon",
-	}
-	if a.s.localAuditFallbackAllowed(a.ctx, au, nil, true) {
+	if a.s.localAuditFallbackAllowed(a.ctx, fixture(), repo, true) {
 		t.Fatalf("localAuditFallbackAllowed = true under 87%% five_hour Claude quota, want false")
 	}
 }
@@ -675,6 +709,83 @@ func TestLowClaudeQuotaSelfFollowupReDeferredWithoutSelfRelationOrClaudeFallback
 	}
 	if iss.Hold == nil || iss.Hold.Until == nil || !iss.Hold.Until.After(later) {
 		t.Fatalf("follow-up %s hold = %+v, want refreshed hold after %s", followupKey, iss.Hold, later)
+	}
+	// The move back to To Do is a status change like any other: its event is
+	// recorded, so history, feeds and webhooks see it (audit 4638.4).
+	var moved int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM events WHERE kind = ? AND issue_id = ?
+		AND json_extract(data, '$.old_category') = ? AND json_extract(data, '$.new_category') = ?`,
+		EvIssueStatus, followupID, CatInProgress, CatTodo).Scan(&moved); err != nil {
+		t.Fatal(err)
+	}
+	if moved != 1 {
+		t.Fatalf("status events moving %s from in progress to to do = %d, want 1", followupKey, moved)
+	}
+}
+
+// TestOverdueRoundOnShortHoldFailsInsteadOfDeferring: a pre-PR round past
+// heldScreenWait+roundLimitWait whose session a short (runaway) usage pause
+// holds, while Claude quota isn't low, fails as a busy session's round does
+// (its pull request then opens unarmed); it isn't deferred with a follow-up
+// task, which is for quota that keeps the review from running (audit 4638.2).
+func TestOverdueRoundOnShortHoldFailsInsteadOfDeferring(t *testing.T) {
+	a, _, _ := heldEnv(t)
+	a.stopWith("Waiting for the review.")
+	roundID := a.step().reviewID.Int64
+	a.setClock(a.clockNow().Add(heldScreenWait + roundLimitWait + time.Hour))
+	hour := a.clockNow().UnixMilli() - a.clockNow().UnixMilli()%3_600_000
+	for i := range int64(4) {
+		a.exec2(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, hour+i*3_600_000, "box", "s", "", "claude-opus-5-5", 5_000_000)
+	}
+	review, err := roundByID(a.ctx, a.s.db.R, roundID)
+	if err != nil || review == nil || review.state != RoundPending {
+		t.Fatalf("round %d = %+v, %v; want pending", roundID, review, err)
+	}
+	overdue, err := a.s.roundOverdue(a.ctx, a.step(), review, a.s.nowMS())
+	if err != nil || !overdue {
+		t.Fatalf("roundOverdue = %v, %v; want overdue", overdue, err)
+	}
+	var state, reason string
+	if err := a.s.db.R.QueryRow(`SELECT state, reason FROM work_log WHERE id = ?`, roundID).Scan(&state, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if state != RoundFailed || !strings.Contains(reason, "a usage limit held it") {
+		t.Fatalf("round = (%q, %q), want failed on the short usage limit", state, reason)
+	}
+	if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); bp == nil || bp.QuotaDeferred || bp.ShipStop != "" || bp.QuotaFollowup != "" {
+		t.Fatalf("before_pr = %+v, want no deferral", bp)
+	}
+	var events int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE round_id = ?`, roundID).Scan(&events); err != nil || events != 0 {
+		t.Fatalf("quota events for round %d = %d (err=%v), want 0", roundID, events, err)
+	}
+}
+
+// TestGatewayNoModelAtBarParksGatewayAtThatBar: once a gateway audit held to
+// a bar is answered no_model_at_bar, low-quota routing stops counting the
+// gateway as a competent model at that bar (only) until the refusal lapses,
+// so a round isn't sent back to the same refusal before it defers (review
+// c10337).
+func TestGatewayNoModelAtBarParksGatewayAtThatBar(t *testing.T) {
+	a, _ := auditAPEnv(t)
+	hasGW := func(bar string) bool {
+		return slices.ContainsFunc(a.s.competentOffClaudeChain(a.ctx, a.admin.User.ID, a.p.ID, "acme/app", bar), func(m AgentModel) bool { return m.CLI == GatewayCLI })
+	}
+	if !hasGW(trustedAuditBar) {
+		t.Fatal("control: gateway not competent at the trusted bar before any refusal")
+	}
+	a.s.gatewayRefused.Store(gatewayBarKey(trustedAuditBar), gatewayRefusedModel{until: a.clockNow().Add(gatewayRefusedFor), why: gatewayNoModelAtBar})
+	if hasGW(trustedAuditBar) {
+		t.Fatal("gateway still competent at the trusted bar right after no_model_at_bar")
+	}
+	if !hasGW(reviewFloorBar) {
+		t.Fatal("a refusal at the trusted bar parked the gateway at the floor bar too")
+	}
+	a.setClock(a.clockNow().Add(gatewayRefusedFor + time.Minute))
+	a.exec2(`UPDATE runners SET last_seen_at = ?`, a.clockNow().UnixMilli())
+	if !hasGW(trustedAuditBar) {
+		t.Fatal("gateway still parked at the trusted bar after the refusal lapsed")
 	}
 }
 

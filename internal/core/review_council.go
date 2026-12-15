@@ -358,10 +358,7 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 
 	// A sibling is beside the round's own audit, never its last resort, so
 	// it draws on no paused or near-exhaustion Claude pool (WP-2393).
-	gate, _, preferOffClaude, lerr := s.preferOffClaudeFor(ctx, st, review, b)
-	if lerr != nil {
-		s.log.WarnContext(ctx, "review council: check low Claude quota", "round", review.id, "err", lerr)
-	}
+	gate, _, preferOffClaude := s.preferOffClaudeFor(ctx, st, review, b)
 	filterCouncilChain := func(chain []AgentModel) ([]AgentModel, bool) {
 		if preferOffClaude {
 			chain = withoutClaudeModels(chain)
@@ -521,10 +518,7 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 		maxGW = gwLim
 	}
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
-	gate, _, preferOffClaude, lerr := s.preferOffClaudeFor(ctx, st, review, b)
-	if lerr != nil {
-		s.log.WarnContext(ctx, "review council: check low Claude quota for missing families", "round", review.id, "err", lerr)
-	}
+	gate, _, preferOffClaude := s.preferOffClaudeFor(ctx, st, review, b)
 
 	var out []missingCouncilFamily
 	for _, rawFam := range mm.Families {

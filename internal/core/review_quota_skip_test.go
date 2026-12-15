@@ -662,8 +662,34 @@ func TestLowQuotaSkipUnreadableSkipDoesNotShip(t *testing.T) {
 	if len(e.g.created) != opened {
 		t.Fatalf("legacy quota-skipped round opened %d pull requests, want 0 (WP-2393)", len(e.g.created)-opened)
 	}
-	if bp := roundBeforePR(e.ctx, e.s.db.R, roundID); bp == nil || bp.ShipStop == "" {
-		t.Fatalf("expected ship_stop recorded on deferred legacy round, got bp=%+v", bp)
+	bp := roundBeforePR(e.ctx, e.s.db.R, roundID)
+	if bp == nil || bp.ShipStop == "" || !bp.QuotaDeferred {
+		t.Fatalf("expected ship_stop and quota_deferred recorded on deferred legacy round, got bp=%+v", bp)
+	}
+	// Not stranded: the legacy round, which had no follow-up, gets one filed
+	// that follows the task and is the provenance of its quota event
+	// (audit 4638.1, review c10336).
+	if bp.QuotaFollowup == "" {
+		t.Fatalf("legacy quota-skipped round stopped with no follow-up task filed: bp=%+v", bp)
+	}
+	fu, err := e.s.GetIssue(e.ctx, e.admin, bp.QuotaFollowup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var follows, provenance int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM issue_relations WHERE source_id = ? AND target_id = ? AND kind = 'follows'`, fu.ID, e.task.ID).Scan(&follows); err != nil || follows != 1 {
+		t.Fatalf("follows relation from %s to %s = %d (err=%v), want 1", fu.Key, e.task.Key, follows, err)
+	}
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE round_id = ? AND retro_issue_id = ?`, roundID, fu.ID).Scan(&provenance); err != nil || provenance != 1 {
+		t.Fatalf("quota event of round %d naming follow-up %s = %d (err=%v), want 1", roundID, fu.Key, provenance, err)
+	}
+	// A second ship of the same round files nothing more.
+	if err := e.s.shipReviewed(e.ctx, roundID); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE retro_issue_id IS NOT NULL AND round_id = ?`, roundID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("quota events with a follow-up after a repeat ship = %d (err=%v), want 1", n, err)
 	}
 }
 
