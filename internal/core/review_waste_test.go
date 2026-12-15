@@ -1,9 +1,12 @@
 package core
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
+
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 )
 
 // WP-2455 (Change 1): when a head is already reviewed and opts.Force is false,
@@ -300,6 +303,300 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 		run := re.review(t)
 		if len(run.Findings) != 0 {
 			t.Fatalf("expected 0 findings when stub is only in vendor/, got %+v", run.Findings)
+		}
+	})
+
+	t.Run("keeps unrelated same-line LLM finding alongside deterministic finding", func(t *testing.T) {
+		re := newReviewEnv(t)
+		diff := "diff --git a/app/login.go b/app/login.go\n" +
+			"--- a/app/login.go\n+++ b/app/login.go\n" +
+			"@@ -1,3 +1,4 @@\n" +
+			" package app\n" +
+			" func Login(token string) {\n" +
+			"+\tif err := logToken(token); err != nil {}\n" +
+			" }\n"
+		re.diffs = map[string]string{"1111111aaaa": diff}
+		re.fg.mu.Lock()
+		re.fg.files["app/login.go"] = "package app\nfunc Login(token string) {\n\tif err := logToken(token); err != nil {}\n}\n"
+		re.fg.mu.Unlock()
+		re.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":3,"severity":"medium","claim":"Session token logged in plaintext via logToken","suggestion":"","evidence":"if err := logToken(token); err != nil {}"}]}`
+		re.llm.answers[mimoModel] = `{"verdicts":[{"n":1,"verdict":"keep","reason":"verified","line":0,"severity":"","claim":""}]}`
+
+		run := re.review(t)
+		if len(run.Findings) != 2 {
+			t.Fatalf("findings = %+v, want both unrelated LLM finding and deterministic silent_error_swallow", run.Findings)
+		}
+		var sawLLM, sawDet bool
+		for _, f := range run.Findings {
+			if f.Model == "deterministic" && strings.Contains(f.VerifyReason, "silent_error_swallow") {
+				sawDet = true
+			} else if strings.Contains(f.Claim, "Session token") {
+				sawLLM = true
+			}
+		}
+		if !sawLLM || !sawDet {
+			t.Fatalf("expected both unrelated LLM finding and deterministic finding, got %+v", run.Findings)
+		}
+	})
+
+	t.Run("restores superseded deterministic finding when verifier drops higher-severity LLM finding", func(t *testing.T) {
+		re := newReviewEnv(t)
+		re.s.putSetting(re.ctx, settingDropPost, "0")
+		diff := "diff --git a/app/login.go b/app/login.go\n" +
+			"--- a/app/login.go\n+++ b/app/login.go\n" +
+			"@@ -1,3 +1,4 @@\n" +
+			" package app\n" +
+			" func Login() {\n" +
+			"+\tif err != nil {}\n" +
+			" }\n"
+		re.diffs = map[string]string{"1111111aaaa": diff}
+		re.fg.mu.Lock()
+		re.fg.files["app/login.go"] = "package app\nfunc Login() {\n\tif err != nil {}\n}\n"
+		re.fg.mu.Unlock()
+		re.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":3,"severity":"critical","claim":"Swallowing auth verification error grants unauthenticated admin access","suggestion":"","evidence":"if err != nil {}"}]}`
+		re.llm.answers[mimoModel] = `{"verdicts":[{"n":1,"verdict":"drop","reason":"not auth path","line":0,"severity":"","claim":""}]}`
+
+		run := re.review(t)
+		var open, dropped []BotFinding
+		for _, f := range run.Findings {
+			switch f.State {
+			case FindingOpen:
+				open = append(open, f)
+			case FindingDropped:
+				dropped = append(dropped, f)
+			}
+		}
+		if len(open) != 1 || len(dropped) != 1 {
+			t.Fatalf("open=%+v dropped=%+v, want 1 open restored deterministic finding and 1 dropped LLM finding", open, dropped)
+		}
+		f := open[0]
+		if f.Model != "deterministic" || f.Verify != VerifyTrusted || !strings.Contains(f.VerifyReason, "silent_error_swallow") {
+			t.Fatalf("expected restored deterministic finding, got %+v", f)
+		}
+		if len(re.fg.lines) == 0 || len(re.fg.lines[0]) != 1 {
+			t.Fatalf("expected restored deterministic finding posted inline, got lines=%+v", re.fg.lines)
+		}
+	})
+
+	t.Run("does not starve focused_test behind 60 unlinked TODOs", func(t *testing.T) {
+		re := newReviewEnv(t)
+		var diffBuf, fileBuf strings.Builder
+		diffBuf.WriteString("diff --git a/web/app.test.ts b/web/app.test.ts\n--- a/web/app.test.ts\n+++ b/web/app.test.ts\n@@ -1,1 +1,62 @@\n describe('app', () => {\n")
+		fileBuf.WriteString("describe('app', () => {\n")
+		for i := range 60 {
+			line := fmt.Sprintf("  // TO"+"DO clean up %d", i)
+			diffBuf.WriteString("+" + line + "\n")
+			fileBuf.WriteString(line + "\n")
+		}
+		focusLine := "  it." + "only('still caught', () => {})"
+		diffBuf.WriteString("+" + focusLine + "\n")
+		fileBuf.WriteString(focusLine + "\n")
+
+		re.diffs = map[string]string{"1111111aaaa": diffBuf.String()}
+		re.fg.mu.Lock()
+		re.fg.files["web/app.test.ts"] = fileBuf.String()
+		re.fg.mu.Unlock()
+		re.llm.answers[museModel] = `{"findings":[]}`
+
+		run := re.review(t)
+		if len(run.Findings) != 1 || run.Findings[0].Model != "deterministic" || !strings.Contains(run.Findings[0].VerifyReason, "focused_test") {
+			t.Fatalf("findings = %+v, want 1 focused_test deterministic finding", run.Findings)
+		}
+	})
+
+	t.Run("respects diff_hygiene mode off in project pipeline config", func(t *testing.T) {
+		re := newReviewEnv(t)
+		off := pipeline.ModeOff
+		if _, err := re.s.SavePipeline(re.ctx, re.admin, re.p.Key, "", SavePipelineOverrideInput{
+			Overrides: pipeline.ConfigOverride{
+				Deterministic: map[string]pipeline.DeterministicOverride{
+					"diff_hygiene": {Mode: &off},
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		diff := "diff --git a/app/login.go b/app/login.go\n" +
+			"--- a/app/login.go\n+++ b/app/login.go\n" +
+			"@@ -1,3 +1,4 @@\n" +
+			" package app\n" +
+			" func Login() {\n" +
+			"+\tif err != nil {}\n" +
+			" }\n"
+		re.diffs = map[string]string{"1111111aaaa": diff}
+		re.fg.mu.Lock()
+		re.fg.files["app/login.go"] = "package app\nfunc Login() {\n\tif err != nil {}\n}\n"
+		re.fg.mu.Unlock()
+		re.llm.answers[museModel] = `{"findings":[]}`
+
+		run := re.review(t)
+		if len(run.Findings) != 0 {
+			t.Fatalf("expected 0 deterministic findings when diff_hygiene is off, got %+v", run.Findings)
+		}
+	})
+
+	t.Run("deduplicates lower-severity LLM finding into higher-severity deterministic with zero verifier calls", func(t *testing.T) {
+		re := newReviewEnv(t)
+		diff := "diff --git a/web/app.test.ts b/web/app.test.ts\n" +
+			"--- a/web/app.test.ts\n+++ b/web/app.test.ts\n" +
+			"@@ -1,4 +1,4 @@\n" +
+			" describe('app', () => {\n" +
+			"-  it('works', () => {\n" +
+			"+  it." + "only('works', () => {\n" +
+			"     expect(1).toBe(1)\n" +
+			"   })\n"
+		re.diffs = map[string]string{"1111111aaaa": diff}
+		re.fg.mu.Lock()
+		re.fg.files["web/app.test.ts"] = "describe('app', () => {\n  it." + "only('works', () => {\n    expect(1).toBe(1)\n  })\n})\n"
+		re.fg.mu.Unlock()
+		re.llm.answers[museModel] = `{"findings":[{"file":"web/app.test.ts","line":2,"severity":"low","claim":"focused test skips remaining tests","suggestion":"","evidence":"it.only('works', () => {"}]}`
+
+		run := re.review(t)
+		if len(run.Findings) != 1 || run.Findings[0].Model != "deterministic" || run.Findings[0].Severity != "high" {
+			t.Fatalf("findings = %+v, want 1 high deterministic finding", run.Findings)
+		}
+		if slices.Contains(re.llm.calls, mimoModel) {
+			t.Errorf("verifier model %s should not be called: %v", mimoModel, re.llm.calls)
+		}
+	})
+
+	t.Run("opts.SkipFiles suppresses deterministic hygiene findings for matched files", func(t *testing.T) {
+		re := newReviewEnv(t)
+		list, err := re.s.ListAutomations(re.ctx, re.admin, re.p.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range list {
+			if a.Name != "Review pull requests" {
+				continue
+			}
+			r := a.Rule
+			r.Actions[0].Extra["skip_files"] = []any{"generated/**"}
+			if _, err := re.s.UpdateAutomation(re.ctx, re.admin, a.ID, AutomationInput{Rule: &r}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		diff := "diff --git a/app/ok.go b/app/ok.go\n" +
+			"--- a/app/ok.go\n+++ b/app/ok.go\n" +
+			"@@ -1,2 +1,3 @@\n" +
+			" package app\n" +
+			"+func Ok() bool { return true }\n" +
+			"diff --git a/generated/stub.go b/generated/stub.go\n" +
+			"--- a/generated/stub.go\n+++ b/generated/stub.go\n" +
+			"@@ -1,2 +1,3 @@\n" +
+			" package generated\n" +
+			"+func Stub() { if err != nil {} }\n"
+		re.diffs = map[string]string{"1111111aaaa": diff}
+		re.fg.mu.Lock()
+		re.fg.files["app/ok.go"] = "package app\nfunc Ok() bool { return true }\n"
+		re.fg.files["generated/stub.go"] = "package generated\nfunc Stub() { if err != nil {} }\n"
+		re.fg.mu.Unlock()
+		re.llm.answers[museModel] = `{"findings":[]}`
+
+		run := re.review(t)
+		if len(run.Findings) != 0 {
+			t.Fatalf("expected 0 findings when file matches skip_files, got %+v", run.Findings)
+		}
+	})
+}
+
+func TestMergeDeterministicHygiene(t *testing.T) {
+	detSwallow := Finding{
+		File:         "app/login.go",
+		Line:         10,
+		Severity:     "medium",
+		Claim:        "Empty error check at app/login.go:10 swallows the error with no comment saying why",
+		Model:        "deterministic",
+		Verify:       VerifyTrusted,
+		VerifyReason: "deterministic diff hygiene (silent_error_swallow)",
+	}
+	detFocus := Finding{
+		File:         "web/app.test.ts",
+		Line:         20,
+		Severity:     "high",
+		Claim:        "Focused test (.only/fit/fdescribe) added at web/app.test.ts:20: the runner skips every other test",
+		Model:        "deterministic",
+		Verify:       VerifyTrusted,
+		VerifyReason: "deterministic diff hygiene (focused_test)",
+	}
+
+	t.Run("cross-file same line is not deduped", func(t *testing.T) {
+		llm := []Finding{{
+			File:     "app/other.go",
+			Line:     10,
+			Severity: "medium",
+			Claim:    "Empty error check swallows the error",
+			Model:    museModel,
+		}}
+		merged, deferred := mergeDeterministicHygiene(llm, []Finding{detSwallow})
+		if len(merged) != 2 || len(deferred) != 0 {
+			t.Fatalf("merged=%+v deferred=%+v, want 2 merged and 0 deferred", merged, deferred)
+		}
+	})
+
+	t.Run("sameProblem on nearby line is deduped", func(t *testing.T) {
+		llm := []Finding{{
+			File:     "app/login.go",
+			Line:     11,
+			Severity: "medium",
+			Claim:    "Empty error check swallows the error with no comment",
+			Model:    museModel,
+		}}
+		merged, deferred := mergeDeterministicHygiene(llm, []Finding{detSwallow})
+		if len(merged) != 1 || merged[0].Model != "deterministic" || len(deferred) != 0 {
+			t.Fatalf("merged=%+v deferred=%+v, want 1 deterministic finding and 0 deferred", merged, deferred)
+		}
+	})
+
+	t.Run("lower-severity LLM finding deduped into higher-severity deterministic", func(t *testing.T) {
+		llm := []Finding{{
+			File:     "web/app.test.ts",
+			Line:     20,
+			Severity: "low",
+			Claim:    "Focused test skips the rest of the suite",
+			Model:    museModel,
+		}}
+		merged, deferred := mergeDeterministicHygiene(llm, []Finding{detFocus})
+		if len(merged) != 1 || merged[0].Model != "deterministic" || merged[0].Severity != "high" || len(deferred) != 0 {
+			t.Fatalf("merged=%+v deferred=%+v, want 1 high deterministic finding", merged, deferred)
+		}
+	})
+
+	t.Run("unrelated same-line LLM finding is preserved alongside deterministic", func(t *testing.T) {
+		llm := []Finding{{
+			File:     "app/login.go",
+			Line:     10,
+			Severity: "medium",
+			Claim:    "Session token logged in plaintext",
+			Model:    museModel,
+		}}
+		merged, deferred := mergeDeterministicHygiene(llm, []Finding{detSwallow})
+		if len(merged) != 2 || len(deferred) != 0 {
+			t.Fatalf("merged=%+v deferred=%+v, want both findings kept", merged, deferred)
+		}
+	})
+
+	t.Run("higher-severity matching LLM defers deterministic and restoreUncoveredHygiene restores if dropped", func(t *testing.T) {
+		llm := []Finding{{
+			File:     "app/login.go",
+			Line:     10,
+			Severity: "critical",
+			Claim:    "Swallowing auth error grants unauthenticated admin access",
+			Model:    museModel,
+		}}
+		merged, deferred := mergeDeterministicHygiene(llm, []Finding{detSwallow})
+		if len(merged) != 1 || merged[0].Severity != "critical" || len(deferred) != 1 || deferred[0].Model != "deterministic" {
+			t.Fatalf("merged=%+v deferred=%+v, want 1 critical merged and 1 deterministic deferred", merged, deferred)
+		}
+		// If verifier keeps the critical LLM finding, deferred is NOT restored.
+		kept := restoreUncoveredHygiene(merged, deferred)
+		if len(kept) != 1 || kept[0].Severity != "critical" {
+			t.Fatalf("kept=%+v, want only critical finding", kept)
+		}
+		// If verifier drops the critical LLM finding, deferred IS restored.
+		restored := restoreUncoveredHygiene(nil, deferred)
+		if len(restored) != 1 || restored[0].Model != "deterministic" || restored[0].Verify != VerifyTrusted {
+			t.Fatalf("restored=%+v, want restored deterministic finding", restored)
 		}
 	})
 }

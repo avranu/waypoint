@@ -240,3 +240,22 @@ func TestIsCommentOnlyLanguageAware(t *testing.T) {
 		}
 	}
 }
+
+func TestScanDiffHygieneRulesDoesNotStarveCap(t *testing.T) {
+	lines := make([]string, 0, 62)
+	for i := range 60 {
+		lines = append(lines, fmt.Sprintf("+  // TO"+"DO fix item %d", i))
+	}
+	lines = append(lines, "+  it."+"only('still caught', () => {})")
+	diff := hygDiff("web/src/a.test.ts", lines...)
+
+	// Unfiltered scan fills the 50-finding cap with unlinked_todo and misses focused_test.
+	if all := ScanDiffHygiene(diff); len(all) != maxHygieneFindings {
+		t.Fatalf("unfiltered ScanDiffHygiene len = %d, want %d", len(all), maxHygieneFindings)
+	}
+
+	got := ScanDiffHygieneRules(diff, map[string]bool{"focused_test": true})
+	if len(got) != 1 || got[0].Rule != "focused_test" || got[0].Line != 61 {
+		t.Fatalf("ScanDiffHygieneRules(focused_test) = %+v, want 1 focused_test at line 61", got)
+	}
+}

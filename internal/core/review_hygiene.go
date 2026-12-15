@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
@@ -17,6 +18,42 @@ var hygieneRuleSeverity = map[string]string{
 	"silent_error_swallow":    "medium",
 }
 
+var hygieneRules = func() map[string]bool {
+	m := make(map[string]bool, len(hygieneRuleSeverity))
+	for k := range hygieneRuleSeverity {
+		m[k] = true
+	}
+	return m
+}()
+
+const hygieneVerifyReasonPrefix = "deterministic diff hygiene ("
+
+func hygieneRuleOf(df Finding) string {
+	rest, ok := strings.CutPrefix(df.VerifyReason, hygieneVerifyReasonPrefix)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSuffix(rest, ")")
+}
+
+// hygieneEnabledForPR reports whether deterministic diff-hygiene findings are
+// active for PR reviews in projectID/repo, respecting a project or repo
+// pipeline override that sets diff_hygiene mode to off (WP-2455).
+func (s *Service) hygieneEnabledForPR(ctx context.Context, projectID int64, repo string) bool {
+	if s.pipelines == nil || projectID <= 0 {
+		return true
+	}
+	resolved, err := s.pipelines.Resolve(ctx, 0, projectID, repo)
+	if err != nil {
+		s.log.WarnContext(ctx, "resolve pipeline for diff hygiene", "project", projectID, "repo", repo, "err", err)
+		return true
+	}
+	if gate, ok := resolved.Effective.Deterministic["diff_hygiene"]; ok && gate.Mode == pipeline.ModeOff {
+		return false
+	}
+	return true
+}
+
 // hygieneFindings runs the deterministic diff-hygiene scanner over the
 // reviewable diff files (already filtered by noisePaths and opts.SkipFiles)
 // and converts the high-signal defect rules into VerifyTrusted Findings.
@@ -31,7 +68,7 @@ func hygieneFindings(files []fileDiff) []Finding {
 			b.WriteByte('\n')
 		}
 	}
-	raw := pipeline.ScanDiffHygiene(b.String())
+	raw := pipeline.ScanDiffHygieneRules(b.String(), hygieneRules)
 	if len(raw) == 0 {
 		return nil
 	}
@@ -55,7 +92,7 @@ func hygieneFindings(files []fileDiff) []Finding {
 			Models:       []string{"deterministic"},
 			Agreed:       1,
 			Verify:       VerifyTrusted,
-			VerifyReason: "deterministic diff hygiene (" + f.Rule + ")",
+			VerifyReason: hygieneVerifyReasonPrefix + f.Rule + ")",
 		})
 	}
 	return out
@@ -70,40 +107,97 @@ func sameFindingFile(a, b string) bool {
 	return a == b || strings.HasSuffix(a, "/"+b) || strings.HasSuffix(b, "/"+a)
 }
 
+func hygieneClaimMatchesRule(df Finding, claim string) bool {
+	low := strings.ToLower(claim)
+	var keywords []string
+	switch hygieneRuleOf(df) {
+	case "focused_test":
+		keywords = []string{"only", "fit", "fdescribe", "focus", "skip"}
+	case "stub":
+		keywords = []string{"not implemented", "unimplemented", "todo", "stub", "panic"}
+	case "commented_out_assertion":
+		keywords = []string{"comment", "assert", "expect", "disabled", "test"}
+	case "silent_error_swallow":
+		keywords = []string{"swallow", "ignor", "empty", "error", "err", "except", "catch", "pass"}
+	default:
+		return false
+	}
+	for _, kw := range keywords {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func hygieneFindingMatches(lf, df Finding) bool {
+	if !sameFindingFile(lf.File, df.File) {
+		return false
+	}
+	if sameProblem(lf, df) {
+		return true
+	}
+	return df.Line > 0 && lf.Line == df.Line && hygieneClaimMatchesRule(df, lf.Claim)
+}
+
 // mergeDeterministicHygiene merges deterministic diff-hygiene findings into the
 // LLM findings, dropping any equal-or-lower-severity LLM finding that targets
-// the same file and line (or matches sameProblem) and keeping the VerifyTrusted
+// the same defect (via hygieneFindingMatches) and keeping the VerifyTrusted
 // deterministic finding so verifyNewIn does not spend a verifier LLM call on it.
-// If an LLM finding on that line has strictly higher severity (e.g. a critical
-// security flaw on an empty error check), the LLM finding is preserved instead
-// of being downgraded by the lower-severity deterministic finding (WP-2455).
-func mergeDeterministicHygiene(llmFound, detFound []Finding) []Finding {
+// If a matching LLM finding has strictly higher severity (e.g. a critical
+// security flaw on an empty error check), the LLM finding is kept to be
+// verified and the deterministic finding is returned in deferred so
+// restoreUncoveredHygiene can restore it if the verifier drops the LLM finding
+// (WP-2455).
+func mergeDeterministicHygiene(llmFound, detFound []Finding) (merged []Finding, deferred []Finding) {
 	if len(detFound) == 0 {
-		return llmFound
+		return llmFound, nil
 	}
-	supersededDet := make([]bool, len(detFound))
-	out := make([]Finding, 0, len(llmFound)+len(detFound))
+	deferredDet := make([]bool, len(detFound))
+	merged = make([]Finding, 0, len(llmFound)+len(detFound))
 	for _, lf := range llmFound {
 		dropLLM := false
 		for i, df := range detFound {
-			sameLine := df.Line > 0 && lf.Line == df.Line
-			if !sameFindingFile(lf.File, df.File) || (!sameLine && !sameProblem(lf, df)) {
+			if !hygieneFindingMatches(lf, df) {
 				continue
 			}
 			if severityRank(lf.Severity) < severityRank(df.Severity) {
-				supersededDet[i] = true
+				deferredDet[i] = true
 			} else {
 				dropLLM = true
 			}
 		}
 		if !dropLLM {
-			out = append(out, lf)
+			merged = append(merged, lf)
 		}
 	}
 	for i, df := range detFound {
-		if !supersededDet[i] {
-			out = append(out, df)
+		if deferredDet[i] {
+			deferred = append(deferred, df)
+		} else {
+			merged = append(merged, df)
 		}
 	}
-	return out
+	return merged, deferred
+}
+
+// restoreUncoveredHygiene appends any deferred VerifyTrusted deterministic
+// finding that is no longer covered by a surviving verified LLM finding.
+func restoreUncoveredHygiene(verified, deferred []Finding) []Finding {
+	if len(deferred) == 0 {
+		return verified
+	}
+	for _, df := range deferred {
+		covered := false
+		for _, vf := range verified {
+			if hygieneFindingMatches(vf, df) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			verified = append(verified, df)
+		}
+	}
+	return verified
 }

@@ -61,8 +61,27 @@ func TestPRBodies(t *testing.T) {
 	if got := llm.with("After login the app redirects forever."); len(got) != 0 {
 		t.Fatalf("default template mode called LLM: %q", got)
 	}
+	if len(g.bodyEdits) != 0 {
+		t.Fatalf("default template mode edited PR body: %v", g.bodyEdits)
+	}
 	if r, err := e.s.PRBodies(e.ctx, e.admin, 30, 5); err != nil || r.Mode != PRBodyTemplate {
 		t.Fatalf("default PRBodies report = %+v, %v; want mode %q", r, err, PRBodyTemplate)
+	}
+	if task, ok := aiTaskByName(prBodyTask); !ok || !strings.Contains(task.Description, "default to template") {
+		t.Fatalf("pr_body task description should document template default: %+v", task)
+	}
+
+	// Raw invalid/corrupt server_settings values fall back to template mode.
+	for _, raw := range []string{"Shadow", "bogus"} {
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO server_settings(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, prBodyModeKey, raw); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.s.prBodyMode(e.ctx); got != PRBodyTemplate {
+			t.Fatalf("prBodyMode(%q) = %q, want %q", raw, got, PRBodyTemplate)
+		}
+		if r, err := e.s.PRBodies(e.ctx, e.admin, 30, 5); err != nil || r.Mode != PRBodyTemplate {
+			t.Fatalf("PRBodies(%q) = %+v, %v; want mode %q", raw, r, err, PRBodyTemplate)
+		}
 	}
 
 	if err := e.s.SetPRBodyMode(e.ctx, e.admin, PRBodyShadow); err != nil {

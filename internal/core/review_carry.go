@@ -63,9 +63,9 @@ type commitParenter interface {
 // headCarry is the decision to carry the reviews to a new head: one per
 // review rule that applies to the pull request.
 type headCarry struct {
-	from, hash, contentSHA string
-	contentAt              int64
-	rules                  []carriedRule
+	kind, from, hash, contentSHA string
+	contentAt                    int64
+	rules                        []carriedRule
 }
 
 type carriedRule struct {
@@ -174,15 +174,17 @@ func (s *Service) isRenumberCommit(ctx context.Context, prID int64, sha string) 
 	return isRenumberCommitTx(ctx, s.db.R, prID, sha)
 }
 
+// baseRefChanged reports whether two base branch names differ (empty means unknown).
+func baseRefChanged(a, b string) bool { return a != "" && b != "" && a != b }
+
 // carryDecision says whether the push from old's head to fp's changed no
 // reviewable substance, so the earlier reviews and audits still hold:
 //   - a clean base merge (WP-1808): two parents whose first is old.HeadSHA,
 //     the pull request still targets the same BaseRef, every applicable review
 //     rule finished on old.HeadSHA, and udiff.ChangeHash matches; OR
-//   - a single-parent rebase (WP-2455): one parent (not a Waypoint renumber
-//     commit), the pull request still targets the same BaseRef, every
-//     applicable review rule finished on old.HeadSHA, and udiff.ChangeHash
-//     matches; OR
+//   - a single-parent rebase (WP-2455): one parent different from old.HeadSHA,
+//     the pull request still targets the same BaseRef, every applicable review
+//     rule finished on old.HeadSHA, and udiff.ChangeHash matches; OR
 //   - a Waypoint merge-queue renumber commit (WP-2088): one parent equal to
 //     old.HeadSHA and recorded as a Waypoint renumber commit in pr_events.
 //     Its diff hash changes because Waypoint renamed files and rewrote the
@@ -200,7 +202,7 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 	if !ok || !ok2 || old == nil || old.HeadSHA == "" || fp.HeadSHA == "" || old.HeadSHA == fp.HeadSHA {
 		return nil
 	}
-	if old.BaseRef != "" && fp.BaseRef != "" && old.BaseRef != fp.BaseRef {
+	if baseRefChanged(old.BaseRef, fp.BaseRef) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -211,8 +213,16 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 	}
 	isMerge := len(ps) == 2 && sameSHA(ps[0], old.HeadSHA)
 	isRenumber := len(ps) == 1 && sameSHA(ps[0], old.HeadSHA) && s.isRenumberCommit(ctx, old.ID, fp.HeadSHA)
-	isRebase := len(ps) == 1 && !isRenumber
-	if !isMerge && !isRenumber && !isRebase {
+	isRebase := len(ps) == 1 && !sameSHA(ps[0], old.HeadSHA)
+	var kind string
+	switch {
+	case isMerge:
+		kind = "merge"
+	case isRenumber:
+		kind = "renumber"
+	case isRebase:
+		kind = "rebase"
+	default:
 		return nil
 	}
 	isSameDiff := isMerge || isRebase
@@ -224,7 +234,7 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 	if err != nil {
 		return nil
 	}
-	c := &headCarry{from: old.HeadSHA}
+	c := &headCarry{kind: kind, from: old.HeadSHA}
 	if isRenumber {
 		// Renumber commits always carry the content head for audits/waits even
 		// if no review rule has recorded reviewed_heads yet.
@@ -281,7 +291,7 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 	// The diff is read by pull request, not by commit: the forge must have the
 	// pull request at the new head before the read too, or the diff may be the
 	// old head's, which hashes like the reviewed one.
-	if cur, err := cl.GetPR(ctx, f, repo, fp.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, fp.HeadSHA) || (cur.BaseRef != "" && old.BaseRef != "" && cur.BaseRef != old.BaseRef) {
+	if cur, err := cl.GetPR(ctx, f, repo, fp.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, fp.HeadSHA) || baseRefChanged(cur.BaseRef, old.BaseRef) {
 		return nil
 	}
 	diff, err := cl.PRDiff(ctx, f, repo, fp)
@@ -289,7 +299,7 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 		s.log.InfoContext(ctx, "no carry: the diff couldn't be read", "pr", old.ID, "head", short(fp.HeadSHA), "err", err)
 		return nil
 	}
-	if cur, err := cl.GetPR(ctx, f, repo, fp.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, fp.HeadSHA) || (cur.BaseRef != "" && old.BaseRef != "" && cur.BaseRef != old.BaseRef) {
+	if cur, err := cl.GetPR(ctx, f, repo, fp.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, fp.HeadSHA) || baseRefChanged(cur.BaseRef, old.BaseRef) {
 		return nil
 	}
 	gotHash := udiff.ChangeHash(diff)
@@ -300,6 +310,7 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 	} else {
 		c.hash = gotHash
 	}
+	s.log.InfoContext(ctx, "carry review", "pr", old.ID, "kind", c.kind, "from", short(old.HeadSHA), "to", short(fp.HeadSHA))
 	return c
 }
 

@@ -537,7 +537,13 @@ var (
 // ScanDiffHygiene reports the diff-hygiene findings (suppressions, skipped or
 // focused tests, stubs, silent error swallowing, deleted or commented-out
 // assertions, ...) on a unified diff's added and removed lines.
-func ScanDiffHygiene(diff string) []DeterministicFinding { return scanDiffHygiene(diff) }
+func ScanDiffHygiene(diff string) []DeterministicFinding { return scanDiffHygiene(diff, nil) }
+
+// ScanDiffHygieneRules is ScanDiffHygiene restricted to rules in allowed so
+// excluded heuristic rules never consume the maxHygieneFindings cap.
+func ScanDiffHygieneRules(diff string, allowed map[string]bool) []DeterministicFinding {
+	return scanDiffHygiene(diff, allowed)
+}
 
 func isHashCommentFile(file string) bool {
 	base := strings.ToLower(path.Base(file))
@@ -730,10 +736,13 @@ func isExtraStubLine(file, line string) bool {
 	return false
 }
 
-func scanDiffHygiene(diff string) []DeterministicFinding {
+func scanDiffHygiene(diff string, allowed map[string]bool) []DeterministicFinding {
 	hunks := parseDiffHunks(diff)
 	var findings []DeterministicFinding
 	add := func(f DeterministicFinding) bool {
+		if allowed != nil && !allowed[f.Rule] {
+			return true
+		}
 		if len(findings) >= maxHygieneFindings {
 			return false
 		}
@@ -1148,7 +1157,7 @@ func evalDiffHygieneCheck(mode string, in DeterministicInput) DeterministicResul
 		return DeterministicResult{Check: "diff_hygiene", Mode: mode, Verdict: VerdictSkipped, Summary: summary}
 	}
 	start := time.Now()
-	findings := scanDiffHygiene(in.Diff)
+	findings := scanDiffHygiene(in.Diff, nil)
 	var summary string
 	if len(findings) > 0 {
 		summary = fmt.Sprintf("found %d diff hygiene issue(s): %s", len(findings), findings[0].Message)

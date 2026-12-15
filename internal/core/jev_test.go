@@ -339,4 +339,39 @@ func TestDecideCoolsDownOnUpstreamQuotaAndUnsupportedModel(t *testing.T) {
 			t.Fatalf("non-model 400 should not park jev: /v1/systemone hit %d times, want 2", hits)
 		}
 	})
+
+	t.Run("generic 503 upstream connect error does not park jev", func(t *testing.T) {
+		e := newEnv(t)
+		var mu sync.Mutex
+		jevHits := 0
+		g := &fakeGateway{answer: `{"flags": [], "reason": ""}`}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/systemone" {
+				mu.Lock()
+				jevHits++
+				mu.Unlock()
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`upstream connect error`))
+				return
+			}
+			g.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		e.s.LLM = gatewayClient()
+		if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+			t.Fatal(err)
+		}
+		p := e.project(e.admin, "Safe", "")
+		writer := agentActor(e.admin, "anthropic/claude-opus-5-5")
+		for _, title := range []string{"One", "Two"} {
+			e.issue(writer, IssueInput{Project: p.Key, Title: title, Description: "Rename a helper.", Agent: "claude"})
+			e.s.bg.Wait()
+		}
+		mu.Lock()
+		hits := jevHits
+		mu.Unlock()
+		if hits != 2 {
+			t.Fatalf("generic 503 should not park jev: /v1/systemone hit %d times, want 2", hits)
+		}
+	})
 }

@@ -55,11 +55,55 @@ func TestLockfileAndSnapshotClassification(t *testing.T) {
 			"--- a/Cargo.lock\n+++ b/Cargo.lock\n" +
 			"@@ -1,2 +1,5 @@\n" +
 			" version = 3\n" +
-			"+# TODO generated lockfile comment\n" +
-			"+name = \"panic(\\\"not implemented\\\")\"\n" +
-			"+console.log(\"debug\")\n"
+			"+# TO" + "DO generated lockfile comment\n" +
+			"+name = \"panic(\\\"not " + "implemented\\\")\"\n" +
+			"+console." + "log(\"debug\")\n"
 		if got := ScanDiffHygiene(diff); len(got) != 0 {
 			t.Errorf("ScanDiffHygiene on Cargo.lock = %+v, want 0 findings", got)
+		}
+	})
+
+	t.Run("lockfiles only tag DomainConfigOps and never trigger non-ops path domains", func(t *testing.T) {
+		for _, p := range []string{
+			"Cargo.lock",
+			"lock.lock",
+			"concurrency.lock",
+			"auth.lock",
+			"package-lock.json",
+			"yarn.lock",
+			"Package.resolved",
+			"go.work.sum",
+		} {
+			t.Run(p, func(t *testing.T) {
+				prof := ClassifyDiff([]string{p}, "", "", nil)
+				if prof.DiffType != DiffConfigOnly {
+					t.Errorf("DiffType = %q, want %q", prof.DiffType, DiffConfigOnly)
+				}
+				if len(prof.Domains) != 1 || prof.Domains[0] != DomainConfigOps {
+					t.Errorf("Domains = %v, want only [%s]", prof.Domains, DomainConfigOps)
+				}
+			})
+		}
+	})
+
+	t.Run("lockfile-only DiffProfile gates code/test checks via AppliesToDiff", func(t *testing.T) {
+		prof := ClassifyDiff([]string{"Cargo.lock"}, "", "", nil)
+		if prof.DiffType != DiffConfigOnly {
+			t.Fatalf("DiffType = %q, want %q", prof.DiffType, DiffConfigOnly)
+		}
+		applied := make(map[string]bool)
+		for _, meta := range KnownChecks() {
+			applied[meta.ID] = meta.AppliesToDiff(prof.DiffType)
+		}
+		for _, skipped := range []string{"tests", "efficacy", "design", "transcript_quality"} {
+			if applied[skipped] {
+				t.Errorf("check %q should be skipped for lockfile-only (%s) diff", skipped, prof.DiffType)
+			}
+		}
+		for _, kept := range []string{"quality", "regressions", "security"} {
+			if !applied[kept] {
+				t.Errorf("check %q should still apply to lockfile-only (%s) diff", kept, prof.DiffType)
+			}
 		}
 	})
 

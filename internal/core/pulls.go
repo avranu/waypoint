@@ -1813,7 +1813,12 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		return res, errAllModelsFailed
 	}
 	o.minSev, _ = parseSeverity(opts.MinSeverity)
-	found, below := atLeast(normalizeFindings(mergeDeterministicHygiene(mergeReviewers(byReviewer), hygieneFindings(files)), 0), o.minSev)
+	var detFound []Finding
+	if s.hygieneEnabledForPR(ctx, r.ProjectID, pr.Repo) {
+		detFound = hygieneFindings(files)
+	}
+	merged, deferredDet := mergeDeterministicHygiene(mergeReviewers(byReviewer), detFound)
+	found, below := atLeast(normalizeFindings(merged, 0), o.minSev)
 	o.guardCut += max(0, len(found)-findingsGuard)
 	found = normalizeFindings(found, findingsGuard)
 	if o.guardCut > 0 {
@@ -1877,6 +1882,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	o.noEvidence = len(noEvidence)
 	o.nonDefect = len(nonDefect)
+	if len(deferredDet) > 0 {
+		found = restoreUncoveredHygiene(found, deferredDet)
+	}
 	var lowered int
 	found, lowered = atLeast(found, o.minSev)
 	o.belowMin = below + lowered
