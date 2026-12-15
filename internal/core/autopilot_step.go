@@ -1633,7 +1633,10 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 		}
 	} else {
 		r := s.runnerOnMachine(ctx, st.userID, x.Machine)
-		if r == nil || !r.Online || !slices.Contains(r.Features, FeatureAutopilot) || !slices.Contains(r.Features, FeatureAutopilotReview) {
+		if r == nil || !slices.Contains(r.Features, FeatureAutopilot) || !slices.Contains(r.Features, FeatureAutopilotReview) {
+			return nil, false, nil
+		}
+		if !r.Online && !s.offClaudeWorkWithoutSession(ctx, st, review) {
 			return nil, false, nil
 		}
 	}
@@ -1683,6 +1686,24 @@ func (s *Service) reviewWorkFirst(ctx context.Context, st *stepRow, x *AgentSess
 // afresh and goes on as for any round no longer pending.
 func roundSettledWait(review *roundRow) string {
 	return review.label() + "'s adversarial review was settled while Waypoint planned it; looking at it again"
+}
+
+// offClaudeWorkWithoutSession says whether a pre-PR round's model work may
+// start while its session's runner is offline: under low or paused Claude
+// quota it is an off-Claude audit, which needs an audit runner, not the
+// session's (WP-2393). It starts when the round is due, as a CLI-polled
+// session's does, so the audit has its full patience (planReview) and the
+// round isn't left to its deadline, where roundOverdue only defers it
+// (audits 4629.2, 4647.1).
+func (s *Service) offClaudeWorkWithoutSession(ctx context.Context, st *stepRow, review *roundRow) bool {
+	first := roundBeforePR(ctx, s.db.R, review.id)
+	if first == nil {
+		return false
+	}
+	if _, _, off := s.preferOffClaudeFor(ctx, st, review, first); !off {
+		return false
+	}
+	return s.hasOnlineAuditRunner(ctx, st.userID)
 }
 
 // advanceStep looks at a due step: still the person's to move on, within
@@ -3257,7 +3278,9 @@ func (st *stepRow) withNow(s *Service) *stepRow {
 // audit's end, as the audit is the model work), so the held pull request
 // opens (heldUnshipped); it says so. Not while a limit holds the step: the
 // pause's own end is the bound (a quota guard's hold is never gone round),
-// except the week's pace, which a review doesn't wait on.
+// except the week's pace, which a review doesn't wait on. A round a long
+// quota hold or low Claude quota kept from its review is deferred with a
+// follow-up task instead, opening nothing (WP-2393).
 func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRow, now int64) (bool, error) {
 	if review.state != RoundPending || roundBeforePR(ctx, s.db.R, review.id) == nil {
 		return false, nil
@@ -3318,30 +3341,14 @@ func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRo
 		}
 	}
 	if limited != "" {
-		// Before deferring an overdue quota-held pre-PR round whose session
-		// runner was offline/unavailable, try routing its review to another
-		// competent non-Claude model on any online owner runner first (WP-2393).
-		if first := roundBeforePR(ctx, s.db.R, review.id); first != nil {
-			if ra, aerr := s.roundAuditOf(ctx, review.id); aerr == nil && ra.id == 0 {
-				bar := reviewFloorBar
-				if stakes, serr := s.roundStakes(ctx, review.id); serr == nil && stakes.bar != "" {
-					bar = stakes.bar
-				}
-				if len(s.competentOffClaudeChain(ctx, st.userID, st.projectID, first.Repo, bar)) > 0 {
-					plan, perr := s.planReview(ctx, st, review, now)
-					if perr != nil {
-						s.log.WarnContext(ctx, "autopilot: try off-Claude review on overdue quota-held round", "step", st.id, "round", review.id, "err", perr)
-					} else if plan.wait != "" {
-						if uerr := s.stepUpdate(ctx, st.id, StepWaiting, WaitAudit, plan.wait, now+reviewAuditRecheck.Milliseconds()); uerr != nil {
-							s.log.WarnContext(ctx, "autopilot: update step for off-Claude audit on overdue round", "step", st.id, "round", review.id, "err", uerr)
-						}
-						return false, nil
-					} else if plan.done || plan.settled {
-						return true, nil
-					}
-				}
-			}
-		}
+		// The deadline starts no review work of its own: the off-Claude route
+		// is planReview's, which reviewWorkFirst asks each look, from the
+		// round's start and whatever the session's runner
+		// (offClaudeWorkWithoutSession). While that work runs the step waits
+		// on it and never gets here; what is left here is the session's own
+		// turn, which the limit holds, or no route at all. A review started
+		// here, at the deadline, was past its patience at once and was then
+		// abandoned by this deferral on the next look (audit 4647.1).
 		s.log.WarnContext(ctx, "review round passed its quota deadline; deferring with follow-up task instead of opening unreviewed PR", "round", review.id, "step", st.id, "session", st.sessionID, "since", since)
 		// Defer cleanly with an idempotent follow-up task and NO PR opened (WP-2393).
 		// A deferral that couldn't be written leaves the round pending so the next

@@ -1029,6 +1029,84 @@ func TestLowClaudeQuotaOverduePrePRRoundDefersInsteadOfOpeningUnarmedPR(t *testi
 	}
 }
 
+// TestLowQuotaRoundRunsOffClaudeWithItsSessionRunnerOffline: under low Claude
+// quota a pre-PR round's off-Claude audit needs an audit runner, not the
+// session's, so it starts when the round is due even with the session's
+// runner offline, and isn't left to the round's deadline. Looks while it
+// runs leave the round pending on it (nothing defers it under the audit), and
+// its clean result opens the pull request armed (audits 4629.2, 4647.1).
+func TestLowQuotaRoundRunsOffClaudeWithItsSessionRunnerOffline(t *testing.T) {
+	a, box, g := firstEnv(t)
+	g.heads["wp-offline-offclaude"] = shippedHead
+	a.s.Forges = sameRepoForge{g}
+
+	now := a.clockNow()
+	fiveReset := now.Add(5 * time.Hour).UTC().Truncate(time.Second)
+	a.exec2(`INSERT INTO quota_samples(user_id, at, pool, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?,?)`,
+		a.admin.User.ID, now.UnixMilli(), QuotaPoolClaude, "five_hour", 87.0, fiveReset.UnixMilli(), "box")
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Off-Claude with the session offline", Agent: "claude"})
+	a.take(task.Key, SessionHint{})
+	if res, err := a.ship(task.Key, ShipAuto, func(in *OpenPRInput) {
+		in.Head = "wp-offline-offclaude"
+		in.Title = task.Title
+	}); err != nil || res.Held == "" {
+		t.Fatalf("ship = %+v, %v", res, err)
+	}
+	a.stopWith("Pushed.")
+	roundID := a.step().reviewID.Int64
+	// The session's runner ("box") is offline; the audit runner, with the
+	// gateway, stays online.
+	look := func(d time.Duration) {
+		t.Helper()
+		a.s.Wait()
+		a.setClock(a.clockNow().Add(d))
+		a.exec2(`UPDATE runners SET last_seen_at = CASE name WHEN 'box' THEN 0 ELSE ? END`, a.clockNow().UnixMilli())
+		a.s.RunAutopilot(a.ctx)
+		a.s.Wait()
+	}
+	roundState := func() string {
+		t.Helper()
+		var state string
+		if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+	look(time.Minute)
+	ra, au := a.roundAuditRow(roundID)
+	if ra.id == 0 || au == nil {
+		t.Fatalf("round %d (%s) started no off-Claude audit with its session's runner offline", roundID, roundState())
+	}
+	if slices.ContainsFunc(au.Models, func(m string) bool { return strings.HasPrefix(strings.ToLower(m), "claude") }) {
+		t.Fatalf("audit models = %v, want none on Claude under low quota", au.Models)
+	}
+	for range 3 {
+		look(reviewAuditRecheck + time.Second)
+	}
+	if st := roundState(); st != RoundPending {
+		t.Fatalf("round while its off-Claude audit runs = %q (before_pr %+v), want pending", st, roundBeforePR(a.ctx, a.s.db.R, roundID))
+	}
+	if ra2, _ := a.roundAuditRow(roundID); ra2.id != ra.id {
+		t.Fatalf("round audit = %d, want %d kept", ra2.id, ra.id)
+	}
+	a.endAudit(box, "done")
+	look(reviewAuditRecheck + time.Second)
+	if bp := roundBeforePR(a.ctx, a.s.db.R, roundID); roundState() == RoundSkipped || (bp != nil && bp.QuotaFollowup != "") {
+		t.Fatalf("round after a clean off-Claude audit = %q (before_pr %+v), want not deferred", roundState(), bp)
+	}
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("opened %d PRs after the clean off-Claude review, want 1", len(created))
+	}
+	var armedAt *int64
+	if err := a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&armedAt); err != nil {
+		t.Fatal(err)
+	}
+	if armedAt == nil {
+		t.Fatal("the reviewed pull request wasn't armed")
+	}
+}
+
 // TestPRQuotaSkipArmHoldWorkLogClausePositiveAndNegative proves Audit #4629.17
 // (WP-2393): prQuotaSkipArmHold's work_log subquery refuses to lift the hold
 // for a later quota-skipped round and DOES lift it for a later clean pre-PR
