@@ -11,8 +11,6 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
-
-	"git.jmann.me/claude/waypoint/internal/core/quota"
 )
 
 // Waypoint's defaults (WP-ADR9 has the numbers behind them).
@@ -26,9 +24,10 @@ const (
 	// DefaultAutopilotWeekMax: the week's use at which it always pauses,
 	// leaving the rest for the person's own sessions.
 	DefaultAutopilotWeekMax = 90.0
-	// DefaultAutopilotWeekEnd: the week's last hours, before it resets, with
-	// no ceiling (100%), after as many hours in which the ceilings rise to it:
-	// what is left by the reset goes unused, and using it up takes a while.
+	// DefaultAutopilotWeekEnd: the week's last hours, before it resets, in
+	// which the week and five-hour ceilings ramp linearly from their caps up
+	// to 100% and the spend-left planner may use remaining quota: outside this
+	// window the caps hold strictly.
 	DefaultAutopilotWeekEnd = 12.0
 	// DefaultAutopilotFiveHourMax: the five-hour window's use at which it
 	// pauses until the window resets.
@@ -835,15 +834,68 @@ func (s *Service) autopilotMeterForPool(ctx context.Context, uid int64, activePo
 	return m, nil
 }
 
+// autopilotPausedInTx re-checks quota and runaway limits inside an open write
+// transaction (e.g. claimOwnStart) so a newly arrived quota sample cannot race
+// an autopilot start.
+func (s *Service) autopilotPausedInTx(ctx context.Context, t *tx, uid int64, activePool string, lim AutopilotLimits, now time.Time) (string, error) {
+	m := &AutopilotMeter{MeasuredAt: now, ActivePool: activePool}
+	usd, err := s.lastHourSpend(ctx, uid, now)
+	if err != nil {
+		return "", err
+	}
+	m.HourlyUSD = math.Round(usd*100) / 100
+	var off int64
+	if err := t.QueryRowContext(ctx, `SELECT quota_off_until FROM autopilot_settings WHERE user_id = ? AND project_id IS NULL`, uid).Scan(&off); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if off > now.UnixMilli() {
+		m.QuotaOffUntil = ptrOf(msTime(off))
+	}
+	if activePool == QuotaPoolClaude {
+		m.GuardHold = s.guardHoldFor(ctx, uid)
+	}
+	if activePool != "" {
+		p, err := s.readQuotaPoolQ(ctx, t, uid, activePool, now)
+		if err != nil {
+			return "", err
+		}
+		m.WeekPercent = p.WeekPercent
+		m.WeekEven = p.WeekEven
+		m.WeekResetsAt = p.WeekResetsAt
+		m.WeekReset = p.WeekReset
+		m.WeekResetWas = p.WeekResetWas
+		m.FiveHour = p.FiveHour
+		m.FiveResetsAt = p.FiveResetsAt
+		m.QuotaSampled = p.QuotaSampled
+		m.FiveSampled = p.FiveSampled
+		m.QuotaUnknown = p.QuotaUnknown
+	} else {
+		m.QuotaUnknown = true
+	}
+	why, _ := autopilotPaused(m, lim, now)
+	return why, nil
+}
+
 func (s *Service) readQuotaPool(ctx context.Context, uid int64, pool string, now time.Time) (*AutopilotQuotaPool, error) {
+	return s.readQuotaPoolQ(ctx, s.db.R, uid, pool, now)
+}
+
+func (s *Service) readQuotaPoolQ(ctx context.Context, q queryer, uid int64, pool string, now time.Time) (*AutopilotQuotaPool, error) {
 	p := &AutopilotQuotaPool{Pool: pool, Label: quotaPoolLabel(pool)}
-	week, err := s.currentQuotaForPool(ctx, uid, pool, "seven_day", now)
+	week, err := currentQuotaForPoolQ(ctx, q, uid, pool, "seven_day", now)
 	if err != nil {
 		return nil, err
 	}
-	if week != nil && week.Reset > now.UnixMilli() && now.Sub(msTime(week.SeenAt)) < quota.Fresh {
+	// Quota within an active window (week.Reset > now) is monotonically
+	// non-decreasing until reset: never discard a known reading after quota.Fresh
+	// and fail open into allowing dispatches while the window is still active.
+	// Evaluate even pace at now so week_ahead naturally catches up over time
+	// without deadlocking when no interactive session posts while paused.
+	// (By contrast, autopilot_spend requires a fresh < quota.Fresh reading to
+	// launch extra spend-left sessions past at_once.)
+	if week != nil && week.Reset > now.UnixMilli() {
 		k := week.Last()
-		even := week.Even(k.From, week.SeenAt)
+		even := week.Even(k.From, now.UnixMilli())
 		p.WeekPercent, p.WeekEven, p.WeekResetsAt, p.QuotaSampled = ptrOf(k.Pct), ptrOf(math.Round(even*10)/10), ptrOf(msTime(week.Reset)), ptrOf(msTime(week.SeenAt))
 		// The even pace runs from the week's last allowance reset when there
 		// was one; say when, and from what level (WP-1881).
@@ -854,11 +906,11 @@ func (s *Service) readQuotaPool(ctx context.Context, uid int64, pool string, now
 	} else {
 		p.QuotaUnknown = true
 	}
-	five, err := s.currentQuotaForPool(ctx, uid, pool, "five_hour", now)
+	five, err := currentQuotaForPoolQ(ctx, q, uid, pool, "five_hour", now)
 	if err != nil {
 		return nil, err
 	}
-	if five != nil && five.Reset > now.UnixMilli() && now.Sub(msTime(five.SeenAt)) < 5*time.Hour {
+	if five != nil && five.Reset > now.UnixMilli() {
 		p.FiveHour, p.FiveResetsAt, p.FiveSampled = ptrOf(five.Last().Pct), ptrOf(msTime(five.Reset)), ptrOf(msTime(five.SeenAt))
 	}
 	return p, nil
@@ -1034,7 +1086,7 @@ func rampCrossAt(base, pct float64, m *AutopilotMeter, l AutopilotLimits) time.T
 		return time.Time{}
 	}
 	endDur := time.Duration(end * float64(time.Hour))
-	rampStart := m.WeekResetsAt.Add(-2 * endDur)
+	rampStart := m.WeekResetsAt.Add(-endDur)
 	if pct <= base {
 		return rampStart.Add(time.Minute)
 	}
@@ -1055,25 +1107,6 @@ func quotaExhausted(m *AutopilotMeter, why string) bool {
 		return true
 	}
 	return false
-}
-
-// quotaSampleStaleAt returns when the reading driving reason expires in
-// readQuotaPool (+1m margin), so a sleeping autopilot step wakes when its
-// sample goes stale instead of sleeping days past quota.Fresh (WP-1380).
-//
-// Each window is timed from its own reading: RecordQuota takes either alone,
-// so the week's can be hours older than the five-hour window's.
-func quotaSampleStaleAt(m *AutopilotMeter, reason string) time.Time {
-	if m == nil {
-		return time.Time{}
-	}
-	switch {
-	case (reason == PauseWeekMax || reason == PauseWeek) && m.QuotaSampled != nil:
-		return m.QuotaSampled.Add(quota.Fresh + time.Minute)
-	case reason == PauseFiveHour && m.FiveSampled != nil:
-		return m.FiveSampled.Add(5*time.Hour + time.Minute)
-	}
-	return time.Time{}
 }
 
 // formatClearAt formats a quota clear time, including the date when it falls
@@ -1103,17 +1136,17 @@ func weekCap(m *AutopilotMeter, l AutopilotLimits, now time.Time) float64 {
 	return weekEndRamp(valueOf(l.WeekMax), m, l, now)
 }
 
-// weekEndRamp raises ceiling c in a straight line from 2×week_end_hours
-// before the reset to 100% at week_end_hours before it, and keeps it there:
-// by the reset, quota left over is quota lost. The reset is the one Claude
-// Code's status line reports (rate_limits.seven_day.resets_at).
+// weekEndRamp raises ceiling c in a straight line over the week's last
+// week_end_hours before the reset, from c at left=week_end_hours to 100% at
+// reset. Outside that window (left >= week_end_hours), c holds strictly so
+// ceilings are never dismantled before the window to use remaining quota opens.
 func weekEndRamp(c float64, m *AutopilotMeter, l AutopilotLimits, now time.Time) float64 {
 	if c <= 0 || c >= 100 || m.WeekResetsAt == nil {
 		return c
 	}
 	if end := valueOf(l.WeekEndHours); end > 0 {
-		if left := m.WeekResetsAt.Sub(now).Hours(); left < 2*end {
-			c += (100 - c) * min(1, (2*end-max(left, 0))/end)
+		if left := m.WeekResetsAt.Sub(now).Hours(); left < end {
+			c += (100 - c) * min(1, (end-max(left, 0))/end)
 		}
 	}
 	return c
