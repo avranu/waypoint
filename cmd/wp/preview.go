@@ -776,11 +776,13 @@ func stopServer(srv *exec.Cmd, exited <-chan error) {
 		_ = srv.Process.Kill()
 	}
 	select {
-	case <-exited:
+	case err := <-exited:
+		_ = err // the server was told to stop; how it ended doesn't matter
 	case <-time.After(previewStopGrace):
 		_ = signalGroup(srv, syscall.SIGKILL)
 		_ = srv.Process.Kill()
-		<-exited
+		err := <-exited
+		_ = err
 	}
 	killGroup(srv)
 }
