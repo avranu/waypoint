@@ -401,14 +401,6 @@ func (f heldMakerFamily) excludeGlobs() []string {
 	return out
 }
 
-// claudeFamily: a model or CLI name of Claude's family, which made the
-// change, so can't be the one to check it (WP-820).
-func claudeFamily(name string) bool { return heldMakerClaude.matches(name) }
-
-// geminiFamily: a model or CLI name of Google's family, which made an
-// assessor round's change (WP-2394).
-func geminiFamily(name string) bool { return heldMakerGemini.matches(name) }
-
 // verifyHeld asks another model than the round's (Claude Code, or Gemini via
 // Antigravity for the assessor) what to do with a held change (WP-ADR169):
 // the review chain without the round's family, with the gateway told to
