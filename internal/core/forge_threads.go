@@ -13,10 +13,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
-// ErrUnsupported: the forge has no API for this (Forgejo can't resolve a
-// thread).
+// ErrUnsupported: the forge has no API for this (for example Forgejo before
+// 18 can't resolve a review conversation).
 var ErrUnsupported = errors.New("not supported by this forge")
 
 // ThreadComment is one comment in a review thread.
@@ -261,12 +263,14 @@ func (c *httpForgeClient) ResolveThread(ctx context.Context, f *Forge, repo stri
 	case "gitlab":
 		return c.do(ctx, f, http.MethodPut, fmt.Sprintf("%s/merge_requests/%d/discussions/%s?resolved=true", glProject(repo), pr.Number, url.PathEscape(th.ID)), nil, nil)
 	}
-	return ErrUnsupported
+	return c.fgSetThreadResolved(ctx, f, repo, th, true)
 }
 
-// UnresolveThread reopens a thread. Forgejo 16 (Gitea 1.22) has no API for
-// resolving or reopening a conversation (only the web page's form does), so
-// there Waypoint keeps the resolution itself (WP-130).
+// UnresolveThread reopens a resolved thread. Forgejo 18+ (PR #14873) and
+// recent Gitea (PR #36441) expose POST /pulls/comments/{id}/resolve and
+// /unresolve; older Forgejo (including 16–17, Gitea 1.22) return 405 (matched
+// by GET /pulls/{base}/*) or plain-text 404, which map to ErrUnsupported so
+// Waypoint keeps the resolution itself (WP-130, WP-2379).
 func (c *httpForgeClient) UnresolveThread(ctx context.Context, f *Forge, repo string, pr *ForgePR, th ReviewThread) error {
 	switch f.Kind {
 	case "github":
@@ -274,7 +278,34 @@ func (c *httpForgeClient) UnresolveThread(ctx context.Context, f *Forge, repo st
 	case "gitlab":
 		return c.do(ctx, f, http.MethodPut, fmt.Sprintf("%s/merge_requests/%d/discussions/%s?resolved=false", glProject(repo), pr.Number, url.PathEscape(th.ID)), nil, nil)
 	}
-	return ErrUnsupported
+	return c.fgSetThreadResolved(ctx, f, repo, th, false)
+}
+
+func (c *httpForgeClient) fgSetThreadResolved(ctx context.Context, f *Forge, repo string, th ReviewThread, resolve bool) error {
+	id := kernel.FirstNonEmpty(th.ID, th.root().ID)
+	if id == "" {
+		return errors.New("missing review comment id")
+	}
+	action := "resolve"
+	if !resolve {
+		action = "unresolve"
+	}
+	err := c.do(ctx, f, http.MethodPost, fmt.Sprintf("/repos/%s/pulls/comments/%s/%s", repo, url.PathEscape(id), action), nil, nil)
+	if err == nil {
+		return nil
+	}
+	var ae *forgeAPIError
+	if errors.As(err, &ae) {
+		// Forgejo <18 (e.g. 17.0.1) matches GET /pulls/{base}/* and answers
+		// 405 Method Not Allowed; older Forgejo/Gitea without that wildcard
+		// answer a plain-text or empty 404 (whereas Forgejo 18+ returns a JSON
+		// APINotFound body when the repo or comment does not exist).
+		if ae.status == http.StatusMethodNotAllowed || ae.status == http.StatusNotImplemented ||
+			(ae.status == http.StatusNotFound && !strings.HasPrefix(ae.body, "{")) {
+			return fmt.Errorf("%w: %v", ErrUnsupported, err)
+		}
+	}
+	return err
 }
 
 type fgReviewComment struct {
