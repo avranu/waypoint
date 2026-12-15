@@ -1871,16 +1871,22 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		return err
 	}
 	var err error
+	var typedStepID int64
 	switch ev.Event {
 	case "SessionStart":
 		ev.quiet, err = s.warmSessionStart(ctx, t, x, ev, at)
 	case "UserPromptSubmit":
-		if ev.typed, err = s.recogniseTyped(ctx, t, x.ID, ev); err == nil {
+		if ev.typed, typedStepID, err = s.recogniseTypedWithStep(ctx, t, x.ID, ev); err == nil {
 			ev.quiet, err = s.warmQuietPrompt(ctx, t, x, ev)
 		}
 	}
 	if err != nil || ev.quiet {
 		return err
+	}
+	if ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" {
+		if err := s.bindSessionToStepTx(ctx, t, x, typedStepID, s.nowMS()); err != nil {
+			return err
+		}
 	}
 	switch ev.Event {
 	case "SessionStart", "UserPromptSubmit":
@@ -2137,6 +2143,13 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		if starting == 0 {
 			if err := s.stopStep(ctx, t, x.ID, reason, why); err != nil {
 				s.log.WarnContext(ctx, "autopilot at session end", "session", x.ID, "err", err)
+			}
+		}
+		if ev.EndReason != "clear" {
+			// A started autopilot dispatch whose session just ended releases its active_issue lock immediately.
+			if _, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL
+				WHERE active_issue IS NOT NULL AND state = ? AND next_session = ?`, StepStarted, x.ID); err != nil {
+				s.log.WarnContext(ctx, "clear active dispatch at session end", "session", x.ID, "err", err)
 			}
 		}
 		t.emit(sessionEvent(EvSessionEnded, x, map[string]any{"reason": ev.EndReason}))

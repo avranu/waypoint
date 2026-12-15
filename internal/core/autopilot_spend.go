@@ -74,6 +74,7 @@ type weekReading struct {
 	at, reset time.Time
 	pct       float64
 	perHour   *float64
+	stale     bool
 }
 
 func (s *Service) weekReadingForPool(ctx context.Context, uid int64, pool string, now time.Time) (*weekReading, error) {
@@ -85,6 +86,12 @@ func (s *Service) weekReadingForPool(ctx context.Context, uid int64, pool string
 		return nil, err
 	}
 	r := &weekReading{at: msTime(l.SeenAt), reset: msTime(l.Reset), pct: l.Last().Pct}
+	// Starting extra spend-left sessions requires a fresh upper bound on usage:
+	// never extrapolate 0 burn rate from a reading older than quota.Fresh.
+	if now.Sub(r.at) >= quota.Fresh {
+		r.stale = true
+		return r, nil
+	}
 	if now.Sub(r.at) > time.Hour {
 		r.perHour = ptrOf(0.0)
 		return r, nil
@@ -201,6 +208,11 @@ func (s *Service) spendPlanForPool(ctx context.Context, uid int64, activePool st
 		default:
 			p.Why = "no quota reading for this week yet: Claude Code's status line posts one while a session runs"
 		}
+		return p, nil
+	}
+	if r.stale {
+		p.ResetsAt = ptrOf(r.reset)
+		p.Why = fmt.Sprintf("the latest quota reading (%.0f%%) is over %s old, so it waits for a fresh reading before starting extra sessions", r.pct, hoursWords(quota.Fresh.Hours()))
 		return p, nil
 	}
 	p.ResetsAt = ptrOf(r.reset)
