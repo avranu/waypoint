@@ -433,7 +433,7 @@ func TestFableEscalationRaisesAHighStakesReviewer(t *testing.T) {
 	claim := func() (in AgentJob) {
 		t.Helper()
 		if err := a.s.write(a.ctx, SystemActor(), func(tx *tx) error {
-			got, err := a.s.escalateClaim(a.ctx, tx, box, &claimedJob{id: j.ID, sourceID: other, cli: "claude", source: auditSource, input: string(raw)})
+			got, err := a.s.escalateClaim(a.ctx, tx, box, &claimedJob{id: j.ID, sourceID: other, cli: "claude", source: auditSource, input: raw})
 			if err != nil {
 				return err
 			}

@@ -425,11 +425,11 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		return failed("%v", err)
 	}
 	jobDrv = drv
-	fmt.Fprintf(run.out, "Running %s%s\n", bin, map[string]string{"read": " (read only)", "edit_run": " (may run commands)"}[in.perm()])
+	raised := ""
 	if in.EscalatedFrom != "" {
-		fmt.Fprintf(run.out, "Temporary Fable escalation: %s -> %s (%s)\n", in.EscalatedFrom, in.Model, in.EscalatedReason)
+		raised = fmt.Sprintf("Temporary Fable escalation: %s -> %s (%s)\n", in.EscalatedFrom, in.Model, in.EscalatedReason)
 	}
-	fmt.Fprintln(run.out)
+	fmt.Fprintf(run.out, "Running %s%s\n%s\n", bin, map[string]string{"read": " (read only)", "edit_run": " (may run commands)"}[in.perm()], raised)
 
 	runCtx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)

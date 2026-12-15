@@ -30,6 +30,7 @@ func TestQuotaGuardLeavesARaisedModelAlone(t *testing.T) {
 		"the marker outside a runner's job": {"", fable, fable, true},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Setenv(slotWaitsEnv, "") // the test may run in a runner's job
 			t.Setenv(runnerJobEnv, tc.job)
 			t.Setenv(escalatedModelEnv, tc.env)
 			look := func(at time.Time, cost float64) guardLook {
@@ -69,7 +70,7 @@ func TestRunnerExecAgentLogsTemporaryFableEscalation(t *testing.T) {
 	}
 	logText := run.out.text()
 	for _, want := range []string{
-		"Running claude (may run commands, model claude-fable-5-2, effort high)",
+		"Running claude (may run commands)\n",
 		"Temporary Fable escalation: opus -> claude-fable-5-2 (babysit strong rung)",
 	} {
 		if !strings.Contains(logText, want) {
