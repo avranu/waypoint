@@ -735,19 +735,41 @@ func TestOverdueRoundOnShortHoldFailsInsteadOfDeferring(t *testing.T) {
 	a, _, _ := heldEnv(t)
 	a.stopWith("Waiting for the review.")
 	roundID := a.step().reviewID.Int64
-	a.setClock(a.clockNow().Add(heldScreenWait + roundLimitWait + time.Hour))
-	hour := a.clockNow().UnixMilli() - a.clockNow().UnixMilli()%3_600_000
-	for i := range int64(4) {
-		a.exec2(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
-			a.admin.User.ID, hour+i*3_600_000, "box", "s", "", "claude-opus-5-5", 5_000_000)
+	runaway := func() {
+		hour := a.clockNow().UnixMilli() - a.clockNow().UnixMilli()%3_600_000
+		for i := range int64(4) {
+			a.exec2(`INSERT INTO usage_hours(user_id, hour, machine, session, repo, model, output) VALUES (?,?,?,?,?,?,?)`,
+				a.admin.User.ID, hour+i*3_600_000, "box", "s", "", "claude-opus-5-5", 5_000_000)
+		}
+	}
+	told := func(title string) int {
+		var n int
+		if err := a.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE kind = ? AND title = ?`, NotifyAutopilot, title).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
 	}
 	review, err := roundByID(a.ctx, a.s.db.R, roundID)
 	if err != nil || review == nil || review.state != RoundPending {
 		t.Fatalf("round %d = %+v, %v; want pending", roundID, review, err)
 	}
+	// First the hold's own notice, within the window: "waiting" (audit 4748.2).
+	a.setClock(a.clockNow().Add(heldScreenWait + time.Hour))
+	runaway()
+	if overdue, err := a.s.roundOverdue(a.ctx, a.step(), review, a.s.nowMS()); err != nil || overdue {
+		t.Fatalf("roundOverdue inside the window = %v, %v; want held", overdue, err)
+	}
+	if n := told("A review is waiting on a usage limit"); n != 1 {
+		t.Fatalf("waiting notices = %d, want 1", n)
+	}
+	a.setClock(a.clockNow().Add(roundLimitWait + time.Hour))
+	runaway()
 	overdue, err := a.s.roundOverdue(a.ctx, a.step(), review, a.s.nowMS())
 	if err != nil || !overdue {
 		t.Fatalf("roundOverdue = %v, %v; want overdue", overdue, err)
+	}
+	if n := told("A review gave up waiting on a usage limit"); n != 1 {
+		t.Fatalf("gave-up notices = %d, want 1 (the waiting notice's key must not suppress it)", n)
 	}
 	var state, reason string
 	if err := a.s.db.R.QueryRow(`SELECT state, reason FROM work_log WHERE id = ?`, roundID).Scan(&state, &reason); err != nil {

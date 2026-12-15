@@ -3369,7 +3369,7 @@ func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRo
 	}
 	if shortHeld != "" {
 		reason = fmt.Sprintf("a usage limit held it: %s", shortHeld)
-		s.tellOnce(ctx, st, shortKey, "A review gave up waiting on a usage limit",
+		s.tellOnce(ctx, st, shortKey+":gave-up", "A review gave up waiting on a usage limit",
 			fmt.Sprintf("%s's adversarial review isn't waiting on this limit any longer: %s. Waypoint opens the pull request without it.", s.projectKeyOf(ctx, st.projectID), shortHeld))
 	}
 	if aid, err := s.effectiveRoundAuditID(ctx, s.db.R, review.id); err != nil {
