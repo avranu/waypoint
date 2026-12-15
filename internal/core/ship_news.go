@@ -200,13 +200,20 @@ func (w *shipWaits) reviewHeld(session int64, key shipWaitKey, now time.Time) bo
 	return e != nil && (e.open > e.checksOpen || now.Before(e.reviewUntil))
 }
 
-// roundShipWaiting reports whether session is actively waiting in wp ship's
-// AwaitShipNewsFor for review's task or branch.
+// roundShipWaiting reports whether session has an open wp ship review wait
+// (AwaitShipNewsFor) — or one within its shipWaitLinger reconnect window —
+// for review's task or branch.
 func (s *Service) roundShipWaiting(sessionID int64, r *roundRow, now time.Time) bool {
 	if sessionID == 0 || r == nil {
 		return false
 	}
 	return s.shipWaits.reviewHeld(sessionID, waitKey(r.issueID, r.branch), now)
+}
+
+// cliShipWaiting reports whether a CLI-polled session has an open or lingering
+// wp ship review wait (AwaitShipNewsFor) for review's task or branch (WP-2418).
+func (s *Service) cliShipWaiting(x *AgentSession, r *roundRow, now time.Time) bool {
+	return cliPolledSession(x) && s.roundShipWaiting(x.ID, r, now)
 }
 
 // openShipWait registers a wait of the session on the task's round; the
@@ -443,8 +450,8 @@ func (s *Service) AwaitShipNewsFor(ctx context.Context, actor *Actor, cliID, mac
 	}
 }
 
-// wakeShipWaitingStep: a session entering AwaitShipNewsFor for its pending
-// review round is actively waiting for that round's outcome, not in an
+// wakeShipWaitingStep: a CLI-polled session entering AwaitShipNewsFor for its
+// pending review round is waiting for that round's outcome, not in an
 // interactive turn. If its autopilot step was parked in WaitPrompted before
 // the wait opened, make the step due now and advance it so findings or a
 // clean PR wake this AwaitShipNewsFor call immediately (WP-2418).
@@ -461,7 +468,7 @@ func (s *Service) wakeShipWaitingStep(ctx context.Context, session, task int64, 
 	}
 	now := s.nowMS()
 	x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, session), now)
-	if err != nil || (!cliPolledSession(x) && x.State != SessionWorking) {
+	if err != nil || !s.cliShipWaiting(x, r, s.now()) {
 		return
 	}
 	if st.dueAt > now {
@@ -470,9 +477,8 @@ func (s *Service) wakeShipWaitingStep(ctx context.Context, session, task int64, 
 			return
 		}
 		st.dueAt = now
-	} else if !cliPolledSession(x) {
-		return
 	}
+	s.log.InfoContext(ctx, "autopilot: waking WaitPrompted step for ship wait", "step", st.id, "round", r.id, "session", session)
 	s.goBG(func() {
 		if err := s.advanceStep(context.WithoutCancel(ctx), st); err != nil {
 			if readFault(err) && !missingOrDenied(err) {

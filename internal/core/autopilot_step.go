@@ -1079,8 +1079,12 @@ func squeezeSpace(s string) string { return strings.Join(strings.Fields(s), " ")
 // Stop has the review come a minute later (the minute in which keep still
 // keeps the session). A review job on its way stands down, as it asks before
 // it types; an early compaction not yet run is called off, and the review's
-// job compacts the session from its transcript when it comes. It says whether
-// there was such a review.
+// job compacts the session from its transcript when it comes. Exception
+// (WP-2418): when a CLI-polled session has an open or lingering AwaitShipNewsFor
+// wait for this pending round and the step is not StepStarting (which may still
+// hold a queued job or reserved next_issue to release), the step stays as-is so
+// findings can be delivered into the wait without demoting to WaitPrompted.
+// It says whether there was such a review.
 func (s *Service) reviewWaitsForPerson(ctx context.Context, t *tx, x *AgentSession) (bool, error) {
 	sessionID := x.ID
 	var id int64
@@ -1098,10 +1102,8 @@ func (s *Service) reviewWaitsForPerson(ctx context.Context, t *tx, x *AgentSessi
 	if err != nil || r == nil || r.state != RoundPending {
 		return false, err
 	}
-	// A CLI-polled session actively waiting in wp ship's AwaitShipNewsFor for
-	// this pending round isn't in an interactive turn; don't demote its step
-	// to WaitPrompted or push due_at out while it waits for findings (WP-2418).
-	if state != StepStarting && cliPolledSession(x) && s.roundShipWaiting(sessionID, r, s.now()) {
+	if state != StepStarting && s.cliShipWaiting(x, r, s.now()) {
+		s.log.InfoContext(ctx, "autopilot: keeping pending review step for active ship wait", "step", id, "round", r.id, "session", sessionID)
 		return true, nil
 	}
 	if state == StepStarting && next.Valid {
@@ -1813,15 +1815,14 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	if pending != nil && prompted == 0 && now-st.stopAt <= autopilotNewsWait.Milliseconds() && s.blockingNews(ctx, s.db.R, x.ID) {
 		return s.stepUpdate(ctx, st.id, StepWaiting, WaitNews, "news it is blocked on is about to wake it; "+pending.label()+"'s adversarial review is typed in after it", now+autopilotRetry.Milliseconds())
 	}
-	// A session actively waiting in wp ship's AwaitShipNewsFor for this pending
-	// round is blocked on Waypoint delivering the round's outcome, not in an
-	// interactive turn (WP-2418). For CLI-polled sessions, deliverCLIReview
-	// feeds AwaitShipNewsFor without typing into tmux; for a SessionWorking
-	// Claude session, falling through to the SessionWorking check below still
-	// prevents tmux typing while allowing >30m quota release.
-	shipWaiting := s.roundShipWaiting(x.ID, pending, s.now()) && (cliPolledSession(x) || x.State == SessionWorking)
-	if prompted != 0 && !shipWaiting {
-		if x.State == SessionWorking || now-prompted < autopilotIdleHold.Milliseconds() {
+	// A CLI-polled session with an open or lingering AwaitShipNewsFor wait for
+	// this pending round is blocked on Waypoint delivering the round's outcome,
+	// not in an interactive turn (WP-2418). deliverCLIReview feeds AwaitShipNewsFor
+	// without typing into tmux or pushing while the wait is held.
+	if prompted != 0 {
+		if s.cliShipWaiting(x, pending, s.now()) {
+			s.log.InfoContext(ctx, "autopilot: bypassing WaitPrompted for active ship wait", "step", st.id, "round", pending.id, "session", x.ID)
+		} else if x.State == SessionWorking || now-prompted < autopilotIdleHold.Milliseconds() {
 			due := max(now+autopilotRetry.Milliseconds(), prompted+autopilotIdleHold.Milliseconds())
 			return s.stepUpdate(ctx, st.id, StepWaiting, WaitPrompted, reviewWaitsForYou(pending.label()), due)
 		}
