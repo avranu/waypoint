@@ -147,9 +147,6 @@ func (p *runnerProc) runAuditScout(
 		// for the synthesizing reviewer so scout cannot starve final synthesis.
 		if rem := time.Until(dl) - 30*time.Second; rem > 0 {
 			half := rem / 2
-			if half < 30*time.Second {
-				half = min(rem, 30*time.Second)
-			}
 			if batchTimeout > half {
 				batchTimeout = half
 			}
