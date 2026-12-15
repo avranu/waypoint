@@ -984,6 +984,12 @@ func panelProblemMatchesFinding(p panelProblem, title, path string, line int, pr
 	if strings.EqualFold(strings.TrimSpace(verdict), VerdictRefuted) {
 		return false
 	}
+	fPath := strings.TrimPrefix(strings.TrimSpace(path), "./")
+	if p.normPath != fPath {
+		return false
+	}
+	// Lead IDs are per-run ordinals (claims.1), so the same ID on another
+	// file names another lead: an ID match only counts on the same path.
 	if len(p.leadIDs) > 0 && lead != "" {
 		existingIDs := leadIDs(lead)
 		for _, id := range p.leadIDs {
@@ -991,10 +997,6 @@ func panelProblemMatchesFinding(p panelProblem, title, path string, line int, pr
 				return true
 			}
 		}
-	}
-	fPath := strings.TrimPrefix(strings.TrimSpace(path), "./")
-	if p.normPath != fPath {
-		return false
 	}
 	sameTitle := strings.EqualFold(strings.TrimSpace(p.title), strings.TrimSpace(title))
 	if p.normPath == "" {
@@ -1242,6 +1244,11 @@ func (s *Service) promoteConfirmedPanelOnFailureTx(ctx context.Context, t *tx, a
 		return nil, nil
 	}
 	if a.targetFamily != "" || isFamilyAuditKey(a.requestKey) {
+		return nil, nil
+	}
+	// A bar demanding a stronger model than Haiku/Sonnet must not end done on
+	// Haiku-only findings: it stays failed/limited at the requested bar.
+	if !sonnetMeetsBar(a.Weakest) {
 		return nil, nil
 	}
 	if s.pendingRoundOwnsPanelQ(ctx, t, a) {

@@ -563,6 +563,22 @@ func TestPanelHandoffGuardsAndEdgeCases(t *testing.T) {
 		if ae.s.tryPanelSynthesizerFallback(ae.ctx, a, nil) {
 			t.Fatal("stale-head panel runs must not trigger synthesizer fallback")
 		}
+		// Positive control: the same audit on the matching head hands off, so
+		// the refusals above come from the guards under test and not from an
+		// unrelated early return (runner, forge, sibling).
+		match := *a
+		match.ToSHA = "oldhead"
+		match.chain = []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}}
+		match.Attempts = []AuditAttempt{{Model: "gateway/audit", Outcome: "busy", Error: "rate_limit"}}
+		match.Models = nil
+		if !ae.s.tryPanelSynthesizerFallback(ae.ctx, &match, nil) {
+			t.Fatal("matching-head round audit with confirmed leads must hand off to claude/sonnet")
+		}
+		// And the PR-audit key on the same matching head still refuses.
+		prAudit.ToSHA = "oldhead"
+		if ae.s.tryPanelSynthesizerFallback(ae.ctx, prAudit, nil) {
+			t.Fatal("non-round audit must stay refused on a matching head")
+		}
 		a.ToSHA = "oldhead"
 		ae.s.auditSpent.note(ae.s.now(), ae.admin.User.ID, "claude", "sonnet")
 		if ae.s.tryPanelSynthesizerFallback(ae.ctx, a, nil) {
@@ -632,4 +648,187 @@ func TestPanelHandoffGuardsAndEdgeCases(t *testing.T) {
 			t.Fatal("refuted reviewer finding must not suppress confirmed panel lead promotion")
 		}
 	})
+}
+
+func TestPanelFailurePromotionRefusesBarAboveSonnet(t *testing.T) {
+	fx := newHelperFixture(t)
+	proj := fx.project(fx.admin, "OpusBar", "kanban")
+	aid := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, request_key, purpose, weakest, owner_id, created_at, from_sha, to_sha)
+		VALUES (?, 0, 'me/app', 'pr', 'feat', 'running', 'pr-audit:98:1', '', 'claude-opus-5-5', ?, 1, 'aaaaaaa', 'bbbbbbb')`, proj.ID, fx.admin.User.ID)
+	a, _ := fx.s.auditRow(fx.ctx, aid)
+	a.HelperRuns = []AuditHelperRun{{
+		Check: "claims", State: "done", From: "aaaaaaa", To: "bbbbbbb",
+		Leads: []PanelLead{{ID: "claims.1", Title: "Bug", Severity: "high", Path: "a.go", Line: 1, Problem: "p", Confirmed: true}},
+	}}
+	fx.s.endAudit(fx.ctx, a, AuditLimited, "usage limit", nil)
+	got, _ := fx.s.auditRow(fx.ctx, aid)
+	_ = fx.s.loadFindings(fx.ctx, got)
+	if got.Status != AuditLimited || len(got.Findings) != 0 {
+		t.Fatalf("opus-bar audit ended status=%q findings=%d, want limited with no Haiku findings", got.Status, len(got.Findings))
+	}
+}
+
+func TestPanelProblemMatchesFindingLeadIDNeedsSamePath(t *testing.T) {
+	p := panelProblem{leadIDs: []string{"claims.1"}, title: "Alpha", path: "internal/provider/sandbase.go", normPath: "internal/provider/sandbase.go", line: 10, problem: "alpha problem text", gist: strings.Fields("alpha problem")}
+	if panelProblemMatchesFinding(p, "Beta", "internal/catalog/breaker.go", 300, "unrelated beta defect", "", "claims.1") {
+		t.Error("same per-run lead ID on a different file must not suppress a distinct lead")
+	}
+	if !panelProblemMatchesFinding(p, "Beta", "internal/provider/sandbase.go", 300, "unrelated beta defect", "", "claims.1") {
+		t.Error("same lead ID on the same file must match")
+	}
+}
+
+func TestDedupPanelLeadsMergeRulesAndOrdering(t *testing.T) {
+	lead := func(id, title, sev, path string, line int, problem string) PanelLead {
+		return PanelLead{ID: id, Title: title, Severity: sev, Path: path, Line: line, Problem: problem, Confirmed: true, ReadSeverity: sev}
+	}
+	t.Run("path-less leads merge only on the same title", func(t *testing.T) {
+		items := dedupPanelLeads([]AuditHelperRun{
+			{Check: "claims", State: "done", Leads: []PanelLead{lead("claims.1", "Spec gap", "low", "", 0, "no path one")}},
+			{Check: "complete", State: "done", Leads: []PanelLead{lead("complete.1", "spec gap", "medium", "", 0, "no path two")}},
+			{Check: "design", State: "done", Leads: []PanelLead{lead("design.1", "Other gap", "low", "", 0, "no path three")}},
+		})
+		if len(items) != 2 {
+			t.Fatalf("got %d items (%+v), want 2", len(items), items)
+		}
+		var merged *panelProblem
+		for i := range items {
+			if len(items[i].checks) == 2 {
+				merged = &items[i]
+			}
+		}
+		if merged == nil || len(merged.leadIDs) != 2 || merged.sev != "medium" {
+			t.Fatalf("merged = %+v, want both lead IDs and the worse severity", merged)
+		}
+	})
+	t.Run("close lines with similar problem text merge and worst severity sorts first", func(t *testing.T) {
+		items := dedupPanelLeads([]AuditHelperRun{
+			{Check: "quality", State: "done", Leads: []PanelLead{
+				lead("quality.1", "Minor nit", "low", "z.go", 400, "unrelated cosmetic nit here"),
+				lead("quality.2", "Cap rests wrongly", "critical", "a.go", 50, "the daily cap rests one hour instead of until midnight UTC"),
+			}},
+			{Check: "claims", State: "done", Leads: []PanelLead{
+				lead("claims.1", "Breaker rest period", "high", "a.go", 53, "daily cap rests one hour instead of until midnight UTC reset"),
+			}},
+		})
+		if len(items) != 2 {
+			t.Fatalf("got %d items (%+v), want the near-duplicate pair merged", len(items), items)
+		}
+		if items[0].sev != "critical" || len(items[0].leadIDs) != 2 || items[1].sev != "low" {
+			t.Fatalf("order/merge wrong: %+v", items)
+		}
+	})
+}
+
+func TestPanelRunHasConfirmedNegativeCases(t *testing.T) {
+	unconfirmed := []PanelLead{{ID: "claims.1", Title: "Maybe", Severity: "low", Path: "a.go", Line: 1, Problem: "p"}}
+	confirmed := []PanelLead{{ID: "claims.1", Title: "Bug", Severity: "high", Path: "a.go", Line: 1, Problem: "p", Confirmed: true}}
+	for name, tc := range map[string]struct {
+		run  AuditHelperRun
+		want bool
+	}{
+		"done with only unconfirmed leads": {AuditHelperRun{Check: "claims", State: "done", Leads: unconfirmed}, false},
+		"failed run with confirmed leads":  {AuditHelperRun{Check: "claims", State: "failed", Leads: confirmed}, false},
+		"verify stage is never a panel":    {AuditHelperRun{Check: helperVerify, State: "done", Leads: confirmed}, false},
+		"partial run with confirmed lead":  {AuditHelperRun{Check: "claims", State: "partial", Leads: confirmed}, true},
+		"done run with confirmed lead":     {AuditHelperRun{Check: "claims", State: "done", Leads: confirmed}, true},
+	} {
+		if got := panelRunHasConfirmed(tc.run); got != tc.want {
+			t.Errorf("%s: panelRunHasConfirmed = %v, want %v", name, got, tc.want)
+		}
+	}
+}
+
+func TestPanelSynthesizerFallbackGuardsRefuseWithConfirmedLeads(t *testing.T) {
+	ae := newAgentEnv(t)
+	taskGateway(t, ae.s)
+	ae.runner(ae.admin, "box2", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude"}}
+		r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+	})
+	mk := func() *CodeAudit {
+		return &CodeAudit{
+			ID: 12, projectID: ae.p.ID, forgeID: ae.f.ID, Repo: "me/app", ownerID: ae.admin.User.ID,
+			requestKey: "review-round:77", ToSHA: "oldhead",
+			chain:    []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}},
+			Attempts: []AuditAttempt{{Model: "gateway/audit", Outcome: "busy", Error: "rate_limit"}},
+			HelperRuns: []AuditHelperRun{{
+				Check: "claims", State: "done", From: "aaaaaaa", To: "oldhead",
+				Leads: []PanelLead{{ID: "claims.1", Title: "Bug", Severity: "high", Path: "a.go", Line: 1, Problem: "p", Confirmed: true}},
+			}},
+		}
+	}
+	if !ae.s.tryPanelSynthesizerFallback(ae.ctx, mk(), nil) {
+		t.Fatal("control: baseline audit must hand off")
+	}
+	t.Run("claude/sonnet already in the chain", func(t *testing.T) {
+		a := mk()
+		a.chain = append(a.chain, claudeSonnetAuditModel)
+		if ae.s.tryPanelSynthesizerFallback(ae.ctx, a, nil) {
+			t.Fatal("must not append a second claude/sonnet")
+		}
+	})
+	t.Run("chain already at the model cap", func(t *testing.T) {
+		a := mk()
+		for len(a.chain) < auditMaxModels {
+			a.chain = append(a.chain, AgentModel{CLI: "codex", Model: fmt.Sprintf("m%d", len(a.chain))})
+		}
+		if ae.s.tryPanelSynthesizerFallback(ae.ctx, a, nil) {
+			t.Fatal("must not grow a chain past auditMaxModels")
+		}
+	})
+	t.Run("last attempt spent a claude model", func(t *testing.T) {
+		a := mk()
+		a.Attempts = []AuditAttempt{{Model: "claude/haiku", Outcome: "spent", Error: "usage limit"}}
+		if ae.s.tryPanelSynthesizerFallback(ae.ctx, a, nil) {
+			t.Fatal("a spent Claude quota must not be retried as the synthesizer")
+		}
+	})
+	t.Run("bar above sonnet", func(t *testing.T) {
+		a := mk()
+		a.Weakest = "claude-opus-5-5"
+		if ae.s.tryPanelSynthesizerFallback(ae.ctx, a, nil) {
+			t.Fatal("sonnet must not synthesize for a bar demanding a stronger model")
+		}
+	})
+}
+
+// TestPlanByReviewerLowQuotaDeliversConfirmedPanelLeads proves a low Claude
+// quota does not close the round clean over confirmed Haiku panel leads that
+// were already paid for: they reach the session's own review prompt (WP-2391).
+func TestPlanByReviewerLowQuotaDeliversConfirmedPanelLeads(t *testing.T) {
+	a, _ := auditAPEnv(t)
+	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Low quota with leads", Agent: "claude", Priority: "high"})
+	a.finish(first.Key)
+	a.grokPR(first.ID, 9, "aaa")
+	fiveReset := a.clockNow().Add(2 * time.Hour).UTC().Truncate(time.Second)
+	if _, err := a.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+		a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 87.0, fiveReset.UnixMilli(), "box"); err != nil {
+		t.Fatal(err)
+	}
+	a.stopWith("Shipped as #9.")
+	a.tick(61 * time.Second)
+	st := a.step()
+	round := a.round(st.reviewID.Int64)
+	ra, err := a.s.roundAuditOf(a.ctx, round.id)
+	if err != nil || ra.id == 0 {
+		t.Fatalf("roundAuditOf = %+v, %v", ra, err)
+	}
+	later := a.s.now().Add(time.Hour)
+	a.s.requeueAudit(a.ctx, &CodeAudit{ID: ra.id, Status: AuditRunning, HelperRuns: []AuditHelperRun{{
+		Check: "claims", State: "done", From: "aaaaaaa", To: "bbbbbbb",
+		Leads: []PanelLead{{
+			ID: "claims.1", Title: "Daily cap rests 1h", Severity: "high",
+			Path: "internal/catalog/breaker.go", Line: 368, Problem: "rests 1h not 00:00 UTC",
+			Confirmed: true, ReadSeverity: "high", Evidence: "breaker.go:368 verified",
+		}},
+	}}}, 0, 1, &later)
+
+	plan, err := a.s.planByReviewer(a.ctx, st, round, nil, nil, reviewPlan{prompt: "Review the change."}, "no Claude review could be started", ra.at, a.clockNow().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan.prompt, "Daily cap rests 1h") {
+		t.Fatalf("low-quota round dropped confirmed panel leads: prompt=%q", plan.prompt)
+	}
 }

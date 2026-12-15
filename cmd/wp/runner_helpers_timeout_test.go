@@ -77,7 +77,7 @@ exec sleep 30
 		work: t.TempDir(),
 		run:  &jobRun{out: newLogSink()},
 	}
-	_, _, err := env.haikuRun(context.Background(), "hello", `{"type":"object"}`, 300*time.Millisecond)
+	_, _, err := env.haikuRun(context.Background(), "hello", `{"type":"object"}`, 3*time.Second)
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
@@ -86,6 +86,42 @@ exec sleep 30
 		if !strings.Contains(msg, want) {
 			t.Errorf("timeout error %q missing diagnostic %q", msg, want)
 		}
+	}
+}
+
+// TestHelperTraceSummaryWording proves the summary uses singular wording for
+// one turn / one tool call, stays empty before any event, and that a timeout
+// with no events keeps the plain time-limit message.
+func TestHelperTraceSummaryWording(t *testing.T) {
+	var empty helperTrace
+	if got := empty.summary(); got != "" {
+		t.Errorf("empty trace summary = %q, want empty", got)
+	}
+	var one helperTrace
+	one.observe([]byte(`{"type":"assistant","message":{"id":"msg_1","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"a.go"}}]}}`))
+	got := one.summary()
+	if !strings.Contains(got, "1 turn,") || strings.Contains(got, "1 turns") || !strings.Contains(got, "1 tool call,") || strings.Contains(got, "1 tool calls") {
+		t.Errorf("single-turn summary = %q, want singular '1 turn' and '1 tool call'", got)
+	}
+}
+
+// TestHaikuRunModelTimeoutWithoutEventsKeepsPlainMessage proves a helper that
+// printed nothing before its limit reports the plain time-limit message, with
+// no turn or tool-call diagnostic.
+func TestHaikuRunModelTimeoutWithoutEventsKeepsPlainMessage(t *testing.T) {
+	fakeCLI(t, "claude", "#!/bin/sh\nexec sleep 30\n")
+	env := &helperEnv{
+		h:    &auditHelpers{Model: "haiku"},
+		bin:  "claude",
+		work: t.TempDir(),
+		run:  &jobRun{out: newLogSink()},
+	}
+	_, _, err := env.haikuRun(context.Background(), "hello", `{"type":"object"}`, 300*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "time limit") {
+		t.Fatalf("err = %v, want a time-limit error", err)
+	}
+	if strings.Contains(err.Error(), "turn") || strings.Contains(err.Error(), "tool call") {
+		t.Errorf("err = %q, want no diagnostic when no event arrived", err)
 	}
 }
 
