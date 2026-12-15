@@ -25,6 +25,10 @@ type ShellCmd struct {
 
 	Detached bool
 
+	// InLoop: it runs in the condition or body of a while, until, for or
+	// select, or in a substitution there.
+	InLoop bool
+
 	// Cut, on the last command of a line, says the parser did not read all of
 	// the line as bash does: it nests deeper than the parser reads
 	// (shellMaxNest), or holds a (( or $(( the parser could not tell from
@@ -61,6 +65,7 @@ type shellParser struct {
 	cut     bool
 	fd      string // the descriptor number just read before a redirect (2 in 2> F)
 	scan    int    // the bytes arithEnd may still look at
+	looped  bool   // what is read now stands in a loop
 }
 
 const shellMaxNest = 12
@@ -79,6 +84,7 @@ func ParseShell(s string) []*ShellCmd {
 }
 
 // shellKeywords begin a command without being one.
+// for and select stay words (see list), as a command's name.
 var shellKeywords = map[string]bool{"then": true, "do": true, "else": true, "elif": true, "if": true, "while": true, "until": true, "!": true, "{": true, "}": true, "fi": true, "done": true, "esac": true}
 
 func isShellMeta(c byte) bool {
@@ -116,6 +122,8 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 	defer func() { p.end = prevEnd }()
 	p.nest++
 	defer func() { p.nest-- }()
+	outerLoop, loops := p.looped, 0 // the loops open in this list
+	defer func() { p.looped = outerLoop }()
 	var out []*ShellCmd
 	cur := &ShellCmd{}
 	pipe := false
@@ -131,7 +139,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 		added := false
 		// A command of only an input redirect is kept too: $(< F) reads F.
 		if len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0 {
-			cur.PipeIn, cur.AndIn, cur.Group = pipe, and && !cut, grp
+			cur.PipeIn, cur.AndIn, cur.Group, cur.InLoop = pipe, and && !cut, grp, p.looped
 			out = append(out, cur)
 			pipe, and, cut, added = nextPipe, false, false, true
 		} else if math {
@@ -247,8 +255,17 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 				p.fd = w
 				continue
 			}
-			if len(cur.Words) == 0 && !quoted && shellKeywords[w] {
-				continue
+			if len(cur.Words) == 0 && !quoted {
+				switch w {
+				case "while", "until", "for", "select":
+					loops++
+				case "done":
+					loops = max(loops-1, 0)
+				}
+				p.looped = outerLoop || loops > 0
+				if shellKeywords[w] {
+					continue
+				}
 			}
 			cur.Words = append(cur.Words, w)
 			cur.Open = append(cur.Open, p.open)
