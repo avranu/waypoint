@@ -782,6 +782,15 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		}
 		a.finishAudit(audit, "done", "Merge reads a nil map")
 		a.tick(time.Second)
+		// The audit was taken while the reviewer held the Haiku panel, so it
+		// ran without it: the round asks one fresh reviewer for the panel
+		// (audit 4635.1), and goes on the audit's findings once that one
+		// fails too.
+		if len(a.jobs) != 0 {
+			t.Fatalf("prompted before a fresh reviewer ran the Haiku checks: %+v", a.jobs)
+		}
+		a.endReviewer(box, "failed")
+		a.tick(time.Second)
 		var in AutopilotJob
 		if len(a.jobs) != 1 || json.Unmarshal(a.jobs[0].Input, &in) != nil || !strings.Contains(in.Review, "Merge reads a nil map") {
 			t.Fatalf("jobs = %+v", a.jobs)
