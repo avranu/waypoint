@@ -462,7 +462,7 @@ printf '%s\n' '{"result":"{\"summary\":\"Direct review.\",\"findings\":[]}","usa
 func TestAuditShowExposesScoutTelemetry(t *testing.T) {
 	a := auditView{
 		ID:     4474,
-		Repo:   "Jess/openllms",
+		Repo:   "owner/repo",
 		Target: "branch",
 		Ref:    "t3/add-sandbase-support",
 		Base:   "main",

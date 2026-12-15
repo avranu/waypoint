@@ -314,7 +314,7 @@ func TestSummarizeAndRenderReviewerBrief(t *testing.T) {
 	b := &Bundle{
 		Meta: BundleMeta{
 			ID:         "20261214-120000-abc123",
-			RepoSlug:   "jess/waypoint",
+			RepoSlug:   "owner/waypoint",
 			HeadSHA:    "abcdef1234567890",
 			Models:     []string{"claude/haiku"},
 			DurationMS: 42000,
