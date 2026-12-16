@@ -408,9 +408,9 @@ func TestPeriodicReviewHealthSnapshotCollectors(t *testing.T) {
 		Problems:   periodicreview.ProblemsSnapshot{UnackedProblems: 99},
 	}
 	quietBytes, _ := json.Marshal(quietBase)
-	exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, snapshot_json, started_at, finished_at) VALUES
-		(?, 'daily', '2026-10-03', 'scheduled', 'done', ?, ?, ?),
-		(?, 'daily', '2026-10-04', 'scheduled', 'quiet', ?, ?, ?)`,
+	exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, server_wide, snapshot_json, started_at, finished_at) VALUES
+		(?, 'daily', '2026-10-03', 'scheduled', 'done', 0, ?, ?, ?),
+		(?, 'daily', '2026-10-04', 'scheduled', 'quiet', 0, ?, ?, ?)`,
 		p.ID, string(cleanBytes), nowMS-2*dayMS, nowMS-2*dayMS,
 		p.ID, string(quietBytes), nowMS-dayMS, nowMS-dayMS)
 
@@ -533,8 +533,8 @@ func TestPeriodicReviewBaselineSnapshot(t *testing.T) {
 	insert := func(status string, startedAt int64, key string) {
 		t.Helper()
 		snap := fmt.Sprintf(`{"project_key":%q,"captured_at":%q}`, ae.p.Key, time.UnixMilli(startedAt).UTC().Format(time.RFC3339))
-		if _, err := ae.s.db.W.Exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, snapshot_json, started_at)
-			VALUES (?, 'daily', ?, 'scheduled', ?, ?, ?)`, ae.p.ID, key, status, snap, startedAt); err != nil {
+		if _, err := ae.s.db.W.Exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, server_wide, snapshot_json, started_at)
+			VALUES (?, 'daily', ?, 'scheduled', ?, 0, ?, ?)`, ae.p.ID, key, status, snap, startedAt); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1544,9 +1544,9 @@ func TestPeriodicReviewCancelGuardInFlightAndOrphanRecovery(t *testing.T) {
 		id, _ := res.LastInsertId()
 		return id
 	}
-	qID := exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, started_at) VALUES (?, 'daily', 'orphan-q', 'manual', 'queued', ?)`, ae.p.ID, oldQueuedMS)
-	rID := exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, started_at) VALUES (?, 'weekly', 'orphan-r', 'manual', 'running', ?)`, ae.p.ID, oldActiveMS)
-	vID := exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, started_at) VALUES (?, 'monthly', 'orphan-v', 'manual', 'verifying', ?)`, ae.p.ID, oldActiveMS)
+	qID := exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, server_wide, started_at) VALUES (?, 'daily', 'orphan-q', 'manual', 'queued', 0, ?)`, ae.p.ID, oldQueuedMS)
+	rID := exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, server_wide, started_at) VALUES (?, 'weekly', 'orphan-r', 'manual', 'running', 0, ?)`, ae.p.ID, oldActiveMS)
+	vID := exec(`INSERT INTO periodic_review_runs(project_id, cadence, period_key, trigger_kind, status, server_wide, started_at) VALUES (?, 'monthly', 'orphan-v', 'manual', 'verifying', 0, ?)`, ae.p.ID, oldActiveMS)
 
 	ae.s.CheckPeriodicReviews(ae.ctx)
 

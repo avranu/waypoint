@@ -340,6 +340,13 @@ export interface PeriodicReviewFiledItem {
   check_id?: string
 }
 
+export interface PeriodicReviewAutoFix {
+  action: string
+  target: string
+  outcome: 'fixed' | 'failed' | 'skipped' | string
+  detail?: string
+}
+
 export interface PeriodicReviewDeterministicRecommendation {
   title: string
   check_id?: string
@@ -353,6 +360,7 @@ export interface PeriodicReviewReport {
   check_results: PeriodicReviewCheckResult[]
   findings: PeriodicReviewFinding[]
   filed_items?: PeriodicReviewFiledItem[]
+  auto_fixes?: PeriodicReviewAutoFix[]
   deterministic_graduations?: PeriodicReviewDeterministicRecommendation[]
   creative_observations?: string[]
 }
@@ -391,6 +399,8 @@ export interface PeriodicReviewRunSummary {
   coverage_checked?: number
   coverage_total?: number
   summary?: string
+  /** Written from server-wide telemetry this viewer can't see: the counts are left out too. */
+  report_withheld?: boolean
   error?: string
   started_at: string
   finished_at?: string | null

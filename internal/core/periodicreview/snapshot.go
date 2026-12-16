@@ -32,6 +32,9 @@ type Snapshot struct {
 	Heartbeats []CadenceHeartbeat `json:"heartbeats,omitempty"`
 	Anomalies  []Anomaly          `json:"anomalies,omitempty"`
 	Errors     []CheckError       `json:"errors,omitempty"`
+	// Triage is what the free model said of a clean snapshot (triage_on_quiet),
+	// whether or not it woke a reviewer.
+	Triage *CheckResult `json:"triage,omitempty"`
 }
 
 // CISnapshot captures CI backlog, queue waits, run durations, merge lag, and slow tests.
@@ -925,6 +928,7 @@ func StripServerWide(s *Snapshot) {
 		StuckSessions: s.Problems.StuckSessions,
 	}
 	s.Resources = ResourcesSnapshot{}
+	s.Triage = nil
 	s.ForgeSync.DaemonProbeStatus = ""
 	s.ForgeSync.DaemonVersion = ""
 	s.ForgeSync.DaemonProbeError = ""

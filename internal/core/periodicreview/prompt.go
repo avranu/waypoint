@@ -352,7 +352,7 @@ func buildReviewPrompt(projectKey, projectName, cadence string, cfg Config, snap
 
 	// Act-vs-ask policy respecting AutoFileTasks, AutoFileRequests, AutoFixSafe, and server-wide write safety.
 	b.WriteString("\n## Act vs. Ask Policy\n")
-	serverWideReadOnly := snap.ServerWide && !cfg.AllowServerWideAutoFile
+	serverWideReadOnly := cfg.ServerWideReadOnly(snap.ServerWide)
 	if !canRunCLI {
 		b.WriteString("- **No CLI/tools available**: You CANNOT run `wp new` or `wp request` in this gateway run. Leave `filed_items` empty (`[]`) and `filed_key` empty on every finding—NEVER fabricate filed issue or request keys. Put concrete recommended tasks or human requests in `findings[].recommended_action`, and set `needs_human_decision: true` when human judgment is required.\n")
 	} else if serverWideReadOnly {

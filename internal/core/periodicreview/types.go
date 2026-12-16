@@ -178,6 +178,14 @@ type Config struct {
 	Checks                  []CheckConfig   `json:"checks"`
 }
 
+// ServerWideReadOnly reports whether a run's reviewer must not write to
+// Waypoint: what it files is readable by the project, and a server-wide run's
+// telemetry isn't. Its prompt, its token and the check of what it filed all ask
+// this.
+func (c Config) ServerWideReadOnly(serverWide bool) bool {
+	return serverWide && !c.AllowServerWideAutoFile
+}
+
 // DefaultConfig returns the default periodic review configuration.
 // Master Enabled is false until a project opts in; individual cadences default
 // to deterministic-first (WakeOnlyOnChange=true) so healthy ticks burn zero

@@ -802,13 +802,17 @@ func formatHealthReviewRunsTable(runs []core.PeriodicReviewRunSummary) string {
 		}
 		filed := formatFiledCounts(len(r.FiledIssues), len(r.FiledRequests))
 		cov := formatCoverageBadge(r)
+		findings := strconv.Itoa(r.FindingsCount)
+		if r.ReportWithheld {
+			findings, filed, cov = "withheld", "-", "-"
+		}
 		page := r.PageCode
 		if page == "" {
 			page = "-"
 		}
 		started := r.StartedAt.UTC().Format("2006-01-02 15:04Z")
-		_, _ = fmt.Fprintf(tw, "#%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
-			r.ID, r.Cadence, r.PeriodKey, r.Status, model, r.FindingsCount, filed, cov, page, started)
+		_, _ = fmt.Fprintf(tw, "#%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			r.ID, r.Cadence, r.PeriodKey, r.Status, model, findings, filed, cov, page, started)
 	}
 	_ = tw.Flush()
 	return b.String()
@@ -873,6 +877,8 @@ func formatHealthReviewRunDetail(run core.PeriodicReviewRun) string {
 		}
 		b.WriteString(":\n")
 		b.WriteString("  " + strings.TrimSpace(run.Report.Summary) + "\n")
+	case run.ReportWithheld:
+		b.WriteString("\nThis review used server-wide telemetry: only instance admins can read its report.\n")
 	case strings.TrimSpace(run.ReportText) != "":
 		b.WriteString("\nSummary:\n")
 		b.WriteString("  " + strings.TrimSpace(run.ReportText) + "\n")
@@ -917,6 +923,18 @@ func formatHealthReviewRunDetail(run core.PeriodicReviewRun) string {
 			line := fmt.Sprintf("  - [%s] %s: %s", fi.Kind, fi.Key, fi.Title)
 			if fi.Reason != "" {
 				line += " (" + fi.Reason + ")"
+			}
+			b.WriteString(line + "\n")
+		}
+	}
+
+	// Fixes the reviewer made itself.
+	if run.Report != nil && len(run.Report.AutoFixes) > 0 {
+		fmt.Fprintf(&b, "\nAutomatic Fixes (%d):\n", len(run.Report.AutoFixes))
+		for _, fx := range run.Report.AutoFixes {
+			line := fmt.Sprintf("  - [%s] %s %s", fx.Outcome, fx.Action, fx.Target)
+			if fx.Detail != "" {
+				line += ": " + fx.Detail
 			}
 			b.WriteString(line + "\n")
 		}

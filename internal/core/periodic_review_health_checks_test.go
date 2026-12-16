@@ -181,6 +181,10 @@ func TestPeriodicReviewDeterministicFirstAndFreeTriage(t *testing.T) {
 		if !hasAnomalyCode(full.Snapshot.Anomalies, "cheap_triage_escalation") {
 			t.Fatalf("expected cheap_triage_escalation anomaly, got %+v", full.Snapshot.Anomalies)
 		}
+		// The triage itself is on record too, not only what it led to (4832.4).
+		if tr := full.Snapshot.Triage; tr == nil || tr.Status != "finding" || !strings.Contains(tr.Evidence, "free/triage-model") {
+			t.Fatalf("escalated run should record its triage and model, got %+v", tr)
+		}
 	})
 }
 
@@ -234,7 +238,7 @@ func TestPeriodicReviewForgeSyncHealth(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Mock live forge-sync /healthz returning HTTP 401 (like pre-0.20.0 jungu).
+	// Mock live forge-sync /healthz returning HTTP 401 (like a daemon that guards it).
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 	}))
@@ -782,5 +786,254 @@ func TestPeriodicReviewPromptAutoFixAndReadOnlySections(t *testing.T) {
 	pSW := periodicreview.BuildReviewPrompt("WP", "Waypoint", periodicreview.CadenceDaily, cfg, snapSW, periodicreview.Delta{})
 	if !strings.Contains(pSW, "read-only Waypoint token") {
 		t.Errorf("expected structural read-only token notice when ServerWide=true and AllowServerWideAutoFile=false")
+	}
+}
+
+// serverWideRun dispatches a scheduled daily run collected with server-wide
+// telemetry on an admin-only project, and returns its id.
+func serverWideRun(t *testing.T, ae *agentEnv, cfg periodicreview.Config) int64 {
+	t.Helper()
+	ae.s.diskSpace = healthyDiskSpace
+	ae.setClock(time.Date(2026, 10, 5, 7, 5, 0, 0, time.UTC))
+	nowMS := ae.clockNow().UnixMilli()
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `
+		INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count)
+		VALUES ('secret-host', 'disk fail', 'host-1', 'error', ?, ?, 3, ?, 3)`,
+		nowMS-3600_000, nowMS, nowMS-3600_000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+		t.Fatal(err)
+	}
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	runs, err := ae.s.ListPeriodicReviewRuns(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily, 10)
+	if err != nil || len(runs) != 1 || runs[0].Status != periodicreview.StatusRunning {
+		t.Fatalf("want one running server-wide run, got %+v err=%v", runs, err)
+	}
+	return runs[0].ID
+}
+
+func dailyOnlyConfig() periodicreview.Config {
+	cfg := periodicreview.DefaultConfig()
+	cfg.Enabled = true
+	cfg.Weekly.Enabled = false
+	cfg.Monthly.Enabled = false
+	return cfg
+}
+
+// A queued run whose stored snapshot can't be read has nothing to review and
+// is failed: it is never dispatched, least of all with a token that may write
+// (c10497).
+func TestPeriodicReviewQueuedRunWithUnreadableSnapshotIsNotDispatched(t *testing.T) {
+	for _, stored := range []string{"not json", "{}", ""} {
+		ae := newAgentEnv(t)
+		runID := serverWideRun(t, ae, dailyOnlyConfig())
+		_ = ae.take()
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE periodic_review_runs
+			SET status = 'queued', runner_job_id = NULL, snapshot_json = ? WHERE id = ?`, stored, runID); err != nil {
+			t.Fatal(err)
+		}
+		jobs := func() (n int) {
+			if err := ae.s.db.R.QueryRow(`SELECT count(*) FROM runner_jobs`).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		before := jobs()
+		ae.s.CheckPeriodicReviews(ae.ctx)
+		if after := jobs(); after != before {
+			t.Errorf("snapshot %q: runner jobs %d -> %d, want none added", stored, before, after)
+		}
+		run, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if run.Status != periodicreview.StatusFailed || !strings.Contains(run.Error, "snapshot") {
+			t.Errorf("snapshot %q: run is %s (%q), want failed because of its snapshot", stored, run.Status, run.Error)
+		}
+	}
+}
+
+// The list, the run and the notice withhold the same things of a server-wide
+// run from a non-admin, whether or not its stored snapshot can be read
+// (c10498, c10499, 4832.2).
+func TestPeriodicReviewServerWideRunIsWithheldEverywhere(t *testing.T) {
+	for _, stored := range []string{"", "not json"} {
+		ae := newAgentEnv(t)
+		runID := serverWideRun(t, ae, dailyOnlyConfig())
+		_ = ae.take()
+		viewer := ae.user("viewer_w", false)
+		if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, "viewer_w", "viewer"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE periodic_review_runs SET
+			snapshot_json = CASE WHEN ? = '' THEN snapshot_json ELSE ? END,
+			status = 'failed', finished_at = started_at, error = 'secret-host is full', findings_count = 7, coverage_verified = 0,
+			report_json = '{"summary":"secret-host summary","overall_status":"attention"}', report_text = 'secret-host text',
+			verification_json = '{"summary":"secret-host coverage","checks":[{"check_id":"a","status":"missed","evidence":"secret-host"}],"coverage_pct":41}',
+			filed_issues_json = '[{"kind":"task","key":"X-1","title":"secret-host task"}]'
+			WHERE id = ?`, stored, stored, runID); err != nil {
+			t.Fatal(err)
+		}
+
+		run, err := ae.s.GetPeriodicReviewRun(ae.ctx, viewer, runID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		list, err := ae.s.ListPeriodicReviewRuns(ae.ctx, viewer, ae.p.Key, "", 10)
+		if err != nil || len(list) != 1 {
+			t.Fatalf("viewer list = %+v err=%v", list, err)
+		}
+		for what, v := range map[string]any{"run": run, "list": list[0]} {
+			b, err := json.Marshal(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m map[string]any
+			if err := json.Unmarshal(b, &m); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(b), "secret-host") || m["findings_count"] != 0.0 || m["report_withheld"] != true {
+				t.Errorf("%s (snapshot %q) leaks to a non-admin: %s", what, stored, b)
+			}
+			for _, k := range []string{"coverage_verified", "coverage_pct", "coverage_checked", "coverage_total", "snapshot", "delta", "report", "verification", "summary"} {
+				if _, ok := m[k]; ok {
+					t.Errorf("%s (snapshot %q) sends a non-admin %s: %s", what, stored, k, b)
+				}
+			}
+			if m["status"] != "failed" || m["error"] == nil {
+				t.Errorf("%s should still say the run failed: %s", what, b)
+			}
+		}
+
+		asAdmin, err := ae.s.ListPeriodicReviewRuns(ae.ctx, ae.admin, ae.p.Key, "", 10)
+		if err != nil || len(asAdmin) != 1 || asAdmin[0].FindingsCount != 7 || asAdmin[0].CoverageTotal != 1 || asAdmin[0].Summary == "" || asAdmin[0].Error != "secret-host is full" {
+			t.Errorf("admin list should be whole: %+v err=%v", asAdmin, err)
+		}
+	}
+}
+
+// slowTriageLLM answers like a stuck gateway: each call takes a minute of the
+// service's clock.
+type slowTriageLLM struct {
+	fakeTriageLLM
+	ae *agentEnv
+}
+
+func (f *slowTriageLLM) Complete(ctx context.Context, p *AIProvider, model, a, b string, schema map[string]any) (json.RawMessage, string, error) {
+	f.ae.setClock(f.ae.clockNow().Add(time.Minute))
+	return f.fakeTriageLLM.Complete(ctx, p, model, a, b, schema)
+}
+
+// One slow triage uses up a tick's budget: the other due runs stay due for the
+// next tick rather than each adding its own wait (4832.3).
+func TestPeriodicReviewSlowTriageDoesNotStallTick(t *testing.T) {
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+	ae.setClock(time.Date(2026, 10, 5, 8, 5, 0, 0, time.UTC)) // a Monday: daily and weekly are due
+	kind, name, baseURL, apiKey := "openai", "openllms", "http://openllms.test", "k"
+	prov, err := ae.s.CreateAIProvider(ae.ctx, ae.admin, AIProviderInput{Kind: &kind, Name: &name, BaseURL: &baseURL, APIKey: &apiKey})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ae.s.SetAITask(ae.ctx, ae.admin, "automation", prov.ID, "free/triage-model", nil); err != nil {
+		t.Fatal(err)
+	}
+	// The fake reports no token counts, which is an anomaly of its own.
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `CREATE TRIGGER test_tokens AFTER INSERT ON ai_calls
+		BEGIN UPDATE ai_calls SET tokens_in = 120, tokens_out = 30 WHERE id = NEW.id; END`); err != nil {
+		t.Fatal(err)
+	}
+	slow := &slowTriageLLM{ae: ae, fakeTriageLLM: fakeTriageLLM{resp: `{"escalate":false,"reason":"steady","signals":[]}`}}
+	ae.s.LLM = slow
+	cfg := periodicreview.DefaultConfig()
+	cfg.Enabled = true
+	cfg.Daily.At, cfg.Weekly.At = "07:00", "07:00"
+	cfg.Daily.TriageOnQuiet, cfg.Weekly.TriageOnQuiet = true, true
+	cfg.Monthly.Enabled = false
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+		t.Fatal(err)
+	}
+	for tick := 1; tick <= 2; tick++ {
+		ae.s.CheckPeriodicReviews(ae.ctx)
+		runs, err := ae.s.ListPeriodicReviewRuns(ae.ctx, ae.admin, ae.p.Key, "", 10)
+		if err != nil || len(runs) != tick || slow.calls != tick {
+			t.Fatalf("after tick %d: %d runs, %d triage calls (err %v), want %d of each", tick, len(runs), slow.calls, err, tick)
+		}
+	}
+}
+
+// What the reviewer says it fixed itself is checked against the settings, as
+// what it filed is (4832.1).
+func TestCheckAutoFixes(t *testing.T) {
+	fixes := []periodicreview.AutoFixAction{
+		{Action: "arm", Target: "me/app#4", Outcome: "fixed"},
+		{Action: "cancel audit", Target: "12", Outcome: "skipped"},
+	}
+	for _, c := range []struct {
+		name              string
+		allowed, server   bool
+		fixes             []periodicreview.AutoFixAction
+		wantFinding       bool
+		wantEvidence, not string
+	}{
+		{"allowed", true, false, fixes, false, "", ""},
+		{"off", false, false, fixes, true, "arm me/app#4", "cancel audit"},
+		{"server-wide run is read-only", true, true, fixes, true, "arm me/app#4", "cancel audit"},
+		{"off, only skipped", false, false, fixes[1:], false, "", ""},
+		{"off, none", false, false, nil, false, "", ""},
+	} {
+		cfg := periodicreview.DefaultConfig()
+		cfg.AutoFixSafe = c.allowed
+		rep := periodicreview.ReviewReport{AutoFixes: c.fixes}
+		checkAutoFixes(&periodicRunRecord{ServerWide: c.server}, cfg, &rep)
+		if !c.wantFinding {
+			if len(rep.Findings) != 0 {
+				t.Errorf("%s: unexpected finding %+v", c.name, rep.Findings)
+			}
+			continue
+		}
+		if len(rep.Findings) != 1 || rep.Findings[0].CheckID != "auto_fix_policy" || rep.Findings[0].Severity != "high" ||
+			rep.Findings[0].Evidence != c.wantEvidence || strings.Contains(rep.Findings[0].Evidence, c.not) {
+			t.Errorf("%s: findings = %+v", c.name, rep.Findings)
+		}
+	}
+	body := renderPeriodicReviewPageBody(&periodicRunRecord{}, periodicreview.ReviewReport{AutoFixes: fixes}, nil, nil)
+	if !strings.Contains(body, "## Automatic Fixes") || !strings.Contains(body, "me/app#4") {
+		t.Errorf("the report page doesn't list the fixes:\n%s", body)
+	}
+}
+
+// A server-wide run's failure text reaches admins only, in the notice as in
+// the run.
+func TestPeriodicReviewFailureNoticeWithheldFromNonAdmin(t *testing.T) {
+	ae := newAgentEnv(t)
+	runID := serverWideRun(t, ae, dailyOnlyConfig())
+	owner := ae.user("late_owner", false)
+	if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, "late_owner", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := ae.s.periodicRunRow(ae.ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.s.failPeriodicReviewRun(ae.ctx, rec, ae.admin.ID(), "secret-host is full")
+	for _, c := range []struct {
+		who  *Actor
+		sees bool
+	}{{ae.admin, true}, {owner, false}} {
+		ns, _, err := ae.s.ListNotifications(ae.ctx, c.who, false, 20)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []Notification
+		for _, n := range ns {
+			if strings.Contains(n.Title, "daily health review") {
+				got = append(got, n)
+			}
+		}
+		if len(got) != 1 || strings.Contains(got[0].Body, "secret-host") != c.sees {
+			t.Errorf("notice to admin=%t: %+v", c.sees, got)
+		}
 	}
 }

@@ -28,6 +28,10 @@ const (
 	// periodicReviewMaxAttempts runs a period; the failed runs stay as history.
 	periodicReviewRetryAfter  = time.Hour
 	periodicReviewMaxAttempts = 3
+
+	// periodicTriageTickBudget is how long one tick may spend waiting for free
+	// triage answers before it leaves the other due runs to the next tick.
+	periodicTriageTickBudget = 45 * time.Second
 )
 
 // periodicReviewSchema and periodicVerifySchema are the OpenAI strict-mode
@@ -225,11 +229,14 @@ type PeriodicReviewRunSummary struct {
 	CoverageChecked  int                        `json:"coverage_checked,omitempty"`
 	CoverageTotal    int                        `json:"coverage_total,omitempty"`
 	Summary          string                     `json:"summary,omitempty"`
+	ReportWithheld   bool                       `json:"report_withheld,omitempty"` // as PeriodicReviewRun's
 	Error            string                     `json:"error,omitempty"`
 	StartedAt        time.Time                  `json:"started_at"`
 	FinishedAt       *time.Time                 `json:"finished_at,omitempty"`
 }
 
+// periodicRunRecord is a stored run as Waypoint itself uses it. What a caller
+// gets of it is built by toPublic and toSummary.
 type periodicRunRecord struct {
 	ID                int64
 	ProjectID         int64
@@ -244,6 +251,7 @@ type periodicRunRecord struct {
 	VerifyJobID       *int64
 	PageID            *int64
 	PageCode          string
+	ServerWide        bool // collected with admin-only telemetry: decides its token and its readers
 	SnapshotJSON      string
 	DeltasJSON        string
 	ReportJSON        string
@@ -467,10 +475,10 @@ func (s *Service) TriggerPeriodicReview(ctx context.Context, actor *Actor, proje
 		res, execErr := t.ExecContext(ctx, `
 			INSERT INTO periodic_review_runs(
 				project_id, owner_user_id, cadence, period_key, trigger_kind, status,
-				snapshot_json, deltas_json, started_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				server_wide, snapshot_json, deltas_json, started_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			p.ID, runOwner, cadence, periodKey, periodicreview.TriggerManual, periodicreview.StatusQueued,
-			string(snapBytes), string(deltaBytes), nowMS,
+			boolInt(snap.ServerWide), string(snapBytes), string(deltaBytes), nowMS,
 		)
 		if execErr != nil {
 			return execErr
@@ -483,7 +491,11 @@ func (s *Service) TriggerPeriodicReview(ctx context.Context, actor *Actor, proje
 		return nil, err
 	}
 
-	s.dispatchPeriodicReviewRun(ctx, runID, p, cfg, ownerID, cadence, snap, delta, false)
+	rec, err := s.periodicRunRow(ctx, runID)
+	if err != nil {
+		return nil, err // it stays queued: the next CheckPeriodicReviews dispatches it
+	}
+	s.dispatchPeriodicReviewRun(ctx, rec, p, cfg, ownerID, false)
 	return s.GetPeriodicReviewRun(ctx, actor, runID)
 }
 
@@ -514,15 +526,7 @@ func (s *Service) ListPeriodicReviewRuns(ctx context.Context, actor *Actor, proj
 	args = append(args, limit)
 
 	// #nosec G202 -- where is built from fixed conditions; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `
-		SELECT r.id, r.cadence, r.period_key, r.trigger_kind, r.status, r.model,
-			r.page_id, coalesce(pg.category, ''), pg.number,
-			coalesce(json_extract(r.snapshot_json, '$.server_wide'), 0),
-			r.report_json, r.verification_json, r.findings_count,
-			r.filed_issues_json, r.filed_requests_json, r.coverage_verified,
-			r.error, r.started_at, r.finished_at
-		FROM periodic_review_runs r
-		LEFT JOIN pages pg ON pg.id = r.page_id
+	rows, err := s.db.R.QueryContext(ctx, periodicRunSelect(false)+`
 		WHERE `+where+`
 		ORDER BY r.started_at DESC, r.id DESC
 		LIMIT ?`, args...)
@@ -533,40 +537,11 @@ func (s *Service) ListPeriodicReviewRuns(ctx context.Context, actor *Actor, proj
 
 	out := []PeriodicReviewRunSummary{}
 	for rows.Next() {
-		var item PeriodicReviewRunSummary
-		var pageID, pageNum, covVerified, finishedAt sql.NullInt64
-		var pageCat, reportJSON, verifyJSON, filedIssuesJSON, filedReqsJSON string
-		var startedAt int64
-		var serverWide bool
-		if err := rows.Scan(
-			&item.ID, &item.Cadence, &item.PeriodKey, &item.TriggerKind, &item.Status, &item.Model,
-			&pageID, &pageCat, &pageNum, &serverWide,
-			&reportJSON, &verifyJSON, &item.FindingsCount,
-			&filedIssuesJSON, &filedReqsJSON, &covVerified,
-			&item.Error, &startedAt, &finishedAt,
-		); err != nil {
+		rec, err := scanPeriodicRun(rows)
+		if err != nil {
 			return nil, err
 		}
-		item.ProjectKey = p.Key
-		item.PageID = ptrInt(pageID)
-		item.PageCode = pageCode(pageCat, pageNum)
-		item.StartedAt = msTime(startedAt)
-		item.FinishedAt = ptrTime(finishedAt)
-		item.CoverageVerified = nullIntToBoolPtr(covVerified)
-		item.FiledIssues = unmarshalFiledItems(filedIssuesJSON)
-		item.FiledRequests = unmarshalFiledItems(filedReqsJSON)
-		if periodicReportWithheld(actor, serverWide) {
-			item.FiledIssues, item.FiledRequests = []periodicreview.FiledItem{}, []periodicreview.FiledItem{}
-		} else if rep := unmarshalReviewReport(reportJSON); rep != nil {
-			item.Summary = rep.Summary
-		}
-		if vr := unmarshalVerificationReport(verifyJSON); vr != nil {
-			pct := vr.CoveragePct
-			item.CoveragePct = &pct
-			item.CoverageChecked = vr.CheckedCount
-			item.CoverageTotal = len(vr.Checks)
-		}
-		out = append(out, item)
+		out = append(out, rec.toSummary(actor))
 	}
 	return out, rows.Err()
 }
@@ -580,34 +555,7 @@ func (s *Service) GetPeriodicReviewRun(ctx context.Context, actor *Actor, runID 
 	if err := s.requireProjectRole(ctx, s.db.R, actor, rec.ProjectID, RoleViewer); err != nil {
 		return nil, err
 	}
-	return redactPeriodicRun(actor, rec.toPublic()), nil
-}
-
-// periodicReportWithheld: a run collected with server-wide telemetry has
-// reviewer-written text (report, verification, filed items' titles and
-// reasons, the notice summary) that may quote it, so only admins read it. Such
-// a run never gets a project page (finishPrimaryReview), so this and the
-// run's API are the only ways to its report.
-func periodicReportWithheld(actor *Actor, serverWide bool) bool {
-	return serverWide && !actor.IsAdmin()
-}
-
-// redactPeriodicRun withholds from a non-admin a run collected with
-// server-wide telemetry: its snapshot, its delta and everything the reviewer
-// wrote. Nothing is edited out piece by piece: a count, summary or resolved
-// anomaly derived from that telemetry can't leak through what isn't sent. A run
-// collected without it holds only project-scoped data (its baseline is
-// stripped before the delta is taken, latestPeriodicSnapshot), so it is shown
-// as it is.
-func redactPeriodicRun(actor *Actor, pub *PeriodicReviewRun) *PeriodicReviewRun {
-	if !periodicReportWithheld(actor, pub.Snapshot != nil && pub.Snapshot.ServerWide) {
-		return pub
-	}
-	pub.Snapshot, pub.Delta = nil, nil
-	pub.Report, pub.ReportText, pub.Verification = nil, "", nil
-	pub.FiledIssues, pub.FiledRequests = []periodicreview.FiledItem{}, []periodicreview.FiledItem{}
-	pub.ReportWithheld = true
-	return pub
+	return rec.toPublic(actor), nil
 }
 
 // CancelPeriodicReviewRun cancels an active periodic review run and any
@@ -624,7 +572,7 @@ func (s *Service) CancelPeriodicReviewRun(ctx context.Context, actor *Actor, run
 		return nil, err
 	}
 	if isPeriodicRunTerminal(rec.Status) {
-		return redactPeriodicRun(actor, rec.toPublic()), nil
+		return rec.toPublic(actor), nil
 	}
 	if rec.RunnerJobID != nil && *rec.RunnerJobID > 0 {
 		s.cancelStepJob(ctx, *rec.RunnerJobID, "periodic review cancelled")
@@ -654,16 +602,18 @@ func (s *Service) CancelPeriodicReviewRun(ctx context.Context, actor *Actor, run
 
 // CheckPeriodicReviews is the scheduled background tick that:
 //  1. Recovers stale/orphaned queued, running, or verifying runs.
-//  2. Dispatches queued manual runs (for example, gateway-fallback runs queued by TriggerPeriodicReview).
-//  3. Triggers due daily/weekly/monthly reviews (or records quiet runs when wake_only_on_change is enabled and clean).
-//  4. Polls running primary reviewer jobs and advances completed ones to Page creation + coverage verification.
-//  5. Polls verifying jobs and finalizes runs with coverage metrics and notifications.
+//  2. Polls running primary reviewer jobs and advances completed ones to Page creation + coverage verification.
+//  3. Polls verifying jobs and finalizes runs with coverage metrics and notifications.
+//  4. Queues due daily/weekly/monthly reviews (or records quiet runs when wake_only_on_change is enabled and clean).
+//  5. Dispatches queued runs: those just queued, and manual ones TriggerPeriodicReview left for the gateway.
+//
+// Runs already under way come first: 4 and 5 may wait on the LLM gateway.
 func (s *Service) CheckPeriodicReviews(ctx context.Context) {
 	s.recoverStalePeriodicRuns(ctx)
-	s.dispatchQueuedPeriodicReviews(ctx)
-	s.triggerDuePeriodicReviews(ctx)
 	s.pollRunningPeriodicReviews(ctx)
 	s.pollVerifyingPeriodicReviews(ctx)
+	s.triggerDuePeriodicReviews(ctx)
+	s.dispatchQueuedPeriodicReviews(ctx)
 }
 
 func (s *Service) recoverStalePeriodicRuns(ctx context.Context) {
@@ -693,7 +643,7 @@ func (s *Service) recoverStalePeriodicRuns(ctx context.Context) {
 			if ownerErr != nil {
 				s.log.WarnContext(ctx, "resolve owner for stale queued periodic review", "run", rec.ID, "project", rec.ProjectKey, "err", ownerErr)
 			}
-			s.failPeriodicReviewRun(ctx, rec.ID, rec.ProjectID, rec.ProjectKey, rec.Cadence, ownerID, "queued review run timed out before dispatch")
+			s.failPeriodicReviewRun(ctx, rec, ownerID, "queued review run timed out before dispatch")
 		}
 	}
 
@@ -719,7 +669,7 @@ func (s *Service) recoverStalePeriodicRuns(ctx context.Context) {
 			if ownerErr != nil {
 				s.log.WarnContext(ctx, "resolve owner for stale running periodic review", "run", rec.ID, "project", rec.ProjectKey, "err", ownerErr)
 			}
-			s.failPeriodicReviewRun(ctx, rec.ID, rec.ProjectID, rec.ProjectKey, rec.Cadence, ownerID, "review job was lost or timed out")
+			s.failPeriodicReviewRun(ctx, rec, ownerID, "review job was lost or timed out")
 		}
 	}
 
@@ -781,18 +731,10 @@ func (s *Service) dispatchQueuedPeriodicReviews(ctx context.Context) {
 		}
 		ownerID, ownerErr := s.pinnedPeriodicRunOwner(ctx, rec, storedOwnerID)
 		if ownerErr != nil {
-			s.failPeriodicReviewRun(ctx, rec.ID, rec.ProjectID, rec.ProjectKey, rec.Cadence, 0, ownerErr.Error())
+			s.failPeriodicReviewRun(ctx, rec, 0, ownerErr.Error())
 			continue
 		}
-		snap := periodicreview.Snapshot{ProjectKey: p.Key, Cadence: rec.Cadence, CapturedAt: rec.StartedAt}
-		if decoded := unmarshalSnapshot(rec.SnapshotJSON); decoded != nil {
-			snap = *decoded
-		}
-		var delta periodicreview.Delta
-		if decoded := unmarshalDelta(rec.DeltasJSON); decoded != nil {
-			delta = *decoded
-		}
-		s.dispatchPeriodicReviewRun(ctx, rec.ID, p, cfg, ownerID, rec.Cadence, snap, delta, true)
+		s.dispatchPeriodicReviewRun(ctx, rec, p, cfg, ownerID, true)
 	}
 }
 
@@ -828,6 +770,7 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 
 	now := s.now()
 	nowMS := now.UnixMilli()
+	var triageSpent time.Duration
 	cadences := []string{periodicreview.CadenceDaily, periodicreview.CadenceWeekly, periodicreview.CadenceMonthly}
 
 	for _, r := range list {
@@ -892,6 +835,57 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 			prev := s.latestPeriodicSnapshot(ctx, p.ID, cad, includeServerWide)
 			delta := periodicreview.ComputeDelta(prev, snap)
 
+			// Deterministic-first quiet-run gate: when healthy (no anomalies, no
+			// significant delta, no collector errors), burn zero paid LLM quota.
+			// If triage_on_quiet is enabled, an optional free gateway model can
+			// inspect the snapshot for subtle out-of-scope anomalies before deciding
+			// whether to wake the heavier supervisor model.
+			status, model := periodicreview.StatusQueued, ""
+			rep, reportText := []byte("{}"), ""
+			var finishedAt any
+			if sched.WakeOnlyOnChange && !delta.HasSignificantChange && len(snap.Anomalies) == 0 && len(snap.Errors) == 0 {
+				quiet := periodicreview.ReviewReport{
+					Summary:       "Quiet run: no anomalies or significant deltas detected.",
+					OverallStatus: periodicreview.StatusQuiet,
+				}
+				escalate := false
+				if sched.TriageOnQuiet {
+					if triageSpent >= periodicTriageTickBudget {
+						continue // the gateway is slow: still due at the next tick
+					}
+					began := s.now()
+					tRes := s.runQuietTriage(ctx, p.Key, cad, snap, delta)
+					triageSpent += s.now().Sub(began)
+					// Kept with the snapshot whatever it decided, so how often triage
+					// runs and wakes a reviewer can be counted even when that review
+					// never finishes (4832.4).
+					snap.Triage = &periodicreview.CheckResult{
+						CheckID: "quiet_triage", Status: tRes.status, Summary: tRes.summary, Evidence: tRes.model,
+					}
+					model, escalate = tRes.model, tRes.escalate
+					if escalate {
+						model = "" // the reviewer's, once dispatched
+						snap.Anomalies = append(snap.Anomalies, periodicreview.Anomaly{
+							Code:     "cheap_triage_escalation",
+							Category: "operations",
+							Severity: "medium",
+							Summary:  excerpt(strings.TrimSpace(tRes.reason), 240),
+							Value:    strings.Join(tRes.signals, ","),
+						})
+					} else {
+						quiet.Summary = fmt.Sprintf("Quiet run: no anomalies or significant deltas detected (%s).", tRes.summary)
+						quiet.CheckResults = []periodicreview.CheckResult{*snap.Triage}
+					}
+				}
+				if !escalate {
+					status, reportText, finishedAt = periodicreview.StatusQuiet, quiet.Summary, nowMS
+					if rep, err = json.Marshal(quiet); err != nil {
+						s.log.WarnContext(ctx, "marshal quiet periodic review report", "project", p.Key, "err", err)
+						continue
+					}
+				}
+			}
+
 			snapBytes, err := json.Marshal(snap)
 			if err != nil {
 				s.log.WarnContext(ctx, "marshal periodic review snapshot", "project", p.Key, "err", err)
@@ -903,114 +897,32 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 				continue
 			}
 
-			// Deterministic-first quiet-run gate: when healthy (no anomalies, no
-			// significant delta, no collector errors), burn zero paid LLM quota.
-			// If triage_on_quiet is enabled, an optional free gateway model can
-			// inspect the snapshot for subtle out-of-scope anomalies before deciding
-			// whether to wake the heavier supervisor model.
-			if sched.WakeOnlyOnChange && !delta.HasSignificantChange && len(snap.Anomalies) == 0 && len(snap.Errors) == 0 {
-				escalate := false
-				var triageResult *periodicreview.CheckResult
-				triageModel := ""
-				if sched.TriageOnQuiet {
-					tRes := s.runQuietTriage(ctx, p.Key, cad, snap, delta)
-					triageModel = tRes.model
-					if tRes.escalate {
-						escalate = true
-						snap.Anomalies = append(snap.Anomalies, periodicreview.Anomaly{
-							Code:     "cheap_triage_escalation",
-							Category: "operations",
-							Severity: "medium",
-							Summary:  excerpt(strings.TrimSpace(tRes.reason), 240),
-							Value:    strings.Join(tRes.signals, ","),
-						})
-						if reBytes, merr := json.Marshal(snap); merr == nil {
-							snapBytes = reBytes
-						}
-					} else {
-						triageResult = &periodicreview.CheckResult{
-							CheckID:  "quiet_triage",
-							Status:   tRes.status,
-							Summary:  tRes.summary,
-							Evidence: tRes.model,
-						}
-					}
-				}
-				if !escalate {
-					summary := "Quiet run: no anomalies or significant deltas detected."
-					var checkResults []periodicreview.CheckResult
-					if triageResult != nil {
-						summary = fmt.Sprintf("Quiet run: no anomalies or significant deltas detected (%s).", triageResult.Summary)
-						checkResults = []periodicreview.CheckResult{*triageResult}
-					}
-					quietRep := periodicreview.ReviewReport{
-						Summary:       summary,
-						OverallStatus: periodicreview.StatusQuiet,
-						CheckResults:  checkResults,
-					}
-					repBytes, _ := json.Marshal(quietRep)
-					var runOwner any
-					if ownerID > 0 {
-						runOwner = ownerID
-					}
-					if err := s.write(ctx, SystemActor(), func(t *tx) error {
-						res, execErr := t.ExecContext(ctx, `
-							INSERT OR IGNORE INTO periodic_review_runs(
-								project_id, owner_user_id, cadence, period_key, attempt, trigger_kind, status, model,
-								snapshot_json, deltas_json, report_json, report_text,
-								started_at, finished_at
-							) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-							p.ID, runOwner, cad, periodKey, attempt, periodicreview.TriggerScheduled, periodicreview.StatusQuiet, triageModel,
-							string(snapBytes), string(deltaBytes), string(repBytes),
-							summary,
-							nowMS, nowMS,
-						)
-						if execErr != nil {
-							return execErr
-						}
-						if n, _ := res.RowsAffected(); n > 0 {
-							t.emit(&Event{Kind: EvPeriodicReview, ProjectID: p.ID, Field: "run", New: periodicreview.StatusQuiet})
-						}
-						return nil
-					}); err != nil {
-						s.log.WarnContext(ctx, "record quiet periodic review run", "project", p.Key, "cadence", cad, "err", err)
-					}
-					continue
-				}
-			}
-
-			var runID int64
-			var inserted bool
 			var runOwner any
 			if ownerID > 0 {
 				runOwner = ownerID
 			}
+			// A queued run is dispatched by dispatchQueuedPeriodicReviews, in this same tick.
 			if err := s.write(ctx, SystemActor(), func(t *tx) error {
 				res, execErr := t.ExecContext(ctx, `
 					INSERT OR IGNORE INTO periodic_review_runs(
-						project_id, owner_user_id, cadence, period_key, attempt, trigger_kind, status,
-						snapshot_json, deltas_json, started_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-					p.ID, runOwner, cad, periodKey, attempt, periodicreview.TriggerScheduled, periodicreview.StatusQueued,
-					string(snapBytes), string(deltaBytes), nowMS,
+						project_id, owner_user_id, cadence, period_key, attempt, trigger_kind, status, model,
+						server_wide, snapshot_json, deltas_json, report_json, report_text,
+						started_at, finished_at
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					p.ID, runOwner, cad, periodKey, attempt, periodicreview.TriggerScheduled, status, model,
+					boolInt(snap.ServerWide), string(snapBytes), string(deltaBytes), string(rep), reportText,
+					nowMS, finishedAt,
 				)
 				if execErr != nil {
 					return execErr
 				}
 				if n, _ := res.RowsAffected(); n > 0 {
-					inserted = true
-					runID, _ = res.LastInsertId()
-					t.emit(&Event{Kind: EvPeriodicReview, ProjectID: p.ID, Field: "run", New: periodicreview.StatusQueued})
+					t.emit(&Event{Kind: EvPeriodicReview, ProjectID: p.ID, Field: "run", New: status})
 				}
 				return nil
 			}); err != nil {
 				s.log.WarnContext(ctx, "insert scheduled periodic review run", "project", p.Key, "cadence", cad, "err", err)
-				continue
 			}
-			if !inserted || runID == 0 {
-				continue
-			}
-			s.dispatchPeriodicReviewRun(ctx, runID, p, cfg, ownerID, cad, snap, delta, true)
 		}
 	}
 }
@@ -1044,24 +956,30 @@ func (s *Service) nextScheduledAttempt(ctx context.Context, projectID int64, cad
 	return attempts + 1, true, nil
 }
 
+// dispatchPeriodicReviewRun starts the queued run rec, from what is stored of
+// it: the first dispatch and a fallback (tryFallbackPeriodicModel) read the
+// same record, so they can't disagree about its snapshot or its token.
 func (s *Service) dispatchPeriodicReviewRun(
 	ctx context.Context,
-	runID int64,
+	rec *periodicRunRecord,
 	p *Project,
 	cfg periodicreview.Config,
 	ownerID int64,
-	cadence string,
-	snap periodicreview.Snapshot,
-	delta periodicreview.Delta,
 	allowSyncGateway bool,
 ) {
+	runID, cadence := rec.ID, rec.Cadence
+	snap, delta, err := rec.reviewInputs()
+	if err != nil {
+		s.failPeriodicReviewRun(ctx, rec, ownerID, err.Error())
+		return
+	}
 	chain := make([]periodicreview.ModelChoice, 0, 1+len(cfg.FallbackModels))
 	chain = append(chain, cfg.Model)
 	chain = append(chain, cfg.FallbackModels...)
 
 	repoURL := s.periodicReviewRepoURL(ctx, p.ID, cfg.Repo)
 	prompt := periodicreview.BuildReviewPrompt(p.Key, p.Name, cadence, cfg, snap, delta)
-	tokenReadOnly := snap.ServerWide && !cfg.AllowServerWideAutoFile
+	tokenReadOnly := cfg.ServerWideReadOnly(rec.ServerWide)
 
 	var lastErr error
 	if repoURL != "" && ownerID != 0 {
@@ -1149,7 +1067,7 @@ func (s *Service) dispatchPeriodicReviewRun(
 		why = fmt.Sprintf("unable to dispatch periodic review: %v", lastErr)
 	}
 	s.log.WarnContext(ctx, "dispatch periodic review failed", "project", p.Key, "run", runID, "cadence", cadence, "why", why)
-	s.failPeriodicReviewRun(ctx, runID, p.ID, p.Key, cadence, ownerID, why)
+	s.failPeriodicReviewRun(ctx, rec, ownerID, why)
 }
 
 // markPeriodicRunRunning moves a run to running. With firstDispatch the run must
@@ -1216,7 +1134,7 @@ func (s *Service) pollRunningPeriodicReviews(ctx context.Context) {
 			s.log.WarnContext(ctx, "resolve owner for running periodic review", "run", id, "project", rec.ProjectKey, "err", ownerErr)
 		}
 		if job == nil {
-			s.failPeriodicReviewRun(ctx, rec.ID, rec.ProjectID, rec.ProjectKey, rec.Cadence, ownerID, "runner job is missing")
+			s.failPeriodicReviewRun(ctx, rec, ownerID, "runner job is missing")
 			continue
 		}
 		if !job.finished() {
@@ -1253,7 +1171,7 @@ func (s *Service) pollRunningPeriodicReviews(ctx context.Context) {
 			if s.tryFallbackPeriodicModel(ctx, rec, cfg, ownerID) {
 				continue
 			}
-			s.failPeriodicReviewRun(ctx, rec.ID, rec.ProjectID, rec.ProjectKey, rec.Cadence, ownerID, why)
+			s.failPeriodicReviewRun(ctx, rec, ownerID, why)
 		}
 	}
 }
@@ -1285,22 +1203,13 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 	if repoURL == "" {
 		return false
 	}
-	// The stored snapshot says whether this run was collected server-wide, and so
-	// whether the job's token must be read-only. If it can't be read, that is
-	// unknown: fail closed and don't re-dispatch rather than hand a full-permission
-	// token to a run that may have been server-wide.
-	decodedSnap := unmarshalSnapshot(rec.SnapshotJSON)
-	if decodedSnap == nil {
-		s.log.WarnContext(ctx, "periodic review snapshot unreadable; not falling back", "run", rec.ID)
+	snap, delta, err := rec.reviewInputs()
+	if err != nil {
+		s.log.WarnContext(ctx, "not retrying periodic review with a fallback model", "run", rec.ID, "err", err)
 		return false
 	}
-	snap := *decodedSnap
-	var delta periodicreview.Delta
-	if decoded := unmarshalDelta(rec.DeltasJSON); decoded != nil {
-		delta = *decoded
-	}
 	prompt := periodicreview.BuildReviewPrompt(p.Key, p.Name, rec.Cadence, cfg, snap, delta)
-	tokenReadOnly := snap.ServerWide && !cfg.AllowServerWideAutoFile
+	tokenReadOnly := cfg.ServerWideReadOnly(rec.ServerWide)
 
 	for _, m := range chain[startIdx:] {
 		inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun, tokenReadOnly)
@@ -1363,6 +1272,7 @@ func (s *Service) finishPrimaryReview(
 	}
 
 	filedIssues, filedRequests := s.checkFiledItems(ctx, rec, cfg, &rep)
+	checkAutoFixes(rec, cfg, &rep)
 
 	repBytes, _ := json.Marshal(rep)
 	issuesBytes, _ := json.Marshal(filedIssues)
@@ -1408,10 +1318,10 @@ func (s *Service) finishPrimaryReview(
 	// Persist a readable report Page in the project, unless the run was
 	// collected with server-wide telemetry: its report may quote that, and a
 	// project page is readable by whoever joins the project later. Such a
-	// report stays on the run, which redactPeriodicRun shows to admins only.
+	// report stays on the run, which visibleTo shows to admins only.
 	var pageID *int64
 	var pg *Page
-	if snap != nil && !snap.ServerWide {
+	if !rec.ServerWide {
 		pageTitle := fmt.Sprintf("%s Health Review · %s", titleCadence(rec.Cadence), rec.PeriodKey)
 		pageBody := renderPeriodicReviewPageBody(rec, rep, snap, delta)
 		pageCat := "note"
@@ -1591,9 +1501,7 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 	if byErr != nil {
 		s.log.WarnContext(ctx, "read periodic review job's agent", "run", rec.ID, "err", byErr)
 	}
-	snap := unmarshalSnapshot(rec.SnapshotJSON)
-	// An unreadable snapshot is treated as server-wide (fail closed).
-	serverWideReadOnly := (snap == nil || snap.ServerWide) && !cfg.AllowServerWideAutoFile
+	serverWideReadOnly := cfg.ServerWideReadOnly(rec.ServerWide)
 	kept := map[string]bool{}
 	var missing, offPolicy []string
 	for _, fi := range rep.FiledItems {
@@ -1663,6 +1571,35 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 		})
 	}
 	return issues, requests
+}
+
+// checkAutoFixes adds a finding to rep when the reviewer reports having acted
+// though the run's settings gave it no leave to: the prompt alone can't stop
+// it, so owners are told.
+func checkAutoFixes(rec *periodicRunRecord, cfg periodicreview.Config, rep *periodicreview.ReviewReport) {
+	if cfg.AutoFixSafe && !cfg.ServerWideReadOnly(rec.ServerWide) {
+		return
+	}
+	var acted []string
+	for _, fx := range rep.AutoFixes {
+		if !strings.EqualFold(strings.TrimSpace(fx.Outcome), "skipped") {
+			acted = append(acted, strings.TrimSpace(fx.Action+" "+fx.Target))
+		}
+	}
+	if len(acted) == 0 {
+		return
+	}
+	rep.Findings = append(rep.Findings, periodicreview.Finding{
+		CheckID:            "auto_fix_policy",
+		Title:              "Reviewer made changes while auto-fixing was off",
+		Severity:           "high",
+		Confidence:         "high",
+		Recurrence:         "new",
+		Summary:            "The review's settings don't let this run fix things itself, but the reviewer reports that it did.",
+		Evidence:           strings.Join(acted, ", "),
+		RecommendedAction:  "Check these changes and undo any that aren't wanted.",
+		NeedsHumanDecision: true,
+	})
 }
 
 // periodicReviewer is who wrote what a review run's agent filed: the account
@@ -1969,11 +1906,10 @@ func (s *Service) finalizePeriodicReviewRun(
 	if rec.PageID != nil && *rec.PageID > 0 {
 		link = fmt.Sprintf("/pages/%d", *rec.PageID)
 	}
-	snap := unmarshalSnapshot(rec.SnapshotJSON)
-	s.notifyPeriodicReviewOwners(ctx, rec.ProjectID, ownerID, title, body, link, snap != nil && snap.ServerWide)
+	s.notifyPeriodicReviewOwners(ctx, rec, ownerID, title, body, link)
 }
 
-func (s *Service) failPeriodicReviewRun(ctx context.Context, runID, projectID int64, projectKey, cadence string, ownerID int64, why string) {
+func (s *Service) failPeriodicReviewRun(ctx context.Context, rec *periodicRunRecord, ownerID int64, why string) {
 	nowMS := s.nowMS()
 	var updated bool
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
@@ -1981,7 +1917,7 @@ func (s *Service) failPeriodicReviewRun(ctx context.Context, runID, projectID in
 			UPDATE periodic_review_runs
 			SET status = ?, error = ?, finished_at = ?
 			WHERE id = ? AND status NOT IN (?, ?, ?, ?)`,
-			periodicreview.StatusFailed, why, nowMS, runID,
+			periodicreview.StatusFailed, why, nowMS, rec.ID,
 			periodicreview.StatusCancelled, periodicreview.StatusDone, periodicreview.StatusQuiet, periodicreview.StatusFailed,
 		)
 		if err != nil {
@@ -1989,25 +1925,27 @@ func (s *Service) failPeriodicReviewRun(ctx context.Context, runID, projectID in
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
 			updated = true
-			t.emit(&Event{Kind: EvPeriodicReview, ProjectID: projectID, Field: "run", New: periodicreview.StatusFailed})
+			t.emit(&Event{Kind: EvPeriodicReview, ProjectID: rec.ProjectID, Field: "run", New: periodicreview.StatusFailed})
 		}
 		return nil
 	}); err != nil {
-		s.log.WarnContext(ctx, "mark periodic review failed", "run", runID, "err", err)
+		s.log.WarnContext(ctx, "mark periodic review failed", "run", rec.ID, "err", err)
 		return
 	}
 	if !updated {
 		return
 	}
-	title := fmt.Sprintf("%s %s health review failed", projectKey, cadence)
-	link := fmt.Sprintf("/p/%s/settings?tab=health-reviews", projectKey)
-	s.notifyPeriodicReviewOwners(ctx, projectID, ownerID, title, why, link, false)
+	title := fmt.Sprintf("%s %s health review failed", rec.ProjectKey, rec.Cadence)
+	link := fmt.Sprintf("/p/%s/settings?tab=health-reviews", rec.ProjectKey)
+	s.notifyPeriodicReviewOwners(ctx, rec, ownerID, title, why, link)
 }
 
 // notifyPeriodicReviewOwners notifies the review's owner and the project's
-// owners. With serverWide the body is the reviewer's text about server-wide
-// telemetry, which a non-admin recipient doesn't get (periodicReportWithheld).
-func (s *Service) notifyPeriodicReviewOwners(ctx context.Context, projectID, ownerID int64, title, body, link string, serverWide bool) {
+// owners. A non-admin recipient of a server-wide run's notice learns only that
+// there is one: its title counts findings and its body is the reviewer's text
+// or the failure's, as visibleTo withholds.
+func (s *Service) notifyPeriodicReviewOwners(ctx context.Context, rec *periodicRunRecord, ownerID int64, title, body, link string) {
+	projectID := rec.ProjectID
 	recipients := map[int64]bool{}
 	var ordered []int64
 	add := func(uid int64) {
@@ -2045,7 +1983,7 @@ func (s *Service) notifyPeriodicReviewOwners(ctx context.Context, projectID, own
 		return
 	}
 	admins := map[int64]bool{}
-	if serverWide {
+	if rec.ServerWide {
 		for _, uid := range ordered {
 			ok, err := s.userIsAdmin(ctx, uid)
 			if err != nil {
@@ -2056,11 +1994,11 @@ func (s *Service) notifyPeriodicReviewOwners(ctx context.Context, projectID, own
 	}
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		for _, uid := range ordered {
-			b := body
-			if serverWide && !admins[uid] {
-				b = "The report is shown to instance admins only: it was written from server-wide telemetry."
+			tt, b := title, body
+			if rec.ServerWide && !admins[uid] {
+				tt, b = fmt.Sprintf("%s %s health review needs attention", rec.ProjectKey, rec.Cadence), periodicWithheldNote
 			}
-			if _, err := t.storeNotice(ctx, uid, NotifyAudit, title, b, link); err != nil {
+			if _, err := t.storeNotice(ctx, uid, NotifyAudit, tt, b, link); err != nil {
 				return err
 			}
 		}
@@ -2099,33 +2037,36 @@ func (s *Service) loadPeriodicReviewConfig(ctx context.Context, projectID int64)
 	return norm, ownerID, &t, true, nil
 }
 
-func (s *Service) periodicRunRow(ctx context.Context, runID int64) (*periodicRunRecord, error) {
-	var rec periodicRunRecord
-	var runnerJobID, verifyJobID, pageID, pageNum, covVerified, finishedAt sql.NullInt64
-	var pageCat string
-	var startedAt int64
-	err := s.db.R.QueryRowContext(ctx, `
+// periodicRunSelect reads runs for scanPeriodicRun. A list leaves out
+// (full=false) the big columns no summary uses.
+func periodicRunSelect(full bool) string {
+	big := `'', '', ''`
+	if full {
+		big = `r.snapshot_json, r.deltas_json, r.report_text`
+	}
+	return `
 		SELECT r.id, r.project_id, coalesce(r.owner_user_id, 0), p.key, r.cadence, r.period_key, r.trigger_kind, r.status, r.model,
-			r.runner_job_id, r.verify_job_id, r.page_id, coalesce(pg.category, ''), pg.number,
-			r.snapshot_json, r.deltas_json, r.report_json, r.report_text, r.verification_json,
+			r.runner_job_id, r.verify_job_id, r.page_id, coalesce(pg.category, ''), pg.number, r.server_wide,
+			` + big + `, r.report_json, r.verification_json,
 			r.findings_count, r.filed_issues_json, r.filed_requests_json, r.coverage_verified,
 			r.error, r.started_at, r.finished_at
 		FROM periodic_review_runs r
 		JOIN projects p ON p.id = r.project_id
-		LEFT JOIN pages pg ON pg.id = r.page_id
-		WHERE r.id = ?`,
-		runID,
-	).Scan(
+		LEFT JOIN pages pg ON pg.id = r.page_id`
+}
+
+func scanPeriodicRun(row interface{ Scan(...any) error }) (*periodicRunRecord, error) {
+	var rec periodicRunRecord
+	var runnerJobID, verifyJobID, pageID, pageNum, covVerified, finishedAt sql.NullInt64
+	var pageCat string
+	var startedAt int64
+	if err := row.Scan(
 		&rec.ID, &rec.ProjectID, &rec.OwnerUserID, &rec.ProjectKey, &rec.Cadence, &rec.PeriodKey, &rec.TriggerKind, &rec.Status, &rec.Model,
-		&runnerJobID, &verifyJobID, &pageID, &pageCat, &pageNum,
-		&rec.SnapshotJSON, &rec.DeltasJSON, &rec.ReportJSON, &rec.ReportText, &rec.VerificationJSON,
+		&runnerJobID, &verifyJobID, &pageID, &pageCat, &pageNum, &rec.ServerWide,
+		&rec.SnapshotJSON, &rec.DeltasJSON, &rec.ReportText, &rec.ReportJSON, &rec.VerificationJSON,
 		&rec.FindingsCount, &rec.FiledIssuesJSON, &rec.FiledRequestsJSON, &covVerified,
 		&rec.Error, &startedAt, &finishedAt,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, notFound("periodic review run")
-	}
-	if err != nil {
+	); err != nil {
 		return nil, err
 	}
 	rec.RunnerJobID = ptrInt(runnerJobID)
@@ -2138,7 +2079,59 @@ func (s *Service) periodicRunRow(ctx context.Context, runID int64) (*periodicRun
 	return &rec, nil
 }
 
-func (r *periodicRunRecord) toPublic() *PeriodicReviewRun {
+func (s *Service) periodicRunRow(ctx context.Context, runID int64) (*periodicRunRecord, error) {
+	rec, err := scanPeriodicRun(s.db.R.QueryRowContext(ctx, periodicRunSelect(true)+` WHERE r.id = ?`, runID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, notFound("periodic review run")
+	}
+	return rec, err
+}
+
+// reviewInputs is what a reviewer is given of the run: its stored snapshot and
+// delta. Without a readable snapshot there is nothing to review.
+func (r *periodicRunRecord) reviewInputs() (periodicreview.Snapshot, periodicreview.Delta, error) {
+	snap := unmarshalSnapshot(r.SnapshotJSON)
+	if snap == nil {
+		return periodicreview.Snapshot{}, periodicreview.Delta{}, errors.New("the run's stored health snapshot can't be read")
+	}
+	snap.ServerWide = r.ServerWide
+	var delta periodicreview.Delta
+	if d := unmarshalDelta(r.DeltasJSON); d != nil {
+		delta = *d
+	}
+	return *snap, delta, nil
+}
+
+// periodicWithheldNote stands in for what a non-admin isn't told of a server-wide run.
+const periodicWithheldNote = "Details are shown to instance admins only: this review used server-wide telemetry."
+
+// visibleTo is what actor may see of the run, and whether anything was
+// withheld. A run collected with server-wide telemetry is for admins: its
+// snapshot, its delta, the reviewer's text, the failure's, and any count taken
+// from them may carry that telemetry. So a non-admin's copy is built from the
+// fields listed here, which say only that the run happened; a field added to
+// the record is withheld until it is listed. Such a run never gets a project
+// page (finishPrimaryReview). A run collected without that telemetry holds
+// only project-scoped data (its baseline is stripped before the delta is
+// taken, latestPeriodicSnapshot), and is shown as it is.
+func (r *periodicRunRecord) visibleTo(actor *Actor) (*periodicRunRecord, bool) {
+	if !r.ServerWide || actor.IsAdmin() {
+		return r, false
+	}
+	seen := &periodicRunRecord{
+		ID: r.ID, ProjectID: r.ProjectID, ProjectKey: r.ProjectKey,
+		Cadence: r.Cadence, PeriodKey: r.PeriodKey, TriggerKind: r.TriggerKind,
+		Status: r.Status, Model: r.Model, RunnerJobID: r.RunnerJobID, VerifyJobID: r.VerifyJobID,
+		ServerWide: r.ServerWide, StartedAt: r.StartedAt, FinishedAt: r.FinishedAt,
+	}
+	if r.Error != "" {
+		seen.Error = periodicWithheldNote
+	}
+	return seen, true
+}
+
+func (r *periodicRunRecord) toPublic(actor *Actor) *PeriodicReviewRun {
+	r, withheld := r.visibleTo(actor)
 	return &PeriodicReviewRun{
 		ID:               r.ID,
 		ProjectKey:       r.ProjectKey,
@@ -2155,6 +2148,7 @@ func (r *periodicRunRecord) toPublic() *PeriodicReviewRun {
 		Delta:            unmarshalDelta(r.DeltasJSON),
 		Report:           unmarshalReviewReport(r.ReportJSON),
 		ReportText:       r.ReportText,
+		ReportWithheld:   withheld,
 		Verification:     unmarshalVerificationReport(r.VerificationJSON),
 		FindingsCount:    r.FindingsCount,
 		FiledIssues:      unmarshalFiledItems(r.FiledIssuesJSON),
@@ -2164,6 +2158,39 @@ func (r *periodicRunRecord) toPublic() *PeriodicReviewRun {
 		StartedAt:        r.StartedAt,
 		FinishedAt:       r.FinishedAt,
 	}
+}
+
+func (r *periodicRunRecord) toSummary(actor *Actor) PeriodicReviewRunSummary {
+	r, withheld := r.visibleTo(actor)
+	item := PeriodicReviewRunSummary{
+		ID:               r.ID,
+		ProjectKey:       r.ProjectKey,
+		Cadence:          r.Cadence,
+		PeriodKey:        r.PeriodKey,
+		TriggerKind:      r.TriggerKind,
+		Status:           r.Status,
+		Model:            r.Model,
+		PageID:           r.PageID,
+		PageCode:         r.PageCode,
+		FindingsCount:    r.FindingsCount,
+		FiledIssues:      unmarshalFiledItems(r.FiledIssuesJSON),
+		FiledRequests:    unmarshalFiledItems(r.FiledRequestsJSON),
+		CoverageVerified: r.CoverageVerified,
+		ReportWithheld:   withheld,
+		Error:            r.Error,
+		StartedAt:        r.StartedAt,
+		FinishedAt:       r.FinishedAt,
+	}
+	if rep := unmarshalReviewReport(r.ReportJSON); rep != nil {
+		item.Summary = rep.Summary
+	}
+	if vr := unmarshalVerificationReport(r.VerificationJSON); vr != nil {
+		pct := vr.CoveragePct
+		item.CoveragePct = &pct
+		item.CoverageChecked = vr.CheckedCount
+		item.CoverageTotal = len(vr.Checks)
+	}
+	return item
 }
 
 func (s *Service) periodicReviewRepoURL(ctx context.Context, projectID int64, configuredRepo string) string {
@@ -2620,6 +2647,17 @@ func renderPeriodicReviewPageBody(
 			fmt.Fprintf(&b, "- [%s] `%s` — %s", fi.Kind, fi.Key, fi.Title)
 			if fi.Reason != "" {
 				fmt.Fprintf(&b, " (%s)", fi.Reason)
+			}
+			b.WriteByte('\n')
+		}
+	}
+
+	if len(rep.AutoFixes) > 0 {
+		b.WriteString("\n## Automatic Fixes\n\n")
+		for _, fx := range rep.AutoFixes {
+			fmt.Fprintf(&b, "- [%s] %s `%s`", fx.Outcome, fx.Action, fx.Target)
+			if fx.Detail != "" {
+				fmt.Fprintf(&b, " — %s", fx.Detail)
 			}
 			b.WriteByte('\n')
 		}

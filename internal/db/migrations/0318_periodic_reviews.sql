@@ -20,6 +20,10 @@ CREATE TABLE periodic_review_runs (
     runner_job_id       INTEGER REFERENCES runner_jobs(id) ON DELETE SET NULL,
     verify_job_id       INTEGER REFERENCES runner_jobs(id) ON DELETE SET NULL,
     page_id             INTEGER REFERENCES pages(id) ON DELETE SET NULL,
+    -- 1: collected with telemetry only instance admins may see. It decides whether
+    -- the run's job gets a read-only token and who may read the run, so it has no
+    -- default: every insert says which.
+    server_wide         INTEGER NOT NULL CHECK (server_wide IN (0, 1)),
     snapshot_json       TEXT    NOT NULL DEFAULT '{}',
     deltas_json         TEXT    NOT NULL DEFAULT '{}',
     report_json         TEXT    NOT NULL DEFAULT '{}',

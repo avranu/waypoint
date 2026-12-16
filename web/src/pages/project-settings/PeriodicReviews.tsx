@@ -1792,7 +1792,9 @@ function RunSummaryRow({
               {relativeTime(run.started_at)}
             </span>
             <span className="tabular-nums">
-              {run.findings_count} finding{run.findings_count === 1 ? '' : 's'}
+              {run.report_withheld
+                ? 'Report for admins only'
+                : `${run.findings_count} finding${run.findings_count === 1 ? '' : 's'}`}
             </span>
             {filedTotal > 0 && (
               <span className="tabular-nums">
@@ -2117,6 +2119,24 @@ function RunDetailPanel({
                     })}
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Fixes the reviewer made itself */}
+          {(run.report?.auto_fixes?.length ?? 0) > 0 && (
+            <div className="space-y-2">
+              <h4 className="text-xs font-semibold uppercase tracking-wide text-muted">
+                Automatic Fixes
+              </h4>
+              <ul className="space-y-1.5 rounded-lg border border-line bg-raised p-3 text-xs text-fg">
+                {run.report!.auto_fixes!.map((fx, idx) => (
+                  <li key={idx} className="break-words">
+                    <Badge>{fx.outcome}</Badge> {fx.action}{' '}
+                    <span className="font-mono">{fx.target}</span>
+                    {fx.detail && <span className="text-muted"> — {fx.detail}</span>}
+                  </li>
+                ))}
+              </ul>
             </div>
           )}
 
