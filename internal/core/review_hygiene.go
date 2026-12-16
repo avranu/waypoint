@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
@@ -150,7 +151,7 @@ func hygieneFindingMatches(lf, df Finding) bool {
 // rules. If a matching LLM finding has strictly higher severity (e.g. a
 // critical security flaw on an empty error check), the LLM finding is kept to
 // be verified and the deterministic finding is returned in deferred so
-// restoreUncoveredHygiene can restore it if the verifier drops the LLM finding.
+// uncoveredHygiene can bring it back if the verifier drops the LLM finding.
 // Unrelated LLM findings on the same line are preserved untouched (WP-2455).
 func mergeDeterministicHygiene(llmFound, detFound []Finding) (merged, deferred []Finding) {
 	if len(detFound) == 0 {
@@ -184,23 +185,36 @@ func mergeDeterministicHygiene(llmFound, detFound []Finding) (merged, deferred [
 	return merged, deferred
 }
 
-// restoreUncoveredHygiene appends any deferred deterministic finding that is no
-// longer covered by a surviving verified LLM finding.
-func restoreUncoveredHygiene(verified, deferred []Finding) []Finding {
-	if len(deferred) == 0 {
-		return verified
-	}
-	for _, df := range deferred {
-		covered := false
-		for _, vf := range verified {
-			if hygieneFindingMatches(vf, df) {
-				covered = true
-				break
+// unraisedHygiene leaves out the deferred findings whose matching LLM finding
+// dropRepeated took out of raised (kept is what it left): the defect was
+// already raised on the pull request, whatever words the rule uses for it.
+func unraisedHygiene(deferred, raised, kept []Finding) []Finding {
+	matches := func(in []Finding, df Finding) int {
+		n := 0
+		for _, f := range in {
+			if hygieneFindingMatches(f, df) {
+				n++
 			}
 		}
-		if !covered {
-			verified = append(verified, df)
+		return n
+	}
+	var out []Finding
+	for _, df := range deferred {
+		if matches(kept, df) == matches(raised, df) {
+			out = append(out, df)
 		}
 	}
-	return verified
+	return out
+}
+
+// uncoveredHygiene are the deferred deterministic findings that no surviving
+// verified LLM finding covers.
+func uncoveredHygiene(verified, deferred []Finding) []Finding {
+	var out []Finding
+	for _, df := range deferred {
+		if !slices.ContainsFunc(verified, func(vf Finding) bool { return hygieneFindingMatches(vf, df) }) {
+			out = append(out, df)
+		}
+	}
+	return out
 }
