@@ -40,7 +40,7 @@ func TestClaudeModelPricesMigration(t *testing.T) {
 		t.Errorf("claude-sonnet-5-5 = %+v, want cache_read=0.1 updated_at=0", got)
 	}
 
-	body, err := migrations.ReadFile("migrations/0308_claude_model_prices.sql")
+	body, err := migrations.ReadFile("migrations/0323_claude_model_prices.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
