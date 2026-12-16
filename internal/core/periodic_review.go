@@ -1304,14 +1304,17 @@ func (s *Service) finishPrimaryReview(
 		}
 	}
 
+	// Only reads: the reviewer filed these itself, with its job's token, while
+	// the job ran. Nothing is filed here, for a cancelled run or any other.
 	filedIssues, filedRequests := s.checkFiledItems(ctx, rec, cfg, &rep)
 
 	repBytes, _ := json.Marshal(rep)
 	issuesBytes, _ := json.Marshal(filedIssues)
 	reqsBytes, _ := json.Marshal(filedRequests)
 
-	// Persist primary report with cancel guard BEFORE creating Page or invoking verification
-	// so a cancelled run never produces side effects or overwrites its status.
+	// Persist primary report with cancel guard before anything here that writes
+	// outside the run (its Page, the verifier job, notices), so a cancelled run
+	// never produces side effects or overwrites its status.
 	var updated bool
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		res, err := t.ExecContext(ctx, `

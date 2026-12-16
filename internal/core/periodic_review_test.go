@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -1521,8 +1522,24 @@ func TestPeriodicReviewCancelGuardInFlightAndOrphanRecovery(t *testing.T) {
 	if _, err := ae.s.CancelPeriodicReviewRun(ae.ctx, ae.admin, run.ID); err != nil {
 		t.Fatal(err)
 	}
+	// What a finished run could leave behind outside its own row.
+	leftovers := func() map[string]int {
+		t.Helper()
+		out := map[string]int{}
+		for _, table := range []string{"issues", "comments", "requests", "pages", "notifications", "runner_jobs"} {
+			var n int
+			if err := ae.s.db.R.QueryRowContext(ae.ctx, `SELECT count(*) FROM `+table).Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			out[table] = n
+		}
+		return out
+	}
 	cfg := periodicreview.DefaultConfig()
-	ae.s.finishPrimaryReview(ae.ctx, recBefore, cfg, ae.admin.ID(), `{"summary":"late","overall_status":"critical","check_results":[],"findings":[{"check_id":"ci_backlog","title":"Late","severity":"high","confidence":"high","recurrence":"new","summary":"s","evidence":"e"}]}`, nil, "")
+	lateReport := `{"summary":"late","overall_status":"critical","check_results":[],"findings":[{"check_id":"ci_backlog","title":"Late","severity":"high","confidence":"high","recurrence":"new","summary":"s","evidence":"e"}],
+		"filed_items":[{"kind":"task","key":"` + ae.p.Key + `-9001","title":"Late task","check_id":"ci_backlog"},{"kind":"comment","key":"` + ae.p.Key + `-9002","title":"Late comment","check_id":"ci_backlog"},{"kind":"request","key":"R-9003","title":"Late request","check_id":"ci_backlog"}]}`
+	before := leftovers()
+	ae.s.finishPrimaryReview(ae.ctx, recBefore, cfg, ae.admin.ID(), lateReport, nil, "")
 
 	afterRace, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
 	if err != nil {
@@ -1530,6 +1547,47 @@ func TestPeriodicReviewCancelGuardInFlightAndOrphanRecovery(t *testing.T) {
 	}
 	if afterRace.Status != periodicreview.StatusCancelled || afterRace.PageID != nil {
 		t.Fatalf("cancel guard failed: status=%q pageID=%v", afterRace.Status, afterRace.PageID)
+	}
+	if after := leftovers(); !maps.Equal(before, after) {
+		t.Errorf("finishing a cancelled run left something behind: before %v, after %v", before, after)
+	}
+
+	// 2b. A cancel that lands after the report is saved, before its Page is
+	// linked: the Page goes, and nothing is verified or notified.
+	run, err = ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recBefore, err = ae.s.periodicRunRow(ae.ctx, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if snap := unmarshalSnapshot(recBefore.SnapshotJSON); snap == nil {
+		t.Fatal("run has no snapshot")
+	} else {
+		snap.ServerWide = false // a server-wide run gets no Page at all
+		b, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		recBefore.SnapshotJSON = string(b)
+	}
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `CREATE TRIGGER cancel_after_save AFTER UPDATE OF report_json ON periodic_review_runs
+		BEGIN UPDATE periodic_review_runs SET status = 'cancelled' WHERE id = NEW.id; END`); err != nil {
+		t.Fatal(err)
+	}
+	before = leftovers()
+	ae.s.finishPrimaryReview(ae.ctx, recBefore, cfg, ae.admin.ID(), lateReport, nil, "")
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `DROP TRIGGER cancel_after_save`); err != nil {
+		t.Fatal(err)
+	}
+	if afterRace, err = ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID); err != nil {
+		t.Fatal(err)
+	}
+	if afterRace.Status != periodicreview.StatusCancelled || afterRace.Report == nil || afterRace.PageID != nil {
+		t.Fatalf("cancel after the report save: status=%q report=%v pageID=%v", afterRace.Status, afterRace.Report, afterRace.PageID)
+	}
+	if after := leftovers(); !maps.Equal(before, after) {
+		t.Errorf("a cancel after the report save left something behind: before %v, after %v", before, after)
 	}
 
 	// 3. Orphan recovery: seed stale queued (>10m), running with NULL runner_job_id (>15m),
