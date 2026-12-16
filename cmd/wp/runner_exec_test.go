@@ -595,7 +595,7 @@ func TestAgentJobWithClaude(t *testing.T) {
 		t.Errorf("tokens = %+v", tok)
 	}
 	args, _ := os.ReadFile(filepath.Join(rec, "args"))
-	for _, want := range []string{"-p", "--output-format stream-json", "--model sonnet", "--json-schema", "--permission-mode acceptEdits", "--setting-sources user", "--strict-mcp-config", "--settings " + unattendedSettings} {
+	for _, want := range []string{"-p", "--output-format stream-json", "--model sonnet", "--json-schema", "--tools " + claudeEditTools, "--permission-mode acceptEdits", "--setting-sources user", "--strict-mcp-config", "--disable-slash-commands", "--settings " + claudeRunnerSettings} {
 		if !strings.Contains(string(args), want) {
 			t.Errorf("claude was run with %q, missing %q", args, want)
 		}

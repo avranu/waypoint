@@ -692,10 +692,20 @@ func (c *callClock) spent() string {
 // use "5m" so throwaway sessions do not pay the 1h cache-write surcharge (2x vs
 // 1.25x input tokens; WP-2404). Edit/edit_run sessions that may pause >5m on
 // test slots keep the default TTL.
+//
+// claudeDisableAutoMemoryEnv and claudeRunnerSettings strip interactive
+// scaffolding (persistent file-based auto-memory instructions, unused
+// interactive tools) from headless `claude -p` runner jobs while keeping
+// `--setting-sources user` so OAuth/subscription sign-ins, user env/auth
+// helpers, and Waypoint's safety hooks continue to work (WP-2486).
 const (
 	claudePromptCacheTTLEnv         = "CLAUDE_CODE_PROMPT_CACHE_TTL"
 	claudeSubagentPromptCacheTTLEnv = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"
 	claudeShortCacheTTL             = "5m"
+	claudeDisableAutoMemoryEnv      = "CLAUDE_CODE_DISABLE_AUTO_MEMORY"
+	claudeRunnerSettings            = `{"permissions":{"deny":["Artifact","Workflow","AskUserQuestion","ScheduleWakeup"]},"autoMemoryEnabled":false}`
+	claudeEditTools                 = "Read,Grep,Glob,Edit,Write"
+	claudeEditRunTools              = "Read,Grep,Glob,Edit,Write,Bash"
 )
 
 // claudeExcludeDynamic reports whether the detected claude CLI supports
@@ -783,7 +793,8 @@ func claudeTokenUse(res *claudeEvent) tokenUse {
 
 func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	args := []string{"-p", "--output-format", "stream-json", "--verbose",
-		"--setting-sources", "user", "--strict-mcp-config", "--settings", unattendedSettings}
+		"--setting-sources", "user", "--strict-mcp-config",
+		"--disable-slash-commands", "--settings", claudeRunnerSettings}
 	if in.Model != "" {
 		args = append(args, "--model", in.Model)
 	}
@@ -796,7 +807,10 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	if in.MaxBudgetUSD > 0 {
 		args = append(args, "--max-budget-usd", strconv.FormatFloat(in.MaxBudgetUSD, 'f', 4, 64))
 	}
-	env := map[string]string{runnerJobEnv: "1"}
+	env := map[string]string{
+		runnerJobEnv:               "1",
+		claudeDisableAutoMemoryEnv: "1",
+	}
 	switch in.perm() {
 	case "read":
 		more, err := claudeReadArgs(work)
@@ -804,12 +818,13 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			return nil, err
 		}
 		args = append(args, more...)
+		env[runnerReadJobEnv] = "1"
 		env[claudePromptCacheTTLEnv] = claudeShortCacheTTL
 		env[claudeSubagentPromptCacheTTLEnv] = claudeShortCacheTTL
 	case "edit_run":
-		args = append(args, "--permission-mode", "acceptEdits", "--allowedTools", "Read,Grep,Glob,Edit,Write,Bash")
+		args = append(args, "--tools", claudeEditRunTools, "--permission-mode", "acceptEdits", "--allowedTools", claudeEditRunTools)
 	default:
-		args = append(args, "--permission-mode", "acceptEdits")
+		args = append(args, "--tools", claudeEditTools, "--permission-mode", "acceptEdits")
 	}
 	var res *claudeEvent
 	d := &cliDriver{args: args, stdin: prompt, isStream: true, calls: &callClock{}, env: env}

@@ -664,7 +664,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			ev.Model = hookModel
 		}
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
-		ev.ReadOnly = os.Getenv(runnerReadOnlyEnv) != "" || os.Getenv(runnerReadJobEnv) != ""
+		ev.ReadOnly = isReadOnlyRunnerJob()
 		ev.SpawnedBy = strings.TrimSpace(os.Getenv("WAYPOINT_FOLLOWUP"))
 		prompt := in.Prompt
 		p := strings.TrimSpace(prompt)
@@ -741,7 +741,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		}
 		ev.LastMessage, ev.StopHookActive = in.LastMessage, in.StopHookActive
 		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
-		ev.ReadOnly = os.Getenv(runnerReadOnlyEnv) != "" || os.Getenv(runnerReadJobEnv) != ""
+		ev.ReadOnly = isReadOnlyRunnerJob()
 		ev.GuardStopped = c.guardStopped(in.SessionID) != ""
 		ev.InputTokens, ev.OutputTokens, ev.ContextTokens, ev.CacheTTL = sessionTotals(c, in)
 		ev.Pending = stopPending(in, []string{c.token()}, noPrompts)
@@ -784,8 +784,10 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	}
 	c.hookLimit = hookLateAfter(eventHookTimeout(in.HookEventName))
 	res := c.sendSessionEvent(ev)
+	runnerJob := isRunnerJob()
+	readOnlyRunnerJob := isReadOnlyRunnerJob()
 	kit := ""
-	if in.HookEventName == "SessionStart" && ev.Repo != "" {
+	if in.HookEventName == "SessionStart" && ev.Repo != "" && !runnerJob && !readOnlyRunnerJob {
 		kit = c.kitSessionStart(in.Cwd, ev.Repo)
 	}
 	switch in.HookEventName {
@@ -826,6 +828,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	}
 	if res == nil {
 		if in.HookEventName == "SessionStart" {
+			if runnerJob || readOnlyRunnerJob {
+				return harness.Reply{}, nil
+			}
 			if in.Source == "resume" {
 				if text := strings.TrimSpace(c.withTidyHint("", in)); text != "" {
 					return harness.Reply{
@@ -860,6 +865,24 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	switch in.HookEventName {
 	case "SessionStart":
 		c.saveEnvHosts(ev.Repo, res.EnvHosts)
+		if readOnlyRunnerJob {
+			return harness.Reply{}, nil
+		}
+		if runnerJob {
+			// Headless runner jobs get their task instructions in the prompt;
+			// skip interactive SessionStart scaffolding (askHint, wp syntax
+			// cheat-sheet, tidy scan, kit sync/notes) and pass through only
+			// dynamic server/pause notices when present (WP-2486).
+			text := strings.TrimSpace(joinParts(res.Instructions, joinParts(c.pauseTell(in.SessionID, hookLateAfter(hookSessionStartTimeout)), res.Text)))
+			if text == "" {
+				return harness.Reply{}, nil
+			}
+			return harness.Reply{
+				Event:    harness.EventSessionStart,
+				RawEvent: in.RawEvent,
+				Context:  c.cutHookContext(in.HookEventName, text),
+			}, nil
+		}
 		text := c.withTidyHint(res.Text, in)
 		text = joinParts(c.pauseTell(in.SessionID, hookLateAfter(hookSessionStartTimeout)), text)
 		if in.Source == "resume" {
@@ -1512,6 +1535,16 @@ func endBackgroundSession(sessionID string) {
 // (WP-1037): it belongs to no session yet, not to one that started in this
 // directory, and the server hands its claim to the session when it starts.
 func prestart() bool { return os.Getenv("WAYPOINT_PRESTART") == "1" }
+
+// isRunnerJob reports whether this hook is running inside a headless runner
+// agent job (`WAYPOINT_RUNNER_JOB`, WP-2486).
+func isRunnerJob() bool { return os.Getenv(runnerJobEnv) != "" }
+
+// isReadOnlyRunnerJob reports whether this hook is running inside a read-only
+// runner job (`WAYPOINT_RUNNER_READ_ONLY` or `WAYPOINT_RUNNER_READ_JOB`).
+func isReadOnlyRunnerJob() bool {
+	return os.Getenv(runnerReadOnlyEnv) != "" || os.Getenv(runnerReadJobEnv) != ""
+}
 
 // sessionID is the agent session this process belongs to, as
 // addSessionHeaders finds it: empty for a person at a terminal.
