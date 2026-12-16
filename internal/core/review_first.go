@@ -1070,17 +1070,9 @@ func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, 
 	if err != nil {
 		return false, "", err
 	}
-	// An audit that ended without its Haiku panel, which the round's reviewer
-	// has, isn't the round's review: the round goes by the reviewer
-	// (planOnPanelHolder), and so does the ship, which says what it waits for.
-	if rv, err := s.reviewerHoldingPanel(ctx, roundID, a); err != nil {
-		return false, "", err
-	} else if rv != nil {
-		return false, fmt.Sprintf("%s's audit #%d ended without Waypoint's Haiku checks, which %s has, so the review waits for #%d and goes by its findings. You have nothing to decide in audit #%d now.",
-			g.label(), a.ID, reviewerLabel(rv), rv.ID, a.ID), nil
-	}
 	in := roundIn{State: RoundPending, ShipAudited: true, Audit: a.Status}
 	var todo []CodeAuditFinding
+	bare := false
 	if a.Status == AuditDone {
 		if err := s.loadFindings(ctx, a); err != nil {
 			return false, "", err
@@ -1098,6 +1090,19 @@ func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, 
 		}
 		rev := &roundRow{id: roundID, issueID: g.issueID, key: g.key, createdAt: createdAt, runID: runID}
 		st := &stepRow{userID: g.x.userID, projectID: a.projectID, sessionID: g.x.ID}
+		// An audit that ended without its Haiku panel isn't the round's review
+		// while the round goes by its reviewer (planWithoutPanel): the ship
+		// says what it waits for.
+		if a.Purpose == AuditReview {
+			if bare, err = s.ranWithoutPanel(ctx, a); err != nil {
+				return false, "", err
+			}
+		}
+		if bare {
+			if hold, err := s.bareAuditShipHold(ctx, st, rev, a, g.label()); err != nil || hold != "" {
+				return false, hold, err
+			}
+		}
 		if waitCouncil, cerr := s.settleCouncilSiblings(ctx, st, rev, roundBeforePR(ctx, s.db.R, roundID), a, auditAt, s.nowMS()); cerr != nil {
 			return false, "", cerr
 		} else if waitCouncil != "" {
@@ -1115,6 +1120,17 @@ func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, 
 			g.label(), a.ID, plural1(len(todo), "finding"), findingLines(todo), a.ID, markHint(todo[0].ID, "why")), nil
 	default:
 		return false, "", nil
+	}
+	// What the round's Haiku checks confirmed before their holder died is the
+	// session's to weigh beside a bare audit's findings (findingsWithPanel):
+	// it hasn't seen them, so the round doesn't end without them.
+	if bare {
+		if runs, n, audit := s.currentPanelRuns(ctx, roundID); n > 0 {
+			if _, problems := panelProblemsText(runs, audit); problems > 0 {
+				return false, fmt.Sprintf("%s's audit #%d has nothing left to decide, but it ran without Waypoint's Haiku checks. The review that held them, #%d, didn't answer, and before it ended they confirmed %s you haven't been given. End your turn, and the review gives them to you.",
+					g.label(), a.ID, audit, plural1(problems, "problem")), nil
+			}
+		}
 	}
 	items := make([]WorkIssue, 0, len(a.Findings))
 	fixed, rejected := 0, 0

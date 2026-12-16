@@ -732,7 +732,8 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 }
 
 // planWithoutPanel is the plan of a round whose audit a ended without its
-// Haiku panel (ranWithoutPanel), by who has the panel now (panelHolder):
+// Haiku panel (ranWithoutPanel), by who has the panel now (bareAuditReviewer,
+// which a ship reads too: bareAuditShipHold):
 //
 //   - the round's Claude reviewer: it answers the round (planOnPanelHolder);
 //   - a council sibling: ok is false, and the round goes on a's findings with
@@ -748,23 +749,16 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 //     4635.1).
 func (s *Service) planWithoutPanel(ctx context.Context, st *stepRow, review *roundRow, a *CodeAudit, first *beforePR, own reviewPlan, who string, note func(string) error, fresh func() (string, error), roundAuditAt, now int64) (plan reviewPlan, ok bool, err error) {
 	for {
-		rv, err := s.roundReviewer(ctx, review.id)
-		if err != nil {
+		rv, holds, elsewhere, err := s.bareAuditReviewer(ctx, review.id, a)
+		if err != nil || elsewhere {
 			return reviewPlan{}, false, err
-		}
-		holder, err := s.panelHolder(ctx, review.id, a)
-		if err != nil {
-			return reviewPlan{}, false, err
-		}
-		if holder != 0 && (rv == nil || rv.ID != holder) {
-			return reviewPlan{}, false, nil
 		}
 		// With no holder left, a reviewer that ran without the panel too may
 		// still answer: it is waited for (reviewerFault bounds it) and its
 		// findings used once it is done, as any reviewer's. Only one that
 		// can't is replaced.
 		if rv != nil {
-			if plan, ok, err := s.planOnPanelHolder(ctx, st, review, a, rv, first, own, who, note, roundAuditAt, now, holder != 0); err != nil || ok {
+			if plan, ok, err := s.planOnPanelHolder(ctx, st, review, a, rv, first, own, who, note, roundAuditAt, now, holds); err != nil || ok {
 				return plan, ok, err
 			}
 		}
@@ -832,21 +826,19 @@ func (s *Service) planOnPanelHolder(ctx context.Context, st *stepRow, review *ro
 	return reviewPlan{}, false, nil
 }
 
-// freePanelHolder reports whether a round whose audit ran without its Haiku
+// mayReplaceReviewer reports whether a round whose audit ran without its Haiku
 // panel, which no audit of the round has any more (panelHolder), may ask a
 // fresh Claude reviewer for it in place of rv, its reviewer: one withdrawn
 // for low quota (nil), that ended without findings to use, was given up on,
 // or itself ran without the panel. A fresh reviewer's job finds no other
-// audit of the round holding the panel, so a runner gives it the panel. When
-// it may, rv, which its caller has cancelled if it still ran, has its request
-// key released as a withdrawn reviewer's (reviewerWithdrawnKeys), so the round
-// can ask one, and that also marks the round's reviewer as replaced: a round
-// replaces it once. None is asked when any of the round's Haiku checks ran (the holder's,
-// before it ended: findingsWithPanel gives them to the session), when the
-// round never had a reviewer (the panel went to a council sibling), or while
-// quota is low or paused for the skip alone (as withdrawIdleReviewer: the
-// round then saves the quota, and its audit's findings stand).
-func (s *Service) freePanelHolder(ctx context.Context, st *stepRow, review *roundRow, first *beforePR, rv *CodeAudit) (bool, error) {
+// audit of the round holding the panel, so a runner gives it the panel. A
+// round replaces its reviewer once (freePanelHolder marks it). None is asked
+// when any of the round's Haiku checks ran (the holder's, before it ended:
+// findingsWithPanel gives them to the session), when the round never had a
+// reviewer (the panel went to a council sibling), or while quota is low or
+// paused for the skip alone (as withdrawIdleReviewer: the round then saves the
+// quota, and its audit's findings stand).
+func (s *Service) mayReplaceReviewer(ctx context.Context, st *stepRow, review *roundRow, first *beforePR, rv *CodeAudit) (bool, error) {
 	if quotaSkipOnly(ctx) {
 		return false, nil
 	}
@@ -857,11 +849,18 @@ func (s *Service) freePanelHolder(ctx context.Context, st *stepRow, review *roun
 	if err != nil || replaced != (rv == nil) {
 		return false, err
 	}
-	if low, err := s.lowQuotaSkipOn(ctx, st, review, first); err != nil || low {
-		return false, err
-	}
-	if rv == nil {
-		return true, nil
+	low, err := s.lowQuotaSkipOn(ctx, st, review, first)
+	return err == nil && !low, err
+}
+
+// freePanelHolder makes way for a fresh Claude reviewer in place of rv when
+// the round may ask one (mayReplaceReviewer), and reports whether it did. rv,
+// which its caller has cancelled if it still ran, has its request key released
+// as a withdrawn reviewer's (reviewerWithdrawnKeys), so the round can ask
+// another, and that also marks the round's reviewer as replaced.
+func (s *Service) freePanelHolder(ctx context.Context, st *stepRow, review *roundRow, first *beforePR, rv *CodeAudit) (bool, error) {
+	if may, err := s.mayReplaceReviewer(ctx, st, review, first, rv); err != nil || !may || rv == nil {
+		return may, err
 	}
 	from, _ := reviewerWithdrawnKeys(review.id)
 	n, err := s.writeRows(ctx, `UPDATE code_audits SET request_key = ? || id WHERE id = ? AND request_key = ? AND status NOT IN (?, ?)`,
@@ -870,10 +869,10 @@ func (s *Service) freePanelHolder(ctx context.Context, st *stepRow, review *roun
 }
 
 // findingsWithPanel is planFromFindings for a round whose audit a ran
-// without its Haiku panel and whose holder of it, the round's reviewer or a
-// council sibling, didn't answer:
-// what the round's Haiku checks confirmed before the holder ended goes in the prompt beside a's findings, and with no
-// finding left to decide, the session reviews the change against them
+// without its Haiku panel and whose holder of it, another audit of the round,
+// didn't answer: what the round's Haiku checks confirmed before the holder
+// ended goes in the prompt beside a's findings, and with no finding left to
+// decide, the session reviews the change against them
 // itself (ownWithPanel) instead of the round ending clean on an audit that
 // ran no checks.
 func (s *Service) findingsWithPanel(ctx context.Context, review *roundRow, a *CodeAudit, first *beforePR, own reviewPlan, now int64) (reviewPlan, error) {
@@ -1156,6 +1155,13 @@ func (s *Service) planByReviewer(ctx context.Context, st *stepRow, review *round
 		}
 		if rv.readNothing() && len(rv.Findings) == 0 {
 			return ownOrSkip(false, reviewerLabel(rv)+" found nothing to read in the change")
+		}
+		// A reviewer that ran without the Haiku panel doesn't speak for what
+		// the checks confirmed before their holder died.
+		if bare, err := s.ranWithoutPanel(ctx, rv); err != nil {
+			return reviewPlan{}, err
+		} else if bare {
+			return s.findingsWithPanel(ctx, review, rv, first, own, now)
 		}
 		return s.planFromFindings(ctx, review, rv, first, now)
 	}

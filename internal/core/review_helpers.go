@@ -718,34 +718,59 @@ func (s *Service) panelHolder(ctx context.Context, roundID int64, a *CodeAudit) 
 	return holder, nil
 }
 
-// reviewerHoldingPanel is the round's Claude reviewer when a, the round's
-// audit, ended without the Haiku panel and that reviewer has it (panelHolder)
-// and is still to answer, or has answered and the round hasn't read it yet:
-// the round goes by the reviewer (planOnPanelHolder), so a ship that reads
-// a's findings doesn't end the round on them (shipAudited, audit 4635.2).
-// nil otherwise.
-func (s *Service) reviewerHoldingPanel(ctx context.Context, roundID int64, a *CodeAudit) (*CodeAudit, error) {
-	if a == nil || a.Purpose != AuditReview || a.Status != AuditDone {
-		return nil, nil
-	}
-	if bare, err := s.ranWithoutPanel(ctx, a); err != nil || !bare {
-		return nil, err
+// bareAuditReviewer is the round's Claude reviewer (nil: none) as a round whose
+// audit a ended without its Haiku panel goes by it. holds: the reviewer has
+// the panel. elsewhere: another audit of the round (a council sibling) has
+// it, so the round goes on a's findings with the siblings' and doesn't wait for
+// the reviewer. Neither: no audit has the panel any more, and a reviewer that
+// ran without it too still answers the round. The planner (planWithoutPanel)
+// and a ship (bareAuditShipHold) both decide by this.
+func (s *Service) bareAuditReviewer(ctx context.Context, roundID int64, a *CodeAudit) (rv *CodeAudit, holds, elsewhere bool, err error) {
+	if rv, err = s.roundReviewer(ctx, roundID); err != nil {
+		return nil, false, false, err
 	}
 	holder, err := s.panelHolder(ctx, roundID, a)
-	if err != nil || holder == 0 {
-		return nil, err
+	if err != nil {
+		return nil, false, false, err
 	}
-	rv, err := s.roundReviewer(ctx, roundID)
-	if err != nil || rv == nil || rv.ID != holder {
-		return nil, err
+	holds = rv != nil && rv.ID == holder
+	return rv, holds, holder != 0 && !holds, nil
+}
+
+// bareAuditShipHold says why a ship that reads a, the pending round's audit,
+// doesn't end the round on a's findings: a ended without its Haiku panel
+// (ranWithoutPanel), and the round goes by its Claude reviewer instead
+// (planWithoutPanel), whether that one holds the panel or ran without it too:
+// it is still to answer, or has answered and the round hasn't read it yet, or
+// it can't answer and the round's next pass asks a fresh one. "" when the
+// round goes on a's findings (audits 4635.2, 4790.1).
+func (s *Service) bareAuditShipHold(ctx context.Context, st *stepRow, review *roundRow, a *CodeAudit, label string) (string, error) {
+	rv, holds, elsewhere, err := s.bareAuditReviewer(ctx, review.id, a)
+	// The round already goes by the reviewer once a is the reviewer. With
+	// none, the round has no reviewer to wait for or replace, or its next
+	// pass couldn't ask a fresh one.
+	if err != nil || elsewhere || rv == nil || rv.ID == a.ID {
+		return "", err
 	}
-	if rv.Status == AuditQueued || rv.Status == AuditRunning {
-		return rv, nil
+	goesBy := rv.Status == AuditQueued || rv.Status == AuditRunning
+	if !goesBy {
+		if goesBy, err = s.reviewerStands(ctx, rv); err != nil {
+			return "", err
+		}
 	}
-	if stands, err := s.reviewerStands(ctx, rv); err != nil || !stands {
-		return nil, err
+	if goesBy {
+		lacks := fmt.Sprintf("which %s has", reviewerLabel(rv))
+		if !holds {
+			lacks = fmt.Sprintf("and no audit has them now, but %s reviews the change too", reviewerLabel(rv))
+		}
+		return fmt.Sprintf("%s's audit #%d ended without Waypoint's Haiku checks, %s, so the review waits for #%d and goes by its findings. You have nothing to decide in audit #%d now.",
+			label, a.ID, lacks, rv.ID, a.ID), nil
 	}
-	return rv, nil
+	if fresh, err := s.mayReplaceReviewer(ctx, st, review, roundBeforePR(ctx, s.db.R, review.id), rv); err != nil || !fresh {
+		return "", err
+	}
+	return fmt.Sprintf("%s's audit #%d ended without Waypoint's Haiku checks, and %s gave no review to go by, so Waypoint asks a fresh review to run them and the review waits for it. You have nothing to decide in audit #%d now.",
+		label, a.ID, reviewerLabel(rv), a.ID), nil
 }
 
 // settleRoundSiblings reads in the finished jobs of the round's other

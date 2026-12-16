@@ -1779,6 +1779,28 @@ func TestReviewPanelGoesToReviewerBesideUnlikelyAudit(t *testing.T) {
 		return in.Review
 	}
 
+	// shipHeld marks the round's bare audit's findings decided and ships, as a
+	// session does that read the audit itself, and wants the round left
+	// pending with a notice naming each of wants.
+	shipHeld := func(t *testing.T, a *apEnv, roundID int64, au *CodeAudit, wants ...string) {
+		t.Helper()
+		a.sql(`UPDATE code_audit_findings SET state = 'fixed' WHERE audit_id = ?`, au.ID)
+		r := a.round(roundID)
+		g := &reviewGate{issueID: r.issueID, taskPID: a.p.ID, key: r.key, x: &AgentSession{ID: a.step().sessionID, userID: a.admin.User.ID}}
+		ended, notice, err := a.s.shipAudited(a.ctx, a.admin, g, roundID)
+		if err != nil || ended {
+			t.Fatalf("shipAudited = %v, %q (%v), want the round left pending", ended, notice, err)
+		}
+		for _, want := range wants {
+			if !strings.Contains(notice, want) {
+				t.Errorf("ship notice = %q, want %q in it", notice, want)
+			}
+		}
+		if now := a.round(roundID); now.state != RoundPending {
+			t.Fatalf("round is %s after the ship, want it pending", now.state)
+		}
+	}
+
 	t.Run("audit taken first leaves the panel to the queued reviewer", func(t *testing.T) {
 		t.Parallel()
 		a, box, _, au, rv := unlikelyRound(t)
@@ -1984,7 +2006,7 @@ func TestReviewPanelGoesToReviewerBesideUnlikelyAudit(t *testing.T) {
 
 	t.Run("a reviewer that ran checks before failing gives them beside the bare audit's findings", func(t *testing.T) {
 		t.Parallel()
-		a, box, roundID, _, rv := unlikelyRound(t)
+		a, box, roundID, au, rv := unlikelyRound(t)
 		a.endAudit(box, "done", "Primary bare finding")
 		a.tick(time.Second)
 		a.s.Wait()
@@ -1997,6 +2019,8 @@ func TestReviewPanelGoesToReviewerBesideUnlikelyAudit(t *testing.T) {
 		}
 		a.s.Wait()
 		a.s.Wait()
+		shipHeld(t, a, roundID, au, "1 problem", fmt.Sprintf("#%d", rv.ID))
+		a.sql(`UPDATE code_audit_findings SET state = 'open' WHERE audit_id = ?`, au.ID)
 		a.tick(time.Second)
 		review := reviewOf(t, a)
 		for _, want := range []string{"Primary bare finding", "ran without Waypoint's Haiku checks", "Reads a nil map (a.go:4, high)"} {
@@ -2165,6 +2189,8 @@ func TestReviewPanelGoesToReviewerBesideUnlikelyAudit(t *testing.T) {
 		a.finishAudit(rc, "failed")
 		a.sql(`UPDATE runner_jobs SET state = 'failed', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sibJob)
 		a.sql(`UPDATE code_audits SET status = 'failed', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sib)
+		// A ship before the round's next pass leaves it to the fresh reviewer.
+		shipHeld(t, a, roundID, au, "a fresh review")
 		a.tick(time.Second)
 		fresh, err := a.s.roundReviewer(a.ctx, roundID)
 		if err != nil || fresh == nil || fresh.ID == rv.ID {
@@ -2178,6 +2204,14 @@ func TestReviewPanelGoesToReviewerBesideUnlikelyAudit(t *testing.T) {
 		a.tick(time.Second)
 		if again, err := a.s.roundReviewer(a.ctx, roundID); err != nil || again == nil || again.ID != fresh.ID {
 			t.Fatalf("the reviewer was replaced twice: %+v (%v)", again, err)
+		}
+		// Nothing more is coming: the bare audit is the round's, and a ship ends it.
+		r := a.round(roundID)
+		a.sql(`UPDATE code_audit_findings SET state = 'fixed' WHERE audit_id = ?`, au.ID)
+		a.sql(`UPDATE work_log SET state = 'pending' WHERE id = ?`, roundID)
+		g := &reviewGate{issueID: r.issueID, taskPID: a.p.ID, key: r.key, x: &AgentSession{ID: a.step().sessionID, userID: a.admin.User.ID}}
+		if ended, notice, err := a.s.shipAudited(a.ctx, a.admin, g, roundID); err != nil || !ended {
+			t.Fatalf("shipAudited = %v, %q (%v), want the round ended on the bare audit", ended, notice, err)
 		}
 	})
 
@@ -2193,6 +2227,8 @@ func TestReviewPanelGoesToReviewerBesideUnlikelyAudit(t *testing.T) {
 		a.sql(`UPDATE runner_jobs SET state = 'failed', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sibJob)
 		a.sql(`UPDATE code_audits SET status = 'failed', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sib)
 		a.tick(time.Second)
+		// Audit 4790.1: so does a ship.
+		shipHeld(t, a, roundID, au, fmt.Sprintf("audit #%d", au.ID), fmt.Sprintf("waits for #%d", rv.ID))
 		if got := a.auditStatus(rv.ID); got != AuditRunning {
 			t.Errorf("the bare reviewer that may still answer is %s", got)
 		}
@@ -2212,6 +2248,8 @@ func TestReviewPanelGoesToReviewerBesideUnlikelyAudit(t *testing.T) {
 		a.finishAudit(rc, "done", "Reviewer bare finding")
 		a.sql(`UPDATE runner_jobs SET state = 'failed', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sibJob)
 		a.sql(`UPDATE code_audits SET status = 'failed', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sib)
+		// Audit 4790.1: a ship before the round reads it doesn't pass it over.
+		shipHeld(t, a, roundID, au, fmt.Sprintf("waits for #%d", rv.ID))
 		a.tick(time.Second)
 		if now, err := a.s.roundReviewer(a.ctx, roundID); err != nil || now == nil || now.ID != rv.ID {
 			t.Fatalf("round's reviewer = %+v (%v), want the answered #%d kept", now, err, rv.ID)
@@ -2219,6 +2257,41 @@ func TestReviewPanelGoesToReviewerBesideUnlikelyAudit(t *testing.T) {
 		if review := reviewOf(t, a); !strings.Contains(review, "Reviewer bare finding") {
 			t.Errorf("review prompt lacks the reviewer's finding: %q", review)
 		}
+		// Once the round goes by the reviewer, its findings decide the ship,
+		// which waits for nothing else.
+		r := a.round(roundID)
+		a.sql(`UPDATE code_audit_findings SET state = 'fixed' WHERE audit_id = ?`, rv.ID)
+		a.sql(`UPDATE work_log SET state = 'pending' WHERE id = ?`, roundID)
+		g := &reviewGate{issueID: r.issueID, taskPID: a.p.ID, key: r.key, x: &AgentSession{ID: a.step().sessionID, userID: a.admin.User.ID}}
+		if ended, notice, err := a.s.shipAudited(a.ctx, a.admin, g, roundID); err != nil || !ended {
+			t.Fatalf("shipAudited = %v, %q (%v), want the round ended on the reviewer", ended, notice, err)
+		}
+	})
+
+	// What the checks confirmed before the sibling running them died reaches
+	// the session beside the findings of a reviewer that ran bare too, and a
+	// ship doesn't end the round without it.
+	t.Run("a dead sibling's checks go beside a bare reviewer's findings", func(t *testing.T) {
+		t.Parallel()
+		a, box, roundID, au, rv := unlikelyRound(t)
+		sib, sibJob := siblingHoldsPanel(t, a, roundID, au)
+		c, _ := claim(t, a, box, GatewayCLI)
+		rc, _ := claim(t, a, box, "claude")
+		a.finishAudit(c, "done", "Primary bare finding")
+		a.finishAudit(rc, "done", "Reviewer bare finding")
+		a.sql(`INSERT INTO audit_helper_runs(audit_id, check_name, state, answered, from_sha, to_sha, leads, created_at) VALUES (?, 'goals', 'done', 0, 'aaaaaaaa', 'bbbbbbbb', ?, ?)`, sib,
+			`[{"id":"goals.1","title":"First","severity":"high","problem":"p1","confirmed":true,"read_title":"Reads a nil map","read_path":"a.go","read_line":4,"read_severity":"high","read_problem":"nil map write","evidence":"a.go:4 writes m[k]"}]`, a.clockNow().UnixMilli())
+		a.sql(`UPDATE runner_jobs SET state = 'failed', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sibJob)
+		a.sql(`UPDATE code_audits SET status = 'failed', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sib)
+		a.tick(time.Second)
+		review := reviewOf(t, a)
+		for _, want := range []string{"Reviewer bare finding", "Reads a nil map (a.go:4, high)"} {
+			if !strings.Contains(review, want) {
+				t.Errorf("review prompt lacks %q: %q", want, review)
+			}
+		}
+		a.sql(`UPDATE work_log SET state = 'pending' WHERE id = ?`, roundID)
+		shipHeld(t, a, roundID, rv, "1 problem", fmt.Sprintf("#%d", sib))
 	})
 
 	t.Run("an audit that ran its own panel doesn't wait for the reviewer", func(t *testing.T) {
