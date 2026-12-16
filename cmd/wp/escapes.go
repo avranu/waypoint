@@ -313,7 +313,7 @@ func proveDue(ctx context.Context, c *cli, due []proofDue, machine string, dirOf
 			note(ferr)
 			continue
 		}
-		slot, err := acquireSlot(ctx, "tests", defaultSlots(), nil)
+		slot, err := acquireSlot(withSlotRepo(ctx, slotRepoKeyInCtx(ctx, dir)), "tests", defaultSlots(), nil)
 		if err != nil {
 			note(err)
 			continue

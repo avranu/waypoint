@@ -143,10 +143,44 @@ func TestAntigravityCodec(t *testing.T) {
 		t.Fatalf("SessionStart encode = %s", ss)
 	}
 
-	// PreInvocation terminate (/wp slash command or quota guard)
-	term := string(a.Encode(Reply{Event: EventPreInvocation, StopTurn: true, StopReason: "Waypoint: kept"}))
-	if !strings.Contains(term, `"terminationBehavior":"terminate"`) || !strings.Contains(term, `"userMessage":"Waypoint: kept"`) {
-		t.Fatalf("PreInvocation terminate = %s", term)
+	// PreInvocation / UserPromptSubmit terminate (/wp slash command, wp ship --summary, or quota guard).
+	// Must use systemMessage with metadata.user_markdown (not errorMessage, which
+	// writes CORTEX_STEP_TYPE_ERROR_MESSAGE and fails the turn in T3 Code / -p mode; WP-2476).
+	for _, evName := range []string{EventPreInvocation, EventUserPromptSubmit} {
+		rawTerm := a.Encode(Reply{Event: evName, StopTurn: true, StopReason: "Waypoint: kept"})
+		if strings.Contains(string(rawTerm), `"errorMessage"`) {
+			t.Fatalf("%s terminate must not emit errorMessage: %s", evName, rawTerm)
+		}
+		var parsed struct {
+			TerminationBehavior string `json:"terminationBehavior"`
+			InjectSteps         []struct {
+				SystemMessage *struct {
+					SystemMessage string         `json:"systemMessage"`
+					Metadata      map[string]any `json:"metadata"`
+				} `json:"systemMessage"`
+			} `json:"injectSteps"`
+		}
+		if err := json.Unmarshal(rawTerm, &parsed); err != nil {
+			t.Fatalf("%s terminate invalid json %q: %v", evName, rawTerm, err)
+		}
+		if parsed.TerminationBehavior != "terminate" {
+			t.Fatalf("%s terminationBehavior = %q, want terminate (raw=%s)", evName, parsed.TerminationBehavior, rawTerm)
+		}
+		if len(parsed.InjectSteps) != 1 || parsed.InjectSteps[0].SystemMessage == nil {
+			t.Fatalf("%s injectSteps = %+v, want single systemMessage (raw=%s)", evName, parsed.InjectSteps, rawTerm)
+		}
+		sm := parsed.InjectSteps[0].SystemMessage
+		if sm.SystemMessage != "" {
+			t.Fatalf("%s systemMessage text = %q, want empty string so model sees nothing", evName, sm.SystemMessage)
+		}
+		if got, _ := sm.Metadata["user_markdown"].(string); got != "Waypoint: kept" {
+			t.Fatalf("%s metadata.user_markdown = %q, want %q (raw=%s)", evName, got, "Waypoint: kept", rawTerm)
+		}
+	}
+	// Empty StopReason terminates without injecting an empty step or errorMessage.
+	termEmpty := strings.TrimSpace(string(a.Encode(Reply{Event: EventPreInvocation, StopTurn: true})))
+	if termEmpty != `{"terminationBehavior":"terminate"}` {
+		t.Fatalf("PreInvocation empty StopReason = %q, want {\"terminationBehavior\":\"terminate\"}", termEmpty)
 	}
 
 	// PostToolUse must always return {}

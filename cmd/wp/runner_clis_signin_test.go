@@ -61,3 +61,27 @@ func TestClaudeProbeTimeoutIsUnknown(t *testing.T) {
 		t.Fatalf("claude = %+v", claude)
 	}
 }
+
+// What the claude CLI's --help says of the cache flag is taken up when a later
+// check learns it, though nothing else changed, and kept through a check that
+// didn't finish.
+func TestRefreshLearnsTheCacheFlag(t *testing.T) {
+	p := newTestProc(t)
+	p.clis = []runnerCLI{{Name: "claude", Version: "2", SignedIn: boolp(true)}}
+	next := []runnerCLI{{Name: "claude", Version: "2", SignedIn: boolp(true), excludeDynamic: true, excludeDynamicKnown: true}}
+	old := detectCLIsFn
+	detectCLIsFn = func(context.Context) []runnerCLI { return next }
+	t.Cleanup(func() { detectCLIsFn = old })
+	if p.claudeExcludeDynamic() {
+		t.Fatal("the flag is used before it is known")
+	}
+	p.refreshCLIsOnce(context.Background())
+	if !p.claudeExcludeDynamic() {
+		t.Error("the flag learned by a later check isn't used")
+	}
+	next = []runnerCLI{{Name: "claude", Detail: probeUnfinished}}
+	p.refreshCLIsOnce(context.Background())
+	if !p.claudeExcludeDynamic() {
+		t.Error("an unfinished check forgot the flag")
+	}
+}

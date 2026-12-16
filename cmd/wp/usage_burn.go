@@ -335,8 +335,11 @@ func (a *burnAgent) avgCtx() int64 {
 // counted once across all files, because a fork's transcript starts with
 // copies of its parent's messages.
 type burnTree struct {
-	Seen    map[string]bool       `json:"seen"`
-	Offsets map[string]int64      `json:"offsets"` // by file name: bytes already read
+	Seen    map[string]bool  `json:"seen"`
+	Offsets map[string]int64 `json:"offsets"` // by file name: bytes already read
+	// Gz marks, by file name, the .jsonl.gz files that are done with: read to
+	// the end, or refused.
+	Gz      map[string]gzMark     `json:"gz,omitempty"`
 	Agents  map[string]*burnAgent `json:"agents"`  // by agent id; "main" for the session itself
 	Minutes map[int64]float64     `json:"minutes"` // cost by minute (unix/60), for the recent rate
 	// AgySteps is what each Antigravity step was counted at: agy rewrites a
@@ -382,13 +385,44 @@ func burnFiles(main string) []burnFile {
 	fs := []burnFile{{path: main, id: "main"}}
 	dir := strings.TrimSuffix(main, ".jsonl") + string(filepath.Separator) + "subagents"
 	ents, _ := os.ReadDir(dir)
+	seen := map[string]bool{}
 	for _, e := range ents {
-		n := e.Name()
-		if strings.HasPrefix(n, "agent-") && strings.HasSuffix(n, ".jsonl") {
-			fs = append(fs, burnFile{path: filepath.Join(dir, n), id: strings.TrimSuffix(strings.TrimPrefix(n, "agent-"), ".jsonl")})
+		// a compressed one is the same transcript, listed under its .jsonl name
+		stem, _, ok := transcriptName(e.Name())
+		if ok && strings.HasPrefix(stem, "agent-") && !seen[stem] {
+			seen[stem] = true
+			fs = append(fs, burnFile{path: filepath.Join(dir, stem+transcriptExt), id: strings.TrimPrefix(stem, "agent-")})
 		}
 	}
 	return fs
+}
+
+// unread says whether the tree has something to read in a file: the one
+// question update and behind ask, so that what update is done with is never
+// what behind waits for. A .jsonl.gz is done with once it was read to its end
+// or refused, whatever its offset says.
+func (t *burnTree) unread(f burnFile) (size int64, ok bool) {
+	fi, err := statTranscript(f.path)
+	if err != nil || !fi.Info.Mode().IsRegular() {
+		return 0, false // nothing openTranscriptFile would open
+	}
+	packed, m := fi.Info.Size(), t.Gz[f.id]
+	if m.accepted(fi.Gz, packed) || m.refused(fi.Gz, packed) {
+		return 0, false
+	}
+	return fi.Size, fi.Size != t.Offsets[f.id]
+}
+
+// markGz keeps what was found of a file's .jsonl.gz.
+func (t *burnTree) markGz(id string, m gzMark) {
+	if m == (gzMark{}) {
+		delete(t.Gz, id)
+		return
+	}
+	if t.Gz == nil {
+		t.Gz = map[string]gzMark{}
+	}
+	t.Gz[id] = m
 }
 
 // update reads what is new in the files since the last time. It returns
@@ -399,11 +433,11 @@ func (t *burnTree) update(files []burnFile, prices []burnPrice) bool {
 		if t.bounded && t.budget < 0 {
 			break
 		}
-		fi, err := os.Stat(f.path)
-		if err != nil || fi.Size() == t.Offsets[f.id] {
+		size, ok := t.unread(f)
+		if !ok {
 			continue
 		}
-		if fi.Size() < t.Offsets[f.id] {
+		if size < t.Offsets[f.id] {
 			t.Offsets[f.id] = 0
 		}
 		if t.read(f, prices) {
@@ -437,19 +471,29 @@ func (t *burnTree) agent(f burnFile) *burnAgent {
 var burnUsageMark = []byte(`"usage"`)
 
 // read parses one file from its offset; the first line of a Claude message
-// id wins, the last line of an Antigravity step.
+// id wins, the last line of an Antigravity step. It returns whether the tree
+// changed, which a refusal does: it is remembered.
 func (t *burnTree) read(f burnFile, prices []burnPrice) bool {
-	fh, err := os.Open(f.path) // #nosec G304 -- a Claude Code transcript
+	fh, err := openTranscriptFile(f.path)
 	if err != nil {
 		return false
 	}
 	defer func() { _ = fh.Close() }()
+	var mark gzMark
+	if err := fh.verify(); err != nil {
+		if !mark.refuse(err) {
+			return false
+		}
+		t.markGz(f.id, mark)
+		return true
+	}
+	size := fh.Size
 	off := t.Offsets[f.id]
-	if _, err := fh.Seek(off, 0); err != nil {
+	if off > size {
 		return false
 	}
 	a := t.agent(f)
-	br := bufio.NewReaderSize(fh, 256<<10)
+	br := bufio.NewReaderSize(io.NewSectionReader(fh, off, size-off), 256<<10)
 	for {
 		line, err := br.ReadBytes('\n')
 		if len(line) > 0 && line[len(line)-1] == '\n' {
@@ -461,10 +505,14 @@ func (t *burnTree) read(f burnFile, prices []burnPrice) bool {
 			}
 		}
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				mark.accept(fh.transcriptInfo)
+			}
 			break
 		}
 	}
 	t.Offsets[f.id] = off
+	t.markGz(f.id, mark)
 	return true
 }
 
@@ -622,6 +670,10 @@ func transcriptOfSession(id string) string {
 	if len(m) > 0 {
 		return m[0]
 	}
+	// compressed since: the same transcript, named by its .jsonl path
+	if m, _ = filepath.Glob(filepath.Join(claudeConfigDir(), "projects", "*", id+transcriptGzExt)); len(m) > 0 {
+		return logicalTranscript(m[0])
+	}
 	if home, err := harnessHomeFn(); err == nil && home != "" && reSafeID.MatchString(id) && id != "." && id != ".." {
 		for _, brainDir := range antigravityBrainRoots(home) {
 			for _, name := range []string{"transcript.jsonl", "transcript_full.jsonl"} {
@@ -640,8 +692,9 @@ func transcriptOfSession(id string) string {
 // this directory, else the newest transcript for it.
 func (c *cli) currentTranscript(session, cwd string) (string, error) {
 	pick := func(s string) string {
-		if strings.HasSuffix(s, ".jsonl") {
-			if _, err := os.Stat(s); err == nil { // #nosec G703 -- the user named the transcript
+		if _, _, ok := transcriptName(s); ok {
+			s = logicalTranscript(s)
+			if _, err := statTranscript(s); err == nil { // #nosec G703 -- the user named the transcript
 				return s
 			}
 			return ""
@@ -677,8 +730,9 @@ func (c *cli) currentTranscript(session, cwd string) (string, error) {
 	var best string
 	var bt time.Time
 	for _, e := range ents {
-		if fi, err := e.Info(); err == nil && strings.HasSuffix(e.Name(), ".jsonl") && fi.ModTime().After(bt) {
-			best, bt = filepath.Join(dir, e.Name()), fi.ModTime()
+		stem, _, ok := transcriptName(e.Name())
+		if fi, err := e.Info(); err == nil && ok && fi.ModTime().After(bt) {
+			best, bt = filepath.Join(dir, stem+transcriptExt), fi.ModTime()
 		}
 	}
 	if best == "" {
@@ -791,7 +845,7 @@ var burnHookBudget int64 = 8 << 20
 // behind says whether some file has more to read than the tree has.
 func (t *burnTree) behind(files []burnFile) bool {
 	for _, f := range files {
-		if fi, err := os.Stat(f.path); err == nil && fi.Size() > t.Offsets[f.id] {
+		if size, ok := t.unread(f); ok && size > t.Offsets[f.id] {
 			return true
 		}
 	}

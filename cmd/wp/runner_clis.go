@@ -18,10 +18,12 @@ import (
 // runnerCLI is a coding-agent CLI found on this machine and whether it is
 // signed in, as reported to the server.
 type runnerCLI struct {
-	Name     string `json:"name"`
-	Version  string `json:"version,omitempty"`
-	SignedIn *bool  `json:"signed_in"`
-	Detail   string `json:"detail,omitempty"`
+	Name                string `json:"name"`
+	Version             string `json:"version,omitempty"`
+	SignedIn            *bool  `json:"signed_in"`
+	Detail              string `json:"detail,omitempty"`
+	excludeDynamic      bool
+	excludeDynamicKnown bool
 }
 
 // cliBinaries maps the server's names for the CLIs to their programs.
@@ -84,6 +86,10 @@ func keepKnownSignIn(prev, next []runnerCLI) []runnerCLI {
 		}
 		if c.Version == "" {
 			out[i].Version = prev[j].Version
+		}
+		if !c.excludeDynamicKnown && prev[j].excludeDynamicKnown {
+			out[i].excludeDynamic = prev[j].excludeDynamic
+			out[i].excludeDynamicKnown = true
 		}
 	}
 	return out
@@ -150,6 +156,10 @@ func detectCLIs(ctx context.Context) []runnerCLI {
 		}
 		switch name {
 		case "claude":
+			if helpOut, hcode := cliProbe(ctx, path, "--help"); hcode != probeKilled {
+				c.excludeDynamic = strings.Contains(helpOut, "--exclude-dynamic-system-prompt-sections")
+				c.excludeDynamicKnown = true
+			}
 			o, code := cliProbe(ctx, path, "auth", "status")
 			var st struct {
 				LoggedIn   bool   `json:"loggedIn"`

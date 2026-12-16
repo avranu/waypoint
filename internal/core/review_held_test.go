@@ -590,9 +590,6 @@ func TestHeldReviewWaitsCountFromTheTrouble(t *testing.T) {
 		if w := a.poll(a.admin, box, RunnerPoll{}); w.Job == nil || agentJobOf(t, w.Job).CLI != GatewayCLI {
 			t.Fatalf("no audit job: %+v", w.Job)
 		}
-		// The beside-it reviewer defers to the just-started primary's panel for
-		// siblingPanelDeferWindow (WP-2398); this test is about the screen's wait.
-		a.setClock(a.clockNow().Add(siblingPanelDeferWindow))
 		a.endReviewer(box, "done", "Merge reads a nil map")
 		a.tick(time.Second)
 		if len(a.jobs) != 1 {

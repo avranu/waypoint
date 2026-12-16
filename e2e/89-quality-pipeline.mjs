@@ -129,9 +129,9 @@ try {
     ok(!overflowSim, `no horizontal overflow on Pipeline Simulator (${tag})`);
     // A round past max_rounds: the server says the loop ends (loop_ended) and
     // the page says so too (Audit #2649.1).
-    await page.getByLabel("Simulated review round").fill("20");
+    await page.getByLabel("Simulated review round").fill("26");
     await page.getByRole("button", { name: "Run simulation" }).click();
-    await page.getByText("Round 20 is past max_rounds=").waitFor();
+    await page.getByText("Round 26 is past max_rounds=").waitFor();
     ok(true, `Simulator shows the loop-ended notice past max_rounds (${tag})`);
     // A running council shows the server's family caveat.
     const simRoute = (u) => u.pathname.endsWith(`/projects/${key}/pipeline/simulate`);

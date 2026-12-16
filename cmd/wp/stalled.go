@@ -670,7 +670,9 @@ type stallOverrunInfo struct {
 }
 
 // wpTestHistoryKey returns the waits.jsonl command key when cmd invokes
-// `wp test`, `wp test --all`, or `wp test go` (matching cmd/wp/test.go).
+// `wp test`, `wp test --all`, or `wp test go` (matching cmd/wp/test.go; plain
+// wp test is "wp test" with a .waypoint/test and slotKeyTestBuiltin without,
+// which jobOverrun tries when the first has no history).
 func wpTestHistoryKey(cmd string) string {
 	cmds, plain := shellCommandsQuoted(cmd)
 	for k, words := range cmds {
@@ -791,6 +793,11 @@ func jobOverrun(t *procTable, j *bgJob, cmd string, started time.Time, tree []*p
 		return stallOverrunInfo{}, false
 	}
 	median, p95, n := slotRunStats(rt.runs, "tests", lookupCmd, repo)
+	if n == 0 && lookupCmd == slotKeyTestScript {
+		// Plain wp test keeps its history under the built-in Go check's key
+		// in a repository without a .waypoint/test (WP-2414).
+		median, p95, n = slotRunStats(rt.runs, "tests", slotKeyTestBuiltin, repo)
+	}
 	if n == 0 {
 		return stallOverrunInfo{}, false
 	}

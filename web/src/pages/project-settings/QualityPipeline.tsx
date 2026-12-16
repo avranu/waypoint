@@ -811,15 +811,15 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <div className="space-y-1">
                     <label className="text-[11px] font-medium text-muted">
-                      Max review rounds (1–20)
+                      Max review rounds (1–50)
                     </label>
                     <Input
                       type="number"
                       min={1}
-                      max={20}
+                      max={50}
                       aria-label="Max review rounds"
                       value={draft.overrides.loop?.max_rounds ?? ''}
-                      placeholder={`Inherit (${inherited?.loop.max_rounds ?? 10})`}
+                      placeholder={`Inherit (${inherited?.loop.max_rounds ?? 25})`}
                       onChange={(e) => {
                         const n = parseInt(e.target.value, 10)
                         setLoopOverride({ max_rounds: Number.isFinite(n) ? n : undefined })

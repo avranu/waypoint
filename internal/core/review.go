@@ -12,12 +12,18 @@ import (
 
 // fileDiff is one file's part of a unified diff.
 type fileDiff struct {
-	path         string
-	oldPath      string
-	text         string
-	right        map[int]bool
-	lines        map[int]string
-	firstChanged int
+	path          string
+	oldPath       string
+	text          string
+	right         map[int]bool
+	lines         map[int]string
+	firstChanged  int
+	hasHunkChange bool
+	binary        bool
+	isNew         bool
+	isDelete      bool
+	isRename      bool
+	modeChange    bool
 }
 
 var hunkRE = lazyre.New(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
@@ -50,19 +56,32 @@ func splitDiff(diff string) []fileDiff {
 			oldPath, inHunk = "", false
 		case cur == nil:
 			continue
+		case !inHunk && strings.HasPrefix(l, "new file mode "):
+			cur.isNew = true
+		case !inHunk && strings.HasPrefix(l, "deleted file mode "):
+			cur.isDelete = true
+		case !inHunk && strings.HasPrefix(l, "new mode "):
+			cur.modeChange = true
 		case !inHunk && strings.HasPrefix(l, "rename from "):
 			cur.oldPath = strings.TrimPrefix(l, "rename from ")
+			cur.isRename = true
 		case !inHunk && strings.HasPrefix(l, "rename to "):
 			cur.path = strings.TrimPrefix(l, "rename to ")
+			cur.isRename = true
+		case !inHunk && (strings.HasPrefix(l, "Binary files ") || strings.HasPrefix(l, "GIT binary patch")):
+			cur.binary = true
 		case !inHunk && strings.HasPrefix(l, "--- "):
 			oldPath = strings.TrimPrefix(strings.TrimRight(strings.TrimPrefix(l, "--- "), "\t"), "a/")
 			if oldPath != "/dev/null" {
 				cur.oldPath = oldPath
+			} else {
+				cur.isNew = true
 			}
 		case !inHunk && strings.HasPrefix(l, "+++ "):
 			p := strings.TrimRight(strings.TrimPrefix(l, "+++ "), "\t")
 			if p == "/dev/null" {
 				cur.path = oldPath
+				cur.isDelete = true
 			} else {
 				cur.path = strings.TrimPrefix(p, "b/")
 			}
@@ -73,10 +92,13 @@ func splitDiff(diff string) []fileDiff {
 			}
 		case inHunk && strings.HasPrefix(l, "+"):
 			cur.right[line], cur.lines[line] = true, l[1:]
+			cur.hasHunkChange = true
 			if cur.firstChanged == 0 {
 				cur.firstChanged = line
 			}
 			line++
+		case inHunk && strings.HasPrefix(l, "-"):
+			cur.hasHunkChange = true
 		case inHunk && strings.HasPrefix(l, " "):
 			cur.right[line], cur.lines[line] = true, l[1:]
 			line++
@@ -87,6 +109,20 @@ func splitDiff(diff string) []fileDiff {
 	}
 	flush()
 	return out
+}
+
+// isTrivialFileDiff reports whether fd carries no reviewable text diff:
+// binary-only files (images, fonts, archives, etc.) or a section that changes
+// nothing (WP-2404). A change of mode is reviewed: it can make a file
+// executable.
+func isTrivialFileDiff(fd fileDiff) bool {
+	if fd.hasHunkChange || fd.modeChange {
+		return false
+	}
+	if fd.binary {
+		return true
+	}
+	return !fd.isNew && !fd.isDelete && !fd.isRename
 }
 
 // annotate numbers a file diff's new-side lines, so a model can cite them:
@@ -437,6 +473,11 @@ var reviewSchema = map[string]any{
 // reviewPrompt is one chunk's request. st says what code the reviewer sees
 // besides the diff; head reads a file at the pull request's head (only
 // diff+files uses it), within budget characters.
+//
+// Sections are ordered with PR-wide static context first (title, body, rules,
+// focus, intent, history, instructions) and chunk-specific data last
+// (conversation, churn, part number, cut notice, files, diff) so multi-chunk
+// reviews share a byte-identical cacheable prefix (WP-2404).
 func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history, churn string, ch reviewChunk, part, parts int, st reviewStrategy, head func(string) string, budget int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, promptTitle, untrusted(excerpt(oneLine(pr.Title), 200)))
@@ -449,26 +490,26 @@ func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history, chur
 	if focus != "" {
 		fmt.Fprintf(&b, promptFocus, focus)
 	}
-	if conversation != "" {
-		fmt.Fprintf(&b, promptConversation, untrusted(conversation), conversationRules)
-	}
 	if intent != "" {
 		fmt.Fprintf(&b, promptIntent, untrusted(intent))
 	}
 	if history != "" {
 		fmt.Fprintf(&b, promptHistory, history)
 	}
+	b.WriteString(promptLimit)
+	b.WriteString(promptEvidence)
+	if conversation != "" {
+		fmt.Fprintf(&b, promptConversation, untrusted(conversation), conversationRules)
+	}
 	if churn != "" {
 		fmt.Fprintf(&b, promptChurn, untrusted(churn))
 	}
-	b.WriteString(promptLimit)
 	if parts > 1 {
 		fmt.Fprintf(&b, promptPart, part, parts)
 	}
 	if ch.cut {
 		b.WriteString(promptCut)
 	}
-	b.WriteString(promptEvidence)
 	if st.name == strategyDiffFiles.name && head != nil {
 		b.WriteString(filesSection(ch, head, budget))
 	}
