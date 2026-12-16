@@ -582,6 +582,28 @@ func TestBabysitQueuedRoundDeferredAtClaimAndWithdrawn(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		runners, err := be.s.ownerRunners(be.ctx, be.admin.User.ID)
+		if err != nil || len(runners) == 0 {
+			t.Fatalf("ownerRunners: %v, %d", err, len(runners))
+		}
+		queued := func(id int64) (why string, ahead int) {
+			t.Helper()
+			j, err := scanJob(be.s.db.R.QueryRowContext(be.ctx, `SELECT `+jobCols+` FROM runner_jobs j LEFT JOIN users cu ON cu.id = j.created_by WHERE j.id = ?`, id))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ahead, err = be.s.jobsAhead(be.ctx, j, runners); err != nil {
+				t.Fatal(err)
+			}
+			return be.s.queuedWhy(be.ctx, j), ahead
+		}
+		if why, _ := queued(babysitJobID); strings.Contains(why, "agent session") {
+			t.Fatalf("babysit job with no live session waits for %q", why)
+		}
+		if _, ahead := queued(unrelated.ID); ahead != 1 {
+			t.Fatalf("jobs ahead of the unrelated job = %d, want the babysit job", ahead)
+		}
+
 		// A live session now becomes active on the PR's branch BEFORE the runner claims babysitJobID.
 		agy := *be.admin
 		agy.Agent = "google/antigravity"
@@ -589,10 +611,14 @@ func TestBabysitQueuedRoundDeferredAtClaimAndWithdrawn(t *testing.T) {
 			CLIID: "agy-queued", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: pr.HeadRef, Repo: pr.Repo,
 		})
 
-		runners, err := be.s.ownerRunners(be.ctx, be.admin.User.ID)
-		if err != nil || len(runners) == 0 {
-			t.Fatalf("ownerRunners: %v, %d", err, len(runners))
+		// The queue says so (audit 4742.3 and 4742.4).
+		if why, _ := queued(babysitJobID); !strings.Contains(why, "agent session working on this pull request's branch") {
+			t.Fatalf("deferred babysit job waits for %q", why)
 		}
+		if why, ahead := queued(unrelated.ID); ahead != 0 || !strings.Contains(why, "This job is next.") {
+			t.Fatalf("deferred babysit job counts as ahead: %d, %q", ahead, why)
+		}
+
 		zero := 0.0
 		work, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: runners[0].ID, Wait: &zero})
 		if err != nil {
