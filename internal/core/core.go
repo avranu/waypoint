@@ -295,6 +295,7 @@ type Service struct {
 	heldBeforeHook   func(ctx context.Context, pr *PullRequest, ref string, files []string) ([]heldFile, error) // tests: stands in for heldBefore's forge reads
 	babysitSweep     sweepMark                                                                                  // the babysit sweep that is running, if one is (CheckBabysits)
 	coverLooked      sync.Map
+	heldLooked       sync.Map // by pull request id, its last heldLook (raiseWhileHeld, dispatchRound)
 	shipLocks        keyedLocks
 	branchLocks      namedLocks
 	objectiveLocks   keyedLocks

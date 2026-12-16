@@ -76,7 +76,9 @@ func newBabysitEnvOn(t *testing.T, kind string) *bsEnv {
 func (be *bsEnv) runnerOnline() {
 	yes := true
 	be.online = true
-	be.runner(be.admin, "laptop", func(r *RunnerRegistration) { r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}} })
+	be.runner(be.admin, "laptop", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}, {Name: "antigravity", Version: "1.0", SignedIn: &yes}}
+	})
 }
 
 // bsPR is an agent's pull request (its body says Claude Code wrote it).
@@ -404,7 +406,7 @@ func TestBabysitFailedCheckRounds(t *testing.T) {
 	}
 	be.finish(jobs[0], false)
 	b = be.babysit()
-	if jobs = be.jobs(); b.State != BabysitWorking || b.Round != 2 || len(jobs) != 2 || b.Rounds[1].Model != escalateModel {
+	if jobs = be.jobs(); b.State != BabysitWorking || b.Round != 2 || len(jobs) != 2 || !b.Rounds[1].Strong {
 		t.Fatalf("after a round that changed nothing: %+v", b)
 	}
 	if r := b.Rounds[0]; r.Class != RoundNothingPushed || r.WorkClass != RoundCIConflict || len(r.Ledger) != 1 || r.Ledger[0].ID != "ci / test" {
@@ -413,7 +415,7 @@ func TestBabysitFailedCheckRounds(t *testing.T) {
 	if r := b.Rounds[1]; r.Class != RoundCIConflict || len(r.Ledger) != 1 {
 		t.Errorf("round 2 ledger: %+v", r)
 	}
-	if in := be.jobInput(jobs[1]); in.Model != escalateModel || in.Effort != babysitEffort || b.Rounds[1].Effort != babysitEffort || !strings.Contains(in.Prompt, "Round 1 didn't fix the checks") ||
+	if in := be.jobInput(jobs[1]); in.CLI != "claude" || in.Model != babysitModel || in.Effort != babysitEffort || b.Rounds[1].Effort != babysitEffort || !strings.Contains(in.Prompt, "Round 1 didn't fix the checks") ||
 		!strings.Contains(in.Prompt, "Round over.") || !strings.Contains(in.Prompt, "--- FAIL: TestExport") {
 		t.Fatalf("escalated job = %+v", in)
 	}
@@ -422,7 +424,7 @@ func TestBabysitFailedCheckRounds(t *testing.T) {
 	if jobs = be.jobs(); b.State != BabysitWorking || b.Round != 3 || len(jobs) != 3 || !b.Rounds[2].Assessor || b.Rounds[2].Effort != assessorEffort {
 		t.Fatalf("after the stronger round changed nothing: %+v", b)
 	}
-	if in := be.jobInput(jobs[2]); in.Model != escalateModel || in.Effort != assessorEffort || !strings.Contains(in.Prompt, "haven't settled it:\n<untrusted>\nround 2 (done, nothing pushed) left failing ci / test") ||
+	if in := be.jobInput(jobs[2]); in.CLI != "antigravity" || in.Model != assessorModel || in.Effort != assessorEffort || !strings.Contains(in.Prompt, "haven't settled it:\n<untrusted>\nround 2 (done, nothing pushed) left failing ci / test") ||
 		!strings.Contains(in.Prompt, "Adds export.") || !strings.Contains(in.Prompt, "Round 1 on 7777777 (sonnet):\n<untrusted>\nGiven failing ci / test; done, nothing pushed.\n") ||
 		!strings.Contains(in.Prompt, "--- FAIL: TestExport") || strings.Contains(in.Prompt, "90 minutes") || strings.Contains(in.Prompt, "time runs out") {
 		t.Fatalf("assessor job = %+v", in)
@@ -468,7 +470,7 @@ func TestBabysitFailedCheckRounds(t *testing.T) {
 }
 
 // A pushed fix that doesn't clear the check: the next round goes to the
-// stronger model, told that approach failed, before Waypoint gives up; a
+// strong rung, told that approach failed, before Waypoint gives up; a
 // code-scanning failure says how to scan here (WP-251).
 func TestBabysitEscalatesAfterAFixThatFailed(t *testing.T) {
 	be := newBabysitEnv(t)
@@ -491,7 +493,7 @@ func TestBabysitEscalatesAfterAFixThatFailed(t *testing.T) {
 	be.sg.setChecks("8888888bbbb", CommitCheck{Name: "forge-checks/codeql", State: CheckFailed})
 	be.runnerOnline()
 	be.poll()
-	if b = be.babysit(); b.Round != 2 || b.State != BabysitWorking || b.Rounds[1].Model != escalateModel {
+	if b = be.babysit(); b.Round != 2 || b.State != BabysitWorking || !b.Rounds[1].Strong {
 		t.Fatalf("round 2: %+v", b)
 	}
 	if r := b.Rounds[0]; r.Class != RoundCIConflict || r.PushSHA == "" {
@@ -501,10 +503,10 @@ func TestBabysitEscalatesAfterAFixThatFailed(t *testing.T) {
 		t.Errorf("round 2 ledger: %+v", r)
 	}
 	st, err := be.s.GetRoundStats(be.ctx, be.admin, "", 7, false)
-	if err != nil || st.Rounds != 2 || st.PRs != 1 || st.Classed != 2 || st.Class[RoundRepeat] != 1 || st.Class[RoundCIConflict] != 1 {
+	if err != nil || st.Rounds != 2 || st.Strong != 1 || st.Assessor != 0 || st.PRs != 1 || st.Classed != 2 || st.Class[RoundRepeat] != 1 || st.Class[RoundCIConflict] != 1 {
 		t.Errorf("round stats: %+v %v", st, err)
 	}
-	if in := be.jobInput(b.JobID); in.Model != escalateModel || !strings.Contains(in.Prompt, "Earlier rounds pushed fixes for forge-checks/codeql, and it still fails") ||
+	if in := be.jobInput(b.JobID); in.CLI != "claude" || in.Model != babysitModel || !strings.Contains(in.Prompt, "Earlier rounds pushed fixes for forge-checks/codeql, and it still fails") ||
 		!strings.Contains(in.Prompt, "Round 1 on 7777777:\n<untrusted>\n```diff\n+bounded the table\n```\nRound over.") || strings.Contains(in.Prompt, "git log") {
 		t.Fatalf("escalated job = %+v", in)
 	}
@@ -517,7 +519,7 @@ func TestBabysitEscalatesAfterAFixThatFailed(t *testing.T) {
 		t.Fatalf("after the stronger round's fix failed: %+v", b)
 	}
 	if in := be.jobInput(b.JobID); in.Effort != assessorEffort || !strings.Contains(in.Prompt, "forge-checks/codeql failed 3 rounds in a row") ||
-		!strings.Contains(in.Prompt, "Round 2 on 8888888 (opus):\n<untrusted>\nGiven failing forge-checks/codeql; pushed 1 commit.\n") {
+		!strings.Contains(in.Prompt, "Round 2 on 8888888 (sonnet):\n<untrusted>\nGiven failing forge-checks/codeql; pushed 1 commit.\n") {
 		t.Fatalf("assessor job = %+v", in)
 	}
 	be.finish(b.JobID, true)
@@ -1009,7 +1011,7 @@ func TestBabysitLateCommentRound(t *testing.T) {
 		t.Fatalf("no round for the comment: %+v", b)
 	}
 	be.finish(jobs[0], false)
-	if b = be.babysit(); b.State != BabysitWorking || len(be.jobs()) != 2 || b.Rounds[1].Model != escalateModel {
+	if b = be.babysit(); b.State != BabysitWorking || len(be.jobs()) != 2 || !b.Rounds[1].Strong {
 		t.Fatalf("after round 1 left it: %+v", b)
 	}
 	if in := be.jobInput(b.JobID); !strings.Contains(in.Prompt, "Round 1 left this work open") {
@@ -1067,7 +1069,7 @@ func TestBabysitResumeAndRunnerJob(t *testing.T) {
 		ParkSHA:   pr.HeadSHA,
 		RestUntil: be.s.now().Add(2 * time.Hour),
 	}})
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, rounds = ?, limited_until = ?, limited_tries = 2 WHERE id = ?`,
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, rounds = ?, cli_limits = json_object('claude', json_object('until', ?, 'tries', 2)) WHERE id = ?`,
 		BabysitResting, restWait+"CI kept flaking", string(roundsJSON), be.s.now().Add(time.Hour).UnixMilli(), b.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -1097,7 +1099,7 @@ func TestBabysitResumeAndRunnerJob(t *testing.T) {
 
 	// One parked for a person's answer, with no rest or backoff, resumes too.
 	roundsJSON, _ = json.Marshal([]BabysitRound{{N: 1, SHA: pr.HeadSHA, Parked: "which way?", ParkSHA: pr.HeadSHA}})
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, rounds = ?, job_id = NULL, limited_until = 0 WHERE id = ?`,
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, rounds = ?, job_id = NULL, cli_limits = '{}' WHERE id = ?`,
 		BabysitNeedsPerson, parkWait+"which way?", string(roundsJSON), b.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -1113,7 +1115,7 @@ func TestBabysitResumeAndRunnerJob(t *testing.T) {
 	// One whose rounds made no progress is still running: starting it again
 	// leaves it be, and its next round is the assessor's.
 	roundsJSON, _ = json.Marshal([]BabysitRound{{N: 1, SHA: pr.HeadSHA, Class: RoundRepeat}, {N: 2, SHA: pr.HeadSHA, Class: RoundRepeat}, {N: 3, SHA: pr.HeadSHA, Class: RoundNothingPushed}})
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = 'checks', rounds = ?, round = 3, job_id = NULL, limited_until = 0 WHERE id = ?`,
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = 'checks', rounds = ?, round = 3, job_id = NULL, cli_limits = '{}' WHERE id = ?`,
 		BabysitWatching, string(roundsJSON), b.ID); err != nil {
 		t.Fatal(err)
 	}
