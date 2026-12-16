@@ -15,10 +15,9 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
-
-	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 const (
@@ -56,7 +55,7 @@ const TranscriptDiskLowRefusal = "the server's disk is nearly full, so it stores
 // ErrTranscriptsOff: the server has no transcript directory.
 var ErrTranscriptsOff = errors.New("this server keeps no transcript archive (WAYPOINT_TRANSCRIPT_DIR=off)")
 
-var transcriptSessionRE = lazyre.New(`^[A-Za-z0-9._-]{1,128}$`)
+var transcriptSessionRE = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
 // TranscriptPieceIn is one upload: a run of whole lines of one file.
 type TranscriptPieceIn struct {
@@ -366,7 +365,7 @@ func redactionRecord(n *int64, rules map[string]int64) (count, byRule any, err e
 	return *n, string(b), nil
 }
 
-var redactionRuleRE = lazyre.New(`^[a-z][a-z_]{0,29}$`)
+var redactionRuleRE = regexp.MustCompile(`^[a-z][a-z_]{0,29}$`)
 
 // transcriptRoom says whether n more stored bytes fit under the cap
 // (Config.TranscriptMaxMB; 0 is none). The total is the kept one, not a scan.

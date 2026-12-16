@@ -2,10 +2,9 @@ package main
 
 import (
 	"context"
+	"regexp"
 	"strings"
 	"time"
-
-	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // inputBox is where Claude Code's input box sits on a captured screen:
@@ -127,7 +126,7 @@ func firstRune(s string) string {
 // indented transcript or tool-output line, nor the assistant's own bullet,
 // nor a person's prompt ("> Fixing… (it broke)": >, › and ❯ aren't symbols
 // here).
-var spinnerLine = lazyre.New(`^[^\s\p{L}\p{N}●⏺>›❯] \S+… \(`)
+var spinnerLine = regexp.MustCompile(`^[^\s\p{L}\p{N}●⏺>›❯] \S+… \(`)
 
 // mainAtPrompt says whether the session's main thread waits at its prompt
 // on this screen: the input box is on it, no turn is shown, and it is the

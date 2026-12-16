@@ -1615,7 +1615,7 @@ func (p *runnerProc) followUpRange(ctx context.Context, bare string, env []strin
 	return merged, ""
 }
 
-var gitOIDRE = lazyre.New(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
+var gitOIDRE = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
 // followUp is the section of an audit's prompt that replaces the whole
 // change's when the range since the earlier audited commit can be made: its
