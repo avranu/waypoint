@@ -104,9 +104,15 @@ func TestOpencodeZenModelsMigration(t *testing.T) {
 		},
 		{
 			"a stage under way",
-			`INSERT INTO structured_stage_runs(project_id, issue_id, stage_index, stage_id, stage_name, state, first_review_model, followup_review_model, updated_at) VALUES (1, 1, 0, 's', 'S', 'active', ?, 'claude/sonnet', 0)`,
-			`SELECT first_review_model || ' ' || followup_review_model FROM structured_stage_runs WHERE issue_id = 1`,
+			`INSERT INTO structured_stage_runs(project_id, issue_id, stage_index, stage_id, stage_name, state, first_review_model, followup_review_model, updated_at) VALUES (1, 1, 0, 's', 'S', 'working', ?, 'claude/sonnet', 0)`,
+			`SELECT first_review_model || ' ' || followup_review_model FROM structured_stage_runs WHERE stage_id = 's'`,
 			`opencode/beam-free`, `opencode/openllms/free claude/sonnet`,
+		},
+		{
+			"a finished stage",
+			`INSERT INTO structured_stage_runs(project_id, issue_id, stage_index, stage_id, stage_name, state, first_review_model, followup_review_model, updated_at) VALUES (1, 1, 1, 'd', 'D', 'done', ?, 'opencode/beam-free', 0)`,
+			`SELECT first_review_model || ' ' || followup_review_model FROM structured_stage_runs WHERE stage_id = 'd'`,
+			`opencode/beam-free`, `opencode/beam-free opencode/beam-free`,
 		},
 	}
 	for _, c := range cases {

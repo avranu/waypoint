@@ -141,7 +141,10 @@ WHERE CASE WHEN json_valid(structured_configs.config_json) THEN EXISTS (
     WHERE j.type = 'text' AND j.key IN ('first_review_model', 'followup_review_model')
         AND j.atom LIKE 'opencode/_%' AND (j.atom NOT LIKE 'opencode/%/%' OR j.atom LIKE 'opencode/opencode/%')) ELSE 0 END;
 
+-- A stage still under way reads its models again; a finished one is history.
 UPDATE structured_stage_runs SET first_review_model = 'opencode/openllms/free'
-    WHERE first_review_model LIKE 'opencode/_%' AND (first_review_model NOT LIKE 'opencode/%/%' OR first_review_model LIKE 'opencode/opencode/%');
+    WHERE state IN ('pending', 'working', 'reviewing', 'revising')
+        AND first_review_model LIKE 'opencode/_%' AND (first_review_model NOT LIKE 'opencode/%/%' OR first_review_model LIKE 'opencode/opencode/%');
 UPDATE structured_stage_runs SET followup_review_model = 'opencode/openllms/free'
-    WHERE followup_review_model LIKE 'opencode/_%' AND (followup_review_model NOT LIKE 'opencode/%/%' OR followup_review_model LIKE 'opencode/opencode/%');
+    WHERE state IN ('pending', 'working', 'reviewing', 'revising')
+        AND followup_review_model LIKE 'opencode/_%' AND (followup_review_model NOT LIKE 'opencode/%/%' OR followup_review_model LIKE 'opencode/opencode/%');
