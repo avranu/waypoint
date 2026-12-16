@@ -20,10 +20,29 @@ const (
 )
 
 var (
-	markJSONModel    = []byte(`"model"`)
-	markCodexContext = []byte(`"turn_context"`)
-	markCodexMeta    = []byte(`"session_meta"`)
+	markJSONModel       = []byte(`"model"`)
+	markClaudeAssistant = []byte(`"assistant"`)
+	markCodexContext    = []byte(`"turn_context"`)
+	markCodexMeta       = []byte(`"session_meta"`)
 )
+
+// claudeTranscriptOfSession locates the Claude Code transcript JSONL file for
+// session id under <claudeConfigDir>/projects/*/<id>.jsonl.
+func claudeTranscriptOfSession(id string) string {
+	if id == "" || !reSafeID.MatchString(id) || id == "." || id == ".." {
+		return ""
+	}
+	if p := regularTranscriptFile(os.Getenv("WAYPOINT_TRANSCRIPT")); p != "" && filepath.Base(p) == id+".jsonl" {
+		return p
+	}
+	m, _ := filepath.Glob(filepath.Join(claudeConfigDir(), "projects", "*", id+".jsonl"))
+	for _, p := range m {
+		if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 { // #nosec G703 -- id validated by reSafeID
+			return p
+		}
+	}
+	return ""
+}
 
 // antigravityTranscriptOfSession locates the active Antigravity transcript for
 // conversation id without scanning Claude Code's projects directory.
@@ -292,6 +311,38 @@ func codexTranscriptModel(path string) (model, effort string) {
 	return model, effort
 }
 
+// claudeTranscriptModel extracts the weakest main-thread model and effort
+// recorded on assistant messages in a Claude Code JSONL transcript, skipping
+// sidechain (subagent) and synthetic ("<...>") records.
+func claudeTranscriptModel(path string) (model, effort string) {
+	scanBoundedLines(path, func(line []byte) {
+		if !bytes.Contains(line, markClaudeAssistant) || !bytes.Contains(line, markJSONModel) {
+			return
+		}
+		var l struct {
+			Type          string `json:"type"`
+			Sidechain     bool   `json:"isSidechain"`
+			Effort        string `json:"effort"`
+			PerTurnEffort string `json:"perTurnEffort"`
+			Message       *struct {
+				Model string `json:"model"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &l) != nil || l.Type != "assistant" || l.Sidechain || l.Message == nil {
+			return
+		}
+		m := normalizeObservedModel(l.Message.Model)
+		if m == "" {
+			return
+		}
+		model = pickWeakerModel(model, m)
+		if e := cmpStr(strings.TrimSpace(l.PerTurnEffort), strings.TrimSpace(l.Effort)); e != "" {
+			effort = pickWeakerEffort(effort, e)
+		}
+	})
+	return model, effort
+}
+
 // codexTranscriptLatestModel extracts the most recently recorded model and
 // effort from the tail of a Codex rollout JSONL transcript.
 func codexTranscriptLatestModel(path string) (model, effort string) {
@@ -315,6 +366,12 @@ func codexTranscriptLatestModel(path string) (model, effort string) {
 
 func harnessTranscriptPath(cliName, sessionID, transcriptPath string) string {
 	switch cliName {
+	case "claude":
+		p := strings.TrimSpace(transcriptPath)
+		if p == "" {
+			p = claudeTranscriptOfSession(sessionID)
+		}
+		return p
 	case "antigravity":
 		p := strings.TrimSpace(transcriptPath)
 		if p != "" {
@@ -331,8 +388,8 @@ func harnessTranscriptPath(cliName, sessionID, transcriptPath string) string {
 	return ""
 }
 
-// resolveHarnessTranscriptModel reads a non-Claude harness transcript and
-// returns (model, effort), filling effort from the model suffix when the
+// resolveHarnessTranscriptModel reads a harness transcript and returns
+// (model, effort), filling effort from the model suffix when the
 // transcript did not carry a separate effort field. When latest is false, it
 // scans head+tail for the weakest model (for server/header anti-spoofing,
 // WP-2228); when latest is true, it scans only the tail for the most recent
@@ -340,6 +397,10 @@ func harnessTranscriptPath(cliName, sessionID, transcriptPath string) string {
 func resolveHarnessTranscriptModel(cliName, sessionID, transcriptPath string, latest bool) (model, effort string) {
 	if p := harnessTranscriptPath(cliName, sessionID, transcriptPath); p != "" {
 		switch cliName {
+		case "claude":
+			if !latest { // Claude Code reports a switch itself (PostModelSwitch)
+				model, effort = claudeTranscriptModel(p)
+			}
 		case "antigravity":
 			if latest {
 				model = antigravityTranscriptLatestModel(p)
@@ -375,10 +436,10 @@ func harnessLatestModel(cliName, sessionID, transcriptPath string) (model, effor
 	return resolveHarnessTranscriptModel(cliName, sessionID, transcriptPath, true)
 }
 
-// harnessModelEffort returns the cached local model and effort for a non-Claude
-// harness session, reading the local transcript at most once per wp invocation.
+// harnessModelEffort returns the cached local model and effort for a harness
+// session, reading the local transcript at most once per wp invocation.
 func (c *cli) harnessModelEffort(cliName, sessionID string) (model, effort string) {
-	if cliName == "" || cliName == "claude" || sessionID == "" {
+	if cliName == "" || sessionID == "" {
 		return "", ""
 	}
 	key := cliName + "|" + sessionID

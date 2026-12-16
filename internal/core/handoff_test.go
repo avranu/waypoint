@@ -82,3 +82,20 @@ func TestHandoffSkipsFinishedTasks(t *testing.T) {
 		t.Fatalf("hand-off after it was sent back: %+v %v", res, err)
 	}
 }
+
+// A task held by an unbound T3 start is not reserved by a hand-off, even once
+// the claim's lease has lapsed, until the 6h hold ends (audit 4251.8).
+func TestHandoffSkipsATaskAnUnboundStartHolds(t *testing.T) {
+	a := newSweepEnv(t)
+	next, _ := t3StartStep(a, "", "")
+	a.setClock(a.clockNow().Add(ClaimLease + 30*time.Minute))
+	prestarted := *a.ag
+	prestarted.Session = 0
+	if res, err := a.s.Handoff(a.ctx, &prestarted, AgentQuery{}, false); err != nil || res.Status != HandoffNone {
+		t.Fatalf("hand-off of a held task after the lease: %+v %v", res, err)
+	}
+	a.setClock(a.clockNow().Add(UnboundStartHold))
+	if res, err := a.s.Handoff(a.ctx, &prestarted, AgentQuery{}, false); err != nil || res.Status != HandoffReserved || res.Task.ID != next.ID {
+		t.Fatalf("hand-off after the hold ended: %+v %v", res, err)
+	}
+}

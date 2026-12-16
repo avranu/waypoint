@@ -461,10 +461,16 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 				})
 			} else {
 				a.Session = s.svc.SessionForHeader(r.Context(), a.User.ID, sid, machine)
+				if a.Session != 0 && a.IsAgent() && isWrite && !hookPath {
+					if hdrModel, hdrEffort := strings.TrimSpace(r.Header.Get("X-Waypoint-Model")), strings.TrimSpace(r.Header.Get("X-Waypoint-Effort")); hdrModel != "" || hdrEffort != "" {
+						s.svc.ObserveSessionHeaderModel(r.Context(), a, a.Session, sid, machine, hdrModel, hdrEffort)
+					}
+				}
 				if a.Session != 0 && a.RunnerJob == 0 {
 					if !sessionPollPath {
-						s.svc.RecordSessionActivity(r.Context(), a, a.Session, sid, machine, t3Thread, tmuxPane, branch, repo)
-					} else if (t3Thread != "" || tmuxPane != "") && isWrite && r.URL.Path != "/api/v1/sessions/hook" && r.URL.Path != "/api/v1/sessions/heartbeat" {
+						s.svc.RecordSessionActivity(r.Context(), a, a.Session, sid, machine, branch, repo)
+					}
+					if (t3Thread != "" || tmuxPane != "") && isWrite && r.URL.Path != "/api/v1/sessions/hook" && r.URL.Path != "/api/v1/sessions/heartbeat" {
 						s.svc.RecordSessionDelivery(r.Context(), a, a.Session, sid, machine, t3Thread, tmuxPane)
 					}
 				}

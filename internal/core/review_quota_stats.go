@@ -547,8 +547,6 @@ func (s *Service) quotaEventPRMetrics(ctx context.Context, actor *Actor, prID, f
 	jrows, err := s.db.R.QueryContext(ctx, `SELECT id, coalesce(started_at, 0), coalesce(finished_at, 0),
 			coalesce(json_extract(result, '$.tokens.input'), 0),
 			coalesce(json_extract(result, '$.tokens.output'), 0),
-			coalesce(json_extract(result, '$.tokens.cache_write_5m'), 0),
-			coalesce(json_extract(result, '$.tokens.cache_write_1h'), 0),
 			coalesce(json_extract(result, '$.tokens.cache_read'), 0),
 			coalesce(json_extract(result, '$.tokens.cost_usd'), 0),
 			coalesce(json_extract(result, '$.session_id'), '')
@@ -565,10 +563,10 @@ func (s *Service) quotaEventPRMetrics(ctx context.Context, actor *Actor, prID, f
 	}
 	var spans []jobSpan
 	for jrows.Next() {
-		var id, start, end, inTok, outTok, cw5, cw1, cr int64
+		var id, start, end, inTok, outTok, cr int64
 		var cost float64
 		var sess string
-		if err := jrows.Scan(&id, &start, &end, &inTok, &outTok, &cw5, &cw1, &cr, &cost, &sess); err != nil {
+		if err := jrows.Scan(&id, &start, &end, &inTok, &outTok, &cr, &cost, &sess); err != nil {
 			_ = jrows.Close()
 			return privateSkipped, err
 		}
@@ -577,8 +575,9 @@ func (s *Service) quotaEventPRMetrics(ctx context.Context, actor *Actor, prID, f
 			start:   start,
 			end:     end,
 			sess:    sess,
-			tokens:  inTok + outTok + cw5 + cw1 + cr,
-			cost:    cost,
+			// tokens.input already includes the cache writes.
+			tokens: inTok + outTok + cr,
+			cost:   cost,
 		})
 	}
 	if err := errors.Join(jrows.Err(), jrows.Close()); err != nil {

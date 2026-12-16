@@ -364,7 +364,8 @@ func TestReviewQuotaStatsImpactAndMidTurnExhaustion(t *testing.T) {
 	// 2. Seed a Claude babysit fix round + runner_job cost/tokens + quota_samples delta (4.5 pts).
 	jobStart := now.Add(10 * time.Minute).UnixMilli()
 	jobEnd := now.Add(25 * time.Minute).UnixMilli()
-	jobResult := `{"session_id":"babysit-sess-1","tokens":{"input":10000,"output":2500,"cost_usd":0.42}}`
+	// Input already includes the cache writes, so they add nothing to the total.
+	jobResult := `{"session_id":"babysit-sess-1","tokens":{"input":10000,"output":2500,"cache_write":4000,"cache_write_5m":3000,"cache_write_1h":1000,"cost_usd":0.42}}`
 	res, err := a.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, cli, state, source, input, result, timeout, started_at, finished_at, created_at)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?)`, a.admin.User.ID, JobAgent, "claude", "done", "babysit", "{}", jobResult, 600, jobStart, jobEnd, jobStart)
 	if err != nil {

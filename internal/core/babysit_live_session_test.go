@@ -742,7 +742,7 @@ func TestRunnerJobActorCannotCreateOrTouchCLISession(t *testing.T) {
 	be.setClock(t0.Add(3 * time.Minute))
 
 	runnerActor.Session = sid
-	be.s.RecordSessionActivity(be.ctx, &runnerActor, sid, "real-cli", "box", "", "", pr.HeadRef, pr.Repo)
+	be.s.RecordSessionActivity(be.ctx, &runnerActor, sid, "real-cli", "box", pr.HeadRef, pr.Repo)
 	if err := be.s.HeartbeatSession(be.ctx, &runnerActor, "real-cli", "box", pr.HeadRef, pr.Repo); err != ErrForbidden {
 		t.Fatalf("HeartbeatSession as RunnerJob = %v, want ErrForbidden", err)
 	}
@@ -827,7 +827,7 @@ func TestSessionActivityRefreshesOnlyWorkingSessions(t *testing.T) {
 	// 1. Working session: activity after 2m refreshes last_seen_at and records branch/repo.
 	t1 := t0.Add(2 * time.Minute)
 	be.setClock(t1)
-	be.s.RecordSessionActivity(be.ctx, &live, sid, "act-1", "box", "", "", "feat/wp-2458", "me/app")
+	be.s.RecordSessionActivity(be.ctx, &live, sid, "act-1", "box", "feat/wp-2458", "me/app")
 	sess, err := be.s.sessionByID(be.ctx, be.s.db.R, be.admin, sid)
 	if err != nil {
 		t.Fatal(err)
@@ -850,8 +850,8 @@ func TestSessionActivityRefreshesOnlyWorkingSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	getCtx, cancel := context.WithTimeout(be.ctx, 500*time.Millisecond)
-	be.s.RecordSessionActivity(getCtx, &live, sid, "act-1", "box", "", "", "other-branch", "me/app")
-	be.s.RecordSessionActivity(getCtx, &live, sid, "act-1", "box", "", "", "yet-another-branch", "me/app")
+	be.s.RecordSessionActivity(getCtx, &live, sid, "act-1", "box", "other-branch", "me/app")
+	be.s.RecordSessionActivity(getCtx, &live, sid, "act-1", "box", "yet-another-branch", "me/app")
 	getErr := getCtx.Err()
 	cancel()
 	if err := wtx.Rollback(); err != nil {
@@ -915,8 +915,8 @@ func TestSessionActivityRefreshesOnlyWorkingSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	endGetCtx, cancelEnd := context.WithTimeout(be.ctx, 500*time.Millisecond)
-	be.s.RecordSessionActivity(endGetCtx, &live, sid, "act-1", "box", "", "", "revived-branch", "me/app")
-	be.s.RecordSessionActivity(endGetCtx, &live, sid, "act-1", "box", "", "", "revived-branch", "me/app")
+	be.s.RecordSessionActivity(endGetCtx, &live, sid, "act-1", "box", "revived-branch", "me/app")
+	be.s.RecordSessionActivity(endGetCtx, &live, sid, "act-1", "box", "revived-branch", "me/app")
 	endGetErr := endGetCtx.Err()
 	cancelEnd()
 	if err := wtx2.Rollback(); err != nil {
@@ -925,7 +925,7 @@ func TestSessionActivityRefreshesOnlyWorkingSessions(t *testing.T) {
 	if endGetErr != nil {
 		t.Fatalf("activity on ended session blocked on SQLite writer lock: %v", endGetErr)
 	}
-	be.s.RecordSessionActivity(be.ctx, &live, sid, "act-1", "box", "", "", "revived-branch", "me/app")
+	be.s.RecordSessionActivity(be.ctx, &live, sid, "act-1", "box", "revived-branch", "me/app")
 	if err := be.s.HeartbeatSession(be.ctx, &live, "act-1", "box", "revived-branch", "me/app"); err != nil {
 		t.Fatal(err)
 	}
@@ -1079,7 +1079,7 @@ func TestBabysitLiveSessionDetachedHeadTolerance(t *testing.T) {
 			CLIID: "agy-det-keep", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: "(detached deadbee)", Repo: "me/app",
 		})
 		be.setClock(be.s.now().Add(2 * time.Minute))
-		be.s.RecordSessionActivity(be.ctx, &agy, sid, "agy-det-keep", "box", "", "", "(detached 1234567)", "me/app")
+		be.s.RecordSessionActivity(be.ctx, &agy, sid, "agy-det-keep", "box", "(detached 1234567)", "me/app")
 		be.setClock(be.s.now().Add(2 * time.Minute))
 		if err := be.s.HeartbeatSession(be.ctx, &agy, "agy-det-keep", "box", "(detached 89abcde)", "me/app"); err != nil {
 			t.Fatal(err)

@@ -108,8 +108,8 @@ func (st reviewStrategy) promptVersion() string {
 
 // reviewPromptTemplate is the prompt text every strategy shares.
 func reviewPromptTemplate() string {
-	return strings.Join([]string{promptTitle, promptBody, promptRules, promptFocus, promptConversation, conversationRules,
-		promptIntent, promptHistory, promptChurn, promptLimit, promptPart, promptCut, promptDiff}, "")
+	return strings.Join([]string{promptTitle, promptBody, promptRules, promptFocus, promptIntent, promptHistory,
+		promptLimit, promptConversation, conversationRules, promptChurn, promptPart, promptCut, promptDiff}, "")
 }
 
 // Prompt fragments. The builders use these, and the prompt version hashes

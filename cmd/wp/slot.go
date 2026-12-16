@@ -48,9 +48,11 @@ var slotCmd = &command{
 	summary: "run a command once a per-machine slot is free",
 	about: `Per-host semaphore so concurrent test suites take turns. Waits for a free slot
 of NAME (default half the CPU cores), runs CMD with a CPU bound
-(WAYPOINT_SLOT_CPU, default 200%), and passes its exit code through. Long runs
-(>=5m median) stay in the lower half of slots so short runs don't queue behind
-them; nested runs of the same NAME reuse their slot.
+(WAYPOINT_SLOT_CPU, default 150%), and passes its exit code through. Long runs
+(>=5m median across at least 3 runs) stay in the lower half of slots so short
+runs don't queue behind them; each worktree runs one long run and one short run
+at a time, repos without a running slot get priority over repos that already
+hold one, and nested runs of the same NAME reuse their slot.
 
 In the tests slot, whole-package go tests in repos with .waypoint/heavy-tests
 automatically scope to changed files unless --all or WP_TEST_ALL=1 is set.
@@ -87,11 +89,15 @@ func slotDir() (string, error) {
 	return filepath.Join(d, "waypoint", "slots"), nil
 }
 
+// defaultSlotsFor is how many runs share a slot name on a host with cores CPU
+// cores: half the cores, at least 1.
+func defaultSlotsFor(cores int) int { return max(1, cores/2) }
+
 // defaultSlots is how many runs share a slot name: half the cores. The CPU
 // quota of a run (slot_cpu.go) does not change it: replaying the recorded
 // holds with fewer slots made waits much longer, and changing both at once
 // would hide what the quota does (WP-1876).
-func defaultSlots() int { return max(1, runtime.NumCPU()/2) }
+func defaultSlots() int { return defaultSlotsFor(runtime.NumCPU()) }
 
 // slotHold is a held slot.
 type slotHold struct {
@@ -99,15 +105,21 @@ type slotHold struct {
 	idx    int
 	since  int64
 	ctxKey string
+	repo   string
 	freed  func() // notes the release for the runner (noteSlotWait)
 }
 
 // write puts the holder line in the lock file: pid, start, folder, arguments,
-// session, run key and the CPU bound the run has ("" until known).
+// session, run key, the CPU bound the run has ("" until known), and (when set)
+// the repo key.
 func (h *slotHold) write(bound string) {
 	wd, _ := os.Getwd()
 	_ = h.f.Truncate(0)
-	_, _ = h.f.WriteAt([]byte(fmt.Sprintf("%d\t%d\t%s\t%s\t%s\t%s\t%s\n", os.Getpid(), h.since, slotField(wd), slotField(strings.Join(os.Args[1:], " ")), slotField(slotSession()), slotField(h.ctxKey), bound)), 0)
+	line := fmt.Sprintf("%d\t%d\t%s\t%s\t%s\t%s\t%s", os.Getpid(), h.since, slotField(wd), slotField(strings.Join(os.Args[1:], " ")), slotField(slotSession()), slotField(h.ctxKey), bound)
+	if h.repo != "" {
+		line += "\t" + slotField(h.repo)
+	}
+	_, _ = h.f.WriteAt([]byte(line+"\n"), 0)
 }
 
 func (h *slotHold) release() {
@@ -146,8 +158,10 @@ func acquireSlotIn(ctx context.Context, name string, order []int, notify func())
 	// Registered before the first try, so a run that comes later can't take a
 	// slot this one may use (WP-1876).
 	var wf *slotWaiterFile
+	myRepo := ""
 	if st, ok := ctx.Value(slotWaiterKeyT{}).(*slotWaiterState); ok && st != nil {
 		q := st.q
+		myRepo = q.Repo
 		q.BehindOwn = false
 		q.Order = order
 		q.Session = slotSession()
@@ -158,12 +172,16 @@ func acquireSlotIn(ctx context.Context, name string, order []int, notify func())
 			wf = slotOpenWaiter(dir, name, q)
 		}
 	} else {
+		if r, ok := ctx.Value(slotRepoKeyT{}).(string); ok {
+			myRepo = slotField(r)
+		}
 		wd, _ := os.Getwd()
 		wf = slotOpenWaiter(dir, name, queueRec{
 			Since:   me.Unix(),
 			SinceNS: me.UnixNano(),
 			WD:      slotField(wd),
 			Cmd:     slotField(strings.Join(slotOSArgs[1:], " ")),
+			Repo:    myRepo,
 			Session: slotSession(),
 			Order:   order,
 		})
@@ -171,7 +189,7 @@ func acquireSlotIn(ctx context.Context, name string, order []int, notify func())
 	defer wf.close()
 	for {
 		slotTouchWaiter(dir, name)
-		blocked := slotBlockedSlots(dir, name, me.UnixNano())
+		blocked := slotBlockedSlotsFor(dir, name, myRepo, me.UnixNano(), time.Now())
 		for _, i := range order {
 			if blocked(i) {
 				continue
@@ -186,7 +204,7 @@ func acquireSlotIn(ctx context.Context, name string, order []int, notify func())
 				return nil, err
 			}
 			if ok {
-				h := &slotHold{f: f, idx: i, since: time.Now().Unix(), ctxKey: slotCtxKey(ctx), freed: free}
+				h := &slotHold{f: f, idx: i, since: time.Now().Unix(), ctxKey: slotCtxKey(ctx), repo: myRepo, freed: free}
 				h.write(slotBoundOf(ctx))
 				held = true
 				return h, nil
@@ -213,7 +231,15 @@ type (
 	slotArrivalKeyT struct{}
 	slotBoundKeyT   struct{}
 	slotWaiterKeyT  struct{}
+	slotRepoKeyT    struct{}
 )
+
+// withSlotRepo attaches repo to ctx so direct acquireSlot callers (such as
+// escapes.go) record their repo on the lock and queue files for per-repo
+// fairness (WP-2414).
+func withSlotRepo(ctx context.Context, repo string) context.Context {
+	return context.WithValue(ctx, slotRepoKeyT{}, repo)
+}
 
 // slotWaiterState passes acquireQueued's waiter handle and queue metadata into
 // acquireSlotIn so both phases share one flock'd NAME.PID.queue file (WP-2040).
@@ -711,7 +737,7 @@ func cmdSlotLs(c *cli, args []string) error {
 		}
 		b, _ := io.ReadAll(io.LimitReader(f, 4096))
 		_ = f.Close()
-		parts := strings.SplitN(strings.TrimSpace(string(b)), "\t", 7)
+		parts := strings.SplitN(strings.TrimSpace(string(b)), "\t", 8)
 		if len(parts) < 4 {
 			_, _ = fmt.Fprintf(c.out, "%-12s held\n", label)
 			continue
@@ -721,7 +747,7 @@ func cmdSlotLs(c *cli, args []string) error {
 			since = time.Since(time.Unix(ts, 0)).Round(time.Second).String()
 		}
 		bound := ""
-		if len(parts) == 7 && parts[6] != "" {
+		if len(parts) >= 7 && parts[6] != "" {
 			bound = " [cpu bound: " + parts[6] + "]"
 		}
 		_, _ = fmt.Fprintf(c.out, "%-12s held pid %s for %s in %s: wp %s%s\n", label, parts[0], since, parts[2], parts[3], bound)

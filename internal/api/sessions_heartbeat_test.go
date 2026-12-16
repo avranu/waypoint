@@ -69,6 +69,24 @@ func TestSessionBranchHeadersAndHeartbeat(t *testing.T) {
 		t.Fatalf("working GET did not refresh session: before=%d after=%d branch=%q", beforeSeen, afterSeen, gotBranch)
 	}
 
+	// An idle session's write changes neither its state nor when it was last
+	// seen, but still records where its messages are delivered (WP-2361).
+	if _, err := d.W.Exec(`UPDATE agent_sessions SET state = 'idle', last_seen_at = ?, t3_thread_id = '', tmux_pane = '' WHERE id = ?`, beforeSeen, claudeSessID); err != nil {
+		t.Fatal(err)
+	}
+	e.agent.headers["X-Waypoint-T3-Thread"] = "idle-thread-1"
+	if code := e.agent.json("POST", "/api/v1/issues", map[string]any{"project": e.project.Key, "title": "Idle write"}, &created); code != 200 && code != 201 {
+		t.Fatalf("create issue as idle Claude: %d", code)
+	}
+	delete(e.agent.headers, "X-Waypoint-T3-Thread")
+	var gotState, gotThread string
+	if err := d.R.QueryRow(`SELECT state, last_seen_at, t3_thread_id FROM agent_sessions WHERE id = ?`, claudeSessID).Scan(&gotState, &afterSeen, &gotThread); err != nil {
+		t.Fatal(err)
+	}
+	if gotState != "idle" || afterSeen != beforeSeen || gotThread != "idle-thread-1" {
+		t.Fatalf("idle write: state=%q seen=%d (was %d) thread=%q", gotState, afterSeen, beforeSeen, gotThread)
+	}
+
 	// 3. POST /api/v1/sessions/heartbeat updates last_seen_at and branch immediately.
 	oldSeen := time.Now().Add(-4 * time.Minute).UnixMilli()
 	if _, err := d.W.Exec(`UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, oldSeen, agySessID); err != nil {
