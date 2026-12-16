@@ -1633,9 +1633,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	history := s.codeRiskNotes(ctx, f.ID, pr.Repo, paths)
 	intent := s.reviewIntent(ctx, pr.ID)
 	churnStatus := s.prChurnStatus(ctx, pr)
-	var detFound []Finding
+	var ruleFound []Finding
 	if s.hygieneEnabledForPR(ctx, r.ProjectID, pr.Repo) {
-		detFound = hygieneFindings(files)
+		ruleFound = hygieneFindings(files)
 	}
 	chunks, dropped := chunkDiff(files)
 	o.dropped = dropped
@@ -1716,10 +1716,6 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 					continue
 				}
 			}
-			fnd, repeats := linkRuleHit(fnd, detFound)
-			if repeats {
-				continue
-			}
 			byReviewer[i] = append(byReviewer[i], fnd)
 		}
 	}
@@ -1730,7 +1726,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	answered := 0
 	for n, ch := range chunks {
 		o.cut = o.cut || ch.cut
-		ch.hits = hitsIn(detFound, ch.files)
+		ch.hits = hitsIn(ruleFound, ch.files)
 		conversation := reviewConversationFor(earlier, sr.threads, ch.files)
 		churnText := ""
 		if churnStatus != nil && churnStatus.Report.Tripped {
@@ -1822,21 +1818,16 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		return res, errAllModelsFailed
 	}
 	o.minSev, _ = parseSeverity(opts.MinSeverity)
-	merged, deferredDet := mergeDeterministicHygiene(mergeReviewers(byReviewer), detFound)
-	found, below := atLeast(normalizeFindings(merged, 0), o.minSev)
+	// The rules' findings join the reviewers' as they are: neither is dropped or
+	// changed for the other (review_hygiene.go).
+	raised := append(mergeReviewers(byReviewer), ruleFound...)
+	found, below := atLeast(normalizeFindings(raised, 0), o.minSev)
 	o.guardCut += max(0, len(found)-findingsGuard)
 	found = normalizeFindings(found, findingsGuard)
 	if o.guardCut > 0 {
 		s.log.WarnContext(ctx, "a review's findings were cut at the guard", "pr", pr.ID, "cut", o.guardCut, "kept", len(found))
 	}
-	raised := found
-	found, o.repeated, err = s.dropRepeated(ctx, pr.ID, raised, sr.threads)
-	if err != nil {
-		return res, err
-	}
-	// The deferred hygiene findings aren't in found, so they are checked here:
-	// one already raised, in its own words or the model's, isn't posted again.
-	deferredDet, _, err = s.dropRepeated(ctx, pr.ID, unraisedHygiene(deferredDet, raised, found), sr.threads)
+	found, o.repeated, err = s.dropRepeated(ctx, pr.ID, found, sr.threads)
 	if err != nil {
 		return res, err
 	}
@@ -1848,11 +1839,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		if ctx.Err() != nil {
 			return toVerify
 		}
-		for _, m := range v.models {
-			if !slices.Contains(o.verifiers, m) {
-				o.verifiers = append(o.verifiers, m)
-			}
-		}
+		o.verifiers = v.models
 		o.unverified += v.unchecked
 		kept := v.kept
 		dropPost := s.serverNumber(ctx, settingDropPost, defaultDropPost)
@@ -1866,40 +1853,35 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		}
 		return kept
 	}
-	verify := func(in []Finding) []Finding {
-		switch {
-		case len(in) == 0:
-			return in
-		case arms[0].verify:
-			return runVerify(in)
-		case len(vchain) == 0 || opts.NoVerify:
-			return markVerify(in, VerifySkipped)
-		}
+	switch {
+	case len(found) > 0 && !arms[0].verify && len(vchain) > 0 && !opts.NoVerify:
 		// Even on a no-verifier arm, critical/high (P0/P1) findings are always
 		// verified when a verifier chain is configured (WP-2086, WP-ADR168).
 		var mustVerify, canSkip []Finding
-		for _, fnd := range in {
+		for _, fnd := range found {
 			if severityRank(fnd.Severity) <= severityRank("high") {
 				mustVerify = append(mustVerify, fnd)
 			} else {
 				canSkip = append(canSkip, fnd)
 			}
 		}
+		canSkip = markVerify(canSkip, VerifySkipped)
 		if len(mustVerify) > 0 {
 			mustVerify = runVerify(mustVerify)
+			if ctx.Err() != nil {
+				return res, ctx.Err()
+			}
 		}
-		return append(mustVerify, markVerify(canSkip, VerifySkipped)...)
-	}
-	found = verify(found)
-	if ctx.Err() != nil {
-		return res, ctx.Err()
-	}
-	// A hygiene finding whose stronger model finding the verifier dropped or
-	// made weaker comes back, and is verified like any other (a stub is only a
-	// line regex's guess).
-	found = restoreHygiene(found, verify(uncoveredHygiene(found, deferredDet)))
-	if ctx.Err() != nil {
-		return res, ctx.Err()
+		found = append(mustVerify, canSkip...)
+	case len(found) > 0 && !arms[0].verify:
+		found = markVerify(found, VerifySkipped)
+	case len(found) > 0 && arms[0].verify:
+		found = runVerify(found)
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+	default:
+		found = markVerify(found, VerifyUnchecked)
 	}
 	o.noEvidence = len(noEvidence)
 	o.nonDefect = len(nonDefect)

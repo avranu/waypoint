@@ -261,9 +261,8 @@ func objectKeysDetail(val map[string]any) string {
 // needs every property in required, but a model on plain JSON mode that
 // drops one of these should not lose its whole answer. The caller reads a
 // missing one as empty. evidence: the review's quoted line (WP-363); a
-// finding without one is judged as unquoted. rule_hit: the review's link to a
-// rule's finding (WP-2455); without one both are kept.
-var answerMayOmit = map[string]bool{"evidence": true, "rule_hit": true}
+// finding without one is judged as unquoted.
+var answerMayOmit = map[string]bool{"evidence": true}
 
 // nullable reports whether the object schema lets property name be null: an
 // optional property in strict mode is required but nullable, and a model on

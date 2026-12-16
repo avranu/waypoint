@@ -56,7 +56,7 @@ func TestReviewPromptFencesOutsideText(t *testing.T) {
 		},
 		// A rule's finding names the file, as the pull request does.
 		"rule hits": func(x string) string {
-			hit := reviewChunk{text: "diff", hits: []Finding{{RuleHit: 1, Severity: "high", Claim: "Stub added at " + x}}}
+			hit := reviewChunk{text: "diff", hits: []Finding{{Severity: "high", Claim: "Stub added at " + x}}}
 			return reviewPrompt(&ForgePR{Title: "t"}, "", "", "", "", "", "", hit, 1, 1, strategyDiff, nil, 0)
 		},
 	} {

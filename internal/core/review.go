@@ -425,9 +425,8 @@ var reviewSchema = map[string]any{
 					"claim":      map[string]any{"type": "string"},
 					"suggestion": map[string]any{"type": "string"},
 					"evidence":   map[string]any{"type": "string"},
-					"rule_hit":   map[string]any{"type": "integer"},
 				},
-				"required":             []string{"file", "line", "severity", "claim", "suggestion", "evidence", "rule_hit"},
+				"required":             []string{"file", "line", "severity", "claim", "suggestion", "evidence"},
 				"additionalProperties": false,
 			},
 		},
@@ -470,8 +469,8 @@ func reviewPrompt(pr *ForgePR, rules, focus, conversation, intent, history, chur
 	if ch.cut {
 		b.WriteString(promptCut)
 	}
-	b.WriteString(promptEvidence)
 	b.WriteString(ruleHitsSection(ch.hits))
+	b.WriteString(promptEvidence)
 	if st.name == strategyDiffFiles.name && head != nil {
 		b.WriteString(filesSection(ch, head, budget))
 	}
@@ -517,10 +516,7 @@ type Finding struct {
 	Suggestion string `json:"suggestion,omitempty"`
 	// Evidence: the line of code the reviewer quotes as showing the problem.
 	Evidence string `json:"evidence,omitempty"`
-	// RuleHit: the number of the rules' finding this one repeats, as the
-	// reviewer gave it; 0 for none. A rule's own finding has its own number.
-	RuleHit int    `json:"rule_hit,omitempty"`
-	Model   string `json:"model,omitempty"`
+	Model    string `json:"model,omitempty"`
 	// A review pipeline's: how many reviewers raised it and their models,
 	// and the verifier model that checked it ("" when none did).
 	Agreed     int      `json:"-"`
