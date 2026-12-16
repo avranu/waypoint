@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
@@ -114,7 +115,7 @@ func burnBareID(model string) string {
 // For claude-haiku-5-5, calls with prompt context > 100,000 tokens are billed
 // at 5x across input, output, 5m/1h cache write, and cache read buckets.
 func longContextMultiplier(model string, ctx int64) float64 {
-	if ctx > 100_000 && strings.HasPrefix(burnBareID(model), "claude-haiku-5-5") {
+	if ctx > 100_000 && core.PriceIDMatches(burnBareID(model), "claude-haiku-5-5") {
 		return 5
 	}
 	return 1
@@ -164,7 +165,7 @@ func burnPriceKnown(table []burnPrice, model string) (burnPrice, bool) {
 func burnPriceByPrefix(lowModel string, tables ...[]burnPrice) (best burnPrice, matched bool) {
 	for _, rows := range tables {
 		for _, p := range rows {
-			if len(p.Model) > len(best.Model) && strings.HasPrefix(lowModel, strings.ToLower(p.Model)) {
+			if len(p.Model) > len(best.Model) && core.PriceIDMatches(lowModel, strings.ToLower(p.Model)) {
 				best, matched = p, true
 			}
 		}

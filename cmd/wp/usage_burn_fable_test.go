@@ -483,3 +483,19 @@ func TestBurnAndWhereHaikuLongContextAndVerifiedRates(t *testing.T) {
 		}
 	}
 }
+
+// A dated snapshot of a shorter id must not match a row that extends it by a
+// digit: claude-fable-5-20260101 is claude-fable-5, not claude-fable-5-2.
+func TestBurnPriceDatedIDStaysOnItsFamilyRow(t *testing.T) {
+	for id, want := range map[string]string{
+		"claude-fable-5-20260101":            "claude-fable-5",
+		"claude-fable-5-2":                   "claude-fable-5-2",
+		"claude-fable-5-2-20260101":          "claude-fable-5-2",
+		"anthropic/claude-fable-5-2@x":       "claude-fable-5-2",
+		"us.anthropic.claude-fable-5-2-v1:0": "claude-fable-5-2",
+	} {
+		if p := burnPriceFor(nil, id); p.Model != want {
+			t.Errorf("burnPriceFor(%q) = row %q, want %q", id, p.Model, want)
+		}
+	}
+}
