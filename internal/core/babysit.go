@@ -2011,6 +2011,11 @@ func (s *Service) deferToLiveSession(ctx context.Context, b *Babysit, pr *PullRe
 // should defer instead of launching a competing runner round (WP-1420,
 // WP-1982, WP-2021, WP-2458). Bounded by liveSessionDeferMax on the same head
 // so an abandoned or stuck session never wedges a PR.
+//
+// The session that started the babysit counts when it is on the PR's branch:
+// it is still working there, and a round would collide with it. A linked task
+// or PR claim alone says only that it shipped the PR, so those leave it out. A
+// babysit round's own CLI session never counts, even when killed mid-turn.
 func (s *Service) liveSessionOnPR(ctx context.Context, b *Babysit, pr *PullRequest) (who string, deferring bool) {
 	return s.liveSessionOnPRQ(ctx, s.db.R, b, pr)
 }
@@ -2034,6 +2039,10 @@ func (s *Service) liveSessionOnPRQ(ctx context.Context, q kernel.Queryer, b *Bab
 	rows, err := q.QueryContext(ctx, `SELECT DISTINCT x.id, coalesce(x.title, ''), coalesce(x.agent, '')
 		FROM agent_sessions x
 		WHERE x.ended_at IS NULL AND x.state = 'working' AND x.last_seen_at >= ?
+			AND NOT EXISTS (
+				SELECT 1 FROM runner_jobs j
+				WHERE j.id = x.runner_job AND j.source IN (?, ?) AND j.kind != ?
+			)
 			AND (
 				x.user_id = ?
 				OR EXISTS (
@@ -2080,6 +2089,7 @@ func (s *Service) liveSessionOnPRQ(ctx context.Context, q kernel.Queryer, b *Bab
 			)
 		ORDER BY x.last_seen_at DESC`,
 		cutoff,
+		babysitSource, babysitHeldSource, JobAudit,
 		b.ownerID, pr.ForgeID, pr.Repo,
 		pr.HeadRef, pr.HeadRef, pr.Repo, pr.Repo, pr.Repo,
 		b.sessionID, pr.HeadRef, pr.Repo, pr.Number, pr.URL, pr.URL,

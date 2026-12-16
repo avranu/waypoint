@@ -1967,7 +1967,9 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 	} else if err != nil {
 		return nil, false, err
 	}
-	sets, args := []string{"last_seen_at = max(last_seen_at, ?)"}, []any{at}
+	// runner_job follows whoever runs the session now: a person who resumes a
+	// job's session takes it over.
+	sets, args := []string{"last_seen_at = max(last_seen_at, ?)", "runner_job = nullif(?, 0)"}, []any{at, actor.RunnerJob}
 	if sp := strings.TrimSpace(ev.SpawnedBy); sp != "" {
 		sets, args = append(sets, "spawned_by = CASE WHEN spawned_by = '' THEN ? ELSE spawned_by END"), append(args, sp)
 	}

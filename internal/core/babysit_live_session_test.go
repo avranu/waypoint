@@ -438,10 +438,8 @@ func TestBabysitUngatedPathsDeferToLiveSession(t *testing.T) {
 	t.Run("takeUpHeldComments defers while live session works then resumes", func(t *testing.T) {
 		be, _ := restedOnComment(t, func(be *bsEnv) *Actor { return be.agent })
 		pr := be.pr(7)
-		be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "ci / test", State: CheckSuccess})
-		if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
-			t.Fatal(err)
-		}
+		// The session comes first: fresh checks wake the babysitter in the
+		// background, which would queue its round before the session exists.
 		agy := *be.admin
 		agy.Agent = "google/antigravity"
 		sid := be.s.EnsureCLISessionWithContext(be.ctx, &agy, CLISessionContext{
@@ -449,6 +447,10 @@ func TestBabysitUngatedPathsDeferToLiveSession(t *testing.T) {
 		})
 		if sid == 0 {
 			t.Fatal("EnsureCLISessionWithContext returned 0")
+		}
+		be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "ci / test", State: CheckSuccess})
+		if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
+			t.Fatal(err)
 		}
 
 		be.s.babysitStep(be.ctx, pr.ID, false)
@@ -471,15 +473,17 @@ func TestBabysitUngatedPathsDeferToLiveSession(t *testing.T) {
 	t.Run("reviveRound defers while live session works then resumes", func(t *testing.T) {
 		be, _ := restedOnComment(t, func(be *bsEnv) *Actor { return be.agent })
 		pr := be.pr(7)
-		be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "ci / test", State: CheckSuccess})
-		if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
-			t.Fatal(err)
-		}
+		// The session comes first: fresh checks wake the babysitter in the
+		// background, which would queue its round before the session exists.
 		agy := *be.admin
 		agy.Agent = "google/antigravity"
 		be.s.EnsureCLISessionWithContext(be.ctx, &agy, CLISessionContext{
 			CLIID: "agy-revive", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: pr.HeadRef, Repo: pr.Repo,
 		})
+		be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "ci / test", State: CheckSuccess})
+		if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
+			t.Fatal(err)
+		}
 
 		be.s.reviveRound(be.ctx, pr.ID)
 		be.s.Wait()
@@ -748,6 +752,58 @@ func TestRunnerJobActorCannotCreateOrTouchCLISession(t *testing.T) {
 	}
 	if sess.Branch != "old-branch" || sess.LastSeenAt.UnixMilli() != t0.UnixMilli() {
 		t.Fatalf("RunnerJob actor mutated session: branch=%q last_seen=%v (want old-branch, %v)", sess.Branch, sess.LastSeenAt, t0)
+	}
+}
+
+// Audit 4742.10 and 4742.13: a babysit round's own CLI posts hooks with the
+// job's token. Killed before its Stop hook, its session stays "working" on the
+// branch, and must not hold up the next round. Once a person resumes that
+// session it counts like any other, and so do other jobs' sessions.
+func TestBabysitRoundsOwnSessionDoesNotDeferNextRound(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	be.sg.noRetry = true
+	pr := be.open()
+	be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "test", State: CheckFailed})
+	if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
+		t.Fatal(err)
+	}
+	be.start(pr)
+	be.step()
+	round := be.babysit().JobID
+	if round == 0 {
+		t.Fatal("no babysit round queued")
+	}
+	other, err := be.s.EnqueueRunnerJob(be.ctx, SystemActor(), RunnerJobInput{
+		Kind:    JobAgent,
+		OwnerID: be.admin.User.ID,
+		Input:   json.RawMessage(`{"cli":"claude","prompt":"hi","repo":"https://git.example.com/me/app.git"}`),
+		Timeout: 600,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		job  int64
+		want bool
+	}{
+		{"babysit round", round, false},
+		{"resumed by a person", 0, true},
+		{"another job", other.ID, true},
+	} {
+		actor := *be.admin
+		actor.Agent = "anthropic/claude-code"
+		actor.RunnerJob = tc.job
+		if _, err := be.s.SessionHook(be.ctx, &actor, []HookEvent{{
+			Event: "SessionStart", SessionID: "round-1", Machine: "box", CLI: "claude", Cwd: "/work/app",
+			Branch: pr.HeadRef, Repo: pr.Repo, At: be.s.nowMS(),
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		if who, got := be.s.liveSessionOnPR(be.ctx, be.babysit(), pr); got != tc.want {
+			t.Errorf("%s: deferring = %v (%q), want %v", tc.name, got, who, tc.want)
+		}
 	}
 }
 

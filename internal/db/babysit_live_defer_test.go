@@ -23,7 +23,7 @@ func migrationBySuffix(t *testing.T, suffix string) string {
 
 // WP-2458: babysit_live_defer adds live_defer_sha and live_defer_at with
 // defaults ” and 0 so pre-existing babysits rows migrate cleanly without
-// NULLs or errors.
+// NULLs or errors, and existing agent_sessions belong to no runner job.
 func TestBabysitLiveDeferMigration(t *testing.T) {
 	ctx := context.Background()
 	name := migrationBySuffix(t, "_babysit_live_defer.sql")
@@ -37,6 +37,7 @@ func TestBabysitLiveDeferMigration(t *testing.T) {
 		`INSERT INTO babysits(id, pr_id, state, owner_id, head_sha, created_at, updated_at, ended_at) VALUES
 			(1, 1, 'watching', 1, 'aaa1111', 0, 0, NULL),
 			(2, 2, 'merged', 1, 'bbb2222', 0, 0, 100)`,
+		`INSERT INTO agent_sessions(id, user_id, machine, cli_id, started_at, last_seen_at) VALUES (1, 1, 'box', 's1', 0, 0)`,
 	} {
 		if _, err := w.ExecContext(ctx, q); err != nil {
 			t.Fatalf("%s: %v", q, err)
@@ -44,6 +45,10 @@ func TestBabysitLiveDeferMigration(t *testing.T) {
 	}
 	if err := apply(ctx, w, name, body); err != nil {
 		t.Fatal(err)
+	}
+	var noJob bool
+	if err := w.QueryRowContext(ctx, `SELECT runner_job IS NULL FROM agent_sessions WHERE id = 1`).Scan(&noJob); err != nil || !noJob {
+		t.Fatalf("session migrated with runner_job IS NULL = %v (err %v), want true", noJob, err)
 	}
 	rows, err := w.QueryContext(ctx, `SELECT id, live_defer_sha, live_defer_at FROM babysits ORDER BY id`)
 	if err != nil {
