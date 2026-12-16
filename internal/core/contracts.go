@@ -125,6 +125,10 @@ type RunnerJobInput struct {
 	// it and its sub-projects only (WP-418). Set by Waypoint, never by a
 	// caller of the API.
 	ProjectID int64 `json:"-"`
+	// Complex is why an agent or audit job counts as complex, which the
+	// temporary Fable escalation reads as a runner claims it (WP-2405). Set by
+	// Waypoint, never by a caller of the API.
+	Complex string `json:"-"`
 }
 
 // CommandJob is the input of a command job.
@@ -223,6 +227,12 @@ type ApplyJob struct {
 type AgentJob struct {
 	CLI   string `json:"cli"`             // claude, codex, opencode, cursor; gateway for an audit the gateway runs
 	Model string `json:"model,omitempty"` // passed to the CLI
+	// Complex is RunnerJobInput's. EscalatedFrom is the model the job was
+	// queued with and EscalatedReason its Complex, when its claim changed
+	// Model (escalateClaim, WP-2405). Waypoint writes all three.
+	Complex         string `json:"complex,omitempty"`
+	EscalatedFrom   string `json:"escalated_from,omitempty"`
+	EscalatedReason string `json:"escalated_reason,omitempty"`
 	// Effort is the reasoning effort the CLI runs at (low … max; "" = the
 	// CLI's own). Only claude takes it; other CLIs ignore it.
 	Effort   string `json:"effort,omitempty"`

@@ -19,13 +19,15 @@ type RoundStats struct {
 	// Replayed: rounds from before the ledger, classified now from the
 	// comments as they stand (replay only).
 	Replayed int `json:"replayed"`
-	// The ladder (WP-439): rounds on the stronger model, assessor rounds,
-	// rounds after which the pull request parked for a person, and rounds
-	// after which it rested with nobody asked (WP-930).
-	Strong   int `json:"strong"`
-	Assessor int `json:"assessor"`
-	Parked   int `json:"parked"`
-	Rested   int `json:"rested"`
+	// The ladder (WP-439): rounds on the strong rung, assessor rounds,
+	// temporarily escalated rounds (WP-2405), rounds after which the pull
+	// request parked for a person, and rounds after which it rested with nobody
+	// asked (WP-930).
+	Strong    int `json:"strong"`
+	Assessor  int `json:"assessor"`
+	Escalated int `json:"escalated,omitempty"`
+	Parked    int `json:"parked"`
+	Rested    int `json:"rested"`
 	// Merged: babysat pull requests that merged in the span; MergedRounds,
 	// all the rounds they took.
 	Merged       int `json:"merged"`
@@ -137,6 +139,11 @@ func (s *Service) GetRoundStats(ctx context.Context, actor *Actor, projectRef st
 		out.Assessor += assessor
 		out.Parked += parked
 		out.Rested += rested
+		for _, r := range inSpan {
+			if r.EscalatedReason != "" {
+				out.Escalated++
+			}
+		}
 		if replay && slices.ContainsFunc(k.rounds, func(r BabysitRound) bool { return r.Class == "" && !r.At.Before(since) }) {
 			out.Replayed += s.replayPR(ctx, k.pr, k.rounds)
 		}

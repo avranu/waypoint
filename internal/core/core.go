@@ -70,6 +70,11 @@ type Config struct {
 	// (WAYPOINT_DECIDE_URL) for Stage-1 behavioral alignment screening (WP-2277).
 	// DecideToken, when set, is sent as a bearer token (WAYPOINT_DECIDE_TOKEN).
 	DecideURL, DecideToken string
+	// FableEscalateUntil overrides the expiry of the temporary Fable escalation
+	// window for complex Claude runner jobs (WAYPOINT_FABLE_ESCALATE_UNTIL,
+	// WP-2405). Empty is tempFableDefaultUntil; "off", or a value that isn't
+	// an RFC 3339 time, turns it off.
+	FableEscalateUntil string
 }
 
 // emailService is the email domain's operations; Service embeds it, so their
@@ -126,7 +131,9 @@ type Service struct {
 	diskSpace func(dir string) (free, total int64, err error)
 
 	started time.Time
-	jobs    *jobLedger
+	// fableUntil ends the temporary Fable escalation (fableEscalationUntil).
+	fableUntil time.Time
+	jobs       *jobLedger
 
 	feedbackBusy         atomic.Bool
 	watchSweep           bgCoalescer
@@ -288,6 +295,7 @@ type Service struct {
 	heldBeforeHook   func(ctx context.Context, pr *PullRequest, ref string, files []string) ([]heldFile, error) // tests: stands in for heldBefore's forge reads
 	babysitSweep     sweepMark                                                                                  // the babysit sweep that is running, if one is (CheckBabysits)
 	coverLooked      sync.Map
+	heldLooked       sync.Map // by pull request id, its last heldLook (raiseWhileHeld, dispatchRound)
 	shipLocks        keyedLocks
 	branchLocks      namedLocks
 	objectiveLocks   keyedLocks
@@ -375,6 +383,10 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	s.k.AfterCommit = s.dispatch
 	s.subscribe()
 	s.started = s.now()
+	s.fableUntil = s.fableEscalationUntil(cfg.FableEscalateUntil)
+	if s.now().Before(s.fableUntil) {
+		log.Info("temporary Fable escalation of complex Claude runner jobs", "from", tempFableStart, "until", s.fableUntil)
+	}
 	forgeEgress := cfg.Egress
 	forgeEgress.AllowLoopback = true
 	d.SetSlowHandler(func(ss db.SlowStatement) { s.log.Info(ss.String()) })
