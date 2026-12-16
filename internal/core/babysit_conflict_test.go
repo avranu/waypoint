@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// A head's rounds climb the ladder (WP-439): its own model, the stronger
+// A head's rounds climb the ladder (WP-439): the base rung, the strong
 // one, the assessor, then a rest out of the merge line (WP-930). A conflict
 // that arose after a resting head's rounds (the base moved) waits with it:
 // the rest's end, or a push, sends it on, and the next round has the

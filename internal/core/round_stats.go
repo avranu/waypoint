@@ -19,7 +19,7 @@ type RoundStats struct {
 	// Replayed: rounds from before the ledger, classified now from the
 	// comments as they stand (replay only).
 	Replayed int `json:"replayed"`
-	// The ladder (WP-439): rounds on the stronger model, assessor rounds,
+	// The ladder (WP-439): rounds on the strong rung, assessor rounds,
 	// rounds after which the pull request parked for a person, and rounds
 	// after which it rested with nobody asked (WP-930).
 	Strong   int `json:"strong"`

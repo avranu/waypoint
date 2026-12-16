@@ -79,19 +79,21 @@ type Babysit struct {
 	// WaitSince is when State or Wait last changed (WP-483).
 	WaitSince time.Time `json:"wait_since"`
 
-	ownerID      int64
-	sessionID    int64
-	streaks      map[string]int
-	told         string
-	syncedAt     int64
-	faultReruns  string
-	flakeRerun   string
-	limitedUntil int64
-	limitedAt    int64
-	limitedCLI   string
-	limitTries   int
-	prevStreaks  string
-	handoffs     string
+	ownerID     int64
+	sessionID   int64
+	streaks     map[string]int
+	told        string
+	syncedAt    int64
+	faultReruns string
+	flakeRerun  string
+	// limits are the usage limits rounds stopped on, by the CLI each is for:
+	// one CLI's says nothing about another's, and either can hold while the
+	// other's rounds go on. faultUntil is the wait after a round that ended
+	// in a fault, whatever its CLI (babysit_fault.go).
+	limits      map[string]cliLimit
+	faultUntil  int64
+	prevStreaks string
+	handoffs    string
 	// early is set while earlyRound sends a round before the head's CI
 	// finished, for the round it records.
 	early *earlyCI
@@ -246,18 +248,18 @@ type BabysitInput struct {
 
 const babysitCols = `b.id, b.pr_id, b.state, b.round, b.max_rounds, b.max_repeats, b.model, b.owner_id, coalesce(o.username, ''), coalesce(nullif(o.display_name, ''), o.username, ''),
 	coalesce(s.username, ''), b.started_agent, b.started_via, coalesce(b.session_id, 0), b.head_sha, b.round_sha, coalesce(b.job_id, 0), b.wait, b.streaks, b.rounds,
-	b.told, coalesce(b.synced_at, 0), b.end_reason, b.created_at, b.updated_at, b.ended_at, b.notify_end, b.blocking, b.fault_reruns, b.flake_rerun, coalesce(b.wait_at, b.updated_at), b.limited_until, b.limited_tries, coalesce(b.prev_streaks, ''), b.limited_at, coalesce(b.limited_cli, ''), b.author_handoffs, b.owner_project_id`
+	b.told, coalesce(b.synced_at, 0), b.end_reason, b.created_at, b.updated_at, b.ended_at, b.notify_end, b.blocking, b.fault_reruns, b.flake_rerun, coalesce(b.wait_at, b.updated_at), b.cli_limits, b.fault_until, coalesce(b.prev_streaks, ''), b.author_handoffs, b.owner_project_id`
 
 const babysitFrom = ` FROM babysits b LEFT JOIN users o ON o.id = b.owner_id LEFT JOIN users s ON s.id = b.started_by`
 
 func scanBabysit(sc interface{ Scan(...any) error }) (*Babysit, error) {
 	var b Babysit
-	var streaks, rounds string
+	var streaks, rounds, limits string
 	var created, updated, waitAt int64
 	var ended sql.NullInt64
 	if err := sc.Scan(&b.ID, &b.PRID, &b.State, &b.Round, &b.MaxRounds, &b.MaxRepeats, &b.Model, &b.ownerID, &b.Owner.Username, &b.Owner.DisplayName,
 		&b.StartedBy, &b.Agent, &b.Via, &b.sessionID, &b.HeadSHA, &b.RoundSHA, &b.JobID, &b.Wait, &streaks, &rounds,
-		&b.told, &b.syncedAt, &b.EndReason, &created, &updated, &ended, &b.Notify, &b.Blocking, &b.faultReruns, &b.flakeRerun, &waitAt, &b.limitedUntil, &b.limitTries, &b.prevStreaks, &b.limitedAt, &b.limitedCLI, &b.handoffs, &b.ownerProject); err != nil {
+		&b.told, &b.syncedAt, &b.EndReason, &created, &updated, &ended, &b.Notify, &b.Blocking, &b.faultReruns, &b.flakeRerun, &waitAt, &limits, &b.faultUntil, &b.prevStreaks, &b.handoffs, &b.ownerProject); err != nil {
 		return nil, err
 	}
 	b.Owner.ID = b.ownerID
@@ -270,6 +272,10 @@ func scanBabysit(sc interface{ Scan(...any) error }) (*Babysit, error) {
 	_ = json.Unmarshal([]byte(streaks), &b.streaks)
 	if b.streaks == nil {
 		b.streaks = map[string]int{}
+	}
+	_ = json.Unmarshal([]byte(limits), &b.limits)
+	if b.limits == nil {
+		b.limits = map[string]cliLimit{}
 	}
 	_ = json.Unmarshal([]byte(rounds), &b.Rounds)
 	if b.Rounds == nil {
@@ -412,7 +418,7 @@ func (s *Service) StartBabysit(ctx context.Context, actor *Actor, prID int64, in
 			} else if personDirect && owner == actor.ID() {
 				now := s.nowMS()
 				sessionHandover := lastRound(&cp) != nil && lastRound(&cp).To == "session" && sameSHA(cp.RoundSHA, pr.HeadSHA) && !s.babysitSessionActive(ctx, cp.sessionID)
-				if cp.State == BabysitResting || cp.State == BabysitNeedsPerson || cp.limitedUntil > now || sessionHandover {
+				if cp.State == BabysitResting || cp.State == BabysitNeedsPerson || cp.backingOff(now) || sessionHandover {
 					cp.ownerID = owner
 				}
 			}
@@ -478,7 +484,7 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 			personDirect := actor.ActsAsPerson() && actor.User.ID != 0
 			automationPinned := b.Via == "automation" && b.StartedBy != ""
 			sessionHandover := lastRound(b) != nil && lastRound(b).To == "session" && sameSHA(b.RoundSHA, pr.HeadSHA) && !s.babysitSessionActive(ctx, b.sessionID)
-			needsResume := resume && b.JobID == 0 && (b.State == BabysitResting || b.State == BabysitNeedsPerson || b.limitedUntil > now || sessionHandover)
+			needsResume := resume && b.JobID == 0 && (b.State == BabysitResting || b.State == BabysitNeedsPerson || b.backingOff(now) || sessionHandover)
 			// Re-home runner ownership on an existing babysit only when it is
 			// not pinned to a user-defined automation (D17) and either the
 			// current owner verifiably has 0 registered runners or a person
@@ -565,7 +571,7 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 				}
 				rawRounds, _ := json.Marshal(b.Rounds)
 				if _, err := t.ExecContext(ctx, `UPDATE babysits SET state = ?, wait = 'resumed', wait_at = ?, updated_at = ?, round_sha = ?, rounds = ?,
-					streaks = '{}', fault_reruns = '', flake_rerun = '', limited_until = 0, limited_cli = '', limited_tries = 0 WHERE id = ?`,
+					streaks = '{}', fault_reruns = '', flake_rerun = '', cli_limits = '{}', fault_until = 0 WHERE id = ?`,
 					BabysitWatching, now, now, roundSHA, string(rawRounds), b.ID); err != nil {
 					return err
 				}
@@ -576,7 +582,7 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 				}
 				oldState := b.State
 				b.State, b.Wait, b.WaitSince, b.RoundSHA = BabysitWatching, "resumed", msTime(now), roundSHA
-				b.streaks, b.limitedUntil, b.limitedCLI, b.limitTries = map[string]int{}, 0, "", 0
+				b.streaks, b.limits, b.faultUntil = map[string]int{}, map[string]cliLimit{}, 0
 				resumed = true
 				if projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo); err == nil {
 					t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, Old: oldState, New: BabysitWatching, Data: prEventData(pr, map[string]any{"babysit": b.ID, "wait": b.Wait})})
@@ -932,6 +938,9 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 	}
 	for i := range b.Rounds {
 		if b.Rounds[i].Job == jobID {
+			// A round that counts ends its own CLI's limits in a row; it says
+			// nothing about another CLI's.
+			delete(b.limits, s.roundJobCLI(ctx, b.Rounds[i]))
 			b.Rounds[i].Outcome, b.Rounds[i].Pushed, b.Rounds[i].EndedAt = outcome, delivered && res.Pushed, jobEnd(job, s.now())
 			b.Rounds[i].PushFailed = job.State == "failed" && pushRefused.MatchString(job.Error)
 			b.Rounds[i].Answer = excerpt(res.Answer, 1500)
@@ -958,8 +967,9 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 		}
 	}
 	rounds, _ := json.Marshal(b.Rounds)
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET job_id = NULL, rounds = ?, limited_tries = 0, fault_tries = CASE WHEN ? THEN fault_tries ELSE 0 END, fault_text = '', updated_at = ? WHERE id = ?`,
-		string(rounds), fault != "", s.nowMS(), bid); err != nil {
+	limits, _ := json.Marshal(b.limits)
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET job_id = NULL, rounds = ?, cli_limits = ?, fault_tries = CASE WHEN ? THEN fault_tries ELSE 0 END, fault_text = '', updated_at = ? WHERE id = ?`,
+		string(rounds), string(limits), fault != "", s.nowMS(), bid); err != nil {
 		s.log.WarnContext(ctx, "record a babysit round", "babysit", bid, "err", err)
 	}
 	if delivered && res.Pushed {
@@ -2667,7 +2677,7 @@ func (s *Service) runnerGraceSpent(b *Babysit) bool {
 // out), or why the pull request parks instead.
 type dispatched struct {
 	job         int64
-	wait        string // the round waits for a runner with its CLI, as roundRunnerWait would say
+	wait        string // what the round waits for on the CLI the ledger raised it to (roundRunnerWait)
 	why         string
 	cli         string // CLI that failed the runner gate on a session handover
 	transient   bool
@@ -2716,19 +2726,21 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		return dispatched{why: err.Error(), cli: cli}
 	}
 	s.classifyLiveRound(ctx, b, pr, packet, round)
+	planned := plan.rung
 	if *plan = raiseForLedger(b, *plan, round); plan.rung == rungAssessor {
 		cli = assessorCLI
 		if why := assessorBlockedFor(b, pr.HeadSHA, round, churn); why != "" {
 			*plan = roundPlan{rung: rungPark, why: why}
-		} else if why := noRunner(assessorCLI); why != "" {
-			// The ledger can raise a round to the assessor after the gate read
-			// the runners for Claude Code: it needs an Antigravity one.
-			if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, assessorCLI) }) {
-				if wait := s.runnerWaitFor(b, runners, assessorCLI); wait != "" {
-					return dispatched{why: why, wait: wait, cli: assessorCLI}
-				}
+		} else if planned != rungAssessor {
+			// The ledger raised it after the caller's wait and the check above
+			// were made for Claude Code: Antigravity has its own limit and
+			// its own runners.
+			if wait := s.roundRunnerWait(ctx, b, pr, assessorCLI); wait != "" {
+				return dispatched{why: wait, wait: wait, cli: assessorCLI}
 			}
-			return dispatched{why: why, recoverable: true, cli: assessorCLI}
+			if why := noRunner(assessorCLI); why != "" {
+				return dispatched{why: why, recoverable: true, cli: assessorCLI}
+			}
 		}
 	}
 	if plan.rung == rungPark {
@@ -2945,7 +2957,7 @@ func ledgerWhat(e LedgerEntry) string {
 }
 
 // babysitSetCols are the columns setBabysit writes.
-var babysitSetCols = []string{"head_sha", "synced_at", "round", "round_sha", "rounds", "streaks", "job_id", "told", "fault_reruns", "flake_rerun", "limited_until", "prev_streaks", "author_handoffs"}
+var babysitSetCols = []string{"head_sha", "synced_at", "round", "round_sha", "rounds", "streaks", "job_id", "told", "fault_reruns", "flake_rerun", "prev_streaks", "author_handoffs"}
 
 // setBabysit writes columns of a babysit.
 func (s *Service) setBabysit(ctx context.Context, b *Babysit, set map[string]any) error {

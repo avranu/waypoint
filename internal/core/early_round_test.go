@@ -310,7 +310,7 @@ func TestEarlyRoundThenNewFailureIsOrdinaryRound(t *testing.T) {
 
 // The twin: the early round was given the failed check, pushed nothing, and
 // CI ends with only that check failed. That is a head a round already had
-// the failure of, so it is stuck and the ladder climbs: the stronger model.
+// the failure of, so it is stuck and the ladder climbs: the strong rung.
 func TestEarlyRoundThenSameFailureClimbsTheLadder(t *testing.T) {
 	be := earlyEnv(t, true, nil, CommitCheck{Name: "ci / test", State: CheckFailed}, CommitCheck{Name: "ci / lint", State: CheckPending})
 	jobs := be.jobs()

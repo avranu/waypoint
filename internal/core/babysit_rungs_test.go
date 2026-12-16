@@ -232,18 +232,26 @@ func TestHeldEditAssessorExcludesGemini(t *testing.T) {
 	}
 }
 
-// verifyHeld rejects an assessor held edit when the review chain has only
-// Gemini/Antigravity/Google models, naming Gemini in the reject reason (4755.16, 4755.21).
-func TestHeldEditAssessorEmptyChain(t *testing.T) {
-	g := &fakeGateway{answer: heldSays(heldAllow, false, true, true, "fine"), served: "google/gemini-4-neon-high"}
-	e, _ := floorEnv(t, g)
-	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE ai_tasks SET model = 'google/gemini-4-neon-high', fallbacks = '[{"model":"antigravity/neon"}]' WHERE task = 'review'`); err != nil {
-		t.Fatal(err)
-	}
-	pr := &PullRequest{ID: 9, Repo: "acme/app", Number: 9}
-	v := e.s.verifyHeld(e.ctx, pr, &BabysitRound{N: 3, Assessor: true, Model: assessorModel, CLI: assessorCLI}, &HeldEdit{Files: []string{".forgejo/workflows/ci.yml"}, Patch: heldCIPatch}, true)
-	if v.decision != heldReject || !strings.Contains(v.why, "no model other than Gemini") {
-		t.Fatalf("empty assessor chain = %+v, want reject naming Gemini", v)
+// verifyHeld rejects a held edit when the review chain has only models of its
+// maker's family, naming the family (4755.16, 4755.21, 4754.20).
+func TestHeldEditEmptyChain(t *testing.T) {
+	for _, c := range []struct {
+		family, model, fallbacks string
+		round                    BabysitRound
+	}{
+		{"Gemini", "google/gemini-4-neon-high", `[{"model":"antigravity/neon"}]`, BabysitRound{N: 3, Assessor: true, Model: assessorModel, CLI: assessorCLI}},
+		{"Claude", "anthropic/claude-sonnet-5-5", `[{"model":"claude-opus-5-5"}]`, BabysitRound{N: 1, CLI: claudeCLI}},
+	} {
+		g := &fakeGateway{answer: heldSays(heldAllow, false, true, true, "fine"), served: c.model}
+		e, _ := floorEnv(t, g)
+		if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE ai_tasks SET model = ?, fallbacks = ? WHERE task = 'review'`, c.model, c.fallbacks); err != nil {
+			t.Fatal(err)
+		}
+		pr := &PullRequest{ID: 9, Repo: "acme/app", Number: 9}
+		v := e.s.verifyHeld(e.ctx, pr, &c.round, &HeldEdit{Files: []string{".forgejo/workflows/ci.yml"}, Patch: heldCIPatch}, true)
+		if v.decision != heldReject || !strings.Contains(v.why, "no model other than "+c.family) {
+			t.Errorf("chain of only %s = %+v, want a reject naming it", c.family, v)
+		}
 	}
 }
 
@@ -358,8 +366,8 @@ func TestBabysitUncountLimitedRoundFallbackCLI(t *testing.T) {
 	}
 	be.failWith(jobID, "claude reported an error: You've hit your usage limit")
 	b = be.babysit()
-	if b.limitedUntil != week.UnixMilli() || b.limitTries != 0 {
-		t.Fatalf("fallback CLI failed to read Claude quota reset: until=%v (want %v) tries=%d", msTime(b.limitedUntil), week, b.limitTries)
+	if b.limits[claudeCLI].Until != week.UnixMilli() || b.limits[claudeCLI].Tries != 0 {
+		t.Fatalf("fallback CLI failed to read Claude quota reset: until=%v (want %v) tries=%d", msTime(b.limits[claudeCLI].Until), week, b.limits[claudeCLI].Tries)
 	}
 }
 
@@ -389,8 +397,8 @@ func TestBabysitLimitPerCLIIsolation(t *testing.T) {
 	be.failWith(b.JobID, "antigravity reported an error: You've hit your usage limit")
 	b = be.babysit()
 	wantRetry := limitNow.Add(limitRetry).UnixMilli()
-	if b.limitedUntil != wantRetry {
-		t.Fatalf("antigravity limit until=%v, want %v (not Claude weekly %v)", msTime(b.limitedUntil), msTime(wantRetry), week)
+	if b.limits[assessorCLI].Until != wantRetry {
+		t.Fatalf("antigravity limit until=%v, want %v (not Claude weekly %v)", msTime(b.limits[assessorCLI].Until), msTime(wantRetry), week)
 	}
 	// 4755.7: Antigravity limit must NOT hold a Claude round.
 	if wait := be.s.roundRunnerWait(be.ctx, b, pr, "claude"); wait != "" {
@@ -429,6 +437,119 @@ func TestBabysitLimitPerCLIIsolation(t *testing.T) {
 	}
 	if wait := be2.s.roundRunnerWait(be2.ctx, b2, pr2, assessorCLI); wait != "" {
 		t.Errorf("Claude limit held Antigravity assessor round: %q", wait)
+	}
+}
+
+// One CLI's usage limit outlives whatever a round on the other comes to: a
+// fault, a limit of its own, or a round that counts (4772.1).
+func TestBabysitLimitOutlivesOtherCLIsRound(t *testing.T) {
+	ends := map[string]string{
+		"fault": "antigravity isn't signed in on this machine",
+		"limit": "agent reported an error: You've hit your usage limit",
+		"done":  "",
+	}
+	for name, msg := range ends {
+		for held, ran := range map[string]string{claudeCLI: assessorCLI, assessorCLI: claudeCLI} {
+			t.Run(held+" limited, "+ran+" "+name, func(t *testing.T) {
+				be := newBabysitEnv(t)
+				be.runnerOnline()
+				pr := be.open()
+				be.start(pr)
+				if ran == assessorCLI {
+					be.toAssessor()
+				} else {
+					be.failedCheck()
+				}
+				b := be.babysit()
+				if in := be.jobInput(b.JobID); in.CLI != ran {
+					t.Fatalf("the running round is on %s, want %s", in.CLI, ran)
+				}
+				until := be.clockNow().Add(72 * time.Hour)
+				if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET cli_limits = json_object(?, json_object('until', ?, 'at', ?, 'tries', 2)) WHERE id = ?`,
+					held, until.UnixMilli(), be.clockNow().UnixMilli(), b.ID); err != nil {
+					t.Fatal(err)
+				}
+				if msg == "" {
+					be.finish(b.JobID, false)
+				} else {
+					be.failWith(b.JobID, msg)
+				}
+				// Past the fault's wait and the other CLI's own retry.
+				be.setClock(be.clockNow().Add(2 * limitRetry))
+				be.runnerOnline()
+				b = be.babysit()
+				if wait := be.s.roundRunnerWait(be.ctx, b, pr, held); !strings.Contains(wait, cliLabel(held)+" usage limit") {
+					t.Errorf("the %s limit was forgotten: wait %q", held, wait)
+				}
+				if wait := be.s.roundRunnerWait(be.ctx, b, pr, ran); wait != "" {
+					t.Errorf("a round on %s waits: %q", ran, wait)
+				}
+				if l := b.limits[held]; l.Until != until.UnixMilli() || l.Tries != 2 {
+					t.Errorf("the %s limit = %+v", held, l)
+				}
+			})
+		}
+	}
+}
+
+// A round the ledger raises to the assessor was let through by Claude Code's
+// wait: it waits out Antigravity's own limit, and once it has waited the
+// grace for a signed-out Antigravity runner it is handed over (4754.18).
+func TestBabysitLedgerPromotedAssessorLimitAndGrace(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.push("9999999cccc")
+	be.sg.setChecks("9999999cccc", CommitCheck{Name: "ci / test", State: CheckFailed})
+	be.sg.sm.Lock()
+	be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
+	be.sg.sm.Unlock()
+	be.poll()
+	be.start(pr)
+	pr = be.pr(pr.Number)
+	dispatch := func(change func(b *Babysit)) dispatched {
+		b := be.babysit()
+		b.Round, b.RoundSHA, b.JobID = 2, "8888888bbbb", 0
+		b.Rounds = []BabysitRound{
+			{N: 1, SHA: "7777777aaaa", Pushed: true, PushSHA: "8888888bbbb", Checks: []string{"ci / test"}},
+			{N: 2, SHA: "8888888bbbb", Pushed: true, PushSHA: "9999999cccc", Strong: true, Checks: []string{"ci / test"}},
+		}
+		change(b)
+		round := BabysitRound{N: 3, SHA: pr.HeadSHA, Checks: []string{"ci / test"}}
+		plan := roundPlan{rung: rungBase}
+		return be.s.dispatchRound(be.ctx, b, pr, &round, &plan, nil)
+	}
+	d := dispatch(func(b *Babysit) {
+		b.limits[assessorCLI] = cliLimit{Until: be.clockNow().Add(time.Hour).UnixMilli()}
+	})
+	if d.job != 0 || d.recoverable || !strings.Contains(d.wait, "Antigravity usage limit") {
+		t.Fatalf("dispatched into Antigravity's limit: %+v", d)
+	}
+	yes, no := true, false
+	be.runner(be.admin, "laptop", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}, {Name: "antigravity", Version: "1.0", SignedIn: &no}}
+	})
+	d = dispatch(func(b *Babysit) {
+		b.State, b.Wait, b.WaitSince = BabysitWatching, runnerWaitPrefix+"robin", be.clockNow().Add(-babysitRunnerGrace)
+	})
+	if d.job != 0 || d.wait != "" || !d.recoverable || d.cli != assessorCLI || !strings.Contains(d.why, "Antigravity") {
+		t.Fatalf("after the grace: %+v, want a recoverable handover for %s", d, assessorCLI)
+	}
+}
+
+// A check the assessor's round already dealt with isn't sent back to the
+// strong rung (4754.17).
+func TestBabysitRepeatAfterAssessorSkipsStrong(t *testing.T) {
+	rounds := func(assessor bool) *Babysit {
+		return &Babysit{Round: 2, MaxRounds: 15, MaxRepeats: 5, Model: babysitModel, Rounds: []BabysitRound{
+			{N: 1, SHA: "7777777aaaa", To: "runner", Pushed: true, Checks: []string{"ci / test"}},
+			{N: 2, SHA: "8888888bbbb", To: "runner", Pushed: true, Assessor: assessor, Checks: []string{"ci / test"}},
+		}}
+	}
+	for assessor, want := range map[bool]rung{false: rungStrong, true: rungBase} {
+		if plan := planRound(rounds(assessor), "9999999cccc", false, "ci / test", 2, "failing ci / test"); plan.rung != want {
+			t.Errorf("assessor %v: rung %v, want %v", assessor, plan.rung, want)
+		}
 	}
 }
 

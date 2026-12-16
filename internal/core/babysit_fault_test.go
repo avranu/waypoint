@@ -50,8 +50,8 @@ func TestBabysitRoundFaultIsNotCounted(t *testing.T) {
 		be.endRound(b.JobID, "failed", cloneFault, nil)
 		start := be.clockNow()
 		b = be.babysit()
-		if b.Round != 0 || len(b.Rounds) != 0 || b.JobID != 0 || b.limitedUntil != start.Add(w).UnixMilli() {
-			t.Fatalf("fault %d: round %d, %d rounds, job %d, until +%v (want +%v)", i+1, b.Round, len(b.Rounds), b.JobID, msTime(b.limitedUntil).Sub(start), w)
+		if b.Round != 0 || len(b.Rounds) != 0 || b.JobID != 0 || b.faultUntil != start.Add(w).UnixMilli() {
+			t.Fatalf("fault %d: round %d, %d rounds, job %d, until +%v (want +%v)", i+1, b.Round, len(b.Rounds), b.JobID, msTime(b.faultUntil).Sub(start), w)
 		}
 		if !strings.Contains(b.Wait, "could not read Username") || !strings.Contains(b.Wait, "isn't counted") || !strings.Contains(b.Wait, "UTC") {
 			t.Fatalf("fault %d: wait %q", i+1, b.Wait)
@@ -83,7 +83,7 @@ func TestBabysitRoundFaultIsNotCounted(t *testing.T) {
 }
 
 // A real "done, nothing pushed" is counted and, on the same failed check,
-// sends the next round to the stronger model, as before WP-1914.
+// sends the next round to the strong rung, as before WP-1914.
 func TestBabysitDoneNothingPushedStillEscalates(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline()
@@ -91,13 +91,13 @@ func TestBabysitDoneNothingPushedStillEscalates(t *testing.T) {
 	be.failedCheck()
 	be.finish(be.babysit().JobID, false)
 	b := be.babysit()
-	if b.Round != 2 || !b.Rounds[1].Strong || b.limitedUntil != 0 {
-		t.Fatalf("round %d, model %q, until %d", b.Round, b.Rounds[1].Model, b.limitedUntil)
+	if b.Round != 2 || !b.Rounds[1].Strong || b.faultUntil != 0 {
+		t.Fatalf("round %d, model %q, until %d", b.Round, b.Rounds[1].Model, b.faultUntil)
 	}
 }
 
 // A push the forge refused leaves the head as the round found it: the next
-// round isn't sent to the stronger model for that alone, though it counts.
+// round isn't sent to the strong rung for that alone, though it counts.
 func TestBabysitRefusedPushDoesNotEscalate(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline()

@@ -203,7 +203,7 @@ func TestAssessorBlocked(t *testing.T) {
 	}
 }
 
-// A repeat after the stronger model's fix goes to the assessor; after the
+// A repeat after the strong rung's fix goes to the assessor; after the
 // assessor's, to a person.
 func TestRaiseForLedger(t *testing.T) {
 	b := &Babysit{Model: babysitModel, Rounds: []BabysitRound{

@@ -72,7 +72,8 @@ func roundFaultBackoff(n int) time.Duration {
 }
 
 // uncountFaultedRound drops the round of job jobID, which ended in a fault,
-// from the babysit and sets when the next may go. After faultsToTell in a row
+// from the babysit and sets when the next may go, leaving the usage limits it
+// may have run beside (another CLI's) as they are. After faultsToTell in a row
 // it tells the admins, once. It reports false, leaving the round to be
 // counted, past faultsUncounted in a row (faultsToTell for a lost job).
 func (s *Service) uncountFaultedRound(ctx context.Context, b *Babysit, jobID int64, msg, kind string) bool {
@@ -97,11 +98,11 @@ func (s *Service) uncountFaultedRound(ctx context.Context, b *Babysit, jobID int
 	tries++
 	r := takeBackRound(b, i)
 	until := s.now().Add(roundFaultBackoff(tries))
-	b.limitedUntil, b.limitedCLI, b.JobID = until.UnixMilli(), "", 0
+	b.faultUntil, b.JobID = until.UnixMilli(), 0
 	rounds, _ := json.Marshal(b.Rounds)
 	st, _ := json.Marshal(b.streaks)
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET job_id = NULL, round = ?, round_sha = ?, rounds = ?, streaks = ?, limited_until = ?, limited_cli = '', fault_tries = ?, fault_text = ?, updated_at = ? WHERE id = ?`,
-		b.Round, b.RoundSHA, string(rounds), string(st), b.limitedUntil, tries, excerpt(msg, 300), s.nowMS(), b.ID); err != nil {
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET job_id = NULL, round = ?, round_sha = ?, rounds = ?, streaks = ?, fault_until = ?, fault_tries = ?, fault_text = ?, updated_at = ? WHERE id = ?`,
+		b.Round, b.RoundSHA, string(rounds), string(st), b.faultUntil, tries, excerpt(msg, 300), s.nowMS(), b.ID); err != nil {
 		s.log.WarnContext(ctx, "record a babysit round", "babysit", b.ID, "err", err)
 		return true
 	}
@@ -128,7 +129,7 @@ func (s *Service) tellFaultedRounds(ctx context.Context, b *Babysit, tries int, 
 // faultWait is what the next round waits for after a round ended in a fault,
 // or "" once the wait is over.
 func (s *Service) faultWait(ctx context.Context, b *Babysit) string {
-	if b.limitedUntil <= s.nowMS() {
+	if b.faultUntil <= s.nowMS() {
 		return ""
 	}
 	var text string
@@ -136,7 +137,7 @@ func (s *Service) faultWait(ctx context.Context, b *Babysit) string {
 	if err := s.db.R.QueryRowContext(ctx, `SELECT fault_text, fault_tries FROM babysits WHERE id = ?`, b.ID).Scan(&text, &tries); err != nil || tries == 0 {
 		return ""
 	}
-	return fmt.Sprintf("the last round didn't start, so it isn't counted (%s); the next goes after %s", text, msTime(b.limitedUntil).Format("15:04 UTC"))
+	return fmt.Sprintf("the last round didn't start, so it isn't counted (%s); the next goes after %s", text, msTime(b.faultUntil).Format("15:04 UTC"))
 }
 
 // pushRefused finds, in a round's error, that the runner couldn't push its

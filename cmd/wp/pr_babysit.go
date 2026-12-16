@@ -222,7 +222,7 @@ func cmdPRBabysit(c *cli, args []string) error {
 	repo := fs.String("repo", "", "the `REPO` (owner/name), if the number is ambiguous")
 	stop := fs.Bool("stop", false, "stop babysitting it")
 	status := fs.Bool("status", false, "print where it stands (agents: only if asked)")
-	model := fs.String("model", "", "the rounds' `MODEL` (default sonnet)")
+	model := fs.String("model", "", "the rounds' `MODEL` (default sonnet; the assessor's is fixed)")
 	notify := fs.Bool("notify", false, "wake me when it merges too")
 	blocking := fs.Bool("blocking", false, "wake me within minutes of any news (implies --notify)")
 	pos, err := c.parse(fs, args)

@@ -470,7 +470,7 @@ func TestBabysitFailedCheckRounds(t *testing.T) {
 }
 
 // A pushed fix that doesn't clear the check: the next round goes to the
-// stronger model, told that approach failed, before Waypoint gives up; a
+// strong rung, told that approach failed, before Waypoint gives up; a
 // code-scanning failure says how to scan here (WP-251).
 func TestBabysitEscalatesAfterAFixThatFailed(t *testing.T) {
 	be := newBabysitEnv(t)
@@ -503,7 +503,7 @@ func TestBabysitEscalatesAfterAFixThatFailed(t *testing.T) {
 		t.Errorf("round 2 ledger: %+v", r)
 	}
 	st, err := be.s.GetRoundStats(be.ctx, be.admin, "", 7, false)
-	if err != nil || st.Rounds != 2 || st.PRs != 1 || st.Classed != 2 || st.Class[RoundRepeat] != 1 || st.Class[RoundCIConflict] != 1 {
+	if err != nil || st.Rounds != 2 || st.Strong != 1 || st.Assessor != 0 || st.PRs != 1 || st.Classed != 2 || st.Class[RoundRepeat] != 1 || st.Class[RoundCIConflict] != 1 {
 		t.Errorf("round stats: %+v %v", st, err)
 	}
 	if in := be.jobInput(b.JobID); in.CLI != "claude" || in.Model != babysitModel || !strings.Contains(in.Prompt, "Earlier rounds pushed fixes for forge-checks/codeql, and it still fails") ||
@@ -1069,7 +1069,7 @@ func TestBabysitResumeAndRunnerJob(t *testing.T) {
 		ParkSHA:   pr.HeadSHA,
 		RestUntil: be.s.now().Add(2 * time.Hour),
 	}})
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, rounds = ?, limited_until = ?, limited_tries = 2 WHERE id = ?`,
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, rounds = ?, cli_limits = json_object('claude', json_object('until', ?, 'tries', 2)) WHERE id = ?`,
 		BabysitResting, restWait+"CI kept flaking", string(roundsJSON), be.s.now().Add(time.Hour).UnixMilli(), b.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -1099,7 +1099,7 @@ func TestBabysitResumeAndRunnerJob(t *testing.T) {
 
 	// One parked for a person's answer, with no rest or backoff, resumes too.
 	roundsJSON, _ = json.Marshal([]BabysitRound{{N: 1, SHA: pr.HeadSHA, Parked: "which way?", ParkSHA: pr.HeadSHA}})
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, rounds = ?, job_id = NULL, limited_until = 0 WHERE id = ?`,
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, rounds = ?, job_id = NULL, cli_limits = '{}' WHERE id = ?`,
 		BabysitNeedsPerson, parkWait+"which way?", string(roundsJSON), b.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -1115,7 +1115,7 @@ func TestBabysitResumeAndRunnerJob(t *testing.T) {
 	// One whose rounds made no progress is still running: starting it again
 	// leaves it be, and its next round is the assessor's.
 	roundsJSON, _ = json.Marshal([]BabysitRound{{N: 1, SHA: pr.HeadSHA, Class: RoundRepeat}, {N: 2, SHA: pr.HeadSHA, Class: RoundRepeat}, {N: 3, SHA: pr.HeadSHA, Class: RoundNothingPushed}})
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = 'checks', rounds = ?, round = 3, job_id = NULL, limited_until = 0 WHERE id = ?`,
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = 'checks', rounds = ?, round = 3, job_id = NULL, cli_limits = '{}' WHERE id = ?`,
 		BabysitWatching, string(roundsJSON), b.ID); err != nil {
 		t.Fatal(err)
 	}

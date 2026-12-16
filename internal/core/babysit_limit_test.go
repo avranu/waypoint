@@ -65,10 +65,10 @@ func TestBabysitRoundAtUsageLimit(t *testing.T) {
 	if !maps.Equal(b.streaks, before) {
 		t.Errorf("streaks %v, want those before the round %v", b.streaks, before)
 	}
-	if b.Round != 2 || len(b.Rounds) != 2 || b.JobID != 0 || b.limitedUntil != reset.UnixMilli() {
-		t.Fatalf("after the limit: round %d, %d rounds, job %d, until %v (want %v)", b.Round, len(b.Rounds), b.JobID, msTime(b.limitedUntil), reset)
+	if b.Round != 2 || len(b.Rounds) != 2 || b.JobID != 0 || b.limits[assessorCLI].Until != reset.UnixMilli() {
+		t.Fatalf("after the limit: round %d, %d rounds, job %d, until %v (want %v)", b.Round, len(b.Rounds), b.JobID, msTime(b.limits[assessorCLI].Until), reset)
 	}
-	if b.State != BabysitWatching || !strings.Contains(b.Wait, "usage limit stopped the last round") || !strings.Contains(b.Wait, "17:00 UTC") {
+	if b.State != BabysitWatching || !strings.Contains(b.Wait, "Antigravity usage limit stopped a round") || !strings.Contains(b.Wait, "17:00 UTC") {
 		t.Fatalf("state %s, wait %q", b.State, b.Wait)
 	}
 	if parkedOn(b, pr.HeadSHA) {
@@ -237,8 +237,8 @@ func TestBabysitLimitWithoutResetCounts(t *testing.T) {
 	for i := 1; i <= limitTries; i++ {
 		be.failWith(b.JobID, msg)
 		b = be.babysit()
-		if b.JobID != 0 || b.limitTries != i || len(b.Rounds) != 2 {
-			t.Fatalf("try %d: job %d, tries %d, %d rounds", i, b.JobID, b.limitTries, len(b.Rounds))
+		if b.JobID != 0 || b.limits[assessorCLI].Tries != i || len(b.Rounds) != 2 {
+			t.Fatalf("try %d: job %d, tries %d, %d rounds", i, b.JobID, b.limits[assessorCLI].Tries, len(b.Rounds))
 		}
 		be.setClock(be.clockNow().Add(limitRetry + time.Minute))
 		be.runnerOnline()
@@ -249,8 +249,8 @@ func TestBabysitLimitWithoutResetCounts(t *testing.T) {
 	}
 	be.failWith(b.JobID, msg)
 	b = be.babysit()
-	if len(b.Rounds) != 3 || b.limitTries != 0 {
-		t.Fatalf("the last try wasn't counted: %d rounds, tries %d", len(b.Rounds), b.limitTries)
+	if len(b.Rounds) != 3 || b.limits[assessorCLI].Tries != 0 {
+		t.Fatalf("the last try wasn't counted: %d rounds, tries %d", len(b.Rounds), b.limits[assessorCLI].Tries)
 	}
 	be.step()
 	if !parkedOn(be.babysit(), pr.HeadSHA) {
