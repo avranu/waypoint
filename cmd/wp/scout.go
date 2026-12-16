@@ -797,7 +797,7 @@ func (r *cliScoutRunner) Run(ctx context.Context, req scout.WorkerRequest) (scou
 		return scout.WorkerResponse{NotStarted: true}, err
 	}
 
-	drvEnv := make(map[string]string, len(drv.env)+2)
+	drvEnv := map[string]string{}
 	maps.Copy(drvEnv, drv.env)
 	drvEnv[runnerJobEnv] = "1"
 	drvEnv[runnerReadJobEnv] = "1"
