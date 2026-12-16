@@ -132,6 +132,7 @@ func TestScoutModelsAndExpensiveGuardrail(t *testing.T) {
 		"claude/unknown-future-model",
 		"antigravity/gemini-4-carbon",
 		"opencode/vendor/mystery-v2",
+		"opencode/orcarouter/deepseek/deepseek-v4.1-flash-free",
 		"opencode/openllms/",
 		"openllms/claude-opus-5-5",
 		"openllms/vendor/mystery-v2",

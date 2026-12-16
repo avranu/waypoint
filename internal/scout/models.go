@@ -146,8 +146,10 @@ func ParseModelSpec(raw string) (ModelSpec, error) {
 					spec.Model = OpenLLMsProviderPrefix + restID
 				}
 			} else {
-				spec.CLI = "opencode"
-				spec.Model = rest
+				// opencode/<provider>/<model> names a provider other than
+				// OpenLLMs; the scout config registers only OpenLLMs, so the
+				// run would fail inside opencode. Refuse it here.
+				return ModelSpec{}, fmt.Errorf("model %q is rejected: wp scout reaches OpenCode only through OpenLLMs; use openllms/<model> (e.g. openllms/%s)", trimmed, rest)
 			}
 		default:
 			if a, ok := modelAliases[strings.ToLower(rest)]; ok && a.CLI == cli {
