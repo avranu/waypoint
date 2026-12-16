@@ -330,8 +330,8 @@ func TestRunnerClaimHoldsAutomatedClaudeJobsAllowsManualAndNonClaude(t *testing.
 	e.setClock(now)
 	yes := true
 	r, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
-		Name:     "chiron",
-		Hostname: "chiron",
+		Name:     "box",
+		Hostname: "box",
 		OS:       "linux",
 		Arch:     "amd64",
 		MaxJobs:  4,
@@ -753,7 +753,7 @@ func TestQuotaReviewAuditFindingsTDD(t *testing.T) {
 		e.setClock(now)
 		yes := true
 		r, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
-			Name: "chiron", Hostname: "chiron", OS: "linux", Arch: "amd64", MaxJobs: 4,
+			Name: "box", Hostname: "box", OS: "linux", Arch: "amd64", MaxJobs: 4,
 			Features: []string{FeatureConfine, FeatureAudit},
 			CLIs: []RunnerCLI{
 				{Name: "claude", Version: "2.1", SignedIn: &yes},
