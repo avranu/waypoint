@@ -414,9 +414,12 @@ func (c *cli) refreshSessionGitHeaders(ctx context.Context, cwd string) (repo, b
 	gctx, cancel := context.WithTimeout(ctx, sessionGitTimeout)
 	defer cancel()
 	g := gitDir{ctx: gctx, dir: cwd}.identity()
+	// Judge the read by the deadline as identity() returned, not after the lock
+	// wait: time spent queued on gitHeaderMu must not discard a finished read.
+	cutShort := gctx.Err() != nil
 	c.gitHeaderMu.Lock()
 	defer c.gitHeaderMu.Unlock()
-	if gctx.Err() != nil {
+	if cutShort {
 		if c.gitHeaderSet && c.gitHeaderDir == cwd {
 			return c.gitHeaderRepo, c.gitHeaderBranch
 		}
