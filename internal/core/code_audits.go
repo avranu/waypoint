@@ -1627,10 +1627,8 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		}
 	}
 	gwErr := anyString(j.Result["gateway_error"])
-	if m.CLI == GatewayCLI && gwErr == gatewayNoModelAtBar && a.Weakest != "" && a.Weakest != reviewFloorBar {
-		// Park the bar so low-quota routing doesn't count the gateway as a
-		// competent model at it meanwhile (gatewayMeetsBar, WP-2393).
-		s.gatewayRefused.Store(gatewayBarKey(a.Weakest), gatewayRefusedModel{until: s.now().Add(gatewayRefusedFor), why: gatewayNoModelAtBar})
+	if m.CLI == GatewayCLI && gwErr == gatewayNoModelAtBar {
+		s.parkGatewayBar(ctx, a, jobID)
 	}
 	isRound := roundOfKey(a.requestKey) != 0
 	noBar := gwErr == gatewayNoModelAtBar && !isRound && sonnetMeetsBar(a.Weakest)

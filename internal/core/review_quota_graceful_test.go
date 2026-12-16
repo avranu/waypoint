@@ -175,7 +175,7 @@ func TestAutopilotOwnedSessionLongQuotaPauseReleasesAndCarriesFindings(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(fu.Description, "wp-auto-weekmax") || !strings.Contains(fu.Description, fmt.Sprintf("#%d", ra.id)) {
+	if !strings.Contains(fu.Description, "wp-auto-weekmax") || !strings.Contains(fu.Description, "Head commit: `"+short(shippedHead)+"`") || !strings.Contains(fu.Description, fmt.Sprintf("#%d", ra.id)) {
 		t.Fatalf("follow-up task description missing pushed branch or completed audit #%d: %q", ra.id, fu.Description)
 	}
 	// Held until the weekly limit clears (its ramp crossing, at most the
@@ -444,7 +444,7 @@ func TestSessionOnlyReviewSkipsImmediatelyOnLongQuotaPause(t *testing.T) {
 	a.tick(61 * time.Second)
 	if ra, au := a.roundAuditRow(roundID); ra.id == 0 || au == nil {
 		t.Fatalf("no off-Claude audit started for session-only round %d under a long quota pause: ra=%+v step=%+v", roundID, ra, a.step())
-	} else if slices.ContainsFunc(au.Models, func(m string) bool { return strings.HasPrefix(m, "claude/") }) {
+	} else if slices.ContainsFunc(au.Models, onClaude) {
 		t.Fatalf("session-only round %d audit models = %v, want no Claude model", roundID, au.Models)
 	}
 	if created, _, _, _ := g.snapshot(); len(created) != 0 {

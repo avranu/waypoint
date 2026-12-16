@@ -1904,12 +1904,29 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 		in.chain, in.weakest = []AgentModel{named}, ""
 		s.log.Info("review round: the person's named reviewer", "round", review.id, "model", auditModelName(named))
 	}
+	// Under low or paused Claude quota the round's audits, but its reviewer and
+	// the person's named one, run only off-Claude models.
+	offOnly := preferOffClaude && key != reviewerAuditKey && (key != reviewAuditKey || !isNamed)
+	// aimAt holds the audit to one model family: the family, the models it runs
+	// on and the bar are one choice, set together or not at all. Under offOnly a
+	// family with no off-Claude route at that bar now isn't aimed at, and the
+	// audit stays as it was (audit 4779.1).
+	aimAt := func(fam string, chain []AgentModel, weakest string) bool {
+		if offOnly {
+			chain = s.offClaudeOf(ctx, st.userID, weakest, fam, chain)
+		}
+		if fam == "" || len(chain) == 0 {
+			return false
+		}
+		in.targetFamily, in.chain, in.weakest = fam, chain, weakest
+		return true
+	}
 	applyCouncilPrimary := func(repo string) {
 		if key == reviewAuditKey && !isNamed {
-			var overrideChain []AgentModel
-			in.targetFamily, overrideChain, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, repo, model, in.chain)
-			if len(overrideChain) > 0 {
-				in.chain = overrideChain
+			fam, chain, noFeedback := s.councilPrimarySettings(ctx, st, review, repo, model, in.chain)
+			in.noOpenLLMsFeedback = noFeedback
+			if !aimAt(fam, chain, in.weakest) && fam != "" {
+				s.log.InfoContext(ctx, "review round: the council's primary family has no off-Claude route now; this audit runs on the default chain", "round", review.id, "family", fam)
 			}
 		} else if key == reviewAuditKey || key == reviewOtherAuditKey {
 			_, _, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, repo, model, nil)
@@ -1919,11 +1936,15 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	// and :other) run only off-Claude models that meet the bar and can run now
 	// (offClaudeChainFrom: the chain's own first, else competentOffClaudeChain)
 	// so another competent non-Claude model is always tried before giving up
-	// (WP-2393). An explicitly named Claude reviewer still obeys gate.chain
+	// (WP-2393). One aimed at a family already has that family's off-Claude
+	// models (aimAt), and no other family's stand in for them. An explicitly named Claude reviewer still obeys gate.chain
 	// (kept under soft reserve ceiling with autopilot off, bypassed under hard
 	// pause above).
 	filterOffClaude := func(repo string) error {
-		if key != reviewerAuditKey && (key != reviewAuditKey || !isNamed) && preferOffClaude {
+		if offOnly && in.targetFamily != "" {
+			return nil
+		}
+		if offOnly {
 			var offChain []AgentModel
 			if key == reviewOtherAuditKey {
 				offChain = s.offClaudeOtherChain(ctx, st.userID, st.projectID, repo, bar, in.chain, s.roundAuditModels(ctx, review.id))
@@ -1949,19 +1970,19 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	if b != nil {
 		applyCouncilPrimary(b.Repo)
 		if key == reviewAuditKey && !isNamed && b.LoopEscalation != nil && b.LoopEscalation.Tripped && b.LoopEscalation.TargetFamily != "" {
-			if escChain, ok := s.resolveEscalationAuditChain(ctx, st, b.Repo, b.LoopEscalation.TargetFamily, gate); ok {
-				in.targetFamily = b.LoopEscalation.TargetFamily
-				in.chain = escChain
-				if in.weakest == "" || in.weakest == reviewFloorBar {
-					in.weakest = elevatedAuditBar
-				}
+			weakest := in.weakest
+			if weakest == "" || weakest == reviewFloorBar {
+				weakest = elevatedAuditBar
+			}
+			escChain, ok := s.resolveEscalationAuditChain(ctx, st, b.Repo, b.LoopEscalation.TargetFamily, gate)
+			if ok && aimAt(b.LoopEscalation.TargetFamily, escChain, weakest) {
 				s.log.InfoContext(ctx, "review round: cross-family escalation rotated reviewer", "round", review.id, "family", in.targetFamily, "weakest", in.weakest)
 			} else {
 				// The plan stands: the stored target is what the loop's
 				// escalation chose, and a later launch of this audit tries its
 				// route again. The prompt goes by the family the audit ran on
 				// (loopRotationHint), so it claims no rotation that didn't run.
-				s.log.WarnContext(ctx, "review round: no route to the cross-family escalation target now; this audit runs on the default chain", "round", review.id, "family", b.LoopEscalation.TargetFamily)
+				s.log.WarnContext(ctx, "review round: no route to the cross-family escalation target now; this audit runs without the rotation", "round", review.id, "family", b.LoopEscalation.TargetFamily)
 			}
 		}
 		if err := filterOffClaude(b.Repo); err != nil {

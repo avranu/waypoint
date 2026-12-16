@@ -275,27 +275,63 @@ func nonGatewayModelMeetsBar(m AgentModel, bar string) bool {
 }
 
 // gatewayBarKey is the gatewayRefused key under which a gateway audit's
-// no_model_at_bar answer parks its bar (settleAudit).
-func gatewayBarKey(bar string) string { return "bar:" + strings.ToLower(strings.TrimSpace(bar)) }
+// no_model_at_bar answer parks its bar, for the one family it was aimed at or,
+// with family "", for any (parkGatewayBar).
+func gatewayBarKey(bar, family string) string {
+	return gatewayRefusalKey("bar:"+strings.ToLower(strings.TrimSpace(bar)), family)
+}
 
-// gatewayMeetsBar says whether the gateway may have a model at bar: false for
-// gatewayRefusedFor after a gateway audit held to bar was answered
-// no_model_at_bar. The gateway never runs an audit below its bar (the job's
+// parkGatewayBar keeps low-quota routing from counting the gateway as
+// competent at a's bar (gatewayMeetsBar) after it answered a's job jobID
+// no_model_at_bar. The answer speaks only for the models the job let it choose
+// from: an audit aimed at a family parks that family, and a job kept off
+// families beyond the author's (council siblings, a pull request audit's pair)
+// parks nothing, since the next round may be answered by one of those (review
+// c10464).
+func (s *Service) parkGatewayBar(ctx context.Context, a *CodeAudit, jobID int64) {
+	if a.Weakest == "" || a.Weakest == reviewFloorBar {
+		return
+	}
+	if a.targetFamily == "" {
+		var input []byte
+		var job AgentJob
+		err := s.db.R.QueryRowContext(ctx, `SELECT input FROM runner_jobs WHERE id = ?`, jobID).Scan(&input)
+		if err == nil {
+			err = json.Unmarshal(input, &job)
+		}
+		if err != nil {
+			s.log.WarnContext(ctx, "gateway has no model at the bar: read what its job excluded", "audit", a.ID, "job", jobID, "err", err)
+			return
+		}
+		own := authorFamilyExclude(a)
+		if slices.ContainsFunc(job.GatewayExclude, func(g string) bool { return !slices.Contains(own, g) }) {
+			return
+		}
+	}
+	s.gatewayRefused.Store(gatewayBarKey(a.Weakest, a.targetFamily), gatewayRefusedModel{until: s.now().Add(gatewayRefusedFor), why: gatewayNoModelAtBar})
+}
+
+// gatewayMeetsBar says whether the gateway may have a model at bar, of family
+// when the audit is aimed at one: false for gatewayRefusedFor after it
+// answered no_model_at_bar for any model at bar, or for family's
+// (parkGatewayBar). The gateway never runs an audit below its bar (the job's
 // GatewayWeakest), so a gateway entry counted as competent at a bar it has no
 // model for only sends the round to the same refusal before it defers
 // (review c10337).
-func (s *Service) gatewayMeetsBar(bar string) bool {
+func (s *Service) gatewayMeetsBar(bar, family string) bool {
 	if bar == "" || bar == reviewFloorBar {
 		return true
 	}
-	v, ok := s.gatewayRefused.Load(gatewayBarKey(bar))
-	if !ok {
-		return true
+	for _, key := range []string{gatewayBarKey(bar, ""), gatewayBarKey(bar, family)} {
+		v, ok := s.gatewayRefused.Load(key)
+		if !ok {
+			continue
+		}
+		if r, _ := v.(gatewayRefusedModel); s.now().Before(r.until) {
+			return false
+		}
+		s.gatewayRefused.Delete(key)
 	}
-	if r, _ := v.(gatewayRefusedModel); s.now().Before(r.until) {
-		return false
-	}
-	s.gatewayRefused.Delete(gatewayBarKey(bar))
 	return true
 }
 
@@ -304,8 +340,9 @@ func (s *Service) gatewayMeetsBar(bar string) bool {
 // (nonGatewayModelMeetsBar, gatewayMeetsBar), and can run right now — a
 // gateway entry with the gateway taking tasks, the model not refused and a
 // gateway-capable runner online; any other CLI with an online runner that
-// takes its audit jobs.
-func (s *Service) offClaudeRunnable(ctx context.Context, userID int64, bar string) func(AgentModel) bool {
+// takes its audit jobs. family is the one the audit is aimed at ("" for any):
+// the gateway must be able to run that family.
+func (s *Service) offClaudeRunnable(ctx context.Context, userID int64, bar, family string) func(AgentModel) bool {
 	if userID == 0 {
 		return func(AgentModel) bool { return false }
 	}
@@ -320,48 +357,49 @@ func (s *Service) offClaudeRunnable(ctx context.Context, userID int64, bar strin
 		})
 	}
 	_, _, gwWhy := s.gatewayTasksLLM(ctx)
-	hasGW := gwWhy == "" && hasOnlineFor(GatewayCLI) && s.gatewayMeetsBar(bar)
+	hasGW := gwWhy == "" && hasOnlineFor(GatewayCLI) && s.gatewayMeetsBar(bar, family)
 	return func(m AgentModel) bool {
 		if m.CLI == "" || strings.EqualFold(m.CLI, "claude") || !nonGatewayModelMeetsBar(m, bar) {
 			return false
 		}
 		if m.CLI == GatewayCLI {
-			return hasGW && s.gatewayAuditWhyFor(ctx, m.Model, "") == ""
+			return hasGW && s.gatewayAuditWhyFor(ctx, m.Model, family) == ""
 		}
 		return hasOnlineFor(m.CLI)
 	}
 }
 
-// offClaudeChainFrom is what an audit asked with chain may run under low or
-// paused Claude quota (WP-2393): chain's models that pass offClaudeRunnable,
-// in its order; with none, competentOffClaudeChain. auditForRound asks it for
+// offClaudeOf is chain's models that pass offClaudeRunnable at bar for an audit
+// aimed at family ("" for any), in its order and each once. It only narrows:
+// with none it is empty, and what stands in for them is the caller's choice
+// (offClaudeChainFrom's, for an audit aimed at no family).
+func (s *Service) offClaudeOf(ctx context.Context, userID int64, bar, family string, chain []AgentModel) []AgentModel {
+	if len(chain) == 0 {
+		return nil
+	}
+	ok := s.offClaudeRunnable(ctx, userID, bar, family)
+	var out []AgentModel
+	seen := map[string]bool{}
+	for _, m := range chain {
+		if name := strings.ToLower(auditModelName(m)); !seen[name] && ok(m) {
+			seen[name] = true
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// offClaudeChainFrom is what an audit asked with chain, aimed at no family,
+// may run under low or paused Claude quota (WP-2393): chain's models that pass
+// offClaudeRunnable, in its order; with none, competentOffClaudeChain. auditForRound asks it for
 // the round's own audits and planReview reads it for what a :other audit
 // would ask, so the two never disagree on what was tried (reviews c10338,
 // c10340).
 func (s *Service) offClaudeChainFrom(ctx context.Context, userID, projectID int64, repo, bar string, chain []AgentModel) []AgentModel {
-	ok := s.offClaudeRunnable(ctx, userID, bar)
-	var out []AgentModel
-	seen := map[string]bool{}
-	add := func(m AgentModel) {
-		name := strings.ToLower(auditModelName(m))
-		if seen[name] || !ok(m) {
-			return
-		}
-		seen[name] = true
-		out = append(out, m)
-	}
-	for _, m := range chain {
-		add(m)
-	}
-	if len(out) > 0 {
+	if out := s.offClaudeOf(ctx, userID, bar, "", chain); len(out) > 0 {
 		return out
 	}
-	for _, m := range s.defaultAuditChain(ctx) {
-		add(m)
-	}
-	for _, m := range s.builtInAuditChain(ctx) {
-		add(m)
-	}
+	all := slices.Concat(s.defaultAuditChain(ctx), s.builtInAuditChain(ctx))
 	if projectID != 0 && userID != 0 {
 		if mm, _, found := s.councilConfigFor(ctx, userID, projectID, repo); found {
 			for _, rawFam := range mm.Families {
@@ -371,13 +409,13 @@ func (s *Service) offClaudeChainFrom(ctx context.Context, userID, projectID int6
 				}
 				if target := strings.TrimSpace(mm.FamilyTargets[fam]); target != "" {
 					if m, err := parseAuditModel(target); err == nil {
-						add(m)
+						all = append(all, m)
 					}
 				}
 			}
 		}
 	}
-	return out
+	return s.offClaudeOf(ctx, userID, bar, "", all)
 }
 
 // offClaudeOtherChain is what a round's :other audit asks under low or paused

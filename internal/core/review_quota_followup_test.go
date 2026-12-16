@@ -64,7 +64,7 @@ func TestLowClaudeQuotaTriesCompetentModelFirstAndShipsArmed(t *testing.T) {
 				t.Fatalf("expected off-Claude audit to start, ra=%+v", ra)
 			}
 			for _, m := range au.Models {
-				if strings.HasPrefix(strings.ToLower(m), "claude") {
+				if onClaude(m) {
 					t.Fatalf("off-Claude primary audit included Claude model %q in %v", m, au.Models)
 				}
 			}
@@ -143,7 +143,7 @@ func TestLowClaudeQuotaHighStakesFallsBackToCompetentOffClaudeBeforeDeferring(t 
 			t.Fatalf("primary high-stakes audit = %+v (ra=%+v), want weakest=%q", au, ra, trustedAuditBar)
 		}
 		for _, m := range au.Models {
-			if strings.HasPrefix(strings.ToLower(m), "claude") {
+			if onClaude(m) {
 				t.Fatalf("primary high-stakes audit included Claude model %q under low quota", m)
 			}
 		}
@@ -173,7 +173,7 @@ func TestLowClaudeQuotaHighStakesFallsBackToCompetentOffClaudeBeforeDeferring(t 
 			t.Fatal(err)
 		}
 		for _, m := range otherAudit.Models {
-			if strings.HasPrefix(strings.ToLower(m), "claude") {
+			if onClaude(m) {
 				t.Fatalf(":other high-stakes audit included Claude model %q under low quota", m)
 			}
 		}
@@ -229,7 +229,7 @@ func TestLowClaudeQuotaHighStakesFallsBackToCompetentOffClaudeBeforeDeferring(t 
 			t.Fatal("expected primary audit")
 		}
 		for _, m := range au.Models {
-			if strings.HasPrefix(strings.ToLower(m), "opencode") || strings.HasPrefix(strings.ToLower(m), "claude") {
+			if strings.HasPrefix(strings.ToLower(m), "opencode") || onClaude(m) {
 				t.Fatalf("high-stakes primary audit included unrated/Claude model %q: %v", m, au.Models)
 			}
 		}
@@ -392,7 +392,7 @@ func TestLowClaudeQuotaNoCompetentModelPushesAndFilesIdempotentFollowup(t *testi
 	}
 	if au2, err := a.s.auditRow(a.ctx, audit2); err != nil {
 		t.Fatal(err)
-	} else if slices.ContainsFunc(au2.Models, func(m string) bool { return strings.HasPrefix(m, "claude/") }) {
+	} else if slices.ContainsFunc(au2.Models, onClaude) {
 		t.Fatalf("second round's audit #%d models = %v, want no Claude model under low quota", audit2, au2.Models)
 	}
 	a.endAudit(box, "failed")
@@ -513,7 +513,7 @@ func TestSessionOnlyQuotaPauseTriesOffClaudeThenDefersWithoutPR(t *testing.T) {
 			t.Fatalf("expected off-Claude audit queued for session-only round under quota pause, ra=%+v", ra)
 		}
 		for _, m := range au.Models {
-			if strings.HasPrefix(strings.ToLower(m), "claude") {
+			if onClaude(m) {
 				t.Fatalf("session-only off-Claude audit included Claude model %q under 98%% weekly pause", m)
 			}
 		}
@@ -793,14 +793,14 @@ func TestOverdueRoundOnShortHoldFailsInsteadOfDeferring(t *testing.T) {
 // so a round isn't sent back to the same refusal before it defers (review
 // c10337).
 func TestGatewayNoModelAtBarParksGatewayAtThatBar(t *testing.T) {
-	a, _ := auditAPEnv(t)
+	a, _, _ := firstEnv(t)
 	hasGW := func(bar string) bool {
 		return slices.ContainsFunc(a.s.competentOffClaudeChain(a.ctx, a.admin.User.ID, a.p.ID, "acme/app", bar), func(m AgentModel) bool { return m.CLI == GatewayCLI })
 	}
 	if !hasGW(trustedAuditBar) {
 		t.Fatal("control: gateway not competent at the trusted bar before any refusal")
 	}
-	a.s.gatewayRefused.Store(gatewayBarKey(trustedAuditBar), gatewayRefusedModel{until: a.clockNow().Add(gatewayRefusedFor), why: gatewayNoModelAtBar})
+	a.noModelAtBar(trustedAuditBar, "")
 	if hasGW(trustedAuditBar) {
 		t.Fatal("gateway still competent at the trusted bar right after no_model_at_bar")
 	}
@@ -1103,7 +1103,7 @@ func TestLowQuotaRoundRunsOffClaudeWithItsSessionRunnerOffline(t *testing.T) {
 	if ra.id == 0 || au == nil {
 		t.Fatalf("round %d (%s) started no off-Claude audit with its session's runner offline", roundID, roundState())
 	}
-	if slices.ContainsFunc(au.Models, func(m string) bool { return strings.HasPrefix(strings.ToLower(m), "claude") }) {
+	if slices.ContainsFunc(au.Models, onClaude) {
 		t.Fatalf("audit models = %v, want none on Claude under low quota", au.Models)
 	}
 	for range 3 {

@@ -589,8 +589,8 @@ func TestLowQuotaSkipShipsBeforePRAndLinksRetroTask(t *testing.T) {
 	if !strings.Contains(followup.Title, "Resume review and ship:") {
 		t.Fatalf("follow-up title = %q, want Resume review and ship:", followup.Title)
 	}
-	if !strings.Contains(followup.Description, "wp-1-first") {
-		t.Fatalf("follow-up description missing pushed branch: %q", followup.Description)
+	if !strings.Contains(followup.Description, "wp-1-first") || !strings.Contains(followup.Description, "Head commit: `"+short(shippedHead)+"`") {
+		t.Fatalf("follow-up description missing pushed branch or head %s: %q", short(shippedHead), followup.Description)
 	}
 	if followup.Hold == nil || followup.Hold.Until == nil || !followup.Hold.Until.Equal(fiveReset) {
 		t.Fatalf("follow-up hold = %+v, want until %v", followup.Hold, fiveReset)
@@ -683,13 +683,29 @@ func TestLowQuotaSkipUnreadableSkipDoesNotShip(t *testing.T) {
 	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE round_id = ? AND retro_issue_id = ?`, roundID, fu.ID).Scan(&provenance); err != nil || provenance != 1 {
 		t.Fatalf("quota event of round %d naming follow-up %s = %d (err=%v), want 1", roundID, fu.Key, provenance, err)
 	}
-	// A second ship of the same round files nothing more.
+	// A second ship of the same round files nothing more: no task, not only no
+	// second event (the event is one row per round whatever is filed).
+	filed := func() (issues, follows int) {
+		t.Helper()
+		if err := e.s.db.R.QueryRow(`SELECT (SELECT count(*) FROM issues), (SELECT count(*) FROM issue_relations WHERE target_id = ? AND kind = 'follows')`, e.task.ID).Scan(&issues, &follows); err != nil {
+			t.Fatal(err)
+		}
+		return issues, follows
+	}
+	issues, followers := filed()
 	if err := e.s.shipReviewed(e.ctx, roundID); err != nil {
 		t.Fatal(err)
 	}
 	var n int
 	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE retro_issue_id IS NOT NULL AND round_id = ?`, roundID).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("quota events with a follow-up after a repeat ship = %d (err=%v), want 1", n, err)
+	}
+	e.s.Wait()
+	if i, f := filed(); i != issues || f != followers || f != 1 {
+		t.Fatalf("a repeat ship left %d issues, %d following the task; want %d and 1", i, f, issues)
+	}
+	if bp := roundBeforePR(e.ctx, e.s.db.R, roundID); bp == nil || bp.QuotaFollowup != fu.Key {
+		t.Fatalf("before_pr after a repeat ship = %+v, want follow-up %s still", bp, fu.Key)
 	}
 }
 
@@ -1505,6 +1521,9 @@ func TestLowQuotaSkipHeadMovedBeforeShipStartsOver(t *testing.T) {
 	fu, err := e.s.GetIssue(e.ctx, e.admin, bp.QuotaFollowup)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(fu.Description, "Head commit: `"+short(lineageSHA2)+"`") || strings.Contains(fu.Description, short(lineageSHA3)) {
+		t.Fatalf("follow-up = %q, want it to name the skipped head %s and not the moved one %s", fu.Description, short(lineageSHA2), short(lineageSHA3))
 	}
 	if !strings.Contains(fu.Description, "wp-1-first") || fu.Hold == nil || fu.Hold.Until == nil || !fu.Hold.Until.Equal(fiveReset) {
 		t.Fatalf("follow-up = %q hold %+v, want branch wp-1-first held until %v", fu.Description, fu.Hold, fiveReset)
