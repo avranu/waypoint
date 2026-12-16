@@ -341,4 +341,16 @@ printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id
 	if strings.TrimSpace(string(gotEnv)) != "disable=1 ttl= sub=" {
 		t.Errorf("combine env = %q, want disable=1 ttl= sub=", string(gotEnv))
 	}
+
+	// Non-Claude CLIs: opencode denies all tools via OPENCODE_PERMISSION on
+	// NoTools jobs while keeping checkout reads open on normal read jobs.
+	ocProc := &runnerProc{ocFormatKnown: true, ocFormat: true}
+	ocNT := ocProc.opencodeDriver(context.Background(), agentJob{CLI: "opencode", ReadOnly: true, Permission: "read", NoTools: true}, "reply", "/bin/opencode", work)
+	if !strings.Contains(ocNT.env["OPENCODE_PERMISSION"], `"*":"deny"`) {
+		t.Errorf("opencode NoTools OPENCODE_PERMISSION = %q, want * deny", ocNT.env["OPENCODE_PERMISSION"])
+	}
+	ocRead := ocProc.opencodeDriver(context.Background(), agentJob{CLI: "opencode", ReadOnly: true, Permission: "read"}, "review", "/bin/opencode", work)
+	if strings.Contains(ocRead.env["OPENCODE_PERMISSION"], `"*":"deny"`) {
+		t.Errorf("opencode normal read OPENCODE_PERMISSION = %q, should not deny all tools", ocRead.env["OPENCODE_PERMISSION"])
+	}
 }

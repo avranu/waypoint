@@ -59,6 +59,23 @@ func runnerScopeOf(ctx context.Context) *runnerScope {
 	return sc
 }
 
+type runnerNoToolsKey struct{}
+
+// withRunnerNoTools marks a runner-backed chain call as a guaranteed
+// single-turn no-tools job (such as replyRun, whose system prompt states
+// "You have no tools"). Callers must opt in explicitly rather than inferring
+// from llmToolsOf(ctx) == nil so fallback/error paths in tool-capable callers
+// (like held checks or stage arbiters) never silently lose checkout tools, and
+// multi-turn tool-using PR reviews keep Read/Grep/Glob + 5m caching (WP-2488).
+func withRunnerNoTools(ctx context.Context) context.Context {
+	return context.WithValue(ctx, runnerNoToolsKey{}, true)
+}
+
+func runnerNoToolsOf(ctx context.Context) bool {
+	v, _ := ctx.Value(runnerNoToolsKey{}).(bool)
+	return v
+}
+
 // withRunnerFallback clones ctx's runnerScope for automatic failover to owner's
 // confined runner, using a distinct stepKey namespace so fallback jobs never
 // collide with explicit runner entries in the same run (WP-2137).
@@ -400,7 +417,7 @@ func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prom
 		return fail("unavailable", oldRunnerWhy(online, jobNeeds{cli: cm.CLI}), nil)
 	}
 	call := max(perCall, runnerCallMin)
-	in := AgentJob{CLI: cm.CLI, Model: cm.Model, Prompt: strings.TrimSpace(system + "\n\n" + prompt), Repo: sc.repo, Base: sc.base, ReadOnly: true, Permission: AgentRead, NoTools: llmToolsOf(ctx) == nil}
+	in := AgentJob{CLI: cm.CLI, Model: cm.Model, Prompt: strings.TrimSpace(system + "\n\n" + prompt), Repo: sc.repo, Base: sc.base, ReadOnly: true, Permission: AgentRead, NoTools: runnerNoToolsOf(ctx)}
 	if schema != nil {
 		b, _ := json.Marshal(schema)
 		in.JSONSchema = string(b)

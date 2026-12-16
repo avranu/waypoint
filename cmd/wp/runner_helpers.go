@@ -1948,11 +1948,12 @@ func (e *helperEnv) runHelperModel(parent context.Context, model, prompt, schema
 	e.logWarning(warn)
 	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
-	drv, err := claudeDriver(agentJob{CLI: "claude", Model: model, Effort: helperEffortFor(model), ReadOnly: true, Permission: "read", NoTools: noTools, JSONSchema: schema}, prompt, e.work)
+	job := agentJob{CLI: "claude", Model: model, Effort: helperEffortFor(model), ReadOnly: true, Permission: "read", NoTools: noTools, JSONSchema: schema}
+	drv, err := claudeDriver(job, prompt, e.work)
 	if err != nil {
 		return helperCallResult{}, err
 	}
-	if !noTools && e.p != nil && e.p.claudeExcludeDynamic() {
+	if e.p != nil && e.p.claudeExcludeDynamicFor(job) {
 		drv.args = append(drv.args, "--exclude-dynamic-system-prompt-sections")
 	}
 	drv.env[runnerReadJobEnv] = "1"

@@ -32,7 +32,7 @@ func (p *runnerProc) buildDriver(ctx context.Context, in agentJob, path, work st
 		if err != nil {
 			return nil, err
 		}
-		if in.perm() == "read" && !in.NoTools && p.claudeExcludeDynamic() {
+		if p.claudeExcludeDynamicFor(in) {
 			d.args = append(d.args, "--exclude-dynamic-system-prompt-sections")
 		}
 		return d, nil
@@ -715,6 +715,14 @@ func (p *runnerProc) claudeExcludeDynamic() bool {
 	return c != nil && c.excludeDynamic
 }
 
+// claudeExcludeDynamicFor reports whether in should pass
+// --exclude-dynamic-system-prompt-sections: only tool-using read-only jobs
+// that use 5m prompt caching benefit from it (NoTools jobs disable caching,
+// WP-2488).
+func (p *runnerProc) claudeExcludeDynamicFor(in agentJob) bool {
+	return in.perm() == "read" && !in.NoTools && p.claudeExcludeDynamic()
+}
+
 type claudeEvent struct {
 	Type      string `json:"type"`
 	Subtype   string `json:"subtype"`
@@ -1044,7 +1052,11 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	d := &cliDriver{args: args, stdin: prompt, keepKeys: true}
 	switch in.perm() {
 	case "read":
-		d.env = map[string]string{"OPENCODE_PERMISSION": `{"external_directory":"deny","edit":"deny","bash":"deny","webfetch":"deny"}`}
+		if in.NoTools {
+			d.env = map[string]string{"OPENCODE_PERMISSION": `{"*":"deny","external_directory":"deny","edit":"deny","bash":"deny","webfetch":"deny"}`}
+		} else {
+			d.env = map[string]string{"OPENCODE_PERMISSION": `{"external_directory":"deny","edit":"deny","bash":"deny","webfetch":"deny"}`}
+		}
 	case "edit":
 		d.env = map[string]string{"OPENCODE_PERMISSION": `{"edit":"allow","bash":"deny","webfetch":"deny"}`}
 	case "edit_run":

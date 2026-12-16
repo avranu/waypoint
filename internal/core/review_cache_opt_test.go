@@ -340,12 +340,73 @@ func TestNumberedFileLargeHunkKeepsSurroundingEdgesNotInterior(t *testing.T) {
 	if !adjCut || !strings.Contains(adjPart, "305| line_305_") || !strings.Contains(adjPart, "311| line_311_") || strings.Contains(adjPart, "200| line_200_") {
 		t.Errorf("adjacent large+small hunks unexpected output (cut=%v):\n%s", adjCut, adjPart)
 	}
+
+	// Exact threshold: n == 2*contextWindow (80) stays contiguous; n == 81 splits into edges.
+	atThreshDiff := fmt.Sprintf("@@ -201,5 +201,%d @@ func AtThresh()\n", 2*contextWindow)
+	atPart, atCut := numberedFile(text, atThreshDiff, 12000)
+	if !atCut || !strings.Contains(atPart, "240| line_240_") {
+		t.Errorf("hunk at threshold (n=%d) should stay contiguous (cut=%v):\n%s", 2*contextWindow, atCut, atPart)
+	}
+	overThreshDiff := fmt.Sprintf("@@ -201,5 +201,%d @@ func OverThresh()\n", 2*contextWindow+1)
+	overPart, overCut := numberedFile(text, overThreshDiff, 12000)
+	if !overCut || !strings.Contains(overPart, "170| line_170_") || !strings.Contains(overPart, "300| line_300_") || strings.Contains(overPart, "240| line_240_") {
+		t.Errorf("hunk over threshold (n=%d) should omit interior and keep edges (cut=%v):\n%s", 2*contextWindow+1, overCut, overPart)
+	}
+
+	// Large hunk starting at line 1 (hunkStart == 0): keeps trailing context only.
+	bofDiff := "@@ -1,5 +1,200 @@ func Top()\n"
+	bofPart, bofCut := numberedFile(text, bofDiff, 8000)
+	if !bofCut || !strings.Contains(bofPart, "220| line_220_") || strings.Contains(bofPart, "100| line_100_") {
+		t.Errorf("BOF large hunk unexpected output (cut=%v):\n%s", bofCut, bofPart)
+	}
+
+	// allLinesInDiff treats empty/newline-only text as covered.
+	if !allLinesInDiff(fileDiff{}, "\n\n") {
+		t.Errorf("allLinesInDiff returned false for newline-only text")
+	}
+}
+
+// WP-2488: when chunkDiff cuts a file's diff at reviewMaxChunk (60k chars),
+// filesSection still skips new files under the default 32k budget (where
+// numberedFile would only repeat the uncut prefix), but preserves lines past
+// the 60k cut when a larger budget (> reviewMaxChunk) is available.
+func TestFilesSectionCutChunkBehavior(t *testing.T) {
+	var body, diff strings.Builder
+	diff.WriteString("diff --git a/big_new_test.go b/big_new_test.go\nnew file mode 100644\n--- /dev/null\n+++ b/big_new_test.go\n@@ -0,0 +1,1600 @@\n")
+	for i := 1; i <= 1600; i++ {
+		line := fmt.Sprintf("func TestBig%04d() { _ = %q }", i, strings.Repeat("z", 35))
+		body.WriteString(line + "\n")
+		diff.WriteString("+" + line + "\n")
+	}
+	files := splitDiff(diff.String())
+	chunks, _ := chunkDiff(files)
+	if len(chunks) != 1 || !chunks[0].cut || !chunks[0].files[0].diffCut {
+		t.Fatalf("expected 1 cut chunk with diffCut=true, got %d cut=%v", len(chunks), chunks[0].cut)
+	}
+	head := func(path string) string {
+		if path == "big_new_test.go" {
+			return body.String()
+		}
+		return ""
+	}
+
+	// Default 32k budget (<= reviewMaxChunk): skips big_new_test.go to avoid 32 KB pure duplication.
+	if got := filesSection(chunks[0], head, defaultContextBudget); got != "" {
+		t.Errorf("default budget should skip cut new file (len=%d), want empty", len(got))
+	}
+
+	// Large budget (> reviewMaxChunk): preserves lines past the 60k diff cut.
+	gotLarge := filesSection(chunks[0], head, 200_000)
+	if !strings.Contains(gotLarge, "=== big_new_test.go") || !strings.Contains(gotLarge, "1599| func TestBig1599()") {
+		t.Errorf("large budget dropped lines past 60k diff cut (len=%d)", len(gotLarge))
+	}
 }
 
 // WP-2488: NoTools is rejected on non-read-only runner jobs, accepted on
-// read-only jobs, and runnerAttempt sets NoTools=true when the caller attaches
-// no LLM tools (e.g. replyRun) while keeping NoTools=false when tools are
-// configured (e.g. reviewPR / verifyNewIn / verifyFindings).
+// read-only jobs, and runnerAttempt sets NoTools=true only when explicitly
+// opted in via withRunnerNoTools (e.g. replyRun, including through
+// withRunnerFallback), never silently stripping tools when llmToolsOf(ctx) is
+// nil on tool-capable fallback paths (such as held checks or stage arbiters).
 func TestRunnerJobNoToolsValidationAndPropagation(t *testing.T) {
 	ae, ctx := runnerChainEnv(t)
 
@@ -356,16 +417,30 @@ func TestRunnerJobNoToolsValidationAndPropagation(t *testing.T) {
 		}
 	}
 
-	// Without withLLMTools (replyRun path): runnerAttempt enqueues NoTools=true.
-	doneNoTools := ae.startChain(ctx, []ChainModel{{CLI: "claude", Model: "sonnet"}})
+	// Explicit withRunnerNoTools (replyRun path), preserved through withRunnerFallback.
+	ntCtx := withRunnerFallback(withRunnerNoTools(ctx), ae.admin.User.ID)
+	doneNoTools := ae.startChain(ntCtx, []ChainModel{{CLI: "claude", Model: "sonnet"}})
 	claimNT := ae.takeSoon()
 	inNT := agentJobOf(t, claimNT)
 	if !inNT.NoTools || !inNT.ReadOnly {
-		t.Errorf("tool-less runnerAttempt job = NoTools:%v ReadOnly:%v, want true/true", inNT.NoTools, inNT.ReadOnly)
+		t.Errorf("explicit NoTools runnerAttempt job = NoTools:%v ReadOnly:%v, want true/true", inNT.NoTools, inNT.ReadOnly)
 	}
 	ae.finish(claimNT.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, "")
 	if r := ae.result(doneNoTools); r.err != nil {
-		t.Fatalf("tool-less chain err = %v", r.err)
+		t.Fatalf("explicit NoTools chain err = %v", r.err)
+	}
+
+	// Plain ctx without withRunnerNoTools and without withLLMTools (held-check /
+	// stage-arbiter nil-tools fallback): must keep checkout tools (NoTools=false).
+	donePlain := ae.startChain(ctx, []ChainModel{{CLI: "claude", Model: "sonnet"}})
+	claimP := ae.takeSoon()
+	inP := agentJobOf(t, claimP)
+	if inP.NoTools || !inP.ReadOnly {
+		t.Errorf("plain runnerAttempt job = NoTools:%v ReadOnly:%v, want false/true", inP.NoTools, inP.ReadOnly)
+	}
+	ae.finish(claimP.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, "")
+	if r := ae.result(donePlain); r.err != nil {
+		t.Fatalf("plain chain err = %v", r.err)
 	}
 
 	// With withLLMTools (reviewPR / verify path): runnerAttempt keeps NoTools=false.

@@ -59,7 +59,7 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 	if cur, err := s.prByID(ctx, s.db.R, pr.ID); err == nil && cur.HeadSHA != "" && fp.HeadSHA != cur.HeadSHA {
 		return res, &errSkip{"a newer push (" + short(fp.HeadSHA) + ") hasn't been recorded yet"}
 	}
-	ctx = s.botRunnerScope(ctx, r, f, fp)
+	ctx = withRunnerNoTools(s.botRunnerScope(ctx, r, f, fp))
 	sr, err := s.syncFindings(ctx, f, pr, false)
 	if err != nil {
 		return res, err
