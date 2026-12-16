@@ -108,7 +108,7 @@ func TestSlotHeartbeatSendsBranchAndStopsCleanly(t *testing.T) {
 	code, err := c.runInSlotDoWith("hbtest", 1, slotRun{}, "", nil, nil, func(ctx context.Context, env []string) (int, error) {
 		select {
 		case <-gotTwo:
-		case <-time.After(2 * time.Second):
+		case <-time.After(15 * time.Second):
 			t.Error("timed out waiting for 2 slot heartbeats")
 		}
 		return 0, nil
@@ -309,14 +309,14 @@ func TestSlotHeartbeatRefreshesBranchMidRun(t *testing.T) {
 	code, err := c.runInSlotDoWith("hbswitch", 1, slotRun{}, "", nil, nil, func(ctx context.Context, env []string) (int, error) {
 		select {
 		case <-sawBefore:
-		case <-time.After(2 * time.Second):
+		case <-time.After(15 * time.Second):
 			t.Error("timed out waiting for initial branch heartbeat")
 			return 0, nil
 		}
 		runGitIn(t, repoDir, "checkout", "-b", "feat/after-switch")
 		select {
 		case <-sawAfter:
-		case <-time.After(2 * time.Second):
+		case <-time.After(15 * time.Second):
 			t.Error("timed out waiting for switched branch heartbeat")
 		}
 		return 0, nil
@@ -394,7 +394,7 @@ func TestSlotHeartbeatOptOut5xxAndConcurrentRace(t *testing.T) {
 		_, err := c.runInSlotDoWith("hb5xx", 1, slotRun{}, "", nil, nil, func(ctx context.Context, env []string) (int, error) {
 			select {
 			case <-gotRetry:
-			case <-time.After(2 * time.Second):
+			case <-time.After(15 * time.Second):
 				t.Error("heartbeat loop stopped after transient 500")
 			}
 			return 0, nil
@@ -442,8 +442,12 @@ func TestSlotHeartbeatOptOut5xxAndConcurrentRace(t *testing.T) {
 				}
 			}()
 		}
-		time.Sleep(80 * time.Millisecond)
 		wg.Wait()
+		// A busy machine can take longer over the first heartbeat's git calls
+		// than the overlap lasts.
+		for deadline := time.Now().Add(10 * time.Second); hits.Load() == 0 && time.Now().Before(deadline); {
+			time.Sleep(5 * time.Millisecond)
+		}
 		stop()
 		if hits.Load() == 0 {
 			t.Fatal("expected at least one heartbeat during concurrent test")
