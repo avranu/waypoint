@@ -112,7 +112,7 @@ async function run(width, scheme, key, full) {
   const chain = dlg.getByTestId("agent-chain").first();
   await chain.waitFor();
   ok(
-    (await chain.getByLabel("Model 1").inputValue()) === "opencode/muse-spark-1.3-contributor-free",
+    (await chain.getByLabel("Model 1").inputValue()) === "openllms/free",
     `${tag} the agent step names its CLI and model`,
   );
   const note = dlg.getByTestId("runner-note");
@@ -136,8 +136,8 @@ async function run(width, scheme, key, full) {
   await test.getByRole("button", { name: "Run the test" }).click();
   await test.getByText("Would run").first().waitFor();
   ok(
-    (await test.getByText(/Would run .*muse-spark/i).count()) > 0,
-    `${tag} the test says the agent step would run Muse Spark`,
+    (await test.getByText(/Would run .*openllms\/free/i).count()) > 0,
+    `${tag} the test says the agent step would run OpenLLMs' free model`,
   );
   await shot("weekly-test");
   await test.getByRole("button", { name: "Close" }).first().click();
