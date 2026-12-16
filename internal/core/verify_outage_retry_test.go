@@ -360,5 +360,12 @@ func TestOutageRetryThatCannotStartStaysTheSameOutage(t *testing.T) {
 		if b := be.babysit(); b.State != BabysitNeedsPerson || b.told != told {
 			t.Fatalf("babysit = %s told %q, want needs_person still told %q", b.State, b.told, told)
 		}
+		// The failed start keeps the schedule: the next retry is another 6h
+		// on, not 30m (audit 4799.1).
+		failedAt := at.Add(6 * time.Hour)
+		plan, ok := be.s.verifyRetryPlanFor(be.ctx, be.pr(7))
+		if !ok || plan.notBeforeMS != failedAt.Add(6*time.Hour).UnixMilli() {
+			t.Fatalf("next retry at %v (ok %v), want %v", time.UnixMilli(plan.notBeforeMS).UTC(), ok, failedAt.Add(6*time.Hour).UTC())
+		}
 	})
 }

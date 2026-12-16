@@ -1666,7 +1666,14 @@ func (s *Service) readVerifyRetryPlan(ctx context.Context, pr *PullRequest) (p v
 	}
 	p.notBeforeMS = finishedAt + wait.Milliseconds()
 	if fail.count > 0 {
-		p.notBeforeMS = max(p.notBeforeMS, fail.lastAt+verifyOutageWait(fail.count-1).Milliseconds())
+		// A retry that couldn't start waits as long as the outage's schedule
+		// does at this point (never less: a failed start doesn't restart the
+		// backoff), growing with each further failed start.
+		failWait := verifyOutageWait(outages + fail.count - 1)
+		if p.limited {
+			failWait = verifyLimitedRetryAfter
+		}
+		p.notBeforeMS = max(p.notBeforeMS, fail.lastAt+failWait.Milliseconds())
 	}
 	return p, true, nil
 }
