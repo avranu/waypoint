@@ -2184,8 +2184,8 @@ const runnerSilentError = "the runner that took it went silent and never reporte
 const runnerUntakenError = "no runner took it within a day"
 
 // auditHeldError is the error of an attempt whose job expired while Claude
-// quota held it back from every runner.
-const auditHeldError = "Claude quota held it back until it expired"
+// quota held it back from every runner, or couldn't be read (expiredInHold).
+const auditHeldError = "it expired while Claude quota held it back or couldn't be read"
 
 // jobWhy is a failed job's reason in a line.
 func jobWhy(j *stepJob) string {
@@ -2423,7 +2423,8 @@ func (s *Service) CheckAudits(ctx context.Context) {
 }
 
 // passQueuedAudit moves an audit on to its chain's next model when no runner
-// took the job of its current one in auditRunnerWait. The chain's last model
+// took the job of its current one in auditRunnerWait, for want of a runner or
+// because Claude quota held it. The chain's last model
 // keeps waiting, as does the gateway's job, which a runner only relays.
 func (s *Service) passQueuedAudit(ctx context.Context, id, jobID int64) {
 	unlock := s.auditLocks.lock(id)
@@ -2432,8 +2433,11 @@ func (s *Service) passQueuedAudit(ctx context.Context, id, jobID int64) {
 		unlock()
 		return
 	}
-	a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(a.chain[a.Slot]), Job: jobID, Round: a.Retries, Outcome: "unavailable",
-		Error: "no runner took it in " + ShortDuration(auditRunnerWait), At: s.nowMS()})
+	m, why := a.chain[a.Slot], "no runner took it in "+ShortDuration(auditRunnerWait)
+	if hold := s.jobQuotaHold(ctx, jobID, a.ownerID, JobAudit, auditSource, m.CLI); hold != nil {
+		why = "Claude quota held it back (" + excerpt(hold.Reason, 200) + ")"
+	}
+	a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Job: jobID, Round: a.Retries, Outcome: "unavailable", Error: why, At: s.nowMS()})
 	var taken bool
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		var state string

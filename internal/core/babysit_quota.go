@@ -293,17 +293,19 @@ func (c *claudeQuotaCache) held(ctx context.Context, kind, source, cli string, p
 	return r.hold != nil, r.err
 }
 
-// The errors of a queued job that expired while Claude quota held it
-// (expiredInHold). No runner is to blame, so neither says so.
+// The errors of a queued job that expired while Claude quota held it, or when
+// Waypoint couldn't read whether it did (expiredInHold). None blames a runner.
 const (
 	jobHeldUnwantedError = "Claude quota held this job back for a day, and nothing waits for it any more."
 	jobHeldTooLongError  = "Claude quota held this job back for 8 days."
+	jobHoldUnreadError   = "This job waited 8 days, and Waypoint can't read whether Claude quota holds it back."
 )
 
 // expiredInHold: a job that ended in state with error msg expired because of
-// a Claude quota hold, not for want of a runner.
+// a Claude quota hold, or one that couldn't be ruled out, and not for want of
+// a runner.
 func expiredInHold(state, msg string) bool {
-	return state == "expired" && (msg == jobHeldUnwantedError || msg == jobHeldTooLongError)
+	return state == "expired" && (msg == jobHeldUnwantedError || msg == jobHeldTooLongError || msg == jobHoldUnreadError)
 }
 
 // quotaHeldNoteEvery is how stale runner_jobs.quota_held_at may get while a
@@ -321,11 +323,15 @@ type sweptJob struct {
 // quota_held_at that Claude quota holds the job now, and returns why the job
 // expires, "" when it stays queued. Expiry can't be undone, so it goes by the
 // noted hold alone (queuedExpiry), and waits for a sweep that can read quota
-// when this one can't, up to runnerHeldFor: no hold lasts longer.
+// when this one can't, up to runnerHeldFor: no hold lasts longer. Past that the
+// job expires, but no runner is blamed for what may have been a hold.
 func (t *tx) sweepQueued(ctx context.Context, c *claudeQuotaCache, o sweptJob, now int64) (string, error) {
 	noted := o.quotaHeldAt
 	held, err := c.held(ctx, o.kind, o.source, o.cli, o.projectID)
-	if err != nil && now-o.createdAt <= runnerHeldFor.Milliseconds() {
+	if err != nil {
+		if now-o.createdAt > runnerHeldFor.Milliseconds() {
+			return jobHoldUnreadError, nil
+		}
 		return "", nil
 	}
 	if held {

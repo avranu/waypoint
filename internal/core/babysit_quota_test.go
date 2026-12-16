@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -1061,26 +1062,70 @@ func TestQuotaHeldJobExpiry(t *testing.T) {
 	}
 
 	// What an expired hold is told as: the quota's doing, not a runner's.
-	t.Run("the audit's attempt names the hold", func(t *testing.T) {
-		t.Parallel()
-		se, auditID, _ := heldAudit(t, t0, t0.Add(30*day))
-		se.setClock(t0.Add(8*day + time.Minute))
-		se.s.CheckRunners(se.ctx)
-		se.s.Wait()
-		a, err := se.s.auditRow(se.ctx, auditID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(a.Attempts) == 0 || a.Attempts[0].Outcome != "unavailable" || a.Attempts[0].Error != auditHeldError {
-			t.Fatalf("attempts = %+v, want the first unavailable: %s", a.Attempts, auditHeldError)
-		}
-	})
+	for _, unread := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the audit's attempt names the hold, unreadable %t", unread), func(t *testing.T) {
+			t.Parallel()
+			se, auditID, _ := heldAudit(t, t0, t0.Add(30*day))
+			se.setClock(t0.Add(8*day + time.Minute))
+			if unread {
+				if _, err := se.s.db.W.Exec(`ALTER TABLE quota_guard_state RENAME TO quota_guard_state_away`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			se.s.CheckRunners(se.ctx)
+			se.s.Wait()
+			a, err := se.s.auditRow(se.ctx, auditID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(a.Attempts) == 0 || a.Attempts[0].Outcome != "unavailable" || a.Attempts[0].Error != auditHeldError {
+				t.Fatalf("attempts = %+v, want the first unavailable: %s", a.Attempts, auditHeldError)
+			}
+		})
+	}
+}
+
+// TestHeldAuditPassedOverNamesTheHold: an audit whose queued Claude job a hold
+// caught goes on to its next model after auditRunnerWait, and its attempt says
+// quota held the job, not that no runner took it (WP-2460, audit 4810.1).
+func TestHeldAuditPassedOverNamesTheHold(t *testing.T) {
+	t.Parallel()
+	se := newShipEnv(t, "github")
+	now := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	se.setClock(now)
+	yes := true
+	box := func(r *RunnerRegistration) {
+		r.Features = []string{FeatureAudit, FeatureConfine}
+		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}, {Name: "cursor", Version: "1.0", SignedIn: &yes}}
+	}
+	se.runner(se.admin, "box", box)
+	models := []string{"claude/sonnet", "cursor/gpt-5"}
+	if _, err := se.s.SetAuditModelSettings(se.ctx, se.admin, AuditModelSettingsInput{Models: &models}); err != nil {
+		t.Fatal(err)
+	}
+	au, err := se.s.RequestAudit(se.ctx, se.admin, AuditInput{Project: se.p.Key, Repo: "me/app", Target: "branch", Ref: "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	seedGuardHold(t, se.s, se.admin.User.ID, now, now.Add(24*time.Hour), "burst hold")
+	se.setClock(now.Add(auditRunnerWait + time.Minute))
+	se.s.CheckAudits(se.ctx)
+	se.s.Wait()
+	a, err := se.s.auditRow(se.ctx, au.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.Attempts) == 0 || a.Attempts[0].Outcome != "unavailable" || !strings.Contains(a.Attempts[0].Error, "Claude quota held it back") {
+		t.Fatalf("attempts = %+v, want the first passed over for the quota hold", a.Attempts)
+	}
 }
 
 // TestQuotaReadFaultNeverExpiresAJob: expiry is final, so a sweep that can't
 // read Claude quota leaves a job past its day for one that can, whatever was
-// last noted of its hold (WP-2460, audit 4789.1). A job quota can't hold, and
-// one past the longest hold, expire all the same.
+// last noted of its hold (WP-2460, audit 4789.1). A job quota can't hold
+// expires all the same, and so does one past the longest hold, which isn't
+// told as a runner's fault (audit 4810.1).
 func TestQuotaReadFaultNeverExpiresAJob(t *testing.T) {
 	t0 := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
 	const day = 24 * time.Hour
@@ -1094,8 +1139,9 @@ func TestQuotaReadFaultNeverExpiresAJob(t *testing.T) {
 	}{
 		{name: "hold never noted", at: 25 * time.Hour, state: "queued", next: "queued"},
 		{name: "hold noted over a day ago", noted: true, at: 30 * time.Hour, state: "queued", next: "queued"},
-		{name: "past the longest hold", at: 8*day + time.Minute, state: "expired", next: "expired"},
-		{name: "not a Claude job", other: true, at: 25 * time.Hour, state: "expired", next: "expired"},
+		{name: "past the longest hold", at: 8*day + time.Minute, state: "expired " + jobHoldUnreadError, next: "expired"},
+		{name: "past the longest hold, noted over a day ago", noted: true, at: 8*day + time.Minute, state: "expired " + jobHoldUnreadError, next: "expired"},
+		{name: "not a Claude job", other: true, at: 25 * time.Hour, state: "expired " + jobUntakenError, next: "expired"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -1161,9 +1207,16 @@ func TestClaimFailsOpenOnAQuotaReadFault(t *testing.T) {
 // TestHeldRoundExpiryRestsTheBabysit: a round whose job expired under a Claude
 // quota hold is taken back, not counted and not a runner fault: no backoff and
 // no notice to the admins. The babysit rests for quota, nothing queued, and
-// goes again when the hold clears (WP-2460, audit 4789.2).
+// goes again when the hold clears (WP-2460, audit 4789.2). So is one that
+// expired at a sweep that couldn't read quota (audit 4810.1).
 func TestHeldRoundExpiryRestsTheBabysit(t *testing.T) {
 	t.Parallel()
+	t.Run("hold read", func(t *testing.T) { t.Parallel(); heldRoundExpiry(t, false) })
+	t.Run("hold unreadable", func(t *testing.T) { t.Parallel(); heldRoundExpiry(t, true) })
+}
+
+func heldRoundExpiry(t *testing.T, unread bool) {
+	t.Helper()
 	const day = 24 * time.Hour
 	be := newBabysitEnv(t)
 	now := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
@@ -1178,12 +1231,25 @@ func TestHeldRoundExpiryRestsTheBabysit(t *testing.T) {
 	now = be.clockNow() // the job was queued by then
 	seedGuardHold(t, be.s, be.admin.User.ID, now, now.Add(9*day), "burst hold")
 	be.setClock(now.Add(8*day + time.Minute))
+	want := jobHeldTooLongError
+	if unread {
+		// The sweep can't read quota; the babysit's next step can.
+		want = jobHoldUnreadError
+		if _, err := be.s.db.W.Exec(`ALTER TABLE quota_guard_state RENAME TO quota_guard_state_away`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	be.s.CheckRunners(be.ctx)
+	if unread {
+		if _, err := be.s.db.W.Exec(`ALTER TABLE quota_guard_state_away RENAME TO quota_guard_state`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	be.s.Wait()
 	be.step()
 
-	if j, err := be.s.GetRunnerJob(be.ctx, be.admin, be.jobs()[0], -1); err != nil || j.Error != jobHeldTooLongError {
-		t.Fatalf("job = %+v, %v; want it expired by the hold", j, err)
+	if j, err := be.s.GetRunnerJob(be.ctx, be.admin, be.jobs()[0], -1); err != nil || j.Error != want {
+		t.Fatalf("job = %+v, %v; want it expired: %s", j, err, want)
 	}
 	b := be.babysit()
 	if b.State != BabysitResting || !isBabysitQuotaWait(b.Wait) {
