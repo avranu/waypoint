@@ -10,7 +10,7 @@ import (
 // wait when fault_tries was set, else a Claude Code limit (audit #4772.1).
 func TestBabysitCLILimitsMigration(t *testing.T) {
 	ctx := context.Background()
-	const name = "0299_babysit_cli_limits.sql"
+	const name = "0315_babysit_cli_limits.sql"
 	w, body := migrateBefore(ctx, t, name)
 	for _, q := range []string{
 		`INSERT INTO users(id, username, email, created_at, updated_at) VALUES (1, 'robin', 'r@example.com', 0, 0)`,
