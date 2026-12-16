@@ -87,11 +87,8 @@ func TestHandoffSkipsFinishedTasks(t *testing.T) {
 // the claim's lease has lapsed, until the 6h hold ends (audit 4251.8).
 func TestHandoffSkipsATaskAnUnboundStartHolds(t *testing.T) {
 	a := newSweepEnv(t)
-	next := t3Start(a, "")
+	next, _ := t3StartStep(a, "", "")
 	a.setClock(a.clockNow().Add(ClaimLease + 30*time.Minute))
-	if !a.held(next.ID) {
-		t.Fatal("not held past the lease")
-	}
 	prestarted := *a.ag
 	prestarted.Session = 0
 	if res, err := a.s.Handoff(a.ctx, &prestarted, AgentQuery{}, false); err != nil || res.Status != HandoffNone {

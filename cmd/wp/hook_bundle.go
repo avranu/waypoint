@@ -25,6 +25,25 @@ const (
 	bundleMinRoom        = 200
 )
 
+// hookContextRoom returns the remaining mid-turn room for server bundle/wait
+// replies given existingLen bytes already queued for the same hook reply.
+func hookContextRoom(existingLen int) int {
+	room := maxSessionContext - bundleContextReserve - existingLen
+	if existingLen > 0 {
+		room -= 2
+	}
+	return room
+}
+
+// hookContextTotal returns the byte length of adding addLen bytes onto
+// existingLen bytes joined by "\n\n".
+func hookContextTotal(existingLen, addLen int) int {
+	if existingLen <= 0 {
+		return addLen
+	}
+	return existingLen + 2 + addLen
+}
+
 // Variables so tests can control bundle polling cadence, retry backoff, and timeouts.
 var (
 	bundleNow         = time.Now
@@ -349,10 +368,7 @@ func evalHookBundle(c *cli, in hookEventInput, existingLen int) (string, func())
 	if in.HookEventName == harness.EventPostToolUse && in.ToolName == harness.ToolBash && waitStarts(in.ToolInput, in.ToolResponse) {
 		return "", nil
 	}
-	room := maxSessionContext - bundleContextReserve - existingLen
-	if existingLen > 0 {
-		room -= 2
-	}
+	room := hookContextRoom(existingLen)
 	if room < bundleMinRoom {
 		return "", nil
 	}
@@ -387,11 +403,7 @@ func evalHookBundle(c *cli, in hookEventInput, existingLen int) (string, func())
 		c.clearBundleInFlight(in.SessionID)
 		return "", nil
 	}
-	total := len(txt)
-	if existingLen > 0 {
-		total += existingLen + 2
-	}
-	if total > maxSessionContext {
+	if hookContextTotal(existingLen, len(txt)) > maxSessionContext {
 		c.clearBundleInFlight(in.SessionID)
 		c.countDrop("bundle_oversize", eventName, 1)
 		return "", nil
@@ -445,11 +457,7 @@ func evalHookBundleOutstanding(c *cli, sid, eventName string, wasPending bool, e
 	}
 	// Nothing is acked that Claude Code would cut off: the reply plus the
 	// context already queued for this hook must fit its cap.
-	total := len(head) + len(lines)
-	if existingLen > 0 {
-		total += existingLen + 2
-	}
-	if total > maxSessionContext {
+	if hookContextTotal(existingLen, len(head)+len(lines)) > maxSessionContext {
 		c.clearBundleInFlight(sid)
 		c.countDrop("bundle_oversize", eventName, 1)
 		// Re-arm WantFindings so findings aren't permanently lost when an

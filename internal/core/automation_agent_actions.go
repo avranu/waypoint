@@ -198,12 +198,10 @@ func (s *Service) readStepJob(ctx context.Context, where string, args ...any) (*
 	var j stepJob
 	var exit sql.NullInt64
 	var result sql.NullString
-	var tail sql.NullString
 	var started sql.NullInt64
 	// #nosec G202 -- where is one of two fixed conditions; values are bound
-	err := s.db.R.QueryRowContext(ctx, `SELECT j.id, j.state, j.exit_code, j.result, j.error, j.created_at, j.started_at,
-		(SELECT CAST(substr(CAST(l.text AS BLOB), -`+fmt.Sprint(jobTailBytes)+`) AS TEXT) FROM runner_job_logs l WHERE l.job_id = j.id)
-		FROM runner_jobs j WHERE `+where, args...).Scan(&j.ID, &j.State, &exit, &result, &j.Error, &j.CreatedAt, &started, &tail)
+	err := s.db.R.QueryRowContext(ctx, `SELECT j.id, j.state, j.exit_code, j.result, j.error, j.created_at, j.started_at
+		FROM runner_jobs j WHERE `+where, args...).Scan(&j.ID, &j.State, &exit, &result, &j.Error, &j.CreatedAt, &started)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	} else if err != nil {
@@ -217,7 +215,11 @@ func (s *Service) readStepJob(ctx context.Context, where string, args ...any) (*
 	if result.Valid {
 		_ = json.Unmarshal([]byte(result.String), &j.Result)
 	}
-	j.Tail = strings.ToValidUTF8(tail.String, "")
+	tail, err := s.readRunnerJobLogTail(ctx, j.ID, jobTailBytes)
+	if err != nil {
+		return nil, err
+	}
+	j.Tail = strings.ToValidUTF8(tail, "")
 	if !utf8.ValidString(j.Tail) {
 		j.Tail = ""
 	}

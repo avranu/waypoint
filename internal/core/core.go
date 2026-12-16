@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/alignment"
+	"git.jmann.me/claude/waypoint/internal/core/decide"
 	"git.jmann.me/claude/waypoint/internal/core/email"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
@@ -64,6 +66,10 @@ type Config struct {
 	// Empty: they go without. MeaningToken, when set, is sent as a bearer
 	// token.
 	MeaningURL, MeaningToken string
+	// DecideURL is an optional free/local System One or /v1/decisions endpoint
+	// (WAYPOINT_DECIDE_URL) for Stage-1 behavioral alignment screening (WP-2277).
+	// DecideToken, when set, is sent as a bearer token (WAYPOINT_DECIDE_TOKEN).
+	DecideURL, DecideToken string
 }
 
 // emailService is the email domain's operations; Service embeds it, so their
@@ -76,11 +82,15 @@ type usersService = users.Service
 // pipelineService is the quality pipeline domain's operations, embedded the same way.
 type pipelineService = pipeline.Service
 
+// alignmentService is the behavioral alignment domain's operations, embedded the same way.
+type alignmentService = alignment.Service
+
 // Service is the domain API.
 type Service struct {
 	*emailService
 	*usersService
 	*pipelineService
+	*alignmentService
 
 	db       *db.DB
 	cfg      Config
@@ -89,11 +99,23 @@ type Service struct {
 	pushHTTP *http.Client
 	Hub      *Hub
 
-	k         *kernel.Kernel
-	mailer    *email.Mailer   // no access checks: automation sends through it
-	users     *users.Store    // no access checks: sign-in, and what other domains need
-	pipelines *pipeline.Store // no access checks: review rounds & efficacy sync
-	stages    *stages.Store   // no access checks: structured multi-stage workflows (WP-2076)
+	// threadLocks orders forge resolve/unresolve calls on a pull request's
+	// finding threads against the findings' state changes (lockThreads).
+	threadLocks keyedMutex
+
+	k              *kernel.Kernel
+	mailer         *email.Mailer    // no access checks: automation sends through it
+	users          *users.Store     // no access checks: sign-in, and what other domains need
+	pipelines      *pipeline.Store  // no access checks: review rounds & efficacy sync
+	stages         *stages.Store    // no access checks: structured multi-stage workflows (WP-2076)
+	alignmentStore *alignment.Store // no access checks: behavioral alignment engine & telemetry (WP-2277)
+
+	decideHTTP       *http.Client
+	decideOnce       sync.Once
+	decideLocal      decide.Decider
+	decideErr        error
+	alignmentSlots   chan struct{}
+	alignmentDrillMu sync.Mutex
 
 	afterTranscriptFile func()
 
@@ -106,9 +128,10 @@ type Service struct {
 	started time.Time
 	jobs    *jobLedger
 
-	feedbackBusy      atomic.Bool
-	watchSweep        bgCoalescer
-	babysitStaleSweep bgCoalescer
+	feedbackBusy         atomic.Bool
+	watchSweep           bgCoalescer
+	babysitStaleSweep    bgCoalescer
+	stageArbiterInFlight sync.Map
 
 	// syncMiss is the repos whose forge sync last answered 404, by repo id:
 	// the periodic sync waits longer after each one (repoMissBackoff). Kept in
@@ -127,6 +150,13 @@ type Service struct {
 	// repostNewsAfterID is the last session id repostQueuedNews checked; its
 	// next pass resumes after it (0: from the start).
 	repostNewsAfterID atomic.Int64
+	// expireRoundNewsAfterID is the last session_messages id the ended-round
+	// sweep in expireOrphanNews checked (0: from the start; WP-2361).
+	expireRoundNewsAfterID atomic.Int64
+	// shipClaimMu serializes shipNewsNowFor's queued-message read against
+	// enqueueSessionBatch's holder re-check + 'sending' claim so AwaitShipNews
+	// and push delivery never double-deliver the same message (WP-2361).
+	shipClaimMu sync.Mutex
 
 	rnd             func() float64
 	beta            func(a, b float64) float64
@@ -152,10 +182,12 @@ type Service struct {
 	enqueueJobFn func(ctx context.Context, s *Service, a *Actor, in RunnerJobInput) (*RunnerJob, error)
 	lookupJobFn  func(ctx context.Context, s *Service, id int64) (*RunnerJob, error)
 
-	baseUpdated     sync.Map
-	gatewayRefused  sync.Map
-	gatewayLimits   sync.Map
-	staleChecksRead sync.Map
+	baseUpdated             sync.Map
+	gatewayRefused          sync.Map
+	gatewayLimits           sync.Map
+	gatewayLimitsRefreshing atomic.Bool
+	gwHealth                gatewayHealth
+	staleChecksRead         sync.Map
 
 	footprintUnknown sync.Map
 
@@ -253,7 +285,8 @@ type Service struct {
 	stopWaits        stopWaits
 	shipWaits        shipWaits
 	babysitLocks     keyedLocks
-	babysitSweep     sweepMark // the babysit sweep that is running, if one is (CheckBabysits)
+	heldBeforeHook   func(ctx context.Context, pr *PullRequest, ref string, files []string) ([]heldFile, error) // tests: stands in for heldBefore's forge reads
+	babysitSweep     sweepMark                                                                                  // the babysit sweep that is running, if one is (CheckBabysits)
 	coverLooked      sync.Map
 	shipLocks        keyedLocks
 	branchLocks      namedLocks
@@ -345,8 +378,16 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	forgeEgress := cfg.Egress
 	forgeEgress.AllowLoopback = true
 	d.SetSlowHandler(func(ss db.SlowStatement) { s.log.Info(ss.String()) })
+	d.SetCheckpointHandler(func(ev db.CheckpointIssue) {
+		if ev.Err != nil {
+			s.log.Warn("sqlite: WAL checkpoint failed", "err", ev.Err)
+			return
+		}
+		s.log.Warn("sqlite: WAL checkpoint blocked by active reader", "busy", ev.Busy, "log_pages", ev.LogPages, "checkpointed", ev.Checkpointed)
+	})
 	s.Forges = &httpForgeClient{http: forgeEgress.client(forgeTimeout), patient: forgeEgress.client(forgePatientTimeout)}
 	s.LLM = &httpLLM{http: forgeEgress.streamClient(llmHeaderTimeout)}
+	s.initAlignment(forgeEgress)
 	if strings.TrimSpace(cfg.MeaningURL) != "" {
 		s.Meaning = meaning.NewHTTP(cfg.MeaningURL, cfg.MeaningToken, forgeEgress.client(meaning.Timeout), s.log, func() time.Time { return s.now() })
 	}

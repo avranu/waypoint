@@ -293,12 +293,15 @@ func BenchmarkStatementUnwrapped(b *testing.B) { benchmarkQuery(b, "0") }
 
 func TestSkipFrameKeepsTheCallerOfWrite(t *testing.T) {
 	for fn, want := range map[string]bool{
-		"git.jmann.me/claude/waypoint/internal/core.(*Service).write":       true,
-		"git.jmann.me/claude/waypoint/internal/core.(*Service).writeRows":   false,
-		"git.jmann.me/claude/waypoint/internal/core.(*Service).CreateIssue": false,
-		"database/sql.(*DB).BeginTx":                                        true,
-		"runtime.goexit":                                                    true,
-		"git.jmann.me/claude/waypoint/internal/db.(*timedConn).BeginTx":     true,
+		"git.jmann.me/claude/waypoint/internal/core.(*Service).write":           true,
+		"git.jmann.me/claude/waypoint/internal/core/kernel.(*Kernel).write":     true,
+		"git.jmann.me/claude/waypoint/internal/core/kernel.(*Kernel).Write":     true,
+		"git.jmann.me/claude/waypoint/internal/core/kernel.(*Kernel).WriteSkip": true,
+		"git.jmann.me/claude/waypoint/internal/core.(*Service).writeRows":       false,
+		"git.jmann.me/claude/waypoint/internal/core.(*Service).CreateIssue":     false,
+		"database/sql.(*DB).BeginTx":                                            true,
+		"runtime.goexit":                                                        true,
+		"git.jmann.me/claude/waypoint/internal/db.(*timedConn).BeginTx":         true,
 	} {
 		if got := skipFrame(fn); got != want {
 			t.Errorf("skipFrame(%q) = %v", fn, got)

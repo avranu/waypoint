@@ -84,9 +84,14 @@ func t3BranchName(ctx context.Context, root, key string) string {
 
 // parseT3ThreadStart extracts threadId and worktreePath from `t3 thread start --json` output.
 func parseT3ThreadStart(raw string) (threadID, worktreePath string) {
+	id, wt, _ := parseT3ThreadStartFull(raw)
+	return id, wt
+}
+
+func parseT3ThreadStartFull(raw string) (threadID, worktreePath, branch string) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return "", ""
+		return "", "", ""
 	}
 	// Find the JSON object in case stderr/warnings preceded it.
 	if i := strings.IndexByte(s, '{'); i >= 0 {
@@ -95,25 +100,46 @@ func parseT3ThreadStart(raw string) (threadID, worktreePath string) {
 	var flat struct {
 		ThreadID     string `json:"threadId"`
 		WorktreePath string `json:"worktreePath"`
+		Branch       string `json:"branch"`
 		Thread       *struct {
 			ThreadID     string `json:"threadId"`
 			WorktreePath string `json:"worktreePath"`
+			Branch       string `json:"branch"`
 		} `json:"thread"`
 	}
 	if json.Unmarshal([]byte(s), &flat) == nil {
 		if flat.Thread != nil {
-			return cmpStr(flat.Thread.ThreadID, flat.ThreadID), cmpStr(flat.Thread.WorktreePath, flat.WorktreePath)
+			return cmpStr(flat.Thread.ThreadID, flat.ThreadID), cmpStr(flat.Thread.WorktreePath, flat.WorktreePath), cmpStr(flat.Thread.Branch, flat.Branch)
 		}
-		return flat.ThreadID, flat.WorktreePath
+		return flat.ThreadID, flat.WorktreePath, flat.Branch
 	}
 	// Fallback: plain thread ID on last non-empty line.
 	lines := strings.Split(strings.TrimSpace(raw), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		if line := strings.TrimSpace(lines[i]); line != "" && !strings.ContainsAny(line, " \t") {
-			return line, ""
+			return line, "", ""
 		}
 	}
-	return "", ""
+	return "", "", ""
+}
+
+// t3WorktreeForBranch finds the checked-out worktree path for branch via git
+// when `t3 thread start --json` omitted worktreePath.
+func t3WorktreeForBranch(ctx context.Context, root, branch string) string {
+	if branch == "" {
+		return ""
+	}
+	wtOut, err := tidyGit(ctx, root, "worktree", "list", "--porcelain")
+	if err != nil {
+		return ""
+	}
+	wantRef := "refs/heads/" + branch
+	for _, w := range parseWorktrees(wtOut) {
+		if w.branch == wantRef || w.branch == branch {
+			return w.path
+		}
+	}
+	return ""
 }
 
 func isT3MissingProjectError(err error, out string) bool {
@@ -171,7 +197,9 @@ func (p *runnerProc) execAutopilotStartT3(ctx context.Context, run *jobRun, in a
 		return held("pre_task_blocked", "T3 starts the agent as soon as it makes the worktree, so the blocking post-worktree pre-task steps (%s) can't run first; pick a Claude Code model for this project (wp autopilot set --model claude) or make those steps non-blocking", strings.Join(gates, ", "))
 	}
 	preNotes := append([]string{}, preLaunch.Notes...)
-	if !p.stepWanted(ctx, in.Step, run.id) {
+	if wanted, err := p.stepWantedStrict(ctx, in.Step, run.id); err != nil {
+		return held("server_unreachable", "couldn't confirm with Waypoint that this step is still wanted, so no T3 thread was started: %v", err)
+	} else if !wanted {
 		say("the step no longer wants this job: nothing started")
 		return outcome{State: "done", Result: autopilotResult{Outcome: "unwanted"}}
 	}
@@ -189,18 +217,25 @@ func (p *runnerProc) execAutopilotStartT3(ctx context.Context, run *jobRun, in a
 
 	// Claim the task via prestart wp next so the prompt carries the full task
 	// brief and Waypoint holds the claim for the new session's agent identity.
+	// Fail closed: if claiming fails (e.g. another session already took it),
+	// never launch a duplicate T3 thread.
 	env := append(autopilotEnv(os.Environ(), "", in.Agent, p.c.server(), run.token), "WAYPOINT_PRESTART=1")
 	nctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	answer, nextErr := runWpNext(nctx, root, env, in.Key, "--assigned")
 	cancel()
 	if nextErr != nil {
 		w := "wp next " + in.Key + " failed: " + firstLine(strings.TrimSpace(answer)+" "+nextErr.Error())
-		base.Warning = strings.TrimSpace(base.Warning + " " + w)
-		say("%s", w)
+		return held("claim_failed", "couldn't claim %s before starting T3 thread: %s", in.Key, w)
 	}
-	prompt := promptWithPreTaskNotes(in, answer, nextErr, dedupeStrings(preNotes))
+	prompt := promptWithPreTaskNotes(in, answer, nil, dedupeStrings(preNotes))
 	if err := p.noteTyped(ctx, in.Step, run.id, "", prompt); err != nil {
 		return held("typed", "its prompt couldn't be recorded with Waypoint, so the T3 thread wasn't started: %v", err)
+	}
+	if wanted, err := p.stepWantedStrict(ctx, in.Step, run.id); err != nil {
+		return held("server_unreachable", "couldn't confirm with Waypoint before launching T3 thread: %v", err)
+	} else if !wanted {
+		say("the step no longer wants this job: nothing started")
+		return outcome{State: "done", Result: autopilotResult{Outcome: "unwanted"}}
 	}
 	title := strings.TrimSpace(in.Key + " " + truncRunes(in.Title, 80))
 	args := []string{
@@ -228,8 +263,12 @@ func (p *runnerProc) execAutopilotStartT3(ctx context.Context, run *jobRun, in a
 	if startErr != nil {
 		return failed("couldn't start T3 thread: %v", startErr)
 	}
-	threadID, wtPath := parseT3ThreadStart(out)
-	say("started T3 thread %s (%s) on branch %s from %s", cmpStr(threadID, "(unknown id)"), spec.Label, branch, worktreeBase)
+	threadID, wtPath, reportedBranch := parseT3ThreadStartFull(out)
+	actualBranch := cmpStr(reportedBranch, branch)
+	if wtPath == "" {
+		wtPath = t3WorktreeForBranch(ctx, root, actualBranch)
+	}
+	say("started T3 thread %s (%s) on branch %s from %s", cmpStr(threadID, "(unknown id)"), spec.Label, actualBranch, worktreeBase)
 	// T3 makes the worktree itself and the agent starts at once, so setup and
 	// the post_worktree pre-task steps (none of them blocking: those held the
 	// launch above) can only follow it here, alongside the agent.
@@ -258,7 +297,9 @@ func (p *runnerProc) execAutopilotStartT3(ctx context.Context, run *jobRun, in a
 		}
 	}
 	base.Outcome = "started"
-	base.Branch = branch
+	base.Branch = actualBranch
+	base.T3ThreadID = threadID
+	base.Worktree = wtPath
 	if threadID != "" {
 		base.Detail = fmt.Sprintf("%s · thread %s", spec.Label, truncRunes(threadID, 12))
 	} else {

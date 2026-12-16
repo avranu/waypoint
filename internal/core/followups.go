@@ -904,6 +904,10 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 			out = append(out, m)
 		}
 	}
+	if via != "prompt" {
+		_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET state = 'working', wait_reason = '', pending = '', finished_at = NULL, active_human_prompt_id = NULL WHERE id = ?`, x.ID)
+		return out, err
+	}
 	_, err := t.ExecContext(ctx, `UPDATE agent_sessions SET state = 'working', wait_reason = '', pending = '', finished_at = NULL WHERE id = ?`, x.ID)
 	return out, err
 }
@@ -1322,9 +1326,16 @@ func prTaskID(ctx context.Context, q queryer, pr int64) (task int64) {
 // that no next session took, is told to the person who asked, in the write
 // that drops it (no event: the notice is the news, delivered by dispatch).
 func (s *Service) expireOrphanNews(ctx context.Context) {
+	now := s.nowMS()
+	// Also expire stale queued news on non-Claude sessions that timed out
+	// without ever sending SessionEnd (e.g. hookless sessions; WP-2261, WP-2361).
+	// Claude sessions without SessionEnd can resume later (--resume) and keep
+	// their queued news.
 	rows, err := s.db.R.QueryContext(ctx, `SELECT m.id, m.step_key, m.session_id FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
-		WHERE m.state = 'queued' AND x.ended_at IS NOT NULL AND x.ended_at < ?
-		AND (m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'ci:%' OR m.step_key LIKE 'review:%' OR m.step_key LIKE 'shipped:%') LIMIT 100`, s.nowMS()-orphanMessageAge.Milliseconds())
+		WHERE m.state = 'queued'
+		AND ((x.ended_at IS NOT NULL AND x.ended_at < ?) OR (x.cli != '' AND x.cli != 'claude' AND x.ended_at IS NULL AND x.last_seen_at < ?))
+		AND (m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'ci:%' OR m.step_key LIKE 'review:%' OR m.step_key LIKE 'shipped:%') LIMIT 100`,
+		now-orphanMessageAge.Milliseconds(), now-sessionEndedAfter.Milliseconds())
 	if err != nil {
 		s.log.WarnContext(ctx, "orphan news to expire", "err", err)
 		return
@@ -1380,6 +1391,47 @@ func (s *Service) expireOrphanNews(ctx context.Context) {
 		}
 		if expired {
 			s.log.InfoContext(ctx, "session message expired with its ended session", "message", c.id, "key", c.key, "session", c.session, "after", orphanMessageAge.String())
+		}
+	}
+	// Cancel queued review:/check: messages whose review round has already
+	// ended, even on hookless sessions that never run takeMessages/postToSession
+	// (WP-2261, WP-2361). Cursor-paged by message id so >100 live rows never
+	// starve older or newer ended-round rows.
+	after := s.expireRoundNewsAfterID.Load()
+	rrows, rerr := s.db.R.QueryContext(ctx, `SELECT m.id, m.step_key, m.session_id FROM session_messages m
+		WHERE m.state = 'queued' AND m.passive = 0 AND m.id > ? AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%')
+		ORDER BY m.id ASC LIMIT 100`, after)
+	if rerr != nil {
+		s.log.WarnContext(ctx, "ended round news to expire", "err", rerr)
+		return
+	}
+	var roundList []cand
+	for rrows.Next() {
+		var c cand
+		if err := rrows.Scan(&c.id, &c.key, &c.session); err != nil {
+			_ = rrows.Close()
+			return
+		}
+		roundList = append(roundList, c)
+	}
+	_ = rrows.Close()
+	if rrows.Err() != nil {
+		return
+	}
+	if len(roundList) == 100 {
+		s.expireRoundNewsAfterID.Store(roundList[len(roundList)-1].id)
+	} else {
+		s.expireRoundNewsAfterID.Store(0)
+	}
+	for _, c := range roundList {
+		ended, err := roundNewsEnded(ctx, s.db.R, c.key)
+		if err != nil || !ended {
+			continue
+		}
+		if n, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, c.id); err != nil {
+			s.log.WarnContext(ctx, "expire ended round news", "message", c.id, "key", c.key, "err", err)
+		} else if n > 0 {
+			s.log.InfoContext(ctx, "session message expired: its review round ended", "message", c.id, "key", c.key, "session", c.session)
 		}
 	}
 }

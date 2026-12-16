@@ -35,3 +35,17 @@ func TestExcerpt(t *testing.T) {
 		t.Fatalf("%q", got)
 	}
 }
+
+func TestMarkdownFence(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"plain", "```"},
+		{"one ` two `` here", "```"},
+		{"```\nbreak out\n```", "````"},
+		{"a ````` run", "``````"},
+		{"ends with ``````", "```````"},
+	} {
+		if got := MarkdownFence(tc.in); got != tc.want {
+			t.Errorf("MarkdownFence(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

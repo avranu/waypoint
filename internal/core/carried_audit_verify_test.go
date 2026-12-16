@@ -226,11 +226,11 @@ func TestVerifyingFollowUpAuditAutoQueuesAndRetriesWhenAuditPRsOff(t *testing.T)
 	}
 	verifyID := be.auditID()
 
-	// Simulate the verifying audit hitting quota (AuditLimited), then advance
+	// Simulate the verifying audit failing (AuditFailed), then advance
 	// past verifyAuditRetryCooldown: CheckAudits must retry even with AuditPRs=false!
 	fin := be.clockNow()
 	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, verifyID))
-	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditLimited, fin.UnixMilli(), verifyID))
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditFailed, fin.UnixMilli(), verifyID))
 	be.setClock(fin.Add(verifyAuditRetryCooldown))
 	be.s.CheckAudits(be.ctx)
 	be.s.Wait()
@@ -300,6 +300,105 @@ func TestQueuedVerifyingAuditPastQueueWaitDoesNotParkInNeedsPerson(t *testing.T)
 	}
 }
 
+// uncheckedPostCheckPR opens a pull request unarmed at maxRoundChecks with
+// before_pr.unchecked_post_check set; Waypoint has queued a verifying
+// follow-up audit (verifyAuditID) on its post-fix head postFixSHA even with
+// AuditPRs off. lastCheckedSHA is the head the last check read.
+func uncheckedPostCheckPR(t *testing.T) (e *loopEnv, pull *PRDetail, verifyAuditID int64, lastCheckedSHA, postFixSHA string) {
+	t.Helper()
+	e = newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor doc issue")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 0"}); err != nil {
+		t.Fatal(err)
+	}
+	// Exhaust maxRoundChecks checks so the final check disputes and the next
+	// post-fix push hits maxRoundChecks and opens PR unarmed with
+	// before_pr.unchecked_post_check = true.
+	var lastCheckID int64
+	for i := 1; i <= maxRoundChecks; i++ {
+		sha := fmt.Sprintf("%07d%033d", i+1, i)
+		lastCheckedSHA = sha
+		e.g.tips = map[string]string{"wp-1-first": sha}
+		e.g.heads = map[string]string{"wp-1-first": sha}
+		e.setClock(e.clockNow().Add(2 * time.Second))
+		// Keep the test runner within the 90s online window across 25 fake-clock iterations.
+		e.exec(`UPDATE runners SET last_seen_at = ?`, e.s.nowMS())
+		res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+			in.HeadSHA = sha
+			in.HeadTime = e.clockNow().Unix()
+		})
+		if err != nil || !strings.Contains(res.Held, "checking") {
+			t.Fatalf("check %d ship = %+v, %v", i, res, err)
+		}
+		e.s.Wait()
+		chk := e.poll(e.admin, e.box, RunnerPoll{})
+		if chk.Job == nil {
+			t.Fatalf("expected check %d job", i)
+		}
+		e.finishAuditAtSHA(chk.Job, sha, "low", fmt.Sprintf("[%d.1] Still broken %d", sonnetID, i))
+		e.s.Wait()
+		if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE purpose = ? ORDER BY id DESC LIMIT 1`, AuditCheck).Scan(&lastCheckID); err != nil {
+			t.Fatal(err)
+		}
+		cf, err := e.s.GetAudit(e.ctx, e.admin, lastCheckID)
+		if err != nil || len(cf.Findings) != 1 {
+			t.Fatalf("check %d findings = %+v, %v", i, cf, err)
+		}
+		e.setClock(e.clockNow().Add(2 * time.Second))
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{cf.Findings[0].ID}, State: "fixed", Note: fmt.Sprintf("Fix %d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Push 6th post-fix commit and run wp ship: hits maxRoundChecks, opens PR
+	// unarmed with unchecked_post_check = true and carried audits.
+	postFixSHA = "9999999000000000000000000000000000000006"
+	e.exec(`INSERT OR IGNORE INTO project_members(project_id, user_id, role) VALUES (?, ?, 'owner')`, e.p.ID, e.admin.User.ID)
+	e.exec(`INSERT OR REPLACE INTO forge_people(forge_id, login, user_id)
+		SELECT id, ?, ? FROM forges LIMIT 1`, e.admin.User.Username, e.admin.User.ID)
+	e.g.createAuthor = e.admin.User.Username
+	e.g.tips = map[string]string{"wp-1-first": postFixSHA}
+	e.g.heads = map[string]string{"wp-1-first": postFixSHA}
+	e.g.afterCreate = func(fp ForgePR) error {
+		e.g.mu.Lock()
+		for _, p := range e.g.prs {
+			if p.Number == fp.Number {
+				p.HeadRepo = "acme/app"
+			}
+		}
+		e.g.mu.Unlock()
+		return nil
+	}
+	e.setClock(e.clockNow().Add(2 * time.Second))
+	res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = postFixSHA
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("ship at cap: %v", err)
+	}
+	if res.Pull == nil || res.UnarmedReason == "" {
+		t.Fatalf("expected PR opened unarmed at maxRoundChecks, got %+v", res)
+	}
+	e.s.Wait()
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || !bp.UncheckedPostCheck {
+		t.Fatalf("expected unchecked_post_check persisted, got %+v", bp)
+	}
+
+	// Even with AuditPRs=false, carryAudits must have automatically queued a
+	// verifying follow-up PR audit on postFixSHA!
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE pr_id = ? AND request_key = ?`,
+		res.Pull.ID, fmt.Sprintf(prAuditKey, res.Pull.ID, postFixSHA)).Scan(&verifyAuditID); err != nil {
+		t.Fatalf("expected verifying follow-up PR audit auto-queued on %s (AuditPRs=false): %v", postFixSHA, err)
+	}
+	return e, res.Pull, verifyAuditID, lastCheckedSHA, postFixSHA
+}
+
 // TestUncheckedPostCheckArmingRefusalLiftsAfterPassingPostFixAudit proves the
 // full lifecycle of before_pr.unchecked_post_check:
 //   - Before a post-fix verifying audit finishes, agent MergePR(WhenReady)
@@ -313,100 +412,10 @@ func TestQueuedVerifyingAuditPastQueueWaitDoesNotParkInNeedsPerson(t *testing.T)
 //     the arming block remains fail-closed even after a later PR audit.
 func TestUncheckedPostCheckArmingRefusalLiftsAfterPassingPostFixAudit(t *testing.T) {
 	t.Run("auto-queues verifying audit and lifts arming block once post-fix audit passes", func(t *testing.T) {
-		e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
-		r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor doc issue")
-		full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
-		if err != nil || len(full.Findings) != 1 {
-			t.Fatalf("sonnet audit = %+v, %v", full, err)
-		}
-		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 0"}); err != nil {
-			t.Fatal(err)
-		}
-		// Exhaust maxRoundChecks (5) checks so check #5 disputes and the 6th
-		// post-fix push hits maxRoundChecks and opens PR unarmed with
-		// before_pr.unchecked_post_check = true.
-		var lastCheckID int64
-		var lastCheckedSHA string
-		for i := 1; i <= maxRoundChecks; i++ {
-			sha := fmt.Sprintf("%07d%033d", i+1, i)
-			lastCheckedSHA = sha
-			e.g.tips = map[string]string{"wp-1-first": sha}
-			e.g.heads = map[string]string{"wp-1-first": sha}
-			e.setClock(e.clockNow().Add(2 * time.Second))
-			res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
-				in.HeadSHA = sha
-				in.HeadTime = e.clockNow().Unix()
-			})
-			if err != nil || !strings.Contains(res.Held, "checking") {
-				t.Fatalf("check %d ship = %+v, %v", i, res, err)
-			}
-			e.s.Wait()
-			chk := e.poll(e.admin, e.box, RunnerPoll{})
-			if chk.Job == nil {
-				t.Fatalf("expected check %d job", i)
-			}
-			e.finishAuditAtSHA(chk.Job, sha, "low", fmt.Sprintf("[%d.1] Still broken %d", sonnetID, i))
-			e.s.Wait()
-			if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE purpose = ? ORDER BY id DESC LIMIT 1`, AuditCheck).Scan(&lastCheckID); err != nil {
-				t.Fatal(err)
-			}
-			cf, err := e.s.GetAudit(e.ctx, e.admin, lastCheckID)
-			if err != nil || len(cf.Findings) != 1 {
-				t.Fatalf("check %d findings = %+v, %v", i, cf, err)
-			}
-			e.setClock(e.clockNow().Add(2 * time.Second))
-			if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{cf.Findings[0].ID}, State: "fixed", Note: fmt.Sprintf("Fix %d", i)}); err != nil {
-				t.Fatal(err)
-			}
-		}
-
-		// Push 6th post-fix commit and run wp ship: hits maxRoundChecks, opens PR
-		// unarmed with unchecked_post_check = true and carried audits.
-		postFixSHA := "9999999000000000000000000000000000000006"
-		e.exec(`INSERT OR IGNORE INTO project_members(project_id, user_id, role) VALUES (?, ?, 'owner')`, e.p.ID, e.admin.User.ID)
-		e.exec(`INSERT OR REPLACE INTO forge_people(forge_id, login, user_id)
-			SELECT id, ?, ? FROM forges LIMIT 1`, e.admin.User.Username, e.admin.User.ID)
-		e.g.createAuthor = e.admin.User.Username
-		e.g.tips = map[string]string{"wp-1-first": postFixSHA}
-		e.g.heads = map[string]string{"wp-1-first": postFixSHA}
-		e.g.afterCreate = func(fp ForgePR) error {
-			e.g.mu.Lock()
-			for _, p := range e.g.prs {
-				if p.Number == fp.Number {
-					p.HeadRepo = "acme/app"
-				}
-			}
-			e.g.mu.Unlock()
-			return nil
-		}
-		e.setClock(e.clockNow().Add(2 * time.Second))
-		res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
-			in.HeadSHA = postFixSHA
-			in.HeadTime = e.clockNow().Unix()
-		})
-		if err != nil {
-			t.Fatalf("ship at cap: %v", err)
-		}
-		if res.Pull == nil || res.UnarmedReason == "" {
-			t.Fatalf("expected PR opened unarmed at maxRoundChecks, got %+v", res)
-		}
-		e.s.Wait()
-		bp := roundBeforePR(e.ctx, e.s.db.R, r1)
-		if bp == nil || !bp.UncheckedPostCheck {
-			t.Fatalf("expected unchecked_post_check persisted, got %+v", bp)
-		}
-
-		// Even with AuditPRs=false, carryAudits must have automatically queued a
-		// verifying follow-up PR audit on postFixSHA!
-		var verifyAuditID int64
-		if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE pr_id = ? AND request_key = ?`,
-			res.Pull.ID, fmt.Sprintf(prAuditKey, res.Pull.ID, postFixSHA)).Scan(&verifyAuditID); err != nil {
-			t.Fatalf("expected verifying follow-up PR audit auto-queued on %s (AuditPRs=false): %v", postFixSHA, err)
-		}
-
+		e, pull, verifyAuditID, lastCheckedSHA, postFixSHA := uncheckedPostCheckPR(t)
 		// While the verifying audit is still queued/running, agent MergePR(WhenReady)
 		// MUST fail closed (ByHand=true, Armed=false) and mention the verifying audit!
-		mrBefore, err := e.s.MergePR(e.ctx, e.ag, res.Pull.ID, MergeInput{WhenReady: true})
+		mrBefore, err := e.s.MergePR(e.ctx, e.ag, pull.ID, MergeInput{WhenReady: true})
 		if err != nil {
 			t.Fatalf("MergePR before verify: %v", err)
 		}
@@ -422,8 +431,8 @@ func TestUncheckedPostCheckArmingRefusalLiftsAfterPassingPostFixAudit(t *testing
 		ts := e.clockNow().UnixMilli()
 		e.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, to_sha, pr_id, pr_number, status, model, instructions, owner_id, purpose, created_at, finished_at)
 			SELECT ?, forge_id, repo, 'pr', ?, ?, id, number, 'done', 'claude/sonnet', ?, ?, '', ?, ? FROM pull_requests WHERE id = ?`,
-			e.p.ID, lastCheckedSHA, lastCheckedSHA, DefaultAuditInstructions, e.admin.User.ID, ts, ts, res.Pull.ID)
-		mrPreFix, err := e.s.MergePR(e.ctx, e.ag, res.Pull.ID, MergeInput{WhenReady: true})
+			e.p.ID, lastCheckedSHA, lastCheckedSHA, DefaultAuditInstructions, e.admin.User.ID, ts, ts, pull.ID)
+		mrPreFix, err := e.s.MergePR(e.ctx, e.ag, pull.ID, MergeInput{WhenReady: true})
 		if err != nil || mrPreFix == nil || !mrPreFix.ByHand || mrPreFix.Armed {
 			t.Fatalf("audit on pre-fix commit falsely lifted arming block: %+v, %v", mrPreFix, err)
 		}
@@ -439,7 +448,7 @@ func TestUncheckedPostCheckArmingRefusalLiftsAfterPassingPostFixAudit(t *testing
 
 		// Right after the verifying audit finishes cleanly on postFixSHA, the
 		// unchecked_post_check arming block is lifted for postFixSHA!
-		if _, _, why, err := e.s.branchUnarmedBlock(e.ctx, res.Pull.Repo, res.Pull.HeadRef, res.Pull.ID); err != nil || why != "" {
+		if _, _, why, err := e.s.branchUnarmedBlock(e.ctx, pull.Repo, pull.HeadRef, pull.ID); err != nil || why != "" {
 			t.Fatalf("branchUnarmedBlock at audited postFixSHA = %q, %v; want empty", why, err)
 		}
 
@@ -452,12 +461,12 @@ func TestUncheckedPostCheckArmingRefusalLiftsAfterPassingPostFixAudit(t *testing
 			t.Fatalf("verify audit findings = %+v, %v", vf, err)
 		}
 		laterSHA := "aaaaaaa000000000000000000000000000000007"
-		e.exec(`UPDATE pull_requests SET head_sha = ? WHERE id = ?`, laterSHA, res.Pull.ID)
+		e.exec(`UPDATE pull_requests SET head_sha = ? WHERE id = ?`, laterSHA, pull.ID)
 		e.setClock(e.clockNow().Add(time.Minute))
 		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{vf.Findings[0].ID}, State: "fixed", Note: "Fixed medium"}); err != nil {
 			t.Fatal(err)
 		}
-		mrUnreviewed, err := e.s.MergePR(e.ctx, e.ag, res.Pull.ID, MergeInput{WhenReady: true})
+		mrUnreviewed, err := e.s.MergePR(e.ctx, e.ag, pull.ID, MergeInput{WhenReady: true})
 		if err != nil {
 			t.Fatalf("MergePR on unreviewed laterSHA: %v", err)
 		}
@@ -468,14 +477,16 @@ func TestUncheckedPostCheckArmingRefusalLiftsAfterPassingPostFixAudit(t *testing
 			t.Fatalf("MergePR on unreviewed laterSHA did not auto-queue verifying audit: %+v", mrUnreviewed.Reasons)
 		}
 		// Finish the auto-queued verifying audit on laterSHA cleanly: now agent
-		// MergePR(WhenReady: true) MUST succeed and arm the PR!
+		// MergePR(WhenReady: true) MUST succeed and arm the PR! Its runner job
+		// is made in the background.
+		e.s.Wait()
 		poll2 := e.poll(e.admin, e.box, RunnerPoll{})
 		if poll2.Job == nil {
 			t.Fatal("expected verifying audit job on laterSHA")
 		}
 		e.finishAuditAtSHA(poll2.Job, laterSHA, "")
 		e.s.Wait()
-		mrAfter, err := e.s.MergePR(e.ctx, e.ag, res.Pull.ID, MergeInput{WhenReady: true})
+		mrAfter, err := e.s.MergePR(e.ctx, e.ag, pull.ID, MergeInput{WhenReady: true})
 		if err != nil {
 			t.Fatalf("MergePR after passing verifying audit on laterSHA: %v", err)
 		}

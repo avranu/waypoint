@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -201,8 +202,18 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 	maxHour := now + usageFutureSkew.Milliseconds()
 	res := &UsageIngestResult{}
 	var landed []int64
+	// One transaction per upload: the client advances its offsets only after
+	// a successful POST and its chunk ids hash the byte range, so a partial
+	// commit would let a retry over a grown range count rows twice. That
+	// holds the writer for the whole upload, which usageMaxChunks and
+	// usageMaxRows cap; cmd/wp sends far less (it flushes once a POST reaches
+	// usageBatchRows or usageBatchChunks, so only a single large transcript
+	// chunk overshoots). Work whose size the upload does not set, the
+	// expired-marker prune, runs after the commit in its own short writes.
 	err = s.write(ctx, actor, func(t *tx) error {
+		res, landed = &UsageIngestResult{}, nil
 		var notable []UsageRisky
+		droppedOTLP := map[string]bool{}
 		for _, c := range in.Chunks {
 			r, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO usage_chunks(user_id, id, created_at) VALUES (?,?,?)`, uid, c.ID, now)
 			if err != nil {
@@ -213,7 +224,7 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 				continue
 			}
 			res.Accepted++
-			if err := t.applyUsageChunk(ctx, uid, in.Machine, c, maxHour); err != nil {
+			if err := t.applyUsageChunk(ctx, uid, in.Machine, c, maxHour, droppedOTLP); err != nil {
 				return err
 			}
 			if err := t.applyRisky(ctx, uid, in.Machine, c.Risky, maxHour, now, &notable); err != nil {
@@ -232,14 +243,11 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 				return err
 			}
 		}
+		parsed := in
 		if len(in.Chunks) > 0 && res.Accepted == 0 {
-			in.Parsed, in.Skipped, in.Unknown = 0, 0, nil
+			parsed.Parsed, parsed.Skipped, parsed.Unknown = 0, 0, nil
 		}
-		if err := t.touchMachine(ctx, uid, in, now); err != nil {
-			return err
-		}
-		_, err := t.ExecContext(ctx, `DELETE FROM usage_chunks WHERE user_id = ? AND created_at < ?`, uid, now-usageChunkKeep.Milliseconds())
-		return err
+		return t.touchMachine(ctx, uid, parsed, now)
 	})
 	if err != nil {
 		return nil, err
@@ -247,7 +255,50 @@ func (s *Service) IngestUsage(ctx context.Context, actor *Actor, in UsageIngest)
 	if len(landed) > 0 {
 		s.taskTracesLanded(ctx, landed)
 	}
+	s.pruneUsageChunks(ctx, uid, now-usageChunkKeep.Milliseconds())
 	return res, nil
+}
+
+// usagePruneBatch is how many expired dedup markers (usage_chunks,
+// otlp_seen) one prune write deletes.
+const usagePruneBatch = 500
+
+// pruneUsageChunks deletes a user's chunk markers created before cut. It runs
+// after the upload's transaction so a backlog (the first upload after a long
+// absence) never rides on it; see pruneUserMarkers.
+func (s *Service) pruneUsageChunks(ctx context.Context, uid, cut int64) {
+	s.pruneUserMarkers(ctx, "usage chunks",
+		`SELECT 1 FROM usage_chunks WHERE user_id = ? AND created_at < ? LIMIT 1`,
+		`DELETE FROM usage_chunks WHERE rowid IN (SELECT rowid FROM usage_chunks WHERE user_id = ? AND created_at < ? LIMIT ?)`,
+		uid, cut)
+}
+
+// pruneUserMarkers deletes one user's expired dedup markers in writes of
+// usagePruneBatch rows until a short one, each its own transaction, so how
+// many have piled up never sets how long one write holds the writer. probe
+// (a read, no writer) skips the writes when nothing has expired; del takes
+// uid, cut and the batch size. Best-effort: the markers only dedupe retries
+// of recent uploads, and the next upload resumes an interrupted prune.
+func (s *Service) pruneUserMarkers(ctx context.Context, what, probe, del string, uid, cut int64) {
+	var one int
+	err := s.db.R.QueryRowContext(ctx, probe, uid, cut).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return
+	}
+	if err != nil {
+		s.log.WarnContext(ctx, "prune expired markers", "markers", what, "err", err)
+		return
+	}
+	for ctx.Err() == nil {
+		r, err := s.db.W.ExecContext(ctx, del, uid, cut, usagePruneBatch)
+		if err != nil {
+			s.log.WarnContext(ctx, "prune expired markers", "markers", what, "err", err)
+			return
+		}
+		if n, _ := r.RowsAffected(); n < usagePruneBatch {
+			return
+		}
+	}
 }
 
 // rowSkip says why an uploaded hour row cannot be kept ("" keeps it): an hour
@@ -270,9 +321,9 @@ type ingestSkips map[[2]string]int64
 
 func (k ingestSkips) add(reason, table string) { k[[2]string{reason, table}]++ }
 
-func (t *tx) applyUsageChunk(ctx context.Context, uid int64, machine string, c UsageChunk, maxHour int64) error {
+func (t *tx) applyUsageChunk(ctx context.Context, uid int64, machine string, c UsageChunk, maxHour int64, droppedOTLP map[string]bool) error {
 	skips := ingestSkips{}
-	if err := t.dropOTLPFor(ctx, uid, c); err != nil {
+	if err := t.dropOTLPFor(ctx, uid, c, droppedOTLP); err != nil {
 		return err
 	}
 	for _, m := range c.Messages {
@@ -487,6 +538,7 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	if in.At > 0 && in.At <= now+60_000 && in.At > now-int64(time.Hour/time.Millisecond) {
 		at = in.At
 	}
+	inserted := false
 	type exhaustedHit struct {
 		span     string
 		pct      float64
@@ -496,6 +548,7 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 	var hit *exhaustedHit
 	err = s.write(ctx, actor, func(t *tx) error {
 		hit = nil
+		inserted = false
 		changed := false
 		for _, item := range []struct {
 			name string
@@ -542,6 +595,7 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 				uid, at, pool, name, w.Percent, w.ResetsAt, in.Machine, session, clip(in.Model, 100)); err != nil {
 				return err
 			}
+			inserted = true
 			if name == "seven_day" && pool == QuotaPoolClaude {
 				if err := s.checkQuotaJump(ctx, t, uid, at, w.ResetsAt); err != nil {
 					return err
@@ -567,5 +621,101 @@ func (s *Service) RecordQuota(ctx context.Context, actor *Actor, in UsageQuotaIn
 			s.noteSessionMidTurnQuotaExhaustion(bg, uid, h.span, h.pct, h.resetsAt, at, machine, h.session)
 		})
 	}
+	if inserted {
+		s.wakeQuotaPausedSteps(ctx, uid, pool)
+	}
 	return nil
+}
+
+// wakeQuotaPausedSteps re-evaluates quota-paused autopilot steps for uid when a
+// fresh quota reading arrives for pool, so an early reset or lower reading wakes
+// paused steps promptly without polling every 15 minutes (WP-1380).
+func (s *Service) wakeQuotaPausedSteps(ctx context.Context, uid int64, pool string) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT st.id, st.project_id, coalesce(st.session_id, 0), coalesce(st.review_id, 0), coalesce(w.state, ''), st.asked, st.due_at
+		FROM autopilot_steps st
+		LEFT JOIN work_log w ON w.id = st.review_id
+		WHERE st.user_id = ? AND st.state = ? AND st.reason IN (?, ?, ?)`,
+		uid, StepWaiting, PauseWeek, PauseWeekMax, PauseFiveHour)
+	if err != nil {
+		s.log.WarnContext(ctx, "quota wake: read waiting steps", "user", uid, "err", err)
+		return
+	}
+	type waitingStep struct {
+		id, projectID, sessionID, reviewID, dueAt int64
+		reviewState                               string
+		asked                                     bool
+	}
+	var list []waitingStep
+	for rows.Next() {
+		var w waitingStep
+		if err := rows.Scan(&w.id, &w.projectID, &w.sessionID, &w.reviewID, &w.reviewState, &w.asked, &w.dueAt); err != nil {
+			s.log.WarnContext(ctx, "quota wake: scan waiting step", "user", uid, "err", err)
+			continue
+		}
+		list = append(list, w)
+	}
+	if err := rows.Err(); err != nil {
+		s.log.WarnContext(ctx, "quota wake: iterate waiting steps", "user", uid, "err", err)
+	}
+	_ = rows.Close()
+	if len(list) == 0 {
+		return
+	}
+	now := s.now()
+	nowMS := now.UnixMilli()
+	m, err := s.autopilotMeterForPool(ctx, uid, pool)
+	if err != nil {
+		s.log.WarnContext(ctx, "quota wake: read pool meter", "user", uid, "pool", pool, "err", err)
+		return
+	}
+	for _, w := range list {
+		var sx *AgentSession
+		var stepPool string
+		if w.sessionID != 0 {
+			loaded, serr := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, w.sessionID), nowMS)
+			if serr != nil {
+				if !errors.Is(serr, sql.ErrNoRows) {
+					s.log.WarnContext(ctx, "quota wake: read session", "step", w.id, "session", w.sessionID, "err", serr)
+				}
+				continue
+			}
+			sx = loaded
+			stepPool = sessionQuotaPool(sx)
+		} else {
+			_, lim, lerr := s.autopilotFor(ctx, s.db.R, uid, w.projectID)
+			if lerr != nil {
+				continue
+			}
+			stepPool = lim.autopilotModelSpec().QuotaPool
+		}
+		if stepPool != pool {
+			continue
+		}
+		on, lim, err := s.autopilotFor(ctx, s.db.R, uid, w.projectID)
+		if err != nil {
+			continue
+		}
+		why, recheck := autopilotPaused(m, lim, now)
+		target := nowMS
+		if why != "" {
+			if w.reviewID != 0 && w.reviewState == RoundPending {
+				st := &stepRow{id: w.id, userID: uid, projectID: w.projectID, sessionID: w.sessionID, asked: w.asked}
+				// Timed by what blocks the prompt, as the step itself is.
+				hold := s.reviewQuotaHold(ctx, st, sx, on, m, why, recheck)
+				why, recheck = hold.why, hold.until
+			}
+		}
+		if why != "" {
+			if recheck.IsZero() {
+				continue
+			}
+			target = recheck.UnixMilli()
+			if target >= w.dueAt-time.Minute.Milliseconds() {
+				continue
+			}
+		}
+		s.writeLogged(ctx, "quota wake: reschedule paused step",
+			`UPDATE autopilot_steps SET due_at = ?, updated_at = ? WHERE id = ? AND state = ? AND reason IN (?, ?, ?)`,
+			target, nowMS, w.id, StepWaiting, PauseWeek, PauseWeekMax, PauseFiveHour)
+	}
 }

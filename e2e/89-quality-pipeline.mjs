@@ -129,9 +129,9 @@ try {
     ok(!overflowSim, `no horizontal overflow on Pipeline Simulator (${tag})`);
     // A round past max_rounds: the server says the loop ends (loop_ended) and
     // the page says so too (Audit #2649.1).
-    await page.getByLabel("Simulated review round").fill("20");
+    await page.getByLabel("Simulated review round").fill("26");
     await page.getByRole("button", { name: "Run simulation" }).click();
-    await page.getByText("Round 20 is past max_rounds=").waitFor();
+    await page.getByText("Round 26 is past max_rounds=").waitFor();
     ok(true, `Simulator shows the loop-ended notice past max_rounds (${tag})`);
     // A running council shows the server's family caveat.
     const simRoute = (u) => u.pathname.endsWith(`/projects/${key}/pipeline/simulate`);
@@ -259,8 +259,25 @@ try {
     const sent = page.waitForRequest(
       (r) => r.method() === "PUT" && r.url().includes("/pipeline"),
     );
+    // The request can leave before React renders the saving state, so wait
+    // for that render (the PUT stays held, so it lasts) before reading it.
+    const disabledSoon = (locs) =>
+      Promise.all(locs.map((l) => l.elementHandle())).then((els) =>
+        page
+          .waitForFunction(
+            (els) =>
+              els.every(
+                (el) =>
+                  el.matches(":disabled") || el.closest('[aria-disabled="true"]'),
+              ),
+            els,
+            { timeout: 5000 },
+          )
+          .catch(() => {}),
+      );
     await page.getByRole("button", { name: "Save override" }).click();
     await sent;
+    await disabledSoon([expanded, scopeSelect]);
     ok(
       (await expanded.isDisabled()) && (await scopeSelect.isDisabled()),
       `form controls and scope selector are disabled while saving (${tag})`,
@@ -304,6 +321,7 @@ try {
     );
     await page.getByRole("button", { name: "Reset override" }).click();
     await deleted;
+    await disabledSoon([expanded, quality, scopeSelect]);
     ok(
       (await expanded.isDisabled()) &&
         (await quality.isDisabled()) &&

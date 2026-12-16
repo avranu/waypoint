@@ -114,7 +114,11 @@ func (w *shipWaits) holder(ctx context.Context, q queryer, now time.Time, sessio
 	if n == 0 {
 		return func(*SessionMessage) bool { return false }
 	}
-	keys := map[string]shipWaitKey{}
+	type holdKeys struct {
+		task   int64
+		branch string
+	}
+	keys := map[string]holdKeys{}
 	return func(m *SessionMessage) bool {
 		if !shipNewsKey(m.stepKey) {
 			return false
@@ -127,13 +131,15 @@ func (w *shipWaits) holder(ctx context.Context, q queryer, now time.Time, sessio
 		k, ok := keys[kind+":"+id]
 		if !ok {
 			if t, bound := messageTask(ctx, q, m.stepKey); bound && t != 0 {
-				k = shipWaitKey{task: t}
-			} else if br, bound := messageBranch(ctx, q, m.stepKey); bound && br != "" {
-				k = shipWaitKey{branch: br}
+				k.task = t
+			}
+			if br, bound := messageBranch(ctx, q, m.stepKey); bound && br != "" {
+				k.branch = br
 			}
 			keys[kind+":"+id] = k
 		}
-		return (k.task != 0 || k.branch != "") && w.held(session, k, now)
+		return (k.task != 0 && w.held(session, shipWaitKey{task: k.task}, now)) ||
+			(k.branch != "" && w.held(session, shipWaitKey{branch: k.branch}, now))
 	}
 }
 
@@ -180,6 +186,35 @@ func (w *shipWaits) held(session int64, key shipWaitKey, now time.Time) bool {
 	defer w.mu.Unlock()
 	e := w.by[session][key]
 	return e != nil && (e.open > 0 || now.Before(e.until))
+}
+
+// reviewHeld reports whether a wp ship review wait (AwaitShipNewsFor) for key
+// is open now (distinct from a checks wait). The reconnect linger doesn't
+// count: once the call returned, the agent is no longer blocked on Waypoint,
+// so a prompt then is a person's turn and keeps its WaitPrompted protection.
+func (w *shipWaits) reviewHeld(session int64, key shipWaitKey) bool {
+	if session == 0 || (key.task == 0 && key.branch == "") {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	e := w.by[session][key]
+	return e != nil && (e.open > e.checksOpen)
+}
+
+// roundShipWaiting reports whether session is blocked in an open call of wp
+// ship's AwaitShipNewsFor for review's task or branch.
+func (s *Service) roundShipWaiting(sessionID int64, r *roundRow) bool {
+	if sessionID == 0 || r == nil {
+		return false
+	}
+	return s.shipWaits.reviewHeld(sessionID, waitKey(r.issueID, r.branch))
+}
+
+// cliShipWaiting reports whether a CLI-polled session is blocked in an open wp
+// ship review wait (AwaitShipNewsFor) for review's task or branch (WP-2418).
+func (s *Service) cliShipWaiting(x *AgentSession, r *roundRow) bool {
+	return cliPolledSession(x) && s.roundShipWaiting(x.ID, r)
 }
 
 // openShipWait registers a wait of the session on the task's round; the
@@ -289,7 +324,7 @@ func (s *Service) shipWaitLapsed(ctx context.Context, session int64) {
 	}
 	w.mu.Unlock()
 	if lapsed {
-		s.releaseBatch(ctx, session)
+		s.releaseBatchWaiting(ctx, session, true)
 	}
 }
 
@@ -387,6 +422,7 @@ func (s *Service) AwaitShipNewsFor(ctx context.Context, actor *Actor, cliID, mac
 	defer func() { end(linger) }()
 	ch := s.stopWaits.addShip(session)
 	defer s.stopWaits.removeShip(session, ch)
+	s.wakeShipWaitingStep(ctx, session, task, br)
 	deadline := time.NewTimer(wait)
 	defer deadline.Stop()
 	recheck := time.NewTicker(shipNewsRecheck)
@@ -415,6 +451,50 @@ func (s *Service) AwaitShipNewsFor(ctx context.Context, actor *Actor, cliID, mac
 	}
 }
 
+// wakeShipWaitingStep: a CLI-polled session entering AwaitShipNewsFor for its
+// pending review round is blocked on that round's outcome, not in an
+// interactive turn. If its autopilot step was parked in WaitPrompted before
+// the wait opened (due when the prompt's idle hold ends, up to
+// autopilotIdleHold away), it is made due now. Only that: the autopilot sweep
+// advances it on its next pass, from a fresh reading, like any due step, and
+// advanceStep skips WaitPrompted for the open wait, so the findings or the
+// pull request reach this call within a sweep (WP-2418). Advancing it here
+// as well would race the sweep on an older reading of the step. The update
+// names the round and the reason it read, so a step that was stopped, moved
+// on or advanced since is left as it is.
+func (s *Service) wakeShipWaitingStep(ctx context.Context, session, task int64, branch string) {
+	st, err := scanStep(s.db.R.QueryRowContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps
+		WHERE session_id = ? AND state IN (?, ?) AND reason = ? AND review_id IS NOT NULL`,
+		session, StepDue, StepWaiting, WaitPrompted))
+	if err != nil {
+		return
+	}
+	now := s.nowMS()
+	if st.dueAt <= now {
+		return
+	}
+	r, err := roundByID(ctx, s.db.R, st.reviewID.Int64)
+	if err != nil || r == nil || r.state != RoundPending || waitKey(r.issueID, r.branch) != waitKey(task, branch) {
+		return
+	}
+	x, err := scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, session), now)
+	if err != nil || !s.cliShipWaiting(x, r) {
+		return
+	}
+	n, err := s.writeRows(ctx, `UPDATE autopilot_steps SET due_at = ?, updated_at = ?
+		WHERE id = ? AND review_id = ? AND state IN (?, ?) AND reason = ? AND due_at > ?`,
+		now, now, st.id, r.id, StepDue, StepWaiting, WaitPrompted, now)
+	if err != nil {
+		if readFault(err) && !missingOrDenied(err) {
+			s.log.WarnContext(ctx, "autopilot: make a ship-waiting step due", "step", st.id, "err", err)
+		}
+		return
+	}
+	if n > 0 {
+		s.log.InfoContext(ctx, "autopilot: WaitPrompted step made due for ship wait", "step", st.id, "round", r.id, "session", session)
+	}
+}
+
 // shipNewsNow is the answer if there is one: the round's news first (read,
 // not taken: AckShipNews delivers it once the client has it), then what the
 // round's state says.
@@ -423,9 +503,11 @@ func (s *Service) shipNewsNow(ctx context.Context, session, task int64) (*ShipNe
 }
 
 func (s *Service) shipNewsNowFor(ctx context.Context, session, task int64, branch string) (*ShipNews, error) {
+	s.shipClaimMu.Lock()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
 		WHERE m.session_id = ? AND m.state = 'queued' AND `+shipReviewNewsSQL+` ORDER BY m.id`, session)
 	if err != nil {
+		s.shipClaimMu.Unlock()
 		return nil, err
 	}
 	var mine []*SessionMessage
@@ -433,11 +515,13 @@ func (s *Service) shipNewsNowFor(ctx context.Context, session, task int64, branc
 		m, err := scanMessage(rows)
 		if err != nil {
 			rows.Close()
+			s.shipClaimMu.Unlock()
 			return nil, err
 		}
 		mine = append(mine, m)
 	}
 	rows.Close()
+	s.shipClaimMu.Unlock()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}

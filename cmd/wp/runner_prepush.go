@@ -104,7 +104,7 @@ func (p *runnerProc) commitLeft(ctx context.Context, run *jobRun, in agentJob, w
 // pushable is ctx while the job's time lasts, and a fresh bounded one for the
 // push once it has run out, as salvage has. A job a person stopped stays
 // stopped: its ctx is returned as it is, so nothing more is committed or
-// pushed (ctx is the job clock's, whose Err says DeadlineExceeded for either
+// pushed (ctx is the job clock's, whose Err says DeadlineExceeded for any
 // of its limits).
 func pushable(ctx context.Context) (context.Context, context.CancelFunc) {
 	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -175,7 +175,7 @@ func (p *runnerProc) prePush(ctx context.Context, run *jobRun, in agentJob, work
 // prePushFix is how the agent CLI is run a second time on the check's output:
 // the same checkout and environment as its first run, a new prompt, and no
 // answer schema, which the first run's prompt asked for and this one doesn't.
-func (p *runnerProc) prePushFix(run *jobRun, in agentJob, path, work string, env []string) func(context.Context, string) (tokenUse, error) {
+func (p *runnerProc) prePushFix(run *jobRun, in agentJob, path, work string, env []string, clock *jobClock) func(context.Context, string) (tokenUse, error) {
 	return func(ctx context.Context, output string) (tokenUse, error) {
 		in2 := in
 		in2.JSONSchema = ""
@@ -192,14 +192,19 @@ func (p *runnerProc) prePushFix(run *jobRun, in agentJob, path, work string, env
 		}
 		var stdout bytes.Buffer
 		if drv.isStream {
-			lw := &lineWriter{fn: func(l []byte) { drv.line(l, run.out) }}
+			lw := &lineWriter{
+				fn:         func(l []byte) { drv.line(l, run.out) },
+				onActivity: clock.noteOutput,
+			}
 			cmd.Stdout = lw
 		} else {
 			cmd.Stdout = &stdout
 		}
 		var stderrTail tailBuffer
-		cmd.Stderr = &teeWriter{a: run.out, b: &stderrTail}
+		cmd.Stderr = clock.activityWriter(&teeWriter{a: run.out, b: &stderrTail})
+		clock.attach(work, drv.isStream, drv.calls)
 		runErr := runIsolatedProc(ctx, cmd)
+		clock.detach()
 		if lw, ok := cmd.Stdout.(*lineWriter); ok {
 			lw.flush() // the driver reads its answer from the lines
 		}

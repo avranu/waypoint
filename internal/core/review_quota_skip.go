@@ -153,9 +153,8 @@ func (s *Service) roundRepoContext(ctx context.Context, review *roundRow, first 
 	return "", review.branch, "", nil, nil
 }
 
-// quotaSkipOnlyKey marks a planReview run that reviewWorkFirst let past a
-// five-hour or week-max pause only so the round can skip for low quota: it
-// must not start an audit, a council sibling or a Claude reviewer (WP-1363).
+// quotaSkipOnlyKey marks a planReview run that may only skip for low quota
+// under a five-hour or week-max pause: it must not start an audit, a council sibling or a Claude reviewer (WP-1363).
 type quotaSkipOnlyKey struct{}
 
 // quotaSkipOnlyWait is the plan of a quota-skip-only run that did not skip;
@@ -169,40 +168,6 @@ func withQuotaSkipOnly(ctx context.Context) context.Context {
 func quotaSkipOnly(ctx context.Context) bool {
 	on, _ := ctx.Value(quotaSkipOnlyKey{}).(bool)
 	return on
-}
-
-// roundCanQuotaSkip reports whether a pending round may be planned through a
-// five-hour or week-max pause, on a pass that only lets it settle without
-// spending anything: Claude quota is low, the repo allows the skip, and the
-// round's audit was already started (WP-1363: a paused round starts none).
-//
-// It does not try to tell whether the round will skip: that is planReview's
-// to decide, on the same pass, and the skip-only context keeps that pass from
-// starting an audit, a council sibling or a Claude reviewer, or typing
-// anything into the session (reviewWorkFirst drops any plan but done). A copy
-// of planReview's decisions here drifted from it each time either changed
-// (audits 3960.1, 3976.1): a round whose reviewer had read the change and
-// found nothing, or whose reviewer no runner could take, stayed paused.
-//
-// A failed read is the caller's to hold on, not a quiet "no".
-func (s *Service) roundCanQuotaSkip(ctx context.Context, st *stepRow, review *roundRow, m *AutopilotMeter, lim AutopilotLimits) (bool, error) {
-	if !lowQuotaDecision(m, lim, s.now()).Low {
-		return false, nil
-	}
-	ra, err := s.roundAuditOf(ctx, review.id)
-	if err != nil || ra.id == 0 {
-		return false, err
-	}
-	first := roundBeforePR(ctx, s.db.R, review.id)
-	repo, _, _, _, err := s.roundRepoContext(ctx, review, first)
-	if err != nil {
-		return false, err
-	}
-	projectID := s.resolveQuotaProjectID(ctx, st.projectID, review.issueID, repo)
-	if projectID == 0 {
-		return false, nil
-	}
-	return s.repoAllowsLowQuotaReviewSkip(ctx, projectID, repo)
 }
 
 // lowQuotaSkipOn reports whether a low-quota skip is on for the round now:

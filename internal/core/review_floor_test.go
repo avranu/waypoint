@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,13 @@ func floorEnv(t *testing.T, g *fakeGateway) (*env, []ChainModel) {
 	gw := httptest.NewServer(g)
 	t.Cleanup(gw.Close)
 	e.s.LLM = gatewayClient()
+	e.s.heldBeforeHook = func(_ context.Context, _ *PullRequest, _ string, files []string) ([]heldFile, error) {
+		var out []heldFile
+		for _, f := range files {
+			out = append(out, heldFile{path: f, text: "on: push\n"})
+		}
+		return out, nil
+	}
 	if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: gw.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
 		t.Fatal(err)
 	}
@@ -143,29 +151,52 @@ func TestOtherReviewChainRequestsReachNoFeedback(t *testing.T) {
 	}
 }
 
-// A held edit fails closed when the gateway has no model at the bar: the
-// check says it could weaken CI, so a person decides. Every request carried
-// the bar, and none was sent without it.
+// heldCIPatch is a held change to the CI workflow.
+const heldCIPatch = "diff --git a/.forgejo/workflows/ci.yml b/.forgejo/workflows/ci.yml\n--- a/.forgejo/workflows/ci.yml\n+++ b/.forgejo/workflows/ci.yml\n@@ -1 +1 @@\n-run: make\n+run: make check\n"
+
+// A held edit fails closed when the gateway has no model at the bar: it is
+// left unchecked, to be checked again later, and no person is asked about it
+// (WP-ADR169). Every request carried
+// the bar and told the gateway to leave Claude's models out, and none was
+// sent without them.
 func TestHeldEditFailsClosedAtNoModelAtBar(t *testing.T) {
-	g := &fakeGateway{answer: `{"weakens": false, "reason": "fine"}`, noBar: 50, retry: "600"}
+	g := &fakeGateway{answer: heldSays(heldAllow, false, true, true, "fine"), noBar: 50, retry: "600"}
 	e, _ := floorEnv(t, g)
 	pr := &PullRequest{ID: 9, Repo: "acme/app", Number: 9}
-	h := &HeldEdit{Files: []string{".forgejo/workflows/ci.yml"}, Patch: "-run: make\n+run: make check\n"}
-	weakens, why := e.s.weakens(e.ctx, pr, h)
-	if !weakens {
-		t.Fatalf("a held edit passed with no model at the bar: %q", why)
+	h := &HeldEdit{Files: []string{".forgejo/workflows/ci.yml"}, Patch: heldCIPatch}
+	v := e.s.verifyHeld(e.ctx, pr, &BabysitRound{N: 1}, h, true)
+	if v.decision != heldUnchecked {
+		t.Fatalf("a held edit passed with no model at the bar: %+v", v)
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if len(g.bodies) == 0 {
-		t.Fatalf("no request was sent (%q)", why)
+		t.Fatalf("no request was sent (%+v)", v)
 	}
 	for i, b := range g.bodies {
+		if fmt.Sprint(b["exclude"]) != "[*claude* *anthropic*]" {
+			t.Errorf("request %d didn't leave Claude out: %v", i, b["exclude"])
+		}
 		if rt, _ := b["routing"].(map[string]any); rt["weakest"] != reviewFloorBar {
 			t.Errorf("request %d had no bar: %v", i, b["routing"])
 		}
 		if !strings.HasPrefix(g.ids[i], "wp-held-9-") {
 			t.Errorf("request id %q", g.ids[i])
+		}
+	}
+}
+
+// The check's answer counts only from a model outside Claude's family: one
+// the gateway served from it anyway is no verdict (checked again later), and
+// an answer from another is taken (WP-ADR169).
+func TestHeldEditAnsweredByClaudeDoesNotCount(t *testing.T) {
+	for served, want := range map[string]string{"anthropic/claude-sonnet-5-5": heldUnchecked, "opencode/space-bunny-free": heldAllow} {
+		g := &fakeGateway{answer: heldSays(heldAllow, false, true, true, "fine"), served: served}
+		e, _ := floorEnv(t, g)
+		pr := &PullRequest{ID: 9, Repo: "acme/app", Number: 9}
+		v := e.s.verifyHeld(e.ctx, pr, &BabysitRound{N: 1}, &HeldEdit{Files: []string{".forgejo/workflows/ci.yml"}, Patch: heldCIPatch}, true)
+		if v.decision != want {
+			t.Errorf("served by %s: %+v, want %s", served, v, want)
 		}
 	}
 }

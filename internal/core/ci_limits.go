@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -137,24 +138,46 @@ func repoPackage(importPath string, known []string) string {
 	return importPath
 }
 
-// keepJobPackages stores a job's package times.
+const jobPackageBatch = 90
+
+// keepJobPackages stores a job's package times in bounded multi-row batches,
+// one write transaction each so no batch holds the writer long. An error or
+// cancel leaves the earlier batches committed; that is safe because each row
+// is an upsert of the job's current values, so the next evidence pass
+// rewrites the same rows rather than adding to them.
 func (s *Service) keepJobPackages(ctx context.Context, forgeID int64, repo string, j evidenceJob, pkgs []jobPackage) error {
-	if len(pkgs) == 0 {
-		return nil
+	for start := 0; start < len(pkgs); start += jobPackageBatch {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := pkgs[start:min(start+jobPackageBatch, len(pkgs))]
+		if err := s.keepJobPackagesBatch(ctx, forgeID, repo, j, chunk); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+func (s *Service) keepJobPackagesBatch(ctx context.Context, forgeID int64, repo string, j evidenceJob, chunk []jobPackage) error {
 	tx, err := s.db.W.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, p := range pkgs {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO ci_job_packages(forge_id, repo, task_id, package, outcome, ms, limit_ms, running, at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(forge_id, repo, task_id, package) DO UPDATE SET outcome = excluded.outcome, ms = excluded.ms,
-				limit_ms = excluded.limit_ms, running = excluded.running, at = excluded.at`,
-			forgeID, repo, j.task, p.pkg, p.outcome, p.ms, p.limitMs, strings.Join(p.running, ","), j.at); err != nil {
-			return err
+	var b strings.Builder
+	b.Grow(220 + len(chunk)*24)
+	b.WriteString(`INSERT INTO ci_job_packages(forge_id, repo, task_id, package, outcome, ms, limit_ms, running, at) VALUES `)
+	args := make([]any, 0, len(chunk)*9)
+	for i, p := range chunk {
+		if i > 0 {
+			b.WriteByte(',')
 		}
+		b.WriteString(`(?,?,?,?,?,?,?,?,?)`)
+		args = append(args, forgeID, repo, j.task, p.pkg, p.outcome, p.ms, p.limitMs, strings.Join(p.running, ","), j.at)
+	}
+	b.WriteString(` ON CONFLICT(forge_id, repo, task_id, package) DO UPDATE SET outcome = excluded.outcome, ms = excluded.ms, limit_ms = excluded.limit_ms, running = excluded.running, at = excluded.at WHERE ci_job_packages.outcome != excluded.outcome OR ci_job_packages.ms != excluded.ms OR ci_job_packages.limit_ms != excluded.limit_ms OR ci_job_packages.running != excluded.running OR ci_job_packages.at != excluded.at`)
+	if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -549,20 +572,60 @@ func ciLimitTitle(repo string) string {
 // ciLimitsTask is the open CI limits task of repo, in the project the repo
 // is attached to, or "".
 func (s *Service) ciLimitsTask(ctx context.Context, forgeID int64, repo string) string {
-	project, err := s.attachedProject(ctx, s.db.R, forgeID, repo)
-	if err != nil {
-		if readFault(err) {
-			s.log.WarnContext(ctx, "read the project of a repo's CI limits task", "repo", repo, "err", err)
-		}
-		return ""
+	return s.repoTask(ctx, forgeID, repo, ciLimitTitle(repo))
+}
+
+// repoTask is the open task of that title in the project repo is attached
+// to, or "" (also when it couldn't be read: that is logged).
+func (s *Service) repoTask(ctx context.Context, forgeID int64, repo, title string) string {
+	key, err := s.repoTaskRead(ctx, forgeID, repo, title)
+	if readFault(err) {
+		s.log.WarnContext(ctx, "read a repo's CI task", "repo", repo, "title", title, "err", err)
 	}
-	if project == 0 {
-		return ""
+	return key
+}
+
+// repoTaskRead is repoTask with the read's error, for a filer that must not
+// take "not read" for "none open" and file a second one.
+func (s *Service) repoTaskRead(ctx context.Context, forgeID int64, repo, title string) (string, error) {
+	project, err := s.attachedProject(ctx, s.db.R, forgeID, repo)
+	if err != nil || project == 0 {
+		return "", err
 	}
 	var key string
-	_ = s.db.R.QueryRowContext(ctx, `SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
-		WHERE i.project_id = ? AND i.title = ? AND st.category NOT IN ('done','canceled') ORDER BY i.id DESC LIMIT 1`, project, ciLimitTitle(repo)).Scan(&key)
-	return key
+	err = s.db.R.QueryRowContext(ctx, `SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
+		WHERE i.project_id = ? AND i.title = ? AND st.category NOT IN ('done','canceled') ORDER BY i.id DESC LIMIT 1`, project, title).Scan(&key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return key, err
+}
+
+// repoTaskWriter is who files a repo's shared CI task: the owner of the
+// project the repo is attached to, writing as Waypoint, and that project.
+// project 0, with no error, when there is no project or owner who can sign
+// in; an error when one of them couldn't be read, for the caller to file
+// again later rather than take it for "nobody" (audit #3954.6).
+func (s *Service) repoTaskWriter(ctx context.Context, forgeID int64, repo string) (writer Actor, project int64, err error) {
+	owner, err := s.repoProjectOwnerRead(ctx, forgeID, repo)
+	if err != nil {
+		return writer, 0, err
+	}
+	if project, err = s.attachedProject(ctx, s.db.R, forgeID, repo); err != nil || project == 0 || owner == 0 {
+		return writer, 0, err
+	}
+	u, err := s.userByID(ctx, s.db.R, owner)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return writer, 0, nil
+	case err != nil:
+		return writer, 0, err
+	case u.Disabled:
+		return writer, 0, nil
+	}
+	writer = Actor{User: u}
+	writer.TextAgent = "waypoint"
+	return writer, project, nil
 }
 
 // ciLimitState is what the hourly check last did for a repo.
@@ -639,21 +702,14 @@ func (s *Service) fileCILimits(ctx context.Context, forgeID int64, repo, level s
 		b.WriteString(seen)
 	}
 	defer forgeLocks.lock(fmt.Sprintf("cilimits:%d:%s", forgeID, strings.ToLower(repo)))()
-	owner := s.repoProjectOwner(ctx, forgeID, repo)
-	project, err := s.attachedProject(ctx, s.db.R, forgeID, repo)
+	writer, project, err := s.repoTaskWriter(ctx, forgeID, repo)
+	if err != nil || project == 0 {
+		return "", err
+	}
+	open, err := s.repoTaskRead(ctx, forgeID, repo, ciLimitTitle(repo))
 	if err != nil {
 		return "", err
 	}
-	if owner == 0 || project == 0 {
-		return "", nil
-	}
-	u, err := s.userByID(ctx, s.db.R, owner)
-	if err != nil || u.Disabled {
-		return "", nil
-	}
-	writer := Actor{User: u}
-	writer.TextAgent = "waypoint"
-	open := s.ciLimitsTask(ctx, forgeID, repo)
 	urge := level == "problem" && (open == "" || s.ciLimitUrged(ctx, forgeID, repo) != open)
 	if urge {
 		b.WriteString("\n" + ciLimitUrgeNote)

@@ -9,6 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -404,6 +405,26 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 		b.WriteString("Earlier review rounds of this change raised these, and the agent marked them as shown. Don't report verified rejections or filed items again unless a rejection's reason is wrong (then say so, and why); re-check any entry marked `unverified` against the code and report it if the problem still stands; spend this review on what they missed.\n<earlier>\n")
 		b.WriteString(strings.Join(lines, "\n"))
 		b.WriteString("\n</earlier>\n\n")
+	}
+	if len(ledger.earlier) >= 1 {
+		roundIdx := 0
+		if bp != nil && bp.LoopEscalation != nil {
+			roundIdx = bp.LoopEscalation.EscalatedAtRound
+		}
+		churn, cerr := s.loadPrePRLoopChurn(ctx, review.id, review.runID.Int64, false, bp, roundIdx)
+		if cerr != nil {
+			s.log.WarnContext(ctx, "pre-PR loop churn read; the round's reviewer isn't told of it", "round", review.id, "err", cerr)
+		}
+		if cerr == nil && churn != nil && churn.report.Tripped {
+			var diffPaths []string
+			if bp != nil && len(bp.Paths) > 0 {
+				diffPaths = bp.Paths
+			}
+			if sec := prchurn.RenderPrePRReviewerSection(churn.roundIndex, churn.report, diffPaths); sec != "" {
+				b.WriteString(strings.TrimLeft(strings.TrimRight(fmt.Sprintf(promptLoopChurn, untrusted(sec)), "\n"), "\n"))
+				b.WriteString("\n\n")
+			}
+		}
 	}
 	return b.String()
 }

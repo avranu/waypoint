@@ -409,24 +409,33 @@ func TestAutopilotLimits(t *testing.T) {
 	if why, _ := autopilotPaused(m, waypointAutopilotDefaults(), a.clockNow()); pauseReason(why) != PauseWeekMax {
 		t.Errorf("92%% of the week, a day before it resets = %q", why)
 	}
-	m.WeekEven, m.WeekResetsAt = ptrOf(93.0), ptrOf(a.clockNow().Add(18*time.Hour))
-	if why, _ := autopilotPaused(m, waypointAutopilotDefaults(), a.clockNow()); why != "" {
+	// Outside the 12h week-end window (18h left), the 90% ceiling still holds strictly.
+	m.WeekEven, m.WeekResetsAt = ptrOf(89.0), ptrOf(a.clockNow().Add(18*time.Hour))
+	if why, _ := autopilotPaused(m, waypointAutopilotDefaults(), a.clockNow()); pauseReason(why) != PauseWeekMax || !strings.Contains(why, "90%") {
 		t.Errorf("92%% of the week, 18 hours before it resets = %q", why)
+	}
+	// Halfway through the 12h week-end window (6h left), the ceiling is 95%.
+	m.WeekEven, m.WeekResetsAt = ptrOf(96.0), ptrOf(a.clockNow().Add(6*time.Hour))
+	if why, _ := autopilotPaused(m, waypointAutopilotDefaults(), a.clockNow()); why != "" {
+		t.Errorf("92%% of the week, 6 hours before it resets = %q", why)
 	}
 	m.WeekPercent = ptrOf(96.0)
 	if why, _ := autopilotPaused(m, waypointAutopilotDefaults(), a.clockNow()); pauseReason(why) != PauseWeekMax || !strings.Contains(why, "95%") {
-		t.Errorf("96%% of the week, 18 hours before it resets = %q", why)
+		t.Errorf("96%% of the week, 6 hours before it resets = %q", why)
 	}
-	for _, left := range []time.Duration{12 * time.Hour, time.Minute} {
-		m.WeekPercent, m.WeekResetsAt = ptrOf(99.5), ptrOf(a.clockNow().Add(left))
-		if why, _ := autopilotPaused(m, waypointAutopilotDefaults(), a.clockNow()); why != "" {
-			t.Errorf("99.5%% of the week, %s before it resets = %q", left, why)
-		}
+	// At the very end (1m left) 99.5% fits under the ramped ceiling; at 12h left it does not.
+	m.WeekPercent, m.WeekResetsAt = ptrOf(99.5), ptrOf(a.clockNow().Add(time.Minute))
+	if why, _ := autopilotPaused(m, waypointAutopilotDefaults(), a.clockNow()); why != "" {
+		t.Errorf("99.5%% of the week, 1m before it resets = %q", why)
+	}
+	m.WeekResetsAt = ptrOf(a.clockNow().Add(12 * time.Hour))
+	if why, _ := autopilotPaused(m, waypointAutopilotDefaults(), a.clockNow()); pauseReason(why) != PauseWeekMax {
+		t.Errorf("99.5%% of the week, 12h before it resets = %q, want PauseWeekMax", why)
 	}
 	five, at := 92.0, a.clockNow().Add(time.Hour)
 	m = &AutopilotMeter{FiveHour: &five, FiveResetsAt: &at}
-	if why, recheck := autopilotPaused(m, waypointAutopilotDefaults(), a.clockNow()); pauseReason(why) != PauseFiveHour || !recheck.Equal(a.clockNow().Add(15*time.Minute)) {
-		t.Errorf("92%% of five hours = %q, recheck %v", why, recheck)
+	if why, recheck := autopilotPaused(m, waypointAutopilotDefaults(), a.clockNow()); pauseReason(why) != PauseFiveHour || !recheck.Equal(at.Add(time.Minute)) {
+		t.Errorf("92%% of five hours = %q, recheck %v (want %v)", why, recheck, at.Add(time.Minute))
 	}
 }
 

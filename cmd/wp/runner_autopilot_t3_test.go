@@ -109,10 +109,10 @@ func TestExecAutopilotStartT3(t *testing.T) {
 		t.Fatalf("outcome state = %q (err=%s), want done", out.State, out.Error)
 	}
 	res, ok := out.Result.(autopilotResult)
-	if !ok || res.Outcome != "started" || res.Via != "t3" {
-		t.Fatalf("result = %+v, want Outcome=started Via=t3", out.Result)
+	if !ok || res.Outcome != "started" || res.Via != "t3" || res.T3ThreadID != "thr_neon_123456" {
+		t.Fatalf("result = %+v, want Outcome=started Via=t3 T3ThreadID=thr_neon_123456", out.Result)
 	}
-	// The branch is how the server finds the thread's session (WP-2334).
+	// The server keeps the branch on the step (next_branch, WP-2334).
 	if res.Branch != "autopilot-wp-2241" {
 		t.Errorf("result branch = %q, want the branch the start made", res.Branch)
 	}
@@ -200,5 +200,93 @@ func TestExecAutopilotStartT3HoldsForBlockingPostWorktree(t *testing.T) {
 	}
 	if nextCalled || len(t3Calls) != 0 {
 		t.Errorf("wp next called = %v, t3 calls = %v; want neither before the hold", nextCalled, t3Calls)
+	}
+}
+
+// Fail closed when wp next fails (e.g. another session already took the task):
+// never launch a duplicate T3 thread.
+func TestExecAutopilotStartT3AbortsWhenWpNextFails(t *testing.T) {
+	repo := initTestGitRepo(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/wanted"):
+			_, _ = w.Write([]byte(`{"wanted":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	origLook, origRunT3, origNext := lookPathT3, runT3, runWpNext
+	defer func() { lookPathT3, runT3, runWpNext = origLook, origRunT3, origNext }()
+	lookPathT3 = func() (string, error) { return "/usr/local/bin/t3", nil }
+	runWpNext = func(context.Context, string, []string, string, string) (string, error) {
+		return "WP-2334 is being worked on by another agent", errors.New("exit status 1")
+	}
+	t3Started := false
+	runT3 = func(_ context.Context, _ string, _ []string, _ []byte, _ ...string) (string, error) {
+		t3Started = true
+		return `{"threadId":"thr_dup"}`, nil
+	}
+
+	p := &runnerProc{
+		c:       &cli{dir: t.TempDir(), cfg: Config{Server: srv.URL, Token: "tok"}},
+		allowed: []string{repo},
+	}
+	run := newRun(time.Minute)
+	run.id, run.token = 42, "job_tok"
+	out := p.execAutopilotStart(context.Background(), run, autopilotJob{
+		Dir: repo, Key: "WP-2334", Title: "Dup guard", Model: "t3/claudeAgent/claude-opus-5-5", Step: 99,
+	})
+	res, ok := out.Result.(autopilotResult)
+	if out.State != "done" || !ok || res.Outcome != "held" || res.Reason != "claim_failed" {
+		t.Fatalf("outcome = %+v (%+v), want held/claim_failed", out, out.Result)
+	}
+	if t3Started {
+		t.Fatal("T3 thread was started even though wp next failed")
+	}
+}
+
+// Fail closed when Waypoint cannot confirm the step is still wanted (e.g.
+// server unreachable): never launch a T3 thread blindly.
+func TestExecAutopilotStartT3FailsClosedWhenServerUnreachable(t *testing.T) {
+	repo := initTestGitRepo(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/wanted") {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	origLook, origRunT3, origNext := lookPathT3, runT3, runWpNext
+	defer func() { lookPathT3, runT3, runWpNext = origLook, origRunT3, origNext }()
+	lookPathT3 = func() (string, error) { return "/usr/local/bin/t3", nil }
+	nextCalled, t3Called := false, false
+	runWpNext = func(context.Context, string, []string, string, string) (string, error) {
+		nextCalled = true
+		return "ok", nil
+	}
+	runT3 = func(_ context.Context, _ string, _ []string, _ []byte, _ ...string) (string, error) {
+		t3Called = true
+		return `{"threadId":"thr_x"}`, nil
+	}
+
+	p := &runnerProc{
+		c:       &cli{dir: t.TempDir(), cfg: Config{Server: srv.URL, Token: "tok"}},
+		allowed: []string{repo},
+	}
+	run := newRun(time.Minute)
+	run.id, run.token = 42, "job_tok"
+	out := p.execAutopilotStart(context.Background(), run, autopilotJob{
+		Dir: repo, Key: "WP-2334", Title: "Unreachable guard", Model: "t3/claudeAgent/claude-opus-5-5", Step: 99,
+	})
+	res, ok := out.Result.(autopilotResult)
+	if out.State != "done" || !ok || res.Outcome != "held" || res.Reason != "server_unreachable" {
+		t.Fatalf("outcome = %+v (%+v), want held/server_unreachable", out, out.Result)
+	}
+	if nextCalled || t3Called {
+		t.Fatalf("nextCalled=%v t3Called=%v, want neither when server unreachable", nextCalled, t3Called)
 	}
 }

@@ -12,12 +12,13 @@ import (
 // RequestLaneSlots, MessageLaneSlots and GatewayLaneSlots are how many jobs
 // of LaneRequest, LaneMessage and LaneGateway a runner runs at once, each
 // beside its other jobs (the runner's requestSlots, messageSlots and
-// gatewaySlots). One runner may run as many audits through the gateway as
-// the gateway takes from all of them.
+// gatewaySlots). A gateway job mostly waits on remote HTTP polls, so a single
+// runner can hold up to GatewayLaneSlots concurrently while server-side active
+// slot accounting and gateway backpressure bound real gateway execution (WP-2362).
 const (
 	RequestLaneSlots = 2
 	MessageLaneSlots = 8
-	GatewayLaneSlots = GatewayTasksInFlight
+	GatewayLaneSlots = 16
 )
 
 // LightLaneSlots is the most reviews and audits a runner with FeatureLightLane
@@ -96,14 +97,25 @@ func (s *Service) queuedWhy(ctx context.Context, j *RunnerJobInfo) string {
 		return "Waiting for one of your runners to come online."
 	}
 	if j.needs.cli == GatewayCLI {
-		n, err := s.gatewayRunning(ctx)
+		st, err := s.gatewaySlotState(ctx)
 		switch {
 		case err != nil:
-		case n >= GatewayTasksInFlight:
-			return fmt.Sprintf("The gateway runs %d of Waypoint's audits at once and %d are running; a runner takes this one when one ends.", GatewayTasksInFlight, n)
-		case j.needs.source == prepAgentSource && n >= GatewayTasksInFlight-prepAgentReserve:
-			return fmt.Sprintf("A prep trial leaves the gateway's last %d task places to audits and %d audits are running; a runner takes it when one ends.", prepAgentReserve, n)
+		case st.backpressure:
+			why := st.backpressureKind
+			if why == "" {
+				why = "busy"
+			}
+			return fmt.Sprintf("The gateway asked to wait (%s) until %s; a runner takes this one then.", why, st.backpressureUntil.UTC().Format("15:04 UTC"))
+		case st.active >= st.effectiveLimit():
+			return fmt.Sprintf("The gateway runs %d of Waypoint's audits at once and %d are running; a runner takes this one when one ends.", st.effectiveLimit(), st.active)
+		case st.active+st.queuedAtGateway >= st.maxTotal:
+			return fmt.Sprintf("The gateway lane holds %d active and %d queued tasks (ceiling %d); a runner takes this one when one frees.", st.active, st.queuedAtGateway, st.maxTotal)
+		case j.needs.source == prepAgentSource && st.active >= st.effectiveLimit()-prepAgentReserve:
+			return fmt.Sprintf("A prep trial leaves the gateway's last %d task places to audits and %d audits are running; a runner takes it when one ends.", prepAgentReserve, st.active)
 		}
+	}
+	if j.Kind == JobAudit && j.Source == auditSource && s.panelDeferralsQ(s.db.R).defers(ctx, j.ID) {
+		return "Waiting for a sibling audit's Haiku panel to finish so this audit can reuse its leads."
 	}
 	var busy []string
 	for _, r := range online {
@@ -196,7 +208,17 @@ func (s *Service) runnerBusyWith(ctx context.Context, r *Runner, j *RunnerJobInf
 	}
 	c := s.capacityOf(r.ID)
 	if c != nil && c.DrainingFor != "" {
-		return fmt.Sprintf("%s is draining to restart on wp %s and takes no new jobs until its running work finishes.", r.Name, c.DrainingFor), nil
+		if !c.DrainingLight {
+			if lane == LaneLight && c.LightStopped != "" {
+				// Memory may be all that keeps a light-open drain shut
+				// (WP-2415): say so too.
+				return fmt.Sprintf("%s is draining to restart on wp %s and takes no new jobs until its running work finishes; its light lane is also stopped while memory is short (%s).", r.Name, c.DrainingFor, c.LightStopped), nil
+			}
+			return fmt.Sprintf("%s is draining to restart on wp %s and takes no new jobs until its running work finishes.", r.Name, c.DrainingFor), nil
+		}
+		if lane != LaneLight {
+			return fmt.Sprintf("%s is draining to restart on wp %s and only takes light audits/reviews until its running agent jobs finish.", r.Name, c.DrainingFor), nil
+		}
 	}
 	places := sideLaneSlots(lane)
 	switch lane {
@@ -387,7 +409,8 @@ func sameClaimPool(r *Runner, a, b jobNeeds) bool {
 // runner, urgent jobs (urgent pull requests' rounds and urgent pull requests'
 // or pre-PR tasks' audits, WP-2287) first, then the rounds at the front of a
 // merge line in queuedFrontRounds's order (WP-1618), then every other non-audit
-// job, then non-urgent pull request audits, then other non-urgent audits,
+// job, then non-urgent audits of armed open/draft pull requests (WP-2349),
+// then other non-urgent pull request audits, then other non-urgent audits,
 // oldest first within each tier.
 func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Runner) (int, error) {
 	front, err := s.queuedFrontRounds(ctx, j.OwnerID)
@@ -398,7 +421,7 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 	for i, f := range front {
 		place[f.id] = i
 	}
-	tier := func(audit, prAudit, urgent bool, id int64) int {
+	tier := func(audit, armedPRAudit, prAudit, urgent bool, id int64) int {
 		switch _, isFront := place[id]; {
 		case urgent:
 			return 0
@@ -406,34 +429,37 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 			return 1
 		case !audit:
 			return 2
-		case prAudit:
+		case armedPRAudit:
 			return 3
+		case prAudit:
+			return 4
 		}
-		return 4
+		return 5
 	}
-	var urgent, prAudit bool
+	var urgent, armedPRAudit, prAudit bool
 	// #nosec G202 -- fixed SQL fragments; values are bound
-	if err := s.db.R.QueryRowContext(ctx, `SELECT `+urgentJob+`, `+prAuditJob+` FROM runner_jobs WHERE id = ?`, j.ID).Scan(&urgent, &prAudit); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT `+urgentJob+`, `+armedPRAuditJob+`, `+prAuditJob+` FROM runner_jobs WHERE id = ?`, j.ID).Scan(&urgent, &armedPRAudit, &prAudit); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return 0, err
 	}
-	mine := tier(j.Kind == JobAudit, prAudit, urgent, j.ID)
+	mine := tier(j.Kind == JobAudit, armedPRAudit, prAudit, urgent, j.ID)
 	// #nosec G202 -- fixed SQL fragments; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, kind, source, label, dir, cli, `+jobFeatureCol+`, target_runner_id, `+urgentJob+`, `+prAuditJob+` FROM runner_jobs
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, kind, source, label, dir, cli, `+jobFeatureCol+`, target_runner_id, `+urgentJob+`, `+armedPRAuditJob+`, `+prAuditJob+` FROM runner_jobs
 		WHERE owner_id = ? AND state = 'queued' AND id != ? ORDER BY id LIMIT 1000`, j.OwnerID, j.ID)
 	if err != nil {
 		return 0, err
 	}
 	defer rows.Close()
 	ahead := 0
+	var auditIDsAhead []int64
 	for rows.Next() {
 		var id int64
 		var n jobNeeds
 		var target sql.NullInt64
-		var u, prA bool
-		if err := rows.Scan(&id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &target, &u, &prA); err != nil {
+		var u, armedPrA, prA bool
+		if err := rows.Scan(&id, &n.kind, &n.source, &n.label, &n.dir, &n.cli, &n.feature, &target, &u, &armedPrA, &prA); err != nil {
 			return 0, err
 		}
-		t := tier(n.kind == JobAudit, prA, u, id)
+		t := tier(n.kind == JobAudit, armedPrA, prA, u, id)
 		before := t < mine
 		if t == mine {
 			if t == 1 {
@@ -448,8 +474,22 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 		if slices.ContainsFunc(online, func(r *Runner) bool {
 			return (!target.Valid || target.Int64 == r.ID) && runnerCanTake(r, n) && sameClaimPool(r, n, j.needs)
 		}) {
+			if n.kind == JobAudit && n.source == auditSource {
+				auditIDsAhead = append(auditIDsAhead, id)
+			} else {
+				ahead++
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	_ = rows.Close()
+	deferrals := s.panelDeferralsQ(s.db.R)
+	for _, id := range auditIDsAhead {
+		if !deferrals.defers(ctx, id) {
 			ahead++
 		}
 	}
-	return ahead, rows.Err()
+	return ahead, nil
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -20,6 +21,9 @@ const (
 
 // sweepAutopilot starts what each project with autopilot on has room for.
 func (s *Service) sweepAutopilot(ctx context.Context) {
+	if err := s.reconcileActiveDispatches(ctx, s.nowMS()); err != nil {
+		s.log.WarnContext(ctx, "autopilot sweep: reconcile active dispatches", "err", err)
+	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT user_id, project_id FROM autopilot_settings WHERE enabled = 1 AND project_id IS NOT NULL`)
 	if err != nil {
 		s.log.WarnContext(ctx, "autopilot sweep", "err", err)
@@ -99,58 +103,48 @@ func (s *Service) ownStartAgent(ctx context.Context, userID, projectID int64) st
 
 // releaseOwnTask gives back the task reserved for a start (a step with no
 // session) that didn't happen, unless a session has taken it up or the
-// reservation lapsed and someone else holds the task now.
+// reservation lapsed and someone else holds the task now. Also closes any
+// unbound prestart run opened for that failed start (WP-1075) and clears
+// active_issue so the task is freed at once. None of it touches the task
+// while another step holds it (active_issue): the open prestart run and
+// claim are that dispatch's then, and the step's own lock goes only while it
+// hasn't started a session (c10226).
 func releaseOwnTask(ctx context.Context, q interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}, stepID int64) error {
-	_, err := q.ExecContext(ctx, `UPDATE issues SET claimed_by = '', claimed_until = NULL, claimed_at = NULL
+}, stepID, now int64) error {
+	if _, err := q.ExecContext(ctx, `UPDATE agent_runs SET ended_at = ?, outcome = 'released'
+		WHERE issue_id = (SELECT next_issue FROM autopilot_steps WHERE id = ? AND next_session IS NULL)
+		  AND session_id IS NULL AND ended_at IS NULL
+		  AND started_at >= (SELECT created_at FROM autopilot_steps WHERE id = ?)
+		  AND NOT EXISTS (SELECT 1 FROM autopilot_steps o WHERE o.active_issue = agent_runs.issue_id AND o.id != ?)`,
+		now, stepID, stepID, stepID); err != nil {
+		return err
+	}
+	if _, err := q.ExecContext(ctx, `UPDATE issues SET claimed_by = '', claimed_until = NULL, claimed_at = NULL
 		WHERE id = (SELECT next_issue FROM autopilot_steps WHERE id = ?)
 		  AND claimed_by != '' AND claimed_by = (SELECT agent FROM autopilot_steps WHERE id = ?)
-		  AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.issue_id = issues.id AND r.ended_at IS NULL)`, stepID, stepID)
+		  AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.issue_id = issues.id AND r.ended_at IS NULL)
+		  AND NOT EXISTS (SELECT 1 FROM autopilot_steps o WHERE o.active_issue = issues.id AND o.id != ?)`, stepID, stepID, stepID); err != nil {
+		return err
+	}
+	_, err := q.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL WHERE id = ? AND state != ?`, stepID, StepStarted)
 	return err
 }
 
-// bindT3BranchSQL binds a T3 start to the open session on the branch the
-// start made (WP-2334). Args: user, project, StepStarted, since.
-const bindT3BranchSQL = `UPDATE autopilot_steps SET next_session = (
+// bindT3ThreadSQL binds a T3 start to the open session in the T3 thread its
+// runner launched (startSessionFitSQL, the rule the hook bind and an explicit
+// take use too), for a start whose session the hook couldn't bind (it ran
+// before the job reported the thread). Args: skewMS, user, project,
+// StepStarted, since.
+const bindT3ThreadSQL = `UPDATE autopilot_steps SET next_session = (
 			SELECT x.id FROM agent_sessions x
-			WHERE x.user_id = autopilot_steps.user_id AND x.branch = autopilot_steps.next_branch AND x.ended_at IS NULL
-			  AND x.started_at >= autopilot_steps.created_at
-			  AND (x.issue_id IS NULL OR x.issue_id = autopilot_steps.next_issue)
-			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id)
+			WHERE ` + startSessionFitSQL + `
 			ORDER BY x.id LIMIT 1),
 			next_session_at = coalesce(next_session_at, updated_at)
-		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_branch != '' AND next_issue IS NOT NULL AND updated_at > ?`
+		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_thread_id != '' AND next_issue IS NOT NULL AND updated_at > ?`
 
-// bindOwnSessions fills in the session of a start whose session Waypoint
-// hadn't heard of when its job finished: the first run on its task since, or
-// (for prestarted T3 sessions) the first worktree session that consumed an
-// autopilot kickoff prompt in the project since the step began, or the
-// session on the branch a T3 start reported.
-// Without it the session would stop counting against the limit after that run.
-// Only a session that began after the step can be it: a person's session
-// already running never is. The first two also need a worktree, as
-// autopilot's sessions have. The third does not ask for one (WP-2334 dropped
-// the test; whether production T3 rows carry the flag is not established,
-// WP-2345) and rests on the branch, which is unique to the start: an open
-// session of the user that began after the step on that very branch.
-// A start that reported its branch is not bound by a run: its session is the
-// one on that branch, and another session's run on the task would take the
-// step from it (audit 4251.1).
-func (s *Service) bindOwnSessions(ctx context.Context, userID, projectID, now int64) error {
-	since := now - (24 * time.Hour).Milliseconds()
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET next_session = (SELECT r.session_id FROM agent_runs r JOIN agent_sessions x ON x.id = r.session_id
-			WHERE r.issue_id = autopilot_steps.next_issue AND x.user_id = autopilot_steps.user_id AND x.worktree = 1
-			  AND x.started_at >= autopilot_steps.created_at AND r.started_at >= autopilot_steps.created_at ORDER BY r.started_at, r.id LIMIT 1),
-			next_session_at = coalesce(next_session_at, updated_at)
-		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_branch = '' AND next_issue IS NOT NULL AND updated_at > ?`,
-		userID, projectID, StepStarted, since); err != nil {
-		return err
-	}
-	// Prestarted T3 sessions claim the task before the session exists (so
-	// agent_runs.session_id starts NULL) and consume an unbound TypedKickoff
-	// record on their first hook; bind the step, session, and open run together.
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET next_session = (
+// bindPrestartedSQL binds the step of a prestarted T3 session (see bindOwnSessions).
+const bindPrestartedSQL = `UPDATE autopilot_steps SET next_session = (
 			SELECT x.id FROM agent_sessions x
 			JOIN typed_prompts tp ON tp.session_id = x.id AND tp.kind = ? AND tp.consumed_at >= autopilot_steps.created_at
 			WHERE x.user_id = autopilot_steps.user_id AND x.worktree = 1 AND x.started_at >= autopilot_steps.created_at
@@ -160,16 +154,46 @@ func (s *Service) bindOwnSessions(ctx context.Context, userID, projectID, now in
 			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = x.id)
 			ORDER BY tp.consumed_at, x.id LIMIT 1),
 			next_session_at = coalesce(next_session_at, updated_at)
+		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_issue IS NOT NULL AND updated_at > ?`
+
+// bindOwnSessions fills in the session of a start whose session Waypoint
+// hadn't heard of when its job finished: the first run on its task since,
+// the session that consumed its step-tagged kickoff prompt, the open session
+// in the T3 thread its runner launched, or (for prestarted T3 sessions) the
+// first worktree session that consumed an autopilot kickoff prompt in the
+// project since the step began.
+func (s *Service) bindOwnSessions(ctx context.Context, userID, projectID, now int64) error {
+	since := now - (24 * time.Hour).Milliseconds()
+	skew := t3BindClockSkew.Milliseconds()
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET next_session = (SELECT r.session_id FROM agent_runs r JOIN agent_sessions x ON x.id = r.session_id
+			WHERE r.issue_id = autopilot_steps.next_issue AND x.user_id = autopilot_steps.user_id AND x.worktree = 1
+			  AND x.started_at >= autopilot_steps.created_at - ? AND r.started_at >= autopilot_steps.created_at - ? ORDER BY r.started_at, r.id LIMIT 1),
+			next_session_at = coalesce(next_session_at, updated_at)
+		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_issue IS NOT NULL AND updated_at > ?`,
+		skew, skew, userID, projectID, StepStarted, since); err != nil {
+		return err
+	}
+	// Exact step_id bind from a consumed TypedKickoff record (zero clock/branch ambiguity).
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET next_session = (
+			SELECT tp.session_id FROM typed_prompts tp
+			WHERE tp.step_id = autopilot_steps.id AND tp.kind = ? AND tp.session_id IS NOT NULL
+			  AND NOT EXISTS (SELECT 1 FROM autopilot_steps other WHERE other.next_session = tp.session_id)
+			ORDER BY tp.consumed_at, tp.id LIMIT 1),
+			next_session_at = coalesce(next_session_at, updated_at)
 		WHERE user_id = ? AND project_id = ? AND session_id IS NULL AND state = ? AND next_session IS NULL AND next_issue IS NOT NULL AND updated_at > ?`,
 		TypedKickoff, userID, projectID, StepStarted, since); err != nil {
 		return err
 	}
-	// A T3 start reports the branch it made for its session (unique per start,
-	// t3BranchName). Its hooks carry that branch, and no other session can:
-	// the session must be the user's, begun after the step, still open, on
-	// that branch, and not bound to another step (WP-2334).
-	if _, err := s.db.W.ExecContext(ctx, bindT3BranchSQL,
-		userID, projectID, StepStarted, since); err != nil {
+	// Prestarted T3 sessions claim the task before the session exists (so
+	// agent_runs.session_id starts NULL) and consume an unbound TypedKickoff
+	// record on their first hook; bind the step, session, and open run together.
+	if _, err := s.db.W.ExecContext(ctx, bindPrestartedSQL,
+		TypedKickoff, userID, projectID, StepStarted, since); err != nil {
+		return err
+	}
+	// T3 thread bind (indexed, O(log N) under the write lock).
+	if _, err := s.db.W.ExecContext(ctx, bindT3ThreadSQL,
+		skew, userID, projectID, StepStarted, since); err != nil {
 		return err
 	}
 	if _, err := s.db.W.ExecContext(ctx, `UPDATE agent_runs SET session_id = (
@@ -240,6 +264,9 @@ func (s *Service) sweepProject(ctx context.Context, userID, projectID int64, spe
 	if err := s.bindOwnSessions(ctx, userID, projectID, now); err != nil {
 		return false, err
 	}
+	if err := s.reconcileActiveDispatches(ctx, now); err != nil {
+		return false, err
+	}
 	if last != nil && (last.state == StepStarting || ownStartHeldOff(last, now)) {
 		return false, nil
 	}
@@ -248,10 +275,18 @@ func (s *Service) sweepProject(ctx context.Context, userID, projectID int64, spe
 	if err != nil {
 		return false, err
 	}
-	if why, _ := autopilotPaused(m, lim, s.now()); why != "" {
+	nowTime := s.now()
+	if why, _ := autopilotPaused(m, lim, nowTime); why != "" {
 		return false, nil
 	}
 	extra := spend != nil && spend.Start
+	if extra && m.WeekResetsAt != nil {
+		// Respect a project-level week_end_hours override: never allow a
+		// spend-left start before this project's own week-end window opens.
+		if end := valueOf(lim.WeekEndHours); end <= 0 || m.WeekResetsAt.Sub(nowTime).Hours() > end {
+			extra = false
+		}
+	}
 	paceWait, _, _, err := s.autopilotPace(ctx, s.db.R, userID, projectID, lim, now, false)
 	if err != nil || paceWait != "" && !extra {
 		return false, err
@@ -313,11 +348,14 @@ func (s *Service) sweepProject(ctx context.Context, userID, projectID int64, spe
 	if err != nil || claimed == nil {
 		return false, err
 	}
+	s.log.InfoContext(ctx, "autopilot sweep starting session",
+		"user", userID, "project", key, "step", claimed.id, "pool", spec.QuotaPool, "model", spec.Raw,
+		"spend", claimed.spend, "week_pct", valueOf(m.WeekPercent), "week_even", valueOf(m.WeekEven), "quota_unknown", m.QuotaUnknown)
 	return claimed.spend, s.startOwnSession(ctx, claimed, actor, user, place, lim, now)
 }
 
-// claimOwnStart is the cap (WP-ADR72): autopilot still on, the pace still
-// allowing a start, nothing of its own starting, room under the limit, and
+// claimOwnStart is the cap (WP-ADR72): autopilot still on, the quota and pace
+// still allowing a start, nothing of its own starting, room under the limit, and
 // the row that holds the place, all in one transaction, so two checks at once
 // can't both see room. nil: no room after all. With spend, the start is one
 // to use what's left of the week (WP-262): the cap across the person's
@@ -328,6 +366,9 @@ func (s *Service) claimOwnStart(ctx context.Context, userID, projectID int64, la
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
 		on, lim, err := s.autopilotFor(ctx, t, userID, projectID)
 		if err != nil || !on || valueOf(lim.AtOnce) == 0 {
+			return err
+		}
+		if why, err := s.autopilotPausedInTx(ctx, t, userID, lim.autopilotModelSpec().QuotaPool, lim, msTime(now)); err != nil || why != "" {
 			return err
 		}
 		if spend == nil {
@@ -387,18 +428,23 @@ func (s *Service) startOwnSession(ctx context.Context, st *stepRow, actor *Actor
 	job, err := enqueueRunnerJob(ctx, s, &Actor{User: user}, RunnerJobInput{Kind: JobAutopilotStart, OwnerID: st.userID, RunnerID: place.RunnerID, Input: raw,
 		Source: autopilotSource, SourceID: st.id, ProjectID: st.projectID})
 	if err != nil {
+		// Nothing was queued: ownStartFailed's stepUpdate drops the step's
+		// lock while it is still starting.
 		s.releaseReserved(ctx, next.ID, actor.Agent)
 		s.ownStartFailed(ctx, st, WaitRunner, next.Key, "couldn't queue the runner job: "+err.Error())
 		return nil
 	}
-	res, err := s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET reason = '', detail = ?, next_issue = ?, job_id = ?, agent = ?, updated_at = ? WHERE id = ? AND state = ?`,
-		"starting a session of its own for "+next.Key+spendWords(st.spend), next.ID, job.ID, actor.Agent, now, st.id, StepStarting)
+	res, err := s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET reason = '', detail = ?, next_issue = ?, active_issue = ?, job_id = ?, agent = ?, updated_at = ? WHERE id = ? AND state = ?`,
+		"starting a session of its own for "+next.Key+spendWords(st.spend), next.ID, next.ID, job.ID, actor.Agent, now, st.id, StepStarting)
 	if err != nil {
+		// The queued job isn't the step's, so it finds the step unwanted
+		// before it claims anything; ownStartFailed's stepUpdate drops the
+		// lock while the step is still starting.
 		s.releaseReserved(ctx, next.ID, actor.Agent)
 		s.ownStartFailed(ctx, st, WaitRunner, next.Key, "couldn't record the runner job: "+err.Error())
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
+	if n, _ := res.RowsAffected(); n == 0 && s.dropDeadStepLock(ctx, next.ID) {
 		s.releaseReserved(ctx, next.ID, actor.Agent)
 	}
 	return nil
@@ -423,8 +469,51 @@ func (s *Service) ownStartFinished(ctx context.Context, st *stepRow, job *Runner
 	switch {
 	case job.State == "done" && res.Outcome == "started":
 		var next sql.NullInt64
+		var t3Warning string
 		if res.NewCLI != "" {
 			_ = s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions WHERE user_id = ? AND cli_id = ? AND worktree = 1 AND started_at >= (SELECT created_at FROM autopilot_steps WHERE id = ?) AND (issue_id = ? OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = agent_sessions.id AND r.issue_id = ?)) ORDER BY id DESC LIMIT 1`, st.userID, res.NewCLI, st.id, st.nextIssue.Int64, st.nextIssue.Int64).Scan(&next)
+		}
+		if res.Via == "t3" {
+			if tid := cleanT3ThreadID(res.T3ThreadID); tid != "" {
+				if !next.Valid {
+					// Only the name of the runner that ran the job is the
+					// machine its sessions report (a job's label names a
+					// runner group, not a machine): with no runner, match by
+					// the thread alone, never by cwd on any machine (4389.8).
+					wt := strings.TrimSpace(res.Worktree)
+					var mach string
+					if job.RunnerID != nil && *job.RunnerID != 0 {
+						if err := s.db.R.QueryRowContext(ctx, `SELECT name FROM runners WHERE id = ?`, *job.RunnerID).Scan(&mach); err != nil && !errors.Is(err, sql.ErrNoRows) {
+							s.log.WarnContext(ctx, "autopilot: the machine of a T3 start", "step", st.id, "err", err)
+						}
+					}
+					// A session already in another T3 thread is not this one.
+					// One in no thread is only when it came in by CLI header
+					// (via_header): a harness with no hooks has no other way
+					// to say which thread it runs in. A session with hooks
+					// reports its thread itself (T3CODE_THREAD_ID), so one
+					// that reported none runs outside T3, a person's own in
+					// the start's worktree included (startSessionHostSQL).
+					if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM agent_sessions
+						WHERE user_id = ? AND started_at >= (SELECT created_at FROM autopilot_steps WHERE id = ?)
+						  AND (t3_thread_id = ? OR (t3_thread_id = '' AND via_header = 1 AND ? != '' AND ? != '' AND cwd = ? AND machine = ?))
+						ORDER BY (t3_thread_id = ?) DESC, id DESC LIMIT 1`,
+						st.userID, st.id, tid, wt, mach, wt, mach, tid).Scan(&next); err != nil && !errors.Is(err, sql.ErrNoRows) {
+						s.log.WarnContext(ctx, "autopilot: the session of a T3 start", "step", st.id, "err", err)
+					}
+				}
+				if next.Valid {
+					// The thread the runner just started the session in is
+					// where it runs now: it replaces whatever host was
+					// recorded before, as a SessionStart does.
+					if _, err := s.db.W.ExecContext(ctx, `UPDATE agent_sessions SET t3_thread_id = ?, tmux_pane = '' WHERE id = ?`, tid, next.Int64); err != nil {
+						s.log.WarnContext(ctx, "autopilot: record a T3 start's thread", "step", st.id, "session", next.Int64, "err", err)
+						t3Warning = "its T3 thread couldn't be recorded, so review findings reach it only when it runs wp"
+					}
+				} else {
+					s.log.InfoContext(ctx, "autopilot: no session yet for a T3 start's thread; its hooks record it", "step", st.id, "thread", tid)
+				}
+			}
 		}
 		detail := nextKey + " started in a session of its own" + spendWords(st.spend)
 		if res.Via == "t3" {
@@ -436,8 +525,11 @@ func (s *Service) ownStartFinished(ctx context.Context, st *stepRow, job *Runner
 		if res.Warning != "" {
 			detail += " (" + res.Warning + ")"
 		}
-		_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET state = ?, reason = '', notified = '', detail = ?, next_session = ?, next_session_at = ?, next_branch = ?, attempts = 0, updated_at = ? WHERE id = ? AND state = ?`,
-			StepStarted, excerpt(detail, 300), next, now, res.Branch, now, st.id, StepStarting)
+		if t3Warning != "" {
+			detail += " (" + t3Warning + ")"
+		}
+		_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET state = ?, reason = '', notified = '', detail = ?, next_session = coalesce(?, next_session), next_session_at = coalesce(next_session_at, ?), next_branch = ?, next_thread_id = ?, next_worktree = ?, active_issue = coalesce(active_issue, next_issue), attempts = 0, updated_at = ? WHERE id = ? AND state = ?`,
+			StepStarted, excerpt(detail, 300), next, now, res.Branch, res.T3ThreadID, res.Worktree, now, st.id, StepStarting)
 		if next.Valid {
 			project := sql.NullInt64{Int64: st.projectID, Valid: true}
 			if err := s.write(ctx, SystemActor(), func(t *tx) error {
@@ -449,8 +541,12 @@ func (s *Service) ownStartFinished(ctx context.Context, st *stepRow, job *Runner
 			}
 		}
 	case job.State == "done" && res.Outcome == "unwanted":
+		// Only reached for the step's own job while it is starting: the
+		// runner may already have claimed the task with its prestart take
+		// when it found the step unwanted, so give that back too (c10225).
+		_ = releaseOwnTask(ctx, s.db.W, st.id, now)
 	default:
-		_ = releaseOwnTask(ctx, s.db.W, st.id)
+		_ = releaseOwnTask(ctx, s.db.W, st.id, now)
 		reason := WaitJob
 		if res.Outcome == "held" && res.Reason != "" {
 			reason = res.Reason
@@ -462,16 +558,41 @@ func (s *Service) ownStartFinished(ctx context.Context, st *stepRow, job *Runner
 // ownStartLanded: the start was stopped too late and its job reports a
 // session all the same. It is running and took its task with wp next, so the
 // step points at it and it counts against the limit; the step stays stopped.
+// A job that started nothing gives back what it may have claimed.
 func (s *Service) ownStartLanded(ctx context.Context, st *stepRow, jobID int64) {
 	if st.sessionID != 0 || st.state != StepStopped {
 		return
 	}
 	job, err := lookupRunnerJob(ctx, s, jobID)
-	if err != nil || job.State != "done" {
+	if err != nil {
 		return
 	}
 	var res AutopilotJobResult
-	if json.Unmarshal(job.Result, &res) != nil || res.Outcome != "started" || res.NewCLI == "" {
+	if job.State != "done" || json.Unmarshal(job.Result, &res) != nil || res.Outcome != "started" {
+		// stopOwnStart gave back what the start held when it stopped it, but
+		// the job may have claimed the task with its prestart take after
+		// that and then found the step unwanted, or failed: give that back
+		// too, or it stays claimed with nothing at work on it (c10225).
+		if job.State == "done" || job.State == "failed" || job.State == "cancelled" {
+			_ = releaseOwnTask(ctx, s.db.W, st.id, s.nowMS())
+		}
+		return
+	}
+	if res.Branch != "" || res.T3ThreadID != "" || res.Worktree != "" {
+		_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET next_branch = coalesce(NULLIF(?, ''), next_branch), next_thread_id = coalesce(NULLIF(?, ''), next_thread_id), next_worktree = coalesce(NULLIF(?, ''), next_worktree) WHERE id = ?`,
+			res.Branch, res.T3ThreadID, res.Worktree, st.id)
+	}
+	if res.NewCLI == "" {
+		if res.Via == "t3" && st.nextIssue.Valid {
+			// A T3 start has no session to point at yet: the step goes back to
+			// started, holding its task like any other T3 start (thread bind,
+			// liveness, the unbound-start ceiling). Left stopped it held
+			// nothing, and once the claim's lease lapsed the sweep started the
+			// task again (WP-2334, audit 4660.1). Another step holding the
+			// task (active_issue's unique index) keeps it: nothing changes.
+			_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET state = ?, active_issue = coalesce(active_issue, next_issue), updated_at = ? WHERE id = ? AND state = ?`,
+				StepStarted, s.nowMS(), st.id, StepStopped)
+		}
 		return
 	}
 	_, _ = s.db.W.ExecContext(ctx, `UPDATE autopilot_steps SET next_session = (SELECT id FROM agent_sessions WHERE user_id = ? AND cli_id = ? AND worktree = 1 AND started_at >= autopilot_steps.created_at AND (issue_id = autopilot_steps.next_issue OR EXISTS (SELECT 1 FROM agent_runs r WHERE r.session_id = agent_sessions.id AND r.issue_id = autopilot_steps.next_issue)) ORDER BY id DESC LIMIT 1), next_session_at = coalesce(next_session_at, updated_at) WHERE id = ? AND next_issue IS NOT NULL`, st.userID, res.NewCLI, st.id)
@@ -523,12 +644,13 @@ func (s *Service) stopOwnStart(ctx context.Context, t *tx, id int64, reason, det
 	} else if err != nil {
 		return err
 	}
+	now := s.nowMS()
 	if state == StepStarting && next.Valid {
-		if err := releaseOwnTask(ctx, t, id); err != nil {
+		if err := releaseOwnTask(ctx, t, id, now); err != nil {
 			return err
 		}
 	}
-	_, err = t.ExecContext(ctx, `UPDATE autopilot_steps SET state = ?, reason = ?, detail = ?, updated_at = ? WHERE id = ?`, StepStopped, reason, detail, s.nowMS(), id)
+	_, err = t.ExecContext(ctx, `UPDATE autopilot_steps SET state = ?, reason = ?, detail = ?, active_issue = NULL, updated_at = ? WHERE id = ?`, StepStopped, reason, detail, now, id)
 	return err
 }
 

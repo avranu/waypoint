@@ -326,6 +326,15 @@ func (s *Service) deferComments(ctx context.Context, actor *Actor, list []*PRRev
 		byPR[rc.prID] = append(byPR[rc.prID], rc)
 	}
 	by := rcByActor(actor)
+	// No follow-up is filed for a finding reopened since its comment was read.
+	for _, rc := range list {
+		if reopened, err := s.findingReopened(ctx, s.db.R, rc); err != nil {
+			return err
+		} else if reopened {
+			return &findingReopenedError{ref: rc.Ref}
+		}
+	}
+	var refused error
 	for _, id := range order {
 		pr := prs[id]
 		key, err := s.fileDeferred(ctx, actor, pr, byPR[id], why)
@@ -334,13 +343,14 @@ func (s *Service) deferComments(ctx context.Context, actor *Actor, list []*PRRev
 		}
 		note := fmt.Sprintf("Filed as %s: %s", key, why)
 		for _, rc := range byPR[id] {
-			if err := s.markComment(ctx, pr, rc, VerdictDeferred, note, "", by, s.roundOf(ctx, pr.ID)); err != nil {
+			if err := s.markComment(ctx, pr, rc, VerdictDeferred, note, "", by, s.roundOf(ctx, pr.ID)); keepReopened(&refused, err) {
 				return err
+			} else if err == nil {
+				rc.Note = note
 			}
-			rc.Note = note
 		}
 	}
-	return nil
+	return refused
 }
 
 // prFootprint is what a pull request was when it shipped (when its first
@@ -549,7 +559,7 @@ func (m footprintRounds) grew(ref footprintAt) bool {
 // known; an earlier check's audit that can't be read is an error.
 func (s *Service) footprintNow(ctx context.Context, b *Babysit, pr *PullRequest) (prFootprint, string, bool, error) {
 	fp := s.footprintOf(ctx, pr.ID)
-	if b == nil || fp.Ship == nil || !fp.Ship.Known || pr.HeadSHA == "" {
+	if b == nil || fp.Ship == nil || !fp.Ship.Known || pr.HeadSHA == "" || (pr.State == "draft" && pr.ArmedAt == nil) {
 		return fp, "", false, nil
 	}
 	// The head's own audit is a follow-up that answers the scope question

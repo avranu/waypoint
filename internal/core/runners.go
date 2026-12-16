@@ -167,12 +167,13 @@ var runnerFeatures = []string{FeatureWorkClock, FeatureConfine, FeatureAutopilot
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
 type runnerState struct {
-	mu          sync.Mutex
-	wake        chan struct{}
-	lastEmit    map[int64]time.Time
-	pruned      time.Time
-	capacity    map[int64]RunnerCapacity
-	drainLeases map[int64]drainLease
+	mu               sync.Mutex
+	wake             chan struct{}
+	lastEmit         map[int64]time.Time
+	pruned           time.Time
+	capacity         map[int64]RunnerCapacity
+	drainLeases      map[int64]drainLease
+	claimBeforeWrite func(attempt int) // test-only hook before claimRunnerJob enters s.write
 }
 
 // drainLease records which runner of an owner currently holds permission to
@@ -693,7 +694,11 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 		free = 0
 	}
 	if in.Capacity != nil {
-		s.noteCapacity(r.ID, in.Capacity)
+		c := *in.Capacity
+		// The runner says whether its drain keeps the light lane open (it
+		// can be open with every light slot busy, which its lanes alone
+		// can't show); clean() drops the claim when nothing backs it.
+		s.noteCapacity(r.ID, &c)
 	} else {
 		s.clearCapacity(r.ID)
 	}
@@ -817,6 +822,7 @@ func (s *Service) coordinateDrain(ctx context.Context, r *Runner, wantDrain, alr
 		if alreadyDraining {
 			if c, ok := s.runners.capacity[r.ID]; ok && c.DrainingFor != "" {
 				c.DrainingFor = ""
+				c.DrainingLight = false
 				s.runners.capacity[r.ID] = c
 			}
 		}
@@ -838,7 +844,8 @@ func (s *Service) coordinateDrain(ctx context.Context, r *Runner, wantDrain, alr
 // report and fails jobs the runner no longer knows about.
 func (s *Service) runnerSeen(ctx context.Context, actor *Actor, r *Runner, in RunnerPoll) error {
 	now := s.nowMS()
-	return s.write(ctx, actor, func(t *tx) error {
+	var failedLost bool
+	err := s.write(ctx, actor, func(t *tx) error {
 		if in.CLIs != nil {
 			var reg RunnerRegistration
 			reg.Name, reg.CLIs = "x", *in.CLIs
@@ -890,8 +897,13 @@ func (s *Service) runnerSeen(ctx context.Context, actor *Actor, r *Runner, in Ru
 				return err
 			}
 		}
+		failedLost = len(lost) > 0
 		return nil
 	})
+	if err == nil && failedLost {
+		s.kickRunners()
+	}
+	return err
 }
 
 func cancelsForSQL(runnerID int64, running []int64, cutoff int64) (string, []any) {
@@ -990,9 +1002,10 @@ func runnerCanTake(r *Runner, n jobNeeds) bool {
 // of urgent pull requests and urgent pre-PR tasks/branches (WP-686, WP-2287),
 // then the rounds at the front of a merge line, which claimRunnerJob takes by
 // frontRounds, not from this list (WP-1618, WP-ADR149), every non-audit kind,
-// then non-urgent audits of pull requests, then the other audits. Each lists
-// its jobs oldest first; the parameters are the owner, the runner, JobAudit,
-// auditSource, the id to start after and a page size.
+// non-urgent audits of armed open/draft pull requests (WP-2349), then
+// non-urgent audits of unarmed/closed pull requests, then the other audits.
+// Each lists its jobs oldest first; the parameters are the owner, the runner,
+// JobAudit, auditSource, the id to start after and a page size.
 const claimUrgent = 0
 
 var claimOrder = []string{
@@ -1001,7 +1014,9 @@ var claimOrder = []string{
 	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
 		AND kind != ?3 AND id > ?5 ORDER BY id LIMIT ?6`,
 	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
-		AND kind = ?3 AND source = ?4 AND source_id IN (SELECT id FROM code_audits WHERE pr_id IS NOT NULL) AND id > ?5 ORDER BY id LIMIT ?6`,
+		AND ` + armedPRAuditJob + ` AND id > ?5 ORDER BY id LIMIT ?6`,
+	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
+		AND kind = ?3 AND source = ?4 AND source_id IN (SELECT id FROM code_audits WHERE pr_id IS NOT NULL) AND NOT ` + armedPRAuditJob + ` AND id > ?5 ORDER BY id LIMIT ?6`,
 	`SELECT id, kind, source, label, dir, cli, ` + jobFeatureCol + ` FROM runner_jobs WHERE owner_id = ?1 AND state = 'queued' AND (target_runner_id IS NULL OR target_runner_id = ?2)
 		AND kind = ?3 AND NOT (source = ?4 AND source_id IN (SELECT id FROM code_audits WHERE pr_id IS NOT NULL)) AND id > ?5 ORDER BY id LIMIT ?6`,
 }
@@ -1016,21 +1031,27 @@ const jobFeatureCol = `CASE WHEN kind = '` + JobSession + `' AND coalesce(json_e
 const jobFeatureColJ = `CASE WHEN j.kind = '` + JobSession + `' AND coalesce(json_extract(j.input, '$.kickoff'), '') != '' THEN '` + FeatureTaskKickoff + `' ELSE '' END`
 
 // claimable lists up to ten queued jobs of one claimOrder query that the
-// runner may take. It looks through the queue a page at a time: older jobs
+// runner may take, leaving out reviewer audits that defer to a sibling's
+// panel (deferrals). It looks through the queue a page at a time: older jobs
 // this runner can't take must not hide the ones it can.
-func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []string) ([]int64, error) {
+func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []string, deferrals *panelDeferrals) ([]int64, error) {
 	const page = 100
 	var ids []int64
-	inGateway, err := s.gatewayRunning(ctx)
+	gwState, err := s.gatewaySlotState(ctx)
 	if err != nil {
 		return nil, err
 	}
-	gatewayFull, prepFull := inGateway >= GatewayTasksInFlight, inGateway >= GatewayTasksInFlight-prepAgentReserve
+	gatewayFull, prepFull := gwState.gatewayFull(), gwState.prepFull()
 	for after := int64(0); len(ids) < 10; {
 		rows, err := s.db.R.QueryContext(ctx, q, r.Owner.ID, r.ID, JobAudit, auditSource, after, page)
 		if err != nil {
 			return nil, err
 		}
+		type cand struct {
+			id      int64
+			isAudit bool
+		}
+		var pageCands []cand
 		seen := 0
 		for rows.Next() {
 			var id int64
@@ -1044,12 +1065,21 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 				continue
 			}
 			if _, ok := claimLane(r, n, lanes); ok && runnerCanTake(r, n) {
-				ids = append(ids, id)
+				pageCands = append(pageCands, cand{id: id, isAudit: n.kind == JobAudit && n.source == auditSource})
 			}
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return nil, err
+		}
+		for _, c := range pageCands {
+			if c.isAudit && deferrals.defers(ctx, c.id) {
+				continue
+			}
+			ids = append(ids, c.id)
+			if len(ids) == 10 {
+				break
+			}
 		}
 		if seen < page {
 			break
@@ -1127,106 +1157,122 @@ func (s *Service) frontRounds(ctx context.Context, r *Runner, lanes []string) ([
 // round of a pull request at the front of its merge
 // line, the line served least recently first (frontRounds): a round of a
 // pull request further back must not hold up the one the line waits for
-// (WP-1618, WP-ADR149). Non-urgent audits come after every other kind, and
-// an audit of a pull request before other audits: those are background
-// reads, and a batch of them queued at once would otherwise hold the runner
-// for hours while babysit rounds, autopilot steps, sessions and the audit a
-// pull request waits for queue behind them (WP-356). Only jobs of the
+// (WP-1618, WP-ADR149). Non-urgent audits come after every other kind, with
+// audits of armed open/draft pull requests ahead of unarmed pull request
+// audits (WP-2349), and pull request audits ahead of other audits: those are
+// background reads, and a batch of them queued at once would otherwise hold
+// the runner for hours while babysit rounds, autopilot steps, sessions and the
+// audit an armed pull request waits for queue behind them (WP-356). Only jobs
 // poll's lanes, when it names some (WP-366). A round audit's job gets the
 // round's finished panel runs set in its input as it is claimed
 // (withPriorPanel), one read of the round's helper runs per such claim.
 func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, lanes []string) (*RunnerClaim, error) {
-	var ids []int64
-	var err error
-	for i, q := range claimOrder {
-		if i == claimUrgent+1 {
-			if ids, err = s.frontRounds(ctx, r, lanes); err != nil || len(ids) > 0 {
+	// Retry once if every candidate in a higher tier was freshly deferred
+	// inside the write tx (e.g. a concurrent runner claimed the panel-owning
+	// sibling between claimable() and s.write()), so this runner can fall
+	// through to claimable lower-tier work in the same poll (WP-2398).
+	for attempt := range 2 {
+		var ids []int64
+		var err error
+		deferrals := s.panelDeferralsQ(s.db.R)
+		for i, q := range claimOrder {
+			if i == claimUrgent+1 {
+				if ids, err = s.frontRounds(ctx, r, lanes); err != nil || len(ids) > 0 {
+					break
+				}
+			}
+			if ids, err = s.claimable(ctx, r, q, lanes, deferrals); err != nil || len(ids) > 0 {
 				break
 			}
 		}
-		if ids, err = s.claimable(ctx, r, q, lanes); err != nil || len(ids) > 0 {
-			break
+		if err != nil || len(ids) == 0 {
+			return nil, err
 		}
-	}
-	if err != nil || len(ids) == 0 {
-		return nil, err
-	}
-	s.settleCandidateAuditSiblings(ctx, ids)
-	signer := s.sandboxSigner(ctx, r)
-	var claim *RunnerClaim
-	err = s.write(ctx, actor, func(t *tx) error {
-		for _, id := range ids {
-			var c RunnerClaim
-			var input string
-			var source, cli string
-			var sid int64
-			var project sql.NullInt64
-			err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET state = 'running', runner_id = ?, runner_name = ?, started_at = ?, attempts = attempts + 1
-				WHERE id = ? AND state = 'queued' RETURNING id, kind, title, input, timeout, source, source_id, project_id, cli`, r.ID, r.Name, s.nowMS(), id).Scan(&c.ID, &c.Kind, &c.Title, &input, &c.Timeout, &source, &sid, &project, &cli)
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			c.Input = json.RawMessage(input)
-			if c.Kind == JobAudit && source == auditSource {
-				updated, strippedPanel := s.applyPriorPanelQ(ctx, t, c.ID, c.Input, sid)
-				if strippedPanel {
-					if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET input = ? WHERE id = ?`, string(updated), c.ID); err != nil {
+		s.settleCandidateAuditSiblings(ctx, ids)
+		if hook := s.runners.claimBeforeWrite; hook != nil {
+			hook(attempt)
+		}
+		signer := s.sandboxSigner(ctx, r)
+		var claim *RunnerClaim
+		deferred := false
+		err = s.write(ctx, actor, func(t *tx) error {
+			inTx := s.panelDeferralsQ(t)
+			for _, id := range ids {
+				if inTx.defers(ctx, id) {
+					deferred = true
+					s.log.InfoContext(ctx, "deferring sibling audit claim while sibling panel runs", "job", id)
+					continue
+				}
+				var c RunnerClaim
+				var input string
+				var source, cli string
+				var sid int64
+				var project sql.NullInt64
+				err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET state = 'running', runner_id = ?, runner_name = ?, started_at = ?, attempts = attempts + 1
+					WHERE id = ? AND state = 'queued' RETURNING id, kind, title, input, timeout, source, source_id, project_id, cli`, r.ID, r.Name, s.nowMS(), id).Scan(&c.ID, &c.Kind, &c.Title, &input, &c.Timeout, &source, &sid, &project, &cli)
+				if errors.Is(err, sql.ErrNoRows) {
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				c.Input = json.RawMessage(input)
+				if c.Kind == JobAudit && source == auditSource {
+					updated := s.applyPriorPanelQ(ctx, t, c.ID, c.Input, sid)
+					if !slices.Contains(r.Features, FeatureTieredHelpers) {
+						updated = stripTieredJudgeChecks(updated)
+					}
+					c.Input = updated
+				}
+				if !slices.Contains(r.Features, FeatureWorkClock) {
+					var in struct {
+						WorkTimeout int `json:"work_timeout"`
+					}
+					if json.Unmarshal(c.Input, &in) == nil && in.WorkTimeout > 0 && in.WorkTimeout < c.Timeout {
+						c.Timeout = in.WorkTimeout
+					}
+				}
+				if err := s.recordHandedOver(ctx, t, c.Kind, c.Input, source, c.Timeout, r.Owner.ID); err != nil {
+					return err
+				}
+				c.Lane, _ = claimLane(r, jobNeeds{kind: c.Kind, source: source, cli: cli}, lanes)
+				if agent, ok := jobTokenAgent(c.Kind, c.Input); ok {
+					if c.Token, err = t.mintJobToken(ctx, c.ID, r.Owner.ID, agent, c.Timeout); err != nil {
 						return err
 					}
-				}
-				if !slices.Contains(r.Features, FeatureTieredHelpers) {
-					updated = stripTieredJudgeChecks(updated)
-				}
-				c.Input = updated
-			}
-			if !slices.Contains(r.Features, FeatureWorkClock) {
-				var in struct {
-					WorkTimeout int `json:"work_timeout"`
-				}
-				if json.Unmarshal(c.Input, &in) == nil && in.WorkTimeout > 0 && in.WorkTimeout < c.Timeout {
-					c.Timeout = in.WorkTimeout
-				}
-			}
-			if err := s.recordHandedOver(ctx, t, c.Kind, c.Input, source, c.Timeout, r.Owner.ID); err != nil {
-				return err
-			}
-			c.Lane, _ = claimLane(r, jobNeeds{kind: c.Kind, source: source, cli: cli}, lanes)
-			if agent, ok := jobTokenAgent(c.Kind, c.Input); ok {
-				if c.Token, err = t.mintJobToken(ctx, c.ID, r.Owner.ID, agent, c.Timeout); err != nil {
-					return err
-				}
-				if signer != nil && project.Valid {
-					if c.Sandbox, err = signer.sign(ctx, t, s.now(), &c, project.Int64); err != nil {
-						s.log.WarnContext(ctx, "sandbox spec", "job", c.ID, "err", err)
-						c.Sandbox = nil
+					if signer != nil && project.Valid {
+						if c.Sandbox, err = signer.sign(ctx, t, s.now(), &c, project.Int64); err != nil {
+							s.log.WarnContext(ctx, "sandbox spec", "job", c.ID, "err", err)
+							c.Sandbox = nil
+						}
 					}
 				}
-			}
-			if launchesSession(c.Kind) {
-				var prefs string
-				if err := t.QueryRowContext(ctx, `SELECT prefs FROM users WHERE id = ?`, r.Owner.ID).Scan(&prefs); err != nil {
-					return err
+				if launchesSession(c.Kind) {
+					var prefs string
+					if err := t.QueryRowContext(ctx, `SELECT prefs FROM users WHERE id = ?`, r.Owner.ID).Scan(&prefs); err != nil {
+						return err
+					}
+					var p UserPrefs
+					if err := json.Unmarshal([]byte(prefs), &p); err != nil {
+						s.log.WarnContext(ctx, "session settings unreadable; the session starts without them", "job", c.ID, "user", r.Owner.ID, "err", err)
+					} else if p.Sessions != nil && (!p.Sessions.All.Empty() || len(p.Sessions.Repos) > 0) {
+						c.Launch = p.Sessions
+					}
 				}
-				var p UserPrefs
-				if err := json.Unmarshal([]byte(prefs), &p); err != nil {
-					s.log.WarnContext(ctx, "session settings unreadable; the session starts without them", "job", c.ID, "user", r.Owner.ID, "err", err)
-				} else if p.Sessions != nil && (!p.Sessions.All.Empty() || len(p.Sessions.Repos) > 0) {
-					c.Launch = p.Sessions
+				if c.Kind == JobSandboxDrill && source == sandboxDrillSource {
+					c.Sessions = s.drillSessions(ctx, t, signer, r, &c, sid)
 				}
+				claim = &c
+				t.emit(jobUpdated(&c, "running", r.ID, r.Owner.ID, 0))
+				return nil
 			}
-			if c.Kind == JobSandboxDrill && source == sandboxDrillSource {
-				c.Sessions = s.drillSessions(ctx, t, signer, r, &c, sid)
-			}
-			claim = &c
-			t.emit(jobUpdated(&c, "running", r.ID, r.Owner.ID, 0))
 			return nil
+		})
+		if err != nil || claim != nil || !deferred || attempt == 1 {
+			return claim, err
 		}
-		return nil
-	})
-	return claim, err
+	}
+	return nil, nil
 }
 
 // settleCandidateAuditSiblings settles any finished sibling audits for queued
@@ -1243,67 +1289,54 @@ func (s *Service) settleCandidateAuditSiblings(ctx context.Context, ids []int64)
 }
 
 // withPriorPanel returns an audit job's input with prior panel runs attached
-// (or stripped when a sibling panel is running). Used by tests; claimRunnerJob
-// calls applyPriorPanelQ directly inside its write transaction.
+// (and any stale stored prior dropped). Used by tests; claimRunnerJob calls
+// applyPriorPanelQ directly inside its write transaction.
 func (s *Service) withPriorPanel(ctx context.Context, input json.RawMessage, auditID int64) json.RawMessage {
 	s.settleRoundSiblings(ctx, auditID)
-	out, _ := s.applyPriorPanelQ(ctx, s.db.R, 0, input, auditID)
-	return out
+	return s.applyPriorPanelQ(ctx, s.db.R, 0, input, auditID)
 }
 
 // applyPriorPanelQ computes the panel payload for a newly claimed audit job
 // using queryer q so claimRunnerJob can run it atomically inside its
-// single-writer transaction and persist runner_jobs.input in SQLite (WP-1481,
-// WP-1544, WP-2021).
-func (s *Service) applyPriorPanelQ(ctx context.Context, q queryer, jobID int64, input json.RawMessage, auditID int64) (json.RawMessage, bool) {
+// single-writer transaction without ever stripping helpers.panel or mutating
+// runner_jobs.input in SQLite (WP-1481, WP-2398).
+func (s *Service) applyPriorPanelQ(ctx context.Context, q queryer, jobID int64, input json.RawMessage, auditID int64) json.RawMessage {
 	var in map[string]json.RawMessage
 	if json.Unmarshal(input, &in) != nil {
-		return input, false
+		return input
 	}
 	var h map[string]json.RawMessage
 	if json.Unmarshal(in["helpers"], &h) != nil || h == nil {
-		return input, false
+		return input
 	}
 	var panel []json.RawMessage
 	if json.Unmarshal(h["panel"], &panel) != nil || len(panel) == 0 {
-		return input, false
+		return input
 	}
-	prior := s.priorPanel(ctx, auditID)
-	strippedPanel := false
+	prior := s.priorPanelQ(ctx, q, auditID)
 	if len(prior) == 0 {
-		busy, err := s.roundPanelSiblingRunningQ(ctx, q, auditID, jobID)
-		if err != nil {
-			s.log.WarnContext(ctx, "read whether a sibling panel is running", "audit", auditID, "err", err)
+		if _, stale := h["prior"]; !stale {
+			return input
 		}
-		if busy {
-			delete(h, "panel")
-			delete(h, "prior")
-			strippedPanel = true
-			s.log.InfoContext(ctx, "sibling panel already running; skipping duplicate panel at claim", "audit", auditID)
-		} else {
-			if _, stale := h["prior"]; !stale {
-				return input, false
-			}
-			delete(h, "prior")
-		}
+		delete(h, "prior")
 	} else {
 		pb, err := json.Marshal(prior)
 		if err != nil {
-			return input, false
+			return input
 		}
 		h["prior"] = pb
 		s.log.InfoContext(ctx, "prior panel runs attached at claim", "audit", auditID, "runs", len(prior))
 	}
 	hb, err := json.Marshal(h)
 	if err != nil {
-		return input, false
+		return input
 	}
 	in["helpers"] = hb
 	out, err := json.Marshal(in)
 	if err != nil {
-		return input, false
+		return input
 	}
-	return out, strippedPanel
+	return out
 }
 
 // stripTieredJudgeChecks removes two_stage/propose_judge panel checks from the
@@ -1361,6 +1394,7 @@ func jobUpdated(c *RunnerClaim, state string, runner, owner, size int64) *Event 
 func (s *Service) CheckRunners(ctx context.Context) {
 	now := s.nowMS()
 	var wentOffline []*Runner
+	var expiredRunning bool
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		rows, err := t.QueryContext(ctx, `SELECT id, name, owner_id FROM runners WHERE online = 1 AND (last_seen_at IS NULL OR last_seen_at < ?)`, now-runnerOnlineFor.Milliseconds())
 		if err != nil {
@@ -1406,6 +1440,7 @@ func (s *Service) CheckRunners(ctx context.Context) {
 			msg := "No runner took this job within a day."
 			if o.state == "running" {
 				msg = "The runner didn't report back before the job's timeout (plus 5 minutes)."
+				expiredRunning = true
 			}
 			if err := t.finishRunnerJob(ctx, o.id, "expired", nil, nil, msg); err != nil {
 				return err
@@ -1414,15 +1449,15 @@ func (s *Service) CheckRunners(ctx context.Context) {
 		return nil
 	}); err != nil {
 		s.log.WarnContext(ctx, "check runners", "err", err)
-	} else if len(wentOffline) > 0 {
-		released := false
+	} else {
+		wake := expiredRunning
 		for _, r := range wentOffline {
 			s.clearCapacity(r.ID)
 			if s.releaseDrainLease(r.Owner.ID, r.ID) {
-				released = true
+				wake = true
 			}
 		}
-		if released {
+		if wake {
 			s.kickRunners()
 		}
 	}
@@ -1433,8 +1468,40 @@ func (s *Service) CheckRunners(ctx context.Context) {
 	}
 	s.runners.mu.Unlock()
 	if prune {
-		if _, err := s.db.W.ExecContext(ctx, `DELETE FROM runner_jobs WHERE state NOT IN ('queued','running') AND finished_at < ?`, now-runnerKeepJobs.Milliseconds()); err != nil {
-			s.log.WarnContext(ctx, "prune runner jobs", "err", err)
+		cut := now - runnerKeepJobs.Milliseconds()
+		// Delete the expired jobs' log chunks first, in bounded writes: a
+		// job streams one chunk per append, so letting the job delete
+		// cascade would size each write by how chatty 200 jobs were.
+		const chunkBatch = 1000
+		for ctx.Err() == nil {
+			res, err := s.db.W.ExecContext(ctx, `DELETE FROM runner_job_log_chunks WHERE rowid IN (
+				SELECT c.rowid FROM runner_jobs j JOIN runner_job_log_chunks c ON c.job_id = j.id
+				WHERE j.state NOT IN ('queued','running') AND j.finished_at IS NOT NULL AND j.finished_at < ?
+				LIMIT ?
+			)`, cut, chunkBatch)
+			if err != nil {
+				s.log.WarnContext(ctx, "prune runner job logs", "err", err)
+				break
+			}
+			if n, _ := res.RowsAffected(); n < chunkBatch {
+				break
+			}
+		}
+		const batch = 200
+		for ctx.Err() == nil {
+			res, err := s.db.W.ExecContext(ctx, `DELETE FROM runner_jobs WHERE id IN (
+				SELECT id FROM runner_jobs
+				WHERE state NOT IN ('queued','running') AND finished_at IS NOT NULL AND finished_at < ?
+				LIMIT ?
+			)`, cut, batch)
+			if err != nil {
+				s.log.WarnContext(ctx, "prune runner jobs", "err", err)
+				break
+			}
+			n, _ := res.RowsAffected()
+			if n < batch {
+				break
+			}
 		}
 	}
 }
