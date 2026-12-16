@@ -696,7 +696,7 @@ func (s *Service) guardSpend(ctx context.Context, uid int64, from, to time.Time)
 		if err := jrows.Scan(&cli, &start, &end, &helpersCLI, &tokensCost, &sessionID, &sessionIDsJSON, &helperSessionIDsJSON, &helpersJSON); err != nil {
 			return 0, 0, err
 		}
-		cost, _ := guardJobClaudeFields(cli, helpersCLI, tokensCost, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON)
+		cost, _, _, _ := guardJobClaudeFields(cli, helpersCLI, tokensCost, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON)
 		if cost <= 0 {
 			continue
 		}

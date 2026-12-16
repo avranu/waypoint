@@ -3,6 +3,8 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -577,6 +579,96 @@ func TestFableEscalationStaysOutOfTheBaseline(t *testing.T) {
 	}
 	if share := bl.Models["claude-sonnet-5-5"]; share != 1 {
 		t.Fatalf("baseline sonnet share = %v, want 1 (models=%+v)", share, bl.Models)
+	}
+}
+
+// Of an escalated job only what its main driver spent on Fable stays out of the
+// baseline: its Haiku helpers' spend is usual, whether the sessions' hours
+// carry it or only the job's reported cost does, and so is what the hours
+// leave over of it.
+func TestFableEscalationKeepsTheHelpersInTheBaseline(t *testing.T) {
+	const (
+		fableRow  = "claude-fable-5-2"
+		haikuRow  = "claude-haiku-5-5"
+		sonnetRow = "claude-sonnet-5-5"
+	)
+	type row struct {
+		session, model string
+		usd            float64
+	}
+	type job struct {
+		raised bool
+		after  time.Duration
+		result string
+	}
+	audit := job{raised: true, result: `{"session_id":"main","session_ids":["h1","main"],"helper_session_ids":["h1"],"tokens":{"cost_usd":50},"helpers":[{"check":"a","state":"done","cost_usd":4},{"check":"b","state":"done","cost_usd":2}]}`}
+	for name, tc := range map[string]struct {
+		jobs       []job
+		rows       []row
+		all, usual float64
+		sessions   int
+		models     map[string]float64
+	}{
+		"no hours":                    {jobs: []job{audit}, all: 56, usual: 6},
+		"the main session's hours":    {jobs: []job{audit}, rows: []row{{"main", fableRow, 50}}, all: 56, usual: 6, sessions: 1},
+		"part of the main's hours":    {jobs: []job{audit}, rows: []row{{"main", fableRow, 20}}, all: 56, usual: 6, sessions: 1},
+		"the helpers' hours":          {jobs: []job{audit}, rows: []row{{"h1", haikuRow, 6}}, all: 56, usual: 6, sessions: 1, models: map[string]float64{haikuRow: 1}},
+		"part of the helpers'":        {jobs: []job{audit}, rows: []row{{"main", fableRow, 50}, {"h1", haikuRow, 4}}, all: 56, usual: 6, sessions: 1, models: map[string]float64{haikuRow: 1}},
+		"all the hours":               {jobs: []job{audit}, rows: []row{{"main", fableRow, 50}, {"h1", haikuRow, 6}}, all: 56, usual: 6, sessions: 1, models: map[string]float64{haikuRow: 1}},
+		"an audit that wasn't raised": {jobs: []job{{result: audit.result}}, all: 56, usual: 56},
+		// The hour counts under the later job; its Fable rows are the raised one's.
+		"then the usual model in the same session": {jobs: []job{
+			{raised: true, result: `{"session_id":"main","tokens":{"cost_usd":50}}`},
+			{after: 20 * time.Minute, result: `{"session_id":"main","tokens":{"cost_usd":10}}`},
+		}, rows: []row{{"main", fableRow, 50}, {"main", sonnetRow, 10}}, all: 60, usual: 10, sessions: 1, models: map[string]float64{sonnetRow: 1}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newLiveEnv(t)
+			l.setClock(inFableWindow)
+			hour := inFableWindow.Add(-2 * time.Hour).Truncate(time.Hour)
+			for _, j := range tc.jobs {
+				in := AgentJob{CLI: "claude", Model: "sonnet", Prompt: "r", Repo: "https://x.test/a/b.git"}
+				if j.raised {
+					in.Model, in.EscalatedFrom, in.EscalatedReason = tempFableModel, "sonnet", complexAudit
+				}
+				at := hour.Add(j.after)
+				l.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+					l.me.User.ID, JobAudit, "audit", "claude", mustJSON(in), "done", 600, auditSource, j.result, at.UnixMilli(), at.UnixMilli(), at.Add(10*time.Minute).UnixMilli())
+			}
+			book, _, err := l.s.loadPrices(l.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range tc.rows {
+				p, ok := book.find(r.model)
+				if !ok {
+					t.Fatalf("no price for %s", r.model)
+				}
+				out := int64(math.Round(r.usd / p.Cost(0, 1_000_000, 0, 0, 0) * 1_000_000))
+				l.exec(`INSERT INTO usage_hours(user_id, machine, hour, repo, model, kind, session, messages, input, output, cache_write_5m, cache_write_1h, cache_read) VALUES (?, 'box', ?, 'acme/app', ?, 'main', ?, 1, 0, ?, 0, 0, 0)`,
+					l.me.User.ID, hour.UnixMilli(), r.model, r.session, out)
+			}
+			chk, err := l.s.quotaGuardCheck(l.ctx, l.me.User.ID, hour, hour.Add(time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(chk.AutomationUSD-tc.all) > 0.02 {
+				t.Errorf("the day's check counts $%v, want $%v", chk.AutomationUSD, tc.all)
+			}
+			bl, err := l.s.guardBaseline(l.ctx, l.me.User.ID, inFableWindow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if math.Abs(bl.HourMax-tc.usual) > 0.02 || bl.Sessions != tc.sessions {
+				t.Errorf("baseline hour $%v over %d sessions, want $%v over %d", bl.HourMax, bl.Sessions, tc.usual, tc.sessions)
+			}
+			if tc.sessions == 1 && math.Abs(bl.SessionP90-tc.usual) > 0.02 {
+				t.Errorf("baseline session $%v, want $%v", bl.SessionP90, tc.usual)
+			}
+			if !maps.Equal(bl.Models, tc.models) {
+				t.Errorf("baseline models %v, want %v", bl.Models, tc.models)
+			}
+		})
 	}
 }
 
