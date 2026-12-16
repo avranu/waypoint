@@ -690,8 +690,7 @@ func TestPeriodicReviewServerWideReadOnlyTokenAndPinnedOwner(t *testing.T) {
 }
 
 // A server-wide run whose stored snapshot can't be decoded must not fall back
-// to another model: the read-only token guard depends on that snapshot, so the
-// fallback fails closed instead of minting a full-permission token.
+// to another model: there is nothing to give it to review.
 func TestPeriodicReviewFallbackFailsClosedOnUnreadableSnapshot(t *testing.T) {
 	ae := newAgentEnv(t)
 	ae.s.diskSpace = healthyDiskSpace

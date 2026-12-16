@@ -904,11 +904,12 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 			// A queued run is dispatched by dispatchQueuedPeriodicReviews, in this same tick.
 			if err := s.write(ctx, SystemActor(), func(t *tx) error {
 				res, execErr := t.ExecContext(ctx, `
-					INSERT OR IGNORE INTO periodic_review_runs(
+					INSERT INTO periodic_review_runs(
 						project_id, owner_user_id, cadence, period_key, attempt, trigger_kind, status, model,
 						server_wide, snapshot_json, deltas_json, report_json, report_text,
 						started_at, finished_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					ON CONFLICT(project_id, cadence, period_key, attempt) DO NOTHING`,
 					p.ID, runOwner, cad, periodKey, attempt, periodicreview.TriggerScheduled, status, model,
 					boolInt(snap.ServerWide), string(snapBytes), string(deltaBytes), string(rep), reportText,
 					nowMS, finishedAt,
@@ -931,7 +932,7 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 // would take, and whether one is due: not while any run for the key is still
 // going or succeeded, not within periodicReviewRetryAfter of the last failed
 // attempt, and not once periodicReviewMaxAttempts have failed. A failed run
-// stays as history; the next attempt is a new row, which INSERT OR IGNORE on
+// stays as history; the next attempt is a new row, which the unique
 // (period_key, attempt) keeps to one when two ticks race.
 func (s *Service) nextScheduledAttempt(ctx context.Context, projectID int64, cadence, periodKey string, nowMS int64) (int, bool, error) {
 	var attempts, unfailed int
