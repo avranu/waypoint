@@ -694,7 +694,11 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 		free = 0
 	}
 	if in.Capacity != nil {
-		s.noteCapacity(r.ID, in.Capacity)
+		c := *in.Capacity
+		// The runner says whether its drain keeps the light lane open (it
+		// can be open with every light slot busy, which its lanes alone
+		// can't show); clean() drops the claim when nothing backs it.
+		s.noteCapacity(r.ID, &c)
 	} else {
 		s.clearCapacity(r.ID)
 	}
@@ -818,6 +822,7 @@ func (s *Service) coordinateDrain(ctx context.Context, r *Runner, wantDrain, alr
 		if alreadyDraining {
 			if c, ok := s.runners.capacity[r.ID]; ok && c.DrainingFor != "" {
 				c.DrainingFor = ""
+				c.DrainingLight = false
 				s.runners.capacity[r.ID] = c
 			}
 		}

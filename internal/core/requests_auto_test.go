@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -795,6 +796,171 @@ func TestIsDelegatedPrompt(t *testing.T) {
 	} {
 		if got := IsDelegatedPrompt(prompt); got != want {
 			t.Errorf("IsDelegatedPrompt(%q) = %v, want %v", prompt, got, want)
+		}
+	}
+}
+
+// Turn-end auto-question extraction must not file status-only recaps or
+// summaries that only reiterate already-open requests (WP-2459: WP:R-674),
+// while still filing genuine new questions that mention an open request.
+func TestStopSkipsStatusOnlyAndOpenRequestReiterations(t *testing.T) {
+	r := newReqEnv(t)
+	tick := func(d time.Duration) { r.setClock(r.clockNow().Add(d)) }
+	ag := agentActor(r.ana, "anthropic/claude-code")
+
+	// Seed two open project requests (R-1, R-2) and one open personal request (me:R-1)
+	// from session cli-1.
+	q1 := r.ask(RequestInput{Kind: RequestQuestion, Title: "What should happen to WP-1401?", Questions: choiceQ()})
+	q2 := r.ask(RequestInput{Kind: RequestQuestion, Title: "Turn the guard back on?", Questions: choiceQ()})
+	qMe := r.ask(RequestInput{Kind: RequestQuestion, Project: "me", Title: "Personal check?", Questions: choiceQ()})
+	if q1.Code != "R-1" || q2.Code != "R-2" || qMe.Ref != "me:R-1" {
+		t.Fatalf("seeded refs: %s %s %s", q1.Ref, q2.Ref, qMe.Ref)
+	}
+
+	// A second human-driven session (cli-2, like a supervisor thread) ends its
+	// turn with status-only recaps or references to those already-open requests.
+	stopOther := func(sid, msg string) {
+		t.Helper()
+		tick(time.Second)
+		r.sessionIn(sid, r.p)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", sid, "UserPromptSubmit", func(h *HookEvent) { h.Prompt = "status check" }),
+			hook("box", sid, "Stop", func(h *HookEvent) { h.LastMessage = msg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const wpR674Body = `## Defects filed
+- **WP-2424 (high):** quota guard mixes Gemini dollars.
+
+The WP-2396 worker is still running. The items waiting on you are unchanged: the guard is still off, and R-1 and R-2 are open.`
+
+	for i, msg := range []string{
+		wpR674Body,
+		"All workers healthy. The items waiting on you are unchanged: the guard is still off.",
+		"Still waiting on you: R-1 and R-2 are open.",
+		"Waiting on your approval of " + q1.Ref + ".",
+		"Please approve " + q2.Code + ".",
+		"Still waiting on you: me:R-1 is open.",
+		"Still waiting on you:\n\n- R-1 (WP-1401 scope)\n- R-2 (guard)",
+		"Still waiting on you:\n\n- R-1: WP-1401 scope. It blocks the release.\n- **R-2** — the guard",
+	} {
+		stopOther("sup-skip-"+string(rune('a'+i)), msg)
+		if got := len(r.requests("open")); got != 3 {
+			t.Fatalf("case %d (%q) filed a duplicate request: got %d open, want 3", i, msg, got)
+		}
+	}
+
+	// Genuine new questions mentioning an open request MUST still file.
+	stopOther("sup-ask-1", "Should I withdraw "+q1.Code+" and file one wider request instead?")
+	if got := len(r.requests("open")); got != 4 {
+		t.Fatalf("explicit '?' question mentioning open request did not file: got %d open, want 4", got)
+	}
+	stopOther("sup-ask-2", "Let me know whether to keep "+q2.Ref+" open or close it.")
+	if got := len(r.requests("open")); got != 5 {
+		t.Fatalf("decisionRE ask mentioning open request did not file: got %d open, want 5", got)
+	}
+
+	// New imperative or multi-clause asks that cite an open request as context
+	// must not be suppressed (audit 4700.4).
+	for i, msg := range []string{
+		"Please approve the WP-2400 scope; it depends on " + q1.Code + " staying open.",
+		"Confirm whether the " + q1.Code + " fix also covers WP-99 before I ship.",
+		"Waiting on your approval of the deploy; same blocker as " + q1.Code + ".",
+	} {
+		stopOther("sup-ask-cite-"+strconv.Itoa(i), msg)
+		if got := len(r.requests("open")); got != 6+i {
+			t.Fatalf("%q did not file: got %d open, want %d", msg, got, 6+i)
+		}
+	}
+
+	// Once a request is closed, neither its code nor one that never existed
+	// suppresses a waiting statement (audits 4700.2, 4700.16).
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, q2.Ref, RequestDecision{Decision: "dismiss"}); err != nil {
+		t.Fatal(err)
+	}
+	for i, msg := range []string{
+		"Waiting on your call for " + q2.Ref + ".",
+		"Waiting on your call for " + q2.Code + ".",
+		"Please approve " + q2.Code + ".",
+		"Waiting on your call for R-999.",
+	} {
+		stopOther("sup-ask-closed-"+strconv.Itoa(i), msg)
+		if got := len(r.requests("open")); got != 8+i {
+			t.Fatalf("%q was suppressed: got %d open, want %d", msg, got, 8+i)
+		}
+	}
+}
+
+// sessionIn starts session sid on box in project p (none when nil).
+func (r *reqEnv) sessionIn(sid string, p *Project) {
+	r.t.Helper()
+	res, err := r.s.SessionHook(r.ctx, agentActor(r.ana, "anthropic/claude-code"), []HookEvent{hook("box", sid, "SessionStart", nil)})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	var project any
+	if p != nil {
+		project = p.ID
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET project_id = ? WHERE id = ?`, project, res.Session); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// A code in an ask drops it only when the ask is nothing but a pointer to a
+// request that is open where the code points: request numbers are per
+// project, so a bare R-1 is the session's project's (the person's own when it
+// has none), and an ask that merely cites an open request is still an ask.
+func TestStopFilesAsksThatOnlyCiteARequest(t *testing.T) {
+	r := newReqEnv(t)
+	other := r.project(r.admin, "Other", "kanban")
+	if err := r.s.SetMember(r.ctx, r.admin, other.Key, "ana", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	open := r.ask(RequestInput{Kind: RequestQuestion, Title: "What should happen to the import?", Questions: choiceQ()})
+	if open.Code != "R-1" {
+		t.Fatalf("seeded %s", open.Ref)
+	}
+	ag := agentActor(r.ana, "anthropic/claude-code")
+	for i, c := range []struct {
+		name, msg string
+		in        *Project
+		want      string // the filed title, "" for none
+	}{
+		{"same project", "Please approve R-1.", r.p, ""},
+		{"same project, another's code", "Please approve " + other.Key + ":R-1.", r.p, "Please approve " + other.Key + ":R-1."},
+		{"another project, only the code", "Please approve R-1.", other, "Please approve R-1."},
+		{"another project's bare code", "Please approve R-1 in the migration branch.", other, "Please approve R-1 in the migration branch."},
+		{"another project, full code", "Please approve " + open.Ref + ".", other, ""},
+		{"no project, the code is personal", "Please approve R-1.", nil, "Please approve R-1."},
+		{"new ask citing it", "Please approve the rollout; blocked like R-1.", r.p, "Please approve the rollout; blocked like R-1."},
+		{"new ask after it", "Waiting on your approval of R-1, and of the prod deploy.", r.p, "Waiting on your approval of R-1, and of the prod deploy."},
+		{"single clause citing it", "Waiting on your approval of the prod deploy, blocked like R-1.", r.p, "Waiting on your approval of the prod deploy, blocked like R-1."},
+		{"single clause, see it", "Needs your decision: pick a region (see R-1).", r.p, "Needs your decision: pick a region (see R-1)."},
+		{"new ask in its note", "Please approve R-1 (and pick a region).", r.p, "Please approve R-1 (and pick a region)."},
+		{"a different ask about it", "Confirm R-1 is not needed.", r.p, "Confirm R-1 is not needed."},
+		{"one of two not open", "Please approve R-1 and R-99.", r.p, "Please approve R-1 and R-99."},
+		{"another item of the list", "Still waiting on you:\n\n- R-1 (the import)\n- the DNS change for prod", r.p, "Still waiting on you: the DNS change for prod"},
+		{"a question before the recap", "Should I deploy v2 tonight?\n\nStill waiting on you: R-1 is open.", r.p, "Should I deploy v2 tonight?"},
+		{"a question in the recap's paragraph", "Should I deploy v3 tonight? Still waiting on you: R-1 is open.", r.p, "Should I deploy v3 tonight?"},
+	} {
+		r.setClock(r.clockNow().Add(time.Second))
+		sid := "cite-" + string(rune('a'+i))
+		r.sessionIn(sid, c.in)
+		if _, err := r.s.SessionHook(r.ctx, ag, []HookEvent{
+			hook("box", sid, "UserPromptSubmit", func(h *HookEvent) { h.Prompt = "go on" }),
+			hook("box", sid, "Stop", func(h *HookEvent) { h.LastMessage = c.msg }),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var got string
+		if err := r.s.db.R.QueryRow(`SELECT coalesce(max(q.title), '') FROM requests q JOIN agent_sessions x ON x.id = q.session_id WHERE x.cli_id = ?`, sid).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != c.want {
+			t.Errorf("%s: %q filed %q, want %q", c.name, c.msg, got, c.want)
 		}
 	}
 }

@@ -263,7 +263,12 @@ func TestConcurrentSiblingDefersThenReusesPriorPanel(t *testing.T) {
 		r.Features = []string{FeatureAudit}
 	})
 	proj := fx.project(fx.admin, "Sibling", "kanban")
+	// Round 55 is still pending, as a live review round is, so the failed
+	// first sibling leaves its confirmed panel leads to the round (WP-2391)
+	// and the deferred sibling reuses them as prior rather than finding them
+	// promoted and answered underneath it.
 	first := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (?, 0, '', 'repo', ?, 1, 'review-round:55', 'running')`, proj.ID, fx.admin.User.ID)
+	fx.exec(`INSERT INTO work_log(id, kind, state, audit_id, created_at, updated_at) VALUES (55, 'review', 'pending', ?, 1, 1)`, first)
 	second := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (?, 0, '', 'repo', ?, 1, 'review-round:55:sonnet', 'running')`, proj.ID, fx.admin.User.ID)
 	other := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (?, 0, '', 'repo', ?, 1, 'review-round:56', 'running')`, proj.ID, fx.admin.User.ID)
 	in, _ := json.Marshal(AgentJob{CLI: "cursor", Prompt: "audit", Repo: "https://x.test/a/b.git",

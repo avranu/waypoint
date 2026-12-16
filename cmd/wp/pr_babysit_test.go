@@ -96,7 +96,7 @@ func TestCLIBabysit(t *testing.T) {
 		}
 	}
 	out = e.wp("pr", "babysit", "3", "--status")
-	for _, want := range []string{"#3: babysitting, watching", "round 0 of at most 15, sonnet", "Review comments: 2, 1 not dealt with", "c1    rejected", "c2    fixing"} {
+	for _, want := range []string{"#3: babysitting, watching", "round 0 of at most 25, sonnet", "Review comments: 2, 1 not dealt with", "c1    rejected", "c2    fixing"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("status lacks %q:\n%s", want, out)
 		}

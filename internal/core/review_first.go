@@ -118,7 +118,8 @@ type beforePR struct {
 	Paths   []string `json:"paths,omitempty"`
 	Domains []string `json:"domains,omitempty"`
 	// CapBlocking is >0 when the round hit reviewRoundsCap with critical/high
-	// defects still standing: the PR opens unarmed with audits carried (WP-2121).
+	// defects still standing: Waypoint holds the branch without opening an
+	// unarmed PR and escalates via a human request (WP-2392).
 	// UncheckedPostCheck is true when a follow-up mark check on a post-fix
 	// commit failed to run or expired (WP-2120, Audit #2815.1): MergePR,
 	// autoArm, and armByLabel also refuse to arm it until reviewed.
@@ -131,11 +132,12 @@ type beforePR struct {
 	// DecidedHeadSHA records the exact commit SHA decided by reviewAgain so a
 	// retry after a transient CreatePR error when check_err != "" (cid == 0)
 	// isn't wrongly rejected as a moved branch (Audit #2825.6).
-	CapBlocking        int    `json:"cap_blocking,omitempty"`
-	CapNotified        bool   `json:"cap_notified,omitempty"`
-	UncheckedPostCheck bool   `json:"unchecked_post_check,omitempty"`
-	QuotaUnreviewed    string `json:"quota_unreviewed,omitempty"`
-	DecidedHeadSHA     string `json:"decided_head_sha,omitempty"`
+	CapBlocking        int                  `json:"cap_blocking,omitempty"`
+	CapNotified        bool                 `json:"cap_notified,omitempty"`
+	UncheckedPostCheck bool                 `json:"unchecked_post_check,omitempty"`
+	QuotaUnreviewed    string               `json:"quota_unreviewed,omitempty"`
+	DecidedHeadSHA     string               `json:"decided_head_sha,omitempty"`
+	LoopEscalation     *prePRLoopEscalation `json:"loop_escalation,omitempty"`
 }
 
 // shipFacts says what a ship's two texts need of the agent, set by the code
@@ -150,9 +152,12 @@ type shipFacts struct {
 	heldIdle, noticeAsks bool
 	holdOnly, capNoOpen  bool
 	released             int64
-	capUnarmed           int64
-	capBlocking          int
-	uncheckedPostCheck   int64
+	// capUnarmed is unused for new WP-2392 cap halts (which never open an
+	// unarmed PR); retained temporarily for pr_open.go compatibility until
+	// post-WP-2378 cleanup removes the legacy branch there.
+	capUnarmed         int64
+	capBlocking        int
+	uncheckedPostCheck int64
 }
 
 func (f *shipFacts) idleHeld() {
@@ -346,6 +351,14 @@ func (g *reviewGate) label() string {
 		return g.key
 	}
 	return g.branch
+}
+
+// userID is the person whose session the gate is for, 0 with no session.
+func (g *reviewGate) userID() int64 {
+	if g.x == nil {
+		return 0
+	}
+	return g.x.userID
 }
 
 // gateFor finds the run a ship's review belongs to. The gate holds only
@@ -676,7 +689,40 @@ func (s *Service) ReviewsFirst(ctx context.Context, actor *Actor, task string) b
 // is what to tell the agent, the branch pushed and no pull request opened.
 // notice goes before either: what happened that the intent didn't say, and
 // how to get the other thing.
+//
+// An agent's ship opens nothing while the branch's review loop stands at a
+// failsafe cap with critical or high findings (capHold): asked before a skip,
+// which would end the round, and after the rest, for a ship that goes on
+// because nothing here can review it.
 func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in OpenPRInput, repo, head, base string, existingPR int64) (open bool, held, notice string, err error) {
+	capped := func() (bool, error) {
+		if existingPR != 0 || in.byWaypoint || !agentShip(actor) || actor.User == nil {
+			return false, nil
+		}
+		msg, err := s.capHold(ctx, actor, p, kernel.FirstNonEmpty(in.For, in.Issue), repo, head)
+		if err != nil || msg == "" {
+			return false, err
+		}
+		open, held = false, msg
+		in.facts.idleHeld()
+		return true, nil
+	}
+	if in.Review == ShipSkip && strings.TrimSpace(in.Reason) != "" {
+		if stop, err := capped(); err != nil || stop {
+			return false, held, "", err
+		}
+	}
+	if open, held, notice, err = s.reviewFirstIntent(ctx, actor, p, in, repo, head, base, existingPR); err != nil || !open {
+		return open, held, notice, err
+	}
+	if stop, err := capped(); err != nil || stop {
+		return false, held, "", err
+	}
+	return open, held, notice, nil
+}
+
+// reviewFirstIntent is reviewFirst without the cap's hold.
+func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Project, in OpenPRInput, repo, head, base string, existingPR int64) (open bool, held, notice string, err error) {
 	existing := existingPR != 0
 	intent := kernel.FirstNonEmpty(in.Review, ShipAuto)
 	if intent == ShipPR {

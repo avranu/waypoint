@@ -36,7 +36,7 @@ const (
 // the assessor, the model a round's agent runs (Claude Code's alias), how
 // long a round may take, and how often comments are read again without news.
 const (
-	babysitMaxRounds       = 15
+	babysitMaxRounds       = reviewRoundsCap
 	babysitMaxRepeats      = 3
 	babysitModel           = "sonnet"
 	babysitEffort          = "high"

@@ -40,8 +40,10 @@ the runner's token stay behind. --env NAME passes one more.
 
 It also uploads Claude Code usage and prepares queued tasks, and keeps wp at
 the server's version: the new binary is put in place at once and the runner
-restarts on it when no job is running (after 15 minutes of waiting it takes no
-new jobs until the running ones finish); the --no-* flags turn each off.
+restarts on it when no job is running (after 15 minutes of waiting it drains:
+taking no new heavy/agent jobs until the running ones finish, while keeping
+light audit/review slots open during routine forward upgrades if an agent job
+is still running); the --no-* flags turn each off.
 On Linux --max-jobs is a ceiling: it takes fewer while the machine is busy
 (wp runner status shows how many and why). An agent job counts toward it
 only while a command of it holds a slot (wp slot, under any name);
@@ -244,7 +246,8 @@ type runnerProc struct {
 	updatedAt                         time.Time
 	diskLookedAt                      time.Time // the last look at the disk's release
 	drainLoggedFor                    string
-	draining                          bool // takes no new jobs until idle, then restarts
+	drainLoggedLight                  bool // whether the last drain log line was for light-open draining
+	draining                          bool // drains toward restart (closes heavy/agent; keeps light open only while an agent job runs on a routine forward upgrade)
 	drainGranted                      bool // server granted permission to drain in a multi-runner fleet (WP-2154)
 	drainHeldLoggedFor                string
 	noDrainingFor                     bool // server rejected capacity.draining_for (older/rolled-back server)
@@ -558,6 +561,13 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 			}
 			cp["draining_for"] = target
 			sentDraining = true
+			if p.drainingAcceptsLight() && p.lightStopped() == "" {
+				// The runner says it keeps the light lane open (WP-2415):
+				// every light slot may be busy, which its lanes can't show.
+				// Only sent while the server is newer than this release, so
+				// it has the field too.
+				cp["draining_light"] = true
+			}
 		}
 	}
 	if cp != nil {
@@ -637,7 +647,7 @@ func (p *runnerProc) applyDrainAnswer(a *pollAnswer, sentWantDrain bool) {
 	if a.HoldDrain {
 		p.drainGranted = false
 		p.draining = false
-		p.drainLoggedFor = ""
+		p.forgetDrainLog()
 		target := p.updatedTo
 		if target == "" {
 			target = p.serverVersion
@@ -702,7 +712,10 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 		}
 		lanes, free := p.lanesNow()
 		pctx, pcancel := context.WithCancel(ctx)
-		if free <= 0 {
+		// A draining runner that keeps the light lane open wakes too: when
+		// its last agent job ends, the held poll's light lane is stale and
+		// must not claim a job that would delay the restart.
+		if free <= 0 || p.draining {
 			go func() {
 				select {
 				case <-p.freed:
@@ -868,8 +881,9 @@ var updateHoldRecheck = time.Minute
 // running too: that download runs beside the loop, which goes on polling
 // and applying cancels, and a later pass collects it. It returns the path to
 // restart on once idle. A runner whose restart has been pending longer than
-// runnerDrainAfter sets p.draining: lanesNow then asks for no jobs, until
-// it restarts.
+// runnerDrainAfter sets p.draining: lanesNow then asks for no jobs (but
+// light ones, during a routine upgrade while an agent job runs), until it
+// restarts.
 //
 // What it decides on is the wp on disk, not only what its own downloads
 // did: while a download runs beside the loop it doesn't restart (that
@@ -880,8 +894,8 @@ var updateHoldRecheck = time.Minute
 //
 // Whether it drains is decided on every pass that doesn't restart, whatever
 // that pass did (started or waited for a download, its own or another
-// wp's, or was held back): no pass lets a poll take a job while a restart
-// is pending past the wait (1788.1, c6972).
+// wp's, or was held back): no pass lets a poll take a heavy or agent job
+// while a restart is pending past the wait (1788.1, c6972).
 func (p *runnerProc) updateStep(ctx context.Context) (restart string) {
 	p.collectUpdate()
 	if !p.mayUpdate() {
@@ -974,11 +988,53 @@ func (p *runnerProc) drainNeedsGrant() bool {
 	return p.id != 0 && (!p.noWantDrain || p.noWantDrainVer != p.serverVersion)
 }
 
+// routineUpgradePending reports whether the pending restart is a routine
+// forward rolling upgrade within the same major version (not a rollback or
+// major-version jump). If the server moved on while another release is on
+// disk, both the on-disk release and the server's release must be routine.
+func (p *runnerProc) routineUpgradePending() bool {
+	if !routineRollingUpdate(version, p.updatedTo) {
+		return false
+	}
+	if p.serverVersion != "" && !routineRollingUpdate(version, p.serverVersion) {
+		return false
+	}
+	return true
+}
+
+// drainingAcceptsLight reports whether this draining runner keeps the light
+// lane (audits and reviews) open while waiting on long-running agent jobs
+// (WP-2415). Routine same-major forward upgrades keep light capacity online
+// while an agent job blocks restart; rollbacks, major-version jumps, and
+// drains with no running agent job close every lane so restart is not delayed.
+func (p *runnerProc) drainingAcceptsLight() bool {
+	return p.draining && p.drainKeepsLight()
+}
+
+// drainKeepsLight is the one rule for whether a drain keeps the light lane
+// open: a routine upgrade is pending and an agent job still runs. The
+// lanes, the drain log line and the poll's draining_light claim all follow
+// it; the server only stores the claim (WP-2415).
+func (p *runnerProc) drainKeepsLight() bool {
+	if !p.routineUpgradePending() {
+		return false
+	}
+	agents, _ := p.agents()
+	return agents > 0
+}
+
+// forgetDrainLog clears what drainDue last logged, so the next drain logs
+// afresh.
+func (p *runnerProc) forgetDrainLog() {
+	p.drainLoggedFor, p.drainLoggedLight = "", false
+}
+
 // drainDue: a restart has been pending since longer than runnerDrainAfter
 // (across newer releases: one that replaces another doesn't start the wait
 // again) and, in a registered runner talking to a server that supports
 // staggered drains, the server has granted permission. It logs the drain once
-// per release on disk.
+// per release on disk (and again if it tightens from light-open drain to full
+// drain).
 func (p *runnerProc) drainDue() bool {
 	if !p.drainWaiting() {
 		return false
@@ -986,9 +1042,14 @@ func (p *runnerProc) drainDue() bool {
 	if p.drainNeedsGrant() && !p.drainGranted {
 		return false
 	}
-	if ready := p.updatedTo; p.drainLoggedFor != ready {
+	agents, _ := p.agents()
+	lightOpen := p.drainKeepsLight() && p.lightStopped() == ""
+	if ready := p.updatedTo; p.drainLoggedFor != ready || (p.drainLoggedLight && !lightOpen) {
 		p.drainLoggedFor = ready
-		if active := len(p.activeIDs()); active > 0 {
+		p.drainLoggedLight = lightOpen
+		if lightOpen {
+			p.logf("Waiting to restart on wp %s since %s: taking only light audits and reviews while %d agent job%s %s, then restarting on wp %s.", ready, p.updatedAt.Format("15:04"), agents, pluralS(agents), pluralWord(agents, "finishes", "finish"), ready)
+		} else if active := len(p.activeIDs()); active > 0 {
 			p.logf("Waiting to restart on wp %s since %s: taking no new jobs until the %d running finish, then restarting on wp %s.", ready, p.updatedAt.Format("15:04"), active, ready)
 		} else {
 			p.logf("Waiting to restart since %s: taking no new jobs until the download of wp %s ends, then restarting.", p.updatedAt.Format("15:04"), p.serverVersion)
@@ -1010,7 +1071,8 @@ func (p *runnerProc) diskStill() bool {
 	if p.updateTriedFor == p.updatedTo {
 		p.updateTriedFor = "" // it got there: no failure to back off from
 	}
-	p.updatedTo, p.updatedExe, p.updatedSum, p.drainLoggedFor = "", "", "", ""
+	p.updatedTo, p.updatedExe, p.updatedSum = "", "", ""
+	p.forgetDrainLog()
 	p.diskLookedAt = time.Time{}
 	return false
 }
@@ -1038,7 +1100,8 @@ func (p *runnerProc) startDownload(ctx context.Context, sv string) {
 // on). The drain's wait starts when a restart first becomes pending.
 func (p *runnerProc) onDisk(v, exe, sum string) (other bool) {
 	if v == version {
-		p.updatedTo, p.updatedExe, p.updatedSum, p.drainLoggedFor = "", "", "", ""
+		p.updatedTo, p.updatedExe, p.updatedSum = "", "", ""
+		p.forgetDrainLog()
 		return false
 	}
 	if p.updatedTo == "" {
@@ -1207,14 +1270,37 @@ func (p *runnerProc) finishUpdate(res updateResult) {
 	p.c.recordUpdate(res.sv, "updated from "+version+" to "+res.got, false)
 }
 
-// lanesNow is slotsNow, except that a draining runner has no lane or slot
-// open: its poll is then only the heartbeat that listens for cancels and
-// ends when a job finishes.
+// lanesNow is slotsNow, except that a draining runner closes heavy/agent/other
+// lanes toward restart: during a routine same-major forward upgrade while an
+// agent job is still running, it keeps only the light lane open (subject to
+// light slots and memory) so fleet audit/review capacity isn't starved
+// (WP-2415); otherwise it asks for no lanes (a heartbeat poll that listens for
+// cancels and ends when a job finishes).
 func (p *runnerProc) lanesNow() ([]string, int) {
-	if p.draining {
+	if !p.draining {
+		return p.slotsNow()
+	}
+	if !p.drainingAcceptsLight() {
 		return []string{}, 0
 	}
-	return p.slotsNow()
+	lanes, _ := p.slotsNow()
+	if !slices.Contains(lanes, laneLight) {
+		return []string{}, 0
+	}
+	_, light, _, _, _ := p.running()
+	lightMax := p.lightCeiling()
+	if p.gov != nil {
+		p.gov.mu.Lock()
+		if p.gov.lightMax > 0 {
+			lightMax = p.gov.lightMax
+		}
+		p.gov.mu.Unlock()
+	}
+	free := max(lightMax-light, 0)
+	if free == 0 {
+		return []string{}, 0
+	}
+	return []string{laneLight}, free
 }
 
 func isNotFound(err error) bool {
