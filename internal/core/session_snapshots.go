@@ -122,17 +122,23 @@ func (s *Service) recordObserved(ctx context.Context, t *tx, actor *Actor, x *Ag
 	}
 	evModel := strings.TrimSpace(ev.Model)
 	switch ev.Event {
-	case "SessionStart", "UserPromptSubmit", "Stop":
+	case "SessionStart", "UserPromptSubmit", "Stop", "SessionEnd":
 		// Record only when touchSession accepted the model (WP-2036, WP-2228),
 		// not a replayed or spoofed event trying to overwrite an existing one.
 		if evModel != "" && evModel == x.Model {
 			if err := s.observeValue(ctx, t, x.ID, at, "model", evModel, src, map[string]string{}); err != nil {
 				return err
 			}
-		} else if ev.Event == "Stop" && x.Model == "" && x.CLI != "" && x.CLI != "claude" {
-			// Lock non-Claude empty-model sessions once they stop without a
-			// model so no later claim (a hook, a CLI header, a snapshot) can
-			// retroactively establish one; rejecterModel enforces it.
+		} else if (ev.Event == "Stop" || ev.Event == "SessionEnd") && x.Model == "" && x.CLI != "" && x.CLI != "claude" {
+			// Lock non-Claude empty-model sessions once they stop or end without
+			// a model so no later claim (a hook, a CLI header, a snapshot) can
+			// retroactively establish one; rejecterModel enforces it. A Claude
+			// session is not locked: its transcript may be unreadable or not yet
+			// flushed at one Stop and show the model at the next, and the CLI's
+			// headers report it on any later write, so locking it would leave
+			// the T3 case this task fixes unranked for good. Nor would a lock
+			// stop a crafted claim, which can open a fresh session as any model
+			// (WP-2246) (WP-2036, WP-2228, WP-2335).
 			if err := s.observeValue(ctx, t, x.ID, at, "model_unknown", "stop", src, nil); err != nil {
 				return err
 			}
@@ -146,6 +152,20 @@ func (s *Service) recordObserved(ctx context.Context, t *tx, actor *Actor, x *Ag
 			}
 			if ev.RequestedModel != "" {
 				detail["requested_model"] = clipRunes(ev.RequestedModel, 1000)
+			}
+			// The model switched away from ran the session until now. When
+			// nothing had recorded it, record it first, or a Haiku session with
+			// no known model would rank as the Opus it switched to (WP-2335).
+			if from := strings.TrimSpace(ev.FromModel); from != "" && !strings.EqualFold(from, "auto") && len(from) <= 100 && from != evModel {
+				seen, err := found(t.QueryRowContext(ctx, `SELECT 1 FROM session_observed WHERE session_id = ? AND kind = 'model' AND value = ? LIMIT 1`, x.ID, from))
+				if err != nil {
+					return err
+				}
+				if !seen {
+					if err := s.observeValue(ctx, t, x.ID, at, "model", from, src, nil); err != nil {
+						return err
+					}
+				}
 			}
 			if err := s.observeValue(ctx, t, x.ID, at, "model", evModel, src, detail); err != nil {
 				return err

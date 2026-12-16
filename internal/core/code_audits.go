@@ -280,7 +280,8 @@ type CodeAuditFinding struct {
 
 // AuditAttempt is one model's go at an audit.
 type AuditAttempt struct {
-	Model   string `json:"model"`
+	Model   string `json:"model"`         // as the chain names it
+	Ran     string `json:"ran,omitempty"` // what it ran on when Waypoint raised it from Model (WP-2405)
 	Job     int64  `json:"job,omitempty"`
 	Round   int    `json:"round"`   // 0, then 1… for each retry of a busy chain
 	Outcome string `json:"outcome"` // answered, unreadable, busy, spent, timeout, model, unavailable, error, cancelled
@@ -1131,7 +1132,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 	gatewayPassedOver := false
 	for a.Slot < len(a.chain) {
 		m := a.chain[a.Slot]
-		if m.CLI != GatewayCLI && s.roundHasSiblingModelAudit(ctx, a, auditModelName(m)) {
+		if m.CLI != GatewayCLI && !s.isPanelSynthesizerSlot(ctx, a, m) && s.roundHasSiblingModelAudit(ctx, a, auditModelName(m)) {
 			a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: "sibling review-round audit already runs " + auditModelName(m), At: s.nowMS()})
 			a.Slot++
 			continue
@@ -1297,7 +1298,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			continue
 		}
 		job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: a.ownerID, Input: raw, Source: auditSource, SourceID: a.ID,
-			Timeout: timeout})
+			Timeout: timeout, Complex: s.complexAuditJob(ctx, a, m)})
 		if err == nil {
 			err = s.write(ctx, SystemActor(), func(t *tx) error {
 				if _, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, job_id = ?, slot = ?, attempts = ?, retry_at = NULL, started_at = coalesce(started_at, ?) WHERE id = ?`,
@@ -1347,6 +1348,9 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		s.endAuditChain(ctx, a, last)
 		return
 	}
+	if s.tryPanelSynthesizerFallback(ctx, a, repo) {
+		return
+	}
 	s.failAudit(ctx, a, "no model of the chain could be started: "+last)
 }
 
@@ -1379,6 +1383,12 @@ func (s *Service) failAudit(ctx context.Context, a *CodeAudit, why string) {
 // endAudit records a final status (and, when done, the findings).
 func (s *Service) endAudit(ctx context.Context, a *CodeAudit, status, why string, found *auditAnswer) {
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		var promotedHelperRows []int64
+		if (status == AuditFailed || status == AuditLimited) && found == nil {
+			if pf, rows := s.promoteConfirmedPanelOnFailureTx(ctx, t, a, status, why); pf != nil {
+				status, why, found, promotedHelperRows = AuditDone, "", pf, rows
+			}
+		}
 		count := -1
 		if a.CommitCount != nil {
 			count = *a.CommitCount
@@ -1403,6 +1413,11 @@ func (s *Service) endAudit(ctx context.Context, a *CodeAudit, status, why string
 		}
 		if err := s.insertHelperRuns(ctx, t, a.ID, a.HelperRuns, found != nil, s.nowMS()); err != nil {
 			return err
+		}
+		if len(promotedHelperRows) > 0 {
+			if err := s.markPromotedHelperRunsAnswered(ctx, t, a.ID, promotedHelperRows, s.nowMS()); err != nil {
+				return err
+			}
 		}
 		if len(a.HelperRuns) > 0 || a.Helpers != nil {
 			t.emit(&Event{Kind: EvReviewLoopRecorded, ProjectID: a.projectID})
@@ -1479,6 +1494,13 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		m = a.chain[a.Slot]
 	}
 	att := AuditAttempt{Model: auditModelName(m), Job: jobID, Round: a.Retries, At: s.nowMS(), QueuedAt: j.CreatedAt, TakenAt: j.StartedAt}
+	escalated, err := s.auditEscalation(ctx, jobID)
+	if err != nil {
+		// Not settled on a guess: CheckAudits comes to it again.
+		s.log.WarnContext(ctx, "read what an audit's job ran on", "audit", id, "job", jobID, "err", err)
+		return
+	}
+	att.Ran = escalated
 	if m.CLI == GatewayCLI {
 		att.LeftOut = kernel.Excerpt(strings.TrimSpace(anyString(j.Result["left_out"])), 300)
 	}
@@ -1496,7 +1518,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			s.endAudit(ctx, a, AuditDone, "", &auditAnswer{Summary: a.Summary})
 			return
 		}
-		if m.CLI != "" && m.CLI != GatewayCLI {
+		if m.CLI != "" && m.CLI != GatewayCLI && escalated == "" {
 			s.auditSpent.clear(a.ownerID, m.CLI, m.Model)
 		}
 		found, err := doneAuditAnswer(j.Result, a.HelperRuns)
@@ -1557,7 +1579,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 				s.log.WarnContext(ctx, "an audit's answer was cut at the guard", "audit", a.ID, "raised", raised, "kept", len(found.Findings), "cut", found.guardCut)
 			}
 			found.Summary = summaryWithNote(found.Summary, found.keepNote(a, raised))
-			a.Model, a.Summary = auditModelName(m), found.Summary
+			a.Model, a.Summary = cmp(escalated, auditModelName(m)), found.Summary
 			if m.CLI == GatewayCLI {
 				a.Model = s.gatewayAuditAnswered(ctx, jobID, m, mainRaised)
 			}
@@ -1607,6 +1629,12 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 				s.log.InfoContext(ctx, "gateway audit fast-failed", "audit", a.ID, "job", jobID, "task", anyString(j.Result["gateway_task"]), "kind", kind, "err", att.Error)
 			}
 		}
+		if refusedEscalation(att) {
+			// Fable couldn't be had; the model the chain names still may be.
+			a.Attempts = append(a.Attempts, att)
+			s.requeueAudit(ctx, a, a.Slot, a.Retries, nil)
+			return
+		}
 		if att.Outcome == "spent" && m.CLI != "" && m.CLI != GatewayCLI && planUsageSpentError(j) {
 			s.auditSpent.note(s.now(), a.ownerID, m.CLI, m.Model)
 		}
@@ -1628,6 +1656,9 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		}
 	}
 	gwErr := anyString(j.Result["gateway_error"])
+	if m.CLI == GatewayCLI && gwErr == gatewayNoModelAtBar {
+		s.parkGatewayBar(ctx, a, jobID)
+	}
 	isRound := roundOfKey(a.requestKey) != 0
 	noBar := gwErr == gatewayNoModelAtBar && !isRound && sonnetMeetsBar(a.Weakest)
 	waiver := auditFamilyWaiver(a, noBar, m.CLI == GatewayCLI && gwErr != "" && gwErr != gatewayExcludedModel)
@@ -1826,11 +1857,10 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 				continue
 			}
 		}
-		if model != "" {
-			if strings.EqualFold(model, wantModel) {
-				return true
-			}
-			continue
+		// The model it answered on may be the raised one, so the chain's own
+		// slot is read too (WP-2405).
+		if strings.EqualFold(model, wantModel) {
+			return true
 		}
 		var chain []AgentModel
 		if json.Unmarshal([]byte(modelsJSON), &chain) == nil && slot >= 0 && slot < len(chain) {
@@ -1857,6 +1887,22 @@ func (s *Service) localAuditFallbackAllowed(ctx context.Context, a *CodeAudit, r
 	n := len(a.chain)
 	if n == 0 || n >= auditMaxModels || a.chain[n-1].CLI != GatewayCLI || slices.Contains(a.chain, claudeSonnetAuditModel) {
 		return false
+	}
+	// Never silently append claude/sonnet onto a pre-PR review audit when Claude
+	// quota is nearing exhaustion or long-paused (WP-2393): let planReview route
+	// to another competent non-Claude model or defer with a follow-up task.
+	if a.Purpose == AuditReview && a.ownerID != 0 {
+		pid := s.resolveQuotaProjectID(ctx, a.projectID, 0, a.Repo)
+		if pid != 0 {
+			if dec, _, err := s.roundQuotaDecision(ctx, a.ownerID, pid); err == nil && dec.Low {
+				if allowed, aerr := s.repoAllowsLowQuotaReviewSkip(ctx, pid, a.Repo); aerr == nil && allowed {
+					return false
+				}
+			}
+		}
+		if g := s.claudeGateFor(ctx, &stepRow{userID: a.ownerID, projectID: pid}); g.paused() {
+			return false
+		}
 	}
 	if a.targetFamily != "" {
 		return false
@@ -1974,9 +2020,12 @@ func unreadableTries(a *CodeAudit) int {
 // being why it did: the whole chain again later when a model was busy, or
 // the audit's end.
 func (s *Service) endAuditChain(ctx context.Context, a *CodeAudit, last string) {
+	if s.tryPanelSynthesizerFallback(ctx, a, nil) {
+		return
+	}
 	var busy, spent, unreadable bool
 	for _, x := range a.Attempts {
-		if x.Round != a.Retries {
+		if x.Round != a.Retries || refusedEscalation(x) {
 			continue
 		}
 		busy = busy || x.Outcome == "busy"
@@ -2009,6 +2058,9 @@ func (s *Service) endAuditChain(ctx context.Context, a *CodeAudit, last string) 
 // would hold it twice as long.
 // A pass that hit a usage limit is not run again either.
 func (s *Service) endAuditFailed(ctx context.Context, a *CodeAudit, why string) {
+	if s.tryPanelSynthesizerFallback(ctx, a, nil) {
+		return
+	}
 	own, err := s.isPRAudit(ctx, a)
 	var rerun bool
 	if err == nil && own {
@@ -2038,6 +2090,9 @@ func (s *Service) owesRerun(ctx context.Context, a *CodeAudit) (bool, error) {
 		return false, nil
 	}
 	for _, x := range a.Attempts {
+		if refusedEscalation(x) {
+			continue
+		}
 		slow := x.Outcome == "timeout" || x.Outcome == "spent" || x.Error == runnerSilentError || x.Error == runnerUntakenError || x.Error == auditHeldError
 		if x.Rerun || x.Round == a.Retries && slow {
 			return false, nil
@@ -4065,6 +4120,7 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 	if decidedAgent == "" && asAgent {
 		decidedAgent = actor.CreditAgent()
 	}
+	var refusedFindings int
 	err := s.write(ctx, actor, func(t *tx) error {
 		// Expand linked multi-model council findings bidirectionally BEFORE
 		// weighRejections and refuseMarkAfterCheck so the strongest finder in a
@@ -4119,6 +4175,7 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		if state == "rejected" && asAgent {
 			var err error
 			if records, err = weighRejections(ctx, t, actor, evidence, allRefs); err != nil {
+				refusedFindings = len(allRefs)
 				return err
 			}
 		}
@@ -4173,6 +4230,9 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		return nil
 	})
 	if err != nil {
+		if unknown := (*modelUnknownRefusal)(nil); errors.As(err, &unknown) {
+			s.log.InfoContext(ctx, "rejection refused: session's model unknown", "session", actor.Session, "agent", actor.Agent, "findings", refusedFindings)
+		}
 		return nil, err
 	}
 	var out []CodeAuditFinding

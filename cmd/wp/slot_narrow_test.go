@@ -343,7 +343,13 @@ func TestNarrowNotice(t *testing.T) {
 }
 
 func TestSlotClassFor(t *testing.T) {
-	long := []waitRec{{Name: "tests", Repo: "r", Cmd: "go test ./x", Secs: 600}}
+	mk := func(cmd string, secs int64, n int) []waitRec {
+		out := make([]waitRec, n)
+		for i := range out {
+			out[i] = waitRec{Name: "tests", Repo: "r", Cmd: cmd, Secs: secs}
+		}
+		return out
+	}
 	cases := []struct {
 		name string
 		recs []waitRec
@@ -352,10 +358,24 @@ func TestSlotClassFor(t *testing.T) {
 	}{
 		{"whole heavy run, first time", nil, slotRun{key: "go test ./internal/core", whole: true}, slotClassLong},
 		{"narrowed run, no history", nil, slotRun{key: "go test ./internal/core" + narrowedMark, narrowed: true}, slotClassShort},
+		{"narrowed run stays short despite 5 slow runs", mk("go test ./internal/core"+narrowedMark, 900, 5), slotRun{key: "go test ./internal/core" + narrowedMark, narrowed: true}, slotClassShort},
+		{"narrowedMark cmd stays short via slotIsScopedCmd", mk("go test ./internal/core"+narrowedMark, 900, 5), slotRun{key: "go test ./internal/core" + narrowedMark}, slotClassShort},
+		{"wp test go stays short despite 5 slow runs", mk("wp test go", 900, 5), slotRun{key: "wp test go"}, slotClassShort},
+		{"plain wp test's built-in Go check stays short despite 5 slow runs", mk(slotKeyTestBuiltin, 900, 5), slotRun{key: slotKeyTestBuiltin}, slotClassShort},
+		{"plain wp test running .waypoint/test follows its history", mk(slotKeyTestScript, 900, 5), slotRun{key: slotKeyTestScript}, slotClassLong},
+		{"plain wp test running .waypoint/test, fast history", mk(slotKeyTestScript, 60, 5), slotRun{key: slotKeyTestScript}, slotClassShort},
+		{"wp test --all follows its history", mk("wp test --all", 900, 5), slotRun{key: "wp test --all"}, slotClassLong},
 		{"-run run, no history", nil, slotRun{key: "go test -run X ./internal/core"}, slotClassShort},
 		{"make check-all, no history", nil, slotRun{key: "make check-all"}, slotClassShort},
-		{"make check-all, long history", []waitRec{{Name: "tests", Repo: "r", Cmd: "make check-all", Secs: 900}}, slotRun{key: "make check-all"}, slotClassLong},
-		{"-run run follows its history", long, slotRun{key: "go test ./x"}, slotClassLong},
+		{"1 slow run does not promote to long", mk("make check-all", 900, 1), slotRun{key: "make check-all"}, slotClassShort},
+		{"2 slow runs do not promote to long", mk("make check-all", 900, 2), slotRun{key: "make check-all"}, slotClassShort},
+		{"make check-all, long history (3 runs)", mk("make check-all", 900, 3), slotRun{key: "make check-all"}, slotClassLong},
+		{"-run run follows its history (3 runs)", mk("go test ./x", 600, 3), slotRun{key: "go test ./x"}, slotClassLong},
+		{"failed records excluded from classification", []waitRec{
+			{Name: "tests", Repo: "r", Cmd: "make check-all", Secs: 900},
+			{Name: "tests", Repo: "r", Cmd: "make check-all", Secs: 900},
+			{Name: "tests", Repo: "r", Cmd: "make check-all", Secs: 900, Failed: true},
+		}, slotRun{key: "make check-all"}, slotClassShort},
 	}
 	for _, c := range cases {
 		if got, _, _ := slotClassFor(c.recs, "tests", "r", c.run.key, c.run); got != c.want {

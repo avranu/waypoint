@@ -126,10 +126,13 @@ func (s *Service) fallbackRunnerOwner(ctx context.Context, projectID int64, pr *
 }
 
 // runnerDraining reports whether runner r's latest fresh capacity report says
-// it is draining for an upgrade and taking no new jobs (WP-2159).
+// it is draining for an upgrade and has closed the light lane, which carries
+// reviews, replies, audits and messages (WP-2159, WP-2415). A draining runner
+// that keeps the light lane open while waiting on long agent jobs reports
+// DrainingLight and is not draining in this sense.
 func (s *Service) runnerDraining(r *Runner) bool {
 	c := s.capacityOf(r.ID)
-	return c != nil && c.DrainingFor != ""
+	return c != nil && c.DrainingFor != "" && !c.DrainingLight
 }
 
 // localReviewFallback picks all online, non-draining confined runner CLIs (in

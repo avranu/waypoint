@@ -158,8 +158,15 @@ type RunnerCapacity struct {
 	AgentSlots    int    `json:"agent_slots,omitempty"`
 	AgentsStopped string `json:"agents_stopped,omitempty"`
 	// DrainingFor is the release this runner is waiting to restart onto (""
-	// when taking new jobs).
+	// when taking new jobs). A runner that also sets DrainingLight keeps
+	// taking light jobs while it waits.
 	DrainingFor string `json:"draining_for,omitempty"`
+	// DrainingLight: a draining runner keeps the light lane (audits, reviews,
+	// messages) open while agent jobs run, whether or not a light slot is
+	// free at this moment (WP-2415). The runner decides and sends it with
+	// DrainingFor; it is dropped when no agent job runs, or memory stops the
+	// light lane. GET /api/v1/runners exposes it for status.
+	DrainingLight bool `json:"draining_light,omitempty"`
 	// At is when the server got it.
 	At time.Time `json:"at"`
 }
@@ -182,6 +189,9 @@ func (c *RunnerCapacity) clean() bool {
 	c.AgentSlots = min(max(c.AgentSlots, 0), c.Agents)
 	c.AgentsStopped = cleanReport(c.AgentsStopped)
 	c.DrainingFor = cleanReport(c.DrainingFor)
+	if c.DrainingFor == "" || c.Agents <= 0 || c.LightStopped != "" {
+		c.DrainingLight = false
+	}
 	c.CPUs = min(max(c.CPUs, 0), 4096)
 	c.Load = min(max(c.Load, 0), 1000)
 	c.MemFree = min(max(c.MemFree, 0), 1)

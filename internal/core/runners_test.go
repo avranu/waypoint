@@ -838,13 +838,17 @@ func TestRunnerPollStaggersUpgradeDrains(t *testing.T) {
 	}
 	longWait := 5.0
 	start = time.Now()
-	if w, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: runner2.ID, Free: &zero, Lanes: []string{}, Wait: &longWait, Capacity: &RunnerCapacity{DrainingFor: "v1.2.0"}}); err != nil {
+	if w, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: runner2.ID, Free: &zero, Lanes: []string{}, Wait: &longWait, Capacity: &RunnerCapacity{DrainingFor: "v1.2.0", Agents: 1, DrainingLight: true}}); err != nil {
 		t.Fatalf("new runner yield poll: %v", err)
 	} else if !w.HoldDrain {
 		t.Fatalf("draining new runner must yield when a legacy peer reports DrainingFor: %+v", w)
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("yielding new runner should return immediately, took %s", elapsed)
+	}
+	// The yield clears the whole drain, the light-open claim with it (WP-2415).
+	if cap := e.s.capacityOf(runner2.ID); cap == nil || cap.DrainingFor != "" || cap.DrainingLight {
+		t.Fatalf("yielded runner still reports a drain: %+v", cap)
 	}
 
 	// Offline expiry: if the draining runner goes silent past runnerOnlineFor,
@@ -915,5 +919,106 @@ func TestRunnerPollRemovalAndCancellation(t *testing.T) {
 	}
 	if _, err := e.s.FinishRunnerJob(e.ctx, e.admin, 999999, RunnerFinish{State: "done"}); !errors.Is(err, ErrRunnerJobNotFound) || !errors.Is(err, ErrNotFound) {
 		t.Fatalf("FinishRunnerJob missing job: got %v, want ErrRunnerJobNotFound", err)
+	}
+}
+
+// WP-2415: the runner says it keeps the light lane open while draining
+// (RunnerCapacity.DrainingLight); the server keeps the claim only when an
+// agent job runs and memory doesn't stop the lane, so status/waiting
+// diagnostics and review failover distinguish light-open draining from full
+// draining.
+func TestRunnerPollDerivesDrainingLightAndWaitingReason(t *testing.T) {
+	e := newEnv(t)
+	r, err := e.s.RegisterRunner(e.ctx, e.admin, RunnerRegistration{
+		Name:        "runner1",
+		AllowedDirs: []string{"/work"},
+		CLIs:        []RunnerCLI{{Name: "claude"}},
+		Features:    []string{FeatureConfine, FeatureLightLane, FeatureAgentLane, FeatureStaggerDrain},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Draining poll with light lane open -> DrainingLight=true.
+	three := 3
+	e.poll(e.admin, r, RunnerPoll{
+		Free:  &three,
+		Lanes: []string{LaneLight},
+		Capacity: &RunnerCapacity{
+			Level:       "calm",
+			Max:         3,
+			Limit:       3,
+			MaxLight:    3,
+			Light:       0,
+			MaxAgents:   3,
+			Agents:      1,
+			DrainingFor: "v0.189.0",
+
+			DrainingLight: true,
+		},
+	})
+	if c := e.s.capacityOf(r.ID); c == nil || !c.DrainingLight || c.DrainingFor != "v0.189.0" {
+		t.Fatalf("after light-open drain poll: cap=%+v, want DrainingLight=true", c)
+	}
+
+	// Waiting explanation: a queued heavy command sees the light-only drain
+	// message, while a queued light review sees normal online readiness.
+	heavyJob := e.enqueue(e.admin, RunnerJobInput{Kind: JobCommand, Input: cmdInput("make", "/work")})
+	gotHeavy, err := e.s.GetRunnerJob(e.ctx, e.admin, heavyJob.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotHeavy.Waiting, "only takes light audits/reviews") {
+		t.Fatalf("heavy job waiting = %q, want light-only drain reason", gotHeavy.Waiting)
+	}
+	revIn, _ := json.Marshal(AgentJob{CLI: "claude", Prompt: "review", Repo: "https://x.test/a/b.git", ReadOnly: true})
+	lightJob := e.enqueue(e.admin, RunnerJobInput{Kind: JobReview, Input: revIn})
+	gotLight, err := e.s.GetRunnerJob(e.ctx, e.admin, lightJob.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(gotLight.Waiting, "draining") {
+		t.Fatalf("light job waiting = %q, must not report draining while light lane is open", gotLight.Waiting)
+	}
+
+	zero := 0
+	for _, tc := range []struct {
+		name string
+		cap  RunnerCapacity
+		want bool
+	}{
+		{"claim without draining", RunnerCapacity{Light: 1, Agents: 1, DrainingLight: true, DrainingFor: "-"}, false},
+		{"all light slots busy, agent running, runner says open", RunnerCapacity{Light: 3, Agents: 1, DrainingLight: true}, true},
+		{"runner sends no claim (major jump, rollback)", RunnerCapacity{Light: 3, Agents: 1}, false},
+		{"claim with no agent job left", RunnerCapacity{Light: 3, Agents: 0, DrainingLight: true}, false},
+		{"claim while memory stops the light lane", RunnerCapacity{Light: 1, Agents: 1, LightStopped: "memory is short", DrainingLight: true}, false},
+	} {
+		c := tc.cap
+		c.Level, c.Max, c.Limit, c.MaxLight, c.MaxAgents = "calm", 3, 3, 3, 3
+		if c.DrainingFor == "" {
+			c.DrainingFor = "v0.189.0"
+		} else {
+			c.DrainingFor = ""
+		}
+		e.poll(e.admin, r, RunnerPoll{Free: &zero, Lanes: []string{}, Capacity: &c})
+		if got := e.s.capacityOf(r.ID); got == nil || got.DrainingLight != tc.want {
+			t.Fatalf("%s: cap=%+v, want DrainingLight=%v", tc.name, got, tc.want)
+		}
+	}
+	gotLight, err = e.s.GetRunnerJob(e.ctx, e.admin, lightJob.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The last poll had memory stop the light lane: the reason shows too.
+	if !strings.Contains(gotLight.Waiting, "takes no new jobs") || !strings.Contains(gotLight.Waiting, "while memory is short (memory is short)") {
+		t.Fatalf("light job waiting after a memory-shut drain = %q, want full drain message with the memory reason", gotLight.Waiting)
+	}
+	e.poll(e.admin, r, RunnerPoll{Free: &zero, Lanes: []string{}, Capacity: &RunnerCapacity{Level: "calm", Max: 3, Limit: 3, MaxLight: 3, Light: 3, MaxAgents: 3, Agents: 1, DrainingFor: "v0.189.0"}})
+	gotLight, err = e.s.GetRunnerJob(e.ctx, e.admin, lightJob.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotLight.Waiting, "takes no new jobs") || strings.Contains(gotLight.Waiting, "memory") {
+		t.Fatalf("light job waiting after full drain = %q, want full drain message", gotLight.Waiting)
 	}
 }

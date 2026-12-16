@@ -165,7 +165,13 @@ const FeatureTieredHelpers = "tiered_helpers"
 // server via want_drain / hold_drain on POST /api/v1/runner/poll (WP-2154).
 const FeatureStaggerDrain = "stagger_drain"
 
-var runnerFeatures = []string{FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain}
+// FeatureEscalatedModel: the runner's wp tells its quota guard of a job whose
+// model Waypoint raised (AgentJob.EscalatedFrom, WP-2405). An older one's
+// guard would stop the job for spending on a dear model, so a job it claims
+// keeps its own.
+const FeatureEscalatedModel = "escalated_model"
+
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -697,7 +703,11 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 		free = 0
 	}
 	if in.Capacity != nil {
-		s.noteCapacity(r.ID, in.Capacity)
+		c := *in.Capacity
+		// The runner says whether its drain keeps the light lane open (it
+		// can be open with every light slot busy, which its lanes alone
+		// can't show); clean() drops the claim when nothing backs it.
+		s.noteCapacity(r.ID, &c)
 	} else {
 		s.clearCapacity(r.ID)
 	}
@@ -821,6 +831,7 @@ func (s *Service) coordinateDrain(ctx context.Context, r *Runner, wantDrain, alr
 		if alreadyDraining {
 			if c, ok := s.runners.capacity[r.ID]; ok && c.DrainingFor != "" {
 				c.DrainingFor = ""
+				c.DrainingLight = false
 				s.runners.capacity[r.ID] = c
 			}
 		}
@@ -1239,9 +1250,19 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				if err != nil {
 					return err
 				}
+				if input, err = s.escalateClaim(ctx, t, r, &claimedJob{id: c.ID, cli: cli, input: input, source: source, sourceID: sid}); err != nil {
+					return err
+				}
 				c.Input = json.RawMessage(input)
 				if c.Kind == JobAudit && source == auditSource {
-					updated := s.applyPriorPanelQ(ctx, t, c.ID, c.Input, sid)
+					updated, strippedPanel := s.applyPriorPanelQ(ctx, t, c.Input, sid)
+					if strippedPanel {
+						// The input is the record of who holds the round's
+						// panel (roundPanelAuditsQ): this job ran without it.
+						if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET input = ? WHERE id = ?`, string(updated), c.ID); err != nil {
+							return err
+						}
+					}
 					if !slices.Contains(r.Features, FeatureTieredHelpers) {
 						updated = stripTieredJudgeChecks(updated)
 					}
@@ -1312,54 +1333,71 @@ func (s *Service) settleCandidateAuditSiblings(ctx context.Context, ids []int64)
 }
 
 // withPriorPanel returns an audit job's input with prior panel runs attached
-// (and any stale stored prior dropped). Used by tests; claimRunnerJob calls
+// (or stripped when the round's Claude reviewer holds the panel,
+// roundPanelHeldElsewhereQ). Used by tests; claimRunnerJob calls
 // applyPriorPanelQ directly inside its write transaction.
 func (s *Service) withPriorPanel(ctx context.Context, input json.RawMessage, auditID int64) json.RawMessage {
 	s.settleRoundSiblings(ctx, auditID)
-	return s.applyPriorPanelQ(ctx, s.db.R, 0, input, auditID)
+	out, _ := s.applyPriorPanelQ(ctx, s.db.R, input, auditID)
+	return out
 }
 
 // applyPriorPanelQ computes the panel payload for a newly claimed audit job
 // using queryer q so claimRunnerJob can run it atomically inside its
-// single-writer transaction without ever stripping helpers.panel or mutating
-// runner_jobs.input in SQLite (WP-1481, WP-2398).
-func (s *Service) applyPriorPanelQ(ctx context.Context, q queryer, jobID int64, input json.RawMessage, auditID int64) json.RawMessage {
+// single-writer transaction. The panel is dropped only in one case: the job
+// is the round's own audit and the round's Claude reviewer is queued with the
+// panel (roundPanelHeldElsewhereQ, WP-2123); the caller persists that input.
+// A sibling that is already running its panel is waited for instead, never
+// stripped (WP-2398). Prior panel runs are attached when the round has any.
+func (s *Service) applyPriorPanelQ(ctx context.Context, q queryer, input json.RawMessage, auditID int64) (json.RawMessage, bool) {
 	var in map[string]json.RawMessage
 	if json.Unmarshal(input, &in) != nil {
-		return input
+		return input, false
 	}
 	var h map[string]json.RawMessage
 	if json.Unmarshal(in["helpers"], &h) != nil || h == nil {
-		return input
+		return input, false
 	}
 	var panel []json.RawMessage
 	if json.Unmarshal(h["panel"], &panel) != nil || len(panel) == 0 {
-		return input
+		return input, false
 	}
+	strippedPanel := false
 	prior := s.priorPanelQ(ctx, q, auditID)
 	if len(prior) == 0 {
-		if _, stale := h["prior"]; !stale {
-			return input
+		held, err := s.roundPanelHeldElsewhereQ(ctx, q, auditID)
+		if err != nil {
+			s.log.WarnContext(ctx, "read whether another audit of the round holds the panel", "audit", auditID, "err", err)
 		}
-		delete(h, "prior")
+		if held {
+			delete(h, "panel")
+			delete(h, "prior")
+			strippedPanel = true
+			s.log.InfoContext(ctx, "the round's reviewer holds the panel; skipping duplicate panel at claim", "audit", auditID)
+		} else {
+			if _, stale := h["prior"]; !stale {
+				return input, false
+			}
+			delete(h, "prior")
+		}
 	} else {
 		pb, err := json.Marshal(prior)
 		if err != nil {
-			return input
+			return input, false
 		}
 		h["prior"] = pb
 		s.log.InfoContext(ctx, "prior panel runs attached at claim", "audit", auditID, "runs", len(prior))
 	}
 	hb, err := json.Marshal(h)
 	if err != nil {
-		return input
+		return input, false
 	}
 	in["helpers"] = hb
 	out, err := json.Marshal(in)
 	if err != nil {
-		return input
+		return input, false
 	}
-	return out
+	return out, strippedPanel
 }
 
 // stripTieredJudgeChecks removes two_stage/propose_judge panel checks from the

@@ -303,6 +303,22 @@ func TestReviewRoundsCapAndYield(t *testing.T) {
 				}
 				return
 			}
+			if tc.arm == AgainCap {
+				// WP-2392: hitting the emergency failsafe cap with standing
+				// critical/high defects keeps the branch pushed (no unarmed PR)
+				// and escalates via a human wp request.
+				if err != nil || res.Pull != nil || res.Held == "" || !strings.Contains(res.Held, "did not open an unarmed pull request") {
+					t.Fatalf("cap ship = %+v, %v; want held with no PR", res, err)
+				}
+				if arm, _, _, _, next := e.decision(r1); arm != AgainCap || next != 0 {
+					t.Fatalf("arm %s next %d, want %s", arm, next, AgainCap)
+				}
+				var reqCount int
+				if err := e.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE tool_use_id = ?`, fmt.Sprintf("%s%d", reviewCapRequestKey, r1)).Scan(&reqCount); err != nil || reqCount != 1 {
+					t.Fatalf("expected 1 human cap escalation request, got %d (err=%v)", reqCount, err)
+				}
+				return
+			}
 			if err != nil || res.Held != "" || res.Pull == nil {
 				t.Fatalf("ship = %+v, %v", res, err)
 			}

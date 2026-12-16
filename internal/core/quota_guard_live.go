@@ -458,8 +458,9 @@ func (s *Service) guardBackOff(ctx context.Context, t *tx, sid int64) ([]string,
 func (s *Service) RunGuardWatch(ctx context.Context) {
 	now := s.now()
 	hourAgo := now.Add(-time.Hour).UnixMilli()
+	// #nosec G202 -- sqlGuardClaudeRunnerJob is a constant SQL predicate
 	rows, err := s.db.R.QueryContext(ctx, `SELECT user_id FROM session_pulses WHERE at >= ? AND auto = 1
-		UNION SELECT owner_id FROM runner_jobs WHERE cli = 'claude' AND finished_at >= ? AND owner_id IS NOT NULL
+		UNION SELECT owner_id FROM runner_jobs WHERE `+sqlGuardClaudeRunnerJob+` AND finished_at >= ? AND owner_id IS NOT NULL
 		UNION SELECT user_id FROM quota_guard_trips WHERE at >= ? AND action = 'stopped'
 		UNION SELECT user_id FROM quota_guard_state WHERE json_extract(state, '$.hold') IS NOT NULL OR json_extract(state, '$.over_since') IS NOT NULL`,
 		hourAgo, hourAgo, now.Add(-guardTripsSpan).UnixMilli())
@@ -644,19 +645,27 @@ const guardPulseLook = 6 * time.Hour
 // jobs (automation's) count by the share of their run in the window.
 func (s *Service) guardSpend(ctx context.Context, uid int64, from, to time.Time) (auto, all float64, err error) {
 	f, tt := from.UnixMilli(), to.UnixMilli()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT auto, cost - prev FROM (
-		SELECT at, auto, cost, LAG(cost) OVER (PARTITION BY machine, cli_id ORDER BY at, id) AS prev
+	nonClaude, err := guardNonClaudeSessionsWith(ctx, s.db.R, uid, f-7*24*time.Hour.Milliseconds())
+	if err != nil {
+		return 0, 0, err
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT machine, cli_id, model, auto, cost - prev FROM (
+		SELECT machine, cli_id, model, at, auto, cost, LAG(cost) OVER (PARTITION BY machine, cli_id ORDER BY at, id) AS prev
 		FROM session_pulses WHERE user_id = ? AND at >= ? AND at <= ?)
 		WHERE at >= ? AND prev IS NOT NULL AND cost > prev`, uid, f-guardPulseLook.Milliseconds(), tt, f)
 	if err != nil {
 		return 0, 0, err
 	}
 	for rows.Next() {
+		var machine, cliID, model string
 		var a bool
 		var rise float64
-		if err := rows.Scan(&a, &rise); err != nil {
+		if err := rows.Scan(&machine, &cliID, &model, &a, &rise); err != nil {
 			_ = rows.Close()
 			return 0, 0, err
+		}
+		if (model != "" && !isClaudeModel(model)) || nonClaude[[2]string{machine, cliID}] {
+			continue
 		}
 		all += rise
 		if a {
@@ -666,8 +675,10 @@ func (s *Service) guardSpend(ctx context.Context, uid int64, from, to time.Time)
 	if err := rows.Close(); err != nil {
 		return 0, 0, err
 	}
-	jrows, err := s.db.R.QueryContext(ctx, `SELECT started_at, finished_at, coalesce(json_extract(result, '$.tokens.cost_usd'), 0) FROM runner_jobs
-		WHERE cli = 'claude' AND finished_at >= ? AND owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
+	// #nosec G202 -- sqlGuardJobFields and sqlGuardClaudeRunnerJob are constant SQL fragments
+	jrows, err := s.db.R.QueryContext(ctx, `SELECT cli, started_at, finished_at, `+sqlGuardJobFields+` FROM runner_jobs
+		WHERE `+sqlGuardClaudeRunnerJob+`
+		AND finished_at >= ? AND owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
 		AND started_at IS NOT NULL AND started_at <= ?`,
 		f, uid, JobAgent, JobReview, JobAudit, tt)
 	if err != nil {
@@ -675,11 +686,13 @@ func (s *Service) guardSpend(ctx context.Context, uid int64, from, to time.Time)
 	}
 	defer jrows.Close()
 	for jrows.Next() {
+		var cli, helpersCLI, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON string
+		var tokensCost float64
 		var start, end int64
-		var cost float64
-		if err := jrows.Scan(&start, &end, &cost); err != nil {
+		if err := jrows.Scan(&cli, &start, &end, &helpersCLI, &tokensCost, &sessionID, &sessionIDsJSON, &helperSessionIDsJSON, &helpersJSON); err != nil {
 			return 0, 0, err
 		}
+		cost, _, _, _ := guardJobClaudeFields(cli, helpersCLI, tokensCost, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON)
 		if cost <= 0 {
 			continue
 		}
@@ -763,8 +776,8 @@ func (s *Service) guardBaseline(ctx context.Context, uid int64, now time.Time) (
 	var hourly []float64
 	var modelTotal float64
 	for _, h := range hours {
-		if h.auto > 0.01 {
-			hourly = append(hourly, h.auto)
+		if baseAuto := max(0, h.auto-h.escalatedAuto); baseAuto > 0.01 {
+			hourly = append(hourly, baseAuto)
 		}
 		for k, c := range h.sources {
 			if strings.HasPrefix(k, "session:") {
@@ -772,7 +785,9 @@ func (s *Service) guardBaseline(ctx context.Context, uid int64, now time.Time) (
 			}
 		}
 		for k := range h.jobSessions {
-			sessions[k] += h.sources[k]
+			if baseCost := max(0, h.sources[k]-h.escalatedSessions[k]); baseCost > 0 {
+				sessions[k] += baseCost
+			}
 		}
 		for m, c := range h.models {
 			b.Models[m] += c

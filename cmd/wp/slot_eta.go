@@ -34,6 +34,7 @@ type slotHolder struct {
 	WD      string
 	Cmd     string
 	Session string // the Claude Code session it runs in; "" when the lock file doesn't say
+	Repo    string // the repo key (git common dir); "" when the lock file doesn't say
 	Since   time.Time
 	Elapsed time.Duration
 }
@@ -468,7 +469,7 @@ func slotHolders(dir, name string) []slotHolder {
 		buf := make([]byte, 4096)
 		n, _ := f.Read(buf)
 		_ = f.Close()
-		parts := strings.SplitN(strings.TrimSpace(string(buf[:n])), "\t", 7)
+		parts := strings.SplitN(strings.TrimSpace(string(buf[:n])), "\t", 8)
 		if len(parts) < 4 {
 			continue
 		}
@@ -480,13 +481,17 @@ func slotHolders(dir, name string) []slotHolder {
 		if len(parts) >= 6 && parts[5] != "" {
 			cmd = parts[5]
 		}
+		repo := ""
+		if len(parts) >= 8 {
+			repo = parts[7]
+		}
 		ts, err := strconv.ParseInt(parts[1], 10, 64)
 		if err != nil {
 			continue
 		}
 		pid, _ := strconv.Atoi(parts[0])
 		since := time.Unix(ts, 0)
-		out = append(out, slotHolder{Slot: idx, Pid: pid, WD: parts[2], Cmd: cmd, Session: session, Since: since, Elapsed: time.Since(since)})
+		out = append(out, slotHolder{Slot: idx, Pid: pid, WD: parts[2], Cmd: cmd, Session: session, Repo: repo, Since: since, Elapsed: time.Since(since)})
 	}
 	return out
 }
@@ -731,10 +736,55 @@ func slotBlockedSlots(dir, name string, arrival int64) (blocked func(slot int) b
 
 // slotBlockedSlotsAt is slotBlockedSlots as of now.
 func slotBlockedSlotsAt(dir, name string, arrival int64, now time.Time) (blocked func(slot int) bool) {
-	var ahead []slotWaiter
+	return slotBlockedSlotsFor(dir, name, "", arrival, now)
+}
+
+// slotRepoFairMaxAge bounds overtaking in per-repo fairness (WP-2414): a
+// waiter from an active repo is demoted behind slot-less repos only while it
+// has waited less than slotRepoFairMaxAge. Once it has waited >=
+// slotRepoFairMaxAge, it joins tier 0 at its original arrival time so no
+// later-arriving repo can pass it indefinitely, preserving the strict total
+// order (demoted(w, now), w.at, w.pid).
+const slotRepoFairMaxAge = 2 * time.Minute
+
+// slotBlockedSlotsFor is slotBlockedSlotsAt with bounded per-repo fairness
+// (WP-2414): waiters from repos that currently hold no slot of name have
+// priority over waiters from repos that already hold one, while the
+// active-repo waiter has waited less than slotRepoFairMaxAge. Within each
+// tier, arrival time and pid break ties, giving a strict total order
+// (demoted(w, now), w.at, w.pid) across all waiters (including legacy
+// empty-repo waiters, which sit in tier false).
+func slotBlockedSlotsFor(dir, name, myRepo string, arrival int64, now time.Time) (blocked func(slot int) bool) {
+	me := os.Getpid()
+	var live []slotWaiter
+	needRepos := false
 	for _, w := range slotLiveWaiters(dir, name) {
-		if w.pid != os.Getpid() && !w.q.BehindOwn && len(w.q.Order) > 0 && now.Sub(w.seen) <= slotWaiterStale &&
-			(w.at < arrival || (w.at == arrival && w.pid < os.Getpid())) {
+		if w.pid != me && !w.q.BehindOwn && len(w.q.Order) > 0 && now.Sub(w.seen) <= slotWaiterStale {
+			live = append(live, w)
+			if w.q.Repo != myRepo {
+				needRepos = true
+			}
+		}
+	}
+	var activeRepos map[string]bool
+	if needRepos {
+		for _, h := range slotHolders(dir, name) {
+			if h.Repo != "" {
+				if activeRepos == nil {
+					activeRepos = make(map[string]bool)
+				}
+				activeRepos[h.Repo] = true
+			}
+		}
+	}
+	demoted := func(repo string, at int64) bool {
+		return repo != "" && activeRepos[repo] && now.Sub(time.Unix(0, at)) < slotRepoFairMaxAge
+	}
+	meDemoted := demoted(myRepo, arrival)
+	var ahead []slotWaiter
+	for _, w := range live {
+		wDemoted := demoted(w.q.Repo, w.at)
+		if (!wDemoted && meDemoted) || (wDemoted == meDemoted && (w.at < arrival || (w.at == arrival && w.pid < me))) {
 			ahead = append(ahead, w)
 		}
 	}
