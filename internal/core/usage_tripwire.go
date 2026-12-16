@@ -74,10 +74,11 @@ func (s *Service) checkQuotaJump(ctx context.Context, t *tx, uid, at int64, rese
 		mins = 1
 	}
 	text := fmt.Sprintf("+%.0f%% of your week in %d min", rise, mins)
-	var machine, repo string
-	hour := lowAt - lowAt%3_600_000
-	if t.QueryRowContext(ctx, `SELECT machine, repo FROM usage_hours WHERE user_id = ? AND hour >= ?
-		GROUP BY machine, repo ORDER BY SUM(input + output + cache_write_5m + cache_write_1h) DESC LIMIT 1`, uid, hour).Scan(&machine, &repo) == nil && machine != "" {
+	machine, repo, err := quotaJumpBusiest(ctx, t, uid, lowAt-lowAt%3_600_000)
+	if err != nil {
+		s.log.WarnContext(ctx, "quota jump: busiest machine", "user", uid, "err", err)
+	}
+	if machine != "" {
 		busy := machine
 		if repo != "" {
 			busy += ", " + repo + " session"
@@ -87,6 +88,59 @@ func (s *Service) checkQuotaJump(ctx context.Context, t *tx, uid, at int64, rese
 	text += "."
 	t.emit(&Event{Kind: EvQuotaJump, UserID: uid, New: text, Data: map[string]any{"rise": rise, "minutes": mins}})
 	return nil
+}
+
+// quotaJumpBusiest is the machine and repo that spent the most Claude Code
+// tokens since hour, for the quota-jump alert to name: sessions an
+// Antigravity (or other non-Claude) CLI ran draw on another pool even when
+// their model is Claude, and a known non-Claude family never counts; an
+// unlabelled model counts only when no Claude row does. Equal totals pick
+// the smallest machine, then repo. Every read it needs must succeed: a read
+// that failed or was cut short could name a machine that is not the
+// busiest, so it returns the error and no machine.
+func quotaJumpBusiest(ctx context.Context, q queryer, uid, hour int64) (machine, repo string, err error) {
+	nonClaude, err := guardNonClaudeSessionsWith(ctx, q, uid, hour-7*24*time.Hour.Milliseconds())
+	if err != nil {
+		return "", "", err
+	}
+	rows, err := q.QueryContext(ctx, `SELECT machine, session, repo, model, SUM(input + output + cache_write_5m + cache_write_1h) FROM usage_hours WHERE user_id = ? AND hour >= ?
+		GROUP BY machine, session, repo, model`, uid, hour)
+	if err != nil {
+		return "", "", err
+	}
+	defer rows.Close()
+	type mrKey struct{ machine, repo string }
+	claudeToks := map[mrKey]int64{}
+	otherToks := map[mrKey]int64{}
+	for rows.Next() {
+		var m, sess, r, model string
+		var toks int64
+		if err := rows.Scan(&m, &sess, &r, &model, &toks); err != nil {
+			return "", "", err
+		}
+		if m == "" || nonClaude[[2]string{m, sess}] {
+			continue
+		}
+		if isClaudeModel(model) {
+			claudeToks[mrKey{m, r}] += toks
+		} else if modelFamilyOf(model) == "" {
+			otherToks[mrKey{m, r}] += toks
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", "", err
+	}
+	pick := claudeToks
+	if len(pick) == 0 {
+		pick = otherToks
+	}
+	var best int64 = -1
+	for k, v := range pick {
+		if v > best || (v == best && (k.machine < machine || (k.machine == machine && k.repo < repo))) {
+			best, machine, repo = v, k.machine, k.repo
+		}
+	}
+	return machine, repo, nil
 }
 
 func (s *Service) notifyQuotaJump(ctx context.Context, e *Event) {

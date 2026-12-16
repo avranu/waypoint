@@ -604,7 +604,7 @@ The drop reasons `wp report usage machines` lists are `upload_failed`, `refused`
 file the server refuses for good; the machine retries it daily),
 `line_too_large` and `redaction_failed` (a line replaced by a stub),
 `deleted_unsent` (a transcript deleted from the machine with bytes the server
-never got), `unreadable_file`, `out_of_sync` and `state_reset`. The "dropped"
+never got; one compressed to `.jsonl.gz` is not deleted, see below), `unreadable_file`, `out_of_sync` and `state_reset`. The "dropped"
 total of `wp server status` and the collector notice count the ones that need
 someone to act: `line_too_large`, `redaction_failed`, `refused` and
 `deleted_unsent`; the others the next pass settles. The pass times are the
@@ -614,6 +614,18 @@ the hour counts' uploads together get 10 seconds from its start and its status
 post ends inside the hook's 30. A manual `wp record usage --from-transcripts` that is not `--all`
 says how many transcripts older than its 30-day window were never uploaded;
 `wp record usage --from-transcripts --all` archives them.
+A transcript that something on the machine compresses to `X.jsonl.gz` (Claude Code
+itself does not; some hosts do, about a day after a session) is the same transcript:
+the archive and every local reader (`wp report usage`, `wp record usage
+--from-transcripts`) read it from the `.gz`, and the saved offsets stay positions in
+the uncompressed text, so a file part-sent as `.jsonl` resumes after it is
+compressed. Where both exist the `.jsonl` is used. Reading a `.gz` from partway
+means unpacking from its start, so a compressed file that is all sent is skipped
+without being opened. A `.gz` that is not one whole gzip member ending where its
+trailer says (several members, cut short, corrupt, over 4 GiB) is not read: it is counted
+once as `unreadable_file` and left alone until its size changes. `wp report usage machines` names the latest files behind
+`deleted_unsent`, `unreadable_file`, `refused` and `out_of_sync` (when, session,
+path, bytes sent of bytes).
 
 Restore (compose):
 

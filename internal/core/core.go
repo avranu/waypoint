@@ -99,6 +99,10 @@ type Service struct {
 	pushHTTP *http.Client
 	Hub      *Hub
 
+	// threadLocks orders forge resolve/unresolve calls on a pull request's
+	// finding threads against the findings' state changes (lockThreads).
+	threadLocks keyedMutex
+
 	k              *kernel.Kernel
 	mailer         *email.Mailer    // no access checks: automation sends through it
 	users          *users.Store     // no access checks: sign-in, and what other domains need

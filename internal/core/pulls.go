@@ -351,7 +351,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			carry = s.carryDecision(ctx, f, repo, prev, fp)
 		}
 	}
-	var mergeableCleared bool
+	var mergeableCleared, headChanged bool
 	var reheld, reholdQueued, reholdGateGreen bool
 	var renumberRetroOld *PullRequest
 	var renumberRetroSHA string
@@ -481,7 +481,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 				return err
 			}
 		}
-		headChanged := fp.HeadSHA != "" && (old == nil || old.HeadSHA != fp.HeadSHA)
+		headChanged = fp.HeadSHA != "" && (old == nil || old.HeadSHA != fp.HeadSHA)
 		if fp.mergeMute {
 			if err := forgetMergeable(ctx, t, pr.ID); err != nil {
 				return err
@@ -561,6 +561,10 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		s.clearPRAuditDeferred(ctx, out.ID)
 		bg, merged := withoutLineLocks(context.WithoutCancel(ctx)), out
 		s.goBG(func() { s.nudgeMergeWaiters(bg, merged) })
+	}
+	if err == nil && (ended || headChanged) {
+		bg := withoutLineLocks(context.WithoutCancel(ctx))
+		s.goBG(func() { s.skipStaleRuns(bg) })
 	}
 	if err == nil && out != nil && mergeableCleared {
 		if deferred, derr := s.prAuditDeferred(ctx, out.ID); derr == nil && deferred {
@@ -1178,40 +1182,80 @@ func (s *Service) claimRun(ctx context.Context) (*BotRun, error) {
 	return s.botRun(ctx, id)
 }
 
-// skipStaleRuns ends queued runs that no longer have a point, without
-// calling the forge: a run of a pull request that has merged or closed, and
-// a review of a head the pull request has moved past. They would otherwise
-// wait their turn behind slow runs, and hold the review gate while they do.
+// skipStaleRuns ends queued and running bot runs that no longer have a point,
+// without calling the forge: a run of a pull request that has merged, closed,
+// or been superseded, and a review of a head the pull request has moved past.
+// Queued runs would otherwise wait behind slow runs and hold the review gate;
+// running runs would keep burning model/runner tokens on a dead head (WP-2404).
 func (s *Service) skipStaleRuns(ctx context.Context) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT b.id, p.state, p.head_sha FROM bot_runs b JOIN pull_requests p ON p.id = b.pr_id
-		WHERE b.status = 'queued' AND (p.state IN ('closed','merged') OR (b.kind = 'review' AND p.head_sha != '' AND b.head_sha != p.head_sha))`)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT b.id, b.status, b.head_sha, p.state, p.head_sha, p.superseded_at IS NOT NULL FROM bot_runs b JOIN pull_requests p ON p.id = b.pr_id
+		WHERE b.status IN ('queued','running') AND (p.state IN ('closed','merged') OR p.superseded_at IS NOT NULL OR (b.kind = 'review' AND p.head_sha != '' AND b.head_sha != p.head_sha))`)
 	if err != nil {
 		s.log.WarnContext(ctx, "look for stale bot runs", "err", err)
 		return
 	}
 	type stale struct {
-		id  int64
-		why string
+		id      int64
+		running bool
+		why     string
 	}
 	var list []stale
 	for rows.Next() {
 		var id int64
-		var state, head string
-		if err := rows.Scan(&id, &state, &head); err != nil {
+		var status, runHead, state, head string
+		var superseded bool
+		if err := rows.Scan(&id, &status, &runHead, &state, &head, &superseded); err != nil {
 			break
 		}
 		why := "the pull request was " + state
-		if state != "closed" && state != "merged" {
+		switch {
+		case state == "closed" || state == "merged":
+		case superseded:
+			why = "the pull request was superseded"
+		default:
+			if kernel.SameSHA(runHead, head) {
+				continue
+			}
 			why = "a newer push (" + short(head) + ") replaced this run's head"
 		}
-		list = append(list, stale{id, why})
+		list = append(list, stale{id: id, running: status == "running", why: why})
 	}
 	_ = rows.Close()
 	for _, x := range list {
-		if err := s.finishRun(ctx, x.id, "skipped", x.why, "", nil, ""); err != nil {
+		ended, err := s.endBotRun(ctx, x.id, "skipped", x.why, "", nil, "")
+		if err != nil {
 			s.log.WarnContext(ctx, "skip stale bot run", "run", x.id, "err", err)
+			continue
+		}
+		if x.running && ended {
+			s.botMu.Lock()
+			cancel := s.botCancels[x.id]
+			s.botMu.Unlock()
+			if cancel != nil {
+				cancel()
+			}
+			s.cancelBotRunJobs(ctx, x.id)
 		}
 	}
+}
+
+// staleReviewWhy checks local DB state to see whether a review of headSHA on
+// prID has been superseded by a newer push, close, merge, or PR supersession
+// without making a forge network call (WP-2404).
+func (s *Service) staleReviewWhy(ctx context.Context, prID int64, headSHA string) string {
+	cur, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil || cur == nil {
+		return ""
+	}
+	switch {
+	case cur.State == "closed" || cur.State == "merged":
+		return "the pull request was " + cur.State
+	case cur.SupersededAt != nil:
+		return "superseded by " + cur.supersededByText()
+	case cur.HeadSHA != "" && headSHA != "" && !kernel.SameSHA(cur.HeadSHA, headSHA):
+		return "a newer push (" + short(cur.HeadSHA) + ") replaced " + short(headSHA)
+	}
+	return ""
 }
 
 // errSkip ends a run without doing anything, with the reason as summary.
@@ -1610,7 +1654,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	o := reviewOutcome{private: private}
 	all := splitDiff(diff)
 	for _, fd := range all {
-		if noise.match(fd.path) {
+		if noise.match(fd.path) || isTrivialFileDiff(fd) {
 			o.noise++
 			continue
 		}
@@ -1725,6 +1769,11 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	var useFallback, fallbackFailed bool
 	answered := 0
 	for n, ch := range chunks {
+		if n > 0 {
+			if why := s.staleReviewWhy(ctx, pr.ID, r.HeadSHA); why != "" {
+				return res, &errSkip{why}
+			}
+		}
 		o.cut = o.cut || ch.cut
 		ch.hits = hitsIn(ruleFound, ch.files)
 		conversation := reviewConversationFor(earlier, sr.threads, ch.files)
@@ -1831,6 +1880,11 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	if err != nil {
 		return res, err
 	}
+	if len(found) > 0 {
+		if why := s.staleReviewWhy(ctx, pr.ID, r.HeadSHA); why != "" {
+			return res, &errSkip{why}
+		}
+	}
 	found = s.markTrusted(ctx, found)
 	runVerify := func(toVerify []Finding) []Finding {
 		v := s.verifyNewIn(withLLMTools(withGatewayRouting(aiContext(ctx, "verify_review"), verifyRouting(r.ID)), verifyToolCfg), vchain, hf, pr.Repo, fp.HeadSHA, toVerify, files)
@@ -1909,6 +1963,12 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		}
 	}
 	o.rule = ruleTag(r.AutomationID)
+	// Again, found or not: a push may have landed while the models or the
+	// verifier ran, and neither a review nor a sign-off of the old head
+	// should follow it.
+	if why := s.staleReviewWhy(ctx, pr.ID, r.HeadSHA); why != "" {
+		return res, &errSkip{why}
+	}
 	if !signOff(o) {
 		posted, err := cl.PostReview(ctx, bf, pr.Repo, fp, reviewBody(fp.HeadSHA, o), comments)
 		if err != nil && len(comments) > 0 && ctx.Err() == nil {
@@ -1949,6 +2009,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	tidy()
 	if signOff(o) {
+		if why := s.staleReviewWhy(ctx, pr.ID, r.HeadSHA); why != "" {
+			return res, &errSkip{why}
+		}
 		if _, err := cl.React(ctx, bf, pr.Repo, pr.Number, "", "+1"); err != nil {
 			return res, fmt.Errorf("react to sign off: %w", err)
 		}

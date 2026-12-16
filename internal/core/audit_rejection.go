@@ -28,6 +28,12 @@ type rejectionRecord struct {
 	model, effort, strength string
 }
 
+// modelUnknownRefusal is the refusal of a rejection by a session whose model
+// Waypoint doesn't know, told apart so the caller can log it.
+type modelUnknownRefusal struct{ error }
+
+func (e *modelUnknownRefusal) Unwrap() error { return e.error }
+
 // rejectsOwnRound: the actor is the round's own job, or the session the
 // round was started for, rejecting findings of that round's audits. Those
 // are the round's to answer and aren't held to the finder's strength (WP-750).
@@ -250,8 +256,9 @@ func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort 
 // rejecterModel is the model and effort the actor runs as: a runner job's own
 // input (direct or via agent_sessions.spawned_by_job), else the weakest model
 // and effort recorded for the session across agent_sessions, session_observed
-// and session_snapshots so a session cannot spoof a stronger model via hooks
-// before rejecting findings (WP-2036).
+// and (once a model has been established in those) session_snapshots so a
+// session cannot spoof a stronger model via hooks or unvalidated snapshots
+// before rejecting findings (WP-2036, WP-2335).
 func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model, error) {
 	var model, effort string
 	if actor.RunnerJob != 0 {
@@ -284,6 +291,7 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 		if model == "" {
 			// A non-Claude session that stopped before any model was known
 			// stays unknown, whatever was claimed for it later (WP-2228).
+			// Claude sessions are never locked (recordObserved, WP-2335).
 			if locked, err = found(q.QueryRowContext(ctx, `SELECT 1 FROM session_observed WHERE session_id = ? AND kind = 'model_unknown' LIMIT 1`, actor.Session)); err != nil {
 				return strength.Model{}, err
 			}
@@ -293,9 +301,7 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 			if m := strings.TrimSpace(sessModel); m != "" {
 				candidates = append(candidates, m)
 			}
-			rows, err := q.QueryContext(ctx, `SELECT value FROM session_observed WHERE session_id = ? AND kind = 'model' AND value != ''
-				UNION ALL
-				SELECT model FROM session_snapshots WHERE session_id = ? AND model IS NOT NULL AND model != ''`, actor.Session, actor.Session)
+			rows, err := q.QueryContext(ctx, `SELECT value FROM session_observed WHERE session_id = ? AND kind = 'model' AND value != ''`, actor.Session)
 			if err != nil {
 				return strength.Model{}, err
 			}
@@ -314,6 +320,31 @@ func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model
 				return strength.Model{}, err
 			}
 			_ = rows.Close()
+			// Only include session_snapshots.model once a model has been
+			// established in agent_sessions or session_observed, so an
+			// unvalidated snapshot cannot grant rejection authority to an
+			// empty-model session while a weaker snapshot still lowers rank.
+			if len(candidates) > 0 {
+				srows, err := q.QueryContext(ctx, `SELECT model FROM session_snapshots WHERE session_id = ? AND model IS NOT NULL AND model != ''`, actor.Session)
+				if err != nil {
+					return strength.Model{}, err
+				}
+				for srows.Next() {
+					var m string
+					if err := srows.Scan(&m); err != nil {
+						_ = srows.Close()
+						return strength.Model{}, err
+					}
+					if m = strings.TrimSpace(m); m != "" {
+						candidates = append(candidates, m)
+					}
+				}
+				if err := srows.Err(); err != nil {
+					_ = srows.Close()
+					return strength.Model{}, err
+				}
+				_ = srows.Close()
+			}
 			if len(candidates) > 0 {
 				weakest := currentVersion(strength.Parse(candidates[0], ""))
 				for _, c := range candidates[1:] {
@@ -484,7 +515,11 @@ func weighRejections(ctx context.Context, q queryer, actor *Actor, evidence stri
 					who = fmt.Sprintf("Waypoint doesn't rank %s, the model this session runs, so it can't", rejecter.Name)
 				}
 			}
-			return nil, kernel.Forbidden("%s reject %s, found by %s (%s): leave it for a stronger agent or a person (a medium or low one can be filed: wp audit mark %s confirmed --issue KEY)", who, id, finder, reason, id)
+			refusal := kernel.Forbidden("%s reject %s, found by %s (%s): leave it for a stronger agent or a person (a medium or low one can be filed: wp audit mark %s confirmed --issue KEY)", who, id, finder, reason, id)
+			if rejecter.Name == "" {
+				return nil, &modelUnknownRefusal{refusal}
+			}
+			return nil, refusal
 		}
 		out[r] = rejectionRecord{model: rejecter.Name, effort: rejecter.Effort, strength: string(verdict) + ": " + reason}
 	}
