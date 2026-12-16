@@ -1,9 +1,11 @@
 package core
 
 import (
+	"context"
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 )
 
 // WP-2335: T3 Code Claude Agent SDK sessions can start with no model on
@@ -219,6 +221,37 @@ func TestClaudeStopWithoutModelDoesNotLockLaterClaims(t *testing.T) {
 			}
 			re.exec(`UPDATE code_audit_findings SET state = 'open'`)
 		})
+	}
+}
+
+// A header on an ended session with no model is refused without a write
+// transaction, as the refusal isn't cached (audit 4787.1).
+func TestHeaderOnEndedSessionOpensNoWrite(t *testing.T) {
+	re := newRejectionEnv(t, "claude/haiku")
+	ag := *re.admin
+	ag.Agent = "anthropic/claude-code"
+	const sid = "claude-ended-no-model"
+	res, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
+		hook("devhost", sid, "SessionStart", func(ev *HookEvent) { ev.CLI = "claude" }),
+		hook("devhost", sid, "SessionEnd", func(ev *HookEvent) { ev.CLI = "claude" }),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Hold the only write connection: a call that opens a write waits for it
+	// until its context ends.
+	conn, err := re.s.db.W.Conn(re.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	ctx, cancel := context.WithTimeout(re.ctx, 5*time.Second)
+	defer cancel()
+	for range 2 {
+		re.s.ObserveSessionHeaderModel(ctx, &ag, res.Session, sid, "devhost", "claude-opus-5-5", "high")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("a header on an ended session waited for a write transaction")
 	}
 }
 

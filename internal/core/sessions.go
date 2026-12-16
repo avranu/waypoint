@@ -691,8 +691,17 @@ func (s *Service) ObserveSessionHeaderModel(ctx context.Context, actor *Actor, s
 	if ok && e.id == sessionID && now.Before(e.until) && (model == "" || model == e.model || model == e.reqModel) && (effort == "" || effort == e.effort || effort == e.reqEffort) {
 		return
 	}
+	if model != "" {
+		// An ended session takes no first model, and that refusal isn't cached
+		// (below): find it with a read, so one that keeps calling wp doesn't
+		// open a write transaction each time (audit 4787.1).
+		refused, err := found(s.db.R.QueryRowContext(ctx, `SELECT 1 FROM agent_sessions WHERE id = ? AND user_id = ? AND model = '' AND (state = ? OR ended_at IS NOT NULL)`, sessionID, actor.User.ID, SessionEnded))
+		if err == nil && refused {
+			return
+		}
+	}
 	var recordedModel, recordedEffort string
-	var ended bool // refused only because the session has ended
+	var ended bool // it ended since that read
 	at := now.UnixMilli()
 	err := s.write(ctx, actor, func(t *tx) error {
 		var existingCLI, existingModel, existingState string
