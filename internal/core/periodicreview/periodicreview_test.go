@@ -1013,9 +1013,14 @@ func TestServerWidePromptRule(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.AutoFileTasks = true
+	const readOnlyNotice = "read-only Waypoint token"
+	if p := BuildReviewPrompt("WP", "", CadenceDaily, cfg, snap, Delta{}); !strings.Contains(p, readOnlyNotice) {
+		t.Errorf("default server-wide review prompt lacks the read-only token notice")
+	}
+	cfg.AllowServerWideAutoFile = true
 	const rule = "Server-wide telemetry stays out of filed items"
 	if p := BuildReviewPrompt("WP", "", CadenceDaily, cfg, snap, Delta{}); !strings.Contains(p, rule) {
-		t.Errorf("server-wide review prompt lacks the filed-items rule")
+		t.Errorf("opt-in server-wide review prompt lacks the filed-items rule")
 	}
 	if p := BuildReviewPrompt("WP", "", CadenceDaily, cfg, project, Delta{}); strings.Contains(p, rule) {
 		t.Errorf("project-only review prompt carries the server-wide filed-items rule")
