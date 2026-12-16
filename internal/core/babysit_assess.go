@@ -16,13 +16,13 @@ import (
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
-// The round ladder (WP-439, WP-ADR55): rounds start on the babysit's model; a round
-// that didn't settle its head, the first repeat or caused finding, or a
-// pushed fix that didn't clear its check goes to the stronger model with the
-// history; when that doesn't settle it either, or rounds stop making
-// progress, the assessor (the stronger model at high effort, fresh, with the
-// task's intent and every round) takes it; and when the assessor didn't
-// settle it, the pull request leaves the merge line.
+// The round ladder (WP-439, WP-ADR55, WP-2394): rounds start on the babysit's
+// model; a round that didn't settle its head, the first repeat or caused
+// finding, or a pushed fix that didn't clear its check goes to the strong rung
+// (the babysit's model with the history); when that doesn't settle it either,
+// or rounds stop making progress, the assessor (Antigravity with Gemini 4 Neon
+// at high effort, fresh, with the task's intent and every round) takes it; and
+// when the assessor didn't settle it, the pull request leaves the merge line.
 //
 // Who hears about that is the assessor's judgment, not a rule's (WP-930,
 // WP-ADR107). Its owner is asked only when the assessor ends with a question
@@ -126,12 +126,12 @@ func planRound(b *Babysit, head string, stuck bool, worst string, worstN int, wh
 	case stuck:
 		last := b.Rounds[len(b.Rounds)-1]
 		why := fmt.Sprintf("round %d (%s) left %s on %s", last.N, cmp(last.Outcome, "no outcome"), what, short(head))
-		if b.Model == escalateModel || onHead(func(r BabysitRound) bool { return r.Model == escalateModel || r.Assessor }) {
+		if onHead(func(r BabysitRound) bool { return roundIsStrong(r) || r.Assessor }) {
 			plan = roundPlan{rung: rungAssessor, why: why}
 		} else {
 			plan = roundPlan{rung: rungStrong, prev: &last}
 		}
-	case worstN >= 2 && b.Model != escalateModel && !strongerTried(b, worst):
+	case worstN >= 2 && !strongerTried(b, worst):
 		if prev := pushedFixFor(b, worst); prev != nil {
 			plan = roundPlan{rung: rungStrong, prev: prev}
 		}
@@ -165,9 +165,9 @@ func escalateForChurn(plan roundPlan, st *PRChurnStatus) roundPlan {
 }
 
 // raiseForLedger moves a round up the ladder once its ledger is known: the
-// first repeat or caused finding goes to the stronger model; a repeat of
-// what the stronger model fixed goes to the assessor; a repeat of what the
-// assessor fixed parks.
+// first repeat or caused finding goes to the strong rung; a repeat of what the
+// strong rung fixed goes to the assessor; a repeat of what the assessor fixed
+// parks.
 func raiseForLedger(b *Babysit, plan roundPlan, round *BabysitRound) roundPlan {
 	if plan.rung == rungPark {
 		return plan
@@ -187,12 +187,88 @@ func raiseForLedger(b *Babysit, plan roundPlan, round *BabysitRound) roundPlan {
 		switch {
 		case fixer != nil && fixer.Assessor && !answeredSince(b, fixer.N):
 			return roundPlan{rung: rungPark, why: fmt.Sprintf("%s came back after the assessor's fix in round %d", ledgerWhat(e), fixer.N)}
-		case fixer != nil && fixer.Model == escalateModel && plan.rung < rungAssessor:
-			plan = roundPlan{rung: rungAssessor, why: fmt.Sprintf("%s came back after the stronger model's fix in round %d", ledgerWhat(e), fixer.N)}
+		case fixer != nil && roundIsStrong(*fixer) && plan.rung < rungAssessor:
+			plan = roundPlan{rung: rungAssessor, why: fmt.Sprintf("%s came back after the strong rung's fix in round %d", ledgerWhat(e), fixer.N)}
 		case plan.rung < rungStrong:
 			plan.rung = rungStrong
 		}
 	}
+	return plan
+}
+
+// heldLook is what the ledger made of a round that couldn't go yet: what the
+// round was for, when that was read, and the assessor plan the ledger raised
+// it to (nil: it stays on the CLI it was planned for).
+type heldLook struct {
+	work   string
+	at     time.Time
+	raised *roundPlan
+}
+
+// heldLookFor is how long a heldLook holds. Classifying reads files from the
+// forge and the sweep runs every minute, while a usage limit can last days.
+const heldLookFor = 15 * time.Minute
+
+// heldWork names the work of a round planned on a rung, as a heldLook keeps it.
+func heldWork(b *Babysit, pr *PullRequest, round *BabysitRound, planned rung) string {
+	return fmt.Sprintf("%d %d %d %s %t %q %q %q", b.ID, round.N, planned, pr.HeadSHA, round.Conflict, round.Checks, round.Comments, round.Findings)
+}
+
+// raiseWhileHeld is raiseForLedger for a round its planned CLI can't take now
+// (a usage limit, a Claude quota hold, no runner ready), before anything waits
+// on that CLI or picks an owner by it: the ledger may send the round to the
+// assessor, which runs on another CLI, or park it, and neither has that CLI to
+// wait for. A round that can go now, or that a fault holds on every CLI, is
+// left to dispatchRound, unless a heldLook (its own or dispatchRound's) already
+// says the ledger raises it. A park isn't kept: it ends the wait, and a
+// person's answer changes what the ledger says.
+func (s *Service) raiseWhileHeld(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan roundPlan) roundPlan {
+	// Only the fix of a strong or an assessor round coming back changes the
+	// CLI or parks (raiseForLedger).
+	if plan.rung == rungPark || !slices.ContainsFunc(b.Rounds, func(r BabysitRound) bool {
+		return r.Pushed && (r.Assessor || roundIsStrong(r) && plan.rung < rungAssessor)
+	}) || s.faultWait(ctx, b) != "" {
+		return plan
+	}
+	work := heldWork(b, pr, round, plan.rung)
+	if v, ok := s.heldLooked.Load(pr.ID); ok {
+		if l := v.(heldLook); l.work == work && s.now().Sub(l.at) < heldLookFor {
+			if l.raised != nil {
+				return *l.raised
+			}
+			return plan
+		}
+	}
+	cli := roundCLI(plan.rung)
+	runners, err := s.ownerRunners(ctx, b.ownerID)
+	if err != nil {
+		s.log.WarnContext(ctx, "read runners to classify a held round", "pr", pr.ID, "owner", b.ownerID, "err", err)
+		return plan
+	}
+	if slices.ContainsFunc(runners, cliReady(cli)) && s.limitWait(ctx, b, cli) == "" &&
+		(cli != claudeCLI || s.babysitHeld(ctx, b, pr) == nil) {
+		return plan
+	}
+	var packet *PRTodo
+	if plan.rung == rungAssessor {
+		packet, err = s.assessorPacket(ctx, pr)
+	} else {
+		packet, err = s.workPacket(ctx, SystemActor(), pr, false)
+	}
+	if err != nil {
+		s.log.WarnContext(ctx, "read the work packet to classify a held round", "pr", pr.ID, "err", err)
+		return plan
+	}
+	s.classifyLiveRound(ctx, b, pr, packet, round)
+	raised := raiseForLedger(b, plan, round)
+	if raised.rung == rungPark {
+		return raised
+	}
+	look := heldLook{work: work, at: s.now()}
+	if roundCLI(raised.rung) != cli {
+		look.raised, plan = &raised, raised
+	}
+	s.heldLooked.Store(pr.ID, look)
 	return plan
 }
 
@@ -1642,7 +1718,7 @@ func parkStats(rounds []BabysitRound) (strong, assessor, parked, rested int) {
 		switch {
 		case r.Assessor:
 			assessor++
-		case r.Model == escalateModel:
+		case roundIsStrong(r):
 			strong++
 		}
 		switch {

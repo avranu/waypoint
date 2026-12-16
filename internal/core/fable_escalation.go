@@ -25,10 +25,9 @@ import (
 const (
 	tempFableModel = "claude-fable-5-2"
 
-	complexStrongRound   = "babysit strong rung"
-	complexAssessorRound = "babysit assessor rung"
-	complexReviewer      = "high-stakes Claude reviewer"
-	complexAudit         = "high-stakes Claude audit"
+	complexStrongRound = "babysit strong rung"
+	complexReviewer    = "high-stakes Claude reviewer"
+	complexAudit       = "high-stakes Claude audit"
 )
 
 var (
@@ -57,16 +56,14 @@ func (s *Service) fableEscalationUntil(raw string) time.Time {
 
 // complexRound is why a babysit round on rung r counts as complex, or "". A
 // babysit its owner put on Haiku asked for the cheapest model, so none of
-// its rounds are raised to the dearest.
+// its rounds are raised to the dearest. The assessor runs on Antigravity
+// (WP-2394), so only the strong rung is a complex Claude round.
 func complexRound(r rung, babysitOn string) string {
 	if modelFamily(babysitOn) == "haiku" {
 		return ""
 	}
-	switch r {
-	case rungStrong:
+	if r == rungStrong {
 		return complexStrongRound
-	case rungAssessor:
-		return complexAssessorRound
 	}
 	return ""
 }

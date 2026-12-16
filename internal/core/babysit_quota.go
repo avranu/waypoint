@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 )
@@ -71,29 +70,6 @@ func (s *Service) roundQuotaWait(ctx context.Context, round int, j *RunnerJobInf
 		msg += "; next check at " + formatClearAt(s.now(), h.Until)
 	}
 	return fmt.Sprintf("%s; job #%d)", msg, j.ID)
-}
-
-// babysitCLIModel splits an optional "<cli>/<model>" prefix (when <cli> is a
-// registered runner CLI such as "antigravity", "opencode", "codex", "cursor",
-// or "claude") from a babysit's configured model. Plain model names ("sonnet",
-// "opus", "haiku") default to the "claude" CLI.
-func babysitCLIModel(model string) (cli, name string) {
-	if c, rest, ok := strings.Cut(model, "/"); ok && rest != "" && slices.Contains(runnerCLIs, c) {
-		return c, rest
-	}
-	return "claude", model
-}
-
-// babysitRoundCLI returns the runner CLI that executes a babysit round.
-// Currently "claude" unless b.Model explicitly names another runner CLI
-// (e.g. "antigravity/gemini-4-neon"); kept centralized so rung-based CLI
-// routing (such as WP-2394's Antigravity assessor) plugs into one place.
-func babysitRoundCLI(b *Babysit, _ roundPlan) string {
-	if b == nil {
-		return "claude"
-	}
-	cli, _ := babysitCLIModel(b.Model)
-	return cli
 }
 
 // isAutomatedClaudeJob reports whether a runner job is an automated Claude job
@@ -220,6 +196,25 @@ func (s *Service) babysitQuotaHold(ctx context.Context, b *Babysit, pr *PullRequ
 		projectID = b.ownerProject
 	}
 	return s.claudeQuotaHoldFor(ctx, s.db.R, b.ownerID, projectID)
+}
+
+// babysitHeld is babysitQuotaHold for a round about to go, failing open: a
+// fault reading quota is logged and the round goes ahead, as a lasting one
+// mustn't freeze the babysits.
+func (s *Service) babysitHeld(ctx context.Context, b *Babysit, pr *PullRequest) *claudeQuotaHold {
+	hold, err := s.babysitQuotaHold(ctx, b, pr)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read Claude quota for a babysit round", "repo", pr.Repo, "number", pr.Number, "owner", b.ownerID, "err", err)
+		}
+		return nil
+	}
+	return hold
+}
+
+// restsOnQuota: b already rests for Claude quota on pr's head.
+func restsOnQuota(b *Babysit, pr *PullRequest) bool {
+	return b.State == BabysitResting && isBabysitQuotaWait(b.Wait) && sameSHA(b.HeadSHA, pr.HeadSHA)
 }
 
 // wakeQuotaHeldBabysits nudges active babysits owned by ownerID that are
