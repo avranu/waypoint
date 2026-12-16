@@ -444,6 +444,11 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 					t3Thread, tmuxPane)
 			} else {
 				a.Session = s.svc.SessionForHeader(r.Context(), a.User.ID, sid, machine)
+				if a.Session != 0 && a.IsAgent() && r.Method != http.MethodGet && r.Method != http.MethodHead && !hookPath {
+					if hdrModel, hdrEffort := strings.TrimSpace(r.Header.Get("X-Waypoint-Model")), strings.TrimSpace(r.Header.Get("X-Waypoint-Effort")); hdrModel != "" || hdrEffort != "" {
+						s.svc.ObserveSessionHeaderModel(r.Context(), a, a.Session, sid, machine, hdrModel, hdrEffort)
+					}
+				}
 				if a.Session != 0 && (t3Thread != "" || tmuxPane != "") && r.Method != http.MethodGet && r.Method != http.MethodHead && r.URL.Path != "/api/v1/sessions/hook" {
 					s.svc.RecordSessionDelivery(r.Context(), a, a.Session, sid, machine, t3Thread, tmuxPane)
 				}

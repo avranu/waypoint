@@ -67,6 +67,40 @@ func TestThisSessionMatchesAddSessionHeadersWithSiblingClaudeSession(t *testing.
 	}
 }
 
+// With no WAYPOINT_SESSION, a Claude Code shell is CLAUDE_CODE_SESSION_ID's
+// session to the headers and thisSession() alike, not whichever session the
+// directory has on record (WP-2335).
+func TestThisSessionMatchesAddSessionHeadersInClaudeCode(t *testing.T) {
+	var gotHeaders http.Header
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeaders = r.Header.Clone()
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer ts.Close()
+
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", ts.URL)
+	t.Setenv("WAYPOINT_TOKEN", "wpt_test")
+	t.Setenv("CLAUDECODE", "1")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "claude-own-1")
+
+	c, _ := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.state.Cwds = map[string]*cwdSession{
+		"claude-other-2": {Session: "claude-other-2", Cwd: cwd, At: time.Now()},
+	}
+	if _, err := c.call("GET", "/api/v1/me", nil); err != nil {
+		t.Fatal(err)
+	}
+	if hdr, this := gotHeaders.Get("X-Waypoint-Session"), c.thisSession(); hdr != "claude-own-1" || this != hdr {
+		t.Fatalf("X-Waypoint-Session=%q thisSession()=%q, want both claude-own-1", hdr, this)
+	}
+}
+
 func TestExecMessageT3DeliveryAndFallback(t *testing.T) {
 	origLook := lookPathT3
 	origRunT3 := runT3

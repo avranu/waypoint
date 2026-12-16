@@ -1120,9 +1120,18 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 	}
 	repo := &stepRepo{Forge: f, Repo: a.Repo}
 	ran := false
+	// gatewayPassedOver: gatewaySkip passed the gateway over on this pass (it
+	// refused the model, or met it busy or out of allowance just before),
+	// which is this pass's gateway failing the audit for auditFamilyWaiver.
+	// It is the only way the gateway fails in here: a gateway job that is
+	// queued returns, and settleAuditMode judges its failure; one no runner
+	// can take isn't the gateway's doing (audit 4475.15). The built-in
+	// chain, the only one with the fallback, has the gateway last, so the
+	// skip and the fallback below are always in the same call.
+	gatewayPassedOver := false
 	for a.Slot < len(a.chain) {
 		m := a.chain[a.Slot]
-		if m.CLI != GatewayCLI && s.roundHasSiblingModelAudit(ctx, a, auditModelName(m)) {
+		if m.CLI != GatewayCLI && !s.isPanelSynthesizerSlot(ctx, a, m) && s.roundHasSiblingModelAudit(ctx, a, auditModelName(m)) {
 			a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: "sibling review-round audit already runs " + auditModelName(m), At: s.nowMS()})
 			a.Slot++
 			continue
@@ -1158,6 +1167,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: outcome, Error: excerpt(why, 300), At: s.nowMS()})
 				a.Slot++
 				ran = ran || outcome != "unavailable"
+				gatewayPassedOver = true
 				continue
 			}
 			var exclude []string
@@ -1182,7 +1192,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				}
 				in.GatewayTargetFamily = a.targetFamily
 			} else {
-				exclude = slices.Clone(auditFamilyExclude(a.Weakest, a.authorModel))
+				exclude = slices.Clone(authorFamilyExclude(a))
 				if a.Purpose == "" && a.Weakest != trustedAuditBar && m.Model == gatewayAuditModel {
 					peer := s.prAuditPeerState(ctx, a)
 					if peer.deferWait {
@@ -1302,7 +1312,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		s.failAudit(ctx, a, "no model of the chain could be started: its chain names none left to try")
 		return
 	}
-	if s.tryLocalAuditFallback(ctx, a, repo, false) {
+	if s.tryLocalAuditFallback(ctx, a, repo, auditFamilyWaiver(a, false, gatewayPassedOver)) {
 		return
 	}
 	last := a.Attempts[len(a.Attempts)-1].Error
@@ -1323,6 +1333,9 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 	}
 	if ran {
 		s.endAuditChain(ctx, a, last)
+		return
+	}
+	if s.tryPanelSynthesizerFallback(ctx, a, repo) {
 		return
 	}
 	s.failAudit(ctx, a, "no model of the chain could be started: "+last)
@@ -1357,6 +1370,12 @@ func (s *Service) failAudit(ctx context.Context, a *CodeAudit, why string) {
 // endAudit records a final status (and, when done, the findings).
 func (s *Service) endAudit(ctx context.Context, a *CodeAudit, status, why string, found *auditAnswer) {
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		var promotedHelperRows []int64
+		if (status == AuditFailed || status == AuditLimited) && found == nil {
+			if pf, rows := s.promoteConfirmedPanelOnFailureTx(ctx, t, a, status, why); pf != nil {
+				status, why, found, promotedHelperRows = AuditDone, "", pf, rows
+			}
+		}
 		count := -1
 		if a.CommitCount != nil {
 			count = *a.CommitCount
@@ -1381,6 +1400,11 @@ func (s *Service) endAudit(ctx context.Context, a *CodeAudit, status, why string
 		}
 		if err := s.insertHelperRuns(ctx, t, a.ID, a.HelperRuns, found != nil, s.nowMS()); err != nil {
 			return err
+		}
+		if len(promotedHelperRows) > 0 {
+			if err := s.markPromotedHelperRunsAnswered(ctx, t, a.ID, promotedHelperRows, s.nowMS()); err != nil {
+				return err
+			}
 		}
 		if len(a.HelperRuns) > 0 || a.Helpers != nil {
 			t.emit(&Event{Kind: EvReviewLoopRecorded, ProjectID: a.projectID})
@@ -1605,6 +1629,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 	gwErr := anyString(j.Result["gateway_error"])
 	isRound := roundOfKey(a.requestKey) != 0
 	noBar := gwErr == gatewayNoModelAtBar && !isRound && sonnetMeetsBar(a.Weakest)
+	waiver := auditFamilyWaiver(a, noBar, m.CLI == GatewayCLI && gwErr != "" && gwErr != gatewayExcludedModel)
 	// Standalone/PR audits at a bar claude/sonnet satisfies fall back to local
 	// claude/sonnet on no_model_at_bar instead of skipping review; autopilot
 	// review-round audits hand off to planReview's dedicated Claude reviewer
@@ -1612,7 +1637,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 	gatewayFault := m.CLI == GatewayCLI && ((gwErr != "" && (gwErr != gatewayNoModelAtBar || noBar)) || j.State == "expired")
 	switch {
 	case (j.State == "expired" && j.StartedAt == 0 || att.Outcome == "error" && (next >= len(a.chain) || !rounds)) && otherCLIIdx < 0:
-		if gatewayFault && s.tryLocalAuditFallback(ctx, a, nil, noBar) {
+		if gatewayFault && s.tryLocalAuditFallback(ctx, a, nil, waiver) {
 			return
 		}
 		if next >= len(a.chain) && fellBack(a) {
@@ -1630,10 +1655,106 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		s.requeueAudit(ctx, a, a.Slot, a.Retries, nil)
 		return
 	}
-	if gatewayFault && s.tryLocalAuditFallback(ctx, a, nil, noBar) {
+	if gatewayFault && s.tryLocalAuditFallback(ctx, a, nil, waiver) {
 		return
 	}
 	s.endAuditChain(ctx, a, att.Error)
+}
+
+// familyWaiver is why an audit's local claude/sonnet fallback may run
+// though the audit keeps its author's family away from the code
+// (authorFamilyExclude): one of the waivers below, "" for none. Both are
+// earned by this pass's gateway failing the audit. It is noted on the
+// attempt the fallback follows.
+type familyWaiver string
+
+const (
+	// waiverNoModelAtBar: the gateway had no model at the bar, so it is
+	// claude/sonnet or no review at all.
+	waiverNoModelAtBar familyWaiver = "no_model_at_bar"
+	// waiverCrossFamily: the gateway's cross-family models were out on
+	// every pass of the chain (crossFamilyRetriesFailed).
+	waiverCrossFamily familyWaiver = "cross-family retries failed"
+)
+
+// auditFamilyWaiver is the one place that decides whether a's local
+// claude/sonnet fallback is let past its author's family exclusion, and
+// why. Every caller that offers the fallback asks it, so the fallback after
+// a gateway job fails (settleAuditMode) and the one after the gateway is
+// passed over (advanceAuditNow) agree. An audit that keeps no
+// family away (authorFamilyExclude: a footprint check, or an author
+// outside Claude's family) needs no waiver at all. noBar: this pass's gateway
+// had no model at a's bar (settleAuditMode's guards: not a review round's
+// key, a bar claude/sonnet meets). That waiver is main's, and takes any
+// purpose those guards let through, stage reviews and objective judges
+// included: with no model at the bar it is claude/sonnet or no review,
+// which is authorFamilyLast's own last resort for a stage. Only the
+// cross-family waiver is kept to standalone and PR audits. gatewayOut: this
+// pass's gateway failed a at the gateway (any of its errors but
+// excluded_model, which says the only model left is the author's family),
+// or passed it over (gatewaySkip). A runner that can't take the job, or a
+// job that expired, is not the gateway failing.
+func auditFamilyWaiver(a *CodeAudit, noBar, gatewayOut bool) familyWaiver {
+	switch {
+	case noBar:
+		return waiverNoModelAtBar
+	case gatewayOut && crossFamilyRetriesFailed(a):
+		return waiverCrossFamily
+	}
+	return ""
+}
+
+// crossFamilyRetriesFailed says whether a standalone or PR audit (Purpose
+// "", no review round's key) at a bar claude/sonnet meets has met the
+// gateway's cross-family models all out on every earlier pass of its chain:
+// each pass before this one (Round < Retries) holds a gateway attempt a
+// runner ran that the gateway found busy (rate limit, cooldown, queue
+// full...). Retries alone doesn't say so: a pass is also run again when only
+// another model was busy, or by endAuditFailed's rerun, neither of which
+// tried the gateway's cross-family models and found them all out. The pass
+// under way is the caller's to judge (auditFamilyWaiver's gatewayOut). Review
+// rounds, stage reviews and Waypoint's other checks never take this waiver:
+// their own fallbacks (planReview's Claude reviewer, the session's own
+// review) keep the family rule.
+func crossFamilyRetriesFailed(a *CodeAudit) bool {
+	if a.Purpose != "" || roundOfKey(a.requestKey) != 0 || !sonnetMeetsBar(a.Weakest) || a.Retries == 0 {
+		return false
+	}
+	for r := range a.Retries {
+		if !slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool {
+			return x.Round == r && x.Job != 0 && x.Outcome == "busy" && isGatewayAttempt(x)
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+// isGatewayAttempt says whether x was an attempt at one of the gateway's
+// models.
+func isGatewayAttempt(x AuditAttempt) bool {
+	return x.Model == GatewayCLI || strings.HasPrefix(x.Model, GatewayCLI+"/")
+}
+
+// authorFamilyExclude is the gateway globs that keep a's author's family away
+// from its code: auditFamilyExclude's, and none for a footprint check
+// (footprintFamilyExempt). It is the one family rule: the gateway's exclude
+// list (advanceAuditNow) and the local fallback (localAuditFallbackAllowed)
+// both read it, so a footprint check falls back to claude/sonnet wherever an
+// audit of code outside Claude's family would, with no waiver to earn.
+func authorFamilyExclude(a *CodeAudit) []string {
+	if footprintFamilyExempt(a) {
+		return nil
+	}
+	return auditFamilyExclude(a.Weakest, a.authorModel)
+}
+
+// footprintFamilyExempt says whether a doesn't keep its author's family away
+// at all: a footprint check (it compares the change's scope with its task
+// rather than reviewing the author's code adversarially), at a bar
+// claude/sonnet meets so the local fallback doesn't lower it.
+func footprintFamilyExempt(a *CodeAudit) bool {
+	return a.Purpose == AuditFootprint && sonnetMeetsBar(a.Weakest)
 }
 
 // sonnetMeetsBar reports whether claude/sonnet satisfies the requested weakest
@@ -1720,18 +1841,18 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 	return false
 }
 
-// localAuditFallbackAllowed says whether a's chain, which ends at the gateway,
-// may fall back to claude/sonnet on its owner's own runner when the gateway
-// fails it (WP-2101): only the built-in chain (or a non-targeted paired :2 PR
-// audit carved out of the built-in chain, Audit #2850.3), which no admin
-// replaced and which doesn't name claude/sonnet already, never for a
+// localAuditFallbackAllowed says whether a's chain, which ends at the
+// gateway, may fall back to claude/sonnet on its owner's own runner when the
+// gateway fails it (WP-2101): only the built-in chain (or a non-targeted
+// paired :2 PR audit carved out of the built-in chain, Audit #2850.3), which
+// no admin replaced and which doesn't name claude/sonnet already, never for a
 // council-targeted family audit (Audit #2838.5), no sibling review-round audit
 // already running claude/sonnet, only when Claude's family may audit the code
-// (auditFamilyExclude: not a Claude session's, below the high-stakes bar,
-// unless allowSameFamily is set for standalone no_model_at_bar fallback, and
-// not already covered by a paired first-head audit), and
-// only with a runner online that would take the job. repo is a's, nil to read it.
-func (s *Service) localAuditFallbackAllowed(ctx context.Context, a *CodeAudit, repo *stepRepo, allowSameFamily bool) bool {
+// (authorFamilyExclude: not a Claude session's, below the high-stakes bar, or
+// a footprint check) unless waiver lets it past that (auditFamilyWaiver
+// decides it, for every caller), not already covered by a paired first-head audit, and only with a
+// runner online that would take the job. repo is a's, nil to read it.
+func (s *Service) localAuditFallbackAllowed(ctx context.Context, a *CodeAudit, repo *stepRepo, waiver familyWaiver) bool {
 	n := len(a.chain)
 	if n == 0 || n >= auditMaxModels || a.chain[n-1].CLI != GatewayCLI || slices.Contains(a.chain, claudeSonnetAuditModel) {
 		return false
@@ -1744,7 +1865,7 @@ func (s *Service) localAuditFallbackAllowed(ctx context.Context, a *CodeAudit, r
 		s.log.InfoContext(ctx, "skipping duplicate local audit fallback: sibling review-round audit already runs model", "audit", a.ID, "model", fallbackName)
 		return false
 	}
-	if !allowSameFamily && gatewayExcludes(auditFamilyExclude(a.Weakest, a.authorModel), fallbackName) {
+	if waiver == "" && gatewayExcludes(authorFamilyExclude(a), fallbackName) {
 		return false
 	}
 	if a.Purpose == "" {
@@ -1779,28 +1900,34 @@ func (s *Service) localAuditFallbackAllowed(ctx context.Context, a *CodeAudit, r
 // tryLocalAuditFallback adds claude/sonnet to the end of a's chain and
 // queues it, when the gateway's failure just ended the chain and
 // localAuditFallbackAllowed allows, so Waypoint still audits the change rather
-// than failing or skipping it. When allowSameFamily is true (e.g.
-// no_model_at_bar, where no other model met the bar), claude/sonnet is still
-// permitted rather than skipping the review altogether.
-func (s *Service) tryLocalAuditFallback(ctx context.Context, a *CodeAudit, repo *stepRepo, allowSameFamily bool) bool {
-	if len(a.Attempts) == 0 || !s.localAuditFallbackAllowed(ctx, a, repo, allowSameFamily) {
+// than failing or skipping it. waiver is auditFamilyWaiver's for this pass.
+// When claude/sonnet is the author's family, what let it run anyway (the
+// waiver, or a footprint check's exemption) is noted on the attempt the
+// fallback follows.
+func (s *Service) tryLocalAuditFallback(ctx context.Context, a *CodeAudit, repo *stepRepo, waiver familyWaiver) bool {
+	if len(a.Attempts) == 0 || !s.localAuditFallbackAllowed(ctx, a, repo, waiver) {
 		return false
 	}
 	name := auditModelName(claudeSonnetAuditModel)
-	waivedFamily := allowSameFamily && gatewayExcludes(auditFamilyExclude(a.Weakest, a.authorModel), name)
+	why := string(waiver)
+	if why == "" && footprintFamilyExempt(a) {
+		why = "footprint check"
+	}
+	waivedFamily := why != "" && gatewayExcludes(auditFamilyExclude(a.Weakest, a.authorModel), name)
 	last := &a.Attempts[len(a.Attempts)-1]
 	last.FellBackTo = name
 	if waivedFamily {
+		note := "same-family exclusion waived on " + why
 		if last.Error != "" {
-			last.Error += " (same-family exclusion waived on no_model_at_bar)"
+			last.Error += " (" + note + ")"
 		} else {
-			last.Error = "same-family exclusion waived on no_model_at_bar"
+			last.Error = note
 		}
 	}
 	slot := len(a.chain)
 	a.chain = append(a.chain, claudeSonnetAuditModel)
 	a.Models = append(a.Models, name)
-	s.log.InfoContext(ctx, "gateway audit failed; falling back to a local model", "audit", a.ID, "fallback", name, "family_waiver", waivedFamily)
+	s.log.InfoContext(ctx, "gateway audit failed; falling back to a local model", "audit", a.ID, "fallback", name, "family_waiver", waivedFamily, "waiver_reason", why, "purpose", a.Purpose)
 	s.requeueAudit(ctx, a, slot, a.Retries, nil)
 	return true
 }
@@ -1837,6 +1964,9 @@ func unreadableTries(a *CodeAudit) int {
 // being why it did: the whole chain again later when a model was busy, or
 // the audit's end.
 func (s *Service) endAuditChain(ctx context.Context, a *CodeAudit, last string) {
+	if s.tryPanelSynthesizerFallback(ctx, a, nil) {
+		return
+	}
 	var busy, spent, unreadable bool
 	for _, x := range a.Attempts {
 		if x.Round != a.Retries {
@@ -1872,6 +2002,9 @@ func (s *Service) endAuditChain(ctx context.Context, a *CodeAudit, last string) 
 // would hold it twice as long.
 // A pass that hit a usage limit is not run again either.
 func (s *Service) endAuditFailed(ctx context.Context, a *CodeAudit, why string) {
+	if s.tryPanelSynthesizerFallback(ctx, a, nil) {
+		return
+	}
 	own, err := s.isPRAudit(ctx, a)
 	var rerun bool
 	if err == nil && own {
@@ -3924,6 +4057,7 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 	if decidedAgent == "" && asAgent {
 		decidedAgent = actor.CreditAgent()
 	}
+	var refusedFindings int
 	err := s.write(ctx, actor, func(t *tx) error {
 		// Expand linked multi-model council findings bidirectionally BEFORE
 		// weighRejections and refuseMarkAfterCheck so the strongest finder in a
@@ -3978,6 +4112,7 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		if state == "rejected" && asAgent {
 			var err error
 			if records, err = weighRejections(ctx, t, actor, evidence, allRefs); err != nil {
+				refusedFindings = len(allRefs)
 				return err
 			}
 		}
@@ -4032,6 +4167,9 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		return nil
 	})
 	if err != nil {
+		if unknown := (*modelUnknownRefusal)(nil); errors.As(err, &unknown) {
+			s.log.InfoContext(ctx, "rejection refused: session's model unknown", "session", actor.Session, "agent", actor.Agent, "findings", refusedFindings)
+		}
 		return nil, err
 	}
 	var out []CodeAuditFinding

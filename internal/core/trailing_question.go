@@ -12,6 +12,10 @@ const (
 	tailParagraphs  = 3
 	autoBodyChars   = 1500
 	maskQ, maskStop = '\ue000', '\ue001'
+
+	// waitingHeads are the headings of what waits on a person that headRE
+	// files from and recapRE reads "none" and "unchanged" after.
+	waitingHeads = `(?:waiting on you|open questions?|questions? for you|decisions? for you|decision needed)`
 )
 
 var (
@@ -29,10 +33,23 @@ var (
 	decisionRE = lazyre.New(`(?i)\b(?:should i|shall i|want me to|do you want|would you like|which do you prefer|which would you prefer|let me know (?:if|whether|which|what|how)|or tell me to|tell me (?:to|if|whether|which|what))\b`)
 	// "Your call: …" and its kin head an ask; inside a statement ("that's
 	// your call, and I won't …", "WP-80 needs your decision on …") they don't.
-	headRE = lazyre.New(`(?i)^(?:(?:still )?(?:waiting on you|open question|questions? for you|decisions? for you|decision needed)\s*[:—–-]|still yours to decide[^:]{0,20}:|still (?:open|outstanding)[^:]{0,40}:\s*(?:whether|should|do you|your|the question)|(?:your call|your decision)(?:\s*[:—–-]|\s+on\b)|needs? your (?:decision|call|approval|input)\b)`)
+	headRE = lazyre.New(`(?i)^(?:(?:still )?(?:` + waitingHeads + `)\s*[:—–-]|still yours to decide[^:]{0,20}:|still (?:open|outstanding)[^:]{0,40}:\s*(?:whether|should|do you|your|the question)|(?:your call|your decision)(?:\s*[:—–-]|\s+on\b)|needs? your (?:decision|call|approval|input)\b)`)
 	// Restating what waits on a person.
 	waitingRE    = lazyre.New(`(?i)(?:\bwaiting (?:on|for) your\b|\bwaiting on you\b\s*(?:is|are|:)|\b(?:still|is|are|only thing)\b[^.]{0,20}\bwaiting on you\b|\byou need to (?:decide|choose|pick|approve)\b|\bsay if you\b)`)
 	notWaitingRE = lazyre.New(`(?i)\b(?:nothing|nobody|no one|none)\b[^.]{0,40}\bwaiting\b`)
+	// A recap that says what waits on a person hasn't changed ("the items
+	// waiting on you are unchanged"), that nothing new does, or a "Waiting on
+	// you:" heading answered with none or unchanged. It matches only the words
+	// of the recap: what stands beside them may still ask (isStatusRecap).
+	recapRE = lazyre.New(`(?i)(?:\bwaiting (?:on|for) you\s+(?:(?:is|are|remains?|stays?)\s+(?:still\s+|all\s+)?(?:unchanged|(?:the\s+)?same)|(?:hasn['’]t|haven['’]t|has not|have not)\s+changed)\b` +
+		`|\bno new(?:\s+[\w-]+){1,3}?\s+(?:(?:is|are)\s+)?waiting (?:on|for) you\b` +
+		`|\bno changes? (?:to|in) (?:what(?:['’]s| is)|the(?:\s+[\w-]+){1,3}?)\s+(?:still\s+)?waiting (?:on|for) you\b` +
+		`|^(?:(?:still )?` + waitingHeads + `|what(?:['’]s| is) waiting on you)\s*[:—–-]\s*` +
+		`(?:nothing|none|n/?a|unchanged|no changes?|(?:the\s+)?same|no new(?:\s+[\w-]+){1,3}?)(?:\s+(?:new|else))?(?:\s+(?:from|since|as)\b[^.,;:—–]*)?(?:\s+(?:right now|now|yet|today|at the moment|for now))?\s*(?:[.,;:—–(]|$))`)
+	// What sets something apart from the recap beside it: "unchanged, but …".
+	apartRE = lazyre.New(`(?i)\b(?:but|except|however|although|plus|also|apart from|aside from|besides|new|newly)\b`)
+	// What joins a clause to the one before it.
+	joinRE = lazyre.New(`(?i)^(?:[\s.,;:—–()*_-]+|(?:and|so|then|now)\s+)+`)
 	// What may follow a question without answering it.
 	followRE = lazyre.New(`(?i)^(?:once|until|when|then|otherwise|meanwhile|in the meantime|i['’]ll|i will|after)\b`)
 	// "needs your decision: …" anywhere is a request to decide.
@@ -47,6 +64,7 @@ var (
 type qUnit struct {
 	text     string
 	bullet   bool
+	more     bool // a later sentence of its bullet
 	endOfRun bool
 	heading  bool
 	inLast   bool
@@ -57,6 +75,13 @@ type qUnit struct {
 // so. Only the tail (the last paragraphs) is read, and the last ask in it
 // wins; code, quoted lines and URLs are ignored.
 func trailingQuestion(msg string) (title string, ok bool) {
+	return trailingNewQuestion(msg, func(string) bool { return false })
+}
+
+// trailingNewQuestion is trailingQuestion passing over the asks restates says
+// were made already: the last ask that is new wins, be it another item of the
+// same list or one before the recap.
+func trailingNewQuestion(msg string, restates func(string) bool) (title string, ok bool) {
 	text := fencedBlockRE.ReplaceAllString(msg, "\n")
 	var kept []string
 	for _, line := range strings.Split(text, "\n") {
@@ -101,7 +126,7 @@ func trailingQuestion(msg string) (title string, ok bool) {
 			head := boldLineRE.MatchString(strings.TrimSpace(joined)) || headingRE.MatchString(joined)
 			ss := splitSentences(headingRE.ReplaceAllString(joined, ""))
 			for i, s := range ss {
-				units = append(units, qUnit{text: s, endOfRun: onlyWaiting(ss[i+1:]), heading: head, inLast: last})
+				units = append(units, qUnit{text: s, endOfRun: onlyWaiting(ss[i+1:], restates), heading: head, inLast: last})
 			}
 		}
 		for _, l := range strings.Split(p, "\n") {
@@ -113,13 +138,16 @@ func trailingQuestion(msg string) (title string, ok bool) {
 				flush()
 				ss := splitSentences(bulletRE.ReplaceAllString(l, ""))
 				for i, s := range ss {
-					units = append(units, qUnit{text: s, bullet: true, endOfRun: onlyWaiting(ss[i+1:]), inLast: last})
+					units = append(units, qUnit{text: s, bullet: true, more: i > 0, endOfRun: onlyWaiting(ss[i+1:], restates), inLast: last})
 				}
 				continue
 			}
 			run = append(run, l)
 		}
 		flush()
+	}
+	settled := func(s string) bool {
+		return isStatusRecap(strings.TrimSpace(strings.ReplaceAll(s, "**", ""))) || restates(s)
 	}
 	for i := len(units) - 1; i >= 0; i-- {
 		u := units[i]
@@ -128,7 +156,23 @@ func trailingQuestion(msg string) (title string, ok bool) {
 		}
 		t := u.text
 		if strings.HasSuffix(strings.TrimSpace(t), ":") && i+1 < len(units) && units[i+1].bullet {
+			head := t
 			t += " " + units[i+1].text
+			for _, item := range units[i+1:] {
+				if !item.bullet {
+					break
+				}
+				if item.more {
+					continue
+				}
+				if full := head + " " + item.text; !settled(full) {
+					t = full
+					break
+				}
+			}
+		}
+		if settled(t) {
+			continue
 		}
 		return questionTitle(t), true
 	}
@@ -136,14 +180,44 @@ func trailingQuestion(msg string) (title string, ok bool) {
 }
 
 // onlyWaiting: the sentences that follow a question say only what happens
-// once it is answered ("Once I know, I'll build it"), so it still stands.
-func onlyWaiting(rest []string) bool {
+// once it is answered ("Once I know, I'll build it") or recap what waited
+// already, so it still stands.
+func onlyWaiting(rest []string, restates func(string) bool) bool {
 	for _, r := range rest {
-		if !followRE.MatchString(strings.TrimLeft(strings.TrimSpace(r), "*_ ")) {
+		plain := strings.TrimLeft(strings.TrimSpace(strings.ReplaceAll(r, "**", "")), "*_ ")
+		if !followRE.MatchString(plain) && !isStatusRecap(plain) && !restates(r) {
 			return false
 		}
 	}
 	return true
+}
+
+func endsWithQuestionMark(s string) bool {
+	return strings.HasSuffix(strings.TrimRight(strings.TrimSpace(s), "*_\")]”’' `"), "?")
+}
+
+// isStatusRecap reports whether plain only says that what waits on a person is
+// what it was (or nothing): a recap with nothing beside it that asks.
+func isStatusRecap(plain string) bool {
+	if endsWithQuestionMark(plain) || !recapRE.MatchString(plain) {
+		return false
+	}
+	for _, clause := range recapRE.Split(plain, -1) {
+		if apartRE.MatchString(clause) || clauseAsks(clause) {
+			return false
+		}
+	}
+	return true
+}
+
+// clauseAsks reports whether part of a sentence asks a person for something.
+func clauseAsks(clause string) bool {
+	return asks(joinRE.ReplaceAllString(clause, ""))
+}
+
+func asks(plain string) bool {
+	return (waitingRE.MatchString(plain) && !notWaitingRE.MatchString(plain)) ||
+		decisionRE.MatchString(plain) || headRE.MatchString(plain) || needsColonRE.MatchString(plain) || imperativeRE.MatchString(plain)
 }
 
 func isAsk(u qUnit) bool {
@@ -152,16 +226,13 @@ func isAsk(u qUnit) bool {
 	if u.heading && !u.inLast {
 		return false
 	}
-	if strings.HasSuffix(strings.TrimRight(plain, "*_\")]”’' `"), "?") {
+	if endsWithQuestionMark(plain) {
 		return u.endOfRun
 	}
-	if courtesyRE.MatchString(plain) {
+	if courtesyRE.MatchString(plain) || isStatusRecap(plain) {
 		return false
 	}
-	if waitingRE.MatchString(plain) && !notWaitingRE.MatchString(plain) {
-		return true
-	}
-	return decisionRE.MatchString(plain) || headRE.MatchString(plain) || needsColonRE.MatchString(plain) || imperativeRE.MatchString(plain)
+	return asks(plain)
 }
 
 // splitSentences cuts text after . ! or ? that is followed by a space.

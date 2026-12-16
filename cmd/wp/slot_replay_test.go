@@ -417,3 +417,143 @@ func TestSlotReplayLocalSaysTheSlotCountIsAssumed(t *testing.T) {
 		t.Errorf("--slots output:\n%s", out.String())
 	}
 }
+
+// WP-2414: replay requires at least slotClassMinRuns completed runs before
+// promoting a command to long, and keeps diff-scoped commands (wp test go and
+// narrowed go test) short regardless of history.
+func TestReplayMinRunsAndScopedStayShort(t *testing.T) {
+	hist2 := rhist("spike", 600, 2)
+	hist3 := rhist("spike", 600, 3)
+	job := []core.SlotHold{rj(1000, 600, "spike", "")}
+	if got := replayClasses(job, hist2, 5*time.Minute); got[0] != slotClassShort {
+		t.Errorf("2 slow historical runs promoted to %s, want short", got[0])
+	}
+	if got := replayClasses(job, hist3, 5*time.Minute); got[0] != slotClassLong {
+		t.Errorf("3 slow historical runs gave %s, want long", got[0])
+	}
+
+	scopedHist := append(rhist("wp test go", 600, 5), rhist("go test ./internal/core"+narrowedMark, 600, 5)...)
+	scopedJobs := []core.SlotHold{
+		rj(1000, 60, "wp test go", ""),
+		rj(1001, 60, "go test ./internal/core"+narrowedMark, ""),
+	}
+	if got := replayClasses(scopedJobs, scopedHist, 5*time.Minute); got[0] != slotClassShort || got[1] != slotClassShort {
+		t.Errorf("scoped commands promoted: %v, want [short short]", got)
+	}
+
+	// Plain wp test: the built-in Go check is wp's own narrowing and stays
+	// short; a repository's .waypoint/test follows its history (WP-2414).
+	testHist := append(rhist(slotKeyTestBuiltin, 900, 5), rhist(slotKeyTestScript, 900, 5)...)
+	testJobs := []core.SlotHold{
+		rj(1000, 60, slotKeyTestBuiltin, ""),
+		rj(1001, 900, slotKeyTestScript, ""),
+	}
+	if got := replayClasses(testJobs, testHist, 5*time.Minute); got[0] != slotClassShort || got[1] != slotClassLong {
+		t.Errorf("wp test classes %v, want [short long]", got)
+	}
+}
+
+// WP-2414: replay serializes short runs within the same worktree independently
+// of long runs, while different worktrees run concurrently.
+func TestReplayOneShortRunPerTree(t *testing.T) {
+	same := []core.SlotHold{
+		rj(1000, 100, "short", "/w1"),
+		rj(1001, 100, "short", "/w1"),
+		rj(1002, 100, "short", "/w2"),
+	}
+	if got, want := waitsOf(replaySim(same, nil, 4, recordedPolicy)), []int64{0, 99, 0}; !eq(got, want) {
+		t.Errorf("same tree short runs: waits %v, want %v", got, want)
+	}
+	// A worktree's short run does not wait behind its own long run.
+	mixed := []core.SlotHold{
+		rj(1000, 600, "long", "/w1"),
+		rj(1001, 50, "short", "/w1"),
+		rj(1002, 50, "short", "/w1"),
+	}
+	if got, want := waitsOf(replayRun(replayHist(), mixed, 4, recordedPolicy)), []int64{0, 0, 49}; !eq(got, want) {
+		t.Errorf("long + two shorts same tree: waits %v, want %v", got, want)
+	}
+}
+
+// WP-2414: replay gives an unrepresented repo priority over a repo that already
+// holds a slot, then falls back to arrival order once both repos hold a slot.
+func TestReplayRepoFairness(t *testing.T) {
+	mk := func(q, hold int64, repo, tree string) core.SlotHold {
+		h := rj(q, hold, "short", tree)
+		h.Repo = repo
+		return h
+	}
+	// 2 slots: repo A fills both at t=1000 (hold 100s) and t=1001 (hold 50s).
+	// At t=1010 repo A queues a third job (a3); at t=1020 repo B queues a job (b1).
+	// When slot 1 frees at t=1051, repo A still holds slot 0 (until 1100), so
+	// repo B's b1 passes repo A's earlier a3 and runs 1051..1091 (wait 31s).
+	// When b1 finishes at t=1091, a3 starts on slot 1 (wait 81s).
+	jobs := []core.SlotHold{
+		mk(1000, 100, "/repoA", "/a1"),
+		mk(1001, 50, "/repoA", "/a2"),
+		mk(1010, 40, "/repoA", "/a3"),
+		mk(1020, 40, "/repoB", "/b1"),
+	}
+	if got, want := waitsOf(replaySim(jobs, nil, 2, recordedPolicy)), []int64{0, 0, 81, 31}; !eq(got, want) {
+		t.Errorf("unrepresented repo B passes active repo A: waits %v, want %v", got, want)
+	}
+
+	// Once both repos hold a slot (3 slots: A holds 200s, A holds 50s, B holds 200s),
+	// A queues at t=1010 and B queues at t=1020. When slot frees at t=1051, both A
+	// and B already hold a slot, so A's earlier arrival goes first (wait 41s) and
+	// B's second job waits until t=1091 (wait 71s).
+	bothActive := []core.SlotHold{
+		mk(1000, 200, "/repoA", "/a1"),
+		mk(1001, 50, "/repoA", "/a2"),
+		mk(1002, 200, "/repoB", "/b1"),
+		mk(1010, 40, "/repoA", "/a3"),
+		mk(1020, 40, "/repoB", "/b2"),
+	}
+	if got, want := waitsOf(replaySim(bothActive, nil, 3, recordedPolicy)), []int64{0, 0, 0, 41, 71}; !eq(got, want) {
+		t.Errorf("both repos active uses FCFS: waits %v, want %v", got, want)
+	}
+}
+
+// WP-2414 (audit 4592.6): replay mirrors live bounded aging: once an active
+// repo's waiter has waited >= 2m, a newly arriving slot-less repo does not
+// overtake it.
+func TestReplayRepoFairnessBoundedAging(t *testing.T) {
+	mk := func(q, hold int64, repo, tree string) core.SlotHold {
+		h := rj(q, hold, "short", tree)
+		h.Repo = repo
+		return h
+	}
+	// 2 slots: repo A holds slot 0 for 500s (1000..1500) and slot 1 for 150s (1001..1151).
+	// At t=1010 repo A queues a3; by t=1151 it has waited 141s >= 120s (slotRepoFairMaxAge).
+	// At t=1140 repo B (slot-less) queues b1.
+	// When slot 1 frees at t=1151, a3 has aged out of demotion and has an earlier
+	// QueuedAt than b1, so a3 runs 1151..1191 (wait 141s) before b1 (1191..1231, wait 51s).
+	jobs := []core.SlotHold{
+		mk(1000, 500, "/repoA", "/a1"),
+		mk(1001, 150, "/repoA", "/a2"),
+		mk(1010, 40, "/repoA", "/a3"),
+		mk(1140, 40, "/repoB", "/b1"),
+	}
+	if got, want := waitsOf(replaySim(jobs, nil, 2, recordedPolicy)), []int64{0, 0, 141, 51}; !eq(got, want) {
+		t.Errorf("aged active repo A should not be overtaken by newer repo B: waits %v, want %v", got, want)
+	}
+}
+
+// WP-2414 (audit 4592.4): holdsFromWaits skips Failed records so failed-to-start
+// runs cannot enter local replay history or promote commands to long.
+func TestReplayFromLocalWaitsExcludesFailed(t *testing.T) {
+	now := time.Now().Unix()
+	recs := []waitRec{
+		{Name: "tests", Repo: "/r", Cmd: "c", Class: "short", At: now - 3000, Wait: 0, Secs: 600},
+		{Name: "tests", Repo: "/r", Cmd: "c", Class: "short", At: now - 2000, Wait: 0, Secs: 600},
+		{Name: "tests", Repo: "/r", Cmd: "c", Class: "short", At: now - 1000, Wait: 0, Secs: 600, Failed: true},
+	}
+	hs := holdsFromWaits(recs, time.Now().Add(-7*24*time.Hour), "box", 4)
+	if len(hs) != 2 {
+		t.Fatalf("holdsFromWaits included failed record: got %d holds, want 2: %+v", len(hs), hs)
+	}
+	next := []core.SlotHold{rj(now, 60, "c", "")}
+	if got := replayClasses(next, hs, 5*time.Minute); got[0] != slotClassShort {
+		t.Errorf("failed-to-start record promoted class to %s, want short", got[0])
+	}
+}

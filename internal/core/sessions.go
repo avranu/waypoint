@@ -657,6 +657,121 @@ func (s *Service) EnsureCLISessionWithDelivery(ctx context.Context, actor *Actor
 	return id
 }
 
+// ObserveSessionHeaderModel records a session's model and effort reported in
+// X-Waypoint-Model / X-Waypoint-Effort headers for an already-registered
+// session (such as a Claude Code session whose SessionStart omitted model,
+// WP-2335). Unlike EnsureCLISessionWithModel, it never creates a session row;
+// it enforces the same rules: the first claim establishes the model, a later
+// one may only lower it, and a session locked model_unknown stays unknown.
+// Only non-Claude sessions are ever locked (recordObserved), so a Claude
+// session that stopped without a model is still filled here (WP-2036, WP-2228).
+func (s *Service) ObserveSessionHeaderModel(ctx context.Context, actor *Actor, sessionID int64, cliID, machine, model, effort string) {
+	if actor == nil || actor.User == nil || actor.User.ID == 0 || !actor.IsAgent() || sessionID == 0 {
+		return
+	}
+	model = strings.TrimSpace(model)
+	if len(model) > 100 || strings.EqualFold(model, "auto") {
+		model = ""
+	}
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if !slices.Contains(strength.Efforts, effort) {
+		effort = ""
+	}
+	if effort == "" && model != "" {
+		effort = strength.Parse(model, "").Effort
+	}
+	if model == "" && effort == "" {
+		return
+	}
+	key := fmt.Sprintf("%d|%s|%s", actor.User.ID, strings.TrimSpace(machine), strings.TrimSpace(cliID))
+	now := s.now()
+	s.sessCache.mu.Lock()
+	e, ok := s.sessCache.m[key]
+	s.sessCache.mu.Unlock()
+	if ok && e.id == sessionID && now.Before(e.until) && (model == "" || model == e.model || model == e.reqModel) && (effort == "" || effort == e.effort || effort == e.reqEffort) {
+		return
+	}
+	if model != "" {
+		// An ended session takes no first model, and that refusal isn't cached
+		// (below): find it with a read, so one that keeps calling wp doesn't
+		// open a write transaction each time (audit 4787.1).
+		refused, err := found(s.db.R.QueryRowContext(ctx, `SELECT 1 FROM agent_sessions WHERE id = ? AND user_id = ? AND model = '' AND (state = ? OR ended_at IS NOT NULL)`, sessionID, actor.User.ID, SessionEnded))
+		if err == nil && refused {
+			return
+		}
+	}
+	var recordedModel, recordedEffort string
+	var ended bool // it ended since that read
+	at := now.UnixMilli()
+	err := s.write(ctx, actor, func(t *tx) error {
+		var existingCLI, existingModel, existingState string
+		var existingEnded sql.NullInt64
+		if err := t.QueryRowContext(ctx, `SELECT cli, model, state, ended_at FROM agent_sessions WHERE id = ? AND user_id = ?`, sessionID, actor.User.ID).Scan(&existingCLI, &existingModel, &existingState, &existingEnded); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		recordedModel = existingModel
+		obsModel := false
+		if model != "" && model != existingModel {
+			allow := false
+			if existingModel == "" {
+				if ended = existingState == SessionEnded || existingEnded.Valid; !ended {
+					locked, err := modelUnknownLocked(ctx, t, sessionID)
+					if err != nil {
+						return err
+					}
+					allow = !locked
+				}
+			} else {
+				allow = weakerRejecter(currentVersion(strength.Parse(model, "")), currentVersion(strength.Parse(existingModel, "")))
+			}
+			if allow {
+				if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET model = ? WHERE id = ?`, model, sessionID); err != nil {
+					return err
+				}
+				recordedModel = model
+				obsModel = true
+			}
+		}
+		src := "cli:" + cmp(strings.TrimSpace(existingCLI), "claude")
+		if obsModel {
+			if err := s.observeValue(ctx, t, sessionID, at, "model", recordedModel, src, map[string]string{}); err != nil {
+				return err
+			}
+		}
+		if effort != "" && (obsModel || model == "" || model == existingModel) {
+			if err := s.observeValue(ctx, t, sessionID, at, "effort", effort, src, nil); err != nil {
+				return err
+			}
+			recordedEffort = effort
+		}
+		return nil
+	})
+	if err != nil {
+		s.log.WarnContext(ctx, "observe session header model failed", "session", sessionID, "err", err)
+		return
+	}
+	if ended {
+		// Not cached: a resume reopens the session, and the same header must
+		// then fill its model at once.
+		return
+	}
+	s.sessCache.mu.Lock()
+	if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
+		s.sessCache.m = map[string]sessionCacheEntry{}
+	}
+	cur := s.sessCache.m[key]
+	if cur.id != sessionID {
+		cur = sessionCacheEntry{id: sessionID}
+	}
+	cur.model, cur.effort, cur.reqModel, cur.reqEffort = recordedModel, recordedEffort, model, effort
+	cur.until = now.Add(5 * time.Minute)
+	s.sessCache.m[key] = cur
+	s.sessCache.mu.Unlock()
+}
+
 // RecordSessionDelivery records X-Waypoint-T3-Thread and X-Waypoint-Tmux-Pane
 // headers on an already-registered session (e.g. a Claude session hosted in T3
 // or a non-Claude session on a read/ship-news call; WP-2361). Cached via
@@ -740,9 +855,10 @@ type sessionCache struct {
 	m  map[string]sessionCacheEntry
 }
 
-// modelUnknownLocked reports whether the session stopped before any model was
-// recorded for it (recordObserved's model_unknown): no later claim, from a
-// hook or the CLI headers, may then fill its model (WP-2036).
+// modelUnknownLocked reports whether a non-Claude session stopped before any
+// model was recorded for it (recordObserved's model_unknown): no later claim,
+// from a hook or the CLI headers, may then fill its model (WP-2036). Claude
+// sessions are never locked (WP-2335).
 func modelUnknownLocked(ctx context.Context, t *tx, id int64) (bool, error) {
 	return found(t.QueryRowContext(ctx, `SELECT 1 FROM session_observed WHERE session_id = ? AND kind = 'model_unknown' LIMIT 1`, id))
 }
@@ -1716,14 +1832,15 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		sets, args = append(sets, "root = ?"), append(args, root)
 	}
 	// Only a brand-new session's SessionStart, a downgrade to a weaker model,
-	// PostModelSwitch, or the first model observed on a non-Claude harness
-	// (Antigravity, Gemini CLI, Codex — whose SessionStart may omit model or
-	// report "auto" before the first prompt/turn, and whose CLI headers may
-	// have registered the session before its SessionStart arrived) before any
-	// Stop without a model may update agent_sessions.model (WP-2036, WP-2228).
-	// EnsureCLISessionWithModel holds header models to the same rule. Upgrades,
-	// a SessionStart after a Stop created an empty-model row, and replayed
-	// upgrades cannot overwrite it.
+	// PostModelSwitch, or the first model observed on an active session whose
+	// SessionStart omitted model or reported "auto" (including T3 Code's
+	// Claude Agent SDK sessions and non-Claude harnesses) may update
+	// agent_sessions.model (WP-2036, WP-2228, WP-2335). On a non-Claude
+	// harness a Stop without a model ends that chance (model_unknown); a
+	// Claude session is never locked, so its next active hook or header may
+	// still fill it. EnsureCLISessionWithModel and ObserveSessionHeaderModel
+	// hold header models to the same rule. Upgrades and replayed upgrades
+	// cannot overwrite a known model.
 	//
 	// Only Claude Code sends PostModelSwitch, so on another harness it is a
 	// bare claim (bareSwitch), held to the rule CLI headers follow: the first
@@ -1733,16 +1850,20 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		allowModel := false
 		nonClaude := x.CLI != "" && x.CLI != "claude"
 		bareSwitch := ev.Event == "PostModelSwitch" && nonClaude
-		claim := ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || bareSwitch
+		claim := ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || ev.Event == "Stop" || bareSwitch
 		switch {
 		case ev.Event == "PostModelSwitch" && !nonClaude:
+			// Claude Code's own /model switch: always the session's model now.
+			// It can't raise the session's rank: rejecterModel takes the
+			// weakest model observed, the one switched from included
+			// (recordObserved).
 			allowModel = true
 		case ev.Event == "SessionStart" && created:
 			allowModel = true
 		case claim && x.Model != "" &&
 			weakerRejecter(currentVersion(strength.Parse(evModel, "")), currentVersion(strength.Parse(x.Model, ""))):
 			allowModel = true
-		case x.Model == "" && nonClaude && (bareSwitch || (claim || (ev.Event == "Stop" && !created)) && x.stored == SessionWorking):
+		case x.Model == "" && (bareSwitch || ((ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !created)) && x.stored == SessionWorking)):
 			locked, err := modelUnknownLocked(ctx, t, x.ID)
 			if err != nil {
 				return nil, false, err
@@ -1871,16 +1992,22 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		return err
 	}
 	var err error
+	var typedStepID int64
 	switch ev.Event {
 	case "SessionStart":
 		ev.quiet, err = s.warmSessionStart(ctx, t, x, ev, at)
 	case "UserPromptSubmit":
-		if ev.typed, err = s.recogniseTyped(ctx, t, x.ID, ev); err == nil {
+		if ev.typed, typedStepID, err = s.recogniseTypedWithStep(ctx, t, x.ID, ev); err == nil {
 			ev.quiet, err = s.warmQuietPrompt(ctx, t, x, ev)
 		}
 	}
 	if err != nil || ev.quiet {
 		return err
+	}
+	if ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" {
+		if err := s.bindSessionToStepTx(ctx, t, x, typedStepID, s.nowMS()); err != nil {
+			return err
+		}
 	}
 	switch ev.Event {
 	case "SessionStart", "UserPromptSubmit":
@@ -2137,6 +2264,13 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 		if starting == 0 {
 			if err := s.stopStep(ctx, t, x.ID, reason, why); err != nil {
 				s.log.WarnContext(ctx, "autopilot at session end", "session", x.ID, "err", err)
+			}
+		}
+		if ev.EndReason != "clear" {
+			// A started autopilot dispatch whose session just ended releases its active_issue lock immediately.
+			if _, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET active_issue = NULL
+				WHERE active_issue IS NOT NULL AND state = ? AND next_session = ?`, StepStarted, x.ID); err != nil {
+				s.log.WarnContext(ctx, "clear active dispatch at session end", "session", x.ID, "err", err)
 			}
 		}
 		t.emit(sessionEvent(EvSessionEnded, x, map[string]any{"reason": ev.EndReason}))

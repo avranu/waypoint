@@ -153,8 +153,10 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 	saveCheckpoint := func(view *gatewayTaskView, sent int, queuedSince time.Time) outcome {
 		var runs []helperRun
 		var leads []panelLead
+		var helperSessionIDs []string
 		if st.hx != nil {
 			runs, leads = st.hx.snapshotPanel()
+			helperSessionIDs = st.hx.sessions()
 		}
 		snap := gatewayTaskView{}
 		if view != nil {
@@ -176,22 +178,23 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			cpJob := *run.claimed
 			cpJob.Token, cpJob.Sandbox, cpJob.Sessions = "", nil, nil
 			run.job.checkpoint = &gatewayCheckpoint{
-				Job:         cpJob,
-				Lane:        run.job.lane,
-				BareDir:     st.bare,
-				BaseSHA:     st.baseSHA,
-				DiffFrom:    st.diffFrom,
-				WorkDir:     st.work,
-				Changed:     slices.Clone(st.changed),
-				Prompt:      st.prompt,
-				Result:      cpRes,
-				View:        snap,
-				Sent:        sent,
-				QueuedSince: queuedSince,
-				StartedAt:   st.startedAt,
-				HelperRuns:  runs,
-				PanelLeads:  leads,
-				SavedAt:     p.clock(),
+				Job:              cpJob,
+				Lane:             run.job.lane,
+				BareDir:          st.bare,
+				BaseSHA:          st.baseSHA,
+				DiffFrom:         st.diffFrom,
+				WorkDir:          st.work,
+				Changed:          slices.Clone(st.changed),
+				Prompt:           st.prompt,
+				Result:           cpRes,
+				View:             snap,
+				Sent:             sent,
+				QueuedSince:      queuedSince,
+				StartedAt:        st.startedAt,
+				HelperRuns:       runs,
+				HelperSessionIDs: helperSessionIDs,
+				PanelLeads:       leads,
+				SavedAt:          p.clock(),
 			}
 		}
 		return outcome{handoff: true}

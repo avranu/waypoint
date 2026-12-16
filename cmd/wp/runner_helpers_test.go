@@ -40,6 +40,11 @@ case "$*" in
   echo x >> "$FAKE_OUT/combine-runs"
   printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"findings":[{"title":"The count is one","path":"a.txt","line":1,"severity":"critical","problem":"two wanted, one there","from":["goals.1","nope.9"]}],"same":[]},"usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.004}'
   ;;
+*'"verdicts"'*'"severity"'*)
+  printf '%s' "$prompt" >> "$FAKE_OUT/read-prompts"
+  echo x >> "$FAKE_OUT/read-runs"
+  printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-read-batch","result":"","structured_output":{"verdicts":[{"id":"goals.1","verdict":"confirmed","evidence":"a.txt:1 reads one","severity":"medium","title":"Read title","path":"a.txt","line":1,"problem":"Read problem"},{"id":"goals.2","verdict":"refuted","evidence":"a.txt:1 reads one","severity":"medium","title":"","path":"","line":0,"problem":""}]},"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":200,"cache_creation_input_tokens":50,"cache_creation":{"ephemeral_5m_input_tokens":50,"ephemeral_1h_input_tokens":0}},"total_cost_usd":0.003}'
+  ;;
 *'"verdict"'*'"severity"'*)
   printf '%s' "$prompt" >> "$FAKE_OUT/read-prompts"
   echo x >> "$FAKE_OUT/read-runs"
@@ -48,7 +53,7 @@ case "$*" in
   *"Title: Vague"*) v=unsupported ;;
   *) v=confirmed ;;
   esac
-  printf '{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"verdict":"%s","evidence":"a.txt:1 reads one","severity":"medium","title":"Read title","path":"a.txt","line":1,"problem":"Read problem"},"usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.003}\n' "$v"
+  printf '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-read-one","result":"","structured_output":{"verdict":"%s","evidence":"a.txt:1 reads one","severity":"medium","title":"Read title","path":"a.txt","line":1,"problem":"Read problem"},"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":100,"cache_creation_input_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":20,"ephemeral_1h_input_tokens":0}},"total_cost_usd":0.003}\n' "$v"
   ;;
 *'"verdict"'*)
   echo x >> "$FAKE_OUT/verify-runs"
@@ -110,7 +115,7 @@ func TestAuditHelpersAroundTheModel(t *testing.T) {
 	}
 	g, q, v, c := runs[0], runs[1], runs[2], runs[3]
 	if g.Check != "goals" || g.State != "done" || len(g.Leads) != 1 || g.Leads[0].ID != "goals.1" || !g.Leads[0].Confirmed || g.Leads[0].ReadSeverity != "medium" ||
-		g.Leads[0].Evidence != "a.txt:1 reads one" || g.Leads[0].ReadTitle != "Read title" || g.Leads[0].ReadProblem != "Read problem" || g.Leads[0].ReadPath != "a.txt" || g.Leads[0].ReadLine != 1 || g.Leads[0].Title != "Goal ignored" || g.Leads[0].Severity != "high" || g.dropWhy != "1 at a path outside the checkout" || g.CostUSD < 0.0099 || g.CostUSD > 0.0101 {
+		g.Leads[0].Evidence != "a.txt:1 reads one" || g.Leads[0].ReadTitle != "Read title" || g.Leads[0].ReadProblem != "Read problem" || g.Leads[0].ReadPath != "a.txt" || g.Leads[0].ReadLine != 1 || g.Leads[0].Title != "Goal ignored" || g.Leads[0].Severity != "high" || g.dropWhy != "1 at a path outside the checkout" || g.CostUSD < 0.0069 || g.CostUSD > 0.0071 || g.LLMCalls != 3 || g.CacheReadTokens != 300 || g.CacheWrite5mTokens != 70 || g.CacheWrite1hTokens != 0 {
 		t.Errorf("goals = %+v", g)
 	}
 	why := map[string]string{}
@@ -231,9 +236,12 @@ func TestPanelBesideModel(t *testing.T) {
 		t.Errorf("runs = %+v", e.runs)
 	}
 
-	ran := func(_ context.Context, _, schema string, _ time.Duration) (json.RawMessage, float64, error) {
+	ran := func(_ context.Context, prompt, schema string, _ time.Duration) (json.RawMessage, float64, error) {
 		if strings.Contains(schema, `"leads"`) {
 			return json.RawMessage(`{"leads":[{"title":"t","severity":"high","problem":"p"},{"title":"u","severity":"low","problem":"q"}]}`), 0.01, nil
+		}
+		if strings.Contains(schema, `"verdicts"`) {
+			return json.RawMessage(`{"verdicts":[{"id":"goals.1","verdict":"confirmed","evidence":"e","severity":"high","title":"T","problem":"P"},{"id":"goals.2","verdict":"confirmed","evidence":"e","severity":"low","title":"U","problem":"Q"}]}`), 0.01, nil
 		}
 		return json.RawMessage(`{"verdict":"confirmed","evidence":"e","severity":"high","title":"T","problem":"P"}`), 0.01, nil
 	}
@@ -241,7 +249,7 @@ func TestPanelBesideModel(t *testing.T) {
 	e.startPanel(context.Background(), "## The change", nil)
 	e.finish()
 	if len(e.runs) != 1 || e.runs[0].State != "done" || len(e.runs[0].Leads) != 2 || !e.runs[0].Leads[0].Confirmed || e.runs[0].Leads[0].ReadTitle != "T" ||
-		e.runs[0].Leads[0].Evidence != "e" || e.runs[0].CostUSD < 0.029 {
+		e.runs[0].Leads[0].Evidence != "e" || e.runs[0].CostUSD < 0.019 || e.runs[0].LLMCalls != 2 {
 		t.Errorf("runs after a failed model = %+v", e.runs)
 	}
 
@@ -267,7 +275,7 @@ func TestPanelBesideModel(t *testing.T) {
 	bad := map[string]any{"answer": "no JSON here"}
 	e.join(context.Background(), bad)
 	e.finish()
-	if len(e.runs) != 1 || e.runs[0].State != "done" || e.runs[0].CostUSD < 0.029 || len(e.runs[0].Leads) != 2 || bad["structured"] != nil {
+	if len(e.runs) != 1 || e.runs[0].State != "done" || e.runs[0].CostUSD < 0.019 || len(e.runs[0].Leads) != 2 || bad["structured"] != nil {
 		t.Errorf("runs after an unreadable answer = %+v", e.runs)
 	}
 }
@@ -444,6 +452,22 @@ func TestHelpersSkipped(t *testing.T) {
 	}
 }
 
+// parsePromptBatchEntries extracts (id, title) pairs from a batched read or
+// verify prompt (e.g. "[f1]\nTitle: foo\n").
+func parsePromptBatchEntries(prompt string) [][2]string {
+	var out [][2]string
+	lines := strings.Split(prompt, "\n")
+	for i := 0; i < len(lines); i++ {
+		l := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(l, "[") && strings.HasSuffix(l, "]") && i+1 < len(lines) && strings.HasPrefix(lines[i+1], "Title: ") {
+			id := strings.TrimSuffix(strings.TrimPrefix(l, "["), "]")
+			title := strings.TrimPrefix(lines[i+1], "Title: ")
+			out = append(out, [2]string{id, title})
+		}
+	}
+	return out
+}
+
 // The check of findings takes the worst helperVerifyMax, says what it
 // left and what failed, and reads findings from a text answer too.
 func TestVerifyFindings(t *testing.T) {
@@ -460,6 +484,26 @@ func TestVerifyFindings(t *testing.T) {
 	e := testHelperEnv(t, &auditHelpers{CLI: "claude", Verify: true}, func(_ context.Context, prompt, schema string, _ time.Duration) (json.RawMessage, float64, error) {
 		if !strings.Contains(schema, `"verdict"`) {
 			t.Errorf("schema = %s", schema)
+		}
+		if strings.Contains(schema, `"verdicts"`) {
+			entries := parsePromptBatchEntries(prompt)
+			var vs []map[string]string
+			for _, ent := range entries {
+				id, title := ent[0], ent[1]
+				mu.Lock()
+				asked[title] = true
+				mu.Unlock()
+				if title == "f1" {
+					continue // omitted so single-finding fallback exercises the error path
+				}
+				if title == "f2" {
+					vs = append(vs, map[string]string{"id": id, "verdict": "maybe", "evidence": ""})
+					continue
+				}
+				vs = append(vs, map[string]string{"id": id, "verdict": "Confirmed", "evidence": "read it"})
+			}
+			b, _ := json.Marshal(map[string]any{"verdicts": vs})
+			return b, 0.01, nil
 		}
 		title := strings.TrimPrefix(strings.SplitN(strings.SplitN(prompt, "Title: ", 2)[1], "\n", 2)[0], "")
 		mu.Lock()
@@ -489,7 +533,9 @@ func TestVerifyFindings(t *testing.T) {
 		}
 	}
 	r := e.runs[0]
-	if r.State != "partial" || !strings.Contains(r.Error, "2 of 100 checks failed") || !strings.Contains(r.Error, "5 finding(s) past the first 100") || r.CostUSD < 0.999 || r.CostUSD > 1.001 {
+	// 21 critical findings on a.go make 4 batches and 79 low ones 14; f1, omitted,
+	// and f2, given a verdict not asked for, are each asked again: 20 calls.
+	if r.State != "partial" || !strings.Contains(r.Error, "2 of 100 checks failed") || !strings.Contains(r.Error, "5 finding(s) past the first 100") || r.LLMCalls != 20 || r.CostUSD < 0.199 || r.CostUSD > 0.201 {
 		t.Errorf("run = %+v", r)
 	}
 	var doc struct {
@@ -513,7 +559,18 @@ func TestVerifyFindings(t *testing.T) {
 	}
 	findings = append(findings, `{"title":"late","severity":"BLOCKER"}`)
 	asked = map[string]bool{}
-	e = testHelperEnv(t, &auditHelpers{CLI: "claude", Verify: true}, func(_ context.Context, prompt, _ string, _ time.Duration) (json.RawMessage, float64, error) {
+	e = testHelperEnv(t, &auditHelpers{CLI: "claude", Verify: true}, func(_ context.Context, prompt, schema string, _ time.Duration) (json.RawMessage, float64, error) {
+		if strings.Contains(schema, `"verdicts"`) {
+			var vs []map[string]string
+			for _, ent := range parsePromptBatchEntries(prompt) {
+				mu.Lock()
+				asked[ent[1]] = true
+				mu.Unlock()
+				vs = append(vs, map[string]string{"id": ent[0], "verdict": "confirmed", "evidence": "read it"})
+			}
+			b, _ := json.Marshal(map[string]any{"verdicts": vs})
+			return b, 0, nil
+		}
 		mu.Lock()
 		asked[strings.SplitN(strings.SplitN(prompt, "Title: ", 2)[1], "\n", 2)[0]] = true
 		mu.Unlock()
@@ -537,7 +594,18 @@ func TestVerifyFindings(t *testing.T) {
 		findings = append(findings, fmt.Sprintf(`{"title":"g%d","severity":%q}`, i, sev))
 	}
 	asked = map[string]bool{}
-	e = testHelperEnv(t, &auditHelpers{CLI: "claude", Verify: true}, func(_ context.Context, prompt, _ string, _ time.Duration) (json.RawMessage, float64, error) {
+	e = testHelperEnv(t, &auditHelpers{CLI: "claude", Verify: true}, func(_ context.Context, prompt, schema string, _ time.Duration) (json.RawMessage, float64, error) {
+		if strings.Contains(schema, `"verdicts"`) {
+			var vs []map[string]string
+			for _, ent := range parsePromptBatchEntries(prompt) {
+				mu.Lock()
+				asked[ent[1]] = true
+				mu.Unlock()
+				vs = append(vs, map[string]string{"id": ent[0], "verdict": "confirmed", "evidence": "read it"})
+			}
+			b, _ := json.Marshal(map[string]any{"verdicts": vs})
+			return b, 0, nil
+		}
 		mu.Lock()
 		asked[strings.SplitN(strings.SplitN(prompt, "Title: ", 2)[1], "\n", 2)[0]] = true
 		mu.Unlock()
@@ -719,7 +787,25 @@ func TestVerifyReasksRefuted(t *testing.T) {
 	var mu sync.Mutex
 	asks := map[string]int{}
 	var order []int
-	e := testHelperEnv(t, &auditHelpers{CLI: "claude", Verify: true}, func(_ context.Context, prompt, _ string, _ time.Duration) (json.RawMessage, float64, error) {
+	e := testHelperEnv(t, &auditHelpers{CLI: "claude", Verify: true}, func(_ context.Context, prompt, schema string, _ time.Duration) (json.RawMessage, float64, error) {
+		if strings.Contains(schema, `"verdicts"`) {
+			var vs []map[string]string
+			for _, ent := range parsePromptBatchEntries(prompt) {
+				id, title := ent[0], ent[1]
+				mu.Lock()
+				asks[title]++
+				n := asks[title]
+				order = append(order, n)
+				mu.Unlock()
+				if title == "twice" || (n == 1 && title != "real") {
+					vs = append(vs, map[string]string{"id": id, "verdict": "refuted", "evidence": "no"})
+				} else {
+					vs = append(vs, map[string]string{"id": id, "verdict": "confirmed", "evidence": "yes"})
+				}
+			}
+			b, _ := json.Marshal(map[string]any{"verdicts": vs})
+			return b, 0.01, nil
+		}
 		title := strings.SplitN(strings.SplitN(prompt, "Title: ", 2)[1], "\n", 2)[0]
 		mu.Lock()
 		asks[title]++
@@ -762,7 +848,8 @@ func TestVerifyReasksRefuted(t *testing.T) {
 			t.Errorf("%s = %s %q, want %s %q", f.Title, f.Verdict, f.Note, w[0], w[1])
 		}
 	}
-	if r := e.runs[0]; r.State != "partial" || !strings.Contains(r.Error, "1 second ask(s) of a refuted finding failed") || r.CostUSD < 0.069 || r.CostUSD > 0.071 {
+	// 1 batched pass (4 findings) + 3 independent single re-asks of refuted findings = 4 calls.
+	if r := e.runs[0]; r.State != "partial" || !strings.Contains(r.Error, "1 second ask(s) of a refuted finding failed") || r.LLMCalls != 4 || r.CostUSD < 0.039 || r.CostUSD > 0.041 {
 		t.Errorf("run = %+v", r)
 	}
 	if out := e.run.out.text(); !strings.Contains(out, "Asked again about 3 refuted findings: 1 not refuted the second time, so unsupported") {
@@ -777,7 +864,21 @@ func TestVerifyReasksRefuted(t *testing.T) {
 func TestVerifyFoldsKeys(t *testing.T) {
 	var mu sync.Mutex
 	var asked []string
-	e := testHelperEnv(t, &auditHelpers{CLI: "claude", Verify: true}, func(_ context.Context, prompt, _ string, _ time.Duration) (json.RawMessage, float64, error) {
+	e := testHelperEnv(t, &auditHelpers{CLI: "claude", Verify: true}, func(_ context.Context, prompt, schema string, _ time.Duration) (json.RawMessage, float64, error) {
+		if strings.Contains(schema, `"verdicts"`) {
+			var vs []map[string]string
+			for _, ent := range parsePromptBatchEntries(prompt) {
+				if ent[1] == "fails" {
+					continue // omitted -> single fallback returns error
+				}
+				mu.Lock()
+				asked = append(asked, ent[1])
+				mu.Unlock()
+				vs = append(vs, map[string]string{"id": ent[0], "verdict": "confirmed", "evidence": "yes"})
+			}
+			b, _ := json.Marshal(map[string]any{"verdicts": vs})
+			return b, 0.01, nil
+		}
 		title := strings.SplitN(strings.SplitN(prompt, "Title: ", 2)[1], "\n", 2)[0]
 		mu.Lock()
 		asked = append(asked, title)
@@ -976,6 +1077,14 @@ func TestPanelReusedRunReadsUnreadLeads(t *testing.T) {
 		if !strings.Contains(prompt, "Title: not read yet") && !strings.Contains(prompt, "Title: failed read") {
 			t.Errorf("a read of the wrong lead:\n%s", prompt)
 		}
+		if strings.Contains(schema, `"verdicts"`) {
+			var vs []map[string]any
+			for _, ent := range parsePromptBatchEntries(prompt) {
+				vs = append(vs, map[string]any{"id": ent[0], "verdict": "confirmed", "evidence": "e", "severity": "high", "title": "T", "path": "", "line": 0, "problem": "P"})
+			}
+			b, _ := json.Marshal(map[string]any{"verdicts": vs})
+			return b, 0.01, nil
+		}
 		return json.RawMessage(`{"verdict":"confirmed","evidence":"e","severity":"high","title":"T","problem":"P"}`), 0.01, nil
 	}
 	prior := []helperRun{{Check: "goals", State: "done", From: "aaa", To: "bbb", Row: 7, Dropped: 3,
@@ -987,15 +1096,15 @@ func TestPanelReusedRunReadsUnreadLeads(t *testing.T) {
 	e := testHelperEnv(t, &auditHelpers{CLI: "claude", Panel: []panelCheck{{Name: "goals"}}, Prior: prior}, exec)
 	e.startPanel(context.Background(), "## The change", &auditRange{from: "aaa", to: "bbb"})
 	e.finish()
-	if questions.Load() != 0 || reads.Load() != 2 {
-		t.Errorf("asks: %d questions, %d reads; want 0 and 2", questions.Load(), reads.Load())
+	if questions.Load() != 0 || reads.Load() != 1 {
+		t.Errorf("asks: %d questions, %d reads; want 0 and 1 (batched)", questions.Load(), reads.Load())
 	}
 	if len(e.runs) != 1 {
 		t.Fatalf("runs = %+v", e.runs)
 	}
 	r := e.runs[0]
-	if !r.Reused || r.Row != 7 || len(r.Leads) != 4 || len(r.Cut) != 1 || r.Cut[0].ID != "goals.4" || r.Dropped != 1 || math.Abs(r.CostUSD-0.02) > 1e-9 {
-		t.Errorf("reused run = reused %v row %d leads %d cut %+v dropped %d cost %v", r.Reused, r.Row, len(r.Leads), r.Cut, r.Dropped, r.CostUSD)
+	if !r.Reused || r.Row != 7 || len(r.Leads) != 4 || len(r.Cut) != 1 || r.Cut[0].ID != "goals.4" || r.Dropped != 1 || math.Abs(r.CostUSD-0.01) > 1e-9 || r.LLMCalls != 1 {
+		t.Errorf("reused run = reused %v row %d leads %d cut %+v dropped %d cost %v calls %d", r.Reused, r.Row, len(r.Leads), r.Cut, r.Dropped, r.CostUSD, r.LLMCalls)
 	}
 }
 
