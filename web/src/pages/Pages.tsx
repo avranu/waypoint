@@ -22,7 +22,7 @@ import { useDebounced } from '@/lib/hooks'
 import { PAGE_CATEGORIES, type Page } from '@/lib/types'
 import { Button, IconButton } from '@/components/ui/button'
 import { Confirm } from '@/components/ui/dialog'
-import { CodeChip, WrittenBy } from '@/components/Provenance'
+import { CodeChip, HumanPromptNote, WrittenBy } from '@/components/Provenance'
 import { DraftBanner } from '@/components/Drafts'
 import { PlanHeading, PlanStory } from '@/components/PlanStory'
 import { Links } from '@/components/Links'
@@ -444,6 +444,7 @@ function PageView({ id }: { id: number }) {
           review={editable ? { type: 'page', ref: String(p.id) } : undefined}
           className="mt-1"
         />
+        {p.human_prompt && <HumanPromptNote prompt={p.human_prompt} className="mt-2" />}
         {p.draft && (
           <DraftBanner
             what="page"

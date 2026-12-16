@@ -26,7 +26,7 @@ const (
 
 	requestSlots = 2
 	messageSlots = 8
-	gatewaySlots = 6
+	gatewaySlots = 16
 	lightSlots   = 3
 
 	loadEvery = 15 * time.Second

@@ -2021,11 +2021,11 @@ function InspectorBody({
         </p>
         <div className="grid grid-cols-2 gap-2">
           <div className="space-y-1">
-            <label className="text-[11px] font-medium text-muted">Max rounds (1–20)</label>
+            <label className="text-[11px] font-medium text-muted">Max rounds (1–50)</label>
             <Input
               type="number"
               min={1}
-              max={20}
+              max={50}
               aria-label="Inspector max review rounds"
               disabled={!owner}
               value={overrides.loop?.max_rounds ?? ''}

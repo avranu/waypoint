@@ -7,8 +7,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"git.jmann.me/claude/waypoint/internal/core/quota"
 )
 
 // Reproduces the production outage where interactive Antigravity sessions
@@ -465,8 +463,8 @@ func TestQuotaPausedExactClearTimeAndRecordQuotaWake(t *testing.T) {
 	now := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
 	lim := waypointAutopilotDefaults() // week_max=90, five_hour_max=90, week_ahead=15, week_end_hours=12
 
-	// week_max at 95% with reset 72h away: ramp starts at +48h (24h before
-	// reset), reaches 95% halfway through the 12h ramp (+54h) + 1m margin.
+	// week_max at 95% with reset 72h away: ramp starts at +60h (12h before
+	// reset), reaches 95% halfway through the 12h ramp (+66h) + 1m margin.
 	reset := now.Add(72 * time.Hour)
 	m := &AutopilotMeter{
 		WeekPercent:  ptrOf(95.0),
@@ -477,7 +475,7 @@ func TestQuotaPausedExactClearTimeAndRecordQuotaWake(t *testing.T) {
 	if pauseReason(why) != PauseWeekMax {
 		t.Fatalf("why = %q, want week_max", why)
 	}
-	want := now.Add(54*time.Hour + time.Minute)
+	want := now.Add(66*time.Hour + time.Minute)
 	if recheck.Sub(want).Abs() > time.Second {
 		t.Fatalf("week_max recheck = %v, want %v (exact ramp crossing, not 15m poll)", recheck, want)
 	}
@@ -663,7 +661,8 @@ func TestReviewStagePaused(t *testing.T) {
 //  2. Post-PR rounds under long quota pauses stay paused rather than being failed.
 //  3. Five-hour 92% + weekly 100% still surfaces 100% exhaustion for interactive sessions.
 //  4. Named claude/* audit model is not launched while Claude quota is paused >30m.
-//  5. pauseStep caps sleep at quota.Fresh staleness so steps wake when readings expire.
+//  5. pauseStep sleeps until the window reset / ramp crossing without expiring
+//     active-window readings into fail-open at quota.Fresh.
 //  6. SessionWorking Claude session releases held PR on >30m quota block once audit finishes.
 //  7. wakeQuotaPausedSteps handles NULL session_id and wakes interactive 100%->95% drops.
 func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
@@ -776,10 +775,12 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		if st.state != StepWaiting || st.reason != PauseWeekMax {
 			t.Fatalf("step = %+v, want StepWaiting(week_max)", st)
 		}
-		// Must cap due_at at quota sample staleness (~6h), not sleep 54h.
-		maxWake := now.Add(6*time.Hour + 5*time.Minute).UnixMilli()
-		if st.dueAt > maxWake {
-			t.Fatalf("pauseStep due_at=%d exceeds quota.Fresh cap %d", st.dueAt, maxWake)
+		// Active-window readings do not expire into fail-open at 6h: due_at
+		// schedules for the ramp crossing (not 6h staleness), and RecordQuota
+		// wakes it immediately if a fresh lower reading arrives.
+		minWake := now.Add(6 * time.Hour).UnixMilli()
+		if st.dueAt <= minWake {
+			t.Fatalf("pauseStep due_at=%d prematurely capped at 6h staleness %d", st.dueAt, minWake)
 		}
 	})
 
@@ -1028,7 +1029,7 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if gotID != capRoundID || blk != 2 || !strings.Contains(why, "round cap") {
+		if gotID != capRoundID || blk != 2 || !strings.Contains(why, "failsafe cap") {
 			t.Fatalf("branchUnarmedBlock = (%d, %d, %q), want cap round %d with blocking=2", gotID, blk, why, capRoundID)
 		}
 	})
@@ -1067,22 +1068,37 @@ func TestQuotaGracefulAdversarialRegressions(t *testing.T) {
 		}
 	})
 
-	// RecordQuota takes either window alone, so a five-hour pause is timed
-	// from the five-hour reading, not the week's older one (c9657).
-	t.Run("a five-hour pause goes stale with its own reading", func(t *testing.T) {
-		now := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
+	// Active-window readings do not expire into fail-open at quota.Fresh, so
+	// pauseStep waits until the window reset / ramp crossing (or a fresh
+	// RecordQuota wake) rather than capping sleep at 6h.
+	t.Run("active-window pauses wait past quota.Fresh until reset", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		now := a.clockNow()
+		weekReset := now.Add(48 * time.Hour)
 		m := &AutopilotMeter{
+			WeekPercent:  ptrOf(95.0),
+			WeekEven:     ptrOf(50.0),
+			WeekResetsAt: ptrOf(weekReset),
 			QuotaSampled: ptrOf(now.Add(-5*time.Hour - 30*time.Minute)),
-			FiveSampled:  ptrOf(now.Add(-time.Minute)),
 		}
-		if got, want := quotaSampleStaleAt(m, PauseFiveHour), now.Add(5*time.Hour); !got.Equal(want) {
-			t.Fatalf("five-hour stale at %v, want %v", got, want)
+		lim := waypointAutopilotDefaults()
+		why, recheck := autopilotPaused(m, lim, now)
+		if why == "" {
+			t.Fatal("expected quota pause")
 		}
-		if got, want := quotaSampleStaleAt(m, PauseWeekMax), m.QuotaSampled.Add(quota.Fresh+time.Minute); !got.Equal(want) {
-			t.Fatalf("week stale at %v, want %v", got, want)
+		st := &stepRow{id: 1, userID: a.admin.User.ID, projectID: a.p.ID, createdAt: now.UnixMilli()}
+		stepID := a.exec2(`INSERT INTO autopilot_steps(user_id, project_id, stop_at, state, due_at, created_at, updated_at) VALUES (?,?,?,?,?,?,?)`,
+			a.admin.User.ID, a.p.ID, now.UnixMilli(), StepDue, now.UnixMilli(), now.UnixMilli(), now.UnixMilli())
+		st.id = stepID
+		if err := a.s.pauseStep(a.ctx, st, m, why, recheck); err != nil {
+			t.Fatal(err)
 		}
-		if got := quotaSampleStaleAt(&AutopilotMeter{QuotaSampled: m.QuotaSampled}, PauseFiveHour); !got.IsZero() {
-			t.Fatalf("five-hour stale at %v with no five-hour reading, want none", got)
+		var dueAt int64
+		if err := a.s.db.R.QueryRow(`SELECT due_at FROM autopilot_steps WHERE id = ?`, stepID).Scan(&dueAt); err != nil {
+			t.Fatal(err)
+		}
+		if dueAt <= now.Add(time.Hour).UnixMilli() {
+			t.Fatalf("pauseStep capped due_at at stale sample expiry (%v), want wait past quota.Fresh toward ramp/reset", msTime(dueAt))
 		}
 	})
 

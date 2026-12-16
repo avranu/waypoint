@@ -732,8 +732,8 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 		if maxGW <= 0 {
 			maxGW = pipeline.DefaultMultiModelMaxConcurrentGateway
 		}
-		if maxGW > GatewayTasksInFlight {
-			maxGW = GatewayTasksInFlight
+		if gwLim := s.gatewayTaskLimit(ctx); maxGW > gwLim {
+			maxGW = gwLim
 		}
 		return maxGW
 	}

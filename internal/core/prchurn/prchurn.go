@@ -13,13 +13,21 @@ import (
 	"unicode"
 )
 
-// Default churn detection thresholds (WP-ADR170).
+// Default churn detection thresholds (WP-ADR170, WP-2392).
 const (
 	DefaultFileChurnRounds      = 4
 	DefaultHunkChurnRounds      = 3
 	DefaultHunkHalfWindow       = 30
 	DefaultPushChurnRounds      = 10
 	DefaultHeuristicChurnRounds = 2
+	// DefaultPrePRLoopRounds is the pre-PR review round count at which early
+	// architectural diagnosis and cross-family escalation trigger (well before
+	// the 25-round emergency failsafe cap).
+	DefaultPrePRLoopRounds = 4
+	// DefaultRecurringClassRounds is the number of distinct review rounds
+	// raising the same defect class before recurring_class churn trips in
+	// pre-PR loops.
+	DefaultRecurringClassRounds = 3
 )
 
 // SignalKind identifies which deterministic churn detector tripped.
@@ -30,18 +38,26 @@ const (
 	SignalHunkChurn      SignalKind = "hunk_churn"
 	SignalPushChurn      SignalKind = "push_churn"
 	SignalHeuristicChurn SignalKind = "heuristic-churn"
+	SignalRecurringClass SignalKind = "recurring_class"
+	SignalRoundLoop      SignalKind = "round_loop"
 )
 
-// Thresholds configures Layer 1 churn detection; zero fields take defaults.
+// Thresholds configures Layer 1 churn detection; zero fields take defaults
+// (except optional pre-PR thresholds RoundLoopRounds, RecurringClassRounds,
+// and DetectTextHeuristicChurn, which stay off unless requested via
+// PrePRThresholds).
 type Thresholds struct {
-	FileChurnRounds      int
-	HunkChurnRounds      int
-	HunkHalfWindow       int
-	PushChurnRounds      int
-	HeuristicChurnRounds int
+	FileChurnRounds          int
+	HunkChurnRounds          int
+	HunkHalfWindow           int
+	PushChurnRounds          int
+	HeuristicChurnRounds     int
+	RoundLoopRounds          int
+	RecurringClassRounds     int
+	DetectTextHeuristicChurn bool
 }
 
-// DefaultThresholds returns the ADR170 defaults.
+// DefaultThresholds returns the ADR170 defaults for pull requests.
 func DefaultThresholds() Thresholds {
 	return Thresholds{
 		FileChurnRounds:      DefaultFileChurnRounds,
@@ -50,6 +66,18 @@ func DefaultThresholds() Thresholds {
 		PushChurnRounds:      DefaultPushChurnRounds,
 		HeuristicChurnRounds: DefaultHeuristicChurnRounds,
 	}
+}
+
+// PrePRThresholds returns deterministic churn thresholds for pre-PR review
+// loops (WP-2392): combines ADR170's file/hunk/regex churn with early round-4+
+// loop detection, recurring finding class detection, and text-based heuristic
+// churn detection (for pre-PR loops that have no stored PR push diffs yet).
+func PrePRThresholds() Thresholds {
+	t := DefaultThresholds()
+	t.RoundLoopRounds = DefaultPrePRLoopRounds
+	t.RecurringClassRounds = DefaultRecurringClassRounds
+	t.DetectTextHeuristicChurn = true
+	return t
 }
 
 func (t Thresholds) withDefaults() Thresholds {
@@ -98,11 +126,22 @@ type Push struct {
 	At      time.Time `json:"at,omitzero"`
 }
 
-// Input is the full deterministic input for analyzing churn on one PR.
+// Input is the full deterministic input for analyzing churn on one PR or
+// pre-PR review loop.
 type Input struct {
 	Findings   []Finding
 	Pushes     []Push
+	RoundCount int // optional explicit round count (used by pre-PR RoundLoopRounds)
 	Thresholds Thresholds
+}
+
+// RecurringClassChurn describes a defect class recurring across multiple
+// distinct review rounds.
+type RecurringClassChurn struct {
+	Class    string   `json:"class"`
+	Rounds   int      `json:"rounds"`
+	Findings int      `json:"findings"`
+	Paths    []string `json:"paths,omitempty"`
 }
 
 // Signal is one tripped churn condition.
@@ -158,16 +197,17 @@ type Diagnosis struct {
 
 // Report is the deterministic output of Analyze.
 type Report struct {
-	Tripped            bool         `json:"tripped"`
-	Reasons            []string     `json:"reasons,omitempty"`
-	Signals            []Signal     `json:"signals,omitempty"`
-	TotalFindings      int          `json:"total_findings"`
-	PushesWithFindings int          `json:"pushes_with_findings"`
-	MaxFileRounds      int          `json:"max_file_rounds"`
-	HotFiles           []FileChurn  `json:"hot_files,omitempty"`
-	HotHunks           []HunkChurn  `json:"hot_hunks,omitempty"`
-	HeuristicChurn     []RegexChurn `json:"heuristic_churn,omitempty"`
-	Thresholds         Thresholds   `json:"-"`
+	Tripped            bool                  `json:"tripped"`
+	Reasons            []string              `json:"reasons,omitempty"`
+	Signals            []Signal              `json:"signals,omitempty"`
+	TotalFindings      int                   `json:"total_findings"`
+	PushesWithFindings int                   `json:"pushes_with_findings"`
+	MaxFileRounds      int                   `json:"max_file_rounds"`
+	HotFiles           []FileChurn           `json:"hot_files,omitempty"`
+	HotHunks           []HunkChurn           `json:"hot_hunks,omitempty"`
+	HeuristicChurn     []RegexChurn          `json:"heuristic_churn,omitempty"`
+	RecurringClasses   []RecurringClassChurn `json:"recurring_classes,omitempty"`
+	Thresholds         Thresholds            `json:"-"`
 }
 
 // NormalizePath cleans a repository-relative file path for churn grouping.
@@ -369,13 +409,20 @@ func Analyze(in Input) Report {
 	}
 	rep.PushesWithFindings = len(prRounds)
 
-	// 2. Heuristic / regex churn across consecutive review-fix commits.
+	// 2. Heuristic / regex churn across consecutive review-fix commits (plus
+	// text-based regex/heuristic churn across rounds in pre-PR loops when enabled).
 	regexChurn := detectHeuristicChurn(pushes, findings, th)
-	rep.HeuristicChurn = regexChurn
 	regexByFile := map[string][]RegexChurn{}
 	for _, rc := range regexChurn {
 		regexByFile[rc.Path] = append(regexByFile[rc.Path], rc)
 	}
+	if th.DetectTextHeuristicChurn {
+		for _, rc := range detectTextHeuristicChurn(findings, regexByFile, th) {
+			regexChurn = append(regexChurn, rc)
+			regexByFile[rc.Path] = append(regexByFile[rc.Path], rc)
+		}
+	}
+	rep.HeuristicChurn = regexChurn
 
 	// 3. Per-file & per-hunk/symbol churn.
 	filePaths := make([]string, 0, len(byFile)+len(regexByFile))
@@ -439,6 +486,33 @@ func Analyze(in Input) Report {
 		detail := fmt.Sprintf("%d pushes with new findings (%d total findings)", rep.PushesWithFindings, rep.TotalFindings)
 		rep.Signals = append(rep.Signals, Signal{Kind: SignalPushChurn, Detail: detail})
 		rep.Reasons = append(rep.Reasons, fmt.Sprintf("push churn: %s", detail))
+	}
+
+	if th.RecurringClassRounds > 0 {
+		if classes := detectRecurringClasses(findings, th); len(classes) > 0 {
+			rep.RecurringClasses = classes
+			for _, rc := range classes {
+				detail := fmt.Sprintf("%s findings recurred across %d review rounds (%d findings)", rc.Class, rc.Rounds, rc.Findings)
+				if len(rc.Paths) > 0 {
+					shown := rc.Paths
+					if len(shown) > 3 {
+						shown = shown[:3]
+					}
+					detail += " in " + strings.Join(shown, ", ")
+				}
+				rep.Signals = append(rep.Signals, Signal{Kind: SignalRecurringClass, Detail: detail})
+				rep.Reasons = append(rep.Reasons, fmt.Sprintf("recurring class: %s", detail))
+			}
+		}
+	}
+
+	if th.RoundLoopRounds > 0 {
+		rounds := max(rep.PushesWithFindings, in.RoundCount)
+		if rounds >= th.RoundLoopRounds {
+			detail := fmt.Sprintf("review loop reached round %d (%d findings across %d rounds with findings)", rounds, rep.TotalFindings, rep.PushesWithFindings)
+			rep.Signals = append(rep.Signals, Signal{Kind: SignalRoundLoop, Detail: detail})
+			rep.Reasons = append(rep.Reasons, fmt.Sprintf("long review loop: %s", detail))
+		}
 	}
 
 	// Sort hot files hottest first: heuristic-churn first, then rounds, then findings, then path.
@@ -701,4 +775,204 @@ func hunkLocation(h HunkChurn) string {
 	default:
 		return h.Path
 	}
+}
+
+// findingClassSpecs defines deterministic architectural defect classes used by
+// detectRecurringClasses in pre-PR loops (zero LLM calls). Each finding is
+// matched against whole-word / phrase cues in its title only: the title names
+// the defect, while a body quotes code and mentions rollbacks, transactions or
+// concurrent callers of whatever it is about. Cues are defects ("data race",
+// "missing rollback"), never a subject alone ("concurrent", "rollback").
+// A trailing '*' marks a word-prefix cue (matches inflections/plurals like
+// "regex*" -> "regex", "regexes", "regexp"; "deadlock*" -> "deadlock",
+// "deadlocks") while still enforcing a word boundary on the left so substrings
+// inside unrelated words never match.
+var findingClassSpecs = []struct {
+	name string
+	cues []string
+}{
+	{
+		name: "regex/heuristic parsing",
+		cues: []string{"regexp*", "regex*", "lazyre*", "heuristic*", "brittle pattern*", "pattern matching bug*"},
+	},
+	{
+		name: "concurrency/locking",
+		cues: []string{"race condition*", "data race*", "deadlock*", "mutex*", "toctou", "racy", "lock ordering", "lock contention",
+			"concurrency bug*", "concurrency issue*", "concurrent map*", "concurrent write*", "concurrent modif*", "concurrent mutat*", "concurrently mutat*", "concurrently modif*", "concurrently writ*", "unsynchronized", "unsynchronised"},
+	},
+	{
+		name: "transaction/sql isolation",
+		cues: []string{"transaction boundary*", "transaction leak*", "nested transaction*", "sqlite lock*", "sqlite busy*", "stale read*", "write closure*", "foreign key violation*", "foreign keys broken", "broken foreign key*", "unique constraint violation*", "check constraint violation*", "partial write*",
+			"missing rollback*", "rollback missing", "no rollback", "not rolled back", "never rolled back", "without rollback*"},
+	},
+	{
+		name: "auth/access boundary",
+		cues: []string{"permission bypass*", "missing permission*", "permission check*", "missing authorization", "authorization bypass*", "authorization check*", "unauthorized access*", "auth bypass*", "privilege escalation*", "access check*", "cross-tenant*", "tenant isolation*", "acl"},
+	},
+	{
+		name: "state-transition/idempotency",
+		cues: []string{"idempoten*", "re-entrant", "reentrant", "state transition*", "state machine*", "stale state*", "retry loop*", "infinite loop*", "duplicate row*", "duplicate insert*", "duplicate key*", "duplicate record*"},
+	},
+	{
+		name: "error-handling/nil-safety",
+		cues: []string{"nil pointer*", "nil deref*", "nil-deref*", "swallowed error*", "swallows error*", "unchecked error*", "silent failure*", "fail open", "fail-open", "nil panic*", "panic on nil*", "unrecovered panic*"},
+	},
+}
+
+func classifyFindingClasses(f Finding) []string {
+	text := strings.ToLower(CleanText(f.Title))
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	var out []string
+	for _, spec := range findingClassSpecs {
+		for _, cue := range spec.cues {
+			if hasWordCue(text, cue) {
+				out = append(out, spec.name)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// hasWordCue matches cue in lowercased text on non-alphanumeric word
+// boundaries. A trailing '*' allows inflected/plural word suffixes (e.g.
+// "idempoten*" matches "idempotent"/"idempotency", "regex*" matches "regex"/
+// "regexes"/"regexp") while keeping left-boundary protection so substrings
+// inside unrelated words ("acl" in "oracle", "tenant" in "lieutenant") never
+// match.
+func hasWordCue(text, cue string) bool {
+	prefixMatch := strings.HasSuffix(cue, "*")
+	if prefixMatch {
+		cue = strings.TrimSuffix(cue, "*")
+	}
+	if cue == "" {
+		return false
+	}
+	for off := 0; off < len(text); {
+		idx := strings.Index(text[off:], cue)
+		if idx < 0 {
+			return false
+		}
+		start := off + idx
+		end := start + len(cue)
+		leftOK := start == 0 || !isWordByte(text[start-1])
+		rightOK := prefixMatch || end == len(text) || !isWordByte(text[end])
+		if leftOK && rightOK {
+			return true
+		}
+		off = start + 1
+	}
+	return false
+}
+
+func isWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func detectRecurringClasses(findings []Finding, th Thresholds) []RecurringClassChurn {
+	type agg struct {
+		rounds map[string]bool
+		paths  map[string]bool
+		count  int
+	}
+	byClass := map[string]*agg{}
+	for _, f := range findings {
+		if f.RoundKey == "" {
+			continue
+		}
+		for _, cls := range classifyFindingClasses(f) {
+			a := byClass[cls]
+			if a == nil {
+				a = &agg{rounds: map[string]bool{}, paths: map[string]bool{}}
+				byClass[cls] = a
+			}
+			a.rounds[f.RoundKey] = true
+			a.count++
+			if f.Path != "" {
+				a.paths[f.Path] = true
+			}
+		}
+	}
+	var out []RecurringClassChurn
+	for cls, a := range byClass {
+		if len(a.rounds) < th.RecurringClassRounds {
+			continue
+		}
+		paths := make([]string, 0, len(a.paths))
+		for p := range a.paths {
+			paths = append(paths, p)
+		}
+		slices.Sort(paths)
+		out = append(out, RecurringClassChurn{
+			Class:    cls,
+			Rounds:   len(a.rounds),
+			Findings: a.count,
+			Paths:    paths,
+		})
+	}
+	slices.SortStableFunc(out, func(a, b RecurringClassChurn) int {
+		if c := stdcmp.Compare(b.Rounds, a.Rounds); c != 0 {
+			return c
+		}
+		if c := stdcmp.Compare(b.Findings, a.Findings); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Class, b.Class)
+	})
+	return out
+}
+
+// detectTextHeuristicChurn catches regex/heuristic whack-a-mole on a single
+// file across >= th.HeuristicChurnRounds distinct rounds even when commit diffs
+// are not yet persisted (e.g., pre-PR branch review loops). Files already
+// flagged by diff-based regex churn are skipped to avoid duplicate signals.
+// Only a finding whose title names the regex or heuristic counts: co-occurring
+// body words ("regex" here, "parses" there) say nothing about what is wrong.
+func detectTextHeuristicChurn(findings []Finding, already map[string][]RegexChurn, th Thresholds) []RegexChurn {
+	cues := []string{"regex*", "heuristic*", "lazyre*", "re.compile"}
+	type fileHit struct {
+		rounds   map[string]bool
+		lastLine int
+	}
+	byFile := map[string]*fileHit{}
+	for _, f := range findings {
+		if f.Path == "" || f.RoundKey == "" || len(already[f.Path]) > 0 {
+			continue
+		}
+		title := strings.ToLower(CleanText(f.Title))
+		if !slices.ContainsFunc(cues, func(cue string) bool { return hasWordCue(title, cue) }) {
+			continue
+		}
+		h := byFile[f.Path]
+		if h == nil {
+			h = &fileHit{rounds: map[string]bool{}}
+			byFile[f.Path] = h
+		}
+		h.rounds[f.RoundKey] = true
+		if f.Line > 0 {
+			h.lastLine = f.Line
+		}
+	}
+	var out []RegexChurn
+	for p, h := range byFile {
+		if len(h.rounds) < th.HeuristicChurnRounds {
+			continue
+		}
+		out = append(out, RegexChurn{
+			Path:     p,
+			Identity: "regex/heuristic",
+			Kind:     "finding-history",
+			Rounds:   len(h.rounds),
+			LastLine: h.lastLine,
+		})
+	}
+	slices.SortStableFunc(out, func(a, b RegexChurn) int {
+		if c := stdcmp.Compare(b.Rounds, a.Rounds); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Path, b.Path)
+	})
+	return out
 }

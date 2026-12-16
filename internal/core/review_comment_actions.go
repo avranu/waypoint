@@ -205,16 +205,20 @@ func (s *Service) ResolveReviewComments(ctx context.Context, actor *Actor, in Re
 		}
 	}
 	by := rcByActor(actor)
+	var refused error
 	for _, rc := range list {
 		pr := prs[rc.prID]
 		if rc.Kind == "finding" && in.Note == "" {
 			return nil, invalid("%s is one of the review's findings: say why with a note", rc.Ref)
 		}
-		if err := s.markComment(ctx, pr, rc, VerdictResolved, in.Note, "", by, s.roundOf(ctx, pr.ID)); err != nil {
+		if err := s.markComment(ctx, pr, rc, VerdictResolved, in.Note, "", by, s.roundOf(ctx, pr.ID)); keepReopened(&refused, err) {
 			return nil, err
 		}
 	}
 	s.afterCommentChange(ctx, prs)
+	if refused != nil {
+		return nil, refused
+	}
 	return list, nil
 }
 
@@ -227,52 +231,117 @@ func (s *Service) UnresolveReviewComments(ctx context.Context, actor *Actor, ids
 	}
 	by := rcByActor(actor)
 	for _, rc := range list {
-		pr := prs[rc.prID]
-		if rc.Resolved && rc.Kind == "inline" && rc.threadID != "" {
-			if th, ok := s.Forges.(ForgeThreads); ok {
-				f, err := s.forgeByID(ctx, pr.ForgeID)
-				if err != nil {
-					return nil, err
-				}
-				err = th.UnresolveThread(ctx, botForge(f), pr.Repo, &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA}, ReviewThread{ID: rc.threadID, Path: rc.Path, Line: rc.Line})
-				if err != nil {
-					return nil, invalid("%s's thread is resolved on the forge and it can't be reopened from here (%v): reopen it there", rc.Ref, err)
-				}
-			}
-		}
-		if rc.Verdict == VerdictNew && !rc.Resolved {
-			continue
-		}
-		err := s.write(ctx, SystemActor(), func(t *tx) error {
-			if err := s.recordVerdict(ctx, t, rc.id, pr.ID, VerdictNew, "", "", "", by, s.roundOf(ctx, pr.ID), "reopened"); err != nil {
-				return err
-			}
-			if _, err := t.ExecContext(ctx, `UPDATE review_comments SET resolved = 0 WHERE id = ?`, rc.id); err != nil {
-				return err
-			}
-			if rc.FindingID != 0 && (rc.findingState == FindingResolved || rc.findingState == FindingDismissed) {
-				fb := findingBy(by)
-				if fb.kind == "babysitter" {
-					fb.kind = "system"
-				}
-				if _, err := s.setFindingState(ctx, t, rc.FindingID, FindingOpen, fb, pr.HeadSHA, "reopened"); err != nil {
-					return err
-				}
-			}
-			rc.Verdict, rc.Resolved = VerdictNew, false
-			projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo)
-			if err != nil {
-				return err
-			}
-			t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, New: "reopened", Data: map[string]any{"pr_id": pr.ID, "comment": rc.Ref}})
-			return nil
-		})
-		if err != nil {
+		if err := s.unresolveReviewComment(ctx, rc, prs[rc.prID], by); err != nil {
 			return nil, err
 		}
 	}
 	s.afterCommentChange(ctx, prs)
 	return list, nil
+}
+
+// unresolveReviewComment reopens one comment: its forge thread, then (under
+// lockThreads, like a finding's reopen in decideFinding) its verdict and its
+// finding. A finding reopened with it must not keep a resolved thread on the
+// forge, or the next check would close it again (reopenFindingThread).
+func (s *Service) unresolveReviewComment(ctx context.Context, rc *PRReviewComment, pr *PullRequest, by rcBy) error {
+	defer s.lockThreads(pr.ID)()
+	// Read again under the lock: a verdict that held it until now settled the
+	// comment or its finding after rc was loaded.
+	cur, err := s.reviewComment(ctx, s.db.R, rc.id)
+	if err != nil {
+		return err
+	}
+	*rc = *cur
+	reopened := false
+	if rc.Resolved && rc.Kind == "inline" && rc.threadID != "" {
+		if th, ok := s.Forges.(ForgeThreads); ok {
+			f, err := s.forgeByID(ctx, pr.ForgeID)
+			if err != nil {
+				return err
+			}
+			err = th.UnresolveThread(ctx, botForge(f), pr.Repo, &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA}, ReviewThread{ID: rc.threadID, Path: rc.Path, Line: rc.Line})
+			if err != nil {
+				return invalid("%s's thread is resolved on the forge and it can't be reopened from here (%v): reopen it there", rc.Ref, err)
+			}
+			reopened = true
+		}
+	}
+	if rc.Verdict == VerdictNew && !rc.Resolved {
+		return nil
+	}
+	reopenFinding := rc.FindingID != 0 && (rc.findingState == FindingResolved || rc.findingState == FindingDismissed)
+	if reopenFinding {
+		fnd, err := s.findingByID(ctx, s.db.R, rc.FindingID)
+		if err != nil {
+			return err
+		}
+		if !reopened || fnd.threadID != rc.threadID {
+			if err := s.reopenFindingThread(ctx, pr, fnd); err != nil {
+				return err
+			}
+		}
+	}
+	return s.write(ctx, SystemActor(), func(t *tx) error {
+		if err := s.recordVerdict(ctx, t, rc.id, pr.ID, VerdictNew, "", "", "", by, s.roundOf(ctx, pr.ID), "reopened"); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE review_comments SET resolved = 0 WHERE id = ?`, rc.id); err != nil {
+			return err
+		}
+		if reopenFinding {
+			fb := findingBy(by)
+			if fb.kind == "babysitter" {
+				fb.kind = "system"
+			}
+			if _, err := s.setFindingState(ctx, t, rc.FindingID, FindingOpen, fb, pr.HeadSHA, "reopened"); err != nil {
+				return err
+			}
+			if err := s.reopenFindingComments(ctx, t, pr.ID, rc.FindingID, by, s.roundOf(ctx, pr.ID)); err != nil {
+				return err
+			}
+		}
+		rc.Verdict, rc.Resolved = VerdictNew, false
+		projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo)
+		if err != nil {
+			return err
+		}
+		t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, New: "reopened", Data: map[string]any{"pr_id": pr.ID, "comment": rc.Ref}})
+		return nil
+	})
+}
+
+// reopenFindingComments has the comments of a finding just reopened owed
+// again, as `wp pr unresolve` does: a verdict that settled one was about the
+// finding as it was, and would keep it off the list of what is left to do
+// while the finding blocks the gate (WP-2379).
+func (s *Service) reopenFindingComments(ctx context.Context, t *tx, prID, findingID int64, by rcBy, round int) error {
+	rows, err := t.QueryContext(ctx, `SELECT id, verdict FROM review_comments WHERE finding_id = ? AND gone_at IS NULL`, findingID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		var verdict string
+		if err := rows.Scan(&id, &verdict); err != nil {
+			return err
+		}
+		if slices.Contains(settlingVerdicts, verdict) {
+			ids = append(ids, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	rows.Close()
+	for _, id := range ids {
+		if err := s.recordVerdict(ctx, t, id, prID, VerdictNew, "", "", "", by, round, "its finding was reopened"); err != nil {
+			return err
+		}
+	}
+	_, err = t.ExecContext(ctx, `UPDATE review_comments SET resolved = 0 WHERE finding_id = ? AND resolved = 1`, findingID)
+	return err
 }
 
 // afterCommentChange has the review gate and the babysit see what changed.

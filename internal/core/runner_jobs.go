@@ -517,8 +517,10 @@ type RunnerJobInfo struct {
 	needs    jobNeeds
 }
 
+const jobLogSizeExpr = `max(j.log_size, coalesce((SELECT offset + length(CAST(text AS BLOB)) FROM runner_job_log_chunks WHERE job_id = j.id ORDER BY offset DESC LIMIT 1), 0))`
+
 const jobCols = `j.id, j.kind, j.title, j.state, j.owner_id, j.created_by, cu.username, cu.display_name, j.runner_id, j.runner_name, j.target_runner_id, j.label, j.timeout, j.attempts,
-	j.cancel_requested, j.exit_code, j.error, j.log_size, j.source, j.source_id, j.created_at, j.started_at, j.finished_at, j.dir, j.cli, ` + jobFeatureColJ
+	j.cancel_requested, j.exit_code, j.error, ` + jobLogSizeExpr + `, j.source, j.source_id, j.created_at, j.started_at, j.finished_at, j.dir, j.cli, ` + jobFeatureColJ
 
 type jobScanner interface{ Scan(...any) error }
 
@@ -792,8 +794,8 @@ func (s *Service) GetRunnerJob(ctx context.Context, actor *Actor, id, logFrom in
 		j.Result = json.RawMessage(result.String)
 	}
 	if logFrom >= 0 && j.LogSize > logFrom {
-		var text string
-		if err := s.db.R.QueryRowContext(ctx, `SELECT CAST(substr(CAST(text AS BLOB), ?) AS TEXT) FROM runner_job_logs WHERE job_id = ?`, logFrom+1, id).Scan(&text); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		text, err := s.readRunnerJobLog(ctx, id, logFrom)
+		if err != nil {
 			return nil, err
 		}
 		j.Log, j.LogFrom, j.LogEnd = &text, logFrom, logFrom+int64(len(text))
@@ -901,9 +903,108 @@ func (s *Service) ListRunnerJobs(ctx context.Context, actor *Actor, f RunnerJobF
 // (WP-2227).
 var ErrRunnerJobNotFound = kernel.NotFound("job")
 
+// readRunnerJobLog reads a job's output starting at byte offset logFrom,
+// seamlessly combining any legacy runner_job_logs prefix with append-only
+// runner_job_log_chunks rows.
+func (s *Service) readRunnerJobLog(ctx context.Context, id, logFrom int64) (string, error) {
+	if logFrom < 0 {
+		logFrom = 0
+	}
+	var b strings.Builder
+	var legacy string
+	err := s.db.R.QueryRowContext(ctx, `SELECT CAST(substr(CAST(text AS BLOB), ?) AS TEXT) FROM runner_job_logs WHERE job_id = ? AND length(CAST(text AS BLOB)) > ?`,
+		logFrom+1, id, logFrom).Scan(&legacy)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	b.WriteString(legacy)
+
+	rows, err := s.db.R.QueryContext(ctx, `SELECT offset, text FROM runner_job_log_chunks
+		WHERE job_id = ?
+		  AND offset >= coalesce((SELECT offset FROM runner_job_log_chunks WHERE job_id = ? AND offset <= ? ORDER BY offset DESC LIMIT 1), ?)
+		ORDER BY offset`, id, id, logFrom, logFrom)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var off int64
+		var chunk string
+		if err := rows.Scan(&off, &chunk); err != nil {
+			return "", err
+		}
+		if off+int64(len(chunk)) <= logFrom {
+			continue
+		}
+		if off < logFrom {
+			chunk = chunk[logFrom-off:]
+		}
+		b.WriteString(chunk)
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	return b.String(), nil
+}
+
+// readRunnerJobLogTail reads at most the last maxBytes bytes of a job's output
+// from runner_job_log_chunks (and any legacy runner_job_logs prefix if needed).
+func (s *Service) readRunnerJobLogTail(ctx context.Context, id, maxBytes int64) (string, error) {
+	if maxBytes <= 0 {
+		return "", nil
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT text FROM runner_job_log_chunks WHERE job_id = ? ORDER BY offset DESC`, id)
+	if err != nil {
+		return "", err
+	}
+	var rev []string
+	var have int64
+	for rows.Next() {
+		var chunk string
+		if err := rows.Scan(&chunk); err != nil {
+			_ = rows.Close()
+			return "", err
+		}
+		if chunk == "" {
+			continue
+		}
+		rev = append(rev, chunk)
+		have += int64(len(chunk))
+		if have >= maxBytes {
+			break
+		}
+	}
+	rerr := rows.Err()
+	_ = rows.Close()
+	if rerr != nil {
+		return "", rerr
+	}
+	if have < maxBytes {
+		need := maxBytes - have
+		var legacy string
+		err := s.db.R.QueryRowContext(ctx, `SELECT CAST(substr(CAST(text AS BLOB), ?) AS TEXT) FROM runner_job_logs WHERE job_id = ? AND text != ''`,
+			-need, id).Scan(&legacy)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+		if legacy != "" {
+			rev = append(rev, legacy)
+		}
+	}
+	if len(rev) == 0 {
+		return "", nil
+	}
+	slices.Reverse(rev)
+	out := strings.Join(rev, "")
+	if int64(len(out)) > maxBytes {
+		out = out[int64(len(out))-maxBytes:]
+	}
+	return out, nil
+}
+
 // runnerJobFor loads a job a runner reports on, which must be the caller's.
 func (s *Service) runnerJobFor(ctx context.Context, q queryer, actor *Actor, id int64) (owner int64, state string, size int64, cancel bool, kind string, err error) {
-	err = q.QueryRowContext(ctx, `SELECT owner_id, state, log_size, cancel_requested, kind FROM runner_jobs WHERE id = ?`, id).Scan(&owner, &state, &size, &cancel, &kind)
+	err = q.QueryRowContext(ctx, `SELECT j.owner_id, j.state, `+jobLogSizeExpr+`, j.cancel_requested, j.kind FROM runner_jobs j WHERE j.id = ?`, id).Scan(&owner, &state, &size, &cancel, &kind)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && owner != actor.User.ID) {
 		return 0, "", 0, false, "", ErrRunnerJobNotFound
 	}
@@ -965,13 +1066,10 @@ func (s *Service) AppendRunnerLog(ctx context.Context, actor *Actor, id, offset 
 		if text == "" {
 			return nil
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE runner_job_logs SET text = text || ? WHERE job_id = ?`, text, id); err != nil {
+		if _, err := t.ExecContext(ctx, `INSERT INTO runner_job_log_chunks(job_id, offset, text) VALUES (?, ?, ?)`, id, size, text); err != nil {
 			return err
 		}
 		ack.Size = size + int64(len(text))
-		if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET log_size = ? WHERE id = ?`, ack.Size, id); err != nil {
-			return err
-		}
 		emit = true
 		return nil
 	})
@@ -1042,6 +1140,7 @@ func (s *Service) FinishRunnerJob(ctx context.Context, actor *Actor, id int64, i
 	}
 	state := in.State
 	savedHelpers := false
+	finishedAudit := false
 	err := s.write(ctx, actor, func(t *tx) error {
 		_, cur, _, cancel, kind, err := s.runnerJobFor(ctx, t, actor, id)
 		if err != nil {
@@ -1090,9 +1189,13 @@ func (s *Service) FinishRunnerJob(ctx context.Context, actor *Actor, id int64, i
 			_ = t.QueryRowContext(ctx, `SELECT error FROM runner_jobs WHERE id = ?`, id).Scan(&why)
 			msg = cmp(why, msg)
 		}
-		return t.finishRunnerJob(ctx, id, state, in.ExitCode, in.Result, msg)
+		if err := t.finishRunnerJob(ctx, id, state, in.ExitCode, in.Result, msg); err != nil {
+			return err
+		}
+		finishedAudit = kind == JobAudit
+		return nil
 	})
-	if err == nil && savedHelpers {
+	if err == nil && (savedHelpers || finishedAudit) {
 		s.kickRunners()
 	}
 	return state, err
@@ -1100,6 +1203,13 @@ func (s *Service) FinishRunnerJob(ctx context.Context, actor *Actor, id int64, i
 
 // finishRunnerJob ends a queued or running job and announces it.
 func (t *tx) finishRunnerJob(ctx context.Context, id int64, state string, exit *int, result json.RawMessage, msg string) error {
+	_, err := t.endRunnerJob(ctx, id, state, exit, result, msg)
+	return err
+}
+
+// endRunnerJob is finishRunnerJob, and reports whether it ended the job: not
+// when the job had already left queued and running.
+func (t *tx) endRunnerJob(ctx context.Context, id int64, state string, exit *int, result json.RawMessage, msg string) (bool, error) {
 	var res any
 	if len(result) > 0 {
 		res = string(result)
@@ -1107,21 +1217,22 @@ func (t *tx) finishRunnerJob(ctx context.Context, id int64, state string, exit *
 	var owner, sid, size int64
 	var kind, source string
 	var runner sql.NullInt64
-	err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET state = ?, exit_code = ?, result = ?, error = ?, finished_at = ?, cancel_requested = 0
+	err := t.QueryRowContext(ctx, `UPDATE runner_jobs SET state = ?, exit_code = ?, result = ?, error = ?, finished_at = ?, cancel_requested = 0,
+		log_size = max(log_size, coalesce((SELECT offset + length(CAST(text AS BLOB)) FROM runner_job_log_chunks WHERE job_id = runner_jobs.id ORDER BY offset DESC LIMIT 1), 0))
 		WHERE id = ? AND state IN ('queued','running') RETURNING owner_id, kind, source, source_id, runner_id, log_size`,
 		state, exit, res, msg, t.s.nowMS(), id).Scan(&owner, &kind, &source, &sid, &runner, &size)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := t.dropJobTokens(ctx, id); err != nil {
-		return err
+		return false, err
 	}
 	if source == sandboxDrillSource && sid != 0 {
 		if err := t.finishSandboxDrill(ctx, sid, state, result, msg); err != nil {
-			return err
+			return false, err
 		}
 	}
 	data := map[string]any{"job": id, "kind": kind, "state": state, "source": source, "source_id": sid}
@@ -1137,7 +1248,8 @@ func (t *tx) finishRunnerJob(ctx context.Context, id int64, state string, exit *
 	t.s.runners.mu.Lock()
 	delete(t.s.runners.lastEmit, id)
 	t.s.runners.mu.Unlock()
-	return nil
+	t.s.gwHealth.clearJob(id)
+	return true, nil
 }
 
 // CancelRunnerJob stops a job: a waiting one is cancelled at once; a running

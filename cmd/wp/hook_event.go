@@ -640,6 +640,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		if !isClaude && in.Model != "" {
 			ev.Model = in.Model
 		}
+		ev.AgentID, ev.AgentType = in.AgentID, in.AgentType
+		ev.ReadOnly = os.Getenv(runnerReadOnlyEnv) != "" || os.Getenv(runnerReadJobEnv) != ""
+		ev.SpawnedBy = strings.TrimSpace(os.Getenv("WAYPOINT_FOLLOWUP"))
 		prompt := in.Prompt
 		p := strings.TrimSpace(prompt)
 		if noPrompts {
@@ -672,7 +675,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		ev.Prompt, _, _ = redactTextCounted(ev.Prompt, []string{c.token()})
 		if noPrompts && ev.Prompt == "" && p != "" {
 			ev.PromptWithheld = true
-			ev.NonHumanPrompt = core.IsDelegatedPrompt(p)
+			ev.NonHumanPrompt = core.IsNonHumanPrompt(p)
 		}
 		ev.Title = in.SessionTitle
 	case "PostCompact":

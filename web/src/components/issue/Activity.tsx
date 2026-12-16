@@ -16,7 +16,7 @@ import { MenuList, Popover, usePopover } from '@/components/ui/popover'
 import { Confirm } from '@/components/ui/dialog'
 import { toastError } from '@/components/ui/toast'
 import { agentLabel, whoLabel } from '@/lib/agents'
-import { WrittenBy } from '@/components/Provenance'
+import { HumanPromptNote, WrittenBy } from '@/components/Provenance'
 import { MarkdownEditor } from './Description'
 import { MarkdownField } from '@/components/editor/MarkdownField'
 import type { Comment, IssueDetail, TextRef, WEvent } from '@/lib/types'
@@ -291,6 +291,7 @@ function CommentItem({
               batchedRefs={batchedRefs}
             />
             <CommentFiles comment={c} />
+            <HumanPromptNote prompt={c.human_prompt} compact className="mt-1.5" />
           </div>
         )}
       </div>

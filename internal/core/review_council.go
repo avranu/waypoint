@@ -279,6 +279,22 @@ func (s *Service) councilPrimarySettings(ctx context.Context, st *stepRow, revie
 	return "", nil, noFeedback
 }
 
+// councilRunsForRound reports whether a multi-model council should run for a
+// review round at stakes tier and 1-based roundIdx. Beyond normal
+// MultiModelConfig.ShouldRunMultiModel, an escalated pre-PR loop (WP-2392)
+// triggers periodic cross-family council checkpoints (its first escalated
+// round, then rounds 4, 8, 12, ... of the loop) when multi-model is enabled
+// for this stakes tier, avoiding runaway multi-family spend on every single
+// intermediate round. roundIdx counts the run's rounds; the checkpoints go by
+// the loop's own (councilCheckpoint), which differs once a run has had
+// another loop before this one.
+func councilRunsForRound(mm pipeline.MultiModelConfig, tier string, roundIdx int, b *beforePR) bool {
+	if mm.ShouldRunMultiModel(tier, roundIdx) {
+		return true
+	}
+	return b != nil && mm.ShouldRunMultiModel(tier, 1) && b.LoopEscalation.councilCheckpoint(roundIdx)
+}
+
 // ensureCouncilSiblings launches missing multi-model council sibling audits for
 // a review round, relaunches any previously deferred siblings once gateway
 // slots open up, and performs one floor-bar retry for an elevated- or
@@ -322,7 +338,7 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 		return nil
 	}
 	roundIdx := s.roundIndexInRun(ctx, review)
-	if !mm.ShouldRunMultiModel(tier, roundIdx) {
+	if !councilRunsForRound(mm, tier, roundIdx, b) {
 		return nil
 	}
 
@@ -351,8 +367,8 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 	if maxGW <= 0 {
 		maxGW = pipeline.DefaultMultiModelMaxConcurrentGateway
 	}
-	if maxGW > GatewayTasksInFlight {
-		maxGW = GatewayTasksInFlight
+	if gwLim := s.gatewayTaskLimit(ctx); maxGW > gwLim {
+		maxGW = gwLim
 	}
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
 
@@ -495,7 +511,7 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 		return nil
 	}
 	tier, err := s.roundRisk(ctx, review.id)
-	if err != nil || !mm.ShouldRunMultiModel(tier, s.roundIndexInRun(ctx, review)) {
+	if err != nil || !councilRunsForRound(mm, tier, s.roundIndexInRun(ctx, review), b) {
 		return nil
 	}
 	primaryFamily := primary.targetFamily
@@ -510,8 +526,8 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 	if maxGW <= 0 {
 		maxGW = pipeline.DefaultMultiModelMaxConcurrentGateway
 	}
-	if maxGW > GatewayTasksInFlight {
-		maxGW = GatewayTasksInFlight
+	if gwLim := s.gatewayTaskLimit(ctx); maxGW > gwLim {
+		maxGW = gwLim
 	}
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
 	gate := s.claudeGateFor(ctx, st)

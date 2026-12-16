@@ -256,7 +256,7 @@ func scanWhere(files []usageFile, from, to time.Time, prices []burnPrice) *whSca
 	// copy of history is usually credited to the session that wrote it.
 	mod := map[string]time.Time{}
 	for _, f := range files {
-		if fi, err := os.Lstat(f.Path); err == nil {
+		if fi, _, _, err := lstatTranscript(f.Path); err == nil {
 			mod[f.Path] = fi.ModTime()
 		}
 	}
@@ -526,7 +526,7 @@ func (sc *whScan) whBlockClasses(name string, input json.RawMessage, cwd string)
 }
 
 func (sc *whScan) readFile(f usageFile, prices []burnPrice) error {
-	fh, err := openRegularTranscript(f.Path)
+	fh, err := openTranscriptFile(f.Path)
 	if err != nil {
 		return err
 	}
@@ -554,7 +554,7 @@ func (sc *whScan) readFile(f usageFile, prices []burnPrice) error {
 	n := 0       // the line being read
 	var at int64 // the last time a record gave
 	toolNames := map[string]string{}
-	br := bufio.NewReaderSize(fh, 1<<20)
+	br := bufio.NewReaderSize(fh.Reader(), transcriptReadBuf)
 	var long []byte
 	for {
 		line, rerr := br.ReadSlice('\n')

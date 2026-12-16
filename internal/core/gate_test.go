@@ -22,6 +22,7 @@ type shipForge struct {
 	replies       []string
 	resolved      []string
 	noResolv      bool
+	unresolveErr  error // UnresolveThread fails with this when set
 	statuses      map[string][]CommitStatusPost
 	stamps        map[string][]int64
 	seq           int64
@@ -173,6 +174,9 @@ func (g *shipForge) UnresolveThread(ctx context.Context, f *Forge, repo string, 
 	defer g.sm.Unlock()
 	if g.noResolv {
 		return ErrUnsupported
+	}
+	if g.unresolveErr != nil {
+		return g.unresolveErr
 	}
 	for i := range g.threads {
 		if g.threads[i].ID == th.ID {

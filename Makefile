@@ -34,7 +34,29 @@ WPLINTPKGS := ./cmd/... ./internal/...
 GOTOOLS = PATH="$$(go env GOPATH)/bin:$$PATH"
 WEBDEPS = { [ -x node_modules/.bin/tsc ] || npm ci --no-audit --no-fund; }
 
+# Under a tests slot (SLOT or WAYPOINT_SLOTS_HELD), bound golangci-lint to
+# --concurrency=2 (matching the 2-core slot quota) and Go's soft GOMEMLIMIT=2GiB
+# target (not a hard RSS cap; measured 2026-12-15 on a 1-line ./internal/core
+# edit with golangci-lint v2.16.0: unbounded 4.44 GB avg / 5.64 GB Max RSS /
+# 1.52M major page faults vs GOMEMLIMIT=2GiB 1.81 GB avg / 3.10 GB Max RSS /
+# 30 major faults; WP-2423). Unslotted callers (e.g. GitHub CI) run unthrottled.
+# --allow-parallel-runners avoids lock failures across concurrent worktrees (WP-2117).
+# The 2 is a fixed default for the default 200% slot quota; it does not follow
+# WAYPOINT_SLOT_CPU, so set GOLANGCI_CONCURRENCY to match when that is changed.
+# An exported GOMEMLIMIT wins over GOLANGCI_MEMLIMIT (empty disables it).
 SLOT ?= $(shell echo ",$$WAYPOINT_SLOTS_HELD" | grep -q ",tests=" || { wp slot -h >/dev/null 2>&1 && echo wp slot run tests --; })
+SLOTTED := $(or $(SLOT),$(WAYPOINT_SLOTS_HELD))
+GOLANGCI_CONCURRENCY ?= $(if $(SLOTTED),2,)
+GOLANGCI_MEMLIMIT ?= $(if $(SLOTTED),2GiB,)
+# These two narrow what golint checks, so only a make command line (as
+# .waypoint/test passes them) sets them; a stale value exported in a shell or
+# CI environment must not skip vet or scope the lint unnoticed.
+# GOLANGCI_FLAGS=--new-from-rev=BASE reports only issues on changed lines:
+# findings a change causes on lines it left alone (an unused helper after its
+# last caller is removed) show up in CI's full lint, not in wp test.
+GOLANGCI_FLAGS :=
+GOLINT_SKIP_VET :=
+GOLANGCI_RUN = $(GOTOOLS) $(if $(GOLANGCI_MEMLIMIT),GOMEMLIMIT="$${GOMEMLIMIT-$(GOLANGCI_MEMLIMIT)}") $(SLOT) golangci-lint run --allow-parallel-runners $(if $(GOLANGCI_CONCURRENCY),--concurrency=$(GOLANGCI_CONCURRENCY)) $(GOLANGCI_FLAGS)
 
 TESTSUM ?= $(if $(SLOT),$(shell wp testsum -h >/dev/null 2>&1 && echo wp testsum -- || echo '$(SLOT)'))
 
@@ -71,9 +93,9 @@ lint: cross-check golint ## vet + format check + full lint + wplint + wp cross-b
 	$(MAKE) wplint
 
 golint: ## go vet, gofmt check and golangci-lint over GOPKGS
-	go vet $(GOPKGS)
+	$(if $(GOLINT_SKIP_VET),,go vet $(GOPKGS))
 	test -z "$$(gofmt -l $(GOFMTPATHS))"
-	$(GOTOOLS) $(SLOT) golangci-lint run $(GOPKGS)
+	$(GOLANGCI_RUN) $(GOPKGS)
 
 wplint: wplint-code wplint-repo ## Waypoint's own analyzers + the migration and e2e-wait checks against origin/main
 
@@ -96,7 +118,7 @@ prepush: prepush-go prepush-ops prepush-web ## CI's lint job, as the pre-push ho
 prepush-go: cross-check
 	go vet $(GOPKGS)
 	test -z "$$(gofmt -l cmd internal)"
-	$(GOTOOLS) $(SLOT) golangci-lint run $(GOPKGS)
+	$(GOLANGCI_RUN) $(GOPKGS)
 	go run ./cmd/wplint ./cmd/... ./internal/...
 	go run ./cmd/wplint repo -base origin/main
 

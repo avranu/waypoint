@@ -49,8 +49,9 @@ var prReactCmd = &command{
 var prResolveCmd = &command{
 	name: "resolve", args: "ID… [-m NOTE]",
 	summary: "close review comments",
-	about: `-m posts the note as a reply first. Forgejo has no thread-resolve API, so
-there the resolution is kept in Waypoint only; it counts for the merge gate.
+	about: `-m posts the note as a reply first. On GitHub, GitLab, and Forgejo 18+
+the review thread is resolved on the forge too; on older Forgejo (before 18)
+the resolution is kept in Waypoint only and still counts for the merge gate.
 Agents may resolve any comment after saying what they did (reply first, or
 -m here), except one waiting for a person or settled by one. Takes comment
 ids (c12); wp pr dismiss takes finding numbers.`,
