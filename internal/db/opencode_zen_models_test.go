@@ -112,7 +112,7 @@ func TestOpencodeZenModelsMigration(t *testing.T) {
 	for _, c := range cases {
 		exec(c.insert, c.in)
 	}
-	body, err := migrations.ReadFile("migrations/0299_opencode_zen_models.sql")
+	body, err := migrations.ReadFile("migrations/0313_opencode_zen_models.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
