@@ -180,9 +180,7 @@ func TestSessionStartSuppressesBloatOnRunnerJobs(t *testing.T) {
 	t.Setenv("WAYPOINT_SERVER", srv.URL)
 	t.Setenv("WAYPOINT_TOKEN", "tok")
 	t.Setenv("WAYPOINT_SESSION", "")
-	t.Setenv(runnerJobEnv, "")
-	t.Setenv(runnerReadJobEnv, "")
-	t.Setenv(runnerReadOnlyEnv, "")
+	interactiveSession(t)
 
 	runSessionStart := func(c *cli, sid, source string) string {
 		t.Helper()
