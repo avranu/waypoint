@@ -373,10 +373,14 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
 
 	// A sibling is beside the round's own audit, never its last resort, so
-	// it draws on no paused Claude pool (claudeGate.beside).
-	gate := s.claudeGateFor(ctx, st)
+	// it draws on no paused or near-exhaustion Claude pool (WP-2393).
+	gate, _, preferOffClaude := s.preferOffClaudeFor(ctx, st, review, b)
 	filterCouncilChain := func(chain []AgentModel) ([]AgentModel, bool) {
-		chain = gate.beside(chain)
+		if preferOffClaude {
+			chain = withoutClaudeModels(chain)
+		} else {
+			chain = gate.beside(chain)
+		}
 		if len(chain) == 0 {
 			return nil, false
 		}
@@ -530,7 +534,7 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 		maxGW = gwLim
 	}
 	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
-	gate := s.claudeGateFor(ctx, st)
+	gate, _, preferOffClaude := s.preferOffClaudeFor(ctx, st, review, b)
 
 	var out []missingCouncilFamily
 	for _, rawFam := range mm.Families {
@@ -544,7 +548,12 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 			continue
 		}
 		rawChain, usesGW := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
-		chain := gate.beside(rawChain)
+		var chain []AgentModel
+		if preferOffClaude {
+			chain = withoutClaudeModels(rawChain)
+		} else {
+			chain = gate.beside(rawChain)
+		}
 		claudeFiltered := len(rawChain) > 0 && len(chain) == 0
 		if len(chain) != len(rawChain) {
 			usesGW = len(chain) > 0 && chain[0].CLI == GatewayCLI
@@ -552,7 +561,7 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 		var reason string
 		switch {
 		case claudeFiltered:
-			reason = fmt.Sprintf("%s council audit skipped: claude quota paused (%s)", fam, gate.why)
+			reason = fmt.Sprintf("%s council audit skipped: claude quota low/paused (%s)", fam, cmp(gate.why, "near exhaustion"))
 		case len(chain) == 0:
 			reason = fmt.Sprintf("%s council audit skipped: no runnable model target", fam)
 		case usesGW:

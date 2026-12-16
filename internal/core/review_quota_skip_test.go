@@ -552,7 +552,9 @@ func TestLowQuotaSkipShipsBeforePRAndLinksRetroTask(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// OpenLLMs audit fails -> skip Claude fallback with zero tokens, open PR, queue retro review.
+	// OpenLLMs audit fails under low Claude quota -> defer pre-PR ship with zero
+	// tokens: NO PR opened, branch stays pushed, follow-up task filed held until
+	// quota resets, and session + user notified (WP-2393).
 	e.endAudit(e.box, "failed")
 	e.tick(time.Second)
 	e.s.Wait()
@@ -564,137 +566,79 @@ func TestLowQuotaSkipShipsBeforePRAndLinksRetroTask(t *testing.T) {
 	if aiCallsAfter != aiCallsBefore {
 		t.Fatalf("expected zero LLM ai_calls, got %d", aiCallsAfter-aiCallsBefore)
 	}
-	if len(e.g.created) != 1 {
-		t.Fatalf("opened %d pull requests, want 1", len(e.g.created))
+	if len(e.g.created) != 0 {
+		t.Fatalf("opened %d pull requests for unreviewed low-quota code, want 0", len(e.g.created))
 	}
-	if !strings.Contains(e.g.created[0].Body, "Retrospective adversarial review queued as") {
-		t.Fatalf("PR body missing retro review note: %q", e.g.created[0].Body)
-	}
-	if !strings.Contains(e.g.created[0].Body, "left unarmed") {
-		t.Fatalf("PR body should note fail-closed unarmed state: %q", e.g.created[0].Body)
-	}
-	if r := e.round(roundID); r.state != RoundDone {
-		t.Fatalf("round = %+v, want done", r)
+	if r := e.round(roundID); r.state != RoundSkipped {
+		t.Fatalf("round = %+v, want skipped (deferred)", r)
 	}
 	if rv, err := e.s.roundReviewer(e.ctx, roundID); err != nil || rv != nil {
 		t.Fatalf("unexpected Claude reviewer %+v err=%v", rv, err)
 	}
 
-	var prID int64
-	var prURL string
-	var armedAt *int64
-	if err := e.s.db.R.QueryRow(`SELECT id, url, armed_at FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&prID, &prURL, &armedAt); err != nil {
-		t.Fatal(err)
-	}
-	// Fail-closed: quota-skipped PR must NOT auto-arm auto-merge.
-	if armedAt != nil {
-		t.Fatalf("expected quota-skipped PR to remain unarmed, got armed_at=%d", *armedAt)
-	}
-	// Post-open PR audit must NOT be spawned for a quota-skipped head while
-	// quota is still low. The PR opened unarmed with no member behind it, so
-	// it owes no audit anyway (no runner owner): a person arms it, which
-	// gives it one, and PR audits are on. Only the quota-skip gate in
-	// auditOwedOpt leaves it owing none, so no audit is asked for and the
-	// merge line doesn't wait on one (c9736).
-	if _, err := e.s.db.W.Exec(`UPDATE pull_requests SET armed_by = ? WHERE id = ?`, e.admin.User.ID, prID); err != nil {
-		t.Fatal(err)
-	}
-	pr, err := e.s.prByID(e.ctx, e.s.db.R, prID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if owner, err := e.s.babysitOwnerErr(e.ctx, pr); err != nil || owner == 0 {
-		t.Fatalf("armed PR's runner owner = %d, %v; want one, or the gate isn't what holds the audit", owner, err)
-	}
-	if owner, err := e.s.auditOwed(e.ctx, pr); err != nil || owner != 0 {
-		t.Fatalf("quota-skipped head owes an audit by %d (%v); want none while quota is low", owner, err)
-	}
-	// A forced verifying follow-up audit, which the review gate waits on, is
-	// not held back by the skip (4123.3).
-	if owner, err := e.s.auditOwedOpt(e.ctx, pr, false); err != nil || owner == 0 {
-		t.Fatalf("verifying follow-up audit on a quota-skipped head owed by %d (%v); want its owner", owner, err)
-	}
-	e.s.requestPRAudit(e.ctx, prID)
-	e.s.Wait()
-	var prAudits int
-	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE pr_id = ? AND request_key LIKE 'pr-audit:%'`, prID).Scan(&prAudits); err != nil {
-		t.Fatal(err)
-	}
-	if prAudits != 0 {
-		t.Fatalf("expected 0 post-open pr-audit rows for quota-skipped head, got %d", prAudits)
-	}
 	stats, err := e.s.GetReviewQuotaStats(e.ctx, e.admin, e.p.Key, 30, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(stats.Rows) != 1 || stats.Rows[0].PRID != prID || stats.Rows[0].RetroTask == "" {
-		t.Fatalf("stats rows = %+v, want PRID=%d and RetroTask set", stats.Rows, prID)
+	if len(stats.Rows) != 1 || stats.Rows[0].PRID != 0 || stats.Rows[0].RetroTask == "" {
+		t.Fatalf("stats rows = %+v, want PRID=0 and follow-up task set", stats.Rows)
 	}
-	retro, err := e.s.GetIssue(e.ctx, e.admin, stats.Rows[0].RetroTask)
+	followup, err := e.s.GetIssue(e.ctx, e.admin, stats.Rows[0].RetroTask)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Retro task must NOT have a pull external_link (otherwise default PR
-	// automations move it to In Review on open and Done on merge before quota resets).
-	var linked int
-	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM external_links WHERE issue_id = ? AND url = ?`, retro.ID, prURL).Scan(&linked); err != nil || linked != 0 {
-		t.Fatalf("expected 0 external_links on retro task %s, got %d err=%v", retro.Key, linked, err)
+	if !strings.Contains(followup.Title, "Resume review and ship:") {
+		t.Fatalf("follow-up title = %q, want Resume review and ship:", followup.Title)
 	}
-	// Instead, the PR reference is posted in a comment on the retro task.
-	var commentMatch int
-	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM comments WHERE issue_id = ? AND body LIKE ?`, retro.ID, "%"+prURL+"%").Scan(&commentMatch); err != nil || commentMatch != 1 {
-		t.Fatalf("expected PR comment on retro task %s, got %d err=%v", retro.Key, commentMatch, err)
+	if !strings.Contains(followup.Description, "wp-1-first") || !strings.Contains(followup.Description, "Head commit: `"+short(shippedHead)+"`") {
+		t.Fatalf("follow-up description missing pushed branch or head %s: %q", short(shippedHead), followup.Description)
 	}
-	// Simulate the original PR merging under default project automations:
-	// original task moves to Done, while the retro task MUST stay To Do and held.
-	e.g.mu.Lock()
-	for _, p := range e.g.prs {
-		p.State = "merged"
+	if followup.Hold == nil || followup.Hold.Until == nil || !followup.Hold.Until.Equal(fiveReset) {
+		t.Fatalf("follow-up hold = %+v, want until %v", followup.Hold, fiveReset)
 	}
-	e.g.mu.Unlock()
-	repos, err := e.s.ListProjectRepos(e.ctx, e.admin, e.p.Key)
-	if err != nil || len(repos) == 0 {
-		t.Fatalf("repos = %+v err=%v", repos, err)
+	var relCount int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM issue_relations WHERE source_id = ? AND target_id = ? AND kind = 'follows'`, followup.ID, e.task.ID).Scan(&relCount); err != nil || relCount != 1 {
+		t.Fatalf("expected follows relation from %s to %s, got %d err=%v", followup.Key, e.task.Key, relCount, err)
 	}
-	if err := e.s.SyncRepo(e.ctx, repos[0].ID); err != nil {
-		t.Fatal(err)
-	}
-	e.s.Wait()
-	retroAfterMerge, err := e.s.GetIssue(e.ctx, e.admin, retro.Key)
+	// Original task stays open (not moved to In Review) and has a comment naming
+	// the pushed branch and follow-up task.
+	origAfter, err := e.s.GetIssue(e.ctx, e.admin, e.task.Key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if retroAfterMerge.Status.Category != CatTodo {
-		t.Fatalf("retro task status after original PR merge = %q (%q), want todo", retroAfterMerge.Status.Name, retroAfterMerge.Status.Category)
+	if origAfter.Status.Name == "In Review" {
+		t.Fatalf("original task moved to In Review without a PR")
 	}
-	if retroAfterMerge.Hold == nil || retroAfterMerge.Hold.Until == nil {
-		t.Fatalf("retro task lost hold after original PR merge: %+v", retroAfterMerge.Hold)
+	var origComment int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM comments WHERE issue_id = ? AND body LIKE ?`, e.task.ID, "%"+followup.Key+"%").Scan(&origComment); err != nil || origComment != 1 {
+		t.Fatalf("expected comment on %s naming follow-up %s, got %d err=%v", e.task.Key, followup.Key, origComment, err)
 	}
 }
 
 // TestLowQuotaSkipUnreadableSkipDoesNotShip: a ship that can't read whether
 // its round was skipped for low quota opens nothing and tries again, rather
-// than treating the round as reviewed and arming it.
+// than treating the round as reviewed and arming it. And once readable, a
+// legacy quota-skipped round with no open PR stops without opening one (WP-2393).
 func TestLowQuotaSkipUnreadableSkipDoesNotShip(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	if res, err := e.ship(e.task.Key, ShipAuto); err != nil || res.Held == "" {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
-	fiveReset := e.clockNow().Add(2 * time.Hour).UTC().Truncate(time.Second)
-	if _, err := e.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
-		e.admin.User.ID, e.clockNow().UnixMilli(), "five_hour", 89.0, fiveReset.UnixMilli(), "box"); err != nil {
-		t.Fatal(err)
-	}
 	e.stopWith("Pushed; waiting on review.")
 	roundID := e.step().reviewID.Int64
 	e.tick(61 * time.Second)
 
-	// The forge is down for the first try, so the skipped round stays unshipped.
-	e.g.createErr = &forgeAPIError{status: 502, body: "bad gateway"}
-	e.endAudit(e.box, "failed")
-	e.tick(time.Second)
-	e.s.Wait()
-	e.g.createErr = nil
+	// Simulate a legacy RoundDone round with an open run and a skipped_low_quota
+	// row, then break review_quota_events readability to verify fail-closed.
+	now := e.clockNow().UnixMilli()
+	if _, err := e.s.db.W.Exec(`UPDATE work_log SET state = 'done', ended_at = ? WHERE id = ?`, now, roundID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.Exec(`INSERT INTO review_quota_events(project_id, issue_id, round_id, user_id, repo, branch, head_sha, strategy, trigger_source, reason, quota_window, created_at)
+		VALUES (?, ?, ?, ?, 'acme/app', 'wp-1-first', ?, ?, ?, 'low', 'five_hour', ?)`,
+		e.p.ID, e.task.ID, roundID, e.admin.User.ID, shippedHead, QuotaStrategySkipped, QuotaTriggerOpenLLMsFailed, now); err != nil {
+		t.Fatal(err)
+	}
 	opened := len(e.g.created)
 
 	rename := func(from, to string) {
@@ -716,12 +660,53 @@ func TestLowQuotaSkipUnreadableSkipDoesNotShip(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.s.Wait()
-	var armedAt *int64
-	if err := e.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&armedAt); err != nil {
+	if len(e.g.created) != opened {
+		t.Fatalf("legacy quota-skipped round opened %d pull requests, want 0 (WP-2393)", len(e.g.created)-opened)
+	}
+	bp := roundBeforePR(e.ctx, e.s.db.R, roundID)
+	if bp == nil || bp.ShipStop == "" || !bp.QuotaDeferred {
+		t.Fatalf("expected ship_stop and quota_deferred recorded on deferred legacy round, got bp=%+v", bp)
+	}
+	// Not stranded: the legacy round, which had no follow-up, gets one filed
+	// that follows the task and is the provenance of its quota event
+	// (audit 4638.1, review c10336).
+	if bp.QuotaFollowup == "" {
+		t.Fatalf("legacy quota-skipped round stopped with no follow-up task filed: bp=%+v", bp)
+	}
+	fu, err := e.s.GetIssue(e.ctx, e.admin, bp.QuotaFollowup)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if armedAt != nil {
-		t.Fatalf("quota-skipped PR armed at %d", *armedAt)
+	var follows, provenance int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM issue_relations WHERE source_id = ? AND target_id = ? AND kind = 'follows'`, fu.ID, e.task.ID).Scan(&follows); err != nil || follows != 1 {
+		t.Fatalf("follows relation from %s to %s = %d (err=%v), want 1", fu.Key, e.task.Key, follows, err)
+	}
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE round_id = ? AND retro_issue_id = ?`, roundID, fu.ID).Scan(&provenance); err != nil || provenance != 1 {
+		t.Fatalf("quota event of round %d naming follow-up %s = %d (err=%v), want 1", roundID, fu.Key, provenance, err)
+	}
+	// A second ship of the same round files nothing more: no task, not only no
+	// second event (the event is one row per round whatever is filed).
+	filed := func() (issues, follows int) {
+		t.Helper()
+		if err := e.s.db.R.QueryRow(`SELECT (SELECT count(*) FROM issues), (SELECT count(*) FROM issue_relations WHERE target_id = ? AND kind = 'follows')`, e.task.ID).Scan(&issues, &follows); err != nil {
+			t.Fatal(err)
+		}
+		return issues, follows
+	}
+	issues, followers := filed()
+	if err := e.s.shipReviewed(e.ctx, roundID); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events WHERE retro_issue_id IS NOT NULL AND round_id = ?`, roundID).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("quota events with a follow-up after a repeat ship = %d (err=%v), want 1", n, err)
+	}
+	e.s.Wait()
+	if i, f := filed(); i != issues || f != followers || f != 1 {
+		t.Fatalf("a repeat ship left %d issues, %d following the task; want %d and 1", i, f, issues)
+	}
+	if bp := roundBeforePR(e.ctx, e.s.db.R, roundID); bp == nil || bp.QuotaFollowup != fu.Key {
+		t.Fatalf("before_pr after a repeat ship = %+v, want follow-up %s still", bp, fu.Key)
 	}
 }
 
@@ -1488,9 +1473,9 @@ func TestReviewQuotaStatsRetroBoundedToItsWork(t *testing.T) {
 // TestLowQuotaSkipHeadMovedBeforeShipStartsOver pushes a commit after the
 // round is scheduled on one head but before its skipped review ships. The
 // skipped round has no audit, so its reviewed head is the scheduled one (the
-// head the skip records), and the round starts over rather than shipping the
-// new commit under a note and retrospective task that name the old one
-// (audit 3254.22).
+// head the skip records), and the round never ships the new commit under a
+// note that names the old one: it defers (WP-2393) to a held follow-up task
+// that picks the branch up after the reset (audit 3254.22).
 func TestLowQuotaSkipHeadMovedBeforeShipStartsOver(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
@@ -1524,8 +1509,29 @@ func TestLowQuotaSkipHeadMovedBeforeShipStartsOver(t *testing.T) {
 	if len(e.g.created) != 0 {
 		t.Fatalf("opened %d pull requests on the moved head, want 0", len(e.g.created))
 	}
-	if r := e.round(roundID); r.state != RoundInterrupted || e.roundReason(roundID) != roundRestarted {
-		t.Fatalf("round = %s (%s), want interrupted (%s)", r.state, e.roundReason(roundID), roundRestarted)
+	if r := e.round(roundID); r.state != RoundSkipped {
+		t.Fatalf("round = %s (%s), want skipped (deferred without opening PR)", r.state, e.roundReason(roundID))
+	}
+	// The deferral is the replacement review: it files a follow-up task linked
+	// to the shipping task, names the branch and the head the skip recorded,
+	// and holds until quota resets. The moved head is not shipped meanwhile.
+	bp := roundBeforePR(e.ctx, e.s.db.R, roundID)
+	if bp == nil || bp.QuotaFollowup == "" {
+		t.Fatalf("before_pr = %+v, want a quota follow-up for the deferred round", bp)
+	}
+	fu, err := e.s.GetIssue(e.ctx, e.admin, bp.QuotaFollowup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(fu.Description, "Head commit: `"+short(lineageSHA2)+"`") || strings.Contains(fu.Description, short(lineageSHA3)) {
+		t.Fatalf("follow-up = %q, want it to name the skipped head %s and not the moved one %s", fu.Description, short(lineageSHA2), short(lineageSHA3))
+	}
+	if !strings.Contains(fu.Description, "wp-1-first") || fu.Hold == nil || fu.Hold.Until == nil || !fu.Hold.Until.Equal(fiveReset) {
+		t.Fatalf("follow-up = %q hold %+v, want branch wp-1-first held until %v", fu.Description, fu.Hold, fiveReset)
+	}
+	var follows int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM issue_relations WHERE source_id = ? AND target_id = ? AND kind = 'follows'`, fu.ID, e.task.ID).Scan(&follows); err != nil || follows != 1 {
+		t.Fatalf("follows relations to the shipping task = %d (err %v), want 1", follows, err)
 	}
 }
 
@@ -2015,10 +2021,18 @@ func TestLowQuotaSkipHoldsTheHeadUnarmed(t *testing.T) {
 	if skipped, _, _, err := e.s.roundQuotaSkipInfo(e.ctx, roundID); err != nil || !skipped {
 		t.Fatalf("round not skipped for low quota: %v %v", skipped, err)
 	}
-	var prID int64
-	if err := e.s.db.R.QueryRow(`SELECT id FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&prID); err != nil {
-		t.Fatal(err)
+	// Under WP-2393, pre-PR deferral opens NO PR automatically.
+	if len(e.g.created) != 0 {
+		t.Fatalf("opened %d PRs automatically on low-quota deferral, want 0", len(e.g.created))
 	}
+	// If a PR is subsequently opened on the same unreviewed skipped head (e.g.
+	// manually or via --skip-review), prQuotaSkipArmHold still refuses agent
+	// arming until a finished audit of that head lands (defense-in-depth).
+	resOpen, err := e.ship(e.task.Key, ShipSkip, func(in *OpenPRInput) { in.Reason = "manual open" })
+	if err != nil || resOpen.Pull == nil {
+		t.Fatalf("manual ship = %+v, %v", resOpen, err)
+	}
+	prID := resOpen.Pull.ID
 	armedAt := func() *int64 {
 		t.Helper()
 		var at *int64

@@ -123,12 +123,14 @@ type beforePR struct {
 	// UncheckedPostCheck is true when a follow-up mark check on a post-fix
 	// commit failed to run or expired (WP-2120, Audit #2815.1): MergePR,
 	// autoArm, and armByLabel also refuse to arm it until reviewed.
-	// QuotaUnreviewed says why a usage limit kept the round's review from
-	// running (WP-1380): a record of the missed review for the retrospective
-	// review (WP-1081), not a hold of its own. A held round released for it
-	// and a session-only skip on it both open unarmed, as any unreviewed
-	// release does (WP-1908, unreviewedRelease), through CI and the review
-	// gate; whether they should arm is a person's call (WP-2325).
+	// QuotaUnreviewed is a legacy pre-WP-2393 field kept only so in-flight
+	// rows from older Waypoint builds stay unarmed via unreviewedRelease
+	// (WP-1380). Since WP-2393, quota-blocked pre-PR ships defer with a
+	// follow-up task (QuotaFollowup) and never open an unreviewed PR.
+	// QuotaDeferred marks a round deferred that way (deferPrePRRoundForQuota,
+	// deferSessionOnlyForQuota), with or without a follow-up key: its
+	// ShipStop is the deferral's, not a failed ship's, so it is neither
+	// unshipped nor owed, and the next wp ship of the branch resumes it.
 	// DecidedHeadSHA records the exact commit SHA decided by reviewAgain so a
 	// retry after a transient CreatePR error when check_err != "" (cid == 0)
 	// isn't wrongly rejected as a moved branch (Audit #2825.6).
@@ -136,6 +138,8 @@ type beforePR struct {
 	CapNotified        bool                 `json:"cap_notified,omitempty"`
 	UncheckedPostCheck bool                 `json:"unchecked_post_check,omitempty"`
 	QuotaUnreviewed    string               `json:"quota_unreviewed,omitempty"`
+	QuotaFollowup      string               `json:"quota_followup,omitempty"`
+	QuotaDeferred      bool                 `json:"quota_deferred,omitempty"`
 	DecidedHeadSHA     string               `json:"decided_head_sha,omitempty"`
 	LoopEscalation     *prePRLoopEscalation `json:"loop_escalation,omitempty"`
 }
@@ -792,6 +796,7 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 		bpDomains = tf.Domains
 	}
 	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, PRID: existingPR, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA, Paths: bpPaths, Domains: bpDomains}
+	s.carryDeferredBeforePR(ctx, &bp, existing, g.issueID)
 	wait := fmt.Sprintf("Pushed %s. Waypoint reviews %s before its pull request and opens the pull request itself when the review leaves nothing for you to do; findings that need you come to this session. Nothing more to run: end your turn.", head, g.label())
 	if existing {
 		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends; findings that need you come to this session. Nothing more to run: end your turn.", head, g.label())
@@ -898,7 +903,11 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 			if err != nil {
 				return false, "", "", err
 			}
-			if byRule {
+			deferred, err := s.quotaDeferredRound(ctx, id)
+			if err != nil {
+				return false, "", "", err
+			}
+			if byRule || deferred {
 				state = ""
 			}
 		}
@@ -991,26 +1000,41 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 				}
 				return true, "", tr.notice(), nil
 			}
-			// When the session itself is the only reviewer (review_model=session)
-			// and a usage limit holds the session for longer than maxReviewQuotaWait,
-			// don't hold the PR or promise a review that can't run: submit it now
-			// (CI and the review gate as usual, unarmed as any unreviewed release
-			// is: unreviewedRelease) and record a rule-style skip, with
-			// the missed review in quota_unreviewed, so a later ship after quota
-			// clears can still review it (WP-1380, WP-1081).
+			// When the session itself is the configured reviewer (review_model=session)
+			// and a usage limit holds the session for longer than maxReviewQuotaWait
+			// (or Claude quota is nearing exhaustion on a Claude session), NEVER open
+			// an unreviewed unarmed PR (WP-2393):
+			//   1. If another competent non-Claude model can run right now, hold and
+			//      schedule the round so planReview routes the adversarial review there.
+			//   2. Otherwise, keep the branch pushed, file (or reuse) an idempotent
+			//      follow-up task held until quota resets, and end the ship cleanly
+			//      with no PR opened.
+			var quotaRouteNotice string
 			if g.lim.reviewModel() == ReviewModelSession && g.x != nil {
-				if skipNotice, skipWhy := s.sessionOnlyQuotaSkip(ctx, g); skipWhy != "" {
-					tr := *assess()
-					tr.decision.Action, tr.decision.Why = triageSkip, ""
-					bp.QuotaUnreviewed = skipWhy
-					if err := s.scheduleRound(ctx, actor, g, bp, seen, 0, "", skipWhy, &tr); err != nil {
-						return false, "", "", err
+				if qWhy, qUntil, qMeter := s.sessionOnlyQuotaBlock(ctx, g, bp.Repo); qWhy != "" {
+					bar := reviewFloorBar
+					if tr := assess(); tr != nil && tr.features != nil && highStakes(tr.features) != "" {
+						bar = trustedAuditBar
 					}
-					return true, "", skipNotice, nil
+					if len(s.competentOffClaudeChain(ctx, g.x.userID, g.pid, bp.Repo, bar)) > 0 {
+						quotaRouteNotice = fmt.Sprintf("Claude quota is limited (%s), so Waypoint will route %s's pre-PR adversarial review to another competent non-Claude model before opening the pull request.", qWhy, g.label())
+					} else {
+						tr := *assess()
+						tr.decision.Action, tr.decision.Why = triageSkip, ""
+						stopMsg, err := s.deferSessionOnlyForQuota(ctx, actor, g, bp, seen, &tr, qWhy, qUntil, qMeter)
+						if err != nil {
+							return false, "", "", err
+						}
+						bp.facts.idleHeld()
+						return false, stopMsg, "", nil
+					}
 				}
 			}
 			if err := schedule(0, ""); err != nil {
 				return false, "", "", err
+			}
+			if quotaRouteNotice != "" {
+				auditNotice = quotaRouteNotice
 			}
 		}
 		if reasked {
@@ -1066,32 +1090,49 @@ func (s *Service) reviewFirstIntent(ctx context.Context, actor *Actor, p *Projec
 	return false, waitHeld(), notice, nil
 }
 
-// sessionOnlyQuotaSkip checks whether a session-only review (review_model=session)
-// cannot start within maxReviewQuotaWait because of a quota limit on the session's
-// pool. Returns the notice for wp ship and the round skip reason when it should
-// ship immediately instead of holding (WP-1380).
-func (s *Service) sessionOnlyQuotaSkip(ctx context.Context, g *reviewGate) (notice, skipWhy string) {
+// sessionOnlyQuotaBlock reports whether a session-only review
+// (review_model=session) cannot run on the session right now because a quota
+// limit holds the session's pool for longer than maxReviewQuotaWait, or because
+// a Claude session is nearing Claude quota exhaustion (WP-2393). Returns the
+// reason, expected clear/reset time, and meter snapshot (empty reason if not
+// blocked).
+func (s *Service) sessionOnlyQuotaBlock(ctx context.Context, g *reviewGate, repo string) (why string, until time.Time, meter *AutopilotMeter) {
 	if g == nil || g.x == nil {
-		return "", ""
+		return "", time.Time{}, nil
 	}
 	on, lim, err := s.autopilotFor(ctx, s.db.R, g.x.userID, g.pid)
 	if err != nil {
-		return "", ""
+		return "", time.Time{}, nil
 	}
-	m, err := s.autopilotMeterForPool(ctx, g.x.userID, sessionQuotaPool(g.x))
+	pool := sessionQuotaPool(g.x)
+	m, err := s.autopilotMeterForPool(ctx, g.x.userID, pool)
 	if err != nil {
-		return "", ""
+		return "", time.Time{}, nil
 	}
 	now := s.now()
-	why, recheck := autopilotPaused(m, lim, now)
-	hold := s.reviewQuotaHold(ctx, nil, g.x, on, m, why, recheck)
-	if !hold.long(now) {
-		return "", ""
+	pWhy, recheck := autopilotPaused(m, lim, now)
+	var liveStep *stepRow
+	if loaded, serr := scanStep(s.db.R.QueryRowContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps WHERE session_id = ? AND state IN (?, ?, ?) ORDER BY id DESC LIMIT 1`,
+		g.x.ID, StepDue, StepWaiting, StepStarting)); serr == nil {
+		liveStep = loaded
 	}
-	clearStr := formatClearAt(now, hold.until)
-	skipWhy = fmt.Sprintf("a usage limit held the session (%s; clears at %s)", why, clearStr)
-	notice = fmt.Sprintf("A usage limit holds this session (%s; clears at %s), so %s is submitted to ship now without an in-session adversarial review; Waypoint handles CI and the review gate from here, and it opens unarmed for a person to arm or merge, as any unreviewed release does.", why, clearStr, g.label())
-	return notice, skipWhy
+	hold := s.reviewQuotaHold(ctx, liveStep, g.x, on, m, pWhy, recheck)
+	if hold.long(now) {
+		return hold.why, hold.until, m
+	}
+	// If the session is on Claude and Claude quota is near exhaustion (even
+	// below the 90% pause cap), honor per-repo low-quota protection unless a
+	// shorter (<30m) explicit pause already governs the wait.
+	if pool == QuotaPoolClaude && hold.why == "" {
+		dec := lowQuotaDecision(m, lim, now)
+		if dec.Low {
+			pid := s.resolveQuotaProjectID(ctx, g.pid, g.issueID, repo)
+			if allowed, aerr := s.repoAllowsLowQuotaReviewSkip(ctx, pid, repo); aerr == nil && allowed {
+				return dec.Reason, retroHoldUntil(dec, now), m
+			}
+		}
+	}
+	return "", time.Time{}, nil
 }
 
 // shipAudited is a plain wp ship (or --pr, the same) of a task whose round is
@@ -1312,6 +1353,7 @@ func (s *Service) roundOfShip(ctx context.Context, q queryer, session, issueID, 
 			WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.session_id = ? AND w.before_pr != ''
 				AND `+roundBranchSQL("w")+` = ?
 				AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+				AND coalesce(json_extract(w.before_pr, '$.quota_deferred'), 0) = 0
 				AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.repo = json_extract(w.before_pr, '$.repo') COLLATE NOCASE
 					AND p.head_ref = ? AND p.state IN ('merged', 'closed') AND p.updated_at >= w.created_at)
 			ORDER BY w.id DESC LIMIT 1`, session, branch, branch).Scan(&id, &state, &ended, &started)
@@ -1530,7 +1572,7 @@ func (s *Service) heldUnshipped(ctx context.Context, st *stepRow) (why string, e
 		err = s.db.R.QueryRowContext(ctx, `SELECT r.ended_at, w.state, w.reason, p.key || '-' || i.number, coalesce(w.session_id, 0), w.issue_id FROM work_log w JOIN agent_runs r ON r.id = ?
 			JOIN issues i ON i.id = r.issue_id JOIN projects p ON p.id = i.project_id WHERE w.id = ?`, st.runID.Int64, st.reviewID.Int64).Scan(&ended, &state, &reason, &key, &sessionID, &issueID)
 	} else {
-		if bp.ShipDone || s.openPROfBranch(ctx, bp) != 0 {
+		if bp.ShipDone || bp.QuotaDeferred || s.openPROfBranch(ctx, bp) != 0 {
 			return "", nil
 		}
 		var created int64
