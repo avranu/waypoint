@@ -356,7 +356,9 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 // A rule's finding and a model's on one line are two findings, whatever their
 // severities and whatever the verifier says of the model's: neither is dropped
 // or replaced for the other, and what the verifier drops is kept on record
-// (audits 4728.1, 4714.8, 4797.1, 4812.1, 4812.3).
+// (audits 4728.1, 4714.8, 4797.1, 4812.1, 4812.3). A model that repeats a rule's
+// finding against its prompt costs a second comment; that is the chosen side
+// (4746.1, 4824.1), as every way of matching the two lost real findings.
 func TestRuleAndModelFindingsDontAffectEachOther(t *testing.T) {
 	const swallow, focus, stub = "if err := logToken(tok); err != nil {}", "it." + "only('works', () => { logToken(tok) })", `logToken(tok); panic("not implemented")`
 	env := func(t *testing.T, file, code string) *reviewEnv {
@@ -421,9 +423,10 @@ func TestRuleAndModelFindingsDontAffectEachOther(t *testing.T) {
 		re.llm.answers[museModel] = `{"findings":[]}`
 		re.review(t)
 		if !slices.ContainsFunc(re.llm.prompts, func(p string) bool {
-			return strings.Contains(p, "- (medium) Empty error check at app/login.go:3")
+			_, after, ok := strings.Cut(p, "- (medium) Empty error check at app/login.go:3")
+			return ok && strings.Contains(after, "Do not report these findings")
 		}) {
-			t.Errorf("no prompt lists the rule's finding: %q", re.llm.prompts)
+			t.Errorf("no prompt lists the rule's finding and says not to report it: %q", re.llm.prompts)
 		}
 	})
 }
