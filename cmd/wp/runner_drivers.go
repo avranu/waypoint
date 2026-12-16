@@ -696,7 +696,71 @@ const (
 	claudePromptCacheTTLEnv         = "CLAUDE_CODE_PROMPT_CACHE_TTL"
 	claudeSubagentPromptCacheTTLEnv = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"
 	claudeShortCacheTTL             = "5m"
+
+	// claudeCodingCompactWindow raises the auto-compact window on headless
+	// Claude runner coding sessions (edit / edit_run, including babysit and
+	// assessor rounds) above a user's personal ~/.claude/settings.json
+	// autoCompactWindow (often 200k, which triggers compaction around
+	// 130k-166k and discards the 1h cached prefix 1-3x per round; WP-2487).
+	// Sonnet 5.5, Opus 5.5, and Fable 5.2 have flat-priced 1M context windows
+	// with no >200k surcharge; 500k (~430k-480k effective) prevents premature
+	// compaction thrashing while still bounding runaway sessions below 1M.
+	claudeCodingCompactWindow = 500000
+
+	// claudeHaikuCompactWindow keeps Claude Haiku 5.5 (both direct Haiku jobs
+	// and Haiku subagents spawned inside Sonnet/Opus/Fable sessions) at an
+	// ~80k effective window, safely below Haiku 5.5's 100k 5x long-context
+	// pricing cliff (WP-2487).
+	claudeHaikuCompactWindow = 100000
 )
+
+var claudeLegacyModelRE = lazyre.New(`(^|-)claude-(?:[a-z]+-)?[34](?:$|[.-])`)
+
+func claudeModelBase(model string) string {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if i := strings.IndexByte(m, '['); i >= 0 {
+		m = strings.TrimSpace(m[:i])
+	}
+	return m
+}
+
+func isClaudeHaikuModel(model string) bool {
+	return strings.Contains(claudeModelBase(model), "haiku")
+}
+
+func isClaudeLegacyLongContextModel(model string) bool {
+	return claudeLegacyModelRE.MatchString(claudeModelBase(model))
+}
+
+// claudeRunnerSettings builds the single --settings JSON passed to headless
+// Claude runner (-p) jobs (WP-2487). It preserves unattendedSettings's tool
+// deny rules and sets autoCompactWindow/modelSettings in flagSettings instead
+// of passing --autocompact, because --autocompact overrides per-model settings
+// (which would expose Haiku subagents to Haiku 5.5's 100k 5x cliff), whereas
+// flagSettings overrides user settings (including per-model user overrides)
+// while still letting modelSettings["claude-haiku-5-5"] cap Haiku at 100k.
+func claudeRunnerSettings(in agentJob) string {
+	var cfg map[string]any
+	if err := json.Unmarshal([]byte(unattendedSettings), &cfg); err != nil {
+		return unattendedSettings
+	}
+	cfg["modelSettings"] = map[string]any{
+		"claude-haiku-5-5": map[string]any{
+			"autoCompactWindow": claudeHaikuCompactWindow,
+		},
+	}
+	switch {
+	case isClaudeHaikuModel(in.Model):
+		cfg["autoCompactWindow"] = claudeHaikuCompactWindow
+	case in.perm() != "read" && !isClaudeLegacyLongContextModel(in.Model):
+		cfg["autoCompactWindow"] = claudeCodingCompactWindow
+	}
+	b, err := json.Marshal(cfg)
+	if err != nil {
+		return unattendedSettings
+	}
+	return string(b)
+}
 
 // claudeExcludeDynamic reports whether the detected claude CLI supports
 // --exclude-dynamic-system-prompt-sections, which moves per-checkout values
@@ -783,7 +847,7 @@ func claudeTokenUse(res *claudeEvent) tokenUse {
 
 func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	args := []string{"-p", "--output-format", "stream-json", "--verbose",
-		"--setting-sources", "user", "--strict-mcp-config", "--settings", unattendedSettings}
+		"--setting-sources", "user", "--strict-mcp-config", "--settings", claudeRunnerSettings(in)}
 	if in.Model != "" {
 		args = append(args, "--model", in.Model)
 	}
