@@ -3,12 +3,14 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -133,9 +135,10 @@ func (p burnPrice) costParts(model string, input, output, cw5, cw1, cr int64) (i
 		float64(cr) * p.CacheRead * scale
 }
 
-// burnPriceFor finds the price of a model, whatever provider prefixes its id
-// has (burnModelIDs): the longest id prefix in table, else the longest prefix in burnFallbackPrices, else an exact short alias in
-// burnFallbackAliases, else zero (unpriced, matching core.priceBook.find).
+// burnPriceFor finds the listed price of a model, whatever provider prefixes
+// its id has (burnModelIDs): the longest id prefix in table and
+// burnFallbackPrices together (table's on a tie), else an exact short alias
+// in burnFallbackAliases, else zero (unpriced, matching core.priceBook.find).
 func burnPriceFor(table []burnPrice, model string) burnPrice {
 	p, _ := burnPriceKnown(table, model)
 	return p
@@ -144,11 +147,9 @@ func burnPriceFor(table []burnPrice, model string) burnPrice {
 // burnPriceKnown is burnPriceFor, and whether a price was found.
 func burnPriceKnown(table []burnPrice, model string) (burnPrice, bool) {
 	ids := burnModelIDs(model)
-	for _, rows := range [][]burnPrice{table, burnFallbackPrices} {
-		for _, id := range ids {
-			if p, matched := burnPriceByPrefix(rows, id); matched {
-				return p, p.Input > 0 || p.Output > 0
-			}
+	for _, id := range ids {
+		if p, matched := burnPriceByPrefix(id, table, burnFallbackPrices); matched {
+			return p, p.Input > 0 || p.Output > 0
 		}
 	}
 	if id, ok := burnFallbackAliases[ids[len(ids)-1]]; ok {
@@ -158,17 +159,17 @@ func burnPriceKnown(table []burnPrice, model string) (burnPrice, bool) {
 	return burnPrice{}, false
 }
 
-func burnPriceByPrefix(table []burnPrice, lowModel string) (burnPrice, bool) {
-	best, n := -1, 0
-	for i, p := range table {
-		if p.Model != "" && strings.HasPrefix(lowModel, strings.ToLower(p.Model)) && len(p.Model) > n {
-			best, n = i, len(p.Model)
+// burnPriceByPrefix is the row of any table with the longest prefix of
+// lowModel, the earlier table's on a tie.
+func burnPriceByPrefix(lowModel string, tables ...[]burnPrice) (best burnPrice, matched bool) {
+	for _, rows := range tables {
+		for _, p := range rows {
+			if len(p.Model) > len(best.Model) && strings.HasPrefix(lowModel, strings.ToLower(p.Model)) {
+				best, matched = p, true
+			}
 		}
 	}
-	if best >= 0 {
-		return table[best], true
-	}
-	return burnPrice{}, false
+	return best, matched
 }
 
 // burnFallbackByID is the fallback row with that id prefix.
@@ -185,65 +186,97 @@ func burnFallbackByID(id string) burnPrice {
 type burnBasis int
 
 const (
-	// burnListed: a price row matched (burnPriceKnown), or nothing did and
-	// the model is not Claude, so it counts at zero.
-	burnListed burnBasis = iota
-	// burnFamily: an unlisted Claude id of a known family (claude-opus-4-1,
-	// claude-3-5-haiku-20241022, claude-opus-6), counted at that family's
-	// dearest row.
+	// burnUnpriced: no row matched and no vendor below made the model, so it
+	// counts at zero (Llama, DeepSeek).
+	burnUnpriced burnBasis = iota
+	// burnListed: a price row matched (burnPriceKnown), one set to zero too.
+	burnListed
+	// burnFamily: an unlisted id of a known family (claude-opus-4-1,
+	// claude-opus-6, gemini-2.0-flash), counted at that family's dearest row.
 	burnFamily
-	// burnBlind: an unlisted Claude id of no known family, counted at the
-	// dearest Claude row.
+	// burnBlind: an unlisted id of a known vendor but no known family,
+	// counted at the vendor's dearest row.
 	burnBlind
 )
 
-// burnClaudeFamilies are the Claude families an unlisted id is priced by,
-// dearest first, so an id naming two prices the same every time.
-var burnClaudeFamilies = []string{"fable", "mythos", "opus", "sonnet", "haiku"}
+// burnVendors are the vendors whose unlisted ids a guard still prices, with
+// their model families, dearest first, so an id naming two prices the same
+// every time.
+var burnVendors = []struct {
+	prefix   string
+	families []string
+}{
+	{"claude-", []string{"fable", "mythos", "opus", "sonnet", "haiku"}},
+	{"gemini-", []string{"neon", "hydrogen", "carbon", "argon", "pro", "flash"}},
+	{"gpt-oss-", []string{"gpt-oss"}},
+}
 
-// burnGuardPrice is the price every spend guard counts a call at: the burn
+// burnGuardPrice is the price every spend guard counts a model at: the burn
 // tree (burn alerts, fan-out budgets, the quota guard's spend rules) and the
 // quota guard's unusual-model rule. Reports (wp report usage, the server)
 // use burnPriceKnown and leave an unlisted id unpriced; a guard must not go
-// blind to it, so an unlisted Claude id counts at its family's dearest row
-// (an old or new Opus at Opus's rate), else at the dearest Claude row. An
-// unlisted non-Claude id (Llama, DeepSeek) stays at zero, since a Claude
-// rate would be far above its real one, and a row that matches with a zero
-// price is honoured as set.
+// blind to it, so it counts at its family's dearest row (an old or new Opus
+// at Opus's rate), else at its vendor's dearest row. An id of no vendor
+// listed here stays at zero, since any rate would be a guess at another
+// vendor's, and a row that matches with a zero price is honoured as set.
 func burnGuardPrice(table []burnPrice, model string) (burnPrice, burnBasis) {
-	p, known := burnPriceKnown(table, model)
-	bare := burnBareID(model)
-	if known || p.Model != "" || !strings.Contains(bare, "claude-") {
+	if p, _ := burnPriceKnown(table, model); p.Model != "" {
 		return p, burnListed
 	}
-	for _, f := range burnClaudeFamilies {
-		if strings.Contains(bare, f) {
-			if top := burnDearestClaude(table, f); top.Model != "" {
-				return top, burnFamily
-			}
-		}
+	vendor, family := burnFamilyOf(model)
+	if vendor == "" {
+		return burnPrice{}, burnUnpriced
 	}
-	return burnDearestClaude(table, ""), burnBlind
+	if rows := burnFamilyRows(table, vendor, family); family != "" && len(rows) > 0 {
+		return rows[0], burnFamily
+	}
+	if rows := burnFamilyRows(table, vendor, ""); len(rows) > 0 {
+		return rows[0], burnBlind
+	}
+	return burnPrice{}, burnUnpriced
 }
 
-// burnDearestClaude is the dearest priced claude-* row of table and the
-// fallbacks whose id names family ("" any): by output, then input, then
-// cache read, so the pick is stable.
-func burnDearestClaude(table []burnPrice, family string) burnPrice {
-	var top burnPrice
+// burnFamilyOf is the burnVendors prefix and family a model id names, "" for
+// each it doesn't.
+func burnFamilyOf(model string) (vendor, family string) {
+	bare := burnBareID(model)
+	for _, v := range burnVendors {
+		if !strings.Contains(bare, v.prefix) {
+			continue
+		}
+		for _, f := range v.families {
+			if strings.Contains(bare, f) {
+				return v.prefix, f
+			}
+		}
+		return v.prefix, ""
+	}
+	return "", ""
+}
+
+// burnFamilyRows are the priced rows of table and the fallbacks whose id
+// starts with vendor and names family ("" any), dearest first: by output,
+// then input, then cache read. A fallback row gives way to table's row of the
+// same id.
+func burnFamilyRows(table []burnPrice, vendor, family string) []burnPrice {
+	var out []burnPrice
+	seen := map[string]bool{}
 	for _, rows := range [][]burnPrice{table, burnFallbackPrices} {
 		for _, r := range rows {
 			id := strings.ToLower(r.Model)
-			if !strings.HasPrefix(id, "claude-") || !strings.Contains(id, family) || r.Output <= 0 {
+			if seen[id] || !strings.HasPrefix(id, vendor) || !strings.Contains(id, family) {
 				continue
 			}
-			if r.Output > top.Output ||
-				(r.Output == top.Output && (r.Input > top.Input || (r.Input == top.Input && r.CacheRead > top.CacheRead))) {
-				top = r
+			seen[id] = true
+			if r.Output > 0 {
+				out = append(out, r)
 			}
 		}
 	}
-	return top
+	slices.SortStableFunc(out, func(a, b burnPrice) int {
+		return cmp.Or(cmp.Compare(b.Output, a.Output), cmp.Compare(b.Input, a.Input), cmp.Compare(b.CacheRead, a.CacheRead))
+	})
+	return out
 }
 
 // burnPricesFile caches the server's price table.
@@ -309,7 +342,7 @@ type burnTree struct {
 	// AgySteps is what each Antigravity step was counted at: agy rewrites a
 	// step's line as its tokens grow, and the last line is the step's cost.
 	AgySteps map[string]burnStep `json:"agy_steps,omitempty"`
-	// Assumed maps each Claude id of no listed price to the row it was
+	// Assumed maps each model id of no listed price to the row it was
 	// counted at (burnGuardPrice).
 	Assumed map[string]string `json:"assumed_as,omitempty"`
 
@@ -502,7 +535,7 @@ func (t *burnTree) add(fileID string, a *burnAgent, line []byte, prices []burnPr
 // price is burnGuardPrice, noting the models whose price was assumed.
 func (t *burnTree) price(prices []burnPrice, model string) burnPrice {
 	p, basis := burnGuardPrice(prices, model)
-	if basis != burnListed {
+	if basis == burnFamily || basis == burnBlind {
 		if t.Assumed == nil {
 			t.Assumed = map[string]string{}
 		}
@@ -674,7 +707,7 @@ type burnReport struct {
 	Cost       float64   `json:"cost"`
 	Minutes    float64   `json:"minutes"`
 	PerHour    float64   `json:"per_hour"`
-	// AssumedPrices are the Claude ids of no listed price, each with the
+	// AssumedPrices are the model ids of no listed price, each with the
 	// row it was counted at ("claude-opus-4-1 as claude-opus-4-8").
 	AssumedPrices []string `json:"assumed_prices,omitempty"`
 }
@@ -737,7 +770,7 @@ func (r burnReport) text() string {
 	}
 	fmt.Fprintf(&b, "TOTAL: %d agents, %d calls, avg context %s, $%.2f in %.0f min (%s)", max(len(r.Agents)-1, 0), r.Calls, kTokens(r.AvgContext), r.Cost, r.Minutes, rate)
 	if len(r.AssumedPrices) > 0 {
-		fmt.Fprintf(&b, "\nno price is listed for %s: counted at the dearest row of its family, else of any Claude model", strings.Join(r.AssumedPrices, ", "))
+		fmt.Fprintf(&b, "\nno price is listed for %s: counted at the dearest row of its family, else of its vendor", strings.Join(r.AssumedPrices, ", "))
 	}
 	return b.String()
 }

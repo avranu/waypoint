@@ -338,9 +338,12 @@ func (g *guardLocal) idle(l guardLook) (text, stop string, trip *guardTrip) {
 
 // guardUnusualModel: model isn't one automation usually uses and is
 // priced above all of them (a cheaper one is never a problem). No usual
-// models known: the rule is off. A model of no known price is costed as the
-// dearest but is not called unusual: the rule can stop a session, so it
-// needs a price, not an assumption.
+// models known: the rule is off. The rule can stop a session, so an unlisted
+// id gets the benefit of the doubt: a usual model counts at burnGuardPrice,
+// its family's dearest row (one of no price at all at the dearest Claude
+// row, never as free), but the candidate at its family's cheapest, so
+// claude-opus-6 is dearer than Sonnet but not than Opus. A candidate of no
+// known family is not called unusual: that needs a price, not a guess.
 func guardUnusualModel(model string, usual []string, prices []burnPrice) bool {
 	if model == "" || len(usual) == 0 {
 		return false
@@ -350,10 +353,26 @@ func guardUnusualModel(model string, usual []string, prices []burnPrice) bool {
 		if strings.HasPrefix(model, u) || strings.HasPrefix(u, model) {
 			return false
 		}
-		top = max(top, burnPriceFor(prices, u).Output)
+		p, basis := burnGuardPrice(prices, u)
+		if basis == burnUnpriced {
+			rows := burnFamilyRows(prices, "claude-", "")
+			if len(rows) == 0 {
+				return false
+			}
+			p = rows[0]
+		}
+		top = max(top, p.Output)
 	}
-	p, known := burnPriceKnown(prices, model)
-	return known && p.Output > top
+	p, basis := burnGuardPrice(prices, model)
+	switch basis {
+	case burnListed:
+		return p.Output > top
+	case burnFamily:
+		vendor, family := burnFamilyOf(model)
+		rows := burnFamilyRows(prices, vendor, family)
+		return rows[len(rows)-1].Output > top
+	}
+	return false
 }
 
 // maxGuardCrons bounds the per-session scheduled-prompt list in burn state

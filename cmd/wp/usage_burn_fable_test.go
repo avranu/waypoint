@@ -73,6 +73,17 @@ func TestBurnPriceForTopModels(t *testing.T) {
 	if _, known := burnPriceKnown(table, "claude-opus-5-5"); known {
 		t.Error("zero-priced table override must mark model unpriced")
 	}
+	// A fallback row naming the model beats a shorter one fetched (#10488),
+	// and a fetched row beats the fallback of the same id.
+	short := []burnPrice{{Model: "claude-opus-5", Input: 5, Output: 25}, {Model: "claude-sonnet-5-5", Input: 7, Output: 8}}
+	for _, model := range []string{"claude-opus-5-5-20260401", "anthropic/claude-opus-5-5"} {
+		if p, known := burnPriceKnown(short, model); !known || p.Model != "claude-opus-5-5" {
+			t.Errorf("burnPriceKnown(%q) = %+v (known=%v), want the claude-opus-5-5 row", model, p, known)
+		}
+	}
+	if p, _ := burnPriceKnown(short, "claude-sonnet-5-5"); p.Input != 7 {
+		t.Errorf("fetched row must win a tie: %+v", p)
+	}
 	for alias, id := range burnFallbackAliases {
 		if p := burnFallbackByID(id); p.Input == 0 && p.Output == 0 {
 			t.Errorf("burnFallbackAliases[%q] references missing fallback id %q", alias, id)
@@ -90,21 +101,83 @@ func TestGuardUnusualModelFable(t *testing.T) {
 	}
 }
 
-// A candidate of no known price is never called unusual: the rule can stop a
-// session, so it needs a price, not an assumption. (Unchanged by WP-2454.)
-func TestGuardUnusualModelUnknown(t *testing.T) {
-	usual := []string{"claude-opus-5-5"}
-	if guardUnusualModel("some-future-model", usual, nil) {
-		t.Error("a model of unknown price is not known to be dearer than opus")
+// The unusual-model rule decides from the same prices the burn tree counts
+// at. Each row is main's decision before WP-2454 split listed prices from
+// assumed ones: an unlisted id is priced by family, never skipped (audits
+// 4740.2, 4792.1), and an unpriced usual model is the dearest, never free
+// (4702.7, 4792.2).
+func TestGuardUnusualModelUnlisted(t *testing.T) {
+	for _, tc := range []struct {
+		model, usual string
+		want         bool
+	}{
+		// Unlisted candidates of a known family.
+		{"claude-opus-6", "claude-sonnet-5-5", true},
+		{"claude-opus-4-1-20250805", "claude-sonnet-5-5", true},
+		{"openrouter/anthropic/claude-opus-6", "claude-sonnet-5-5", true},
+		{"claude-3-5-haiku-20241022", "claude-sonnet-5-5", false},
+		{"gemini-5-hydrogen", "claude-sonnet-5-5", true},
+		{"gemini-2.0-flash", "claude-sonnet-5-5", false},
+		// A new or old version of a family automation uses isn't proven dearer.
+		{"claude-opus-6", "claude-opus-5-5", false},
+		{"claude-sonnet-4-20250514", "claude-sonnet-5-5", false},
+		{"claude-3-5-haiku-20241022", "claude-haiku-5-5", false},
+		// Candidates of no family or no vendor: a guess can't stop a session.
+		{"claude-newname-6-0", "claude-sonnet-5-5", false},
+		{"some-future-model", "claude-haiku-5-5", false},
+		// Unlisted usual models of a known family.
+		{"claude-fable-5-2", "claude-sonnet-4-20250514", true},
+		{"claude-haiku-5-5", "claude-sonnet-4-20250514", false},
+		{"claude-haiku-5-5", "gemini-3-pro", false},
+		// Usual models of no known price: nothing is proven dearer.
+		{"claude-haiku-5-5", "some-future-model", false},
+		{"claude-sonnet-5-5", "some-future-model", false},
+		{"claude-fable-5-2", "some-future-model", false},
+		{"claude-fable-5-2", "claude-newname-6-0", false},
+	} {
+		if got := guardUnusualModel(tc.model, []string{tc.usual}, nil); got != tc.want {
+			t.Errorf("guardUnusualModel(%q, usual %q) = %v, want %v", tc.model, tc.usual, got, tc.want)
+		}
 	}
-	// An unlisted Claude id is not priced by family here (that is the burn
-	// guards' rule, burnGuardPrice): the unusual-model rule keeps known prices.
-	if guardUnusualModel("claude-opus-6", []string{"claude-sonnet-5-5"}, nil) {
-		t.Error("an unlisted Claude id is not known to be dearer")
+	if guardUnusualModel("claude-fable-5-2", []string{"claude-opus-5-5", "some-future-model"}, nil) {
+		t.Error("one unpriced usual model among priced ones is still not free")
 	}
-	table := []burnPrice{{Model: "some-future", Output: 99}}
-	if !guardUnusualModel("some-future-model", usual, table) {
+	table := []burnPrice{{Model: "some-future", Output: 99}, {Model: "free-model"}}
+	if !guardUnusualModel("some-future-model", []string{"claude-opus-5-5"}, table) {
 		t.Error("a fetched price above the usual models makes it unusual")
+	}
+	if !guardUnusualModel("claude-haiku-5-5", []string{"free-model"}, table) {
+		t.Error("a usual model listed at zero is free, so a paid one is dearer")
+	}
+}
+
+// The unusual-model rule acts on what the burn tree counts: a session on an
+// unlisted Opus, over Sonnet-only automation, is told and then stopped.
+func TestGuardModelRuleCountsUnlistedModel(t *testing.T) {
+	for _, tc := range []struct {
+		model, usual string
+		stopped      bool
+	}{
+		{"claude-opus-6", "claude-sonnet-5-5", true},
+		{"claude-haiku-5-5", "some-future-model", false},
+	} {
+		g := &guardLocal{}
+		look := func(m int, cost float64) guardLook {
+			l := guardAt(m, cost)
+			l.model, l.progress, l.prices = tc.model, true, nil
+			l.policy.Models = []string{tc.usual}
+			return l
+		}
+		g.decide(look(0, 0))
+		line := guardDefaults.ModelUSD
+		told, _, _ := g.decide(look(1, line))
+		_, stop, trip := g.decide(look(2, 3*line))
+		if got := strings.Contains(told, "runs on "+tc.model); got != tc.stopped {
+			t.Errorf("%s over %s: told = %v (%q), want %v", tc.model, tc.usual, got, told, tc.stopped)
+		}
+		if got := stop != "" && trip != nil && trip.Rule == "model"; got != tc.stopped {
+			t.Errorf("%s over %s: stopped = %v (%q), want %v", tc.model, tc.usual, got, stop, tc.stopped)
+		}
 	}
 }
 
@@ -200,10 +273,10 @@ func TestBurnUnlistedClaudeModelCountsAtFamily(t *testing.T) {
 	}
 }
 
-// Real older Claude ids the price table does not list are counted at their
-// own family's rate, not the dearest Claude model's (audit 4740.1: a Haiku 3.5
+// Real ids the price table does not list are counted at their own family's
+// rate, not the dearest model's (audit 4740.1: a Haiku 3.5
 // session at Fable's $50/M output overstated it ~60x).
-func TestBurnGuardPriceOlderClaudeIDsByFamily(t *testing.T) {
+func TestBurnGuardPriceUnlistedIDsByFamily(t *testing.T) {
 	for _, tc := range []struct {
 		model, as string
 		in, out   float64
@@ -219,7 +292,7 @@ func TestBurnGuardPriceOlderClaudeIDsByFamily(t *testing.T) {
 		{"bedrock/us.anthropic.claude-sonnet-5-5-v1:0", "claude-sonnet-5-5", 2, 10, burnListed},
 		{"openrouter/google/gemini-3.8-flash", "gemini-3.8-flash", 0.3, 2.5, burnListed},
 		{"openrouter/anthropic/claude-opus-4-1", "claude-opus-5", 5, 25, burnFamily},
-		{"openrouter/meta/llama-4-maverick", "", 0, 0, burnListed},
+		{"openrouter/meta/llama-4-maverick", "", 0, 0, burnUnpriced},
 		{"claude-3-5-haiku-20241022", "claude-haiku-4-5", 1, 5, burnFamily},
 		{"claude-haiku-4-0", "claude-haiku-4-5", 1, 5, burnFamily},
 		{"claude-opus-4-1-20250805", "claude-opus-5", 5, 25, burnFamily},
@@ -228,7 +301,13 @@ func TestBurnGuardPriceOlderClaudeIDsByFamily(t *testing.T) {
 		{"us.anthropic.claude-sonnet-4-20250514-v1:0", "claude-sonnet-4-6", 3, 15, burnFamily},
 		{"claude-mythos-5", "claude-mythos-5-1", 10, 50, burnFamily},
 		{"claude-newname-6-0", "claude-fable-5", 10, 50, burnBlind},
-		{"llama-4-maverick", "", 0, 0, burnListed},
+		{"gemini-5-hydrogen", "gemini-4-hydrogen", 2.5, 15, burnFamily},
+		{"openrouter/google/gemini-3-pro", "gemini-pro-orchestrator", 1.25, 10, burnFamily},
+		{"gemini-2.0-flash", "gemini-3.8-flash", 0.3, 2.5, burnFamily},
+		{"gemini-5-krypton", "gemini-4-neon", 2.5, 15, burnBlind},
+		{"gpt-oss-20b", "gpt-oss-120b", 0.2, 0.8, burnFamily},
+		{"deepseek-v4.1-flash", "", 0, 0, burnUnpriced},
+		{"llama-4-maverick", "", 0, 0, burnUnpriced},
 	} {
 		p, basis := burnGuardPrice(nil, tc.model)
 		if p.Model != tc.as || p.Input != tc.in || p.Output != tc.out || basis != tc.basis {
@@ -236,11 +315,18 @@ func TestBurnGuardPriceOlderClaudeIDsByFamily(t *testing.T) {
 				tc.model, p.Model, p.Input, p.Output, basis, tc.as, tc.in, tc.out, tc.basis)
 		}
 		// Reports leave every unlisted id unpriced.
-		if _, known := burnPriceKnown(nil, tc.model); known != (tc.basis == burnListed && tc.out > 0) {
+		if _, known := burnPriceKnown(nil, tc.model); known != (tc.basis == burnListed) {
 			t.Errorf("burnPriceKnown(%q) known = %v", tc.model, known)
 		}
 	}
-	// A fetched table's own family row wins over the fallbacks'.
+	// A fetched table's own family row wins over the fallbacks',
+	// and a fetched row replaces the fallback of the same id.
+	if p, basis := burnGuardPrice([]burnPrice{{Model: "claude-opus-5", Input: 3, Output: 9}}, "claude-opus-6"); p.Model != "claude-opus-4-8" || basis != burnFamily {
+		t.Errorf("repriced row still counted at its fallback: %+v basis %d", p, basis)
+	}
+	if p, basis := burnGuardPrice([]burnPrice{{Model: "gpt-oss-120b"}}, "gpt-oss-20b"); p != (burnPrice{}) || basis != burnUnpriced {
+		t.Errorf("vendor with every row at zero: %+v basis %d", p, basis)
+	}
 	if p, basis := burnGuardPrice([]burnPrice{{Model: "claude-haiku-9", Input: 2, Output: 9}}, "claude-3-5-haiku-x"); p.Model != "claude-haiku-9" || basis != burnFamily {
 		t.Errorf("family from fetched table: %+v basis %d", p, basis)
 	}
