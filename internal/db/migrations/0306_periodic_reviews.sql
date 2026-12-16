@@ -10,6 +10,7 @@ CREATE TABLE periodic_review_configs (
 CREATE TABLE periodic_review_runs (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     project_id          INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    owner_user_id       INTEGER REFERENCES users(id), -- pinned at run creation so verify/fallback use the same owner (WP-2388)
     cadence             TEXT    NOT NULL,
     period_key          TEXT    NOT NULL,
     attempt             INTEGER NOT NULL DEFAULT 1, -- a scheduled period's retries after failures keep the earlier runs

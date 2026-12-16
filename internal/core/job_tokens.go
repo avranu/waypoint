@@ -21,6 +21,15 @@ var jobTokenPermissions = []Permission{
 	PermEnvironmentsRead, PermAutomationsRead, PermUsageRead,
 }
 
+// jobTokenReadPermissions is the read-only subset granted when AgentJob sets
+// TokenReadOnly (for example, a server-wide periodic review where filing into
+// project-readable items is disabled).
+var jobTokenReadPermissions = []Permission{
+	PermIssuesRead, PermSearch, PermPagesRead, PermGlossaryRead, PermDesignRead,
+	PermAttachmentsRead, PermRequestsRead, PermAgentsRead, PermSessionsRead,
+	PermPullsRead, PermEnvironmentsRead, PermAutomationsRead, PermUsageRead,
+}
+
 // JobTokenRateLimit is how many requests a job's token may make a minute.
 const JobTokenRateLimit = 600
 
@@ -54,6 +63,17 @@ func jobTokenAgent(kind string, input json.RawMessage) (string, bool) {
 	return "", false
 }
 
+// jobTokenReadOnly reports whether a job's API token must be minted read-only
+// (for example, a server-wide periodic health review where writing into
+// project-readable tasks/comments/requests is disabled).
+func jobTokenReadOnly(kind string, input json.RawMessage) bool {
+	if kind != JobAgent {
+		return false
+	}
+	var in AgentJob
+	return json.Unmarshal(input, &in) == nil && in.TokenReadOnly
+}
+
 // jobAgentID is the agent identity of a CLI running a model:
 // anthropic/claude-opus-5-5, opencode/muse-spark-1.3 (opencode's models
 // already name their provider), the maker of a model Antigravity runs
@@ -82,12 +102,18 @@ func jobAgentID(cli, model string) string {
 // mintJobToken makes the token of job id, which the runner owner's runner
 // has just claimed. It lives as long as the job may: its timeout plus the
 // grace before an unreported job expires.
-func (t *tx) mintJobToken(ctx context.Context, id, owner int64, agent string, timeout int) (string, error) {
+func (t *tx) mintJobToken(ctx context.Context, id, owner int64, agent string, timeout int, readOnly bool) (string, error) {
 	tok := newToken("wpt_")
 	now := t.s.nowMS()
 	exp := now + (time.Duration(timeout)*time.Second + runnerExpireAfter).Milliseconds()
+	ro := 0
+	perms := jobTokenPermissions
+	if readOnly {
+		ro = 1
+		perms = jobTokenReadPermissions
+	}
 	_, err := t.ExecContext(ctx, `INSERT INTO api_tokens(user_id, name, token_hash, prefix, read_only, agent, permissions, created_at, expires_at, runner_job_id)
-		VALUES (?,?,?,?,0,?,?,?,?,?)`, owner, fmt.Sprintf("runner job %d", id), hashToken(tok), tok[:12], agent, permissionsJSON(jobTokenPermissions), now, exp, id)
+		VALUES (?,?,?,?,?,?,?,?,?,?)`, owner, fmt.Sprintf("runner job %d", id), hashToken(tok), tok[:12], ro, agent, permissionsJSON(perms), now, exp, id)
 	if err != nil {
 		return "", err
 	}

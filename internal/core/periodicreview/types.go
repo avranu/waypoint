@@ -138,18 +138,20 @@ type CadenceSchedule struct {
 	Weekday          int    `json:"weekday"` // 0 (Sunday) to 6; omitted: Monday
 	MonthDay         int    `json:"month_day,omitempty"`
 	ExtraPrompt      string `json:"extra_prompt,omitempty"`
-	WakeOnlyOnChange bool   `json:"wake_only_on_change,omitempty"`
+	WakeOnlyOnChange bool   `json:"wake_only_on_change"`
+	TriageOnQuiet    bool   `json:"triage_on_quiet,omitempty"`
 }
 
 // weekdayUnset marks a schedule decoded without a weekday, which 0 can't:
 // that is Sunday.
 const weekdayUnset = math.MinInt
 
-// UnmarshalJSON tells an omitted (or null) weekday from Sunday, so
-// NormalizeConfig gives it the default weekday instead.
+// UnmarshalJSON tells an omitted (or null) weekday from Sunday and defaults an
+// omitted wake_only_on_change to true (deterministic-first, zero LLM burn when
+// healthy), while preserving an explicit false.
 func (c *CadenceSchedule) UnmarshalJSON(b []byte) error {
 	type plain CadenceSchedule
-	p := plain{Weekday: weekdayUnset}
+	p := plain{Weekday: weekdayUnset, WakeOnlyOnChange: true}
 	if err := json.Unmarshal(b, &p); err != nil {
 		return err
 	}
@@ -159,24 +161,27 @@ func (c *CadenceSchedule) UnmarshalJSON(b []byte) error {
 
 // Config stores the per-project periodic review configuration.
 type Config struct {
-	Enabled          bool            `json:"enabled"`
-	TimeZone         string          `json:"time_zone"`
-	Repo             string          `json:"repo,omitempty"`
-	Model            ModelChoice     `json:"model"`
-	FallbackModels   []ModelChoice   `json:"fallback_models,omitempty"`
-	VerifyCoverage   bool            `json:"verify_coverage"`
-	VerifyModel      ModelChoice     `json:"verify_model"`
-	AutoFileTasks    bool            `json:"auto_file_tasks"`
-	AutoFileRequests bool            `json:"auto_file_requests"`
-	Daily            CadenceSchedule `json:"daily"`
-	Weekly           CadenceSchedule `json:"weekly"`
-	Monthly          CadenceSchedule `json:"monthly"`
-	Checks           []CheckConfig   `json:"checks"`
+	Enabled                 bool            `json:"enabled"`
+	TimeZone                string          `json:"time_zone"`
+	Repo                    string          `json:"repo,omitempty"`
+	Model                   ModelChoice     `json:"model"`
+	FallbackModels          []ModelChoice   `json:"fallback_models,omitempty"`
+	VerifyCoverage          bool            `json:"verify_coverage"`
+	VerifyModel             ModelChoice     `json:"verify_model"`
+	AutoFileTasks           bool            `json:"auto_file_tasks"`
+	AutoFileRequests        bool            `json:"auto_file_requests"`
+	AutoFixSafe             bool            `json:"auto_fix_safe"`
+	AllowServerWideAutoFile bool            `json:"allow_server_wide_auto_file,omitempty"`
+	Daily                   CadenceSchedule `json:"daily"`
+	Weekly                  CadenceSchedule `json:"weekly"`
+	Monthly                 CadenceSchedule `json:"monthly"`
+	Checks                  []CheckConfig   `json:"checks"`
 }
 
 // DefaultConfig returns the default periodic review configuration.
-// Master Enabled is false until a project opts in; individual cadences and
-// built-in checks are pre-populated with sensible defaults.
+// Master Enabled is false until a project opts in; individual cadences default
+// to deterministic-first (WakeOnlyOnChange=true) so healthy ticks burn zero
+// LLM quota, and built-in checks are pre-populated with sensible defaults.
 func DefaultConfig() Config {
 	return Config{
 		Enabled:  false,
@@ -198,21 +203,26 @@ func DefaultConfig() Config {
 			CLI:   DefaultVerifyCLI,
 			Model: DefaultVerifyModel,
 		},
-		AutoFileTasks:    true,
-		AutoFileRequests: true,
+		AutoFileTasks:           true,
+		AutoFileRequests:        true,
+		AutoFixSafe:             true,
+		AllowServerWideAutoFile: false,
 		Daily: CadenceSchedule{
-			Enabled: true,
-			At:      DefaultDailyAt,
+			Enabled:          true,
+			At:               DefaultDailyAt,
+			WakeOnlyOnChange: true,
 		},
 		Weekly: CadenceSchedule{
-			Enabled: true,
-			At:      DefaultWeeklyAt,
-			Weekday: int(time.Monday),
+			Enabled:          true,
+			At:               DefaultWeeklyAt,
+			Weekday:          int(time.Monday),
+			WakeOnlyOnChange: true,
 		},
 		Monthly: CadenceSchedule{
-			Enabled:  true,
-			At:       DefaultMonthlyAt,
-			MonthDay: 1,
+			Enabled:          true,
+			At:               DefaultMonthlyAt,
+			MonthDay:         1,
+			WakeOnlyOnChange: true,
 		},
 		Checks: DefaultChecks(),
 	}

@@ -294,7 +294,7 @@ func TestHealthReviewStatusAndConfigCLI(t *testing.T) {
 		"claude/opus (effort=high)",
 		"coverage verify: enabled (claude/haiku)",
 		"daily", "weekly", "monthly",
-		"8/8", "6/6", "4/4",
+		"9/9", "6/6", "4/4",
 		"OVERDUE",
 	} {
 		if !strings.Contains(out, want) {

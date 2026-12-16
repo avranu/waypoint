@@ -237,7 +237,11 @@ type AgentJob struct {
 	// (change files and run commands such as the tests). ReadOnly is the
 	// older way to say AgentRead.
 	Permission string `json:"permission,omitempty"`
-	JSONSchema string `json:"json_schema,omitempty"`
+	// TokenReadOnly mints a read-only Waypoint API token for an AgentEditRun
+	// job so it can run read-only wp CLI inspections without being able to
+	// create or modify tasks, comments, pages, or requests.
+	TokenReadOnly bool   `json:"token_read_only,omitempty"`
+	JSONSchema    string `json:"json_schema,omitempty"`
 	// ProtectPaths are globs of files the job's commits may not touch (CI
 	// config, lockfiles, secrets): the runner refuses to push commits that do.
 	ProtectPaths []string `json:"protect_paths,omitempty"`

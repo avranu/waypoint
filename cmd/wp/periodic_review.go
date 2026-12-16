@@ -202,6 +202,8 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 	monthDay := fs.Int("month-day", 0, "`1-28`: day of month for --cadence monthly")
 	wakeOnChange := fs.Bool("wake-on-change", false, "skip LLM run when snapshot has no anomalies or significant deltas")
 	alwaysRun := fs.Bool("always-run", false, "always invoke the reviewer LLM for --cadence")
+	triageOnQuiet := fs.Bool("triage-on-quiet", false, "run a free gateway model to check quiet snapshots for subtle anomalies for --cadence")
+	noTriageOnQuiet := fs.Bool("no-triage-on-quiet", false, "do not call a free triage model on quiet snapshots for --cadence")
 	extraPrompt := fs.String("extra-prompt", "", "`TEXT`: extra focus instructions for --cadence")
 
 	checkID := fs.String("check", "", "`ID`: edit an existing check by ID")
@@ -219,6 +221,10 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 	noAutoTasks := fs.Bool("no-auto-tasks", false, "disallow auto-filing Waypoint tasks")
 	autoReqs := fs.Bool("auto-requests", false, "allow periodic reviewer to auto-file human requests")
 	noAutoReqs := fs.Bool("no-auto-requests", false, "disallow auto-filing human requests")
+	autoFix := fs.Bool("auto-fix", false, "allow waking supervisor to auto-fix safely reversible operational issues")
+	noAutoFix := fs.Bool("no-auto-fix", false, "disallow automatic remediation by the waking supervisor")
+	allowSWAutoFile := fs.Bool("allow-server-wide-auto-file", false, "allow server-wide runs in admin-only projects to file project-readable items")
+	noSWAutoFile := fs.Bool("no-server-wide-auto-file", false, "keep server-wide runs read-only so admin telemetry cannot leak into project items")
 	timezone := fs.String("timezone", "", "`TZ`: IANA time zone (e.g. UTC, America/Chicago)")
 
 	pos, err := c.parse(fs, args)
@@ -241,6 +247,9 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 	if *wakeOnChange && *alwaysRun {
 		return c.usage("--wake-on-change and --always-run cannot be used together")
 	}
+	if *triageOnQuiet && *noTriageOnQuiet {
+		return c.usage("--triage-on-quiet and --no-triage-on-quiet cannot be used together")
+	}
 	if *verifyCov && *noVerifyCov {
 		return c.usage("--verify-coverage and --no-verify-coverage cannot be used together")
 	}
@@ -249,6 +258,12 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 	}
 	if *autoReqs && *noAutoReqs {
 		return c.usage("--auto-requests and --no-auto-requests cannot be used together")
+	}
+	if *autoFix && *noAutoFix {
+		return c.usage("--auto-fix and --no-auto-fix cannot be used together")
+	}
+	if *allowSWAutoFile && *noSWAutoFile {
+		return c.usage("--allow-server-wide-auto-file and --no-server-wide-auto-file cannot be used together")
 	}
 	if *checkID != "" && *addCheckID != "" {
 		return c.usage("--check and --add-check cannot be used together")
@@ -322,6 +337,22 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 	}
 	if *noAutoReqs {
 		cfg.AutoFileRequests = false
+		modified = true
+	}
+	if *autoFix {
+		cfg.AutoFixSafe = true
+		modified = true
+	}
+	if *noAutoFix {
+		cfg.AutoFixSafe = false
+		modified = true
+	}
+	if *allowSWAutoFile {
+		cfg.AllowServerWideAutoFile = true
+		modified = true
+	}
+	if *noSWAutoFile {
+		cfg.AllowServerWideAutoFile = false
 		modified = true
 	}
 
@@ -409,9 +440,9 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 		}
 	}
 
-	hasSchedFlags := visited["at"] || visited["weekday"] || visited["month-day"] || *wakeOnChange || *alwaysRun || visited["extra-prompt"]
+	hasSchedFlags := visited["at"] || visited["weekday"] || visited["month-day"] || *wakeOnChange || *alwaysRun || *triageOnQuiet || *noTriageOnQuiet || visited["extra-prompt"]
 	if hasSchedFlags && strings.TrimSpace(*cadence) == "" {
-		return c.usage("schedule flags (--at, --weekday, --month-day, --wake-on-change, --always-run, --extra-prompt) require --cadence")
+		return c.usage("schedule flags (--at, --weekday, --month-day, --wake-on-change, --always-run, --triage-on-quiet, --no-triage-on-quiet, --extra-prompt) require --cadence")
 	}
 	if (*on || *off) && *checkID == "" && *addCheckID == "" && strings.TrimSpace(*cadence) == "" {
 		return c.usage("--on/--off requires --cadence or --check")
@@ -475,6 +506,14 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 		}
 		if *alwaysRun {
 			sched.WakeOnlyOnChange = false
+			modified = true
+		}
+		if *triageOnQuiet {
+			sched.TriageOnQuiet = true
+			modified = true
+		}
+		if *noTriageOnQuiet {
+			sched.TriageOnQuiet = false
 			modified = true
 		}
 		if visited["extra-prompt"] {
@@ -667,7 +706,9 @@ func formatHealthReviewStatus(view core.PeriodicReviewConfigView, includeChecks 
 	} else {
 		b.WriteString("  coverage verify: disabled\n")
 	}
-	fmt.Fprintf(&b, "  auto-filing:     tasks=%s, requests=%s\n", periodicOnOff(cfg.AutoFileTasks), periodicOnOff(cfg.AutoFileRequests))
+	fmt.Fprintf(&b, "  auto-filing:     tasks=%s, requests=%s, auto-fix=%s, server-wide-file=%s\n",
+		periodicOnOff(cfg.AutoFileTasks), periodicOnOff(cfg.AutoFileRequests),
+		periodicOnOff(cfg.AutoFixSafe), periodicOnOff(cfg.AllowServerWideAutoFile))
 
 	b.WriteString("\nSchedules:\n")
 	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
@@ -679,6 +720,9 @@ func formatHealthReviewStatus(view core.PeriodicReviewConfigView, includeChecks 
 		mode := "always-run"
 		if sched.WakeOnlyOnChange {
 			mode = "wake-on-change"
+			if sched.TriageOnQuiet {
+				mode = "wake-on-change+triage"
+			}
 		}
 		nextStr := "-"
 		if view.NextRuns != nil {

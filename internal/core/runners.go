@@ -1237,7 +1237,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				}
 				c.Lane, _ = claimLane(r, jobNeeds{kind: c.Kind, source: source, cli: cli}, lanes)
 				if agent, ok := jobTokenAgent(c.Kind, c.Input); ok {
-					if c.Token, err = t.mintJobToken(ctx, c.ID, r.Owner.ID, agent, c.Timeout); err != nil {
+					if c.Token, err = t.mintJobToken(ctx, c.ID, r.Owner.ID, agent, c.Timeout, jobTokenReadOnly(c.Kind, c.Input)); err != nil {
 						return err
 					}
 					if signer != nil && project.Valid {

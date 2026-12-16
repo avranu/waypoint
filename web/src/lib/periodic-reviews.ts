@@ -31,6 +31,7 @@ export interface PeriodicReviewCadenceSchedule {
   month_day?: number
   extra_prompt?: string
   wake_only_on_change?: boolean
+  triage_on_quiet?: boolean
 }
 
 export interface PeriodicReviewConfig {
@@ -43,6 +44,8 @@ export interface PeriodicReviewConfig {
   verify_model: PeriodicReviewModelChoice
   auto_file_tasks: boolean
   auto_file_requests: boolean
+  auto_fix_safe?: boolean
+  allow_server_wide_auto_file?: boolean
   daily: PeriodicReviewCadenceSchedule
   weekly: PeriodicReviewCadenceSchedule
   monthly: PeriodicReviewCadenceSchedule

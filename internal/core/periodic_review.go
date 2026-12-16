@@ -36,7 +36,7 @@ const (
 // so TestModelSchemasStrict walks them, but are filled by
 // loadPeriodicReviewSchemas on first use rather than at package init, which
 // every wp start pays for (WP-1398). Call it before reading either.
-var periodicReviewSchema, periodicVerifySchema map[string]any
+var periodicReviewSchema, periodicVerifySchema, periodicTriageSchema map[string]any
 
 var loadPeriodicReviewSchemas = sync.OnceFunc(func() {
 	periodicReviewSchema = map[string]any{
@@ -138,6 +138,19 @@ var loadPeriodicReviewSchemas = sync.OnceFunc(func() {
 			},
 		},
 	}
+	periodicTriageSchema = map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"required":             []string{"escalate", "reason", "signals"},
+		"properties": map[string]any{
+			"escalate": map[string]any{"type": "boolean"},
+			"reason":   map[string]any{"type": "string"},
+			"signals": map[string]any{
+				"type":  "array",
+				"items": map[string]any{"type": "string"},
+			},
+		},
+	}
 })
 
 // PeriodicReviewConfigView combines a project's periodic review configuration
@@ -206,6 +219,7 @@ type PeriodicReviewRunSummary struct {
 type periodicRunRecord struct {
 	ID                int64
 	ProjectID         int64
+	OwnerUserID       int64
 	ProjectKey        string
 	Cadence           string
 	PeriodKey         string
@@ -432,12 +446,16 @@ func (s *Service) TriggerPeriodicReview(ctx context.Context, actor *Actor, proje
 		if keyErr != nil {
 			return keyErr
 		}
+		var runOwner any
+		if ownerID > 0 {
+			runOwner = ownerID
+		}
 		res, execErr := t.ExecContext(ctx, `
 			INSERT INTO periodic_review_runs(
-				project_id, cadence, period_key, trigger_kind, status,
+				project_id, owner_user_id, cadence, period_key, trigger_kind, status,
 				snapshot_json, deltas_json, started_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			p.ID, cadence, periodKey, periodicreview.TriggerManual, periodicreview.StatusQueued,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			p.ID, runOwner, cadence, periodKey, periodicreview.TriggerManual, periodicreview.StatusQueued,
 			string(snapBytes), string(deltaBytes), nowMS,
 		)
 		if execErr != nil {
@@ -747,7 +765,7 @@ func (s *Service) dispatchQueuedPeriodicReviews(ctx context.Context) {
 			s.log.WarnContext(ctx, "load config for queued periodic review", "run", id, "err", cfgErr)
 			continue
 		}
-		ownerID, ownerErr := s.resolvePeriodicReviewOwner(ctx, rec.ProjectID, storedOwnerID)
+		ownerID, ownerErr := s.pinnedPeriodicRunOwner(ctx, rec, storedOwnerID)
 		if ownerErr != nil {
 			s.failPeriodicReviewRun(ctx, rec.ID, rec.ProjectID, rec.ProjectKey, rec.Cadence, 0, ownerErr.Error())
 			continue
@@ -871,47 +889,77 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 				continue
 			}
 
-			// Quiet run optimization when wake_only_on_change is enabled and nothing warrants LLM spend.
+			// Deterministic-first quiet-run gate: when healthy (no anomalies, no
+			// significant delta, no collector errors), burn zero paid LLM quota.
+			// If triage_on_quiet is enabled, an optional free gateway model can
+			// inspect the snapshot for subtle out-of-scope anomalies before deciding
+			// whether to wake the heavier supervisor model.
 			if sched.WakeOnlyOnChange && !delta.HasSignificantChange && len(snap.Anomalies) == 0 && len(snap.Errors) == 0 {
-				quietRep := periodicreview.ReviewReport{
-					Summary:       "Quiet run: no anomalies or significant deltas detected.",
-					OverallStatus: periodicreview.StatusQuiet,
-				}
-				repBytes, _ := json.Marshal(quietRep)
-				if err := s.write(ctx, SystemActor(), func(t *tx) error {
-					res, execErr := t.ExecContext(ctx, `
-						INSERT OR IGNORE INTO periodic_review_runs(
-							project_id, cadence, period_key, attempt, trigger_kind, status,
-							snapshot_json, deltas_json, report_json, report_text,
-							started_at, finished_at
-						) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-						p.ID, cad, periodKey, attempt, periodicreview.TriggerScheduled, periodicreview.StatusQuiet,
-						string(snapBytes), string(deltaBytes), string(repBytes),
-						"Quiet run: no anomalies or significant deltas detected.",
-						nowMS, nowMS,
-					)
-					if execErr != nil {
-						return execErr
+				escalate := false
+				if sched.TriageOnQuiet && s.LLM != nil {
+					if dec, ok := s.runQuietTriage(ctx, p.Key, cad, snap, delta); ok && dec.Escalate && strings.TrimSpace(dec.Reason) != "" {
+						escalate = true
+						snap.Anomalies = append(snap.Anomalies, periodicreview.Anomaly{
+							Code:     "cheap_triage_escalation",
+							Category: "operations",
+							Severity: "medium",
+							Summary:  excerpt(strings.TrimSpace(dec.Reason), 240),
+							Value:    strings.Join(dec.Signals, ","),
+						})
+						if reBytes, merr := json.Marshal(snap); merr == nil {
+							snapBytes = reBytes
+						}
 					}
-					if n, _ := res.RowsAffected(); n > 0 {
-						t.emit(&Event{Kind: EvPeriodicReview, ProjectID: p.ID, Field: "run", New: periodicreview.StatusQuiet})
-					}
-					return nil
-				}); err != nil {
-					s.log.WarnContext(ctx, "record quiet periodic review run", "project", p.Key, "cadence", cad, "err", err)
 				}
-				continue
+				if !escalate {
+					quietRep := periodicreview.ReviewReport{
+						Summary:       "Quiet run: no anomalies or significant deltas detected.",
+						OverallStatus: periodicreview.StatusQuiet,
+					}
+					repBytes, _ := json.Marshal(quietRep)
+					var runOwner any
+					if ownerID > 0 {
+						runOwner = ownerID
+					}
+					if err := s.write(ctx, SystemActor(), func(t *tx) error {
+						res, execErr := t.ExecContext(ctx, `
+							INSERT OR IGNORE INTO periodic_review_runs(
+								project_id, owner_user_id, cadence, period_key, attempt, trigger_kind, status,
+								snapshot_json, deltas_json, report_json, report_text,
+								started_at, finished_at
+							) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+							p.ID, runOwner, cad, periodKey, attempt, periodicreview.TriggerScheduled, periodicreview.StatusQuiet,
+							string(snapBytes), string(deltaBytes), string(repBytes),
+							"Quiet run: no anomalies or significant deltas detected.",
+							nowMS, nowMS,
+						)
+						if execErr != nil {
+							return execErr
+						}
+						if n, _ := res.RowsAffected(); n > 0 {
+							t.emit(&Event{Kind: EvPeriodicReview, ProjectID: p.ID, Field: "run", New: periodicreview.StatusQuiet})
+						}
+						return nil
+					}); err != nil {
+						s.log.WarnContext(ctx, "record quiet periodic review run", "project", p.Key, "cadence", cad, "err", err)
+					}
+					continue
+				}
 			}
 
 			var runID int64
 			var inserted bool
+			var runOwner any
+			if ownerID > 0 {
+				runOwner = ownerID
+			}
 			if err := s.write(ctx, SystemActor(), func(t *tx) error {
 				res, execErr := t.ExecContext(ctx, `
 					INSERT OR IGNORE INTO periodic_review_runs(
-						project_id, cadence, period_key, attempt, trigger_kind, status,
+						project_id, owner_user_id, cadence, period_key, attempt, trigger_kind, status,
 						snapshot_json, deltas_json, started_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-					p.ID, cad, periodKey, attempt, periodicreview.TriggerScheduled, periodicreview.StatusQueued,
+					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					p.ID, runOwner, cad, periodKey, attempt, periodicreview.TriggerScheduled, periodicreview.StatusQueued,
 					string(snapBytes), string(deltaBytes), nowMS,
 				)
 				if execErr != nil {
@@ -981,12 +1029,13 @@ func (s *Service) dispatchPeriodicReviewRun(
 
 	repoURL := s.periodicReviewRepoURL(ctx, p.ID, cfg.Repo)
 	prompt := periodicreview.BuildReviewPrompt(p.Key, p.Name, cadence, cfg, snap, delta)
+	tokenReadOnly := snap.ServerWide && !cfg.AllowServerWideAutoFile
 
 	var lastErr error
 	if repoURL != "" && ownerID != 0 {
 		// Dispatch to the first model in the configured chain with an online runner.
 		for _, m := range chain {
-			inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun)
+			inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun, tokenReadOnly)
 			if err != nil {
 				lastErr = err
 				continue
@@ -1130,7 +1179,7 @@ func (s *Service) pollRunningPeriodicReviews(ctx context.Context) {
 			s.log.WarnContext(ctx, "load config for running periodic review", "run", id, "err", cfgErr)
 			continue
 		}
-		ownerID, ownerErr := s.resolvePeriodicReviewOwner(ctx, rec.ProjectID, storedOwnerID)
+		ownerID, ownerErr := s.pinnedPeriodicRunOwner(ctx, rec, storedOwnerID)
 		if ownerErr != nil {
 			s.log.WarnContext(ctx, "resolve owner for running periodic review", "run", id, "project", rec.ProjectKey, "err", ownerErr)
 		}
@@ -1213,9 +1262,10 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 		delta = *decoded
 	}
 	prompt := periodicreview.BuildReviewPrompt(p.Key, p.Name, rec.Cadence, cfg, snap, delta)
+	tokenReadOnly := snap.ServerWide && !cfg.AllowServerWideAutoFile
 
 	for _, m := range chain[startIdx:] {
-		inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun)
+		inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun, tokenReadOnly)
 		if err != nil {
 			continue
 		}
@@ -1376,7 +1426,7 @@ func (s *Service) finishPrimaryReview(
 		repoURL := s.periodicReviewRepoURL(ctx, rec.ProjectID, cfg.Repo)
 
 		if repoURL != "" && ownerID != 0 {
-			verifyInBytes, err := marshalPeriodicAgentJob(cfg.VerifyModel, vPrompt, repoURL, periodicreview.VerificationSchema, AgentRead)
+			verifyInBytes, err := marshalPeriodicAgentJob(cfg.VerifyModel, vPrompt, repoURL, periodicreview.VerificationSchema, AgentRead, false)
 			if err == nil && s.hasOnlineRunner(ctx, ownerID, JobReview, verifyInBytes) {
 				vJob, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{
 					Kind:      JobReview,
@@ -1503,6 +1553,8 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 	if byErr != nil {
 		s.log.WarnContext(ctx, "read periodic review job's agent", "run", rec.ID, "err", byErr)
 	}
+	snap := unmarshalSnapshot(rec.SnapshotJSON)
+	serverWideReadOnly := snap != nil && snap.ServerWide && !cfg.AllowServerWideAutoFile
 	kept := map[string]bool{}
 	var missing, offPolicy []string
 	for _, fi := range rep.FiledItems {
@@ -1531,12 +1583,12 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 		switch kind {
 		case "request":
 			requests = append(requests, fi)
-			if !cfg.AutoFileRequests {
+			if !cfg.AutoFileRequests || serverWideReadOnly {
 				offPolicy = append(offPolicy, fi.Key)
 			}
 		default:
 			issues = append(issues, fi)
-			if kind != "comment" && !cfg.AutoFileTasks {
+			if (kind != "comment" && !cfg.AutoFileTasks) || serverWideReadOnly {
 				offPolicy = append(offPolicy, fi.Key)
 			}
 		}
@@ -1709,7 +1761,7 @@ func (s *Service) pollVerifyingPeriodicReviews(ctx context.Context) {
 			s.log.WarnContext(ctx, "load config for verifying periodic review", "run", id, "err", cfgErr)
 			continue
 		}
-		ownerID, ownerErr := s.resolvePeriodicReviewOwner(ctx, rec.ProjectID, storedOwnerID)
+		ownerID, ownerErr := s.pinnedPeriodicRunOwner(ctx, rec, storedOwnerID)
 		if ownerErr != nil {
 			s.log.WarnContext(ctx, "resolve owner for verifying periodic review", "run", id, "project", rec.ProjectKey, "err", ownerErr)
 		}
@@ -2014,7 +2066,7 @@ func (s *Service) periodicRunRow(ctx context.Context, runID int64) (*periodicRun
 	var pageCat string
 	var startedAt int64
 	err := s.db.R.QueryRowContext(ctx, `
-		SELECT r.id, r.project_id, p.key, r.cadence, r.period_key, r.trigger_kind, r.status, r.model,
+		SELECT r.id, r.project_id, coalesce(r.owner_user_id, 0), p.key, r.cadence, r.period_key, r.trigger_kind, r.status, r.model,
 			r.runner_job_id, r.verify_job_id, r.page_id, coalesce(pg.category, ''), pg.number,
 			r.snapshot_json, r.deltas_json, r.report_json, r.report_text, r.verification_json,
 			r.findings_count, r.filed_issues_json, r.filed_requests_json, r.coverage_verified,
@@ -2025,7 +2077,7 @@ func (s *Service) periodicRunRow(ctx context.Context, runID int64) (*periodicRun
 		WHERE r.id = ?`,
 		runID,
 	).Scan(
-		&rec.ID, &rec.ProjectID, &rec.ProjectKey, &rec.Cadence, &rec.PeriodKey, &rec.TriggerKind, &rec.Status, &rec.Model,
+		&rec.ID, &rec.ProjectID, &rec.OwnerUserID, &rec.ProjectKey, &rec.Cadence, &rec.PeriodKey, &rec.TriggerKind, &rec.Status, &rec.Model,
 		&runnerJobID, &verifyJobID, &pageID, &pageCat, &pageNum,
 		&rec.SnapshotJSON, &rec.DeltasJSON, &rec.ReportJSON, &rec.ReportText, &rec.VerificationJSON,
 		&rec.FindingsCount, &rec.FiledIssuesJSON, &rec.FiledRequestsJSON, &covVerified,
@@ -2175,24 +2227,85 @@ func (s *Service) projectHasOnlyAdmins(ctx context.Context, projectID int64) (bo
 	return n == 0, nil
 }
 
-func marshalPeriodicAgentJob(m periodicreview.ModelChoice, prompt, repoURL, schema, permission string) (json.RawMessage, error) {
+func marshalPeriodicAgentJob(m periodicreview.ModelChoice, prompt, repoURL, schema, permission string, tokenReadOnly bool) (json.RawMessage, error) {
 	in := AgentJob{
-		CLI:        m.CLI,
-		Model:      m.Model,
-		Effort:     m.Effort,
-		Prompt:     prompt,
-		Repo:       repoURL,
-		Permission: permission,
-		JSONSchema: schema,
+		CLI:           m.CLI,
+		Model:         m.Model,
+		Effort:        m.Effort,
+		Prompt:        prompt,
+		Repo:          repoURL,
+		Permission:    permission,
+		TokenReadOnly: tokenReadOnly,
+		JSONSchema:    schema,
 	}
 	if permission == AgentRead {
 		in.ReadOnly = true
+		in.TokenReadOnly = false
 	}
 	b, err := json.Marshal(in)
 	if err != nil {
 		return nil, err
 	}
 	return json.RawMessage(b), nil
+}
+
+// pinnedPeriodicRunOwner keeps every job of a periodic review run (primary,
+// fallback, verify) on the user who owned the run at creation time (WP-2388),
+// rather than re-reading the config's current saver if someone edits settings
+// while the run is in flight.
+func (s *Service) pinnedPeriodicRunOwner(ctx context.Context, rec *periodicRunRecord, storedOwnerID int64) (int64, error) {
+	if rec != nil && rec.OwnerUserID > 0 {
+		return s.resolvePeriodicReviewOwner(ctx, rec.ProjectID, rec.OwnerUserID)
+	}
+	return s.resolvePeriodicReviewOwner(ctx, rec.ProjectID, storedOwnerID)
+}
+
+// runQuietTriage runs an optional cheap/free gateway model over a
+// deterministically clean snapshot to check for subtle out-of-scope anomalies.
+// Strictly filters out Paid and CLI models so quiet triage never burns paid
+// frontier quota. Errors or unavailable free models stay quiet.
+func (s *Service) runQuietTriage(ctx context.Context, projectKey, cadence string, snap periodicreview.Snapshot, delta periodicreview.Delta) (periodicreview.TriageDecision, bool) {
+	if s.LLM == nil {
+		return periodicreview.TriageDecision{}, false
+	}
+	freeChain := s.freeGatewayChain(ctx, "automation", "review")
+	if len(freeChain) == 0 {
+		return periodicreview.TriageDecision{}, false
+	}
+	loadPeriodicReviewSchemas()
+	tctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+
+	var dec periodicreview.TriageDecision
+	prompt := periodicreview.BuildQuietTriagePrompt(projectKey, cadence, snap, delta)
+	_, err := s.runAIWith(tctx, "periodic_triage", freeChain,
+		"You are a conservative free-tier health triage gate. Escalate ONLY on concrete out-of-scope anomalies. Return valid JSON matching the schema.",
+		prompt, periodicTriageSchema, &dec)
+	if err != nil {
+		s.log.DebugContext(ctx, "quiet periodic review free triage skipped", "project", projectKey, "cadence", cadence, "err", err)
+		return periodicreview.TriageDecision{}, false
+	}
+	return dec, true
+}
+
+func (s *Service) freeGatewayChain(ctx context.Context, tasks ...string) []ChainModel {
+	for _, task := range tasks {
+		chain, err := s.taskChain(ctx, task)
+		if err != nil || len(chain) == 0 {
+			continue
+		}
+		var free []ChainModel
+		for _, cm := range chain {
+			if cm.Paid || cm.CLI != "" || strings.TrimSpace(cm.Model) == "" {
+				continue
+			}
+			free = append(free, cm)
+		}
+		if len(free) > 0 {
+			return free
+		}
+	}
+	return nil
 }
 
 func extractStepJobAnswer(result map[string]any) (string, json.RawMessage) {

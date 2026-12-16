@@ -42,8 +42,8 @@ func TestPeriodicReviewMigrationAndConfig(t *testing.T) {
 	if view.Config.Model.CLI != periodicreview.DefaultModelCLI || view.Config.Model.Model != periodicreview.DefaultModelName {
 		t.Errorf("default model = %+v", view.Config.Model)
 	}
-	if len(view.Config.Checks) != 18 {
-		t.Errorf("default checks = %d, want 18", len(view.Config.Checks))
+	if len(view.Config.Checks) != 19 {
+		t.Errorf("default checks = %d, want 19", len(view.Config.Checks))
 	}
 	if len(view.Heartbeat) != 3 {
 		t.Errorf("heartbeat count = %d, want 3", len(view.Heartbeat))
@@ -82,8 +82,8 @@ func TestPeriodicReviewMigrationAndConfig(t *testing.T) {
 	if updated.Config.Daily.ExtraPrompt != "Watch database lock contention closely." {
 		t.Errorf("ExtraPrompt = %q", updated.Config.Daily.ExtraPrompt)
 	}
-	if len(updated.Config.Checks) != 19 {
-		t.Errorf("checks = %d, want 19", len(updated.Config.Checks))
+	if len(updated.Config.Checks) != 20 {
+		t.Errorf("checks = %d, want 20", len(updated.Config.Checks))
 	}
 	if updated.Config.Checks[0].Enabled {
 		t.Error("expected disabled builtin check to stay disabled")
@@ -718,7 +718,7 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 			t.Fatalf("unexpected verify AgentJob: %+v", vIn)
 		}
 
-		// Verifier intentionally reports only 2 of the 8 daily checks -> fail-closed marks remaining 6 as missed.
+		// Verifier intentionally reports only 2 of the 9 daily checks -> fail-closed marks remaining 7 as missed.
 		verifyStructured := map[string]any{
 			"summary": "Only ci_backlog and alerts_and_problems were checked.",
 			"checks": []map[string]any{
@@ -741,7 +741,7 @@ func TestPeriodicReviewFullLifecycleAndFallback(t *testing.T) {
 		if done.CoverageVerified == nil || *done.CoverageVerified {
 			t.Fatalf("expected fail-closed CoverageVerified=false, got %v", done.CoverageVerified)
 		}
-		if done.Verification == nil || done.Verification.CheckedCount != 2 || done.Verification.MissedCount != 6 || done.Verification.AllChecked {
+		if done.Verification == nil || done.Verification.CheckedCount != 2 || done.Verification.MissedCount != 7 || done.Verification.AllChecked {
 			t.Fatalf("unexpected verification = %+v", done.Verification)
 		}
 
@@ -904,11 +904,15 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 
 	// 1. Admin-only project: scheduled & manual runs DO include server-wide telemetry
 	// in the stored snapshot and LLM prompt; the report stays on the run (no project Page).
+	// Opt into AllowServerWideAutoFile here to verify redaction of filed items when an admin enables it
+	// (default false is verified separately in TestPeriodicReviewServerWideReadOnlyToken).
 	cfg := periodicreview.DefaultConfig()
 	cfg.Enabled = true
+	cfg.AllowServerWideAutoFile = true
 	cfg.TimeZone = "UTC"
 	cfg.Daily.Enabled = true
 	cfg.Daily.At = "07:00"
+	cfg.Daily.WakeOnlyOnChange = false
 	cfg.Weekly.Enabled = false
 	cfg.Monthly.Enabled = false
 	cfg.VerifyCoverage = false
