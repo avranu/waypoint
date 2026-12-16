@@ -1579,6 +1579,16 @@ type AuditHelperRun struct {
 	Model      string `json:"model,omitempty"`
 	JudgeModel string `json:"judge_model,omitempty"`
 	DiffType   string `json:"diff_type,omitempty"`
+	// InputTokens already includes both cache-write counts: a total is
+	// input + output + cache read.
+	InputTokens        int64    `json:"input_tokens,omitempty"`
+	OutputTokens       int64    `json:"output_tokens,omitempty"`
+	CacheReadTokens    int64    `json:"cache_read_tokens,omitempty"`
+	CacheWrite5mTokens int64    `json:"cache_write_5m_tokens,omitempty"`
+	CacheWrite1hTokens int64    `json:"cache_write_1h_tokens,omitempty"`
+	LLMCalls           int      `json:"llm_calls,omitempty"`
+	DetSkipped         int      `json:"det_skipped,omitempty"`
+	Sessions           []string `json:"sessions,omitempty"`
 }
 
 // PanelLead is one problem a panel check raised. Why is set only on one that
@@ -1654,7 +1664,37 @@ func helperRunsOf(result map[string]any) []AuditHelperRun {
 		r.Model = excerpt(strings.TrimSpace(r.Model), 80)
 		r.JudgeModel = excerpt(strings.TrimSpace(r.JudgeModel), 80)
 		r.DiffType = excerpt(strings.TrimSpace(r.DiffType), 40)
+		r.InputTokens = max(r.InputTokens, 0)
+		r.OutputTokens = max(r.OutputTokens, 0)
+		r.CacheReadTokens = max(r.CacheReadTokens, 0)
+		r.CacheWrite5mTokens = max(r.CacheWrite5mTokens, 0)
+		r.CacheWrite1hTokens = max(r.CacheWrite1hTokens, 0)
+		r.LLMCalls = max(r.LLMCalls, 0)
+		r.DetSkipped = max(r.DetSkipped, 0)
+		r.Sessions = cleanHelperSessions(r.Sessions)
 		out = append(out, r)
+	}
+	return out
+}
+
+const helperSessionsMax = 100
+
+func cleanHelperSessions(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, s := range in {
+		s = excerpt(strings.TrimSpace(s), 120)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+		if len(out) >= helperSessionsMax {
+			break
+		}
 	}
 	return out
 }
@@ -1779,6 +1819,14 @@ func (s *Service) insertHelperRuns(ctx context.Context, t *tx, auditID int64, ru
 		b, _ := json.Marshal(l)
 		return string(b)
 	}
+	asSessionsJSON := func(ss []string) string {
+		ss = cleanHelperSessions(ss)
+		if len(ss) == 0 {
+			return "[]"
+		}
+		b, _ := json.Marshal(ss)
+		return string(b)
+	}
 	for _, r := range runs {
 		if r.Reused {
 			var key string
@@ -1789,13 +1837,26 @@ func (s *Service) insertHelperRuns(ctx context.Context, t *tx, auditID int64, ru
 				continue
 			}
 			k1, k2, k3 := roundAuditKeys(round)
+			var existingSessions string
+			_ = t.QueryRowContext(ctx, `SELECT coalesce(session_ids, '[]') FROM audit_helper_runs WHERE id = ?`, r.Row).Scan(&existingSessions)
+			var mergedSessions []string
+			_ = json.Unmarshal([]byte(existingSessions), &mergedSessions)
+			mergedSessions = append(mergedSessions, r.Sessions...)
 			res, err := t.ExecContext(ctx, `UPDATE audit_helper_runs SET
 				leads = CASE WHEN answered AND NOT ? THEN leads ELSE ? END,
 				cut = CASE WHEN answered AND NOT ? THEN cut ELSE ? END,
 				dropped = CASE WHEN answered AND NOT ? THEN dropped ELSE ? END,
-				cost_usd = cost_usd + ?, answered = (answered OR ?)
+				cost_usd = cost_usd + ?, answered = (answered OR ?),
+				input_tokens = input_tokens + ?, output_tokens = output_tokens + ?,
+				cache_read_tokens = cache_read_tokens + ?, cache_write_5m_tokens = cache_write_5m_tokens + ?,
+				cache_write_1h_tokens = cache_write_1h_tokens + ?, llm_calls = llm_calls + ?,
+				det_skipped = det_skipped + ?, session_ids = ?
 				WHERE id = ? AND audit_id IN (SELECT id FROM code_audits WHERE request_key IN (?, ?, ?) OR request_key LIKE ?)`,
-				answered, asJSON(r.Leads), answered, asJSON(r.Cut), answered, r.Dropped, max(r.CostUSD, 0), answered, r.Row, k1, k2, k3, roundFamilyPrefix(round))
+				answered, asJSON(r.Leads), answered, asJSON(r.Cut), answered, r.Dropped, max(r.CostUSD, 0), answered,
+				max(r.InputTokens, 0), max(r.OutputTokens, 0), max(r.CacheReadTokens, 0),
+				max(r.CacheWrite5mTokens, 0), max(r.CacheWrite1hTokens, 0), max(r.LLMCalls, 0),
+				max(r.DetSkipped, 0), asSessionsJSON(mergedSessions),
+				r.Row, k1, k2, k3, roundFamilyPrefix(round))
 			if err != nil {
 				return err
 			}
@@ -1810,8 +1871,9 @@ func (s *Service) insertHelperRuns(ctx context.Context, t *tx, auditID int64, ru
 		}
 		from, to := helperRange(r.From, r.To)
 		var helperRowID int64
-		if err := t.QueryRowContext(ctx, `INSERT INTO audit_helper_runs(audit_id, check_name, state, error, leads, cut, dropped, cost_usd, ms, answered, from_sha, to_sha, model, judge_model, diff_type, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
-			auditID, r.Check, r.State, r.Error, asJSON(r.Leads), asJSON(r.Cut), r.Dropped, r.CostUSD, r.MS, answered, from, to, r.Model, r.JudgeModel, r.DiffType, at).Scan(&helperRowID); err != nil {
+		if err := t.QueryRowContext(ctx, `INSERT INTO audit_helper_runs(audit_id, check_name, state, error, leads, cut, dropped, cost_usd, ms, answered, from_sha, to_sha, model, judge_model, diff_type, input_tokens, output_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens, llm_calls, det_skipped, session_ids, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+			auditID, r.Check, r.State, r.Error, asJSON(r.Leads), asJSON(r.Cut), r.Dropped, r.CostUSD, r.MS, answered, from, to, r.Model, r.JudgeModel, r.DiffType,
+			max(r.InputTokens, 0), max(r.OutputTokens, 0), max(r.CacheReadTokens, 0), max(r.CacheWrite5mTokens, 0), max(r.CacheWrite1hTokens, 0), max(r.LLMCalls, 0), max(r.DetSkipped, 0), asSessionsJSON(r.Sessions), at).Scan(&helperRowID); err != nil {
 			return err
 		}
 		if r.Check != helperVerify && r.Check != helperCombine {
@@ -2321,7 +2383,7 @@ func (s *Service) helperRuns(ctx context.Context, auditID int64) ([]AuditHelperR
 }
 
 func (s *Service) helperRunsQ(ctx context.Context, q queryer, auditID int64) ([]AuditHelperRun, error) {
-	rows, err := q.QueryContext(ctx, `SELECT check_name, state, error, leads, cut, dropped, cost_usd, ms, answered, id, from_sha, to_sha, coalesce(model, ''), coalesce(judge_model, ''), coalesce(diff_type, '') FROM audit_helper_runs WHERE audit_id = ? ORDER BY id`, auditID)
+	rows, err := q.QueryContext(ctx, `SELECT check_name, state, error, leads, cut, dropped, cost_usd, ms, answered, id, from_sha, to_sha, coalesce(model, ''), coalesce(judge_model, ''), coalesce(diff_type, ''), input_tokens, output_tokens, cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens, llm_calls, det_skipped, coalesce(session_ids, '[]') FROM audit_helper_runs WHERE audit_id = ? ORDER BY id`, auditID)
 	if err != nil {
 		return nil, err
 	}
@@ -2329,12 +2391,13 @@ func (s *Service) helperRunsQ(ctx context.Context, q queryer, auditID int64) ([]
 	var out []AuditHelperRun
 	for rows.Next() {
 		var r AuditHelperRun
-		var leads, cut string
-		if err := rows.Scan(&r.Check, &r.State, &r.Error, &leads, &cut, &r.Dropped, &r.CostUSD, &r.MS, &r.Answered, &r.Row, &r.From, &r.To, &r.Model, &r.JudgeModel, &r.DiffType); err != nil {
+		var leads, cut, sessions string
+		if err := rows.Scan(&r.Check, &r.State, &r.Error, &leads, &cut, &r.Dropped, &r.CostUSD, &r.MS, &r.Answered, &r.Row, &r.From, &r.To, &r.Model, &r.JudgeModel, &r.DiffType, &r.InputTokens, &r.OutputTokens, &r.CacheReadTokens, &r.CacheWrite5mTokens, &r.CacheWrite1hTokens, &r.LLMCalls, &r.DetSkipped, &sessions); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(leads), &r.Leads)
 		_ = json.Unmarshal([]byte(cut), &r.Cut)
+		_ = json.Unmarshal([]byte(sessions), &r.Sessions)
 		out = append(out, r)
 	}
 	return out, rows.Err()
