@@ -1937,9 +1937,9 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	// (offClaudeChainFrom: the chain's own first, else competentOffClaudeChain)
 	// so another competent non-Claude model is always tried before giving up
 	// (WP-2393). One aimed at a family already has that family's off-Claude
-	// models (aimAt), and no other family's stand in for them. An explicitly named Claude reviewer still obeys gate.chain
-	// (kept under soft reserve ceiling with autopilot off, bypassed under hard
-	// pause above).
+	// models (aimAt), and no other family's stand in for them. An explicitly
+	// named Claude reviewer still obeys gate.chain (kept under soft reserve
+	// ceiling with autopilot off, bypassed under hard pause above).
 	filterOffClaude := func(repo string) error {
 		if offOnly && in.targetFamily != "" {
 			return nil

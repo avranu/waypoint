@@ -391,10 +391,10 @@ func (s *Service) offClaudeOf(ctx context.Context, userID int64, bar, family str
 
 // offClaudeChainFrom is what an audit asked with chain, aimed at no family,
 // may run under low or paused Claude quota (WP-2393): chain's models that pass
-// offClaudeRunnable, in its order; with none, competentOffClaudeChain. auditForRound asks it for
-// the round's own audits and planReview reads it for what a :other audit
-// would ask, so the two never disagree on what was tried (reviews c10338,
-// c10340).
+// offClaudeRunnable, in its order; with none, competentOffClaudeChain.
+// auditForRound asks it for the round's own audits and planReview reads it for
+// what a :other audit would ask, so the two never disagree on what was tried
+// (reviews c10338, c10340).
 func (s *Service) offClaudeChainFrom(ctx context.Context, userID, projectID int64, repo, bar string, chain []AgentModel) []AgentModel {
 	if out := s.offClaudeOf(ctx, userID, bar, "", chain); len(out) > 0 {
 		return out
