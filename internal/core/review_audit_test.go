@@ -2153,20 +2153,19 @@ func TestReviewPanelGoesToReviewerBesideUnlikelyAudit(t *testing.T) {
 	})
 
 	// The sibling that held the panel died, and both the audit and the
-	// reviewer ran without it: one fresh reviewer runs the panel.
+	// reviewer ran without it: a reviewer that can't answer is replaced once by
+	// a fresh one, which runs the panel.
 	t.Run("a panel lost with its council sibling goes to one fresh reviewer", func(t *testing.T) {
 		t.Parallel()
 		a, box, roundID, au, rv := unlikelyRound(t)
 		sib, sibJob := siblingHoldsPanel(t, a, roundID, au)
 		c, _ := claim(t, a, box, GatewayCLI)
-		claim(t, a, box, "claude")
+		rc, _ := claim(t, a, box, "claude")
 		a.finishAudit(c, "done", "Primary bare finding")
+		a.finishAudit(rc, "failed")
 		a.sql(`UPDATE runner_jobs SET state = 'failed', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sibJob)
 		a.sql(`UPDATE code_audits SET status = 'failed', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sib)
 		a.tick(time.Second)
-		if got := a.auditStatus(rv.ID); got != AuditCancelled {
-			t.Errorf("the bare reviewer is %s", got)
-		}
 		fresh, err := a.s.roundReviewer(a.ctx, roundID)
 		if err != nil || fresh == nil || fresh.ID == rv.ID {
 			t.Fatalf("no fresh reviewer in place of #%d: %+v (%v)", rv.ID, fresh, err)
@@ -2179,6 +2178,46 @@ func TestReviewPanelGoesToReviewerBesideUnlikelyAudit(t *testing.T) {
 		a.tick(time.Second)
 		if again, err := a.s.roundReviewer(a.ctx, roundID); err != nil || again == nil || again.ID != fresh.ID {
 			t.Fatalf("the reviewer was replaced twice: %+v (%v)", again, err)
+		}
+	})
+
+	// Audit 4682.1: a reviewer that ran bare too and still runs may answer; the
+	// round waits for it (reviewerFault bounds it) instead of cancelling it.
+	t.Run("a bare reviewer still running when the panel's holder dies is waited for", func(t *testing.T) {
+		t.Parallel()
+		a, box, roundID, au, rv := unlikelyRound(t)
+		sib, sibJob := siblingHoldsPanel(t, a, roundID, au)
+		c, _ := claim(t, a, box, GatewayCLI)
+		claim(t, a, box, "claude")
+		a.finishAudit(c, "done", "Primary bare finding")
+		a.sql(`UPDATE runner_jobs SET state = 'failed', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sibJob)
+		a.sql(`UPDATE code_audits SET status = 'failed', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sib)
+		a.tick(time.Second)
+		if got := a.auditStatus(rv.ID); got != AuditRunning {
+			t.Errorf("the bare reviewer that may still answer is %s", got)
+		}
+		if now, err := a.s.roundReviewer(a.ctx, roundID); err != nil || now == nil || now.ID != rv.ID {
+			t.Fatalf("round's reviewer = %+v (%v), want #%d kept", now, err, rv.ID)
+		}
+	})
+
+	// Audit 4682.2: a bare reviewer that answered is used, not replaced.
+	t.Run("a bare reviewer that answered is used when the panel's holder dies", func(t *testing.T) {
+		t.Parallel()
+		a, box, roundID, au, rv := unlikelyRound(t)
+		sib, sibJob := siblingHoldsPanel(t, a, roundID, au)
+		c, _ := claim(t, a, box, GatewayCLI)
+		rc, _ := claim(t, a, box, "claude")
+		a.finishAudit(c, "done", "Primary bare finding")
+		a.finishAudit(rc, "done", "Reviewer bare finding")
+		a.sql(`UPDATE runner_jobs SET state = 'failed', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sibJob)
+		a.sql(`UPDATE code_audits SET status = 'failed', finished_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), sib)
+		a.tick(time.Second)
+		if now, err := a.s.roundReviewer(a.ctx, roundID); err != nil || now == nil || now.ID != rv.ID {
+			t.Fatalf("round's reviewer = %+v (%v), want the answered #%d kept", now, err, rv.ID)
+		}
+		if review := reviewOf(t, a); !strings.Contains(review, "Reviewer bare finding") {
+			t.Errorf("review prompt lacks the reviewer's finding: %q", review)
 		}
 	})
 

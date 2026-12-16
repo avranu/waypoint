@@ -739,9 +739,11 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 //     the siblings' settled onto them (settleCouncilSiblings), as any round
 //     with a council does. Its reviewer has nothing a lacks, so it isn't
 //     waited for;
-//   - nobody, its holder having ended without an answer: the reviewer is
-//     replaced once by a fresh one (fresh, freePanelHolder), which a runner
-//     then gives the panel. With none, ok is false, and a's findings go with
+//   - nobody, its holder having ended without an answer: the round's reviewer,
+//     if it ran without the panel too, is waited for and used once it answers
+//     (planOnPanelHolder); one that can't is replaced once by a fresh one
+//     (fresh, freePanelHolder), which a runner then gives the panel. With
+//     none, ok is false, and a's findings go with
 //     what the round's Haiku checks confirmed (findingsWithPanel, audit
 //     4635.1).
 func (s *Service) planWithoutPanel(ctx context.Context, st *stepRow, review *roundRow, a *CodeAudit, first *beforePR, own reviewPlan, who string, note func(string) error, fresh func() (string, error), roundAuditAt, now int64) (plan reviewPlan, ok bool, err error) {
@@ -754,16 +756,17 @@ func (s *Service) planWithoutPanel(ctx context.Context, st *stepRow, review *rou
 		if err != nil {
 			return reviewPlan{}, false, err
 		}
-		if holder != 0 {
-			if rv == nil || rv.ID != holder {
-				return reviewPlan{}, false, nil
-			}
-			if plan, ok, err := s.planOnPanelHolder(ctx, st, review, a, rv, first, own, who, note, roundAuditAt, now); err != nil || ok {
+		if holder != 0 && (rv == nil || rv.ID != holder) {
+			return reviewPlan{}, false, nil
+		}
+		// With no holder left, a reviewer that ran without the panel too may
+		// still answer: it is waited for (reviewerFault bounds it) and its
+		// findings used once it is done, as any reviewer's. Only one that
+		// can't is replaced.
+		if rv != nil {
+			if plan, ok, err := s.planOnPanelHolder(ctx, st, review, a, rv, first, own, who, note, roundAuditAt, now, holder != 0); err != nil || ok {
 				return plan, ok, err
 			}
-		} else {
-			// A reviewer that ran without the panel too has nothing to wait for.
-			s.dropReviewer(ctx, rv)
 		}
 		// A round replaces its reviewer once, so this ends by the second pass.
 		if freed, err := s.freePanelHolder(ctx, st, review, first, rv); err != nil || !freed {
@@ -787,13 +790,17 @@ func (s *Service) planWithoutPanel(ctx context.Context, st *stepRow, review *rou
 // when rv can't answer (it ended otherwise, read nothing, or reviewerFault
 // gave up on it, which drops it); planWithoutPanel then says what the round
 // does.
-func (s *Service) planOnPanelHolder(ctx context.Context, st *stepRow, review *roundRow, a, rv *CodeAudit, first *beforePR, own reviewPlan, who string, note func(string) error, roundAuditAt, now int64) (plan reviewPlan, ok bool, err error) {
+func (s *Service) planOnPanelHolder(ctx context.Context, st *stepRow, review *roundRow, a, rv *CodeAudit, first *beforePR, own reviewPlan, who string, note func(string) error, roundAuditAt, now int64, holds bool) (plan reviewPlan, ok bool, err error) {
 	if rv.Status == AuditQueued || rv.Status == AuditRunning {
 		fault, err := s.reviewerFault(ctx, rv, review.createdAt, now)
 		if err != nil {
 			return reviewPlan{}, false, err
 		}
 		if fault == "" {
+			if !holds {
+				return reviewPlan{wait: fmt.Sprintf("waiting for %s (a new Claude Code session) of %s: %s audit #%d has ended without the Haiku checks, and no audit has them now",
+					reviewerLabel(rv), review.label(), who, a.ID)}, true, nil
+			}
 			return reviewPlan{wait: fmt.Sprintf("waiting for %s (a new Claude Code session) of %s: it runs the Haiku checks %s audit #%d, which has ended, left to it",
 				reviewerLabel(rv), review.label(), who, a.ID)}, true, nil
 		}
@@ -812,6 +819,9 @@ func (s *Service) planOnPanelHolder(ctx context.Context, st *stepRow, review *ro
 			return reviewPlan{}, false, nil
 		}
 		why := fmt.Sprintf("%s audit #%d ended without the Haiku checks, which %s ran; the round uses its findings", upperFirst(who), a.ID, reviewerLabel(rv))
+		if !holds {
+			why = fmt.Sprintf("%s audit #%d ended without the Haiku checks, and so did %s; the round uses its findings", upperFirst(who), a.ID, reviewerLabel(rv))
+		}
 		if err := note(why); err != nil {
 			return reviewPlan{}, false, err
 		}
