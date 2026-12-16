@@ -2736,6 +2736,10 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 			// were made for Claude Code: Antigravity has its own limit and
 			// its own runners.
 			if wait := s.roundRunnerWait(ctx, b, pr, assessorCLI); wait != "" {
+				// The next sweeps wait on Antigravity without reading the
+				// ledger again (raiseWhileHeld).
+				raised := *plan
+				s.heldLooked.Store(pr.ID, heldLook{work: heldWork(b, pr, round, planned), at: s.now(), raised: &raised})
 				return dispatched{why: wait, wait: wait, cli: assessorCLI}
 			}
 			if why := noRunner(assessorCLI); why != "" {

@@ -126,7 +126,7 @@ func TestBabysitAssessorHandoverDoesNotLoopOnClaudeRunner(t *testing.T) {
 	})
 	be.step()
 	b = be.babysit()
-	if b.State != BabysitWorking || len(be.jobs()) != 3 || !b.Rounds[3].Assessor || b.Rounds[3].CLI != assessorCLI {
+	if b.State != BabysitWorking || len(be.jobs()) != 3 || len(b.Rounds) != 4 || !b.Rounds[3].Assessor || b.Rounds[3].CLI != assessorCLI {
 		t.Fatalf("recovered state=%s rounds=%+v jobs=%v", b.State, b.Rounds, be.jobs())
 	}
 	if in := be.jobInput(be.jobs()[2]); in.CLI != assessorCLI || in.Model != assessorModel {
@@ -728,7 +728,8 @@ func TestBabysitLedgerAssessorDoesNotWaitForClaude(t *testing.T) {
 // raiseWhileHeld reads the ledger of a held round only: it parks one whose
 // ledger says the assessor's fix didn't hold even while Antigravity is
 // limited, leaves a round that can go now or that a fault holds to the
-// dispatch, and doesn't classify the same held work again each sweep (4800.1).
+// dispatch, and doesn't classify the same held work again each sweep, whether
+// the ledger leaves the round or raises it (4800.1, 4816.1).
 func TestRaiseWhileHeld(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline()
@@ -741,14 +742,19 @@ func TestRaiseWhileHeld(t *testing.T) {
 	be.poll()
 	be.start(pr)
 	pr = be.pr(pr.Number)
-	try := func(planned rung, fixer BabysitRound, limited string) (rung, bool) {
-		t.Helper()
+	held := func(fixer BabysitRound, limited ...string) (*Babysit, *BabysitRound) {
 		fixer.N, fixer.SHA, fixer.PushSHA = 1, "8888888bbbb", "9999999cccc"
 		b := be.babysit()
 		b.Round, b.RoundSHA, b.JobID, b.Rounds = 1, fixer.SHA, 0, []BabysitRound{fixer}
-		b.limits = map[string]cliLimit{limited: {Until: be.clockNow().Add(72 * time.Hour).UnixMilli()}}
-		round := BabysitRound{N: 2, SHA: pr.HeadSHA, At: be.clockNow(), Checks: []string{"ci / test"}}
-		return be.s.raiseWhileHeld(be.ctx, b, pr, &round, roundPlan{rung: planned}).rung, round.Ledger != nil
+		b.limits = map[string]cliLimit{}
+		for _, cli := range limited {
+			b.limits[cli] = cliLimit{Until: be.clockNow().Add(72 * time.Hour).UnixMilli()}
+		}
+		return b, &BabysitRound{N: 2, SHA: pr.HeadSHA, At: be.clockNow(), Checks: []string{"ci / test"}}
+	}
+	try := func(planned rung, fixer BabysitRound, limited ...string) (rung, bool) {
+		b, round := held(fixer, limited...)
+		return be.s.raiseWhileHeld(be.ctx, b, pr, round, roundPlan{rung: planned}).rung, round.Ledger != nil
 	}
 	check := []string{"ci / test"}
 	strong := BabysitRound{Pushed: true, Strong: true, Checks: check}
@@ -767,21 +773,40 @@ func TestRaiseWhileHeld(t *testing.T) {
 		{"assessor fix back, antigravity limited", rungAssessor, assessor, assessorCLI, rungPark, true},
 		{"base fix back, claude limited", rungBase, BabysitRound{Pushed: true, Checks: check}, claudeCLI, rungBase, false},
 	} {
+		be.s.heldLooked.Clear()
 		if got, read := try(c.planned, c.fixer, c.limited); got != c.want || read != c.read {
 			t.Errorf("%s: rung %v, ledger read %v; want %v, %v", c.name, got, read, c.want, c.read)
 		}
 	}
 	// A strong round that fixed something else leaves the round on Claude
-	// Code; its ledger is read again only after heldLookFor.
+	// Code, and one whose own fix came back raises it to an assessor that
+	// Antigravity's limit holds: either ledger is read again only after
+	// heldLookFor.
 	other := BabysitRound{Pushed: true, Strong: true, Checks: []string{"ci / lint"}}
-	for i, want := range []bool{true, false, true} {
-		if i == 2 {
-			be.setClock(be.clockNow().Add(heldLookFor))
-			be.runnerOnline()
+	for _, c := range []struct {
+		fixer BabysitRound
+		want  rung
+	}{{other, rungBase}, {strong, rungAssessor}} {
+		be.s.heldLooked.Clear()
+		for i, want := range []bool{true, false, true} {
+			if i == 2 {
+				be.setClock(be.clockNow().Add(heldLookFor))
+				be.runnerOnline()
+			}
+			if got, read := try(rungBase, c.fixer, claudeCLI, assessorCLI); got != c.want || read != want {
+				t.Errorf("to rung %v, look %d: rung %v, ledger read %v, want %v", c.want, i+1, got, read, want)
+			}
 		}
-		if got, read := try(rungBase, other, claudeCLI); got != rungBase || read != want {
-			t.Errorf("look %d: rung %v, ledger read %v, want %v", i+1, got, read, want)
-		}
+	}
+	// With Claude Code free it is dispatchRound that reads the ledger and
+	// waits for Antigravity; the next sweep doesn't read it again.
+	be.s.heldLooked.Clear()
+	b, round := held(strong, assessorCLI)
+	if d := be.s.dispatchRound(be.ctx, b, pr, round, &roundPlan{rung: rungBase}, nil); d.job != 0 || !strings.Contains(d.wait, "Antigravity usage limit") {
+		t.Fatalf("dispatched into Antigravity's limit: %+v", d)
+	}
+	if got, read := try(rungBase, strong, assessorCLI); got != rungAssessor || read {
+		t.Errorf("after a dispatch that waits: rung %v, ledger read %v", got, read)
 	}
 	// A fault holds every CLI's rounds.
 	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET fault_until = ?, fault_tries = 1, fault_text = 'clone failed' WHERE id = ?`,

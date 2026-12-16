@@ -196,22 +196,32 @@ func raiseForLedger(b *Babysit, plan roundPlan, round *BabysitRound) roundPlan {
 	return plan
 }
 
-// heldLook is a round raiseWhileHeld found its ledger leaves where it was
-// planned: what the round was for, and when.
+// heldLook is what the ledger made of a round that couldn't go yet: what the
+// round was for, when that was read, and the assessor plan the ledger raised
+// it to (nil: it stays on the CLI it was planned for).
 type heldLook struct {
-	work string
-	at   time.Time
+	work   string
+	at     time.Time
+	raised *roundPlan
 }
 
 // heldLookFor is how long a heldLook holds. Classifying reads files from the
 // forge and the sweep runs every minute, while a usage limit can last days.
 const heldLookFor = 15 * time.Minute
 
+// heldWork names the work of a round planned on a rung, as a heldLook keeps it.
+func heldWork(b *Babysit, pr *PullRequest, round *BabysitRound, planned rung) string {
+	return fmt.Sprintf("%d %d %d %s %t %q %q %q", b.ID, round.N, planned, pr.HeadSHA, round.Conflict, round.Checks, round.Comments, round.Findings)
+}
+
 // raiseWhileHeld is raiseForLedger for a round its planned CLI can't take now
 // (a usage limit, no runner ready), before anything waits on that CLI or picks
 // an owner by it: the ledger may send the round to the assessor, which runs on
 // another CLI, or park it, and neither has that CLI to wait for. A round that
-// can go now, or that a fault holds on every CLI, is left to dispatchRound.
+// can go now, or that a fault holds on every CLI, is left to dispatchRound,
+// unless a heldLook (its own or dispatchRound's) already says the ledger
+// raises it. A park isn't kept: it ends the wait, and a person's answer
+// changes what the ledger says.
 func (s *Service) raiseWhileHeld(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan roundPlan) roundPlan {
 	// Only the fix of a strong or an assessor round coming back changes the
 	// CLI or parks (raiseForLedger).
@@ -219,6 +229,15 @@ func (s *Service) raiseWhileHeld(ctx context.Context, b *Babysit, pr *PullReques
 		return r.Pushed && (r.Assessor || roundIsStrong(r) && plan.rung < rungAssessor)
 	}) || s.faultWait(ctx, b) != "" {
 		return plan
+	}
+	work := heldWork(b, pr, round, plan.rung)
+	if v, ok := s.heldLooked.Load(pr.ID); ok {
+		if l := v.(heldLook); l.work == work && s.now().Sub(l.at) < heldLookFor {
+			if l.raised != nil {
+				return *l.raised
+			}
+			return plan
+		}
 	}
 	cli := roundCLI(plan.rung)
 	runners, err := s.ownerRunners(ctx, b.ownerID)
@@ -228,12 +247,6 @@ func (s *Service) raiseWhileHeld(ctx context.Context, b *Babysit, pr *PullReques
 	}
 	if slices.ContainsFunc(runners, cliReady(cli)) && s.limitWait(ctx, b, cli) == "" {
 		return plan
-	}
-	work := fmt.Sprintf("%d %d %d %s %t %q %q %q", b.ID, round.N, plan.rung, pr.HeadSHA, round.Conflict, round.Checks, round.Comments, round.Findings)
-	if v, ok := s.heldLooked.Load(pr.ID); ok {
-		if l := v.(heldLook); l.work == work && s.now().Sub(l.at) < heldLookFor {
-			return plan
-		}
 	}
 	var packet *PRTodo
 	if plan.rung == rungAssessor {
@@ -247,10 +260,14 @@ func (s *Service) raiseWhileHeld(ctx context.Context, b *Babysit, pr *PullReques
 	}
 	s.classifyLiveRound(ctx, b, pr, packet, round)
 	raised := raiseForLedger(b, plan, round)
-	if raised.rung == rungPark || roundCLI(raised.rung) != cli {
+	if raised.rung == rungPark {
 		return raised
 	}
-	s.heldLooked.Store(pr.ID, heldLook{work: work, at: s.now()})
+	look := heldLook{work: work, at: s.now()}
+	if roundCLI(raised.rung) != cli {
+		look.raised, plan = &raised, raised
+	}
+	s.heldLooked.Store(pr.ID, look)
 	return plan
 }
 
