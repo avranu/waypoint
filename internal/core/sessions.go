@@ -752,12 +752,12 @@ func (s *Service) EnsureCLISessionWithContext(ctx context.Context, actor *Actor,
 
 // RecordSessionActivity refreshes last_seen_at and records git context and
 // delivery targets for an already-registered session on CLI API calls
-// (WP-2361, WP-2458). Reads (isWrite=false) only refresh sessions already in
-// the working state so a read never revives an idle, waiting, or ended
-// session; this path never revives an explicitly ended session either. (A
-// non-Claude write is routed by the API to EnsureCLISessionWithContext, not
-// here, and that registration path does revive an ended row.)
-func (s *Service) RecordSessionActivity(ctx context.Context, actor *Actor, sessionID int64, cliID, machine, t3Thread, tmuxPane, branch, repo string, isWrite bool) {
+// (WP-2361, WP-2458). It only refreshes a session already in the working
+// state: the CLI's hooks say whether it is working, waiting or idle, and an
+// API call, read or write, never changes that. (A non-Claude write is routed
+// by the API to EnsureCLISessionWithContext, not here, and that registration
+// path does revive a row.)
+func (s *Service) RecordSessionActivity(ctx context.Context, actor *Actor, sessionID int64, cliID, machine, t3Thread, tmuxPane, branch, repo string) {
 	if actor == nil || actor.User == nil || actor.User.ID == 0 || actor.RunnerJob != 0 || sessionID == 0 {
 		return
 	}
@@ -776,12 +776,11 @@ func (s *Service) RecordSessionActivity(ctx context.Context, actor *Actor, sessi
 	e, ok := s.sessCache.m[key]
 	s.sessCache.mu.Unlock()
 	if ok && e.id == sessionID && now.Before(e.until) && !e.touchedAt.IsZero() && now.Sub(e.touchedAt) < cliSessionTouchEvery &&
-		((!isWrite && !e.working) ||
+		(!e.working ||
 			((t3Thread == "" || t3Thread == e.t3Thread || t3Thread == e.reqT3) &&
 				(tmuxPane == "" || tmuxPane == e.tmuxPane || tmuxPane == e.reqPane) &&
 				(branch == "" || branch == e.branch) &&
-				(repo == "" || strings.EqualFold(repo, e.repo)) &&
-				(!isWrite || e.working))) {
+				(repo == "" || strings.EqualFold(repo, e.repo)))) {
 		return
 	}
 	cacheResult := func(recT3, recPane, recBranch, recRepo string, working bool) {
@@ -811,17 +810,17 @@ func (s *Service) RecordSessionActivity(ctx context.Context, actor *Actor, sessi
 		s.sessCache.m[key] = cur
 		s.sessCache.mu.Unlock()
 	}
-	if !isWrite {
-		var curState, curT3, curPane, curBranch, curRepo string
-		var curEnded, curProject sql.NullInt64
-		if err := s.db.R.QueryRowContext(ctx, `SELECT state, ended_at, t3_thread_id, tmux_pane, branch, repo, project_id FROM agent_sessions WHERE id = ? AND user_id = ?`, sessionID, actor.User.ID).
-			Scan(&curState, &curEnded, &curT3, &curPane, &curBranch, &curRepo, &curProject); err != nil {
-			return
-		}
-		if curEnded.Valid || curState != SessionWorking {
-			cacheResult(curT3, curPane, curBranch, curRepo, false)
-			return
-		}
+	// Look without the write lock first: most sessions that aren't working
+	// have nothing to record.
+	var state, t3, pane, br, rp string
+	var ended sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT state, ended_at, t3_thread_id, tmux_pane, branch, repo FROM agent_sessions WHERE id = ? AND user_id = ?`, sessionID, actor.User.ID).
+		Scan(&state, &ended, &t3, &pane, &br, &rp); err != nil {
+		return
+	}
+	if ended.Valid || state != SessionWorking {
+		cacheResult(t3, pane, br, rp, false)
+		return
 	}
 	at := now.UnixMilli()
 	var recT3, recPane, recBranch, recRepo string
@@ -834,17 +833,11 @@ func (s *Service) RecordSessionActivity(ctx context.Context, actor *Actor, sessi
 			return err
 		}
 		recT3, recPane, recBranch, recRepo = curT3, curPane, curBranch, curRepo
-		if curEnded.Valid || curState == SessionEnded {
-			return nil
-		}
-		if !isWrite && curState != SessionWorking {
+		if curEnded.Valid || curState != SessionWorking {
 			return nil
 		}
 		sets := []string{"last_seen_at = max(last_seen_at, ?)"}
 		args := []any{at}
-		if isWrite && curState != SessionWorking {
-			sets = append(sets, "state = 'working'")
-		}
 		isWorking = true
 		if t3Thread != "" && curT3 == "" {
 			sets, args = append(sets, "t3_thread_id = ?"), append(args, t3Thread)
@@ -885,8 +878,9 @@ func (s *Service) RecordSessionActivity(ctx context.Context, actor *Actor, sessi
 
 // HeartbeatSession records an explicit liveness heartbeat for the calling
 // agent session (e.g. while `wp test` or `wp slot run` waits for a local slot
-// or runs tests; WP-2458). Always refreshes last_seen_at in the DB without
-// reviving an explicitly ended session.
+// or runs tests; WP-2458). Like RecordSessionActivity it only refreshes a
+// session that is working: a test left running in the background doesn't make
+// a session that stopped or waits for a person look busy.
 func (s *Service) HeartbeatSession(ctx context.Context, actor *Actor, cliID, machine, branch, repo string) error {
 	if actor == nil || actor.User == nil || actor.User.ID == 0 {
 		return ErrUnauthorized
@@ -916,10 +910,10 @@ func (s *Service) HeartbeatSession(ctx context.Context, actor *Actor, cliID, mac
 			return err
 		}
 		recBranch, recRepo = curBranch, curRepo
-		if curEnded.Valid || curState == SessionEnded {
+		if curEnded.Valid || curState != SessionWorking {
 			return nil
 		}
-		sets := []string{"last_seen_at = max(last_seen_at, ?)", "state = 'working'"}
+		sets := []string{"last_seen_at = max(last_seen_at, ?)"}
 		args := []any{at}
 		if branch != "" && branch != curBranch {
 			sets, args = append(sets, "branch = ?"), append(args, branch)

@@ -712,7 +712,7 @@ func TestRunnerJobActorCannotCreateOrTouchCLISession(t *testing.T) {
 	be.setClock(t0.Add(3 * time.Minute))
 
 	runnerActor.Session = sid
-	be.s.RecordSessionActivity(be.ctx, &runnerActor, sid, "real-cli", "box", "", "", pr.HeadRef, pr.Repo, true)
+	be.s.RecordSessionActivity(be.ctx, &runnerActor, sid, "real-cli", "box", "", "", pr.HeadRef, pr.Repo)
 	if err := be.s.HeartbeatSession(be.ctx, &runnerActor, "real-cli", "box", pr.HeadRef, pr.Repo); err != ErrForbidden {
 		t.Fatalf("HeartbeatSession as RunnerJob = %v, want ErrForbidden", err)
 	}
@@ -725,10 +725,10 @@ func TestRunnerJobActorCannotCreateOrTouchCLISession(t *testing.T) {
 	}
 }
 
-// WP-2458: RecordSessionActivity with isWrite=false (GET) refreshes last_seen_at
-// and branch for a working session, and never revives an idle, waiting, or ended
-// session; isWrite=true refreshes idle/waiting to working but never revives ended.
-func TestRecordSessionActivityReadVsWriteSemantics(t *testing.T) {
+// WP-2458, audit 4742.1 and 4742.7: RecordSessionActivity and HeartbeatSession
+// refresh last_seen_at and branch for a working session, and never change the
+// state of an idle, waiting or ended one, which its hooks own.
+func TestSessionActivityRefreshesOnlyWorkingSessions(t *testing.T) {
 	be := newBabysitEnv(t)
 	t0 := be.s.now()
 	live := *be.admin
@@ -742,61 +742,83 @@ func TestRecordSessionActivityReadVsWriteSemantics(t *testing.T) {
 	}
 	sid := res.Session
 
-	// 1. Working session: GET (isWrite=false) after 2m refreshes last_seen_at and records branch/repo.
+	// 1. Working session: activity after 2m refreshes last_seen_at and records branch/repo.
 	t1 := t0.Add(2 * time.Minute)
 	be.setClock(t1)
-	be.s.RecordSessionActivity(be.ctx, &live, sid, "act-1", "box", "", "", "feat/wp-2458", "me/app", false)
+	be.s.RecordSessionActivity(be.ctx, &live, sid, "act-1", "box", "", "", "feat/wp-2458", "me/app")
 	sess, err := be.s.sessionByID(be.ctx, be.s.db.R, be.admin, sid)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if sess.LastSeenAt.UnixMilli() != t1.UnixMilli() || sess.Branch != "feat/wp-2458" || !strings.EqualFold(sess.Repo, "me/app") {
-		t.Fatalf("GET on working session: seen=%v branch=%q repo=%q", sess.LastSeenAt, sess.Branch, sess.Repo)
+		t.Fatalf("activity on working session: seen=%v branch=%q repo=%q", sess.LastSeenAt, sess.Branch, sess.Repo)
 	}
 
-	// 2. Idle session: GET (isWrite=false) must NOT revive, bump last_seen_at,
-	// or acquire the SQLite write lock; repeated GETs short-circuit via sessCache.
+	// 2. Idle session: activity must NOT revive, bump last_seen_at, or acquire
+	// the SQLite write lock; repeated calls short-circuit via sessCache.
 	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE agent_sessions SET state = 'idle' WHERE id = ?`, sid); err != nil {
 		t.Fatal(err)
 	}
 	be.s.invalidateSessionCache(be.admin.User.ID, "box", "act-1")
 	t2 := t1.Add(3 * time.Minute)
 	be.setClock(t2)
-	// Hold the SQLite writer connection to prove GET on an idle session never enters s.write.
+	// Hold the SQLite writer connection to prove activity on an idle session never enters s.write.
 	wtx, err := be.s.db.W.BeginTx(be.ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	getCtx, cancel := context.WithTimeout(be.ctx, 500*time.Millisecond)
-	be.s.RecordSessionActivity(getCtx, &live, sid, "act-1", "box", "", "", "other-branch", "me/app", false)
-	be.s.RecordSessionActivity(getCtx, &live, sid, "act-1", "box", "", "", "yet-another-branch", "me/app", false)
+	be.s.RecordSessionActivity(getCtx, &live, sid, "act-1", "box", "", "", "other-branch", "me/app")
+	be.s.RecordSessionActivity(getCtx, &live, sid, "act-1", "box", "", "", "yet-another-branch", "me/app")
 	getErr := getCtx.Err()
 	cancel()
 	if err := wtx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	if getErr != nil {
-		t.Fatalf("GET on idle session blocked on SQLite writer lock: %v", getErr)
+		t.Fatalf("activity on idle session blocked on SQLite writer lock: %v", getErr)
 	}
 	be.s.sessCache.mu.Lock()
 	cachedIdle, hasCachedIdle := be.s.sessCache.m[strings.Join([]string{itoa64(be.admin.User.ID), "box", "act-1"}, "|")]
 	be.s.sessCache.mu.Unlock()
 	if !hasCachedIdle || cachedIdle.working || cachedIdle.touchedAt.IsZero() {
-		t.Fatalf("idle GET did not populate non-working cache entry: has=%v entry=%+v", hasCachedIdle, cachedIdle)
+		t.Fatalf("idle activity did not populate non-working cache entry: has=%v entry=%+v", hasCachedIdle, cachedIdle)
 	}
 	sess, _ = be.s.sessionByID(be.ctx, be.s.db.R, be.admin, sid)
 	if sess.stored != SessionIdle || sess.LastSeenAt.UnixMilli() != t1.UnixMilli() || sess.Branch != "feat/wp-2458" {
-		t.Fatalf("GET revived idle session: state=%q seen=%v branch=%q", sess.stored, sess.LastSeenAt, sess.Branch)
+		t.Fatalf("activity revived idle session: state=%q seen=%v branch=%q", sess.stored, sess.LastSeenAt, sess.Branch)
 	}
 
-	// 3. Idle session: WRITE (isWrite=true) still bypasses the working=false cache entry and refreshes back to working.
-	be.s.RecordSessionActivity(be.ctx, &live, sid, "act-1", "box", "", "", "feat/write-branch", "me/app", true)
+	// 3. Idle or waiting session: a heartbeat (a background `wp test` outliving
+	// the turn) changes neither its state, its last_seen_at nor its branch, and
+	// the next prompt makes it count as working again.
+	live.Session = sid
+	for _, state := range []string{SessionIdle, SessionWaiting} {
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE agent_sessions SET state = ? WHERE id = ?`, state, sid); err != nil {
+			t.Fatal(err)
+		}
+		if err := be.s.HeartbeatSession(be.ctx, &live, "act-1", "box", "feat/beat-branch", "me/app"); err != nil {
+			t.Fatal(err)
+		}
+		sess, _ = be.s.sessionByID(be.ctx, be.s.db.R, be.admin, sid)
+		if sess.stored != state || sess.LastSeenAt.UnixMilli() != t1.UnixMilli() || sess.Branch != "feat/wp-2458" {
+			t.Fatalf("heartbeat changed %s session: state=%q seen=%v branch=%q", state, sess.stored, sess.LastSeenAt, sess.Branch)
+		}
+	}
+	if _, err := be.s.SessionHook(be.ctx, &live, []HookEvent{{
+		Event: "UserPromptSubmit", SessionID: "act-1", Machine: "box", CLI: "claude", Prompt: "go on", At: t2.UnixMilli(),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := be.s.HeartbeatSession(be.ctx, &live, "act-1", "box", "feat/beat-branch", "me/app"); err != nil {
+		t.Fatal(err)
+	}
 	sess, _ = be.s.sessionByID(be.ctx, be.s.db.R, be.admin, sid)
-	if sess.stored != SessionWorking || sess.LastSeenAt.UnixMilli() != t2.UnixMilli() || sess.Branch != "feat/write-branch" {
-		t.Fatalf("write did not refresh idle session: state=%q seen=%v branch=%q", sess.stored, sess.LastSeenAt, sess.Branch)
+	if sess.stored != SessionWorking || sess.LastSeenAt.UnixMilli() != t2.UnixMilli() || sess.Branch != "feat/beat-branch" {
+		t.Fatalf("heartbeat did not refresh resumed session: state=%q seen=%v branch=%q", sess.stored, sess.LastSeenAt, sess.Branch)
 	}
 
-	// 4. Ended session: neither GET (without write lock) nor WRITE nor HeartbeatSession may revive it.
+	// 4. Ended session: neither activity (without write lock) nor a heartbeat may revive it.
 	t3 := t2.Add(2 * time.Minute)
 	be.setClock(t3)
 	if _, err := be.s.SessionHook(be.ctx, &live, []HookEvent{{
@@ -811,23 +833,22 @@ func TestRecordSessionActivityReadVsWriteSemantics(t *testing.T) {
 		t.Fatal(err)
 	}
 	endGetCtx, cancelEnd := context.WithTimeout(be.ctx, 500*time.Millisecond)
-	be.s.RecordSessionActivity(endGetCtx, &live, sid, "act-1", "box", "", "", "revived-branch", "me/app", false)
-	be.s.RecordSessionActivity(endGetCtx, &live, sid, "act-1", "box", "", "", "revived-branch", "me/app", false)
+	be.s.RecordSessionActivity(endGetCtx, &live, sid, "act-1", "box", "", "", "revived-branch", "me/app")
+	be.s.RecordSessionActivity(endGetCtx, &live, sid, "act-1", "box", "", "", "revived-branch", "me/app")
 	endGetErr := endGetCtx.Err()
 	cancelEnd()
 	if err := wtx2.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	if endGetErr != nil {
-		t.Fatalf("GET on ended session blocked on SQLite writer lock: %v", endGetErr)
+		t.Fatalf("activity on ended session blocked on SQLite writer lock: %v", endGetErr)
 	}
-	be.s.RecordSessionActivity(be.ctx, &live, sid, "act-1", "box", "", "", "revived-branch", "me/app", true)
-	live.Session = sid
+	be.s.RecordSessionActivity(be.ctx, &live, sid, "act-1", "box", "", "", "revived-branch", "me/app")
 	if err := be.s.HeartbeatSession(be.ctx, &live, "act-1", "box", "revived-branch", "me/app"); err != nil {
 		t.Fatal(err)
 	}
 	sess, _ = be.s.sessionByID(be.ctx, be.s.db.R, be.admin, sid)
-	if sess.EndedAt == nil || sess.stored != SessionEnded || sess.Branch != "feat/write-branch" {
+	if sess.EndedAt == nil || sess.stored != SessionEnded || sess.Branch != "feat/beat-branch" {
 		t.Fatalf("ended session was revived: state=%q ended=%v branch=%q", sess.stored, sess.EndedAt, sess.Branch)
 	}
 }
@@ -976,7 +997,7 @@ func TestBabysitLiveSessionDetachedHeadTolerance(t *testing.T) {
 			CLIID: "agy-det-keep", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: "(detached deadbee)", Repo: "me/app",
 		})
 		be.setClock(be.s.now().Add(2 * time.Minute))
-		be.s.RecordSessionActivity(be.ctx, &agy, sid, "agy-det-keep", "box", "", "", "(detached 1234567)", "me/app", true)
+		be.s.RecordSessionActivity(be.ctx, &agy, sid, "agy-det-keep", "box", "", "", "(detached 1234567)", "me/app")
 		be.setClock(be.s.now().Add(2 * time.Minute))
 		if err := be.s.HeartbeatSession(be.ctx, &agy, "agy-det-keep", "box", "(detached 89abcde)", "me/app"); err != nil {
 			t.Fatal(err)
