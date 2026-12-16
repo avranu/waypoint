@@ -327,6 +327,14 @@ func (e *helperEnv) canUseCustomModel() bool {
 }
 
 func (e *helperEnv) callHelper(ctx context.Context, model, prompt, schema string, limit time.Duration) (helperCallResult, error) {
+	return e.callHelperOpt(ctx, model, prompt, schema, limit, false)
+}
+
+func (e *helperEnv) callHelperNoTools(ctx context.Context, model, prompt, schema string, limit time.Duration) (helperCallResult, error) {
+	return e.callHelperOpt(ctx, model, prompt, schema, limit, true)
+}
+
+func (e *helperEnv) callHelperOpt(ctx context.Context, model, prompt, schema string, limit time.Duration, noTools bool) (helperCallResult, error) {
 	if model == "" {
 		model = e.h.Model
 	}
@@ -342,7 +350,7 @@ func (e *helperEnv) callHelper(ctx context.Context, model, prompt, schema string
 		out, cost, err := e.execModel(ctx, model, prompt, schema, limit)
 		return helperCallResult{out: out, tokens: tokenUse{CostUSD: cost}}, err
 	}
-	return e.haikuRunModelMetrics(ctx, model, prompt, schema, limit)
+	return e.runHelperModel(ctx, model, prompt, schema, limit, noTools)
 }
 
 // attach puts the helpers' runs and Claude session ids in a job's result.
@@ -1931,16 +1939,20 @@ func (e *helperEnv) haikuRunModel(parent context.Context, model, prompt, schema 
 }
 
 func (e *helperEnv) haikuRunModelMetrics(parent context.Context, model, prompt, schema string, limit time.Duration) (helperCallResult, error) {
+	return e.runHelperModel(parent, model, prompt, schema, limit, false)
+}
+
+func (e *helperEnv) runHelperModel(parent context.Context, model, prompt, schema string, limit time.Duration, noTools bool) (helperCallResult, error) {
 	var warn string
 	model, warn = validateHelperModel(model, e.h.Model, "run")
 	e.logWarning(warn)
 	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
-	drv, err := claudeDriver(agentJob{CLI: "claude", Model: model, Effort: helperEffortFor(model), ReadOnly: true, Permission: "read", JSONSchema: schema}, prompt, e.work)
+	drv, err := claudeDriver(agentJob{CLI: "claude", Model: model, Effort: helperEffortFor(model), ReadOnly: true, Permission: "read", NoTools: noTools, JSONSchema: schema}, prompt, e.work)
 	if err != nil {
 		return helperCallResult{}, err
 	}
-	if e.p != nil && e.p.claudeExcludeDynamic() {
+	if !noTools && e.p != nil && e.p.claudeExcludeDynamic() {
 		drv.args = append(drv.args, "--exclude-dynamic-system-prompt-sections")
 	}
 	drv.env[runnerReadJobEnv] = "1"
@@ -2079,7 +2091,7 @@ func (e *helperEnv) combine(ctx context.Context, findings []any, leads []panelLe
 	var raw json.RawMessage
 	if err == nil {
 		var callRes helperCallResult
-		callRes, err = e.callHelper(ctx, e.h.Model, combinePrompt(findings, leads), combineSchema, min(limit, helperCombineEach))
+		callRes, err = e.callHelperNoTools(ctx, e.h.Model, combinePrompt(findings, leads), combineSchema, min(limit, helperCombineEach))
 		raw = callRes.out
 		run.addMetrics(callRes.tokens, callRes.sessionID, 1)
 	}

@@ -243,3 +243,102 @@ func TestSecondReadsBatchByFileAndFallbackOnOmission(t *testing.T) {
 		t.Errorf("batch prompts do not share an identical static prefix")
 	}
 }
+
+// WP-2488: guaranteed single-turn NoTools jobs (such as audit combine and
+// tool-less thread replies) pass --tools "" and DISABLE_PROMPT_CACHING=1
+// without --allowedTools, CLAUDE_CODE_PROMPT_CACHE_TTL, or
+// --exclude-dynamic-system-prompt-sections, while tool-using read-only jobs
+// keep Read,Grep,Glob + 5m cache TTL.
+func TestClaudeNoToolsDisablesToolsAndPromptCaching(t *testing.T) {
+	work := t.TempDir()
+
+	nt, err := claudeDriver(agentJob{CLI: "claude", Model: "sonnet", ReadOnly: true, Permission: "read", NoTools: true}, "reply", work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nt.env[claudeDisablePromptCachingEnv] != "1" {
+		t.Errorf("NoTools %s = %q, want 1", claudeDisablePromptCachingEnv, nt.env[claudeDisablePromptCachingEnv])
+	}
+	if v := nt.env[claudePromptCacheTTLEnv]; v != "" {
+		t.Errorf("NoTools %s = %q, want unset", claudePromptCacheTTLEnv, v)
+	}
+	if v := nt.env[claudeSubagentPromptCacheTTLEnv]; v != "" {
+		t.Errorf("NoTools %s = %q, want unset", claudeSubagentPromptCacheTTLEnv, v)
+	}
+	if i := slices.Index(nt.args, "--tools"); i < 0 || i+1 >= len(nt.args) || nt.args[i+1] != "" {
+		t.Errorf("NoTools args missing empty --tools: %v", nt.args)
+	}
+	if i := slices.Index(nt.args, "--permission-mode"); i < 0 || i+1 >= len(nt.args) || nt.args[i+1] != "dontAsk" {
+		t.Errorf("NoTools args missing --permission-mode dontAsk: %v", nt.args)
+	}
+	if slices.Contains(nt.args, "--allowedTools") {
+		t.Errorf("NoTools args should not set --allowedTools: %v", nt.args)
+	}
+
+	// NoTools without explicit ReadOnly still resolves to read-only perm and never acceptEdits.
+	ntBare, err := claudeDriver(agentJob{CLI: "claude", NoTools: true}, "reply", work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(ntBare.args, "acceptEdits") || ntBare.env[claudeDisablePromptCachingEnv] != "1" {
+		t.Errorf("bare NoTools driver = args %v env %v", ntBare.args, ntBare.env)
+	}
+
+	// Verify buildDriver omits --exclude-dynamic-system-prompt-sections on NoTools
+	// jobs and helperEnv.combine invokes claude with --tools "" and
+	// DISABLE_PROMPT_CACHING=1 while keeping tool-using helpers on 5m cache.
+	rec := fakeCLI(t, "claude", `#!/bin/sh
+case "$*" in
+  *--version*) echo "2.1.347 (Claude Code)"; exit 0 ;;
+  *"auth status"*) echo '{"loggedIn":true}'; exit 0 ;;
+  *--help*) echo "  --exclude-dynamic-system-prompt-sections"; exit 0 ;;
+esac
+printf '%s\n' "$@" > "$FAKE_OUT/args"
+printf 'disable=%s ttl=%s sub=%s\n' "$DISABLE_PROMPT_CACHING" "$CLAUDE_CODE_PROMPT_CACHE_TTL" "$CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL" > "$FAKE_OUT/env"
+cat > /dev/null
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-combine-1","result":"","structured_output":{"findings":[{"title":"Leak","path":"a.go","line":10,"severity":"high","problem":"leaks fd","from":["goals.1"]}],"same":[]},"usage":{"input_tokens":14780,"output_tokens":120,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":0}},"total_cost_usd":0.0028}'
+`)
+	clis := detectCLIs(context.Background())
+	p := newTestProc(t)
+	p.clis = clis
+	if !p.claudeExcludeDynamic() {
+		t.Fatalf("detectCLIs did not detect --exclude-dynamic-system-prompt-sections: %+v", clis)
+	}
+
+	drv, err := p.buildDriver(context.Background(), agentJob{CLI: "claude", Model: "sonnet", ReadOnly: true, Permission: "read", NoTools: true}, "claude", work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(drv.args, "--exclude-dynamic-system-prompt-sections") {
+		t.Errorf("NoTools buildDriver should omit --exclude-dynamic-system-prompt-sections: %v", drv.args)
+	}
+
+	e := p.newHelpers(newRun(time.Minute), &auditHelpers{CLI: "claude", Model: "haiku"}, work)
+	added, cut := e.combine(context.Background(), nil, []panelLead{
+		{ID: "goals.1", Title: "Leak", Severity: "high", Path: "a.go", Line: 10, Problem: "leaks fd", Confirmed: true, Evidence: "opened"},
+	})
+	if len(added) != 1 || len(cut) != 0 {
+		t.Fatalf("combine returned added=%d cut=%v", len(added), cut)
+	}
+	gotArgsBytes, err := os.ReadFile(filepath.Join(rec, "args"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotArgs := strings.Split(strings.TrimSuffix(string(gotArgsBytes), "\n"), "\n")
+	if i := slices.Index(gotArgs, "--tools"); i < 0 || i+1 >= len(gotArgs) || gotArgs[i+1] != "" {
+		t.Errorf("combine args missing empty --tools: %q", gotArgs)
+	}
+	if slices.Contains(gotArgs, "--allowedTools") {
+		t.Errorf("combine args should not set --allowedTools: %q", gotArgs)
+	}
+	if slices.Contains(gotArgs, "--exclude-dynamic-system-prompt-sections") {
+		t.Errorf("combine args should not set --exclude-dynamic-system-prompt-sections: %q", gotArgs)
+	}
+	gotEnv, err := os.ReadFile(filepath.Join(rec, "env"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(gotEnv)) != "disable=1 ttl= sub=" {
+		t.Errorf("combine env = %q, want disable=1 ttl= sub=", string(gotEnv))
+	}
+}

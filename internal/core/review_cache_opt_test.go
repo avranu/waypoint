@@ -1,6 +1,8 @@
 package core
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -226,5 +228,156 @@ func TestAuditHelperRunMetricsRoundTripAndReuseAccumulation(t *testing.T) {
 	}
 	if len(a.Sessions) != 3 || a.Sessions[2] != "sess-3" {
 		t.Errorf("merged sessions = %v, want [sess-1 sess-2 sess-3]", a.Sessions)
+	}
+}
+
+// WP-2488: filesSection skips brand-new files, deleted files, and modified
+// files whose head lines are already 100% present in the diff, avoiding huge
+// duplicate token dumps and preserving the context budget for modified files
+// that actually have unseen surrounding lines.
+func TestFilesSectionSkipsNewDeletedAndFullyCoveredFiles(t *testing.T) {
+	var newBody strings.Builder
+	var newDiff strings.Builder
+	newDiff.WriteString("diff --git a/new_test.go b/new_test.go\nnew file mode 100644\n--- /dev/null\n+++ b/new_test.go\n@@ -0,0 +1,200 @@\n")
+	for i := 1; i <= 200; i++ {
+		line := fmt.Sprintf("func TestNew%03d() { _ = %q }", i, strings.Repeat("x", 40))
+		newBody.WriteString(line + "\n")
+		newDiff.WriteString("+" + line + "\n")
+	}
+
+	delDiff := "diff --git a/old.go b/old.go\ndeleted file mode 100644\n--- a/old.go\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-package old\n-var x = 1\n"
+
+	smallFullBody := "package tiny\nfunc A() int { return 2 }\n"
+	smallFullDiff := "diff --git a/tiny.go b/tiny.go\n--- a/tiny.go\n+++ b/tiny.go\n@@ -1,2 +1,2 @@\n package tiny\n-func A() int { return 1 }\n+func A() int { return 2 }\n"
+
+	modBody := "package mod\n\nfunc Helper() int { return 42 }\n\nfunc Main() int {\n\treturn Helper() + 1\n}\n"
+	modDiff := "diff --git a/mod.go b/mod.go\n--- a/mod.go\n+++ b/mod.go\n@@ -5,3 +5,3 @@\n func Main() int {\n-\treturn Helper()\n+\treturn Helper() + 1\n }\n"
+
+	files := splitDiff(newDiff.String() + delDiff + smallFullDiff + modDiff)
+	chunks, _ := chunkDiff(files)
+	if len(chunks) != 1 {
+		t.Fatalf("chunks = %d, want 1", len(chunks))
+	}
+
+	headCalls := map[string]int{}
+	head := func(path string) string {
+		headCalls[path]++
+		switch path {
+		case "new_test.go":
+			return newBody.String()
+		case "tiny.go":
+			return smallFullBody
+		case "mod.go":
+			return modBody
+		}
+		return ""
+	}
+
+	// Small budget (1000 chars): previously new_test.go would eat the entire
+	// budget and starve mod.go; now only mod.go is included.
+	pr := &ForgePR{Title: "Add tests and update mod"}
+	p := reviewPrompt(pr, "", "", "", "", "", "", chunks[0], 1, 1, strategyDiffFiles, head, 1000)
+	if headCalls["new_test.go"] != 0 || headCalls["old.go"] != 0 {
+		t.Errorf("head fetched new/deleted files unnecessarily: %v", headCalls)
+	}
+	fsec, _, ok := strings.Cut(p, "\nThe diff:\n")
+	if !ok {
+		t.Fatalf("prompt missing diff delimiter")
+	}
+	if strings.Contains(fsec, "=== new_test.go") {
+		t.Errorf("filesSection duplicated brand-new file:\n%s", fsec)
+	}
+	if strings.Contains(fsec, "=== old.go") {
+		t.Errorf("filesSection included deleted file:\n%s", fsec)
+	}
+	if strings.Contains(fsec, "=== tiny.go") {
+		t.Errorf("filesSection duplicated file already 100%% in diff:\n%s", fsec)
+	}
+	if !strings.Contains(fsec, "=== mod.go ===") || !strings.Contains(fsec, "func Helper() int") {
+		t.Errorf("filesSection dropped modified file with unseen context:\n%s", fsec)
+	}
+}
+
+// WP-2488: when a modified file exceeds budget and has a large hunk
+// (>2*contextWindow lines), numberedFile emits surrounding context before and
+// after the hunk (with small edge anchors) instead of duplicating the hunk's
+// interior and starving trailing context.
+func TestNumberedFileLargeHunkKeepsSurroundingEdgesNotInterior(t *testing.T) {
+	var lines []string
+	for i := 1; i <= 700; i++ {
+		lines = append(lines, fmt.Sprintf("line_%03d_%s", i, strings.Repeat("a", 30)))
+	}
+	text := strings.Join(lines, "\n")
+
+	// Large 300-line hunk in the middle (lines 201..500): should keep ~40 lines
+	// before line 201 and ~40 lines after line 500, and omit interior line 350.
+	diff := "@@ -201,5 +201,300 @@ func Big()\n"
+	part, cut := numberedFile(text, diff, 8000)
+	if !cut {
+		t.Fatalf("expected large file over budget to be cut")
+	}
+	if !strings.Contains(part, "170| line_170_") {
+		t.Errorf("missing leading context before large hunk:\n%s", part)
+	}
+	if !strings.Contains(part, "520| line_520_") {
+		t.Errorf("missing trailing context after large hunk (interior likely ate budget):\n%s", part)
+	}
+	if strings.Contains(part, "350| line_350_") {
+		t.Errorf("large hunk interior line 350 was duplicated in filesSection:\n%s", part)
+	}
+
+	// Large hunk appended at EOF followed by nothing: keeps leading context only.
+	eofDiff := "@@ -401,2 +401,300 @@ func End()\n"
+	eofPart, eofCut := numberedFile(text, eofDiff, 8000)
+	if !eofCut || !strings.Contains(eofPart, "370| line_370_") || strings.Contains(eofPart, "550| line_550_") {
+		t.Errorf("EOF large hunk unexpected output (cut=%v):\n%s", eofCut, eofPart)
+	}
+
+	// Adjacent large hunk + small hunk shortly after: small hunk's backward
+	// window must not pull lines back out of the large hunk's interior.
+	adjDiff := "@@ -101,5 +101,200 @@ func First()\n@@ -310,2 +310,3 @@ func Second()\n"
+	adjPart, adjCut := numberedFile(text, adjDiff, 12000)
+	if !adjCut || !strings.Contains(adjPart, "305| line_305_") || !strings.Contains(adjPart, "311| line_311_") || strings.Contains(adjPart, "200| line_200_") {
+		t.Errorf("adjacent large+small hunks unexpected output (cut=%v):\n%s", adjCut, adjPart)
+	}
+}
+
+// WP-2488: NoTools is rejected on non-read-only runner jobs, accepted on
+// read-only jobs, and runnerAttempt sets NoTools=true when the caller attaches
+// no LLM tools (e.g. replyRun) while keeping NoTools=false when tools are
+// configured (e.g. reviewPR / verifyNewIn / verifyFindings).
+func TestRunnerJobNoToolsValidationAndPropagation(t *testing.T) {
+	ae, ctx := runnerChainEnv(t)
+
+	for _, perm := range []string{AgentEdit, AgentEditRun} {
+		raw, _ := json.Marshal(AgentJob{CLI: "claude", Model: "sonnet", Prompt: "edit", Repo: "https://git.example.com/me/app.git", Permission: perm, NoTools: true})
+		if _, err := ae.s.EnqueueRunnerJob(ae.ctx, ae.admin, RunnerJobInput{Kind: JobAgent, OwnerID: ae.admin.User.ID, ProjectID: ae.p.ID, Input: raw}); err == nil {
+			t.Errorf("EnqueueRunnerJob accepted NoTools=true with permission %q", perm)
+		}
+	}
+
+	// Without withLLMTools (replyRun path): runnerAttempt enqueues NoTools=true.
+	doneNoTools := ae.startChain(ctx, []ChainModel{{CLI: "claude", Model: "sonnet"}})
+	claimNT := ae.takeSoon()
+	inNT := agentJobOf(t, claimNT)
+	if !inNT.NoTools || !inNT.ReadOnly {
+		t.Errorf("tool-less runnerAttempt job = NoTools:%v ReadOnly:%v, want true/true", inNT.NoTools, inNT.ReadOnly)
+	}
+	ae.finish(claimNT.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, "")
+	if r := ae.result(doneNoTools); r.err != nil {
+		t.Fatalf("tool-less chain err = %v", r.err)
+	}
+
+	// With withLLMTools (reviewPR / verify path): runnerAttempt keeps NoTools=false.
+	toolCtx := withLLMTools(ctx, &llmToolConfig{runnerSystem: reviewSystemRunner})
+	doneTools := ae.startChain(toolCtx, []ChainModel{{CLI: "claude", Model: "sonnet"}})
+	claimT := ae.takeSoon()
+	inT := agentJobOf(t, claimT)
+	if inT.NoTools || !inT.ReadOnly {
+		t.Errorf("tool-enabled runnerAttempt job = NoTools:%v ReadOnly:%v, want false/true", inT.NoTools, inT.ReadOnly)
+	}
+	ae.finish(claimT.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, "")
+	if r := ae.result(doneTools); r.err != nil {
+		t.Fatalf("tool-enabled chain err = %v", r.err)
 	}
 }

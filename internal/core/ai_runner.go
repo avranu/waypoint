@@ -400,7 +400,7 @@ func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prom
 		return fail("unavailable", oldRunnerWhy(online, jobNeeds{cli: cm.CLI}), nil)
 	}
 	call := max(perCall, runnerCallMin)
-	in := AgentJob{CLI: cm.CLI, Model: cm.Model, Prompt: strings.TrimSpace(system + "\n\n" + prompt), Repo: sc.repo, Base: sc.base, ReadOnly: true, Permission: AgentRead}
+	in := AgentJob{CLI: cm.CLI, Model: cm.Model, Prompt: strings.TrimSpace(system + "\n\n" + prompt), Repo: sc.repo, Base: sc.base, ReadOnly: true, Permission: AgentRead, NoTools: llmToolsOf(ctx) == nil}
 	if schema != nil {
 		b, _ := json.Marshal(schema)
 		in.JSONSchema = string(b)

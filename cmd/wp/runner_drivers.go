@@ -32,7 +32,7 @@ func (p *runnerProc) buildDriver(ctx context.Context, in agentJob, path, work st
 		if err != nil {
 			return nil, err
 		}
-		if in.perm() == "read" && p.claudeExcludeDynamic() {
+		if in.perm() == "read" && !in.NoTools && p.claudeExcludeDynamic() {
 			d.args = append(d.args, "--exclude-dynamic-system-prompt-sections")
 		}
 		return d, nil
@@ -688,14 +688,17 @@ func (c *callClock) spent() string {
 
 // claudePromptCacheTTLEnv and claudeSubagentPromptCacheTTLEnv control Claude
 // Code's ephemeral prompt-cache TTL ("5m" vs "1h"). Short-lived read-only -p
-// runner jobs (reviews, audits, and Haiku panel/2nd-read/verify/combine helpers)
-// use "5m" so throwaway sessions do not pay the 1h cache-write surcharge (2x vs
-// 1.25x input tokens; WP-2404). Edit/edit_run sessions that may pause >5m on
-// test slots keep the default TTL.
+// runner jobs (reviews, audits, and Haiku panel/2nd-read/verify helpers) use
+// "5m" so throwaway sessions do not pay the 1h cache-write surcharge (2x vs
+// 1.25x input tokens; WP-2404). Guaranteed single-turn NoTools jobs (such as
+// combine and thread replies) set claudeDisablePromptCachingEnv so unshared
+// 1-call prompts pay 1.0x input instead of 1.25x cache write (WP-2488).
+// Edit/edit_run sessions that may pause >5m on test slots keep the default TTL.
 const (
 	claudePromptCacheTTLEnv         = "CLAUDE_CODE_PROMPT_CACHE_TTL"
 	claudeSubagentPromptCacheTTLEnv = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"
 	claudeShortCacheTTL             = "5m"
+	claudeDisablePromptCachingEnv   = "DISABLE_PROMPT_CACHING"
 )
 
 // claudeExcludeDynamic reports whether the detected claude CLI supports
@@ -799,13 +802,18 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	env := map[string]string{runnerJobEnv: "1"}
 	switch in.perm() {
 	case "read":
-		more, err := claudeReadArgs(work)
-		if err != nil {
-			return nil, err
+		if in.NoTools {
+			args = append(args, "--tools", "", "--permission-mode", "dontAsk")
+			env[claudeDisablePromptCachingEnv] = "1"
+		} else {
+			more, err := claudeReadArgs(work)
+			if err != nil {
+				return nil, err
+			}
+			args = append(args, more...)
+			env[claudePromptCacheTTLEnv] = claudeShortCacheTTL
+			env[claudeSubagentPromptCacheTTLEnv] = claudeShortCacheTTL
 		}
-		args = append(args, more...)
-		env[claudePromptCacheTTLEnv] = claudeShortCacheTTL
-		env[claudeSubagentPromptCacheTTLEnv] = claudeShortCacheTTL
 	case "edit_run":
 		args = append(args, "--permission-mode", "acceptEdits", "--allowedTools", "Read,Grep,Glob,Edit,Write,Bash")
 	default:

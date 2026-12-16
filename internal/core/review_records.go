@@ -186,7 +186,14 @@ func (h *headFiles) getWithErr(path string) (string, error) {
 }
 
 // contextWindow is how many lines around a changed hunk a file over budget keeps.
-const contextWindow = 40
+// hunkEdgeLines is how many lines at the start and end of a large hunk
+// (>2*contextWindow lines) hunkRanges keeps as anchors around the surrounding
+// unseen context instead of re-emitting hundreds of lines that are already
+// verbatim in the diff (WP-2488).
+const (
+	contextWindow = 40
+	hunkEdgeLines = 3
+)
 
 // numberedFile renders a file's lines as "123| code" for the prompt. A
 // file within the budget is whole; over it, only the hunks of its diff and
@@ -221,8 +228,24 @@ var hunkRangeRE = lazyre.New(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@`)
 
 // hunkRanges are the line ranges ([lo,hi), 0-based) of a diff's hunks on
 // the new side, widened by contextWindow lines each way and merged.
+// For large hunks (>2*contextWindow lines), only the leading and trailing
+// surrounding context windows (with small hunkEdgeLines anchors) are emitted so
+// the file context budget is spent on unseen lines rather than re-printing the
+// hunk's interior verbatim (WP-2488).
 func hunkRanges(diff string, total int) [][2]int {
 	var out [][2]int
+	add := func(lo, hi int) {
+		lo, hi = max(0, lo), min(total, hi)
+		if lo >= hi {
+			return
+		}
+		if k := len(out) - 1; k >= 0 && lo <= out[k][1] {
+			out[k][1] = max(out[k][1], hi)
+			return
+		}
+		out = append(out, [2]int{lo, hi})
+	}
+	prevLargeEnd := 0
 	for l := range strings.SplitSeq(diff, "\n") {
 		m := hunkRangeRE.FindStringSubmatch(l)
 		if m == nil {
@@ -233,18 +256,56 @@ func hunkRanges(diff string, total int) [][2]int {
 		if m[2] != "" {
 			n, _ = strconv.Atoi(m[2])
 		}
-		lo, hi := max(0, start-1-contextWindow), min(total, start-1+n+contextWindow)
-		if k := len(out) - 1; k >= 0 && lo <= out[k][1] {
-			out[k][1] = max(out[k][1], hi)
+		if n > 2*contextWindow {
+			hunkStart := max(0, start-1)
+			hunkEnd := min(total, start-1+n)
+			if hunkStart > 0 {
+				lo := hunkStart - contextWindow
+				if prevLargeEnd > 0 {
+					lo = max(lo, prevLargeEnd-hunkEdgeLines)
+				}
+				add(lo, hunkStart+hunkEdgeLines)
+			}
+			if hunkEnd < total {
+				add(hunkEnd-hunkEdgeLines, hunkEnd+contextWindow)
+			}
+			prevLargeEnd = max(prevLargeEnd, hunkEnd)
 			continue
 		}
-		out = append(out, [2]int{lo, hi})
+		lo := start - 1 - contextWindow
+		if prevLargeEnd > 0 {
+			lo = max(lo, prevLargeEnd-hunkEdgeLines)
+		}
+		add(lo, start-1+n+contextWindow)
 	}
 	return out
 }
 
+// allLinesInDiff reports whether every 1-based line of text is already present
+// on the new side of fd's diff (fd.right), so repeating the file in
+// filesSection would add zero unseen context (WP-2488).
+func allLinesInDiff(fd fileDiff, text string) bool {
+	trimmed := strings.TrimRight(text, "\n")
+	if trimmed == "" {
+		return true
+	}
+	totalLines := strings.Count(trimmed, "\n") + 1
+	if len(fd.right) < totalLines {
+		return false
+	}
+	for line := 1; line <= totalLines; line++ {
+		if !fd.right[line] {
+			return false
+		}
+	}
+	return true
+}
+
 // filesSection is the prompt text for diff+files: each changed file of the
-// chunk at the head, within budget characters in all.
+// chunk at the head, within budget characters in all. New files, deleted files,
+// and files whose entire head content is already in the diff are skipped so the
+// prompt never duplicates them verbatim or starves modified files of budget
+// (WP-2488).
 func filesSection(ch reviewChunk, head func(path string) string, budget int) string {
 	var b strings.Builder
 	left, anyCut := budget, false
@@ -252,8 +313,11 @@ func filesSection(ch reviewChunk, head func(path string) string, budget int) str
 		if left <= 0 {
 			break
 		}
+		if fd.isNew || fd.isDelete {
+			continue
+		}
 		text := head(fd.path)
-		if text == "" {
+		if text == "" || allLinesInDiff(fd, text) {
 			continue
 		}
 		body, cut := numberedFile(text, fd.text, left)
