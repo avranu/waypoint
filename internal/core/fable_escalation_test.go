@@ -13,13 +13,13 @@ import (
 // inFableWindow is a time inside the temporary escalation (WP-2405).
 var inFableWindow = time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 
-// fableBox is a runner with Claude Code whose wp knows of raised jobs, online
-// at the clock's now.
+// fableBox is a runner with Claude Code and Antigravity whose wp knows of
+// raised jobs, online at the clock's now.
 func (e *env) fableBox(name string, features ...string) *Runner {
 	e.t.Helper()
 	yes := true
 	return e.runner(e.admin, name, func(r *RunnerRegistration) {
-		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}, {Name: "antigravity", Version: "1.0", SignedIn: &yes}}
 		r.Features = append([]string{FeatureConfine, FeatureAudit, FeatureEscalatedModel}, features...)
 	})
 }
@@ -64,9 +64,10 @@ func fableBabysit(t *testing.T, at time.Time, model string) *bsEnv {
 	return be
 }
 
-// A babysit's strong and assessor rounds run on Fable inside the window and
-// its first round doesn't. The ladder still goes by the model each round was
-// asked for, and the round records what it ran on.
+// A babysit's strong round runs on Fable inside the window; its first round
+// stays on its own model and its assessor stays on Antigravity (WP-2394).
+// The ladder still goes by the model and rung each round was asked for, and
+// the round records what it ran on.
 func TestFableEscalationRaisesComplexRounds(t *testing.T) {
 	be := fableBabysit(t, inFableWindow, "")
 	if _, err := be.s.StartBabysit(be.ctx, be.admin, be.pr(7).ID, BabysitInput{Model: tempFableModel}); !IsInvalid(err) {
@@ -74,8 +75,8 @@ func TestFableEscalationRaisesComplexRounds(t *testing.T) {
 	}
 	for i, want := range []struct{ asked, ran, reason string }{
 		{babysitModel, babysitModel, ""},
-		{escalateModel, tempFableModel, complexStrongRound},
-		{escalateModel, tempFableModel, complexAssessorRound},
+		{babysitModel, tempFableModel, complexStrongRound},
+		{assessorModel, assessorModel, ""},
 	} {
 		jobs := be.jobs()
 		if len(jobs) != i+1 {
@@ -102,16 +103,16 @@ func TestFableEscalationRaisesComplexRounds(t *testing.T) {
 		t.Fatalf("rounds %+v", b.Rounds)
 	}
 	strong, assessor := b.Rounds[1], b.Rounds[2]
-	if b.Rounds[0].Ran != "" || strong.Model != escalateModel || strong.Ran != tempFableModel || strong.EscalatedReason != complexStrongRound ||
-		!assessor.Assessor || assessor.Model != escalateModel || assessor.Ran != tempFableModel || assessor.EscalatedReason != complexAssessorRound {
+	if b.Rounds[0].Ran != "" || !strong.Strong || strong.Model != babysitModel || strong.Ran != tempFableModel || strong.EscalatedReason != complexStrongRound ||
+		!assessor.Assessor || assessor.CLI != assessorCLI || assessor.Model != assessorModel || assessor.Ran != "" || assessor.EscalatedReason != "" {
 		t.Fatalf("rounds %+v", b.Rounds)
 	}
 	st, err := be.s.GetRoundStats(be.ctx, be.admin, "", 7, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Rounds != 3 || st.Strong != 1 || st.Assessor != 1 || st.Escalated != 2 {
-		t.Fatalf("round stats %+v, want 3 rounds, 1 strong, 1 assessor, 2 escalated", st)
+	if st.Rounds != 3 || st.Strong != 1 || st.Assessor != 1 || st.Escalated != 1 {
+		t.Fatalf("round stats %+v, want 3 rounds, 1 strong, 1 assessor, 1 escalated", st)
 	}
 }
 
@@ -128,20 +129,20 @@ func TestFableEscalationLeavesTheJobAlone(t *testing.T) {
 	}{
 		"inside the window":                    {claimed: inFableWindow, until: tempFableDefaultUntil, want: tempFableModel, raised: true},
 		"a second before it ends":              {claimed: last, until: tempFableDefaultUntil, want: tempFableModel, raised: true},
-		"queued inside it, claimed as it ends": {claimed: tempFableDefaultUntil, until: tempFableDefaultUntil, want: escalateModel},
-		"long after it":                        {claimed: tempFableDefaultUntil.AddDate(0, 2, 0), until: tempFableDefaultUntil, want: escalateModel},
-		"before it starts":                     {claimed: tempFableStart.Add(-time.Second), until: tempFableDefaultUntil, want: escalateModel},
-		"turned off":                           {claimed: inFableWindow, want: escalateModel},
-		"an older runner":                      {claimed: inFableWindow, until: tempFableDefaultUntil, old: true, want: escalateModel},
-		"a babysit on haiku":                   {claimed: inFableWindow, until: tempFableDefaultUntil, model: "haiku", want: escalateModel},
-		"a babysit on haiku, by its full id":   {claimed: inFableWindow, until: tempFableDefaultUntil, model: "claude-haiku-5-5", want: escalateModel},
+		"queued inside it, claimed as it ends": {claimed: tempFableDefaultUntil, until: tempFableDefaultUntil, want: babysitModel},
+		"long after it":                        {claimed: tempFableDefaultUntil.AddDate(0, 2, 0), until: tempFableDefaultUntil, want: babysitModel},
+		"before it starts":                     {claimed: tempFableStart.Add(-time.Second), until: tempFableDefaultUntil, want: babysitModel},
+		"turned off":                           {claimed: inFableWindow, want: babysitModel},
+		"an older runner":                      {claimed: inFableWindow, until: tempFableDefaultUntil, old: true, want: babysitModel},
+		"a babysit on haiku":                   {claimed: inFableWindow, until: tempFableDefaultUntil, model: "haiku", want: "haiku"},
+		"a babysit on haiku, by its full id":   {claimed: inFableWindow, until: tempFableDefaultUntil, model: "claude-haiku-5-5", want: "claude-haiku-5-5"},
 		"a babysit on sonnet, by its full id":  {claimed: inFableWindow, until: tempFableDefaultUntil, model: "claude-sonnet-5-5", want: tempFableModel, raised: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			be := fableBabysit(t, tc.claimed.Add(-time.Minute*30), tc.model)
 			be.s.fableUntil = tc.until
 			be.finish(be.jobs()[0], false)
-			if b := be.babysit(); len(b.Rounds) != 2 || b.Rounds[1].Assessor {
+			if b := be.babysit(); len(b.Rounds) != 2 || !b.Rounds[1].Strong || b.Rounds[1].Assessor {
 				t.Fatalf("not at the strong round: %+v", b.Rounds)
 			}
 			be.setClock(tc.claimed)
@@ -152,7 +153,7 @@ func TestFableEscalationLeavesTheJobAlone(t *testing.T) {
 			_, in := be.claimAs(box)
 			from := ""
 			if tc.raised {
-				from = escalateModel
+				from = cmp(tc.model, babysitModel)
 			}
 			wantModel(t, "strong round", in, tc.want, from)
 		})
@@ -172,15 +173,15 @@ func TestFableRefusesARound(t *testing.T) {
 			be := fableBabysit(t, inFableWindow, "")
 			be.finish(be.jobs()[0], false)
 			j, in := be.claimAs(be.fableBox("laptop"))
-			wantModel(t, "strong round", in, tempFableModel, escalateModel)
+			wantModel(t, "strong round", in, tempFableModel, babysitModel)
 			be.failWith(j.ID, msg)
 			be.step()
 			b := be.babysit()
-			if b.Round != 2 || len(b.Rounds) != 2 || b.JobID == 0 || b.JobID == j.ID || b.Rounds[1].Model != escalateModel || b.Rounds[1].Assessor {
-				t.Fatalf("the round doesn't go again at once: round %d, job %d (was %d), until %v, %+v", b.Round, b.JobID, j.ID, msTime(b.limitedUntil), b.Rounds)
+			if b.Round != 2 || len(b.Rounds) != 2 || b.JobID == 0 || b.JobID == j.ID || !b.Rounds[1].Strong || b.Rounds[1].Model != babysitModel || b.Rounds[1].Assessor {
+				t.Fatalf("the round doesn't go again at once: round %d, job %d (was %d), until %v, %+v", b.Round, b.JobID, j.ID, msTime(b.limits[claudeCLI].Until), b.Rounds)
 			}
 			again, in := be.claimAs(be.fableBox("laptop"))
-			wantModel(t, "the round again", in, escalateModel, "")
+			wantModel(t, "the round again", in, babysitModel, "")
 			var events int
 			if err := be.s.db.R.QueryRow(`SELECT count(*) FROM review_quota_events`).Scan(&events); err != nil {
 				t.Fatal(err)
@@ -188,7 +189,7 @@ func TestFableRefusesARound(t *testing.T) {
 			if events != 0 {
 				t.Errorf("%d quota events recorded for Fable's limit", events)
 			}
-			be.finish(again.ID, false)
+			be.finish(again.ID, true)
 
 			be.setClock(be.clockNow().Add(20 * time.Minute))
 			owner := be.admin.User.ID
@@ -203,9 +204,22 @@ func TestFableRefusesARound(t *testing.T) {
 			if !until.Equal(want) {
 				t.Fatalf("Fable is left out until %v, want %v", until, want)
 			}
+			// A new head with a fresh failing check reaches a strong round again;
+			// once Fable's limit lifts, it is raised to Fable again.
 			be.setClock(until)
+			be.fableBox("laptop")
+			be.push("8888888bbbb")
+			be.sg.setChecks("8888888bbbb", CommitCheck{Name: "ci / lint", State: CheckFailed, URL: "https://ci.example.com/run/2"})
+			from := be.clockNow().UnixMilli()
+			be.poll()
+			if be.flakeRerunSince("8888888bbbb", from) {
+				be.rerunFails()
+			}
+			r3, in3 := be.claimAs(be.fableBox("laptop"))
+			wantModel(t, "base round on new head", in3, babysitModel, "")
+			be.finish(r3.ID, false)
 			_, in = be.claimAs(be.fableBox("laptop"))
-			wantModel(t, "the assessor once Fable is back", in, tempFableModel, escalateModel)
+			wantModel(t, "the strong round once Fable is back", in, tempFableModel, babysitModel)
 		})
 	}
 }
@@ -232,7 +246,7 @@ func TestFableRefusalAtAFullQuota(t *testing.T) {
 			be := fableBabysit(t, inFableWindow, "")
 			be.finish(be.jobs()[0], false)
 			j, in := be.claimAs(be.fableBox("laptop"))
-			wantModel(t, "strong round", in, tempFableModel, escalateModel)
+			wantModel(t, "strong round", in, tempFableModel, babysitModel)
 			reset := be.clockNow().Add(30 * time.Hour).Truncate(time.Millisecond)
 			if _, err := be.s.db.W.Exec(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, session) VALUES (?, ?, 'five_hour', ?, ?, 's')`,
 				be.admin.User.ID, be.clockNow().UnixMilli(), c.pct, reset.UnixMilli()); err != nil {
@@ -246,16 +260,16 @@ func TestFableRefusalAtAFullQuota(t *testing.T) {
 				t.Fatal(err)
 			}
 			if c.wait {
-				if b.JobID != 0 || !msTime(b.limitedUntil).Equal(reset) || events != 1 {
-					t.Fatalf("the round doesn't wait for the quota: job %d, until %v (want %v), %d quota events", b.JobID, msTime(b.limitedUntil), reset, events)
+				if b.JobID != 0 || !msTime(b.limits[claudeCLI].Until).Equal(reset) || events != 1 {
+					t.Fatalf("the round doesn't wait for the quota: job %d, until %v (want %v), %d quota events", b.JobID, msTime(b.limits[claudeCLI].Until), reset, events)
 				}
 				return
 			}
-			if b.JobID == 0 || b.JobID == j.ID || msTime(b.limitedUntil).After(be.clockNow()) || events != 0 {
-				t.Fatalf("the round doesn't go again at once: job %d (was %d), until %v, %d quota events", b.JobID, j.ID, msTime(b.limitedUntil), events)
+			if b.JobID == 0 || b.JobID == j.ID || msTime(b.limits[claudeCLI].Until).After(be.clockNow()) || events != 0 {
+				t.Fatalf("the round doesn't go again at once: job %d (was %d), until %v, %d quota events", b.JobID, j.ID, msTime(b.limits[claudeCLI].Until), events)
 			}
 			_, in = be.claimAs(be.fableBox("laptop"))
-			wantModel(t, "the round again", in, escalateModel, "")
+			wantModel(t, "the round again", in, babysitModel, "")
 		})
 	}
 }
