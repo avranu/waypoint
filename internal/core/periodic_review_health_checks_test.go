@@ -102,20 +102,12 @@ func TestPeriodicReviewDeterministicFirstAndFreeTriage(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// Configure ONLY a paid entry -> free triage MUST NOT call it and stays quiet.
-		if err := ae.s.SetAITask(ae.ctx, ae.admin, "automation", prov.ID, "paid/sonnet", nil); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := ae.s.db.W.Exec(`UPDATE ai_tasks SET fallbacks = ? WHERE task = 'automation'`,
-			`[]`); err != nil {
-			t.Fatal(err)
-		}
-		// Mark primary entry paid by replacing with paid fallback via direct task_chain test:
-		// Put a paid model in review/automation chains using a paid ChainModel entry.
+		// Configure a PAID model directly in the primary slot (ai_tasks has no paid column for primary!)
+		// plus a paid fallback -> free triage MUST reject BOTH and make zero LLM calls (4826.1).
 		if _, err := ae.s.db.W.Exec(`DELETE FROM ai_tasks WHERE task IN ('automation', 'review')`); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ae.s.db.W.Exec(`INSERT INTO ai_tasks(task, provider_id, model, fallbacks) VALUES ('automation', ?, '', ?)`,
+		if _, err := ae.s.db.W.Exec(`INSERT INTO ai_tasks(task, provider_id, model, fallbacks) VALUES ('automation', ?, 'claude-sonnet-5-5', ?)`,
 			prov.ID, `[{"provider_id":`+jsonInt(prov.ID)+`,"model":"paid/expensive","paid":true}]`); err != nil {
 			t.Fatal(err)
 		}
@@ -132,15 +124,16 @@ func TestPeriodicReviewDeterministicFirstAndFreeTriage(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// No free models configured -> zero LLM calls, quiet run.
-		if dec, ok := ae.s.runQuietTriage(ae.ctx, ae.p.Key, periodicreview.CadenceDaily, periodicreview.Snapshot{}, periodicreview.Delta{}); ok || dec.Escalate {
-			t.Fatalf("expected no triage call when only paid models exist, got dec=%+v ok=%v", dec, ok)
+		// Paid primary + paid fallback -> zero LLM calls, status=skipped.
+		if tRes := ae.s.runQuietTriage(ae.ctx, ae.p.Key, periodicreview.CadenceDaily, periodicreview.Snapshot{}, periodicreview.Delta{}); tRes.escalate || tRes.status != "skipped" {
+			t.Fatalf("expected skipped triage when only paid models exist, got %+v", tRes)
 		}
 		if fake.calls != 0 {
-			t.Fatalf("paid model was called during quiet triage! calls=%d models=%v", fake.calls, fake.models)
+			t.Fatalf("paid primary model was called during quiet triage! calls=%d models=%v", fake.calls, fake.models)
 		}
 
-		// Now configure a free model on automation and verify escalate=false stays quiet.
+		// Now configure a verifiably free model on automation and verify escalate=false stays quiet
+		// AND records the quiet_triage outcome/model on the run for observability (4826.10, 4826.11).
 		if err := ae.s.SetAITask(ae.ctx, ae.admin, "automation", prov.ID, "free/triage-model", nil); err != nil {
 			t.Fatal(err)
 		}
@@ -153,6 +146,13 @@ func TestPeriodicReviewDeterministicFirstAndFreeTriage(t *testing.T) {
 		}
 		if fake.calls != 1 {
 			t.Fatalf("expected 1 free triage call, got %d", fake.calls)
+		}
+		quietDetail, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, runs[0].ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(quietDetail.Model, "free/triage-model") || quietDetail.Report == nil || len(quietDetail.Report.CheckResults) != 1 || quietDetail.Report.CheckResults[0].CheckID != "quiet_triage" || quietDetail.Report.CheckResults[0].Status != "ok" {
+			t.Fatalf("expected recorded quiet_triage verdict on quiet run, got model=%q report=%+v", quietDetail.Model, quietDetail.Report)
 		}
 
 		// Next day: keep runner online and mark day-1 mock call tokens non-zero (fakeTriageLLM doesn't report HTTP token usage);
@@ -678,6 +678,11 @@ func TestPeriodicReviewServerWideReadOnlyTokenAndPinnedOwner(t *testing.T) {
 	if verifyOwner != ae.admin.ID() {
 		t.Fatalf("verify job owner = %d, want pinned run owner %d (not new config saver %d)", verifyOwner, ae.admin.ID(), admin2.ID())
 	}
+
+	// Nil rec guard must return (0, nil) without panicking (4826.21).
+	if nilOwner, nilErr := ae.s.pinnedPeriodicRunOwner(ae.ctx, nil, 0); nilOwner != 0 || nilErr != nil {
+		t.Fatalf("pinnedPeriodicRunOwner(nil) = (%d, %v), want (0, nil)", nilOwner, nilErr)
+	}
 }
 
 func TestQuotaSkipReportHandlesNullWorkLogCounts(t *testing.T) {
@@ -721,8 +726,8 @@ func TestPeriodicReviewPromptAutoFixAndReadOnlySections(t *testing.T) {
 	cfg := periodicreview.DefaultConfig()
 	snap := periodicreview.Snapshot{ProjectKey: "WP", ServerWide: false}
 	pWrite := periodicreview.BuildReviewPrompt("WP", "Waypoint", periodicreview.CadenceDaily, cfg, snap, periodicreview.Delta{})
-	if !strings.Contains(pWrite, "Safely auto-fix routine operational issues") {
-		t.Errorf("expected AutoFixSafe guidance in project-scoped prompt")
+	if !strings.Contains(pWrite, "Safely auto-fix routine operational issues") || !strings.Contains(pWrite, "`auto_fixes`") {
+		t.Errorf("expected AutoFixSafe guidance and auto_fixes schema reference in project-scoped prompt")
 	}
 
 	snapSW := periodicreview.Snapshot{ProjectKey: "WP", ServerWide: true}

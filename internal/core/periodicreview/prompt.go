@@ -14,8 +14,18 @@ type ReviewReport struct {
 	CheckResults             []CheckResult                 `json:"check_results"`
 	Findings                 []Finding                     `json:"findings"`
 	FiledItems               []FiledItem                   `json:"filed_items,omitempty"`
+	AutoFixes                []AutoFixAction               `json:"auto_fixes,omitempty"`
 	DeterministicGraduations []DeterministicRecommendation `json:"deterministic_graduations,omitempty"`
 	CreativeObservations     []string                      `json:"creative_observations,omitempty"`
+}
+
+// AutoFixAction records one safely reversible operational remediation executed
+// directly by the supervisor when auto_fix_safe is enabled.
+type AutoFixAction struct {
+	Action  string `json:"action"`
+	Target  string `json:"target"`
+	Outcome string `json:"outcome"` // "fixed", "failed", "skipped"
+	Detail  string `json:"detail,omitempty"`
 }
 
 // CheckResult records the primary reviewer's outcome for one configured check.
@@ -143,6 +153,20 @@ const ReviewReportSchema = `{
           "title": { "type": "string" },
           "reason": { "type": "string" },
           "check_id": { "type": "string" }
+        }
+      }
+    },
+    "auto_fixes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action", "target", "outcome"],
+        "properties": {
+          "action": { "type": "string" },
+          "target": { "type": "string" },
+          "outcome": { "type": "string", "enum": ["fixed", "failed", "skipped"] },
+          "detail": { "type": "string" }
         }
       }
     },
@@ -335,7 +359,7 @@ func buildReviewPrompt(projectKey, projectName, cadence string, cfg Config, snap
 		b.WriteString("- **Server-wide run (read-only Waypoint token)**: This snapshot includes admin-only server-wide telemetry and `allow_server_wide_auto_file=false`. Your Waypoint API token is structurally **read-only** so server-wide data cannot leak into project-readable tasks, comments, or requests. Use read-only `wp` commands to diagnose root causes, leave `filed_items` empty (`[]`) and `filed_key` empty, and put all findings and recommended remediations in `findings[]` (visible to admins only).\n")
 	} else {
 		if cfg.AutoFixSafe {
-			b.WriteString("- **Safely auto-fix routine operational issues (`auto_fix_safe=true`)**: When deterministic checks fail on a known, reversible, safely auto-fixable operational issue, fix it directly rather than only filing a note:\n")
+			b.WriteString("- **Safely auto-fix routine operational issues (`auto_fix_safe=true`)**: When deterministic checks fail on a known, reversible, safely auto-fixable operational issue, fix it directly rather than only filing a note, and record every remediation in `auto_fixes` (`action`, `target`, `outcome`, `detail`):\n")
 			b.WriteString("  - *Safe to auto-fix*: resume a resting/missing babysitter with no real blocker (`wp pr babysit <N> -p <REPO>`), cancel a clearly superseded audit on an old PR head SHA, arm a reviewed green own-repo PR (`wp pr merge <N> -p <REPO> --when-ready`), or withdraw/answer clearly non-human requests when repo/telemetry evidence settles them.\n")
 			b.WriteString("  - *Never auto-fix (escalate to a person)*: credentials/tokens/secrets, exhausted billing/provider credits (e.g., decision model out of credits), destructive/irreversible cleanups, disconnecting/removing stale 404 repos, product/privacy policy choices, or blindly bypassing gitleaks/secret blocks (verify whether a secret hit is a genuine false positive before filing a fix task or requesting acknowledgment).\n")
 		}

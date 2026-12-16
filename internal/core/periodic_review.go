@@ -42,7 +42,7 @@ var loadPeriodicReviewSchemas = sync.OnceFunc(func() {
 	periodicReviewSchema = map[string]any{
 		"type":                 "object",
 		"additionalProperties": false,
-		"required":             []string{"summary", "overall_status", "check_results", "findings", "filed_items", "deterministic_graduations", "creative_observations"},
+		"required":             []string{"summary", "overall_status", "check_results", "findings", "filed_items", "auto_fixes", "deterministic_graduations", "creative_observations"},
 		"properties": map[string]any{
 			"summary":        map[string]any{"type": "string"},
 			"overall_status": map[string]any{"type": "string", "enum": []string{"healthy", "attention", "critical", "quiet"}},
@@ -94,6 +94,20 @@ var loadPeriodicReviewSchemas = sync.OnceFunc(func() {
 						"title":    map[string]any{"type": "string"},
 						"reason":   map[string]any{"type": "string"},
 						"check_id": map[string]any{"type": "string"},
+					},
+				},
+			},
+			"auto_fixes": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type":                 "object",
+					"additionalProperties": false,
+					"required":             []string{"action", "target", "outcome", "detail"},
+					"properties": map[string]any{
+						"action":  map[string]any{"type": "string"},
+						"target":  map[string]any{"type": "string"},
+						"outcome": map[string]any{"type": "string", "enum": []string{"fixed", "failed", "skipped"}},
+						"detail":  map[string]any{"type": "string"},
 					},
 				},
 			},
@@ -896,25 +910,43 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 			// whether to wake the heavier supervisor model.
 			if sched.WakeOnlyOnChange && !delta.HasSignificantChange && len(snap.Anomalies) == 0 && len(snap.Errors) == 0 {
 				escalate := false
-				if sched.TriageOnQuiet && s.LLM != nil {
-					if dec, ok := s.runQuietTriage(ctx, p.Key, cad, snap, delta); ok && dec.Escalate && strings.TrimSpace(dec.Reason) != "" {
+				var triageResult *periodicreview.CheckResult
+				triageModel := ""
+				if sched.TriageOnQuiet {
+					tRes := s.runQuietTriage(ctx, p.Key, cad, snap, delta)
+					triageModel = tRes.model
+					if tRes.escalate {
 						escalate = true
 						snap.Anomalies = append(snap.Anomalies, periodicreview.Anomaly{
 							Code:     "cheap_triage_escalation",
 							Category: "operations",
 							Severity: "medium",
-							Summary:  excerpt(strings.TrimSpace(dec.Reason), 240),
-							Value:    strings.Join(dec.Signals, ","),
+							Summary:  excerpt(strings.TrimSpace(tRes.reason), 240),
+							Value:    strings.Join(tRes.signals, ","),
 						})
 						if reBytes, merr := json.Marshal(snap); merr == nil {
 							snapBytes = reBytes
 						}
+					} else {
+						triageResult = &periodicreview.CheckResult{
+							CheckID:  "quiet_triage",
+							Status:   tRes.status,
+							Summary:  tRes.summary,
+							Evidence: tRes.model,
+						}
 					}
 				}
 				if !escalate {
+					summary := "Quiet run: no anomalies or significant deltas detected."
+					var checkResults []periodicreview.CheckResult
+					if triageResult != nil {
+						summary = fmt.Sprintf("Quiet run: no anomalies or significant deltas detected (%s).", triageResult.Summary)
+						checkResults = []periodicreview.CheckResult{*triageResult}
+					}
 					quietRep := periodicreview.ReviewReport{
-						Summary:       "Quiet run: no anomalies or significant deltas detected.",
+						Summary:       summary,
 						OverallStatus: periodicreview.StatusQuiet,
+						CheckResults:  checkResults,
 					}
 					repBytes, _ := json.Marshal(quietRep)
 					var runOwner any
@@ -924,13 +956,13 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 					if err := s.write(ctx, SystemActor(), func(t *tx) error {
 						res, execErr := t.ExecContext(ctx, `
 							INSERT OR IGNORE INTO periodic_review_runs(
-								project_id, owner_user_id, cadence, period_key, attempt, trigger_kind, status,
+								project_id, owner_user_id, cadence, period_key, attempt, trigger_kind, status, model,
 								snapshot_json, deltas_json, report_json, report_text,
 								started_at, finished_at
-							) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-							p.ID, runOwner, cad, periodKey, attempt, periodicreview.TriggerScheduled, periodicreview.StatusQuiet,
+							) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+							p.ID, runOwner, cad, periodKey, attempt, periodicreview.TriggerScheduled, periodicreview.StatusQuiet, triageModel,
 							string(snapBytes), string(deltaBytes), string(repBytes),
-							"Quiet run: no anomalies or significant deltas detected.",
+							summary,
 							nowMS, nowMS,
 						)
 						if execErr != nil {
@@ -2254,41 +2286,112 @@ func marshalPeriodicAgentJob(m periodicreview.ModelChoice, prompt, repoURL, sche
 // rather than re-reading the config's current saver if someone edits settings
 // while the run is in flight.
 func (s *Service) pinnedPeriodicRunOwner(ctx context.Context, rec *periodicRunRecord, storedOwnerID int64) (int64, error) {
-	if rec != nil && rec.OwnerUserID > 0 {
+	if rec == nil {
+		return 0, nil
+	}
+	if rec.OwnerUserID > 0 {
 		return s.resolvePeriodicReviewOwner(ctx, rec.ProjectID, rec.OwnerUserID)
 	}
 	return s.resolvePeriodicReviewOwner(ctx, rec.ProjectID, storedOwnerID)
 }
 
+type quietTriageResult struct {
+	escalate bool
+	reason   string
+	signals  []string
+	model    string
+	status   string // "ok" or "skipped"
+	summary  string
+}
+
 // runQuietTriage runs an optional cheap/free gateway model over a
 // deterministically clean snapshot to check for subtle out-of-scope anomalies.
-// Strictly filters out Paid and CLI models so quiet triage never burns paid
-// frontier quota. Errors or unavailable free models stay quiet.
-func (s *Service) runQuietTriage(ctx context.Context, projectKey, cadence string, snap periodicreview.Snapshot, delta periodicreview.Delta) (periodicreview.TriageDecision, bool) {
+// Strictly guarantees zero paid quota burn: prefers the LLM gateway's free
+// route with surplus paid="never" routing, and for direct providers accepts
+// only verifiably free models (never trusting ai_tasks' primary Paid=false
+// default). Errors or unavailable free models stay quiet and are recorded on
+// the quiet run for observability.
+func (s *Service) runQuietTriage(ctx context.Context, projectKey, cadence string, snap periodicreview.Snapshot, delta periodicreview.Delta) quietTriageResult {
 	if s.LLM == nil {
-		return periodicreview.TriageDecision{}, false
+		return quietTriageResult{status: "skipped", summary: "free triage skipped: no LLM gateway configured"}
 	}
-	freeChain := s.freeGatewayChain(ctx, "automation", "review")
+	freeChain, useSurplus := s.freeGatewayChain(ctx, "automation", "review")
 	if len(freeChain) == 0 {
-		return periodicreview.TriageDecision{}, false
+		s.log.InfoContext(ctx, "quiet periodic review free triage skipped: no free model configured", "project", projectKey, "cadence", cadence)
+		return quietTriageResult{status: "skipped", summary: "free triage skipped: no verifiably free model configured"}
 	}
 	loadPeriodicReviewSchemas()
 	tctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
+	if useSurplus {
+		tctx = withGatewayRouting(tctx, surplusRouting("wp-triage-"+projectKey))
+	}
 
 	var dec periodicreview.TriageDecision
 	prompt := periodicreview.BuildQuietTriagePrompt(projectKey, cadence, snap, delta)
-	_, err := s.runAIWith(tctx, "periodic_triage", freeChain,
+	modelName, err := s.runAIWith(tctx, "periodic_triage", freeChain,
 		"You are a conservative free-tier health triage gate. Escalate ONLY on concrete out-of-scope anomalies. Return valid JSON matching the schema.",
 		prompt, periodicTriageSchema, &dec)
 	if err != nil {
-		s.log.DebugContext(ctx, "quiet periodic review free triage skipped", "project", projectKey, "cadence", cadence, "err", err)
-		return periodicreview.TriageDecision{}, false
+		s.log.InfoContext(ctx, "quiet periodic review free triage failed; staying quiet", "project", projectKey, "cadence", cadence, "err", err)
+		return quietTriageResult{
+			status:  "skipped",
+			summary: "free triage failed; stayed quiet: " + excerpt(err.Error(), 120),
+		}
 	}
-	return dec, true
+	if dec.Escalate && strings.TrimSpace(dec.Reason) != "" {
+		return quietTriageResult{
+			escalate: true,
+			reason:   strings.TrimSpace(dec.Reason),
+			signals:  dec.Signals,
+			model:    modelName,
+			status:   "finding",
+			summary:  fmt.Sprintf("free triage (%s) escalated: %s", cmp(modelName, "free"), excerpt(dec.Reason, 120)),
+		}
+	}
+	note := strings.TrimSpace(dec.Reason)
+	if note == "" {
+		note = "no out-of-scope anomalies"
+	}
+	return quietTriageResult{
+		model:   modelName,
+		status:  "ok",
+		summary: fmt.Sprintf("free triage (%s): clean — %s", cmp(modelName, "free"), excerpt(note, 120)),
+	}
 }
 
-func (s *Service) freeGatewayChain(ctx context.Context, tasks ...string) []ChainModel {
+// isVerifiablyFreeModel reports whether a provider/model pair is known to be
+// free without relying on ChainModel.Paid (since ai_tasks stores no paid column
+// for its primary model).
+func isVerifiablyFreeModel(providerKind, model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return false
+	}
+	if providerKind == "ollama" {
+		return true
+	}
+	if m == gatewayFreeRoute || strings.HasPrefix(m, "free/") || strings.HasSuffix(m, ":free") || strings.HasSuffix(m, "-free") {
+		return true
+	}
+	if providerKind == "opencode" {
+		for _, def := range defaultReviewModels {
+			prefix, _, hasStar := strings.Cut(strings.ToLower(def), "*")
+			if (!hasStar && m == prefix) || (hasStar && strings.HasPrefix(m, prefix)) {
+				return true
+			}
+		}
+		return m == "opencode/big-pickle" || m == "big-pickle"
+	}
+	return false
+}
+
+func (s *Service) freeGatewayChain(ctx context.Context, tasks ...string) ([]ChainModel, bool) {
+	// Prefer a gateway that supports routes + routing with paid="never" surplus
+	// routing, which guarantees zero paid spend regardless of task config.
+	if gwID := s.gatewayWith(ctx, GatewayRoutes, GatewayRouting); gwID != 0 {
+		return []ChainModel{{ProviderID: gwID, Model: gatewayFreeRoute}}, true
+	}
 	for _, task := range tasks {
 		chain, err := s.taskChain(ctx, task)
 		if err != nil || len(chain) == 0 {
@@ -2299,13 +2402,17 @@ func (s *Service) freeGatewayChain(ctx context.Context, tasks ...string) []Chain
 			if cm.Paid || cm.CLI != "" || strings.TrimSpace(cm.Model) == "" {
 				continue
 			}
+			p, perr := s.aiProvider(ctx, cm.ProviderID)
+			if perr != nil || !isVerifiablyFreeModel(p.Kind, cm.Model) {
+				continue
+			}
 			free = append(free, cm)
 		}
 		if len(free) > 0 {
-			return free
+			return free, false
 		}
 	}
-	return nil
+	return nil, false
 }
 
 func extractStepJobAnswer(result map[string]any) (string, json.RawMessage) {
