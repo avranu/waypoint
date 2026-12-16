@@ -265,6 +265,14 @@ func TestFableRefusalAtAFullQuota(t *testing.T) {
 				}
 				return
 			}
+			if c.pct == 100 {
+				// Fable being gone records no limit, but a full quota holds
+				// every Claude round (WP-2460).
+				if b.JobID != 0 || !isBabysitQuotaWait(b.Wait) || msTime(b.limits[claudeCLI].Until).After(be.clockNow()) || events != 0 {
+					t.Fatalf("the round doesn't rest for the full quota alone: job %d, wait %q, until %v, %d quota events", b.JobID, b.Wait, msTime(b.limits[claudeCLI].Until), events)
+				}
+				return
+			}
 			if b.JobID == 0 || b.JobID == j.ID || msTime(b.limits[claudeCLI].Until).After(be.clockNow()) || events != 0 {
 				t.Fatalf("the round doesn't go again at once: job %d (was %d), until %v, %d quota events", b.JobID, j.ID, msTime(b.limits[claudeCLI].Until), events)
 			}

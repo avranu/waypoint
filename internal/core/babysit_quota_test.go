@@ -225,45 +225,10 @@ func TestBabysitQuotaOffUntilOverridesQuotaPaused(t *testing.T) {
 	}
 }
 
-// TestBabysitNonClaudeNotBlockedByClaudeQuotaHold proves that non-Claude rounds
-// (e.g. cli == "antigravity") are NOT blocked when Claude quota is paused or
-// under a live guard hold.
-func TestBabysitNonClaudeNotBlockedByClaudeQuotaHold(t *testing.T) {
-	be := newBabysitEnv(t)
-	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
-	be.setClock(now)
-	yes := true
-	be.runner(be.admin, "laptop", func(r *RunnerRegistration) {
-		r.CLIs = []RunnerCLI{
-			{Name: "claude", Version: "2.1", SignedIn: &yes},
-			{Name: "antigravity", Version: "1.0", SignedIn: &yes},
-		}
-	})
-	seedClaudeOverPace(t, be.s, be.admin.User.ID, now)
-	seedGuardHold(t, be.s, be.admin.User.ID, now, now.Add(time.Hour), "burst hold")
-
-	pr := be.open()
-	if _, err := be.s.StartBabysit(be.ctx, be.agent, pr.ID, BabysitInput{Via: "ship", Model: "antigravity/gemini-4-neon"}); err != nil {
-		t.Fatal(err)
-	}
-	be.s.Wait()
-	be.ci(pr.HeadSHA, CheckFailed)
-
-	jobs := be.jobs()
-	if len(jobs) != 1 {
-		t.Fatalf("antigravity babysit blocked by Claude quota hold: jobs=%d babysit=%+v", len(jobs), be.babysit())
-	}
-	aj := be.jobInput(jobs[0])
-	if aj.CLI != "antigravity" || aj.Model != "gemini-4-neon" {
-		t.Fatalf("dispatched job CLI/Model = %s/%s, want antigravity/gemini-4-neon", aj.CLI, aj.Model)
-	}
-}
-
-// TestWatchdogDoesNotFireClaudeAssessorUnderQuotaHold proves that the stale
-// babysit watchdog neither disturbs a quota-resting babysit nor fires an
-// Opus/Claude assessor on a stale needs_person babysit while Claude quota is
-// held, and resumes once quota clears.
-func TestWatchdogDoesNotFireClaudeAssessorUnderQuotaHold(t *testing.T) {
+// The stale babysit watchdog leaves a babysit resting for Claude quota alone,
+// and still sends the assessor to a stale needs_person one while the hold is
+// on: the assessor runs on Antigravity.
+func TestWatchdogUnderQuotaHold(t *testing.T) {
 	t.Run("quota-resting babysit is untouched by watchdog", func(t *testing.T) {
 		be := newBabysitEnv(t)
 		now := time.Date(2026, 12, 15, 13, 0, 0, 0, time.UTC)
@@ -285,36 +250,19 @@ func TestWatchdogDoesNotFireClaudeAssessorUnderQuotaHold(t *testing.T) {
 		}
 	})
 
-	t.Run("stale needs_person does not fire Claude assessor while quota held", func(t *testing.T) {
+	t.Run("stale needs_person gets the Antigravity assessor", func(t *testing.T) {
 		be := startRested(t, BabysitNeedsPerson, "a round found nothing it could change", 7*time.Hour)
 		now := be.clockNow()
 		seedClaudeOverPace(t, be.s, be.admin.User.ID, now)
+		seedGuardHold(t, be.s, be.admin.User.ID, now, now.Add(time.Hour), "burst hold")
 
 		be.revive()
-		if len(be.jobs()) != 0 {
-			t.Fatalf("watchdog fired Claude assessor during phase=over: jobs=%v", be.jobs())
+		jobs, b := be.jobs(), be.babysit()
+		if len(jobs) != 1 || len(b.Rounds) != 1 || !b.Rounds[0].Assessor {
+			t.Fatalf("no assessor round under a Claude hold: jobs=%v babysit=%+v", jobs, b)
 		}
-		if b := be.babysit(); b.State != BabysitNeedsPerson || len(b.Rounds) != 0 {
-			t.Fatalf("babysit changed during quota-deferred watchdog: state=%q rounds=%d", b.State, len(b.Rounds))
-		}
-
-		// Once quota clears, watchdog fires the assessor normally.
-		be.setClock(now.Add(2 * time.Minute))
-		cur := be.clockNow()
-		if _, err := be.s.db.W.Exec(`UPDATE runners SET last_seen_at = ?`, cur.UnixMilli()); err != nil {
-			t.Fatal(err)
-		}
-		if err := be.s.RecordQuota(be.ctx, be.admin, UsageQuotaInput{
-			Machine:  "laptop",
-			Pool:     QuotaPoolClaude,
-			Session:  "cli-1",
-			SevenDay: &QuotaWindow{Percent: 15, ResetsAt: cur.Add(6 * 24 * time.Hour).UnixMilli()},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		be.revive()
-		if len(be.jobs()) != 1 || len(be.babysit().Rounds) != 1 || !be.babysit().Rounds[0].Assessor {
-			t.Fatalf("after quota cleared, watchdog did not dispatch assessor: jobs=%v rounds=%+v", be.jobs(), be.babysit().Rounds)
+		if in := be.jobInput(jobs[0]); in.CLI != assessorCLI || in.Model != assessorModel {
+			t.Fatalf("job = %s %s, want the assessor's", in.CLI, in.Model)
 		}
 	})
 }
@@ -756,7 +704,7 @@ func TestQuotaReviewAuditFindingsTDD(t *testing.T) {
 		}
 	})
 
-	t.Run("4727.12-4727.20 coverage: JobReview, expiry, in-tx race, frontRounds, runnerAttempt, advanceAuditNow, babysitHasIt, jobsAhead, guard Off, BabysitStatus, non-Claude no-runner", func(t *testing.T) {
+	t.Run("4727.12-4727.20 coverage: JobReview, expiry, in-tx race, frontRounds, runnerAttempt, advanceAuditNow, babysitHasIt, jobsAhead, guard Off, BabysitStatus, held no-runner", func(t *testing.T) {
 		// 1. JobReview + jobsAhead skip + expiry boundaries + in-tx claim race.
 		e := newEnv(t)
 		proj := e.project(e.admin, "Cov", "kanban")
@@ -905,20 +853,19 @@ func TestQuotaReviewAuditFindingsTDD(t *testing.T) {
 			t.Fatalf("frontRounds returned held Claude job %v (err=%v)", ids, err)
 		}
 
-		// 5. Non-Claude babysit with no signed-in antigravity runner hands over as recoverable, never to Claude (4727.12).
+		// 5. A held round isn't handed over for want of a runner with Claude
+		// Code: it waits for the quota.
 		beNC := newBabysitEnv(t)
-		beNC.runnerOnline() // only claude signed in, NO antigravity
+		beNC.setClock(bNow)
+		beNC.runner(beNC.admin, "laptop", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "antigravity", Version: "1.0", SignedIn: &yes}}
+		})
+		seedClaudeOverPace(t, beNC.s, beNC.admin.User.ID, bNow)
 		prNC := beNC.open()
-		if _, err := beNC.s.StartBabysit(beNC.ctx, beNC.agent, prNC.ID, BabysitInput{Via: "ship", Model: "antigravity/gemini-4-neon"}); err != nil {
-			t.Fatal(err)
-		}
-		beNC.s.Wait()
+		beNC.start(prNC)
 		beNC.ci(prNC.HeadSHA, CheckFailed)
-		if len(beNC.jobs()) != 0 {
-			t.Fatalf("non-Claude babysit with no antigravity runner dispatched %d Claude jobs", len(beNC.jobs()))
-		}
-		if bNC := beNC.babysit(); len(bNC.Rounds) != 1 || bNC.Rounds[0].To != "session" || !bNC.Rounds[0].Recoverable || !strings.Contains(bNC.Rounds[0].Why, "antigravity") {
-			t.Fatalf("non-Claude no-runner handover = %+v, want recoverable session handover naming antigravity", bNC.Rounds)
+		if b := beNC.babysit(); len(beNC.jobs()) != 0 || len(b.Rounds) != 0 || b.State != BabysitResting || !isBabysitQuotaWait(b.Wait) {
+			t.Fatalf("held round with no Claude Code runner: jobs=%v babysit=%+v", beNC.jobs(), b)
 		}
 
 		// 6. advanceAuditNow skips held Claude slot to next runnable CLI (4727.16).

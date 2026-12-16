@@ -670,8 +670,8 @@ func strongFixBack(t *testing.T, be *bsEnv, held func(b *Babysit)) *Babysit {
 }
 
 // A round the ledger sends to the assessor doesn't wait for Claude Code
-// first, whatever keeps Claude Code from it: its usage limit, a runner signed
-// out of it, or an owner with no runner, whose replacement is then picked for
+// first, whatever keeps Claude Code from it: its usage limit, a quota hold
+// (WP-2460), a runner signed out of it, or an owner with no runner, whose replacement is then picked for
 // Antigravity (4800.1).
 func TestBabysitLedgerAssessorDoesNotWaitForClaude(t *testing.T) {
 	yes, no := true, false
@@ -681,6 +681,15 @@ func TestBabysitLedgerAssessorDoesNotWaitForClaude(t *testing.T) {
 				be.clockNow().Add(72*time.Hour).UnixMilli(), be.clockNow().UnixMilli(), b.ID); err != nil {
 				t.Fatal(err)
 			}
+			return be.admin.User.ID
+		},
+		"claude quota over pace": func(t *testing.T, be *bsEnv, _ *Babysit) int64 {
+			seedClaudeOverPace(t, be.s, be.admin.User.ID, be.clockNow())
+			return be.admin.User.ID
+		},
+		"claude under a guard hold": func(t *testing.T, be *bsEnv, _ *Babysit) int64 {
+			now := be.clockNow()
+			seedGuardHold(t, be.s, be.admin.User.ID, now, now.Add(72*time.Hour), "burst hold")
 			return be.admin.User.ID
 		},
 		"claude signed out": func(_ *testing.T, be *bsEnv, _ *Babysit) int64 {
