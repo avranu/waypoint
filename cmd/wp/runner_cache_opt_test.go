@@ -304,10 +304,14 @@ func TestClaudeDriverAutoCompactWindowSettings(t *testing.T) {
 		{"edit_run haiku alias", agentJob{CLI: "claude", Model: "haiku", Permission: "edit_run"}, claudeHaikuCompactWindow, false},
 		{"edit_run haiku-5-5", agentJob{CLI: "claude", Model: "claude-haiku-5-5", Permission: "edit_run"}, claudeHaikuCompactWindow, false},
 		{"edit_run haiku dated", agentJob{CLI: "claude", Model: "claude-haiku-5-5-20261001", Permission: "edit_run"}, claudeHaikuCompactWindow, false},
+		{"edit_run haiku uppercase padded", agentJob{CLI: "claude", Model: " Claude-Haiku-5-5 ", Permission: "edit_run"}, claudeHaikuCompactWindow, false},
 		{"read haiku", agentJob{CLI: "claude", Model: "haiku", ReadOnly: true, Permission: "read"}, claudeHaikuCompactWindow, true},
 		{"read sonnet", agentJob{CLI: "claude", Model: "sonnet", ReadOnly: true, Permission: "read"}, 0, true},
+		{"read-only flag only sonnet", agentJob{CLI: "claude", Model: "sonnet", ReadOnly: true}, 0, true},
+		{"edit_run legacy bare sonnet-4", agentJob{CLI: "claude", Model: "claude-sonnet-4", Permission: "edit_run"}, 0, false},
 		{"edit_run legacy sonnet-4-5", agentJob{CLI: "claude", Model: "claude-sonnet-4-5", Permission: "edit_run"}, 0, false},
 		{"edit_run legacy opus-4-6[1m]", agentJob{CLI: "claude", Model: "claude-opus-4-6[1m]", Permission: "edit_run"}, 0, false},
+		{"edit_run legacy uppercase padded", agentJob{CLI: "claude", Model: " CLAUDE-OPUS-4-6[1M] ", Permission: "edit_run"}, 0, false},
 		{"edit_run legacy claude-3-7", agentJob{CLI: "claude", Model: "claude-3-7-sonnet-20250219", Permission: "edit_run"}, 0, false},
 	}
 
@@ -370,8 +374,10 @@ func TestClaudeDriverAutoCompactWindowSettings(t *testing.T) {
 		})
 	}
 
-	// unattendedSettings itself must remain untouched for interactive/autopilot sessions.
-	if strings.Contains(unattendedSettings, "autoCompactWindow") {
-		t.Errorf("unattendedSettings was mutated to include autoCompactWindow: %s", unattendedSettings)
+	// Interactive/autopilot launch args must keep the unmodified unattendedSettings
+	// without injecting runner autoCompactWindow overrides.
+	interactiveArgs := withUnattendedSettings([]string{"--bg"})
+	if got := strings.Join(interactiveArgs, " "); got != "--bg --settings "+unattendedSettings || strings.Contains(got, "autoCompactWindow") {
+		t.Errorf("withUnattendedSettings = %q, want unmodified unattendedSettings", got)
 	}
 }

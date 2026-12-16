@@ -700,17 +700,19 @@ const (
 	// claudeCodingCompactWindow raises the auto-compact window on headless
 	// Claude runner coding sessions (edit / edit_run, including babysit and
 	// assessor rounds) above a user's personal ~/.claude/settings.json
-	// autoCompactWindow (often 200k, which triggers compaction around
-	// 130k-166k and discards the 1h cached prefix 1-3x per round; WP-2487).
-	// Sonnet 5.5, Opus 5.5, and Fable 5.2 have flat-priced 1M context windows
-	// with no >200k surcharge; 500k (~430k-480k effective) prevents premature
-	// compaction thrashing while still bounding runaway sessions below 1M.
+	// autoCompactWindow (and intentionally above the kit's 200k interactive
+	// compact_window ceiling from WP-147, which triggers compaction around
+	// 130k-166k and discards the 1h cached prefix 1-3x per single-round job;
+	// WP-2487). Sonnet 5.5, Opus 5.5, and Fable 5.2 have flat-priced 1M
+	// context windows with no >200k surcharge; 500k (~430k-480k effective)
+	// prevents premature compaction thrashing while still bounding runaway
+	// sessions below 1M.
 	claudeCodingCompactWindow = 500000
 
 	// claudeHaikuCompactWindow keeps Claude Haiku 5.5 (both direct Haiku jobs
 	// and Haiku subagents spawned inside Sonnet/Opus/Fable sessions) at an
 	// ~80k effective window, safely below Haiku 5.5's 100k 5x long-context
-	// pricing cliff (WP-2487).
+	// pricing cliff (WP-2454, WP-2462, WP-2487).
 	claudeHaikuCompactWindow = 100000
 )
 

@@ -204,7 +204,7 @@ func TestBabysitRecordsRunnerStopReason(t *testing.T) {
 	}
 }
 
-// WP-2487: both babysitter and assessor prompts instruct agents to inspect
+// WP-2487: babysitter, assessor, and CI-fix prompts instruct agents to inspect
 // diffs and files selectively (git diff --stat, scoped Read/Grep) rather than
 // dumping whole large files or unbounded diffs into context.
 func TestBabysitAndAssessorPromptsEncourageTargetedReads(t *testing.T) {
@@ -214,11 +214,13 @@ func TestBabysitAndAssessorPromptsEncourageTargetedReads(t *testing.T) {
 	round := &BabysitRound{N: 1}
 	bp := babysitPrompt(pr, b, round, &PRTodo{}, nil)
 	ap := be.s.assessorPrompt(be.ctx, b, pr, round, &PRTodo{}, "still failing")
+	cp := ciFixPrompt(pr, []FailedCheck{{Name: "ci / test", Log: "FAIL"}}, "")
 	for _, tc := range []struct {
 		name, prompt string
 	}{
 		{"babysitPrompt", bp},
 		{"assessorPrompt", ap},
+		{"ciFixPrompt", cp},
 	} {
 		for _, want := range []string{"git diff --stat", "offset", "limit", targetedReadRule} {
 			if !strings.Contains(tc.prompt, want) {
