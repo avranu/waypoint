@@ -386,6 +386,12 @@ func TestBabysitLimitPerCLIIsolation(t *testing.T) {
 		be.admin.User.ID, now.UnixMilli(), week.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
+	// The full quota would hold the Claude rounds before the assessor's
+	// (WP-2460): the owner has quota limits off.
+	off := now.Add(24 * time.Hour)
+	if _, err := be.s.SetAutopilot(be.ctx, be.admin, "", AutopilotSettingInput{QuotaOffUntil: &off}); err != nil {
+		t.Fatal(err)
+	}
 	// 4755.13: limitLifts with claude=false must ignore full Claude quota windows.
 	if got, known := be.s.limitLifts(be.ctx, be.admin.User.ID, "usage limit", false); known || !got.Equal(now.Add(limitRetry)) {
 		t.Fatalf("limitLifts(claude=false) = (%v, %v), want (%v, false)", got, known, now.Add(limitRetry))
