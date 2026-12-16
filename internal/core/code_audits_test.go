@@ -326,8 +326,10 @@ func TestParseAuditAnswer(t *testing.T) {
 	if m, _ := parseAuditModel("grok-4.7-medium"); m.CLI != "cursor" {
 		t.Errorf("a bare grok is cursor's: %+v", m)
 	}
-	if _, err := parseAuditModel("opencode/opencode/deepseek-v4.1-flash-free"); err == nil {
-		t.Errorf("direct OpenCode Zen audit model must be rejected")
+	for _, v := range []string{"opencode/opencode/deepseek-v4.1-flash-free", "opencode/deepseek-v4.1-flash-free", "opencode/beam-free"} {
+		if _, err := parseAuditModel(v); err == nil || !strings.Contains(err.Error(), "OpenCode Zen") {
+			t.Errorf("%s: direct OpenCode Zen audit model must be rejected, got %v", v, err)
+		}
 	}
 }
 

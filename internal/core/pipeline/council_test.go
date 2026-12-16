@@ -320,11 +320,12 @@ func TestMultiModelValidationBoundariesCleanAndTrigger(t *testing.T) {
 		t.Fatal("2493.22: expected unknown CLI target google/gemini-2.5-pro to be rejected")
 	}
 	// WP-2473: direct OpenCode Zen family_targets rejected.
-	directZen := "opencode/opencode/deepseek-v4.1-flash-free"
-	if err := ValidateOverride(ConfigOverride{
-		MultiModel: &MultiModelOverride{FamilyTargets: map[string]*string{"deepseek": &directZen}},
-	}); err == nil {
-		t.Fatal("WP-2473: expected direct OpenCode Zen target opencode/opencode/deepseek-v4.1-flash-free to be rejected")
+	for _, directZen := range []string{"opencode/opencode/deepseek-v4.1-flash-free", "opencode/deepseek-v4.1-flash-free", "opencode/beam-free"} {
+		if err := ValidateOverride(ConfigOverride{
+			MultiModel: &MultiModelOverride{FamilyTargets: map[string]*string{"deepseek": &directZen}},
+		}); err == nil {
+			t.Fatalf("WP-2473: expected direct OpenCode Zen target %s to be rejected", directZen)
+		}
 	}
 
 	// 2493.27: size caps, boundaries, and valid/invalid max_concurrent_gateway.

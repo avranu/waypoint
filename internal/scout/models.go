@@ -3,6 +3,8 @@ package scout
 import (
 	"fmt"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // DefaultConcurrencyCaps bounds parallel worker executions per CLI provider.
@@ -57,10 +59,10 @@ var knownCLIs = map[string]string{
 }
 
 // IsDirectOpenCodeZen reports whether spec invokes OpenCode's built-in Zen
-// provider directly ("opencode/*") instead of routing through OpenLLMs.
+// provider directly ("opencode/*", or a bare model name) instead of routing
+// through OpenLLMs.
 func IsDirectOpenCodeZen(spec ModelSpec) bool {
-	return strings.EqualFold(strings.TrimSpace(spec.CLI), "opencode") &&
-		strings.HasPrefix(strings.ToLower(strings.TrimSpace(spec.Model)), DirectOpenCodeZenPrefix)
+	return strings.EqualFold(strings.TrimSpace(spec.CLI), "opencode") && opencode.DirectZen(spec.Model)
 }
 
 // OpenLLMsModelID returns the upstream OpenLLMs model ID when spec routes

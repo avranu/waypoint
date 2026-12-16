@@ -17,6 +17,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/core/prchurn"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -438,8 +439,8 @@ func parseAuditModel(v string) (AgentModel, error) {
 			return m, invalid("say which CLI runs %q: cli/model, with cli one of %s (or gateway/audit: the gateway's own agent)", v, strings.Join(runnerCLIs, ", "))
 		}
 	}
-	if m.CLI == "opencode" && strings.HasPrefix(strings.ToLower(m.Model), "opencode/") {
-		return m, invalid("direct OpenCode Zen model %q isn't allowed; route through gateway/audit or openllms/<model> instead", m.Model)
+	if m.CLI == "opencode" && opencode.DirectZen(m.Model) {
+		return m, invalid("direct OpenCode Zen model %q isn't allowed; route through gateway/audit or opencode/openllms/<model> instead", m.Model)
 	}
 	if m.Model != "" && !modelRE.MatchString(m.Model) {
 		return m, invalid("model %q isn't allowed", m.Model)

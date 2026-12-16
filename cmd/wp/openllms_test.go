@@ -74,10 +74,10 @@ func TestOpenLLMsConfigResolutionAndOpenCodePayload(t *testing.T) {
 		t.Fatalf("expected invalid scheme error")
 	}
 
-	// opencodeOpenLLMsConfigJSON disables built-in opencode Zen provider and registers openllms.
-	raw, err := opencodeOpenLLMsConfigJSON(openLLMsConfig{BaseURL: "https://llm.example.net/v1", APIKey: "k1"}, "orcarouter/deepseek/deepseek-v4.1-flash-free")
+	// opencodeConfigJSON disables built-in opencode Zen provider and registers openllms.
+	raw, err := opencodeConfigJSON(&openLLMsConfig{BaseURL: "https://llm.example.net/v1", APIKey: "k1"}, "orcarouter/deepseek/deepseek-v4.1-flash-free")
 	if err != nil {
-		t.Fatalf("opencodeOpenLLMsConfigJSON: %v", err)
+		t.Fatalf("opencodeConfigJSON: %v", err)
 	}
 	var parsed map[string]any
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
@@ -97,11 +97,60 @@ func TestOpencodeDriverRejectsDirectOpenCodeZen(t *testing.T) {
 		"opencode/deepseek-v4.1-flash-free",
 		"OPENCODE/muse-spark-1.3-contributor-free",
 		"opencode/beam-free",
+		"beam-free",
+		" big-pickle ",
 	} {
 		_, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", Model: zen, ReadOnly: true, Permission: "read"}, "p", "/bin/opencode", "/w/job1")
 		if err == nil || !strings.Contains(err.Error(), "OpenCode Zen") || !strings.Contains(err.Error(), "openllms/") {
 			t.Errorf("opencodeDriver(%q) = %v, want direct OpenCode Zen error", zen, err)
 		}
+	}
+}
+
+// A run that names no model, or another provider's, still turns OpenCode Zen
+// off: opencode's own default and its small model are Zen's otherwise.
+func TestOpencodeDriverAlwaysDisablesOpenCodeZen(t *testing.T) {
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, k := range []string{"OPENLLMS_BASE_URL", "LLM_GATEWAY_URL", "OPENLLMS_API_KEY", "LLM_GATEWAY_API_KEY", "OPENLLMS_API_KEY_FILE"} {
+		t.Setenv(k, "")
+	}
+	config := func(model string) map[string]any {
+		t.Helper()
+		p := &runnerProc{ocFormatKnown: true, ocFormat: true}
+		d, err := p.opencodeDriver(context.Background(), agentJob{CLI: "opencode", Model: model, ReadOnly: true, Permission: "read"}, "p", "/bin/opencode", "/w/job1")
+		if err != nil {
+			t.Fatalf("opencodeDriver(%q): %v", model, err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal([]byte(d.env["OPENCODE_CONFIG_CONTENT"]), &got); err != nil {
+			t.Fatalf("opencodeDriver(%q) config %q: %v", model, d.env["OPENCODE_CONFIG_CONTENT"], err)
+		}
+		if dp, _ := got["disabled_providers"].([]any); len(dp) != 1 || dp[0] != "opencode" {
+			t.Errorf("opencodeDriver(%q) disabled_providers = %v, want [opencode]", model, got["disabled_providers"])
+		}
+		return got
+	}
+	for _, model := range []string{"", "openrouter/some/model"} {
+		if got := config(model); got["provider"] != nil {
+			t.Errorf("no OpenLLMs is set up, but %q registers %v", model, got["provider"])
+		}
+	}
+
+	t.Setenv("OPENLLMS_BASE_URL", "https://llm.example.net")
+	t.Setenv("OPENLLMS_API_KEY", "k1")
+	got := config("")
+	provider, _ := got["provider"].(map[string]any)
+	gateway, _ := provider["openllms"].(map[string]any)
+	models, _ := gateway["models"].(map[string]any)
+	if models["free"] == nil {
+		t.Errorf("a run naming no model is not offered openllms/free: %v", got)
+	}
+	if got["model"] != nil || got["small_model"] != nil {
+		t.Errorf("a run naming no model overrides the person's own default: %v", got)
+	}
+	if got := config("openrouter/some/model"); got["provider"] != nil {
+		t.Errorf("another provider's model was handed the OpenLLMs key: %v", got["provider"])
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // Default helper models for mechanical vs judgment tiers.
@@ -411,8 +412,8 @@ func validateOverrideScope(ov ConfigOverride, allowCustomPreTask bool) error {
 					if !knownAuditCLIs[strings.ToLower(cli)] {
 						return kernel.Invalid("unknown CLI %q in target %q for family %q: must be gateway, openllms, claude, codex, opencode, cursor, or antigravity", cli, t, rawFam)
 					}
-					if strings.EqualFold(cli, "opencode") && strings.HasPrefix(strings.ToLower(mod), "opencode/") {
-						return kernel.Invalid("direct OpenCode Zen target %q for family %q isn't allowed; use gateway/audit or openllms/<model> instead", t, rawFam)
+					if strings.EqualFold(cli, "opencode") && opencode.DirectZen(mod) {
+						return kernel.Invalid("direct OpenCode Zen target %q for family %q isn't allowed; use gateway/audit or opencode/openllms/<model> instead", t, rawFam)
 					}
 				}
 			}

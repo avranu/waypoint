@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // PAgents: a chain of coding-agent CLIs and models, tried in order.
@@ -27,6 +29,11 @@ func (m AgentModel) String() string {
 		return m.CLI
 	}
 	return m.CLI + " " + m.Model
+}
+
+// directZenError refuses an opencode model that OpenCode Zen would serve.
+func directZenError(model string) error {
+	return invalid("direct OpenCode Zen model %q isn't allowed; route through OpenLLMs (openllms/<model>) instead", model)
 }
 
 // agentChain reads the chain a step names.
@@ -56,6 +63,9 @@ func agentChain(v any) ([]AgentModel, error) {
 		}
 		if am.Model != "" && !modelRE.MatchString(am.Model) {
 			return nil, invalid("model %q isn't allowed", am.Model)
+		}
+		if am.CLI == "opencode" && opencode.DirectZen(am.Model) {
+			return nil, directZenError(am.Model)
 		}
 		out = append(out, am)
 	}

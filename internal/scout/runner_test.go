@@ -105,6 +105,9 @@ func TestScoutModelsAndExpensiveGuardrail(t *testing.T) {
 	if !IsDirectOpenCodeZen(directZenSpec) {
 		t.Errorf("expected IsDirectOpenCodeZen(%+v) = true", directZenSpec)
 	}
+	if bare := (ModelSpec{Raw: "opencode/beam-free", CLI: "opencode", Model: "beam-free"}); !IsDirectOpenCodeZen(bare) {
+		t.Errorf("expected IsDirectOpenCodeZen(%+v) = true", bare)
+	}
 	if err := CheckCheapModel(directZenSpec); err == nil || !strings.Contains(err.Error(), "OpenLLMs") {
 		t.Errorf("CheckCheapModel should reject direct OpenCode Zen spec, got: %v", err)
 	}

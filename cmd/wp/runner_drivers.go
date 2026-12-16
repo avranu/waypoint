@@ -19,6 +19,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 func (p *runnerProc) buildDriver(ctx context.Context, in agentJob, path, work string) (*cliDriver, error) {
@@ -752,7 +753,7 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 		args = append(args, "--dir", work)
 	}
 	model := strings.TrimSpace(in.Model)
-	if strings.HasPrefix(strings.ToLower(model), "opencode/") {
+	if opencode.DirectZen(model) {
 		return nil, fmt.Errorf("direct OpenCode Zen model %q is not allowed; route through OpenLLMs (openllms/<model>) instead", model)
 	}
 	openLLMsID, useOpenLLMs := openLLMsModelID(model)
@@ -778,17 +779,24 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	case "edit_run":
 		d.env["OPENCODE_PERMISSION"] = `{"edit":"allow","bash":"allow","webfetch":"deny"}`
 	}
-	if useOpenLLMs {
+	// Every run turns the Zen provider off, whatever the model: with no model
+	// opencode picks its own default, and it may title a session with a small
+	// model of Zen's beside any other provider's.
+	var gateway *openLLMsConfig
+	if useOpenLLMs || model == "" {
 		cfg, err := resolveOpenLLMsConfig()
-		if err != nil {
+		switch {
+		case err == nil:
+			gateway = &cfg
+		case useOpenLLMs:
 			return nil, fmt.Errorf("openllms model %q: %w", model, err)
 		}
-		cfgJSON, err := opencodeOpenLLMsConfigJSON(cfg, openLLMsID)
-		if err != nil {
-			return nil, fmt.Errorf("encode OpenLLMs config for opencode: %w", err)
-		}
-		d.env["OPENCODE_CONFIG_CONTENT"] = cfgJSON
 	}
+	cfgJSON, err := opencodeConfigJSON(gateway, openLLMsID)
+	if err != nil {
+		return nil, fmt.Errorf("encode the config for opencode: %w", err)
+	}
+	d.env["OPENCODE_CONFIG_CONTENT"] = cfgJSON
 	if flags.logs {
 		level := "WARN"
 		if flags.lowerLogLevel {

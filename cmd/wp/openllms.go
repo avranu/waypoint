@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const openLLMsProviderPrefix = "openllms/"
@@ -125,26 +127,34 @@ func openLLMsModelID(model string) (string, bool) {
 	return id, true
 }
 
-// opencodeOpenLLMsConfigJSON builds the OPENCODE_CONFIG_CONTENT JSON that
-// registers OpenLLMs as an @ai-sdk/openai-compatible provider and disables
-// OpenCode's built-in Zen provider so no primary or small/title call can hit
-// OpenCode Zen directly.
-func opencodeOpenLLMsConfigJSON(cfg openLLMsConfig, modelID string) (string, error) {
-	fullModel := openLLMsProviderPrefix + modelID
+// opencodeConfigJSON builds the OPENCODE_CONFIG_CONTENT JSON of an opencode
+// run. It always disables OpenCode's built-in Zen provider, so no primary,
+// default or small/title call can hit OpenCode Zen directly. With a gateway it
+// registers OpenLLMs as an @ai-sdk/openai-compatible provider: modelID is the
+// model the run names, or "" for a run that names none, which is offered
+// OpenLLMs' free model while a default set in the person's own opencode config
+// still wins.
+func opencodeConfigJSON(gateway *openLLMsConfig, modelID string) (string, error) {
 	payload := map[string]any{
 		"$schema":            "https://opencode.ai/config.json",
-		"share":              "disabled",
-		"autoupdate":         false,
-		"snapshot":           false,
-		"disabled_providers": []string{"opencode"},
-		"small_model":        fullModel,
-		"provider": map[string]any{
+		"disabled_providers": []string{opencode.ZenProvider},
+	}
+	if gateway != nil {
+		if modelID == "" {
+			modelID = strings.TrimPrefix(opencode.OpenLLMsFree, openLLMsProviderPrefix)
+		} else {
+			payload["share"] = "disabled"
+			payload["autoupdate"] = false
+			payload["snapshot"] = false
+			payload["small_model"] = openLLMsProviderPrefix + modelID
+		}
+		payload["provider"] = map[string]any{
 			"openllms": map[string]any{
 				"npm":  "@ai-sdk/openai-compatible",
 				"name": "OpenLLMs",
 				"options": map[string]any{
-					"baseURL": cfg.BaseURL,
-					"apiKey":  cfg.APIKey,
+					"baseURL": gateway.BaseURL,
+					"apiKey":  gateway.APIKey,
 				},
 				"models": map[string]any{
 					modelID: map[string]any{
@@ -152,7 +162,7 @@ func opencodeOpenLLMsConfigJSON(cfg openLLMsConfig, modelID string) (string, err
 					},
 				},
 			},
-		},
+		}
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
