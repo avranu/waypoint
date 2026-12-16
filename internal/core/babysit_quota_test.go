@@ -605,6 +605,16 @@ func TestQuotaReviewAuditFindingsTDD(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// The audit that waits for the job: one nothing waits for does expire
+		// (TestQuotaHeldJobExpiry).
+		forge, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: str("github"), Name: str("GH"), BaseURL: str("https://git.example")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.db.W.Exec(`INSERT INTO code_audits(id, project_id, forge_id, repo, target, status, job_id, owner_id, created_at) VALUES (99, ?, ?, 'me/app', 'repo', 'running', ?, ?, ?)`,
+			proj.ID, forge.ID, autoJob.ID, e.admin.User.ID, now.UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
 		manualJob, err := e.s.EnqueueRunnerJob(e.ctx, e.admin, RunnerJobInput{
 			Kind: JobAgent, OwnerID: e.admin.User.ID, Input: raw, Source: "manual", ProjectID: proj.ID,
 		})
@@ -941,4 +951,182 @@ func TestQuotaReviewAuditFindingsTDD(t *testing.T) {
 			t.Fatalf("advanceAuditNow did not skip held claude slot to cursor: slot=%d attempts=%+v", gotAu.Slot, gotAu.Attempts)
 		}
 	})
+}
+
+// heldAudit is a branch audit whose only model is Claude, its job queued at
+// now and held by the quota guard until until.
+func heldAudit(t *testing.T, now, until time.Time) (se *shipEnv, auditID, jobID int64) {
+	t.Helper()
+	se = newShipEnv(t, "github")
+	se.setClock(now)
+	yes := true
+	se.runner(se.admin, "box", func(r *RunnerRegistration) {
+		r.Features = []string{FeatureAudit, FeatureConfine}
+		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+	})
+	models := []string{"claude/sonnet"}
+	if _, err := se.s.SetAuditModelSettings(se.ctx, se.admin, AuditModelSettingsInput{Models: &models}); err != nil {
+		t.Fatal(err)
+	}
+	seedGuardHold(t, se.s, se.admin.User.ID, now, until, "burst hold")
+	au, err := se.s.RequestAudit(se.ctx, se.admin, AuditInput{Project: se.p.Key, Repo: "me/app", Target: "branch", Ref: "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	a, err := se.s.auditRow(se.ctx, au.ID)
+	if err != nil || a.JobID == nil {
+		t.Fatalf("audit = %+v, %v; want its job queued", a, err)
+	}
+	return se, a.ID, *a.JobID
+}
+
+// TestQuotaHeldJobExpiry: a job Claude quota holds outlasts the day a queued
+// job gets, but only while something waits for it and not for ever, and it has
+// a day to be taken once the hold clears (WP-2460, audit 4752.2).
+func TestQuotaHeldJobExpiry(t *testing.T) {
+	t0 := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	const day = 24 * time.Hour
+	exec := func(q string) func(*testing.T, *shipEnv, int64, int64) {
+		return func(t *testing.T, se *shipEnv, auditID, _ int64) {
+			t.Helper()
+			if _, err := se.s.db.W.Exec(q, auditID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	prIn := func(state string) func(*testing.T, *shipEnv, int64, int64) {
+		return func(t *testing.T, se *shipEnv, auditID, _ int64) {
+			t.Helper()
+			se.pullHook("opened", bsPR)
+			se.s.Wait()
+			if _, err := se.s.db.W.Exec(`UPDATE code_audits SET pr_id = ? WHERE id = ?`, se.pr(7).ID, auditID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := se.s.db.W.Exec(`UPDATE pull_requests SET state = ? WHERE id = ?`, state, se.pr(7).ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	asSource := func(source string) func(*testing.T, *shipEnv, int64, int64) {
+		return func(t *testing.T, se *shipEnv, _, jobID int64) {
+			t.Helper()
+			if _, err := se.s.db.W.Exec(`UPDATE runner_jobs SET source = ?, source_id = 4242 WHERE id = ?`, source, jobID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		hold   time.Duration // the hold clears after this
+		setup  func(t *testing.T, se *shipEnv, auditID, jobID int64)
+		sweeps []time.Duration // CheckRunners runs at each
+		state  string
+		err    string
+	}{
+		{name: "held, its audit waits", hold: 30 * day, sweeps: []time.Duration{25 * time.Hour, 7 * day}, state: "queued"},
+		{name: "held, its pull request is open", hold: 30 * day, setup: prIn("open"), sweeps: []time.Duration{25 * time.Hour}, state: "queued"},
+		{name: "held past the longest window", hold: 30 * day, sweeps: []time.Duration{25 * time.Hour, 8*day + time.Minute}, state: "expired", err: jobHeldTooLongError},
+		{name: "held, its audit ended", hold: 30 * day, setup: exec(`UPDATE code_audits SET status = 'cancelled' WHERE id = ?`),
+			sweeps: []time.Duration{25 * time.Hour}, state: "expired", err: jobHeldUnwantedError},
+		{name: "held, its audit has another job", hold: 30 * day, setup: exec(`UPDATE code_audits SET job_id = NULL WHERE id = ?`),
+			sweeps: []time.Duration{25 * time.Hour}, state: "expired", err: jobHeldUnwantedError},
+		{name: "held, its pull request closed", hold: 30 * day, setup: prIn("closed"), sweeps: []time.Duration{25 * time.Hour}, state: "expired", err: jobHeldUnwantedError},
+		{name: "held, its pull request merged", hold: 30 * day, setup: prIn("merged"), sweeps: []time.Duration{25 * time.Hour}, state: "expired", err: jobHeldUnwantedError},
+		{name: "held, its babysit is gone", hold: 30 * day, setup: asSource(babysitSource), sweeps: []time.Duration{25 * time.Hour}, state: "expired", err: jobHeldUnwantedError},
+		{name: "held, its automation run is gone", hold: 30 * day, setup: asSource("automation_step"), sweeps: []time.Duration{25 * time.Hour}, state: "expired", err: jobHeldUnwantedError},
+		{name: "held, left by a bot's run", hold: 30 * day, setup: asSource("bot_run"), sweeps: []time.Duration{25 * time.Hour}, state: "expired", err: jobHeldUnwantedError},
+		{name: "a hold that cleared after a day", hold: 30 * time.Hour, sweeps: []time.Duration{25 * time.Hour, 29*time.Hour + 59*time.Minute, 30*time.Hour + time.Minute}, state: "queued"},
+		{name: "a hold that cleared within the day", hold: 23 * time.Hour, sweeps: []time.Duration{time.Hour, 22 * time.Hour, 25 * time.Hour}, state: "queued"},
+		{name: "untaken for a day after the hold", hold: 30 * time.Hour, sweeps: []time.Duration{29 * time.Hour, 54 * time.Hour}, state: "expired", err: "No runner took this job within a day."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			se, auditID, jobID := heldAudit(t, t0, t0.Add(tc.hold))
+			if tc.setup != nil {
+				tc.setup(t, se, auditID, jobID)
+			}
+			for _, at := range tc.sweeps {
+				se.setClock(t0.Add(at))
+				se.s.CheckRunners(se.ctx)
+			}
+			j, err := se.s.GetRunnerJob(se.ctx, se.admin, jobID, -1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if j.State != tc.state || j.Error != tc.err {
+				t.Fatalf("job is %s (%q), want %s (%q)", j.State, j.Error, tc.state, tc.err)
+			}
+		})
+	}
+
+	// What an expired hold is told as: the quota's doing, not a runner's.
+	t.Run("the audit's attempt names the hold", func(t *testing.T) {
+		t.Parallel()
+		se, auditID, _ := heldAudit(t, t0, t0.Add(30*day))
+		se.setClock(t0.Add(8*day + time.Minute))
+		se.s.CheckRunners(se.ctx)
+		se.s.Wait()
+		a, err := se.s.auditRow(se.ctx, auditID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(a.Attempts) == 0 || a.Attempts[0].Outcome != "unavailable" || a.Attempts[0].Error != auditHeldError {
+			t.Fatalf("attempts = %+v, want the first unavailable: %s", a.Attempts, auditHeldError)
+		}
+	})
+	t.Run("a babysit's round isn't counted", func(t *testing.T) {
+		if f := roundFault(&RunnerJob{State: "expired", Error: jobHeldTooLongError}); f == "" {
+			t.Fatal("a round whose job the quota held until it expired counts against the babysit")
+		}
+	})
+}
+
+// TestBabysitEndCancelsItsHeldRound: a round queued before Claude quota was
+// held doesn't outlive its babysit, to run stale once the hold clears (WP-2460,
+// audit 4752.2). One a runner is on is left to it, as before.
+func TestBabysitEndCancelsItsHeldRound(t *testing.T) {
+	for _, tc := range []struct {
+		name, pr, state string
+		running         bool
+	}{
+		{name: "merged", pr: "merged", state: "cancelled"},
+		{name: "closed", pr: "closed", state: "cancelled"},
+		{name: "merged, a runner is on it", pr: "merged", running: true, state: "running"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			be := newBabysitEnv(t)
+			now := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+			be.setClock(now)
+			be.runnerOnline()
+			pr := be.open()
+			be.start(pr)
+			be.ci(pr.HeadSHA, CheckFailed)
+			jobs := be.jobs()
+			if len(jobs) != 1 {
+				t.Fatalf("jobs = %v, want one round queued", jobs)
+			}
+			if tc.running {
+				if _, err := be.s.db.W.Exec(`UPDATE runner_jobs SET state = 'running', started_at = ? WHERE id = ?`, be.clockNow().UnixMilli(), jobs[0]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			seedGuardHold(t, be.s, be.admin.User.ID, now, now.Add(30*24*time.Hour), "burst hold")
+			if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET state = ? WHERE id = ?`, tc.pr, pr.ID); err != nil {
+				t.Fatal(err)
+			}
+			be.step()
+			if b := be.babysit(); b.Active {
+				t.Fatalf("babysit still %s on a %s pull request", b.State, tc.pr)
+			}
+			j, err := be.s.GetRunnerJob(be.ctx, be.admin, jobs[0], -1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if j.State != tc.state {
+				t.Fatalf("round's job is %s (%q), want %s", j.State, j.Error, tc.state)
+			}
+		})
+	}
 }

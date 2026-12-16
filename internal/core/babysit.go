@@ -3033,10 +3033,22 @@ func (s *Service) setState(ctx context.Context, b *Babysit, pr *PullRequest, sta
 	b.State, b.Wait, b.WaitSince = state, wait, since
 }
 
-// endBabysit ends a babysit in a final state.
+// endBabysit ends a babysit in a final state. A round no runner has taken is
+// cancelled with it: left queued (by a Claude quota hold, WP-2460), it would
+// run once the hold clears, on a pull request nobody babysits any more.
 func (s *Service) endBabysit(ctx context.Context, b *Babysit, pr *PullRequest, state, reason string) error {
 	return s.write(ctx, SystemActor(), func(t *tx) error {
 		now := s.nowMS()
+		var queued int64
+		err := t.QueryRowContext(ctx, `SELECT j.id FROM babysits b JOIN runner_jobs j ON j.id = b.job_id WHERE b.id = ? AND j.state = 'queued'`, b.ID).Scan(&queued)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if queued != 0 {
+			if err := t.finishRunnerJob(ctx, queued, "cancelled", nil, nil, "The babysit ended: "+reason+"."); err != nil {
+				return err
+			}
+		}
 		if _, err := t.ExecContext(ctx, `UPDATE babysits SET state = ?, wait = '', end_reason = ?, job_id = NULL, updated_at = ?, wait_at = ?, ended_at = coalesce(ended_at, ?) WHERE id = ?`,
 			state, reason, now, now, now, b.ID); err != nil {
 			return err

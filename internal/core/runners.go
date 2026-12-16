@@ -30,6 +30,9 @@ const (
 	runnerEndedMax    = 200
 	runnerExpireAfter = 5 * time.Minute
 	runnerQueuedFor   = 24 * time.Hour
+	// A job Claude quota holds outlasts runnerQueuedFor, but not this: the
+	// longest quota window, a week, and a day for a runner to take it.
+	runnerHeldFor     = 8 * 24 * time.Hour
 	runnerKeepJobs    = 30 * 24 * time.Hour
 	maxRunnersPerUser = 50
 )
@@ -1437,52 +1440,47 @@ func (s *Service) CheckRunners(ctx context.Context) {
 			t.emit(runnerStatus(r.ID, r.Name, r.Owner.ID, false))
 		}
 		wentOffline = gone
-		rows, err = t.QueryContext(ctx, `SELECT id, state, owner_id, kind, source, cli, coalesce(project_id, 0) FROM runner_jobs WHERE (state = 'running' AND started_at + (timeout + ?) * 1000 < ?) OR (state = 'queued' AND created_at < ?)`,
+		// Queued Claude jobs are read whatever their age, to note the ones
+		// quota holds (sweepQuotaHeld).
+		rows, err = t.QueryContext(ctx, `SELECT id, state, owner_id, kind, source, source_id, cli, coalesce(project_id, 0), created_at, coalesce(quota_held_at, 0)
+			FROM runner_jobs WHERE (state = 'running' AND started_at + (timeout + ?) * 1000 < ?) OR (state = 'queued' AND (created_at < ? OR lower(cli) = 'claude'))`,
 			int(runnerExpireAfter.Seconds()), now, now-runnerQueuedFor.Milliseconds())
 		if err != nil {
 			return err
 		}
-		type stale struct {
-			id        int64
-			state     string
-			ownerID   int64
-			kind      string
-			source    string
-			cli       string
-			projectID int64
-		}
-		var old []stale
+		var old []sweptJob
 		for rows.Next() {
-			var o stale
-			if err := rows.Scan(&o.id, &o.state, &o.ownerID, &o.kind, &o.source, &o.cli, &o.projectID); err != nil {
+			var o sweptJob
+			if err := rows.Scan(&o.id, &o.state, &o.ownerID, &o.kind, &o.source, &o.sourceID, &o.cli, &o.projectID, &o.createdAt, &o.quotaHeldAt); err != nil {
 				rows.Close()
 				return err
 			}
 			old = append(old, o)
 		}
 		rows.Close()
-		var quotaCaches map[int64]*claudeQuotaCache
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		quotaCaches := map[int64]*claudeQuotaCache{}
 		for _, o := range old {
-			if o.state == "queued" && isAutomatedClaudeJob(o.kind, o.source, o.cli) {
-				if quotaCaches == nil {
-					quotaCaches = map[int64]*claudeQuotaCache{}
-				}
+			msg := "No runner took this job within a day."
+			if o.state == "running" {
+				msg = "The runner didn't report back before the job's timeout (plus 5 minutes)."
+				expiredRunning = true
+			} else {
 				c := quotaCaches[o.ownerID]
 				if c == nil {
 					c = s.newClaudeQuotaCache(t, o.ownerID)
 					quotaCaches[o.ownerID] = c
 				}
-				// Don't expire queued automated Claude jobs that are legitimately
-				// held by Claude quota (WP-2460); expiring them would falsely
-				// report a runner fault or unavailable audit.
-				if c.held(ctx, o.kind, o.source, o.cli, o.projectID) {
+				held, why, err := t.sweepQuotaHeld(ctx, c, o, now)
+				if err != nil {
+					return err
+				}
+				if held && why == "" || !held && max(o.createdAt, o.quotaHeldAt) >= now-runnerQueuedFor.Milliseconds() {
 					continue
 				}
-			}
-			msg := "No runner took this job within a day."
-			if o.state == "running" {
-				msg = "The runner didn't report back before the job's timeout (plus 5 minutes)."
-				expiredRunning = true
+				msg = cmp(why, msg)
 			}
 			if err := t.finishRunnerJob(ctx, o.id, "expired", nil, nil, msg); err != nil {
 				return err

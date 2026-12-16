@@ -31,7 +31,7 @@ const (
 
 // faultTexts are what the runner said before it set a fault in its result
 // (runners that haven't upgraded), and what Waypoint says for a job it ended.
-var faultTexts = []string{"can't get the repository:", "isn't signed in on this machine", "isn't installed on this machine", "while preparing the checkout.", "No runner took this job within a day."}
+var faultTexts = []string{"can't get the repository:", "isn't signed in on this machine", "isn't installed on this machine", "while preparing the checkout.", "No runner took this job within a day.", jobHeldTooLongError}
 
 // roundFaultLost is the fault of a job the runner lost or that was stopped: its
 // agent may have run, and a round that itself kills the runner would go

@@ -293,6 +293,77 @@ func (c *claudeQuotaCache) held(ctx context.Context, kind, source, cli string, p
 	return c.holdFor(ctx, projectID) != nil
 }
 
+// The errors of a queued job that expired while Claude quota held it. No
+// runner is to blame, so neither says so.
+const (
+	jobHeldUnwantedError = "Claude quota held this job back for a day, and nothing waits for it any more."
+	jobHeldTooLongError  = "Claude quota held this job back for 8 days."
+)
+
+// quotaHeldNoteEvery is how stale runner_jobs.quota_held_at may get while a
+// hold lasts, so the 30-second sweep doesn't write every held job each time.
+const quotaHeldNoteEvery = 10 * time.Minute
+
+// sweptJob is a runner job CheckRunners looks at.
+type sweptJob struct {
+	id, ownerID, sourceID, projectID int64
+	state, kind, source, cli         string
+	createdAt, quotaHeldAt           int64
+}
+
+// sweepQuotaHeld is CheckRunners' part for a queued job: whether Claude quota
+// holds it now, and why it expires all the same ("": it stays queued). A held
+// job isn't the runners' fault, so it outlasts runnerQueuedFor, but only
+// while something waits for its result and never past runnerHeldFor: a long
+// hold otherwise piles up jobs that run stale once it clears. While held it is
+// noted in quota_held_at, so a runner has a day to take it after.
+func (t *tx) sweepQuotaHeld(ctx context.Context, c *claudeQuotaCache, o sweptJob, now int64) (held bool, expire string, err error) {
+	if !c.held(ctx, o.kind, o.source, o.cli, o.projectID) {
+		return false, "", nil
+	}
+	age := now - o.createdAt
+	if age > runnerHeldFor.Milliseconds() {
+		return true, jobHeldTooLongError, nil
+	}
+	if age > runnerQueuedFor.Milliseconds() {
+		wanted, err := t.heldJobWanted(ctx, o)
+		if err != nil {
+			return true, "", err
+		}
+		if !wanted {
+			return true, jobHeldUnwantedError, nil
+		}
+	}
+	if now-o.quotaHeldAt < quotaHeldNoteEvery.Milliseconds() {
+		return true, "", nil
+	}
+	_, err = t.ExecContext(ctx, `UPDATE runner_jobs SET quota_held_at = ? WHERE id = ? AND state = 'queued'`, now, o.id)
+	return true, "", err
+}
+
+// heldJobWanted: what queued the job still waits for it. A bot's run
+// (bot_run) cancels its job when it stops waiting, hours before a day is up,
+// so one older than that was left by a restart; a source not listed has
+// nothing to ask.
+func (t *tx) heldJobWanted(ctx context.Context, o sweptJob) (bool, error) {
+	var q string
+	switch o.source {
+	case babysitSource:
+		q = `SELECT EXISTS (SELECT 1 FROM babysits WHERE id = ? AND job_id = ? AND ended_at IS NULL)`
+	case auditSource:
+		q = `SELECT EXISTS (SELECT 1 FROM code_audits a LEFT JOIN pull_requests p ON p.id = a.pr_id
+			WHERE a.id = ? AND a.job_id = ? AND a.status IN ('queued', 'running') AND (p.id IS NULL OR p.state IN ('open', 'draft')))`
+	case "automation_step":
+		q = `SELECT EXISTS (SELECT 1 FROM automation_runs r JOIN runner_jobs j ON j.source_id = r.id
+			WHERE r.id = ? AND j.id = ? AND r.status IN ('queued', 'running', 'waiting'))`
+	default:
+		return false, nil
+	}
+	var ok bool
+	err := t.QueryRowContext(ctx, q, o.sourceID, o.id).Scan(&ok)
+	return ok, err
+}
+
 // jobQuotaHeldQ re-checks whether queued job id is an automated Claude job
 // currently held by Claude quota inside queryer q (used inside claimRunnerJob's
 // write transaction so a newly arrived quota sample or guard hold cannot race

@@ -1591,8 +1591,11 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		return
 	case "expired":
 		att.Outcome, att.Error = "unavailable", runnerUntakenError
-		if j.StartedAt > 0 {
+		switch {
+		case j.StartedAt > 0:
 			att.Error = runnerSilentError
+		case j.Error == jobHeldTooLongError || j.Error == jobHeldUnwantedError:
+			att.Error = auditHeldError
 		}
 	default:
 		att.Outcome, att.Error = auditFailureKind(j), excerpt(jobWhy(j), 300)
@@ -2035,7 +2038,7 @@ func (s *Service) owesRerun(ctx context.Context, a *CodeAudit) (bool, error) {
 		return false, nil
 	}
 	for _, x := range a.Attempts {
-		slow := x.Outcome == "timeout" || x.Outcome == "spent" || x.Error == runnerSilentError || x.Error == runnerUntakenError
+		slow := x.Outcome == "timeout" || x.Outcome == "spent" || x.Error == runnerSilentError || x.Error == runnerUntakenError || x.Error == auditHeldError
 		if x.Rerun || x.Round == a.Retries && slow {
 			return false, nil
 		}
@@ -2124,6 +2127,10 @@ const runnerSilentError = "the runner that took it went silent and never reporte
 // runnerUntakenError is the error of an attempt whose job expired with no
 // runner having taken it.
 const runnerUntakenError = "no runner took it within a day"
+
+// auditHeldError is the error of an attempt whose job expired while Claude
+// quota held it back from every runner.
+const auditHeldError = "Claude quota held it back until it expired"
 
 // jobWhy is a failed job's reason in a line.
 func jobWhy(j *stepJob) string {
