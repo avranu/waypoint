@@ -84,7 +84,7 @@ func TestBurnPriceForTopModels(t *testing.T) {
 	if p, _ := burnPriceKnown(short, "claude-sonnet-5-5"); p.Input != 7 {
 		t.Errorf("fetched row must win a tie: %+v", p)
 	}
-	for alias, id := range burnFallbackAliases {
+	for alias, id := range burnFallbackAliases() {
 		if p := burnFallbackByID(id); p.Input == 0 && p.Output == 0 {
 			t.Errorf("burnFallbackAliases[%q] references missing fallback id %q", alias, id)
 		}

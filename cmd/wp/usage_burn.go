@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
@@ -67,20 +68,24 @@ var burnFallbackPrices = []burnPrice{
 // "sonnet", "haiku", or "claude/haiku") to their current seeded model id.
 // Versioned model ids that match no prefix row remain unpriced (matching
 // core.priceBook.find) rather than being guessed at another generation's rate.
-var burnFallbackAliases = map[string]string{
-	"fable":        "claude-fable-5-2",
-	"mythos":       "claude-mythos-5-2",
-	"opus":         "claude-opus-5-5",
-	"sonnet":       "claude-sonnet-5-5",
-	"haiku":        "claude-haiku-5-5",
-	"neon":         "gemini-4-neon",
-	"hydrogen":     "gemini-4-hydrogen",
-	"carbon":       "gemini-4-carbon",
-	"argon":        "gemini-4-argon",
-	"orchestrator": "gemini-pro-orchestrator",
-	"gemini":       "gemini-4-carbon",
-	"gpt-oss":      "gpt-oss-120b",
-}
+// It is built on first use (sync.OnceValue), not at package init: wp hook pays
+// init on every call and the init budget (WP-1398) is tight.
+var burnFallbackAliases = sync.OnceValue(func() map[string]string {
+	return map[string]string{
+		"fable":        "claude-fable-5-2",
+		"mythos":       "claude-mythos-5-2",
+		"opus":         "claude-opus-5-5",
+		"sonnet":       "claude-sonnet-5-5",
+		"haiku":        "claude-haiku-5-5",
+		"neon":         "gemini-4-neon",
+		"hydrogen":     "gemini-4-hydrogen",
+		"carbon":       "gemini-4-carbon",
+		"argon":        "gemini-4-argon",
+		"orchestrator": "gemini-pro-orchestrator",
+		"gemini":       "gemini-4-carbon",
+		"gpt-oss":      "gpt-oss-120b",
+	}
+})
 
 // burnModelIDs are the lowercased ids to look a model up by, as given first
 // and bare last: with each provider prefix stripped in turn
@@ -153,7 +158,7 @@ func burnPriceKnown(table []burnPrice, model string) (burnPrice, bool) {
 			return p, p.Input > 0 || p.Output > 0
 		}
 	}
-	if id, ok := burnFallbackAliases[ids[len(ids)-1]]; ok {
+	if id, ok := burnFallbackAliases()[ids[len(ids)-1]]; ok {
 		p := burnFallbackByID(id)
 		return p, p.Input > 0 || p.Output > 0
 	}
