@@ -442,7 +442,11 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		return failed("%v", err)
 	}
 	jobDrv = drv
-	fmt.Fprintf(run.out, "Running %s%s\n\n", bin, map[string]string{"read": " (read only)", "edit_run": " (may run commands)"}[in.perm()])
+	raised := ""
+	if in.EscalatedFrom != "" {
+		raised = fmt.Sprintf("Temporary Fable escalation: %s -> %s (%s)\n", in.EscalatedFrom, in.Model, in.EscalatedReason)
+	}
+	fmt.Fprintf(run.out, "Running %s%s\n%s\n", bin, map[string]string{"read": " (read only)", "edit_run": " (may run commands)"}[in.perm()], raised)
 
 	runCtx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
@@ -451,6 +455,9 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	drvEnv := make(map[string]string, len(drv.env)+1)
 	maps.Copy(drvEnv, drv.env)
 	drvEnv[runnerJobEnv] = "1"
+	if in.EscalatedFrom != "" {
+		drvEnv[escalatedModelEnv] = in.Model
+	}
 	if in.ReadOnly {
 		drvEnv[runnerReadJobEnv] = "1"
 	}

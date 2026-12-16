@@ -1574,7 +1574,7 @@ func writeAllRounds(p *strings.Builder, b *Babysit) {
 	}
 	p.WriteString("The rounds so far:\n")
 	for _, r := range b.Rounds {
-		who := cmp(r.Model, b.Model)
+		who := cmp(cmp(r.Ran, r.Model), b.Model)
 		if r.Assessor {
 			who += ", the assessor"
 		}

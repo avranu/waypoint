@@ -162,7 +162,13 @@ const FeatureTieredHelpers = "tiered_helpers"
 // server via want_drain / hold_drain on POST /api/v1/runner/poll (WP-2154).
 const FeatureStaggerDrain = "stagger_drain"
 
-var runnerFeatures = []string{FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain}
+// FeatureEscalatedModel: the runner's wp tells its quota guard of a job whose
+// model Waypoint raised (AgentJob.EscalatedFrom, WP-2405). An older one's
+// guard would stop the job for spending on a dear model, so a job it claims
+// keeps its own.
+const FeatureEscalatedModel = "escalated_model"
+
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -1214,6 +1220,9 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 					continue
 				}
 				if err != nil {
+					return err
+				}
+				if input, err = s.escalateClaim(ctx, t, r, &claimedJob{id: c.ID, cli: cli, input: input, source: source, sourceID: sid}); err != nil {
 					return err
 				}
 				c.Input = json.RawMessage(input)

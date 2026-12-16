@@ -126,11 +126,15 @@ type BabysitRound struct {
 	Why         string    `json:"why,omitempty"`         // why it was handed over
 	Recoverable bool      `json:"recoverable,omitempty"` // handed over due to runner/gate unavailability; auto-recovers once ready (WP-2152)
 	Outcome     string    `json:"outcome,omitempty"`
-	Pushed      bool      `json:"pushed,omitempty"`   // its agent's commits were pushed
-	Model       string    `json:"model,omitempty"`    // set when it isn't the babysit's own
-	Answer      string    `json:"answer,omitempty"`   // how its agent ended, shortened
-	Diff        string    `json:"diff,omitempty"`     // what it pushed, as the runner reported it (capped)
-	PushSHA     string    `json:"push_sha,omitempty"` // the head its push made
+	Pushed      bool      `json:"pushed,omitempty"` // its agent's commits were pushed
+	Model       string    `json:"model,omitempty"`  // set when it isn't the babysit's own
+	// Ran is the model its job ran on when Waypoint raised it from Model, and
+	// EscalatedReason why (WP-2405); the ladder goes by Model.
+	Ran             string `json:"ran,omitempty"`
+	EscalatedReason string `json:"escalated_reason,omitempty"`
+	Answer          string `json:"answer,omitempty"`   // how its agent ended, shortened
+	Diff            string `json:"diff,omitempty"`     // what it pushed, as the runner reported it (capped)
+	PushSHA         string `json:"push_sha,omitempty"` // the head its push made
 	// Files and Lines are what its agent changed: the files, and the lines
 	// added and removed, without what a merge of the base brought in
 	// (WP-1939). Measured says the runner counted them; an older runner's
@@ -895,7 +899,7 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 		// when the repository has none (cmd/wp/runner_prepush.go).
 		PrePush string `json:"pre_push"`
 	}
-	if roundLimited(job) && s.uncountLimitedRound(ctx, b, jobID, job.Error) {
+	if roundLimited(job) && s.uncountLimitedRound(ctx, b, jobID, job.Error, job.Input) {
 		return
 	}
 	fault := roundFault(job)
@@ -924,6 +928,9 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 	for i := range b.Rounds {
 		if b.Rounds[i].Job == jobID {
 			b.Rounds[i].Outcome, b.Rounds[i].Pushed, b.Rounds[i].EndedAt = outcome, delivered && res.Pushed, jobEnd(job, s.now())
+			if e, ok := escalationOf(job.Input); ok {
+				b.Rounds[i].Ran, b.Rounds[i].EscalatedReason = e.Model, e.Reason
+			}
 			b.Rounds[i].PushFailed = job.State == "failed" && pushRefused.MatchString(job.Error)
 			b.Rounds[i].Answer = excerpt(res.Answer, 1500)
 			if b.Rounds[i].Assessor {
@@ -2732,7 +2739,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 		return dispatched{why: "its project couldn't be read"}
 	}
 	job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: b.ownerID, Input: raw, Source: babysitSource, SourceID: b.ID,
-		Timeout: roundWallTimeout(timeout), ProjectID: projectID})
+		Timeout: roundWallTimeout(timeout), ProjectID: projectID, Complex: complexRound(plan.rung, b.Model)})
 	if err != nil {
 		if errors.Is(err, ErrNoRunner) {
 			return dispatched{why: "no runner of " + cmp(b.Owner.DisplayName, "its owner") + " can take it", recoverable: true}

@@ -118,7 +118,7 @@ func (l taskLaunch) claudeArgs() []string {
 // session is its own, whoever launched it. WAYPOINT_UNATTENDED stays (WP-270):
 // a session an unattended one launches is unattended too.
 func (l taskLaunch) sessionEnv(base []string) []string {
-	drop := map[string]bool{"CLAUDE_ENV_FILE": true, "CLAUDE_PROJECT_DIR": true, "WAYPOINT_SESSION": true, "WAYPOINT_FOLLOWUP": true, "WAYPOINT_TRANSCRIPT": true, "WP_TASK": true, "CLAUDECODE": true, "WP_FANOUT": true, "WP_BUDGET_USD": true, "WAYPOINT_PRESTART": true, runnerJobEnv: true, slotWaitsEnv: true, headlessJobEnv: true, startPromptSumEnv: true}
+	drop := map[string]bool{"CLAUDE_ENV_FILE": true, "CLAUDE_PROJECT_DIR": true, "WAYPOINT_SESSION": true, "WAYPOINT_FOLLOWUP": true, "WAYPOINT_TRANSCRIPT": true, "WP_TASK": true, "CLAUDECODE": true, "WP_FANOUT": true, "WP_BUDGET_USD": true, "WAYPOINT_PRESTART": true, runnerJobEnv: true, slotWaitsEnv: true, headlessJobEnv: true, startPromptSumEnv: true, escalatedModelEnv: true}
 	var out []string
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")

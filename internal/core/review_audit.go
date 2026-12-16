@@ -988,7 +988,7 @@ func (s *Service) setRoundPrompt(ctx context.Context, roundID int64, prompt stri
 func reviewerLabel(rv *CodeAudit) string {
 	m := cmp(rv.Model, strings.Join(rv.Models, " "))
 	name := "Claude"
-	for _, n := range []string{"haiku", "sonnet", "opus"} {
+	for _, n := range []string{"haiku", "sonnet", "opus", "fable"} {
 		if strings.Contains(m, n) {
 			name = upperFirst(n)
 			break

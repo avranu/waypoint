@@ -303,6 +303,21 @@ type guardHour struct {
 	// jobSessions are the sources (job:N) of runner jobs whose cost came from
 	// their session's usage hours, so a baseline counts each as a session.
 	jobSessions map[string]bool
+	// escalatedAuto and escalatedSessions track temporary Fable escalation
+	// spend (WP-2405) so daily QuotaGuardCheck counts it accurately while
+	// 28-day guardBaseline excludes it from usual hour/session/model baselines.
+	escalatedAuto     float64
+	escalatedSessions map[string]float64
+}
+
+// addEscalated counts cost, already in the hour's totals, as temporary Fable
+// escalation spend of the source key.
+func (g *guardHour) addEscalated(key string, cost float64) {
+	g.escalatedAuto += cost
+	if g.escalatedSessions == nil {
+		g.escalatedSessions = map[string]float64{}
+	}
+	g.escalatedSessions[key] += cost
 }
 
 // quotaGuardCheck judges [from, to): whole hours.
@@ -654,7 +669,9 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			return nil, err
 		}
 	}
-	sessCost := map[int64]float64{}
+	// helperCost is the part of it that helper sessions' hours cover, so what is
+	// left over is told apart as the helpers' or the main driver's below.
+	sessCost, helperCost := map[int64]float64{}, map[int64]float64{}
 	for _, sess := range sessKeys {
 		rem := sessHours[sess]
 		if rem <= 0 {
@@ -664,6 +681,9 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			need := max(j.cost-sessCost[j.id], 0)
 			covered := min(need, rem)
 			sessCost[j.id] += covered
+			if slices.Contains(j.helperSessions, sess) {
+				helperCost[j.id] += covered
+			}
 			rem -= covered
 			if rem <= 0 {
 				break
@@ -680,6 +700,14 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			}
 		}
 		return id
+	}
+	// raisedIn: an escalated job of the session ran in the hour (WP-2405). It
+	// goes by when the jobs ran and never by jobOf, which names a job for every
+	// hour of the session, also one before it started or long after it ended.
+	raisedIn := func(list []guardJob, hour int64) bool {
+		return slices.ContainsFunc(list, func(j guardJob) bool {
+			return j.escalated && spanOverlap(hour, hour+time.Hour.Milliseconds(), j.start, max(j.end, j.start+1)) > 0
+		})
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT hour, machine, session, model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
 		FROM usage_hours WHERE user_id = ? AND hour >= ? AND hour < ? GROUP BY hour, machine, session, model`, uid, first, before)
@@ -719,13 +747,13 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			continue
 		}
 		if list, ok := bySess[session]; ok {
-			get(hour).cost += cost
 			id := jobOf(list, hour)
 			// A runner job's session (main or Claude helper) reports its hours
 			// like any other, and the job's own cost_usd is the same dollars:
 			// count them once, here, as the job's, and leave the session out of
 			// the CLI part and out of autoShare (the job is already automation's).
 			g := get(hour)
+			g.cost += cost
 			g.auto += cost
 			g.jobs += cost
 			key := fmt.Sprintf("job:%d", id)
@@ -733,8 +761,15 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			if hour >= from && hour < to {
 				// Inside the window it is also a session and a model of
 				// automation's, as the CLI sessions below are (guardBaseline
-				// reads both).
-				g.models[model] += cost
+				// reads both). Temporarily escalated Fable rows (WP-2405) keep
+				// their dollar spend in g.auto/g.sources for daily checks, while
+				// guardBaseline excludes them from hour, session, and model
+				// baselines; usual-model rows in the same session-hour stay in.
+				if modelFamily(model) == "fable" && raisedIn(list, hour) {
+					g.addEscalated(key, cost)
+				} else {
+					g.models[model] += cost
+				}
 				if g.jobSessions == nil {
 					g.jobSessions = map[string]bool{}
 				}
@@ -782,6 +817,12 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 		}
 		end = max(end, start+1)
 		key := fmt.Sprintf("job:%d", j.id)
+		// Of an escalated job only the main driver ran on Fable: what the
+		// hours don't cover of its helpers' cost is usual spend.
+		raised := 0.0
+		if j.escalated {
+			raised = 1 - min(cost, max(j.helperCost-helperCost[j.id], 0))/cost
+		}
 		for h := start - start%hourMS; h < end; h += hourMS {
 			if h < first || h >= before {
 				continue
@@ -792,6 +833,9 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			g.auto += part
 			g.jobs += part
 			g.sources[key] += part
+			if raised > 0 && h >= from && h < to {
+				g.addEscalated(key, part*raised)
+			}
 		}
 	}
 	return out, nil
@@ -802,18 +846,22 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 type guardJob struct {
 	id, start, end int64
 	cost           float64
+	helperCost     float64  // the part of cost its Claude helpers reported
 	sessions       []string // all Claude CLI session ids (main + helpers)
+	helperSessions []string // those of sessions known to be helpers'
+	escalated      bool     // temporary model escalation (WP-2405): keep cost, don't pollute baseline models
 }
 
 // guardJobClaudeFields extracts the Claude-only reported cost (USD) and all
-// Claude CLI session IDs from the SQL-projected fields of a runner job (avoiding
-// transferring/parsing large input prompts or result answers/findings).
+// Claude CLI session IDs, and which part of each is the Claude helpers', from
+// the SQL-projected fields of a runner job (avoiding transferring/parsing large
+// input prompts or result answers/findings).
 // Non-Claude jobs (e.g. gateway, antigravity) only contribute their Claude
 // helper costs and Claude helper session IDs, never their main driver's
 // tokens.cost_usd or non-Claude session_id. A reused helper run counts too: the
 // runner carries no cost over from the run it reuses (reuse() leaves cost_usd
 // at 0), so its cost_usd is only the second reads this job ran on it.
-func guardJobClaudeFields(cli, helpersCLI string, tokensCost float64, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON string) (cost float64, sessions []string) {
+func guardJobClaudeFields(cli, helpersCLI string, tokensCost float64, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON string) (cost, helperCost float64, sessions, helperSessions []string) {
 	helpersClaude := helpersCLI == "claude" || (helpersCLI == "" && (helpersJSON != "" || helperSessionIDsJSON != ""))
 	if cli == "claude" && tokensCost > 0 {
 		cost += tokensCost
@@ -825,10 +873,11 @@ func guardJobClaudeFields(cli, helpersCLI string, tokensCost float64, sessionID,
 		if json.Unmarshal([]byte(helpersJSON), &helpers) == nil {
 			for _, h := range helpers {
 				if h.CostUSD > 0 {
-					cost += h.CostUSD
+					helperCost += h.CostUSD
 				}
 			}
 		}
+		cost += helperCost
 	}
 	mainID := strings.TrimSpace(sessionID)
 	seen := map[string]bool{}
@@ -861,10 +910,13 @@ func guardJobClaudeFields(cli, helpersCLI string, tokensCost float64, sessionID,
 					continue
 				}
 				add(id)
+				if id = strings.TrimSpace(id); id != "" && id != mainID {
+					helperSessions = append(helperSessions, id)
+				}
 			}
 		}
 	}
-	return cost, sessions
+	return cost, helperCost, sessions, helperSessions
 }
 
 // sqlGuardClaudeRunnerJob is the shared SQL predicate selecting runner_jobs
@@ -1023,7 +1075,7 @@ func guardNonClaudeSessionsWith(ctx context.Context, q queryer, uid, since int64
 // (recorded on the job result or matched via legacy runner worktree cwd).
 func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]guardJob, error) {
 	// #nosec G202 -- sqlGuardJobFields and sqlGuardClaudeRunnerJob are constant SQL fragments
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, coalesce(runner_id, 0), cli, started_at, finished_at, `+sqlGuardJobFields+` FROM runner_jobs
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, coalesce(runner_id, 0), cli, started_at, finished_at, `+sqlGuardJobFields+`, CASE WHEN json_valid(input) THEN coalesce(json_extract(input, '$.escalated_reason'), '') != '' ELSE 0 END FROM runner_jobs
 		WHERE owner_id = ? AND kind IN (?,?,?) AND source != 'manual'
 		AND `+sqlGuardClaudeRunnerJob+`
 		AND started_at IS NOT NULL AND finished_at IS NOT NULL AND started_at < ? AND finished_at >= ?`,
@@ -1039,15 +1091,16 @@ func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]gu
 		var id, runner, start, end int64
 		var cli, helpersCLI, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON string
 		var tokensCost float64
-		if err := rows.Scan(&id, &runner, &cli, &start, &end, &helpersCLI, &tokensCost, &sessionID, &sessionIDsJSON, &helperSessionIDsJSON, &helpersJSON); err != nil {
+		var escalated bool
+		if err := rows.Scan(&id, &runner, &cli, &start, &end, &helpersCLI, &tokensCost, &sessionID, &sessionIDsJSON, &helperSessionIDsJSON, &helpersJSON, &escalated); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
-		cost, sessions := guardJobClaudeFields(cli, helpersCLI, tokensCost, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON)
+		cost, helperCost, sessions, helperSessions := guardJobClaudeFields(cli, helpersCLI, tokensCost, sessionID, sessionIDsJSON, helperSessionIDsJSON, helpersJSON)
 		byID[id] = len(out)
 		runnerOf[id] = runner
 		mainOf[id] = sessionID
-		out = append(out, guardJob{id: id, start: start, end: end, cost: cost, sessions: sessions})
+		out = append(out, guardJob{id: id, start: start, end: end, cost: cost, helperCost: helperCost, sessions: sessions, helperSessions: helperSessions, escalated: escalated})
 	}
 	if err := rows.Close(); err != nil {
 		return nil, err
@@ -1116,6 +1169,9 @@ func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]gu
 		onRunner := slices.ContainsFunc(machines[idx], func(m string) bool { return strings.EqualFold(m, machine) })
 		if onRunner && inJobWorkDir(dir, runners[runnerOf[jid]].workDir) {
 			out[idx].sessions = append(out[idx].sessions, sess)
+			if mainOf[jid] != "" {
+				out[idx].helperSessions = append(out[idx].helperSessions, sess)
+			}
 		}
 	}
 	return out, srows.Err()
