@@ -177,22 +177,24 @@ func TestClaudeStopWithoutModelDoesNotLockLaterClaims(t *testing.T) {
 			},
 		},
 		{
-			name: "empty_start_then_session_end_then_header",
+			name: "empty_start_session_end_resume_then_header",
 			events: []HookEvent{
 				hook("devhost", "claude-empty-end", "SessionStart", func(ev *HookEvent) { ev.CLI = "claude" }),
 				hook("devhost", "claude-empty-end", "SessionEnd", func(ev *HookEvent) { ev.CLI = "claude" }),
 			},
 			fill: func(sid string, id int64) {
-				// The row was ended; a resumed session's hook reopens it.
+				// An ended row takes no first model from a header until a
+				// resumed session's hook reopens it.
+				re.s.ObserveSessionHeaderModel(re.ctx, &ag, id, sid, "devhost", "claude-opus-5-5", "high")
+				if m := modelOf(id); m != "" {
+					t.Fatalf("header filled an ended session: model = %q", m)
+				}
 				if _, err := re.s.SessionHook(re.ctx, &ag, []HookEvent{
 					hook("devhost", sid, "SessionStart", func(ev *HookEvent) { ev.CLI = "claude"; ev.Source = "resume" }),
-					hook("devhost", sid, "PostModelSwitch", func(ev *HookEvent) {
-						ev.CLI = "claude"
-						ev.Model = "claude-opus-5-5"
-					}),
 				}); err != nil {
 					t.Fatal(err)
 				}
+				re.s.ObserveSessionHeaderModel(re.ctx, &ag, id, sid, "devhost", "claude-opus-5-5", "high")
 			},
 		},
 	} {
@@ -211,7 +213,40 @@ func TestClaudeStopWithoutModelDoesNotLockLaterClaims(t *testing.T) {
 			if m := modelOf(res.Session); m != "claude-opus-5-5" {
 				t.Fatalf("after the later claim: model = %q, want claude-opus-5-5", m)
 			}
+			// Ranked as Opus, it may reject the Haiku finding.
+			if err := re.reject(&actor, 1, "a.go:1 holds the lock"); err != nil {
+				t.Fatalf("after the later claim: %v", err)
+			}
+			re.exec(`UPDATE code_audit_findings SET state = 'open'`)
 		})
+	}
+}
+
+// A session with no known model that switches from Haiku to Opus ran on Haiku
+// until then, so it ranks as Haiku, whatever it claims afterwards (audit 4694).
+func TestModelSwitchFromWeakerModelKeepsTheWeakerRank(t *testing.T) {
+	for _, stopped := range []bool{false, true} {
+		re := newRejectionEnv(t, "claude/sonnet")
+		ag := *re.admin
+		ag.Agent = "anthropic/claude-code"
+		const sid = "claude-switch-from-haiku"
+		events := []HookEvent{hook("devhost", sid, "SessionStart", func(ev *HookEvent) { ev.CLI = "claude" })}
+		if stopped {
+			events = append(events, hook("devhost", sid, "Stop", func(ev *HookEvent) { ev.CLI = "claude" }))
+		}
+		events = append(events, hook("devhost", sid, "PostModelSwitch", func(ev *HookEvent) {
+			ev.CLI = "claude"
+			ev.FromModel, ev.Model = "claude-haiku-5-5", "claude-opus-5-5"
+		}))
+		res, err := re.s.SessionHook(re.ctx, &ag, events)
+		if err != nil {
+			t.Fatal(err)
+		}
+		re.s.ObserveSessionHeaderModel(re.ctx, &ag, res.Session, sid, "devhost", "claude-opus-5-5", "high")
+		ag.Session = res.Session
+		if err := re.reject(&ag, 1, "a.go:1 holds the lock"); err == nil || !strings.Contains(err.Error(), "haiku 5.5") {
+			t.Fatalf("stopped=%v: a session that switched from Haiku rejected a Sonnet finding: err = %v", stopped, err)
+		}
 	}
 }
 

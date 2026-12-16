@@ -579,8 +579,10 @@ func (s *Service) EnsureCLISessionWithModel(ctx context.Context, actor *Actor, c
 // X-Waypoint-Model / X-Waypoint-Effort headers for an already-registered
 // session (such as a Claude Code session whose SessionStart omitted model,
 // WP-2335). Unlike EnsureCLISessionWithModel, it never creates a session row;
-// it enforces the same first-claim-or-downgrade and Stop model_unknown-lock
-// rules (WP-2036, WP-2228).
+// it enforces the same rules: the first claim establishes the model, a later
+// one may only lower it, and a session locked model_unknown stays unknown.
+// Only non-Claude sessions are ever locked (recordObserved), so a Claude
+// session that stopped without a model is still filled here (WP-2036, WP-2228).
 func (s *Service) ObserveSessionHeaderModel(ctx context.Context, actor *Actor, sessionID int64, cliID, machine, model, effort string) {
 	if actor == nil || actor.User == nil || actor.User.ID == 0 || !actor.IsAgent() || sessionID == 0 {
 		return
@@ -608,6 +610,7 @@ func (s *Service) ObserveSessionHeaderModel(ctx context.Context, actor *Actor, s
 		return
 	}
 	var recordedModel, recordedEffort string
+	var ended bool // refused only because the session has ended
 	at := now.UnixMilli()
 	err := s.write(ctx, actor, func(t *tx) error {
 		var existingCLI, existingModel, existingState string
@@ -623,7 +626,7 @@ func (s *Service) ObserveSessionHeaderModel(ctx context.Context, actor *Actor, s
 		if model != "" && model != existingModel {
 			allow := false
 			if existingModel == "" {
-				if existingState != SessionEnded && !existingEnded.Valid {
+				if ended = existingState == SessionEnded || existingEnded.Valid; !ended {
 					locked, err := modelUnknownLocked(ctx, t, sessionID)
 					if err != nil {
 						return err
@@ -659,6 +662,11 @@ func (s *Service) ObserveSessionHeaderModel(ctx context.Context, actor *Actor, s
 		s.log.WarnContext(ctx, "observe session header model failed", "session", sessionID, "err", err)
 		return
 	}
+	if ended {
+		// Not cached: a resume reopens the session, and the same header must
+		// then fill its model at once.
+		return
+	}
 	s.sessCache.mu.Lock()
 	if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
 		s.sessCache.m = map[string]sessionCacheEntry{}
@@ -674,9 +682,10 @@ type sessionCache struct {
 	m  map[string]sessionCacheEntry
 }
 
-// modelUnknownLocked reports whether the session stopped before any model was
-// recorded for it (recordObserved's model_unknown): no later claim, from a
-// hook or the CLI headers, may then fill its model (WP-2036).
+// modelUnknownLocked reports whether a non-Claude session stopped before any
+// model was recorded for it (recordObserved's model_unknown): no later claim,
+// from a hook or the CLI headers, may then fill its model (WP-2036). Claude
+// sessions are never locked (WP-2335).
 func modelUnknownLocked(ctx context.Context, t *tx, id int64) (bool, error) {
 	return found(t.QueryRowContext(ctx, `SELECT 1 FROM session_observed WHERE session_id = ? AND kind = 'model_unknown' LIMIT 1`, id))
 }
@@ -1593,12 +1602,13 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 	// Only a brand-new session's SessionStart, a downgrade to a weaker model,
 	// PostModelSwitch, or the first model observed on an active session whose
 	// SessionStart omitted model or reported "auto" (including T3 Code's
-	// Claude Agent SDK sessions and non-Claude harnesses) before any Stop
-	// without a model may update agent_sessions.model (WP-2036, WP-2228,
-	// WP-2335). EnsureCLISessionWithModel and ObserveSessionHeaderModel hold
-	// header models to the same rule. Upgrades, a hook after a Stop created
-	// an empty-model row (model_unknown), and replayed upgrades cannot
-	// overwrite it.
+	// Claude Agent SDK sessions and non-Claude harnesses) may update
+	// agent_sessions.model (WP-2036, WP-2228, WP-2335). On a non-Claude
+	// harness a Stop without a model ends that chance (model_unknown); a
+	// Claude session is never locked, so its next active hook or header may
+	// still fill it. EnsureCLISessionWithModel and ObserveSessionHeaderModel
+	// hold header models to the same rule. Upgrades and replayed upgrades
+	// cannot overwrite a known model.
 	//
 	// Only Claude Code sends PostModelSwitch, so on another harness it is a
 	// bare claim (bareSwitch), held to the rule CLI headers follow: the first
@@ -1611,8 +1621,10 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		claim := ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || ev.Event == "Stop" || bareSwitch
 		switch {
 		case ev.Event == "PostModelSwitch" && !nonClaude:
-			// Claude Code's own /model switch: always the session's model now
-			// (a Claude session is never model_unknown-locked).
+			// Claude Code's own /model switch: always the session's model now.
+			// It can't raise the session's rank: rejecterModel takes the
+			// weakest model observed, the one switched from included
+			// (recordObserved).
 			allowModel = true
 		case ev.Event == "SessionStart" && created:
 			allowModel = true
