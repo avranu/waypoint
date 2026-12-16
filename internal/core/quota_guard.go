@@ -692,22 +692,21 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 	}
 	// jobOf is the job a session's hour is counted under: the last of its
 	// jobs started by the end of that hour, else its first.
-	jobOf := func(list []guardJob, hour int64) guardJob {
-		chosen := list[0]
+	jobOf := func(list []guardJob, hour int64) int64 {
+		id := list[0].id
 		for _, j := range list {
 			if j.start < hour+time.Hour.Milliseconds() {
-				chosen = j
+				id = j.id
 			}
 		}
-		return chosen
+		return id
 	}
-	// raisedIn: one of a session's jobs that ran in the hour was escalated
-	// (WP-2405). Not only the job the hour counts under: a session whose raised
-	// job is followed within the hour by one on its usual model has its Fable
-	// rows counted under that later job.
+	// raisedIn: an escalated job of the session ran in the hour (WP-2405). It
+	// goes by when the jobs ran and never by jobOf, which names a job for every
+	// hour of the session, also one before it started or long after it ended.
 	raisedIn := func(list []guardJob, hour int64) bool {
-		return jobOf(list, hour).escalated || slices.ContainsFunc(list, func(j guardJob) bool {
-			return j.escalated && j.start < hour+time.Hour.Milliseconds() && j.end >= hour
+		return slices.ContainsFunc(list, func(j guardJob) bool {
+			return j.escalated && spanOverlap(hour, hour+time.Hour.Milliseconds(), j.start, max(j.end, j.start+1)) > 0
 		})
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT hour, machine, session, model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
@@ -748,7 +747,7 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			continue
 		}
 		if list, ok := bySess[session]; ok {
-			job := jobOf(list, hour)
+			id := jobOf(list, hour)
 			// A runner job's session (main or Claude helper) reports its hours
 			// like any other, and the job's own cost_usd is the same dollars:
 			// count them once, here, as the job's, and leave the session out of
@@ -757,7 +756,7 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			g.cost += cost
 			g.auto += cost
 			g.jobs += cost
-			key := fmt.Sprintf("job:%d", job.id)
+			key := fmt.Sprintf("job:%d", id)
 			g.sources[key] += cost
 			if hour >= from && hour < to {
 				// Inside the window it is also a session and a model of
@@ -854,8 +853,9 @@ type guardJob struct {
 }
 
 // guardJobClaudeFields extracts the Claude-only reported cost (USD) and all
-// Claude CLI session IDs, and which part of each is the Claude helpers', from the SQL-projected fields of a runner job (avoiding
-// transferring/parsing large input prompts or result answers/findings).
+// Claude CLI session IDs, and which part of each is the Claude helpers', from
+// the SQL-projected fields of a runner job (avoiding transferring/parsing large
+// input prompts or result answers/findings).
 // Non-Claude jobs (e.g. gateway, antigravity) only contribute their Claude
 // helper costs and Claude helper session IDs, never their main driver's
 // tokens.cost_usd or non-Claude session_id. A reused helper run counts too: the

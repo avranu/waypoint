@@ -602,6 +602,7 @@ func TestFableEscalationKeepsTheHelpersInTheBaseline(t *testing.T) {
 		result string
 	}
 	audit := job{raised: true, result: `{"session_id":"main","session_ids":["h1","main"],"helper_session_ids":["h1"],"tokens":{"cost_usd":50},"helpers":[{"check":"a","state":"done","cost_usd":4},{"check":"b","state":"done","cost_usd":2}]}`}
+	const mainOnly = `{"session_id":"main","tokens":{"cost_usd":20}}`
 	for name, tc := range map[string]struct {
 		jobs       []job
 		rows       []row
@@ -621,6 +622,20 @@ func TestFableEscalationKeepsTheHelpersInTheBaseline(t *testing.T) {
 			{raised: true, result: `{"session_id":"main","tokens":{"cost_usd":50}}`},
 			{after: 20 * time.Minute, result: `{"session_id":"main","tokens":{"cost_usd":10}}`},
 		}, rows: []row{{"main", fableRow, 50}, {"main", sonnetRow, 10}}, all: 60, usual: 10, sessions: 1, models: map[string]float64{sonnetRow: 1}},
+		// Fable in an hour no raised job of the session ran in is the person's
+		// own choice, whichever side of the raised job it falls on.
+		"Fable before the raised job": {jobs: []job{{raised: true, after: 90 * time.Minute, result: mainOnly}},
+			rows: []row{{"main", fableRow, 20}}, all: 20, usual: 20, sessions: 1, models: map[string]float64{fableRow: 1}},
+		// The hour's own check reads no job that ended before it, so it doesn't
+		// take the session for a job's at all.
+		"Fable after the raised job": {jobs: []job{{raised: true, after: -90 * time.Minute, result: mainOnly}},
+			rows: []row{{"main", fableRow, 20}}, all: 0, usual: 20, sessions: 1, models: map[string]float64{fableRow: 1}},
+		"Fable after a raised job that ended on the hour": {jobs: []job{{raised: true, after: -10 * time.Minute, result: mainOnly}},
+			rows: []row{{"main", fableRow, 20}}, all: 20, usual: 20, sessions: 1, models: map[string]float64{fableRow: 1}},
+		"a raised job that ran into the hour": {jobs: []job{{raised: true, after: -5 * time.Minute, result: mainOnly}},
+			rows: []row{{"main", fableRow, 20}}, all: 20, usual: 0, sessions: 0},
+		"Fable between a usual job and a raised one": {jobs: []job{{result: mainOnly}, {raised: true, after: 90 * time.Minute, result: `{"session_id":"main"}`}},
+			rows: []row{{"main", fableRow, 20}}, all: 20, usual: 20, sessions: 1, models: map[string]float64{fableRow: 1}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			l := newLiveEnv(t)
