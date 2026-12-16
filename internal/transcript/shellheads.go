@@ -70,8 +70,11 @@ var wrapperValueFlags = map[string]map[string]bool{
 // wrapperTakesNext says the value of a wrapper's option is the next word: an
 // option of wrapperValueFlags, or short ones run together that end in one
 // (sudo -nu root). One with its value in the same word (-n5, --signal=KILL)
-// takes none.
+// takes none, and nor does a word that is no option (env LC_ALL=C).
 func wrapperTakesNext(wrapper, flag string) bool {
+	if !strings.HasPrefix(flag, "-") {
+		return false
+	}
 	valued := wrapperValueFlags[wrapper]
 	if valued[flag] || strings.HasPrefix(flag, "--") {
 		return valued[flag]

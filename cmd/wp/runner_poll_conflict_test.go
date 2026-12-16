@@ -55,6 +55,7 @@ func TestToolPollKindClassification(t *testing.T) {
 		{"nice --adjustment sleep", "Bash", map[string]any{"command": "nice --adjustment 5 sleep 30"}, pollBashWait},
 		{"stdbuf --output gh run watch", "Bash", map[string]any{"command": "stdbuf --output L gh run watch 1"}, pollBashWait},
 		{"env --unset sleep", "Bash", map[string]any{"command": "env --unset HOME sleep 30"}, pollBashWait},
+		{"env LC_ALL=C sleep", "Bash", map[string]any{"command": "env LC_ALL=C sleep 30"}, pollBashWait},
 		{"exec -a sleep", "Bash", map[string]any{"command": "exec -a waiter sleep 30"}, pollBashWait},
 		{"command -p sleep", "Bash", map[string]any{"command": "command -p sleep 30"}, pollBashWait},
 		{"timed sleep loop", "Bash", map[string]any{"command": "time while true; do sleep 5; done"}, pollShellLoop},

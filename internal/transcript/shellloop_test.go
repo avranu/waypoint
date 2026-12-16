@@ -75,6 +75,13 @@ func TestStripParsedWrapperOptions(t *testing.T) {
 			if got := StripParsed(append(words, "prog", "-x")); !slices.Equal(got, []string{"prog", "-x"}) {
 				t.Errorf("%q: read as %q", words, got)
 			}
+			// An assignment is no option, whatever letter it ends in (audit 4782.1).
+			words[1], words[2] = "X="+flag[len(flag)-1:], "prog"
+			if wrapperArgs[wrapper] == 0 {
+				if got := StripParsed(words); !slices.Equal(got, []string{"prog"}) {
+					t.Errorf("%q: read as %q", words, got)
+				}
+			}
 		}
 	}
 	for _, c := range []struct{ line, want string }{
@@ -87,6 +94,9 @@ func TestStripParsedWrapperOptions(t *testing.T) {
 		{"sudo -nu root -- X=1 prog a", "prog a"},
 		{"sudo -nuroot prog a", "prog a"},
 		{"env -iu HOME X=1 prog a", "prog a"},
+		{"env LC_ALL=C prog -x", "prog -x"},
+		{"env -u HOME LC_ALL=C X=a prog a", "prog a"},
+		{"sudo X=u -u root prog a", "prog a"},
 		{"/usr/bin/time -vo out prog a", "prog a"},
 		{"exec -a name prog a", "prog a"},
 		{"exec -cla name prog a", "prog a"},
