@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 )
 
 func boolPtr(v bool) *bool    { return &v }
@@ -263,9 +264,9 @@ func TestPipelineEndpointsSecurityCASAndInheritance(t *testing.T) {
 		t.Fatalf("expected 400 for invalid simulate stakes, got %d", code)
 	}
 	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
-		Round: 21,
+		Round: pipeline.MaxLoopRounds + 1,
 	}); code != 400 {
-		t.Fatalf("expected 400 for round > 20, got %d", code)
+		t.Fatalf("expected 400 for round > %d, got %d", pipeline.MaxLoopRounds, code)
 	}
 	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
 		Paths: []string{strings.Repeat("a/", 300) + "x.go"},

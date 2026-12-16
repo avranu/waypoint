@@ -56,7 +56,13 @@ func roundLimited(job *RunnerJob) bool {
 		return false
 	}
 	at := agentFailure.FindStringIndex(job.Error)
-	return at != nil && limitText(job.Error[at[1]:])
+	if at == nil {
+		return false
+	}
+	if _, ok := escalationOf(job.Input); ok {
+		return fableRefused(job.Error)
+	}
+	return limitText(job.Error[at[1]:])
 }
 
 // roundJobCLI is the CLI round r's job ran on: as the job says, else as the
@@ -72,8 +78,12 @@ func (s *Service) roundJobCLI(ctx context.Context, r BabysitRound) string {
 // uncountLimitedRound drops the limited round with job jobID from the
 // babysit and sets when the next on its CLI may go; another CLI's limit stays
 // as it is. It reports false, dropping nothing, once limitTries rounds in a
-// row on that CLI hit a limit nothing put a reset on: that one counts.
-func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int64, msg string) bool {
+// row on that CLI hit a limit nothing put a reset on: that one counts. A round
+// Fable refused (input is its job's) says nothing of the model it was asked
+// for, so it goes again at once on that one: escalateClaim leaves Fable out
+// meanwhile. Only a limit of Fable's that came with the owner's quota read as
+// full waits, as any limited round.
+func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int64, msg string, input json.RawMessage) bool {
 	i := slices.IndexFunc(b.Rounds, func(r BabysitRound) bool { return r.Job == jobID })
 	if i < 0 {
 		if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET job_id = NULL, updated_at = ? WHERE id = ?`, s.nowMS(), b.ID); err != nil {
@@ -82,9 +92,20 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		return true
 	}
 	jobCLI := s.roundJobCLI(ctx, b.Rounds[i])
-	// Only a Claude Code round's limit is the owner's Claude quota: an
-	// Antigravity (assessor) round's isn't read off it (WP-2394).
-	until, known := s.limitLifts(ctx, b.ownerID, msg, jobCLI == claudeCLI)
+	until, known := s.now(), true
+	_, escalated := escalationOf(input)
+	if escalated && !fableMissing(msg) && jobCLI == claudeCLI && s.quotaFullUntil(ctx, b.ownerID, s.now()).After(s.now()) {
+		// Fable's limit came with the owner's whole Claude quota spent:
+		// another model would fail the same way, so it waits like any limited
+		// round. A plan with no Fable says nothing of the quota, however full
+		// it reads, so that round goes again at once on its own model.
+		escalated = false
+	}
+	if !escalated {
+		// Only a Claude Code round's limit is the owner's Claude quota: an
+		// Antigravity (assessor) round's isn't read off it (WP-2394).
+		until, known = s.limitLifts(ctx, b.ownerID, msg, jobCLI == claudeCLI)
+	}
 	tries := b.limits[jobCLI].Tries
 	if !known {
 		if tries >= limitTries {
@@ -110,6 +131,9 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		return true
 	}
 	s.log.Info("babysit round hit a usage limit; not counted", "babysit", b.ID, "round", r.N, "job", jobID, "cli", jobCLI, "until", until, "err", excerpt(msg, 200))
+	if escalated {
+		return true
+	}
 	if jobCLI == claudeCLI {
 		var prRepo, prBranch string
 		if prErr := s.db.R.QueryRowContext(ctx, `SELECT repo, head_ref FROM pull_requests WHERE id = ?`, b.PRID).Scan(&prRepo, &prBranch); prErr != nil {
@@ -147,18 +171,25 @@ func restoreStreaks(b *Babysit, r BabysitRound) {
 
 // limitLifts is when the owner's limit lifts: as the error said, else the
 // reset of a quota window their status line last read as full (a Claude Code
-// round's limit only), else in
-// limitRetry, which reports known false.
+// round's limit only), else in limitRetry, which reports known false.
 func (s *Service) limitLifts(ctx context.Context, uid int64, msg string, claude bool) (time.Time, bool) {
 	now := s.now()
 	if t, ok := limitResetIn(msg, now); ok && t.Sub(now) <= 8*24*time.Hour {
 		return t, true
 	}
+	if claude {
+		if until := s.quotaFullUntil(ctx, uid, now); !until.IsZero() {
+			return until, true
+		}
+	}
+	return now.Add(limitRetry), false
+}
+
+// quotaFullUntil is the latest reset of a quota window the owner's status line
+// last read as full, or the zero time when none is.
+func (s *Service) quotaFullUntil(ctx context.Context, uid int64, now time.Time) time.Time {
 	var until time.Time
 	for _, sp := range quotaSpans {
-		if !claude {
-			break
-		}
 		l, err := s.currentQuota(ctx, uid, sp.span, now)
 		if err != nil {
 			s.log.WarnContext(ctx, "read the quota", "user", uid, "err", err)
@@ -170,10 +201,7 @@ func (s *Service) limitLifts(ctx context.Context, uid int64, msg string, claude 
 			until = t
 		}
 	}
-	if until.IsZero() {
-		return now.Add(limitRetry), false
-	}
-	return until, true
+	return until
 }
 
 // limitWait is what the next round on cli waits for while the owner's limit

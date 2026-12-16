@@ -442,7 +442,11 @@ func (s *Service) usageScopeFor(ctx context.Context, actor *Actor, q *UsageQuery
 			if err := rows.Scan(&m); err != nil {
 				return nil, nil, time.Time{}, "", err
 			}
-			if AgentMatches(spec, "anthropic/"+m) {
+			identity := m
+			if isClaudeModel(m) {
+				identity = "anthropic/" + m
+			}
+			if AgentMatches(spec, identity) {
 				sc.models = append(sc.models, m)
 			}
 		}

@@ -74,6 +74,8 @@ type babysitView struct {
 			Class     string   `json:"class"`
 			WorkClass string   `json:"work_class"`
 			Model     string   `json:"model"`
+			Ran       string   `json:"ran"`
+			Escalated string   `json:"escalated_reason"`
 			Assessor  bool     `json:"assessor"`
 			Strong    bool     `json:"strong"`
 			Parked    string   `json:"parked"`
@@ -127,11 +129,14 @@ func (v *babysitView) text(n int) string {
 		fmt.Fprintf(&s, "  round %d on %s: %s", r.N, shortSHA(r.SHA), r.To)
 		switch {
 		case r.Assessor:
-			fmt.Fprintf(&s, " (assessor, %s)", r.Model)
+			fmt.Fprintf(&s, " (assessor, %s)", orStr(r.Ran, r.Model))
 		case r.Strong || r.Model == "opus":
-			fmt.Fprintf(&s, " (strong, %s)", r.Model)
-		case r.Model != "":
-			fmt.Fprintf(&s, " (%s)", r.Model)
+			fmt.Fprintf(&s, " (strong, %s)", orStr(r.Ran, r.Model))
+		case r.Ran != "" || r.Model != "":
+			fmt.Fprintf(&s, " (%s)", orStr(r.Ran, r.Model))
+		}
+		if r.Escalated != "" {
+			fmt.Fprintf(&s, " [temporarily raised from %s: %s]", orStr(r.Model, "its own model"), r.Escalated)
 		}
 		if r.Why != "" {
 			fmt.Fprintf(&s, " (%s)", r.Why)

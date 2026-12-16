@@ -133,3 +133,16 @@ func TestNearExhaustion(t *testing.T) {
 		}
 	})
 }
+
+func TestFollowupDedupeKey(t *testing.T) {
+	k1 := FollowupDedupeKey("WP-1", "Acme/App", "feat/x", "ABCD1234")
+	k2 := FollowupDedupeKey("WP-2", "acme/app", "feat/x", "abcd1234")
+	if len(k1) != 16 || k1 != k2 {
+		t.Fatalf("expected matching 16-hex key across case/task when headSHA present: k1=%q k2=%q", k1, k2)
+	}
+	kNoSHA1 := FollowupDedupeKey("WP-1", "acme/app", "feat/x", "")
+	kNoSHA2 := FollowupDedupeKey("WP-2", "acme/app", "feat/x", "")
+	if kNoSHA1 == kNoSHA2 || kNoSHA1 == k1 {
+		t.Fatalf("expected distinct keys when headSHA is absent: %q %q %q", kNoSHA1, kNoSHA2, k1)
+	}
+}

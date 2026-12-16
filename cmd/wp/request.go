@@ -91,7 +91,14 @@ one holds (wp ask, run, todo and change take them as --closes-when):
   url-ok=https://host/health the URL answers 2xx
   cmd-ok=COMMAND             exits 0 on a person's runner (people only)`,
 			examples: []string{"wp request watch R-12 pr-merged=#15", "wp request watch R-12 url-ok=https://app.example.com/healthz --check-every 1m"}, run: requestWatch},
-		{name: "withdraw", args: "CODE... [-m WHY]", summary: "take back open requests you no longer need", examples: []string{"wp request withdraw R-12 -m \"main is pushed, so the repo exists now\"", "wp request withdraw R-12,13,15"}, run: requestWithdraw},
+		{name: "withdraw", args: "CODE... [-m WHY]", summary: "take back open requests you no longer need",
+			about: `The agent that asked, or the person it is for, can withdraw an open request.
+Another unrestricted agent on the same account may also withdraw a moot
+agent-filed ask (question) once its asking session has ended, with a non-empty
+-m WHY reason (recorded in the note and audit log for the person to review);
+change, permission, command, action, env-vouch and server requests stay asker-
+or person-only.`,
+			examples: []string{"wp request withdraw R-12 -m \"main is pushed, so the repo exists now\"", "wp request withdraw R-12,13,15"}, run: requestWithdraw},
 		{name: "answer", args: `CODE ["TEXT"] [--choice A]...`, summary: "(people) answer a question",
 			examples: []string{`wp request answer R-12 --choice sqlite`, `wp request answer R-12 "Use sqlite for now"`}, run: requestDecide("answer")},
 		{name: "approve", args: "CODE... [--apply runner|pr] [--rule RULE] [-m NOTE]", summary: "(people) approve a change or permission; a change is applied, a permission can add an allow rule",

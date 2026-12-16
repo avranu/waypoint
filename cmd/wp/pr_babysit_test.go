@@ -96,7 +96,7 @@ func TestCLIBabysit(t *testing.T) {
 		}
 	}
 	out = e.wp("pr", "babysit", "3", "--status")
-	for _, want := range []string{"#3: babysitting, watching", "round 0 of at most 15, sonnet", "Review comments: 2, 1 not dealt with", "c1    rejected", "c2    fixing"} {
+	for _, want := range []string{"#3: babysitting, watching", "round 0 of at most 25, sonnet", "Review comments: 2, 1 not dealt with", "c1    rejected", "c2    fixing"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("status lacks %q:\n%s", want, out)
 		}
@@ -126,14 +126,15 @@ func TestBabysitViewStrongText(t *testing.T) {
 		"babysit": {
 			"state": "watching",
 			"active": true,
-			"round": 3,
+			"round": 4,
 			"max_rounds": 15,
 			"model": "sonnet",
 			"owner": {"username": "robin"},
 			"rounds": [
 				{"n": 1, "sha": "1111111aaaa", "to": "runner", "outcome": "nothing pushed"},
 				{"n": 2, "sha": "1111111aaaa", "to": "runner", "strong": true, "model": "sonnet", "outcome": "nothing pushed"},
-				{"n": 3, "sha": "1111111aaaa", "to": "runner", "assessor": true, "model": "gemini-4-neon-high"}
+				{"n": 3, "sha": "1111111aaaa", "to": "runner", "strong": true, "model": "sonnet", "ran": "claude-fable-5-2", "escalated_reason": "babysit strong rung", "outcome": "nothing pushed"},
+				{"n": 4, "sha": "1111111aaaa", "to": "runner", "assessor": true, "model": "gemini-4-neon-high"}
 			]
 		}
 	}`
@@ -144,7 +145,8 @@ func TestBabysitViewStrongText(t *testing.T) {
 	got := v.text(12)
 	for _, want := range []string{
 		"round 2 on 1111111: runner (strong, sonnet), nothing pushed",
-		"round 3 on 1111111: runner (assessor, gemini-4-neon-high)",
+		"round 3 on 1111111: runner (strong, claude-fable-5-2) [temporarily raised from sonnet: babysit strong rung], nothing pushed",
+		"round 4 on 1111111: runner (assessor, gemini-4-neon-high)",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("babysitView.text missing %q:\n%s", want, got)

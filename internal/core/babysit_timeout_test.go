@@ -161,3 +161,45 @@ func TestBabysitPromptGuidesFollowUpWithoutFor(t *testing.T) {
 		}
 	}
 }
+
+// WP-2456: both babysitter and assessor prompts explicitly instruct agents not
+// to sit in internal polling/Monitor/sleep/while/until loops waiting on remote
+// CI or background jobs, and instead verify locally, commit, and exit cleanly.
+func TestBabysitAndAssessorPromptsForbidInternalPollingLoops(t *testing.T) {
+	be := newBabysitEnv(t)
+	pr := be.open()
+	b := &Babysit{ID: 1, PRID: pr.ID, ownerID: be.admin.User.ID}
+	round := &BabysitRound{N: 1}
+	bp := babysitPrompt(pr, b, round, &PRTodo{}, nil)
+	ap := be.s.assessorPrompt(be.ctx, b, pr, round, &PRTodo{}, "still failing")
+	for _, tc := range []struct {
+		name, prompt string
+	}{
+		{"babysitPrompt", bp},
+		{"assessorPrompt", ap},
+	} {
+		for _, want := range []string{"Monitor", "sleep", "while`/`until", "Verify locally with bounded commands", "exit cleanly", noPollLoopRule} {
+			if !strings.Contains(tc.prompt, want) {
+				t.Errorf("%s missing %q:\n%s", tc.name, want, tc.prompt)
+			}
+		}
+	}
+}
+
+// WP-2456: recordRoundOutcome decodes runner stop_reason onto BabysitRound so
+// polling/spin circuit-breaker stops are recorded on the round.
+func TestBabysitRecordsRunnerStopReason(t *testing.T) {
+	be, job := timeoutRound(t)
+	be.timeOut(job, map[string]any{
+		"stop_reason":    "poll_loop",
+		"poll_loop_kind": "wait_tool",
+		"tool_calls":     14,
+		"poll_calls":     10,
+		"commits":        []string{},
+		"answer":         "",
+	})
+	b := be.babysit()
+	if b.Rounds[0].StopReason != "poll_loop" {
+		t.Fatalf("round 1 StopReason = %q, want poll_loop", b.Rounds[0].StopReason)
+	}
+}
