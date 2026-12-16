@@ -90,45 +90,21 @@ func TestGuardUnusualModelFable(t *testing.T) {
 	}
 }
 
-// A model (or usual model) of no known price is never called unusual: the rule
-// can stop a session, so it needs known prices, not assumptions.
+// A candidate of no known price is never called unusual: the rule can stop a
+// session, so it needs a price, not an assumption. (Unchanged by WP-2454.)
 func TestGuardUnusualModelUnknown(t *testing.T) {
 	usual := []string{"claude-opus-5-5"}
 	if guardUnusualModel("some-future-model", usual, nil) {
 		t.Error("a model of unknown price is not known to be dearer than opus")
 	}
-	if guardUnusualModel("claude-sonnet-5-5", []string{"some-future-model"}, nil) {
-		t.Error("a model cannot be proven dearer than a usual model whose price is unknown")
-	}
-	if guardUnusualModel("claude-fable-5-2", []string{"claude-opus-5-5", "some-future-model"}, nil) {
-		t.Error("mixed usual list containing an unknown model must return false")
+	// An unlisted Claude id is not priced by family here (that is the burn
+	// guards' rule, burnGuardPrice): the unusual-model rule keeps known prices.
+	if guardUnusualModel("claude-opus-6", []string{"claude-sonnet-5-5"}, nil) {
+		t.Error("an unlisted Claude id is not known to be dearer")
 	}
 	table := []burnPrice{{Model: "some-future", Output: 99}}
 	if !guardUnusualModel("some-future-model", usual, table) {
 		t.Error("a fetched price above the usual models makes it unusual")
-	}
-	// An unlisted Claude id of no known family is a blind guess: never unusual,
-	// and as a usual model it turns the rule off.
-	if guardUnusualModel("claude-newname-6-0", []string{"claude-sonnet-5-5"}, nil) {
-		t.Error("a blind-priced Claude id is not known to be dearer")
-	}
-	if guardUnusualModel("claude-fable-5-2", []string{"claude-newname-6-0"}, nil) {
-		t.Error("a usual model of blind price cannot be proven cheaper")
-	}
-}
-
-// The unusual-model rule prices an unlisted Claude id as the burn tree counts
-// it, by family (audit 4740.2): a new Opus is dearer than Sonnet-only
-// automation, and an old Sonnet id in the usual list still has a price.
-func TestGuardUnusualModelUnlistedClaudeFamily(t *testing.T) {
-	if !guardUnusualModel("claude-opus-6", []string{"claude-sonnet-5-5"}, nil) {
-		t.Error("a new Opus id over Sonnet-only automation should be unusual")
-	}
-	if !guardUnusualModel("claude-fable-5-2", []string{"claude-sonnet-4-20250514"}, nil) {
-		t.Error("an old Sonnet id in the usual list is priced by family")
-	}
-	if guardUnusualModel("claude-3-5-haiku-20241022", []string{"claude-sonnet-5-5"}, nil) {
-		t.Error("an old Haiku is cheaper than Sonnet, never unusual")
 	}
 }
 

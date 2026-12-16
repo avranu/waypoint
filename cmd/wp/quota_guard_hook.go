@@ -336,34 +336,24 @@ func (g *guardLocal) idle(l guardLook) (text, stop string, trip *guardTrip) {
 	return msg, "", &guardTrip{Rule: "idle", Action: "told", Cost: l.cost, Detail: msg, At: l.now}
 }
 
-// guardUnusualModel: model isn't one automation usually uses and is priced
-// above all of them (a cheaper one is never a problem). Prices are the
-// spend guards' (burnGuardPrice), so an unlisted Claude id of a known family
-// (claude-opus-6) is priced as the burn tree counts it. When no usual models
-// are configured, or any usual model or the candidate has no price but a
-// blind guess (no row, no family), the rule returns false: stopping a
-// session needs a price, not an assumption.
+// guardUnusualModel: model isn't one automation usually uses and is
+// priced above all of them (a cheaper one is never a problem). No usual
+// models known: the rule is off. A model of no known price is costed as the
+// dearest but is not called unusual: the rule can stop a session, so it
+// needs a price, not an assumption.
 func guardUnusualModel(model string, usual []string, prices []burnPrice) bool {
 	if model == "" || len(usual) == 0 {
 		return false
-	}
-	priced := func(m string) (float64, bool) {
-		p, basis := burnGuardPrice(prices, m)
-		return p.Output, basis != burnBlind && (p.Input > 0 || p.Output > 0)
 	}
 	top := 0.0
 	for _, u := range usual {
 		if strings.HasPrefix(model, u) || strings.HasPrefix(u, model) {
 			return false
 		}
-		out, ok := priced(u)
-		if !ok {
-			return false
-		}
-		top = max(top, out)
+		top = max(top, burnPriceFor(prices, u).Output)
 	}
-	out, ok := priced(model)
-	return ok && out > top
+	p, known := burnPriceKnown(prices, model)
+	return known && p.Output > top
 }
 
 // maxGuardCrons bounds the per-session scheduled-prompt list in burn state
