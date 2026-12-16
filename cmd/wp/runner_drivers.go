@@ -101,7 +101,7 @@ func claudeReadArgs(work string) ([]string, error) {
 		return nil, fmt.Errorf("the checkout's path %q has characters Claude Code's permission rules treat as patterns", dir)
 	}
 	rule := func(tool string) string { return tool + "(/" + dir + "/**)" }
-	return []string{"--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk",
+	return []string{"--tools", claudeReadTools, "--permission-mode", "dontAsk",
 		"--allowedTools", rule("Read"), rule("Grep"), rule("Glob")}, nil
 }
 
@@ -694,16 +694,21 @@ func (c *callClock) spent() string {
 // test slots keep the default TTL.
 //
 // claudeDisableAutoMemoryEnv and claudeRunnerSettings strip interactive
-// scaffolding (persistent file-based auto-memory instructions, unused
-// interactive tools) from headless `claude -p` runner jobs while keeping
+// scaffolding from headless `claude -p` runner jobs while keeping
 // `--setting-sources user` so OAuth/subscription sign-ins, user env/auth
-// helpers, and Waypoint's safety hooks continue to work (WP-2486).
+// helpers, and Waypoint's safety hooks continue to work (WP-2486). Both
+// autoMemoryEnabled:false and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 are set for
+// defense-in-depth across Claude Code versions; explicit `--tools` lists omit
+// Agent/Skill/Monitor so personal agent_listing_delta and deferred interactive
+// tools are not injected (under `--setting-sources user`, `--agents '{}'` does
+// not suppress `~/.claude/agents/*.md`).
 const (
 	claudePromptCacheTTLEnv         = "CLAUDE_CODE_PROMPT_CACHE_TTL"
 	claudeSubagentPromptCacheTTLEnv = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"
 	claudeShortCacheTTL             = "5m"
 	claudeDisableAutoMemoryEnv      = "CLAUDE_CODE_DISABLE_AUTO_MEMORY"
-	claudeRunnerSettings            = `{"permissions":{"deny":["Artifact","Workflow","AskUserQuestion","ScheduleWakeup"]},"autoMemoryEnabled":false}`
+	claudeRunnerSettings            = `{"permissions":{"deny":` + unattendedDenyJSON + `},"autoMemoryEnabled":false}`
+	claudeReadTools                 = "Read,Grep,Glob"
 	claudeEditTools                 = "Read,Grep,Glob,Edit,Write"
 	claudeEditRunTools              = "Read,Grep,Glob,Edit,Write,Bash"
 )

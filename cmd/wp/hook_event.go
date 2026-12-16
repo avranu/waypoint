@@ -784,10 +784,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	}
 	c.hookLimit = hookLateAfter(eventHookTimeout(in.HookEventName))
 	res := c.sendSessionEvent(ev)
-	runnerJob := isRunnerJob()
-	readOnlyRunnerJob := isReadOnlyRunnerJob()
+	runnerSession := isRunnerSession()
 	kit := ""
-	if in.HookEventName == "SessionStart" && ev.Repo != "" && !runnerJob && !readOnlyRunnerJob {
+	if in.HookEventName == "SessionStart" && ev.Repo != "" && !runnerSession {
 		kit = c.kitSessionStart(in.Cwd, ev.Repo)
 	}
 	switch in.HookEventName {
@@ -828,24 +827,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	}
 	if res == nil {
 		if in.HookEventName == "SessionStart" {
-			if runnerJob || readOnlyRunnerJob {
-				return harness.Reply{}, nil
-			}
-			if in.Source == "resume" {
-				if text := strings.TrimSpace(c.withTidyHint("", in)); text != "" {
-					return harness.Reply{
-						Event:    harness.EventSessionStart,
-						RawEvent: in.RawEvent,
-						Context:  c.cutHookContext(in.HookEventName, text),
-					}, nil
-				}
-				return harness.Reply{}, nil
-			}
-			return harness.Reply{
-				Event:    harness.EventSessionStart,
-				RawEvent: in.RawEvent,
-				Context:  c.sessionStartContext(c.withTidyHint("", in), kit),
-			}, nil
+			return c.sessionStartReply(in, nil, kit, runnerSession), nil
 		}
 		if shipText != "" {
 			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, Context: shipText}, nil
@@ -865,44 +847,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	switch in.HookEventName {
 	case "SessionStart":
 		c.saveEnvHosts(ev.Repo, res.EnvHosts)
-		if readOnlyRunnerJob {
-			return harness.Reply{}, nil
-		}
-		if runnerJob {
-			// Headless runner jobs get their task instructions in the prompt;
-			// skip interactive SessionStart scaffolding (askHint, wp syntax
-			// cheat-sheet, tidy scan, kit sync/notes) and pass through only
-			// dynamic server/pause notices when present (WP-2486).
-			text := strings.TrimSpace(joinParts(res.Instructions, joinParts(c.pauseTell(in.SessionID, hookLateAfter(hookSessionStartTimeout)), res.Text)))
-			if text == "" {
-				return harness.Reply{}, nil
-			}
-			return harness.Reply{
-				Event:    harness.EventSessionStart,
-				RawEvent: in.RawEvent,
-				Context:  c.cutHookContext(in.HookEventName, text),
-			}, nil
-		}
-		text := c.withTidyHint(res.Text, in)
-		text = joinParts(c.pauseTell(in.SessionID, hookLateAfter(hookSessionStartTimeout)), text)
-		if in.Source == "resume" {
-			// The server sends a resumed session only the instructions it
-			// hasn't had yet (deliverInstructions), so they go through; the
-			// kit is already in the restored context.
-			if text = strings.TrimSpace(joinParts(res.Instructions, text)); text != "" {
-				return harness.Reply{
-					Event:    harness.EventSessionStart,
-					RawEvent: in.RawEvent,
-					Context:  c.cutHookContext(in.HookEventName, text),
-				}, nil
-			}
-			return harness.Reply{}, nil
-		}
-		return harness.Reply{
-			Event:    harness.EventSessionStart,
-			RawEvent: in.RawEvent,
-			Context:  c.sessionStartContext(joinParts(res.Instructions, text), kit),
-		}, nil
+		return c.sessionStartReply(in, res, kit, runnerSession), nil
 	case "SubagentStart":
 		if res.Instructions != "" {
 			return harness.Reply{Event: harness.EventSubagentStart, RawEvent: in.RawEvent, Context: c.cutHookContext(in.HookEventName, res.Instructions)}, nil
@@ -941,6 +886,66 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		return rep, post
 	}
 	return harness.Reply{}, nil
+}
+
+// sessionStartReply builds the SessionStart hook reply in one place. Headless
+// runner sessions (WAYPOINT_RUNNER_JOB / WAYPOINT_RUNNER_READ_JOB /
+// WAYPOINT_RUNNER_READ_ONLY) skip interactive scaffolding (askHint, wp syntax
+// cheat-sheet, tidy scan, kit sync/notes) and forward only dynamic notices
+// (server-recorded agent instructions, pause notices, server text) when present
+// (WP-2486).
+func (c *cli) sessionStartReply(in hookEventInput, res *hookReply, kit string, runnerSession bool) harness.Reply {
+	if runnerSession {
+		if res == nil {
+			return harness.Reply{}
+		}
+		text := strings.TrimSpace(joinParts(res.Instructions, joinParts(c.pauseTell(in.SessionID, hookLateAfter(hookSessionStartTimeout)), res.Text)))
+		if text == "" {
+			return harness.Reply{}
+		}
+		return harness.Reply{
+			Event:    harness.EventSessionStart,
+			RawEvent: in.RawEvent,
+			Context:  c.cutHookContext(in.HookEventName, text),
+		}
+	}
+	if res == nil {
+		if in.Source == "resume" {
+			if text := strings.TrimSpace(c.withTidyHint("", in)); text != "" {
+				return harness.Reply{
+					Event:    harness.EventSessionStart,
+					RawEvent: in.RawEvent,
+					Context:  c.cutHookContext(in.HookEventName, text),
+				}
+			}
+			return harness.Reply{}
+		}
+		return harness.Reply{
+			Event:    harness.EventSessionStart,
+			RawEvent: in.RawEvent,
+			Context:  c.sessionStartContext(c.withTidyHint("", in), kit),
+		}
+	}
+	text := c.withTidyHint(res.Text, in)
+	text = joinParts(c.pauseTell(in.SessionID, hookLateAfter(hookSessionStartTimeout)), text)
+	if in.Source == "resume" {
+		// The server sends a resumed session only the instructions it
+		// hasn't had yet (deliverInstructions), so they go through; the
+		// kit is already in the restored context.
+		if text = strings.TrimSpace(joinParts(res.Instructions, text)); text != "" {
+			return harness.Reply{
+				Event:    harness.EventSessionStart,
+				RawEvent: in.RawEvent,
+				Context:  c.cutHookContext(in.HookEventName, text),
+			}
+		}
+		return harness.Reply{}
+	}
+	return harness.Reply{
+		Event:    harness.EventSessionStart,
+		RawEvent: in.RawEvent,
+		Context:  c.sessionStartContext(joinParts(res.Instructions, text), kit),
+	}
 }
 
 // buildSessionStartContext builds the combined startup context text for any harness.
@@ -1545,6 +1550,10 @@ func isRunnerJob() bool { return os.Getenv(runnerJobEnv) != "" }
 func isReadOnlyRunnerJob() bool {
 	return os.Getenv(runnerReadOnlyEnv) != "" || os.Getenv(runnerReadJobEnv) != ""
 }
+
+// isRunnerSession reports whether this hook is running inside any headless
+// runner job (writable or read-only).
+func isRunnerSession() bool { return isRunnerJob() || isReadOnlyRunnerJob() }
 
 // sessionID is the agent session this process belongs to, as
 // addSessionHeaders finds it: empty for a person at a terminal.

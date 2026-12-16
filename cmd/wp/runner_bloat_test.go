@@ -13,14 +13,16 @@ import (
 )
 
 // WP-2486: headless `claude -p` runner jobs strip interactive scaffolding
-// (personal skills/slash commands, custom agent listings, persistent file-based
-// auto-memory, and unused interactive tools) while keeping `--setting-sources
-// user` so OAuth/subscription sign-ins, user auth/env settings, and Waypoint's
-// safety hooks continue to work.
+// (personal skills/slash commands via --disable-slash-commands, personal
+// agent_listing_delta and deferred interactive tools via explicit --tools lists
+// omitting Agent/Skill/Monitor, and persistent file-based auto-memory via
+// autoMemoryEnabled:false + CLAUDE_CODE_DISABLE_AUTO_MEMORY=1) while keeping
+// `--setting-sources user` so OAuth/subscription sign-ins, user auth/env
+// settings, and Waypoint's safety hooks continue to work.
 func TestClaudeDriverStripsInteractiveBloat(t *testing.T) {
-	// claudeRunnerSettings must be valid JSON, disable auto-memory, and retain
-	// all unattendedSettings deny rules without altering unattendedSettings for
-	// interactive autopilot / --bg sessions.
+	// claudeRunnerSettings must be valid JSON, disable auto-memory, and match
+	// unattendedSettings's deny rules exactly without altering unattendedSettings
+	// for interactive autopilot / --bg sessions.
 	var runnerCfg, unattendedCfg struct {
 		AutoMemoryEnabled *bool `json:"autoMemoryEnabled"`
 		Permissions       struct {
@@ -39,10 +41,8 @@ func TestClaudeDriverStripsInteractiveBloat(t *testing.T) {
 	if unattendedCfg.AutoMemoryEnabled != nil {
 		t.Errorf("unattendedSettings unexpectedly sets autoMemoryEnabled = %v", *unattendedCfg.AutoMemoryEnabled)
 	}
-	for _, denied := range unattendedCfg.Permissions.Deny {
-		if !slices.Contains(runnerCfg.Permissions.Deny, denied) {
-			t.Errorf("claudeRunnerSettings missing unattended deny %q: %v", denied, runnerCfg.Permissions.Deny)
-		}
+	if !slices.Equal(runnerCfg.Permissions.Deny, unattendedCfg.Permissions.Deny) {
+		t.Errorf("claudeRunnerSettings deny = %v, want %v", runnerCfg.Permissions.Deny, unattendedCfg.Permissions.Deny)
 	}
 
 	work := t.TempDir()
@@ -57,7 +57,7 @@ func TestClaudeDriverStripsInteractiveBloat(t *testing.T) {
 		{
 			name:       "read",
 			job:        agentJob{CLI: "claude", Model: "sonnet", ReadOnly: true, Permission: "read"},
-			wantTools:  "Read,Grep,Glob",
+			wantTools:  claudeReadTools,
 			wantRead:   true,
 			forbidArgs: []string{"--bare", "acceptEdits", "Bash", "Edit", "Write"},
 		},
@@ -123,25 +123,32 @@ func TestClaudeDriverStripsInteractiveBloat(t *testing.T) {
 		})
 	}
 
-	// Verify jobEnv overrides any parent CLAUDE_CODE_DISABLE_AUTO_MEMORY=0.
+	// Verify jobEnv sets CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 both under the
+	// default production allowlist (where parent value is dropped) and when
+	// explicitly passed via runnerEnvPass (--env).
 	drv, err := claudeDriver(agentJob{CLI: "claude", Permission: "edit_run"}, "code", work)
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkAutoMemEnv := func(label string) {
+		t.Helper()
+		cmd := procCommand(context.Background(), "env")
+		cmd.Env = jobEnv([]string{claudeDisableAutoMemoryEnv + "=0", "PATH=/bin"}, drv.env, false)
+		var hits []string
+		for _, kv := range cmd.Environ() {
+			if strings.HasPrefix(kv, claudeDisableAutoMemoryEnv+"=") {
+				hits = append(hits, kv)
+			}
+		}
+		if !slices.Equal(hits, []string{claudeDisableAutoMemoryEnv + "=1"}) {
+			t.Errorf("%s: jobEnv %s entries = %v, want [1]", label, claudeDisableAutoMemoryEnv, hits)
+		}
+	}
+	checkAutoMemEnv("default allowlist")
 	prevPass := runnerEnvPass[claudeDisableAutoMemoryEnv]
 	runnerEnvPass[claudeDisableAutoMemoryEnv] = true
 	t.Cleanup(func() { runnerEnvPass[claudeDisableAutoMemoryEnv] = prevPass })
-	cmd := procCommand(context.Background(), "env")
-	cmd.Env = jobEnv([]string{claudeDisableAutoMemoryEnv + "=0", "PATH=/bin"}, drv.env, false)
-	var hits []string
-	for _, kv := range cmd.Environ() {
-		if strings.HasPrefix(kv, claudeDisableAutoMemoryEnv+"=") {
-			hits = append(hits, kv)
-		}
-	}
-	if !slices.Equal(hits, []string{claudeDisableAutoMemoryEnv + "=1"}) {
-		t.Errorf("jobEnv %s entries = %v, want [1]", claudeDisableAutoMemoryEnv, hits)
-	}
+	checkAutoMemEnv("runnerEnvPass enabled")
 }
 
 // WP-2486: SessionStart suppresses interactive bloat (askHint, wp CLI syntax
@@ -191,14 +198,14 @@ func TestSessionStartSuppressesBloatOnRunnerJobs(t *testing.T) {
 	}
 
 	// 1. Read-only runner job (WAYPOINT_RUNNER_JOB=1 + WAYPOINT_RUNNER_READ_JOB=1):
-	// emits zero additionalContext even when the server returns instructions/text,
-	// never triggers kit sync, and still posts SessionStart telemetry.
+	// emits zero additionalContext when server has no dynamic notices, never
+	// triggers kit sync, and still posts SessionStart telemetry.
 	t.Setenv(runnerJobEnv, "1")
 	t.Setenv(runnerReadJobEnv, "1")
-	replyBody.Store(`{"instructions":"Project coding rule","text":"Server note"}`)
+	replyBody.Store(`{}`)
 	before := hookCalls.Load()
 	if got := runSessionStart(k.c, "sess-ro-1", "startup"); got != "" {
-		t.Errorf("read-only runner SessionStart emitted context: %q", got)
+		t.Errorf("read-only runner SessionStart with empty reply emitted context: %q", got)
 	}
 	if hookCalls.Load() != before+1 {
 		t.Errorf("read-only runner SessionStart did not send telemetry event")
@@ -207,10 +214,28 @@ func TestSessionStartSuppressesBloatOnRunnerJobs(t *testing.T) {
 		t.Errorf("read-only runner SessionStart spawned background kit sync: %v", started)
 	}
 
-	// Read-only via WAYPOINT_RUNNER_READ_ONLY=1 alone also suppresses all context.
+	// Read-only runner job still forwards server-recorded instructions/text
+	// (which the server already recorded as InstrSent) without leaking
+	// sessionHint or kit notes (audit 4836.1, 4836.7).
+	replyBody.Store(`{"instructions":"Project coding rule","text":"Server note"}`)
+	roDynamic := sessionStartContext(t, runSessionStart(k.c, "sess-ro-inst", "startup"))
+	if !strings.Contains(roDynamic, "Project coding rule") || !strings.Contains(roDynamic, "Server note") {
+		t.Errorf("read-only runner SessionStart dropped server instructions/text: %q", roDynamic)
+	}
+	for _, bad := range []string{askHint, "wp syntax", "From the agent kit", "Agent kit updated"} {
+		if strings.Contains(roDynamic, bad) {
+			t.Errorf("read-only runner SessionStart leaked interactive bloat %q: %q", bad, roDynamic)
+		}
+	}
+	if len(started) != 0 {
+		t.Errorf("read-only runner SessionStart spawned background kit sync: %v", started)
+	}
+
+	// Read-only via WAYPOINT_RUNNER_READ_ONLY=1 alone also suppresses interactive bloat.
 	t.Setenv(runnerJobEnv, "")
 	t.Setenv(runnerReadJobEnv, "")
 	t.Setenv(runnerReadOnlyEnv, "1")
+	replyBody.Store(`{}`)
 	if got := runSessionStart(k.c, "sess-ro-2", "startup"); got != "" {
 		t.Errorf("WAYPOINT_RUNNER_READ_ONLY SessionStart emitted context: %q", got)
 	}
