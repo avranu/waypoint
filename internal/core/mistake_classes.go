@@ -943,6 +943,12 @@ func (s *Service) escalateMistakePriorities(ctx context.Context, projectID int64
 	})
 }
 
+// mistakeClassOpenSQL is true for a class whose task is still open, given its
+// issue joined as st's status: a done task landed the check, and a canceled or
+// deleted one (no category) declined it. MistakeClasses and the periodic
+// review's backlog count both use it.
+const mistakeClassOpenSQL = `coalesce(st.category, '') NOT IN ('done', 'canceled', '')`
+
 // MistakeClasses lists a project's recurring mistakes: open classes first by
 // instance count descending so the highest-churn unresolved classes stay visible,
 // then landed and declined classes newest first (N25).
@@ -954,13 +960,14 @@ func (s *Service) MistakeClasses(ctx context.Context, a *Actor, project string) 
 	if err := s.requireProjectRole(ctx, s.db.R, a, p.ID, RoleViewer); err != nil {
 		return nil, err
 	}
+	// #nosec G202 -- mistakeClassOpenSQL is a constant; values are bound
 	rows, err := s.db.R.QueryContext(ctx, `SELECT c.id, c.key, c.label, coalesce(pj.key || '-' || i.number, ''), coalesce(st.category, ''), i.resolved_at, c.created_at,
 			count(m.id), coalesce(sum(st.category = 'done' AND i.resolved_at IS NOT NULL AND m.at > i.resolved_at), 0), max(m.at)
 		FROM mistake_classes c LEFT JOIN mistake_instances m ON m.class_id = c.id
 		LEFT JOIN issues i ON i.id = c.issue_id LEFT JOIN projects pj ON pj.id = i.project_id LEFT JOIN statuses st ON st.id = i.status_id
 		WHERE c.project_id = ? GROUP BY c.id
-		ORDER BY CASE WHEN coalesce(st.category, '') NOT IN ('done', 'canceled', '') THEN 0 ELSE 1 END,
-			CASE WHEN coalesce(st.category, '') NOT IN ('done', 'canceled', '') THEN count(m.id) ELSE 0 END DESC,
+		ORDER BY CASE WHEN `+mistakeClassOpenSQL+` THEN 0 ELSE 1 END,
+			CASE WHEN `+mistakeClassOpenSQL+` THEN count(m.id) ELSE 0 END DESC,
 			c.created_at DESC, c.id DESC`, p.ID)
 	if err != nil {
 		return nil, err

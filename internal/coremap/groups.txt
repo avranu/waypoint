@@ -157,4 +157,5 @@ dashboard: dashboard.go dashboard_*.go
 catch: catch.go catch_*.go
 autopush: autopush.go autopush_*.go
 pipeline: pipeline.go pipeline_*.go
+periodic: periodic_review.go periodic_review_*.go
 alignment: alignment_*.go
