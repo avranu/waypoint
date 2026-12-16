@@ -487,8 +487,7 @@ func isLockfilePath(lower, base, ext string) bool {
 }
 
 func isTestFilePath(lower, base, ext string, dirs []string) bool {
-	if ext == "snap" ||
-		strings.HasSuffix(base, "_test.go") ||
+	if strings.HasSuffix(base, "_test.go") ||
 		strings.Contains(base, ".test.") ||
 		strings.Contains(base, ".spec.") ||
 		(strings.HasPrefix(base, "test_") && ext == "py") ||

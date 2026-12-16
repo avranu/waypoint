@@ -7,9 +7,9 @@ import (
 
 // WP-2455 (Change 4a): lockfiles (.lock, .lockb, go.work, go.work.sum,
 // Package.resolved) classify as config_only (DomainConfigOps, 0 OtherFiles) and
-// are skipped by ScanDiffHygiene; snapshot files (.snap) classify as tests_only;
-// unknown files still classify as "other" -> DiffMixed.
-func TestLockfileAndSnapshotClassification(t *testing.T) {
+// are skipped by ScanDiffHygiene; unknown files still classify as "other" ->
+// DiffMixed.
+func TestLockfileClassification(t *testing.T) {
 	t.Run("lockfile changes classify as DiffConfigOnly with DomainConfigOps and zero OtherFiles", func(t *testing.T) {
 		for name, paths := range map[string][]string{
 			"Cargo.lock alone":         {"Cargo.lock"},
@@ -111,16 +111,6 @@ func TestLockfileAndSnapshotClassification(t *testing.T) {
 		}
 	})
 
-	t.Run("snapshot file outside test dir classifies as DiffTestsOnly", func(t *testing.T) {
-		prof := ClassifyDiff([]string{"web/Button.snap"}, "", "", nil)
-		if prof.DiffType != DiffTestsOnly {
-			t.Errorf("DiffType = %q, want %q (tests=%v other=%v)", prof.DiffType, DiffTestsOnly, prof.TestFiles, prof.OtherFiles)
-		}
-		if len(prof.OtherFiles) != 0 {
-			t.Errorf("OtherFiles = %v, want empty", prof.OtherFiles)
-		}
-	})
-
 	t.Run("unknown files still classify as other -> DiffMixed", func(t *testing.T) {
 		for _, p := range []string{"proto/api.proto", "AGENTS.md"} {
 			prof := ClassifyDiff([]string{p}, "", "", nil)
@@ -130,18 +120,6 @@ func TestLockfileAndSnapshotClassification(t *testing.T) {
 			if len(prof.OtherFiles) != 1 || prof.OtherFiles[0] != p {
 				t.Errorf("%s: OtherFiles = %v, want [%s]", p, prof.OtherFiles, p)
 			}
-		}
-	})
-
-	t.Run("ScanDiffHygiene skips .snap diffs", func(t *testing.T) {
-		diff := "diff --git a/web/Button.snap b/web/Button.snap\n" +
-			"--- a/web/Button.snap\n+++ b/web/Button.snap\n" +
-			"@@ -1,2 +1,3 @@\n" +
-			" exports[`x`] = `1`;\n" +
-			"+  it.only('x', () => {\n" +
-			"+  panic(\"todo\")\n"
-		if got := ScanDiffHygiene(diff); len(got) != 0 {
-			t.Errorf("ScanDiffHygiene on a .snap = %+v, want 0 findings", got)
 		}
 	})
 

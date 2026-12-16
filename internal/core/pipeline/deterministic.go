@@ -762,8 +762,8 @@ func scanDiffHygiene(diff string, keep func(rule string) bool) []DeterministicFi
 
 	for _, h := range hunks {
 		cls := classifyProfileFile(h.path)
-		if cls == "doc" || cls == "config" || strings.ToLower(path.Ext(h.path)) == ".snap" {
-			continue // generated snapshots hold arbitrary text, not code
+		if cls == "doc" || cls == "config" {
+			continue
 		}
 		isTest := cls == "test"
 
