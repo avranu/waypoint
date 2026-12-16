@@ -193,7 +193,15 @@ func TestSlotHeartbeatSkipsInRunnerJobAndStopsOn404(t *testing.T) {
 		var out, errb bytes.Buffer
 		c := &cli{out: &out, err: &errb}
 		_, err := c.runInSlotDoWith("hb404", 1, slotRun{}, "", nil, nil, func(ctx context.Context, env []string) (int, error) {
-			time.Sleep(120 * time.Millisecond)
+			// Wait for the first heartbeat to land rather than for a fixed
+			// time, so a starved goroutine can't see zero requests (audit
+			// 4742.26); then give the loop several intervals to (wrongly) send
+			// a second one before the command ends.
+			deadline := time.Now().Add(5 * time.Second)
+			for hits.Load() == 0 && time.Now().Before(deadline) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			time.Sleep(5 * slotHeartbeatInterval)
 			return 0, nil
 		})
 		if err != nil {
@@ -571,4 +579,75 @@ func TestSessionGitHeadersAndAddSessionHeaders(t *testing.T) {
 				req.Header.Get("X-Waypoint-Branch"), req.Header.Get("X-Waypoint-Repo"))
 		}
 	})
+}
+
+// Audit 4742.20: the heartbeat starts before the slot is taken, so a run that
+// is still queued behind another holder keeps its session fresh.
+func TestSlotHeartbeatWhileQueuedForSlot(t *testing.T) {
+	slotEnv(t)
+	t.Setenv(slotHeldEnv, "")
+	t.Setenv(runnerJobEnv, "")
+	t.Setenv(slotHeartbeatEnv, "")
+	t.Setenv("WAYPOINT_AGENT", "google/antigravity")
+	t.Setenv("WAYPOINT_SESSION", "slot-hb-queued")
+	t.Setenv("WAYPOINT_TOKEN", "tok-test")
+
+	oldInit, oldInt := slotHeartbeatInitial, slotHeartbeatInterval
+	slotHeartbeatInitial = 10 * time.Millisecond
+	slotHeartbeatInterval = 20 * time.Millisecond
+	t.Cleanup(func() {
+		slotHeartbeatInitial = oldInit
+		slotHeartbeatInterval = oldInt
+	})
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" && r.URL.Path == "/api/v1/sessions/heartbeat" {
+			hits.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"session":1}`))
+	}))
+	defer srv.Close()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+
+	holder, err := acquireSlot(context.Background(), "tests", 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ran atomic.Bool
+	done := make(chan error, 1)
+	go func() {
+		var out, errb bytes.Buffer
+		c := &cli{out: &out, err: &errb}
+		_, err := c.runInSlotDoWith("tests", 1, slotRun{}, "", nil, nil, func(context.Context, []string) (int, error) {
+			ran.Store(true)
+			return 0, nil
+		})
+		done <- err
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for hits.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if hits.Load() < 2 {
+		holder.release()
+		t.Fatalf("queued run sent %d heartbeats while waiting for the slot, want >=2", hits.Load())
+	}
+	if ran.Load() {
+		t.Fatal("the queued command ran while the slot was held")
+	}
+	holder.release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued run never finished after the slot was released")
+	}
+	if !ran.Load() {
+		t.Fatal("the queued command never ran")
+	}
 }

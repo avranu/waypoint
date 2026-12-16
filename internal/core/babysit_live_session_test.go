@@ -64,6 +64,45 @@ func TestBabysitDefersToNonClaudeCLISessionOnSameBranch(t *testing.T) {
 	}
 }
 
+// Audit 4742.25: the session that started the babysit defers it while it works
+// the branch, and the babysit goes on once that same session ends.
+func TestBabysitSelfSessionResumesWhenItEnds(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.sg.noRetry = true
+
+	agy := *be.admin
+	agy.Agent = "google/antigravity"
+	sid := be.s.EnsureCLISessionWithContext(be.ctx, &agy, CLISessionContext{
+		CLIID: "agy-self-1", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: pr.HeadRef, Repo: pr.Repo,
+	})
+	if sid == 0 {
+		t.Fatalf("EnsureCLISessionWithContext returned 0 (err=%q)", agy.SessionErr)
+	}
+	agy.Session = sid
+	if b, err := be.s.StartBabysit(be.ctx, &agy, pr.ID, BabysitInput{Via: "ship"}); err != nil || b.sessionID != sid {
+		t.Fatalf("StartBabysit from the session: err=%v session=%d want %d", err, b.sessionID, sid)
+	}
+	be.s.Wait()
+	be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "test", State: CheckFailed})
+	if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
+		t.Fatal(err)
+	}
+	be.step()
+	if cur := be.babysit(); cur.JobID != 0 || !isLiveSessionWait(cur.Wait) {
+		t.Fatalf("own working session should defer, got state=%q wait=%q job=%d", cur.State, cur.Wait, cur.JobID)
+	}
+
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE agent_sessions SET state = 'idle' WHERE id = ?`, sid); err != nil {
+		t.Fatal(err)
+	}
+	be.step()
+	if cur := be.babysit(); cur.JobID == 0 || cur.Round == 0 || isLiveSessionWait(cur.Wait) {
+		t.Fatalf("babysit should resume once its own session is idle, got state=%q wait=%q round=%d job=%d", cur.State, cur.Wait, cur.Round, cur.JobID)
+	}
+}
+
 // WP-2458: Repeated activity/heartbeats past liveSessionFresh keep deferring
 // (proving sessCache does not create a staleness cliff), while silence past
 // liveSessionFresh or exceeding liveSessionDeferMax on the same head resumes.
@@ -1448,6 +1487,16 @@ func TestBabysitLiveSessionEdgeCases(t *testing.T) {
 		be.step()
 		if cur := be.babysit(); cur.JobID != 0 || !isLiveSessionWait(cur.Wait) {
 			t.Fatalf("at LiveSessionFresh-1s expected defer, got state=%q wait=%q job=%d", cur.State, cur.Wait, cur.JobID)
+		}
+
+		// A session seen exactly LiveSessionFresh ago still counts (>=, audit 4742.19).
+		be.setClock(t0.Add(LiveSessionFresh))
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = ?`, be.s.nowMS()); err != nil {
+			t.Fatal(err)
+		}
+		be.step()
+		if cur := be.babysit(); cur.JobID != 0 || !isLiveSessionWait(cur.Wait) {
+			t.Fatalf("at exactly LiveSessionFresh expected defer, got state=%q wait=%q job=%d", cur.State, cur.Wait, cur.JobID)
 		}
 
 		be.setClock(t0.Add(LiveSessionFresh + time.Second))

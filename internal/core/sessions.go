@@ -754,7 +754,9 @@ func (s *Service) EnsureCLISessionWithContext(ctx context.Context, actor *Actor,
 // delivery targets for an already-registered session on CLI API calls
 // (WP-2361, WP-2458). Reads (isWrite=false) only refresh sessions already in
 // the working state so a read never revives an idle, waiting, or ended
-// session; writes never revive an explicitly ended session.
+// session; this path never revives an explicitly ended session either. (A
+// non-Claude write is routed by the API to EnsureCLISessionWithContext, not
+// here, and that registration path does revive an ended row.)
 func (s *Service) RecordSessionActivity(ctx context.Context, actor *Actor, sessionID int64, cliID, machine, t3Thread, tmuxPane, branch, repo string, isWrite bool) {
 	if actor == nil || actor.User == nil || actor.User.ID == 0 || actor.RunnerJob != 0 || sessionID == 0 {
 		return

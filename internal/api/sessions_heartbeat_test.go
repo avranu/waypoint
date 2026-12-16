@@ -285,3 +285,100 @@ func TestNonClaudeHeartbeatEndedNotRevivedAndNewSessionRegistered(t *testing.T) 
 			state, endedAt, lastSeen, endedMS, branch, repo)
 	}
 }
+
+// Audit 4742.23: a heartbeat is scoped to the caller. A second user sending the
+// first user's session id and machine neither touches the first user's row nor
+// gets a response naming it.
+func TestHeartbeatIsolatedBetweenUsers(t *testing.T) {
+	e, d, _ := newBundleAPIEnv(t)
+	ctx := context.Background()
+
+	robinTok, _, err := e.svc.CreateToken(ctx, e.robin, core.TokenSpec{Name: "agy-a", Agent: "google/antigravity"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr := func() map[string]string {
+		return map[string]string{
+			"X-Waypoint-Machine":     "box",
+			"X-Waypoint-Session":     "shared-cli-id",
+			"X-Waypoint-Session-CLI": "antigravity",
+			"X-Waypoint-Cwd":         "/work/app",
+		}
+	}
+	robinC := &reqClient{t: t, base: e.ts, token: robinTok, headers: hdr()}
+	var a struct {
+		OK      bool  `json:"ok"`
+		Session int64 `json:"session"`
+	}
+	if code := robinC.json("POST", "/api/v1/sessions/heartbeat", map[string]any{"branch": "feat/a", "repo": "acme/app"}, &a); code != http.StatusOK || a.Session == 0 {
+		t.Fatalf("owner heartbeat: code=%d resp=%+v", code, a)
+	}
+	staleSeen := time.Now().Add(-8 * time.Minute).UnixMilli()
+	if _, err := d.W.Exec(`UPDATE agent_sessions SET last_seen_at = ? WHERE id = ?`, staleSeen, a.Session); err != nil {
+		t.Fatal(err)
+	}
+
+	casey, err := e.svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{
+		Username: "casey", Email: "casey@example.com", Password: "correct horse battery",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caseyTok, _, err := e.svc.CreateToken(ctx, &core.Actor{User: casey}, core.TokenSpec{Name: "agy-b", Agent: "google/antigravity"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	caseyC := &reqClient{t: t, base: e.ts, token: caseyTok, headers: hdr()}
+	var b struct {
+		OK      bool  `json:"ok"`
+		Session int64 `json:"session"`
+	}
+	if code := caseyC.json("POST", "/api/v1/sessions/heartbeat", map[string]any{"branch": "feat/b", "repo": "other/repo"}, &b); code != http.StatusOK {
+		t.Fatalf("second user heartbeat: code=%d", code)
+	}
+	if b.Session == a.Session {
+		t.Fatalf("second user's heartbeat resolved the first user's session %d", a.Session)
+	}
+	var gotSeen, owner int64
+	var gotBranch, gotRepo string
+	if err := d.R.QueryRow(`SELECT last_seen_at, branch, repo, user_id FROM agent_sessions WHERE id = ?`, a.Session).Scan(&gotSeen, &gotBranch, &gotRepo, &owner); err != nil {
+		t.Fatal(err)
+	}
+	if gotSeen != staleSeen || gotBranch != "feat/a" || gotRepo != "acme/app" || owner != e.robin.User.ID {
+		t.Fatalf("first user's session was touched by another user: seen=%d (want %d) branch=%q repo=%q owner=%d", gotSeen, staleSeen, gotBranch, gotRepo, owner)
+	}
+	var theirs int64
+	if err := d.R.QueryRow(`SELECT user_id FROM agent_sessions WHERE id = ?`, b.Session).Scan(&theirs); err != nil || theirs != casey.ID {
+		t.Fatalf("second user's session owner = %d (err %v), want %d", theirs, err, casey.ID)
+	}
+}
+
+// Audit 4742.24: a heartbeat that names no session it may register (a Claude
+// header, or an unknown id) is refused with 400 and registers nothing.
+func TestHeartbeatWithoutSessionIs400(t *testing.T) {
+	e, d, _ := newBundleAPIEnv(t)
+	ctx := context.Background()
+	tok, _, err := e.svc.CreateToken(ctx, e.robin, core.TokenSpec{Name: "claude-hb", Agent: "anthropic/claude-code"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, headers := range map[string]map[string]string{
+		"claude header with an unknown session": {"X-Waypoint-Machine": "box", "X-Waypoint-Session": "never-registered", "X-Waypoint-Session-CLI": "claude"},
+		"no session header":                     {"X-Waypoint-Machine": "box"},
+	} {
+		c := &reqClient{t: t, base: e.ts, token: tok, headers: headers}
+		var before, after int
+		if err := d.R.QueryRow(`SELECT count(*) FROM agent_sessions`).Scan(&before); err != nil {
+			t.Fatal(err)
+		}
+		if code := c.json("POST", "/api/v1/sessions/heartbeat", map[string]any{"branch": "feat/x", "repo": "acme/app"}, nil); code != http.StatusBadRequest {
+			t.Fatalf("%s: heartbeat = %d, want 400", name, code)
+		}
+		if err := d.R.QueryRow(`SELECT count(*) FROM agent_sessions`).Scan(&after); err != nil {
+			t.Fatal(err)
+		}
+		if after != before {
+			t.Fatalf("%s: heartbeat registered a session (%d -> %d rows)", name, before, after)
+		}
+	}
+}
