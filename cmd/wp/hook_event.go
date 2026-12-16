@@ -377,13 +377,35 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 			req.Header.Set("X-Waypoint-Cwd", cwd)
 		}
 	}
-	if m, eff := c.harnessModelEffort(cmpStr(hcli, "claude"), id); m != "" {
-		req.Header.Set("X-Waypoint-Model", m)
-		if eff != "" {
-			req.Header.Set("X-Waypoint-Effort", eff)
+	if modelHeaderUseful(req, cmpStr(hcli, "claude")) {
+		if m, eff := c.harnessModelEffort(cmpStr(hcli, "claude"), id); m != "" {
+			req.Header.Set("X-Waypoint-Model", m)
+			if eff != "" {
+				req.Header.Set("X-Waypoint-Effort", eff)
+			}
 		}
 	}
 	req.Header.Set("X-Waypoint-Machine", cmpStr(os.Getenv("WAYPOINT_MACHINE"), machineName()))
+}
+
+// modelHeaderUseful reports whether the server would read an
+// X-Waypoint-Model/Effort header on req, so the local transcript is read only
+// for calls that can use it. The server ignores the headers on reads, and for
+// Claude on hook calls (the hook sends its own model), so reading and scanning
+// the transcript there would be cost for nothing.
+func modelHeaderUseful(req *http.Request, cliName string) bool {
+	if req.Method == http.MethodGet || req.Method == http.MethodHead {
+		return false
+	}
+	if cliName == "claude" {
+		p := req.URL.Path
+		for _, hook := range []string{"/api/v1/sessions/hook", "/api/v1/sessions/outstanding", "/api/v1/sessions/bundle"} {
+			if strings.HasPrefix(p, hook) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // sessionIn is the session a command run in dir belongs to: the one that

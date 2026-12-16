@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -459,5 +460,27 @@ func TestClaudeHooksRecordModelFromTranscriptOnStop(t *testing.T) {
 	}
 	if !sawEff {
 		t.Fatalf("session_observed missing effort=high: %+v", obs)
+	}
+}
+
+// TestModelHeaderUsefulSkipsTranscriptReads: the transcript is only read for
+// calls the server can use a model header on (WP-2335 review): not reads, and
+// for Claude not hook calls.
+func TestModelHeaderUsefulSkipsTranscriptReads(t *testing.T) {
+	for _, tc := range []struct {
+		method, path, cli string
+		want              bool
+	}{
+		{"GET", "/api/v1/tasks", "claude", false},
+		{"HEAD", "/api/v1/tasks", "claude", false},
+		{"POST", "/api/v1/audits/1/findings", "claude", true},
+		{"POST", "/api/v1/sessions/hook", "claude", false},
+		{"POST", "/api/v1/sessions/outstanding", "claude", false},
+		{"GET", "/api/v1/tasks", "codex", false},
+	} {
+		req, _ := http.NewRequest(tc.method, "http://x"+tc.path, nil)
+		if got := modelHeaderUseful(req, tc.cli); got != tc.want {
+			t.Errorf("%s %s (%s) = %v, want %v", tc.method, tc.path, tc.cli, got, tc.want)
+		}
 	}
 }
