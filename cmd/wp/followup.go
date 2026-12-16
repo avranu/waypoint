@@ -116,8 +116,9 @@ func (c *cli) followupSession(pos []string) (int64, error) {
 //     CODEX_THREAD_ID, GEMINI_SESSION_ID) — checked before cwd state so a
 //     sibling/subagent Claude session in the same worktree never shadows this
 //     process's own harness session
-//  4. c.state.sessionIn(cwd) (Claude Code and harnesses without an env ID)
-//  5. deterministic cwd-derived harness session ID (when agentHeader != "")
+//  4. CLAUDE_CODE_SESSION_ID when the harness is Claude Code (WP-2335)
+//  5. c.state.sessionIn(cwd) (Claude Code and harnesses without an env ID)
+//  6. deterministic cwd-derived harness session ID (when agentHeader != "")
 func (c *cli) resolveSession(cwd string, requireAgent bool) (id, hcli string) {
 	id = c.session
 	if id == "" {
@@ -130,6 +131,9 @@ func (c *cli) resolveSession(cwd string, requireAgent bool) (id, hcli string) {
 		if envID, envCLI := harness.DetectEnvSessionID(os.Getenv); envID != "" {
 			id, hcli = envID, envCLI
 		}
+	}
+	if id == "" && detectHarness(os.Getenv) == "claude" {
+		id = strings.TrimSpace(os.Getenv("CLAUDE_CODE_SESSION_ID"))
 	}
 	if id == "" && cwd != "" {
 		c.stateMu.Lock()

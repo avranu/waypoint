@@ -28,6 +28,7 @@ const (
 	slotWaitsMaxSize = 512 << 10
 	slotWaitsKeep    = 2000
 	slotClassRuns    = 5
+	slotClassMinRuns = 3
 	slotClassShort   = "short"
 	slotClassLong    = "long"
 )
@@ -70,6 +71,7 @@ type queueRec struct {
 	WD        string `json:"wd,omitempty"`
 	Cmd       string `json:"cmd,omitempty"`
 	Class     string `json:"class,omitempty"`
+	Repo      string `json:"repo,omitempty"`
 	BehindOwn bool   `json:"behind_own,omitempty"`
 	Session   string `json:"session,omitempty"`
 	Order     []int  `json:"order,omitempty"`  // slots this waiter may take (empty while behind_own or from legacy wp)
@@ -115,7 +117,9 @@ func (h *queuedHold) release() {
 		h.full.Exit = h.exit
 	}
 	appendWaitRecFull(h.dir, h.rec, h.full)
-	_ = h.tree.Close()
+	if h.tree != nil {
+		_ = h.tree.Close()
+	}
 }
 
 // slotGit runs git in the current folder and returns its trimmed output ("" on failure).
@@ -291,38 +295,68 @@ func classifyRunStats(recs []waitRec, name, repo, cmd string) (class string, med
 	want := slotHistoryKey(cmd)
 	var secs []int64
 	for i := len(recs) - 1; i >= 0 && len(secs) < slotClassRuns; i-- {
-		if r := recs[i]; !r.GaveUp && r.Name == name && r.Repo == repo && slotHistoryKey(r.Cmd) == want {
+		if r := recs[i]; !r.GaveUp && !r.Failed && r.Name == name && r.Repo == repo && slotHistoryKey(r.Cmd) == want {
 			secs = append(secs, r.Secs)
 		}
 	}
 	class, median = slotClassOf(secs, slotLongRun)
+	if slotIsScopedCmd(cmd) {
+		class = slotClassShort
+	}
 	return class, median, len(secs)
 }
 
+// The tests-slot keys of wp's own diff-scoped checks: wp test go, and plain
+// wp test in a repository without a .waypoint/test (the built-in Go check,
+// which narrows to the changed packages itself). A repository's own
+// .waypoint/test runs under "wp test": wp can't tell whether the script
+// narrows, so it follows its history like any other command (WP-2414).
+const (
+	slotKeyTestGo      = "wp test go"
+	slotKeyTestBuiltin = "wp test (go check)"
+	slotKeyTestScript  = "wp test"
+)
+
+// slotIsScopedCmd reports whether cmd is a diff-scoped test command whose work
+// depends on the worktree's diff rather than a fixed suite, so repo-wide
+// history must not lock it into long (WP-2414): one wp narrowed itself (its
+// own checks above, or a run marked narrowedMark), not a command that merely
+// may narrow, such as a repository's .waypoint/test.
+func slotIsScopedCmd(cmd string) bool {
+	k := slotHistoryKey(cmd)
+	return k == slotKeyTestGo || k == slotKeyTestBuiltin || strings.HasSuffix(strings.TrimSpace(cmd), narrowedMark)
+}
+
 // slotClassFor is the class of a run. Inputs: the recorded runs (recs) of the
-// same name, repo and command key, as classifyRunStats reads them; and
-// run.whole, which planGoTest sets for a direct go test that, once the
-// narrowing is decided, runs a whole heavy package or ./... with no -run in a
-// repository with .waypoint/heavy-tests. That one is long on its first run,
-// whatever the history says (WP-1877). Everything else, a narrowed run, a
-// -run run and any command that isn't a direct go test included, follows
-// its history (WP-ADR150). median and runs are the history's either way.
+// same name, repo and command key, as classifyRunStats reads them (which keeps
+// diff-scoped commands recognized by slotIsScopedCmd short, WP-2414);
+// run.whole, which planGoTest sets for a direct go test that runs a whole
+// heavy package or ./... with no -run in a repository with
+// .waypoint/heavy-tests (long on its first run, whatever the history says,
+// WP-1877); and run.narrowed (a narrowed go test, which stays short).
+// Everything else follows its history (WP-ADR150). median and runs are the
+// history's either way.
 func slotClassFor(recs []waitRec, name, repo, cmd string, run slotRun) (class string, median float64, runs int) {
 	class, median, runs = classifyRunStats(recs, name, repo, cmd)
 	if run.whole {
 		class = slotClassLong
+	} else if run.narrowed {
+		class = slotClassShort
 	}
 	return class, median, runs
 }
 
 // slotClassOf is the class a run gets from the run times (secs) of its latest
-// runs: long when their median is threshold or more. With none it is short
-// and the median 0.
+// runs: long when at least slotClassMinRuns completed runs exist and their
+// median is threshold or more (WP-2414). With none it is short and the median 0.
 func slotClassOf(secs []int64, threshold time.Duration) (class string, median float64) {
 	if len(secs) == 0 {
 		return slotClassShort, 0
 	}
 	median = slotMedianSecs(secs)
+	if len(secs) < slotClassMinRuns {
+		return slotClassShort, median
+	}
 	if median >= threshold.Seconds() {
 		return slotClassLong, median
 	}
@@ -404,10 +438,10 @@ func trimWaits(p string, keep int) {
 	}
 }
 
-// acquireQueued takes a slot of NAME for the run of cmd. A long run first
-// takes its worktree's turn, so a worktree has one long run at a time; a
-// short run goes straight to the slots it may use. The wait shows in
-// NAME.PID.queue (WP-1604, WP-ADR150). A wait also says when the run is
+// acquireQueued takes a slot of NAME for the run of cmd. Each worktree runs at
+// most one long run and one short run at a time using independent treelocks, so
+// a worktree's short run still skips its own long run (WP-1604, WP-ADR150,
+// WP-2414). The wait shows in NAME.PID.queue. A wait also says when the run is
 // expected to finish if etaCmd is not "" (WP-1571).
 func (c *cli) acquireQueued(ctx context.Context, name string, n int, run slotRun, etaCmd string) (qh *queuedHold, err error) {
 	start := time.Now()
@@ -459,59 +493,60 @@ func (c *cli) acquireQueued(ctx context.Context, name string, n int, run slotRun
 		}
 	}()
 
-	long := class == slotClassLong
-	q := queueRec{Since: start.Unix(), SinceNS: start.UnixNano(), WD: slotField(wd), Cmd: cmdKey, Class: class, BehindOwn: long, Session: slotSession()}
+	q := queueRec{Since: start.Unix(), SinceNS: start.UnixNano(), WD: slotField(wd), Cmd: cmdKey, Class: class, Repo: slotField(repo), BehindOwn: true, Session: slotSession()}
 	var wf *slotWaiterFile
 	defer func() { wf.close() }()
 
-	var tf *os.File
-	if long {
-		sum := sha256.Sum256([]byte(tree))
-		tf, err = os.OpenFile(filepath.Join(dir, fmt.Sprintf("tree-%s.%s.treelock", hex.EncodeToString(sum[:])[:12], name)), os.O_RDWR|os.O_CREATE, 0o600) // #nosec G304 -- name is validated
-		if err != nil {
-			return nil, err
-		}
-		notified := false
-		treeStart = time.Now()
-		defer func() {
-			if treeEnd.IsZero() {
-				treeEnd = time.Now()
-			}
-		}()
-		for {
-			ok, lerr := slotTryLock(tf)
-			if lerr != nil {
-				_ = tf.Close()
-				return nil, lerr
-			}
-			if ok {
-				_ = tf.Truncate(0)
-				_, _ = tf.WriteAt([]byte(fmt.Sprintf("%d\t%d\t%s\t%s\n", os.Getpid(), time.Now().Unix(), slotField(wd), slotField(strings.Join(slotOSArgs[1:], " ")))), 0)
-				break
-			}
-			holder := slotHolderLine(tf)
-			if pid, _ := strconv.Atoi(holder[0]); pid > 0 && slotIsAncestor(pid) {
-				_ = tf.Close()
-				tf = nil
-				break
-			}
-			if wf == nil {
-				wf = slotOpenWaiter(dir, name, q)
-			}
-			if !notified && time.Since(start) > slotWaitNotice {
-				notified = true
-				c.ownRunNotice(holder)
-			}
-			select {
-			case <-ctx.Done():
-				_ = tf.Close()
-				return nil, ctx.Err()
-			case <-time.After(slotPoll):
-			}
-		}
-		treeEnd = time.Now()
-		q.BehindOwn = false
+	sum := sha256.Sum256([]byte(tree))
+	treeFile := fmt.Sprintf("tree-%s.%s.treelock", hex.EncodeToString(sum[:])[:12], name)
+	if class != slotClassLong {
+		treeFile = fmt.Sprintf("tree-%s.%s.short.treelock", hex.EncodeToString(sum[:])[:12], name)
 	}
+	var tf *os.File
+	tf, err = os.OpenFile(filepath.Join(dir, treeFile), os.O_RDWR|os.O_CREATE, 0o600) // #nosec G304 -- name is validated
+	if err != nil {
+		return nil, err
+	}
+	notified := false
+	treeStart = time.Now()
+	defer func() {
+		if treeEnd.IsZero() {
+			treeEnd = time.Now()
+		}
+	}()
+	for {
+		ok, lerr := slotTryLock(tf)
+		if lerr != nil {
+			_ = tf.Close()
+			return nil, lerr
+		}
+		if ok {
+			_ = tf.Truncate(0)
+			_, _ = tf.WriteAt([]byte(fmt.Sprintf("%d\t%d\t%s\t%s\n", os.Getpid(), time.Now().Unix(), slotField(wd), slotField(strings.Join(slotOSArgs[1:], " ")))), 0)
+			break
+		}
+		holder := slotHolderLine(tf)
+		if pid, _ := strconv.Atoi(holder[0]); pid > 0 && slotIsAncestor(pid) {
+			_ = tf.Close()
+			tf = nil
+			break
+		}
+		if wf == nil {
+			wf = slotOpenWaiter(dir, name, q)
+		}
+		if !notified && time.Since(start) > slotWaitNotice {
+			notified = true
+			c.ownRunNotice(holder, class)
+		}
+		select {
+		case <-ctx.Done():
+			_ = tf.Close()
+			return nil, ctx.Err()
+		case <-time.After(slotPoll):
+		}
+	}
+	treeEnd = time.Now()
+	q.BehindOwn = false
 
 	// A run held behind its worktree's long run came before that wait, so it
 	// queues from start (WP-1876).
@@ -578,8 +613,8 @@ func slotIsAncestor(pid int) bool {
 	return false
 }
 
-// ownRunNotice says which earlier long run of this worktree holds its turn.
-func (c *cli) ownRunNotice(h [4]string) {
+// ownRunNotice says which earlier run of this worktree holds its turn.
+func (c *cli) ownRunNotice(h [4]string, class string) {
 	if h[3] == "" {
 		return
 	}
@@ -587,7 +622,11 @@ func (c *cli) ownRunNotice(h [4]string) {
 	if ts, err := strconv.ParseInt(h[1], 10, 64); err == nil {
 		mins = int(time.Since(time.Unix(ts, 0)) / time.Minute)
 	}
-	_, _ = fmt.Fprintf(c.err, "wp slot: waiting for this worktree's own earlier long run to finish (pid %s, running %dm: wp %s); a worktree runs one long run at a time (WP-1604)\n", h[0], mins, h[3])
+	if class == slotClassLong {
+		_, _ = fmt.Fprintf(c.err, "wp slot: waiting for this worktree's own earlier long run to finish (pid %s, running %dm: wp %s); a worktree runs one long run at a time (WP-1604)\n", h[0], mins, h[3])
+		return
+	}
+	_, _ = fmt.Fprintf(c.err, "wp slot: waiting for this worktree's own earlier short run to finish (pid %s, running %dm: wp %s); a worktree runs one short run at a time (WP-2414)\n", h[0], mins, h[3])
 }
 
 // slotRepoLabel names a repo by its folder.

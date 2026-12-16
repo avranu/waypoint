@@ -294,24 +294,34 @@ func TestPostModelSwitchStoresFromAndRequestedModel(t *testing.T) {
 	}
 	x := sessionsFor(t, e, e.admin, AgentSessionQuery{})[0]
 	obs, err := e.s.SessionObserved(e.ctx, e.admin, x.ID)
-	if err != nil || len(obs) != 1 {
-		t.Fatalf("observed %d, %v", len(obs), err)
+	// The model switched from was never recorded, so it gets its own row first.
+	if err != nil || len(obs) != 2 || obs[0].Value != "sonnet" || obs[1].Value != "opus" {
+		t.Fatalf("observed %+v, %v; want sonnet then opus", obs, err)
 	}
 	var d map[string]string
-	if err := json.Unmarshal(obs[0].Detail, &d); err != nil {
+	if err := json.Unmarshal(obs[1].Detail, &d); err != nil {
 		t.Fatal(err)
 	}
 	if d["from_model"] != "sonnet" || d["requested_model"] == "" || len([]rune(d["requested_model"])) > 1001 {
 		t.Errorf("detail = %v", d)
 	}
 	if _, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{hook("box", "sw-1", "PostModelSwitch", func(ev *HookEvent) {
-		ev.Model = "haiku"
+		ev.Model, ev.FromModel = "haiku", "opus"
 	})}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := e.s.SessionHook(e.ctx, e.admin, []HookEvent{hook("box", "sw-1", "PostModelSwitch", func(ev *HookEvent) {
+		ev.Model = "sonnet"
+	})}); err != nil {
+		t.Fatal(err)
+	}
+	// opus was already recorded: the switch away from it adds no second row.
 	obs, _ = e.s.SessionObserved(e.ctx, e.admin, x.ID)
-	if string(obs[1].Detail) != "{}" {
-		t.Errorf("detail = %s, want {}", obs[1].Detail)
+	if len(obs) != 4 || obs[2].Value != "haiku" || obs[3].Value != "sonnet" {
+		t.Fatalf("observed %+v, want sonnet, opus, haiku, sonnet", obs)
+	}
+	if string(obs[3].Detail) != "{}" {
+		t.Errorf("detail = %s, want {}", obs[3].Detail)
 	}
 }
 

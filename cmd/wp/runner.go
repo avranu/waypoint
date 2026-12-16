@@ -1337,7 +1337,8 @@ func (p *runnerProc) refreshCLIsOnce(ctx context.Context) {
 	p.mu.Unlock()
 	next := keepKnownSignIn(prev, detectCLIsFn(ctx))
 	changed := !slices.EqualFunc(next, prev, func(a, b runnerCLI) bool {
-		return a.Name == b.Name && a.Version == b.Version && a.Detail == b.Detail && (a.SignedIn == nil) == (b.SignedIn == nil) && (a.SignedIn == nil || *a.SignedIn == *b.SignedIn)
+		return a.Name == b.Name && a.Version == b.Version && a.Detail == b.Detail && (a.SignedIn == nil) == (b.SignedIn == nil) && (a.SignedIn == nil || *a.SignedIn == *b.SignedIn) &&
+			a.excludeDynamic == b.excludeDynamic && a.excludeDynamicKnown == b.excludeDynamicKnown
 	})
 	if !changed {
 		return

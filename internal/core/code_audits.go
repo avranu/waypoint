@@ -1641,6 +1641,9 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		}
 	}
 	gwErr := anyString(j.Result["gateway_error"])
+	if m.CLI == GatewayCLI && gwErr == gatewayNoModelAtBar {
+		s.parkGatewayBar(ctx, a, jobID)
+	}
 	isRound := roundOfKey(a.requestKey) != 0
 	noBar := gwErr == gatewayNoModelAtBar && !isRound && sonnetMeetsBar(a.Weakest)
 	waiver := auditFamilyWaiver(a, noBar, m.CLI == GatewayCLI && gwErr != "" && gwErr != gatewayExcludedModel)
@@ -1869,6 +1872,22 @@ func (s *Service) localAuditFallbackAllowed(ctx context.Context, a *CodeAudit, r
 	n := len(a.chain)
 	if n == 0 || n >= auditMaxModels || a.chain[n-1].CLI != GatewayCLI || slices.Contains(a.chain, claudeSonnetAuditModel) {
 		return false
+	}
+	// Never silently append claude/sonnet onto a pre-PR review audit when Claude
+	// quota is nearing exhaustion or long-paused (WP-2393): let planReview route
+	// to another competent non-Claude model or defer with a follow-up task.
+	if a.Purpose == AuditReview && a.ownerID != 0 {
+		pid := s.resolveQuotaProjectID(ctx, a.projectID, 0, a.Repo)
+		if pid != 0 {
+			if dec, _, err := s.roundQuotaDecision(ctx, a.ownerID, pid); err == nil && dec.Low {
+				if allowed, aerr := s.repoAllowsLowQuotaReviewSkip(ctx, pid, a.Repo); aerr == nil && allowed {
+					return false
+				}
+			}
+		}
+		if g := s.claudeGateFor(ctx, &stepRow{userID: a.ownerID, projectID: pid}); g.paused() {
+			return false
+		}
 	}
 	if a.targetFamily != "" {
 		return false
@@ -4073,6 +4092,7 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 	if decidedAgent == "" && asAgent {
 		decidedAgent = actor.CreditAgent()
 	}
+	var refusedFindings int
 	err := s.write(ctx, actor, func(t *tx) error {
 		// Expand linked multi-model council findings bidirectionally BEFORE
 		// weighRejections and refuseMarkAfterCheck so the strongest finder in a
@@ -4127,6 +4147,7 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		if state == "rejected" && asAgent {
 			var err error
 			if records, err = weighRejections(ctx, t, actor, evidence, allRefs); err != nil {
+				refusedFindings = len(allRefs)
 				return err
 			}
 		}
@@ -4181,6 +4202,9 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		return nil
 	})
 	if err != nil {
+		if unknown := (*modelUnknownRefusal)(nil); errors.As(err, &unknown) {
+			s.log.InfoContext(ctx, "rejection refused: session's model unknown", "session", actor.Session, "agent", actor.Agent, "findings", refusedFindings)
+		}
 		return nil, err
 	}
 	var out []CodeAuditFinding

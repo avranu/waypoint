@@ -691,10 +691,12 @@ func (s *Service) openOnForge(ctx context.Context, f *Forge, repo, head, base st
 // unreviewedRelease says whether in opens a pull request whose pre-PR
 // adversarial review didn't run, which nothing arms on its own (WP-1908):
 // Waypoint's own release of a round that didn't complete, or a ship whose
-// newest pre-PR round a usage limit kept from running (quota_unreviewed,
-// WP-1380). Both paths of a usage limit open alike, unarmed; whether they
-// should arm instead is a person's call (WP-2325). why is for the agent's
-// own ship; Waypoint's release says its own in shipArm.
+// newest pre-PR round carries a legacy pre-WP-2393 quota_unreviewed marker
+// (WP-1380). Since WP-2393, quota-blocked pre-PR ships defer with a follow-up
+// task instead of opening an unreviewed PR, and shipOpen defers a legacy row
+// with no pull request open the same way; this reader stays for a legacy
+// row whose pull request was already open.
+// why is for the agent's own ship; Waypoint's release says its own in shipArm.
 func (s *Service) unreviewedRelease(ctx context.Context, in OpenPRInput, repo string) (unarmed bool, why string) {
 	if in.byWaypoint {
 		return in.Review == ShipSkip, ""
