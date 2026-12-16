@@ -758,6 +758,9 @@ func (s *Service) EnsureCLISessionWithContext(ctx context.Context, actor *Actor,
 // one may only lower it, and a session locked model_unknown stays unknown.
 // Only non-Claude sessions are ever locked (recordObserved), so a Claude
 // session that stopped without a model is still filled here (WP-2036, WP-2228).
+// A runner job's request says this only of the session its own CLI runs
+// (agent_sessions.runner_job): the header can name any session of its owner's,
+// and a job must not change what a person's live session is recorded as.
 func (s *Service) ObserveSessionHeaderModel(ctx context.Context, actor *Actor, sessionID int64, cliID, machine, model, effort string) {
 	if actor == nil || actor.User == nil || actor.User.ID == 0 || !actor.IsAgent() || sessionID == 0 {
 		return
@@ -783,6 +786,12 @@ func (s *Service) ObserveSessionHeaderModel(ctx context.Context, actor *Actor, s
 	s.sessCache.mu.Unlock()
 	if ok && e.id == sessionID && now.Before(e.until) && (model == "" || model == e.model || model == e.reqModel) && (effort == "" || effort == e.effort || effort == e.reqEffort) {
 		return
+	}
+	if actor.RunnerJob != 0 {
+		own, err := found(s.db.R.QueryRowContext(ctx, `SELECT 1 FROM agent_sessions WHERE id = ? AND user_id = ? AND runner_job = ?`, sessionID, actor.User.ID, actor.RunnerJob))
+		if err != nil || !own {
+			return
+		}
 	}
 	if model != "" {
 		// An ended session takes no first model, and that refusal isn't cached

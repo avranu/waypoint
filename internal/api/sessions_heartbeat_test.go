@@ -174,7 +174,7 @@ func TestSessionBranchHeadersAndHeartbeat(t *testing.T) {
 	// existing session STILL resolves actor.Session (e.g. GET /api/v1/sessions/current
 	// with no cli_id query param) without modifying last_seen_at/branch/repo.
 	staleSeen := time.Now().Add(-7 * time.Minute).UnixMilli()
-	if _, err := d.W.Exec(`UPDATE agent_sessions SET last_seen_at = ?, branch = 'feat/original', repo = 'acme/original' WHERE id = ?`, staleSeen, agySessID); err != nil {
+	if _, err := d.W.Exec(`UPDATE agent_sessions SET last_seen_at = ?, branch = 'feat/original', repo = 'acme/original', model = 'claude-opus-5-5' WHERE id = ?`, staleSeen, agySessID); err != nil {
 		t.Fatal(err)
 	}
 	runnerExistingSess := &reqClient{
@@ -187,8 +187,18 @@ func TestSessionBranchHeadersAndHeartbeat(t *testing.T) {
 			"X-Waypoint-Session-CLI": "antigravity",
 			"X-Waypoint-Branch":      "feat/should-not-overwrite",
 			"X-Waypoint-Repo":        "acme/should-not-overwrite",
+			"X-Waypoint-Model":       "claude-haiku-5-5",
+			"X-Waypoint-Effort":      "low",
 		},
 	}
+	observed := func() (model string, n int) {
+		t.Helper()
+		if err := d.R.QueryRow(`SELECT model, (SELECT count(*) FROM session_observed o WHERE o.session_id = s.id) FROM agent_sessions s WHERE id = ?`, agySessID).Scan(&model, &n); err != nil {
+			t.Fatal(err)
+		}
+		return model, n
+	}
+	_, observedBefore := observed()
 	var curSess core.AgentSession
 	if code := runnerExistingSess.json("GET", "/api/v1/sessions/current", nil, &curSess); code != http.StatusOK {
 		t.Fatalf("runner job GET /api/v1/sessions/current = %d, want 200", code)
@@ -206,6 +216,20 @@ func TestSessionBranchHeadersAndHeartbeat(t *testing.T) {
 	}
 	if gotSeen != staleSeen || gotBranch != "feat/original" || gotRepo != "acme/original" {
 		t.Fatalf("runner job mutated existing session: seen=%d (want %d) branch=%q repo=%q", gotSeen, staleSeen, gotBranch, gotRepo)
+	}
+	// Audit 4823.2: nor may it say which model or effort that session runs,
+	// except for the session its own CLI runs.
+	if model, n := observed(); model != "claude-opus-5-5" || n != observedBefore {
+		t.Fatalf("runner job recorded a model on another's session: model=%q observations=%d (want claude-opus-5-5, %d)", model, n, observedBefore)
+	}
+	if _, err := d.W.Exec(`UPDATE agent_sessions SET runner_job = ? WHERE id = ?`, work.Job.ID, agySessID); err != nil {
+		t.Fatal(err)
+	}
+	if code := runnerExistingSess.json("POST", "/api/v1/issues", map[string]any{"project": e.project.Key, "title": "From the job's own session"}, &runnerIssue2); code != 200 && code != 201 {
+		t.Fatalf("runner job create issue from its own session: %d", code)
+	}
+	if model, _ := observed(); model != "claude-haiku-5-5" {
+		t.Fatalf("runner job's own session model = %q, want claude-haiku-5-5", model)
 	}
 
 	// 7. Audit 4743.10: Poll endpoints (GET /api/v1/sessions/current and
