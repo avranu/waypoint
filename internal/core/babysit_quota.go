@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -272,9 +274,11 @@ func (s *Service) newClaudeQuotaCache(q queryer, ownerID int64) *claudeQuotaCach
 	return &claudeQuotaCache{s: s, q: q, ownerID: ownerID, byProj: map[int64]claudeQuotaRead{}}
 }
 
-// read is whether Claude quota holds such a job now. An error means it can't
-// be told, never that nothing holds it.
-func (c *claudeQuotaCache) read(ctx context.Context, kind, source, cli string, projectID int64) (bool, error) {
+// held is whether Claude quota holds such a job now. An error (logged here)
+// means it can't be told. Claiming then fails open: a fault that lasts mustn't
+// freeze the runners, and one that doesn't is read again at the next poll.
+// Expiry, which can't be undone, waits (sweepQueued).
+func (c *claudeQuotaCache) held(ctx context.Context, kind, source, cli string, projectID int64) (bool, error) {
 	if c.ownerID == 0 || !isAutomatedClaudeJob(kind, source, cli) {
 		return false, nil
 	}
@@ -287,13 +291,6 @@ func (c *claudeQuotaCache) read(ctx context.Context, kind, source, cli string, p
 		c.byProj[projectID] = r
 	}
 	return r.hold != nil, r.err
-}
-
-// held is read for claiming, which fails open: a fault that lasts mustn't
-// freeze the runners, and one that doesn't is read again at the next poll.
-func (c *claudeQuotaCache) held(ctx context.Context, kind, source, cli string, projectID int64) bool {
-	held, err := c.read(ctx, kind, source, cli, projectID)
-	return err == nil && held
 }
 
 // The errors of a queued job that expired while Claude quota held it
@@ -327,7 +324,7 @@ type sweptJob struct {
 // when this one can't, up to runnerHeldFor: no hold lasts longer.
 func (t *tx) sweepQueued(ctx context.Context, c *claudeQuotaCache, o sweptJob, now int64) (string, error) {
 	noted := o.quotaHeldAt
-	held, err := c.read(ctx, o.kind, o.source, o.cli, o.projectID)
+	held, err := c.held(ctx, o.kind, o.source, o.cli, o.projectID)
 	if err != nil && now-o.createdAt <= runnerHeldFor.Milliseconds() {
 		return "", nil
 	}
@@ -391,13 +388,16 @@ func (t *tx) heldJobWanted(ctx context.Context, o sweptJob) (bool, error) {
 // currently held by Claude quota inside queryer q (used inside claimRunnerJob's
 // write transaction so a newly arrived quota sample or guard hold cannot race
 // claimable).
-func (s *Service) jobQuotaHeldQ(ctx context.Context, q queryer, cache *claudeQuotaCache, jobID int64) bool {
+func (s *Service) jobQuotaHeldQ(ctx context.Context, q queryer, cache *claudeQuotaCache, jobID int64) (bool, error) {
 	var kind, source, cli string
 	var projectID int64
 	err := q.QueryRowContext(ctx, `SELECT kind, source, cli, coalesce(project_id, 0) FROM runner_jobs WHERE id = ? AND state = 'queued'`, jobID).
 		Scan(&kind, &source, &cli, &projectID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, err
 	}
 	return cache.held(ctx, kind, source, cli, projectID)
 }

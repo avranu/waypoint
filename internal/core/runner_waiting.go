@@ -488,7 +488,7 @@ func (s *Service) jobsAhead(ctx context.Context, j *RunnerJobInfo, online []*Run
 	qHold := s.newClaudeQuotaCache(s.db.R, j.OwnerID)
 	ahead := 0
 	for _, c := range cands {
-		if qHold.held(ctx, c.kind, c.source, c.cli, c.projectID) {
+		if held, err := qHold.held(ctx, c.kind, c.source, c.cli, c.projectID); err == nil && held {
 			continue
 		}
 		if c.isAudit && deferrals.defers(ctx, c.id) {

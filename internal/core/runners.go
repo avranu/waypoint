@@ -1078,7 +1078,7 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 			return nil, err
 		}
 		for _, c := range pageCands {
-			if qHold != nil && qHold.held(ctx, c.kind, c.source, c.cli, c.projectID) {
+			if held, err := qHold.held(ctx, c.kind, c.source, c.cli, c.projectID); err == nil && held {
 				continue
 			}
 			if c.isAudit && deferrals.defers(ctx, c.id) {
@@ -1154,7 +1154,7 @@ func (s *Service) frontRoundsWithQuota(ctx context.Context, r *Runner, lanes []s
 		if f.target.Valid && f.target.Int64 != r.ID {
 			continue
 		}
-		if qHold != nil && qHold.held(ctx, f.needs.kind, f.needs.source, f.needs.cli, f.projectID) {
+		if held, err := qHold.held(ctx, f.needs.kind, f.needs.source, f.needs.cli, f.projectID); err == nil && held {
 			continue
 		}
 		if _, ok := claimLane(r, f.needs, lanes); ok && runnerCanTake(r, f.needs) {
@@ -1216,7 +1216,7 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 			inTx := s.panelDeferralsQ(t)
 			inTxHold := s.newClaudeQuotaCache(t, r.Owner.ID)
 			for _, id := range ids {
-				if s.jobQuotaHeldQ(ctx, t, inTxHold, id) {
+				if held, err := s.jobQuotaHeldQ(ctx, t, inTxHold, id); err == nil && held {
 					deferred = true
 					s.log.InfoContext(ctx, "deferring automated Claude runner job for Claude quota", "job", id, "owner", r.Owner.ID)
 					continue

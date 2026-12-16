@@ -1136,6 +1136,28 @@ func TestQuotaReadFaultNeverExpiresAJob(t *testing.T) {
 	}
 }
 
+// TestClaimFailsOpenOnAQuotaReadFault: claiming, unlike expiry, takes a job
+// when Claude quota can't be read, so a fault that lasts doesn't freeze the
+// runners; a hold that can be read keeps it (WP-2460, audit 4752.1).
+func TestClaimFailsOpenOnAQuotaReadFault(t *testing.T) {
+	t.Parallel()
+	t0 := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	se, _, jobID := heldAudit(t, t0, t0.Add(24*time.Hour))
+	rs, err := se.s.ownerRunners(se.ctx, se.admin.User.ID)
+	if err != nil || len(rs) != 1 {
+		t.Fatalf("runners = %v, %v", rs, err)
+	}
+	if c, err := se.s.claimRunnerJob(se.ctx, se.admin, rs[0], nil); err != nil || c != nil {
+		t.Fatalf("claim = %+v, %v; want none while quota holds the job", c, err)
+	}
+	if _, err := se.s.db.W.Exec(`ALTER TABLE quota_guard_state RENAME TO quota_guard_state_away`); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := se.s.claimRunnerJob(se.ctx, se.admin, rs[0], nil); err != nil || c == nil || c.ID != jobID {
+		t.Fatalf("claim = %+v, %v; want job %d while quota can't be read", c, err, jobID)
+	}
+}
+
 // TestHeldRoundExpiryRestsTheBabysit: a round whose job expired under a Claude
 // quota hold is taken back, not counted and not a runner fault: no backoff and
 // no notice to the admins. The babysit rests for quota, nothing queued, and
