@@ -98,6 +98,8 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		b.limits = map[string]cliLimit{}
 	}
 	b.limits[jobCLI] = cliLimit{Until: until.UnixMilli(), At: s.nowMS(), Tries: tries}
+	// The fault wait holds rounds on every CLI (roundRunnerWait), so this one
+	// only ran because it was over; that it ran ends the faults in a row.
 	b.faultUntil, b.JobID = 0, 0
 	rounds, _ := json.Marshal(b.Rounds)
 	st, _ := json.Marshal(b.streaks)

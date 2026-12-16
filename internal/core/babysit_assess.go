@@ -196,6 +196,64 @@ func raiseForLedger(b *Babysit, plan roundPlan, round *BabysitRound) roundPlan {
 	return plan
 }
 
+// heldLook is a round raiseWhileHeld found its ledger leaves where it was
+// planned: what the round was for, and when.
+type heldLook struct {
+	work string
+	at   time.Time
+}
+
+// heldLookFor is how long a heldLook holds. Classifying reads files from the
+// forge and the sweep runs every minute, while a usage limit can last days.
+const heldLookFor = 15 * time.Minute
+
+// raiseWhileHeld is raiseForLedger for a round its planned CLI can't take now
+// (a usage limit, no runner ready), before anything waits on that CLI or picks
+// an owner by it: the ledger may send the round to the assessor, which runs on
+// another CLI, or park it, and neither has that CLI to wait for. A round that
+// can go now, or that a fault holds on every CLI, is left to dispatchRound.
+func (s *Service) raiseWhileHeld(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan roundPlan) roundPlan {
+	// Only the fix of a strong or an assessor round coming back changes the
+	// CLI or parks (raiseForLedger).
+	if plan.rung == rungPark || !slices.ContainsFunc(b.Rounds, func(r BabysitRound) bool {
+		return r.Pushed && (r.Assessor || roundIsStrong(r) && plan.rung < rungAssessor)
+	}) || s.faultWait(ctx, b) != "" {
+		return plan
+	}
+	cli := roundCLI(plan.rung)
+	runners, err := s.ownerRunners(ctx, b.ownerID)
+	if err != nil {
+		s.log.WarnContext(ctx, "read runners to classify a held round", "pr", pr.ID, "owner", b.ownerID, "err", err)
+		return plan
+	}
+	if slices.ContainsFunc(runners, cliReady(cli)) && s.limitWait(ctx, b, cli) == "" {
+		return plan
+	}
+	work := fmt.Sprintf("%d %d %d %s %t %q %q %q", b.ID, round.N, plan.rung, pr.HeadSHA, round.Conflict, round.Checks, round.Comments, round.Findings)
+	if v, ok := s.heldLooked.Load(pr.ID); ok {
+		if l := v.(heldLook); l.work == work && s.now().Sub(l.at) < heldLookFor {
+			return plan
+		}
+	}
+	var packet *PRTodo
+	if plan.rung == rungAssessor {
+		packet, err = s.assessorPacket(ctx, pr)
+	} else {
+		packet, err = s.workPacket(ctx, SystemActor(), pr, false)
+	}
+	if err != nil {
+		s.log.WarnContext(ctx, "read the work packet to classify a held round", "pr", pr.ID, "err", err)
+		return plan
+	}
+	s.classifyLiveRound(ctx, b, pr, packet, round)
+	raised := raiseForLedger(b, plan, round)
+	if raised.rung == rungPark || roundCLI(raised.rung) != cli {
+		return raised
+	}
+	s.heldLooked.Store(pr.ID, heldLook{work: work, at: s.now()})
+	return plan
+}
+
 // answeredSince: a person answered on or after round n.
 func answeredSince(b *Babysit, n int) bool {
 	return slices.ContainsFunc(b.Rounds, func(r BabysitRound) bool { return r.N >= n && r.Reply != "" })

@@ -2175,9 +2175,10 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 			plan = roundPlan{rung: rungAssessor, why: fmt.Sprintf("recovering assessor round %d onto Antigravity", recoveredFromRound)}
 		}
 	}
+	round := BabysitRound{N: b.Round + 1, SHA: pr.HeadSHA, At: s.now(), Checks: failed, Conflict: conflict, Comments: comments, Findings: findings, ChurnHold: churnHold}
+	plan = s.raiseWhileHeld(ctx, b, pr, &round, plan)
 	if plan.rung == rungAssessor {
-		probe := BabysitRound{Checks: failed, Conflict: conflict, Comments: comments, Findings: findings, ChurnHold: churnHold}
-		if why := assessorBlockedFor(b, pr.HeadSHA, &probe, churn); why != "" {
+		if why := assessorBlockedFor(b, pr.HeadSHA, &round, churn); why != "" {
 			plan = roundPlan{rung: rungPark, why: why}
 		}
 	}
@@ -2186,7 +2187,6 @@ func (s *Service) babysitRoundWithChurn(ctx context.Context, b *Babysit, pr *Pul
 		return
 	}
 	s.recordShip(ctx, b, pr)
-	round := BabysitRound{N: b.Round + 1, SHA: pr.HeadSHA, At: s.now(), Checks: failed, Conflict: conflict, Comments: comments, Findings: findings, ChurnHold: churnHold}
 	if b.early != nil {
 		round.Early, round.Running = true, b.early.running
 	}

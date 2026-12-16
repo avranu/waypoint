@@ -636,3 +636,159 @@ func TestBabysitAssessorEarlyAndLedgerHandoverCLI(t *testing.T) {
 		t.Fatalf("early gate return on assessor plan: cli=%q, want %q", d2.cli, assessorCLI)
 	}
 }
+
+// strongFixBack brings a babysit to a new head where the check its strong
+// round 2 pushed a fix for fails again, so the ladder plans a base round and
+// the ledger raises it to the assessor. held runs before Waypoint reads that
+// head's checks.
+func strongFixBack(t *testing.T, be *bsEnv, held func(b *Babysit)) *Babysit {
+	t.Helper()
+	be.runnerOnline()
+	be.start(be.open())
+	be.sg.sm.Lock()
+	be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
+	be.sg.sm.Unlock()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET max_repeats = 5 WHERE id = ?`, be.babysit().ID); err != nil {
+		t.Fatal(err)
+	}
+	be.ci("7777777aaaa", CheckFailed)
+	be.finish(be.jobs()[0], true)
+	be.push("8888888bbbb")
+	be.sg.setChecks("8888888bbbb", CommitCheck{Name: "ci / test", State: CheckFailed})
+	be.poll()
+	b := be.babysit()
+	if len(b.Rounds) != 2 || !b.Rounds[1].Strong || b.JobID == 0 {
+		t.Fatalf("no strong round 2: %+v", b.Rounds)
+	}
+	be.finish(b.JobID, true)
+	be.push("9999999cccc")
+	be.runnerOnline() // its heartbeat, at the clock the rounds moved on
+	held(be.babysit())
+	be.sg.setChecks("9999999cccc", CommitCheck{Name: "ci / test", State: CheckFailed})
+	be.poll()
+	return be.babysit()
+}
+
+// A round the ledger sends to the assessor doesn't wait for Claude Code
+// first, whatever keeps Claude Code from it: its usage limit, a runner signed
+// out of it, or an owner with no runner, whose replacement is then picked for
+// Antigravity (4800.1).
+func TestBabysitLedgerAssessorDoesNotWaitForClaude(t *testing.T) {
+	yes, no := true, false
+	for name, held := range map[string]func(t *testing.T, be *bsEnv, b *Babysit) (owner int64){
+		"claude limited": func(t *testing.T, be *bsEnv, b *Babysit) int64 {
+			if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET cli_limits = json_object('claude', json_object('until', ?, 'at', ?)) WHERE id = ?`,
+				be.clockNow().Add(72*time.Hour).UnixMilli(), be.clockNow().UnixMilli(), b.ID); err != nil {
+				t.Fatal(err)
+			}
+			return be.admin.User.ID
+		},
+		"claude signed out": func(_ *testing.T, be *bsEnv, _ *Babysit) int64 {
+			be.runner(be.admin, "laptop", func(r *RunnerRegistration) {
+				r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &no}, {Name: "antigravity", Version: "1.0", SignedIn: &yes}}
+			})
+			return be.admin.User.ID
+		},
+		"owner without runners": func(t *testing.T, be *bsEnv, b *Babysit) int64 {
+			gone, claudeOnly, agy := be.user("gone", false), be.user("claude-only", false), be.user("agy-owner", false)
+			if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM runners`); err != nil {
+				t.Fatal(err)
+			}
+			for _, u := range []*Actor{claudeOnly, agy} {
+				if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, u.User.Username, "owner"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			be.runner(claudeOnly, "box-c", func(r *RunnerRegistration) {
+				r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+			})
+			be.runner(agy, "box-a", func(r *RunnerRegistration) {
+				r.CLIs = []RunnerCLI{{Name: "antigravity", Version: "1.0", SignedIn: &yes}}
+			})
+			if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET owner_id = ? WHERE id = ?`, gone.User.ID, b.ID); err != nil {
+				t.Fatal(err)
+			}
+			return agy.User.ID
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			be := newBabysitEnv(t)
+			var owner int64
+			b := strongFixBack(t, be, func(b *Babysit) { owner = held(t, be, b) })
+			if b.State != BabysitWorking || len(b.Rounds) != 3 || !b.Rounds[2].Assessor || b.ownerID != owner {
+				t.Fatalf("state %s wait %q owner %d (want %d) rounds %+v", b.State, b.Wait, b.ownerID, owner, b.Rounds)
+			}
+			if in := be.jobInput(b.JobID); in.CLI != assessorCLI || in.Model != assessorModel {
+				t.Errorf("job = %s %s, want the assessor's", in.CLI, in.Model)
+			}
+		})
+	}
+}
+
+// raiseWhileHeld reads the ledger of a held round only: it parks one whose
+// ledger says the assessor's fix didn't hold even while Antigravity is
+// limited, leaves a round that can go now or that a fault holds to the
+// dispatch, and doesn't classify the same held work again each sweep (4800.1).
+func TestRaiseWhileHeld(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+	be.push("9999999cccc")
+	be.sg.setChecks("9999999cccc", CommitCheck{Name: "ci / test", State: CheckFailed})
+	be.sg.sm.Lock()
+	be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\nFAIL\tapp\n"
+	be.sg.sm.Unlock()
+	be.poll()
+	be.start(pr)
+	pr = be.pr(pr.Number)
+	try := func(planned rung, fixer BabysitRound, limited string) (rung, bool) {
+		t.Helper()
+		fixer.N, fixer.SHA, fixer.PushSHA = 1, "8888888bbbb", "9999999cccc"
+		b := be.babysit()
+		b.Round, b.RoundSHA, b.JobID, b.Rounds = 1, fixer.SHA, 0, []BabysitRound{fixer}
+		b.limits = map[string]cliLimit{limited: {Until: be.clockNow().Add(72 * time.Hour).UnixMilli()}}
+		round := BabysitRound{N: 2, SHA: pr.HeadSHA, At: be.clockNow(), Checks: []string{"ci / test"}}
+		return be.s.raiseWhileHeld(be.ctx, b, pr, &round, roundPlan{rung: planned}).rung, round.Ledger != nil
+	}
+	check := []string{"ci / test"}
+	strong := BabysitRound{Pushed: true, Strong: true, Checks: check}
+	assessor := BabysitRound{Pushed: true, Assessor: true, Checks: check}
+	for _, c := range []struct {
+		name    string
+		planned rung
+		fixer   BabysitRound
+		limited string
+		want    rung
+		read    bool
+	}{
+		{"strong fix back, claude limited", rungBase, strong, claudeCLI, rungAssessor, true},
+		{"strong fix back, claude free", rungBase, strong, assessorCLI, rungBase, false},
+		{"assessor fix back, claude limited", rungBase, assessor, claudeCLI, rungPark, true},
+		{"assessor fix back, antigravity limited", rungAssessor, assessor, assessorCLI, rungPark, true},
+		{"base fix back, claude limited", rungBase, BabysitRound{Pushed: true, Checks: check}, claudeCLI, rungBase, false},
+	} {
+		if got, read := try(c.planned, c.fixer, c.limited); got != c.want || read != c.read {
+			t.Errorf("%s: rung %v, ledger read %v; want %v, %v", c.name, got, read, c.want, c.read)
+		}
+	}
+	// A strong round that fixed something else leaves the round on Claude
+	// Code; its ledger is read again only after heldLookFor.
+	other := BabysitRound{Pushed: true, Strong: true, Checks: []string{"ci / lint"}}
+	for i, want := range []bool{true, false, true} {
+		if i == 2 {
+			be.setClock(be.clockNow().Add(heldLookFor))
+			be.runnerOnline()
+		}
+		if got, read := try(rungBase, other, claudeCLI); got != rungBase || read != want {
+			t.Errorf("look %d: rung %v, ledger read %v, want %v", i+1, got, read, want)
+		}
+	}
+	// A fault holds every CLI's rounds.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET fault_until = ?, fault_tries = 1, fault_text = 'clone failed' WHERE id = ?`,
+		be.clockNow().Add(time.Hour).UnixMilli(), be.babysit().ID); err != nil {
+		t.Fatal(err)
+	}
+	if got, read := try(rungBase, strong, claudeCLI); got != rungBase || read {
+		t.Errorf("held by a fault: rung %v, ledger read %v", got, read)
+	}
+}
