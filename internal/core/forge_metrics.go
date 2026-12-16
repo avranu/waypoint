@@ -7,9 +7,10 @@ import (
 	"strings"
 	"time"
 
-	"git.jmann.me/claude/waypoint/internal/lazyre"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 var (
