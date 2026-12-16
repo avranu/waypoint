@@ -29,8 +29,8 @@ const (
 	periodicReviewRetryAfter  = time.Hour
 	periodicReviewMaxAttempts = 3
 
-	// periodicTriageTickBudget is how long one tick may spend waiting for free
-	// triage answers before it leaves the other due runs to the next tick.
+	// periodicTriageTickBudget is how long one tick may wait for free triage,
+	// all of its calls together; the runs it doesn't get to stay due.
 	periodicTriageTickBudget = 45 * time.Second
 )
 
@@ -606,14 +606,19 @@ func (s *Service) CancelPeriodicReviewRun(ctx context.Context, actor *Actor, run
 //  3. Polls verifying jobs and finalizes runs with coverage metrics and notifications.
 //  4. Queues due daily/weekly/monthly reviews (or records quiet runs when wake_only_on_change is enabled and clean).
 //  5. Dispatches queued runs: those just queued, and manual ones TriggerPeriodicReview left for the gateway.
+//  6. Asks a free model about the clean runs that want it (triage_on_quiet), then records each as quiet or wakes a reviewer.
 //
-// Runs already under way come first: 4 and 5 may wait on the LLM gateway.
+// Runs already under way come first, and triage last: 5 and 6 may wait on the
+// LLM gateway, and nothing else in the tick should wait for optional triage.
 func (s *Service) CheckPeriodicReviews(ctx context.Context) {
 	s.recoverStalePeriodicRuns(ctx)
 	s.pollRunningPeriodicReviews(ctx)
 	s.pollVerifyingPeriodicReviews(ctx)
-	s.triggerDuePeriodicReviews(ctx)
+	due := s.triggerDuePeriodicReviews(ctx)
 	s.dispatchQueuedPeriodicReviews(ctx)
+	if s.triageQuietReviews(ctx, due, periodicTriageTickBudget) {
+		s.dispatchQueuedPeriodicReviews(ctx)
+	}
 }
 
 func (s *Service) recoverStalePeriodicRuns(ctx context.Context) {
@@ -738,7 +743,22 @@ func (s *Service) dispatchQueuedPeriodicReviews(ctx context.Context) {
 	}
 }
 
-func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
+// dueReview is a scheduled run that is due but not stored yet.
+type dueReview struct {
+	project   *Project
+	ownerID   int64
+	cadence   string
+	periodKey string
+	attempt   int
+	startedMS int64
+	snap      periodicreview.Snapshot
+	delta     periodicreview.Delta
+}
+
+// triggerDuePeriodicReviews stores each due run as queued, or as quiet when
+// its snapshot is clean and nothing else is to look at it. It returns the clean
+// ones that want a free model's look first (triageQuietReviews), not stored.
+func (s *Service) triggerDuePeriodicReviews(ctx context.Context) (triage []dueReview) {
 	type cfgRow struct {
 		projectID int64
 		ownerID   int64
@@ -752,7 +772,7 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 		ORDER BY c.project_id`)
 	if err != nil {
 		s.log.WarnContext(ctx, "list periodic review configs", "err", err)
-		return
+		return nil
 	}
 	var list []cfgRow
 	for rows.Next() {
@@ -770,12 +790,11 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 
 	now := s.now()
 	nowMS := now.UnixMilli()
-	var triageSpent time.Duration
 	cadences := []string{periodicreview.CadenceDaily, periodicreview.CadenceWeekly, periodicreview.CadenceMonthly}
 
 	for _, r := range list {
 		if ctx.Err() != nil {
-			return
+			return triage
 		}
 		var rawCfg periodicreview.Config
 		if err := json.Unmarshal([]byte(r.raw), &rawCfg); err != nil {
@@ -835,96 +854,127 @@ func (s *Service) triggerDuePeriodicReviews(ctx context.Context) {
 			prev := s.latestPeriodicSnapshot(ctx, p.ID, cad, includeServerWide)
 			delta := periodicreview.ComputeDelta(prev, snap)
 
+			d := dueReview{
+				project: p, ownerID: ownerID, cadence: cad, periodKey: periodKey, attempt: attempt,
+				startedMS: nowMS, snap: snap, delta: delta,
+			}
 			// Deterministic-first quiet-run gate: when healthy (no anomalies, no
 			// significant delta, no collector errors), burn zero paid LLM quota.
-			// If triage_on_quiet is enabled, an optional free gateway model can
-			// inspect the snapshot for subtle out-of-scope anomalies before deciding
-			// whether to wake the heavier supervisor model.
-			status, model := periodicreview.StatusQueued, ""
-			rep, reportText := []byte("{}"), ""
-			var finishedAt any
-			if sched.WakeOnlyOnChange && !delta.HasSignificantChange && len(snap.Anomalies) == 0 && len(snap.Errors) == 0 {
-				quiet := periodicreview.ReviewReport{
-					Summary:       "Quiet run: no anomalies or significant deltas detected.",
-					OverallStatus: periodicreview.StatusQuiet,
-				}
-				escalate := false
-				if sched.TriageOnQuiet {
-					if triageSpent >= periodicTriageTickBudget {
-						continue // the gateway is slow: still due at the next tick
-					}
-					began := s.now()
-					tRes := s.runQuietTriage(ctx, p.Key, cad, snap, delta)
-					triageSpent += s.now().Sub(began)
-					// Kept with the snapshot whatever it decided, so how often triage
-					// runs and wakes a reviewer can be counted even when that review
-					// never finishes (4832.4).
-					snap.Triage = &periodicreview.CheckResult{
-						CheckID: "quiet_triage", Status: tRes.status, Summary: tRes.summary, Evidence: tRes.model,
-					}
-					model, escalate = tRes.model, tRes.escalate
-					if escalate {
-						model = "" // the reviewer's, once dispatched
-						snap.Anomalies = append(snap.Anomalies, periodicreview.Anomaly{
-							Code:     "cheap_triage_escalation",
-							Category: "operations",
-							Severity: "medium",
-							Summary:  excerpt(strings.TrimSpace(tRes.reason), 240),
-							Value:    strings.Join(tRes.signals, ","),
-						})
-					} else {
-						quiet.Summary = fmt.Sprintf("Quiet run: no anomalies or significant deltas detected (%s).", tRes.summary)
-						quiet.CheckResults = []periodicreview.CheckResult{*snap.Triage}
-					}
-				}
-				if !escalate {
-					status, reportText, finishedAt = periodicreview.StatusQuiet, quiet.Summary, nowMS
-					if rep, err = json.Marshal(quiet); err != nil {
-						s.log.WarnContext(ctx, "marshal quiet periodic review report", "project", p.Key, "err", err)
-						continue
-					}
-				}
-			}
-
-			snapBytes, err := json.Marshal(snap)
-			if err != nil {
-				s.log.WarnContext(ctx, "marshal periodic review snapshot", "project", p.Key, "err", err)
-				continue
-			}
-			deltaBytes, err := json.Marshal(delta)
-			if err != nil {
-				s.log.WarnContext(ctx, "marshal periodic review delta", "project", p.Key, "err", err)
-				continue
-			}
-
-			var runOwner any
-			if ownerID > 0 {
-				runOwner = ownerID
-			}
-			// A queued run is dispatched by dispatchQueuedPeriodicReviews, in this same tick.
-			if err := s.write(ctx, SystemActor(), func(t *tx) error {
-				res, execErr := t.ExecContext(ctx, `
-					INSERT INTO periodic_review_runs(
-						project_id, owner_user_id, cadence, period_key, attempt, trigger_kind, status, model,
-						server_wide, snapshot_json, deltas_json, report_json, report_text,
-						started_at, finished_at
-					) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-					ON CONFLICT(project_id, cadence, period_key, attempt) DO NOTHING`,
-					p.ID, runOwner, cad, periodKey, attempt, periodicreview.TriggerScheduled, status, model,
-					boolInt(snap.ServerWide), string(snapBytes), string(deltaBytes), string(rep), reportText,
-					nowMS, finishedAt,
-				)
-				if execErr != nil {
-					return execErr
-				}
-				if n, _ := res.RowsAffected(); n > 0 {
-					t.emit(&Event{Kind: EvPeriodicReview, ProjectID: p.ID, Field: "run", New: status})
-				}
-				return nil
-			}); err != nil {
-				s.log.WarnContext(ctx, "insert scheduled periodic review run", "project", p.Key, "cadence", cad, "err", err)
+			clean := sched.WakeOnlyOnChange && !delta.HasSignificantChange && len(snap.Anomalies) == 0 && len(snap.Errors) == 0
+			switch {
+			case !clean:
+				s.storeScheduledReview(ctx, d, nil, "")
+			case sched.TriageOnQuiet:
+				triage = append(triage, d)
+			default:
+				s.storeScheduledReview(ctx, d, &periodicreview.ReviewReport{
+					Summary: "Quiet run: no anomalies or significant deltas detected.",
+				}, "")
 			}
 		}
+	}
+	return triage
+}
+
+// triageQuietReviews asks a free model about each clean run in due, for subtle
+// anomalies the checks don't cover, and stores it as quiet or, when the model
+// escalates, as queued; it reports whether it queued any. All the calls share
+// one deadline, budget from now. A run it has no time for, or whose call that
+// deadline cut short, isn't stored, so it is due again at the next tick. The
+// first call had the whole budget, so it is stored whatever came of it: a stuck
+// gateway still settles one run a tick.
+func (s *Service) triageQuietReviews(ctx context.Context, due []dueReview, budget time.Duration) (queued bool) {
+	tctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	for i, d := range due {
+		tRes := quietTriageResult{}
+		if i == 0 || tctx.Err() == nil {
+			tRes = s.runQuietTriage(tctx, d.project.Key, d.cadence, d.snap, d.delta)
+		}
+		if ctx.Err() != nil {
+			return queued // shutting down: nothing was decided
+		}
+		if i > 0 && !tRes.answered && tctx.Err() != nil {
+			s.log.InfoContext(ctx, "free triage ran out of time; the other due periodic reviews wait for the next tick", "left", len(due)-i)
+			return queued
+		}
+		// Kept with the snapshot whatever it decided, so how often triage
+		// runs and wakes a reviewer can be counted even when that review
+		// never finishes (4832.4).
+		d.snap.Triage = &periodicreview.CheckResult{
+			CheckID: "quiet_triage", Status: tRes.status, Summary: tRes.summary, Evidence: tRes.model,
+		}
+		if tRes.escalate {
+			d.snap.Anomalies = append(d.snap.Anomalies, periodicreview.Anomaly{
+				Code:     "cheap_triage_escalation",
+				Category: "operations",
+				Severity: "medium",
+				Summary:  excerpt(strings.TrimSpace(tRes.reason), 240),
+				Value:    strings.Join(tRes.signals, ","),
+			})
+			s.storeScheduledReview(ctx, d, nil, "")
+			queued = true
+			continue
+		}
+		s.storeScheduledReview(ctx, d, &periodicreview.ReviewReport{
+			Summary:      fmt.Sprintf("Quiet run: no anomalies or significant deltas detected (%s).", tRes.summary),
+			CheckResults: []periodicreview.CheckResult{*d.snap.Triage},
+		}, tRes.model)
+	}
+	return queued
+}
+
+// storeScheduledReview inserts the due run d: finished and quiet with the
+// report quiet, made by model, or, when quiet is nil, queued for
+// dispatchQueuedPeriodicReviews.
+func (s *Service) storeScheduledReview(ctx context.Context, d dueReview, quiet *periodicreview.ReviewReport, model string) {
+	p, cad := d.project, d.cadence
+	status, rep, reportText := periodicreview.StatusQueued, []byte("{}"), ""
+	var finishedAt any
+	var err error
+	if quiet != nil {
+		quiet.OverallStatus = periodicreview.StatusQuiet
+		status, reportText, finishedAt = periodicreview.StatusQuiet, quiet.Summary, d.startedMS
+		if rep, err = json.Marshal(quiet); err != nil {
+			s.log.WarnContext(ctx, "marshal quiet periodic review report", "project", p.Key, "err", err)
+			return
+		}
+	}
+	snapBytes, err := json.Marshal(d.snap)
+	if err != nil {
+		s.log.WarnContext(ctx, "marshal periodic review snapshot", "project", p.Key, "err", err)
+		return
+	}
+	deltaBytes, err := json.Marshal(d.delta)
+	if err != nil {
+		s.log.WarnContext(ctx, "marshal periodic review delta", "project", p.Key, "err", err)
+		return
+	}
+	var runOwner any
+	if d.ownerID > 0 {
+		runOwner = d.ownerID
+	}
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		res, execErr := t.ExecContext(ctx, `
+			INSERT INTO periodic_review_runs(
+				project_id, owner_user_id, cadence, period_key, attempt, trigger_kind, status, model,
+				server_wide, snapshot_json, deltas_json, report_json, report_text,
+				started_at, finished_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(project_id, cadence, period_key, attempt) DO NOTHING`,
+			p.ID, runOwner, cad, d.periodKey, d.attempt, periodicreview.TriggerScheduled, status, model,
+			boolInt(d.snap.ServerWide), string(snapBytes), string(deltaBytes), string(rep), reportText,
+			d.startedMS, finishedAt,
+		)
+		if execErr != nil {
+			return execErr
+		}
+		if n, _ := res.RowsAffected(); n > 0 {
+			t.emit(&Event{Kind: EvPeriodicReview, ProjectID: p.ID, Field: "run", New: status})
+		}
+		return nil
+	}); err != nil {
+		s.log.WarnContext(ctx, "insert scheduled periodic review run", "project", p.Key, "cadence", cad, "err", err)
 	}
 }
 
@@ -1574,33 +1624,50 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 	return issues, requests
 }
 
-// checkAutoFixes adds a finding to rep when the reviewer reports having acted
-// though the run's settings gave it no leave to: the prompt alone can't stop
-// it, so owners are told.
+// checkAutoFixes adds a finding to rep when the reviewer reports a fix of its
+// own though the run's settings gave it no leave to: the prompt alone can't
+// stop it, so owners are told. Only the schema's "fixed" says that something
+// changed; "failed" and "skipped" say that nothing did, and the report lists
+// them anyway. Any other outcome isn't interpreted: a low finding quotes it.
 func checkAutoFixes(rec *periodicRunRecord, cfg periodicreview.Config, rep *periodicreview.ReviewReport) {
 	if cfg.AutoFixSafe && !cfg.ServerWideReadOnly(rec.ServerWide) {
 		return
 	}
-	var acted []string
+	var changed, unclear []string
 	for _, fx := range rep.AutoFixes {
-		if !strings.EqualFold(strings.TrimSpace(fx.Outcome), "skipped") {
-			acted = append(acted, strings.TrimSpace(fx.Action+" "+fx.Target))
+		what := strings.TrimSpace(fx.Action + " " + fx.Target)
+		switch outcome := strings.TrimSpace(fx.Outcome); strings.ToLower(outcome) {
+		case "fixed":
+			changed = append(changed, what)
+		case "failed", "skipped":
+		default:
+			unclear = append(unclear, what+": "+cmp(outcome, "(no outcome)"))
 		}
 	}
-	if len(acted) == 0 {
-		return
+	if len(changed) > 0 {
+		rep.Findings = append(rep.Findings, periodicreview.Finding{
+			CheckID:            "auto_fix_policy",
+			Title:              "Reviewer made changes while auto-fixing was off",
+			Severity:           "high",
+			Confidence:         "high",
+			Recurrence:         "new",
+			Summary:            "The review's settings don't let this run fix things itself, but the reviewer reports that it did.",
+			Evidence:           strings.Join(changed, ", "),
+			RecommendedAction:  "Check these changes and undo any that aren't wanted.",
+			NeedsHumanDecision: true,
+		})
 	}
-	rep.Findings = append(rep.Findings, periodicreview.Finding{
-		CheckID:            "auto_fix_policy",
-		Title:              "Reviewer made changes while auto-fixing was off",
-		Severity:           "high",
-		Confidence:         "high",
-		Recurrence:         "new",
-		Summary:            "The review's settings don't let this run fix things itself, but the reviewer reports that it did.",
-		Evidence:           strings.Join(acted, ", "),
-		RecommendedAction:  "Check these changes and undo any that aren't wanted.",
-		NeedsHumanDecision: true,
-	})
+	if len(unclear) > 0 {
+		rep.Findings = append(rep.Findings, periodicreview.Finding{
+			CheckID:    "auto_fix_policy",
+			Title:      "Reviewer listed fixes without a clear outcome while auto-fixing was off",
+			Severity:   "low",
+			Confidence: "low",
+			Recurrence: "new",
+			Summary:    "The review's settings don't let this run fix things itself. The reviewer listed these with an outcome other than fixed, failed or skipped, so Waypoint can't tell whether anything changed.",
+			Evidence:   strings.Join(unclear, ", "),
+		})
+	}
 }
 
 // periodicReviewer is who wrote what a review run's agent filed: the account
@@ -2331,11 +2398,12 @@ func (s *Service) pinnedPeriodicRunOwner(ctx context.Context, rec *periodicRunRe
 }
 
 type quietTriageResult struct {
+	answered bool // a model gave a verdict
 	escalate bool
 	reason   string
 	signals  []string
 	model    string
-	status   string // "ok" or "skipped"
+	status   string // "ok", "finding" or "skipped"
 	summary  string
 }
 
@@ -2345,7 +2413,8 @@ type quietTriageResult struct {
 // route with surplus paid="never" routing, and for direct providers accepts
 // only verifiably free models (never trusting ai_tasks' primary Paid=false
 // default). Errors or unavailable free models stay quiet and are recorded on
-// the quiet run for observability.
+// the quiet run for observability. It waits until ctx ends: the caller sets the
+// deadline.
 func (s *Service) runQuietTriage(ctx context.Context, projectKey, cadence string, snap periodicreview.Snapshot, delta periodicreview.Delta) quietTriageResult {
 	if s.LLM == nil {
 		return quietTriageResult{status: "skipped", summary: "free triage skipped: no LLM gateway configured"}
@@ -2356,10 +2425,9 @@ func (s *Service) runQuietTriage(ctx context.Context, projectKey, cadence string
 		return quietTriageResult{status: "skipped", summary: "free triage skipped: no verifiably free model configured"}
 	}
 	loadPeriodicReviewSchemas()
-	tctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
+	tctx := ctx
 	if useSurplus {
-		tctx = withGatewayRouting(tctx, surplusRouting("wp-triage-"+projectKey))
+		tctx = withGatewayRouting(ctx, surplusRouting("wp-triage-"+projectKey))
 	}
 
 	var dec periodicreview.TriageDecision
@@ -2376,6 +2444,7 @@ func (s *Service) runQuietTriage(ctx context.Context, projectKey, cadence string
 	}
 	if dec.Escalate && strings.TrimSpace(dec.Reason) != "" {
 		return quietTriageResult{
+			answered: true,
 			escalate: true,
 			reason:   strings.TrimSpace(dec.Reason),
 			signals:  dec.Signals,
@@ -2389,9 +2458,10 @@ func (s *Service) runQuietTriage(ctx context.Context, projectKey, cadence string
 		note = "no out-of-scope anomalies"
 	}
 	return quietTriageResult{
-		model:   modelName,
-		status:  "ok",
-		summary: fmt.Sprintf("free triage (%s): clean — %s", cmp(modelName, "free"), excerpt(note, 120)),
+		answered: true,
+		model:    modelName,
+		status:   "ok",
+		summary:  fmt.Sprintf("free triage (%s): clean — %s", cmp(modelName, "free"), excerpt(note, 120)),
 	}
 }
 

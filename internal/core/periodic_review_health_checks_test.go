@@ -786,6 +786,15 @@ func TestPeriodicReviewPromptAutoFixAndReadOnlySections(t *testing.T) {
 	if !strings.Contains(pSW, "read-only Waypoint token") {
 		t.Errorf("expected structural read-only token notice when ServerWide=true and AllowServerWideAutoFile=false")
 	}
+
+	// A run that checkAutoFixes holds to "no fixes" is told so.
+	const off = "leave `auto_fixes` empty"
+	cfg.AutoFixSafe = false
+	pOff := periodicreview.BuildReviewPrompt("WP", "Waypoint", periodicreview.CadenceDaily, cfg, snap, periodicreview.Delta{})
+	if !strings.Contains(pOff, off) || !strings.Contains(pSW, off) || strings.Contains(pWrite, off) {
+		t.Errorf("want %q only where the run may not fix: off=%t server-wide=%t allowed=%t", off,
+			strings.Contains(pOff, off), strings.Contains(pSW, off), strings.Contains(pWrite, off))
+	}
 }
 
 // serverWideRun dispatches a scheduled daily run collected with server-wide
@@ -912,24 +921,35 @@ func TestPeriodicReviewServerWideRunIsWithheldEverywhere(t *testing.T) {
 	}
 }
 
-// slowTriageLLM answers like a stuck gateway: each call takes a minute of the
-// service's clock.
-type slowTriageLLM struct {
+// stuckTriageLLM answers its first call and then hangs, as a stuck gateway
+// does, until the caller gives up. It keeps what it saw at each call.
+type stuckTriageLLM struct {
 	fakeTriageLLM
-	ae *agentEnv
+	hang      bool
+	deadlines []time.Time
+	onCall    func()
 }
 
-func (f *slowTriageLLM) Complete(ctx context.Context, p *AIProvider, model, a, b string, schema map[string]any) (json.RawMessage, string, error) {
-	f.ae.setClock(f.ae.clockNow().Add(time.Minute))
+func (f *stuckTriageLLM) Complete(ctx context.Context, p *AIProvider, model, a, b string, schema map[string]any) (json.RawMessage, string, error) {
+	d, _ := ctx.Deadline()
+	f.deadlines = append(f.deadlines, d)
+	if f.onCall != nil {
+		f.onCall()
+	}
+	if f.hang && len(f.deadlines) > 1 {
+		<-ctx.Done()
+		return nil, "", ctx.Err()
+	}
 	return f.fakeTriageLLM.Complete(ctx, p, model, a, b, schema)
 }
 
-// One slow triage uses up a tick's budget: the other due runs stay due for the
-// next tick rather than each adding its own wait (4832.3).
-func TestPeriodicReviewSlowTriageDoesNotStallTick(t *testing.T) {
+// quietTriageEnv is an environment where a Monday's daily and weekly reviews are
+// due and healthy, and each asks llm before it stays quiet.
+func quietTriageEnv(t *testing.T, llm LLM) *agentEnv {
+	t.Helper()
 	ae := newAgentEnv(t)
 	ae.s.diskSpace = healthyDiskSpace
-	ae.setClock(time.Date(2026, 10, 5, 8, 5, 0, 0, time.UTC)) // a Monday: daily and weekly are due
+	ae.setClock(time.Date(2026, 10, 5, 8, 5, 0, 0, time.UTC))
 	kind, name, baseURL, apiKey := "openai", "openllms", "http://openllms.test", "k"
 	prov, err := ae.s.CreateAIProvider(ae.ctx, ae.admin, AIProviderInput{Kind: &kind, Name: &name, BaseURL: &baseURL, APIKey: &apiKey})
 	if err != nil {
@@ -943,8 +963,7 @@ func TestPeriodicReviewSlowTriageDoesNotStallTick(t *testing.T) {
 		BEGIN UPDATE ai_calls SET tokens_in = 120, tokens_out = 30 WHERE id = NEW.id; END`); err != nil {
 		t.Fatal(err)
 	}
-	slow := &slowTriageLLM{ae: ae, fakeTriageLLM: fakeTriageLLM{resp: `{"escalate":false,"reason":"steady","signals":[]}`}}
-	ae.s.LLM = slow
+	ae.s.LLM = llm
 	cfg := periodicreview.DefaultConfig()
 	cfg.Enabled = true
 	cfg.Daily.At, cfg.Weekly.At = "07:00", "07:00"
@@ -953,48 +972,133 @@ func TestPeriodicReviewSlowTriageDoesNotStallTick(t *testing.T) {
 	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
 		t.Fatal(err)
 	}
-	for tick := 1; tick <= 2; tick++ {
-		ae.s.CheckPeriodicReviews(ae.ctx)
-		runs, err := ae.s.ListPeriodicReviewRuns(ae.ctx, ae.admin, ae.p.Key, "", 10)
-		if err != nil || len(runs) != tick || slow.calls != tick {
-			t.Fatalf("after tick %d: %d runs, %d triage calls (err %v), want %d of each", tick, len(runs), slow.calls, err, tick)
+	return ae
+}
+
+// All of a tick's triage shares one deadline, so a call that starts late can't
+// add a wait of its own (4832.3, 4876.2).
+func TestPeriodicReviewTriageSharesOneDeadline(t *testing.T) {
+	llm := &stuckTriageLLM{fakeTriageLLM: fakeTriageLLM{resp: `{"escalate":false,"reason":"steady","signals":[]}`}}
+	ae := quietTriageEnv(t, llm)
+	start := time.Now()
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	end := time.Now()
+	if len(llm.deadlines) != 2 {
+		t.Fatalf("triage calls = %d, want one for each due cadence", len(llm.deadlines))
+	}
+	if !llm.deadlines[0].Equal(llm.deadlines[1]) {
+		t.Errorf("triage calls have deadlines %v, want the same one", llm.deadlines)
+	}
+	if d := llm.deadlines[0]; d.Before(start) || d.After(end.Add(periodicTriageTickBudget)) {
+		t.Errorf("triage deadline %v is not within %v of the tick (%v to %v)", d, periodicTriageTickBudget, start, end)
+	}
+}
+
+// A triage the deadline cut short is not recorded as a quiet run: it stays
+// due, and the next tick, where it comes first, settles it.
+func TestPeriodicReviewTriageCutShortStaysDue(t *testing.T) {
+	llm := &stuckTriageLLM{hang: true, fakeTriageLLM: fakeTriageLLM{resp: `{"escalate":false,"reason":"steady","signals":[]}`}}
+	ae := quietTriageEnv(t, llm)
+	runs := func() []PeriodicReviewRunSummary {
+		t.Helper()
+		list, err := ae.s.ListPeriodicReviewRuns(ae.ctx, ae.admin, ae.p.Key, "", 10)
+		if err != nil {
+			t.Fatal(err)
 		}
+		return list
+	}
+	due := ae.s.triggerDuePeriodicReviews(ae.ctx)
+	if len(due) != 2 || len(runs()) != 0 {
+		t.Fatalf("%d runs wait for triage and %d are stored, want 2 and 0", len(due), len(runs()))
+	}
+	ae.s.triageQuietReviews(ae.ctx, due, time.Second)
+	if list := runs(); len(list) != 1 || list[0].Cadence != periodicreview.CadenceDaily || list[0].Status != periodicreview.StatusQuiet {
+		t.Fatalf("after a triage that was cut short: %+v, want only the daily run", list)
+	}
+
+	// Even a gateway that never answers settles one run a tick: the first call
+	// had all the time there is, so its failure is recorded.
+	due = ae.s.triggerDuePeriodicReviews(ae.ctx)
+	if len(due) != 1 {
+		t.Fatalf("%d runs still due, want the weekly one", len(due))
+	}
+	llm.deadlines = make([]time.Time, 1) // the next call hangs
+	ae.s.triageQuietReviews(ae.ctx, due, 100*time.Millisecond)
+	if list := runs(); len(list) != 2 || !slices.ContainsFunc(list, func(r PeriodicReviewRunSummary) bool {
+		return r.Cadence == periodicreview.CadenceWeekly && r.Status == periodicreview.StatusQuiet && strings.Contains(r.Summary, "triage failed")
+	}) {
+		t.Fatalf("after a triage that had the whole budget: %+v, want the weekly run quiet with its failure", list)
+	}
+}
+
+// Queued runs are dispatched before the tick waits for any triage (4876.2).
+func TestPeriodicReviewDispatchesBeforeTriage(t *testing.T) {
+	llm := &stuckTriageLLM{fakeTriageLLM: fakeTriageLLM{resp: `{"escalate":false,"reason":"steady","signals":[]}`}}
+	ae := quietTriageEnv(t, llm)
+	res, err := ae.s.db.W.ExecContext(ae.ctx, `
+		INSERT INTO periodic_review_runs(project_id, owner_user_id, cadence, period_key, trigger_kind, status,
+			server_wide, snapshot_json, deltas_json, started_at)
+		VALUES (?, ?, 'monthly', 'manual-1', 'manual', 'queued', 0, ?, '{}', ?)`,
+		ae.p.ID, ae.admin.ID(), `{"project_key":"`+ae.p.Key+`","cadence":"monthly","captured_at":"2026-10-05T08:05:00Z"}`, ae.clockNow().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var atTriage []string
+	llm.onCall = func() {
+		run, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, id)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		atTriage = append(atTriage, run.Status)
+	}
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	if len(atTriage) == 0 || atTriage[0] != periodicreview.StatusRunning {
+		t.Errorf("the queued run was %v while triage ran, want it running already", atTriage)
 	}
 }
 
 // What the reviewer says it fixed itself is checked against the settings, as
-// what it filed is (4832.1).
+// what it filed is (4832.1). Only a reported change is called one (4876.1).
 func TestCheckAutoFixes(t *testing.T) {
-	fixes := []periodicreview.AutoFixAction{
-		{Action: "arm", Target: "me/app#4", Outcome: "fixed"},
-		{Action: "cancel audit", Target: "12", Outcome: "skipped"},
+	fix := func(action, outcome string) periodicreview.AutoFixAction {
+		return periodicreview.AutoFixAction{Action: action, Target: "me/app#4", Outcome: outcome}
 	}
+	fixes := []periodicreview.AutoFixAction{fix("arm", "fixed"), fix("cancel audit", "skipped"), fix("resume", "failed")}
 	for _, c := range []struct {
-		name              string
-		allowed, server   bool
-		fixes             []periodicreview.AutoFixAction
-		wantFinding       bool
-		wantEvidence, not string
+		name            string
+		allowed, server bool
+		fixes           []periodicreview.AutoFixAction
+		want            []string // severity: evidence
 	}{
-		{"allowed", true, false, fixes, false, "", ""},
-		{"off", false, false, fixes, true, "arm me/app#4", "cancel audit"},
-		{"server-wide run is read-only", true, true, fixes, true, "arm me/app#4", "cancel audit"},
-		{"off, only skipped", false, false, fixes[1:], false, "", ""},
-		{"off, none", false, false, nil, false, "", ""},
+		{"allowed", true, false, fixes, nil},
+		{"off", false, false, fixes, []string{"high: arm me/app#4"}},
+		{"server-wide run is read-only", true, true, fixes, []string{"high: arm me/app#4"}},
+		{"case and space", false, false, []periodicreview.AutoFixAction{fix("arm", " Fixed "), fix("resume", "FAILED")}, []string{"high: arm me/app#4"}},
+		{"nothing changed", false, false, fixes[1:], nil},
+		{"none", false, false, nil, nil},
+		{"outcome off the schema", false, false, []periodicreview.AutoFixAction{fix("arm", "skipped: no blocker"), fix("resume", "")},
+			[]string{"low: arm me/app#4: skipped: no blocker, resume me/app#4: (no outcome)"}},
+		{"both", false, false, []periodicreview.AutoFixAction{fix("arm", "done"), fix("resume", "fixed")},
+			[]string{"high: resume me/app#4", "low: arm me/app#4: done"}},
 	} {
 		cfg := periodicreview.DefaultConfig()
 		cfg.AutoFixSafe = c.allowed
 		rep := periodicreview.ReviewReport{AutoFixes: c.fixes}
 		checkAutoFixes(&periodicRunRecord{ServerWide: c.server}, cfg, &rep)
-		if !c.wantFinding {
-			if len(rep.Findings) != 0 {
-				t.Errorf("%s: unexpected finding %+v", c.name, rep.Findings)
+		var got []string
+		for _, f := range rep.Findings {
+			if f.CheckID != "auto_fix_policy" || f.NeedsHumanDecision != (f.Severity == "high") {
+				t.Errorf("%s: finding %+v", c.name, f)
 			}
-			continue
+			got = append(got, f.Severity+": "+f.Evidence)
 		}
-		if len(rep.Findings) != 1 || rep.Findings[0].CheckID != "auto_fix_policy" || rep.Findings[0].Severity != "high" ||
-			rep.Findings[0].Evidence != c.wantEvidence || strings.Contains(rep.Findings[0].Evidence, c.not) {
-			t.Errorf("%s: findings = %+v", c.name, rep.Findings)
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: findings = %q, want %q", c.name, got, c.want)
 		}
 	}
 	body := renderPeriodicReviewPageBody(&periodicRunRecord{}, periodicreview.ReviewReport{AutoFixes: fixes}, nil, nil)
