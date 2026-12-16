@@ -18,6 +18,9 @@ type batchMockForge struct {
 	threads      []ReviewThread
 	batchCalls   int
 	replyCalls   int
+	resolveCalls int
+	resolvedIDs  []string
+	resolveErr   error
 	postedBodies []string
 	threadsErr   error
 }
@@ -39,8 +42,13 @@ func (m *batchMockForge) ReplyToThreads(_ context.Context, _ *Forge, _ string, _
 	}
 	return ids, nil
 }
-func (m *batchMockForge) ResolveThread(context.Context, *Forge, string, *ForgePR, ReviewThread) error {
-	return ErrUnsupported
+func (m *batchMockForge) ResolveThread(_ context.Context, _ *Forge, _ string, _ *ForgePR, th ReviewThread) error {
+	m.resolveCalls++
+	if m.resolveErr != nil {
+		return m.resolveErr
+	}
+	m.resolvedIDs = append(m.resolvedIDs, th.ID)
+	return nil
 }
 func (m *batchMockForge) UnresolveThread(context.Context, *Forge, string, *ForgePR, ReviewThread) error {
 	return ErrUnsupported
@@ -424,5 +432,105 @@ func TestCloseFindingThreadsRecordsTheRepliedThreadOnly(t *testing.T) {
 		if got := replyID != "" || events > 0; got != want {
 			t.Errorf("%s: reply_id %q, %d reply events; answered = %v, want %v", ext, replyID, events, got, want)
 		}
+	}
+}
+
+func TestCloseFindingThreadsShortCircuitsOnUnsupported(t *testing.T) {
+	re := newReviewEnv(t)
+	re.llm.answers[museModel] = `{"findings":[
+		{"file":"app/login.go","line":5,"severity":"medium","claim":"First issue.","suggestion":"","evidence":""},
+		{"file":"app/login.go","line":6,"severity":"medium","claim":"Second issue.","suggestion":"","evidence":""},
+		{"file":"app/login.go","line":7,"severity":"medium","claim":"Third issue.","suggestion":"","evidence":""}
+	]}`
+	run := re.review(t)
+	if len(run.Findings) != 3 {
+		t.Fatalf("expected 3 findings, got %d", len(run.Findings))
+	}
+	var prID int64
+	if err := re.s.db.R.QueryRow(`SELECT pr_id FROM bot_runs WHERE id = ?`, run.ID).Scan(&prID); err != nil {
+		t.Fatal(err)
+	}
+	pr, err := re.s.prByID(re.ctx, re.s.db.R, prID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var items []findingThreadClose
+	var threads []ReviewThread
+	for i, f := range run.Findings {
+		tid := "t" + string(rune('1'+i))
+		if _, err := re.s.db.W.Exec(`UPDATE bot_findings SET thread_id = ?, comment_id = ?, state = 'dismissed' WHERE id = ?`, tid, tid, f.ID); err != nil {
+			t.Fatal(err)
+		}
+		fnd, err := re.s.findingByID(re.ctx, re.s.db.R, f.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		items = append(items, findingThreadClose{finding: fnd, resolve: true})
+		threads = append(threads, ReviewThread{ID: tid, Path: "app/login.go", Line: 5 + i, Comments: []ThreadComment{{ID: tid}}})
+	}
+	re.s.Wait()
+
+	// Unsupported forge: breaks after the first ErrUnsupported instead of making 3 calls.
+	unsupported := &batchMockForge{ForgeClient: re.s.Forges, threads: threads, resolveErr: ErrUnsupported}
+	re.s.Forges = unsupported
+	re.s.closeFindingThreads(re.ctx, pr, items)
+	if unsupported.resolveCalls != 1 {
+		t.Errorf("resolveCalls on ErrUnsupported = %d, want 1", unsupported.resolveCalls)
+	}
+
+	// Supported forge: resolves all 3 threads.
+	supported := &batchMockForge{ForgeClient: re.s.Forges, threads: threads}
+	re.s.Forges = supported
+	re.s.closeFindingThreads(re.ctx, pr, items)
+	if supported.resolveCalls != 3 || !slices.Equal(supported.resolvedIDs, []string{"t1", "t2", "t3"}) {
+		t.Errorf("resolved on supported forge = %d (%v), want 3 ([t1 t2 t3])", supported.resolveCalls, supported.resolvedIDs)
+	}
+}
+
+// The batched verdict replies leave out a comment whose finding was reopened
+// since it was read: its verdict is refused, so nothing may say it was given.
+func TestBatchVerdictRepliesSkipReopenedFinding(t *testing.T) {
+	re := newReviewEnv(t)
+	re.llm.answers[museModel] = `{"findings":[
+		{"file":"app/login.go","line":5,"severity":"medium","claim":"First issue.","suggestion":"","evidence":""}
+	]}`
+	run := re.review(t)
+	if len(run.Findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(run.Findings))
+	}
+	re.s.Wait()
+	var prID int64
+	if err := re.s.db.R.QueryRow(`SELECT pr_id FROM bot_runs WHERE id = ?`, run.ID).Scan(&prID); err != nil {
+		t.Fatal(err)
+	}
+	pr, err := re.s.prByID(re.ctx, re.s.db.R, prID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type item = struct {
+		pr     *PullRequest
+		rc     *PRReviewComment
+		to     string
+		note   string
+		fixSHA string
+	}
+	var items []item
+	var threads []ReviewThread
+	for i, id := range []string{"t1", "t2", "t3"} {
+		rc := &PRReviewComment{Kind: "inline", Ref: "c" + id, id: int64(i + 1), threadID: id, extID: id}
+		if id == "t1" { // read while dismissed; the finding is open now
+			rc.FindingID, rc.findingState = run.Findings[0].ID, FindingDismissed
+		}
+		items = append(items, item{pr: pr, rc: rc, to: VerdictRejected, note: "not a bug " + id, fixSHA: pr.HeadSHA})
+		threads = append(threads, ReviewThread{ID: id, Path: "app/login.go", Line: 5 + i, Comments: []ThreadComment{{ID: id}}})
+	}
+	forge := &batchMockForge{ForgeClient: re.s.Forges, threads: threads}
+	re.s.Forges = forge
+	replied := re.s.preBatchVerdictReplies(re.ctx, items)
+	if len(replied) != 2 || replied[1] != "" || len(forge.postedBodies) != 2 {
+		t.Fatalf("replied = %v, posted %q; want the two others only", replied, forge.postedBodies)
+	}
+	if slices.ContainsFunc(forge.postedBodies, func(b string) bool { return strings.Contains(b, "not a bug t1") }) {
+		t.Errorf("a reply was posted for the reopened finding: %q", forge.postedBodies)
 	}
 }

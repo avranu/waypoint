@@ -234,16 +234,26 @@ func (antigravityAdapter) Encode(r Reply) []byte {
 		return append(b, '\n')
 	case EventPreInvocation, EventUserPromptSubmit:
 		if r.StopTurn {
-			b, _ := json.Marshal(map[string]any{
-				"injectSteps": []any{
+			// Use systemMessage with metadata.user_markdown (and empty systemMessage
+			// text so the model sees nothing) rather than errorMessage. Antigravity's
+			// errorMessage step writes CORTEX_STEP_TYPE_ERROR_MESSAGE, which marks the
+			// turn as errored (non-zero -p exit code and failed T3 runs; WP-2476).
+			out := map[string]any{
+				"terminationBehavior": "terminate",
+			}
+			if r.StopReason != "" {
+				out["injectSteps"] = []any{
 					map[string]any{
-						"errorMessage": map[string]any{
-							"userMessage": r.StopReason,
+						"systemMessage": map[string]any{
+							"systemMessage": "",
+							"metadata": map[string]any{
+								"user_markdown": r.StopReason,
+							},
 						},
 					},
-				},
-				"terminationBehavior": "terminate",
-			})
+				}
+			}
+			b, _ := json.Marshal(out)
 			return append(b, '\n')
 		}
 		if r.Context == "" {

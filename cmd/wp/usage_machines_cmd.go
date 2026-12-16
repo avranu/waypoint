@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -22,6 +23,10 @@ what was dropped and why, how long the last and the longest hook pass took (a
 manual pass is not timed; the last one can be 12 hours old), why
 the last pass stopped early (blank: it ran to the end), how many passes
 were cut short since the machine began, and when its last piece was stored.
+Below the table, the files behind the file-level drops (a transcript deleted
+with bytes the server never got, one that could not be read, a refused file)
+are named: when, why, the session, the path, how much had been sent. A
+transcript compressed to .jsonl.gz is not a drop.
 "unknown" means that machine has not said (an older wp, or never reported).`,
 	examples: []string{"wp report usage machines", "wp report usage machines --user robin"},
 	run:      cmdUsageMachines,
@@ -92,6 +97,16 @@ func usageMachinesText(ms []core.UsageMachine) string {
 			msText(t.PassMS), msText(t.PassMaxMS), stop, cut, last)
 	}
 	_ = tw.Flush()
+	for _, m := range ms {
+		if m.Transcripts == nil || len(m.Transcripts.DroppedFiles) == 0 {
+			continue
+		}
+		fmt.Fprintf(&b, "\nFiles dropped on %s (latest %d, newest last):\n", m.Name, len(m.Transcripts.DroppedFiles))
+		for _, f := range m.Transcripts.DroppedFiles {
+			fmt.Fprintf(&b, "  %s  %s  session %s  %s  %s of %s sent\n", time.UnixMilli(f.At).Local().Format("2006-01-02 15:04"),
+				f.Reason, cmp.Or(f.Session, "?"), f.Path, bytesText(f.Off), bytesText(f.Size))
+		}
+	}
 	return b.String()
 }
 

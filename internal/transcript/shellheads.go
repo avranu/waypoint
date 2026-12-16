@@ -16,8 +16,8 @@ var (
 )
 
 // controlWords start or end shell constructs; the command inside follows.
-var skipWords = map[string]bool{"if": true, "then": true, "else": true, "elif": true, "do": true, "while": true, "until": true, "!": true, "nohup": true,
-	"command": true, "exec": true, "builtin": true, "setsid": true, "coproc": true}
+var skipWords = map[string]bool{"if": true, "then": true, "else": true, "elif": true, "do": true, "while": true, "until": true, "!": true,
+	"builtin": true, "coproc": true}
 
 // dropSegment: these words alone don't run anything.
 var dropWords = map[string]bool{"fi": true, "done": true, "esac": true, "for": true, "case": true, "select": true, "function": true, "in": true, "}": true, "{": true, "[[": true, "[": true, "break": true, "continue": true}
@@ -42,14 +42,49 @@ var SubcommandTools = map[string]map[string]bool{
 // many leading arguments (not flags) they take before it. time is one, not a
 // control word, so its options (bash's time -p, /usr/bin/time -v -o FILE) are
 // read past too.
-var wrapperArgs = map[string]int{"time": 0, "sudo": 0, "doas": 0, "env": 0, "nice": 0, "ionice": 0, "timeout": 1, "stdbuf": 0, "chrt": 1, "unbuffer": 0, "caffeinate": 0}
+var wrapperArgs = map[string]int{"time": 0, "sudo": 0, "doas": 0, "env": 0, "nice": 0, "ionice": 0, "timeout": 1, "stdbuf": 0, "chrt": 1, "unbuffer": 0, "caffeinate": 0,
+	"nohup": 0, "setsid": 0, "exec": 0, "command": 0}
 
-// wrapperValueFlags take a value: sudo -u root cmd.
+// wrapperValueFlags take a value in the next word: sudo -u root cmd. Every
+// such option of a wrapper is listed in each spelling it has, short and long:
+// one left out has its value read as the program (audits 4697.1, 4759.1).
 var wrapperValueFlags = map[string]map[string]bool{
-	"sudo": {"-u": true, "-g": true, "-h": true, "-p": true, "-C": true, "-r": true, "-t": true, "-T": true, "-U": true, "-D": true},
-	"doas": {"-u": true, "-C": true}, "nice": {"-n": true}, "ionice": {"-c": true, "-n": true, "-p": true},
-	"time": {"-o": true, "-f": true}, "timeout": {"-s": true, "-k": true}, "env": {"-u": true, "-C": true, "-S": true}, "stdbuf": {"-i": true, "-o": true, "-e": true},
-	"chrt": {"-T": true, "-P": true, "-D": true, "--sched-runtime": true, "--sched-period": true, "--sched-deadline": true},
+	"sudo": {"-u": true, "--user": true, "-g": true, "--group": true, "-h": true, "--host": true, "-p": true, "--prompt": true,
+		"-C": true, "--close-from": true, "-r": true, "--role": true, "-t": true, "--type": true, "-T": true, "--command-timeout": true,
+		"-U": true, "--other-user": true, "-D": true, "--chdir": true, "-R": true, "--chroot": true},
+	"doas": {"-u": true, "-C": true},
+	"nice": {"-n": true, "--adjustment": true},
+	"ionice": {"-c": true, "--class": true, "-n": true, "--classdata": true, "-p": true, "--pid": true,
+		"-P": true, "--pgid": true, "-u": true, "--uid": true},
+	"time":    {"-o": true, "--output": true, "-f": true, "--format": true},
+	"timeout": {"-s": true, "--signal": true, "-k": true, "--kill-after": true},
+	"env": {"-u": true, "--unset": true, "-C": true, "--chdir": true, "-S": true, "--split-string": true,
+		"-a": true, "--argv0": true},
+	"stdbuf": {"-i": true, "--input": true, "-o": true, "--output": true, "-e": true, "--error": true},
+	"chrt": {"-T": true, "--sched-runtime": true, "-P": true, "--sched-period": true,
+		"-D": true, "--sched-deadline": true},
+	"caffeinate": {"-t": true, "-w": true},
+	"exec":       {"-a": true},
+}
+
+// wrapperTakesNext says the value of a wrapper's option is the next word: an
+// option of wrapperValueFlags, or short ones run together that end in one
+// (sudo -nu root). One with its value in the same word (-n5, --signal=KILL)
+// takes none, and nor does a word that is no option (env LC_ALL=C).
+func wrapperTakesNext(wrapper, flag string) bool {
+	if !strings.HasPrefix(flag, "-") {
+		return false
+	}
+	valued := wrapperValueFlags[wrapper]
+	if valued[flag] || strings.HasPrefix(flag, "--") {
+		return valued[flag]
+	}
+	for i := 1; i < len(flag); i++ {
+		if valued["-"+flag[i:i+1]] {
+			return i == len(flag)-1
+		}
+	}
+	return false
 }
 
 var Shells = map[string]bool{"bash": true, "sh": true, "zsh": true, "dash": true, "ash": true, "ksh": true}
@@ -130,8 +165,14 @@ func StripParsed(words []string) []string {
 			words = words[1:]
 			for len(words) > 0 && (strings.HasPrefix(words[0], "-") || AssignRE.MatchString(words[0])) {
 				flag := words[0]
+				if base == "command" && strings.HasPrefix(flag, "-") && strings.ContainsAny(flag, "vV") {
+					return words // command -v PROG looks PROG up, and runs nothing
+				}
 				words = words[1:]
-				if wrapperValueFlags[base][flag] && len(words) > 0 {
+				if flag == "--" {
+					break
+				}
+				if wrapperTakesNext(base, flag) && len(words) > 0 {
 					words = words[1:]
 				}
 			}

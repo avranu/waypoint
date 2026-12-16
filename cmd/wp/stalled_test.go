@@ -704,6 +704,38 @@ func TestStalledQueuedWPTestDoesNotOverrun(t *testing.T) {
 	}
 }
 
+// A running plain `wp test` in a repository without a .waypoint/test keeps
+// its history under the built-in Go check's key (WP-2414); the overrun check
+// finds it there when "wp test" has none.
+func TestStalledWPTestBuiltinOverrun(t *testing.T) {
+	m := newStallMachine(`wp test`)
+	repo := "/repos/gomod/.git"
+	m.minute = func(i int, _ time.Time, _ *procEntry) []*procEntry {
+		return []*procEntry{
+			{pid: 200, ppid: 100, pgrp: 100, comm: "wp", args: []string{"wp", "test"}, cwd: "/repos/gomod", start: ticksAt(m.boot, m.start), own: 1, cpu: 1},
+			{pid: 201, ppid: 200, pgrp: 100, comm: "go", args: []string{"go", "test", "./x"}, cwd: "/repos/gomod", start: ticksAt(m.boot, m.start), own: uint64(i) * 120, cpu: uint64(i) * 120},
+		}
+	}
+	w := newStallWatcher()
+	w.policy = 3
+	w.lookup = func() stallRuntimeLookup {
+		return stallRuntimeLookup{
+			runs:   []slotRunRec{{Name: "tests", Cmd: slotKeyTestBuiltin, Repo: repo, At: 1, Secs: 300}},
+			repoOf: func(string) string { return repo },
+		}
+	}
+	for i := 0; i <= 20; i++ {
+		now := m.start.Add(time.Duration(i) * time.Minute)
+		if got := w.look(m.table(i, now), func(string) (os.FileInfo, error) { return m.out, nil }); len(got) > 0 {
+			if !got[0].Overrun || got[0].ExpectedSecs != 300 || i != 15 {
+				t.Fatalf("minute %d: got %+v, want an overrun at minute 15 against 300s", i, got[0])
+			}
+			return
+		}
+	}
+	t.Fatal("the built-in wp test's overrun was never caught")
+}
+
 // Compound shell commands where the test step already finished and a subsequent
 // build step is actively running must not trigger false test overrun alarms.
 func TestStalledCompoundCommandAfterTestFinishedDoesNotOverrun(t *testing.T) {

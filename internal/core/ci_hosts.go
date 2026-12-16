@@ -506,7 +506,9 @@ func (s *Service) ciRunningUse(ctx context.Context) map[[2]int64]ciTaskUse {
 }
 
 // noteCITasks fills in which repo, workflow and job a recorded task was,
-// and how it ended, from the tasks the board read.
+// and how it ended, from the tasks the board read. The updates share one
+// transaction, so a failing row rolls back the call; the next board read
+// repeats them, as they only copy the board's current values.
 func (s *Service) noteCITasks(ctx context.Context, snap *ciSnapshot) {
 	type named struct {
 		repo string
@@ -526,21 +528,24 @@ func (s *Service) noteCITasks(ctx context.Context, snap *ciSnapshot) {
 			m[t.ID] = named{d.ref.repo, t}
 		}
 	}
+	type taskUpdate struct {
+		fid, id              int64
+		repo, workflow, name string
+		status               string
+	}
+	var updates []taskUpdate
+	cutoff := s.now().Add(-ciHistoryWindow - time.Hour).UnixMilli()
 	for fid, m := range byForge {
 		rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT task_id FROM ci_job_usage WHERE forge_id = ? AND (repo = '' OR status = '') AND started_at > ?`,
-			fid, s.now().Add(-ciHistoryWindow-time.Hour).UnixMilli())
+			fid, cutoff)
 		if err != nil {
 			continue
 		}
-		var ids []int64
 		for rows.Next() {
 			var id int64
-			if rows.Scan(&id) == nil {
-				ids = append(ids, id)
+			if rows.Scan(&id) != nil {
+				continue
 			}
-		}
-		rows.Close()
-		for _, id := range ids {
 			n, ok := m[id]
 			if !ok {
 				continue
@@ -549,11 +554,46 @@ func (s *Service) noteCITasks(ctx context.Context, snap *ciSnapshot) {
 			if !ciPending(n.t.Status) {
 				status = n.t.Status
 			}
-			if _, err := s.db.W.ExecContext(ctx, `UPDATE ci_job_usage SET repo = ?, workflow = ?, name = ?, status = ? WHERE forge_id = ? AND task_id = ?`,
-				n.repo, n.t.WorkflowID, n.t.Name, status, fid, id); err != nil && !errors.Is(err, context.Canceled) {
-				s.log.WarnContext(ctx, "best-effort write failed", "err", err)
-				return
-			}
+			updates = append(updates, taskUpdate{
+				fid:      fid,
+				id:       id,
+				repo:     n.repo,
+				workflow: n.t.WorkflowID,
+				name:     n.t.Name,
+				status:   status,
+			})
 		}
+		rows.Close()
+	}
+	if len(updates) == 0 {
+		return
+	}
+	tx, err := s.db.W.BeginTx(ctx, nil)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			s.log.WarnContext(ctx, "best-effort write failed", "err", err)
+		}
+		return
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx, `UPDATE ci_job_usage SET repo = ?, workflow = ?, name = ?, status = ?
+		WHERE forge_id = ? AND task_id = ? AND (repo != ? OR workflow != ? OR name != ? OR status != ?)`)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			s.log.WarnContext(ctx, "best-effort write failed", "err", err)
+		}
+		return
+	}
+	defer func() { _ = stmt.Close() }()
+	for _, u := range updates {
+		if _, err := stmt.ExecContext(ctx, u.repo, u.workflow, u.name, u.status, u.fid, u.id, u.repo, u.workflow, u.name, u.status); err != nil {
+			if !errors.Is(err, context.Canceled) {
+				s.log.WarnContext(ctx, "best-effort write failed", "err", err)
+			}
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil && !errors.Is(err, context.Canceled) {
+		s.log.WarnContext(ctx, "best-effort write failed", "err", err)
 	}
 }
