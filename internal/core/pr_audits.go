@@ -1538,8 +1538,9 @@ type verifyRetryPlan struct {
 // model to do the work, so trying again later is all there is to do: it ended
 // limited, or it failed and, in its last pass over its models, some were out
 // (AuditAttempt.Outage) and none ran and failed by itself. A model that
-// refused the task, or was passed over, says nothing either way. An audit from
-// before Outage was recorded counts as an ordinary failure.
+// refused the task, or was passed over, says nothing either way. Nor does
+// Fable being out (refusedEscalation): the model the chain names ran next. An
+// audit from before Outage was recorded counts as an ordinary failure.
 func verifyAuditOutage(status string, attempts []AuditAttempt) bool {
 	if status == AuditLimited {
 		return true
@@ -1549,7 +1550,7 @@ func verifyAuditOutage(status string, attempts []AuditAttempt) bool {
 	}
 	last, outage := attempts[len(attempts)-1].Round, false
 	for _, x := range attempts {
-		if x.Round != last {
+		if x.Round != last || refusedEscalation(x) {
 			continue
 		}
 		switch {

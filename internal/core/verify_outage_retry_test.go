@@ -118,11 +118,35 @@ func TestAuditAttemptRecordsOutage(t *testing.T) {
 	})
 }
 
+// Fable being out says nothing of the model the chain names, which ran next:
+// when that one fails by itself, the audit failed, and isn't retried for as
+// long as Fable is out.
+func TestRefusedEscalationIsNoOutageOfTheChain(t *testing.T) {
+	a := newFableAuditEnv(t)
+	id := a.fableAudit("feat", trustedAuditBar, "", AgentModel{CLI: "claude", Model: "sonnet"})
+	j, in := a.claimAs(a.box)
+	wantModel(t, "audit", in, tempFableModel, "sonnet")
+	a.finish(j.ID, "failed", nil, "claude reported an error: You've hit your weekly limit · resets Dec 24, 5pm (UTC)")
+	a.work()
+	again, in := a.claimAs(a.box)
+	wantModel(t, "the audit again", in, "sonnet", "")
+	a.finish(again.ID, "failed", nil, "claude reported an error: API Error: 400 invalid_request_error")
+	a.work()
+	got := a.audit(id)
+	if got.Status != AuditFailed || len(got.Attempts) != 2 || !refusedEscalation(got.Attempts[0]) || got.Attempts[1].Outcome != "model" {
+		t.Fatalf("audit = %s %+v, want it failed on Sonnet's own refusal after Fable's", got.Status, got.Attempts)
+	}
+	if verifyAuditOutage(got.Status, got.Attempts) {
+		t.Fatalf("attempts %+v read as an outage, want an ordinary failure", got.Attempts)
+	}
+}
+
 func TestVerifyAuditOutage(t *testing.T) {
 	out := AuditAttempt{Outcome: "busy", Outage: true}
 	in := func(round int, outcome string, outage bool) AuditAttempt {
 		return AuditAttempt{Round: round, Outcome: outcome, Outage: outage}
 	}
+	fableOut := AuditAttempt{Outcome: "spent", Ran: tempFableModel, Outage: true}
 	for _, tc := range []struct {
 		name     string
 		status   string
@@ -141,6 +165,8 @@ func TestVerifyAuditOutage(t *testing.T) {
 		{"a gateway nobody set up", AuditFailed, []AuditAttempt{in(0, "unavailable", false)}, false},
 		{"an outage in an earlier pass only", AuditFailed, []AuditAttempt{out, in(1, "model", false)}, false},
 		{"a timeout in an earlier pass only", AuditFailed, []AuditAttempt{in(0, "timeout", false), in(1, "busy", true)}, true},
+		{"Fable out, then the chain's model refused", AuditFailed, []AuditAttempt{fableOut, in(0, "model", false)}, false},
+		{"Fable out, then the chain's model out", AuditFailed, []AuditAttempt{fableOut, out}, true},
 		{"recorded before outages were", AuditFailed, []AuditAttempt{{Outcome: "busy", Error: "rate_limit"}}, false},
 	} {
 		if got := verifyAuditOutage(tc.status, tc.attempts); got != tc.want {
