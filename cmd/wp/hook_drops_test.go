@@ -439,3 +439,20 @@ func TestNoPromptsMatchesAWrappedTypedPrompt(t *testing.T) {
 		})
 	}
 }
+
+// An unreported job's hooks send nothing and leave the queue alone: what
+// another session queued isn't sent, and refused, with the job's token.
+func TestUnreportedJobSendsNoEvents(t *testing.T) {
+	dropEnv(t)
+	ds := &dropServer{reply: func(int, []sessionEvent) int { return http.StatusForbidden }}
+	ds.start(t)
+	now := time.Now().UnixMilli()
+	freshCLI().queueEvent(sessionEvent{Event: "Stop", At: now - 2, SessionID: "other"})
+	t.Setenv(runnerUnreportedEnv, "1")
+	if r := freshCLI().sendSessionEvent(sessionEvent{Event: "Stop", At: now, SessionID: "job", LastMessage: "secret-host-job"}); r != nil {
+		t.Errorf("reply = %+v", r)
+	}
+	if st := freshCLI().state; len(ds.calls) != 0 || len(st.Outbox) != 1 || st.Outbox[0].Event.SessionID != "other" || len(st.Drops) != 0 {
+		t.Errorf("calls %v, outbox %+v, drops %v: want nothing sent and the other session's event kept", ds.calls, st.Outbox, st.Drops)
+	}
+}

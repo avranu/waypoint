@@ -271,6 +271,8 @@ func buildReviewPrompt(projectKey, projectName, cadence string, cfg Config, snap
 	b.WriteString("\n## Act vs. Ask Policy\n")
 	if !canRunCLI {
 		b.WriteString("- **No CLI/tools available**: You CANNOT run `wp new` or `wp request` in this gateway run. Leave `filed_items` empty (`[]`) and `filed_key` empty on every finding—NEVER fabricate filed issue or request keys. Put concrete recommended tasks or human requests in `findings[].recommended_action`, and set `needs_human_decision: true` when human judgment is required.\n")
+	} else if snap.ServerWide && !cfg.AllowServerWideAutoFile {
+		b.WriteString("- **Read-only run**: This snapshot includes server-wide data only Waypoint admins may see, so your Waypoint token is read-only: `wp new`, `wp comment`, `wp request` and every other write is refused. Use `wp` to read and diagnose. Leave `filed_items` empty (`[]`) and `filed_key` empty on every finding, put concrete recommended tasks or human requests in `findings[].recommended_action`, and set `needs_human_decision: true` when human judgment is required. Only admins read this report.\n")
 	} else {
 		if cfg.AutoFileTasks {
 			b.WriteString("- **Auto-file tasks (`auto_file_tasks=true`)**: For critical or high-impact goal-aligned issues that do NOT require human oversight, file a well-scoped task via `wp new` (avoiding duplicates of existing open issues) and queue/assign it for another agent session rather than implementing large changes inline. Record every filed task in `filed_items` and set `filed_key` on the corresponding finding.\n")
@@ -283,7 +285,7 @@ func buildReviewPrompt(projectKey, projectName, cadence string, cfg Config, snap
 			b.WriteString("- **Auto-file requests (`auto_file_requests=false`)**: Do NOT file `wp request` items automatically. Flag findings requiring human input with `needs_human_decision: true`.\n")
 		}
 		if snap.ServerWide {
-			b.WriteString("- **Server-wide telemetry stays out of filed items**: This snapshot includes server-wide data only Waypoint admins may see (Operations & Problems apart from stalled jobs, stale babysits and stuck sessions; Host Resources; compaction, wp CLI error, 429, cost and quota figures; and their anomalies and collector errors). Tasks, comments and requests you file are readable by everyone in the project, including people who join later, so never quote, cite or summarize that data in them: file only for project-scoped evidence, and report server-wide problems in `findings` alone (with `filed_key` empty), which only admins read. Waypoint doesn't read what you file for it, so keeping it out is up to you.\n")
+			b.WriteString("- **Server-wide telemetry stays out of filed items**: This snapshot includes server-wide data only Waypoint admins may see (Operations & Problems apart from stalled jobs, stale babysits and stuck sessions; Host Resources; compaction, wp CLI error, 429, cost and quota figures; and their anomalies and collector errors). An admin has allowed this review to file anyway (`allow_server_wide_auto_file=true`), but tasks, comments and requests are readable by everyone in the project, including people who join later, so file for project-scoped evidence where that suffices and leave raw server-wide figures in `findings`, which only admins read.\n")
 		}
 	}
 

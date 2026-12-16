@@ -1207,7 +1207,12 @@ type hookReply struct {
 // sendSessionEvent sends the queued events and this one in a single call.
 // Unreachable (or failing) servers queue it; one that refuses it (a revoked
 // token, a bad event) drops it. The reply is nil unless the server took it.
+// An unreported job's hooks send nothing, the queue included: another
+// session's events would be refused with this job's read-only token and lost.
 func (c *cli) sendSessionEvent(ev sessionEvent) *hookReply {
+	if os.Getenv(runnerUnreportedEnv) != "" {
+		return nil
+	}
 	c.expireOutbox()
 	queued := c.freshOutbox()
 	events := make([]sessionEvent, 0, len(queued)+1)

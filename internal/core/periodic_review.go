@@ -198,6 +198,7 @@ type PeriodicReviewRunSummary struct {
 	CoverageChecked  int                        `json:"coverage_checked,omitempty"`
 	CoverageTotal    int                        `json:"coverage_total,omitempty"`
 	Summary          string                     `json:"summary,omitempty"`
+	ReportWithheld   bool                       `json:"report_withheld,omitempty"` // as PeriodicReviewRun's
 	Error            string                     `json:"error,omitempty"`
 	StartedAt        time.Time                  `json:"started_at"`
 	FinishedAt       *time.Time                 `json:"finished_at,omitempty"`
@@ -303,6 +304,16 @@ func (s *Service) UpdatePeriodicReviewConfig(ctx context.Context, actor *Actor, 
 		}
 		if !matched {
 			return nil, invalid("repo %q must be a clone URL or a repository attached to %s", norm.Repo, p.Key)
+		}
+	}
+
+	if norm.AllowServerWideAutoFile && (!actor.IsAdmin() || actor.IsAgent()) {
+		cur, _, _, _, loadErr := s.loadPeriodicReviewConfig(ctx, p.ID)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if !cur.AllowServerWideAutoFile {
+			return nil, fmt.Errorf("only an instance admin, not an agent, can let reviews that read server-wide telemetry file items in the project: %w", ErrForbidden)
 		}
 	}
 
@@ -485,7 +496,8 @@ func (s *Service) ListPeriodicReviewRuns(ctx context.Context, actor *Actor, proj
 	rows, err := s.db.R.QueryContext(ctx, `
 		SELECT r.id, r.cadence, r.period_key, r.trigger_kind, r.status, r.model,
 			r.page_id, coalesce(pg.category, ''), pg.number,
-			coalesce(json_extract(r.snapshot_json, '$.server_wide'), 0),
+			CASE WHEN json_valid(r.snapshot_json) AND r.snapshot_json <> '{}'
+				THEN coalesce(json_extract(r.snapshot_json, '$.server_wide'), 0) ELSE 1 END,
 			r.report_json, r.verification_json, r.findings_count,
 			r.filed_issues_json, r.filed_requests_json, r.coverage_verified,
 			r.error, r.started_at, r.finished_at
@@ -520,12 +532,16 @@ func (s *Service) ListPeriodicReviewRuns(ctx context.Context, actor *Actor, proj
 		item.PageCode = pageCode(pageCat, pageNum)
 		item.StartedAt = msTime(startedAt)
 		item.FinishedAt = ptrTime(finishedAt)
+		if periodicReportWithheld(actor, serverWide) {
+			item.FindingsCount, item.ReportWithheld = 0, true
+			item.FiledIssues, item.FiledRequests = []periodicreview.FiledItem{}, []periodicreview.FiledItem{}
+			out = append(out, item)
+			continue
+		}
 		item.CoverageVerified = nullIntToBoolPtr(covVerified)
 		item.FiledIssues = unmarshalFiledItems(filedIssuesJSON)
 		item.FiledRequests = unmarshalFiledItems(filedReqsJSON)
-		if periodicReportWithheld(actor, serverWide) {
-			item.FiledIssues, item.FiledRequests = []periodicreview.FiledItem{}, []periodicreview.FiledItem{}
-		} else if rep := unmarshalReviewReport(reportJSON); rep != nil {
+		if rep := unmarshalReviewReport(reportJSON); rep != nil {
 			item.Summary = rep.Summary
 		}
 		if vr := unmarshalVerificationReport(verifyJSON); vr != nil {
@@ -554,10 +570,19 @@ func (s *Service) GetPeriodicReviewRun(ctx context.Context, actor *Actor, runID 
 // periodicReportWithheld: a run collected with server-wide telemetry has
 // reviewer-written text (report, verification, filed items' titles and
 // reasons, the notice summary) that may quote it, so only admins read it. Such
-// a run never gets a project page (finishPrimaryReview), so this and the
-// run's API are the only ways to its report.
+// a run never gets a project page (finishPrimaryReview), its jobs' sessions
+// aren't reported (AgentJob.Unreported) and its agent can't write unless an
+// admin allowed it (Config.AllowServerWideAutoFile), so this and the run's API
+// are the only ways to its report.
 func periodicReportWithheld(actor *Actor, serverWide bool) bool {
 	return serverWide && !actor.IsAdmin()
+}
+
+// periodicServerWide: snap, a run's stored snapshot, was collected with
+// server-wide telemetry. One that can't be read (nil) may have been, so it
+// counts as if it was.
+func periodicServerWide(snap *periodicreview.Snapshot) bool {
+	return snap == nil || snap.ServerWide
 }
 
 // redactPeriodicRun withholds from a non-admin a run collected with
@@ -568,11 +593,12 @@ func periodicReportWithheld(actor *Actor, serverWide bool) bool {
 // stripped before the delta is taken, latestPeriodicSnapshot), so it is shown
 // as it is.
 func redactPeriodicRun(actor *Actor, pub *PeriodicReviewRun) *PeriodicReviewRun {
-	if !periodicReportWithheld(actor, pub.Snapshot != nil && pub.Snapshot.ServerWide) {
+	if !periodicReportWithheld(actor, periodicServerWide(pub.Snapshot)) {
 		return pub
 	}
 	pub.Snapshot, pub.Delta = nil, nil
 	pub.Report, pub.ReportText, pub.Verification = nil, "", nil
+	pub.FindingsCount, pub.CoverageVerified = 0, nil
 	pub.FiledIssues, pub.FiledRequests = []periodicreview.FiledItem{}, []periodicreview.FiledItem{}
 	pub.ReportWithheld = true
 	return pub
@@ -752,15 +778,16 @@ func (s *Service) dispatchQueuedPeriodicReviews(ctx context.Context) {
 			s.failPeriodicReviewRun(ctx, rec.ID, rec.ProjectID, rec.ProjectKey, rec.Cadence, 0, ownerErr.Error())
 			continue
 		}
-		snap := periodicreview.Snapshot{ProjectKey: p.Key, Cadence: rec.Cadence, CapturedAt: rec.StartedAt}
-		if decoded := unmarshalSnapshot(rec.SnapshotJSON); decoded != nil {
-			snap = *decoded
+		snap := unmarshalSnapshot(rec.SnapshotJSON)
+		if snap == nil {
+			s.failPeriodicReviewRun(ctx, rec.ID, rec.ProjectID, rec.ProjectKey, rec.Cadence, ownerID, "the run's stored snapshot can't be read")
+			continue
 		}
 		var delta periodicreview.Delta
 		if decoded := unmarshalDelta(rec.DeltasJSON); decoded != nil {
 			delta = *decoded
 		}
-		s.dispatchPeriodicReviewRun(ctx, rec.ID, p, cfg, ownerID, rec.Cadence, snap, delta, true)
+		s.dispatchPeriodicReviewRun(ctx, rec.ID, p, cfg, ownerID, rec.Cadence, *snap, delta, true)
 	}
 }
 
@@ -981,12 +1008,13 @@ func (s *Service) dispatchPeriodicReviewRun(
 
 	repoURL := s.periodicReviewRepoURL(ctx, p.ID, cfg.Repo)
 	prompt := periodicreview.BuildReviewPrompt(p.Key, p.Name, cadence, cfg, snap, delta)
+	tokenReadOnly := snap.ServerWide && !cfg.AllowServerWideAutoFile
 
 	var lastErr error
 	if repoURL != "" && ownerID != 0 {
 		// Dispatch to the first model in the configured chain with an online runner.
 		for _, m := range chain {
-			inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun)
+			inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun, tokenReadOnly, snap.ServerWide)
 			if err != nil {
 				lastErr = err
 				continue
@@ -1204,18 +1232,20 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 	if repoURL == "" {
 		return false
 	}
-	snap := periodicreview.Snapshot{ProjectKey: p.Key, Cadence: rec.Cadence, CapturedAt: rec.StartedAt}
-	if decoded := unmarshalSnapshot(rec.SnapshotJSON); decoded != nil {
-		snap = *decoded
+	snap := unmarshalSnapshot(rec.SnapshotJSON)
+	if snap == nil {
+		s.log.WarnContext(ctx, "periodic review snapshot unreadable; not falling back", "run", rec.ID)
+		return false
 	}
 	var delta periodicreview.Delta
 	if decoded := unmarshalDelta(rec.DeltasJSON); decoded != nil {
 		delta = *decoded
 	}
-	prompt := periodicreview.BuildReviewPrompt(p.Key, p.Name, rec.Cadence, cfg, snap, delta)
+	prompt := periodicreview.BuildReviewPrompt(p.Key, p.Name, rec.Cadence, cfg, *snap, delta)
+	tokenReadOnly := snap.ServerWide && !cfg.AllowServerWideAutoFile
 
 	for _, m := range chain[startIdx:] {
-		inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun)
+		inBytes, err := marshalPeriodicAgentJob(m, prompt, repoURL, periodicreview.ReviewReportSchema, AgentEditRun, tokenReadOnly, snap.ServerWide)
 		if err != nil {
 			continue
 		}
@@ -1376,7 +1406,7 @@ func (s *Service) finishPrimaryReview(
 		repoURL := s.periodicReviewRepoURL(ctx, rec.ProjectID, cfg.Repo)
 
 		if repoURL != "" && ownerID != 0 {
-			verifyInBytes, err := marshalPeriodicAgentJob(cfg.VerifyModel, vPrompt, repoURL, periodicreview.VerificationSchema, AgentRead)
+			verifyInBytes, err := marshalPeriodicAgentJob(cfg.VerifyModel, vPrompt, repoURL, periodicreview.VerificationSchema, AgentRead, false, periodicServerWide(snap))
 			if err == nil && s.hasOnlineRunner(ctx, ownerID, JobReview, verifyInBytes) {
 				vJob, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{
 					Kind:      JobReview,
@@ -1493,9 +1523,9 @@ func (s *Service) finishPrimaryReview(
 // see it instead of a link to nothing.
 //
 // It checks only facts the database records (who wrote a row, where and when),
-// never the text the reviewer wrote: whether that text quotes server-wide
-// telemetry can't be told by matching strings (a figure or a paraphrase
-// passes), so a server-wide run's prompt is what keeps it out of filed items.
+// never the text the reviewer wrote. What keeps server-wide telemetry out of
+// filed items is that the agent of a run collected with it can't write
+// (AgentJob.TokenReadOnly), unless an admin allowed it to.
 func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, cfg periodicreview.Config, rep *periodicreview.ReviewReport) (issues, requests []periodicreview.FiledItem) {
 	issues, requests = []periodicreview.FiledItem{}, []periodicreview.FiledItem{}
 	since := rec.StartedAt.UnixMilli()
@@ -1580,7 +1610,8 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 // claims it) as jobTokenAgent's agent. The config's owner at finish time is
 // not it: a save or a demotion while the run was in flight changes that
 // without changing who filed. A run without a runner job (the gateway's) or
-// whose job got no token could file nothing, so its agent is "".
+// whose job got no token or a read-only one could file nothing, so its agent
+// is "".
 type periodicReviewer struct {
 	user  int64
 	agent string
@@ -1599,7 +1630,9 @@ func (s *Service) periodicReviewer(ctx context.Context, rec *periodicRunRecord) 
 	if err != nil {
 		return periodicReviewer{}, err
 	}
-	by.agent, _ = jobTokenAgent(kind, json.RawMessage(input))
+	if !jobTokenReadOnly(kind, json.RawMessage(input)) {
+		by.agent, _ = jobTokenAgent(kind, json.RawMessage(input))
+	}
 	return by, nil
 }
 
@@ -1878,8 +1911,11 @@ func (s *Service) finalizePeriodicReviewRun(
 	if rec.PageID != nil && *rec.PageID > 0 {
 		link = fmt.Sprintf("/pages/%d", *rec.PageID)
 	}
-	snap := unmarshalSnapshot(rec.SnapshotJSON)
-	s.notifyPeriodicReviewOwners(ctx, rec.ProjectID, ownerID, title, body, link, snap != nil && snap.ServerWide)
+	withheldTitle := ""
+	if periodicServerWide(unmarshalSnapshot(rec.SnapshotJSON)) {
+		withheldTitle = fmt.Sprintf("%s %s health review needs an admin's attention", rec.ProjectKey, rec.Cadence)
+	}
+	s.notifyPeriodicReviewOwners(ctx, rec.ProjectID, ownerID, title, body, link, withheldTitle)
 }
 
 func (s *Service) failPeriodicReviewRun(ctx context.Context, runID, projectID int64, projectKey, cadence string, ownerID int64, why string) {
@@ -1910,13 +1946,14 @@ func (s *Service) failPeriodicReviewRun(ctx context.Context, runID, projectID in
 	}
 	title := fmt.Sprintf("%s %s health review failed", projectKey, cadence)
 	link := fmt.Sprintf("/p/%s/settings?tab=health-reviews", projectKey)
-	s.notifyPeriodicReviewOwners(ctx, projectID, ownerID, title, why, link, false)
+	s.notifyPeriodicReviewOwners(ctx, projectID, ownerID, title, why, link, "")
 }
 
 // notifyPeriodicReviewOwners notifies the review's owner and the project's
-// owners. With serverWide the body is the reviewer's text about server-wide
-// telemetry, which a non-admin recipient doesn't get (periodicReportWithheld).
-func (s *Service) notifyPeriodicReviewOwners(ctx context.Context, projectID, ownerID int64, title, body, link string, serverWide bool) {
+// owners. With withheldTitle set, title and body come from the reviewer's
+// report on server-wide telemetry: a non-admin recipient gets withheldTitle and
+// no report text instead (periodicReportWithheld).
+func (s *Service) notifyPeriodicReviewOwners(ctx context.Context, projectID, ownerID int64, title, body, link, withheldTitle string) {
 	recipients := map[int64]bool{}
 	var ordered []int64
 	add := func(uid int64) {
@@ -1954,7 +1991,7 @@ func (s *Service) notifyPeriodicReviewOwners(ctx context.Context, projectID, own
 		return
 	}
 	admins := map[int64]bool{}
-	if serverWide {
+	if withheldTitle != "" {
 		for _, uid := range ordered {
 			ok, err := s.userIsAdmin(ctx, uid)
 			if err != nil {
@@ -1965,11 +2002,11 @@ func (s *Service) notifyPeriodicReviewOwners(ctx context.Context, projectID, own
 	}
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		for _, uid := range ordered {
-			b := body
-			if serverWide && !admins[uid] {
-				b = "The report is shown to instance admins only: it was written from server-wide telemetry."
+			h, b := title, body
+			if withheldTitle != "" && !admins[uid] {
+				h, b = withheldTitle, "The report is shown to instance admins only: it was written from server-wide telemetry."
 			}
-			if _, err := t.storeNotice(ctx, uid, NotifyAudit, title, b, link); err != nil {
+			if _, err := t.storeNotice(ctx, uid, NotifyAudit, h, b, link); err != nil {
 				return err
 			}
 		}
@@ -2175,15 +2212,20 @@ func (s *Service) projectHasOnlyAdmins(ctx context.Context, projectID int64) (bo
 	return n == 0, nil
 }
 
-func marshalPeriodicAgentJob(m periodicreview.ModelChoice, prompt, repoURL, schema, permission string) (json.RawMessage, error) {
+// marshalPeriodicAgentJob is the input of one of a run's jobs. serverWide: the
+// run was collected with server-wide telemetry, so the job's session, whose last
+// message is the report or quotes it, isn't reported to the project.
+func marshalPeriodicAgentJob(m periodicreview.ModelChoice, prompt, repoURL, schema, permission string, tokenReadOnly, serverWide bool) (json.RawMessage, error) {
 	in := AgentJob{
-		CLI:        m.CLI,
-		Model:      m.Model,
-		Effort:     m.Effort,
-		Prompt:     prompt,
-		Repo:       repoURL,
-		Permission: permission,
-		JSONSchema: schema,
+		CLI:           m.CLI,
+		Model:         m.Model,
+		Effort:        m.Effort,
+		Prompt:        prompt,
+		Repo:          repoURL,
+		Permission:    permission,
+		TokenReadOnly: tokenReadOnly,
+		Unreported:    serverWide,
+		JSONSchema:    schema,
 	}
 	if permission == AgentRead {
 		in.ReadOnly = true

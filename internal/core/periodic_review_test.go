@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -904,7 +905,10 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 
 	// 1. Admin-only project: scheduled & manual runs DO include server-wide telemetry
 	// in the stored snapshot and LLM prompt; the report stays on the run (no project Page).
+	// An admin allows this one to file items, so what it files can be followed
+	// below; TestPeriodicReviewServerWideRunCannotWrite covers the default.
 	cfg := periodicreview.DefaultConfig()
+	cfg.AllowServerWideAutoFile = true
 	cfg.Enabled = true
 	cfg.TimeZone = "UTC"
 	cfg.Daily.Enabled = true
@@ -1026,7 +1030,7 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 	if ns := notices(ae.admin); len(ns) != 1 || !strings.Contains(ns[0].Body, "secret-host-job") {
 		t.Errorf("admin notice should carry the report summary: %+v", ns)
 	}
-	if ns := notices(lateOwner); len(ns) != 1 || strings.Contains(ns[0].Body, "secret-host-job") || strings.Contains(ns[0].URL, "/pages/") {
+	if ns := notices(lateOwner); len(ns) != 1 || strings.Contains(ns[0].Body, "secret-host-job") || strings.Contains(ns[0].Title, "finding") || strings.Contains(ns[0].URL, "/pages/") {
 		t.Errorf("non-admin owner's notice leaked the server-wide report: %+v", ns)
 	}
 
@@ -1048,7 +1052,7 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("viewer GetPeriodicReviewRun: %v", err)
 	}
-	if !asViewerOld.ReportWithheld || asViewerOld.Report != nil || asViewerOld.ReportText != "" ||
+	if !asViewerOld.ReportWithheld || asViewerOld.FindingsCount != 0 || asViewerOld.Report != nil || asViewerOld.ReportText != "" ||
 		len(asViewerOld.FiledIssues) != 0 || asViewerOld.PageID != nil {
 		t.Errorf("viewer GetPeriodicReviewRun leaked the server-wide run's report: %+v", asViewerOld)
 	}
@@ -1057,7 +1061,7 @@ func TestPeriodicReviewPrivacyAndScoping(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, r := range viewerList {
-		if r.ID == adminSchedDone.ID && (r.Summary != "" || len(r.FiledIssues) != 0 || r.PageID != nil) {
+		if r.ID == adminSchedDone.ID && (!r.ReportWithheld || r.FindingsCount != 0 || r.CoverageVerified != nil || r.CoveragePct != nil || r.Summary != "" || len(r.FiledIssues) != 0 || r.PageID != nil) {
 			t.Errorf("viewer ListPeriodicReviewRuns leaked the server-wide run's report: %+v", r)
 		}
 	}
@@ -1609,5 +1613,185 @@ func TestPeriodicReviewCLIHoursNoDoubleCountAndCodeRabbitOptIn(t *testing.T) {
 	}
 	if res.Snapshot.Backlog.UngroundedOpenIssues != 0 {
 		t.Errorf("UngroundedOpenIssues = %d, want 0 when project has 0 active goals", res.Snapshot.Backlog.UngroundedOpenIssues)
+	}
+}
+
+// serverWideReview is an admin-only project with a server-wide problem, so its
+// reviews are collected with server-wide telemetry.
+func serverWideReview(t *testing.T, change func(*periodicreview.Config)) *agentEnv {
+	t.Helper()
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+	nowMS := ae.s.nowMS()
+	ae.exec(`INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count)
+		VALUES ('secret-host-job', 'internal host error', 'host-1', 'error', ?, ?, 3, ?, 3)`, nowMS-1000, nowMS, nowMS-1000)
+	cfg := periodicreview.DefaultConfig()
+	cfg.Enabled = false
+	cfg.FallbackModels = []periodicreview.ModelChoice{{CLI: "claude", Model: "opus"}, {CLI: "claude", Model: "sonnet"}}
+	if change != nil {
+		change(&cfg)
+	}
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+		t.Fatal(err)
+	}
+	return ae
+}
+
+// A run collected with server-wide telemetry can't put any of it where the
+// project's members read: its agent's token writes nothing, on the first model
+// and on a fallback, and neither of its jobs reports its session (c10357).
+func TestPeriodicReviewServerWideRunCannotWrite(t *testing.T) {
+	ae := serverWideReview(t, nil)
+	existing := ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: "An open task"})
+	run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+	if err != nil || run.Snapshot == nil || !run.Snapshot.ServerWide {
+		t.Fatalf("trigger: run %+v err %v, want a server-wide run", run, err)
+	}
+
+	claim := ae.take()
+	checkReadOnly := func(claim *RunnerClaim) *Actor {
+		t.Helper()
+		if in := agentJobOf(t, claim); !in.Unreported || !strings.Contains(in.Prompt, "secret-host-job") || !strings.Contains(in.Prompt, "**Read-only run**") || strings.Contains(in.Prompt, "`auto_file_tasks=true`") {
+			t.Errorf("job: unreported %v, prompt:\n%s", in.Unreported, in.Prompt)
+		}
+		reviewer, err := ae.s.TokenActor(ae.ctx, claim.Token)
+		if err != nil || reviewer.Agent == "" {
+			t.Fatalf("reviewer's job token: actor %+v err %v", reviewer, err)
+		}
+		if !reviewer.ReadOnly || reviewer.Need(PermIssuesRead) != nil || reviewer.Need(PermSessionsReport) == nil {
+			t.Errorf("reviewer's token: read-only %v, permissions %v", reviewer.ReadOnly, reviewer.Permissions)
+		}
+		title, body := "secret-host-job keeps failing", "internal host error"
+		if _, err := ae.s.CreateIssue(ae.ctx, reviewer, IssueInput{Project: ae.p.Key, Title: title}); !errors.Is(err, ErrForbidden) {
+			t.Errorf("CreateIssue err = %v, want forbidden", err)
+		}
+		if _, err := ae.s.AddComment(ae.ctx, reviewer, existing.Key, body); !errors.Is(err, ErrForbidden) {
+			t.Errorf("AddComment err = %v, want forbidden", err)
+		}
+		if _, err := ae.s.CreatePage(ae.ctx, reviewer, PageInput{Title: &title, Body: &body, Project: Some(ae.p.Key)}); !errors.Is(err, ErrForbidden) {
+			t.Errorf("CreatePage err = %v, want forbidden", err)
+		}
+		return reviewer
+	}
+	checkReadOnly(claim)
+	ae.finish(claim.ID, "failed", nil, "model unavailable")
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	claim = ae.take()
+	if in := agentJobOf(t, claim); in.Model != "sonnet" {
+		t.Fatalf("fallback model = %q, want sonnet", in.Model)
+	}
+	reviewer := checkReadOnly(claim)
+
+	// An item the same agent identity filed in another session isn't this
+	// run's, whatever the report says and whatever the settings say by now.
+	allow := periodicreview.DefaultConfig()
+	allow.Enabled, allow.AllowServerWideAutoFile = false, true
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, allow); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := ae.issue(&Actor{User: ae.admin.User, Agent: reviewer.Agent}, IssueInput{Project: ae.p.Key, Title: "Filed elsewhere"})
+	ae.finish(claim.ID, "done", map[string]any{"answer": "Done.", "structured": map[string]any{
+		"summary": "secret-host-job keeps failing.", "overall_status": "attention", "check_results": []map[string]any{}, "findings": []map[string]any{},
+		"filed_items": []map[string]any{{"kind": "task", "key": elsewhere.Key, "title": "Filed elsewhere"}},
+	}}, "")
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	got, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID)
+	if err != nil || got.Report == nil {
+		t.Fatalf("run %+v err %v", got, err)
+	}
+	if len(got.FiledIssues) != 0 || !slices.ContainsFunc(got.Report.Findings, func(f periodicreview.Finding) bool {
+		return f.CheckID == "filed_items" && strings.Contains(f.Evidence, elsewhere.Key)
+	}) {
+		t.Errorf("filed %+v, findings %+v: want the claimed item dropped and reported", got.FiledIssues, got.Report.Findings)
+	}
+
+	// The coverage check reads the report, so its session goes unreported too.
+	if verify := agentJobOf(t, ae.take()); !verify.Unreported || verify.Permission != AgentRead || !strings.Contains(verify.Prompt, "secret-host-job") {
+		t.Errorf("verify job: unreported %v, permission %q", verify.Unreported, verify.Permission)
+	}
+}
+
+// Letting a server-wide run file items is an instance admin's choice, not a
+// project owner's or an agent's; it doesn't make the run's session reported.
+func TestPeriodicReviewServerWideAutoFileIsAnAdminsChoice(t *testing.T) {
+	ae := serverWideReview(t, nil)
+	owner := ae.user("plain_owner", false)
+	if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, "plain_owner", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := periodicreview.DefaultConfig()
+	cfg.Enabled, cfg.AllowServerWideAutoFile = false, true
+	for who, a := range map[string]*Actor{"a project owner": owner, "an admin's agent": {User: ae.admin.User, Agent: "anthropic/claude-opus-5-5"}} {
+		if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, a, ae.p.Key, cfg); !errors.Is(err, ErrForbidden) {
+			t.Errorf("%s turned it on: err %v", who, err)
+		}
+	}
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+		t.Fatal(err)
+	}
+	// Once an admin chose it, an owner's other changes keep it.
+	if v, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, owner, ae.p.Key, cfg); err != nil || !v.Config.AllowServerWideAutoFile {
+		t.Fatalf("owner's later save: %+v err %v", v, err)
+	}
+
+	ae = serverWideReview(t, func(c *periodicreview.Config) { c.AllowServerWideAutoFile = true })
+	if _, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily); err != nil {
+		t.Fatal(err)
+	}
+	claim := ae.take()
+	reviewer, err := ae.s.TokenActor(ae.ctx, claim.Token)
+	if err != nil || reviewer.ReadOnly {
+		t.Fatalf("allowed reviewer's token: actor %+v err %v", reviewer, err)
+	}
+	ae.issue(reviewer, IssueInput{Project: ae.p.Key, Title: "Filed by the reviewer"})
+	if !agentJobOf(t, claim).Unreported {
+		t.Error("the allowed run's session is reported: its last message is the withheld report")
+	}
+
+	// A run without server-wide telemetry files and reports as any job does.
+	if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, ae.user("viewer_u", false).User.Username, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceWeekly); err != nil {
+		t.Fatal(err)
+	}
+	if in := agentJobOf(t, ae.take()); in.TokenReadOnly || in.Unreported {
+		t.Errorf("shared project's job: token read-only %v, unreported %v", in.TokenReadOnly, in.Unreported)
+	}
+}
+
+// Whether a run was collected with server-wide telemetry is on its snapshot.
+// When that can't be read, the run is treated as if it was: it isn't shown to a
+// non-admin, and no job of it is started with a token that may write.
+func TestPeriodicReviewUnreadableSnapshotFailsClosed(t *testing.T) {
+	ae := serverWideReview(t, nil)
+	run, err := ae.s.TriggerPeriodicReview(ae.ctx, ae.admin, ae.p.Key, periodicreview.CadenceDaily)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.exec(`UPDATE periodic_review_runs SET snapshot_json = '{"server_wide": tru', findings_count = 3, report_json = '{"summary":"secret-host-job"}' WHERE id = ?`, run.ID)
+	viewer := ae.user("viewer_u", false)
+	if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, "viewer_u", "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ae.s.GetPeriodicReviewRun(ae.ctx, viewer, run.ID); err != nil || !got.ReportWithheld || got.Report != nil || got.FindingsCount != 0 {
+		t.Errorf("viewer's run = %+v err %v, want it withheld", got, err)
+	}
+	if list, err := ae.s.ListPeriodicReviewRuns(ae.ctx, viewer, ae.p.Key, "", 10); err != nil || len(list) != 1 || !list[0].ReportWithheld || list[0].Summary != "" || list[0].FindingsCount != 0 {
+		t.Errorf("viewer's list = %+v err %v, want it withheld", list, err)
+	}
+
+	ae.finish(ae.take().ID, "failed", nil, "model unavailable")
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	if got, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID); err != nil || got.Status != periodicreview.StatusFailed {
+		t.Errorf("run = %+v err %v, want it failed rather than tried on a fallback", got, err)
+	}
+	ae.exec(`UPDATE periodic_review_runs SET status = ?, finished_at = NULL WHERE id = ?`, periodicreview.StatusQueued, run.ID)
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	if got, err := ae.s.GetPeriodicReviewRun(ae.ctx, ae.admin, run.ID); err != nil || got.Status != periodicreview.StatusFailed || !strings.Contains(got.Error, "snapshot") {
+		t.Errorf("queued run = %+v err %v, want it failed for its snapshot", got, err)
+	}
+	if w := ae.rpoll(ae.admin, ae.box); w.Job != nil {
+		t.Errorf("a job was started for it: %+v", w.Job)
 	}
 }

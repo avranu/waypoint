@@ -1013,9 +1013,17 @@ func TestServerWidePromptRule(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.AutoFileTasks = true
+	const readOnly = "**Read-only run**"
+	if p := BuildReviewPrompt("WP", "", CadenceDaily, cfg, snap, Delta{}); !strings.Contains(p, readOnly) || strings.Contains(p, "`auto_file_tasks=true`") {
+		t.Errorf("server-wide review prompt doesn't say the run is read-only, or tells it to file")
+	}
+	if p := BuildReviewPrompt("WP", "", CadenceDaily, cfg, project, Delta{}); strings.Contains(p, readOnly) {
+		t.Errorf("project-only review prompt says the run is read-only")
+	}
+	cfg.AllowServerWideAutoFile = true
 	const rule = "Server-wide telemetry stays out of filed items"
 	if p := BuildReviewPrompt("WP", "", CadenceDaily, cfg, snap, Delta{}); !strings.Contains(p, rule) {
-		t.Errorf("server-wide review prompt lacks the filed-items rule")
+		t.Errorf("allowed server-wide review prompt lacks the filed-items rule")
 	}
 	if p := BuildReviewPrompt("WP", "", CadenceDaily, cfg, project, Delta{}); strings.Contains(p, rule) {
 		t.Errorf("project-only review prompt carries the server-wide filed-items rule")

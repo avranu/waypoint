@@ -22,6 +22,9 @@ const (
 	// its CLI: its Stop hook says the turn is read-only. Unlike
 	// runnerReadOnlyEnv it changes nothing the guard hook allows.
 	runnerReadJobEnv = "WAYPOINT_RUNNER_READ_JOB"
+	// runnerUnreportedEnv marks a job whose session wp's hooks don't report:
+	// its last message holds what the project's members may not all read.
+	runnerUnreportedEnv = "WAYPOINT_RUNNER_UNREPORTED"
 )
 
 // pictureReadAllowed: path is an image file of the user's that the session

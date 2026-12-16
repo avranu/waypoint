@@ -45,6 +45,7 @@ type agentJob struct {
 	Push          bool   `json:"push"`
 	ReadOnly      bool   `json:"read_only"`
 	Permission    string `json:"permission"` // read, edit (the default), edit_run
+	Unreported    bool   `json:"unreported"` // its session isn't reported (runnerUnreportedEnv)
 	JSONSchema    string `json:"json_schema"`
 	CommitMessage string `json:"commit_message"`
 	// ProtectPaths are globs of files the commits may not touch.

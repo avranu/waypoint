@@ -219,6 +219,8 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 	noAutoTasks := fs.Bool("no-auto-tasks", false, "disallow auto-filing Waypoint tasks")
 	autoReqs := fs.Bool("auto-requests", false, "allow periodic reviewer to auto-file human requests")
 	noAutoReqs := fs.Bool("no-auto-requests", false, "disallow auto-filing human requests")
+	allowSWAutoFile := fs.Bool("allow-server-wide-auto-file", false, "let reviews that read admin-only server-wide telemetry file items anyone in the project can read (an admin's choice)")
+	noSWAutoFile := fs.Bool("no-server-wide-auto-file", false, "keep reviews that read server-wide telemetry read-only: they report to admins and file nothing")
 	timezone := fs.String("timezone", "", "`TZ`: IANA time zone (e.g. UTC, America/Chicago)")
 
 	pos, err := c.parse(fs, args)
@@ -249,6 +251,9 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 	}
 	if *autoReqs && *noAutoReqs {
 		return c.usage("--auto-requests and --no-auto-requests cannot be used together")
+	}
+	if *allowSWAutoFile && *noSWAutoFile {
+		return c.usage("--allow-server-wide-auto-file and --no-server-wide-auto-file cannot be used together")
 	}
 	if *checkID != "" && *addCheckID != "" {
 		return c.usage("--check and --add-check cannot be used together")
@@ -322,6 +327,14 @@ func cmdHealthReviewConfig(c *cli, args []string) error {
 	}
 	if *noAutoReqs {
 		cfg.AutoFileRequests = false
+		modified = true
+	}
+	if *allowSWAutoFile {
+		cfg.AllowServerWideAutoFile = true
+		modified = true
+	}
+	if *noSWAutoFile {
+		cfg.AllowServerWideAutoFile = false
 		modified = true
 	}
 
@@ -667,7 +680,8 @@ func formatHealthReviewStatus(view core.PeriodicReviewConfigView, includeChecks 
 	} else {
 		b.WriteString("  coverage verify: disabled\n")
 	}
-	fmt.Fprintf(&b, "  auto-filing:     tasks=%s, requests=%s\n", periodicOnOff(cfg.AutoFileTasks), periodicOnOff(cfg.AutoFileRequests))
+	fmt.Fprintf(&b, "  auto-filing:     tasks=%s, requests=%s, server-wide runs=%s\n",
+		periodicOnOff(cfg.AutoFileTasks), periodicOnOff(cfg.AutoFileRequests), periodicOnOff(cfg.AllowServerWideAutoFile))
 
 	b.WriteString("\nSchedules:\n")
 	tw := tabwriter.NewWriter(&b, 0, 2, 2, ' ', 0)
@@ -763,8 +777,12 @@ func formatHealthReviewRunsTable(runs []core.PeriodicReviewRunSummary) string {
 			page = "-"
 		}
 		started := r.StartedAt.UTC().Format("2006-01-02 15:04Z")
-		_, _ = fmt.Fprintf(tw, "#%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
-			r.ID, r.Cadence, r.PeriodKey, r.Status, model, r.FindingsCount, filed, cov, page, started)
+		findings := strconv.Itoa(r.FindingsCount)
+		if r.ReportWithheld {
+			findings = "admins only"
+		}
+		_, _ = fmt.Fprintf(tw, "#%d\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			r.ID, r.Cadence, r.PeriodKey, r.Status, model, findings, filed, cov, page, started)
 	}
 	_ = tw.Flush()
 	return b.String()

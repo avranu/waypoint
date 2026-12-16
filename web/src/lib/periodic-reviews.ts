@@ -43,6 +43,8 @@ export interface PeriodicReviewConfig {
   verify_model: PeriodicReviewModelChoice
   auto_file_tasks: boolean
   auto_file_requests: boolean
+  /** Runs that read admin-only server-wide telemetry may file items too. */
+  allow_server_wide_auto_file?: boolean
   daily: PeriodicReviewCadenceSchedule
   weekly: PeriodicReviewCadenceSchedule
   monthly: PeriodicReviewCadenceSchedule
@@ -388,6 +390,8 @@ export interface PeriodicReviewRunSummary {
   coverage_checked?: number
   coverage_total?: number
   summary?: string
+  /** The report was written from server-wide telemetry this viewer can't see. */
+  report_withheld?: boolean
   error?: string
   started_at: string
   finished_at?: string | null
