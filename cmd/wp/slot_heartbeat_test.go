@@ -785,3 +785,44 @@ func TestSessionGitHeadersBoundedWhenGitHangs(t *testing.T) {
 		t.Error("a cancelled caller's read was cached")
 	}
 }
+
+// Audit 4823.3: a git slower than the heartbeat's whole request budget costs
+// the heartbeat its branch, not the request that keeps the session alive.
+func TestSlotHeartbeatLandsWhenGitHangs(t *testing.T) {
+	slotEnv(t)
+	t.Setenv(slotHeldEnv, "")
+	t.Setenv(runnerJobEnv, "")
+	t.Setenv(slotHeartbeatEnv, "")
+	t.Setenv("WAYPOINT_AGENT", "google/antigravity")
+	t.Setenv("WAYPOINT_SESSION", "slot-slow-git-sess")
+	t.Setenv("WAYPOINT_TOKEN", "tok-test")
+	landed := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/sessions/heartbeat" {
+			select {
+			case landed <- struct{}{}:
+			default:
+			}
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	oldInit, oldInt, oldReq, oldGit := slotHeartbeatInitial, slotHeartbeatInterval, slotHeartbeatRequest, sessionGitTimeout
+	slotHeartbeatInitial, slotHeartbeatInterval = 10*time.Millisecond, 10*time.Millisecond
+	slotHeartbeatRequest, sessionGitTimeout = time.Second, 1500*time.Millisecond
+	t.Cleanup(func() {
+		slotHeartbeatInitial, slotHeartbeatInterval, slotHeartbeatRequest, sessionGitTimeout = oldInit, oldInt, oldReq, oldGit
+	})
+	hang, _ := hangingGit(t)
+	hang()
+
+	var out, errb bytes.Buffer
+	stop := (&cli{out: &out, err: &errb}).startSlotHeartbeat(t.Context())
+	defer stop()
+	select {
+	case <-landed:
+	case <-time.After(20 * time.Second):
+		t.Fatal("no heartbeat reached the server while git hung")
+	}
+}

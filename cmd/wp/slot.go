@@ -35,10 +35,12 @@ var slotKillGrace = 1500 * time.Millisecond
 // slotHeartbeatInitial and slotHeartbeatInterval control how often `wp slot`
 // / `wp test` heartbeats the calling agent session while queued or running
 // locally, so agent_sessions.last_seen_at stays fresh during long local test
-// runs (WP-2458). Overridden in tests.
+// runs (WP-2458). slotHeartbeatRequest bounds one heartbeat's request.
+// Overridden in tests.
 var (
 	slotHeartbeatInitial  = 15 * time.Second
 	slotHeartbeatInterval = 2 * time.Minute
+	slotHeartbeatRequest  = 5 * time.Second
 )
 
 const slotHeartbeatEnv = "WAYPOINT_SLOT_HEARTBEAT"
@@ -392,9 +394,12 @@ func (c *cli) startSlotHeartbeat(ctx context.Context) func() {
 	go func() {
 		defer close(done)
 		send := func() bool {
-			rctx, rcancel := context.WithTimeout(hbCtx, 5*time.Second)
+			// The git read has its own bound (sessionGitTimeout). It must not
+			// come out of the request's: a slow git would then leave no time to
+			// say the session is alive.
+			repo, branch := c.refreshSessionGitHeaders(hbCtx, cwd)
+			rctx, rcancel := context.WithTimeout(hbCtx, slotHeartbeatRequest)
 			defer rcancel()
-			repo, branch := c.refreshSessionGitHeaders(rctx, cwd)
 			_, err := c.callCtx(rctx, "POST", "/api/v1/sessions/heartbeat", map[string]any{
 				"branch": branch,
 				"repo":   repo,
