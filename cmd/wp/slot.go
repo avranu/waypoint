@@ -366,9 +366,9 @@ func (c *cli) startSlotHeartbeat(ctx context.Context) func() {
 	go func() {
 		defer close(done)
 		send := func() bool {
-			repo, branch := c.refreshSessionGitHeaders(cwd)
 			rctx, rcancel := context.WithTimeout(hbCtx, 5*time.Second)
 			defer rcancel()
+			repo, branch := c.refreshSessionGitHeaders(rctx, cwd)
 			_, err := c.callCtx(rctx, "POST", "/api/v1/sessions/heartbeat", map[string]any{
 				"branch": branch,
 				"repo":   repo,

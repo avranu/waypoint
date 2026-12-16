@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -436,7 +437,7 @@ func TestSlotHeartbeatOptOut5xxAndConcurrentRace(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for range 20 {
-					_, _ = c.sessionGitHeaders(repoDir)
+					_, _ = c.sessionGitHeaders(t.Context(), repoDir)
 					_, _ = c.harnessModelEffort("antigravity", "slot-hb-misc")
 				}
 			}()
@@ -450,7 +451,7 @@ func TestSlotHeartbeatOptOut5xxAndConcurrentRace(t *testing.T) {
 	})
 }
 
-// Audit 4743.5 & 4743.17: Unit tests for readGitHeaders/sessionGitHeaders and
+// Audit 4743.5 & 4743.17: Unit tests for refreshSessionGitHeaders/sessionGitHeaders and
 // addSessionHeaders covering mid-rebase head-name recovery, truly detached HEAD,
 // repo without remote, non-git cwd, per-dir caching, and WAYPOINT_RUNNER_JOB.
 func TestSessionGitHeadersAndAddSessionHeaders(t *testing.T) {
@@ -466,9 +467,9 @@ func TestSessionGitHeadersAndAddSessionHeaders(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(rebaseDir, "head-name"), []byte("refs/heads/feat/rebasing\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				repo, branch := readGitHeaders(dir)
+				repo, branch := (&cli{}).refreshSessionGitHeaders(t.Context(), dir)
 				if repo != "me/app" || branch != "feat/rebasing" {
-					t.Fatalf("readGitHeaders(%s) = (%q, %q), want (me/app, feat/rebasing)", sub, repo, branch)
+					t.Fatalf("git headers(%s) = (%q, %q), want (me/app, feat/rebasing)", sub, repo, branch)
 				}
 			})
 		}
@@ -477,9 +478,9 @@ func TestSessionGitHeadersAndAddSessionHeaders(t *testing.T) {
 	t.Run("truly detached HEAD returns empty branch and omits X-Waypoint-Branch", func(t *testing.T) {
 		dir := initCommittedGitRepo(t, "feat/detached", "https://git.example.com/me/app.git")
 		runGitIn(t, dir, "checkout", "--detach", "HEAD")
-		repo, branch := readGitHeaders(dir)
+		repo, branch := (&cli{}).refreshSessionGitHeaders(t.Context(), dir)
 		if repo != "me/app" || branch != "" {
-			t.Fatalf("truly detached readGitHeaders = (%q, %q), want (me/app, \"\")", repo, branch)
+			t.Fatalf("truly detached git headers = (%q, %q), want (me/app, \"\")", repo, branch)
 		}
 
 		origWD, err := os.Getwd()
@@ -511,17 +512,35 @@ func TestSessionGitHeadersAndAddSessionHeaders(t *testing.T) {
 
 	t.Run("repo without remote returns branch and empty repo", func(t *testing.T) {
 		dir := initCommittedGitRepo(t, "feat/no-remote", "")
-		repo, branch := readGitHeaders(dir)
+		repo, branch := (&cli{}).refreshSessionGitHeaders(t.Context(), dir)
 		if repo != "" || branch != "feat/no-remote" {
-			t.Fatalf("no-remote readGitHeaders = (%q, %q), want (\"\", feat/no-remote)", repo, branch)
+			t.Fatalf("no-remote git headers = (%q, %q), want (\"\", feat/no-remote)", repo, branch)
 		}
 	})
 
 	t.Run("non-git cwd returns empty repo and branch", func(t *testing.T) {
 		dir := t.TempDir()
-		repo, branch := readGitHeaders(dir)
+		repo, branch := (&cli{}).refreshSessionGitHeaders(t.Context(), dir)
 		if repo != "" || branch != "" {
-			t.Fatalf("non-git readGitHeaders = (%q, %q), want (\"\", \"\")", repo, branch)
+			t.Fatalf("non-git git headers = (%q, %q), want (\"\", \"\")", repo, branch)
+		}
+	})
+
+	// Audit 4742.5: a bare repository and a .git directory have a HEAD but are
+	// no work tree, so the headers say nothing there, as gitInfo does.
+	t.Run("bare repo and .git dir return empty repo and branch", func(t *testing.T) {
+		dir := initCommittedGitRepo(t, "feat/inside", "https://git.example.com/me/app.git")
+		bare := t.TempDir()
+		runGitIn(t, bare, "init", "--bare", "-b", "feat/bare")
+		runGitIn(t, bare, "remote", "add", "origin", "https://git.example.com/me/app.git")
+		for _, d := range []string{bare, filepath.Join(dir, ".git")} {
+			repo, branch := (&cli{}).refreshSessionGitHeaders(t.Context(), d)
+			if repo != "" || branch != "" {
+				t.Errorf("git headers in %s = (%q, %q), want none", d, repo, branch)
+			}
+			if r, b, _ := gitInfo(d); r != "" || b != "" {
+				t.Errorf("gitInfo in %s = (%q, %q), want none", d, r, b)
+			}
 		}
 	})
 
@@ -529,22 +548,22 @@ func TestSessionGitHeadersAndAddSessionHeaders(t *testing.T) {
 		dir1 := initCommittedGitRepo(t, "feat/cache-1", "https://git.example.com/me/app1.git")
 		dir2 := initCommittedGitRepo(t, "feat/cache-2", "https://git.example.com/me/app2.git")
 		c := &cli{}
-		repo, branch := c.sessionGitHeaders(dir1)
+		repo, branch := c.sessionGitHeaders(t.Context(), dir1)
 		if repo != "me/app1" || branch != "feat/cache-1" {
 			t.Fatalf("first sessionGitHeaders = (%q, %q)", repo, branch)
 		}
 		// Switch branch on disk; cached call must return old branch until refreshed.
 		runGitIn(t, dir1, "checkout", "-b", "feat/cache-1-new")
-		repo, branch = c.sessionGitHeaders(dir1)
+		repo, branch = c.sessionGitHeaders(t.Context(), dir1)
 		if repo != "me/app1" || branch != "feat/cache-1" {
 			t.Fatalf("expected cached branch feat/cache-1, got (%q, %q)", repo, branch)
 		}
-		repo, branch = c.refreshSessionGitHeaders(dir1)
+		repo, branch = c.refreshSessionGitHeaders(t.Context(), dir1)
 		if repo != "me/app1" || branch != "feat/cache-1-new" {
 			t.Fatalf("refreshSessionGitHeaders = (%q, %q), want (me/app1, feat/cache-1-new)", repo, branch)
 		}
 		// Different directory bypasses cache.
-		repo, branch = c.sessionGitHeaders(dir2)
+		repo, branch = c.sessionGitHeaders(t.Context(), dir2)
 		if repo != "me/app2" || branch != "feat/cache-2" {
 			t.Fatalf("dir2 sessionGitHeaders = (%q, %q), want (me/app2, feat/cache-2)", repo, branch)
 		}
@@ -649,5 +668,116 @@ func TestSlotHeartbeatWhileQueuedForSlot(t *testing.T) {
 	}
 	if !ran.Load() {
 		t.Fatal("the queued command never ran")
+	}
+}
+
+// hangingGit puts a git first on PATH that answers until hang is called. From
+// then on it never does, and its child keeps its output open; ran is a file
+// that exists once a hanging one was started.
+func hangingGit(t *testing.T) (hang func(), ran string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script as git")
+	}
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	flag := filepath.Join(bin, "hang")
+	ran = filepath.Join(bin, "ran")
+	script := "#!/bin/sh\nif [ ! -e '" + flag + "' ]; then exec '" + git + "' \"$@\"; fi\n: > '" + ran + "'\nsleep 20\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o700); err != nil { // #nosec G306 -- a test's own script must be executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() {
+		if err := os.WriteFile(flag, nil, 0o600); err != nil {
+			t.Error(err)
+		}
+	}, ran
+}
+
+// PR 815 c10468: a git that hangs under the heartbeat must not keep `wp slot`
+// or `wp test` from exiting once its command is done.
+func TestSlotExitsWhenHeartbeatGitHangs(t *testing.T) {
+	slotEnv(t)
+	t.Setenv(slotHeldEnv, "")
+	t.Setenv(runnerJobEnv, "")
+	t.Setenv(slotHeartbeatEnv, "")
+	t.Setenv("WAYPOINT_AGENT", "google/antigravity")
+	t.Setenv("WAYPOINT_SESSION", "slot-hang-sess")
+	t.Setenv("WAYPOINT_TOKEN", "tok-test")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	oldInit, oldInt := slotHeartbeatInitial, slotHeartbeatInterval
+	slotHeartbeatInitial, slotHeartbeatInterval = 10*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { slotHeartbeatInitial, slotHeartbeatInterval = oldInit, oldInt })
+	hang, ran := hangingGit(t)
+
+	var out, errb bytes.Buffer
+	c := &cli{out: &out, err: &errb}
+	var finished time.Time
+	code, err := c.runInSlotDoWith("hangtest", 1, slotRun{}, "", nil, nil, func(ctx context.Context, env []string) (int, error) {
+		hang()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			if _, err := os.Stat(ran); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Error("the heartbeat never ran git")
+				break
+			}
+		}
+		finished = time.Now()
+		return 0, nil
+	})
+	if err != nil || code != 0 {
+		t.Fatalf("runInSlotDoWith: code=%d err=%v", code, err)
+	}
+	if took := time.Since(finished); took > 10*time.Second {
+		t.Fatalf("slot exit took %s after the command finished, waiting on the heartbeat's git", took)
+	}
+}
+
+// A hung git costs a command one bounded wait, however many requests it
+// makes, and doesn't wipe a branch read before.
+func TestSessionGitHeadersBoundedWhenGitHangs(t *testing.T) {
+	dir := initCommittedGitRepo(t, "feat/known", "https://git.example.com/me/app.git")
+	known := &cli{}
+	if repo, branch := known.sessionGitHeaders(t.Context(), dir); repo != "me/app" || branch != "feat/known" {
+		t.Fatalf("git headers = (%q, %q)", repo, branch)
+	}
+	hang, _ := hangingGit(t)
+	hang()
+	old := sessionGitTimeout
+	sessionGitTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { sessionGitTimeout = old })
+
+	if repo, branch := known.refreshSessionGitHeaders(t.Context(), dir); repo != "me/app" || branch != "feat/known" {
+		t.Errorf("refresh under a hung git = (%q, %q), want what was known", repo, branch)
+	}
+	fresh := &cli{}
+	start := time.Now()
+	if repo, branch := fresh.sessionGitHeaders(t.Context(), dir); repo != "" || branch != "" {
+		t.Errorf("hung git headers = (%q, %q), want none", repo, branch)
+	}
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("hung git held the request for %s", took)
+	}
+	if !fresh.gitHeaderSet {
+		t.Error("a hung read isn't cached, so every request waits again")
+	}
+
+	// A caller that gave up says nothing about git: the next one asks again.
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	again := &cli{}
+	again.sessionGitHeaders(gone, dir)
+	if again.gitHeaderSet {
+		t.Error("a cancelled caller's read was cached")
 	}
 }

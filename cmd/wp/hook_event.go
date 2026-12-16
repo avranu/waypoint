@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -385,7 +386,7 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 	}
 	req.Header.Set("X-Waypoint-Machine", cmpStr(os.Getenv("WAYPOINT_MACHINE"), machineName()))
 	if cwd != "" && strings.TrimSpace(os.Getenv(runnerJobEnv)) == "" {
-		repo, branch := c.sessionGitHeaders(cwd)
+		repo, branch := c.sessionGitHeaders(req.Context(), cwd)
 		if branch != "" {
 			req.Header.Set("X-Waypoint-Branch", branch)
 		}
@@ -395,73 +396,41 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 	}
 }
 
-// readGitHeaders resolves the repository slug and current branch for cwd
-// without caching (WP-2458). During an active git rebase (detached HEAD with
-// rebase-merge/head-name or rebase-apply/head-name), it recovers the real
-// branch name. For a truly detached HEAD (not rebasing), branch is empty so
-// X-Waypoint-Branch never clobbers a recorded branch with "(detached <sha>)".
-// Outside a git work tree both are empty.
-func readGitHeaders(cwd string) (repo, branch string) {
-	if cwd == "" {
-		return "", ""
-	}
-	git := func(args ...string) string {
-		cmd := exec.Command("git", append([]string{"-C", cwd}, args...)...) // #nosec G204 -- fixed subcommand; cwd is the working directory
-		out, err := cmd.Output()
-		if err != nil {
-			return ""
-		}
-		return strings.TrimSpace(string(out))
-	}
-	branch = git("symbolic-ref", "--short", "-q", "HEAD")
-	if branch == "" {
-		if git("rev-parse", "--is-inside-work-tree") != "true" {
-			return "", ""
-		}
-		if gitDir := git("rev-parse", "--git-dir"); gitDir != "" {
-			if !filepath.IsAbs(gitDir) {
-				gitDir = filepath.Join(cwd, gitDir)
-			}
-			for _, sub := range []string{"rebase-merge", "rebase-apply"} {
-				// #nosec G304 -- path derived from git rev-parse --git-dir
-				if raw, err := os.ReadFile(filepath.Join(gitDir, sub, "head-name")); err == nil {
-					if rest, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "refs/heads/"); ok && rest != "" {
-						branch = rest
-						break
-					}
-				}
-			}
-		}
-	}
-	remote := git("remote", "get-url", "origin")
-	if remote == "" {
-		if first := strings.Fields(git("remote")); len(first) > 0 && codeindex.CheckRef(first[0]) == nil {
-			remote = git("remote", "get-url", first[0])
-		}
-	}
-	if r, err := repoFromRemote(remote); err == nil {
-		repo = r
-	}
-	return repo, branch
-}
+// sessionGitTimeout bounds the git calls behind the branch and repo headers:
+// they go out with every request, so a git that hangs (a dead network mount,
+// a credential prompt) must cost a bounded wait, not the command.
+var sessionGitTimeout = 3 * time.Second
 
 // refreshSessionGitHeaders re-reads git branch/repo for cwd and updates the
-// per-directory cache on c (WP-2458).
-func (c *cli) refreshSessionGitHeaders(cwd string) (repo, branch string) {
+// per-directory cache on c (WP-2458). A read that ctx or sessionGitTimeout cut
+// short keeps what the cache already says about cwd; with nothing cached, it
+// is cached as empty so the rest of the command doesn't wait again.
+func (c *cli) refreshSessionGitHeaders(ctx context.Context, cwd string) (repo, branch string) {
 	if cwd == "" {
 		return "", ""
 	}
-	repo, branch = readGitHeaders(cwd)
+	gctx, cancel := context.WithTimeout(ctx, sessionGitTimeout)
+	defer cancel()
+	g := gitDir{ctx: gctx, dir: cwd}.identity()
 	c.gitHeaderMu.Lock()
-	c.gitHeaderDir, c.gitHeaderRepo, c.gitHeaderBranch, c.gitHeaderSet = cwd, repo, branch, true
-	c.gitHeaderMu.Unlock()
-	return repo, branch
+	defer c.gitHeaderMu.Unlock()
+	if gctx.Err() != nil {
+		if c.gitHeaderSet && c.gitHeaderDir == cwd {
+			return c.gitHeaderRepo, c.gitHeaderBranch
+		}
+		if ctx.Err() != nil {
+			return "", "" // the caller gave up; that says nothing about git
+		}
+		g = gitFacts{}
+	}
+	c.gitHeaderDir, c.gitHeaderRepo, c.gitHeaderBranch, c.gitHeaderSet = cwd, g.Repo, g.workBranch(), true
+	return c.gitHeaderRepo, c.gitHeaderBranch
 }
 
 // sessionGitHeaders resolves the repository slug and current branch for cwd,
 // caching per directory on c so repeated HTTP calls in one wp invocation do
 // not re-run git (WP-2458). Outside a git work tree both are empty.
-func (c *cli) sessionGitHeaders(cwd string) (repo, branch string) {
+func (c *cli) sessionGitHeaders(ctx context.Context, cwd string) (repo, branch string) {
 	if cwd == "" {
 		return "", ""
 	}
@@ -472,7 +441,7 @@ func (c *cli) sessionGitHeaders(cwd string) (repo, branch string) {
 		return repo, branch
 	}
 	c.gitHeaderMu.Unlock()
-	return c.refreshSessionGitHeaders(cwd)
+	return c.refreshSessionGitHeaders(ctx, cwd)
 }
 
 // sessionIn is the session a command run in dir belongs to: the one that
@@ -558,6 +527,7 @@ type gitFacts struct {
 	Repo     string // owner/name
 	Branch   string // "" outside a work tree
 	Detached bool   // Branch is the "(detached <sha>)" form, made with rev-parse
+	Rebasing string // the branch a rebase under way detached HEAD from; "" otherwise
 	Worktree bool   // a linked worktree
 	Root     string // the repository's main checkout, from the common git dir; "" when it doesn't say
 }
@@ -569,34 +539,84 @@ func gitInfo(dir string) (repo, branch string, worktree bool) {
 	return g.Repo, g.Branch, g.Worktree
 }
 
-// gitFactsAt is gitInfo and the rest of what its git calls say.
-func gitFactsAt(dir string) gitFacts {
-	git := func(args ...string) string {
-		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...) // #nosec G204 -- fixed arguments; dir is the hook's cwd
-		out, err := cmd.Output()
-		if err != nil {
-			return ""
-		}
-		return strings.TrimSpace(string(out))
+// workBranch is the branch being worked on: the one checked out, or the one a
+// rebase will put back. "" on a HEAD detached for any other reason, which
+// names no branch.
+func (g gitFacts) workBranch() string {
+	if g.Detached {
+		return g.Rebasing
 	}
+	return g.Branch
+}
+
+// gitDir runs git in dir until ctx ends. Everything wp says about the work
+// tree a command runs in is read through it.
+type gitDir struct {
+	ctx context.Context
+	dir string
+}
+
+// out is the trimmed output of git with args; "" when it fails.
+func (d gitDir) out(args ...string) string {
+	cmd := exec.CommandContext(d.ctx, "git", append([]string{"-C", d.dir}, args...)...) // #nosec G204 -- fixed arguments; dir is the hook's or the command's cwd
+	// A child git started can outlive it holding the pipe.
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// identity is which repository and branch dir is a work tree of; empty
+// outside one (a bare repository, or inside .git, included).
+func (d gitDir) identity() gitFacts {
 	var g gitFacts
-	if git("rev-parse", "--is-inside-work-tree") != "true" {
+	if d.out("rev-parse", "--is-inside-work-tree") != "true" {
 		return g
 	}
-	g.Branch = git("symbolic-ref", "--short", "-q", "HEAD")
+	g.Branch = d.out("symbolic-ref", "--short", "-q", "HEAD")
 	if g.Branch == "" {
-		g.Branch, g.Detached = "(detached "+git("rev-parse", "--short", "HEAD")+")", true
+		g.Branch, g.Detached = "(detached "+d.out("rev-parse", "--short", "HEAD")+")", true
+		g.Rebasing = rebasingBranch(d.out("rev-parse", "--absolute-git-dir"))
 	}
-	remote := git("remote", "get-url", "origin")
+	remote := d.out("remote", "get-url", "origin")
 	if remote == "" {
-		if first := strings.Fields(git("remote")); len(first) > 0 && codeindex.CheckRef(first[0]) == nil {
-			remote = git("remote", "get-url", first[0])
+		if first := strings.Fields(d.out("remote")); len(first) > 0 && codeindex.CheckRef(first[0]) == nil {
+			remote = d.out("remote", "get-url", first[0])
 		}
 	}
 	if r, err := repoFromRemote(remote); err == nil {
 		g.Repo = r
 	}
-	gd, cd := git("rev-parse", "--absolute-git-dir"), git("rev-parse", "--path-format=absolute", "--git-common-dir")
+	return g
+}
+
+// rebasingBranch is the branch a rebase under way in gitDir detached HEAD from.
+func rebasingBranch(gitDir string) string {
+	if gitDir == "" {
+		return ""
+	}
+	for _, sub := range []string{"rebase-merge", "rebase-apply"} {
+		raw, err := os.ReadFile(filepath.Join(gitDir, sub, "head-name")) // #nosec G304 -- path from git rev-parse --absolute-git-dir
+		if err != nil {
+			continue
+		}
+		if b, ok := strings.CutPrefix(strings.TrimSpace(string(raw)), "refs/heads/"); ok && b != "" {
+			return b
+		}
+	}
+	return ""
+}
+
+// gitFactsAt is gitInfo and the rest of what its git calls say.
+func gitFactsAt(dir string) gitFacts {
+	d := gitDir{ctx: context.Background(), dir: dir}
+	g := d.identity()
+	if g.Branch == "" {
+		return g
+	}
+	gd, cd := d.out("rev-parse", "--absolute-git-dir"), d.out("rev-parse", "--path-format=absolute", "--git-common-dir")
 	g.Worktree = gd != "" && cd != "" && filepath.Clean(gd) != filepath.Clean(cd)
 	if cd != "" && filepath.Base(filepath.Clean(cd)) == ".git" {
 		g.Root = filepath.Dir(filepath.Clean(cd))
