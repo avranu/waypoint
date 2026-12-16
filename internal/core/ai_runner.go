@@ -67,6 +67,8 @@ type runnerNoToolsKey struct{}
 // from llmToolsOf(ctx) == nil so fallback/error paths in tool-capable callers
 // (like held checks or stage arbiters) never silently lose checkout tools, and
 // multi-turn tool-using PR reviews keep Read/Grep/Glob + 5m caching (WP-2488).
+// Apply it only to the runChain call itself, not to a ctx shared with other
+// runner-backed calls; a ctx that also carries withLLMTools never loses tools.
 func withRunnerNoTools(ctx context.Context) context.Context {
 	return context.WithValue(ctx, runnerNoToolsKey{}, true)
 }
@@ -417,7 +419,7 @@ func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prom
 		return fail("unavailable", oldRunnerWhy(online, jobNeeds{cli: cm.CLI}), nil)
 	}
 	call := max(perCall, runnerCallMin)
-	in := AgentJob{CLI: cm.CLI, Model: cm.Model, Prompt: strings.TrimSpace(system + "\n\n" + prompt), Repo: sc.repo, Base: sc.base, ReadOnly: true, Permission: AgentRead, NoTools: runnerNoToolsOf(ctx)}
+	in := AgentJob{CLI: cm.CLI, Model: cm.Model, Prompt: strings.TrimSpace(system + "\n\n" + prompt), Repo: sc.repo, Base: sc.base, ReadOnly: true, Permission: AgentRead, NoTools: runnerNoToolsOf(ctx) && llmToolsOf(ctx) == nil}
 	if schema != nil {
 		b, _ := json.Marshal(schema)
 		in.JSONSchema = string(b)

@@ -244,7 +244,7 @@ func TestSecondReadsBatchByFileAndFallbackOnOmission(t *testing.T) {
 	}
 }
 
-// WP-2488: guaranteed single-turn NoTools jobs (such as audit combine and
+// WP-2488: single-turn NoTools jobs (such as audit combine and
 // tool-less thread replies) pass --tools "" and DISABLE_PROMPT_CACHING=1
 // without --allowedTools, CLAUDE_CODE_PROMPT_CACHE_TTL, or
 // --exclude-dynamic-system-prompt-sections, while tool-using read-only jobs

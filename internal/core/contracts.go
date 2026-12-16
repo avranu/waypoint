@@ -242,12 +242,14 @@ type AgentJob struct {
 	Branch   string `json:"branch,omitempty"` // create this branch
 	Push     bool   `json:"push,omitempty"`
 	ReadOnly bool   `json:"read_only,omitempty"`
-	// NoTools marks a guaranteed single-turn read-only job (e.g. thread reply
-	// or audit combine) that needs no checkout tools: Claude Code disables
-	// built-in tools (--tools "") and prompt caching (DISABLE_PROMPT_CACHING=1)
-	// so unshared 1-shot prompts do not pay tool-schema overhead or a
-	// cache-write surcharge that is never read back; opencode denies all tools
-	// via OPENCODE_PERMISSION; other CLIs stay read-only (WP-2488).
+	// NoTools marks a read-only job meant to finish in one turn (e.g. thread
+	// reply or audit combine) that needs no checkout tools: Claude Code
+	// disables built-in tools (--tools "") and prompt caching
+	// (DISABLE_PROMPT_CACHING=1) so unshared 1-shot prompts do not pay
+	// tool-schema overhead or a cache-write surcharge that is never read
+	// back. The empty tool list is what keeps it single-turn; no turn cap is
+	// set. opencode denies all tools via OPENCODE_PERMISSION; other CLIs stay
+	// read-only with their checkout tools (WP-2488).
 	NoTools bool `json:"no_tools,omitempty"`
 	// Permission is what the agent may do in its checkout: AgentRead (look,
 	// change nothing), AgentEdit (the default: change files) or AgentEditRun

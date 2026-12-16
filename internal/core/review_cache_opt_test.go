@@ -443,6 +443,19 @@ func TestRunnerJobNoToolsValidationAndPropagation(t *testing.T) {
 		t.Fatalf("plain chain err = %v", r.err)
 	}
 
+	// Both markers on one ctx (a tool-capable call nested under a NoTools ctx):
+	// withLLMTools wins and the job keeps its checkout tools.
+	bothCtx := withLLMTools(withRunnerNoTools(ctx), &llmToolConfig{runnerSystem: reviewSystemRunner})
+	doneBoth := ae.startChain(bothCtx, []ChainModel{{CLI: "claude", Model: "sonnet"}})
+	claimB := ae.takeSoon()
+	if inB := agentJobOf(t, claimB); inB.NoTools {
+		t.Errorf("job under both NoTools and llm-tools markers has NoTools=true, want false")
+	}
+	ae.finish(claimB.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, "")
+	if r := ae.result(doneBoth); r.err != nil {
+		t.Fatalf("both-markers chain err = %v", r.err)
+	}
+
 	// With withLLMTools (reviewPR / verify path): runnerAttempt keeps NoTools=false.
 	toolCtx := withLLMTools(ctx, &llmToolConfig{runnerSystem: reviewSystemRunner})
 	doneTools := ae.startChain(toolCtx, []ChainModel{{CLI: "claude", Model: "sonnet"}})
@@ -454,5 +467,28 @@ func TestRunnerJobNoToolsValidationAndPropagation(t *testing.T) {
 	ae.finish(claimT.ID, "done", map[string]any{"structured": map[string]any{"findings": []any{}}}, "")
 	if r := ae.result(doneTools); r.err != nil {
 		t.Fatalf("tool-enabled chain err = %v", r.err)
+	}
+}
+
+// WP-2488: a cut new file is kept only when more than reviewMaxChunk of budget
+// is left; at exactly reviewMaxChunk it is skipped.
+func TestFilesSectionCutNewFileBudgetBoundary(t *testing.T) {
+	var body, diff strings.Builder
+	diff.WriteString("diff --git a/big_new_test.go b/big_new_test.go\nnew file mode 100644\n--- /dev/null\n+++ b/big_new_test.go\n@@ -0,0 +1,1600 @@\n")
+	for i := 1; i <= 1600; i++ {
+		line := fmt.Sprintf("func TestBig%04d() { _ = %q }", i, strings.Repeat("z", 35))
+		body.WriteString(line + "\n")
+		diff.WriteString("+" + line + "\n")
+	}
+	chunks, _ := chunkDiff(splitDiff(diff.String()))
+	if len(chunks) != 1 || !chunks[0].files[0].diffCut {
+		t.Fatal("expected one cut chunk")
+	}
+	head := func(string) string { return body.String() }
+	if got := filesSection(chunks[0], head, reviewMaxChunk); got != "" {
+		t.Errorf("budget == reviewMaxChunk kept a cut new file (len=%d), want skipped", len(got))
+	}
+	if got := filesSection(chunks[0], head, reviewMaxChunk+1); !strings.Contains(got, "=== big_new_test.go") {
+		t.Errorf("budget == reviewMaxChunk+1 skipped the cut new file")
 	}
 }
