@@ -1038,26 +1038,48 @@ func isBabysitPushJob(source, kind string) bool {
 // babysit round or held-edit push job whose PR currently has an active live
 // agent session working on its branch, linked task, or PR claim (WP-2458).
 func (s *Service) babysitJobLiveSessionQ(ctx context.Context, q kernel.Queryer, jobID int64) (prID int64, deferring bool) {
+	prID, deferring, _ = s.babysitJobLiveSession(ctx, q, jobID)
+	return prID, deferring
+}
+
+// claimDeferredByLiveSession is babysitJobLiveSessionQ for a claim pass: it
+// also counts the deferral, once per episode rather than once per runner poll
+// (the babysit's wait says whether an earlier poll's nudge already recorded it).
+func (s *Service) claimDeferredByLiveSession(ctx context.Context, q kernel.Queryer, jobID int64) (prID int64, deferring bool) {
+	prID, deferring, fresh := s.babysitJobLiveSession(ctx, q, jobID)
+	if deferring && fresh {
+		babysitLiveSessionDeferrals.WithLabelValues("claim").Inc()
+	}
+	return prID, deferring
+}
+
+// babysitJobLiveSession is babysitJobLiveSessionQ, and says whether the
+// deferral is new: the babysit isn't already waiting on a live session.
+func (s *Service) babysitJobLiveSession(ctx context.Context, q kernel.Queryer, jobID int64) (prID int64, deferring, fresh bool) {
 	var kind, source string
 	var sourceID int64
 	if err := q.QueryRowContext(ctx, `SELECT kind, source, source_id FROM runner_jobs WHERE id = ?`, jobID).Scan(&kind, &source, &sourceID); err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	if !isBabysitPushJob(source, kind) || sourceID == 0 {
-		return 0, false
+		return 0, false, false
 	}
 	b, err := scanBabysit(q.QueryRowContext(ctx, `SELECT `+babysitCols+babysitFrom+` WHERE b.id = ? AND b.ended_at IS NULL`, sourceID))
 	if err != nil || b == nil {
-		return 0, false
+		return 0, false, false
 	}
 	pr, err := s.prByID(ctx, q, b.PRID)
 	if err != nil || pr == nil {
-		return 0, false
+		return 0, false, false
 	}
+	// This copy of the babysit is thrown away, so the once-per-release cap
+	// metric and log can't be remembered on it: leave them to the babysit's
+	// own step, or each poll of a capped, still-queued job would repeat them.
+	b.liveCapReleased = true
 	if _, ok := s.liveSessionOnPRQ(ctx, q, b, pr); !ok {
-		return 0, false
+		return 0, false, false
 	}
-	return pr.ID, true
+	return pr.ID, true, !isLiveSessionWait(b.Wait)
 }
 
 // claimable lists up to ten queued jobs of one claimOrder query that the
@@ -1112,8 +1134,7 @@ func (s *Service) claimable(ctx context.Context, r *Runner, q string, lanes []st
 				continue
 			}
 			if c.isBabysit {
-				if prID, deferring := s.babysitJobLiveSessionQ(ctx, s.db.R, c.id); deferring {
-					babysitLiveSessionDeferrals.WithLabelValues("claim").Inc()
+				if prID, deferring := s.claimDeferredByLiveSession(ctx, s.db.R, c.id); deferring {
 					if !slices.Contains(deferredPRs, prID) {
 						deferredPRs = append(deferredPRs, prID)
 					}
@@ -1188,8 +1209,7 @@ func (s *Service) frontRounds(ctx context.Context, r *Runner, lanes []string) (i
 		}
 		if _, ok := claimLane(r, f.needs, lanes); ok && runnerCanTake(r, f.needs) {
 			if isBabysitPushJob(f.needs.source, f.needs.kind) {
-				if prID, deferring := s.babysitJobLiveSessionQ(ctx, s.db.R, f.id); deferring {
-					babysitLiveSessionDeferrals.WithLabelValues("claim").Inc()
+				if prID, deferring := s.claimDeferredByLiveSession(ctx, s.db.R, f.id); deferring {
 					if !slices.Contains(deferredPRs, prID) {
 						deferredPRs = append(deferredPRs, prID)
 					}
@@ -1281,9 +1301,8 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 					s.log.InfoContext(ctx, "deferring sibling audit claim while sibling panel runs", "job", id)
 					continue
 				}
-				if prID, deferring := s.babysitJobLiveSessionQ(ctx, t, id); deferring {
+				if prID, deferring := s.claimDeferredByLiveSession(ctx, t, id); deferring {
 					deferred = true
-					babysitLiveSessionDeferrals.WithLabelValues("claim").Inc()
 					if !slices.Contains(txNudgePRs, prID) {
 						txNudgePRs = append(txNudgePRs, prID)
 					}

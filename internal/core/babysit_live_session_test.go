@@ -1823,3 +1823,68 @@ func TestBabysitLiveSessionEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+// Audit c10481, c10482: a runner's polls re-examine a queued round every time,
+// so the claim path counts a deferral once per episode (not per poll), and a
+// capped round's release is the babysit step's to count, not the poll's.
+func TestBabysitClaimDeferralCountedOncePerEpisode(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	be.sg.noRetry = true
+	pr := be.open()
+	be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "test", State: CheckFailed})
+	if err := be.s.refreshHead(be.ctx, be.f, "me/app", pr.HeadSHA); err != nil {
+		t.Fatal(err)
+	}
+	be.start(pr)
+	be.step()
+	jobID := be.babysit().JobID
+	if jobID == 0 {
+		t.Fatal("expected queued babysit round")
+	}
+	agy := *be.admin
+	agy.Agent = "google/antigravity"
+	be.s.EnsureCLISessionWithContext(be.ctx, &agy, CLISessionContext{
+		CLIID: "agy-once", Machine: "box", CLI: "antigravity", Cwd: "/work/app", Branch: pr.HeadRef, Repo: pr.Repo,
+	})
+	claims := func() float64 { return counterValue(t, babysitLiveSessionDeferrals.WithLabelValues("claim")) }
+	releases := func() float64 { return counterValue(t, babysitLiveSessionCapReleases) }
+
+	// The first poll to see the session defers the round: one episode.
+	before := claims()
+	if _, deferring := be.s.claimDeferredByLiveSession(be.ctx, be.s.db.R, jobID); !deferring {
+		t.Fatal("round with a live session on its branch isn't deferred at claim")
+	}
+	if got := claims() - before; got != 1 {
+		t.Fatalf("first deferral counted %v, want 1", got)
+	}
+
+	// The babysit now says it waits for the session (the poll's nudge did that);
+	// the round stays queued, and further polls count nothing.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, wait_at = ? WHERE id = ?`,
+		BabysitWatching, liveSessionWait("agy"), be.s.nowMS(), be.babysit().ID); err != nil {
+		t.Fatal(err)
+	}
+	before = claims()
+	for range 3 {
+		if _, deferring := be.s.claimDeferredByLiveSession(be.ctx, be.s.db.R, jobID); !deferring {
+			t.Fatal("round with a live session on its branch isn't deferred at claim")
+		}
+	}
+	if got := claims() - before; got != 0 {
+		t.Fatalf("repeat polls of one deferral counted %v, want 0", got)
+	}
+
+	// Past the cap the round is released; polls of the still-queued job neither
+	// defer it nor count the release.
+	be.setClock(be.babysit().WaitSince.Add(liveSessionDeferMax + time.Minute))
+	beforeRelease := releases()
+	for range 3 {
+		if _, deferring := be.s.babysitJobLiveSessionQ(be.ctx, be.s.db.R, jobID); deferring {
+			t.Fatal("round past the deferral cap is still deferred")
+		}
+	}
+	if got := releases() - beforeRelease; got != 0 {
+		t.Fatalf("polls of a capped round counted %v cap releases, want 0", got)
+	}
+}
