@@ -1816,6 +1816,26 @@ func (s *Service) verifyRetryGate(ctx context.Context, pr *PullRequest, maxDecid
 	return owner, true, false
 }
 
+// heldState is what a babysit does while p's next retry is still to come.
+func (p verifyRetryPlan) heldState(nowMS int64) verifyAuditState {
+	if p.exhausted {
+		return verifyAuditState{}
+	}
+	return verifyAuditState{retryLater: true, retryNote: p.scheduledNote(nowMS), outageAsk: p.asks}
+}
+
+// verifyRetryNotStarted counts a retry that couldn't start against the
+// request key baseKey, and returns how pr's retries stand after it: one that
+// is still to come holds the pull request as it did before the failed start.
+func (s *Service) verifyRetryNotStarted(ctx context.Context, pr *PullRequest, baseKey string) verifyAuditState {
+	s.noteVerifyRetryFail(baseKey)
+	plan, ok := s.verifyRetryPlanFor(ctx, pr)
+	if !ok {
+		return verifyAuditState{}
+	}
+	return plan.heldState(s.nowMS())
+}
+
 // retryFailedVerifyingAudit retries a failed or quota-limited canonical
 // pr-audit of the change on pr.HeadSHA when an earlier audit's agent-marked
 // fix still waits for verification (even when AuditPRs is off, WP-2274), as
@@ -1841,7 +1861,7 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 		return verifyAuditState{}
 	}
 	if s.nowMS() < plan.notBeforeMS {
-		return verifyAuditState{retryLater: true, retryNote: plan.scheduledNote(s.nowMS()), outageAsk: plan.asks}
+		return plan.heldState(s.nowMS())
 	}
 	totalRetries := plan.retries
 
@@ -1850,20 +1870,17 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read failed verifying audit for retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
 		}
-		s.noteVerifyRetryFail(baseKey)
-		return verifyAuditState{}
+		return s.verifyRetryNotStarted(ctx, pr, baseKey)
 	}
 	ledger, err := s.auditLedger(ctx, pr)
 	if err != nil {
 		s.log.WarnContext(ctx, "build ledger for verifying follow-up audit retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
-		s.noteVerifyRetryFail(baseKey)
-		return verifyAuditState{}
+		return s.verifyRetryNotStarted(ctx, pr, baseKey)
 	}
 	over, err := s.auditedBefore(ctx, pr)
 	if err != nil {
 		s.log.WarnContext(ctx, "read prior audited head for verifying follow-up audit retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
-		s.noteVerifyRetryFail(baseKey)
-		return verifyAuditState{}
+		return s.verifyRetryNotStarted(ctx, pr, baseKey)
 	}
 	minCreatedAt := int64(0)
 	if maxDecidedAt > 0 {
@@ -1896,8 +1913,7 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 	prep, existing, err := s.prepareAudit(ctx, SystemActor(), in)
 	if err != nil {
 		s.log.WarnContext(ctx, "prepare verifying follow-up audit retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
-		s.noteVerifyRetryFail(baseKey)
-		return verifyAuditState{}
+		return s.verifyRetryNotStarted(ctx, pr, baseKey)
 	}
 	if existing != nil || prep == nil {
 		return verifyAuditState{}
@@ -1948,8 +1964,7 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 	unlock()
 	if err != nil {
 		s.log.WarnContext(ctx, "retry verifying follow-up audit", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
-		s.noteVerifyRetryFail(baseKey)
-		return verifyAuditState{}
+		return s.verifyRetryNotStarted(ctx, pr, baseKey)
 	}
 	if inserted {
 		for _, key := range plan.keys {

@@ -322,3 +322,43 @@ func TestMixedFailureStopsAtOrdinaryRetries(t *testing.T) {
 		t.Fatalf("babysit = %s, hold %q, want a person asked and no retry promised", b.State, r)
 	}
 }
+
+// A retry that can't even start, as when the outage took the last runner
+// away, is the same outage: it goes on being retried, and whoever was asked
+// isn't asked again.
+func TestOutageRetryThatCannotStartStaysTheSameOutage(t *testing.T) {
+	noRunner := func(be *bsEnv) { be.exec(`DELETE FROM runners`) }
+
+	t.Run("before a person is asked", func(t *testing.T) {
+		be, id := limitedVerifyEnv(t)
+		at := be.endVerifyWith(id, outageAttempts)
+		be.step()
+		told := be.babysit().told
+		noRunner(be)
+		be.setClock(at.Add(outageWaits[0]))
+		be.step()
+		if got := be.audits(); len(got) != 2 {
+			t.Fatalf("a retry started with no runner: %v", got)
+		}
+		if b := be.babysit(); b.State != BabysitWatching || b.told != told {
+			t.Fatalf("babysit = %s %q told %q, want it watching for the next retry", b.State, b.Wait, b.told)
+		}
+	})
+
+	t.Run("after a person is asked", func(t *testing.T) {
+		be, id := limitedVerifyEnv(t)
+		at := be.outlast(id)
+		be.step()
+		told := be.babysit().told
+		noRunner(be)
+		before := len(be.audits())
+		be.setClock(at.Add(6 * time.Hour))
+		be.step()
+		if got := be.audits(); len(got) != before {
+			t.Fatalf("a retry started with no runner: %v", got)
+		}
+		if b := be.babysit(); b.State != BabysitNeedsPerson || b.told != told {
+			t.Fatalf("babysit = %s told %q, want needs_person still told %q", b.State, b.told, told)
+		}
+	})
+}
