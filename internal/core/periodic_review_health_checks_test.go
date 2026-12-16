@@ -685,6 +685,54 @@ func TestPeriodicReviewServerWideReadOnlyTokenAndPinnedOwner(t *testing.T) {
 	}
 }
 
+// A server-wide run whose stored snapshot can't be decoded must not fall back
+// to another model: the read-only token guard depends on that snapshot, so the
+// fallback fails closed instead of minting a full-permission token.
+func TestPeriodicReviewFallbackFailsClosedOnUnreadableSnapshot(t *testing.T) {
+	ae := newAgentEnv(t)
+	ae.s.diskSpace = healthyDiskSpace
+	ae.setClock(time.Date(2026, 10, 5, 7, 5, 0, 0, time.UTC))
+
+	nowMS := ae.clockNow().UnixMilli()
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `
+		INSERT INTO job_problems(source, message, target, level, first_at, last_at, count, streak_since, streak_count)
+		VALUES ('secret-host', 'disk fail', 'host-1', 'error', ?, ?, 3, ?, 3)`,
+		nowMS-3600_000, nowMS, nowMS-3600_000); err != nil {
+		t.Fatal(err)
+	}
+	cfg := periodicreview.DefaultConfig()
+	cfg.Enabled = true
+	cfg.Weekly.Enabled = false
+	cfg.Monthly.Enabled = false
+	if _, err := ae.s.UpdatePeriodicReviewConfig(ae.ctx, ae.admin, ae.p.Key, cfg); err != nil {
+		t.Fatal(err)
+	}
+	ae.s.CheckPeriodicReviews(ae.ctx)
+	_ = ae.take()
+
+	var runID int64
+	if err := ae.s.db.R.QueryRow(`SELECT id FROM periodic_review_runs ORDER BY id DESC LIMIT 1`).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE periodic_review_runs SET snapshot_json = 'not json' WHERE id = ?`, runID); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := ae.s.periodicRunRow(ae.ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before int
+	_ = ae.s.db.R.QueryRow(`SELECT count(*) FROM runner_jobs`).Scan(&before)
+	if ae.s.tryFallbackPeriodicModel(ae.ctx, rec, cfg, ae.admin.ID()) {
+		t.Fatal("fallback must not dispatch when the stored snapshot is unreadable")
+	}
+	var after int
+	_ = ae.s.db.R.QueryRow(`SELECT count(*) FROM runner_jobs`).Scan(&after)
+	if after != before {
+		t.Fatalf("runner jobs %d -> %d, want no new job", before, after)
+	}
+}
+
 func TestQuotaSkipReportHandlesNullWorkLogCounts(t *testing.T) {
 	ae := newAgentEnv(t)
 	now := time.Date(2026, 12, 16, 10, 0, 0, 0, time.UTC)

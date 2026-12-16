@@ -1285,10 +1285,16 @@ func (s *Service) tryFallbackPeriodicModel(ctx context.Context, rec *periodicRun
 	if repoURL == "" {
 		return false
 	}
-	snap := periodicreview.Snapshot{ProjectKey: p.Key, Cadence: rec.Cadence, CapturedAt: rec.StartedAt}
-	if decoded := unmarshalSnapshot(rec.SnapshotJSON); decoded != nil {
-		snap = *decoded
+	// The stored snapshot says whether this run was collected server-wide, and so
+	// whether the job's token must be read-only. If it can't be read, that is
+	// unknown: fail closed and don't re-dispatch rather than hand a full-permission
+	// token to a run that may have been server-wide.
+	decodedSnap := unmarshalSnapshot(rec.SnapshotJSON)
+	if decodedSnap == nil {
+		s.log.WarnContext(ctx, "periodic review snapshot unreadable; not falling back", "run", rec.ID)
+		return false
 	}
+	snap := *decodedSnap
 	var delta periodicreview.Delta
 	if decoded := unmarshalDelta(rec.DeltasJSON); decoded != nil {
 		delta = *decoded
@@ -1586,7 +1592,8 @@ func (s *Service) checkFiledItems(ctx context.Context, rec *periodicRunRecord, c
 		s.log.WarnContext(ctx, "read periodic review job's agent", "run", rec.ID, "err", byErr)
 	}
 	snap := unmarshalSnapshot(rec.SnapshotJSON)
-	serverWideReadOnly := snap != nil && snap.ServerWide && !cfg.AllowServerWideAutoFile
+	// An unreadable snapshot is treated as server-wide (fail closed).
+	serverWideReadOnly := (snap == nil || snap.ServerWide) && !cfg.AllowServerWideAutoFile
 	kept := map[string]bool{}
 	var missing, offPolicy []string
 	for _, fi := range rep.FiledItems {
