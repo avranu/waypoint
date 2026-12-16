@@ -704,9 +704,9 @@ const (
 	// compact_window ceiling from WP-147, which triggers compaction around
 	// 130k-166k and discards the 1h cached prefix 1-3x per single-round job;
 	// WP-2487). Sonnet 5.5, Opus 5.5, and Fable 5.2 have flat-priced 1M
-	// context windows with no >200k surcharge; 500k (~430k-480k effective)
-	// prevents premature compaction thrashing while still bounding runaway
-	// sessions below 1M.
+	// context windows with no >200k surcharge; 500k (~480k effective, as
+	// measured by the opt-in live test) prevents premature compaction
+	// thrashing while still bounding runaway sessions below 1M.
 	claudeCodingCompactWindow = 500000
 
 	// claudeHaikuCompactWindow keeps Claude Haiku 5.5 (both direct Haiku jobs
@@ -730,7 +730,9 @@ func isClaudeHaikuModel(model string) bool {
 	return strings.Contains(claudeModelBase(model), "haiku")
 }
 
-func isClaudeLegacyLongContextModel(model string) bool {
+// isClaudeLegacy200kModel reports whether model is a legacy 3.x/4.x Claude
+// model whose context window is 200k, so it must not be raised past 200k.
+func isClaudeLegacy200kModel(model string) bool {
 	return claudeLegacyModelRE.MatchString(claudeModelBase(model))
 }
 
@@ -754,7 +756,7 @@ func claudeRunnerSettings(in agentJob) string {
 	switch {
 	case isClaudeHaikuModel(in.Model):
 		cfg["autoCompactWindow"] = claudeHaikuCompactWindow
-	case in.perm() != "read" && !isClaudeLegacyLongContextModel(in.Model):
+	case in.perm() != "read" && !isClaudeLegacy200kModel(in.Model):
 		cfg["autoCompactWindow"] = claudeCodingCompactWindow
 	}
 	b, err := json.Marshal(cfg)

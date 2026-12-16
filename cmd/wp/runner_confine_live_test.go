@@ -125,13 +125,13 @@ func TestLiveClaudeAutoCompactWindow(t *testing.T) {
 		{"edit_run sonnet alias", agentJob{CLI: "claude", Model: "sonnet", Effort: "low", Permission: "edit_run"}, "effectiveWindow=480000"},
 		{"edit_run opus-5-5", agentJob{CLI: "claude", Model: "claude-opus-5-5", Effort: "low", Permission: "edit_run"}, "effectiveWindow=480000"},
 		{"edit_run haiku alias", agentJob{CLI: "claude", Model: "haiku", Effort: "low", Permission: "edit_run"}, "effectiveWindow=80000"},
-		{"haiku under sonnet edit_run settings", agentJob{CLI: "claude", Model: "sonnet", Effort: "low", Permission: "edit_run"}, "effectiveWindow=80000"},
+		{"haiku main session with sonnet edit_run settings (modelSettings cap; not a subagent)", agentJob{CLI: "claude", Model: "sonnet", Effort: "low", Permission: "edit_run"}, "effectiveWindow=80000"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			settings := claudeRunnerSettings(tc.job)
 			model := tc.job.Model
-			if strings.HasPrefix(tc.name, "haiku under") {
+			if strings.HasPrefix(tc.name, "haiku main session") {
 				model = "haiku"
 			}
 			dbg := filepath.Join(work, strings.ReplaceAll(tc.name, " ", "_")+".log")
