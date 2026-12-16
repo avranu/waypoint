@@ -1075,11 +1075,116 @@ func TestQuotaHeldJobExpiry(t *testing.T) {
 			t.Fatalf("attempts = %+v, want the first unavailable: %s", a.Attempts, auditHeldError)
 		}
 	})
-	t.Run("a babysit's round isn't counted", func(t *testing.T) {
-		if f := roundFault(&RunnerJob{State: "expired", Error: jobHeldTooLongError}); f == "" {
-			t.Fatal("a round whose job the quota held until it expired counts against the babysit")
-		}
-	})
+}
+
+// TestQuotaReadFaultNeverExpiresAJob: expiry is final, so a sweep that can't
+// read Claude quota leaves a job past its day for one that can, whatever was
+// last noted of its hold (WP-2460, audit 4789.1). A job quota can't hold, and
+// one past the longest hold, expire all the same.
+func TestQuotaReadFaultNeverExpiresAJob(t *testing.T) {
+	t0 := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	const day = 24 * time.Hour
+	for _, tc := range []struct {
+		name  string
+		noted bool // a sweep saw the hold while it could be read
+		other bool // the job isn't a Claude job
+		at    time.Duration
+		state string // after the sweep that can't read quota
+		next  string // after the next, which can
+	}{
+		{name: "hold never noted", at: 25 * time.Hour, state: "queued", next: "queued"},
+		{name: "hold noted over a day ago", noted: true, at: 30 * time.Hour, state: "queued", next: "queued"},
+		{name: "past the longest hold", at: 8*day + time.Minute, state: "expired", next: "expired"},
+		{name: "not a Claude job", other: true, at: 25 * time.Hour, state: "expired", next: "expired"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			se, _, jobID := heldAudit(t, t0, t0.Add(30*day))
+			exec := func(q string, args ...any) {
+				t.Helper()
+				if _, err := se.s.db.W.Exec(q, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			state := func() string {
+				t.Helper()
+				j, err := se.s.GetRunnerJob(se.ctx, se.admin, jobID, -1)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return j.State + " " + j.Error
+			}
+			if tc.noted {
+				se.setClock(t0.Add(time.Hour))
+				se.s.CheckRunners(se.ctx)
+			}
+			if tc.other {
+				exec(`UPDATE runner_jobs SET cli = 'codex' WHERE id = ?`, jobID)
+			}
+			se.setClock(t0.Add(tc.at))
+			exec(`ALTER TABLE quota_guard_state RENAME TO quota_guard_state_away`)
+			se.s.CheckRunners(se.ctx)
+			if got := state(); !strings.HasPrefix(got, tc.state) {
+				t.Fatalf("after a sweep that couldn't read quota the job is %s, want %s", got, tc.state)
+			}
+			exec(`ALTER TABLE quota_guard_state_away RENAME TO quota_guard_state`)
+			se.s.CheckRunners(se.ctx)
+			if got := state(); !strings.HasPrefix(got, tc.next) {
+				t.Fatalf("after the next sweep the job is %s, want %s", got, tc.next)
+			}
+		})
+	}
+}
+
+// TestHeldRoundExpiryRestsTheBabysit: a round whose job expired under a Claude
+// quota hold is taken back, not counted and not a runner fault: no backoff and
+// no notice to the admins. The babysit rests for quota, nothing queued, and
+// goes again when the hold clears (WP-2460, audit 4789.2).
+func TestHeldRoundExpiryRestsTheBabysit(t *testing.T) {
+	t.Parallel()
+	const day = 24 * time.Hour
+	be := newBabysitEnv(t)
+	now := time.Date(2026, 12, 15, 9, 0, 0, 0, time.UTC)
+	be.setClock(now)
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+	be.ci(pr.HeadSHA, CheckFailed)
+	if jobs := be.jobs(); len(jobs) != 1 {
+		t.Fatalf("jobs = %v, want one round queued", jobs)
+	}
+	now = be.clockNow() // the job was queued by then
+	seedGuardHold(t, be.s, be.admin.User.ID, now, now.Add(9*day), "burst hold")
+	be.setClock(now.Add(8*day + time.Minute))
+	be.s.CheckRunners(be.ctx)
+	be.s.Wait()
+	be.step()
+
+	if j, err := be.s.GetRunnerJob(be.ctx, be.admin, be.jobs()[0], -1); err != nil || j.Error != jobHeldTooLongError {
+		t.Fatalf("job = %+v, %v; want it expired by the hold", j, err)
+	}
+	b := be.babysit()
+	if b.State != BabysitResting || !isBabysitQuotaWait(b.Wait) {
+		t.Errorf("babysit is %s (%q), want resting for Claude quota", b.State, b.Wait)
+	}
+	if len(b.Rounds) != 0 || b.Round != 0 {
+		t.Errorf("round %d, rounds %+v; want the held round taken back", b.Round, b.Rounds)
+	}
+	var tries int
+	if err := be.s.db.R.QueryRow(`SELECT fault_tries FROM babysits WHERE id = ?`, b.ID).Scan(&tries); err != nil || tries != 0 {
+		t.Errorf("fault_tries = %d, %v; want 0: no runner is to blame", tries, err)
+	}
+	if jobs := be.jobs(); len(jobs) != 1 {
+		t.Errorf("jobs = %v, want none queued while quota is held", jobs)
+	}
+
+	be.setClock(now.Add(9*day + time.Minute))
+	be.runnerOnline()
+	be.step()
+	if jobs := be.jobs(); len(jobs) != 2 {
+		b := be.babysit()
+		t.Errorf("jobs = %v, want a new round once the hold cleared; babysit is %s (%q)", jobs, b.State, b.Wait)
+	}
 }
 
 // TestBabysitEndCancelsItsHeldRound: a round queued before Claude quota was

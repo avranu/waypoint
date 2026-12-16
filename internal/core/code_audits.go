@@ -1594,7 +1594,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		switch {
 		case j.StartedAt > 0:
 			att.Error = runnerSilentError
-		case j.Error == jobHeldTooLongError || j.Error == jobHeldUnwantedError:
+		case expiredInHold(j.State, j.Error):
 			att.Error = auditHeldError
 		}
 	default:

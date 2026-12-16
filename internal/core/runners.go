@@ -1412,6 +1412,10 @@ func jobUpdated(c *RunnerClaim, state string, runner, owner, size int64) *Event 
 	return &Event{Kind: EvRunnerJobUpdated, UserID: owner, Data: map[string]any{"job": c.ID, "kind": c.Kind, "state": state, "runner": runner, "size": size}}
 }
 
+// jobUntakenError is the error of a queued job that expired with no runner
+// having taken it.
+const jobUntakenError = "No runner took this job within a day."
+
 // CheckRunners (every 30 s from the scheduler) announces runners that went
 // quiet, expires jobs nobody finished or took, and forgets old finished ones.
 func (s *Service) CheckRunners(ctx context.Context) {
@@ -1441,7 +1445,7 @@ func (s *Service) CheckRunners(ctx context.Context) {
 		}
 		wentOffline = gone
 		// Queued Claude jobs are read whatever their age, to note the ones
-		// quota holds (sweepQuotaHeld).
+		// quota holds (sweepQueued).
 		rows, err = t.QueryContext(ctx, `SELECT id, state, owner_id, kind, source, source_id, cli, coalesce(project_id, 0), created_at, coalesce(quota_held_at, 0)
 			FROM runner_jobs WHERE (state = 'running' AND started_at + (timeout + ?) * 1000 < ?) OR (state = 'queued' AND (created_at < ? OR lower(cli) = 'claude'))`,
 			int(runnerExpireAfter.Seconds()), now, now-runnerQueuedFor.Milliseconds())
@@ -1463,24 +1467,22 @@ func (s *Service) CheckRunners(ctx context.Context) {
 		}
 		quotaCaches := map[int64]*claudeQuotaCache{}
 		for _, o := range old {
-			msg := "No runner took this job within a day."
-			if o.state == "running" {
-				msg = "The runner didn't report back before the job's timeout (plus 5 minutes)."
-				expiredRunning = true
-			} else {
+			msg := "The runner didn't report back before the job's timeout (plus 5 minutes)."
+			if o.state == "queued" {
 				c := quotaCaches[o.ownerID]
 				if c == nil {
 					c = s.newClaudeQuotaCache(t, o.ownerID)
 					quotaCaches[o.ownerID] = c
 				}
-				held, why, err := t.sweepQuotaHeld(ctx, c, o, now)
-				if err != nil {
+				var err error
+				if msg, err = t.sweepQueued(ctx, c, o, now); err != nil {
 					return err
 				}
-				if held && why == "" || !held && max(o.createdAt, o.quotaHeldAt) >= now-runnerQueuedFor.Milliseconds() {
+				if msg == "" {
 					continue
 				}
-				msg = cmp(why, msg)
+			} else {
+				expiredRunning = true
 			}
 			if err := t.finishRunnerJob(ctx, o.id, "expired", nil, nil, msg); err != nil {
 				return err

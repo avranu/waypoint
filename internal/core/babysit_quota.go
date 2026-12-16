@@ -253,52 +253,61 @@ func (s *Service) wakeQuotaHeldBabysits(ctx context.Context, ownerID int64) {
 }
 
 // claudeQuotaCache memoizes claudeQuotaHoldFor by projectID for one owner
-// across a single runner claim poll or jobsAhead scan so every candidate job
-// in the same poll agrees without repeated DB queries.
+// across a single runner claim poll, jobsAhead scan or CheckRunners sweep, so
+// every job in it agrees without repeated DB queries. A failed read is kept
+// as one: what "unknown" means is the caller's to decide.
 type claudeQuotaCache struct {
 	s       *Service
 	q       queryer
 	ownerID int64
-	byProj  map[int64]*claudeQuotaHold
+	byProj  map[int64]claudeQuotaRead
+}
+
+type claudeQuotaRead struct {
+	hold *claudeQuotaHold
+	err  error
 }
 
 func (s *Service) newClaudeQuotaCache(q queryer, ownerID int64) *claudeQuotaCache {
-	return &claudeQuotaCache{s: s, q: q, ownerID: ownerID, byProj: map[int64]*claudeQuotaHold{}}
+	return &claudeQuotaCache{s: s, q: q, ownerID: ownerID, byProj: map[int64]claudeQuotaRead{}}
 }
 
-func (c *claudeQuotaCache) holdFor(ctx context.Context, projectID int64) *claudeQuotaHold {
-	if c == nil || c.ownerID == 0 {
-		return nil
+// read is whether Claude quota holds such a job now. An error means it can't
+// be told, never that nothing holds it.
+func (c *claudeQuotaCache) read(ctx context.Context, kind, source, cli string, projectID int64) (bool, error) {
+	if c.ownerID == 0 || !isAutomatedClaudeJob(kind, source, cli) {
+		return false, nil
 	}
-	if h, ok := c.byProj[projectID]; ok {
-		return h
-	}
-	h, err := c.s.claudeQuotaHoldFor(ctx, c.q, c.ownerID, projectID)
-	if err != nil {
-		if readFault(err) {
-			c.s.log.WarnContext(ctx, "read Claude quota hold for runner claim", "owner", c.ownerID, "project", projectID, "err", err)
+	r, ok := c.byProj[projectID]
+	if !ok {
+		r.hold, r.err = c.s.claudeQuotaHoldFor(ctx, c.q, c.ownerID, projectID)
+		if readFault(r.err) {
+			c.s.log.WarnContext(ctx, "read Claude quota hold for runner jobs", "owner", c.ownerID, "project", projectID, "err", r.err)
 		}
-		// Fail open on transient DB read error so a read fault doesn't freeze runners.
-		c.byProj[projectID] = nil
-		return nil
+		c.byProj[projectID] = r
 	}
-	c.byProj[projectID] = h
-	return h
+	return r.hold != nil, r.err
 }
 
+// held is read for claiming, which fails open: a fault that lasts mustn't
+// freeze the runners, and one that doesn't is read again at the next poll.
 func (c *claudeQuotaCache) held(ctx context.Context, kind, source, cli string, projectID int64) bool {
-	if !isAutomatedClaudeJob(kind, source, cli) {
-		return false
-	}
-	return c.holdFor(ctx, projectID) != nil
+	held, err := c.read(ctx, kind, source, cli, projectID)
+	return err == nil && held
 }
 
-// The errors of a queued job that expired while Claude quota held it. No
-// runner is to blame, so neither says so.
+// The errors of a queued job that expired while Claude quota held it
+// (expiredInHold). No runner is to blame, so neither says so.
 const (
 	jobHeldUnwantedError = "Claude quota held this job back for a day, and nothing waits for it any more."
 	jobHeldTooLongError  = "Claude quota held this job back for 8 days."
 )
+
+// expiredInHold: a job that ended in state with error msg expired because of
+// a Claude quota hold, not for want of a runner.
+func expiredInHold(state, msg string) bool {
+	return state == "expired" && (msg == jobHeldUnwantedError || msg == jobHeldTooLongError)
+}
 
 // quotaHeldNoteEvery is how stale runner_jobs.quota_held_at may get while a
 // hold lasts, so the 30-second sweep doesn't write every held job each time.
@@ -311,34 +320,48 @@ type sweptJob struct {
 	createdAt, quotaHeldAt           int64
 }
 
-// sweepQuotaHeld is CheckRunners' part for a queued job: whether Claude quota
-// holds it now, and why it expires all the same ("": it stays queued). A held
-// job isn't the runners' fault, so it outlasts runnerQueuedFor, but only
-// while something waits for its result and never past runnerHeldFor: a long
-// hold otherwise piles up jobs that run stale once it clears. While held it is
-// noted in quota_held_at, so a runner has a day to take it after.
-func (t *tx) sweepQuotaHeld(ctx context.Context, c *claudeQuotaCache, o sweptJob, now int64) (held bool, expire string, err error) {
-	if !c.held(ctx, o.kind, o.source, o.cli, o.projectID) {
-		return false, "", nil
+// sweepQueued is CheckRunners' part for a queued job: it notes in
+// quota_held_at that Claude quota holds the job now, and returns why the job
+// expires, "" when it stays queued. Expiry can't be undone, so it goes by the
+// noted hold alone (queuedExpiry), and waits for a sweep that can read quota
+// when this one can't, up to runnerHeldFor: no hold lasts longer.
+func (t *tx) sweepQueued(ctx context.Context, c *claudeQuotaCache, o sweptJob, now int64) (string, error) {
+	noted := o.quotaHeldAt
+	held, err := c.read(ctx, o.kind, o.source, o.cli, o.projectID)
+	if err != nil && now-o.createdAt <= runnerHeldFor.Milliseconds() {
+		return "", nil
 	}
-	age := now - o.createdAt
-	if age > runnerHeldFor.Milliseconds() {
-		return true, jobHeldTooLongError, nil
+	if held {
+		o.quotaHeldAt = now
 	}
-	if age > runnerQueuedFor.Milliseconds() {
-		wanted, err := t.heldJobWanted(ctx, o)
-		if err != nil {
-			return true, "", err
-		}
-		if !wanted {
-			return true, jobHeldUnwantedError, nil
-		}
-	}
-	if now-o.quotaHeldAt < quotaHeldNoteEvery.Milliseconds() {
-		return true, "", nil
+	why, err := t.queuedExpiry(ctx, o, now)
+	if err != nil || why != "" || !held || now-noted < quotaHeldNoteEvery.Milliseconds() {
+		return why, err
 	}
 	_, err = t.ExecContext(ctx, `UPDATE runner_jobs SET quota_held_at = ? WHERE id = ? AND state = 'queued'`, now, o.id)
-	return true, "", err
+	return "", err
+}
+
+// queuedExpiry is why a queued job expires at now, "" when it doesn't. A job
+// has runnerQueuedFor to be taken, counted from when Claude quota last held it.
+// One that outlasts its first day that way stays only while something waits
+// for its result and never past runnerHeldFor: a long hold otherwise piles up
+// jobs that run stale once it clears.
+func (t *tx) queuedExpiry(ctx context.Context, o sweptJob, now int64) (string, error) {
+	day, age := runnerQueuedFor.Milliseconds(), now-o.createdAt
+	switch {
+	case age <= day:
+		return "", nil
+	case now-o.quotaHeldAt > day:
+		return jobUntakenError, nil
+	case age > runnerHeldFor.Milliseconds():
+		return jobHeldTooLongError, nil
+	}
+	wanted, err := t.heldJobWanted(ctx, o)
+	if err != nil || wanted {
+		return "", err
+	}
+	return jobHeldUnwantedError, nil
 }
 
 // heldJobWanted: what queued the job still waits for it. A bot's run

@@ -898,6 +898,9 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 	if roundLimited(job) && s.uncountLimitedRound(ctx, b, jobID, job.Error) {
 		return
 	}
+	if expiredInHold(job.State, job.Error) && s.uncountHeldRound(ctx, b, jobID) {
+		return
+	}
 	fault := roundFault(job)
 	if fault != "" && s.uncountFaultedRound(ctx, b, jobID, job.Error, fault) {
 		return
