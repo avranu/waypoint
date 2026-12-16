@@ -722,6 +722,28 @@ func TestSingleParentRebaseCarriesReview(t *testing.T) {
 		}
 	})
 
+	t.Run("rebase when one of two rules has no stored diff_hash does not carry (c10467)", func(t *testing.T) {
+		for _, pick := range []string{"min", "max"} {
+			pe := newPREnv(t, "github")
+			pe.onlyRule("A", Rule{Trigger: Trigger{Event: "pr_updated"}, Actions: []Action{{Type: "review"}}})
+			pe.addAuto(pe.p, "B", Rule{Trigger: Trigger{Event: "pr_updated"}, Actions: []Action{{Type: "review"}}})
+			pr := reviewedFirst(t, pe)
+			if _, err := pe.s.db.W.Exec(`UPDATE reviewed_heads SET diff_hash = '' WHERE automation_id = (SELECT ` + pick + `(automation_id) FROM reviewed_heads)`); err != nil {
+				t.Fatal(err)
+			}
+			pe.diffs = map[string]string{"2222222bbbb": sampleDiff}
+			pe.fg.parents = map[string][]string{"2222222bbbb": {"basebase01"}}
+			pr.HeadSHA = "2222222bbbb"
+			pe.pullHook("synchronize", pr)
+			if got := pe.settle(); len(got) != 2 || got[0].Status != "done" || got[1].Status != "done" {
+				t.Errorf("%s: runs = %+v, want both rules to review", pick, got)
+			}
+			if sha, _ := carriedAt(t, pe); sha != "" {
+				t.Errorf("%s: carried_sha = %q, want empty", pick, sha)
+			}
+		}
+	})
+
 	t.Run("rebase when PRDiff returns error does not carry", func(t *testing.T) {
 		pe := newPREnv(t, "github")
 		pr := reviewedFirst(t, pe)

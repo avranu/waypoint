@@ -283,7 +283,9 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 			}
 			continue // on a renumber, unreviewed rules still review; reviewed ones carry
 		}
-		if isSameDiff && c.hash != "" && hash != c.hash {
+		// An empty hash (a renumber whose diff couldn't be read) matches nothing,
+		// whichever rule has it.
+		if isSameDiff && (hash == "" || c.hash != "" && hash != c.hash) {
 			return nil
 		}
 		if isSameDiff {
