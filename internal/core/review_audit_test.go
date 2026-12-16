@@ -2302,13 +2302,13 @@ func TestReviewPanelGoesToReviewerBesideUnlikelyAudit(t *testing.T) {
 			}
 		}
 		// The round's pass promoted what the dead sibling's checks confirmed
-		// onto the reviewer's audit (WP-2391), so the session was given it with
-		// the reviewer's findings, and the ship has nothing of it left to hold for.
+		// onto the reviewer's audit (WP-2391), so a ship has them among the
+		// findings still to decide and doesn't end the round without them.
 		a.sql(`UPDATE work_log SET state = 'pending' WHERE id = ?`, roundID)
 		r := a.round(roundID)
 		g := &reviewGate{issueID: r.issueID, taskPID: a.p.ID, key: r.key, x: &AgentSession{ID: a.step().sessionID, userID: a.admin.User.ID}}
-		if ended, notice, err := a.s.shipAudited(a.ctx, a.admin, g, roundID); err != nil || !ended {
-			t.Fatalf("shipAudited = %v, %q (%v), want the round ended on the reviewer, whose findings the checks' were promoted to", ended, notice, err)
+		if ended, notice, err := a.s.shipAudited(a.ctx, a.admin, g, roundID); err != nil || ended || !strings.Contains(notice, "Reviewer bare finding") || !strings.Contains(notice, "Reads a nil map") {
+			t.Fatalf("shipAudited = %v, %q (%v), want both findings to decide", ended, notice, err)
 		}
 	})
 
