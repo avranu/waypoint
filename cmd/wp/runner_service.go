@@ -946,6 +946,7 @@ type runnerInfo struct {
 		AgentSlots    int    `json:"agent_slots"`
 		AgentsStopped string `json:"agents_stopped"`
 		DrainingFor   string `json:"draining_for"`
+		DrainingLight bool   `json:"draining_light"`
 	} `json:"capacity"`
 }
 
@@ -1043,7 +1044,11 @@ func cmdRunnerStatus(c *cli, args []string) error {
 			}
 			if cp := r.Capacity; cp != nil {
 				if cp.DrainingFor != "" {
-					fmt.Fprintf(&b, "  draining: waiting to restart on wp %s (taking no new jobs)\n", cp.DrainingFor)
+					if cp.DrainingLight {
+						fmt.Fprintf(&b, "  draining: waiting to restart on wp %s (taking only light audits/reviews until agent jobs finish)\n", cp.DrainingFor)
+					} else {
+						fmt.Fprintf(&b, "  draining: waiting to restart on wp %s (taking no new jobs)\n", cp.DrainingFor)
+					}
 				}
 				if cp.Level != "" {
 					fmt.Fprintf(&b, "  jobs:    %s\n", capacityLine(cp.Level, cp.Reason, cp.Limit, cp.Max, cp.MaxLight > 0))

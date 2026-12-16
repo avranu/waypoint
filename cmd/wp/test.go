@@ -275,7 +275,12 @@ func (t *scopedTest) run() error {
 	rec.label = t.label()
 	var dropped []string
 	var verdict string
-	slotKey := "wp test"
+	// The built-in Go check and a repository's .waypoint/test keep apart
+	// histories: only the first is known to be diff-scoped (slotIsScopedCmd).
+	slotKey := slotKeyTestBuiltin
+	if t.script != "" {
+		slotKey = slotKeyTestScript
+	}
 	sr := slotRun{key: slotKey, shown: slotKey}
 	if t.all {
 		slotKey = "wp test --all"
@@ -538,7 +543,7 @@ func cmdTestGo(c *cli, args []string) error {
 	var dropped []string
 	var res *testResult
 	var raw []byte
-	code, err := c.runInSlotDo("tests", defaultSlots(), slotRun{key: "wp test go", shown: "wp test go"}, slotRunCmdFor("wp test go"), rec.started, func(ctx context.Context, env []string) (int, error) {
+	code, err := c.runInSlotDo("tests", defaultSlots(), slotRun{key: slotKeyTestGo, shown: slotKeyTestGo}, slotRunCmdFor(slotKeyTestGo), rec.started, func(ctx context.Context, env []string) (int, error) {
 		env, dropped = testEnv(env, nil)
 		// The tests themselves don't write to the caller's file.
 		env = withEnvVars(env, []string{envTestNoTest}, nil)

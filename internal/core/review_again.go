@@ -17,6 +17,8 @@ import (
 	"unicode"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
+	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -29,11 +31,16 @@ const (
 	// could keep). When the guard cut a round's findings, the audit's summary
 	// says so, and againState says how many of the round's follow.
 	reviewAgainFindings = findingsGuard + checkClaimsMax + checkLeftOutMax
-	// reviewRoundsCap: rounds before the pull request past which no more
-	// come, whatever they find. Not the loop's guard (repeats are): an
-	// exceptional count, for a loop they miss. WP-1320's live review found
-	// real defects in each of six rounds.
-	reviewRoundsCap = 10
+	// reviewRoundsCap: high emergency failsafe backstop for pre-PR review
+	// rounds (WP-2392, sourced from pipeline.DefaultLoopMaxRounds = 25). Also
+	// shared by review_held.go as the held-round branch-move restart failsafe.
+	// Never the normal exit path: early loop breaking triggers at round 4+ or
+	// on deterministic churn signals (architectural diagnosis + cross-family
+	// escalation), and repeats/yield guard routine convergence. If this
+	// emergency cap is ever reached with standing critical/high defects,
+	// Waypoint keeps the branch pushed (no unarmed PR) and escalates via a
+	// human request.
+	reviewRoundsCap = pipeline.DefaultLoopMaxRounds
 	// againNeedBase, againNeedGrowth: the weight of signals another round
 	// needs after the k-th is againNeedBase * againNeedGrowth^(k-1) (WP-1569).
 	againNeedBase, againNeedGrowth = 1, 2
@@ -695,8 +702,32 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		// run checkMarks when any check exists so in-flight, disagreed, failed, or
 		// post-decision-moved commits are never skipped on retry.
 		var nextRound int64
-		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(next_round_id, 0) FROM review_again_decisions WHERE round_id = ?`, round).Scan(&nextRound)
+		var decidedArm string
+		var decidedIndex int
+		// The arm decides whether a cap holds the ship: a failed read is an
+		// error, never "no decision", which would let the ship past the cap.
+		if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(next_round_id, 0), coalesce(arm, ''), coalesce(round_index, 0) FROM review_again_decisions WHERE round_id = ?`, round).Scan(&nextRound, &decidedArm, &decidedIndex); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", "", err
+		}
 		if nextRound == 0 {
+			// WP-2392: never open an unarmed PR on retry after hitting the
+			// pre-PR failsafe cap with standing critical/high defects.
+			if decidedArm == AgainCap {
+				if storedBP := roundBeforePR(ctx, s.db.R, round); storedBP != nil && storedBP.CapBlocking > 0 {
+					capRounds := reviewRoundsCap
+					if p, perr := s.againPolicyFor(ctx, g.userID(), g.taskPID, bp.Repo); perr != nil {
+						s.log.WarnContext(ctx, "pre-PR cap retry: policy lookup failed, using failsafe cap", "round", round, "err", perr)
+					} else if p.cap > 0 {
+						capRounds = p.cap
+					}
+					churn, cerr := s.loadPrePRLoopChurn(ctx, round, g.run, true, &bp, decidedIndex)
+					if cerr != nil {
+						s.log.WarnContext(ctx, "pre-PR loop churn read at cap retry", "round", round, "err", cerr)
+					}
+					heldMsg, noticeMsg := s.finalizeCapHalt(ctx, actor, g, bp, round, 0, 0, 0, decidedCapLimit(decidedIndex, capRounds), storedBP.CapBlocking, churn)
+					return heldMsg, noticeMsg, nil
+				}
+			}
 			headSHA := strings.TrimSpace(bp.HeadSHA)
 			if shortCheckSHA(headSHA) == "" {
 				if tip, terr := s.branchTip(ctx, actor, &bp); terr == nil && shortCheckSHA(tip) != "" {
@@ -715,6 +746,31 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 				checks, _, held, passed, _, err := s.checkMarks(ctx, actor, g, bpCheck, round, in.AuditID, in.OwnID != 0)
 				if err != nil || held != "" {
 					return held, "", err
+				}
+				// The round was decided, but fixes since ran its checks out:
+				// that is the cap too, and no pull request opens past it with
+				// critical or high findings standing (WP-2392).
+				if passed && len(checks) >= maxRoundChecks {
+					findings, err := s.againFindings(ctx, in.AuditID, checks...)
+					if err != nil {
+						return "", "", err
+					}
+					if blocking := capBlockingCount(findings, in.AuditID, passed); blocking > 0 {
+						if err := s.write(ctx, actor, func(t *tx) error {
+							if _, err := t.ExecContext(ctx, `UPDATE review_again_decisions SET arm = ? WHERE round_id = ? AND next_round_id IS NULL`, AgainCap, round); err != nil {
+								return err
+							}
+							return setCapBlocking(ctx, t, round, blocking)
+						}); err != nil {
+							return "", "", err
+						}
+						churn, cerr := s.loadPrePRLoopChurn(ctx, round, g.run, true, &bp, decidedIndex)
+						if cerr != nil {
+							s.log.WarnContext(ctx, "pre-PR loop churn read at check cap", "round", round, "err", cerr)
+						}
+						heldMsg, noticeMsg := s.finalizeCapHalt(ctx, actor, g, bp, round, 0, 0, 0, capLimit{n: maxRoundChecks, checks: true}, blocking, churn)
+						return heldMsg, noticeMsg, nil
+					}
 				}
 				// Audit #2864.2: when the initial check failed/expired (passed=true
 				// without a post-check failure flag) and the session later pushed a
@@ -767,7 +823,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		return "", "", nil
 	}
 	index := len(loop.earlier) + 1
-	p, err := s.againPolicyFor(ctx, g.x.userID, g.taskPID, bp.Repo)
+	p, err := s.againPolicyFor(ctx, g.userID(), g.taskPID, bp.Repo)
 	if err != nil {
 		return "", "", err
 	}
@@ -870,7 +926,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 				}
 			}
 			if capBlocking > 0 {
-				if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.cap_blocking', ?) WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, capBlocking, round); err != nil {
+				if err := setCapBlocking(ctx, t, round, capBlocking); err != nil {
 					return err
 				}
 			}
@@ -898,11 +954,34 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		d.arm = AgainRejected
 		return "", "", record()
 	}
-	if index >= p.cap {
+	// Two failsafes end a loop: its rounds, and the checks of one round's
+	// marks (checkMarks), whose latest fix nothing will check. Only the first
+	// ends it with nothing critical or high standing; past the second the
+	// findings are scored as ever.
+	blocking := capBlockingCount(findings, audit, passed)
+	var limit capLimit
+	switch {
+	case index >= p.cap:
+		limit.n = p.cap
+	case blocking > 0 && passed && len(checks) >= maxRoundChecks:
+		limit = capLimit{n: maxRoundChecks, checks: true}
+	}
+	if limit.n > 0 {
 		d.arm = AgainCap
-		capBlocking = capBlockingCount(findings, audit, passed)
+		capBlocking = blocking
 		if err := record(); err != nil {
 			return "", "", err
+		}
+		if capBlocking > 0 {
+			// WP-2392: never open an unarmed PR when the emergency failsafe cap
+			// is reached with standing critical/high defects. Keep the branch
+			// pushed (no PR) and escalate cleanly via a human wp request.
+			churn, cerr := s.loadPrePRLoopChurn(ctx, round, g.run, true, &bp, index)
+			if cerr != nil {
+				s.log.WarnContext(ctx, "pre-PR loop churn read at cap", "round", round, "err", cerr)
+			}
+			heldMsg, noticeMsg := s.finalizeCapHalt(ctx, actor, g, bp, round, total, fixed, rejected, limit, capBlocking, churn)
+			return heldMsg, noticeMsg, nil
 		}
 		// Audit #2825.3: in holdOnly mode (server-side ship after a failed mark
 		// check), no PR will be created by OpenPullRequest — report that
@@ -910,24 +989,8 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		// a successor round past the cap.
 		if bp.facts != nil && bp.facts.holdOnly {
 			bp.facts.capNoOpen = true
-			if capBlocking > 0 {
-				bp.facts.capUnarmed = round
-				bp.facts.capBlocking = capBlocking
-				return "", fmt.Sprintf("%s reached the %d-round pre-PR review cap with %s still standing, and its latest commit wasn't verified by a mark check; Waypoint did not open a pull request or start another review round.",
-					g.label(), p.cap, plural1(capBlocking, "critical or high finding")), nil
-			}
 			return "", fmt.Sprintf("%s reached the %d-round pre-PR review cap, and its latest commit wasn't verified by a mark check; Waypoint did not open a pull request or start another review round.",
 				g.label(), p.cap), nil
-		}
-		if capBlocking > 0 {
-			if bp.facts != nil {
-				bp.facts.capUnarmed = round
-				bp.facts.capBlocking = capBlocking
-			}
-			// Notification is sent in OpenPullRequest once CreatePR and
-			// carryAudits actually succeed (Audit #2855.3).
-			return "", fmt.Sprintf("%s reached the %d-round review cap with %s still standing; opening unarmed with findings carried to the PR review gate.",
-				g.label(), p.cap, plural1(capBlocking, "critical or high finding")), nil
 		}
 		return "", "", nil
 	}
@@ -1008,11 +1071,55 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			checkHead = ca.ToSHA
 		}
 	}
+	var loopEsc *prePRLoopEscalation
+	var loopSignalKinds []string
+	loopChurn, cerr := s.loadPrePRLoopChurn(ctx, round, g.run, true, &bp, index+1)
+	if cerr != nil {
+		s.log.WarnContext(ctx, "pre-PR loop churn read; the next round gets no loop diagnosis", "round", round, "err", cerr)
+	}
+	if cerr == nil && loopChurn != nil && loopChurn.report.Tripped {
+		var userID int64
+		var authorModel string
+		var gate claudeGate
+		if g.x != nil {
+			userID = g.x.userID
+			authorModel = g.x.Model
+			gate = s.claudeGateFor(ctx, &stepRow{userID: g.x.userID, projectID: g.taskPID, sessionID: g.x.ID})
+		}
+		// A reviewer the person chose (a named model, or the session) stands:
+		// nothing rotates it, so nothing says so.
+		rotatedFam := ""
+		if g.lim.reviewModel() == ReviewModelAuto {
+			if fam, runnable := s.selectCrossFamilyEscalation(ctx, userID, g.taskPID, bp.Repo, authorModel, loopChurn.reviewerFamilies, gate); runnable {
+				rotatedFam = fam
+			}
+		}
+		loopSignalKinds = prchurn.SignalKinds(loopChurn.report.Signals)
+		loopEsc = &prePRLoopEscalation{
+			Tripped:          true,
+			Reasons:          boundedEscalationReasons(loopChurn.report.Reasons),
+			TargetFamily:     rotatedFam,
+			PreviousFamilies: slices.Clone(loopChurn.reviewerFamilies),
+			EscalatedAtRound: index + 1,
+			FirstAtRound:     s.firstEscalatedRound(ctx, append(slices.Clone(loop.earlier), round), index+1),
+		}
+	}
 	at := s.nowMS()
 	body := fmt.Sprintf("The session marked the audit's %s (%d fixed, %d rejected, %d filed, %d open) and ran wp ship. %s, so adversarial review round %d comes before the pull request (WP-1320).",
 		plural1(total, "finding"), fixed, rejected, filed, open-filed, upperFirst(why), index+1)
 	if len(findings) == 0 {
 		body = fmt.Sprintf("The session reported that its review raised nothing and ran wp ship. %s, so adversarial review round %d comes before the pull request (WP-1320).", upperFirst(why), index+1)
+	}
+	if loopEsc != nil {
+		s.log.InfoContext(ctx, "review round: early pre-PR loop diagnosis triggered", "round", round, "next_round_index", index+1, "signals", loopSignalKinds, "target_family", loopEsc.TargetFamily)
+		body += " Early loop diagnosis triggered"
+		if len(loopSignalKinds) > 0 {
+			body += " (" + strings.Join(loopSignalKinds, ", ") + ")"
+		}
+		if loopEsc.TargetFamily != "" {
+			body += fmt.Sprintf(" with cross-family rotation scheduled for %s", loopEsc.TargetFamily)
+		}
+		body += "."
 	}
 	s.raced(ctx)
 	err = s.write(ctx, actor, func(t *tx) error {
@@ -1055,6 +1162,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		// Read under the write: a concurrent wp ship records its words, flags
 		// and head on this round (refreshBeforePR) until the next one exists.
 		nextRound := nextRoundBeforePR(bp, roundBeforePR(ctx, t, round), g.byWaypoint, auditHead, checkHead)
+		nextRound.LoopEscalation = loopEsc
 		raw2, err := json.Marshal(nextRound)
 		if err != nil {
 			return err
@@ -1101,8 +1209,16 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		return "", "", err
 	}
 	bp.facts.idleHeld()
-	held = fmt.Sprintf("Pushed %s. %s, so review round %d of %s runs before the pull request. Waypoint opens the pull request itself if it finds nothing; its findings come to this session. Nothing more to run: end your turn.",
-		head, upperFirst(why), index+1, g.label())
+	escNote := ""
+	if loopEsc != nil {
+		escNote = " Early loop-breaking diagnosis is active for this round"
+		if loopEsc.TargetFamily != "" {
+			escNote += fmt.Sprintf(" (cross-family reviewer rotation: %s)", loopEsc.TargetFamily)
+		}
+		escNote += "."
+	}
+	held = fmt.Sprintf("Pushed %s. %s, so review round %d of %s runs before the pull request.%s Waypoint opens the pull request itself if it finds nothing; its findings come to this session. Nothing more to run: end your turn.",
+		head, upperFirst(why), index+1, g.label(), escNote)
 	return held, "", nil
 }
 
@@ -1839,6 +1955,26 @@ func capBlockingCount(findings []againFinding, audit int64, passed bool) int {
 	return n
 }
 
+// setCapBlocking records on a round how many critical or high findings stood
+// when its loop hit a failsafe cap.
+func setCapBlocking(ctx context.Context, t *tx, round int64, n int) error {
+	_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.cap_blocking', ?) WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, n, round)
+	return err
+}
+
+// firstEscalatedRound is the number of the first of a loop's rounds (oldest
+// first) that was escalated, or next, the round being escalated now.
+func (s *Service) firstEscalatedRound(ctx context.Context, rounds []int64, next int) int {
+	for _, id := range rounds {
+		if b := roundBeforePR(ctx, s.db.R, id); b != nil && b.LoopEscalation != nil && b.LoopEscalation.Tripped {
+			if at := b.LoopEscalation.firstRound(); at > 0 {
+				return at
+			}
+		}
+	}
+	return next
+}
+
 // normalizeFindingPath cleans a finding path for cross-round matching
 // ("./internal/a.go" and "internal/a.go" match).
 func normalizeFindingPath(p string) string {
@@ -1898,7 +2034,20 @@ func (s *Service) prQuotaSkipArmHold(ctx context.Context, prID int64) (held bool
 			AND NOT EXISTS (SELECT 1 FROM code_audits a
 				WHERE a.pr_id = p.id AND a.status = ? AND lower(a.ref) = lower(p.head_sha)
 					AND a.created_at >= e.created_at)
-		ORDER BY e.id DESC LIMIT 1`, prID, QuotaStrategySkipped, AuditDone).Scan(&roundID)
+			AND NOT EXISTS (SELECT 1 FROM work_log w
+				JOIN code_audits a ON (a.id = w.audit_id OR a.request_key = 'review-round:' || w.id || ':sonnet')
+				WHERE w.kind = 'review' AND w.state = 'done'
+					AND w.id > coalesce(e.round_id, 0)
+					AND w.audit_note NOT LIKE ?
+					AND NOT EXISTS (SELECT 1 FROM review_quota_events e2 WHERE e2.round_id = w.id AND e2.strategy = ?)
+					AND w.before_pr != '' AND json_valid(w.before_pr)
+					AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(p.repo)
+					AND coalesce(json_extract(w.before_pr, '$.branch'), '') = p.head_ref
+					AND a.status = ? AND coalesce(a.commit_count, -1) != 0
+					AND a.created_at >= e.created_at
+					AND (lower(a.to_sha) = lower(p.head_sha)
+						OR (a.to_sha = '' AND lower(coalesce(json_extract(w.before_pr, '$.head_sha'), '')) = lower(p.head_sha))))
+		ORDER BY e.id DESC LIMIT 1`, prID, QuotaStrategySkipped, AuditDone, "%"+quotaSkippedNote+"%", QuotaStrategySkipped, AuditDone).Scan(&roundID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, 0, nil
 	}
@@ -1974,7 +2123,7 @@ func (s *Service) branchReviewHold(ctx context.Context, repo, branch string, prI
 		}
 	}
 	if capBlocked {
-		return roundID, blocking, fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing", plural1(blocking, "critical or high finding")), nil
+		return roundID, blocking, fmt.Sprintf("the pre-PR review loop hit its failsafe cap with %s still standing", plural1(blocking, "critical or high finding")), nil
 	}
 	if prID != 0 {
 		verified, verr := s.prVerifiedPostCheck(ctx, prID, roundID)
@@ -3000,8 +3149,23 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 				if own {
 					kinds += ", or what your review raised that your report of it left out or made milder"
 				}
-				return nil, 0, fmt.Sprintf("The check of your marks on %s's adversarial review round (audit #%d) found %s still to decide, %s:\n%s\nMark each (%s), then run `wp ship`.",
-					g.label(), id, plural1(len(todo), "finding"), kinds, lines, markHint(todo[0], "why your mark stands")), false, false, nil
+				spinNote := ""
+				base := fmt.Sprintf(checkAuditKey, round)
+				var disputedChecks int
+				if derr := s.db.R.QueryRowContext(ctx, `SELECT count(DISTINCT ca.id)
+					FROM code_audits ca
+					JOIN code_audit_findings f ON f.audit_id = ca.id
+					WHERE ca.request_key >= ? AND ca.request_key < ? AND (ca.request_key = ? OR ca.request_key >= ?)
+						AND ca.status = ?`,
+					base, base+";", base, base+":", AuditDone).Scan(&disputedChecks); derr != nil {
+					s.log.WarnContext(ctx, "count disputed mark checks", "round", round, "err", derr)
+				}
+				if disputedChecks >= checkSpinDiagnosisCount {
+					s.log.InfoContext(ctx, "review round: intra-round check-spin diagnosis injected", "round", round, "audit", id, "disputed_checks", disputedChecks)
+					spinNote = fmt.Sprintf("\n\nLoop diagnosis: mark verification has already disputed fixes %d times in this review round. Stop making incremental surface patches—reproduce the failure with a targeted behavioral test, diagnose the root architectural cause, and fix it structurally (or consult a different model family / escalate via `wp request ask` if requirements are unclear).", disputedChecks)
+				}
+				return nil, 0, fmt.Sprintf("The check of your marks on %s's adversarial review round (audit #%d) found %s still to decide, %s:\n%s\nMark each (%s), then run `wp ship`.%s",
+					g.label(), id, plural1(len(todo), "finding"), kinds, lines, markHint(todo[0], "why your mark stands"), spinNote), false, false, nil
 			}
 		}
 		fixedPost, _, err := s.fixedAfterCheck(ctx, s.db.R, round, audit, cid, created)
@@ -3597,6 +3761,7 @@ func (bp *beforePR) clearShip() {
 	bp.CapNotified = false
 	bp.UncheckedPostCheck = false
 	bp.DecidedHeadSHA = ""
+	bp.LoopEscalation = nil
 	bp.facts = nil
 }
 
@@ -3645,10 +3810,12 @@ func (s *Service) noteUncheckedPostCheck(ctx context.Context, round int64) {
 	}
 }
 
-// maxRoundChecks bounds per-round commit-keyed follow-up mark checks across
-// both checkMarks and recheckFixedAfterStop so a dispute/fix/push loop cannot
-// spin forever (Audit #2825.2, #2843.4).
-const maxRoundChecks = 5
+// maxRoundChecks is the high emergency failsafe bounding per-round
+// commit-keyed follow-up mark checks across both checkMarks and
+// recheckFixedAfterStop so a dispute/fix/push loop cannot spin forever
+// (Audit #2825.2, #2843.4, WP-2392). Early intra-round diagnosis guidance
+// triggers at check 3+ long before this failsafe is reached.
+const maxRoundChecks = reviewRoundsCap
 
 // hasUnverifiedPostCheckFix reports whether round has an unverified post-check
 // fix (even when undecided findings put in.Check in checkDisagreed) or an
