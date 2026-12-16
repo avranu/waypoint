@@ -700,8 +700,11 @@ func (c *callClock) spent() string {
 // autoMemoryEnabled:false and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 are set for
 // defense-in-depth across Claude Code versions; explicit `--tools` lists omit
 // Agent/Skill/Monitor so personal agent_listing_delta and deferred interactive
-// tools are not injected (under `--setting-sources user`, `--agents '{}'` does
-// not suppress `~/.claude/agents/*.md`).
+// tools are not injected (verified live against claude 2.1.347 for WP-2486:
+// under `--setting-sources user`, `--agents '{}'` left `~/.claude/agents/*.md`
+// and agent_listing_delta in place, while omitting Agent from `--tools`
+// removed them). TestClaudeDriverStripsInteractiveBloat pins both memory
+// switches together.
 const (
 	claudePromptCacheTTLEnv         = "CLAUDE_CODE_PROMPT_CACHE_TTL"
 	claudeSubagentPromptCacheTTLEnv = "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL"

@@ -65,7 +65,7 @@ func TestClaudeDriverStripsInteractiveBloat(t *testing.T) {
 			name:       "edit",
 			job:        agentJob{CLI: "claude", Model: "sonnet", Permission: "edit"},
 			wantTools:  claudeEditTools,
-			forbidArgs: []string{"--bare", "dontAsk", "Bash"},
+			forbidArgs: []string{"--bare", "dontAsk", "Bash", "--allowedTools"},
 		},
 		{
 			name:       "edit_run",
@@ -270,6 +270,32 @@ func TestSessionStartSuppressesBloatOnRunnerJobs(t *testing.T) {
 	}
 	if len(started) != 0 {
 		t.Errorf("writable runner SessionStart spawned background kit sync: %v", started)
+	}
+
+	// A resumed runner session takes the same path: server instructions it
+	// hasn't had yet go through, an empty reply stays empty (audit 4835.5).
+	replyBody.Store(`{"instructions":"Resumed rule"}`)
+	if got := sessionStartContext(t, runSessionStart(k.c, "sess-edit-resume", "resume")); !strings.Contains(got, "Resumed rule") {
+		t.Errorf("writable runner resume dropped server instructions: %q", got)
+	}
+	replyBody.Store(`{}`)
+	if got := runSessionStart(k.c, "sess-edit-resume-empty", "resume"); got != "" {
+		t.Errorf("writable runner resume with empty reply emitted context: %q", got)
+	}
+
+	// A recorded pause is still told to a runner session, once.
+	k.c.savePause(json.RawMessage(testPause))
+	paused := sessionStartContext(t, runSessionStart(k.c, "sess-edit-pause", "startup"))
+	if strings.TrimSpace(paused) == "" {
+		t.Error("writable runner SessionStart dropped the pause notice")
+	}
+	for _, bad := range []string{askHint, "wp syntax"} {
+		if strings.Contains(paused, bad) {
+			t.Errorf("runner pause notice leaked interactive bloat %q: %q", bad, paused)
+		}
+	}
+	if got := runSessionStart(k.c, "sess-edit-pause", "startup"); got != "" {
+		t.Errorf("runner pause notice told twice: %q", got)
 	}
 
 	// 3. Unreachable server (res == nil) on runner job still emits empty output.

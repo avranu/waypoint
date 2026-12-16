@@ -893,7 +893,8 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 // WAYPOINT_RUNNER_READ_ONLY) skip interactive scaffolding (askHint, wp syntax
 // cheat-sheet, tidy scan, kit sync/notes) and forward only dynamic notices
 // (server-recorded agent instructions, pause notices, server text) when present
-// (WP-2486).
+// (WP-2486). kit is ignored for runner sessions: evalHookEvent never fetches it
+// for them.
 func (c *cli) sessionStartReply(in hookEventInput, res *hookReply, kit string, runnerSession bool) harness.Reply {
 	if runnerSession {
 		if res == nil {
