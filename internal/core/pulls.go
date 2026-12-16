@@ -1633,6 +1633,10 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	history := s.codeRiskNotes(ctx, f.ID, pr.Repo, paths)
 	intent := s.reviewIntent(ctx, pr.ID)
 	churnStatus := s.prChurnStatus(ctx, pr)
+	var detFound []Finding
+	if s.hygieneEnabledForPR(ctx, r.ProjectID, pr.Repo) {
+		detFound = hygieneFindings(files)
+	}
 	chunks, dropped := chunkDiff(files)
 	o.dropped = dropped
 	vchain := opts.Verifier
@@ -1712,6 +1716,10 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 					continue
 				}
 			}
+			fnd, repeats := linkRuleHit(fnd, detFound)
+			if repeats {
+				continue
+			}
 			byReviewer[i] = append(byReviewer[i], fnd)
 		}
 	}
@@ -1722,6 +1730,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	answered := 0
 	for n, ch := range chunks {
 		o.cut = o.cut || ch.cut
+		ch.hits = hitsIn(detFound, ch.files)
 		conversation := reviewConversationFor(earlier, sr.threads, ch.files)
 		churnText := ""
 		if churnStatus != nil && churnStatus.Report.Tripped {
@@ -1813,10 +1822,6 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		return res, errAllModelsFailed
 	}
 	o.minSev, _ = parseSeverity(opts.MinSeverity)
-	var detFound []Finding
-	if s.hygieneEnabledForPR(ctx, r.ProjectID, pr.Repo) {
-		detFound = hygieneFindings(files)
-	}
 	merged, deferredDet := mergeDeterministicHygiene(mergeReviewers(byReviewer), detFound)
 	found, below := atLeast(normalizeFindings(merged, 0), o.minSev)
 	o.guardCut += max(0, len(found)-findingsGuard)
@@ -1889,9 +1894,10 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	if ctx.Err() != nil {
 		return res, ctx.Err()
 	}
-	// A hygiene finding whose stronger model finding the verifier dropped comes
-	// back, and is verified like any other (a stub is only a line regex's guess).
-	found = append(found, verify(uncoveredHygiene(found, deferredDet))...)
+	// A hygiene finding whose stronger model finding the verifier dropped or
+	// made weaker comes back, and is verified like any other (a stub is only a
+	// line regex's guess).
+	found = restoreHygiene(found, verify(uncoveredHygiene(found, deferredDet)))
 	if ctx.Err() != nil {
 		return res, ctx.Err()
 	}

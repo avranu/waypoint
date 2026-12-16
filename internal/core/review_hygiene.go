@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -17,16 +18,6 @@ var hygieneRuleSeverity = map[string]string{
 	"stub":                    "high",
 	"commented_out_assertion": "medium",
 	"silent_error_swallow":    "medium",
-}
-
-const hygieneVerifyReasonPrefix = "deterministic diff hygiene ("
-
-func hygieneRuleOf(df Finding) string {
-	rest, ok := strings.CutPrefix(df.VerifyReason, hygieneVerifyReasonPrefix)
-	if !ok {
-		return ""
-	}
-	return strings.TrimSuffix(rest, ")")
 }
 
 // hygieneEnabledForPR reports whether deterministic diff-hygiene findings are
@@ -50,7 +41,8 @@ func (s *Service) hygieneEnabledForPR(ctx context.Context, projectID int64, repo
 // hygieneFindings runs the deterministic diff-hygiene scanner over the
 // reviewable diff files (already filtered by noisePaths and opts.SkipFiles)
 // and converts the high-signal defect rules into Findings: VerifyTrusted for
-// the ones whose match is exact, left for the verifier for "stub".
+// the ones whose match is exact, left for the verifier for "stub". Each one's
+// RuleHit is its own number, from 1, which reviewers cite it by.
 func hygieneFindings(files []fileDiff) []Finding {
 	if len(files) == 0 {
 		return nil
@@ -96,87 +88,82 @@ func hygieneFindings(files []fileDiff) []Finding {
 			Models:       []string{"deterministic"},
 			Agreed:       1,
 			Verify:       verify,
-			VerifyReason: hygieneVerifyReasonPrefix + f.Rule + ")",
+			VerifyReason: "deterministic diff hygiene (" + f.Rule + ")",
+			RuleHit:      len(out) + 1,
 		})
 	}
 	return out
 }
 
-func sameFindingFile(a, b string) bool {
-	a = strings.TrimPrefix(strings.TrimPrefix(strings.Trim(strings.TrimSpace(a), "`"), "a/"), "b/")
-	b = strings.TrimPrefix(strings.TrimPrefix(strings.Trim(strings.TrimSpace(b), "`"), "a/"), "b/")
-	if a == "" || b == "" {
-		return false
-	}
-	return a == b || strings.HasSuffix(a, "/"+b) || strings.HasSuffix(b, "/"+a)
-}
+// A model's finding and a rule's are one defect only when the reviewer says so:
+// it is shown what the rules found (ruleHitsSection) and gives the number of
+// the one it repeats (Finding.RuleHit). That number stays on the finding as
+// reviewers are merged and the verifier rewords it. Nothing here compares
+// claims: with no number both are kept, as a duplicate comment costs less than
+// a lost finding (WP-2455, c10431, c10475, audit 4797.1).
 
-// hygieneRuleKeywords are the phrases a differently-worded LLM claim uses when
-// it reports the very defect a deterministic hygiene rule found. They are
-// deliberately specific to the defect (not bare "err", "test", "only", "pass",
-// "panic", "todo", which match nearly any claim): a missed match only leaves a
-// duplicate comment, while a loose one drops a different real finding on the
-// same line (WP-2455, comment c10431).
-var hygieneRuleKeywords = map[string][]string{
-	"focused_test":            {".only", "fdescribe", "fit(", "focused test", "focuses the test", "skips every other test", "skips all other test", "other tests are skipped"},
-	"stub":                    {"not implemented", "unimplemented", "stub", "placeholder"},
-	"commented_out_assertion": {"commented out", "commented-out", "comments out", "commenting out", "disabled assert"},
-	"silent_error_swallow":    {"swallow", "silently ignor", "silently discard", "ignores the error", "ignored error", "discards the error", "empty catch", "empty except", "empty error"},
-}
-
-func hygieneClaimMatchesRule(df Finding, claim string) bool {
-	low := strings.ToLower(claim)
-	for _, kw := range hygieneRuleKeywords[hygieneRuleOf(df)] {
-		if strings.Contains(low, kw) {
-			return true
+// hitsIn are the rules' findings in files.
+func hitsIn(hits []Finding, files []fileDiff) []Finding {
+	var out []Finding
+	for _, h := range hits {
+		if slices.ContainsFunc(files, func(fd fileDiff) bool { return fd.path == h.File }) {
+			out = append(out, h)
 		}
 	}
-	return false
+	return out
 }
 
-func hygieneFindingMatches(lf, df Finding) bool {
-	if !sameFindingFile(lf.File, df.File) {
-		return false
+// ruleHitsSection lists the rules' findings for a reviewer, by number.
+func ruleHitsSection(hits []Finding) string {
+	if len(hits) == 0 {
+		return promptNoRuleHits
 	}
-	if sameProblem(lf, df) {
-		return true
+	var b strings.Builder
+	for _, h := range hits {
+		fmt.Fprintf(&b, "%d. (%s) %s\n", h.RuleHit, h.Severity, oneLine(h.Claim))
 	}
-	return df.Line > 0 && lf.Line == df.Line && hygieneClaimMatchesRule(df, lf.Claim)
+	return fmt.Sprintf(promptRuleHits, untrusted(b.String()))
 }
 
-// mergeDeterministicHygiene merges deterministic diff-hygiene findings into the
-// LLM findings, dropping any equal-or-lower-severity LLM finding that targets
-// the same defect (via hygieneFindingMatches) and keeping the deterministic
-// finding so verifyNewIn does not spend a verifier LLM call on VerifyTrusted
-// rules. If a matching LLM finding has strictly higher severity (e.g. a
-// critical security flaw on an empty error check), the LLM finding is kept to
-// be verified and the deterministic finding is returned in deferred so
-// uncoveredHygiene can bring it back if the verifier drops the LLM finding.
-// Unrelated LLM findings on the same line are preserved untouched (WP-2455).
+// linkRuleHit checks the number a reviewer gave f: one that names no rule
+// finding, or one elsewhere than f, is cleared. repeats is whether f adds
+// nothing to the rule's finding, being no more severe.
+func linkRuleHit(f Finding, hits []Finding) (linked Finding, repeats bool) {
+	n := f.RuleHit
+	f.RuleHit = 0
+	if n < 1 || n > len(hits) {
+		return f, false
+	}
+	h := hits[n-1]
+	if h.File != f.File && !strings.HasSuffix(h.File, "/"+f.File) {
+		return f, false
+	}
+	if d := h.Line - f.Line; d > verifyAgreedLines || d < -verifyAgreedLines {
+		return f, false
+	}
+	f.RuleHit = n
+	return f, severityRank(f.Severity) >= severityRank(h.Severity)
+}
+
+// countHit is how many of in are linked to rule finding n.
+func countHit(in []Finding, n int) int {
+	c := 0
+	for _, f := range in {
+		if f.RuleHit == n {
+			c++
+		}
+	}
+	return c
+}
+
+// mergeDeterministicHygiene adds the rules' findings to the model's. One that
+// a more severe model finding is linked to (linkRuleHit left out the others)
+// is returned in deferred instead: the model's is verified first, and
+// uncoveredHygiene brings the rule's back if that doesn't stand.
 func mergeDeterministicHygiene(llmFound, detFound []Finding) (merged, deferred []Finding) {
-	if len(detFound) == 0 {
-		return llmFound, nil
-	}
-	deferredDet := make([]bool, len(detFound))
-	merged = make([]Finding, 0, len(llmFound)+len(detFound))
-	for _, lf := range llmFound {
-		dropLLM := false
-		for i, df := range detFound {
-			if !hygieneFindingMatches(lf, df) {
-				continue
-			}
-			if severityRank(lf.Severity) < severityRank(df.Severity) {
-				deferredDet[i] = true
-			} else {
-				dropLLM = true
-			}
-		}
-		if !dropLLM {
-			merged = append(merged, lf)
-		}
-	}
-	for i, df := range detFound {
-		if deferredDet[i] {
+	merged = slices.Clone(llmFound)
+	for _, df := range detFound {
+		if countHit(llmFound, df.RuleHit) > 0 {
 			deferred = append(deferred, df)
 		} else {
 			merged = append(merged, df)
@@ -185,36 +172,42 @@ func mergeDeterministicHygiene(llmFound, detFound []Finding) (merged, deferred [
 	return merged, deferred
 }
 
-// unraisedHygiene leaves out the deferred findings whose matching LLM finding
+// unraisedHygiene leaves out the deferred findings whose linked model finding
 // dropRepeated took out of raised (kept is what it left): the defect was
 // already raised on the pull request, whatever words the rule uses for it.
 func unraisedHygiene(deferred, raised, kept []Finding) []Finding {
-	matches := func(in []Finding, df Finding) int {
-		n := 0
-		for _, f := range in {
-			if hygieneFindingMatches(f, df) {
-				n++
-			}
-		}
-		return n
-	}
 	var out []Finding
 	for _, df := range deferred {
-		if matches(kept, df) == matches(raised, df) {
+		if countHit(kept, df.RuleHit) == countHit(raised, df.RuleHit) {
 			out = append(out, df)
 		}
 	}
 	return out
 }
 
-// uncoveredHygiene are the deferred deterministic findings that no surviving
-// verified LLM finding covers.
+// uncoveredHygiene are the deferred findings no verified model finding covers:
+// none linked to it is left, or the verifier made it less severe than the
+// rule's, which could then fall under the least severity posted.
 func uncoveredHygiene(verified, deferred []Finding) []Finding {
 	var out []Finding
 	for _, df := range deferred {
-		if !slices.ContainsFunc(verified, func(vf Finding) bool { return hygieneFindingMatches(vf, df) }) {
+		if !slices.ContainsFunc(verified, func(vf Finding) bool {
+			return vf.RuleHit == df.RuleHit && severityRank(vf.Severity) <= severityRank(df.Severity)
+		}) {
 			out = append(out, df)
 		}
 	}
 	return out
+}
+
+// restoreHygiene adds the rules' findings that came back to found, in place of
+// the model findings linked to them.
+func restoreHygiene(found, back []Finding) []Finding {
+	out := make([]Finding, 0, len(found)+len(back))
+	for _, f := range found {
+		if f.RuleHit == 0 || countHit(back, f.RuleHit) == 0 {
+			out = append(out, f)
+		}
+	}
+	return append(out, back...)
 }

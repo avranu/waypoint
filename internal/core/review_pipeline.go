@@ -236,6 +236,9 @@ func mergeReviewers(byReviewer [][]Finding) []Finding {
 			if severityRank(f.Severity) < severityRank(m.Severity) {
 				m.Severity = f.Severity
 			}
+			if m.RuleHit == 0 {
+				m.RuleHit = f.RuleHit
+			}
 			if m.Suggestion == "" {
 				m.Suggestion = f.Suggestion
 			}

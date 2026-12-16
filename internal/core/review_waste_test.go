@@ -217,7 +217,7 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 		re.fg.mu.Lock()
 		re.fg.files["web/app.test.ts"] = "describe('app', () => {\n  it.only('works', () => {\n    expect(1).toBe(1)\n  })\n})\n"
 		re.fg.mu.Unlock()
-		re.llm.answers[museModel] = `{"findings":[{"file":"web/app.test.ts","line":2,"severity":"high","claim":"it.only skips the rest of the test suite","suggestion":"","evidence":"it.only('works', () => {"}]}`
+		re.llm.answers[museModel] = `{"findings":[{"file":"web/app.test.ts","line":2,"severity":"high","claim":"it.only skips the rest of the test suite","suggestion":"","evidence":"it.only('works', () => {","rule_hit":1}]}`
 		re.llm.answers[mimoModel] = `{"verdicts":[{"n":1,"verdict":"keep","reason":"yes","line":0,"severity":"","claim":""}]}`
 
 		run := re.review(t)
@@ -246,7 +246,7 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 		re.fg.mu.Lock()
 		re.fg.files["app/login.go"] = "package app\nfunc Login() {\n\tif err != nil {}\n}\n"
 		re.fg.mu.Unlock()
-		re.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":3,"severity":"critical","claim":"Empty error check swallows the error, so a failed auth check grants unauthenticated admin access","suggestion":"","evidence":"if err != nil {}"}]}`
+		re.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":3,"severity":"critical","claim":"Empty error check swallows the error, so a failed auth check grants unauthenticated admin access","suggestion":"","evidence":"if err != nil {}","rule_hit":1}]}`
 		re.llm.answers[mimoModel] = `{"verdicts":[{"n":1,"verdict":"keep","reason":"verified","line":0,"severity":"","claim":""}]}`
 
 		run := re.review(t)
@@ -360,7 +360,7 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 		re.fg.mu.Lock()
 		re.fg.files["app/login.go"] = "package app\nfunc Login() {\n\tif err != nil {}\n}\n"
 		re.fg.mu.Unlock()
-		re.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":3,"severity":"critical","claim":"Swallowing auth verification error grants unauthenticated admin access","suggestion":"","evidence":"if err != nil {}"}]}`
+		re.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":3,"severity":"critical","claim":"Swallowing auth verification error grants unauthenticated admin access","suggestion":"","evidence":"if err != nil {}","rule_hit":1}]}`
 		re.llm.answers[mimoModel] = `{"verdicts":[{"n":1,"verdict":"drop","reason":"not auth path","line":0,"severity":"","claim":""}]}`
 
 		run := re.review(t)
@@ -404,7 +404,7 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 				re.fg.mu.Lock()
 				re.fg.files["app/login.go"] = "package app\nfunc Login() {\n\tif err != nil {}\n}\n"
 				re.fg.mu.Unlock()
-				const critical = `{"findings":[{"file":"app/login.go","line":3,"severity":"critical","claim":"Swallowing auth verification error grants unauthenticated admin access","suggestion":"","evidence":"if err != nil {}"}]}`
+				const critical = `{"findings":[{"file":"app/login.go","line":3,"severity":"critical","claim":"Swallowing auth verification error grants unauthenticated admin access","suggestion":"","evidence":"if err != nil {}","rule_hit":1}]}`
 				re.llm.answers[museModel] = critical
 				re.llm.answers[mimoModel] = `{"verdicts":[{"n":1,"verdict":"keep","reason":"yes","line":0,"severity":"","claim":""}]}`
 				if earlier == "" { // the first review posts only the rule's finding
@@ -443,7 +443,7 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 		re.fg.mu.Lock()
 		re.fg.files["app/login.go"] = "package app\nfunc Login() {\n\tpanic(\"not implemented\")\n}\n"
 		re.fg.mu.Unlock()
-		re.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":3,"severity":"critical","claim":"Login is not implemented, so every request crashes the server","suggestion":"","evidence":"panic(\"not implemented\")"}]}`
+		re.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":3,"severity":"critical","claim":"Login is not implemented, so every request crashes the server","suggestion":"","evidence":"panic(\"not implemented\")","rule_hit":1}]}`
 		re.llm.answers[mimoModel] = `{"verdicts":[{"n":1,"verdict":"drop","reason":"unreachable","line":0,"severity":"","claim":""}]}`
 
 		run := re.review(t)
@@ -454,6 +454,49 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 			if f.State != FindingDropped || f.Verify != VerifyDropped {
 				t.Errorf("posted without the verifier's say: %+v", f)
 			}
+		}
+	})
+
+	// Audit 4797.1: the link between the two findings outlives the verifier's
+	// rewording, and the rule's comes back when the verifier makes the other weaker.
+	t.Run("a verifier's correction keeps the link (4797.1)", func(t *testing.T) {
+		const reworded = "A failed authentication check is treated as success, allowing anonymous administrator access"
+		for _, tc := range []struct {
+			name, file, code, claim, correct string
+			wantModel, wantSev               string
+		}{
+			{"reworded", "app/login.go", "if err != nil {}", "Swallowing auth verification error grants unauthenticated admin access",
+				`{"n":1,"verdict":"correct","reason":"reworded","line":0,"severity":"","claim":"` + reworded + `"}`, museModel, "critical"},
+			{"made weaker than the rule's", "app/login.test.ts", "it.only('works', () => {})", "Only one test runs, so a broken login ships",
+				`{"n":1,"verdict":"correct","reason":"CI runs them elsewhere","line":0,"severity":"medium","claim":""}`, "deterministic", "high"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				re := newReviewEnv(t)
+				re.diffs = map[string]string{"1111111aaaa": "diff --git a/" + tc.file + " b/" + tc.file + "\n" +
+					"--- a/" + tc.file + "\n+++ b/" + tc.file + "\n@@ -1,3 +1,4 @@\n package app\n func Login() {\n+\t" + tc.code + "\n }\n"}
+				re.fg.mu.Lock()
+				re.fg.files[tc.file] = "package app\nfunc Login() {\n\t" + tc.code + "\n}\n"
+				re.fg.mu.Unlock()
+				re.llm.answers[museModel] = fmt.Sprintf(`{"findings":[{"file":%q,"line":3,"severity":"critical","claim":%q,"suggestion":"","evidence":%q,"rule_hit":1}]}`, tc.file, tc.claim, tc.code)
+				re.llm.answers[mimoModel] = `{"verdicts":[` + tc.correct + `]}`
+				run := re.review(t)
+				if len(run.Findings) != 1 || run.Findings[0].Model != tc.wantModel || run.Findings[0].Severity != tc.wantSev {
+					t.Fatalf("findings = %+v, want one, %s by %s", run.Findings, tc.wantSev, tc.wantModel)
+				}
+			})
+		}
+	})
+
+	t.Run("the reviewer is shown what the rules found, by number", func(t *testing.T) {
+		re := newReviewEnv(t)
+		re.diffs = map[string]string{"1111111aaaa": "diff --git a/app/login.go b/app/login.go\n" +
+			"--- a/app/login.go\n+++ b/app/login.go\n@@ -1,3 +1,4 @@\n package app\n func Login() {\n+\tif err != nil {}\n }\n"}
+		re.llm.answers[museModel] = `{"findings":[]}`
+		re.review(t)
+		if !slices.ContainsFunc(re.llm.prompts, func(p string) bool {
+			return strings.Contains(p, "1. (medium) Empty error check at app/login.go:3")
+		}) {
+			t.Errorf("no prompt lists the rule's finding: %q", re.llm.prompts)
 		}
 	})
 
@@ -528,7 +571,7 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 		re.fg.mu.Lock()
 		re.fg.files["web/app.test.ts"] = "describe('app', () => {\n  it." + "only('works', () => {\n    expect(1).toBe(1)\n  })\n})\n"
 		re.fg.mu.Unlock()
-		re.llm.answers[museModel] = `{"findings":[{"file":"web/app.test.ts","line":2,"severity":"low","claim":"focused test skips remaining tests","suggestion":"","evidence":"it.only('works', () => {"}]}`
+		re.llm.answers[museModel] = `{"findings":[{"file":"web/app.test.ts","line":2,"severity":"low","claim":"focused test skips remaining tests","suggestion":"","evidence":"it.only('works', () => {","rule_hit":1}]}`
 
 		run := re.review(t)
 		if len(run.Findings) != 1 || run.Findings[0].Model != "deterministic" || run.Findings[0].Severity != "high" {
@@ -579,134 +622,64 @@ func TestDeterministicHygieneInPRReview(t *testing.T) {
 	})
 }
 
+func TestLinkRuleHit(t *testing.T) {
+	hits := []Finding{
+		{File: "app/login.go", Line: 10, Severity: "medium", Claim: "Empty error check", RuleHit: 1},
+		{File: "app/pay.go", Line: 40, Severity: "high", Claim: "Unimplemented stub/panic added", RuleHit: 2},
+	}
+	for _, tc := range []struct {
+		name    string
+		f       Finding
+		want    int
+		repeats bool
+	}{
+		// However much the words match the rule's, no number means no link
+		// (c10431, c10475).
+		{"no number", Finding{File: "app/pay.go", Line: 40, Severity: "medium", Claim: "The stubborn retry loop never gives up; the stub/panic placeholder is not implemented"}, 0, false},
+		{"no more severe", Finding{File: "app/login.go", Line: 10, Severity: "medium", Claim: "x", RuleHit: 1}, 1, true},
+		{"more severe", Finding{File: "app/login.go", Line: 12, Severity: "critical", Claim: "x", RuleHit: 1}, 1, false},
+		{"a short file name", Finding{File: "login.go", Line: 10, Severity: "low", Claim: "x", RuleHit: 1}, 1, true},
+		{"another file", Finding{File: "app/other.go", Line: 10, Severity: "low", Claim: "x", RuleHit: 1}, 0, false},
+		{"another part of the file", Finding{File: "app/login.go", Line: 90, Severity: "low", Claim: "x", RuleHit: 1}, 0, false},
+		{"a number not listed", Finding{File: "app/login.go", Line: 10, Severity: "low", Claim: "x", RuleHit: 3}, 0, false},
+		{"a negative number", Finding{File: "app/login.go", Line: 10, Severity: "low", Claim: "x", RuleHit: -1}, 0, false},
+	} {
+		if got, repeats := linkRuleHit(tc.f, hits); got.RuleHit != tc.want || repeats != tc.repeats {
+			t.Errorf("%s: linked to %d, repeats %v; want %d, %v", tc.name, got.RuleHit, repeats, tc.want, tc.repeats)
+		}
+	}
+}
+
 func TestMergeDeterministicHygiene(t *testing.T) {
-	detSwallow := Finding{
-		File:         "app/login.go",
-		Line:         10,
-		Severity:     "medium",
-		Claim:        "Empty error check at app/login.go:10 swallows the error with no comment saying why",
-		Model:        "deterministic",
-		Verify:       VerifyTrusted,
-		VerifyReason: "deterministic diff hygiene (silent_error_swallow)",
+	swallow := Finding{File: "app/login.go", Line: 10, Severity: "medium", Claim: "Empty error check", Model: "deterministic", RuleHit: 1}
+	focus := Finding{File: "web/app.test.ts", Line: 20, Severity: "high", Claim: "Focused test", Model: "deterministic", RuleHit: 2}
+	linked := Finding{File: "app/login.go", Line: 10, Severity: "critical", Claim: "Admin access without a login", Model: museModel, RuleHit: 1}
+	other := Finding{File: "app/login.go", Line: 10, Severity: "low", Claim: "Empty error check", Model: museModel}
+
+	merged, deferred := mergeDeterministicHygiene([]Finding{linked, other}, []Finding{swallow, focus})
+	if len(merged) != 3 || len(deferred) != 1 || deferred[0].RuleHit != 1 {
+		t.Fatalf("merged=%+v deferred=%+v, want only the linked rule finding deferred", merged, deferred)
 	}
-	detFocus := Finding{
-		File:         "web/app.test.ts",
-		Line:         20,
-		Severity:     "high",
-		Claim:        "Focused test (.only/fit/fdescribe) added at web/app.test.ts:20: the runner skips every other test",
-		Model:        "deterministic",
-		Verify:       VerifyTrusted,
-		VerifyReason: "deterministic diff hygiene (focused_test)",
+	if back := uncoveredHygiene(merged, deferred); len(back) != 0 {
+		t.Errorf("back=%+v, want nothing next to the critical finding", back)
 	}
-
-	t.Run("cross-file same line is not deduped", func(t *testing.T) {
-		llm := []Finding{{
-			File:     "app/other.go",
-			Line:     10,
-			Severity: "medium",
-			Claim:    "Empty error check swallows the error",
-			Model:    museModel,
-		}}
-		merged, deferred := mergeDeterministicHygiene(llm, []Finding{detSwallow})
-		if len(merged) != 2 || len(deferred) != 0 {
-			t.Fatalf("merged=%+v deferred=%+v, want 2 merged and 0 deferred", merged, deferred)
-		}
-	})
-
-	t.Run("sameProblem on nearby line is deduped", func(t *testing.T) {
-		llm := []Finding{{
-			File:     "app/login.go",
-			Line:     11,
-			Severity: "medium",
-			Claim:    "Empty error check swallows the error with no comment",
-			Model:    museModel,
-		}}
-		merged, deferred := mergeDeterministicHygiene(llm, []Finding{detSwallow})
-		if len(merged) != 1 || merged[0].Model != "deterministic" || len(deferred) != 0 {
-			t.Fatalf("merged=%+v deferred=%+v, want 1 deterministic finding and 0 deferred", merged, deferred)
-		}
-	})
-
-	t.Run("lower-severity LLM finding deduped into higher-severity deterministic", func(t *testing.T) {
-		llm := []Finding{{
-			File:     "web/app.test.ts",
-			Line:     20,
-			Severity: "low",
-			Claim:    "Focused test skips the rest of the suite",
-			Model:    museModel,
-		}}
-		merged, deferred := mergeDeterministicHygiene(llm, []Finding{detFocus})
-		if len(merged) != 1 || merged[0].Model != "deterministic" || merged[0].Severity != "high" || len(deferred) != 0 {
-			t.Fatalf("merged=%+v deferred=%+v, want 1 high deterministic finding", merged, deferred)
-		}
-	})
-
-	t.Run("unrelated same-line LLM finding is preserved alongside deterministic", func(t *testing.T) {
-		llm := []Finding{{
-			File:     "app/login.go",
-			Line:     10,
-			Severity: "medium",
-			Claim:    "Session token logged in plaintext",
-			Model:    museModel,
-		}}
-		merged, deferred := mergeDeterministicHygiene(llm, []Finding{detSwallow})
-		if len(merged) != 2 || len(deferred) != 0 {
-			t.Fatalf("merged=%+v deferred=%+v, want both findings kept", merged, deferred)
-		}
-	})
-
-	t.Run("higher-severity matching LLM defers deterministic and uncoveredHygiene restores if dropped", func(t *testing.T) {
-		llm := []Finding{{
-			File:     "app/login.go",
-			Line:     10,
-			Severity: "critical",
-			Claim:    "Swallowing auth error grants unauthenticated admin access",
-			Model:    museModel,
-		}}
-		merged, deferred := mergeDeterministicHygiene(llm, []Finding{detSwallow})
-		if len(merged) != 1 || merged[0].Severity != "critical" || len(deferred) != 1 || deferred[0].Model != "deterministic" {
-			t.Fatalf("merged=%+v deferred=%+v, want 1 critical merged and 1 deterministic deferred", merged, deferred)
-		}
-		// If verifier keeps the critical LLM finding, deferred is NOT restored.
-		if back := uncoveredHygiene(merged, deferred); len(back) != 0 {
-			t.Fatalf("back=%+v, want nothing restored next to the critical finding", back)
-		}
-		// If verifier drops the critical LLM finding, deferred IS restored.
-		restored := uncoveredHygiene(nil, deferred)
-		if len(restored) != 1 || restored[0].Model != "deterministic" || restored[0].Verify != VerifyTrusted {
-			t.Fatalf("restored=%+v, want restored deterministic finding", restored)
-		}
-	})
-
-	// Comment c10431: bare words like "error", "test", "pass" or "panic" must not
-	// make an unrelated same-line LLM finding look like the hygiene finding.
-	t.Run("generic keywords do not dedupe a different same-line defect (c10431)", func(t *testing.T) {
-		for _, claim := range []string{
-			"The error from the lookup is not wrapped, so callers lose the cause",
-			"This branch can panic when the test fixture is nil",
-			"Only the first attempt is retried; the pass count is wrong",
-		} {
-			llm := []Finding{{File: "app/login.go", Line: 10, Severity: "medium", Claim: claim, Model: museModel}}
-			merged, deferred := mergeDeterministicHygiene(llm, []Finding{detSwallow})
-			if len(merged) != 2 || len(deferred) != 0 {
-				t.Fatalf("claim %q: merged=%+v deferred=%+v, want the LLM finding kept next to the deterministic one", claim, merged, deferred)
-			}
-		}
-	})
-
-	// Audit #4746.1: differently-worded same-line duplicate of silent_error_swallow
-	// (word overlap < 0.4) is still matched via hygieneClaimMatchesRule and deduped.
-	t.Run("deduplicates differently-worded same-line hygiene duplicate (4746.1)", func(t *testing.T) {
-		llm := []Finding{{
-			File:     "app/login.go",
-			Line:     10,
-			Severity: "medium",
-			Claim:    "Swallowing the auth error lets a failed check pass",
-			Model:    museModel,
-		}}
-		merged, deferred := mergeDeterministicHygiene(llm, []Finding{detSwallow})
-		if len(merged) != 1 || merged[0].Model != "deterministic" || len(deferred) != 0 {
-			t.Fatalf("merged=%+v deferred=%+v, want 1 deduplicated deterministic finding", merged, deferred)
-		}
-	})
+	if back := uncoveredHygiene([]Finding{other, focus}, deferred); len(back) != 1 {
+		t.Errorf("back=%+v, want the rule's once the linked one is dropped", back)
+	}
+	weaker := linked
+	weaker.Severity = "low"
+	back := uncoveredHygiene([]Finding{weaker, other}, deferred)
+	if got := restoreHygiene([]Finding{weaker, other}, back); len(back) != 1 || len(got) != 2 || got[0].Claim != other.Claim || got[1].Model != "deterministic" {
+		t.Errorf("restored=%+v, want the rule's in place of the weaker one", got)
+	}
+	// The verifier dropped the rule's finding too: the weaker one stays.
+	if got := restoreHygiene([]Finding{weaker}, nil); len(got) != 1 {
+		t.Errorf("restored=%+v, want the model's finding left", got)
+	}
+	// Merging reviewers keeps the link, whichever of them gave it.
+	plain := linked
+	plain.RuleHit, plain.Model = 0, mimoModel
+	if got := mergeReviewers([][]Finding{{plain}, {linked}}); len(got) != 1 || got[0].RuleHit != 1 {
+		t.Errorf("merged reviewers=%+v, want one finding, still linked", got)
+	}
 }
