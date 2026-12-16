@@ -1144,12 +1144,13 @@ func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, 
 				return false, "", err
 			}
 		}
+		first := roundBeforePR(ctx, s.db.R, roundID)
 		if bare {
-			if hold, err := s.bareAuditShipHold(ctx, st, rev, a, g.label()); err != nil || hold != "" {
+			if hold, err := s.bareAuditShipHold(ctx, st, rev, first, a, g.label()); err != nil || hold != "" {
 				return false, hold, err
 			}
 		}
-		if waitCouncil, cerr := s.settleCouncilSiblings(ctx, st, rev, roundBeforePR(ctx, s.db.R, roundID), a, auditAt, s.nowMS()); cerr != nil {
+		if waitCouncil, cerr := s.settleCouncilSiblings(ctx, st, rev, first, a, auditAt, s.nowMS()); cerr != nil {
 			return false, "", cerr
 		} else if waitCouncil != "" {
 			return false, "", nil

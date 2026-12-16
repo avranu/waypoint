@@ -1985,12 +1985,15 @@ func TestReviewPanelGoesToReviewerBesideUnlikelyAudit(t *testing.T) {
 
 	t.Run("a reviewer withdrawn after the audit was taken bare is replaced", func(t *testing.T) {
 		t.Parallel()
-		a, box, roundID, _, rv := unlikelyRound(t)
+		a, box, roundID, au, rv := unlikelyRound(t)
 		c, _ := claim(t, a, box, GatewayCLI)
 		if _, err := a.s.cancelAudit(a.ctx, SystemActor(), rv.ID, reviewerWithdrawnWhy, reviewerWithdrawnWhy, true); err != nil {
 			t.Fatal(err)
 		}
 		a.finishAudit(c, "done", "Primary bare finding")
+		// Audit 4802.1: a ship before the round's next pass leaves it to the
+		// fresh reviewer that pass asks, though the round has none now.
+		shipHeld(t, a, roundID, au, "a fresh review", "withdrawn")
 		a.tick(time.Second)
 		if len(a.jobs) != 0 {
 			t.Fatalf("prompted with no Haiku checks run anywhere: %+v", a.jobs)
@@ -2129,11 +2132,13 @@ func TestReviewPanelGoesToReviewerBesideUnlikelyAudit(t *testing.T) {
 	// Audit 4666.2: a reviewer given up on while its job still runs.
 	t.Run("a reviewer that runs too long is replaced", func(t *testing.T) {
 		t.Parallel()
-		a, box, roundID, _, rv := unlikelyRound(t)
+		a, box, roundID, au, rv := unlikelyRound(t)
 		a.endAudit(box, "done", "Primary bare finding")
 		c, _ := claim(t, a, box, "claude")
 		a.tick(time.Second)
 		a.sql(`UPDATE runner_jobs SET started_at = ? WHERE id = ?`, a.clockNow().Add(-reviewAuditWait-time.Minute).UnixMilli(), c.ID)
+		// A ship names the fresh review to come, not the one given up on.
+		shipHeld(t, a, roundID, au, "a fresh review")
 		a.tick(10 * time.Minute)
 		if got := a.auditStatus(rv.ID); got != AuditCancelled {
 			t.Errorf("the reviewer given up on is %s", got)

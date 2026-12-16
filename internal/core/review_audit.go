@@ -733,98 +733,75 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 }
 
 // planWithoutPanel is the plan of a round whose audit a ended without its
-// Haiku panel (ranWithoutPanel), by who has the panel now (bareAuditReviewer,
-// which a ship reads too: bareAuditShipHold):
-//
-//   - the round's Claude reviewer: it answers the round (planOnPanelHolder);
-//   - a council sibling: ok is false, and the round goes on a's findings with
-//     the siblings' settled onto them (settleCouncilSiblings), as any round
-//     with a council does. Its reviewer has nothing a lacks, so it isn't
-//     waited for;
-//   - nobody, its holder having ended without an answer: the round's reviewer,
-//     if it ran without the panel too, is waited for and used once it answers
-//     (planOnPanelHolder); one that can't is replaced once by a fresh one
-//     (fresh, freePanelHolder), which a runner then gives the panel. With
-//     none, ok is false, and a's findings go with
-//     what the round's Haiku checks confirmed (findingsWithPanel, audit
-//     4635.1).
+// Haiku panel (ranWithoutPanel), as bareAuditNext decides it, which a ship
+// asks too (bareAuditShipHold): the reviewer's wait or findings, a fresh
+// reviewer asked (fresh) and then waited for, or, ok false, a's own findings,
+// with the council siblings' settled onto them and what the round's Haiku
+// checks confirmed (findingsWithPanel, audit 4635.1).
 func (s *Service) planWithoutPanel(ctx context.Context, st *stepRow, review *roundRow, a *CodeAudit, first *beforePR, own reviewPlan, who string, note func(string) error, fresh func() (string, error), roundAuditAt, now int64) (plan reviewPlan, ok bool, err error) {
+	// Each turn ends the reviewer given up on or asks the round's one fresh
+	// reviewer, so the loop ends.
 	for {
-		rv, holds, elsewhere, err := s.bareAuditReviewer(ctx, review.id, a)
-		if err != nil || elsewhere {
-			return reviewPlan{}, false, err
-		}
-		// With no holder left, a reviewer that ran without the panel too may
-		// still answer: it is waited for (reviewerFault bounds it) and its
-		// findings used once it is done, as any reviewer's. Only one that
-		// can't is replaced.
-		if rv != nil {
-			if plan, ok, err := s.planOnPanelHolder(ctx, st, review, a, rv, first, own, who, note, roundAuditAt, now, holds); err != nil || ok {
-				return plan, ok, err
-			}
-		}
-		// A round replaces its reviewer once, so this ends by the second pass.
-		if freed, err := s.freePanelHolder(ctx, st, review, first, rv); err != nil || !freed {
-			return reviewPlan{}, false, err
-		}
-		refused, err := fresh()
+		next, err := s.bareAuditNext(ctx, st, review, first, a, now)
 		if err != nil {
 			return reviewPlan{}, false, err
 		}
-		if refused != "" {
-			s.log.Info("review round: no fresh Claude review for the Haiku checks its audit ran without", "round", review.id, "audit", a.ID, "why", refused)
+		rv := next.rv
+		if next.fault != "" {
+			s.log.Info("review round: the Claude review its bare audit left the round to can't go on", "round", review.id, "audit", a.ID, "reviewer", rv.ID, "why", next.fault)
+			s.dropReviewer(ctx, rv)
+			// It may have finished just before the cancel: then it has
+			// answered. One that couldn't be cancelled can't be replaced
+			// either: the round goes on a's findings.
+			if rv, err = s.auditRow(ctx, rv.ID); err != nil || rv.Status == AuditQueued || rv.Status == AuditRunning {
+				return reviewPlan{}, false, err
+			}
+			continue
+		}
+		switch next.by {
+		case bareByReviewer:
+			plan, err := s.planOnReviewer(ctx, st, review, a, next, first, own, who, note, roundAuditAt, now)
+			return plan, true, err
+		case bareByFresh:
+			if freed, err := s.freeReviewer(ctx, review, rv); err != nil || !freed {
+				return reviewPlan{}, false, err
+			}
+			refused, err := fresh()
+			if err != nil {
+				return reviewPlan{}, false, err
+			}
+			if refused != "" {
+				s.log.Info("review round: no fresh Claude review for the Haiku checks its audit ran without", "round", review.id, "audit", a.ID, "why", refused)
+				return reviewPlan{}, false, nil
+			}
+			s.log.Info("review round: a fresh Claude review takes the Haiku checks its audit ran without", "round", review.id, "audit", a.ID)
+		default:
 			return reviewPlan{}, false, nil
 		}
-		s.log.Info("review round: a fresh Claude review takes the Haiku checks its audit ran without", "round", review.id, "audit", a.ID)
 	}
 }
 
-// planOnPanelHolder is the plan of a round whose audit a ended without its
-// Haiku panel because the round's reviewer rv has it (panelHolder): a
-// wait for rv while it runs, or rv's findings once it is done. ok is false
-// when rv can't answer (it ended otherwise, read nothing, or reviewerFault
-// gave up on it, which drops it); planWithoutPanel then says what the round
-// does.
-func (s *Service) planOnPanelHolder(ctx context.Context, st *stepRow, review *roundRow, a, rv *CodeAudit, first *beforePR, own reviewPlan, who string, note func(string) error, roundAuditAt, now int64, holds bool) (plan reviewPlan, ok bool, err error) {
+// planOnReviewer is the plan of a round whose audit a ended without its Haiku
+// panel and that goes by its reviewer next.rv (bareByReviewer): a wait while
+// it is still to answer, or its findings once it has.
+func (s *Service) planOnReviewer(ctx context.Context, st *stepRow, review *roundRow, a *CodeAudit, next bareNext, first *beforePR, own reviewPlan, who string, note func(string) error, roundAuditAt, now int64) (reviewPlan, error) {
+	rv := next.rv
 	if rv.Status == AuditQueued || rv.Status == AuditRunning {
-		fault, err := s.reviewerFault(ctx, rv, review.createdAt, now)
-		if err != nil {
-			return reviewPlan{}, false, err
+		if !next.holds {
+			return reviewPlan{wait: fmt.Sprintf("waiting for %s (a new Claude Code session) of %s: %s audit #%d has ended without the Haiku checks, and no audit has them now",
+				reviewerLabel(rv), review.label(), who, a.ID)}, nil
 		}
-		if fault == "" {
-			if !holds {
-				return reviewPlan{wait: fmt.Sprintf("waiting for %s (a new Claude Code session) of %s: %s audit #%d has ended without the Haiku checks, and no audit has them now",
-					reviewerLabel(rv), review.label(), who, a.ID)}, true, nil
-			}
-			return reviewPlan{wait: fmt.Sprintf("waiting for %s (a new Claude Code session) of %s: it runs the Haiku checks %s audit #%d, which has ended, left to it",
-				reviewerLabel(rv), review.label(), who, a.ID)}, true, nil
-		}
-		s.log.Info("review round: the Claude review holding the Haiku checks can't go on", "round", review.id, "audit", a.ID, "reviewer", rv.ID, "why", fault)
-		s.dropReviewer(ctx, rv)
-		// It may have finished just before the cancel: then it has answered.
-		if rv, err = s.auditRow(ctx, rv.ID); err != nil {
-			return reviewPlan{}, false, err
-		}
+		return reviewPlan{wait: fmt.Sprintf("waiting for %s (a new Claude Code session) of %s: it runs the Haiku checks %s audit #%d, which has ended, left to it",
+			reviewerLabel(rv), review.label(), who, a.ID)}, nil
 	}
-	if rv.Status == AuditDone {
-		if err := s.loadFindings(ctx, rv); err != nil {
-			return reviewPlan{}, false, err
-		}
-		if rv.readNothing() && len(rv.Findings) == 0 {
-			return reviewPlan{}, false, nil
-		}
-		why := fmt.Sprintf("%s audit #%d ended without the Haiku checks, which %s ran; the round uses its findings", upperFirst(who), a.ID, reviewerLabel(rv))
-		if !holds {
-			why = fmt.Sprintf("%s audit #%d ended without the Haiku checks, and so did %s; the round uses its findings", upperFirst(who), a.ID, reviewerLabel(rv))
-		}
-		if err := note(why); err != nil {
-			return reviewPlan{}, false, err
-		}
-		plan, err := s.planByReviewer(ctx, st, review, rv, first, own, why, roundAuditAt, now)
-		return plan, true, err
+	why := fmt.Sprintf("%s audit #%d ended without the Haiku checks, which %s ran; the round uses its findings", upperFirst(who), a.ID, reviewerLabel(rv))
+	if !next.holds {
+		why = fmt.Sprintf("%s audit #%d ended without the Haiku checks, and so did %s; the round uses its findings", upperFirst(who), a.ID, reviewerLabel(rv))
 	}
-	s.log.Info("review round: the Claude review holding the Haiku checks didn't answer", "round", review.id, "audit", a.ID, "reviewer", rv.ID, "status", rv.Status)
-	return reviewPlan{}, false, nil
+	if err := note(why); err != nil {
+		return reviewPlan{}, err
+	}
+	return s.planByReviewer(ctx, st, review, rv, first, own, why, roundAuditAt, now)
 }
 
 // mayReplaceReviewer reports whether a round whose audit ran without its Haiku
@@ -833,7 +810,7 @@ func (s *Service) planOnPanelHolder(ctx context.Context, st *stepRow, review *ro
 // for low quota (nil), that ended without findings to use, was given up on,
 // or itself ran without the panel. A fresh reviewer's job finds no other
 // audit of the round holding the panel, so a runner gives it the panel. A
-// round replaces its reviewer once (freePanelHolder marks it). None is asked
+// round replaces its reviewer once (freeReviewer marks it). None is asked
 // when any of the round's Haiku checks ran (the holder's, before it ended:
 // findingsWithPanel gives them to the session), when the round never had a
 // reviewer (the panel went to a council sibling), or while quota is low or
@@ -854,14 +831,14 @@ func (s *Service) mayReplaceReviewer(ctx context.Context, st *stepRow, review *r
 	return err == nil && !low, err
 }
 
-// freePanelHolder makes way for a fresh Claude reviewer in place of rv when
-// the round may ask one (mayReplaceReviewer), and reports whether it did. rv,
-// which its caller has cancelled if it still ran, has its request key released
+// freeReviewer makes way for a fresh Claude reviewer in place of rv, which
+// has ended (nil: the round has none now), once bareAuditNext has said the
+// round asks one, and reports whether it did. rv has its request key released
 // as a withdrawn reviewer's (reviewerWithdrawnKeys), so the round can ask
 // another, and that also marks the round's reviewer as replaced.
-func (s *Service) freePanelHolder(ctx context.Context, st *stepRow, review *roundRow, first *beforePR, rv *CodeAudit) (bool, error) {
-	if may, err := s.mayReplaceReviewer(ctx, st, review, first, rv); err != nil || !may || rv == nil {
-		return may, err
+func (s *Service) freeReviewer(ctx context.Context, review *roundRow, rv *CodeAudit) (bool, error) {
+	if rv == nil {
+		return true, nil
 	}
 	from, _ := reviewerWithdrawnKeys(review.id)
 	n, err := s.writeRows(ctx, `UPDATE code_audits SET request_key = ? || id WHERE id = ? AND request_key = ? AND status NOT IN (?, ?)`,
