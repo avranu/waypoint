@@ -290,8 +290,13 @@ func (c *callClock) beginCall(id, what, sig string, waiter, isEdit bool, pk poll
 		if c.open == nil {
 			c.open = map[string]timedCall{}
 		}
-		c.total++
-		c.open[id] = timedCall{what: excerpt(what, 120), start: now, waiter: waiter}
+		t, begun := c.open[id]
+		if !begun {
+			c.total++
+			t.start = now
+		}
+		t.what, t.waiter = excerpt(what, 120), waiter
+		c.open[id] = t
 	}
 	if sig != "" {
 		if sig == c.lastSig {
@@ -318,6 +323,56 @@ func (c *callClock) beginCall(id, what, sig string, waiter, isEdit bool, pk poll
 		c.spinWhat = ""
 	}
 	c.recordPollLocked(isEdit, pk, what)
+}
+
+// openCall opens call id before what it does is known: it is timed and counted,
+// but says nothing of polling or repetition until beginCall has its input.
+func (c *callClock) openCall(id, what string) {
+	if c == nil || id == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, begun := c.open[id]; begun {
+		return
+	}
+	if c.open == nil {
+		c.open = map[string]timedCall{}
+	}
+	c.total++
+	c.open[id] = timedCall{what: excerpt(what, 120), start: c.clock()}
+}
+
+// callFeed gives a clock the calls of a CLI that reports each one several
+// times (started, updated, completed), the input perhaps not with the first.
+type callFeed struct {
+	clock  *callClock
+	judged map[string]bool
+}
+
+// see records one report of call id. The clock judges a call once, when its
+// input is there or the call is over; see says whether this report was that
+// one.
+func (f *callFeed) see(id, name string, input map[string]any, over bool) bool {
+	if f.judged[id] {
+		return false
+	}
+	cmd, _ := input["command"].(string)
+	if !over && (len(input) == 0 || (name == harness.ToolBash && cmd == "")) {
+		f.clock.openCall(id, name)
+		return false
+	}
+	if f.judged == nil {
+		f.judged = map[string]bool{}
+	}
+	f.judged[id] = true
+	f.clock.beginTool(id, name, input, hint(input))
+	return true
+}
+
+// callResultSig is a call's outcome as endResult compares it.
+func callResultSig(failed bool, output string) string {
+	return strconv.FormatBool(failed) + ":" + output
 }
 
 func (c *callClock) recordPollLocked(isEdit bool, pk pollKind, what string) {
@@ -710,7 +765,7 @@ func claudeDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 				if c.Type == "tool_result" {
 					resSig := ""
 					if len(c.Content) > 0 {
-						resSig = strconv.FormatBool(c.IsError) + ":" + string(bytes.TrimSpace(c.Content))
+						resSig = callResultSig(c.IsError, string(bytes.TrimSpace(c.Content)))
 					}
 					d.calls.endResult(c.ToolUseID, resSig)
 				}
@@ -776,6 +831,7 @@ func codexDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 				Text     string `json:"text"`
 				Command  string `json:"command"`
 				ExitCode *int   `json:"exit_code"`
+				Output   string `json:"aggregated_output"`
 				Changes  []struct {
 					Path string `json:"path"`
 				} `json:"changes"`
@@ -807,7 +863,11 @@ func codexDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 				id := fmt.Sprintf("cx%d", callN)
 				inMap := map[string]any{"command": ev.Item.Command}
 				d.calls.beginTool(id, harness.ToolBash, inMap, hint(inMap))
-				d.calls.end(id)
+				sig := ""
+				if ev.Item.ExitCode != nil {
+					sig = callResultSig(*ev.Item.ExitCode != 0, ev.Item.Output)
+				}
+				d.calls.endResult(id, sig)
 			case "file_change":
 				for _, c := range ev.Item.Changes {
 					fmt.Fprintf(out, "→ edit %s\n", c.Path)
@@ -942,7 +1002,10 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 				} `json:"tokens"`
 				Cost  float64 `json:"cost"`
 				State struct {
-					Input map[string]any `json:"input"`
+					Status string         `json:"status"`
+					Input  map[string]any `json:"input"`
+					Output string         `json:"output"`
+					Error  string         `json:"error"`
 				} `json:"state"`
 			} `json:"part"`
 			Error struct {
@@ -965,8 +1028,16 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 			fmt.Fprintf(out, "→ %s %s\n", ev.Part.Tool, h)
 			callN++
 			id := fmt.Sprintf("oc%d", callN)
-			d.calls.beginTool(id, ev.Part.Tool, ev.Part.State.Input, h)
-			d.calls.end(id)
+			name := ev.Part.Tool
+			if name == "bash" {
+				name = harness.ToolBash
+			}
+			d.calls.beginTool(id, name, ev.Part.State.Input, h)
+			sig := ""
+			if st := ev.Part.State; st.Status != "" {
+				sig = callResultSig(st.Status == "error", st.Output+st.Error)
+			}
+			d.calls.endResult(id, sig)
 		case "step_finish":
 			tokens.add(tokenUse{Input: ev.Part.Tokens.Input, Output: ev.Part.Tokens.Output, CacheRead: ev.Part.Tokens.Cache.Read, CostUSD: ev.Part.Cost})
 		case "error":
@@ -1070,6 +1141,74 @@ func cursorOtherJobs(real string) ([]string, error) {
 	return deny, nil
 }
 
+// cursorEvent is a line of cursor-agent's stream-json output. A tool_call comes
+// twice, started and completed, as a protobuf message in JSON: its tool is the
+// one key that ends in ToolCall, beside plain fields such as toolCallId.
+type cursorEvent struct {
+	Type     string                     `json:"type"`
+	Subtype  string                     `json:"subtype"`
+	CallID   string                     `json:"call_id"`
+	ToolCall map[string]json.RawMessage `json:"tool_call"`
+	Message  struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	} `json:"message"`
+	IsError bool   `json:"is_error"`
+	Result  string `json:"result"`
+	// inputTokens leaves out the cache's reads and writes.
+	Usage struct {
+		Input      int64 `json:"inputTokens"`
+		Output     int64 `json:"outputTokens"`
+		CacheRead  int64 `json:"cacheReadTokens"`
+		CacheWrite int64 `json:"cacheWriteTokens"`
+	} `json:"usage"`
+}
+
+// cursorTools are the names the runner's clock knows cursor-agent's tools by.
+var cursorTools = map[string]string{
+	"shell": harness.ToolBash, "read": harness.ToolRead, "grep": harness.ToolGrep, "glob": harness.ToolGlob,
+	"edit": harness.ToolEdit, "delete": harness.ToolEdit, "applyAgentDiff": harness.ToolEdit,
+}
+
+// tool is the call a tool_call line is about: its own name for the tool, its
+// input, and (of a finished shell command) its outcome for endResult. The
+// rest of a result holds timings, so it never repeats and isn't compared.
+func (ev *cursorEvent) tool() (name string, input map[string]any, sig string) {
+	for key, raw := range ev.ToolCall {
+		n, ok := strings.CutSuffix(key, "ToolCall")
+		if !ok {
+			continue
+		}
+		var call struct {
+			Args   map[string]any             `json:"args"`
+			Result map[string]json.RawMessage `json:"result"`
+		}
+		if json.Unmarshal(raw, &call) != nil {
+			return n, nil, ""
+		}
+		if n == "shell" {
+			for _, outcome := range []string{"success", "failure"} {
+				var res struct {
+					ExitCode int    `json:"exitCode"`
+					Stdout   string `json:"stdout"`
+					Stderr   string `json:"stderr"`
+				}
+				if raw, ok := call.Result[outcome]; ok && json.Unmarshal(raw, &res) == nil {
+					sig = callResultSig(outcome == "failure" || res.ExitCode != 0, res.Stdout+res.Stderr)
+				}
+			}
+			// The other fields of a shell call are cursor-agent's own, some
+			// different for every call.
+			cmd, _ := call.Args["command"].(string)
+			return n, map[string]any{"command": cmd}, sig
+		}
+		return n, call.Args, ""
+	}
+	return "", nil, ""
+}
+
 func cursorDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	prompt = askForJSON(prompt, in.JSONSchema)
 	if len(prompt) > 100<<10 {
@@ -1080,7 +1219,7 @@ func cursorDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			return nil, fmt.Errorf("can't limit cursor-agent to reading: %w", err)
 		}
 	}
-	args := []string{"-p", "--output-format", "json", "--trust"}
+	args := []string{"-p", "--output-format", "stream-json", "--trust"}
 	if in.Model != "" {
 		args = append(args, "--model", in.Model)
 	}
@@ -1090,25 +1229,39 @@ func cursorDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		args = append(args, "--force")
 	}
 	args = append(args, "--", prompt)
-	d := &cliDriver{args: args}
-	d.finish = func(stdout []byte) (string, json.RawMessage, tokenUse, error) {
-		var res struct {
-			IsError bool   `json:"is_error"`
-			Result  string `json:"result"`
-			// inputTokens leaves out the cache's reads and writes.
-			Usage struct {
-				Input      int64 `json:"inputTokens"`
-				Output     int64 `json:"outputTokens"`
-				CacheRead  int64 `json:"cacheReadTokens"`
-				CacheWrite int64 `json:"cacheWriteTokens"`
-			} `json:"usage"`
+	var res cursorEvent
+	d := &cliDriver{args: args, isStream: true, calls: &callClock{}}
+	feed := callFeed{clock: d.calls}
+	d.line = func(line []byte, out *logSink) {
+		var ev cursorEvent
+		if json.Unmarshal(line, &ev) != nil {
+			fmt.Fprintf(out, "%s\n", line)
+			return
 		}
-		lines := bytes.Split(bytes.TrimSpace(stdout), []byte("\n"))
-		for i := len(lines) - 1; i >= 0; i-- {
-			if json.Unmarshal(lines[i], &res) == nil && (res.Result != "" || res.IsError) {
-				break
+		switch ev.Type {
+		case "assistant":
+			for _, c := range ev.Message.Content {
+				if t := strings.TrimSpace(c.Text); c.Type == "text" && t != "" {
+					fmt.Fprintf(out, "%s\n", t)
+				}
 			}
+		case "tool_call":
+			raw, input, sig := ev.tool()
+			if raw == "" {
+				return
+			}
+			over := ev.Subtype == "completed"
+			if feed.see(ev.CallID, orStr(cursorTools[raw], raw), input, over) {
+				fmt.Fprintf(out, "→ %s %s\n", raw, hint(input))
+			}
+			if over {
+				d.calls.endResult(ev.CallID, sig)
+			}
+		case "result":
+			res = ev
 		}
+	}
+	d.finish = func([]byte) (string, json.RawMessage, tokenUse, error) {
 		if res.Result == "" && !res.IsError {
 			return "", nil, tokenUse{}, errors.New("cursor-agent ended without an answer")
 		}
@@ -1167,8 +1320,36 @@ type antigravityStreamEvent struct {
 		TextDelta      string `json:"text_delta"`
 		ToolName       string `json:"tool_name"`
 		Error          string `json:"error"`
+		// ToolInfo is the tool call in full: its parameters, and its output
+		// once it is over.
+		ToolInfo *struct {
+			Name       string          `json:"name"`
+			Parameters json.RawMessage `json:"parameters"`
+			Output     string          `json:"output"`
+			Error      *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		} `json:"tool_info"`
 	} `json:"step_update"`
 	Result *antigravityResult `json:"result"`
+}
+
+// tool is the call a step update is about: the name and input the runner's
+// clock knows it by, and its outcome for endResult when the update has one.
+func (ev *antigravityStreamEvent) tool() (name string, input map[string]any, sig string) {
+	u := ev.StepUpdate
+	if u.ToolInfo == nil {
+		name, _ = harness.NormalizeTool("antigravity", u.ToolName, nil)
+		return name, nil, ""
+	}
+	name, raw := harness.NormalizeTool("antigravity", u.ToolName, u.ToolInfo.Parameters)
+	_ = json.Unmarshal(raw, &input)
+	if e := u.ToolInfo.Error; e != nil {
+		sig = callResultSig(true, e.Message)
+	} else if u.ToolInfo.Output != "" {
+		sig = callResultSig(false, u.ToolInfo.Output)
+	}
+	return name, input, sig
 }
 
 type antigravityResult struct {
@@ -1252,6 +1433,7 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 
 	var res *antigravityResult
 	d := &cliDriver{args: args, stdin: string(msg) + "\n", isStream: true, calls: &callClock{}, env: env}
+	feed := callFeed{clock: d.calls}
 	d.line = func(line []byte, out *logSink) {
 		var ev antigravityStreamEvent
 		if json.Unmarshal(line, &ev) != nil {
@@ -1273,11 +1455,16 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 			if u.TextDelta != "" {
 				fmt.Fprintf(out, "%s", u.TextDelta)
 			}
-			if u.ToolName != "" && u.State == "ACTIVE" {
-				fmt.Fprintf(out, "→ %s\n", u.ToolName)
-				d.calls.begin(strconv.Itoa(u.StepIndex), u.ToolName)
-			} else if u.ToolName != "" && u.State == "DONE" {
-				d.calls.end(strconv.Itoa(u.StepIndex))
+			if over := u.State == "DONE"; u.ToolName != "" && (over || u.State == "ACTIVE") {
+				// A subagent's steps are numbered from its own start.
+				id := u.ConversationID + "/" + strconv.Itoa(u.StepIndex)
+				name, input, sig := ev.tool()
+				if feed.see(id, name, input, over) {
+					fmt.Fprintf(out, "→ %s %s\n", u.ToolName, hint(input))
+				}
+				if over {
+					d.calls.endResult(id, sig)
+				}
 			}
 			if u.Error != "" {
 				fmt.Fprintf(out, "error: %s\n", u.Error)

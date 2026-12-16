@@ -42,8 +42,13 @@ func (k pollKind) String() string {
 
 func toolPollKind(name string, input map[string]any) pollKind {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case strings.ToLower(harness.ToolMonitor), "schedulewakeup", "sleep", "taskoutput", "bashoutput", "schedule":
+	case strings.ToLower(harness.ToolMonitor), "schedulewakeup", "sleep", "taskoutput", "bashoutput", "schedule",
+		"await", "command_status":
 		return pollWaitTool
+	case "manage_task":
+		if action, _ := input["Action"].(string); strings.EqualFold(action, "status") {
+			return pollWaitTool
+		}
 	case strings.ToLower(harness.ToolBash), "shell":
 		cmd, _ := input["command"].(string)
 		return bashPollKind(cmd, false, 0)
