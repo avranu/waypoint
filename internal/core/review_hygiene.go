@@ -110,22 +110,22 @@ func sameFindingFile(a, b string) bool {
 	return a == b || strings.HasSuffix(a, "/"+b) || strings.HasSuffix(b, "/"+a)
 }
 
+// hygieneRuleKeywords are the phrases a differently-worded LLM claim uses when
+// it reports the very defect a deterministic hygiene rule found. They are
+// deliberately specific to the defect (not bare "err", "test", "only", "pass",
+// "panic", "todo", which match nearly any claim): a missed match only leaves a
+// duplicate comment, while a loose one drops a different real finding on the
+// same line (WP-2455, comment c10431).
+var hygieneRuleKeywords = map[string][]string{
+	"focused_test":            {".only", "fdescribe", "fit(", "focused test", "focuses the test", "skips every other test", "skips all other test", "other tests are skipped"},
+	"stub":                    {"not implemented", "unimplemented", "stub", "placeholder"},
+	"commented_out_assertion": {"commented out", "commented-out", "comments out", "commenting out", "disabled assert"},
+	"silent_error_swallow":    {"swallow", "silently ignor", "silently discard", "ignores the error", "ignored error", "discards the error", "empty catch", "empty except", "empty error"},
+}
+
 func hygieneClaimMatchesRule(df Finding, claim string) bool {
 	low := strings.ToLower(claim)
-	var keywords []string
-	switch hygieneRuleOf(df) {
-	case "focused_test":
-		keywords = []string{"only", "fit", "fdescribe", "focus", "skip"}
-	case "stub":
-		keywords = []string{"not implemented", "unimplemented", "todo", "stub", "panic"}
-	case "commented_out_assertion":
-		keywords = []string{"comment", "assert", "expect", "disabled", "test"}
-	case "silent_error_swallow":
-		keywords = []string{"swallow", "ignor", "empty", "error", "err", "except", "catch", "pass"}
-	default:
-		return false
-	}
-	for _, kw := range keywords {
+	for _, kw := range hygieneRuleKeywords[hygieneRuleOf(df)] {
 		if strings.Contains(low, kw) {
 			return true
 		}

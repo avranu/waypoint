@@ -607,6 +607,22 @@ func TestMergeDeterministicHygiene(t *testing.T) {
 		}
 	})
 
+	// Comment c10431: bare words like "error", "test", "pass" or "panic" must not
+	// make an unrelated same-line LLM finding look like the hygiene finding.
+	t.Run("generic keywords do not dedupe a different same-line defect (c10431)", func(t *testing.T) {
+		for _, claim := range []string{
+			"The error from the lookup is not wrapped, so callers lose the cause",
+			"This branch can panic when the test fixture is nil",
+			"Only the first attempt is retried; the pass count is wrong",
+		} {
+			llm := []Finding{{File: "app/login.go", Line: 10, Severity: "medium", Claim: claim, Model: museModel}}
+			merged, deferred := mergeDeterministicHygiene(llm, []Finding{detSwallow})
+			if len(merged) != 2 || len(deferred) != 0 {
+				t.Fatalf("claim %q: merged=%+v deferred=%+v, want the LLM finding kept next to the deterministic one", claim, merged, deferred)
+			}
+		}
+	})
+
 	// Audit #4746.1: differently-worded same-line duplicate of silent_error_swallow
 	// (word overlap < 0.4) is still matched via hygieneClaimMatchesRule and deduped.
 	t.Run("deduplicates differently-worded same-line hygiene duplicate (4746.1)", func(t *testing.T) {
