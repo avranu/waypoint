@@ -267,9 +267,9 @@ func TestConcurrentSiblingDefersThenReusesPriorPanel(t *testing.T) {
 	// first sibling leaves its confirmed panel leads to the round (WP-2391)
 	// and the deferred sibling reuses them as prior rather than finding them
 	// promoted and answered underneath it.
-	first := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (?, 0, '', 'repo', ?, 1, 'review-round:55', 'running')`, proj.ID, fx.admin.User.ID)
+	first := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (?, 0, '', 'repo', ?, 1, 'review-round:55:sonnet', 'running')`, proj.ID, fx.admin.User.ID)
 	fx.exec(`INSERT INTO work_log(id, kind, state, audit_id, created_at, updated_at) VALUES (55, 'review', 'pending', ?, 1, 1)`, first)
-	second := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (?, 0, '', 'repo', ?, 1, 'review-round:55:sonnet', 'running')`, proj.ID, fx.admin.User.ID)
+	second := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (?, 0, '', 'repo', ?, 1, 'review-round:55', 'running')`, proj.ID, fx.admin.User.ID)
 	other := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (?, 0, '', 'repo', ?, 1, 'review-round:56', 'running')`, proj.ID, fx.admin.User.ID)
 	in, _ := json.Marshal(AgentJob{CLI: "cursor", Prompt: "audit", Repo: "https://x.test/a/b.git",
 		Helpers: &AuditHelpers{Panel: []PanelCheck{{Name: "goals"}, {Name: "tests"}}, CLI: "cursor", Model: "m"}})
@@ -381,8 +381,8 @@ func TestSiblingRunsFullPanelWhenPanelOwnerFailsOrCancelsMidPanel(t *testing.T) 
 				r.Features = []string{FeatureAudit}
 			})
 			proj := fx.project(fx.admin, "MidPanel", "kanban")
-			first := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (?, 0, '', 'repo', ?, 1, 'review-round:61', 'running')`, proj.ID, fx.admin.User.ID)
-			second := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (?, 0, '', 'repo', ?, 1, 'review-round:61:sonnet', 'running')`, proj.ID, fx.admin.User.ID)
+			first := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (?, 0, '', 'repo', ?, 1, 'review-round:61:sonnet', 'running')`, proj.ID, fx.admin.User.ID)
+			second := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (?, 0, '', 'repo', ?, 1, 'review-round:61', 'running')`, proj.ID, fx.admin.User.ID)
 			in, _ := json.Marshal(AgentJob{CLI: "cursor", Prompt: "audit", Repo: "https://x.test/a/b.git",
 				Helpers: &AuditHelpers{Panel: []PanelCheck{{Name: "goals"}, {Name: "quality"}}, CLI: "cursor", Model: "m"}})
 			j1 := fx.enqueue(SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: fx.admin.User.ID, Input: in, Source: auditSource, SourceID: first})
@@ -442,8 +442,8 @@ func TestSiblingPanelDeferralIsBoundedAndNeverStrips(t *testing.T) {
 			r.CLIs = []RunnerCLI{{Name: "cursor"}}
 			r.Features = []string{FeatureAudit}
 		})
-		first := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', 0, 1, 'review-round:62', 'running')`)
-		second := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', 0, 1, 'review-round:62:sonnet', 'running')`)
+		first := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', 0, 1, 'review-round:62:sonnet', 'running')`)
+		second := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', 0, 1, 'review-round:62', 'running')`)
 		in, _ := json.Marshal(AgentJob{CLI: "cursor", Prompt: "audit", Repo: "https://x.test/a/b.git",
 			Helpers: &AuditHelpers{Panel: []PanelCheck{{Name: "goals"}}, CLI: "cursor", Model: "m"}})
 		j1 := fx.enqueue(SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: fx.admin.User.ID, Input: in, Source: auditSource, SourceID: first})
@@ -745,8 +745,8 @@ func TestConcurrentPollRaceDoesNotClaimBlindSibling(t *testing.T) {
 	// the in-tx deferral guard on j2, and r2 retries attempt 1 to fall through
 	// to jOther.
 	prID := fx.exec(`INSERT INTO pull_requests(forge_id, repo, number, title, state, head_ref, head_sha, base_ref, url, created_at, updated_at) VALUES (0, 'me/app', 1, 'PR', 'open', 'feat', 'aaa', 'main', 'https://x.test/1', 1, 1)`)
-	first := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, pr_id, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', ?, 0, 1, 'review-round:67', 'running')`, prID)
-	second := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, pr_id, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', ?, 0, 1, 'review-round:67:sonnet', 'running')`, prID)
+	first := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, pr_id, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', ?, 0, 1, 'review-round:67:sonnet', 'running')`, prID)
+	second := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, pr_id, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', ?, 0, 1, 'review-round:67', 'running')`, prID)
 	other := fx.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, status) VALUES (0, 0, '', 'repo', 0, 1, 'review-round:68', 'running')`)
 	in, _ := json.Marshal(AgentJob{CLI: "cursor", Prompt: "audit", Repo: "https://x.test/a/b.git",
 		Helpers: &AuditHelpers{Panel: []PanelCheck{{Name: "goals"}}, CLI: "cursor", Model: "m"}})
