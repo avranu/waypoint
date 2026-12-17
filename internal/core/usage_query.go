@@ -173,8 +173,11 @@ type UsageTranscripts struct {
 	PendingBytes int64            `json:"pending_bytes"`
 	PendingFiles int64            `json:"pending_files"`
 	Dropped      map[string]int64 `json:"dropped"`
-	LastPieceAt  *time.Time       `json:"last_piece_at"`
-	ReportedAt   *time.Time       `json:"reported_at"`
+	// DroppedFiles names the latest files behind the file-level counts in
+	// Dropped (WP-2397): path, session, size, where the server's copy ended.
+	DroppedFiles []TranscriptDroppedFile `json:"dropped_files"`
+	LastPieceAt  *time.Time              `json:"last_piece_at"`
+	ReportedAt   *time.Time              `json:"reported_at"`
 	// The passes (nil: unknown, the machine has not said): off is the
 	// archive switched off on it (WP_USAGE_ARCHIVE), pass_ms and pass_max_ms
 	// the last and the longest hook pass (manual passes are not timed), stop why the last ended early ("" ran to
@@ -439,7 +442,11 @@ func (s *Service) usageScopeFor(ctx context.Context, actor *Actor, q *UsageQuery
 			if err := rows.Scan(&m); err != nil {
 				return nil, nil, time.Time{}, "", err
 			}
-			if AgentMatches(spec, "anthropic/"+m) {
+			identity := m
+			if isClaudeModel(m) {
+				identity = "anthropic/" + m
+			}
+			if AgentMatches(spec, identity) {
 				sc.models = append(sc.models, m)
 			}
 		}
@@ -573,7 +580,7 @@ func (s *Service) usageMachines(ctx context.Context, sc *usageScope) ([]UsageMac
 	// #nosec G202 -- where is built from fixed conditions; values are bound
 	rows, err := s.db.R.QueryContext(ctx, `SELECT machine, last_sync_at, last_status_at, wp_version, parsed, skipped, unknown,
 			transcript_pending_bytes, transcript_pending_files, transcript_dropped, transcript_status_at, transcript_piece_at,
-			transcript_off, transcript_pass_ms, transcript_pass_max_ms, transcript_stop, transcript_cut
+			transcript_off, transcript_pass_ms, transcript_pass_max_ms, transcript_stop, transcript_cut, transcript_dropped_files
 		FROM usage_machines WHERE `+where+` ORDER BY machine, last_sync_at`, args...)
 	if err != nil {
 		return nil, err
@@ -586,11 +593,11 @@ func (s *Service) usageMachines(ctx context.Context, sc *usageScope) ([]UsageMac
 		var sync, status sql.NullInt64
 		var unknown sql.NullString
 		var tr UsageTranscripts
-		var dropped string
+		var dropped, droppedFiles string
 		var trAt, trPiece, off, passMS, passMax, cut sql.NullInt64
 		var stop sql.NullString
 		if err := rows.Scan(&m.Name, &sync, &status, &m.Version, &m.Parsed, &m.Skipped, &unknown,
-			&tr.PendingBytes, &tr.PendingFiles, &dropped, &trAt, &trPiece, &off, &passMS, &passMax, &stop, &cut); err != nil {
+			&tr.PendingBytes, &tr.PendingFiles, &dropped, &trAt, &trPiece, &off, &passMS, &passMax, &stop, &cut, &droppedFiles); err != nil {
 			return nil, err
 		}
 		if trAt.Valid || trPiece.Valid {
@@ -598,6 +605,8 @@ func (s *Service) usageMachines(ctx context.Context, sc *usageScope) ([]UsageMac
 			if err := json.Unmarshal([]byte(dropped), &tr.Dropped); err != nil {
 				return nil, fmt.Errorf("transcript drop counts of %s: %w", m.Name, err)
 			}
+			tr.DroppedFiles = []TranscriptDroppedFile{}
+			_ = json.Unmarshal([]byte(droppedFiles), &tr.DroppedFiles)
 			tr.LastPieceAt, tr.ReportedAt = ptrTime(trPiece), ptrTime(trAt)
 			if off.Valid {
 				b := off.Int64 == 1
@@ -637,6 +646,7 @@ func (s *Service) usageMachines(ctx context.Context, sc *usageScope) ([]UsageMac
 				for k, v := range m.Transcripts.Dropped {
 					o.Transcripts.Dropped[k] += v
 				}
+				o.Transcripts.DroppedFiles = mergeDroppedFiles(o.Transcripts.DroppedFiles, m.Transcripts.DroppedFiles)
 				if t := m.Transcripts.LastPieceAt; t != nil && (o.Transcripts.LastPieceAt == nil || t.After(*o.Transcripts.LastPieceAt)) {
 					o.Transcripts.LastPieceAt = t
 				}
@@ -1090,4 +1100,20 @@ func sumKnown(a, b *int64) *int64 {
 	}
 	n := *a + *b
 	return &n
+}
+
+// mergeDroppedFiles joins the dropped-file lists of two reports of one machine
+// name, keeping their contract: newest last, at most MaxTranscriptDroppedFiles.
+func mergeDroppedFiles(a, b []TranscriptDroppedFile) []TranscriptDroppedFile {
+	out := append(append([]TranscriptDroppedFile(nil), a...), b...)
+	slices.SortStableFunc(out, func(x, y TranscriptDroppedFile) int {
+		switch {
+		case x.At < y.At:
+			return -1
+		case x.At > y.At:
+			return 1
+		}
+		return 0
+	})
+	return out[max(len(out)-MaxTranscriptDroppedFiles, 0):]
 }

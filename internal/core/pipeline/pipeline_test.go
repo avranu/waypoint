@@ -90,6 +90,21 @@ func TestValidateOverrideRejectsBadInputsAndCLIFlags(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("unexpected validation error for valid model: %v", err)
 	}
+	// Boundary checks for loop.max_rounds: [1, MaxLoopRounds (50)].
+	for _, valid := range []int{1, DefaultLoopMaxRounds, MaxLoopRounds} {
+		if err := ValidateOverride(ConfigOverride{
+			Loop: &LoopPolicyOverride{MaxRounds: ptrInt(valid)},
+		}); err != nil {
+			t.Fatalf("expected loop.max_rounds=%d to be accepted, got %v", valid, err)
+		}
+	}
+	for _, invalid := range []int{0, -1, MaxLoopRounds + 1} {
+		if err := ValidateOverride(ConfigOverride{
+			Loop: &LoopPolicyOverride{MaxRounds: ptrInt(invalid)},
+		}); err == nil {
+			t.Fatalf("expected loop.max_rounds=%d to be rejected", invalid)
+		}
+	}
 }
 
 func TestNormalizeRepo(t *testing.T) {
@@ -400,7 +415,7 @@ func TestConfigRunsGatesExpandedChecks(t *testing.T) {
 	if cfg.Runs("security") || cfg.Checks["security"].Runs || !cfg.GatedOff("security") || !cfg.Runs("tests") || !cfg.Checks["tests"].Runs || cfg.GatedOff("tests") {
 		t.Fatalf("expanded off: security must be gated off and tests run")
 	}
-	if got := cfg.FormatSummary(); got != "expanded=off multi_model=off checks=10/21 deterministic=6/6 max_rounds=10 max_findings=25" {
+	if got := cfg.FormatSummary(); got != "expanded=off multi_model=off checks=10/21 deterministic=6/6 max_rounds=25 max_findings=25" {
 		t.Fatalf("summary with expanded off: %q", got)
 	}
 	tVal := true
@@ -417,7 +432,7 @@ func TestConfigRunsGatesExpandedChecks(t *testing.T) {
 	if !cfg.Runs("security") || cfg.GatedOff("security") {
 		t.Fatalf("expanded on: security must run")
 	}
-	if got := cfg.FormatSummary(); got != "expanded=on multi_model=off checks=21/21 deterministic=6/6 max_rounds=10 max_findings=25" {
+	if got := cfg.FormatSummary(); got != "expanded=on multi_model=off checks=21/21 deterministic=6/6 max_rounds=25 max_findings=25" {
 		t.Fatalf("summary with expanded on: %q", got)
 	}
 	cfg.Checks["security"] = CheckConfig{Enabled: false}

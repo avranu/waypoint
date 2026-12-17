@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -35,26 +36,70 @@ var (
 // jobMeta is what the sidecar says about the job a transcript belongs to,
 // since the transcript itself holds neither the job's id nor how it ended.
 type jobMeta struct {
-	Job       int64    `json:"job"`
-	Kind      string   `json:"kind"`
-	Title     string   `json:"title,omitempty"`
-	CLI       string   `json:"cli"`
-	Model     string   `json:"model,omitempty"`
-	Effort    string   `json:"effort,omitempty"`
-	Repo      string   `json:"repo,omitempty"`
-	Base      string   `json:"base,omitempty"`
-	Branch    string   `json:"branch,omitempty"`
-	Started   string   `json:"started"`
-	Ended     string   `json:"ended"`
-	State     string   `json:"state"`
-	Error     string   `json:"error,omitempty"`
-	SessionID string   `json:"session_id,omitempty"`
-	Sessions  []string `json:"sessions"`
-	Work      string   `json:"work"`
-	WPVersion string   `json:"wp_version"`
+	Job             int64    `json:"job"`
+	Kind            string   `json:"kind"`
+	Title           string   `json:"title,omitempty"`
+	CLI             string   `json:"cli"`
+	Model           string   `json:"model,omitempty"`
+	Effort          string   `json:"effort,omitempty"`
+	EscalatedFrom   string   `json:"escalated_from,omitempty"`
+	EscalatedReason string   `json:"escalated_reason,omitempty"`
+	Repo            string   `json:"repo,omitempty"`
+	Base            string   `json:"base,omitempty"`
+	Branch          string   `json:"branch,omitempty"`
+	Started         string   `json:"started"`
+	Ended           string   `json:"ended"`
+	State           string   `json:"state"`
+	Error           string   `json:"error,omitempty"`
+	SessionID       string   `json:"session_id,omitempty"`
+	Sessions        []string `json:"sessions"`
+	Work            string   `json:"work"`
+	WPVersion       string   `json:"wp_version"`
 }
 
-// withLink puts link (the session id, the directory) in the job's result.
+// mergeSessionIDs returns the sorted, deduplicated non-empty session ids across lists.
+func mergeSessionIDs(lists ...[]string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, list := range lists {
+		for _, id := range list {
+			id = strings.TrimSpace(id)
+			if id != "" && !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func anyStringSlice(v any) []string {
+	switch x := v.(type) {
+	case []string:
+		return x
+	case []any:
+		out := make([]string, 0, len(x))
+		for _, item := range x {
+			if s, ok := item.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// mergeResultSessionIDs merges ids into m["session_ids"] (sorted, deduplicated).
+func mergeResultSessionIDs(m map[string]any, ids []string) {
+	if merged := mergeSessionIDs(anyStringSlice(m["session_ids"]), ids); len(merged) > 0 {
+		m["session_ids"] = merged
+	}
+}
+
+// withLink puts link (session_id, session_ids, transcript_dir) in the job's
+// result. Unlike other keys, session_ids is merged (sorted and deduplicated)
+// with any existing session_ids on the result rather than overwritten.
 func withLink(o outcome, link map[string]any) outcome {
 	if len(link) == 0 {
 		return o
@@ -64,6 +109,10 @@ func withLink(o outcome, link map[string]any) outcome {
 		o.Result = link
 	case map[string]any:
 		for k, v := range link {
+			if k == "session_ids" {
+				mergeResultSessionIDs(m, anyStringSlice(v))
+				continue
+			}
 			m[k] = v
 		}
 	}
@@ -101,32 +150,73 @@ func jobTranscripts(proj string) []string {
 	return out
 }
 
-// keepTranscripts is what a claude job does as it ends, before its checkout
-// is removed. It returns o with the session's id and directory in the result.
-// It never fails the job: a transcript it can't keep is logged and the job's
-// outcome stands.
-func (p *runnerProc) keepTranscripts(ctx context.Context, run *jobRun, in agentJob, work string, started time.Time, drv *cliDriver, o outcome) outcome {
-	if in.CLI != "claude" {
+// sessionStaleSlack is how long before a job's start a transcript in its
+// project directory may have last been written and still count as the job's.
+const sessionStaleSlack = time.Minute
+
+// sessionsSince is the session ids of the transcripts in mains written since
+// the job started. The project directory is named for this job's checkout, so
+// an older transcript there is a leftover, not this job's, and is not linked.
+func sessionsSince(mains []string, started time.Time) []string {
+	var out []string
+	for _, m := range mains {
+		if !started.IsZero() {
+			if fi, err := os.Stat(m); err != nil || fi.ModTime().Before(started.Add(-sessionStaleSlack)) {
+				continue
+			}
+		}
+		out = append(out, strings.TrimSuffix(filepath.Base(m), ".jsonl"))
+	}
+	return out
+}
+
+// jobSessionLink is the session link every branch of keepTranscripts puts in
+// the result: session_id is the main driver's, whatever its CLI; session_ids
+// is every Claude session the job ran, which quota attribution reads: the
+// main driver's only when it is Claude (another CLI's conversation id draws
+// on another pool), the helpers' recorded ids, and the transcripts this job
+// wrote (disk). It is the one place session_ids is built.
+func jobSessionLink(in agentJob, drv *cliDriver, extra, disk []string) map[string]any {
+	link := map[string]any{}
+	var mainSession []string
+	if drv != nil && drv.sessionID != "" {
+		link["session_id"] = drv.sessionID
+		if in.CLI == "claude" {
+			mainSession = []string{drv.sessionID}
+		}
+	}
+	if all := mergeSessionIDs(mainSession, extra, disk); len(all) > 0 {
+		link["session_ids"] = all
+	}
+	return link
+}
+
+// keepTranscripts is what a job that ran Claude (main driver or Claude helpers)
+// does as it ends, before its checkout is removed. It returns o with the
+// session id(s) and directory in the result. It never fails the job: a
+// transcript it can't keep is logged and the job's outcome stands.
+func (p *runnerProc) keepTranscripts(ctx context.Context, run *jobRun, in agentJob, work string, started time.Time, drv *cliDriver, o outcome, extraSessions ...string) outcome {
+	usesClaudeHelpers := in.Helpers != nil && in.Helpers.CLI == "claude"
+	extra := mergeSessionIDs(extraSessions)
+	if in.CLI != "claude" && !usesClaudeHelpers && len(extra) == 0 {
 		return o
 	}
 	dir := claudeDir(p.opts.UsageDir)
 	if dir == "" {
-		return o
+		return withLink(o, jobSessionLink(in, drv, extra, nil))
 	}
 	proj := jobProjectDir(dir, work)
 	if proj == "" {
 		if drv != nil {
 			fmt.Fprintf(run.out, "No transcript found for this job (session id %q) under %s\n", drv.sessionID, filepath.Join(dir, "projects"))
-			if drv.sessionID != "" {
-				o = withLink(o, map[string]any{"session_id": drv.sessionID})
-			}
 		}
-		return o
+		return withLink(o, jobSessionLink(in, drv, extra, nil))
 	}
 	mains := jobTranscripts(proj)
 	o = settleOutcome(ctx, run.cancelled, o)
 	meta := jobMeta{
 		Job: run.id, Kind: run.kind, Title: run.title, CLI: in.CLI, Model: in.Model, Effort: in.Effort,
+		EscalatedFrom: in.EscalatedFrom, EscalatedReason: in.EscalatedReason,
 		Repo: in.Repo, Base: in.Base, Branch: in.Branch,
 		Started: started.UTC().Format(time.RFC3339), Ended: time.Now().UTC().Format(time.RFC3339),
 		State: o.State, Error: o.Error, Sessions: []string{}, Work: work, WPVersion: version,
@@ -134,8 +224,9 @@ func (p *runnerProc) keepTranscripts(ctx context.Context, run *jobRun, in agentJ
 	if drv != nil {
 		meta.SessionID = drv.sessionID
 	}
-	for _, m := range mains {
-		meta.Sessions = append(meta.Sessions, strings.TrimSuffix(filepath.Base(m), ".jsonl"))
+	disk := sessionsSince(mains, started)
+	if merged := mergeSessionIDs(disk, extra); len(merged) > 0 {
+		meta.Sessions = merged
 	}
 	writeSidecar := func() {
 		if b, err := json.MarshalIndent(meta, "", "  "); err == nil {
@@ -153,10 +244,7 @@ func (p *runnerProc) keepTranscripts(ctx context.Context, run *jobRun, in agentJ
 			fmt.Fprintf(run.out, "The job was cancelled during the upload; %s on this machine now says %s.\n", jobSidecarFile, o.State)
 		}
 	}
-	link := map[string]any{}
-	if meta.SessionID != "" {
-		link["session_id"] = meta.SessionID
-	}
+	link := jobSessionLink(in, drv, extra, disk)
 	if len(mains) > 0 {
 		link["transcript_dir"] = proj
 	}

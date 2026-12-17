@@ -157,6 +157,11 @@ func TestCLIPROpenAndShip(t *testing.T) {
 	}
 	me := e.login()
 	ctx := context.Background()
+	// The default is template (no model asked, nothing kept); shadow keeps the
+	// rendered description for comparing.
+	if err := e.svc.SetPRBodyMode(ctx, me, core.PRBodyShadow); err != nil {
+		t.Fatal(err)
+	}
 	fg := &openForge{}
 	e.svc.Forges = fg
 	kind, base, token := "forgejo", "https://git.example.com", "tok"

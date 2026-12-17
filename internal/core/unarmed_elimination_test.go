@@ -158,11 +158,11 @@ func TestPath31BoundedPrePRFixExhaustionEscalatesWithRequestNoPR(t *testing.T) {
 		t.Fatalf("attempt 1 opened %d PRs, want 0", len(e.g.created))
 	}
 
-	// Attempt 1 fails without resolving finding -> automatically dispatches attempt 2 on escalateModel.
+	// Attempt 1 fails without resolving finding -> automatically dispatches attempt 2.
 	finishPrePRFixJob(t, e, bp1.FixJobID, "failed", map[string]any{"pushed": false}, "tests failed")
 	bp2 := roundBeforePR(e.ctx, e.s.db.R, round)
-	if bp2.FixAttempts != 2 || bp2.FixJobID == 0 || bp2.FixModel != escalateModel {
-		t.Fatalf("attempt 2 before_pr = %+v, want FixAttempts=2 FixJobID!=0 FixModel=%q", bp2, escalateModel)
+	if bp2.FixAttempts != 2 || bp2.FixJobID == 0 || bp2.FixModel == "" {
+		t.Fatalf("attempt 2 before_pr = %+v, want FixAttempts=2 FixJobID!=0 FixModel!=\"\"", bp2)
 	}
 	if len(e.g.created) != 0 {
 		t.Fatalf("attempt 2 opened %d PRs, want 0", len(e.g.created))

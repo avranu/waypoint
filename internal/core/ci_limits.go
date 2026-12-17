@@ -138,24 +138,46 @@ func repoPackage(importPath string, known []string) string {
 	return importPath
 }
 
-// keepJobPackages stores a job's package times.
+const jobPackageBatch = 90
+
+// keepJobPackages stores a job's package times in bounded multi-row batches,
+// one write transaction each so no batch holds the writer long. An error or
+// cancel leaves the earlier batches committed; that is safe because each row
+// is an upsert of the job's current values, so the next evidence pass
+// rewrites the same rows rather than adding to them.
 func (s *Service) keepJobPackages(ctx context.Context, forgeID int64, repo string, j evidenceJob, pkgs []jobPackage) error {
-	if len(pkgs) == 0 {
-		return nil
+	for start := 0; start < len(pkgs); start += jobPackageBatch {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := pkgs[start:min(start+jobPackageBatch, len(pkgs))]
+		if err := s.keepJobPackagesBatch(ctx, forgeID, repo, j, chunk); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+func (s *Service) keepJobPackagesBatch(ctx context.Context, forgeID int64, repo string, j evidenceJob, chunk []jobPackage) error {
 	tx, err := s.db.W.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	for _, p := range pkgs {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO ci_job_packages(forge_id, repo, task_id, package, outcome, ms, limit_ms, running, at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(forge_id, repo, task_id, package) DO UPDATE SET outcome = excluded.outcome, ms = excluded.ms,
-				limit_ms = excluded.limit_ms, running = excluded.running, at = excluded.at`,
-			forgeID, repo, j.task, p.pkg, p.outcome, p.ms, p.limitMs, strings.Join(p.running, ","), j.at); err != nil {
-			return err
+	var b strings.Builder
+	b.Grow(220 + len(chunk)*24)
+	b.WriteString(`INSERT INTO ci_job_packages(forge_id, repo, task_id, package, outcome, ms, limit_ms, running, at) VALUES `)
+	args := make([]any, 0, len(chunk)*9)
+	for i, p := range chunk {
+		if i > 0 {
+			b.WriteByte(',')
 		}
+		b.WriteString(`(?,?,?,?,?,?,?,?,?)`)
+		args = append(args, forgeID, repo, j.task, p.pkg, p.outcome, p.ms, p.limitMs, strings.Join(p.running, ","), j.at)
+	}
+	b.WriteString(` ON CONFLICT(forge_id, repo, task_id, package) DO UPDATE SET outcome = excluded.outcome, ms = excluded.ms, limit_ms = excluded.limit_ms, running = excluded.running, at = excluded.at WHERE ci_job_packages.outcome != excluded.outcome OR ci_job_packages.ms != excluded.ms OR ci_job_packages.limit_ms != excluded.limit_ms OR ci_job_packages.running != excluded.running OR ci_job_packages.at != excluded.at`)
+	if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

@@ -35,18 +35,20 @@ type applyJob struct {
 }
 
 type agentJob struct {
-	CLI           string `json:"cli"`
-	Model         string `json:"model"`
-	Effort        string `json:"effort"` // claude's --effort; "" = its own
-	Prompt        string `json:"prompt"`
-	Repo          string `json:"repo"`
-	Base          string `json:"base"`
-	Branch        string `json:"branch"`
-	Push          bool   `json:"push"`
-	ReadOnly      bool   `json:"read_only"`
-	Permission    string `json:"permission"` // read, edit (the default), edit_run
-	JSONSchema    string `json:"json_schema"`
-	CommitMessage string `json:"commit_message"`
+	CLI             string `json:"cli"`
+	Model           string `json:"model"`
+	Effort          string `json:"effort"` // claude's --effort; "" = its own
+	EscalatedFrom   string `json:"escalated_from,omitempty"`
+	EscalatedReason string `json:"escalated_reason,omitempty"`
+	Prompt          string `json:"prompt"`
+	Repo            string `json:"repo"`
+	Base            string `json:"base"`
+	Branch          string `json:"branch"`
+	Push            bool   `json:"push"`
+	ReadOnly        bool   `json:"read_only"`
+	Permission      string `json:"permission"` // read, edit (the default), edit_run
+	JSONSchema      string `json:"json_schema"`
+	CommitMessage   string `json:"commit_message"`
 	// ProtectPaths are globs of files the commits may not touch.
 	ProtectPaths []string `json:"protect_paths"`
 	// Target is the branch the work is going into, when it isn't the
@@ -93,6 +95,13 @@ type agentJob struct {
 	// the time its commands wait for a machine-wide slot; the claim's
 	// timeout limits the whole run. 0: no separate limit (WP-1618).
 	WorkTimeout int `json:"work_timeout"`
+	// MaxBudgetUSD bounds a single Claude CLI invocation's spend when > 0.
+	// Local-only (never deserialized from server job JSON).
+	MaxBudgetUSD float64 `json:"-"`
+	// SchemaFile overrides where codex/antigravity write JSONSchema instead of
+	// a sibling of the checkout directory. Local-only (never deserialized from
+	// server job JSON).
+	SchemaFile string `json:"-"`
 }
 
 // perm is the permission level the job runs at: read-only (files can be

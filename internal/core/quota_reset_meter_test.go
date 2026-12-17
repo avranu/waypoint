@@ -34,10 +34,10 @@ func TestAutopilotMeterAfterAllowanceReset(t *testing.T) {
 		t.Fatalf("week percent %v, the latest reading is 40", m.WeekPercent)
 	}
 	from := g.from.Add(72 * time.Minute)
-	at := g.from.Add(25 * time.Hour)
+	at := g.s.now()
 	want := math.Round(1000*float64(at.Sub(from))/float64(time.UnixMilli(g.reset).Sub(from))) / 10
 	if m.WeekEven == nil || *m.WeekEven != want {
-		t.Fatalf("even %v, want %v from the reset", m.WeekEven, want)
+		t.Fatalf("even %v, want %v from the reset", valueOf(m.WeekEven), want)
 	}
 	lim := AutopilotLimits{WeekAhead: ptrOf(15.0)}
 	why, _ := quotaPaused(m, lim, g.s.now())
@@ -54,10 +54,10 @@ func TestAutopilotMeterAfterAllowanceReset(t *testing.T) {
 func TestAutopilotMeterNoReset(t *testing.T) {
 	g := newGuardEnv(t)
 	m := meterAfter(t, g, 0, 30, 1, 32, 2, 35, 25, 40)
-	at := g.from.Add(25 * time.Hour)
+	at := g.s.now()
 	old := 100 * (1 - float64(time.UnixMilli(g.reset).Sub(at))/float64(7*24*time.Hour))
 	if m.WeekReset != nil || m.WeekEven == nil || *m.WeekEven != math.Round(old*10)/10 {
-		t.Errorf("reset %v even %v, want the week-start pace %.1f", m.WeekReset, m.WeekEven, old)
+		t.Errorf("reset %v even %v, want the week-start pace %.1f", m.WeekReset, valueOf(m.WeekEven), old)
 	}
 }
 
@@ -68,7 +68,7 @@ func TestAutopilotMeterLoneLowReading(t *testing.T) {
 	if m.WeekReset != nil {
 		t.Fatalf("a lone low reading made a reset at %v", m.WeekReset)
 	}
-	at := g.from.Add(25 * time.Hour)
+	at := g.s.now()
 	old := 100 * (1 - float64(time.UnixMilli(g.reset).Sub(at))/float64(7*24*time.Hour))
 	if *m.WeekEven != math.Round(old*10)/10 {
 		t.Errorf("even %v, want %.1f", *m.WeekEven, old)

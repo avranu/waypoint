@@ -19,6 +19,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/alignment"
+	"git.jmann.me/claude/waypoint/internal/core/decide"
 	"git.jmann.me/claude/waypoint/internal/core/email"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
@@ -64,6 +66,22 @@ type Config struct {
 	// Empty: they go without. MeaningToken, when set, is sent as a bearer
 	// token.
 	MeaningURL, MeaningToken string
+	// DecideURL is an optional free/local System One or /v1/decisions endpoint
+	// (WAYPOINT_DECIDE_URL) for Stage-1 behavioral alignment screening (WP-2277).
+	// DecideToken, when set, is sent as a bearer token (WAYPOINT_DECIDE_TOKEN).
+	DecideURL, DecideToken string
+	// NeonEscalateUntil overrides the expiry of the temporary pre-reset Neon
+	// escalation window for complex Claude runner jobs
+	// (WAYPOINT_NEON_ESCALATE_UNTIL, WP-2500), which begins at tempNeonStart.
+	// Empty is tempFableStart; "off", or a value that isn't an RFC 3339 time,
+	// turns Neon escalation off independently of FableEscalateUntil.
+	NeonEscalateUntil string
+	// FableEscalateUntil overrides the expiry of the temporary Fable escalation
+	// window for complex Claude runner jobs (WAYPOINT_FABLE_ESCALATE_UNTIL,
+	// WP-2405), which begins at tempFableStart. Empty is tempFableDefaultUntil;
+	// "off", or a value that isn't an RFC 3339 time, turns Fable escalation
+	// off independently of NeonEscalateUntil.
+	FableEscalateUntil string
 }
 
 // emailService is the email domain's operations; Service embeds it, so their
@@ -76,11 +94,15 @@ type usersService = users.Service
 // pipelineService is the quality pipeline domain's operations, embedded the same way.
 type pipelineService = pipeline.Service
 
+// alignmentService is the behavioral alignment domain's operations, embedded the same way.
+type alignmentService = alignment.Service
+
 // Service is the domain API.
 type Service struct {
 	*emailService
 	*usersService
 	*pipelineService
+	*alignmentService
 
 	db       *db.DB
 	cfg      Config
@@ -89,11 +111,23 @@ type Service struct {
 	pushHTTP *http.Client
 	Hub      *Hub
 
-	k         *kernel.Kernel
-	mailer    *email.Mailer   // no access checks: automation sends through it
-	users     *users.Store    // no access checks: sign-in, and what other domains need
-	pipelines *pipeline.Store // no access checks: review rounds & efficacy sync
-	stages    *stages.Store   // no access checks: structured multi-stage workflows (WP-2076)
+	// threadLocks orders forge resolve/unresolve calls on a pull request's
+	// finding threads against the findings' state changes (lockThreads).
+	threadLocks keyedMutex
+
+	k              *kernel.Kernel
+	mailer         *email.Mailer    // no access checks: automation sends through it
+	users          *users.Store     // no access checks: sign-in, and what other domains need
+	pipelines      *pipeline.Store  // no access checks: review rounds & efficacy sync
+	stages         *stages.Store    // no access checks: structured multi-stage workflows (WP-2076)
+	alignmentStore *alignment.Store // no access checks: behavioral alignment engine & telemetry (WP-2277)
+
+	decideHTTP       *http.Client
+	decideOnce       sync.Once
+	decideLocal      decide.Decider
+	decideErr        error
+	alignmentSlots   chan struct{}
+	alignmentDrillMu sync.Mutex
 
 	afterTranscriptFile func()
 
@@ -104,7 +138,11 @@ type Service struct {
 	diskSpace func(dir string) (free, total int64, err error)
 
 	started time.Time
-	jobs    *jobLedger
+	// neonUntil and fableUntil end the temporary escalation windows
+	// (neonEscalationUntil, fableEscalationUntil).
+	neonUntil  time.Time
+	fableUntil time.Time
+	jobs       *jobLedger
 
 	feedbackBusy         atomic.Bool
 	watchSweep           bgCoalescer
@@ -160,10 +198,12 @@ type Service struct {
 	enqueueJobFn func(ctx context.Context, s *Service, a *Actor, in RunnerJobInput) (*RunnerJob, error)
 	lookupJobFn  func(ctx context.Context, s *Service, id int64) (*RunnerJob, error)
 
-	baseUpdated     sync.Map
-	gatewayRefused  sync.Map
-	gatewayLimits   sync.Map
-	staleChecksRead sync.Map
+	baseUpdated             sync.Map
+	gatewayRefused          sync.Map
+	gatewayLimits           sync.Map
+	gatewayLimitsRefreshing atomic.Bool
+	gwHealth                gatewayHealth
+	staleChecksRead         sync.Map
 
 	footprintUnknown sync.Map
 
@@ -264,6 +304,7 @@ type Service struct {
 	heldBeforeHook   func(ctx context.Context, pr *PullRequest, ref string, files []string) ([]heldFile, error) // tests: stands in for heldBefore's forge reads
 	babysitSweep     sweepMark                                                                                  // the babysit sweep that is running, if one is (CheckBabysits)
 	coverLooked      sync.Map
+	heldLooked       sync.Map // by pull request id, its last heldLook (raiseWhileHeld, dispatchRound)
 	shipLocks        keyedLocks
 	branchLocks      namedLocks
 	objectiveLocks   keyedLocks
@@ -351,11 +392,27 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	s.k.AfterCommit = s.dispatch
 	s.subscribe()
 	s.started = s.now()
+	s.neonUntil = s.neonEscalationUntil(cfg.NeonEscalateUntil)
+	s.fableUntil = s.fableEscalationUntil(cfg.FableEscalateUntil)
+	if now := s.now(); now.Before(s.neonUntil) && tempNeonStart.Before(s.neonUntil) {
+		log.Info("temporary pre-reset Neon escalation of complex Claude runner jobs", "from", tempNeonStart, "until", s.neonUntil, "model", assessorModel)
+	}
+	if now := s.now(); now.Before(s.fableUntil) && tempFableStart.Before(s.fableUntil) {
+		log.Info("temporary Fable escalation of complex Claude runner jobs", "from", tempFableStart, "until", s.fableUntil)
+	}
 	forgeEgress := cfg.Egress
 	forgeEgress.AllowLoopback = true
 	d.SetSlowHandler(func(ss db.SlowStatement) { s.log.Info(ss.String()) })
+	d.SetCheckpointHandler(func(ev db.CheckpointIssue) {
+		if ev.Err != nil {
+			s.log.Warn("sqlite: WAL checkpoint failed", "err", ev.Err)
+			return
+		}
+		s.log.Warn("sqlite: WAL checkpoint blocked by active reader", "busy", ev.Busy, "log_pages", ev.LogPages, "checkpointed", ev.Checkpointed)
+	})
 	s.Forges = &httpForgeClient{http: forgeEgress.client(forgeTimeout), patient: forgeEgress.client(forgePatientTimeout)}
 	s.LLM = &httpLLM{http: forgeEgress.streamClient(llmHeaderTimeout)}
+	s.initAlignment(forgeEgress)
 	if strings.TrimSpace(cfg.MeaningURL) != "" {
 		s.Meaning = meaning.NewHTTP(cfg.MeaningURL, cfg.MeaningToken, forgeEgress.client(meaning.Timeout), s.log, func() time.Time { return s.now() })
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func promptEvent(t *testing.T, ds *dropServer, prompt string, noPrompts bool) sessionEvent {
@@ -160,5 +161,130 @@ func TestHookNoPromptsFlagsDelegatedWithoutLeakingText(t *testing.T) {
 	ev = promptEvent(t, ds, "Investigate why CI fails. You are read-only for this session.", true)
 	if ev.Prompt != "" || !ev.PromptWithheld || ev.NonHumanPrompt {
 		t.Fatalf("interactive read-only human --no-prompts: %+v", ev)
+	}
+
+	ev = promptEvent(t, ds, `<teammate-message from="worker">Done</teammate-message>`, true)
+	if ev.Prompt != "" || !ev.PromptWithheld || !ev.NonHumanPrompt {
+		t.Fatalf("teammate-message --no-prompts: %+v", ev)
+	}
+}
+
+func TestNoteAttendanceKindDoesNotClearUnattendedOnDelegatedPrompt(t *testing.T) {
+	c := &cli{dir: t.TempDir()}
+	c.state.Unattended = map[string]time.Time{"s-1": time.Now()}
+
+	for _, p := range []string{
+		`[T3 Code: the agent in T3 thread "thr-1" sent this message, not the user.] Do X`,
+		"<t3_code_instructions>rules</t3_code_instructions>\n<user_request>\n[T3 Code: scheduled task] Check\n</user_request>",
+		`<teammate-message from="peer">Check</teammate-message>`,
+		"Waypoint babysitter: PR #12 failed",
+	} {
+		c.noteAttendanceKind(hookEventInput{SessionID: "s-1", Prompt: p}, "", false)
+		if !c.state.autopilotDriven("s-1") {
+			t.Fatalf("non-human prompt %q cleared unattended mark", p)
+		}
+	}
+
+	// Genuine human prompt clears unattended mark.
+	c.noteAttendanceKind(hookEventInput{SessionID: "s-1", Prompt: "Stop autopilot and help me debug"}, "", false)
+	if c.state.autopilotDriven("s-1") {
+		t.Fatal("genuine human prompt did not clear unattended mark")
+	}
+}
+
+func TestNoteAttendanceKindStillRefusesStoppedOrHeadlessNonHumanPrompts(t *testing.T) {
+	dir := t.TempDir()
+	c := &cli{dir: dir}
+	c.state.Unattended = map[string]time.Time{"s-stop": time.Now()}
+	// Mark session stopped by quota guard so automated/non-human prompts must be refused.
+	c.withBurnState("s-stop", func(st *burnState) bool {
+		st.Guard = &guardLocal{Stopped: "quota limit reached"}
+		return true
+	})
+
+	// Headless / non-interactive session: guardUserPrompt refuses when !personCanType().
+	t.Setenv("WAYPOINT_UNATTENDED", "1")
+	for _, p := range []string{
+		"Waypoint babysitter: PR #12 failed",
+		"[Message] timestamp=2026-12-13T16:00:00Z sender=bg content=done",
+		`[T3 Code: the agent in T3 thread "thr-1" sent this message, not the user.] Do X`,
+		`<teammate-message from="peer">Check</teammate-message>`,
+	} {
+		refusal := c.noteAttendanceKind(hookEventInput{SessionID: "s-stop", Prompt: p}, "", false)
+		if refusal == "" {
+			t.Fatalf("stopped session did not refuse non-human prompt %q", p)
+		}
+		if !c.state.autopilotDriven("s-stop") {
+			t.Fatalf("non-human prompt %q cleared unattended mark on stopped session", p)
+		}
+	}
+}
+
+func TestHookRefusalBlocksDirectSessionHookForgery(t *testing.T) {
+	noop := func() string { return "" }
+	task := func(cmd string) (string, string, bool) { return "", "", false }
+	bash := func(cmd string) hookEventInput {
+		raw, _ := json.Marshal(map[string]any{"command": cmd})
+		return hookEventInput{ToolName: "Bash", ToolInput: raw, Cwd: t.TempDir()}
+	}
+
+	for _, cmd := range []string{
+		`wp hook claude-event`,
+		`echo '{}' | wp hook claude-event`,
+		`wp hook run antigravity event`,
+		`wp hook antigravity-event`,
+		`curl -X POST https://wp.example/api/v1/sessions/hook -d '{}'`,
+		`curl -s https://wp.example/api/v1/sessions/hook`,
+		`wget --post-data='{}' https://wp.example/api/v1/sessions/hook`,
+		// Wrappers with their own positional arguments and flags (4342.1).
+		`timeout 10 wp hook claude-event`,
+		`timeout -s KILL 10 wp hook claude-event`,
+		`env -u X wp hook run antigravity event`,
+		`nohup wp hook claude-event`,
+		`nice -n 5 wp hook claude-event`,
+		`setsid wp hook antigravity-event`,
+		`time wp hook claude-event`,
+		`sudo -u me wp hook claude-event`,
+		`xargs wp hook claude-event < /dev/null`,
+		`echo x | xargs -I{} wp hook claude-event`,
+		`sh -c 'wp hook claude-event'`,
+		`bash -lc "curl -d @- https://wp.example/api/v1/sessions/hook"`,
+		`eval wp hook claude-event`,
+		`echo $(wp hook claude-event)`,
+		`timeout 5 curl -d '{}' https://wp.example/api/v1/sessions/hook`,
+		// run drops a leading issue/task word, so this runs the runner too.
+		`wp issue hook run --harness claude --kind event`,
+	} {
+		if kind, text := hookRefusalWith(bash(cmd), task, noop); kind == "" || text == "" {
+			t.Errorf("expected refusal for forged hook command %q, got kind=%q text=%q", cmd, kind, text)
+		}
+	}
+
+	// Normal hook installation, search, and tests must remain allowed.
+	for _, cmd := range []string{
+		`wp hook claude`,
+		`wp hook antigravity`,
+		`wp hook all`,
+		`grep /api/v1/sessions/hook internal/api/sessions.go`,
+		`grep -rn /api/v1/sessions/hook . | head`,
+		// Naming the path and fetching something else is not a forgery
+		// (4434.2): only a fetcher's own argument is read.
+		`grep -rn /api/v1/sessions/hook . ; curl -s https://wp.example/healthz`,
+		`echo /api/v1/sessions/hook && wget -qO- https://wp.example/api/v1/version`,
+		`curl -s https://wp.example/healthz | grep -c /api/v1/sessions/hook`,
+		`timeout 10 wp hook claude`,
+		`sh -c 'wp hook all'`,
+		`go test ./internal/core -run TestHumanPrompt`,
+		// The words `hook run` among another command's own arguments run
+		// nothing (c10201): only the command and its subcommand are read.
+		`wp issue comment WP-5 hook run`,
+		`wp comment WP-5 "wp hook claude-event"`,
+		`wp new "hook run fails" -d x`,
+		`wp ls hook claude-event`,
+		`wp hook claude --uninstall run`,
+	} {
+		if kind, text := hookRefusalWith(bash(cmd), task, noop); kind != "" {
+			t.Errorf("unexpected refusal for legitimate command %q: kind=%q text=%q", cmd, kind, text)
+		}
 	}
 }

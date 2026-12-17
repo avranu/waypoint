@@ -125,6 +125,10 @@ type RunnerJobInput struct {
 	// it and its sub-projects only (WP-418). Set by Waypoint, never by a
 	// caller of the API.
 	ProjectID int64 `json:"-"`
+	// Complex is why an agent or audit job counts as complex, which the
+	// temporary Fable escalation reads as a runner claims it (WP-2405). Set by
+	// Waypoint, never by a caller of the API.
+	Complex string `json:"-"`
 }
 
 // CommandJob is the input of a command job.
@@ -223,6 +227,12 @@ type ApplyJob struct {
 type AgentJob struct {
 	CLI   string `json:"cli"`             // claude, codex, opencode, cursor; gateway for an audit the gateway runs
 	Model string `json:"model,omitempty"` // passed to the CLI
+	// Complex is RunnerJobInput's. EscalatedFrom is the model the job was
+	// queued with and EscalatedReason its Complex, when its claim changed
+	// Model (escalateClaim, WP-2405). Waypoint writes all three.
+	Complex         string `json:"complex,omitempty"`
+	EscalatedFrom   string `json:"escalated_from,omitempty"`
+	EscalatedReason string `json:"escalated_reason,omitempty"`
 	// Effort is the reasoning effort the CLI runs at (low … max; "" = the
 	// CLI's own). Only claude takes it; other CLIs ignore it.
 	Effort   string `json:"effort,omitempty"`
@@ -312,9 +322,9 @@ type AgentJob struct {
 	GatewayNoFeedback bool `json:"gateway_no_feedback,omitempty"`
 	// GatewayQueueMax, for such a job (seconds): how long its task may wait
 	// in the gateway's queue before the runner stops it and reports
-	// gateway_error queued_too_long. Waypoint sets it only on an audit with a
-	// local model to fall back to (localAuditFallback, WP-2101); 0: the task
-	// waits as long as the job has.
+	// gateway_error queued_too_long. Waypoint sets it on every gateway audit
+	// (GatewayQueueMax, WP-2101, WP-2362); when 0 (older servers), the runner
+	// enforces its own default (core.GatewayQueueMax).
 	GatewayQueueMax int64 `json:"gateway_queue_max,omitempty"`
 	// Helpers, for an audit: the Haiku checks the runner runs around its
 	// model in the same checkout (WP-1320, review_helpers.go); nil: none.

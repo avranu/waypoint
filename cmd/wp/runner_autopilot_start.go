@@ -117,7 +117,7 @@ func (p *runnerProc) reapInterruptedStarts(ctx context.Context) {
 // the machine, "autopilot_t3" needs the t3 CLI, so autopilot picks a runner
 // that can start the requested session kind.
 func runnerFeatureList() []string {
-	out := []string{core.FeatureWorkClock, "confine", "autopilot", "audit", "audit-scope", "autopilot_review", "request_lane", "message_lane", "gateway_agent", "gateway_lane", "task_kickoff", core.FeatureAgentLane, core.FeatureLightLane, core.FeatureTieredHelpers, core.FeatureStaggerDrain}
+	out := []string{core.FeatureWorkClock, "confine", "autopilot", "audit", "audit-scope", "autopilot_review", "request_lane", "message_lane", "gateway_agent", "gateway_lane", "task_kickoff", core.FeatureAgentLane, core.FeatureLightLane, core.FeatureTieredHelpers, core.FeatureStaggerDrain, core.FeatureEscalatedModel}
 	if _, err := exec.LookPath("tmux"); err == nil {
 		out = append(out, "autopilot_start", core.FeatureTmuxMessage)
 	}
@@ -192,7 +192,9 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 		return held(preLaunch.holdReason(), "%s", preLaunch.BlockReason)
 	}
 	preNotes := append([]string{}, preLaunch.Notes...)
-	if !p.stepWanted(ctx, in.Step, run.id) {
+	if wanted, err := p.stepWantedStrict(ctx, in.Step, run.id); err != nil {
+		return held("server_unreachable", "couldn't confirm with Waypoint that this step is still wanted: %v", err)
+	} else if !wanted {
 		say("the step no longer wants this job: nothing started")
 		return outcome{State: "done", Result: autopilotResult{Outcome: "unwanted"}}
 	}
@@ -313,7 +315,9 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 			base.Warning = strings.TrimSpace(base.Warning + " " + w)
 		}
 	}
-	if !p.stepWanted(ctx, in.Step, run.id) {
+	if wanted, err := p.stepWantedStrict(ctx, in.Step, run.id); err != nil {
+		return ended("couldn't confirm with Waypoint that this step is still wanted: %v", err)
+	} else if !wanted {
 		say("the step no longer wants this job: closing the new session")
 		return giveUp(autopilotResult{Outcome: "unwanted"})
 	}

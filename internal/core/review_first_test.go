@@ -25,6 +25,9 @@ func firstEnv(t *testing.T) (*apEnv, *Runner, *shipForge) {
 	if _, err := a.s.AddProjectRepo(a.ctx, a.admin, a.p.Key, f.ID, "acme/app", false); err != nil {
 		t.Fatal(err)
 	}
+	// Drain AddProjectRepo's background runRepoHook goroutine so callers that
+	// swap a.s.Forges cannot race with ensureForgeHook reading s.Forges.
+	a.s.Wait()
 	return a, box, g
 }
 

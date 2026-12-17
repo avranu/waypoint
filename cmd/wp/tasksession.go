@@ -49,6 +49,11 @@ type taskLaunch struct {
 	env            []string
 }
 
+// unattendedDenyJSON is the JSON array of interactive-only Claude Code tools
+// denied in unattended sessions (shared by unattendedSettings and
+// claudeRunnerSettings).
+const unattendedDenyJSON = `["Artifact","Workflow","AskUserQuestion","ScheduleWakeup"]`
+
 // unattendedSettings is the --settings a session nobody is driving starts
 // with (WP-977): an autopilot start or restart, a --bg session, a runner's
 // claude -p job. Its deny rules take the tools such a session has no use for
@@ -58,7 +63,7 @@ type taskLaunch struct {
 // were never called and the other two only where a person was present, while
 // the four are ~18k tokens of a 41k-token first call that every later call
 // reads again. --disallowedTools only refuses calls; the schemas stay.
-const unattendedSettings = `{"permissions":{"deny":["Artifact","Workflow","AskUserQuestion","ScheduleWakeup"]}}`
+const unattendedSettings = `{"permissions":{"deny":` + unattendedDenyJSON + `}}`
 
 // withUnattendedSettings adds unattendedSettings to args unless they already
 // name a settings file or JSON: that one is the person's and Claude Code
@@ -118,7 +123,7 @@ func (l taskLaunch) claudeArgs() []string {
 // session is its own, whoever launched it. WAYPOINT_UNATTENDED stays (WP-270):
 // a session an unattended one launches is unattended too.
 func (l taskLaunch) sessionEnv(base []string) []string {
-	drop := map[string]bool{"CLAUDE_ENV_FILE": true, "CLAUDE_PROJECT_DIR": true, "WAYPOINT_SESSION": true, "WAYPOINT_FOLLOWUP": true, "WAYPOINT_TRANSCRIPT": true, "WP_TASK": true, "CLAUDECODE": true, "WP_FANOUT": true, "WP_BUDGET_USD": true, "WAYPOINT_PRESTART": true, runnerJobEnv: true, slotWaitsEnv: true, headlessJobEnv: true, startPromptSumEnv: true}
+	drop := map[string]bool{"CLAUDE_ENV_FILE": true, "CLAUDE_PROJECT_DIR": true, "WAYPOINT_SESSION": true, "WAYPOINT_FOLLOWUP": true, "WAYPOINT_TRANSCRIPT": true, "WP_TASK": true, "CLAUDECODE": true, "WP_FANOUT": true, "WP_BUDGET_USD": true, "WAYPOINT_PRESTART": true, runnerJobEnv: true, slotWaitsEnv: true, headlessJobEnv: true, startPromptSumEnv: true, escalatedModelEnv: true}
 	var out []string
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")

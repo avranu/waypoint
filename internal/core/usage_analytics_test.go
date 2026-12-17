@@ -489,10 +489,31 @@ func TestModelPrices(t *testing.T) {
 		t.Fatalf("seeded prices: %d %v", len(list), err)
 	}
 	book := newPriceBook(list)
-	for model, in := range map[string]float64{"claude-opus-5-5": 4, "claude-opus-5": 5, "claude-opus-5-5-20260401": 4, "claude-haiku-4-5-20251001": 1, "claude-sonnet-5-5[1m]": 2} {
+	for model, in := range map[string]float64{
+		"claude-opus-5-5":           4,
+		"claude-opus-5":             5,
+		"claude-opus-5-5-20260401":  4,
+		"claude-haiku-4-5-20251001": 1,
+		"claude-sonnet-5-5[1m]":     2,
+		"claude-fable-5-2":          8,
+		"claude-fable-5-2-20261101": 8,
+		"claude-mythos-5-2":         8,
+		"claude-fable-5":            10,
+	} {
 		if p, ok := book.find(model); !ok || p.Input != in {
 			t.Errorf("%s → %+v %v", model, p, ok)
 		}
+	}
+	if p, ok := book.find("claude-fable-5-2"); !ok || p.Input != 8 || p.Output != 40 || p.CacheWrite5m != 10 || p.CacheWrite1h != 16 || p.CacheRead != 0.2 {
+		t.Errorf("claude-fable-5-2 = %+v (ok=%v), want 8/40/10/16/0.2", p, ok)
+	}
+	if p, ok := book.find("claude-sonnet-5-5"); !ok || p.CacheRead != 0.1 {
+		t.Errorf("claude-sonnet-5-5 = %+v (ok=%v), want cache_read=0.1", p, ok)
+	}
+	// Verify real Claude Code cost-state vector for claude-sonnet-5-5:
+	// 10*2 + 2122*10 + 31037*4 + 123414*0.1 = 157729.4 -> $0.1577294.
+	if p, ok := book.find("claude-sonnet-5-5"); !ok || !approx(p.Cost(10, 2122, 0, 31037, 123414), 0.1577294) {
+		t.Errorf("claude-sonnet-5-5 cost = %v, want 0.1577294", p.Cost(10, 2122, 0, 31037, 123414))
 	}
 	if _, ok := book.find("gpt-6"); ok {
 		t.Error("priced a model nobody listed")

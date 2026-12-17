@@ -37,7 +37,17 @@ func CommentLine(c Comment, more string) string {
 	if more != "" {
 		body = ClipText(body, CommentClip, more)
 	}
-	return fmt.Sprintf("  [#%d %s %s] %s\n", c.ID, c.CreatedAt.Format("2006-01-02 15:04"), who, strings.ReplaceAll(body, "\n", "\n    "))
+	line := fmt.Sprintf("  [#%d %s %s] %s\n", c.ID, c.CreatedAt.Format("2006-01-02 15:04"), who, strings.ReplaceAll(body, "\n", "\n    "))
+	if hp := c.HumanPrompt; hp != nil {
+		meta := FormatHumanPromptMeta(hp)
+		if hp.TextHidden || strings.TrimSpace(hp.Text) == "" {
+			line += fmt.Sprintf("    ↳ %s: prompt text shown to its person, admins and the project's editors\n", meta)
+		} else {
+			pt := ClipText(strings.TrimSpace(hp.Text), 800, "…")
+			line += fmt.Sprintf("    ↳ %s: %q\n", meta, pt)
+		}
+	}
+	return line
 }
 
 // TaskCommentLines are an issue's comments, oldest first, as handed out with

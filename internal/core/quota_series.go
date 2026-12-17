@@ -113,7 +113,11 @@ func quotaLength(span string) time.Duration {
 // currentQuotaForPool is the person's latest window of a pool and span as of
 // now (nil: no reading in a window's length), whether or not it has ended.
 func (s *Service) currentQuotaForPool(ctx context.Context, uid int64, pool, span string, now time.Time) (*quota.Line, error) {
-	lines, err := quotaLinesForPool(ctx, s.db.R, uid, pool, span, now.Add(-quotaLength(span)).UnixMilli(), math.MaxInt64)
+	return currentQuotaForPoolQ(ctx, s.db.R, uid, pool, span, now)
+}
+
+func currentQuotaForPoolQ(ctx context.Context, q queryer, uid int64, pool, span string, now time.Time) (*quota.Line, error) {
+	lines, err := quotaLinesForPool(ctx, q, uid, pool, span, now.Add(-quotaLength(span)).UnixMilli(), math.MaxInt64)
 	if err != nil || len(lines) == 0 {
 		return nil, err
 	}

@@ -710,10 +710,12 @@ func (s *Service) openOnForge(ctx context.Context, f *Forge, repo, head, base st
 // unreviewedRelease says whether in opens a pull request whose pre-PR
 // adversarial review didn't run, which nothing arms on its own (WP-1908):
 // Waypoint's own release of a round that didn't complete, or a ship whose
-// newest pre-PR round a usage limit kept from running (quota_unreviewed,
-// WP-1380). Both paths of a usage limit open alike, unarmed; whether they
-// should arm instead is a person's call (WP-2325). why is for the agent's
-// own ship; Waypoint's release says its own in shipArm.
+// newest pre-PR round carries a legacy pre-WP-2393 quota_unreviewed marker
+// (WP-1380). Since WP-2393, quota-blocked pre-PR ships defer with a follow-up
+// task instead of opening an unreviewed PR, and shipOpen defers a legacy row
+// with no pull request open the same way; this reader stays for a legacy
+// row whose pull request was already open.
+// why is for the agent's own ship; Waypoint's release says its own in shipArm.
 func (s *Service) unreviewedRelease(ctx context.Context, in OpenPRInput, repo string) (unarmed bool, why string) {
 	if in.byWaypoint {
 		return in.Review == ShipSkip, ""
@@ -813,7 +815,8 @@ func (s *Service) reviewFirstOnce(ctx context.Context, actor *Actor, p *Project,
 // reviewedRound says whether the pull request opens after a review round of
 // this ship's own run (run, the session's open run of the task: a round of an
 // earlier run says nothing of this change) whose audit ran (it ended done),
-// and whose completeness check was asked about every note the task puts off
+// and whose completeness check, run with that audit (not left to another
+// audit of the round: ranWithoutPanel), was asked about every note the task puts off
 // as the notes stand now. The round's panel is fixed when its audit is
 // requested, so notes written after that, or a round made before the notes
 // were handed over, leave this false and the open shows them itself
@@ -850,8 +853,17 @@ func (s *Service) reviewedRound(ctx context.Context, issueID, run int64, branch 
 		if err != nil || au.Status != AuditDone {
 			continue
 		}
+		// The panel an audit asks for is on its row, but a runner may have
+		// run its job without it (another audit of the round held it,
+		// roundPanelHeldElsewhereQ): then its completeness check asked
+		// nothing (audit 4635.2).
+		ranBare, err := s.ranWithoutPanel(ctx, au)
+		if err != nil {
+			s.log.WarnContext(ctx, "read whether a round's audit ran its panel", "round", id, "audit", aid, "err", err)
+			continue
+		}
 		ask := ""
-		if au.Helpers != nil {
+		if au.Helpers != nil && !ranBare {
 			for _, c := range au.Helpers.Panel {
 				if c.Name == "complete" {
 					ask = c.Ask

@@ -187,17 +187,23 @@ func (s *Service) dispatchPrePRFixer(ctx context.Context, roundID int64, why str
 	if r.sessionID.Valid && r.sessionID.Int64 != 0 {
 		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(model, '') FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&sessionModel)
 	}
+	cli := "claude"
 	model := babysitModel
+	effort := babysitEffort
 	if bp.FixAttempts >= 1 || strings.Contains(strings.ToLower(sessionModel), "sonnet") {
-		model = escalateModel
+		if runners, rerr := s.ownerRunners(ctx, ownerID); rerr == nil && slices.ContainsFunc(runners, cliReady(assessorCLI)) {
+			cli = assessorCLI
+			model = assessorModel
+			effort = assessorEffort
+		}
 	}
 	attempt := bp.FixAttempts + 1
 	prompt := buildPrePRFixPrompt(r, bp, aid, cid, attempt, findings, pushNeeded)
 	repo := &stepRepo{Forge: f, Repo: bp.Repo}
 	aj := AgentJob{
-		CLI:           "claude",
+		CLI:           cli,
 		Model:         model,
-		Effort:        babysitEffort,
+		Effort:        effort,
 		Prompt:        prompt,
 		Repo:          repo.cloneURL(),
 		Base:          bp.Branch,

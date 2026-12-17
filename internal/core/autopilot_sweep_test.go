@@ -335,8 +335,11 @@ func TestAtOnceCountsAStartingSessionOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The runner's wp next for the session it started runs under the start's
+	// own job token (promptSession, autopilotEnv).
 	own := *a.ag
 	own.Session = res.Session
+	own.RunnerJob = st.jobID.Int64
 	var key string
 	if err := a.s.db.R.QueryRow(`SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?`, st.nextIssue.Int64).Scan(&key); err != nil {
 		t.Fatal(err)
