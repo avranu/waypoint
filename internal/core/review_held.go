@@ -643,7 +643,8 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	if bp.Stacked != "" {
 		base, stackedOn = bp.Asked, []string{bp.Stacked}
 	}
-	headSHA := s.reviewedHead(ctx, r, bp)
+	sh.pin = s.reviewedHead(ctx, r, bp)
+	headSHA := sh.pin
 	if sh.holdOnly && sh.holdHead != "" {
 		headSHA = sh.holdHead
 	}
@@ -692,6 +693,9 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		Title: title, Draft: bp.Draft, Ready: bp.Ready, Urgent: bp.Urgent,
 		Issue: r.key, For: r.key, Also: bp.Also, noSweep: true, byWaypoint: true, holdOnly: sh.holdOnly, BodyInputs: bp.BodyInputs,
 	}
+	if reviewed && !sh.holdOnly && sh.pin != "" {
+		in2.expectedHeadSHA = sh.pin
+	}
 	if sh.quotaSkipped {
 		// Strictly zero tokens when shipping a low-quota skipped round (WP-1081).
 		in2.BodyInputs = nil
@@ -733,6 +737,9 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	if err != nil {
 		return true, err
 	}
+	if res.HeadMoved != "" {
+		return true, s.startOverAfterMove(ctx, r, in, bp, "", res.HeadMoved)
+	}
 	if sh.holdOnly && res.Held == "" {
 		if res.Stopped != "" {
 			return true, s.stopShipWith(ctx, r, in, res.Stopped, "review loop hit cap without converging", "review cap reached on an unchecked commit")
@@ -741,6 +748,15 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	}
 	sh.pin = s.reviewedHead(ctx, r, bp)
 	if reviewed && res.Pull != nil && res.Held == "" && res.Stopped == "" && (!sh.quotaSkipped || sh.pin != "") && (sh.pin == "" || !sameSHA(res.Pull.HeadSHA, sh.pin)) {
+		keepAfter := int64(0)
+		if res.Existing {
+			if curPR, perr := s.prByID(ctx, s.db.R, res.Pull.ID); perr == nil && curPR != nil && curPR.headAt != nil {
+				keepAfter = curPR.headAt.UnixMilli()
+			}
+		}
+		if derr := s.declineAutoArmAfter(ctx, actor, res.Pull.ID, keepAfter); derr != nil {
+			s.log.WarnContext(ctx, "disarm PR after head moved during open", "round", r.id, "pr", res.Pull.ID, "err", derr)
+		}
 		return true, s.startOverAfterMove(ctx, r, in, bp, fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number), "")
 	}
 	if res.Stopped != "" && res.Pull != nil {
