@@ -1006,3 +1006,66 @@ func TestCITestsUsesCoveringAndPartialIndexes(t *testing.T) {
 		t.Errorf("failing plan should use ci_test_runs_default_fail and ci_test_runs_default:\n%s", got)
 	}
 }
+
+// TestCIFailingOtherRefsChunksLargeTestLists proves audit 4946.8: when more
+// than 500 tests are failing on the default branch, ciFailingOf chunks the
+// OtherRefs IN-list cleanly and returns accurate counts across chunk boundaries.
+func TestCIFailingOtherRefsChunksLargeTestLists(t *testing.T) {
+	e := newEnv(t)
+	now := e.clockNow()
+	p := e.project(e.admin, "Chunk", "")
+	a, _, cl := newAPIFake(t, "forgejo")
+	f, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Kind: ptr("forgejo"), Name: ptr("Forge"), BaseURL: ptr(a.srv.URL), Token: ptr("tok")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.Forges = cl
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'acme/app', 0)`, p.ID, f.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	const total = 550
+	at := now.Add(-time.Hour).UnixMilli()
+	tx, err := e.s.db.W.BeginTx(e.ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range total {
+		name := fmt.Sprintf("TestFail_%04d", i)
+		res, err := tx.ExecContext(e.ctx, `INSERT INTO ci_tests(forge_id, repo, package, name) VALUES (?, 'acme/app', 'pkg/a', ?)`, f.ID, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tid, _ := res.LastInsertId()
+		if _, err := tx.ExecContext(e.ctx, `INSERT INTO ci_test_runs(test_id, task_id, sha, on_default, outcome, ms, at) VALUES (?, 1, 'aaa', 1, 'fail', 10, ?)`, tid, at); err != nil {
+			t.Fatal(err)
+		}
+		// Give tests in both the first chunk (i=0) and second chunk (i=549) a
+		// non-default branch failure to verify every chunk is queried.
+		if i == 0 || i == total-1 {
+			if _, err := tx.ExecContext(e.ctx, `INSERT INTO ci_test_runs(test_id, task_id, sha, on_default, outcome, ms, at) VALUES (?, 2, 'bbb', 0, 'fail', 10, ?)`, tid, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	out := &CITests{}
+	since := now.Add(-14 * 24 * time.Hour).UnixMilli()
+	base := append([]any{f.ID, "acme/app", since}, pkgArgs("")...)
+	if err := e.s.ciFailingOf(e.ctx, ciRepoRef{forge: f, repo: "acme/app"}, since, base, out); err != nil {
+		t.Fatalf("ciFailingOf failed on %d failing tests: %v", total, err)
+	}
+	if len(out.Failing) != total {
+		t.Fatalf("got %d failing tests, want %d", len(out.Failing), total)
+	}
+	byName := map[string]int{}
+	for _, x := range out.Failing {
+		byName[x.Name] = x.OtherRefs
+	}
+	if byName["TestFail_0000"] != 1 || byName[fmt.Sprintf("TestFail_%04d", total-1)] != 1 || byName["TestFail_0250"] != 0 {
+		t.Fatalf("unexpected OtherRefs across chunks: first=%d mid=%d last=%d", byName["TestFail_0000"], byName["TestFail_0250"], byName[fmt.Sprintf("TestFail_%04d", total-1)])
+	}
+}

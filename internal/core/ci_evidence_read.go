@@ -403,32 +403,36 @@ func (s *Service) ciFailingOf(ctx context.Context, r ciRepoRef, since int64, bas
 	if len(order) == 0 {
 		return nil
 	}
+	const otherRefsChunk = 500
 	otherRefs := map[int64]int{}
-	oargs := make([]any, 0, len(order)+1)
-	oargs = append(oargs, since)
-	for _, id := range order {
-		oargs = append(oargs, id)
-	}
-	// #nosec G202 -- only placeholders are joined
-	orows, err := s.db.R.QueryContext(ctx, `SELECT test_id, count(*)
-		FROM ci_test_runs INDEXED BY ci_test_runs_fail_at
-		WHERE outcome = 'fail' AND at >= ? AND on_default = 0 AND test_id IN (`+strings.TrimSuffix(strings.Repeat("?,", len(order)), ",")+`)
-		GROUP BY test_id`, oargs...)
-	if err != nil {
-		return err
-	}
-	for orows.Next() {
-		var id int64
-		var n int
-		if err := orows.Scan(&id, &n); err != nil {
-			orows.Close()
+	for start := 0; start < len(order); start += otherRefsChunk {
+		chunk := order[start:min(start+otherRefsChunk, len(order))]
+		oargs := make([]any, 0, len(chunk)+1)
+		oargs = append(oargs, since)
+		for _, id := range chunk {
+			oargs = append(oargs, id)
+		}
+		// #nosec G202 -- only placeholders are joined
+		orows, err := s.db.R.QueryContext(ctx, `SELECT test_id, count(*)
+			FROM ci_test_runs INDEXED BY ci_test_runs_fail_at
+			WHERE outcome = 'fail' AND at >= ? AND on_default = 0 AND test_id IN (`+strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")+`)
+			GROUP BY test_id`, oargs...)
+		if err != nil {
 			return err
 		}
-		otherRefs[id] = n
-	}
-	orows.Close()
-	if err := orows.Err(); err != nil {
-		return err
+		for orows.Next() {
+			var id int64
+			var n int
+			if err := orows.Scan(&id, &n); err != nil {
+				orows.Close()
+				return err
+			}
+			otherRefs[id] = n
+		}
+		orows.Close()
+		if err := orows.Err(); err != nil {
+			return err
+		}
 	}
 	for _, id := range order {
 		a := byTest[id]

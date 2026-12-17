@@ -347,11 +347,13 @@ func TestEscapesDueMultiRepoProjectMatchesEachCheckout(t *testing.T) {
 		VALUES (?, 'chiron', '["/src"]', 1, ?, ?)`, e.admin.User.ID, now.UnixMilli(), now.UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
-	// Two distinct repo checkouts under the SAME project on chiron.
+	// Two distinct repo checkouts under the SAME project on chiron, plus a
+	// legacy repo-less session row that must not broaden the query to unmounted repos.
 	for i, s := range []struct {
 		repo, cwd string
 		at        int64
 	}{
+		{"", "/src/legacy-no-repo", now.Add(-2 * time.Hour).UnixMilli()},
 		{"o/alpha", "/src/alpha", now.UnixMilli()},
 		{"o/beta", "/src/beta", now.Add(-time.Hour).UnixMilli()},
 	} {

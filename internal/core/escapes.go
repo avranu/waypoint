@@ -129,6 +129,7 @@ func (s *Service) escapeDuePlaces(ctx context.Context, a *Actor, machine string)
 		return nil, err
 	}
 	defer rows.Close()
+	hasTaggedRepo := map[int64]bool{}
 	for rows.Next() {
 		var pid int64
 		var repo, cwd string
@@ -150,9 +151,29 @@ func (s *Service) escapeDuePlaces(ctx context.Context, a *Actor, machine string)
 		if !allowed {
 			continue
 		}
-		out = append(out, escapePlace{project: pid, repo: strings.TrimSpace(repo), dir: dir})
+		repo = strings.TrimSpace(repo)
+		if repo != "" {
+			hasTaggedRepo[pid] = true
+		}
+		out = append(out, escapePlace{project: pid, repo: repo, dir: dir})
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// If a project has repo-tagged checkouts on this machine, drop legacy
+	// repo-less session rows for that project so historical records cannot
+	// trigger broad repo-unfiltered queries that pull in unmounted repos.
+	if len(hasTaggedRepo) > 0 {
+		filtered := out[:0]
+		for _, pl := range out {
+			if pl.repo == "" && hasTaggedRepo[pl.project] {
+				continue
+			}
+			filtered = append(filtered, pl)
+		}
+		out = filtered
+	}
+	return out, nil
 }
 
 // EscapesDue lists fixes for a runner to trace, on a machine (each with the
