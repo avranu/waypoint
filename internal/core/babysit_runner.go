@@ -91,10 +91,24 @@ func roundNeededCLI(r BabysitRound) string {
 
 // cliLabel is a CLI's name as the unavailable and wait texts say it.
 func cliLabel(cli string) string {
-	if cli == assessorCLI {
+	switch cli {
+	case assessorCLI:
 		return "Antigravity"
+	case "opencode":
+		return "OpenCode"
+	default:
+		return "Claude Code"
 	}
-	return "Claude Code"
+}
+
+// opencodeOpenLLMsReady reports whether r is online with opencode ready and
+// OpenLLMs capability-bar routing configured (FeatureOpenLLMs, WP-2538).
+func opencodeOpenLLMsReady(r *Runner) bool {
+	return runnerCLIReady(r, "opencode") && slices.Contains(r.Features, FeatureOpenLLMs)
+}
+
+func runnerHasOpenLLMsOpencode(r *Runner) bool {
+	return runnerHasCLI(r, "opencode") && slices.Contains(r.Features, FeatureOpenLLMs)
 }
 
 // runnerUnavailableWhy explains why none of owner's runners can take a
@@ -238,7 +252,7 @@ func (s *Service) resolveBabysitRunnerOwner(ctx context.Context, projectID, owne
 	if len(runners) > 0 {
 		return owner, nil
 	}
-	fb, err := s.projectFallbackRunnerOwner(ctx, projectID, claudeCLI)
+	fb, err := s.projectFallbackBabysitOwner(ctx, projectID)
 	if err != nil {
 		return 0, err
 	}
@@ -246,6 +260,69 @@ func (s *Service) resolveBabysitRunnerOwner(ctx context.Context, projectID, owne
 		return fb, nil
 	}
 	return owner, nil
+}
+
+// projectFallbackBabysitOwner picks a project owner with a Claude runner first,
+// falling back to one with an OpenLLMs-configured opencode runner (WP-2538).
+func (s *Service) projectFallbackBabysitOwner(ctx context.Context, projectID int64) (int64, error) {
+	fb, err := s.projectFallbackRunnerOwner(ctx, projectID, claudeCLI)
+	if err != nil || fb != 0 {
+		return fb, err
+	}
+	return s.projectFallbackOpenLLMsOwner(ctx, projectID)
+}
+
+// projectFallbackOpenLLMsOwner picks an active project owner with an
+// OpenLLMs-configured opencode runner (preferring an online ready one).
+func (s *Service) projectFallbackOpenLLMsOwner(ctx context.Context, projectID int64) (int64, error) {
+	if projectID == 0 {
+		return 0, nil
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT u.id FROM project_members m JOIN users u ON u.id = m.user_id
+		WHERE m.project_id = ? AND m.role = 'owner' AND u.disabled = 0 ORDER BY m.user_id`, projectID)
+	if err != nil {
+		return 0, err
+	}
+	var owners []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		owners = append(owners, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	var bestID int64
+	bestRank := 0
+	for _, uid := range owners {
+		runners, err := s.ownerRunners(ctx, uid)
+		if err != nil {
+			return 0, err
+		}
+		rank := 0
+		for _, r := range runners {
+			if runnerHasOpenLLMsOpencode(r) && rank < 2 {
+				rank = 2
+			}
+			if opencodeOpenLLMsReady(r) && rank < 3 {
+				rank = 3
+			}
+		}
+		if rank > bestRank {
+			bestRank = rank
+			bestID = uid
+			if bestRank == 3 {
+				break
+			}
+		}
+	}
+	return bestID, nil
 }
 
 // maybeRecoverBabysitOwner reassigns an active babysit whose current owner has
@@ -284,6 +361,9 @@ func (s *Service) maybeRecoverBabysitOwner(ctx context.Context, b *Babysit, pr *
 	}
 	wantCLI := cmp(cli, claudeCLI)
 	fb, err := s.projectFallbackRunnerOwner(ctx, projectID, wantCLI)
+	if err == nil && fb == 0 {
+		fb, err = s.projectFallbackOpenLLMsOwner(ctx, projectID)
+	}
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read project fallback runner owner", "project", projectID, "babysit", b.ID, "err", err)
@@ -542,7 +622,7 @@ func (s *Service) canRecoverSessionRound(ctx context.Context, b *Babysit, pr *Pu
 	if err != nil {
 		return false, err
 	}
-	return slices.ContainsFunc(runners, cliReady(roundNeededCLI(last))), nil
+	return slices.ContainsFunc(runners, cliReady(roundNeededCLI(last))) || slices.ContainsFunc(runners, opencodeOpenLLMsReady), nil
 }
 
 // strandedSessionWait builds a clear needs_person wait message when a round
@@ -555,7 +635,7 @@ func (s *Service) strandedSessionWait(ctx context.Context, b *Babysit, pr *PullR
 			if readFault(err) {
 				s.log.WarnContext(ctx, "read runners for stranded babysit wait", "babysit", b.ID, "owner", b.ownerID, "err", err)
 			}
-		} else if cli := roundNeededCLI(last); !slices.ContainsFunc(runners, cliReady(cli)) {
+		} else if cli := roundNeededCLI(last); !slices.ContainsFunc(runners, cliReady(cli)) && !slices.ContainsFunc(runners, opencodeOpenLLMsReady) {
 			reason = runnerUnavailableWhy(cli, cmp(b.Owner.DisplayName, "its owner"), runners)
 		}
 	}

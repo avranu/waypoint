@@ -17,12 +17,17 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
-// helperCLI and helperModel run every helper.
+// helperCLI and helperModel run every helper by default; helperFallbackCLI and
+// helperFallbackModel route helpers through OpenLLMs capability bars when local
+// Claude Code is exhausted or unavailable (WP-2538).
 const (
-	helperCLI   = "claude"
-	helperModel = "haiku"
+	helperCLI           = "claude"
+	helperModel         = "haiku"
+	helperFallbackCLI   = "opencode"
+	helperFallbackModel = opencode.OpenLLMsVerify
 )
 
 // Helper verdicts on a finding.
@@ -173,10 +178,41 @@ func auditHelpersFor(in AuditInput, prContext string) *AuditHelpers {
 		h = &c
 	}
 	h.CLI, h.Model = helperCLI, helperModel
+	h.FallbackCLI, h.FallbackModel = helperFallbackCLI, helperFallbackModel
+	h.Weakest, h.JudgeWeakest = reviewFloorBar, elevatedAuditBar
 	if len(h.Panel) > 0 && prContext != "" {
 		h.Context = strings.TrimSpace(h.Context + "\n\n" + prContext)
 	}
 	return h
+}
+
+// resolveAuditHelpers adjusts a dispatched audit job's helper CLI/model when
+// the owner's Claude Code quota is exhausted or no Claude runner is online,
+// routing panel checks, second reads, and finding verification directly
+// through OpenLLMs capability bars whenever an OpenLLMs-configured opencode
+// runner is online (WP-2538). Returns a copy and never mutates h.
+func (s *Service) resolveAuditHelpers(ctx context.Context, ownerID int64, h *AuditHelpers) *AuditHelpers {
+	if h == nil {
+		return nil
+	}
+	c := *h
+	if c.Weakest == "" {
+		c.Weakest = reviewFloorBar
+	}
+	if c.JudgeWeakest == "" {
+		c.JudgeWeakest = elevatedAuditBar
+	}
+	if c.CLI == helperCLI && ownerID != 0 {
+		if runners, err := s.ownerRunners(ctx, ownerID); err == nil && slices.ContainsFunc(runners, opencodeOpenLLMsReady) {
+			if !slices.ContainsFunc(runners, cliReady(claudeCLI)) || s.claudeQuotaUnavailable(ctx, ownerID) {
+				c.CLI = helperFallbackCLI
+				c.Model = cmp(c.FallbackModel, helperFallbackModel)
+				c.FallbackCLI = ""
+				c.FallbackModel = ""
+			}
+		}
+	}
+	return &c
 }
 
 // helpersJSON is how code_audits.helpers keeps them (” none).

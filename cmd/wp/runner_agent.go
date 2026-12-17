@@ -61,6 +61,7 @@ type cliDriver struct {
 	errLine   func(line []byte) error
 	sessionID string
 	calls     *callClock
+	close     func()
 }
 
 // runnerCacheDir is where clones and work trees live.
@@ -448,6 +449,9 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	drv, err := p.buildDriver(ctx, in, path, work)
 	if err != nil {
 		return failed("%v", err)
+	}
+	if drv.close != nil {
+		defer drv.close()
 	}
 	jobDrv = drv
 	raised := ""

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // Babysit states. The first six are active; the rest have ended.
@@ -2810,18 +2811,33 @@ const babysitRunnerGrace = 30 * time.Minute
 // over at once: that won't change by itself, and neither will a pull request
 // the dispatch gate refuses.
 func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullRequest, cli string) string {
-	if wait := cmp(s.faultWait(ctx, b), s.limitWait(ctx, b, cli)); wait != "" {
+	if wait := s.faultWait(ctx, b); wait != "" {
 		return wait
+	}
+	runners, err := s.ownerRunners(ctx, b.ownerID)
+	openLLMsReadyNow := err == nil && slices.ContainsFunc(runners, opencodeOpenLLMsReady) && s.limitWait(ctx, b, "opencode") == ""
+	if wait := s.limitWait(ctx, b, cli); wait != "" {
+		// When cli (Claude or Antigravity) hit a usage limit and an
+		// opencode+OpenLLMs runner is online and not itself limited, fall back
+		// to OpenLLMs capability-bar routing instead of freezing until reset
+		// (WP-2538).
+		if !openLLMsReadyNow {
+			return wait
+		}
 	}
 	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" && !transient {
 		return ""
 	}
-	runners, err := s.ownerRunners(ctx, b.ownerID)
-	has := func(r *Runner) bool {
-		return runnerHasCLI(r, cli)
-	}
-	if err == nil && (!slices.ContainsFunc(runners, has) || slices.ContainsFunc(runners, cliReady(cli))) {
-		return ""
+	if err == nil {
+		if openLLMsReadyNow {
+			return ""
+		}
+		has := func(r *Runner) bool {
+			return runnerHasCLI(r, cli) || runnerHasOpenLLMsOpencode(r)
+		}
+		if !slices.ContainsFunc(runners, has) || slices.ContainsFunc(runners, cliReady(cli)) {
+			return ""
+		}
 	}
 	return s.runnerWaitFor(b, runners, cli)
 }
@@ -2880,13 +2896,23 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	if err != nil {
 		return dispatched{why: err.Error(), cli: cli}
 	}
+	openLLMsReadyNow := slices.ContainsFunc(runners, opencodeOpenLLMsReady) && s.limitWait(ctx, b, "opencode") == ""
+	shouldUseOpenLLMs := func(forCLI string) bool {
+		if !openLLMsReadyNow {
+			return false
+		}
+		if !slices.ContainsFunc(runners, cliReady(forCLI)) || s.limitWait(ctx, b, forCLI) != "" {
+			return true
+		}
+		return forCLI == claudeCLI && s.claudeQuotaUnavailable(ctx, b.ownerID)
+	}
 	// noRunner is why no runner of the owner can take a round on cli, or "".
-	noRunner := func(cli string) string {
-		if slices.ContainsFunc(runners, cliReady(cli)) {
+	noRunner := func(forCLI string) string {
+		if slices.ContainsFunc(runners, cliReady(forCLI)) || openLLMsReadyNow {
 			return ""
 		}
-		why := runnerUnavailableWhy(cli, cmp(b.Owner.DisplayName, "its owner"), runners)
-		if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, cli) }) {
+		why := runnerUnavailableWhy(forCLI, cmp(b.Owner.DisplayName, "its owner"), runners)
+		if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, forCLI) || runnerHasOpenLLMsOpencode(r) }) {
 			why += fmt.Sprintf(" (waited %d minutes for one)", int(babysitRunnerGrace.Minutes()))
 		}
 		return why
@@ -2956,9 +2982,24 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 	default:
 		prompt = babysitPrompt(pr, b, round, packet, nil)
 	}
+	var gatewayWeakest, gatewayPaid string
+	if shouldUseOpenLLMs(cli) {
+		cli = "opencode"
+		model = opencode.OpenLLMsCode
+		effort = ""
+		gatewayPaid = "fallback"
+		if plan.rung == rungStrong || plan.rung == rungAssessor {
+			gatewayWeakest = babysitStrongBar
+		} else {
+			gatewayWeakest = babysitFloorBar
+		}
+		round.Model = model
+		round.Effort = ""
+	}
 	round.CLI = cli
 	in := AgentJob{CLI: cli, Model: model, Effort: effort, Prompt: prompt, Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef,
-		Push: true, Permission: AgentEditRun, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, WorkTimeout: timeout, KeepOnTimeout: true}
+		Push: true, Permission: AgentEditRun, CommitMessage: commit, ProtectPaths: protectGlobs, Target: pr.BaseRef, WorkTimeout: timeout, KeepOnTimeout: true,
+		GatewayWeakest: gatewayWeakest, GatewayPaid: gatewayPaid}
 	raw, _ := json.Marshal(in)
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
 	if err != nil {
