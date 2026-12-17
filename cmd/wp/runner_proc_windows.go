@@ -36,9 +36,21 @@ func killOnCancel(cmd *exec.Cmd) {
 // procExited: taskkill has no delayed second signal to settle.
 func procExited(*exec.Cmd) {}
 
+func signalGroup(cmd *exec.Cmd, sig syscall.Signal) error {
+	if cmd.Process == nil {
+		return nil
+	}
+	return cmd.Process.Signal(sig)
+}
+
 // killGroup: Windows has no group to signal once the parent is gone, and
 // taskkill /T can't find orphans by a dead parent's id.
 func killGroup(*exec.Cmd) {}
+
+// killPidGroup ends pid and its children (taskkill /T walks the tree).
+func killPidGroup(pid int) {
+	_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid)).Run() // #nosec G204 -- a pid the caller checked
+}
 
 // processAlive: a process with that id runs (or exists under another user).
 func processAlive(pid int) bool {
