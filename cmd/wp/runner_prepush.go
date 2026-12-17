@@ -184,9 +184,12 @@ func (p *runnerProc) prePushFix(run *jobRun, in agentJob, path, work string, env
 		if err != nil {
 			return tokenUse{}, err
 		}
+		if drv.close != nil {
+			defer drv.close()
+		}
 		cmd := procCommand(ctx, path, drv.args...)
 		cmd.Dir = work
-		cmd.Env = env
+		cmd.Env = overlayEnv(env, drv.env)
 		if drv.stdin != "" {
 			cmd.Stdin = strings.NewReader(drv.stdin)
 		}
@@ -217,4 +220,22 @@ func (p *runnerProc) prePushFix(run *jobRun, in agentJob, path, work string, env
 		}
 		return tokens, nil
 	}
+}
+
+func overlayEnv(base []string, extra map[string]string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	out := make([]string, 0, len(base)+len(extra))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if _, replaced := extra[k]; replaced {
+			continue
+		}
+		out = append(out, kv)
+	}
+	for k, v := range extra {
+		out = append(out, k+"="+v)
+	}
+	return out
 }

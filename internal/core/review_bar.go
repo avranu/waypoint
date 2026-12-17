@@ -28,6 +28,25 @@ const trustedAuditBar = "grok-4.7-medium"
 // trustedAuditBar: that is one of the gateway's routes.
 const elevatedAuditBar = "claude haiku"
 
+// ReviewFloorBar is the exported alias of reviewFloorBar for cmd/wp helpers.
+const ReviewFloorBar = reviewFloorBar
+
+// ElevatedAuditBar is the exported alias of elevatedAuditBar for cmd/wp helpers.
+const ElevatedAuditBar = elevatedAuditBar
+
+// TrustedAuditBar is the exported alias of trustedAuditBar for cmd/wp helpers.
+const TrustedAuditBar = trustedAuditBar
+
+// babysitFloorBar is the minimum capability bar for a babysitter fallback round
+// routed through OpenLLMs's code purpose (WP-2538): concrete rated model name
+// (never a route like "sonnet"), admitting DeepSeek 4.1 Flash 1214, Muse Ember
+// 1.1, anthropic-credits/*, and future coding models that clear the bar.
+const babysitFloorBar = reviewFloorBar
+
+// babysitStrongBar is the escalated capability bar for strong/assessor babysit
+// fallback rounds routed through OpenLLMs (WP-2538).
+const babysitStrongBar = trustedAuditBar
+
 // highStakes says why a change's review needs a trusted reviewer, from the
 // facts triage recorded at wp ship ("" when nothing does): a high-risk task,
 // sensitive paths, or code the index shows breaks often or much depends on.

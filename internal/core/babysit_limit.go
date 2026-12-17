@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -47,12 +48,13 @@ func (b *Babysit) backingOff(now int64) bool {
 }
 
 // agentFailure starts the error of a run its agent's CLI ended ("claude
-// reported an error: …", "codex exited with an error: …"). The runner's own
-// failures (a clone, a push, a protected file) name branches and paths,
-// which a limit's words can turn up in; and they come after the agent ran.
-var agentFailure = lazyre.New(`^[\w-]+ (?:reported|exited with) an error: `)
+// reported an error: …", "codex exited with an error: …", or "opencode's model
+// refused: …"). The runner's own failures (a clone, a push, a protected file)
+// name branches and paths, which a limit's words can turn up in; and they come
+// after the agent ran.
+var agentFailure = lazyre.New(`^(?:[\w-]+ (?:reported|exited with) an error: |opencode's model refused: )`)
 
-// roundLimited: the round's agent stopped on a usage or rate limit.
+// roundLimited: the round's agent stopped on a usage, rate, or capability-bar limit.
 func roundLimited(job *RunnerJob) bool {
 	if job.State != "failed" {
 		return false
@@ -64,7 +66,12 @@ func roundLimited(job *RunnerJob) bool {
 	if at == nil {
 		return false
 	}
-	return limitText(job.Error[at[1]:])
+	body := job.Error[at[1]:]
+	if limitText(body) {
+		return true
+	}
+	low := strings.ToLower(body)
+	return strings.Contains(low, gatewayNoModelAtBar) || strings.Contains(low, "nothing at the quality bar")
 }
 
 // roundJobCLI is the CLI round r's job ran on: as the job says, else as the
@@ -105,7 +112,8 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 	}
 	if !escalated {
 		// Only a Claude Code round's limit is the owner's Claude quota: an
-		// Antigravity (assessor) round's isn't read off it (WP-2394).
+		// Antigravity (assessor) or opencode/OpenLLMs fallback round's isn't
+		// read off it (WP-2394, WP-2538).
 		until, known = s.limitLifts(ctx, b.ownerID, msg, jobCLI == claudeCLI)
 	}
 	tries := b.limits[jobCLI].Tries
@@ -153,6 +161,30 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		s.recordMidTurnQuotaExhaustion(ctx, b.ownerID, b.ownerProject, 0, 0, b.PRID, b.sessionID, prRepo, prBranch, r.SHA, QuotaTriggerBabysitRound, "", excerpt(msg, 300), resetMS)
 	}
 	return true
+}
+
+// claudeQuotaUnavailable reports whether uid's Claude Code quota is currently
+// exhausted (>=99% on an active window that has not reset) or held by the live
+// quota guard, so automated work should route through OpenLLMs instead (WP-2538).
+func (s *Service) claudeQuotaUnavailable(ctx context.Context, uid int64) bool {
+	if uid == 0 {
+		return false
+	}
+	if s.guardHoldFor(ctx, uid) != nil {
+		return true
+	}
+	now := s.now()
+	for _, sp := range quotaSpans {
+		l, err := s.currentQuota(ctx, uid, sp.span, now)
+		if err != nil {
+			s.log.WarnContext(ctx, "read the quota", "user", uid, "err", err)
+			continue
+		}
+		if l != nil && l.Last().Pct >= 99 && msTime(l.Reset).After(now) {
+			return true
+		}
+	}
+	return false
 }
 
 // restoreStreaks puts back the streaks from before round r, the last: it

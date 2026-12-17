@@ -171,7 +171,12 @@ const FeatureStaggerDrain = "stagger_drain"
 // keeps its own.
 const FeatureEscalatedModel = "escalated_model"
 
-var runnerFeatures = []string{FeatureEscalatedModel, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain}
+// FeatureOpenLLMs: the runner's wp has OpenLLMs configured (URL + API key) and
+// supports capability-bar routing (routing.weakest / routing.paid) for
+// opencode-backed openllms/* jobs and audit helpers (WP-2538).
+const FeatureOpenLLMs = "openllms"
+
+var runnerFeatures = []string{FeatureEscalatedModel, FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAutopilotT3, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain, FeatureOpenLLMs}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.

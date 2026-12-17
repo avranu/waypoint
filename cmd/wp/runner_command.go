@@ -88,6 +88,13 @@ type agentJob struct {
 	// wait queued at the gateway before the runner stops it, so Waypoint
 	// can go on to a local model (WP-2101); 0: as long as the job has.
 	GatewayQueueMax int64 `json:"gateway_queue_max,omitempty"`
+	// GatewayExclude, GatewayWeakest, GatewayPriority, GatewayPaid carry
+	// OpenLLMs capability-bar routing for opencode-backed openllms/* jobs
+	// (WP-2538).
+	GatewayExclude  []string `json:"gateway_exclude,omitempty"`
+	GatewayWeakest  string   `json:"gateway_weakest,omitempty"`
+	GatewayPriority string   `json:"gateway_priority,omitempty"`
+	GatewayPaid     string   `json:"gateway_paid,omitempty"`
 	// Helpers, for an audit: the Haiku checks run around its model in the
 	// same checkout (runner_helpers.go, WP-1320).
 	Helpers *auditHelpers `json:"helpers,omitempty"`

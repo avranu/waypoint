@@ -793,7 +793,7 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 	if target == "pr" && a.Purpose == "" {
 		a.overRef = in.over
 	}
-	if slices.Contains(chain, AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel}) {
+	if chainHasOpenLLMsBar(chain) {
 		if a.Weakest == "" {
 			a.Weakest = reviewFloorBar
 		}
@@ -1171,6 +1171,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			}
 		}
 		in := auditJob(a, repo, m)
+		in.Helpers = s.resolveAuditHelpers(ctx, a.ownerID, in.Helpers)
 		timeout := auditTimeout + a.Helpers.extraTimeout()
 		if m.CLI == GatewayCLI {
 			if outcome, why := s.gatewaySkip(ctx, a, m); why != "" {
@@ -1278,10 +1279,33 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			// unbounded queue wait lets wedged tasks sit for hours holding
 			// slots (WP-2362). Without a local fallback, queued_too_long maps
 			// to busy and requeues cleanly with backoff.
-			in.GatewayQueueMax = int64(GatewayQueueMax / time.Second)
+			qMax := GatewayQueueMax
+			if a.Purpose == AuditCheck && a.Slot < len(a.chain)-1 && checkGatewayQueueMax < qMax {
+				qMax = checkGatewayQueueMax
+			}
+			in.GatewayQueueMax = int64(qMax / time.Second)
+		} else if m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model) {
+			if a.Weakest != "" {
+				in.GatewayWeakest = a.Weakest
+				in.GatewayPaid = "fallback"
+			}
+			if a.targetFamily != "" {
+				for _, g := range gatewayExcludeExceptFamily(a.targetFamily) {
+					if !slices.Contains(in.GatewayExclude, g) && len(in.GatewayExclude) < 32 {
+						in.GatewayExclude = append(in.GatewayExclude, g)
+					}
+				}
+			} else if ex := authorFamilyExclude(a); len(ex) > 0 {
+				in.GatewayExclude = slices.Clone(ex)
+			}
 		}
 		if m.CLI != GatewayCLI && a.Slot < len(a.chain)-1 {
 			now := s.now()
+			if m.CLI == "claude" && s.claudeQuotaUnavailable(ctx, a.ownerID) && s.hasRunnableOtherCLI(ctx, a, repo, m.CLI, now) {
+				a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: auditModelName(m) + " skipped while Claude quota is exhausted; moving to the next model", At: s.nowMS()})
+				a.Slot++
+				continue
+			}
 			if s.auditSpent.active(now, a.ownerID, m.CLI, m.Model) && s.hasRunnableOtherCLI(ctx, a, repo, m.CLI, now) {
 				a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: auditModelName(m) + " hit a usage limit recently; skipping to the next model", Outage: true, At: s.nowMS()})
 				a.Slot++
@@ -1798,6 +1822,17 @@ func authorFamilyExclude(a *CodeAudit) []string {
 // claude/sonnet meets so the local fallback doesn't lower it.
 func footprintFamilyExempt(a *CodeAudit) bool {
 	return a.Purpose == AuditFootprint && sonnetMeetsBar(a.Weakest)
+}
+
+// chainHasOpenLLMsBar reports whether chain contains a gateway/audit entry or
+// an opencode/openllms/* entry that carries a capability bar (WP-2538).
+func chainHasOpenLLMsBar(chain []AgentModel) bool {
+	for _, m := range chain {
+		if (m.CLI == GatewayCLI && m.Model == gatewayAuditModel) || (m.CLI == "opencode" && opencode.IsOpenLLMs(m.Model)) {
+			return true
+		}
+	}
+	return false
 }
 
 // sonnetMeetsBar reports whether claude/sonnet satisfies the requested weakest

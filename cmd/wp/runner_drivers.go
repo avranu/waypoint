@@ -1146,7 +1146,7 @@ func opencodeOutOfUsage(line []byte) error {
 
 // opencodeUsageWords mark a provider's refusal for want of usage or credit,
 // which waiting won't fix within the job.
-var opencodeUsageWords = []string{"usage limit", "quota", "out of usage", "spend limit", "credit balance", "insufficient balance", "insufficient credits"}
+var opencodeUsageWords = []string{"usage limit", "quota", "out of usage", "spend limit", "credit balance", "insufficient balance", "insufficient credits", "no_model_at_bar", "nothing at the quality bar"}
 
 func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, path, work string) (*cliDriver, error) {
 	flags := p.opencodeFlags(ctx, path)
@@ -1188,10 +1188,26 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	// opencode picks its own default, and it may title a session with a small
 	// model of Zen's beside any other provider's.
 	var gateway *openLLMsConfig
+	var routingProxy *openLLMsRoutingProxy
 	if useOpenLLMs || model == "" {
 		cfg, err := resolveOpenLLMsConfig()
 		switch {
 		case err == nil:
+			routing := openLLMsRouting{
+				Weakest:  strings.TrimSpace(in.GatewayWeakest),
+				Paid:     strings.TrimSpace(in.GatewayPaid),
+				Priority: strings.TrimSpace(in.GatewayPriority),
+				Exclude:  in.GatewayExclude,
+			}
+			if useOpenLLMs && routing.active() {
+				px, perr := startOpenLLMsRoutingProxy(ctx, cfg, routing)
+				if perr != nil {
+					return nil, fmt.Errorf("openllms model %q: %w", model, perr)
+				}
+				routingProxy = px
+				d.close = px.Close
+				cfg = openLLMsConfig{BaseURL: px.baseURL, APIKey: px.token}
+			}
 			gateway = &cfg
 		case useOpenLLMs:
 			return nil, fmt.Errorf("openllms model %q: %w", model, err)
@@ -1199,6 +1215,9 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	}
 	cfgJSON, err := opencodeConfigJSON(gateway, openLLMsID)
 	if err != nil {
+		if routingProxy != nil {
+			routingProxy.Close()
+		}
 		return nil, fmt.Errorf("encode the config for opencode: %w", err)
 	}
 	d.env["OPENCODE_CONFIG_CONTENT"] = cfgJSON
@@ -1214,6 +1233,9 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 		d.finish = func(stdout []byte) (string, json.RawMessage, tokenUse, error) {
 			text := strings.TrimSpace(ansiRE.ReplaceAllString(string(stdout), ""))
 			if text == "" {
+				if pErr := routingProxy.lastErrorSummary(); pErr != "" {
+					return "", nil, tokenUse{}, fmt.Errorf("opencode reported an error: %s", excerpt(pErr, 300))
+				}
 				return "", nil, tokenUse{}, errors.New("opencode ended without an answer")
 			}
 			return text, jsonAnswer(text), tokenUse{}, nil
@@ -1226,6 +1248,7 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 	var texts []string
 	var tokens tokenUse
 	var callN int
+	var lastStreamErr string
 	d.line = func(line []byte, out *logSink) {
 		var ev struct {
 			Type string `json:"type"`
@@ -1280,12 +1303,21 @@ func (p *runnerProc) opencodeDriver(ctx context.Context, in agentJob, prompt, pa
 		case "step_finish":
 			tokens.add(tokenUse{Input: ev.Part.Tokens.Input, Output: ev.Part.Tokens.Output, CacheRead: ev.Part.Tokens.Cache.Read, CostUSD: ev.Part.Cost})
 		case "error":
+			if msg := strings.TrimSpace(ev.Error.Data.Message); msg != "" {
+				lastStreamErr = msg
+			}
 			fmt.Fprintf(out, "error: %s\n", ev.Error.Data.Message)
 		}
 	}
 	d.finish = func([]byte) (string, json.RawMessage, tokenUse, error) {
 		answer := strings.TrimSpace(strings.Join(texts, "\n"))
 		if answer == "" {
+			if pErr := routingProxy.lastErrorSummary(); pErr != "" {
+				return "", nil, tokens, fmt.Errorf("opencode reported an error: %s", excerpt(pErr, 300))
+			}
+			if lastStreamErr != "" {
+				return "", nil, tokens, fmt.Errorf("opencode reported an error: %s", excerpt(lastStreamErr, 300))
+			}
 			return "", nil, tokens, errors.New("opencode ended without an answer")
 		}
 		return answer, jsonAnswer(answer), tokens, nil

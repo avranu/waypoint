@@ -20,6 +20,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/core/prchurn"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 const (
@@ -2938,9 +2939,37 @@ const (
 	holdMarks = "marks"
 )
 
-// checkChain is the check's model: Claude Code's Haiku on the person's
-// runner, read-only, as the round's Claude reviewer runs (roundStakes.reviewer).
+// checkChain is the local fallback model for AuditCheck when OpenLLMs is not
+// configured or unavailable: Claude Code's Haiku on the person's runner.
 var checkChain = []AgentModel{{CLI: "claude", Model: "haiku"}}
+
+// checkGatewayQueueMax caps how long an AuditCheck waits in OpenLLMs's queue
+// when a fallback slot follows, so a busy queue falls back well before
+// checkPatience (30m) expires (WP-2538).
+const checkGatewayQueueMax = 5 * time.Minute
+
+// checkAuditChain builds the model chain for an AuditCheck (WP-2538):
+//  1. OpenLLMs gateway/audit (with reviewFloorBar capability floor) when the
+//     LLM gateway supports tasks.
+//  2. opencode + openllms/review-verify (with reviewFloorBar capability floor)
+//     when an online runner of owner has opencode and OpenLLMs configured.
+//  3. Local claude/haiku fallback when Claude quota is not exhausted (or when
+//     no OpenLLMs route is available).
+func (s *Service) checkAuditChain(ctx context.Context, owner int64) []AgentModel {
+	var chain []AgentModel
+	if _, _, why := s.gatewayTasksLLM(ctx); why == "" {
+		chain = append(chain, AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel})
+	}
+	if owner != 0 {
+		if runners, err := s.ownerRunners(ctx, owner); err == nil && slices.ContainsFunc(runners, opencodeOpenLLMsReady) {
+			chain = append(chain, AgentModel{CLI: "opencode", Model: opencode.OpenLLMsVerify})
+		}
+	}
+	if owner == 0 || !s.claudeQuotaUnavailable(ctx, owner) || len(chain) == 0 {
+		chain = append(chain, checkChain...)
+	}
+	return chain
+}
 
 // shortCheckSHA normalizes sha to a 7..12-char lowercase hex prefix for
 // commit-keyed check audit request_keys ("" when sha is not valid hex).
@@ -3332,9 +3361,14 @@ func (s *Service) startRoundCheck(ctx context.Context, actor *Actor, g *reviewGa
 		model = g.x.Model
 	}
 	off := false
+	chain := s.checkAuditChain(ctx, owner)
+	var weakest string
+	if chainHasOpenLLMsBar(chain) {
+		weakest = reviewFloorBar
+	}
 	a, err = s.RequestAudit(ctx, sys, AuditInput{Project: bp.Project, Repo: bp.Repo, Target: "branch", Ref: bp.Branch, Base: bp.Base,
 		Instructions: instructions, MaxFindings: most, Comment: &off, Blocking: true, Via: "system",
-		requestKey: requestKey, purpose: AuditCheck, chain: checkChain, owner: owner, authorModel: model, claims: claims})
+		requestKey: requestKey, purpose: AuditCheck, chain: chain, weakest: weakest, noOpenLLMsFeedback: true, owner: owner, authorModel: model, claims: claims})
 	if err != nil {
 		return nil, "", due, err
 	}
