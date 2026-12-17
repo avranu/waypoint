@@ -522,22 +522,24 @@ func (l *compactBriefLoader) codeFull(rem outputBudget) (string, bool) {
 	if cb == nil || len(cb.Files) == 0 {
 		return "", false
 	}
-	tok := codeindex.CompactBriefBudget
-	if rem.maxBytes > 0 {
-		tok = min(tok, max(80, (rem.maxBytes-40)/4))
-	}
-	text := l.ix.RenderBrief(cb, tok)
-	if text == "" {
+	full := l.ix.RenderBrief(cb, codeindex.CompactBriefBudget)
+	if full == "" {
 		return "", false
 	}
 	if !rem.limited() {
-		return text, false
+		return full, false
+	}
+	text := full
+	if rem.maxBytes > 0 {
+		if tok := max(80, (rem.maxBytes-40)/4); tok < codeindex.CompactBriefBudget {
+			text = l.ix.RenderBrief(cb, tok)
+		}
 	}
 	fitted := fitTextLines(text, rem.maxBytes, rem.maxLines, "More: wp brief "+l.key+", wp code show FILE[:SYMBOL]\n")
 	if fitted == "" {
 		return "", true
 	}
-	return fitted, fitted != text
+	return fitted, fitted != full
 }
 
 func (l *compactBriefLoader) nitpicks(rem outputBudget) (string, bool) {

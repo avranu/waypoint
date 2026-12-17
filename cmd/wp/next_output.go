@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -25,7 +26,7 @@ const (
 	impClosing          = 90  // ship / hold / ask / release instructions
 	impCheckoutCore     = 88  // checkout path, branch, dirty files, task branches
 	impGoal             = 86  // linked goal(s) with goal title
-	impCommentsNewest   = 84  // newest task comment(s)
+	impCommentsNewest   = 84  // newest task comment(s), capped so L1 cannot starve imp 82..64
 	impBatch            = 82  // also-claimed batch tasks
 	impWarnings         = 80  // answered requests & task-session warnings
 	impSubtasksKeys     = 74  // sub-task keys only
@@ -34,7 +35,7 @@ const (
 	impParentPointer    = 68  // parent key + title + wp show pointer
 	impDelegation       = 66  // delegation policy/trial guidance
 	impGoverningTitles  = 64  // governing ADR/decision/page codes + titles
-	impCommentsAll      = 62  // full comment thread
+	impCommentsAll      = 62  // full comment thread (upgrades L1 when room allows)
 	impNearbyKeys       = 60  // nearby in-progress task keys only
 	impCodeFiles        = 58  // top ranked code files + test command
 	impSubtasksFull     = 54  // sub-tasks with titles & statuses
@@ -49,6 +50,12 @@ const (
 	impTaskPrepFull     = 18  // full compact task prep (earlier tasks, questions)
 	impGlossary         = 12  // glossary term definitions (very low)
 	impNitpicks         = 5   // open bot nitpicks (lowest of all)
+)
+
+const (
+	commentsL1MaxCount = 2
+	commentsL1MaxBytes = 1200
+	commentsL1MaxLines = 25
 )
 
 // outputBudget tracks remaining inline stdout budget for a calling shell tool.
@@ -111,6 +118,18 @@ func (b outputBudget) subText(s string) outputBudget {
 	return b.sub(len(s), countTextLines(s))
 }
 
+// capWith tightens b by upper bounds maxBytes/maxLines (0 means leave b's axis as is).
+func (b outputBudget) capWith(maxBytes, maxLines int) outputBudget {
+	out := b
+	if maxBytes > 0 && out.maxBytes >= 0 && (out.maxBytes == 0 || maxBytes < out.maxBytes) {
+		out.maxBytes = maxBytes
+	}
+	if maxLines > 0 && out.maxLines >= 0 && (out.maxLines == 0 || maxLines < out.maxLines) {
+		out.maxLines = maxLines
+	}
+	return out
+}
+
 func countTextLines(s string) int {
 	if s == "" {
 		return 0
@@ -130,14 +149,14 @@ func ensureTrailingNL(s string) string {
 }
 
 // fitTextLines clips s at line boundaries to fit within maxBytes and maxLines
-// (0 means unlimited on that axis). If a single long paragraph line overflows
-// maxBytes while room remains, it clips that line cleanly on a word/rune
-// boundary. Returns "" if nothing fits.
+// (0 means unlimited on that axis; negative means exhausted -> returns "").
+// If a single long paragraph line overflows maxBytes while room remains, it
+// clips that line cleanly on a word/rune boundary. Returns "" if nothing fits.
 func fitTextLines(s string, maxBytes, maxLines int, suffix string) string {
-	if s == "" {
+	if s == "" || maxBytes < 0 || maxLines < 0 {
 		return ""
 	}
-	if (maxBytes <= 0 || len(s) <= maxBytes) && (maxLines <= 0 || countTextLines(s) <= maxLines) {
+	if (maxBytes == 0 || len(s) <= maxBytes) && (maxLines == 0 || countTextLines(s) <= maxLines) {
 		return s
 	}
 	rawLines := strings.SplitAfter(s, "\n")
@@ -152,7 +171,7 @@ func fitTextLines(s string, maxBytes, maxLines int, suffix string) string {
 		nextBytes := b.Len() + len(ln) + sufBytes
 		nextLines := lines + countTextLines(ln) + sufLines
 		if (maxBytes > 0 && nextBytes > maxBytes) || (maxLines > 0 && nextLines > maxLines) {
-			if maxBytes > 0 && (maxLines <= 0 || lines+1+sufLines <= maxLines) {
+			if maxBytes > 0 && (maxLines == 0 || lines+1+sufLines <= maxLines) {
 				room := maxBytes - b.Len() - sufBytes - len(" …\n")
 				if room >= 64 {
 					raw := strings.TrimRight(ln, "\r\n")
@@ -180,7 +199,7 @@ func fitTextLines(s string, maxBytes, maxLines int, suffix string) string {
 		return ""
 	}
 	if suffix != "" {
-		if (maxBytes <= 0 || b.Len()+sufBytes <= maxBytes) && (maxLines <= 0 || lines+sufLines <= maxLines) {
+		if (maxBytes == 0 || b.Len()+sufBytes <= maxBytes) && (maxLines == 0 || lines+sufLines <= maxLines) {
 			b.WriteString(suffix)
 		}
 	}
@@ -319,6 +338,10 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 
 	body, closing := splitClosing(c.absoluteAttachmentLinks(string(raw)))
 	body = ensureTrailingNL(body)
+	displayKey := key
+	if displayKey == "" {
+		displayKey = claimedKey(raw, false)
+	}
 	ck := c.collectCheckout(key, fetched)
 	limit := harness.ShellOutputLimit(os.Getenv)
 
@@ -338,7 +361,8 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 	// Compute the fixed cost of small high-importance operational items so a
 	// huge task description clips gracefully instead of starving worktree cd,
 	// blocking warnings, checkout core, goal, or closing instructions on an
-	// unusually tight budget.
+	// unusually tight budget. (Stage prompts can be arbitrarily large so they
+	// reserve at most a bounded share rather than starving the description.)
 	essentialReserveBytes, essentialReserveLines := 0, 0
 	addReserve := func(s string, extraBytes, extraLines int) {
 		if s == "" {
@@ -348,8 +372,12 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 		essentialReserveLines += countTextLines(s) + extraLines
 	}
 	for _, ch := range chunks {
-		if ch.kind == chunkGoal || ch.kind == chunkStage {
+		switch ch.kind {
+		case chunkGoal:
 			addReserve(ch.raw, 0, 0)
+		case chunkStage:
+			essentialReserveBytes += min(len(ch.raw), 1200)
+			essentialReserveLines += min(countTextLines(ch.raw), 25)
 		}
 	}
 	addReserve(ck.worktree, 1, 1)
@@ -369,9 +397,20 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 		slot := fmt.Sprintf("body:%02d:%s", i, chunk.kind)
 		switch chunk.kind {
 		case chunkHead:
-			add(slot, 1, impTaskHead, func(d *nextDoc, _ outputBudget) (bool, string) {
-				d.bodyChunks[i] = chunk.raw
-				return true, ""
+			add(slot, 1, impTaskHead, func(d *nextDoc, rem outputBudget) (bool, string) {
+				if !rem.limited() || rem.fits(chunk.raw) {
+					d.bodyChunks[i] = chunk.raw
+					return true, ""
+				}
+				clipped := fitTextLines(chunk.raw, rem.maxBytes, rem.maxLines, "")
+				if clipped == "" {
+					clipped = clipBodyHard(chunk.raw, rem.maxBytes, rem.maxLines, "")
+				}
+				if clipped == "" {
+					return false, omitHintKey("task header", "wp show", displayKey)
+				}
+				d.bodyChunks[i] = clipped
+				return true, omitHintKey("full task", "wp show", displayKey)
 			})
 		case chunkGoal:
 			add(slot, 1, impGoal, func(d *nextDoc, _ outputBudget) (bool, string) {
@@ -384,53 +423,101 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 					d.bodyChunks[i] = chunk.raw
 					return true, ""
 				}
+				if rem.maxBytes < 0 || rem.maxLines < 0 {
+					return false, omitHintKey("description", "wp show", displayKey)
+				}
 				// Reserve room for fixed essential operational sections so a
-				// giant description clips cleanly instead of starving closing/worktree.
+				// giant description clips cleanly instead of starving closing/worktree,
+				// while never passing negative/exhausted caps to fitTextLines.
 				avail := rem.sub(essentialReserveBytes, essentialReserveLines)
 				if avail.fits(chunk.raw) {
 					d.bodyChunks[i] = chunk.raw
 					return true, ""
 				}
-				suf := "\n… (truncated to fit tool output; wp show " + key + " has the full task)\n"
-				if key == "" {
+				capBytes := avail.maxBytes
+				if rem.maxBytes > 0 {
+					if capBytes < 256 {
+						capBytes = min(rem.maxBytes, max(256, rem.maxBytes/2))
+					}
+					capBytes = min(capBytes, rem.maxBytes)
+				}
+				capLines := avail.maxLines
+				if rem.maxLines > 0 {
+					if capLines < 6 {
+						capLines = min(rem.maxLines, max(6, rem.maxLines/2))
+					}
+					capLines = min(capLines, rem.maxLines)
+				}
+				suf := "\n… (truncated to fit tool output; wp show " + displayKey + " has the full task)\n"
+				if displayKey == "" {
 					suf = "\n… (truncated to fit tool output)\n"
 				}
-				clipped := fitTextLines(chunk.raw, avail.maxBytes, avail.maxLines, suf)
+				clipped := fitTextLines(chunk.raw, capBytes, capLines, suf)
 				if clipped == "" {
-					clipped = clipBodyHard(chunk.raw, max(256, avail.maxBytes), max(6, avail.maxLines), suf)
+					clipped = clipBodyHard(chunk.raw, capBytes, capLines, suf)
+				}
+				if clipped == "" {
+					return false, omitHintKey("description", "wp show", displayKey)
 				}
 				d.bodyChunks[i] = clipped
-				if key != "" {
-					return true, "full description (wp show " + key + ")"
-				}
-				return true, "full description"
+				return true, omitHintKey("full description", "wp show", displayKey)
 			})
 		case chunkStage:
-			add(slot, 1, impStage, func(d *nextDoc, _ outputBudget) (bool, string) {
-				d.bodyChunks[i] = chunk.raw
-				return true, ""
-			})
-		case chunkComments:
-			// L1: newest comment(s) that fit.
-			add(slot, 1, impCommentsNewest, func(d *nextDoc, rem outputBudget) (bool, string) {
+			add(slot, 1, impStage, func(d *nextDoc, rem outputBudget) (bool, string) {
 				if !rem.limited() || rem.fits(chunk.raw) {
 					d.bodyChunks[i] = chunk.raw
 					return true, ""
 				}
-				trimmed, ok := trimCommentsChunk(chunk.raw, key, rem)
+				suf := "\n… (stage instructions truncated; wp show " + displayKey + " has all)\n"
+				if displayKey == "" {
+					suf = "\n… (stage instructions truncated)\n"
+				}
+				clipped := fitTextLines(chunk.raw, rem.maxBytes, rem.maxLines, suf)
+				if clipped == "" {
+					return false, omitHintKey("stage instructions", "wp show", displayKey)
+				}
+				d.bodyChunks[i] = clipped
+				return true, omitHintKey("full stage instructions", "wp show", displayKey)
+			})
+		case chunkComments:
+			// L1: newest 1-2 comments within a bounded cap so comments cannot
+			// starve imp 82..64 sections (batch, warnings, related keys, parent
+			// pointer, delegation, governing ADR titles).
+			add(slot, 1, impCommentsNewest, func(d *nextDoc, rem outputBudget) (bool, string) {
+				if !rem.limited() {
+					d.bodyChunks[i] = chunk.raw
+					return true, ""
+				}
+				l1Cap := rem.capWith(commentsL1MaxBytes, commentsL1MaxLines)
+				trimmed, full, ok := trimCommentsChunk(chunk.raw, displayKey, l1Cap, commentsL1MaxCount)
 				if !ok {
-					return false, omitHintKey("comments", "wp show", key)
+					return false, omitHintKey("comments", "wp show", displayKey)
 				}
 				d.bodyChunks[i] = trimmed
-				return true, omitHintKey("earlier comments", "wp show", key)
-			})
-			// L2: full comment thread.
-			add(slot, 2, impCommentsAll, func(d *nextDoc, rem outputBudget) (bool, string) {
-				if rem.limited() && !rem.fits(chunk.raw) {
-					return false, omitHintKey("earlier comments", "wp show", key)
+				if full {
+					return true, ""
 				}
-				d.bodyChunks[i] = chunk.raw
-				return true, ""
+				return true, omitHintKey("earlier comments", "wp show", displayKey)
+			})
+			// L2: upgrade to the full comment thread (or as many earlier
+			// comments as fit in whatever room remains at imp 62).
+			add(slot, 2, impCommentsAll, func(d *nextDoc, rem outputBudget) (bool, string) {
+				if d.bodyChunks[i] == chunk.raw {
+					return true, ""
+				}
+				if !rem.limited() || rem.fits(chunk.raw) {
+					d.bodyChunks[i] = chunk.raw
+					return true, ""
+				}
+				trimmed, full, ok := trimCommentsChunk(chunk.raw, displayKey, rem, 0)
+				if !ok || len(trimmed) <= len(d.bodyChunks[i]) {
+					return false, omitHintKey("earlier comments", "wp show", displayKey)
+				}
+				d.bodyChunks[i] = trimmed
+				if full {
+					return true, ""
+				}
+				return true, omitHintKey("earlier comments", "wp show", displayKey)
 			})
 		case chunkParent:
 			parentKey, pointer := compactParentChunk(chunk.raw)
@@ -455,7 +542,11 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 				})
 			}
 		case chunkSubtasks:
-			compact := compactKeyListChunk(chunk.raw, "Sub-tasks", "wp show "+key+" for titles")
+			showRef := displayKey
+			if showRef == "" {
+				showRef = "KEY"
+			}
+			compact := compactKeyListChunk(chunk.raw, "Sub-tasks", "wp show "+showRef+" for titles")
 			if compact != "" && compact != chunk.raw {
 				add(slot, 1, impSubtasksKeys, func(d *nextDoc, _ outputBudget) (bool, string) {
 					d.bodyChunks[i] = compact
@@ -463,7 +554,7 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 				})
 				add(slot, 2, impSubtasksFull, func(d *nextDoc, rem outputBudget) (bool, string) {
 					if rem.limited() && !rem.fits(chunk.raw) {
-						return false, omitHintKey("sub-task titles", "wp show", key)
+						return false, omitHintKey("sub-task titles", "wp show", displayKey)
 					}
 					d.bodyChunks[i] = chunk.raw
 					return true, ""
@@ -500,7 +591,11 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 				return true, ""
 			})
 		case chunkNearby:
-			compact := compactKeyListChunk(chunk.raw, "In progress nearby", "`wp graph "+key+"` for details")
+			graphRef := displayKey
+			if graphRef == "" {
+				graphRef = "KEY"
+			}
+			compact := compactKeyListChunk(chunk.raw, "In progress nearby", "`wp graph "+graphRef+"` for details")
 			if compact != "" && compact != chunk.raw {
 				add(slot, 1, impNearbyKeys, func(d *nextDoc, _ outputBudget) (bool, string) {
 					d.bodyChunks[i] = compact
@@ -508,7 +603,7 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 				})
 				add(slot, 2, impNearbyFull, func(d *nextDoc, rem outputBudget) (bool, string) {
 					if rem.limited() && !rem.fits(chunk.raw) {
-						return false, omitHintKey("nearby details", "wp graph", key)
+						return false, omitHintKey("nearby details", "wp graph", displayKey)
 					}
 					d.bodyChunks[i] = chunk.raw
 					return true, ""
@@ -617,8 +712,10 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 		})
 		add("gov_docs", 2, impGoverningSummary, func(d *nextDoc, rem outputBudget) (bool, string) {
 			lines, shown, trimmed := loader.governingDocs(rem, true)
-			// Never trade away a governing spec's title just to add summaries to fewer specs.
-			if len(lines) == 0 || len(lines) < len(d.govDocsLines) {
+			// Under a tool limit, never trade away a governing spec's title just
+			// to add summaries to fewer specs. In unlimited mode, always emit
+			// summaries to match classic governingSection output.
+			if len(lines) == 0 || (rem.limited() && len(lines) < len(d.govDocsLines)) {
 				if trimmed {
 					return false, omitHintKey("spec summaries", "wp brief", key)
 				}
@@ -650,7 +747,8 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 		})
 		add("code", 2, impCodeFull, func(d *nextDoc, rem outputBudget) (bool, string) {
 			text, trimmed := loader.codeFull(rem)
-			if text == "" {
+			// Never downgrade L1 by losing its Tests line or shrinking output.
+			if text == "" || (rem.limited() && ((strings.Contains(d.code, "\nTests:") && !strings.Contains(text, "\nTests:")) || len(text) <= len(d.code))) {
 				if trimmed {
 					return false, omitHintKey("full code brief", "wp brief", key)
 				}
@@ -681,7 +779,7 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 		})
 		add("prep", 2, impTaskPrepFull, func(d *nextDoc, rem outputBudget) (bool, string) {
 			text, shown, trimmed := loader.prep(rem, false)
-			if text == "" {
+			if text == "" || (rem.limited() && len(text) <= len(d.prep)) {
 				if trimmed {
 					return false, omitHintKey("full task prep", "wp prep show", key)
 				}
@@ -741,7 +839,18 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 	totalBudget := budgetFromLimit(limit)
 	allocBudget := totalBudget
 	if totalBudget.limited() {
-		allocBudget = totalBudget.sub(omissionReserveBytes, omissionReserveLines)
+		// Reserve room for the omission line only when the budget is large
+		// enough that subtracting the reserve will not underflow allocBudget.
+		resB, resL := 0, 0
+		if totalBudget.maxBytes > 400 {
+			resB = omissionReserveBytes
+		}
+		if totalBudget.maxLines > 10 {
+			resL = omissionReserveLines
+		}
+		if resB > 0 || resL > 0 {
+			allocBudget = totalBudget.sub(resB, resL)
+		}
 	}
 
 	chosenLevel := map[string]int{}
@@ -791,7 +900,7 @@ func (c *cli) compileAndPrintTask(raw []byte, key string, fetched func() error, 
 		if allocBudget.limited() && !allocBudget.fits(trial.render()) {
 			govDocShown, govGlossShown, prepShown = prevGovDocs, prevGovGloss, prevPrep
 			if hint == "" {
-				hint = fallbackHintForSlot(it.slot, key)
+				hint = fallbackHintForSlot(it.slot, displayKey)
 			}
 			recordHint(it.slot, hint)
 			continue
@@ -839,6 +948,29 @@ func omitHintKey(label, cmd, key string) string {
 }
 
 func fallbackHintForSlot(slot, key string) string {
+	if strings.HasPrefix(slot, "body:") {
+		parts := strings.SplitN(slot, ":", 3)
+		if len(parts) == 3 {
+			switch chunkKind(parts[2]) {
+			case chunkComments:
+				return omitHintKey("comments", "wp show", key)
+			case chunkParent:
+				return omitHintKey("parent", "wp show", key)
+			case chunkSubtasks:
+				return omitHintKey("sub-tasks", "wp show", key)
+			case chunkRelated:
+				return omitHintKey("related tasks", "wp show", key)
+			case chunkPagesDesign:
+				return omitHintKey("linked pages/design", "wp show", key)
+			case chunkNearby:
+				return omitHintKey("nearby work", "wp graph", key)
+			case chunkStage:
+				return omitHintKey("stage instructions", "wp show", key)
+			case chunkBatch:
+				return "batch tasks (wp ls)"
+			}
+		}
+	}
 	switch slot {
 	case "gov_docs":
 		return omitHintKey("governing specs", "wp brief", key)
@@ -946,6 +1078,9 @@ func formatOmittedNotice(omitted []string, rem outputBudget) string {
 }
 
 func clipBodyHard(s string, maxBytes, maxLines int, suffix string) string {
+	if maxBytes < 0 || maxLines < 0 {
+		return ""
+	}
 	if maxLines > 0 {
 		lines := strings.SplitAfter(s, "\n")
 		keep := max(1, maxLines-countTextLines(suffix))
@@ -997,6 +1132,12 @@ type bodyChunk struct {
 
 // parseTaskBody splits the server's agentTaskText (with closing already split
 // off) into lossless ordered chunks whose concatenation equals body verbatim.
+//
+// Well-structured tail sections (warnings, batch, nearby, design, pages,
+// related, sub-tasks) are peeled bottom-up with strict structural validation
+// before parsing description/comments/parent/stage, so prose inside a task
+// description or stage prompt (e.g. "Design: ..." or "Related:") is never
+// mistaken for a server-emitted section.
 func parseTaskBody(body string) []bodyChunk {
 	if body == "" {
 		return nil
@@ -1006,23 +1147,81 @@ func parseTaskBody(body string) []bodyChunk {
 		lines = lines[:len(lines)-1]
 	}
 
-	var chunks []bodyChunk
-	push := func(kind chunkKind, text string) {
+	// Step 1: Peel well-structured tail sections from the bottom in reverse
+	// emission order (matching internal/api/agent.go:agentTaskText + note + warning).
+	end := len(lines)
+	var tail []bodyChunk // collected bottom-up, reversed at the end
+	peelTail := func(kind chunkKind, from, to int) {
+		if from < to {
+			tail = append(tail, bodyChunk{kind: kind, raw: strings.Join(lines[from:to], "")})
+			end = from
+		}
+	}
+	withLeadNL := func(idx int) int {
+		if idx > 0 && lines[idx-1] == "\n" {
+			return idx - 1
+		}
+		return idx
+	}
+
+	// Trailing task-session warnings ("Note: ... claimed ... anyway...") and
+	// answered-requests lines ("N answered request(s): wp request ls --answered").
+	for end > 0 {
+		ln := lines[end-1]
+		if isWarningLine(ln) {
+			peelTail(chunkWarnings, withLeadNL(end-1), end)
+			continue
+		}
+		break
+	}
+
+	// "Also claimed for you:\n  KEY ..."
+	if from, ok := matchTailIndentedKeyBlock(lines[:end], "Also claimed for you:\n"); ok {
+		peelTail(chunkBatch, withLeadNL(from), end)
+	}
+
+	// "In progress nearby (another session may be changing the same code; `wp graph KEY` shows more):\n  KEY ..."
+	if from, ok := matchTailIndentedKeyBlock(lines[:end], "In progress nearby (another session may be changing the same code; `wp graph KEY` shows more):\n"); ok {
+		peelTail(chunkNearby, withLeadNL(from), end)
+	}
+
+	// "Design: #N ..." and "Pages: ..." lines (server emits Pages then Design).
+	for end > 0 {
+		ln := lines[end-1]
+		if isDesignLine(ln) || isPagesLine(ln) {
+			peelTail(chunkPagesDesign, end-1, end)
+			continue
+		}
+		break
+	}
+
+	// "Related:\n KEY \"...\" [...]\n`wp show KEY1 KEY2...` for more information.\n"
+	if from, ok := matchTailRelatedBlock(lines[:end]); ok {
+		peelTail(chunkRelated, withLeadNL(from), end)
+	}
+
+	// "Sub-tasks:\n  KEY ... [Status]\n"
+	if from, ok := matchTailSubtasksBlock(lines[:end]); ok {
+		peelTail(chunkSubtasks, withLeadNL(from), end)
+	}
+
+	slices.Reverse(tail)
+
+	// Step 2: Parse head + Goal lines from the top of lines[:end].
+	var head []bodyChunk
+	pushHead := func(kind chunkKind, text string) {
 		if text == "" {
 			return
 		}
-		if len(chunks) > 0 && chunks[len(chunks)-1].kind == kind {
-			chunks[len(chunks)-1].raw += text
+		if len(head) > 0 && head[len(head)-1].kind == kind {
+			head[len(head)-1].raw += text
 			return
 		}
-		chunks = append(chunks, bodyChunk{kind: kind, raw: text})
+		head = append(head, bodyChunk{kind: kind, raw: text})
 	}
 
 	i := 0
-	// Phase 1: Header metadata block (up to the first blank line or a known
-	// post-header section heading). Separate Goal: lines so goals carry their
-	// own importance rating while staying in original reading order.
-	for i < len(lines) {
+	for i < end {
 		ln := lines[i]
 		if ln == "\n" {
 			break
@@ -1031,162 +1230,224 @@ func parseTaskBody(body string) []bodyChunk {
 			var gb strings.Builder
 			gb.WriteString(ln)
 			i++
-			for i < len(lines) && strings.HasPrefix(lines[i], "  under goal ") {
+			for i < end && (strings.HasPrefix(lines[i], "  under goal ") || strings.HasPrefix(lines[i], "  (")) {
 				gb.WriteString(lines[i])
 				i++
 			}
-			push(chunkGoal, gb.String())
+			pushHead(chunkGoal, gb.String())
 			continue
 		}
-		if k, ok := postDescHeading(lines, i); ok {
-			_ = k
-			break
-		}
-		push(chunkHead, ln)
+		pushHead(chunkHead, ln)
 		i++
 	}
 
-	// Phase 2: Description and subsequent sections.
-	inDesc := true
-	for i < len(lines) {
-		// Detect start of a known post-description section (possibly preceded by
-		// a single blank separator line).
-		lead := ""
-		secIdx := i
-		if lines[i] == "\n" && i+1 < len(lines) {
-			if _, ok := postDescHeading(lines, i+1); ok {
-				lead = lines[i]
-				secIdx = i + 1
-			}
-		}
-		kind, ok := postDescHeading(lines, secIdx)
-		if !ok {
-			if inDesc {
-				push(chunkDesc, lines[i])
-			} else {
-				push(chunkWarnings, lines[i])
-			}
-			i++
-			continue
-		}
-		inDesc = false
-		i = secIdx
+	// Step 3: Parse the middle slice lines[i:end] (description -> comments ->
+	// parent -> stage) in strict monotonic order so prose inside description or
+	// parent cannot falsely trigger earlier/repeated headings.
+	mid := lines[i:end]
+	midChunks := parseMiddleBody(mid)
 
-		switch kind {
-		case chunkComments:
-			var sb strings.Builder
-			sb.WriteString(lead)
-			sb.WriteString(lines[i])
-			i++
-			for i < len(lines) && strings.HasPrefix(lines[i], "  ") {
-				sb.WriteString(lines[i])
-				i++
-			}
-			push(chunkComments, sb.String())
-
-		case chunkParent:
-			var sb strings.Builder
-			sb.WriteString(lead)
-			sb.WriteString(lines[i])
-			i++
-			for i < len(lines) {
-				if _, nextOK := postDescHeading(lines, i); nextOK {
-					break
-				}
-				if lines[i] == "\n" && i+1 < len(lines) {
-					if _, nextOK := postDescHeading(lines, i+1); nextOK {
-						break
-					}
-				}
-				sb.WriteString(lines[i])
-				i++
-			}
-			push(chunkParent, sb.String())
-
-		case chunkStage:
-			var sb strings.Builder
-			sb.WriteString(lead)
-			sb.WriteString(lines[i])
-			i++
-			for i < len(lines) {
-				if k2, nextOK := postDescHeading(lines, i); nextOK && k2 != chunkStage {
-					break
-				}
-				if lines[i] == "\n" && i+1 < len(lines) {
-					if k2, nextOK := postDescHeading(lines, i+1); nextOK && k2 != chunkStage {
-						break
-					}
-				}
-				sb.WriteString(lines[i])
-				i++
-			}
-			push(chunkStage, sb.String())
-
-		case chunkSubtasks, chunkNearby, chunkBatch:
-			var sb strings.Builder
-			sb.WriteString(lead)
-			sb.WriteString(lines[i])
-			i++
-			for i < len(lines) && strings.HasPrefix(lines[i], "  ") {
-				sb.WriteString(lines[i])
-				i++
-			}
-			push(kind, sb.String())
-
-		case chunkRelated:
-			var sb strings.Builder
-			sb.WriteString(lead)
-			sb.WriteString(lines[i])
-			i++
-			for i < len(lines) && (strings.HasPrefix(lines[i], " ") || strings.HasPrefix(lines[i], "`wp show ")) {
-				sb.WriteString(lines[i])
-				i++
-			}
-			push(chunkRelated, sb.String())
-
-		case chunkPagesDesign:
-			push(chunkPagesDesign, lead+lines[i])
-			i++
-
-		case chunkWarnings:
-			push(chunkWarnings, lead+lines[i])
-			i++
-		}
-	}
-
-	return chunks
+	out := make([]bodyChunk, 0, len(head)+len(midChunks)+len(tail))
+	out = append(out, head...)
+	out = append(out, midChunks...)
+	out = append(out, tail...)
+	return out
 }
 
-func postDescHeading(lines []string, idx int) (chunkKind, bool) {
-	if idx < 0 || idx >= len(lines) {
-		return "", false
+// parseMiddleBody splits description, comments, parent, and stage prompt in
+// strict monotonic server emission order (internal/api/agent.go:260-282).
+func parseMiddleBody(lines []string) []bodyChunk {
+	if len(lines) == 0 {
+		return nil
 	}
-	ln := lines[idx]
+	// Find exact Comments block (at most once: literal server header followed by "  [#").
+	commentsStart, commentsEnd := -1, -1
+	for idx := 0; idx < len(lines); idx++ {
+		if lines[idx] == "Comments, oldest first (they can change the task; read them):\n" &&
+			idx+1 < len(lines) && strings.HasPrefix(lines[idx+1], "  [#") {
+			commentsStart = idx
+			if idx > 0 && lines[idx-1] == "\n" {
+				commentsStart = idx - 1
+			}
+			j := idx + 1
+			for j < len(lines) && strings.HasPrefix(lines[j], "  ") {
+				j++
+			}
+			commentsEnd = j
+			break
+		}
+	}
+
+	// Search for StagePrompt / Step / Deliverable AFTER comments (or from the
+	// last valid stage heading if no comments) and Parent strictly between
+	// comments (or desc) and stage.
+	afterComments := 0
+	if commentsEnd >= 0 {
+		afterComments = commentsEnd
+	}
+
+	stageStart := -1
+	for idx := len(lines) - 1; idx >= afterComments; idx-- {
+		if isStageHeading(lines[idx]) && (idx == 0 || lines[idx-1] == "\n") {
+			stageStart = idx
+			if idx > afterComments && lines[idx-1] == "\n" {
+				stageStart = idx - 1
+			}
+			break
+		}
+	}
+
+	parentLimit := len(lines)
+	if stageStart >= 0 {
+		parentLimit = stageStart
+	}
+	parentStart := -1
+	for idx := parentLimit - 1; idx >= afterComments; idx-- {
+		if isParentHeading(lines[idx]) && (idx == 0 || lines[idx-1] == "\n") {
+			parentStart = idx
+			if idx > afterComments && lines[idx-1] == "\n" {
+				parentStart = idx - 1
+			}
+			break
+		}
+	}
+
+	var out []bodyChunk
+	emit := func(kind chunkKind, from, to int) {
+		if from < to {
+			out = append(out, bodyChunk{kind: kind, raw: strings.Join(lines[from:to], "")})
+		}
+	}
+
+	pos := 0
+	if commentsStart >= 0 {
+		emit(chunkDesc, pos, commentsStart)
+		emit(chunkComments, commentsStart, commentsEnd)
+		pos = commentsEnd
+	}
+	if parentStart >= pos {
+		emit(chunkDesc, pos, parentStart)
+		endParent := parentLimit
+		emit(chunkParent, parentStart, endParent)
+		pos = endParent
+	}
+	if stageStart >= pos {
+		emit(chunkDesc, pos, stageStart)
+		emit(chunkStage, stageStart, len(lines))
+		pos = len(lines)
+	}
+	emit(chunkDesc, pos, len(lines))
+	return out
+}
+
+func isWarningLine(ln string) bool {
+	if strings.Contains(ln, " answered request") && strings.Contains(ln, "wp request ls --answered") {
+		return true
+	}
+	if strings.HasPrefix(ln, "Note: ") && (strings.Contains(ln, "claimed here anyway") || strings.Contains(ln, "is claimed anyway.)")) {
+		return true
+	}
+	return false
+}
+
+func isDesignLine(ln string) bool {
+	rest, ok := strings.CutPrefix(ln, "Design: #")
+	if !ok || len(rest) == 0 || rest[0] < '0' || rest[0] > '9' {
+		return false
+	}
+	return strings.Contains(rest, " [") && strings.Contains(rest, "]")
+}
+
+func isPagesLine(ln string) bool {
+	rest, ok := strings.CutPrefix(ln, "Pages: ")
+	if !ok {
+		return false
+	}
+	f := strings.Fields(rest)
+	return len(f) >= 2 && (strings.HasPrefix(f[0], "#") || pageCodeRE.MatchString(f[0]))
+}
+
+func isParentHeading(ln string) bool {
+	rest, ok := strings.CutPrefix(ln, "Part of ")
+	if !ok || !strings.HasSuffix(ln, "\":\n") {
+		return false
+	}
+	k := leadingKey(rest)
+	return k != "" && strings.HasPrefix(rest, k+" \"")
+}
+
+func isStageHeading(ln string) bool {
 	switch {
-	case ln == "Comments, oldest first (they can change the task; read them):\n":
-		return chunkComments, true
-	case strings.HasPrefix(ln, "Part of ") && strings.HasSuffix(strings.TrimRight(ln, "\n"), ":") && leadingKey(strings.TrimPrefix(ln, "Part of ")) != "":
-		return chunkParent, true
 	case strings.HasPrefix(ln, "## Deliverable: "),
 		strings.HasPrefix(ln, "## Stage "),
 		strings.HasPrefix(ln, "## Stage:"),
-		strings.HasPrefix(ln, "Deliverable: "),
-		strings.HasPrefix(ln, "Step ") && strings.Contains(ln, " of "):
-		return chunkStage, true
-	case ln == "Sub-tasks:\n":
-		return chunkSubtasks, true
-	case ln == "Related:\n":
-		return chunkRelated, true
-	case strings.HasPrefix(ln, "Pages: "), strings.HasPrefix(ln, "Design: "):
-		return chunkPagesDesign, true
-	case strings.HasPrefix(ln, "In progress nearby ("):
-		return chunkNearby, true
-	case ln == "Also claimed for you:\n":
-		return chunkBatch, true
-	case strings.Contains(ln, " answered request") && strings.Contains(ln, "wp request ls --answered"):
-		return chunkWarnings, true
+		strings.HasPrefix(ln, "Deliverable: "):
+		return true
+	case strings.HasPrefix(ln, "Step "):
+		// Matches "Step N/M of <workflow>: <step>\n".
+		rest := strings.TrimPrefix(ln, "Step ")
+		slash := strings.IndexByte(rest, '/')
+		if slash <= 0 {
+			return false
+		}
+		if _, err := strconv.Atoi(rest[:slash]); err != nil {
+			return false
+		}
+		return strings.Contains(rest[slash+1:], " of ")
 	}
-	return "", false
+	return false
+}
+
+func matchTailIndentedKeyBlock(lines []string, header string) (int, bool) {
+	if len(lines) < 2 {
+		return 0, false
+	}
+	i := len(lines) - 1
+	count := 0
+	for i >= 0 && strings.HasPrefix(lines[i], "  ") && leadingKey(strings.TrimSpace(lines[i])) != "" {
+		count++
+		i--
+	}
+	if count > 0 && i >= 0 && lines[i] == header {
+		return i, true
+	}
+	return 0, false
+}
+
+func matchTailSubtasksBlock(lines []string) (int, bool) {
+	if len(lines) < 2 {
+		return 0, false
+	}
+	i := len(lines) - 1
+	count := 0
+	for i >= 0 && strings.HasPrefix(lines[i], "  ") && leadingKey(strings.TrimSpace(lines[i])) != "" && strings.HasSuffix(strings.TrimRight(lines[i], "\n"), "]") {
+		count++
+		i--
+	}
+	if count > 0 && i >= 0 && lines[i] == "Sub-tasks:\n" {
+		return i, true
+	}
+	return 0, false
+}
+
+func matchTailRelatedBlock(lines []string) (int, bool) {
+	if len(lines) < 3 {
+		return 0, false
+	}
+	i := len(lines) - 1
+	if lines[i] != "`wp show KEY1 KEY2...` for more information.\n" {
+		return 0, false
+	}
+	i--
+	count := 0
+	for i >= 0 && strings.HasPrefix(lines[i], " ") && leadingKey(strings.TrimSpace(lines[i])) != "" {
+		count++
+		i--
+	}
+	if count > 0 && i >= 0 && lines[i] == "Related:\n" {
+		return i, true
+	}
+	return 0, false
 }
 
 func compactParentChunk(raw string) (parentKey, compact string) {
@@ -1248,7 +1509,23 @@ func compactKeyListChunk(raw, heading, hint string) string {
 	return compact
 }
 
-func trimCommentsChunk(raw, key string, budget outputBudget) (string, bool) {
+// commentEntryCount returns how many real comments an entry represents: 1 for a
+// normal "[#ID ...]" comment, or N for a server elision line "  … N more between".
+func commentEntryCount(entry string) int {
+	if rest, ok := strings.CutPrefix(entry, "  … "); ok {
+		if sp := strings.IndexByte(rest, ' '); sp > 0 {
+			if n, err := strconv.Atoi(rest[:sp]); err == nil && n > 0 {
+				return n
+			}
+		}
+		return 0
+	}
+	return 1
+}
+
+// trimCommentsChunk keeps the newest comments that fit within budget (and at
+// most maxKeep comments when maxKeep > 0). Returns (text, isFull, ok).
+func trimCommentsChunk(raw, key string, budget outputBudget, maxKeep int) (text string, isFull, ok bool) {
 	lead := ""
 	rest := raw
 	if strings.HasPrefix(rest, "\n") {
@@ -1257,7 +1534,7 @@ func trimCommentsChunk(raw, key string, budget outputBudget) (string, bool) {
 	}
 	headEnd := strings.IndexByte(rest, '\n')
 	if headEnd < 0 {
-		return "", false
+		return "", false, false
 	}
 	header := lead + rest[:headEnd+1]
 	body := rest[headEnd+1:]
@@ -1280,7 +1557,7 @@ func trimCommentsChunk(raw, key string, budget outputBudget) (string, bool) {
 		entries = append(entries, cur.String())
 	}
 	if len(entries) == 0 {
-		return "", false
+		return "", false, false
 	}
 
 	avail := budget.subText(header)
@@ -1289,31 +1566,57 @@ func trimCommentsChunk(raw, key string, budget outputBudget) (string, bool) {
 		showHint = "wp show"
 	}
 
-	// Keep as many of the newest comments as fit in avail.
-	for skip := 1; skip <= len(entries); skip++ {
-		note := fmt.Sprintf("  … %d earlier comment%s omitted to fit tool output (%s has every comment)\n", skip, plural(skip), showHint)
+	// Determine the minimum number of leading entries to skip for maxKeep.
+	startSkip := 0
+	if maxKeep > 0 && len(entries) > maxKeep {
+		startSkip = len(entries) - maxKeep
+	}
+	// If everything fits and maxKeep doesn't drop anything, return verbatim.
+	if startSkip == 0 && avail.fits(body) {
+		return raw, true, true
+	}
+
+	omittedCount := func(skip int) int {
+		n := 0
+		for _, e := range entries[:skip] {
+			n += commentEntryCount(e)
+		}
+		return n
+	}
+
+	// Keep as many of the newest comments as fit (always keeping at least 1
+	// comment here; if even the newest comment alone does not fit whole, fall
+	// through to newest-comment clipping below).
+	for skip := max(1, startSkip); skip < len(entries); skip++ {
+		nSkip := omittedCount(skip)
+		note := fmt.Sprintf("  … %d earlier comment%s omitted to fit tool output (%s has every comment)\n", nSkip, plural(nSkip), showHint)
 		cand := note + strings.Join(entries[skip:], "")
 		if avail.fits(cand) {
-			return header + cand, true
+			return header + cand, false, true
 		}
 	}
 
-	// Try clipping the single newest comment if room permits.
+	// Even the single newest comment exceeded avail: clip it cleanly on
+	// line/word boundaries so the latest comment is still visible.
 	skip := len(entries) - 1
 	note := ""
 	if skip > 0 {
-		note = fmt.Sprintf("  … %d earlier comment%s omitted to fit tool output (%s has every comment)\n", skip, plural(skip), showHint)
+		nSkip := omittedCount(skip)
+		note = fmt.Sprintf("  … %d earlier comment%s omitted to fit tool output (%s has every comment)\n", nSkip, plural(nSkip), showHint)
 	}
 	remForLast := avail.subText(note)
 	if remForLast.hasAtLeast(100, 3) {
 		lastClipped := fitTextLines(entries[len(entries)-1], remForLast.maxBytes, remForLast.maxLines, "    … (cut; "+showHint+" has all comments)\n")
 		if lastClipped != "" && avail.fits(note+lastClipped) {
-			return header + note + lastClipped, true
+			return header + note + lastClipped, false, true
 		}
 	}
-	allOmitted := fmt.Sprintf("  … %d comment%s omitted to fit tool output (%s has every comment)\n", len(entries), plural(len(entries)), showHint)
+
+	// Last resort: collapse entire comments block to a single pointer line.
+	total := omittedCount(len(entries))
+	allOmitted := fmt.Sprintf("  … %d comment%s omitted to fit tool output (%s has every comment)\n", total, plural(total), showHint)
 	if avail.fits(allOmitted) {
-		return header + allOmitted, true
+		return header + allOmitted, false, true
 	}
-	return "", false
+	return "", false, false
 }

@@ -65,7 +65,7 @@ func TestNextAdaptsOutputToToolLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 1; i <= 3; i++ {
-		body := fmt.Sprintf("COMMENT_%d_MARKER: %s", i, strings.Repeat("Clarification on merge gate behavior and edge cases. ", 25))
+		body := fmt.Sprintf("COMMENT_%d_MARKER: %s", i, strings.Repeat("Clarification on merge gate behavior and edge cases. ", 33))
 		if _, err := s.svc.AddComment(ctx, s.me, issue.Key, body); err != nil {
 			t.Fatal(err)
 		}
@@ -120,7 +120,7 @@ func TestNextAdaptsOutputToToolLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 1; i <= 3; i++ {
-		body := fmt.Sprintf("COMMENT_%d_MARKER: %s", i, strings.Repeat("Clarification on merge gate behavior and edge cases. ", 25))
+		body := fmt.Sprintf("COMMENT_%d_MARKER: %s", i, strings.Repeat("Clarification on merge gate behavior and edge cases. ", 33))
 		if _, err := s.svc.AddComment(ctx, s.me, issue2.Key, body); err != nil {
 			t.Fatal(err)
 		}
@@ -499,5 +499,169 @@ func TestNextRatedCascadeFidelityAndPriority(t *testing.T) {
 		if strings.Contains(tightOut, drop) {
 			t.Errorf("tight output kept lower-priority %q instead of degrading/shedding it:\n%s", drop, tightOut)
 		}
+	}
+}
+
+// TestNextAdversarialReviewRegressions covers the defects found in WP-2553's
+// adversarial review: negative/exhausted fitTextLines caps, comments L1 not
+// starving imp 82..64 sections, newest-comment clipping, prose lines inside
+// descriptions and TaskSessionWarning preservation, unlimited mode governing
+// summaries with >8 linked ADRs, tiny-budget underflow, and --peek hints.
+func TestNextAdversarialReviewRegressions(t *testing.T) {
+	// 1. fitTextLines must never treat negative (exhausted) axes as unlimited.
+	if got := fitTextLines("hello world\n", -1, 0, "..."); got != "" {
+		t.Errorf("fitTextLines(-1, 0) = %q, want empty", got)
+	}
+	if got := fitTextLines("hello world\n", 0, -1, "..."); got != "" {
+		t.Errorf("fitTextLines(0, -1) = %q, want empty", got)
+	}
+
+	// 2. trimCommentsChunk clips a single huge newest comment instead of
+	// dropping all comments when it exceeds avail.
+	hugeRaw := "\nComments, oldest first (they can change the task; read them):\n" +
+		"  [#1 2026-12-17 10:00 @robin] OLD_COMMENT_BODY\n" +
+		"  [#2 2026-12-17 11:00 @robin] NEWEST_COMMENT_START " + strings.Repeat("details about fix ", 80) + "\n"
+	gotC, isFull, ok := trimCommentsChunk(hugeRaw, "WP-9", outputBudget{maxBytes: 420, maxLines: 20}, 2)
+	if !ok || isFull {
+		t.Fatalf("trimCommentsChunk huge newest: ok=%v isFull=%v out=%q", ok, isFull, gotC)
+	}
+	if !strings.Contains(gotC, "NEWEST_COMMENT_START") || !strings.Contains(gotC, "1 earlier comment omitted") {
+		t.Errorf("trimCommentsChunk dropped newest comment instead of clipping it:\n%s", gotC)
+	}
+	if len(gotC) > 420 {
+		t.Errorf("trimCommentsChunk exceeded 420 bytes: %d", len(gotC))
+	}
+
+	// 3. parseTaskBody preserves prose lines matching "Design:", "Related:",
+	// "Part of ..." inside descriptions, and peels TaskSessionWarning cleanly
+	// so parent L1 collapse cannot erase it.
+	sampleBody := "WP-5 \"Fix drawer\" by robin\n" +
+		"Written 0m ago.\n" +
+		"\n" +
+		"Design: use a collapsible drawer.\n" +
+		"Related:\n" +
+		"See prose below.\n" +
+		"Part of WP-10 notes:\n" +
+		"ACCEPTANCE_CRITERIA_STAY_IN_DESC\n" +
+		"\n" +
+		"Part of WP-1 \"Parent Epic\":\n" +
+		strings.Repeat("Parent epic background.\n", 10) +
+		"\n" +
+		"Note: this session was started for WP-99, and WP-5 isn't part of that work (claimed here anyway; wp start WP-5 --bg gives it its own session).\n"
+	chunks := parseTaskBody(sampleBody)
+	var rejoined strings.Builder
+	var descText, parentText, warnText string
+	for _, ch := range chunks {
+		rejoined.WriteString(ch.raw)
+		switch ch.kind {
+		case chunkDesc:
+			descText += ch.raw
+		case chunkParent:
+			parentText += ch.raw
+		case chunkWarnings:
+			warnText += ch.raw
+		}
+	}
+	if rejoined.String() != sampleBody {
+		t.Fatalf("parseTaskBody not lossless")
+	}
+	if !strings.Contains(descText, "Design: use a collapsible drawer.") || !strings.Contains(descText, "ACCEPTANCE_CRITERIA_STAY_IN_DESC") {
+		t.Errorf("prose inside description was split out of chunkDesc:\n%q", descText)
+	}
+	if strings.Contains(parentText, "this session was started for WP-99") {
+		t.Errorf("TaskSessionWarning was swallowed by chunkParent:\n%q", parentText)
+	}
+	if !strings.Contains(warnText, "this session was started for WP-99") {
+		t.Errorf("TaskSessionWarning missing from chunkWarnings:\n%q", warnText)
+	}
+
+	// 4. End-to-end: tiny budget (BASH_MAX_OUTPUT_LENGTH=350 -> 150B < 180 reserve)
+	// never produces empty output; comments L1 never starves Related/ADR;
+	// unlimited mode with 10 linked ADRs preserves summaries; --peek hints include key.
+	s := newSessionEnv(t)
+	s.asAgent()
+	ctx := context.Background()
+	t.Setenv("WP_NO_BRIEF", "")
+	t.Setenv("WP_NO_GIT", "1")
+	t.Setenv("WP_TASK", "")
+	t.Setenv(noWorktreeEnv, "1")
+
+	rel, err := s.svc.CreateIssue(ctx, s.me, core.IssueInput{Project: s.project.Key, Title: "Related issue with long title for testing codes-only fallback"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	issue, err := s.svc.CreateIssue(ctx, s.me, core.IssueInput{
+		Project:     s.project.Key,
+		Title:       "Comments and ten governing ADRs",
+		Description: "CORE_DESC_MARKER: Keep this visible even under extreme limits.\n\n" + strings.Repeat("Spec detail. ", 25),
+		Agent:       "anthropic/claude-code",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.svc.AddRelation(ctx, s.me, issue.Key, "relates", rel.Key); err != nil {
+		t.Fatal(err)
+	}
+	for n := 1; n <= 10; n++ {
+		code := fmt.Sprintf("ADR%d", 100+n)
+		if _, err := s.svc.CreateDesign(ctx, s.me, core.DesignInput{
+			Title:   ptr(fmt.Sprintf("Decision %d title", n)),
+			Kind:    ptr("decision"),
+			Body:    ptr(fmt.Sprintf("SUMMARY_MARKER_%d: Required rule for decision %d.", n, n)),
+			Project: &s.project.Key,
+			Code:    ptr(code),
+			Links:   []string{issue.Key},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i <= 5; i++ {
+		body := fmt.Sprintf("LONG_COMMENT_%d: %s", i, strings.Repeat("Historical discussion text. ", 35))
+		if _, err := s.svc.AddComment(ctx, s.me, issue.Key, body); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 4a. Unlimited mode preserves ADR summaries even when 10 ADRs are linked.
+	t.Setenv("CLAUDECODE", "")
+	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "")
+	humanOut := s.wp("next", issue.Key)
+	if !strings.Contains(humanOut, "SUMMARY_MARKER_1:") {
+		t.Errorf("unlimited human output dropped governing ADR summaries with 10 linked ADRs:\n%s", humanOut)
+	}
+
+	// 4b. Comments L1 does not starve Related keys / ADR titles under Antigravity.
+	t.Setenv("ANTIGRAVITY_AGENT", "1")
+	agOut := s.wp("next", issue.Key)
+	if len(agOut) > 8800 {
+		t.Errorf("antigravity output %d > 8800", len(agOut))
+	}
+	for _, want := range []string{"CORE_DESC_MARKER", "LONG_COMMENT_5", rel.Key, "Decision 1 title", taskClosing} {
+		if !strings.Contains(agOut, want) {
+			t.Errorf("antigravity output starved %q:\n%s", want, agOut)
+		}
+	}
+
+	// 4c. Ultra-tiny budget (BASH_MAX_OUTPUT_LENGTH=350 -> MaxBytes=150 < 180)
+	// still prints non-empty output within limit.
+	t.Setenv("ANTIGRAVITY_AGENT", "")
+	t.Setenv("CLAUDECODE", "1")
+	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "350")
+	tinyOut := s.wp("next", issue.Key)
+	if strings.TrimSpace(tinyOut) == "" {
+		t.Fatalf("ultra-tiny budget produced empty stdout")
+	}
+	if len(tinyOut) > 150 {
+		t.Errorf("ultra-tiny output %d > 150:\n%s", len(tinyOut), tinyOut)
+	}
+	if !strings.Contains(tinyOut, issue.Key) {
+		t.Errorf("ultra-tiny output lacks task key %s:\n%s", issue.Key, tinyOut)
+	}
+
+	// 4d. --peek under a tight budget never prints malformed "wp show  for titles".
+	t.Setenv("BASH_MAX_OUTPUT_LENGTH", "2400")
+	peekOut := s.wp("next", "--peek", "-p", s.project.Key)
+	if strings.Contains(peekOut, "wp show  for") || strings.Contains(peekOut, "`wp graph `") {
+		t.Errorf("--peek emitted malformed empty-key hint:\n%s", peekOut)
 	}
 }
