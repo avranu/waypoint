@@ -31,6 +31,16 @@ var (
 	babysitRoundsWithdrawn = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "waypoint_babysit_rounds_withdrawn_total", Help: "Queued babysitting rounds withdrawn because the pull request was pushed to before a runner took them.",
 	})
+	// Live-session deferral telemetry for PR babysitting (WP-2458).
+	babysitLiveSessionDeferrals = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "waypoint_babysit_live_session_deferrals_total", Help: "Babysit deferrals to an active live agent session by phase.",
+	}, []string{"phase"})
+	babysitLiveSessionWithdrawals = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "waypoint_babysit_live_session_withdrawals_total", Help: "Queued babysitting rounds withdrawn because a live agent session is active on the pull request.",
+	})
+	babysitLiveSessionCapReleases = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "waypoint_babysit_live_session_cap_releases_total", Help: "Babysit live-session deferrals released after reaching the per-head cap.",
+	})
 	aiRequests = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "waypoint_ai_requests_total", Help: "AI model requests by task and result.",
 	}, []string{"task", "result"})

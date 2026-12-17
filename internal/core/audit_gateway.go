@@ -1033,7 +1033,7 @@ func (s *Service) StartGatewayTask(ctx context.Context, actor *Actor, jobID int6
 	}
 	s.gwHealth.noteCreateAdmitted(s.now())
 	if !gatewayTaskIDRE.MatchString(t.ID) {
-		return refused("server", "the gateway answered without a task id")
+		return refused(gatewayServerError, "the gateway answered without a task id")
 	}
 	reportFB := 1
 	if j.in.GatewayNoFeedback {
@@ -1212,7 +1212,7 @@ func (s *Service) gatewayView(ctx context.Context, j *gatewayJob, t *gatewayTask
 		}
 	case GatewayTaskFailed, GatewayTaskCancelled:
 		if v.ErrorKind == "" {
-			v.ErrorKind = cmp(map[string]string{GatewayTaskCancelled: "cancelled"}[v.Status], "server")
+			v.ErrorKind = cmp(map[string]string{GatewayTaskCancelled: "cancelled"}[v.Status], gatewayServerError)
 		}
 		if v.Status == GatewayTaskFailed && v.ErrorKind == "cancelled" {
 			v.ErrorKind = "interrupted"
@@ -1288,6 +1288,11 @@ func gatewayRefusedView(err error) *GatewayTaskView {
 // gateway is backed up, which is busy, so a chain with no local fallback
 // left is tried again later rather than failed.
 const gatewayQueuedTooLong = "queued_too_long"
+
+// gatewayServerError is the gateway_error of a task that failed at the
+// gateway's providers (an upstream 5xx, every model cooling down). Its
+// outcome is model, as the chain's next model may do, but it is an outage.
+const gatewayServerError = "server"
 
 // GatewayQueueMax is the queue timeout enforced on every gateway audit job
 // (both server-sent and runner default) so no task sits queued at the gateway

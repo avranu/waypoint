@@ -456,7 +456,7 @@ func TestPR2AdversarialReviewRegressions(t *testing.T) {
 		if len(prof.TestFiles) != 0 {
 			t.Fatalf("deleted test file must NOT count as changed test coverage, got TestFiles=%v", prof.TestFiles)
 		}
-		hygiene := scanDiffHygiene(deletedTestDiff)
+		hygiene := scanDiffHygiene(deletedTestDiff, nil)
 		if len(hygiene) == 0 || hygiene[0].Rule != "deleted_assertion" {
 			t.Fatalf("expected deleted_assertion on deleted test file, got %+v", hygiene)
 		}
@@ -483,7 +483,7 @@ func TestPR2AdversarialReviewRegressions(t *testing.T) {
 			"@@ -30,0 +30,1 @@",
 			"+  t.Fatalf(\"new place\")",
 		}, "\n") + "\n"
-		hyg2 := scanDiffHygiene(hygDiff)
+		hyg2 := scanDiffHygiene(hygDiff, nil)
 		if len(hyg2) != 2 {
 			t.Fatalf("expected exactly 2 skipped_test findings (pytest + rust) and 0 moved-assertion false positives, got %+v", hyg2)
 		}

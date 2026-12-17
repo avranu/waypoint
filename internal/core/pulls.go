@@ -1594,11 +1594,6 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		sr = &syncResult{}
 	}
 	s.gateThreads(ctx, r.ProjectID, sr.threads)
-	var verified verifyOutcome
-	if len(chain) > 0 && len(sr.findings) > 0 {
-		verified = s.verifyFindings(ctx, r, f, cl, fp, sr, chain)
-		res.log = append(res.log, verified.log...)
-	}
 	if !opts.Force {
 		posts, err := cl.ReviewBodies(ctx, f, pr.Repo, pr.Number)
 		if err != nil {
@@ -1614,6 +1609,11 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	if len(chain) == 0 {
 		return res, &errSkip{"no model is set up to review: choose one under Admin → AI → Review pull requests"}
+	}
+	var verified verifyOutcome
+	if len(sr.findings) > 0 {
+		verified = s.verifyFindings(ctx, r, f, cl, fp, sr, chain)
+		res.log = append(res.log, verified.log...)
 	}
 
 	eyes, _ := cl.React(ctx, bf, pr.Repo, pr.Number, "", "eyes")
@@ -1677,6 +1677,10 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	history := s.codeRiskNotes(ctx, f.ID, pr.Repo, paths)
 	intent := s.reviewIntent(ctx, pr.ID)
 	churnStatus := s.prChurnStatus(ctx, pr)
+	var ruleFound []Finding
+	if s.hygieneEnabledForPR(ctx, r.ProjectID, pr.Repo) {
+		ruleFound = hygieneFindings(files)
+	}
 	chunks, dropped := chunkDiff(files)
 	o.dropped = dropped
 	vchain := opts.Verifier
@@ -1771,6 +1775,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			}
 		}
 		o.cut = o.cut || ch.cut
+		ch.hits = hitsIn(ruleFound, ch.files)
 		conversation := reviewConversationFor(earlier, sr.threads, ch.files)
 		churnText := ""
 		if churnStatus != nil && churnStatus.Report.Tripped {
@@ -1862,7 +1867,10 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		return res, errAllModelsFailed
 	}
 	o.minSev, _ = parseSeverity(opts.MinSeverity)
-	found, below := atLeast(normalizeFindings(mergeReviewers(byReviewer), 0), o.minSev)
+	// The rules' findings join the reviewers' as they are: neither is dropped or
+	// changed for the other (review_hygiene.go).
+	raised := append(mergeReviewers(byReviewer), ruleFound...)
+	found, below := atLeast(normalizeFindings(raised, 0), o.minSev)
 	o.guardCut += max(0, len(found)-findingsGuard)
 	found = normalizeFindings(found, findingsGuard)
 	if o.guardCut > 0 {

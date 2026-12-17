@@ -21,6 +21,10 @@ func (e *loopEnv) prBodyRows() (n int, inputs string) {
 // same ship opens directly: the body and the inputs a model rewords it from.
 func TestServerOpenedPRKeepsBodyInputs(t *testing.T) {
 	direct := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	// Shadow keeps the rendered body for the model; the default (template) keeps none.
+	if err := direct.s.SetPRBodyMode(direct.ctx, direct.admin, PRBodyShadow); err != nil {
+		t.Fatal(err)
+	}
 	if res, err := direct.ship(direct.task.Key, ShipSkip, bodyShip, func(in *OpenPRInput) { in.Reason = "tiny" }); err != nil || res.Pull == nil {
 		t.Fatalf("direct ship = %+v, %v", res, err)
 	}
@@ -30,6 +34,9 @@ func TestServerOpenedPRKeepsBodyInputs(t *testing.T) {
 	dn, din := direct.prBodyRows()
 
 	held := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	if err := held.s.SetPRBodyMode(held.ctx, held.admin, PRBodyShadow); err != nil {
+		t.Fatal(err)
+	}
 	if res, err := held.ship(held.task.Key, ShipAuto, bodyShip); err != nil || res.Held == "" {
 		t.Fatalf("held ship = %+v, %v", res, err)
 	}

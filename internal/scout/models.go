@@ -3,6 +3,8 @@ package scout
 import (
 	"fmt"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/opencode"
 )
 
 // DefaultConcurrencyCaps bounds parallel worker executions per CLI provider.
@@ -25,9 +27,24 @@ func ProviderConcurrency(cli string, override int) int {
 	return 4
 }
 
+const (
+	// DirectOpenCodeZenPrefix identifies OpenCode's built-in Zen provider.
+	// Direct Zen calls are rejected in wp scout because they hit Zen's free
+	// usage limit and share the house egress IP; route through OpenLLMs instead.
+	DirectOpenCodeZenPrefix = "opencode/"
+
+	// OpenLLMsProviderPrefix identifies models routed through the OpenLLMs
+	// gateway provider configured for OpenCode via OPENCODE_CONFIG_CONTENT.
+	OpenLLMsProviderPrefix = "openllms/"
+
+	// DefaultOpenLLMsDeepSeekModel is the OpenLLMs-routed DeepSeek model used
+	// by the `deepseek` scout alias.
+	DefaultOpenLLMsDeepSeekModel = OpenLLMsProviderPrefix + "orcarouter/deepseek/deepseek-v4.1-flash-free"
+)
+
 var modelAliases = map[string]ModelSpec{
 	"haiku":    {CLI: "claude", Model: "haiku"},
-	"deepseek": {CLI: "opencode", Model: "opencode/deepseek-v4.1-flash-free"},
+	"deepseek": {CLI: "opencode", Model: DefaultOpenLLMsDeepSeekModel},
 	"hydrogen": {CLI: "antigravity", Model: "gemini-4-hydrogen"},
 	"flash":    {CLI: "antigravity", Model: "gemini-4-hydrogen"},
 }
@@ -35,13 +52,42 @@ var modelAliases = map[string]ModelSpec{
 var knownCLIs = map[string]string{
 	"claude":      "claude",
 	"opencode":    "opencode",
+	"openllms":    "openllms",
 	"antigravity": "antigravity",
 	"agy":         "antigravity",
 	"codex":       "codex",
 }
 
+// IsDirectOpenCodeZen reports whether spec invokes OpenCode's built-in Zen
+// provider directly ("opencode/*", or a bare model name) instead of routing
+// through OpenLLMs.
+func IsDirectOpenCodeZen(spec ModelSpec) bool {
+	return strings.EqualFold(strings.TrimSpace(spec.CLI), "opencode") && opencode.DirectZen(spec.Model)
+}
+
+// OpenLLMsModelID returns the upstream OpenLLMs model ID when spec routes
+// through OpenCode's OpenLLMs provider ("openllms/<model>").
+func OpenLLMsModelID(spec ModelSpec) (string, bool) {
+	if !strings.EqualFold(strings.TrimSpace(spec.CLI), "opencode") {
+		return "", false
+	}
+	trimmed := strings.TrimSpace(spec.Model)
+	if len(trimmed) <= len(OpenLLMsProviderPrefix) || !strings.EqualFold(trimmed[:len(OpenLLMsProviderPrefix)], OpenLLMsProviderPrefix) {
+		return "", false
+	}
+	id := strings.TrimSpace(trimmed[len(OpenLLMsProviderPrefix):])
+	if id == "" {
+		return "", false
+	}
+	return id, true
+}
+
+func directOpenCodeZenError(raw string) error {
+	return fmt.Errorf("model %q is rejected: direct OpenCode Zen (%q) models are not allowed because calling Zen directly hits free usage limits and shares the house IP; route through OpenLLMs instead (e.g. deepseek, openllms/free, or openllms/<model>)", raw, DirectOpenCodeZenPrefix+"*")
+}
+
 // ParseModelSpec parses a "[cli/]model" string or alias and enforces the
-// cheap-model guardrail.
+// cheap-model guardrail and direct OpenCode Zen ban.
 func ParseModelSpec(raw string) (ModelSpec, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -66,26 +112,53 @@ func ParseModelSpec(raw string) (ModelSpec, error) {
 		}
 		cli, ok := knownCLIs[prefix]
 		if !ok {
-			return ModelSpec{}, fmt.Errorf("unknown scout CLI %q in model spec %q (supported: claude, opencode, antigravity, codex)", prefix, trimmed)
+			return ModelSpec{}, fmt.Errorf("unknown scout CLI %q in model spec %q (supported: claude, opencode, openllms, antigravity, codex)", prefix, trimmed)
 		}
-		if cli == "opencode" && !strings.Contains(rest, "/") {
-			// OpenCode model IDs include their provider prefix (e.g. "opencode/deepseek-v4.1-flash-free").
+		switch cli {
+		case "openllms":
 			if a, ok := modelAliases[strings.ToLower(rest)]; ok && a.CLI == "opencode" {
 				spec.CLI = a.CLI
 				spec.Model = a.Model
 			} else {
-				// "opencode/<model>" names OpenCode's own provider, whose
-				// model IDs keep that prefix; lower-case it so the
-				// spelling of the CLI prefix does not change the ID.
 				spec.CLI = "opencode"
-				spec.Model = "opencode/" + rest
+				spec.Model = OpenLLMsProviderPrefix + rest
 			}
-		} else if a, ok := modelAliases[strings.ToLower(rest)]; ok && a.CLI == cli {
-			spec.CLI = a.CLI
-			spec.Model = a.Model
-		} else {
-			spec.CLI = cli
-			spec.Model = rest
+		case "opencode":
+			if !strings.Contains(rest, "/") {
+				if a, ok := modelAliases[strings.ToLower(rest)]; ok && a.CLI == "opencode" {
+					spec.CLI = a.CLI
+					spec.Model = a.Model
+				} else {
+					return ModelSpec{}, directOpenCodeZenError(trimmed)
+				}
+			} else if strings.HasPrefix(strings.ToLower(rest), DirectOpenCodeZenPrefix) {
+				return ModelSpec{}, directOpenCodeZenError(trimmed)
+			} else if len(rest) >= len(OpenLLMsProviderPrefix) && strings.EqualFold(rest[:len(OpenLLMsProviderPrefix)], OpenLLMsProviderPrefix) {
+				restID := strings.TrimSpace(rest[len(OpenLLMsProviderPrefix):])
+				if restID == "" {
+					return ModelSpec{}, fmt.Errorf("model spec %q is missing a model name after %q", trimmed, OpenLLMsProviderPrefix)
+				}
+				if a, ok := modelAliases[strings.ToLower(restID)]; ok && a.CLI == "opencode" {
+					spec.CLI = a.CLI
+					spec.Model = a.Model
+				} else {
+					spec.CLI = "opencode"
+					spec.Model = OpenLLMsProviderPrefix + restID
+				}
+			} else {
+				// opencode/<provider>/<model> names a provider other than
+				// OpenLLMs; the scout config registers only OpenLLMs, so the
+				// run would fail inside opencode. Refuse it here.
+				return ModelSpec{}, fmt.Errorf("model %q is rejected: wp scout reaches OpenCode only through OpenLLMs; use openllms/<model> (e.g. openllms/%s)", trimmed, rest)
+			}
+		default:
+			if a, ok := modelAliases[strings.ToLower(rest)]; ok && a.CLI == cli {
+				spec.CLI = a.CLI
+				spec.Model = a.Model
+			} else {
+				spec.CLI = cli
+				spec.Model = rest
+			}
 		}
 	} else {
 		switch {
@@ -99,7 +172,7 @@ func ParseModelSpec(raw string) (ModelSpec, error) {
 			spec.CLI = "codex"
 			spec.Model = trimmed
 		default:
-			return ModelSpec{}, fmt.Errorf("unknown model %q; use [cli/]model (e.g. claude/haiku) or an alias (haiku, deepseek, hydrogen, flash)", trimmed)
+			return ModelSpec{}, fmt.Errorf("unknown model %q; use [cli/]model (e.g. claude/haiku, openllms/free) or an alias (haiku, deepseek, hydrogen, flash)", trimmed)
 		}
 	}
 
@@ -124,6 +197,8 @@ func ModelFamily(m ModelSpec) string {
 		return "gemini"
 	case cli == "codex" || strings.Contains(low, "gpt-") || hasModelToken(low, "o1") || hasModelToken(low, "o3") || hasModelToken(low, "o4"):
 		return "openai"
+	case strings.HasPrefix(low, OpenLLMsProviderPrefix):
+		return "openllms"
 	default:
 		if cli != "" {
 			return cli
@@ -207,9 +282,16 @@ func hasModelToken(low, tok string) bool {
 	return false
 }
 
-// CheckCheapModel rejects expensive/premium and unlisted models so `wp scout`
-// stays restricted to known low-cost leaf scout models.
+// CheckCheapModel rejects direct OpenCode Zen, expensive/premium, and unlisted
+// models so `wp scout` stays restricted to known low-cost leaf scout models.
 func CheckCheapModel(spec ModelSpec) error {
+	if IsDirectOpenCodeZen(spec) {
+		raw := spec.Raw
+		if raw == "" {
+			raw = spec.Canonical()
+		}
+		return directOpenCodeZenError(raw)
+	}
 	low := strings.ToLower(spec.Model)
 	for _, marker := range expensiveModelMarkers {
 		if strings.Contains(low, marker) {
