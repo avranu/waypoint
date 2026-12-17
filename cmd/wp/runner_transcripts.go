@@ -36,23 +36,25 @@ var (
 // jobMeta is what the sidecar says about the job a transcript belongs to,
 // since the transcript itself holds neither the job's id nor how it ended.
 type jobMeta struct {
-	Job       int64    `json:"job"`
-	Kind      string   `json:"kind"`
-	Title     string   `json:"title,omitempty"`
-	CLI       string   `json:"cli"`
-	Model     string   `json:"model,omitempty"`
-	Effort    string   `json:"effort,omitempty"`
-	Repo      string   `json:"repo,omitempty"`
-	Base      string   `json:"base,omitempty"`
-	Branch    string   `json:"branch,omitempty"`
-	Started   string   `json:"started"`
-	Ended     string   `json:"ended"`
-	State     string   `json:"state"`
-	Error     string   `json:"error,omitempty"`
-	SessionID string   `json:"session_id,omitempty"`
-	Sessions  []string `json:"sessions"`
-	Work      string   `json:"work"`
-	WPVersion string   `json:"wp_version"`
+	Job             int64    `json:"job"`
+	Kind            string   `json:"kind"`
+	Title           string   `json:"title,omitempty"`
+	CLI             string   `json:"cli"`
+	Model           string   `json:"model,omitempty"`
+	Effort          string   `json:"effort,omitempty"`
+	EscalatedFrom   string   `json:"escalated_from,omitempty"`
+	EscalatedReason string   `json:"escalated_reason,omitempty"`
+	Repo            string   `json:"repo,omitempty"`
+	Base            string   `json:"base,omitempty"`
+	Branch          string   `json:"branch,omitempty"`
+	Started         string   `json:"started"`
+	Ended           string   `json:"ended"`
+	State           string   `json:"state"`
+	Error           string   `json:"error,omitempty"`
+	SessionID       string   `json:"session_id,omitempty"`
+	Sessions        []string `json:"sessions"`
+	Work            string   `json:"work"`
+	WPVersion       string   `json:"wp_version"`
 }
 
 // mergeSessionIDs returns the sorted, deduplicated non-empty session ids across lists.
@@ -214,6 +216,7 @@ func (p *runnerProc) keepTranscripts(ctx context.Context, run *jobRun, in agentJ
 	o = settleOutcome(ctx, run.cancelled, o)
 	meta := jobMeta{
 		Job: run.id, Kind: run.kind, Title: run.title, CLI: in.CLI, Model: in.Model, Effort: in.Effort,
+		EscalatedFrom: in.EscalatedFrom, EscalatedReason: in.EscalatedReason,
 		Repo: in.Repo, Base: in.Base, Branch: in.Branch,
 		Started: started.UTC().Format(time.RFC3339), Ended: time.Now().UTC().Format(time.RFC3339),
 		State: o.State, Error: o.Error, Sessions: []string{}, Work: work, WPVersion: version,

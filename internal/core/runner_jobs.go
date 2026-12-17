@@ -260,6 +260,9 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			in.GatewayTargetFamily, in.GatewayNoFeedback = "", false
 			in.GatewayArchiveMax, in.GatewayFileMax = 0, 0
 		}
+		// The escalation is Waypoint's to write too (EnqueueRunnerJob and
+		// escalateClaim do).
+		in.Complex, in.EscalatedFrom, in.EscalatedReason = "", "", ""
 		switch in.Permission {
 		case "", AgentRead, AgentEdit, AgentEditRun:
 		default:
@@ -658,6 +661,11 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 	}
 	if needs.kind == JobAudit && needs.cli == GatewayCLI {
 		if input, err = s.withGatewayLimits(ctx, input); err != nil {
+			return nil, err
+		}
+	}
+	if in.Complex != "" {
+		if input, err = withComplex(input, in.Complex); err != nil {
 			return nil, err
 		}
 	}

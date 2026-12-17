@@ -451,7 +451,7 @@ var (
 	reShellAssign = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]*\+?=`)
 	reVersioned   = lazyre.New(`^(@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+@[A-Za-z0-9._^~<>=*+-]+$`)
 	reDaemonJSON  = lazyre.New(`(^|/)daemon\.json$`)
-	guardMarkers  = map[string]bool{"WP_TASK": true, "WAYPOINT_FOLLOWUP": true, "WAYPOINT_UNATTENDED": true, "WP_GUARD": true, runnerJobEnv: true, slotWaitsEnv: true, headlessJobEnv: true, startPromptSumEnv: true}
+	guardMarkers  = map[string]bool{"WP_TASK": true, "WAYPOINT_FOLLOWUP": true, "WAYPOINT_UNATTENDED": true, "WP_GUARD": true, runnerJobEnv: true, slotWaitsEnv: true, headlessJobEnv: true, startPromptSumEnv: true, escalatedModelEnv: true}
 )
 
 func isFetcher(name string) bool { return fetchers[name] }

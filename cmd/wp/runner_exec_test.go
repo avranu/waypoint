@@ -831,7 +831,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"### 1. A f
 		t.Errorf("cursor result = %v", res)
 	}
 	a, _ := os.ReadFile(filepath.Join(os.Getenv("FAKE_OUT"), "args"))
-	if !strings.Contains(string(a), "-p --output-format json --trust --model grok-4.7-high --mode ask -- Audit") || strings.Contains(string(a), "--force") {
+	if !strings.Contains(string(a), "-p --output-format stream-json --trust --model grok-4.7-high --mode ask -- Audit") || strings.Contains(string(a), "--force") {
 		t.Errorf("cursor args = %s", a)
 	}
 	c, _ := os.ReadFile(filepath.Join(os.Getenv("FAKE_OUT"), "cli.json"))

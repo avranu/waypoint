@@ -280,7 +280,8 @@ type CodeAuditFinding struct {
 
 // AuditAttempt is one model's go at an audit.
 type AuditAttempt struct {
-	Model   string `json:"model"`
+	Model   string `json:"model"`         // as the chain names it
+	Ran     string `json:"ran,omitempty"` // what it ran on when Waypoint raised it from Model (WP-2405)
 	Job     int64  `json:"job,omitempty"`
 	Round   int    `json:"round"`   // 0, then 1… for each retry of a busy chain
 	Outcome string `json:"outcome"` // answered, unreadable, busy, spent, timeout, model, unavailable, error, cancelled
@@ -1285,7 +1286,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			continue
 		}
 		job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAudit, OwnerID: a.ownerID, Input: raw, Source: auditSource, SourceID: a.ID,
-			Timeout: timeout})
+			Timeout: timeout, Complex: s.complexAuditJob(ctx, a, m)})
 		if err == nil {
 			err = s.write(ctx, SystemActor(), func(t *tx) error {
 				if _, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, job_id = ?, slot = ?, attempts = ?, retry_at = NULL, started_at = coalesce(started_at, ?) WHERE id = ?`,
@@ -1481,6 +1482,13 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 		m = a.chain[a.Slot]
 	}
 	att := AuditAttempt{Model: auditModelName(m), Job: jobID, Round: a.Retries, At: s.nowMS(), QueuedAt: j.CreatedAt, TakenAt: j.StartedAt}
+	escalated, err := s.auditEscalation(ctx, jobID)
+	if err != nil {
+		// Not settled on a guess: CheckAudits comes to it again.
+		s.log.WarnContext(ctx, "read what an audit's job ran on", "audit", id, "job", jobID, "err", err)
+		return
+	}
+	att.Ran = escalated
 	if m.CLI == GatewayCLI {
 		att.LeftOut = kernel.Excerpt(strings.TrimSpace(anyString(j.Result["left_out"])), 300)
 	}
@@ -1498,7 +1506,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			s.endAudit(ctx, a, AuditDone, "", &auditAnswer{Summary: a.Summary})
 			return
 		}
-		if m.CLI != "" && m.CLI != GatewayCLI {
+		if m.CLI != "" && m.CLI != GatewayCLI && escalated == "" {
 			s.auditSpent.clear(a.ownerID, m.CLI, m.Model)
 		}
 		found, err := doneAuditAnswer(j.Result, a.HelperRuns)
@@ -1559,7 +1567,7 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 				s.log.WarnContext(ctx, "an audit's answer was cut at the guard", "audit", a.ID, "raised", raised, "kept", len(found.Findings), "cut", found.guardCut)
 			}
 			found.Summary = summaryWithNote(found.Summary, found.keepNote(a, raised))
-			a.Model, a.Summary = auditModelName(m), found.Summary
+			a.Model, a.Summary = cmp(escalated, auditModelName(m)), found.Summary
 			if m.CLI == GatewayCLI {
 				a.Model = s.gatewayAuditAnswered(ctx, jobID, m, mainRaised)
 			}
@@ -1605,6 +1613,12 @@ func (s *Service) settleAuditMode(ctx context.Context, id, jobID int64, allowTra
 			if kind == gatewayQueuedTooLong || kind == "unreachable" {
 				s.log.InfoContext(ctx, "gateway audit fast-failed", "audit", a.ID, "job", jobID, "task", anyString(j.Result["gateway_task"]), "kind", kind, "err", att.Error)
 			}
+		}
+		if refusedEscalation(att) {
+			// Fable couldn't be had; the model the chain names still may be.
+			a.Attempts = append(a.Attempts, att)
+			s.requeueAudit(ctx, a, a.Slot, a.Retries, nil)
+			return
 		}
 		if att.Outcome == "spent" && m.CLI != "" && m.CLI != GatewayCLI && planUsageSpentError(j) {
 			s.auditSpent.note(s.now(), a.ownerID, m.CLI, m.Model)
@@ -1828,11 +1842,10 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 				continue
 			}
 		}
-		if model != "" {
-			if strings.EqualFold(model, wantModel) {
-				return true
-			}
-			continue
+		// The model it answered on may be the raised one, so the chain's own
+		// slot is read too (WP-2405).
+		if strings.EqualFold(model, wantModel) {
+			return true
 		}
 		var chain []AgentModel
 		if json.Unmarshal([]byte(modelsJSON), &chain) == nil && slot >= 0 && slot < len(chain) {
@@ -1988,7 +2001,7 @@ func (s *Service) endAuditChain(ctx context.Context, a *CodeAudit, last string) 
 	}
 	var busy, spent, unreadable bool
 	for _, x := range a.Attempts {
-		if x.Round != a.Retries {
+		if x.Round != a.Retries || refusedEscalation(x) {
 			continue
 		}
 		busy = busy || x.Outcome == "busy"
@@ -2053,6 +2066,9 @@ func (s *Service) owesRerun(ctx context.Context, a *CodeAudit) (bool, error) {
 		return false, nil
 	}
 	for _, x := range a.Attempts {
+		if refusedEscalation(x) {
+			continue
+		}
 		slow := x.Outcome == "timeout" || x.Outcome == "spent" || x.Error == runnerSilentError || x.Error == runnerUntakenError
 		if x.Rerun || x.Round == a.Retries && slow {
 			return false, nil
