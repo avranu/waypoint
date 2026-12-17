@@ -23,6 +23,27 @@ const limitRetry = 30 * time.Minute
 // like any failed round and the pull request still reaches a person.
 const limitTries = 4
 
+// cliLimit is a usage limit a round stopped on, kept per CLI in
+// babysits.cli_limits.
+type cliLimit struct {
+	Until int64 `json:"until"`           // when the next round on that CLI may go (ms)
+	At    int64 `json:"at"`              // when the round stopped (ms), 0 when not known
+	Tries int   `json:"tries,omitempty"` // dropped in a row with no reset known (limitTries)
+}
+
+// backingOff: a fault or a usage limit of any CLI holds rounds back at now (ms).
+func (b *Babysit) backingOff(now int64) bool {
+	if b.faultUntil > now {
+		return true
+	}
+	for _, l := range b.limits {
+		if l.Until > now {
+			return true
+		}
+	}
+	return false
+}
+
 // agentFailure starts the error of a run its agent's CLI ended ("claude
 // reported an error: …", "codex exited with an error: …"). The runner's own
 // failures (a clone, a push, a protected file) name branches and paths,
@@ -34,23 +55,34 @@ func roundLimited(job *RunnerJob) bool {
 	if job.State != "failed" {
 		return false
 	}
+	if e, ok := escalationOf(job.Input); ok {
+		return escalationRefused(job.Error, cmp(e.CLI, claudeCLI), e.Model)
+	}
 	at := agentFailure.FindStringIndex(job.Error)
 	if at == nil {
 		return false
 	}
-	if _, ok := escalationOf(job.Input); ok {
-		return fableRefused(job.Error)
-	}
 	return limitText(job.Error[at[1]:])
 }
 
+// roundJobCLI is the CLI round r's job ran on: as the job says, else as the
+// round does.
+func (s *Service) roundJobCLI(ctx context.Context, r BabysitRound) string {
+	var cli string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(cli, '') FROM runner_jobs WHERE id = ?`, r.Job).Scan(&cli); err != nil {
+		s.log.WarnContext(ctx, "read a babysit round's cli", "job", r.Job, "err", err)
+	}
+	return cmp(cli, roundRanCLI(r))
+}
+
 // uncountLimitedRound drops the limited round with job jobID from the
-// babysit and sets when the next may go. It reports false, dropping
-// nothing, once limitTries rounds in a row hit a limit nothing put a reset
-// on: that one counts. A round Fable refused (input is its job's) says
-// nothing of the model it was asked for, so it goes again at once on that
-// one: escalateClaim leaves Fable out meanwhile. Only a limit of Fable's
-// that came with the owner's quota read as full waits, as any limited round.
+// babysit and sets when the next on its CLI may go; another CLI's limit stays
+// as it is. It reports false, dropping nothing, once limitTries rounds in a
+// row on that CLI hit a limit nothing put a reset on: that one counts. A round
+// Fable refused (input is its job's) says nothing of the model it was asked
+// for, so it goes again at once on that one: escalateClaim leaves Fable out
+// meanwhile. Only a limit of Fable's that came with the owner's quota read as
+// full waits, as any limited round.
 func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int64, msg string, input json.RawMessage) bool {
 	i := slices.IndexFunc(b.Rounds, func(r BabysitRound) bool { return r.Job == jobID })
 	if i < 0 {
@@ -59,9 +91,10 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		}
 		return true
 	}
+	jobCLI := s.roundJobCLI(ctx, b.Rounds[i])
 	until, known := s.now(), true
 	_, escalated := escalationOf(input)
-	if escalated && !fableMissing(msg) && s.quotaFullUntil(ctx, b.ownerID, s.now()).After(s.now()) {
+	if escalated && !fableMissing(msg) && jobCLI == claudeCLI && s.quotaFullUntil(ctx, b.ownerID, s.now()).After(s.now()) {
 		// Fable's limit came with the owner's whole Claude quota spent:
 		// another model would fail the same way, so it waits like any limited
 		// round. A plan with no Fable says nothing of the quota, however full
@@ -69,9 +102,11 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		escalated = false
 	}
 	if !escalated {
-		until, known = s.limitLifts(ctx, b.ownerID, msg)
+		// Only a Claude Code round's limit is the owner's Claude quota: an
+		// Antigravity (assessor) round's isn't read off it (WP-2394).
+		until, known = s.limitLifts(ctx, b.ownerID, msg, jobCLI == claudeCLI)
 	}
-	tries := b.limitTries
+	tries := b.limits[jobCLI].Tries
 	if !known {
 		if tries >= limitTries {
 			s.log.Info("babysit round hit a limit again with no reset known; counted", "babysit", b.ID, "round", b.Rounds[i].N, "job", jobID, "err", excerpt(msg, 200))
@@ -80,23 +115,31 @@ func (s *Service) uncountLimitedRound(ctx context.Context, b *Babysit, jobID int
 		tries++
 	}
 	r := takeBackRound(b, i)
-	b.limitedUntil, b.limitedAt, b.limitTries, b.JobID = until.UnixMilli(), s.nowMS(), tries, 0
+	if b.limits == nil {
+		b.limits = map[string]cliLimit{}
+	}
+	// An escalated round that was refused retries immediately on its asked-for
+	// model (until == now); preserve any later existing backoff on jobCLI
+	// (e.g. a real Antigravity assessor limit already recorded in b.limits).
+	if prev := b.limits[jobCLI]; !escalated || prev.Until <= until.UnixMilli() {
+		b.limits[jobCLI] = cliLimit{Until: until.UnixMilli(), At: s.nowMS(), Tries: tries}
+	}
+	// The fault wait holds rounds on every CLI (roundRunnerWait), so this one
+	// only ran because it was over; that it ran ends the faults in a row.
+	b.faultUntil, b.JobID = 0, 0
 	rounds, _ := json.Marshal(b.Rounds)
 	st, _ := json.Marshal(b.streaks)
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET job_id = NULL, round = ?, round_sha = ?, rounds = ?, streaks = ?, limited_until = ?, limited_at = ?, limited_tries = ?, fault_tries = 0, updated_at = ? WHERE id = ?`,
-		b.Round, b.RoundSHA, string(rounds), string(st), b.limitedUntil, b.limitedAt, b.limitTries, s.nowMS(), b.ID); err != nil {
+	limits, _ := json.Marshal(b.limits)
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET job_id = NULL, round = ?, round_sha = ?, rounds = ?, streaks = ?, cli_limits = ?, fault_until = 0, fault_tries = 0, updated_at = ? WHERE id = ?`,
+		b.Round, b.RoundSHA, string(rounds), string(st), string(limits), s.nowMS(), b.ID); err != nil {
 		s.log.WarnContext(ctx, "record a babysit round", "babysit", b.ID, "err", err)
 		return true
 	}
-	s.log.Info("babysit round hit a usage limit; not counted", "babysit", b.ID, "round", r.N, "job", jobID, "until", until, "err", excerpt(msg, 200))
+	s.log.Info("babysit round hit a usage limit; not counted", "babysit", b.ID, "round", r.N, "job", jobID, "cli", jobCLI, "until", until, "err", excerpt(msg, 200))
 	if escalated {
 		return true
 	}
-	var jobCLI string
-	if cliErr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(cli, '') FROM runner_jobs WHERE id = ?`, jobID).Scan(&jobCLI); cliErr != nil {
-		s.log.WarnContext(ctx, "babysit limit: read runner job cli", "job", jobID, "err", cliErr)
-	}
-	if jobCLI == "claude" {
+	if jobCLI == claudeCLI {
 		var prRepo, prBranch string
 		if prErr := s.db.R.QueryRowContext(ctx, `SELECT repo, head_ref FROM pull_requests WHERE id = ?`, b.PRID).Scan(&prRepo, &prBranch); prErr != nil {
 			s.log.WarnContext(ctx, "babysit limit: read pull request", "pr", b.PRID, "err", prErr)
@@ -132,18 +175,19 @@ func restoreStreaks(b *Babysit, r BabysitRound) {
 }
 
 // limitLifts is when the owner's limit lifts: as the error said, else the
-// reset of a quota window their status line last read as full, else in
-// limitRetry, which reports known false.
-func (s *Service) limitLifts(ctx context.Context, uid int64, msg string) (time.Time, bool) {
+// reset of a quota window their status line last read as full (a Claude Code
+// round's limit only), else in limitRetry, which reports known false.
+func (s *Service) limitLifts(ctx context.Context, uid int64, msg string, claude bool) (time.Time, bool) {
 	now := s.now()
 	if t, ok := limitResetIn(msg, now); ok && t.Sub(now) <= 8*24*time.Hour {
 		return t, true
 	}
-	until := s.quotaFullUntil(ctx, uid, now)
-	if until.IsZero() {
-		return now.Add(limitRetry), false
+	if claude {
+		if until := s.quotaFullUntil(ctx, uid, now); !until.IsZero() {
+			return until, true
+		}
 	}
-	return until, true
+	return now.Add(limitRetry), false
 }
 
 // quotaFullUntil is the latest reset of a quota window the owner's status line
@@ -165,37 +209,39 @@ func (s *Service) quotaFullUntil(ctx context.Context, uid int64, now time.Time) 
 	return until
 }
 
-// limitWait is what the next round waits for while the owner's limit
-// holds, or "" once it has lifted.
-func (s *Service) limitWait(ctx context.Context, b *Babysit) string {
-	if b.limitedUntil <= s.nowMS() || s.limitWasReset(ctx, b) {
+// limitWait is what the next round on cli waits for while the owner's limit
+// for that CLI holds, or "" once it has lifted. A limit on Claude Code does
+// not hold an Antigravity assessor round and vice versa (WP-2394).
+func (s *Service) limitWait(ctx context.Context, b *Babysit, cli string) string {
+	l := b.limits[cli]
+	if l.Until <= s.nowMS() || (cli == claudeCLI && s.limitWasReset(ctx, b.ownerID, l)) {
 		return ""
 	}
-	at := msTime(b.limitedUntil)
+	at := msTime(l.Until)
 	when := at.Format("15:04 UTC")
 	if at.Sub(s.now()) > 20*time.Hour {
 		when = at.Format("Jan 2 15:04 UTC")
 	}
-	return fmt.Sprintf("%s's usage limit stopped the last round, which doesn't count; the next goes after %s", cmp(b.Owner.DisplayName, "its owner"), when)
+	return fmt.Sprintf("%s's %s usage limit stopped a round, which doesn't count; the next goes after %s", cmp(b.Owner.DisplayName, "its owner"), cliLabel(cli), when)
 }
 
-// limitWasReset: the quota window the round waits for was reset since the
-// round stopped, and has room again.
-func (s *Service) limitWasReset(ctx context.Context, b *Babysit) bool {
+// limitWasReset: the Claude quota window of uid's that limit l waits for was
+// reset since the round stopped, and has room again.
+func (s *Service) limitWasReset(ctx context.Context, uid int64, l cliLimit) bool {
 	// A round stopped before its time was kept (migration 0190) waits out.
-	if b.limitedAt == 0 {
+	if l.At == 0 {
 		return false
 	}
 	for _, sp := range quotaSpans {
-		l, err := s.currentQuota(ctx, b.ownerID, sp.span, s.now())
+		q, err := s.currentQuota(ctx, uid, sp.span, s.now())
 		if err != nil {
-			s.log.WarnContext(ctx, "read the quota", "user", b.ownerID, "err", err)
+			s.log.WarnContext(ctx, "read the quota", "user", uid, "err", err)
 		}
-		if l == nil || l.Last().Pct >= 99 || max(l.Reset-b.limitedUntil, b.limitedUntil-l.Reset) > time.Hour.Milliseconds() {
+		if q == nil || q.Last().Pct >= 99 || max(q.Reset-l.Until, l.Until-q.Reset) > time.Hour.Milliseconds() {
 			continue
 		}
-		for i := 1; i < len(l.Knots)-1; i++ {
-			if l.Knots[i].Zeroed && l.Knots[i+1].At > b.limitedAt {
+		for i := 1; i < len(q.Knots)-1; i++ {
+			if q.Knots[i].Zeroed && q.Knots[i+1].At > l.At {
 				return true
 			}
 		}

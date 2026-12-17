@@ -180,7 +180,7 @@ func TestBabysitRunnerUnavailableDiagnostics(t *testing.T) {
 
 	t.Run("mixed runners: online without claude and offline with claude", func(t *testing.T) {
 		yes := true
-		got := claudeRunnerUnavailableWhy("Robin", []*Runner{
+		got := runnerUnavailableWhy("claude", "Robin", []*Runner{
 			{Name: "online-plain", Online: true, CLIs: []RunnerCLI{}},
 			{Name: "offline-claude", Online: false, CLIs: []RunnerCLI{{Name: "claude", SignedIn: &yes}}},
 		})
@@ -390,7 +390,7 @@ func TestBabysitDeadSessionRecoveryAndTakeover(t *testing.T) {
 		if b.State != BabysitWorking || len(b.Rounds) != 2 || b.Rounds[1].To != "runner" || len(be.jobs()) != 1 {
 			t.Fatalf("expected automatic recovery onto runner, got state=%q wait=%q jobs=%d rounds=%+v", b.State, b.Wait, len(be.jobs()), b.Rounds)
 		}
-		if b.Rounds[1].Model == escalateModel || b.Rounds[1].Assessor {
+		if b.Rounds[1].Strong || b.Rounds[1].Assessor {
 			t.Fatalf("recovered round should not be falsely escalated: %+v", b.Rounds[1])
 		}
 	})
@@ -524,7 +524,7 @@ func TestBabysitGateRetryWaitHandsOverAfterGrace(t *testing.T) {
 		t.Fatalf("within grace: wait = %q, want %q", w, wait)
 	}
 	// Switching to waiting on a runner keeps the clock: the grace is shared.
-	be.s.setState(be.ctx, b, pr, BabysitWatching, be.s.runnerWaitFor(b, nil))
+	be.s.setState(be.ctx, b, pr, BabysitWatching, be.s.runnerWaitFor(b, nil, "claude"))
 	if !b.WaitSince.Equal(since) {
 		t.Fatalf("wait since moved from %v to %v between runner waits", since, b.WaitSince)
 	}
@@ -534,7 +534,7 @@ func TestBabysitGateRetryWaitHandsOverAfterGrace(t *testing.T) {
 	if w := be.s.gateRetryWait(b, why); w != "" {
 		t.Fatalf("after grace: wait = %q, want a handover", w)
 	}
-	if w := be.s.runnerWaitFor(b, nil); w != "" {
+	if w := be.s.runnerWaitFor(b, nil, "claude"); w != "" {
 		t.Fatalf("after grace: runner wait = %q, want a handover", w)
 	}
 }

@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-// A head's rounds climb the ladder (WP-439): its own model, the stronger
+// A head's rounds climb the ladder (WP-439): the base rung, the strong
 // one, the assessor, then a rest out of the merge line (WP-930). A conflict
 // that arose after a resting head's rounds (the base moved) waits with it:
 // the rest's end, or a push, sends it on, and the next round has the
@@ -19,7 +19,7 @@ func TestBabysitConflictAfterRoundOnSameHead(t *testing.T) {
 	be.ci("7777777aaaa", CheckFailed)
 	be.finish(be.babysit().JobID, false)
 	b := be.babysit()
-	if b.State != BabysitWorking || b.Round != 2 || b.Rounds[1].Model != escalateModel || b.Rounds[0].Conflict {
+	if b.State != BabysitWorking || b.Round != 2 || !b.Rounds[1].Strong || b.Rounds[0].Conflict {
 		t.Fatalf("after a round with nothing pushed: %+v", b)
 	}
 	be.finish(b.JobID, false)
