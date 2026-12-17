@@ -12,6 +12,7 @@ import (
 	"text/template"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/opencode"
 	"git.jmann.me/claude/waypoint/internal/wql"
 )
 
@@ -718,6 +719,8 @@ func checkRunnerEntries(name string, d ParamDef, v any) error {
 			return invalid("%s: %s", name, reviewCLIError(cm.CLI))
 		case cm.Model != "" && !modelRE.MatchString(cm.Model):
 			return invalid("%s: model %q isn't allowed", name, cm.Model)
+		case cm.CLI == "opencode" && opencode.DirectZen(cm.Model):
+			return invalid("%s: %v", name, directZenError(cm.Model))
 		}
 	}
 	return nil

@@ -490,7 +490,7 @@ func deterministicHint(id string, prof DiffProfile, diff string) string {
 			if !hasHunks {
 				return "supplied diff has no unified hunk headers (+++ / @@); paste a full git diff to run hygiene scan"
 			}
-			if findings := scanDiffHygiene(diff); len(findings) > 0 {
+			if findings := scanDiffHygiene(diff, nil); len(findings) > 0 {
 				return fmt.Sprintf("would flag %d hygiene finding(s): %s", len(findings), findings[0].Rule)
 			}
 			if unscanned > 0 {

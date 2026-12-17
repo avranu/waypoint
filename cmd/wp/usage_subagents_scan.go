@@ -7,10 +7,11 @@ import (
 	"errors"
 	"io"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // saCallCap is the longest gap charged to a call: an agent idle for longer
@@ -230,13 +231,13 @@ func saLine(a *saAgent, b []byte, ln int, byID map[string]*saCall, events *[]saE
 }
 
 var (
-	saTestRe  = regexp.MustCompile(`\bgo (-C \S+ )?test\b|\bwp (test|testsum)\b|\bmake (check|test)\b|\bnpm (run )?test\b|\bpytest\b`)
-	saWaitRe  = regexp.MustCompile(`\bsleep\b|\buntil\b|\bwhile\b|\bpgrep\b|\bwp (pr|request) wait\b`)
-	saWhileRd = regexp.MustCompile(`\bwhile\s+(IFS=|read\b)`)
-	saTreeRe  = regexp.MustCompile(`\bgit (checkout|apply|commit|stash|reset|restore)\b|\bsed -i|\bpatch\b|\bmv |\bcp |\brm |\btee `)
-	saRedirRe = regexp.MustCompile(`(^|[^0-9&>=<-])>>?\s*(&?[^\s&>|;)]+)`)
-	saOldPoll = regexp.MustCompile(`^\s*(sleep\s+\d+\s*;\s*)?(echo\s+waiting\w*|true|:)\s*$`)
-	saSpaceRe = regexp.MustCompile(`\s+`)
+	saTestRe  = lazyre.New(`\bgo (-C \S+ )?test\b|\bwp (test|testsum)\b|\bmake (check|test)\b|\bnpm (run )?test\b|\bpytest\b`)
+	saWaitRe  = lazyre.New(`\bsleep\b|\buntil\b|\bwhile\b|\bpgrep\b|\bwp (pr|request) wait\b`)
+	saWhileRd = lazyre.New(`\bwhile\s+(IFS=|read\b)`)
+	saTreeRe  = lazyre.New(`\bgit (checkout|apply|commit|stash|reset|restore)\b|\bsed -i|\bpatch\b|\bmv |\bcp |\brm |\btee `)
+	saRedirRe = lazyre.New(`(^|[^0-9&>=<-])>>?\s*(&?[^\s&>|;)]+)`)
+	saOldPoll = lazyre.New(`^\s*(sleep\s+\d+\s*;\s*)?(echo\s+waiting\w*|true|:)\s*$`)
+	saSpaceRe = lazyre.New(`\s+`)
 )
 
 func saIsWait(c *saCall) bool {
@@ -376,7 +377,7 @@ func saClassifyResume(text string) string {
 	return resumeOther
 }
 
-var saChildDone = regexp.MustCompile(`<summary>Agent "[^"]*" finished`)
+var saChildDone = lazyre.New(`<summary>Agent "[^"]*" finished`)
 
 func saFinish(a *saAgent, events []saEvent) {
 	calls := a.Calls

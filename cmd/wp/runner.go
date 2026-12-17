@@ -286,17 +286,21 @@ type runnerProc struct {
 	freed chan struct{}
 	gov   *governor
 	// memUnwatched: the first look couldn't measure memory (agentCeiling).
-	memUnwatched  bool
-	clis          []runnerCLI
-	clisDirty     bool
-	repoLocks     map[string]*sync.Mutex
-	ocFormat      bool
-	ocFormatKnown bool
-	ocLogs        bool
-	logMu         sync.Mutex
-	sb            sandboxState
-	allowOpMu     sync.Mutex
-	allowDone     []core.RunnerAllowResult
+	memUnwatched    bool
+	clis            []runnerCLI
+	clisDirty       bool
+	repoLocks       map[string]*sync.Mutex
+	ocFormat        bool
+	ocFormatKnown   bool
+	ocLogs          bool
+	ocStandalone    bool
+	ocNoDir         bool
+	ocTitle         bool
+	ocLowerLogLevel bool
+	logMu           sync.Mutex
+	sb              sandboxState
+	allowOpMu       sync.Mutex
+	allowDone       []core.RunnerAllowResult
 }
 
 type activeJob struct {
