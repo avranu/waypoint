@@ -268,6 +268,7 @@ var routePermissions = map[string]core.Permission{
 	"POST /api/v1/requests":                     core.PermRequestsCreate,
 	"POST /api/v1/requests/{ref}/withdraw":      core.PermRequestsCreate,
 	"POST /api/v1/requests/{ref}/watch":         core.PermRequestsCreate,
+	"POST /api/v1/requests/{ref}/review":        core.PermRequestsAnswer,
 	"POST /api/v1/requests/{ref}/decide":        permAlways,
 	"POST /api/v1/requests/{ref}/snooze":        core.PermRequestsAnswer,
 	"POST /api/v1/requests/{ref}/cells/{n}/run": core.PermRequestsRun,

@@ -129,6 +129,37 @@ async function run(width, scheme) {
   db.exec("PRAGMA busy_timeout = 5000");
   db.exec("UPDATE requests SET state = 'open', decision = '', answer = '', note = '', decided_by = NULL, decided_at = NULL, delivered_at = NULL, snoozed_until = NULL, error = '', result = '{}', apply_path = '' WHERE number <= 5");
   db.exec("DELETE FROM requests WHERE number > 5");
+  db.exec("DELETE FROM request_reviews");
+  const changeReq = db.prepare("SELECT id FROM requests WHERE kind = 'change' AND number = 2").get();
+  if (changeReq) {
+    const revNow = Date.now();
+    db.prepare(
+      `INSERT INTO request_reviews(request_id, status, verdict, summary, findings, suggested_alternative, model, error, attempts, created_at, started_at, finished_at, updated_at)
+       VALUES (?, 'done', 'concerns', ?, ?, ?, 'deepseek/deepseek-v4.1-flash', '', 1, ?, ?, ?, ?)`,
+    ).run(
+      changeReq.id,
+      "Adding citation rules to CLAUDE.md is helpful, but bundling docs/NEW.md in the same change mixes policy and docs.",
+      JSON.stringify([
+        {
+          severity: "high",
+          category: "target",
+          title: "Unrelated file bundled with policy edit",
+          detail: "docs/NEW.md is unrelated to the protected CLAUDE.md rule update and should be committed normally.",
+        },
+        {
+          severity: "low",
+          category: "completeness",
+          title: "Citation format not exemplified",
+          detail: "Show one concrete path:line example so agents follow the same style.",
+        },
+      ]),
+      "Split docs/NEW.md into a regular commit and keep this request focused on CLAUDE.md.",
+      revNow - 60_000,
+      revNow - 59_000,
+      revNow - 55_000,
+      revNow - 55_000,
+    );
+  }
   db.exec("DELETE FROM request_cell_runs WHERE exit_code IS NULL");
   db.exec("DELETE FROM runner_jobs WHERE source = 'request_cell' AND title = 'make seed'");
   const seedCell = db.prepare("SELECT c.id FROM request_cells c JOIN requests r ON r.id = c.request_id WHERE r.kind = 'command' AND c.n = 2").get().id;
@@ -143,6 +174,7 @@ async function run(width, scheme) {
   const section = page.getByRole("region", { name: "Waiting on you" });
   await section.waitFor();
   ok((await section.getByRole("button").count()) === 5, `${tag} five requests under Waiting on you`);
+  ok(await section.locator("[data-review-verdict='concerns']").isVisible(), `${tag} adversarial review badge shows on waiting row`);
   ok(await section.getByText("Which database should the new tests use?").isVisible(), `${tag} the question is listed`);
   ok(await section.getByText(/File change · claude-code · box · RQ/).isVisible(), `${tag} each row says who, where and which project`);
   const badge = await page.locator("aside a[href='/inbox'], nav a[href='/inbox']").filter({ visible: true }).first().innerText();
@@ -183,6 +215,11 @@ async function run(width, scheme) {
 
   await page.goto(base + "/requests/RQ:R-2");
   await page.getByRole("heading", { name: "Tighten the rules in CLAUDE.md" }).waitFor();
+  const advReview = page.getByRole("region", { name: "Adversarial review" });
+  await advReview.waitFor();
+  ok(await advReview.getByText("Concerns", { exact: true }).isVisible(), `${tag} adversarial review verdict badge shows`);
+  ok(await advReview.getByText("Unrelated file bundled with policy edit").isVisible(), `${tag} adversarial review finding shows`);
+  ok(await advReview.getByText(/Split docs\/NEW\.md/).isVisible(), `${tag} adversarial review alternative shows`);
   ok(await page.getByText("2 files").isVisible(), `${tag} the change counts its files`);
   ok(await page.locator("tr", { hasText: "Keep answers short and plain." }).first().isVisible(), `${tag} the diff shows an added line`);
   ok(await page.getByRole("button", { name: /docs\/NEW.md/ }).isVisible(), `${tag} a new file is listed`);

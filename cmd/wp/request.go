@@ -182,6 +182,23 @@ type reqView struct {
 		Covers string `json:"covers"`
 	} `json:"rules"`
 	RuleRepo string `json:"rule_repo"`
+	// Asynchronous OpenLLMs adversarial review of appropriateness (WP-2499).
+	AdversarialReview *reqAdversarialReview `json:"adversarial_review,omitempty"`
+}
+
+type reqAdversarialReview struct {
+	Status               string `json:"status"`
+	Verdict              string `json:"verdict,omitempty"`
+	Summary              string `json:"summary,omitempty"`
+	SuggestedAlternative string `json:"suggested_alternative,omitempty"`
+	Model                string `json:"model,omitempty"`
+	Error                string `json:"error,omitempty"`
+	Findings             []struct {
+		Severity string `json:"severity"`
+		Category string `json:"category"`
+		Title    string `json:"title"`
+		Detail   string `json:"detail"`
+	} `json:"findings,omitempty"`
 }
 
 // followupPhrase says in a sentence when a decision reaches the agent.
@@ -240,6 +257,35 @@ func (r *reqView) text(diffs bool) string {
 	}
 	if len(r.Watches) > 0 {
 		b.WriteString("\nWatching:\n" + watchLines(r.Watches))
+	}
+	if rv := r.AdversarialReview; rv != nil && rv.Status != "" && rv.Status != "skipped" {
+		b.WriteString("\nAdversarial review: ")
+		switch rv.Status {
+		case "done":
+			b.WriteString(rv.Verdict)
+			if rv.Model != "" {
+				fmt.Fprintf(&b, " (%s)", rv.Model)
+			}
+			b.WriteByte('\n')
+			if rv.Summary != "" {
+				b.WriteString("  " + strings.TrimSpace(rv.Summary) + "\n")
+			}
+			for _, f := range rv.Findings {
+				cat := strings.ReplaceAll(f.Category, "_", " ")
+				fmt.Fprintf(&b, "  - [%s · %s] %s", f.Severity, cat, f.Title)
+				if f.Detail != "" {
+					fmt.Fprintf(&b, ": %s", f.Detail)
+				}
+				b.WriteByte('\n')
+			}
+			if rv.SuggestedAlternative != "" {
+				fmt.Fprintf(&b, "  Suggested alternative: %s\n", strings.TrimSpace(rv.SuggestedAlternative))
+			}
+		case "pending", "running":
+			fmt.Fprintf(&b, "%s (running in background; does not block deciding)\n", rv.Status)
+		case "error":
+			fmt.Fprintf(&b, "unavailable (%s)\n", cmpStr(rv.Error, "gateway error"))
+		}
 	}
 	if r.Answer != "" {
 		b.WriteString("\nAnswer:\n" + r.Answer + "\n")

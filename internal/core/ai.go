@@ -49,6 +49,7 @@ var aiTasks = []AITask{
 	{Task: "work_log", Label: "Count review findings", Description: "Reads the report an agent wrote after autopilot's adversarial review of its task and lists the issues it found, fixed and rejected, for the task's work log. A report that says it found nothing needs no model. Without a model of its own it uses the Automations model; with none, reports stay uncounted (WP-285)."},
 	{Task: "goals", Label: "Suggest goals", Description: "Reads the tasks people wrote in a project that no goal covers yet and proposes goals in plain words, each linked to the tasks it came from, and better words for goals that say how instead of what for; a person approves or dismisses each in one click. It runs in the weekly goals check and from Suggest goals on a project's Goals tab. It is also one of the scorers that judge, in the background, which goals restate their parent or overlap another goal, and which parent goals a task's text already conveys (WP-1035), so the Goals view can suggest clearer wording and agents are shown parents that add something: it grades one pair of texts at a time, and writes a few test cases from each goal's title; it never writes goal wording. With an LLM gateway that has routes, those calls go to the gateway's extract/judge purpose instead, and Waypoint reports how each grade fared. Without a model of its own it uses the Automations model (WP-ADR50)."},
 	{Task: "alignment", Label: "Behavioral alignment", Description: "Screens coding-agent turns for behavioral alignment gaps (stale verification claims, dropped checklist items, rule waivers, fabricated citations, delegation weakening) and adjudicates escalations against task and ADR grounding. Free-only by default; without a model of its own it falls back to free Automations models or the gateway free route (WP-2277)."},
+	{Task: "request_review", Label: "Review human requests", Description: "Runs an asynchronous adversarial review on pending human requests via free or low-cost OpenLLMs models (preferring a different model family than the filing agent) to assess root-cause fit, environment calibration, target scope, risks, and better alternatives. Never blocks filing or human action; without a model of its own it falls back to the OpenLLMs gateway review/free route (WP-2499)."},
 }
 
 func aiTaskByName(name string) (AITask, bool) {
@@ -366,7 +367,7 @@ func (s *Service) EnsureDefaultAI(ctx context.Context, baseURL, password, model 
 		return err
 	}
 	for _, t := range aiTasks {
-		if t.Task == "review" || t.Task == "verify_review" {
+		if t.Task == "review" || t.Task == "verify_review" || t.Task == "request_review" {
 			continue
 		}
 		if err := s.SetAITask(ctx, SystemActor(), t.Task, p.ID, model, nil); err != nil {
