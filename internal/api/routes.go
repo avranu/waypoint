@@ -362,6 +362,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/worklog/triage", a(s.reviewTriageStats))
 	mux.HandleFunc("GET /api/v1/worklog/stakes", a(s.reviewStakesStats))
 	mux.HandleFunc("GET /api/v1/worklog/quota-skips", a(s.reviewQuotaStats))
+	mux.HandleFunc("GET /api/v1/worklog/coverage", a(s.reviewCoverageStats))
 	mux.HandleFunc("POST /api/v1/projects/{key}/test-evidence", a(s.recordTestEvidence))
 
 	mux.HandleFunc("GET /api/v1/stages/active", a(s.activeStageWorktrees))
@@ -2013,6 +2014,10 @@ func (s *Server) reviewStakesStats(w http.ResponseWriter, r *http.Request) (any,
 
 func (s *Server) reviewQuotaStats(w http.ResponseWriter, r *http.Request) (any, error) {
 	return s.svc.GetReviewQuotaStats(r.Context(), actorFrom(r), r.URL.Query().Get("project"), queryIntIn(r, "days", 30, 1, 365), queryBool(r, "rows"))
+}
+
+func (s *Server) reviewCoverageStats(w http.ResponseWriter, r *http.Request) (any, error) {
+	return s.svc.GetReviewCoverageReport(r.Context(), actorFrom(r), r.URL.Query().Get("project"), queryIntIn(r, "days", 30, 1, 365), queryBool(r, "rows"))
 }
 
 func (s *Server) issueTime(w http.ResponseWriter, r *http.Request) (any, error) {

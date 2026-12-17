@@ -496,16 +496,6 @@ func (s *Service) prShipping(ctx context.Context, actor *Actor, pr *PullRequest)
 	return sh, nil
 }
 
-// agentFamily is the part of an agent identity that names the model line:
-// "anthropic/claude-opus-5-5" is claude.
-func agentFamily(identity string) string {
-	if _, rest, ok := strings.Cut(identity, "/"); ok {
-		identity = rest
-	}
-	fam, _, _ := strings.Cut(strings.ToLower(identity), "-")
-	return fam
-}
-
 // mayEditPRIn says whether the actor may adjust a pull request (reorder it,
 // disarm it, toggle ci-urgent, re-run failed checks, edit its title, body or
 // base) and returns the first project that has its repo and gives them editor
@@ -520,7 +510,7 @@ func (s *Service) mayEditPRIn(ctx context.Context, actor *Actor, pr *PullRequest
 
 // mayMerge says whether the actor may merge or arm a pull request: editors
 // of a project that has its repo, and agents only for pull requests they
-// wrote.
+// wrote or own.
 func (s *Service) mayMerge(ctx context.Context, actor *Actor, pr *PullRequest) error {
 	_, err := s.mayMergeIn(ctx, actor, pr)
 	return err
@@ -534,9 +524,12 @@ func (s *Service) mayMergeIn(ctx context.Context, actor *Actor, pr *PullRequest)
 		return 0, err
 	}
 	if actor.IsAgent() {
-		own := actor.Agent != "" && pr.Agent != "" && agentFamily(actor.Agent) == agentFamily(pr.Agent)
+		own, err := s.agentOwnsPR(ctx, actor, pr)
+		if err != nil {
+			return 0, err
+		}
 		if !own {
-			return 0, forbidden("agents merge only the pull requests they wrote")
+			return 0, forbidden("agents merge only the pull requests they wrote or own")
 		}
 	}
 	return pid, nil

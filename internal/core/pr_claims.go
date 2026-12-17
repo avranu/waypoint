@@ -125,3 +125,97 @@ func (s *Service) NoteCrossProject(ctx context.Context, actor *Actor, reason str
 		s.log.WarnContext(ctx, "record cross-project reason", "issue", task.Issue.Key, "err", err)
 	}
 }
+
+// agentOwnsPR reports whether an agent actor owns pr for immediate merge
+// (WP-2519): by holding its live pr_claims lease, by holding a live session run
+// or active claim on a linked issue, or — when no other session/agent holds the
+// PR or a linked issue — by exact normalized agent identity match.
+func (s *Service) agentOwnsPR(ctx context.Context, actor *Actor, pr *PullRequest) (bool, error) {
+	if actor == nil || pr == nil {
+		return false, nil
+	}
+	now := s.nowMS()
+	leaseMS := ClaimLease.Milliseconds()
+
+	// Step 1: pr_claims.
+	prHeldByOther := false
+	var claimSession, claimExpires, claimSeen int64
+	var claimState string
+	err := s.db.R.QueryRowContext(ctx, `SELECT c.session_id, c.expires_at, x.state, x.last_seen_at
+		FROM pr_claims c JOIN agent_sessions x ON x.id = c.session_id
+		WHERE c.pull_id = ?`, pr.ID).Scan(&claimSession, &claimExpires, &claimState, &claimSeen)
+	switch {
+	case err == nil:
+		if max(claimExpires, claimSeen+leaseMS) > now && sessionState(claimState, claimSeen, now) != SessionEnded {
+			if actor.Session != 0 && claimSession == actor.Session {
+				return true, nil
+			}
+			prHeldByOther = true
+		}
+	case !errors.Is(err, sql.ErrNoRows):
+		return false, err
+	}
+
+	// Step 2: linked issues via external_links.
+	type linkedIssue struct {
+		id           int64
+		claimedBy    string
+		claimedUntil int64
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT i.id, i.claimed_by, coalesce(i.claimed_until, 0)
+		FROM external_links el
+		JOIN issues i ON i.id = el.issue_id
+		WHERE el.kind = 'pull'
+		  AND ((el.url != '' AND el.url = ?) OR (el.repo != '' AND el.repo = ? COLLATE NOCASE AND el.number = ?))`,
+		pr.URL, pr.Repo, pr.Number)
+	if err != nil {
+		return false, err
+	}
+	var linked []linkedIssue
+	for rows.Next() {
+		var li linkedIssue
+		if err := rows.Scan(&li.id, &li.claimedBy, &li.claimedUntil); err != nil {
+			_ = rows.Close()
+			return false, err
+		}
+		linked = append(linked, li)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, err
+	}
+	_ = rows.Close()
+
+	actorNorm := normalizeAgent(actor.Agent)
+	linkedHeldByOther := false
+	for _, li := range linked {
+		activeClaim := li.claimedBy != "" && li.claimedUntil > now
+		if actor.Session != 0 {
+			var runSess, endedAt sql.NullInt64
+			var runAgent, outcome string
+			err := s.db.R.QueryRowContext(ctx, `SELECT session_id, agent, ended_at, coalesce(outcome, '') FROM agent_runs
+				WHERE issue_id = ?
+				ORDER BY id DESC LIMIT 1`, li.id).Scan(&runSess, &runAgent, &endedAt, &outcome)
+			switch {
+			case err == nil:
+				if (!endedAt.Valid || outcome == "paused") && runSess.Valid && runSess.Int64 == actor.Session && (!activeClaim || normalizeAgent(li.claimedBy) == normalizeAgent(runAgent)) {
+					return true, nil
+				}
+			case !errors.Is(err, sql.ErrNoRows):
+				return false, err
+			}
+		}
+		if activeClaim {
+			if actorNorm != "" && normalizeAgent(li.claimedBy) == actorNorm && (actor.Session == 0 || s.heldElsewhere(ctx, actor, li.id, li.claimedBy) == "") {
+				return true, nil
+			}
+			linkedHeldByOther = true
+		}
+	}
+
+	// Step 3: exact identity fallback when no other live claim holds the PR or linked issues.
+	if !prHeldByOther && !linkedHeldByOther && actorNorm != "" && pr.Agent != "" && actorNorm == normalizeAgent(pr.Agent) {
+		return true, nil
+	}
+	return false, nil
+}

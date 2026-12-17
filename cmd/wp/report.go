@@ -124,7 +124,7 @@ var quotaGuardCmd = &command{
 // behavior lists them.
 func init() {
 	reportCICmd.subs = takeSubs(ciCmd, "history", "line", "tests", "coverage", "suppressions")
-	reportQualityCmd.subs = []*command{mistakesCmd, qualityEscapesCmd, qualityReviewsCmd, qualityTriageCmd, qualityStakesCmd, qualityQuotaSkipsCmd, qualityPipelineCmd}
+	reportQualityCmd.subs = []*command{mistakesCmd, qualityEscapesCmd, qualityReviewsCmd, qualityTriageCmd, qualityStakesCmd, qualityQuotaSkipsCmd, qualityCoverageCmd, qualityPipelineCmd}
 	envCmd.subs = slices.DeleteFunc(envCmd.subs, func(s *command) bool { return s == envDeployCmd })
 	logCmd.name = "time"
 	reportCmd.subs = []*command{reportUsageCmd, reportBehaviorCmd, reportAICmd, reportCICmd, activityCmd, reportQualityCmd,
@@ -145,7 +145,7 @@ func init() {
 	usageGuardCmd.examples = []string{"wp report usage guard", "wp report usage guard --now --hours", "wp report usage guard --days 30"}
 	// The reports that take a window take it as --since or as --days.
 	windowed := []*command{reportUsageCmd, reportAICmd, usageGuardCmd, quotaGuardCmd, activityCmd, qualityEscapesCmd, qualityReviewsCmd,
-		qualityTriageCmd, qualityStakesCmd, qualityQuotaSkipsCmd}
+		qualityTriageCmd, qualityStakesCmd, qualityQuotaSkipsCmd, qualityCoverageCmd}
 	for _, cmd := range slices.Concat(windowed, reportBehaviorCmd.subs, reportCICmd.subs) {
 		cmd.window = true
 	}
