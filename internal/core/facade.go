@@ -7,6 +7,7 @@ package core
 import (
 	"context"
 
+	"git.jmann.me/claude/waypoint/internal/core/egress"
 	"git.jmann.me/claude/waypoint/internal/core/email"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
@@ -349,3 +350,19 @@ const (
 // PipelineCommandDigest returns the canonical SHA-256 hex digest of a custom
 // pre-task command (WP-2075, C2).
 func PipelineCommandDigest(cmd string) string { return pipeline.CommandDigest(cmd) }
+
+// Opt and its constructors live in internal/core/kernel (WP-2497).
+type Opt[T any] = kernel.Opt[T]
+
+func Some[T any](v T) Opt[T] { return kernel.Some(v) }
+func Null[T any]() Opt[T]    { return kernel.Null[T]() }
+
+// Outbound egress policy and error types live in internal/core/egress (WP-2497).
+type (
+	EgressPolicy    = egress.Policy
+	HTTPStatusError = egress.HTTPStatusError
+)
+
+var ErrEgressBlocked = egress.ErrBlocked
+
+func PublicError(err error) string { return egress.PublicError(err) }

@@ -72,12 +72,12 @@ func TestEgressClientSpans(t *testing.T) {
 	defer srv.Close()
 	exp := tracetest.NewInMemoryExporter()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(exp))
-	if _, wrapped := (EgressPolicy{AllowLoopback: true}).client(time.Second).Transport.(*http.Transport); !wrapped {
+	if _, wrapped := (EgressPolicy{AllowLoopback: true}).Client(time.Second).Transport.(*http.Transport); !wrapped {
 		t.Error("the transport is wrapped while tracing is off")
 	}
 	tracing.Use(tp)
 	t.Cleanup(func() { tracing.Use(nil); _ = tp.Shutdown(context.Background()) })
-	c := (EgressPolicy{AllowLoopback: true}).client(time.Second)
+	c := (EgressPolicy{AllowLoopback: true}).Client(time.Second)
 	res, err := c.Post(srv.URL+"/message?token=s3cret", "text/plain", nil)
 	if err != nil {
 		t.Fatal(err)

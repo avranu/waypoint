@@ -328,7 +328,7 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	s := &Service{
 		db:          d,
 		cfg:         cfg,
-		http:        cfg.Egress.client(15 * time.Second),
+		http:        cfg.Egress.Client(15 * time.Second),
 		Hub:         NewHub(),
 		prSyncDelay: prSyncDelay,
 	}
@@ -397,11 +397,11 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 		}
 		s.log.Warn("sqlite: WAL checkpoint blocked by active reader", "busy", ev.Busy, "log_pages", ev.LogPages, "checkpointed", ev.Checkpointed)
 	})
-	s.Forges = &httpForgeClient{http: forgeEgress.client(forgeTimeout), patient: forgeEgress.client(forgePatientTimeout)}
-	s.LLM = &httpLLM{http: forgeEgress.streamClient(llmHeaderTimeout)}
+	s.Forges = &httpForgeClient{http: forgeEgress.Client(forgeTimeout), patient: forgeEgress.Client(forgePatientTimeout)}
+	s.LLM = &httpLLM{http: forgeEgress.StreamClient(llmHeaderTimeout)}
 	s.initAlignment(forgeEgress)
 	if strings.TrimSpace(cfg.MeaningURL) != "" {
-		s.Meaning = meaning.NewHTTP(cfg.MeaningURL, cfg.MeaningToken, forgeEgress.client(meaning.Timeout), s.log, func() time.Time { return s.now() })
+		s.Meaning = meaning.NewHTTP(cfg.MeaningURL, cfg.MeaningToken, forgeEgress.Client(meaning.Timeout), s.log, func() time.Time { return s.now() })
 	}
 	s.envs = newEnvRunner(cfg.Egress)
 	s.botKick = make(chan struct{}, 1)
@@ -418,7 +418,7 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	s.Hub.observe = s.onGoalEvent
 	pushEgress := cfg.Egress
 	pushEgress.BlockPrivate = true
-	s.pushHTTP = pushEgress.client(15 * time.Second)
+	s.pushHTTP = pushEgress.Client(15 * time.Second)
 	return s
 }
 
@@ -481,24 +481,6 @@ func (s *Service) write(ctx context.Context, actor *Actor, f func(t *tx) error) 
 	return s.k.WriteSkip(ctx, actor, 1, func(kt *kernel.Tx) error { return f(&tx{Tx: kt, s: s}) })
 }
 
-// queryIDs runs a query returning one integer column.
-func queryIDs(ctx context.Context, q queryer, query string, args ...any) ([]int64, error) {
-	rows, err := q.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		out = append(out, id)
-	}
-	return out, rows.Err()
-}
-
 // nullUser is a user id column value; the system actor (id 0) is NULL.
 func nullUser(id int64) any {
 	if id == 0 {
@@ -520,57 +502,6 @@ func nullFloat(v *float64) any {
 	}
 	return *v
 }
-
-func ptrInt(n sql.NullInt64) *int64 {
-	if !n.Valid {
-		return nil
-	}
-	v := n.Int64
-	return &v
-}
-
-func ptrStr(n sql.NullString) *string {
-	if !n.Valid {
-		return nil
-	}
-	v := n.String
-	return &v
-}
-
-func ptrFloat(n sql.NullFloat64) *float64 {
-	if !n.Valid {
-		return nil
-	}
-	v := n.Float64
-	return &v
-}
-
-// Opt is a JSON field that distinguishes "absent" from "null": Set is true
-// when the field was present, and Value is nil when it was null.
-type Opt[T any] struct {
-	Set   bool
-	Value *T
-}
-
-func (o *Opt[T]) UnmarshalJSON(b []byte) error {
-	o.Set = true
-	if string(b) == "null" {
-		o.Value = nil
-		return nil
-	}
-	var v T
-	if err := jsonUnmarshal(b, &v); err != nil {
-		return err
-	}
-	o.Value = &v
-	return nil
-}
-
-// Some returns a set Opt holding v.
-func Some[T any](v T) Opt[T] { return Opt[T]{Set: true, Value: &v} }
-
-// Null returns a set Opt holding null.
-func Null[T any]() Opt[T] { return Opt[T]{Set: true} }
 
 // Log returns the service's logger.
 func (s *Service) Log() *slog.Logger { return s.log }

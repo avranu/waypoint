@@ -38,7 +38,13 @@ func int64Args(ids []int64) []any { return kernel.Int64Args(ids) }
 func (t *tx) audit(e AuditEntry)            { t.Audit(e) }
 func auditable(a *Actor, e AuditEntry) bool { return kernel.Auditable(a, e) }
 
-func ptrTime(n sql.NullInt64) *time.Time { return kernel.PtrTime(n) }
+func ptrTime(n sql.NullInt64) *time.Time  { return kernel.PtrTime(n) }
+func ptrInt(n sql.NullInt64) *int64       { return kernel.PtrInt(n) }
+func ptrStr(n sql.NullString) *string     { return kernel.PtrStr(n) }
+func ptrFloat(n sql.NullFloat64) *float64 { return kernel.PtrFloat(n) }
+func queryIDs(ctx context.Context, q queryer, query string, args ...any) ([]int64, error) {
+	return kernel.QueryIDs(ctx, q, query, args...)
+}
 
 // The users domain's unchecked helpers, under the names core used before the move.
 func (s *Service) userByID(ctx context.Context, q queryer, id int64) (*User, error) {

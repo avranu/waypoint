@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,8 +14,6 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/db"
 )
-
-func jsonUnmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }
 
 // scheduled is one scheduled job: what runs, how often and where
 // (WP-ADR139). Each is counted and watched by name (job_runs.go), so a step

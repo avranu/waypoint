@@ -236,7 +236,7 @@ func toJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
 
 func TestOpencodeClient(t *testing.T) {
 	srv, refused := fakeOpencode(t)
-	c := &httpLLM{http: EgressPolicy{AllowLoopback: true}.client(10 * time.Second)}
+	c := &httpLLM{http: EgressPolicy{AllowLoopback: true}.Client(10 * time.Second)}
 	p := &AIProvider{Kind: "opencode", BaseURL: srv.URL}
 	ms, err := c.Models(context.Background(), p)
 	if err != nil {
@@ -275,7 +275,7 @@ func TestOpenAIClientFallsBackToJSONMode(t *testing.T) {
 		w.Write([]byte("{\"choices\":[{\"message\":{\"content\":\"Sure! ```json\\n{\\\"points\\\": 2, \\\"confidence\\\": \\\"low\\\", \\\"reason\\\": \\\"tiny\\\"}\\n```\"}}]}"))
 	}))
 	defer srv.Close()
-	c := &httpLLM{http: EgressPolicy{AllowLoopback: true}.client(10 * time.Second)}
+	c := &httpLLM{http: EgressPolicy{AllowLoopback: true}.Client(10 * time.Second)}
 	p := &AIProvider{Kind: "openai", BaseURL: srv.URL + "/v1", apiKey: "k"}
 	ms, err := c.Models(context.Background(), p)
 	if err != nil || len(ms) != 2 || !ms[0].Free || ms[0].ID != "meta/llama:free" {
@@ -328,7 +328,7 @@ func TestOpencodeRefusesWithoutPermissionRules(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	c := &httpLLM{http: EgressPolicy{AllowLoopback: true}.client(5 * time.Second)}
+	c := &httpLLM{http: EgressPolicy{AllowLoopback: true}.Client(5 * time.Second)}
 	_, _, err := c.Complete(context.Background(), &AIProvider{Kind: "opencode", BaseURL: srv.URL}, "opencode/x", "s", "p", estimateSchema)
 	if err == nil || !strings.Contains(err.Error(), "permission") {
 		t.Errorf("err = %v", err)
@@ -358,7 +358,7 @@ func TestOllamaClient(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	c := &httpLLM{http: EgressPolicy{AllowLoopback: true}.client(10 * time.Second)}
+	c := &httpLLM{http: EgressPolicy{AllowLoopback: true}.Client(10 * time.Second)}
 	p := &AIProvider{Kind: "ollama", BaseURL: srv.URL, apiKey: "proxy-token"}
 	ms, err := c.Models(context.Background(), p)
 	if err != nil || len(ms) != 2 || ms[0].ID != "llama3.2:latest" || !ms[0].Free || ms[1].Name != "qwen3:8b (8.2B)" {
