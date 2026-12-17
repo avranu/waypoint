@@ -9,6 +9,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/egress"
 	"git.jmann.me/claude/waypoint/internal/core/email"
+	"git.jmann.me/claude/waypoint/internal/core/escape"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
@@ -409,3 +410,28 @@ type (
 	View      = views.View
 	ViewInput = views.Input
 )
+
+// The escape domain's types and functions (internal/core/escape, WP-2497).
+type (
+	EscapeDue          = escape.EscapeDue
+	FixIntroducerInput = escape.FixIntroducerInput
+	FixFileInput       = escape.FixFileInput
+	FixTraceInput      = escape.FixTraceInput
+	EscapeIntroducer   = escape.EscapeIntroducer
+	Escape             = escape.Escape
+	EscapeQuery        = escape.EscapeQuery
+	EscapeWeek         = escape.EscapeWeek
+	EscapeGroup        = escape.EscapeGroup
+	EscapeStats        = escape.EscapeStats
+	EscapeFile         = escape.EscapeFile
+	EscapeFiles        = escape.EscapeFiles
+	ProofDue           = escape.ProofDue
+	FixProofInput      = escape.FixProofInput
+	EscapeProof        = escape.EscapeProof
+)
+
+func EscapeShortDays(d *float64) string      { return escape.EscapeShortDays(d) }
+func ClassifyNoBuildNote(note string) string { return escape.ClassifyNoBuildNote(note) }
+func ProofText(outcome string, failed []string, intro, check, note string) string {
+	return escape.ProofText(outcome, failed, intro, check, note)
+}

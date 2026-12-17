@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/escape"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/project"
 	"git.jmann.me/claude/waypoint/internal/core/users"
@@ -128,4 +129,20 @@ func (s *Service) labels(ctx context.Context, q queryer, projectID int64) ([]Lab
 }
 func (s *Service) members(ctx context.Context, q queryer, projectID int64) ([]Member, error) {
 	return s.projects.Members(ctx, q, projectID)
+}
+
+// The escape domain's unexported SQL fragments and helpers, under the names
+// core used before the move.
+const (
+	issueIsBugSQL       = escape.IssueIsBugSQL
+	pullLinkSQL         = escape.PullLinkSQL
+	pullLinkFromPullSQL = escape.PullLinkFromPullSQL
+	pullLinkFromLinkSQL = escape.PullLinkFromLinkSQL
+	fixUntracedSQL      = escape.FixUntracedSQL
+)
+
+type rowQueryer = escape.RowQueryer
+
+func fixProofLine(ctx context.Context, q queryer, pr int64) (string, error) {
+	return escape.FixProofLine(ctx, q, pr)
 }

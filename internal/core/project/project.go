@@ -155,6 +155,15 @@ func (st *Store) ByID(ctx context.Context, q kernel.Queryer, id int64) (*Project
 	return p, err
 }
 
+// ByKey fetches a project by exact key without access checks.
+func (st *Store) ByKey(ctx context.Context, q kernel.Queryer, key string) (*Project, error) {
+	p, err := scanProject(q.QueryRowContext(ctx, `SELECT `+projectCols+` FROM projects WHERE key = ?`, key))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, kernel.NotFound("project")
+	}
+	return p, err
+}
+
 // ByRef finds a project by key (any case), id, name, or path of keys and names
 // through its parents ("ACME/APP", "Harbor/Harbor"). Access is the caller's to check.
 func (st *Store) ByRef(ctx context.Context, q kernel.Queryer, ref string) (*Project, error) {

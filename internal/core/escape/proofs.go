@@ -1,4 +1,4 @@
-package core
+package escape
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unicode"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -28,6 +29,13 @@ var proofOutcomes = []string{"proven", "passes", "no_build", "head_fails", "no_t
 // What the proving tests did on the blamed change.
 var introChecks = []string{"", "confirmed", "passes_at_intro", "fails_before", "no_build"}
 
+func nonNil[T any](s []T) []T {
+	if s == nil {
+		return []T{}
+	}
+	return s
+}
+
 // ProofDue is a traced fix waiting for its proof.
 type ProofDue struct {
 	EscapeDue
@@ -42,7 +50,7 @@ type ProofDue struct {
 // EscapeProofsDue lists traced fixes for a runner to prove, on a machine
 // (each with the checkout to use) or for one repo. Newest first: a proof
 // takes minutes of test time, so a round proves only a few.
-func (s *Service) EscapeProofsDue(ctx context.Context, a *Actor, machine, repo string, limit int) ([]*ProofDue, error) {
+func (s *Service) EscapeProofsDue(ctx context.Context, a *kernel.Actor, machine, repo string, limit int) ([]*ProofDue, error) {
 	out := []*ProofDue{}
 	if err := a.RequireHuman("proving fixes on a machine"); err != nil {
 		return nil, err
@@ -59,7 +67,7 @@ func (s *Service) EscapeProofsDue(ctx context.Context, a *Actor, machine, repo s
 	}
 	seen := map[int64]*ProofDue{}
 	for _, pl := range places {
-		if s.requireProjectRole(ctx, s.db.R, a, pl.project, RoleEditor) != nil {
+		if s.projects.RequireRole(ctx, s.k.DB.R, a, pl.project, kernel.RoleEditor) != nil {
 			continue
 		}
 		due, err := s.proofsDueIn(ctx, pl.project, repo, limit)
@@ -90,8 +98,8 @@ func (s *Service) EscapeProofsDue(ctx context.Context, a *Actor, machine, repo s
 	return out, nil
 }
 
-func (s *Service) proofsDueIn(ctx context.Context, project int64, repo string, limit int) ([]*ProofDue, error) {
-	args := []any{project}
+func (s *Service) proofsDueIn(ctx context.Context, projectID int64, repo string, limit int) ([]*ProofDue, error) {
+	args := []any{projectID}
 	repoSQL := ""
 	if repo != "" {
 		repoSQL = ` AND p.repo = ? COLLATE NOCASE`
@@ -99,7 +107,7 @@ func (s *Service) proofsDueIn(ctx context.Context, project int64, repo string, l
 	}
 	args = append(args, limit)
 	// #nosec G202 -- repoSQL is fixed text; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, repo, number, merge_sha, head_sha, base_ref, commits, fix_sha, intro FROM (
+	rows, err := s.k.DB.R.QueryContext(ctx, `SELECT id, repo, number, merge_sha, head_sha, base_ref, commits, fix_sha, intro FROM (
 		SELECT p.id, p.repo, p.number, p.merge_sha, p.head_sha, p.base_ref, COALESCE(p.commits, 0) AS commits, ft.fix_sha,
 			(SELECT e.intro_merge FROM escapes e WHERE e.pr_id = ft.pr_id ORDER BY e.confidence DESC, e.id LIMIT 1) AS intro,
 			ROW_NUMBER() OVER (PARTITION BY lower(p.repo) ORDER BY ft.traced_at DESC, p.id DESC) AS rn
@@ -139,40 +147,40 @@ type FixProofInput struct {
 
 func (in *FixProofInput) validate() error {
 	if !slices.Contains(proofOutcomes, in.Outcome) {
-		return invalid("outcome must be one of %s", strings.Join(proofOutcomes, ", "))
+		return kernel.Invalid("outcome must be one of %s", strings.Join(proofOutcomes, ", "))
 	}
 	if !slices.Contains(introChecks, in.IntroCheck) {
-		return invalid("intro_check must be empty or one of %s", strings.Join(introChecks[1:], ", "))
+		return kernel.Invalid("intro_check must be empty or one of %s", strings.Join(introChecks[1:], ", "))
 	}
 	if len(in.Note) > proofNoteMax || len(in.Machine) > 200 || len(in.Commit) > 64 || len(in.Base) > 64 || len(in.Intro) > 64 ||
 		len(in.Tests) > proofTestsMax || len(in.Failed) > proofTestsMax {
-		return invalid("proof is too large")
+		return kernel.Invalid("proof is too large")
 	}
 	if in.Seconds < 0 {
-		return invalid("seconds can't be negative")
+		return kernel.Invalid("seconds can't be negative")
 	}
 	for _, t := range append(slices.Clone(in.Tests), in.Failed...) {
 		if t == "" || len(t) > proofTestMax {
-			return invalid("tests has an invalid entry")
+			return kernel.Invalid("tests has an invalid entry")
 		}
 	}
 	for _, t := range in.Failed {
 		if !slices.Contains(in.Tests, t) {
-			return invalid("failed names a test not in tests")
+			return kernel.Invalid("failed names a test not in tests")
 		}
 	}
 	if in.Outcome == "proven" && len(in.Failed) == 0 {
-		return invalid("a proven fix names the tests that failed without it")
+		return kernel.Invalid("a proven fix names the tests that failed without it")
 	}
 	if in.IntroCheck != "" && in.Intro == "" {
-		return invalid("intro_check needs intro")
+		return kernel.Invalid("intro_check needs intro")
 	}
 	return nil
 }
 
 // RecordFixProof stores a runner's proof and redoes the fix's escapes: a
 // check on the blamed change can change which cause they carry.
-func (s *Service) RecordFixProof(ctx context.Context, a *Actor, in FixProofInput) error {
+func (s *Service) RecordFixProof(ctx context.Context, a *kernel.Actor, in FixProofInput) error {
 	if err := a.RequireHuman("recording a fix's proof"); err != nil {
 		return err
 	}
@@ -184,7 +192,7 @@ func (s *Service) RecordFixProof(ctx context.Context, a *Actor, in FixProofInput
 		return err
 	}
 	if !allowed {
-		return notFound("pull request")
+		return kernel.NotFound("pull request")
 	}
 	tests, err := json.Marshal(nonNil(in.Tests))
 	if err != nil {
@@ -194,16 +202,16 @@ func (s *Service) RecordFixProof(ctx context.Context, a *Actor, in FixProofInput
 	if err != nil {
 		return err
 	}
-	return s.write(ctx, a, func(t *tx) error {
+	return s.k.Write(ctx, a, func(t *kernel.Tx) error {
 		var traced string
 		err := t.QueryRowContext(ctx, `SELECT fix_sha FROM fix_traces WHERE pr_id = ?`, in.PR).Scan(&traced)
 		if errors.Is(err, sql.ErrNoRows) || (err == nil && traced == "") {
-			return invalid("the fix has no trace to prove")
+			return kernel.Invalid("the fix has no trace to prove")
 		} else if err != nil {
 			return err
 		}
 		if in.Commit != traced {
-			return invalid("the fix is traced to %s now, not %s", shortSHA(traced), shortSHA(in.Commit))
+			return kernel.Invalid("the fix is traced to %s now, not %s", kernel.ShortSHA(traced), kernel.ShortSHA(in.Commit))
 		}
 		if in.IntroCheck != "" {
 			var n int
@@ -211,14 +219,14 @@ func (s *Service) RecordFixProof(ctx context.Context, a *Actor, in FixProofInput
 				return err
 			}
 			if n == 0 {
-				return invalid("the trace doesn't blame %s", shortSHA(in.Intro))
+				return kernel.Invalid("the trace doesn't blame %s", kernel.ShortSHA(in.Intro))
 			}
 		}
 		if _, err := t.ExecContext(ctx, `INSERT INTO fix_proofs(pr_id, outcome, fix_sha, base_sha, tests, failed, intro_merge, intro_check, note, machine, seconds, proved_at)
 			VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (pr_id) DO UPDATE SET outcome = excluded.outcome, fix_sha = excluded.fix_sha,
 			base_sha = excluded.base_sha, tests = excluded.tests, failed = excluded.failed, intro_merge = excluded.intro_merge,
 			intro_check = excluded.intro_check, note = excluded.note, machine = excluded.machine, seconds = excluded.seconds, proved_at = excluded.proved_at`,
-			in.PR, in.Outcome, in.Commit, in.Base, string(tests), string(failed), in.Intro, in.IntroCheck, in.Note, in.Machine, in.Seconds, s.nowMS()); err != nil {
+			in.PR, in.Outcome, in.Commit, in.Base, string(tests), string(failed), in.Intro, in.IntroCheck, in.Note, in.Machine, in.Seconds, s.k.NowMS()); err != nil {
 			return err
 		}
 		if err := applyProof(ctx, t, in.PR); err != nil {
@@ -227,7 +235,7 @@ func (s *Service) RecordFixProof(ctx context.Context, a *Actor, in FixProofInput
 		if _, err := t.ExecContext(ctx, `DELETE FROM escapes WHERE pr_id = ?`, in.PR); err != nil {
 			return err
 		}
-		return fillEscapes(ctx, t, s.nowMS(), in.PR)
+		return fillEscapes(ctx, t, s.k.NowMS(), in.PR)
 	})
 }
 
@@ -236,7 +244,7 @@ func (s *Service) RecordFixProof(ctx context.Context, a *Actor, in FixProofInput
 // blame; one that passes on it, or fails before it too, refutes it. Called
 // after a proof and after a re-trace, which recomputes confidences from
 // line shares.
-func applyProof(ctx context.Context, t *tx, pr int64) error {
+func applyProof(ctx context.Context, t *kernel.Tx, pr int64) error {
 	var merge, check string
 	err := t.QueryRowContext(ctx, `SELECT intro_merge, intro_check FROM fix_proofs WHERE pr_id = ?`, pr).Scan(&merge, &check)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -414,9 +422,9 @@ func escapeNoBuildCauses(rows []*Escape) []EscapeProof {
 	return out
 }
 
-// fixProofLine is the one line a pull request's detail shows about its
-// proof, "" when it has none.
-func fixProofLine(ctx context.Context, q queryer, pr int64) (string, error) {
+// FixProofLine is the one line a pull request's detail shows about its proof,
+// "" when it has none.
+func FixProofLine(ctx context.Context, q kernel.Queryer, pr int64) (string, error) {
 	var outcome, failed, intro, check, note string
 	err := q.QueryRowContext(ctx, `SELECT outcome, failed, intro_merge, intro_check, note FROM fix_proofs WHERE pr_id = ?`, pr).Scan(&outcome, &failed, &intro, &check, &note)
 	if errors.Is(err, sql.ErrNoRows) {

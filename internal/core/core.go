@@ -22,6 +22,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/alignment"
 	"git.jmann.me/claude/waypoint/internal/core/decide"
 	"git.jmann.me/claude/waypoint/internal/core/email"
+	"git.jmann.me/claude/waypoint/internal/core/escape"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
@@ -98,6 +99,9 @@ type alignmentService = alignment.Service
 // viewsService is the saved-views domain's operations, embedded the same way.
 type viewsService = views.Service
 
+// escapeService is the escape-ledger domain's operations, embedded the same way.
+type escapeService = escape.Service
+
 // Service is the domain API.
 type Service struct {
 	*emailService
@@ -106,6 +110,7 @@ type Service struct {
 	*pipelineService
 	*alignmentService
 	*viewsService
+	*escapeService
 
 	db       *db.DB
 	cfg      Config
@@ -417,6 +422,19 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	})
 	s.projectService = project.New(s.projects)
 	s.viewsService = views.New(s.k, s.projects)
+	s.escapeService = escape.New(s.k, s.projects, s.projectService, escape.Hooks{
+		SessionPlaces: func(ctx context.Context, userID int64) ([]escape.SessionPlace, error) {
+			places, err := s.sessionPlaces(ctx, userID, jobNeeds{})
+			if err != nil {
+				return nil, err
+			}
+			out := make([]escape.SessionPlace, 0, len(places))
+			for _, pl := range places {
+				out = append(out, escape.SessionPlace{Runner: pl.Runner, ProjectKey: pl.ProjectKey, Dir: pl.Dir})
+			}
+			return out, nil
+		},
+	})
 	s.stages = stages.NewStore(s.k)
 	s.pipelines, s.pipelineService = pipeline.New(s.k, pipeline.RoleChecker{
 		ProjectIDByKey: func(ctx context.Context, key string) (int64, error) {
