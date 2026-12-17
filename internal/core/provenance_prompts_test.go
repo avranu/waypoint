@@ -27,6 +27,12 @@ func TestIsNonHumanPromptClassifiesAllNonHumanMarkers(t *testing.T) {
 		"Waypoint babysitter: PR #12 failed CI",
 		"Waypoint's babysitter: PR #12 has review comments",
 		KeepWarmPing(),
+		`Delegated task node:delegated-task:command%3Amcp%3A123 (Haiku fanout: verify Bug Reports ADR assumptions) in child thread thread:delegated-task:command%3Amcp%3A123 [completed]. Use task_status with taskId "node:delegated-task:command%3Amcp%3A123" to read the result.`,
+		"Delegated task node:delegated-task:command%3Amcp%3A456 (Adversarial review) in child thread thread:delegated-task:command%3Amcp%3A456 [failed]:\nRate limit",
+		"<t3_code_instructions>\nrules\n</t3_code_instructions>\n\n<user_request>\nDelegated task node:delegated-task:command%3Amcp%3A789 (Haiku fanout) in child thread thread:delegated-task:command%3Amcp%3A789 [completed]. Use task_status to read the result.\n</user_request><runtime_info>info</runtime_info>",
+		"<user_request>\nDelegated task node:delegated-task:command%3Amcp%3A789 (Haiku fanout) in child thread thread:delegated-task:command%3Amcp%3A789 [completed]. Use task_status to read the result.\n</user_request>",
+		`Delegated task task-42 (Adversarial review (Sonnet v2): architecture) in child thread thr-99 [completed]. Use task_status with taskId "task-42" to read the result.`,
+		"Delegated task node:delegated-task:command%3Amcp%3A" + strings.Repeat("a", 260),
 	}
 	for _, p := range nonHuman {
 		if !IsNonHumanPrompt(p) {
@@ -39,6 +45,8 @@ func TestIsNonHumanPromptClassifiesAllNonHumanMarkers(t *testing.T) {
 		"<t3_code_instructions>\nrules\n</t3_code_instructions>\n\n<user_request>\nPlease update WP-2240 with my process correction.\n</user_request><runtime_info>info</runtime_info>",
 		"Can you check why [T3 Code: the agent in T3 thread \"x\" sent this message, not the user.] appeared in logs?",
 		"Fix the bug in Waypoint autopilot scheduling.",
+		"Delegated task failed, please investigate",
+		"Can you check why Delegated task node:delegated-task:123 showed up on ADR172?",
 	}
 	for _, p := range human {
 		if IsNonHumanPrompt(p) {
@@ -1240,5 +1248,396 @@ func TestHumanPromptUpdatesReviewDesignAndCommentLine(t *testing.T) {
 	}
 	if len(dnMerged.History) == 0 || dnMerged.History[0].HumanPrompt == nil || dnMerged.History[0].HumanPrompt.Text != "Prompt v4" {
 		t.Fatalf("ReviewDesign merge did not carry human_prompt_id onto merged revision: %+v", dnMerged.History)
+	}
+}
+
+func TestT3DelegatedTaskWakeupPreservesHumanPromptAndFailsClosed(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "DelegWake", "")
+	agent := agentActor(e.admin, "google/antigravity")
+
+	const (
+		humanP1 = "Run adversarial reviews and a Haiku fanout via delegate_task, then file the Bug Reports ADR."
+		humanP2 = "Investigate the failing child task and file a follow-up issue."
+		wakeup1 = `Delegated task node:delegated-task:command%3Amcp%3A101 (Haiku fanout: verify Bug Reports ADR assumptions) in child thread thread:delegated-task:command%3Amcp%3A101 [completed]. Use task_status with taskId "node:delegated-task:command%3Amcp%3A101" to read the result.`
+		wakeup2 = "<t3_code_instructions>\nrules\n</t3_code_instructions>\n<user_request>\n" +
+			`Delegated task task-42 (Adversarial review (Sonnet v2): architecture) in child thread thr-99 [completed]. Use task_status with taskId "task-42" to read the result.` +
+			"\n</user_request>"
+		wakeupFailed = "Delegated task node:delegated-task:command%3Amcp%3A202 (Child check) in child thread thread:delegated-task:command%3Amcp%3A202 [failed]:\nRate limit exceeded"
+	)
+
+	// 1. ADR172 multi-turn reproduction:
+	// Human prompt P1 -> Stop -> idle write has nil HumanPrompt (Audit #4327.13) ->
+	// wakeup #1 -> Stop -> wakeup #2 -> CreateDesign/CreateIssue/AddComment all carry P1,
+	// session_human_prompts has ONLY 1 row (P1), prompt_typed is false, typed_at not bumped.
+	res, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+		{Machine: "box", SessionID: "adr172-1", CLI: "antigravity", Event: "SessionStart", Source: "startup"},
+		{Machine: "box", SessionID: "adr172-1", CLI: "antigravity", Event: "UserPromptSubmit", Prompt: humanP1},
+		{Machine: "box", SessionID: "adr172-1", CLI: "antigravity", Event: "Stop", LastMessage: "Launched delegated reviews and fanout."},
+	})
+	if err != nil {
+		t.Fatalf("ADR172 setup: %v", err)
+	}
+	inSess := *agent
+	inSess.Session = res.Session
+
+	// While idle after Stop, out-of-band writes must fail closed (Audit #4327.13).
+	if idleIss := e.issue(&inSess, IssueInput{Project: p.Key, Title: "Idle write after Stop"}); idleIss.HumanPrompt != nil {
+		t.Fatalf("idle write after Stop retained HumanPrompt: %+v", idleIss.HumanPrompt)
+	}
+
+	var typedAtBefore sql.NullInt64
+	if err := e.s.db.R.QueryRow(`SELECT typed_at FROM agent_sessions WHERE id = ?`, res.Session).Scan(&typedAtBefore); err != nil || !typedAtBefore.Valid {
+		t.Fatalf("typed_at before wakeup = %v (err=%v), want valid", typedAtBefore, err)
+	}
+
+	// Advance clock so any unintended typed_at bump is observable.
+	e.setClock(e.clockNow().Add(2 * time.Minute))
+	if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+		{Machine: "box", SessionID: "adr172-1", CLI: "antigravity", Event: "UserPromptSubmit", Prompt: wakeup1},
+		{Machine: "box", SessionID: "adr172-1", CLI: "antigravity", Event: "Stop", LastMessage: "Read child 1, waiting on child 2."},
+	}); err != nil {
+		t.Fatalf("wakeup 1: %v", err)
+	}
+
+	e.setClock(e.clockNow().Add(2 * time.Minute))
+	if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+		{Machine: "box", SessionID: "adr172-1", CLI: "antigravity", Event: "UserPromptSubmit", Prompt: wakeup2},
+	}); err != nil {
+		t.Fatalf("wakeup 2: %v", err)
+	}
+
+	var hpCount int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM session_human_prompts WHERE session_id = ?`, res.Session).Scan(&hpCount); err != nil || hpCount != 1 {
+		t.Fatalf("session_human_prompts count after 2 wakeups = %d (err=%v), want 1", hpCount, err)
+	}
+	var promptTyped bool
+	var typedAtAfter sql.NullInt64
+	if err := e.s.db.R.QueryRow(`SELECT prompt_typed, typed_at FROM agent_sessions WHERE id = ?`, res.Session).Scan(&promptTyped, &typedAtAfter); err != nil {
+		t.Fatal(err)
+	}
+	if promptTyped {
+		t.Fatalf("prompt_typed = true after delegated-task wakeup, want false")
+	}
+	if !typedAtAfter.Valid || typedAtAfter.Int64 != typedAtBefore.Int64 {
+		t.Fatalf("typed_at bumped on delegated-task wakeup: before=%v after=%v", typedAtBefore, typedAtAfter)
+	}
+
+	dnTitle, dnKind, dnBody := "Bug Reports ADR", "decision", "Verified design after delegated reviews."
+	dn, err := e.s.CreateDesign(e.ctx, &inSess, DesignInput{Project: &p.Key, Title: &dnTitle, Kind: &dnKind, Body: &dnBody})
+	if err != nil {
+		t.Fatalf("CreateDesign after wakeup: %v", err)
+	}
+	if dn.HumanPrompt == nil || dn.HumanPrompt.Text != humanP1 {
+		t.Fatalf("CreateDesign HumanPrompt = %+v, want %q", dn.HumanPrompt, humanP1)
+	}
+	iss := e.issue(&inSess, IssueInput{Project: p.Key, Title: "Implement Bug Reports ADR"})
+	if iss.HumanPrompt == nil || iss.HumanPrompt.Text != humanP1 {
+		t.Fatalf("CreateIssue HumanPrompt = %+v, want %q", iss.HumanPrompt, humanP1)
+	}
+	cm, err := e.s.AddComment(e.ctx, &inSess, iss.Key, "Summarized review results.")
+	if err != nil {
+		t.Fatalf("AddComment after wakeup: %v", err)
+	}
+	if cm.HumanPrompt == nil || cm.HumanPrompt.Text != humanP1 {
+		t.Fatalf("AddComment HumanPrompt = %+v, want %q", cm.HumanPrompt, humanP1)
+	}
+
+	// Turn attribution & alignment grounding on the ADR172 session:
+	// nonHumanTurn must walk past delegated-task wakeups back to humanP1 -> false.
+	e.setClock(e.clockNow().Add(time.Minute))
+	stopAt := e.s.nowMS()
+	if err := e.s.write(e.ctx, agent, func(tx *tx) error {
+		nonHuman, err := e.s.nonHumanTurn(e.ctx, tx, &AgentSession{ID: res.Session, LastPrompt: wakeup2}, &HookEvent{Event: "Stop"}, stopAt)
+		if err != nil {
+			return err
+		}
+		if nonHuman {
+			t.Errorf("nonHumanTurn on human session woken by delegated-task wakeup = true, want false")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Alignment grounding must include humanP1 and exclude both delegated-task wakeups.
+	g := &alignmentGrounder{s: e.s}
+	gc, err := g.LoadGrounding(e.ctx, res.Session, &iss.ID)
+	if err != nil {
+		t.Fatalf("LoadGrounding: %v", err)
+	}
+	if !slices.Contains(gc.RecentUserPrompts, humanP1) {
+		t.Fatalf("RecentUserPrompts missing humanP1: %v", gc.RecentUserPrompts)
+	}
+	for _, pr := range gc.RecentUserPrompts {
+		if strings.Contains(pr, "Delegated task") {
+			t.Fatalf("RecentUserPrompts leaked delegated-task wakeup: %q", pr)
+		}
+	}
+
+	// Delegated session ([T3 Code: the agent in T3 thread ...]) woken by delegated-task wakeup:
+	// nonHumanTurn must still walk past the wakeup and return true.
+	resDeleg, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+		{Machine: "box", SessionID: "deleg-child-1", CLI: "antigravity", Event: "SessionStart", Source: "startup"},
+		{Machine: "box", SessionID: "deleg-child-1", CLI: "antigravity", Event: "UserPromptSubmit", Prompt: `[T3 Code: the agent in T3 thread "parent-1" sent this message, not the user.] Do child work`},
+		{Machine: "box", SessionID: "deleg-child-1", CLI: "antigravity", Event: "Stop", LastMessage: "Waiting on sub-child"},
+		{Machine: "box", SessionID: "deleg-child-1", CLI: "antigravity", Event: "UserPromptSubmit", Prompt: wakeup1},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.write(e.ctx, agent, func(tx *tx) error {
+		nonHuman, err := e.s.nonHumanTurn(e.ctx, tx, &AgentSession{ID: resDeleg.Session, LastPrompt: wakeup1}, &HookEvent{Event: "Stop"}, e.s.nowMS()+1000)
+		if err != nil {
+			return err
+		}
+		if !nonHuman {
+			t.Errorf("nonHumanTurn on delegated session woken by delegated-task wakeup = false, want true")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Mid-turn wakeup (before Stop, state == 'working'):
+	// Human prompt P2 -> immediate failed delegated-task wakeup -> CreateIssue attaches P2,
+	// session_human_prompts does not insert the wakeup.
+	if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+		{Machine: "box", SessionID: "adr172-1", CLI: "antigravity", Event: "UserPromptSubmit", Prompt: humanP2},
+		{Machine: "box", SessionID: "adr172-1", CLI: "antigravity", Event: "UserPromptSubmit", Prompt: wakeupFailed},
+	}); err != nil {
+		t.Fatalf("mid-turn wakeup: %v", err)
+	}
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM session_human_prompts WHERE session_id = ?`, res.Session).Scan(&hpCount); err != nil || hpCount != 2 {
+		t.Fatalf("session_human_prompts count after P2 + mid-turn wakeup = %d (err=%v), want 2", hpCount, err)
+	}
+	midIss := e.issue(&inSess, IssueInput{Project: p.Key, Title: "Mid-turn wakeup issue"})
+	if midIss.HumanPrompt == nil || midIss.HumanPrompt.Text != humanP2 {
+		t.Fatalf("mid-turn wakeup HumanPrompt = %+v, want %q", midIss.HumanPrompt, humanP2)
+	}
+
+	// 3. Fail-closed invariants: intervening events MUST clear delegation_human_prompt_id
+	// so a later delegated-task wakeup CANNOT revive P1.
+	startFreshWithP1 := func(t *testing.T, cliID string) *Actor {
+		t.Helper()
+		r, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+			{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "SessionStart", Source: "startup"},
+			{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: humanP1},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := *agent
+		a.Session = r.Session
+		return &a
+	}
+
+	failClosedCases := []struct {
+		name      string
+		intervene func(t *testing.T, cliID string, sid int64)
+	}{
+		{
+			name: "intervening_t3_scheduled_prompt",
+			intervene: func(t *testing.T, cliID string, _ int64) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: "[T3 Code: scheduled task triggered]\nCheck CI"},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Checked CI"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "intervening_t3_agent_message",
+			intervene: func(t *testing.T, cliID string, _ int64) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: `[T3 Code: the agent in T3 thread "x" sent this message, not the user.] Do X`},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Did X"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "intervening_autopilot_prompt",
+			intervene: func(t *testing.T, cliID string, _ int64) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: AutopilotPromptMark + " started this session for WP-9"},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Autopilot stopped"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "intervening_exit_command",
+			intervene: func(t *testing.T, cliID string, _ int64) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: "/exit"},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Exiting"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "intervening_session_end_then_resume",
+			intervene: func(t *testing.T, cliID string, _ int64) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "SessionEnd", EndReason: "quit"},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "SessionStart", Source: "resume"},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Idle after resume"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "intervening_session_start_clear",
+			intervene: func(t *testing.T, cliID string, _ int64) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Done before clear"},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "SessionStart", Source: "clear"},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Idle after clear"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "intervening_take_messages_via_stop",
+			intervene: func(t *testing.T, cliID string, sid int64) {
+				if _, err := e.s.storeMessage(e.ctx, sid, "Babysitter: fix CI", "babysit:99", messageFrom{}, false); err != nil {
+					t.Fatal(err)
+				}
+				stopRes, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Turn 1 done"},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(stopRes.Messages) == 0 {
+					t.Fatal("expected message delivered at Stop")
+				}
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Turn 2 done"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "intervening_post_stop_task_notification",
+			intervene: func(t *testing.T, cliID string, _ int64) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Done"},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: "<task-notification><status>completed</status></task-notification>"},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Handled notification"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "intervening_withheld_no_prompts",
+			intervene: func(t *testing.T, cliID string, _ int64) {
+				if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", PromptWithheld: true},
+					{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Done withheld turn"},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range failClosedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cliID := "fc-" + tc.name
+			inA := startFreshWithP1(t, cliID)
+			tc.intervene(t, cliID, inA.Session)
+			if _, err := e.s.SessionHook(e.ctx, agent, []HookEvent{
+				{Machine: "box", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: wakeup1},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			got := e.issue(inA, IssueInput{Project: p.Key, Title: "After " + tc.name})
+			if got.HumanPrompt != nil {
+				t.Fatalf("%s: delegated-task wakeup revived stale HumanPrompt: %+v", tc.name, got.HumanPrompt)
+			}
+		})
+	}
+
+	// 4. Token mismatch on delegated-task wakeup fails closed and clears delegation_human_prompt_id.
+	tok1Str, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "ws-tok-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok2Str, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "ws-tok-2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentTokStr, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "ws-agent-tok", Agent: "google/antigravity"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok1, err := e.s.TokenActor(e.ctx, tok1Str)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok2, err := e.s.TokenActor(e.ctx, tok2Str)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentTok, err := e.s.TokenActor(e.ctx, agentTokStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		wrongActor *Actor
+	}{
+		{"same_user_different_token", tok2},
+		{"agent_bound_token", agentTok},
+	} {
+		t.Run("token_mismatch_"+tc.name, func(t *testing.T) {
+			cliID := "tok-mis-" + tc.name
+			h1 := *tok1
+			h1.Agent = "google/antigravity"
+			r, err := e.s.SessionHook(e.ctx, &h1, []HookEvent{
+				{Machine: "laptop-1", SessionID: cliID, CLI: "antigravity", Event: "SessionStart", Source: "startup"},
+				{Machine: "laptop-1", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: humanP1},
+				{Machine: "laptop-1", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Waiting on child"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			wrong := *tc.wrongActor
+			wrong.Agent = "google/antigravity"
+			if _, err := e.s.SessionHook(e.ctx, &wrong, []HookEvent{
+				{Machine: "laptop-1", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: wakeup1},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			inTok1 := h1
+			inTok1.Session = r.Session
+			inTok1.SessionMachine = "laptop-1"
+			if iss := e.issue(&inTok1, IssueInput{Project: p.Key, Title: "After mismatched wakeup " + tc.name}); iss.HumanPrompt != nil {
+				t.Fatalf("%s: mismatched wakeup restored HumanPrompt: %+v", tc.name, iss.HumanPrompt)
+			}
+			// Even a later wakeup with tok1 after Stop must stay cleared because the mismatch cleared delegation_human_prompt_id.
+			if _, err := e.s.SessionHook(e.ctx, &h1, []HookEvent{
+				{Machine: "laptop-1", SessionID: cliID, CLI: "antigravity", Event: "Stop", LastMessage: "Stop"},
+				{Machine: "laptop-1", SessionID: cliID, CLI: "antigravity", Event: "UserPromptSubmit", Prompt: wakeup1},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if iss := e.issue(&inTok1, IssueInput{Project: p.Key, Title: "After retry wakeup " + tc.name}); iss.HumanPrompt != nil {
+				t.Fatalf("%s: delegation_human_prompt_id was not cleared on token mismatch: %+v", tc.name, iss.HumanPrompt)
+			}
+		})
 	}
 }

@@ -93,16 +93,28 @@ const AutopilotPromptMark = "Waypoint autopilot"
 // "Another Claude session sent a message:", but the UserPromptSubmit hook gets
 // it without that line, starting at its <agent-message from="…"> tag (WP-823).
 // The hook's input has no other signal of where a prompt came from.
-var HarnessPromptMarks = []string{"<task-notification>", "Another Claude session sent a message:", `<agent-message from="`}
+var HarnessPromptMarks = []string{"<task-notification>", "Another Claude session sent a message:", `<agent-message from="`, T3DelegatedTaskMark}
 
 // HarnessPromptMark is the mark the prompt starts with once normalised
-// (NormalisePrompt), "" if none.
+// (NormalisePrompt) or unwrapped from T3 Code's user_request envelope, "" if
+// none.
 func HarnessPromptMark(prompt string) string {
 	p := NormalisePrompt(prompt)
 	for _, mark := range HarnessPromptMarks {
 		if strings.HasPrefix(p, mark) {
 			return mark
 		}
+	}
+	if inner := unwrapT3UserRequest(prompt); inner != "" {
+		innerNorm := NormalisePrompt(inner)
+		for _, mark := range HarnessPromptMarks {
+			if strings.HasPrefix(innerNorm, mark) {
+				return mark
+			}
+		}
+	}
+	if isDelegatedTaskWakeup(prompt) {
+		return T3DelegatedTaskMark
 	}
 	return ""
 }

@@ -2026,6 +2026,9 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 			}
 		}
 		if ev.Source == "clear" {
+			if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET active_human_prompt_id = NULL, delegation_human_prompt_id = NULL WHERE id = ?`, x.ID); err != nil {
+				return err
+			}
 			if err := s.carryOverClear(ctx, t, x, at, false); err != nil {
 				return err
 			}
@@ -2221,7 +2224,7 @@ func (s *Service) applyHookEvent(ctx context.Context, t *tx, actor *Actor, x *Ag
 				return err
 			}
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET state = 'ended', wait_reason = '', ended_at = ?, active_human_prompt_id = NULL WHERE id = ?`, at, x.ID); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET state = 'ended', wait_reason = '', ended_at = ?, active_human_prompt_id = NULL, delegation_human_prompt_id = NULL WHERE id = ?`, at, x.ID); err != nil {
 			return err
 		}
 		if err := s.sessionTimeline(ctx, t, x.ID, at, "ended", "", 0, "", "", ev.EndReason, x.projectID, nil); err != nil {
